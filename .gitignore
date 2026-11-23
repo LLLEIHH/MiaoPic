@@ -1,0 +1,42 @@
+# --- Node / 前端 ---
+node_modules/
+dist/
+dist-electron/
+out/
+release/
+.vite/
+*.tsbuildinfo
+# --- Rust ---
+target/
+# NAPI-RS 构建产物：由 `pnpm --filter @miaopic/core-engine build` 生成，不入库
+*.node
+crates/*/index.js
+crates/*/index.d.ts
+
+# --- Electron 构建产物 ---
+apps/desktop/out/
+apps/desktop/dist/
+
+# --- 素材库 / 缓存（运行期生成，绝不入库） ---
+*.db
+*.db-wal
+*.db-shm
+.miaopic-lock
+miaopic-cache/
+
+# --- 日志 / 临时 ---
+*.log
+logs/
+.tmp/
+coverage/
+
+# --- 本地验收截图（保留在磁盘，不入库）---
+screenshot-*.png
+
+# --- 编辑器 / 系统 ---
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
