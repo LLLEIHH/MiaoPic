@@ -12,6 +12,10 @@ target/
 *.node
 crates/*/index.js
 crates/*/index.d.ts
+# napi build 的事务式替换会在 crates/core-engine 下留 `.` 开头的临时文件；
+# 沙箱偶发 unlink EPERM 时它们会滞留（构建本身已成功），不入库
+crates/core-engine/..*.tmp
+crates/core-engine/.*.swp
 
 # --- Electron 构建产物 ---
 apps/desktop/out/
@@ -27,6 +31,7 @@ miaopic-cache/
 # --- 本地测试素材与缓存（开发验证用，不入库）---
 .test-media/
 .media-cache/
+.app-config/
 .tmp-test/
 .tmp-probe/
 
