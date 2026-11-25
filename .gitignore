@@ -1,6 +1,8 @@
 # --- Node / 前端 ---
 node_modules/
 dist/
+!plugins-official/*/dist/
+!plugins-official/*/dist/**
 dist-electron/
 out/
 release/
@@ -32,6 +34,8 @@ miaopic-cache/
 .test-media/
 .media-cache/
 .app-config/
+.miaopic-lib/
+.miaopic-plugins/
 .tmp-test/
 .tmp-probe/
 
