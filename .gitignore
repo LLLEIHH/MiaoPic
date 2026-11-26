@@ -19,9 +19,10 @@ crates/*/index.d.ts
 crates/core-engine/..*.tmp
 crates/core-engine/.*.swp
 
-# --- Electron 构建产物 ---
+# --- Electron / Qt 构建产物 ---
 apps/desktop/out/
 apps/desktop/dist/
+v2-qt/build/
 
 # --- 素材库 / 缓存（运行期生成，绝不入库） ---
 *.db
@@ -38,6 +39,7 @@ miaopic-cache/
 .miaopic-plugins/
 .tmp-test/
 .tmp-probe/
+.cargo-vendor/
 
 # --- 日志 / 临时 ---
 *.log
