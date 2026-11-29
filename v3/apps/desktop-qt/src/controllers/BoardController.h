@@ -1,0 +1,215 @@
+#pragma once
+
+#include <QHash>
+#include <QJsonObject>
+#include <QObject>
+#include <QPointF>
+#include <QQmlEngine>
+#include <QSet>
+#include <QString>
+#include <QStringList>
+#include <QTimer>
+#include <QVariantList>
+#include <QVariantMap>
+
+#include <cstdint>
+#include <vector>
+
+namespace miaopic {
+
+class AppShellController;
+class EngineController;
+class LibraryController;
+class MediaRegistry;
+
+/// 内存中单个白板节点（含局部坐标与渲染用派生世界坐标）。
+struct BoardNodeItemData {
+    QString id;
+    QString parentId;
+    QString nodeType;  // "frame" | "image" | "text"
+    QString assetId;
+    double x = 0.0;
+    double y = 0.0;
+    double width = 200.0;
+    double height = 200.0;
+    double rotation = 0.0;
+    QString zIndex;
+    QString propsJson = QStringLiteral("{}");
+
+    // 关联素材摘要（若 nodeType == "image" 且 assetId 存在）
+    QString assetFileName;
+    QString assetExt;
+    QString assetAbsPath;
+    double naturalWidth = 0.0;
+    double naturalHeight = 0.0;
+    bool assetOffline = false;
+    bool assetTrashed = false;
+};
+
+/// Patch 撤销 / 重做栈单条记录（记录变更前后的节点快照与增删集合）。
+struct BoardUndoEntry {
+    QHash<QString, BoardNodeItemData> beforeNodes;
+    QHash<QString, BoardNodeItemData> afterNodes;
+    QStringList addedIds;
+    QStringList deletedIds;
+};
+
+/// Step 1.6 自由白板控制器（QML 单例）：
+/// 60fps 内存交互 + pointerup/300ms 脏节点单事务落库 + Rust 几何/规格化/Fractional Z-Order +
+/// Patch Undo/Redo 栈 + `.mboard` ZIP 导出 + 画廊删除反向引用告警。
+class BoardController : public QObject {
+    Q_OBJECT
+    QML_ELEMENT
+    QML_SINGLETON
+
+    Q_PROPERTY(bool boardOpen READ boardOpen NOTIFY boardStateChanged)
+    Q_PROPERTY(QString boardId READ boardId NOTIFY boardStateChanged)
+    Q_PROPERTY(QString boardName READ boardName NOTIFY boardStateChanged)
+    Q_PROPERTY(QString bgStyle READ bgStyle NOTIFY boardStateChanged)
+    Q_PROPERTY(double viewportX READ viewportX NOTIFY viewportChanged)
+    Q_PROPERTY(double viewportY READ viewportY NOTIFY viewportChanged)
+    Q_PROPERTY(double viewportZoom READ viewportZoom NOTIFY viewportChanged)
+    Q_PROPERTY(QVariantList nodes READ nodes NOTIFY nodesChanged)
+    Q_PROPERTY(int nodeCount READ nodeCount NOTIFY nodesChanged)
+    Q_PROPERTY(QStringList selectedNodeIds READ selectedNodeIds NOTIFY selectionChanged)
+    Q_PROPERTY(int selectedCount READ selectedCount NOTIFY selectionChanged)
+    Q_PROPERTY(bool canUndo READ canUndo NOTIFY historyChanged)
+    Q_PROPERTY(bool canRedo READ canRedo NOTIFY historyChanged)
+    Q_PROPERTY(QVariantList reverseRefBoards READ reverseRefBoards NOTIFY reverseRefChanged)
+
+public:
+    explicit BoardController(QObject* parent);
+    ~BoardController() override = default;
+
+    static void setSingletonInstance(BoardController* instance);
+    static BoardController* create(QQmlEngine* qmlEngine, QJSEngine* jsEngine);
+
+    void initialize(EngineController* engineCtrl, LibraryController* libraryCtrl,
+                    MediaRegistry* mediaRegistry, AppShellController* shellCtrl);
+
+    // 白板生命周期 CRUD
+    Q_INVOKABLE void createBoard(const QString& name, const QString& bgStyle = QStringLiteral("dots"),
+                                 bool openAfterCreate = true);
+    Q_INVOKABLE void renameBoard(const QString& boardId, const QString& newName);
+    Q_INVOKABLE void deleteBoard(const QString& boardId);
+    Q_INVOKABLE void openBoard(const QString& boardId);
+    Q_INVOKABLE void closeBoard();
+
+    // 画布视口与背景样式（60fps 内存更新 + 300ms/松手单事务脏落库）
+    Q_INVOKABLE void setViewportInMemory(double vpX, double vpY, double zoom, bool commitSoon = false);
+    Q_INVOKABLE void setBgStyle(const QString& style);
+    Q_INVOKABLE void cycleBgStyle();
+    Q_INVOKABLE void flushDirtyPatch();
+
+    // 节点创建 / 编辑 / 删除 / 60fps 拖拽与缩放
+    Q_INVOKABLE QString addFrameNode(const QString& title, double worldX, double worldY,
+                                     double width = 560.0, double height = 400.0);
+    Q_INVOKABLE void addImageNodes(const QStringList& assetIds, double worldX, double worldY);
+    Q_INVOKABLE QString addTextNode(const QString& text, double worldX, double worldY,
+                                    double width = 240.0, double height = 110.0);
+    Q_INVOKABLE void updateNodeText(const QString& nodeId, const QString& textOrTitle);
+    Q_INVOKABLE void deleteSelectedNodes();
+
+    Q_INVOKABLE void beginTransform(const QStringList& nodeIds);
+    Q_INVOKABLE void moveNodesInMemory(const QStringList& nodeIds, double dxWorld, double dyWorld);
+    Q_INVOKABLE void resizeNodeInMemory(const QString& nodeId, double newW, double newH);
+    Q_INVOKABLE void finishTransform(bool tryAutoReparent = true);
+
+    // 选择集
+    Q_INVOKABLE void selectNode(const QString& nodeId, bool additive = false);
+    Q_INVOKABLE void selectNodesInWorldRect(double wx, double wy, double ww, double wh,
+                                            bool additive = false);
+    Q_INVOKABLE void clearSelection();
+
+    // Rust 单一真源几何运算、PureRef 四种规格化、跨小画板重挂、Fractional Z-Order、Undo/Redo
+    Q_INVOKABLE void alignSelected(const QString& mode);
+    Q_INVOKABLE void normalizeSelected(const QString& mode, double targetValue = 0.0);
+    Q_INVOKABLE void reparentNode(const QString& nodeId, const QString& newParentId);
+    Q_INVOKABLE void bringSelectedToFront();
+    Q_INVOKABLE void sendSelectedToBack();
+    Q_INVOKABLE void undo();
+    Q_INVOKABLE void redo();
+
+    // 导出与画廊删除前反向引用告警
+    Q_INVOKABLE void exportMboard(const QString& outputPathOrUrl, bool includeOriginals = true);
+    Q_INVOKABLE void checkAssetBoardReferences(const QStringList& assetIds);
+    Q_INVOKABLE void clearReverseRefBoards();
+
+    [[nodiscard]] bool boardOpen() const noexcept { return m_boardOpen; }
+    [[nodiscard]] QString boardId() const { return m_boardId; }
+    [[nodiscard]] QString boardName() const { return m_boardName; }
+    [[nodiscard]] QString bgStyle() const { return m_bgStyle; }
+    [[nodiscard]] double viewportX() const noexcept { return m_vpX; }
+    [[nodiscard]] double viewportY() const noexcept { return m_vpY; }
+    [[nodiscard]] double viewportZoom() const noexcept { return m_vpZoom; }
+    [[nodiscard]] QVariantList nodes() const { return m_nodesVariant; }
+    [[nodiscard]] int nodeCount() const noexcept { return static_cast<int>(m_nodes.size()); }
+    [[nodiscard]] QStringList selectedNodeIds() const { return m_selectedIds; }
+    [[nodiscard]] int selectedCount() const noexcept { return static_cast<int>(m_selectedIds.size()); }
+    [[nodiscard]] bool canUndo() const noexcept { return !m_undoStack.empty(); }
+    [[nodiscard]] bool canRedo() const noexcept { return !m_redoStack.empty(); }
+    [[nodiscard]] QVariantList reverseRefBoards() const { return m_reverseRefBoards; }
+
+signals:
+    void boardStateChanged();
+    void viewportChanged();
+    void nodesChanged();
+    void selectionChanged();
+    void historyChanged();
+    void reverseRefChanged();
+    void boardCreated(const QString& boardId, const QString& name);
+    void boardLoaded(const QString& boardId);
+    void patchCommitted(const QString& boardId, bool ok);
+    void exportCompleted(bool ok, const QString& outputPath, const QString& message);
+
+private:
+    bool ensureWritable(const QString& action);
+    void showToast(const QString& msg, const QString& tone = QStringLiteral("info"));
+    void rebuildNodesVariant();
+    void registerNodeAssets();
+    QPointF computeWorldPos(const QString& nodeId) const;
+    int findNodeIndex(const QString& nodeId) const;
+    QString nextLocalTopZ() const;
+    QJsonObject buildGeoNodesPayload(const QString& op, const QString& mode) const;
+    void pushUndo(BoardUndoEntry entry);
+    void applyUndoEntry(const BoardUndoEntry& entry, bool isUndo);
+    void markDirtyUpsert(const QString& nodeId);
+    void scheduleDirtyFlush();
+    static QString makeNodeId();
+    static QString extractPropsString(const QString& propsJson, const QString& key);
+
+    EngineController* m_engineCtrl = nullptr;
+    LibraryController* m_libraryCtrl = nullptr;
+    MediaRegistry* m_mediaRegistry = nullptr;
+    AppShellController* m_shellCtrl = nullptr;
+
+    QTimer m_dirtyFlushTimer;
+    bool m_boardOpen = false;
+    QString m_boardId;
+    QString m_boardName;
+    QString m_bgStyle = QStringLiteral("dots");
+    double m_vpX = 0.0;
+    double m_vpY = 0.0;
+    double m_vpZoom = 1.0;
+    uint64_t m_loadSeq = 0;
+
+    std::vector<BoardNodeItemData> m_nodes;
+    QVariantList m_nodesVariant;
+    QStringList m_selectedIds;
+
+    // 脏节点批处理队列
+    bool m_viewportDirty = false;
+    bool m_bgDirty = false;
+    QSet<QString> m_dirtyUpserts;
+    QSet<QString> m_dirtyDeletes;
+
+    // 拖拽变换前快照（用于生成单次 Undo 记录）
+    QHash<QString, BoardNodeItemData> m_transformBefore;
+    std::vector<BoardUndoEntry> m_undoStack;
+    std::vector<BoardUndoEntry> m_redoStack;
+    QVariantList m_reverseRefBoards;
+
+    static BoardController* s_instance;
+};
+
+}  // namespace miaopic

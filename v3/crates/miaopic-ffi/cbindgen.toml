@@ -1,0 +1,14 @@
+language = "C"
+cpp_compat = true
+pragma_once = true
+include_guard = "MIAOPIC_FFI_H"
+autogen_warning = "/* 自动生成文件，请勿手动修改（由 crates/miaopic-ffi/build.rs + cbindgen 生成） */"
+include_version = true
+tab_width = 4
+style = "both"
+
+[enum]
+prefix_with_name = true
+
+[parse]
+parse_deps = false

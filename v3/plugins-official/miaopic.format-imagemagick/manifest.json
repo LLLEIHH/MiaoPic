@@ -1,0 +1,90 @@
+{
+  "id": "miaopic.format-imagemagick",
+  "name": "全格式增强引擎 (ImageMagick)",
+  "version": "2.0.0",
+  "description": "管理 Tier 2 ImageMagick 便携版/自定义路径与并发限流，支持 PSB、EXR、HDR、JXL、AVIF、HEIC/HEIF、TGA、DDS、全系相机 RAW 与 Lab/32-bit PSD 解码",
+  "author": "MiaoPic Contributors",
+  "license": "GPL-3.0",
+  "apiVersion": "1.0",
+  "minAppVersion": ">=2.0.0",
+  "main": "miaopic-plugin-sidecar",
+  "permissions": ["library:read", "media:process", "kv:write"],
+  "activationEvents": [
+    "onFormat:psb",
+    "onFormat:exr",
+    "onFormat:hdr",
+    "onFormat:pic",
+    "onFormat:rgbe",
+    "onFormat:tga",
+    "onFormat:dds",
+    "onFormat:heic",
+    "onFormat:heif",
+    "onFormat:hif",
+    "onFormat:avif",
+    "onFormat:jxl",
+    "onFormat:cr2",
+    "onFormat:cr3",
+    "onFormat:nef",
+    "onFormat:nrw",
+    "onFormat:arw",
+    "onFormat:raf",
+    "onFormat:orf",
+    "onFormat:rw2",
+    "onFormat:pef",
+    "onFormat:srw",
+    "onFormat:dng",
+    "onFormat:raw",
+    "onFormat:pdf",
+    "onFormat:eps",
+    "onFormat:ai",
+    "onAction:im-diagnose",
+    "onAction:im-configure"
+  ],
+  "contributes": {
+    "formats": [
+      {
+        "extensions": [
+          "psb",
+          "exr",
+          "hdr",
+          "pic",
+          "rgbe",
+          "tga",
+          "dds",
+          "heic",
+          "heif",
+          "hif",
+          "avif",
+          "jxl",
+          "cr2",
+          "cr3",
+          "nef",
+          "nrw",
+          "arw",
+          "raf",
+          "orf",
+          "rw2",
+          "pef",
+          "srw",
+          "dng",
+          "raw",
+          "pdf",
+          "eps",
+          "ai"
+        ],
+        "displayName": "专业 HDR / 3D / RAW / 设计图像",
+        "supportsThumbnail": true,
+        "supportsPreviewer": true
+      }
+    ],
+    "actions": [
+      {
+        "id": "im-diagnose",
+        "title": "检测 ImageMagick Tier 2 状态",
+        "icon": "wand",
+        "placements": ["multiSelectBar", "commandPalette"],
+        "selection": "any"
+      }
+    ]
+  }
+}

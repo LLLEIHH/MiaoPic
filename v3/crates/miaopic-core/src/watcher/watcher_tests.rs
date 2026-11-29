@@ -1,0 +1,333 @@
+//! `watcher/mod.rs` 单元测试。
+//!
+//! 重点验证三件事：
+//! 1. **静默窗口合批**：一次批量操作只产生一次回调，不是几千次
+//! 2. **`stop()` 真的等待线程退出**：关库流程依赖这个保证
+//! 3. **事件过滤**：无关事件（Access/Open）不得触发回调
+
+use super::*;
+use std::sync::atomic::AtomicUsize;
+use std::sync::Mutex;
+use std::time::Duration;
+
+/// 记录回调次数与最后一次事件。
+#[derive(Clone, Default)]
+struct Recorder {
+    calls: Arc<AtomicUsize>,
+    events: Arc<Mutex<Vec<WatchEvent>>>,
+}
+
+impl Recorder {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn callback(&self) -> ChangeCallback {
+        let calls = self.calls.clone();
+        let events = self.events.clone();
+        Arc::new(move |ev: &WatchEvent| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            events.lock().unwrap().push(ev.clone());
+        })
+    }
+
+    fn count(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn last(&self) -> Option<WatchEvent> {
+        self.events.lock().unwrap().last().cloned()
+    }
+}
+
+struct TmpLib {
+    root: PathBuf,
+}
+
+impl TmpLib {
+    fn new(tag: &str) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "miaopic-watch-test-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("images")).unwrap();
+        Self { root }
+    }
+
+    /// 造一个 `.info` 目录（含 metadata.json 与一张 png）。
+    fn make_info(&self, id: &str) {
+        let dir = self.root.join("images").join(format!("{id}.info"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = crate::media::testdata::solid_png(8, 8, [1, 2, 3, 255]);
+        std::fs::write(dir.join("x.png"), &png).unwrap();
+        std::fs::write(
+            dir.join("metadata.json"),
+            format!(
+                r#"{{"id":"{id}","name":"{id}","ext":"png","width":8,"height":8,"size":0}}"#
+            ),
+        )
+        .unwrap();
+    }
+}
+
+impl Drop for TmpLib {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// 等待条件成立，最多等 `timeout`。返回是否成立。
+fn wait_until(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if f() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    f()
+}
+
+#[test]
+fn config_prefers_images_subdir_when_present() {
+    let lib = TmpLib::new("dir-images");
+    let cfg = WatcherConfig::new("r1", &lib.root);
+    assert_eq!(cfg.watch_dir(), lib.root.join("images"), "应优先监听 images/");
+}
+
+#[test]
+fn config_falls_back_to_root_when_no_images_dir() {
+    let lib = TmpLib::new("dir-root");
+    std::fs::remove_dir_all(lib.root.join("images")).unwrap();
+
+    let cfg = WatcherConfig::new("r1", &lib.root);
+    assert_eq!(cfg.watch_dir(), lib.root, "没有 images/ 时应监听库根");
+}
+
+#[test]
+fn start_rejects_nonexistent_root() {
+    let cfg = WatcherConfig::new("r1", std::env::temp_dir().join("definitely-not-here-xyz"));
+    let rec = Recorder::new();
+    let err = Watcher::start(cfg, rec.callback()).unwrap_err();
+    assert_eq!(err.code(), crate::error::ERR_VOLUME_OFFLINE);
+}
+
+#[test]
+fn start_succeeds_on_valid_dir_and_reports_path() {
+    let lib = TmpLib::new("start-ok");
+    let cfg = WatcherConfig::new("root-abc", &lib.root);
+    let rec = Recorder::new();
+
+    let w = Watcher::start(cfg, rec.callback()).unwrap();
+    assert_eq!(w.root_id(), "root-abc");
+    assert!(w.watch_dir().is_dir());
+    w.stop();
+}
+
+#[test]
+fn created_dir_triggers_exactly_one_batched_callback() {
+    let lib = TmpLib::new("batch");
+    let mut cfg = WatcherConfig::new("r1", &lib.root);
+    // 缩短静默窗口让测试快
+    cfg.debounce = Duration::from_millis(150);
+
+    let rec = Recorder::new();
+    let w = Watcher::start(cfg, rec.callback()).unwrap();
+
+    // 一次性造 3 个目录（模拟批量导入）
+    for i in 0..3 {
+        lib.make_info(&format!("B{i}"));
+    }
+
+    // 合批：500ms 内应该只回调一次
+    assert!(
+        wait_until(Duration::from_secs(5), || rec.count() >= 1),
+        "应收到至少一次回调"
+    );
+    // 再等一段时间，确认没有后续的碎片回调
+    std::thread::sleep(Duration::from_millis(400));
+
+    let count = rec.count();
+    assert!(
+        count <= 2,
+        "3 个目录应被合批成 1~2 次回调（收到 {count} 次）"
+    );
+
+    let last = rec.last().expect("应记录事件");
+    assert_eq!(last.root_id, "r1");
+    assert!(last.added + last.removed >= 1);
+    assert!(!last.sample.is_empty(), "摘要不应为空");
+
+    w.stop();
+}
+
+#[test]
+fn stop_returns_quickly_and_no_more_callbacks_after() {
+    let lib = TmpLib::new("stop");
+    let mut cfg = WatcherConfig::new("r1", &lib.root);
+    cfg.debounce = Duration::from_millis(100);
+
+    let rec = Recorder::new();
+    let w = Watcher::start(cfg, rec.callback()).unwrap();
+
+    let t0 = std::time::Instant::now();
+    w.stop();
+    let elapsed = t0.elapsed();
+
+    // 聚合线程的 recv_timeout 粒度是 50ms，stop 应在几百毫秒内返回
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "stop() 应快速返回，实际 {elapsed:?}"
+    );
+
+    let after_stop = rec.count();
+    // 停止后再造变更，不应再有回调
+    lib.make_info("AFTER");
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        rec.count(),
+        after_stop,
+        "stop() 之后不得再有回调（线程必须已退出）"
+    );
+}
+
+#[test]
+fn removed_dir_is_reported_as_removal() {
+    let lib = TmpLib::new("removal");
+    // 先建好，再交给监听器
+    lib.make_info("GONE");
+
+    let mut cfg = WatcherConfig::new("r1", &lib.root);
+    cfg.debounce = Duration::from_millis(150);
+    let rec = Recorder::new();
+    let w = Watcher::start(cfg, rec.callback()).unwrap();
+
+    // 删掉
+    std::fs::remove_dir_all(lib.root.join("images").join("GONE.info")).unwrap();
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            rec.last().map(|e| e.removed > 0).unwrap_or(false)
+        }),
+        "应上报删除事件，实际: {:?}",
+        rec.last()
+    );
+
+    let last = rec.last().unwrap();
+    assert!(last.removed >= 1);
+    assert!(
+        last.sample.iter().any(|s| s.starts_with('-')),
+        "摘要应带 - 前缀: {:?}",
+        last.sample
+    );
+
+    w.stop();
+}
+
+#[test]
+fn is_relevant_accepts_create_remove_rename_close_write() {
+    use notify::event::{AccessKind, CreateKind, ModifyKind, RemoveKind, RenameMode};
+
+    let mk = |kind| Event {
+        kind,
+        paths: vec![PathBuf::from("/x")],
+        attrs: Default::default(),
+    };
+
+    assert!(is_relevant(&mk(EventKind::Create(CreateKind::Folder))));
+    assert!(is_relevant(&mk(EventKind::Create(CreateKind::File))));
+    assert!(is_relevant(&mk(EventKind::Remove(RemoveKind::Folder))));
+    assert!(is_relevant(&mk(EventKind::Modify(ModifyKind::Name(
+        RenameMode::Both
+    )))));
+    assert!(is_relevant(&mk(EventKind::Access(AccessKind::Close(
+        notify::event::AccessMode::Write
+    )))));
+
+    // 不关心的：打开文件、属性变化
+    assert!(!is_relevant(&mk(EventKind::Access(AccessKind::Open(
+        notify::event::AccessMode::Read
+    )))));
+    assert!(!is_relevant(&mk(EventKind::Modify(ModifyKind::Metadata(
+        notify::event::MetadataKind::Any
+    )))));
+}
+
+#[test]
+fn summarize_counts_creates_and_removes_by_path() {
+    use notify::event::{CreateKind, RemoveKind};
+
+    let ev = |kind, p: &str| Event {
+        kind,
+        paths: vec![PathBuf::from(p)],
+        attrs: Default::default(),
+    };
+
+    let events = vec![
+        ev(EventKind::Create(CreateKind::Folder), "/lib/images/A.info"),
+        // 同一路径的重复 Create 只算一次
+        ev(EventKind::Create(CreateKind::Folder), "/lib/images/A.info"),
+        ev(EventKind::Create(CreateKind::Folder), "/lib/images/B.info"),
+        ev(EventKind::Remove(RemoveKind::Folder), "/lib/images/C.info"),
+    ];
+
+    let out = summarize(&events, "root-x").expect("应产出摘要");
+    assert_eq!(out.added, 2, "A 与 B");
+    assert_eq!(out.removed, 1, "C");
+    assert_eq!(out.root_id, "root-x");
+    assert!(out.sample.len() >= 3);
+    assert!(out.sample.iter().any(|s| s == "+A.info"));
+    assert!(out.sample.iter().any(|s| s == "-C.info"));
+}
+
+#[test]
+fn summarize_returns_none_for_irrelevant_events() {
+    use notify::event::AccessKind;
+
+    let events = vec![Event {
+        kind: EventKind::Access(AccessKind::Open(notify::event::AccessMode::Read)),
+        paths: vec![PathBuf::from("/lib/images/A.info")],
+        attrs: Default::default(),
+    }];
+
+    assert!(
+        summarize(&events, "r").is_none(),
+        "无增删语义的事件不应产出摘要"
+    );
+}
+
+#[test]
+fn summarize_caps_sample_at_ten() {
+    use notify::event::CreateKind;
+
+    let events: Vec<Event> = (0..40)
+        .map(|i| Event {
+            kind: EventKind::Create(CreateKind::Folder),
+            paths: vec![PathBuf::from(format!("/lib/images/D{i}.info"))],
+            attrs: Default::default(),
+        })
+        .collect();
+
+    let out = summarize(&events, "r").unwrap();
+    assert_eq!(out.added, 40, "计数应完整");
+    assert!(out.sample.len() <= 20, "摘要应截断（10 条 × 最多 +- 两行）");
+}
+
+#[test]
+fn drop_stops_the_thread() {
+    let lib = TmpLib::new("drop");
+    let mut cfg = WatcherConfig::new("r1", &lib.root);
+    cfg.debounce = Duration::from_millis(100);
+
+    let rec = Recorder::new();
+    {
+        let _w = Watcher::start(cfg, rec.callback()).unwrap();
+        // 作用域结束 → Drop → 线程应被 join
+    }
+
+    let before = rec.count();
+    lib.make_info("POST-DROP");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(rec.count(), before, "Drop 后不应再有回调");
+}

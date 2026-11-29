@@ -1,0 +1,11 @@
+[package]
+name = "miaopic-plugin-sidecar"
+version = "2.0.0"
+edition = "2021"
+license = "GPL-3.0"
+description = "MiaoPic v2 官方纯 Rust 进程隔离 Sidecar 插件（EXIF/AI 解析 & ImageMagick Tier 2 管理）"
+
+[dependencies]
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

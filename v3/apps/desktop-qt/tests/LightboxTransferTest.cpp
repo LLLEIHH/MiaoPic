@@ -1,0 +1,264 @@
+#include <QClipboard>
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QGuiApplication>
+#include <QImage>
+#include <QQuickWindow>
+#include <QSignalSpy>
+#include <QTemporaryDir>
+#include <QThreadPool>
+#include <QWheelEvent>
+#include <QtTest/QtTest>
+
+#include <cmath>
+
+#include "controllers/AppShellController.h"
+#include "controllers/EngineController.h"
+#include "controllers/ImportController.h"
+#include "controllers/LibraryController.h"
+#include "controllers/MasonryLabController.h"
+#include "controllers/TransferController.h"
+#include "items/MasonryViewportItem.h"
+#include "providers/MediaRegistry.h"
+
+namespace {
+
+bool writePng(const QString& path, int w, int h, const QColor& c) {
+    QImage img(w, h, QImage::Format_RGBA8888);
+    img.fill(c);
+    return img.save(path, "PNG");
+}
+
+QString findFixturePsd() {
+    QDir dir(QCoreApplication::applicationDirPath());
+    for (int i = 0; i < 7; ++i) {
+        const QString cand = dir.filePath(QStringLiteral("test-fixtures/s2_cmyk8.psd"));
+        if (QFileInfo::exists(cand)) {
+            return cand;
+        }
+        const QString cand2 = dir.filePath(QStringLiteral("v2-qt/test-fixtures/s2_cmyk8.psd"));
+        if (QFileInfo::exists(cand2)) {
+            return cand2;
+        }
+        if (!dir.cdUp()) break;
+    }
+    return {};
+}
+
+}  // namespace
+
+class LightboxTransferTest final : public QObject {
+    Q_OBJECT
+
+private slots:
+    void copyBitmapPngAndPsdFallbackPlusDragUrlsAndPreload();
+    void viewportScrollToIndexCentersTargetCardWithZeroDrift();
+    void viewportRightClickEmitsContextMenuAndPreservesMultiSelect();
+    void viewportCtrlWheelZoomsWithoutScrolling();
+};
+
+void LightboxTransferTest::copyBitmapPngAndPsdFallbackPlusDragUrlsAndPreload() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dbPath = tmp.filePath(QStringLiteral("lb-lib/library.db"));
+    const QString imgDir = tmp.filePath(QStringLiteral("src"));
+    QDir().mkpath(imgDir);
+
+    const QString pngPath = imgDir + QStringLiteral("/hero.png");
+    QVERIFY(writePng(pngPath, 160, 90, QColor(42, 130, 210)));
+
+    const QString fixturePsd = findFixturePsd();
+    QVERIFY2(!fixturePsd.isEmpty(), "test-fixtures/sample_cmyk.psd must exist");
+    const QString psdPath = imgDir + QStringLiteral("/cmyk_ref.psd");
+    QVERIFY(QFile::copy(fixturePsd, psdPath));
+
+    miaopic::AppShellController shell(nullptr);
+    shell.initialize(tmp.filePath(QStringLiteral("cfg")));
+    miaopic::EngineController engine(nullptr);
+    QVERIFY(engine.initialize());
+    miaopic::MediaRegistry registry;
+    registry.setCacheRoot(tmp.filePath(QStringLiteral("cache")));
+    QThreadPool pool;
+    pool.setMaxThreadCount(2);
+
+    miaopic::LibraryController lib(nullptr);
+    lib.initialize(&engine, &registry, &shell, tmp.filePath(QStringLiteral("cfg")), false);
+    lib.openLibrary(dbPath, false, false);
+    QTRY_VERIFY_WITH_TIMEOUT(lib.libraryOpen(), 5000);
+
+    miaopic::ImportController imp(nullptr);
+    imp.initialize(&engine, &lib, &shell);
+
+    QSignalSpy impSpy(&imp, &miaopic::ImportController::importCompleted);
+    imp.importPaths({imgDir}, QStringLiteral("indexed"));
+    QTRY_VERIFY_WITH_TIMEOUT(impSpy.count() == 1, 10000);
+    QTRY_COMPARE_WITH_TIMEOUT(lib.countAll(), 2, 5000);
+
+    QString pngId;
+    QString psdId;
+    for (int i = 0; i < lib.currentAssetCount(); ++i) {
+        const QVariantMap m = lib.assetAt(i);
+        QVERIFY(!m.value(QStringLiteral("previewUrl")).toString().isEmpty());
+        if (m.value(QStringLiteral("fileName")).toString() == QStringLiteral("hero.png")) {
+            pngId = m.value(QStringLiteral("id")).toString();
+        } else if (m.value(QStringLiteral("fileName")).toString() == QStringLiteral("cmyk_ref.psd")) {
+            psdId = m.value(QStringLiteral("id")).toString();
+        }
+    }
+    QVERIFY(!pngId.isEmpty() && !psdId.isEmpty());
+
+    miaopic::TransferController transfer(nullptr);
+    transfer.initialize(&lib, &registry, &pool, &shell);
+
+    // 1) 原生 PNG 复制位图到系统剪贴板
+    QSignalSpy copySpy(&transfer, &miaopic::TransferController::copyBitmapCompleted);
+    transfer.copyBitmapToClipboard(pngId);
+    QTRY_VERIFY_WITH_TIMEOUT(copySpy.count() == 1, 5000);
+    QCOMPARE(copySpy.at(0).at(1).toBool(), true);
+    const QImage clipPng = QGuiApplication::clipboard()->image();
+    QVERIFY(!clipPng.isNull());
+    QCOMPARE(clipPng.width(), 160);
+    QCOMPARE(clipPng.height(), 90);
+
+    // 2) 非原生 CMYK PSD 走 Rust 预览解码兜底复制位图
+    transfer.copyBitmapToClipboard(psdId);
+    QTRY_VERIFY_WITH_TIMEOUT(copySpy.count() == 2, 10000);
+    QCOMPARE(copySpy.at(1).at(1).toBool(), true);
+    const QImage clipPsd = QGuiApplication::clipboard()->image();
+    QVERIFY(!clipPsd.isNull());
+    QVERIFY(clipPsd.width() > 0 && clipPsd.height() > 0);
+
+    // 3) 原生拖出原图 URL 构造与离线/无效 ID 防御
+    const QList<QUrl> urls = transfer.buildDragUrls({pngId, psdId, QStringLiteral("missing-id")});
+    QCOMPARE(urls.size(), 2);
+    QVERIFY(QFileInfo::exists(urls.at(0).toLocalFile()));
+    QVERIFY(QFileInfo::exists(urls.at(1).toLocalFile()));
+
+    // 4) 选中/邻近高清预览预解码写入磁盘 + 内存 QImage LRU 缓存（供空格秒开直出）
+    QVERIFY(!transfer.hasCachedPreview(pngId));
+    QVERIFY(!transfer.hasCachedPreview(psdId));
+    QSignalSpy preSpy(&transfer, &miaopic::TransferController::preloadCompleted);
+    transfer.preloadPreviewNeighbors({pngId, psdId});
+    QTRY_VERIFY_WITH_TIMEOUT(preSpy.count() == 2, 10000);
+    QCOMPARE(preSpy.at(0).at(1).toBool(), true);
+    QCOMPARE(preSpy.at(1).at(1).toBool(), true);
+    QVERIFY(transfer.hasCachedPreview(pngId));
+    QVERIFY(transfer.hasCachedPreview(psdId));
+    QImage cachedPng;
+    QVERIFY(registry.lookupPreviewImage(QStringLiteral("asset/") + pngId, &cachedPng));
+    QCOMPARE(cachedPng.width(), 160);
+    QCOMPARE(cachedPng.height(), 90);
+
+    pool.waitForDone();
+    lib.shutdown();
+    engine.shutdown();
+}
+
+void LightboxTransferTest::viewportScrollToIndexCentersTargetCardWithZeroDrift() {
+    miaopic::MasonryLabController lab(nullptr);
+    lab.recompute(1000.0, 200, 4);
+    QVERIFY(lab.buffer() != nullptr);
+    QCOMPARE(lab.buffer()->totalCount(), 200u);
+
+    miaopic::MasonryViewportItem viewport;
+    viewport.setSize(QSizeF(1000.0, 600.0));
+    viewport.setController(&lab);
+
+    constexpr int kTarget = 123;
+    viewport.scrollToIndex(kTarget);
+    QCOMPARE(viewport.selectedIndex(), kTarget);
+
+    const QVariantMap rect = viewport.cardRect(kTarget);
+    const double cardCenterY =
+        rect.value(QStringLiteral("y")).toDouble() + rect.value(QStringLiteral("h")).toDouble() * 0.5;
+    const double viewportCenterY = viewport.scrollY() + viewport.height() * 0.5;
+    QVERIFY2(std::abs(cardCenterY - viewportCenterY) < 2.0,
+             qPrintable(QStringLiteral("Expected centered card: cardCenter=%1, viewCenter=%2")
+                            .arg(cardCenterY)
+                            .arg(viewportCenterY)));
+}
+
+void LightboxTransferTest::viewportRightClickEmitsContextMenuAndPreservesMultiSelect() {
+    miaopic::MasonryLabController lab(nullptr);
+    lab.recompute(960.0, 20, 4);
+    QVERIFY(lab.buffer() != nullptr);
+
+    QQuickWindow win;
+    win.resize(960, 600);
+    win.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&win));
+
+    miaopic::MasonryViewportItem viewport(win.contentItem());
+    viewport.setSize(QSizeF(960.0, 600.0));
+    viewport.setController(&lab);
+    QVERIFY(viewport.acceptedMouseButtons().testFlag(Qt::RightButton));
+
+    QSignalSpy ctxSpy(&viewport, &miaopic::MasonryViewportItem::cardContextMenuRequested);
+    const QVariantMap r0 = viewport.cardRect(0);
+    const QPoint p0(qRound(r0.value(QStringLiteral("x")).toDouble() + 20.0),
+                    qRound(r0.value(QStringLiteral("y")).toDouble() + 20.0));
+    QTest::mouseClick(&win, Qt::RightButton, Qt::NoModifier, p0);
+    QCOMPARE(ctxSpy.count(), 1);
+    QCOMPARE(ctxSpy.at(0).at(0).toInt(), 0);
+    QCOMPARE(viewport.selectedCount(), 1);
+    QCOMPARE(viewport.selectedIndex(), 0);
+
+    // 多选态下右键已选卡片：必须保留多选集合不丢失
+    viewport.selectIndices({0, 1, 2});
+    QCOMPARE(viewport.selectedCount(), 3);
+    const QVariantMap r1 = viewport.cardRect(1);
+    const QPoint p1(qRound(r1.value(QStringLiteral("x")).toDouble() + 20.0),
+                    qRound(r1.value(QStringLiteral("y")).toDouble() + 20.0));
+    QTest::mouseClick(&win, Qt::RightButton, Qt::NoModifier, p1);
+    QCOMPARE(ctxSpy.count(), 2);
+    QCOMPARE(ctxSpy.at(1).at(0).toInt(), 1);
+    QCOMPARE(viewport.selectedCount(), 3);
+    QCOMPARE(viewport.selectedIndex(), 1);
+}
+
+void LightboxTransferTest::viewportCtrlWheelZoomsWithoutScrolling() {
+    miaopic::MasonryLabController lab(nullptr);
+    lab.recompute(960.0, 200, 4);
+    QVERIFY(lab.buffer() != nullptr);
+
+    QQuickWindow win;
+    win.resize(960, 600);
+    win.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&win));
+
+    miaopic::MasonryViewportItem viewport(win.contentItem());
+    viewport.setSize(QSizeF(960.0, 600.0));
+    viewport.setController(&lab);
+    viewport.setScrollY(200.0);
+
+    QSignalSpy zoomSpy(&viewport, &miaopic::MasonryViewportItem::zoomWheelRequested);
+    const QPointF pos(300.0, 240.0);
+
+    // Ctrl + 滚轮向上：触发放大缩略图（steps = +1），且不滚动页面
+    QWheelEvent wheelUp(pos, pos, QPoint(0, 0), QPoint(0, 120), Qt::NoButton,
+                        Qt::ControlModifier, Qt::NoScrollPhase, false);
+    QCoreApplication::sendEvent(&viewport, &wheelUp);
+    QCOMPARE(zoomSpy.count(), 1);
+    QCOMPARE(zoomSpy.at(0).at(0).toInt(), 1);
+    QCOMPARE(viewport.scrollY(), 200.0);
+
+    // Ctrl + 滚轮向下：触发缩小缩略图（steps = -1），且不滚动页面
+    QWheelEvent wheelDown(pos, pos, QPoint(0, 0), QPoint(0, -120), Qt::NoButton,
+                          Qt::ControlModifier, Qt::NoScrollPhase, false);
+    QCoreApplication::sendEvent(&viewport, &wheelDown);
+    QCOMPARE(zoomSpy.count(), 2);
+    QCOMPARE(zoomSpy.at(1).at(0).toInt(), -1);
+    QCOMPARE(viewport.scrollY(), 200.0);
+
+    // 普通滚轮（无 Ctrl）：正常纵向滚动，不触发缩放信号
+    QWheelEvent normalWheel(pos, pos, QPoint(0, 0), QPoint(0, -120), Qt::NoButton,
+                            Qt::NoModifier, Qt::NoScrollPhase, false);
+    QCoreApplication::sendEvent(&viewport, &normalWheel);
+    QCOMPARE(zoomSpy.count(), 2);
+    QVERIFY(viewport.scrollY() > 200.0);
+}
+
+QTEST_MAIN(LightboxTransferTest)
+#include "LightboxTransferTest.moc"

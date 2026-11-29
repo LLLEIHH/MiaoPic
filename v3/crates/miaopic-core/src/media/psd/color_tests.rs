@@ -1,0 +1,216 @@
+use super::*;
+use crate::media::psd::testpsd::{cmyk_black_planes, cmyk_white_planes};
+
+/// 构造纯色平面。
+fn solid_planes(mode: PsdMode, depth: u16, value: u16, n: usize) -> Vec<Vec<u8>> {
+    let ch = mode.base_channels();
+    let bps = (depth as usize) / 8;
+    (0..ch)
+        .map(|_| {
+            let mut p = Vec::with_capacity(n * bps);
+            for _ in 0..n {
+                if bps == 2 {
+                    p.extend_from_slice(&value.to_be_bytes());
+                } else {
+                    p.push(value as u8);
+                }
+            }
+            p
+        })
+        .collect()
+}
+
+// ---------- RGB ----------
+
+#[test]
+fn rgb8_solid_white() {
+    let n = 4usize;
+    let planes = solid_planes(PsdMode::Rgb, 8, 255, n);
+    let rgba = planes_to_srgb_rgba8(&planes, 2, 2, PsdMode::Rgb, 8, false, None).unwrap();
+    assert_eq!(rgba.len(), n * 4);
+    assert_eq!(&rgba[0..4], &[255, 255, 255, 255]);
+}
+
+#[test]
+fn rgb8_solid_color_is_preserved() {
+    let planes = vec![vec![255u8], vec![85u8], vec![0u8]];
+    let rgba = planes_to_srgb_rgba8(&planes, 1, 1, PsdMode::Rgb, 8, false, None).unwrap();
+    assert_eq!(&rgba[0..4], &[255, 85, 0, 255], "应精确保留 #FF5500");
+}
+
+#[test]
+fn rgb8_planar_to_interleaved_is_correct() {
+    // 3 个像素，各通道值不同，验证平面转交错
+    let planes = vec![
+        vec![10u8, 20, 30], // R
+        vec![40u8, 50, 60], // G
+        vec![70u8, 80, 90], // B
+    ];
+    let rgba = planes_to_srgb_rgba8(&planes, 3, 1, PsdMode::Rgb, 8, false, None).unwrap();
+    assert_eq!(&rgba[0..4], &[10, 40, 70, 255]);
+    assert_eq!(&rgba[4..8], &[20, 50, 80, 255]);
+    assert_eq!(&rgba[8..12], &[30, 60, 90, 255]);
+}
+
+#[test]
+fn rgb8_with_alpha_channel() {
+    let planes = vec![
+        vec![100u8, 200],
+        vec![100u8, 200],
+        vec![100u8, 200],
+        vec![0u8, 255], // alpha
+    ];
+    let rgba = planes_to_srgb_rgba8(&planes, 2, 1, PsdMode::Rgb, 8, true, None).unwrap();
+    assert_eq!(rgba[3], 0, "第一个像素 alpha 应为 0");
+    assert_eq!(rgba[7], 255, "第二个像素 alpha 应为 255");
+}
+
+// ---------- 灰度 ----------
+
+#[test]
+fn gray8_replicates_to_rgb() {
+    let planes = vec![vec![128u8, 200]];
+    let rgba = planes_to_srgb_rgba8(&planes, 2, 1, PsdMode::Grayscale, 8, false, None).unwrap();
+    assert_eq!(&rgba[0..3], &[128, 128, 128]);
+    assert_eq!(&rgba[4..7], &[200, 200, 200]);
+}
+
+#[test]
+fn gray16_uses_high_byte() {
+    // 16-bit 大端：0x80 0x00 = 32768 -> 高字节 0x80 = 128
+    let planes = vec![vec![0x80u8, 0x00]];
+    let rgba = planes_to_srgb_rgba8(&planes, 1, 1, PsdMode::Grayscale, 16, false, None).unwrap();
+    assert_eq!(rgba[0], 0x80);
+}
+
+// ---------- CMYK（使用内置 CC0 profile） ----------
+
+/// **核心正确性测试**：PSD 的 CMYK 是反相存储。
+///
+/// 实测真实 PSD 确认：纯白的 Image Data 是**全 255**（255 = 0% 油墨），
+/// 纯黑是 C/M/Y=255 + K=0。因此送入 lcms2 前必须 `255 - v`。
+#[test]
+fn cmyk_white_maps_to_white() {
+    let n = 2;
+    // PSD 里全 255 = 0% 油墨 = 白
+    let planes = cmyk_white_planes(n);
+    let rgba = planes_to_srgb_rgba8(&planes, 2, 1, PsdMode::Cmyk, 8, false, None)
+        .expect("内置 ICC 保证 CMYK 转换可用");
+
+    assert_eq!(rgba.len(), n * 4);
+    assert!(
+        rgba[0] > 240 && rgba[1] > 240 && rgba[2] > 240,
+        "PSD CMYK(255,255,255,255) 应转为白色，实际 {:?}",
+        &rgba[0..3]
+    );
+}
+
+#[test]
+fn cmyk_black_maps_to_dark() {
+    let n = 1usize;
+    // PSD 里 C/M/Y=255, K=0 = 100% 黑油墨 = 黑
+    let planes = cmyk_black_planes(n);
+    let rgba = planes_to_srgb_rgba8(&planes, 1, 1, PsdMode::Cmyk, 8, false, None)
+        .expect("内置 ICC 保证 CMYK 转换可用");
+
+    assert!(
+        rgba[0] < 80 && rgba[1] < 80 && rgba[2] < 80,
+        "PSD CMYK(C=M=Y=255,K=0) 应转为深色，实际 {:?}",
+        &rgba[0..3]
+    );
+}
+
+/// 若漏做反相，纯白会变成纯黑 —— 这个测试专门防止该回退。
+#[test]
+fn cmyk_inversion_prevents_negative_image() {
+    let n = 1;
+    let white = cmyk_white_planes(n);
+    let rgba_white = planes_to_srgb_rgba8(&white, 1, 1, PsdMode::Cmyk, 8, false, None).unwrap();
+
+    let black = cmyk_black_planes(n);
+    let rgba_black = planes_to_srgb_rgba8(&black, 1, 1, PsdMode::Cmyk, 8, false, None).unwrap();
+
+    assert!(
+        rgba_white[0] > rgba_black[0] + 100,
+        "白必须显著亮于黑（若反相错误则相反）：白={} 黑={}",
+        rgba_white[0],
+        rgba_black[0]
+    );
+}
+
+#[test]
+fn cmyk_16bit_white_maps_to_white() {
+    let n = 1;
+    // 16-bit 全 0xFFFF = 0% 油墨 = 白
+    let planes = solid_planes(PsdMode::Cmyk, 16, 0xFFFF, n);
+    let rgba = planes_to_srgb_rgba8(&planes, 1, 1, PsdMode::Cmyk, 16, false, None)
+        .expect("16-bit CMYK 应可转换");
+    assert!(
+        rgba[0] > 240,
+        "16-bit PSD CMYK 全 0xFFFF 应为白，实际 {}",
+        rgba[0]
+    );
+}
+
+#[test]
+fn cmyk_16bit_big_endian_byte_order_is_swapped_for_lcms2() {
+    // 非回文大端值：0xFF00（≈0.4% 油墨，接近白）vs 0x00FF（≈99.6% 油墨，深黑）
+    // 若未交换高低字节，两者亮度会彻底颠倒。
+    let near_white = solid_planes(PsdMode::Cmyk, 16, 0xFF00, 1);
+    let near_black = solid_planes(PsdMode::Cmyk, 16, 0x00FF, 1);
+    let rw = planes_to_srgb_rgba8(&near_white, 1, 1, PsdMode::Cmyk, 16, false, None).unwrap();
+    let rb = planes_to_srgb_rgba8(&near_black, 1, 1, PsdMode::Cmyk, 16, false, None).unwrap();
+    assert!(
+        rw[0] > 235 && rb[0] < 60,
+        "16-bit CMYK 大小端转换错误：near_white={:?}, near_black={:?}",
+        &rw[0..3],
+        &rb[0..3]
+    );
+}
+
+// ---------- 输入校验 ----------
+
+#[test]
+fn rejects_insufficient_channels() {
+    let planes = vec![vec![0u8; 4]]; // RGB 需要 3 个
+    let err = planes_to_srgb_rgba8(&planes, 2, 2, PsdMode::Rgb, 8, false, None).unwrap_err();
+    assert!(matches!(err, ColorError::Transform(_)));
+}
+
+#[test]
+fn rejects_short_channel_buffer() {
+    let planes = vec![vec![0u8; 1], vec![0u8; 1], vec![0u8; 1]]; // 需要 4 字节
+    let err = planes_to_srgb_rgba8(&planes, 2, 2, PsdMode::Rgb, 8, false, None).unwrap_err();
+    assert!(matches!(err, ColorError::Transform(_)));
+    assert!(err.to_string().contains("长度不足"));
+}
+
+#[test]
+fn rejects_zero_dimensions() {
+    let planes = vec![vec![]; 3];
+    let err = planes_to_srgb_rgba8(&planes, 0, 0, PsdMode::Rgb, 8, false, None).unwrap_err();
+    assert!(matches!(err, ColorError::Transform(_)));
+}
+
+#[test]
+fn rejects_unsupported_depth_combo() {
+    let planes = vec![vec![0u8; 8]; 3];
+    let err = planes_to_srgb_rgba8(&planes, 2, 2, PsdMode::Rgb, 32, false, None).unwrap_err();
+    assert!(matches!(err, ColorError::Transform(_)));
+}
+
+#[test]
+fn color_error_maps_to_miao_error() {
+    let e = MiaoError::from(ColorError::MissingProfile("缺 ICC".into()));
+    assert_eq!(e.code(), crate::error::ERR_UNSUPPORTED_FORMAT);
+
+    let e2 = MiaoError::from(ColorError::Transform("坏了".into()));
+    assert_eq!(e2.code(), crate::error::ERR_DECODE_FAILED);
+}
+
+#[test]
+fn intent_and_flags_helpers_are_stable() {
+    // 这些是文档承诺的默认参数，改动需同步更新文档
+    let _ = default_intent();
+    let _ = default_flags();
+}

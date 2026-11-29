@@ -1,0 +1,176 @@
+//! Step 1.7 Phase 1 同步兜底单元测试：
+//! - 托管库相对路径校验与整库搬迁自动重绑
+//! - `.miaopic-lock` 并发拦截 / 只读打开 / 强制接管
+//! - `PRAGMA wal_checkpoint(TRUNCATE)` 刷盘截断 WAL
+
+use std::fs;
+
+use rusqlite::params;
+use tempfile::TempDir;
+
+use super::*;
+use crate::db::lock::LOCK_FILE_NAME;
+use crate::import::{plan_import, run_import, ImportMode, ImportOptions, NoopSink};
+
+/// 最小合法 1×1 PNG（供托管导入实测相对路径）
+fn tiny_png() -> Vec<u8> {
+    let mut img = image::RgbaImage::new(2, 2);
+    img.put_pixel(0, 0, image::Rgba([255, 80, 40, 255]));
+    let mut buf = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+        .unwrap();
+    buf
+}
+
+#[test]
+fn safe_relative_posix_path_rejects_absolute_drive_backslash_and_traversal() {
+    assert!(is_safe_relative_posix_path("images/a3/a3f90123456789ab.png"));
+    assert!(is_safe_relative_posix_path("foo.jpg"));
+
+    assert!(!is_safe_relative_posix_path(""));
+    assert!(!is_safe_relative_posix_path("/images/a.png"));
+    assert!(!is_safe_relative_posix_path("C:/images/a.png"));
+    assert!(!is_safe_relative_posix_path("D:images/a.png"));
+    assert!(!is_safe_relative_posix_path("images\\a3\\a.png"));
+    assert!(!is_safe_relative_posix_path("images/../secret.png"));
+    assert!(!is_safe_relative_posix_path("images/./a.png"));
+}
+
+#[test]
+fn managed_library_stores_strict_relative_paths_and_survives_directory_relocation() {
+    let src_dir = TempDir::new().unwrap();
+    let lib_a = TempDir::new().unwrap();
+    let lib_b = TempDir::new().unwrap();
+
+    let src_img = src_dir.path().join("sample.png");
+    fs::write(&src_img, tiny_png()).unwrap();
+
+    // 在机器 A（lib_a）创建托管库并导入素材
+    let db_a = lib_a.path().join("miaopic.db");
+    let mut db = Db::open(&db_a, OpenMode::ReadWrite).unwrap();
+    migrate(db.conn_mut()).unwrap();
+    let root = crate::db::roots::create(
+        db.conn(),
+        crate::db::roots::NewLibraryRoot {
+            name: "托管主库",
+            root_path: &lib_a.path().to_string_lossy(),
+            volume_id: None,
+            mode: crate::db::roots::RootMode::Managed,
+        },
+    )
+    .unwrap();
+
+    let plan = plan_import(&[src_img.to_string_lossy().into_owned()]).unwrap();
+    let mut opts = ImportOptions::new(root.id.clone(), lib_a.path());
+    opts.mode = ImportMode::Managed;
+    let out = run_import(db.conn_mut(), &plan, &opts, None, &NoopSink, "t1").unwrap();
+    assert_eq!(out.created, 1);
+
+    // 1. 体检报告：100% 相对路径，0 违规
+    let report = verify_managed_relative_paths(db.conn()).unwrap();
+    assert_eq!(report.total_managed_assets, 1);
+    assert_eq!(report.valid_relative_paths, 1);
+    assert!(report.violations.is_empty());
+
+    // 2. 刷盘关闭（模拟网盘/NAS 同步前收尾）
+    db.wal_checkpoint_truncate().unwrap();
+    db.close().unwrap();
+
+    // 3. 把整个托管库目录复制到机器 B 的新路径（lib_b）
+    copy_dir_recursive(lib_a.path(), lib_b.path());
+    let db_b = lib_b.path().join("miaopic.db");
+
+    // 在机器 B 打开库：自动重绑 managed 根路径
+    let db2 = Db::open(&db_b, OpenMode::ReadWrite).unwrap();
+    let rebound = rebind_managed_roots_to_dir(db2.conn(), lib_b.path()).unwrap();
+    assert_eq!(rebound, 1);
+
+    let cards = crate::db::query_assets(db2.conn(), &crate::db::AssetQuery::default()).unwrap();
+    assert_eq!(cards.len(), 1);
+    assert!(
+        std::path::Path::new(&cards[0].abs_path).is_file(),
+        "搬迁到新目录后托管素材应可直接访问，实际: {}",
+        cards[0].abs_path
+    );
+    db2.close().unwrap();
+}
+
+#[test]
+fn wal_checkpoint_truncate_flushes_wal_to_zero_bytes() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("miaopic.db");
+
+    {
+        let mut db = Db::open(&db_path, OpenMode::ReadWrite).unwrap();
+        migrate(db.conn_mut()).unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO library_roots (id,name,root_path,mode,is_offline,created_at,updated_at)
+                 VALUES ('r1','测试','D:/x','managed',0,1,1)",
+                params![],
+            )
+            .unwrap();
+    }
+
+    let stats = checkpoint_truncate(&db_path).unwrap();
+    assert_eq!(stats.busy, 0, "无其它持锁连接时 checkpoint 不应阻塞");
+    assert_eq!(stats.wal_size_bytes, 0, "TRUNCATE 后 -wal 应被截断为 0 字节");
+}
+
+#[test]
+fn lifecycle_lock_blocks_concurrent_open_supports_readonly_and_takeover() {
+    // 使用独立临时目录并显式清理全局注册表，避免与其他测试并行干扰
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("miaopic.db");
+    {
+        let mut db = Db::open(&db_path, OpenMode::ReadWrite).unwrap();
+        migrate(db.conn_mut()).unwrap();
+    }
+
+    // 模拟另一个客户端先写入了 .miaopic-lock
+    let external_lock = LibraryLock::acquire(tmp.path(), false).unwrap();
+    assert!(tmp.path().join(LOCK_FILE_NAME).exists());
+
+    // 1. 常规读写打开必须被 ERR_DB_LOCKED 拦截
+    let err = open_library(&db_path, false, false).unwrap_err();
+    assert_eq!(err.code(), crate::error::ERR_DB_LOCKED);
+
+    // 2. 选择「只读打开」应成功且不覆盖外部锁
+    let ro = open_library(&db_path, true, false).unwrap();
+    assert!(ro.read_only);
+    assert!(ro.lock_owner.is_some());
+    assert!(is_current_read_only());
+
+    // 3. 选择「强制接管」应成功写入新锁并切换为读写模式
+    let rw = open_library(&db_path, false, true).unwrap();
+    assert!(!rw.read_only);
+    assert!(!is_current_read_only());
+
+    // 4. 关闭库执行 checkpoint 并释放锁
+    let stats = close_library(Some(&db_path)).unwrap();
+    assert_eq!(stats.busy, 0);
+    assert!(!tmp.path().join(LOCK_FILE_NAME).exists());
+
+    // 外部旧锁 Drop 不会出错
+    drop(external_lock);
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        // 跳过 -wal / -shm / 锁文件，模拟仅同步主库与 images 的干净快照
+        if name_str.ends_with("-wal") || name_str.ends_with("-shm") || name_str == LOCK_FILE_NAME {
+            continue;
+        }
+        let target = dst.join(&name);
+        if entry.path().is_dir() {
+            copy_dir_recursive(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}

@@ -1,0 +1,109 @@
+// HueExplorerBar.qml — Monolith Glass 跨目录 CIELAB 色相探索悬浮条
+pragma ComponentBehavior: Bound
+
+import QtQuick
+import QtQuick.Layouts
+import MiaoPic
+
+Item {
+    id: hueBar
+
+    property Item backdropSource: null
+
+    signal colorChosen(string colorToken)
+    signal clearRequested()
+
+    implicitHeight: 38
+    height: 38
+
+    GlassSurface {
+        anchors.fill: parent
+        backdropSource: hueBar.backdropSource
+        tintColor: Theme.glassHud
+        borderColor: Theme.borderHud
+        cornerRadius: Theme.radiusSearch
+        enableShadow: true
+    }
+
+    RowLayout {
+        anchors.fill: parent
+        anchors.leftMargin: 12
+        anchors.rightMargin: 10
+        spacing: 8
+
+        MText {
+            text: "色相探索"
+            color: Theme.textMuted
+            fontSize: 10
+            fontWeight: 600
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 5
+
+            Repeater {
+                model: SearchController.colorPresets
+                delegate: Rectangle {
+                    id: swItem
+                    required property var modelData
+                    readonly property string cname: String(swItem.modelData.name || "")
+                    readonly property string chex: String(swItem.modelData.hex || "")
+
+                    Layout.fillWidth: true
+                    Layout.maximumWidth: 66
+                    implicitHeight: 22
+                    radius: Theme.radiusXs
+                    color: swHover.containsMouse ? Theme.bgHover : Theme.bgChip
+                    border.width: 1
+                    border.color: swHover.containsMouse ? Theme.borderStrong : Theme.borderSubtle
+
+                    Row {
+                        anchors.centerIn: parent
+                        spacing: 4
+
+                        Rectangle {
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: 10
+                            height: 10
+                            radius: 5
+                            color: swItem.chex.length > 0 ? swItem.chex : Theme.accent
+                            border.width: 1
+                            border.color: Theme.borderSubtle
+                        }
+
+                        MText {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: swItem.cname
+                            color: Theme.textPrimary
+                            fontSize: 10
+                        }
+                    }
+
+                    MouseArea {
+                        id: swHover
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: hueBar.colorChosen("C=" + swItem.cname)
+                    }
+                }
+            }
+        }
+
+        MButton {
+            visible: LibraryController.searchActive
+            text: "重置"
+            compact: true
+            variant: "ghost"
+            onClicked: hueBar.clearRequested()
+        }
+
+        MIconButton {
+            iconText: "✕"
+            tooltipText: "收起色相探索条"
+            buttonSize: 22
+            onClicked: AppShellController.hueExplorerOpen = false
+        }
+    }
+}

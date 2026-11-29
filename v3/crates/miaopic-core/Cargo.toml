@@ -1,0 +1,88 @@
+[package]
+name = "miaopic-core"
+version = "0.1.0"
+description = "MiaoPic 纯 Rust 核心引擎：数据库、媒体管线、色彩、检索、排版、白板、监听、同步（架构无关）"
+license = "GPL-3.0"
+edition = "2021"
+rust-version = "1.82"
+
+[lib]
+name = "miaopic_core"
+crate-type = ["rlib"]
+
+[dependencies]
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
+
+# SQLite：必须 bundled（AGENTS.md 红线：禁止依赖系统 SQLite 动态库）。
+# FTS5 在 rusqlite 0.43 已不是独立 feature —— libsqlite3-sys 的 bundled
+# 构建默认就带 -DSQLITE_ENABLE_FTS5，因此 `bundled` 即包含 FTS5 支持。
+rusqlite = { version = "0.43", features = ["bundled"] }
+ulid = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+parking_lot = "0.12"
+
+# ---- 媒体管线（Step 0.3a Tier 1 纯 Rust 通道）----
+# 图像解码：PNG/JPEG/WebP/GIF/BMP/TIFF/Radiance HDR 等常规与 HDR 格式
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "jpeg",
+    "webp",
+    "gif",
+    "bmp",
+    "tiff",
+    "hdr",
+] }
+# HDR 原生底层依赖（均已在 workspace 依赖树中，零新增外部包）
+png = "0.18"
+tiff = "0.11"
+half = "2"
+flate2 = "1"
+zune-jpeg = "0.5"
+# 高质量重采样（Lanczos3），纯 Rust
+fast_image_resize = "6"
+# WebP 编码。注意：libwebp-sys 在 clang-cl 下需 CFLAGS="-msse4.1 -mssse3"，
+# 详见 docs/BUILD.md 与 docs/step-0.3-deps-validation.md
+webp = "0.3"
+# SVG 栅格化（纯 Rust）
+resvg = "0.50"
+# PSD：仅用于 8-bit RGB 快路径；CMYK 与 16-bit 走自研原生解码
+# （见 media/psd/，遵循 docs/PSD Image Data Section 原生解码.md）
+psd = "0.3"
+# ICC 色彩管理（C 库）：CMYK/广色域 -> sRGB 需要真实 ICC profile，
+# lcms2 的 CMYK 支持比纯 Rust 的 qcms 更完整
+lcms2 = "6"
+# ICC 色彩管理（纯 Rust，用于非 PSD 的广色域图像）
+qcms = "0.3"
+# 内容哈希：去重、缓存分片、CAS（Phase 2）
+blake3 = "1"
+# CPU 并行：批量缩略图生成
+rayon = "1"
+
+# ---- 中文分词（Step 1.4：Omni-Bar 检索）----
+# 硬需求：`assets_fts` 用 unicode61 分词器，不切中文 ——
+# 实测 `MATCH '赛博朋克'` 查不到「赛博朋克风格」（整个短语是一个 token）。
+# 接入 jieba 后，**写入与查询两侧都先切词再交给 FTS5**，
+# 索引内容形如「赛博朋克 风格」，前缀词即可命中。
+#
+# `default-dict` 把 5MB 词典以 deflate 编译进二进制（不在运行时读文件），
+# 因此离线安装包不需要额外携带词表。
+jieba-rs = "0.11"
+
+# ---- 目录监听（Step 1.2：索引库增量感知）----
+# 跨平台文件系统事件（Windows 走 ReadDirectoryChangesW）。
+# 默认特性即可满足需求；不启用 `serde`（事件不走 JSON）。
+notify = "9"
+
+[target.'cfg(windows)'.dependencies]
+# Windows Job Object 崩溃/超时进程树强杀隔离（Step 2.1 Sidecar 插件宿主）
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }
+tempfile = "3"

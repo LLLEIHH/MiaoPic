@@ -1,0 +1,8 @@
+# MiaoPic v3 构建产物与本地运行缓存（不入库）
+build/
+target/
+*.db
+*.db-wal
+*.db-shm
+.miaopic-lock
+*.log

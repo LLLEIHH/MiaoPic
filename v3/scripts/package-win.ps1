@@ -1,0 +1,353 @@
+﻿<#
+.SYNOPSIS
+    MiaoPic v2 Windows x64 一键生产打包脚本（Step 1.7）。
+.DESCRIPTION
+    执行完整发布流水线：
+      1. cargo build --release -p miaopic-ffi -p miaopic-installer
+      2. cmake --preset windows-msvc-release && cmake --build --preset windows-msvc-release --target MiaoPic
+      3. windeployqt 最小 Qt 6 Quick 运行时裁剪 + 按需 QML 模块部署 + 隔离 qt.conf
+      4. 打包双可变字体（assets/fonts/，独立文件供运行期零拷贝 mmap）、图标与 ImageMagick 策略
+      5. 调用 miaopic-installer.exe --pack 生成单文件 MiaoPic-Setup-win-x64.exe
+#>
+[CmdletBinding()]
+param(
+    [switch]$SkipBuild,
+    [string]$QtRoot = "",
+    [string]$OutDir = "",
+    [int]$MaxInstallerMb = 45
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$V2Root = (Resolve-Path (Join-Path $ScriptDir "..")).Path
+$RepoRoot = (Resolve-Path (Join-Path $V2Root "..")).Path
+
+if ([string]::IsNullOrWhiteSpace($QtRoot)) {
+    if (-not [string]::IsNullOrWhiteSpace($env:QT_ROOT) -and (Test-Path $env:QT_ROOT)) {
+        $QtRoot = $env:QT_ROOT
+    } elseif (Test-Path "C:\Qt\6.8.3\msvc2022_64") {
+        $QtRoot = "C:\Qt\6.8.3\msvc2022_64"
+    } else {
+        throw "未找到 Qt 6 SDK，请通过 -QtRoot 或环境变量 QT_ROOT 指定路径。"
+    }
+}
+$QtBinDir = Join-Path $QtRoot "bin"
+$QtQmlDir = Join-Path $QtRoot "qml"
+$WinDeployQt = Join-Path $QtBinDir "windeployqt.exe"
+if (-not (Test-Path $WinDeployQt)) {
+    throw "未找到 windeployqt.exe：$WinDeployQt"
+}
+
+if ([string]::IsNullOrWhiteSpace($OutDir)) {
+    $OutDir = Join-Path $V2Root "dist"
+}
+$StageDir = Join-Path $OutDir "win-unpacked"
+$SetupExe = Join-Path $OutDir "MiaoPic-Setup-win-x64.exe"
+$PreviewDir = Join-Path $OutDir "installer-preview"
+
+function Invoke-Step {
+    param([string]$Title, [scriptblock]$Action)
+    Write-Host ""
+    Write-Host "==> $Title" -ForegroundColor Cyan
+    & $Action
+}
+
+function Find-VsDevVars {
+    $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+    if (-not (Test-Path $vswhere)) {
+        throw "未找到 vswhere.exe，无法初始化 MSVC x64 编译环境。"
+    }
+    $vsPath = & $vswhere -latest -property installationPath
+    if ([string]::IsNullOrWhiteSpace($vsPath)) {
+        throw "未检测到 Visual Studio 安装路径。"
+    }
+    $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+    if (-not (Test-Path $vcvars)) {
+        throw "未找到 vcvars64.bat：$vcvars"
+    }
+    return @{ VsPath = $vsPath; VcVars = $vcvars }
+}
+
+function Copy-MsvcRuntimeDlls {
+    param([string]$DestDir)
+    $dllNames = @(
+        "vcruntime140.dll",
+        "vcruntime140_1.dll",
+        "msvcp140.dll",
+        "msvcp140_1.dll",
+        "msvcp140_2.dll"
+    )
+    $searchDirs = @()
+    $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path $vswhere) {
+        $vsPath = & $vswhere -latest -property installationPath
+        if (-not [string]::IsNullOrWhiteSpace($vsPath)) {
+            $redistBase = Join-Path $vsPath "VC\Redist\MSVC"
+            if (Test-Path $redistBase) {
+                $crtDirs = Get-ChildItem -Path $redistBase -Directory -ErrorAction SilentlyContinue |
+                    Sort-Object Name -Descending |
+                    ForEach-Object {
+                        Get-ChildItem -Path (Join-Path $_.FullName "x64") -Directory -Filter "Microsoft.VC*.CRT" -ErrorAction SilentlyContinue
+                    }
+                foreach ($d in $crtDirs) {
+                    $searchDirs += $d.FullName
+                }
+            }
+        }
+    }
+    $searchDirs += "$env:SystemRoot\System32"
+
+    $copied = @()
+    foreach ($name in $dllNames) {
+        foreach ($dir in $searchDirs) {
+            $src = Join-Path $dir $name
+            if (Test-Path $src) {
+                Copy-Item -Path $src -Destination (Join-Path $DestDir $name) -Force
+                $copied += $name
+                break
+            }
+        }
+    }
+    Write-Host ("  已内置 MSVC CRT 运行时 ({0} 项): {1}" -f $copied.Count, ($copied -join ", "))
+}
+
+function Deploy-MinimalQmlModules {
+    param([string]$QtQmlRoot, [string]$DestQmlRoot)
+
+    # 与 main.cpp（QQuickStyle::setStyle("Basic")）及所有 QML import 严格对齐，
+    # 剔除未使用的 Material / Universal / Fusion / Imagine / FluentWinUI3 / Windows 风格与调试符号。
+    $requiredModules = @(
+        "QtQml",
+        "QtQml\Models",
+        "QtQml\WorkerScript",
+        "QtQuick",
+        "QtQuick\Effects",
+        "QtQuick\Window",
+        "QtQuick\Layouts",
+        "QtQuick\Templates",
+        "QtQuick\Controls",
+        "QtQuick\Controls\impl",
+        "QtQuick\Controls\Basic",
+        "QtQuick\Controls\Basic\impl",
+        "QtQuick\Dialogs",
+        "QtQuick\Dialogs\quickimpl",
+        "Qt\labs\folderlistmodel"
+    )
+
+    $deployedPlugins = @()
+    foreach ($mod in $requiredModules) {
+        $srcMod = Join-Path $QtQmlRoot $mod
+        if (-not (Test-Path $srcMod)) {
+            throw "缺少必需的 Qt QML 模块目录：$srcMod"
+        }
+        $dstMod = Join-Path $DestQmlRoot $mod
+        New-Item -ItemType Directory -Force -Path $dstMod | Out-Null
+
+        Get-ChildItem -Path $srcMod -File | ForEach-Object {
+            $name = $_.Name
+            $ext = $_.Extension.ToLowerInvariant()
+            # 跳过 Debug DLL、PDB、静态类型元数据，仅保留 qmldir 与 Release 插件 DLL
+            if ($ext -eq ".pdb" -or $ext -eq ".qmltypes" -or $ext -eq ".lib" -or $ext -eq ".prl") {
+                return
+            }
+            if ($ext -eq ".dll" -and $name -match 'd\.dll$') {
+                return
+            }
+            if ($ext -eq ".qml" -and $mod -eq "QtQuick\Controls\Basic") {
+                # Qt6QuickControls2Basic.dll 已内置 QML 编译资源（prefer :/qt-project.org/imports/...）
+                return
+            }
+            $dstFile = Join-Path $dstMod $name
+            Copy-Item -Path $_.FullName -Destination $dstFile -Force
+            if ($ext -eq ".dll") {
+                $deployedPlugins += $dstFile
+            }
+        }
+    }
+    return $deployedPlugins
+}
+
+# -----------------------------------------------------------------------------
+# 1. 编译 Release 产物（Rust FFI + 自绘安装器 + Qt 6 Desktop）
+# -----------------------------------------------------------------------------
+if (-not $SkipBuild) {
+    $vendorDir = Join-Path $RepoRoot ".cargo-vendor"
+    $cargoArgs = @("build", "--release", "-p", "miaopic-ffi", "-p", "miaopic-plugin-sidecar", "-p", "miaopic-installer")
+    if ((Test-Path $vendorDir) -and [string]::IsNullOrWhiteSpace($env:MIAOPIC_NO_VENDOR)) {
+        $vendorNorm = $vendorDir.Replace("\", "/")
+        $cargoArgs += @("--config", "source.crates-io.replace-with='vendored-sources'")
+        $cargoArgs += @("--config", "source.vendored-sources.directory='$vendorNorm'")
+    }
+
+    Invoke-Step "构建 Rust Release (miaopic-ffi + miaopic-plugin-sidecar + miaopic-installer)" {
+        Push-Location $V2Root
+        try {
+            & cargo @cargoArgs
+            if ($LASTEXITCODE -ne 0) {
+                throw "cargo build --release 失败（退出码 $LASTEXITCODE）。"
+            }
+        } finally {
+            Pop-Location
+        }
+    }
+
+    Invoke-Step "构建 Qt 6 Release (windows-msvc-release / MiaoPic.exe)" {
+        $vs = Find-VsDevVars
+        # 强制英文 VSLANG=1033 并执行 --clean-first，避免中文 MSVC /showIncludes 导致头文件变更后增量 .obj ABI 错配
+        $cmdLine = "set VSLANG=1033 && call `"$($vs.VcVars)`" && cd /d `"$V2Root`" && cmake --preset windows-msvc-release -DMIAOPIC_BUILD_TESTS=OFF -DMIAOPIC_SKIP_CARGO_BUILD=ON && cmake --build --preset windows-msvc-release --clean-first --target MiaoPic"
+        & cmd.exe /c $cmdLine
+        if ($LASTEXITCODE -ne 0) {
+            throw "cmake Release 构建失败（退出码 $LASTEXITCODE）。"
+        }
+    }
+}
+
+$AppExeSrc = Join-Path $V2Root "build\windows-msvc-release\apps\desktop-qt\MiaoPic.exe"
+$FfiDllSrc = Join-Path $V2Root "target\release\miaopic_ffi.dll"
+$SidecarExeSrc = Join-Path $V2Root "target\release\miaopic-plugin-sidecar.exe"
+$InstallerStub = Join-Path $V2Root "target\release\miaopic-installer.exe"
+
+foreach ($req in @($AppExeSrc, $FfiDllSrc, $SidecarExeSrc, $InstallerStub)) {
+    if (-not (Test-Path $req)) {
+        throw "缺少必需构建产物：$req"
+    }
+}
+
+# -----------------------------------------------------------------------------
+# 2. 组装干净的 staging 目录并执行 windeployqt 最小裁剪
+# -----------------------------------------------------------------------------
+Invoke-Step "准备部署目录并复制核心程序与外部资源" {
+    if (Test-Path $StageDir) {
+        Remove-Item -Recurse -Force $StageDir
+    }
+    New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
+
+    Copy-Item -Path $AppExeSrc -Destination (Join-Path $StageDir "MiaoPic.exe") -Force
+    Copy-Item -Path $FfiDllSrc -Destination (Join-Path $StageDir "miaopic_ffi.dll") -Force
+    Copy-Item -Path $SidecarExeSrc -Destination (Join-Path $StageDir "miaopic-plugin-sidecar.exe") -Force
+
+    # 部署官方 Sidecar 插件清单（EXIF/AI 与 ImageMagick Tier 2）
+    $officialPluginsSrc = Join-Path $V2Root "plugins-official"
+    if (-not (Test-Path $officialPluginsSrc)) {
+        throw "缺少官方插件清单目录：$officialPluginsSrc"
+    }
+    Copy-Item -Path $officialPluginsSrc -Destination (Join-Path $StageDir "plugins-official") -Recurse -Force
+
+    # 双可变字体严禁内嵌二进制，必须以独立文件随包分发供 Rust memmap2 运行期零拷贝映射
+    $dstFonts = Join-Path $StageDir "assets\fonts"
+    New-Item -ItemType Directory -Force -Path $dstFonts | Out-Null
+    Copy-Item -Path (Join-Path $V2Root "assets\fonts\*.ttf") -Destination $dstFonts -Force
+
+    $dstIcons = Join-Path $StageDir "assets\icons"
+    New-Item -ItemType Directory -Force -Path $dstIcons | Out-Null
+    Copy-Item -Path (Join-Path $V2Root "assets\icons\miaopic.ico") -Destination $dstIcons -Force
+
+    $dstIm = Join-Path $StageDir "assets\imagemagick"
+    New-Item -ItemType Directory -Force -Path $dstIm | Out-Null
+    Copy-Item -Path (Join-Path $V2Root "assets\imagemagick\policy.xml") -Destination $dstIm -Force
+
+    Copy-MsvcRuntimeDlls -DestDir $StageDir
+}
+
+Invoke-Step "运行 windeployqt 并按需裁剪最小 Qt 6 运行时" {
+    $qmlPluginDlls = Deploy-MinimalQmlModules -QtQmlRoot $QtQmlDir -DestQmlRoot (Join-Path $StageDir "qml")
+
+    $oldPath = $env:PATH
+    $env:PATH = "$QtBinDir;$oldPath"
+    try {
+        # 对主程序与所有已部署的 QML 插件 DLL 执行 windeployqt，自动补全传递依赖 DLL
+        $deployTargets = @((Join-Path $StageDir "MiaoPic.exe")) + $qmlPluginDlls
+        & $WinDeployQt `
+            --release `
+            --no-translations `
+            --no-opengl-sw `
+            --no-system-d3d-compiler `
+            --no-system-dxc-compiler `
+            --no-compiler-runtime `
+            --dir $StageDir `
+            @deployTargets
+        if ($LASTEXITCODE -ne 0) {
+            throw "windeployqt 失败（退出码 $LASTEXITCODE）。"
+        }
+    } finally {
+        $env:PATH = $oldPath
+    }
+
+    # 裁剪 Release 运行期不需要的调试、网络 TLS、触控台与多余图像解码插件
+    # （图片解码与缩略图由 Rust miaopic-core 直出 RGBA8888，仅保留基础 ICO/PNG/JPEG/WebP）
+    $pruneDirs = @(
+        "qmltooling",
+        "tls",
+        "networkinformation",
+        "generic",
+        "iconengines"
+    )
+    foreach ($d in $pruneDirs) {
+        $p = Join-Path $StageDir $d
+        if (Test-Path $p) {
+            Remove-Item -Recurse -Force $p
+        }
+    }
+    $pruneFiles = @(
+        "imageformats\qicns.dll",
+        "imageformats\qtga.dll",
+        "imageformats\qtiff.dll",
+        "imageformats\qwbmp.dll"
+    )
+    foreach ($f in $pruneFiles) {
+        $p = Join-Path $StageDir $f
+        if (Test-Path $p) {
+            Remove-Item -Force $p
+        }
+    }
+
+    # 锁定运行期 Qt 查找路径至安装目录自身，彻底隔绝宿主机 Qt SDK 干扰
+    $qtConf = "[Paths]`r`nPrefix = .`r`nPlugins = .`r`nQmlImports = qml`r`n"
+    [System.IO.File]::WriteAllText((Join-Path $StageDir "qt.conf"), $qtConf, [System.Text.UTF8Encoding]::new($false))
+}
+
+# -----------------------------------------------------------------------------
+# 3. 封装单文件自绘安装包 MiaoPic-Setup-win-x64.exe
+# -----------------------------------------------------------------------------
+Invoke-Step "封装单文件自绘安装包 (miaopic-installer --pack)" {
+    New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+    if (Test-Path $SetupExe) {
+        Remove-Item -Force $SetupExe
+    }
+    $proc = Start-Process -FilePath $InstallerStub -ArgumentList @("--pack", "`"$StageDir`"", "`"$SetupExe`"") -Wait -PassThru
+    $packLog = [System.IO.Path]::ChangeExtension($SetupExe, ".pack.txt")
+    if (Test-Path $packLog) {
+        Write-Host "  打包日志: $(Get-Content $packLog -Raw)"
+    }
+    if ($proc.ExitCode -ne 0 -or -not (Test-Path $SetupExe)) {
+        throw "miaopic-installer --pack 失败（退出码 $($proc.ExitCode)）。"
+    }
+
+    # 生成 4 张高分安装界面预览图供视觉验收
+    $prevProc = Start-Process -FilePath $InstallerStub -ArgumentList @("--preview-screenshots", "`"$PreviewDir`"") -Wait -PassThru
+    if ($prevProc.ExitCode -ne 0) {
+        Write-Warning "生成安装器预览截图失败（退出码 $($prevProc.ExitCode)），跳过。"
+    }
+}
+
+# -----------------------------------------------------------------------------
+# 4. 体积报告与红线校验
+# -----------------------------------------------------------------------------
+$stageFiles = Get-ChildItem -Path $StageDir -Recurse -File
+$stageBytes = ($stageFiles | Measure-Object Length -Sum).Sum
+$setupBytes = (Get-Item $SetupExe).Length
+$setupMb = [math]::Round($setupBytes / 1MB, 2)
+$stageMb = [math]::Round($stageBytes / 1MB, 2)
+
+Write-Host ""
+Write-Host "================ 打包摘要 ================" -ForegroundColor Green
+Write-Host ("  Staging 目录 : {0} ({1} 文件, {2:N2} MB)" -f $StageDir, $stageFiles.Count, $stageMb)
+Write-Host ("  单文件安装包 : {0} ({1:N2} MB)" -f $SetupExe, $setupMb)
+Write-Host ("  体积红线目标 : <= {0} MB" -f $MaxInstallerMb)
+Write-Host "==========================================" -ForegroundColor Green
+
+if ($setupMb -gt $MaxInstallerMb) {
+    throw "安装包体积 ${setupMb} MB 超出目标上限 ${MaxInstallerMb} MB！"
+}
