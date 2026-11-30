@@ -66,9 +66,9 @@ Window {
         lightbox.openAt(idx)
     }
 
-    // 16:9 宽屏桌面默认比例
-    width: 1440
-    height: 810
+    // 默认启动尺寸：4K 分辨率下 2200×1600，其他分辨率按屏幕比例等比缩放
+    width: AppShellController.defaultWindowWidth
+    height: AppShellController.defaultWindowHeight
     minimumWidth: 900
     minimumHeight: 540
     visible: true

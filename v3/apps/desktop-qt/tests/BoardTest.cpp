@@ -116,8 +116,37 @@ void BoardTest::boardCrudAlignNormalizeUndoExportBSearchAndReverseRefDegrade() {
     const QVariantMap img0InFrame = findNode(board.nodes(), img0Id);
     QCOMPARE(img0InFrame.value(QStringLiteral("parentId")).toString(), frmId);
     QVERIFY(std::abs(img0InFrame.value(QStringLiteral("wx")).toDouble() - 140.0) < 1e-4);
+    QCOMPARE(img0InFrame.value(QStringLiteral("previewUrl")).toString(),
+             QStringLiteral("image://miaopic-preview/asset/") + a0);
+    QVERIFY(img0InFrame.value(QStringLiteral("naturalWidth")).toDouble() >= 100.0);
 
-    // 跨 Frame 对齐：选 img0（在 frmId 内，wx=140）与 txtId（根画布，wx=800）左对齐 → 均落到 wx=140
+    // 5) 验证 BoardNodesModel 在拖拽移动与八方向调整大小时不触发 modelReset，且文字节点可移动/调大小
+    QSignalSpy modelResetSpy(board.nodesModel(), &QAbstractItemModel::modelReset);
+    QSignalSpy dataChangedSpy(board.nodesModel(), &QAbstractItemModel::dataChanged);
+    board.beginTransform({txtId});
+    board.moveNodesInMemory({txtId}, 45.0, -30.0);
+    board.setNodeRectInMemory(txtId, 820.0, 150.0, 360.0, 180.0);
+    board.finishTransform(false);
+    QCOMPARE(modelResetSpy.count(), 0);
+    QVERIFY(dataChangedSpy.count() >= 2);
+    const QVariantMap movedTxt = findNode(board.nodes(), txtId);
+    QVERIFY(std::abs(movedTxt.value(QStringLiteral("wx")).toDouble() - 820.0) < 1e-4);
+    QVERIFY(std::abs(movedTxt.value(QStringLiteral("wy")).toDouble() - 150.0) < 1e-4);
+    QVERIFY(std::abs(movedTxt.value(QStringLiteral("width")).toDouble() - 360.0) < 1e-4);
+    QVERIFY(std::abs(movedTxt.value(QStringLiteral("height")).toDouble() - 180.0) < 1e-4);
+
+    // 5b) 小画板内部框选多张图片：不反向选中小画板自身，仅选中内部图片
+    board.reparentNode(img1Id, frmId);
+    board.selectNodesInWorldRect(130.0, 110.0, 520.0, 320.0, false, frmId);
+    QVERIFY(!board.selectedNodeIds().contains(frmId));
+    QVERIFY(board.selectedNodeIds().contains(img0Id));
+    QVERIFY(board.selectedNodeIds().contains(img1Id));
+
+    // 从外部画布大范围框选覆盖整个小画板（未传 excludeFrameId）：可正常选中小画板
+    board.selectNodesInWorldRect(50.0, 20.0, 720.0, 560.0, false);
+    QVERIFY(board.selectedNodeIds().contains(frmId));
+
+    // 跨 Frame 对齐：选 img0（在 frmId 内，wx=140）与 txtId（根画布，wx=820）左对齐 → 均落到 wx=140
     board.selectNode(img0Id, false);
     board.selectNode(txtId, true);
     board.alignSelected(QStringLiteral("left"));

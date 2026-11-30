@@ -215,6 +215,21 @@ void BoardController::resizeNodeInMemory(const QString& nodeId, double newW, dou
     scheduleDirtyFlush();
 }
 
+void BoardController::setNodeRectInMemory(const QString& nodeId, double newWx, double newWy,
+                                          double newW, double newH) {
+    const int idx = findNodeIndex(nodeId);
+    if (idx < 0) return;
+    BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
+    const QPointF parentW = n.parentId.isEmpty() ? QPointF(0.0, 0.0) : computeWorldPos(n.parentId);
+    n.x = newWx - parentW.x();
+    n.y = newWy - parentW.y();
+    n.width = std::max(40.0, newW);
+    n.height = std::max(40.0, newH);
+    markDirtyUpsert(n.id);
+    rebuildNodesVariant();
+    scheduleDirtyFlush();
+}
+
 void BoardController::finishTransform(bool tryAutoReparent) {
     if (m_transformBefore.isEmpty()) {
         flushDirtyPatch();
@@ -285,12 +300,23 @@ void BoardController::selectNode(const QString& nodeId, bool additive) {
 }
 
 void BoardController::selectNodesInWorldRect(double wx, double wy, double ww, double wh,
-                                             bool additive) {
+                                             bool additive, const QString& excludeFrameId) {
     QStringList next = additive ? m_selectedIds : QStringList{};
     const double rx2 = wx + ww;
     const double ry2 = wy + wh;
     for (const BoardNodeItemData& n : m_nodes) {
+        if (!excludeFrameId.isEmpty() && n.id == excludeFrameId) {
+            continue;
+        }
         const QPointF w = computeWorldPos(n.id);
+        if (n.nodeType == QStringLiteral("frame")) {
+            // 若框选矩形完全位于某个小画板内部，仅框选内部素材，不反向选中该小画板自身
+            const bool marqueeInsideFrame =
+                (wx >= w.x() && rx2 <= w.x() + n.width && wy >= w.y() && ry2 <= w.y() + n.height);
+            if (marqueeInsideFrame) {
+                continue;
+            }
+        }
         const bool overlaps =
             (w.x() < rx2 && w.x() + n.width > wx && w.y() < ry2 && w.y() + n.height > wy);
         if (overlaps && !next.contains(n.id)) {

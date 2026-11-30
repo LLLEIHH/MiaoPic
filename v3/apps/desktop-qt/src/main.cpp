@@ -181,6 +181,14 @@ int main(int argc, char* argv[]) {
             if (!appIcon.isNull()) {
                 mainWindow->setIcon(appIcon);
             }
+            if (const QScreen* scr =
+                    mainWindow->screen() != nullptr ? mainWindow->screen()
+                                                    : QGuiApplication::primaryScreen()) {
+                const QRect avail = scr->availableGeometry();
+                const int cx = avail.x() + std::max(0, (avail.width() - mainWindow->width()) / 2);
+                const int cy = avail.y() + std::max(0, (avail.height() - mainWindow->height()) / 2);
+                mainWindow->setPosition(cx, cy);
+            }
             appShellController.attachWindow(mainWindow);
             hdrDisplayMonitor.attachWindow(mainWindow);
         }

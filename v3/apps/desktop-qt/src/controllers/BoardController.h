@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QAbstractListModel>
 #include <QHash>
 #include <QJsonObject>
 #include <QObject>
@@ -21,6 +22,29 @@ class AppShellController;
 class EngineController;
 class LibraryController;
 class MediaRegistry;
+
+/// 稳定的白板节点列表模型：
+/// 拖拽移动、调整大小、编辑文字时仅发射 `dataChanged`，绝不销毁重建 QML 委托项，
+/// 彻底避免拖拽/缩放手柄在移动第 1 像素后丢失鼠标抓取与图片闪烁。
+class BoardNodesModel final : public QAbstractListModel {
+    Q_OBJECT
+
+public:
+    enum Roles {
+        NodeDataRole = Qt::UserRole + 1,
+    };
+
+    explicit BoardNodesModel(QObject* parent = nullptr);
+
+    [[nodiscard]] int rowCount(const QModelIndex& parent = QModelIndex()) const override;
+    [[nodiscard]] QVariant data(const QModelIndex& index, int role = Qt::DisplayRole) const override;
+    [[nodiscard]] QHash<int, QByteArray> roleNames() const override;
+
+    void syncFrom(const QVariantList& nextItems);
+
+private:
+    QVariantList m_items;
+};
 
 /// 内存中单个白板节点（含局部坐标与渲染用派生世界坐标）。
 struct BoardNodeItemData {
@@ -70,6 +94,7 @@ class BoardController : public QObject {
     Q_PROPERTY(double viewportY READ viewportY NOTIFY viewportChanged)
     Q_PROPERTY(double viewportZoom READ viewportZoom NOTIFY viewportChanged)
     Q_PROPERTY(QVariantList nodes READ nodes NOTIFY nodesChanged)
+    Q_PROPERTY(QAbstractListModel* nodesModel READ nodesModel CONSTANT)
     Q_PROPERTY(int nodeCount READ nodeCount NOTIFY nodesChanged)
     Q_PROPERTY(QStringList selectedNodeIds READ selectedNodeIds NOTIFY selectionChanged)
     Q_PROPERTY(int selectedCount READ selectedCount NOTIFY selectionChanged)
@@ -113,12 +138,15 @@ public:
     Q_INVOKABLE void beginTransform(const QStringList& nodeIds);
     Q_INVOKABLE void moveNodesInMemory(const QStringList& nodeIds, double dxWorld, double dyWorld);
     Q_INVOKABLE void resizeNodeInMemory(const QString& nodeId, double newW, double newH);
+    Q_INVOKABLE void setNodeRectInMemory(const QString& nodeId, double newWx, double newWy,
+                                         double newW, double newH);
     Q_INVOKABLE void finishTransform(bool tryAutoReparent = true);
 
     // 选择集
     Q_INVOKABLE void selectNode(const QString& nodeId, bool additive = false);
     Q_INVOKABLE void selectNodesInWorldRect(double wx, double wy, double ww, double wh,
-                                            bool additive = false);
+                                            bool additive = false,
+                                            const QString& excludeFrameId = QString());
     Q_INVOKABLE void clearSelection();
 
     // Rust 单一真源几何运算、PureRef 四种规格化、跨小画板重挂、Fractional Z-Order、Undo/Redo
@@ -143,6 +171,7 @@ public:
     [[nodiscard]] double viewportY() const noexcept { return m_vpY; }
     [[nodiscard]] double viewportZoom() const noexcept { return m_vpZoom; }
     [[nodiscard]] QVariantList nodes() const { return m_nodesVariant; }
+    [[nodiscard]] QAbstractListModel* nodesModel() noexcept { return &m_nodesModel; }
     [[nodiscard]] int nodeCount() const noexcept { return static_cast<int>(m_nodes.size()); }
     [[nodiscard]] QStringList selectedNodeIds() const { return m_selectedIds; }
     [[nodiscard]] int selectedCount() const noexcept { return static_cast<int>(m_selectedIds.size()); }
@@ -195,6 +224,7 @@ private:
 
     std::vector<BoardNodeItemData> m_nodes;
     QVariantList m_nodesVariant;
+    BoardNodesModel m_nodesModel;
     QStringList m_selectedIds;
 
     // 脏节点批处理队列

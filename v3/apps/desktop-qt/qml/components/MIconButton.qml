@@ -37,6 +37,8 @@ Button {
     focusPolicy: Qt.NoFocus
 
     contentItem: Item {
+        opacity: control.enabled ? 1.0 : 0.35
+
         MIcon {
             anchors.centerIn: parent
             visible: control.resolvedSvgName.length > 0

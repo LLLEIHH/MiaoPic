@@ -362,24 +362,6 @@ Rectangle {
             }
         }
 
-        // Rust 引擎实时查询耗时胶囊（JetBrains Mono）
-        Rectangle {
-            visible: LibraryController.lastQueryMs > 0
-            implicitWidth: latencyLbl.implicitWidth + 10
-            implicitHeight: 18
-            radius: Theme.radiusXs
-            color: Theme.accentSoft
-
-            MText {
-                id: latencyLbl
-                anchors.centerIn: parent
-                text: LibraryController.lastQueryMs.toFixed(2) + "ms"
-                color: Theme.accentText
-                fontSize: 10
-                fontWeight: Theme.weightBody
-            }
-        }
-
         // 快捷键提示胶囊
         Rectangle {
             visible: !bar.hasQuery && !input.activeFocus

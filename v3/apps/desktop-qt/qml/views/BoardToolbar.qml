@@ -10,7 +10,6 @@ Item {
     property bool drawerOpen: false
     property real canvasZoom: 1.0
 
-    signal backToGallery()
     signal addFrameRequested()
     signal addTextRequested()
     signal toggleDrawerRequested()
@@ -44,24 +43,6 @@ Item {
             id: barRow
             anchors.centerIn: parent
             spacing: 6
-
-            MButton {
-                text: "← 画廊"
-                compact: true
-                variant: "ghost"
-                onClicked: barRoot.backToGallery()
-            }
-
-            MText {
-                Layout.maximumWidth: 140
-                text: BoardController.boardName
-                color: Theme.textPrimary
-                fontSize: Theme.fontSizeSm
-                fontWeight: Theme.weightTitle
-                elideRight: true
-            }
-
-            Rectangle { implicitWidth: 1; implicitHeight: 16; color: Theme.borderSubtle }
 
             MButton {
                 text: "+ 小画板"
@@ -107,25 +88,29 @@ Item {
             }
 
             MIconButton {
-                iconText: "⤒"
+                iconName: "layer-top"
                 tooltipText: "置顶图层 (Fractional Indexing)"
-                buttonSize: 24
+                buttonSize: 28
+                iconSize: 16
                 enabled: BoardController.selectedCount >= 1 && !LibraryController.readOnly
                 onClicked: BoardController.bringSelectedToFront()
             }
 
             MIconButton {
-                iconText: "⤓"
+                iconName: "layer-bottom"
                 tooltipText: "置底图层"
-                buttonSize: 24
+                buttonSize: 28
+                iconSize: 16
                 enabled: BoardController.selectedCount >= 1 && !LibraryController.readOnly
                 onClicked: BoardController.sendSelectedToBack()
             }
 
             MIconButton {
-                iconText: "⌫"
+                iconName: "trash"
+                danger: true
                 tooltipText: "删除选中节点 (Delete)"
-                buttonSize: 24
+                buttonSize: 28
+                iconSize: 16
                 enabled: BoardController.selectedCount >= 1 && !LibraryController.readOnly
                 onClicked: BoardController.deleteSelectedNodes()
             }
@@ -133,17 +118,19 @@ Item {
             Rectangle { implicitWidth: 1; implicitHeight: 16; color: Theme.borderSubtle }
 
             MIconButton {
-                iconText: "↶"
+                iconName: "undo"
                 tooltipText: "撤销 (Ctrl+Z)"
-                buttonSize: 24
+                buttonSize: 28
+                iconSize: 16
                 enabled: BoardController.canUndo && !LibraryController.readOnly
                 onClicked: BoardController.undo()
             }
 
             MIconButton {
-                iconText: "↷"
+                iconName: "redo"
                 tooltipText: "重做 (Ctrl+Shift+Z)"
-                buttonSize: 24
+                buttonSize: 28
+                iconSize: 16
                 enabled: BoardController.canRedo && !LibraryController.readOnly
                 onClicked: BoardController.redo()
             }

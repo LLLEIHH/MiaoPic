@@ -319,6 +319,49 @@ double AppShellController::windowDpr() const noexcept {
     return 1.5;
 }
 
+QSize AppShellController::computeDefaultWindowSize(const QSize& screenLogicalSize, qreal dpr,
+                                                   const QRect& availableGeometry,
+                                                   const QSize& minSize) noexcept {
+    const qreal safeDpr = dpr > 0.25 ? dpr : 1.0;
+    const double physW = std::max(1.0, static_cast<double>(screenLogicalSize.width()) * safeDpr);
+    const double physH = std::max(1.0, static_cast<double>(screenLogicalSize.height()) * safeDpr);
+
+    // 4K (3840×2160) 物理分辨率下默认启动尺寸为 2200×1600 物理像素；
+    // 其他分辨率按 min(physW / 3840, physH / 2160) 等比例缩放并换算为当前 DPI 下的逻辑像素。
+    const double scale = std::min(physW / 3840.0, physH / 2160.0);
+    int w = static_cast<int>(std::lround((2200.0 * scale) / safeDpr));
+    int h = static_cast<int>(std::lround((1600.0 * scale) / safeDpr));
+
+    const int maxW = (availableGeometry.isValid() && availableGeometry.width() > 0)
+                         ? std::max(minSize.width(), availableGeometry.width() - 24)
+                         : std::max(minSize.width(), w);
+    const int maxH = (availableGeometry.isValid() && availableGeometry.height() > 0)
+                         ? std::max(minSize.height(), availableGeometry.height() - 24)
+                         : std::max(minSize.height(), h);
+
+    w = std::clamp(w, minSize.width(), maxW);
+    h = std::clamp(h, minSize.height(), maxH);
+    return QSize(w, h);
+}
+
+int AppShellController::defaultWindowWidth() const noexcept {
+    if (const auto* scr = QGuiApplication::primaryScreen()) {
+        return computeDefaultWindowSize(scr->size(), scr->devicePixelRatio(),
+                                        scr->availableGeometry())
+            .width();
+    }
+    return 1467;
+}
+
+int AppShellController::defaultWindowHeight() const noexcept {
+    if (const auto* scr = QGuiApplication::primaryScreen()) {
+        return computeDefaultWindowSize(scr->size(), scr->devicePixelRatio(),
+                                        scr->availableGeometry())
+            .height();
+    }
+    return 1067;
+}
+
 void AppShellController::toggleMaximizeWindow() {
     if (!m_window) {
         return;

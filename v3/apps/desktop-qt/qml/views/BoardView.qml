@@ -12,6 +12,9 @@ Item {
     property bool spaceHeld: false
     property bool drawerOpen: false
     property real topHudOffset: Theme.galleryTopSafe
+    property real settledZoom: 1.0
+    property bool frameMarqueeActive: false
+    property rect frameMarqueeRect: Qt.rect(0, 0, 0, 0)
 
     function centerWorldPoint(): point {
         const z = Math.max(0.1, canvas.viewportZoom)
@@ -21,12 +24,21 @@ Item {
         )
     }
 
+    // 缩放防抖：快速滚轮期间平滑过渡，停稳 80ms 后按真实屏幕字号重光栅化文本与升级高清图
+    Timer {
+        id: zoomSettleTimer
+        interval: 80
+        repeat: false
+        onTriggered: boardView.settledZoom = canvas.viewportZoom
+    }
+
     Connections {
         target: BoardController
         function onBoardLoaded(): void {
             canvas.viewportX = BoardController.viewportX
             canvas.viewportY = BoardController.viewportY
             canvas.viewportZoom = BoardController.viewportZoom
+            boardView.settledZoom = canvas.viewportZoom
         }
     }
 
@@ -39,6 +51,7 @@ Item {
         dotColor: Theme.borderStrong
         spaceHeld: boardView.spaceHeld
 
+        onViewportChanged: zoomSettleTimer.restart()
         onViewportInteractionEnded: (vpX, vpY, zoom) => {
             BoardController.setViewportInMemory(vpX, vpY, zoom, true)
         }
@@ -48,32 +61,49 @@ Item {
         onCanvasClicked: BoardController.clearSelection()
     }
 
-    // 2) 世界坐标节点层（所有节点统一经 GPU Transform 矩阵合批平移缩放，60/120fps）
+    // 2) 屏幕空间节点层（不再对整层做 GPU scale 拉伸，确保图片高清 LOD、文字 1:1 物理像素与 1px 描边在任意缩放倍数下清晰锐利）
     Item {
         id: worldLayer
-        x: canvas.viewportX
-        y: canvas.viewportY
-        scale: canvas.viewportZoom
-        transformOrigin: Item.TopLeft
+        anchors.fill: parent
+        clip: true
 
         Repeater {
-            model: BoardController.nodes
+            model: BoardController.nodesModel
             delegate: BoardNodeItem {
-                required property var modelData
-                nodeData: modelData
+                viewportX: canvas.viewportX
+                viewportY: canvas.viewportY
+                viewportWidth: boardView.width
+                viewportHeight: boardView.height
                 canvasZoom: canvas.viewportZoom
+                settledZoom: boardView.settledZoom
                 spaceHeld: boardView.spaceHeld
+                onMarqueeUpdated: (active, sx, sy, sw, sh) => {
+                    boardView.frameMarqueeActive = active
+                    boardView.frameMarqueeRect = active ? Qt.rect(sx, sy, sw, sh) : Qt.rect(0, 0, 0, 0)
+                }
+                onMarqueeCommitted: (sx, sy, sw, sh, additive, excludeFrameId) => {
+                    boardView.frameMarqueeActive = false
+                    boardView.frameMarqueeRect = Qt.rect(0, 0, 0, 0)
+                    const z = Math.max(0.1, canvas.viewportZoom)
+                    const wx = (sx - canvas.viewportX) / z
+                    const wy = (sy - canvas.viewportY) / z
+                    const ww = sw / z
+                    const wh = sh / z
+                    BoardController.selectNodesInWorldRect(wx, wy, ww, wh, additive, excludeFrameId)
+                }
             }
         }
     }
 
-    // 3) 橡皮筋框选视觉矩形
+    // 3) 橡皮筋框选视觉矩形（同时支持画布空白处框选与小画板内部框选）
     Rectangle {
-        visible: canvas.marqueeActive
-        x: canvas.marqueeRect.x
-        y: canvas.marqueeRect.y
-        width: canvas.marqueeRect.width
-        height: canvas.marqueeRect.height
+        readonly property bool active: canvas.marqueeActive || boardView.frameMarqueeActive
+        readonly property rect rectData: canvas.marqueeActive ? canvas.marqueeRect : boardView.frameMarqueeRect
+        visible: active
+        x: rectData.x
+        y: rectData.y
+        width: rectData.width
+        height: rectData.height
         radius: 2
         color: Theme.selectionFill
         border.width: 1
@@ -90,7 +120,6 @@ Item {
         z: 30
         drawerOpen: boardView.drawerOpen
         canvasZoom: canvas.viewportZoom
-        onBackToGallery: AppShellController.activePage = "gallery"
         onAddFrameRequested: {
             const c = boardView.centerWorldPoint()
             BoardController.addFrameNode("小画板", c.x - 280, c.y - 200, 560, 400)

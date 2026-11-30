@@ -161,6 +161,18 @@ Item {
                 + "<path d='M8.5 7.5V5.8A1.8 1.8 0 0 1 10.3 4H18.2A1.8 1.8 0 0 1 20 5.8V13.7A1.8 1.8 0 0 1 18.2 15.5H16.5' fill='none' stroke='" + col + "' stroke-width='1.8' stroke-linecap='round'/>"
         case "check":
             return "<path d='M5 12.5L9.8 17.2L19 7' fill='none' stroke='" + col + "' stroke-width='2.3' stroke-linecap='round' stroke-linejoin='round'/>"
+        case "layer-top":
+            return "<path d='M5 5H19' " + s + "/>"
+                + "<path d='M12 19V9M8 13L12 9L16 13' " + s + "/>"
+        case "layer-bottom":
+            return "<path d='M5 19H19' " + s + "/>"
+                + "<path d='M12 5V15M8 11L12 15L16 11' " + s + "/>"
+        case "undo":
+            return "<path d='M8.5 5L4.5 9L8.5 13' " + s + "/>"
+                + "<path d='M4.5 9H14.5A5 5 0 0 1 14.5 19H9.5' " + s + "/>"
+        case "redo":
+            return "<path d='M15.5 5L19.5 9L15.5 13' " + s + "/>"
+                + "<path d='M19.5 9H9.5A5 5 0 0 0 9.5 19H14.5' " + s + "/>"
         default:
             return ""
         }

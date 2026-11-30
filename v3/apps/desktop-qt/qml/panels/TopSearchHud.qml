@@ -222,7 +222,7 @@ Item {
             }
         }
 
-        // 中段：检索命令行（Omni-Bar，内嵌 Rust 检索耗时 + 快捷键标）
+        // 中段：检索命令行（Omni-Bar，内嵌快捷键标）
         OmniBarShell {
             id: omniBar
             Layout.fillWidth: true

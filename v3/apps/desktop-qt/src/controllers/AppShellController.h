@@ -4,6 +4,8 @@
 #include <QPointer>
 #include <QQmlEngine>
 #include <QQuickWindow>
+#include <QRect>
+#include <QSize>
 #include <QString>
 #include <QStringList>
 #include <QVariantList>
@@ -43,6 +45,8 @@ class AppShellController : public QObject {
     Q_PROPERTY(int activeRating READ activeRating NOTIFY activeRatingChanged)
     Q_PROPERTY(bool windowMaximized READ windowMaximized NOTIFY windowStateChanged)
     Q_PROPERTY(double windowDpr READ windowDpr NOTIFY windowDprChanged)
+    Q_PROPERTY(int defaultWindowWidth READ defaultWindowWidth CONSTANT)
+    Q_PROPERTY(int defaultWindowHeight READ defaultWindowHeight CONSTANT)
     Q_PROPERTY(bool maxButtonHovered READ maxButtonHovered NOTIFY maxButtonHoveredChanged)
     Q_PROPERTY(QString uiFontFamily READ uiFontFamily CONSTANT)
     Q_PROPERTY(QString monoFontFamily READ monoFontFamily CONSTANT)
@@ -131,6 +135,11 @@ public:
     [[nodiscard]] int activeRating() const noexcept { return m_activeRating; }
     [[nodiscard]] bool windowMaximized() const noexcept;
     [[nodiscard]] double windowDpr() const noexcept;
+    [[nodiscard]] int defaultWindowWidth() const noexcept;
+    [[nodiscard]] int defaultWindowHeight() const noexcept;
+    [[nodiscard]] static QSize computeDefaultWindowSize(const QSize& screenLogicalSize, qreal dpr,
+                                                        const QRect& availableGeometry,
+                                                        const QSize& minSize = QSize(900, 540)) noexcept;
     [[nodiscard]] bool maxButtonHovered() const noexcept { return m_frameless.isMaximizeHovered(); }
     [[nodiscard]] QString uiFontFamily() const { return m_uiFontFamily; }
     [[nodiscard]] QString monoFontFamily() const { return m_monoFontFamily; }

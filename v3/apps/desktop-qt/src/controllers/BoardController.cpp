@@ -4,6 +4,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QUrl>
 #include <QUuid>
 
 #include <algorithm>
@@ -21,9 +22,65 @@ namespace miaopic {
 static_assert(!std::is_default_constructible_v<BoardController>,
               "QML_SINGLETON 必须不可默认构造，确保 Qt 6 调用 create() 工厂方法");
 
+BoardNodesModel::BoardNodesModel(QObject* parent) : QAbstractListModel(parent) {}
+
+int BoardNodesModel::rowCount(const QModelIndex& parent) const {
+    return parent.isValid() ? 0 : static_cast<int>(m_items.size());
+}
+
+QVariant BoardNodesModel::data(const QModelIndex& index, int role) const {
+    if (!index.isValid() || index.row() < 0 || index.row() >= m_items.size()) {
+        return {};
+    }
+    if (role == NodeDataRole) {
+        return m_items.at(index.row());
+    }
+    return {};
+}
+
+QHash<int, QByteArray> BoardNodesModel::roleNames() const {
+    return {{NodeDataRole, QByteArrayLiteral("nodeData")}};
+}
+
+void BoardNodesModel::syncFrom(const QVariantList& nextItems) {
+    bool sameStructure = (m_items.size() == nextItems.size());
+    if (sameStructure) {
+        for (qsizetype i = 0; i < m_items.size(); ++i) {
+            const QString oldId = m_items.at(i).toMap().value(QStringLiteral("id")).toString();
+            const QString newId = nextItems.at(i).toMap().value(QStringLiteral("id")).toString();
+            if (oldId != newId) {
+                sameStructure = false;
+                break;
+            }
+        }
+    }
+
+    if (!sameStructure) {
+        beginResetModel();
+        m_items = nextItems;
+        endResetModel();
+        return;
+    }
+
+    int firstChanged = -1;
+    int lastChanged = -1;
+    for (qsizetype i = 0; i < m_items.size(); ++i) {
+        if (m_items.at(i) != nextItems.at(i)) {
+            m_items[i] = nextItems.at(i);
+            const int row = static_cast<int>(i);
+            if (firstChanged < 0) firstChanged = row;
+            lastChanged = row;
+        }
+    }
+    if (firstChanged >= 0) {
+        emit dataChanged(index(firstChanged, 0), index(lastChanged, 0), {NodeDataRole});
+    }
+}
+
 BoardController* BoardController::s_instance = nullptr;
 
-BoardController::BoardController(QObject* parent) : QObject(parent), m_dirtyFlushTimer(this) {
+BoardController::BoardController(QObject* parent)
+    : QObject(parent), m_dirtyFlushTimer(this), m_nodesModel(this) {
     m_dirtyFlushTimer.setSingleShot(true);
     m_dirtyFlushTimer.setInterval(300);
     connect(&m_dirtyFlushTimer, &QTimer::timeout, this, &BoardController::flushDirtyPatch);
@@ -246,6 +303,7 @@ void BoardController::closeBoard() {
     m_boardName.clear();
     m_nodes.clear();
     m_nodesVariant.clear();
+    m_nodesModel.syncFrom(m_nodesVariant);
     m_selectedIds.clear();
     m_undoStack.clear();
     m_redoStack.clear();
@@ -270,9 +328,16 @@ void BoardController::rebuildNodesVariant() {
     for (const BoardNodeItemData& n : m_nodes) {
         const QPointF wpos = computeWorldPos(n.id);
         const bool isMissing = (n.nodeType == QStringLiteral("image") && n.assetId.isEmpty());
-        const QString thumb = (!isMissing && !n.assetOffline && !n.assetId.isEmpty())
+        const bool hasValidAsset = (!isMissing && !n.assetOffline && !n.assetId.isEmpty());
+        const QString thumb = hasValidAsset
                                   ? QStringLiteral("image://miaopic-thumb/asset/") + n.assetId
                                   : QString();
+        const QString preview = hasValidAsset
+                                    ? QStringLiteral("image://miaopic-preview/asset/") + n.assetId
+                                    : QString();
+        const QString fileUrl = (hasValidAsset && !n.assetAbsPath.isEmpty())
+                                    ? QUrl::fromLocalFile(n.assetAbsPath).toString()
+                                    : QString();
         out.append(QVariantMap{
             {QStringLiteral("id"), n.id},
             {QStringLiteral("parentId"), n.parentId},
@@ -289,12 +354,18 @@ void BoardController::rebuildNodesVariant() {
             {QStringLiteral("title"), extractPropsString(n.propsJson, QStringLiteral("title"))},
             {QStringLiteral("text"), extractPropsString(n.propsJson, QStringLiteral("text"))},
             {QStringLiteral("thumbUrl"), thumb},
+            {QStringLiteral("previewUrl"), preview},
+            {QStringLiteral("fileUrl"), fileUrl},
+            {QStringLiteral("ext"), n.assetExt.toLower()},
+            {QStringLiteral("naturalWidth"), n.naturalWidth},
+            {QStringLiteral("naturalHeight"), n.naturalHeight},
             {QStringLiteral("fileName"), n.assetFileName},
             {QStringLiteral("isOffline"), n.assetOffline},
             {QStringLiteral("missingAsset"), isMissing},
         });
     }
     m_nodesVariant = std::move(out);
+    m_nodesModel.syncFrom(m_nodesVariant);
     emit nodesChanged();
 }
 

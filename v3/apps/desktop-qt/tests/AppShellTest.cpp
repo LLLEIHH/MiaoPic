@@ -96,6 +96,33 @@ private slots:
         QCOMPARE(buf.vertexCount() % 6, size_t(0));
     }
 
+    void defaultWindowSizeScalesFrom4K() {
+        // 4K (3840×2160) @ 100% -> 2200×1600
+        QCOMPARE(miaopic::AppShellController::computeDefaultWindowSize(
+                     QSize(3840, 2160), 1.0, QRect(0, 0, 3840, 2112)),
+                 QSize(2200, 1600));
+
+        // 4K (3840×2160) @ 150% -> 逻辑 1467×1067（物理约 2200×1600）
+        QCOMPARE(miaopic::AppShellController::computeDefaultWindowSize(
+                     QSize(2560, 1440), 1.5, QRect(0, 0, 2560, 1392)),
+                 QSize(1467, 1067));
+
+        // 2.5K (2560×1440) @ 100% -> 等比缩放 2/3 -> 1467×1067
+        QCOMPARE(miaopic::AppShellController::computeDefaultWindowSize(
+                     QSize(2560, 1440), 1.0, QRect(0, 0, 2560, 1400)),
+                 QSize(1467, 1067));
+
+        // 1080p (1920×1080) @ 100% -> 等比缩放 1/2 -> 1100×800
+        QCOMPARE(miaopic::AppShellController::computeDefaultWindowSize(
+                     QSize(1920, 1080), 1.0, QRect(0, 0, 1920, 1040)),
+                 QSize(1100, 800));
+
+        // 1080p (1920×1080) @ 125% -> 宽度下限夹紧到 900，高度 640
+        QCOMPARE(miaopic::AppShellController::computeDefaultWindowSize(
+                     QSize(1536, 864), 1.25, QRect(0, 0, 1536, 824)),
+                 QSize(900, 640));
+    }
+
     void ratingToggleSemanticsAndInspectorToggle() {
         miaopic::AppShellController ctrl(nullptr);
         QCOMPARE(ctrl.activeRating(), 0);
