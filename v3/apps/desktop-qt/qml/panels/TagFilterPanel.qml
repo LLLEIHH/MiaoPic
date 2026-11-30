@@ -41,7 +41,7 @@ ColumnLayout {
             text: "高频标签 (" + LibraryController.tags.length + ")"
             color: Theme.textMuted
             fontSize: 11
-            fontWeight: 600
+            fontWeight: Theme.weightLabel
             elideRight: true
         }
 
@@ -102,7 +102,7 @@ ColumnLayout {
                         text: chip.modelData.name
                         color: chip.selected ? Theme.textPrimary : Theme.textSecondary
                         fontSize: Theme.fontSizeXs
-                        fontWeight: chip.selected ? Theme.weightDemibold : Theme.weightRegular
+                        fontWeight: Theme.weightLabel
                         elideRight: true
                     }
 
@@ -110,7 +110,7 @@ ColumnLayout {
                         text: String(chip.modelData.assetCount)
                         color: Theme.textMuted
                         fontSize: 11
-                        fontWeight: Theme.weightLight
+                        fontWeight: Theme.weightBody
                     }
 
                     Text {
@@ -161,6 +161,6 @@ ColumnLayout {
         text: "暂无标签"
         color: Theme.textMuted
         fontSize: 11
-        fontWeight: Theme.weightLight
+        fontWeight: Theme.weightBody
     }
 }

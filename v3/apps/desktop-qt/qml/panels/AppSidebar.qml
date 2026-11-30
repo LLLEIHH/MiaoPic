@@ -136,28 +136,24 @@ Item {
                                 text: String(navItem.modelData.label)
                                 color: navItem.active ? Theme.accentText : Theme.textPrimary
                                 fontSize: Theme.fontSizeSm
-                                fontWeight: navItem.active ? Theme.weightDemibold : Theme.weightRegular
+                                fontWeight: navItem.active ? Theme.weightLabel : Theme.weightBody
                                 elideRight: true
                             }
-                            Text {
+                            MText {
                                 Layout.alignment: Qt.AlignVCenter
-                                verticalAlignment: Text.AlignVCenter
                                 visible: Number(navItem.modelData.count) >= 0
                                 text: String(navItem.modelData.count)
                                 color: navItem.active ? Theme.accentText : Theme.textMuted
-                                font.family: Theme.fontMono
-                                font.pixelSize: 11
-                                font.weight: navItem.active ? Font.DemiBold : Font.Light
+                                fontSize: 11
+                                fontWeight: navItem.active ? Theme.weightLabel : Theme.weightBody
                             }
-                            Text {
+                            MText {
                                 Layout.alignment: Qt.AlignVCenter
-                                verticalAlignment: Text.AlignVCenter
                                 visible: navItem.nid === "fiveStar"
                                 text: "5★"
                                 color: navItem.active ? Theme.accentText : Theme.textMuted
-                                font.family: Theme.fontMono
-                                font.pixelSize: 11
-                                font.weight: navItem.active ? Font.DemiBold : Font.Light
+                                fontSize: 11
+                                fontWeight: navItem.active ? Theme.weightLabel : Theme.weightBody
                             }
                         }
 
@@ -272,16 +268,14 @@ Item {
                         text: "未打标素材"
                         color: untaggedQuickRow.isUntagged ? Theme.accentText : Theme.textPrimary
                         fontSize: Theme.fontSizeSm
-                        fontWeight: untaggedQuickRow.isUntagged ? Theme.weightDemibold : Theme.weightRegular
+                        fontWeight: untaggedQuickRow.isUntagged ? Theme.weightLabel : Theme.weightBody
                     }
-                    Text {
+                    MText {
                         Layout.alignment: Qt.AlignVCenter
-                        verticalAlignment: Text.AlignVCenter
                         text: String(LibraryController.countUntagged)
                         color: untaggedQuickRow.isUntagged ? Theme.accentText : Theme.textMuted
-                        font.family: Theme.fontMono
-                        font.pixelSize: 11
-                        font.weight: untaggedQuickRow.isUntagged ? Font.DemiBold : Font.Light
+                        fontSize: 11
+                        fontWeight: untaggedQuickRow.isUntagged ? Theme.weightLabel : Theme.weightBody
                     }
                 }
 
@@ -333,7 +327,7 @@ Item {
                     text: "星标筛选"
                     color: Theme.textMuted
                     fontSize: 11
-                    fontWeight: Theme.weightDemibold
+                    fontWeight: Theme.weightLabel
                 }
 
                 Repeater {
@@ -380,18 +374,16 @@ Item {
                                 text: String(starTierRow.modelData.label)
                                 color: starTierRow.active ? Theme.accentText : Theme.textPrimary
                                 fontSize: Theme.fontSizeSm
-                                fontWeight: starTierRow.active ? Theme.weightDemibold : Theme.weightRegular
+                                fontWeight: starTierRow.active ? Theme.weightLabel : Theme.weightBody
                                 elideRight: true
                             }
-                            Text {
+                            MText {
                                 Layout.alignment: Qt.AlignVCenter
-                                verticalAlignment: Text.AlignVCenter
                                 visible: starTierRow.minStars > 0
                                 text: starTierRow.minStars + "★"
                                 color: starTierRow.active ? Theme.accentText : Theme.textMuted
-                                font.family: Theme.fontMono
-                                font.pixelSize: 11
-                                font.weight: starTierRow.active ? Font.DemiBold : Font.Light
+                                fontSize: 11
+                                fontWeight: starTierRow.active ? Theme.weightLabel : Theme.weightBody
                             }
                         }
 
@@ -417,7 +409,7 @@ Item {
                     text: "选中素材后可按数字键 1–5 快速评星，按 0 清零。"
                     color: Theme.textMuted
                     fontSize: Theme.fontSizeXs
-                    fontWeight: Theme.weightLight
+                    fontWeight: Theme.weightBody
                     wrap: true
                 }
 
@@ -444,16 +436,14 @@ Item {
                         text: "未分类素材"
                         color: Theme.textPrimary
                         fontSize: Theme.fontSizeSm
-                        fontWeight: Theme.weightDemibold
+                        fontWeight: Theme.weightLabel
                     }
-                    Text {
+                    MText {
                         Layout.alignment: Qt.AlignVCenter
-                        verticalAlignment: Text.AlignVCenter
                         text: String(LibraryController.countOrphans)
                         color: Theme.accentText
-                        font.family: Theme.fontMono
-                        font.pixelSize: 12
-                        font.weight: Font.DemiBold
+                        fontSize: 12
+                        fontWeight: Theme.weightTitle
                     }
                 }
 
@@ -464,7 +454,7 @@ Item {
                     text: "此处展示尚未归入任何文件夹的素材。可在右侧属性检查器或右键菜单中快速分组归类。"
                     color: Theme.textMuted
                     fontSize: Theme.fontSizeXs
-                    fontWeight: Theme.weightLight
+                    fontWeight: Theme.weightBody
                     wrap: true
                 }
 
@@ -502,7 +492,7 @@ Item {
                         text: "重复与相似图清理"
                         color: Theme.textPrimary
                         fontSize: Theme.fontSizeSm
-                        fontWeight: Theme.weightDemibold
+                        fontWeight: Theme.weightLabel
                     }
                 }
 
@@ -513,7 +503,7 @@ Item {
                     text: "基于 BLAKE3 文件指纹与 pHash 视觉感知哈希，自动识别完全重复和近似构图，一键保留高分辨率原图。"
                     color: Theme.textMuted
                     fontSize: Theme.fontSizeXs
-                    fontWeight: Theme.weightLight
+                    fontWeight: Theme.weightBody
                     wrap: true
                 }
 
@@ -550,16 +540,14 @@ Item {
                         text: "回收站"
                         color: Theme.textPrimary
                         fontSize: Theme.fontSizeSm
-                        fontWeight: Theme.weightDemibold
+                        fontWeight: Theme.weightLabel
                     }
-                    Text {
+                    MText {
                         Layout.alignment: Qt.AlignVCenter
-                        verticalAlignment: Text.AlignVCenter
                         text: String(LibraryController.countTrashed)
                         color: Theme.accentText
-                        font.family: Theme.fontMono
-                        font.pixelSize: 12
-                        font.weight: Font.DemiBold
+                        fontSize: 12
+                        fontWeight: Theme.weightTitle
                     }
                 }
 
@@ -570,7 +558,7 @@ Item {
                     text: "移入回收站的素材可右键恢复至素材库，或选中后按 Delete 彻底删除释放磁盘空间。"
                     color: Theme.textMuted
                     fontSize: Theme.fontSizeXs
-                    fontWeight: Theme.weightLight
+                    fontWeight: Theme.weightBody
                     wrap: true
                 }
 

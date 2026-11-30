@@ -174,9 +174,11 @@ pub fn layout_and_build_vertices(
             let run_first_char = run_slice.chars().next();
             let run_last_char = run_slice.chars().next_back();
 
-            if let (Some(prev_c), Some(next_c)) = (prev_run_last_char, run_first_char) {
-                if needs_pangu_gap(prev_c, next_c) {
-                    extra_pangu_x += pangu_gap_px;
+            if pangu_gap_px > 0.0 {
+                if let (Some(prev_c), Some(next_c)) = (prev_run_last_char, run_first_char) {
+                    if needs_pangu_gap(prev_c, next_c) {
+                        extra_pangu_x += pangu_gap_px;
+                    }
                 }
             }
             if run_last_char.is_some() {

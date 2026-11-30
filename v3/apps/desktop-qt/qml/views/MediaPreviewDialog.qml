@@ -54,7 +54,7 @@ Rectangle {
                           : ""
                     color: Theme.textPrimary
                     font.pixelSize: Theme.fontSizeMd
-                    font.weight: Font.DemiBold
+                    font.variableAxes: Theme.fontAxesTitle
                 }
 
                 Item { Layout.fillWidth: true }

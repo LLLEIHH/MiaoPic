@@ -51,10 +51,11 @@ QtObject {
     readonly property color shadowCardColor:  isDark ? "#00000000" : "#0A000000" // 浅色卡片轻柔环境影
     readonly property color shadowCardHover:  isDark ? "#38000000" : "#140F0F14"
 
-    // 4. 文字层级与自适应对比度焦橙强调色（暗/亮双主题均满足 4K 长时间浏览 WCAG 舒适对比度）
+    // 4. 文字层级与自适应对比度强调色
+    // 次要文字与辅助说明保持与正文同字重，仅通过降低亮度（65% / 60% 不透明度）退居二线
     readonly property color textPrimary:      isDark ? "#F4F4F7" : "#141419"
-    readonly property color textSecondary:    isDark ? "#B0B0BC" : "#4A4A57"
-    readonly property color textMuted:        isDark ? "#858594" : "#6E6E7D"
+    readonly property color textSecondary:    isDark ? "#A6F4F4F7" : "#A6141419" // 65%
+    readonly property color textMuted:        isDark ? "#99F4F4F7" : "#99141419" // 60%
 
     readonly property string accentPreset:    AppShellController.accentPreset
     readonly property color accent: {
@@ -157,17 +158,25 @@ QtObject {
     readonly property int spacingMd:          12
     readonly property int spacingLg:          18
 
-    // 4K 150% 舒适易读桌面字阶（偶数逻辑字号在 150% 缩放下精准对齐整数物理像素）
+    // 桌面字阶
     readonly property int fontSizeXs:         12
     readonly property int fontSizeSm:         13
     readonly property int fontSizeMd:         14
     readonly property int fontSizeLg:         16
     readonly property int fontSizeXl:         20
 
-    // 严格三级字重规范（全局统一：Light 300 / Regular 400 / Demibold 600）
-    readonly property int weightLight:        300
-    readonly property int weightRegular:      400
-    readonly property int weightDemibold:     600
+    // MiSans VF 三级字重体系：
+    // 第一级（正文 & 次要说明）：浅色 380 / 深色 360（次要文字同字重，仅靠 60%~65% 不透明度退居二线）
+    // 第二级（按钮 / 标签 / 面板分组标题）：470
+    // 第三级（主标题 / 核心数值 / 强强调）：580
+    readonly property int weightBody:         isDark ? 360 : 380
+    readonly property int weightLabel:        470
+    readonly property int weightTitle:        580
+
+    // Qt 原生 Text / 输入框同步使用的 MiSans VF 无级字重轴
+    readonly property var fontAxesBody:       ({ "wght": weightBody })
+    readonly property var fontAxesLabel:      ({ "wght": weightLabel })
+    readonly property var fontAxesTitle:      ({ "wght": weightTitle })
 
     // 7. 磨砂参数（浅色适度提高饱和度，避免发灰发脏）
     readonly property real glassBlurMax:      48

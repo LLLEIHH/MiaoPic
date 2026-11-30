@@ -197,7 +197,7 @@ Item {
                         text: hudRoot.breadcrumbText
                         color: hudRoot.isFiltered ? Theme.accentText : Theme.textPrimary
                         fontSize: Theme.fontSizeSm
-                        fontWeight: hudRoot.isFiltered ? Theme.weightDemibold : Theme.weightRegular
+                        fontWeight: Theme.weightLabel
                         Layout.maximumWidth: 132
                         elideRight: true
                     }
@@ -268,14 +268,13 @@ Item {
                         color: (AppShellController.filterBarOpen || LibraryController.activeFacetCount > 0)
                             ? Theme.accentText : Theme.textSecondary
                     }
-                    Text {
+                    MText {
                         visible: LibraryController.activeFacetCount > 0
                         anchors.verticalCenter: parent.verticalCenter
                         text: String(LibraryController.activeFacetCount)
                         color: Theme.accentText
-                        font.family: Theme.fontMono
-                        font.pixelSize: 11
-                        font.weight: Font.DemiBold
+                        fontSize: 11
+                        fontWeight: Theme.weightLabel
                     }
                 }
 

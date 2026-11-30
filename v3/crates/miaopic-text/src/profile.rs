@@ -54,95 +54,54 @@ pub struct FontPairingConfig {
 
 impl Default for FontPairingConfig {
     fn default() -> Self {
-        // 全局统一采用 MiSans VF（中英/数字原生等高对齐，+0.05em 基线光学居中确保与 24×24 图标严格水平中线对齐）
+        // 全局统一原生 MiSans VF，不附加任何基线偏移、字重偏置或盘古之白干预
         Self {
             latin_optical_scale: 1.0,
-            latin_baseline_shift_em: 0.05,
-            cjk_baseline_shift_em: 0.05,
+            latin_baseline_shift_em: 0.0,
+            cjk_baseline_shift_em: 0.0,
             latin_wght_offset: 0,
             cjk_wght_offset: 0,
-            cjk_latin_gap_em: 0.08,
+            cjk_latin_gap_em: 0.0,
         }
     }
 }
 
-/// 根据 DPR、物理字号、主题明暗与用户预设解析出的渲染档位。
+/// 根据 DPR 解析出的干净渲染配置（不再施加额外 Hinting、亚像素分桶、Gamma 或字重补偿干预）。
 #[derive(Clone, Copy, Debug)]
 pub struct RenderProfile {
     pub dpr: f32,
     pub hinting: HintingMode,
-    /// 拉丁水平亚像素分桶数（1 或 2；汉字固定为 1）。
+    /// 水平亚像素分桶数（固定 1，不做额外亚像素扰动）。
     pub latin_subpixel_bins: u8,
-    /// 根据 DPR 与暗/浅主题自动叠加到 VF `wght` 轴的光学补偿值。
+    /// 字重补偿值（固定 0，完全按调用方指定的 MiSans VF `wght` 原样渲染）。
     pub wght_delta: i16,
-    /// 传给片段着色器的轻度 Gamma 系数。
+    /// 片段着色器 Gamma 系数（固定 1.0，不做额外覆盖率畸变）。
     pub gamma_scale: f32,
     /// 推荐初始图集尺寸（1024 / 2048）。
     pub initial_atlas_size: u32,
 }
 
 impl RenderProfile {
-    /// 自动推导 3 档渲染策略（LowDpi / Fractional / HiDpi）。
+    /// 返回干净无干预的 MiSans VF 渲染配置（完全尊重传入的 `wght` 轴值）。
     pub fn resolve(
         dpr: f32,
-        physical_size_px: f32,
-        is_dark_theme: bool,
-        preset: UserRenderPreset,
+        _physical_size_px: f32,
+        _is_dark_theme: bool,
+        _preset: UserRenderPreset,
     ) -> Self {
         let safe_dpr = if dpr.is_finite() && dpr > 0.25 { dpr } else { 1.0 };
-
-        let mut profile = if safe_dpr <= 1.05 {
-            // 1. 低分屏档 (1080P/2K 100%)
-            Self {
-                dpr: safe_dpr,
-                hinting: HintingMode::Slight,
-                latin_subpixel_bins: 1,
-                wght_delta: if is_dark_theme { 15 } else { 30 },
-                gamma_scale: 1.0,
-                initial_atlas_size: 1024,
-            }
-        } else if safe_dpr < 1.95 {
-            // 2. 分数缩放档 (125% / 150% 4K / 175%)：26px 物理字号以下启用轻度 Y 轴 Hinting，横划贴齐像素行且保持饱满字重
-            let hinting = if physical_size_px < 26.0 {
-                HintingMode::Slight
-            } else {
-                HintingMode::None
-            };
-            Self {
-                dpr: safe_dpr,
-                hinting,
-                latin_subpixel_bins: 2,
-                wght_delta: if is_dark_theme { 10 } else { 25 },
-                gamma_scale: 1.0,
-                initial_atlas_size: 2048,
-            }
-        } else {
-            // 3. 高分视网膜档 (200%+)
-            Self {
-                dpr: safe_dpr,
-                hinting: HintingMode::None,
-                latin_subpixel_bins: 1,
-                wght_delta: if is_dark_theme { 0 } else { 15 },
-                gamma_scale: 0.98,
-                initial_atlas_size: 2048,
-            }
-        };
-
-        match preset {
-            UserRenderPreset::Auto => {}
-            UserRenderPreset::Crisp => {
-                profile.hinting = HintingMode::Slight;
-                profile.wght_delta += 20;
-            }
-            UserRenderPreset::Smooth => {
-                profile.hinting = HintingMode::None;
-                profile.wght_delta -= 10;
-            }
+        let initial_atlas_size = if safe_dpr <= 1.05 { 1024 } else { 2048 };
+        Self {
+            dpr: safe_dpr,
+            hinting: HintingMode::None,
+            latin_subpixel_bins: 1,
+            wght_delta: 0,
+            gamma_scale: 1.0,
+            initial_atlas_size,
         }
-        profile
     }
 
-    /// 计算量化后的 VF `wght` 轴值（按步长 10 量化，限制在 `[100, 900]` 防图集爆炸）。
+    /// 计算量化后的 VF `wght` 轴值（按步长 5 量化，限制在 `[100, 900]`，精确保留 360/380/470/580 等无级字重）。
     pub fn resolve_wght(
         &self,
         base_weight: u16,
@@ -155,6 +114,6 @@ impl RenderProfile {
         };
         let raw = (i32::from(base_weight) + i32::from(role_offset) + i32::from(self.wght_delta))
             .clamp(100, 900);
-        (((raw + 5) / 10) * 10) as u16
+        (((raw + 2) / 5) * 5) as u16
     }
 }

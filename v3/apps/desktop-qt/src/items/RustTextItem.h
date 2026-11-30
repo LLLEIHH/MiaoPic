@@ -27,8 +27,6 @@ class RustTextItem : public QQuickItem {
     Q_PROPERTY(int maxLines READ maxLines WRITE setMaxLines NOTIFY layoutOptionsChanged)
     Q_PROPERTY(int horizontalAlignment READ horizontalAlignment WRITE setHorizontalAlignment NOTIFY layoutOptionsChanged)
     Q_PROPERTY(int verticalAlignment READ verticalAlignment WRITE setVerticalAlignment NOTIFY layoutOptionsChanged)
-    /// `-1` 跟随全局预设，`0 = Auto`，`1 = Crisp`，`2 = Smooth`。
-    Q_PROPERTY(int renderPreset READ renderPreset WRITE setRenderPreset NOTIFY fontChanged)
 
 public:
     explicit RustTextItem(QQuickItem* parent = nullptr);
@@ -40,7 +38,7 @@ public:
     [[nodiscard]] qreal fontSize() const noexcept { return m_fontSize; }
     void setFontSize(qreal size);
 
-    [[nodiscard]] int fontWeight() const noexcept { return m_fontWeight; }
+    [[nodiscard]] int fontWeight() const noexcept { return effectiveFontWeight(); }
     void setFontWeight(int weight);
 
     [[nodiscard]] QColor color() const noexcept { return m_color; }
@@ -67,9 +65,6 @@ public:
     [[nodiscard]] int verticalAlignment() const noexcept { return m_vAlign; }
     void setVerticalAlignment(int align);
 
-    [[nodiscard]] int renderPreset() const noexcept { return m_renderPreset; }
-    void setRenderPreset(int preset);
-
 signals:
     void textChanged();
     void fontChanged();
@@ -82,7 +77,7 @@ protected:
     QSGNode* updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* data) override;
 
 private:
-    uint8_t effectivePreset() const noexcept;
+    int effectiveFontWeight() const noexcept;
     bool effectiveDarkTheme() const noexcept;
     float currentDpr() const noexcept;
     void updateImplicitMetrics();
@@ -90,7 +85,8 @@ private:
 
     QString m_text;
     qreal m_fontSize = 13.0;
-    int m_fontWeight = 400;
+    int m_fontWeight = 380;
+    bool m_fontWeightExplicit = false;
     QColor m_color = QColor(20, 20, 24);
     bool m_darkTheme = false;
     bool m_darkThemeExplicit = false;
@@ -100,7 +96,6 @@ private:
     int m_maxLines = 1;
     int m_hAlign = Qt::AlignLeft;
     int m_vAlign = Qt::AlignVCenter;
-    int m_renderPreset = -1;
 
     bool m_layoutDirty = true;
     qreal m_lastDpr = 0.0;

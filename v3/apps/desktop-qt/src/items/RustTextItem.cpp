@@ -27,11 +27,6 @@ static_assert(sizeof(QSGGeometry::TexturedPoint2D) == sizeof(MiaoFfiGlyphVertex)
 RustTextItem::RustTextItem(QQuickItem* parent) : QQuickItem(parent) {
     setFlag(ItemHasContents, true);
     if (auto* svc = TextEngineService::instance()) {
-        connect(svc, &TextEngineService::renderPresetChanged, this, [this]() {
-            if (m_renderPreset < 0) {
-                markLayoutDirty();
-            }
-        });
         connect(svc, &TextEngineService::darkThemeChanged, this, [this]() {
             if (!m_darkThemeExplicit) {
                 emit fontChanged();
@@ -58,7 +53,9 @@ void RustTextItem::setFontSize(qreal size) {
 
 void RustTextItem::setFontWeight(int weight) {
     const int clamped = std::clamp(weight, 100, 900);
-    if (m_fontWeight == clamped) return;
+    const bool wasExplicit = m_fontWeightExplicit;
+    m_fontWeightExplicit = true;
+    if (wasExplicit && m_fontWeight == clamped) return;
     m_fontWeight = clamped;
     emit fontChanged();
     markLayoutDirty();
@@ -125,22 +122,12 @@ void RustTextItem::setVerticalAlignment(int align) {
     markLayoutDirty();
 }
 
-void RustTextItem::setRenderPreset(int preset) {
-    const int clamped = std::clamp(preset, -1, 2);
-    if (m_renderPreset == clamped) return;
-    m_renderPreset = clamped;
-    emit fontChanged();
-    markLayoutDirty();
-}
-
-uint8_t RustTextItem::effectivePreset() const noexcept {
-    if (m_renderPreset >= 0) {
-        return static_cast<uint8_t>(m_renderPreset);
+int RustTextItem::effectiveFontWeight() const noexcept {
+    if (m_fontWeightExplicit) {
+        return m_fontWeight;
     }
-    if (const auto* svc = TextEngineService::instance()) {
-        return static_cast<uint8_t>(svc->globalPreset());
-    }
-    return 0;
+    // 未显式指定字重时默认使用第一级正文权重（浅色 380 / 深色 360）
+    return effectiveDarkTheme() ? 360 : 380;
 }
 
 bool RustTextItem::effectiveDarkTheme() const noexcept {
@@ -179,8 +166,8 @@ void RustTextItem::updateImplicitMetrics() {
     const float maxW = (m_wrap && width() > 1.0) ? static_cast<float>(width()) : 0.0f;
     const uint32_t maxLines = m_wrap ? static_cast<uint32_t>(m_maxLines) : 1u;
     const TextLayoutBuffer buf = svc->layoutText(
-        m_text, static_cast<float>(m_fontSize), static_cast<uint16_t>(m_fontWeight), maxW,
-        m_enableLigatures, effectiveDarkTheme(), effectivePreset(), currentDpr(), 0.0f, 0.0f, maxLines,
+        m_text, static_cast<float>(m_fontSize), static_cast<uint16_t>(effectiveFontWeight()), maxW,
+        m_enableLigatures, effectiveDarkTheme(), 0, currentDpr(), 0.0f, 0.0f, maxLines,
         false);
     if (buf.isOk()) {
         // 高度保留精确物理像素对应逻辑值，避免 ceil 引入 0.3~0.9px 底部多余留白导致图标与文字中线偏置
@@ -278,8 +265,8 @@ QSGNode* RustTextItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* da
             m_wrap ? static_cast<uint32_t>(m_maxLines) : static_cast<uint32_t>(std::max(1, m_maxLines));
 
         const TextLayoutBuffer layout = svc->layoutText(
-            m_text, static_cast<float>(m_fontSize), static_cast<uint16_t>(m_fontWeight), maxW,
-            m_enableLigatures, effectiveDarkTheme(), effectivePreset(), static_cast<float>(dpr),
+            m_text, static_cast<float>(m_fontSize), static_cast<uint16_t>(effectiveFontWeight()), maxW,
+            m_enableLigatures, effectiveDarkTheme(), 0, static_cast<float>(dpr),
             static_cast<float>(scenePos.x()), static_cast<float>(scenePos.y()), maxLines,
             m_elideRight && !m_wrap);
 

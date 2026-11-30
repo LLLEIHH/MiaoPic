@@ -162,13 +162,12 @@ Item {
                 border.width: 2
                 border.color: "#FFFFFF"
 
-                Text {
+                MText {
                     anchors.centerIn: parent
                     text: String(pinItem.index + 1)
                     color: "#FFFFFF"
-                    font.family: Theme.fontMono
-                    font.pixelSize: 10
-                    font.weight: Font.DemiBold
+                    fontSize: 10
+                    fontWeight: Theme.weightLabel
                 }
 
                 MouseArea {
@@ -209,7 +208,7 @@ Item {
                             text: "批注 #" + (pinItem.index + 1)
                             color: Theme.textMuted
                             fontSize: 10
-                            fontWeight: 600
+                            fontWeight: Theme.weightLabel
                         }
                         MButton {
                             visible: !creativeRoot.readOnly
@@ -223,13 +222,13 @@ Item {
                         }
                     }
 
-                    Text {
+                    MText {
                         Layout.fillWidth: true
                         text: String(pinItem.modelData.content || "")
                         color: Theme.textPrimary
-                        font.family: Theme.fontSans
-                        font.pixelSize: Theme.fontSizeXs
-                        wrapMode: Text.Wrap
+                        fontSize: Theme.fontSizeXs
+                        fontWeight: Theme.weightBody
+                        wrap: true
                     }
                 }
             }
@@ -265,7 +264,7 @@ Item {
                     text: "添加空间图钉批注"
                     color: Theme.textPrimary
                     fontSize: Theme.fontSizeXs
-                    fontWeight: 600
+                    fontWeight: Theme.weightLabel
                 }
                 Repeater {
                     model: ["#FF5A1F", "#38BDF8", "#10B981", "#F59E0B", "#A855F7"]
@@ -306,6 +305,7 @@ Item {
                     selectedTextColor: Theme.textSelectionFg
                     font.family: Theme.fontSans
                     font.pixelSize: Theme.fontSizeXs
+                    font.variableAxes: Theme.fontAxesBody
                     clip: true
                     onAccepted: {
                         if (text.trim().length > 0) {
@@ -383,20 +383,19 @@ Item {
 
             Column {
                 spacing: 1
-                Text {
+                MText {
                     text: (creativeRoot.sampledColor.hex ? String(creativeRoot.sampledColor.hex) : "")
                         + " · (" + (creativeRoot.sampledColor.px || 0) + "," + (creativeRoot.sampledColor.py || 0) + ")"
                     color: Theme.textPrimary
-                    font.family: Theme.fontMono
-                    font.pixelSize: 11
-                    font.weight: Font.DemiBold
+                    fontSize: 11
+                    fontWeight: Theme.weightTitle
                 }
-                Text {
+                MText {
                     text: "RGB(" + (creativeRoot.sampledColor.r || 0) + "," + (creativeRoot.sampledColor.g || 0) + "," + (creativeRoot.sampledColor.b || 0) + ")"
                         + " · HSL(" + (creativeRoot.sampledColor.h || 0) + "°," + (creativeRoot.sampledColor.s || 0) + "%," + (creativeRoot.sampledColor.l || 0) + "%)"
                     color: Theme.textMuted
-                    font.family: Theme.fontMono
-                    font.pixelSize: 9
+                    fontSize: 9
+                    fontWeight: Theme.weightBody
                 }
             }
         }

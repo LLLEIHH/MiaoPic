@@ -100,7 +100,7 @@ MModal {
                         : "太棒了！当前模式下未发现任何重复素材")
                 color: StudioController.duplicateGroupCount > 0 ? Theme.textPrimary : Theme.statusOk
                 fontSize: Theme.fontSizeXs
-                fontWeight: Theme.weightDemibold
+                fontWeight: Theme.weightLabel
             }
 
             MButton {
@@ -210,13 +210,13 @@ MModal {
                                                 height: 18
                                                 radius: Theme.radiusXs
                                                 color: Theme.statusOk
-                                                Text {
+                                                MText {
                                                     id: keepLbl
                                                     anchors.centerIn: parent
                                                     text: "推荐保留"
                                                     color: "#FFFFFF"
-                                                    font.pixelSize: 9
-                                                    font.weight: Font.DemiBold
+                                                    fontSize: 9
+                                                    fontWeight: Theme.weightLabel
                                                 }
                                             }
                                         }

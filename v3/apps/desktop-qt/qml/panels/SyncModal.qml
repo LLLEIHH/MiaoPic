@@ -78,7 +78,7 @@ MModal {
                         text: "当前素材库：" + LibraryController.libraryName
                         color: Theme.textPrimary
                         fontSize: Theme.fontSizeSm
-                        fontWeight: 600
+                        fontWeight: Theme.weightLabel
                     }
 
                     MPill {

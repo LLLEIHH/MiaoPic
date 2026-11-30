@@ -59,7 +59,7 @@ MenuItem {
                 return Theme.textPrimary
             }
             fontSize: Theme.fontSizeSm
-            fontWeight: itemDel.accent ? Theme.weightDemibold : Theme.weightRegular
+            fontWeight: itemDel.accent ? Theme.weightLabel : Theme.weightBody
             elideRight: true
         }
 
@@ -72,7 +72,7 @@ MenuItem {
             text: itemDel.shortcutHint
             color: Theme.textMuted
             fontSize: 11
-            fontWeight: Theme.weightLight
+            fontWeight: Theme.weightBody
         }
     }
 }

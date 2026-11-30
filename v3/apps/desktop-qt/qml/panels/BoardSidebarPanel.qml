@@ -43,7 +43,7 @@ ColumnLayout {
             text: "自由白板 (" + LibraryController.boards.length + ")"
             color: Theme.textPrimary
             fontSize: Theme.fontSizeSm
-            fontWeight: Theme.weightDemibold
+            fontWeight: Theme.weightLabel
             elideRight: true
         }
 
@@ -119,7 +119,7 @@ ColumnLayout {
                     text: bRow.displayName
                     color: bRow.active ? Theme.accentText : Theme.textSecondary
                     fontSize: Theme.fontSizeSm
-                    fontWeight: Theme.weightRegular
+                    fontWeight: bRow.active ? Theme.weightLabel : Theme.weightBody
                     elideRight: true
                 }
 
@@ -237,7 +237,7 @@ ColumnLayout {
                     text: String(bRow.ncount)
                     color: Theme.textMuted
                     fontSize: 11
-                    fontWeight: Theme.weightLight
+                    fontWeight: Theme.weightBody
                 }
             }
         }
@@ -249,7 +249,7 @@ ColumnLayout {
         text: "暂无白板（点 + 新建）"
         color: Theme.textMuted
         fontSize: 11
-        fontWeight: Theme.weightLight
+        fontWeight: Theme.weightBody
         elideRight: true
         Layout.fillWidth: true
     }

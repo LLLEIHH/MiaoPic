@@ -41,7 +41,7 @@ Item {
                 text: "格式"
                 color: Theme.textMuted
                 fontSize: 11
-                fontWeight: 600
+                fontWeight: Theme.weightLabel
             }
 
             Repeater {
@@ -67,14 +67,13 @@ Item {
                     border.width: 1
                     border.color: fmtChip.active ? Theme.accentRing : Theme.borderSubtle
 
-                    Text {
+                    MText {
                         id: fmtLbl
                         anchors.centerIn: parent
                         text: String(fmtChip.modelData.label)
                         color: fmtChip.active ? Theme.accentText : Theme.textSecondary
-                        font.family: Theme.fontMono
-                        font.pixelSize: 11
-                        font.weight: fmtChip.active ? Font.DemiBold : Font.Normal
+                        fontSize: 11
+                        fontWeight: Theme.weightLabel
                     }
 
                     MouseArea {
@@ -94,7 +93,7 @@ Item {
                 text: "画幅"
                 color: Theme.textMuted
                 fontSize: 11
-                fontWeight: 600
+                fontWeight: Theme.weightLabel
             }
 
             Repeater {
@@ -124,7 +123,7 @@ Item {
                         text: String(shapeChip.modelData.label)
                         color: shapeChip.active ? Theme.accentText : Theme.textSecondary
                         fontSize: Theme.fontSizeXs
-                        fontWeight: shapeChip.active ? 600 : 400
+                        fontWeight: Theme.weightLabel
                     }
 
                     MouseArea {
@@ -144,7 +143,7 @@ Item {
                 text: "分辨率"
                 color: Theme.textMuted
                 fontSize: 11
-                fontWeight: 600
+                fontWeight: Theme.weightLabel
             }
 
             Repeater {
@@ -166,14 +165,13 @@ Item {
                     border.width: 1
                     border.color: resChip.active ? Theme.accentRing : Theme.borderSubtle
 
-                    Text {
+                    MText {
                         id: resLbl
                         anchors.centerIn: parent
                         text: String(resChip.modelData.label)
                         color: resChip.active ? Theme.accentText : Theme.textSecondary
-                        font.family: Theme.fontMono
-                        font.pixelSize: 11
-                        font.weight: resChip.active ? Font.DemiBold : Font.Normal
+                        fontSize: 11
+                        fontWeight: Theme.weightLabel
                     }
 
                     MouseArea {
@@ -197,14 +195,13 @@ Item {
                 border.width: 1
                 border.color: LibraryController.filterOnlyHdr ? Theme.accentRing : Theme.borderSubtle
 
-                Text {
+                MText {
                     id: hdrOnlyLbl
                     anchors.centerIn: parent
                     text: "真 HDR"
                     color: LibraryController.filterOnlyHdr ? Theme.accentText : Theme.textSecondary
-                    font.family: Theme.fontMono
-                    font.pixelSize: 11
-                    font.weight: LibraryController.filterOnlyHdr ? Font.DemiBold : Font.Normal
+                    fontSize: 11
+                    fontWeight: Theme.weightLabel
                 }
                 MouseArea {
                     id: hdrOnlyMouse
@@ -223,14 +220,13 @@ Item {
                 border.width: 1
                 border.color: LibraryController.filterColorMode === "CMYK" ? Theme.accentRing : Theme.borderSubtle
 
-                Text {
+                MText {
                     id: cmykLbl
                     anchors.centerIn: parent
                     text: "CMYK"
                     color: LibraryController.filterColorMode === "CMYK" ? Theme.accentText : Theme.textSecondary
-                    font.family: Theme.fontMono
-                    font.pixelSize: 11
-                    font.weight: LibraryController.filterColorMode === "CMYK" ? Font.DemiBold : Font.Normal
+                    fontSize: 11
+                    fontWeight: Theme.weightLabel
                 }
                 MouseArea {
                     id: cmykMouse
@@ -258,14 +254,13 @@ Item {
                     border.width: 1
                     border.color: rateChip.active ? Theme.accentRing : Theme.borderSubtle
 
-                    Text {
+                    MText {
                         id: rateLbl
                         anchors.centerIn: parent
                         text: "≥" + rateChip.modelData + "★"
                         color: rateChip.active ? Theme.accentText : Theme.textSecondary
-                        font.family: Theme.fontMono
-                        font.pixelSize: 10
-                        font.weight: rateChip.active ? Font.DemiBold : Font.Normal
+                        fontSize: 10
+                        fontWeight: Theme.weightLabel
                     }
                     MouseArea {
                         id: rateMouse

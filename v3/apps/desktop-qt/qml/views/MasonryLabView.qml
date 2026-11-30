@@ -126,7 +126,7 @@ Item {
                             text: scaleBtn.text
                             color: scaleBtn.active ? Theme.textOnAccent : Theme.textSecondary
                             font.pixelSize: Theme.fontSizeSm
-                            font.weight: scaleBtn.active ? Font.DemiBold : Font.Normal
+                            font.variableAxes: Theme.fontAxesLabel
                             horizontalAlignment: Text.AlignHCenter
                             verticalAlignment: Text.AlignVCenter
                         }
@@ -204,7 +204,7 @@ Item {
                         text: autoBtn.text
                         color: root.autoScrolling ? Theme.textOnAccent : Theme.textPrimary
                         font.pixelSize: Theme.fontSizeSm
-                        font.weight: Font.Normal
+                        font.variableAxes: Theme.fontAxesLabel
                         horizontalAlignment: Text.AlignHCenter
                         verticalAlignment: Text.AlignVCenter
                     }
@@ -250,7 +250,7 @@ Item {
                     text: fpsMeter.fps.toFixed(0) + " FPS (" + fpsMeter.smoothedMs.toFixed(1) + "ms)"
                     color: fpsMeter.fps >= 55 ? Theme.statusOk : Theme.statusBusy
                     font.pixelSize: Theme.fontSizeSm
-                    font.weight: Font.DemiBold
+                    font.variableAxes: Theme.fontAxesTitle
                 }
             }
         }
@@ -310,7 +310,7 @@ Item {
                     text: "往返漂移 " + root.lastDriftPx.toFixed(3) + "px"
                     color: root.lastDriftPx === 0.0 ? Theme.statusOk : Theme.statusError
                     font.pixelSize: 11
-                    font.weight: Font.Normal
+                    font.variableAxes: Theme.fontAxesBody
                 }
                 Item { Layout.fillWidth: true }
                 Text {

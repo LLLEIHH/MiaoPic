@@ -33,7 +33,7 @@ ColumnLayout {
             text: "智能集合 (" + LibraryController.smartFolders.length + ")"
             color: Theme.textMuted
             fontSize: 11
-            fontWeight: Theme.weightDemibold
+            fontWeight: Theme.weightLabel
             elideRight: true
         }
 
@@ -108,7 +108,7 @@ ColumnLayout {
                     text: sfRow.sfName
                     color: sfRow.active ? Theme.textPrimary : Theme.textSecondary
                     fontSize: Theme.fontSizeSm
-                    fontWeight: sfRow.active ? Theme.weightDemibold : Theme.weightRegular
+                    fontWeight: sfRow.active ? Theme.weightLabel : Theme.weightBody
                     elideRight: true
                 }
 
@@ -226,7 +226,7 @@ ColumnLayout {
                     text: String(sfRow.sfCount)
                     color: Theme.textMuted
                     fontSize: 11
-                    fontWeight: Theme.weightLight
+                    fontWeight: Theme.weightBody
                 }
             }
         }
@@ -238,7 +238,7 @@ ColumnLayout {
         text: "暂无智能文件夹（可在指令栏一键保存）"
         color: Theme.textMuted
         fontSize: 11
-        fontWeight: Theme.weightLight
+        fontWeight: Theme.weightBody
         elideRight: true
         Layout.fillWidth: true
     }

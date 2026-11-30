@@ -51,7 +51,7 @@ Rectangle {
             text: LibraryController.libraryName
             color: Theme.textPrimary
             fontSize: Theme.fontSizeSm
-            fontWeight: Theme.weightDemibold
+            fontWeight: Theme.weightTitle
             elideRight: true
         }
 

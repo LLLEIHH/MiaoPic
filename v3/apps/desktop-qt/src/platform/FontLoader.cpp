@@ -92,7 +92,7 @@ FontLoadSummary FontLoader::installApplicationFonts(QGuiApplication& app,
     QFont defaultFont;
     defaultFont.setFamilies(uiCandidates);
     defaultFont.setPixelSize(13);
-    defaultFont.setHintingPreference(QFont::PreferVerticalHinting);
+    defaultFont.setVariableAxis(QFont::Tag("wght"), 380.0f);
     app.setFont(defaultFont);
 
     return summary;

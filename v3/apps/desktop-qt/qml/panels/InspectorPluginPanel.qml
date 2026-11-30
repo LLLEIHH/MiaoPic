@@ -25,7 +25,7 @@ ColumnLayout {
             text: "插件扩展 · EXIF / AI 参数"
             color: Theme.textSecondary
             fontSize: Theme.fontSizeXs
-            fontWeight: Theme.weightDemibold
+            fontWeight: Theme.weightLabel
         }
 
         MText {

@@ -46,8 +46,7 @@ class AppShellController : public QObject {
     Q_PROPERTY(bool maxButtonHovered READ maxButtonHovered NOTIFY maxButtonHoveredChanged)
     Q_PROPERTY(QString uiFontFamily READ uiFontFamily CONSTANT)
     Q_PROPERTY(QString monoFontFamily READ monoFontFamily CONSTANT)
-    Q_PROPERTY(int textRenderPreset READ textRenderPreset WRITE setTextRenderPreset NOTIFY textRenderPresetChanged)
-    Q_PROPERTY(QString textEngineSummary READ textEngineSummary NOTIFY textRenderPresetChanged)
+    Q_PROPERTY(QString textEngineSummary READ textEngineSummary NOTIFY textEngineSummaryChanged)
     Q_PROPERTY(QString toastText READ toastText NOTIFY toastChanged)
     Q_PROPERTY(QString toastTone READ toastTone NOTIFY toastChanged)
     Q_PROPERTY(int toastSeq READ toastSeq NOTIFY toastChanged)
@@ -87,7 +86,6 @@ public:
     void setActivePage(const QString& page);
     void setActiveViewMode(const QString& mode);
     void setGalleryColumns(int cols);
-    void setTextRenderPreset(int preset);
     void refreshTextEngineSummary();
 
     /// 立即落盘当前 UI 状态（供侧栏拖拽松手或测试调用）。
@@ -136,7 +134,6 @@ public:
     [[nodiscard]] bool maxButtonHovered() const noexcept { return m_frameless.isMaximizeHovered(); }
     [[nodiscard]] QString uiFontFamily() const { return m_uiFontFamily; }
     [[nodiscard]] QString monoFontFamily() const { return m_monoFontFamily; }
-    [[nodiscard]] int textRenderPreset() const noexcept { return m_textRenderPreset; }
     [[nodiscard]] QString textEngineSummary() const { return m_textEngineSummary; }
     [[nodiscard]] QString toastText() const { return m_toastText; }
     [[nodiscard]] QString toastTone() const { return m_toastTone; }
@@ -162,7 +159,7 @@ signals:
     void windowStateChanged();
     void windowDprChanged();
     void maxButtonHoveredChanged();
-    void textRenderPresetChanged();
+    void textEngineSummaryChanged();
     void toastChanged();
     void canvasFocusRequested();
 
@@ -199,7 +196,6 @@ private:
 
     QString m_uiFontFamily = QStringLiteral("Segoe UI");
     QString m_monoFontFamily = QStringLiteral("Consolas");
-    int m_textRenderPreset = 0;  // 0 = Auto, 1 = Crisp, 2 = Smooth
     QString m_textEngineSummary = QStringLiteral("Rust RHI");
     QString m_toastText;
     QString m_toastTone = QStringLiteral("info");

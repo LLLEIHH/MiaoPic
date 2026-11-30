@@ -49,7 +49,7 @@ ColumnLayout {
         text: "标签（大小写不敏感复用）"
         color: Theme.textSecondary
         fontSize: Theme.fontSizeXs
-        fontWeight: Theme.weightDemibold
+        fontWeight: Theme.weightLabel
     }
 
     Flow {

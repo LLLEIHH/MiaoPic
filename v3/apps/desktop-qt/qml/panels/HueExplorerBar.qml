@@ -35,7 +35,7 @@ Item {
             text: "色相探索"
             color: Theme.textMuted
             fontSize: 10
-            fontWeight: 600
+            fontWeight: Theme.weightLabel
         }
 
         RowLayout {

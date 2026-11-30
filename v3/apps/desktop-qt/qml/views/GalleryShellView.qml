@@ -406,7 +406,7 @@ Item {
                 : "尚未打开素材库"
             color: Theme.textPrimary
             fontSize: Theme.fontSizeLg
-            fontWeight: 600
+            fontWeight: Theme.weightTitle
         }
 
         MText {
@@ -474,7 +474,7 @@ Item {
             text: "松开即可导入到当前素材库（" + (ImportController.importMode === "indexed" ? "本地索引模式" : "托管复制模式") + "）"
             color: Theme.textPrimary
             fontSize: Theme.fontSizeLg
-            fontWeight: 600
+            fontWeight: Theme.weightTitle
         }
     }
 }

@@ -57,8 +57,6 @@ public:
     void shutdown();
 
     [[nodiscard]] bool isReady() const noexcept { return m_handle != nullptr; }
-    [[nodiscard]] int globalPreset() const noexcept { return m_globalPreset; }
-    void setGlobalPreset(int preset);
     [[nodiscard]] bool globalDarkTheme() const noexcept { return m_globalDarkTheme; }
     void setGlobalDarkTheme(bool dark);
 
@@ -79,7 +77,6 @@ public:
                              void* userData) const;
 
 signals:
-    void renderPresetChanged();
     void darkThemeChanged();
 
 private:
@@ -87,7 +84,6 @@ private:
     void refreshInfo();
 
     MiaoTextEngineHandle* m_handle = nullptr;
-    int m_globalPreset = 0;  // 0 = Auto, 1 = Crisp, 2 = Smooth
     bool m_globalDarkTheme = false;
     QString m_monoFamily;
     QString m_cjkFamily;

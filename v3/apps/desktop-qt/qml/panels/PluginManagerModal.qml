@@ -96,7 +96,7 @@ MModal {
                                 text: String(pCard.modelData.name || pCard.pid)
                                 color: Theme.textPrimary
                                 fontSize: Theme.fontSizeSm
-                                fontWeight: 600
+                                fontWeight: Theme.weightLabel
                             }
 
                             MPill {
@@ -205,7 +205,7 @@ MModal {
                     text: "ImageMagick Tier 2 管理面板"
                     color: Theme.textPrimary
                     fontSize: Theme.fontSizeSm
-                    fontWeight: 600
+                    fontWeight: Theme.weightLabel
                 }
 
                 MPill {

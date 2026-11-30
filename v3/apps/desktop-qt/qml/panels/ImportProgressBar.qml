@@ -41,7 +41,7 @@ Rectangle {
                 }
                 color: Theme.textPrimary
                 fontSize: Theme.fontSizeSm
-                fontWeight: 600
+                fontWeight: Theme.weightLabel
                 elideRight: true
             }
 

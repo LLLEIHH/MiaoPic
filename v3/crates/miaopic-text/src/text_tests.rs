@@ -1,53 +1,42 @@
 use crate::*;
 
 #[test]
-fn render_profile_routes_three_dpi_tiers_and_presets() {
-    // 1. 低分屏档 100%
+fn render_profile_uses_clean_unmodified_misans_vf_settings() {
+    // 1. 低分屏档 100%：不施加额外 hinting / wght_delta / gamma 干预
     let low_dark = RenderProfile::resolve(1.0, 14.0, true, UserRenderPreset::Auto);
-    assert_eq!(low_dark.hinting, HintingMode::Slight);
+    assert_eq!(low_dark.hinting, HintingMode::None);
     assert_eq!(low_dark.latin_subpixel_bins, 1);
+    assert_eq!(low_dark.wght_delta, 0);
+    assert!((low_dark.gamma_scale - 1.0).abs() < 1e-6);
     assert_eq!(low_dark.initial_atlas_size, 1024);
 
     let low_light = RenderProfile::resolve(1.0, 14.0, false, UserRenderPreset::Auto);
-    assert_eq!(low_light.wght_delta, 30);
+    assert_eq!(low_light.wght_delta, 0);
 
-    // 2. 分数缩放档 125%/150%：< 26px 物理字号启用轻度 Y 轴 Hinting，大字号 >= 26px 关闭 Hinting
-    let frac_small = RenderProfile::resolve(1.25, 16.25, true, UserRenderPreset::Auto);
-    assert_eq!(frac_small.hinting, HintingMode::Slight);
-    assert_eq!(frac_small.latin_subpixel_bins, 2);
-    assert_eq!(frac_small.initial_atlas_size, 2048);
-
+    // 2. 150% / 200% 高分屏：统一保持无干预，仅按 DPR 选择 2048px 图集
     let frac_150 = RenderProfile::resolve(1.5, 21.0, true, UserRenderPreset::Auto);
-    assert_eq!(frac_150.hinting, HintingMode::Slight);
-    assert_eq!(frac_150.latin_subpixel_bins, 2);
-    assert_eq!(frac_150.wght_delta, 10);
+    assert_eq!(frac_150.hinting, HintingMode::None);
+    assert_eq!(frac_150.latin_subpixel_bins, 1);
+    assert_eq!(frac_150.wght_delta, 0);
+    assert_eq!(frac_150.initial_atlas_size, 2048);
 
-    let frac_150_large = RenderProfile::resolve(1.5, 28.0, true, UserRenderPreset::Auto);
-    assert_eq!(frac_150_large.hinting, HintingMode::None);
-
-    // 3. 高分视网膜档 200%
-    let hidpi = RenderProfile::resolve(2.0, 28.0, true, UserRenderPreset::Auto);
+    let hidpi = RenderProfile::resolve(2.0, 28.0, false, UserRenderPreset::Crisp);
     assert_eq!(hidpi.hinting, HintingMode::None);
-    assert_eq!(hidpi.latin_subpixel_bins, 1);
     assert_eq!(hidpi.wght_delta, 0);
-
-    // 4. 用户预设覆盖
-    let crisp = RenderProfile::resolve(1.5, 28.0, true, UserRenderPreset::Crisp);
-    assert_eq!(crisp.hinting, HintingMode::Slight);
-    assert_eq!(crisp.wght_delta, 30);
-
-    let smooth = RenderProfile::resolve(1.0, 14.0, true, UserRenderPreset::Smooth);
-    assert_eq!(smooth.hinting, HintingMode::None);
-    assert_eq!(smooth.wght_delta, 5);
+    assert!((hidpi.gamma_scale - 1.0).abs() < 1e-6);
 }
 
 #[test]
-fn wght_quantization_clamps_and_steps_by_ten() {
+fn wght_passes_through_exact_new_tier_weights() {
     let pairing = FontPairingConfig::default();
+    assert_eq!(pairing.cjk_latin_gap_em, 0.0);
+    assert_eq!(pairing.cjk_baseline_shift_em, 0.0);
     let prof = RenderProfile::resolve(1.5, 21.0, true, UserRenderPreset::Auto);
-    // 全局 MiSans VF：400 + 0 + 10 = 410
-    assert_eq!(prof.resolve_wght(400, FontRole::LatinMono, &pairing), 410);
-    assert_eq!(prof.resolve_wght(400, FontRole::CjkSans, &pairing), 410);
+    // 新三级 MiSans VF 字重体系原样透传：360 / 380 / 470 / 580
+    assert_eq!(prof.resolve_wght(360, FontRole::CjkSans, &pairing), 360);
+    assert_eq!(prof.resolve_wght(380, FontRole::LatinMono, &pairing), 380);
+    assert_eq!(prof.resolve_wght(470, FontRole::CjkSans, &pairing), 470);
+    assert_eq!(prof.resolve_wght(580, FontRole::CjkSans, &pairing), 580);
     // 越界夹紧
     assert_eq!(prof.resolve_wght(50, FontRole::CjkSans, &pairing), 100);
     assert_eq!(prof.resolve_wght(999, FontRole::LatinMono, &pairing), 900);
@@ -201,18 +190,17 @@ fn bundled_misans_vf_renders_all_ui_strings_without_missing_glyphs() {
 }
 
 #[test]
-fn single_line_cjk_optical_vertical_center_matches_box_center() {
+fn new_three_tier_misans_vf_weights_render_cleanly() {
     let fonts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
     if !fonts_dir.join("MiSansVF.ttf").is_file() {
         return;
     }
     let mut engine = TextRenderEngine::new(Some(&fonts_dir), 1.5).expect("应加载 MiSansVF.ttf");
-    for (label, sz, wght) in [
-        ("全部素材", 13.0f32, 600u16),
-        ("未分类", 13.0, 400),
-        ("自由白板", 11.0, 600),
-        ("新建白板", 13.0, 400),
-        ("12345", 11.0, 400),
+    for (label, sz, wght, dark) in [
+        ("正文与次要说明", 13.0f32, 380u16, false),
+        ("深色正文与次要说明", 13.0, 360, true),
+        ("按钮 / 面板分组标题", 13.0, 470, false),
+        ("主标题 / 12345", 16.0, 580, true),
     ] {
         let out = engine.layout_text(&TextLayoutRequest {
             text: label,
@@ -220,7 +208,7 @@ fn single_line_cjk_optical_vertical_center_matches_box_center() {
             base_weight: wght,
             max_logical_width: None,
             enable_ligatures: false,
-            is_dark_theme: false,
+            is_dark_theme: dark,
             preset: UserRenderPreset::Auto,
             dpr: 1.5,
             origin_x_logical: 0.0,
@@ -228,14 +216,9 @@ fn single_line_cjk_optical_vertical_center_matches_box_center() {
             max_lines: 1,
             elide_right: false,
         });
-        let min_y = out.vertices.iter().map(|v| v.y).fold(f32::INFINITY, f32::min);
-        let max_y = out.vertices.iter().map(|v| v.y).fold(f32::NEG_INFINITY, f32::max);
-        let ink_mid = (min_y + max_y) * 0.5;
-        let box_mid = out.logical_height * 0.5;
-        assert!(
-            (ink_mid - box_mid).abs() <= 0.55,
-            "[{label} sz={sz} w={wght}] 光学中线偏移过大：inkMid={ink_mid:.3} vs boxMid={box_mid:.3} (delta={:+.3})",
-            ink_mid - box_mid
-        );
+        assert!((out.gamma_scale - 1.0).abs() < 1e-6);
+        assert!(out.logical_width > 20.0);
+        assert!(out.logical_height > 8.0);
+        assert!(!out.vertices.is_empty());
     }
 }

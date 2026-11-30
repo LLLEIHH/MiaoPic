@@ -82,7 +82,7 @@ Item {
                 text: String(nodeRoot.nodeData.title || "小画板")
                 color: Theme.textPrimary
                 fontSize: Theme.fontSizeSm
-                fontWeight: 600
+                fontWeight: Theme.weightLabel
                 elideRight: true
             }
 
@@ -127,7 +127,7 @@ Item {
                 text: nodeRoot.isMissingAsset ? "⚠ 原素材已移除" : "⚠ 磁盘卷离线"
                 color: nodeRoot.isMissingAsset ? Theme.statusError : Theme.statusBusy
                 fontSize: Theme.fontSizeXs
-                fontWeight: 600
+                fontWeight: Theme.weightLabel
             }
 
             MText {

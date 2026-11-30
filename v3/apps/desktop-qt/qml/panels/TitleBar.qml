@@ -106,7 +106,7 @@ Rectangle {
             text: "MiaoPic"
             color: Theme.textPrimary
             fontSize: Theme.fontSizeMd
-            fontWeight: 600
+            fontWeight: Theme.weightTitle
         }
 
         MIconButton {

@@ -106,7 +106,7 @@ Item {
                             text: pingButton.text
                             color: Theme.textOnAccent
                             font.pixelSize: Theme.fontSizeMd
-                            font.weight: Font.Normal
+                            font.variableAxes: Theme.fontAxesLabel
                             horizontalAlignment: Text.AlignHCenter
                             verticalAlignment: Text.AlignVCenter
                         }
@@ -196,7 +196,7 @@ Item {
                         text: "Rust 异步响应"
                         color: Theme.textPrimary
                         font.pixelSize: Theme.fontSizeMd
-                        font.weight: Font.Normal
+                        font.variableAxes: Theme.fontAxesLabel
                     }
 
                     Item { Layout.fillWidth: true }
@@ -227,7 +227,7 @@ Item {
                                ? Theme.statusError
                                : Theme.textPrimary
                         font.pixelSize: Theme.fontSizeSm
-                        font.weight: Font.Normal
+                        font.variableAxes: Theme.fontAxesBody
                     }
 
                     Text { text: "引擎 / 版本"; color: Theme.textSecondary; font.pixelSize: Theme.fontSizeSm }

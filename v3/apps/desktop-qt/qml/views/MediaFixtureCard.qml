@@ -79,7 +79,7 @@ Item {
                             return Theme.textSecondary
                         }
                         font.pixelSize: Theme.fontSizeMd
-                        font.weight: Font.Normal
+                        font.variableAxes: Theme.fontAxesBody
                     }
 
                     Text {
@@ -132,7 +132,7 @@ Item {
                         text: cardRoot.sample.title
                         color: Theme.textPrimary
                         font.pixelSize: 13
-                        font.weight: Font.Normal
+                        font.variableAxes: Theme.fontAxesBody
                         elide: Text.ElideRight
                     }
 

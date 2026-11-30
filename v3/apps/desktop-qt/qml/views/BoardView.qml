@@ -131,7 +131,7 @@ Item {
                     text: "点击素材加入当前白板"
                     color: Theme.textPrimary
                     fontSize: Theme.fontSizeSm
-                    fontWeight: 600
+                    fontWeight: Theme.weightLabel
                 }
                 MIconButton {
                     iconText: "✕"
@@ -203,7 +203,7 @@ Item {
             text: "尚未打开自由白板"
             color: Theme.textPrimary
             fontSize: Theme.fontSizeLg
-            fontWeight: 600
+            fontWeight: Theme.weightTitle
         }
 
         MButton {

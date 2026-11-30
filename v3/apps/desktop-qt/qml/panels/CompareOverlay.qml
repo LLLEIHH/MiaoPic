@@ -71,7 +71,7 @@ Item {
                     text: "对比工作室（" + (cmpRoot.assetIds ? cmpRoot.assetIds.length : 0) + " 张）"
                     color: Theme.textPrimary
                     fontSize: Theme.fontSizeMd
-                    fontWeight: 600
+                    fontWeight: Theme.weightTitle
                 }
 
                 // 三模式切换胶囊
@@ -360,7 +360,7 @@ Item {
                             text: "⇄"
                             color: "#FFFFFF"
                             font.pixelSize: 12
-                            font.weight: Font.DemiBold
+                            font.variableAxes: Theme.fontAxesLabel
                         }
                     }
 
@@ -383,7 +383,7 @@ Item {
                     MText {
                         id: lblA; anchors.centerIn: parent
                         text: "A · " + (cmpRoot.metaA && cmpRoot.metaA.fileName ? String(cmpRoot.metaA.fileName) : "")
-                        color: Theme.textPrimary; fontSize: 11; fontWeight: 600
+                        color: Theme.textPrimary; fontSize: 11; fontWeight: Theme.weightLabel
                     }
                 }
                 Rectangle {
@@ -393,7 +393,7 @@ Item {
                     MText {
                         id: lblB; anchors.centerIn: parent
                         text: "B · " + (cmpRoot.metaB && cmpRoot.metaB.fileName ? String(cmpRoot.metaB.fileName) : "")
-                        color: Theme.textPrimary; fontSize: 11; fontWeight: 600
+                        color: Theme.textPrimary; fontSize: 11; fontWeight: Theme.weightLabel
                     }
                 }
             }

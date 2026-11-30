@@ -76,7 +76,7 @@ Item {
                                 text: thumbModeBtn.text
                                 color: !root.usePreviewMode ? Theme.textOnAccent : Theme.textSecondary
                                 font.pixelSize: Theme.fontSizeSm
-                                font.weight: !root.usePreviewMode ? Font.DemiBold : Font.Normal
+                                font.variableAxes: Theme.fontAxesLabel
                                 horizontalAlignment: Text.AlignHCenter
                                 verticalAlignment: Text.AlignVCenter
                             }
@@ -96,7 +96,7 @@ Item {
                                 text: previewModeBtn.text
                                 color: root.usePreviewMode ? Theme.textOnAccent : Theme.textSecondary
                                 font.pixelSize: Theme.fontSizeSm
-                                font.weight: root.usePreviewMode ? Font.DemiBold : Font.Normal
+                                font.variableAxes: Theme.fontAxesLabel
                                 horizontalAlignment: Text.AlignHCenter
                                 verticalAlignment: Text.AlignVCenter
                             }

@@ -254,27 +254,15 @@ void AppShellController::setGalleryColumns(int cols) {
     saveState();
 }
 
-void AppShellController::setTextRenderPreset(int preset) {
-    const int clamped = std::clamp(preset, 0, 2);
-    if (m_textRenderPreset == clamped) return;
-    m_textRenderPreset = clamped;
-    if (auto* svc = TextEngineService::instance()) {
-        svc->setGlobalPreset(clamped);
-    }
-    emit textRenderPresetChanged();
-    saveState();
-}
-
 void AppShellController::refreshTextEngineSummary() {
     if (auto* svc = TextEngineService::instance(); svc != nullptr && svc->isReady()) {
-        svc->setGlobalPreset(m_textRenderPreset);
         const QString vfTag = svc->usingBundledCjk()
                                   ? QStringLiteral("内置VF")
                                   : QStringLiteral("系统回退");
         m_textEngineSummary = QStringLiteral("%1 (%2 · R8 %3px)")
                                   .arg(svc->cjkFamily(), vfTag)
                                   .arg(svc->atlasSize());
-        emit textRenderPresetChanged();
+        emit textEngineSummaryChanged();
     }
 }
 
@@ -513,7 +501,6 @@ void AppShellController::loadState() {
                       savedAccent == QStringLiteral("mono"))
                          ? savedAccent
                          : QStringLiteral("orange");
-    m_textRenderPreset = std::clamp(obj.value(QStringLiteral("textRenderPreset")).toInt(0), 0, 2);
 }
 
 void AppShellController::saveState() const {
@@ -529,7 +516,6 @@ void AppShellController::saveState() const {
         {QStringLiteral("accentPreset"), m_accentPreset},
         {QStringLiteral("activeViewMode"), m_activeViewMode},
         {QStringLiteral("galleryColumns"), m_galleryColumns},
-        {QStringLiteral("textRenderPreset"), m_textRenderPreset},
     };
     QFile f(m_configFilePath);
     if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {

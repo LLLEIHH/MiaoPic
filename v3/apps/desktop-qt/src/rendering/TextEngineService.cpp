@@ -73,15 +73,6 @@ void TextEngineService::shutdown() {
     }
 }
 
-void TextEngineService::setGlobalPreset(int preset) {
-    const int clamped = std::clamp(preset, 0, 2);
-    if (m_globalPreset == clamped) {
-        return;
-    }
-    m_globalPreset = clamped;
-    emit renderPresetChanged();
-}
-
 void TextEngineService::setGlobalDarkTheme(bool dark) {
     if (m_globalDarkTheme == dark) {
         return;

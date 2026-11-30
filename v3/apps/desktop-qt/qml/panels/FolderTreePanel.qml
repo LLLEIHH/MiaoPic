@@ -358,7 +358,7 @@ ColumnLayout {
                 text: "文件夹 (" + LibraryController.totalFolderCount + ")"
                 color: Theme.textMuted
                 fontSize: 11
-                fontWeight: Theme.weightDemibold
+                fontWeight: Theme.weightLabel
                 elideRight: true
             }
 
@@ -593,7 +593,7 @@ ColumnLayout {
                     text: fRow.name
                     color: (fRow.active || fRow.dropHovered) ? Theme.textPrimary : Theme.textSecondary
                     fontSize: Theme.fontSizeSm
-                    fontWeight: (fRow.active || fRow.dropHovered) ? Theme.weightDemibold : Theme.weightRegular
+                    fontWeight: (fRow.active || fRow.dropHovered) ? Theme.weightLabel : Theme.weightBody
                     elideRight: true
                 }
 
@@ -769,10 +769,9 @@ ColumnLayout {
                             verticalAlignment: Qt.AlignVCenter
                             visible: draftInput.text.length === 0
                             text: "新建文件夹"
-                            color: Theme.textSecondary
-                            opacity: 0.55
+                            color: Theme.textMuted
                             fontSize: Theme.fontSizeSm
-                            fontWeight: Theme.weightLight
+                            fontWeight: Theme.weightBody
                             elideRight: true
                         }
                     }
@@ -805,7 +804,7 @@ ColumnLayout {
                     text: fRow.dropHovered ? "+ 归类" : String(fRow.totalCount)
                     color: fRow.dropHovered ? Theme.accent : Theme.textMuted
                     fontSize: 11
-                    fontWeight: fRow.dropHovered ? Theme.weightDemibold : Theme.weightLight
+                    fontWeight: fRow.dropHovered ? Theme.weightLabel : Theme.weightBody
                 }
             }
         }
@@ -816,7 +815,7 @@ ColumnLayout {
                 text: "暂无文件夹"
                 color: Theme.textMuted
                 fontSize: Theme.fontSizeXs
-                fontWeight: Theme.weightLight
+                fontWeight: Theme.weightBody
             }
         }
     }

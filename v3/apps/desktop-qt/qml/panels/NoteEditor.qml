@@ -48,7 +48,7 @@ ColumnLayout {
             text: "备注（自动同步 FTS5）"
             color: Theme.textSecondary
             fontSize: Theme.fontSizeXs
-            fontWeight: Theme.weightDemibold
+            fontWeight: Theme.weightLabel
         }
 
         MText {
@@ -109,7 +109,7 @@ ColumnLayout {
                 text: noteRoot.readOnly ? "只读模式不可编辑备注" : "输入备注，300ms 后自动保存并建索引..."
                 color: Theme.textMuted
                 fontSize: Theme.fontSizeXs
-                fontWeight: Theme.weightLight
+                fontWeight: Theme.weightBody
             }
         }
     }

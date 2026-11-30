@@ -65,7 +65,7 @@ MModal {
         text: "当前素材库"
         color: Theme.textMuted
         fontSize: Theme.fontSizeXs
-        fontWeight: 600
+        fontWeight: Theme.weightLabel
     }
 
     Rectangle {
@@ -91,7 +91,7 @@ MModal {
                     text: LibraryController.libraryName + (LibraryController.readOnly ? "（只读）" : "")
                     color: Theme.textPrimary
                     fontSize: Theme.fontSizeSm
-                    fontWeight: Theme.weightDemibold
+                    fontWeight: Theme.weightTitle
                     elideRight: true
                 }
 
@@ -119,7 +119,7 @@ MModal {
         text: "导入 Eagle 素材库（索引模式，不复制原文件）"
         color: Theme.textMuted
         fontSize: Theme.fontSizeXs
-        fontWeight: 600
+        fontWeight: Theme.weightLabel
     }
 
     RowLayout {
@@ -190,7 +190,7 @@ MModal {
             text: "通用导入模式"
             color: Theme.textMuted
             fontSize: Theme.fontSizeXs
-            fontWeight: 600
+            fontWeight: Theme.weightLabel
         }
 
         Item { Layout.fillWidth: true }

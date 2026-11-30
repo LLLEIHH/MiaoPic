@@ -500,7 +500,7 @@ Item {
             text: "该素材所在磁盘卷已离线，无法加载高清预览"
             color: Theme.statusBusy
             fontSize: Theme.fontSizeLg
-            fontWeight: 600
+            fontWeight: Theme.weightTitle
         }
 
         // 左右轻浮翻页箭头（独立 HDR 子窗口激活时避让原生 HWND，改由底栏 < > 与方向键翻页）

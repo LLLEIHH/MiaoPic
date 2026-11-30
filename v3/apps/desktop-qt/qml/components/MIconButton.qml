@@ -51,7 +51,7 @@ Button {
             text: control.iconText
             font.family: Theme.fontFamily
             font.pixelSize: Math.max(13, Math.round(control.buttonSize * 0.54))
-            font.weight: Font.Normal
+            font.variableAxes: Theme.fontAxesLabel
             color: control.resolvedColor
             horizontalAlignment: Text.AlignHCenter
             verticalAlignment: Text.AlignVCenter

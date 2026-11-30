@@ -34,8 +34,7 @@ int main(int argc, char* argv[]) {
     QElapsedTimer startupTimer;
     startupTimer.start();
 
-    // Windows 多屏异构 DPI 严格 1:1 透传（避免二次分数缩放 1.5*1.1=1.65 导致 4K 150% 屏下文字与 1px 描边发虚）；
-    // 舒适的 4K 尺寸比例统一由 Theme.qml 偶数逻辑字号与控件规范原生提供。
+    // Windows 多屏异构 DPI 严格 1:1 透传
     QGuiApplication::setHighDpiScaleFactorRoundingPolicy(
         Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
 
@@ -43,9 +42,6 @@ int main(int argc, char* argv[]) {
     app.setOrganizationName(QStringLiteral("MiaoPic"));
     app.setApplicationName(QStringLiteral("MiaoPic"));
     app.setApplicationVersion(QStringLiteral("3.0.0"));
-
-    // 启用系统原生光栅文本渲染，消除 Qt SDF 距离场在 4K 150% 下小号中英文发虚/笔划粗细不均问题
-    QQuickWindow::setTextRenderType(QQuickWindow::NativeTextRendering);
 
     // 注册多分辨率 neon-ai-cat 品牌图标，确保任务栏、Alt+Tab 与顶层窗口在任意 DPI 下清晰显示
     QIcon appIcon;

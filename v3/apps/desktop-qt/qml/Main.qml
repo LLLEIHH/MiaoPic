@@ -561,7 +561,7 @@ Window {
                     + (OrganizeController.hoveredDropFolderId.length > 0 ? " → 松手加入分组" : " → 拖至左侧文件夹")
                 color: Theme.textPrimary
                 fontSize: Theme.fontSizeXs
-                fontWeight: Theme.weightDemibold
+                fontWeight: Theme.weightLabel
             }
         }
 
@@ -629,7 +629,7 @@ Window {
                                     : "")
                             color: Theme.textPrimary
                             fontSize: Theme.fontSizeSm
-                            fontWeight: Theme.weightDemibold
+                            fontWeight: Theme.weightTitle
                             wrap: true
                         }
 
@@ -638,7 +638,7 @@ Window {
                             text: "• 仅属于此文件夹的 " + folderDeleteConfirmModal.delExclusiveCount + " 项素材：原文件将移入系统回收站，并从素材库移除。"
                             color: Theme.statusError
                             fontSize: Theme.fontSizeXs
-                            fontWeight: Theme.weightDemibold
+                            fontWeight: Theme.weightLabel
                             wrap: true
                         }
 
@@ -647,7 +647,7 @@ Window {
                             text: "• 同时属于其他文件夹的 " + folderDeleteConfirmModal.delSharedCount + " 项素材：仅从当前删除的文件夹中移除，其他文件夹内的素材保留不动。"
                             color: Theme.textSecondary
                             fontSize: Theme.fontSizeXs
-                            fontWeight: Theme.weightLight
+                            fontWeight: Theme.weightBody
                             wrap: true
                         }
                     }

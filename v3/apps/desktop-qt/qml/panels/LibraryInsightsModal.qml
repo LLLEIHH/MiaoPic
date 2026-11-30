@@ -53,19 +53,19 @@ MModal {
                         text: String(kpiCard.modelData.k)
                         color: Theme.textMuted
                         fontSize: 10
-                        fontWeight: Theme.weightLight
+                        fontWeight: Theme.weightBody
                     }
-                    Text {
+                    MText {
                         text: String(kpiCard.modelData.v)
                         color: Theme.textPrimary
-                        font.family: Theme.fontMono
-                        font.pixelSize: 16
-                        font.weight: Font.DemiBold
+                        fontSize: 16
+                        fontWeight: Theme.weightTitle
                     }
                     MText {
                         text: String(kpiCard.modelData.sub)
                         color: Theme.textSecondary
                         fontSize: 10
+                        fontWeight: Theme.weightBody
                     }
                 }
             }
@@ -116,7 +116,7 @@ MModal {
                 text: "格式分布"
                 color: Theme.textMuted
                 fontSize: 10
-                fontWeight: 600
+                fontWeight: Theme.weightLabel
             }
 
             Repeater {
@@ -129,13 +129,12 @@ MModal {
                     Layout.fillWidth: true
                     spacing: 6
 
-                    Text {
+                    MText {
                         Layout.preferredWidth: 42
                         text: String(fmtRow.modelData.label)
                         color: Theme.textPrimary
-                        font.family: Theme.fontMono
-                        font.pixelSize: 10
-                        font.weight: Font.Normal
+                        fontSize: 10
+                        fontWeight: Theme.weightBody
                     }
 
                     Rectangle {
@@ -151,13 +150,13 @@ MModal {
                         }
                     }
 
-                    Text {
+                    MText {
                         Layout.preferredWidth: 42
-                        horizontalAlignment: Text.AlignRight
+                        horizontalAlignment: Qt.AlignRight
                         text: String(fmtRow.modelData.count)
                         color: Theme.textSecondary
-                        font.family: Theme.fontMono
-                        font.pixelSize: 10
+                        fontSize: 10
+                        fontWeight: Theme.weightBody
                     }
                 }
             }
@@ -173,7 +172,7 @@ MModal {
                 text: "分辨率分层"
                 color: Theme.textMuted
                 fontSize: 10
-                fontWeight: 600
+                fontWeight: Theme.weightLabel
             }
 
             Repeater {
@@ -186,13 +185,12 @@ MModal {
                     Layout.fillWidth: true
                     spacing: 6
 
-                    Text {
+                    MText {
                         Layout.preferredWidth: 56
                         text: String(resRow.modelData.label)
                         color: Theme.textPrimary
-                        font.family: Theme.fontMono
-                        font.pixelSize: 10
-                        font.weight: Font.Normal
+                        fontSize: 10
+                        fontWeight: Theme.weightBody
                     }
 
                     Rectangle {
@@ -208,13 +206,13 @@ MModal {
                         }
                     }
 
-                    Text {
+                    MText {
                         Layout.preferredWidth: 42
-                        horizontalAlignment: Text.AlignRight
+                        horizontalAlignment: Qt.AlignRight
                         text: String(resRow.modelData.count)
                         color: Theme.textSecondary
-                        font.family: Theme.fontMono
-                        font.pixelSize: 10
+                        fontSize: 10
+                        fontWeight: Theme.weightBody
                     }
                 }
             }

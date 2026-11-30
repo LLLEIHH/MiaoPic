@@ -46,7 +46,7 @@ Item {
                 text: "快速色彩检索（CIELAB 主色调匹配）"
                 color: Theme.textMuted
                 fontSize: 10
-                fontWeight: Theme.weightDemibold
+                fontWeight: Theme.weightLabel
             }
 
             RowLayout {

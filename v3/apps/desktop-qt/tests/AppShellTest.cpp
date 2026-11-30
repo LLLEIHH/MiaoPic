@@ -60,7 +60,6 @@ private slots:
             ctrl.setGalleryColumns(99);
             QCOMPARE(ctrl.galleryColumns(), miaopic::AppShellController::kMaxGalleryColumns);
             ctrl.setGalleryColumns(6);
-            ctrl.setTextRenderPreset(2);
             ctrl.saveState();
         }
 
@@ -77,7 +76,6 @@ private slots:
             QVERIFY(!ctrl2.showCardMeta());
             QCOMPARE(ctrl2.activeViewMode(), QStringLiteral("grid"));
             QCOMPARE(ctrl2.galleryColumns(), 6);
-            QCOMPARE(ctrl2.textRenderPreset(), 2);
         }
     }
 

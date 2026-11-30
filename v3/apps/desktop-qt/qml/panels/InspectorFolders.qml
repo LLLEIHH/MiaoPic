@@ -26,7 +26,7 @@ ColumnLayout {
             text: "所属文件夹（一图多分组）"
             color: Theme.textSecondary
             fontSize: Theme.fontSizeXs
-            fontWeight: Theme.weightDemibold
+            fontWeight: Theme.weightLabel
         }
 
         MButton {
@@ -92,7 +92,7 @@ ColumnLayout {
         text: "未分配文件夹（拖到左栏文件夹或点“+ 分组”）"
         color: Theme.textMuted
         fontSize: 11
-        fontWeight: Theme.weightLight
+        fontWeight: Theme.weightBody
     }
 
     Flow {

@@ -112,7 +112,7 @@ Item {
                     text: barRoot.fileName
                     color: Theme.textPrimary
                     fontSize: Theme.fontSizeXs
-                    fontWeight: Theme.weightRegular
+                    fontWeight: Theme.weightBody
                     elideRight: true
                 }
 

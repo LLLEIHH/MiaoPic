@@ -56,7 +56,7 @@ Rectangle {
                 text: "检测到 " + LibraryController.offlineRootCount + " 个离线卷（元数据已完整保留，未删除任何记录）"
                 color: Theme.textPrimary
                 fontSize: Theme.fontSizeSm
-                fontWeight: Theme.weightDemibold
+                fontWeight: Theme.weightLabel
                 elideRight: true
             }
 

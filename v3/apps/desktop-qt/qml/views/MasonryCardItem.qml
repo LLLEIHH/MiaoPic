@@ -145,7 +145,7 @@ Item {
                     text: "离线卷"
                     color: Theme.statusBusy
                     fontSize: Theme.fontSizeSm
-                    fontWeight: 600
+                    fontWeight: Theme.weightLabel
                 }
 
                 MText {
@@ -157,13 +157,13 @@ Item {
             }
 
             // 纯占位模式序号水印
-            Text {
+            MText {
                 anchors.centerIn: parent
                 visible: !card.cardOffline && card.cardImageUrl.length === 0
                 text: "#" + card.cardIndex
                 color: Theme.textMuted
-                font.family: Theme.fontMono
-                font.pixelSize: 12
+                fontSize: 12
+                fontWeight: Theme.weightBody
             }
 
             // 左上角 22×22 磨砂多选勾选框（悬停或选中显现，点击切换多选状态）
@@ -207,14 +207,13 @@ Item {
                     border.width: 1
                     border.color: Theme.borderHud
 
-                    Text {
+                    MText {
                         id: starBadgeLbl
                         anchors.centerIn: parent
                         text: "★ " + card.cardRating
                         color: Theme.starActive
-                        font.family: Theme.fontMono
-                        font.pixelSize: 11
-                        font.weight: Font.DemiBold
+                        fontSize: 11
+                        fontWeight: Theme.weightLabel
                     }
                 }
 
@@ -227,14 +226,13 @@ Item {
                     border.width: 1
                     border.color: Theme.accentRing
 
-                    Text {
+                    MText {
                         id: hdrBadgeLbl
                         anchors.centerIn: parent
                         text: "HDR"
                         color: Theme.accentText
-                        font.family: Theme.fontMono
-                        font.pixelSize: 10
-                        font.weight: Font.DemiBold
+                        fontSize: 10
+                        fontWeight: Theme.weightLabel
                     }
                 }
             }
@@ -253,17 +251,16 @@ Item {
                 border.width: 1
                 border.color: Theme.borderHud
 
-                Text {
+                MText {
                     id: metaBadgeText
                     anchors.centerIn: parent
                     width: parent.width - 10
-                    horizontalAlignment: Text.AlignHCenter
+                    horizontalAlignment: Qt.AlignHCenter
                     text: card.cardSubtitle
                     color: Theme.textPrimary
-                    font.family: Theme.fontMono
-                    font.pixelSize: 10
-                    font.weight: Font.Normal
-                    elide: Text.ElideRight
+                    fontSize: 10
+                    fontWeight: Theme.weightBody
+                    elideRight: true
                 }
             }
         }
@@ -298,7 +295,7 @@ Item {
                     text: card.cardTitle.length > 0 ? card.cardTitle : ("素材 #" + card.cardIndex)
                     color: Theme.textPrimary
                     fontSize: Theme.fontSizeSm
-                    fontWeight: card.isSelected ? Theme.weightDemibold : Theme.weightRegular
+                    fontWeight: card.isSelected ? Theme.weightLabel : Theme.weightBody
                     elideRight: true
                 }
 
@@ -306,17 +303,16 @@ Item {
                     width: parent.width
                     spacing: 6
 
-                    Text {
+                    MText {
                         width: Math.max(0, parent.width - (dotRow.visible ? (dotRow.implicitWidth + 6) : 0))
                         anchors.verticalCenter: parent.verticalCenter
                         text: card.cardSubtitle.length > 0
                             ? card.cardSubtitle
                             : (Math.round(card.width) + "×" + Math.round(card.height))
                         color: card.cardOffline ? Theme.statusBusy : Theme.textSecondary
-                        font.family: Theme.fontMono
-                        font.pixelSize: 11
-                        font.weight: Font.Light
-                        elide: Text.ElideRight
+                        fontSize: 11
+                        fontWeight: Theme.weightBody
+                        elideRight: true
                     }
 
                     // 3 色主色调微圆点（零额外查询，随快照直出）

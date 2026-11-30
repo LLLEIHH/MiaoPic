@@ -21,7 +21,7 @@ Button {
         id: contentText
         text: control.text
         fontSize: control.compact ? Theme.fontSizeXs : Theme.fontSizeSm
-        fontWeight: (control.variant === "primary" || control.active) ? Theme.weightDemibold : Theme.weightRegular
+        fontWeight: control.variant === "primary" ? Theme.weightTitle : Theme.weightLabel
         color: {
             if (control.variant === "primary") return Theme.textOnAccent
             if (control.variant === "danger") return Theme.statusError

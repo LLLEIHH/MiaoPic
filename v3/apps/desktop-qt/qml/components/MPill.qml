@@ -55,7 +55,7 @@ Rectangle {
             text: pill.label
             color: pill.active ? Theme.accentText : Theme.textSecondary
             fontSize: Theme.fontSizeXs
-            fontWeight: pill.active ? Theme.weightDemibold : Theme.weightRegular
+            fontWeight: Theme.weightLabel
         }
 
         Text {

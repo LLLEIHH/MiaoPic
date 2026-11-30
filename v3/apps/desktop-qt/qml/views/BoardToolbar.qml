@@ -57,7 +57,7 @@ Item {
                 text: BoardController.boardName
                 color: Theme.textPrimary
                 fontSize: Theme.fontSizeSm
-                fontWeight: 600
+                fontWeight: Theme.weightTitle
                 elideRight: true
             }
 

@@ -252,20 +252,19 @@ Rectangle {
                             border.color: Theme.borderSubtle
                         }
 
-                        Text {
+                        MText {
                             visible: cap.modelData.prefix && String(cap.modelData.prefix).length > 0
                             text: cap.modelData.prefix ? String(cap.modelData.prefix) : ""
                             color: cap.isIssue ? Theme.statusBusy : Theme.syntaxText
-                            font.family: Theme.fontMono
-                            font.pixelSize: 10
-                            font.weight: Font.DemiBold
+                            fontSize: 10
+                            fontWeight: Theme.weightLabel
                         }
 
-                        Text {
+                        MText {
                             text: cap.modelData.label ? String(cap.modelData.label) : String(cap.modelData.raw || "")
                             color: cap.isIssue ? Theme.statusBusy : Theme.textPrimary
-                            font.family: Theme.fontMono
-                            font.pixelSize: 11
+                            fontSize: 11
+                            fontWeight: Theme.weightLabel
                         }
 
                         Text {
@@ -297,6 +296,7 @@ Rectangle {
             selectedTextColor: Theme.textSelectionFg
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontSizeSm
+            font.variableAxes: Theme.fontAxesBody
             clip: true
 
             MText {
@@ -306,7 +306,7 @@ Rectangle {
                 text: "搜索素材或指令（如 W+2000 C=暖黄 F=PNG *+4）…"
                 color: Theme.textMuted
                 fontSize: Theme.fontSizeSm
-                fontWeight: Theme.weightLight
+                fontWeight: Theme.weightBody
                 elideRight: true
                 width: parent.width
             }
@@ -370,14 +370,13 @@ Rectangle {
             radius: Theme.radiusXs
             color: Theme.accentSoft
 
-            Text {
+            MText {
                 id: latencyLbl
                 anchors.centerIn: parent
                 text: LibraryController.lastQueryMs.toFixed(2) + "ms"
                 color: Theme.accentText
-                font.family: Theme.fontMono
-                font.pixelSize: 10
-                font.weight: Font.Light
+                fontSize: 10
+                fontWeight: Theme.weightBody
             }
         }
 

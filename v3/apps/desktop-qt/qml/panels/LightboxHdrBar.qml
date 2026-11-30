@@ -104,7 +104,7 @@ Item {
                         color: (hdrBar.hdrDisplayActive && !hdrBar.simulateSdr)
                             ? Theme.starActive : Theme.textSecondary
                         fontSize: 10
-                        fontWeight: 600
+                        fontWeight: Theme.weightLabel
                     }
                 }
 

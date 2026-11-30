@@ -87,34 +87,9 @@ MModal {
         }
     }
 
-    // 3. 字体渲染档位
-    RowLayout {
-        Layout.fillWidth: true
-        spacing: 8
-
-        MText { text: "字体渲染档位"; color: Theme.textSecondary; fontSize: Theme.fontSizeSm }
-        Item { Layout.fillWidth: true }
-
-        Repeater {
-            model: [
-                { id: 0, label: "自动（推荐）" },
-                { id: 1, label: "清晰锐利" },
-                { id: 2, label: "平滑柔和" }
-            ]
-            delegate: MButton {
-                id: presetBtn
-                required property var modelData
-                text: String(presetBtn.modelData.label)
-                compact: true
-                active: AppShellController.textRenderPreset === presetBtn.modelData.id
-                onClicked: AppShellController.textRenderPreset = presetBtn.modelData.id
-            }
-        }
-    }
-
     Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.borderSubtle }
 
-    // 4. 全局键盘快捷键契约
+    // 3. 全局键盘快捷键契约
     Repeater {
         model: [
             { key: "Ctrl+P / J", desc: "打开 Raycast 级全局快跳与命令面板（秒跳文件夹/标签/白板/工具）" },
@@ -152,13 +127,13 @@ MModal {
         Layout.fillWidth: true
         Layout.topMargin: 2
 
-        Text {
+        MText {
             Layout.fillWidth: true
             text: AppShellController.textEngineSummary + " · FFI v" + EngineController.ffiVersion
             color: Theme.textMuted
-            font.family: Theme.fontMono
-            font.pixelSize: 10
-            elide: Text.ElideRight
+            fontSize: 10
+            fontWeight: Theme.weightBody
+            elideRight: true
         }
 
         MButton {

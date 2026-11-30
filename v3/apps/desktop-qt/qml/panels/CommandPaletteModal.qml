@@ -267,7 +267,7 @@ Item {
                                         text: String(rowItem.modelData.title)
                                         color: rowItem.isCurrent ? Theme.accentText : Theme.textPrimary
                                         fontSize: Theme.fontSizeSm
-                                        fontWeight: rowItem.isCurrent ? Theme.weightDemibold : Theme.weightRegular
+                                        fontWeight: rowItem.isCurrent ? Theme.weightLabel : Theme.weightBody
                                         elideRight: true
                                     }
 
