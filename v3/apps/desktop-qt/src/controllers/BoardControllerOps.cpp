@@ -68,8 +68,17 @@ void BoardController::addImageNodes(const QStringList& assetIds, double worldX, 
         n.assetId = aid;
         n.x = worldX + (col % 4) * 260.0;
         n.y = worldY + (col / 4) * 240.0;
-        n.width = 240.0;
-        n.height = std::clamp(240.0 / aspect, 64.0, 520.0);
+        double initW = 240.0;
+        double initH = initW / aspect;
+        if (initH > 520.0) {
+            initH = 520.0;
+            initW = std::max(40.0, initH * aspect);
+        } else if (initH < 64.0) {
+            initH = 64.0;
+            initW = std::min(640.0, initH * aspect);
+        }
+        n.width = initW;
+        n.height = initH;
         n.zIndex = nextLocalTopZ();
         n.assetFileName = meta.value(QStringLiteral("fileName")).toString();
         n.assetExt = meta.value(QStringLiteral("ext")).toString();

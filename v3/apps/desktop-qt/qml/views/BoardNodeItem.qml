@@ -57,6 +57,39 @@ Item {
     readonly property real effectiveTextZoom: Math.max(0.25, Math.min(8.0, nodeRoot.settledZoom))
     readonly property real liveTextScale: Math.max(0.25, Math.min(4.0, nodeRoot.canvasZoom / nodeRoot.effectiveTextZoom))
     readonly property real frameHeaderHeight: Math.max(20, Math.round(28 * nodeRoot.canvasZoom))
+    readonly property bool isPlainImage: nodeRoot.isImage && !nodeRoot.isMissingAsset && !nodeRoot.isOffline
+
+    // 图片实际渲染矩形（严格紧贴 PreserveAspectFit 后的图片像素，确保选中边框、点击热区与缩放手柄严丝合缝）
+    readonly property real contentW: {
+        if (!nodeRoot.isPlainImage) return nodeRoot.width
+        if (ultraImg.visible && ultraImg.paintedWidth > 0 && ultraImg.paintedHeight > 0) return ultraImg.paintedWidth
+        if (previewImg.visible && previewImg.paintedWidth > 0 && previewImg.paintedHeight > 0) return previewImg.paintedWidth
+        if (thumbImg.status === Image.Ready && thumbImg.paintedWidth > 0 && thumbImg.paintedHeight > 0) return thumbImg.paintedWidth
+        const nw = Number(nodeData.naturalWidth || 0)
+        const nh = Number(nodeData.naturalHeight || 0)
+        if (nw > 0 && nh > 0 && nodeRoot.width > 0 && nodeRoot.height > 0) {
+            const aspect = nw / nh
+            const boxAspect = nodeRoot.width / nodeRoot.height
+            return boxAspect > aspect ? (nodeRoot.height * aspect) : nodeRoot.width
+        }
+        return nodeRoot.width
+    }
+    readonly property real contentH: {
+        if (!nodeRoot.isPlainImage) return nodeRoot.height
+        if (ultraImg.visible && ultraImg.paintedWidth > 0 && ultraImg.paintedHeight > 0) return ultraImg.paintedHeight
+        if (previewImg.visible && previewImg.paintedWidth > 0 && previewImg.paintedHeight > 0) return previewImg.paintedHeight
+        if (thumbImg.status === Image.Ready && thumbImg.paintedWidth > 0 && thumbImg.paintedHeight > 0) return thumbImg.paintedHeight
+        const nw = Number(nodeData.naturalWidth || 0)
+        const nh = Number(nodeData.naturalHeight || 0)
+        if (nw > 0 && nh > 0 && nodeRoot.width > 0 && nodeRoot.height > 0) {
+            const aspect = nw / nh
+            const boxAspect = nodeRoot.width / nodeRoot.height
+            return boxAspect > aspect ? nodeRoot.height : (nodeRoot.width / aspect)
+        }
+        return nodeRoot.height
+    }
+    readonly property real contentX: nodeRoot.isPlainImage ? (nodeRoot.width - nodeRoot.contentW) * 0.5 : 0
+    readonly property real contentY: nodeRoot.isPlainImage ? (nodeRoot.height - nodeRoot.contentH) * 0.5 : 0
 
     property bool editingText: false
 
@@ -89,16 +122,18 @@ Item {
         }
     }
 
-    // 节点底板（Frame / Image / Text）
+    // 节点底板（Frame / Text 保留圆角底框；Image 去除圆角底框，选中态以顶层高亮直角矩形边框紧贴图片）
     Rectangle {
         id: nodeFrameRect
         anchors.fill: parent
-        radius: Math.max(2, Math.min(16, Math.round((nodeRoot.isFrame ? Theme.radiusMd : Theme.radiusSm) * Math.min(2.0, nodeRoot.canvasZoom))))
+        radius: nodeRoot.isImage
+            ? 0
+            : Math.max(2, Math.min(16, Math.round((nodeRoot.isFrame ? Theme.radiusMd : Theme.radiusSm) * Math.min(2.0, nodeRoot.canvasZoom))))
         color: nodeRoot.isFrame
             ? Theme.bgChrome
-            : (nodeRoot.isText ? Theme.bgElevated : Theme.bgCanvas)
+            : (nodeRoot.isText ? Theme.bgElevated : (nodeRoot.isPlainImage ? "transparent" : Theme.bgCanvas))
         opacity: nodeRoot.isFrame ? 0.72 : 1.0
-        border.width: nodeRoot.isSelected ? 2 : 1
+        border.width: nodeRoot.isPlainImage ? 0 : (nodeRoot.isSelected ? 2 : 1)
         border.color: nodeRoot.isSelected
             ? Theme.accent
             : (nodeRoot.isMissingAsset ? Theme.statusError : Theme.borderStrong)
@@ -179,7 +214,6 @@ Item {
                 && previewImg.status !== Image.Ready
                 && ultraImg.status !== Image.Ready
             anchors.fill: parent
-            anchors.margins: 1
             asynchronous: true
             cache: true
             smooth: true
@@ -192,7 +226,6 @@ Item {
             id: previewImg
             visible: nodeRoot.wantPreviewLod && status === Image.Ready && ultraImg.status !== Image.Ready
             anchors.fill: parent
-            anchors.margins: 1
             asynchronous: true
             cache: true
             smooth: true
@@ -205,7 +238,6 @@ Item {
             id: ultraImg
             visible: nodeRoot.wantUltraLod && status === Image.Ready
             anchors.fill: parent
-            anchors.margins: 1
             asynchronous: true
             autoTransform: true
             cache: false
@@ -214,6 +246,20 @@ Item {
             sourceSize: Qt.size(4096, 4096)
             fillMode: Image.PreserveAspectFit
             source: nodeRoot.wantUltraLod ? nodeRoot.fileUrl : ""
+        }
+
+        // 选中图片的高亮直角矩形边框（紧贴实际渲染图片边缘，而非外框比例）
+        Rectangle {
+            visible: nodeRoot.isPlainImage && nodeRoot.isSelected
+            x: nodeRoot.contentX
+            y: nodeRoot.contentY
+            width: nodeRoot.contentW
+            height: nodeRoot.contentH
+            radius: 0
+            color: "transparent"
+            border.width: 2
+            border.color: Theme.accent
+            z: 3
         }
 
         ColumnLayout {
@@ -463,10 +509,13 @@ Item {
         }
     }
 
-    // 60fps 非小画板节点（图片/文字）选择与拖拽交互（空格按住时透传给画布平移）
+    // 60fps 非小画板节点（图片/文字）选择与拖拽交互（图片热区紧贴实际图片像素；空格按住时透传给画布平移）
     MouseArea {
         visible: !nodeRoot.isFrame
-        anchors.fill: parent
+        x: nodeRoot.contentX
+        y: nodeRoot.contentY
+        width: nodeRoot.contentW
+        height: nodeRoot.contentH
         z: 5
         enabled: !nodeRoot.isFrame && !nodeRoot.spaceHeld && !nodeRoot.editingText
         acceptedButtons: Qt.LeftButton
@@ -528,17 +577,17 @@ Item {
             visible: nodeRoot.isSelected && !LibraryController.readOnly && !nodeRoot.spaceHeld
             z: isCorner ? 12 : 10
             x: {
-                if (dir === "w" || dir === "nw" || dir === "sw") return -5
-                if (dir === "e" || dir === "ne" || dir === "se") return nodeRoot.width - 5
-                return 6
+                if (dir === "w" || dir === "nw" || dir === "sw") return nodeRoot.contentX - 5
+                if (dir === "e" || dir === "ne" || dir === "se") return nodeRoot.contentX + nodeRoot.contentW - 5
+                return nodeRoot.contentX + 6
             }
             y: {
-                if (dir === "n" || dir === "nw" || dir === "ne") return -5
-                if (dir === "s" || dir === "sw" || dir === "se") return nodeRoot.height - 5
-                return 6
+                if (dir === "n" || dir === "nw" || dir === "ne") return nodeRoot.contentY - 5
+                if (dir === "s" || dir === "sw" || dir === "se") return nodeRoot.contentY + nodeRoot.contentH - 5
+                return nodeRoot.contentY + 6
             }
-            width: isCorner ? 10 : ((dir === "n" || dir === "s") ? Math.max(0, nodeRoot.width - 12) : 10)
-            height: isCorner ? 10 : ((dir === "w" || dir === "e") ? Math.max(0, nodeRoot.height - 12) : 10)
+            width: isCorner ? 10 : ((dir === "n" || dir === "s") ? Math.max(0, nodeRoot.contentW - 12) : 10)
+            height: isCorner ? 10 : ((dir === "w" || dir === "e") ? Math.max(0, nodeRoot.contentH - 12) : 10)
 
             Rectangle {
                 visible: handleWrap.isCorner
@@ -560,13 +609,23 @@ Item {
                 property real startWy: 0
                 property real startW: 200
                 property real startH: 200
+                property bool lockAspect: false
 
                 onPressed: (m) => {
+                    const z = Math.max(0.1, nodeRoot.canvasZoom)
                     startGlobal = mapToGlobal(m.x, m.y)
-                    startWx = nodeRoot.worldX
-                    startWy = nodeRoot.worldY
-                    startW = nodeRoot.worldWidth
-                    startH = nodeRoot.worldHeight
+                    lockAspect = nodeRoot.isPlainImage && nodeRoot.contentW > 1 && nodeRoot.contentH > 1
+                    if (lockAspect) {
+                        startWx = nodeRoot.worldX + nodeRoot.contentX / z
+                        startWy = nodeRoot.worldY + nodeRoot.contentY / z
+                        startW = nodeRoot.contentW / z
+                        startH = nodeRoot.contentH / z
+                    } else {
+                        startWx = nodeRoot.worldX
+                        startWy = nodeRoot.worldY
+                        startW = nodeRoot.worldWidth
+                        startH = nodeRoot.worldHeight
+                    }
                     BoardController.beginTransform([nodeRoot.nodeId])
                 }
                 onPositionChanged: (m) => {
@@ -575,25 +634,55 @@ Item {
                     const z = Math.max(0.1, nodeRoot.canvasZoom)
                     const dx = (cur.x - startGlobal.x) / z
                     const dy = (cur.y - startGlobal.y) / z
-                    const minW = nodeRoot.isFrame ? 120 : 60
+                    const minW = nodeRoot.isFrame ? 120 : 40
                     const minH = nodeRoot.isFrame ? 80 : 40
                     let nx = startWx
                     let ny = startWy
                     let nw = startW
                     let nh = startH
-                    if (handleWrap.dir.indexOf("e") >= 0) {
-                        nw = Math.max(minW, startW + dx)
-                    }
-                    if (handleWrap.dir.indexOf("s") >= 0) {
-                        nh = Math.max(minH, startH + dy)
-                    }
-                    if (handleWrap.dir.indexOf("w") >= 0) {
-                        nw = Math.max(minW, startW - dx)
-                        nx = startWx + (startW - nw)
-                    }
-                    if (handleWrap.dir.indexOf("n") >= 0) {
-                        nh = Math.max(minH, startH - dy)
-                        ny = startWy + (startH - nh)
+
+                    if (lockAspect && startH > 0.001 && startW > 0.001) {
+                        const minScale = Math.max(minW / startW, minH / startH)
+                        if (handleWrap.isCorner) {
+                            const candW = handleWrap.dir.indexOf("e") >= 0 ? (startW + dx) : (startW - dx)
+                            const candH = handleWrap.dir.indexOf("s") >= 0 ? (startH + dy) : (startH - dy)
+                            const sw = candW / startW
+                            const sh = candH / startH
+                            const scale = Math.max(minScale, Math.abs(sw - 1) >= Math.abs(sh - 1) ? sw : sh)
+                            nw = startW * scale
+                            nh = startH * scale
+                            nx = handleWrap.dir.indexOf("w") >= 0 ? (startWx + startW - nw) : startWx
+                            ny = handleWrap.dir.indexOf("n") >= 0 ? (startWy + startH - nh) : startWy
+                        } else if (handleWrap.dir === "e" || handleWrap.dir === "w") {
+                            const candW = handleWrap.dir === "e" ? (startW + dx) : (startW - dx)
+                            const scale = Math.max(minScale, candW / startW)
+                            nw = startW * scale
+                            nh = startH * scale
+                            nx = handleWrap.dir === "w" ? (startWx + startW - nw) : startWx
+                            ny = startWy + (startH - nh) * 0.5
+                        } else {
+                            const candH = handleWrap.dir === "s" ? (startH + dy) : (startH - dy)
+                            const scale = Math.max(minScale, candH / startH)
+                            nw = startW * scale
+                            nh = startH * scale
+                            nx = startWx + (startW - nw) * 0.5
+                            ny = handleWrap.dir === "n" ? (startWy + startH - nh) : startWy
+                        }
+                    } else {
+                        if (handleWrap.dir.indexOf("e") >= 0) {
+                            nw = Math.max(minW, startW + dx)
+                        }
+                        if (handleWrap.dir.indexOf("s") >= 0) {
+                            nh = Math.max(minH, startH + dy)
+                        }
+                        if (handleWrap.dir.indexOf("w") >= 0) {
+                            nw = Math.max(minW, startW - dx)
+                            nx = startWx + (startW - nw)
+                        }
+                        if (handleWrap.dir.indexOf("n") >= 0) {
+                            nh = Math.max(minH, startH - dy)
+                            ny = startWy + (startH - nh)
+                        }
                     }
                     BoardController.setNodeRectInMemory(nodeRoot.nodeId, nx, ny, nw, nh)
                 }
