@@ -51,11 +51,14 @@ QtObject {
     readonly property color shadowCardColor:  isDark ? "#00000000" : "#0A000000" // 浅色卡片轻柔环境影
     readonly property color shadowCardHover:  isDark ? "#38000000" : "#140F0F14"
 
-    // 4. 文字层级与自适应对比度强调色
-    // 次要文字与辅助说明保持与正文同字重，仅通过降低亮度（65% / 60% 不透明度）退居二线
-    readonly property color textPrimary:      isDark ? "#F4F4F7" : "#141419"
-    readonly property color textSecondary:    isDark ? "#A6F4F4F7" : "#A6141419" // 65%
-    readonly property color textMuted:        isDark ? "#99F4F4F7" : "#99141419" // 60%
+    // 4. 四级文字明度层级与自适应对比度强调色（搭配两级字重与偶数逻辑字号）：
+    // L1 主标题：100%（textPrimary）  | L2 局部强调：95%（textEmphasis）
+    // L3 常规内容：90%（textBody）    | L4 次要信息：65% / 58%（textSecondary / textMuted）
+    readonly property color textPrimary:      isDark ? "#F4F4F7" : "#141419"       // 100%（L1 主标题 / 高亮态）
+    readonly property color textEmphasis:     isDark ? "#F2F4F4F7" : "#F2141419"   // 95%（L2 局部强调）
+    readonly property color textBody:         isDark ? "#E6F4F4F7" : "#E6141419"   // 90%（L3 常规内容）
+    readonly property color textSecondary:    isDark ? "#A6F4F4F7" : "#A6141419"   // 65%（L4 次要元数据）
+    readonly property color textMuted:        isDark ? "#94F4F4F7" : "#94141419"   // 58%（L4 快捷键 / 占位符 / 禁用项）
 
     readonly property string accentPreset:    AppShellController.accentPreset
     readonly property color accent: {
@@ -158,25 +161,22 @@ QtObject {
     readonly property int spacingMd:          12
     readonly property int spacingLg:          18
 
-    // 桌面字阶
-    readonly property int fontSizeXs:         12
-    readonly property int fontSizeSm:         13
-    readonly property int fontSizeMd:         14
-    readonly property int fontSizeLg:         16
-    readonly property int fontSizeXl:         20
+    // 桌面偶数逻辑字阶（适配 150% DPI 严格整数物理像素：12→18px / 14→21px / 16→24px / 20→30px）
+    readonly property int fontSizeXs:         12   // L4 次要信息 / 紧凑 L2 & L3
+    readonly property int fontSizeSm:         12   // 紧凑正文（偶数对齐，淘汰 13px 奇数逻辑字号）
+    readonly property int fontSizeMd:         14   // L3 常规内容 / L2 局部强调
+    readonly property int fontSizeLg:         16   // L1 主标题（弹窗标题、视图顶栏主名称）
+    readonly property int fontSizeXl:         20   // 展示级大号核心数值
 
-    // MiSans VF 三级字重体系：
-    // 第一级（正文 & 次要说明）：浅色 380 / 深色 360（次要文字同字重，仅靠 60%~65% 不透明度退居二线）
-    // 第二级（按钮 / 标签 / 面板分组标题）：470
-    // 第三级（主标题 / 核心数值 / 强强调）：580
-    readonly property int weightBody:         isDark ? 360 : 380
-    readonly property int weightLabel:        470
-    readonly property int weightTitle:        580
+    // MiSans VF 两级字重体系（两级字重 + 四级明度 + 偶数逻辑字号）：
+    // 基础级（Regular 补偿）：深色 365（360–370 防溢光）/ 浅色 385（380–390 补偏细），承担 80%+ 界面文字
+    // 强调级（Demibold / Semibold）：500（480–540 区间），仅用于扫视定位锚点（L1 主标题 / L2 局部强调）
+    readonly property int weightRegular:      isDark ? 365 : 385
+    readonly property int weightEmphasis:     500
 
     // Qt 原生 Text / 输入框同步使用的 MiSans VF 无级字重轴
-    readonly property var fontAxesBody:       ({ "wght": weightBody })
-    readonly property var fontAxesLabel:      ({ "wght": weightLabel })
-    readonly property var fontAxesTitle:      ({ "wght": weightTitle })
+    readonly property var fontAxesRegular:    ({ "wght": weightRegular })
+    readonly property var fontAxesEmphasis:   ({ "wght": weightEmphasis })
 
     // 7. 磨砂参数（浅色适度提高饱和度，避免发灰发脏）
     readonly property real glassBlurMax:      48

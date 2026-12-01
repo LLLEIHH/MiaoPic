@@ -79,7 +79,7 @@ Item {
                             return Theme.textSecondary
                         }
                         font.pixelSize: Theme.fontSizeMd
-                        font.variableAxes: Theme.fontAxesBody
+                        font.variableAxes: Theme.fontAxesRegular
                     }
 
                     Text {
@@ -88,7 +88,7 @@ Item {
                         visible: (cardRoot.loadState.errorMessage ?? "").length > 0
                         text: cardRoot.loadState.errorMessage ?? ""
                         color: Theme.textMuted
-                        font.pixelSize: 11
+                        font.pixelSize: Theme.fontSizeXs
                         horizontalAlignment: Text.AlignHCenter
                         wrapMode: Text.Wrap
                     }
@@ -112,8 +112,8 @@ Item {
                         anchors.centerIn: parent
                         text: (cardRoot.loadState.fromCache ? "缓存 " : "解码 ")
                               + Number(cardRoot.loadState.elapsedMs ?? 0).toFixed(1) + "ms"
-                        color: cardRoot.loadState.fromCache ? Theme.statusOk : Theme.textPrimary
-                        font.pixelSize: 10
+                        color: cardRoot.loadState.fromCache ? Theme.statusOk : Theme.textBody
+                        font.pixelSize: Theme.fontSizeXs
                     }
                 }
             }
@@ -130,9 +130,9 @@ Item {
                     Text {
                         Layout.fillWidth: true
                         text: cardRoot.sample.title
-                        color: Theme.textPrimary
-                        font.pixelSize: 13
-                        font.variableAxes: Theme.fontAxesBody
+                        color: Theme.textBody
+                        font.pixelSize: Theme.fontSizeMd
+                        font.variableAxes: Theme.fontAxesRegular
                         elide: Text.ElideRight
                     }
 
@@ -141,7 +141,7 @@ Item {
                               ? ((cardRoot.loadState.width ?? 0) + "×" + (cardRoot.loadState.height ?? 0))
                               : cardRoot.st
                         color: Theme.textSecondary
-                        font.pixelSize: 11
+                        font.pixelSize: Theme.fontSizeXs
                     }
                 }
 
@@ -149,7 +149,7 @@ Item {
                     Layout.fillWidth: true
                     text: cardRoot.sample.tag + " · " + cardRoot.sample.fileName
                     color: Theme.textMuted
-                    font.pixelSize: 11
+                    font.pixelSize: Theme.fontSizeXs
                     elide: Text.ElideRight
                 }
             }

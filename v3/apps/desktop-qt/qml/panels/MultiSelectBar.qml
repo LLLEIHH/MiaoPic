@@ -60,11 +60,12 @@ Item {
                 Layout.fillWidth: true
                 Layout.alignment: Qt.AlignVCenter
                 selectByMouse: true
-                color: Theme.textPrimary
+                color: Theme.textBody
                 selectionColor: Theme.textSelectionBg
                 selectedTextColor: Theme.textSelectionFg
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.fontSizeXs
+                font.variableAxes: Theme.fontAxesRegular
                 clip: true
                 onAccepted: {
                     const names = text.split(/[,，]/).map((s) => s.trim()).filter((s) => s.length > 0)

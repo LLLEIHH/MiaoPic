@@ -406,14 +406,14 @@ Item {
                 : "尚未打开素材库"
             color: Theme.textPrimary
             fontSize: Theme.fontSizeLg
-            fontWeight: Theme.weightTitle
+            fontWeight: Theme.weightEmphasis
         }
 
         MText {
             Layout.alignment: Qt.AlignHCenter
             text: "拖拽图片/文件夹到此处、按 Ctrl+V 粘贴剪贴板位图，或导入 Eagle 素材库"
             color: Theme.textSecondary
-            fontSize: Theme.fontSizeSm
+            fontSize: Theme.fontSizeXs
         }
 
         RowLayout {
@@ -474,7 +474,7 @@ Item {
             text: "松开即可导入到当前素材库（" + (ImportController.importMode === "indexed" ? "本地索引模式" : "托管复制模式") + "）"
             color: Theme.textPrimary
             fontSize: Theme.fontSizeLg
-            fontWeight: Theme.weightTitle
+            fontWeight: Theme.weightEmphasis
         }
     }
 }

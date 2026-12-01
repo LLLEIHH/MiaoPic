@@ -147,9 +147,9 @@ Item {
                         text: inspectorRoot.selectedCount > 1
                             ? ("属性检查器 · 已选 " + inspectorRoot.selectedCount + " 项")
                             : "属性检查器"
-                        color: Theme.textSecondary
-                        fontSize: Theme.fontSizeSm
-                        fontWeight: Theme.weightLabel
+                        color: Theme.textEmphasis
+                        fontSize: Theme.fontSizeMd
+                        fontWeight: Theme.weightEmphasis
                         elideRight: true
                     }
 
@@ -221,7 +221,7 @@ Item {
                             : "点击任意卡片查看详情"
                         color: Theme.textMuted
                         fontSize: Theme.fontSizeXs
-                        fontWeight: Theme.weightBody
+                        fontWeight: Theme.weightRegular
                     }
 
                     MouseArea {
@@ -256,7 +256,7 @@ Item {
                             selectedTextColor: Theme.textSelectionFg
                             font.family: Theme.fontSans
                             font.pixelSize: Theme.fontSizeMd
-                            font.variableAxes: Theme.fontAxesTitle
+                            font.variableAxes: Theme.fontAxesEmphasis
                             clip: true
                             onAccepted: {
                                 if (!inspectorRoot.hasDetail || LibraryController.readOnly) return
@@ -306,7 +306,7 @@ Item {
                                 selectedTextColor: Theme.textSelectionFg
                                 font.family: Theme.fontMono
                                 font.pixelSize: Theme.fontSizeXs
-                                font.variableAxes: Theme.fontAxesBody
+                                font.variableAxes: Theme.fontAxesRegular
                                 clip: true
                                 onAccepted: {
                                     OrganizeController.updateSourceUrl(inspectorRoot.detailId, text)
@@ -318,7 +318,7 @@ Item {
                                     text: "添加来源 URL（回车保存）..."
                                     color: Theme.textMuted
                                     fontSize: Theme.fontSizeXs
-                                    fontWeight: Theme.weightBody
+                                    fontWeight: Theme.weightRegular
                                 }
                             }
                         }
@@ -368,8 +368,8 @@ Item {
                             visible: inspectorRoot.hasDetail && inspectorRoot.detail.isOffline === true
                             text: "离线卷"
                             color: Theme.statusBusy
-                            fontSize: 11
-                            fontWeight: Theme.weightLabel
+                            fontSize: Theme.fontSizeXs
+                            fontWeight: Theme.weightEmphasis
                         }
                     }
 
@@ -393,17 +393,17 @@ Item {
                         MText {
                             Layout.fillWidth: true
                             text: "主色调色板"
-                            color: Theme.textMuted
-                            fontSize: 11
-                            fontWeight: Theme.weightLabel
+                            color: Theme.textEmphasis
+                            fontSize: Theme.fontSizeXs
+                            fontWeight: Theme.weightEmphasis
                         }
 
                         MText {
                             visible: inspectorRoot.hoveredHex.length > 0
                             text: inspectorRoot.hoveredHex
                             color: Theme.accentText
-                            fontSize: 11
-                            fontWeight: Theme.weightBody
+                            fontSize: Theme.fontSizeXs
+                            fontWeight: Theme.weightRegular
                         }
 
                         // 一键多格式色板导出（CSS / JSON / HEX）
@@ -423,8 +423,8 @@ Item {
                                     anchors.centerIn: parent
                                     text: String(cpChip.modelData.lbl)
                                     color: cpMouse.containsMouse ? Theme.accentText : Theme.textSecondary
-                                    fontSize: 10
-                                    fontWeight: Theme.weightLabel
+                                    fontSize: Theme.fontSizeXs
+                                    fontWeight: Theme.weightRegular
                                 }
                                 MouseArea {
                                     id: cpMouse
@@ -561,17 +561,17 @@ Item {
                                     width: parent.width
                                     text: String(mCell.modelData.k)
                                     color: Theme.textMuted
-                                    fontSize: 11
-                                    fontWeight: Theme.weightBody
+                                    fontSize: Theme.fontSizeXs
+                                    fontWeight: Theme.weightRegular
                                     elideRight: true
                                 }
 
                                 MText {
                                     width: parent.width
                                     text: String(mCell.modelData.v)
-                                    color: Theme.textPrimary
-                                    fontSize: 12
-                                    fontWeight: Theme.weightBody
+                                    color: Theme.textBody
+                                    fontSize: Theme.fontSizeXs
+                                    fontWeight: Theme.weightRegular
                                     elideRight: true
                                 }
                             }
@@ -597,8 +597,8 @@ Item {
                                 Layout.preferredWidth: 58
                                 text: String(extRow.modelData.k)
                                 color: Theme.textMuted
-                                fontSize: 11
-                                fontWeight: Theme.weightBody
+                                fontSize: Theme.fontSizeXs
+                                fontWeight: Theme.weightRegular
                             }
 
                             TextEdit {
@@ -610,8 +610,8 @@ Item {
                                 selectionColor: Theme.textSelectionBg
                                 selectedTextColor: Theme.textSelectionFg
                                 font.family: Theme.fontMono
-                                font.pixelSize: 11
-                                font.variableAxes: Theme.fontAxesBody
+                                font.pixelSize: Theme.fontSizeXs
+                                font.variableAxes: Theme.fontAxesRegular
                                 clip: true
                             }
                         }

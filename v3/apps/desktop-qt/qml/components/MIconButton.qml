@@ -52,8 +52,8 @@ Button {
             visible: control.resolvedSvgName.length === 0
             text: control.iconText
             font.family: Theme.fontFamily
-            font.pixelSize: Math.max(13, Math.round(control.buttonSize * 0.54))
-            font.variableAxes: Theme.fontAxesLabel
+            font.pixelSize: Math.max(12, Math.round(control.buttonSize * 0.54 / 2) * 2)
+            font.variableAxes: control.active ? Theme.fontAxesEmphasis : Theme.fontAxesRegular
             color: control.resolvedColor
             horizontalAlignment: Text.AlignHCenter
             verticalAlignment: Text.AlignVCenter

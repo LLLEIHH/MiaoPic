@@ -84,8 +84,8 @@ private:
     void markLayoutDirty();
 
     QString m_text;
-    qreal m_fontSize = 13.0;
-    int m_fontWeight = 380;
+    qreal m_fontSize = 14.0;
+    int m_fontWeight = 385;
     bool m_fontWeightExplicit = false;
     QColor m_color = QColor(20, 20, 24);
     bool m_darkTheme = false;

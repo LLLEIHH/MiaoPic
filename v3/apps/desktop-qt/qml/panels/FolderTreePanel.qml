@@ -356,9 +356,9 @@ ColumnLayout {
                 Layout.minimumWidth: 0
                 Layout.alignment: Qt.AlignVCenter
                 text: "文件夹 (" + LibraryController.totalFolderCount + ")"
-                color: Theme.textMuted
-                fontSize: 11
-                fontWeight: Theme.weightLabel
+                color: Theme.textEmphasis
+                fontSize: Theme.fontSizeXs
+                fontWeight: Theme.weightEmphasis
                 elideRight: true
             }
 
@@ -591,9 +591,9 @@ ColumnLayout {
                     Layout.fillWidth: true
                     Layout.alignment: Qt.AlignVCenter
                     text: fRow.name
-                    color: (fRow.active || fRow.dropHovered) ? Theme.textPrimary : Theme.textSecondary
-                    fontSize: Theme.fontSizeSm
-                    fontWeight: (fRow.active || fRow.dropHovered) ? Theme.weightLabel : Theme.weightBody
+                    color: (fRow.active || fRow.dropHovered) ? Theme.textPrimary : Theme.textBody
+                    fontSize: Theme.fontSizeMd
+                    fontWeight: (fRow.active || fRow.dropHovered) ? Theme.weightEmphasis : Theme.weightRegular
                     elideRight: true
                 }
 
@@ -619,11 +619,12 @@ ColumnLayout {
                         anchors.rightMargin: 6
                         verticalAlignment: TextInput.AlignVCenter
                         selectByMouse: true
-                        color: Theme.textPrimary
+                        color: Theme.textBody
                         selectionColor: Theme.textSelectionBg
                         selectedTextColor: Theme.textSelectionFg
                         font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontSizeSm
+                        font.pixelSize: Theme.fontSizeMd
+                        font.variableAxes: Theme.fontAxesRegular
                         clip: true
 
                         property bool done: false
@@ -721,11 +722,12 @@ ColumnLayout {
                         anchors.rightMargin: 6
                         verticalAlignment: TextInput.AlignVCenter
                         selectByMouse: true
-                        color: Theme.textPrimary
+                        color: Theme.textBody
                         selectionColor: Theme.textSelectionBg
                         selectedTextColor: Theme.textSelectionFg
                         font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontSizeSm
+                        font.pixelSize: Theme.fontSizeMd
+                        font.variableAxes: Theme.fontAxesRegular
                         clip: true
 
                         property bool done: false
@@ -770,8 +772,8 @@ ColumnLayout {
                             visible: draftInput.text.length === 0
                             text: "新建文件夹"
                             color: Theme.textMuted
-                            fontSize: Theme.fontSizeSm
-                            fontWeight: Theme.weightBody
+                            fontSize: Theme.fontSizeXs
+                            fontWeight: Theme.weightRegular
                             elideRight: true
                         }
                     }
@@ -803,8 +805,8 @@ ColumnLayout {
                     Layout.alignment: Qt.AlignVCenter
                     text: fRow.dropHovered ? "+ 归类" : String(fRow.totalCount)
                     color: fRow.dropHovered ? Theme.accent : Theme.textMuted
-                    fontSize: 11
-                    fontWeight: fRow.dropHovered ? Theme.weightLabel : Theme.weightBody
+                    fontSize: Theme.fontSizeXs
+                    fontWeight: fRow.dropHovered ? Theme.weightEmphasis : Theme.weightRegular
                 }
             }
         }
@@ -815,7 +817,7 @@ ColumnLayout {
                 text: "暂无文件夹"
                 color: Theme.textMuted
                 fontSize: Theme.fontSizeXs
-                fontWeight: Theme.weightBody
+                fontWeight: Theme.weightRegular
             }
         }
     }

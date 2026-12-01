@@ -53,16 +53,16 @@ Rectangle {
 
         MText {
             text: pill.label
-            color: pill.active ? Theme.accentText : Theme.textSecondary
+            color: pill.active ? Theme.accentText : Theme.textBody
             fontSize: Theme.fontSizeXs
-            fontWeight: Theme.weightLabel
+            fontWeight: pill.active ? Theme.weightEmphasis : Theme.weightRegular
         }
 
         Text {
             visible: pill.removable
             text: "×"
             color: removeMouse.containsMouse ? Theme.textPrimary : Theme.textMuted
-            font.pixelSize: 13
+            font.pixelSize: Theme.fontSizeXs
 
             MouseArea {
                 id: removeMouse

@@ -24,9 +24,9 @@ ColumnLayout {
         MText {
             Layout.fillWidth: true
             text: "所属文件夹（一图多分组）"
-            color: Theme.textSecondary
+            color: Theme.textEmphasis
             fontSize: Theme.fontSizeXs
-            fontWeight: Theme.weightLabel
+            fontWeight: Theme.weightEmphasis
         }
 
         MButton {
@@ -62,15 +62,16 @@ ColumnLayout {
 
                     MText {
                         text: fChip.modelData.name
-                        color: Theme.textPrimary
-                        fontSize: 11
+                        color: Theme.textBody
+                        fontSize: Theme.fontSizeXs
+                        fontWeight: Theme.weightRegular
                     }
 
                     Text {
                         visible: !foldersRoot.readOnly
                         text: "×"
                         color: fRmMouse.containsMouse ? Theme.statusError : Theme.textMuted
-                        font.pixelSize: 11
+                        font.pixelSize: Theme.fontSizeXs
 
                         MouseArea {
                             id: fRmMouse
@@ -91,8 +92,8 @@ ColumnLayout {
         visible: !foldersRoot.folders || foldersRoot.folders.length === 0
         text: "未分配文件夹（拖到左栏文件夹或点“+ 分组”）"
         color: Theme.textMuted
-        fontSize: 11
-        fontWeight: Theme.weightBody
+        fontSize: Theme.fontSizeXs
+        fontWeight: Theme.weightRegular
     }
 
     Flow {

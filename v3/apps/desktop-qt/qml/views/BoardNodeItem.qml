@@ -181,9 +181,9 @@ Item {
                 scale: nodeRoot.liveTextScale
                 verticalAlignment: Qt.AlignVCenter
                 text: String(nodeRoot.nodeData.title || "小画板")
-                color: Theme.textPrimary
-                fontSize: Math.max(6, Math.min(120, Theme.fontSizeSm * nodeRoot.effectiveTextZoom))
-                fontWeight: Theme.weightLabel
+                color: Theme.textEmphasis
+                fontSize: Math.max(6, Math.min(120, Theme.fontSizeMd * nodeRoot.effectiveTextZoom))
+                fontWeight: Theme.weightEmphasis
                 elideRight: true
             }
 
@@ -195,12 +195,12 @@ Item {
                 anchors.rightMargin: Math.max(4, Math.round(10 * nodeRoot.canvasZoom))
                 verticalAlignment: TextInput.AlignVCenter
                 selectByMouse: true
-                color: Theme.textPrimary
+                color: Theme.textEmphasis
                 selectionColor: Theme.textSelectionBg
                 selectedTextColor: Theme.textSelectionFg
                 font.family: Theme.fontFamily
-                font.pixelSize: Math.max(6, Math.min(120, Math.round(Theme.fontSizeSm * nodeRoot.canvasZoom)))
-                font.variableAxes: Theme.fontAxesLabel
+                font.pixelSize: Math.max(6, Math.min(120, Math.round(Theme.fontSizeMd * nodeRoot.canvasZoom)))
+                font.variableAxes: Theme.fontAxesEmphasis
                 onAccepted: nodeRoot.commitEdit()
                 onActiveFocusChanged: if (!activeFocus) nodeRoot.commitEdit()
                 Keys.onEscapePressed: nodeRoot.commitEdit()
@@ -273,7 +273,7 @@ Item {
                 text: nodeRoot.isMissingAsset ? "⚠ 原素材已移除" : "⚠ 磁盘卷离线"
                 color: nodeRoot.isMissingAsset ? Theme.statusError : Theme.statusBusy
                 fontSize: Math.max(8, Math.min(36, Theme.fontSizeXs * nodeRoot.effectiveTextZoom))
-                fontWeight: Theme.weightLabel
+                fontWeight: Theme.weightEmphasis
             }
 
             MText {
@@ -281,7 +281,7 @@ Item {
                 horizontalAlignment: Qt.AlignHCenter
                 text: nodeRoot.isMissingAsset ? "节点已安全降级为占位符" : String(nodeRoot.nodeData.fileName || "")
                 color: Theme.textMuted
-                fontSize: Math.max(7, Math.min(28, 10 * nodeRoot.effectiveTextZoom))
+                fontSize: Math.max(8, Math.min(28, Theme.fontSizeXs * nodeRoot.effectiveTextZoom))
                 wrap: true
                 maxLines: 2
             }
@@ -319,8 +319,8 @@ Item {
                 MText {
                     text: "⋮⋮ 拖动移动"
                     color: Theme.textMuted
-                    fontSize: 10
-                    fontWeight: Theme.weightBody
+                    fontSize: Theme.fontSizeXs
+                    fontWeight: Theme.weightRegular
                 }
 
                 Item { Layout.fillWidth: true }
@@ -328,8 +328,8 @@ Item {
                 MText {
                     text: "Esc 完成"
                     color: Theme.textMuted
-                    fontSize: 10
-                    fontWeight: Theme.weightBody
+                    fontSize: Theme.fontSizeXs
+                    fontWeight: Theme.weightRegular
                 }
             }
 
@@ -373,8 +373,8 @@ Item {
             scale: nodeRoot.liveTextScale
             verticalAlignment: Qt.AlignTop
             text: String(nodeRoot.nodeData.text || "双击编辑文字注释...")
-            color: Theme.textPrimary
-            fontSize: Math.max(6, Math.min(140, Theme.fontSizeSm * nodeRoot.effectiveTextZoom))
+            color: Theme.textBody
+            fontSize: Math.max(6, Math.min(140, Theme.fontSizeMd * nodeRoot.effectiveTextZoom))
             wrap: true
             maxLines: 0
         }
@@ -389,12 +389,12 @@ Item {
             anchors.margins: Math.max(4, Math.round(8 * nodeRoot.canvasZoom))
             wrapMode: TextEdit.Wrap
             selectByMouse: true
-            color: Theme.textPrimary
+            color: Theme.textBody
             selectionColor: Theme.textSelectionBg
             selectedTextColor: Theme.textSelectionFg
             font.family: Theme.fontFamily
-            font.pixelSize: Math.max(6, Math.min(140, Math.round(Theme.fontSizeSm * nodeRoot.canvasZoom)))
-            font.variableAxes: Theme.fontAxesBody
+            font.pixelSize: Math.max(6, Math.min(140, Math.round(Theme.fontSizeMd * nodeRoot.canvasZoom)))
+            font.variableAxes: Theme.fontAxesRegular
             onActiveFocusChanged: if (!activeFocus) nodeRoot.commitEdit()
             Keys.onEscapePressed: nodeRoot.commitEdit()
         }

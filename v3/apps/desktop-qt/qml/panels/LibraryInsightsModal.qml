@@ -52,20 +52,20 @@ MModal {
                     MText {
                         text: String(kpiCard.modelData.k)
                         color: Theme.textMuted
-                        fontSize: 10
-                        fontWeight: Theme.weightBody
+                        fontSize: Theme.fontSizeXs
+                        fontWeight: Theme.weightRegular
                     }
                     MText {
                         text: String(kpiCard.modelData.v)
                         color: Theme.textPrimary
-                        fontSize: 16
-                        fontWeight: Theme.weightTitle
+                        fontSize: Theme.fontSizeLg
+                        fontWeight: Theme.weightEmphasis
                     }
                     MText {
                         text: String(kpiCard.modelData.sub)
                         color: Theme.textSecondary
-                        fontSize: 10
-                        fontWeight: Theme.weightBody
+                        fontSize: Theme.fontSizeXs
+                        fontWeight: Theme.weightRegular
                     }
                 }
             }
@@ -114,9 +114,9 @@ MModal {
 
             MText {
                 text: "格式分布"
-                color: Theme.textMuted
-                fontSize: 10
-                fontWeight: Theme.weightLabel
+                color: Theme.textEmphasis
+                fontSize: Theme.fontSizeXs
+                fontWeight: Theme.weightEmphasis
             }
 
             Repeater {
@@ -132,9 +132,9 @@ MModal {
                     MText {
                         Layout.preferredWidth: 42
                         text: String(fmtRow.modelData.label)
-                        color: Theme.textPrimary
-                        fontSize: 10
-                        fontWeight: Theme.weightBody
+                        color: Theme.textBody
+                        fontSize: Theme.fontSizeXs
+                        fontWeight: Theme.weightRegular
                     }
 
                     Rectangle {
@@ -155,8 +155,8 @@ MModal {
                         horizontalAlignment: Qt.AlignRight
                         text: String(fmtRow.modelData.count)
                         color: Theme.textSecondary
-                        fontSize: 10
-                        fontWeight: Theme.weightBody
+                        fontSize: Theme.fontSizeXs
+                        fontWeight: Theme.weightRegular
                     }
                 }
             }
@@ -170,9 +170,9 @@ MModal {
 
             MText {
                 text: "分辨率分层"
-                color: Theme.textMuted
-                fontSize: 10
-                fontWeight: Theme.weightLabel
+                color: Theme.textEmphasis
+                fontSize: Theme.fontSizeXs
+                fontWeight: Theme.weightEmphasis
             }
 
             Repeater {
@@ -188,9 +188,9 @@ MModal {
                     MText {
                         Layout.preferredWidth: 56
                         text: String(resRow.modelData.label)
-                        color: Theme.textPrimary
-                        fontSize: 10
-                        fontWeight: Theme.weightBody
+                        color: Theme.textBody
+                        fontSize: Theme.fontSizeXs
+                        fontWeight: Theme.weightRegular
                     }
 
                     Rectangle {
@@ -211,8 +211,8 @@ MModal {
                         horizontalAlignment: Qt.AlignRight
                         text: String(resRow.modelData.count)
                         color: Theme.textSecondary
-                        fontSize: 10
-                        fontWeight: Theme.weightBody
+                        fontSize: Theme.fontSizeXs
+                        fontWeight: Theme.weightRegular
                     }
                 }
             }
@@ -229,7 +229,7 @@ MModal {
                 + " · 智能集合 " + String(insModal.d.totalSmartFolders || 0)
                 + " · 回收站 " + String(insModal.d.trashedCount || 0)
             color: Theme.textMuted
-            fontSize: 10
+            fontSize: Theme.fontSizeXs
         }
         MButton { text: "刷新"; compact: true; variant: "ghost"; onClicked: StudioController.loadInsights() }
         MButton { text: "完成"; compact: true; variant: "primary"; onClicked: insModal.closed() }

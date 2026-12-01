@@ -151,7 +151,7 @@ MModal {
                 anchors.margins: 6
                 spacing: 3
 
-                MText { text: "实时预览（前 3 项）："; color: Theme.textMuted; fontSize: 10 }
+                MText { text: "实时预览（前 3 项）："; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
                 Repeater {
                     model: Math.min(3, renameModal.pendingAssetIds ? renameModal.pendingAssetIds.length : 0)
                     delegate: MText {
@@ -160,7 +160,7 @@ MModal {
                         Layout.fillWidth: true
                         text: renameModal.previewLine(pl.index)
                         color: Theme.textSecondary
-                        fontSize: 10
+                        fontSize: Theme.fontSizeXs
                         elideRight: true
                     }
                 }

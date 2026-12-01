@@ -48,7 +48,7 @@ MModal {
         RowLayout {
             visible: dupModal.scanMode === "similar"
             spacing: 4
-            MText { text: "阈值:"; color: Theme.textMuted; fontSize: 11 }
+            MText { text: "阈值:"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
             Repeater {
                 model: [4, 8, 12]
                 delegate: MButton {
@@ -98,9 +98,9 @@ MModal {
                             + StudioController.duplicateRedundantCount + " 项冗余副本 · 预计可释放 "
                             + StudioController.duplicateReclaimableText)
                         : "太棒了！当前模式下未发现任何重复素材")
-                color: StudioController.duplicateGroupCount > 0 ? Theme.textPrimary : Theme.statusOk
+                color: StudioController.duplicateGroupCount > 0 ? Theme.textEmphasis : Theme.statusOk
                 fontSize: Theme.fontSizeXs
-                fontWeight: Theme.weightLabel
+                fontWeight: Theme.weightEmphasis
             }
 
             MButton {
@@ -207,7 +207,7 @@ MModal {
                                                 anchors.top: parent.top
                                                 anchors.left: parent.left
                                                 width: keepLbl.implicitWidth + 10
-                                                height: 18
+                                                height: 20
                                                 radius: Theme.radiusXs
                                                 color: Theme.statusOk
                                                 MText {
@@ -215,8 +215,8 @@ MModal {
                                                     anchors.centerIn: parent
                                                     text: "推荐保留"
                                                     color: "#FFFFFF"
-                                                    fontSize: 9
-                                                    fontWeight: Theme.weightLabel
+                                                    fontSize: Theme.fontSizeXs
+                                                    fontWeight: Theme.weightEmphasis
                                                 }
                                             }
                                         }
@@ -224,8 +224,8 @@ MModal {
                                         MText {
                                             Layout.fillWidth: true
                                             text: String(itemTile.modelData.fileName || "")
-                                            color: Theme.textPrimary
-                                            fontSize: 11
+                                            color: Theme.textBody
+                                            fontSize: Theme.fontSizeXs
                                             elideRight: true
                                         }
 
@@ -237,7 +237,7 @@ MModal {
                                                 text: String(itemTile.modelData.dimensions || "—") + " · " + String(itemTile.modelData.fileSizeText || "")
                                                 color: Theme.textMuted
                                                 font.family: Theme.fontMono
-                                                font.pixelSize: 9
+                                                font.pixelSize: Theme.fontSizeXs
                                                 elide: Text.ElideRight
                                             }
                                             MButton {

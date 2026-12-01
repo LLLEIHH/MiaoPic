@@ -39,9 +39,9 @@ Rectangle {
                     if (ImportController.importStatus === "failed") return "导入失败"
                     return "导入完成"
                 }
-                color: Theme.textPrimary
-                fontSize: Theme.fontSizeSm
-                fontWeight: Theme.weightLabel
+                color: Theme.textEmphasis
+                fontSize: Theme.fontSizeMd
+                fontWeight: Theme.weightEmphasis
                 elideRight: true
             }
 
@@ -106,7 +106,7 @@ Rectangle {
             Layout.fillWidth: true
             text: "重复跳过：" + ImportController.duplicateCount + " · 跳过/失败：" + ImportController.failedCount
             color: Theme.textMuted
-            fontSize: 10
+            fontSize: Theme.fontSizeXs
             elideRight: true
         }
     }

@@ -178,11 +178,12 @@ Item {
                         Layout.alignment: Qt.AlignVCenter
                         selectByMouse: true
                         text: palRoot.query
-                        color: Theme.textPrimary
+                        color: Theme.textBody
                         selectionColor: Theme.textSelectionBg
                         selectedTextColor: Theme.textSelectionFg
                         font.family: Theme.fontSans
                         font.pixelSize: Theme.fontSizeMd
+                        font.variableAxes: Theme.fontAxesRegular
                         clip: true
                         onTextEdited: {
                             palRoot.query = text
@@ -210,7 +211,7 @@ Item {
                             visible: searchField.text.length === 0
                             text: "快跳任意文件夹、标签、白板，或执行快捷命令..."
                             color: Theme.textMuted
-                            fontSize: Theme.fontSizeSm
+                            fontSize: Theme.fontSizeXs
                         }
                     }
 
@@ -218,7 +219,7 @@ Item {
                         text: "↑↓ · ↵"
                         color: Theme.textMuted
                         font.family: Theme.fontMono
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontSizeXs
                     }
                 }
             }
@@ -246,7 +247,7 @@ Item {
                             readonly property bool isCurrent: index === palRoot.activeIdx
 
                             Layout.fillWidth: true
-                            implicitHeight: 40
+                            implicitHeight: 42
                             radius: Theme.radiusSm
                             color: rowItem.isCurrent ? Theme.accentSoft : (rowMouse.containsMouse ? Theme.bgHover : "transparent")
                             border.width: rowItem.isCurrent ? 1 : 0
@@ -265,9 +266,9 @@ Item {
                                     MText {
                                         Layout.fillWidth: true
                                         text: String(rowItem.modelData.title)
-                                        color: rowItem.isCurrent ? Theme.accentText : Theme.textPrimary
-                                        fontSize: Theme.fontSizeSm
-                                        fontWeight: rowItem.isCurrent ? Theme.weightLabel : Theme.weightBody
+                                        color: rowItem.isCurrent ? Theme.accentText : Theme.textBody
+                                        fontSize: Theme.fontSizeMd
+                                        fontWeight: rowItem.isCurrent ? Theme.weightEmphasis : Theme.weightRegular
                                         elideRight: true
                                     }
 
@@ -275,14 +276,14 @@ Item {
                                         Layout.fillWidth: true
                                         text: String(rowItem.modelData.subtitle)
                                         color: Theme.textMuted
-                                        fontSize: 10
+                                        fontSize: Theme.fontSizeXs
                                         elideRight: true
                                     }
                                 }
 
                                 Rectangle {
                                     implicitWidth: badgeLbl.implicitWidth + 10
-                                    implicitHeight: 18
+                                    implicitHeight: 20
                                     radius: Theme.radiusXs
                                     color: Theme.bgChip
                                     Text {
@@ -291,7 +292,7 @@ Item {
                                         text: String(rowItem.modelData.badge)
                                         color: Theme.textMuted
                                         font.family: Theme.fontMono
-                                        font.pixelSize: 9
+                                        font.pixelSize: Theme.fontSizeXs
                                     }
                                 }
                             }
@@ -314,7 +315,7 @@ Item {
                         Layout.bottomMargin: 24
                         text: "未找到匹配的文件夹、标签或命令"
                         color: Theme.textMuted
-                        fontSize: Theme.fontSizeSm
+                        fontSize: Theme.fontSizeXs
                     }
                 }
             }

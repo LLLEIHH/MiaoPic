@@ -44,14 +44,14 @@ Rectangle {
             }
         }
 
-        // 素材库名（Demibold 突出层级）
+        // 素材库名（L2 局部强调）
         MText {
             Layout.fillWidth: true
             Layout.alignment: Qt.AlignVCenter
             text: LibraryController.libraryName
             color: Theme.textPrimary
-            fontSize: Theme.fontSizeSm
-            fontWeight: Theme.weightTitle
+            fontSize: Theme.fontSizeMd
+            fontWeight: Theme.weightEmphasis
             elideRight: true
         }
 

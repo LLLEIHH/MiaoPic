@@ -53,8 +53,8 @@ Rectangle {
                           ? (previewOverlay.sample.title + " · " + previewOverlay.sample.fileName)
                           : ""
                     color: Theme.textPrimary
-                    font.pixelSize: Theme.fontSizeMd
-                    font.variableAxes: Theme.fontAxesTitle
+                    font.pixelSize: Theme.fontSizeLg
+                    font.variableAxes: Theme.fontAxesEmphasis
                 }
 
                 Item { Layout.fillWidth: true }

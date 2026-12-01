@@ -69,7 +69,7 @@ Item {
                     text: modal.title
                     color: Theme.textPrimary
                     fontSize: Theme.fontSizeLg
-                    fontWeight: Theme.weightTitle
+                    fontWeight: Theme.weightEmphasis
                     elideRight: true
                 }
 

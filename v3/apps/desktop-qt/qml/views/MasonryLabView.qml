@@ -125,8 +125,8 @@ Item {
                         contentItem: Text {
                             text: scaleBtn.text
                             color: scaleBtn.active ? Theme.textOnAccent : Theme.textSecondary
-                            font.pixelSize: Theme.fontSizeSm
-                            font.variableAxes: Theme.fontAxesLabel
+                            font.pixelSize: Theme.fontSizeXs
+                            font.variableAxes: scaleBtn.active ? Theme.fontAxesEmphasis : Theme.fontAxesRegular
                             horizontalAlignment: Text.AlignHCenter
                             verticalAlignment: Text.AlignVCenter
                         }
@@ -202,9 +202,9 @@ Item {
                     onClicked: root.autoScrolling = !root.autoScrolling
                     contentItem: Text {
                         text: autoBtn.text
-                        color: root.autoScrolling ? Theme.textOnAccent : Theme.textPrimary
-                        font.pixelSize: Theme.fontSizeSm
-                        font.variableAxes: Theme.fontAxesLabel
+                        color: root.autoScrolling ? Theme.textOnAccent : Theme.textBody
+                        font.pixelSize: Theme.fontSizeXs
+                        font.variableAxes: root.autoScrolling ? Theme.fontAxesEmphasis : Theme.fontAxesRegular
                         horizontalAlignment: Text.AlignHCenter
                         verticalAlignment: Text.AlignVCenter
                     }
@@ -229,8 +229,8 @@ Item {
                     }
                     contentItem: Text {
                         text: driftBtn.text
-                        color: Theme.textPrimary
-                        font.pixelSize: Theme.fontSizeSm
+                        color: Theme.textBody
+                        font.pixelSize: Theme.fontSizeXs
                         horizontalAlignment: Text.AlignHCenter
                         verticalAlignment: Text.AlignVCenter
                     }
@@ -249,8 +249,8 @@ Item {
                 Text {
                     text: fpsMeter.fps.toFixed(0) + " FPS (" + fpsMeter.smoothedMs.toFixed(1) + "ms)"
                     color: fpsMeter.fps >= 55 ? Theme.statusOk : Theme.statusBusy
-                    font.pixelSize: Theme.fontSizeSm
-                    font.variableAxes: Theme.fontAxesTitle
+                    font.pixelSize: Theme.fontSizeMd
+                    font.variableAxes: Theme.fontAxesEmphasis
                 }
             }
         }
@@ -273,50 +273,50 @@ Item {
                 Text {
                     text: "Rust 排版 " + MasonryLabController.rustComputeMs.toFixed(2) + "ms"
                     color: Theme.textSecondary
-                    font.pixelSize: 11
+                    font.pixelSize: Theme.fontSizeXs
                 }
                 Text {
                     text: "索引 " + MasonryLabController.indexBuildMs.toFixed(2) + "ms"
                     color: Theme.textSecondary
-                    font.pixelSize: 11
+                    font.pixelSize: Theme.fontSizeXs
                 }
                 Text {
                     text: "视口查询 " + viewport.lastQueryUs.toFixed(1) + "μs"
-                    color: Theme.textPrimary
-                    font.pixelSize: 11
+                    color: Theme.textBody
+                    font.pixelSize: Theme.fontSizeXs
                 }
                 Text {
                     text: "可见 " + viewport.visibleCount + " / 池 " + viewport.poolSize + " / 总 " + viewport.totalCount
-                    color: Theme.textPrimary
-                    font.pixelSize: 11
+                    color: Theme.textBody
+                    font.pixelSize: Theme.fontSizeXs
                 }
                 Text {
                     text: "逻辑高 " + Math.round(viewport.logicalHeight) + "px"
                     color: Theme.textSecondary
-                    font.pixelSize: 11
+                    font.pixelSize: Theme.fontSizeXs
                 }
                 Text {
                     text: "冷启 " + MasonryLabController.coldStartMs.toFixed(0) + "ms"
                     color: Theme.textSecondary
-                    font.pixelSize: 11
+                    font.pixelSize: Theme.fontSizeXs
                 }
                 Text {
                     text: "内存 " + MasonryLabController.processMemoryMb.toFixed(1) + "MB"
-                    color: Theme.textPrimary
-                    font.pixelSize: 11
+                    color: Theme.textBody
+                    font.pixelSize: Theme.fontSizeXs
                 }
                 Text {
                     visible: root.driftChecked
                     text: "往返漂移 " + root.lastDriftPx.toFixed(3) + "px"
                     color: root.lastDriftPx === 0.0 ? Theme.statusOk : Theme.statusError
-                    font.pixelSize: 11
-                    font.variableAxes: Theme.fontAxesBody
+                    font.pixelSize: Theme.fontSizeXs
+                    font.variableAxes: Theme.fontAxesRegular
                 }
                 Item { Layout.fillWidth: true }
                 Text {
                     text: viewport.hoveredIndex >= 0 ? ("悬停 #" + viewport.hoveredIndex) : "滚轮或拖动右侧滑块压测"
                     color: Theme.textMuted
-                    font.pixelSize: 11
+                    font.pixelSize: Theme.fontSizeXs
                 }
             }
         }

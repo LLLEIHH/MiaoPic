@@ -27,16 +27,17 @@ fn render_profile_uses_clean_unmodified_misans_vf_settings() {
 }
 
 #[test]
-fn wght_passes_through_exact_new_tier_weights() {
+fn wght_passes_through_exact_two_tier_weights() {
     let pairing = FontPairingConfig::default();
     assert_eq!(pairing.cjk_latin_gap_em, 0.0);
     assert_eq!(pairing.cjk_baseline_shift_em, 0.0);
     let prof = RenderProfile::resolve(1.5, 21.0, true, UserRenderPreset::Auto);
-    // 新三级 MiSans VF 字重体系原样透传：360 / 380 / 470 / 580
-    assert_eq!(prof.resolve_wght(360, FontRole::CjkSans, &pairing), 360);
-    assert_eq!(prof.resolve_wght(380, FontRole::LatinMono, &pairing), 380);
-    assert_eq!(prof.resolve_wght(470, FontRole::CjkSans, &pairing), 470);
-    assert_eq!(prof.resolve_wght(580, FontRole::CjkSans, &pairing), 580);
+    // 新两级 MiSans VF 字重体系原样透传：基础级（深色 365 / 浅色 385）、强调级（500）及区间边界值
+    assert_eq!(prof.resolve_wght(365, FontRole::CjkSans, &pairing), 365);
+    assert_eq!(prof.resolve_wght(370, FontRole::CjkSans, &pairing), 370);
+    assert_eq!(prof.resolve_wght(385, FontRole::LatinMono, &pairing), 385);
+    assert_eq!(prof.resolve_wght(500, FontRole::CjkSans, &pairing), 500);
+    assert_eq!(prof.resolve_wght(540, FontRole::CjkSans, &pairing), 540);
     // 越界夹紧
     assert_eq!(prof.resolve_wght(50, FontRole::CjkSans, &pairing), 100);
     assert_eq!(prof.resolve_wght(999, FontRole::LatinMono, &pairing), 900);
@@ -117,8 +118,8 @@ fn single_line_elide_right_constrains_width() {
     let mut engine = TextRenderEngine::new(None, 1.5).expect("应成功加载字体");
     let req = TextLayoutRequest {
         text: "这是一段非常非常长的素材文件名_MiaoPic_2026_Final_v3_4K.psd",
-        logical_font_size: 13.0,
-        base_weight: 400,
+        logical_font_size: 14.0,
+        base_weight: 365,
         max_logical_width: Some(120.0),
         enable_ligatures: false,
         is_dark_theme: true,
@@ -190,17 +191,19 @@ fn bundled_misans_vf_renders_all_ui_strings_without_missing_glyphs() {
 }
 
 #[test]
-fn new_three_tier_misans_vf_weights_render_cleanly() {
+fn two_tier_misans_vf_weights_render_cleanly() {
     let fonts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
     if !fonts_dir.join("MiSansVF.ttf").is_file() {
         return;
     }
     let mut engine = TextRenderEngine::new(Some(&fonts_dir), 1.5).expect("应加载 MiSansVF.ttf");
+    // 两级字重 + 偶数逻辑字号（12/14/16px 适配 150% DPI 严格整数物理像素 18/21/24px）
     for (label, sz, wght, dark) in [
-        ("正文与次要说明", 13.0f32, 380u16, false),
-        ("深色正文与次要说明", 13.0, 360, true),
-        ("按钮 / 面板分组标题", 13.0, 470, false),
-        ("主标题 / 12345", 16.0, 580, true),
+        ("L1 主标题 / 视图顶栏主名称", 16.0f32, 500u16, true),
+        ("L2 局部强调 / 侧栏分组与主按钮", 14.0, 500, false),
+        ("L3 浅色常规内容 / 文件名与正文", 14.0, 385, false),
+        ("L3 深色常规内容 / 文件名与正文", 14.0, 365, true),
+        ("L4 次要信息 / 3840×2160 · Ctrl+K", 12.0, 365, true),
     ] {
         let out = engine.layout_text(&TextLayoutRequest {
             text: label,

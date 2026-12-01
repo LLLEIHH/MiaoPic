@@ -20,13 +20,13 @@ Button {
     contentItem: MText {
         id: contentText
         text: control.text
-        fontSize: control.compact ? Theme.fontSizeXs : Theme.fontSizeSm
-        fontWeight: control.variant === "primary" ? Theme.weightTitle : Theme.weightLabel
+        fontSize: control.compact ? Theme.fontSizeXs : Theme.fontSizeMd
+        fontWeight: (control.variant === "primary" || control.active) ? Theme.weightEmphasis : Theme.weightRegular
         color: {
             if (control.variant === "primary") return Theme.textOnAccent
             if (control.variant === "danger") return Theme.statusError
             if (control.active) return Theme.accentText
-            return control.hovered ? Theme.textPrimary : Theme.textSecondary
+            return control.hovered ? Theme.textPrimary : Theme.textBody
         }
         horizontalAlignment: Qt.AlignHCenter
         verticalAlignment: Qt.AlignVCenter

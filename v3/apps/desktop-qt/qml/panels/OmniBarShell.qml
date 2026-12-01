@@ -256,21 +256,21 @@ Rectangle {
                             visible: cap.modelData.prefix && String(cap.modelData.prefix).length > 0
                             text: cap.modelData.prefix ? String(cap.modelData.prefix) : ""
                             color: cap.isIssue ? Theme.statusBusy : Theme.syntaxText
-                            fontSize: 10
-                            fontWeight: Theme.weightLabel
+                            fontSize: Theme.fontSizeXs
+                            fontWeight: Theme.weightRegular
                         }
 
                         MText {
                             text: cap.modelData.label ? String(cap.modelData.label) : String(cap.modelData.raw || "")
-                            color: cap.isIssue ? Theme.statusBusy : Theme.textPrimary
-                            fontSize: 11
-                            fontWeight: Theme.weightLabel
+                            color: cap.isIssue ? Theme.statusBusy : Theme.textEmphasis
+                            fontSize: Theme.fontSizeXs
+                            fontWeight: Theme.weightEmphasis
                         }
 
                         Text {
                             text: "×"
                             color: rmCap.containsMouse ? Theme.textPrimary : Theme.textMuted
-                            font.pixelSize: 11
+                            font.pixelSize: Theme.fontSizeXs
 
                             MouseArea {
                                 id: rmCap
@@ -291,12 +291,12 @@ Rectangle {
             Layout.fillWidth: true
             Layout.alignment: Qt.AlignVCenter
             selectByMouse: true
-            color: Theme.textPrimary
+            color: Theme.textBody
             selectionColor: Theme.textSelectionBg
             selectedTextColor: Theme.textSelectionFg
             font.family: Theme.fontFamily
-            font.pixelSize: Theme.fontSizeSm
-            font.variableAxes: Theme.fontAxesBody
+            font.pixelSize: Theme.fontSizeMd
+            font.variableAxes: Theme.fontAxesRegular
             clip: true
 
             MText {
@@ -305,8 +305,8 @@ Rectangle {
                     && bar.committedTokens.length === 0 && bar.scopeRaw.length === 0
                 text: "搜索素材或指令（如 W+2000 C=暖黄 F=PNG *+4）…"
                 color: Theme.textMuted
-                fontSize: Theme.fontSizeSm
-                fontWeight: Theme.weightBody
+                fontSize: Theme.fontSizeXs
+                fontWeight: Theme.weightRegular
                 elideRight: true
                 width: parent.width
             }
@@ -378,7 +378,8 @@ Rectangle {
                 text: "Ctrl K"
                 color: Theme.textMuted
                 font.family: Theme.fontMono
-                font.pixelSize: 9
+                font.pixelSize: Theme.fontSizeXs
+                font.variableAxes: Theme.fontAxesRegular
             }
         }
 

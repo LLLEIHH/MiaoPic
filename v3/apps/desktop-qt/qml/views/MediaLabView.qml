@@ -75,8 +75,8 @@ Item {
                             contentItem: Text {
                                 text: thumbModeBtn.text
                                 color: !root.usePreviewMode ? Theme.textOnAccent : Theme.textSecondary
-                                font.pixelSize: Theme.fontSizeSm
-                                font.variableAxes: Theme.fontAxesLabel
+                                font.pixelSize: Theme.fontSizeXs
+                                font.variableAxes: !root.usePreviewMode ? Theme.fontAxesEmphasis : Theme.fontAxesRegular
                                 horizontalAlignment: Text.AlignHCenter
                                 verticalAlignment: Text.AlignVCenter
                             }
@@ -95,8 +95,8 @@ Item {
                             contentItem: Text {
                                 text: previewModeBtn.text
                                 color: root.usePreviewMode ? Theme.textOnAccent : Theme.textSecondary
-                                font.pixelSize: Theme.fontSizeSm
-                                font.variableAxes: Theme.fontAxesLabel
+                                font.pixelSize: Theme.fontSizeXs
+                                font.variableAxes: root.usePreviewMode ? Theme.fontAxesEmphasis : Theme.fontAxesRegular
                                 horizontalAlignment: Text.AlignHCenter
                                 verticalAlignment: Text.AlignVCenter
                             }
@@ -116,8 +116,8 @@ Item {
                     onClicked: MediaLabController.clearCacheAndReload()
                     contentItem: Text {
                         text: coldReloadBtn.text
-                        color: Theme.textPrimary
-                        font.pixelSize: Theme.fontSizeSm
+                        color: Theme.textBody
+                        font.pixelSize: Theme.fontSizeXs
                         horizontalAlignment: Text.AlignHCenter
                         verticalAlignment: Text.AlignVCenter
                     }
@@ -137,8 +137,8 @@ Item {
                     onClicked: MediaLabController.reloadAll()
                     contentItem: Text {
                         text: cacheReloadBtn.text
-                        color: Theme.textPrimary
-                        font.pixelSize: Theme.fontSizeSm
+                        color: Theme.textBody
+                        font.pixelSize: Theme.fontSizeXs
                         horizontalAlignment: Text.AlignHCenter
                         verticalAlignment: Text.AlignVCenter
                     }
@@ -158,8 +158,8 @@ Item {
                     onClicked: MediaLabController.triggerCancelBurst()
                     contentItem: Text {
                         text: cancelBurstBtn.text
-                        color: Theme.textPrimary
-                        font.pixelSize: Theme.fontSizeSm
+                        color: Theme.textBody
+                        font.pixelSize: Theme.fontSizeXs
                         horizontalAlignment: Text.AlignHCenter
                         verticalAlignment: Text.AlignVCenter
                     }
@@ -188,7 +188,7 @@ Item {
                         anchors.centerIn: parent
                         text: MediaLabController.tier2Summary
                         color: MediaLabController.tier2Available ? Theme.statusOk : Theme.textSecondary
-                        font.pixelSize: 11
+                        font.pixelSize: Theme.fontSizeXs
                     }
                 }
 
@@ -212,7 +212,7 @@ Item {
                 Text {
                     text: "GUI " + guiMeter.smoothedMs.toFixed(1) + "ms"
                     color: Theme.textSecondary
-                    font.pixelSize: 11
+                    font.pixelSize: Theme.fontSizeXs
                 }
             }
         }

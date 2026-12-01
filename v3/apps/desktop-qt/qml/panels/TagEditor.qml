@@ -47,9 +47,9 @@ ColumnLayout {
 
     MText {
         text: "标签（大小写不敏感复用）"
-        color: Theme.textSecondary
+        color: Theme.textEmphasis
         fontSize: Theme.fontSizeXs
-        fontWeight: Theme.weightLabel
+        fontWeight: Theme.weightEmphasis
     }
 
     Flow {
@@ -76,15 +76,16 @@ ColumnLayout {
 
                     MText {
                         text: tagChip.modelData.name
-                        color: Theme.textPrimary
-                        fontSize: 11
+                        color: Theme.textBody
+                        fontSize: Theme.fontSizeXs
+                        fontWeight: Theme.weightRegular
                     }
 
                     Text {
                         visible: !editorRoot.readOnly
                         text: "×"
                         color: rmArea.containsMouse ? Theme.statusError : Theme.textMuted
-                        font.pixelSize: 11
+                        font.pixelSize: Theme.fontSizeXs
 
                         MouseArea {
                             id: rmArea
@@ -116,11 +117,12 @@ ColumnLayout {
             anchors.rightMargin: 8
             verticalAlignment: TextInput.AlignVCenter
             selectByMouse: true
-            color: Theme.textPrimary
+            color: Theme.textBody
             selectionColor: Theme.textSelectionBg
             selectedTextColor: Theme.textSelectionFg
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontSizeXs
+            font.variableAxes: Theme.fontAxesRegular
             clip: true
             onAccepted: editorRoot.commitInput()
 

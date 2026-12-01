@@ -56,10 +56,10 @@ MenuItem {
                 if (!itemDel.enabled) return Theme.textMuted
                 if (itemDel.danger) return Theme.statusError
                 if (itemDel.accent) return Theme.accent
-                return Theme.textPrimary
+                return Theme.textBody
             }
-            fontSize: Theme.fontSizeSm
-            fontWeight: itemDel.accent ? Theme.weightLabel : Theme.weightBody
+            fontSize: Theme.fontSizeMd
+            fontWeight: itemDel.accent ? Theme.weightEmphasis : Theme.weightRegular
             elideRight: true
         }
 
@@ -71,8 +71,8 @@ MenuItem {
             anchors.verticalCenter: parent.verticalCenter
             text: itemDel.shortcutHint
             color: Theme.textMuted
-            fontSize: 11
-            fontWeight: Theme.weightBody
+            fontSize: Theme.fontSizeXs
+            fontWeight: Theme.weightRegular
         }
     }
 }

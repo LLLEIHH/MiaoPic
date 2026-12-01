@@ -94,9 +94,9 @@ MModal {
 
                             MText {
                                 text: String(pCard.modelData.name || pCard.pid)
-                                color: Theme.textPrimary
-                                fontSize: Theme.fontSizeSm
-                                fontWeight: Theme.weightLabel
+                                color: Theme.textEmphasis
+                                fontSize: Theme.fontSizeMd
+                                fontWeight: Theme.weightEmphasis
                             }
 
                             MPill {
@@ -139,7 +139,7 @@ MModal {
                             MText {
                                 text: "权限："
                                 color: Theme.textMuted
-                                fontSize: 10
+                                fontSize: Theme.fontSizeXs
                             }
 
                             Flow {
@@ -151,7 +151,7 @@ MModal {
                                     delegate: Rectangle {
                                         required property string modelData
                                         implicitWidth: permTxt.implicitWidth + 10
-                                        implicitHeight: 18
+                                        implicitHeight: 20
                                         radius: 4
                                         color: Theme.bgElevated
                                         border.width: 1
@@ -162,7 +162,7 @@ MModal {
                                             anchors.centerIn: parent
                                             text: parent.modelData
                                             color: Theme.textSecondary
-                                            fontSize: 10
+                                            fontSize: Theme.fontSizeXs
                                         }
                                     }
                                 }
@@ -203,9 +203,9 @@ MModal {
 
                 MText {
                     text: "ImageMagick Tier 2 管理面板"
-                    color: Theme.textPrimary
-                    fontSize: Theme.fontSizeSm
-                    fontWeight: Theme.weightLabel
+                    color: Theme.textEmphasis
+                    fontSize: Theme.fontSizeMd
+                    fontWeight: Theme.weightEmphasis
                 }
 
                 MPill {
@@ -237,11 +237,12 @@ MModal {
                         text: modalRoot.magickPathInput
                         onTextEdited: modalRoot.magickPathInput = text
                         selectByMouse: true
-                        color: Theme.textPrimary
+                        color: Theme.textBody
                         selectionColor: Theme.textSelectionBg
                         selectedTextColor: Theme.textSelectionFg
                         font.family: Theme.monoFamily
-                        font.pixelSize: 11
+                        font.pixelSize: Theme.fontSizeXs
+                        font.variableAxes: Theme.fontAxesRegular
                         clip: true
 
                         MText {
@@ -249,7 +250,7 @@ MModal {
                             visible: modalRoot.magickPathInput.length === 0
                             text: "留空自动发现，或指定 magick.exe 绝对路径..."
                             color: Theme.textMuted
-                            fontSize: 11
+                            fontSize: Theme.fontSizeXs
                         }
                     }
                 }

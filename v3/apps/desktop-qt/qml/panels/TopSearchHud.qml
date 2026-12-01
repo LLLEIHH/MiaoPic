@@ -195,9 +195,9 @@ Item {
                     MText {
                         Layout.alignment: Qt.AlignVCenter
                         text: hudRoot.breadcrumbText
-                        color: hudRoot.isFiltered ? Theme.accentText : Theme.textPrimary
-                        fontSize: Theme.fontSizeSm
-                        fontWeight: Theme.weightLabel
+                        color: hudRoot.isFiltered ? Theme.accentText : Theme.textEmphasis
+                        fontSize: Theme.fontSizeMd
+                        fontWeight: Theme.weightEmphasis
                         Layout.maximumWidth: 132
                         elideRight: true
                     }
@@ -273,8 +273,8 @@ Item {
                         anchors.verticalCenter: parent.verticalCenter
                         text: String(LibraryController.activeFacetCount)
                         color: Theme.accentText
-                        fontSize: 11
-                        fontWeight: Theme.weightLabel
+                        fontSize: Theme.fontSizeXs
+                        fontWeight: Theme.weightEmphasis
                     }
                 }
 

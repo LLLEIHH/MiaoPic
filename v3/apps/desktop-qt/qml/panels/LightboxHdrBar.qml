@@ -103,8 +103,8 @@ Item {
                                 : " · SDR映射")
                         color: (hdrBar.hdrDisplayActive && !hdrBar.simulateSdr)
                             ? Theme.starActive : Theme.textSecondary
-                        fontSize: 10
-                        fontWeight: Theme.weightLabel
+                        fontSize: Theme.fontSizeXs
+                        fontWeight: (hdrBar.hdrDisplayActive && !hdrBar.simulateSdr) ? Theme.weightEmphasis : Theme.weightRegular
                     }
                 }
 
@@ -130,7 +130,7 @@ Item {
                 Layout.maximumWidth: 168
                 text: hdrBar.profileLabel
                 color: Theme.textSecondary
-                fontSize: 10
+                fontSize: Theme.fontSizeXs
                 elideRight: true
             }
 
@@ -140,7 +140,7 @@ Item {
             MText {
                 text: "曝光"
                 color: Theme.textMuted
-                fontSize: 10
+                fontSize: Theme.fontSizeXs
             }
 
             Slider {
@@ -216,7 +216,7 @@ Item {
                 visible: hdrBar.hdrStatus === "loading"
                 text: "解码中…"
                 color: Theme.textMuted
-                fontSize: 10
+                fontSize: Theme.fontSizeXs
             }
         }
     }

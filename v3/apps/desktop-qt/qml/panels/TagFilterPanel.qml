@@ -39,9 +39,9 @@ ColumnLayout {
         MText {
             Layout.fillWidth: true
             text: "高频标签 (" + LibraryController.tags.length + ")"
-            color: Theme.textMuted
-            fontSize: 11
-            fontWeight: Theme.weightLabel
+            color: Theme.textEmphasis
+            fontSize: Theme.fontSizeXs
+            fontWeight: Theme.weightEmphasis
             elideRight: true
         }
 
@@ -100,24 +100,24 @@ ColumnLayout {
 
                     MText {
                         text: chip.modelData.name
-                        color: chip.selected ? Theme.textPrimary : Theme.textSecondary
+                        color: chip.selected ? Theme.textPrimary : Theme.textBody
                         fontSize: Theme.fontSizeXs
-                        fontWeight: Theme.weightLabel
+                        fontWeight: chip.selected ? Theme.weightEmphasis : Theme.weightRegular
                         elideRight: true
                     }
 
                     MText {
                         text: String(chip.modelData.assetCount)
                         color: Theme.textMuted
-                        fontSize: 11
-                        fontWeight: Theme.weightBody
+                        fontSize: Theme.fontSizeXs
+                        fontWeight: Theme.weightRegular
                     }
 
                     Text {
                         visible: chipMouse.containsMouse && !LibraryController.readOnly
                         text: "✎"
                         color: Theme.textMuted
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontSizeXs
 
                         MouseArea {
                             anchors.fill: parent
@@ -130,7 +130,7 @@ ColumnLayout {
                         visible: chipMouse.containsMouse && !LibraryController.readOnly
                         text: "×"
                         color: Theme.textMuted
-                        font.pixelSize: 11
+                        font.pixelSize: Theme.fontSizeXs
 
                         MouseArea {
                             anchors.fill: parent
@@ -160,7 +160,7 @@ ColumnLayout {
         Layout.leftMargin: 8
         text: "暂无标签"
         color: Theme.textMuted
-        fontSize: 11
-        fontWeight: Theme.weightBody
+        fontSize: Theme.fontSizeXs
+        fontWeight: Theme.weightRegular
     }
 }

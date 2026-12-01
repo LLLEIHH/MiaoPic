@@ -167,12 +167,13 @@ MModal {
                 anchors.rightMargin: 8
                 verticalAlignment: TextInput.AlignVCenter
                 text: expModal.renamePattern
-                color: Theme.textPrimary
+                color: Theme.textBody
                 selectionColor: Theme.textSelectionBg
                 selectedTextColor: Theme.textSelectionFg
                 selectByMouse: true
                 font.family: Theme.fontMono
-                font.pixelSize: 12
+                font.pixelSize: Theme.fontSizeXs
+                font.variableAxes: Theme.fontAxesRegular
                 clip: true
                 onTextEdited: expModal.renamePattern = text
             }
@@ -183,7 +184,7 @@ MModal {
             text: "预览文件名：" + expModal.previewFileName() + "（支持 {name} {w} {h} {index} {ext}）"
             color: Theme.textMuted
             font.family: Theme.fontMono
-            font.pixelSize: 10
+            font.pixelSize: Theme.fontSizeXs
             elide: Text.ElideRight
         }
     }

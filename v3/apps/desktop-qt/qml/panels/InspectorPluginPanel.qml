@@ -23,16 +23,16 @@ ColumnLayout {
         MText {
             Layout.fillWidth: true
             text: "插件扩展 · EXIF / AI 参数"
-            color: Theme.textSecondary
+            color: Theme.textEmphasis
             fontSize: Theme.fontSizeXs
-            fontWeight: Theme.weightLabel
+            fontWeight: Theme.weightEmphasis
         }
 
         MText {
             visible: PluginController.running
             text: "执行中..."
             color: Theme.accent
-            fontSize: 10
+            fontSize: Theme.fontSizeXs
         }
     }
 
@@ -97,7 +97,7 @@ ColumnLayout {
                             Layout.preferredWidth: mRow.longField ? -1 : 74
                             text: String(mRow.modelData.label || mRow.mKey)
                             color: Theme.textSecondary
-                            fontSize: 10
+                            fontSize: Theme.fontSizeXs
                         }
 
                         MIconButton {
@@ -114,11 +114,12 @@ ColumnLayout {
                             readOnly: true
                             selectByMouse: true
                             text: mRow.mVal
-                            color: Theme.textPrimary
+                            color: Theme.textBody
                             selectionColor: Theme.textSelectionBg
                             selectedTextColor: Theme.textSelectionFg
                             font.family: Theme.monoFamily
-                            font.pixelSize: 11
+                            font.pixelSize: Theme.fontSizeXs
+                            font.variableAxes: Theme.fontAxesRegular
                             clip: true
                         }
                     }
@@ -130,11 +131,12 @@ ColumnLayout {
                         selectByMouse: true
                         wrapMode: TextEdit.Wrap
                         text: mRow.mVal
-                        color: Theme.textPrimary
+                        color: Theme.textBody
                         selectionColor: Theme.textSelectionBg
                         selectedTextColor: Theme.textSelectionFg
                         font.family: Theme.monoFamily
-                        font.pixelSize: 11
+                        font.pixelSize: Theme.fontSizeXs
+                        font.variableAxes: Theme.fontAxesRegular
                     }
                 }
             }
@@ -145,6 +147,6 @@ ColumnLayout {
         visible: panelRoot.metaItems.length === 0 && panelRoot.assetId.length > 0
         text: "尚未解析扩展参数，点击上方动作即可在隔离进程中提取"
         color: Theme.textMuted
-        fontSize: 10
+        fontSize: Theme.fontSizeXs
     }
 }

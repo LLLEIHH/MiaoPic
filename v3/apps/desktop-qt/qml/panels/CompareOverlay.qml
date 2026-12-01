@@ -70,8 +70,8 @@ Item {
                 MText {
                     text: "对比工作室（" + (cmpRoot.assetIds ? cmpRoot.assetIds.length : 0) + " 张）"
                     color: Theme.textPrimary
-                    fontSize: Theme.fontSizeMd
-                    fontWeight: Theme.weightTitle
+                    fontSize: Theme.fontSizeLg
+                    fontWeight: Theme.weightEmphasis
                 }
 
                 // 三模式切换胶囊
@@ -105,7 +105,7 @@ Item {
                 RowLayout {
                     visible: cmpRoot.compareMode === "overlay"
                     spacing: 6
-                    MText { text: "B图透明度"; color: Theme.textSecondary; fontSize: 11 }
+                    MText { text: "B图透明度"; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
                     Rectangle {
                         id: alphaTrack
                         implicitWidth: 110
@@ -135,7 +135,7 @@ Item {
                         text: Math.round(cmpRoot.overlayAlpha * 100) + "%"
                         color: Theme.accentText
                         font.family: Theme.fontMono
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fontSizeXs
                     }
                 }
 
@@ -234,11 +234,11 @@ Item {
                                 MText {
                                     Layout.fillWidth: true
                                     text: pane.meta && pane.meta.fileName ? String(pane.meta.fileName) : ""
-                                    color: Theme.textPrimary; fontSize: Theme.fontSizeXs; elideRight: true
+                                    color: Theme.textBody; fontSize: Theme.fontSizeXs; elideRight: true
                                 }
                                 Text {
                                     text: pane.meta && pane.meta.dimensions ? String(pane.meta.dimensions) : ""
-                                    color: Theme.textMuted; font.family: Theme.fontMono; font.pixelSize: 10
+                                    color: Theme.textMuted; font.family: Theme.fontMono; font.pixelSize: Theme.fontSizeXs
                                 }
                                 MButton {
                                     text: "复制"
@@ -359,8 +359,8 @@ Item {
                             anchors.centerIn: parent
                             text: "⇄"
                             color: "#FFFFFF"
-                            font.pixelSize: 12
-                            font.variableAxes: Theme.fontAxesLabel
+                            font.pixelSize: Theme.fontSizeXs
+                            font.variableAxes: Theme.fontAxesEmphasis
                         }
                     }
 
@@ -383,7 +383,7 @@ Item {
                     MText {
                         id: lblA; anchors.centerIn: parent
                         text: "A · " + (cmpRoot.metaA && cmpRoot.metaA.fileName ? String(cmpRoot.metaA.fileName) : "")
-                        color: Theme.textPrimary; fontSize: 11; fontWeight: Theme.weightLabel
+                        color: Theme.textEmphasis; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis
                     }
                 }
                 Rectangle {
@@ -393,7 +393,7 @@ Item {
                     MText {
                         id: lblB; anchors.centerIn: parent
                         text: "B · " + (cmpRoot.metaB && cmpRoot.metaB.fileName ? String(cmpRoot.metaB.fileName) : "")
-                        color: Theme.textPrimary; fontSize: 11; fontWeight: Theme.weightLabel
+                        color: Theme.textEmphasis; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis
                     }
                 }
             }

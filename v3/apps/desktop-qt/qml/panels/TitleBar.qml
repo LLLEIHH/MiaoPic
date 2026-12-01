@@ -105,8 +105,8 @@ Rectangle {
         MText {
             text: "MiaoPic"
             color: Theme.textPrimary
-            fontSize: Theme.fontSizeMd
-            fontWeight: Theme.weightTitle
+            fontSize: Theme.fontSizeLg
+            fontWeight: Theme.weightEmphasis
         }
 
         MIconButton {
@@ -184,7 +184,7 @@ Rectangle {
                 anchors.centerIn: parent
                 text: "─"
                 color: Theme.textSecondary
-                font.pixelSize: 11
+                font.pixelSize: Theme.fontSizeXs
             }
 
             MouseArea {
@@ -208,7 +208,7 @@ Rectangle {
                 text: AppShellController.windowMaximized ? "❐" : "□"
                 color: (AppShellController.maxButtonHovered || maxMouse.containsMouse)
                        ? Theme.textPrimary : Theme.textSecondary
-                font.pixelSize: 11
+                font.pixelSize: Theme.fontSizeXs
             }
 
             MouseArea {
@@ -230,7 +230,7 @@ Rectangle {
                 anchors.centerIn: parent
                 text: "✕"
                 color: closeMouse.containsMouse ? Theme.textOnAccent : Theme.textSecondary
-                font.pixelSize: 11
+                font.pixelSize: Theme.fontSizeXs
             }
 
             MouseArea {

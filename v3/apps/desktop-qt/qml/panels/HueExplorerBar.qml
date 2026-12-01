@@ -34,8 +34,8 @@ Item {
         MText {
             text: "色相探索"
             color: Theme.textMuted
-            fontSize: 10
-            fontWeight: Theme.weightLabel
+            fontSize: Theme.fontSizeXs
+            fontWeight: Theme.weightRegular
         }
 
         RowLayout {
@@ -75,8 +75,9 @@ Item {
                         MText {
                             anchors.verticalCenter: parent.verticalCenter
                             text: swItem.cname
-                            color: Theme.textPrimary
-                            fontSize: 10
+                            color: Theme.textBody
+                            fontSize: Theme.fontSizeXs
+                            fontWeight: Theme.weightRegular
                         }
                     }
 

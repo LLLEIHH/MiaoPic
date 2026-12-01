@@ -45,8 +45,8 @@ Item {
             MText {
                 text: "快速色彩检索（CIELAB 主色调匹配）"
                 color: Theme.textMuted
-                fontSize: 10
-                fontWeight: Theme.weightLabel
+                fontSize: Theme.fontSizeXs
+                fontWeight: Theme.weightRegular
             }
 
             RowLayout {
@@ -149,7 +149,7 @@ Item {
                 Layout.fillWidth: true
                 text: "空格转胶囊 · Backspace 回退编辑 · \"...\" 强制纯文本"
                 color: Theme.textMuted
-                fontSize: 10
+                fontSize: Theme.fontSizeXs
                 elideRight: true
             }
 

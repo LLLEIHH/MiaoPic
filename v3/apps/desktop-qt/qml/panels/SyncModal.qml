@@ -76,9 +76,9 @@ MModal {
 
                     MText {
                         text: "当前素材库：" + LibraryController.libraryName
-                        color: Theme.textPrimary
-                        fontSize: Theme.fontSizeSm
-                        fontWeight: Theme.weightLabel
+                        color: Theme.textEmphasis
+                        fontSize: Theme.fontSizeMd
+                        fontWeight: Theme.weightEmphasis
                     }
 
                     MPill {
@@ -136,7 +136,7 @@ MModal {
                     Layout.fillWidth: true
                     text: "WebDAV / S3 可先挂载为本地盘符后使用 fs 后端"
                     color: Theme.textMuted
-                    fontSize: 10
+                    fontSize: Theme.fontSizeXs
                     elideRight: true
                 }
             }
@@ -168,11 +168,12 @@ MModal {
                         text: modalRoot.remotePathInput
                         onTextEdited: modalRoot.remotePathInput = text
                         selectByMouse: true
-                        color: Theme.textPrimary
+                        color: Theme.textBody
                         selectionColor: Theme.textSelectionBg
                         selectedTextColor: Theme.textSelectionFg
                         font.family: Theme.monoFamily
-                        font.pixelSize: 11
+                        font.pixelSize: Theme.fontSizeXs
+                        font.variableAxes: Theme.fontAxesRegular
                         clip: true
 
                         MText {
@@ -180,7 +181,7 @@ MModal {
                             visible: modalRoot.remotePathInput.length === 0
                             text: "选择共享目录（用于存放 oplogs/、thumbs/、blobs/）..."
                             color: Theme.textMuted
-                            fontSize: 11
+                            fontSize: Theme.fontSizeXs
                         }
                     }
                 }
@@ -219,11 +220,12 @@ MModal {
                         text: modalRoot.deviceIdInput
                         onTextEdited: modalRoot.deviceIdInput = text
                         selectByMouse: true
-                        color: Theme.textPrimary
+                        color: Theme.textBody
                         selectionColor: Theme.textSelectionBg
                         selectedTextColor: Theme.textSelectionFg
                         font.family: Theme.monoFamily
-                        font.pixelSize: 11
+                        font.pixelSize: Theme.fontSizeXs
+                        font.variableAxes: Theme.fontAxesRegular
                         clip: true
                     }
                 }
@@ -260,7 +262,7 @@ MModal {
                 MText {
                     Layout.fillWidth: true
                     text: SyncController.lastError.length > 0 ? SyncController.lastError : SyncController.lastSyncSummary
-                    color: SyncController.lastError.length > 0 ? Theme.statusError : Theme.textPrimary
+                    color: SyncController.lastError.length > 0 ? Theme.statusError : Theme.textBody
                     fontSize: Theme.fontSizeXs
                     maxLines: 2
                 }
@@ -276,7 +278,7 @@ MModal {
                             + (r.thinClient ? " · 瘦客户端模式" : " · 全量模式")
                     }
                     color: Theme.textSecondary
-                    fontSize: 10
+                    fontSize: Theme.fontSizeXs
                 }
             }
         }
@@ -290,7 +292,7 @@ MModal {
                 Layout.fillWidth: true
                 text: "三层分离安全约定：绝不同步 .db/.db-wal，按 HLC 时间戳字段级 LWW 合并"
                 color: Theme.textMuted
-                fontSize: 10
+                fontSize: Theme.fontSizeXs
             }
 
             MButton {

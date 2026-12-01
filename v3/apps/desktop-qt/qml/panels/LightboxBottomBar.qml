@@ -110,16 +110,16 @@ Item {
                 MText {
                     Layout.maximumWidth: 160
                     text: barRoot.fileName
-                    color: Theme.textPrimary
+                    color: Theme.textBody
                     fontSize: Theme.fontSizeXs
-                    fontWeight: Theme.weightBody
+                    fontWeight: Theme.weightRegular
                     elideRight: true
                 }
 
                 MText {
                     text: barRoot.dimensions
                     color: Theme.textMuted
-                    fontSize: 10
+                    fontSize: Theme.fontSizeXs
                 }
 
                 MPill {
@@ -274,8 +274,8 @@ Item {
                         id: dragLbl
                         anchors.centerIn: parent
                         text: "↗ 拖出原图"
-                        color: Theme.textPrimary
-                        fontSize: 11
+                        color: Theme.textBody
+                        fontSize: Theme.fontSizeXs
                     }
 
                     MouseArea {

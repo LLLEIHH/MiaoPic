@@ -31,9 +31,9 @@ ColumnLayout {
             Layout.minimumWidth: 0
             Layout.alignment: Qt.AlignVCenter
             text: "智能集合 (" + LibraryController.smartFolders.length + ")"
-            color: Theme.textMuted
-            fontSize: 11
-            fontWeight: Theme.weightLabel
+            color: Theme.textEmphasis
+            fontSize: Theme.fontSizeXs
+            fontWeight: Theme.weightEmphasis
             elideRight: true
         }
 
@@ -106,9 +106,9 @@ ColumnLayout {
                     Layout.fillWidth: true
                     Layout.alignment: Qt.AlignVCenter
                     text: sfRow.sfName
-                    color: sfRow.active ? Theme.textPrimary : Theme.textSecondary
-                    fontSize: Theme.fontSizeSm
-                    fontWeight: sfRow.active ? Theme.weightLabel : Theme.weightBody
+                    color: sfRow.active ? Theme.textPrimary : Theme.textBody
+                    fontSize: Theme.fontSizeMd
+                    fontWeight: sfRow.active ? Theme.weightEmphasis : Theme.weightRegular
                     elideRight: true
                 }
 
@@ -131,11 +131,12 @@ ColumnLayout {
                         anchors.rightMargin: 6
                         verticalAlignment: TextInput.AlignVCenter
                         selectByMouse: true
-                        color: Theme.textPrimary
+                        color: Theme.textBody
                         selectionColor: Theme.textSelectionBg
                         selectedTextColor: Theme.textSelectionFg
                         font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontSizeSm
+                        font.pixelSize: Theme.fontSizeMd
+                        font.variableAxes: Theme.fontAxesRegular
                         clip: true
 
                         property bool done: false
@@ -225,8 +226,8 @@ ColumnLayout {
                     Layout.alignment: Qt.AlignVCenter
                     text: String(sfRow.sfCount)
                     color: Theme.textMuted
-                    fontSize: 11
-                    fontWeight: Theme.weightBody
+                    fontSize: Theme.fontSizeXs
+                    fontWeight: Theme.weightRegular
                 }
             }
         }
@@ -237,8 +238,8 @@ ColumnLayout {
         Layout.leftMargin: 8
         text: "暂无智能文件夹（可在指令栏一键保存）"
         color: Theme.textMuted
-        fontSize: 11
-        fontWeight: Theme.weightBody
+        fontSize: Theme.fontSizeXs
+        fontWeight: Theme.weightRegular
         elideRight: true
         Layout.fillWidth: true
     }

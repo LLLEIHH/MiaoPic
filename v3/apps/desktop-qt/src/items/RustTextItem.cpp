@@ -126,8 +126,8 @@ int RustTextItem::effectiveFontWeight() const noexcept {
     if (m_fontWeightExplicit) {
         return m_fontWeight;
     }
-    // 未显式指定字重时默认使用第一级正文权重（浅色 380 / 深色 360）
-    return effectiveDarkTheme() ? 360 : 380;
+    // 未显式指定字重时默认使用基础级 Regular 补偿权重（深色 365 / 浅色 385）
+    return effectiveDarkTheme() ? 365 : 385;
 }
 
 bool RustTextItem::effectiveDarkTheme() const noexcept {

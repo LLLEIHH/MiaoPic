@@ -6,6 +6,7 @@
 #include <QEvent>
 #include <QFile>
 #include <QFileInfo>
+#include <QFont>
 #include <QGuiApplication>
 #include <QJSEngine>
 #include <QJsonDocument>
@@ -226,6 +227,15 @@ void AppShellController::syncPlatformTheme() {
     m_frameless.setDarkMode(dark);
     if (auto* svc = TextEngineService::instance()) {
         svc->setGlobalDarkTheme(dark);
+    }
+    if (QGuiApplication::instance() != nullptr) {
+        QFont appFont = QGuiApplication::font();
+        const float targetWght = dark ? 365.0f : 385.0f;
+        const QFont::Tag wghtTag("wght");
+        if (!qFuzzyCompare(appFont.variableAxisValue(wghtTag), targetWght)) {
+            appFont.setVariableAxis(wghtTag, targetWght);
+            QGuiApplication::setFont(appFont);
+        }
     }
 }
 

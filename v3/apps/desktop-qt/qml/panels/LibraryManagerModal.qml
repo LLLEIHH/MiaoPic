@@ -88,7 +88,7 @@ MModal {
                         text: LibraryController.libraryName
                         color: Theme.textPrimary
                         fontSize: Theme.fontSizeMd
-                        fontWeight: Theme.weightTitle
+                        fontWeight: Theme.weightEmphasis
                         elideRight: true
                     }
 
@@ -119,7 +119,7 @@ MModal {
                                 ? ("  ·  " + LibraryController.lastCheckpointSummary) : ""))
                     color: Theme.textMuted
                     fontSize: Theme.fontSizeXs
-                    fontWeight: Theme.weightBody
+                    fontWeight: Theme.weightRegular
                     elideRight: true
                 }
 
@@ -168,9 +168,9 @@ MModal {
 
             MText {
                 text: "最近素材库（点击一键切换）"
-                color: Theme.textSecondary
+                color: Theme.textEmphasis
                 fontSize: Theme.fontSizeXs
-                fontWeight: Theme.weightLabel
+                fontWeight: Theme.weightEmphasis
             }
 
             Flickable {
@@ -214,9 +214,9 @@ MModal {
                                     MText {
                                         Layout.fillWidth: true
                                         text: String(libRow.modelData.name || "未命名库") + (libRow.isCur ? "（当前）" : "")
-                                        color: Theme.textPrimary
-                                        fontSize: Theme.fontSizeSm
-                                        fontWeight: libRow.isCur ? Theme.weightLabel : Theme.weightBody
+                                        color: libRow.isCur ? Theme.textPrimary : Theme.textBody
+                                        fontSize: Theme.fontSizeMd
+                                        fontWeight: libRow.isCur ? Theme.weightEmphasis : Theme.weightRegular
                                         elideRight: true
                                     }
 
@@ -225,7 +225,7 @@ MModal {
                                         text: String(libRow.modelData.dirPath || "")
                                         color: Theme.textMuted
                                         fontSize: Theme.fontSizeXs
-                                        fontWeight: Theme.weightBody
+                                        fontWeight: Theme.weightRegular
                                         elideRight: true
                                     }
                                 }
@@ -258,7 +258,7 @@ MModal {
                         text: "暂无历史素材库记录"
                         color: Theme.textMuted
                         fontSize: Theme.fontSizeXs
-                        fontWeight: Theme.weightBody
+                        fontWeight: Theme.weightRegular
                     }
                 }
             }
@@ -287,12 +287,12 @@ MModal {
                     text: managerModal.newLibName
                     onTextEdited: managerModal.newLibName = text
                     selectByMouse: true
-                    color: Theme.textPrimary
+                    color: Theme.textBody
                     selectionColor: Theme.textSelectionBg
                     selectedTextColor: Theme.textSelectionFg
                     font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontSizeSm
-                    font.variableAxes: Theme.fontAxesBody
+                    font.pixelSize: Theme.fontSizeMd
+                    font.variableAxes: Theme.fontAxesRegular
                     clip: true
 
                     MText {
@@ -300,8 +300,8 @@ MModal {
                         visible: managerModal.newLibName.length === 0
                         text: "输入新托管素材库名称..."
                         color: Theme.textMuted
-                        fontSize: Theme.fontSizeSm
-                        fontWeight: Theme.weightBody
+                        fontSize: Theme.fontSizeXs
+                        fontWeight: Theme.weightRegular
                     }
                 }
             }

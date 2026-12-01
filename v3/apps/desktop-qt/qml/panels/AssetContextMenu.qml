@@ -226,7 +226,7 @@ Item {
                 anchors.rightMargin: 10
                 spacing: 4
 
-                MText { text: "评分"; color: ctxRoot.canWrite ? Theme.textPrimary : Theme.textMuted; fontSize: Theme.fontSizeSm }
+                MText { text: "评分"; color: ctxRoot.canWrite ? Theme.textBody : Theme.textMuted; fontSize: Theme.fontSizeMd }
                 Item { Layout.fillWidth: true }
                 Repeater {
                     model: 5
@@ -247,7 +247,7 @@ Item {
                         contentItem: Text {
                             text: starBtn.iconText
                             color: (starBtn.hovered || starBtn.lit) ? Theme.starActive : Theme.textMuted
-                            font.pixelSize: 13
+                            font.pixelSize: Theme.fontSizeMd
                             horizontalAlignment: Text.AlignHCenter
                             verticalAlignment: Text.AlignVCenter
                         }

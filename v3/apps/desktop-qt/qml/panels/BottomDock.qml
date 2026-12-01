@@ -88,7 +88,7 @@ Item {
                                 text: String(modeChip.modelData.label)
                                 color: modeChip.active ? Theme.textPrimary : Theme.textSecondary
                                 fontSize: Theme.fontSizeXs
-                                fontWeight: Theme.weightLabel
+                                fontWeight: modeChip.active ? Theme.weightEmphasis : Theme.weightRegular
                             }
                         }
 
@@ -190,9 +190,9 @@ Item {
                     id: colLbl
                     anchors.centerIn: parent
                     text: AppShellController.galleryColumns + "C"
-                    color: Theme.textPrimary
-                    fontSize: 11
-                    fontWeight: Theme.weightLabel
+                    color: Theme.textBody
+                    fontSize: Theme.fontSizeXs
+                    fontWeight: Theme.weightRegular
                 }
             }
         }
@@ -249,9 +249,9 @@ Item {
                     MText {
                         anchors.verticalCenter: parent.verticalCenter
                         text: "排:" + sortChip.currentSortLabel()
-                        color: LibraryController.sortField === "random" ? Theme.accentText : Theme.textPrimary
+                        color: LibraryController.sortField === "random" ? Theme.accentText : Theme.textBody
                         fontSize: Theme.fontSizeXs
-                        fontWeight: Theme.weightLabel
+                        fontWeight: LibraryController.sortField === "random" ? Theme.weightEmphasis : Theme.weightRegular
                     }
                     MText {
                         anchors.verticalCenter: parent.verticalCenter
@@ -259,8 +259,8 @@ Item {
                             ? "🎲"
                             : (LibraryController.sortOrder === "asc" ? "↑" : "↓")
                         color: Theme.accentText
-                        fontSize: 11
-                        fontWeight: Theme.weightLabel
+                        fontSize: Theme.fontSizeXs
+                        fontWeight: Theme.weightRegular
                     }
                 }
 
@@ -375,7 +375,7 @@ Item {
                 text: LibraryController.currentAssetCount + "/" + LibraryController.countAll
                 color: Theme.textSecondary
                 fontSize: Theme.fontSizeXs
-                fontWeight: Theme.weightBody
+                fontWeight: Theme.weightRegular
             }
 
             Rectangle {

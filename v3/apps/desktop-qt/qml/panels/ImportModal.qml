@@ -63,9 +63,9 @@ MModal {
     // 1. 当前素材库状态与切换
     MText {
         text: "当前素材库"
-        color: Theme.textMuted
+        color: Theme.textEmphasis
         fontSize: Theme.fontSizeXs
-        fontWeight: Theme.weightLabel
+        fontWeight: Theme.weightEmphasis
     }
 
     Rectangle {
@@ -90,8 +90,8 @@ MModal {
                     Layout.fillWidth: true
                     text: LibraryController.libraryName + (LibraryController.readOnly ? "（只读）" : "")
                     color: Theme.textPrimary
-                    fontSize: Theme.fontSizeSm
-                    fontWeight: Theme.weightTitle
+                    fontSize: Theme.fontSizeMd
+                    fontWeight: Theme.weightEmphasis
                     elideRight: true
                 }
 
@@ -99,7 +99,7 @@ MModal {
                     Layout.fillWidth: true
                     text: LibraryController.currentDbPath
                     color: Theme.textMuted
-                    fontSize: 10
+                    fontSize: Theme.fontSizeXs
                     elideRight: true
                 }
             }
@@ -117,9 +117,9 @@ MModal {
     // 2. Eagle 索引导入
     MText {
         text: "导入 Eagle 素材库（索引模式，不复制原文件）"
-        color: Theme.textMuted
+        color: Theme.textEmphasis
         fontSize: Theme.fontSizeXs
-        fontWeight: Theme.weightLabel
+        fontWeight: Theme.weightEmphasis
     }
 
     RowLayout {
@@ -141,11 +141,12 @@ MModal {
                 anchors.rightMargin: 8
                 verticalAlignment: TextInput.AlignVCenter
                 selectByMouse: true
-                color: Theme.textPrimary
+                color: Theme.textBody
                 selectionColor: Theme.textSelectionBg
                 selectedTextColor: Theme.textSelectionFg
                 font.family: Theme.monoFamily
                 font.pixelSize: Theme.fontSizeXs
+                font.variableAxes: Theme.fontAxesRegular
                 text: importModal.manualEaglePath
                 clip: true
                 onTextEdited: importModal.manualEaglePath = text
@@ -188,9 +189,9 @@ MModal {
 
         MText {
             text: "通用导入模式"
-            color: Theme.textMuted
+            color: Theme.textEmphasis
             fontSize: Theme.fontSizeXs
-            fontWeight: Theme.weightLabel
+            fontWeight: Theme.weightEmphasis
         }
 
         Item { Layout.fillWidth: true }
@@ -246,7 +247,7 @@ MModal {
         Layout.fillWidth: true
         text: "提示：也可以直接将图片或文件夹从资源管理器拖拽到主画廊区域松开导入。"
         color: Theme.textMuted
-        fontSize: 10
+        fontSize: Theme.fontSizeXs
         wrap: true
         maxLines: 0
     }

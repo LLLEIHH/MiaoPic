@@ -40,8 +40,8 @@ Item {
             MText {
                 text: "格式"
                 color: Theme.textMuted
-                fontSize: 11
-                fontWeight: Theme.weightLabel
+                fontSize: Theme.fontSizeXs
+                fontWeight: Theme.weightRegular
             }
 
             Repeater {
@@ -71,9 +71,9 @@ Item {
                         id: fmtLbl
                         anchors.centerIn: parent
                         text: String(fmtChip.modelData.label)
-                        color: fmtChip.active ? Theme.accentText : Theme.textSecondary
-                        fontSize: 11
-                        fontWeight: Theme.weightLabel
+                        color: fmtChip.active ? Theme.accentText : Theme.textBody
+                        fontSize: Theme.fontSizeXs
+                        fontWeight: fmtChip.active ? Theme.weightEmphasis : Theme.weightRegular
                     }
 
                     MouseArea {
@@ -92,8 +92,8 @@ Item {
             MText {
                 text: "画幅"
                 color: Theme.textMuted
-                fontSize: 11
-                fontWeight: Theme.weightLabel
+                fontSize: Theme.fontSizeXs
+                fontWeight: Theme.weightRegular
             }
 
             Repeater {
@@ -121,9 +121,9 @@ Item {
                         id: shapeLbl
                         anchors.centerIn: parent
                         text: String(shapeChip.modelData.label)
-                        color: shapeChip.active ? Theme.accentText : Theme.textSecondary
+                        color: shapeChip.active ? Theme.accentText : Theme.textBody
                         fontSize: Theme.fontSizeXs
-                        fontWeight: Theme.weightLabel
+                        fontWeight: shapeChip.active ? Theme.weightEmphasis : Theme.weightRegular
                     }
 
                     MouseArea {
@@ -142,8 +142,8 @@ Item {
             MText {
                 text: "分辨率"
                 color: Theme.textMuted
-                fontSize: 11
-                fontWeight: Theme.weightLabel
+                fontSize: Theme.fontSizeXs
+                fontWeight: Theme.weightRegular
             }
 
             Repeater {
@@ -169,9 +169,9 @@ Item {
                         id: resLbl
                         anchors.centerIn: parent
                         text: String(resChip.modelData.label)
-                        color: resChip.active ? Theme.accentText : Theme.textSecondary
-                        fontSize: 11
-                        fontWeight: Theme.weightLabel
+                        color: resChip.active ? Theme.accentText : Theme.textBody
+                        fontSize: Theme.fontSizeXs
+                        fontWeight: resChip.active ? Theme.weightEmphasis : Theme.weightRegular
                     }
 
                     MouseArea {
@@ -199,9 +199,9 @@ Item {
                     id: hdrOnlyLbl
                     anchors.centerIn: parent
                     text: "真 HDR"
-                    color: LibraryController.filterOnlyHdr ? Theme.accentText : Theme.textSecondary
-                    fontSize: 11
-                    fontWeight: Theme.weightLabel
+                    color: LibraryController.filterOnlyHdr ? Theme.accentText : Theme.textBody
+                    fontSize: Theme.fontSizeXs
+                    fontWeight: LibraryController.filterOnlyHdr ? Theme.weightEmphasis : Theme.weightRegular
                 }
                 MouseArea {
                     id: hdrOnlyMouse
@@ -224,9 +224,9 @@ Item {
                     id: cmykLbl
                     anchors.centerIn: parent
                     text: "CMYK"
-                    color: LibraryController.filterColorMode === "CMYK" ? Theme.accentText : Theme.textSecondary
-                    fontSize: 11
-                    fontWeight: Theme.weightLabel
+                    color: LibraryController.filterColorMode === "CMYK" ? Theme.accentText : Theme.textBody
+                    fontSize: Theme.fontSizeXs
+                    fontWeight: LibraryController.filterColorMode === "CMYK" ? Theme.weightEmphasis : Theme.weightRegular
                 }
                 MouseArea {
                     id: cmykMouse
@@ -258,9 +258,9 @@ Item {
                         id: rateLbl
                         anchors.centerIn: parent
                         text: "≥" + rateChip.modelData + "★"
-                        color: rateChip.active ? Theme.accentText : Theme.textSecondary
-                        fontSize: 10
-                        fontWeight: Theme.weightLabel
+                        color: rateChip.active ? Theme.accentText : Theme.textBody
+                        fontSize: Theme.fontSizeXs
+                        fontWeight: rateChip.active ? Theme.weightEmphasis : Theme.weightRegular
                     }
                     MouseArea {
                         id: rateMouse

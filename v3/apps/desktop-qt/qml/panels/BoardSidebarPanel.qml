@@ -41,9 +41,9 @@ ColumnLayout {
             Layout.minimumWidth: 0
             Layout.alignment: Qt.AlignVCenter
             text: "自由白板 (" + LibraryController.boards.length + ")"
-            color: Theme.textPrimary
-            fontSize: Theme.fontSizeSm
-            fontWeight: Theme.weightLabel
+            color: Theme.textEmphasis
+            fontSize: Theme.fontSizeXs
+            fontWeight: Theme.weightEmphasis
             elideRight: true
         }
 
@@ -117,9 +117,9 @@ ColumnLayout {
                     Layout.fillWidth: true
                     Layout.alignment: Qt.AlignVCenter
                     text: bRow.displayName
-                    color: bRow.active ? Theme.accentText : Theme.textSecondary
-                    fontSize: Theme.fontSizeSm
-                    fontWeight: bRow.active ? Theme.weightLabel : Theme.weightBody
+                    color: bRow.active ? Theme.accentText : Theme.textBody
+                    fontSize: Theme.fontSizeMd
+                    fontWeight: bRow.active ? Theme.weightEmphasis : Theme.weightRegular
                     elideRight: true
                 }
 
@@ -142,11 +142,12 @@ ColumnLayout {
                         anchors.rightMargin: 6
                         verticalAlignment: TextInput.AlignVCenter
                         selectByMouse: true
-                        color: Theme.textPrimary
+                        color: Theme.textBody
                         selectionColor: Theme.textSelectionBg
                         selectedTextColor: Theme.textSelectionFg
                         font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontSizeSm
+                        font.pixelSize: Theme.fontSizeMd
+                        font.variableAxes: Theme.fontAxesRegular
                         clip: true
 
                         property bool done: false
@@ -236,8 +237,8 @@ ColumnLayout {
                     Layout.alignment: Qt.AlignVCenter
                     text: String(bRow.ncount)
                     color: Theme.textMuted
-                    fontSize: 11
-                    fontWeight: Theme.weightBody
+                    fontSize: Theme.fontSizeXs
+                    fontWeight: Theme.weightRegular
                 }
             }
         }
@@ -248,8 +249,8 @@ ColumnLayout {
         Layout.leftMargin: 32
         text: "暂无白板（点 + 新建）"
         color: Theme.textMuted
-        fontSize: 11
-        fontWeight: Theme.weightBody
+        fontSize: Theme.fontSizeXs
+        fontWeight: Theme.weightRegular
         elideRight: true
         Layout.fillWidth: true
     }

@@ -144,15 +144,15 @@ Item {
                     anchors.horizontalCenter: parent.horizontalCenter
                     text: "离线卷"
                     color: Theme.statusBusy
-                    fontSize: Theme.fontSizeSm
-                    fontWeight: Theme.weightLabel
+                    fontSize: Theme.fontSizeMd
+                    fontWeight: Theme.weightEmphasis
                 }
 
                 MText {
                     anchors.horizontalCenter: parent.horizontalCenter
                     text: "原文件暂不可达"
                     color: Theme.textMuted
-                    fontSize: 10
+                    fontSize: Theme.fontSizeXs
                 }
             }
 
@@ -162,8 +162,8 @@ Item {
                 visible: !card.cardOffline && card.cardImageUrl.length === 0
                 text: "#" + card.cardIndex
                 color: Theme.textMuted
-                fontSize: 12
-                fontWeight: Theme.weightBody
+                fontSize: Theme.fontSizeXs
+                fontWeight: Theme.weightRegular
             }
 
             // 左上角 22×22 磨砂多选勾选框（悬停或选中显现，点击切换多选状态）
@@ -212,8 +212,8 @@ Item {
                         anchors.centerIn: parent
                         text: "★ " + card.cardRating
                         color: Theme.starActive
-                        fontSize: 11
-                        fontWeight: Theme.weightLabel
+                        fontSize: Theme.fontSizeXs
+                        fontWeight: Theme.weightEmphasis
                     }
                 }
 
@@ -231,8 +231,8 @@ Item {
                         anchors.centerIn: parent
                         text: "HDR"
                         color: Theme.accentText
-                        fontSize: 10
-                        fontWeight: Theme.weightLabel
+                        fontSize: Theme.fontSizeXs
+                        fontWeight: Theme.weightEmphasis
                     }
                 }
             }
@@ -257,9 +257,9 @@ Item {
                     width: parent.width - 10
                     horizontalAlignment: Qt.AlignHCenter
                     text: card.cardSubtitle
-                    color: Theme.textPrimary
-                    fontSize: 10
-                    fontWeight: Theme.weightBody
+                    color: Theme.textBody
+                    fontSize: Theme.fontSizeXs
+                    fontWeight: Theme.weightRegular
                     elideRight: true
                 }
             }
@@ -293,9 +293,9 @@ Item {
                 MText {
                     width: parent.width
                     text: card.cardTitle.length > 0 ? card.cardTitle : ("素材 #" + card.cardIndex)
-                    color: Theme.textPrimary
-                    fontSize: Theme.fontSizeSm
-                    fontWeight: card.isSelected ? Theme.weightLabel : Theme.weightBody
+                    color: card.isSelected ? Theme.textPrimary : Theme.textBody
+                    fontSize: Theme.fontSizeMd
+                    fontWeight: card.isSelected ? Theme.weightEmphasis : Theme.weightRegular
                     elideRight: true
                 }
 
@@ -310,8 +310,8 @@ Item {
                             ? card.cardSubtitle
                             : (Math.round(card.width) + "×" + Math.round(card.height))
                         color: card.cardOffline ? Theme.statusBusy : Theme.textSecondary
-                        fontSize: 11
-                        fontWeight: Theme.weightBody
+                        fontSize: Theme.fontSizeXs
+                        fontWeight: Theme.weightRegular
                         elideRight: true
                     }
 

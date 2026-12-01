@@ -166,8 +166,8 @@ Item {
                     anchors.centerIn: parent
                     text: String(pinItem.index + 1)
                     color: "#FFFFFF"
-                    fontSize: 10
-                    fontWeight: Theme.weightLabel
+                    fontSize: Theme.fontSizeXs
+                    fontWeight: Theme.weightEmphasis
                 }
 
                 MouseArea {
@@ -206,9 +206,9 @@ Item {
                         MText {
                             Layout.fillWidth: true
                             text: "批注 #" + (pinItem.index + 1)
-                            color: Theme.textMuted
-                            fontSize: 10
-                            fontWeight: Theme.weightLabel
+                            color: Theme.textEmphasis
+                            fontSize: Theme.fontSizeXs
+                            fontWeight: Theme.weightEmphasis
                         }
                         MButton {
                             visible: !creativeRoot.readOnly
@@ -225,9 +225,9 @@ Item {
                     MText {
                         Layout.fillWidth: true
                         text: String(pinItem.modelData.content || "")
-                        color: Theme.textPrimary
+                        color: Theme.textBody
                         fontSize: Theme.fontSizeXs
-                        fontWeight: Theme.weightBody
+                        fontWeight: Theme.weightRegular
                         wrap: true
                     }
                 }
@@ -262,9 +262,9 @@ Item {
                 MText {
                     Layout.fillWidth: true
                     text: "添加空间图钉批注"
-                    color: Theme.textPrimary
+                    color: Theme.textEmphasis
                     fontSize: Theme.fontSizeXs
-                    fontWeight: Theme.weightLabel
+                    fontWeight: Theme.weightEmphasis
                 }
                 Repeater {
                     model: ["#FF5A1F", "#38BDF8", "#10B981", "#F59E0B", "#A855F7"]
@@ -300,12 +300,12 @@ Item {
                     anchors.rightMargin: 7
                     verticalAlignment: TextInput.AlignVCenter
                     selectByMouse: true
-                    color: Theme.textPrimary
+                    color: Theme.textBody
                     selectionColor: Theme.textSelectionBg
                     selectedTextColor: Theme.textSelectionFg
                     font.family: Theme.fontSans
                     font.pixelSize: Theme.fontSizeXs
-                    font.variableAxes: Theme.fontAxesBody
+                    font.variableAxes: Theme.fontAxesRegular
                     clip: true
                     onAccepted: {
                         if (text.trim().length > 0) {
@@ -387,15 +387,15 @@ Item {
                     text: (creativeRoot.sampledColor.hex ? String(creativeRoot.sampledColor.hex) : "")
                         + " · (" + (creativeRoot.sampledColor.px || 0) + "," + (creativeRoot.sampledColor.py || 0) + ")"
                     color: Theme.textPrimary
-                    fontSize: 11
-                    fontWeight: Theme.weightTitle
+                    fontSize: Theme.fontSizeXs
+                    fontWeight: Theme.weightEmphasis
                 }
                 MText {
                     text: "RGB(" + (creativeRoot.sampledColor.r || 0) + "," + (creativeRoot.sampledColor.g || 0) + "," + (creativeRoot.sampledColor.b || 0) + ")"
                         + " · HSL(" + (creativeRoot.sampledColor.h || 0) + "°," + (creativeRoot.sampledColor.s || 0) + "%," + (creativeRoot.sampledColor.l || 0) + "%)"
                     color: Theme.textMuted
-                    fontSize: 9
-                    fontWeight: Theme.weightBody
+                    fontSize: Theme.fontSizeXs
+                    fontWeight: Theme.weightRegular
                 }
             }
         }

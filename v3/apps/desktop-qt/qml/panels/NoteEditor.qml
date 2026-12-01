@@ -46,16 +46,16 @@ ColumnLayout {
         MText {
             Layout.fillWidth: true
             text: "备注（自动同步 FTS5）"
-            color: Theme.textSecondary
+            color: Theme.textEmphasis
             fontSize: Theme.fontSizeXs
-            fontWeight: Theme.weightLabel
+            fontWeight: Theme.weightEmphasis
         }
 
         MText {
             visible: OrganizeController.noteSaveState.length > 0
             text: OrganizeController.noteSaveState
             color: OrganizeController.noteSaving ? Theme.statusBusy : Theme.statusOk
-            fontSize: 10
+            fontSize: Theme.fontSizeXs
         }
     }
 
@@ -83,11 +83,12 @@ ColumnLayout {
             readOnly: noteRoot.readOnly || noteRoot.assetId.length === 0
             selectByMouse: true
             wrapMode: TextEdit.Wrap
-            color: Theme.textPrimary
+            color: Theme.textBody
             selectionColor: Theme.textSelectionBg
             selectedTextColor: Theme.textSelectionFg
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontSizeXs
+            font.variableAxes: Theme.fontAxesRegular
 
             onTextChanged: {
                 if (noteEdit.activeFocus && noteRoot.loadedAssetId.length > 0 && !noteRoot.readOnly) {
@@ -109,7 +110,7 @@ ColumnLayout {
                 text: noteRoot.readOnly ? "只读模式不可编辑备注" : "输入备注，300ms 后自动保存并建索引..."
                 color: Theme.textMuted
                 fontSize: Theme.fontSizeXs
-                fontWeight: Theme.weightBody
+                fontWeight: Theme.weightRegular
             }
         }
     }

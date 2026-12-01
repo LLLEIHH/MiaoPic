@@ -131,8 +131,8 @@ MModal {
             Layout.fillWidth: true
             text: AppShellController.textEngineSummary + " · FFI v" + EngineController.ffiVersion
             color: Theme.textMuted
-            fontSize: 10
-            fontWeight: Theme.weightBody
+            fontSize: Theme.fontSizeXs
+            fontWeight: Theme.weightRegular
             elideRight: true
         }
 

@@ -106,7 +106,7 @@ Item {
                             text: pingButton.text
                             color: Theme.textOnAccent
                             font.pixelSize: Theme.fontSizeMd
-                            font.variableAxes: Theme.fontAxesLabel
+                            font.variableAxes: Theme.fontAxesEmphasis
                             horizontalAlignment: Text.AlignHCenter
                             verticalAlignment: Text.AlignVCenter
                         }
@@ -130,8 +130,8 @@ Item {
 
                         contentItem: Text {
                             text: errButton.text
-                            color: Theme.textPrimary
-                            font.pixelSize: Theme.fontSizeSm
+                            color: Theme.textBody
+                            font.pixelSize: Theme.fontSizeXs
                             horizontalAlignment: Text.AlignHCenter
                             verticalAlignment: Text.AlignVCenter
                         }
@@ -169,7 +169,7 @@ Item {
                     Text {
                         text: "GUI 活跃指示"
                         color: Theme.textMuted
-                        font.pixelSize: Theme.fontSizeSm
+                        font.pixelSize: Theme.fontSizeXs
                     }
                 }
             }
@@ -194,9 +194,9 @@ Item {
 
                     Text {
                         text: "Rust 异步响应"
-                        color: Theme.textPrimary
+                        color: Theme.textEmphasis
                         font.pixelSize: Theme.fontSizeMd
-                        font.variableAxes: Theme.fontAxesLabel
+                        font.variableAxes: Theme.fontAxesEmphasis
                     }
 
                     Item { Layout.fillWidth: true }
@@ -204,7 +204,7 @@ Item {
                     Text {
                         text: "累计成功次数：" + EngineController.pingCount
                         color: Theme.textSecondary
-                        font.pixelSize: Theme.fontSizeSm
+                        font.pixelSize: Theme.fontSizeXs
                     }
                 }
 
@@ -220,14 +220,14 @@ Item {
                     columnSpacing: Theme.spacingLg
                     rowSpacing: Theme.spacingSm
 
-                    Text { text: "状态"; color: Theme.textSecondary; font.pixelSize: Theme.fontSizeSm }
+                    Text { text: "状态"; color: Theme.textSecondary; font.pixelSize: Theme.fontSizeXs }
                     Text {
                         text: EngineController.lastStatus
                         color: EngineController.lastErrorCode.length > 0
                                ? Theme.statusError
-                               : Theme.textPrimary
-                        font.pixelSize: Theme.fontSizeSm
-                        font.variableAxes: Theme.fontAxesBody
+                               : Theme.textBody
+                        font.pixelSize: Theme.fontSizeXs
+                        font.variableAxes: Theme.fontAxesRegular
                     }
 
                     Text { text: "引擎 / 版本"; color: Theme.textSecondary; font.pixelSize: Theme.fontSizeSm }
