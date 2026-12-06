@@ -1,0 +1,84 @@
+pragma ComponentBehavior: Bound
+
+import QtQuick
+import QtQuick.Layouts
+import MiaoPic
+
+Rectangle {
+    id: pill
+
+    property string label: ""
+    property string prefix: ""
+    property bool removable: false
+    property bool active: false
+    property color dotColor: "transparent"
+
+    signal clicked()
+    signal removed()
+
+    implicitWidth: pillRow.implicitWidth + 14
+    implicitHeight: 22
+    radius: Theme.radiusXs
+    color: pill.active ? Theme.accentSoft : (pillMouse.containsMouse ? Theme.bgHover : Theme.bgChip)
+    border.width: 1
+    border.color: pill.active ? Theme.accentRing : Theme.borderSubtle
+
+    MouseArea {
+        id: pillMouse
+        anchors.fill: parent
+        hoverEnabled: true
+        cursorShape: Qt.PointingHandCursor
+        onClicked: pill.clicked()
+    }
+
+    RowLayout {
+        id: pillRow
+        anchors.centerIn: parent
+        spacing: 5
+
+        Rectangle {
+            visible: pill.dotColor.a > 0
+            implicitWidth: 7
+            implicitHeight: 7
+            radius: 4
+            color: pill.dotColor
+        }
+
+        MText {
+            visible: pill.prefix.length > 0
+            text: pill.prefix
+            color: Theme.textMuted
+            fontSize: Theme.fontSizeXs
+        }
+
+        MText {
+            text: pill.label
+            color: pill.active ? Theme.accentText : Theme.textBody
+            fontSize: Theme.fontSizeXs
+            fontWeight: pill.active ? Theme.weightEmphasis : Theme.weightRegular
+        }
+
+        Text {
+            visible: pill.removable
+            text: "×"
+            color: removeMouse.containsMouse ? Theme.textPrimary : Theme.textMuted
+            renderType: Text.NativeRendering
+            font.family: Theme.fontFamilyUI
+            font.pixelSize: Theme.fontSizeXs
+            font.hintingPreference: Font.PreferVerticalHinting
+            font.variableAxes: Theme.fontAxesRegular
+
+            MouseArea {
+                id: removeMouse
+                anchors.fill: parent
+                anchors.margins: -3
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: (mouse) => {
+                    mouse.accepted = true
+                    pill.removed()
+                }
+            }
+        }
+    }
+}

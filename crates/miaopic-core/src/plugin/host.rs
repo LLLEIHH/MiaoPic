@@ -1,0 +1,460 @@
+//! Sidecar 进程隔离插件宿主（stdio NDJSON JSON-RPC 2.0 + 多运行时 + 取消/超时熔断 + Job Object 隔离）。
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+use serde_json::Value;
+
+use crate::db::conn::{Db, OpenMode};
+use crate::db::plugin_store;
+use crate::error::{MiaoError, MiaoResult};
+
+use super::job_object::ProcessIsolationGuard;
+use super::manifest::DiscoveredPlugin;
+use super::protocol::{
+    parse_inbound_message, ActionRunParams, ActionRunResult, InboundRpcMessage, RpcRequest,
+};
+use super::rpc_dispatch::{dispatch_host_rpc, HostRpcContext, HOST_APP_VERSION};
+use super::runtime::PluginRuntime;
+
+/// 默认单次插件动作超时上限（秒）。
+pub const DEFAULT_ACTION_TIMEOUT_SECS: u64 = 15;
+/// 允许配置的最大超时上限（秒）。
+pub const MAX_ACTION_TIMEOUT_SECS: u64 = 120;
+/// 单行 JSON-RPC 帧上限（8 MB），防止畸形插件耗尽宿主内存。
+const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+/// 取消轮询间隔（毫秒）。
+const CANCEL_POLL_MS: u64 = 100;
+
+/// 插件进度回调类型：`(percent: Option<f64>, message: String)`。
+pub type ProgressCallback = Arc<dyn Fn(Option<f64>, String) + Send + Sync>;
+
+/// 插件动作调用配置。
+#[derive(Clone)]
+pub struct PluginRunOptions {
+    pub timeout: Duration,
+    pub read_only: bool,
+    pub placement: Option<String>,
+    pub current_folder_id: Option<String>,
+    pub data_dir: Option<PathBuf>,
+    pub settings: Value,
+    pub extra_options: Value,
+    pub cancel_token: Option<Arc<AtomicBool>>,
+    pub progress_cb: Option<ProgressCallback>,
+}
+
+impl std::fmt::Debug for PluginRunOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginRunOptions")
+            .field("timeout", &self.timeout)
+            .field("read_only", &self.read_only)
+            .field("placement", &self.placement)
+            .field("current_folder_id", &self.current_folder_id)
+            .field("data_dir", &self.data_dir)
+            .finish()
+    }
+}
+
+impl Default for PluginRunOptions {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(DEFAULT_ACTION_TIMEOUT_SECS),
+            read_only: false,
+            placement: None,
+            current_folder_id: None,
+            data_dir: None,
+            settings: Value::Null,
+            extra_options: Value::Null,
+            cancel_token: None,
+            progress_cb: None,
+        }
+    }
+}
+
+enum PipeEvent {
+    Line(String),
+    Eof,
+    IoErr(String),
+}
+
+/// 合并清单默认值与 `plugin_kv["settings"]` 中的已保存设置。
+pub fn load_merged_plugin_settings(plugin: &DiscoveredPlugin, db_path: Option<&Path>) -> Value {
+    let mut merged = plugin.manifest.default_settings_map();
+    if let Some(dbp) = db_path {
+        if let Ok(db) = Db::open(dbp, OpenMode::ReadOnly) {
+            if let Ok(Some(raw)) = plugin_store::kv_get(db.conn(), &plugin.manifest.id, "settings") {
+                if let Ok(Value::Object(saved)) = serde_json::from_str::<Value>(&raw) {
+                    for (k, v) in saved {
+                        merged.insert(k, v);
+                    }
+                }
+            }
+            let _ = db.close();
+        }
+    }
+    Value::Object(merged)
+}
+
+/// 在独立隔离 Sidecar 子进程中执行一次插件动作（同步阻塞，须在后台线程或 Tokio blocking 池调用）。
+pub fn run_plugin_action(
+    plugin: &DiscoveredPlugin,
+    action_id: &str,
+    asset_ids: &[String],
+    db_path: Option<&Path>,
+    opts: &PluginRunOptions,
+) -> MiaoResult<ActionRunResult> {
+    let exe_path = plugin.entry_exe.as_ref().ok_or_else(|| {
+        let reason = plugin
+            .entry_error
+            .as_deref()
+            .unwrap_or("未找到可执行入口或运行时解释器");
+        MiaoError::InvalidArgs(format!(
+            "插件 {} 无法启动（{}，manifest.main = {:?}）",
+            plugin.manifest.id, reason, plugin.manifest.main
+        ))
+    })?;
+
+    if let Some(dir) = opts.data_dir.as_deref() {
+        let _ = fs::create_dir_all(dir);
+    }
+
+    let mut cmd = build_sidecar_command(plugin, exe_path, opts);
+    let mut child = cmd.spawn().map_err(|e| {
+        MiaoError::Unknown(format!(
+            "启动插件 {} Sidecar 进程失败 ({}): {e}",
+            plugin.manifest.id,
+            exe_path.display()
+        ))
+    })?;
+
+    let mut child_stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| MiaoError::Unknown("无法打开 Sidecar stdin 管道".into()))?;
+    let child_stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| MiaoError::Unknown("无法打开 Sidecar stdout 管道".into()))?;
+    let child_stderr = child.stderr.take();
+
+    let (guard, shared_child) = ProcessIsolationGuard::new(child);
+
+    // 并发排空 stderr，避免子进程日志写满管道引发死锁
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut err_pipe) = child_stderr {
+            let mut limited = err_pipe.by_ref().take(64 * 1024);
+            let _ = limited.read_to_string(&mut buf);
+        }
+        buf
+    });
+
+    let (tx, rx) = mpsc::channel::<PipeEvent>();
+    let _stdout_handle = std::thread::spawn(move || {
+        let mut reader = BufReader::new(child_stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let mut limited = reader.by_ref().take((MAX_LINE_BYTES + 1) as u64);
+            match limited.read_line(&mut line) {
+                Ok(0) => {
+                    let _ = tx.send(PipeEvent::Eof);
+                    break;
+                }
+                Ok(n) if n > MAX_LINE_BYTES => {
+                    let _ = tx.send(PipeEvent::IoErr(format!(
+                        "插件输出单行超过上限 ({MAX_LINE_BYTES} 字节)"
+                    )));
+                    break;
+                }
+                Ok(_) => {
+                    let trimmed = line.trim().to_string();
+                    if !trimmed.is_empty() && tx.send(PipeEvent::Line(trimmed)).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(PipeEvent::IoErr(e.to_string()));
+                    break;
+                }
+            }
+        }
+    });
+
+    let resolved_settings = if opts.settings.is_null() {
+        load_merged_plugin_settings(plugin, db_path)
+    } else {
+        opts.settings.clone()
+    };
+
+    // 1. 发送初始动作调用请求（id = 1）
+    const ROOT_REQ_ID: u64 = 1;
+    let params = ActionRunParams {
+        plugin_id: plugin.manifest.id.clone(),
+        action_id: action_id.to_string(),
+        asset_ids: asset_ids.to_vec(),
+        placement: opts.placement.clone(),
+        current_folder_id: opts.current_folder_id.clone(),
+        settings: resolved_settings,
+        options: opts.extra_options.clone(),
+    };
+    let req = RpcRequest::new(
+        ROOT_REQ_ID,
+        "action.run",
+        serde_json::to_value(params).map_err(|e| MiaoError::Unknown(e.to_string()))?,
+    );
+    write_ndjson_line(&mut child_stdin, &req)?;
+
+    let rpc_ctx = HostRpcContext::new(
+        &plugin.manifest,
+        &plugin.plugin_dir,
+        opts.data_dir.as_deref(),
+        db_path,
+        opts.read_only,
+    );
+
+    let effective_timeout = resolve_effective_timeout(plugin, action_id, opts.timeout);
+    let deadline = Instant::now() + effective_timeout;
+    let mut final_result: Option<ActionRunResult> = None;
+
+    // 2. 双向 JSON-RPC 消息泵
+    loop {
+        if opts
+            .cancel_token
+            .as_ref()
+            .is_some_and(|t| t.load(Ordering::Relaxed))
+        {
+            guard.terminate_now();
+            return Err(MiaoError::Unknown(format!(
+                "已中止插件 {} 的动作 {}",
+                plugin.manifest.id, action_id
+            )));
+        }
+
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            guard.terminate_now();
+            return Err(MiaoError::Unknown(format!(
+                "插件 {} 执行动作 {} 超时熔断（>{}ms），已强杀隔离进程树",
+                plugin.manifest.id,
+                action_id,
+                effective_timeout.as_millis()
+            )));
+        };
+
+        let slice = if opts.cancel_token.is_some() {
+            remaining.min(Duration::from_millis(CANCEL_POLL_MS))
+        } else {
+            remaining
+        };
+
+        let ev = match rx.recv_timeout(slice) {
+            Ok(e) => e,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => PipeEvent::Eof,
+        };
+
+        match ev {
+            PipeEvent::Line(raw_line) => {
+                let msg = parse_inbound_message(&raw_line).map_err(|e| {
+                    guard.terminate_now();
+                    MiaoError::Unknown(format!(
+                        "插件 {} 返回非法 JSON-RPC 帧: {e}",
+                        plugin.manifest.id
+                    ))
+                })?;
+
+                match msg {
+                    InboundRpcMessage::Request(host_req) => {
+                        let resp = dispatch_host_rpc(&rpc_ctx, &host_req);
+                        write_ndjson_line(&mut child_stdin, &resp)?;
+                    }
+                    InboundRpcMessage::Notification(notif) => {
+                        if notif.method == "host.progress" {
+                            if let Some(cb) = &opts.progress_cb {
+                                let pct = notif.params.get("percent").and_then(Value::as_f64);
+                                let msg = notif
+                                    .params
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                cb(pct, msg);
+                            }
+                        }
+                    }
+                    InboundRpcMessage::Response(resp) if resp.id == ROOT_REQ_ID => {
+                        if let Some(err) = resp.error {
+                            guard.terminate_now();
+                            return Err(MiaoError::Unknown(format!(
+                                "插件 {} 返回错误 ({}): {}",
+                                plugin.manifest.id, err.code, err.message
+                            )));
+                        }
+                        let val = resp.result.unwrap_or(Value::Null);
+                        let mut parsed: ActionRunResult =
+                            serde_json::from_value(val).map_err(|e| {
+                                MiaoError::Unknown(format!(
+                                    "插件 {} 返回结果格式异常: {e}",
+                                    plugin.manifest.id
+                                ))
+                            })?;
+                        if rpc_ctx.mutated_meta.get() {
+                            parsed.refresh_inspector = true;
+                        }
+                        if rpc_ctx.mutated_library.get() {
+                            parsed.refresh_library = true;
+                        }
+                        final_result = Some(parsed);
+                        break;
+                    }
+                    InboundRpcMessage::Response(_) => {}
+                }
+            }
+            PipeEvent::IoErr(msg) => {
+                guard.terminate_now();
+                return Err(MiaoError::Unknown(format!(
+                    "插件 {} 通信管道异常: {msg}",
+                    plugin.manifest.id
+                )));
+            }
+            PipeEvent::Eof => break,
+        }
+    }
+
+    // 3. 优雅关闭 stdin，等待短暂退出，超时仍由 ProcessIsolationGuard 强杀兜底
+    drop(child_stdin);
+    let exit_status = wait_short_exit(&shared_child, Duration::from_millis(300));
+    guard.terminate_now();
+    let stderr_text = stderr_handle.join().unwrap_or_default();
+
+    if let Some(res) = final_result {
+        return Ok(res);
+    }
+
+    let detail = stderr_text.trim();
+    let code_desc = exit_status
+        .map(|s| format!("exit={s}"))
+        .unwrap_or_else(|| "异常退出".to_string());
+    if detail.is_empty() {
+        Err(MiaoError::Unknown(format!(
+            "插件 {} Sidecar 进程崩溃（{code_desc}），已由隔离沙箱安全拦截",
+            plugin.manifest.id
+        )))
+    } else {
+        Err(MiaoError::Unknown(format!(
+            "插件 {} Sidecar 进程崩溃（{code_desc}）：{detail}",
+            plugin.manifest.id
+        )))
+    }
+}
+
+fn build_sidecar_command(
+    plugin: &DiscoveredPlugin,
+    exe_path: &Path,
+    opts: &PluginRunOptions,
+) -> Command {
+    let mut cmd = Command::new(exe_path);
+    cmd.current_dir(&plugin.plugin_dir);
+
+    for pre in &plugin.launch_prefix_args {
+        cmd.arg(pre);
+    }
+    if plugin.runtime != PluginRuntime::Native {
+        if let Some(script) = &plugin.entry_file {
+            cmd.arg(script);
+        }
+    }
+    for extra in &plugin.manifest.args {
+        cmd.arg(extra);
+    }
+
+    cmd.arg("--plugin")
+        .arg(&plugin.manifest.id)
+        .env("MIAOPIC_PLUGIN_ID", &plugin.manifest.id)
+        .env("MIAOPIC_PLUGIN_DIR", &plugin.plugin_dir)
+        .env("MIAOPIC_PLUGIN_API_VERSION", &plugin.manifest.api_version)
+        .env("MIAOPIC_APP_VERSION", HOST_APP_VERSION)
+        .env("MIAOPIC_READ_ONLY", if opts.read_only { "1" } else { "0" })
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if let Some(dir) = &opts.data_dir {
+        cmd.env("MIAOPIC_PLUGIN_DATA_DIR", dir);
+    }
+    if plugin.runtime == PluginRuntime::Python {
+        cmd.env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONDONTWRITEBYTECODE", "1");
+    }
+
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+
+    cmd
+}
+
+fn resolve_effective_timeout(
+    plugin: &DiscoveredPlugin,
+    action_id: &str,
+    requested: Duration,
+) -> Duration {
+    let default_dur = Duration::from_secs(DEFAULT_ACTION_TIMEOUT_SECS);
+    if requested != default_dur {
+        return requested.clamp(
+            Duration::from_millis(50),
+            Duration::from_secs(MAX_ACTION_TIMEOUT_SECS),
+        );
+    }
+    let action_ms = plugin
+        .manifest
+        .contributes
+        .actions
+        .iter()
+        .find(|a| a.id == action_id)
+        .and_then(|a| a.timeout_ms);
+    let ms = action_ms.or(plugin.manifest.timeout_ms);
+    match ms {
+        Some(v) => Duration::from_millis(v.clamp(1_000, MAX_ACTION_TIMEOUT_SECS * 1_000)),
+        None => default_dur,
+    }
+}
+
+fn write_ndjson_line<T: serde::Serialize>(stdin: &mut impl Write, payload: &T) -> MiaoResult<()> {
+    let mut line = serde_json::to_string(payload)
+        .map_err(|e| MiaoError::Unknown(format!("序列化 JSON-RPC 帧失败: {e}")))?;
+    line.push('\n');
+    stdin
+        .write_all(line.as_bytes())
+        .and_then(|_| stdin.flush())
+        .map_err(|e| MiaoError::Unknown(format!("写入 Sidecar stdin 失败: {e}")))
+}
+
+fn wait_short_exit(
+    shared_child: &parking_lot::Mutex<Option<std::process::Child>>,
+    budget: Duration,
+) -> Option<std::process::ExitStatus> {
+    let end = Instant::now() + budget;
+    loop {
+        {
+            let mut lock = shared_child.lock();
+            let child = lock.as_mut()?;
+            if let Ok(Some(st)) = child.try_wait() {
+                let _ = lock.take();
+                return Some(st);
+            }
+        }
+        if Instant::now() >= end {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}

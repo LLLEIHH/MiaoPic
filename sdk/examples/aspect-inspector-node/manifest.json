@@ -1,0 +1,31 @@
+{
+  "$schema": "../../schema/manifest.schema.json",
+  "id": "demo.aspect-inspector-node",
+  "name": "色彩与画幅快检 (Node.js)",
+  "version": "1.0.0",
+  "description": "使用官方 Node.js SDK 读取主色调色板与文件体积，生成配色摘要并写入检查器",
+  "author": "MiaoPic SDK Examples",
+  "license": "MIT",
+  "apiVersion": "1.0",
+  "minAppVersion": ">=3.0.0",
+  "runtime": "node",
+  "main": "index.mjs",
+  "metaLabels": {
+    "palette.primary": "主色调 HEX",
+    "palette.summary": "前 3 主色占比",
+    "file.density": "单像素平均字节"
+  },
+  "permissions": ["library:read", "meta:write", "media:process", "kv:write"],
+  "activationEvents": ["onAction:inspect-palette"],
+  "contributes": {
+    "actions": [
+      {
+        "id": "inspect-palette",
+        "title": "提取主色调摘要 (Node)",
+        "icon": "palette",
+        "placements": ["inspector", "contextMenu", "commandPalette"],
+        "selection": "any"
+      }
+    ]
+  }
+}

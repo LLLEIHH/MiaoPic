@@ -1,0 +1,168 @@
+#pragma once
+
+#include <QHash>
+#include <QObject>
+#include <QQmlEngine>
+#include <QSet>
+#include <QString>
+#include <QStringList>
+#include <QUrl>
+#include <QVariantList>
+#include <QVariantMap>
+
+#include <cstdint>
+
+namespace miaopic {
+
+class AppShellController;
+class EngineController;
+class LibraryController;
+class OrganizeController;
+
+/// MiaoPic v3 Sidecar 进程隔离插件控制器（QML 单例）：
+/// 统一管理官方/第三方 Sidecar 插件发现、包/目录导入与预检、安全卸载、声明式设置、
+/// 启停状态、隔离动作执行与中止、全界面挂载点与检查器扩展元数据面板。
+class PluginController : public QObject {
+    Q_OBJECT
+    QML_ELEMENT
+    QML_SINGLETON
+
+    Q_PROPERTY(QVariantList plugins READ plugins NOTIFY pluginsChanged)
+    Q_PROPERTY(QVariantList inspectorActions READ inspectorActions NOTIFY pluginsChanged)
+    Q_PROPERTY(QVariantList multiSelectActions READ multiSelectActions NOTIFY pluginsChanged)
+    Q_PROPERTY(QVariantList commandPaletteActions READ commandPaletteActions NOTIFY pluginsChanged)
+    Q_PROPERTY(QVariantList previewBarActions READ previewBarActions NOTIFY pluginsChanged)
+    Q_PROPERTY(QVariantList searchFields READ searchFields NOTIFY pluginsChanged)
+    Q_PROPERTY(QVariantList activeAssetMeta READ activeAssetMeta NOTIFY activeAssetMetaChanged)
+    Q_PROPERTY(QVariantMap magickStatus READ magickStatus NOTIFY magickStatusChanged)
+    Q_PROPERTY(bool running READ running NOTIFY runningChanged)
+    Q_PROPERTY(QString runningPluginId READ runningPluginId NOTIFY runningChanged)
+    Q_PROPERTY(bool importing READ importing NOTIFY importingChanged)
+    Q_PROPERTY(QString lastSummary READ lastSummary NOTIFY lastSummaryChanged)
+    Q_PROPERTY(QString officialPluginsDir READ officialPluginsDir CONSTANT)
+    Q_PROPERTY(QString userPluginsDir READ userPluginsDir NOTIFY pluginsChanged)
+
+public:
+    explicit PluginController(QObject* parent);
+    ~PluginController() override = default;
+
+    static void setSingletonInstance(PluginController* instance);
+    static PluginController* create(QQmlEngine* qmlEngine, QJSEngine* jsEngine);
+
+    void initialize(EngineController* engineCtrl, LibraryController* libraryCtrl,
+                    OrganizeController* organizeCtrl, AppShellController* shellCtrl);
+
+    /// 测试或外部环境可覆写插件目录与 Sidecar 二进制搜索目录。
+    void setSearchDirs(const QStringList& officialDirs, const QStringList& userDirs,
+                       const QStringList& binDirs);
+
+    Q_INVOKABLE void refreshPlugins();
+    Q_INVOKABLE void loadAssetMeta(const QString& assetId);
+    Q_INVOKABLE void clearAssetMeta();
+    Q_INVOKABLE void runAction(const QString& pluginId, const QString& actionId,
+                               const QStringList& assetIds,
+                               const QVariantMap& options = QVariantMap(),
+                               const QString& placement = QString());
+    Q_INVOKABLE void cancelRunningAction();
+    Q_INVOKABLE void setPluginEnabled(const QString& pluginId, bool enabled);
+    Q_INVOKABLE void configureMagick(const QString& userPath, int maxConcurrency = 2);
+    Q_INVOKABLE void cleanupPluginData(const QString& pluginId);
+
+    // 导入预检 / 导入安装 / 卸载 / 声明式设置 / 目录操作
+    Q_INVOKABLE void inspectPluginSource(const QString& pathOrUrl);
+    Q_INVOKABLE void importPlugin(const QString& pathOrUrl, bool overwrite = true);
+    Q_INVOKABLE void uninstallPlugin(const QString& pluginId, bool cleanupData = true);
+    Q_INVOKABLE void savePluginSettings(const QString& pluginId, const QVariantMap& settings);
+    Q_INVOKABLE void openUserPluginsDir();
+    Q_INVOKABLE QString urlToLocalPath(const QUrl& url) const;
+
+    Q_INVOKABLE QVariantList contextMenuActionsFor(const QStringList& extensions,
+                                                   int selectionCount) const;
+    Q_INVOKABLE QVariantList inspectorActionsFor(const QString& extension) const;
+    Q_INVOKABLE QVariantList previewBarActionsFor(const QString& extension) const;
+
+    [[nodiscard]] QVariantList plugins() const { return m_plugins; }
+    [[nodiscard]] QVariantList inspectorActions() const { return m_inspectorActions; }
+    [[nodiscard]] QVariantList multiSelectActions() const { return m_multiSelectActions; }
+    [[nodiscard]] QVariantList commandPaletteActions() const { return m_commandPaletteActions; }
+    [[nodiscard]] QVariantList previewBarActions() const { return m_previewBarActions; }
+    [[nodiscard]] QVariantList searchFields() const { return m_searchFields; }
+    [[nodiscard]] QVariantList activeAssetMeta() const { return m_activeAssetMeta; }
+    [[nodiscard]] QVariantMap magickStatus() const { return m_magickStatus; }
+    [[nodiscard]] bool running() const noexcept { return m_running; }
+    [[nodiscard]] QString runningPluginId() const { return m_runningPluginId; }
+    [[nodiscard]] bool importing() const noexcept { return m_importing; }
+    [[nodiscard]] QString lastSummary() const { return m_lastSummary; }
+    [[nodiscard]] QString officialPluginsDir() const { return m_officialPluginsDir; }
+    [[nodiscard]] QString userPluginsDir() const { return m_userPluginsDir; }
+
+signals:
+    void pluginsChanged();
+    void activeAssetMetaChanged();
+    void magickStatusChanged();
+    void runningChanged();
+    void importingChanged();
+    void lastSummaryChanged();
+    void actionCompleted(const QString& pluginId, const QString& actionId, bool ok,
+                         const QString& summary);
+    void actionInputRequested(const QString& pluginId, const QString& actionId,
+                              const QVariantMap& actionMeta, const QStringList& assetIds,
+                              const QString& placement, const QVariantMap& pluginSettings);
+    void pluginInspectCompleted(bool ok, const QVariantMap& preview, const QString& error);
+    void pluginImportCompleted(bool ok, const QVariantMap& report, const QString& error);
+    void pluginUninstallCompleted(const QString& pluginId, bool ok, const QString& message);
+    void pluginSettingsSaved(const QString& pluginId, bool ok);
+
+private:
+    void resolveDefaultDirs();
+    void loadDisabledIds();
+    void saveDisabledIds() const;
+    void rebuildActionLists();
+    void setRunning(bool value, const QString& pluginId = QString());
+    void setImporting(bool value);
+    void showToast(const QString& text, const QString& tone = QStringLiteral("info"));
+    [[nodiscard]] QString currentDbPath() const;
+    [[nodiscard]] QString resolveLocalPathInput(const QString& pathOrUrl) const;
+    [[nodiscard]] QString pluginDataDirFor(const QString& pluginId) const;
+    [[nodiscard]] QString resolveMetaLabel(const QString& key) const;
+    [[nodiscard]] QJsonObject baseRootsPayload() const;
+    [[nodiscard]] QVariantList filterActionsByExt(const QVariantList& source,
+                                                  const QString& extension) const;
+    [[nodiscard]] QVariantMap findActionMeta(const QString& pluginId, const QString& actionId,
+                                             QVariantMap* outSettings) const;
+
+    static PluginController* s_instance;
+
+    EngineController* m_engine = nullptr;
+    LibraryController* m_library = nullptr;
+    OrganizeController* m_organize = nullptr;
+    AppShellController* m_shell = nullptr;
+
+    QString m_officialPluginsDir;
+    QString m_userPluginsDir;
+    QStringList m_officialDirs;
+    QStringList m_userDirs;
+    QStringList m_binDirs;
+
+    QSet<QString> m_disabledIds;
+    QHash<QString, QString> m_metaLabels;
+    QHash<QString, QString> m_pluginNames;
+    QVariantList m_plugins;
+    QVariantList m_inspectorActions;
+    QVariantList m_multiSelectActions;
+    QVariantList m_contextMenuActions;
+    QVariantList m_commandPaletteActions;
+    QVariantList m_previewBarActions;
+    QVariantList m_searchFields;
+    QVariantList m_activeAssetMeta;
+    QVariantMap m_magickStatus;
+    QString m_metaAssetId;
+    uint64_t m_metaReqSeq = 0;
+    uint64_t m_runningReqId = 0;
+    bool m_running = false;
+    QString m_runningPluginId;
+    bool m_importing = false;
+    QString m_lastSummary;
+};
+
+}  // namespace miaopic

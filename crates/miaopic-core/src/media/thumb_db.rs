@@ -1,0 +1,543 @@
+//! 本地 SSD 缩略图元数据 SQLite 索引（`thumb_cache` 表，对齐方案 §6.3）。
+//!
+//! 独立存放于 `{local_cache_root}/thumb_cache.db`，彻底隔离 NAS/只读素材库锁竞争，
+//! 并免除海量小文件的 `stat()` 系统调用，支持按 `last_accessed_at` 后台磁盘配额 LRU 淘汰。
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use parking_lot::Mutex;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+
+use crate::error::{MiaoError, MiaoResult};
+
+use super::cache::CacheStore;
+use super::thumb_policy::ThumbTier;
+
+const TOUCH_FLUSH_THRESHOLD: usize = 128;
+const EVICT_BATCH_LIMIT: i64 = 256;
+const MAX_READER_CONNS: usize = 4;
+
+/// `thumb_cache` 单条元数据记录（精确对齐方案 §6.3 字段定义）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThumbCacheRecord {
+    pub asset_id: String,
+    pub file_mtime_ns: i64,
+    pub bucket_size: u32,
+    pub tier: ThumbTier,
+    pub thumb_width: u32,
+    pub thumb_height: u32,
+    pub is_cropped: bool,
+    pub byte_size: u64,
+    pub last_accessed_at: i64,
+    /// 内容哈希（用于按 `thumbs/{bucket}/{h0..2}/{hash}.webp` 定位磁盘文件）
+    pub source_hash: String,
+}
+
+/// 磁盘缩略图缓存统计。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ThumbDiskStats {
+    pub file_count: u64,
+    pub total_bytes: u64,
+}
+
+/// 磁盘 LRU 淘汰结果。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EvictReport {
+    pub evicted_files: u64,
+    pub freed_bytes: u64,
+    pub remaining_bytes: u64,
+}
+
+/// 本地 SSD `thumb_cache.db` 线程安全句柄（WAL 并发只读池 + 单写连接，零增加常驻内存）。
+pub struct ThumbCacheIndex {
+    db_path: PathBuf,
+    conn: Mutex<Connection>,
+    read_pool: Mutex<Vec<Connection>>,
+    pending_touches: Mutex<HashMap<String, i64>>,
+    cached_file_count: AtomicU64,
+    cached_total_bytes: AtomicU64,
+}
+
+impl std::fmt::Debug for ThumbCacheIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ThumbCacheIndex")
+            .field("db_path", &self.db_path)
+            .finish()
+    }
+}
+
+impl ThumbCacheIndex {
+    /// 打开或初始化 `{cache_root}/thumb_cache.db`。
+    pub fn open(cache_root: &Path) -> MiaoResult<Self> {
+        fs::create_dir_all(cache_root)?;
+        let db_path = cache_root.join("thumb_cache.db");
+        let conn = Connection::open(&db_path).map_err(db_err)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA cache_size = -1024;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA busy_timeout = 3000;
+             CREATE TABLE IF NOT EXISTS thumb_cache (
+                 asset_id         TEXT    PRIMARY KEY,
+                 file_mtime_ns    INTEGER NOT NULL,
+                 bucket_size      INTEGER NOT NULL,
+                 tier             INTEGER NOT NULL,
+                 thumb_width      INTEGER NOT NULL,
+                 thumb_height     INTEGER NOT NULL,
+                 is_cropped       INTEGER NOT NULL DEFAULT 0,
+                 byte_size        INTEGER NOT NULL,
+                 last_accessed_at INTEGER NOT NULL,
+                 source_hash      TEXT    NOT NULL DEFAULT ''
+             );
+             CREATE INDEX IF NOT EXISTS idx_thumb_lru ON thumb_cache(last_accessed_at);
+             CREATE INDEX IF NOT EXISTS idx_thumb_hash_bucket ON thumb_cache(bucket_size, source_hash);",
+        )
+        .map_err(db_err)?;
+
+        // 幂等补列：兼容由外部脚本预创建的无 `source_hash` 表
+        ensure_source_hash_column(&conn)?;
+
+        let (init_count, init_bytes) = query_disk_stats_locked(&conn);
+
+        Ok(Self {
+            db_path,
+            conn: Mutex::new(conn),
+            read_pool: Mutex::new(Vec::with_capacity(MAX_READER_CONNS)),
+            pending_touches: Mutex::new(HashMap::with_capacity(TOUCH_FLUSH_THRESHOLD)),
+            cached_file_count: AtomicU64::new(init_count),
+            cached_total_bytes: AtomicU64::new(init_bytes),
+        })
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    fn checkout_reader(&self) -> Option<Connection> {
+        if let Some(c) = self.read_pool.lock().pop() {
+            return Some(c);
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let c = Connection::open_with_flags(&self.db_path, flags).ok()?;
+        let _ = c.execute_batch(
+            "PRAGMA query_only = ON;
+             PRAGMA cache_size = -512;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA busy_timeout = 1000;",
+        );
+        Some(c)
+    }
+
+    fn return_reader(&self, c: Connection) {
+        let mut pool = self.read_pool.lock();
+        if pool.len() < MAX_READER_CONNS {
+            pool.push(c);
+        }
+    }
+
+    /// 按 `asset_id` 查询当前已落盘缩略图规格（WAL 并发只读连接 + `prepare_cached`，不阻塞写入也不与其他工作线程互斥）。
+    pub fn get(&self, asset_id: &str) -> Option<ThumbCacheRecord> {
+        const SQL: &str = "SELECT asset_id, file_mtime_ns, bucket_size, tier, thumb_width, thumb_height,
+                                  is_cropped, byte_size, last_accessed_at, source_hash
+                           FROM thumb_cache WHERE asset_id = ?1";
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ThumbCacheRecord> {
+            Ok(ThumbCacheRecord {
+                asset_id: r.get(0)?,
+                file_mtime_ns: r.get(1)?,
+                bucket_size: r.get::<_, i64>(2)?.max(0) as u32,
+                tier: ThumbTier::from_u8(r.get::<_, i64>(3)?.clamp(0, 1) as u8),
+                thumb_width: r.get::<_, i64>(4)?.max(0) as u32,
+                thumb_height: r.get::<_, i64>(5)?.max(0) as u32,
+                is_cropped: r.get::<_, i64>(6)? != 0,
+                byte_size: r.get::<_, i64>(7)?.max(0) as u64,
+                last_accessed_at: r.get(8)?,
+                source_hash: r.get(9)?,
+            })
+        };
+
+        if let Some(reader) = self.checkout_reader() {
+            let res = reader
+                .prepare_cached(SQL)
+                .ok()
+                .and_then(|mut stmt| stmt.query_row(params![asset_id], map_row).optional().ok())
+                .flatten();
+            self.return_reader(reader);
+            return res;
+        }
+
+        let conn = self.conn.lock();
+        conn.prepare_cached(SQL)
+            .ok()
+            .and_then(|mut stmt| stmt.query_row(params![asset_id], map_row).optional().ok())
+            .flatten()
+    }
+
+    /// 写入或更新一条缩略图元数据记录，并维护 O(1) 原子统计。
+    pub fn upsert(&self, rec: &ThumbCacheRecord) -> MiaoResult<()> {
+        let _ = self.upsert_inner(rec, None)?;
+        Ok(())
+    }
+
+    /// 写入或更新一条记录，并在升桶/换哈希后自动清理不再被任何资产引用的旧磁盘文件（防孤儿文件累积）。
+    pub fn upsert_with_gc(&self, cache: &CacheStore, rec: &ThumbCacheRecord) -> MiaoResult<()> {
+        if let Some((old_bucket, old_hash)) = self.upsert_inner(rec, Some(cache))? {
+            let _ = cache.remove_bucket_thumb(old_bucket, &old_hash);
+        }
+        Ok(())
+    }
+
+    fn upsert_inner(
+        &self,
+        rec: &ThumbCacheRecord,
+        gc_enabled: Option<&CacheStore>,
+    ) -> MiaoResult<Option<(u32, String)>> {
+        let conn = self.conn.lock();
+        let prev: Option<(u32, String, u64)> = conn
+            .query_row(
+                "SELECT bucket_size, source_hash, byte_size FROM thumb_cache WHERE asset_id = ?1",
+                params![rec.asset_id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?.max(0) as u32,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?.max(0) as u64,
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten();
+
+        conn.execute(
+            "INSERT INTO thumb_cache (
+                 asset_id, file_mtime_ns, bucket_size, tier, thumb_width, thumb_height,
+                 is_cropped, byte_size, last_accessed_at, source_hash
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(asset_id) DO UPDATE SET
+                 file_mtime_ns    = excluded.file_mtime_ns,
+                 bucket_size      = excluded.bucket_size,
+                 tier             = excluded.tier,
+                 thumb_width      = excluded.thumb_width,
+                 thumb_height     = excluded.thumb_height,
+                 is_cropped       = excluded.is_cropped,
+                 byte_size        = excluded.byte_size,
+                 last_accessed_at = excluded.last_accessed_at,
+                 source_hash      = excluded.source_hash",
+            params![
+                rec.asset_id,
+                rec.file_mtime_ns,
+                i64::from(rec.bucket_size),
+                i64::from(rec.tier.as_u8()),
+                i64::from(rec.thumb_width),
+                i64::from(rec.thumb_height),
+                i64::from(u8::from(rec.is_cropped)),
+                rec.byte_size as i64,
+                rec.last_accessed_at,
+                rec.source_hash,
+            ],
+        )
+        .map_err(db_err)?;
+
+        let mut orphan_to_delete = None;
+        if let Some((old_bucket, old_hash, old_bytes)) = prev {
+            if rec.byte_size >= old_bytes {
+                self.cached_total_bytes
+                    .fetch_add(rec.byte_size - old_bytes, Ordering::Relaxed);
+            } else {
+                self.cached_total_bytes
+                    .fetch_sub(old_bytes - rec.byte_size, Ordering::Relaxed);
+            }
+            if gc_enabled.is_some()
+                && !old_hash.is_empty()
+                && (old_bucket != rec.bucket_size || old_hash != rec.source_hash)
+            {
+                let remaining_refs: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM thumb_cache WHERE bucket_size = ?1 AND source_hash = ?2",
+                        params![i64::from(old_bucket), old_hash],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(1);
+                if remaining_refs == 0 {
+                    orphan_to_delete = Some((old_bucket, old_hash));
+                }
+            }
+        } else {
+            self.cached_file_count.fetch_add(1, Ordering::Relaxed);
+            self.cached_total_bytes
+                .fetch_add(rec.byte_size, Ordering::Relaxed);
+        }
+
+        self.pending_touches.lock().remove(&rec.asset_id);
+        Ok(orphan_to_delete)
+    }
+
+    /// 缓冲刷新最近访问时间戳（满批统一落盘，避免每次磁盘命中写放大与 SQLite 锁竞争）。
+    pub fn touch_accessed(&self, asset_id: &str, now_ms: i64) {
+        let should_flush = {
+            let mut map = self.pending_touches.lock();
+            map.insert(asset_id.to_string(), now_ms);
+            map.len() >= TOUCH_FLUSH_THRESHOLD
+        };
+        if should_flush {
+            self.flush_touches();
+        }
+    }
+
+    /// 将内存中缓冲的 `last_accessed_at` 更新批量刷入 SQLite。
+    pub fn flush_touches(&self) {
+        let batch: HashMap<String, i64> = {
+            let mut map = self.pending_touches.lock();
+            if map.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *map)
+        };
+        let mut conn = self.conn.lock();
+        if let Ok(tx) = conn.transaction() {
+            if let Ok(mut stmt) =
+                tx.prepare("UPDATE thumb_cache SET last_accessed_at = ?1 WHERE asset_id = ?2")
+            {
+                for (id, ts) in batch {
+                    let _ = stmt.execute(params![ts, id]);
+                }
+            }
+            let _ = tx.commit();
+        };
+    }
+
+    /// 删除单条元数据记录。
+    pub fn remove(&self, asset_id: &str) {
+        self.pending_touches.lock().remove(asset_id);
+        let conn = self.conn.lock();
+        let prev_bytes: Option<u64> = conn
+            .query_row(
+                "SELECT byte_size FROM thumb_cache WHERE asset_id = ?1",
+                params![asset_id],
+                |r| Ok(r.get::<_, i64>(0)?.max(0) as u64),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let _ = conn.execute(
+            "DELETE FROM thumb_cache WHERE asset_id = ?1",
+            params![asset_id],
+        );
+        if let Some(bytes) = prev_bytes {
+            let cur_count = self.cached_file_count.load(Ordering::Relaxed);
+            self.cached_file_count
+                .store(cur_count.saturating_sub(1), Ordering::Relaxed);
+            let cur_bytes = self.cached_total_bytes.load(Ordering::Relaxed);
+            self.cached_total_bytes
+                .store(cur_bytes.saturating_sub(bytes), Ordering::Relaxed);
+        }
+    }
+
+    /// 清空全部元数据记录（用户手动清空缩略图缓存时调用）。
+    pub fn clear_all(&self) -> MiaoResult<()> {
+        self.pending_touches.lock().clear();
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM thumb_cache", []).map_err(db_err)?;
+        self.cached_file_count.store(0, Ordering::Relaxed);
+        self.cached_total_bytes.store(0, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// O(1) 无锁查询当前索引记录的缩略图数量与总字节数（零磁盘扫描、零 SQLite 全表聚合）。
+    pub fn disk_stats(&self) -> ThumbDiskStats {
+        ThumbDiskStats {
+            file_count: self.cached_file_count.load(Ordering::Relaxed),
+            total_bytes: self.cached_total_bytes.load(Ordering::Relaxed),
+        }
+    }
+
+    /// 按磁盘配额执行后台分批 LRU 淘汰（§6.3）：
+    ///
+    /// - 优先清理历史低档位或旧像素桶条目，其次按 `last_accessed_at ASC` 淘汰至配额 90%；
+    /// - 事务内复核行版本避免 TOCTOU 竞争；
+    /// - 删除磁盘文件前核对 `(bucket_size, source_hash)` 引用计数，绝不误删其他素材仍在复用的共享哈希文件。
+    pub fn evict_to_quota(
+        &self,
+        cache: &CacheStore,
+        quota_bytes: u64,
+        active_bucket: u32,
+        active_tier: ThumbTier,
+    ) -> MiaoResult<EvictReport> {
+        self.flush_touches();
+        if quota_bytes == 0 {
+            return Ok(EvictReport {
+                evicted_files: 0,
+                freed_bytes: 0,
+                remaining_bytes: self.disk_stats().total_bytes,
+            });
+        }
+
+        let target_bytes = (quota_bytes.saturating_mul(9)) / 10;
+        let mut evicted_files = 0u64;
+        let mut freed_bytes = 0u64;
+
+        loop {
+            let mut files_to_unlink: Vec<(u32, String)> = Vec::new();
+            let (remaining, batch_evicted) = {
+                let mut conn = self.conn.lock();
+                let (cur_count, cur_bytes) = query_disk_stats_locked(&conn);
+                self.cached_file_count.store(cur_count, Ordering::Relaxed);
+                self.cached_total_bytes.store(cur_bytes, Ordering::Relaxed);
+                if cur_bytes <= quota_bytes && evicted_files == 0 {
+                    return Ok(EvictReport {
+                        evicted_files: 0,
+                        freed_bytes: 0,
+                        remaining_bytes: cur_bytes,
+                    });
+                }
+                if cur_bytes <= target_bytes {
+                    return Ok(EvictReport {
+                        evicted_files,
+                        freed_bytes,
+                        remaining_bytes: cur_bytes,
+                    });
+                }
+
+                let candidates: Vec<(String, u32, String, u64, i64)> = {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT asset_id, bucket_size, source_hash, byte_size, last_accessed_at
+                             FROM thumb_cache
+                             ORDER BY
+                                 CASE WHEN tier < ?1 OR bucket_size < ?2 THEN 0 ELSE 1 END ASC,
+                                 last_accessed_at ASC
+                             LIMIT ?3",
+                        )
+                        .map_err(db_err)?;
+                    let rows = stmt
+                        .query_map(
+                            params![
+                                i64::from(active_tier.as_u8()),
+                                i64::from(active_bucket),
+                                EVICT_BATCH_LIMIT
+                            ],
+                            |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, i64>(1)?.max(0) as u32,
+                                    r.get::<_, String>(2)?,
+                                    r.get::<_, i64>(3)?.max(0) as u64,
+                                    r.get::<_, i64>(4)?,
+                                ))
+                            },
+                        )
+                        .map_err(db_err)?;
+                    rows.flatten().collect()
+                };
+
+                if candidates.is_empty() {
+                    return Ok(EvictReport {
+                        evicted_files,
+                        freed_bytes,
+                        remaining_bytes: cur_bytes,
+                    });
+                }
+
+                let mut remaining_est = cur_bytes;
+                let mut touched_hashes: HashSet<(u32, String)> = HashSet::new();
+                let mut batch_count = 0u64;
+                let tx = conn.transaction().map_err(db_err)?;
+                {
+                    let mut del = tx
+                        .prepare(
+                            "DELETE FROM thumb_cache
+                             WHERE asset_id = ?1 AND bucket_size = ?2 AND source_hash = ?3 AND last_accessed_at = ?4",
+                        )
+                        .map_err(db_err)?;
+                    for (asset_id, bucket, hash, byte_size, last_acc) in candidates {
+                        if remaining_est <= target_bytes {
+                            break;
+                        }
+                        if del
+                            .execute(params![asset_id, i64::from(bucket), &hash, last_acc])
+                            .unwrap_or(0)
+                            > 0
+                        {
+                            remaining_est = remaining_est.saturating_sub(byte_size);
+                            freed_bytes = freed_bytes.saturating_add(byte_size);
+                            evicted_files += 1;
+                            batch_count += 1;
+                            if !hash.is_empty() {
+                                touched_hashes.insert((bucket, hash));
+                            }
+                        }
+                    }
+                    let mut ref_stmt = tx
+                        .prepare(
+                            "SELECT COUNT(*) FROM thumb_cache WHERE bucket_size = ?1 AND source_hash = ?2",
+                        )
+                        .map_err(db_err)?;
+                    for (bucket, hash) in touched_hashes {
+                        let refs: i64 = ref_stmt
+                            .query_row(params![i64::from(bucket), &hash], |r| r.get(0))
+                            .unwrap_or(1);
+                        if refs == 0 {
+                            files_to_unlink.push((bucket, hash));
+                        }
+                    }
+                }
+                tx.commit().map_err(db_err)?;
+
+                let (after_count, after_bytes) = query_disk_stats_locked(&conn);
+                self.cached_file_count.store(after_count, Ordering::Relaxed);
+                self.cached_total_bytes.store(after_bytes, Ordering::Relaxed);
+                (after_bytes, batch_count)
+            };
+
+            for (bucket, hash) in files_to_unlink {
+                let _ = cache.remove_bucket_thumb(bucket, &hash);
+            }
+
+            if remaining <= target_bytes || batch_evicted == 0 {
+                return Ok(EvictReport {
+                    evicted_files,
+                    freed_bytes,
+                    remaining_bytes: remaining,
+                });
+            }
+        }
+    }
+}
+
+fn query_disk_stats_locked(conn: &Connection) -> (u64, u64) {
+    conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(byte_size), 0) FROM thumb_cache",
+        [],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?.max(0) as u64,
+                r.get::<_, i64>(1)?.max(0) as u64,
+            ))
+        },
+    )
+    .unwrap_or((0, 0))
+}
+
+fn ensure_source_hash_column(conn: &Connection) -> MiaoResult<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(thumb_cache)").map_err(db_err)?;
+    let has_col = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(db_err)?
+        .filter_map(Result::ok)
+        .any(|c| c == "source_hash");
+    if !has_col {
+        conn.execute_batch(
+            "ALTER TABLE thumb_cache ADD COLUMN source_hash TEXT NOT NULL DEFAULT '';",
+        )
+        .map_err(db_err)?;
+    }
+    Ok(())
+}
+
+fn db_err(e: rusqlite::Error) -> MiaoError {
+    MiaoError::DbMigration(format!("thumb_cache SQLite 错误: {e}"))
+}

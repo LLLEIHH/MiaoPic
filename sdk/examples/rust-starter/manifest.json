@@ -1,0 +1,30 @@
+{
+  "$schema": "../../schema/manifest.schema.json",
+  "id": "demo.rust-starter",
+  "name": "Rust 高性能插件模板",
+  "version": "1.0.0",
+  "description": "基于 miaopic-plugin-sdk 编写的原生零开销 Sidecar 插件起始模板",
+  "author": "MiaoPic SDK Examples",
+  "license": "MIT",
+  "apiVersion": "1.0",
+  "minAppVersion": ">=3.0.0",
+  "runtime": "native",
+  "main": "bin/demo-rust-starter.exe",
+  "metaLabels": {
+    "rust.fingerprint": "文件 BLAKE3 前缀",
+    "rust.megapixels": "像素规模 (MP)"
+  },
+  "permissions": ["library:read", "meta:write", "kv:write"],
+  "activationEvents": ["onAction:compute-summary"],
+  "contributes": {
+    "actions": [
+      {
+        "id": "compute-summary",
+        "title": "生成资产指纹摘要 (Rust)",
+        "icon": "sparkles",
+        "placements": ["inspector", "contextMenu", "multiSelectBar", "commandPalette"],
+        "selection": "any"
+      }
+    ]
+  }
+}

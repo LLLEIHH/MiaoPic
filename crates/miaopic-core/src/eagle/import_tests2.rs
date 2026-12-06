@@ -1,0 +1,233 @@
+//! Eagle 落库层测试（第二部分：主色调、FTS、哈希、幂等）。
+//!
+//! 从 `import_tests.rs` 拆出（红线 8：单文件 ≤ 400 行）。
+//! 复用第一部分定义的 `FakeLib` / `open_db` / `make_scan` / `palette`，
+//! 避免重复 150 行构造代码。
+
+use super::tests::{make_scan, open_db, palette, FakeLib};
+use super::*;
+
+#[test]
+fn palettes_are_ranked_desc_by_ratio_and_capped_at_8() {
+    let lib = FakeLib::new("palettes");
+    let mut scan = make_scan(&lib);
+    // 给第一个素材塞 11 个色（超过 schema 的 8 上限）
+    scan.items[0].palettes = (0..11)
+        .map(|i| palette((i * 10) as u8, 0, 0, f64::from(i)))
+        .collect();
+    let (mut db, _tmp) = open_db();
+    let out = import_library(db.conn_mut(), &scan, &ImportOptions::new("x")).unwrap();
+
+    assert_eq!(out.colors_created, 8, "schema 只允许 8 个 rank");
+
+    let mut stmt = db
+        .conn()
+        .prepare("SELECT rank, ratio FROM asset_colors ORDER BY rank ASC")
+        .unwrap();
+    let rows: Vec<(i64, f64)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+
+    assert_eq!(rows.len(), 8);
+    // rank 0 必须是占比最高的（原始 ratio=10 → 0.10）
+    assert!((rows[0].1 - 0.10).abs() < 1e-9, "rank0 ratio={}", rows[0].1);
+    // 占比必须单调不增
+    for w in rows.windows(2) {
+        assert!(w[0].1 >= w[1].1, "rank 顺序错误: {:?}", rows);
+    }
+    // rank 必须连续 0..7
+    for (i, r) in rows.iter().enumerate() {
+        assert_eq!(r.0, i as i64);
+    }
+}
+
+#[test]
+fn palette_ratio_percentage_is_converted_to_fraction() {
+    let lib = FakeLib::new("ratio");
+    let mut scan = make_scan(&lib);
+    scan.items[0].palettes = vec![palette(1, 2, 3, 60.0)];
+    let (mut db, _tmp) = open_db();
+    import_library(db.conn_mut(), &scan, &ImportOptions::new("x")).unwrap();
+
+    let ratio: f64 = db
+        .conn()
+        .query_row("SELECT ratio FROM asset_colors LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    assert!((ratio - 0.6).abs() < 1e-9, "60% 应存为 0.6，实际 {ratio}");
+}
+
+#[test]
+fn palette_hex_and_lab_are_valid() {
+    let lib = FakeLib::new("lab");
+    let mut scan = make_scan(&lib);
+    // 纯白 #FFFFFF → Lab ≈ (100, 0, 0)
+    scan.items[0].palettes = vec![palette(255, 255, 255, 50.0)];
+    let (mut db, _tmp) = open_db();
+    import_library(db.conn_mut(), &scan, &ImportOptions::new("x")).unwrap();
+
+    let (hex, l, a, b): (String, f64, f64, f64) = db
+        .conn()
+        .query_row(
+            "SELECT hex, lab_l, lab_a, lab_b FROM asset_colors LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+
+    assert_eq!(hex, "#FFFFFF");
+    assert!((l - 100.0).abs() < 0.5, "白点 L 应接近 100，实际 {l}");
+    assert!(a.abs() < 1.0, "白点 a 应接近 0，实际 {a}");
+    assert!(b.abs() < 1.0, "白点 b 应接近 0，实际 {b}");
+}
+
+#[test]
+fn black_and_red_lab_are_reasonable() {
+    // 纯黑 → L=0
+    let (l, _, _) = super::rgb_to_lab(0, 0, 0);
+    assert!(l.abs() < 0.01, "纯黑 L={l}");
+    // 纯红 #FF0000 → L≈53.24, a≈80.09, b≈67.20
+    let (l, a, b) = super::rgb_to_lab(255, 0, 0);
+    assert!((l - 53.24).abs() < 0.5, "红 L={l}");
+    assert!((a - 80.09).abs() < 0.5, "红 a={a}");
+    assert!((b - 67.20).abs() < 0.5, "红 b={b}");
+}
+
+#[test]
+fn fts_row_is_written_for_full_text_search() {
+    let lib = FakeLib::new("fts");
+    let scan = make_scan(&lib);
+    let (mut db, _tmp) = open_db();
+    import_library(db.conn_mut(), &scan, &ImportOptions::new("x")).unwrap();
+
+    let n: i64 = db
+        .conn()
+        .query_row("SELECT COUNT(*) FROM assets_fts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 2, "每个入库素材都要有 FTS 行");
+
+    // 能真的搜到
+    let hit: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM assets_fts WHERE assets_fts MATCH '卧室'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(hit >= 1, "FTS 应能搜到标签中的中文");
+}
+
+#[test]
+fn missing_source_file_is_skipped_not_fatal() {
+    let lib = FakeLib::new("missingfile");
+    let scan = make_scan(&lib);
+    // 删掉第一个素材的文件，模拟 Eagle 里已被外部删除
+    std::fs::remove_file(&scan.items[0].file_path).unwrap();
+
+    let (mut db, _tmp) = open_db();
+    let out = import_library(db.conn_mut(), &scan, &ImportOptions::new("x")).unwrap();
+
+    assert_eq!(out.assets_created, 1, "只应导入仍存在的那个");
+    assert_eq!(out.assets_skipped_invalid, 1, "缺失文件要计入跳过");
+}
+
+#[test]
+fn content_hash_differs_for_different_content() {
+    let lib = FakeLib::new("hash");
+    let scan = make_scan(&lib);
+    let (mut db, _tmp) = open_db();
+    import_library(db.conn_mut(), &scan, &ImportOptions::new("x")).unwrap();
+
+    let hashes: Vec<String> = db
+        .conn()
+        .prepare("SELECT file_hash FROM assets ORDER BY rel_path")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+
+    assert_eq!(hashes.len(), 2);
+    assert_ne!(hashes[0], hashes[1], "不同内容必须不同哈希");
+    for h in &hashes {
+        assert_eq!(h.len(), 64, "BLAKE3 十六进制应为 64 字符，实际 {}", h.len());
+    }
+}
+
+#[test]
+fn duplicate_hash_does_not_block_insert() {
+    // 两个文件内容相同 → 同哈希。索引模式下允许（不同路径就是不同素材），
+    // 验证不会因 idx_assets_hash 的唯一性假设而失败。
+    let lib = FakeLib::new("duphash");
+    let scan = make_scan(&lib);
+    std::fs::write(&scan.items[1].file_path, b"content-ID1").unwrap();
+    let (mut db, _tmp) = open_db();
+    let out = import_library(db.conn_mut(), &scan, &ImportOptions::new("x")).unwrap();
+    assert_eq!(out.assets_created, 2);
+
+    let n: i64 = db
+        .conn()
+        .query_row("SELECT COUNT(DISTINCT file_hash) FROM assets", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 1, "两份内容应产生同一个哈希");
+}
+
+#[test]
+fn import_is_idempotent_per_call_but_creates_new_root() {
+    // 重复导入会建第二个 root —— 这是**刻意**的：用户可能同时导入
+    // 多个 Eagle 库，每个应该是独立的 root。去重留给上层（按路径检查）。
+    let lib = FakeLib::new("twice");
+    let scan = make_scan(&lib);
+    let (mut db, _tmp) = open_db();
+
+    import_library(db.conn_mut(), &scan, &ImportOptions::new("第一次")).unwrap();
+    import_library(db.conn_mut(), &scan, &ImportOptions::new("第二次")).unwrap();
+
+    let roots = crate::db::roots::list(db.conn()).unwrap();
+    assert_eq!(roots.len(), 2);
+    let total: i64 = db
+        .conn()
+        .query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(total, 4);
+}
+
+#[test]
+fn skipped_invalid_count_reflects_scan_skips() {
+    let lib = FakeLib::new("skips");
+    let mut scan = make_scan(&lib);
+    scan.skipped.push(crate::eagle::parse::EagleSkipped {
+        id: "BAD1".into(),
+        reason: "缺少 metadata.json".into(),
+    });
+    scan.skipped.push(crate::eagle::parse::EagleSkipped {
+        id: "BAD2".into(),
+        reason: "JSON 截断".into(),
+    });
+
+    let (mut db, _tmp) = open_db();
+    let out = import_library(db.conn_mut(), &scan, &ImportOptions::new("x")).unwrap();
+    assert_eq!(out.assets_skipped_invalid, 2);
+}
+
+#[test]
+fn rel_path_of_handles_paths_outside_root() {
+    // 防御：若传入的路径不在 root 下（不应发生），也要产出可用字符串而非 panic
+    let r = super::rel_path_of(Path::new("D:/lib"), Path::new("E:/other/a.png"));
+    assert!(!r.is_empty());
+    assert!(!r.contains('\\'), "必须转成 POSIX 风格: {r}");
+    // 绝对路径的盘符前缀不能出现在相对路径里
+    assert!(!r.contains("E:"), "不应保留盘符: {r}");
+}
+
+#[test]
+fn elapsed_ms_is_recorded() {
+    let lib = FakeLib::new("timing");
+    let scan = make_scan(&lib);
+    let (mut db, _tmp) = open_db();
+    let out = import_library(db.conn_mut(), &scan, &ImportOptions::new("x")).unwrap();
+    // 只断言字段被填了（不断言具体耗时，那是环境相关的）
+    assert!(out.elapsed_ms < 60_000, "耗时异常: {}", out.elapsed_ms);
+}

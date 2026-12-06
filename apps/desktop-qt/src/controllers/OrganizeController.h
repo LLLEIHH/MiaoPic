@@ -1,0 +1,157 @@
+#pragma once
+
+#include <QObject>
+#include <QQmlEngine>
+#include <QString>
+#include <QStringList>
+#include <QVariantMap>
+
+#include <cstdint>
+
+namespace miaopic {
+
+class AppShellController;
+class EngineController;
+class LibraryController;
+
+/// Step 1.3 素材整理控制器（QML 单例）：
+/// 统一调度详情查询、1~5 星标、备注（300ms 防抖落盘+FTS5）、标签 CRUD、多级文件夹 CRUD、
+/// 一图多分组（含拖拽归类）及回收站（软删除 / 恢复 / 永久移除）。
+class OrganizeController : public QObject {
+    Q_OBJECT
+    QML_ELEMENT
+    QML_SINGLETON
+
+    Q_PROPERTY(QVariantMap activeDetail READ activeDetail NOTIFY detailChanged)
+    Q_PROPERTY(bool detailLoading READ detailLoading NOTIFY detailChanged)
+    Q_PROPERTY(QString activeDetailAssetId READ activeDetailAssetId NOTIFY detailChanged)
+    Q_PROPERTY(bool noteSaving READ noteSaving NOTIFY noteStateChanged)
+    Q_PROPERTY(QString noteSaveState READ noteSaveState NOTIFY noteStateChanged)
+
+    Q_PROPERTY(bool cardDragActive READ cardDragActive NOTIFY cardDragChanged)
+    Q_PROPERTY(int cardDragCount READ cardDragCount NOTIFY cardDragChanged)
+    Q_PROPERTY(double cardDragSceneX READ cardDragSceneX NOTIFY cardDragChanged)
+    Q_PROPERTY(double cardDragSceneY READ cardDragSceneY NOTIFY cardDragChanged)
+    Q_PROPERTY(QString hoveredDropFolderId READ hoveredDropFolderId NOTIFY cardDragChanged)
+
+public:
+    explicit OrganizeController(QObject* parent);
+    ~OrganizeController() override = default;
+
+    static void setSingletonInstance(OrganizeController* instance);
+    static OrganizeController* create(QQmlEngine* qmlEngine, QJSEngine* jsEngine);
+
+    void initialize(EngineController* engineCtrl, LibraryController* libraryCtrl,
+                    AppShellController* shellCtrl);
+
+    // 详情与元信息
+    Q_INVOKABLE void loadAssetDetail(const QString& assetId);
+    Q_INVOKABLE void clearAssetDetail();
+    Q_INVOKABLE void setRating(const QStringList& assetIds, int rating);
+    Q_INVOKABLE void updateNote(const QString& assetId, const QString& note);
+    Q_INVOKABLE void updateSourceUrl(const QString& assetId, const QString& sourceUrl);
+    Q_INVOKABLE void addTags(const QStringList& assetIds, const QStringList& tagNames);
+    Q_INVOKABLE void removeTags(const QStringList& assetIds, const QStringList& tagNames);
+
+    // 文件夹 CRUD 与一图多分组
+    Q_INVOKABLE void createFolder(const QString& parentId, const QString& name);
+    Q_INVOKABLE void renameFolder(const QString& folderId, const QString& newName);
+    Q_INVOKABLE void setFolderColor(const QString& folderId, const QString& color);
+    Q_INVOKABLE void moveFolder(const QString& folderId, const QString& newParentId);
+    Q_INVOKABLE void deleteFolder(const QString& folderId);
+    Q_INVOKABLE void requestDissolveFolder(const QString& folderId);
+    Q_INVOKABLE void dissolveFolder(const QString& folderId);
+    Q_INVOKABLE void exportFolder(const QString& folderId, const QString& targetDirOrUrl);
+    Q_INVOKABLE void requestDeleteFolderWithAssets(const QString& folderId);
+    Q_INVOKABLE void confirmDeleteFolderWithAssets(const QString& folderId);
+    Q_INVOKABLE void assignFolders(const QStringList& assetIds, const QStringList& folderIds,
+                                   const QString& mode = QStringLiteral("add"));
+    Q_INVOKABLE void forceAssignFolders(const QStringList& assetIds, const QStringList& folderIds,
+                                        const QString& mode = QStringLiteral("add"));
+    Q_INVOKABLE void confirmIndexedAssign(const QStringList& assetIds, const QStringList& folderIds,
+                                          const QString& strategy);
+    Q_INVOKABLE void confirmIndexedRelocateAndDetach(const QStringList& assetIds,
+                                                     const QString& targetFolderId,
+                                                     const QString& detachFolderId = QString());
+
+    // 回收站与删除
+    Q_INVOKABLE void removeAssets(const QStringList& assetIds,
+                                  const QString& mode = QStringLiteral("trash"));
+    Q_INVOKABLE void requestRemoveAssets(const QStringList& assetIds,
+                                         const QString& mode = QStringLiteral("trash"),
+                                         const QString& contextFolderId = QString());
+
+    // 标签管理与剪贴板辅助
+    Q_INVOKABLE void renameTag(const QString& tagId, const QString& newName);
+    Q_INVOKABLE void deleteTag(const QString& tagId);
+    Q_INVOKABLE void copyTextToClipboard(const QString& text,
+                                         const QString& label = QString());
+
+    // 卡片拖拽归类（拖拽至左侧文件夹实现一图多分组）
+    Q_INVOKABLE void beginCardDrag(const QStringList& assetIds, double sceneX, double sceneY);
+    Q_INVOKABLE void updateCardDrag(double sceneX, double sceneY);
+    Q_INVOKABLE void setHoveredDropFolder(const QString& folderId);
+    Q_INVOKABLE void finishCardDrag();
+    Q_INVOKABLE void cancelCardDrag();
+
+    [[nodiscard]] QVariantMap activeDetail() const { return m_activeDetail; }
+    [[nodiscard]] bool detailLoading() const noexcept { return m_detailLoading; }
+    [[nodiscard]] QString activeDetailAssetId() const { return m_activeDetailAssetId; }
+    [[nodiscard]] bool noteSaving() const noexcept { return m_noteSaving; }
+    [[nodiscard]] QString noteSaveState() const { return m_noteSaveState; }
+
+    [[nodiscard]] bool cardDragActive() const noexcept { return m_cardDragActive; }
+    [[nodiscard]] int cardDragCount() const noexcept { return static_cast<int>(m_cardDragAssetIds.size()); }
+    [[nodiscard]] double cardDragSceneX() const noexcept { return m_cardDragSceneX; }
+    [[nodiscard]] double cardDragSceneY() const noexcept { return m_cardDragSceneY; }
+    [[nodiscard]] QString hoveredDropFolderId() const { return m_hoveredDropFolderId; }
+
+signals:
+    void detailChanged();
+    void noteStateChanged();
+    void cardDragChanged();
+    void mutationCompleted(const QString& action, int affected);
+    void mutationFailed(const QString& action, const QString& code, const QString& message);
+    void folderDissolveConfirmRequested(const QVariantMap& plan);
+    void folderExportCompleted(const QString& exportRootPath, int exportedFolders,
+                               int exportedFiles);
+    void folderDeleteAssetsConfirmRequested(const QVariantMap& plan);
+    void indexedMultiFolderConfirmRequested(const QVariantMap& plan);
+    void indexedRealDeleteConfirmRequested(const QVariantMap& plan);
+    void systemTrashProceedRequested(const QStringList& assetIds);
+
+private:
+    void executeAssignFoldersDirect(const QStringList& assetIds, const QStringList& folderIds,
+                                    const QString& mode);
+    bool ensureWritable(const QString& action);
+    void refreshAfterMutation(bool reloadDetail);
+    void showToast(const QString& msg, const QString& tone = QStringLiteral("info"));
+    static QString formatFileSize(qint64 bytes);
+    static QString formatTimestamp(qint64 ms);
+
+    EngineController* m_engineCtrl = nullptr;
+    LibraryController* m_libraryCtrl = nullptr;
+    AppShellController* m_shellCtrl = nullptr;
+
+    QVariantMap m_activeDetail;
+    QString m_activeDetailAssetId;
+    bool m_detailLoading = false;
+    uint64_t m_detailSeq = 0;
+
+    bool m_noteSaving = false;
+    QString m_noteSaveState;
+    uint64_t m_noteSeq = 0;
+
+    bool m_cardDragActive = false;
+    QStringList m_cardDragAssetIds;
+    double m_cardDragSceneX = 0.0;
+    double m_cardDragSceneY = 0.0;
+    QString m_hoveredDropFolderId;
+
+    QString m_pendingDeleteFolderId;
+    QStringList m_pendingDeleteExclusivePaths;
+
+    static OrganizeController* s_instance;
+};
+
+}  // namespace miaopic

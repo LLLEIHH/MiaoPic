@@ -1,0 +1,350 @@
+#include <QDir>
+#include <QFile>
+#include <QFont>
+#include <QGuiApplication>
+#include <QImage>
+#include <QRawFont>
+#include <QSignalSpy>
+#include <QTemporaryDir>
+#include <QtTest/QtTest>
+
+#include <cmath>
+
+#include "controllers/AppShellController.h"
+#include "controllers/BoardController.h"
+#include "controllers/EngineController.h"
+#include "controllers/ImportController.h"
+#include "controllers/LibraryController.h"
+#include "controllers/OrganizeController.h"
+#include "platform/FontLoader.h"
+#include "providers/MediaRegistry.h"
+
+namespace {
+
+bool writePng(const QString& path, int w, int h, const QColor& c) {
+    QImage img(w, h, QImage::Format_RGBA8888);
+    img.fill(c);
+    return img.save(path, "PNG");
+}
+
+QVariantMap findNode(const QVariantList& nodes, const QString& id) {
+    for (const QVariant& v : nodes) {
+        const QVariantMap m = v.toMap();
+        if (m.value(QStringLiteral("id")).toString() == id) {
+            return m;
+        }
+    }
+    return {};
+}
+
+}  // namespace
+
+class BoardTest final : public QObject {
+    Q_OBJECT
+
+private slots:
+    void bundledFontWeightGlyphConsistency();
+    void boardCrudAlignNormalizeUndoExportBSearchAndReverseRefDegrade();
+};
+
+void BoardTest::bundledFontWeightGlyphConsistency() {
+    auto* guiApp = qobject_cast<QGuiApplication*>(QCoreApplication::instance());
+    QVERIFY(guiApp != nullptr);
+    const miaopic::FontLoadSummary fonts = miaopic::FontLoader::installApplicationFonts(*guiApp);
+    QVERIFY2(fonts.usingBundledPrimary, "Bundled Noto Sans SC VF must load");
+    QCOMPARE(fonts.uiFamily, QStringLiteral("MiaoPic Sans"));
+
+    const QString sample = QStringLiteral("极细纤细细体常规中等半粗粗体特粗黑体0123456789");
+    QList<quint32> baselineGids;
+    for (const int w : {100, 200, 300, 400, 450, 500, 580, 600, 610, 700, 800, 900}) {
+        QFont f;
+        f.setFamily(fonts.uiFamily);
+        f.setPixelSize(12);
+        f.setHintingPreference(QFont::PreferVerticalHinting);
+        f.setVariableAxis(QFont::Tag("wght"), static_cast<float>(w));
+        const QRawFont raw = QRawFont::fromFont(f);
+        QVERIFY(raw.isValid());
+        QCOMPARE(raw.familyName(), QStringLiteral("MiaoPic Sans"));
+        const QList<quint32> gids = raw.glyphIndexesForString(sample);
+        QCOMPARE(gids.size(), sample.size());
+        for (const quint32 gid : gids) {
+            QVERIFY(gid != 0);
+        }
+        if (baselineGids.isEmpty()) {
+            baselineGids = gids;
+        } else {
+            QCOMPARE(gids, baselineGids);
+        }
+    }
+}
+
+void BoardTest::boardCrudAlignNormalizeUndoExportBSearchAndReverseRefDegrade() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dbPath = tmp.filePath(QStringLiteral("board-lib/library.db"));
+    const QString imgDir = tmp.filePath(QStringLiteral("imgs"));
+    QDir().mkpath(imgDir);
+
+    QVERIFY(writePng(imgDir + QStringLiteral("/wide.png"), 200, 100, QColor(40, 130, 210)));
+    QVERIFY(writePng(imgDir + QStringLiteral("/tall.png"), 100, 200, QColor(210, 90, 60)));
+
+    miaopic::AppShellController shell(nullptr);
+    shell.initialize(tmp.filePath(QStringLiteral("cfg")));
+    miaopic::EngineController engine(nullptr);
+    QVERIFY(engine.initialize());
+    miaopic::MediaRegistry registry;
+    registry.setCacheRoot(tmp.filePath(QStringLiteral("cache")));
+
+    miaopic::LibraryController lib(nullptr);
+    lib.initialize(&engine, &registry, &shell, tmp.filePath(QStringLiteral("cfg")), false);
+    lib.openLibrary(dbPath, false, false);
+    QTRY_VERIFY_WITH_TIMEOUT(lib.libraryOpen(), 5000);
+
+    miaopic::ImportController imp(nullptr);
+    imp.initialize(&engine, &lib, &shell);
+    miaopic::OrganizeController org(nullptr);
+    org.initialize(&engine, &lib, &shell);
+    miaopic::BoardController board(nullptr);
+    board.initialize(&engine, &lib, &registry, &shell);
+
+    // 1) 导入 2 张素材
+    QSignalSpy impSpy(&imp, &miaopic::ImportController::importCompleted);
+    imp.importPaths({imgDir}, QStringLiteral("managed"));
+    QTRY_VERIFY_WITH_TIMEOUT(impSpy.count() == 1, 10000);
+    QTRY_COMPARE_WITH_TIMEOUT(lib.countAll(), 2, 5000);
+
+    const QString a0 = lib.cardAssetIdForIndex(0);
+    const QString a1 = lib.cardAssetIdForIndex(1);
+    QVERIFY(!a0.isEmpty() && !a1.isEmpty());
+
+    // 2) 创建并打开白板
+    QSignalSpy loadedSpy(&board, &miaopic::BoardController::boardLoaded);
+    board.createBoard(QStringLiteral("概念情绪板"), QStringLiteral("dots"), true);
+    QTRY_COMPARE_WITH_TIMEOUT(loadedSpy.count(), 1, 5000);
+    QVERIFY(board.boardOpen());
+    const QString boardId = board.boardId();
+    QTRY_COMPARE_WITH_TIMEOUT(lib.boards().size(), 1, 5000);
+
+    // 3) 添加 Frame + 2 张图 + 文字注释（同步 board_text_fts）
+    QSignalSpy patchSpy(&board, &miaopic::BoardController::patchCommitted);
+    const QString frmId = board.addFrameNode(QStringLiteral("主视觉画板"), 100.0, 60.0, 600.0, 460.0);
+    QVERIFY(!frmId.isEmpty());
+    board.addImageNodes({a0, a1}, 140.0, 120.0);
+    const QString txtId = board.addTextNode(QStringLiteral("暗黑无干扰情绪板设计"), 800.0, 200.0);
+    QVERIFY(!txtId.isEmpty());
+    QTRY_VERIFY_WITH_TIMEOUT(!board.patchBusy() && patchSpy.count() >= 1, 5000);
+    QCOMPARE(board.nodeCount(), 4);
+
+    // 找到两张图片节点 ID
+    QString img0Id;
+    QString img1Id;
+    for (const QVariant& v : board.nodes()) {
+        const QVariantMap m = v.toMap();
+        if (m.value(QStringLiteral("nodeType")).toString() == QStringLiteral("image")) {
+            if (m.value(QStringLiteral("assetId")).toString() == a0) img0Id = m.value(QStringLiteral("id")).toString();
+            if (m.value(QStringLiteral("assetId")).toString() == a1) img1Id = m.value(QStringLiteral("id")).toString();
+        }
+    }
+    QVERIFY(!img0Id.isEmpty() && !img1Id.isEmpty());
+
+    // 4) 拖入小画板（局部坐标系换算）+ 跨 Frame 对齐 + PureRef 等宽规格化 + Undo/Redo
+    board.reparentNode(img0Id, frmId);
+    const QVariantMap img0InFrame = findNode(board.nodes(), img0Id);
+    QCOMPARE(img0InFrame.value(QStringLiteral("parentId")).toString(), frmId);
+    QVERIFY(std::abs(img0InFrame.value(QStringLiteral("wx")).toDouble() - 140.0) < 1e-4);
+    QCOMPARE(img0InFrame.value(QStringLiteral("previewUrl")).toString(),
+             QStringLiteral("image://miaopic-preview/asset/") + a0);
+    QVERIFY(img0InFrame.value(QStringLiteral("naturalWidth")).toDouble() >= 100.0);
+
+    // 5) 验证 BoardNodesModel 在拖拽移动与八方向调整大小时不触发 modelReset，且文字节点可移动/调大小
+    QSignalSpy modelResetSpy(board.nodesModel(), &QAbstractItemModel::modelReset);
+    QSignalSpy dataChangedSpy(board.nodesModel(), &QAbstractItemModel::dataChanged);
+    board.beginTransform({txtId});
+    board.moveNodesInMemory({txtId}, 45.0, -30.0);
+    board.setNodeRectInMemory(txtId, 820.0, 150.0, 360.0, 180.0);
+    board.finishTransform(false);
+    QCOMPARE(modelResetSpy.count(), 0);
+    QVERIFY(dataChangedSpy.count() >= 2);
+    const QVariantMap movedTxt = findNode(board.nodes(), txtId);
+    QVERIFY(std::abs(movedTxt.value(QStringLiteral("wx")).toDouble() - 820.0) < 1e-4);
+    QVERIFY(std::abs(movedTxt.value(QStringLiteral("wy")).toDouble() - 150.0) < 1e-4);
+    QVERIFY(std::abs(movedTxt.value(QStringLiteral("width")).toDouble() - 360.0) < 1e-4);
+    QVERIFY(std::abs(movedTxt.value(QStringLiteral("height")).toDouble() - 180.0) < 1e-4);
+
+    // 5b) 小画板内部框选多张图片：不反向选中小画板自身，仅选中内部图片
+    board.reparentNode(img1Id, frmId);
+    board.selectNodesInWorldRect(130.0, 110.0, 520.0, 320.0, false, frmId);
+    QVERIFY(!board.selectedNodeIds().contains(frmId));
+    QVERIFY(board.selectedNodeIds().contains(img0Id));
+    QVERIFY(board.selectedNodeIds().contains(img1Id));
+
+    // 从外部画布大范围框选覆盖整个小画板（未传 excludeFrameId）：可正常选中小画板
+    board.selectNodesInWorldRect(50.0, 20.0, 720.0, 560.0, false);
+    QVERIFY(board.selectedNodeIds().contains(frmId));
+
+    // 5c) 验证强类型活跃文字样式属性、Dock 栏数值输入/字重预设与滑块预览、底框参数及单步 Undo/持久化
+    board.selectNode(txtId, false);
+    QVERIFY(board.hasSelectedTextNode());
+    QCOMPARE(board.selectedTextNodeIds(), QStringList{txtId});
+    QCOMPARE(board.activeTextNodeId(), txtId);
+    QCOMPARE(board.activeTextFontSize(), 14);
+    QCOMPARE(board.activeTextFontWeight(), 400);
+    QCOMPARE(board.activeTextBold(), false);
+    QCOMPARE(board.activeTextItalic(), false);
+    QCOMPARE(board.activeTextUnderline(), false);
+    QCOMPARE(board.activeTextBgOpacityPercent(), 100);
+    QCOMPARE(board.activeTextBgRadius(), 8);
+    const QRectF txtWorld = board.selectedTextWorldRect();
+    QVERIFY(std::abs(txtWorld.x() - 820.0) < 1e-4);
+    QVERIFY(std::abs(txtWorld.y() - 150.0) < 1e-4);
+    QVERIFY(std::abs(txtWorld.width() - 360.0) < 1e-4);
+    QVERIFY(std::abs(txtWorld.height() - 180.0) < 1e-4);
+
+    // 直接输入字号 + 切换 B/I/U + 选择预设字重
+    board.setSelectedTextFontSize(28);
+    QCOMPARE(board.activeTextFontSize(), 28);
+    board.toggleSelectedTextBold();
+    QCOMPARE(board.activeTextBold(), true);
+    QCOMPARE(board.activeTextFontWeight(), 700);
+    board.toggleSelectedTextBold();
+    QCOMPARE(board.activeTextBold(), false);
+    QCOMPARE(board.activeTextFontWeight(), 400);
+    board.setSelectedTextFontWeight(600, false);
+    QCOMPARE(board.activeTextFontWeight(), 600);
+    QCOMPARE(board.activeTextBold(), false);
+    board.setSelectedTextBgOpacity(0, false);
+    QCOMPARE(board.activeTextBgOpacityPercent(), 0);
+    // 透明度为 0 时选定底框色应自动恢复为可见
+    board.setSelectedTextBgColor(QStringLiteral("#2a2a32"), false);
+    QCOMPARE(board.activeTextBgColor(), QStringLiteral("#2A2A32"));
+    QCOMPARE(board.activeTextBgOpacityPercent(), 100);
+
+    // 连续滑块预览合并为单条 Undo，且不触发 modelReset
+    const int resetBeforeStyle = modelResetSpy.count();
+    board.beginSelectedTextStyleEdit();
+    board.setSelectedTextFontWeight(550, true);
+    board.setSelectedTextBgOpacity(55, true);
+    board.setSelectedTextBgRadius(18, true);
+    board.previewTextStyle({txtId}, QVariantMap{
+        {QStringLiteral("fontSize"), 32.0},
+        {QStringLiteral("bold"), true},
+        {QStringLiteral("italic"), true},
+        {QStringLiteral("underline"), true},
+        {QStringLiteral("fontWeight"), 750},
+        {QStringLiteral("textColor"), QStringLiteral("#f5a")},
+        {QStringLiteral("bgColor"), QStringLiteral("#1e3a5f")},
+        {QStringLiteral("bgOpacity"), 0.42},
+        {QStringLiteral("bgRadius"), 24.0},
+    });
+    board.commitStyleEdit();
+    QCOMPARE(modelResetSpy.count(), resetBeforeStyle);
+
+    QCOMPARE(board.activeTextFontSize(), 32);
+    QCOMPARE(board.activeTextBold(), true);
+    QCOMPARE(board.activeTextItalic(), true);
+    QCOMPARE(board.activeTextUnderline(), true);
+    QCOMPARE(board.activeTextFontWeight(), 750);
+    QCOMPARE(board.activeTextColor(), QStringLiteral("#FF55AA"));
+    QCOMPARE(board.activeTextBgColor(), QStringLiteral("#1E3A5F"));
+    QCOMPARE(board.activeTextBgOpacityPercent(), 42);
+    QCOMPARE(board.activeTextBgRadius(), 24);
+
+    // 单步 Undo 应完整回到预览前状态，Redo 应完整恢复
+    board.undo();
+    QCOMPARE(board.activeTextFontSize(), 28);
+    QCOMPARE(board.activeTextFontWeight(), 600);
+    QCOMPARE(board.activeTextBgColor(), QStringLiteral("#2A2A32"));
+    board.redo();
+    QCOMPARE(board.activeTextFontSize(), 32);
+    QCOMPARE(board.activeTextFontWeight(), 750);
+    QCOMPARE(board.activeTextBgColor(), QStringLiteral("#1E3A5F"));
+
+    // 重置样式保留文字内容，再撤销恢复自定义样式供后续重载持久化校验
+    board.resetSelectedTextStyle();
+    QCOMPARE(board.nodeById(txtId).value(QStringLiteral("text")).toString(), QStringLiteral("暗黑无干扰情绪板设计"));
+    QCOMPARE(board.activeTextFontSize(), 14);
+    QCOMPARE(board.activeTextFontWeight(), 400);
+    QCOMPARE(board.activeTextBgColor(), QString());
+    QCOMPARE(board.activeTextBgOpacityPercent(), 100);
+    QCOMPARE(board.activeTextBgRadius(), 8);
+    board.undo();
+    QCOMPARE(board.activeTextBgColor(), QStringLiteral("#1E3A5F"));
+
+    // 跨 Frame 对齐：选 img0（在 frmId 内，wx=140）与 txtId（根画布，wx=820）左对齐 → 均落到 wx=140
+    board.selectNode(img0Id, false);
+    board.selectNode(txtId, true);
+    board.alignSelected(QStringLiteral("left"));
+    QVERIFY(std::abs(findNode(board.nodes(), txtId).value(QStringLiteral("wx")).toDouble() - 140.0) < 1e-4);
+
+    // PureRef 统一宽度规格化（targetWidth = 300）
+    board.selectNode(img0Id, false);
+    board.selectNode(img1Id, true);
+    board.normalizeSelected(QStringLiteral("same_width"), 300.0);
+    QVERIFY(std::abs(findNode(board.nodes(), img0Id).value(QStringLiteral("width")).toDouble() - 300.0) < 1e-4);
+    QVERIFY(std::abs(findNode(board.nodes(), img1Id).value(QStringLiteral("width")).toDouble() - 300.0) < 1e-4);
+
+    // Undo 撤销规格化 → Redo 恢复规格化
+    QVERIFY(board.canUndo());
+    board.undo();
+    QVERIFY(std::abs(findNode(board.nodes(), img0Id).value(QStringLiteral("width")).toDouble() - 240.0) < 1e-4);
+    QVERIFY(board.canRedo());
+    board.redo();
+    QVERIFY(std::abs(findNode(board.nodes(), img0Id).value(QStringLiteral("width")).toDouble() - 300.0) < 1e-4);
+
+    // Z-Order 置顶/置底 + 视口缩放落盘
+    board.bringSelectedToFront();
+    board.setViewportInMemory(-80.0, -30.0, 1.5, false);
+    board.flushDirtyPatch();
+    QTRY_VERIFY_WITH_TIMEOUT(!board.patchBusy(), 5000);
+
+    // 5) B/ 白板作用域检索命中 board_text_fts 文字注释
+    lib.setSearchQuery(QStringLiteral("B/情绪板设计"));
+    QTRY_VERIFY_WITH_TIMEOUT(lib.searchActive() && lib.searchTotal() == 2, 5000);
+    lib.clearSearchQuery();
+
+    // 6) .mboard ZIP 导出验证
+    const QString mboardOut = tmp.filePath(QStringLiteral("export/mood.mboard"));
+    QSignalSpy expSpy(&board, &miaopic::BoardController::exportCompleted);
+    board.exportMboard(mboardOut, true);
+    QTRY_COMPARE_WITH_TIMEOUT(expSpy.count(), 1, 5000);
+    QCOMPARE(expSpy.at(0).at(0).toBool(), true);
+    QFile zf(mboardOut);
+    QVERIFY(zf.open(QIODevice::ReadOnly));
+    QCOMPARE(zf.read(4), QByteArray("PK\x03\x04", 4));
+    zf.close();
+
+    // 7) 反向引用查询 + 画廊永久删除素材后，重新打开白板验证节点保留且安全降级占位
+    QSignalSpy refSpy(&board, &miaopic::BoardController::reverseRefChanged);
+    board.checkAssetBoardReferences({a0});
+    QTRY_VERIFY_WITH_TIMEOUT(board.reverseRefBoards().size() == 1, 5000);
+    QCOMPARE(board.reverseRefBoards().first().toMap().value(QStringLiteral("id")).toString(), boardId);
+
+    org.removeAssets({a0}, QStringLiteral("trash"));
+    QTRY_COMPARE_WITH_TIMEOUT(lib.countTrashed(), 1, 5000);
+    org.removeAssets({a0}, QStringLiteral("index_only"));
+    QTRY_COMPARE_WITH_TIMEOUT(lib.countTrashed(), 0, 5000);
+
+    board.openBoard(boardId);
+    QTRY_COMPARE_WITH_TIMEOUT(loadedSpy.count(), 2, 5000);
+    const QVariantMap degraded = findNode(board.nodes(), img0Id);
+    QVERIFY(!degraded.isEmpty());
+    QCOMPARE(degraded.value(QStringLiteral("missingAsset")).toBool(), true);
+    QVERIFY(std::abs(board.viewportZoom() - 1.5) < 1e-4);
+    const QVariantMap persistedTxt = board.nodeById(txtId);
+    QVERIFY(std::abs(persistedTxt.value(QStringLiteral("fontSize")).toDouble() - 32.0) < 1e-4);
+    QCOMPARE(persistedTxt.value(QStringLiteral("bold")).toBool(), true);
+    QCOMPARE(persistedTxt.value(QStringLiteral("italic")).toBool(), true);
+    QCOMPARE(persistedTxt.value(QStringLiteral("underline")).toBool(), true);
+    QCOMPARE(persistedTxt.value(QStringLiteral("fontWeight")).toInt(), 750);
+    QCOMPARE(persistedTxt.value(QStringLiteral("textColor")).toString(), QStringLiteral("#FF55AA"));
+    QCOMPARE(persistedTxt.value(QStringLiteral("bgColor")).toString(), QStringLiteral("#1E3A5F"));
+    QVERIFY(std::abs(persistedTxt.value(QStringLiteral("bgOpacity")).toDouble() - 0.42) < 1e-4);
+    QVERIFY(std::abs(persistedTxt.value(QStringLiteral("bgRadius")).toDouble() - 24.0) < 1e-4);
+
+    board.closeBoard();
+    lib.shutdown();
+    engine.shutdown();
+}
+
+QTEST_MAIN(BoardTest)
+#include "BoardTest.moc"

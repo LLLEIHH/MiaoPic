@@ -1,0 +1,1067 @@
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use super::*;
+use crate::media::testdata;
+
+fn make_engine() -> (tempfile::TempDir, Arc<ThumbEngine>) {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let engine = ThumbEngine::new(tmp.path().join("cache"), ThumbEngineConfig::default()).unwrap();
+    (tmp, engine)
+}
+
+#[test]
+fn bucket_layout_passthrough_skip_and_premultiplied_output() {
+    let (tmp, engine) = make_engine();
+
+    // 1) 大 PNG (1600×900) -> 必生成磁盘 WebP，位于 thumbs/512/<h0..2>/<hash>.webp
+    let big_src = tmp.path().join("big.png");
+    std::fs::write(&big_src, testdata::solid_png(1600, 900, [200, 100, 50, 128])).unwrap();
+
+    let req = ThumbRequest {
+        asset_id: "asset/big1".into(),
+        source_path: big_src.clone(),
+        known_file_hash: None,
+        bucket: 512,
+        tier: ThumbTier::Speed,
+        display_tier: DisplayTier::L,
+        priority: ThumbPriority::High,
+        lod_max_edge: 0,
+        requested_edge: 0,
+        cache_only: false,
+    };
+    let cancel = AtomicBool::new(false);
+    let out = engine.resolve_blocking(&req, &cancel).unwrap();
+    assert!(!out.from_cache);
+    assert!(!out.upgrade_pending);
+    assert_eq!((out.pixels.width, out.pixels.height), (512, 288));
+    assert!(
+        out.pixels.cache_path.to_string_lossy().contains("512"),
+        "路径应落入 512 像素桶: {}",
+        out.pixels.cache_path.display()
+    );
+    // 验证预乘 Alpha：a ≈ 128 -> R ≈ 200 * 128 / 255 ≈ 100（显著低于直通 200）
+    let r0 = out.pixels.rgba_premul[0];
+    let a0 = out.pixels.rgba_premul[3];
+    assert!(a0 > 100 && a0 < 155, "alpha 异常: {a0}");
+    assert!(r0 < 130, "应为预乘 Alpha 像素，实际 R={r0} A={a0}");
+
+    // 二次走内存 LRU 0ms 零拷贝命中
+    let hit = engine.try_memory_hit(&req).expect("应命中 Rust 内存 LRU");
+    assert!(hit.from_cache);
+    assert!(Arc::ptr_eq(&hit.pixels.rgba_premul, &out.pixels.rgba_premul));
+
+    // 2) 小 PNG (120×80, <512KB) -> 命中直通跳过规则，不写磁盘缩略图
+    let small_src = tmp.path().join("icon.png");
+    std::fs::write(&small_src, testdata::solid_png(120, 80, [10, 20, 30, 255])).unwrap();
+    let before_files = engine.stats().disk.file_count;
+    let small_req = ThumbRequest {
+        asset_id: "asset/small1".into(),
+        source_path: small_src,
+        known_file_hash: None,
+        bucket: 512,
+        tier: ThumbTier::Quality,
+        display_tier: DisplayTier::L,
+        priority: ThumbPriority::High,
+        lod_max_edge: 0,
+        requested_edge: 0,
+        cache_only: false,
+    };
+    let small_out = engine.resolve_blocking(&small_req, &cancel).unwrap();
+    assert_eq!((small_out.pixels.width, small_out.pixels.height), (120, 80));
+    assert_eq!(
+        engine.stats().disk.file_count,
+        before_files,
+        "小位图应直通原图、不写磁盘 WebP 缓存"
+    );
+}
+
+#[test]
+fn lazy_upgrade_returns_old_thumb_immediately_and_notifies_when_upgraded() {
+    let (tmp, engine) = make_engine();
+    let src = tmp.path().join("poster.png");
+    std::fs::write(&src, testdata::solid_png(1600, 1200, [40, 120, 220, 255])).unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    engine.set_upgrade_listener(Some(Arc::new(move |ev| {
+        let _ = tx.send(ev);
+    })));
+
+    // 1) 先用性能档 384 落盘
+    let speed_req = ThumbRequest {
+        asset_id: "asset/lazy1".into(),
+        source_path: src.clone(),
+        known_file_hash: None,
+        bucket: 384,
+        tier: ThumbTier::Speed,
+        display_tier: DisplayTier::S,
+        priority: ThumbPriority::High,
+        lod_max_edge: 0,
+        requested_edge: 0,
+        cache_only: false,
+    };
+    let cancel = AtomicBool::new(false);
+    let r1 = engine.resolve_blocking(&speed_req, &cancel).unwrap();
+    assert_eq!(r1.pixels.width, 384);
+    assert!(!r1.upgrade_pending);
+
+    // 2) 切到质量档 768（不清空缓存！）-> 立刻返回 384 占位图 + 后台触发懒升级
+    engine.reconfigure(ThumbEngineConfig {
+        tier: ThumbTier::Quality,
+        display_tier: DisplayTier::L,
+        ..Default::default()
+    });
+    let quality_req = ThumbRequest {
+        asset_id: "asset/lazy1".into(),
+        source_path: src,
+        known_file_hash: None,
+        bucket: 768,
+        tier: ThumbTier::Quality,
+        display_tier: DisplayTier::L,
+        priority: ThumbPriority::High,
+        lod_max_edge: 0,
+        requested_edge: 0,
+        cache_only: false,
+    };
+    let r2 = engine.resolve_blocking(&quality_req, &cancel).unwrap();
+    assert!(r2.from_cache, "切换档位应立即复用旧缩略图占位");
+    assert!(r2.upgrade_pending, "应投递后台懒升级任务");
+    assert_eq!(r2.pixels.width, 384);
+
+    // 3) 等待低优后台懒升级完成并收到精准单卡片通知
+    let ev = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("应收到 thumb:upgraded 懒升级完成事件");
+    assert_eq!(ev.asset_id, "asset/lazy1");
+    assert_eq!(ev.bucket, 768);
+    assert_eq!(ev.tier, ThumbTier::Quality);
+    assert_eq!(ev.thumb_width, 768);
+
+    // 4) 单卡片刷新版本后直接 0ms 命中新质量档内存 LRU
+    let r3 = engine
+        .try_memory_hit(&quality_req)
+        .expect("升级后应直接命中新质量档内存缓存");
+    assert_eq!(r3.pixels.width, 768);
+    assert_eq!(r3.pixels.tier, ThumbTier::Quality);
+}
+
+#[test]
+fn extreme_long_image_sets_cropped_flag_and_persists_to_sqlite() {
+    let (tmp, engine) = make_engine();
+    let src = tmp.path().join("tall.png");
+    // 200×2400 (R = 0.083 < 0.4), bucket=512 -> short=200 (不放大), scaled_h=2400 > 1600 (Speed) -> 顶部裁切!
+    std::fs::write(&src, testdata::solid_png(200, 2400, [80, 180, 90, 255])).unwrap();
+
+    let req = ThumbRequest {
+        asset_id: "asset/tall1".into(),
+        source_path: src,
+        known_file_hash: None,
+        bucket: 512,
+        tier: ThumbTier::Speed,
+        display_tier: DisplayTier::L,
+        priority: ThumbPriority::High,
+        lod_max_edge: 0,
+        requested_edge: 0,
+        cache_only: false,
+    };
+    let cancel = AtomicBool::new(false);
+    let out = engine.resolve_blocking(&req, &cancel).unwrap();
+    assert!(out.pixels.is_cropped, "超长图超出性能档硬上限应标记 is_cropped");
+    assert_eq!((out.pixels.width, out.pixels.height), (200, 1600));
+}
+
+#[test]
+fn quality_idle_lod_does_not_overwrite_disk_thumb() {
+    let (tmp, engine) = make_engine();
+    let src = tmp.path().join("hd.png");
+    std::fs::write(&src, testdata::solid_png(2000, 1000, [15, 95, 195, 255])).unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let lod_req = ThumbRequest {
+        asset_id: "asset/hd1".into(),
+        source_path: src,
+        known_file_hash: None,
+        bucket: 512,
+        tier: ThumbTier::Quality,
+        display_tier: DisplayTier::L,
+        priority: ThumbPriority::High,
+        lod_max_edge: 1280,
+        requested_edge: 0,
+        cache_only: false,
+    };
+    let out = engine.resolve_blocking(&lod_req, &cancel).unwrap();
+    assert_eq!((out.pixels.width, out.pixels.height), (1280, 640));
+    assert_eq!(engine.stats().disk.file_count, 0, "静止 LOD 不得污染磁盘缩略图");
+}
+
+#[test]
+fn lifo_scheduler_cancels_preempted_task_cleanly() {
+    let (_tmp, engine) = make_engine();
+    let cancel = AtomicBool::new(true);
+    let req = ThumbRequest {
+        asset_id: "asset/cancel1".into(),
+        source_path: PathBuf::from("nonexistent.png"),
+        known_file_hash: None,
+        bucket: 512,
+        tier: ThumbTier::Speed,
+        display_tier: DisplayTier::L,
+        priority: ThumbPriority::High,
+        lod_max_edge: 0,
+        requested_edge: 0,
+        cache_only: false,
+    };
+    let err = engine.resolve_blocking(&req, &cancel).unwrap_err();
+    assert_eq!(err.code(), crate::error::ERR_CANCELLED);
+}
+
+#[test]
+fn disk_lru_evicts_old_low_tier_entries_first() {
+    let (tmp, engine) = make_engine();
+    let cancel = AtomicBool::new(false);
+    for i in 0..4u8 {
+        let p = tmp.path().join(format!("img_{i}.png"));
+        // 构造含渐变纹理的大图确保 WebP 文件体积非微不足道
+        let mut rgba = Vec::with_capacity(1024 * 1024 * 4);
+        for y in 0..1024u32 {
+            for x in 0..1024u32 {
+                rgba.extend_from_slice(&[
+                    ((x.wrapping_mul(3) + u32::from(i) * 40) % 256) as u8,
+                    ((y.wrapping_mul(5) + x) % 256) as u8,
+                    ((x ^ y) % 256) as u8,
+                    255,
+                ]);
+            }
+        }
+        let img = image::RgbaImage::from_raw(1024, 1024, rgba).unwrap();
+        let mut png_buf = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png_buf), image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(&p, png_buf).unwrap();
+
+        let req = ThumbRequest {
+            asset_id: format!("asset/evict_{i}"),
+            source_path: p,
+            known_file_hash: None,
+            bucket: if i < 2 { 384 } else { 768 },
+            tier: if i < 2 {
+                ThumbTier::Speed
+            } else {
+                ThumbTier::Quality
+            },
+            display_tier: DisplayTier::L,
+            priority: ThumbPriority::High,
+            lod_max_edge: 0,
+            requested_edge: 0,
+            cache_only: false,
+        };
+        engine.resolve_blocking(&req, &cancel).unwrap();
+    }
+
+    let before = engine.stats().disk;
+    assert_eq!(before.file_count, 4);
+    assert!(before.total_bytes > 0);
+
+    // 用底层 index 直接触发极小配额淘汰，验证低档位旧桶优先淘汰
+    let report = engine
+        .index
+        .evict_to_quota(&engine.cache, before.total_bytes / 2, 768, ThumbTier::Quality)
+        .unwrap();
+    assert!(report.evicted_files >= 1);
+    assert!(report.remaining_bytes < before.total_bytes);
+}
+
+#[test]
+fn nas_l25_hydrates_without_decoding_original_and_writes_back_async() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let nas_sync_dir = tmp.path().join("nas_sync");
+    std::fs::create_dir_all(&nas_sync_dir).unwrap();
+
+    // 1) 老成员 Alice 浏览 NAS 大图 -> 生成本地 768px Quality 并异步回传到 NAS L2.5
+    let alice_engine = ThumbEngine::new(
+        tmp.path().join("alice_cache"),
+        ThumbEngineConfig {
+            tier: ThumbTier::Quality,
+            display_tier: DisplayTier::L,
+            sync_thumbs_dir: Some(nas_sync_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let nas_orig = tmp.path().join("nas_poster.png");
+    let orig_bytes = testdata::solid_png(1600, 1000, [90, 140, 210, 255]);
+    let known_hash = crate::media::cache::content_hash(&orig_bytes);
+    std::fs::write(&nas_orig, &orig_bytes).unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let alice_out = alice_engine
+        .resolve_blocking(
+            &ThumbRequest {
+                asset_id: "asset/nas1".into(),
+                source_path: nas_orig.clone(),
+                known_file_hash: Some(known_hash.clone()),
+                bucket: 768,
+                tier: ThumbTier::Quality,
+                display_tier: DisplayTier::L,
+                priority: ThumbPriority::High,
+                lod_max_edge: 0,
+                requested_edge: 0,
+                cache_only: false,
+            },
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!((alice_out.pixels.width, alice_out.pixels.height), (768, 480));
+
+    // 等待异步低优回传落盘到 NAS L2.5
+    let nas_cache = CacheStore::new(&nas_sync_dir);
+    for _ in 0..100 {
+        if nas_cache.contains_bucket_thumb(768, &known_hash) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        nas_cache.contains_bucket_thumb(768, &known_hash),
+        "Alice 生成的缩略图应异步回传至 NAS L2.5 768 桶"
+    );
+    assert!(alice_engine.stats().shared.nas_uploaded >= 1);
+
+    // 2) 新成员 Bob 使用坏字节假原图路径（仅保留有效 mtime）+ 已知 known_file_hash：
+    // 若走 L3 读原图必然解码失败；命中 NAS L2.5 则完全免读原图直接拷贝回填本机 SSD 并出图！
+    let decoy_orig = tmp.path().join("decoy_unreadable_orig.psd");
+    std::fs::write(&decoy_orig, b"NOT_A_VALID_IMAGE_AT_ALL").unwrap();
+
+    let bob_engine = ThumbEngine::new(
+        tmp.path().join("bob_cache"),
+        ThumbEngineConfig {
+            tier: ThumbTier::Quality,
+            display_tier: DisplayTier::L,
+            sync_thumbs_dir: Some(nas_sync_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let bob_out = bob_engine
+        .resolve_blocking(
+            &ThumbRequest {
+                asset_id: "asset/nas1".into(),
+                source_path: decoy_orig,
+                known_file_hash: Some(known_hash.clone()),
+                bucket: 768,
+                tier: ThumbTier::Quality,
+                display_tier: DisplayTier::L,
+                priority: ThumbPriority::High,
+                lod_max_edge: 0,
+                requested_edge: 0,
+                cache_only: false,
+            },
+            &cancel,
+        )
+        .unwrap();
+    assert!(bob_out.from_cache, "Bob 应直接命中 NAS L2.5 共享缩略图");
+    assert!(!bob_out.upgrade_pending);
+    assert_eq!((bob_out.pixels.width, bob_out.pixels.height), (768, 480));
+    assert!(bob_engine.cache.contains_bucket_thumb(768, &known_hash));
+    assert_eq!(bob_engine.stats().shared.nas_hydrated, 1);
+    assert_eq!(bob_engine.stats().disk.file_count, 1);
+
+    alice_engine.shutdown();
+    bob_engine.shutdown();
+}
+
+#[test]
+fn nas_l25_low_bucket_placeholder_triggers_lazy_upgrade_and_writes_high_bucket_back() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let nas_sync_dir = tmp.path().join("nas_sync");
+    std::fs::create_dir_all(&nas_sync_dir).unwrap();
+
+    let nas_orig = tmp.path().join("shared_art.png");
+    let orig_bytes = testdata::solid_png(1600, 1200, [210, 80, 60, 255]);
+    let known_hash = crate::media::cache::content_hash(&orig_bytes);
+    std::fs::write(&nas_orig, &orig_bytes).unwrap();
+
+    // 1) 1080p 性能档同事先上传 384px 共享缩略图到 NAS
+    let fhd_engine = ThumbEngine::new(
+        tmp.path().join("fhd_cache"),
+        ThumbEngineConfig {
+            tier: ThumbTier::Speed,
+            display_tier: DisplayTier::S,
+            sync_thumbs_dir: Some(nas_sync_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cancel = AtomicBool::new(false);
+    fhd_engine
+        .resolve_blocking(
+            &ThumbRequest {
+                asset_id: "asset/art1".into(),
+                source_path: nas_orig.clone(),
+                known_file_hash: Some(known_hash.clone()),
+                bucket: 384,
+                tier: ThumbTier::Speed,
+                display_tier: DisplayTier::S,
+                priority: ThumbPriority::High,
+                lod_max_edge: 0,
+                requested_edge: 0,
+                cache_only: false,
+            },
+            &cancel,
+        )
+        .unwrap();
+
+    let nas_cache = CacheStore::new(&nas_sync_dir);
+    for _ in 0..100 {
+        if nas_cache.contains_bucket_thumb(384, &known_hash) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(nas_cache.contains_bucket_thumb(384, &known_hash));
+
+    // 2) 4K 质量档新同事请求 768px -> 立刻返回 384px 占位 + 后台懒升级至 768px 并回传 NAS 768 桶
+    let uhd_engine = ThumbEngine::new(
+        tmp.path().join("uhd_cache"),
+        ThumbEngineConfig {
+            tier: ThumbTier::Quality,
+            display_tier: DisplayTier::L,
+            sync_thumbs_dir: Some(nas_sync_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (tx, rx) = mpsc::channel();
+    uhd_engine.set_upgrade_listener(Some(Arc::new(move |ev| {
+        let _ = tx.send(ev);
+    })));
+
+    let r1 = uhd_engine
+        .resolve_blocking(
+            &ThumbRequest {
+                asset_id: "asset/art1".into(),
+                source_path: nas_orig,
+                known_file_hash: Some(known_hash.clone()),
+                bucket: 768,
+                tier: ThumbTier::Quality,
+                display_tier: DisplayTier::L,
+                priority: ThumbPriority::High,
+                lod_max_edge: 0,
+                requested_edge: 0,
+                cache_only: false,
+            },
+            &cancel,
+        )
+        .unwrap();
+    assert!(r1.from_cache);
+    assert!(r1.upgrade_pending);
+    assert_eq!(r1.pixels.width, 384);
+
+    let ev = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("应完成 384 -> 768 懒升级通知");
+    assert_eq!(ev.bucket, 768);
+    assert_eq!(ev.tier, ThumbTier::Quality);
+
+    for _ in 0..100 {
+        if nas_cache.contains_bucket_thumb(768, &known_hash) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        nas_cache.contains_bucket_thumb(768, &known_hash),
+        "升级后的 768px Quality 应回传至 NAS 供后续同事直接命中"
+    );
+
+    fhd_engine.shutdown();
+    uhd_engine.shutdown();
+}
+
+#[test]
+fn nas_prewarm_hydrates_local_ssd_and_registers_sqlite() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let nas_root = tmp.path().join("nas_root");
+    let nas_sync = nas_root.join(".miaopic-sync");
+    std::fs::create_dir_all(&nas_sync).unwrap();
+
+    // 准备真实 NAS 共享库（Alice 初始化 + 扫盘 + 生成 NAS L2.5 WebP）
+    let img_path = nas_root.join("hero.png");
+    let img_bytes = testdata::solid_png(1400, 900, [30, 170, 120, 255]);
+    let hash = crate::media::cache::content_hash(&img_bytes);
+    std::fs::write(&img_path, &img_bytes).unwrap();
+
+    let bob_local = tmp.path().join("bob_local");
+    std::fs::create_dir_all(&bob_local).unwrap();
+    let sess = crate::db::LibrarySession::open(crate::db::OpenOptions::new(&bob_local)).unwrap();
+    let bob_db = sess.db_path().to_path_buf();
+    let _ = sess.close();
+    let init = crate::sync::nas_indexed::init_nas_shared_library(&bob_db, &nas_root, Some("团队库"))
+        .unwrap();
+    {
+        let mut db = crate::db::Db::open(&bob_db, crate::db::OpenMode::ReadWrite).unwrap();
+        crate::sync::nas_indexed::scan_nas_disk(
+            db.conn_mut(),
+            &init.root_id,
+            &nas_root,
+            &init.library_id,
+        )
+        .unwrap();
+    }
+
+    // 在 NAS L2.5 放入一份 768px WebP 缩略图
+    let decoded = crate::media::decode::decode(crate::media::ImageFormat::Png, &img_bytes).unwrap();
+    let plan = crate::media::plan_thumb_geometry(decoded.width, decoded.height, 768, ThumbTier::Quality);
+    let resized = crate::media::resize::resize_for_thumb(&decoded, &plan, ThumbTier::Quality).unwrap();
+    let webp = crate::media::resize::encode_webp_with_config(&resized, ThumbTier::Quality.webp_config());
+    CacheStore::new(&nas_sync)
+        .write_bucket_thumb(768, &hash, &webp, true)
+        .unwrap();
+
+    // Bob 启动后台预热 -> 应拷贝到 Bob 本机 SSD 并写入 thumb_cache.db
+    let bob_engine = ThumbEngine::new(
+        tmp.path().join("bob_cache"),
+        ThumbEngineConfig {
+            tier: ThumbTier::Quality,
+            display_tier: DisplayTier::L,
+            disk_quota_mb: 1024,
+            sync_thumbs_dir: Some(nas_sync.clone()),
+        },
+    )
+    .unwrap();
+    bob_engine.start_nas_prewarm(bob_db, nas_sync);
+
+    for _ in 0..150 {
+        let st = bob_engine.stats();
+        if !st.shared.prewarm_active && st.shared.prewarm_total > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let st = bob_engine.stats();
+    assert!(!st.shared.prewarm_active);
+    assert_eq!(st.shared.prewarm_total, 1);
+    assert_eq!(st.shared.prewarm_done, 1);
+    assert_eq!(st.shared.nas_hydrated, 1);
+    assert_eq!(st.disk.file_count, 1);
+    assert!(bob_engine.cache.contains_bucket_thumb(768, &hash));
+
+    bob_engine.shutdown();
+}
+
+#[test]
+fn extreme_portrait_requested_edge_preserves_short_edge_crispness() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let img_path = tmp.path().join("tall_banner.png");
+    std::fs::write(&img_path, testdata::solid_png(600, 2400, [40, 120, 220, 255])).unwrap();
+
+    let engine = ThumbEngine::new(
+        tmp.path().join("cache"),
+        ThumbEngineConfig {
+            tier: ThumbTier::Quality,
+            display_tier: DisplayTier::L,
+            disk_quota_mb: 256,
+            sync_thumbs_dir: None,
+        },
+    )
+    .unwrap();
+    let cancel = AtomicBool::new(false);
+    let r = engine
+        .resolve_blocking(
+            &ThumbRequest {
+                asset_id: "asset/tall".into(),
+                source_path: img_path,
+                known_file_hash: None,
+                bucket: 768,
+                tier: ThumbTier::Quality,
+                display_tier: DisplayTier::L,
+                priority: ThumbPriority::High,
+                lod_max_edge: 0,
+                requested_edge: 384,
+                cache_only: false,
+            },
+            &cancel,
+        )
+        .unwrap();
+
+    // 极端长图 (600x2400) 传入 requested_edge=384 时不得按长边压扁成 96x384，短边必须保持清晰 (>=280px)
+    assert!(
+        r.pixels.width >= 280,
+        "长图短边被过度压扁：得到 {}x{}",
+        r.pixels.width,
+        r.pixels.height
+    );
+    engine.shutdown();
+}
+
+#[test]
+fn external_edit_with_stale_known_hash_regenerates_without_poisoning_db() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let img_path = tmp.path().join("editable.png");
+    let red_bytes = testdata::solid_png(320, 240, [240, 20, 20, 255]);
+    let old_hash = crate::media::cache::content_hash(&red_bytes);
+    std::fs::write(&img_path, &red_bytes).unwrap();
+
+    let engine = ThumbEngine::new(
+        tmp.path().join("cache"),
+        ThumbEngineConfig {
+            tier: ThumbTier::Quality,
+            display_tier: DisplayTier::L,
+            disk_quota_mb: 256,
+            sync_thumbs_dir: None,
+        },
+    )
+    .unwrap();
+    let cancel = AtomicBool::new(false);
+
+    let r1 = engine
+        .resolve_blocking(
+            &ThumbRequest {
+                asset_id: "asset/edit1".into(),
+                source_path: img_path.clone(),
+                known_file_hash: Some(old_hash.clone()),
+                bucket: 512,
+                tier: ThumbTier::Quality,
+                display_tier: DisplayTier::M,
+                priority: ThumbPriority::High,
+                lod_max_edge: 0,
+                requested_edge: 0,
+                cache_only: false,
+            },
+            &cancel,
+        )
+        .unwrap();
+    assert!(
+        r1.pixels.rgba_premul[0] > 180 && r1.pixels.rgba_premul[1] < 80,
+        "首次应输出红色缩略图"
+    );
+
+    // 外部工具原地覆写文件内容并推进 mtime，但调用方仍传入过时的 known_file_hash
+    let green_bytes = testdata::solid_png(320, 240, [20, 230, 40, 255]);
+    let new_hash = crate::media::cache::content_hash(&green_bytes);
+    assert_ne!(old_hash, new_hash);
+    std::fs::write(&img_path, &green_bytes).unwrap();
+    let future_time = std::time::SystemTime::now() + Duration::from_secs(10);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&img_path)
+        .unwrap()
+        .set_modified(future_time)
+        .unwrap();
+
+    let r2 = engine
+        .resolve_blocking(
+            &ThumbRequest {
+                asset_id: "asset/edit1".into(),
+                source_path: img_path,
+                known_file_hash: Some(old_hash),
+                bucket: 512,
+                tier: ThumbTier::Quality,
+                display_tier: DisplayTier::M,
+                priority: ThumbPriority::High,
+                lod_max_edge: 0,
+                requested_edge: 0,
+                cache_only: false,
+            },
+            &cancel,
+        )
+        .unwrap();
+    assert!(
+        r2.pixels.rgba_premul[1] > 180 && r2.pixels.rgba_premul[0] < 80,
+        "mtime 变更后必须跳过过时 known_file_hash 并重生成新绿色缩略图，实际 RGB=({},{},{})",
+        r2.pixels.rgba_premul[0],
+        r2.pixels.rgba_premul[1],
+        r2.pixels.rgba_premul[2]
+    );
+    assert_eq!(r2.pixels.source_hash, new_hash);
+    engine.shutdown();
+}
+
+#[test]
+fn shared_hash_quota_eviction_preserves_disk_file_for_other_asset() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cache = CacheStore::new(tmp.path().join("cache"));
+    let db = crate::media::thumb_db::ThumbCacheIndex::open(
+        &tmp.path().join("cache").join("thumb_cache.db"),
+    )
+    .unwrap();
+
+    let shared_hash = "deadbeef0123456789abcdef01234567";
+    let payload = vec![0x52u8; 4096];
+    let thumb_path = cache
+        .write_bucket_thumb(768, shared_hash, &payload, true)
+        .unwrap();
+    assert!(thumb_path.exists());
+
+    // 两个重复素材共享同一个 (bucket=768, source_hash) 磁盘文件
+    db.upsert(&crate::media::thumb_db::ThumbCacheRecord {
+        asset_id: "asset/dup1".into(),
+        file_mtime_ns: 1000,
+        bucket_size: 768,
+        tier: ThumbTier::Quality,
+        thumb_width: 768,
+        thumb_height: 576,
+        is_cropped: false,
+        byte_size: payload.len() as u64,
+        last_accessed_at: 100,
+        source_hash: shared_hash.into(),
+    })
+    .unwrap();
+    db.upsert(&crate::media::thumb_db::ThumbCacheRecord {
+        asset_id: "asset/dup2".into(),
+        file_mtime_ns: 2000,
+        bucket_size: 768,
+        tier: ThumbTier::Quality,
+        thumb_width: 768,
+        thumb_height: 576,
+        is_cropped: false,
+        byte_size: payload.len() as u64,
+        last_accessed_at: 200,
+        source_hash: shared_hash.into(),
+    })
+    .unwrap();
+
+    // 配额 5000B（目标 4500B）刚好只容 1 条 4096B 记录 -> 淘汰最旧的 dup1，但 dup2 仍引用同一内容寻址文件
+    let rep = db
+        .evict_to_quota(&cache, 5000, 768, ThumbTier::Quality)
+        .unwrap();
+    assert_eq!(rep.evicted_files, 1);
+    assert!(db.get("asset/dup1").is_none());
+    assert!(db.get("asset/dup2").is_some());
+    assert!(
+        thumb_path.exists(),
+        "仍有另一条资产引用相同 (bucket, source_hash)，LRU 淘汰不得删除共享磁盘缩略图"
+    );
+}
+
+#[test]
+fn bg_pregen_generates_disk_thumbs_without_polluting_lru_and_cache_only_hits() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let lib_dir = tmp.path().join("lib");
+    std::fs::create_dir_all(&lib_dir).unwrap();
+
+    // 准备真实素材库并插入 2 张大图（超出直通跳过阈值，必落盘 WebP）
+    let img_a = lib_dir.join("a.png");
+    let img_b = lib_dir.join("b.png");
+    let bytes_a = testdata::solid_png(1600, 1200, [220, 60, 40, 255]);
+    let bytes_b = testdata::solid_png(1400, 1000, [40, 140, 220, 255]);
+    std::fs::write(&img_a, &bytes_a).unwrap();
+    std::fs::write(&img_b, &bytes_b).unwrap();
+
+    let sess = crate::db::LibrarySession::open(crate::db::OpenOptions::new(&lib_dir)).unwrap();
+    let db_path = sess.db_path().to_path_buf();
+    let _ = sess.close();
+    {
+        let db = crate::db::Db::open(&db_path, crate::db::OpenMode::ReadWrite).unwrap();
+        let root = crate::db::roots::create(
+            db.conn(),
+            crate::db::roots::NewLibraryRoot {
+                name: "测试库",
+                root_path: &lib_dir.to_string_lossy().replace('\\', "/"),
+                volume_id: None,
+                mode: crate::db::roots::RootMode::Indexed,
+            },
+        )
+        .unwrap();
+        for (idx, (name, bytes)) in [("a.png", &bytes_a), ("b.png", &bytes_b)]
+            .into_iter()
+            .enumerate()
+        {
+            let h = crate::media::cache::content_hash(bytes);
+            db.conn()
+                .execute(
+                    "INSERT INTO assets (id, root_id, rel_path, file_name, ext, file_size, mtime_ms, file_hash, natural_width, natural_height, aspect_ratio, imported_at, updated_at, is_trashed, is_offline)
+                     VALUES (?1, ?2, ?3, ?3, 'png', ?4, 0, ?5, 1600, 1200, 1.333, ?6, ?6, 0, 0)",
+                    rusqlite::params![
+                        format!("id_{idx}"),
+                        root.id,
+                        name,
+                        bytes.len() as i64,
+                        h,
+                        1000 + idx as i64
+                    ],
+                )
+                .unwrap();
+        }
+        let _ = db.close();
+    }
+
+    let engine = ThumbEngine::new(
+        tmp.path().join("cache"),
+        ThumbEngineConfig {
+            tier: ThumbTier::Quality,
+            display_tier: DisplayTier::L,
+            disk_quota_mb: 1024,
+            sync_thumbs_dir: None,
+        },
+    )
+    .unwrap();
+
+    // 1) 预生成前 cache_only 必为快速未命中（不读原图）
+    let cancel = AtomicBool::new(false);
+    let miss_req = ThumbRequest {
+        asset_id: "asset/id_0".into(),
+        source_path: img_a.clone(),
+        known_file_hash: None,
+        bucket: 512,
+        tier: ThumbTier::Quality,
+        display_tier: DisplayTier::L,
+        priority: ThumbPriority::High,
+        lod_max_edge: 0,
+        requested_edge: 0,
+        cache_only: true,
+    };
+    assert_eq!(
+        engine.resolve_blocking(&miss_req, &cancel).unwrap_err().code(),
+        crate::error::ERR_CANCELLED
+    );
+
+    // 2) 启动后台低占用预生成，等待完成
+    engine.start_bg_pregen(db_path.clone(), 512);
+    for _ in 0..200 {
+        let st = engine.stats();
+        if !st.pregen.active && st.pregen.total > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let st = engine.stats();
+    assert!(!st.pregen.active);
+    assert_eq!(st.pregen.total, 2);
+    assert_eq!(st.pregen.done, 2);
+    assert_eq!(st.pregen.generated, 2);
+    assert!(!st.pregen.quota_reached);
+    assert_eq!(st.disk.file_count, 2);
+    assert_eq!(
+        st.memory.entries, 0,
+        "后台预生成绝不得写入内存 LRU 污染当前视口缓存"
+    );
+
+    // 3) 预生成后 cache_only 直接命中本机 SSD WebP，无需读取原图即可滚动出图
+    let hit = engine
+        .resolve_blocking(&miss_req, &cancel)
+        .expect("预生成后 cache_only 应直接命中 SSD WebP");
+    assert!(hit.from_cache);
+    assert_eq!(hit.pixels.width, 512);
+
+    // 4) 再次触发后台预生成应 100% 跳过已就绪素材（generated == 0）
+    engine.start_bg_pregen(db_path, 512);
+    for _ in 0..100 {
+        let st2 = engine.stats();
+        if !st2.pregen.active && st2.pregen.total > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let st2 = engine.stats();
+    assert_eq!(st2.pregen.total, 2);
+    assert_eq!(st2.pregen.done, 2);
+    assert_eq!(st2.pregen.generated, 0);
+
+    engine.shutdown();
+}
+
+#[test]
+fn startup_prewarm_cached_batch_populates_lru_without_raising_memory_budget() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cache_dir = tmp.path().join("cache");
+    let img1 = tmp.path().join("cached_1.png");
+    let img2 = tmp.path().join("cached_2.png");
+    // 超过 DisplayTier::L 直通跳过阈值 (1024px)，确保首次解析生成本地 SSD WebP 缓存
+    let bytes1 = testdata::solid_png(1400, 1050, [180, 90, 40, 255]);
+    let bytes2 = testdata::solid_png(1400, 1050, [40, 140, 210, 255]);
+    let hash1 = crate::media::cache::content_hash(&bytes1);
+    let hash2 = crate::media::cache::content_hash(&bytes2);
+    std::fs::write(&img1, &bytes1).unwrap();
+    std::fs::write(&img2, &bytes2).unwrap();
+
+    // 1) 上次运行生成本地 SSD WebP 缩略图缓存
+    {
+        let warm_engine = ThumbEngine::new(
+            &cache_dir,
+            ThumbEngineConfig {
+                tier: ThumbTier::Quality,
+                display_tier: DisplayTier::L,
+                disk_quota_mb: 256,
+                sync_thumbs_dir: None,
+            },
+        )
+        .unwrap();
+        let cancel = AtomicBool::new(false);
+        for (aid, src, h) in [
+            ("asset/p1", img1.clone(), hash1.clone()),
+            ("asset/p2", img2.clone(), hash2.clone()),
+        ] {
+            warm_engine
+                .resolve_blocking(
+                    &ThumbRequest {
+                        asset_id: aid.into(),
+                        source_path: src,
+                        known_file_hash: Some(h),
+                        bucket: 512,
+                        tier: ThumbTier::Quality,
+                        display_tier: DisplayTier::L,
+                        priority: ThumbPriority::High,
+                        lod_max_edge: 0,
+                        requested_edge: 0,
+                        cache_only: false,
+                    },
+                    &cancel,
+                )
+                .unwrap();
+        }
+        assert_eq!(warm_engine.stats().disk.file_count, 2);
+        warm_engine.shutdown();
+    }
+
+    // 2) 冷启动新建引擎（内存 LRU 为空），触发首屏批量预热（含一张未缓存素材）
+    let cold_engine = ThumbEngine::new(
+        &cache_dir,
+        ThumbEngineConfig {
+            tier: ThumbTier::Quality,
+            display_tier: DisplayTier::L,
+            disk_quota_mb: 256,
+            sync_thumbs_dir: None,
+        },
+    )
+    .unwrap();
+    let max_bytes_before = cold_engine.stats().memory.max_bytes;
+    assert_eq!(cold_engine.stats().memory.entries, 0);
+
+    let submitted = cold_engine.prewarm_cached_batch(
+        vec![
+            ("asset/p1".into(), Some(hash1.clone())),
+            ("asset/p2".into(), Some(hash2.clone())),
+            ("asset/uncached".into(), Some("deadbeefcafebabe".into())),
+        ],
+        512,
+        ThumbTier::Quality,
+        DisplayTier::L,
+    );
+    assert_eq!(submitted, 3);
+
+    let probe1 = ThumbRequest {
+        asset_id: "asset/p1".into(),
+        source_path: img1,
+        known_file_hash: Some(hash1),
+        bucket: 512,
+        tier: ThumbTier::Quality,
+        display_tier: DisplayTier::L,
+        priority: ThumbPriority::High,
+        lod_max_edge: 0,
+        requested_edge: 0,
+        cache_only: false,
+    };
+    let probe2 = ThumbRequest {
+        asset_id: "asset/p2".into(),
+        source_path: img2,
+        known_file_hash: Some(hash2),
+        bucket: 512,
+        tier: ThumbTier::Quality,
+        display_tier: DisplayTier::L,
+        priority: ThumbPriority::High,
+        lod_max_edge: 0,
+        requested_edge: 0,
+        cache_only: false,
+    };
+    let probe_uncached = ThumbRequest {
+        asset_id: "asset/uncached".into(),
+        source_path: tmp.path().join("nonexistent.png"),
+        known_file_hash: Some("deadbeefcafebabe".into()),
+        bucket: 512,
+        tier: ThumbTier::Quality,
+        display_tier: DisplayTier::L,
+        priority: ThumbPriority::High,
+        lod_max_edge: 0,
+        requested_edge: 0,
+        cache_only: false,
+    };
+
+    for _ in 0..150 {
+        if cold_engine.try_memory_hit(&probe1).is_some()
+            && cold_engine.try_memory_hit(&probe2).is_some()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let hit1 = cold_engine
+        .try_memory_hit(&probe1)
+        .expect("首屏预热后 asset/p1 应 0ms 命中内存 LRU");
+    let hit2 = cold_engine
+        .try_memory_hit(&probe2)
+        .expect("首屏预热后 asset/p2 应 0ms 命中内存 LRU");
+    assert!(hit1.from_cache && hit2.from_cache);
+    assert!(
+        cold_engine.try_memory_hit(&probe_uncached).is_none(),
+        "未缓存素材不应被预热或占位写入内存 LRU"
+    );
+    let st_after = cold_engine.stats();
+    assert_eq!(
+        st_after.memory.max_bytes, max_bytes_before,
+        "首屏预热严禁扩大内存 LRU 上限"
+    );
+    assert_eq!(st_after.memory.entries, 2);
+
+    cold_engine.shutdown();
+}
+
+#[test]
+fn thumb_cache_index_concurrent_wal_readers_with_writer() {
+    use crate::media::thumb_db::{ThumbCacheIndex, ThumbCacheRecord};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let idx = Arc::new(ThumbCacheIndex::open(tmp.path()).unwrap());
+
+    for i in 0..32u32 {
+        idx.upsert(&ThumbCacheRecord {
+            asset_id: format!("asset/item_{i}"),
+            source_hash: format!("hash_{i:016x}"),
+            bucket_size: 512,
+            tier: ThumbTier::Quality,
+            thumb_width: 512,
+            thumb_height: 384,
+            is_cropped: false,
+            file_mtime_ns: 1_700_000_000_000_000_000 + i64::from(i),
+            byte_size: 12_345,
+            last_accessed_at: 1_700_000_000_000,
+        })
+        .unwrap();
+    }
+
+    let mut handles = Vec::new();
+    for t in 0..4 {
+        let reader = Arc::clone(&idx);
+        handles.push(std::thread::spawn(move || {
+            for round in 0..40 {
+                let id = format!("asset/item_{}", (t * 7 + round) % 32);
+                let rec = reader.get(&id).expect("并发 WAL 只读池必须稳定命中已写入记录");
+                assert_eq!(rec.bucket_size, 512);
+            }
+        }));
+    }
+
+    // 主线程同时写入新记录验证读写不互斥阻塞
+    for i in 32..64u32 {
+        idx.upsert(&ThumbCacheRecord {
+            asset_id: format!("asset/item_{i}"),
+            source_hash: format!("hash_{i:016x}"),
+            bucket_size: 768,
+            tier: ThumbTier::Quality,
+            thumb_width: 768,
+            thumb_height: 512,
+            is_cropped: false,
+            file_mtime_ns: 1_700_000_000_000_000_000 + i64::from(i),
+            byte_size: 20_000,
+            last_accessed_at: 1_700_000_000_500,
+        })
+        .unwrap();
+    }
+
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(idx.get("asset/item_63").unwrap().bucket_size, 768);
+}

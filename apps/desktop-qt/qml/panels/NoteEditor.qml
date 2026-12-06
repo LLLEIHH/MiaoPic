@@ -1,0 +1,124 @@
+pragma ComponentBehavior: Bound
+
+import QtQuick
+import QtQuick.Layouts
+import MiaoPic
+
+ColumnLayout {
+    id: noteRoot
+
+    property string assetId: ""
+    property string noteText: ""
+    property bool readOnly: false
+
+    property string loadedAssetId: ""
+    property bool dirty: false
+
+    function syncFromDetail(): void {
+        if (noteRoot.loadedAssetId !== noteRoot.assetId) {
+            flushNow()
+            noteRoot.loadedAssetId = noteRoot.assetId
+            noteEdit.text = noteRoot.noteText
+            noteRoot.dirty = false
+        } else if (!noteEdit.activeFocus && !noteRoot.dirty && noteEdit.text !== noteRoot.noteText) {
+            noteEdit.text = noteRoot.noteText
+        }
+    }
+
+    function flushNow(): void {
+        debounceTimer.stop()
+        if (noteRoot.dirty && noteRoot.loadedAssetId.length > 0 && !noteRoot.readOnly) {
+            noteRoot.dirty = false
+            OrganizeController.updateNote(noteRoot.loadedAssetId, noteEdit.text)
+        }
+    }
+
+    onAssetIdChanged: syncFromDetail()
+    onNoteTextChanged: syncFromDetail()
+    Component.onCompleted: syncFromDetail()
+
+    Layout.fillWidth: true
+    Layout.minimumWidth: 0
+    spacing: 4
+
+    RowLayout {
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+
+        MText {
+            Layout.fillWidth: true
+            Layout.minimumWidth: 0
+            text: "备注（自动同步 FTS5）"
+            color: Theme.textEmphasis
+            fontSize: Theme.fontSizeXs
+            fontWeight: Theme.weightEmphasis
+            elideRight: true
+        }
+
+        MText {
+            visible: OrganizeController.noteSaveState.length > 0
+            text: OrganizeController.noteSaveState
+            color: OrganizeController.noteSaving ? Theme.statusBusy : Theme.statusOk
+            fontSize: Theme.fontSizeXs
+        }
+    }
+
+    // 300ms 防抖自动落盘（对齐 v2-roadmap.md Step 1.3）
+    Timer {
+        id: debounceTimer
+        interval: 300
+        repeat: false
+        onTriggered: noteRoot.flushNow()
+    }
+
+    Rectangle {
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        implicitHeight: Math.max(66, Math.min(130, noteEdit.contentHeight + 16))
+        radius: Theme.radiusSm
+        color: noteEdit.activeFocus ? Theme.bgInputFocus : Theme.bgInput
+        border.width: 1
+        border.color: noteEdit.activeFocus ? Theme.accent : Theme.borderSubtle
+        clip: true
+
+        TextEdit {
+            id: noteEdit
+            anchors.fill: parent
+            anchors.margins: 8
+            readOnly: noteRoot.readOnly || noteRoot.assetId.length === 0
+            selectByMouse: true
+            wrapMode: TextEdit.WrapAtWordBoundaryOrAnywhere
+            color: Theme.textBody
+            selectionColor: Theme.textSelectionBg
+            selectedTextColor: Theme.textSelectionFg
+            font.family: Theme.fontFamily
+            font.pixelSize: Theme.fontSizeXs
+            font.variableAxes: Theme.fontAxesRegular
+
+            onTextChanged: {
+                if (noteEdit.activeFocus && noteRoot.loadedAssetId.length > 0 && !noteRoot.readOnly) {
+                    noteRoot.dirty = true
+                    debounceTimer.restart()
+                }
+            }
+
+            onActiveFocusChanged: {
+                if (!activeFocus && noteRoot.dirty) {
+                    noteRoot.flushNow()
+                }
+            }
+
+            MText {
+                anchors.top: parent.top
+                anchors.left: parent.left
+                anchors.right: parent.right
+                visible: noteEdit.text.length === 0
+                text: noteRoot.readOnly ? "只读模式不可编辑备注" : "输入备注，300ms 后自动保存并建索引..."
+                color: Theme.textMuted
+                fontSize: Theme.fontSizeXs
+                fontWeight: Theme.weightRegular
+                wrap: true
+            }
+        }
+    }
+}

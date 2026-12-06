@@ -1,0 +1,77 @@
+{
+  "$schema": "../../schema/manifest.schema.json",
+  "id": "demo.resolution-tagger",
+  "name": "分辨率规格与自动打标",
+  "version": "1.0.0",
+  "description": "自动计算图片百万像素（MP）、常见画幅比（16:9 / 4:3 / 1:1 等）与分辨率档位（4K / 2K / HD），写入检查器并可选自动打标签",
+  "author": "MiaoPic SDK Examples",
+  "license": "MIT",
+  "apiVersion": "1.0",
+  "minAppVersion": ">=3.0.0",
+  "runtime": "python",
+  "main": "plugin.py",
+  "timeoutMs": 30000,
+  "metaLabels": {
+    "spec.megapixels": "像素总量 (MP)",
+    "spec.tier": "分辨率档位",
+    "spec.aspect": "最简画幅比",
+    "spec.orientation": "画面构图方向"
+  },
+  "permissions": ["library:read", "library:write", "meta:write", "kv:write", "search:extend"],
+  "activationEvents": ["onAction:analyze-spec", "onSearchField:MP"],
+  "contributes": {
+    "actions": [
+      {
+        "id": "analyze-spec",
+        "title": "分析分辨率与画幅规格",
+        "description": "计算像素总量、画幅比与清晰度档位，并按设置自动添加标签",
+        "icon": "sparkles",
+        "placements": ["inspector", "contextMenu", "multiSelectBar", "commandPalette", "previewBar"],
+        "selection": "any"
+      }
+    ],
+    "inspectorPanels": [
+      {
+        "id": "spec-panel",
+        "title": "画幅与规格分析",
+        "renderMode": "declarative",
+        "order": 20
+      }
+    ],
+    "settings": [
+      {
+        "key": "autoTag",
+        "title": "自动写入清晰度标签",
+        "description": "分析后自动为素材添加 4K / 2K / 竖图 / 横图 等标签",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "tagPrefix",
+        "title": "自动标签前缀",
+        "description": "可选标签前缀，例如 '规格/'（留空直接生成 4K 等短标签）",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "min4kLongEdge",
+        "title": "4K 判定长边阈值 (px)",
+        "description": "长边像素大于等于此值判定为 4K/超清",
+        "type": "number",
+        "default": 3840,
+        "min": 1920,
+        "max": 8192
+      }
+    ],
+    "searchFields": [
+      {
+        "fieldKey": "MP",
+        "label": "百万像素",
+        "metaKey": "spec.megapixels",
+        "valueType": "number",
+        "supportedOps": ["=", "+", "-", "~", "!"],
+        "hint": "MP+12 检索 1200 万像素以上高分辨率素材"
+      }
+    ]
+  }
+}

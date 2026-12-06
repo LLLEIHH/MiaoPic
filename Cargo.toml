@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/miaopic-core",
+    "crates/miaopic-ffi",
+    "crates/miaopic-plugin-sdk",
+    "crates/miaopic-plugin-sidecar",
+    "crates/installer",
+]
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.miaopic-core]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+opt-level = 3
+codegen-units = 1
+strip = "symbols"
+
+[profile.release.package.miaopic-installer]
+opt-level = "z"

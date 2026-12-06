@@ -1,0 +1,411 @@
+#pragma once
+
+#include <QElapsedTimer>
+#include <QHash>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QQmlEngine>
+#include <QString>
+#include <QTimer>
+#include <QUrl>
+#include <QVariantList>
+#include <QVariantMap>
+
+#include <memory>
+#include <vector>
+
+#include "layout/MasonrySourceBase.h"
+#include "models/FolderTreeModel.h"
+
+namespace miaopic {
+
+class AppShellController;
+class EngineController;
+class MediaRegistry;
+
+/// 单条素材卡片内存缓存（镜像 Rust `db::query::AssetCard`）。
+struct AssetCardRecord {
+    QString id;
+    QString fileName;
+    QString ext;
+    QString fileHash;
+    int naturalWidth = 0;
+    int naturalHeight = 0;
+    double aspectRatio = 1.0;
+    int rating = 0;
+    QString note;
+    QString sourceUrl;
+    QString absPath;
+    bool isOffline = false;
+    QString hdrType = QStringLiteral("none");
+    QStringList topColors;
+    int thumbRevision = 1;
+};
+
+struct NavHistoryEntry {
+    QString section = QStringLiteral("all");
+    QString folderId;
+    QString smartFolderId;
+    QString searchQuery;
+    QStringList tagIds;
+    QString tagMatchMode = QStringLiteral("or");
+    int minRating = 0;
+    QStringList filterExtensions;
+    QString filterOrientation;
+    int filterMinWidth = 0;
+    bool filterOnlyHdr = false;
+    QString filterColorMode;
+    QString sortField = QStringLiteral("importedAt");
+    QString sortOrder = QStringLiteral("desc");
+
+    bool operator==(const NavHistoryEntry& o) const = default;
+};
+
+/// Step 1.2 素材库生命周期、文件夹树、离线卷保护与多槽目录监听控制器（QML 单例）。
+class LibraryController : public MasonrySourceBase {
+    Q_OBJECT
+    QML_ELEMENT
+    QML_SINGLETON
+
+    Q_PROPERTY(bool libraryOpen READ libraryOpen NOTIFY libraryStateChanged)
+    Q_PROPERTY(bool readOnly READ readOnly NOTIFY libraryStateChanged)
+    Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
+    Q_PROPERTY(QString currentDbPath READ currentDbPath NOTIFY libraryStateChanged)
+    Q_PROPERTY(QString libraryName READ libraryName NOTIFY libraryStateChanged)
+    Q_PROPERTY(QString libraryMode READ libraryMode NOTIFY libraryStateChanged)
+    Q_PROPERTY(QString activeSection READ activeSection NOTIFY filterChanged)
+    Q_PROPERTY(QString activeFolderId READ activeFolderId NOTIFY filterChanged)
+    Q_PROPERTY(QString activeSmartFolderId READ activeSmartFolderId NOTIFY filterChanged)
+    Q_PROPERTY(QString activeSearchQuery READ activeSearchQuery NOTIFY filterChanged)
+    Q_PROPERTY(bool searchActive READ searchActive NOTIFY filterChanged)
+    Q_PROPERTY(bool similarActive READ similarActive NOTIFY filterChanged)
+    Q_PROPERTY(QString similarLabel READ similarLabel NOTIFY filterChanged)
+    Q_PROPERTY(int countAll READ countAll NOTIFY snapshotChanged)
+    Q_PROPERTY(int countOrphans READ countOrphans NOTIFY snapshotChanged)
+    Q_PROPERTY(int countUntagged READ countUntagged NOTIFY snapshotChanged)
+    Q_PROPERTY(int countTrashed READ countTrashed NOTIFY snapshotChanged)
+    Q_PROPERTY(int currentAssetCount READ currentAssetCount NOTIFY snapshotChanged)
+    Q_PROPERTY(int currentSubfolderCount READ currentSubfolderCount NOTIFY subfoldersChanged)
+    Q_PROPERTY(QVariantList currentSubfolders READ currentSubfolders NOTIFY subfoldersChanged)
+    Q_PROPERTY(int totalFolderCount READ totalFolderCount NOTIFY snapshotChanged)
+    Q_PROPERTY(QObject* folderModel READ folderModel CONSTANT)
+    Q_PROPERTY(bool inlineFolderCreateActive READ inlineFolderCreateActive NOTIFY inlineFolderCreateChanged)
+    Q_PROPERTY(QVariantList tags READ tags NOTIFY snapshotChanged)
+    Q_PROPERTY(QVariantList smartFolders READ smartFolders NOTIFY snapshotChanged)
+    Q_PROPERTY(QVariantList boards READ boards NOTIFY snapshotChanged)
+    Q_PROPERTY(QVariantList flatFolders READ flatFolders NOTIFY snapshotChanged)
+    Q_PROPERTY(QVariantList recentFolders READ recentFolders NOTIFY recentFoldersChanged)
+    Q_PROPERTY(QStringList activeTagIds READ activeTagIds NOTIFY filterChanged)
+    Q_PROPERTY(QString tagMatchMode READ tagMatchMode WRITE setTagMatchMode NOTIFY filterChanged)
+    Q_PROPERTY(int minRating READ minRating WRITE setMinRating NOTIFY filterChanged)
+    Q_PROPERTY(QString sortField READ sortField NOTIFY filterChanged)
+    Q_PROPERTY(QString sortOrder READ sortOrder NOTIFY filterChanged)
+    Q_PROPERTY(QStringList filterExtensions READ filterExtensions NOTIFY filterChanged)
+    Q_PROPERTY(QString filterOrientation READ filterOrientation NOTIFY filterChanged)
+    Q_PROPERTY(int filterMinWidth READ filterMinWidth NOTIFY filterChanged)
+    Q_PROPERTY(bool filterOnlyHdr READ filterOnlyHdr NOTIFY filterChanged)
+    Q_PROPERTY(QString filterColorMode READ filterColorMode NOTIFY filterChanged)
+    Q_PROPERTY(int activeFacetCount READ activeFacetCount NOTIFY filterChanged)
+    Q_PROPERTY(bool canGoBack READ canGoBack NOTIFY historyChanged)
+    Q_PROPERTY(bool canGoForward READ canGoForward NOTIFY historyChanged)
+    Q_PROPERTY(QString searchScope READ searchScope NOTIFY snapshotChanged)
+    Q_PROPERTY(QString searchScopeLabel READ searchScopeLabel NOTIFY snapshotChanged)
+    Q_PROPERTY(int searchTotal READ searchTotal NOTIFY snapshotChanged)
+    Q_PROPERTY(QStringList searchIssues READ searchIssues NOTIFY snapshotChanged)
+    Q_PROPERTY(QString searchError READ searchError NOTIFY snapshotChanged)
+    Q_PROPERTY(double lastQueryMs READ lastQueryMs NOTIFY snapshotChanged)
+
+    Q_PROPERTY(bool lockConflictOpen READ lockConflictOpen NOTIFY lockConflictChanged)
+    Q_PROPERTY(QString lockConflictPath READ lockConflictPath NOTIFY lockConflictChanged)
+    Q_PROPERTY(QString lockConflictMessage READ lockConflictMessage NOTIFY lockConflictChanged)
+    Q_PROPERTY(QVariantMap lockConflictOwner READ lockConflictOwner NOTIFY lockConflictChanged)
+
+    Q_PROPERTY(int offlineRootCount READ offlineRootCount NOTIFY offlineStateChanged)
+    Q_PROPERTY(QVariantList offlineRoots READ offlineRoots NOTIFY offlineStateChanged)
+    Q_PROPERTY(int watcherCount READ watcherCount NOTIFY watcherStateChanged)
+    Q_PROPERTY(QString watcherSummary READ watcherSummary NOTIFY watcherStateChanged)
+    Q_PROPERTY(QString lastError READ lastError NOTIFY libraryStateChanged)
+    Q_PROPERTY(QString lastCheckpointSummary READ lastCheckpointSummary NOTIFY checkpointChanged)
+
+public:
+    explicit LibraryController(QObject* parent);
+    ~LibraryController() override;
+
+    static void setSingletonInstance(LibraryController* instance);
+    static LibraryController* create(QQmlEngine* qmlEngine, QJSEngine* jsEngine);
+
+    void initialize(EngineController* engineCtrl, MediaRegistry* mediaRegistry,
+                    AppShellController* shellCtrl, const QString& customConfigDir = QString(),
+                    bool autoOpen = true);
+    void shutdown();
+
+    Q_INVOKABLE void openLibrary(const QString& dbPath, bool readOnly = false,
+                                 bool forceTakeover = false);
+    Q_INVOKABLE void openLibraryDir(const QString& dirOrUrl);
+    Q_INVOKABLE void openReadOnlyAfterConflict();
+    Q_INVOKABLE void forceTakeoverAfterConflict();
+    Q_INVOKABLE void dismissLockConflict();
+    Q_INVOKABLE void closeLibrary();
+
+    Q_INVOKABLE void selectSection(const QString& section, const QString& folderId = QString());
+    Q_INVOKABLE void openSubfolder(const QString& folderId);
+    Q_INVOKABLE void recordRecentFolder(const QString& folderId);
+    Q_INVOKABLE QVariantList searchFolders(const QString& keyword, int limit = 30) const;
+    Q_INVOKABLE void selectSmartFolder(const QString& smartFolderId);
+    Q_INVOKABLE QString smartFolderQuery(const QString& smartFolderId) const;
+    Q_INVOKABLE void setSearchQuery(const QString& queryText);
+    Q_INVOKABLE void clearSearchQuery();
+    Q_INVOKABLE void setSimilarFilter(const QStringList& assetIds, const QString& label);
+    Q_INVOKABLE void clearSimilarFilter();
+    Q_INVOKABLE void bumpMediaRevisionAndRefresh();
+    Q_INVOKABLE void toggleFolderExpanded(const QString& folderId);
+    Q_INVOKABLE void setFolderExpanded(const QString& folderId, bool expanded);
+    Q_INVOKABLE void beginInlineCreateFolder(const QString& parentId = QString());
+    Q_INVOKABLE void cancelInlineCreateFolder();
+    Q_INVOKABLE void toggleTagFilter(const QString& tagId);
+    Q_INVOKABLE void clearTagFilters();
+    Q_INVOKABLE void setTagMatchMode(const QString& mode);
+    Q_INVOKABLE void setMinRating(int rating);
+    Q_INVOKABLE void setSort(const QString& field, const QString& order = QString());
+    Q_INVOKABLE void toggleSortOrder();
+    Q_INVOKABLE void shuffleGallery();
+    Q_INVOKABLE void toggleExtensionFilter(const QString& ext);
+    Q_INVOKABLE void setFilterOrientation(const QString& orientation);
+    Q_INVOKABLE void setFilterMinWidth(int minWidth);
+    Q_INVOKABLE void setFilterOnlyHdr(bool onlyHdr);
+    Q_INVOKABLE void setFilterColorMode(const QString& colorMode);
+    Q_INVOKABLE void clearVisualFacets();
+    Q_INVOKABLE void goBack();
+    Q_INVOKABLE void goForward();
+    Q_INVOKABLE QStringList assetIdsForIndices(const QVariantList& indices) const;
+    Q_INVOKABLE QString folderIdAtVisibleRow(int row) const;
+    Q_INVOKABLE QVariantMap folderInfoAtVisibleRow(int row) const;
+    Q_INVOKABLE int inlineDraftRowIndex() const;
+    Q_INVOKABLE void refreshSnapshot();
+    Q_INVOKABLE void reloadAllThumbnails();
+    Q_INVOKABLE void recomputeLayout(double containerWidth, int columns,
+                                     const QString& viewMode = QStringLiteral("masonry"),
+                                     double footerHeight = 44.0);
+    Q_INVOKABLE void refreshOffline(bool notifyUser = false);
+    Q_INVOKABLE void relocateRoot(const QString& rootId, const QString& newPathOrUrl);
+    Q_INVOKABLE void checkpointNow();
+    Q_INVOKABLE void startIndexedWatchers();
+    Q_INVOKABLE void stopAllWatchers();
+
+    Q_INVOKABLE QVariantMap assetAt(int index) const;
+    Q_INVOKABLE QVariantMap assetById(const QString& assetId) const;
+    Q_INVOKABLE QString urlToLocalPath(const QUrl& url) const;
+    Q_INVOKABLE QString defaultLibraryPath() const;
+
+    void notifyDataMutated();
+
+    // MasonrySourceBase 接口
+    [[nodiscard]] std::shared_ptr<const LayoutBuffer> buffer() const override { return m_buffer; }
+    [[nodiscard]] std::shared_ptr<const LayoutIndex> index() const override { return m_index; }
+    [[nodiscard]] QString thumbnailUrlForIndex(uint32_t itemIndex) const override;
+    [[nodiscard]] QString cardTitleForIndex(uint32_t itemIndex) const override;
+    [[nodiscard]] QString cardSubtitleForIndex(uint32_t itemIndex) const override;
+    [[nodiscard]] bool cardOfflineForIndex(uint32_t itemIndex) const override;
+    [[nodiscard]] QString cardAssetIdForIndex(uint32_t itemIndex) const override;
+    [[nodiscard]] QString cardHdrTypeForIndex(uint32_t itemIndex) const override;
+    [[nodiscard]] int cardRatingForIndex(uint32_t itemIndex) const override;
+    [[nodiscard]] QString cardExtForIndex(uint32_t itemIndex) const override;
+    [[nodiscard]] QStringList cardColorsForIndex(uint32_t itemIndex) const override;
+    [[nodiscard]] int cardThumbRevisionForIndex(uint32_t itemIndex) const override;
+    [[nodiscard]] int cardNaturalWidthForIndex(uint32_t itemIndex) const override;
+    [[nodiscard]] int cardNaturalHeightForIndex(uint32_t itemIndex) const override;
+
+    [[nodiscard]] bool libraryOpen() const noexcept { return m_libraryOpen; }
+    [[nodiscard]] bool readOnly() const noexcept { return m_readOnly; }
+    [[nodiscard]] bool busy() const noexcept { return m_busy; }
+    [[nodiscard]] QString currentDbPath() const { return m_currentDbPath; }
+    [[nodiscard]] QString libraryName() const { return m_libraryName; }
+    [[nodiscard]] QString libraryMode() const { return m_libraryMode; }
+    [[nodiscard]] QString activeSection() const { return m_activeSection; }
+    [[nodiscard]] QString activeFolderId() const { return m_activeFolderId; }
+    [[nodiscard]] QString activeSmartFolderId() const { return m_activeSmartFolderId; }
+    [[nodiscard]] QString activeSearchQuery() const { return m_activeSearchQuery; }
+    [[nodiscard]] bool searchActive() const noexcept {
+        return !m_activeSearchQuery.isEmpty() ||
+               (m_activeSection == QStringLiteral("smart") && !m_activeSmartFolderId.isEmpty());
+    }
+    [[nodiscard]] bool similarActive() const noexcept { return !m_similarAssetIds.isEmpty(); }
+    [[nodiscard]] QString similarLabel() const { return m_similarLabel; }
+    [[nodiscard]] int countAll() const noexcept { return m_countAll; }
+    [[nodiscard]] int countOrphans() const noexcept { return m_countOrphans; }
+    [[nodiscard]] int countUntagged() const noexcept { return m_countUntagged; }
+    [[nodiscard]] int countTrashed() const noexcept { return m_countTrashed; }
+    [[nodiscard]] int currentAssetCount() const noexcept { return static_cast<int>(m_assets.size()); }
+    [[nodiscard]] int currentSubfolderCount() const noexcept {
+        return static_cast<int>(m_currentSubfolders.size());
+    }
+    [[nodiscard]] QVariantList currentSubfolders() const { return m_currentSubfolders; }
+    [[nodiscard]] int totalFolderCount() const noexcept { return m_folderModel.totalFolders(); }
+    [[nodiscard]] QObject* folderModel() noexcept { return &m_folderModel; }
+    [[nodiscard]] bool inlineFolderCreateActive() const noexcept {
+        return m_folderModel.inlineCreateActive();
+    }
+    [[nodiscard]] QVariantList tags() const { return m_tags; }
+    [[nodiscard]] QVariantList smartFolders() const { return m_smartFolders; }
+    [[nodiscard]] QVariantList boards() const { return m_boards; }
+    [[nodiscard]] QVariantList flatFolders() const { return m_folderModel.allFoldersFlat(); }
+    [[nodiscard]] QVariantList recentFolders() const;
+    [[nodiscard]] QStringList activeTagIds() const { return m_activeTagIds; }
+    [[nodiscard]] QString tagMatchMode() const { return m_tagMatchMode; }
+    [[nodiscard]] int minRating() const noexcept { return m_minRating; }
+    [[nodiscard]] QString sortField() const { return m_sortField; }
+    [[nodiscard]] QString sortOrder() const { return m_sortOrder; }
+    [[nodiscard]] QStringList filterExtensions() const { return m_filterExtensions; }
+    [[nodiscard]] QString filterOrientation() const { return m_filterOrientation; }
+    [[nodiscard]] int filterMinWidth() const noexcept { return m_filterMinWidth; }
+    [[nodiscard]] bool filterOnlyHdr() const noexcept { return m_filterOnlyHdr; }
+    [[nodiscard]] QString filterColorMode() const { return m_filterColorMode; }
+    [[nodiscard]] int activeFacetCount() const noexcept;
+    [[nodiscard]] bool canGoBack() const noexcept { return m_historyIndex > 0; }
+    [[nodiscard]] bool canGoForward() const noexcept {
+        return m_historyIndex >= 0 && m_historyIndex + 1 < static_cast<int>(m_history.size());
+    }
+    [[nodiscard]] QString searchScope() const { return m_searchScope; }
+    [[nodiscard]] QString searchScopeLabel() const { return m_searchScopeLabel; }
+    [[nodiscard]] int searchTotal() const noexcept { return m_searchTotal; }
+    [[nodiscard]] QStringList searchIssues() const { return m_searchIssues; }
+    [[nodiscard]] QString searchError() const { return m_searchError; }
+    [[nodiscard]] double lastQueryMs() const noexcept { return m_lastQueryMs; }
+
+    [[nodiscard]] bool lockConflictOpen() const noexcept { return m_lockConflictOpen; }
+    [[nodiscard]] QString lockConflictPath() const { return m_lockConflictPath; }
+    [[nodiscard]] QString lockConflictMessage() const { return m_lockConflictMessage; }
+    [[nodiscard]] QVariantMap lockConflictOwner() const { return m_lockConflictOwner; }
+
+    [[nodiscard]] int offlineRootCount() const noexcept { return static_cast<int>(m_offlineRoots.size()); }
+    [[nodiscard]] QVariantList offlineRoots() const { return m_offlineRoots; }
+    [[nodiscard]] int watcherCount() const noexcept { return m_watcherCount; }
+    [[nodiscard]] QString watcherSummary() const { return m_watcherSummary; }
+    [[nodiscard]] QString lastError() const { return m_lastError; }
+    [[nodiscard]] QString lastCheckpointSummary() const { return m_lastCheckpointSummary; }
+
+signals:
+    void libraryStateChanged();
+    void busyChanged();
+    void filterChanged();
+    void historyChanged();
+    void snapshotChanged();
+    void subfoldersChanged();
+    void recentFoldersChanged();
+    void lockConflictChanged();
+    void offlineStateChanged();
+    void watcherStateChanged();
+    void checkpointChanged();
+    void inlineFolderCreateChanged();
+    void dataMutated();
+    void watchBatchReceived(const QString& rootId, int created, int restored, int markedOffline);
+
+private:
+    static void onWatchEventStatic(const char* eventType, const char* payloadJson, void* userData);
+    void handleWatchEventOnGui(const QByteArray& payloadJsonUtf8);
+    void handleThumbUpgraded(const QString& assetKey, int bucket, const QString& tier);
+    void handleShowSubfolderContentsChanged();
+    void requestSnapshot(bool includeMeta);
+    void refreshViewOnly();
+    void handleSnapshotPayload(const QJsonObject& obj);
+    QJsonObject buildSnapshotQueryObject(bool includeMeta = true) const;
+    void applySnapshotSearchMeta(const QJsonObject& obj, bool metaIncluded);
+    void resetFilterState();
+    NavHistoryEntry captureNavState() const;
+    void recordNavHistory();
+    void applyNavState(const NavHistoryEntry& st);
+    void rebuildLayoutFromAssets();
+    void registerAssetsToMediaRegistry();
+    void triggerStartupThumbPrewarm();
+    void resetIdleCheckpointTimer();
+    void saveLibraryState() const;
+    void loadRecentFoldersState();
+    QString loadSavedDbPath() const;
+    QString resolveStateFile(const QString& customConfigDir) const;
+    static QString dbStateKey(const QString& dbPath);
+    static QString normalizeLocalPath(const QString& input);
+
+    EngineController* m_engineCtrl = nullptr;
+    MediaRegistry* m_mediaRegistry = nullptr;
+    AppShellController* m_shellCtrl = nullptr;
+    QString m_stateFilePath;
+
+    FolderTreeModel m_folderModel;
+    QTimer m_idleCheckpointTimer;
+    QTimer m_watchRefreshDebounce;
+
+    std::vector<AssetCardRecord> m_assets;
+    QHash<QString, uint32_t> m_assetIndexById;
+    std::shared_ptr<LayoutBuffer> m_buffer;
+    std::shared_ptr<LayoutIndex> m_index;
+
+    double m_lastContainerWidth = 1040.0;
+    int m_lastColumns = 5;
+    QString m_lastViewMode = QStringLiteral("masonry");
+    double m_lastFooterHeight = 44.0;
+    double m_lastQueryMs = 0.0;
+    QElapsedTimer m_snapshotTimer;
+    int m_mediaRevision = 1;
+    uint64_t m_openSeq = 0;
+    uint64_t m_snapshotSeq = 0;
+    bool m_metaLoaded = false;
+    bool m_layoutUpToDate = false;
+    bool m_didStartupPrewarm = false;
+
+    bool m_libraryOpen = false;
+    bool m_readOnly = false;
+    bool m_busy = false;
+    QString m_currentDbPath;
+    QString m_libraryName = QStringLiteral("未打开素材库");
+    QString m_libraryMode = QStringLiteral("managed");
+    QString m_activeSection = QStringLiteral("all");
+    QString m_activeFolderId;
+    QString m_activeSmartFolderId;
+    QString m_activeSearchQuery;
+    QStringList m_similarAssetIds;
+    QString m_similarLabel;
+    QStringList m_activeTagIds;
+    QString m_tagMatchMode = QStringLiteral("or");
+    int m_minRating = 0;
+    QString m_sortField = QStringLiteral("importedAt");
+    QString m_sortOrder = QStringLiteral("desc");
+    uint64_t m_randomSeed = 42;
+    QStringList m_filterExtensions;
+    QString m_filterOrientation;
+    int m_filterMinWidth = 0;
+    bool m_filterOnlyHdr = false;
+    QString m_filterColorMode;
+    std::vector<NavHistoryEntry> m_history;
+    int m_historyIndex = -1;
+    bool m_restoringHistory = false;
+    QVariantList m_tags;
+    QVariantList m_smartFolders;
+    QVariantList m_boards;
+    QVariantList m_currentSubfolders;
+    QHash<QString, QStringList> m_recentFolderIdsByDb;
+    QString m_searchScope;
+    QString m_searchScopeLabel;
+    int m_searchTotal = 0;
+    QStringList m_searchIssues;
+    QString m_searchError;
+
+    int m_countAll = 0;
+    int m_countOrphans = 0;
+    int m_countUntagged = 0;
+    int m_countTrashed = 0;
+
+    bool m_lockConflictOpen = false;
+    QString m_lockConflictPath;
+    QString m_lockConflictMessage;
+    QVariantMap m_lockConflictOwner;
+
+    QVariantList m_offlineRoots;
+    int m_watcherCount = 0;
+    QString m_watcherSummary = QStringLiteral("未监听");
+    QString m_lastError;
+    QString m_lastCheckpointSummary;
+
+    static LibraryController* s_instance;
+};
+
+}  // namespace miaopic

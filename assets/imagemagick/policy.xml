@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<policymap>
+  <!-- 硬性资源天花板：单张畸形图最多占 512MB 内存，15 秒强杀 -->
+  <policy domain="resource" name="memory" value="512MiB"/>
+  <policy domain="resource" name="map" value="1GiB"/>
+  <policy domain="resource" name="disk" value="2GiB"/>
+  <policy domain="resource" name="area" value="256MP"/>
+  <policy domain="resource" name="width" value="65536"/>
+  <policy domain="resource" name="height" value="65536"/>
+  <policy domain="resource" name="thread" value="2"/>
+  <policy domain="resource" name="time" value="15"/>
+
+  <!-- 禁用所有外部 URL 与脚本类 Coder，杜绝恶意图片发起网络请求或执行命令 -->
+  <policy domain="coder" rights="none" pattern="{HTTP,HTTPS,FTP,URL,MVG,MSL,TEXT,LABEL,CAPTION,EPHEMERAL}"/>
+  <policy domain="path" rights="none" pattern="@*"/>
+</policymap>
