@@ -113,8 +113,10 @@ void CrispTextItem::componentComplete() {
     m_layoutDpr = resolveDpr();
     updateImplicitMetrics();
     m_glyphsDirty = true;
-    polish();
-    update();
+    if (isVisible()) {
+        polish();
+        update();
+    }
 }
 
 void CrispTextItem::geometryChange(const QRectF& newGeometry, const QRectF& oldGeometry) {
@@ -134,10 +136,20 @@ void CrispTextItem::geometryChange(const QRectF& newGeometry, const QRectF& oldG
 
 void CrispTextItem::itemChange(ItemChange change, const ItemChangeData& value) {
     QQuickItem::itemChange(change, value);
-    if (change == ItemVisibleHasChanged && value.boolValue && m_glyphsDirty &&
-        isComponentComplete()) {
-        polish();
-        update();
+    if (change == ItemVisibleHasChanged && value.boolValue && isComponentComplete()) {
+        const qreal dpr = resolveDpr();
+        const uint64_t liveGen = CrispGlyphAtlas::instance().generation();
+        const bool staleAtlas = (m_builtAtlasGen != 0 && m_builtAtlasGen != liveGen);
+        const bool staleDpr = (std::abs(dpr - m_layoutDpr) > 0.005);
+        if (staleDpr) {
+            m_layoutDpr = dpr;
+            updateImplicitMetrics();
+        }
+        if (m_glyphsDirty || staleAtlas || staleDpr) {
+            m_glyphsDirty = true;
+            polish();
+            update();
+        }
     }
 }
 
@@ -182,6 +194,10 @@ void CrispTextItem::handleDprMaybeChanged() {
 
 void CrispTextItem::handleAsyncRebuildRequest() {
     m_asyncRebuildPending.store(false, std::memory_order_release);
+    if (!isVisible()) {
+        m_glyphsDirty = true;
+        return;
+    }
     const qreal dpr = resolveDpr();
     if (std::abs(dpr - m_layoutDpr) > 0.005) {
         m_layoutDpr = dpr;
@@ -284,6 +300,14 @@ QSGNode* CrispTextItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* /
     const bool staleAtlas = (m_builtAtlasGen != 0 && m_builtAtlasGen != liveGen);
     const bool staleDpr = (std::abs(winDpr - m_layoutDpr) > 0.005);
 
+    if (!isVisible()) {
+        if (m_vertices.empty() || staleAtlas) {
+            delete oldNode;
+            return nullptr;
+        }
+        return oldNode;
+    }
+
     if ((staleAtlas || staleDpr || m_glyphsDirty) &&
         !m_asyncRebuildPending.exchange(true, std::memory_order_acq_rel)) {
         QMetaObject::invokeMethod(this, &CrispTextItem::handleAsyncRebuildRequest,
@@ -304,8 +328,10 @@ QSGNode* CrispTextItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* /
         return nullptr;
     }
 
+    bool createdNode = false;
     auto* node = static_cast<QSGGeometryNode*>(oldNode);
     if (node == nullptr) {
+        createdNode = true;
         node = new QSGGeometryNode();
         auto* geom = new QSGGeometry(QSGGeometry::defaultAttributes_TexturedPoint2D(),
                                      static_cast<int>(m_vertices.size()));
@@ -334,12 +360,21 @@ QSGNode* CrispTextItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* /
     }
 
     auto* mat = static_cast<SGCrispTextMaterial*>(node->material());
-    mat->setTexture(tex);
-    mat->setTextColor(m_color);
-    mat->setGamma(1.45f);
-    mat->setStemBoost(crispStemBoostForDpr(winDpr));
-    mat->setSnapToPixels(!transformed);
-    node->markDirty(QSGNode::DirtyMaterial);
+    const float nextGamma = 1.45f;
+    const float nextStemBoost = crispStemBoostForDpr(winDpr);
+    const bool nextSnap = !transformed;
+    const bool matChanged = createdNode || mat->texture() != tex || mat->textColor() != m_color ||
+                            std::abs(mat->gamma() - nextGamma) > 1e-4f ||
+                            std::abs(mat->stemBoost() - nextStemBoost) > 1e-4f ||
+                            mat->snapToPixels() != nextSnap;
+    if (matChanged) {
+        mat->setTexture(tex);
+        mat->setTextColor(m_color);
+        mat->setGamma(nextGamma);
+        mat->setStemBoost(nextStemBoost);
+        mat->setSnapToPixels(nextSnap);
+        node->markDirty(QSGNode::DirtyMaterial);
+    }
 
     return node;
 }

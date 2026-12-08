@@ -163,6 +163,9 @@ void FramelessWindowHelper::syncQtCustomMargins() {
         return;
     }
     const auto hwnd = reinterpret_cast<HWND>(m_hwnd);
+    if (IsIconic(hwnd) != FALSE) {
+        return;
+    }
     const UINT rawDpi = GetDpiForWindow(hwnd);
     const UINT dpi = rawDpi > 0 ? rawDpi : 96u;
     const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
@@ -361,6 +364,9 @@ bool FramelessWindowHelper::handleWin32Message(void* rawHwnd, unsigned int msg, 
         }
 
         case WM_SIZE: {
+            if (wParam == SIZE_MINIMIZED) {
+                return false;
+            }
             syncNativeMaximizedState();
             syncQtCustomMargins();
             return false;

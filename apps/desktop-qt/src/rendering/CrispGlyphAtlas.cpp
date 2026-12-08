@@ -32,22 +32,22 @@ public:
 
     void releaseRhiResources() {
         m_rhiTexture.reset();
+        m_retiredTextures.clear();
         m_size = QSize();
         m_uploadedGeneration = 0;
         m_uploadedDirtyCursor = 0;
     }
 
     void commitTextureOperations(QRhi* rhi, QRhiResourceUpdateBatch* resourceUpdates) override {
-        if (m_atlas == nullptr || rhi == nullptr || resourceUpdates == nullptr) {
-            return;
-        }
-        m_atlas->uploadToRhi(rhi, resourceUpdates, m_rhiTexture, m_size, m_uploadedGeneration,
-                             m_uploadedDirtyCursor);
+        if (m_atlas == nullptr || rhi == nullptr || resourceUpdates == nullptr) return;
+        m_atlas->uploadToRhi(rhi, resourceUpdates, m_rhiTexture, m_retiredTextures, m_size,
+                             m_uploadedGeneration, m_uploadedDirtyCursor);
     }
 
 private:
     CrispGlyphAtlas* m_atlas = nullptr;
     std::unique_ptr<QRhiTexture> m_rhiTexture;
+    std::vector<std::unique_ptr<QRhiTexture>> m_retiredTextures;
     QSize m_size;
     uint64_t m_uploadedGeneration = 0;
     size_t m_uploadedDirtyCursor = 0;
@@ -63,19 +63,12 @@ public:
     }
 
     qint64 comparisonKey() const override { return reinterpret_cast<qint64>(this); }
-    QRhiTexture* rhiTexture() const override {
-        return m_primary != nullptr ? m_primary->rhiTexture() : nullptr;
-    }
-    QSize textureSize() const override {
-        return m_primary != nullptr ? m_primary->textureSize() : QSize();
-    }
+    QRhiTexture* rhiTexture() const override { return m_primary ? m_primary->rhiTexture() : nullptr; }
+    QSize textureSize() const override { return m_primary ? m_primary->textureSize() : QSize(); }
     bool hasAlphaChannel() const override { return true; }
     bool hasMipmaps() const override { return false; }
-
-    void commitTextureOperations(QRhi* rhi, QRhiResourceUpdateBatch* resourceUpdates) override {
-        if (m_primary != nullptr) {
-            m_primary->commitTextureOperations(rhi, resourceUpdates);
-        }
+    void commitTextureOperations(QRhi* rhi, QRhiResourceUpdateBatch* updates) override {
+        if (m_primary) m_primary->commitTextureOperations(rhi, updates);
     }
 
 private:
@@ -93,14 +86,19 @@ CrispGlyphAtlas::CrispGlyphAtlas() {
 }
 
 CrispGlyphAtlas::~CrispGlyphAtlas() {
-    QMutexLocker locker(&m_windowsMutex);
-    for (auto& [win, entry] : m_windows) {
-        Q_UNUSED(win);
-        if (entry.nearest) {
-            entry.nearest->releaseRhiResources();
+    std::vector<QMetaObject::Connection> conns;
+    std::unordered_map<QQuickWindow*, WindowEntry> drained;
+    {
+        QMutexLocker locker(&m_windowsMutex);
+        for (auto& [win, entry] : m_windows) {
+            Q_UNUSED(win);
+            if (entry.invalidatedConn) conns.push_back(entry.invalidatedConn);
+            if (entry.destroyedConn) conns.push_back(entry.destroyedConn);
+            if (entry.nearest) entry.nearest->releaseRhiResources();
         }
+        drained = std::move(m_windows);
     }
-    m_windows.clear();
+    for (const auto& c : conns) QObject::disconnect(c);
 }
 
 void CrispGlyphAtlas::resetAtlasLocked(uint32_t newSize) {
@@ -291,37 +289,49 @@ CrispCachedGlyph CrispGlyphAtlas::insertBitmap(const CrispGlyphKey& key, const Q
 
 QSGTexture* CrispGlyphAtlas::textureForWindow(QQuickWindow* window,
                                               QSGTexture::Filtering filtering) {
-    if (window == nullptr) {
-        return nullptr;
+    if (window == nullptr) return nullptr;
+    QSGTexture* result = nullptr;
+    bool newlyInserted = false;
+    {
+        QMutexLocker locker(&m_windowsMutex);
+        auto it = m_windows.find(window);
+        if (it == m_windows.end()) {
+            WindowEntry entry;
+            entry.nearest = std::make_unique<CrispAtlasTexture>(this);
+            entry.linear = std::make_unique<CrispAtlasLinearProxy>(entry.nearest.get());
+            it = m_windows.emplace(window, std::move(entry)).first;
+            newlyInserted = true;
+        }
+        result = (filtering == QSGTexture::Linear)
+                     ? static_cast<QSGTexture*>(it->second.linear.get())
+                     : static_cast<QSGTexture*>(it->second.nearest.get());
     }
-    QMutexLocker locker(&m_windowsMutex);
-    auto it = m_windows.find(window);
-    if (it == m_windows.end()) {
-        WindowEntry entry;
-        entry.nearest = std::make_unique<CrispAtlasTexture>(this);
-        entry.linear = std::make_unique<CrispAtlasLinearProxy>(entry.nearest.get());
-        auto [inserted, ok] = m_windows.emplace(window, std::move(entry));
-        Q_UNUSED(ok);
-        it = inserted;
-
-        QObject::connect(
+    if (newlyInserted) {
+        // 在锁外连接 Qt 信号，彻底避免与 Qt 内部 SignalSlotLock 形成跨线程锁序反转
+        QMetaObject::Connection invConn = QObject::connect(
             window, &QQuickWindow::sceneGraphInvalidated, window,
             [this, window]() { releaseWindow(window); }, Qt::DirectConnection);
-        QObject::connect(window, &QObject::destroyed, window,
-                         [this, window]() { releaseWindow(window); });
+        QMetaObject::Connection dstConn = QObject::connect(
+            window, &QObject::destroyed, window, [this, window]() { releaseWindow(window); });
+        QMutexLocker locker(&m_windowsMutex);
+        if (auto it = m_windows.find(window); it != m_windows.end()) {
+            it->second.invalidatedConn = invConn;
+            it->second.destroyedConn = dstConn;
+        } else {
+            locker.unlock();
+            QObject::disconnect(invConn);
+            QObject::disconnect(dstConn);
+        }
     }
-    return (filtering == QSGTexture::Linear) ? static_cast<QSGTexture*>(it->second.linear.get())
-                                             : static_cast<QSGTexture*>(it->second.nearest.get());
+    return result;
 }
 
 void CrispGlyphAtlas::uploadToRhi(QRhi* rhi, QRhiResourceUpdateBatch* updates,
-                                  std::unique_ptr<QRhiTexture>& textureSlot, QSize& uploadedSize,
-                                  uint64_t& uploadedGeneration,
+                                  std::unique_ptr<QRhiTexture>& textureSlot,
+                                  std::vector<std::unique_ptr<QRhiTexture>>& retiredTextures,
+                                  QSize& uploadedSize, uint64_t& uploadedGeneration,
                                   size_t& uploadedDirtyCursor) const {
-    if (rhi == nullptr || updates == nullptr) {
-        return;
-    }
-
+    if (rhi == nullptr || updates == nullptr) return;
     QMutexLocker locker(&m_atlasMutex);
     const QSize targetSize(static_cast<int>(m_size), static_cast<int>(m_size));
     const bool needFull = !textureSlot || (uploadedSize != targetSize) ||
@@ -329,11 +339,11 @@ void CrispGlyphAtlas::uploadToRhi(QRhi* rhi, QRhiResourceUpdateBatch* updates,
                           (uploadedDirtyCursor > m_dirtyRects.size());
 
     if (needFull) {
-        textureSlot.reset(rhi->newTexture(QRhiTexture::R8, targetSize, 1, QRhiTexture::Flags{}));
-        if (!textureSlot || !textureSlot->create()) {
-            textureSlot.reset();
-            return;
-        }
+        std::unique_ptr<QRhiTexture> nextTex(
+            rhi->newTexture(QRhiTexture::R8, targetSize, 1, QRhiTexture::Flags{}));
+        if (!nextTex || !nextTex->create()) return;
+        if (textureSlot) retiredTextures.push_back(std::move(textureSlot));
+        textureSlot = std::move(nextTex);
         uploadedSize = targetSize;
         uploadedGeneration = m_generation;
         uploadedDirtyCursor = m_dirtyRects.size();
@@ -348,10 +358,7 @@ void CrispGlyphAtlas::uploadToRhi(QRhi* rhi, QRhiResourceUpdateBatch* updates,
         return;
     }
 
-    if (uploadedDirtyCursor == m_dirtyRects.size()) {
-        return;
-    }
-
+    if (uploadedDirtyCursor == m_dirtyRects.size()) return;
     for (size_t i = uploadedDirtyCursor; i < m_dirtyRects.size(); ++i) {
         const CrispDirtyRect r = m_dirtyRects[i];
         if (r.w == 0 || r.h == 0 || static_cast<uint32_t>(r.x) + r.w > m_size ||
@@ -365,7 +372,6 @@ void CrispGlyphAtlas::uploadToRhi(QRhi* rhi, QRhiResourceUpdateBatch* updates,
                 m_pixels.data() + static_cast<size_t>(r.y + row) * m_size + r.x;
             std::memcpy(dst + static_cast<size_t>(row) * r.w, srcRow, r.w);
         }
-
         QRhiTextureSubresourceUploadDescription desc(sub);
         desc.setSourceSize(QSize(r.w, r.h));
         desc.setDestinationTopLeft(QPoint(r.x, r.y));
@@ -376,14 +382,20 @@ void CrispGlyphAtlas::uploadToRhi(QRhi* rhi, QRhiResourceUpdateBatch* updates,
 }
 
 void CrispGlyphAtlas::releaseWindow(QQuickWindow* window) {
-    QMutexLocker locker(&m_windowsMutex);
-    auto it = m_windows.find(window);
-    if (it != m_windows.end()) {
-        if (it->second.nearest) {
-            it->second.nearest->releaseRhiResources();
+    WindowEntry entry;
+    bool found = false;
+    {
+        QMutexLocker locker(&m_windowsMutex);
+        if (auto it = m_windows.find(window); it != m_windows.end()) {
+            entry = std::move(it->second);
+            m_windows.erase(it);
+            found = true;
         }
-        m_windows.erase(it);
     }
+    if (!found) return;
+    if (entry.invalidatedConn) QObject::disconnect(entry.invalidatedConn);
+    if (entry.destroyedConn) QObject::disconnect(entry.destroyedConn);
+    if (entry.nearest) entry.nearest->releaseRhiResources();
 }
 
 }  // namespace miaopic

@@ -545,18 +545,37 @@ fn ps_escape(s: &str) -> String {
     s.replace('\'', "''")
 }
 
-/// 卸载退出后仅延迟清理卸载器自身与 `install-manifest.json`，并仅当安装目录完全为空时移除空目录。
+/// 卸载退出后仅延迟清理卸载器自身、`install-manifest.json` 以及运行期被卸载器锁定的同目录 MSVC CRT DLL，
+/// 并仅当安装目录完全为空时移除空目录。
 ///
 /// 安全红线：严禁对安装目录使用 `Remove-Item -Recurse`，防止误删用户放在同目录内的素材库或个人文件。
 pub fn schedule_cleanup_dir(install_dir: &Path) {
+    const DEFERRED_FILES: &[&str] = &[
+        UNINSTALLER_EXE_NAME,
+        INSTALL_MANIFEST_NAME,
+        "vcruntime140.dll",
+        "vcruntime140_1.dll",
+        "msvcp140.dll",
+        "msvcp140_1.dll",
+        "msvcp140_2.dll",
+    ];
     let dir_escaped = ps_escape(&install_dir.to_string_lossy());
-    let uninst_escaped = ps_escape(&install_dir.join(UNINSTALLER_EXE_NAME).to_string_lossy());
-    let manifest_escaped = ps_escape(&install_dir.join(INSTALL_MANIFEST_NAME).to_string_lossy());
+    let file_literals = DEFERRED_FILES
+        .iter()
+        .map(|name| format!("'{}'", ps_escape(&install_dir.join(name).to_string_lossy())))
+        .collect::<Vec<_>>()
+        .join(", ");
     let script = format!(
-        "for ($i = 0; $i -lt 24; $i++) {{\n\
-         if (Test-Path -LiteralPath '{uninst_escaped}') {{ Remove-Item -LiteralPath '{uninst_escaped}' -Force -ErrorAction SilentlyContinue }}\n\
-         if (Test-Path -LiteralPath '{manifest_escaped}') {{ Remove-Item -LiteralPath '{manifest_escaped}' -Force -ErrorAction SilentlyContinue }}\n\
-         if (-not (Test-Path -LiteralPath '{uninst_escaped}')) {{ break }}\n\
+        "$targets = @({file_literals})\n\
+         for ($i = 0; $i -lt 24; $i++) {{\n\
+         $left = 0\n\
+         foreach ($f in $targets) {{\n\
+         if (Test-Path -LiteralPath $f) {{\n\
+         Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue\n\
+         if (Test-Path -LiteralPath $f) {{ $left++ }}\n\
+         }}\n\
+         }}\n\
+         if ($left -eq 0) {{ break }}\n\
          Start-Sleep -Milliseconds 250\n\
          }}\n\
          if (Test-Path -LiteralPath '{dir_escaped}') {{\n\

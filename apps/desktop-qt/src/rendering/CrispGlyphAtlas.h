@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QImage>
+#include <QMetaObject>
 #include <QMutex>
 #include <QPointF>
 #include <QSGTexture>
@@ -105,8 +106,10 @@ public:
 
     /// 供 CrispAtlasTexture::commitTextureOperations 调用：执行全量或脏矩形增量上传。
     void uploadToRhi(QRhi* rhi, QRhiResourceUpdateBatch* updates,
-                     std::unique_ptr<QRhiTexture>& textureSlot, QSize& uploadedSize,
-                     uint64_t& uploadedGeneration, size_t& uploadedDirtyCursor) const;
+                     std::unique_ptr<QRhiTexture>& textureSlot,
+                     std::vector<std::unique_ptr<QRhiTexture>>& retiredTextures,
+                     QSize& uploadedSize, uint64_t& uploadedGeneration,
+                     size_t& uploadedDirtyCursor) const;
 
     void releaseWindow(QQuickWindow* window);
 
@@ -123,6 +126,8 @@ private:
     struct WindowEntry {
         std::unique_ptr<CrispAtlasTexture> nearest;
         std::unique_ptr<CrispAtlasLinearProxy> linear;
+        QMetaObject::Connection invalidatedConn;
+        QMetaObject::Connection destroyedConn;
     };
 
     void resetAtlasLocked(uint32_t newSize);
