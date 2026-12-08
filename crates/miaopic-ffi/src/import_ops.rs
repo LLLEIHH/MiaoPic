@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use miaopic_core::db::conn::{Db, OpenMode};
+use miaopic_core::db::pool;
 use miaopic_core::import::types::{DuplicatePolicy, ImportProgress, ProgressSink};
 use miaopic_core::import::{
-    ensure_images_dir, plan_import, run_import, ImportMode, ImportOptions, TaskRegistry,
+    ensure_images_dir, plan_import, run_import_pooled, ImportMode, ImportOptions, TaskRegistry,
 };
 use serde::{Deserialize, Serialize};
 
@@ -258,42 +258,27 @@ fn run_batch_import_job(
     };
     let skipped_in_plan = plan.skipped_total();
 
-    let mut db = match Db::open(db_path, OpenMode::ReadWrite) {
-        Ok(d) => d,
+    let (root_id, root_path, copy_to_target_folder) = match pool::with_rw(db_path, |db| {
+        if mode == ImportMode::Indexed && requested_root_id.is_none() {
+            if let Some(idx_root) =
+                miaopic_core::db::indexed_fs::primary_indexed_root(db.conn(), db_path)?
+            {
+                return Ok((idx_root.id, PathBuf::from(idx_root.root_path), true));
+            }
+            let (rid, rp) = resolve_or_create_root(db, db_path, mode, None, paths)?;
+            Ok((rid, rp, false))
+        } else {
+            let (rid, rp) =
+                resolve_or_create_root(db, db_path, mode, requested_root_id.as_deref(), paths)?;
+            Ok((rid, rp, false))
+        }
+    }) {
+        Ok(v) => v,
         Err(err) => return MiaoFfiResult::from_core_error(&err),
     };
 
-    let (root_id, root_path, copy_to_target_folder) =
-        if mode == ImportMode::Indexed && requested_root_id.is_none() {
-            match miaopic_core::db::indexed_fs::primary_indexed_root(db.conn(), db_path) {
-                Ok(Some(idx_root)) => (idx_root.id, PathBuf::from(idx_root.root_path), true),
-                Ok(None) => {
-                    match resolve_or_create_root(&db, db_path, mode, None, paths) {
-                        Ok((rid, rp)) => (rid, rp, false),
-                        Err(err) => {
-                            let _ = db.close();
-                            return MiaoFfiResult::from_core_error(&err);
-                        }
-                    }
-                }
-                Err(err) => {
-                    let _ = db.close();
-                    return MiaoFfiResult::from_core_error(&err);
-                }
-            }
-        } else {
-            match resolve_or_create_root(&db, db_path, mode, requested_root_id.as_deref(), paths) {
-                Ok((rid, rp)) => (rid, rp, false),
-                Err(err) => {
-                    let _ = db.close();
-                    return MiaoFfiResult::from_core_error(&err);
-                }
-            }
-        };
-
     if mode == ImportMode::Managed {
         if let Err(err) = ensure_images_dir(&root_path) {
-            let _ = db.close();
             return MiaoFfiResult::from_core_error(&err);
         }
     }
@@ -308,8 +293,7 @@ fn run_batch_import_job(
         copy_to_target_folder,
     };
 
-    let res = run_import(db.conn_mut(), &plan, &opts, Some(cancel_token), sink, task_id);
-    let _ = db.close();
+    let res = run_import_pooled(db_path, &plan, &opts, Some(cancel_token), sink, task_id);
 
     match res {
         Ok(o) => json_ok(&BatchImportResultDto {

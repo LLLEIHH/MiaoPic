@@ -7,24 +7,11 @@
 #include <cstring>
 
 #include "providers/MediaRegistry.h"
+#include "rendering/HdrUniformMath.h"
 
 namespace miaopic {
 
 namespace {
-
-struct alignas(16) HdrImageUniformBlock {
-    float matrix[16];      // offset 0  (64B)
-    float opacity;         // offset 64 (4B)
-    float exposureEv;      // offset 68 (4B)
-    float maxNits;         // offset 72 (4B)
-    float hdrHeadroom;     // offset 76 (4B)
-    int32_t toneMapMode;   // offset 80 (4B)
-    int32_t hdrKind;       // offset 84 (4B)
-    float sdrScale;        // offset 88 (4B)
-    int32_t hdrOutputMode; // offset 92 (4B) -> total 96B
-};
-
-static_assert(sizeof(HdrImageUniformBlock) == 96, "std140 uniform 块必须严格为 96 字节");
 
 class SGHdrImageMaterialShader final : public QSGMaterialShader {
 public:
@@ -41,12 +28,12 @@ public:
         auto* oldMat = static_cast<SGHdrImageMaterial*>(oldMaterial);
 
         QByteArray* buf = state.uniformData();
-        if (buf == nullptr || buf->size() < static_cast<qsizetype>(sizeof(HdrImageUniformBlock))) {
+        if (buf == nullptr || buf->size() < static_cast<qsizetype>(sizeof(HdrUniformBlock))) {
             return false;
         }
 
         bool changed = false;
-        auto* ubo = reinterpret_cast<HdrImageUniformBlock*>(buf->data());
+        auto* ubo = reinterpret_cast<HdrUniformBlock*>(buf->data());
 
         if (state.isMatrixDirty() || oldMat == nullptr) {
             const QMatrix4x4 m = state.combinedMatrix();
@@ -70,6 +57,11 @@ public:
             ubo->hdrKind = mat->hdrKind();
             ubo->sdrScale = mat->sdrScale();
             ubo->hdrOutputMode = mat->hdrOutputMode();
+            fillBt2390Uniforms(*ubo);
+            ubo->solidColor[0] = 0.0f;
+            ubo->solidColor[1] = 0.0f;
+            ubo->solidColor[2] = 0.0f;
+            ubo->solidColor[3] = 0.0f;
             changed = true;
         }
         return changed;
@@ -204,6 +196,18 @@ QSGMaterialShader* SGHdrImageMaterial::createShader(
     return new SGHdrImageMaterialShader();
 }
 
+namespace {
+inline int compareFloatStrict(float a, float b) noexcept {
+    if (a == b) return 0;  // +0.0f 与 -0.0f 视为相等
+    const bool aNan = std::isnan(a);
+    const bool bNan = std::isnan(b);
+    if (aNan || bNan) {
+        return (aNan == bNan) ? 0 : (aNan ? 1 : -1);
+    }
+    return a < b ? -1 : 1;
+}
+}  // namespace
+
 int SGHdrImageMaterial::compare(const QSGMaterial* other) const {
     const auto* o = static_cast<const SGHdrImageMaterial*>(other);
     const qint64 k1 = m_texture != nullptr ? m_texture->comparisonKey() : 0;
@@ -217,20 +221,20 @@ int SGHdrImageMaterial::compare(const QSGMaterial* other) const {
     if (m_hdrKind != o->m_hdrKind) {
         return m_hdrKind < o->m_hdrKind ? -1 : 1;
     }
-    if (std::abs(m_exposureEv - o->m_exposureEv) > 1e-4f) {
-        return m_exposureEv < o->m_exposureEv ? -1 : 1;
+    if (const int c = compareFloatStrict(m_exposureEv, o->m_exposureEv); c != 0) {
+        return c;
     }
-    if (std::abs(m_maxNits - o->m_maxNits) > 1e-2f) {
-        return m_maxNits < o->m_maxNits ? -1 : 1;
+    if (const int c = compareFloatStrict(m_maxNits, o->m_maxNits); c != 0) {
+        return c;
     }
-    if (std::abs(m_hdrHeadroom - o->m_hdrHeadroom) > 1e-4f) {
-        return m_hdrHeadroom < o->m_hdrHeadroom ? -1 : 1;
+    if (const int c = compareFloatStrict(m_hdrHeadroom, o->m_hdrHeadroom); c != 0) {
+        return c;
     }
     if (m_hdrOutputMode != o->m_hdrOutputMode) {
         return m_hdrOutputMode < o->m_hdrOutputMode ? -1 : 1;
     }
-    if (std::abs(m_sdrScale - o->m_sdrScale) > 1e-4f) {
-        return m_sdrScale < o->m_sdrScale ? -1 : 1;
+    if (const int c = compareFloatStrict(m_sdrScale, o->m_sdrScale); c != 0) {
+        return c;
     }
     return 0;
 }

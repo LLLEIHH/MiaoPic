@@ -24,6 +24,8 @@ pub struct PsdBuilder {
     negative_layer_count: bool,
     /// 内嵌 ICC
     icc: Option<Vec<u8>>,
+    /// 额外填充到 Layer and Mask 段的占位字节数（用于验证 seek 跳过大体积图层区）
+    extra_layer_padding: usize,
 }
 
 /// 像素数据来源。
@@ -53,6 +55,7 @@ impl PsdBuilder {
             with_alpha: false,
             negative_layer_count: false,
             icc: None,
+            extra_layer_padding: 0,
         }
     }
 
@@ -112,6 +115,12 @@ impl PsdBuilder {
         self
     }
 
+    /// 在 Layer and Mask 段追加大量无效占位数据，模拟百 MB 多图层 PSD 的图层体量。
+    pub fn with_extra_layer_padding(mut self, padding_bytes: usize) -> Self {
+        self.extra_layer_padding = padding_bytes;
+        self
+    }
+
     /// 生成完整的 PSD 字节流。
     pub fn build(self) -> Vec<u8> {
         let bps = (self.depth as usize) / 8;
@@ -165,6 +174,9 @@ impl PsdBuilder {
         layer.extend_from_slice(&count.to_be_bytes()); // layer_count
         layer.extend_from_slice(&0u32.to_be_bytes()); // channel image data len
         layer.extend_from_slice(&0u32.to_be_bytes()); // global layer mask len
+        if self.extra_layer_padding > 0 {
+            layer.resize(layer.len() + self.extra_layer_padding, 0xAB);
+        }
         out.extend_from_slice(&(layer.len() as u32).to_be_bytes());
         out.extend_from_slice(&layer);
 

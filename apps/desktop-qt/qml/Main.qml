@@ -11,8 +11,8 @@ Window {
     property string activeRailTab: "all"
     property string lastFocusScope: "gallery"
     property bool libraryManagerModalOpen: false
-    property bool shortcutsModalOpen: false
-    property string shortcutsModalTab: "appearance"
+    property bool preferencesModalOpen: false
+    property string preferencesModalTab: "appearance"
     property bool pluginModalOpen: false
     property bool syncModalOpen: false
     property bool importModalOpen: false
@@ -29,7 +29,7 @@ Window {
     property bool boardLoaderWarm: false
     property bool boardSpaceHeld: false
 
-    readonly property bool anyModalOpen: root.shortcutsModalOpen || root.pluginModalOpen
+    readonly property bool anyModalOpen: root.preferencesModalOpen || root.pluginModalOpen
         || root.syncModalOpen || root.libraryManagerModalOpen || root.importModalOpen
         || root.duplicateStudioOpen || root.insightsModalOpen || root.batchExportModalOpen
         || root.trashConfirmOpen || root.folderDeleteConfirmOpen || root.folderDissolveConfirmOpen
@@ -65,11 +65,7 @@ Window {
         AppShellController.hueExplorerOpen = false
         AppShellController.filterBarOpen = false
         topSearchHud.clearOmniBar()
-        LibraryController.clearSimilarFilter()
-        LibraryController.clearVisualFacets()
-        LibraryController.clearTagFilters()
-        LibraryController.setMinRating(0)
-        LibraryController.selectSection("all")
+        LibraryController.resetAllFilters()
     }
 
     function applyQuickRating(stars: int): void {
@@ -132,57 +128,57 @@ Window {
         }
     }
 
-    // ---- 全局键盘快捷键契约（输入文本或弹窗打开时自动避让） ----
-    Shortcut { sequence: "Ctrl+P"; enabled: !root.anyModalOpen || commandPalette.open; onActivated: commandPalette.openPalette() }
-    Shortcut { sequence: "J"; enabled: !root.anyModalOpen && !root.isEditingText() && !lightbox.open; onActivated: commandPalette.openPalette() }
-    Shortcut { sequence: "Alt+Left"; enabled: !root.anyModalOpen && !lightbox.open && root.pageIndex() === 0; onActivated: LibraryController.goBack() }
-    Shortcut { sequence: "Alt+Right"; enabled: !root.anyModalOpen && !lightbox.open && root.pageIndex() === 0; onActivated: LibraryController.goForward() }
-    Shortcut { sequence: "T"; enabled: !root.anyModalOpen && !root.isEditingText(); onActivated: Theme.toggleTheme() }
-    Shortcut { sequence: "Ctrl+K"; enabled: !root.anyModalOpen; onActivated: { if (lightbox.open) lightbox.close(); topSearchHud.focusOmniBar() } }
-    Shortcut { sequence: "/"; enabled: !root.anyModalOpen && !root.isEditingText() && !lightbox.open; onActivated: topSearchHud.focusOmniBar() }
+    // ---- 全局键盘快捷键契约（绑定至 ShortcutRegistry 单一真相源；输入文本或弹窗打开时自动避让） ----
+    Shortcut { sequence: ShortcutRegistry.seqCommandPalette; enabled: !root.anyModalOpen || commandPalette.open; onActivated: commandPalette.openPalette() }
+    Shortcut { sequence: ShortcutRegistry.seqCommandPaletteAlt; enabled: !root.anyModalOpen && !root.isEditingText() && !lightbox.open; onActivated: commandPalette.openPalette() }
+    Shortcut { sequence: ShortcutRegistry.seqNavBack; enabled: !root.anyModalOpen && !lightbox.open && root.pageIndex() === 0; onActivated: LibraryController.goBack() }
+    Shortcut { sequence: ShortcutRegistry.seqNavForward; enabled: !root.anyModalOpen && !lightbox.open && root.pageIndex() === 0; onActivated: LibraryController.goForward() }
+    Shortcut { sequence: ShortcutRegistry.seqToggleTheme; enabled: !root.anyModalOpen && !root.isEditingText(); onActivated: Theme.toggleTheme() }
+    Shortcut { sequence: ShortcutRegistry.seqSearchFocus; enabled: !root.anyModalOpen; onActivated: { if (lightbox.open) lightbox.close(); topSearchHud.focusOmniBar() } }
+    Shortcut { sequence: ShortcutRegistry.seqSearchFocusAlt; enabled: !root.anyModalOpen && !root.isEditingText() && !lightbox.open; onActivated: topSearchHud.focusOmniBar() }
     Shortcut {
-        sequence: "B"
+        sequence: ShortcutRegistry.seqToggleSidebar
         enabled: !root.anyModalOpen && !root.isEditingText()
         onActivated: {
             if (lightbox.open) lightbox.cycleBg()
             else AppShellController.toggleSidebar()
         }
     }
-    Shortcut { sequence: "["; enabled: !root.anyModalOpen && !root.isEditingText() && !lightbox.open; onActivated: AppShellController.toggleSidebar() }
-    Shortcut { sequence: "I"; enabled: !root.anyModalOpen && !root.isEditingText(); onActivated: AppShellController.toggleInspector() }
+    Shortcut { sequence: ShortcutRegistry.seqToggleSidebarAlt; enabled: !root.anyModalOpen && !root.isEditingText() && !lightbox.open; onActivated: AppShellController.toggleSidebar() }
+    Shortcut { sequence: ShortcutRegistry.seqToggleInspector; enabled: !root.anyModalOpen && !root.isEditingText(); onActivated: AppShellController.toggleInspector() }
     Shortcut {
-        sequence: "Ctrl+C"
+        sequence: ShortcutRegistry.seqCopyBitmap
         enabled: !root.anyModalOpen && !root.isEditingText() && root.pageIndex() === 0
         onActivated: {
             if (lightbox.open && lightbox.currentAssetId.length > 0) TransferController.copyBitmapToClipboard(lightbox.currentAssetId)
             else if (galleryView.selectedAssetIds && galleryView.selectedAssetIds.length > 0) TransferController.copyBitmapToClipboard(galleryView.selectedAssetIds[0])
         }
     }
-    Shortcut { sequence: "Ctrl+V"; enabled: !root.anyModalOpen && !root.isEditingText() && root.pageIndex() === 0 && !lightbox.open; onActivated: ImportController.pasteFromClipboard() }
-    Shortcut { sequence: "Ctrl+A"; enabled: !root.anyModalOpen && !root.isEditingText() && root.pageIndex() === 0 && !lightbox.open; onActivated: galleryView.selectAll() }
-    Shortcut { sequence: "Space"; enabled: !root.anyModalOpen && !root.isEditingText() && root.pageIndex() === 0; onActivated: lightbox.open ? lightbox.close() : root.openLightboxAtSelection() }
-    Shortcut { sequence: "Left"; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.prev() }
-    Shortcut { sequence: "Right"; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.next() }
-    Shortcut { sequence: "H"; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.mirrorX = !lightbox.mirrorX }
-    Shortcut { sequence: "Shift+H"; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.mirrorY = !lightbox.mirrorY }
-    Shortcut { sequence: "R"; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.rotateCw() }
-    Shortcut { sequence: "Shift+R"; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.rotateCcw() }
-    Shortcut { sequence: "G"; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.cycleGrid() }
-    Shortcut { sequence: "V"; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.grayscaleMode = !lightbox.grayscaleMode }
-    Shortcut { sequence: "C"; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.toggleEyedropper() }
-    Shortcut { sequence: "A"; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.toggleAnnotate() }
-    Shortcut { sequence: "P"; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.toggleSlideshow() }
-    Shortcut { sequence: "L"; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.lockZoom = !lightbox.lockZoom }
+    Shortcut { sequence: ShortcutRegistry.seqPasteImport; enabled: !root.anyModalOpen && !root.isEditingText() && root.pageIndex() === 0 && !lightbox.open; onActivated: ImportController.pasteFromClipboard() }
+    Shortcut { sequence: ShortcutRegistry.seqSelectAll; enabled: !root.anyModalOpen && !root.isEditingText() && root.pageIndex() === 0 && !lightbox.open; onActivated: galleryView.selectAll() }
+    Shortcut { sequence: ShortcutRegistry.seqOpenLightbox; enabled: !root.anyModalOpen && !root.isEditingText() && root.pageIndex() === 0; onActivated: lightbox.open ? lightbox.close() : root.openLightboxAtSelection() }
+    Shortcut { sequence: ShortcutRegistry.seqLightboxPrev; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.prev() }
+    Shortcut { sequence: ShortcutRegistry.seqLightboxNext; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.next() }
+    Shortcut { sequence: ShortcutRegistry.seqLightboxMirrorX; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.toggleMirrorX() }
+    Shortcut { sequence: ShortcutRegistry.seqLightboxMirrorY; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.toggleMirrorY() }
+    Shortcut { sequence: ShortcutRegistry.seqLightboxRotateCw; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.rotateCw() }
+    Shortcut { sequence: ShortcutRegistry.seqLightboxRotateCcw; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.rotateCcw() }
+    Shortcut { sequence: ShortcutRegistry.seqLightboxGrid; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.cycleGrid() }
+    Shortcut { sequence: ShortcutRegistry.seqLightboxGrayscale; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.toggleGrayscale() }
+    Shortcut { sequence: ShortcutRegistry.seqLightboxEyedropper; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.toggleEyedropper() }
+    Shortcut { sequence: ShortcutRegistry.seqLightboxAnnotate; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.toggleAnnotate() }
+    Shortcut { sequence: ShortcutRegistry.seqLightboxSlideshow; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.toggleSlideshow() }
+    Shortcut { sequence: ShortcutRegistry.seqLightboxLockZoom; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.toggleLockZoom() }
     Shortcut {
-        sequence: "F"
+        sequence: ShortcutRegistry.seqToggleFilterBar
         enabled: !root.anyModalOpen && !root.isEditingText()
         onActivated: {
-            if (lightbox.open) lightbox.filmstripOpen = !lightbox.filmstripOpen
+            if (lightbox.open) lightbox.toggleFilmstrip()
             else if (root.pageIndex() === 0) AppShellController.toggleFilterBar()
         }
     }
     Shortcut {
-        sequence: "Delete"
+        sequence: ShortcutRegistry.seqDelete
         enabled: !root.anyModalOpen && !root.isEditingText() && !LibraryController.readOnly && !lightbox.open
         onActivated: {
             if (root.pageIndex() === 1) { BoardController.deleteSelectedNodes(); return }
@@ -203,7 +199,7 @@ Window {
         }
     }
     Shortcut {
-        sequence: "Shift+Delete"
+        sequence: ShortcutRegistry.seqSystemTrash
         enabled: !root.anyModalOpen && !root.isEditingText() && !LibraryController.readOnly && root.pageIndex() === 0 && !lightbox.open
         onActivated: {
             if (galleryView.selectedAssetIds.length > 0) {
@@ -217,7 +213,7 @@ Window {
         }
     }
     Shortcut {
-        sequence: "F2"
+        sequence: ShortcutRegistry.seqRename
         enabled: !root.anyModalOpen && !root.isEditingText() && !LibraryController.readOnly && root.pageIndex() === 0 && !lightbox.open
         onActivated: {
             const hasFolder = LibraryController.activeSection === "folder" && LibraryController.activeFolderId.length > 0
@@ -236,21 +232,21 @@ Window {
         }
     }
     Shortcut {
-        sequence: "Ctrl+E"
+        sequence: ShortcutRegistry.seqExportSelected
         enabled: !root.anyModalOpen && !root.isEditingText() && root.pageIndex() === 0 && !lightbox.open
         onActivated: if (galleryView.selectedAssetIds.length > 0) galleryView.openExportDialog(galleryView.selectedAssetIds)
     }
-    Shortcut { sequence: "Ctrl+Z"; enabled: !root.anyModalOpen && !root.isEditingText() && root.pageIndex() === 1; onActivated: BoardController.undo() }
-    Shortcut { sequence: "Ctrl+Shift+Z"; enabled: !root.anyModalOpen && !root.isEditingText() && root.pageIndex() === 1; onActivated: BoardController.redo() }
-    Shortcut { sequence: "Ctrl+Y"; enabled: !root.anyModalOpen && !root.isEditingText() && root.pageIndex() === 1; onActivated: BoardController.redo() }
-    Shortcut { sequence: "0"; enabled: !root.anyModalOpen && !root.isEditingText(); onActivated: lightbox.open ? lightbox.resetFit() : root.applyQuickRating(0) }
-    Shortcut { sequence: "1"; enabled: !root.anyModalOpen && !root.isEditingText(); onActivated: lightbox.open ? lightbox.setActualSize() : root.applyQuickRating(1) }
-    Shortcut { sequence: "2"; enabled: !root.anyModalOpen && !root.isEditingText(); onActivated: root.applyQuickRating(2) }
-    Shortcut { sequence: "3"; enabled: !root.anyModalOpen && !root.isEditingText(); onActivated: root.applyQuickRating(3) }
-    Shortcut { sequence: "4"; enabled: !root.anyModalOpen && !root.isEditingText(); onActivated: root.applyQuickRating(4) }
-    Shortcut { sequence: "5"; enabled: !root.anyModalOpen && !root.isEditingText(); onActivated: root.applyQuickRating(5) }
+    Shortcut { sequence: ShortcutRegistry.seqBoardUndo; enabled: !root.anyModalOpen && !root.isEditingText() && root.pageIndex() === 1; onActivated: BoardController.undo() }
+    Shortcut { sequence: ShortcutRegistry.seqBoardRedo; enabled: !root.anyModalOpen && !root.isEditingText() && root.pageIndex() === 1; onActivated: BoardController.redo() }
+    Shortcut { sequence: ShortcutRegistry.seqBoardRedoAlt; enabled: !root.anyModalOpen && !root.isEditingText() && root.pageIndex() === 1; onActivated: BoardController.redo() }
+    Shortcut { sequence: ShortcutRegistry.seqRate0; enabled: !root.anyModalOpen && !root.isEditingText(); onActivated: lightbox.open ? lightbox.resetFit() : root.applyQuickRating(0) }
+    Shortcut { sequence: ShortcutRegistry.seqRate1; enabled: !root.anyModalOpen && !root.isEditingText(); onActivated: lightbox.open ? lightbox.setActualSize() : root.applyQuickRating(1) }
+    Shortcut { sequence: ShortcutRegistry.seqRate2; enabled: !root.anyModalOpen && !root.isEditingText(); onActivated: root.applyQuickRating(2) }
+    Shortcut { sequence: ShortcutRegistry.seqRate3; enabled: !root.anyModalOpen && !root.isEditingText(); onActivated: root.applyQuickRating(3) }
+    Shortcut { sequence: ShortcutRegistry.seqRate4; enabled: !root.anyModalOpen && !root.isEditingText(); onActivated: root.applyQuickRating(4) }
+    Shortcut { sequence: ShortcutRegistry.seqRate5; enabled: !root.anyModalOpen && !root.isEditingText(); onActivated: root.applyQuickRating(5) }
     Shortcut {
-        sequence: "Escape"
+        sequence: ShortcutRegistry.seqEscape
         onActivated: {
             if (commandPalette.open) commandPalette.closePalette()
             else if (root.duplicateStudioOpen) root.duplicateStudioOpen = false
@@ -268,7 +264,7 @@ Window {
             else if (root.importModalOpen) root.importModalOpen = false
             else if (root.pluginModalOpen) root.pluginModalOpen = false
             else if (root.syncModalOpen) root.syncModalOpen = false
-            else if (root.shortcutsModalOpen) root.shortcutsModalOpen = false
+            else if (root.preferencesModalOpen) root.preferencesModalOpen = false
             else if (LibraryController.inlineFolderCreateActive) LibraryController.cancelInlineCreateFolder()
             else if (appSidebar.isInlineRenaming()) appSidebar.cancelInlineRename()
             else if (root.isEditingText()) { topSearchHud.blurOmniBar(); shellRoot.forceActiveFocus() }
@@ -309,9 +305,9 @@ Window {
                 onSelectRailTab: (tabId) => { root.activeRailTab = tabId }
                 onOpenSyncModal: root.syncModalOpen = true
                 onOpenPluginModal: root.pluginModalOpen = true
-                onOpenShortcutsModal: {
-                    root.shortcutsModalTab = "appearance"
-                    root.shortcutsModalOpen = true
+                onOpenPreferencesModal: {
+                    root.preferencesModalTab = "appearance"
+                    root.preferencesModalOpen = true
                 }
                 onOpenDuplicateStudio: root.duplicateStudioOpen = true
                 onOpenInsightsModal: root.insightsModalOpen = true
@@ -384,8 +380,8 @@ Window {
                             bottomSafeInset: Theme.galleryBottomSafe
                             onOpenImportModal: root.importModalOpen = true
                             onOpenPerformanceSettings: {
-                                root.shortcutsModalTab = "performance"
-                                root.shortcutsModalOpen = true
+                                root.preferencesModalTab = "performance"
+                                root.preferencesModalOpen = true
                             }
                             onRequestSaveSmartFolder: (q) => folderActionModal.openAction("createSmartFolder", "", "", q)
                             onRequestClearSearch: topSearchHud.clearOmniBar()
@@ -544,28 +540,63 @@ Window {
             }
         }
 
-        // 全屏沉浸式灯箱预览（支持画廊白/中性灰/暗房黑/透明格，默认跟随当前主题）
-        LightboxOverlay {
+        // 全屏沉浸式灯箱预览（按需 Loader 懒加载：冷启动零实例化 HDR/灯箱子组件）
+        Loader {
             id: lightbox
             anchors.fill: parent
             z: 55
-            occludedByOverlay: root.shortcutsModalOpen || root.pluginModalOpen || root.syncModalOpen
-                || root.libraryManagerModalOpen || root.importModalOpen || root.trashConfirmOpen
-                || root.folderDeleteConfirmOpen || root.folderDissolveConfirmOpen
-                || folderActionModal.open || folderColorPickerModal.open || indexedFolderActionModal.open
-                || ctxOverlays.anyModalOpen
-                || LibraryController.lockConflictOpen || topSearchHud.omniFocused
-                || commandPalette.open || root.duplicateStudioOpen || root.insightsModalOpen || root.batchExportModalOpen
-            onClosedAtIndex: (idx) => {
-                if (idx >= 0) {
-                    galleryView.scrollToAndSelectIndex(idx)
+            active: false
+
+            readonly property bool open: item ? Boolean(item.open) : false
+            readonly property int currentIndex: item ? Number(item.currentIndex) : -1
+            readonly property string currentAssetId: item ? String(item.currentAssetId) : ""
+            readonly property string currentThumbUrl: item ? String(item.currentThumbUrl) : ""
+
+            function openAt(idx: int): void {
+                if (!active) active = true
+                if (item) item.openAt(idx)
+            }
+            function close(): void { if (item) item.close() }
+            function prev(): void { if (item) item.prev() }
+            function next(): void { if (item) item.next() }
+            function cycleBg(): void { if (item) item.cycleBg() }
+            function rotateCw(): void { if (item) item.rotateCw() }
+            function rotateCcw(): void { if (item) item.rotateCcw() }
+            function cycleGrid(): void { if (item) item.cycleGrid() }
+            function toggleEyedropper(): void { if (item) item.toggleEyedropper() }
+            function toggleAnnotate(): void { if (item) item.toggleAnnotate() }
+            function toggleSlideshow(): void { if (item) item.toggleSlideshow() }
+            function resetFit(): void { if (item) item.resetFit() }
+            function setActualSize(): void { if (item) item.setActualSize() }
+            function toggleMirrorX(): void { if (item) item.mirrorX = !item.mirrorX }
+            function toggleMirrorY(): void { if (item) item.mirrorY = !item.mirrorY }
+            function toggleGrayscale(): void { if (item) item.grayscaleMode = !item.grayscaleMode }
+            function toggleLockZoom(): void { if (item) item.lockZoom = !item.lockZoom }
+            function toggleFilmstrip(): void { if (item) item.filmstripOpen = !item.filmstripOpen }
+
+            sourceComponent: Component {
+                LightboxOverlay {
+                    anchors.fill: parent
+                    occludedByOverlay: root.preferencesModalOpen || root.pluginModalOpen || root.syncModalOpen
+                        || root.libraryManagerModalOpen || root.importModalOpen || root.trashConfirmOpen
+                        || root.folderDeleteConfirmOpen || root.folderDissolveConfirmOpen
+                        || folderActionModal.open || folderColorPickerModal.open || indexedFolderActionModal.open
+                        || ctxOverlays.anyModalOpen
+                        || LibraryController.lockConflictOpen || topSearchHud.omniFocused
+                        || commandPalette.open || root.duplicateStudioOpen || root.insightsModalOpen || root.batchExportModalOpen
+                    onClosedAtIndex: (idx) => {
+                        if (idx >= 0) {
+                            galleryView.scrollToAndSelectIndex(idx)
+                        }
+                    }
                 }
             }
         }
 
-        // 右侧检查器 HUD（悬浮玻璃 / 固定实底侧栏均位于顶部搜索栏下方，绝不挤压或遮挡顶部栏与窗控按钮）
-        FloatingInspector {
+        // 右侧检查器 HUD（按需 Loader 懒加载：仅当检查器打开时实例化，冷启动零开销）
+        Loader {
             id: floatingInspector
+            width: Theme.inspectorWidth
             anchors.top: shellRoot.top
             anchors.topMargin: Theme.galleryTopSafe
             anchors.bottom: shellRoot.bottom
@@ -573,15 +604,23 @@ Window {
             anchors.right: shellRoot.right
             anchors.rightMargin: (AppShellController.inspectorPinned && !lightbox.open) ? 0 : 12
             z: 65
-            backdropSource: lightbox.open ? null : stageBackdrop
-            pinnedMode: AppShellController.inspectorPinned && !lightbox.open
-            selectedCount: lightbox.open ? 1 : galleryView.selectedCount
-            selectedIndex: lightbox.open ? lightbox.currentIndex : galleryView.selectedCardIndex
-            previewImageUrl: lightbox.open ? lightbox.currentThumbUrl : galleryView.selectedCardImage
-            assetTitle: galleryView.selectedCardTitle
-            assetDimensions: galleryView.selectedCardDims
-            assetFormat: galleryView.selectedCardFormat
-            onRequestOpenLightbox: root.openLightboxAtSelection()
+            active: AppShellController.inspectorOpen
+            sourceComponent: Component {
+                FloatingInspector {
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    anchors.right: parent.right
+                    backdropSource: lightbox.open ? null : stageBackdrop
+                    pinnedMode: AppShellController.inspectorPinned && !lightbox.open
+                    selectedCount: lightbox.open ? 1 : galleryView.selectedCount
+                    selectedIndex: lightbox.open ? lightbox.currentIndex : galleryView.selectedCardIndex
+                    previewImageUrl: lightbox.open ? lightbox.currentThumbUrl : galleryView.selectedCardImage
+                    assetTitle: galleryView.selectedCardTitle
+                    assetDimensions: galleryView.selectedCardDims
+                    assetFormat: galleryView.selectedCardFormat
+                    onRequestOpenLightbox: root.openLightboxAtSelection()
+                }
+            }
         }
 
         // 全局轻提示 Toast（窗口内 X 轴居中，Y 轴保持在顶部安全区）
@@ -911,16 +950,42 @@ Window {
                 }
             }
         }
-        GalleryOverlaysHost { id: ctxOverlays; anchors.fill: parent; z: 70; onSelectionCleared: galleryView.clearSelection() }
+        Loader {
+            id: ctxOverlays
+            anchors.fill: parent
+            z: 70
+            active: false
+
+            readonly property bool anyModalOpen: item ? Boolean(item.anyModalOpen) : false
+            readonly property bool compareOpen: item ? Boolean(item.compareOpen) : false
+
+            function ensureLoaded(): void { if (!active) active = true }
+            function dismissTop(): bool { return item ? Boolean(item.dismissTop()) : false }
+            function closeAllPopups(): void { if (item) item.closeAllPopups() }
+            function openRename(ids: var): void { ensureLoaded(); if (item) item.openRename(ids) }
+            function openConvertFormat(ids: var, fmt: string): void { ensureLoaded(); if (item) item.openConvertFormat(ids, fmt) }
+            function openCompare(ids: var): void { ensureLoaded(); if (item) item.openCompare(ids) }
+            function openPinnedPreview(assetId: string): void { ensureLoaded(); if (item) item.openPinnedPreview(assetId) }
+            function openBoardRefs(assetId: string): void { ensureLoaded(); if (item) item.openBoardRefs(assetId) }
+            function openSystemTrashConfirm(ids: var): void { ensureLoaded(); if (item) item.openSystemTrashConfirm(ids) }
+            function openRelocateOffline(): void { ensureLoaded(); if (item) item.openRelocateOffline() }
+
+            sourceComponent: Component {
+                GalleryOverlaysHost {
+                    anchors.fill: parent
+                    onSelectionCleared: galleryView.clearSelection()
+                }
+            }
+        }
         Loader {
             anchors.fill: parent
             z: 80
-            active: root.shortcutsModalOpen
+            active: root.preferencesModalOpen
             sourceComponent: Component {
-                ShortcutsModal {
-                    activeTab: root.shortcutsModalTab
+                PreferencesModal {
+                    activeTab: root.preferencesModalTab
                     open: true
-                    onClosed: root.shortcutsModalOpen = false
+                    onClosed: root.preferencesModalOpen = false
                 }
             }
         }
@@ -963,21 +1028,40 @@ Window {
                 }
             }
         }
-        CommandPaletteModal {
+        Loader {
             id: commandPalette
-            selectedAssetIds: galleryView.selectedAssetIds
-            onTriggerAction: (act) => {
-                if (act === "shuffle") { AppShellController.activePage = "gallery"; LibraryController.shuffleGallery() }
-                else if (act === "duplicates") root.duplicateStudioOpen = true
-                else if (act === "insights") root.insightsModalOpen = true
-                else if (act === "batchExport") root.openBatchExport(galleryView.selectedAssetIds)
-                else if (act === "toggleFilterBar") { AppShellController.activePage = "gallery"; AppShellController.toggleFilterBar() }
-                else if (act === "toggleHue") { AppShellController.activePage = "gallery"; AppShellController.toggleHueExplorer() }
-                else if (act === "toggleTheme") Theme.toggleTheme()
-                else if (act === "import") root.importModalOpen = true
-                else if (act === "sync") root.syncModalOpen = true
-                else if (act === "plugins") root.pluginModalOpen = true
-                else if (act === "resetFilters") root.resetAllFilters()
+            anchors.fill: parent
+            z: 85
+            active: false
+
+            readonly property bool open: item ? Boolean(item.open) : false
+
+            function openPalette(): void {
+                if (!active) active = true
+                if (item) item.openPalette()
+            }
+            function closePalette(): void {
+                if (item) item.closePalette()
+            }
+
+            sourceComponent: Component {
+                CommandPaletteModal {
+                    anchors.fill: parent
+                    selectedAssetIds: galleryView.selectedAssetIds
+                    onTriggerAction: (act) => {
+                        if (act === "shuffle") { AppShellController.activePage = "gallery"; LibraryController.shuffleGallery() }
+                        else if (act === "duplicates") root.duplicateStudioOpen = true
+                        else if (act === "insights") root.insightsModalOpen = true
+                        else if (act === "batchExport") root.openBatchExport(galleryView.selectedAssetIds)
+                        else if (act === "toggleFilterBar") { AppShellController.activePage = "gallery"; AppShellController.toggleFilterBar() }
+                        else if (act === "toggleHue") { AppShellController.activePage = "gallery"; AppShellController.toggleHueExplorer() }
+                        else if (act === "toggleTheme") Theme.toggleTheme()
+                        else if (act === "import") root.importModalOpen = true
+                        else if (act === "sync") root.syncModalOpen = true
+                        else if (act === "plugins") root.pluginModalOpen = true
+                        else if (act === "resetFilters") root.resetAllFilters()
+                    }
+                }
             }
         }
         PluginActionDialog {

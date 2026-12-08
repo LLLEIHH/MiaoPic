@@ -157,6 +157,14 @@ pub(crate) fn board_geometry_op_sync(req_json: &str) -> MiaoFfiResult {
                 Err(e) => MiaoFfiResult::from_core_error(&e),
             }
         }
+        "next_top_z" => {
+            let after = req.mode.trim();
+            let after_opt = if after.is_empty() { None } else { Some(after) };
+            match miaopic_core::db::fractional::between(after_opt, None) {
+                Ok(z) => json_ok(&serde_json::json!({ "zIndex": z })),
+                Err(e) => MiaoFfiResult::from_core_error(&e),
+            }
+        }
         other => MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, format!("未知几何操作: {other}")),
     }
 }

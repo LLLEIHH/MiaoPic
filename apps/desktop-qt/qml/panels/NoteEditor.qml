@@ -63,7 +63,7 @@ ColumnLayout {
         }
     }
 
-    // 300ms 防抖自动落盘（对齐 v2-roadmap.md Step 1.3）
+    // 300ms 防抖自动落盘
     Timer {
         id: debounceTimer
         interval: 300

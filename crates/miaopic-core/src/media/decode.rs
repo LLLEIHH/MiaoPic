@@ -16,12 +16,21 @@ use super::hdr::{self, ToneMapOperator};
 use super::thumb_policy::ThumbTier;
 
 /// 解码后的图像：RGBA8 交错像素（直通 Alpha）。
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Eq)]
 pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
     /// 长度必须 === width * height * 4
     pub rgba: Vec<u8>,
+    /// 透明通道提示：`false` 表示解码器保证所有像素 `a == 255`（跳过缩放/预乘全图扫描与缓冲克隆）；
+    /// `true` 表示可能存在透明或半透明像素。
+    pub has_alpha: bool,
+}
+
+impl PartialEq for DecodedImage {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width && self.height == other.height && self.rgba == other.rgba
+    }
 }
 
 impl std::fmt::Debug for DecodedImage {
@@ -30,13 +39,29 @@ impl std::fmt::Debug for DecodedImage {
             .field("width", &self.width)
             .field("height", &self.height)
             .field("bytes", &self.rgba.len())
+            .field("has_alpha", &self.has_alpha)
             .finish()
     }
 }
 
 impl DecodedImage {
-    /// 构造并校验长度一致性。
+    /// 构造并校验长度一致性（默认保守标记 `has_alpha = true`）。
     pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> MiaoResult<Self> {
+        Self::new_with_alpha(width, height, rgba, true)
+    }
+
+    /// 构造已知全不透明（`a == 255`）的图像（如 JPEG / RGB PNG / 无透明 PSD），免去后续全像素 alpha 扫描。
+    pub fn new_opaque(width: u32, height: u32, rgba: Vec<u8>) -> MiaoResult<Self> {
+        Self::new_with_alpha(width, height, rgba, false)
+    }
+
+    /// 构造并显式声明透明通道标志。
+    pub fn new_with_alpha(
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        has_alpha: bool,
+    ) -> MiaoResult<Self> {
         let expected = (width as usize)
             .checked_mul(height as usize)
             .and_then(|n| n.checked_mul(4))
@@ -57,6 +82,7 @@ impl DecodedImage {
             width,
             height,
             rgba,
+            has_alpha,
         })
     }
 
@@ -148,9 +174,10 @@ pub(crate) fn decode_raw_with_icc(
         }
         ImageFormat::Jpeg => {
             if hdr::ultrahdr::probe_ultrahdr(bytes).is_some() {
-                let img = hdr::ultrahdr::decode_ultrahdr_sdr_base(bytes)?;
+                let (img, icc) =
+                    hdr::ultrahdr::decode_ultrahdr_sdr_base_with_icc(bytes, tier.is_quality())?;
                 let (nw, nh) = (img.width, img.height);
-                return Ok((img, nw, nh, None));
+                return Ok((img, nw, nh, icc));
             }
             let (img, icc) = decode_jpeg_fast_with_icc(bytes, tier.is_quality())?;
             let (nw, nh) = (img.width, img.height);
@@ -232,14 +259,14 @@ pub fn decode_webp_fast(bytes: &[u8]) -> MiaoResult<DecodedImage> {
         let expected_rgba = (w as usize).saturating_mul(h as usize).saturating_mul(4);
         let expected_rgb = (w as usize).saturating_mul(h as usize).saturating_mul(3);
         if raw.len() == expected_rgba {
-            return DecodedImage::new(w, h, raw.to_vec());
+            return DecodedImage::new_with_alpha(w, h, raw.to_vec(), true);
         }
         if raw.len() == expected_rgb {
             let mut rgba = Vec::with_capacity(expected_rgba);
             for rgb in raw.chunks_exact(3) {
                 rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
             }
-            return DecodedImage::new(w, h, rgba);
+            return DecodedImage::new_opaque(w, h, rgba);
         }
     }
     decode_with_image_crate(ImageFormat::WebP, bytes)
@@ -266,12 +293,12 @@ fn decode_png_fast_with_icc(
                 let used = frame.buffer_size();
                 let data = &raw[..used];
                 let pixel_count = (w as usize).saturating_mul(h as usize);
-                let maybe_rgba: Option<Vec<u8>> = match (frame.color_type, frame.bit_depth) {
+                let maybe_rgba: Option<(Vec<u8>, bool)> = match (frame.color_type, frame.bit_depth) {
                     (png::ColorType::Rgba, png::BitDepth::Eight)
                         if used == pixel_count.saturating_mul(4) =>
                     {
                         raw.truncate(used);
-                        Some(raw)
+                        Some((raw, true))
                     }
                     (png::ColorType::Rgb, png::BitDepth::Eight)
                         if used == pixel_count.saturating_mul(3) =>
@@ -280,14 +307,14 @@ fn decode_png_fast_with_icc(
                         for rgb in data.chunks_exact(3) {
                             rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
                         }
-                        Some(rgba)
+                        Some((rgba, false))
                     }
                     (png::ColorType::Grayscale, png::BitDepth::Eight) if used == pixel_count => {
                         let mut rgba = Vec::with_capacity(pixel_count * 4);
                         for &g in data {
                             rgba.extend_from_slice(&[g, g, g, 255]);
                         }
-                        Some(rgba)
+                        Some((rgba, false))
                     }
                     (png::ColorType::GrayscaleAlpha, png::BitDepth::Eight)
                         if used == pixel_count.saturating_mul(2) =>
@@ -296,12 +323,12 @@ fn decode_png_fast_with_icc(
                         for ga in data.chunks_exact(2) {
                             rgba.extend_from_slice(&[ga[0], ga[0], ga[0], ga[1]]);
                         }
-                        Some(rgba)
+                        Some((rgba, true))
                     }
                     _ => None,
                 };
-                if let Some(rgba) = maybe_rgba {
-                    if let Ok(img) = DecodedImage::new(w, h, rgba) {
+                if let Some((rgba, has_alpha)) = maybe_rgba {
+                    if let Ok(img) = DecodedImage::new_with_alpha(w, h, rgba, has_alpha) {
                         return Ok((img, icc));
                     }
                 }
@@ -336,7 +363,7 @@ fn decode_jpeg_fast_with_icc(
             if let Ok(pixels) = dec.decode() {
                 if let Some(info) = dec.info() {
                     let (w, h) = (u32::from(info.width), u32::from(info.height));
-                    if let Ok(img) = DecodedImage::new(w, h, pixels) {
+                    if let Ok(img) = DecodedImage::new_opaque(w, h, pixels) {
                         return Ok((img, icc));
                     }
                 }
@@ -396,7 +423,7 @@ pub(crate) fn apply_rgb_icc_to_srgb_rgba8(rgba: &mut [u8], icc_bytes: &[u8]) {
 }
 
 /// 快速判定内嵌 ICC 描述是否为标准 sRGB（跳过无意义的 sRGB → sRGB 逐像素变换）。
-fn is_identity_srgb_icc(icc: &[u8]) -> bool {
+pub(crate) fn is_identity_srgb_icc(icc: &[u8]) -> bool {
     let Some(desc) = hdr::extract_icc_description_ascii(icc) else {
         return false;
     };
@@ -430,9 +457,10 @@ fn decode_with_image_crate(fmt: ImageFormat, bytes: &[u8]) -> MiaoResult<Decoded
         .decode()
         .map_err(|e| MiaoError::DecodeFailed(format!("{} 解码失败: {e}", fmt.ext())))?;
 
+    let has_alpha = img.color().has_alpha();
     let rgba = img.to_rgba8();
     let (w, h) = (rgba.width(), rgba.height());
-    DecodedImage::new(w, h, rgba.into_raw())
+    DecodedImage::new_with_alpha(w, h, rgba.into_raw(), has_alpha)
 }
 
 fn decode_svg_scaled(

@@ -47,18 +47,15 @@ Button {
             color: control.resolvedColor
         }
 
-        Text {
+        MText {
             anchors.centerIn: parent
             visible: control.resolvedSvgName.length === 0
             text: control.iconText
-            renderType: Text.NativeRendering
-            font.family: Theme.fontFamilyUI
-            font.pixelSize: Math.max(12, Math.round(control.buttonSize * 0.54 / 2) * 2)
-            font.hintingPreference: Font.PreferVerticalHinting
-            font.variableAxes: control.active ? Theme.fontAxesEmphasis : Theme.fontAxesRegular
+            fontSize: Math.max(12, Math.round(control.buttonSize * 0.54 / 2) * 2)
+            fontWeight: control.active ? Theme.weightEmphasis : Theme.weightRegular
             color: control.resolvedColor
-            horizontalAlignment: Text.AlignHCenter
-            verticalAlignment: Text.AlignVCenter
+            horizontalAlignment: Qt.AlignHCenter
+            verticalAlignment: Qt.AlignVCenter
         }
     }
 

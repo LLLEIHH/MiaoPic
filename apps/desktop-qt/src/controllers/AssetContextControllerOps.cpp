@@ -42,7 +42,7 @@ void AssetContextController::renameSingle(const QString& assetId, const QString&
     const QByteArray reqUtf8 = QJsonDocument(req).toJson(QJsonDocument::Compact);
     BridgeDispatcher& dispatcher = m_engine->dispatcher();
 
-    const uint64_t reqId = dispatcher.registerRequest([this, assetId](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this, assetId](const FfiCallResult& res) {
         if (!res.isOk()) {
             showToast(res.message, QStringLiteral("error"));
             emit renameCompleted(0, res.message);
@@ -55,7 +55,10 @@ void AssetContextController::renameSingle(const QString& assetId, const QString&
         if (!errs.isEmpty()) errMsg = errs.first().toString();
         if (renamed > 0) {
             showToast(QStringLiteral("已重命名素材"), QStringLiteral("ok"));
-            if (m_library != nullptr) m_library->refreshSnapshot();
+            const QJsonArray items = obj.value(QStringLiteral("items")).toArray();
+            if (m_library != nullptr && !m_library->patchAssetsRenamed(items)) {
+                m_library->notifyDataMutated();
+            }
             if (m_organize != nullptr && m_organize->activeDetailAssetId() == assetId) {
                 m_organize->loadAssetDetail(assetId);
             }
@@ -87,7 +90,7 @@ void AssetContextController::renameBatch(const QStringList& assetIds, const QStr
     const QByteArray reqUtf8 = QJsonDocument(req).toJson(QJsonDocument::Compact);
     BridgeDispatcher& dispatcher = m_engine->dispatcher();
 
-    const uint64_t reqId = dispatcher.registerRequest([this](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this](const FfiCallResult& res) {
         if (!res.isOk()) {
             showToast(res.message, QStringLiteral("error"));
             emit renameCompleted(0, res.message);
@@ -99,7 +102,10 @@ void AssetContextController::renameBatch(const QStringList& assetIds, const QStr
         const QString errMsg = errs.isEmpty() ? QString() : errs.first().toString();
         if (renamed > 0) {
             showToast(QStringLiteral("已批量重命名 %1 项素材").arg(renamed), QStringLiteral("ok"));
-            if (m_library != nullptr) m_library->refreshSnapshot();
+            const QJsonArray items = obj.value(QStringLiteral("items")).toArray();
+            if (m_library != nullptr && !m_library->patchAssetsRenamed(items)) {
+                m_library->notifyDataMutated();
+            }
         } else if (!errMsg.isEmpty()) {
             showToast(errMsg, QStringLiteral("error"));
         }
@@ -137,7 +143,7 @@ void AssetContextController::refreshThumbnails(const QStringList& assetIds) {
     }
 
     const uint64_t reqId =
-        dispatcher.registerRequest([this, targets](const FfiCallResult& res) {
+        dispatcher.registerRequest(this, [this, targets](const FfiCallResult& res) {
             setBusy(false);
             if (!res.isOk()) {
                 showToast(res.message, QStringLiteral("error"));
@@ -189,7 +195,7 @@ void AssetContextController::findSimilarImages(const QString& assetId, int maxDi
     const QByteArray reqUtf8 = QJsonDocument(req).toJson(QJsonDocument::Compact);
     BridgeDispatcher& dispatcher = m_engine->dispatcher();
 
-    const uint64_t reqId = dispatcher.registerRequest([this](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this](const FfiCallResult& res) {
         setBusy(false);
         if (!res.isOk()) {
             showToast(res.message, QStringLiteral("error"));
@@ -311,7 +317,7 @@ void AssetContextController::sendAssetsToBoard(const QString& boardId, const QSt
         QJsonDocument(QJsonArray::fromStringList(assetIds)).toJson(QJsonDocument::Compact);
     BridgeDispatcher& dispatcher = m_engine->dispatcher();
 
-    const uint64_t reqId = dispatcher.registerRequest([this, boardId](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this, boardId](const FfiCallResult& res) {
         if (!res.isOk()) {
             showToast(res.message, QStringLiteral("error"));
             return;
@@ -319,7 +325,7 @@ void AssetContextController::sendAssetsToBoard(const QString& boardId, const QSt
         const QJsonObject obj = QJsonDocument::fromJson(res.payloadJsonUtf8).object();
         const QString name = obj.value(QStringLiteral("boardName")).toString();
         const int added = obj.value(QStringLiteral("added")).toInt();
-        if (m_library != nullptr) m_library->refreshSnapshot();
+        if (m_library != nullptr) m_library->notifyDataMutated();
         if (m_board != nullptr && m_board->boardOpen() && m_board->boardId() == boardId) {
             m_board->openBoard(boardId);
         }
@@ -343,6 +349,9 @@ void AssetContextController::createBoardAndSendAssets(const QString& boardName,
     if (m_pendingBoardSendConn) {
         QObject::disconnect(m_pendingBoardSendConn);
     }
+    if (m_pendingBoardFailConn) {
+        QObject::disconnect(m_pendingBoardFailConn);
+    }
     m_pendingBoardSendConn = QObject::connect(
         m_board, &BoardController::boardCreated, this,
         [this, clean, assetIds](const QString& newBoardId, const QString& createdName) {
@@ -350,7 +359,17 @@ void AssetContextController::createBoardAndSendAssets(const QString& boardName,
                 return;
             }
             QObject::disconnect(m_pendingBoardSendConn);
+            QObject::disconnect(m_pendingBoardFailConn);
             sendAssetsToBoard(newBoardId, assetIds);
+        });
+    m_pendingBoardFailConn = QObject::connect(
+        m_board, &BoardController::boardCreateFailed, this,
+        [this, clean](const QString& failedName) {
+            if (failedName != clean) {
+                return;
+            }
+            QObject::disconnect(m_pendingBoardSendConn);
+            QObject::disconnect(m_pendingBoardFailConn);
         });
     m_board->createBoard(clean, QStringLiteral("dots"), false);
 }
@@ -519,7 +538,7 @@ void AssetContextController::convertAssetsFormat(const QStringList& assetIds,
     BridgeDispatcher& dispatcher = m_engine->dispatcher();
 
     const uint64_t reqId = dispatcher.registerRequest(
-        [this, oldTargets](const FfiCallResult& res) {
+        this, [this, oldTargets](const FfiCallResult& res) {
             setBusy(false);
             if (!res.isOk()) {
                 showToast(res.message, QStringLiteral("error"));

@@ -87,9 +87,11 @@ private:
     std::unique_ptr<QRhiRenderPassDescriptor> m_renderPassDesc;
     std::unique_ptr<QRhiBuffer> m_vbuf;
     std::unique_ptr<QRhiBuffer> m_ubuf;
+    std::unique_ptr<QRhiBuffer> m_bgUbuf;
     std::unique_ptr<QRhiSampler> m_sampler;
     std::unique_ptr<QRhiTexture> m_texture;
     std::unique_ptr<QRhiShaderResourceBindings> m_srb;
+    std::unique_ptr<QRhiShaderResourceBindings> m_bgSrb;
     std::unique_ptr<QRhiGraphicsPipeline> m_pipeline;
 
     bool m_rhiFailed = false;

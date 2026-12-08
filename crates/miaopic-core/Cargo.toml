@@ -1,6 +1,6 @@
 [package]
 name = "miaopic-core"
-version = "0.1.0"
+version = "3.0.0"
 description = "MiaoPic 纯 Rust 核心引擎：数据库、媒体管线、色彩、检索、排版、白板、监听、同步（架构无关）"
 license = "GPL-3.0"
 edition = "2021"
@@ -50,11 +50,8 @@ resvg = "0.50"
 # PSD：仅用于 8-bit RGB 快路径；CMYK 与 16-bit 走自研原生解码
 # （见 media/psd/，遵循 docs/PSD Image Data Section 原生解码.md）
 psd = "0.3"
-# ICC 色彩管理（C 库）：CMYK/广色域 -> sRGB 需要真实 ICC profile，
-# lcms2 的 CMYK 支持比纯 Rust 的 qcms 更完整
+# ICC 色彩管理（C 库）：CMYK/广色域 -> sRGB 需要真实 ICC profile
 lcms2 = "6"
-# ICC 色彩管理（纯 Rust，用于非 PSD 的广色域图像）
-qcms = "0.3"
 # 内容哈希：去重、缓存分片、CAS（Phase 2）
 blake3 = "1"
 # CPU 并行：批量缩略图生成
@@ -79,6 +76,7 @@ notify = "9"
 # Windows Job Object 崩溃/超时进程树强杀隔离（Step 2.1 Sidecar 插件宿主）
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }

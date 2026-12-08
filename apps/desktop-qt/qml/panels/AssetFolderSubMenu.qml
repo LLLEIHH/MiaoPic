@@ -150,11 +150,11 @@ MContextMenu {
                             radius: 8
                             color: clearMouse.containsMouse ? Theme.bgHover : "transparent"
 
-                            Text {
+                            MText {
                                 anchors.centerIn: parent
                                 text: "×"
                                 color: Theme.textSecondary
-                                font.pixelSize: 12
+                                fontSize: Theme.fontSizeXs
                             }
 
                             MouseArea {

@@ -226,12 +226,12 @@ Item {
                         buttonSize: 22
                         enabled: !LibraryController.readOnly
                         onClicked: OrganizeController.setRating(barRoot.selectedAssetIds, index + 1)
-                        contentItem: Text {
+                        contentItem: MText {
                             text: "★"
                             color: bStar.hovered ? Theme.starActive : Theme.textMuted
-                            font.pixelSize: 12
-                            horizontalAlignment: Text.AlignHCenter
-                            verticalAlignment: Text.AlignVCenter
+                            fontSize: Theme.fontSizeXs
+                            horizontalAlignment: Qt.AlignHCenter
+                            verticalAlignment: Qt.AlignVCenter
                         }
                     }
                 }

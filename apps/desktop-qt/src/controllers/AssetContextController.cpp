@@ -12,6 +12,7 @@
 #include <QPointer>
 #include <QProcess>
 #include <QRunnable>
+#include <QSaveFile>
 #include <QStandardPaths>
 #include <QUrl>
 #include <QVector>
@@ -318,9 +319,10 @@ void AssetContextController::saveExternalEditors() const {
     }
     root.insert(QStringLiteral("externalEditors"), arr);
     QDir().mkpath(QFileInfo(m_configFilePath).absolutePath());
-    QFile wf(m_configFilePath);
-    if (wf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    QSaveFile wf(m_configFilePath);
+    if (wf.open(QIODevice::WriteOnly)) {
         wf.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+        wf.commit();
     }
 }
 

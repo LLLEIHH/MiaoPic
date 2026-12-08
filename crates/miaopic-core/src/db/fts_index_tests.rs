@@ -270,3 +270,176 @@ fn tag_rename_and_delete_sync_fts_index() {
     crate::db::tags::delete_tag(db.conn(), &tag_id).unwrap();
     assert_eq!(match_count(db.conn(), &new_expr), 0, "删除标签后 FTS 应同步移除");
 }
+
+#[test]
+fn fts_rowid_binds_to_assets_rowid_and_uses_rowid_index_for_delete() {
+    let (db, _t) = open_db();
+    let root = add_root(db.conn());
+    let id1 = add_asset(db.conn(), &root, "alpha.png", "第一张");
+    let id2 = add_asset(db.conn(), &root, "beta.png", "第二张");
+    let id3 = add_asset(db.conn(), &root, "gamma.png", "第三张");
+
+    // 制造 assets.rowid 间隙（删除 id1，再插 id4）
+    db.conn()
+        .execute("DELETE FROM assets WHERE id = ?1", [&id1])
+        .unwrap();
+    let id4 = add_asset(db.conn(), &root, "delta.png", "第四张");
+
+    for (id, name, note) in [
+        (&id2, "beta.png", "第二张"),
+        (&id3, "gamma.png", "第三张"),
+        (&id4, "delta.png", "第四张"),
+    ] {
+        insert_row(db.conn(), id, name, note, "").unwrap();
+    }
+
+    // 断言所有 assets_fts.rowid 严格等于 assets.rowid
+    for id in [&id2, &id3, &id4] {
+        let a_rowid: i64 = db
+            .conn()
+            .query_row("SELECT rowid FROM assets WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap();
+        let f_rowid: i64 = db
+            .conn()
+            .query_row(
+                "SELECT rowid FROM assets_fts WHERE rowid = ?1 AND asset_id = ?2",
+                rusqlite::params![a_rowid, id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(a_rowid, f_rowid, "assets_fts.rowid 必须严格对齐 assets.rowid");
+    }
+
+    // 验证按 rowid 删除走 FTS5 rowid 精确查找（VIRTUAL TABLE INDEX 0:=），
+    // 对比按 UNINDEXED asset_id 删除的退化全表扫描（VIRTUAL TABLE INDEX 0:）。
+    let plan_rowid: String = db
+        .conn()
+        .query_row(
+            "EXPLAIN QUERY PLAN DELETE FROM assets_fts WHERE rowid = ?1",
+            [2i64],
+            |r| r.get(3),
+        )
+        .unwrap();
+    let plan_unindexed: String = db
+        .conn()
+        .query_row(
+            "EXPLAIN QUERY PLAN DELETE FROM assets_fts WHERE asset_id = ?1",
+            [&id2],
+            |r| r.get(3),
+        )
+        .unwrap();
+    assert!(
+        plan_rowid.contains("VIRTUAL TABLE INDEX 0:="),
+        "按 rowid 删除应走 FTS5 rowid 精确查找 (0:=)，实际计划: {plan_rowid}"
+    );
+    assert!(
+        !plan_unindexed.contains("0:="),
+        "对照组按 UNINDEXED asset_id 应为全表扫描而非 0:=，实际计划: {plan_unindexed}"
+    );
+
+    // delete_row / delete_rows 在删 assets 前调用可精确清理
+    delete_row(db.conn(), &id2).unwrap();
+    db.conn()
+        .execute("DELETE FROM assets WHERE id = ?1", [&id2])
+        .unwrap();
+    assert_eq!(indexed_count(db.conn()).unwrap(), 2);
+
+    delete_rows(db.conn(), &[id3.clone(), id4.clone()]).unwrap();
+    db.conn()
+        .execute("DELETE FROM assets WHERE id IN (?1, ?2)", [&id3, &id4])
+        .unwrap();
+    assert_eq!(indexed_count(db.conn()).unwrap(), 0);
+}
+
+#[test]
+fn migration_v6_realigns_legacy_misaligned_fts_rowids_and_lowercases_ext() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().join("legacy_v5.db");
+    let mut db = Db::open(&path, OpenMode::ReadWrite).unwrap();
+
+    db.conn_mut()
+        .execute_batch(crate::db::migrate::BASELINE_SQL)
+        .unwrap();
+    db.conn_mut()
+        .execute_batch(
+            "INSERT INTO schema_migrations VALUES (1, 'baseline_core_schema', 0);
+             INSERT INTO schema_migrations VALUES (2, 'assets_fts_jieba_tokens', 0);
+             INSERT INTO schema_migrations VALUES (3, 'assets_hdr_type', 0);
+             INSERT INTO schema_migrations VALUES (4, 'asset_annotations_table', 0);
+             INSERT INTO schema_migrations VALUES (5, 'repair_isobmff_dimensions', 0);",
+        )
+        .unwrap();
+
+    let root = add_root(db.conn());
+    // 故意制造错位 rowid（assets.rowid = 42，assets_fts.rowid = 1）和大写扩展名 'PNG'
+    let id = crate::db::ids::new_id();
+    let now = crate::db::migrate::now_ms();
+    db.conn()
+        .execute(
+            "INSERT INTO assets
+             (rowid, id, root_id, rel_path, file_name, ext, file_size, file_hash,
+              natural_width, natural_height, aspect_ratio, color_mode, bit_depth,
+              rating, note, source_url, is_offline, is_trashed, mtime_ms,
+              imported_at, updated_at, hlc_ts)
+             VALUES (42,?1,?2,'images/hero.PNG','hero.PNG','PNG',1,'h42',10,10,1.0,'RGB',8,0,'赛博灯光','',0,0,0,?3,?3,'')",
+            rusqlite::params![id, root, now],
+        )
+        .unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO assets_fts (rowid, asset_id, file_name, note, tags_text)
+             VALUES (1, ?1, 'hero.PNG', '赛 博 灯光', '')",
+            [&id],
+        )
+        .unwrap();
+
+    // 白板节点也制造错位 rowid（board_nodes.rowid = 99，board_text_fts.rowid = 1）
+    let board = crate::board::create_board(db.conn(), "旧白板", None, None).unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO board_nodes
+             (rowid, id, board_id, parent_id, type, asset_id, x, y, width, height, rotation, z_index, props_json, updated_at, hlc_ts)
+             VALUES (99, 'bn99', ?1, NULL, 'text', NULL, 0, 0, 100, 100, 0, 'V', '{\"text\":\"极简构图\"}', ?2, '')",
+            rusqlite::params![board.id, now],
+        )
+        .unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO board_text_fts (rowid, node_id, board_id, content)
+             VALUES (1, 'bn99', ?1, '极 简 构图')",
+            [&board.id],
+        )
+        .unwrap();
+
+    let report = crate::db::migrate::migrate(db.conn_mut()).unwrap();
+    assert_eq!(report.applied, vec![6]);
+
+    // 验证 v6 迁移后：assets.ext 已小写化，assets_fts 与 board_text_fts 的 rowid 全部严格对齐
+    let ext: String = db
+        .conn()
+        .query_row("SELECT ext FROM assets WHERE id = ?1", [&id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ext, "png", "v6 应将历史大写 ext 规范为小写");
+
+    let fts_rowid: i64 = db
+        .conn()
+        .query_row("SELECT rowid FROM assets_fts WHERE asset_id = ?1", [&id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(fts_rowid, 42, "v6 后 assets_fts.rowid 必须对齐 assets.rowid=42");
+
+    let board_fts_rowid: i64 = db
+        .conn()
+        .query_row(
+            "SELECT rowid FROM board_text_fts WHERE node_id = 'bn99'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(board_fts_rowid, 99, "v6 后 board_text_fts.rowid 必须对齐 board_nodes.rowid=99");
+    assert_eq!(
+        crate::board::search_board_text(db.conn(), "构图", None)
+            .unwrap()
+            .len(),
+        1
+    );
+}

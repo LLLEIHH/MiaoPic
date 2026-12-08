@@ -57,7 +57,11 @@ pub(crate) fn assets_rename_sync(db_path: &Path, request_json: &str) -> MiaoFfiR
         )
     });
     match res {
-        Ok(rep) => json_ok(&json!({ "renamed": rep.renamed, "errors": rep.errors })),
+        Ok(rep) => json_ok(&json!({
+            "renamed": rep.renamed,
+            "errors": rep.errors,
+            "items": rep.items,
+        })),
         Err(err) => MiaoFfiResult::from_core_error(&err),
     }
 }
@@ -74,10 +78,18 @@ pub(crate) fn assets_refresh_thumbs_sync(
         Ok(v) => v,
         Err(e) => return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, format!("refresh 参数错误: {e}")),
     };
+    let engine = crate::thumb::get_or_create_engine_for_cache(cache_root);
     let res = pool::with_rw(db_path, |db| {
-        asset_ctx::refresh_asset_thumbs(db.conn(), cache_root, &req.asset_ids)
+        asset_ctx::refresh_asset_thumbs_with_engine(
+            db.conn(),
+            cache_root,
+            engine.as_ref(),
+            &req.asset_ids,
+        )
     });
-    crate::thumb::invalidate_assets_for_cache(cache_root, &req.asset_ids);
+    if engine.is_none() {
+        crate::thumb::invalidate_assets_for_cache(cache_root, &req.asset_ids);
+    }
     match res {
         Ok(rep) => json_ok(&json!({ "refreshed": rep.refreshed, "errors": rep.errors })),
         Err(err) => MiaoFfiResult::from_core_error(&err),

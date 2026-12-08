@@ -172,13 +172,21 @@ Rectangle {
         onTriggered: bar.dispatchSearch()
     }
 
+    property string lastSmartFolderId: ""
+
     Connections {
         target: LibraryController
         function onFilterChanged(): void {
             if (LibraryController.activeSection === "smart" && LibraryController.activeSmartFolderId.length > 0) {
-                bar.loadQueryText(LibraryController.smartFolderQuery(LibraryController.activeSmartFolderId))
-            } else if (!LibraryController.searchActive && bar.hasQuery && !input.activeFocus) {
-                bar.loadQueryText("")
+                if (LibraryController.activeSmartFolderId !== bar.lastSmartFolderId) {
+                    bar.lastSmartFolderId = LibraryController.activeSmartFolderId
+                    bar.loadQueryText(LibraryController.smartFolderQuery(LibraryController.activeSmartFolderId))
+                }
+            } else {
+                bar.lastSmartFolderId = ""
+                if (!LibraryController.searchActive && bar.hasQuery && !input.activeFocus) {
+                    bar.loadQueryText("")
+                }
             }
         }
     }
@@ -267,10 +275,10 @@ Rectangle {
                             fontWeight: Theme.weightEmphasis
                         }
 
-                        Text {
+                        MText {
                             text: "×"
                             color: rmCap.containsMouse ? Theme.textPrimary : Theme.textMuted
-                            font.pixelSize: Theme.fontSizeXs
+                            fontSize: Theme.fontSizeXs
 
                             MouseArea {
                                 id: rmCap
@@ -372,14 +380,12 @@ Rectangle {
             border.width: 1
             border.color: Theme.borderSubtle
 
-            Text {
+            MText {
                 id: kbdLbl
                 anchors.centerIn: parent
                 text: "Ctrl K"
                 color: Theme.textMuted
-                font.family: Theme.fontMono
-                font.pixelSize: Theme.fontSizeXs
-                font.variableAxes: Theme.fontAxesRegular
+                fontSize: Theme.fontSizeXs
             }
         }
 

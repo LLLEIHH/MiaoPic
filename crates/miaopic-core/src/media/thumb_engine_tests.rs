@@ -526,6 +526,7 @@ fn nas_prewarm_hydrates_local_ssd_and_registers_sqlite() {
             display_tier: DisplayTier::L,
             disk_quota_mb: 1024,
             sync_thumbs_dir: Some(nas_sync.clone()),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -563,6 +564,7 @@ fn extreme_portrait_requested_edge_preserves_short_edge_crispness() {
             display_tier: DisplayTier::L,
             disk_quota_mb: 256,
             sync_thumbs_dir: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -610,6 +612,7 @@ fn external_edit_with_stale_known_hash_regenerates_without_poisoning_db() {
             display_tier: DisplayTier::L,
             disk_quota_mb: 256,
             sync_thumbs_dir: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -794,6 +797,7 @@ fn bg_pregen_generates_disk_thumbs_without_polluting_lru_and_cache_only_hits() {
             display_tier: DisplayTier::L,
             disk_quota_mb: 1024,
             sync_thumbs_dir: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -885,6 +889,7 @@ fn startup_prewarm_cached_batch_populates_lru_without_raising_memory_budget() {
                 display_tier: DisplayTier::L,
                 disk_quota_mb: 256,
                 sync_thumbs_dir: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -923,6 +928,7 @@ fn startup_prewarm_cached_batch_populates_lru_without_raising_memory_budget() {
             display_tier: DisplayTier::L,
             disk_quota_mb: 256,
             sync_thumbs_dir: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1064,4 +1070,191 @@ fn thumb_cache_index_concurrent_wal_readers_with_writer() {
         h.join().unwrap();
     }
     assert_eq!(idx.get("asset/item_63").unwrap().bucket_size, 768);
+}
+
+#[test]
+fn evict_queries_use_idx_thumb_lru_without_temp_btree() {
+    use crate::media::thumb_db::{
+        ThumbCacheIndex, ThumbCacheRecord, SQL_EVICT_ACTIVE_CANDIDATES, SQL_EVICT_STALE_CANDIDATES,
+    };
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let idx = ThumbCacheIndex::open(tmp.path()).unwrap();
+
+    // 插入旧档位/小桶（较新访问）与当前档位（更旧访问），验证淘汰仍严格优先旧档位
+    idx.upsert(&ThumbCacheRecord {
+        asset_id: "asset/active_old".into(),
+        file_mtime_ns: 1,
+        bucket_size: 1024,
+        tier: ThumbTier::Quality,
+        thumb_width: 1024,
+        thumb_height: 768,
+        is_cropped: false,
+        byte_size: 4000,
+        last_accessed_at: 10,
+        source_hash: "aaaa1111bbbb2222".into(),
+    })
+    .unwrap();
+    idx.upsert(&ThumbCacheRecord {
+        asset_id: "asset/stale_newer".into(),
+        file_mtime_ns: 1,
+        bucket_size: 768,
+        tier: ThumbTier::Quality,
+        thumb_width: 768,
+        thumb_height: 576,
+        is_cropped: false,
+        byte_size: 4000,
+        last_accessed_at: 500,
+        source_hash: "cccc3333dddd4444".into(),
+    })
+    .unwrap();
+
+    let conn = rusqlite::Connection::open(idx.db_path()).unwrap();
+    for (name, sql) in [
+        ("stale", SQL_EVICT_STALE_CANDIDATES),
+        ("active", SQL_EVICT_ACTIVE_CANDIDATES),
+    ] {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let details: Vec<String> = stmt
+            .query_map(rusqlite::params![1i64, 1024i64, 256i64], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .flatten()
+            .collect();
+        let joined = details.join(" | ");
+        assert!(
+            joined.contains("idx_thumb_lru"),
+            "{name} 淘汰查询未命中 idx_thumb_lru：{joined}"
+        );
+        assert!(
+            !joined.to_ascii_uppercase().contains("TEMP B-TREE"),
+            "{name} 淘汰查询不得退化为 TEMP B-TREE 排序：{joined}"
+        );
+    }
+
+    // active_bucket = 1024（4K@200% Quality）下，768px 虽更新近仍须优先于 1024px 被淘汰
+    let cache = CacheStore::new(tmp.path());
+    let rep = idx
+        .evict_to_quota(&cache, 5000, 1024, ThumbTier::Quality)
+        .unwrap();
+    assert_eq!(rep.evicted_files, 1);
+    assert!(idx.get("asset/stale_newer").is_none());
+    assert!(idx.get("asset/active_old").is_some());
+}
+
+#[test]
+fn fast_scrolling_pauses_lazy_upgrade_until_scrolling_stops() {
+    let (tmp, engine) = make_engine();
+    let src = tmp.path().join("scroll_poster.png");
+    std::fs::write(&src, testdata::solid_png(1600, 1200, [90, 140, 200, 255])).unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    engine.set_upgrade_listener(Some(Arc::new(move |ev| {
+        let _ = tx.send(ev);
+    })));
+
+    let cancel = AtomicBool::new(false);
+    let speed_req = ThumbRequest {
+        asset_id: "asset/scroll_lazy".into(),
+        source_path: src.clone(),
+        known_file_hash: None,
+        bucket: 384,
+        tier: ThumbTier::Speed,
+        display_tier: DisplayTier::S,
+        priority: ThumbPriority::High,
+        lod_max_edge: 0,
+        requested_edge: 0,
+        cache_only: false,
+    };
+    engine.resolve_blocking(&speed_req, &cancel).unwrap();
+
+    // 进入高速滚动状态后再切到质量档 768：应立刻返回 384 占位图，但低优懒升级暂停让行不解码
+    engine.set_fast_scrolling(true);
+    engine.reconfigure(ThumbEngineConfig {
+        tier: ThumbTier::Quality,
+        display_tier: DisplayTier::L,
+        ..Default::default()
+    });
+    let quality_req = ThumbRequest {
+        asset_id: "asset/scroll_lazy".into(),
+        source_path: src,
+        known_file_hash: None,
+        bucket: 768,
+        tier: ThumbTier::Quality,
+        display_tier: DisplayTier::L,
+        priority: ThumbPriority::High,
+        lod_max_edge: 0,
+        requested_edge: 0,
+        cache_only: false,
+    };
+    let r = engine.resolve_blocking(&quality_req, &cancel).unwrap();
+    assert!(r.from_cache && r.upgrade_pending);
+    assert!(
+        rx.recv_timeout(Duration::from_millis(120)).is_err(),
+        "高速滚动期间低优懒升级必须暂停让行，不得立即消耗解码线程"
+    );
+
+    // 停止高速滚动后，挂起的懒升级应自动恢复并完成通知
+    engine.set_fast_scrolling(false);
+    let ev = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("停止滚动后懒升级应自动恢复完成");
+    assert_eq!(ev.asset_id, "asset/scroll_lazy");
+    assert_eq!(ev.bucket, 768);
+    engine.shutdown();
+}
+
+#[test]
+fn unc_path_detection_and_nas_zero_stat_cache_hit() {
+    assert!(is_unc_path(Path::new(r"\\nas-server\share\art.psd")));
+    assert!(!is_unc_path(Path::new(r"C:\Photos\art.psd")));
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let nas_sync_dir = tmp.path().join("nas_sync");
+    std::fs::create_dir_all(&nas_sync_dir).unwrap();
+    let img_path = tmp.path().join("nas_cached.png");
+    std::fs::write(&img_path, testdata::solid_png(1400, 900, [200, 40, 40, 255])).unwrap();
+
+    let engine = ThumbEngine::new(
+        tmp.path().join("cache"),
+        ThumbEngineConfig {
+            tier: ThumbTier::Quality,
+            display_tier: DisplayTier::L,
+            sync_thumbs_dir: Some(nas_sync_dir),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cancel = AtomicBool::new(false);
+    let req = ThumbRequest {
+        asset_id: "asset/nas_zero_stat".into(),
+        source_path: img_path.clone(),
+        known_file_hash: None,
+        bucket: 512,
+        tier: ThumbTier::Quality,
+        display_tier: DisplayTier::L,
+        priority: ThumbPriority::High,
+        lod_max_edge: 0,
+        requested_edge: 0,
+        cache_only: false,
+    };
+    let first = engine.resolve_blocking(&req, &cancel).unwrap();
+    assert!(!first.from_cache);
+
+    // 清空内存 LRU 并替换原文件（含新 mtime）：NAS 模式下 L2 SQLite 命中走零 stat 快路径，不触发 SMB stat
+    engine.trim_memory(0);
+    std::fs::write(&img_path, testdata::solid_png(1400, 900, [20, 220, 20, 255])).unwrap();
+    let future_time = std::time::SystemTime::now() + Duration::from_secs(15);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&img_path)
+        .unwrap()
+        .set_modified(future_time)
+        .unwrap();
+
+    let hit = engine.resolve_blocking(&req, &cancel).unwrap();
+    assert!(hit.from_cache, "NAS 模式下 L2 SQLite 缓存命中应零 stat 直接出图");
+    assert!(hit.pixels.rgba_premul[0] > 150, "应直接返回已缓存的红色缩略图");
+    engine.shutdown();
 }

@@ -381,14 +381,12 @@ Item {
 
                 Behavior on color { ColorAnimation { duration: Theme.animFast } }
 
-                Text {
+                MText {
                     anchors.centerIn: parent
                     text: "B"
                     color: dockRoot.curBold ? Theme.accentText : Theme.textPrimary
-                    renderType: Text.NativeRendering
-                    font.family: Theme.fontFamilyUI
-                    font.pixelSize: Theme.fontSizeSm
-                    font.variableAxes: ({ "wght": 750 })
+                    fontSize: Theme.fontSizeSm
+                    fontWeight: 750
                 }
 
                 MouseArea {
@@ -414,15 +412,13 @@ Item {
 
                 Behavior on color { ColorAnimation { duration: Theme.animFast } }
 
-                Text {
+                MText {
                     anchors.centerIn: parent
                     text: "I"
                     color: dockRoot.curItalic ? Theme.accentText : Theme.textPrimary
-                    renderType: Text.NativeRendering
-                    font.family: Theme.fontFamilyUI
-                    font.pixelSize: Theme.fontSizeSm
+                    fontSize: Theme.fontSizeSm
+                    fontWeight: 600
                     font.italic: true
-                    font.variableAxes: ({ "wght": 600 })
                 }
 
                 MouseArea {
@@ -448,15 +444,13 @@ Item {
 
                 Behavior on color { ColorAnimation { duration: Theme.animFast } }
 
-                Text {
+                MText {
                     anchors.centerIn: parent
                     text: "U"
                     color: dockRoot.curUnderline ? Theme.accentText : Theme.textPrimary
-                    renderType: Text.NativeRendering
-                    font.family: Theme.fontFamilyUI
-                    font.pixelSize: Theme.fontSizeSm
+                    fontSize: Theme.fontSizeSm
+                    fontWeight: 600
                     font.underline: true
-                    font.variableAxes: ({ "wght": 600 })
                 }
 
                 MouseArea {

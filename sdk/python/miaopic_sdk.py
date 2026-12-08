@@ -142,7 +142,7 @@ class HostClient:
         self._next_id = 100
 
     def _write_frame(self, payload: Dict[str, Any]) -> None:
-        line = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        line = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         self._writer.write(line + "\n")
         self._writer.flush()
 
@@ -187,7 +187,9 @@ class HostClient:
     def report_progress(self, message: str, percent: Optional[float] = None) -> None:
         params: Dict[str, Any] = {"message": message}
         if percent is not None:
-            params["percent"] = max(0.0, min(100.0, float(percent)))
+            pct = float(percent)
+            if math.isfinite(pct):
+                params["percent"] = max(0.0, min(100.0, pct))
         self.notify("host.progress", params)
 
     def log(self, level: str, message: str) -> None:

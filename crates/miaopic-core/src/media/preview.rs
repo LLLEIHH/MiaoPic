@@ -19,7 +19,7 @@ use std::time::SystemTime;
 
 use crate::error::{MiaoError, MiaoResult};
 
-use super::cache::{content_hash, CacheKind, CacheStore};
+use super::cache::{content_hash, content_hash_file, CacheKind, CacheStore};
 use super::decode::{self, DecodedImage};
 use super::format::{self, ImageFormat};
 use super::hdr;
@@ -150,9 +150,10 @@ impl Router {
             }
         }
 
-        // 2) 读取原文件
-        let bytes = std::fs::read(source)?;
-        if bytes.is_empty() {
+        // 2) 仅先探测文件头魔数（≤4KB）：PSD 与纯 Tier 2 格式（.psb/.ai/.pdf）走 64KB 流式哈希 + 真流式解码，
+        // 避免把百 MB 多图层原文件整体读进 Vec<u8>；快格式仍保持 0 BLAKE3 极速直读。
+        let probe = decode::read_probe(source)?;
+        if probe.is_empty() {
             return Err(MiaoError::DecodeFailed(format!(
                 "源文件为空：{}",
                 source.display()
@@ -160,13 +161,19 @@ impl Router {
         }
         check_cancelled(cancel)?;
 
-        let probe = &bytes[..bytes.len().min(format::MAGIC_PROBE_LEN)];
-        let fmt = match format::detect_format(source, probe) {
+        let fmt = match format::detect_format(source, &probe) {
             Ok(f) => f,
             Err(detect_err) => {
                 if format::is_tier2_ext(&ext) {
                     if let Some(sidecar) = self.resolve_tier2_pub() {
-                        let source_hash = content_hash(&bytes);
+                        let (source_hash, file_size, _) = content_hash_file(source, 0)?;
+                        if file_size == 0 {
+                            return Err(MiaoError::DecodeFailed(format!(
+                                "源文件为空：{}",
+                                source.display()
+                            )));
+                        }
+                        check_cancelled(cancel)?;
                         if let Some(hit) =
                             self.try_decode_existing_cache(&source_hash, target_edge, cancel)?
                         {
@@ -187,6 +194,78 @@ impl Router {
                 return Err(detect_err);
             }
         };
+
+        // 2b) PSD 专用真流式路径：64KB 缓冲流式算哈希 + 查磁盘预览缓存 + BufReader<File> seek() 跳过图层区解码
+        if fmt == ImageFormat::PsdRgb8 {
+            let (source_hash, _, _) = content_hash_file(source, 0)?;
+            check_cancelled(cancel)?;
+            if let Some(hit) = self.try_decode_existing_cache(&source_hash, target_edge, cancel)? {
+                return Ok(hit);
+            }
+            let psd_out = match super::psd::decode_file(source) {
+                Ok(out) => out,
+                Err(tier1_err) => {
+                    if let Some(sidecar) = self.resolve_tier2_pub() {
+                        let out = self.produce_via_tier2(
+                            &sidecar,
+                            source,
+                            &ext,
+                            CacheKind::Preview,
+                            &source_hash,
+                            target_edge,
+                            None,
+                        )?;
+                        return self.finish_from_tier2_outcome(out, target_edge, cancel);
+                    }
+                    return Err(tier1_err);
+                }
+            };
+            check_cancelled(cancel)?;
+            let mut decoded = psd_out.image;
+            let (nat_w, nat_h) = (psd_out.info.width, psd_out.info.height);
+            let color_mode = psd_out.info.color_mode.to_string();
+            let bit_depth = psd_out.info.bit_depth as u8;
+
+            if decoded.width > target_edge || decoded.height > target_edge {
+                let (tw, th) = resize::fit_dimensions(decoded.width, decoded.height, target_edge);
+                decoded = resize::resize_to(&decoded, tw, th)?;
+            }
+            check_cancelled(cancel)?;
+
+            let cache_path = self
+                .cache()
+                .path_for(CacheKind::Preview, &source_hash)
+                .unwrap_or_default();
+            if target_edge == DEFAULT_PREVIEW_MAX_EDGE {
+                let _ = async_cache_sender().try_send(AsyncPreviewCacheJob {
+                    cache: self.cache().clone(),
+                    hash: source_hash.clone(),
+                    image: decoded.clone(),
+                });
+            }
+            resize::premultiply_rgba_inplace(&mut decoded.rgba, decoded.width, decoded.height)?;
+
+            return Ok(PreviewDirectOutcome {
+                decoded,
+                natural_width: nat_w,
+                natural_height: nat_h,
+                color_mode,
+                bit_depth,
+                from_cache: false,
+                premultiplied: true,
+                source_hash,
+                cache_path,
+            });
+        }
+
+        let bytes = std::fs::read(source)?;
+        if bytes.is_empty() {
+            return Err(MiaoError::DecodeFailed(format!(
+                "源文件为空：{}",
+                source.display()
+            )));
+        }
+        check_cancelled(cancel)?;
 
         // 3) 快格式（JPEG / PNG / WebP / BMP / GIF）：
         // 直接解码 → 先缩放到目标尺寸 → 再执行 ICC 色彩转换 → SIMD 预乘 Alpha → 直接返回，

@@ -536,8 +536,8 @@ fn decode_source_for_export(
     tone_map_op: ToneMapOperator,
     exposure_ev: f32,
 ) -> MiaoResult<DecodeOutcome> {
-    let bytes = fs::read(src_path)?;
-    if bytes.is_empty() {
+    let probe = decode::read_probe(src_path)?;
+    if probe.is_empty() {
         return Err(MiaoError::DecodeFailed("源文件为空".into()));
     }
     let ext = src_path
@@ -545,8 +545,50 @@ fn decode_source_for_export(
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let probe = &bytes[..bytes.len().min(media_format::MAGIC_PROBE_LEN)];
-    let fmt = media_format::detect_format(src_path, probe)?;
+    let fmt = media_format::detect_format(src_path, &probe)?;
+
+    // PSD 走真流式 BufReader<File> + seek() 解码，避免将几百 MB 多图层 PSD 整体读入内存
+    if fmt == ImageFormat::PsdRgb8 {
+        return match crate::media::psd::decode_file(src_path) {
+            Ok(psd_out) => Ok(DecodeOutcome {
+                decoded: psd_out.image,
+                hdr_converted: false,
+                source_hdr_kind: "none".to_string(),
+                tone_map_used: None,
+            }),
+            Err(tier1_err) => {
+                if let Some(sidecar) = magick::current_sidecar() {
+                    let hdr_img =
+                        decode_tier2_pfm_image(&sidecar, src_path, fmt, &ext, &probe, 0, false)?;
+                    let kind = hdr_img.kind;
+                    let apply_tm = hdr_to_sdr && kind.is_hdr();
+                    let sdr = hdr_img.to_srgb_rgba8(
+                        if apply_tm {
+                            tone_map_op
+                        } else {
+                            ToneMapOperator::LinearClamp
+                        },
+                        if apply_tm { exposure_ev } else { 0.0 },
+                    )?;
+                    return Ok(DecodeOutcome {
+                        decoded: sdr,
+                        hdr_converted: apply_tm,
+                        source_hdr_kind: kind.as_db_str().to_string(),
+                        tone_map_used: apply_tm
+                            .then(|| effective_tone_map_label(tone_map_op, kind).to_string()),
+                    });
+                }
+                Err(MiaoError::DecodeFailed(format!(
+                    "PSD 解码失败（可配置 ImageMagick Tier 2 兜底）: {tier1_err}"
+                )))
+            }
+        };
+    }
+
+    let bytes = fs::read(src_path)?;
+    if bytes.is_empty() {
+        return Err(MiaoError::DecodeFailed("源文件为空".into()));
+    }
     let hdr_meta = hdr::probe_hdr_metadata(fmt, &ext, &bytes);
 
     if hdr_to_sdr {

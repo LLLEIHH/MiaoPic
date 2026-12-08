@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::db::conn::{Db, OpenMode};
 use crate::db::plugin_store::{self, PluginMetaUpsert};
+use crate::db::pool;
 use crate::media::magick;
 
 use super::manifest::PluginManifest;
@@ -21,8 +21,8 @@ use super::protocol::{
 use super::rpc_handlers;
 use super::rpc_media_export;
 
-/// 宿主应用版本号常量（返回给 `host.info` 及环境变量）。
-pub const HOST_APP_VERSION: &str = "3.0.0";
+/// 宿主应用版本号常量（与 `miaopic-core` Cargo.toml 同源，返回给 `host.info` 及环境变量）。
+pub const HOST_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// 宿主执行上下文（只传递所需最小信息，不向插件进程暴露 `db_path`）。
 pub struct HostRpcContext<'a> {
@@ -31,6 +31,8 @@ pub struct HostRpcContext<'a> {
     pub data_dir: Option<&'a Path>,
     pub db_path: Option<&'a Path>,
     pub read_only: bool,
+    /// 仅官方内置插件允许调用特权宿主 API（如 `media.configureMagick`）
+    pub official: bool,
     pub mutated_library: Cell<bool>,
     pub mutated_meta: Cell<bool>,
 }
@@ -49,9 +51,15 @@ impl<'a> HostRpcContext<'a> {
             data_dir,
             db_path,
             read_only,
+            official: false,
             mutated_library: Cell::new(false),
             mutated_meta: Cell::new(false),
         }
+    }
+
+    pub fn with_official(mut self, official: bool) -> Self {
+        self.official = official;
+        self
     }
 }
 
@@ -209,13 +217,9 @@ fn handle_set_asset_meta(ctx: &HostRpcContext<'_>, req: &RpcRequest) -> RpcRespo
             num_value: e.num_value,
         })
         .collect();
-    let mut db = match Db::open(db_path, OpenMode::ReadWrite) {
-        Ok(d) => d,
-        Err(e) => return RpcResponse::err(req.id, RPC_ERR_INTERNAL, e.to_string()),
-    };
-    let res =
-        plugin_store::meta_set_batch(db.conn_mut(), &ctx.manifest.id, &params.asset_id, &upserts);
-    let _ = db.close();
+    let res = pool::with_rw(db_path, |db| {
+        plugin_store::meta_set_batch(db.conn_mut(), &ctx.manifest.id, &params.asset_id, &upserts)
+    });
     match res {
         Ok(written) => {
             if written > 0 {
@@ -239,12 +243,9 @@ fn handle_list_asset_meta(ctx: &HostRpcContext<'_>, req: &RpcRequest) -> RpcResp
         Ok(p) => p,
         Err(e) => return RpcResponse::err(req.id, RPC_ERR_INVALID_PARAMS, format!("参数错误: {e}")),
     };
-    let db = match Db::open(db_path, OpenMode::ReadOnly) {
-        Ok(d) => d,
-        Err(e) => return RpcResponse::err(req.id, RPC_ERR_INTERNAL, e.to_string()),
-    };
-    let res = plugin_store::meta_list_for_asset(db.conn(), &params.asset_id, Some(&ctx.manifest.id));
-    let _ = db.close();
+    let res = pool::with_ro(db_path, |db| {
+        plugin_store::meta_list_for_asset(db.conn(), &params.asset_id, Some(&ctx.manifest.id))
+    });
     match res {
         Ok(entries) => {
             let arr: Vec<Value> = entries
@@ -283,17 +284,14 @@ fn handle_delete_asset_meta(ctx: &HostRpcContext<'_>, req: &RpcRequest) -> RpcRe
         Ok(p) => p,
         Err(e) => return RpcResponse::err(req.id, RPC_ERR_INVALID_PARAMS, format!("参数错误: {e}")),
     };
-    let mut db = match Db::open(db_path, OpenMode::ReadWrite) {
-        Ok(d) => d,
-        Err(e) => return RpcResponse::err(req.id, RPC_ERR_INTERNAL, e.to_string()),
-    };
-    let res = plugin_store::meta_delete_for_asset(
-        db.conn_mut(),
-        &ctx.manifest.id,
-        &params.asset_id,
-        params.meta_keys.as_deref(),
-    );
-    let _ = db.close();
+    let res = pool::with_rw(db_path, |db| {
+        plugin_store::meta_delete_for_asset(
+            db.conn_mut(),
+            &ctx.manifest.id,
+            &params.asset_id,
+            params.meta_keys.as_deref(),
+        )
+    });
     match res {
         Ok(deleted) => {
             if deleted > 0 {
@@ -321,12 +319,9 @@ fn handle_kv_get(ctx: &HostRpcContext<'_>, req: &RpcRequest) -> RpcResponse {
         Ok(p) => p,
         Err(e) => return RpcResponse::err(req.id, RPC_ERR_INVALID_PARAMS, format!("参数错误: {e}")),
     };
-    let db = match Db::open(db_path, OpenMode::ReadOnly) {
-        Ok(d) => d,
-        Err(e) => return RpcResponse::err(req.id, RPC_ERR_INTERNAL, e.to_string()),
-    };
-    let res = plugin_store::kv_get(db.conn(), &ctx.manifest.id, &params.key);
-    let _ = db.close();
+    let res = pool::with_ro(db_path, |db| {
+        plugin_store::kv_get(db.conn(), &ctx.manifest.id, &params.key)
+    });
     match res {
         Ok(Some(raw)) => {
             let parsed = serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw));
@@ -360,12 +355,9 @@ fn handle_kv_set(ctx: &HostRpcContext<'_>, req: &RpcRequest) -> RpcResponse {
         Ok(s) => s,
         Err(e) => return RpcResponse::err(req.id, RPC_ERR_INVALID_PARAMS, e.to_string()),
     };
-    let db = match Db::open(db_path, OpenMode::ReadWrite) {
-        Ok(d) => d,
-        Err(e) => return RpcResponse::err(req.id, RPC_ERR_INTERNAL, e.to_string()),
-    };
-    let res = plugin_store::kv_set(db.conn(), &ctx.manifest.id, &params.key, &raw);
-    let _ = db.close();
+    let res = pool::with_rw(db_path, |db| {
+        plugin_store::kv_set(db.conn(), &ctx.manifest.id, &params.key, &raw)
+    });
     match res {
         Ok(()) => RpcResponse::ok(req.id, json!({ "ok": true })),
         Err(e) => RpcResponse::err(req.id, RPC_ERR_INTERNAL, e.to_string()),
@@ -391,12 +383,9 @@ fn handle_kv_delete(ctx: &HostRpcContext<'_>, req: &RpcRequest) -> RpcResponse {
         Ok(p) => p,
         Err(e) => return RpcResponse::err(req.id, RPC_ERR_INVALID_PARAMS, format!("参数错误: {e}")),
     };
-    let db = match Db::open(db_path, OpenMode::ReadWrite) {
-        Ok(d) => d,
-        Err(e) => return RpcResponse::err(req.id, RPC_ERR_INTERNAL, e.to_string()),
-    };
-    let res = plugin_store::kv_delete(db.conn(), &ctx.manifest.id, &params.key);
-    let _ = db.close();
+    let res = pool::with_rw(db_path, |db| {
+        plugin_store::kv_delete(db.conn(), &ctx.manifest.id, &params.key)
+    });
     match res {
         Ok(deleted) => RpcResponse::ok(req.id, json!({ "deleted": deleted })),
         Err(e) => RpcResponse::err(req.id, RPC_ERR_INTERNAL, e.to_string()),
@@ -415,12 +404,9 @@ fn handle_kv_list(ctx: &HostRpcContext<'_>, req: &RpcRequest) -> RpcResponse {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let db = match Db::open(db_path, OpenMode::ReadOnly) {
-        Ok(d) => d,
-        Err(e) => return RpcResponse::err(req.id, RPC_ERR_INTERNAL, e.to_string()),
-    };
-    let res = plugin_store::kv_list(db.conn(), &ctx.manifest.id);
-    let _ = db.close();
+    let res = pool::with_ro(db_path, |db| {
+        plugin_store::kv_list(db.conn(), &ctx.manifest.id)
+    });
     match res {
         Ok(rows) => {
             let arr: Vec<Value> = rows
@@ -459,6 +445,13 @@ fn handle_magick_status(ctx: &HostRpcContext<'_>, req: &RpcRequest) -> RpcRespon
 }
 
 fn handle_configure_magick(ctx: &HostRpcContext<'_>, req: &RpcRequest) -> RpcResponse {
+    if !ctx.official {
+        return RpcResponse::err(
+            req.id,
+            RPC_ERR_PERMISSION_DENIED,
+            "安全拦截：仅官方内置插件允许修改全局 ImageMagick 引擎配置",
+        );
+    }
     if let Err(resp) = require_perm(ctx, req.id, "media:process") {
         return resp;
     }

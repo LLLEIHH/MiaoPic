@@ -76,7 +76,7 @@ impl WatcherConfig {
     /// 实际监听的目录。
     ///
     /// 索引库监听 `<root>/images`（Eagle 结构）；若不存在则退回 `<root>` 本身，
-    /// 让通用索引库（用户直接把素材放库根）也能被感知。
+    /// 让通用索引库（用户直接把素材放库根或子目录）也能被感知。
     pub fn watch_dir(&self) -> PathBuf {
         let images = self.root_path.join(crate::import::IMAGES_DIR);
         if images.is_dir() {
@@ -84,6 +84,11 @@ impl WatcherConfig {
         } else {
             self.root_path.clone()
         }
+    }
+
+    /// 是否为 Eagle `.info` 扁平目录布局（存在 `<root>/images` 目录）。
+    pub fn is_eagle_layout(&self) -> bool {
+        self.root_path.join(crate::import::IMAGES_DIR).is_dir()
     }
 }
 
@@ -161,8 +166,15 @@ impl Watcher {
         })
         .map_err(|e| MiaoError::Unknown(format!("创建文件监听器失败: {e}")))?;
 
+        // Eagle 布局下 images/ 内有数千 .info 目录，仅监听一层避免无谓事件；
+        // 普通索引库支持任意层级子目录，必须启用 RecursiveMode::Recursive（Windows ReadDirectoryChangesW 仅占单句柄）。
+        let recursive_mode = if config.is_eagle_layout() {
+            RecursiveMode::NonRecursive
+        } else {
+            RecursiveMode::Recursive
+        };
         inner
-            .watch(&watch_dir, RecursiveMode::NonRecursive)
+            .watch(&watch_dir, recursive_mode)
             .map_err(|e| MiaoError::IoPermission(format!("监听 {} 失败: {e}", watch_dir.display())))?;
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -246,7 +258,7 @@ impl Drop for Watcher {
     }
 }
 
-/// 聚合线程主体：收事件 → 静默窗口 → 合批 → 回调。
+/// 聚合线程主体：收事件 → 静默窗口（带最大刷新上限防饿死）→ 合批 → 回调。
 fn spawn_aggregator(
     rx: mpsc::Receiver<notify::Result<Event>>,
     stop: Arc<AtomicBool>,
@@ -254,52 +266,82 @@ fn spawn_aggregator(
     root_id: String,
     on_change: ChangeCallback,
 ) -> JoinHandle<()> {
+    // 持续写入流下的最大等待间隔：默认 debounce=500ms 时上限 3s，避免防抖被持续事件无限推迟饿死
+    let max_flush_interval = debounce
+        .saturating_mul(6)
+        .max(Duration::from_millis(500))
+        .min(Duration::from_secs(3));
+
     std::thread::Builder::new()
         .name("miaopic-watcher".into())
         .spawn(move || {
             let mut pending: Vec<Event> = Vec::new();
+            let mut first_event_at: Option<Instant> = None;
             let mut last_event_at: Option<Instant> = None;
+
+            let flush_pending = |pending: &mut Vec<Event>,
+                                 first_at: &mut Option<Instant>,
+                                 last_at: &mut Option<Instant>| {
+                if pending.is_empty() {
+                    *first_at = None;
+                    *last_at = None;
+                    return;
+                }
+                let evs = std::mem::take(pending);
+                *first_at = None;
+                *last_at = None;
+                if let Some(out) = summarize(&evs, &root_id) {
+                    on_change(&out);
+                }
+            };
 
             loop {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
 
-                // 有积压时用短超时，否则等到静默窗口结束
-                let wait = match last_event_at {
-                    None => POLL_TICK,
-                    Some(t) => {
-                        let elapsed = t.elapsed();
-                        if elapsed >= debounce {
-                            // 静默已达标 → 立刻处理
-                            Duration::ZERO
-                        } else {
-                            (debounce - elapsed).min(POLL_TICK)
-                        }
+                // 若静默达标或首事件至今已达最大刷新间隔，立刻刷出
+                let should_flush_now = !pending.is_empty()
+                    && (last_event_at.is_some_and(|t| t.elapsed() >= debounce)
+                        || first_event_at.is_some_and(|t| t.elapsed() >= max_flush_interval));
+                if should_flush_now {
+                    flush_pending(&mut pending, &mut first_event_at, &mut last_event_at);
+                    continue;
+                }
+
+                let wait = match (first_event_at, last_event_at) {
+                    (Some(first), Some(last)) => {
+                        let rem_quiet = debounce.saturating_sub(last.elapsed());
+                        let rem_max = max_flush_interval.saturating_sub(first.elapsed());
+                        rem_quiet.min(rem_max).min(POLL_TICK)
                     }
+                    _ => POLL_TICK,
                 };
 
                 match rx.recv_timeout(wait) {
                     Ok(Ok(ev)) => {
                         if is_relevant(&ev) {
+                            let now = Instant::now();
+                            if first_event_at.is_none() {
+                                first_event_at = Some(now);
+                            }
+                            last_event_at = Some(now);
                             pending.push(ev);
-                            last_event_at = Some(Instant::now());
+                            // 持续高频事件流可能从不触发 Timeout，此处同样检查最大刷新上限
+                            if first_event_at.is_some_and(|t| t.elapsed() >= max_flush_interval) {
+                                flush_pending(&mut pending, &mut first_event_at, &mut last_event_at);
+                            }
                         }
                     }
                     Ok(Err(_)) => {
                         // 单个底层错误（如路径被外部锁住）：忽略，继续监听
                     }
                     Err(RecvTimeoutError::Timeout) => {
-                        // 到点且有积压 → 合批处理
-                        let should_flush = last_event_at
-                            .map(|t| t.elapsed() >= debounce)
-                            .unwrap_or(false);
-                        if should_flush && !pending.is_empty() {
-                            let evs = std::mem::take(&mut pending);
-                            last_event_at = None;
-                            if let Some(out) = summarize(&evs, &root_id) {
-                                on_change(&out);
-                            }
+                        let should_flush = !pending.is_empty()
+                            && (last_event_at.is_some_and(|t| t.elapsed() >= debounce)
+                                || first_event_at.is_some_and(|t| t.elapsed() >= max_flush_interval));
+                        if should_flush {
+                            flush_pending(&mut pending, &mut first_event_at, &mut last_event_at);
                         }
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -309,24 +351,43 @@ fn spawn_aggregator(
         .expect("创建监听线程失败")
 }
 
+/// 过滤 MiaoPic 内部元数据/锁/WAL 路径，防止递归监听自身写库造成事件风暴。
+fn is_internal_meta_path(p: &Path) -> bool {
+    for comp in p.components() {
+        if let std::path::Component::Normal(s) = comp {
+            let name = s.to_string_lossy();
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with(".miaopic-")
+                || lower.ends_with(".db-wal")
+                || lower.ends_with(".db-shm")
+                || lower.ends_with(".db-journal")
+                || lower == "library.db"
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// 是否是我们关心的事件类型。
 ///
 /// Eagle 的素材是目录（`<id>.info`），因此只用创建/删除/改名就能判断增删。
 /// `Access(Close(Write))` 也关心：某些编辑器/同步工具会用「写临时文件再
 /// 覆盖」的方式，最终表现为 Close(Write) 而不是 Create。
 fn is_relevant(ev: &Event) -> bool {
-    matches!(
+    let kind_ok = matches!(
         ev.kind,
         EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))
-    ) || matches!(ev.kind, EventKind::Access(notify::event::AccessKind::Close(_)))
+    ) || matches!(ev.kind, EventKind::Access(notify::event::AccessKind::Close(_)));
+    kind_ok && ev.paths.iter().any(|p| !is_internal_meta_path(p))
 }
 
 /// 把一批 raw event 压成计数摘要 + 完整路径列表。
 ///
-/// 同一条目可能产生多个事件（Create + Modify × N），因此按**路径去重**，
-/// 并以「出现过 Create 就算新增，出现过 Remove 就算删除」的宽松规则归类。
-/// 这样做的偏差是：一次「删了又建同名」会被同时计入新增与删除 ——
-/// 这恰好是符合直觉的（用户确实做了这两件事）。
+/// 同一路径在防抖窗口内若同时产生 Create 与 Remove（如 Photoshop/VSCode 原子保存：
+/// 删旧文件 + 临时文件 rename 覆盖），以最终磁盘 `path.exists()` 裁决为单一权威状态，
+/// 杜绝原子保存把在线文件误标为离线。
 fn summarize(events: &[Event], root_id: &str) -> Option<WatchEvent> {
     use std::collections::HashMap;
 
@@ -339,6 +400,9 @@ fn summarize(events: &[Event], root_id: &str) -> Option<WatchEvent> {
     let mut by_path: HashMap<&Path, Flags> = HashMap::new();
     for ev in events {
         for p in &ev.paths {
+            if is_internal_meta_path(p) {
+                continue;
+            }
             let e = by_path.entry(p.as_path()).or_default();
             match ev.kind {
                 EventKind::Create(_) => e.created = true,
@@ -366,38 +430,60 @@ fn summarize(events: &[Event], root_id: &str) -> Option<WatchEvent> {
         return None;
     }
 
-    let added = by_path.values().filter(|f| f.created).count();
-    let removed = by_path.values().filter(|f| f.removed).count();
-    if added == 0 && removed == 0 {
-        return None;
-    }
-
     let mut changes: Vec<FsChange> = Vec::with_capacity(by_path.len());
     let mut sample: Vec<String> = Vec::new();
+    let mut added = 0usize;
+    let mut removed = 0usize;
+
     for (p, flags) in &by_path {
+        let final_kind = match (flags.created, flags.removed) {
+            (true, true) => {
+                // 原子保存或同窗口删后重建：以磁盘现态为唯一裁决依据
+                if p.exists() {
+                    Some(ChangeKind::Added)
+                } else {
+                    Some(ChangeKind::Removed)
+                }
+            }
+            (true, false) => Some(ChangeKind::Added),
+            (false, true) => Some(ChangeKind::Removed),
+            (false, false) => None,
+        };
+        let Some(kind) = final_kind else {
+            continue;
+        };
+
         let name = p
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| p.to_string_lossy().to_string());
 
-        if flags.created {
-            changes.push(FsChange {
-                kind: ChangeKind::Added,
-                path: p.to_path_buf(),
-            });
-            if sample.len() < 10 {
-                sample.push(format!("+{name}"));
+        match kind {
+            ChangeKind::Added => {
+                added += 1;
+                changes.push(FsChange {
+                    kind: ChangeKind::Added,
+                    path: p.to_path_buf(),
+                });
+                if sample.len() < 10 {
+                    sample.push(format!("+{name}"));
+                }
+            }
+            ChangeKind::Removed => {
+                removed += 1;
+                changes.push(FsChange {
+                    kind: ChangeKind::Removed,
+                    path: p.to_path_buf(),
+                });
+                if sample.len() < 10 {
+                    sample.push(format!("-{name}"));
+                }
             }
         }
-        if flags.removed {
-            changes.push(FsChange {
-                kind: ChangeKind::Removed,
-                path: p.to_path_buf(),
-            });
-            if sample.len() < 10 {
-                sample.push(format!("-{name}"));
-            }
-        }
+    }
+
+    if added == 0 && removed == 0 {
+        return None;
     }
 
     Some(WatchEvent {

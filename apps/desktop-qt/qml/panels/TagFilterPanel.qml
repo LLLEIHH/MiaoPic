@@ -115,11 +115,11 @@ ColumnLayout {
                         fontWeight: Theme.weightRegular
                     }
 
-                    Text {
+                    MText {
                         visible: chipHover.hovered && !LibraryController.readOnly
                         text: "✎"
                         color: Theme.textMuted
-                        font.pixelSize: Theme.fontSizeXs
+                        fontSize: Theme.fontSizeXs
 
                         MouseArea {
                             anchors.fill: parent
@@ -128,11 +128,11 @@ ColumnLayout {
                         }
                     }
 
-                    Text {
+                    MText {
                         visible: chipHover.hovered && !LibraryController.readOnly
                         text: "×"
                         color: Theme.textMuted
-                        font.pixelSize: Theme.fontSizeXs
+                        fontSize: Theme.fontSizeXs
 
                         MouseArea {
                             anchors.fill: parent

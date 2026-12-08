@@ -430,8 +430,20 @@ fn field_and_op_round_trip_through_char() {
         Field::Color,
         Field::Date,
     ] {
-        assert_eq!(Field::from_prefix(f.as_char()), Some(f), "{f:?} 往返失败");
+        let ch = f.as_char().expect("单字符字段必须有前缀字符");
+        assert_eq!(Field::from_prefix(ch), Some(f), "{f:?} 往返失败");
+        assert_eq!(Field::from_name(f.as_str()), Some(f), "{f:?} 名称往返失败");
     }
+    // 多字符字段 Field::Hdr 不得与 Field::Height ('H') 冲突
+    assert_eq!(Field::Hdr.as_char(), None);
+    assert_eq!(Field::from_name(Field::Hdr.as_str()), Some(Field::Hdr));
+    let hdr_missing = parse_term("HDR=");
+    let issue_msg = hdr_missing.issue().expect("HDR= 应报告缺值").to_string();
+    assert!(
+        issue_msg.starts_with("HDR"),
+        "HDR= 报错前缀应为 HDR 而非 H，实际: {issue_msg}"
+    );
+
     for o in [Op::Eq, Op::Gt, Op::Lt, Op::Range, Op::Neq] {
         assert_eq!(Op::from_char(o.as_char()), Some(o), "{o:?} 往返失败");
     }

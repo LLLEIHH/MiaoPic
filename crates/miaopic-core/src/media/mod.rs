@@ -62,8 +62,9 @@ pub use thumb_engine::{
 };
 pub use thumb_lru::{CachedThumbPixels, ThumbMemKey, ThumbMemoryLru, ThumbMemoryStats};
 pub use thumb_policy::{
-    config_for_tier, plan_thumb_geometry, quantize_disk_bucket, should_skip_disk_thumb,
-    DisplayTier, SourceCropRect, ThumbGeometryPlan, ThumbTier, WebpThumbConfig, STANDARD_BUCKETS,
+    config_for_tier, init_global_rayon_pool, plan_thumb_geometry, quantize_disk_bucket,
+    should_skip_disk_thumb, DisplayTier, SourceCropRect, ThumbGeometryPlan, ThumbTier,
+    WebpThumbConfig, STANDARD_BUCKETS,
 };
 pub use thumb_pregen::BgPregenStats;
 pub use thumb_scheduler::{SchedulerStats, ThumbPriority, ThumbScheduler};

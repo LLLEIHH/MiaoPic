@@ -45,6 +45,7 @@
 //! 若未来需要极简分发，`CGATS001Compat-v2-micro.icc`（8.3 KB，CC0）
 //! 仍保留在 assets 中可随时切换。
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -78,42 +79,31 @@ impl std::fmt::Display for IccError {
     }
 }
 
-/// 常见的系统 CMYK profile 路径（Windows）。
-const WINDOWS_CMYK_PROFILES: &[&str] = &[
-    "C:\\Windows\\System32\\spool\\drivers\\color\\RSWOP.icm",
-    "C:\\Windows\\System32\\spool\\drivers\\color\\RSWOP.ICC",
-];
-
-/// 进程级缓存：避免每张图都重复读取/解析。
-static RESOLVED_ICC: OnceLock<Vec<u8>> = OnceLock::new();
+/// 进程级缓存：使用 `Cow<'static, [u8]>` 零拷贝直引编译期内置 3.4MB GRACoL2013_CRPC6，
+/// 避免 Windows 每次冷启重复读盘 `RSWOP.icm` 或将 3.4MB 内置常量冗余拷贝到堆上。
+static RESOLVED_ICC: OnceLock<Cow<'static, [u8]>> = OnceLock::new();
 
 /// 获取默认 CMYK profile 字节。
 ///
-/// 优先用户显式配置（`MIAOPIC_CMYK_ICC`），其次系统 profile，最后内置 CGATS001。
-/// 内置那份必定存在，因此本函数**永不返回 None**。
+/// 优先用户显式配置（`MIAOPIC_CMYK_ICC`），否则零拷贝直引内置 GRACoL2013_CRPC6（3.4 MB，
+/// 已随二进制常驻 `.rdata`，色准优于系统旧版 `RSWOP.icm` 且零堆分配）。
+/// 内置那份必定存在，因此本函数**永不返回空切片**。
 pub fn default_cmyk_icc() -> &'static [u8] {
-    RESOLVED_ICC.get_or_init(|| {
-        // 1) 用户显式指定
-        if let Ok(p) = std::env::var("MIAOPIC_CMYK_ICC") {
-            if let Ok(data) = std::fs::read(Path::new(&p)) {
-                if !data.is_empty() && validate_cmyk_profile(&data).is_ok() {
-                    return data;
+    RESOLVED_ICC
+        .get_or_init(|| {
+            // 1) 用户显式指定
+            if let Ok(p) = std::env::var("MIAOPIC_CMYK_ICC") {
+                if let Ok(data) = std::fs::read(Path::new(&p)) {
+                    if !data.is_empty() && validate_cmyk_profile(&data).is_ok() {
+                        return Cow::Owned(data);
+                    }
                 }
             }
-        }
 
-        // 2) 系统标准路径
-        for p in WINDOWS_CMYK_PROFILES {
-            if let Ok(data) = std::fs::read(Path::new(p)) {
-                if !data.is_empty() && validate_cmyk_profile(&data).is_ok() {
-                    return data;
-                }
-            }
-        }
-
-        // 3) 内置兜底（必定成功）
-        BUILTIN_CMYK_ICC.to_vec()
-    })
+            // 2) 零拷贝直引内置 GRACoL2013_CRPC6（避免 Windows 冗余堆拷贝与读盘）
+            Cow::Borrowed(BUILTIN_CMYK_ICC)
+        })
+        .as_ref()
 }
 
 /// 为一次 CMYK 解码挑选可用的 ICC 字节。
@@ -132,13 +122,14 @@ pub fn pick_cmyk_icc(embedded: Option<&[u8]>) -> &[u8] {
     default_cmyk_icc()
 }
 
-/// 校验 ICC 字节是否可作为 CMYK 输入 profile。
+/// 校验 ICC 字节是否可作为 CMYK 输入 profile（使用独立 `ThreadContext` 线程安全解析）。
 pub fn validate_cmyk_profile(bytes: &[u8]) -> Result<(), IccError> {
     if bytes.is_empty() {
         return Err(IccError::Invalid("profile 为空".into()));
     }
-    let profile =
-        lcms2::Profile::new_icc(bytes).map_err(|e| IccError::Invalid(format!("{e:?}")))?;
+    let ctx = lcms2::ThreadContext::new();
+    let profile = lcms2::Profile::new_icc_context(&ctx, bytes)
+        .map_err(|e| IccError::Invalid(format!("{e:?}")))?;
 
     if profile.color_space() != lcms2::ColorSpaceSignature::CmykData {
         return Err(IccError::Invalid(format!(

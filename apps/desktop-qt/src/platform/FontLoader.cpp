@@ -132,6 +132,21 @@ QString pickFirstAvailable(const QStringList& candidates) {
     return candidates.last();
 }
 
+void cleanupStaleCachedFonts(const QString& cacheDirPath, const QString& keepFileName) {
+    QDir cacheDir(cacheDirPath);
+    if (!cacheDir.exists()) return;
+    const QStringList candidates = cacheDir.entryList(
+        {QStringLiteral("MiaoPicSans-VF-*.ttf"), QStringLiteral("MiaoPicSans-VF-*.tmp.*")},
+        QDir::Files | QDir::NoSymLinks);
+    for (const QString& entry : candidates) {
+        if (entry == keepFileName) {
+            continue;
+        }
+        // 若旧文件正被另一并行实例占用，remove 返回 false，静默跳过并在下次启动重试
+        QFile::remove(cacheDir.filePath(entry));
+    }
+}
+
 }  // namespace
 
 QString FontLoader::resolveFontsDir(const QString& customFontsDir) {
@@ -150,7 +165,7 @@ QString FontLoader::resolveFontsDir(const QString& customFontsDir) {
         if (QDir(c1).exists()) {
             return QDir(c1).absolutePath();
         }
-        const QString c2 = probe.filePath(QStringLiteral("v2-qt/assets/fonts"));
+        const QString c2 = probe.filePath(QStringLiteral("v3/assets/fonts"));
         if (QDir(c2).exists()) {
             return QDir(c2).absolutePath();
         }
@@ -219,6 +234,9 @@ FontLoadSummary FontLoader::installApplicationFonts(QGuiApplication& app,
                 const QFileInfo cachedInfo(cachePath);
                 if (cachedInfo.exists() && cachedInfo.size() == srcInfo.size()) {
                     fontId = QFontDatabase::addApplicationFont(cachePath);
+                    if (fontId >= 0) {
+                        cleanupStaleCachedFonts(cacheDirPath, cacheFileName);
+                    }
                 }
 
                 if (fontId < 0) {
@@ -244,6 +262,9 @@ FontLoadSummary FontLoader::installApplicationFonts(QGuiApplication& app,
                                 }
                                 if (QFileInfo(cachePath).size() == isolatedBytes.size()) {
                                     fontId = QFontDatabase::addApplicationFont(cachePath);
+                                    if (fontId >= 0) {
+                                        cleanupStaleCachedFonts(cacheDirPath, cacheFileName);
+                                    }
                                 }
                             } else {
                                 QFile::remove(tmpPath);
@@ -288,6 +309,7 @@ FontLoadSummary FontLoader::installApplicationFonts(QGuiApplication& app,
     uiCandidates.append({
         QStringLiteral("Microsoft YaHei UI"),
         QStringLiteral("Segoe UI"),
+        QStringLiteral("Segoe UI Symbol"),
     });
     uiCandidates.removeDuplicates();
 
@@ -297,8 +319,9 @@ FontLoadSummary FontLoader::installApplicationFonts(QGuiApplication& app,
     QFont defaultFont;
     defaultFont.setFamilies(uiCandidates);
     defaultFont.setPixelSize(14);
-    defaultFont.setHintingPreference(QFont::PreferVerticalHinting);
-    defaultFont.setVariableAxis(QFont::Tag("wght"), 450.0f);
+    defaultFont.setHintingPreference(QFont::PreferNoHinting);
+    defaultFont.setStyleStrategy(QFont::NoSubpixelAntialias);
+    defaultFont.setVariableAxis(QFont::Tag("wght"), 465.0f);
     app.setFont(defaultFont);
 
     return summary;

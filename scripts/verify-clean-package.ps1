@@ -4,7 +4,7 @@
 .DESCRIPTION
     1. 校验 MiaoPic-Setup-win-x64.exe 存在且体积 <= 45 MB。
     2. 在隔离临时目录执行静默完整安装（CRC32 校验 + 解压 + HKCU 卸载注册表，无需管理员权限）。
-    3. 清空 QT_* / 开发环境变量并将 PATH 收敛为纯系统路径，运行已安装的 MiaoPic.exe --smoke-test --require-bundled-fonts：
+    3. 清空 QT_* / 开发环境变量并将 PATH 收敛为纯系统路径，运行已安装的 MiaoPic.exe --health-check --require-bundled-fonts：
        - 验证 Qt 6 Quick + QML（含 QtQuick.Shapes / Qt6Svg）+ RHI 正常加载（依赖隔离 qt.conf，不接触宿主机 Qt SDK）
        - 验证 Rust miaopic_ffi.dll 异步引擎正常心跳
        - 验证内置思源黑体可变字体自安装目录 assets/fonts/ 加载成功
@@ -37,7 +37,7 @@ if ($setupMb -gt $MaxInstallerMb) {
     throw "安装包体积 ${setupMb} MB 超过目标上限 ${MaxInstallerMb} MB"
 }
 
-# 使用与仓库隔离的临时安装目录（无任何父目录包含 v2-qt/assets 或 v3/assets）
+# 使用与仓库隔离的临时安装目录（无任何父目录包含 v3/assets）
 $sandboxRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("miaopic-v3-clean-verify-" + [System.Diagnostics.Process]::GetCurrentProcess().Id)
 $installDir = Join-Path $sandboxRoot "MiaoPic"
 $smokeDbDir = Join-Path $sandboxRoot "user-lib"
@@ -102,7 +102,7 @@ try {
         Write-Host ("  注册表校验通过: DisplayName={0}, Version={1}, EstimatedSize={2} KB" -f $regProps.DisplayName, $regProps.DisplayVersion, $regProps.EstimatedSize)
     }
 
-    Write-Host "==> [4/5] 洁净环境变量下启动已安装 MiaoPic.exe --smoke-test --require-bundled-fonts" -ForegroundColor Cyan
+    Write-Host "==> [4/5] 洁净环境变量下启动已安装 MiaoPic.exe --health-check --require-bundled-fonts" -ForegroundColor Cyan
     $outLog = Join-Path $sandboxRoot "smoke-stdout.log"
     $errLog = Join-Path $sandboxRoot "smoke-stderr.log"
 
@@ -121,7 +121,7 @@ try {
 
         $appProc = Start-Process `
             -FilePath $installedExe `
-            -ArgumentList @("--smoke-test", "--require-bundled-fonts") `
+            -ArgumentList @("--health-check", "--require-bundled-fonts") `
             -WorkingDirectory $installDir `
             -PassThru `
             -RedirectStandardOutput $outLog `

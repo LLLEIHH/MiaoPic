@@ -265,75 +265,117 @@ pub(crate) fn apply_date(spec: &mut QuerySpec, date: &DateFilter) -> MiaoResult<
     )))
 }
 
-/// 色彩（`C=` / `C!`）。
-///
-/// ## 只匹配最主色（rank = 0）
-///
-/// `asset_colors` 每张素材最多存 8 个色（rank 0~7）。若放任任意
-/// rank 命中，一张「白底 + 一点红logo」的图会在搜「红」时出现 ——
-/// 用户的预期是「这张图是红色的」，不是「这张图里有红色」。
-///
-/// 因此只比 rank 0（`schema.sql` 注释：「0 为最主色」）。
-///
-/// ## 为什么 hex 与色名用不同阈值
-///
-/// 见 [`COLOR_HEX_DELTA_E_MAX`] / [`COLOR_NAME_DELTA_E_MAX`] 的说明：
-/// hex 是「精确色」，色名是「色族」，两者的合理容差本就不同。
-///
-/// 判断方式：输入能按 `#RRGGBB` 解析就是 hex，否则是色名。
-/// 这与 `color::parse_color` 的分支顺序一致，不会出现
-/// 「解析走 hex、阈值走色名」的错配。
-///
-/// ## 为什么用平方距离
-///
-/// 避免 `SQRT`：28,374 行的逐行开方是纯浪费，比较平方值与原值
-/// 等价（两边都非负）。
-pub(crate) fn apply_color(spec: &mut QuerySpec, c: &ColorFilter) -> MiaoResult<()> {
-    if let Some(op_str) = &c.op {
-        if op_str != "=" && op_str != "!" {
-            return Err(MiaoError::QuerySyntax(
-                "C 只支持 = 与 !（主色调没有大小顺序）".into(),
-            ));
+/// 色彩（`C=` / `C!`）：走按库缓存的内存 CIELAB 向量表（`color::index`），彻底消除 SQL 关联扫描并按 ΔE 升序排序。
+pub(crate) fn apply_colors(
+    spec: &mut QuerySpec,
+    conn: &Connection,
+    colors: &[ColorFilter],
+) -> MiaoResult<()> {
+    use std::collections::{HashMap, HashSet};
+    use crate::color::index::{load_for_conn, ColorSearchScope};
+
+    // 先校验全部色彩条件，保证无效操作符或非法色名立即报 ERR_QUERY_SYNTAX
+    let mut parsed: Vec<(Lab, f64, bool)> = Vec::with_capacity(colors.len());
+    for c in colors {
+        if let Some(op_str) = &c.op {
+            if op_str != "=" && op_str != "!" {
+                return Err(MiaoError::QuerySyntax(
+                    "C 只支持 = 与 !（主色调没有大小顺序）".into(),
+                ));
+            }
+        }
+        let lab: Lab = match c.lab {
+            Some(dto) => dto.to_lab(),
+            None => {
+                return Err(MiaoError::QuerySyntax(format!(
+                    "无法识别的颜色 {:?}（支持 #RRGGBB 或中英文色名，如 暖黄 / red）",
+                    c.value
+                )));
+            }
+        };
+        let is_hex = crate::color::parse_hex(&c.value).is_some();
+        let limit = if is_hex {
+            COLOR_HEX_DELTA_E_MAX
+        } else {
+            COLOR_NAME_DELTA_E_MAX
+        };
+        parsed.push((lab, limit, c.negated));
+    }
+
+    let index = load_for_conn(conn)?;
+    let mut positive_scores: Option<HashMap<i64, f32>> = None;
+    let mut excluded: HashSet<i64> = HashSet::new();
+
+    for (lab, limit, negated) in parsed {
+        let hits = index.search(lab, limit, ColorSearchScope::DominantOnly);
+        if negated {
+            for h in hits {
+                excluded.insert(h.asset_rowid);
+            }
+        } else {
+            match positive_scores {
+                None => {
+                    let mut map = HashMap::with_capacity(hits.len());
+                    for h in hits {
+                        map.insert(h.asset_rowid, h.sort_score);
+                    }
+                    positive_scores = Some(map);
+                }
+                Some(ref mut prev) => {
+                    let mut next = HashMap::with_capacity(hits.len().min(prev.len()));
+                    for h in hits {
+                        if let Some(&prev_score) = prev.get(&h.asset_rowid) {
+                            next.insert(h.asset_rowid, prev_score + h.sort_score);
+                        }
+                    }
+                    *prev = next;
+                }
+            }
         }
     }
 
-    let lab: Lab = match c.lab {
-        Some(dto) => dto.to_lab(),
-        None => {
-            return Err(MiaoError::QuerySyntax(format!(
-                "无法识别的颜色 {:?}（支持 #RRGGBB 或预设色名，如 暖黄）",
-                c.value
-            )))
+    if let Some(mut pos_map) = positive_scores {
+        if !excluded.is_empty() {
+            pos_map.retain(|rowid, _| !excluded.contains(rowid));
         }
-    };
+        if pos_map.is_empty() {
+            spec.push_condition("1 = 0");
+            return Ok(());
+        }
+        let mut ranked: Vec<(i64, f32)> = pos_map.into_iter().collect();
+        ranked.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
 
-    // 与 `color::parse_color` 同一判断：能解析成 hex 的就是精确色
-    let is_hex = crate::color::parse_hex(&c.value).is_some();
-    let limit = if is_hex {
-        COLOR_HEX_DELTA_E_MAX
-    } else {
-        COLOR_NAME_DELTA_E_MAX
-    };
+        let json_ids = encode_rowids_json(ranked.iter().map(|(id, _)| *id));
+        let n = spec.bind(Box::new(json_ids));
+        // `json_each` 对 JSON 数组输出 `(key = 0,1,2..., value = rowid)`，既直接按主键回表又天然保持 ΔE 升序
+        spec.push_join(format!("\n  JOIN json_each(?{n}) AS _cm ON _cm.value = a.rowid"));
+        spec.set_order_override("_cm.key ASC, a.id ASC");
+        return Ok(());
+    }
 
-    let nl = spec.bind(Box::new(lab.l));
-    let na = spec.bind(Box::new(lab.a));
-    let nb = spec.bind(Box::new(lab.b));
-    let max_sq = spec.bind(Box::new(limit * limit));
-
-    let exists = format!(
-        "EXISTS (SELECT 1 FROM asset_colors ac
-                  WHERE ac.asset_id = a.id AND ac.rank = 0
-                    AND ((ac.lab_l - ?{nl}) * (ac.lab_l - ?{nl})
-                       + (ac.lab_a - ?{na}) * (ac.lab_a - ?{na})
-                       + (ac.lab_b - ?{nb}) * (ac.lab_b - ?{nb})) <= ?{max_sq})"
-    );
-
-    if c.negated {
-        spec.push_condition(format!("NOT {exists}"));
-    } else {
-        spec.push_condition(exists);
+    if !excluded.is_empty() {
+        let mut excl_vec: Vec<i64> = excluded.into_iter().collect();
+        excl_vec.sort_unstable();
+        let json_ids = encode_rowids_json(excl_vec.into_iter());
+        let n = spec.bind(Box::new(json_ids));
+        spec.push_condition(format!(
+            "a.rowid NOT IN (SELECT value FROM json_each(?{n}))"
+        ));
     }
     Ok(())
+}
+
+fn encode_rowids_json(iter: impl Iterator<Item = i64>) -> String {
+    use std::fmt::Write;
+    let mut s = String::from("[");
+    for (idx, id) in iter.enumerate() {
+        if idx > 0 {
+            s.push(',');
+        }
+        let _ = write!(&mut s, "{id}");
+    }
+    s.push(']');
+    s
 }
 
 /// 拆逗号列表并归一化（去空白、可选去前导点、转小写、去重保序）。

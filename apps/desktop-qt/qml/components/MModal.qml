@@ -11,7 +11,6 @@ Item {
     property string title: ""
     property int dialogWidth: 440
     default property alias bodyContent: bodyContainer.data
-    property alias headerActions: headerActionSlot.data
 
     signal closed()
 
@@ -60,7 +59,6 @@ Item {
 
             RowLayout {
                 Layout.fillWidth: true
-                spacing: 6
 
                 MText {
                     Layout.fillWidth: true
@@ -69,12 +67,6 @@ Item {
                     fontSize: Theme.fontSizeLg
                     fontWeight: Theme.weightEmphasis
                     elideRight: true
-                }
-
-                RowLayout {
-                    id: headerActionSlot
-                    spacing: 4
-                    visible: children.length > 0
                 }
 
                 MIconButton {

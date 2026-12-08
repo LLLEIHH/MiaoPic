@@ -15,6 +15,11 @@ layout(std140, binding = 0) uniform buf {
     int hdrKind;
     float sdrScale;
     int hdrOutputMode;
+    float btMaxLumPq;
+    float btMaxLumNorm;
+    float btKs;
+    float btHeadroom;
+    vec4 solidColor;
 };
 
 void main() {

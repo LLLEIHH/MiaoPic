@@ -1,12 +1,16 @@
-//! 按设备隔离的不可变追加操作日志（Append-only OpLog，Phase 2.3）。
+//! 按设备隔离的不可变追加操作日志（Append-only OpLog，Phase 2.3 + Phase 5 完整实体覆盖）。
 //!
-//! 远端目录结构严格对齐 `miaopic_v1_3.md §八.2.1`：
+//! 远端目录结构：
 //! - `oplogs/{device_id}/{ts_ms}_{seq:04}.jsonl`：每台设备只写自己的目录，永不互相覆盖
 //! - 每行一条 JSON `OpEntry`，携带 HLC 时间戳供字段级 LWW 合并
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MiaoError, MiaoResult};
+
+fn default_hdr_type() -> String {
+    "none".to_string()
+}
 
 /// 单条同步操作日志记录。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -51,9 +55,15 @@ pub enum OpKind {
         aspect_ratio: f64,
         color_mode: String,
         bit_depth: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icc_profile: Option<String>,
+        #[serde(default = "default_hdr_type")]
+        hdr_type: String,
         imported_at: i64,
         mtime_ms: i64,
     },
+    /// 素材永久删除（墓碑水位防复活）
+    AssetDelete { id: String },
     /// 素材字段级 LWW 修改（星标 / 备注 / 来源 / 回收站状态各自独立收敛）
     AssetSetField {
         asset_id: String,
@@ -94,6 +104,8 @@ pub enum OpKind {
         viewport_zoom: f64,
         bg_style: String,
     },
+    /// 白板删除（墓碑水位防复活）
+    BoardDelete { id: String },
     /// 白板节点创建/更新
     BoardNodeUpsert {
         id: String,
@@ -111,6 +123,28 @@ pub enum OpKind {
     },
     /// 白板节点删除
     BoardNodeDelete { board_id: String, node_id: String },
+    /// 图像空间图钉批注创建/更新
+    AnnotationUpsert {
+        id: String,
+        asset_id: String,
+        x_norm: f64,
+        y_norm: f64,
+        content: String,
+        color: String,
+    },
+    /// 图像空间图钉批注删除
+    AnnotationDelete { id: String, asset_id: String },
+    /// 插件/EXIF/AI 扩展元数据变更（present=false 表示删除）
+    PluginMetaSet {
+        asset_id: String,
+        plugin_id: String,
+        meta_key: String,
+        present: bool,
+        #[serde(default)]
+        meta_value: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        num_value: Option<f64>,
+    },
 }
 
 /// 将一批操作记录编码为 JSONL 字节（一行一条，结尾换行）。

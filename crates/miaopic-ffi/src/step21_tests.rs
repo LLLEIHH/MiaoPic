@@ -176,9 +176,16 @@ fn step21_sidecar_exif_ai_magick_permissions_timeout_crash_and_cleanup() {
     assert_eq!(ip["ok"], true);
 
     // 4. 权限矩阵校验：构造只带 library:read 的第三方插件尝试写元数据 -> 必被拒绝
+    //    同时验证第三方插件不得回退借用宿主 binDirs，必须自带插件目录内的可执行文件。
     let user_plugins = tmp.path().join("user-plugins");
     let ro_plugin = user_plugins.join("thirdparty.readonly");
     fs::create_dir_all(&ro_plugin).unwrap();
+    let sidecar_src = if bin_dir.join("miaopic-plugin-sidecar.exe").is_file() {
+        bin_dir.join("miaopic-plugin-sidecar.exe")
+    } else {
+        bin_dir.join("miaopic-plugin-sidecar")
+    };
+    let sidecar_name = sidecar_src.file_name().unwrap();
     fs::write(
         ro_plugin.join("manifest.json"),
         r#"{
@@ -201,6 +208,12 @@ fn step21_sidecar_exif_ai_magick_permissions_timeout_crash_and_cleanup() {
         "binDirs": [bin_dir.to_string_lossy()],
     })
     .to_string();
+    // 尚未将二进制放入插件自身目录时，严禁通过 binDirs 逃逸启动宿主目录程序
+    let (bc, _, bm) = take_json(plugin_ops::plugin_run_action_sync(Some(&db_path), &run_unauth));
+    assert_ne!(bc, MiaoFfiErrorCode::Ok, "未自带入口的第三方插件不得借 binDirs 启动: {bm}");
+
+    // 将可执行文件放入插件自身目录后，再验证只读插件越权写元数据必被拒绝
+    fs::copy(&sidecar_src, ro_plugin.join(sidecar_name)).unwrap();
     let (uc, _, um) = take_json(plugin_ops::plugin_run_action_sync(Some(&db_path), &run_unauth));
     assert_ne!(uc, MiaoFfiErrorCode::Ok, "越权写入必须被宿主拒绝");
     assert!(um.contains("ERR_PERMISSION_DENIED"), "应返回权限拒绝错误: {um}");

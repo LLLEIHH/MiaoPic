@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -25,8 +25,8 @@ use super::thumb_generate::{
 };
 use super::thumb_lru::{CachedThumbPixels, ThumbMemKey, ThumbMemoryLru, ThumbMemoryStats};
 use super::thumb_policy::{
-    detect_system_memory_bytes, quantize_disk_bucket, recommended_worker_threads, DisplayTier,
-    ThumbTier,
+    detect_system_memory_bytes, init_global_rayon_pool, quantize_disk_bucket,
+    recommended_worker_threads, DisplayTier, ThumbTier,
 };
 use super::thumb_pregen::{spawn_bg_pregen, BgPregenCounters, BgPregenStats};
 use super::thumb_scheduler::{SchedulerStats, ThumbPriority, ThumbScheduler};
@@ -83,6 +83,8 @@ pub struct ThumbUpgradeEvent {
 pub struct ThumbEngineConfig {
     pub tier: ThumbTier,
     pub display_tier: DisplayTier,
+    /// 显示器最大 DPR（决定 4K HiDPI 质量档基准桶为 768 还是 1024；默认 1.5）
+    pub max_dpr: f32,
     pub disk_quota_mb: u64,
     /// 可选跨设备同步缩略图目标目录（默认 `None`，仅存放于本地 SSD）
     pub sync_thumbs_dir: Option<PathBuf>,
@@ -93,6 +95,7 @@ impl Default for ThumbEngineConfig {
         Self {
             tier: ThumbTier::Quality,
             display_tier: DisplayTier::L,
+            max_dpr: 1.5,
             disk_quota_mb: DEFAULT_DISK_QUOTA_MB,
             sync_thumbs_dir: None,
         }
@@ -236,6 +239,7 @@ pub struct ThumbEngine {
     shared_counters: Arc<SharedCacheCounters>,
     bg_pregen_counters: Arc<BgPregenCounters>,
     fast_scrolling: AtomicBool,
+    observed_active_bucket: AtomicU32,
     prewarm_slot: Mutex<Option<PrewarmHandleSlot>>,
     bg_pregen_slot: Mutex<Option<PrewarmHandleSlot>>,
     retired_prewarms: Mutex<Vec<std::thread::JoinHandle<()>>>,
@@ -294,8 +298,9 @@ impl std::fmt::Debug for ThumbEngine {
 }
 
 impl ThumbEngine {
-    /// 在本地 SSD 缓存根目录创建缩略图引擎（自动按 `max(2, N_CPU - 2)` 留白建池）。
+    /// 在本地 SSD 缓存根目录创建缩略图引擎（自动按 `clamp(N_CPU/2, 2, 6)` 留白建池，并收敛全局 Rayon 线程数）。
     pub fn new(cache_root: impl Into<PathBuf>, config: ThumbEngineConfig) -> MiaoResult<Arc<Self>> {
+        let _ = init_global_rayon_pool();
         let root = cache_root.into();
         let cache = CacheStore::new(&root);
         let index = Arc::new(ThumbCacheIndex::open(&root)?);
@@ -317,6 +322,7 @@ impl ThumbEngine {
             shared_counters: Arc::new(SharedCacheCounters::default()),
             bg_pregen_counters: Arc::new(BgPregenCounters::default()),
             fast_scrolling: AtomicBool::new(false),
+            observed_active_bucket: AtomicU32::new(0),
             prewarm_slot: Mutex::new(None),
             bg_pregen_slot: Mutex::new(None),
             retired_prewarms: Mutex::new(Vec::new()),
@@ -329,9 +335,10 @@ impl ThumbEngine {
         self.cache.root()
     }
 
-    /// 通知引擎画廊是否处于高速滚动/拖拽滑块状态（后台预生成将立即让行暂停）。
+    /// 通知引擎画廊是否处于高速滚动/拖拽滑块状态（后台预生成与低优懒升级将立即让行暂停）。
     pub fn set_fast_scrolling(&self, active: bool) {
         self.fast_scrolling.store(active, Ordering::Relaxed);
+        self.scheduler.set_low_paused(active);
     }
 
     pub(crate) fn cache(&self) -> &CacheStore {
@@ -348,6 +355,20 @@ impl ThumbEngine {
 
     pub(crate) fn config_snapshot(&self) -> ThumbEngineConfig {
         self.config.read().clone()
+    }
+
+    /// 返回当前生效的活跃离散像素桶（结合显示器 `max_dpr` 与实际观测到的请求桶）。
+    pub(crate) fn active_bucket(&self) -> u32 {
+        let cfg = self.config.read();
+        let dpr = if cfg.max_dpr.is_finite() && cfg.max_dpr > 0.0 {
+            cfg.max_dpr
+        } else {
+            1.5
+        };
+        let base_bucket = cfg.display_tier.base_bucket(cfg.tier, dpr);
+        self.observed_active_bucket
+            .load(Ordering::Relaxed)
+            .max(base_bucket)
     }
 
     pub(crate) fn should_yield_background(&self) -> bool {
@@ -380,12 +401,18 @@ impl ThumbEngine {
     /// 热更新档位 / 显示档位 / 磁盘配额 / 同步目录（严禁清空既有磁盘与内存缓存，§3.2；非阻塞取消旧预热）。
     pub fn reconfigure(&self, next: ThumbEngineConfig) {
         let budget = next.tier.memory_budget_bytes(self.system_ram_bytes);
-        let sync_changed = {
+        let (sync_changed, bucket_policy_changed) = {
             let mut guard = self.config.write();
-            let changed = guard.sync_thumbs_dir != next.sync_thumbs_dir;
+            let sync_changed = guard.sync_thumbs_dir != next.sync_thumbs_dir;
+            let bucket_changed = guard.tier != next.tier
+                || guard.display_tier != next.display_tier
+                || (guard.max_dpr - next.max_dpr).abs() > 1e-3;
             *guard = next;
-            changed
+            (sync_changed, bucket_changed)
         };
+        if bucket_policy_changed {
+            self.observed_active_bucket.store(0, Ordering::Relaxed);
+        }
         if sync_changed {
             self.cancel_nas_prewarm();
         }
@@ -571,15 +598,27 @@ impl ThumbEngine {
             return self.resolve_cache_only(req, bucket, mem_key, cancel);
         }
 
-        let mtime_res = read_mtime_ns(&req.source_path);
-        let cur_mtime_opt = mtime_res.as_ref().ok().copied();
+        let (cfg_tier, sync_dir) = {
+            let cfg = self.config.read();
+            (cfg.tier, cfg.sync_thumbs_dir.clone())
+        };
+        if req.lod_max_edge == 0 && req.tier == cfg_tier {
+            self.observed_active_bucket
+                .fetch_max(bucket, Ordering::Relaxed);
+        }
 
-        // 先查内存 LRU（若源文件已被外部修改导致 mtime 变化，立刻失效旧内存项重走生成）
+        // NAS 共享库或 UNC 网络路径下，L1 内存 / L2 SQLite / L2.5 共享缓存命中完全免除远程 SMB stat()；
+        // 仅在真正需要读原图解码（LOD / 缓存未命中）时才访问源文件元数据。
+        let skip_eager_stat = sync_dir.is_some() || is_unc_path(&req.source_path);
+        let mut lazy_mtime = LazyMtime::new(&req.source_path);
+
+        // 1) 先查 L1 内存 LRU（绝不在查缓存前无条件 stat 源文件）
         if let Some(hit) = self.try_memory_hit(req) {
-            if let Some(cur_mtime) = cur_mtime_opt {
-                if hit.pixels.file_mtime_ns != 0
-                    && !mtime_matches(hit.pixels.file_mtime_ns, cur_mtime)
-                {
+            if skip_eager_stat || hit.pixels.file_mtime_ns == 0 {
+                return Ok(hit);
+            }
+            if let Some(cur_mtime) = lazy_mtime.peek_ok() {
+                if !mtime_matches(hit.pixels.file_mtime_ns, cur_mtime) {
                     self.lru.invalidate_asset(&req.asset_id);
                 } else {
                     return Ok(hit);
@@ -592,10 +631,7 @@ impl ThumbEngine {
 
         // 路径 A：质量档静止高清 LOD 降采样（受重型原图解码闸门限流，不落盘、仅入内存 LRU）
         if req.lod_max_edge > 0 {
-            let file_mtime_ns = match mtime_res {
-                Ok(m) => m,
-                Err(e) => return Err(classify_missing_source(&req.source_path, e)),
-            };
+            let file_mtime_ns = lazy_mtime.require_or_classify()?;
             let _permit = self.decode_gate.acquire(cancel)?;
             let pixels = generate_lod_pixels(
                 &req.source_path,
@@ -612,16 +648,19 @@ impl ThumbEngine {
             });
         }
 
-        // 路径 B：查 SQLite `thumb_cache` 元数据（零全盘 stat，区分精确命中与低规格懒升级；离线卷可降级展示本机缓存）
+        // 路径 B：先查 L2 SQLite `thumb_cache` 元数据再按本地/NAS 策略校验 mtime（NAS/UNC 命中零 stat）
         let now = now_ms();
         let mut stale_local_record = false;
         if let Some(rec) = self.index.get(&req.asset_id) {
-            let mtime_ok = match cur_mtime_opt {
-                Some(cur_mtime) => mtime_matches(rec.file_mtime_ns, cur_mtime),
-                None => true, // 原文件不可达时优先兜底展示本机 SSD 缩略图
+            let (mtime_ok, effective_mtime, source_online) = if skip_eager_stat {
+                (true, rec.file_mtime_ns, true)
+            } else {
+                match lazy_mtime.peek_ok() {
+                    Some(cur_mtime) => (mtime_matches(rec.file_mtime_ns, cur_mtime), cur_mtime, true),
+                    None => (true, rec.file_mtime_ns, false), // 原文件不可达时优先兜底展示本机 SSD 缩略图
+                }
             };
             if mtime_ok && !rec.source_hash.is_empty() {
-                let effective_mtime = cur_mtime_opt.unwrap_or(rec.file_mtime_ns);
                 let exact_or_higher = rec.bucket_size >= bucket && rec.tier >= req.tier;
                 if let Some(webp_bytes) = self.cache.read_bucket_thumb(rec.bucket_size, &rec.source_hash) {
                     if let Ok(cache_path) = self.cache.bucket_thumb_path(rec.bucket_size, &rec.source_hash) {
@@ -637,7 +676,7 @@ impl ThumbEngine {
                             cancel,
                         ) {
                             self.index.touch_accessed(&req.asset_id, now);
-                            if exact_or_higher || cur_mtime_opt.is_none() {
+                            if exact_or_higher || !source_online {
                                 self.lru.insert(mem_key.clone(), Arc::clone(&pixels));
                                 return Ok(ThumbResolveOutput {
                                     pixels,
@@ -655,14 +694,13 @@ impl ThumbEngine {
                         }
                     }
                 }
-            } else if cur_mtime_opt.is_some() {
+            } else if !skip_eager_stat && source_online {
                 // 确认源文件 mtime 已外部变更：严禁再回退到旧 known_file_hash 污染缓存！
                 stale_local_record = true;
             }
         }
 
         // 路径 B2：若原图未被外部修改且已知 file_hash，优先探测本机 SSD 桶缓存与 NAS L2.5 共享缓存（零原图读取！）
-        let sync_dir = self.config.read().sync_thumbs_dir.clone();
         if !stale_local_record {
             if let Some(known_hash) = req
                 .known_file_hash
@@ -670,13 +708,20 @@ impl ThumbEngine {
                 .map(str::trim)
                 .filter(|h| h.len() >= 8)
             {
-                let effective_mtime = cur_mtime_opt.unwrap_or(0);
+                let (effective_mtime, source_online) = if skip_eager_stat {
+                    (0, true)
+                } else {
+                    match lazy_mtime.peek_ok() {
+                        Some(m) => (m, true),
+                        None => (0, false),
+                    }
+                };
                 if let Some(hit) = self.try_resolve_by_known_hash(
                     req,
                     known_hash,
                     bucket,
                     effective_mtime,
-                    cur_mtime_opt.is_some(),
+                    source_online,
                     now,
                     mem_key,
                     sync_dir.as_deref(),
@@ -688,10 +733,7 @@ impl ThumbEngine {
         }
 
         // 路径 C：缓存未命中或原文件已变更 -> 受原图解码并发闸门限流，读取原图解码生成缩略图
-        let file_mtime_ns = match mtime_res {
-            Ok(m) => m,
-            Err(e) => return Err(classify_missing_source(&req.source_path, e)),
-        };
+        let file_mtime_ns = lazy_mtime.require_or_classify()?;
         let gen = {
             let _permit = self.decode_gate.acquire(cancel)?;
             generate_thumb_pixels(
@@ -1051,23 +1093,31 @@ impl ThumbEngine {
                 set: &engine.inflight_upgrades,
                 key: Some(dedup_key),
             };
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::Relaxed) || engine.fast_scrolling.load(Ordering::Relaxed) {
                 return;
             }
             let file_mtime_ns = read_mtime_ns(&source_path).unwrap_or(fallback_mtime_ns);
+            if cancel.load(Ordering::Relaxed) || engine.fast_scrolling.load(Ordering::Relaxed) {
+                return;
+            }
             let sync_dir = engine.config.read().sync_thumbs_dir.clone();
             let result = match engine.decode_gate.acquire(cancel) {
-                Ok(_permit) => generate_thumb_pixels(
-                    &source_path,
-                    &engine.cache,
-                    target_bucket,
-                    tier,
-                    display_tier,
-                    requested_edge,
-                    file_mtime_ns,
-                    true,
-                    cancel,
-                ),
+                Ok(_permit) => {
+                    if engine.fast_scrolling.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    generate_thumb_pixels(
+                        &source_path,
+                        &engine.cache,
+                        target_bucket,
+                        tier,
+                        display_tier,
+                        requested_edge,
+                        file_mtime_ns,
+                        true,
+                        cancel,
+                    )
+                }
                 Err(e) => Err(e),
             };
 
@@ -1158,11 +1208,11 @@ impl ThumbEngine {
 
     /// 按指定磁盘配额（MB）立即执行一次磁盘 LRU 淘汰。
     pub fn evict_to_quota(&self, quota_mb: u64) -> MiaoResult<EvictReport> {
-        let cfg = self.config.read().clone();
-        let active_bucket = cfg.display_tier.base_bucket(cfg.tier, 1.5);
+        let active_bucket = self.active_bucket();
+        let tier = self.config.read().tier;
         let quota_bytes = quota_mb.saturating_mul(1024 * 1024);
         self.index
-            .evict_to_quota(&self.cache, quota_bytes, active_bucket, cfg.tier)
+            .evict_to_quota(&self.cache, quota_bytes, active_bucket, tier)
     }
 
     /// 用户手动清空全部本地缩略图缓存（先停预热与预生成，再清内存 LRU + 磁盘 `thumbs/` + SQLite 表）。
@@ -1234,6 +1284,49 @@ pub(crate) fn mtime_matches(recorded_ns: i64, current_ns: i64) -> bool {
         return (recorded_ns / 1_000_000) == (current_ns / 1_000_000);
     }
     false
+}
+
+/// 惰性单次 `stat()` 缓存：确保一次解析流程至多只触发一次文件系统元数据读取，
+/// 并在 L1/L2/L2.5 命中且允许免 stat 时保持 0 次系统调用。
+struct LazyMtime<'a> {
+    path: &'a Path,
+    cached: Option<MiaoResult<i64>>,
+}
+
+impl<'a> LazyMtime<'a> {
+    fn new(path: &'a Path) -> Self {
+        Self { path, cached: None }
+    }
+
+    fn peek_ok(&mut self) -> Option<i64> {
+        if self.cached.is_none() {
+            self.cached = Some(read_mtime_ns(self.path));
+        }
+        self.cached.as_ref().and_then(|r| r.as_ref().ok().copied())
+    }
+
+    fn require_or_classify(&mut self) -> MiaoResult<i64> {
+        let res = self
+            .cached
+            .take()
+            .unwrap_or_else(|| read_mtime_ns(self.path));
+        match res {
+            Ok(m) => Ok(m),
+            Err(e) => Err(classify_missing_source(self.path, e)),
+        }
+    }
+}
+
+/// 判断路径是否为 UNC / SMB 网络路径（Windows `\\server\share` 或 `\\?\UNC\...`）。
+fn is_unc_path(path: &Path) -> bool {
+    if let Some(Component::Prefix(prefix)) = path.components().next() {
+        return matches!(
+            prefix.kind(),
+            std::path::Prefix::UNC(_, _) | std::path::Prefix::VerbatimUNC(_, _)
+        );
+    }
+    let s = path.to_string_lossy();
+    s.starts_with("\\\\") || s.starts_with("//")
 }
 
 /// 在工作线程内区分磁盘卷离线（`VolumeOffline`）与普通文件缺失，绝不在 GUI 主线程同步调用 `exists()`。

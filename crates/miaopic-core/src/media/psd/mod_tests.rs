@@ -208,3 +208,85 @@ fn alpha_detection_works_for_rgb() {
     assert!(meta.has_alpha, "layer_count < 0 应判为有 alpha");
     assert_eq!(meta.needed_channels(), 4);
 }
+
+// ---------- 真流式 seek 验证 ----------
+
+struct CountingReader<R> {
+    inner: R,
+    bytes_read: usize,
+    seek_calls: usize,
+}
+
+impl<R> CountingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            bytes_read: 0,
+            seek_calls: 0,
+        }
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.bytes_read += n;
+        Ok(n)
+    }
+}
+
+impl<R: std::io::Seek> std::io::Seek for CountingReader<R> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.seek_calls += 1;
+        self.inner.seek(pos)
+    }
+}
+
+#[test]
+fn decode_reader_skips_multi_megabyte_layer_section_via_seek() {
+    let dummy_layer_bytes = 4 * 1024 * 1024; // 4 MB 模拟多图层数据
+    let psd_bytes = PsdBuilder::cmyk8(16, 8)
+        .solid(255)
+        .with_extra_layer_padding(dummy_layer_bytes)
+        .build();
+    assert!(psd_bytes.len() > dummy_layer_bytes);
+
+    let mut reader = CountingReader::new(std::io::Cursor::new(&psd_bytes));
+    let out = decode_reader(&mut reader).expect("真流式 decode_reader 应解码成功");
+    assert_eq!((out.info.width, out.info.height), (16, 8));
+    assert_eq!(out.info.color_mode, "CMYK");
+    assert!(out.image.rgba[0] > 240);
+    assert!(reader.seek_calls >= 1, "必须使用 seek 跳过图层区");
+    assert!(
+        reader.bytes_read < 8 * 1024,
+        "decode_reader 应通过 seek 跳过 4 MB 图层区，实际读取了 {} 字节",
+        reader.bytes_read
+    );
+}
+
+#[test]
+fn decode_file_streams_rgb8_and_cmyk16_from_disk() {
+    let dir = tempfile::tempdir().expect("创建临时目录失败");
+
+    let rgb_path = dir.path().join("stream_rgb8.psd");
+    let rgb_bytes = PsdBuilder::rgb8(12, 6)
+        .solid(180)
+        .with_extra_layer_padding(256 * 1024)
+        .build();
+    std::fs::write(&rgb_path, &rgb_bytes).expect("写入 RGB8 PSD 失败");
+    let out_rgb = decode_file(&rgb_path).expect("decode_file 应流式解码 RGB8 PSD");
+    assert_eq!((out_rgb.info.width, out_rgb.info.height), (12, 6));
+    assert_eq!(&out_rgb.image.rgba[0..4], &[180, 180, 180, 255]);
+
+    let cmyk_path = dir.path().join("stream_cmyk16.psd");
+    let cmyk_bytes = PsdBuilder::cmyk8(8, 4)
+        .depth(16)
+        .solid(0xFFFF)
+        .with_extra_layer_padding(256 * 1024)
+        .build();
+    std::fs::write(&cmyk_path, &cmyk_bytes).expect("写入 CMYK16 PSD 失败");
+    let out_cmyk = decode_file(&cmyk_path).expect("decode_file 应流式解码 CMYK16 PSD");
+    assert_eq!((out_cmyk.info.width, out_cmyk.info.height), (8, 4));
+    assert_eq!(out_cmyk.info.bit_depth, 16);
+    assert!(out_cmyk.image.rgba[0] > 240);
+}

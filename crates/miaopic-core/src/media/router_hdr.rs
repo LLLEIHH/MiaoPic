@@ -53,8 +53,8 @@ impl Router {
         cancel: Option<&AtomicBool>,
     ) -> MiaoResult<HdrLinearImage> {
         check_hdr_cancelled(cancel)?;
-        let bytes = std::fs::read(source)?;
-        if bytes.is_empty() {
+        let probe = decode::read_probe(source)?;
+        if probe.is_empty() {
             return Err(MiaoError::DecodeFailed(format!(
                 "源文件为空：{}",
                 source.display()
@@ -67,24 +67,45 @@ impl Router {
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let probe = &bytes[..bytes.len().min(format::MAGIC_PROBE_LEN)];
-        let fmt = format::detect_format(source, probe)?;
+        let fmt = format::detect_format(source, &probe)?;
         let target_edge = if max_edge == 0 {
             DEFAULT_PREVIEW_MAX_EDGE
         } else {
             max_edge
         };
 
+        // PSD 走真流式 BufReader<File> + seek() 解码，零整文件 Vec<u8> 内存峰值
+        if fmt == ImageFormat::PsdRgb8 {
+            let mut decoded = super::psd::decode_file(source)?.image;
+            check_hdr_cancelled(cancel)?;
+            if decoded.width > target_edge || decoded.height > target_edge {
+                let (tw, th) = resize::fit_dimensions(decoded.width, decoded.height, target_edge);
+                decoded = resize::resize_to(&decoded, tw, th)?;
+            }
+            check_hdr_cancelled(cancel)?;
+            return Ok(srgb_decoded_to_linear(&decoded, HdrKind::None, 8, "sRGB"));
+        }
+
+        let bytes = std::fs::read(source)?;
+        if bytes.is_empty() {
+            return Err(MiaoError::DecodeFailed(format!(
+                "源文件为空：{}",
+                source.display()
+            )));
+        }
+        check_hdr_cancelled(cancel)?;
+
         // 相机 RAW：按模式区分「快速内嵌预览（先 SIMD 缩 8-bit 再 LUT 秒转 f16）」与「Tier 2 LibRaw 线性 HDR 显影」
         if fmt == ImageFormat::CameraRaw {
             if raw_linear_develop {
                 if let Some(sidecar) = self.resolve_tier2_pub() {
-                    let (pfm, meta) = sidecar.decode_pfm_blocking(
+                    let (pfm, meta) = sidecar.decode_pfm_blocking_cancellable(
                         source,
                         &ext,
                         target_edge,
                         DEFAULT_TIMEOUT_SECS,
                         true,
+                        cancel,
                     )?;
                     check_hdr_cancelled(cancel)?;
                     return hdr::raw::decode_pfm_to_hdr(
@@ -129,7 +150,7 @@ impl Router {
                 // EXR PIZ/DWAA 或复杂 TIFF 失败时自动回退 Tier 2 PFM
                 if let Some(sidecar) = self.resolve_tier2_pub() {
                     check_hdr_cancelled(cancel)?;
-                    return decode_tier2_pfm_image(
+                    return decode_tier2_pfm_image_cancellable(
                         &sidecar,
                         source,
                         fmt,
@@ -137,6 +158,7 @@ impl Router {
                         &bytes,
                         target_edge,
                         false,
+                        cancel,
                     );
                 }
                 return Err(tier1_err);
@@ -150,7 +172,7 @@ impl Router {
         ) {
             if let Some(sidecar) = self.resolve_tier2_pub() {
                 check_hdr_cancelled(cancel)?;
-                return decode_tier2_pfm_image(
+                return decode_tier2_pfm_image_cancellable(
                     &sidecar,
                     source,
                     fmt,
@@ -158,6 +180,7 @@ impl Router {
                     &bytes,
                     target_edge,
                     fmt == ImageFormat::CameraRaw,
+                    cancel,
                 );
             }
             return Err(MiaoError::UnsupportedFormat(format!(
@@ -246,12 +269,27 @@ pub(crate) fn decode_tier2_pfm_image(
     max_edge: u32,
     raw_linear: bool,
 ) -> MiaoResult<HdrLinearImage> {
-    let (pfm, meta) = sidecar.decode_pfm_blocking(
+    decode_tier2_pfm_image_cancellable(sidecar, source, fmt, ext, bytes, max_edge, raw_linear, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_tier2_pfm_image_cancellable(
+    sidecar: &MagickSidecar,
+    source: &Path,
+    fmt: ImageFormat,
+    ext: &str,
+    bytes: &[u8],
+    max_edge: u32,
+    raw_linear: bool,
+    cancel: Option<&AtomicBool>,
+) -> MiaoResult<HdrLinearImage> {
+    let (pfm, meta) = sidecar.decode_pfm_blocking_cancellable(
         source,
         ext,
         max_edge,
         DEFAULT_TIMEOUT_SECS,
         raw_linear,
+        cancel,
     )?;
     build_hdr_from_pfm(&pfm, fmt, ext, bytes, &meta)
 }

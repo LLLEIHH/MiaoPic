@@ -1,29 +1,12 @@
-//! 色彩空间换算与色名解析（Step 1.4 起为 `C=` 检索服）。
-//!
-//! ## 为什么单独成模块
-//!
-//! AGENTS.md「三、推荐代码目录拆分」规划了 `color/`：CIELAB 主色调提取、
-//! 内存色卡索引与 Rayon Delta-E 排序。本期只落地**检索需要的那一半**：
+//! 色彩空间换算、色名解析与内存 CIELAB 检索索引（Step 1.4 + Phase 5）。
 //!
 //! - sRGB → CIELAB(D65) 换算（`asset_colors` 存的就是 Lab）
-//! - 十六进制 / 预设色名 → Lab
-//!
-//! 主色调提取（导入期计算）在 Eagle 导入时已由外部工具算好并写入
-//! `asset_colors`（实测 3,637 张素材有 28,374 条），因此本切片不需要
-//! 重新实现聚类 —— 那是「给没有色卡的素材补算」时才需要的能力。
-//!
-//! ## 为什么用 CIELAB 而不是 RGB 距离
-//!
-//! RGB 的欧氏距离与**人眼感知**不一致：`#FF0000` 与 `#00FF00` 的
-//! 距离和 `#202020` 与 `#303030` 的距离在 RGB 空间相近，但前者是
-//! 「红 vs 绿」，后者是「深灰 vs 稍浅的灰」—— 用户搜「灰」时绝不该
-//! 命中绿色。CIELAB 的 ΔE 近似感知差，配合固定阈值即可获得
-//! 「看起来像」的检索结果。
-//!
-//! 使用 CIE76（欧氏距离）而非 CIEDE2000：后者每次比较要算 6 个
-//! 三角函数修正项，而我们在 SQL 里对 28,374 行逐条比较 —— CIE76
-//! 的平方距离可以在 SQL 里写成纯乘加，快一个数量级，且对本用途
-//! （粗筛「主色调接近」）精度足够。
+//! - 十六进制 / 中英文预设色名 → RGB / Lab
+//! - [`index`]：按库缓存的紧凑内存 Lab 向量表（支持主次色与 ΔE 排序）
+
+pub mod index;
+
+pub use index::{ColorHit, ColorIndex, ColorSearchScope};
 
 /// 一个 CIELAB 颜色（D65 白点）。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -49,9 +32,7 @@ impl Lab {
 
 /// 解析 `#RRGGBB` / `#RGB` / `RRGGBB` 为 0~255 三元组。
 ///
-/// 不处理 `#RRGGBBAA` —— 素材色卡只存不透明颜色，多出的 alpha 段
-/// 会被当作非法输入返回 `None`（而不是静默截断，那样会让用户在
-/// 打错字时得到一个"差不多"的结果，比报错更难排查）。
+/// 不处理 `#RRGGBBAA` —— 素材色卡只存不透明颜色，多出的 alpha 段返回 `None`。
 pub fn parse_hex(hex: &str) -> Option<(u8, u8, u8)> {
     let s = hex.trim().trim_start_matches('#');
     let bytes = s.as_bytes();
@@ -70,7 +51,6 @@ pub fn parse_hex(hex: &str) -> Option<(u8, u8, u8)> {
             let r = nibble(bytes[0])?;
             let g = nibble(bytes[1])?;
             let b = nibble(bytes[2])?;
-            // `#ABC` 展开为 `#AABBCC`
             Some((r * 17, g * 17, b * 17))
         }
         6 => {
@@ -131,25 +111,7 @@ pub fn rgb_to_lab(r: u8, g: u8, b: u8) -> Lab {
     }
 }
 
-/// 一个预设色名。
-///
-/// ## 这些值是「色族中心」而不是某个精确色
-///
-/// 用户搜「暖黄」时想要的是**一族黄**（金黄 / 柠檬黄 / 米黄都该算），
-/// 不是精确到 `#FDE084`。因此每个预设要落在该色族的**中心**，
-/// 让族内各种明度/饱和度都落在检索阈值内。
-///
-/// 实测约束（`color_tests.rs` 的 `presets_cover_their_family` 守这条）：
-/// - 族内代表色到中心的 ΔE 必须 < 检索阈值（默认 15）
-/// - 相邻色族中心之间的距离必须 > 2×阈值（实测最小是蓝~紫 23.2）
-///
-/// ## 历史修正
-///
-/// 「暖黄」原为 `#FDE084` —— 那是低饱和奶油黄，与下方的「米黄」
-/// `#F5EBCD` 语义重叠，而真正的饱和暖黄（如 `#F8D250`）反而要
-/// 差 25 ΔE 才命中。已改为族中心 `#F8D25A`。
-/// 「蓝」原为 `#2563EB`（偏亮的 blue-600），与常见的中蓝
-/// （如 `#1E3CC8`）差 17 ΔE；已改为更典型的中蓝 `#2350D2`。
+/// 中文色族中心表。
 const PRESETS: &[(&str, (u8, u8, u8))] = &[
     ("红", (220, 38, 38)),
     ("大红", (220, 38, 38)),
@@ -183,32 +145,103 @@ const PRESETS: &[(&str, (u8, u8, u8))] = &[
     ("黑", (18, 18, 18)),
 ];
 
-/// 解析一个颜色值：`#FF5500`、`FF5500`、`暖黄`。
-///
-/// 预设色名**同时接受中文与英文**（`warm yellow` 之类不在本期范围，
-/// 中文设计语境下的用户不会那样敲）。
-pub fn parse_color(value: &str) -> Option<Lab> {
+/// 英文常用色名表（与中文色族中心严格对齐，大小写不敏感）。
+const ENGLISH_PRESETS: &[(&str, (u8, u8, u8))] = &[
+    ("red", (220, 38, 38)),
+    ("crimson", (220, 38, 38)),
+    ("orange", (249, 115, 22)),
+    ("amber", (245, 158, 11)),
+    ("gold", (212, 175, 55)),
+    ("golden", (212, 175, 55)),
+    ("yellow", (250, 204, 21)),
+    ("warmyellow", (248, 210, 90)),
+    ("warm_yellow", (248, 210, 90)),
+    ("warm-yellow", (248, 210, 90)),
+    ("lemon", (253, 224, 71)),
+    ("beige", (245, 235, 205)),
+    ("cream", (245, 235, 205)),
+    ("khaki", (196, 178, 143)),
+    ("brown", (120, 72, 42)),
+    ("coffee", (92, 64, 51)),
+    ("green", (34, 160, 72)),
+    ("lime", (124, 179, 66)),
+    ("darkgreen", (22, 78, 62)),
+    ("dark_green", (22, 78, 62)),
+    ("dark-green", (22, 78, 62)),
+    ("forest", (22, 78, 62)),
+    ("cyan", (20, 184, 166)),
+    ("teal", (20, 184, 166)),
+    ("blue", (35, 80, 210)),
+    ("skyblue", (56, 189, 248)),
+    ("sky_blue", (56, 189, 248)),
+    ("sky-blue", (56, 189, 248)),
+    ("azure", (56, 189, 248)),
+    ("navy", (30, 58, 110)),
+    ("purple", (139, 92, 246)),
+    ("violet", (139, 92, 246)),
+    ("pink", (244, 114, 182)),
+    ("magenta", (225, 29, 72)),
+    ("rose", (225, 29, 72)),
+    ("burgundy", (128, 24, 48)),
+    ("maroon", (128, 24, 48)),
+    ("wine", (128, 24, 48)),
+    ("white", (246, 246, 246)),
+    ("gray", (128, 128, 128)),
+    ("grey", (128, 128, 128)),
+    ("lightgray", (200, 200, 200)),
+    ("lightgrey", (200, 200, 200)),
+    ("light_gray", (200, 200, 200)),
+    ("light-gray", (200, 200, 200)),
+    ("silver", (200, 200, 200)),
+    ("darkgray", (64, 64, 64)),
+    ("darkgrey", (64, 64, 64)),
+    ("dark_gray", (64, 64, 64)),
+    ("dark-gray", (64, 64, 64)),
+    ("charcoal", (64, 64, 64)),
+    ("black", (18, 18, 18)),
+];
+
+/// 解析颜色值（`#FF5500`、`FF5500`、中文色名或英文色名）为 sRGB 三元组。
+pub fn parse_color_rgb(value: &str) -> Option<(u8, u8, u8)> {
     let v = value.trim();
     if v.is_empty() {
         return None;
     }
 
-    if let Some((r, g, b)) = parse_hex(v) {
-        return Some(rgb_to_lab(r, g, b));
+    if let Some(rgb) = parse_hex(v) {
+        return Some(rgb);
     }
 
-    let lower = v.to_lowercase();
-    for (name, (r, g, b)) in PRESETS {
-        if *name == v || name.to_lowercase() == lower {
-            return Some(rgb_to_lab(*r, *g, *b));
+    for (name, rgb) in PRESETS {
+        if *name == v {
+            return Some(*rgb);
+        }
+    }
+
+    let lower = v.to_ascii_lowercase();
+    for (name, rgb) in ENGLISH_PRESETS {
+        if *name == lower {
+            return Some(*rgb);
         }
     }
     None
 }
 
-/// 全部预设色名（自动补全 / 语法提示用）。
+/// 解析一个颜色值：`#FF5500`、`FF5500`、`暖黄`、`red`、`navy`。
+///
+/// 预设色名同时接受中文与英文（大小写不敏感）。
+pub fn parse_color(value: &str) -> Option<Lab> {
+    parse_color_rgb(value).map(|(r, g, b)| rgb_to_lab(r, g, b))
+}
+
+/// 全部中文预设色名（自动补全 / 语法提示用）。
 pub fn preset_names() -> Vec<&'static str> {
     PRESETS.iter().map(|(n, _)| *n).collect()
+}
+
+/// 全部英文预设色名。
+pub fn english_preset_names() -> Vec<&'static str> {
+    ENGLISH_PRESETS.iter().map(|(n, _)| *n).collect()
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -24,7 +25,7 @@ use crate::error::{MiaoError, MiaoResult};
 use crate::plugin::job_object::ProcessIsolationGuard;
 
 use super::discovery::{format_long_path, needs_frame_zero, DiscoverySource, MagickLocation};
-use super::policy::ensure_policy_dir;
+use super::policy::{ensure_policy_dir, POLICY_MAX_TIME_SECS};
 
 /// 默认最大并发 Sidecar 数（推荐 2~3，避免与 Tier 1 抢内存）。
 pub const DEFAULT_MAX_CONCURRENCY: usize = 2;
@@ -58,14 +59,26 @@ impl MagickGate {
         }
     }
 
-    pub(crate) fn acquire(self: &Arc<Self>) -> MagickPermit {
+    pub(crate) fn acquire_cancellable(
+        self: &Arc<Self>,
+        cancel: Option<&AtomicBool>,
+    ) -> MiaoResult<MagickPermit> {
         let mut active = self.active.lock();
-        while *active >= self.limit {
-            self.cv.wait(&mut active);
-        }
-        *active += 1;
-        MagickPermit {
-            gate: Arc::clone(self),
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(MiaoError::Cancelled("ImageMagick 解码任务已取消".into()));
+            }
+            if *active < self.limit {
+                *active += 1;
+                return Ok(MagickPermit {
+                    gate: Arc::clone(self),
+                });
+            }
+            if cancel.is_some() {
+                self.cv.wait_for(&mut active, Duration::from_millis(15));
+            } else {
+                self.cv.wait(&mut active);
+            }
         }
     }
 }
@@ -144,6 +157,7 @@ impl MagickSidecar {
             formatted_src
         };
 
+        let effective_timeout = timeout_secs.min(POLICY_MAX_TIME_SECS);
         let mut args = vec![
             "-limit".to_string(),
             "memory".to_string(),
@@ -153,7 +167,7 @@ impl MagickSidecar {
             "2".to_string(),
             "-limit".to_string(),
             "time".to_string(),
-            timeout_secs.to_string(),
+            effective_timeout.to_string(),
             input_arg,
             "-auto-orient".to_string(),
             "-format".to_string(),
@@ -211,6 +225,7 @@ impl MagickSidecar {
                 &args,
                 &src_display,
                 timeout_secs,
+                None,
             )
         })
         .await
@@ -226,6 +241,26 @@ impl MagickSidecar {
         max_edge: u32,
         timeout_secs: u64,
     ) -> MiaoResult<MagickOutput> {
+        self.generate_webp_blocking_cancellable(
+            source_path,
+            ext,
+            target_webp,
+            max_edge,
+            timeout_secs,
+            None,
+        )
+    }
+
+    /// 支持原子取消令牌的同步入口：取消时立即强杀子进程树、回收 stdout/stderr 线程并清理 `.part`。
+    pub fn generate_webp_blocking_cancellable(
+        &self,
+        source_path: &Path,
+        ext: &str,
+        target_webp: &Path,
+        max_edge: u32,
+        timeout_secs: u64,
+        cancel: Option<&AtomicBool>,
+    ) -> MiaoResult<MagickOutput> {
         let temp_part = unique_part_path(target_webp);
         let args = self.build_args(source_path, ext, &temp_part, max_edge, timeout_secs);
         let src_display = source_path.display().to_string();
@@ -238,6 +273,7 @@ impl MagickSidecar {
             &args,
             &src_display,
             timeout_secs,
+            cancel,
         )
     }
 }
@@ -252,8 +288,12 @@ fn run_generate_webp_sync(
     args: &[String],
     src_display: &str,
     timeout_secs: u64,
+    cancel: Option<&AtomicBool>,
 ) -> MiaoResult<MagickOutput> {
-    let _permit = gate.acquire();
+    let _permit = gate.acquire_cancellable(cancel)?;
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(MiaoError::Cancelled("ImageMagick 解码任务已取消".into()));
+    }
 
     if let Some(parent) = target_webp.parent() {
         fs::create_dir_all(parent)?;
@@ -276,16 +316,18 @@ fn run_generate_webp_sync(
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let (_iso_guard, shared_child) = ProcessIsolationGuard::new(child);
+    let (iso_guard, shared_child) = ProcessIsolationGuard::new(child);
 
     let wait_limit = Duration::from_secs(timeout_secs.saturating_add(2).max(1));
     let (status, stdout_str, stderr_str) = match wait_with_deadline(
+        iso_guard,
         shared_child,
         stdout_pipe,
         stderr_pipe,
         wait_limit,
         timeout_secs,
         src_display,
+        cancel,
     ) {
         Ok(res) => res,
         Err(e) => {
@@ -332,13 +374,16 @@ fn run_generate_webp_sync(
     Ok(meta)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn wait_with_deadline(
+    iso_guard: ProcessIsolationGuard,
     shared_child: Arc<Mutex<Option<Child>>>,
     stdout_pipe: Option<std::process::ChildStdout>,
     stderr_pipe: Option<std::process::ChildStderr>,
     deadline: Duration,
     timeout_secs: u64,
     src_display: &str,
+    cancel: Option<&AtomicBool>,
 ) -> MiaoResult<(std::process::ExitStatus, String, String)> {
     // 后台线程并发排空 stdout/stderr，避免子进程写满管道缓冲造成死锁
     let out_handle = std::thread::spawn(move || {
@@ -358,6 +403,18 @@ pub(crate) fn wait_with_deadline(
 
     let started = Instant::now();
     loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            if let Some(mut child) = shared_child.lock().take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            // 先关闭 Job Object 终止整个派生子进程树，释放所有管道写端后再回收输出线程（零泄漏、零死锁）
+            drop(iso_guard);
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            return Err(MiaoError::Cancelled("ImageMagick 解码任务已取消".into()));
+        }
+
         let maybe_status = {
             let mut guard = shared_child.lock();
             match guard.as_mut() {
@@ -373,12 +430,17 @@ pub(crate) fn wait_with_deadline(
                     }
                 },
                 None => {
+                    drop(guard);
+                    drop(iso_guard);
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
                     return Err(MiaoError::Cancelled("ImageMagick 解码任务已取消".into()));
                 }
             }
         };
 
         if let Some(res) = maybe_status {
+            drop(iso_guard);
             let status = res?;
             let stdout_str = out_handle.join().unwrap_or_default();
             let stderr_str = err_handle.join().unwrap_or_default();
@@ -390,12 +452,15 @@ pub(crate) fn wait_with_deadline(
                 let _ = child.kill();
                 let _ = child.wait();
             }
+            drop(iso_guard);
+            let _ = out_handle.join();
+            let _ = err_handle.join();
             return Err(MiaoError::DecodeFailed(format!(
                 "ImageMagick 解码超时熔断（>{timeout_secs}s）：{src_display}"
             )));
         }
 
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -424,12 +489,7 @@ pub fn parse_stdout_meta(stdout: &str) -> MiaoResult<MagickOutput> {
         )));
     }
 
-    let color_mode = match parts[2].trim().to_ascii_uppercase().as_str() {
-        "CMYK" => "CMYK",
-        "GRAY" | "GRAYSCALE" => "GRAYSCALE",
-        "CIELAB" | "LAB" => "LAB",
-        _ => "RGB",
-    };
+    let color_mode = normalize_magick_color_mode(parts[2]);
     let bit_depth: u8 = parts[3].trim().parse().unwrap_or(8);
 
     Ok(MagickOutput {
@@ -438,6 +498,15 @@ pub fn parse_stdout_meta(stdout: &str) -> MiaoResult<MagickOutput> {
         color_mode: color_mode.to_string(),
         bit_depth,
     })
+}
+
+pub(super) fn normalize_magick_color_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "CMYK" => "CMYK",
+        "GRAY" | "GRAYSCALE" => "GRAYSCALE",
+        "CIELAB" | "LAB" => "LAB",
+        _ => "RGB",
+    }
 }
 
 pub(crate) fn unique_part_path(target_webp: &Path) -> PathBuf {

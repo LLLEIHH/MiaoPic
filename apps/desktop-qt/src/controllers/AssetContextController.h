@@ -120,6 +120,7 @@ private:
     QString m_configFilePath;
     QVariantList m_externalEditors;
     QMetaObject::Connection m_pendingBoardSendConn;
+    QMetaObject::Connection m_pendingBoardFailConn;
     bool m_busy = false;
 };
 

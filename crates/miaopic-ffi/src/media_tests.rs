@@ -418,3 +418,39 @@ fn thumb_engine_ffi_async_zero_copy_premultiplied_and_mem_hit() {
         miaopic_ffi_result_free(clr);
     }
 }
+
+#[test]
+fn thumb_try_mem_hit_does_not_initialize_engine() {
+    use crate::{miaopic_thumb_try_mem_hit, MiaoFfiThumbRequest};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cache_c = cstr(tmp.path());
+    let src_path = fixtures_dir().join("s1_rgb8.psd");
+    let src_c = cstr(&src_path);
+    let aid_c = CString::new("fixture/uninit_probe").unwrap();
+
+    unsafe {
+        let req = MiaoFfiThumbRequest {
+            asset_id: aid_c.as_ptr(),
+            source_path: src_c.as_ptr(),
+            cache_root: cache_c.as_ptr(),
+            known_file_hash: std::ptr::null(),
+            bucket: 512,
+            tier: 1,
+            display_tier: 2,
+            priority: 0,
+            lod_max_edge: 0,
+            requested_edge: 0,
+            cache_only: false,
+        };
+        let miss = miaopic_thumb_try_mem_hit(req);
+        assert_eq!(miss.status.code, MiaoFfiErrorCode::Ok);
+        assert!(miss.rgba_ptr.is_null());
+        miaopic_ffi_image_result_free(miss);
+    }
+
+    assert!(
+        !tmp.path().join("thumb_cache.db").exists(),
+        "未初始化引擎时 try_mem_hit 严禁在 GUI 线程创建 thumb_cache.db 或启动线程池"
+    );
+}

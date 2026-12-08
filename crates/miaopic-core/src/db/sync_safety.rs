@@ -114,6 +114,16 @@ pub fn rebind_managed_roots_to_dir(conn: &Connection, library_dir: &Path) -> Mia
     if !library_dir.join(crate::import::copy::IMAGES_DIR).is_dir() {
         return Ok(0);
     }
+    let has_table: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'library_roots' LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+    if !has_table {
+        return Ok(0);
+    }
     let normalized = library_dir.to_string_lossy().replace('\\', "/");
     let now = now_ms();
     let affected = conn
@@ -242,8 +252,12 @@ pub fn open_library(
 
     let (migrated_versions, rebound_managed_roots) = if db_path.exists() {
         let mut db = Db::open(db_path, OpenMode::ReadWrite)?;
+        // 先重绑搬迁后的托管根目录，再执行 migrate()：确保 v5 等依赖磁盘路径的数据迁移读取到新位置文件
+        let mut rebound = rebind_managed_roots_to_dir(db.conn(), &library_dir)?;
         let report = migrate(db.conn_mut())?;
-        let rebound = rebind_managed_roots_to_dir(db.conn(), &library_dir)?;
+        if rebound == 0 && report.changed() {
+            rebound = rebind_managed_roots_to_dir(db.conn(), &library_dir)?;
+        }
         if report.changed() || rebound > 0 {
             let _ = db.wal_checkpoint_truncate();
         }

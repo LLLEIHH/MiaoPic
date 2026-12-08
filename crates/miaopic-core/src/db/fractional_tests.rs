@@ -280,3 +280,11 @@
         all.insert(2, mid);
         assert!(is_strictly_sorted(&all), "中间插入后仍应升序: {all:?}");
     }
+    #[test]
+    fn sequence_u128_handles_large_counts_without_overflow() {
+        let keys = sequence(20_000);
+        assert_eq!(keys.len(), 20_000);
+        assert!(is_strictly_sorted(&keys), "两万级分数索引重排必须严格升序且零溢出");
+        let mid = between(Some(&keys[9_999]), Some(&keys[10_000])).unwrap();
+        assert!(mid > keys[9_999] && mid < keys[10_000]);
+    }

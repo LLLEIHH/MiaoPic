@@ -57,6 +57,7 @@ class OrganizeTest final : public QObject {
 private slots:
     void foldersTagsMetaMultiGroupAndRestartPersistence();
     void trashRestoreAndPermanentRemoveConsistency();
+    void folderTreeIncrementalSignalsBatchFiltersAndInPlacePatching();
 };
 
 void OrganizeTest::foldersTagsMetaMultiGroupAndRestartPersistence() {
@@ -301,6 +302,135 @@ void OrganizeTest::trashRestoreAndPermanentRemoveConsistency() {
     QCOMPARE(lib.countAll(), 0);
     QVERIFY(!QFile::exists(absPath1));
     QVERIFY(lib.tags().isEmpty());
+
+    lib.shutdown();
+    engine.shutdown();
+}
+
+void OrganizeTest::folderTreeIncrementalSignalsBatchFiltersAndInPlacePatching() {
+    // 1) 验证 FolderTreeModel 展开/折叠与就地新建行走增量 rowsInserted/rowsRemoved（零 modelReset）
+    miaopic::FolderTreeModel tree;
+    const QJsonArray initialTree{
+        QJsonObject{
+            {QStringLiteral("id"), QStringLiteral("f1")},
+            {QStringLiteral("name"), QStringLiteral("根目录A")},
+            {QStringLiteral("assetCount"), 1},
+            {QStringLiteral("totalCount"), 3},
+            {QStringLiteral("children"),
+             QJsonArray{
+                 QJsonObject{{QStringLiteral("id"), QStringLiteral("f1a")},
+                             {QStringLiteral("name"), QStringLiteral("子目录1")},
+                             {QStringLiteral("assetCount"), 1},
+                             {QStringLiteral("totalCount"), 1}},
+                 QJsonObject{{QStringLiteral("id"), QStringLiteral("f1b")},
+                             {QStringLiteral("name"), QStringLiteral("子目录2")},
+                             {QStringLiteral("assetCount"), 1},
+                             {QStringLiteral("totalCount"), 1}},
+             }},
+        },
+        QJsonObject{
+            {QStringLiteral("id"), QStringLiteral("f2")},
+            {QStringLiteral("name"), QStringLiteral("根目录B")},
+            {QStringLiteral("assetCount"), 0},
+            {QStringLiteral("totalCount"), 0},
+        },
+    };
+    tree.setTreeFromJson(initialTree);
+    QCOMPARE(tree.rowCount(), 2);
+
+    QSignalSpy resetSpy(&tree, &QAbstractItemModel::modelReset);
+    QSignalSpy insSpy(&tree, &QAbstractItemModel::rowsInserted);
+    QSignalSpy remSpy(&tree, &QAbstractItemModel::rowsRemoved);
+
+    tree.toggleExpanded(QStringLiteral("f1"));
+    QCOMPARE(tree.rowCount(), 4);
+    QCOMPARE(resetSpy.count(), 0);
+    QCOMPARE(insSpy.count(), 1);
+    QCOMPARE(insSpy.at(0).at(1).toInt(), 1);
+    QCOMPARE(insSpy.at(0).at(2).toInt(), 2);
+
+    tree.beginInlineCreate(QStringLiteral("f1"));
+    QCOMPARE(tree.rowCount(), 5);
+    QCOMPARE(resetSpy.count(), 0);
+    QCOMPARE(insSpy.count(), 2);
+
+    tree.cancelInlineCreate();
+    QCOMPARE(tree.rowCount(), 4);
+    QCOMPARE(resetSpy.count(), 0);
+    QCOMPARE(remSpy.count(), 1);
+
+    tree.toggleExpanded(QStringLiteral("f1"));
+    QCOMPARE(tree.rowCount(), 2);
+    QCOMPARE(resetSpy.count(), 0);
+    QCOMPARE(remSpy.count(), 2);
+
+    // 2) 验证 LibraryController 批处理筛选事务、resetAllFilters() 单次触发与评分/备注原地补丁
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dbPath = tmp.filePath(QStringLiteral("p4-lib/library.db"));
+    const QString imgDir = tmp.filePath(QStringLiteral("p4-src"));
+    QDir().mkpath(imgDir);
+    QVERIFY(writeColoredPng(imgDir + QStringLiteral("/p1.png"), 64, 64, QColor(200, 80, 60), QColor(60, 120, 220)));
+
+    miaopic::AppShellController shell(nullptr);
+    shell.initialize(tmp.filePath(QStringLiteral("cfg")));
+    miaopic::EngineController engine(nullptr);
+    QVERIFY(engine.initialize());
+    miaopic::MediaRegistry registry;
+    registry.setCacheRoot(tmp.filePath(QStringLiteral("cache")));
+
+    miaopic::LibraryController lib(nullptr);
+    lib.initialize(&engine, &registry, &shell, tmp.filePath(QStringLiteral("cfg")), false);
+    lib.openLibrary(dbPath, false, false);
+    QTRY_VERIFY_WITH_TIMEOUT(lib.libraryOpen(), 5000);
+
+    miaopic::ImportController imp(nullptr);
+    imp.initialize(&engine, &lib, &shell);
+    miaopic::OrganizeController org(nullptr);
+    org.initialize(&engine, &lib, &shell);
+
+    QSignalSpy impSpy(&imp, &miaopic::ImportController::importCompleted);
+    imp.importPaths({imgDir}, QStringLiteral("managed"));
+    QTRY_COMPARE_WITH_TIMEOUT(impSpy.count(), 1, 10000);
+    QTRY_COMPARE_WITH_TIMEOUT(lib.currentAssetCount(), 1, 5000);
+    const QString aid = lib.cardAssetIdForIndex(0);
+
+    // 批处理多个筛选器仅发射一次 filterChanged，并等待筛选快照落地（命中 0 条）
+    QSignalSpy filterSpy(&lib, &miaopic::LibraryController::filterChanged);
+    QSignalSpy preSnapSpy(&lib, &miaopic::LibraryController::snapshotChanged);
+    lib.beginFilterBatch();
+    lib.toggleExtensionFilter(QStringLiteral("png"));
+    lib.setFilterMinWidth(32);
+    lib.setMinRating(3);
+    lib.endFilterBatch();
+    QCOMPARE(filterSpy.count(), 1);
+    QCOMPARE(lib.activeFacetCount(), 3);
+    QTRY_COMPARE_WITH_TIMEOUT(preSnapSpy.count(), 1, 5000);
+    QCOMPARE(lib.currentAssetCount(), 0);
+
+    // resetAllFilters() 单次重置所有筛选条件并仅触发一次 filterChanged，等待恢复快照落地（命中 1 条）
+    lib.resetAllFilters();
+    QCOMPARE(filterSpy.count(), 2);
+    QCOMPARE(lib.activeFacetCount(), 0);
+    QCOMPARE(lib.minRating(), 0);
+    QCOMPARE(lib.activeSection(), QStringLiteral("all"));
+    QTRY_COMPARE_WITH_TIMEOUT(preSnapSpy.count(), 2, 5000);
+    QCOMPARE(lib.currentAssetCount(), 1);
+
+    // 无评分/搜索筛选时，setRating / updateNote 走原地补丁（发射 singleCardDataChanged，不触发全库 snapshotChanged）
+    QSignalSpy snapSpy(&lib, &miaopic::LibraryController::snapshotChanged);
+    QSignalSpy cardSpy(&lib, &miaopic::MasonrySourceBase::singleCardDataChanged);
+    QSignalSpy mutSpy(&org, &miaopic::OrganizeController::mutationCompleted);
+    org.setRating({aid}, 4);
+    QTRY_COMPARE_WITH_TIMEOUT(mutSpy.count(), 1, 5000);
+    QCOMPARE(lib.cardRatingForIndex(0), 4);
+    QCOMPARE(cardSpy.count(), 1);
+    QCOMPARE(snapSpy.count(), 0);
+
+    org.updateNote(aid, QStringLiteral("原地补丁备注"));
+    QTRY_COMPARE_WITH_TIMEOUT(mutSpy.count(), 2, 5000);
+    QCOMPARE(lib.assetAt(0).value(QStringLiteral("note")).toString(), QStringLiteral("原地补丁备注"));
+    QCOMPARE(snapSpy.count(), 0);
 
     lib.shutdown();
     engine.shutdown();

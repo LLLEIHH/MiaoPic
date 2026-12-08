@@ -46,6 +46,8 @@ pub struct EagleItem {
     pub file_size: i64,
     pub width: i64,
     pub height: i64,
+    /// Eagle 星级评分（0~5）
+    pub rating: i64,
     /// 已被删除（Eagle 软删除）
     pub is_deleted: bool,
     pub source_url: String,
@@ -231,6 +233,11 @@ pub fn parse_item_metadata(
         file_size: v.get("size").and_then(Value::as_i64).unwrap_or(0),
         width: v.get("width").and_then(Value::as_i64).unwrap_or(0).max(0),
         height: v.get("height").and_then(Value::as_i64).unwrap_or(0).max(0),
+        rating: v
+            .get("star")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .clamp(0, 5),
         is_deleted: v.get("isDeleted").and_then(Value::as_bool).unwrap_or(false),
         source_url: v
             .get("url")

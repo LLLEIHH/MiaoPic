@@ -257,37 +257,85 @@ void FolderTreeModel::rebuildVisibleRows() {
         return;
     }
 
-    if (nextRows.size() == m_rows.size()) {
-        bool sameIdentityOrder = true;
-        for (qsizetype i = 0; i < nextRows.size(); ++i) {
-            if (nextRows.at(i).id != m_rows.at(i).id ||
-                nextRows.at(i).isInlineDraft != m_rows.at(i).isInlineDraft) {
-                sameIdentityOrder = false;
-                break;
-            }
-        }
-        if (sameIdentityOrder) {
-            int firstChanged = -1;
-            int lastChanged = -1;
-            for (qsizetype i = 0; i < nextRows.size(); ++i) {
-                if (!(nextRows.at(i) == m_rows.at(i))) {
-                    if (firstChanged < 0) {
-                        firstChanged = static_cast<int>(i);
-                    }
-                    lastChanged = static_cast<int>(i);
-                }
-            }
-            m_rows = std::move(nextRows);
-            if (firstChanged >= 0) {
-                emit dataChanged(index(firstChanged), index(lastChanged));
-            }
-            return;
-        }
+    auto sameIdentity = [](const VisibleFolderRow& a, const VisibleFolderRow& b) noexcept {
+        return a.id == b.id && a.isInlineDraft == b.isInlineDraft;
+    };
+
+    const qsizetype oldN = m_rows.size();
+    const qsizetype newN = nextRows.size();
+
+    qsizetype prefix = 0;
+    const qsizetype minN = std::min(oldN, newN);
+    while (prefix < minN && sameIdentity(m_rows.at(prefix), nextRows.at(prefix))) {
+        ++prefix;
     }
 
-    beginResetModel();
-    m_rows = std::move(nextRows);
-    endResetModel();
+    qsizetype suffix = 0;
+    const qsizetype maxSuffix = minN - prefix;
+    while (suffix < maxSuffix &&
+           sameIdentity(m_rows.at(oldN - 1 - suffix), nextRows.at(newN - 1 - suffix))) {
+        ++suffix;
+    }
+
+    const qsizetype oldMid = oldN - prefix - suffix;
+    const qsizetype newMid = newN - prefix - suffix;
+
+    // 整棵树被完全替换（如切换素材库或首次从空载入）时走单次 reset 更高效
+    if (prefix == 0 && suffix == 0 && oldN > 0 && newN > 0) {
+        beginResetModel();
+        m_rows = std::move(nextRows);
+        endResetModel();
+        return;
+    }
+
+    // 1) 移除中间已收起或删除的行（增量 beginRemoveRows，保留其余 ListView 委托与滚动位置）
+    if (oldMid > 0) {
+        beginRemoveRows(QModelIndex(), static_cast<int>(prefix),
+                        static_cast<int>(prefix + oldMid - 1));
+        m_rows.erase(m_rows.begin() + prefix, m_rows.begin() + prefix + oldMid);
+        endRemoveRows();
+    }
+
+    // 2) 插入中间新展开或新建的行（增量 beginInsertRows）
+    if (newMid > 0) {
+        beginInsertRows(QModelIndex(), static_cast<int>(prefix),
+                        static_cast<int>(prefix + newMid - 1));
+        QVector<VisibleFolderRow> updated;
+        updated.reserve(newN);
+        for (qsizetype i = 0; i < prefix; ++i) {
+            updated.append(std::move(m_rows[i]));
+        }
+        for (qsizetype i = 0; i < newMid; ++i) {
+            updated.append(nextRows.at(prefix + i));
+        }
+        for (qsizetype i = prefix; i < m_rows.size(); ++i) {
+            updated.append(std::move(m_rows[i]));
+        }
+        m_rows = std::move(updated);
+        endInsertRows();
+    }
+
+    // 3) 对保留下来的前后缀行按变更区间精准发射 dataChanged（如父行 expanded / 兄弟 isLastSibling）
+    auto patchRange = [this, &nextRows](qsizetype start, qsizetype end) {
+        qsizetype runStart = -1;
+        for (qsizetype i = start; i < end; ++i) {
+            if (!(m_rows.at(i) == nextRows.at(i))) {
+                m_rows[i] = nextRows.at(i);
+                if (runStart < 0) {
+                    runStart = i;
+                }
+            } else if (runStart >= 0) {
+                emit dataChanged(index(static_cast<int>(runStart)), index(static_cast<int>(i - 1)));
+                runStart = -1;
+            }
+        }
+        if (runStart >= 0) {
+            emit dataChanged(index(static_cast<int>(runStart)), index(static_cast<int>(end - 1)));
+        }
+    };
+
+    patchRange(0, prefix);
+    patchRange(newN - suffix, newN);
 }
 
 void FolderTreeModel::appendVisible(const QVector<FolderTreeNode>& nodes, const QString& parentId,

@@ -131,11 +131,10 @@ Item {
                             onPositionChanged: (m) => { if (pressed) cmpRoot.overlayAlpha = Math.max(0, Math.min(1, m.x / alphaTrack.width)) }
                         }
                     }
-                    Text {
+                    MText {
                         text: Math.round(cmpRoot.overlayAlpha * 100) + "%"
                         color: Theme.accentText
-                        font.family: Theme.fontMono
-                        font.pixelSize: Theme.fontSizeXs
+                        fontSize: Theme.fontSizeXs
                     }
                 }
 
@@ -241,9 +240,10 @@ Item {
                                     text: pane.meta && pane.meta.fileName ? String(pane.meta.fileName) : ""
                                     color: Theme.textBody; fontSize: Theme.fontSizeXs; elideRight: true
                                 }
-                                Text {
+                                MText {
                                     text: pane.meta && pane.meta.dimensions ? String(pane.meta.dimensions) : ""
-                                    color: Theme.textMuted; font.family: Theme.fontMono; font.pixelSize: Theme.fontSizeXs
+                                    color: Theme.textMuted
+                                    fontSize: Theme.fontSizeXs
                                 }
                                 MButton {
                                     text: "复制"
@@ -363,12 +363,12 @@ Item {
                         color: Theme.accent
                         border.width: 2
                         border.color: "#FFFFFF"
-                        Text {
+                        MText {
                             anchors.centerIn: parent
                             text: "⇄"
                             color: "#FFFFFF"
-                            font.pixelSize: Theme.fontSizeXs
-                            font.variableAxes: Theme.fontAxesEmphasis
+                            fontSize: Theme.fontSizeXs
+                            fontWeight: Theme.weightEmphasis
                         }
                     }
 

@@ -98,19 +98,11 @@ pub fn search_ast(
         ..Default::default()
     };
 
-    // 规格里持有 `Box<dyn ToSql>`（不可 Clone），而计数与取卡片都要
-    // **各自消费**一份 —— 所以构建两次。两处调用的是同一个
-    // 构建函数与同一个 AST，因此语义必然一致；这里不做「节省一次构建」
-    // 的优化，因为那需要引入可克隆的绑定值抽象，复杂度远超收益
-    // （3700 条素材上一次构建是微秒级）。
-    let build = || -> MiaoResult<crate::db::query_spec::QuerySpec> {
-        let mut spec = crate::db::query_spec::build_spec_for_search(conn, &query)?;
-        sql::apply(&mut spec, conn, ast)?;
-        Ok(spec)
-    };
+    // 单次构建 QuerySpec 并单遍执行（`COUNT(*) OVER()`），彻底消除双重分词、双重色卡索引与双重 SQL 扫描。
+    let mut spec = crate::db::query_spec::build_spec_for_search(conn, &query)?;
+    sql::apply(&mut spec, conn, ast)?;
 
-    let total = crate::db::query_spec::run_count(conn, build()?)?;
-    let cards = crate::db::query_spec::run_query(conn, build()?, &query)?;
+    let (cards, total) = crate::db::query_spec::run_query_with_total(conn, &spec, &query)?;
 
     Ok(SearchResult {
         cards,
@@ -137,7 +129,7 @@ pub fn count_ast(
 
     let mut spec = crate::db::query_spec::build_spec_for_search(conn, &query)?;
     sql::apply(&mut spec, conn, ast)?;
-    crate::db::query_spec::run_count(conn, spec)
+    crate::db::query_spec::run_count(conn, &spec)
 }
 
 /// 解析并仅统计命中总数。

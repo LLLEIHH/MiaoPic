@@ -14,6 +14,7 @@
 #include <QMouseEvent>
 #include <QQuickItem>
 #include <QRectF>
+#include <QSaveFile>
 #include <QScreen>
 #include <QStandardPaths>
 #include <QStyleHints>
@@ -376,11 +377,13 @@ void AppShellController::syncPlatformTheme() {
     m_frameless.setDarkMode(dark);
     if (QGuiApplication::instance() != nullptr) {
         QFont appFont = QGuiApplication::font();
-        const float targetWght = dark ? 420.0f : 450.0f;
+        const float targetWght = dark ? 405.0f : 465.0f;
         const QFont::Tag wghtTag("wght");
-        const bool needHinting = appFont.hintingPreference() != QFont::PreferVerticalHinting;
-        if (needHinting || !qFuzzyCompare(appFont.variableAxisValue(wghtTag), targetWght)) {
-            appFont.setHintingPreference(QFont::PreferVerticalHinting);
+        const bool needHinting = appFont.hintingPreference() != QFont::PreferNoHinting;
+        const bool needGray = (appFont.styleStrategy() & QFont::NoSubpixelAntialias) == 0;
+        if (needHinting || needGray || !qFuzzyCompare(appFont.variableAxisValue(wghtTag), targetWght)) {
+            appFont.setHintingPreference(QFont::PreferNoHinting);
+            appFont.setStyleStrategy(QFont::NoSubpixelAntialias);
             appFont.setVariableAxis(wghtTag, targetWght);
             QGuiApplication::setFont(appFont);
         }
@@ -417,10 +420,10 @@ void AppShellController::setGalleryColumns(int cols) {
 
 void AppShellController::refreshTextEngineSummary() {
     if (m_usingBundledFont) {
-        m_textEngineSummary = QStringLiteral("%1 VF (SIL OFL 1.1 · Qt FreeType)")
+        m_textEngineSummary = QStringLiteral("%1 VF (SIL OFL 1.1 · Mac 线性光 R8 图集)")
                                   .arg(m_uiFontFamily);
     } else {
-        m_textEngineSummary = QStringLiteral("%1 (系统回退 · Qt FreeType)").arg(m_uiFontFamily);
+        m_textEngineSummary = QStringLiteral("%1 (系统回退 · Mac 线性光 R8 图集)").arg(m_uiFontFamily);
     }
     emit textEngineSummaryChanged();
 }
@@ -765,9 +768,10 @@ void AppShellController::saveState() const {
         {QStringLiteral("activeViewMode"), m_activeViewMode},
         {QStringLiteral("galleryColumns"), m_galleryColumns},
     };
-    QFile f(m_configFilePath);
-    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    QSaveFile f(m_configFilePath);
+    if (f.open(QIODevice::WriteOnly)) {
         f.write(QJsonDocument(obj).toJson(QJsonDocument::Indented));
+        f.commit();
     }
 }
 

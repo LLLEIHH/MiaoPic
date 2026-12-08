@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::db::migrate::now_ms;
 use crate::error::{MiaoError, MiaoResult};
 
-use super::fts::{delete_node_fts, sync_node_fts};
+use super::fts::{delete_node_fts, extract_node_text, insert_new_node_fts, sync_node_fts_with_rowid};
 use super::{BoardNodeType, BoardNodeUpsert, BoardPatch};
 
 /// 单事务增量落库：更新视口 / 背景、删除节点、批量 upsert 脏节点并同步 `board_text_fts`。
@@ -78,6 +78,7 @@ pub fn commit_patch(conn: &mut Connection, board_id: &str, patch: &BoardPatch) -
 }
 
 type ExistingNodeRow = (
+    i64,
     Option<String>,
     String,
     Option<String>,
@@ -105,7 +106,7 @@ fn apply_upsert(
 
     let existing: Option<ExistingNodeRow> = tx
         .query_row(
-            "SELECT parent_id, type, asset_id, x, y, width, height, rotation, z_index, props_json
+            "SELECT rowid, parent_id, type, asset_id, x, y, width, height, rotation, z_index, props_json
              FROM board_nodes WHERE board_id = ?1 AND id = ?2",
             params![board_id, up.id],
             |r| {
@@ -120,29 +121,35 @@ fn apply_upsert(
                     r.get(7)?,
                     r.get(8)?,
                     r.get(9)?,
+                    r.get(10)?,
                 ))
             },
         )
         .optional()
         .map_err(db_err)?;
 
-    let (final_type, final_props) = if let Some(ex) = existing {
+    if let Some(ex) = existing {
+        let ex_rowid = ex.0;
+        let old_type = BoardNodeType::parse(&ex.2)?;
         let parent_id = match &up.parent_id {
             Some(v) => v.clone(),
-            None => ex.0,
+            None => ex.1,
         };
-        let node_type = up.node_type.unwrap_or(BoardNodeType::parse(&ex.1)?);
+        let node_type = up.node_type.unwrap_or(old_type);
         let asset_id = match &up.asset_id {
             Some(v) => v.clone(),
-            None => ex.2,
+            None => ex.3,
         };
-        let x = up.x.unwrap_or(ex.3);
-        let y = up.y.unwrap_or(ex.4);
-        let width = up.width.unwrap_or(ex.5);
-        let height = up.height.unwrap_or(ex.6);
-        let rotation = up.rotation.unwrap_or(ex.7);
-        let z_index = up.z_index.clone().unwrap_or(ex.8);
-        let props_json = up.props_json.clone().unwrap_or(ex.9);
+        let x = up.x.unwrap_or(ex.4);
+        let y = up.y.unwrap_or(ex.5);
+        let width = up.width.unwrap_or(ex.6);
+        let height = up.height.unwrap_or(ex.7);
+        let rotation = up.rotation.unwrap_or(ex.8);
+        let z_index = up.z_index.clone().unwrap_or(ex.9);
+        let props_changed = up.props_json.is_some();
+        let type_changed = node_type != old_type;
+        let old_props = ex.10;
+        let props_json = up.props_json.clone().unwrap_or_else(|| old_props.clone());
 
         validate_dims(x, y, width, height, rotation)?;
 
@@ -169,7 +176,16 @@ fn apply_upsert(
             ],
         )
         .map_err(db_err)?;
-        (node_type, props_json)
+
+        // 仅当 props_json 或节点类型可能改变可检索文本内容时才解析并更新 FTS；
+        // 纯拖拽/缩放/旋转/调层级等高频几何更新完全跳过 JSON 解析与 FTS 写入。
+        if props_changed || type_changed {
+            let old_text = extract_node_text(old_type, &old_props);
+            let new_text = extract_node_text(node_type, &props_json);
+            if old_text != new_text {
+                sync_node_fts_with_rowid(tx, ex_rowid, board_id, &up.id, node_type, &props_json)?;
+            }
+        }
     } else {
         let node_type = up.node_type.ok_or_else(|| {
             MiaoError::InvalidArgs(format!("新建白板节点 {} 必须指定 type", up.id))
@@ -210,10 +226,11 @@ fn apply_upsert(
             ],
         )
         .map_err(db_err)?;
-        (node_type, props_json)
-    };
 
-    sync_node_fts(tx, board_id, &up.id, final_type, &final_props)?;
+        let node_rowid = tx.last_insert_rowid();
+        insert_new_node_fts(tx, node_rowid, board_id, &up.id, node_type, &props_json)?;
+    }
+
     Ok(())
 }
 

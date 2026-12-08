@@ -258,7 +258,7 @@ fn stored_palette_is_searchable_by_color() {
             .unwrap();
     crate::search::sql::apply(&mut spec, db.conn(), &ast).unwrap();
     let cards =
-        crate::db::query_spec::run_query(db.conn(), spec, &crate::db::AssetQuery::default())
+        crate::db::query_spec::run_query(db.conn(), &spec, &crate::db::AssetQuery::default())
             .unwrap();
 
     assert_eq!(cards.len(), 1, "只有红色素材应命中");

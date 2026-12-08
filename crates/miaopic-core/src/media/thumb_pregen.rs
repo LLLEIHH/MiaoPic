@@ -404,6 +404,44 @@ fn generate_one_to_disk(
     if cancel.load(Ordering::Relaxed) {
         return false;
     }
+
+    // PSD 真流式解码：直接传 BufReader<File> 给 psd::decode_reader，seek 跳过图层区，零整文件读入
+    if fmt == ImageFormat::PsdRgb8 {
+        match super::psd::decode_file(source_path) {
+            Ok(psd_out) => {
+                return encode_and_persist_disk(
+                    engine,
+                    asset_key,
+                    psd_out.image,
+                    None,
+                    source_hash,
+                    bucket,
+                    tier,
+                    file_mtime_ns,
+                    sync_dir,
+                    cancel,
+                );
+            }
+            Err(_) => {
+                if magick::current_sidecar().is_some() {
+                    return persist_tier2_to_disk(
+                        engine,
+                        asset_key,
+                        source_path,
+                        &ext,
+                        &source_hash,
+                        bucket,
+                        tier,
+                        file_mtime_ns,
+                        sync_dir,
+                        cancel,
+                    );
+                }
+                return false;
+            }
+        }
+    }
+
     let Ok(bytes) = std::fs::read(source_path) else {
         return false;
     };
@@ -430,7 +468,7 @@ fn generate_one_to_disk(
         Err(_) => {
             if let Some(sidecar) = magick::current_sidecar() {
                 if is_hdr {
-                    if let Ok(hdr_img) = super::router_hdr::decode_tier2_pfm_image(
+                    if let Ok(hdr_img) = super::router_hdr::decode_tier2_pfm_image_cancellable(
                         &sidecar,
                         source_path,
                         fmt,
@@ -438,6 +476,7 @@ fn generate_one_to_disk(
                         &bytes,
                         bucket,
                         fmt == ImageFormat::CameraRaw,
+                        Some(cancel),
                     ) {
                         let op = if tier.is_quality() {
                             ToneMapOperator::Auto
@@ -585,7 +624,14 @@ fn persist_tier2_to_disk(
         return false;
     };
     if sidecar
-        .generate_webp_blocking(source_path, ext, &target_path, bucket, DEFAULT_TIMEOUT_SECS)
+        .generate_webp_blocking_cancellable(
+            source_path,
+            ext,
+            &target_path,
+            bucket,
+            DEFAULT_TIMEOUT_SECS,
+            Some(cancel),
+        )
         .is_err()
     {
         return false;

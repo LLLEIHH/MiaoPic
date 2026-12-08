@@ -30,8 +30,8 @@ use super::format::ImageFormat;
 use super::resize::fit_dimensions;
 
 use self::math::{
-    linear_to_srgb, sanitize_f32_for_f16, tone_map_aces, tone_map_agx, tone_map_bt2390,
-    tone_map_reinhard_fast,
+    linear_to_srgb, sanitize_f32_for_f16, soft_gamut_compress, tone_map_aces, tone_map_agx,
+    tone_map_bt2390_with_params, tone_map_reinhard_fast, Bt2390Params,
 };
 
 /// HDR 编码范式枚举（与 `assets.hdr_type` 数据库列严格对齐）。
@@ -148,7 +148,7 @@ impl HdrLinearImage {
         let gain = 2.0_f32.powf(exposure_ev);
         let mut rgba = vec![0u8; pixel_count * 4];
         let src = &self.rgba16f;
-        let max_nits = self.max_nits;
+        let bt2390_params = Bt2390Params::new(self.max_nits, 1.0);
 
         rgba.par_chunks_mut(4)
             .enumerate()
@@ -161,11 +161,14 @@ impl HdrLinearImage {
 
                 let mapped = match effective_op {
                     ToneMapOperator::AgX => tone_map_agx([r, g, b]),
-                    ToneMapOperator::Bt2390 => tone_map_bt2390([r, g, b], max_nits),
+                    ToneMapOperator::Bt2390 => {
+                        tone_map_bt2390_with_params([r, g, b], &bt2390_params)
+                    }
                     ToneMapOperator::Aces => tone_map_aces([r, g, b]),
                     ToneMapOperator::FastReinhard => tone_map_reinhard_fast([r, g, b]),
                     ToneMapOperator::LinearClamp | ToneMapOperator::Auto => {
-                        [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)]
+                        let c = soft_gamut_compress([r, g, b]);
+                        [c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0)]
                     }
                 };
 

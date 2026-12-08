@@ -1,4 +1,4 @@
-//! 64-bit 感知哈希（dHash/pHash）计算与相似图片反查。
+//! 64-bit 感知哈希（面积平均降采样 dHash）计算与相似图片反查（Phase 5 升级）。
 
 use std::path::Path;
 
@@ -17,34 +17,125 @@ pub struct SimilarAssetsReport {
     pub asset_ids: Vec<String>,
 }
 
-/// 64-bit 水平梯度感知哈希（9×8 灰度采样 → 64 位汉明空间）。
+#[inline]
+fn pixel_luma_x1000(rgba: &[u8], idx: usize, has_alpha: bool) -> u32 {
+    let mut r = u32::from(rgba[idx]);
+    let mut g = u32::from(rgba[idx + 1]);
+    let mut b = u32::from(rgba[idx + 2]);
+    if has_alpha {
+        let a = u32::from(rgba[idx + 3]);
+        if a < 255 {
+            // 半透明/全透明像素统一在白底上预混合，避免透明通道脏 RGB 扰动感知哈希
+            let inv = 255 - a;
+            r = (r * a + 255 * inv) / 255;
+            g = (g * a + 255 * inv) / 255;
+            b = (b * a + 255 * inv) / 255;
+        }
+    }
+    r * 299 + g * 587 + b * 114
+}
+
+/// 64-bit 水平梯度感知哈希（9×8 面积平均降采样 → 64 位汉明空间）。
+///
+/// 相比单点最近邻采样，面积平均（Box Filter）天然具备抗锯齿与抗高频噪声能力：
+/// 同图不同分辨率缩放、轻微 JPEG 重压缩或 1–2px 裁剪偏移下汉明距离保持极低。
 pub(crate) fn compute_dhash64(img: &DecodedImage) -> i64 {
-    if img.width == 0 || img.height == 0 || img.rgba.len() < 4 {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    if w == 0 || h == 0 || img.rgba.len() < w.saturating_mul(h).saturating_mul(4) {
         return 0;
     }
-    const W: usize = 9;
-    const H: usize = 8;
-    let mut luma = [0u32; W * H];
-    for gy in 0..H {
-        let sy = ((gy as f64 + 0.5) * img.height as f64 / H as f64)
-            .clamp(0.0, (img.height - 1) as f64) as usize;
-        for gx in 0..W {
-            let sx = ((gx as f64 + 0.5) * img.width as f64 / W as f64)
-                .clamp(0.0, (img.width - 1) as f64) as usize;
-            let idx = (sy * img.width as usize + sx) * 4;
-            if idx + 2 < img.rgba.len() {
-                let r = u32::from(img.rgba[idx]);
-                let g = u32::from(img.rgba[idx + 1]);
-                let b = u32::from(img.rgba[idx + 2]);
-                luma[gy * W + gx] = (r * 299 + g * 587 + b * 114) / 1000;
+
+    const GW: usize = 9;
+    const GH: usize = 8;
+
+    let mut cell_sum = [0u64; GW * GH];
+    let mut cell_cnt = [0u64; GW * GH];
+
+    if w >= GW && h >= GH {
+        // 标准尺寸图像：对每个 9×8 单元格覆盖的精确矩形区域执行盒式面积平均；
+        // 单格跨度 > 64px 时按等距步长采样（每格至多 64×64 = 4096 样本），兼顾 8K 原图亚毫秒速度与抗锯齿精度。
+        for gy in 0..GH {
+            let y0 = gy * h / GH;
+            let y1 = ((gy + 1) * h / GH).max(y0 + 1).min(h);
+            let step_y = ((y1 - y0) / 64).max(1);
+            for gx in 0..GW {
+                let x0 = gx * w / GW;
+                let x1 = ((gx + 1) * w / GW).max(x0 + 1).min(w);
+                let step_x = ((x1 - x0) / 64).max(1);
+
+                let mut sum = 0u64;
+                let mut cnt = 0u64;
+                let mut y = y0;
+                while y < y1 {
+                    let row_off = y * w;
+                    let mut x = x0;
+                    while x < x1 {
+                        let idx = (row_off + x) * 4;
+                        sum += u64::from(pixel_luma_x1000(&img.rgba, idx, img.has_alpha));
+                        cnt += 1;
+                        x += step_x;
+                    }
+                    y += step_y;
+                }
+                cell_sum[gy * GW + gx] = sum;
+                cell_cnt[gy * GW + gx] = cnt.max(1);
+            }
+        }
+    } else {
+        // 极小图像（宽 < 9 或高 < 8）：按子像素面积重叠权重精确积分
+        let scale_x = w as f64 / GW as f64;
+        let scale_y = h as f64 / GH as f64;
+        for gy in 0..GH {
+            let fy0 = gy as f64 * scale_y;
+            let fy1 = (gy + 1) as f64 * scale_y;
+            let iy0 = (fy0.floor() as usize).min(h - 1);
+            let iy1 = (fy1.ceil() as usize).clamp(iy0 + 1, h);
+            for gx in 0..GW {
+                let fx0 = gx as f64 * scale_x;
+                let fx1 = (gx + 1) as f64 * scale_x;
+                let ix0 = (fx0.floor() as usize).min(w - 1);
+                let ix1 = (fx1.ceil() as usize).clamp(ix0 + 1, w);
+
+                let mut w_sum = 0.0f64;
+                let mut weight_total = 0.0f64;
+                for y in iy0..iy1 {
+                    let wy = ((y + 1) as f64).min(fy1) - (y as f64).max(fy0);
+                    if wy <= 0.0 {
+                        continue;
+                    }
+                    for x in ix0..ix1 {
+                        let wx = ((x + 1) as f64).min(fx1) - (x as f64).max(fx0);
+                        if wx <= 0.0 {
+                            continue;
+                        }
+                        let weight = wx * wy;
+                        let idx = (y * w + x) * 4;
+                        w_sum += f64::from(pixel_luma_x1000(&img.rgba, idx, img.has_alpha)) * weight;
+                        weight_total += weight;
+                    }
+                }
+                let avg = if weight_total > 0.0 {
+                    (w_sum / weight_total).round() as u64
+                } else {
+                    0
+                };
+                cell_sum[gy * GW + gx] = avg;
+                cell_cnt[gy * GW + gx] = 1;
             }
         }
     }
+
+    // 用 u128 交叉相乘替代整数除法比较均值，彻底避免量化取整误差
     let mut bits = 0u64;
     let mut bit_idx = 0u32;
-    for gy in 0..H {
-        for gx in 0..(W - 1) {
-            if luma[gy * W + gx] > luma[gy * W + gx + 1] {
+    for gy in 0..GH {
+        for gx in 0..(GW - 1) {
+            let l_idx = gy * GW + gx;
+            let r_idx = l_idx + 1;
+            let lhs = u128::from(cell_sum[l_idx]) * u128::from(cell_cnt[r_idx]);
+            let rhs = u128::from(cell_sum[r_idx]) * u128::from(cell_cnt[l_idx]);
+            if lhs > rhs {
                 bits |= 1u64 << bit_idx;
             }
             bit_idx += 1;
@@ -106,7 +197,7 @@ pub fn find_similar_assets(
     let cap = if limit == 0 { 60 } else { limit.min(300) };
     let cache = CacheStore::new(cache_root);
 
-    // 先精确查目标素材本身，避免 >2000 张库中较早导入的目标素材被 LIMIT 2000 误报不存在
+    // 先精确查目标素材本身，避免大库中较早导入的目标素材被截断
     let target_row: Option<(String, String, Option<i64>, String, String)> = conn
         .query_row(
             "SELECT a.file_name, a.file_hash, a.phash, r.root_path, a.rel_path

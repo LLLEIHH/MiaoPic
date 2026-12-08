@@ -98,14 +98,16 @@ pub fn apply_changes(
                     }
                 }
                 ChangeKind::Removed => {
-                    // 目录已经不存在了，只能按路径反查（rel_path 是唯一线索）
+                    // 目录已经不存在了，只能按路径反查（rel_path 是唯一线索）；
+                    // 对 LIKE 通配符（_ / % / \）进行转义，防止下划线目录名误伤其他素材。
                     let rel = crate::import::rel_path_of(root_path, &ch.path);
+                    let prefix_pat = format!("{}/%", escape_like(&rel));
                     let n = conn
                         .execute(
-                            "UPDATE assets SET is_offline = 1, updated_at = ?3
-                             WHERE root_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?2 || '/%')
+                            "UPDATE assets SET is_offline = 1, updated_at = ?4
+                             WHERE root_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3 ESCAPE '\\')
                                AND is_offline = 0",
-                            params![root_id, rel, crate::db::migrate::now_ms()],
+                            params![root_id, rel, prefix_pat, crate::db::migrate::now_ms()],
                         )
                         .map_err(db_err)?;
                     out.marked_offline += n;
@@ -136,12 +138,13 @@ pub fn apply_changes(
                     if rel.is_empty() {
                         continue;
                     }
+                    let prefix_pat = format!("{}/%", escape_like(&rel));
                     let n = conn
                         .execute(
-                            "UPDATE assets SET is_offline = 1, updated_at = ?3
-                             WHERE root_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?2 || '/%')
+                            "UPDATE assets SET is_offline = 1, updated_at = ?4
+                             WHERE root_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3 ESCAPE '\\')
                                AND is_offline = 0",
-                            params![root_id, rel, crate::db::migrate::now_ms()],
+                            params![root_id, rel, prefix_pat, crate::db::migrate::now_ms()],
                         )
                         .map_err(db_err)?;
                     out.marked_offline += n;
@@ -304,6 +307,21 @@ fn ingest_info_dir(
     )
     .map_err(db_err)?;
 
+    // 同步写入标签关联（与 eagle::import 保持一致，避免仅进 FTS 而漏掉标签筛选）
+    for raw_tag in &item.tags {
+        let tag_name = raw_tag.trim();
+        if tag_name.is_empty() {
+            continue;
+        }
+        let tag_id = crate::db::tags::find_or_create(conn, tag_name)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id, added_at)
+             VALUES (?1, ?2, ?3)",
+            params![asset_id, tag_id, now],
+        )
+        .map_err(db_err)?;
+    }
+
     // Step 1.4：FTS 统一走分词入口
     crate::db::fts::insert_row(
         conn,
@@ -380,7 +398,7 @@ fn ingest_plain_file(
         .map(|d| d.as_millis() as i64)
         .unwrap_or_else(crate::db::migrate::now_ms);
 
-    let (hash, _, _) = crate::media::cache::content_hash_file(file_path, 0)?;
+    // 单遍读取：小文件直接一次读入并产出 hash / 元数据 / HDR 类型 / 主色调，消除双遍整文件读盘
     let (meta, palette) = if file_size <= MAX_PALETTE_READ_BYTES {
         let bytes = std::fs::read(file_path)
             .map_err(|_| MiaoError::AssetNotFound(format!("读不到源文件: {}", file_path.display())))?;
@@ -388,6 +406,7 @@ fn ingest_plain_file(
     } else {
         (crate::media::Router::probe_metadata(file_path)?, Vec::new())
     };
+    let hash = meta.hash;
 
     let now = crate::db::migrate::now_ms();
     let asset_id = crate::db::ids::new_id();
@@ -409,9 +428,9 @@ fn ingest_plain_file(
         "INSERT INTO assets
          (id, root_id, rel_path, file_name, ext, file_size, file_hash,
           natural_width, natural_height, aspect_ratio,
-          color_mode, bit_depth, rating, note, source_url,
+          color_mode, bit_depth, icc_profile, hdr_type, rating, note, source_url,
           is_offline, is_trashed, mtime_ms, imported_at, updated_at, hlc_ts)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,0,'','',0,0,?13,?14,?14,'')",
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,0,'','',0,0,?15,?16,?16,'')",
         params![
             asset_id,
             root_id,
@@ -425,6 +444,8 @@ fn ingest_plain_file(
             aspect,
             meta.color_mode,
             meta.bit_depth as i64,
+            meta.icc_profile,
+            meta.hdr_type,
             mtime,
             now,
         ],
@@ -484,6 +505,20 @@ pub fn count_assets_of_root(conn: &Connection, root_id: &str) -> MiaoResult<i64>
         |r| r.get(0),
     )
     .map_err(db_err)
+}
+
+fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn db_err(e: rusqlite::Error) -> MiaoError {

@@ -15,8 +15,11 @@ use serde::Serialize;
 use crate::error::{MiaoError, MiaoResult};
 
 use super::manifest::{is_valid_plugin_id, load_plugin_dir, PluginManifest};
-use super::runtime::{is_runtime_available, resolve_plugin_entry, PluginRuntime};
-use super::zip_reader::{SafeZipArchive, MAX_ZIP_ENTRIES, MAX_ZIP_UNCOMPRESSED_BYTES};
+use super::runtime::{is_runtime_available, PluginRuntime};
+use super::zip_reader::{
+    is_windows_reserved_name, SafeZipArchive, MAX_ZIP_ENTRIES, MAX_ZIP_PATH_DEPTH,
+    MAX_ZIP_UNCOMPRESSED_BYTES,
+};
 
 /// 导入前对插件源（压缩包或文件夹）的预检预览信息。
 #[derive(Debug, Clone, Serialize)]
@@ -190,7 +193,7 @@ pub fn install_plugin(
                 let (count, _) = archive.extract_to(&staging_dir, strip_prefix)?;
                 Ok(count)
             }
-            ResolvedSource::Directory { dir, .. } => copy_plugin_dir(dir, &staging_dir),
+            ResolvedSource::Directory { dir, .. } => copy_plugin_dir(dir, &staging_dir, 0),
         }
     })();
 
@@ -401,7 +404,7 @@ fn inspect_directory_source(dir: &Path) -> MiaoResult<ResolvedSource> {
 
     let mut file_count = 0usize;
     let mut total_bytes = 0u64;
-    count_dir_stats(dir, &mut file_count, &mut total_bytes)?;
+    count_dir_stats(dir, 0, &mut file_count, &mut total_bytes)?;
 
     let main_direct = dir.join(&manifest.main);
     let main_exe = dir.join(format!("{}.exe", manifest.main));
@@ -420,21 +423,32 @@ fn should_skip_copy_entry(name: &str) -> bool {
     matches!(name, ".git" | "__pycache__" | ".DS_Store" | "Thumbs.db")
 }
 
-fn count_dir_stats(dir: &Path, files: &mut usize, bytes: &mut u64) -> MiaoResult<()> {
+fn count_dir_stats(dir: &Path, depth: usize, files: &mut usize, bytes: &mut u64) -> MiaoResult<()> {
+    if depth > MAX_ZIP_PATH_DEPTH {
+        return Err(MiaoError::InvalidArgs(format!(
+            "插件目录嵌套深度超过上限（{MAX_ZIP_PATH_DEPTH}）"
+        )));
+    }
     for entry in fs::read_dir(dir)
         .map_err(|e| MiaoError::InvalidArgs(format!("扫描插件目录失败: {e}")))?
     {
         let entry = entry.map_err(|e| MiaoError::InvalidArgs(e.to_string()))?;
         let name = entry.file_name();
-        if should_skip_copy_entry(&name.to_string_lossy()) {
+        let name_str = name.to_string_lossy();
+        if should_skip_copy_entry(&name_str) {
             continue;
+        }
+        if name_str.ends_with('.') || name_str.ends_with(' ') || is_windows_reserved_name(&name_str) {
+            return Err(MiaoError::InvalidArgs(format!(
+                "插件目录包含 Windows 保留名或非法文件名: {name_str}"
+            )));
         }
         let ft = entry.file_type().map_err(|e| MiaoError::InvalidArgs(e.to_string()))?;
         if ft.is_symlink() {
             return Err(MiaoError::InvalidArgs("插件目录内禁止包含符号链接".into()));
         }
         if ft.is_dir() {
-            count_dir_stats(&entry.path(), files, bytes)?;
+            count_dir_stats(&entry.path(), depth + 1, files, bytes)?;
         } else if ft.is_file() {
             *files += 1;
             if *files > MAX_ZIP_ENTRIES {
@@ -452,14 +466,25 @@ fn count_dir_stats(dir: &Path, files: &mut usize, bytes: &mut u64) -> MiaoResult
     Ok(())
 }
 
-fn copy_plugin_dir(src: &Path, dst: &Path) -> MiaoResult<usize> {
+fn copy_plugin_dir(src: &Path, dst: &Path, depth: usize) -> MiaoResult<usize> {
+    if depth > MAX_ZIP_PATH_DEPTH {
+        return Err(MiaoError::InvalidArgs(format!(
+            "插件目录嵌套深度超过上限（{MAX_ZIP_PATH_DEPTH}）"
+        )));
+    }
     fs::create_dir_all(dst).map_err(|e| MiaoError::Unknown(format!("创建目标目录失败: {e}")))?;
     let mut copied = 0usize;
     for entry in fs::read_dir(src).map_err(|e| MiaoError::Unknown(e.to_string()))? {
         let entry = entry.map_err(|e| MiaoError::Unknown(e.to_string()))?;
         let name = entry.file_name();
-        if should_skip_copy_entry(&name.to_string_lossy()) {
+        let name_str = name.to_string_lossy();
+        if should_skip_copy_entry(&name_str) {
             continue;
+        }
+        if name_str.ends_with('.') || name_str.ends_with(' ') || is_windows_reserved_name(&name_str) {
+            return Err(MiaoError::InvalidArgs(format!(
+                "插件目录包含 Windows 保留名或非法文件名: {name_str}"
+            )));
         }
         let ft = entry.file_type().map_err(|e| MiaoError::Unknown(e.to_string()))?;
         if ft.is_symlink() {
@@ -467,7 +492,7 @@ fn copy_plugin_dir(src: &Path, dst: &Path) -> MiaoResult<usize> {
         }
         let target = dst.join(&name);
         if ft.is_dir() {
-            copied += copy_plugin_dir(&entry.path(), &target)?;
+            copied += copy_plugin_dir(&entry.path(), &target, depth + 1)?;
         } else if ft.is_file() {
             fs::copy(entry.path(), &target)
                 .map_err(|e| MiaoError::Unknown(format!("复制插件文件失败: {e}")))?;
@@ -503,21 +528,11 @@ fn evaluate_source_readiness(
     manifest: &PluginManifest,
     rt: PluginRuntime,
     entry_exists_in_source: bool,
-    sample_dir: Option<&Path>,
-    extra_bin_dirs: &[PathBuf],
+    _sample_dir: Option<&Path>,
+    _extra_bin_dirs: &[PathBuf],
 ) -> (bool, Option<String>) {
+    // 第三方导入插件严禁借助 extra_bin_dirs 回退到宿主可执行目录
     if !entry_exists_in_source {
-        if rt == PluginRuntime::Native {
-            let probe = resolve_plugin_entry(
-                sample_dir.unwrap_or_else(|| Path::new(".")),
-                &manifest.main,
-                Some(rt),
-                extra_bin_dirs,
-            );
-            if probe.launch_exe.is_some() {
-                return (true, None);
-            }
-        }
         return (
             false,
             Some(format!("插件源内未找到 manifest.main 指定的入口文件：{}", manifest.main)),

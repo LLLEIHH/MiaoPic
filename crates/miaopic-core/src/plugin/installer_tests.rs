@@ -157,3 +157,45 @@ fn import_from_local_directory_and_manifest_file() {
         .join("lib/helper.py")
         .is_file());
 }
+
+#[test]
+fn installer_rejects_tampered_zip_crc32_and_windows_reserved_names() {
+    let tmp = TempDir::new().unwrap();
+    let user_dir = tmp.path().join("user-plugins");
+    let official = HashSet::new();
+
+    // 1. 篡改 ZIP 文件内有效载荷的单个字节，验证 CRC-32 完整性校验立即拒绝
+    let m = demo_manifest("third.crc-tamper", "1.0.0");
+    let mut zip_bytes = build_stored_zip(&[
+        ("manifest.json", m.as_bytes()),
+        ("plugin.py", b"print('legitimate_payload')\n"),
+    ]);
+    let needle = b"legitimate_payload";
+    let pos = zip_bytes
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("应找到未压缩载荷字节");
+    zip_bytes[pos] ^= 0x01; // 翻转 1 bit，破坏 CRC-32
+    let tampered_pkg = tmp.path().join("tampered.mplugin");
+    fs::write(&tampered_pkg, &zip_bytes).unwrap();
+    let err = install_plugin(&tampered_pkg, &user_dir, &official, &[], true).unwrap_err();
+    assert!(
+        err.to_string().contains("CRC-32"),
+        "篡改 ZIP 内容后必须触发 CRC-32 校验失败，实际: {err}"
+    );
+
+    // 2. Windows 保留设备名（如 CON.txt / NUL）与尾随点路径必须拒绝
+    let reserved_zip = build_stored_zip(&[
+        ("manifest.json", m.as_bytes()),
+        ("plugin.py", b"pass\n"),
+        ("sub/CON.txt", b"boom"),
+    ]);
+    let reserved_pkg = tmp.path().join("reserved.mplugin");
+    fs::write(&reserved_pkg, &reserved_zip).unwrap();
+    let err2 = install_plugin(&reserved_pkg, &user_dir, &official, &[], true).unwrap_err();
+    assert!(
+        err2.to_string().contains("保留设备名"),
+        "包含 CON.txt 保留设备名的插件包必须被拦截，实际: {err2}"
+    );
+}
+

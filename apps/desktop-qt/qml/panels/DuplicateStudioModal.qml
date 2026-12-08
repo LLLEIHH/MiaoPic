@@ -252,13 +252,12 @@ MModal {
                                 RowLayout {
                                     Layout.fillWidth: true
                                     spacing: 4
-                                    Text {
+                                    MText {
                                         Layout.fillWidth: true
                                         text: String(itemTile.modelData.dimensions || "—") + " · " + String(itemTile.modelData.fileSizeText || "")
                                         color: Theme.textMuted
-                                        font.family: Theme.fontMono
-                                        font.pixelSize: Theme.fontSizeXs
-                                        elide: Text.ElideRight
+                                        fontSize: Theme.fontSizeXs
+                                        elideRight: true
                                     }
                                     MButton {
                                         visible: !itemTile.keep && !LibraryController.readOnly

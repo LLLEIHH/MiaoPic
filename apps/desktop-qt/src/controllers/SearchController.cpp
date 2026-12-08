@@ -191,7 +191,7 @@ void SearchController::createSmartFolder(const QString& name, const QString& que
     const QByteArray qUtf8 = q.toUtf8();
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this, n](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this, n](const FfiCallResult& res) {
         if (!res.isOk()) {
             emit smartFolderFailed(QStringLiteral("createSmartFolder"), res.codeStr, res.message);
             showToast(QStringLiteral("保存智能文件夹失败：") + res.message, QStringLiteral("error"));
@@ -227,7 +227,7 @@ void SearchController::renameSmartFolder(const QString& id, const QString& newNa
     const QByteArray nnUtf8 = nn.toUtf8();
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this, nn](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this, nn](const FfiCallResult& res) {
         if (!res.isOk()) {
             emit smartFolderFailed(QStringLiteral("renameSmartFolder"), res.codeStr, res.message);
             showToast(QStringLiteral("重命名智能文件夹失败：") + res.message, QStringLiteral("error"));
@@ -258,7 +258,7 @@ void SearchController::updateSmartFolderQuery(const QString& id, const QString& 
     const QByteArray qUtf8 = q.toUtf8();
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this](const FfiCallResult& res) {
         if (!res.isOk()) {
             emit smartFolderFailed(QStringLiteral("updateSmartFolderQuery"), res.codeStr, res.message);
             showToast(QStringLiteral("更新规则失败：") + res.message, QStringLiteral("error"));
@@ -287,7 +287,7 @@ void SearchController::deleteSmartFolder(const QString& id) {
     const QByteArray idUtf8 = id.toUtf8();
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this, id](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this, id](const FfiCallResult& res) {
         if (!res.isOk()) {
             emit smartFolderFailed(QStringLiteral("deleteSmartFolder"), res.codeStr, res.message);
             showToast(QStringLiteral("删除智能文件夹失败：") + res.message, QStringLiteral("error"));

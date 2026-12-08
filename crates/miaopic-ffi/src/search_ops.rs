@@ -71,30 +71,8 @@ struct SearchResultDto {
     issues: Vec<String>,
 }
 
-/// 预设色名对应的预览色值（与 `miaopic-core::color` 保持同步，仅用于 Omni-Bar 胶囊色点预览）。
-const PRESET_PREVIEW_HEX: &[(&str, &str)] = &[
-    ("红", "#DC2626"), ("大红", "#DC2626"), ("橙", "#F97316"), ("橘", "#F97316"),
-    ("琥珀", "#F59E0B"), ("金", "#D4AF37"), ("黄", "#FACC15"), ("暖黄", "#F8D25A"),
-    ("柠檬黄", "#FDE047"), ("米黄", "#F5EBCD"), ("米色", "#F5EBCD"), ("卡其", "#C4B28F"),
-    ("棕", "#78482A"), ("咖啡", "#5C4033"), ("绿", "#22A048"), ("草绿", "#7CB342"),
-    ("墨绿", "#164E3E"), ("青", "#14B8A6"), ("蓝", "#2350D2"), ("天蓝", "#38BDF8"),
-    ("藏蓝", "#1E3A6E"), ("紫", "#8B5CF6"), ("粉", "#F472B6"), ("玫红", "#E11D48"),
-    ("酒红", "#801830"), ("白", "#F6F6F6"), ("灰", "#808080"), ("浅灰", "#C8C8C8"),
-    ("深灰", "#404040"), ("黑", "#121212"),
-];
-
 fn preview_color_hex(val: &str) -> Option<String> {
-    let trimmed = val.trim();
-    if let Some((r, g, b)) = color::parse_hex(trimmed) {
-        return Some(format!("#{r:02X}{g:02X}{b:02X}"));
-    }
-    let lower = trimmed.to_lowercase();
-    for (name, hex) in PRESET_PREVIEW_HEX {
-        if *name == trimmed || name.to_lowercase() == lower {
-            return Some((*hex).to_string());
-        }
-    }
-    None
+    color::parse_color_rgb(val).map(|(r, g, b)| format!("#{r:02X}{g:02X}{b:02X}"))
 }
 
 fn scope_prefix_str(scope: Scope) -> &'static str {
@@ -167,13 +145,21 @@ pub(crate) fn parse_query_sync(query_text: &str) -> MiaoFfiResult {
                 }
             }
             Term::ExtDirective { raw, directive, label } => {
+                let issue = search::ext_meta::validate_ext_directive_op(
+                    &directive.field_key,
+                    directive.plugin_id.as_deref(),
+                    &directive.value_type,
+                    directive.op,
+                )
+                .err()
+                .map(|e| e.to_string());
                 let compact_label = if directive.op == Op::Range {
                     directive.value.replace('~', " ~ ")
                 } else {
                     format!("{} {}", op_symbol(directive.op), directive.value)
                 };
                 ParsedTermDto {
-                    kind: "directive".to_string(),
+                    kind: if issue.is_some() { "issue" } else { "directive" }.to_string(),
                     raw: raw.clone(),
                     prefix: directive.label.clone(),
                     label: if compact_label.trim().is_empty() {
@@ -182,7 +168,7 @@ pub(crate) fn parse_query_sync(query_text: &str) -> MiaoFfiResult {
                         compact_label
                     },
                     quoted: false,
-                    issue: None,
+                    issue,
                     color_hex: None,
                 }
             }

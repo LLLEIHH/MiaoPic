@@ -9,6 +9,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMetaObject>
+#include <QSaveFile>
 #include <QStandardPaths>
 
 #include <algorithm>
@@ -108,8 +109,8 @@ void LibraryController::refreshOffline(bool notifyUser) {
     const uint64_t expectedOpenSeq = m_openSeq;
     const QByteArray dbUtf8 = m_currentDbPath.toUtf8();
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId =
-        dispatcher.registerRequest([this, expectedOpenSeq, notifyUser](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(
+        this, [this, expectedOpenSeq, notifyUser](const FfiCallResult& res) {
             if (expectedOpenSeq != m_openSeq || !m_libraryOpen) return;
             if (!res.isOk()) {
                 if (notifyUser && m_shellCtrl != nullptr) {
@@ -188,26 +189,31 @@ void LibraryController::relocateRoot(const QString& rootId, const QString& newPa
     const QByteArray pathUtf8 = local.toUtf8();
     auto& dispatcher = m_engineCtrl->dispatcher();
 
-    const uint64_t reqId = dispatcher.registerRequest([this](const FfiCallResult& res) {
-        if (!res.isOk()) {
-            if (m_shellCtrl != nullptr) {
-                m_shellCtrl->showToast(QStringLiteral("重定位失败：") + res.message,
-                                       QStringLiteral("error"));
+    const uint64_t expectedOpenSeq = m_openSeq;
+    const uint64_t reqId =
+        dispatcher.registerRequest(this, [this, expectedOpenSeq](const FfiCallResult& res) {
+            if (expectedOpenSeq != m_openSeq || !m_libraryOpen) {
+                return;
             }
-            return;
-        }
-        const QJsonObject obj = QJsonDocument::fromJson(res.payloadJsonUtf8).object();
-        const bool reachable = obj.value(QStringLiteral("reachable")).toBool();
-        const int affected = obj.value(QStringLiteral("affectedAssets")).toInt();
-        if (m_shellCtrl != nullptr) {
-            m_shellCtrl->showToast(
-                reachable ? QStringLiteral("已重新定位根目录并恢复 %1 个素材").arg(affected)
-                          : QStringLiteral("新路径当前仍不可达，请确认磁盘已连接"),
-                reachable ? QStringLiteral("ok") : QStringLiteral("error"));
-        }
-        notifyDataMutated();
-        refreshOffline();
-    });
+            if (!res.isOk()) {
+                if (m_shellCtrl != nullptr) {
+                    m_shellCtrl->showToast(QStringLiteral("重定位失败：") + res.message,
+                                           QStringLiteral("error"));
+                }
+                return;
+            }
+            const QJsonObject obj = QJsonDocument::fromJson(res.payloadJsonUtf8).object();
+            const bool reachable = obj.value(QStringLiteral("reachable")).toBool();
+            const int affected = obj.value(QStringLiteral("affectedAssets")).toInt();
+            if (m_shellCtrl != nullptr) {
+                m_shellCtrl->showToast(
+                    reachable ? QStringLiteral("已重新定位根目录并恢复 %1 个素材").arg(affected)
+                              : QStringLiteral("新路径当前仍不可达，请确认磁盘已连接"),
+                    reachable ? QStringLiteral("ok") : QStringLiteral("error"));
+            }
+            notifyDataMutated();
+            refreshOffline();
+        });
 
     const FfiCallResult submit = FfiCallResult::takeRaw(miaopic_roots_relocate_async(
         m_engineCtrl->engineHandle().raw(), reqId, dbUtf8.constData(), ridUtf8.constData(),
@@ -224,16 +230,21 @@ void LibraryController::checkpointNow() {
     }
     const QByteArray dbUtf8 = m_currentDbPath.toUtf8();
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this](const FfiCallResult& res) {
-        if (!res.isOk()) {
-            return;
-        }
-        const QJsonObject obj = QJsonDocument::fromJson(res.payloadJsonUtf8).object();
-        const qint64 walBytes = obj.value(QStringLiteral("walSizeBytes")).toInteger();
-        m_lastCheckpointSummary =
-            QStringLiteral("WAL 已刷盘（剩余 %1 B）").arg(walBytes);
-        emit checkpointChanged();
-    });
+    const uint64_t expectedOpenSeq = m_openSeq;
+    const uint64_t reqId =
+        dispatcher.registerRequest(this, [this, expectedOpenSeq](const FfiCallResult& res) {
+            if (expectedOpenSeq != m_openSeq || !m_libraryOpen) {
+                return;
+            }
+            if (!res.isOk()) {
+                return;
+            }
+            const QJsonObject obj = QJsonDocument::fromJson(res.payloadJsonUtf8).object();
+            const qint64 walBytes = obj.value(QStringLiteral("walSizeBytes")).toInteger();
+            m_lastCheckpointSummary =
+                QStringLiteral("WAL 已刷盘（剩余 %1 B）").arg(walBytes);
+            emit checkpointChanged();
+        });
 
     const FfiCallResult submit = FfiCallResult::takeRaw(miaopic_library_checkpoint_async(
         m_engineCtrl->engineHandle().raw(), reqId, dbUtf8.constData(),
@@ -248,10 +259,13 @@ void LibraryController::startIndexedWatchers() {
         !m_engineCtrl->engineHandle().isValid()) {
         return;
     }
+    if (!m_watchEventHandle.isBound()) {
+        m_watchEventHandle.bind(this);
+    }
     const QByteArray dbUtf8 = m_currentDbPath.toUtf8();
     const FfiCallResult res = FfiCallResult::takeRaw(miaopic_watcher_start_all_indexed(
         m_engineCtrl->engineHandle().raw(), dbUtf8.constData(), 500,
-        &LibraryController::onWatchEventStatic, this));
+        &LibraryController::onWatchEventStatic, m_watchEventHandle.asUserData()));
     if (!res.isOk()) {
         return;
     }
@@ -283,6 +297,113 @@ void LibraryController::notifyDataMutated() {
     emit dataMutated();
 }
 
+bool LibraryController::patchAssetsRating(const QStringList& assetIds, int rating) {
+    if (!m_libraryOpen || assetIds.isEmpty()) {
+        return false;
+    }
+    // 评分可能影响筛选结果集或排序位置时，交回调用方走完整快照刷新
+    if (m_minRating > 0 || searchActive() || m_sortField == QStringLiteral("rating")) {
+        return false;
+    }
+    const int clamped = std::clamp(rating, 0, 5);
+    bool anyFound = false;
+    for (const QString& aid : assetIds) {
+        const auto it = m_assetIndexById.constFind(aid);
+        if (it == m_assetIndexById.constEnd()) {
+            continue;
+        }
+        const uint32_t idx = it.value();
+        if (idx < m_assets.size()) {
+            anyFound = true;
+            if (m_assets[idx].rating != clamped) {
+                m_assets[idx].rating = clamped;
+                emit singleCardDataChanged(idx);
+            }
+        }
+    }
+    if (!anyFound) {
+        return false;
+    }
+    resetIdleCheckpointTimer();
+    emit dataMutated();
+    return true;
+}
+
+bool LibraryController::patchAssetNote(const QString& assetId, const QString& note) {
+    if (!m_libraryOpen || assetId.isEmpty() || searchActive()) {
+        return false;
+    }
+    const auto it = m_assetIndexById.constFind(assetId);
+    if (it == m_assetIndexById.constEnd() || it.value() >= m_assets.size()) {
+        return false;
+    }
+    m_assets[it.value()].note = note;
+    resetIdleCheckpointTimer();
+    emit dataMutated();
+    return true;
+}
+
+bool LibraryController::patchAssetSourceUrl(const QString& assetId, const QString& sourceUrl) {
+    if (!m_libraryOpen || assetId.isEmpty() || searchActive()) {
+        return false;
+    }
+    const auto it = m_assetIndexById.constFind(assetId);
+    if (it == m_assetIndexById.constEnd() || it.value() >= m_assets.size()) {
+        return false;
+    }
+    m_assets[it.value()].sourceUrl = sourceUrl;
+    resetIdleCheckpointTimer();
+    emit dataMutated();
+    return true;
+}
+
+bool LibraryController::patchAssetsRenamed(const QJsonArray& renamedItems) {
+    if (!m_libraryOpen || renamedItems.isEmpty()) {
+        return false;
+    }
+    if (searchActive() || m_sortField == QStringLiteral("name") || !m_filterExtensions.isEmpty()) {
+        return false;
+    }
+    bool anyPatched = false;
+    for (const QJsonValue& val : renamedItems) {
+        if (!val.isObject()) {
+            continue;
+        }
+        const QJsonObject item = val.toObject();
+        const QString aid = item.value(QStringLiteral("id")).toString();
+        const auto it = m_assetIndexById.constFind(aid);
+        if (it == m_assetIndexById.constEnd() || it.value() >= m_assets.size()) {
+            continue;
+        }
+        const uint32_t idx = it.value();
+        AssetCardRecord& rec = m_assets[idx];
+        const QString nextName = item.value(QStringLiteral("fileName")).toString();
+        const QString nextExt = item.value(QStringLiteral("ext")).toString();
+        const QString nextAbs = item.value(QStringLiteral("absPath")).toString();
+        if (!nextName.isEmpty()) {
+            rec.fileName = nextName;
+        }
+        if (!nextExt.isEmpty()) {
+            rec.ext = nextExt;
+        }
+        if (!nextAbs.isEmpty()) {
+            rec.absPath = nextAbs;
+            if (m_mediaRegistry != nullptr) {
+                m_mediaRegistry->registerSource(QStringLiteral("asset/") + rec.id, rec.absPath,
+                                                rec.isOffline, rec.fileHash);
+            }
+        }
+        emit singleCardDataChanged(idx);
+        anyPatched = true;
+    }
+    if (!anyPatched) {
+        return false;
+    }
+    resetIdleCheckpointTimer();
+    emit dataMutated();
+    return true;
+}
+
 void LibraryController::onWatchEventStatic(const char* eventType, const char* payloadJson,
                                            void* userData) {
     if (eventType == nullptr || payloadJson == nullptr || userData == nullptr) {
@@ -293,9 +414,8 @@ void LibraryController::onWatchEventStatic(const char* eventType, const char* pa
         return;
     }
     const QByteArray payload(payloadJson);
-    auto* self = static_cast<LibraryController*>(userData);
-    QMetaObject::invokeMethod(
-        self, [self, payload]() { self->handleWatchEventOnGui(payload); }, Qt::QueuedConnection);
+    SafeEventHandle::postToGui<LibraryController>(
+        userData, [payload](LibraryController* self) { self->handleWatchEventOnGui(payload); });
 }
 
 void LibraryController::handleWatchEventOnGui(const QByteArray& payloadJsonUtf8) {
@@ -438,7 +558,7 @@ QVariantMap LibraryController::assetAt(int index) const {
          r.isOffline ? QString()
                      : QStringLiteral("image://miaopic-thumb/asset/%1?rev=%2")
                            .arg(r.id)
-                           .arg(m_mediaRevision)},
+                           .arg(r.thumbRevision)},
         {QStringLiteral("previewUrl"),
          r.isOffline ? QString()
                      : QStringLiteral("image://miaopic-preview/asset/%1?rev=%2")
@@ -454,8 +574,7 @@ QString LibraryController::urlToLocalPath(const QUrl& url) const {
 QString LibraryController::defaultLibraryPath() const {
     QDir probe(QCoreApplication::applicationDirPath());
     for (int depth = 0; depth < 7; ++depth) {
-        if (QDir(probe.filePath(QStringLiteral("v3"))).exists() ||
-            QDir(probe.filePath(QStringLiteral("v2-qt"))).exists()) {
+        if (QDir(probe.filePath(QStringLiteral("v3"))).exists()) {
             return QDir::toNativeSeparators(probe.filePath(QStringLiteral(".miaopic-lib/library.db")));
         }
         if (!probe.cdUp()) break;
@@ -622,9 +741,10 @@ void LibraryController::saveLibraryState() const {
     if (!recentObj.isEmpty()) {
         obj.insert(QStringLiteral("recentFoldersByDb"), recentObj);
     }
-    QFile f(m_stateFilePath);
-    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    QSaveFile f(m_stateFilePath);
+    if (f.open(QIODevice::WriteOnly)) {
         f.write(QJsonDocument(obj).toJson(QJsonDocument::Indented));
+        f.commit();
     }
 }
 

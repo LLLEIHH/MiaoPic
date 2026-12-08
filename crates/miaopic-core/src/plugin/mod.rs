@@ -23,8 +23,8 @@ pub mod runtime;
 pub mod zip_reader;
 
 pub use host::{
-    load_merged_plugin_settings, run_plugin_action, PluginRunOptions, ProgressCallback,
-    DEFAULT_ACTION_TIMEOUT_SECS, MAX_ACTION_TIMEOUT_SECS,
+    load_merged_plugin_settings, run_plugin_action, LogCallback, PluginRunOptions,
+    ProgressCallback, DEFAULT_ACTION_TIMEOUT_SECS, MAX_ACTION_TIMEOUT_SECS,
 };
 pub use installer::{
     inspect_plugin_source, install_plugin, uninstall_plugin, PluginInstallReport,

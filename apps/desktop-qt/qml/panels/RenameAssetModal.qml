@@ -101,7 +101,7 @@ MModal {
                     selectByMouse: true
                     font.family: Theme.monoFamily
                     font.pixelSize: Theme.fontSizeSm
-                    font.hintingPreference: Font.PreferVerticalHinting
+                    font.hintingPreference: Font.PreferNoHinting
                     font.variableAxes: Theme.fontAxesRegular
                     clip: true
                     onAccepted: renameModal.submit()
@@ -130,7 +130,7 @@ MModal {
                     selectByMouse: true
                     font.family: Theme.monoFamily
                     font.pixelSize: Theme.fontSizeSm
-                    font.hintingPreference: Font.PreferVerticalHinting
+                    font.hintingPreference: Font.PreferNoHinting
                     font.variableAxes: Theme.fontAxesRegular
                     validator: IntValidator { bottom: 1; top: 99999 }
                     onAccepted: renameModal.submit()

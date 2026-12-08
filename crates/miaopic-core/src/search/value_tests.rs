@@ -128,11 +128,24 @@ fn date_absolute_parses_yyyymmdd() {
     let v = parse_date_value("20260101").unwrap();
     match v {
         DateBasis::Absolute { at_ms } => {
-            // 2026-01-01 00:00:00 UTC+8 == 2025-12-31 16:00:00 UTC
-            let expected = 1_767_196_800_000i64;
-            assert!(
-                (at_ms - expected).abs() <= 1000,
-                "期望 {expected}±1000，实际 {at_ms}"
+            let offset = local_utc_offset_ms_for_ymd(2026, 1, 1);
+            let expected = ymd_to_ms_with_offset(2026, 1, 1, offset);
+            assert_eq!(at_ms, expected, "应严格匹配本机系统时区的当日 00:00:00");
+            // 验证不同时区偏移换算数学精确性
+            assert_eq!(
+                ymd_to_ms_with_offset(2026, 1, 1, 0),
+                1_767_225_600_000i64,
+                "UTC+0 2026-01-01"
+            );
+            assert_eq!(
+                ymd_to_ms_with_offset(2026, 1, 1, 8 * 3600 * 1000),
+                1_767_196_800_000i64,
+                "UTC+8 2026-01-01"
+            );
+            assert_eq!(
+                ymd_to_ms_with_offset(2026, 1, 1, -5 * 3600 * 1000),
+                1_767_243_600_000i64,
+                "UTC-5 2026-01-01"
             );
         }
         other => panic!("期望绝对日期，实际 {other:?}"),
@@ -174,8 +187,13 @@ fn ymd_conversion_handles_leap_years() {
 
 #[test]
 fn ymd_epoch_is_zero_for_1970_in_local_offset() {
-    // 1970-01-01 00:00:00 UTC+8 == -28800000 ms（UTC 前一天 16:00）
-    assert_eq!(ymd_to_ms(1970, 1, 1), -8 * 3600 * 1000);
+    let offset = local_utc_offset_ms_for_ymd(1970, 1, 1);
+    assert_eq!(ymd_to_ms(1970, 1, 1), -offset);
+    assert_eq!(ymd_to_ms_with_offset(1970, 1, 1, 0), 0);
+    assert_eq!(
+        ymd_to_ms_with_offset(1970, 1, 1, 8 * 3600 * 1000),
+        -8 * 3600 * 1000
+    );
 }
 
 #[test]

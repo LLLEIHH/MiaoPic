@@ -21,7 +21,9 @@ static_assert(!std::is_default_constructible_v<ImportController>,
 
 ImportController* ImportController::s_instance = nullptr;
 
-ImportController::ImportController(QObject* parent) : QObject(parent) {}
+ImportController::ImportController(QObject* parent) : QObject(parent) {
+    m_progressEventHandle.bind(this);
+}
 
 void ImportController::setSingletonInstance(ImportController* instance) {
     s_instance = instance;
@@ -107,7 +109,7 @@ void ImportController::importEagleLibrary(const QString& eagleDirOrUrl, const QS
     emit progressChanged();
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this](const FfiCallResult& res) {
         m_importing = false;
         m_taskId.clear();
         if (!res.isOk()) {
@@ -148,8 +150,8 @@ void ImportController::importEagleLibrary(const QString& eagleDirOrUrl, const QS
     const FfiCallResult submit = FfiCallResult::takeRaw(miaopic_import_eagle_async(
         m_engineCtrl->engineHandle().raw(), reqId, dbUtf8.constData(), dirUtf8.constData(),
         nameUtf8.isEmpty() ? nullptr : nameUtf8.constData(), includeDeleted,
-        &ImportController::onProgressEventStatic, this, &BridgeDispatcher::onAsyncResult,
-        &dispatcher));
+        &ImportController::onProgressEventStatic, m_progressEventHandle.asUserData(),
+        &BridgeDispatcher::onAsyncResult, &dispatcher));
     if (!submit.isOk()) {
         dispatcher.cancelRequest(reqId);
         m_importing = false;
@@ -206,7 +208,7 @@ void ImportController::importPaths(const QStringList& paths, const QString& mode
         m_checkingDups = true;
         auto& dispatcher = m_engineCtrl->dispatcher();
         const uint64_t reqId =
-            dispatcher.registerRequest([this, cleanPaths, effectiveMode, effectiveFolder](const FfiCallResult& res) {
+            dispatcher.registerRequest(this, [this, cleanPaths, effectiveMode, effectiveFolder](const FfiCallResult& res) {
                 m_checkingDups = false;
                 if (res.isOk()) {
                     const QJsonObject obj = QJsonDocument::fromJson(res.payloadJsonUtf8).object();
@@ -308,7 +310,7 @@ void ImportController::startBatchImport(const QStringList& cleanPaths, const QSt
     auto& dispatcher = m_engineCtrl->dispatcher();
     const bool isIndexedImport = (effectiveMode == QStringLiteral("indexed"));
     const uint64_t reqId =
-        dispatcher.registerRequest([this, expandFolderAfter, isIndexedImport](const FfiCallResult& res) {
+        dispatcher.registerRequest(this, [this, expandFolderAfter, isIndexedImport](const FfiCallResult& res) {
         m_importing = false;
         m_taskId.clear();
         if (!res.isOk()) {
@@ -354,8 +356,8 @@ void ImportController::startBatchImport(const QStringList& cleanPaths, const QSt
 
     const FfiCallResult submit = FfiCallResult::takeRaw(miaopic_import_paths_async(
         m_engineCtrl->engineHandle().raw(), reqId, dbUtf8.constData(), reqUtf8.constData(),
-        &ImportController::onProgressEventStatic, this, &BridgeDispatcher::onAsyncResult,
-        &dispatcher));
+        &ImportController::onProgressEventStatic, m_progressEventHandle.asUserData(),
+        &BridgeDispatcher::onAsyncResult, &dispatcher));
     if (!submit.isOk()) {
         dispatcher.cancelRequest(reqId);
         m_importing = false;
@@ -400,9 +402,8 @@ void ImportController::onProgressEventStatic(const char* eventType, const char* 
         return;
     }
     const QByteArray payload(payloadJson);
-    auto* self = static_cast<ImportController*>(userData);
-    QMetaObject::invokeMethod(
-        self, [self, payload]() { self->handleProgressOnGui(payload); }, Qt::QueuedConnection);
+    SafeEventHandle::postToGui<ImportController>(
+        userData, [payload](ImportController* self) { self->handleProgressOnGui(payload); });
 }
 
 void ImportController::handleProgressOnGui(const QByteArray& payloadJsonUtf8) {

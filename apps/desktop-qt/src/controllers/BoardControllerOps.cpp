@@ -15,12 +15,29 @@
 namespace miaopic {
 
 QString BoardController::nextLocalTopZ() const {
-    // 简单词典序递增值（commit_patch 时若冲突由 Rust fractional::between 或后续 zorder 兜底）
-    QString maxZ = QStringLiteral("a0");
+    QString maxZ;
     for (const BoardNodeItemData& n : m_nodes) {
-        if (n.zIndex > maxZ) maxZ = n.zIndex;
+        if (n.zIndex > maxZ) {
+            maxZ = n.zIndex;
+        }
     }
-    return maxZ + QStringLiteral("V");
+    const QJsonObject req{
+        {QStringLiteral("op"), QStringLiteral("next_top_z")},
+        {QStringLiteral("mode"), maxZ},
+    };
+    const QByteArray reqUtf8 = QJsonDocument(req).toJson(QJsonDocument::Compact);
+    const FfiCallResult res =
+        FfiCallResult::takeRaw(miaopic_board_geometry_op(reqUtf8.constData()));
+    if (res.isOk()) {
+        const QString z = QJsonDocument::fromJson(res.payloadJsonUtf8)
+                              .object()
+                              .value(QStringLiteral("zIndex"))
+                              .toString();
+        if (!z.isEmpty()) {
+            return z;
+        }
+    }
+    return maxZ.isEmpty() ? QStringLiteral("a0") : (maxZ + QStringLiteral("V"));
 }
 
 QString BoardController::addFrameNode(const QString& title, double worldX, double worldY,
@@ -156,7 +173,7 @@ void BoardController::updateNodeText(const QString& nodeId, const QString& textO
 
     markDirtyUpsert(n.id);
     pushUndo(std::move(u));
-    rebuildNodesVariant();
+    patchNodeTextInPlace(idx);
     flushDirtyPatch();
 }
 
@@ -218,15 +235,45 @@ void BoardController::moveNodesInMemory(const QStringList& nodeIds, double dxWor
         return;
     }
     const QSet<QString> moving(nodeIds.begin(), nodeIds.end());
-    for (BoardNodeItemData& n : m_nodes) {
+    QSet<QString> movedFrames;
+    QVector<int> affectedRows;
+    affectedRows.reserve(static_cast<qsizetype>(nodeIds.size()));
+    for (size_t i = 0; i < m_nodes.size(); ++i) {
+        BoardNodeItemData& n = m_nodes[i];
         if (!moving.contains(n.id)) continue;
         // 若父小画板也在本次移动集中，不重复叠加子节点局部坐标
         if (!n.parentId.isEmpty() && moving.contains(n.parentId)) continue;
         n.x += dxWorld;
         n.y += dyWorld;
         markDirtyUpsert(n.id);
+        affectedRows.append(static_cast<int>(i));
+        if (n.nodeType == QStringLiteral("frame")) {
+            movedFrames.insert(n.id);
+        }
     }
-    rebuildNodesVariant();
+    // 父小画板移动时，其所有后代节点的世界坐标 (wx, wy) 同步原地更新
+    if (!movedFrames.isEmpty()) {
+        for (size_t i = 0; i < m_nodes.size(); ++i) {
+            const BoardNodeItemData& n = m_nodes[i];
+            if (n.parentId.isEmpty()) continue;
+            QString ancestor = n.parentId;
+            QSet<QString> visited;
+            while (!ancestor.isEmpty() && !visited.contains(ancestor)) {
+                if (movedFrames.contains(ancestor)) {
+                    const int row = static_cast<int>(i);
+                    if (!affectedRows.contains(row)) {
+                        affectedRows.append(row);
+                    }
+                    break;
+                }
+                visited.insert(ancestor);
+                const int pIdx = findNodeIndex(ancestor);
+                if (pIdx < 0) break;
+                ancestor = m_nodes[static_cast<size_t>(pIdx)].parentId;
+            }
+        }
+    }
+    patchNodesGeometryInPlace(affectedRows);
     scheduleDirtyFlush();
 }
 
@@ -241,7 +288,7 @@ void BoardController::resizeNodeInMemory(const QString& nodeId, double newW, dou
     n.width = std::max(40.0, newW);
     n.height = std::max(40.0, newH);
     markDirtyUpsert(n.id);
-    rebuildNodesVariant();
+    patchNodesGeometryInPlace({idx});
     scheduleDirtyFlush();
 }
 
@@ -260,7 +307,15 @@ void BoardController::setNodeRectInMemory(const QString& nodeId, double newWx, d
     n.width = std::max(40.0, newW);
     n.height = std::max(40.0, newH);
     markDirtyUpsert(n.id);
-    rebuildNodesVariant();
+    QVector<int> affectedRows{idx};
+    if (n.nodeType == QStringLiteral("frame")) {
+        for (size_t i = 0; i < m_nodes.size(); ++i) {
+            if (m_nodes[i].parentId == n.id) {
+                affectedRows.append(static_cast<int>(i));
+            }
+        }
+    }
+    patchNodesGeometryInPlace(affectedRows);
     scheduleDirtyFlush();
 }
 

@@ -54,7 +54,8 @@ fn discovery_priority_prefers_user_then_plugin_then_none() {
 
 #[test]
 fn policy_xml_enforces_resource_limits_and_blocks_dangerous_coders() {
-    assert!(HARDENED_POLICY_XML.contains(r#"name="memory" value="512MiB""#));
+    assert!(HARDENED_POLICY_XML.contains(r#"name="memory" value="768MiB""#));
+    assert!(HARDENED_POLICY_XML.contains(r#"name="thread" value="6""#));
     assert!(HARDENED_POLICY_XML.contains(r#"name="time" value="15""#));
     assert!(HARDENED_POLICY_XML.contains("HTTP,HTTPS,FTP,URL,MVG,MSL"));
     assert!(HARDENED_POLICY_XML.contains(r#"pattern="@*""#));
@@ -321,4 +322,84 @@ fn build_pfm_args_emits_natural_dims_before_resize_and_parses_stderr() {
         Some((3840, 2160))
     );
     assert_eq!(super::hdr_bridge::parse_stderr_natural_dims("no dims"), None);
+}
+
+#[cfg(windows)]
+#[test]
+fn sidecar_cancel_kills_hung_webp_and_pfm_processes_immediately() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().unwrap();
+    let script = write_mock_magick(
+        tmp.path(),
+        "mock_cancel_spin.cmd",
+        "@echo off\r\n:spin\r\ngoto spin\r\n",
+    );
+    let sidecar = Arc::new(
+        MagickSidecar::from_location(
+            MagickLocation {
+                bin_path: script,
+                source: DiscoverySource::UserConfigured,
+                config_dir: Some(tmp.path().join("cfg")),
+                srgb_icc_path: None,
+            },
+            2,
+        )
+        .unwrap(),
+    );
+
+    // 1) WebP 路径原子取消：15s 超时配置下在 ~80ms 取消后必须立刻中止返回 ERR_CANCELLED
+    let cancel_webp = Arc::new(AtomicBool::new(false));
+    let c1 = Arc::clone(&cancel_webp);
+    let trigger1 = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        c1.store(true, Ordering::Relaxed);
+    });
+    let target = tmp.path().join("cache").join("cancelled.webp");
+    let t0 = Instant::now();
+    let err = sidecar
+        .generate_webp_blocking_cancellable(
+            &tmp.path().join("slow.psb"),
+            "psb",
+            &target,
+            512,
+            15,
+            Some(&cancel_webp),
+        )
+        .unwrap_err();
+    let elapsed_webp = t0.elapsed();
+    let _ = trigger1.join();
+    assert_eq!(err.code(), crate::error::ERR_CANCELLED);
+    assert!(
+        elapsed_webp < Duration::from_secs(3),
+        "取消 WebP 子进程耗时过长: {elapsed_webp:?}"
+    );
+    assert!(!target.exists());
+
+    // 2) HDR PFM 路径原子取消：同样须立刻终止子进程树并返回 ERR_CANCELLED
+    let cancel_pfm = Arc::new(AtomicBool::new(false));
+    let c2 = Arc::clone(&cancel_pfm);
+    let trigger2 = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        c2.store(true, Ordering::Relaxed);
+    });
+    let t1 = Instant::now();
+    let err_pfm = sidecar
+        .decode_pfm_blocking_cancellable(
+            &tmp.path().join("slow.exr"),
+            "exr",
+            1024,
+            15,
+            false,
+            Some(&cancel_pfm),
+        )
+        .unwrap_err();
+    let elapsed_pfm = t1.elapsed();
+    let _ = trigger2.join();
+    assert_eq!(err_pfm.code(), crate::error::ERR_CANCELLED);
+    assert!(
+        elapsed_pfm < Duration::from_secs(3),
+        "取消 HDR PFM 子进程耗时过长: {elapsed_pfm:?}"
+    );
 }

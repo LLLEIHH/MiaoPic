@@ -54,7 +54,7 @@ void SyncController::refreshSyncStatus() {
     BridgeDispatcher& dispatcher = m_engine->dispatcher();
     const QByteArray dbUtf8 = dbPath.toUtf8();
 
-    const uint64_t reqId = dispatcher.registerRequest([this, seq](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this, seq](const FfiCallResult& res) {
         if (seq != m_statusSeq) return;
         if (!res.isOk()) {
             m_lastError = res.message;
@@ -86,7 +86,7 @@ void SyncController::ensureManagedRoot(const QString& nameHint) {
     const char* hintPtr = hintUtf8.isEmpty() ? nullptr : hintUtf8.constData();
 
     const uint64_t reqId =
-        dispatcher.registerRequest([this, expectedGen, expectedDbKey](const FfiCallResult& res) {
+        dispatcher.registerRequest(this, [this, expectedGen, expectedDbKey](const FfiCallResult& res) {
             if (expectedGen != m_libraryGen ||
                 canonicalCompareKey(currentDbPath()) != expectedDbKey) {
                 return;
@@ -128,7 +128,7 @@ void SyncController::ensureIndexedRoot(const QString& nameHint) {
     const char* hintPtr = hintUtf8.isEmpty() ? nullptr : hintUtf8.constData();
 
     const uint64_t reqId =
-        dispatcher.registerRequest([this, expectedGen, expectedDbKey](const FfiCallResult& res) {
+        dispatcher.registerRequest(this, [this, expectedGen, expectedDbKey](const FfiCallResult& res) {
             if (expectedGen != m_libraryGen ||
                 canonicalCompareKey(currentDbPath()) != expectedDbKey) {
                 return;
@@ -177,7 +177,7 @@ void SyncController::initNasSharedRoot(const QString& nasDir, const QString& nam
     const char* hintPtr = hintUtf8.isEmpty() ? nullptr : hintUtf8.constData();
 
     const uint64_t reqId = dispatcher.registerRequest(
-        [this, dbPath, expectedGen, expectedDbKey](const FfiCallResult& res) {
+        this, [this, dbPath, expectedGen, expectedDbKey](const FfiCallResult& res) {
             if (expectedGen != m_libraryGen ||
                 canonicalCompareKey(currentDbPath()) != expectedDbKey) {
                 return;
@@ -247,7 +247,7 @@ void SyncController::saveSyncConfigInternal(const QString& backendType, const QS
     BridgeDispatcher& dispatcher = m_engine->dispatcher();
 
     const uint64_t reqId = dispatcher.registerRequest(
-        [this, triggerSyncAfter, expectedGen, expectedDbKey](const FfiCallResult& res) {
+        this, [this, triggerSyncAfter, expectedGen, expectedDbKey](const FfiCallResult& res) {
             if (expectedGen != m_libraryGen ||
                 canonicalCompareKey(currentDbPath()) != expectedDbKey) {
                 return;
@@ -300,7 +300,7 @@ void SyncController::syncNowInternal(bool silent) {
     BridgeDispatcher& dispatcher = m_engine->dispatcher();
 
     const uint64_t reqId =
-        dispatcher.registerRequest([this, silent, expectedGen, expectedDbKey](const FfiCallResult& res) {
+        dispatcher.registerRequest(this, [this, silent, expectedGen, expectedDbKey](const FfiCallResult& res) {
             setSyncing(false);
             // 若在途期间已经切库或关闭库，丢弃过时同步回调以防串库污染
             if (expectedGen != m_libraryGen || canonicalCompareKey(currentDbPath()) != expectedDbKey) {
@@ -393,7 +393,7 @@ void SyncController::fetchOriginal(const QString& assetId) {
     const QByteArray aidUtf8 = assetId.toUtf8();
 
     const uint64_t reqId = dispatcher.registerRequest(
-        [this, assetId, expectedGen, expectedDbKey](const FfiCallResult& res) {
+        this, [this, assetId, expectedGen, expectedDbKey](const FfiCallResult& res) {
             if (expectedGen != m_libraryGen ||
                 canonicalCompareKey(currentDbPath()) != expectedDbKey) {
                 return;

@@ -141,6 +141,8 @@ pub fn import_clipboard_bytes_with_mode(
     )
     .map_err(|e| MiaoError::DbMigration(e.to_string()))?;
 
+    let asset_rowid = conn.last_insert_rowid();
+
     if let Some(fid) = target_folder_id.filter(|s| !s.is_empty()) {
         let _ = conn.execute(
             "INSERT OR IGNORE INTO asset_folders (asset_id, folder_id, added_at) VALUES (?1,?2,?3)",
@@ -148,7 +150,7 @@ pub fn import_clipboard_bytes_with_mode(
         );
     }
 
-    crate::db::fts::insert_row(conn, &asset_id, &stored_name, "", "")?;
+    crate::db::fts::insert_new_row(conn, asset_rowid, &asset_id, &stored_name, "", "")?;
     if !palette.is_empty() {
         crate::media::palette::store(conn, &asset_id, &palette)?;
     }

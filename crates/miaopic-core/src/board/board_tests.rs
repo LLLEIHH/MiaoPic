@@ -323,3 +323,137 @@ fn export_mboard_writes_valid_zip_with_manifest_and_optional_originals() {
     assert_eq!(res_light.bundled_assets, 0);
     assert!(res_light.total_bytes < res.total_bytes);
 }
+
+#[test]
+fn board_patch_geometry_only_skips_fts_rewrite_and_keeps_rowid_aligned() {
+    let (mut db, tmp) = open_db();
+    let asset_id = seed_asset(db.conn(), tmp.path(), "canvas_img");
+    let meta = create_board(db.conn(), "性能板", None, None).unwrap();
+
+    commit_patch(
+        db.conn_mut(),
+        &meta.id,
+        &BoardPatch {
+            upserts: vec![
+                BoardNodeUpsert {
+                    id: "img_plain".into(),
+                    node_type: Some(BoardNodeType::Image),
+                    asset_id: Some(Some(asset_id)),
+                    ..Default::default()
+                },
+                BoardNodeUpsert {
+                    id: "txt_note".into(),
+                    node_type: Some(BoardNodeType::Text),
+                    props_json: Some(r##"{"text":"工业极简参考","color":"#ffffff"}"##.into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 无 caption 的普通图片不应写入 board_text_fts；文字节点应严格对齐 board_nodes.rowid
+    let fts_count: i64 = db
+        .conn()
+        .query_row("SELECT COUNT(*) FROM board_text_fts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(fts_count, 1);
+
+    let node_rowid: i64 = db
+        .conn()
+        .query_row(
+            "SELECT rowid FROM board_nodes WHERE id = 'txt_note'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let fts_rowid: i64 = db
+        .conn()
+        .query_row(
+            "SELECT rowid FROM board_text_fts WHERE node_id = 'txt_note'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(node_rowid, fts_rowid);
+
+    // 用手动修改 content 做探针：纯几何拖拽与仅改样式 color 不得触发 FTS 重写
+    db.conn()
+        .execute(
+            "UPDATE board_text_fts SET content = 'sentinel_unchanged' WHERE rowid = ?1",
+            [node_rowid],
+        )
+        .unwrap();
+
+    commit_patch(
+        db.conn_mut(),
+        &meta.id,
+        &BoardPatch {
+            upserts: vec![BoardNodeUpsert {
+                id: "txt_note".into(),
+                x: Some(320.0),
+                y: Some(180.0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let after_drag: String = db
+        .conn()
+        .query_row(
+            "SELECT content FROM board_text_fts WHERE rowid = ?1",
+            [node_rowid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(after_drag, "sentinel_unchanged", "纯拖拽移动不得重写 FTS");
+
+    commit_patch(
+        db.conn_mut(),
+        &meta.id,
+        &BoardPatch {
+            upserts: vec![BoardNodeUpsert {
+                id: "txt_note".into(),
+                props_json: Some(r##"{"text":"工业极简参考","color":"#000000"}"##.into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let after_style: String = db
+        .conn()
+        .query_row(
+            "SELECT content FROM board_text_fts WHERE rowid = ?1",
+            [node_rowid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(after_style, "sentinel_unchanged", "文本内容未变化时改样式不得重写 FTS");
+
+    // 真正修改文本内容时才同步 FTS
+    commit_patch(
+        db.conn_mut(),
+        &meta.id,
+        &BoardPatch {
+            upserts: vec![BoardNodeUpsert {
+                id: "txt_note".into(),
+                props_json: Some(r##"{"text":"柔和自然光影","color":"#000000"}"##.into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(search_board_text(db.conn(), "光影", None).unwrap().len(), 1);
+
+    // 整板删除通过 board_nodes(board_id) 索引精准清空 board_text_fts
+    delete_board(db.conn_mut(), &meta.id).unwrap();
+    let remain: i64 = db
+        .conn()
+        .query_row("SELECT COUNT(*) FROM board_text_fts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(remain, 0);
+}

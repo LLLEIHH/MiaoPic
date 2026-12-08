@@ -287,19 +287,29 @@ pub fn sequence(count: usize) -> Vec<String> {
         return Vec::new();
     }
 
-    // 选择能容纳 count 个等分点的最小键长
+    let base = DIGITS.len() as u128;
+    let denom = (count as u128).saturating_add(1);
+
+    // 选择能容纳 count 个等分点的最小键长（使用 u128 防 space * i 乘法溢出）
     let mut len = INITIAL_LEN;
-    while pow(DIGITS.len(), len) < count + 1 && len < MAX_LEN {
+    while pow_u128(base, len) < denom && len < MAX_LEN {
         len += 1;
     }
 
-    let space = pow(DIGITS.len(), len);
+    let space = pow_u128(base, len);
     let mut out = Vec::with_capacity(count);
 
     for i in 1..=count {
-        // 第 i 个等分点：i / (count + 1) 处，避免 0 与 1 两个端点
-        let value = (space * i) / (count + 1);
-        out.push(encode(value, len));
+        // 第 i 个等分点：i / (count + 1) 处，避免 0 与 1 两个端点；
+        // 使用 u128 乘法（必要时回退精确商+余数分解）杜绝任何整数溢出。
+        let idx = i as u128;
+        let value = match space.checked_mul(idx) {
+            Some(prod) => prod / denom,
+            None => (space / denom)
+                .saturating_mul(idx)
+                .saturating_add(((space % denom).saturating_mul(idx)) / denom),
+        };
+        out.push(encode_u128(value, len));
     }
 
     // 保证严格升序（等分点在正常范围内必然成立，这里兜底）
@@ -309,24 +319,25 @@ pub fn sequence(count: usize) -> Vec<String> {
     out
 }
 
-/// 整数幂，溢出时饱和。
-fn pow(base: usize, exp: usize) -> usize {
-    let mut v: usize = 1;
+/// `u128` 整数幂，溢出时饱和。
+fn pow_u128(base: u128, exp: usize) -> u128 {
+    let mut v: u128 = 1;
     for _ in 0..exp {
         match v.checked_mul(base) {
             Some(x) => v = x,
-            None => return usize::MAX,
+            None => return u128::MAX,
         }
     }
     v
 }
 
-/// 把数值编码为定长 62 进制字符串。
-fn encode(mut value: usize, len: usize) -> String {
+/// 把 `u128` 数值编码为定长 62 进制字符串。
+fn encode_u128(mut value: u128, len: usize) -> String {
+    let base = DIGITS.len() as u128;
     let mut buf = vec![b'0'; len];
     for i in (0..len).rev() {
-        buf[i] = DIGITS[value % DIGITS.len()];
-        value /= DIGITS.len();
+        buf[i] = DIGITS[(value % base) as usize];
+        value /= base;
     }
     String::from_utf8(buf).unwrap_or_else(|_| mid_char().to_string().repeat(len))
 }

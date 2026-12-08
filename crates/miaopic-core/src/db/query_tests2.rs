@@ -386,3 +386,161 @@ fn offline_flag_present_in_all_query_shapes() {
     assert_eq!(orphans.len(), 1);
     assert!(orphans[0].is_offline, "孤儿分支");
 }
+
+#[test]
+fn random_sort_is_globally_consistent_across_pages_and_truly_shuffled() {
+    let (db, _tmp) = open_db();
+    let root_id = add_root(db.conn());
+    for i in 0..60i64 {
+        let id = format!("asset_{i:03}");
+        db.conn()
+            .execute(
+                "INSERT INTO assets
+                 (id, root_id, rel_path, file_name, ext, file_size, file_hash,
+                  natural_width, natural_height, aspect_ratio, color_mode, bit_depth,
+                  rating, note, source_url, is_offline, is_trashed, mtime_ms,
+                  imported_at, updated_at, hlc_ts)
+                 VALUES (?1,?2,?3,?4,'png',1,?5,100,100,1.0,'RGB',8,0,'','',0,0,0,?6,?6,'')",
+                rusqlite::params![
+                    id,
+                    root_id,
+                    format!("images/{i:03}.png"),
+                    format!("img_{i:03}.png"),
+                    format!("h_{i:03}"),
+                    1_000 + i
+                ],
+            )
+            .unwrap();
+    }
+
+    let seed = 2026_1207u64;
+    let full = query_assets(
+        db.conn(),
+        &AssetQuery {
+            sort_field: SortField::Random,
+            random_seed: seed,
+            limit: Some(60),
+            offset: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(full.len(), 60);
+
+    // 按每页 10 条翻完 6 页：拼接后必须与全量顺序逐项一致，且零重复零遗漏
+    let mut paged = Vec::new();
+    for page in 0..6 {
+        let slice = query_assets(
+            db.conn(),
+            &AssetQuery {
+                sort_field: SortField::Random,
+                random_seed: seed,
+                limit: Some(10),
+                offset: Some(page * 10),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(slice.len(), 10);
+        paged.extend(slice.into_iter().map(|c| c.id));
+    }
+    let full_ids: Vec<String> = full.iter().map(|c| c.id.clone()).collect();
+    assert_eq!(paged, full_ids, "Random 排序跨分页必须全局严格一致");
+
+    // 首页 10 条不能局限于最新的 10 条（asset_050..asset_059）—— 证明已彻底修复旧版页内局部洗牌缺陷
+    let top10_newest: std::collections::HashSet<String> =
+        (50..60).map(|i| format!("asset_{i:03}")).collect();
+    let page0_all_in_newest = paged[..10].iter().all(|id| top10_newest.contains(id));
+    assert!(
+        !page0_all_in_newest,
+        "首页应从全库全局随机抽取，而非仅在最新 10 条内洗牌: {:?}",
+        &paged[..10]
+    );
+
+    // 不同种子应产生不同排列
+    let other_seed = query_assets(
+        db.conn(),
+        &AssetQuery {
+            sort_field: SortField::Random,
+            random_seed: seed + 1,
+            limit: Some(60),
+            offset: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let other_ids: Vec<String> = other_seed.iter().map(|c| c.id.clone()).collect();
+    assert_ne!(full_ids, other_ids, "不同 random_seed 应产生不同随机顺序");
+}
+
+#[test]
+fn ext_filter_and_tag_filters_use_indexes() {
+    let (db, _tmp) = open_db();
+    let root_id = add_root(db.conn());
+    let t1 = crate::db::tags::find_or_create(db.conn(), "人像").unwrap();
+    let t2 = crate::db::tags::find_or_create(db.conn(), "夜景").unwrap();
+    for i in 0..30 {
+        let id = add_asset(
+            db.conn(),
+            &root_id,
+            &format!("x{i}"),
+            &format!("hx{i}"),
+            100,
+            100,
+            &[],
+        );
+        if i % 3 == 0 {
+            db.conn()
+                .execute(
+                    "INSERT INTO asset_tags (asset_id, tag_id, added_at) VALUES (?1,?2,1)",
+                    rusqlite::params![id, t1],
+                )
+                .unwrap();
+        }
+        if i % 6 == 0 {
+            db.conn()
+                .execute(
+                    "INSERT INTO asset_tags (asset_id, tag_id, added_at) VALUES (?1,?2,1)",
+                    rusqlite::params![id, t2],
+                )
+                .unwrap();
+        }
+    }
+
+    // 验证扩展名过滤（去掉 LOWER(a.ext) 后）查询计划命中 idx_assets_ext
+    let plan_ext: String = db
+        .conn()
+        .query_row(
+            "EXPLAIN QUERY PLAN SELECT a.id FROM assets a WHERE a.is_trashed = 0 AND a.ext IN ('png')",
+            [],
+            |r| r.get(3),
+        )
+        .unwrap();
+    assert!(
+        plan_ext.contains("idx_assets_ext"),
+        "扩展名筛选应命中 idx_assets_ext，实际计划: {plan_ext}"
+    );
+
+    // 验证 OR / AND（含重复 tag_id 输入）均返回精确结果
+    let or_res = query_assets(
+        db.conn(),
+        &AssetQuery {
+            tag_ids: vec![t1.clone(), t2.clone()],
+            tag_mode: TagMatchMode::Or,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(or_res.len(), 10);
+
+    let and_res = query_assets(
+        db.conn(),
+        &AssetQuery {
+            tag_ids: vec![t1.clone(), t2.clone(), t1.clone()],
+            tag_mode: TagMatchMode::And,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(and_res.len(), 5);
+}

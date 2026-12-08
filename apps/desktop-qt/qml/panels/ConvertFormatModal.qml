@@ -613,6 +613,8 @@ MModal {
                             clip: true
                             font.family: Theme.fontFamilyUI
                             font.pixelSize: Theme.fontSizeXs
+                            font.hintingPreference: Font.PreferNoHinting
+                            font.variableAxes: Theme.fontAxesRegular
                             text: cvtModal.customFileName
                             onTextEdited: cvtModal.customFileName = text
                         }

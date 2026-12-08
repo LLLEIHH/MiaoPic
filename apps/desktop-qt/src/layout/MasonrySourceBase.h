@@ -73,6 +73,8 @@ public:
 signals:
     void layoutUpdated();
     void cardDataChanged();
+    /// 单张卡片元数据原地补丁完成（精准刷新目标卡片，无需重刷全部可见卡片或重建全库快照）。
+    void singleCardDataChanged(uint32_t itemIndex);
     /// 后台懒升级完成后精准递增单张卡片版本号（绝不触发整页模型或布局重建）。
     void singleCardRevisionChanged(uint32_t itemIndex, int revision);
 };

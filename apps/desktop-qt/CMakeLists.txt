@@ -5,6 +5,19 @@ endif()
 
 qt_standard_project_setup(REQUIRES 6.8)
 
+# 统一在构建期将 Rust FFI 动态库与官方插件 Sidecar 同步到输出目录一次，
+# 消除主程序与多个测试目标并发 POST_BUILD 拷贝同一文件的竞态。
+add_custom_target(miaopic_stage_runtime ALL
+    DEPENDS miaopic_ffi_build
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${MIAOPIC_FFI_DLL}"
+        "${CMAKE_CURRENT_BINARY_DIR}"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${MIAOPIC_PLUGIN_SIDECAR}"
+        "${CMAKE_CURRENT_BINARY_DIR}"
+    COMMENT "Staging miaopic_ffi.dll and miaopic-plugin-sidecar into runtime output directory"
+)
+
 # 公共桥接与确定性布局索引静态库（无 GUI 依赖，供主程序与测试复用）
 add_library(miaopic_bridge STATIC
     src/bridge/EngineHandle.h
@@ -16,6 +29,7 @@ add_library(miaopic_bridge STATIC
     src/models/FolderTreeModel.h
     src/models/FolderTreeModel.cpp
 )
+add_dependencies(miaopic_bridge miaopic_stage_runtime)
 
 target_include_directories(miaopic_bridge PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
@@ -51,6 +65,12 @@ add_library(miaopic_providers STATIC
     src/rendering/HdrViewportWindow.cpp
     src/rendering/SGBoardGridMaterial.h
     src/rendering/SGBoardGridMaterial.cpp
+    src/rendering/CrispGlyphAtlas.h
+    src/rendering/CrispGlyphAtlas.cpp
+    src/rendering/SGCrispTextMaterial.h
+    src/rendering/SGCrispTextMaterial.cpp
+    src/rendering/CrispTextLayout.h
+    src/rendering/CrispTextLayout.cpp
 )
 
 target_include_directories(miaopic_providers PUBLIC
@@ -75,26 +95,21 @@ else()
     target_compile_options(miaopic_providers PRIVATE -Wall -Wextra)
 endif()
 
-# ---- Qt 6 Quick 桌面主程序 ----
-set(_miaopic_app_sources
-    src/main.cpp
-)
-if(WIN32)
-    list(APPEND _miaopic_app_sources resources/miaopic.rc)
-endif()
-
-qt_add_executable(MiaoPic
-    ${_miaopic_app_sources}
-)
-
+# ---- 共享控制器、自定义 Quick Item、AppCoordinator 与 MiaoPic QML 模块静态库 ----
+# 主程序、独立烟测程序与全部 Qt 集成测试均直接链接此静态库，彻底消除控制器源码跨 10+ 目标重复编译。
 set_source_files_properties(qml/Main.qml PROPERTIES QT_RESOURCE_ALIAS Main.qml)
 set_source_files_properties(qml/theme/Theme.qml PROPERTIES
     QT_RESOURCE_ALIAS Theme.qml
     QT_QML_SINGLETON_TYPE TRUE
 )
+set_source_files_properties(qml/theme/ShortcutRegistry.qml PROPERTIES
+    QT_RESOURCE_ALIAS ShortcutRegistry.qml
+    QT_QML_SINGLETON_TYPE TRUE
+)
 
-# 基础极简组件库（Step 1.1 + Monolith Glass）
+# 基础极简组件库（Monolith Glass）
 set(_qml_components
+    qml/components/FolderCardAtlas.qml
     qml/components/GlassFolderCard.qml
     qml/components/GlassSurface.qml
     qml/components/GlassSliderRow.qml
@@ -120,7 +135,7 @@ foreach(_f IN LISTS _qml_components)
     set_source_files_properties("${_f}" PROPERTIES QT_RESOURCE_ALIAS "${_name}")
 endforeach()
 
-# 主界面悬浮面板（Step 1.1 + Step 1.2 + Step 1.3 + Monolith Glass）
+# 主界面悬浮面板
 set(_qml_panels
     qml/panels/AppRail.qml
     qml/panels/TopSearchHud.qml
@@ -178,7 +193,12 @@ set(_qml_panels
     qml/panels/LightboxBottomBar.qml
     qml/panels/LightboxHdrBar.qml
     qml/panels/LightboxFilmstrip.qml
-    qml/panels/ShortcutsModal.qml
+    qml/panels/PreferencesModal.qml
+    qml/panels/PreferencesAppearanceTab.qml
+    qml/panels/PreferencesBrowseTab.qml
+    qml/panels/PreferencesPerformanceTab.qml
+    qml/panels/PreferencesWorkflowTab.qml
+    qml/panels/PreferencesShortcutsTab.qml
 )
 foreach(_f IN LISTS _qml_panels)
     get_filename_component(_name "${_f}" NAME)
@@ -199,13 +219,18 @@ foreach(_f IN LISTS _qml_views)
     set_source_files_properties("${_f}" PROPERTIES QT_RESOURCE_ALIAS "${_name}")
 endforeach()
 
-qt_add_qml_module(MiaoPic
+qt_add_library(miaopic_controllers STATIC)
+
+qt_add_qml_module(miaopic_controllers
     URI MiaoPic
-    VERSION 2.0
+    VERSION 3.0
     RESOURCE_PREFIX "/qt/qml"
+    OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/MiaoPic"
     DEPENDENCIES
         QtQuick
     SOURCES
+        src/app/AppCoordinator.h
+        src/app/AppCoordinator.cpp
         src/layout/MasonrySourceBase.h
         src/platform/HdrDisplayMonitor.h
         src/platform/HdrDisplayMonitor.cpp
@@ -253,16 +278,19 @@ qt_add_qml_module(MiaoPic
         src/items/BoardCanvasItem.cpp
         src/items/HdrImageItem.h
         src/items/HdrImageItem.cpp
+        src/items/CrispTextItem.h
+        src/items/CrispTextItem.cpp
     QML_FILES
         qml/Main.qml
         qml/theme/Theme.qml
+        qml/theme/ShortcutRegistry.qml
         ${_qml_components}
         ${_qml_panels}
         ${_qml_views}
 )
 
 # 编译 GLSL 440 着色器为跨平台 .qsb（开启 BATCHABLE 供 Qt 6 Scene Graph 合批渲染）
-qt_add_shaders(MiaoPic "miaopic_glyph_shaders"
+qt_add_shaders(miaopic_controllers "miaopic_glyph_shaders"
     BATCHABLE
     PREFIX "/qt/qml/MiaoPic"
     BASE "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -271,25 +299,30 @@ qt_add_shaders(MiaoPic "miaopic_glyph_shaders"
         shaders/hdr_image.frag
         shaders/board_bg.vert
         shaders/board_bg.frag
+        shaders/icon_tint.frag
+        shaders/crisp_text.vert
+        shaders/crisp_text.frag
 )
 
 # 编译 QML ShaderEffect 专用单通道 SDF 圆角裁切、严格蒙版与玻璃高光着色器
-qt_add_shaders(MiaoPic "miaopic_effect_shaders"
+qt_add_shaders(miaopic_controllers "miaopic_effect_shaders"
     PREFIX "/qt/qml/MiaoPic"
     BASE "${CMAKE_CURRENT_SOURCE_DIR}"
     FILES
         shaders/rounded_clip.frag
         shaders/alpha_mask.frag
         shaders/vertical_fade.frag
+        shaders/folder_back.frag
+        shaders/folder_blur_h.frag
+        shaders/folder_glass_front.frag
         shaders/folder_sheet.frag
         shaders/glass_shadow.frag
         shaders/glass_rim.frag
         shaders/checker_bg.frag
-        shaders/icon_tint.frag
 )
 
 # 嵌入多分辨率应用图标（neon-ai-cat），供左上角标题栏、任务栏与 Alt+Tab 高分无损显示
-qt_add_resources(MiaoPic "miaopic_app_icons"
+qt_add_resources(miaopic_controllers "miaopic_app_icons"
     PREFIX "/qt/qml/MiaoPic"
     BASE "${CMAKE_CURRENT_SOURCE_DIR}/resources"
     FILES
@@ -302,20 +335,45 @@ qt_add_resources(MiaoPic "miaopic_app_icons"
         resources/icons/app-icon-256.png
 )
 
-target_include_directories(MiaoPic PRIVATE
+target_include_directories(miaopic_controllers PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/app"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/controllers"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/items"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/platform"
 )
 
-target_link_libraries(MiaoPic PRIVATE
+target_link_libraries(miaopic_controllers PUBLIC
     Qt6::Core
     Qt6::Gui
+    Qt6::Qml
     Qt6::Quick
     Qt6::QuickControls2
     Qt6::QuickDialogs2
     miaopic_providers
+)
+
+if(MSVC)
+    target_compile_options(miaopic_controllers PRIVATE /W4 /utf-8)
+else()
+    target_compile_options(miaopic_controllers PRIVATE -Wall -Wextra)
+endif()
+
+# ---- Qt 6 Quick 桌面主程序 ----
+set(_miaopic_app_sources
+    src/main.cpp
+)
+if(WIN32)
+    list(APPEND _miaopic_app_sources resources/miaopic.rc)
+endif()
+
+qt_add_executable(MiaoPic
+    ${_miaopic_app_sources}
+)
+
+target_link_libraries(MiaoPic PRIVATE
+    miaopic_controllers
+    miaopic_controllersplugin
 )
 
 if(MSVC)
@@ -326,17 +384,6 @@ endif()
 
 set_target_properties(MiaoPic PROPERTIES
     WIN32_EXECUTABLE TRUE
-)
-
-# 复制 Rust FFI 动态库与官方插件 Sidecar 二进制到可执行文件同级目录
-add_custom_command(TARGET MiaoPic POST_BUILD
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-        "${MIAOPIC_FFI_DLL}"
-        "$<TARGET_FILE_DIR:MiaoPic>"
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-        "${MIAOPIC_PLUGIN_SIDECAR}"
-        "$<TARGET_FILE_DIR:MiaoPic>"
-    COMMENT "Copying miaopic_ffi.dll and miaopic-plugin-sidecar next to MiaoPic.exe"
 )
 
 # 自动部署 Qt 运行时（发布态）或在开发态生成 qt.conf 指向本地 Qt SDK 插件/QML 路径
@@ -367,355 +414,59 @@ if(WIN32)
     endif()
 endif()
 
-# ---- C++ / FFI 集成单元测试与压测 ----
+# ---- C++ / FFI 集成单元测试、压测与独立 UI 烟测 ----
 if(MIAOPIC_BUILD_TESTS)
     get_target_property(_qt_qmake_location Qt6::qmake IMPORTED_LOCATION)
     get_filename_component(_qt_bin_dir "${_qt_qmake_location}" DIRECTORY)
 
-    qt_add_executable(BridgeTest
-        tests/BridgeTest.cpp
-        src/controllers/EngineController.h
-        src/controllers/EngineController.cpp
-    )
-    target_include_directories(BridgeTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_link_libraries(BridgeTest PRIVATE Qt6::Core Qt6::Qml Qt6::Test miaopic_bridge)
-    if(MSVC)
-        target_compile_options(BridgeTest PRIVATE /W4 /utf-8)
-    endif()
-    add_custom_command(TARGET BridgeTest POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${MIAOPIC_FFI_DLL}" "$<TARGET_FILE_DIR:BridgeTest>"
-    )
-    add_test(NAME BridgeTest COMMAND BridgeTest)
+    function(miaopic_add_unit_test target_name source_file)
+        qt_add_executable(${target_name} "${source_file}")
+        target_link_libraries(${target_name} PRIVATE Qt6::Test ${ARGN})
+        if(MSVC)
+            target_compile_options(${target_name} PRIVATE /W4 /utf-8)
+        else()
+            target_compile_options(${target_name} PRIVATE -Wall -Wextra)
+        endif()
+        add_test(NAME ${target_name} COMMAND ${target_name})
+    endfunction()
 
-    qt_add_executable(MediaProviderTest
-        tests/MediaProviderTest.cpp
-    )
-    target_include_directories(MediaProviderTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_link_libraries(MediaProviderTest PRIVATE Qt6::Core Qt6::Gui Qt6::Quick Qt6::Test miaopic_providers)
-    if(MSVC)
-        target_compile_options(MediaProviderTest PRIVATE /W4 /utf-8)
-    endif()
-    add_custom_command(TARGET MediaProviderTest POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${MIAOPIC_FFI_DLL}" "$<TARGET_FILE_DIR:MediaProviderTest>"
-    )
-    add_test(NAME MediaProviderTest COMMAND MediaProviderTest)
+    miaopic_add_unit_test(BridgeTest tests/BridgeTest.cpp miaopic_controllers)
+    miaopic_add_unit_test(MediaProviderTest tests/MediaProviderTest.cpp miaopic_providers)
+    miaopic_add_unit_test(LayoutBenchmarkTest tests/LayoutBenchmarkTest.cpp miaopic_bridge)
+    miaopic_add_unit_test(AppShellTest tests/AppShellTest.cpp miaopic_controllers)
+    miaopic_add_unit_test(LibraryImportTest tests/LibraryImportTest.cpp miaopic_controllers)
+    miaopic_add_unit_test(OrganizeTest tests/OrganizeTest.cpp miaopic_controllers)
+    miaopic_add_unit_test(SearchSmartFolderTest tests/SearchSmartFolderTest.cpp miaopic_controllers)
+    miaopic_add_unit_test(LightboxTransferTest tests/LightboxTransferTest.cpp miaopic_controllers)
+    miaopic_add_unit_test(BoardTest tests/BoardTest.cpp miaopic_controllers)
+    miaopic_add_unit_test(PluginTest tests/PluginTest.cpp miaopic_controllers)
+    miaopic_add_unit_test(SyncLibraryTest tests/SyncLibraryTest.cpp miaopic_controllers)
+    miaopic_add_unit_test(AssetContextTest tests/AssetContextTest.cpp miaopic_controllers)
 
-    qt_add_executable(LayoutBenchmarkTest
-        tests/LayoutBenchmarkTest.cpp
-        src/layout/MasonrySourceBase.h
-        src/controllers/MasonryLabController.h
-        src/controllers/MasonryLabController.cpp
+    # 独立端到端 UI 烟测二进制（已彻底剥离出生产版 MiaoPic.exe）
+    qt_add_executable(MiaoPicSmokeTest tests/SmokeTest.cpp)
+    target_link_libraries(MiaoPicSmokeTest PRIVATE
+        miaopic_controllers
+        miaopic_controllersplugin
     )
-    target_include_directories(LayoutBenchmarkTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_link_libraries(LayoutBenchmarkTest PRIVATE Qt6::Core Qt6::Qml Qt6::Test miaopic_bridge)
     if(MSVC)
-        target_compile_options(LayoutBenchmarkTest PRIVATE /W4 /utf-8)
+        target_compile_options(MiaoPicSmokeTest PRIVATE /W4 /utf-8)
+    else()
+        target_compile_options(MiaoPicSmokeTest PRIVATE -Wall -Wextra)
     endif()
-    add_custom_command(TARGET LayoutBenchmarkTest POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${MIAOPIC_FFI_DLL}" "$<TARGET_FILE_DIR:LayoutBenchmarkTest>"
-    )
-    add_test(NAME LayoutBenchmarkTest COMMAND LayoutBenchmarkTest)
-
-    qt_add_executable(AppShellTest
-        tests/AppShellTest.cpp
-        src/platform/HdrDisplayMonitor.h
-        src/platform/HdrDisplayMonitor.cpp
-        src/controllers/AppShellController.h
-        src/controllers/AppShellController.cpp
-    )
-    target_include_directories(AppShellTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_link_libraries(AppShellTest PRIVATE Qt6::Core Qt6::Gui Qt6::Quick Qt6::Test miaopic_providers)
-    if(MSVC)
-        target_compile_options(AppShellTest PRIVATE /W4 /utf-8)
-    endif()
-    add_custom_command(TARGET AppShellTest POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${MIAOPIC_FFI_DLL}" "$<TARGET_FILE_DIR:AppShellTest>"
-    )
-    add_test(NAME AppShellTest COMMAND AppShellTest)
-
-    qt_add_executable(LibraryImportTest
-        tests/LibraryImportTest.cpp
-        src/layout/MasonrySourceBase.h
-        src/platform/HdrDisplayMonitor.h
-        src/platform/HdrDisplayMonitor.cpp
-        src/controllers/AppShellController.h
-        src/controllers/AppShellController.cpp
-        src/controllers/EngineController.h
-        src/controllers/EngineController.cpp
-        src/controllers/LibraryController.h
-        src/controllers/LibraryController.cpp
-        src/controllers/LibraryControllerOps.cpp
-        src/controllers/LibraryControllerFilters.cpp
-        src/controllers/ImportController.h
-        src/controllers/ImportController.cpp
-        src/controllers/ImportClipboard.cpp
-    )
-    target_include_directories(LibraryImportTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_link_libraries(LibraryImportTest PRIVATE Qt6::Core Qt6::Gui Qt6::Quick Qt6::Test miaopic_providers)
-    if(MSVC)
-        target_compile_options(LibraryImportTest PRIVATE /W4 /utf-8)
-    endif()
-    add_custom_command(TARGET LibraryImportTest POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${MIAOPIC_FFI_DLL}" "$<TARGET_FILE_DIR:LibraryImportTest>"
-    )
-    add_test(NAME LibraryImportTest COMMAND LibraryImportTest)
-
-    qt_add_executable(OrganizeTest
-        tests/OrganizeTest.cpp
-        src/layout/MasonrySourceBase.h
-        src/platform/HdrDisplayMonitor.h
-        src/platform/HdrDisplayMonitor.cpp
-        src/controllers/AppShellController.h
-        src/controllers/AppShellController.cpp
-        src/controllers/EngineController.h
-        src/controllers/EngineController.cpp
-        src/controllers/LibraryController.h
-        src/controllers/LibraryController.cpp
-        src/controllers/LibraryControllerOps.cpp
-        src/controllers/LibraryControllerFilters.cpp
-        src/controllers/ImportController.h
-        src/controllers/ImportController.cpp
-        src/controllers/ImportClipboard.cpp
-        src/controllers/OrganizeController.h
-        src/controllers/OrganizeController.cpp
-        src/controllers/OrganizeControllerOps.cpp
-    )
-    target_include_directories(OrganizeTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_link_libraries(OrganizeTest PRIVATE Qt6::Core Qt6::Gui Qt6::Quick Qt6::Test miaopic_providers)
-    if(MSVC)
-        target_compile_options(OrganizeTest PRIVATE /W4 /utf-8)
-    endif()
-    add_custom_command(TARGET OrganizeTest POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${MIAOPIC_FFI_DLL}" "$<TARGET_FILE_DIR:OrganizeTest>"
-    )
-    add_test(NAME OrganizeTest COMMAND OrganizeTest)
-
-    qt_add_executable(SearchSmartFolderTest
-        tests/SearchSmartFolderTest.cpp
-        src/layout/MasonrySourceBase.h
-        src/platform/HdrDisplayMonitor.h
-        src/platform/HdrDisplayMonitor.cpp
-        src/controllers/AppShellController.h
-        src/controllers/AppShellController.cpp
-        src/controllers/EngineController.h
-        src/controllers/EngineController.cpp
-        src/controllers/LibraryController.h
-        src/controllers/LibraryController.cpp
-        src/controllers/LibraryControllerOps.cpp
-        src/controllers/LibraryControllerFilters.cpp
-        src/controllers/ImportController.h
-        src/controllers/ImportController.cpp
-        src/controllers/ImportClipboard.cpp
-        src/controllers/OrganizeController.h
-        src/controllers/OrganizeController.cpp
-        src/controllers/OrganizeControllerOps.cpp
-        src/controllers/SearchController.h
-        src/controllers/SearchController.cpp
-    )
-    target_include_directories(SearchSmartFolderTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_link_libraries(SearchSmartFolderTest PRIVATE Qt6::Core Qt6::Gui Qt6::Quick Qt6::Test miaopic_providers)
-    if(MSVC)
-        target_compile_options(SearchSmartFolderTest PRIVATE /W4 /utf-8)
-    endif()
-    add_custom_command(TARGET SearchSmartFolderTest POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${MIAOPIC_FFI_DLL}" "$<TARGET_FILE_DIR:SearchSmartFolderTest>"
-    )
-    add_test(NAME SearchSmartFolderTest COMMAND SearchSmartFolderTest)
-
-    qt_add_executable(LightboxTransferTest
-        tests/LightboxTransferTest.cpp
-        src/layout/MasonrySourceBase.h
-        src/platform/HdrDisplayMonitor.h
-        src/platform/HdrDisplayMonitor.cpp
-        src/controllers/AppShellController.h
-        src/controllers/AppShellController.cpp
-        src/controllers/EngineController.h
-        src/controllers/EngineController.cpp
-        src/controllers/LibraryController.h
-        src/controllers/LibraryController.cpp
-        src/controllers/LibraryControllerOps.cpp
-        src/controllers/LibraryControllerFilters.cpp
-        src/controllers/ImportController.h
-        src/controllers/ImportController.cpp
-        src/controllers/ImportClipboard.cpp
-        src/controllers/MasonryLabController.h
-        src/controllers/MasonryLabController.cpp
-        src/controllers/TransferController.h
-        src/controllers/TransferController.cpp
-        src/items/MasonryViewportItem.h
-        src/items/MasonryViewportItem.cpp
-        src/items/MasonryViewportSelection.cpp
-    )
-    target_include_directories(LightboxTransferTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_link_libraries(LightboxTransferTest PRIVATE Qt6::Core Qt6::Gui Qt6::Quick Qt6::Test miaopic_providers)
-    if(MSVC)
-        target_compile_options(LightboxTransferTest PRIVATE /W4 /utf-8)
-    endif()
-    add_custom_command(TARGET LightboxTransferTest POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${MIAOPIC_FFI_DLL}" "$<TARGET_FILE_DIR:LightboxTransferTest>"
-    )
-    add_test(NAME LightboxTransferTest COMMAND LightboxTransferTest)
-
-    qt_add_executable(BoardTest
-        tests/BoardTest.cpp
-        src/layout/MasonrySourceBase.h
-        src/platform/HdrDisplayMonitor.h
-        src/platform/HdrDisplayMonitor.cpp
-        src/controllers/AppShellController.h
-        src/controllers/AppShellController.cpp
-        src/controllers/EngineController.h
-        src/controllers/EngineController.cpp
-        src/controllers/LibraryController.h
-        src/controllers/LibraryController.cpp
-        src/controllers/LibraryControllerOps.cpp
-        src/controllers/LibraryControllerFilters.cpp
-        src/controllers/ImportController.h
-        src/controllers/ImportController.cpp
-        src/controllers/ImportClipboard.cpp
-        src/controllers/OrganizeController.h
-        src/controllers/OrganizeController.cpp
-        src/controllers/OrganizeControllerOps.cpp
-        src/controllers/BoardController.h
-        src/controllers/BoardController.cpp
-        src/controllers/BoardControllerOps.cpp
-        src/controllers/BoardControllerGeo.cpp
-        src/controllers/BoardControllerStyle.cpp
-    )
-    target_include_directories(BoardTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_link_libraries(BoardTest PRIVATE Qt6::Core Qt6::Gui Qt6::Quick Qt6::Test miaopic_providers)
-    if(MSVC)
-        target_compile_options(BoardTest PRIVATE /W4 /utf-8)
-    endif()
-    add_custom_command(TARGET BoardTest POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${MIAOPIC_FFI_DLL}" "$<TARGET_FILE_DIR:BoardTest>"
-    )
-    add_test(NAME BoardTest COMMAND BoardTest)
-
-    qt_add_executable(PluginTest
-        tests/PluginTest.cpp
-        src/layout/MasonrySourceBase.h
-        src/platform/HdrDisplayMonitor.h
-        src/platform/HdrDisplayMonitor.cpp
-        src/controllers/AppShellController.h
-        src/controllers/AppShellController.cpp
-        src/controllers/EngineController.h
-        src/controllers/EngineController.cpp
-        src/controllers/LibraryController.h
-        src/controllers/LibraryController.cpp
-        src/controllers/LibraryControllerOps.cpp
-        src/controllers/LibraryControllerFilters.cpp
-        src/controllers/ImportController.h
-        src/controllers/ImportController.cpp
-        src/controllers/ImportClipboard.cpp
-        src/controllers/OrganizeController.h
-        src/controllers/OrganizeController.cpp
-        src/controllers/OrganizeControllerOps.cpp
-        src/controllers/PluginController.h
-        src/controllers/PluginController.cpp
-        src/controllers/PluginControllerOps.cpp
-        src/controllers/PluginControllerImport.cpp
-    )
-    target_include_directories(PluginTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_link_libraries(PluginTest PRIVATE Qt6::Core Qt6::Gui Qt6::Quick Qt6::Test miaopic_providers)
-    if(MSVC)
-        target_compile_options(PluginTest PRIVATE /W4 /utf-8)
-    endif()
-    add_custom_command(TARGET PluginTest POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${MIAOPIC_FFI_DLL}" "$<TARGET_FILE_DIR:PluginTest>"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${MIAOPIC_PLUGIN_SIDECAR}" "$<TARGET_FILE_DIR:PluginTest>"
-    )
-    add_test(NAME PluginTest COMMAND PluginTest)
-
-    qt_add_executable(SyncLibraryTest
-        tests/SyncLibraryTest.cpp
-        src/layout/MasonrySourceBase.h
-        src/platform/HdrDisplayMonitor.h
-        src/platform/HdrDisplayMonitor.cpp
-        src/controllers/AppShellController.h
-        src/controllers/AppShellController.cpp
-        src/controllers/EngineController.h
-        src/controllers/EngineController.cpp
-        src/controllers/LibraryController.h
-        src/controllers/LibraryController.cpp
-        src/controllers/LibraryControllerOps.cpp
-        src/controllers/LibraryControllerFilters.cpp
-        src/controllers/ImportController.h
-        src/controllers/ImportController.cpp
-        src/controllers/ImportClipboard.cpp
-        src/controllers/OrganizeController.h
-        src/controllers/OrganizeController.cpp
-        src/controllers/OrganizeControllerOps.cpp
-        src/controllers/BoardController.h
-        src/controllers/BoardController.cpp
-        src/controllers/BoardControllerOps.cpp
-        src/controllers/BoardControllerGeo.cpp
-        src/controllers/BoardControllerStyle.cpp
-        src/controllers/SyncController.h
-        src/controllers/SyncController.cpp
-        src/controllers/SyncControllerOps.cpp
-    )
-    target_include_directories(SyncLibraryTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_link_libraries(SyncLibraryTest PRIVATE Qt6::Core Qt6::Gui Qt6::Quick Qt6::Test miaopic_providers)
-    if(MSVC)
-        target_compile_options(SyncLibraryTest PRIVATE /W4 /utf-8)
-    endif()
-    add_custom_command(TARGET SyncLibraryTest POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${MIAOPIC_FFI_DLL}" "$<TARGET_FILE_DIR:SyncLibraryTest>"
-    )
-    add_test(NAME SyncLibraryTest COMMAND SyncLibraryTest)
-
-    qt_add_executable(AssetContextTest
-        tests/AssetContextTest.cpp
-        src/layout/MasonrySourceBase.h
-        src/platform/HdrDisplayMonitor.h
-        src/platform/HdrDisplayMonitor.cpp
-        src/controllers/AppShellController.h
-        src/controllers/AppShellController.cpp
-        src/controllers/EngineController.h
-        src/controllers/EngineController.cpp
-        src/controllers/LibraryController.h
-        src/controllers/LibraryController.cpp
-        src/controllers/LibraryControllerOps.cpp
-        src/controllers/LibraryControllerFilters.cpp
-        src/controllers/ImportController.h
-        src/controllers/ImportController.cpp
-        src/controllers/ImportClipboard.cpp
-        src/controllers/OrganizeController.h
-        src/controllers/OrganizeController.cpp
-        src/controllers/OrganizeControllerOps.cpp
-        src/controllers/BoardController.h
-        src/controllers/BoardController.cpp
-        src/controllers/BoardControllerOps.cpp
-        src/controllers/BoardControllerGeo.cpp
-        src/controllers/BoardControllerStyle.cpp
-        src/controllers/PluginController.h
-        src/controllers/PluginController.cpp
-        src/controllers/PluginControllerOps.cpp
-        src/controllers/PluginControllerImport.cpp
-        src/controllers/AssetContextController.h
-        src/controllers/AssetContextController.cpp
-        src/controllers/AssetContextControllerOps.cpp
-        src/controllers/StudioController.h
-        src/controllers/StudioController.cpp
-    )
-    target_include_directories(AssetContextTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_link_libraries(AssetContextTest PRIVATE Qt6::Core Qt6::Gui Qt6::Quick Qt6::Test miaopic_providers)
-    if(MSVC)
-        target_compile_options(AssetContextTest PRIVATE /W4 /utf-8)
-    endif()
-    add_custom_command(TARGET AssetContextTest POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${MIAOPIC_FFI_DLL}" "$<TARGET_FILE_DIR:AssetContextTest>"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${MIAOPIC_PLUGIN_SIDECAR}" "$<TARGET_FILE_DIR:AssetContextTest>"
-    )
-    add_test(NAME AssetContextTest COMMAND AssetContextTest)
+    add_test(NAME MiaoPicSmokeTest COMMAND MiaoPicSmokeTest)
 
     if(WIN32)
         set_tests_properties(BridgeTest LayoutBenchmarkTest PROPERTIES
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_qt_bin_dir}"
         )
-        set_tests_properties(MediaProviderTest AppShellTest LibraryImportTest OrganizeTest SearchSmartFolderTest LightboxTransferTest BoardTest PluginTest SyncLibraryTest AssetContextTest PROPERTIES
-            ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
-            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_qt_bin_dir}"
+        set_tests_properties(
+            MediaProviderTest AppShellTest LibraryImportTest OrganizeTest
+            SearchSmartFolderTest LightboxTransferTest BoardTest PluginTest
+            SyncLibraryTest AssetContextTest MiaoPicSmokeTest
+            PROPERTIES
+                ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_qt_bin_dir}"
         )
     endif()
 endif()

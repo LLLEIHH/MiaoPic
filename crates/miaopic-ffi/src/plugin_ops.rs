@@ -6,8 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use miaopic_core::db::conn::{Db, OpenMode};
-use miaopic_core::db::plugin_store;
+use miaopic_core::db::{plugin_store, pool};
 use miaopic_core::media::magick;
 use miaopic_core::plugin::{
     discover_plugins, load_merged_plugin_settings, run_plugin_action, DiscoveredPlugin,
@@ -226,29 +225,26 @@ pub(crate) fn plugin_list_sync(request_json: &str, db_path: Option<&Path>) -> Mi
 
     // 若库中保存了用户自定义的 ImageMagick 配置，在首次列出插件时自动恢复
     if let Some(dbp) = db_path {
-        if let Ok(db) = Db::open(dbp, OpenMode::ReadOnly) {
-            if let Ok(Some(cfg_raw)) =
-                plugin_store::kv_get(db.conn(), "miaopic.format-imagemagick", "config")
-            {
-                if let Ok(cfg) = serde_json::from_str::<Value>(&cfg_raw) {
-                    let up = cfg
-                        .get("userPath")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(PathBuf::from);
-                    let mc = cfg
-                        .get("maxConcurrency")
-                        .and_then(Value::as_u64)
-                        .map(|v| v as usize);
-                    let im_dir = discovered
-                        .iter()
-                        .find(|p| p.manifest.id == "miaopic.format-imagemagick")
-                        .map(|p| p.plugin_dir.as_path());
-                    let _ = magick::register_global(up.as_deref(), im_dir, mc);
-                }
+        if let Ok(Some(cfg_raw)) = pool::with_ro(dbp, |db| {
+            plugin_store::kv_get(db.conn(), "miaopic.format-imagemagick", "config")
+        }) {
+            if let Ok(cfg) = serde_json::from_str::<Value>(&cfg_raw) {
+                let up = cfg
+                    .get("userPath")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from);
+                let mc = cfg
+                    .get("maxConcurrency")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize);
+                let im_dir = discovered
+                    .iter()
+                    .find(|p| p.manifest.id == "miaopic.format-imagemagick")
+                    .map(|p| p.plugin_dir.as_path());
+                let _ = magick::register_global(up.as_deref(), im_dir, mc);
             }
-            let _ = db.close();
         }
     }
 
@@ -321,6 +317,7 @@ pub(crate) fn plugin_run_action_with_req_id(
         extra_options: req.options,
         cancel_token,
         progress_cb: None,
+        log_cb: None,
     };
 
     let run_res = run_plugin_action(&plugin, &req.action_id, &req.asset_ids, db_path, &opts);
@@ -345,12 +342,9 @@ pub(crate) fn plugin_run_action_with_req_id(
 }
 
 pub(crate) fn plugin_asset_meta_sync(db_path: &Path, asset_id: &str) -> MiaoFfiResult {
-    let db = match Db::open(db_path, OpenMode::ReadOnly) {
-        Ok(d) => d,
-        Err(err) => return MiaoFfiResult::from_core_error(&err),
-    };
-    let res = plugin_store::meta_list_for_asset(db.conn(), asset_id, None);
-    let _ = db.close();
+    let res = pool::with_ro(db_path, |db| {
+        plugin_store::meta_list_for_asset(db.conn(), asset_id, None)
+    });
     match res {
         Ok(rows) => {
             let items: Vec<Value> = rows
@@ -406,20 +400,19 @@ pub(crate) fn plugin_configure_magick_sync(
 
     if let Some(dbp) = db_path {
         if !miaopic_core::db::sync_safety::is_current_read_only() {
-            if let Ok(db) = Db::open(dbp, OpenMode::ReadWrite) {
-                let cfg_str = json!({
-                    "userPath": req.user_path.unwrap_or_default(),
-                    "maxConcurrency": status.max_concurrency,
-                })
-                .to_string();
-                let _ = plugin_store::kv_set(
+            let cfg_str = json!({
+                "userPath": req.user_path.unwrap_or_default(),
+                "maxConcurrency": status.max_concurrency,
+            })
+            .to_string();
+            let _ = pool::with_rw(dbp, |db| {
+                plugin_store::kv_set(
                     db.conn(),
                     "miaopic.format-imagemagick",
                     "config",
                     &cfg_str,
-                );
-                let _ = db.close();
-            }
+                )
+            });
         }
     }
 
@@ -436,12 +429,9 @@ pub(crate) fn plugin_cleanup_data_sync(db_path: &Path, plugin_id: &str) -> MiaoF
     if let Some(ro) = guard_writable() {
         return ro;
     }
-    let mut db = match Db::open(db_path, OpenMode::ReadWrite) {
-        Ok(d) => d,
-        Err(err) => return MiaoFfiResult::from_core_error(&err),
-    };
-    let res = plugin_store::cleanup_plugin_data(db.conn_mut(), plugin_id);
-    let _ = db.close();
+    let res = pool::with_rw(db_path, |db| {
+        plugin_store::cleanup_plugin_data(db.conn_mut(), plugin_id)
+    });
     match res {
         Ok(r) => json_ok(&json!({
             "pluginId": plugin_id,

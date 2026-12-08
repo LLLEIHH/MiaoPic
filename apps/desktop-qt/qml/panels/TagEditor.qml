@@ -94,11 +94,11 @@ ColumnLayout {
                         elideRight: true
                     }
 
-                    Text {
+                    MText {
                         visible: !editorRoot.readOnly
                         text: "×"
                         color: rmArea.containsMouse ? Theme.statusError : Theme.textMuted
-                        font.pixelSize: Theme.fontSizeXs
+                        fontSize: Theme.fontSizeXs
 
                         MouseArea {
                             id: rmArea

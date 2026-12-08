@@ -80,11 +80,11 @@ ColumnLayout {
                         elideRight: true
                     }
 
-                    Text {
+                    MText {
                         visible: !foldersRoot.readOnly
                         text: "×"
                         color: fRmMouse.containsMouse ? Theme.statusError : Theme.textMuted
-                        font.pixelSize: Theme.fontSizeXs
+                        fontSize: Theme.fontSizeXs
 
                         MouseArea {
                             id: fRmMouse

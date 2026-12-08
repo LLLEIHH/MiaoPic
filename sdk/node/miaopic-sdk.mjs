@@ -149,30 +149,102 @@ export class HostClient {
     this._queue = lineQueue;
     this._output = output;
     this._nextId = 100;
+    this._pending = new Map();
+    this._pumping = false;
   }
 
   _writeFrame(obj) {
     this._output.write(`${JSON.stringify(obj)}\n`);
   }
 
-  async call(method, params = {}) {
+  _rejectAllPending(err) {
+    const entries = [...this._pending.values()];
+    this._pending.clear();
+    for (const waiter of entries) {
+      waiter.reject(err);
+    }
+  }
+
+  _ensurePump() {
+    if (this._pumping) return;
+    this._pumping = true;
+    (async () => {
+      try {
+        while (this._pending.size > 0) {
+          const raw = await this._queue.nextLine();
+          if (raw === null) {
+            this._rejectAllPending(
+              new HostRpcError(RPC_ERR_INTERNAL, '宿主管道在等待响应时提前关闭')
+            );
+            break;
+          }
+          const trimmed = raw.trim();
+          if (!trimmed) continue;
+          let resp;
+          try {
+            resp = JSON.parse(trimmed);
+          } catch (parseErr) {
+            this._rejectAllPending(
+              new HostRpcError(
+                RPC_ERR_PARSE,
+                `解析宿主响应帧失败: ${String(parseErr?.message ?? parseErr)}`
+              )
+            );
+            break;
+          }
+          const respId = resp?.id;
+          const waiter = this._pending.get(respId);
+          if (!waiter) {
+            // 若仅存在单个待决请求但 id 不匹配，立即拒绝以避免永久挂起
+            if (this._pending.size === 1) {
+              const [[expectedId, single]] = this._pending.entries();
+              this._pending.delete(expectedId);
+              single.reject(
+                new HostRpcError(
+                  RPC_ERR_INTERNAL,
+                  `宿主响应 id 不匹配: expected ${expectedId}, got ${respId}`
+                )
+              );
+            }
+            continue;
+          }
+          this._pending.delete(respId);
+          if (resp.error) {
+            waiter.reject(
+              new HostRpcError(resp.error.code ?? RPC_ERR_INTERNAL, resp.error.message ?? '')
+            );
+          } else {
+            waiter.resolve(resp.result);
+          }
+        }
+      } catch (err) {
+        this._rejectAllPending(
+          err instanceof HostRpcError
+            ? err
+            : new HostRpcError(RPC_ERR_INTERNAL, String(err?.message ?? err))
+        );
+      } finally {
+        this._pumping = false;
+        if (this._pending.size > 0 && !this._queue.closed) {
+          this._ensurePump();
+        }
+      }
+    })();
+  }
+
+  call(method, params = {}) {
     const id = this._nextId++;
-    this._writeFrame({ jsonrpc: JSONRPC_VERSION, id, method, params });
-    const raw = await this._queue.nextLine();
-    if (raw === null) {
-      throw new HostRpcError(RPC_ERR_INTERNAL, '宿主管道在等待响应时提前关闭');
-    }
-    const resp = JSON.parse(raw.trim());
-    if (resp.id !== id) {
-      throw new HostRpcError(
-        RPC_ERR_INTERNAL,
-        `宿主响应 id 不匹配: expected ${id}, got ${resp.id}`
-      );
-    }
-    if (resp.error) {
-      throw new HostRpcError(resp.error.code ?? RPC_ERR_INTERNAL, resp.error.message ?? '');
-    }
-    return resp.result;
+    return new Promise((resolve, reject) => {
+      this._pending.set(id, { resolve, reject });
+      try {
+        this._writeFrame({ jsonrpc: JSONRPC_VERSION, id, method, params });
+      } catch (err) {
+        this._pending.delete(id);
+        reject(err);
+        return;
+      }
+      this._ensurePump();
+    });
   }
 
   notify(method, params = {}) {
@@ -311,11 +383,14 @@ export class MiaoPlugin {
   async run(input = process.stdin, output = process.stdout) {
     const queue = new LineQueue(input);
     const client = new HostClient(queue, output);
+    let reqId = null;
+    let parsedReq = false;
     try {
       const raw = await queue.nextLine();
       if (raw === null) return;
       const req = JSON.parse(raw.trim());
-      const reqId = req.id ?? 1;
+      reqId = req.id ?? 1;
+      parsedReq = true;
 
       if (req.method !== 'action.run') {
         client._writeFrame({
@@ -370,11 +445,12 @@ export class MiaoPlugin {
       }
       client._writeFrame({ jsonrpc: JSONRPC_VERSION, id: reqId, result: payload });
     } catch (err) {
-      const code = err instanceof HostRpcError ? err.code : -32000;
+      const code =
+        err instanceof HostRpcError ? err.code : !parsedReq ? RPC_ERR_PARSE : -32000;
       const message = err instanceof HostRpcError ? err.rpcMessage : String(err?.message ?? err);
       client._writeFrame({
         jsonrpc: JSONRPC_VERSION,
-        id: 1,
+        id: reqId,
         error: { code, message },
       });
     } finally {

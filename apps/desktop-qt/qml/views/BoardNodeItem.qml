@@ -9,7 +9,33 @@ Item {
 
     property bool omniBarFocusContainer: true
     property bool boardActive: true
-    required property var nodeData
+    required property string nodeId
+    required property string nodeType
+    required property real wx
+    required property real wy
+    required property real nodeWidth
+    required property real nodeHeight
+    required property real nodeRotation
+    required property string title
+    required property string nodeText
+    required property real fontSize
+    required property bool bold
+    required property bool italic
+    required property bool underline
+    required property int fontWeight
+    required property string textColor
+    required property string bgColor
+    required property real bgOpacity
+    required property real bgRadius
+    required property string thumbUrl
+    required property string previewUrl
+    required property string fileUrl
+    required property string assetExt
+    required property real naturalWidth
+    required property real naturalHeight
+    required property string fileName
+    required property bool isOffline
+    required property bool missingAsset
     property real viewportX: 0.0
     property real viewportY: 0.0
     property real viewportWidth: 1920.0
@@ -21,25 +47,18 @@ Item {
     signal marqueeUpdated(bool active, real sx, real sy, real sw, real sh)
     signal marqueeCommitted(real sx, real sy, real sw, real sh, bool additive, string excludeFrameId)
 
-    readonly property string nodeId: String(nodeData.id || "")
-    readonly property string nodeType: String(nodeData.nodeType || "image")
     readonly property bool isFrame: nodeType === "frame"
     readonly property bool isImage: nodeType === "image"
     readonly property bool isText: nodeType === "text"
     readonly property bool isSelected: BoardController.selectedNodeIds.indexOf(nodeRoot.nodeId) >= 0
-    readonly property bool isMissingAsset: nodeData.missingAsset === true
-    readonly property bool isOffline: nodeData.isOffline === true
+    readonly property bool isMissingAsset: nodeRoot.missingAsset
 
-    readonly property real worldX: Number(nodeData.wx || 0)
-    readonly property real worldY: Number(nodeData.wy || 0)
-    readonly property real worldWidth: Math.max(40, Number(nodeData.width || 200))
-    readonly property real worldHeight: Math.max(40, Number(nodeData.height || 200))
+    readonly property real worldX: nodeRoot.wx
+    readonly property real worldY: nodeRoot.wy
+    readonly property real worldWidth: Math.max(40, nodeRoot.nodeWidth)
+    readonly property real worldHeight: Math.max(40, nodeRoot.nodeHeight)
 
-    readonly property string thumbUrl: nodeData.thumbUrl ? String(nodeData.thumbUrl) : ""
-    readonly property string previewUrl: nodeData.previewUrl ? String(nodeData.previewUrl) : ""
-    readonly property string fileUrl: nodeData.fileUrl ? String(nodeData.fileUrl) : ""
-    readonly property string assetExt: nodeData.ext ? String(nodeData.ext).toLowerCase() : ""
-    readonly property real naturalMaxEdge: Math.max(Number(nodeData.naturalWidth || 0), Number(nodeData.naturalHeight || 0))
+    readonly property real naturalMaxEdge: Math.max(nodeRoot.naturalWidth, nodeRoot.naturalHeight)
     readonly property bool isQtNativeRaster: assetExt === "png" || assetExt === "jpg" || assetExt === "jpeg"
         || assetExt === "webp" || assetExt === "bmp"
 
@@ -63,24 +82,21 @@ Item {
     readonly property real frameHeaderHeight: Math.max(20, Math.round(28 * nodeRoot.canvasZoom))
     readonly property bool isPlainImage: nodeRoot.isImage && !nodeRoot.isMissingAsset && !nodeRoot.isOffline
 
-    // 文字样式与文字底框属性（均由 Rust props_json 持久化并支持 Undo/Redo）
-    readonly property real textFontSize: (nodeData.fontSize !== undefined)
-        ? Math.max(8, Math.min(200, Number(nodeData.fontSize))) : Theme.fontSizeMd
-    readonly property bool textBold: nodeData.bold === true
-    readonly property bool textItalic: nodeData.italic === true
-    readonly property bool textUnderline: nodeData.underline === true
-    readonly property int textRawWeight: (nodeData.fontWeight !== undefined) ? Number(nodeData.fontWeight) : 0
+    // 文字样式与文字底框属性（直接绑定独立 Role，60fps 调样式零无关绑定重算）
+    readonly property real textFontSize: Math.max(8, Math.min(200, nodeRoot.fontSize))
+    readonly property bool textBold: nodeRoot.bold
+    readonly property bool textItalic: nodeRoot.italic
+    readonly property bool textUnderline: nodeRoot.underline
+    readonly property int textRawWeight: nodeRoot.fontWeight
     readonly property int effectiveTextWeight: nodeRoot.textRawWeight > 0
         ? Math.max(100, Math.min(900, nodeRoot.textRawWeight))
         : (nodeRoot.textBold ? 700 : Theme.weightRegular)
-    readonly property string textColorStr: nodeData.textColor ? String(nodeData.textColor) : ""
+    readonly property string textColorStr: nodeRoot.textColor
     readonly property color effectiveTextColor: nodeRoot.textColorStr.length > 0 ? nodeRoot.textColorStr : Theme.textBody
-    readonly property string textBgColorStr: nodeData.bgColor ? String(nodeData.bgColor) : ""
+    readonly property string textBgColorStr: nodeRoot.bgColor
     readonly property color effectiveTextBgBase: nodeRoot.textBgColorStr.length > 0 ? nodeRoot.textBgColorStr : Theme.bgElevated
-    readonly property real textBgOpacity: (nodeData.bgOpacity !== undefined)
-        ? Math.max(0.0, Math.min(1.0, Number(nodeData.bgOpacity))) : 1.0
-    readonly property real textBgRadius: (nodeData.bgRadius !== undefined)
-        ? Math.max(0.0, Math.min(64.0, Number(nodeData.bgRadius))) : Theme.radiusSm
+    readonly property real textBgOpacity: Math.max(0.0, Math.min(1.0, nodeRoot.bgOpacity))
+    readonly property real textBgRadius: Math.max(0.0, Math.min(64.0, nodeRoot.bgRadius))
 
     // 图片实际渲染矩形（严格紧贴 PreserveAspectFit 后的图片像素，确保选中边框、点击热区与缩放手柄严丝合缝）
     readonly property real contentW: {
@@ -88,8 +104,8 @@ Item {
         if (ultraImg.visible && ultraImg.paintedWidth > 0 && ultraImg.paintedHeight > 0) return ultraImg.paintedWidth
         if (previewImg.visible && previewImg.paintedWidth > 0 && previewImg.paintedHeight > 0) return previewImg.paintedWidth
         if (thumbImg.status === Image.Ready && thumbImg.paintedWidth > 0 && thumbImg.paintedHeight > 0) return thumbImg.paintedWidth
-        const nw = Number(nodeData.naturalWidth || 0)
-        const nh = Number(nodeData.naturalHeight || 0)
+        const nw = nodeRoot.naturalWidth
+        const nh = nodeRoot.naturalHeight
         if (nw > 0 && nh > 0 && nodeRoot.width > 0 && nodeRoot.height > 0) {
             const aspect = nw / nh
             const boxAspect = nodeRoot.width / nodeRoot.height
@@ -102,8 +118,8 @@ Item {
         if (ultraImg.visible && ultraImg.paintedWidth > 0 && ultraImg.paintedHeight > 0) return ultraImg.paintedHeight
         if (previewImg.visible && previewImg.paintedWidth > 0 && previewImg.paintedHeight > 0) return previewImg.paintedHeight
         if (thumbImg.status === Image.Ready && thumbImg.paintedWidth > 0 && thumbImg.paintedHeight > 0) return thumbImg.paintedHeight
-        const nw = Number(nodeData.naturalWidth || 0)
-        const nh = Number(nodeData.naturalHeight || 0)
+        const nw = nodeRoot.naturalWidth
+        const nh = nodeRoot.naturalHeight
         if (nw > 0 && nh > 0 && nodeRoot.width > 0 && nodeRoot.height > 0) {
             const aspect = nw / nh
             const boxAspect = nodeRoot.width / nodeRoot.height
@@ -120,17 +136,17 @@ Item {
     y: nodeRoot.viewportY + nodeRoot.worldY * nodeRoot.canvasZoom
     width: Math.max(8, nodeRoot.worldWidth * nodeRoot.canvasZoom)
     height: Math.max(8, nodeRoot.worldHeight * nodeRoot.canvasZoom)
-    rotation: Number(nodeData.rotation || 0)
+    rotation: nodeRoot.nodeRotation
 
     function startEdit(): void {
         if (LibraryController.readOnly || (!nodeRoot.isFrame && !nodeRoot.isText)) return
         nodeRoot.editingText = true
         if (nodeRoot.isFrame) {
-            frameTitleInput.text = String(nodeRoot.nodeData.title || "小画板")
+            frameTitleInput.text = nodeRoot.title.length > 0 ? nodeRoot.title : "小画板"
             frameTitleInput.forceActiveFocus()
             frameTitleInput.selectAll()
         } else {
-            textNoteEdit.text = String(nodeRoot.nodeData.text || "")
+            textNoteEdit.text = nodeRoot.nodeText
             textNoteEdit.forceActiveFocus()
         }
     }
@@ -230,7 +246,7 @@ Item {
                 transformOrigin: Item.TopLeft
                 scale: nodeRoot.liveTextScale
                 verticalAlignment: Qt.AlignVCenter
-                text: String(nodeRoot.nodeData.title || "小画板")
+                text: nodeRoot.title.length > 0 ? nodeRoot.title : "小画板"
                 color: Theme.textEmphasis
                 fontSize: Math.max(6, Math.min(120, Theme.fontSizeMd * nodeRoot.effectiveTextZoom))
                 fontWeight: Theme.weightEmphasis
@@ -334,7 +350,7 @@ Item {
             MText {
                 Layout.fillWidth: true
                 horizontalAlignment: Qt.AlignHCenter
-                text: nodeRoot.isMissingAsset ? "节点已安全降级为占位符" : String(nodeRoot.nodeData.fileName || "")
+                text: nodeRoot.isMissingAsset ? "节点已安全降级为占位符" : nodeRoot.fileName
                 color: Theme.textMuted
                 fontSize: Math.max(8, Math.min(28, Theme.fontSizeXs * nodeRoot.effectiveTextZoom))
                 wrap: true
@@ -431,7 +447,7 @@ Item {
             transformOrigin: Item.TopLeft
             scale: nodeRoot.liveTextScale
             verticalAlignment: Qt.AlignTop
-            text: String(nodeRoot.nodeData.text || "双击编辑文字注释...")
+            text: nodeRoot.nodeText.length > 0 ? nodeRoot.nodeText : "双击编辑文字注释..."
             color: nodeRoot.effectiveTextColor
             fontSize: Math.max(6, Math.min(320, nodeRoot.textFontSize * nodeRoot.effectiveTextZoom))
             fontWeight: nodeRoot.effectiveTextWeight

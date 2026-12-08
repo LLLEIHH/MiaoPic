@@ -4,9 +4,9 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
-use std::thread;
+use std::thread::{self, JoinHandle};
 
-use crate::archive::{extract_payload, verify_payload_crc, ArchiveTrailer};
+use crate::archive::{extract_payload, uninstall_by_manifest, verify_payload_crc, ArchiveTrailer};
 use crate::state::{InstallStep, APP_VERSION};
 use crate::win_sys::{
     create_shortcuts, delete_uninstall_registry, remove_shortcuts, write_uninstall_registry,
@@ -34,9 +34,9 @@ pub fn spawn_install_worker(
     desktop: bool,
     start_menu: bool,
     cancel: Arc<AtomicBool>,
-) -> Receiver<WorkerEvent> {
+) -> (Receiver<WorkerEvent>, JoinHandle<()>) {
     let (tx, rx): (Sender<WorkerEvent>, Receiver<WorkerEvent>) = mpsc::channel();
-    thread::spawn(move || {
+    let handle = thread::spawn(move || {
         let run = || -> Result<(), String> {
             verify_payload_crc(&exe_path, &trailer, &cancel, |r| {
                 let _ = tx.send(WorkerEvent::Step(
@@ -51,7 +51,7 @@ pub fn spawn_install_worker(
                 0.12,
                 "准备释放 MiaoPic 核心文件...".into(),
             ));
-            extract_payload(&exe_path, &trailer, &dest_dir, &cancel, |p| {
+            let _installed = extract_payload(&exe_path, &trailer, &dest_dir, &cancel, |p| {
                 let ratio = if p.total_bytes > 0 {
                     (p.extracted_bytes as f32 / p.total_bytes as f32).clamp(0.0, 1.0)
                 } else {
@@ -93,12 +93,12 @@ pub fn spawn_install_worker(
             }
         }
     });
-    rx
+    (rx, handle)
 }
 
-pub fn spawn_uninstall_worker(dir: PathBuf) -> Receiver<WorkerEvent> {
+pub fn spawn_uninstall_worker(dir: PathBuf) -> (Receiver<WorkerEvent>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
+    let handle = thread::spawn(move || {
         remove_shortcuts();
         let _ = tx.send(WorkerEvent::Step(
             InstallStep::Register,
@@ -109,22 +109,10 @@ pub fn spawn_uninstall_worker(dir: PathBuf) -> Receiver<WorkerEvent> {
         let _ = tx.send(WorkerEvent::Step(
             InstallStep::Extract,
             0.85,
-            "正在清理程序文件...".into(),
+            "正在按安装清单精准清理程序文件...".into(),
         ));
-        if let Ok(read) = std::fs::read_dir(&dir) {
-            for entry in read.flatten() {
-                let p = entry.path();
-                if p.file_name().and_then(|n| n.to_str()) == Some("Uninstall MiaoPic.exe") {
-                    continue;
-                }
-                if p.is_dir() {
-                    let _ = std::fs::remove_dir_all(&p);
-                } else {
-                    let _ = std::fs::remove_file(&p);
-                }
-            }
-        }
+        let _ = uninstall_by_manifest(&dir);
         let _ = tx.send(WorkerEvent::DoneUninstall);
     });
-    rx
+    (rx, handle)
 }

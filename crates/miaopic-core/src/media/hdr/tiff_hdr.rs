@@ -20,6 +20,9 @@ use super::math::{
 };
 use super::{HdrKind, HdrLinearImage, HdrMetadata};
 
+const MAX_TIFF_HDR_DIM: u32 = 16_384;
+const MAX_TIFF_HDR_PIXELS: usize = 100_000_000;
+
 /// 快速探测 TIFF 是否为 HDR（浮点样本或 PQ/HLG ICC）。
 pub fn probe_tiff_hdr(bytes: &[u8]) -> Option<HdrMetadata> {
     let mut dec = Decoder::new(Cursor::new(bytes)).ok()?;
@@ -89,6 +92,18 @@ pub fn decode_tiff_hdr(bytes: &[u8]) -> MiaoResult<Option<HdrLinearImage>> {
     let pixel_count = (w as usize)
         .checked_mul(h as usize)
         .ok_or_else(|| MiaoError::DecodeFailed("TIFF 尺寸溢出".into()))?;
+    if pixel_count == 0
+        || pixel_count > MAX_TIFF_HDR_PIXELS
+        || w > MAX_TIFF_HDR_DIM
+        || h > MAX_TIFF_HDR_DIM
+    {
+        return Err(MiaoError::DecodeFailed(format!(
+            "HDR TIFF 尺寸非法或超限：{w}×{h}（上限 {MAX_TIFF_HDR_DIM}×{MAX_TIFF_HDR_DIM} / {MAX_TIFF_HDR_PIXELS} 像素）"
+        )));
+    }
+    let total_floats = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| MiaoError::DecodeFailed("HDR TIFF 像素缓冲溢出".into()))?;
 
     let decoded = dec
         .read_image()
@@ -106,7 +121,7 @@ pub fn decode_tiff_hdr(bytes: &[u8]) -> MiaoResult<Option<HdrLinearImage>> {
         }
     };
 
-    let mut rgba_f32 = vec![0.0f32; pixel_count * 4];
+    let mut rgba_f32 = vec![0.0f32; total_floats];
     let (bit_depth, is_linear_float) = match decoded {
         DecodingResult::F32(buf) => {
             fill_rgba_f32(&buf, channels, pixel_count, &mut rgba_f32, |v| v);

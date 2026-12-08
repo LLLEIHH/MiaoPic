@@ -504,3 +504,27 @@
             "共享素材应仅保留在其他文件夹中"
         );
     }
+
+    #[test]
+    fn asset_counts_and_delete_plan_exclude_trashed_assets() {
+        let (_tmp, db) = setup();
+        let parent = create(db.conn(), None, "父目录").unwrap();
+        let child = create(db.conn(), Some(&parent.id), "子目录").unwrap();
+        let (_r1, live_a) = seed_root_and_asset(&db, "live.png");
+        let (_r2, trashed_a) = seed_root_and_asset(&db, "trashed.png");
+
+        assign_assets(db.conn(), &parent.id, std::slice::from_ref(&live_a)).unwrap();
+        assign_assets(db.conn(), &child.id, std::slice::from_ref(&trashed_a)).unwrap();
+
+        db.conn()
+            .execute("UPDATE assets SET is_trashed = 1 WHERE id = ?1", [&trashed_a])
+            .unwrap();
+
+        assert_eq!(asset_count(db.conn(), &parent.id).unwrap(), 1);
+        assert_eq!(asset_count(db.conn(), &child.id).unwrap(), 0, "回收站素材不得计入直属计数");
+        assert_eq!(asset_count_recursive(db.conn(), &parent.id).unwrap(), 1, "回收站素材不得计入递归计数");
+
+        let plan = plan_delete_with_assets(db.conn(), &parent.id).unwrap();
+        assert_eq!(plan.exclusive_assets.len(), 1);
+        assert_eq!(plan.exclusive_assets[0].id, live_a);
+    }

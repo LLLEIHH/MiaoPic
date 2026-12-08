@@ -36,8 +36,8 @@ pub(crate) fn apply(spec: &mut QuerySpec, conn: &Connection, ast: &SearchAst) ->
         apply_date(spec, date)?;
     }
 
-    for c in &ast.colors {
-        apply_color(spec, c)?;
+    if !ast.colors.is_empty() {
+        apply_colors(spec, conn, &ast.colors)?;
     }
 
     for ef in &ast.ext_filters {
@@ -50,7 +50,7 @@ pub(crate) fn apply(spec: &mut QuerySpec, conn: &Connection, ast: &SearchAst) ->
             let n1 = spec.bind(Box::new(expr.clone()));
             let n2 = spec.bind(Box::new(expr));
             spec.push_condition(format!(
-                "(a.id IN (SELECT asset_id FROM assets_fts WHERE assets_fts MATCH ?{n1}) \
+                "(a.rowid IN (SELECT rowid FROM assets_fts WHERE assets_fts MATCH ?{n1}) \
                  OR EXISTS (SELECT 1 FROM board_nodes bn \
                             WHERE bn.asset_id = a.id \
                               AND bn.board_id IN (SELECT board_id FROM board_text_fts WHERE board_text_fts MATCH ?{n2})))"
@@ -58,7 +58,7 @@ pub(crate) fn apply(spec: &mut QuerySpec, conn: &Connection, ast: &SearchAst) ->
         } else {
             let n = spec.bind(Box::new(expr));
             spec.push_condition(format!(
-                "a.id IN (SELECT asset_id FROM assets_fts WHERE assets_fts MATCH ?{n})"
+                "a.rowid IN (SELECT rowid FROM assets_fts WHERE assets_fts MATCH ?{n})"
             ));
         }
     }
@@ -171,9 +171,13 @@ fn apply_ratio(spec: &mut QuerySpec, op: Op, raw: &str) -> MiaoResult<()> {
     Ok(())
 }
 
-/// 文件格式（`F`）。
+/// 文件格式（`F`）：统一展开常见别名（`JPG`/`JPEG`/`JFIF`、`TIF`/`TIFF`、`HEIF`/`HEIC`、`PSD`/`PSB`、`RAW`、`HDR`）。
 fn apply_format(spec: &mut QuerySpec, op: Op, raw: &str) -> MiaoResult<()> {
-    let exts = split_list(raw, true);
+    let raw_exts = split_list(raw, true);
+    if raw_exts.is_empty() {
+        return Err(MiaoError::QuerySyntax("F 后缺少格式名".into()));
+    }
+    let exts = crate::db::query_spec::expand_format_aliases(&raw_exts);
     if exts.is_empty() {
         return Err(MiaoError::QuerySyntax("F 后缺少格式名".into()));
     }
@@ -266,7 +270,7 @@ fn apply_hdr(spec: &mut QuerySpec, op: Op, raw: &str) -> MiaoResult<()> {
     Ok(())
 }
 
-use super::sql_ext::{apply_color, apply_date, apply_star, apply_tag, split_list};
+use super::sql_ext::{apply_colors, apply_date, apply_star, apply_tag, split_list};
 
 #[cfg(test)]
 #[path = "sql_tests.rs"]

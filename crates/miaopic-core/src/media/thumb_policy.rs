@@ -372,6 +372,24 @@ pub fn recommended_worker_threads() -> usize {
     cpus.div_ceil(2).clamp(2, 6)
 }
 
+/// 进程级一次性初始化全局 Rayon 线程池，将其收敛至 `clamp(N_CPU / 2, 2, 6)`，
+/// 避免默认按全逻辑核数（16~32 线程）衍生与 Qt RHI / ThumbScheduler / Tokio 争抢 CPU 与峰值内存。
+pub fn init_global_rayon_pool() -> usize {
+    use std::sync::OnceLock;
+    static RAYON_THREADS: OnceLock<usize> = OnceLock::new();
+    *RAYON_THREADS.get_or_init(|| {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let threads = (cpus / 2).clamp(2, 6);
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("miaopic-rayon-{i}"))
+            .build_global();
+        rayon::current_num_threads()
+    })
+}
+
 /// 查询当前系统总物理内存（字节）。失败时安全回落 16 GiB。
 pub fn detect_system_memory_bytes() -> u64 {
     const FALLBACK_16G: u64 = 16 * 1024 * 1024 * 1024;

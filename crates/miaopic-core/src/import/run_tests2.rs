@@ -329,3 +329,233 @@ fn preserve_folder_structure_imports_at_root_and_under_parent() {
         .unwrap();
     assert_eq!(nested_sub, 1, "应在 项目A/角色库 下创建 盔甲");
 }
+
+#[test]
+fn managed_keep_duplicate_allocates_unique_rel_path_without_unique_conflict() {
+    let f = Fixture::new("managed-keep");
+    let mut db = f.open_db();
+    let root_id = f.add_root(&db, "managed");
+
+    let p1 = f.write_png("dup1.png", 12, 12, [100, 120, 140, 255]);
+    let p2 = f.write_png("dup2.png", 12, 12, [100, 120, 140, 255]); // 完全相同字节内容
+    let plan = f.scan(vec![
+        p1.to_string_lossy().to_string(),
+        p2.to_string_lossy().to_string(),
+    ]);
+    let opts = ImportOptions {
+        root_path: f.lib_root.clone(),
+        root_id: root_id.clone(),
+        mode: ImportMode::Managed,
+        duplicate_policy: DuplicatePolicy::Keep,
+        target_folder_id: None,
+        preserve_folder_structure: false,
+        copy_to_target_folder: false,
+    };
+
+    let out = run_import(db.conn_mut(), &plan, &opts, None, &NoopSink, "t-keep").unwrap();
+    assert_eq!(out.created, 2, "Keep 策略下两份相同内容文件均应成功入库，不得报 UNIQUE 冲突");
+    assert_eq!(out.failed, 0);
+
+    let mut stmt = db
+        .conn()
+        .prepare("SELECT rel_path FROM assets WHERE root_id = ?1 ORDER BY rel_path")
+        .unwrap();
+    let rels: Vec<String> = stmt
+        .query_map([&root_id], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(rels.len(), 2);
+    assert_ne!(rels[0], rels[1], "两份托管副本必须各自拥有独立 rel_path");
+    assert!(f.lib_root.join(&rels[0]).is_file());
+    assert!(f.lib_root.join(&rels[1]).is_file());
+}
+
+#[test]
+fn indexed_mode_without_copy_rejects_files_outside_root() {
+    let f = Fixture::new("indexed-outside");
+    let mut db = f.open_db();
+    let root_id = f.add_root(&db, "indexed");
+
+    // src_root 与 lib_root 是不同目录，不复制直接索引 lib_root 外的文件必须失败报错
+    let outside = f.write_png("escape.png", 8, 8, [1, 2, 3, 255]);
+    let plan = f.scan(vec![outside.to_string_lossy().to_string()]);
+    let opts = ImportOptions {
+        root_path: f.lib_root.clone(),
+        root_id,
+        mode: ImportMode::Indexed,
+        duplicate_policy: DuplicatePolicy::Skip,
+        target_folder_id: None,
+        preserve_folder_structure: false,
+        copy_to_target_folder: false,
+    };
+
+    let out = run_import(db.conn_mut(), &plan, &opts, None, &NoopSink, "t-out").unwrap();
+    assert_eq!(out.created, 0, "库外文件不得剥离盘符写入脏 rel_path");
+    assert_eq!(out.failed, 1);
+    assert!(
+        out.errors.iter().any(|e| e.reason.contains("不在库根目录")),
+        "应报告明确的越界错误原因，实际: {:?}",
+        out.errors
+    );
+}
+
+#[test]
+fn benchmark_import_1000_assets_parallel_pipeline_with_concurrent_ui_reads_zero_busy() {
+    use std::sync::atomic::AtomicUsize;
+
+    const N: usize = 1000;
+    let f = Fixture::new("bench-1000");
+    let db_path = f.lib_root.join("bench1k.db");
+
+    // 初始化库与根目录（走连接池）
+    let (root_id, folder_id) = crate::db::pool::with_rw(&db_path, |db| {
+        crate::db::migrate::migrate(db.conn_mut())?;
+        let rid = crate::db::ids::new_id();
+        let now = crate::db::migrate::now_ms();
+        db.conn()
+            .execute(
+                "INSERT INTO library_roots
+                 (id, name, root_path, volume_id, mode, is_offline, created_at, updated_at)
+                 VALUES (?1,'千图压测库',?2,NULL,'indexed',0,?3,?3)",
+                rusqlite::params![rid, f.src_root.to_string_lossy().as_ref(), now],
+            )
+            .map_err(|e| MiaoError::DbMigration(e.to_string()))?;
+        let folder = crate::db::folders::create(db.conn(), None, "并发读写目录")?;
+        Ok((rid, folder.id))
+    })
+    .unwrap();
+
+    // 预生成 1,000 张唯一内容 PNG
+    for i in 0..N {
+        let r = (i % 251) as u8;
+        let g = ((i / 251) * 47 % 256) as u8;
+        let b = ((i * 13) % 256) as u8;
+        f.write_png(&format!("asset_{i:04}.png"), 16, 16, [r, g, b, 255]);
+    }
+    let plan = f.scan(vec![f.src_root.to_string_lossy().to_string()]);
+    assert_eq!(plan.files.len(), N);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let ro_reads = Arc::new(AtomicUsize::new(0));
+    let rw_writes = Arc::new(AtomicUsize::new(0));
+    let busy_errors = Arc::new(AtomicUsize::new(0));
+
+    // 启动 2 个并发 UI 读线程 + 1 个并发 UI 写线程模拟导入期间用户交互
+    let mut workers = Vec::new();
+    for _ in 0..2 {
+        let p = db_path.clone();
+        let st = Arc::clone(&stop);
+        let cnt = Arc::clone(&ro_reads);
+        let errs = Arc::clone(&busy_errors);
+        workers.push(std::thread::spawn(move || {
+            while !st.load(Ordering::Relaxed) {
+                let res = crate::db::pool::with_ro(&p, |db| {
+                    let q = crate::db::query::AssetQuery {
+                        limit: Some(50),
+                        ..Default::default()
+                    };
+                    let _ = crate::db::query::count_assets(db.conn(), &q)?;
+                    let _ = crate::db::query::query_assets(db.conn(), &q)?;
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => {
+                        cnt.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        eprintln!("[bench-1k] RO error: {e}");
+                        errs.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }));
+    }
+    {
+        let p = db_path.clone();
+        let fid = folder_id.clone();
+        let st = Arc::clone(&stop);
+        let cnt = Arc::clone(&rw_writes);
+        let errs = Arc::clone(&busy_errors);
+        workers.push(std::thread::spawn(move || {
+            let mut n = 0usize;
+            while !st.load(Ordering::Relaxed) {
+                n += 1;
+                let res = crate::db::pool::with_rw(&p, |db| {
+                    crate::db::folders::rename(db.conn(), &fid, &format!("并发目录-{n}"))
+                });
+                match res {
+                    Ok(()) => {
+                        cnt.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        eprintln!("[bench-1k] RW error: {e}");
+                        errs.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }));
+    }
+
+    let opts = ImportOptions {
+        root_path: f.src_root.clone(),
+        root_id,
+        mode: ImportMode::Indexed,
+        duplicate_policy: DuplicatePolicy::Skip,
+        target_folder_id: Some(folder_id),
+        preserve_folder_structure: false,
+        copy_to_target_folder: false,
+    };
+    let out = run_import_pooled(&db_path, &plan, &opts, None, &NoopSink, "bench-1k").unwrap();
+
+    stop.store(true, Ordering::Relaxed);
+    for h in workers {
+        h.join().unwrap();
+    }
+
+    let ro_ok = ro_reads.load(Ordering::Relaxed);
+    let rw_ok = rw_writes.load(Ordering::Relaxed);
+    let busy = busy_errors.load(Ordering::Relaxed);
+    let throughput = (N as f64) / (out.elapsed_ms.max(1) as f64 / 1000.0);
+    eprintln!(
+        "[bench-1k] imported={}/{} in {} ms ({:.1} assets/s), concurrent RO={}, concurrent RW={}, busy_errors={}",
+        out.created, N, out.elapsed_ms, throughput, ro_ok, rw_ok, busy
+    );
+
+    assert_eq!(out.created, N);
+    assert_eq!(out.failed, 0);
+    assert_eq!(out.duplicates, 0);
+    assert_eq!(busy, 0, "千图并行导入期间并发读写绝不得出现 SQLITE_BUSY");
+    assert!(ro_ok > 0, "导入期间并发 UI 读取应正常穿插执行");
+
+    // 校验 dHash(phash)、主色调与 rowid 对齐 FTS 均已一次性落库
+    crate::db::pool::with_ro(&db_path, |db| {
+        let phash_cnt: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM assets WHERE phash IS NOT NULL", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(phash_cnt as usize, N, "导入应顺带写入全部 1000 张图的 dHash");
+
+        let aligned_fts: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM assets a JOIN assets_fts f ON f.rowid = a.rowid AND f.asset_id = a.id",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(aligned_fts as usize, N, "全部 1000 条 FTS 行必须严格对齐 assets.rowid");
+
+        let color_assets: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(DISTINCT asset_id) FROM asset_colors", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(color_assets as usize, N, "全部 1000 张图均应写入主色调");
+        Ok(())
+    })
+    .unwrap();
+
+    crate::db::pool::evict(&db_path);
+}
+

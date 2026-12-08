@@ -17,7 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::params;
 
-use crate::db::{Db, OpenMode};
+use crate::db::pool;
 
 use super::cache::CacheStore;
 use super::decode;
@@ -331,27 +331,28 @@ fn process_prewarm_item(
 }
 
 fn load_prewarm_candidates(db_path: &Path) -> Vec<PrewarmCandidate> {
-    let Ok(db) = Db::open(db_path, OpenMode::ReadOnly) else {
-        return Vec::new();
-    };
-    let Ok(mut stmt) = db.conn().prepare(
-        "SELECT a.id, a.file_hash, a.mtime_ms
-         FROM assets a
-         WHERE a.is_trashed = 0 AND a.is_offline = 0 AND a.file_hash != ''
-         ORDER BY a.imported_at DESC",
-    ) else {
-        return Vec::new();
-    };
-    let Ok(rows) = stmt.query_map(params![], |r| {
-        Ok(PrewarmCandidate {
-            asset_id: r.get(0)?,
-            file_hash: r.get(1)?,
-            mtime_ms: r.get(2)?,
-        })
-    }) else {
-        return Vec::new();
-    };
-    rows.flatten().collect()
+    pool::with_ro(db_path, |db| {
+        let mut stmt = db
+            .conn()
+            .prepare(
+                "SELECT a.id, a.file_hash, a.mtime_ms
+                 FROM assets a
+                 WHERE a.is_trashed = 0 AND a.is_offline = 0 AND a.file_hash != ''
+                 ORDER BY a.imported_at DESC",
+            )
+            .map_err(|e| crate::error::MiaoError::DbMigration(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![], |r| {
+                Ok(PrewarmCandidate {
+                    asset_id: r.get(0)?,
+                    file_hash: r.get(1)?,
+                    mtime_ms: r.get(2)?,
+                })
+            })
+            .map_err(|e| crate::error::MiaoError::DbMigration(e.to_string()))?;
+        Ok(rows.flatten().collect())
+    })
+    .unwrap_or_default()
 }
 
 fn is_valid_hash(hash: &str) -> bool {

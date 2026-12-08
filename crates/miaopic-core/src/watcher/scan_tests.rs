@@ -450,3 +450,68 @@ fn regular_indexed_root_adds_and_marks_offline_plain_image() {
     .unwrap();
     assert_eq!(restored.restored, 1);
 }
+
+#[test]
+fn removed_folder_with_underscore_does_not_mark_unrelated_folder_offline() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path().join("plain-like");
+    let dir_under = root.join("cat_1");
+    let dir_other = root.join("catX1");
+    std::fs::create_dir_all(&dir_under).unwrap();
+    std::fs::create_dir_all(&dir_other).unwrap();
+
+    let db_path = tmp.path().join("like.db");
+    let mut db = Db::open(&db_path, OpenMode::ReadWrite).unwrap();
+    crate::db::migrate::migrate(db.conn_mut()).unwrap();
+    let root_id = crate::db::ids::new_id();
+    let now = crate::db::migrate::now_ms();
+    db.conn()
+        .execute(
+            "INSERT INTO library_roots
+             (id, name, root_path, volume_id, mode, is_offline, created_at, updated_at)
+             VALUES (?1,'测试索引',?2,NULL,'indexed',0,?3,?3)",
+            params![root_id, root.to_string_lossy(), now],
+        )
+        .unwrap();
+
+    let p1 = dir_under.join("a.png");
+    let p2 = dir_other.join("b.png");
+    let png = crate::media::testdata::solid_png(16, 16, [200, 100, 50, 255]);
+    std::fs::write(&p1, &png).unwrap();
+    std::fs::write(&p2, &png).unwrap();
+
+    let added = apply_changes(
+        db.conn_mut(),
+        &root_id,
+        &root,
+        &[
+            FsChange { kind: ChangeKind::Added, path: p1 },
+            FsChange { kind: ChangeKind::Added, path: p2 },
+        ],
+    )
+    .unwrap();
+    assert_eq!(added.created, 2);
+
+    // 删除 cat_1，验证未转义 LIKE 不会误伤 catX1/b.png
+    let removed = apply_changes(
+        db.conn_mut(),
+        &root_id,
+        &root,
+        &[FsChange {
+            kind: ChangeKind::Removed,
+            path: dir_under,
+        }],
+    )
+    .unwrap();
+    assert_eq!(removed.marked_offline, 1, "只应将 cat_1 下的素材标离线，绝不误伤 catX1");
+    let other_offline: i64 = db
+        .conn()
+        .query_row(
+            "SELECT is_offline FROM assets WHERE root_id = ?1 AND rel_path = 'catX1/b.png'",
+            [&root_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(other_offline, 0);
+}
+

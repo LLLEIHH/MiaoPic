@@ -192,11 +192,53 @@ fn try_parse_universal_meta(text: &str) -> Option<Term> {
     })
 }
 
+/// 校验已注册扩展字段是否允许指定操作符（供 SQL 执行与 FFI 胶囊提示共用）。
+pub fn validate_ext_directive_op(
+    field_key: &str,
+    plugin_id: Option<&str>,
+    value_type: &str,
+    op: Op,
+) -> MiaoResult<()> {
+    let op_str = op.as_char().to_string();
+    if let Some(pid) = plugin_id {
+        let fields = REGISTERED_FIELDS.read();
+        if let Some(reg) = fields
+            .iter()
+            .find(|f| f.plugin_id == pid && f.field_key.eq_ignore_ascii_case(field_key))
+        {
+            if !reg.supported_ops.is_empty() && !reg.supported_ops.iter().any(|s| s == &op_str) {
+                return Err(MiaoError::QuerySyntax(format!(
+                    "{} 不支持操作符 {}（允许: {}）",
+                    field_key,
+                    op_str,
+                    reg.supported_ops.join(" ")
+                )));
+            }
+        }
+    }
+    if value_type == "string" && !matches!(op, Op::Eq | Op::Neq) {
+        return Err(MiaoError::QuerySyntax(format!(
+            "{} 为文本字段，仅支持 = 与 ! 操作符",
+            field_key
+        )));
+    }
+    Ok(())
+}
+
+fn parse_finite_f64(raw: &str) -> Option<f64> {
+    let v: f64 = raw.trim().parse().ok()?;
+    if v.is_finite() {
+        Some(v)
+    } else {
+        None
+    }
+}
+
 fn is_numeric_range(val: &str) -> bool {
     let Some((a, b)) = val.split_once('~') else {
         return false;
     };
-    a.trim().parse::<f64>().is_ok() && b.trim().parse::<f64>().is_ok()
+    parse_finite_f64(a).is_some() && parse_finite_f64(b).is_some()
 }
 
 /// 将单条插件扩展字段条件追加为 `plugin_asset_meta` 参数化 SQL。
@@ -208,8 +250,16 @@ pub(crate) fn apply_ext_filter(spec: &mut QuerySpec, ef: &ExtFilterNode) -> Miao
         )));
     };
 
+    // 校验已注册字段声明的 supported_ops 以及文本字段操作符边界
+    validate_ext_directive_op(&ef.field_key, ef.plugin_id.as_deref(), &ef.value_type, op)?;
+
+    let auto_numeric_eq = ef.value_type == "auto"
+        && matches!(op, Op::Eq | Op::Neq)
+        && parse_finite_f64(&ef.value).is_some();
+
     let use_numeric = ef.value_type == "number"
-        || (ef.value_type == "auto" && matches!(op, Op::Gt | Op::Lt | Op::Range));
+        || (ef.value_type == "auto" && matches!(op, Op::Gt | Op::Lt | Op::Range))
+        || auto_numeric_eq;
 
     let mk_idx = spec.bind(Box::new(ef.meta_key.clone()));
     let plugin_clause = if let Some(pid) = &ef.plugin_id {
@@ -228,21 +278,60 @@ pub(crate) fn apply_ext_filter(spec: &mut QuerySpec, ef: &ExtFilterNode) -> Miao
                         ef.field_key, ef.value
                     ))
                 })?;
-                let lo: f64 = a_s.trim().parse().map_err(|_| {
-                    MiaoError::QuerySyntax(format!("{} 区间下界不是合法数字: {a_s}", ef.field_key))
+                let lo = parse_finite_f64(a_s).ok_or_else(|| {
+                    MiaoError::QuerySyntax(format!("{} 区间下界不是合法有限数字: {a_s}", ef.field_key))
                 })?;
-                let hi: f64 = b_s.trim().parse().map_err(|_| {
-                    MiaoError::QuerySyntax(format!("{} 区间上界不是合法数字: {b_s}", ef.field_key))
+                let hi = parse_finite_f64(b_s).ok_or_else(|| {
+                    MiaoError::QuerySyntax(format!("{} 区间上界不是合法有限数字: {b_s}", ef.field_key))
                 })?;
                 let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
                 let n1 = spec.bind(Box::new(lo));
                 let n2 = spec.bind(Box::new(hi));
-                format!("pm.num_value BETWEEN ?{n1} AND ?{n2}")
+                format!("pm.num_value IS NOT NULL AND pm.num_value BETWEEN ?{n1} AND ?{n2}")
+            }
+            Op::Eq | Op::Neq if auto_numeric_eq => {
+                let num = parse_finite_f64(&ef.value).ok_or_else(|| {
+                    MiaoError::QuerySyntax(format!(
+                        "{} 需要有限数值参数，实际 {:?}",
+                        ef.field_key, ef.value
+                    ))
+                })?;
+                let n = spec.bind(Box::new(num));
+                let exact_text = spec.bind(Box::new(ef.value.trim().to_string()));
+                // 精确数值匹配优先走 num_value；若该元数据仅写了文本数字则按完整等值比较（避免 '%30%' 误中 '300'）
+                format!("(pm.num_value = ?{n} OR (pm.num_value IS NULL AND TRIM(pm.meta_value) = ?{exact_text}))")
+            }
+            Op::Eq | Op::Neq if ef.value.contains(',') => {
+                let mut nums = Vec::new();
+                for part in ef.value.split(',') {
+                    let trimmed = part.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let num = parse_finite_f64(trimmed).ok_or_else(|| {
+                        MiaoError::QuerySyntax(format!(
+                            "{} 需要有限数值参数，实际 {:?}",
+                            ef.field_key, trimmed
+                        ))
+                    })?;
+                    nums.push(num);
+                }
+                if nums.is_empty() {
+                    return Err(MiaoError::QuerySyntax(format!(
+                        "{} 后缺少数值参数",
+                        ef.field_key
+                    )));
+                }
+                let placeholders: Vec<String> = nums
+                    .into_iter()
+                    .map(|v| format!("?{}", spec.bind(Box::new(v))))
+                    .collect();
+                format!("pm.num_value IS NOT NULL AND pm.num_value IN ({})", placeholders.join(","))
             }
             Op::Eq | Op::Gt | Op::Lt | Op::Neq => {
-                let num: f64 = ef.value.trim().parse().map_err(|_| {
+                let num = parse_finite_f64(&ef.value).ok_or_else(|| {
                     MiaoError::QuerySyntax(format!(
-                        "{} 需要数值参数，实际 {:?}",
+                        "{} 需要有限数值参数，实际 {:?}",
                         ef.field_key, ef.value
                     ))
                 })?;
@@ -252,7 +341,7 @@ pub(crate) fn apply_ext_filter(spec: &mut QuerySpec, ef: &ExtFilterNode) -> Miao
                     Op::Lt => "<",
                     _ => "=",
                 };
-                format!("pm.num_value {cmp} ?{n}")
+                format!("pm.num_value IS NOT NULL AND pm.num_value {cmp} ?{n}")
             }
         };
 
@@ -430,6 +519,59 @@ mod tests {
         .unwrap();
         assert_eq!(r3.total, 1);
         assert_eq!(r3.cards[0].id, "a2");
+
+        // 3. 数值等值精确性：插入 steps=300，META:ai.steps=30 绝不得误命中 300
+        session
+            .db()
+            .conn()
+            .execute(
+                "INSERT INTO assets (id,root_id,rel_path,file_name,ext,file_size,file_hash,imported_at,updated_at)
+                 VALUES ('a3','r1','3.png','3.png','png',100,'h3',1,1)",
+                [],
+            )
+            .unwrap();
+        plugin_store::meta_set_batch(
+            session.db_mut().conn_mut(),
+            "miaopic.exif-ai-inspector",
+            "a3",
+            &[PluginMetaUpsert {
+                meta_key: "ai.steps".into(),
+                meta_value: "300".into(),
+                num_value: Some(300.0),
+            }],
+        )
+        .unwrap();
+        let r_exact = search::search(
+            session.db().conn(),
+            &SearchRequest {
+                query_text: "A/META:ai.steps=30".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r_exact.total, 1, "META:ai.steps=30 只能命中 30，绝不得误命中 300");
+        assert_eq!(r_exact.cards[0].id, "a1");
+
+        // 4. 操作符白名单与非法非有限数字校验
+        let err_op = search::search(
+            session.db().conn(),
+            &SearchRequest {
+                query_text: "A/MODEL+sdxl".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_op.code(), crate::error::ERR_QUERY_SYNTAX);
+
+        let err_nan = search::search(
+            session.db().conn(),
+            &SearchRequest {
+                query_text: "A/STEPS+NaN".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_nan.code(), crate::error::ERR_QUERY_SYNTAX);
 
         // 清理全局注册，避免影响其它并行单测
         set_registered_search_fields(Vec::new());

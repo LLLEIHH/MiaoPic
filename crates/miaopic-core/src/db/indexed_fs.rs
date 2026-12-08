@@ -606,6 +606,9 @@ pub fn copy_assets_to_folders(
             created += 1;
         }
     }
+    if created > 0 {
+        crate::color::index::invalidate_conn(conn);
+    }
     Ok(created)
 }
 

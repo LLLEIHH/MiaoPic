@@ -1,40 +1,53 @@
-//! Eagle 扫描结果落库。
+//! Eagle 扫描结果落库：两阶段并行流水线（Stage 1 锁外并发流式 BLAKE3 / 色卡 Lab / FTS 预分词 → Stage 2 短事务批量落库）。
 //!
 //! ## 索引模式（不复制文件）
 //!
-//! `library_roots.mode = 'indexed'`，`root_path` 指向 Eagle 库的**父目录**，
-//! `assets.rel_path` 存相对 POSIX 路径。素材文件留在原处 ——
-//! 用户的 3.5 GB 库不会被复制双份，Eagle 那边继续用也不冲突。
+//! `library_roots.mode = 'indexed'`，`root_path` 指向 Eagle 库的根目录，
+//! `assets.rel_path` 存相对 POSIX 路径。素材文件留在原处，不产生双份拷贝。
 //!
-//! 代价：Eagle 里删掉的文件，MiaoPic 会标记 `is_offline`（由 Step 1.7 的
-//! 扫盘逻辑处理），而不是真的丢数据。
+//! ## 阶段 3 优化要点
 //!
-//! ## 为什么仍然算全内容哈希
-//!
-//! 缓存键 = 源文件 BLAKE3（`media/router.rs`）。若为赶速度用
-//! `eagle_id` 之类弱标识做缓存键，Eagle 里替换同名文件后会看到过期缩略图。
-//! 实测整库哈希约 20 秒（3.5 GB），相对于「导入一次」完全可接受，
-//! 不值得为省几十秒牺牲正确性。
-//!
-//! ## 事务策略
-//!
-//! 每 200 条提交一次（对齐 AGENTS.md 四.2 的批量导入约定）。
-//! 单事务 3700 条在 WAL 模式下虽然也能完成，但会长时间持有写锁，
-//! 期间任何并发读取都会被阻塞。
+//! - 文件流式 BLAKE3 哈希（64 KB 分块，零整文件堆分配）、色卡 Lab 转换与 jieba 预分词全部在
+//!   受限 Rayon 线程池并发执行，绝不占住 SQLite 写锁；
+//! - 补齐 Eagle `star` 星级评分写入 `assets.rating`；
+//! - 文件夹 `sort_order` 改由 `db::fractional::between` 安全生成，避免 `"0000000000"` 无法前插；
+//! - 批量导入走 `db::fts::insert_new_row_tokenized` 直插（跳过全表 `DELETE`）与内存标签缓存。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use rayon::prelude::*;
 use rusqlite::{params, Connection};
 
 use crate::error::{MiaoError, MiaoResult};
 use crate::import::types::{CancelToken, ImportProgress, ImportStatus, NoopSink, ProgressSink};
-use crate::media::cache::content_hash;
+use crate::media::cache::content_hash_file;
 
 use super::parse::{EagleFolder, EagleItem, EagleLibraryScan};
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+trait EagleDbAccess {
+    fn with_rw<T>(&mut self, f: impl FnOnce(&mut Connection) -> MiaoResult<T>) -> MiaoResult<T>;
+}
+
+struct DirectConn<'a>(&'a mut Connection);
+
+impl EagleDbAccess for DirectConn<'_> {
+    fn with_rw<T>(&mut self, f: impl FnOnce(&mut Connection) -> MiaoResult<T>) -> MiaoResult<T> {
+        f(self.0)
+    }
+}
+
+struct PooledDb<'a>(&'a Path);
+
+impl EagleDbAccess for PooledDb<'_> {
+    fn with_rw<T>(&mut self, f: impl FnOnce(&mut Connection) -> MiaoResult<T>) -> MiaoResult<T> {
+        crate::db::pool::with_rw(self.0, |db| f(db.conn_mut()))
+    }
+}
 
 /// 导入选项。
 #[derive(Debug, Clone)]
@@ -79,6 +92,44 @@ pub struct ImportOutcome {
     pub elapsed_ms: u128,
 }
 
+struct PreparedEagleColor {
+    rank: i64,
+    hex: String,
+    lab_l: f64,
+    lab_a: f64,
+    lab_b: f64,
+    ratio: f64,
+}
+
+struct PreparedEagleItem {
+    asset_id: String,
+    rel_path: String,
+    file_name: String,
+    ext: String,
+    file_size: i64,
+    hash: String,
+    width: i64,
+    height: i64,
+    aspect_ratio: f64,
+    rating: i64,
+    annotation: String,
+    source_url: String,
+    mtime_ms: i64,
+    folder_ids: Vec<String>,
+    tags: Vec<String>,
+    colors: Vec<PreparedEagleColor>,
+    fts_fn_tok: String,
+    fts_note_tok: String,
+    fts_tags_tok: String,
+}
+
+enum PreparedEagleStage {
+    Ready(Box<PreparedEagleItem>),
+    SkippedDeleted,
+    SkippedInvalid,
+    Cancelled,
+}
+
 /// 把扫描结果写入数据库。
 ///
 /// 调用方需保证 `conn` 已是可写连接且 schema 已迁移。
@@ -90,9 +141,34 @@ pub fn import_library(
     import_library_with_progress(conn, scan, opts, None, &NoopSink, "")
 }
 
-/// 支持取消令牌与 100ms 节流进度推送的 Eagle 库导入入口。
+/// 支持取消令牌与 100ms 节流进度推送的 Eagle 库导入入口（直接连接版本）。
 pub fn import_library_with_progress(
     conn: &mut Connection,
+    scan: &EagleLibraryScan,
+    opts: &ImportOptions,
+    cancel: Option<CancelToken>,
+    sink: &dyn ProgressSink,
+    task_id: &str,
+) -> MiaoResult<ImportOutcome> {
+    let mut access = DirectConn(conn);
+    import_library_inner(&mut access, scan, opts, cancel, sink, task_id)
+}
+
+/// 走全局 `db::pool` 的 Eagle 导入入口：Stage 1 并发哈希/分词完全不占 `pool.rw` 锁。
+pub fn import_library_pooled(
+    db_path: &Path,
+    scan: &EagleLibraryScan,
+    opts: &ImportOptions,
+    cancel: Option<CancelToken>,
+    sink: &dyn ProgressSink,
+    task_id: &str,
+) -> MiaoResult<ImportOutcome> {
+    let mut access = PooledDb(db_path);
+    import_library_inner(&mut access, scan, opts, cancel, sink, task_id)
+}
+
+fn import_library_inner(
+    db: &mut impl EagleDbAccess,
     scan: &EagleLibraryScan,
     opts: &ImportOptions,
     cancel: Option<CancelToken>,
@@ -118,29 +194,42 @@ pub fn import_library_with_progress(
     // root_path 指向 `<Name>.library`，rel_path 以 `images/...` 开头。
     let root_path = scan.library_dir.to_string_lossy().to_string();
     let now = crate::db::migrate::now_ms();
-
     outcome.root_id = crate::db::ids::new_id();
-    conn.execute(
-        "INSERT INTO library_roots (id, name, root_path, volume_id, mode, is_offline, created_at, updated_at)
-         VALUES (?1, ?2, ?3, NULL, 'indexed', 0, ?4, ?4)",
-        params![outcome.root_id, opts.display_name, root_path, now],
-    )
-    .map_err(db_err)?;
 
-    let mut folder_by_index: Vec<String> = Vec::with_capacity(scan.folders.len());
-    let mut folder_by_eagle: std::collections::HashMap<&str, String> =
-        std::collections::HashMap::with_capacity(scan.folders.len());
-    for f in &scan.folders {
-        let new_id = insert_folder(conn, f, &folder_by_index, now)?;
-        folder_by_index.push(new_id.clone());
-        folder_by_eagle.insert(f.eagle_id.as_str(), new_id);
-        outcome.folders_created += 1;
-    }
+    // ---- 1) 单事务写入 library_roots 与全部 Eagle 文件夹（安全 fractional sort_order）----
+    let folder_by_eagle: HashMap<String, String> = db.with_rw(|conn| {
+        let tx = conn.transaction().map_err(db_err)?;
+        tx.execute(
+            "INSERT INTO library_roots (id, name, root_path, volume_id, mode, is_offline, created_at, updated_at)
+             VALUES (?1, ?2, ?3, NULL, 'indexed', 0, ?4, ?4)",
+            params![outcome.root_id, opts.display_name, root_path, now],
+        )
+        .map_err(db_err)?;
 
-    // ---- 2) 素材（分批提交 + 取消保留已提交批次 + 100ms 进度节流）----
+        let mut folder_by_index: Vec<(String, String)> = Vec::with_capacity(scan.folders.len());
+        let mut by_eagle: HashMap<String, String> = HashMap::with_capacity(scan.folders.len());
+        let mut last_sort_by_parent: HashMap<Option<usize>, String> = HashMap::new();
+
+        for f in &scan.folders {
+            let prev_sort = last_sort_by_parent.get(&f.parent).map(String::as_str);
+            let sort_order = crate::db::fractional::between(prev_sort, None)?;
+            last_sort_by_parent.insert(f.parent, sort_order.clone());
+
+            let (new_id, full_path) =
+                insert_folder(&tx, f, &folder_by_index, &sort_order, now)?;
+            folder_by_index.push((new_id.clone(), full_path));
+            by_eagle.insert(f.eagle_id.clone(), new_id);
+            outcome.folders_created += 1;
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(by_eagle)
+    })?;
+
+    // ---- 2) 素材两阶段流水线（Stage 1 锁外并发流式哈希+Lab+分词 → Stage 2 短事务落库）----
     let batch_size = opts.batch_size.max(1);
     let mut processed = 0usize;
     let mut last_emit = Instant::now() - PROGRESS_INTERVAL;
+    let mut tag_cache: HashMap<String, String> = HashMap::new();
 
     for chunk in scan.items.chunks(batch_size) {
         if cancel.as_ref().is_some_and(|t| t.load(Ordering::Relaxed)) {
@@ -148,125 +237,180 @@ pub fn import_library_with_progress(
             break;
         }
 
-        let tx = conn.transaction().map_err(db_err)?;
-        for item in chunk {
-            if cancel.as_ref().is_some_and(|t| t.load(Ordering::Relaxed)) {
-                outcome.cancelled = true;
-                break;
-            }
-            processed += 1;
-            if item.is_deleted && !opts.include_deleted {
-                outcome.assets_skipped_deleted += 1;
-                continue;
-            }
+        let cancel_ref = cancel.as_ref();
+        let include_deleted = opts.include_deleted;
+        let lib_dir = &scan.library_dir;
 
-            let bytes = match std::fs::read(&item.file_path) {
-                Ok(b) => b,
-                Err(e) => {
+        // Stage 1：受限 Rayon 并发预处理（零 DB 锁、64 KB 流式哈希零整文件堆分配）
+        let prepared: Vec<PreparedEagleStage> = crate::import::run::import_thread_pool().install(|| {
+            chunk
+                .par_iter()
+                .map(|item| {
+                    if cancel_ref.is_some_and(|t| t.load(Ordering::Relaxed)) {
+                        return PreparedEagleStage::Cancelled;
+                    }
+                    if item.is_deleted && !include_deleted {
+                        return PreparedEagleStage::SkippedDeleted;
+                    }
+                    prepare_eagle_item(item, lib_dir, &folder_by_eagle, now)
+                })
+                .collect()
+        });
+
+        let mut chunk_cancelled = false;
+        let mut ready_items: Vec<PreparedEagleItem> = Vec::with_capacity(chunk.len());
+        for st in prepared {
+            match st {
+                PreparedEagleStage::Ready(p) => {
+                    processed += 1;
+                    ready_items.push(*p);
+                }
+                PreparedEagleStage::SkippedDeleted => {
+                    processed += 1;
+                    outcome.assets_skipped_deleted += 1;
+                }
+                PreparedEagleStage::SkippedInvalid => {
+                    processed += 1;
                     outcome.assets_skipped_invalid += 1;
-                    eprintln!(
-                        "[eagle] 跳过 {}（{}）: {e}",
-                        item.eagle_id,
-                        item.file_path.display()
-                    );
-                    continue;
                 }
-            };
-            let hash = content_hash(&bytes);
-            drop(bytes);
-
-            let asset_id = crate::db::ids::new_id();
-            let rel_path = rel_path_of(&scan.library_dir, &item.file_path);
-            let file_name = item
-                .file_path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| item.name.clone());
-
-            let (aspect, w, h) = normalize_dims(item.width, item.height);
-            let mtime = if item.mtime_ms > 0 { item.mtime_ms } else { now };
-
-            tx.execute(
-                "INSERT INTO assets
-                 (id, root_id, rel_path, file_name, ext, file_size, file_hash,
-                  natural_width, natural_height, aspect_ratio,
-                  color_mode, bit_depth, rating, note, source_url,
-                  is_offline, is_trashed, mtime_ms, imported_at, updated_at, hlc_ts)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'RGB',8,0,?11,?12,0,0,?13,?14,?14,'')",
-                params![
-                    asset_id,
-                    outcome.root_id,
-                    rel_path,
-                    file_name,
-                    item.ext,
-                    item.file_size,
-                    hash,
-                    w,
-                    h,
-                    aspect,
-                    item.annotation,
-                    item.source_url,
-                    mtime,
-                    now,
-                ],
-            )
-            .map_err(db_err)?;
-            outcome.assets_created += 1;
-
-            let mut matched = false;
-            for eagle_folder in &item.folder_ids {
-                if let Some(new_folder) = folder_by_eagle.get(eagle_folder.as_str()) {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO asset_folders (asset_id, folder_id, added_at)
-                         VALUES (?1, ?2, ?3)",
-                        params![asset_id, new_folder, now],
-                    )
-                    .map_err(db_err)?;
-                    matched = true;
+                PreparedEagleStage::Cancelled => {
+                    chunk_cancelled = true;
                 }
-            }
-            if !matched {
-                outcome.orphan_assets += 1;
-            }
-
-            for raw_tag in &item.tags {
-                let tag_name = raw_tag.trim();
-                if tag_name.is_empty() {
-                    continue;
-                }
-                let tag_id = crate::db::tags::find_or_create(&tx, tag_name)?;
-                tx.execute(
-                    "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id, added_at)
-                     VALUES (?1, ?2, ?3)",
-                    params![asset_id, tag_id, now],
-                )
-                .map_err(db_err)?;
-            }
-
-            outcome.colors_created += insert_palettes(&tx, &asset_id, item, now)?;
-            crate::db::fts::insert_row(
-                &tx,
-                &asset_id,
-                &item.name,
-                &item.annotation,
-                &item.tags.join(" "),
-            )?;
-
-            if last_emit.elapsed() >= PROGRESS_INTERVAL {
-                sink.emit(&eagle_progress(
-                    task_id,
-                    total_items,
-                    processed,
-                    outcome.assets_skipped_invalid,
-                    &file_name,
-                    ImportStatus::Running,
-                ));
-                last_emit = Instant::now();
             }
         }
-        // 已写入条目一律提交，哪怕中途收到取消信号也绝不回滚已处理成果
-        tx.commit().map_err(db_err)?;
-        if outcome.cancelled {
+
+        // Stage 2：极短事务纯 SQL 批量写入（已处理成果哪怕随后取消也绝不回滚）
+        let mut last_file_name = String::new();
+        if !ready_items.is_empty() {
+            if let Some(last) = ready_items.last() {
+                last_file_name = last.file_name.clone();
+            }
+            db.with_rw(|conn| {
+                let tx = conn.transaction().map_err(db_err)?;
+                for item in &ready_items {
+                    tx.prepare_cached(
+                        "INSERT INTO assets
+                         (id, root_id, rel_path, file_name, ext, file_size, file_hash,
+                          natural_width, natural_height, aspect_ratio,
+                          color_mode, bit_depth, rating, note, source_url,
+                          is_offline, is_trashed, mtime_ms, imported_at, updated_at, hlc_ts)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'RGB',8,?11,?12,?13,0,0,?14,?15,?15,'')",
+                    )
+                    .map_err(db_err)?
+                    .execute(params![
+                        item.asset_id,
+                        outcome.root_id,
+                        item.rel_path,
+                        item.file_name,
+                        item.ext,
+                        item.file_size,
+                        item.hash,
+                        item.width,
+                        item.height,
+                        item.aspect_ratio,
+                        item.rating,
+                        item.annotation,
+                        item.source_url,
+                        item.mtime_ms,
+                        now,
+                    ])
+                    .map_err(db_err)?;
+                    let asset_rowid = tx.last_insert_rowid();
+                    outcome.assets_created += 1;
+
+                    if item.folder_ids.is_empty() {
+                        outcome.orphan_assets += 1;
+                    } else {
+                        let mut af_stmt = tx
+                            .prepare_cached(
+                                "INSERT OR IGNORE INTO asset_folders (asset_id, folder_id, added_at)
+                                 VALUES (?1, ?2, ?3)",
+                            )
+                            .map_err(db_err)?;
+                        for fid in &item.folder_ids {
+                            af_stmt
+                                .execute(params![item.asset_id, fid, now])
+                                .map_err(db_err)?;
+                        }
+                    }
+
+                    if !item.tags.is_empty() {
+                        let mut at_stmt = tx
+                            .prepare_cached(
+                                "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id, added_at)
+                                 VALUES (?1, ?2, ?3)",
+                            )
+                            .map_err(db_err)?;
+                        for tag_name in &item.tags {
+                            let cache_key = tag_name.to_lowercase();
+                            let tag_id = if let Some(cached) = tag_cache.get(&cache_key) {
+                                cached.clone()
+                            } else {
+                                let id = crate::db::tags::find_or_create(&tx, tag_name)?;
+                                tag_cache.insert(cache_key, id.clone());
+                                id
+                            };
+                            at_stmt
+                                .execute(params![item.asset_id, tag_id, now])
+                                .map_err(db_err)?;
+                        }
+                    }
+
+                    if !item.colors.is_empty() {
+                        let mut col_stmt = tx
+                            .prepare_cached(
+                                "INSERT OR REPLACE INTO asset_colors
+                                 (asset_id, rank, hex, lab_l, lab_a, lab_b, ratio)
+                                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                            )
+                            .map_err(db_err)?;
+                        for c in &item.colors {
+                            col_stmt
+                                .execute(params![
+                                    item.asset_id,
+                                    c.rank,
+                                    c.hex,
+                                    c.lab_l,
+                                    c.lab_a,
+                                    c.lab_b,
+                                    c.ratio,
+                                ])
+                                .map_err(db_err)?;
+                            outcome.colors_created += 1;
+                        }
+                    }
+
+                    crate::db::fts::insert_new_row_tokenized(
+                        &tx,
+                        asset_rowid,
+                        &item.asset_id,
+                        &item.fts_fn_tok,
+                        &item.fts_note_tok,
+                        &item.fts_tags_tok,
+                    )?;
+                }
+                tx.commit().map_err(db_err)?;
+                if outcome.colors_created > 0 {
+                    crate::color::index::invalidate_conn(conn);
+                }
+                Ok(())
+            })?;
+        }
+
+        if last_emit.elapsed() >= PROGRESS_INTERVAL {
+            sink.emit(&eagle_progress(
+                task_id,
+                total_items,
+                processed,
+                outcome.assets_skipped_invalid,
+                &last_file_name,
+                ImportStatus::Running,
+            ));
+            last_emit = Instant::now();
+        }
+
+        if chunk_cancelled || cancel.as_ref().is_some_and(|t| t.load(Ordering::Relaxed)) {
+            outcome.cancelled = true;
             break;
         }
     }
@@ -286,6 +430,109 @@ pub fn import_library_with_progress(
         final_status,
     ));
     Ok(outcome)
+}
+
+fn prepare_eagle_item(
+    item: &EagleItem,
+    library_dir: &Path,
+    folder_by_eagle: &HashMap<String, String>,
+    now: i64,
+) -> PreparedEagleStage {
+    let (hash, actual_len, _) = match content_hash_file(&item.file_path, 0) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!(
+                "[eagle] 跳过 {}（{}）: {e}",
+                item.eagle_id,
+                item.file_path.display()
+            );
+            return PreparedEagleStage::SkippedInvalid;
+        }
+    };
+
+    let asset_id = crate::db::ids::new_id();
+    let rel_path = rel_path_of(library_dir, &item.file_path);
+    let file_name = item
+        .file_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| item.name.clone());
+    let (aspect_ratio, width, height) = normalize_dims(item.width, item.height);
+    let mtime_ms = if item.mtime_ms > 0 { item.mtime_ms } else { now };
+    let file_size = if item.file_size > 0 {
+        item.file_size
+    } else {
+        actual_len as i64
+    };
+
+    let folder_ids: Vec<String> = item
+        .folder_ids
+        .iter()
+        .filter_map(|eid| folder_by_eagle.get(eid.as_str()).cloned())
+        .collect();
+
+    let tags: Vec<String> = item
+        .tags
+        .iter()
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+        .map(ToString::to_string)
+        .collect();
+
+    let colors = prepare_palettes(item);
+
+    let fts_fn_tok = crate::search::fts::tokenize_for_index(&item.name).unwrap_or_default();
+    let fts_note_tok = crate::search::fts::tokenize_for_index(&item.annotation).unwrap_or_default();
+    let fts_tags_tok =
+        crate::search::fts::tokenize_for_index(&item.tags.join(" ")).unwrap_or_default();
+
+    PreparedEagleStage::Ready(Box::new(PreparedEagleItem {
+        asset_id,
+        rel_path,
+        file_name,
+        ext: item.ext.to_ascii_lowercase(),
+        file_size,
+        hash,
+        width,
+        height,
+        aspect_ratio,
+        rating: item.rating.clamp(0, 5),
+        annotation: item.annotation.clone(),
+        source_url: item.source_url.clone(),
+        mtime_ms,
+        folder_ids,
+        tags,
+        colors,
+        fts_fn_tok,
+        fts_note_tok,
+        fts_tags_tok,
+    }))
+}
+
+fn prepare_palettes(item: &EagleItem) -> Vec<PreparedEagleColor> {
+    if item.palettes.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted: Vec<&super::parse::EaglePalette> = item.palettes.iter().collect();
+    sorted.sort_by(|a, b| b.ratio.total_cmp(&a.ratio));
+
+    sorted
+        .into_iter()
+        .take(8)
+        .enumerate()
+        .map(|(rank, p)| {
+            let hex = format!("#{:02X}{:02X}{:02X}", p.r, p.g, p.b);
+            let lab = crate::color::rgb_to_lab(p.r, p.g, p.b);
+            PreparedEagleColor {
+                rank: rank as i64,
+                hex,
+                lab_l: lab.l,
+                lab_a: lab.a,
+                lab_b: lab.b,
+                ratio: (p.ratio / 100.0).clamp(0.0, 1.0),
+            }
+        })
+        .collect()
 }
 
 fn eagle_progress(
@@ -308,59 +555,48 @@ fn eagle_progress(
     }
 }
 
-/// 插入一个文件夹，返回新 ID。
+/// 插入一个文件夹，返回 `(新 ID, 物化路径)`。
 ///
-/// `inserted` 是已插入文件夹的新 ID 列表，下标与 `scan.folders` 对齐 ——
-/// 因为 `EagleFolder.parent` 存的就是那个下标。深度优先遍历保证
-/// 父一定先于子插入，所以这里 `parent` 下标必然已存在。
+/// `inserted` 缓存了已插入文件夹的 `(id, path)`，下标与 `scan.folders` 对齐，
+/// 避免每文件夹多一次 `SELECT path` 与 `UPDATE color`。
 fn insert_folder(
     conn: &Connection,
     f: &EagleFolder,
-    inserted: &[String],
+    inserted: &[(String, String)],
+    sort_order: &str,
     now: i64,
-) -> MiaoResult<String> {
+) -> MiaoResult<(String, String)> {
     let id = crate::db::ids::new_id();
 
     // 父被跳过（畸形节点）时退化为根层，避免整棵子树丢失
     let (parent_id, parent_path) = match f.parent {
-        None => (None, "/".to_string()),
+        None => (None, "/"),
         Some(pidx) => match inserted.get(pidx) {
-            None => (None, "/".to_string()),
-            Some(pid) => {
-                let path: String = conn
-                    .query_row("SELECT path FROM folders WHERE id = ?1", [pid], |r| r.get(0))
-                    .map_err(db_err)?;
-                (Some(pid.clone()), path)
-            }
+            None => (None, "/"),
+            Some((pid, ppath)) => (Some(pid.as_str()), ppath.as_str()),
         },
     };
+    let full_path = format!("{parent_path}{id}/");
 
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO folders
          (id, parent_id, name, path, sort_order, color, icon, created_at, updated_at, hlc_ts)
-         VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?7, '')",
-        params![
-            id,
-            parent_id,
-            f.name,
-            format!("{parent_path}{id}/"),
-            format!("{:010}", f.sort_index),
-            f.icon,
-            now,
-        ],
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, '')",
     )
+    .map_err(db_err)?
+    .execute(params![
+        id,
+        parent_id,
+        f.name,
+        full_path,
+        sort_order,
+        f.icon_color,
+        f.icon,
+        now,
+    ])
     .map_err(db_err)?;
 
-    // iconColor 落 color 字段（Eagle 用它做文件夹色标）
-    if let Some(color) = &f.icon_color {
-        conn.execute(
-            "UPDATE folders SET color = ?2 WHERE id = ?1",
-            params![id, color],
-        )
-        .map_err(db_err)?;
-    }
-
-    Ok(id)
+    Ok((id, full_path))
 }
 
 /// 归一化宽高与宽高比。
@@ -372,47 +608,6 @@ fn normalize_dims(w: i64, h: i64) -> (f64, i64, i64) {
         return (1.0, 0, 0);
     }
     (w as f64 / h as f64, w, h)
-}
-
-/// 写入主色调。Eagle 的 `ratio` 是百分比，这里转成 0.0~1.0。
-///
-/// `asset_colors.rank` 有 `CHECK (rank BETWEEN 0 AND 7)`，最多只取前 8 个。
-fn insert_palettes(
-    conn: &Connection,
-    asset_id: &str,
-    item: &EagleItem,
-    _now: i64,
-) -> MiaoResult<usize> {
-    if item.palettes.is_empty() {
-        return Ok(0);
-    }
-
-    // 按占比降序，取前 8 —— Eagle 最多给 11 个，schema 只允许 8 个
-    let mut sorted: Vec<&super::parse::EaglePalette> = item.palettes.iter().collect();
-    sorted.sort_by(|a, b| b.ratio.total_cmp(&a.ratio));
-
-    let mut count = 0usize;
-    for (rank, p) in sorted.into_iter().take(8).enumerate() {
-        let hex = format!("#{:02X}{:02X}{:02X}", p.r, p.g, p.b);
-        let lab = crate::color::rgb_to_lab(p.r, p.g, p.b);
-        conn.execute(
-            "INSERT OR REPLACE INTO asset_colors
-             (asset_id, rank, hex, lab_l, lab_a, lab_b, ratio)
-             VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            params![
-                asset_id,
-                rank as i64,
-                hex,
-                lab.l,
-                lab.a,
-                lab.b,
-                (p.ratio / 100.0).clamp(0.0, 1.0)
-            ],
-        )
-        .map_err(db_err)?;
-        count += 1;
-    }
-    Ok(count)
 }
 
 /// 计算相对 `root` 的 POSIX 风格路径。

@@ -3,8 +3,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use miaopic_core::db::conn::{Db, OpenMode};
-use miaopic_core::db::plugin_store;
+use miaopic_core::db::{plugin_store, pool};
 use miaopic_core::plugin::{
     discover_plugins, inspect_plugin_source, install_plugin, uninstall_plugin,
 };
@@ -171,13 +170,11 @@ pub(crate) fn plugin_uninstall_sync(db_path: Option<&Path>, request_json: &str) 
     if req.cleanup_data {
         if let Some(dbp) = db_path {
             if !miaopic_core::db::sync_safety::is_current_read_only() {
-                if let Ok(mut db) = Db::open(dbp, OpenMode::ReadWrite) {
-                    if let Ok(rep) = plugin_store::cleanup_plugin_data(db.conn_mut(), &req.plugin_id)
-                    {
-                        kv_deleted = rep.kv_deleted;
-                        meta_deleted = rep.meta_deleted;
-                    }
-                    let _ = db.close();
+                if let Ok(rep) = pool::with_rw(dbp, |db| {
+                    plugin_store::cleanup_plugin_data(db.conn_mut(), &req.plugin_id)
+                }) {
+                    kv_deleted = rep.kv_deleted;
+                    meta_deleted = rep.meta_deleted;
                 }
             }
         }
@@ -213,12 +210,9 @@ pub(crate) fn plugin_save_settings_sync(db_path: &Path, request_json: &str) -> M
             );
         }
     };
-    let db = match Db::open(db_path, OpenMode::ReadWrite) {
-        Ok(d) => d,
-        Err(err) => return MiaoFfiResult::from_core_error(&err),
-    };
-    let res = plugin_store::kv_set(db.conn(), &req.plugin_id, "settings", &raw);
-    let _ = db.close();
+    let res = pool::with_rw(db_path, |db| {
+        plugin_store::kv_set(db.conn(), &req.plugin_id, "settings", &raw)
+    });
     match res {
         Ok(()) => json_ok(&json!({
             "pluginId": req.plugin_id,

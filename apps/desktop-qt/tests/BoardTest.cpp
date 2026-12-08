@@ -45,6 +45,7 @@ class BoardTest final : public QObject {
 private slots:
     void bundledFontWeightGlyphConsistency();
     void boardCrudAlignNormalizeUndoExportBSearchAndReverseRefDegrade();
+    void granularModelUpdatesAndFractionalTopZOrder();
 };
 
 void BoardTest::bundledFontWeightGlyphConsistency() {
@@ -291,11 +292,12 @@ void BoardTest::boardCrudAlignNormalizeUndoExportBSearchAndReverseRefDegrade() {
     board.redo();
     QVERIFY(std::abs(findNode(board.nodes(), img0Id).value(QStringLiteral("width")).toDouble() - 300.0) < 1e-4);
 
-    // Z-Order 置顶/置底 + 视口缩放落盘
+    // Z-Order 置顶/置底 + 视口缩放落盘（覆盖 flushDirtyPatch 刚发异步请求立刻 flushDirtyPatchSync 的竞态）
     board.bringSelectedToFront();
     board.setViewportInMemory(-80.0, -30.0, 1.5, false);
     board.flushDirtyPatch();
-    QTRY_VERIFY_WITH_TIMEOUT(!board.patchBusy(), 5000);
+    board.flushDirtyPatchSync();
+    QVERIFY(!board.patchBusy());
 
     // 5) B/ 白板作用域检索命中 board_text_fts 文字注释
     lib.setSearchQuery(QStringLiteral("B/情绪板设计"));
@@ -340,6 +342,93 @@ void BoardTest::boardCrudAlignNormalizeUndoExportBSearchAndReverseRefDegrade() {
     QCOMPARE(persistedTxt.value(QStringLiteral("bgColor")).toString(), QStringLiteral("#1E3A5F"));
     QVERIFY(std::abs(persistedTxt.value(QStringLiteral("bgOpacity")).toDouble() - 0.42) < 1e-4);
     QVERIFY(std::abs(persistedTxt.value(QStringLiteral("bgRadius")).toDouble() - 24.0) < 1e-4);
+
+    board.closeBoard();
+    lib.shutdown();
+    engine.shutdown();
+}
+
+void BoardTest::granularModelUpdatesAndFractionalTopZOrder() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dbPath = tmp.filePath(QStringLiteral("p4-board/library.db"));
+
+    miaopic::AppShellController shell(nullptr);
+    shell.initialize(tmp.filePath(QStringLiteral("cfg")));
+    miaopic::EngineController engine(nullptr);
+    QVERIFY(engine.initialize());
+    miaopic::MediaRegistry registry;
+    registry.setCacheRoot(tmp.filePath(QStringLiteral("cache")));
+    miaopic::LibraryController lib(nullptr);
+    lib.initialize(&engine, &registry, &shell, tmp.filePath(QStringLiteral("cfg")), false);
+    lib.openLibrary(dbPath, false, false);
+    QTRY_VERIFY_WITH_TIMEOUT(lib.libraryOpen(), 5000);
+
+    miaopic::BoardController board(nullptr);
+    board.initialize(&engine, &lib, &registry, &shell);
+
+    QSignalSpy createdSpy(&board, &miaopic::BoardController::boardCreated);
+    QSignalSpy loadedSpy(&board, &miaopic::BoardController::boardLoaded);
+    board.createBoard(QStringLiteral("细粒度测试板"), QStringLiteral("dots"), true);
+    QTRY_COMPARE_WITH_TIMEOUT(createdSpy.count(), 1, 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(loadedSpy.count(), 1, 5000);
+
+    // 连续创建 16 个节点，验证 fractional::between 严格递增且长度收敛（杜绝旧版 maxZ + "V" 线性膨胀）
+    QStringList ids;
+    QString prevZ;
+    for (int i = 0; i < 16; ++i) {
+        const QString id = board.addTextNode(QStringLiteral("节点 %1").arg(i), i * 30.0, 20.0, 180.0, 80.0);
+        QVERIFY(!id.isEmpty());
+        ids.append(id);
+        const QString z = board.nodeById(id).value(QStringLiteral("zIndex")).toString();
+        QVERIFY2(!z.isEmpty(), "zIndex 不得为空");
+        if (!prevZ.isEmpty()) {
+            QVERIFY2(z > prevZ, "连续创建的节点 zIndex 必须严格递增");
+        }
+        QVERIFY2(z.size() <= 4,
+                 qPrintable(QStringLiteral("fractional::between zIndex 长度应保持紧凑，实际: %1").arg(z)));
+        prevZ = z;
+    }
+
+    auto* model = board.nodesModel();
+    QVERIFY(model != nullptr);
+    QCOMPARE(model->rowCount(), 16);
+
+    QSignalSpy resetSpy(model, &QAbstractItemModel::modelReset);
+    QSignalSpy dataSpy(model, &QAbstractItemModel::dataChanged);
+    QSignalSpy nodesChangedSpy(&board, &miaopic::BoardController::nodesChanged);
+
+    // 1) 60fps 拖拽仅原地发射 WxRole / WyRole，不触发 modelReset 或全量 nodesChanged
+    const QString targetId = ids.first();
+    board.beginTransform({targetId});
+    board.moveNodesInMemory({targetId}, 45.0, 25.0);
+    QCOMPARE(resetSpy.count(), 0);
+    QCOMPARE(nodesChangedSpy.count(), 0);
+    QCOMPARE(dataSpy.count(), 1);
+    const QList<int> moveRoles = dataSpy.at(0).at(2).value<QList<int>>();
+    QVERIFY(moveRoles.contains(miaopic::BoardNodesModel::WxRole));
+    QVERIFY(moveRoles.contains(miaopic::BoardNodesModel::WyRole));
+    QVERIFY(!moveRoles.contains(miaopic::BoardNodesModel::ThumbUrlRole));
+    QVERIFY(!moveRoles.contains(miaopic::BoardNodesModel::FontSizeRole));
+    board.finishTransform(false);
+
+    // 2) 60fps 样式预览仅原地发射对应样式 Role，不触发 modelReset 或全量 nodesChanged
+    dataSpy.clear();
+    board.previewTextStyle({targetId}, QVariantMap{{QStringLiteral("fontSize"), 28},
+                                                   {QStringLiteral("textColor"), QStringLiteral("#22AAEE")}});
+    QCOMPARE(resetSpy.count(), 0);
+    QCOMPARE(nodesChangedSpy.count(), 0);
+    QCOMPARE(dataSpy.count(), 1);
+    const QList<int> styleRoles = dataSpy.at(0).at(2).value<QList<int>>();
+    QVERIFY(styleRoles.contains(miaopic::BoardNodesModel::FontSizeRole));
+    QVERIFY(styleRoles.contains(miaopic::BoardNodesModel::TextColorRole));
+    QVERIFY(!styleRoles.contains(miaopic::BoardNodesModel::WxRole));
+    board.commitStyleEdit();
+
+    // 延迟物化的 board.nodes() 必须与最新原地修改保持 100% 一致
+    const QVariantMap movedMap = findNode(board.nodes(), targetId);
+    QVERIFY(std::abs(movedMap.value(QStringLiteral("wx")).toDouble() - 45.0) < 1e-4);
+    QVERIFY(std::abs(movedMap.value(QStringLiteral("fontSize")).toDouble() - 28.0) < 1e-4);
 
     board.closeBoard();
     lib.shutdown();

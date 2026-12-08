@@ -13,28 +13,16 @@
 #include <rhi/qshader.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 
 #include "providers/MediaRegistry.h"
+#include "rendering/HdrUniformMath.h"
 
 namespace miaopic {
 
 namespace {
-
-struct alignas(16) ViewportUniformBlock {
-    float matrix[16];      // 0..64
-    float opacity;         // 64..68
-    float exposureEv;      // 68..72
-    float maxNits;         // 72..76
-    float hdrHeadroom;     // 76..80
-    int32_t toneMapMode;   // 80..84
-    int32_t hdrKind;       // 84..88
-    float sdrScale;        // 88..92
-    int32_t hdrOutputMode; // 92..96
-};
-
-static_assert(sizeof(ViewportUniformBlock) == 96, "ViewportUniformBlock 必须严格对齐 96B std140");
 
 struct QuadVertex {
     float x;
@@ -56,7 +44,8 @@ float srgbChannelToLinear(float c) {
     return (v <= 0.04045f) ? (v / 12.92f) : std::pow((v + 0.055f) / 1.055f, 2.4f);
 }
 
-QColor clearColorForBg(int bgMode, bool scrgbLinear, float sdrScale) {
+/// 计算未截断的线性清屏浮点值 `float[4]`（scRGB 下亮色主题 0xD8 可超过 1.0，与周围 QML 亮灰 UI 亮度完全一致）。
+std::array<float, 4> clearColorLinearForBg(int bgMode, bool scrgbLinear, float sdrScale) {
     float r = 0x12 / 255.0f;
     float g = 0x12 / 255.0f;
     float b = 0x12 / 255.0f;
@@ -67,14 +56,14 @@ QColor clearColorForBg(int bgMode, bool scrgbLinear, float sdrScale) {
     }
     if (scrgbLinear) {
         const float scale = std::max(sdrScale, 1.0f);
-        // Qt 6 QColor::fromRgbF 分量超过 1.0 会退化为无效 QColor（渲染纯黑），需钳位至 [0, 1]
-        return QColor::fromRgbF(
-            std::clamp(srgbChannelToLinear(r) * scale, 0.0f, 1.0f),
-            std::clamp(srgbChannelToLinear(g) * scale, 0.0f, 1.0f),
-            std::clamp(srgbChannelToLinear(b) * scale, 0.0f, 1.0f),
-            1.0f);
+        return {
+            srgbChannelToLinear(r) * scale,
+            srgbChannelToLinear(g) * scale,
+            srgbChannelToLinear(b) * scale,
+            1.0f,
+        };
     }
-    return QColor::fromRgbF(r, g, b, 1.0f);
+    return {r, g, b, 1.0f};
 }
 
 }  // namespace
@@ -110,7 +99,8 @@ void HdrViewportWindow::clearPixelBuffer() {
     m_uploadedSize = QSize();
     m_texture.reset();
     m_srb.reset();
-    m_pipeline.reset();
+    m_bgSrb.reset();
+    // 保留 m_pipeline 供切图复用（SRB 布局与 RenderPassDesc 不随图片尺寸变化，避免每切一张图重编管线）
 }
 
 void HdrViewportWindow::setImageRect(const QRectF& logicalRect, bool mirrorX, bool mirrorY) {
@@ -283,13 +273,16 @@ bool HdrViewportWindow::ensureRhiInitialized() {
         return false;
     }
 
+    // 前 4 个顶点：全视口背景清屏 quad；后 4 个顶点：图像区域 quad
     m_vbuf.reset(m_rhi->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::VertexBuffer,
-                                  sizeof(QuadVertex) * 4));
+                                  sizeof(QuadVertex) * 8));
     m_ubuf.reset(m_rhi->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer,
-                                  sizeof(ViewportUniformBlock)));
+                                  sizeof(HdrUniformBlock)));
+    m_bgUbuf.reset(m_rhi->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer,
+                                    sizeof(HdrUniformBlock)));
     m_sampler.reset(m_rhi->newSampler(QRhiSampler::Linear, QRhiSampler::Linear, QRhiSampler::None,
                                       QRhiSampler::ClampToEdge, QRhiSampler::ClampToEdge));
-    if (!m_vbuf->create() || !m_ubuf->create() || !m_sampler->create()) {
+    if (!m_vbuf->create() || !m_ubuf->create() || !m_bgUbuf->create() || !m_sampler->create()) {
         releaseGpuResources();
         m_rhiFailed = true;
         return false;
@@ -338,9 +331,11 @@ bool HdrViewportWindow::ensureSwapChainValid() {
 
 void HdrViewportWindow::releaseGpuResources() {
     m_pipeline.reset();
+    m_bgSrb.reset();
     m_srb.reset();
     m_texture.reset();
     m_sampler.reset();
+    m_bgUbuf.reset();
     m_ubuf.reset();
     m_vbuf.reset();
     m_renderPassDesc.reset();
@@ -370,7 +365,8 @@ void HdrViewportWindow::renderFrame() {
         (!m_texture || m_uploadedGen != m_pixelGen || m_uploadedSize != m_imageSize);
     if (needTexUpload) {
         if (!m_texture || m_uploadedSize != m_imageSize) {
-            m_pipeline.reset();
+            // 仅重建纹理与 SRB，复用既有 QRhiGraphicsPipeline（SRB 布局一致，消除切图管线卡顿）
+            m_bgSrb.reset();
             m_srb.reset();
             m_texture.reset(
                 m_rhi->newTexture(QRhiTexture::RGBA16F, m_imageSize, 1, QRhiTexture::Flags{}));
@@ -382,7 +378,7 @@ void HdrViewportWindow::renderFrame() {
         }
     }
 
-    if (!m_srb || !m_pipeline) {
+    if (!m_srb || !m_bgSrb) {
         m_srb.reset(m_rhi->newShaderResourceBindings());
         m_srb->setBindings({
             QRhiShaderResourceBinding::uniformBuffer(
@@ -393,9 +389,26 @@ void HdrViewportWindow::renderFrame() {
                 1, QRhiShaderResourceBinding::FragmentStage, m_texture.get(), m_sampler.get()),
         });
         if (!m_srb->create()) {
+            m_srb.reset();
             return;
         }
 
+        m_bgSrb.reset(m_rhi->newShaderResourceBindings());
+        m_bgSrb->setBindings({
+            QRhiShaderResourceBinding::uniformBuffer(
+                0,
+                QRhiShaderResourceBinding::VertexStage | QRhiShaderResourceBinding::FragmentStage,
+                m_bgUbuf.get()),
+            QRhiShaderResourceBinding::sampledTexture(
+                1, QRhiShaderResourceBinding::FragmentStage, m_texture.get(), m_sampler.get()),
+        });
+        if (!m_bgSrb->create()) {
+            m_bgSrb.reset();
+            return;
+        }
+    }
+
+    if (!m_pipeline) {
         const QShader vs = loadQsbShader(QStringLiteral(":/qt/qml/MiaoPic/shaders/hdr_image.vert.qsb"));
         const QShader fs = loadQsbShader(QStringLiteral(":/qt/qml/MiaoPic/shaders/hdr_image.frag.qsb"));
         if (!vs.isValid() || !fs.isValid()) {
@@ -463,7 +476,13 @@ void HdrViewportWindow::renderFrame() {
         const float u1 = m_mirrorX ? 0.0f : 1.0f;
         const float v0 = m_mirrorY ? 1.0f : 0.0f;
         const float v1 = m_mirrorY ? 0.0f : 1.0f;
-        const QuadVertex verts[4] = {
+        const QuadVertex verts[8] = {
+            // 0..3: 全视口背景清屏 quad
+            {0.0f, 0.0f, 0.0f, 0.0f},
+            {0.0f, h, 0.0f, 1.0f},
+            {w, 0.0f, 1.0f, 0.0f},
+            {w, h, 1.0f, 1.0f},
+            // 4..7: 图像绘制 quad
             {static_cast<float>(r.left()), static_cast<float>(r.top()), u0, v0},
             {static_cast<float>(r.left()), static_cast<float>(r.bottom()), u0, v1},
             {static_cast<float>(r.right()), static_cast<float>(r.top()), u1, v0},
@@ -476,7 +495,7 @@ void HdrViewportWindow::renderFrame() {
     QMatrix4x4 proj = m_rhi->clipSpaceCorrMatrix();
     proj.ortho(0.0f, w, h, 0.0f, -1.0f, 1.0f);
 
-    ViewportUniformBlock ubo{};
+    HdrUniformBlock ubo{};
     std::memcpy(ubo.matrix, proj.constData(), sizeof(ubo.matrix));
     ubo.opacity = 1.0f;
     ubo.exposureEv = m_exposureEv;
@@ -486,19 +505,44 @@ void HdrViewportWindow::renderFrame() {
     ubo.hdrKind = m_hdrKind;
     ubo.sdrScale = m_sdrScale;
     ubo.hdrOutputMode = (m_scrgbActive && m_hdrOutputMode) ? 1 : 0;
+    fillBt2390Uniforms(ubo);
     u->updateDynamicBuffer(m_ubuf.get(), 0, sizeof(ubo), &ubo);
 
-    const QColor clearCol = clearColorForBg(m_bgMode, m_scrgbActive, m_sdrScale);
+    const std::array<float, 4> clearLin = clearColorLinearForBg(m_bgMode, m_scrgbActive, m_sdrScale);
+    const bool needUnclampedClear =
+        m_scrgbActive && std::max({clearLin[0], clearLin[1], clearLin[2]}) > 1.0f;
+    QColor passClearColor;
+    if (needUnclampedClear) {
+        HdrUniformBlock bgUbo{};
+        std::memcpy(bgUbo.matrix, proj.constData(), sizeof(bgUbo.matrix));
+        bgUbo.opacity = 1.0f;
+        bgUbo.hdrOutputMode = 2;  // 未截断线性浮点全屏填充模式
+        bgUbo.solidColor[0] = clearLin[0];
+        bgUbo.solidColor[1] = clearLin[1];
+        bgUbo.solidColor[2] = clearLin[2];
+        bgUbo.solidColor[3] = clearLin[3];
+        u->updateDynamicBuffer(m_bgUbuf.get(), 0, sizeof(bgUbo), &bgUbo);
+        passClearColor = QColor(0, 0, 0, 255);
+    } else {
+        passClearColor = QColor::fromRgbF(std::clamp(clearLin[0], 0.0f, 1.0f),
+                                          std::clamp(clearLin[1], 0.0f, 1.0f),
+                                          std::clamp(clearLin[2], 0.0f, 1.0f), clearLin[3]);
+    }
+
     const QSize outPx = m_swapChain->currentPixelSize();
 
-    cb->beginPass(m_swapChain->currentFrameRenderTarget(), clearCol, {1.0f, 0}, u);
+    cb->beginPass(m_swapChain->currentFrameRenderTarget(), passClearColor, {1.0f, 0}, u);
     cb->setGraphicsPipeline(m_pipeline.get());
     cb->setViewport(QRhiViewport(0.0f, 0.0f, static_cast<float>(outPx.width()),
                                  static_cast<float>(outPx.height())));
-    cb->setShaderResources();
     const QRhiCommandBuffer::VertexInput vbind(m_vbuf.get(), 0);
     cb->setVertexInput(0, 1, &vbind);
-    cb->draw(4);
+    if (needUnclampedClear) {
+        cb->setShaderResources(m_bgSrb.get());
+        cb->draw(4, 1, 0);
+    }
+    cb->setShaderResources(m_srb.get());
+    cb->draw(4, 1, 4);
     cb->endPass();
 
     m_rhi->endFrame(m_swapChain.get());

@@ -331,3 +331,79 @@ fn drop_stops_the_thread() {
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(rec.count(), before, "Drop 后不应再有回调");
 }
+
+#[test]
+fn summarize_resolves_atomic_save_same_window_create_and_remove_by_disk_state() {
+    use notify::event::{CreateKind, RemoveKind};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let existing = tmp.path().join("saved.png");
+    std::fs::write(&existing, b"new-content").unwrap();
+    let deleted = tmp.path().join("gone.png");
+
+    let events = vec![
+        Event {
+            kind: EventKind::Remove(RemoveKind::File),
+            paths: vec![existing.clone()],
+            attrs: Default::default(),
+        },
+        Event {
+            kind: EventKind::Create(CreateKind::File),
+            paths: vec![existing.clone()],
+            attrs: Default::default(),
+        },
+        Event {
+            kind: EventKind::Create(CreateKind::File),
+            paths: vec![deleted.clone()],
+            attrs: Default::default(),
+        },
+        Event {
+            kind: EventKind::Remove(RemoveKind::File),
+            paths: vec![deleted.clone()],
+            attrs: Default::default(),
+        },
+    ];
+
+    let out = summarize(&events, "r1").expect("应产出裁决后的摘要");
+    assert_eq!(out.added, 1, "磁盘仍存在的原子保存文件只应算 Added");
+    assert_eq!(out.removed, 1, "磁盘已消失的临时文件只应算 Removed");
+    assert!(out
+        .changes
+        .iter()
+        .any(|c| c.path == existing && c.kind == ChangeKind::Added));
+    assert!(!out
+        .changes
+        .iter()
+        .any(|c| c.path == existing && c.kind == ChangeKind::Removed));
+    assert!(out
+        .changes
+        .iter()
+        .any(|c| c.path == deleted && c.kind == ChangeKind::Removed));
+}
+
+#[test]
+fn plain_indexed_root_watches_nested_subdirectories_recursively() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let nested = tmp.path().join("chars").join("portrait");
+    std::fs::create_dir_all(&nested).unwrap();
+
+    let mut cfg = WatcherConfig::new("r_plain", tmp.path());
+    cfg.debounce = Duration::from_millis(120);
+    assert!(!cfg.is_eagle_layout());
+
+    let rec = Recorder::new();
+    let w = Watcher::start(cfg, rec.callback()).unwrap();
+
+    let img_path = nested.join("hero.png");
+    let png = crate::media::testdata::solid_png(8, 8, [10, 20, 30, 255]);
+    std::fs::write(&img_path, &png).unwrap();
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            rec.last().is_some_and(|e| e.added > 0)
+        }),
+        "普通索引库应递归感知子目录内新增文件"
+    );
+    w.stop();
+}
+

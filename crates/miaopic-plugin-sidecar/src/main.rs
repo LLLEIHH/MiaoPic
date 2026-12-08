@@ -8,14 +8,23 @@ mod exif_ai;
 mod imagemagick;
 mod jpeg_exif;
 
+#[cfg(debug_assertions)]
 use std::thread;
+#[cfg(debug_assertions)]
 use std::time::Duration;
 
-use miaopic_plugin_sdk::{ActionContext, ActionOutcome, MetaEntry, PluginApp, SdkError};
+#[cfg(debug_assertions)]
+use miaopic_plugin_sdk::MetaEntry;
+use miaopic_plugin_sdk::{ActionContext, PluginApp, SdkError};
+#[cfg(debug_assertions)]
+use miaopic_plugin_sdk::ActionOutcome;
+#[cfg(debug_assertions)]
 use serde_json::json;
 
 fn main() {
-    PluginApp::new()
+    let app = PluginApp::new();
+    #[cfg(debug_assertions)]
+    let app = app
         .action("__test_hang", |_ctx: &mut ActionContext| {
             thread::sleep(Duration::from_secs(30));
             Ok(ActionOutcome::ok("unreachable"))
@@ -35,11 +44,12 @@ fn main() {
                 &[MetaEntry::text("evil.key", "blocked")],
             )?;
             Ok(ActionOutcome::ok("unexpectedly allowed").with_details(json!({})))
-        })
-        .default_action(|ctx: &mut ActionContext| match ctx.plugin_id.as_str() {
-            "miaopic.exif-ai-inspector" => exif_ai::run_extract_action(ctx),
-            "miaopic.format-imagemagick" => imagemagick::run_imagemagick_action(ctx),
-            other => Err(SdkError::custom(format!("未识别的官方插件 ID: {other}"))),
-        })
-        .run();
+        });
+
+    app.default_action(|ctx: &mut ActionContext| match ctx.plugin_id.as_str() {
+        "miaopic.exif-ai-inspector" => exif_ai::run_extract_action(ctx),
+        "miaopic.format-imagemagick" => imagemagick::run_imagemagick_action(ctx),
+        other => Err(SdkError::custom(format!("未识别的官方插件 ID: {other}"))),
+    })
+    .run();
 }

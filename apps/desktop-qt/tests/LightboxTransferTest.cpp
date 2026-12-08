@@ -18,12 +18,46 @@
 #include "controllers/EngineController.h"
 #include "controllers/ImportController.h"
 #include "controllers/LibraryController.h"
-#include "controllers/MasonryLabController.h"
 #include "controllers/TransferController.h"
 #include "items/MasonryViewportItem.h"
+#include "layout/LayoutIndex.h"
+#include "layout/MasonrySourceBase.h"
 #include "providers/MediaRegistry.h"
 
 namespace {
+
+class MockMasonrySource final : public miaopic::MasonrySourceBase {
+public:
+    explicit MockMasonrySource(QObject* parent = nullptr) : MasonrySourceBase(parent) {}
+
+    void recompute(double containerWidth, int count, int columns) {
+        const MiaoFfiLayoutConfig cfg{containerWidth, static_cast<uint32_t>(columns), 12.0, 44.0,
+                                      0.0};
+        QString err;
+        auto buf =
+            miaopic::LayoutBuffer::computeMock(cfg, static_cast<uint32_t>(count), 20260403ULL, &err);
+        if (!buf) {
+            return;
+        }
+        auto idx = std::make_shared<miaopic::LayoutIndex>();
+        idx->build(buf->cards());
+        m_buffer = std::move(buf);
+        m_index = std::move(idx);
+        emit layoutUpdated();
+    }
+
+    [[nodiscard]] std::shared_ptr<const miaopic::LayoutBuffer> buffer() const override {
+        return m_buffer;
+    }
+    [[nodiscard]] std::shared_ptr<const miaopic::LayoutIndex> index() const override {
+        return m_index;
+    }
+    [[nodiscard]] QString thumbnailUrlForIndex(uint32_t) const override { return {}; }
+
+private:
+    std::shared_ptr<miaopic::LayoutBuffer> m_buffer;
+    std::shared_ptr<miaopic::LayoutIndex> m_index;
+};
 
 bool writePng(const QString& path, int w, int h, const QColor& c) {
     QImage img(w, h, QImage::Format_RGBA8888);
@@ -38,7 +72,7 @@ QString findFixturePsd() {
         if (QFileInfo::exists(cand)) {
             return cand;
         }
-        const QString cand2 = dir.filePath(QStringLiteral("v2-qt/test-fixtures/s2_cmyk8.psd"));
+        const QString cand2 = dir.filePath(QStringLiteral("v3/test-fixtures/s2_cmyk8.psd"));
         if (QFileInfo::exists(cand2)) {
             return cand2;
         }
@@ -247,7 +281,7 @@ void LightboxTransferTest::switchingToBoardClosesInspector() {
 }
 
 void LightboxTransferTest::viewportScrollToIndexCentersTargetCardWithZeroDrift() {
-    miaopic::MasonryLabController lab(nullptr);
+    MockMasonrySource lab;
     lab.recompute(1000.0, 200, 4);
     QVERIFY(lab.buffer() != nullptr);
     QCOMPARE(lab.buffer()->totalCount(), 200u);
@@ -271,7 +305,7 @@ void LightboxTransferTest::viewportScrollToIndexCentersTargetCardWithZeroDrift()
 }
 
 void LightboxTransferTest::viewportRightClickEmitsContextMenuAndPreservesMultiSelect() {
-    miaopic::MasonryLabController lab(nullptr);
+    MockMasonrySource lab;
     lab.recompute(960.0, 20, 4);
     QVERIFY(lab.buffer() != nullptr);
 
@@ -309,7 +343,7 @@ void LightboxTransferTest::viewportRightClickEmitsContextMenuAndPreservesMultiSe
 }
 
 void LightboxTransferTest::viewportCtrlWheelZoomsWithoutScrolling() {
-    miaopic::MasonryLabController lab(nullptr);
+    MockMasonrySource lab;
     lab.recompute(960.0, 200, 4);
     QVERIFY(lab.buffer() != nullptr);
 

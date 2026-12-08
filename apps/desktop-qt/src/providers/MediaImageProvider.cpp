@@ -221,7 +221,7 @@ void deliverToResponse(QPointer<MediaImageResponse> resp, QImage image, QString 
 
 struct RustThumbCallbackCtx {
     QPointer<MediaImageResponse> response;
-    QPointer<MediaRegistry> registry;
+    std::shared_ptr<MediaRegistryState> registryState;
     std::shared_ptr<std::atomic_bool> cancelled;
     QString key;
     QElapsedTimer timer;
@@ -237,11 +237,11 @@ struct RustThumbCallbackCtx {
 
         if (ctx->cancelled->load(std::memory_order_relaxed)) {
             miaopic_ffi_image_result_free(ffiRes);
-            if (ctx->registry) {
+            if (ctx->registryState && ctx->registryState->isAlive()) {
                 MediaLoadState st;
                 st.status = QStringLiteral("cancelled");
                 st.elapsedMs = elapsedMs;
-                ctx->registry->updateState(ctx->key, kind, st);
+                ctx->registryState->updateState(ctx->key, kind, st);
             }
             deliverToResponse(
                 ctx->response, {}, QStringLiteral("ERR_CANCELLED: 缩略图任务已取消"),
@@ -259,8 +259,8 @@ struct RustThumbCallbackCtx {
             st.errorMessage = takeCString(ffiRes.status.message);
             st.elapsedMs = elapsedMs;
             miaopic_ffi_image_result_free(ffiRes);
-            if (ctx->registry) {
-                ctx->registry->updateState(ctx->key, kind, st);
+            if (ctx->registryState && ctx->registryState->isAlive()) {
+                ctx->registryState->updateState(ctx->key, kind, st);
             }
             deliverToResponse(
                 ctx->response, {}, st.errorCode + QStringLiteral(": ") + st.errorMessage,
@@ -279,8 +279,8 @@ struct RustThumbCallbackCtx {
             ready.errorCode = QStringLiteral("ERR_DECODE_FAILED");
             ready.errorMessage = QStringLiteral("缩略图像素缓冲区无效或零拷贝封装失败");
             ready.elapsedMs = elapsedMs;
-            if (ctx->registry) {
-                ctx->registry->updateState(ctx->key, kind, ready);
+            if (ctx->registryState && ctx->registryState->isAlive()) {
+                ctx->registryState->updateState(ctx->key, kind, ready);
             }
             deliverToResponse(
                 ctx->response, {}, ready.errorCode + QStringLiteral(": ") + ready.errorMessage,
@@ -290,8 +290,8 @@ struct RustThumbCallbackCtx {
             return;
         }
 
-        if (ctx->registry) {
-            ctx->registry->updateState(ctx->key, kind, ready);
+        if (ctx->registryState && ctx->registryState->isAlive()) {
+            ctx->registryState->updateState(ctx->key, kind, ready);
         }
         deliverToResponse(
             ctx->response, std::move(image), {},
@@ -304,10 +304,10 @@ struct RustThumbCallbackCtx {
 /// 预览图后台线程池解码任务（Singleflight leader：一次解码服务所有同图等待者，支持原子取消与已知哈希快路径）。
 class MediaDecodeTask final : public QRunnable {
 public:
-    MediaDecodeTask(QPointer<MediaRegistry> registry, QString flightKey, QString key,
-                    MediaSourceEntry entry, uint32_t effectiveEdge, uint64_t taskId,
+    MediaDecodeTask(std::shared_ptr<MediaRegistryState> registryState, QString flightKey,
+                    QString key, MediaSourceEntry entry, uint32_t effectiveEdge, uint64_t taskId,
                     std::shared_ptr<std::atomic_bool> taskCancelled)
-        : m_registry(std::move(registry)),
+        : m_registryState(std::move(registryState)),
           m_flightKey(std::move(flightKey)),
           m_key(std::move(key)),
           m_entry(std::move(entry)),
@@ -319,30 +319,30 @@ public:
 
     void run() override {
         const QString kind = QStringLiteral("preview");
-        if (!m_registry) {
+        if (!m_registryState || !m_registryState->isAlive()) {
             return;
         }
 
         if (m_taskCancelled && m_taskCancelled->load(std::memory_order_relaxed)) {
             MediaLoadState st;
             st.status = QStringLiteral("cancelled");
-            m_registry->updateState(m_key, kind, st);
-            m_registry->finishSdrPreview(m_flightKey, m_taskId, {}, st,
-                                         QStringLiteral("ERR_CANCELLED: 请求已取消"));
+            m_registryState->updateState(m_key, kind, st);
+            m_registryState->finishSdrPreview(m_flightKey, m_taskId, {}, st,
+                                              QStringLiteral("ERR_CANCELLED: 请求已取消"));
             return;
         }
 
         {
             MediaLoadState loading;
             loading.status = QStringLiteral("loading");
-            m_registry->updateState(m_key, kind, loading);
+            m_registryState->updateState(m_key, kind, loading);
         }
 
         QElapsedTimer timer;
         timer.start();
 
         const QByteArray srcUtf8 = m_entry.sourcePath.toUtf8();
-        const QByteArray cacheUtf8 = m_registry->cacheRoot().toUtf8();
+        const QByteArray cacheUtf8 = m_registryState->cacheRoot().toUtf8();
         const QByteArray knownHashUtf8 = m_entry.fileHash.trimmed().toUtf8();
         const char* knownHashPtr = knownHashUtf8.isEmpty() ? nullptr : knownHashUtf8.constData();
 
@@ -356,9 +356,9 @@ public:
             MediaLoadState st;
             st.status = QStringLiteral("cancelled");
             st.elapsedMs = elapsedMs;
-            m_registry->updateState(m_key, kind, st);
-            m_registry->finishSdrPreview(m_flightKey, m_taskId, {}, st,
-                                         QStringLiteral("ERR_CANCELLED: 解码完成前请求已取消"));
+            m_registryState->updateState(m_key, kind, st);
+            m_registryState->finishSdrPreview(m_flightKey, m_taskId, {}, st,
+                                              QStringLiteral("ERR_CANCELLED: 解码完成前请求已取消"));
             return;
         }
 
@@ -370,9 +370,9 @@ public:
             st.errorMessage = takeCString(ffiRes.status.message);
             st.elapsedMs = elapsedMs;
             miaopic_ffi_image_result_free(ffiRes);
-            m_registry->updateState(m_key, kind, st);
-            m_registry->finishSdrPreview(m_flightKey, m_taskId, {}, st,
-                                         st.errorCode + QStringLiteral(": ") + st.errorMessage);
+            m_registryState->updateState(m_key, kind, st);
+            m_registryState->finishSdrPreview(m_flightKey, m_taskId, {}, st,
+                                              st.errorCode + QStringLiteral(": ") + st.errorMessage);
             return;
         }
 
@@ -385,21 +385,22 @@ public:
             ready.errorCode = QStringLiteral("ERR_DECODE_FAILED");
             ready.errorMessage = QStringLiteral("预览像素缓冲区无效或零拷贝封装失败");
             ready.elapsedMs = elapsedMs;
-            m_registry->updateState(m_key, kind, ready);
-            m_registry->finishSdrPreview(m_flightKey, m_taskId, {}, ready,
-                                         ready.errorCode + QStringLiteral(": ") + ready.errorMessage);
+            m_registryState->updateState(m_key, kind, ready);
+            m_registryState->finishSdrPreview(
+                m_flightKey, m_taskId, {}, ready,
+                ready.errorCode + QStringLiteral(": ") + ready.errorMessage);
             return;
         }
 
-        m_registry->updateState(m_key, kind, ready);
+        m_registryState->updateState(m_key, kind, ready);
         if (m_effectiveEdge == 2560) {
-            m_registry->storePreviewImage(m_key, image);
+            m_registryState->storePreviewImage(m_key, image);
         }
-        m_registry->finishSdrPreview(m_flightKey, m_taskId, image, ready, {});
+        m_registryState->finishSdrPreview(m_flightKey, m_taskId, image, ready, {});
     }
 
 private:
-    QPointer<MediaRegistry> m_registry;
+    std::shared_ptr<MediaRegistryState> m_registryState;
     QString m_flightKey;
     QString m_key;
     MediaSourceEntry m_entry;
@@ -410,7 +411,8 @@ private:
 
 MediaImageResponse::MediaImageResponse(MediaRegistry* registry, QThreadPool* pool,
                                        MediaResolveMode mode, QString rawId, QSize requestedSize)
-    : m_cancelled(std::make_shared<std::atomic_bool>(false)), m_registry(registry) {
+    : m_cancelled(std::make_shared<std::atomic_bool>(false)),
+      m_registryState(registry != nullptr ? registry->sharedState() : nullptr) {
     if (mode == MediaResolveMode::Thumb) {
         startThumbRequest(registry, rawId, requestedSize);
         return;
@@ -494,7 +496,7 @@ MediaImageResponse::MediaImageResponse(MediaRegistry* registry, QThreadPool* poo
         return;
     }
 
-    auto* task = new MediaDecodeTask(registry, m_previewFlightKey, key, std::move(entry),
+    auto* task = new MediaDecodeTask(m_registryState, m_previewFlightKey, key, std::move(entry),
                                      effectiveEdge, taskId, std::move(taskCancelled));
     QThreadPool* targetPool =
         pool != nullptr ? pool : (registry->decodePool() != nullptr ? registry->decodePool()
@@ -616,7 +618,7 @@ void MediaImageResponse::startThumbRequest(MediaRegistry* registry, const QStrin
 
     auto* ctx = new RustThumbCallbackCtx{};
     ctx->response = this;
-    ctx->registry = registry;
+    ctx->registryState = m_registryState;
     ctx->cancelled = m_cancelled;
     ctx->key = key;
     ctx->timer.start();
@@ -698,8 +700,8 @@ QString MediaImageResponse::errorString() const {
 
 void MediaImageResponse::cancel() {
     m_cancelled->store(true, std::memory_order_relaxed);
-    if (!m_previewFlightKey.isEmpty() && m_registry) {
-        m_registry->cancelSdrPreviewWaiter(m_previewFlightKey, m_cancelled);
+    if (!m_previewFlightKey.isEmpty() && m_registryState) {
+        m_registryState->cancelSdrPreviewWaiter(m_previewFlightKey, m_cancelled);
     }
     const uint64_t tid = m_rustTaskId.load(std::memory_order_acquire);
     if (tid > 0 && !m_rustCacheRootUtf8.isEmpty()) {

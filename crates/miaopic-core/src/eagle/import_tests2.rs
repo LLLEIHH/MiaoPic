@@ -231,3 +231,72 @@ fn elapsed_ms_is_recorded() {
     // 只断言字段被填了（不断言具体耗时，那是环境相关的）
     assert!(out.elapsed_ms < 60_000, "耗时异常: {}", out.elapsed_ms);
 }
+
+#[test]
+fn eagle_star_rating_and_prependable_fractional_folder_sort_order() {
+    let lib = FakeLib::new("star-sort");
+    let mut scan = make_scan(&lib);
+    // 再追加两个同级根文件夹以验证严格升序与可前插分数索引
+    scan.folders.push(crate::eagle::parse::EagleFolder {
+        eagle_id: "C".into(),
+        name: "场景".into(),
+        parent: None,
+        sort_index: 1,
+        icon: None,
+        icon_color: None,
+    });
+    scan.folders.push(crate::eagle::parse::EagleFolder {
+        eagle_id: "D".into(),
+        name: "概念".into(),
+        parent: None,
+        sort_index: 2,
+        icon: None,
+        icon_color: None,
+    });
+
+    // 同时验证 parse_item_metadata 解析 Eagle star 字段并钳制在 0..=5
+    let parsed_star = crate::eagle::parse::parse_item_metadata(
+        r#"{"id":"S1","name":"rated","ext":"png","star":5,"width":100,"height":100}"#,
+        &lib.path().join("images/S1.info"),
+        &["rated.png".to_string()],
+    )
+    .unwrap();
+    assert_eq!(parsed_star.rating, 5);
+    let parsed_clamped = crate::eagle::parse::parse_item_metadata(
+        r#"{"id":"S2","name":"rated","ext":"png","star":9,"width":100,"height":100}"#,
+        &lib.path().join("images/S2.info"),
+        &["rated.png".to_string()],
+    )
+    .unwrap();
+    assert_eq!(parsed_clamped.rating, 5);
+
+    let (mut db, _tmp) = open_db();
+    import_library(db.conn_mut(), &scan, &ImportOptions::new("星级测试库")).unwrap();
+
+    let ratings: Vec<i64> = db
+        .conn()
+        .prepare("SELECT rating FROM assets ORDER BY file_name ASC")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(ratings, vec![4, 0], "Eagle star=4 必须正确写入 assets.rating");
+
+    let root_folders = crate::db::folders::list_children(db.conn(), None).unwrap();
+    assert_eq!(root_folders.len(), 3);
+    let sorts: Vec<String> = root_folders.iter().map(|f| f.sort_order.clone()).collect();
+    assert!(
+        crate::db::fractional::is_strictly_sorted(&sorts),
+        "Eagle 文件夹 sort_order 必须严格升序: {sorts:?}"
+    );
+    // 关键回归：此前 format!("{:010}", 0) 会产出 "0000000000"，导致无法在其之前插入新键或退化
+    let before_first = crate::db::fractional::between(None, Some(&sorts[0])).unwrap();
+    assert!(
+        before_first < sorts[0],
+        "首目录 sort_order {:?} 必须支持安全前插，生成键 {:?}",
+        sorts[0],
+        before_first
+    );
+    assert_ne!(sorts[0], "0000000000");
+}

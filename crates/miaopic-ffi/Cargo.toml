@@ -1,7 +1,7 @@
 [package]
 name = "miaopic-ffi"
-version = "0.1.0"
-description = "MiaoPic v2 Rust -> C/C++ 稳定 ABI 桥接层（cdylib + cbindgen）"
+version = "3.0.0"
+description = "MiaoPic v3 Rust -> C/C++ 稳定 ABI 桥接层（cdylib + cbindgen）"
 license = "GPL-3.0"
 edition = "2021"
 rust-version = "1.82"

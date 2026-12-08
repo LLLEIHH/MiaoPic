@@ -247,17 +247,13 @@ pub fn remove_assets(
             let tx = conn.transaction().map_err(db_err)?;
 
             // `asset_folders` / `asset_colors` / `asset_tags` 有 ON DELETE CASCADE，
-            // 但 `assets_fts` 是虚拟表没有外键，必须手动清理。按 400 分片防止超 SQLITE_MAX_VARIABLE_NUMBER。
+            // 但 `assets_fts` 是虚拟表没有外键，必须在删 `assets` 之前按 `rowid` 精准清理（`O(log N)`）。
             for chunk in asset_ids.chunks(400) {
+                super::fts::delete_rows(&tx, chunk)?;
+
                 let ph = placeholders(chunk.len(), 1);
                 let binds: Vec<&dyn rusqlite::ToSql> =
                     chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
-                tx.execute(
-                    &format!("DELETE FROM assets_fts WHERE asset_id IN ({ph})"),
-                    binds.as_slice(),
-                )
-                .map_err(db_err)?;
-
                 result.affected += tx
                     .execute(
                         &format!("DELETE FROM assets WHERE id IN ({ph})"),

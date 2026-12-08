@@ -136,6 +136,18 @@ void MasonryViewportItem::setController(MasonrySourceBase* controller) {
                 }
             }
         });
+        connect(m_controller, &MasonrySourceBase::singleCardDataChanged, this,
+                [this](uint32_t itemIndex) {
+                    if (!m_buffer) {
+                        return;
+                    }
+                    const auto cards = m_buffer->cards();
+                    const auto it = m_activeCards.constFind(itemIndex);
+                    if (it != m_activeCards.cend() && it.value() != nullptr &&
+                        itemIndex < cards.size()) {
+                        applyCardData(it.value(), cards[itemIndex]);
+                    }
+                });
         connect(m_controller, &MasonrySourceBase::singleCardRevisionChanged, this,
                 [this](uint32_t itemIndex, int revision) {
                     const auto it = m_activeCards.constFind(itemIndex);

@@ -20,12 +20,36 @@
 //! 引入新依赖的代价（编译时间、GPL 兼容审计、禁运风险）远超收益。
 //! 若将来要做「按色板相似度排序」这类精细功能，再换成真正的 k-means。
 
+use std::cell::RefCell;
+
 use rusqlite::{params, Connection};
 
 use crate::error::{MiaoError, MiaoResult};
 
 use crate::color::rgb_to_lab;
 use crate::media::DecodedImage;
+
+/// RGB 5-5-5 量化桶总数（32³ = 32,768）。
+const BUCKET_COUNT: usize = 32 * 32 * 32;
+
+/// 线程本地定长桶累加草稿：单线程仅分配一次 512 KB，按 `touched` 稀疏清零，彻底消除 `HashMap` 哈希与堆扩容开销。
+struct PaletteScratch {
+    buckets: Box<[(u32, u32, u32, u32)]>,
+    touched: Vec<u16>,
+}
+
+impl PaletteScratch {
+    fn new() -> Self {
+        Self {
+            buckets: vec![(0u32, 0u32, 0u32, 0u32); BUCKET_COUNT].into_boxed_slice(),
+            touched: Vec::with_capacity(1024),
+        }
+    }
+}
+
+thread_local! {
+    static TLS_PALETTE_SCRATCH: RefCell<PaletteScratch> = RefCell::new(PaletteScratch::new());
+}
 
 /// 最多写入的色数（`schema.sql` 的 `CHECK (rank BETWEEN 0 AND 7)`）。
 pub const MAX_PALETTE: usize = 8;
@@ -65,47 +89,59 @@ pub fn extract(img: &DecodedImage) -> Vec<PaletteColor> {
         return Vec::new();
     }
 
-    // 抽样步长：至少 1（不抽样时就是全量）
+    // 抽样步长：至少 1（不抽样时就是全量；最多采样 < 128,000 像素，u32 累加绝对无溢出）
     let step = (total_px / SAMPLE_LIMIT).max(1);
+    let max_px = total_px.min(img.rgba.len() / 4);
 
-    // 桶键：各通道 32 级量化（>>3）
-    // 值：(像素数, r 累计, g 累计, b 累计)
-    let mut buckets: std::collections::HashMap<u32, (u64, u64, u64, u64)> =
-        std::collections::HashMap::new();
-    let mut sampled = 0u64;
+    let (sampled, mut sorted) = TLS_PALETTE_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let PaletteScratch { buckets, touched } = &mut *scratch;
+        touched.clear();
+        let mut sampled = 0u64;
 
-    let mut idx = 0usize;
-    while idx < total_px {
-        let p = idx * 4;
-        if p + 3 >= img.rgba.len() {
-            break;
-        }
-        let a = img.rgba[p + 3];
-        // 完全透明跳过；半透明仍计入（它是可见的颜色）
-        if a == 0 {
+        let mut idx = 0usize;
+        while idx < max_px {
+            let p = idx * 4;
+            let a = img.rgba[p + 3];
+            // 完全透明跳过；半透明仍计入（它是可见的颜色）
+            if a == 0 {
+                idx += step;
+                continue;
+            }
+            let (r, g, b) = (img.rgba[p], img.rgba[p + 1], img.rgba[p + 2]);
+            let key =
+                ((usize::from(r >> 3)) << 10) | ((usize::from(g >> 3)) << 5) | usize::from(b >> 3);
+            let slot = &mut buckets[key];
+            if slot.0 == 0 {
+                touched.push(key as u16);
+            }
+            slot.0 += 1;
+            slot.1 += u32::from(r);
+            slot.2 += u32::from(g);
+            slot.3 += u32::from(b);
+
+            sampled += 1;
             idx += step;
-            continue;
         }
-        let (r, g, b) = (img.rgba[p], img.rgba[p + 1], img.rgba[p + 2]);
 
-        let key = (u32::from(r >> 3) << 10) | (u32::from(g >> 3) << 5) | u32::from(b >> 3);
-        let e = buckets.entry(key).or_insert((0, 0, 0, 0));
-        e.0 += 1;
-        e.1 += u64::from(r);
-        e.2 += u64::from(g);
-        e.3 += u64::from(b);
-
-        sampled += 1;
-        idx += step;
-    }
+        let mut entries: Vec<(u32, (u32, u32, u32, u32))> = Vec::with_capacity(touched.len());
+        for &k in touched.iter() {
+            let idx_k = usize::from(k);
+            let acc = buckets[idx_k];
+            buckets[idx_k] = (0, 0, 0, 0);
+            if acc.0 > 0 {
+                entries.push((u32::from(k), acc));
+            }
+        }
+        touched.clear();
+        (sampled, entries)
+    });
 
     if sampled == 0 {
         return Vec::new();
     }
 
-    let mut sorted: Vec<(u32, (u64, u64, u64, u64))> = buckets.into_iter().collect();
-    // 按像素数降序；同数量时按桶键升序保证**确定性**（同图同结果，
-    // 缓存与测试都依赖这一点）
+    // 按像素数降序；同数量时按桶键升序保证**确定性**（同图同结果，缓存与测试都依赖这一点）
     sorted.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then(a.0.cmp(&b.0)));
 
     sorted
@@ -121,7 +157,7 @@ pub fn extract(img: &DecodedImage) -> Vec<PaletteColor> {
                 lab_l: lab.l,
                 lab_a: lab.a,
                 lab_b: lab.b,
-                ratio: n as f64 / sampled as f64,
+                ratio: f64::from(n) / sampled as f64,
             }
         })
         .collect()
@@ -129,25 +165,41 @@ pub fn extract(img: &DecodedImage) -> Vec<PaletteColor> {
 
 /// 把提取结果写入 `asset_colors`（先清后写，幂等）。
 pub fn store(conn: &Connection, asset_id: &str, colors: &[PaletteColor]) -> MiaoResult<usize> {
-    conn.execute("DELETE FROM asset_colors WHERE asset_id = ?1", [asset_id])
+    conn.prepare_cached("DELETE FROM asset_colors WHERE asset_id = ?1")
+        .map_err(db_err)?
+        .execute([asset_id])
+        .map_err(db_err)?;
+
+    let written = insert_new(conn, asset_id, colors)?;
+    crate::color::index::invalidate_conn(conn);
+    Ok(written)
+}
+
+/// 为新导入素材直接写入 `asset_colors`（跳过冗余 `DELETE`，复用预编译语句）。
+pub fn insert_new(conn: &Connection, asset_id: &str, colors: &[PaletteColor]) -> MiaoResult<usize> {
+    if colors.is_empty() {
+        return Ok(0);
+    }
+    let mut stmt = conn
+        .prepare_cached(
+            "INSERT INTO asset_colors (asset_id, rank, hex, lab_l, lab_a, lab_b, ratio)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        )
         .map_err(db_err)?;
 
     for (rank, c) in colors.iter().take(MAX_PALETTE).enumerate() {
-        conn.execute(
-            "INSERT INTO asset_colors (asset_id, rank, hex, lab_l, lab_a, lab_b, ratio)
-             VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            params![
-                asset_id,
-                rank as i64,
-                c.hex,
-                c.lab_l,
-                c.lab_a,
-                c.lab_b,
-                c.ratio.clamp(0.0, 1.0)
-            ],
-        )
+        stmt.execute(params![
+            asset_id,
+            rank as i64,
+            c.hex,
+            c.lab_l,
+            c.lab_a,
+            c.lab_b,
+            c.ratio.clamp(0.0, 1.0)
+        ])
         .map_err(db_err)?;
     }
+    crate::color::index::invalidate_conn(conn);
     Ok(colors.len().min(MAX_PALETTE))
 }
 

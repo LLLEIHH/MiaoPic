@@ -20,6 +20,22 @@ const TOUCH_FLUSH_THRESHOLD: usize = 128;
 const EVICT_BATCH_LIMIT: i64 = 256;
 const MAX_READER_CONNS: usize = 4;
 
+/// 淘汰阶段一：优先淘汰历史低档位或低像素桶记录，直接沿 `idx_thumb_lru(last_accessed_at)` 顺序扫描（零 TEMP B-TREE）。
+pub(crate) const SQL_EVICT_STALE_CANDIDATES: &str =
+    "SELECT asset_id, bucket_size, source_hash, byte_size, last_accessed_at
+     FROM thumb_cache
+     WHERE tier < ?1 OR bucket_size < ?2
+     ORDER BY last_accessed_at ASC
+     LIMIT ?3";
+
+/// 淘汰阶段二：若当前配额仍超限，再沿 `idx_thumb_lru(last_accessed_at)` 顺序淘汰当前档位最久未用记录（零 TEMP B-TREE）。
+pub(crate) const SQL_EVICT_ACTIVE_CANDIDATES: &str =
+    "SELECT asset_id, bucket_size, source_hash, byte_size, last_accessed_at
+     FROM thumb_cache
+     WHERE tier >= ?1 AND bucket_size >= ?2
+     ORDER BY last_accessed_at ASC
+     LIMIT ?3";
+
 /// `thumb_cache` 单条元数据记录（精确对齐方案 §6.3 字段定义）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThumbCacheRecord {
@@ -379,6 +395,7 @@ impl ThumbCacheIndex {
         let target_bytes = (quota_bytes.saturating_mul(9)) / 10;
         let mut evicted_files = 0u64;
         let mut freed_bytes = 0u64;
+        let mut stale_exhausted = false;
 
         loop {
             let mut files_to_unlink: Vec<(u32, String)> = Vec::new();
@@ -402,37 +419,56 @@ impl ThumbCacheIndex {
                     });
                 }
 
-                let candidates: Vec<(String, u32, String, u64, i64)> = {
+                let mut candidates: Vec<(String, u32, String, u64, i64)> =
+                    Vec::with_capacity(EVICT_BATCH_LIMIT as usize);
+                let active_tier_i64 = i64::from(active_tier.as_u8());
+                let active_bucket_i64 = i64::from(active_bucket);
+
+                let map_candidate = |r: &rusqlite::Row<'_>| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?.max(0) as u32,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?.max(0) as u64,
+                        r.get::<_, i64>(4)?,
+                    ))
+                };
+
+                // 阶段 1：优先沿 `idx_thumb_lru` 淘汰旧档位/小桶（无 CASE 排序，避免全表 TEMP B-TREE）
+                if !stale_exhausted {
                     let mut stmt = conn
-                        .prepare(
-                            "SELECT asset_id, bucket_size, source_hash, byte_size, last_accessed_at
-                             FROM thumb_cache
-                             ORDER BY
-                                 CASE WHEN tier < ?1 OR bucket_size < ?2 THEN 0 ELSE 1 END ASC,
-                                 last_accessed_at ASC
-                             LIMIT ?3",
-                        )
+                        .prepare_cached(SQL_EVICT_STALE_CANDIDATES)
                         .map_err(db_err)?;
                     let rows = stmt
                         .query_map(
-                            params![
-                                i64::from(active_tier.as_u8()),
-                                i64::from(active_bucket),
-                                EVICT_BATCH_LIMIT
-                            ],
-                            |r| {
-                                Ok((
-                                    r.get::<_, String>(0)?,
-                                    r.get::<_, i64>(1)?.max(0) as u32,
-                                    r.get::<_, String>(2)?,
-                                    r.get::<_, i64>(3)?.max(0) as u64,
-                                    r.get::<_, i64>(4)?,
-                                ))
-                            },
+                            params![active_tier_i64, active_bucket_i64, EVICT_BATCH_LIMIT],
+                            map_candidate,
                         )
                         .map_err(db_err)?;
-                    rows.flatten().collect()
-                };
+                    for row in rows.flatten() {
+                        candidates.push(row);
+                    }
+                    if (candidates.len() as i64) < EVICT_BATCH_LIMIT {
+                        stale_exhausted = true;
+                    }
+                }
+
+                // 阶段 2：旧档位不足一整批时，沿 `idx_thumb_lru` 补足当前档位最久未访问记录
+                let remain_limit = EVICT_BATCH_LIMIT - (candidates.len() as i64);
+                if remain_limit > 0 {
+                    let mut stmt = conn
+                        .prepare_cached(SQL_EVICT_ACTIVE_CANDIDATES)
+                        .map_err(db_err)?;
+                    let rows = stmt
+                        .query_map(
+                            params![active_tier_i64, active_bucket_i64, remain_limit],
+                            map_candidate,
+                        )
+                        .map_err(db_err)?;
+                    for row in rows.flatten() {
+                        candidates.push(row);
+                    }
+                }
 
                 if candidates.is_empty() {
                     return Ok(EvictReport {

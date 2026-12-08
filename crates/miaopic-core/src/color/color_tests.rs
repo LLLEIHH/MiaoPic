@@ -331,3 +331,111 @@ fn hex_takes_priority_over_preset_names() {
     let expect = rgb_to_lab(255, 85, 0);
     close(lab.l, expect.l, 1e-9);
 }
+
+#[test]
+fn english_color_names_resolve_case_insensitively_to_same_family_centers() {
+    let pairs = [
+        ("red", "红"),
+        ("RED", "红"),
+        ("orange", "橙"),
+        ("yellow", "黄"),
+        ("green", "绿"),
+        ("cyan", "青"),
+        ("blue", "蓝"),
+        ("navy", "藏蓝"),
+        ("purple", "紫"),
+        ("pink", "粉"),
+        ("white", "白"),
+        ("gray", "灰"),
+        ("GREY", "灰"),
+        ("black", "黑"),
+    ];
+    for (en, zh) in pairs {
+        let len = parse_color(en).unwrap_or_else(|| panic!("英文色名 {en:?} 应可解析"));
+        let lzh = parse_color(zh).unwrap();
+        close(len.delta_e(lzh), 0.0, 1e-9);
+    }
+    assert_eq!(parse_color_rgb("red"), Some((220, 38, 38)));
+    assert_eq!(parse_color_rgb("navy"), Some((30, 58, 110)));
+}
+
+#[test]
+fn in_memory_color_index_supports_dominant_secondary_delta_e_order_and_invalidation() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db_path = tmp.path().join("color_idx.db");
+    let mut db = crate::db::Db::open(&db_path, crate::db::OpenMode::ReadWrite).unwrap();
+    crate::db::migrate::migrate(db.conn_mut()).unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO library_roots (id, name, root_path, mode, is_offline, created_at, updated_at)
+             VALUES ('r1', 'Lib', 'C:/lib', 'managed', 0, 1, 1)",
+            [],
+        )
+        .unwrap();
+
+    for (id, name) in [("a_exact", "exact.png"), ("a_near", "near.png"), ("a_sec", "sec.png")] {
+        db.conn()
+            .execute(
+                "INSERT INTO assets (id, root_id, rel_path, file_name, ext, file_size, file_hash,
+                                     imported_at, updated_at)
+                 VALUES (?1, 'r1', ?2, ?2, 'png', 100, ?1, 1, 1)",
+                rusqlite::params![id, name],
+            )
+            .unwrap();
+    }
+
+    let insert_c = |aid: &str, rank: i64, hex: &str, ratio: f64| {
+        let lab = parse_color(hex).unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO asset_colors (asset_id, rank, hex, lab_l, lab_a, lab_b, ratio)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![aid, rank, hex, lab.l, lab.a, lab.b, ratio],
+            )
+            .unwrap();
+    };
+    // a_exact: 主色精确 #DC2626
+    insert_c("a_exact", 0, "#DC2626", 0.7);
+    // a_near: 主色略偏暗红 #CC2424 (ΔE ≈ 5 < 8.0 secondary_penalty < 15)
+    insert_c("a_near", 0, "#CC2424", 0.6);
+    // a_sec: 主色白色，次色 #DC2626 占 30%
+    insert_c("a_sec", 0, "#F6F6F6", 0.65);
+    insert_c("a_sec", 1, "#DC2626", 0.30);
+
+    let target = parse_color("#DC2626").unwrap();
+
+    // 1. 纯主色模式：仅命中 a_exact 与 a_near，且严格按 ΔE 升序（exact 排在 near 前）
+    let dom_hits = index::search_conn(db.conn(), target, 15.0, ColorSearchScope::DominantOnly).unwrap();
+    assert_eq!(dom_hits.len(), 2);
+    assert!(dom_hits[0].delta_e < dom_hits[1].delta_e);
+
+    // 2. 主次色融合模式：a_sec 的 rank=1 (ratio=0.30) 也能命中，且受惩罚排在纯主色之后
+    let mixed = index::search_conn(
+        db.conn(),
+        target,
+        15.0,
+        ColorSearchScope::DominantAndSecondary {
+            max_rank: 3,
+            min_ratio: 0.2,
+            secondary_penalty: 8.0,
+        },
+    )
+    .unwrap();
+    assert_eq!(mixed.len(), 3);
+    assert_eq!(mixed[0].rank, 0);
+    assert_eq!(mixed[2].rank, 1);
+
+    // 3. 写入新色板后缓存必须即时感知，不返回陈旧结果
+    db.conn()
+        .execute(
+            "INSERT INTO assets (id, root_id, rel_path, file_name, ext, file_size, file_hash, imported_at, updated_at)
+             VALUES ('a_new', 'r1', 'new.png', 'new.png', 'png', 100, 'a_new', 1, 1)",
+            [],
+        )
+        .unwrap();
+    insert_c("a_new", 0, "#DC2626", 0.9);
+    let after = index::search_conn(db.conn(), target, 15.0, ColorSearchScope::DominantOnly).unwrap();
+    assert_eq!(after.len(), 3, "新增 asset_colors 后内存索引必须即时刷新");
+
+    index::evict(&db_path);
+}

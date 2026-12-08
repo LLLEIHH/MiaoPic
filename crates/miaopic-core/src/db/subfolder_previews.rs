@@ -106,75 +106,146 @@ pub fn list_subfolder_cards(
         }
     }
 
-    let mut total_count_stmt = conn
-        .prepare(
-            "SELECT COUNT(DISTINCT af.asset_id)
-             FROM folders f
-             JOIN asset_folders af ON af.folder_id = f.id
-             JOIN assets a ON a.id = af.asset_id
-             WHERE f.path >= ?1 AND f.path < ?2 AND a.is_trashed = 0",
+    // 2) 批量查询父目录物化路径，使用单次范围扫描 + 窗口函数一次性获取所有直接子文件夹的递归计数与 Top-4 样例，
+    //    彻底消除此前 2*N 次子目录循环查询。
+    let parent_path: String = conn
+        .query_row(
+            "SELECT path FROM folders WHERE id = ?1",
+            [parent_folder_id],
+            |r| r.get(0),
         )
         .map_err(db_err)?;
+    let parent_upper = prefix_upper_bound(&parent_path);
+    // SQLite SUBSTR 索引从 1 开始且按 Unicode 字符计数
+    let child_id_start = parent_path.chars().count() as i64 + 1;
 
-    // 使用非关联 IN 子查询从 folders.path → asset_folders 驱动，彻底消除空/小目录全库扫描 assets 的卡顿！
-    let mut sample_stmt = conn
-        .prepare(
-            "SELECT a.id, a.file_name, a.ext, a.file_hash, r.root_path, a.rel_path,
-                    CASE WHEN a.is_offline = 1 OR r.is_offline = 1 THEN 1 ELSE 0 END
-             FROM assets a
-             JOIN library_roots r ON r.id = a.root_id
-             WHERE a.is_trashed = 0
-               AND a.id IN (
-                   SELECT af.asset_id FROM folders f
-                   JOIN asset_folders af ON af.folder_id = f.id
-                   WHERE f.path >= ?1 AND f.path < ?2
-               )
-             ORDER BY a.imported_at DESC, a.id ASC
-             LIMIT ?3",
-        )
-        .map_err(db_err)?;
+    let any_has_subfolders = children
+        .iter()
+        .any(|(id, _, _, _)| child_dir_counts.get(id).copied().unwrap_or(0) > 0);
 
-    let mut out = Vec::with_capacity(children.len());
-    for (id, name, path, color) in children {
-        let asset_count = direct_counts.get(&id).copied().unwrap_or(0);
-        let child_folder_count = child_dir_counts.get(&id).copied().unwrap_or(0);
+    let mut recursive_counts: std::collections::HashMap<String, i64> = if any_has_subfolders {
+        let mut rec_map = std::collections::HashMap::with_capacity(children.len());
+        let mut rstmt = conn
+            .prepare(
+                "WITH sub AS (
+                     SELECT id,
+                            SUBSTR(path, ?3, INSTR(SUBSTR(path, ?3), '/') - 1) AS direct_child_id
+                     FROM folders
+                     WHERE path > ?1 AND path < ?2
+                 )
+                 SELECT sub.direct_child_id, COUNT(DISTINCT af.asset_id)
+                 FROM sub
+                 JOIN asset_folders af ON af.folder_id = sub.id
+                 JOIN assets a ON a.id = af.asset_id
+                 WHERE a.is_trashed = 0
+                 GROUP BY sub.direct_child_id",
+            )
+            .map_err(db_err)?;
+        let rows = rstmt
+            .query_map(params![&parent_path, &parent_upper, child_id_start], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
+            .map_err(db_err)?;
+        for row in rows {
+            let (cid, cnt) = row.map_err(db_err)?;
+            rec_map.insert(cid, cnt);
+        }
+        rec_map
+    } else {
+        direct_counts.clone()
+    };
 
-        // 无子目录的叶子子文件夹：total_count 恒等于 asset_count，且空目录直接跳过样例查询
-        let total_count: i64 = if child_folder_count == 0 {
-            asset_count
+    let any_has_assets = children.iter().any(|(id, _, _, _)| {
+        let cnt = if child_dir_counts.get(id).copied().unwrap_or(0) == 0 {
+            direct_counts.get(id).copied().unwrap_or(0)
         } else {
-            let upper = prefix_upper_bound(&path);
-            total_count_stmt
-                .query_row(params![&path, &upper], |r| r.get(0))
-                .map_err(db_err)?
+            recursive_counts.get(id).copied().unwrap_or(0)
         };
+        cnt > 0
+    });
 
-        let samples: Vec<FolderSampleAsset> = if total_count == 0 {
-            Vec::new()
-        } else {
-            let upper = prefix_upper_bound(&path);
-            sample_stmt
-                .query_map(params![&path, &upper, MAX_SAMPLES_PER_FOLDER], |r| {
-                    let root_path: String = r.get(4)?;
-                    let rel_path: String = r.get(5)?;
+    let mut samples_by_child: std::collections::HashMap<String, Vec<FolderSampleAsset>> =
+        std::collections::HashMap::new();
+    if any_has_assets {
+        let mut sstmt = conn
+            .prepare(
+                "WITH sub AS (
+                     SELECT id,
+                            SUBSTR(path, ?3, INSTR(SUBSTR(path, ?3), '/') - 1) AS direct_child_id
+                     FROM folders
+                     WHERE path > ?1 AND path < ?2
+                 ),
+                 distinct_assets AS (
+                     SELECT DISTINCT sub.direct_child_id, af.asset_id
+                     FROM sub
+                     JOIN asset_folders af ON af.folder_id = sub.id
+                 ),
+                 ranked AS (
+                     SELECT da.direct_child_id,
+                            a.id, a.file_name, a.ext, a.file_hash, r.root_path, a.rel_path,
+                            CASE WHEN a.is_offline = 1 OR r.is_offline = 1 THEN 1 ELSE 0 END AS is_offline,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY da.direct_child_id
+                                ORDER BY a.imported_at DESC, a.id ASC
+                            ) AS rn
+                     FROM distinct_assets da
+                     JOIN assets a ON a.id = da.asset_id
+                     JOIN library_roots r ON r.id = a.root_id
+                     WHERE a.is_trashed = 0
+                 )
+                 SELECT direct_child_id, id, file_name, ext, file_hash, root_path, rel_path, is_offline
+                 FROM ranked
+                 WHERE rn <= ?4
+                 ORDER BY direct_child_id ASC, rn ASC",
+            )
+            .map_err(db_err)?;
+        let rows = sstmt
+            .query_map(
+                params![
+                    &parent_path,
+                    &parent_upper,
+                    child_id_start,
+                    MAX_SAMPLES_PER_FOLDER
+                ],
+                |r| {
+                    let cid: String = r.get(0)?;
+                    let root_path: String = r.get(5)?;
+                    let rel_path: String = r.get(6)?;
                     let abs_path = if rel_path.is_empty() {
                         root_path
                     } else {
                         format!("{}/{}", root_path.trim_end_matches(['/', '\\']), rel_path)
                     };
-                    Ok(FolderSampleAsset {
-                        id: r.get(0)?,
-                        file_name: r.get(1)?,
-                        ext: r.get(2)?,
-                        file_hash: r.get(3)?,
-                        abs_path,
-                        is_offline: r.get::<_, i64>(6)? == 1,
-                    })
-                })
-                .map_err(db_err)?
-                .map(|r| r.map_err(db_err))
-                .collect::<MiaoResult<Vec<_>>>()?
+                    Ok((
+                        cid,
+                        FolderSampleAsset {
+                            id: r.get(1)?,
+                            file_name: r.get(2)?,
+                            ext: r.get(3)?,
+                            file_hash: r.get(4)?,
+                            abs_path,
+                            is_offline: r.get::<_, i64>(7)? == 1,
+                        },
+                    ))
+                },
+            )
+            .map_err(db_err)?;
+        for row in rows {
+            let (cid, sample) = row.map_err(db_err)?;
+            samples_by_child.entry(cid).or_default().push(sample);
+        }
+    }
+
+    let mut out = Vec::with_capacity(children.len());
+    for (id, name, _path, color) in children {
+        let asset_count = direct_counts.get(&id).copied().unwrap_or(0);
+        let child_folder_count = child_dir_counts.get(&id).copied().unwrap_or(0);
+        let total_count = if child_folder_count == 0 {
+            asset_count
+        } else {
+            recursive_counts.remove(&id).unwrap_or(0)
         };
+        let samples = samples_by_child.remove(&id).unwrap_or_default();
 
         out.push(SubfolderCard {
             id,
@@ -262,5 +333,67 @@ mod tests {
 
         // Leaf folder has no subfolders
         assert!(list_subfolder_cards(db.conn(), &grand.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn batched_subfolder_cards_dedup_across_depth_and_cap_top4_per_child() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("batch_sub.db");
+        let mut db = Db::open(&db_path, OpenMode::ReadWrite).unwrap();
+        migrate::migrate(db.conn_mut()).unwrap();
+
+        let root = roots::create(
+            db.conn(),
+            roots::NewLibraryRoot {
+                name: "r",
+                root_path: "C:/pics",
+                volume_id: None,
+                mode: roots::RootMode::Managed,
+            },
+        )
+        .unwrap();
+
+        let parent = folders::create(db.conn(), None, "项目").unwrap();
+        let sub1 = folders::create(db.conn(), Some(&parent.id), "子一").unwrap();
+        let sub2 = folders::create(db.conn(), Some(&parent.id), "子二").unwrap();
+        let grand1 = folders::create(db.conn(), Some(&sub1.id), "孙一").unwrap();
+
+        for i in 1..=6i64 {
+            seed_asset(
+                db.conn(),
+                &root.id,
+                &format!("a{i}"),
+                &format!("p{i}.png"),
+                i * 100,
+                0,
+            );
+        }
+        // a1 同时位于 sub1 与 grand1（递归去重应计 1 次，且样例中不能出现两次）
+        // a2 位于 sub1 与 sub2（两个兄弟子目录各自可见）
+        folders::assign_assets(
+            db.conn(),
+            &sub1.id,
+            &["a1".into(), "a2".into(), "a3".into(), "a4".into()],
+        )
+        .unwrap();
+        folders::assign_assets(db.conn(), &grand1.id, &["a1".into(), "a5".into(), "a6".into()])
+            .unwrap();
+        folders::assign_assets(db.conn(), &sub2.id, &["a2".into()]).unwrap();
+
+        let cards = list_subfolder_cards(db.conn(), &parent.id).unwrap();
+        assert_eq!(cards.len(), 2);
+
+        assert_eq!(cards[0].id, sub1.id);
+        assert_eq!(cards[0].asset_count, 4);
+        assert_eq!(cards[0].total_count, 6);
+        assert_eq!(cards[0].samples.len(), 4, "每子文件夹最多返回 4 张最新样例");
+        let sample_ids: Vec<&str> = cards[0].samples.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(sample_ids, vec!["a6", "a5", "a4", "a3"]);
+
+        assert_eq!(cards[1].id, sub2.id);
+        assert_eq!(cards[1].asset_count, 1);
+        assert_eq!(cards[1].total_count, 1);
+        assert_eq!(cards[1].samples.len(), 1);
+        assert_eq!(cards[1].samples[0].id, "a2");
     }
 }

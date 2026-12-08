@@ -14,6 +14,7 @@
 #include <memory>
 #include <vector>
 
+#include "bridge/SafeCallbackRegistry.h"
 #include "layout/MasonrySourceBase.h"
 #include "models/FolderTreeModel.h"
 
@@ -175,6 +176,9 @@ public:
     Q_INVOKABLE void setFilterOnlyHdr(bool onlyHdr);
     Q_INVOKABLE void setFilterColorMode(const QString& colorMode);
     Q_INVOKABLE void clearVisualFacets();
+    Q_INVOKABLE void beginFilterBatch();
+    Q_INVOKABLE void endFilterBatch();
+    Q_INVOKABLE void resetAllFilters();
     Q_INVOKABLE void goBack();
     Q_INVOKABLE void goForward();
     Q_INVOKABLE QStringList assetIdsForIndices(const QVariantList& indices) const;
@@ -198,6 +202,10 @@ public:
     Q_INVOKABLE QString defaultLibraryPath() const;
 
     void notifyDataMutated();
+    bool patchAssetsRating(const QStringList& assetIds, int rating);
+    bool patchAssetNote(const QString& assetId, const QString& note);
+    bool patchAssetSourceUrl(const QString& assetId, const QString& sourceUrl);
+    bool patchAssetsRenamed(const QJsonArray& renamedItems);
 
     // MasonrySourceBase 接口
     [[nodiscard]] std::shared_ptr<const LayoutBuffer> buffer() const override { return m_buffer; }
@@ -311,6 +319,7 @@ private:
     QJsonObject buildSnapshotQueryObject(bool includeMeta = true) const;
     void applySnapshotSearchMeta(const QJsonObject& obj, bool metaIncluded);
     void resetFilterState();
+    void commitFilterChange(bool recordHistory = true);
     NavHistoryEntry captureNavState() const;
     void recordNavHistory();
     void applyNavState(const NavHistoryEntry& st);
@@ -333,6 +342,7 @@ private:
     FolderTreeModel m_folderModel;
     QTimer m_idleCheckpointTimer;
     QTimer m_watchRefreshDebounce;
+    SafeEventHandle m_watchEventHandle;
 
     std::vector<AssetCardRecord> m_assets;
     QHash<QString, uint32_t> m_assetIndexById;
@@ -378,6 +388,9 @@ private:
     std::vector<NavHistoryEntry> m_history;
     int m_historyIndex = -1;
     bool m_restoringHistory = false;
+    int m_filterBatchDepth = 0;
+    bool m_filterBatchDirty = false;
+    bool m_filterBatchRecordHistory = false;
     QVariantList m_tags;
     QVariantList m_smartFolders;
     QVariantList m_boards;

@@ -110,8 +110,31 @@ fn color_near_matches_main_color() {
     add_palette(db.conn(), &red, "#DC2626", 0);
     add_palette(db.conn(), &blue, "#2563EB", 0);
 
-    // 搜「红」应只命中红色素材
+    // 搜「红」与英文「red」均应只命中红色素材
     assert_hits(db.conn(), "C=红", &["red.png"]);
+    assert_hits(db.conn(), "C=red", &["red.png"]);
+}
+
+#[test]
+fn color_search_orders_results_by_ascending_delta_e() {
+    let (db, _t) = open_db();
+    let r = add_root(db.conn());
+    let far = add_asset(db.conn(), &r, Spec { name: "far", imported_offset_ms: 1000, ..Default::default() });
+    let exact = add_asset(db.conn(), &r, Spec { name: "exact", imported_offset_ms: -1000, ..Default::default() });
+    add_palette(db.conn(), &far, "#C81E1E", 0);
+    add_palette(db.conn(), &exact, "#DC2626", 0);
+
+    let res = crate::search::search(
+        db.conn(),
+        &crate::search::SearchRequest {
+            query_text: "C=#DC2626".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res.total, 2);
+    assert_eq!(res.cards[0].file_name, "exact.png", "ΔE 更小的色彩必须排在前面");
+    assert_eq!(res.cards[1].file_name, "far.png");
 }
 
 #[test]
@@ -243,7 +266,7 @@ fn unknown_field_in_handmade_ast_is_skipped() {
     // 未知字段应被静默跳过（旧 AST 兼容），不报错也不过滤
     apply(&mut spec, db.conn(), &ast).unwrap();
     let cards =
-        crate::db::query_spec::run_query(db.conn(), spec, &AssetQuery::default()).unwrap();
+        crate::db::query_spec::run_query(db.conn(), &spec, &AssetQuery::default()).unwrap();
     assert_eq!(cards.len(), 1);
 }
 

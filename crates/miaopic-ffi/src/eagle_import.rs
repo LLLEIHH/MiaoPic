@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use miaopic_core::db::conn::{Db, OpenMode};
 use miaopic_core::eagle::{self, ImportOptions as EagleImportOptions};
 use miaopic_core::import::types::ProgressSink;
 use serde::Serialize;
@@ -135,19 +134,14 @@ fn run_eagle_import_job(
     let mut opts = EagleImportOptions::new(name);
     opts.include_deleted = include_deleted;
 
-    let mut db = match Db::open(db_path, OpenMode::ReadWrite) {
-        Ok(d) => d,
-        Err(err) => return MiaoFfiResult::from_core_error(&err),
-    };
-    let res = eagle::import_library_with_progress(
-        db.conn_mut(),
+    let res = eagle::import_library_pooled(
+        db_path,
         &scan,
         &opts,
         Some(cancel_token),
         sink,
         task_id,
     );
-    let _ = db.close();
 
     match res {
         Ok(o) => json_ok(&EagleImportResultDto {

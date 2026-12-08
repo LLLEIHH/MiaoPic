@@ -129,6 +129,11 @@ Item {
             galleryRoot.triggerLayout(true)
             galleryRoot.syncSelectionState()
         }
+        function onSingleCardDataChanged(itemIndex: int): void {
+            if (itemIndex === galleryRoot.selectedCardIndex) {
+                galleryRoot.syncSelectionState()
+            }
+        }
     }
 
     Timer {
@@ -158,6 +163,13 @@ Item {
         anchors.fill: parent
         color: Theme.bgCanvas
         Behavior on color { ColorAnimation { duration: Theme.animNormal } }
+    }
+
+    // 文件夹卡片共享矢量图集（置于静止根节点，绝不随画廊滚动位移或隐显重建 FBO）
+    FolderCardAtlas {
+        id: folderCardAtlas
+        cardWidth: subfolderSection.cardWidth
+        active: galleryRoot.hasSubfolders && galleryRoot.visible
     }
 
     // 空白区域 Ctrl+滚轮缩放兜底
@@ -229,14 +241,20 @@ Item {
             assetCtxMenu.openForSelection(viewport, lx, ly, hitIdx, galleryRoot.selectedAssetIds)
         }
 
-        // 顶部子文件夹磨砂玻璃卡片分区（与下方瀑布流共享统一滚动坐标系；滚出视口上方后自动休眠释放离屏层）
+        // 顶部子文件夹磨砂玻璃卡片分区（与下方瀑布流共享统一滚动坐标系；滚出视口上方后休眠，保留静态缓存免回滚闪动）
         SubfolderGridSection {
             id: subfolderSection
-            visible: galleryRoot.hasSubfolders && (galleryRoot.baseTopPadding - viewport.scrollY + subfolderSection.implicitHeight) > -64
+            visible: galleryRoot.hasSubfolders && (galleryRoot.baseTopPadding - viewport.scrollY + subfolderSection.estimatedHeight) > -240
             x: 0
             y: galleryRoot.baseTopPadding - viewport.scrollY
             width: viewport.width
             z: 500
+            viewportScrollY: viewport.scrollY
+            viewportHeight: viewport.height
+            sectionBaseY: galleryRoot.baseTopPadding
+            scrolling: viewport.scrolling
+            galleryActive: galleryRoot.visible
+            folderAtlas: folderCardAtlas
             subfolders: LibraryController.currentSubfolders
             assetCount: LibraryController.currentAssetCount
             onOpenSubfolder: (fid) => {

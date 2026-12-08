@@ -58,3 +58,69 @@ fn read_trailer_handles_plain_stub_and_authenticode_signed_exe() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn manifest_uninstall_removes_only_installed_files_and_preserves_user_data() {
+    let root = temp_test_dir("manifest_uninstall");
+    let stub = root.join("stub.exe");
+    let src = root.join("src");
+    let out = root.join("MiaoPic-Setup.exe");
+    let dst = root.join("install_dir");
+
+    fs::create_dir_all(src.join("plugins").join("builtin")).unwrap();
+    fs::write(src.join("MiaoPic.exe"), b"fake-app").unwrap();
+    fs::write(src.join("plugins").join("builtin").join("a.dll"), b"dll").unwrap();
+    fs::write(&stub, vec![0x90u8; 1024]).unwrap();
+
+    pack_installer(&stub, &src, &out).unwrap();
+    let trailer = read_trailer(&out).unwrap().unwrap();
+    let cancel = AtomicBool::new(false);
+    extract_payload(&out, &trailer, &dst, &cancel, |_| {}).unwrap();
+
+    assert!(dst.join(INSTALL_MANIFEST_NAME).is_file(), "应生成 install-manifest.json");
+    assert!(dst.join(UNINSTALLER_EXE_NAME).is_file());
+
+    // 模拟用户在安装目录中放置了自己的素材库和文档
+    let user_file = dst.join("my_important_notes.txt");
+    let user_lib_dir = dst.join("MyPhotoLibrary");
+    fs::create_dir_all(&user_lib_dir).unwrap();
+    fs::write(&user_file, b"do-not-delete").unwrap();
+    fs::write(user_lib_dir.join("cat.png"), b"png-bytes").unwrap();
+
+    let removed = uninstall_by_manifest(&dst).unwrap();
+    assert_eq!(removed, 2, "应精准删除清单中的 2 个已安装文件");
+    assert!(!dst.join("MiaoPic.exe").exists());
+    assert!(!dst.join("plugins").join("builtin").exists(), "变空的已安装子目录应被清理");
+    assert!(!dst.join("plugins").exists(), "变空的父级已安装子目录应被清理");
+    assert!(user_file.is_file(), "严禁删除同目录下的用户个人文件");
+    assert!(
+        user_lib_dir.join("cat.png").is_file(),
+        "严禁递归删除同目录下的用户素材库目录"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn clear_pe_security_directory_zeroes_pe32_plus_authenticode_entry() {
+    // 构造最小 PE32+ (x64) 头部，填充 Security Directory (DataDirectory[4]) 与 CheckSum
+    let mut pe = vec![0u8; 512];
+    pe[0..2].copy_from_slice(b"MZ");
+    let pe_off: u32 = 0x80;
+    pe[0x3C..0x40].copy_from_slice(&pe_off.to_le_bytes());
+    pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+
+    let opt_off = 0x80 + 24;
+    pe[opt_off..opt_off + 2].copy_from_slice(&0x020Bu16.to_le_bytes()); // PE32+
+    pe[opt_off + 64..opt_off + 68].copy_from_slice(&0x1234_5678u32.to_le_bytes()); // CheckSum
+    pe[opt_off + 108..opt_off + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+    let sec_off = opt_off + 112 + 4 * 8;
+    pe[sec_off..sec_off + 4].copy_from_slice(&0x0010_0000u32.to_le_bytes()); // Cert table file offset
+    pe[sec_off + 4..sec_off + 8].copy_from_slice(&0x0000_2000u32.to_le_bytes()); // Cert table size
+
+    assert!(clear_pe_security_directory(&mut pe), "应识别并清零 Security Directory");
+    assert_eq!(&pe[sec_off..sec_off + 8], &[0u8; 8]);
+    assert_eq!(&pe[opt_off + 64..opt_off + 68], &[0u8; 4]);
+    assert!(!clear_pe_security_directory(&mut pe), "已清零后再次调用应返回 false");
+}
+

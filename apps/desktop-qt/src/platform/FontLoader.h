@@ -16,8 +16,8 @@ struct FontLoadSummary {
 };
 
 /// 启动时扫描并注册内置思源黑体可变字体（Noto Sans SC VF，SIL OFL 1.1），
-/// 统一设置应用默认字体族、PreferVerticalHinting 与 wght 连续字重轴，
-/// 配合 Qt FreeType + NativeTextRendering 彻底解决高分屏发虚与 ClearType 彩边。
+/// 统一设置应用默认字体族、PreferNoHinting、NoSubpixelAntialias 与 wght 连续字重轴，
+/// 配合 Qt FreeType 与 CrispTextItem 类 macOS 线性光 R8 图集彻底解决笔画粗细不一、残缺与彩边。
 class FontLoader final {
 public:
     static FontLoadSummary installApplicationFonts(QGuiApplication& app,

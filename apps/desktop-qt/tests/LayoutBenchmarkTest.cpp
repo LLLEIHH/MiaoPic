@@ -5,8 +5,30 @@
 #include <cmath>
 #include <vector>
 
-#include "controllers/MasonryLabController.h"
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define PSAPI_VERSION 2
+#include <windows.h>
+#include <psapi.h>
+#endif
+
 #include "layout/LayoutIndex.h"
+
+namespace {
+
+double queryProcessWorkingSetMb() {
+#ifdef Q_OS_WIN
+    PROCESS_MEMORY_COUNTERS pmc{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+        return static_cast<double>(pmc.WorkingSetSize) / (1024.0 * 1024.0);
+    }
+#endif
+    return 0.0;
+}
+
+}  // namespace
 
 class LayoutBenchmarkTest final : public QObject {
     Q_OBJECT
@@ -95,7 +117,7 @@ private slots:
         const double driftPx = std::abs(reconstructedY - static_cast<double>(sampleCard.y));
         QCOMPARE(driftPx, 0.0);
 
-        const double memMb = miaopic::MasonryLabController::queryProcessWorkingSetMb();
+        const double memMb = queryProcessWorkingSetMb();
         qInfo().noquote() << QStringLiteral(
                                  "[Step 0.3 Baseline] 100k cards: rustCompute=%1ms, "
                                  "indexBuild=%2ms, avgQuery=%3us, logicalH=%4px, drift=%5px, RAM=%6MB")
@@ -108,19 +130,23 @@ private slots:
     }
 
     void gridLayoutSwitchesModeAndAlignsRowsUniformly() {
-        miaopic::MasonryLabController ctrl(nullptr);
-        ctrl.recompute(1048.0, 200, 5, QStringLiteral("grid"));
-        QCOMPARE(ctrl.viewMode(), QStringLiteral("grid"));
-        QCOMPARE(ctrl.totalCount(), 200);
-        QVERIFY(ctrl.lastError().isEmpty());
+        constexpr double kFooterH = 44.0;
+        const MiaoFfiLayoutConfig cfg{
+            1048.0,    // containerWidth
+            5,         // columnCount
+            12.0,      // gap
+            kFooterH,  // footerHeight
+            0.0,       // subFoldersOffsetY
+        };
 
-        const auto gridBuf = ctrl.buffer();
-        QVERIFY(gridBuf != nullptr);
+        QString err;
+        const auto gridBuf = miaopic::LayoutBuffer::computeGrid(cfg, 200, &err);
+        QVERIFY2(gridBuf != nullptr, qPrintable(err));
         const auto gridCards = gridBuf->cards();
         QCOMPARE(gridCards.size(), size_t(200));
 
         const double expectedW = (1048.0 - 4.0 * 12.0) / 5.0;  // 200.0
-        const double expectedH = expectedW + ctrl.footerHeight();  // 244.0
+        const double expectedH = expectedW + kFooterH;          // 244.0
         for (size_t i = 0; i < 15; ++i) {
             const auto& c = gridCards[i];
             QVERIFY(std::abs(static_cast<double>(c.w) - expectedW) < 0.05);
@@ -130,10 +156,8 @@ private slots:
         }
 
         // 切回瀑布流后恢复变高排版
-        ctrl.recompute(1048.0, 200, 5, QStringLiteral("masonry"));
-        QCOMPARE(ctrl.viewMode(), QStringLiteral("masonry"));
-        const auto masonryBuf = ctrl.buffer();
-        QVERIFY(masonryBuf != nullptr);
+        const auto masonryBuf = miaopic::LayoutBuffer::computeMock(cfg, 200, 20260403ULL, &err);
+        QVERIFY2(masonryBuf != nullptr, qPrintable(err));
         const auto masonryCards = masonryBuf->cards();
         bool hasDifferentHeight = false;
         for (size_t i = 1; i < 20; ++i) {

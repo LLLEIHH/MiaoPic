@@ -78,16 +78,25 @@ pub fn is_runtime_available(rt: PluginRuntime) -> bool {
 }
 
 /// 解析插件的入口文件与运行时解释器路径。
+///
+/// 安全红线：`allow_extra_bin_dirs` 仅允许官方内置插件开启，杜绝第三方插件通过 `extra_bin_dirs`
+/// 启动宿主安装目录下的任意可执行程序。
 pub fn resolve_plugin_entry(
     plugin_dir: &Path,
     main: &str,
     declared_runtime: Option<PluginRuntime>,
     extra_bin_dirs: &[PathBuf],
+    allow_extra_bin_dirs: bool,
 ) -> ResolvedEntry {
     let runtime = PluginRuntime::resolve(declared_runtime, main);
     match runtime {
         PluginRuntime::Native => {
-            let exe = resolve_native_exe(plugin_dir, main, extra_bin_dirs);
+            let effective_extra = if allow_extra_bin_dirs {
+                extra_bin_dirs
+            } else {
+                &[]
+            };
+            let exe = resolve_native_exe(plugin_dir, main, effective_extra);
             let error = if exe.is_none() {
                 Some(format!("未找到可执行入口文件：{main}"))
             } else {

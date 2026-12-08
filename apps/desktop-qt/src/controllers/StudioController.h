@@ -80,7 +80,9 @@ public:
                                     const QString& format, int quality, int maxEdge,
                                     const QString& renamePattern);
 
-    // 5. Lightbox 实时像素吸管（本地缓存 QImage，非原生格式自动回退 Rust 解码）
+    // 5. Lightbox 实时像素吸管（后台解码 + RGBA8888 内存缓存，绝不在 GUI 线程同步解 PSD/RAW/HDR）
+    Q_INVOKABLE void prepareSampleImage(const QString& absPath,
+                                        const QString& assetId = QString());
     Q_INVOKABLE QVariantMap samplePixel(const QString& absPath, double normX, double normY);
     Q_INVOKABLE void clearSampleCache();
 
@@ -114,6 +116,7 @@ signals:
     void annotationsChanged();
     void exportStateChanged();
     void batchExportFinished(bool ok, const QString& summary);
+    void sampleImageReady(const QString& absPath);
 
 private:
     QString resolveCacheRoot() const;
@@ -145,7 +148,9 @@ private:
     QString m_lastExportSummary;
 
     QString m_cachedSamplePath;
+    QString m_sampleLoadingPath;
     QImage m_cachedSampleImage;
+    uint64_t m_sampleSeq = 0;
 
     static StudioController* s_instance;
 };

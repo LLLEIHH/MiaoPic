@@ -50,14 +50,16 @@ MediaLabController* MediaLabController::create(QQmlEngine* qmlEngine, QJSEngine*
 }
 
 void MediaLabController::initialize() {
+    m_shuttingDown.store(false, std::memory_order_release);
     MediaRegistry::setGlobalInstance(&m_registry);
     m_registry.setDecodePool(&m_pool);
     m_cacheDir = resolveCacheDir();
     QDir().mkpath(m_cacheDir);
     m_registry.setCacheRoot(m_cacheDir);
 
-    (void)FfiCallResult::takeRaw(
-        miaopic_thumb_set_upgrade_callback(&MediaLabController::onRustThumbEventStatic, this));
+    m_rustEventHandle.bind(this);
+    (void)FfiCallResult::takeRaw(miaopic_thumb_set_upgrade_callback(
+        &MediaLabController::onRustThumbEventStatic, m_rustEventHandle.asUserData()));
 
     initTier2Async();
     refreshThumbCacheStats();
@@ -154,15 +156,17 @@ void MediaLabController::stopBackgroundThumbPregenNow() {
 }
 
 void MediaLabController::shutdown() {
+    m_shuttingDown.store(true, std::memory_order_release);
     m_pregenPollTimer.stop();
+    m_rustEventHandle.invalidate();
     (void)FfiCallResult::takeRaw(miaopic_thumb_set_upgrade_callback(nullptr, nullptr));
+    m_pool.clear();
+    m_pool.waitForDone();
     (void)FfiCallResult::takeRaw(miaopic_thumb_shutdown_all());
     if (MediaRegistry::globalInstance() == &m_registry) {
         MediaRegistry::setGlobalInstance(nullptr);
     }
     m_registry.setDecodePool(nullptr);
-    m_pool.clear();
-    m_pool.waitForDone();
 }
 
 ThumbImageProvider* MediaLabController::createThumbProvider() {
@@ -174,15 +178,37 @@ PreviewImageProvider* MediaLabController::createPreviewProvider() {
 }
 
 void MediaLabController::refreshThumbCacheStats() {
-    if (m_cacheDir.isEmpty()) {
+    if (m_cacheDir.isEmpty() || m_statsRefreshInFlight ||
+        m_shuttingDown.load(std::memory_order_acquire)) {
         return;
     }
-    const QByteArray cacheUtf8 = m_cacheDir.toUtf8();
-    const FfiCallResult res = FfiCallResult::takeRaw(miaopic_thumb_stats(cacheUtf8.constData()));
-    if (!res.isOk()) {
-        return;
-    }
-    const QJsonObject obj = QJsonDocument::fromJson(res.payloadJsonUtf8).object();
+    m_statsRefreshInFlight = true;
+    const QString cacheDir = m_cacheDir;
+    QPointer<MediaLabController> self(this);
+    m_pool.start(QRunnable::create([self, cacheDir]() {
+        const QByteArray cacheUtf8 = cacheDir.toUtf8();
+        const FfiCallResult res = FfiCallResult::takeRaw(miaopic_thumb_stats(cacheUtf8.constData()));
+        const bool ok = res.isOk();
+        const QJsonObject obj = ok ? QJsonDocument::fromJson(res.payloadJsonUtf8).object()
+                                   : QJsonObject();
+        if (QObject* app = QCoreApplication::instance(); app != nullptr) {
+            QMetaObject::invokeMethod(
+                app,
+                [self, ok, obj]() {
+                    if (!self) {
+                        return;
+                    }
+                    self->m_statsRefreshInFlight = false;
+                    if (ok && !self->m_shuttingDown.load(std::memory_order_acquire)) {
+                        self->applyThumbCacheStatsPayload(obj);
+                    }
+                },
+                Qt::QueuedConnection);
+        }
+    }));
+}
+
+void MediaLabController::applyThumbCacheStatsPayload(const QJsonObject& obj) {
     m_thumbDiskFileCount = obj.value(QStringLiteral("fileCount")).toInt();
     m_thumbDiskUsedMb =
         static_cast<double>(obj.value(QStringLiteral("totalBytes")).toInteger()) / (1024.0 * 1024.0);
@@ -346,8 +372,10 @@ void MediaLabController::onRustThumbEventStatic(const char* eventType, const cha
     if (assetKey.isEmpty()) {
         return;
     }
-    auto* self = static_cast<MediaLabController*>(userData);
-    self->m_registry.notifyThumbUpgraded(assetKey, bucket, tier);
+    SafeEventHandle::postToGui<MediaLabController>(
+        userData, [assetKey, bucket, tier](MediaLabController* self) {
+            emit self->m_registry.thumbUpgraded(assetKey, bucket, tier);
+        });
 }
 
 QString MediaLabController::resolveCacheDir() const {

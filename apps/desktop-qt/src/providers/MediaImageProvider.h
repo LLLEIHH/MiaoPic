@@ -48,7 +48,7 @@ private:
     std::shared_ptr<std::atomic_bool> m_cancelled;
     std::atomic<uint64_t> m_rustTaskId{0};
     QByteArray m_rustCacheRootUtf8;
-    QPointer<MediaRegistry> m_registry;
+    std::shared_ptr<MediaRegistryState> m_registryState;
     QString m_previewFlightKey;
 };
 
@@ -66,7 +66,7 @@ private:
     MediaResolveMode m_mode = MediaResolveMode::Thumb;
 };
 
-/// `image://miaopic-thumb/...` & `image://thumb/...` 缩略图异步提供器（LIFO + 离散桶 + 预乘 Alpha 零拷贝）。
+/// `image://miaopic-thumb/...` 缩略图异步提供器（LIFO + 离散桶 + 预乘 Alpha 零拷贝）。
 class ThumbImageProvider final : public MediaImageProvider {
 public:
     ThumbImageProvider(MediaRegistry* registry, QThreadPool* pool)

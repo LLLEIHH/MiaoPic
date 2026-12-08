@@ -38,33 +38,163 @@ void BoardNodeItemData::syncPropsCache() {
     cachedBgRadius = std::clamp(props.value(QStringLiteral("bgRadius")).toDouble(8.0), 0.0, 64.0);
 }
 
+QVariantMap BoardNodeModelRow::toVariantMap() const {
+    return QVariantMap{
+        {QStringLiteral("id"), id},
+        {QStringLiteral("parentId"), parentId},
+        {QStringLiteral("nodeType"), nodeType},
+        {QStringLiteral("assetId"), assetId},
+        {QStringLiteral("x"), x},
+        {QStringLiteral("y"), y},
+        {QStringLiteral("wx"), wx},
+        {QStringLiteral("wy"), wy},
+        {QStringLiteral("width"), width},
+        {QStringLiteral("height"), height},
+        {QStringLiteral("rotation"), rotation},
+        {QStringLiteral("zIndex"), zIndex},
+        {QStringLiteral("title"), title},
+        {QStringLiteral("text"), text},
+        {QStringLiteral("fontSize"), fontSize},
+        {QStringLiteral("bold"), bold},
+        {QStringLiteral("italic"), italic},
+        {QStringLiteral("underline"), underline},
+        {QStringLiteral("fontWeight"), fontWeight},
+        {QStringLiteral("textColor"), textColor},
+        {QStringLiteral("bgColor"), bgColor},
+        {QStringLiteral("bgOpacity"), bgOpacity},
+        {QStringLiteral("bgRadius"), bgRadius},
+        {QStringLiteral("thumbUrl"), thumbUrl},
+        {QStringLiteral("previewUrl"), previewUrl},
+        {QStringLiteral("fileUrl"), fileUrl},
+        {QStringLiteral("ext"), ext},
+        {QStringLiteral("naturalWidth"), naturalWidth},
+        {QStringLiteral("naturalHeight"), naturalHeight},
+        {QStringLiteral("fileName"), fileName},
+        {QStringLiteral("isOffline"), isOffline},
+        {QStringLiteral("missingAsset"), missingAsset},
+    };
+}
+
 BoardNodesModel::BoardNodesModel(QObject* parent) : QAbstractListModel(parent) {}
 
 int BoardNodesModel::rowCount(const QModelIndex& parent) const {
-    return parent.isValid() ? 0 : static_cast<int>(m_items.size());
+    return parent.isValid() ? 0 : static_cast<int>(m_rows.size());
 }
 
 QVariant BoardNodesModel::data(const QModelIndex& index, int role) const {
-    if (!index.isValid() || index.row() < 0 || index.row() >= m_items.size()) {
+    if (!index.isValid() || index.row() < 0 || index.row() >= m_rows.size()) {
         return {};
     }
-    if (role == NodeDataRole) {
-        return m_items.at(index.row());
+    const BoardNodeModelRow& r = m_rows.at(index.row());
+    switch (role) {
+        case NodeDataRole:
+            return r.toVariantMap();
+        case NodeIdRole:
+            return r.id;
+        case ParentIdRole:
+            return r.parentId;
+        case NodeTypeRole:
+            return r.nodeType;
+        case AssetIdRole:
+            return r.assetId;
+        case WxRole:
+            return r.wx;
+        case WyRole:
+            return r.wy;
+        case WidthRole:
+            return r.width;
+        case HeightRole:
+            return r.height;
+        case RotationRole:
+            return r.rotation;
+        case ZIndexRole:
+            return r.zIndex;
+        case TitleRole:
+            return r.title;
+        case TextRole:
+            return r.text;
+        case FontSizeRole:
+            return r.fontSize;
+        case BoldRole:
+            return r.bold;
+        case ItalicRole:
+            return r.italic;
+        case UnderlineRole:
+            return r.underline;
+        case FontWeightRole:
+            return r.fontWeight;
+        case TextColorRole:
+            return r.textColor;
+        case BgColorRole:
+            return r.bgColor;
+        case BgOpacityRole:
+            return r.bgOpacity;
+        case BgRadiusRole:
+            return r.bgRadius;
+        case ThumbUrlRole:
+            return r.thumbUrl;
+        case PreviewUrlRole:
+            return r.previewUrl;
+        case FileUrlRole:
+            return r.fileUrl;
+        case ExtRole:
+            return r.ext;
+        case NaturalWidthRole:
+            return r.naturalWidth;
+        case NaturalHeightRole:
+            return r.naturalHeight;
+        case FileNameRole:
+            return r.fileName;
+        case IsOfflineRole:
+            return r.isOffline;
+        case MissingAssetRole:
+            return r.missingAsset;
+        default:
+            return {};
     }
-    return {};
 }
 
 QHash<int, QByteArray> BoardNodesModel::roleNames() const {
-    return {{NodeDataRole, QByteArrayLiteral("nodeData")}};
+    return {
+        {NodeDataRole, QByteArrayLiteral("nodeData")},
+        {NodeIdRole, QByteArrayLiteral("nodeId")},
+        {ParentIdRole, QByteArrayLiteral("parentId")},
+        {NodeTypeRole, QByteArrayLiteral("nodeType")},
+        {AssetIdRole, QByteArrayLiteral("assetId")},
+        {WxRole, QByteArrayLiteral("wx")},
+        {WyRole, QByteArrayLiteral("wy")},
+        {WidthRole, QByteArrayLiteral("nodeWidth")},
+        {HeightRole, QByteArrayLiteral("nodeHeight")},
+        {RotationRole, QByteArrayLiteral("nodeRotation")},
+        {ZIndexRole, QByteArrayLiteral("zIndex")},
+        {TitleRole, QByteArrayLiteral("title")},
+        {TextRole, QByteArrayLiteral("nodeText")},
+        {FontSizeRole, QByteArrayLiteral("fontSize")},
+        {BoldRole, QByteArrayLiteral("bold")},
+        {ItalicRole, QByteArrayLiteral("italic")},
+        {UnderlineRole, QByteArrayLiteral("underline")},
+        {FontWeightRole, QByteArrayLiteral("fontWeight")},
+        {TextColorRole, QByteArrayLiteral("textColor")},
+        {BgColorRole, QByteArrayLiteral("bgColor")},
+        {BgOpacityRole, QByteArrayLiteral("bgOpacity")},
+        {BgRadiusRole, QByteArrayLiteral("bgRadius")},
+        {ThumbUrlRole, QByteArrayLiteral("thumbUrl")},
+        {PreviewUrlRole, QByteArrayLiteral("previewUrl")},
+        {FileUrlRole, QByteArrayLiteral("fileUrl")},
+        {ExtRole, QByteArrayLiteral("assetExt")},
+        {NaturalWidthRole, QByteArrayLiteral("naturalWidth")},
+        {NaturalHeightRole, QByteArrayLiteral("naturalHeight")},
+        {FileNameRole, QByteArrayLiteral("fileName")},
+        {IsOfflineRole, QByteArrayLiteral("isOffline")},
+        {MissingAssetRole, QByteArrayLiteral("missingAsset")},
+    };
 }
 
-void BoardNodesModel::syncFrom(const QVariantList& nextItems) {
-    bool sameStructure = (m_items.size() == nextItems.size());
+void BoardNodesModel::syncFrom(QVector<BoardNodeModelRow> nextRows) {
+    bool sameStructure = (m_rows.size() == nextRows.size());
     if (sameStructure) {
-        for (qsizetype i = 0; i < m_items.size(); ++i) {
-            const QString oldId = m_items.at(i).toMap().value(QStringLiteral("id")).toString();
-            const QString newId = nextItems.at(i).toMap().value(QStringLiteral("id")).toString();
-            if (oldId != newId) {
+        for (qsizetype i = 0; i < m_rows.size(); ++i) {
+            if (m_rows.at(i).id != nextRows.at(i).id) {
                 sameStructure = false;
                 break;
             }
@@ -73,24 +203,171 @@ void BoardNodesModel::syncFrom(const QVariantList& nextItems) {
 
     if (!sameStructure) {
         beginResetModel();
-        m_items = nextItems;
+        m_rows = std::move(nextRows);
         endResetModel();
         return;
     }
 
-    int firstChanged = -1;
-    int lastChanged = -1;
-    for (qsizetype i = 0; i < m_items.size(); ++i) {
-        if (m_items.at(i) != nextItems.at(i)) {
-            m_items[i] = nextItems.at(i);
-            const int row = static_cast<int>(i);
-            if (firstChanged < 0) firstChanged = row;
-            lastChanged = row;
+    for (qsizetype i = 0; i < m_rows.size(); ++i) {
+        const BoardNodeModelRow& oldRow = m_rows.at(i);
+        const BoardNodeModelRow& newRow = nextRows.at(i);
+        if (oldRow == newRow) {
+            continue;
         }
+        QList<int> roles;
+        roles.reserve(12);
+        roles.append(NodeDataRole);
+        if (oldRow.parentId != newRow.parentId) roles.append(ParentIdRole);
+        if (oldRow.nodeType != newRow.nodeType) roles.append(NodeTypeRole);
+        if (oldRow.assetId != newRow.assetId) roles.append(AssetIdRole);
+        if (oldRow.wx != newRow.wx) roles.append(WxRole);
+        if (oldRow.wy != newRow.wy) roles.append(WyRole);
+        if (oldRow.width != newRow.width) roles.append(WidthRole);
+        if (oldRow.height != newRow.height) roles.append(HeightRole);
+        if (oldRow.rotation != newRow.rotation) roles.append(RotationRole);
+        if (oldRow.zIndex != newRow.zIndex) roles.append(ZIndexRole);
+        if (oldRow.title != newRow.title) roles.append(TitleRole);
+        if (oldRow.text != newRow.text) roles.append(TextRole);
+        if (oldRow.fontSize != newRow.fontSize) roles.append(FontSizeRole);
+        if (oldRow.bold != newRow.bold) roles.append(BoldRole);
+        if (oldRow.italic != newRow.italic) roles.append(ItalicRole);
+        if (oldRow.underline != newRow.underline) roles.append(UnderlineRole);
+        if (oldRow.fontWeight != newRow.fontWeight) roles.append(FontWeightRole);
+        if (oldRow.textColor != newRow.textColor) roles.append(TextColorRole);
+        if (oldRow.bgColor != newRow.bgColor) roles.append(BgColorRole);
+        if (oldRow.bgOpacity != newRow.bgOpacity) roles.append(BgOpacityRole);
+        if (oldRow.bgRadius != newRow.bgRadius) roles.append(BgRadiusRole);
+        if (oldRow.thumbUrl != newRow.thumbUrl) roles.append(ThumbUrlRole);
+        if (oldRow.previewUrl != newRow.previewUrl) roles.append(PreviewUrlRole);
+        if (oldRow.fileUrl != newRow.fileUrl) roles.append(FileUrlRole);
+        if (oldRow.ext != newRow.ext) roles.append(ExtRole);
+        if (oldRow.naturalWidth != newRow.naturalWidth) roles.append(NaturalWidthRole);
+        if (oldRow.naturalHeight != newRow.naturalHeight) roles.append(NaturalHeightRole);
+        if (oldRow.fileName != newRow.fileName) roles.append(FileNameRole);
+        if (oldRow.isOffline != newRow.isOffline) roles.append(IsOfflineRole);
+        if (oldRow.missingAsset != newRow.missingAsset) roles.append(MissingAssetRole);
+
+        m_rows[i] = newRow;
+        const QModelIndex idx = index(static_cast<int>(i), 0);
+        emit dataChanged(idx, idx, roles);
     }
-    if (firstChanged >= 0) {
-        emit dataChanged(index(firstChanged, 0), index(lastChanged, 0), {NodeDataRole});
+}
+
+void BoardNodesModel::updateRowGeometry(int row, double x, double y, double wx, double wy, double w,
+                                        double h) {
+    if (row < 0 || row >= m_rows.size()) {
+        return;
     }
+    BoardNodeModelRow& r = m_rows[row];
+    QList<int> roles;
+    roles.reserve(5);
+    if (r.x != x) r.x = x;
+    if (r.y != y) r.y = y;
+    if (r.wx != wx) {
+        r.wx = wx;
+        roles.append(WxRole);
+    }
+    if (r.wy != wy) {
+        r.wy = wy;
+        roles.append(WyRole);
+    }
+    if (r.width != w) {
+        r.width = w;
+        roles.append(WidthRole);
+    }
+    if (r.height != h) {
+        r.height = h;
+        roles.append(HeightRole);
+    }
+    if (!roles.isEmpty()) {
+        const QModelIndex idx = index(row, 0);
+        emit dataChanged(idx, idx, roles);
+    }
+}
+
+void BoardNodesModel::updateRowStyle(int row, const BoardNodeItemData& n) {
+    if (row < 0 || row >= m_rows.size()) {
+        return;
+    }
+    BoardNodeModelRow& r = m_rows[row];
+    QList<int> roles;
+    roles.reserve(10);
+    if (r.fontSize != n.cachedFontSize) {
+        r.fontSize = n.cachedFontSize;
+        roles.append(FontSizeRole);
+    }
+    if (r.bold != n.cachedBold) {
+        r.bold = n.cachedBold;
+        roles.append(BoldRole);
+    }
+    if (r.italic != n.cachedItalic) {
+        r.italic = n.cachedItalic;
+        roles.append(ItalicRole);
+    }
+    if (r.underline != n.cachedUnderline) {
+        r.underline = n.cachedUnderline;
+        roles.append(UnderlineRole);
+    }
+    if (r.fontWeight != n.cachedFontWeight) {
+        r.fontWeight = n.cachedFontWeight;
+        roles.append(FontWeightRole);
+    }
+    if (r.textColor != n.cachedTextColor) {
+        r.textColor = n.cachedTextColor;
+        roles.append(TextColorRole);
+    }
+    if (r.bgColor != n.cachedBgColor) {
+        r.bgColor = n.cachedBgColor;
+        roles.append(BgColorRole);
+    }
+    if (r.bgOpacity != n.cachedBgOpacity) {
+        r.bgOpacity = n.cachedBgOpacity;
+        roles.append(BgOpacityRole);
+    }
+    if (r.bgRadius != n.cachedBgRadius) {
+        r.bgRadius = n.cachedBgRadius;
+        roles.append(BgRadiusRole);
+    }
+    if (!roles.isEmpty()) {
+        const QModelIndex idx = index(row, 0);
+        emit dataChanged(idx, idx, roles);
+    }
+}
+
+void BoardNodesModel::updateRowText(int row, const QString& title, const QString& text) {
+    if (row < 0 || row >= m_rows.size()) {
+        return;
+    }
+    BoardNodeModelRow& r = m_rows[row];
+    QList<int> roles;
+    if (r.title != title) {
+        r.title = title;
+        roles.append(TitleRole);
+    }
+    if (r.text != text) {
+        r.text = text;
+        roles.append(TextRole);
+    }
+    if (!roles.isEmpty()) {
+        const QModelIndex idx = index(row, 0);
+        emit dataChanged(idx, idx, roles);
+    }
+}
+
+QVariantList BoardNodesModel::toVariantList() const {
+    QVariantList out;
+    out.reserve(m_rows.size());
+    for (const BoardNodeModelRow& r : m_rows) {
+        out.append(r.toVariantMap());
+    }
+    return out;
+}
+
+QVariantMap BoardNodesModel::rowVariantMap(int row) const {
+    if (row < 0 || row >= m_rows.size()) {
+        return {};
+    }
+    return m_rows.at(row).toVariantMap();
 }
 
 BoardController* BoardController::s_instance = nullptr;
@@ -131,7 +408,10 @@ void BoardController::initialize(EngineController* engineCtrl, LibraryController
 void BoardController::createBoard(const QString& name, const QString& bgStyle,
                                   bool openAfterCreate) {
     const QString trimmed = name.trimmed();
-    if (trimmed.isEmpty() || !ensureWritable(QStringLiteral("createBoard"))) return;
+    if (trimmed.isEmpty() || !ensureWritable(QStringLiteral("createBoard"))) {
+        emit boardCreateFailed(trimmed);
+        return;
+    }
 
     const QByteArray dbUtf8 = m_libraryCtrl->currentDbPath().toUtf8();
     const QByteArray nameUtf8 = trimmed.toUtf8();
@@ -139,9 +419,10 @@ void BoardController::createBoard(const QString& name, const QString& bgStyle,
     auto& dispatcher = m_engineCtrl->dispatcher();
 
     const uint64_t reqId = dispatcher.registerRequest(
-        [this, trimmed, openAfterCreate](const FfiCallResult& res) {
+        this, [this, trimmed, openAfterCreate](const FfiCallResult& res) {
             if (!res.isOk()) {
                 showToast(QStringLiteral("创建白板失败：") + res.message, QStringLiteral("error"));
+                emit boardCreateFailed(trimmed);
                 return;
             }
             const QString id = QJsonDocument::fromJson(res.payloadJsonUtf8)
@@ -164,6 +445,7 @@ void BoardController::createBoard(const QString& name, const QString& bgStyle,
         &BridgeDispatcher::onAsyncResult, &dispatcher));
     if (!submit.isOk()) {
         dispatcher.cancelRequest(reqId);
+        emit boardCreateFailed(trimmed);
     }
 }
 
@@ -178,7 +460,7 @@ void BoardController::renameBoard(const QString& boardId, const QString& newName
     auto& dispatcher = m_engineCtrl->dispatcher();
 
     const uint64_t reqId =
-        dispatcher.registerRequest([this, boardId, trimmed](const FfiCallResult& res) {
+        dispatcher.registerRequest(this, [this, boardId, trimmed](const FfiCallResult& res) {
             if (!res.isOk()) {
                 showToast(QStringLiteral("重命名白板失败：") + res.message, QStringLiteral("error"));
                 return;
@@ -207,7 +489,7 @@ void BoardController::deleteBoard(const QString& boardId) {
     const QByteArray idUtf8 = boardId.toUtf8();
     auto& dispatcher = m_engineCtrl->dispatcher();
 
-    const uint64_t reqId = dispatcher.registerRequest([this, boardId](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this, boardId](const FfiCallResult& res) {
         if (!res.isOk()) {
             showToast(QStringLiteral("删除白板失败：") + res.message, QStringLiteral("error"));
             return;
@@ -244,7 +526,7 @@ void BoardController::openBoard(const QString& boardId) {
     const QByteArray idUtf8 = boardId.toUtf8();
     auto& dispatcher = m_engineCtrl->dispatcher();
 
-    const uint64_t reqId = dispatcher.registerRequest([this, seq, boardId](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this, seq, boardId](const FfiCallResult& res) {
         if (seq != m_loadSeq) return;
         if (!res.isOk()) {
             showToast(QStringLiteral("加载白板失败：") + res.message, QStringLiteral("error"));
@@ -340,7 +622,8 @@ void BoardController::closeBoard() {
     m_nodes.clear();
     m_nodeIndexById.clear();
     m_nodesVariant.clear();
-    m_nodesModel.syncFrom(m_nodesVariant);
+    m_nodesVariantDirty = false;
+    m_nodesModel.syncFrom({});
     m_selectedIds.clear();
     m_transformBefore.clear();
     m_styleBefore.clear();
@@ -360,6 +643,61 @@ void BoardController::rebuildNodeIndex() {
     }
 }
 
+QVariantList BoardController::nodes() const {
+    if (m_nodesVariantDirty) {
+        m_nodesVariant = m_nodesModel.toVariantList();
+        m_nodesVariantDirty = false;
+    }
+    return m_nodesVariant;
+}
+
+BoardNodeModelRow BoardController::makeModelRow(const BoardNodeItemData& n) const {
+    const QPointF wpos = computeWorldPos(n.id);
+    const bool isMissing = (n.nodeType == QStringLiteral("image") && n.assetId.isEmpty());
+    const bool hasValidAsset = (!isMissing && !n.assetOffline && !n.assetId.isEmpty());
+    const QString thumb =
+        hasValidAsset ? QStringLiteral("image://miaopic-thumb/asset/") + n.assetId : QString();
+    const QString preview =
+        hasValidAsset ? QStringLiteral("image://miaopic-preview/asset/") + n.assetId : QString();
+    const QString fileUrl = (hasValidAsset && !n.assetAbsPath.isEmpty())
+                                ? QUrl::fromLocalFile(n.assetAbsPath).toString()
+                                : QString();
+    BoardNodeModelRow row;
+    row.id = n.id;
+    row.parentId = n.parentId;
+    row.nodeType = n.nodeType;
+    row.assetId = n.assetId;
+    row.x = n.x;
+    row.y = n.y;
+    row.wx = wpos.x();
+    row.wy = wpos.y();
+    row.width = n.width;
+    row.height = n.height;
+    row.rotation = n.rotation;
+    row.zIndex = n.zIndex;
+    row.title = n.cachedTitle;
+    row.text = n.cachedText;
+    row.fontSize = n.cachedFontSize;
+    row.bold = n.cachedBold;
+    row.italic = n.cachedItalic;
+    row.underline = n.cachedUnderline;
+    row.fontWeight = n.cachedFontWeight;
+    row.textColor = n.cachedTextColor;
+    row.bgColor = n.cachedBgColor;
+    row.bgOpacity = n.cachedBgOpacity;
+    row.bgRadius = n.cachedBgRadius;
+    row.thumbUrl = thumb;
+    row.previewUrl = preview;
+    row.fileUrl = fileUrl;
+    row.ext = n.assetExt.toLower();
+    row.naturalWidth = n.naturalWidth;
+    row.naturalHeight = n.naturalHeight;
+    row.fileName = n.assetFileName;
+    row.isOffline = n.assetOffline;
+    row.missingAsset = isMissing;
+    return row;
+}
+
 void BoardController::rebuildNodesVariant() {
     std::sort(m_nodes.begin(), m_nodes.end(), [](const BoardNodeItemData& a, const BoardNodeItemData& b) {
         // Frame 默认渲染在同层非 Frame 之下，其余严格按 zIndex 升序
@@ -371,59 +709,59 @@ void BoardController::rebuildNodesVariant() {
     });
     rebuildNodeIndex();
 
-    QVariantList out;
-    out.reserve(static_cast<qsizetype>(m_nodes.size()));
+    QVector<BoardNodeModelRow> rows;
+    rows.reserve(static_cast<qsizetype>(m_nodes.size()));
     for (const BoardNodeItemData& n : m_nodes) {
-        const QPointF wpos = computeWorldPos(n.id);
-        const bool isMissing = (n.nodeType == QStringLiteral("image") && n.assetId.isEmpty());
-        const bool hasValidAsset = (!isMissing && !n.assetOffline && !n.assetId.isEmpty());
-        const QString thumb = hasValidAsset
-                                  ? QStringLiteral("image://miaopic-thumb/asset/") + n.assetId
-                                  : QString();
-        const QString preview = hasValidAsset
-                                    ? QStringLiteral("image://miaopic-preview/asset/") + n.assetId
-                                    : QString();
-        const QString fileUrl = (hasValidAsset && !n.assetAbsPath.isEmpty())
-                                    ? QUrl::fromLocalFile(n.assetAbsPath).toString()
-                                    : QString();
-        out.append(QVariantMap{
-            {QStringLiteral("id"), n.id},
-            {QStringLiteral("parentId"), n.parentId},
-            {QStringLiteral("nodeType"), n.nodeType},
-            {QStringLiteral("assetId"), n.assetId},
-            {QStringLiteral("x"), n.x},
-            {QStringLiteral("y"), n.y},
-            {QStringLiteral("wx"), wpos.x()},
-            {QStringLiteral("wy"), wpos.y()},
-            {QStringLiteral("width"), n.width},
-            {QStringLiteral("height"), n.height},
-            {QStringLiteral("rotation"), n.rotation},
-            {QStringLiteral("zIndex"), n.zIndex},
-            {QStringLiteral("title"), n.cachedTitle},
-            {QStringLiteral("text"), n.cachedText},
-            {QStringLiteral("fontSize"), n.cachedFontSize},
-            {QStringLiteral("bold"), n.cachedBold},
-            {QStringLiteral("italic"), n.cachedItalic},
-            {QStringLiteral("underline"), n.cachedUnderline},
-            {QStringLiteral("fontWeight"), n.cachedFontWeight},
-            {QStringLiteral("textColor"), n.cachedTextColor},
-            {QStringLiteral("bgColor"), n.cachedBgColor},
-            {QStringLiteral("bgOpacity"), n.cachedBgOpacity},
-            {QStringLiteral("bgRadius"), n.cachedBgRadius},
-            {QStringLiteral("thumbUrl"), thumb},
-            {QStringLiteral("previewUrl"), preview},
-            {QStringLiteral("fileUrl"), fileUrl},
-            {QStringLiteral("ext"), n.assetExt.toLower()},
-            {QStringLiteral("naturalWidth"), n.naturalWidth},
-            {QStringLiteral("naturalHeight"), n.naturalHeight},
-            {QStringLiteral("fileName"), n.assetFileName},
-            {QStringLiteral("isOffline"), n.assetOffline},
-            {QStringLiteral("missingAsset"), isMissing},
-        });
+        rows.append(makeModelRow(n));
     }
-    m_nodesVariant = std::move(out);
-    m_nodesModel.syncFrom(m_nodesVariant);
+    m_nodesModel.syncFrom(std::move(rows));
+    m_nodesVariantDirty = true;
     emit nodesChanged();
+}
+
+void BoardController::patchNodesGeometryInPlace(const QVector<int>& rows) {
+    if (rows.isEmpty()) {
+        return;
+    }
+    bool affectsSelectedText = false;
+    for (const int row : rows) {
+        if (row < 0 || static_cast<size_t>(row) >= m_nodes.size()) {
+            continue;
+        }
+        const BoardNodeItemData& n = m_nodes[static_cast<size_t>(row)];
+        const QPointF wpos = computeWorldPos(n.id);
+        m_nodesModel.updateRowGeometry(row, n.x, n.y, wpos.x(), wpos.y(), n.width, n.height);
+        if (n.nodeType == QStringLiteral("text") && m_selectedIds.contains(n.id)) {
+            affectsSelectedText = true;
+        }
+    }
+    m_nodesVariantDirty = true;
+    if (affectsSelectedText) {
+        emit activeTextStyleChanged();
+    }
+}
+
+void BoardController::patchNodesStyleInPlace(const QVector<int>& rows) {
+    if (rows.isEmpty()) {
+        return;
+    }
+    for (const int row : rows) {
+        if (row < 0 || static_cast<size_t>(row) >= m_nodes.size()) {
+            continue;
+        }
+        m_nodesModel.updateRowStyle(row, m_nodes[static_cast<size_t>(row)]);
+    }
+    m_nodesVariantDirty = true;
+    emit activeTextStyleChanged();
+}
+
+void BoardController::patchNodeTextInPlace(int row) {
+    if (row < 0 || static_cast<size_t>(row) >= m_nodes.size()) {
+        return;
+    }
+    const BoardNodeItemData& n = m_nodes[static_cast<size_t>(row)];
+    m_nodesModel.updateRowText(row, n.cachedTitle, n.cachedText);
+    m_nodesVariantDirty = true;
 }
 
 void BoardController::registerNodeAssets() {

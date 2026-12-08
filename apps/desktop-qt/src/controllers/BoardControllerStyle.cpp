@@ -55,17 +55,8 @@ std::optional<QString> normalizeHexColor(const QString& raw) {
 QVariantMap BoardController::nodeById(const QString& nodeId) const {
     if (nodeId.isEmpty()) return {};
     const int idx = findNodeIndex(nodeId);
-    if (idx >= 0 && idx < m_nodesVariant.size()) {
-        const QVariantMap m = m_nodesVariant.at(idx).toMap();
-        if (m.value(QStringLiteral("id")).toString() == nodeId) {
-            return m;
-        }
-    }
-    for (const QVariant& v : m_nodesVariant) {
-        const QVariantMap m = v.toMap();
-        if (m.value(QStringLiteral("id")).toString() == nodeId) {
-            return m;
-        }
+    if (idx >= 0) {
+        return m_nodesModel.rowVariantMap(idx);
     }
     return {};
 }
@@ -298,7 +289,13 @@ void BoardController::previewTextStyle(const QStringList& nodeIds, const QVarian
         beginStyleEdit(nodeIds);
     }
     if (applyTextStylePatchInMemory(nodeIds, stylePatch)) {
-        rebuildNodesVariant();
+        QVector<int> affected;
+        affected.reserve(nodeIds.size());
+        for (const QString& id : nodeIds) {
+            const int idx = findNodeIndex(id);
+            if (idx >= 0 && !affected.contains(idx)) affected.append(idx);
+        }
+        patchNodesStyleInPlace(affected);
         scheduleDirtyFlush();
     }
 }
@@ -348,6 +345,7 @@ void BoardController::updateTextStyle(const QStringList& nodeIds, const QVariant
         return;
     }
 
+    QVector<int> affected;
     BoardUndoEntry u;
     for (auto it = beforeMap.cbegin(); it != beforeMap.cend(); ++it) {
         const int idx = findNodeIndex(it.key());
@@ -356,12 +354,13 @@ void BoardController::updateTextStyle(const QStringList& nodeIds, const QVariant
         if (after.propsJson != it.value().propsJson) {
             u.beforeNodes.insert(it.key(), it.value());
             u.afterNodes.insert(it.key(), after);
+            affected.append(idx);
         }
     }
     if (!u.afterNodes.isEmpty()) {
         pushUndo(std::move(u));
     }
-    rebuildNodesVariant();
+    patchNodesStyleInPlace(affected);
     flushDirtyPatch();
 }
 
@@ -380,6 +379,7 @@ void BoardController::resetTextStyle(const QStringList& nodeIds) {
     };
 
     BoardUndoEntry u;
+    QVector<int> affected;
     bool anyChanged = false;
     QSet<QString> seen;
     for (const QString& id : nodeIds) {
@@ -401,13 +401,14 @@ void BoardController::resetTextStyle(const QStringList& nodeIds) {
             n.syncPropsCache();
             u.afterNodes.insert(n.id, n);
             markDirtyUpsert(n.id);
+            affected.append(idx);
             anyChanged = true;
         }
     }
 
     if (anyChanged) {
         pushUndo(std::move(u));
-        rebuildNodesVariant();
+        patchNodesStyleInPlace(affected);
         flushDirtyPatch();
     }
 }

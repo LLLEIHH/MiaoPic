@@ -193,18 +193,24 @@ Item {
             }
 
             GridView {
+                id: pickGrid
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 clip: true
                 cellWidth: 108
                 cellHeight: 94
+                property int snapRev: 0
+                Connections {
+                    target: LibraryController
+                    function onSnapshotChanged(): void { pickGrid.snapRev += 1 }
+                }
                 model: (boardView.drawerOpen && BoardController.boardOpen) ? LibraryController.currentAssetCount : 0
                 ScrollBar.vertical: MScrollBar {}
 
                 delegate: Item {
                     id: pickCell
                     required property int index
-                    readonly property var meta: LibraryController.assetAt(pickCell.index)
+                    readonly property var meta: (pickGrid.snapRev >= 0) ? LibraryController.assetAt(pickCell.index) : ({})
                     width: 104
                     height: 90
 

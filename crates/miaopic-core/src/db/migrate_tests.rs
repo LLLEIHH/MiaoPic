@@ -44,8 +44,8 @@ fn fresh_db_migrates_to_current_version() {
     assert_eq!(report.before, 0);
     assert_eq!(report.after, CURRENT_SCHEMA_VERSION);
     assert!(report.changed());
-    // 新库也要跑完全部版本（v2/v3/v4/v5 在空库上幂等）
-    assert_eq!(report.applied, vec![1, 2, 3, 4, 5]);
+    // 新库也要跑完全部版本（v2/v3/v4/v5/v6 在空库上幂等）
+    assert_eq!(report.applied, vec![1, 2, 3, 4, 5, 6]);
 }
 
 #[test]
@@ -74,7 +74,7 @@ fn migration_is_idempotent() {
     assert!(second.applied.is_empty());
 
     // 版本记录不得重复插入
-    assert_eq!(applied_versions(db.conn()).unwrap(), vec![1, 2, 3, 4, 5]);
+    assert_eq!(applied_versions(db.conn()).unwrap(), vec![1, 2, 3, 4, 5, 6]);
 }
 
 #[test]

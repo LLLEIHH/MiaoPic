@@ -142,7 +142,7 @@ class HostClient:
         self._next_id = 100
 
     def _write_frame(self, payload: Dict[str, Any]) -> None:
-        line = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        line = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         self._writer.write(line + "\n")
         self._writer.flush()
 
@@ -187,7 +187,9 @@ class HostClient:
     def report_progress(self, message: str, percent: Optional[float] = None) -> None:
         params: Dict[str, Any] = {"message": message}
         if percent is not None:
-            params["percent"] = max(0.0, min(100.0, float(percent)))
+            pct = float(percent)
+            if math.isfinite(pct):
+                params["percent"] = max(0.0, min(100.0, pct))
         self.notify("host.progress", params)
 
     def log(self, level: str, message: str) -> None:
@@ -360,18 +362,33 @@ class HostClient:
         source_path: Optional[str] = None,
         format: str = "webp",
         quality: int = 88,
+        lossless: bool = False,
         max_edge: int = 0,
+        hdr_to_sdr: bool = True,
+        tone_map: str = "auto",
+        exposure_ev: float = 0.0,
+        background_hex: Optional[str] = None,
+        overwrite_original: bool = False,
+        overwrite_confirmed: bool = False,
     ) -> Dict[str, Any]:
         params: Dict[str, Any] = {
             "outputPath": output_path,
             "format": format,
             "quality": quality,
+            "lossless": lossless,
             "maxEdge": max_edge,
+            "hdrToSdr": hdr_to_sdr,
+            "toneMap": tone_map,
+            "exposureEv": exposure_ev,
+            "overwriteOriginal": overwrite_original,
+            "overwriteConfirmed": overwrite_confirmed,
         }
         if asset_id:
             params["assetId"] = asset_id
         if source_path:
             params["sourcePath"] = source_path
+        if background_hex:
+            params["backgroundHex"] = background_hex
         return self.call("media.exportImage", params)
 
 

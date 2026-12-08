@@ -59,7 +59,7 @@ void OrganizeController::loadAssetDetail(const QString& assetId) {
     emit noteStateChanged();
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this, seq, assetId](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this, seq, assetId](const FfiCallResult& res) {
         if (seq != m_detailSeq) {
             return;
         }
@@ -132,20 +132,32 @@ void OrganizeController::setRating(const QStringList& assetIds, int rating) {
     const QByteArray reqUtf8 = QJsonDocument(req).toJson(QJsonDocument::Compact);
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this, clamped](const FfiCallResult& res) {
-        if (!res.isOk()) {
-            emit mutationFailed(QStringLiteral("setRating"), res.codeStr, res.message);
-            showToast(QStringLiteral("设置星标失败：") + res.message, QStringLiteral("error"));
-            return;
-        }
-        const int updated =
-            QJsonDocument::fromJson(res.payloadJsonUtf8).object().value(QStringLiteral("updated")).toInt();
-        showToast(clamped == 0 ? QStringLiteral("已清除 %1 项星标").arg(updated)
-                               : QStringLiteral("已将 %1 项设为 %2 星").arg(updated).arg(clamped),
-                  QStringLiteral("ok"));
-        refreshAfterMutation(true);
-        emit mutationCompleted(QStringLiteral("setRating"), updated);
-    });
+    const uint64_t reqId =
+        dispatcher.registerRequest(this, [this, assetIds, clamped](const FfiCallResult& res) {
+            if (!res.isOk()) {
+                emit mutationFailed(QStringLiteral("setRating"), res.codeStr, res.message);
+                showToast(QStringLiteral("设置星标失败：") + res.message, QStringLiteral("error"));
+                return;
+            }
+            const int updated = QJsonDocument::fromJson(res.payloadJsonUtf8)
+                                    .object()
+                                    .value(QStringLiteral("updated"))
+                                    .toInt();
+            showToast(clamped == 0 ? QStringLiteral("已清除 %1 项星标").arg(updated)
+                                   : QStringLiteral("已将 %1 项设为 %2 星").arg(updated).arg(clamped),
+                      QStringLiteral("ok"));
+            const bool patched =
+                (m_libraryCtrl != nullptr) && m_libraryCtrl->patchAssetsRating(assetIds, clamped);
+            if (patched) {
+                if (!m_activeDetailAssetId.isEmpty() && assetIds.contains(m_activeDetailAssetId)) {
+                    m_activeDetail.insert(QStringLiteral("rating"), clamped);
+                    emit detailChanged();
+                }
+            } else {
+                refreshAfterMutation(true);
+            }
+            emit mutationCompleted(QStringLiteral("setRating"), updated);
+        });
 
     const FfiCallResult submit = FfiCallResult::takeRaw(miaopic_asset_update_meta_async(
         m_engineCtrl->engineHandle().raw(), reqId, dbUtf8.constData(), reqUtf8.constData(),
@@ -173,7 +185,7 @@ void OrganizeController::updateNote(const QString& assetId, const QString& note)
 
     auto& dispatcher = m_engineCtrl->dispatcher();
     const uint64_t reqId =
-        dispatcher.registerRequest([this, noteSeq, assetId, note](const FfiCallResult& res) {
+        dispatcher.registerRequest(this, [this, noteSeq, assetId, note](const FfiCallResult& res) {
             if (noteSeq != m_noteSeq) {
                 return;
             }
@@ -191,7 +203,7 @@ void OrganizeController::updateNote(const QString& assetId, const QString& note)
             }
             m_noteSaveState = QStringLiteral("已同步 FTS5");
             emit noteStateChanged();
-            if (m_libraryCtrl != nullptr) {
+            if (m_libraryCtrl != nullptr && !m_libraryCtrl->patchAssetNote(assetId, note)) {
                 m_libraryCtrl->notifyDataMutated();
             }
             emit mutationCompleted(QStringLiteral("updateNote"), 1);
@@ -221,7 +233,7 @@ void OrganizeController::updateSourceUrl(const QString& assetId, const QString& 
     const QByteArray reqUtf8 = QJsonDocument(req).toJson(QJsonDocument::Compact);
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this, assetId, trimmed](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this, assetId, trimmed](const FfiCallResult& res) {
         if (!res.isOk()) {
             emit mutationFailed(QStringLiteral("updateSourceUrl"), res.codeStr, res.message);
             showToast(QStringLiteral("保存来源链接失败：") + res.message, QStringLiteral("error"));
@@ -233,7 +245,9 @@ void OrganizeController::updateSourceUrl(const QString& assetId, const QString& 
         }
         showToast(trimmed.isEmpty() ? QStringLiteral("已清空来源链接") : QStringLiteral("已更新来源链接"),
                   QStringLiteral("ok"));
-        refreshAfterMutation(false);
+        if (m_libraryCtrl == nullptr || !m_libraryCtrl->patchAssetSourceUrl(assetId, trimmed)) {
+            refreshAfterMutation(false);
+        }
         emit mutationCompleted(QStringLiteral("updateSourceUrl"), 1);
     });
 
@@ -257,7 +271,7 @@ void OrganizeController::addTags(const QStringList& assetIds, const QStringList&
     const QByteArray reqUtf8 = QJsonDocument(req).toJson(QJsonDocument::Compact);
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this](const FfiCallResult& res) {
         if (!res.isOk()) {
             emit mutationFailed(QStringLiteral("addTags"), res.codeStr, res.message);
             showToast(QStringLiteral("添加标签失败：") + res.message, QStringLiteral("error"));
@@ -289,7 +303,7 @@ void OrganizeController::removeTags(const QStringList& assetIds, const QStringLi
     const QByteArray reqUtf8 = QJsonDocument(req).toJson(QJsonDocument::Compact);
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this](const FfiCallResult& res) {
         if (!res.isOk()) {
             emit mutationFailed(QStringLiteral("removeTags"), res.codeStr, res.message);
             showToast(QStringLiteral("移除标签失败：") + res.message, QStringLiteral("error"));

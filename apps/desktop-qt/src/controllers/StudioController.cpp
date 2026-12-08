@@ -2,6 +2,7 @@
 
 #include <QClipboard>
 #include <QColor>
+#include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
 #include <QGuiApplication>
@@ -10,9 +11,14 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMetaObject>
+#include <QPointer>
+#include <QRunnable>
+#include <QThreadPool>
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <type_traits>
 
 #include "controllers/AppShellController.h"
@@ -106,7 +112,7 @@ void StudioController::scanDuplicates(const QString& mode, int maxDistance) {
     const QByteArray reqUtf8 = QJsonDocument(req).toJson(QJsonDocument::Compact);
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this, seq](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this, seq](const FfiCallResult& res) {
         if (seq != m_dupSeq) return;
         m_duplicateScanning = false;
         if (!res.isOk()) {
@@ -212,7 +218,7 @@ void StudioController::loadInsights() {
 
     const QByteArray dbUtf8 = m_libraryCtrl->currentDbPath().toUtf8();
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this, seq](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this, seq](const FfiCallResult& res) {
         if (seq != m_insightsSeq) return;
         m_insightsLoading = false;
         if (!res.isOk()) {
@@ -258,7 +264,7 @@ void StudioController::loadAnnotations(const QString& assetId) {
     const QByteArray dbUtf8 = m_libraryCtrl->currentDbPath().toUtf8();
     const QByteArray aidUtf8 = assetId.toUtf8();
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this, seq](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this, seq](const FfiCallResult& res) {
         if (seq != m_annotSeq) return;
         m_annotationsLoading = false;
         if (!res.isOk()) {
@@ -313,7 +319,7 @@ void StudioController::addAnnotation(const QString& assetId, double xNorm, doubl
     const QByteArray reqUtf8 = QJsonDocument(req).toJson(QJsonDocument::Compact);
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this, assetId](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this, assetId](const FfiCallResult& res) {
         if (!res.isOk()) {
             showToast(QStringLiteral("添加图钉批注失败：") + res.message, QStringLiteral("error"));
             return;
@@ -345,7 +351,7 @@ void StudioController::updateAnnotation(const QString& id, const QString& conten
     const QString aid = m_annotationsAssetId;
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this, aid](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this, aid](const FfiCallResult& res) {
         if (!res.isOk()) {
             showToast(QStringLiteral("更新批注失败：") + res.message, QStringLiteral("error"));
             return;
@@ -369,7 +375,7 @@ void StudioController::deleteAnnotation(const QString& id) {
     const QString aid = m_annotationsAssetId;
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this, aid](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this, aid](const FfiCallResult& res) {
         if (!res.isOk()) {
             showToast(QStringLiteral("删除批注失败：") + res.message, QStringLiteral("error"));
             return;
@@ -439,7 +445,7 @@ void StudioController::runBatchExport(const QStringList& assetIds, const QString
 
     auto& dispatcher = m_engineCtrl->dispatcher();
     const uint64_t reqId =
-        dispatcher.registerRequest([this, firstExportLabel](const FfiCallResult& res) {
+        dispatcher.registerRequest(this, [this, firstExportLabel](const FfiCallResult& res) {
             m_exportRunning = false;
             if (!res.isOk()) {
                 m_lastExportSummary = QStringLiteral("导出失败：") + res.message;
@@ -497,30 +503,107 @@ void StudioController::runBatchExport(const QStringList& assetIds, const QString
 // 5. Lightbox 实时像素吸管
 // ----------------------------------------------------------------------------
 
+void StudioController::prepareSampleImage(const QString& absPath, const QString& assetId) {
+    if (absPath.isEmpty()) {
+        return;
+    }
+    if (m_cachedSamplePath == absPath && !m_cachedSampleImage.isNull()) {
+        return;
+    }
+    // 1) 0ms 优先复用 MediaRegistry 中 Lightbox 已驻留的高清预览 QImage
+    if (m_mediaRegistry != nullptr && !assetId.isEmpty()) {
+        QImage cachedPreview;
+        if (m_mediaRegistry->lookupPreviewImage(QStringLiteral("asset/") + assetId,
+                                                &cachedPreview) &&
+            !cachedPreview.isNull()) {
+            m_cachedSamplePath = absPath;
+            m_sampleLoadingPath.clear();
+            m_cachedSampleImage = cachedPreview.convertToFormat(QImage::Format_RGBA8888);
+            emit sampleImageReady(absPath);
+            return;
+        }
+    }
+    if (m_sampleLoadingPath == absPath) {
+        return;
+    }
+
+    const uint64_t seq = ++m_sampleSeq;
+    m_sampleLoadingPath = absPath;
+    const QString cacheRoot = resolveCacheRoot();
+    QPointer<StudioController> self(this);
+    QThreadPool* targetPool = (m_mediaRegistry != nullptr && m_mediaRegistry->decodePool() != nullptr)
+                                  ? m_mediaRegistry->decodePool()
+                                  : QThreadPool::globalInstance();
+
+    targetPool->start(QRunnable::create([self, seq, absPath, cacheRoot]() {
+        QImage decoded;
+        {
+            QImageReader reader(absPath);
+            reader.setAutoTransform(true);
+            const QSize origSz = reader.size();
+            constexpr int kMaxSampleEdge = 2560;
+            if (origSz.isValid() &&
+                (origSz.width() > kMaxSampleEdge || origSz.height() > kMaxSampleEdge)) {
+                reader.setScaledSize(
+                    origSz.scaled(kMaxSampleEdge, kMaxSampleEdge, Qt::KeepAspectRatio));
+            }
+            QImage img = reader.read();
+            if (!img.isNull()) {
+                decoded = img.convertToFormat(QImage::Format_RGBA8888);
+            }
+        }
+        // 非 Qt 原生格式（PSD/RAW/HDR/AVIF/EXR 等）在后台线程经 Rust 解码并缓存为 RGBA8888
+        if (decoded.isNull()) {
+            const QByteArray srcUtf8 = absPath.toUtf8();
+            const QByteArray cacheUtf8 = cacheRoot.toUtf8();
+            MiaoFfiImageResult ffiRes = miaopic_media_resolve_preview_fast(
+                0, srcUtf8.constData(), cacheUtf8.constData(), nullptr, 2560);
+            const uint64_t expectedBytes =
+                static_cast<uint64_t>(ffiRes.width) * static_cast<uint64_t>(ffiRes.height) * 4ULL;
+            if (ffiRes.status.code == MiaoFfiErrorCode_Ok && ffiRes.rgba_ptr != nullptr &&
+                ffiRes.width > 0 && ffiRes.height > 0 &&
+                static_cast<uint64_t>(ffiRes.rgba_len) >= expectedBytes) {
+                const QImage::Format fmt = ffiRes.premultiplied
+                                               ? QImage::Format_RGBA8888_Premultiplied
+                                               : QImage::Format_RGBA8888;
+                QImage view(static_cast<const uchar*>(ffiRes.rgba_ptr),
+                            static_cast<int>(ffiRes.width), static_cast<int>(ffiRes.height),
+                            static_cast<qsizetype>(ffiRes.width) * 4, fmt);
+                decoded = view.convertToFormat(QImage::Format_RGBA8888);
+            }
+            miaopic_ffi_image_result_free(ffiRes);
+        }
+
+        if (QObject* app = QCoreApplication::instance(); app != nullptr) {
+            QMetaObject::invokeMethod(
+                app,
+                [self, seq, absPath, img = std::move(decoded)]() mutable {
+                    if (!self || seq != self->m_sampleSeq) {
+                        return;
+                    }
+                    self->m_sampleLoadingPath.clear();
+                    if (!img.isNull()) {
+                        self->m_cachedSamplePath = absPath;
+                        self->m_cachedSampleImage = std::move(img);
+                        emit self->sampleImageReady(absPath);
+                    }
+                },
+                Qt::QueuedConnection);
+        }
+    }));
+}
+
 QVariantMap StudioController::samplePixel(const QString& absPath, double normX, double normY) {
     if (absPath.isEmpty()) return {};
     const double cx = std::clamp(normX, 0.0, 1.0);
     const double cy = std::clamp(normY, 0.0, 1.0);
 
-    if (m_cachedSamplePath != absPath) {
-        m_cachedSamplePath = absPath;
-        QImageReader reader(absPath);
-        reader.setAutoTransform(true);
-        const QSize origSz = reader.size();
-        constexpr int kMaxSampleEdge = 2560;
-        if (origSz.isValid() && (origSz.width() > kMaxSampleEdge || origSz.height() > kMaxSampleEdge)) {
-            reader.setScaledSize(origSz.scaled(kMaxSampleEdge, kMaxSampleEdge, Qt::KeepAspectRatio));
-        }
-        QImage img = reader.read();
-        if (!img.isNull()) {
-            m_cachedSampleImage = img.convertToFormat(QImage::Format_RGBA8888);
-        } else {
-            m_cachedSampleImage = QImage();
-        }
+    if (m_cachedSamplePath != absPath || m_cachedSampleImage.isNull()) {
+        prepareSampleImage(absPath);
+        return QVariantMap{{QStringLiteral("loading"), true}};
     }
 
-    if (!m_cachedSampleImage.isNull() && m_cachedSampleImage.width() > 0 &&
-        m_cachedSampleImage.height() > 0) {
+    if (m_cachedSampleImage.width() > 0 && m_cachedSampleImage.height() > 0) {
         const int px =
             std::clamp(static_cast<int>(std::lround(cx * (m_cachedSampleImage.width() - 1))), 0,
                        m_cachedSampleImage.width() - 1);
@@ -547,16 +630,13 @@ QVariantMap StudioController::samplePixel(const QString& absPath, double normX, 
         };
     }
 
-    // 非 Qt 原生格式（如 PSD/RAW/HDR）回退 Rust 解码采样
-    const QByteArray pathUtf8 = absPath.toUtf8();
-    const FfiCallResult res =
-        FfiCallResult::takeRaw(miaopic_studio_sample_pixel_sync(pathUtf8.constData(), cx, cy));
-    if (!res.isOk()) return {};
-    return QJsonDocument::fromJson(res.payloadJsonUtf8).object().toVariantMap();
+    return {};
 }
 
 void StudioController::clearSampleCache() {
+    ++m_sampleSeq;
     m_cachedSamplePath.clear();
+    m_sampleLoadingPath.clear();
     m_cachedSampleImage = QImage();
 }
 

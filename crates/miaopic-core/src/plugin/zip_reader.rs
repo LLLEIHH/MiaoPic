@@ -20,6 +20,7 @@ const SIG_EOCD: u32 = 0x0605_4b50;
 
 pub const MAX_ZIP_ENTRIES: usize = 2_000;
 pub const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_ZIP_PATH_DEPTH: usize = 32;
 
 /// 校验并解析后的单个 ZIP 条目元数据。
 #[derive(Debug, Clone)]
@@ -28,6 +29,7 @@ pub struct ZipEntryInfo {
     pub rel_path: String,
     pub is_dir: bool,
     pub method: u16,
+    pub crc32: u32,
     pub compressed_size: u64,
     pub uncompressed_size: u64,
     pub local_header_offset: u64,
@@ -81,6 +83,7 @@ impl SafeZipArchive {
                 return Err(MiaoError::InvalidArgs("不支持加密的插件压缩包".into()));
             }
             let method = read_u16(&data, cursor + 10)?;
+            let crc32 = read_u32(&data, cursor + 16)?;
             let comp_size = u64::from(read_u32(&data, cursor + 20)?);
             let uncomp_size = u64::from(read_u32(&data, cursor + 24)?);
             let name_len = read_u16(&data, cursor + 28)? as usize;
@@ -125,6 +128,7 @@ impl SafeZipArchive {
                     rel_path,
                     is_dir,
                     method,
+                    crc32,
                     compressed_size: comp_size,
                     uncompressed_size: uncomp_size,
                     local_header_offset: local_offset,
@@ -175,8 +179,8 @@ impl SafeZipArchive {
         }
         let raw = &self.data[data_start..data_end];
 
-        match entry.method {
-            0 => Ok(raw.to_vec()),
+        let out = match entry.method {
+            0 => raw.to_vec(),
             8 => {
                 let cap = entry.uncompressed_size.min(MAX_ZIP_UNCOMPRESSED_BYTES);
                 let mut dec = DeflateDecoder::new(raw);
@@ -189,12 +193,31 @@ impl SafeZipArchive {
                 if (out.len() as u64) > MAX_ZIP_UNCOMPRESSED_BYTES {
                     return Err(MiaoError::InvalidArgs("解压结果超过安全体积上限".into()));
                 }
-                Ok(out)
+                out
             }
-            other => Err(MiaoError::InvalidArgs(format!(
-                "不支持的 ZIP 压缩算法: {other}"
-            ))),
+            other => {
+                return Err(MiaoError::InvalidArgs(format!(
+                    "不支持的 ZIP 压缩算法: {other}"
+                )));
+            }
+        };
+
+        if (out.len() as u64) != entry.uncompressed_size {
+            return Err(MiaoError::InvalidArgs(format!(
+                "ZIP 条目 {} 解压长度与中央目录不匹配（预期 {}，实际 {}）",
+                entry.rel_path,
+                entry.uncompressed_size,
+                out.len()
+            )));
         }
+        let actual_crc = crc32_ieee(&out);
+        if actual_crc != entry.crc32 {
+            return Err(MiaoError::InvalidArgs(format!(
+                "ZIP 条目 {} CRC-32 校验失败（预期 {:#010x}，实际 {:#010x}，插件包已损坏或被篡改）",
+                entry.rel_path, entry.crc32, actual_crc
+            )));
+        }
+        Ok(out)
     }
 
     /// 将归档内满足 `strip_prefix`（如单层包装目录 `my-plugin/`）的全部文件安全解压到 `dest_dir`。
@@ -299,20 +322,62 @@ pub fn build_stored_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
     out
 }
 
-#[cfg(test)]
-fn crc32_ieee(data: &[u8]) -> u32 {
+pub(crate) fn crc32_ieee(data: &[u8]) -> u32 {
+    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    let tbl = TABLE.get_or_init(|| {
+        let mut t = [0u32; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                if (c & 1) != 0 {
+                    c = (c >> 1) ^ 0xEDB8_8320;
+                } else {
+                    c >>= 1;
+                }
+            }
+            *slot = c;
+        }
+        t
+    });
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
+        crc = tbl[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
+}
+
+/// 判断路径段是否为 Windows 保留设备名（CON/PRN/AUX/NUL/COM1..9/LPT1..9，含带扩展名变体如 `CON.txt`）。
+pub(crate) fn is_windows_reserved_name(segment: &str) -> bool {
+    let stem = segment
+        .split('.')
+        .next()
+        .unwrap_or(segment)
+        .trim_end_matches(' ');
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 fn find_eocd(data: &[u8]) -> Option<usize> {
@@ -366,7 +431,17 @@ fn sanitize_zip_rel_path(raw: &str) -> MiaoResult<String> {
                 "插件包存在路径穿越风险（Zip Slip）: {raw}"
             )));
         }
+        if seg.ends_with('.') || seg.ends_with(' ') || is_windows_reserved_name(seg) {
+            return Err(MiaoError::InvalidArgs(format!(
+                "插件包包含 Windows 保留设备名或非法尾随字符: {raw}"
+            )));
+        }
         parts.push(seg);
+        if parts.len() > MAX_ZIP_PATH_DEPTH {
+            return Err(MiaoError::InvalidArgs(format!(
+                "插件包目录嵌套深度超过上限（{MAX_ZIP_PATH_DEPTH}）: {raw}"
+            )));
+        }
     }
     Ok(parts.join("/"))
 }

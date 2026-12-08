@@ -7,6 +7,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSaveFile>
 #include <QStandardPaths>
 
 #include <type_traits>
@@ -138,7 +139,6 @@ void PluginController::resolveDefaultDirs() {
     const QStringList relCandidates = {
         QStringLiteral("plugins-official"),
         QStringLiteral("v3/plugins-official"),
-        QStringLiteral("v2-qt/plugins-official"),
     };
     for (int depth = 0; depth < 7; ++depth) {
         bool found = false;
@@ -362,7 +362,7 @@ void PluginController::refreshPlugins() {
     const QByteArray dbUtf8 = currentDbPath().toUtf8();
     const char* dbPtr = dbUtf8.isEmpty() ? nullptr : dbUtf8.constData();
 
-    const uint64_t reqId = dispatcher.registerRequest([this](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this](const FfiCallResult& res) {
         if (!res.isOk()) return;
         const QJsonObject root = QJsonDocument::fromJson(res.payloadJsonUtf8).object();
         QVariantList list;
@@ -408,7 +408,7 @@ void PluginController::loadAssetMeta(const QString& assetId) {
     const QByteArray dbUtf8 = dbPath.toUtf8();
     const QByteArray aidUtf8 = assetId.toUtf8();
 
-    const uint64_t reqId = dispatcher.registerRequest([this, seq](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this, seq](const FfiCallResult& res) {
         if (seq != m_metaReqSeq) return;
         if (!res.isOk()) {
             m_activeAssetMeta.clear();
@@ -475,9 +475,10 @@ void PluginController::saveDisabledIds() const {
     }
     QJsonObject root;
     root.insert(QStringLiteral("disabledIds"), arr);
-    QFile f(QDir(appData).filePath(QStringLiteral("plugin-state.json")));
-    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    QSaveFile f(QDir(appData).filePath(QStringLiteral("plugin-state.json")));
+    if (f.open(QIODevice::WriteOnly)) {
         f.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+        f.commit();
     }
 }
 

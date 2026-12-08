@@ -447,6 +447,28 @@ pub fn pack_rgba16f(rgba_f32: &[f32]) -> Vec<u16> {
     out
 }
 
+/// 软色域压缩：将 BT.2020 / Display P3 转到 Rec.709 产生的负值分量沿亮度平滑拉回 sRGB 色域，
+/// 与 GPU `hdr_image.frag::softGamutCompress` 保持逐像素一致，避免高饱和红/绿断层。
+#[inline]
+pub fn soft_gamut_compress(rgb: [f32; 3]) -> [f32; 3] {
+    let min_c = rgb[0].min(rgb[1]).min(rgb[2]);
+    if min_c >= 0.0 {
+        return rgb;
+    }
+    let lum = (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]).max(0.0);
+    let denom = lum - min_c;
+    if denom <= 1e-6 {
+        return [rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0)];
+    }
+    let t = (lum / denom).clamp(0.0, 1.0);
+    let inv_t = 1.0 - t;
+    [
+        (lum * inv_t + rgb[0] * t).max(0.0),
+        (lum * inv_t + rgb[1] * t).max(0.0),
+        (lum * inv_t + rgb[2] * t).max(0.0),
+    ]
+}
+
 /// AgX 色调映射（适用场景线性 HDR：OpenEXR / Radiance HDR / Float TIFF / Linear RAW）。
 ///
 /// 采用 Troy Sobotka 的 AgX inset 矩阵 + 6 阶多项式默认对比度曲线 + outset 矩阵，
@@ -466,7 +488,7 @@ pub fn tone_map_agx(rgb: [f32; 3]) -> [f32; 3] {
     const MIN_EV: f32 = -12.473_93;
     const MAX_EV: f32 = 4.026_069;
 
-    let c = [rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0)];
+    let c = soft_gamut_compress(rgb);
     let inset = mul_mat3(&AGX_INSET, c);
 
     let mut curved = [0.0f32; 3];
@@ -490,51 +512,84 @@ pub fn tone_map_agx(rgb: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-/// ITU-R BT.2390 EETF 色调映射（适用显示参考 HDR：PQ / HLG 的 PNG 3rd / AVIF / JXL / HEIC）。
+/// 预计算的 ITU-R BT.2390 EETF 循环不变量，避免在逐像素循环中重复计算 `nits_to_pq(src_peak)` 与 `nits_to_pq(target_nits)`。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bt2390Params {
+    pub max_lum_pq: f32,
+    pub max_lum_norm: f32,
+    pub ks: f32,
+    pub headroom: f32,
+}
+
+impl Bt2390Params {
+    #[inline]
+    pub fn new(peak_nits: f32, headroom: f32) -> Self {
+        let h = headroom.max(1.0);
+        let target_nits = (SDR_REF_WHITE_NITS * h).clamp(SDR_REF_WHITE_NITS, PQ_MAX_NITS);
+        let src_peak = peak_nits.clamp(target_nits + 1.0, PQ_MAX_NITS);
+        let max_lum_pq = nits_to_pq(src_peak).max(1e-5);
+        let target_pq = nits_to_pq(target_nits);
+        // ITU-R BT.2390 EETF：以源峰值 max_lum_pq 归一化至 [0, 1] 后再计算膝点与 Hermite 样条
+        let max_lum_norm = (target_pq / max_lum_pq).clamp(0.0, 1.0);
+        let ks = (1.5 * max_lum_norm - 0.5).clamp(0.0, max_lum_norm);
+        Self {
+            max_lum_pq,
+            max_lum_norm,
+            ks,
+            headroom: h,
+        }
+    }
+}
+
+/// 使用预计算参数的 ITU-R BT.2390 EETF 色调映射（与 GPU `hdr_image.frag::toneMapBt2390` 像素级一致）。
 #[inline]
-pub fn tone_map_bt2390(rgb: [f32; 3], max_nits: f32) -> [f32; 3] {
-    let c = [rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0)];
+pub fn tone_map_bt2390_with_params(rgb: [f32; 3], p: &Bt2390Params) -> [f32; 3] {
+    let c = soft_gamut_compress(rgb);
     let lum = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
     if lum <= 1e-6 {
         return [0.0, 0.0, 0.0];
     }
 
-    let src_peak = max_nits.clamp(SDR_REF_WHITE_NITS + 1.0, PQ_MAX_NITS);
-    let max_lum_pq = nits_to_pq(src_peak);
-    let target_pq = nits_to_pq(SDR_REF_WHITE_NITS);
-    let ks = 1.5 * target_pq - 0.5;
-    let e1 = nits_to_pq(lum * SDR_REF_WHITE_NITS);
-
-    let e2 = if e1 <= ks {
-        e1
-    } else if max_lum_pq > ks + 1e-5 {
-        let t = ((e1 - ks) / (max_lum_pq - ks)).clamp(0.0, 1.0);
+    let e1_norm = (nits_to_pq(lum * SDR_REF_WHITE_NITS) / p.max_lum_pq).clamp(0.0, 1.0);
+    let e2_norm = if e1_norm <= p.ks {
+        e1_norm
+    } else if (1.0 - p.ks) > 1e-5 {
+        let t = ((e1_norm - p.ks) / (1.0 - p.ks)).clamp(0.0, 1.0);
         let t2 = t * t;
         let t3 = t2 * t;
-        (2.0 * t3 - 3.0 * t2 + 1.0) * ks
-            + (t3 - 2.0 * t2 + t) * (max_lum_pq - ks)
-            + (-2.0 * t3 + 3.0 * t2) * target_pq
+        (2.0 * t3 - 3.0 * t2 + 1.0) * p.ks
+            + (t3 - 2.0 * t2 + t) * (1.0 - p.ks)
+            + (-2.0 * t3 + 3.0 * t2) * p.max_lum_norm
     } else {
-        target_pq
+        p.max_lum_norm
     };
 
-    let mapped_lum = pq_eotf_to_scrgb(e2);
+    let mapped_lum = pq_eotf_to_scrgb(e2_norm * p.max_lum_pq);
     let scale = mapped_lum / lum;
     [
-        (c[0] * scale).clamp(0.0, 1.0),
-        (c[1] * scale).clamp(0.0, 1.0),
-        (c[2] * scale).clamp(0.0, 1.0),
+        (c[0] * scale).clamp(0.0, p.headroom),
+        (c[1] * scale).clamp(0.0, p.headroom),
+        (c[2] * scale).clamp(0.0, p.headroom),
     ]
+}
+
+/// ITU-R BT.2390 EETF 色调映射（适用显示参考 HDR：PQ / HLG 的 PNG 3rd / AVIF / JXL / HEIC）。
+#[inline]
+pub fn tone_map_bt2390(rgb: [f32; 3], max_nits: f32) -> [f32; 3] {
+    let params = Bt2390Params::new(max_nits, 1.0);
+    tone_map_bt2390_with_params(rgb, &params)
 }
 
 /// ACES Filmic 色调映射（Narkowicz 拟合）。
 #[inline]
 pub fn tone_map_aces(rgb: [f32; 3]) -> [f32; 3] {
+    #[inline]
     fn ch(x: f32) -> f32 {
-        let v = (x.max(0.0)) * 0.6;
+        let v = x * 0.6;
         ((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14)).clamp(0.0, 1.0)
     }
-    [ch(rgb[0]), ch(rgb[1]), ch(rgb[2])]
+    let c = soft_gamut_compress(rgb);
+    [ch(c[0]), ch(c[1]), ch(c[2])]
 }
 
 /// 性能档快速 Reinhard 色调映射（§3.1 / §5.2：单次除法近似映射，极低 CPU 开销）。

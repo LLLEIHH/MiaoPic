@@ -4,6 +4,7 @@
 #include <QTest>
 #include <QThread>
 
+#include "bridge/SafeCallbackRegistry.h"
 #include "controllers/EngineController.h"
 
 class BridgeTest final : public QObject {
@@ -73,6 +74,39 @@ private slots:
         QVERIFY2(timer.elapsed() < 1500, "关闭引擎应立即取消在途异步任务");
         QVERIFY(!controller.ready());
         QVERIFY(!controller.busy());
+    }
+
+    void staleCallbacksAfterDestructionAreSafe() {
+        // 1) BridgeDispatcher 析构后，迟到的 FFI 回调严禁解引用悬空指针
+        void* staleDispatcherPtr = nullptr;
+        uint64_t staleReqId = 0;
+        {
+            miaopic::BridgeDispatcher tempDispatcher;
+            staleDispatcherPtr = &tempDispatcher;
+            staleReqId = tempDispatcher.registerRequest([](const miaopic::FfiCallResult&) {
+                QFAIL("已析构的 BridgeDispatcher 不应触发回调");
+            });
+        }
+        MiaoFfiResult fakeRes{};
+        fakeRes.code = MiaoFfiErrorCode_Ok;
+        miaopic::BridgeDispatcher::onAsyncResult(staleReqId, fakeRes, staleDispatcherPtr);
+        QCoreApplication::processEvents();
+
+        // 2) SafeEventHandle 失效后，迟到的跨线程事件安全丢弃
+        bool invoked = false;
+        void* staleToken = nullptr;
+        {
+            QObject target;
+            miaopic::SafeEventHandle handle;
+            handle.bind(&target);
+            staleToken = handle.asUserData();
+            handle.invalidate();
+            const bool posted = miaopic::SafeEventHandle::postToGui<QObject>(
+                staleToken, [&invoked](QObject*) { invoked = true; });
+            QVERIFY(!posted);
+        }
+        QCoreApplication::processEvents();
+        QVERIFY(!invoked);
     }
 };
 

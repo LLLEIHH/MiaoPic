@@ -7,6 +7,8 @@
 #include <QStringList>
 #include <QUrl>
 
+#include "bridge/SafeCallbackRegistry.h"
+
 namespace miaopic {
 
 class AppShellController;
@@ -122,6 +124,7 @@ private:
     QStringList m_pendingIndexedPaths;
     QString m_pendingIndexedMode;
     QString m_pendingIndexedFolder;
+    SafeEventHandle m_progressEventHandle;
 
     static ImportController* s_instance;
 };

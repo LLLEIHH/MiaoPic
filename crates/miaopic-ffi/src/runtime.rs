@@ -34,6 +34,7 @@ pub struct MiaoEngineHandle {
 impl MiaoEngineHandle {
     /// 创建新的多线程 Tokio 引擎运行时。
     pub fn new() -> Result<Self, MiaoFfiResult> {
+        let _ = miaopic_core::media::init_global_rayon_pool();
         let runtime = Builder::new_multi_thread()
             .worker_threads(4)
             .thread_name("miaopic-tokio")

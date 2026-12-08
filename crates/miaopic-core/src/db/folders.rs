@@ -283,17 +283,19 @@ pub fn move_to(conn: &mut Connection, id: &str, new_parent_id: Option<&str>) -> 
     )
     .map_err(map_err)?;
 
-    // 2) 子树 path 前缀批量替换（SQL 层面完成，不搬数据到内存）
+    // 2) 子树 path 前缀批量替换（使用范围区间命中 idx_folders_path 索引，替代全表扫描 LIKE）
+    let (old_lower, old_upper) = path_range(&old_prefix);
     tx.execute(
         "UPDATE folders
          SET path = ?2 || SUBSTR(path, ?3 + 1), updated_at = ?4
-         WHERE id != ?1 AND path LIKE ?5 || '%'",
+         WHERE id != ?1 AND path >= ?5 AND path < ?6",
         params![
             id,
             new_prefix,
-            old_prefix.len() as i64,
+            old_prefix.chars().count() as i64,
             now,
-            old_prefix
+            old_lower,
+            old_upper
         ],
     )
     .map_err(map_err)?;
@@ -314,44 +316,95 @@ pub fn delete(conn: &Connection, id: &str) -> MiaoResult<()> {
     Ok(())
 }
 
-/// 把素材加入文件夹（N:M，一图可多分组）。重复加入是幂等的。
+/// 把素材加入文件夹（N:M，一图可多分组）。重复加入是幂等的；整批包裹在单 `SAVEPOINT` 事务内执行。
 pub fn assign_assets(conn: &Connection, folder_id: &str, asset_ids: &[String]) -> MiaoResult<usize> {
     if get(conn, folder_id)?.is_none() {
         return Err(MiaoError::AssetNotFound(format!(
             "文件夹 {folder_id} 不存在"
         )));
     }
+    if asset_ids.is_empty() {
+        return Ok(0);
+    }
 
     let now = now_ms();
-    let mut inserted = 0usize;
-    let mut stmt = conn
-        .prepare(
-            "INSERT OR IGNORE INTO asset_folders (asset_id, folder_id, added_at) VALUES (?1, ?2, ?3)",
-        )
+    conn.execute_batch("SAVEPOINT sp_folder_assign")
         .map_err(map_err)?;
-
-    for aid in asset_ids {
-        inserted += stmt
-            .execute(params![aid, folder_id, now])
+    let res = (|| -> MiaoResult<usize> {
+        let mut inserted = 0usize;
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO asset_folders (asset_id, folder_id, added_at) VALUES (?1, ?2, ?3)",
+            )
             .map_err(map_err)?;
+
+        for aid in asset_ids {
+            inserted += stmt
+                .execute(params![aid, folder_id, now])
+                .map_err(map_err)?;
+        }
+        Ok(inserted)
+    })();
+
+    match res {
+        Ok(n) => {
+            conn.execute_batch("RELEASE SAVEPOINT sp_folder_assign")
+                .map_err(map_err)?;
+            Ok(n)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT sp_folder_assign; RELEASE SAVEPOINT sp_folder_assign",
+            );
+            Err(e)
+        }
     }
-    Ok(inserted)
 }
 
-/// 从文件夹移除素材。
+/// 从文件夹批量移除素材（包裹在单 `SAVEPOINT` 事务内按 400 分片删除）。
 pub fn unassign_assets(
     conn: &Connection,
     folder_id: &str,
     asset_ids: &[String],
 ) -> MiaoResult<usize> {
-    let mut removed = 0usize;
-    let mut stmt = conn
-        .prepare("DELETE FROM asset_folders WHERE asset_id = ?1 AND folder_id = ?2")
-        .map_err(map_err)?;
-    for aid in asset_ids {
-        removed += stmt.execute(params![aid, folder_id]).map_err(map_err)?;
+    if asset_ids.is_empty() {
+        return Ok(0);
     }
-    Ok(removed)
+    conn.execute_batch("SAVEPOINT sp_folder_unassign")
+        .map_err(map_err)?;
+    let res = (|| -> MiaoResult<usize> {
+        let mut removed = 0usize;
+        for chunk in asset_ids.chunks(400) {
+            let ph = (2..=(chunk.len() + 1))
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "DELETE FROM asset_folders WHERE folder_id = ?1 AND asset_id IN ({ph})"
+            );
+            let mut binds: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+            binds.push(&folder_id);
+            for aid in chunk {
+                binds.push(aid);
+            }
+            removed += conn.execute(&sql, binds.as_slice()).map_err(map_err)?;
+        }
+        Ok(removed)
+    })();
+
+    match res {
+        Ok(n) => {
+            conn.execute_batch("RELEASE SAVEPOINT sp_folder_unassign")
+                .map_err(map_err)?;
+            Ok(n)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT sp_folder_unassign; RELEASE SAVEPOINT sp_folder_unassign",
+            );
+            Err(e)
+        }
+    }
 }
 
 /// 查询素材所属的全部文件夹 ID（用于"一图多分组"展示）。
@@ -373,17 +426,20 @@ pub fn folders_of_asset(conn: &Connection, asset_id: &str) -> MiaoResult<Vec<Str
     Ok(out)
 }
 
-/// 统计文件夹内直接关联的素材数（不含子文件夹）。
+/// 统计文件夹内直接关联的未进回收站素材数（不含子文件夹）。
 pub fn asset_count(conn: &Connection, folder_id: &str) -> MiaoResult<i64> {
     conn.query_row(
-        "SELECT COUNT(*) FROM asset_folders WHERE folder_id = ?1",
+        "SELECT COUNT(*)
+         FROM asset_folders af
+         JOIN assets a ON a.id = af.asset_id
+         WHERE af.folder_id = ?1 AND a.is_trashed = 0",
         [folder_id],
         |r| r.get(0),
     )
     .map_err(map_err)
 }
 
-/// 统计文件夹及其所有子孙的素材数（去重）。
+/// 统计文件夹及其所有子孙的未进回收站素材数（去重）。
 ///
 /// 与 [`descendants`] 一致，用范围查询命中 `idx_folders_path`。
 pub fn asset_count_recursive(conn: &Connection, folder_id: &str) -> MiaoResult<i64> {
@@ -394,9 +450,10 @@ pub fn asset_count_recursive(conn: &Connection, folder_id: &str) -> MiaoResult<i
 
     conn.query_row(
         "SELECT COUNT(DISTINCT af.asset_id)
-         FROM asset_folders af
-         JOIN folders f ON f.id = af.folder_id
-         WHERE f.path >= ?1 AND f.path < ?2",
+         FROM folders f
+         JOIN asset_folders af ON af.folder_id = f.id
+         JOIN assets a ON a.id = af.asset_id
+         WHERE f.path >= ?1 AND f.path < ?2 AND a.is_trashed = 0",
         params![lower, upper],
         |r| r.get(0),
     )
@@ -552,14 +609,29 @@ pub fn dissolve(conn: &mut Connection, id: &str) -> MiaoResult<DissolveFolderRes
 
     let mut uncategorized_assets = 0usize;
     if parent_id.is_none() && !direct_asset_ids.is_empty() {
-        let mut check_stmt = tx
-            .prepare("SELECT COUNT(*) FROM asset_folders WHERE asset_id = ?1")
-            .map_err(map_err)?;
-        for aid in &direct_asset_ids {
-            let cnt: i64 = check_stmt.query_row([aid], |r| r.get(0)).map_err(map_err)?;
-            if cnt == 0 {
-                uncategorized_assets += 1;
-            }
+        for chunk in direct_asset_ids.chunks(400) {
+            let ph = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let binds: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|aid| aid as &dyn rusqlite::ToSql).collect();
+            let cnt: i64 = tx
+                .query_row(
+                    &format!(
+                        "SELECT COUNT(*)
+                         FROM assets a
+                         WHERE a.is_trashed = 0
+                           AND a.id IN ({ph})
+                           AND NOT EXISTS (
+                               SELECT 1 FROM asset_folders af WHERE af.asset_id = a.id
+                           )"
+                    ),
+                    binds.as_slice(),
+                    |r| r.get(0),
+                )
+                .map_err(map_err)?;
+            uncategorized_assets += cnt.max(0) as usize;
         }
     }
 
@@ -616,6 +688,7 @@ pub fn plan_delete_with_assets(conn: &Connection, id: &str) -> MiaoResult<Folder
                  JOIN assets a ON a.id = af.asset_id
                  JOIN library_roots r ON r.id = a.root_id
                  WHERE f.path >= ?1 AND f.path < ?2
+                   AND a.is_trashed = 0
                    AND NOT EXISTS (
                        SELECT 1 FROM asset_folders af2
                        JOIN folders f2 ON f2.id = af2.folder_id
@@ -649,7 +722,9 @@ pub fn plan_delete_with_assets(conn: &Connection, id: &str) -> MiaoResult<Folder
             "SELECT COUNT(DISTINCT af.asset_id)
              FROM asset_folders af
              JOIN folders f ON f.id = af.folder_id
+             JOIN assets a ON a.id = af.asset_id
              WHERE f.path >= ?1 AND f.path < ?2
+               AND a.is_trashed = 0
                AND EXISTS (
                    SELECT 1 FROM asset_folders af2
                    JOIN folders f2 ON f2.id = af2.folder_id
@@ -688,14 +763,12 @@ pub fn delete_with_exclusive_assets(
 
     let mut deleted_exclusive = 0usize;
     if !plan.exclusive_assets.is_empty() {
-        let mut del_fts = tx
-            .prepare("DELETE FROM assets_fts WHERE asset_id = ?1")
-            .map_err(map_err)?;
+        let exclusive_ids: Vec<String> = plan.exclusive_assets.iter().map(|e| e.id.clone()).collect();
+        super::fts::delete_rows(&tx, &exclusive_ids)?;
         let mut del_stmt = tx
             .prepare("DELETE FROM assets WHERE id = ?1")
             .map_err(map_err)?;
         for entry in &plan.exclusive_assets {
-            del_fts.execute([&entry.id]).map_err(map_err)?;
             deleted_exclusive += del_stmt.execute([&entry.id]).map_err(map_err)?;
         }
     }

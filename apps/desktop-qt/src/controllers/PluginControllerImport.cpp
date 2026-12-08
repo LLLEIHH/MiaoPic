@@ -49,7 +49,7 @@ void PluginController::inspectPluginSource(const QString& pathOrUrl) {
     const QByteArray reqBytes = QJsonDocument(req).toJson(QJsonDocument::Compact);
     BridgeDispatcher& dispatcher = m_engine->dispatcher();
 
-    const uint64_t reqId = dispatcher.registerRequest([this](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this](const FfiCallResult& res) {
         if (!res.isOk()) {
             emit pluginInspectCompleted(false, QVariantMap(), res.message);
             showToast(res.message, QStringLiteral("error"));
@@ -89,7 +89,7 @@ void PluginController::importPlugin(const QString& pathOrUrl, bool overwrite) {
     const QByteArray reqBytes = QJsonDocument(req).toJson(QJsonDocument::Compact);
     BridgeDispatcher& dispatcher = m_engine->dispatcher();
 
-    const uint64_t reqId = dispatcher.registerRequest([this](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this](const FfiCallResult& res) {
         setImporting(false);
         if (!res.isOk()) {
             showToast(res.message, QStringLiteral("error"));
@@ -156,7 +156,7 @@ void PluginController::uninstallPlugin(const QString& pluginId, bool cleanupData
     const char* dbPtr = dbUtf8.isEmpty() ? nullptr : dbUtf8.constData();
     BridgeDispatcher& dispatcher = m_engine->dispatcher();
 
-    const uint64_t reqId = dispatcher.registerRequest([this, pluginId](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this, pluginId](const FfiCallResult& res) {
         setImporting(false);
         if (!res.isOk()) {
             showToast(res.message, QStringLiteral("error"));
@@ -200,7 +200,7 @@ void PluginController::savePluginSettings(const QString& pluginId, const QVarian
     const QByteArray dbUtf8 = dbPath.toUtf8();
     BridgeDispatcher& dispatcher = m_engine->dispatcher();
 
-    const uint64_t reqId = dispatcher.registerRequest([this, pluginId](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this, pluginId](const FfiCallResult& res) {
         if (!res.isOk()) {
             showToast(res.message, QStringLiteral("error"));
             emit pluginSettingsSaved(pluginId, false);

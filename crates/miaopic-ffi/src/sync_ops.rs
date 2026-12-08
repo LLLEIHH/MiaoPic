@@ -3,8 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use miaopic_core::db::conn::{Db, OpenMode};
-use miaopic_core::db::plugin_store;
+use miaopic_core::db::{plugin_store, pool};
 use miaopic_core::db::roots::{self, NewLibraryRoot, RootMode};
 use miaopic_core::sync::backend::FsSyncBackend;
 use miaopic_core::sync::{self, SyncRunReport, SyncStatusSnapshot};
@@ -154,15 +153,12 @@ fn load_config_from_db(db_path: &Path) -> SyncConfigDto {
     if !db_path.is_file() {
         return cfg;
     }
-    if let Ok(db) = Db::open(db_path, OpenMode::ReadOnly) {
-        if let Ok(Some(raw)) =
-            plugin_store::kv_get(db.conn(), SYNC_KV_PLUGIN_ID, SYNC_KV_CONFIG_KEY)
-        {
-            if let Ok(parsed) = serde_json::from_str::<SyncConfigDto>(&raw) {
-                cfg = parsed;
-            }
+    if let Ok(Some(raw)) = pool::with_ro(db_path, |db| {
+        plugin_store::kv_get(db.conn(), SYNC_KV_PLUGIN_ID, SYNC_KV_CONFIG_KEY)
+    }) {
+        if let Ok(parsed) = serde_json::from_str::<SyncConfigDto>(&raw) {
+            cfg = parsed;
         }
-        let _ = db.close();
     }
     if cfg.device_id.trim().is_empty() {
         cfg.device_id = default_device_id();
@@ -187,12 +183,16 @@ fn build_status_dto(snap: SyncStatusSnapshot, cfg: SyncConfigDto) -> SyncStatusD
 }
 
 fn ensure_managed_root_inner(db_path: &Path, name_hint: Option<&str>) -> Result<String, MiaoFfiResult> {
-    let db = Db::open(db_path, OpenMode::ReadWrite)
-        .map_err(|e| MiaoFfiResult::from_core_error(&e))?;
-    let all = roots::list(db.conn()).map_err(|e| MiaoFfiResult::from_core_error(&e))?;
-    if let Some(existing) = all.into_iter().find(|r| r.mode == RootMode::Managed) {
-        let _ = db.close();
-        return Ok(existing.root_path);
+    if let Some(existing_path) = pool::with_ro(db_path, |db| {
+        let all = roots::list(db.conn())?;
+        Ok(all
+            .into_iter()
+            .find(|r| r.mode == RootMode::Managed)
+            .map(|r| r.root_path))
+    })
+    .map_err(|e| MiaoFfiResult::from_core_error(&e))?
+    {
+        return Ok(existing_path);
     }
 
     let lib_dir = db_path
@@ -211,18 +211,23 @@ fn ensure_managed_root_inner(db_path: &Path, name_hint: Option<&str>) -> Result<
         .filter(|s| !s.is_empty())
         .unwrap_or("托管素材库");
     let root_path_str = assets_dir.to_string_lossy().into_owned();
-    roots::create(
-        db.conn(),
-        NewLibraryRoot {
-            name: root_name,
-            root_path: &root_path_str,
-            volume_id: None,
-            mode: RootMode::Managed,
-        },
-    )
-    .map_err(|e| MiaoFfiResult::from_core_error(&e))?;
-    let _ = db.close();
-    Ok(root_path_str)
+    pool::with_rw(db_path, |db| {
+        let all = roots::list(db.conn())?;
+        if let Some(existing) = all.into_iter().find(|r| r.mode == RootMode::Managed) {
+            return Ok(existing.root_path);
+        }
+        roots::create(
+            db.conn(),
+            NewLibraryRoot {
+                name: root_name,
+                root_path: &root_path_str,
+                volume_id: None,
+                mode: RootMode::Managed,
+            },
+        )?;
+        Ok(root_path_str.clone())
+    })
+    .map_err(|e| MiaoFfiResult::from_core_error(&e))
 }
 
 fn open_backend(backend_type: &str, remote_path: &str) -> Result<FsSyncBackend, MiaoFfiResult> {
@@ -296,29 +301,29 @@ fn ensure_indexed_root_inner(db_path: &Path, name_hint: Option<&str>) -> Result<
         .map(ToString::to_string)
         .unwrap_or(default_name);
 
-    let db = Db::open(db_path, OpenMode::ReadWrite)
-        .map_err(|e| MiaoFfiResult::from_core_error(&e))?;
-    let all = roots::list(db.conn()).map_err(|e| MiaoFfiResult::from_core_error(&e))?;
-    if let Some(existing) = all.into_iter().find(|r| {
-        r.mode == RootMode::Indexed
-            && r.root_path.replace('\\', "/").eq_ignore_ascii_case(&root_path_str)
-    }) {
-        let _ = db.close();
-        return Ok((existing.root_path, existing.name));
-    }
+    pool::with_rw(db_path, |db| {
+        let all = roots::list(db.conn())?;
+        if let Some(existing) = all.into_iter().find(|r| {
+            r.mode == RootMode::Indexed
+                && r.root_path
+                    .replace('\\', "/")
+                    .eq_ignore_ascii_case(&root_path_str)
+        }) {
+            return Ok((existing.root_path, existing.name));
+        }
 
-    let created = roots::create(
-        db.conn(),
-        NewLibraryRoot {
-            name: &root_name,
-            root_path: &root_path_str,
-            volume_id: None,
-            mode: RootMode::Indexed,
-        },
-    )
-    .map_err(|e| MiaoFfiResult::from_core_error(&e))?;
-    let _ = db.close();
-    Ok((created.root_path, created.name))
+        let created = roots::create(
+            db.conn(),
+            NewLibraryRoot {
+                name: &root_name,
+                root_path: &root_path_str,
+                volume_id: None,
+                mode: RootMode::Indexed,
+            },
+        )?;
+        Ok((created.root_path, created.name))
+    })
+    .map_err(|e| MiaoFfiResult::from_core_error(&e))
 }
 
 pub(crate) fn ensure_indexed_root_sync(db_path: &Path, name_hint: Option<&str>) -> MiaoFfiResult {
@@ -407,12 +412,9 @@ pub(crate) fn sync_configure_sync(db_path: &Path, request_json: &str) -> MiaoFfi
         Err(e) => return MiaoFfiResult::err(MiaoFfiErrorCode::Unknown, e.to_string()),
     };
 
-    let db = match Db::open(db_path, OpenMode::ReadWrite) {
-        Ok(d) => d,
-        Err(err) => return MiaoFfiResult::from_core_error(&err),
-    };
-    let save_res = plugin_store::kv_set(db.conn(), SYNC_KV_PLUGIN_ID, SYNC_KV_CONFIG_KEY, &cfg_json);
-    let _ = db.close();
+    let save_res = pool::with_rw(db_path, |db| {
+        plugin_store::kv_set(db.conn(), SYNC_KV_PLUGIN_ID, SYNC_KV_CONFIG_KEY, &cfg_json)
+    });
     if let Err(err) = save_res {
         return MiaoFfiResult::from_core_error(&err);
     }

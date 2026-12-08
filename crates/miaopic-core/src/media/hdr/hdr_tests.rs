@@ -477,3 +477,238 @@ fn binary_icc_with_raw_pq_bytes_outside_desc_is_not_hdr() {
     assert_eq!(detected.transfer, TransferFunction::Pq);
 }
 
+#[test]
+fn bt2390_cpu_matches_normalized_gpu_formula_and_soft_gamut_compress() {
+    use super::math::{soft_gamut_compress, tone_map_bt2390_with_params, Bt2390Params};
+
+    // 1. 验证 maxLumNorm 归一化与预计算参数一致性：1000 nits -> 203 nits SDR 目标
+    let params = Bt2390Params::new(1000.0, 1.0);
+    let expected_max_pq = nits_to_pq(1000.0);
+    let expected_target_pq = nits_to_pq(SDR_REF_WHITE_NITS);
+    let expected_norm = expected_target_pq / expected_max_pq;
+    let expected_ks = 1.5 * expected_norm - 0.5;
+    assert!((params.max_lum_pq - expected_max_pq).abs() < 1e-6);
+    assert!((params.max_lum_norm - expected_norm).abs() < 1e-6);
+    assert!((params.ks - expected_ks).abs() < 1e-6);
+
+    // 膝点以下（e1Norm <= ks）必须严格恒等映射（0 亮度偏移）
+    let below_knee = [0.25, 0.25, 0.25];
+    let mapped_low = tone_map_bt2390_with_params(below_knee, &params);
+    assert!(
+        (mapped_low[0] - 0.25).abs() < 1e-3,
+        "膝点以下 BT.2390 应保持恒等映射，实际 {:?}",
+        mapped_low
+    );
+
+    // 峰值输入（1000 nits ≈ 4.926 scRGB）精确收敛至 1.0 SDR 白
+    let peak_scrgb = 1000.0 / SDR_REF_WHITE_NITS;
+    let mapped_peak = tone_map_bt2390_with_params([peak_scrgb; 3], &params);
+    assert!(
+        (mapped_peak[0] - 1.0).abs() < 1e-3,
+        "峰值亮度经归一化 BT.2390 应收敛至 1.0，实际 {:?}",
+        mapped_peak
+    );
+
+    // 2. 广色域负值（BT.2020 纯绿在 Rec.709 中的负 R）应被 soft_gamut_compress 沿亮度拉回 >= 0 且保留亮度
+    let wide_green = [-0.5876, 1.1329, -0.1006];
+    let orig_lum = 0.2126 * wide_green[0] + 0.7152 * wide_green[1] + 0.0722 * wide_green[2];
+    let compressed = soft_gamut_compress(wide_green);
+    assert!(compressed.iter().all(|&v| v >= 0.0));
+    let comp_lum = 0.2126 * compressed[0] + 0.7152 * compressed[1] + 0.0722 * compressed[2];
+    assert!(
+        (comp_lum - orig_lum).abs() < 1e-3,
+        "软色域压缩应保持亮度守恒: orig={orig_lum}, comp={comp_lum}"
+    );
+    let bt_wide = tone_map_bt2390(wide_green, 1000.0);
+    assert!(bt_wide[0] > 0.0 && bt_wide[1] > bt_wide[0], "广色域负值经软压缩后应平滑去饱和而非硬截断 R=0");
+}
+
+#[test]
+fn openexr_supports_decreasing_y_and_rejects_chroma_subsampling() {
+    // 1. 构造 DECREASING_Y 顺序、不同行不同颜色的 EXR（y=0 红, y=1 绿, y=2 蓝，但块按 y=2,1,0 存放）
+    let mut b = Vec::new();
+    b.extend_from_slice(&[0x76, 0x2F, 0x31, 0x01]);
+    b.extend_from_slice(&2u32.to_le_bytes());
+
+    let mut chlist = Vec::new();
+    for name in [b"B\0".as_slice(), b"G\0".as_slice(), b"R\0".as_slice()] {
+        chlist.extend_from_slice(name);
+        chlist.extend_from_slice(&1i32.to_le_bytes());
+        chlist.push(0);
+        chlist.extend_from_slice(&[0, 0, 0]);
+        chlist.extend_from_slice(&1i32.to_le_bytes());
+        chlist.extend_from_slice(&1i32.to_le_bytes());
+    }
+    chlist.push(0);
+    push_exr_attr(&mut b, "channels", "chlist", &chlist);
+    push_exr_attr(&mut b, "compression", "compression", &[0u8]);
+    let mut dw = Vec::new();
+    dw.extend_from_slice(&0i32.to_le_bytes());
+    dw.extend_from_slice(&10i32.to_le_bytes()); // 非零 y_min = 10
+    dw.extend_from_slice(&1i32.to_le_bytes());  // width = 2
+    dw.extend_from_slice(&12i32.to_le_bytes()); // height = 3 (y = 10, 11, 12)
+    push_exr_attr(&mut b, "dataWindow", "box2i", &dw);
+    push_exr_attr(&mut b, "displayWindow", "box2i", &dw);
+    push_exr_attr(&mut b, "lineOrder", "lineOrder", &[1u8]); // DECREASING_Y
+    b.push(0);
+
+    let table_start = b.len();
+    b.resize(table_start + 3 * 8, 0);
+    let row_colors = [[1.0f32, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0]];
+    let line_bytes = 2usize * 3 * 2;
+    // 按倒序写入 chunk (y = 12, 11, 10)
+    for (idx, row_i) in [2usize, 1, 0].into_iter().enumerate() {
+        let off = b.len() as u64;
+        b[table_start + idx * 8..table_start + (idx + 1) * 8].copy_from_slice(&off.to_le_bytes());
+        let chunk_y = 10i32 + row_i as i32;
+        b.extend_from_slice(&chunk_y.to_le_bytes());
+        b.extend_from_slice(&(line_bytes as u32).to_le_bytes());
+        let c = row_colors[row_i];
+        for ch_val in [c[2], c[1], c[0]] {
+            let hbits = f16::from_f32(ch_val).to_le_bytes();
+            b.extend_from_slice(&hbits);
+            b.extend_from_slice(&hbits);
+        }
+    }
+
+    let img = decode_exr(&b).expect("DECREASING_Y + 非零 y_min 应准确解码");
+    assert_eq!((img.width, img.height), (2, 3));
+    // row 0 (y=10) -> R=1.0
+    assert!((f16::from_bits(img.rgba16f[0]).to_f32() - 1.0).abs() < 0.01);
+    // row 1 (y=11) -> G=2.0
+    assert!((f16::from_bits(img.rgba16f[2 * 4 + 1]).to_f32() - 2.0).abs() < 0.01);
+    // row 2 (y=12) -> B=3.0
+    assert!((f16::from_bits(img.rgba16f[4 * 4 + 2]).to_f32() - 3.0).abs() < 0.01);
+
+    // 2. xSampling = 2 子采样 EXR 必须被拒绝以回退 Tier 2
+    let mut sub = Vec::new();
+    sub.extend_from_slice(&[0x76, 0x2F, 0x31, 0x01]);
+    sub.extend_from_slice(&2u32.to_le_bytes());
+    let mut ch_sub = Vec::new();
+    for (name, xs) in [(b"RY\0".as_slice(), 2i32), (b"Y\0".as_slice(), 1i32)] {
+        ch_sub.extend_from_slice(name);
+        ch_sub.extend_from_slice(&1i32.to_le_bytes());
+        ch_sub.push(0);
+        ch_sub.extend_from_slice(&[0, 0, 0]);
+        ch_sub.extend_from_slice(&xs.to_le_bytes());
+        ch_sub.extend_from_slice(&1i32.to_le_bytes());
+    }
+    ch_sub.push(0);
+    push_exr_attr(&mut sub, "channels", "chlist", &ch_sub);
+    push_exr_attr(&mut sub, "compression", "compression", &[0u8]);
+    push_exr_attr(&mut sub, "dataWindow", "box2i", &dw);
+    sub.push(0);
+    assert!(decode_exr(&sub).is_err(), "子采样 EXR 必须返回 Err 交由 Tier 2");
+}
+
+#[test]
+fn hdr_tiff_rejects_oversized_dimensions_before_allocating() {
+    // 构造一个带完整必选 Strip tag 但声称 20000x20000 (4 亿像素) 的 IEEEFP TIFF 头（仅百余字节），验证不会 OOM
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"II"); // little-endian
+    tiff.extend_from_slice(&42u16.to_le_bytes());
+    tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD offset = 8
+    tiff.extend_from_slice(&8u16.to_le_bytes()); // 8 tags (按 tag ID 升序)
+
+    let push_tag = |buf: &mut Vec<u8>, tag: u16, ty: u16, count: u32, val: u32| {
+        buf.extend_from_slice(&tag.to_le_bytes());
+        buf.extend_from_slice(&ty.to_le_bytes());
+        buf.extend_from_slice(&count.to_le_bytes());
+        buf.extend_from_slice(&val.to_le_bytes());
+    };
+    push_tag(&mut tiff, 256, 4, 1, 20_000); // ImageWidth = 20000
+    push_tag(&mut tiff, 257, 4, 1, 20_000); // ImageLength = 20000
+    push_tag(&mut tiff, 258, 3, 1, 32);     // BitsPerSample = 32
+    push_tag(&mut tiff, 262, 3, 1, 1);      // Photometric = BlackIsZero
+    push_tag(&mut tiff, 273, 4, 1, 128);    // StripOffsets = 128
+    push_tag(&mut tiff, 277, 3, 1, 1);      // SamplesPerPixel = 1
+    push_tag(&mut tiff, 279, 4, 1, 4);      // StripByteCounts = 4
+    push_tag(&mut tiff, 339, 3, 1, 3);      // SampleFormat = IEEEFP (3)
+    tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+    tiff.resize(132, 0);
+
+    let err = decode_tiff_hdr(&tiff).expect_err("超限 HDR TIFF 必须在分配像素前被 DoS 防护拒绝");
+    assert!(
+        err.to_string().contains("超限") || err.to_string().contains("非法"),
+        "预期超限错误信息，实际: {err}"
+    );
+}
+
+#[test]
+fn ultrahdr_log_domain_interpolation_avoids_linear_halo_and_preserves_icc() {
+    // 构造 3x1 主图 + 2x1 增益图（左像素 0 -> boost=1x，右像素 255 -> boost=16x，GainMapMax=4.0）
+    // 中间像素 (x=1, tx=0.5):
+    // - 正确对数域插值: 2^((0 + 4) / 2) = 2^2 = 4.0x
+    // - 错误线性域插值: (1 + 16) / 2 = 8.5x（严重偏亮光晕！）
+    let mut base_img = image::RgbImage::new(3, 1);
+    for x in 0..3 {
+        base_img.put_pixel(x, 0, image::Rgb([128, 128, 128]));
+    }
+    let mut base_jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut base_jpeg, 100)
+        .encode_image(&base_img)
+        .unwrap();
+
+    let mut gm_img = image::RgbImage::new(2, 1);
+    gm_img.put_pixel(0, 0, image::Rgb([0, 0, 0]));
+    gm_img.put_pixel(1, 0, image::Rgb([255, 255, 255]));
+    let mut gm_jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut gm_jpeg, 100)
+        .encode_image(&gm_img)
+        .unwrap();
+
+    let xmp_xml = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/" hdrgm:Version="1.0" hdrgm:GainMapMin="0.0" hdrgm:GainMapMax="4.0" hdrgm:Gamma="1.0" hdrgm:OffsetSDR="0.0" hdrgm:OffsetHDR="0.0" hdrgm:HDRCapacityMax="4.0"/></rdf:RDF></x:xmpmeta>"#;
+    let mut app1_payload = b"http://ns.adobe.com/xap/1.0/\0".to_vec();
+    app1_payload.extend_from_slice(xmp_xml.as_bytes());
+    let app1_len = (app1_payload.len() + 2) as u16;
+
+    // 构造一个最小的 Display P3 ICC profile APP2 段，验证 SDR 主图提取能够透传 ICC
+    let desc_ascii = b"Display P3\0";
+    let mut p3_icc = vec![0u8; 180];
+    p3_icc[0..4].copy_from_slice(&(180u32).to_be_bytes());
+    p3_icc[36..40].copy_from_slice(b"acsp");
+    p3_icc[128..132].copy_from_slice(&1u32.to_be_bytes());
+    p3_icc[132..136].copy_from_slice(b"desc");
+    p3_icc[136..140].copy_from_slice(&144u32.to_be_bytes());
+    p3_icc[140..144].copy_from_slice(&36u32.to_be_bytes());
+    p3_icc[144..148].copy_from_slice(b"desc");
+    p3_icc[152..156].copy_from_slice(&(desc_ascii.len() as u32).to_be_bytes());
+    p3_icc[156..156 + desc_ascii.len()].copy_from_slice(desc_ascii);
+
+    let mut app2_icc = b"ICC_PROFILE\0\x01\x01".to_vec();
+    app2_icc.extend_from_slice(&p3_icc);
+    let app2_len = (app2_icc.len() + 2) as u16;
+
+    let mut uhdr = Vec::new();
+    uhdr.extend_from_slice(&base_jpeg[0..2]); // SOI
+    uhdr.extend_from_slice(&[0xFF, 0xE1]);
+    uhdr.extend_from_slice(&app1_len.to_be_bytes());
+    uhdr.extend_from_slice(&app1_payload);
+    uhdr.extend_from_slice(&[0xFF, 0xE2]);
+    uhdr.extend_from_slice(&app2_len.to_be_bytes());
+    uhdr.extend_from_slice(&app2_icc);
+    uhdr.extend_from_slice(&base_jpeg[2..]);
+    uhdr.extend_from_slice(&gm_jpeg);
+
+    // 1. 验证 SDR 主图透传 ICC
+    let (_, icc) = super::ultrahdr::decode_ultrahdr_sdr_base_with_icc(&uhdr, true).unwrap();
+    assert!(icc.is_some(), "Ultra HDR SDR 主图解码必须透传内嵌 Display P3 ICC");
+
+    // 2. 验证对数域双线性插值（中间像素 boost ≈ 4x，远低于线性插值的 8.5x）
+    let hdr_img = decode_ultrahdr_linear(&uhdr, 1.0).unwrap().unwrap();
+    let sdr_lin_128 = super::math::srgb_to_linear(128.0 / 255.0);
+    let mid_r = f16::from_bits(hdr_img.rgba16f[4]).to_f32();
+    let expected_mid = sdr_lin_128 * 4.0;
+    let linear_wrong = sdr_lin_128 * 8.5;
+    assert!(
+        (mid_r - expected_mid).abs() < 0.25 && mid_r < linear_wrong * 0.7,
+        "中间像素应对数域插值至 ~{expected_mid:.3}（而非线性光晕 {linear_wrong:.3}），实际 {mid_r:.3}"
+    );
+    assert!(
+        hdr_img.profile_label.contains("Display P3"),
+        "应识别主图 Display P3 原色并在 profile_label 标注，实际: {}",
+        hdr_img.profile_label
+    );
+}
+
+

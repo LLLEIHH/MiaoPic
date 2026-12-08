@@ -16,6 +16,138 @@ ColumnLayout {
 
     property string editingFolderId: ""
 
+    // 共享单内联编辑器模板（按需由正在编辑的唯一目录行加载，零闲置 TextInput / Timer）
+    Component {
+        id: sharedInlineEditorComp
+
+        Rectangle {
+            id: editorBox
+            property bool isRenameMode: false
+            property int rowIndex: -1
+            property string targetFolderId: ""
+            property string targetParentFolderId: ""
+            property string initialName: ""
+
+            objectName: editorBox.isRenameMode ? "folderInlineRenameBox" : ""
+            implicitHeight: 24
+            radius: Theme.radiusXs
+            color: Theme.bgElevated
+            border.width: 1
+            border.color: Theme.accent
+            property bool omniBarFocusContainer: true
+
+            TextInput {
+                id: editorInput
+                objectName: editorBox.isRenameMode ? "folderInlineRenameInput" : ""
+                anchors.fill: parent
+                anchors.leftMargin: 6
+                anchors.rightMargin: 6
+                verticalAlignment: TextInput.AlignVCenter
+                selectByMouse: true
+                color: Theme.textBody
+                selectionColor: Theme.textSelectionBg
+                selectedTextColor: Theme.textSelectionFg
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontSizeMd
+                font.variableAxes: Theme.fontAxesRegular
+                clip: true
+
+                property bool done: false
+                property bool focusArmed: false
+                property int focusRetryCount: 0
+
+                function commitEdit(): void {
+                    if (editorInput.done) return
+                    editorInput.done = true
+                    const typed = editorInput.text.trim()
+                    if (editorBox.isRenameMode) {
+                        const fid = editorBox.targetFolderId
+                        const oldName = editorBox.initialName
+                        treeRoot.editingFolderId = ""
+                        if (typed.length > 0 && typed !== oldName) {
+                            OrganizeController.renameFolder(fid, typed)
+                        }
+                    } else {
+                        const finalName = typed.length > 0 ? typed : "新建文件夹"
+                        const pid = editorBox.targetParentFolderId
+                        LibraryController.cancelInlineCreateFolder()
+                        OrganizeController.createFolder(pid, finalName)
+                    }
+                }
+
+                function cancelEdit(): void {
+                    if (editorInput.done) return
+                    editorInput.done = true
+                    if (editorBox.isRenameMode) {
+                        treeRoot.editingFolderId = ""
+                    } else {
+                        LibraryController.cancelInlineCreateFolder()
+                    }
+                }
+
+                Keys.onReturnPressed: editorInput.commitEdit()
+                Keys.onEnterPressed: editorInput.commitEdit()
+                Keys.onEscapePressed: editorInput.cancelEdit()
+
+                onActiveFocusChanged: {
+                    if (activeFocus) {
+                        editorInput.focusArmed = true
+                    } else if (editorInput.focusArmed && !editorInput.done) {
+                        if (editorBox.isRenameMode) {
+                            editorInput.commitEdit()
+                        } else if (editorInput.text.trim().length > 0) {
+                            editorInput.commitEdit()
+                        } else {
+                            editorInput.cancelEdit()
+                        }
+                    }
+                }
+
+                MText {
+                    anchors.fill: parent
+                    verticalAlignment: Qt.AlignVCenter
+                    visible: !editorBox.isRenameMode && editorInput.text.length === 0
+                    text: "新建文件夹"
+                    color: Theme.textMuted
+                    fontSize: Theme.fontSizeXs
+                    fontWeight: Theme.weightRegular
+                    elideRight: true
+                }
+            }
+
+            Timer {
+                id: focusEditorTimer
+                interval: editorBox.isRenameMode ? 25 : 35
+                repeat: false
+                onTriggered: {
+                    if (editorInput.done) return
+                    folderList.positionViewAtIndex(editorBox.rowIndex, ListView.Contain)
+                    editorInput.forceActiveFocus()
+                    if (editorBox.isRenameMode) {
+                        editorInput.selectAll()
+                    }
+                    if (!editorInput.activeFocus && editorInput.focusRetryCount < 6) {
+                        editorInput.focusRetryCount += 1
+                        focusEditorTimer.restart()
+                    }
+                }
+            }
+
+            function startEditor(renameMode: bool, idx: int, fid: string, pid: string, initName: string): void {
+                editorBox.isRenameMode = renameMode
+                editorBox.rowIndex = idx
+                editorBox.targetFolderId = fid
+                editorBox.targetParentFolderId = pid
+                editorBox.initialName = initName
+                editorInput.done = false
+                editorInput.focusArmed = false
+                editorInput.focusRetryCount = 0
+                editorInput.text = renameMode ? initName : ""
+                focusEditorTimer.restart()
+            }
+        }
+    }
+
     readonly property int indentStep: 16
     readonly property int baseLeftMargin: 6
     readonly property int arrowSlotWidth: 16
@@ -661,205 +793,24 @@ ColumnLayout {
                     elideRight: true
                 }
 
-                // 就地内联重命名输入框（F2 或右键「重命名」直接在原名称处切换编辑，不再弹窗）
-                Rectangle {
-                    id: renameBox
-                    objectName: fRow.isInlineRenaming ? "folderInlineRenameBox" : ""
-                    visible: fRow.isInlineRenaming
+                // 单一按需共享内联编辑器（全树至多 1 个实例，杜绝每行 2 个隐藏 TextInput + Timer）
+                Loader {
+                    id: inlineEditorLoader
+                    visible: fRow.isEditingRow
+                    active: fRow.isEditingRow
                     Layout.fillWidth: true
                     Layout.alignment: Qt.AlignVCenter
-                    implicitHeight: 24
-                    radius: Theme.radiusXs
-                    color: Theme.bgElevated
-                    border.width: 1
-                    border.color: Theme.accent
-                    property bool omniBarFocusContainer: true
-
-                    TextInput {
-                        id: renameInput
-                        objectName: fRow.isInlineRenaming ? "folderInlineRenameInput" : ""
-                        anchors.fill: parent
-                        anchors.leftMargin: 6
-                        anchors.rightMargin: 6
-                        verticalAlignment: TextInput.AlignVCenter
-                        selectByMouse: true
-                        color: Theme.textBody
-                        selectionColor: Theme.textSelectionBg
-                        selectedTextColor: Theme.textSelectionFg
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontSizeMd
-                        font.variableAxes: Theme.fontAxesRegular
-                        clip: true
-
-                        property bool done: false
-                        property bool focusArmed: false
-                        property int focusRetryCount: 0
-
-                        function startEditing(): void {
-                            renameInput.done = false
-                            renameInput.focusArmed = false
-                            renameInput.focusRetryCount = 0
-                            renameInput.text = fRow.name
-                            focusRenameTimer.restart()
-                        }
-
-                        function commitRename(): void {
-                            if (renameInput.done) return
-                            renameInput.done = true
-                            const nextName = renameInput.text.trim()
-                            const fid = fRow.folderId
-                            const oldName = fRow.name
-                            treeRoot.editingFolderId = ""
-                            if (nextName.length > 0 && nextName !== oldName) {
-                                OrganizeController.renameFolder(fid, nextName)
-                            }
-                        }
-
-                        function cancelRename(): void {
-                            if (renameInput.done) return
-                            renameInput.done = true
-                            treeRoot.editingFolderId = ""
-                        }
-
-                        Keys.onReturnPressed: renameInput.commitRename()
-                        Keys.onEnterPressed: renameInput.commitRename()
-                        Keys.onEscapePressed: renameInput.cancelRename()
-
-                        onActiveFocusChanged: {
-                            if (activeFocus) {
-                                renameInput.focusArmed = true
-                            } else if (renameInput.focusArmed && !renameInput.done && fRow.isInlineRenaming) {
-                                renameInput.commitRename()
-                            }
-                        }
-                    }
-
-                    Timer {
-                        id: focusRenameTimer
-                        interval: 25
-                        repeat: false
-                        onTriggered: {
-                            if (!fRow.isInlineRenaming || renameInput.done) return
-                            folderList.positionViewAtIndex(fRow.index, ListView.Contain)
-                            renameInput.forceActiveFocus()
-                            renameInput.selectAll()
-                            if (!renameInput.activeFocus && renameInput.focusRetryCount < 6) {
-                                renameInput.focusRetryCount += 1
-                                focusRenameTimer.restart()
-                            }
-                        }
-                    }
-
-                    Connections {
-                        target: fRow
-                        function onIsInlineRenamingChanged(): void {
-                            if (fRow.isInlineRenaming) {
-                                renameInput.startEditing()
-                            }
-                        }
-                    }
-
-                    Component.onCompleted: {
-                        if (fRow.isInlineRenaming) {
-                            renameInput.startEditing()
-                        }
-                    }
-                }
-
-                // 就地新建文件夹内联重命名输入框（默认半透明「新建文件夹」，回车即用默认名或用户输入）
-                Rectangle {
-                    id: draftBox
-                    visible: fRow.isInlineDraft
-                    Layout.fillWidth: true
-                    Layout.alignment: Qt.AlignVCenter
-                    implicitHeight: 24
-                    radius: Theme.radiusXs
-                    color: Theme.bgElevated
-                    border.width: 1
-                    border.color: Theme.accent
-                    property bool omniBarFocusContainer: true
-
-                    TextInput {
-                        id: draftInput
-                        anchors.fill: parent
-                        anchors.leftMargin: 6
-                        anchors.rightMargin: 6
-                        verticalAlignment: TextInput.AlignVCenter
-                        selectByMouse: true
-                        color: Theme.textBody
-                        selectionColor: Theme.textSelectionBg
-                        selectedTextColor: Theme.textSelectionFg
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontSizeMd
-                        font.variableAxes: Theme.fontAxesRegular
-                        clip: true
-
-                        property bool done: false
-                        property bool focusArmed: false
-                        property int focusRetryCount: 0
-
-                        function commitDraft(): void {
-                            if (draftInput.done) return
-                            draftInput.done = true
-                            const typed = draftInput.text.trim()
-                            const finalName = typed.length > 0 ? typed : "新建文件夹"
-                            const pid = fRow.parentFolderId
-                            LibraryController.cancelInlineCreateFolder()
-                            OrganizeController.createFolder(pid, finalName)
-                        }
-
-                        function cancelDraft(): void {
-                            if (draftInput.done) return
-                            draftInput.done = true
-                            LibraryController.cancelInlineCreateFolder()
-                        }
-
-                        Keys.onReturnPressed: draftInput.commitDraft()
-                        Keys.onEnterPressed: draftInput.commitDraft()
-                        Keys.onEscapePressed: draftInput.cancelDraft()
-
-                        onActiveFocusChanged: {
-                            if (activeFocus) {
-                                draftInput.focusArmed = true
-                            } else if (draftInput.focusArmed && !draftInput.done && fRow.isInlineDraft) {
-                                if (draftInput.text.trim().length > 0) {
-                                    draftInput.commitDraft()
-                                } else {
-                                    draftInput.cancelDraft()
-                                }
-                            }
-                        }
-
-                        MText {
-                            anchors.fill: parent
-                            verticalAlignment: Qt.AlignVCenter
-                            visible: draftInput.text.length === 0
-                            text: "新建文件夹"
-                            color: Theme.textMuted
-                            fontSize: Theme.fontSizeXs
-                            fontWeight: Theme.weightRegular
-                            elideRight: true
-                        }
-                    }
-
-                    Timer {
-                        id: focusDraftTimer
-                        interval: 35
-                        repeat: false
-                        onTriggered: {
-                            if (!fRow.isInlineDraft || draftInput.done) return
-                            folderList.positionViewAtIndex(fRow.index, ListView.Contain)
-                            draftInput.forceActiveFocus()
-                            if (!draftInput.activeFocus && draftInput.focusRetryCount < 6) {
-                                draftInput.focusRetryCount += 1
-                                focusDraftTimer.restart()
-                            }
-                        }
-                    }
-
-                    Component.onCompleted: {
-                        if (fRow.isInlineDraft) {
-                            focusDraftTimer.start()
+                    Layout.preferredHeight: 24
+                    sourceComponent: sharedInlineEditorComp
+                    onLoaded: {
+                        if (item) {
+                            item.startEditor(
+                                fRow.isInlineRenaming,
+                                fRow.index,
+                                fRow.folderId,
+                                fRow.parentFolderId,
+                                fRow.name
+                            )
                         }
                     }
                 }

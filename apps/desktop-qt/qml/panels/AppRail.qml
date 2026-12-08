@@ -13,7 +13,7 @@ Rectangle {
     signal selectRailTab(string tabId)
     signal openSyncModal()
     signal openPluginModal()
-    signal openShortcutsModal()
+    signal openPreferencesModal()
     signal openDuplicateStudio()
     signal openInsightsModal()
     signal resetAllFilters()
@@ -352,7 +352,7 @@ Rectangle {
                     anchors.fill: parent
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: railRoot.openShortcutsModal()
+                    onClicked: railRoot.openPreferencesModal()
                 }
                 MTooltip {
                     visible: settingsMouse.containsMouse

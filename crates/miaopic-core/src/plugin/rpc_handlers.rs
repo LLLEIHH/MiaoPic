@@ -8,8 +8,8 @@ use serde_json::{json, Value};
 
 use crate::db::asset_detail::{self, AssetMetaPatch};
 use crate::db::asset_ops::{self, AssignMode};
-use crate::db::conn::{Db, OpenMode};
 use crate::db::folders;
+use crate::db::pool;
 use crate::db::query::{self, AssetQuery, FolderNode};
 use crate::db::tags;
 use crate::media::{decode, format as media_format, palette};
@@ -115,66 +115,67 @@ pub(super) fn handle_get_asset_details(ctx: &HostRpcContext<'_>, req: &RpcReques
         Ok(p) => p,
         Err(e) => return RpcResponse::err(req.id, RPC_ERR_INVALID_PARAMS, format!("参数错误: {e}")),
     };
-    let db = match Db::open(db_path, OpenMode::ReadOnly) {
-        Ok(d) => d,
-        Err(e) => return RpcResponse::err(req.id, RPC_ERR_INTERNAL, e.to_string()),
-    };
-    let mut list = Vec::with_capacity(params.asset_ids.len());
-    for id in &params.asset_ids {
-        if let Ok(Some(d)) = asset_detail::asset_detail(db.conn(), id) {
-            let tag_list: Vec<Value> = d
-                .tags
-                .iter()
-                .map(|t| json!({ "id": t.id, "name": t.name, "color": t.color }))
-                .collect();
-            let folder_list: Vec<Value> = d
-                .folders
-                .iter()
-                .map(|f| json!({ "id": f.id, "name": f.name }))
-                .collect();
-            let palette_list: Vec<Value> = d
-                .palettes
-                .iter()
-                .map(|p| {
-                    json!({
-                        "rank": p.rank,
-                        "hex": p.hex,
-                        "labL": p.lab_l,
-                        "labA": p.lab_a,
-                        "labB": p.lab_b,
-                        "ratio": p.ratio,
+    let res = pool::with_ro(db_path, |db| {
+        let mut list = Vec::with_capacity(params.asset_ids.len());
+        for id in &params.asset_ids {
+            if let Ok(Some(d)) = asset_detail::asset_detail(db.conn(), id) {
+                let tag_list: Vec<Value> = d
+                    .tags
+                    .iter()
+                    .map(|t| json!({ "id": t.id, "name": t.name, "color": t.color }))
+                    .collect();
+                let folder_list: Vec<Value> = d
+                    .folders
+                    .iter()
+                    .map(|f| json!({ "id": f.id, "name": f.name }))
+                    .collect();
+                let palette_list: Vec<Value> = d
+                    .palettes
+                    .iter()
+                    .map(|p| {
+                        json!({
+                            "rank": p.rank,
+                            "hex": p.hex,
+                            "labL": p.lab_l,
+                            "labA": p.lab_a,
+                            "labB": p.lab_b,
+                            "ratio": p.ratio,
+                        })
                     })
-                })
-                .collect();
-            list.push(json!({
-                "id": d.id,
-                "fileName": d.file_name,
-                "ext": d.ext,
-                "fileHash": d.file_hash,
-                "fileSize": d.file_size,
-                "naturalWidth": d.natural_width,
-                "naturalHeight": d.natural_height,
-                "aspectRatio": d.aspect_ratio,
-                "colorMode": d.color_mode,
-                "bitDepth": d.bit_depth,
-                "iccProfile": d.icc_profile,
-                "hdrType": d.hdr_type,
-                "rating": d.rating,
-                "note": d.note,
-                "sourceUrl": d.source_url,
-                "importedAt": d.imported_at,
-                "mtimeMs": d.mtime_ms,
-                "rootName": d.root_name,
-                "absPath": d.abs_path,
-                "isOffline": d.is_offline,
-                "tags": tag_list,
-                "folders": folder_list,
-                "palettes": palette_list,
-            }));
+                    .collect();
+                list.push(json!({
+                    "id": d.id,
+                    "fileName": d.file_name,
+                    "ext": d.ext,
+                    "fileHash": d.file_hash,
+                    "fileSize": d.file_size,
+                    "naturalWidth": d.natural_width,
+                    "naturalHeight": d.natural_height,
+                    "aspectRatio": d.aspect_ratio,
+                    "colorMode": d.color_mode,
+                    "bitDepth": d.bit_depth,
+                    "iccProfile": d.icc_profile,
+                    "hdrType": d.hdr_type,
+                    "rating": d.rating,
+                    "note": d.note,
+                    "sourceUrl": d.source_url,
+                    "importedAt": d.imported_at,
+                    "mtimeMs": d.mtime_ms,
+                    "rootName": d.root_name,
+                    "absPath": d.abs_path,
+                    "isOffline": d.is_offline,
+                    "tags": tag_list,
+                    "folders": folder_list,
+                    "palettes": palette_list,
+                }));
+            }
         }
+        Ok(list)
+    });
+    match res {
+        Ok(list) => RpcResponse::ok(req.id, Value::Array(list)),
+        Err(e) => RpcResponse::err(req.id, RPC_ERR_INTERNAL, e.to_string()),
     }
-    let _ = db.close();
-    RpcResponse::ok(req.id, Value::Array(list))
 }
 
 pub(super) fn handle_query_assets(ctx: &HostRpcContext<'_>, req: &RpcRequest) -> RpcResponse {
@@ -191,40 +192,36 @@ pub(super) fn handle_query_assets(ctx: &HostRpcContext<'_>, req: &RpcRequest) ->
     };
     let limit = params.limit.unwrap_or(100).clamp(1, 500);
     let offset = params.offset.unwrap_or(0).max(0);
-    let db = match Db::open(db_path, OpenMode::ReadOnly) {
-        Ok(d) => d,
-        Err(e) => return RpcResponse::err(req.id, RPC_ERR_INTERNAL, e.to_string()),
-    };
-
-    let res = if let Some(qt) = params
-        .query_text
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        search::search(
-            db.conn(),
-            &SearchRequest {
-                query_text: qt.to_string(),
-                current_folder_id: params.folder_id.filter(|s| !s.is_empty()),
+    let res = pool::with_ro(db_path, |db| {
+        if let Some(qt) = params
+            .query_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            search::search(
+                db.conn(),
+                &SearchRequest {
+                    query_text: qt.to_string(),
+                    current_folder_id: params.folder_id.filter(|s| !s.is_empty()),
+                    limit: Some(limit),
+                    offset: Some(offset),
+                },
+            )
+            .map(|sr| (sr.total, sr.cards))
+        } else {
+            let q = AssetQuery {
+                folder_id: params.folder_id.filter(|s| !s.is_empty()),
+                tag_ids: params.tag_ids,
+                min_rating: params.min_rating.unwrap_or(0),
                 limit: Some(limit),
                 offset: Some(offset),
-            },
-        )
-        .map(|sr| (sr.total, sr.cards))
-    } else {
-        let q = AssetQuery {
-            folder_id: params.folder_id.filter(|s| !s.is_empty()),
-            tag_ids: params.tag_ids,
-            min_rating: params.min_rating.unwrap_or(0),
-            limit: Some(limit),
-            offset: Some(offset),
-            ..Default::default()
-        };
-        query::count_assets(db.conn(), &q)
-            .and_then(|total| query::query_assets(db.conn(), &q).map(|cards| (total, cards)))
-    };
-    let _ = db.close();
+                ..Default::default()
+            };
+            query::count_assets(db.conn(), &q)
+                .and_then(|total| query::query_assets(db.conn(), &q).map(|cards| (total, cards)))
+        }
+    });
 
     match res {
         Ok((total, cards)) => {
@@ -262,12 +259,7 @@ pub(super) fn handle_list_folders(ctx: &HostRpcContext<'_>, req: &RpcRequest) ->
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let db = match Db::open(db_path, OpenMode::ReadOnly) {
-        Ok(d) => d,
-        Err(e) => return RpcResponse::err(req.id, RPC_ERR_INTERNAL, e.to_string()),
-    };
-    let res = query::folder_tree(db.conn());
-    let _ = db.close();
+    let res = pool::with_ro(db_path, |db| query::folder_tree(db.conn()));
     match res {
         Ok(tree) => {
             let arr: Vec<Value> = tree.iter().map(folder_node_to_json).collect();
@@ -285,12 +277,7 @@ pub(super) fn handle_list_tags(ctx: &HostRpcContext<'_>, req: &RpcRequest) -> Rp
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let db = match Db::open(db_path, OpenMode::ReadOnly) {
-        Ok(d) => d,
-        Err(e) => return RpcResponse::err(req.id, RPC_ERR_INTERNAL, e.to_string()),
-    };
-    let res = tags::list_tags(db.conn());
-    let _ = db.close();
+    let res = pool::with_ro(db_path, |db| tags::list_tags(db.conn()));
     match res {
         Ok(list) => {
             let arr: Vec<Value> = list
@@ -333,12 +320,9 @@ pub(super) fn handle_update_asset_meta(ctx: &HostRpcContext<'_>, req: &RpcReques
         add_tags: params.add_tags,
         remove_tags: params.remove_tags,
     };
-    let mut db = match Db::open(db_path, OpenMode::ReadWrite) {
-        Ok(d) => d,
-        Err(e) => return RpcResponse::err(req.id, RPC_ERR_INTERNAL, e.to_string()),
-    };
-    let res = asset_detail::update_meta(db.conn_mut(), &params.asset_ids, &patch);
-    let _ = db.close();
+    let res = pool::with_rw(db_path, |db| {
+        asset_detail::update_meta(db.conn_mut(), &params.asset_ids, &patch)
+    });
     match res {
         Ok(updated) => {
             if updated > 0 {
@@ -369,12 +353,9 @@ pub(super) fn handle_assign_folders(ctx: &HostRpcContext<'_>, req: &RpcRequest) 
         Ok(m) => m,
         Err(e) => return RpcResponse::err(req.id, RPC_ERR_INVALID_PARAMS, e.to_string()),
     };
-    let mut db = match Db::open(db_path, OpenMode::ReadWrite) {
-        Ok(d) => d,
-        Err(e) => return RpcResponse::err(req.id, RPC_ERR_INTERNAL, e.to_string()),
-    };
-    let res = asset_ops::assign_folders(db.conn_mut(), &params.asset_ids, &params.folder_ids, mode);
-    let _ = db.close();
+    let res = pool::with_rw(db_path, |db| {
+        asset_ops::assign_folders(db.conn_mut(), &params.asset_ids, &params.folder_ids, mode)
+    });
     match res {
         Ok(affected) => {
             if affected > 0 {
@@ -401,16 +382,13 @@ pub(super) fn handle_create_folder(ctx: &HostRpcContext<'_>, req: &RpcRequest) -
         Ok(p) => p,
         Err(e) => return RpcResponse::err(req.id, RPC_ERR_INVALID_PARAMS, format!("参数错误: {e}")),
     };
-    let db = match Db::open(db_path, OpenMode::ReadWrite) {
-        Ok(d) => d,
-        Err(e) => return RpcResponse::err(req.id, RPC_ERR_INTERNAL, e.to_string()),
-    };
-    let res = folders::create(
-        db.conn(),
-        params.parent_id.as_deref().filter(|s| !s.is_empty()),
-        &params.name,
-    );
-    let _ = db.close();
+    let res = pool::with_rw(db_path, |db| {
+        folders::create(
+            db.conn(),
+            params.parent_id.as_deref().filter(|s| !s.is_empty()),
+            &params.name,
+        )
+    });
     match res {
         Ok(f) => {
             ctx.mutated_library.set(true);
@@ -437,11 +415,8 @@ pub(super) fn resolve_media_source(
     if let Some(aid) = asset_id.map(str::trim).filter(|s| !s.is_empty()) {
         require_perm(ctx, req_id, "library:read")?;
         let db_path = require_db(ctx, req_id)?;
-        let db = Db::open(db_path, OpenMode::ReadOnly)
+        let detail = pool::with_ro(db_path, |db| asset_detail::asset_detail(db.conn(), aid))
             .map_err(|e| RpcResponse::err(req_id, RPC_ERR_INTERNAL, e.to_string()))?;
-        let detail = asset_detail::asset_detail(db.conn(), aid)
-            .map_err(|e| RpcResponse::err(req_id, RPC_ERR_INTERNAL, e.to_string()))?;
-        let _ = db.close();
         let Some(d) = detail else {
             return Err(RpcResponse::err(req_id, RPC_ERR_NOT_FOUND, format!("未找到素材 {aid}")));
         };

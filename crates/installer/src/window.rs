@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 use tiny_skia::Pixmap;
@@ -21,12 +22,12 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, LoadCursorW, LoadIconW, PostQuitMessage, RegisterClassW,
-    SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCAPTION, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND,
-    MSG, SM_CXSCREEN, SM_CYSCREEN, SW_MINIMIZE, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR,
-    WM_SETICON, WM_TIMER, WNDCLASSW, WS_MINIMIZEBOX, WS_POPUP, WS_VISIBLE,
+    GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadCursorW, LoadIconW, PostQuitMessage,
+    RegisterClassW, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, ShowWindow,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCAPTION, ICON_BIG, ICON_SMALL,
+    IDC_ARROW, IDC_HAND, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_MINIMIZE, SW_SHOW, WM_CLOSE,
+    WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN,
+    WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_TIMER, WNDCLASSW, WS_MINIMIZEBOX, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::archive::ArchiveTrailer;
@@ -39,6 +40,8 @@ use crate::win_sys::{
 };
 use crate::worker::{spawn_install_worker, spawn_uninstall_worker, WorkerEvent};
 
+const ANIM_TIMER_ID: usize = 1;
+
 struct WindowApp {
     state: InstallerState,
     scale: f32,
@@ -46,14 +49,52 @@ struct WindowApp {
     canvas: DibCanvas,
     hits: Vec<HitRect>,
     last_tick: Instant,
+    timer_running: bool,
     exe_path: PathBuf,
     trailer: Option<ArchiveTrailer>,
     rx: Option<Receiver<WorkerEvent>>,
+    worker_handle: Option<JoinHandle<()>>,
     cancel: Arc<AtomicBool>,
+    destroyed: bool,
     schedule_cleanup_on_exit: Option<PathBuf>,
 }
 
 impl WindowApp {
+    fn sync_animation_timer(&mut self, hwnd: HWND) {
+        let want = !self.destroyed && (self.rx.is_some() || self.state.needs_animation_timer());
+        if want && !self.timer_running {
+            self.last_tick = Instant::now();
+            unsafe {
+                SetTimer(hwnd, ANIM_TIMER_ID, 16, None);
+            }
+            self.timer_running = true;
+        } else if !want && self.timer_running {
+            unsafe {
+                KillTimer(hwnd, ANIM_TIMER_ID);
+            }
+            self.timer_running = false;
+        }
+    }
+
+    fn join_worker(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.rx = None;
+        if let Some(h) = self.worker_handle.take() {
+            let _ = h.join();
+        }
+    }
+
+    fn destroy_window_safely(&mut self, hwnd: HWND) {
+        if self.destroyed {
+            return;
+        }
+        self.destroyed = true;
+        self.cancel.store(true, Ordering::Relaxed);
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+    }
+
     fn redraw(&mut self) {
         let frame = render_frame(&mut self.pixmap, &self.state, self.scale);
         self.canvas.compose(&self.pixmap, &frame.texts, self.scale);
@@ -90,7 +131,7 @@ impl WindowApp {
                 );
                 match relaunch_elevated(hwnd as isize, &self.exe_path, &args) {
                     Ok(()) => {
-                        unsafe { DestroyWindow(hwnd); }
+                        self.destroy_window_safely(hwnd);
                         return;
                     }
                     Err(msg) => {
@@ -102,6 +143,7 @@ impl WindowApp {
             }
         }
 
+        self.join_worker();
         self.state.page = Page::Installing;
         self.state.step = InstallStep::Verify;
         self.state.target_progress = 0.02;
@@ -113,14 +155,17 @@ impl WindowApp {
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = cancel.clone();
-        self.rx = Some(spawn_install_worker(
+        let (rx, handle) = spawn_install_worker(
             self.exe_path.clone(),
             trailer,
             self.state.install_dir.clone(),
             self.state.create_desktop,
             self.state.create_start_menu,
             cancel,
-        ));
+        );
+        self.rx = Some(rx);
+        self.worker_handle = Some(handle);
+        self.sync_animation_timer(hwnd);
     }
 
     fn start_uninstall(&mut self, hwnd: HWND) {
@@ -128,7 +173,7 @@ impl WindowApp {
             if err.kind() == std::io::ErrorKind::PermissionDenied && !is_process_elevated() {
                 match relaunch_elevated(hwnd as isize, &self.exe_path, "--uninstall --autouninstall") {
                     Ok(()) => {
-                        unsafe { DestroyWindow(hwnd); }
+                        self.destroy_window_safely(hwnd);
                         return;
                     }
                     Err(msg) => {
@@ -139,16 +184,20 @@ impl WindowApp {
                 }
             }
         }
+        self.join_worker();
         self.state.page = Page::Uninstalling;
         self.state.target_progress = 0.25;
         self.state.display_progress = 0.15;
         self.state.current_file = "正在移除桌面与开始菜单快捷方式...".into();
         let dir = self.state.install_dir.clone();
         self.schedule_cleanup_on_exit = Some(dir.clone());
-        self.rx = Some(spawn_uninstall_worker(dir));
+        let (rx, handle) = spawn_uninstall_worker(dir);
+        self.rx = Some(rx);
+        self.worker_handle = Some(handle);
+        self.sync_animation_timer(hwnd);
     }
 
-    fn poll_worker(&mut self) {
+    fn poll_worker(&mut self, hwnd: HWND) {
         let mut finished = false;
         if let Some(rx) = &self.rx {
             while let Ok(ev) = rx.try_recv() {
@@ -196,6 +245,10 @@ impl WindowApp {
         }
         if finished {
             self.rx = None;
+            if let Some(h) = self.worker_handle.take() {
+                let _ = h.join();
+            }
+            self.sync_animation_timer(hwnd);
         }
     }
 
@@ -205,10 +258,7 @@ impl WindowApp {
                 ShowWindow(hwnd, SW_MINIMIZE);
             },
             ControlId::Close => {
-                self.cancel.store(true, Ordering::Relaxed);
-                unsafe {
-                    DestroyWindow(hwnd);
-                }
+                self.destroy_window_safely(hwnd);
             }
             ControlId::BrowseDir => {
                 if let Some(dir) = pick_install_folder(hwnd as isize) {
@@ -222,17 +272,17 @@ impl WindowApp {
                 Page::Welcome => self.start_install(hwnd),
                 Page::Complete => {
                     let _ = launch_installed_app(&self.state.install_dir);
-                    unsafe { DestroyWindow(hwnd); }
+                    self.destroy_window_safely(hwnd);
                 }
                 Page::Error => self.state.page = Page::Welcome,
                 Page::UninstallConfirm => self.start_uninstall(hwnd),
-                Page::Uninstalled => unsafe { DestroyWindow(hwnd); },
+                Page::Uninstalled => self.destroy_window_safely(hwnd),
                 _ => {}
             },
             ControlId::SecondaryAction => match self.state.page {
-                Page::Complete | Page::Error | Page::UninstallConfirm => unsafe {
-                    DestroyWindow(hwnd);
-                },
+                Page::Complete | Page::Error | Page::UninstallConfirm => {
+                    self.destroy_window_safely(hwnd);
+                }
                 _ => {}
             },
         }
@@ -249,11 +299,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     match msg {
         WM_ERASEBKGND => 1,
         WM_TIMER => {
+            if app.destroyed {
+                return 0;
+            }
             let now = Instant::now();
             let dt = (now - app.last_tick).as_secs_f32().clamp(0.001, 0.1);
             app.last_tick = now;
-            app.poll_worker();
-            app.state.tick(dt);
+            app.poll_worker(hwnd);
+            if app.state.needs_animation_timer() {
+                app.state.tick(dt);
+            } else {
+                app.sync_animation_timer(hwnd);
+            }
             app.redraw();
             InvalidateRect(hwnd, std::ptr::null(), 0);
             0
@@ -307,16 +364,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     app.on_click(hwnd, id);
                 }
             }
-            app.redraw();
-            InvalidateRect(hwnd, std::ptr::null(), 0);
+            if !app.destroyed {
+                app.redraw();
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
             0
         }
         WM_CLOSE => {
-            app.cancel.store(true, Ordering::Relaxed);
-            DestroyWindow(hwnd);
+            app.destroy_window_safely(hwnd);
             0
         }
         WM_DESTROY => {
+            app.destroyed = true;
+            app.sync_animation_timer(hwnd);
+            // 等待后台解压/卸载线程完全退出，防止进程退出强杀写盘中的文件或遗留半截状态
+            app.join_worker();
             if let Some(dir) = app.schedule_cleanup_on_exit.take() {
                 schedule_cleanup_dir(&dir);
             }
@@ -351,10 +413,13 @@ pub fn run_gui(
             canvas,
             hits: Vec::new(),
             last_tick: Instant::now(),
+            timer_running: false,
             exe_path,
             trailer,
             rx: None,
+            worker_handle: None,
             cancel: Arc::new(AtomicBool::new(false)),
+            destroyed: false,
             schedule_cleanup_on_exit: None,
         });
         app.redraw();
@@ -437,18 +502,23 @@ pub fn run_gui(
                 Page::UninstallConfirm => app_ref.start_uninstall(hwnd),
                 _ => {}
             }
-            app_ref.redraw();
+            if !app_ref.destroyed {
+                app_ref.redraw();
+            }
         }
-        ShowWindow(hwnd, SW_SHOW);
-        SetTimer(hwnd, 1, 16, None);
+        if !(&*app_ptr).destroyed {
+            ShowWindow(hwnd, SW_SHOW);
+            (&mut *app_ptr).sync_animation_timer(hwnd);
 
-        let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
 
-        let _ = Box::from_raw(app_ptr);
+        let mut owned = Box::from_raw(app_ptr);
+        owned.join_worker();
     }
     Ok(())
 }

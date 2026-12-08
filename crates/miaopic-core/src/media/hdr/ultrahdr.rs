@@ -18,8 +18,11 @@ use crate::error::{MiaoError, MiaoResult};
 use crate::media::decode::DecodedImage;
 use crate::media::resize;
 
-use super::math::{sanitize_f32_for_f16, srgb_u8_to_linear_lut, SDR_REF_WHITE_NITS};
-use super::{HdrKind, HdrLinearImage, HdrMetadata};
+use super::math::{
+    mul_mat3, primaries_to_rec709_matrix, sanitize_f32_for_f16, srgb_u8_to_linear_lut,
+    ColorPrimaries, MAT3_IDENTITY, SDR_REF_WHITE_NITS,
+};
+use super::{extract_icc_description_ascii, HdrKind, HdrLinearImage, HdrMetadata};
 
 /// Ultra HDR / ISO 21496-1 增益图元数据参数。
 #[derive(Debug, Clone)]
@@ -61,8 +64,16 @@ pub fn probe_ultrahdr(bytes: &[u8]) -> Option<HdrMetadata> {
 
 /// 解码 Ultra HDR JPEG 的 SDR 主图（用于 0 色偏画廊缩略图）。
 pub fn decode_ultrahdr_sdr_base(bytes: &[u8]) -> MiaoResult<DecodedImage> {
+    decode_ultrahdr_sdr_base_with_icc(bytes, false).map(|(img, _)| img)
+}
+
+/// 解码 Ultra HDR JPEG 的 SDR 主图并按需透传主图内嵌 ICC Profile（如 Display P3）。
+pub fn decode_ultrahdr_sdr_base_with_icc(
+    bytes: &[u8],
+    extract_icc: bool,
+) -> MiaoResult<(DecodedImage, Option<Vec<u8>>)> {
     let primary_end = find_primary_eoi(bytes).unwrap_or(bytes.len());
-    decode_jpeg_to_rgba8(&bytes[..primary_end])
+    decode_jpeg_to_rgba8_with_icc(&bytes[..primary_end], extract_icc)
 }
 
 /// 解码 Ultra HDR JPEG 并按权重 `weight ∈ [0, 1]` 合成线性 scRGB `RGBA16F`（原图分辨率）。
@@ -83,8 +94,8 @@ pub fn decode_ultrahdr_linear_scaled(
         return Ok(None);
     };
     let primary_end = find_primary_eoi(bytes).unwrap_or(bytes.len());
-    let mut base = decode_jpeg_to_rgba8(&bytes[..primary_end])?;
-    let gain = decode_jpeg_to_rgba8(gm_bytes)?;
+    let (mut base, primary_icc) = decode_jpeg_to_rgba8_with_icc(&bytes[..primary_end], true)?;
+    let (gain, _) = decode_jpeg_to_rgba8_with_icc(gm_bytes, false)?;
 
     if max_edge > 0 && (base.width > max_edge || base.height > max_edge) {
         let (tw, th) = resize::fit_dimensions(base.width, base.height, max_edge);
@@ -97,9 +108,10 @@ pub fn decode_ultrahdr_linear_scaled(
     let gh = gain.height as usize;
     let clamped_w = weight.clamp(0.0, 1.0);
 
-    // 预计算 3 通道 × 256 项 `u8 gain -> boost` 查找表（每图仅算 768 次 powf，而非 3000 万次）
-    let mut boost_lut = [[1.0f32; 256]; 3];
-    for (c, chan_lut) in boost_lut.iter_mut().enumerate() {
+    // 预计算 3 通道 × 256 项 `u8 gain -> weighted log2(gain)` 对数域查找表；
+    // 遵循 ISO 21496-1 在对数域执行双线性插值后再 exp2()，消除明暗边界线性插值导致的亮边光晕。
+    let mut log_gain_lut = [[0.0f32; 256]; 3];
+    for (c, chan_lut) in log_gain_lut.iter_mut().enumerate() {
         let gamma = params.gamma[c].max(1e-4);
         let inv_gamma = 1.0 / gamma;
         let g_min = params.gain_map_min[c];
@@ -107,9 +119,18 @@ pub fn decode_ultrahdr_linear_scaled(
         for (i, slot) in chan_lut.iter_mut().enumerate() {
             let g_val = i as f32 / 255.0;
             let log_gain = g_min + g_span * g_val.powf(inv_gamma);
-            *slot = 2.0_f32.powf(log_gain * clamped_w);
+            *slot = log_gain * clamped_w;
         }
     }
+
+    // 识别主图 JPEG 内嵌广色域 ICC（如 Apple/Android 手机常见的 Display P3），
+    // 在原色彩空间合成线性 HDR 后通过色域矩阵映射至 Rec.709 线性 scRGB（保留广色域负值）。
+    let primary_primaries = primary_icc
+        .as_deref()
+        .map(detect_primary_icc_primaries)
+        .unwrap_or(ColorPrimaries::Bt709);
+    let gamut_mat = primaries_to_rec709_matrix(primary_primaries);
+    let need_gamut_mat = gamut_mat != MAT3_IDENTITY;
 
     // 预计算每列 x 采样坐标（免除内循环重复除法与 floor）
     let x_samples: Vec<(usize, usize, f32)> = (0..w)
@@ -157,18 +178,28 @@ pub fn decode_ultrahdr_linear_scaled(
                 let src_i = base_row + x * 4;
                 let out_i = x * 4;
 
+                let mut hdr_rgb = [0.0f32; 3];
                 for c in 0..3 {
-                    let lut = &boost_lut[c];
-                    let b00 = lut[gain_rgba[i00 + c] as usize];
-                    let b10 = lut[gain_rgba[i10 + c] as usize];
-                    let b01 = lut[gain_rgba[i01 + c] as usize];
-                    let b11 = lut[gain_rgba[i11 + c] as usize];
-                    let boost = (b00 * inv_tx + b10 * tx) * inv_ty + (b01 * inv_tx + b11 * tx) * ty;
+                    let lut = &log_gain_lut[c];
+                    let l00 = lut[gain_rgba[i00 + c] as usize];
+                    let l10 = lut[gain_rgba[i10 + c] as usize];
+                    let l01 = lut[gain_rgba[i01 + c] as usize];
+                    let l11 = lut[gain_rgba[i11 + c] as usize];
+                    let log_boost =
+                        (l00 * inv_tx + l10 * tx) * inv_ty + (l01 * inv_tx + l11 * tx) * ty;
+                    let boost = log_boost.exp2();
                     let sdr_lin = srgb_lut[base_rgba[src_i + c] as usize];
-                    let hdr_v =
+                    hdr_rgb[c] =
                         ((sdr_lin + params.offset_sdr[c]) * boost - params.offset_hdr[c]).max(0.0);
-                    dst_row[out_i + c] = f16::from_f32(sanitize_f32_for_f16(hdr_v)).to_bits();
                 }
+                let scrgb = if need_gamut_mat {
+                    mul_mat3(&gamut_mat, hdr_rgb)
+                } else {
+                    hdr_rgb
+                };
+                dst_row[out_i] = f16::from_f32(sanitize_f32_for_f16(scrgb[0])).to_bits();
+                dst_row[out_i + 1] = f16::from_f32(sanitize_f32_for_f16(scrgb[1])).to_bits();
+                dst_row[out_i + 2] = f16::from_f32(sanitize_f32_for_f16(scrgb[2])).to_bits();
                 dst_row[out_i + 3] = one_f16;
             }
         });
@@ -179,6 +210,14 @@ pub fn decode_ultrahdr_linear_scaled(
             .max(params.gain_map_max[0])
             .clamp(0.0, 6.0),
     );
+    let profile_label = if need_gamut_mat {
+        format!(
+            "Ultra HDR Gain Map ({}, {max_boost:.1}x)",
+            primary_primaries.label()
+        )
+    } else {
+        format!("Ultra HDR Gain Map ({max_boost:.1}x)")
+    };
     Ok(Some(HdrLinearImage {
         width: base.width,
         height: base.height,
@@ -186,20 +225,71 @@ pub fn decode_ultrahdr_linear_scaled(
         rgba16f,
         bit_depth: 10,
         max_nits: (SDR_REF_WHITE_NITS * max_boost).min(10_000.0),
-        profile_label: format!("Ultra HDR Gain Map ({max_boost:.1}x)"),
+        profile_label,
     }))
 }
 
-fn decode_jpeg_to_rgba8(bytes: &[u8]) -> MiaoResult<DecodedImage> {
+fn decode_jpeg_to_rgba8_with_icc(
+    bytes: &[u8],
+    extract_icc: bool,
+) -> MiaoResult<(DecodedImage, Option<Vec<u8>>)> {
     let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
     let mut dec = JpegDecoder::new_with_options(std::io::Cursor::new(bytes), opts);
+    dec.decode_headers()
+        .map_err(|e| MiaoError::DecodeFailed(format!("Ultra HDR JPEG 头部解析失败: {e:?}")))?;
+    let icc = if extract_icc { dec.icc_profile() } else { None };
     let pixels = dec
         .decode()
         .map_err(|e| MiaoError::DecodeFailed(format!("Ultra HDR JPEG 解码失败: {e:?}")))?;
     let info = dec
         .info()
         .ok_or_else(|| MiaoError::DecodeFailed("Ultra HDR JPEG 缺少尺寸头".into()))?;
-    DecodedImage::new(u32::from(info.width), u32::from(info.height), pixels)
+    let img = DecodedImage::new(u32::from(info.width), u32::from(info.height), pixels)?;
+    Ok((img, icc))
+}
+
+/// 从主图 JPEG 内嵌 ICC Profile 识别原色空间（优先识别 Display P3 / BT.2020）。
+fn detect_primary_icc_primaries(icc: &[u8]) -> ColorPrimaries {
+    if icc.len() < 132 || &icc[36..40] != b"acsp" {
+        return ColorPrimaries::Bt709;
+    }
+    let tag_count = (u32::from_be_bytes([icc[128], icc[129], icc[130], icc[131]]) as usize).min(256);
+    for i in 0..tag_count {
+        let entry_off = 132 + i * 12;
+        if entry_off + 12 > icc.len() {
+            break;
+        }
+        if &icc[entry_off..entry_off + 4] == b"cicp" {
+            let data_off = u32::from_be_bytes([
+                icc[entry_off + 4],
+                icc[entry_off + 5],
+                icc[entry_off + 6],
+                icc[entry_off + 7],
+            ]) as usize;
+            let data_len = u32::from_be_bytes([
+                icc[entry_off + 8],
+                icc[entry_off + 9],
+                icc[entry_off + 10],
+                icc[entry_off + 11],
+            ]) as usize;
+            if data_len >= 12 && data_off.saturating_add(12) <= icc.len() {
+                let p = ColorPrimaries::from_cicp(icc[data_off + 8]);
+                if !matches!(p, ColorPrimaries::Unknown(_)) {
+                    return p;
+                }
+            }
+        }
+    }
+    if let Some(desc) = extract_icc_description_ascii(icc) {
+        let lower = desc.to_ascii_lowercase();
+        if lower.contains("display p3") || lower.contains("dci-p3") || lower.contains("p3") {
+            return ColorPrimaries::DisplayP3;
+        }
+        if lower.contains("2020") || lower.contains("2100") {
+            return ColorPrimaries::Bt2020;
+        }
+    }
+    ColorPrimaries::Bt709
 }
 
 /// 定位 Ultra HDR 增益图副图切片与参数（兼容 XMP `hdrgm`、ISO 21496-1 与 MPF 偏移）。

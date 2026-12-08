@@ -265,6 +265,17 @@ impl Router {
         source: &Path,
         bytes: &[u8],
     ) -> MiaoResult<(MediaMetadata, Vec<super::PaletteColor>)> {
+        let analyzed = Self::analyze_for_import(source, bytes, None)?;
+        Ok((analyzed.meta, analyzed.palette))
+    }
+
+    /// 导入管线专用单遍分析：单次解码同时产出元信息、HDR 类型、8 色主色调与 64-bit dHash，
+    /// 并接受调用方已算好的 BLAKE3 哈希避免二次全文件扫描。
+    pub fn analyze_for_import(
+        source: &Path,
+        bytes: &[u8],
+        precomputed_hash: Option<String>,
+    ) -> MiaoResult<ImportMediaAnalysis> {
         if bytes.is_empty() {
             return Err(MiaoError::DecodeFailed("源文件为空".into()));
         }
@@ -276,14 +287,16 @@ impl Router {
         let probe = &bytes[..bytes.len().min(format::MAGIC_PROBE_LEN)];
         let fmt = format::detect_format(source, probe)?;
         let hdr_meta = hdr::probe_hdr_metadata(fmt, &ext, bytes);
+        let hash = precomputed_hash.unwrap_or_else(|| content_hash(bytes));
 
         match decode::decode(fmt, bytes) {
             Ok(decoded) => {
                 let (color_mode, bit_depth, hdr_type, icc_profile) =
                     color_meta(fmt, bytes, hdr_meta.as_ref());
                 let palette = super::palette::extract(&decoded);
+                let phash = Some(crate::db::asset_similar::compute_dhash64(&decoded));
                 let meta = MediaMetadata {
-                    hash: content_hash(bytes),
+                    hash,
                     format: fmt,
                     width: decoded.width,
                     height: decoded.height,
@@ -292,7 +305,11 @@ impl Router {
                     hdr_type,
                     icc_profile,
                 };
-                Ok((meta, palette))
+                Ok(ImportMediaAnalysis {
+                    meta,
+                    palette,
+                    phash,
+                })
             }
             Err(tier1_err) => {
                 // Tier 1 无法解码的现代/专业格式（AVIF / HEIC / JXL / 复杂 EXR / 无内嵌预览 RAW）自动走 Tier 2
@@ -333,29 +350,48 @@ impl Router {
                         ) {
                             let sdr = hdr_img.to_srgb_rgba8(ToneMapOperator::Auto, 0.0)?;
                             let palette = super::palette::extract(&sdr);
+                            let phash = Some(crate::db::asset_similar::compute_dhash64(&sdr));
                             let (nat_w, nat_h) = match iso.as_ref().and_then(|p| p.effective_dimensions()) {
                                 Some((iw, ih)) if u64::from(iw) * u64::from(ih) > u64::from(m_out.natural_width) * u64::from(m_out.natural_height) => (iw, ih),
                                 _ => (m_out.natural_width, m_out.natural_height),
                             };
-                            let meta = MediaMetadata {
-                                hash: content_hash(bytes),
-                                format: fmt,
-                                width: nat_w,
-                                height: nat_h,
-                                color_mode: if kind.is_hdr() {
-                                    "HDR".to_string()
-                                } else {
-                                    m_out.color_mode
-                                },
-                                bit_depth: hdr_meta
+                            let color_mode = if kind.is_hdr() {
+                                "HDR".to_string()
+                            } else if m_out.color_mode.eq_ignore_ascii_case("HDR")
+                                || m_out.color_mode.is_empty()
+                            {
+                                "RGB".to_string()
+                            } else {
+                                m_out.color_mode
+                            };
+                            let bit_depth = if kind.is_hdr() {
+                                hdr_meta
                                     .as_ref()
                                     .map(|m| m.bit_depth)
                                     .unwrap_or(m_out.bit_depth)
-                                    .max(8),
+                                    .max(8)
+                            } else {
+                                iso.as_ref()
+                                    .map(|p| p.bit_depth)
+                                    .filter(|&d| d > 0)
+                                    .unwrap_or(m_out.bit_depth)
+                                    .max(8)
+                            };
+                            let meta = MediaMetadata {
+                                hash,
+                                format: fmt,
+                                width: nat_w,
+                                height: nat_h,
+                                color_mode,
+                                bit_depth,
                                 hdr_type: kind.as_db_str().to_string(),
                                 icc_profile: hdr_meta.map(|m| m.profile_label),
                             };
-                            return Ok((meta, palette));
+                            return Ok(ImportMediaAnalysis {
+                                meta,
+                                palette,
+                                phash,
+                            });
                         }
                     }
                 }
@@ -403,6 +439,14 @@ pub(crate) fn color_meta(
         },
         _ => ("RGB".to_string(), 8, "none".to_string(), None),
     }
+}
+
+/// 导入阶段单遍解码结果：元信息 + 主色调 + 64-bit 感知哈希（dHash）。
+#[derive(Debug, Clone)]
+pub struct ImportMediaAnalysis {
+    pub meta: MediaMetadata,
+    pub palette: Vec<super::PaletteColor>,
+    pub phash: Option<i64>,
 }
 
 /// 导入阶段需要的最小元信息。

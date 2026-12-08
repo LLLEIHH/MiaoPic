@@ -29,7 +29,7 @@ void OrganizeController::createFolder(const QString& parentId, const QString& na
     const QByteArray nameUtf8 = trimmed.toUtf8();
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this, trimmed](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this, trimmed](const FfiCallResult& res) {
         if (!res.isOk()) {
             emit mutationFailed(QStringLiteral("createFolder"), res.codeStr, res.message);
             showToast(QStringLiteral("新建文件夹失败：") + res.message, QStringLiteral("error"));
@@ -57,7 +57,7 @@ void OrganizeController::renameFolder(const QString& folderId, const QString& ne
     const QByteArray nameUtf8 = trimmed.toUtf8();
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this](const FfiCallResult& res) {
         if (!res.isOk()) {
             emit mutationFailed(QStringLiteral("renameFolder"), res.codeStr, res.message);
             showToast(QStringLiteral("重命名文件夹失败：") + res.message, QStringLiteral("error"));
@@ -84,7 +84,7 @@ void OrganizeController::setFolderColor(const QString& folderId, const QString& 
     const QByteArray colorUtf8 = trimmed.toUtf8();
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this, trimmed](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this, trimmed](const FfiCallResult& res) {
         if (!res.isOk()) {
             emit mutationFailed(QStringLiteral("setFolderColor"), res.codeStr, res.message);
             showToast(QStringLiteral("设置文件夹颜色失败：") + res.message, QStringLiteral("error"));
@@ -113,7 +113,7 @@ void OrganizeController::moveFolder(const QString& folderId, const QString& newP
     const QByteArray npUtf8 = newParentId.trimmed().toUtf8();
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this](const FfiCallResult& res) {
         if (!res.isOk()) {
             emit mutationFailed(QStringLiteral("moveFolder"), res.codeStr, res.message);
             showToast(QStringLiteral("移动文件夹失败：") + res.message, QStringLiteral("error"));
@@ -138,7 +138,7 @@ void OrganizeController::deleteFolder(const QString& folderId) {
     const QByteArray fidUtf8 = folderId.toUtf8();
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this, folderId](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this, folderId](const FfiCallResult& res) {
         if (!res.isOk()) {
             emit mutationFailed(QStringLiteral("deleteFolder"), res.codeStr, res.message);
             showToast(QStringLiteral("删除文件夹失败：") + res.message, QStringLiteral("error"));
@@ -166,7 +166,7 @@ void OrganizeController::requestDissolveFolder(const QString& folderId) {
     const QByteArray fidUtf8 = folderId.toUtf8();
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this](const FfiCallResult& res) {
         if (!res.isOk()) {
             emit mutationFailed(QStringLiteral("dissolveFolder"), res.codeStr, res.message);
             showToast(QStringLiteral("查询文件夹信息失败：") + res.message, QStringLiteral("error"));
@@ -218,7 +218,7 @@ void OrganizeController::exportFolder(const QString& folderId, const QString& ta
     const QByteArray dirUtf8 = localDir.toUtf8();
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this](const FfiCallResult& res) {
         if (!res.isOk()) {
             emit mutationFailed(QStringLiteral("exportFolder"), res.codeStr, res.message);
             showToast(QStringLiteral("导出文件夹失败：") + res.message, QStringLiteral("error"));
@@ -260,7 +260,7 @@ void OrganizeController::dissolveFolder(const QString& folderId) {
     const QByteArray fidUtf8 = folderId.toUtf8();
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this, folderId](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this, folderId](const FfiCallResult& res) {
         if (!res.isOk()) {
             emit mutationFailed(QStringLiteral("dissolveFolder"), res.codeStr, res.message);
             showToast(QStringLiteral("解散文件夹失败：") + res.message, QStringLiteral("error"));
@@ -308,7 +308,7 @@ void OrganizeController::requestDeleteFolderWithAssets(const QString& folderId) 
     const QByteArray fidUtf8 = folderId.toUtf8();
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this](const FfiCallResult& res) {
         if (!res.isOk()) {
             emit mutationFailed(QStringLiteral("deleteFolderWithAssets"), res.codeStr, res.message);
             showToast(QStringLiteral("查询文件夹素材失败：") + res.message, QStringLiteral("error"));
@@ -362,39 +362,41 @@ void OrganizeController::confirmDeleteFolderWithAssets(const QString& folderId) 
     m_pendingDeleteExclusivePaths.clear();
 
     const QString dbPath = m_libraryCtrl->currentDbPath();
-    auto finishDeleteInDb = [this, folderId, dbPath](int trashedFiles, int trashErrors) {
-        if (!ensureWritable(QStringLiteral("deleteFolderWithAssets"))) {
-            return;
-        }
-        const QByteArray dbUtf8 = dbPath.toUtf8();
-        const QByteArray fidUtf8 = folderId.toUtf8();
+    const QByteArray dbUtf8 = dbPath.toUtf8();
+    const QByteArray fidUtf8 = folderId.toUtf8();
 
-        auto& dispatcher = m_engineCtrl->dispatcher();
-        const uint64_t reqId =
-            dispatcher.registerRequest([this, folderId, trashedFiles, trashErrors](const FfiCallResult& res) {
-                if (!res.isOk()) {
-                    emit mutationFailed(QStringLiteral("deleteFolderWithAssets"), res.codeStr, res.message);
-                    showToast(QStringLiteral("删除文件夹失败：") + res.message, QStringLiteral("error"));
-                    return;
-                }
-                const QJsonObject obj = QJsonDocument::fromJson(res.payloadJsonUtf8).object();
-                const int deletedExcl = obj.value(QStringLiteral("deletedExclusive")).toInt();
-                const int preservedShared = obj.value(QStringLiteral("preservedShared")).toInt();
+    auto& dispatcher = m_engineCtrl->dispatcher();
+    const uint64_t reqId = dispatcher.registerRequest(
+        this, [this, pathsToTrash = std::move(pathsToTrash)](const FfiCallResult& res) mutable {
+            if (!res.isOk()) {
+                emit mutationFailed(QStringLiteral("deleteFolderWithAssets"), res.codeStr,
+                                    res.message);
+                showToast(QStringLiteral("删除文件夹失败：") + res.message, QStringLiteral("error"));
+                return;
+            }
+            const QJsonObject obj = QJsonDocument::fromJson(res.payloadJsonUtf8).object();
+            const int deletedExcl = obj.value(QStringLiteral("deletedExclusive")).toInt();
+            const int preservedShared = obj.value(QStringLiteral("preservedShared")).toInt();
 
-                if (m_libraryCtrl != nullptr && m_libraryCtrl->activeSection() == QStringLiteral("folder")) {
+            auto finalizeUi = [this, deletedExcl, preservedShared](int trashedFiles,
+                                                                   int trashErrors) {
+                if (m_libraryCtrl != nullptr &&
+                    m_libraryCtrl->activeSection() == QStringLiteral("folder")) {
                     m_libraryCtrl->selectSection(QStringLiteral("all"));
                 }
 
                 QString msg;
                 if (deletedExcl > 0 && preservedShared > 0) {
-                    msg = QStringLiteral("已删除文件夹：%1 项独占素材移入系统回收站，%2 项多分组素材已保留")
+                    msg = QStringLiteral(
+                              "已删除文件夹：%1 项独占素材移入系统回收站，%2 项多分组素材已保留")
                               .arg(trashedFiles > 0 ? trashedFiles : deletedExcl)
                               .arg(preservedShared);
                 } else if (deletedExcl > 0) {
                     msg = QStringLiteral("已删除文件夹并将 %1 项独占素材移入系统回收站")
                               .arg(trashedFiles > 0 ? trashedFiles : deletedExcl);
                 } else if (preservedShared > 0) {
-                    msg = QStringLiteral("已删除文件夹，%1 项同时属于其他文件夹的素材已保留").arg(preservedShared);
+                    msg = QStringLiteral("已删除文件夹，%1 项同时属于其他文件夹的素材已保留")
+                              .arg(preservedShared);
                 } else {
                     msg = QStringLiteral("已删除文件夹");
                 }
@@ -404,48 +406,51 @@ void OrganizeController::confirmDeleteFolderWithAssets(const QString& folderId) 
                 showToast(msg, trashErrors == 0 ? QStringLiteral("ok") : QStringLiteral("error"));
                 refreshAfterMutation(true);
                 emit mutationCompleted(QStringLiteral("deleteFolderWithAssets"), deletedExcl + 1);
-            });
+            };
 
-        const FfiCallResult submit = FfiCallResult::takeRaw(miaopic_folder_delete_with_assets_async(
-            m_engineCtrl->engineHandle().raw(), reqId, dbUtf8.constData(), fidUtf8.constData(),
-            &BridgeDispatcher::onAsyncResult, &dispatcher));
-        if (!submit.isOk()) dispatcher.cancelRequest(reqId);
-    };
-
-    if (pathsToTrash.isEmpty()) {
-        finishDeleteInDb(0, 0);
-        return;
-    }
-
-    QPointer<OrganizeController> self(this);
-    QThreadPool::globalInstance()->start(QRunnable::create(
-        [self, pathsToTrash = std::move(pathsToTrash),
-         finishDeleteInDb = std::move(finishDeleteInDb)]() mutable {
-            int trashedFiles = 0;
-            int trashErrors = 0;
-            for (const QString& absPath : pathsToTrash) {
-                if (!absPath.isEmpty() && QFileInfo::exists(absPath)) {
-                    if (QFile::moveToTrash(absPath)) {
-                        ++trashedFiles;
-                    } else {
-                        ++trashErrors;
-                    }
-                }
-            }
-            QObject* dispatcher = QCoreApplication::instance();
-            if (dispatcher == nullptr) {
+            // 仅在 SQLite 删除事务提交成功后，才将对应独占原文件移入系统回收站，杜绝删盘留库不一致
+            if (pathsToTrash.isEmpty()) {
+                finalizeUi(0, 0);
                 return;
             }
-            QMetaObject::invokeMethod(
-                dispatcher,
-                [self, finishDeleteInDb = std::move(finishDeleteInDb), trashedFiles,
-                 trashErrors]() mutable {
-                    if (self) {
-                        finishDeleteInDb(trashedFiles, trashErrors);
+
+            QPointer<OrganizeController> self(this);
+            QThreadPool::globalInstance()->start(QRunnable::create(
+                [self, pathsToTrash = std::move(pathsToTrash),
+                 finalizeUi = std::move(finalizeUi)]() mutable {
+                    int trashedFiles = 0;
+                    int trashErrors = 0;
+                    for (const QString& absPath : pathsToTrash) {
+                        if (!absPath.isEmpty() && QFileInfo::exists(absPath)) {
+                            if (QFile::moveToTrash(absPath)) {
+                                ++trashedFiles;
+                            } else {
+                                ++trashErrors;
+                            }
+                        }
                     }
-                },
-                Qt::QueuedConnection);
-        }));
+                    QObject* app = QCoreApplication::instance();
+                    if (app == nullptr) {
+                        return;
+                    }
+                    QMetaObject::invokeMethod(
+                        app,
+                        [self, finalizeUi = std::move(finalizeUi), trashedFiles,
+                         trashErrors]() mutable {
+                            if (self) {
+                                finalizeUi(trashedFiles, trashErrors);
+                            }
+                        },
+                        Qt::QueuedConnection);
+                }));
+        });
+
+    const FfiCallResult submit = FfiCallResult::takeRaw(miaopic_folder_delete_with_assets_async(
+        m_engineCtrl->engineHandle().raw(), reqId, dbUtf8.constData(), fidUtf8.constData(),
+        &BridgeDispatcher::onAsyncResult, &dispatcher));
+    if (!submit.isOk()) {
+        dispatcher.cancelRequest(reqId);
+    }
 }
 
 void OrganizeController::executeAssignFoldersDirect(const QStringList& assetIds,
@@ -463,7 +468,7 @@ void OrganizeController::executeAssignFoldersDirect(const QStringList& assetIds,
     const QByteArray reqUtf8 = QJsonDocument(req).toJson(QJsonDocument::Compact);
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this, mode](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this, mode](const FfiCallResult& res) {
         if (!res.isOk()) {
             emit mutationFailed(QStringLiteral("assignFolders"), res.codeStr, res.message);
             showToast(QStringLiteral("分组操作失败：") + res.message, QStringLiteral("error"));
@@ -510,7 +515,7 @@ void OrganizeController::assignFolders(const QStringList& assetIds, const QStrin
         const QByteArray reqUtf8 = QJsonDocument(req).toJson(QJsonDocument::Compact);
         auto& dispatcher = m_engineCtrl->dispatcher();
         const uint64_t reqId =
-            dispatcher.registerRequest([this, assetIds, folderIds, normMode](const FfiCallResult& res) {
+            dispatcher.registerRequest(this, [this, assetIds, folderIds, normMode](const FfiCallResult& res) {
                 if (!res.isOk()) {
                     emit mutationFailed(QStringLiteral("assignFolders"), res.codeStr, res.message);
                     showToast(QStringLiteral("检查索引分组冲突失败，已取消操作：") + res.message,
@@ -558,7 +563,7 @@ void OrganizeController::assignFolders(const QStringList& assetIds, const QStrin
         const QByteArray reqUtf8 = QJsonDocument(req).toJson(QJsonDocument::Compact);
         auto& dispatcher = m_engineCtrl->dispatcher();
         const uint64_t reqId =
-            dispatcher.registerRequest([this, assetIds, folderIds, ctxFolderId](const FfiCallResult& res) {
+            dispatcher.registerRequest(this, [this, assetIds, folderIds, ctxFolderId](const FfiCallResult& res) {
                 if (!res.isOk()) {
                     emit mutationFailed(QStringLiteral("assignFolders"), res.codeStr, res.message);
                     showToast(QStringLiteral("检查索引移出安全性失败，已取消操作：") + res.message,
@@ -621,7 +626,7 @@ void OrganizeController::confirmIndexedAssign(const QStringList& assetIds,
     const QByteArray reqUtf8 = QJsonDocument(req).toJson(QJsonDocument::Compact);
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this](const FfiCallResult& res) {
         if (!res.isOk()) {
             emit mutationFailed(QStringLiteral("indexedCopy"), res.codeStr, res.message);
             showToast(QStringLiteral("复制到目标文件夹失败：") + res.message, QStringLiteral("error"));
@@ -657,7 +662,7 @@ void OrganizeController::confirmIndexedRelocateAndDetach(const QStringList& asse
     const QByteArray reqUtf8 = QJsonDocument(req).toJson(QJsonDocument::Compact);
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this](const FfiCallResult& res) {
         if (!res.isOk()) {
             emit mutationFailed(QStringLiteral("indexedRelocate"), res.codeStr, res.message);
             showToast(QStringLiteral("迁移原图失败：") + res.message, QStringLiteral("error"));
@@ -714,7 +719,7 @@ void OrganizeController::requestRemoveAssets(const QStringList& assetIds, const 
 
     auto& dispatcher = m_engineCtrl->dispatcher();
     const uint64_t reqId =
-        dispatcher.registerRequest([this, assetIds, normMode, effectiveCtx, proceedDirectly](const FfiCallResult& res) {
+        dispatcher.registerRequest(this, [this, assetIds, normMode, effectiveCtx, proceedDirectly](const FfiCallResult& res) {
             if (!res.isOk()) {
                 emit mutationFailed(QStringLiteral("removeAssets"), res.codeStr, res.message);
                 showToast(QStringLiteral("检查索引删除安全性失败，已取消操作：") + res.message,
@@ -767,7 +772,7 @@ void OrganizeController::removeAssets(const QStringList& assetIds, const QString
     const QByteArray reqUtf8 = QJsonDocument(req).toJson(QJsonDocument::Compact);
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this, normMode, assetIds](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this, normMode, assetIds](const FfiCallResult& res) {
         if (!res.isOk()) {
             emit mutationFailed(QStringLiteral("removeAssets"), res.codeStr, res.message);
             showToast(QStringLiteral("操作失败：") + res.message, QStringLiteral("error"));
@@ -807,7 +812,7 @@ void OrganizeController::renameTag(const QString& tagId, const QString& newName)
     const QByteArray nameUtf8 = trimmed.toUtf8();
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this](const FfiCallResult& res) {
         if (!res.isOk()) {
             emit mutationFailed(QStringLiteral("renameTag"), res.codeStr, res.message);
             showToast(QStringLiteral("重命名标签失败：") + res.message, QStringLiteral("error"));
@@ -832,7 +837,7 @@ void OrganizeController::deleteTag(const QString& tagId) {
     const QByteArray tidUtf8 = tagId.toUtf8();
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this, tagId](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this, tagId](const FfiCallResult& res) {
         if (!res.isOk()) {
             emit mutationFailed(QStringLiteral("deleteTag"), res.codeStr, res.message);
             showToast(QStringLiteral("删除标签失败：") + res.message, QStringLiteral("error"));

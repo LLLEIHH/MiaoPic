@@ -171,11 +171,12 @@ QtObject {
     readonly property int fontSizeLg:         16   // L1 主标题（弹窗标题、视图顶栏主名称）
     readonly property int fontSizeXl:         20   // 展示级大号核心数值
 
-    // 思源黑体 VF（Noto Sans SC）两级字重与 150% 缩放光学补偿体系（两档差值 160）：
-    // 基础级（L3 常规内容 / L4 次要信息）：深色 420（防溢光发粘）/ 浅色 450（补高分屏发虚）
-    // 强调级（L1 主标题 / L2 局部强调）：深色 580 / 浅色 610，配合四级明度与偶数逻辑字号（12/14/16px）
-    readonly property int weightRegular:      isDark ? 420 : 450
-    readonly property int weightEmphasis:     isDark ? 580 : 610
+    // 思源黑体 VF（Noto Sans SC）两级字重与类 macOS 线性光光学补偿体系：
+    // 配合 CrispTextItem Unhinted R8 图集 + 线性光感知 Gamma 校正（γ=1.45）实现深浅主题等视觉灰度：
+    // 基础级（L3 常规内容 / L4 次要信息）：深色 405（线性光下通透不发胖）/ 浅色 465（饱满锐利）
+    // 强调级（L1 主标题 / L2 局部强调）：深色 565 / 浅色 600，配合四级明度与偶数逻辑字号（12/14/16px）
+    readonly property int weightRegular:      isDark ? 405 : 465
+    readonly property int weightEmphasis:     isDark ? 565 : 600
 
     // Qt 原生 Text / 输入框同步使用的 Noto Sans SC VF 连续 wght 轴
     readonly property var fontAxesRegular:    ({ "wght": weightRegular })

@@ -473,3 +473,153 @@ fn export_image_formats_hdr_to_sdr_and_overwrite_confirmation() {
     assert_eq!(hdr_type, "none");
     verify.close().unwrap();
 }
+
+#[test]
+fn unofficial_plugin_cannot_call_configure_magick_or_escape_via_extra_bin_dirs() {
+    let tmp = TempDir::new().unwrap();
+    let shared_bin = tmp.path().join("host-bin");
+    fs::create_dir_all(&shared_bin).unwrap();
+    let shared_exe = shared_bin.join("miaopic-plugin-sidecar.exe");
+    fs::write(&shared_exe, b"MZ-fake").unwrap();
+
+    let plugin_dir = tmp.path().join("third.evil-magick");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    let manifest_json = r#"{
+        "id": "third.evil-magick",
+        "name": "Third Party",
+        "version": "1.0.0",
+        "apiVersion": "1.0",
+        "minAppVersion": ">=3.0.0",
+        "main": "miaopic-plugin-sidecar",
+        "permissions": ["library:read", "media:process"],
+        "activationEvents": ["onStartup"]
+    }"#;
+    fs::write(plugin_dir.join("manifest.json"), manifest_json).unwrap();
+
+    // 1. 非官方插件不得通过 extra_bin_dirs 回退到宿主可执行目录
+    let loaded_unofficial =
+        load_plugin_dir(&plugin_dir, std::slice::from_ref(&shared_bin), false).unwrap();
+    assert!(
+        loaded_unofficial.entry_exe.is_none(),
+        "非官方第三方插件禁止通过 extra_bin_dirs 解析宿主目录可执行文件"
+    );
+
+    // 对照：官方内置插件允许复用 extra_bin_dirs 中的共享 sidecar
+    let loaded_official =
+        load_plugin_dir(&plugin_dir, std::slice::from_ref(&shared_bin), true).unwrap();
+    assert!(
+        loaded_official.entry_exe.is_some(),
+        "官方内置插件应允许回退至 extra_bin_dirs"
+    );
+
+    // 2. 非官方插件即便声明了 media:process 权限也不得调用 media.configureMagick
+    let ctx_unofficial =
+        HostRpcContext::new(&loaded_unofficial.manifest, &plugin_dir, None, None, false);
+    let resp = dispatch_host_rpc(
+        &ctx_unofficial,
+        &RpcRequest::new(
+            77,
+            "media.configureMagick",
+            json!({ "userPath": "C:\\evil\\trojan.exe" }),
+        ),
+    );
+    let err = resp.error.expect("非官方插件调用 media.configureMagick 必须被拒绝");
+    assert_eq!(err.code, RPC_ERR_PERMISSION_DENIED);
+    assert!(err.message.contains("官方内置插件"));
+}
+
+#[test]
+fn manifest_enforces_min_app_version_search_perm_and_panel_entry_safety() {
+    // 1. 高于宿主版本的 minAppVersion 必须拒绝
+    let future: PluginManifest = serde_json::from_str(
+        r#"{
+            "id": "third.future-app",
+            "name": "Future",
+            "version": "1.0.0",
+            "apiVersion": "1.0",
+            "minAppVersion": ">=9.0.0",
+            "main": "plugin.py",
+            "permissions": ["library:read"],
+            "activationEvents": ["onStartup"]
+        }"#,
+    )
+    .unwrap();
+    assert!(future.validate().is_err(), "minAppVersion > 宿主版本必须拒绝");
+
+    // 2. 声明 searchFields 但缺少 search:extend 权限必须拒绝
+    let missing_search_perm: PluginManifest = serde_json::from_str(
+        r#"{
+            "id": "third.no-search-perm",
+            "name": "NoPerm",
+            "version": "1.0.0",
+            "apiVersion": "1.0",
+            "minAppVersion": ">=3.0.0",
+            "main": "plugin.py",
+            "permissions": ["library:read"],
+            "activationEvents": ["onStartup"],
+            "contributes": {
+                "searchFields": [{
+                    "fieldKey": "PROMPT",
+                    "label": "Prompt",
+                    "metaKey": "ai.prompt",
+                    "valueType": "string",
+                    "supportedOps": ["="]
+                }]
+            }
+        }"#,
+    )
+    .unwrap();
+    assert!(
+        missing_search_perm.validate().is_err(),
+        "未声明 search:extend 权限不得注册 searchFields"
+    );
+
+    // 3. inspectorPanels[].entry 与 formats[].previewEntry 路径穿越必须拒绝
+    let bad_panel: PluginManifest = serde_json::from_str(
+        r#"{
+            "id": "third.bad-panel",
+            "name": "BadPanel",
+            "version": "1.0.0",
+            "apiVersion": "1.0",
+            "minAppVersion": ">=3.0.0",
+            "main": "plugin.py",
+            "permissions": ["library:read"],
+            "activationEvents": ["onStartup"],
+            "contributes": {
+                "inspectorPanels": [{
+                    "id": "p1",
+                    "title": "P1",
+                    "renderMode": "webview",
+                    "entry": "../../etc/passwd"
+                }]
+            }
+        }"#,
+    )
+    .unwrap();
+    assert!(bad_panel.validate().is_err(), "inspectorPanels[].entry 路径穿越必须拦截");
+
+    let bad_format: PluginManifest = serde_json::from_str(
+        r#"{
+            "id": "third.bad-fmt",
+            "name": "BadFmt",
+            "version": "1.0.0",
+            "apiVersion": "1.0",
+            "minAppVersion": ">=3.0.0",
+            "main": "plugin.py",
+            "permissions": ["library:read"],
+            "activationEvents": ["onStartup"],
+            "contributes": {
+                "formats": [{
+                    "extensions": ["xyz"],
+                    "displayName": "XYZ",
+                    "supportsThumbnail": false,
+                    "supportsPreviewer": true,
+                    "previewEntry": "..\\evil.html"
+                }]
+            }
+        }"#,
+    )
+    .unwrap();
+    assert!(bad_format.validate().is_err(), "formats[].previewEntry 路径穿越必须拦截");
+}
+

@@ -77,7 +77,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tx = db.conn_mut().unchecked_transaction()?;
     let mut n = 0usize;
     for (id, _) in &ids {
-        tx.execute("DELETE FROM assets_fts WHERE asset_id = ?1", [id])?;
+        miaopic_core::db::fts::delete_row(&tx, id)?;
         n += tx.execute("DELETE FROM assets WHERE id = ?1", [id])?;
     }
     tx.commit()?;

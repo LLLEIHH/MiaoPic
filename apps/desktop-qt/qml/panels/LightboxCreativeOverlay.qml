@@ -41,6 +41,36 @@ Item {
         creativeRoot.draftOpen = false
         creativeRoot.selectedPinId = ""
         creativeRoot.sampledColor = ({})
+        if (creativeRoot.eyedropperMode && creativeRoot.absPath.length > 0) {
+            StudioController.prepareSampleImage(creativeRoot.absPath, creativeRoot.assetId)
+        }
+    }
+
+    onAbsPathChanged: {
+        if (creativeRoot.eyedropperMode && creativeRoot.absPath.length > 0) {
+            StudioController.prepareSampleImage(creativeRoot.absPath, creativeRoot.assetId)
+        }
+    }
+
+    onEyedropperModeChanged: {
+        if (creativeRoot.eyedropperMode && creativeRoot.absPath.length > 0) {
+            StudioController.prepareSampleImage(creativeRoot.absPath, creativeRoot.assetId)
+        }
+    }
+
+    Connections {
+        target: StudioController
+        function onSampleImageReady(readyPath) {
+            if (creativeRoot.eyedropperMode && creativeRoot.cursorInside &&
+                    readyPath === creativeRoot.absPath &&
+                    creativeRoot.width > 1 && creativeRoot.height > 1) {
+                creativeRoot.sampledColor = StudioController.samplePixel(
+                    creativeRoot.absPath,
+                    creativeRoot.cursorX / creativeRoot.width,
+                    creativeRoot.cursorY / creativeRoot.height
+                )
+            }
+        }
     }
 
     // 1. 构图辅助参考线（零 FBO 轻量 Rectangle 矢量线，任意缩放倍数恒定 0 显存开销，彻底杜绝 Canvas FBO OOM）

@@ -13,6 +13,7 @@
 #include <QMetaObject>
 #include <QPointer>
 #include <QRunnable>
+#include <QSaveFile>
 #include <QStandardPaths>
 #include <QThreadPool>
 
@@ -145,23 +146,23 @@ QString SyncController::normalizePathOrUrl(const QString& input) const {
 QString SyncController::resolveRecentFile(const QString& customConfigDir) const {
     if (!customConfigDir.isEmpty()) {
         QDir().mkpath(customConfigDir);
-        return QDir(customConfigDir).filePath(QStringLiteral("v2-recent-libraries.json"));
+        return QDir(customConfigDir).filePath(QStringLiteral("v3-recent-libraries.json"));
     }
     const QString envDir = qEnvironmentVariable("MIAOPIC_CONFIG_DIR");
     if (!envDir.isEmpty()) {
         QDir().mkpath(envDir);
-        return QDir(envDir).filePath(QStringLiteral("v2-recent-libraries.json"));
+        return QDir(envDir).filePath(QStringLiteral("v3-recent-libraries.json"));
     }
     QDir probe(QCoreApplication::applicationDirPath());
     for (int depth = 0; depth < 7; ++depth) {
         if (QDir(probe.filePath(QStringLiteral(".app-config"))).exists()) {
-            return probe.filePath(QStringLiteral(".app-config/v2-recent-libraries.json"));
+            return probe.filePath(QStringLiteral(".app-config/v3-recent-libraries.json"));
         }
         if (!probe.cdUp()) break;
     }
     const QString appData = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
     QDir().mkpath(appData);
-    return QDir(appData).filePath(QStringLiteral("v2-recent-libraries.json"));
+    return QDir(appData).filePath(QStringLiteral("v3-recent-libraries.json"));
 }
 
 QString SyncController::currentDbPath() const {
@@ -176,7 +177,7 @@ QString SyncController::currentCacheRoot() const {
     if (!dbPath.isEmpty()) {
         return QDir(QFileInfo(dbPath).absolutePath()).filePath(QStringLiteral(".cache"));
     }
-    return QDir::temp().filePath(QStringLiteral("miaopic-v2-sync-cache"));
+    return QDir::temp().filePath(QStringLiteral("miaopic-v3-sync-cache"));
 }
 
 QString SyncController::lastSyncedAtText() const {
@@ -374,12 +375,33 @@ void SyncController::joinOrCreateNasSharedLibrary(const QString& nasDirOrUrl) {
         showToast(QStringLiteral("请先选择 NAS 共享素材文件夹"), QStringLiteral("warning"));
         return;
     }
-    const QFileInfo fi(nasDir);
-    if (!fi.exists() || !fi.isDir()) {
-        showToast(QStringLiteral("所选 NAS 目录不存在或当前无法访问"), QStringLiteral("error"));
-        return;
-    }
 
+    // UNC / SMB 目录可达性探测严禁阻塞 GUI 主线程，交由后台线程探测后回主线程继续
+    const uint64_t probeSeq = ++m_nasProbeSeq;
+    QPointer<SyncController> self(this);
+    QThreadPool::globalInstance()->start(QRunnable::create([self, probeSeq, nasDir]() {
+        const QFileInfo fi(nasDir);
+        const bool ok = fi.exists() && fi.isDir();
+        if (QObject* app = QCoreApplication::instance(); app != nullptr) {
+            QMetaObject::invokeMethod(
+                app,
+                [self, probeSeq, nasDir, ok]() {
+                    if (!self || probeSeq != self->m_nasProbeSeq) {
+                        return;
+                    }
+                    if (!ok) {
+                        self->showToast(QStringLiteral("所选 NAS 目录不存在或当前无法访问"),
+                                        QStringLiteral("error"));
+                        return;
+                    }
+                    self->finishJoinNasSharedLibrary(nasDir);
+                },
+                Qt::QueuedConnection);
+        }
+    }));
+}
+
+void SyncController::finishJoinNasSharedLibrary(const QString& nasDir) {
     QString folderName = QDir(nasDir).dirName().trimmed();
     if (folderName.isEmpty() || folderName == QStringLiteral(".")) {
         folderName = QStringLiteral("NAS 共享库");
@@ -566,7 +588,16 @@ void SyncController::refreshRecentEntriesMeta() {
 void SyncController::loadRecentLibraries() {
     m_recentLibraries.clear();
     if (m_recentFilePath.isEmpty()) return;
-    QFile f(m_recentFilePath);
+    QString readPath = m_recentFilePath;
+    if (!QFileInfo::exists(readPath)) {
+        // 兼容迁移：若 v3-recent-libraries.json 尚未建立，自动只读导入同目录遗留的旧版历史记录
+        const QString legacyPath =
+            QFileInfo(readPath).dir().filePath(QStringLiteral("v2-recent-libraries.json"));
+        if (QFileInfo::exists(legacyPath)) {
+            readPath = legacyPath;
+        }
+    }
+    QFile f(readPath);
     if (!f.open(QIODevice::ReadOnly)) return;
     const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
     if (!doc.isArray()) return;
@@ -606,9 +637,10 @@ void SyncController::saveRecentLibraries() const {
                    static_cast<double>(m.value(QStringLiteral("lastOpenedAt")).toLongLong()));
         arr.append(obj);
     }
-    QFile f(m_recentFilePath);
-    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    QSaveFile f(m_recentFilePath);
+    if (f.open(QIODevice::WriteOnly)) {
         f.write(QJsonDocument(arr).toJson(QJsonDocument::Indented));
+        f.commit();
     }
 }
 

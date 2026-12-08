@@ -125,7 +125,7 @@ void PluginController::runAction(const QString& pluginId, const QString& actionI
     BridgeDispatcher& dispatcher = m_engine->dispatcher();
 
     const uint64_t reqId =
-        dispatcher.registerRequest([this, pluginId, actionId, assetIds](const FfiCallResult& res) {
+        dispatcher.registerRequest(this, [this, pluginId, actionId, assetIds](const FfiCallResult& res) {
             m_runningReqId = 0;
             setRunning(false);
             if (!res.isOk()) {
@@ -149,8 +149,8 @@ void PluginController::runAction(const QString& pluginId, const QString& actionI
                 emit magickStatusChanged();
             }
             if (root.value(QStringLiteral("refreshLibrary")).toBool() && m_library != nullptr) {
+                // notifyDataMutated() 内部已执行 refreshSnapshot()，移除二次冗余快照刷新
                 m_library->notifyDataMutated();
-                m_library->refreshSnapshot();
                 if (m_organize != nullptr && !m_organize->activeDetailAssetId().isEmpty()) {
                     m_organize->loadAssetDetail(m_organize->activeDetailAssetId());
                 }
@@ -209,7 +209,7 @@ void PluginController::configureMagick(const QString& userPath, int maxConcurren
     const char* dbPtr = dbUtf8.isEmpty() ? nullptr : dbUtf8.constData();
     BridgeDispatcher& dispatcher = m_engine->dispatcher();
 
-    const uint64_t reqId = dispatcher.registerRequest([this](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this](const FfiCallResult& res) {
         setRunning(false);
         if (!res.isOk()) {
             showToast(res.message, QStringLiteral("error"));
@@ -244,7 +244,7 @@ void PluginController::cleanupPluginData(const QString& pluginId) {
     const QByteArray dbUtf8 = dbPath.toUtf8();
     const QByteArray pidUtf8 = pluginId.toUtf8();
 
-    const uint64_t reqId = dispatcher.registerRequest([this](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this](const FfiCallResult& res) {
         if (!res.isOk()) {
             showToast(res.message, QStringLiteral("error"));
             return;

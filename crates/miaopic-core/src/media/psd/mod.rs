@@ -25,13 +25,18 @@ pub mod rle;
 #[cfg(test)]
 pub mod testpsd;
 
-use std::io::BufReader;
+use std::fs::File;
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
+use std::path::Path;
 
 use crate::error::{MiaoError, MiaoResult};
 
 use super::decode::DecodedImage;
 
 pub use header::{PsdMeta, PsdMode};
+
+/// 回退 `psd` crate 全量读入保护上限（512 MB），防止畸形大文件撑爆内存。
+const MAX_CRATE_FALLBACK_BYTES: u64 = 512 * 1024 * 1024;
 
 /// 解码结果附带的信息，用于回填 `assets` 表。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,29 +56,74 @@ pub struct PsdDecoded {
     pub info: PsdDecodeInfo,
 }
 
-/// 解码 PSD（自动选择快路径或原生路径）。
+/// 从任意 `Read + Seek` 流直接解码 PSD（真流式 `seek()` 跳过 80%~95% 图层区，不将整文件读入内存）。
+pub fn decode_reader<R: Read + Seek>(reader: &mut R) -> MiaoResult<PsdDecoded> {
+    let meta = header::scan(reader)?;
+    let use_native = needs_native_path(&meta);
+
+    if use_native {
+        decode_native_reader(reader, &meta)
+    } else if meta.compression <= 1 {
+        match decode_native_reader(reader, &meta) {
+            Ok(out) => Ok(out),
+            Err(_) => {
+                let bytes = read_all_for_crate_fallback(reader)?;
+                decode_with_crate(&bytes, &meta)
+            }
+        }
+    } else {
+        let bytes = read_all_for_crate_fallback(reader)?;
+        decode_with_crate(&bytes, &meta)
+    }
+}
+
+/// 从磁盘文件真流式解码 PSD（使用 64 KB `BufReader<File>` 直接 `seek()` 跳过图层区）。
+pub fn decode_file(path: &Path) -> MiaoResult<PsdDecoded> {
+    let file = File::open(path)?;
+    if file.metadata()?.len() == 0 {
+        return Err(MiaoError::DecodeFailed(format!(
+            "PSD 文件为空：{}",
+            path.display()
+        )));
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    decode_reader(&mut reader)
+}
+
+fn read_all_for_crate_fallback<R: Read + Seek>(reader: &mut R) -> MiaoResult<Vec<u8>> {
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| MiaoError::DecodeFailed(format!("PSD 回退重定位失败: {e}")))?;
+    let mut bytes = Vec::new();
+    let limit = MAX_CRATE_FALLBACK_BYTES + 1;
+    reader
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|e| MiaoError::DecodeFailed(format!("PSD 回退读取失败: {e}")))?;
+    if (bytes.len() as u64) > MAX_CRATE_FALLBACK_BYTES {
+        return Err(MiaoError::UnsupportedFormat(
+            "PSD 体积超过 Tier 1 回退上限 512 MB".into(),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// 解码内存中的 PSD 字节（自动选择原生 seek 路径或 `psd` crate 回退路径）。
 pub fn decode(bytes: &[u8]) -> MiaoResult<PsdDecoded> {
     if bytes.is_empty() {
         return Err(MiaoError::DecodeFailed("PSD 文件为空".into()));
     }
 
     // 先扫描头部决定路由。这一步不读像素，极快。
-    let mut cursor = std::io::Cursor::new(bytes);
+    let mut cursor = Cursor::new(bytes);
     let meta = header::scan(&mut cursor)?;
 
-    let use_native = match (meta.mode, meta.depth) {
-        // 快路径：8-bit RGB / Grayscale
-        (PsdMode::Rgb | PsdMode::Grayscale, 8) => false,
-        // 原生路径：CMYK 任意位深、16-bit 任意模式
-        _ => true,
-    };
-
-    if use_native {
-        decode_native(bytes, &meta)
+    if needs_native_path(&meta) {
+        decode_native_reader(&mut cursor, &meta)
     } else if meta.compression <= 1 {
         // 8-bit RGB/Grayscale 且合成图采用 Raw(0) / PackBits RLE(1) 时，优先走原生 seek 路径跳过 80~95% 图层区，
         // 极大降低多图层大 PSD 解码内存与耗时；若合成图缺失或失败再回退 psd crate。
-        decode_native(bytes, &meta).or_else(|_| decode_with_crate(bytes, &meta))
+        decode_native_reader(&mut cursor, &meta).or_else(|_| decode_with_crate(bytes, &meta))
     } else {
         decode_with_crate(bytes, &meta)
     }
@@ -96,7 +146,7 @@ fn decode_with_crate(bytes: &[u8], meta: &PsdMeta) -> MiaoResult<PsdDecoded> {
     }
 
     let rgba = psd.rgba();
-    let image = DecodedImage::new(meta.width, meta.height, rgba)?;
+    let image = DecodedImage::new_with_alpha(meta.width, meta.height, rgba, meta.has_alpha)?;
 
     Ok(PsdDecoded {
         image,
@@ -110,8 +160,8 @@ fn decode_with_crate(bytes: &[u8], meta: &PsdMeta) -> MiaoResult<PsdDecoded> {
     })
 }
 
-/// 原生路径：直接读 Image Data Section，跳过图层区。
-fn decode_native(bytes: &[u8], meta: &PsdMeta) -> MiaoResult<PsdDecoded> {
+/// 原生路径：从 `Read + Seek` 直接定位并读取 Image Data Section，跳过全部图层区。
+fn decode_native_reader<R: Read + Seek>(reader: &mut R, meta: &PsdMeta) -> MiaoResult<PsdDecoded> {
     let width = meta.width as usize;
     let height = meta.height as usize;
     let bps = meta.bytes_per_sample();
@@ -133,15 +183,13 @@ fn decode_native(bytes: &[u8], meta: &PsdMeta) -> MiaoResult<PsdDecoded> {
         )));
     }
 
-    // 从 Image Data Section 开始读
-    let mut reader = BufReader::new(std::io::Cursor::new(bytes));
-    use std::io::Seek;
+    // 直接 seek 到 Image Data Section（不将前端 80%~95% 图层数据读入内存）
     reader
-        .seek(std::io::SeekFrom::Start(meta.image_data_offset))
+        .seek(SeekFrom::Start(meta.image_data_offset))
         .map_err(|e| MiaoError::DecodeFailed(format!("PSD seek 到图像数据失败: {e}")))?;
 
     let planes = rle::decode_planes(
-        &mut reader,
+        reader,
         width,
         height,
         meta.channels,
@@ -185,7 +233,7 @@ fn decode_native(bytes: &[u8], meta: &PsdMeta) -> MiaoResult<PsdDecoded> {
     )
     .map_err(MiaoError::from)?;
 
-    let image = DecodedImage::new(meta.width, meta.height, rgba)?;
+    let image = DecodedImage::new_with_alpha(meta.width, meta.height, rgba, meta.has_alpha)?;
 
     Ok(PsdDecoded {
         image,

@@ -12,7 +12,12 @@ layout(std140, binding = 0) uniform buf {
     int toneMapMode;   // 0=Auto, 1=AgX, 2=BT.2390, 3=ACES, 4=Linear/HDR
     int hdrKind;       // 0=None, 1=SceneLinear, 2=PQ, 3=HLG, 4=GainMap
     float sdrScale;    // Windows scRGB: sdrWhiteLevelNits / 80.0 (1.0 = 80 nits)
-    int hdrOutputMode; // 0=SDR 交换链(色调映射+sRGB OETF), 1=scRGB HDR 交换链直出
+    int hdrOutputMode; // 0=SDR 交换链, 1=scRGB HDR 交换链, 2=未截断浮点清屏填充
+    float btMaxLumPq;  // 预计算 nitsToPq(srcPeak)
+    float btMaxLumNorm;// 预计算 clamp(targetPq / btMaxLumPq, 0, 1)
+    float btKs;        // 预计算 clamp(1.5 * btMaxLumNorm - 0.5, 0, btMaxLumNorm)
+    float btHeadroom;  // 预计算有效输出净空 (SDR=1.0, HDR=max(hdrHeadroom, 1.0))
+    vec4 solidColor;   // 未截断线性 RGBA 清屏色（仅 hdrOutputMode == 2 使用）
 };
 
 layout(binding = 1) uniform sampler2D hdrTex;
@@ -83,33 +88,64 @@ vec3 toneMapAgx(vec3 rgb) {
     return pow(outCol, vec3(2.2));
 }
 
-vec3 toneMapBt2390(vec3 rgb, float peakNits, float headroom) {
+// 使用 CPU 预计算 UBO 参数执行 ITU-R BT.2390 EETF（消除每像素 4 次昂贵 pow()）
+vec3 toneMapBt2390(vec3 rgb) {
     vec3 c = softGamutCompress(rgb);
     float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
     if (lum <= 1e-6) {
         return vec3(0.0);
     }
-    float targetNits = clamp(SDR_REF_WHITE_NITS * max(headroom, 1.0), SDR_REF_WHITE_NITS, PQ_MAX_NITS);
-    float srcPeak = clamp(peakNits, targetNits + 1.0, PQ_MAX_NITS);
-    float maxLumPq = max(nitsToPq(srcPeak), 1e-5);
-    float targetPq = nitsToPq(targetNits);
-    // ITU-R BT.2390 EETF：以源峰值 maxLumPq 归一化至 [0, 1] 后再计算膝点与 Hermite 样条
-    float maxLumNorm = clamp(targetPq / maxLumPq, 0.0, 1.0);
-    float ks = clamp(1.5 * maxLumNorm - 0.5, 0.0, maxLumNorm);
+    float maxLumPq = max(btMaxLumPq, 1e-5);
     float e1Norm = clamp(nitsToPq(lum * SDR_REF_WHITE_NITS) / maxLumPq, 0.0, 1.0);
 
     float e2Norm = e1Norm;
-    if (e1Norm > ks && (1.0 - ks) > 1e-5) {
-        float t = clamp((e1Norm - ks) / (1.0 - ks), 0.0, 1.0);
+    if (e1Norm > btKs && (1.0 - btKs) > 1e-5) {
+        float t = clamp((e1Norm - btKs) / (1.0 - btKs), 0.0, 1.0);
         float t2 = t * t;
         float t3 = t2 * t;
-        e2Norm = (2.0 * t3 - 3.0 * t2 + 1.0) * ks
-               + (t3 - 2.0 * t2 + t) * (1.0 - ks)
-               + (-2.0 * t3 + 3.0 * t2) * maxLumNorm;
+        e2Norm = (2.0 * t3 - 3.0 * t2 + 1.0) * btKs
+               + (t3 - 2.0 * t2 + t) * (1.0 - btKs)
+               + (-2.0 * t3 + 3.0 * t2) * btMaxLumNorm;
     }
     float mappedLum = pqToScrgb(e2Norm * maxLumPq);
     float scale = mappedLum / lum;
-    return clamp(c * scale, 0.0, max(headroom, 1.0));
+    return clamp(c * scale, 0.0, max(btHeadroom, 1.0));
+}
+
+// HDR 交换链 Auto(0) 高光滚降：保留广色域 scRGB 负值分量，仅在超出显示器净空时平滑滚降，避免 400–600 nit 屏硬裁剪
+vec3 toneMapHdrAutoRollOff(vec3 rgb) {
+    float lum = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+    if (lum <= 1e-6) {
+        return rgb;
+    }
+    float headroom = max(btHeadroom, 1.0);
+    // 情况 1：内容有效峰值超过显示器净空 -> 走 BT.2390 Hermite 滚降（膝点以下严格 1:1 恒等直出）
+    if (btMaxLumNorm < 0.999) {
+        float maxLumPq = max(btMaxLumPq, 1e-5);
+        float e1Norm = clamp(nitsToPq(lum * SDR_REF_WHITE_NITS) / maxLumPq, 0.0, 1.0);
+        if (e1Norm <= btKs) {
+            return rgb;
+        }
+        float e2Norm = btMaxLumNorm;
+        if ((1.0 - btKs) > 1e-5) {
+            float t = clamp((e1Norm - btKs) / (1.0 - btKs), 0.0, 1.0);
+            float t2 = t * t;
+            float t3 = t2 * t;
+            e2Norm = (2.0 * t3 - 3.0 * t2 + 1.0) * btKs
+                   + (t3 - 2.0 * t2 + t) * (1.0 - btKs)
+                   + (-2.0 * t3 + 3.0 * t2) * btMaxLumNorm;
+        }
+        float mappedLum = pqToScrgb(e2Norm * maxLumPq);
+        return rgb * (mappedLum / lum);
+    }
+    // 情况 2：内容标称峰值在显示器能力内 -> 仅对异常高光/正曝光超出 0.9*headroom 的像素做 C1 连续软膝滚降
+    float knee = 0.9 * headroom;
+    if (lum <= knee) {
+        return rgb;
+    }
+    float span = max(headroom - knee, 1e-4);
+    float mappedLum = knee + span * tanh((lum - knee) / span);
+    return rgb * (mappedLum / lum);
 }
 
 vec3 toneMapAces(vec3 rgb) {
@@ -125,6 +161,12 @@ vec3 linearToSrgb(vec3 c) {
 }
 
 void main() {
+    // 分支 0：HDR 视口未截断线性浮点背景清屏（解决 QColor [0, 1] 截断导致亮色主题背景发暗）
+    if (hdrOutputMode == 2) {
+        fragColor = solidColor;
+        return;
+    }
+
     vec4 texel = texture(hdrTex, vTexCoord);
     vec3 rgb = texel.rgb * exp2(exposureEv);
     float alpha = clamp(texel.a, 0.0, 1.0) * qt_Opacity;
@@ -132,15 +174,17 @@ void main() {
     // 分支 1：Windows 线性 scRGB HDR 交换链直出（保留 >1.0 高光与广色域负值，不做 sRGB OETF）
     if (hdrOutputMode == 1) {
         float whiteScale = max(sdrScale, 1.0);
-        // 若用户在 HDR 屏上手动选了 AgX / BT.2390 / ACES，仍允许在 HDR 净空内查看该算子效果；
-        // 默认 Auto(0) 或 线性直出(4) 直接把完整 scRGB 高光送交 DWM 合成器真 HDR 显示。
+        // Auto(0) 在超出显示器 hdrHeadroom 时执行保留广色域的平滑高光滚降；
+        // Linear(4) 完全原始直出；AgX(1) / BT.2390(2) / ACES(3) 按用户显式选择的算子渲染。
         vec3 outScrgb;
         if (toneMapMode == 1) {
             outScrgb = toneMapAgx(rgb) * whiteScale;
         } else if (toneMapMode == 2) {
-            outScrgb = toneMapBt2390(rgb, maxNits, max(hdrHeadroom, 1.0)) * whiteScale;
+            outScrgb = toneMapBt2390(rgb) * whiteScale;
         } else if (toneMapMode == 3) {
             outScrgb = toneMapAces(rgb) * whiteScale;
+        } else if (toneMapMode == 0) {
+            outScrgb = toneMapHdrAutoRollOff(rgb) * whiteScale;
         } else {
             outScrgb = rgb * whiteScale;
         }
@@ -164,7 +208,7 @@ void main() {
     if (mode == 1) {
         mapped = toneMapAgx(rgb);
     } else if (mode == 2) {
-        mapped = toneMapBt2390(rgb, maxNits, 1.0);
+        mapped = toneMapBt2390(rgb);
     } else if (mode == 3) {
         mapped = toneMapAces(rgb);
     } else {

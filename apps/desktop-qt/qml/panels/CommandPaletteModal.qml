@@ -267,11 +267,10 @@ Item {
                         }
                     }
 
-                    Text {
+                    MText {
                         text: "↑↓ · ↵"
                         color: Theme.textMuted
-                        font.family: Theme.fontMono
-                        font.pixelSize: Theme.fontSizeXs
+                        fontSize: Theme.fontSizeXs
                     }
                 }
             }
@@ -338,13 +337,12 @@ Item {
                                     implicitHeight: 20
                                     radius: Theme.radiusXs
                                     color: Theme.bgChip
-                                    Text {
+                                    MText {
                                         id: badgeLbl
                                         anchors.centerIn: parent
                                         text: String(rowItem.modelData.badge)
                                         color: Theme.textMuted
-                                        font.family: Theme.fontMono
-                                        font.pixelSize: Theme.fontSizeXs
+                                        fontSize: Theme.fontSizeXs
                                     }
                                 }
                             }

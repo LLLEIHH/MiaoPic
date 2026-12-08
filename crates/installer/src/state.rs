@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-pub const APP_VERSION: &str = "3.0.0";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const WINDOW_W: u32 = 740;
 pub const WINDOW_H: u32 = 476;
 
@@ -149,9 +149,38 @@ impl InstallerState {
         }
     }
 
+    /// 仅在安装/卸载动态进度页面启用 60fps 定时器，静态页面完全按事件重绘以实现零 CPU 空刷。
+    pub fn needs_animation_timer(&self) -> bool {
+        matches!(self.page, Page::Installing | Page::Uninstalling)
+    }
+
     pub fn current_slide(&self) -> &'static FeatureSlide {
         let idx = ((self.anim_t / 3.2) as usize) % FEATURE_SLIDES.len();
         &FEATURE_SLIDES[idx]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn animation_timer_disabled_on_static_pages() {
+        let mut st = InstallerState::new_install(PathBuf::from(r"C:\Temp\MiaoPic"), None, 1024);
+        for static_page in [
+            Page::Welcome,
+            Page::Complete,
+            Page::Error,
+            Page::UninstallConfirm,
+            Page::Uninstalled,
+        ] {
+            st.page = static_page;
+            assert!(!st.needs_animation_timer(), "静态页 {static_page:?} 不应空刷 60fps 定时器");
+        }
+        for active_page in [Page::Installing, Page::Uninstalling] {
+            st.page = active_page;
+            assert!(st.needs_animation_timer(), "动态页 {active_page:?} 应启用 60fps 定时器");
+        }
     }
 }
 

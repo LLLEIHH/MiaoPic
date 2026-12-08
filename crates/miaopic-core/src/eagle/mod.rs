@@ -43,7 +43,9 @@ pub mod import;
 pub mod parse;
 pub mod parse_scan;
 
-pub use import::{import_library, import_library_with_progress, ImportOptions, ImportOutcome};
+pub use import::{
+    import_library, import_library_pooled, import_library_with_progress, ImportOptions, ImportOutcome,
+};
 pub use parse::{
     is_thumbnail, parse_folder_tree, parse_item_metadata, EagleFolder, EagleItem, EagleLibraryScan,
     EaglePalette, EagleSkipped,

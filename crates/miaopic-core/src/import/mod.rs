@@ -37,7 +37,7 @@ pub mod types;
 pub use clipboard::{import_clipboard_bytes, ClipboardImportOutcome};
 pub use copy::{managed_path, sanitize_ext, IMAGES_DIR};
 pub use plan::{plan_import, ImportMode, ImportPlan, PlannedFile, MAX_FILES_PER_PLAN};
-pub use run::{ensure_images_dir, rel_path_of, run_import, ImportOptions};
+pub use run::{ensure_images_dir, rel_path_of, run_import, run_import_pooled, ImportOptions};
 pub use types::{
     CancelToken, DuplicatePolicy, ImportError, ImportOutcome, ImportProgress, ImportStatus, NoopSink,
     ProgressSink,

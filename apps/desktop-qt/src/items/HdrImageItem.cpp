@@ -65,10 +65,10 @@ private:
 
 class HdrDecodeTask final : public QRunnable {
 public:
-    HdrDecodeTask(QPointer<MediaRegistry> registry, QString cacheKey, QString path, uint32_t maxEdge,
-                  bool rawLinear, uint64_t taskId,
+    HdrDecodeTask(std::shared_ptr<MediaRegistryState> registryState, QString cacheKey, QString path,
+                  uint32_t maxEdge, bool rawLinear, uint64_t taskId,
                   std::shared_ptr<std::atomic_bool> taskCancelled)
-        : m_registry(std::move(registry)),
+        : m_registryState(std::move(registryState)),
           m_cacheKey(std::move(cacheKey)),
           m_path(std::move(path)),
           m_maxEdge(maxEdge),
@@ -79,12 +79,12 @@ public:
     }
 
     void run() override {
-        if (!m_registry) {
+        if (!m_registryState || !m_registryState->isAlive()) {
             return;
         }
         if (m_taskCancelled && m_taskCancelled->load(std::memory_order_relaxed)) {
-            m_registry->finishHdrPreview(m_cacheKey, m_taskId, false, {},
-                                         QStringLiteral("ERR_CANCELLED: HDR 解码已取消"));
+            m_registryState->finishHdrPreview(m_cacheKey, m_taskId, false, {},
+                                              QStringLiteral("ERR_CANCELLED: HDR 解码已取消"));
             return;
         }
 
@@ -112,18 +112,18 @@ public:
             entry.rgba16fBytes = std::make_shared<HdrPixelBuffer>(res.rgba16f_ptr, res.rgba16f_len);
             res.rgba16f_ptr = nullptr;
             res.rgba16f_len = 0;
-            m_registry->storeHdrPreview(m_cacheKey, entry);
+            m_registryState->storeHdrPreview(m_cacheKey, entry);
         } else {
             ok = false;
             errorMessage = res.status.message != nullptr ? QString::fromUtf8(res.status.message)
                                                          : QStringLiteral("HDR 解码失败");
         }
         miaopic_ffi_hdr_image_result_free(res);
-        m_registry->finishHdrPreview(m_cacheKey, m_taskId, ok, entry, errorMessage);
+        m_registryState->finishHdrPreview(m_cacheKey, m_taskId, ok, entry, errorMessage);
     }
 
 private:
-    QPointer<MediaRegistry> m_registry;
+    std::shared_ptr<MediaRegistryState> m_registryState;
     QString m_cacheKey;
     QString m_path;
     uint32_t m_maxEdge = 2560;
@@ -486,8 +486,9 @@ void HdrImageItem::scheduleDecode() {
         return;
     }
 
-    auto* task = new HdrDecodeTask(reg, cacheKey, m_sourcePath, static_cast<uint32_t>(m_maxEdge),
-                                   m_rawLinearDevelop, taskId, std::move(taskCancelled));
+    auto* task = new HdrDecodeTask(reg->sharedState(), cacheKey, m_sourcePath,
+                                   static_cast<uint32_t>(m_maxEdge), m_rawLinearDevelop, taskId,
+                                   std::move(taskCancelled));
     QThreadPool* targetPool =
         reg->decodePool() != nullptr ? reg->decodePool() : QThreadPool::globalInstance();
     targetPool->start(task, 2);

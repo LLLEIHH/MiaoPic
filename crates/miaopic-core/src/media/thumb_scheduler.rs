@@ -62,6 +62,7 @@ struct QueueInner {
     tokens: HashMap<u64, Arc<AtomicBool>>,
     active_low: usize,
     max_low_concurrency: usize,
+    pause_low: bool,
     shutdown: bool,
 }
 
@@ -99,6 +100,7 @@ impl ThumbScheduler {
                 tokens: HashMap::with_capacity(128),
                 active_low: 0,
                 max_low_concurrency: max_low,
+                pause_low: false,
                 shutdown: false,
             }),
             cv: Condvar::new(),
@@ -183,6 +185,18 @@ impl ThumbScheduler {
     pub fn has_foreground_work(&self) -> bool {
         let inner = self.shared.inner.lock();
         !inner.high.is_empty() || !inner.medium.is_empty()
+    }
+
+    /// 高速滚动期间暂停/恢复低优先级后台任务派发（如懒升级、配额淘汰），防止后台解码抢占前景线程与 `DecodeGate`。
+    pub fn set_low_paused(&self, paused: bool) {
+        let mut inner = self.shared.inner.lock();
+        if inner.pause_low == paused {
+            return;
+        }
+        inner.pause_low = paused;
+        if !paused && !inner.low.is_empty() {
+            self.shared.cv.notify_all();
+        }
     }
 
     /// 优雅停止所有工作线程。
@@ -274,8 +288,8 @@ fn pop_next_job(inner: &mut QueueInner) -> Option<QueuedJob> {
     if let Some(j) = inner.medium.pop_front() {
         return Some(j);
     }
-    // 3. 低优先级：限速 FIFO（绝不抢光工作线程）
-    if inner.active_low < inner.max_low_concurrency {
+    // 3. 低优先级：高速滚动期暂停派发，且始终限速 FIFO（绝不抢光工作线程）
+    if (!inner.pause_low || inner.shutdown) && inner.active_low < inner.max_low_concurrency {
         if let Some(j) = inner.low.pop_front() {
             inner.active_low += 1;
             return Some(j);

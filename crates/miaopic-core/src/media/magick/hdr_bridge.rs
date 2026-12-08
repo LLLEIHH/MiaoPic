@@ -8,6 +8,7 @@
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,13 +22,14 @@ use crate::error::{MiaoError, MiaoResult};
 use crate::plugin::job_object::ProcessIsolationGuard;
 
 use super::discovery::{format_long_path, needs_frame_zero};
-use super::sidecar::{MagickGate, MagickOutput, MagickSidecar};
+use super::policy::{POLICY_MAX_MEMORY, POLICY_MAX_THREADS, POLICY_MAX_TIME_SECS};
+use super::sidecar::{normalize_magick_color_mode, MagickGate, MagickOutput, MagickSidecar};
 
-/// 自动选择 ImageMagick 解码线程上限（避免单核/双核瓶颈，同时防止多任务并发时过度争抢）。
+/// 自动选择 ImageMagick 解码线程上限：收敛至 `clamp(N_CPU / 2, 2, POLICY_MAX_THREADS)`，与 `policy.xml` 保持一致。
 fn optimal_magick_threads() -> usize {
     thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 8))
-        .unwrap_or(4)
+        .map(|n| (n.get() / 2).clamp(2, POLICY_MAX_THREADS))
+        .unwrap_or(2)
 }
 
 impl MagickSidecar {
@@ -47,16 +49,17 @@ impl MagickSidecar {
             formatted_src
         };
 
+        let effective_timeout = timeout_secs.min(POLICY_MAX_TIME_SECS);
         let mut args = vec![
             "-limit".to_string(),
             "memory".to_string(),
-            "768MiB".to_string(),
+            POLICY_MAX_MEMORY.to_string(),
             "-limit".to_string(),
             "thread".to_string(),
             optimal_magick_threads().to_string(),
             "-limit".to_string(),
             "time".to_string(),
-            timeout_secs.to_string(),
+            effective_timeout.to_string(),
         ];
 
         // 相机 RAW 线性显影：使用相机白平衡、禁止自动亮化拉爆高光，保留传感器线性高动态范围
@@ -74,9 +77,10 @@ impl MagickSidecar {
         args.extend([
             input_arg,
             "-auto-orient".to_string(),
-            // 在 -resize 之前将修正方向后的真实原图分辨率输出到 stderr，杜绝把缩略图尺寸误当作原图分辨率
+            // 在 -resize 之前将修正方向后的真实原图分辨率、色彩空间与位深输出到 stderr，
+            // 杜绝把缩略图尺寸误当作原图分辨率，以及将非 HDR 的 SDR 图误标为 HDR 16-bit
             "-format".to_string(),
-            "MIAOPIC_DIMS:%w,%h\\n".to_string(),
+            "MIAOPIC_DIMS:%w,%h,%[colorspace],%[depth]\\n".to_string(),
             "-write".to_string(),
             "info:stderr".to_string(),
         ]);
@@ -119,7 +123,15 @@ impl MagickSidecar {
         let src_display = source_path.display().to_string();
 
         tokio::task::spawn_blocking(move || {
-            run_decode_pfm_sync(&bin_path, &config_dir, &gate, &args, &src_display, timeout_secs)
+            run_decode_pfm_sync(
+                &bin_path,
+                &config_dir,
+                &gate,
+                &args,
+                &src_display,
+                timeout_secs,
+                None,
+            )
         })
         .await
         .map_err(|join_err| {
@@ -136,6 +148,26 @@ impl MagickSidecar {
         timeout_secs: u64,
         raw_linear_develop: bool,
     ) -> MiaoResult<(Vec<u8>, MagickOutput)> {
+        self.decode_pfm_blocking_cancellable(
+            source_path,
+            ext,
+            max_edge,
+            timeout_secs,
+            raw_linear_develop,
+            None,
+        )
+    }
+
+    /// 支持原子取消令牌的同步 HDR PFM 解码入口：取消时立即终止子进程树并回收输出线程。
+    pub fn decode_pfm_blocking_cancellable(
+        &self,
+        source_path: &Path,
+        ext: &str,
+        max_edge: u32,
+        timeout_secs: u64,
+        raw_linear_develop: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> MiaoResult<(Vec<u8>, MagickOutput)> {
         let args = self.build_pfm_args(source_path, ext, max_edge, timeout_secs, raw_linear_develop);
         let src_display = source_path.display().to_string();
         run_decode_pfm_sync(
@@ -145,6 +177,7 @@ impl MagickSidecar {
             &args,
             &src_display,
             timeout_secs,
+            cancel,
         )
     }
 }
@@ -156,8 +189,12 @@ fn run_decode_pfm_sync(
     args: &[String],
     src_display: &str,
     timeout_secs: u64,
+    cancel: Option<&AtomicBool>,
 ) -> MiaoResult<(Vec<u8>, MagickOutput)> {
-    let _permit = gate.acquire();
+    let _permit = gate.acquire_cancellable(cancel)?;
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(MiaoError::Cancelled("ImageMagick HDR 解码任务已取消".into()));
+    }
 
     let mut cmd = Command::new(bin_path);
     cmd.env("MAGICK_CONFIGURE_PATH", config_dir)
@@ -175,16 +212,18 @@ fn run_decode_pfm_sync(
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let (_iso_guard, shared_child) = ProcessIsolationGuard::new(child);
+    let (iso_guard, shared_child) = ProcessIsolationGuard::new(child);
 
     let wait_limit = Duration::from_secs(timeout_secs.saturating_add(2).max(1));
     let (status, pfm_bytes, stderr_str) = wait_binary_stdout_with_deadline(
+        iso_guard,
         shared_child,
         stdout_pipe,
         stderr_pipe,
         wait_limit,
         timeout_secs,
         src_display,
+        cancel,
     )?;
 
     if !status.success() {
@@ -195,24 +234,26 @@ fn run_decode_pfm_sync(
     }
 
     let (pfm_w, pfm_h) = parse_pfm_dims(&pfm_bytes)?;
-    let (nat_w, nat_h) = parse_stderr_natural_dims(&stderr_str).unwrap_or((pfm_w, pfm_h));
-    let meta = MagickOutput {
-        natural_width: nat_w,
-        natural_height: nat_h,
-        color_mode: "HDR".to_string(),
-        bit_depth: 16,
-    };
+    let meta = parse_stderr_pfm_meta(&stderr_str).unwrap_or_else(|| MagickOutput {
+        natural_width: pfm_w,
+        natural_height: pfm_h,
+        color_mode: "RGB".to_string(),
+        bit_depth: 8,
+    });
 
     Ok((pfm_bytes, meta))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wait_binary_stdout_with_deadline(
+    iso_guard: ProcessIsolationGuard,
     shared_child: Arc<Mutex<Option<Child>>>,
     stdout_pipe: Option<ChildStdout>,
     stderr_pipe: Option<ChildStderr>,
     deadline_dur: Duration,
     timeout_secs: u64,
     src_display: &str,
+    cancel: Option<&AtomicBool>,
 ) -> MiaoResult<(ExitStatus, Vec<u8>, String)> {
     let stdout_thread = thread::spawn(move || {
         let mut buf = Vec::with_capacity(4 * 1024 * 1024);
@@ -231,36 +272,61 @@ fn wait_binary_stdout_with_deadline(
 
     let start = Instant::now();
     loop {
-        {
-            let mut guard = shared_child.lock();
-            let Some(child) = guard.as_mut() else {
-                return Err(MiaoError::DecodeFailed(format!(
-                    "ImageMagick 子进程已提前中止：{src_display}"
-                )));
-            };
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    *guard = None;
-                    drop(guard);
-                    let out = stdout_thread.join().unwrap_or_default();
-                    let err = stderr_thread.join().unwrap_or_default();
-                    return Ok((status, out, err));
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    return Err(MiaoError::DecodeFailed(format!(
-                        "轮询 ImageMagick 进程状态失败: {e}"
-                    )));
-                }
-            }
-        }
-
-        if start.elapsed() >= deadline_dur {
-            let mut guard = shared_child.lock();
-            if let Some(mut child) = guard.take() {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            if let Some(mut child) = shared_child.lock().take() {
                 let _ = child.kill();
                 let _ = child.wait();
             }
+            drop(iso_guard);
+            let _ = stdout_thread.join();
+            let _ = stderr_thread.join();
+            return Err(MiaoError::Cancelled("ImageMagick HDR 解码任务已取消".into()));
+        }
+
+        let maybe_status = {
+            let mut guard = shared_child.lock();
+            match guard.as_mut() {
+                Some(child) => match child.try_wait() {
+                    Ok(Some(status)) => {
+                        *guard = None;
+                        Some(Ok(status))
+                    }
+                    Ok(None) => None,
+                    Err(e) => {
+                        *guard = None;
+                        Some(Err(MiaoError::DecodeFailed(format!(
+                            "轮询 ImageMagick 进程状态失败: {e}"
+                        ))))
+                    }
+                },
+                None => {
+                    drop(guard);
+                    drop(iso_guard);
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    return Err(MiaoError::DecodeFailed(format!(
+                        "ImageMagick 子进程已提前中止：{src_display}"
+                    )));
+                }
+            }
+        };
+
+        if let Some(res) = maybe_status {
+            drop(iso_guard);
+            let status = res?;
+            let out = stdout_thread.join().unwrap_or_default();
+            let err = stderr_thread.join().unwrap_or_default();
+            return Ok((status, out, err));
+        }
+
+        if start.elapsed() >= deadline_dur {
+            if let Some(mut child) = shared_child.lock().take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            drop(iso_guard);
+            let _ = stdout_thread.join();
+            let _ = stderr_thread.join();
             return Err(MiaoError::DecodeFailed(format!(
                 "ImageMagick HDR 解码超时（>{timeout_secs}s）已强杀：{src_display}"
             )));
@@ -294,17 +360,38 @@ fn parse_pfm_dims(pfm: &[u8]) -> MiaoResult<(u32, u32)> {
     Ok((w, h))
 }
 
-/// 从 ImageMagick stderr 中提取 `-resize` 之前打印的 `MIAOPIC_DIMS:W,H` 原图真实分辨率。
-pub(super) fn parse_stderr_natural_dims(stderr: &str) -> Option<(u32, u32)> {
+/// 从 ImageMagick stderr 中提取 `-resize` 之前打印的 `MIAOPIC_DIMS:W,H[,Colorspace,Depth]`。
+pub(super) fn parse_stderr_pfm_meta(stderr: &str) -> Option<MagickOutput> {
     for line in stderr.lines() {
         if let Some(rest) = line.trim().strip_prefix("MIAOPIC_DIMS:") {
             let mut parts = rest.trim().split(',');
             let w: u32 = parts.next()?.trim().parse().ok()?;
             let h: u32 = parts.next()?.trim().parse().ok()?;
             if w > 0 && h > 0 {
-                return Some((w, h));
+                let color_mode = parts
+                    .next()
+                    .map(normalize_magick_color_mode)
+                    .unwrap_or("RGB")
+                    .to_string();
+                let bit_depth = parts
+                    .next()
+                    .and_then(|s| s.trim().parse::<u8>().ok())
+                    .filter(|&d| d > 0)
+                    .unwrap_or(8);
+                return Some(MagickOutput {
+                    natural_width: w,
+                    natural_height: h,
+                    color_mode,
+                    bit_depth,
+                });
             }
         }
     }
     None
+}
+
+/// 从 ImageMagick stderr 中提取 `-resize` 之前打印的 `MIAOPIC_DIMS:W,H` 原图真实分辨率。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn parse_stderr_natural_dims(stderr: &str) -> Option<(u32, u32)> {
+    parse_stderr_pfm_meta(stderr).map(|m| (m.natural_width, m.natural_height))
 }

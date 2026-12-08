@@ -24,15 +24,86 @@ class EngineController;
 class LibraryController;
 class MediaRegistry;
 
+struct BoardNodeItemData;
+
+/// 白板节点模型单行强类型快照（用于 60fps 细粒度 role 更新，零每帧 QVariantMap 堆分配）。
+struct BoardNodeModelRow {
+    QString id;
+    QString parentId;
+    QString nodeType;
+    QString assetId;
+    double x = 0.0;
+    double y = 0.0;
+    double wx = 0.0;
+    double wy = 0.0;
+    double width = 200.0;
+    double height = 200.0;
+    double rotation = 0.0;
+    QString zIndex;
+    QString title;
+    QString text;
+    double fontSize = 14.0;
+    bool bold = false;
+    bool italic = false;
+    bool underline = false;
+    int fontWeight = 0;
+    QString textColor;
+    QString bgColor;
+    double bgOpacity = 1.0;
+    double bgRadius = 8.0;
+    QString thumbUrl;
+    QString previewUrl;
+    QString fileUrl;
+    QString ext;
+    double naturalWidth = 0.0;
+    double naturalHeight = 0.0;
+    QString fileName;
+    bool isOffline = false;
+    bool missingAsset = false;
+
+    [[nodiscard]] QVariantMap toVariantMap() const;
+    bool operator==(const BoardNodeModelRow& o) const = default;
+};
+
 /// 稳定的白板节点列表模型：
-/// 拖拽移动、调整大小、编辑文字时仅发射 `dataChanged`，绝不销毁重建 QML 委托项，
-/// 彻底避免拖拽/缩放手柄在移动第 1 像素后丢失鼠标抓取与图片闪烁。
+/// 暴露细粒度独立 Role，拖拽移动、调整大小、调节文字样式时仅原地更新目标节点与变更字段，
+/// 彻底避免全节点排序、QVariantMap 全量重建与非相关 QML 绑定级联重算。
 class BoardNodesModel final : public QAbstractListModel {
     Q_OBJECT
 
 public:
     enum Roles {
         NodeDataRole = Qt::UserRole + 1,
+        NodeIdRole,
+        ParentIdRole,
+        NodeTypeRole,
+        AssetIdRole,
+        WxRole,
+        WyRole,
+        WidthRole,
+        HeightRole,
+        RotationRole,
+        ZIndexRole,
+        TitleRole,
+        TextRole,
+        FontSizeRole,
+        BoldRole,
+        ItalicRole,
+        UnderlineRole,
+        FontWeightRole,
+        TextColorRole,
+        BgColorRole,
+        BgOpacityRole,
+        BgRadiusRole,
+        ThumbUrlRole,
+        PreviewUrlRole,
+        FileUrlRole,
+        ExtRole,
+        NaturalWidthRole,
+        NaturalHeightRole,
+        FileNameRole,
+        IsOfflineRole,
+        MissingAssetRole,
     };
 
     explicit BoardNodesModel(QObject* parent = nullptr);
@@ -41,10 +112,15 @@ public:
     [[nodiscard]] QVariant data(const QModelIndex& index, int role = Qt::DisplayRole) const override;
     [[nodiscard]] QHash<int, QByteArray> roleNames() const override;
 
-    void syncFrom(const QVariantList& nextItems);
+    void syncFrom(QVector<BoardNodeModelRow> nextRows);
+    void updateRowGeometry(int row, double x, double y, double wx, double wy, double w, double h);
+    void updateRowStyle(int row, const BoardNodeItemData& n);
+    void updateRowText(int row, const QString& title, const QString& text);
+    [[nodiscard]] QVariantList toVariantList() const;
+    [[nodiscard]] QVariantMap rowVariantMap(int row) const;
 
 private:
-    QVariantList m_items;
+    QVector<BoardNodeModelRow> m_rows;
 };
 
 /// 内存中单个白板节点（含局部坐标与渲染用派生世界坐标）。
@@ -219,7 +295,7 @@ public:
     [[nodiscard]] double viewportX() const noexcept { return m_vpX; }
     [[nodiscard]] double viewportY() const noexcept { return m_vpY; }
     [[nodiscard]] double viewportZoom() const noexcept { return m_vpZoom; }
-    [[nodiscard]] QVariantList nodes() const { return m_nodesVariant; }
+    [[nodiscard]] QVariantList nodes() const;
     [[nodiscard]] QAbstractListModel* nodesModel() noexcept { return &m_nodesModel; }
     [[nodiscard]] int nodeCount() const noexcept { return static_cast<int>(m_nodes.size()); }
     [[nodiscard]] QStringList selectedNodeIds() const { return m_selectedIds; }
@@ -250,6 +326,7 @@ signals:
     void historyChanged();
     void reverseRefChanged();
     void boardCreated(const QString& boardId, const QString& name);
+    void boardCreateFailed(const QString& name);
     void boardLoaded(const QString& boardId);
     void patchCommitted(const QString& boardId, bool ok);
     void exportCompleted(bool ok, const QString& outputPath, const QString& message);
@@ -259,6 +336,10 @@ private:
     void showToast(const QString& msg, const QString& tone = QStringLiteral("info"));
     void rebuildNodeIndex();
     void rebuildNodesVariant();
+    BoardNodeModelRow makeModelRow(const BoardNodeItemData& n) const;
+    void patchNodesGeometryInPlace(const QVector<int>& rows);
+    void patchNodesStyleInPlace(const QVector<int>& rows);
+    void patchNodeTextInPlace(int row);
     void registerNodeAssets();
     QPointF computeWorldPos(const QString& nodeId) const;
     int findNodeIndex(const QString& nodeId) const;
@@ -290,13 +371,15 @@ private:
 
     std::vector<BoardNodeItemData> m_nodes;
     QHash<QString, int> m_nodeIndexById;
-    QVariantList m_nodesVariant;
+    mutable QVariantList m_nodesVariant;
+    mutable bool m_nodesVariantDirty = false;
     BoardNodesModel m_nodesModel;
     QStringList m_selectedIds;
 
     // 脏节点批处理队列（严格串行化在途落库请求，杜绝并发 commit_patch 乱序覆盖）
     bool m_patchInFlight = false;
     bool m_patchPending = false;
+    bool m_suppressAutoReflush = false;
     uint64_t m_patchSeq = 0;
     QString m_patchBoardId;
     bool m_viewportDirty = false;
@@ -304,6 +387,11 @@ private:
     bool m_nodeCountDirty = false;
     QSet<QString> m_dirtyUpserts;
     QSet<QString> m_dirtyDeletes;
+    bool m_inFlightViewportDirty = false;
+    bool m_inFlightBgDirty = false;
+    bool m_inFlightNodeCountDirty = false;
+    QSet<QString> m_inFlightUpserts;
+    QSet<QString> m_inFlightDeletes;
 
     // 拖拽变换 / 样式连续拖拽前快照（用于生成单次 Undo 记录）
     QHash<QString, BoardNodeItemData> m_transformBefore;

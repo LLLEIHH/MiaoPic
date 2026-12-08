@@ -27,6 +27,7 @@ LibraryController* LibraryController::s_instance = nullptr;
 LibraryController::LibraryController(QObject* parent)
     : MasonrySourceBase(parent), m_folderModel(this), m_idleCheckpointTimer(this),
       m_watchRefreshDebounce(this) {
+    m_watchEventHandle.bind(this);
     connect(&m_folderModel, &FolderTreeModel::inlineCreateChanged, this,
             &LibraryController::inlineFolderCreateChanged);
 
@@ -101,6 +102,7 @@ void LibraryController::shutdown() {
     ++m_snapshotSeq;
     m_idleCheckpointTimer.stop();
     m_watchRefreshDebounce.stop();
+    m_watchEventHandle.invalidate();
     if (!m_libraryOpen && m_currentDbPath.isEmpty()) {
         return;
     }
@@ -168,7 +170,7 @@ void LibraryController::openLibrary(const QString& dbPath, bool readOnly, bool f
 
     auto& dispatcher = m_engineCtrl->dispatcher();
     const uint64_t reqId = dispatcher.registerRequest(
-        [this, normalized, seq](const FfiCallResult& res) {
+        this, [this, normalized, seq](const FfiCallResult& res) {
             if (seq != m_openSeq) {
                 return;
             }
@@ -317,9 +319,7 @@ void LibraryController::selectSection(const QString& section, const QString& fol
     if (normSec == QStringLiteral("folder") && !normFolder.isEmpty()) {
         recordRecentFolder(normFolder);
     }
-    recordNavHistory();
-    emit filterChanged();
-    refreshViewOnly();
+    commitFilterChange(true);
 }
 
 void LibraryController::handleShowSubfolderContentsChanged() {
@@ -390,7 +390,7 @@ void LibraryController::requestSnapshot(bool includeMeta) {
     m_snapshotTimer.restart();
 
     auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest([this, snapSeq](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this, snapSeq](const FfiCallResult& res) {
         if (snapSeq != m_snapshotSeq) {
             return;
         }

@@ -185,13 +185,12 @@ MModal {
             }
         }
 
-        Text {
+        MText {
             Layout.fillWidth: true
             text: "预览文件名：" + expModal.previewFileName() + "（支持 {name} {w} {h} {index} {ext}）"
             color: Theme.textMuted
-            font.family: Theme.fontMono
-            font.pixelSize: Theme.fontSizeXs
-            elide: Text.ElideRight
+            fontSize: Theme.fontSizeXs
+            elideRight: true
         }
     }
 

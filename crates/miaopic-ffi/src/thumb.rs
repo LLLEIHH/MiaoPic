@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CString};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use miaopic_core::media::{
     DisplayTier, ThumbEngine, ThumbEngineConfig, ThumbPriority, ThumbRequest, ThumbResolveOutput,
@@ -61,15 +61,31 @@ struct ThumbRegistryState {
     upgrade_cb: Option<UpgradeCallbackSlot>,
 }
 
-fn registry() -> &'static Mutex<ThumbRegistryState> {
-    static REG: OnceLock<Mutex<ThumbRegistryState>> = OnceLock::new();
+fn registry() -> &'static RwLock<ThumbRegistryState> {
+    static REG: OnceLock<RwLock<ThumbRegistryState>> = OnceLock::new();
     REG.get_or_init(|| {
-        Mutex::new(ThumbRegistryState {
+        RwLock::new(ThumbRegistryState {
             engines: HashMap::new(),
             default_config: ThumbEngineConfig::default(),
             upgrade_cb: None,
         })
     })
+}
+
+/// 仅串行化同目录首次 `ThumbEngine::new` 初始化，绝不阻塞热路径 `registry().read()`。
+fn engine_init_lock() -> &'static Mutex<()> {
+    static INIT: OnceLock<Mutex<()>> = OnceLock::new();
+    INIT.get_or_init(|| Mutex::new(()))
+}
+
+fn get_existing_engine(cache_root: &Path) -> Option<Arc<ThumbEngine>> {
+    let key = normalize_cache_key(cache_root);
+    let reg = registry().read().unwrap_or_else(|p| p.into_inner());
+    reg.engines.get(&key).cloned()
+}
+
+pub(crate) fn get_or_create_engine_for_cache(cache_root: &Path) -> Option<Arc<ThumbEngine>> {
+    get_or_create_engine(cache_root).ok()
 }
 
 fn build_upgrade_listener(slot: UpgradeCallbackSlot) -> miaopic_core::media::thumb_engine::UpgradeListener {
@@ -105,15 +121,26 @@ fn build_upgrade_listener(slot: UpgradeCallbackSlot) -> miaopic_core::media::thu
 
 fn get_or_create_engine(cache_root: &Path) -> Result<Arc<ThumbEngine>, MiaoFfiResult> {
     let key = normalize_cache_key(cache_root);
-    let mut reg = registry().lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(existing) = reg.engines.get(&key) {
-        return Ok(Arc::clone(existing));
+    {
+        let reg = registry().read().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = reg.engines.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
     }
-    let engine = ThumbEngine::new(&key, reg.default_config.clone())
+    let _init_guard = engine_init_lock().lock().unwrap_or_else(|p| p.into_inner());
+    let (default_cfg, upgrade_cb) = {
+        let reg = registry().read().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = reg.engines.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+        (reg.default_config.clone(), reg.upgrade_cb)
+    };
+    let engine = ThumbEngine::new(&key, default_cfg)
         .map_err(|e| MiaoFfiResult::from_core_error(&e))?;
-    if let Some(slot) = reg.upgrade_cb {
+    if let Some(slot) = upgrade_cb {
         engine.set_upgrade_listener(Some(build_upgrade_listener(slot)));
     }
+    let mut reg = registry().write().unwrap_or_else(|p| p.into_inner());
     reg.engines.insert(key, Arc::clone(&engine));
     Ok(engine)
 }
@@ -138,6 +165,7 @@ pub(crate) unsafe fn configure_impl(
         let cfg = ThumbEngineConfig {
             tier: ThumbTier::from_u8(tier),
             display_tier: DisplayTier::from_u8(display_tier),
+            max_dpr: 1.5,
             disk_quota_mb: if disk_quota_mb == 0 {
                 DEFAULT_DISK_QUOTA_MB
             } else {
@@ -148,28 +176,34 @@ pub(crate) unsafe fn configure_impl(
 
         let key = normalize_cache_key(&root);
         let existing_eng = {
-            let mut reg = registry().lock().unwrap_or_else(|p| p.into_inner());
+            let mut reg = registry().write().unwrap_or_else(|p| p.into_inner());
             reg.default_config = cfg.clone();
-            if let Some(eng) = reg.engines.get(&key) {
-                Some(Arc::clone(eng))
-            } else {
-                match ThumbEngine::new(&key, cfg.clone()) {
-                    Ok(eng) => {
-                        if let Some(slot) = reg.upgrade_cb {
-                            eng.set_upgrade_listener(Some(build_upgrade_listener(slot)));
-                        }
-                        reg.engines.insert(key, eng);
-                        return MiaoFfiResult::ok();
-                    }
-                    Err(e) => return MiaoFfiResult::from_core_error(&e),
-                }
-            }
+            reg.engines.get(&key).cloned()
         };
-        // 释放全局 registry 锁后再热更新配置，避免持锁阻塞其他缩略图 FFI 调用
         if let Some(eng) = existing_eng {
             eng.reconfigure(cfg);
+            return MiaoFfiResult::ok();
         }
-        MiaoFfiResult::ok()
+        let _init_guard = engine_init_lock().lock().unwrap_or_else(|p| p.into_inner());
+        let (recheck_eng, upgrade_cb) = {
+            let reg = registry().read().unwrap_or_else(|p| p.into_inner());
+            (reg.engines.get(&key).cloned(), reg.upgrade_cb)
+        };
+        if let Some(eng) = recheck_eng {
+            eng.reconfigure(cfg);
+            return MiaoFfiResult::ok();
+        }
+        match ThumbEngine::new(&key, cfg) {
+            Ok(eng) => {
+                if let Some(slot) = upgrade_cb {
+                    eng.set_upgrade_listener(Some(build_upgrade_listener(slot)));
+                }
+                let mut reg = registry().write().unwrap_or_else(|p| p.into_inner());
+                reg.engines.insert(key, eng);
+                MiaoFfiResult::ok()
+            }
+            Err(e) => MiaoFfiResult::from_core_error(&e),
+        }
     })
 }
 
@@ -179,13 +213,16 @@ pub(crate) unsafe fn set_upgrade_callback_impl(
     user_data: *mut c_void,
 ) -> MiaoFfiResult {
     ffi_catch_unwind(|| {
-        let mut reg = registry().lock().unwrap_or_else(|p| p.into_inner());
         let slot = callback.map(|_| UpgradeCallbackSlot {
             cb: callback,
             user_data: user_data as usize,
         });
-        reg.upgrade_cb = slot;
-        for eng in reg.engines.values() {
+        let engines: Vec<Arc<ThumbEngine>> = {
+            let mut reg = registry().write().unwrap_or_else(|p| p.into_inner());
+            reg.upgrade_cb = slot;
+            reg.engines.values().cloned().collect()
+        };
+        for eng in engines {
             eng.set_upgrade_listener(slot.map(build_upgrade_listener));
         }
         MiaoFfiResult::ok()
@@ -193,7 +230,7 @@ pub(crate) unsafe fn set_upgrade_callback_impl(
 }
 
 /// 0ms 纯内存同步探测 Rust 内存 LRU，命中时零拷贝返回 `QImage::Format_RGBA8888_Premultiplied` 缓冲；
-/// 未命中时返回 `status.code = Ok` 且 `rgba_ptr = null`（已包裹 `catch_unwind` 防跨 ABI panic）。
+/// 未命中时返回 `status.code = Ok` 且 `rgba_ptr = null`（绝不在 GUI 主线程创建引擎、打开 SQLite 或派生线程池）。
 pub(crate) unsafe fn try_mem_hit_impl(req: MiaoFfiThumbRequest) -> MiaoFfiImageResult {
     let inner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let parsed = match parse_request(&req) {
@@ -201,9 +238,8 @@ pub(crate) unsafe fn try_mem_hit_impl(req: MiaoFfiThumbRequest) -> MiaoFfiImageR
             Err(e) => return MiaoFfiImageResult::from_error(e),
         };
         let (cache_root, thumb_req) = parsed;
-        let engine = match get_or_create_engine(&cache_root) {
-            Ok(e) => e,
-            Err(e) => return MiaoFfiImageResult::from_error(e),
+        let Some(engine) = get_existing_engine(&cache_root) else {
+            return MiaoFfiImageResult::empty_miss();
         };
         match engine.try_memory_hit(&thumb_req) {
             Some(out) => pack_thumb_output(out),
@@ -280,11 +316,7 @@ pub(crate) unsafe fn cancel_impl(cache_root: *const c_char, task_id: u64) -> boo
         let Ok(root) = req_path(cache_root, "cache_root") else {
             return false;
         };
-        let key = normalize_cache_key(&root);
-        let reg = registry().lock().unwrap_or_else(|p| p.into_inner());
-        reg.engines
-            .get(&key)
-            .is_some_and(|eng| eng.cancel(task_id))
+        get_existing_engine(&root).is_some_and(|eng| eng.cancel(task_id))
     }))
     .unwrap_or(false)
 }
@@ -310,9 +342,7 @@ pub(crate) unsafe fn invalidate_asset_impl(
 
 /// 供内部操作（如右键「重建缩略图」）批量失效内存 LRU 与 SQLite `thumb_cache` 记录。
 pub(crate) fn invalidate_assets_for_cache(cache_root: &Path, asset_ids: &[String]) {
-    let key = normalize_cache_key(cache_root);
-    let reg = registry().lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(eng) = reg.engines.get(&key) {
+    if let Some(eng) = get_existing_engine(cache_root) {
         for aid in asset_ids {
             eng.invalidate_asset(aid);
             if !aid.starts_with("asset/") {
@@ -472,12 +502,7 @@ pub(crate) unsafe fn cancel_nas_prewarm_impl(cache_root: *const c_char) -> MiaoF
             Ok(p) => p,
             Err(e) => return e,
         };
-        let key = normalize_cache_key(&root);
-        let eng_opt = {
-            let reg = registry().lock().unwrap_or_else(|p| p.into_inner());
-            reg.engines.get(&key).cloned()
-        };
-        if let Some(eng) = eng_opt {
+        if let Some(eng) = get_existing_engine(&root) {
             eng.cancel_nas_prewarm();
         }
         MiaoFfiResult::ok()
@@ -515,12 +540,7 @@ pub(crate) unsafe fn cancel_bg_pregen_impl(cache_root: *const c_char) -> MiaoFfi
             Ok(p) => p,
             Err(e) => return e,
         };
-        let key = normalize_cache_key(&root);
-        let eng_opt = {
-            let reg = registry().lock().unwrap_or_else(|p| p.into_inner());
-            reg.engines.get(&key).cloned()
-        };
-        if let Some(eng) = eng_opt {
+        if let Some(eng) = get_existing_engine(&root) {
             eng.cancel_bg_pregen();
         }
         MiaoFfiResult::ok()
@@ -537,12 +557,7 @@ pub(crate) unsafe fn set_fast_scrolling_impl(
             Ok(p) => p,
             Err(e) => return e,
         };
-        let key = normalize_cache_key(&root);
-        let eng_opt = {
-            let reg = registry().lock().unwrap_or_else(|p| p.into_inner());
-            reg.engines.get(&key).cloned()
-        };
-        if let Some(eng) = eng_opt {
+        if let Some(eng) = get_existing_engine(&root) {
             eng.set_fast_scrolling(fast_scrolling);
         }
         MiaoFfiResult::ok()
@@ -634,12 +649,7 @@ pub(crate) unsafe fn trim_memory_impl(
             Ok(p) => p,
             Err(e) => return e,
         };
-        let key = normalize_cache_key(&root);
-        let eng_opt = {
-            let reg = registry().lock().unwrap_or_else(|p| p.into_inner());
-            reg.engines.get(&key).cloned()
-        };
-        let Some(eng) = eng_opt else {
+        let Some(eng) = get_existing_engine(&root) else {
             return MiaoFfiResult::ok_json(
                 r#"{"entries":0,"usedBytes":0,"maxBytes":0}"#.to_string(),
             );
@@ -664,7 +674,7 @@ pub(crate) unsafe fn release_engine_impl(cache_root: *const c_char) -> MiaoFfiRe
         };
         let key = normalize_cache_key(&root);
         let removed = {
-            let mut reg = registry().lock().unwrap_or_else(|p| p.into_inner());
+            let mut reg = registry().write().unwrap_or_else(|p| p.into_inner());
             reg.engines.remove(&key)
         };
         if let Some(eng) = removed {
@@ -680,7 +690,7 @@ pub(crate) fn shutdown_all_impl() -> MiaoFfiResult {
     ffi_catch_unwind(|| {
         miaopic_core::db::pool::evict_all();
         let engines: Vec<Arc<ThumbEngine>> = {
-            let mut reg = registry().lock().unwrap_or_else(|p| p.into_inner());
+            let mut reg = registry().write().unwrap_or_else(|p| p.into_inner());
             reg.upgrade_cb = None;
             reg.engines.drain().map(|(_, e)| e).collect()
         };

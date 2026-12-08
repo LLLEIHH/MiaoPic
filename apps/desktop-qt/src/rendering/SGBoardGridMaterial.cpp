@@ -103,13 +103,20 @@ QSGMaterialShader* SGBoardGridMaterial::createShader(
 }
 
 int SGBoardGridMaterial::compare(const QSGMaterial* other) const {
+    auto cmpFloat = [](float a, float b) noexcept -> int {
+        if (a == b) return 0;
+        const bool aNan = std::isnan(a);
+        const bool bNan = std::isnan(b);
+        if (aNan || bNan) return (aNan == bNan) ? 0 : (aNan ? 1 : -1);
+        return a < b ? -1 : 1;
+    };
     const auto* o = static_cast<const SGBoardGridMaterial*>(other);
     if (m_bgMode != o->m_bgMode) return m_bgMode < o->m_bgMode ? -1 : 1;
     if (m_bgColor.rgba() != o->m_bgColor.rgba()) return m_bgColor.rgba() < o->m_bgColor.rgba() ? -1 : 1;
     if (m_dotColor.rgba() != o->m_dotColor.rgba()) return m_dotColor.rgba() < o->m_dotColor.rgba() ? -1 : 1;
-    if (std::abs(m_vpX - o->m_vpX) > 1e-4f) return m_vpX < o->m_vpX ? -1 : 1;
-    if (std::abs(m_vpY - o->m_vpY) > 1e-4f) return m_vpY < o->m_vpY ? -1 : 1;
-    if (std::abs(m_zoom - o->m_zoom) > 1e-4f) return m_zoom < o->m_zoom ? -1 : 1;
+    if (const int c = cmpFloat(m_vpX, o->m_vpX); c != 0) return c;
+    if (const int c = cmpFloat(m_vpY, o->m_vpY); c != 0) return c;
+    if (const int c = cmpFloat(m_zoom, o->m_zoom); c != 0) return c;
     return 0;
 }
 

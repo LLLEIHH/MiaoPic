@@ -214,3 +214,50 @@ fn intent_and_flags_helpers_are_stable() {
     let _ = default_intent();
     let _ = default_flags();
 }
+
+#[test]
+fn large_image_parallel_cmyk16_and_rgb16_thread_context_match_expected() {
+    // 256×260 = 66,560 像素，超过 PAR_PIXEL_THRESHOLD(65,536)，覆盖 Rayon + lcms2::ThreadContext 并行路径
+    let (w, h) = (256usize, 260usize);
+    let n = w * h;
+
+    let cmyk_planes = solid_planes(PsdMode::Cmyk, 16, 0xFFFF, n);
+    let cmyk_rgba = planes_to_srgb_rgba8(&cmyk_planes, w, h, PsdMode::Cmyk, 16, false, None)
+        .expect("大图 CMYK16 并行转换应成功");
+    assert_eq!(cmyk_rgba.len(), n * 4);
+    assert!(cmyk_rgba[0] > 240 && cmyk_rgba[(n - 1) * 4] > 240);
+    assert_eq!(cmyk_rgba[3], 255);
+    assert_eq!(cmyk_rgba[n * 4 - 1], 255);
+
+    // sRGB identity profile 短路路径（RGB8 & RGB16）
+    let srgb_icc = lcms2::Profile::new_srgb()
+        .icc()
+        .expect("应能导出内置 sRGB ICC");
+    let rgb8_planes = vec![vec![123u8; n], vec![45u8; n], vec![67u8; n]];
+    let rgb8_rgba = planes_to_srgb_rgba8(
+        &rgb8_planes,
+        w,
+        h,
+        PsdMode::Rgb,
+        8,
+        false,
+        Some(&srgb_icc),
+    )
+    .expect("sRGB ICC 短路 RGB8 应成功");
+    assert_eq!(&rgb8_rgba[0..4], &[123, 45, 67, 255]);
+    assert_eq!(&rgb8_rgba[(n - 1) * 4..n * 4], &[123, 45, 67, 255]);
+
+    let rgb16_planes = solid_planes(PsdMode::Rgb, 16, 0x8000, n);
+    let rgb16_rgba = planes_to_srgb_rgba8(
+        &rgb16_planes,
+        w,
+        h,
+        PsdMode::Rgb,
+        16,
+        false,
+        Some(&srgb_icc),
+    )
+    .expect("sRGB ICC 短路 RGB16 应成功");
+    assert_eq!(&rgb16_rgba[0..4], &[0x80, 0x80, 0x80, 255]);
+    assert_eq!(&rgb16_rgba[(n - 1) * 4..n * 4], &[0x80, 0x80, 0x80, 255]);
+}

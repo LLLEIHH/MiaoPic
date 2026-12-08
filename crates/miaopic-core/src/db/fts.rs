@@ -23,18 +23,21 @@
 //! 保留原文列等于把整段原文再索引一遍（那些 token 永远匹配不上，
 //! 因为查询侧也切了词），纯属浪费索引体积。
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::error::{MiaoError, MiaoResult};
 
-/// 写入（或重建）一条素材的 FTS 行。
+/// 写入（或重建）一条素材的 FTS 行，并与 `assets.rowid` 严格对齐。
 ///
 /// `file_name` / `note` / `tags_text` 传**原文**，本函数负责分别分词并
 /// 写入各自对应的列 —— 既支持 FTS5 默认全列 `MATCH`，又避免文件名末尾与
 /// 备注开头相邻产生跨列虚假短语命中。
 ///
-/// 先删后插：`assets_fts` 没有主键约束，重复插入会产生多行，
-/// 表现为「搜到一个素材出现两次」。
+/// ## `O(log N)` 删改设计
+///
+/// `assets_fts.rowid` 严格绑定到对应 `assets.rowid`，因此更新与删除均走
+/// FTS5 主键 B-Tree (`WHERE rowid = ?1`)，彻底消除按 `UNINDEXED asset_id`
+/// 删除导致的全表扫描（`O(N²)`）。
 pub fn insert_row(
     conn: &Connection,
     asset_id: &str,
@@ -42,15 +45,44 @@ pub fn insert_row(
     note: &str,
     tags_text: &str,
 ) -> MiaoResult<()> {
-    conn.execute("DELETE FROM assets_fts WHERE asset_id = ?1", [asset_id])
+    let asset_rowid: Option<i64> = conn
+        .prepare_cached("SELECT rowid FROM assets WHERE id = ?1")
+        .map_err(db_err)?
+        .query_row([asset_id], |r| r.get(0))
+        .optional()
         .map_err(db_err)?;
 
-    insert_row_direct(conn, asset_id, file_name, note, tags_text)
+    if let Some(rowid) = asset_rowid {
+        conn.prepare_cached("DELETE FROM assets_fts WHERE rowid = ?1")
+            .map_err(db_err)?
+            .execute([rowid])
+            .map_err(db_err)?;
+        insert_new_row(conn, rowid, asset_id, file_name, note, tags_text)
+    } else {
+        // 极端单元测试未先写 assets 表时的兜底分支
+        conn.execute("DELETE FROM assets_fts WHERE asset_id = ?1", [asset_id])
+            .map_err(db_err)?;
+        let fn_tok = crate::search::fts::tokenize_for_index(file_name).unwrap_or_default();
+        let note_tok = crate::search::fts::tokenize_for_index(note).unwrap_or_default();
+        let tags_tok = crate::search::fts::tokenize_for_index(tags_text).unwrap_or_default();
+        conn.prepare_cached(
+            "INSERT INTO assets_fts (asset_id, file_name, note, tags_text)
+             VALUES (?1, ?2, ?3, ?4)",
+        )
+        .map_err(db_err)?
+        .execute(params![asset_id, fn_tok, note_tok, tags_tok])
+        .map_err(db_err)?;
+        Ok(())
+    }
 }
 
-/// 不先执行 DELETE 直接写入一行（仅在整表清空后的 `rebuild_index` 中使用）。
-fn insert_row_direct(
+/// 批量导入/全量重建专用直插入口：跳过 `DELETE`，直接以 `assets.rowid` 写入 `assets_fts`。
+///
+/// 调用方必须确保 `asset_rowid` 是新插入的 `assets.rowid`（通常取 `conn.last_insert_rowid()`），
+/// 且该 `rowid` 尚不存在于 `assets_fts`。
+pub fn insert_new_row(
     conn: &Connection,
+    asset_rowid: i64,
     asset_id: &str,
     file_name: &str,
     note: &str,
@@ -60,13 +92,72 @@ fn insert_row_direct(
     let note_tok = crate::search::fts::tokenize_for_index(note).unwrap_or_default();
     let tags_tok = crate::search::fts::tokenize_for_index(tags_text).unwrap_or_default();
 
-    conn.execute(
-        "INSERT INTO assets_fts (asset_id, file_name, note, tags_text)
-         VALUES (?1, ?2, ?3, ?4)",
-        params![asset_id, fn_tok, note_tok, tags_tok],
+    insert_new_row_tokenized(conn, asset_rowid, asset_id, &fn_tok, &note_tok, &tags_tok)
+}
+
+/// 写入已预分词的 FTS 新行（供并行导入流水线在事务外完成 jieba 分词后高速落库）。
+pub fn insert_new_row_tokenized(
+    conn: &Connection,
+    asset_rowid: i64,
+    asset_id: &str,
+    fn_tok: &str,
+    note_tok: &str,
+    tags_tok: &str,
+) -> MiaoResult<()> {
+    conn.prepare_cached(
+        "INSERT INTO assets_fts (rowid, asset_id, file_name, note, tags_text)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
     )
+    .map_err(db_err)?
+    .execute(params![asset_rowid, asset_id, fn_tok, note_tok, tags_tok])
     .map_err(db_err)?;
 
+    Ok(())
+}
+
+/// 按 `assets.rowid` 精确删除单条素材的 FTS 索引（`O(log N)`）。
+///
+/// **调用顺序约束**：必须在 `DELETE FROM assets WHERE id = ?1` **之前**调用，
+/// 以便通过 `assets(id)` 主键索引定位 `rowid`。
+pub fn delete_row(conn: &Connection, asset_id: &str) -> MiaoResult<()> {
+    let asset_rowid: Option<i64> = conn
+        .prepare_cached("SELECT rowid FROM assets WHERE id = ?1")
+        .map_err(db_err)?
+        .query_row([asset_id], |r| r.get(0))
+        .optional()
+        .map_err(db_err)?;
+
+    if let Some(rowid) = asset_rowid {
+        conn.prepare_cached("DELETE FROM assets_fts WHERE rowid = ?1")
+            .map_err(db_err)?
+            .execute([rowid])
+            .map_err(db_err)?;
+    }
+    Ok(())
+}
+
+/// 批量按 `assets.rowid` 删除多条素材的 FTS 索引（按 400 分片防超 SQLite 参数上限）。
+///
+/// **调用顺序约束**：必须在 `DELETE FROM assets` **之前**调用。
+pub fn delete_rows(conn: &Connection, asset_ids: &[String]) -> MiaoResult<()> {
+    if asset_ids.is_empty() {
+        return Ok(());
+    }
+    for chunk in asset_ids.chunks(400) {
+        let ph = (1..=chunk.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let binds: Vec<&dyn rusqlite::ToSql> =
+            chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+        conn.execute(
+            &format!(
+                "DELETE FROM assets_fts WHERE rowid IN (SELECT rowid FROM assets WHERE id IN ({ph}))"
+            ),
+            binds.as_slice(),
+        )
+        .map_err(db_err)?;
+    }
     Ok(())
 }
 
@@ -75,37 +166,43 @@ fn insert_row_direct(
 /// 供标签重命名 / 删除等批量间接变更复用，保证 `assets_fts` 与源表一致。
 pub fn refresh_for_assets(conn: &Connection, asset_ids: &[String]) -> MiaoResult<()> {
     for asset_id in asset_ids {
+        let row: Option<(i64, String, String)> = conn
+            .prepare_cached("SELECT rowid, file_name, note FROM assets WHERE id = ?1")
+            .map_err(db_err)?
+            .query_row([asset_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()
+            .map_err(db_err)?;
+
+        let Some((rowid, file_name, note)) = row else {
+            continue;
+        };
+
         let tags_text: String = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT COALESCE(GROUP_CONCAT(t.name, ' '), '')
                  FROM asset_tags at JOIN tags t ON t.id = at.tag_id
                  WHERE at.asset_id = ?1",
-                [asset_id],
-                |r| r.get(0),
             )
+            .map_err(db_err)?
+            .query_row([asset_id], |r| r.get(0))
             .map_err(db_err)?;
 
-        let row: Option<(String, String)> = conn
-            .query_row(
-                "SELECT file_name, note FROM assets WHERE id = ?1",
-                [asset_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .ok();
-
-        if let Some((file_name, note)) = row {
-            insert_row(conn, asset_id, &file_name, &note, &tags_text)?;
-        }
+        conn.prepare_cached("DELETE FROM assets_fts WHERE rowid = ?1")
+            .map_err(db_err)?
+            .execute([rowid])
+            .map_err(db_err)?;
+        insert_new_row(conn, rowid, asset_id, &file_name, &note, &tags_text)?;
     }
     Ok(())
 }
 
-/// 用 `assets` + `assets_tags` 的当前内容重建整张 FTS 索引。
+/// 用 `assets` + `assets_tags` 的当前内容重建整张 FTS 索引（严格对齐 `assets_fts.rowid = assets.rowid`）。
 ///
 /// ## 什么时候要跑
 ///
 /// 1. **迁移 v2**：旧索引是整串 token，新查询切了词，永远匹配不上
-/// 2. 将来若调整分词策略（换词典、改 Search/Default 模式），同样要重跑
+/// 2. **迁移 v6**：将历史库 `assets_fts.rowid` 严格对齐到 `assets.rowid`
+/// 3. 将来若调整分词策略（换词典、改 Search/Default 模式），同样要重跑
 ///
 /// ## 为什么不是「就地 UPDATE」
 ///
@@ -116,10 +213,10 @@ pub fn refresh_for_assets(conn: &Connection, asset_ids: &[String]) -> MiaoResult
 /// 实测 3,637 条素材的整库重建约 1.2 秒（含 jieba 首次初始化 400ms）。
 pub fn rebuild_index(conn: &Connection) -> MiaoResult<usize> {
     // 先读全量再清空：SQLite 不允许在 SELECT 的游标未释放时写同一张表
-    let rows: Vec<(String, String, String, String)> = {
+    let rows: Vec<(i64, String, String, String, String)> = {
         let mut stmt = conn
             .prepare(
-                "SELECT a.id, a.file_name, a.note,
+                "SELECT a.rowid, a.id, a.file_name, a.note,
                         COALESCE((SELECT GROUP_CONCAT(t.name, ' ')
                                   FROM asset_tags at JOIN tags t ON t.id = at.tag_id
                                   WHERE at.asset_id = a.id), '')
@@ -130,10 +227,11 @@ pub fn rebuild_index(conn: &Connection) -> MiaoResult<usize> {
         let mapped = stmt
             .query_map([], |r| {
                 Ok((
-                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
                 ))
             })
             .map_err(db_err)?;
@@ -145,7 +243,7 @@ pub fn rebuild_index(conn: &Connection) -> MiaoResult<usize> {
         out
     };
 
-    // 用 SAVEPOINT 保证原子性且兼容外层已开启的事务（如迁移 v2）：
+    // 用 SAVEPOINT 保证原子性且兼容外层已开启的事务（如迁移 v2/v6）：
     // 失败时整批回滚，不会留下被 DELETE 清空的半残索引。
     conn.execute_batch("SAVEPOINT fts_rebuild")
         .map_err(db_err)?;
@@ -154,8 +252,8 @@ pub fn rebuild_index(conn: &Connection) -> MiaoResult<usize> {
         conn.execute("DELETE FROM assets_fts", []).map_err(db_err)?;
 
         let mut n = 0usize;
-        for (id, file_name, note, tags_text) in &rows {
-            insert_row_direct(conn, id, file_name, note, tags_text)?;
+        for (rowid, id, file_name, note, tags_text) in &rows {
+            insert_new_row(conn, *rowid, id, file_name, note, tags_text)?;
             n += 1;
         }
         Ok(n)

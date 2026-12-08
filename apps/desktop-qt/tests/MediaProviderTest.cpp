@@ -24,8 +24,8 @@ QString findFixturesDir() {
         if (QDir(probe.filePath(QStringLiteral("test-fixtures"))).exists()) {
             return QDir(probe.filePath(QStringLiteral("test-fixtures"))).absolutePath();
         }
-        if (QDir(probe.filePath(QStringLiteral("v2-qt/test-fixtures"))).exists()) {
-            return QDir(probe.filePath(QStringLiteral("v2-qt/test-fixtures"))).absolutePath();
+        if (QDir(probe.filePath(QStringLiteral("v3/test-fixtures"))).exists()) {
+            return QDir(probe.filePath(QStringLiteral("v3/test-fixtures"))).absolutePath();
         }
         if (!probe.cdUp()) {
             break;
@@ -44,7 +44,7 @@ private slots:
 
     void thumbAndPreviewProvidersDecodeAllFixtureFormats() {
         const QString fixturesDir = findFixturesDir();
-        QVERIFY2(!fixturesDir.isEmpty(), "未能定位 v2-qt/test-fixtures 目录");
+        QVERIFY2(!fixturesDir.isEmpty(), "未能定位 v3/test-fixtures 目录");
 
         QTemporaryDir cacheDir;
         QVERIFY(cacheDir.isValid());
@@ -268,6 +268,28 @@ private slots:
 
         pool.waitForDone(3000);
         miaopic_thumb_shutdown_all();
+    }
+
+    void sharedRegistryStateSurvivesOwnerDestruction() {
+        std::shared_ptr<miaopic::MediaRegistryState> shared;
+        {
+            miaopic::MediaRegistry tempReg;
+            tempReg.setCacheRoot(QStringLiteral("C:/tmp-cache"));
+            shared = tempReg.sharedState();
+            QVERIFY(shared != nullptr);
+            QVERIFY(shared->isAlive());
+        }
+        QVERIFY(!shared->isAlive());
+        // 宿主已销毁后，后台线程继续写入状态与通知不得崩溃
+        miaopic::MediaLoadState st;
+        st.status = QStringLiteral("ready");
+        shared->updateState(QStringLiteral("asset/gone"), QStringLiteral("thumb"), st);
+        shared->notifyThumbUpgraded(QStringLiteral("asset/gone"), 512, QStringLiteral("quality"));
+        shared->finishSdrPreview(QStringLiteral("asset/gone|2560"), 1, QImage(), st, QString());
+        shared->finishHdrPreview(QStringLiteral("gone|2560|0"), 2, false, {}, QString());
+        QCoreApplication::processEvents();
+        QCOMPARE(shared->stateFor(QStringLiteral("asset/gone"), QStringLiteral("thumb")).status,
+                 QStringLiteral("ready"));
     }
 };
 

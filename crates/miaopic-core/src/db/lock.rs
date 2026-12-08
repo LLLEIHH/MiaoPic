@@ -59,17 +59,20 @@ fn is_local_pid_alive(pid: u32) -> bool {
     }
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: u32 = 5;
 
     extern "system" {
         fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut core::ffi::c_void;
         fn GetExitCodeProcess(process: *mut core::ffi::c_void, exit_code: *mut u32) -> i32;
         fn CloseHandle(object: *mut core::ffi::c_void) -> i32;
+        fn GetLastError() -> u32;
     }
 
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
-            return false;
+            // 若因权限不足（例如提权进程/其他会话进程）无法打开句柄，说明该 PID 仍存活，绝不可误删其锁
+            return GetLastError() == ERROR_ACCESS_DENIED;
         }
         let mut exit_code: u32 = 0;
         let ok = GetExitCodeProcess(handle, &mut exit_code);
@@ -89,7 +92,11 @@ fn is_local_pid_alive(pid: u32) -> bool {
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
-    unsafe { kill(pid as i32, 0) == 0 }
+    if unsafe { kill(pid as i32, 0) } == 0 {
+        return true;
+    }
+    // EPERM (1) 表示进程存在但当前用户无信号权限
+    std::io::Error::last_os_error().raw_os_error() == Some(1)
 }
 
 #[cfg(not(any(windows, unix)))]
@@ -135,14 +142,24 @@ impl LibraryLock {
             }),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 if takeover {
-                    // 强制接管：先移除旧锁再重新独占创建
-                    fs::remove_file(&path)?;
-                    Self::try_create_exclusive(&path, &owner)?;
-                    Ok(Self {
-                        path,
-                        owner,
-                        owned: true,
-                    })
+                    // 强制接管：移除旧锁（容忍另一进程刚好先一步释放产生的 NotFound 竞态），再独占创建
+                    match fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(MiaoError::from(err)),
+                    }
+                    match Self::try_create_exclusive(&path, &owner) {
+                        Ok(()) => Ok(Self {
+                            path,
+                            owner,
+                            owned: true,
+                        }),
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                            let holder = Self::read_owner(&path);
+                            Err(MiaoError::DbLocked(describe_holder(&holder)))
+                        }
+                        Err(err) => Err(MiaoError::from(err)),
+                    }
                 } else {
                     let holder = Self::read_owner(&path);
                     if let Some(ref existing) = holder {
@@ -222,11 +239,11 @@ impl LibraryLock {
     pub fn release(mut self) -> MiaoResult<()> {
         self.owned = false;
 
-        if let Some(current) = Self::read_owner(&self.path) {
-            if current != self.owner {
-                // 已被接管，交由对方管理
-                return Ok(());
-            }
+        // 仅当能够确凿读回并核对“锁文件仍属于本句柄”时才删除；
+        // 若 read_owner 返回 None（锁已不存在，或正被接管者新建尚未写完 JSON），绝不误删！
+        match Self::read_owner(&self.path) {
+            Some(ref current) if current == &self.owner => {}
+            _ => return Ok(()),
         }
 
         match fs::remove_file(&self.path) {
@@ -243,18 +260,12 @@ impl Drop for LibraryLock {
             return;
         }
 
-        // 关键安全点：只有当锁文件仍属于「本句柄写入的那一份」时才删除。
-        //
-        // 否则会出现：A 持有锁 -> B 强制接管并写入自己的 owner ->
-        // A 退出时把 B 的锁删掉 -> 第三个进程 C 趁虚而入。
-        // 表现为两个进程同时认为自己是唯一所有者，直接威胁数据安全。
-        //
-        // 判定方式：重新读取文件内容，比对 pid / locked_at / host 是否与本句柄一致。
-        if let Some(current) = Self::read_owner(&self.path) {
-            if current != self.owner {
-                // 已被他人接管，绝不删除
-                return;
-            }
+        // 关键安全点：只有当锁文件仍完整可读且严格属于「本句柄写入的那一份」时才删除。
+        // 若 read_owner 返回 None（例如另一进程刚接管 create_new 尚未写完 JSON，或文件已消失），
+        // 必须保守跳过，杜绝误删新持有者的锁文件。
+        match Self::read_owner(&self.path) {
+            Some(ref current) if current == &self.owner => {}
+            _ => return,
         }
 
         let _ = fs::remove_file(&self.path);
@@ -449,7 +460,7 @@ mod tests {
             pid: 999_991,
             host: hostname(),
             locked_at: 1_700_000_000_000,
-            app_version: "0.1.0".into(),
+            app_version: "3.0.0".into(),
         };
         fs::write(
             tmp.path().join(LOCK_FILE_NAME),
@@ -459,5 +470,28 @@ mod tests {
 
         let lock = LibraryLock::acquire(tmp.path(), false).unwrap();
         assert_eq!(lock.owner().pid, std::process::id());
+    }
+
+    #[test]
+    fn drop_and_release_do_not_delete_unparseable_or_partially_written_lock() {
+        let tmp = TempDir::new().unwrap();
+        let stale = LibraryLock::acquire(tmp.path(), false).unwrap();
+        let lock_path = stale.path().to_path_buf();
+
+        // 模拟另一进程刚 create_new 锁文件尚未写完 JSON（空文件 / 半截 JSON）
+        fs::write(&lock_path, b"{\"pid\":").unwrap();
+        drop(stale);
+        assert!(
+            lock_path.exists(),
+            "Drop 遇到 read_owner() == None 时不得误删并发新建中的锁文件"
+        );
+
+        let stale2 = LibraryLock::acquire(tmp.path(), true).unwrap();
+        fs::write(&lock_path, b"").unwrap();
+        stale2.release().unwrap();
+        assert!(
+            lock_path.exists(),
+            "release() 遇到空锁文件（写入竞态窗口）时也不得误删"
+        );
     }
 }

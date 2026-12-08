@@ -247,12 +247,12 @@ Item {
                             OrganizeController.setRating(ctxRoot.targetAssetIds, next)
                             mainMenu.close()
                         }
-                        contentItem: Text {
+                        contentItem: MText {
                             text: starBtn.iconText
                             color: (starBtn.hovered || starBtn.lit) ? Theme.starActive : Theme.textMuted
-                            font.pixelSize: Theme.fontSizeMd
-                            horizontalAlignment: Text.AlignHCenter
-                            verticalAlignment: Text.AlignVCenter
+                            fontSize: Theme.fontSizeMd
+                            horizontalAlignment: Qt.AlignHCenter
+                            verticalAlignment: Qt.AlignVCenter
                         }
                     }
                 }

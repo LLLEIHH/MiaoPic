@@ -84,7 +84,7 @@ void EngineController::ping(const QString& message, int waitMs) {
     emit pingStateChanged();
 
     const uint64_t requestId = m_dispatcher.registerRequest(
-        [this](const FfiCallResult& result) { handlePingResponse(result); });
+        this, [this](const FfiCallResult& result) { handlePingResponse(result); });
 
     const FfiCallResult submitRes = FfiCallResult::takeRaw(miaopic_engine_ping_async(
         m_engine.raw(), requestId, utf8Msg.constData(), clampedWait,

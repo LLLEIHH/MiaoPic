@@ -26,12 +26,16 @@ const MAX_EXR_PIXELS: usize = 100_000_000;
 struct ExrChannel {
     name: String,
     pixel_type: i32, // 0 = UINT, 1 = HALF, 2 = FLOAT
+    x_sampling: i32,
+    y_sampling: i32,
 }
 
 #[derive(Debug)]
 struct ExrHeader {
     width: u32,
     height: u32,
+    y_min: i32,
+    line_order: u8, // 0 = INCREASING_Y, 1 = DECREASING_Y, 2 = RANDOM_Y
     compression: u8,
     channels: Vec<ExrChannel>,
     chromaticities: Option<[f32; 8]>,
@@ -72,6 +76,16 @@ pub fn decode_exr(bytes: &[u8]) -> MiaoResult<HdrLinearImage> {
     if hdr.is_tiled || hdr.is_deep || hdr.is_multipart {
         return Err(MiaoError::DecodeFailed(
             "OpenEXR 分块/多部件/深像素模式需交由 Tier 2 ImageMagick 解码".into(),
+        ));
+    }
+    if hdr
+        .channels
+        .iter()
+        .any(|c| c.x_sampling != 1 || c.y_sampling != 1)
+    {
+        return Err(MiaoError::DecodeFailed(
+            "OpenEXR 色度子采样通道（xSampling/ySampling != 1）需交由 Tier 2 ImageMagick 解码"
+                .into(),
         ));
     }
 
@@ -138,15 +152,18 @@ pub fn decode_exr(bytes: &[u8]) -> MiaoResult<HdrLinearImage> {
     };
     let need_mat = mat != MAT3_IDENTITY;
 
-    // 预校验全部块边界，随后使用 Rayon 多核并行解压并直接写入 RGBA16F（免除 4K=132MB 中间 f32 分配）
-    let mut blocks: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(num_blocks);
-    for (block_idx, &off) in offsets.iter().enumerate() {
+    // 预校验全部块边界并按 chunk 头中的真实 y 坐标映射到目标槽位（同时支持 INCREASING_Y / DECREASING_Y / RANDOM_Y），
+    // 随后使用 Rayon 多核并行解压并直接写入 RGBA16F（免除 4K=132MB 中间 f32 分配）。
+    let _ = hdr.line_order;
+    let mut blocks_by_slot: Vec<Option<(usize, usize, usize, usize)>> = vec![None; num_blocks];
+    for &off in &offsets {
         let payload_start = off
             .checked_add(8)
             .ok_or_else(|| MiaoError::DecodeFailed("OpenEXR 扫描线块偏移溢出".into()))?;
         if payload_start > bytes.len() {
             return Err(MiaoError::DecodeFailed("OpenEXR 扫描线块越界".into()));
         }
+        let chunk_y = i32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
         let packed_size =
             u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
         let payload_end = payload_start
@@ -155,13 +172,36 @@ pub fn decode_exr(bytes: &[u8]) -> MiaoResult<HdrLinearImage> {
         if payload_end > bytes.len() {
             return Err(MiaoError::DecodeFailed("OpenEXR 扫描线块数据截断".into()));
         }
-        let row_start = block_idx * lines_per_block;
+        let rel_y = i64::from(chunk_y) - i64::from(hdr.y_min);
+        if rel_y < 0 || rel_y >= h as i64 {
+            return Err(MiaoError::DecodeFailed(format!(
+                "OpenEXR 扫描线块 y 坐标越界: chunk_y={chunk_y}, y_min={}, height={h}",
+                hdr.y_min
+            )));
+        }
+        let row_start = rel_y as usize;
+        if row_start % lines_per_block != 0 {
+            return Err(MiaoError::DecodeFailed(format!(
+                "OpenEXR 扫描线块 y 坐标未按块高 {lines_per_block} 对齐: row_start={row_start}"
+            )));
+        }
+        let slot = row_start / lines_per_block;
+        if slot >= num_blocks || blocks_by_slot[slot].is_some() {
+            return Err(MiaoError::DecodeFailed(
+                "OpenEXR 扫描线块槽位越界或重复".into(),
+            ));
+        }
         let block_rows = (h - row_start).min(lines_per_block);
         let raw_len = block_rows
             .checked_mul(bytes_per_pixel_line)
             .ok_or_else(|| MiaoError::DecodeFailed("OpenEXR 块解压尺寸溢出".into()))?;
-        blocks.push((payload_start, payload_end, block_rows, raw_len));
+        blocks_by_slot[slot] = Some((payload_start, payload_end, block_rows, raw_len));
     }
+
+    let blocks: Vec<(usize, usize, usize, usize)> = blocks_by_slot
+        .into_iter()
+        .map(|slot| slot.ok_or_else(|| MiaoError::DecodeFailed("OpenEXR 扫描线块表缺失条目".into())))
+        .collect::<MiaoResult<Vec<_>>>()?;
 
     let one_f16 = f16::from_f32(1.0).to_bits();
     let total_u16 = pixel_count
@@ -469,6 +509,7 @@ fn parse_header(bytes: &[u8]) -> MiaoResult<ExrHeader> {
     let mut pos = 8usize;
     let mut channels = Vec::new();
     let mut compression = 0u8;
+    let mut line_order = 0u8;
     let mut data_window: Option<(i32, i32, i32, i32)> = None;
     let mut chromaticities: Option<[f32; 8]> = None;
 
@@ -496,6 +537,7 @@ fn parse_header(bytes: &[u8]) -> MiaoResult<ExrHeader> {
         match name.as_str() {
             "channels" => channels = parse_chlist(val)?,
             "compression" if !val.is_empty() => compression = val[0],
+            "lineOrder" if !val.is_empty() => line_order = val[0],
             "dataWindow" if val.len() >= 16 => {
                 let x_min = i32::from_le_bytes(val[0..4].try_into().unwrap());
                 let y_min = i32::from_le_bytes(val[4..8].try_into().unwrap());
@@ -530,6 +572,8 @@ fn parse_header(bytes: &[u8]) -> MiaoResult<ExrHeader> {
     Ok(ExrHeader {
         width,
         height,
+        y_min,
+        line_order,
         compression,
         channels,
         chromaticities,
@@ -549,8 +593,15 @@ fn parse_chlist(val: &[u8]) -> MiaoResult<Vec<ExrChannel>> {
             return Err(MiaoError::DecodeFailed("OpenEXR chlist 截断".into()));
         }
         let pixel_type = i32::from_le_bytes(val[pos..pos + 4].try_into().unwrap());
+        let x_sampling = i32::from_le_bytes(val[pos + 8..pos + 12].try_into().unwrap());
+        let y_sampling = i32::from_le_bytes(val[pos + 12..pos + 16].try_into().unwrap());
         pos += 16; // pixel_type(4) + pLinear(1) + reserved(3) + xSampling(4) + ySampling(4)
-        out.push(ExrChannel { name, pixel_type });
+        out.push(ExrChannel {
+            name,
+            pixel_type,
+            x_sampling,
+            y_sampling,
+        });
     }
     Ok(out)
 }

@@ -12,7 +12,9 @@ use serde_json::Value;
 
 use crate::error::{MiaoError, MiaoResult};
 
+use super::rpc_dispatch::HOST_APP_VERSION;
 use super::runtime::{resolve_plugin_entry, PluginRuntime};
+use super::zip_reader::is_windows_reserved_name;
 
 /// 已知权限全集（与 `manifest.schema.json` 严格对齐，兼容 `meta:write` / `metadata:write`）。
 pub const KNOWN_PERMISSIONS: &[&str] = &[
@@ -276,9 +278,7 @@ impl PluginManifest {
                 self.api_version
             )));
         }
-        if self.min_app_version.trim().is_empty() {
-            return Err(MiaoError::InvalidArgs("minAppVersion 不能为空".into()));
-        }
+        validate_min_app_version(&self.id, &self.min_app_version)?;
         if self.activation_events.is_empty() {
             return Err(MiaoError::InvalidArgs("activationEvents 至少包含一项".into()));
         }
@@ -286,7 +286,23 @@ impl PluginManifest {
         validate_permissions(&self.id, &self.permissions)?;
         validate_actions(&self.id, &self.contributes.actions)?;
         validate_settings(&self.id, &self.contributes.settings)?;
+        if !self.contributes.search_fields.is_empty() && !self.has_permission("search:extend") {
+            return Err(MiaoError::InvalidArgs(format!(
+                "插件 {} 声明了 contributes.searchFields，但缺少必需权限 \"search:extend\"",
+                self.id
+            )));
+        }
         validate_search_fields(&self.id, &self.contributes.search_fields)?;
+        for panel in &self.contributes.inspector_panels {
+            if let Some(entry) = panel.entry.as_deref() {
+                validate_safe_rel_path_field("inspectorPanels[].entry", entry)?;
+            }
+        }
+        for fmt in &self.contributes.formats {
+            if let Some(entry) = fmt.preview_entry.as_deref() {
+                validate_safe_rel_path_field("formats[].previewEntry", entry)?;
+            }
+        }
         Ok(())
     }
 
@@ -320,26 +336,105 @@ pub fn is_valid_plugin_id(id: &str) -> bool {
     if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
         return false;
     }
+    if id.ends_with('.') || id.contains("..") || is_windows_reserved_name(id) {
+        return false;
+    }
     bytes
         .iter()
         .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+fn parse_semver_tuple(v: &str) -> Option<(u64, u64, u64)> {
+    let core = v.split('-').next()?.split('+').next()?;
+    let mut it = core.split('.');
+    let major = it.next()?;
+    let minor = it.next()?;
+    let patch = it.next()?;
+    if it.next().is_some() {
+        return None;
+    }
+    let parse_num = |s: &str| -> Option<u64> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<u64>().ok()
+    };
+    Some((parse_num(major)?, parse_num(minor)?, parse_num(patch)?))
+}
+
 fn is_valid_semver(v: &str) -> bool {
-    let core = v.split('-').next().unwrap_or("");
-    let parts: Vec<&str> = core.split('.').collect();
-    parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    parse_semver_tuple(v).is_some()
+}
+
+fn validate_min_app_version(plugin_id: &str, raw: &str) -> MiaoResult<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(MiaoError::InvalidArgs("minAppVersion 不能为空".into()));
+    }
+    let ver_str = trimmed
+        .strip_prefix(">=")
+        .or_else(|| trimmed.strip_prefix('^'))
+        .or_else(|| trimmed.strip_prefix('~'))
+        .unwrap_or(trimmed)
+        .trim();
+    let req = parse_semver_tuple(ver_str).ok_or_else(|| {
+        MiaoError::InvalidArgs(format!(
+            "插件 {plugin_id} 的 minAppVersion {raw:?} 格式非法（需为 SemVer，如 >=3.0.0）"
+        ))
+    })?;
+    let host = parse_semver_tuple(HOST_APP_VERSION).unwrap_or((3, 0, 0));
+    if req > host {
+        return Err(MiaoError::InvalidArgs(format!(
+            "插件 {plugin_id} 要求应用版本 {raw}，当前宿主版本为 {HOST_APP_VERSION}"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_safe_rel_path(rel: &str) -> MiaoResult<()> {
+    validate_safe_rel_path_field("main", rel)
+}
+
+fn validate_safe_rel_path_field(field: &str, rel: &str) -> MiaoResult<()> {
     let trimmed = rel.trim();
     if trimmed.is_empty() {
-        return Err(MiaoError::InvalidArgs("插件 main 入口不能为空".into()));
+        return Err(MiaoError::InvalidArgs(format!("插件 {field} 路径不能为空")));
+    }
+    if trimmed.contains('\0') || trimmed.contains(':') || trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err(MiaoError::InvalidArgs(format!(
+            "插件 {field} 不允许使用绝对路径或非法字符: {rel}"
+        )));
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let mut seg_count = 0usize;
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(MiaoError::InvalidArgs(format!(
+                "插件 {field} 存在路径穿越风险: {rel}"
+            )));
+        }
+        if seg.ends_with('.') || seg.ends_with(' ') || is_windows_reserved_name(seg) {
+            return Err(MiaoError::InvalidArgs(format!(
+                "插件 {field} 包含 Windows 保留设备名或非法尾随字符: {rel}"
+            )));
+        }
+        seg_count += 1;
+        if seg_count > 32 {
+            return Err(MiaoError::InvalidArgs(format!(
+                "插件 {field} 路径深度超限: {rel}"
+            )));
+        }
+    }
+    if seg_count == 0 {
+        return Err(MiaoError::InvalidArgs(format!("插件 {field} 路径不能为空")));
     }
     let p = Path::new(trimmed);
     if p.is_absolute() {
         return Err(MiaoError::InvalidArgs(format!(
-            "插件 main 不允许使用绝对路径: {rel}"
+            "插件 {field} 不允许使用绝对路径: {rel}"
         )));
     }
     for comp in p.components() {
@@ -347,7 +442,7 @@ pub(crate) fn validate_safe_rel_path(rel: &str) -> MiaoResult<()> {
             Component::Normal(_) | Component::CurDir => {}
             _ => {
                 return Err(MiaoError::InvalidArgs(format!(
-                    "插件 main 存在路径穿越风险: {rel}"
+                    "插件 {field} 存在路径穿越风险: {rel}"
                 )));
             }
         }
@@ -563,7 +658,14 @@ pub fn load_plugin_dir(
         .map_err(|e| MiaoError::InvalidArgs(format!("解析 {} 失败: {e}", manifest_path.display())))?;
     manifest.validate()?;
 
-    let resolved = resolve_plugin_entry(plugin_dir, &manifest.main, manifest.runtime, extra_bin_dirs);
+    // 仅官方内置插件允许向宿主 extra_bin_dirs 回退复用共享 sidecar，第三方插件严禁逃逸插件目录
+    let resolved = resolve_plugin_entry(
+        plugin_dir,
+        &manifest.main,
+        manifest.runtime,
+        extra_bin_dirs,
+        official,
+    );
     Ok(DiscoveredPlugin {
         manifest,
         plugin_dir: plugin_dir.to_path_buf(),

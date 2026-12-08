@@ -110,6 +110,7 @@ signals:
     void originalFetched(const QString& assetId, bool ok, bool downloaded, const QString& absPath);
 
 private:
+    void finishJoinNasSharedLibrary(const QString& nasDir);
     void onLibraryStateUpdated();
     void onLibraryDataMutated();
     void updateAutoSyncTimerState();
@@ -140,6 +141,7 @@ private:
     QString m_recentFilePath;
     QVariantList m_recentLibraries;
     uint64_t m_recentProbeSeq = 0;
+    uint64_t m_nasProbeSeq = 0;
     QString m_pendingManagedDbPath;
     QString m_pendingManagedName;
     QString m_pendingIndexedDbPath;

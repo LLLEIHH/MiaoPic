@@ -178,8 +178,13 @@ function Deploy-MinimalQmlModules {
             if ($ext -eq ".pdb" -or $ext -eq ".qmltypes" -or $ext -eq ".lib" -or $ext -eq ".prl") {
                 return
             }
-            if ($ext -eq ".dll" -and $name -match 'd\.dll$') {
-                return
+            if ($ext -eq ".dll" -and $name -cmatch 'd\.dll$') {
+                # 仅跳过 Qt Debug DLL（同目录存在对应 Release 兄弟 DLL，或明确匹配 Qt6*/plugin Debug 后缀），
+                # 避免误伤以 d 结尾的合法 Release DLL（如 *backend.dll / *shared.dll / Qt6Quick3D.dll）。
+                $releaseSibling = Join-Path $srcMod ($name.Substring(0, $name.Length - 5) + ".dll")
+                if ((Test-Path -LiteralPath $releaseSibling) -or ($name -cmatch '^(?:Qt6.*|.*plugin)d\.dll$')) {
+                    return
+                }
             }
             if ($ext -eq ".qml" -and $mod -eq "QtQuick\Controls\Basic") {
                 # Qt6QuickControls2Basic.dll 已内置 QML 编译资源（prefer :/qt-project.org/imports/...）

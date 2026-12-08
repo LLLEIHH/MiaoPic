@@ -1,9 +1,13 @@
 #include "controllers/BoardController.h"
 
+#include <QCoreApplication>
 #include <QDir>
+#include <QElapsedTimer>
+#include <QEventLoop>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QThread>
 #include <QUrl>
 
 #include <algorithm>
@@ -87,10 +91,15 @@ void BoardController::flushDirtyPatch() {
     const QByteArray patchUtf8 = QJsonDocument(patch).toJson(QJsonDocument::Compact);
     auto& dispatcher = m_engineCtrl->dispatcher();
 
-    const uint64_t reqId =
-        dispatcher.registerRequest([this, bid, pseq, nodeCountMayChange](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(
+        this, [this, bid, pseq, nodeCountMayChange](const FfiCallResult& res) {
             if (pseq == m_patchSeq) {
                 m_patchInFlight = false;
+                m_inFlightViewportDirty = false;
+                m_inFlightBgDirty = false;
+                m_inFlightNodeCountDirty = false;
+                m_inFlightUpserts.clear();
+                m_inFlightDeletes.clear();
             }
             if (!res.isOk()) {
                 showToast(QStringLiteral("保存白板变更失败：") + res.message, QStringLiteral("error"));
@@ -101,7 +110,7 @@ void BoardController::flushDirtyPatch() {
                 }
                 emit patchCommitted(bid, true);
             }
-            if (m_boardOpen && m_boardId == bid &&
+            if (!m_suppressAutoReflush && m_boardOpen && m_boardId == bid &&
                 (m_patchPending || m_viewportDirty || m_bgDirty || !m_dirtyUpserts.isEmpty() ||
                  !m_dirtyDeletes.isEmpty())) {
                 m_patchPending = false;
@@ -111,12 +120,22 @@ void BoardController::flushDirtyPatch() {
 
     m_patchInFlight = true;
     m_patchBoardId = bid;
+    m_inFlightViewportDirty = hadViewportDirty;
+    m_inFlightBgDirty = hadBgDirty;
+    m_inFlightNodeCountDirty = nodeCountMayChange;
+    m_inFlightUpserts = sentUpserts;
+    m_inFlightDeletes = sentDeletes;
     const FfiCallResult submit = FfiCallResult::takeRaw(miaopic_board_commit_patch_async(
         m_engineCtrl->engineHandle().raw(), reqId, dbUtf8.constData(), bidUtf8.constData(),
         patchUtf8.constData(), &BridgeDispatcher::onAsyncResult, &dispatcher));
     if (!submit.isOk()) {
         if (pseq == m_patchSeq) {
             m_patchInFlight = false;
+            m_inFlightViewportDirty = false;
+            m_inFlightBgDirty = false;
+            m_inFlightNodeCountDirty = false;
+            m_inFlightUpserts.clear();
+            m_inFlightDeletes.clear();
         }
         if (m_boardOpen && m_boardId == bid) {
             m_viewportDirty = m_viewportDirty || hadViewportDirty;
@@ -132,6 +151,37 @@ void BoardController::flushDirtyPatch() {
 void BoardController::flushDirtyPatchSync() {
     m_dirtyFlushTimer.stop();
     if (!m_boardOpen || m_boardId.isEmpty()) return;
+
+    // 若当前存在在途异步落库，先排空它（最多等 3 秒）防止早先异步提交未落盘就关闭/导出，
+    // 或晚到异步提交反覆盖同步提交后的新坐标；若超时则将在途脏集合并入本次同步提交兜底。
+    if (m_patchInFlight && m_patchBoardId == m_boardId) {
+        const bool prevSuppress = m_suppressAutoReflush;
+        m_suppressAutoReflush = true;
+        QElapsedTimer waitTimer;
+        waitTimer.start();
+        while (m_patchInFlight && m_patchBoardId == m_boardId && waitTimer.elapsed() < 3000) {
+            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 20);
+            if (m_patchInFlight && m_patchBoardId == m_boardId) {
+                QThread::msleep(1);
+            }
+        }
+        m_suppressAutoReflush = prevSuppress;
+        if (m_patchInFlight && m_patchBoardId == m_boardId) {
+            m_viewportDirty = m_viewportDirty || m_inFlightViewportDirty;
+            m_bgDirty = m_bgDirty || m_inFlightBgDirty;
+            m_nodeCountDirty = m_nodeCountDirty || m_inFlightNodeCountDirty;
+            m_dirtyUpserts.unite(m_inFlightUpserts);
+            m_dirtyDeletes.unite(m_inFlightDeletes);
+            ++m_patchSeq;
+            m_patchInFlight = false;
+            m_inFlightViewportDirty = false;
+            m_inFlightBgDirty = false;
+            m_inFlightNodeCountDirty = false;
+            m_inFlightUpserts.clear();
+            m_inFlightDeletes.clear();
+        }
+    }
+
     if (!m_viewportDirty && !m_bgDirty && m_dirtyUpserts.isEmpty() && m_dirtyDeletes.isEmpty()) {
         return;
     }
@@ -445,7 +495,7 @@ void BoardController::exportMboard(const QString& outputPathOrUrl, bool includeO
     const QByteArray outUtf8 = QDir::cleanPath(localPath).toUtf8();
     auto& dispatcher = m_engineCtrl->dispatcher();
 
-    const uint64_t reqId = dispatcher.registerRequest([this, localPath](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this, localPath](const FfiCallResult& res) {
         if (!res.isOk()) {
             showToast(QStringLiteral("导出 .mboard 失败：") + res.message, QStringLiteral("error"));
             emit exportCompleted(false, localPath, res.message);
@@ -480,7 +530,7 @@ void BoardController::checkAssetBoardReferences(const QStringList& assetIds) {
         QJsonDocument(QJsonArray::fromStringList(assetIds)).toJson(QJsonDocument::Compact);
     auto& dispatcher = m_engineCtrl->dispatcher();
 
-    const uint64_t reqId = dispatcher.registerRequest([this](const FfiCallResult& res) {
+    const uint64_t reqId = dispatcher.registerRequest(this, [this](const FfiCallResult& res) {
         if (!res.isOk()) return;
         const QJsonArray arr =
             QJsonDocument::fromJson(res.payloadJsonUtf8).object().value(QStringLiteral("boards")).toArray();

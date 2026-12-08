@@ -7,7 +7,9 @@
 #include <QTimer>
 
 #include <algorithm>
+#include <atomic>
 
+#include "bridge/SafeCallbackRegistry.h"
 #include "providers/MediaImageProvider.h"
 #include "providers/MediaRegistry.h"
 
@@ -135,6 +137,7 @@ signals:
 private:
     static void onRustThumbEventStatic(const char* eventType, const char* payloadJson,
                                        void* userData);
+    void applyThumbCacheStatsPayload(const QJsonObject& obj);
     QString resolveCacheDir() const;
     void initTier2Async();
 
@@ -142,6 +145,9 @@ private:
     MediaRegistry m_registry;
     QThreadPool m_pool;
     QTimer m_pregenPollTimer;
+    SafeEventHandle m_rustEventHandle;
+    std::atomic<bool> m_shuttingDown{false};
+    bool m_statsRefreshInFlight = false;
 
     bool m_tier2Available = false;
     QString m_tier2Summary = QStringLiteral("探测中...");

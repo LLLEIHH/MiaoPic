@@ -11,19 +11,34 @@ Item {
     property var subfolders: []
     property int assetCount: 0
     property bool collapsed: false
+    property real viewportScrollY: 0
+    property real viewportHeight: 900
+    property real sectionBaseY: 0
+    property bool scrolling: false
+    property bool galleryActive: true
+    property var folderAtlas: null
 
     signal openSubfolder(string folderId)
     signal subfolderContextMenuRequested(string folderId, string folderName, string folderColor, Item anchorItem, real localX, real localY)
 
     readonly property bool hasSubfolders: sectionRoot.subfolders && sectionRoot.subfolders.length > 0
+    readonly property int subfolderCount: sectionRoot.subfolders ? sectionRoot.subfolders.length : 0
+    readonly property bool gridExpanded: !sectionRoot.collapsed && sectionRoot.subfolderCount > 0
+
+    property string lastScopeKey: ""
 
     Connections {
         target: LibraryController
-        function onActiveFolderIdChanged(): void { sectionRoot.collapsed = false }
-        function onActiveSectionChanged(): void { sectionRoot.collapsed = false }
+        function onFilterChanged(): void {
+            const nextKey = LibraryController.activeSection + "|" + LibraryController.activeFolderId
+            if (nextKey !== sectionRoot.lastScopeKey) {
+                sectionRoot.lastScopeKey = nextKey
+                sectionRoot.collapsed = false
+            }
+        }
     }
 
-    // 根据画廊可用宽度与列数密度自适应卡片宽度（188px ~ 236px 黄金比例区间）
+    // 根据画廊可用宽度与列数密度自适应卡片宽度与精确虚拟行高（与 GlassFolderCard.implicitHeight 保持一致）
     readonly property real gapX: 16
     readonly property real gapY: 8
     readonly property int folderCols: Math.max(1, Math.floor((Math.max(220, width) + gapX) / (216 + gapX)))
@@ -32,6 +47,42 @@ Item {
         const raw = (avail - gapX * (folderCols - 1)) / folderCols
         return Math.max(176, Math.min(240, Math.floor(raw)))
     }
+    readonly property real cardScale: Math.max(0.45, cardWidth / 340.0)
+    readonly property real cardHeight: Math.round(28 * cardScale) + Math.round(272 * cardScale) + Math.round(10 * cardScale)
+    readonly property real rowStride: cardHeight + gapY
+    readonly property int totalRows: sectionRoot.subfolderCount > 0 ? Math.ceil(sectionRoot.subfolderCount / folderCols) : 0
+    readonly property real virtualGridHeight: totalRows > 0 ? (totalRows * cardHeight + (totalRows - 1) * gapY) : 0
+    // 纯几何估算高度（不依赖 visible 或 ColumnLayout polish 输出），供外部视口剔除使用以杜绝布局↔可见性循环依赖
+    readonly property real estimatedHeight: {
+        if (!sectionRoot.hasSubfolders) return 0
+        let h = 26
+        if (sectionRoot.gridExpanded) {
+            h += 8 + sectionRoot.virtualGridHeight
+        }
+        if (sectionRoot.assetCount > 0) {
+            h += 8 + (sectionRoot.collapsed ? 2 : 6) + 20
+        }
+        return h
+    }
+
+    // 环形固定槽位池（超大子目录时仅回收滚出缓冲区的槽位，在屏卡片永不移位、零重建；普通目录滚动期间零 JS 重算）
+    readonly property int maxVisibleRows: Math.max(2, Math.ceil(Math.max(240, sectionRoot.viewportHeight) / Math.max(1, rowStride)) + 2)
+    readonly property int poolCapacity: Math.max(folderCols * 2, maxVisibleRows * folderCols)
+    readonly property bool needsWindowing: !sectionRoot.collapsed && sectionRoot.subfolderCount > sectionRoot.poolCapacity
+    readonly property int poolCount: sectionRoot.collapsed
+        ? 0
+        : (sectionRoot.needsWindowing ? sectionRoot.poolCapacity : sectionRoot.subfolderCount)
+
+    readonly property real gridTopInViewport: sectionRoot.needsWindowing
+        ? (sectionRoot.sectionBaseY + 34 - sectionRoot.viewportScrollY)
+        : 0
+    readonly property int windowStartRow: {
+        if (!sectionRoot.needsWindowing || sectionRoot.totalRows <= 0 || sectionRoot.rowStride <= 0) return 0
+        const maxStart = Math.max(0, sectionRoot.totalRows - sectionRoot.maxVisibleRows)
+        const raw = Math.floor((-gridTopInViewport - rowStride) / rowStride)
+        return Math.max(0, Math.min(maxStart, raw))
+    }
+    readonly property int windowStartIdx: windowStartRow * folderCols
 
     implicitHeight: sectionRoot.hasSubfolders ? contentCol.implicitHeight : 0
     height: implicitHeight
@@ -141,30 +192,50 @@ Item {
             }
         }
 
-        // 玻璃文件夹卡片自适应多列网格
-        Grid {
+        // 玻璃文件夹卡片固定槽位虚拟化网格（共享外部瀑布流滚动与单一共享矢量图集）
+        // 严禁读取 effective visible 计算高度：父级因滚出视口隐藏时会导致 implicitHeight 跌为 0 并回退旧 height，引发 ColumnLayout polish 死循环
+        Item {
             id: folderGrid
-            visible: !sectionRoot.collapsed
+            visible: sectionRoot.gridExpanded
             Layout.fillWidth: true
-            columns: sectionRoot.folderCols
-            columnSpacing: sectionRoot.gapX
-            rowSpacing: sectionRoot.gapY
+            implicitHeight: sectionRoot.gridExpanded ? sectionRoot.virtualGridHeight : 0
+            Layout.preferredHeight: sectionRoot.gridExpanded ? sectionRoot.virtualGridHeight : 0
 
             Repeater {
-                model: !sectionRoot.collapsed ? sectionRoot.subfolders : []
+                model: sectionRoot.poolCount
 
                 delegate: GlassFolderCard {
                     id: folderCard
-                    required property var modelData
+                    required property int index
 
+                    readonly property int actualIndex: {
+                        if (!sectionRoot.needsWindowing) return folderCard.index
+                        const cap = Math.max(1, sectionRoot.poolCount)
+                        const start = sectionRoot.windowStartIdx
+                        const base = start - (start % cap)
+                        const cand = base + folderCard.index
+                        return cand < start ? (cand + cap) : cand
+                    }
+                    readonly property var itemData: (actualIndex >= 0 && actualIndex < sectionRoot.subfolderCount)
+                        ? sectionRoot.subfolders[actualIndex]
+                        : null
+                    readonly property int colIdx: actualIndex % sectionRoot.folderCols
+                    readonly property int rowIdx: Math.floor(actualIndex / sectionRoot.folderCols)
+
+                    visible: itemData !== null
+                    x: colIdx * (sectionRoot.cardWidth + sectionRoot.gapX)
+                    y: rowIdx * sectionRoot.rowStride
                     width: sectionRoot.cardWidth
-                    folderId: folderCard.modelData.id ? String(folderCard.modelData.id) : ""
-                    folderName: folderCard.modelData.name ? String(folderCard.modelData.name) : "文件夹"
-                    folderColor: folderCard.modelData.color ? String(folderCard.modelData.color) : ""
-                    assetCount: folderCard.modelData.assetCount !== undefined ? Number(folderCard.modelData.assetCount) : 0
-                    totalCount: folderCard.modelData.totalCount !== undefined ? Number(folderCard.modelData.totalCount) : 0
-                    childFolderCount: folderCard.modelData.childFolderCount !== undefined ? Number(folderCard.modelData.childFolderCount) : 0
-                    samples: folderCard.modelData.samples ? folderCard.modelData.samples : []
+                    folderAtlas: sectionRoot.folderAtlas
+                    scrolling: sectionRoot.scrolling
+                    galleryActive: sectionRoot.galleryActive
+                    folderId: (itemData && itemData.id) ? String(itemData.id) : ""
+                    folderName: (itemData && itemData.name) ? String(itemData.name) : "文件夹"
+                    folderColor: (itemData && itemData.color) ? String(itemData.color) : ""
+                    assetCount: (itemData && itemData.assetCount !== undefined) ? Number(itemData.assetCount) : 0
+                    totalCount: (itemData && itemData.totalCount !== undefined) ? Number(itemData.totalCount) : 0
+                    childFolderCount: (itemData && itemData.childFolderCount !== undefined) ? Number(itemData.childFolderCount) : 0
+                    samples: (itemData && itemData.samples) ? itemData.samples : []
 
                     onClicked: (fid) => sectionRoot.openSubfolder(fid)
                     onContextMenuRequested: (fid, fname, fcolor, anchorItem, lx, ly) => {

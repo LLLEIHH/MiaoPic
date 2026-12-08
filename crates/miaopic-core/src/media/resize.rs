@@ -121,6 +121,110 @@ pub fn resize_for_thumb(
     }
 }
 
+/// 接管 `DecodedImage` 所有权的降采样版本：对含透明通道的大图直接原地 premultiply，
+/// 免除一次全尺寸 `src.rgba.clone()`（24MP+ 峰值再省 ~100 MB）。
+pub fn resize_for_thumb_owned(
+    mut src: DecodedImage,
+    plan: &ThumbGeometryPlan,
+    tier: ThumbTier,
+) -> MiaoResult<DecodedImage> {
+    if plan.target_w == 0 || plan.target_h == 0 {
+        return Err(MiaoError::InvalidArgs("缩放目标尺寸不得为 0".into()));
+    }
+    if plan.crop_src.is_none() && plan.target_w == src.width && plan.target_h == src.height {
+        return Ok(src);
+    }
+
+    match tier {
+        ThumbTier::Speed => resize_srgb_owned_with_filter(
+            &mut src,
+            plan.crop_src,
+            plan.target_w,
+            plan.target_h,
+            FilterType::CatmullRom,
+        ),
+        ThumbTier::Quality => {
+            let (eff_src_w, eff_src_h) = match plan.crop_src {
+                Some(c) => (
+                    c.w.min(src.width.saturating_sub(c.x)).max(1),
+                    c.h.min(src.height.saturating_sub(c.y)).max(1),
+                ),
+                None => (src.width, src.height),
+            };
+            let eff_pixels = u64::from(eff_src_w).saturating_mul(u64::from(eff_src_h));
+            let target_long = plan.target_w.max(plan.target_h);
+            if eff_src_w.max(eff_src_h) > target_long.saturating_mul(2) || eff_pixels > 8_000_000 {
+                let mut pre_w = plan.target_w.saturating_mul(2).min(eff_src_w).max(1);
+                let mut pre_h = plan.target_h.saturating_mul(2).min(eff_src_h).max(1);
+                let pre_px = u64::from(pre_w).saturating_mul(u64::from(pre_h));
+                if pre_px > 8_000_000 {
+                    let scale = (8_000_000.0_f64 / pre_px as f64).sqrt();
+                    pre_w = ((f64::from(pre_w) * scale).floor() as u32)
+                        .max(plan.target_w)
+                        .max(1);
+                    pre_h = ((f64::from(pre_h) * scale).floor() as u32)
+                        .max(plan.target_h)
+                        .max(1);
+                }
+                let pre = resize_srgb_owned_with_filter(
+                    &mut src,
+                    plan.crop_src,
+                    pre_w,
+                    pre_h,
+                    FilterType::CatmullRom,
+                )?;
+                drop(src);
+                resize_linear_lanczos3(&pre, None, plan.target_w, plan.target_h)
+            } else {
+                resize_linear_lanczos3(&src, plan.crop_src, plan.target_w, plan.target_h)
+            }
+        }
+    }
+}
+
+#[inline]
+fn image_has_transparency(src: &DecodedImage) -> bool {
+    src.has_alpha && src.rgba.chunks_exact(4).any(|px| px[3] < 255)
+}
+
+/// 可变原地预乘版本：当 `crop` 为 `None` 且含透明像素时，直接原地 `multiply_alpha_inplace`，零缓冲克隆。
+fn resize_srgb_owned_with_filter(
+    src: &mut DecodedImage,
+    crop: Option<SourceCropRect>,
+    target_w: u32,
+    target_h: u32,
+    filter: FilterType,
+) -> MiaoResult<DecodedImage> {
+    if crop.is_some() || !image_has_transparency(src) {
+        return resize_srgb_with_filter(src, crop, target_w, target_h, filter);
+    }
+
+    let mut dst = FirImage::new(target_w, target_h, PixelType::U8x4);
+    let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(filter));
+    let src_pixels = u64::from(src.width).saturating_mul(u64::from(src.height));
+    let mut premul_src =
+        FirImage::from_slice_u8(src.width, src.height, &mut src.rgba, PixelType::U8x4)
+            .map_err(|e| MiaoError::DecodeFailed(format!("构建原地预乘源视图失败: {e}")))?;
+    let mul_div = MulDiv::new();
+    mul_div
+        .multiply_alpha_inplace(&mut premul_src)
+        .map_err(|e| MiaoError::DecodeFailed(format!("sRGB 原地预乘 Alpha 失败: {e}")))?;
+    TLS_RESIZER.with(|cell| {
+        let mut resizer = cell.borrow_mut();
+        let res = resizer
+            .resize(&premul_src, &mut dst, &options)
+            .map_err(|e| MiaoError::DecodeFailed(format!("缩放失败: {e}")));
+        if src_pixels > 4_000_000 {
+            resizer.reset_internal_buffers();
+        }
+        res
+    })?;
+    mul_div
+        .divide_alpha_inplace(&mut dst)
+        .map_err(|e| MiaoError::DecodeFailed(format!("sRGB 解除预乘 Alpha 失败: {e}")))?;
+    DecodedImage::new_with_alpha(target_w, target_h, dst.into_vec(), true)
+}
+
 /// sRGB 空间直算缩放（支持零拷贝源图裁切框；含半透明像素自动预乘 Alpha 防黑边渗色）。
 fn resize_srgb_with_filter(
     src: &DecodedImage,
@@ -136,7 +240,7 @@ fn resize_srgb_with_filter(
         return Ok(src.clone());
     }
 
-    let has_transparency = src.rgba.chunks_exact(4).any(|px| px[3] < 255);
+    let has_transparency = image_has_transparency(src);
     let mut dst = FirImage::new(target_w, target_h, PixelType::U8x4);
     let mut options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(filter));
     if let Some(c) = crop {
@@ -195,7 +299,7 @@ fn resize_srgb_with_filter(
         })?;
     }
 
-    DecodedImage::new(target_w, target_h, dst.into_vec())
+    DecodedImage::new_with_alpha(target_w, target_h, dst.into_vec(), has_transparency)
 }
 
 /// 质量档：先提取裁切区（若有）并在超高像素原图（>4× 目标）上先做 2× 中间降采样控内存峰值，
@@ -257,7 +361,12 @@ fn resize_linear_lanczos3(
     };
 
     if src_w == target_w && src_h == target_h {
-        return DecodedImage::new(target_w, target_h, src_slice.to_vec());
+        return DecodedImage::new_with_alpha(
+            target_w,
+            target_h,
+            src_slice.to_vec(),
+            work_src.has_alpha,
+        );
     }
 
     let src_u8 = FirImageRef::new(src_w, src_h, src_slice, PixelType::U8x4)
@@ -271,7 +380,7 @@ fn resize_linear_lanczos3(
 
     // 在线性光空间内执行预乘 Alpha + Lanczos3 卷积 + 解除预乘，防止半透明边缘黑边渗色
     let mul_div = MulDiv::new();
-    let has_transparency = src_slice.chunks_exact(4).any(|px| px[3] < 255);
+    let has_transparency = work_src.has_alpha && src_slice.chunks_exact(4).any(|px| px[3] < 255);
     if has_transparency {
         mul_div
             .multiply_alpha_inplace(&mut linear_src)
@@ -301,7 +410,16 @@ fn resize_linear_lanczos3(
         .backward_map(&linear_dst, &mut dst_u8)
         .map_err(|e| MiaoError::DecodeFailed(format!("线性转 sRGB 失败: {e}")))?;
 
-    DecodedImage::new(target_w, target_h, dst_u8.into_vec())
+    DecodedImage::new_with_alpha(target_w, target_h, dst_u8.into_vec(), has_transparency)
+}
+
+/// 若图像可能含透明通道，就地执行 RGBA8888 直通 Alpha → 预乘 Alpha；
+/// 已知全不透明（`!img.has_alpha`）时 0 扫描直接返回。
+pub fn premultiply_image_inplace(img: &mut DecodedImage) -> MiaoResult<()> {
+    if !img.has_alpha {
+        return Ok(());
+    }
+    premultiply_rgba_inplace(&mut img.rgba, img.width, img.height)
 }
 
 /// 就地执行 RGBA8888 直通 Alpha → 预乘 Alpha（SIMD 加速，精确对齐 `QImage::Format_RGBA8888_Premultiplied`）。

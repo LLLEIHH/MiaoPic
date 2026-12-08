@@ -105,6 +105,7 @@ pub(super) fn make_scan(lib: &FakeLib) -> EagleLibraryScan {
             file_size: 10,
             width: 800,
             height: 600,
+            rating: if i == 0 { 4 } else { 0 },
             is_deleted: deleted,
             source_url: if i == 0 { "https://ex.com".into() } else { String::new() },
             annotation: if i == 0 { "备注".into() } else { String::new() },

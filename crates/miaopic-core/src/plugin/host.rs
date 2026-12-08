@@ -13,11 +13,10 @@ use std::os::windows::process::CommandExt;
 
 use serde_json::Value;
 
-use crate::db::conn::{Db, OpenMode};
-use crate::db::plugin_store;
+use crate::db::{plugin_store, pool};
 use crate::error::{MiaoError, MiaoResult};
 
-use super::job_object::ProcessIsolationGuard;
+use super::job_object::{JobLimits, ProcessIsolationGuard};
 use super::manifest::DiscoveredPlugin;
 use super::protocol::{
     parse_inbound_message, ActionRunParams, ActionRunResult, InboundRpcMessage, RpcRequest,
@@ -37,6 +36,12 @@ const CANCEL_POLL_MS: u64 = 100;
 /// 插件进度回调类型：`(percent: Option<f64>, message: String)`。
 pub type ProgressCallback = Arc<dyn Fn(Option<f64>, String) + Send + Sync>;
 
+/// 插件日志回调类型：`(level: String, message: String)`。
+pub type LogCallback = Arc<dyn Fn(String, String) + Send + Sync>;
+
+/// 单条插件日志消息截断上限（字符数），防止恶意插件刷屏撑爆宿主日志。
+const MAX_PLUGIN_LOG_CHARS: usize = 4096;
+
 /// 插件动作调用配置。
 #[derive(Clone)]
 pub struct PluginRunOptions {
@@ -49,6 +54,7 @@ pub struct PluginRunOptions {
     pub extra_options: Value,
     pub cancel_token: Option<Arc<AtomicBool>>,
     pub progress_cb: Option<ProgressCallback>,
+    pub log_cb: Option<LogCallback>,
 }
 
 impl std::fmt::Debug for PluginRunOptions {
@@ -75,6 +81,7 @@ impl Default for PluginRunOptions {
             extra_options: Value::Null,
             cancel_token: None,
             progress_cb: None,
+            log_cb: None,
         }
     }
 }
@@ -89,15 +96,14 @@ enum PipeEvent {
 pub fn load_merged_plugin_settings(plugin: &DiscoveredPlugin, db_path: Option<&Path>) -> Value {
     let mut merged = plugin.manifest.default_settings_map();
     if let Some(dbp) = db_path {
-        if let Ok(db) = Db::open(dbp, OpenMode::ReadOnly) {
-            if let Ok(Some(raw)) = plugin_store::kv_get(db.conn(), &plugin.manifest.id, "settings") {
-                if let Ok(Value::Object(saved)) = serde_json::from_str::<Value>(&raw) {
-                    for (k, v) in saved {
-                        merged.insert(k, v);
-                    }
+        if let Ok(Some(raw)) =
+            pool::with_ro(dbp, |db| plugin_store::kv_get(db.conn(), &plugin.manifest.id, "settings"))
+        {
+            if let Ok(Value::Object(saved)) = serde_json::from_str::<Value>(&raw) {
+                for (k, v) in saved {
+                    merged.insert(k, v);
                 }
             }
-            let _ = db.close();
         }
     }
     Value::Object(merged)
@@ -127,34 +133,74 @@ pub fn run_plugin_action(
     }
 
     let mut cmd = build_sidecar_command(plugin, exe_path, opts);
-    let mut child = cmd.spawn().map_err(|e| {
-        MiaoError::Unknown(format!(
-            "启动插件 {} Sidecar 进程失败 ({}): {e}",
-            plugin.manifest.id,
-            exe_path.display()
-        ))
-    })?;
+    // 先以 CREATE_SUSPENDED 启动并绑定带内存/进程数限额的 Job Object，再恢复主线程执行
+    let (guard, shared_child) =
+        ProcessIsolationGuard::spawn_isolated(&mut cmd, JobLimits::plugin_default()).map_err(
+            |e| {
+                MiaoError::Unknown(format!(
+                    "启动插件 {} Sidecar 进程失败 ({}): {e}",
+                    plugin.manifest.id,
+                    exe_path.display()
+                ))
+            },
+        )?;
 
-    let mut child_stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| MiaoError::Unknown("无法打开 Sidecar stdin 管道".into()))?;
-    let child_stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| MiaoError::Unknown("无法打开 Sidecar stdout 管道".into()))?;
-    let child_stderr = child.stderr.take();
+    let (mut child_stdin, child_stdout, child_stderr) = {
+        let mut lock = shared_child.lock();
+        let child = lock
+            .as_mut()
+            .ok_or_else(|| MiaoError::Unknown("Sidecar 进程句柄缺失".into()))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| MiaoError::Unknown("无法打开 Sidecar stdin 管道".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| MiaoError::Unknown("无法打开 Sidecar stdout 管道".into()))?;
+        let stderr = child.stderr.take();
+        (stdin, stdout, stderr)
+    };
 
-    let (guard, shared_child) = ProcessIsolationGuard::new(child);
-
-    // 并发排空 stderr，避免子进程日志写满管道引发死锁
+    // 持续排空 stderr 直至 EOF，绝不提前关闭读端（防止超过 64KB 后触发子进程 BrokenPipe）；
+    // 内存侧仅保留前 32KB + 尾部滚动 32KB 供崩溃诊断。
     let stderr_handle = std::thread::spawn(move || {
-        let mut buf = String::new();
+        const HEAD_CAP: usize = 32 * 1024;
+        const TAIL_CAP: usize = 32 * 1024;
+        let mut head: Vec<u8> = Vec::new();
+        let mut tail: Vec<u8> = Vec::new();
+        let mut truncated = false;
         if let Some(mut err_pipe) = child_stderr {
-            let mut limited = err_pipe.by_ref().take(64 * 1024);
-            let _ = limited.read_to_string(&mut buf);
+            let mut chunk = [0u8; 8192];
+            loop {
+                match err_pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let data = &chunk[..n];
+                        if head.len() < HEAD_CAP {
+                            let take = (HEAD_CAP - head.len()).min(data.len());
+                            head.extend_from_slice(&data[..take]);
+                            let rem = &data[take..];
+                            if !rem.is_empty() {
+                                truncated = true;
+                                append_bounded_tail(&mut tail, rem, TAIL_CAP);
+                            }
+                        } else {
+                            truncated = true;
+                            append_bounded_tail(&mut tail, data, TAIL_CAP);
+                        }
+                    }
+                }
+            }
         }
-        buf
+        if !truncated {
+            String::from_utf8_lossy(&head).into_owned()
+        } else {
+            let mut s = String::from_utf8_lossy(&head).into_owned();
+            s.push_str("\n...[stderr 日志过长，已省略中间部分]...\n");
+            s.push_str(&String::from_utf8_lossy(&tail));
+            s
+        }
     });
 
     let (tx, rx) = mpsc::channel::<PipeEvent>();
@@ -219,7 +265,8 @@ pub fn run_plugin_action(
         opts.data_dir.as_deref(),
         db_path,
         opts.read_only,
-    );
+    )
+    .with_official(plugin.official);
 
     let effective_timeout = resolve_effective_timeout(plugin, action_id, opts.timeout);
     let deadline = Instant::now() + effective_timeout;
@@ -277,18 +324,7 @@ pub fn run_plugin_action(
                         write_ndjson_line(&mut child_stdin, &resp)?;
                     }
                     InboundRpcMessage::Notification(notif) => {
-                        if notif.method == "host.progress" {
-                            if let Some(cb) = &opts.progress_cb {
-                                let pct = notif.params.get("percent").and_then(Value::as_f64);
-                                let msg = notif
-                                    .params
-                                    .get("message")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_string();
-                                cb(pct, msg);
-                            }
-                        }
+                        dispatch_host_notification(&plugin.manifest.id, &notif.method, &notif.params, opts);
                     }
                     InboundRpcMessage::Response(resp) if resp.id == ROOT_REQ_ID => {
                         if let Some(err) = resp.error {
@@ -353,6 +389,56 @@ pub fn run_plugin_action(
             "插件 {} Sidecar 进程崩溃（{code_desc}）：{detail}",
             plugin.manifest.id
         )))
+    }
+}
+
+fn dispatch_host_notification(
+    plugin_id: &str,
+    method: &str,
+    params: &Value,
+    opts: &PluginRunOptions,
+) {
+    match method {
+        "host.progress" => {
+            if let Some(cb) = &opts.progress_cb {
+                let pct = params.get("percent").and_then(Value::as_f64);
+                let msg = params
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                cb(pct, msg);
+            }
+        }
+        "host.log" => {
+            let level = normalize_log_level(
+                params.get("level").and_then(Value::as_str).unwrap_or("info"),
+            );
+            let raw_msg = params
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let sanitized: String = raw_msg
+                .chars()
+                .take(MAX_PLUGIN_LOG_CHARS)
+                .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+                .collect();
+            if let Some(cb) = &opts.log_cb {
+                cb(level.to_string(), sanitized.clone());
+            } else {
+                eprintln!("[MiaoPic Plugin][{plugin_id}][{level}] {sanitized}");
+            }
+        }
+        _ => {}
+    }
+}
+
+fn normalize_log_level(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "trace" | "debug" => "debug",
+        "warn" | "warning" => "warn",
+        "error" | "err" | "fatal" => "error",
+        _ => "info",
     }
 }
 
@@ -428,6 +514,19 @@ fn resolve_effective_timeout(
     }
 }
 
+fn append_bounded_tail(tail: &mut Vec<u8>, data: &[u8], cap: usize) {
+    if data.len() >= cap {
+        tail.clear();
+        tail.extend_from_slice(&data[data.len() - cap..]);
+    } else {
+        let overflow = (tail.len() + data.len()).saturating_sub(cap);
+        if overflow > 0 {
+            tail.drain(..overflow);
+        }
+        tail.extend_from_slice(data);
+    }
+}
+
 fn write_ndjson_line<T: serde::Serialize>(stdin: &mut impl Write, payload: &T) -> MiaoResult<()> {
     let mut line = serde_json::to_string(payload)
         .map_err(|e| MiaoError::Unknown(format!("序列化 JSON-RPC 帧失败: {e}")))?;
@@ -456,5 +555,43 @@ fn wait_short_exit(
             return None;
         }
         std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+#[cfg(test)]
+mod host_log_tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    #[test]
+    fn host_log_notification_forwards_sanitized_level_and_message() {
+        let logs: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let logs_clone = Arc::clone(&logs);
+        let opts = PluginRunOptions {
+            log_cb: Some(Arc::new(move |lvl, msg| {
+                logs_clone.lock().unwrap().push((lvl, msg));
+            })),
+            ..Default::default()
+        };
+
+        dispatch_host_notification(
+            "demo.plugin",
+            "host.log",
+            &json!({ "level": "WARNING", "message": "line1\nline2\r\nok" }),
+            &opts,
+        );
+        dispatch_host_notification(
+            "demo.plugin",
+            "host.log",
+            &json!({ "level": "unknown", "message": "x".repeat(MAX_PLUGIN_LOG_CHARS + 50) }),
+            &opts,
+        );
+
+        let captured = logs.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0], ("warn".to_string(), "line1 line2  ok".to_string()));
+        assert_eq!(captured[1].0, "info");
+        assert_eq!(captured[1].1.chars().count(), MAX_PLUGIN_LOG_CHARS);
     }
 }

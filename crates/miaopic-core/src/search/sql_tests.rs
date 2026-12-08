@@ -108,7 +108,7 @@ fn run(conn: &rusqlite::Connection, query_text: &str) -> Vec<String> {
     )
     .unwrap();
     apply(&mut spec, conn, &ast).unwrap();
-    let cards = crate::db::query_spec::run_query(conn, spec, &AssetQuery::default()).unwrap();
+    let cards = crate::db::query_spec::run_query(conn, &spec, &AssetQuery::default()).unwrap();
     let mut names: Vec<String> = cards.into_iter().map(|c| c.file_name).collect();
     names.sort();
     names
@@ -320,6 +320,23 @@ fn format_negation_excludes() {
     add_asset(db.conn(), &r, Spec { name: "b", ext: "png", ..Default::default() });
 
     assert_hits(db.conn(), "F!GIF", &["b.png"]);
+}
+
+#[test]
+fn format_aliases_expand_consistently() {
+    let (db, _t) = open_db();
+    let r = add_root(db.conn());
+    add_asset(db.conn(), &r, Spec { name: "photo1", ext: "jpg", ..Default::default() });
+    add_asset(db.conn(), &r, Spec { name: "photo2", ext: "jpeg", ..Default::default() });
+    add_asset(db.conn(), &r, Spec { name: "scan1", ext: "tif", ..Default::default() });
+    add_asset(db.conn(), &r, Spec { name: "scan2", ext: "tiff", ..Default::default() });
+    add_asset(db.conn(), &r, Spec { name: "cam", ext: "cr3", ..Default::default() });
+    add_asset(db.conn(), &r, Spec { name: "heic_pic", ext: "heic", ..Default::default() });
+
+    assert_hits(db.conn(), "F=JPG", &["photo1.jpg", "photo2.jpeg"]);
+    assert_hits(db.conn(), "F=TIFF", &["scan1.tif", "scan2.tiff"]);
+    assert_hits(db.conn(), "F=RAW", &["cam.cr3"]);
+    assert_hits(db.conn(), "F=HEIF", &["heic_pic.heic"]);
 }
 
 // ---------- *（星级） ----------

@@ -31,6 +31,52 @@ void LibraryController::resetFilterState() {
     m_searchError.clear();
 }
 
+void LibraryController::commitFilterChange(bool recordHistory) {
+    if (m_filterBatchDepth > 0) {
+        m_filterBatchDirty = true;
+        m_filterBatchRecordHistory = m_filterBatchRecordHistory || recordHistory;
+        return;
+    }
+    if (recordHistory) {
+        recordNavHistory();
+    }
+    emit filterChanged();
+    refreshViewOnly();
+}
+
+void LibraryController::beginFilterBatch() {
+    ++m_filterBatchDepth;
+}
+
+void LibraryController::endFilterBatch() {
+    if (m_filterBatchDepth <= 0) {
+        return;
+    }
+    --m_filterBatchDepth;
+    if (m_filterBatchDepth == 0 && m_filterBatchDirty) {
+        const bool shouldRecord = m_filterBatchRecordHistory;
+        m_filterBatchDirty = false;
+        m_filterBatchRecordHistory = false;
+        commitFilterChange(shouldRecord);
+    }
+}
+
+void LibraryController::resetAllFilters() {
+    const bool alreadyClean = (m_activeSection == QStringLiteral("all") &&
+                               m_activeFolderId.isEmpty() &&
+                               m_activeSmartFolderId.isEmpty() &&
+                               m_activeSearchQuery.isEmpty() &&
+                               m_similarAssetIds.isEmpty() &&
+                               m_activeTagIds.isEmpty() &&
+                               m_minRating == 0 &&
+                               activeFacetCount() == 0);
+    if (alreadyClean) {
+        return;
+    }
+    resetFilterState();
+    commitFilterChange(true);
+}
+
 int LibraryController::activeFacetCount() const noexcept {
     int n = static_cast<int>(m_filterExtensions.size());
     if (!m_filterOrientation.isEmpty()) ++n;
@@ -125,9 +171,7 @@ void LibraryController::selectSmartFolder(const QString& smartFolderId) {
     m_activeSearchQuery.clear();
     m_similarAssetIds.clear();
     m_similarLabel.clear();
-    recordNavHistory();
-    emit filterChanged();
-    refreshViewOnly();
+    commitFilterChange(true);
 }
 
 QString LibraryController::smartFolderQuery(const QString& smartFolderId) const {
@@ -157,9 +201,7 @@ void LibraryController::setSearchQuery(const QString& queryText) {
     m_activeSearchQuery = trimmed;
     m_similarAssetIds.clear();
     m_similarLabel.clear();
-    recordNavHistory();
-    emit filterChanged();
-    refreshViewOnly();
+    commitFilterChange(true);
 }
 
 void LibraryController::setSimilarFilter(const QStringList& assetIds, const QString& label) {
@@ -171,8 +213,7 @@ void LibraryController::setSimilarFilter(const QStringList& assetIds, const QStr
         m_activeSection = QStringLiteral("all");
         m_activeFolderId.clear();
     }
-    emit filterChanged();
-    refreshViewOnly();
+    commitFilterChange(false);
 }
 
 void LibraryController::clearSimilarFilter() {
@@ -181,13 +222,12 @@ void LibraryController::clearSimilarFilter() {
     }
     m_similarAssetIds.clear();
     m_similarLabel.clear();
-    emit filterChanged();
-    refreshViewOnly();
+    commitFilterChange(false);
 }
 
 void LibraryController::bumpMediaRevisionAndRefresh() {
     ++m_mediaRevision;
-    refreshSnapshot();
+    notifyDataMutated();
 }
 
 void LibraryController::clearSearchQuery() {
@@ -206,9 +246,7 @@ void LibraryController::clearSearchQuery() {
     m_searchTotal = 0;
     m_searchIssues.clear();
     m_searchError.clear();
-    recordNavHistory();
-    emit filterChanged();
-    refreshViewOnly();
+    commitFilterChange(true);
 }
 
 void LibraryController::setSort(const QString& field, const QString& order) {
@@ -226,9 +264,7 @@ void LibraryController::setSort(const QString& field, const QString& order) {
     }
     m_sortField = normField;
     m_sortOrder = normOrder;
-    recordNavHistory();
-    emit filterChanged();
-    refreshViewOnly();
+    commitFilterChange(true);
 }
 
 void LibraryController::toggleSortOrder() {
@@ -238,9 +274,7 @@ void LibraryController::toggleSortOrder() {
     }
     m_sortOrder =
         (m_sortOrder == QStringLiteral("asc")) ? QStringLiteral("desc") : QStringLiteral("asc");
-    recordNavHistory();
-    emit filterChanged();
-    refreshViewOnly();
+    commitFilterChange(true);
 }
 
 void LibraryController::shuffleGallery() {
@@ -248,9 +282,7 @@ void LibraryController::shuffleGallery() {
     m_sortOrder = QStringLiteral("desc");
     m_randomSeed = static_cast<uint64_t>(QDateTime::currentMSecsSinceEpoch()) ^
                    (m_randomSeed * 2862933555777941757ULL + 3037000493ULL);
-    recordNavHistory();
-    emit filterChanged();
-    refreshViewOnly();
+    commitFilterChange(true);
 }
 
 void LibraryController::toggleExtensionFilter(const QString& ext) {
@@ -267,9 +299,7 @@ void LibraryController::toggleExtensionFilter(const QString& ext) {
         m_activeFolderId.clear();
         m_activeSmartFolderId.clear();
     }
-    recordNavHistory();
-    emit filterChanged();
-    refreshViewOnly();
+    commitFilterChange(true);
 }
 
 void LibraryController::setFilterOrientation(const QString& orientation) {
@@ -277,9 +307,7 @@ void LibraryController::setFilterOrientation(const QString& orientation) {
     const QString next = (m_filterOrientation == norm) ? QString() : norm;
     m_filterOrientation = next;
     m_activeSearchQuery.clear();
-    recordNavHistory();
-    emit filterChanged();
-    refreshViewOnly();
+    commitFilterChange(true);
 }
 
 void LibraryController::setFilterMinWidth(int minWidth) {
@@ -287,18 +315,14 @@ void LibraryController::setFilterMinWidth(int minWidth) {
     const int next = (m_filterMinWidth == clamped) ? 0 : clamped;
     m_filterMinWidth = next;
     m_activeSearchQuery.clear();
-    recordNavHistory();
-    emit filterChanged();
-    refreshViewOnly();
+    commitFilterChange(true);
 }
 
 void LibraryController::setFilterOnlyHdr(bool onlyHdr) {
     if (m_filterOnlyHdr == onlyHdr) return;
     m_filterOnlyHdr = onlyHdr;
     m_activeSearchQuery.clear();
-    recordNavHistory();
-    emit filterChanged();
-    refreshViewOnly();
+    commitFilterChange(true);
 }
 
 void LibraryController::setFilterColorMode(const QString& colorMode) {
@@ -306,9 +330,7 @@ void LibraryController::setFilterColorMode(const QString& colorMode) {
     const QString next = (m_filterColorMode == norm) ? QString() : norm;
     m_filterColorMode = next;
     m_activeSearchQuery.clear();
-    recordNavHistory();
-    emit filterChanged();
-    refreshViewOnly();
+    commitFilterChange(true);
 }
 
 void LibraryController::clearVisualFacets() {
@@ -319,9 +341,7 @@ void LibraryController::clearVisualFacets() {
     m_filterOnlyHdr = false;
     m_filterColorMode.clear();
     m_minRating = 0;
-    recordNavHistory();
-    emit filterChanged();
-    refreshViewOnly();
+    commitFilterChange(true);
 }
 
 QJsonObject LibraryController::buildSnapshotQueryObject(bool includeMeta) const {
@@ -439,9 +459,7 @@ void LibraryController::toggleTagFilter(const QString& tagId) {
         m_activeSmartFolderId.clear();
     }
     m_activeSearchQuery.clear();
-    recordNavHistory();
-    emit filterChanged();
-    refreshViewOnly();
+    commitFilterChange(true);
 }
 
 void LibraryController::clearTagFilters() {
@@ -449,9 +467,7 @@ void LibraryController::clearTagFilters() {
         return;
     }
     m_activeTagIds.clear();
-    recordNavHistory();
-    emit filterChanged();
-    refreshViewOnly();
+    commitFilterChange(true);
 }
 
 void LibraryController::setTagMatchMode(const QString& mode) {
@@ -461,9 +477,12 @@ void LibraryController::setTagMatchMode(const QString& mode) {
         return;
     }
     m_tagMatchMode = norm;
-    emit filterChanged();
     if (!m_activeTagIds.isEmpty()) {
-        refreshViewOnly();
+        commitFilterChange(false);
+    } else if (m_filterBatchDepth == 0) {
+        emit filterChanged();
+    } else {
+        m_filterBatchDirty = true;
     }
 }
 
@@ -481,9 +500,7 @@ void LibraryController::setMinRating(int rating) {
         m_activeFolderId.clear();
         m_activeSmartFolderId.clear();
     }
-    recordNavHistory();
-    emit filterChanged();
-    refreshViewOnly();
+    commitFilterChange(true);
 }
 
 QStringList LibraryController::assetIdsForIndices(const QVariantList& indices) const {

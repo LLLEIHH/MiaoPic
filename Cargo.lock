@@ -893,7 +893,7 @@ dependencies = [
 
 [[package]]
 name = "miaopic-core"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "blake3",
  "fast_image_resize",
@@ -906,7 +906,6 @@ dependencies = [
  "parking_lot",
  "png",
  "psd",
- "qcms",
  "rayon",
  "resvg",
  "rusqlite",
@@ -924,7 +923,7 @@ dependencies = [
 
 [[package]]
 name = "miaopic-ffi"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "cbindgen",
  "miaopic-core",
@@ -956,7 +955,7 @@ dependencies = [
 
 [[package]]
 name = "miaopic-plugin-sidecar"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "flate2",
  "miaopic-plugin-sdk",
@@ -1192,12 +1191,6 @@ name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
-
-[[package]]
-name = "qcms"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "edecfcd5d755a5e5d98e24cf43113e7cdaec5a070edd0f6b250c03a573da30fa"
 
 [[package]]
 name = "quick-error"

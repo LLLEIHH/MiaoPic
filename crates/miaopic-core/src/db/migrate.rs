@@ -14,7 +14,7 @@ use rusqlite::Connection;
 use crate::error::{MiaoError, MiaoResult};
 
 /// 当前 schema 版本。新增变更时递增并往 [`MIGRATIONS`] 里追加一条。
-pub const CURRENT_SCHEMA_VERSION: i64 = 5;
+pub const CURRENT_SCHEMA_VERSION: i64 = 6;
 
 /// 初始 schema：直接复用仓库根目录的 schema.sql（唯一事实来源）。
 pub const BASELINE_SQL: &str = include_str!("../../../../schema.sql");
@@ -57,6 +57,10 @@ CREATE INDEX IF NOT EXISTS idx_asset_annotations_asset ON asset_annotations(asse
 /// v5：自动修复历史导入的 AVIF / HEIF / HEIC 错误缩放分辨率（纯 Rust 头部 `ispe`+`irot` 快速回填）。
 pub const V5_REPAIR_ISOBMFF_DIMS_SQL: &str = "-- no-op: 由 Rust 侧读取 ISOBMFF 头部幂等修复";
 
+/// v6：将 `assets_fts.rowid` 绑定至 `assets.rowid`、`board_text_fts.rowid` 绑定至 `board_nodes.rowid`，
+/// 使 FTS5 删除与更新由全表扫描 `O(N)` 降至主键查找 `O(log N)`。
+pub const V6_FTS_ROWID_SYNC_SQL: &str = "-- no-op: 由 Rust 侧重建并严格对齐 FTS5 rowid";
+
 /// 迁移脚本条目。
 pub struct Migration {
     pub version: i64,
@@ -90,6 +94,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 5,
         name: "repair_isobmff_dimensions",
         sql: V5_REPAIR_ISOBMFF_DIMS_SQL,
+    },
+    Migration {
+        version: 6,
+        name: "fts_rowid_sync",
+        sql: V6_FTS_ROWID_SYNC_SQL,
     },
 ];
 
@@ -299,10 +308,11 @@ fn apply_data_migration(conn: &Connection, version: i64) -> MiaoResult<()> {
             .collect();
         drop(stmt);
 
+        const ISOBMFF_HEADER_LIMIT: usize = 64 * 1024;
         let mut fixed = 0usize;
         for (id, root_path, rel_path, cur_w, cur_h) in rows {
             let abs = crate::db::asset_ctx::join_root_rel(&root_path, &rel_path);
-            let Ok(bytes) = std::fs::read(&abs) else {
+            let Ok(bytes) = read_file_prefix(&abs, ISOBMFF_HEADER_LIMIT) else {
                 continue;
             };
             let probe = crate::media::hdr::isobmff::probe_isobmff(&bytes);
@@ -322,8 +332,29 @@ fn apply_data_migration(conn: &Connection, version: i64) -> MiaoResult<()> {
         if fixed > 0 {
             eprintln!("[migrate] v5: 已自动修复 {fixed} 张 AVIF/HEIF 图片的原图分辨率");
         }
+    } else if version == 6 {
+        // 统一将历史大小写混杂的扩展名规范为小写，确保 query_spec 去掉 LOWER(a.ext) 后稳定命中 idx_assets_ext
+        let _ = conn.execute(
+            "UPDATE assets SET ext = LOWER(ext) WHERE ext != LOWER(ext)",
+            [],
+        );
+        let n_assets = crate::db::fts::rebuild_index(conn)?;
+        let n_board = crate::board::fts::rebuild_board_fts(conn)?;
+        if n_assets > 0 || n_board > 0 {
+            eprintln!(
+                "[migrate] v6: 已按 rowid 对齐重建 FTS5 索引（assets={n_assets}, board_nodes={n_board}）"
+            );
+        }
     }
     Ok(())
+}
+
+fn read_file_prefix(path: &std::path::Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+    file.take(max_bytes as u64).read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
 /// 校验全库外键完整性。返回首个违规详情（若有）。

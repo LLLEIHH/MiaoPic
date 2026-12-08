@@ -19,7 +19,10 @@
 
 #include "controllers/AppShellController.h"
 #include "platform/DisplayTierProbe.h"
+#include "platform/FontLoader.h"
 #include "platform/HdrDisplayMonitor.h"
+#include "rendering/CrispGlyphAtlas.h"
+#include "rendering/CrispTextLayout.h"
 
 class AppShellTest final : public QObject {
     Q_OBJECT
@@ -337,6 +340,60 @@ private slots:
             QVERIFY(ctrl2.syncThumbsToLibrary());
             QVERIFY(!ctrl2.showSubfolderContents());
         }
+    }
+
+    void crispTextLayoutProducesSnappedGlyphQuadsAndRespectsElideAndWrap() {
+        const auto fontSummary = miaopic::FontLoader::installApplicationFonts(*qApp);
+        QVERIFY2(fontSummary.usingBundledPrimary, "Bundled Noto Sans SC VF must load for text test");
+
+        QCOMPARE(miaopic::quantizeCrispWeightForDpr(465, 1.5), uint16_t(465));
+        QCOMPARE(miaopic::quantizeCrispWeightForDpr(465, 1.0), uint16_t(485));
+        QVERIFY(miaopic::crispStemBoostForDpr(1.0) > miaopic::crispStemBoostForDpr(1.5));
+        QVERIFY(miaopic::crispStemBoostForDpr(1.5) > miaopic::crispStemBoostForDpr(2.0));
+
+        miaopic::CrispTextLayoutParams params;
+        params.text = QStringLiteral("瀑布流 网格 等高行 · 粘贴剪贴板图片 (Ctrl+V) 3840×2160");
+        params.fontSize = 14.0;
+        params.fontWeight = 465;
+        params.dpr = 1.5;
+        params.underline = true;
+
+        const auto metrics = miaopic::measureCrispTextMetrics(params);
+        QVERIFY(metrics.implicitWidth > 120.0);
+        QVERIFY(metrics.implicitHeight >= 14.0);
+        QCOMPARE(metrics.lineCount, 1);
+
+        params.availWidth = metrics.implicitWidth;
+        params.availHeight = metrics.implicitHeight;
+        const auto built = miaopic::buildCrispTextGeometry(params);
+        QVERIFY(!built.vertices.empty());
+        QCOMPARE(built.vertices.size() % 6, size_t(0));
+        QVERIFY(!built.truncated);
+        QCOMPARE(built.lineCount, 1);
+        QVERIFY(built.atlasGeneration >= 1);
+
+        // 严格物理像素对齐检验：同一字号字重在不同容器高度垂直居中后，所有顶点坐标乘 DPR 均为精确整数
+        for (const auto& v : built.vertices) {
+            const double px = static_cast<double>(v.x) * params.dpr;
+            const double py = static_cast<double>(v.y) * params.dpr;
+            QVERIFY2(std::abs(px - std::round(px)) < 1e-2, "X vertex must land on integer physical px");
+            QVERIFY2(std::abs(py - std::round(py)) < 1e-2, "Y vertex must land on integer physical px");
+        }
+
+        // 窄宽自动省略校验
+        params.elideRight = true;
+        params.availWidth = 60.0;
+        const auto elided = miaopic::buildCrispTextGeometry(params);
+        QVERIFY(elided.truncated);
+        QVERIFY(elided.contentWidth <= 62.0);
+
+        // 多行折行与 maxLines 截断校验
+        params.wrap = true;
+        params.maxLines = 2;
+        params.availWidth = 90.0;
+        const auto wrapped = miaopic::buildCrispTextGeometry(params);
+        QVERIFY(wrapped.lineCount >= 1 && wrapped.lineCount <= 2);
+        QVERIFY(!wrapped.vertices.empty());
     }
 };
 

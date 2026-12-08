@@ -351,6 +351,8 @@ MModal {
                                     selectionColor: Theme.accent
                                     font.family: Theme.fontMono
                                     font.pixelSize: Theme.fontSizeSm
+                                    font.hintingPreference: Font.PreferNoHinting
+                                    font.variableAxes: Theme.fontAxesRegular
                                     text: fieldItem.curVal !== undefined ? String(fieldItem.curVal) : "0"
                                     onEditingFinished: {
                                         let n = Number(text)
@@ -400,6 +402,8 @@ MModal {
                                 selectionColor: Theme.accent
                                 font.family: Theme.fontSans
                                 font.pixelSize: Theme.fontSizeSm
+                                font.hintingPreference: Font.PreferNoHinting
+                                font.variableAxes: Theme.fontAxesRegular
                                 text: fieldItem.curVal !== undefined ? String(fieldItem.curVal) : ""
                                 onTextEdited: dlgRoot.setFieldValue(fieldItem.fKey, text)
                             }

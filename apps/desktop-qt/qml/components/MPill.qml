@@ -58,15 +58,12 @@ Rectangle {
             fontWeight: pill.active ? Theme.weightEmphasis : Theme.weightRegular
         }
 
-        Text {
+        MText {
             visible: pill.removable
             text: "×"
             color: removeMouse.containsMouse ? Theme.textPrimary : Theme.textMuted
-            renderType: Text.NativeRendering
-            font.family: Theme.fontFamilyUI
-            font.pixelSize: Theme.fontSizeXs
-            font.hintingPreference: Font.PreferVerticalHinting
-            font.variableAxes: Theme.fontAxesRegular
+            fontSize: Theme.fontSizeXs
+            fontWeight: Theme.weightRegular
 
             MouseArea {
                 id: removeMouse

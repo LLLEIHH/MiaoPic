@@ -3,7 +3,8 @@
 use std::ffi::{c_char, c_void};
 use std::path::{Path, PathBuf};
 
-use miaopic_core::db::conn::{Db, OpenMode};
+use miaopic_core::db::conn::Db;
+use miaopic_core::db::pool;
 use miaopic_core::db::roots::{self, NewLibraryRoot, RootMode};
 use miaopic_core::db::sync_safety;
 use miaopic_core::error::{MiaoError, MiaoResult};
@@ -85,17 +86,14 @@ pub(crate) fn import_clipboard_bytes_sync(
     file_name: Option<String>,
     target_folder_id: Option<String>,
 ) -> MiaoFfiResult {
-    let db = match Db::open(db_path, OpenMode::ReadWrite) {
-        Ok(d) => d,
-        Err(err) => return MiaoFfiResult::from_core_error(&err),
-    };
-
-    let res = (|| -> MiaoResult<ClipboardImportResultDto> {
+    let res = pool::with_rw(db_path, |db| {
         let (root_id, root_path, is_indexed_lib) =
-            if let Some(idx_root) = miaopic_core::db::indexed_fs::primary_indexed_root(db.conn(), db_path)? {
+            if let Some(idx_root) =
+                miaopic_core::db::indexed_fs::primary_indexed_root(db.conn(), db_path)?
+            {
                 (idx_root.id, PathBuf::from(idx_root.root_path), true)
             } else {
-                let (rid, rp) = resolve_or_create_root(&db, db_path, ImportMode::Managed, None, &[])?;
+                let (rid, rp) = resolve_or_create_root(db, db_path, ImportMode::Managed, None, &[])?;
                 (rid, rp, false)
             };
         let out = miaopic_core::import::clipboard::import_clipboard_bytes_with_mode(
@@ -115,8 +113,7 @@ pub(crate) fn import_clipboard_bytes_sync(
             height: out.height,
             duplicate: out.duplicate,
         })
-    })();
-    let _ = db.close();
+    });
 
     match res {
         Ok(dto) => json_ok(&dto),

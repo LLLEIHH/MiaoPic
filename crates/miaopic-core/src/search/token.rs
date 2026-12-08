@@ -82,19 +82,19 @@ impl Field {
         Self::from_prefix(first)
     }
 
-    /// 字段的规范字符（回显与 AST 序列化用）。
-    pub fn as_char(self) -> char {
+    /// 单字符前缀字段的规范字符；多字符字段（如 `Field::Hdr`）返回 `None`，彻底避免与 `Field::Height ('H')` 冲突。
+    pub fn as_char(self) -> Option<char> {
         match self {
-            Field::Width => 'W',
-            Field::Height => 'H',
-            Field::Ratio => 'R',
-            Field::Size => 'S',
-            Field::Format => 'F',
-            Field::Tag => 'T',
-            Field::Star => '*',
-            Field::Color => 'C',
-            Field::Date => 'D',
-            Field::Hdr => 'H',
+            Field::Width => Some('W'),
+            Field::Height => Some('H'),
+            Field::Ratio => Some('R'),
+            Field::Size => Some('S'),
+            Field::Format => Some('F'),
+            Field::Tag => Some('T'),
+            Field::Star => Some('*'),
+            Field::Color => Some('C'),
+            Field::Date => Some('D'),
+            Field::Hdr => None,
         }
     }
 
@@ -257,10 +257,10 @@ impl fmt::Display for ParseIssue {
             ParseIssue::MissingOp { field } => write!(
                 f,
                 "{} 后应跟操作符（= + - ! ~）",
-                field.as_char()
+                field.as_str()
             ),
             ParseIssue::MissingValue { field } => {
-                write!(f, "{} 后缺少值", field.as_char())
+                write!(f, "{} 后缺少值", field.as_str())
             }
             ParseIssue::RangeNeedsBounds => write!(f, "区间语法应为 W=1000~2000"),
             ParseIssue::StarSyntax => write!(f, "星级语法应为 *=5 或 *+4"),

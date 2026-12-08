@@ -77,7 +77,8 @@ signals:
 
 private:
     bool resolveOnlinePath(const QString& assetId, QString* outPath, QString* outExt,
-                           QString* outName, QString* outErr) const;
+                           QString* outName, QString* outErr,
+                           bool checkDiskExists = true) const;
     void showToast(const QString& msg, const QString& tone = QStringLiteral("info"));
 
     LibraryController* m_libraryCtrl = nullptr;

@@ -117,7 +117,7 @@ Window {
                     cache: false
                     smooth: true
                     fillMode: Image.PreserveAspectFit
-                    sourceSize: pinWin.imgZoom > 1.5 ? Qt.size(2560, 2560) : Qt.size(1024, 1024)
+                    sourceSize: Qt.size(2560, 2560)
                     source: (pinWin.visible && pinWin.meta && pinWin.meta.previewUrl) ? String(pinWin.meta.previewUrl) : ""
                 }
 
@@ -131,6 +131,52 @@ Window {
                     }
                 }
             }
+        }
+
+        // 无边框置顶窗口八向边缘缩放热区（避免 `Qt.FramelessWindowHint` 下无法拉伸窗口）
+        MouseArea {
+            anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom
+            anchors.topMargin: 8; anchors.bottomMargin: 8; width: 6; z: 20
+            cursorShape: Qt.SizeHorCursor
+            onPressed: pinWin.startSystemResize(Qt.LeftEdge)
+        }
+        MouseArea {
+            anchors.right: parent.right; anchors.top: parent.top; anchors.bottom: parent.bottom
+            anchors.topMargin: 8; anchors.bottomMargin: 8; width: 6; z: 20
+            cursorShape: Qt.SizeHorCursor
+            onPressed: pinWin.startSystemResize(Qt.RightEdge)
+        }
+        MouseArea {
+            anchors.top: parent.top; anchors.left: parent.left; anchors.right: parent.right
+            anchors.leftMargin: 8; anchors.rightMargin: 8; height: 6; z: 20
+            cursorShape: Qt.SizeVerCursor
+            onPressed: pinWin.startSystemResize(Qt.TopEdge)
+        }
+        MouseArea {
+            anchors.bottom: parent.bottom; anchors.left: parent.left; anchors.right: parent.right
+            anchors.leftMargin: 8; anchors.rightMargin: 8; height: 6; z: 20
+            cursorShape: Qt.SizeVerCursor
+            onPressed: pinWin.startSystemResize(Qt.BottomEdge)
+        }
+        MouseArea {
+            anchors.left: parent.left; anchors.top: parent.top; width: 8; height: 8; z: 21
+            cursorShape: Qt.SizeFDiagCursor
+            onPressed: pinWin.startSystemResize(Qt.LeftEdge | Qt.TopEdge)
+        }
+        MouseArea {
+            anchors.right: parent.right; anchors.top: parent.top; width: 8; height: 8; z: 21
+            cursorShape: Qt.SizeBDiagCursor
+            onPressed: pinWin.startSystemResize(Qt.RightEdge | Qt.TopEdge)
+        }
+        MouseArea {
+            anchors.left: parent.left; anchors.bottom: parent.bottom; width: 8; height: 8; z: 21
+            cursorShape: Qt.SizeBDiagCursor
+            onPressed: pinWin.startSystemResize(Qt.LeftEdge | Qt.BottomEdge)
+        }
+        MouseArea {
+            anchors.right: parent.right; anchors.bottom: parent.bottom; width: 8; height: 8; z: 21
+            cursorShape: Qt.SizeFDiagCursor
+            onPressed: pinWin.startSystemResize(Qt.RightEdge | Qt.BottomEdge)
         }
     }
 }
