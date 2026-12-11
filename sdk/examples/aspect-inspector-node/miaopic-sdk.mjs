@@ -343,14 +343,6 @@ export class HostClient {
     return this.call('kv.list', {});
   }
 
-  magickStatus() {
-    return this.call('media.magickStatus', {});
-  }
-
-  configureMagick(params = {}) {
-    return this.call('media.configureMagick', params);
-  }
-
   mediaProbe(params) {
     return this.call('media.probe', params);
   }

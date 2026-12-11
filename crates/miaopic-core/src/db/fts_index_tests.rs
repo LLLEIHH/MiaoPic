@@ -412,7 +412,10 @@ fn migration_v6_realigns_legacy_misaligned_fts_rowids_and_lowercases_ext() {
         .unwrap();
 
     let report = crate::db::migrate::migrate(db.conn_mut()).unwrap();
-    assert_eq!(report.applied, vec![6]);
+    assert!(
+        report.applied.contains(&6) && report.after == crate::db::migrate::CURRENT_SCHEMA_VERSION,
+        "应应用 v6 并升至最新 schema，实际: {report:?}"
+    );
 
     // 验证 v6 迁移后：assets.ext 已小写化，assets_fts 与 board_text_fts 的 rowid 全部严格对齐
     let ext: String = db
@@ -442,4 +445,34 @@ fn migration_v6_realigns_legacy_misaligned_fts_rowids_and_lowercases_ext() {
             .len(),
         1
     );
+}
+
+#[test]
+fn vacuum_rowid_shift_is_detected_by_needs_rebuild_and_repaired() {
+    let (mut db, _t) = open_db();
+    let root = add_root(db.conn());
+    let id1 = add_asset(db.conn(), &root, "first.png", "赛博城市");
+    let id2 = add_asset(db.conn(), &root, "second.png", "极简建筑");
+    insert_row(db.conn(), &id1, "first.png", "赛博城市", "").unwrap();
+    insert_row(db.conn(), &id2, "second.png", "极简建筑", "").unwrap();
+
+    // 删除第一条制造 rowid 空洞，随后手工 VACUUM 使第二条 assets.rowid 从 2 迁移到 1，
+    // 而 assets_fts.rowid 仍留在 2（行数相同但 rowid 失配）。
+    db.conn().execute("DELETE FROM assets WHERE id = ?1", [&id1]).unwrap();
+    delete_row(db.conn(), &id1).unwrap();
+    db.conn().execute_batch("VACUUM;").unwrap();
+
+    assert!(
+        needs_rebuild(db.conn()).unwrap(),
+        "VACUUM 引起 rowid 错位后 needs_rebuild 必须返回 true"
+    );
+
+    // 调用安全封装 vacuum_and_reindex 应完整修复 rowid 对齐
+    db.vacuum_and_reindex().unwrap();
+    assert!(
+        !needs_rebuild(db.conn()).unwrap(),
+        "vacuum_and_reindex 后 assets_fts.rowid 必须严格重新对齐"
+    );
+    let expr = crate::search::fts::build_match_expr(&["极简".to_string()]).unwrap();
+    assert_eq!(match_count(db.conn(), &expr), 1);
 }

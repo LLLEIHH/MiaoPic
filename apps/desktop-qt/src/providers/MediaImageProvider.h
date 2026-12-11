@@ -22,25 +22,28 @@ enum class MediaResolveMode {
     Preview,
 };
 
-/// 异步出图响应对象：
-/// - 缩略图模式：0ms 内存 LRU 零拷贝命中，否则直投 Rust 多级 LIFO 调度器并输出预乘 Alpha `QImage`；
-/// - 预览图模式：复用 Qt 后台线程池调用 Rust `miaopic-ffi` 解码并零拷贝构造 `QImage`。
+/// 异步出图响应对象（缩略图：0ms 内存 LRU + Rust LIFO 调度；预览图：线程池 + Singleflight + 零拷贝）。
 class MediaImageResponse final : public QQuickImageResponse {
     Q_OBJECT
 
 public:
     MediaImageResponse(MediaRegistry* registry, QThreadPool* pool, MediaResolveMode mode,
                        QString rawId, QSize requestedSize);
+    ~MediaImageResponse() override { cancel(); }
 
     [[nodiscard]] QQuickTextureFactory* textureFactory() const override;
-    [[nodiscard]] QString errorString() const override;
+    [[nodiscard]] QString errorString() const override { return m_errorString; }
     void cancel() override;
 
 private:
-    friend class MediaDecodeTask;
     friend struct RustThumbCallbackCtx;
 
+    static void deliver(QPointer<MediaImageResponse> resp, QImage image, QString error);
+    bool resolveSourceOrFail(MediaRegistry* registry, const QString& key, const QString& kind,
+                             MediaSourceEntry* outEntry);
     void startThumbRequest(MediaRegistry* registry, const QString& rawId, QSize requestedSize);
+    void startPreviewRequest(MediaRegistry* registry, QThreadPool* pool, const QString& rawId,
+                             QSize requestedSize);
     void complete(QImage image, QString error);
 
     QImage m_image;
@@ -52,13 +55,15 @@ private:
     QString m_previewFlightKey;
 };
 
-/// 通用零协议栈异步图像提供器基类。
 class MediaImageProvider : public QQuickAsyncImageProvider {
 public:
-    MediaImageProvider(MediaRegistry* registry, QThreadPool* pool, MediaResolveMode mode);
+    MediaImageProvider(MediaRegistry* registry, QThreadPool* pool, MediaResolveMode mode)
+        : m_registry(registry), m_pool(pool), m_mode(mode) {}
 
     QQuickImageResponse* requestImageResponse(const QString& id,
-                                              const QSize& requestedSize) override;
+                                              const QSize& requestedSize) override {
+        return new MediaImageResponse(m_registry, m_pool, m_mode, id, requestedSize);
+    }
 
 private:
     MediaRegistry* m_registry = nullptr;
@@ -66,27 +71,22 @@ private:
     MediaResolveMode m_mode = MediaResolveMode::Thumb;
 };
 
-/// `image://miaopic-thumb/...` 缩略图异步提供器（LIFO + 离散桶 + 预乘 Alpha 零拷贝）。
 class ThumbImageProvider final : public MediaImageProvider {
 public:
     ThumbImageProvider(MediaRegistry* registry, QThreadPool* pool)
         : MediaImageProvider(registry, pool, MediaResolveMode::Thumb) {}
 };
 
-/// `image://miaopic-preview/...` 高清预览异步提供器（长边 2560 WebP 磁盘缓存 + 零拷贝 RGBA8）。
 class PreviewImageProvider final : public MediaImageProvider {
 public:
     PreviewImageProvider(MediaRegistry* registry, QThreadPool* pool)
         : MediaImageProvider(registry, pool, MediaResolveMode::Preview) {}
 };
 
-/// 构造统一的 SDR 预览 Singleflight 键（将 `maxEdge == 0` 归一化为 `2560`，确保 `PreviewImageProvider` 与 `TransferController` 100% 合流）。
 [[nodiscard]] inline QString makeSdrPreviewFlightKey(const QString& key, uint32_t maxEdge) {
-    const uint32_t effectiveEdge = (maxEdge == 0) ? 2560U : maxEdge;
-    return key + QLatin1Char('|') + QString::number(effectiveEdge);
+    return key + QLatin1Char('|') + QString::number(maxEdge == 0 ? 2560U : maxEdge);
 }
 
-/// 后台极速解码单张高清预览（快格式直出内存像素，慢格式已知哈希零原图读盘，支持任务取消）。
 [[nodiscard]] QImage decodeRustPreviewToImage(const QString& absPath, const QString& cacheRoot,
                                               uint32_t maxEdge = 2560,
                                               MediaLoadState* outState = nullptr,

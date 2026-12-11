@@ -110,13 +110,14 @@ private:
     }
 
     static std::mutex& registryMutex() {
-        static std::mutex s_mutex;
-        return s_mutex;
+        // 永生堆单例，防止进程退出期静态析构顺序与滞留后台线程竞态 UAF
+        static auto* s_mutex = new std::mutex();
+        return *s_mutex;
     }
 
     static QHash<uint64_t, std::shared_ptr<Gate>>& registryMap() {
-        static QHash<uint64_t, std::shared_ptr<Gate>> s_map;
-        return s_map;
+        static auto* s_map = new QHash<uint64_t, std::shared_ptr<Gate>>();
+        return *s_map;
     }
 
     uint64_t m_id = 0;

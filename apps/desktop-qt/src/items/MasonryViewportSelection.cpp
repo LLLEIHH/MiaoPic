@@ -4,70 +4,63 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace miaopic {
 
-namespace {
-constexpr double kMarqueeDragThresholdPx = 4.0;
-constexpr double kCardDragThresholdPx = 8.0;
-}  // namespace
-
 int MasonryViewportItem::smallestIndexInSet(const QSet<int>& set) noexcept {
-    if (set.isEmpty()) {
-        return -1;
-    }
-    int best = *set.constBegin();
-    for (int idx : set) {
-        if (idx < best) {
-            best = idx;
-        }
-    }
-    return best;
+    return set.isEmpty() ? -1 : *std::min_element(set.constBegin(), set.constEnd());
+}
+
+void MasonryViewportItem::selectSingle(int itemIndex) {
+    applySelectionSet(QSet<int>{itemIndex}, itemIndex);
+}
+
+void MasonryViewportItem::clearMarqueeState() {
+    m_marqueeActive = false;
+    m_marqueeRect = QRectF();
+    emit marqueeChanged();
+}
+
+void MasonryViewportItem::resetDragInteraction() {
+    // 仅重置交互态
+    const bool wasCardDragging = (m_dragMode == DragMode::CardDrag);
+    m_pressing = false;
+    m_rightPressing = false;
+    m_pressHitIndex = -1;
+    m_rightPressHitIndex = -1;
+    m_dragMode = DragMode::None;
+    m_preDragSelection.clear();
+    if (m_marqueeActive) clearMarqueeState();
+    if (wasCardDragging) emit cardDragCancelled();
 }
 
 void MasonryViewportItem::setSelectedIndex(int idx) {
     if (idx < 0) {
         clearSelection();
-        return;
+    } else if (idx < totalCount()) {
+        selectSingle(idx);
     }
-    if (idx >= totalCount()) {
-        return;
-    }
-    QSet<int> next;
-    next.insert(idx);
-    applySelectionSet(next, idx);
 }
 
 QVariantList MasonryViewportItem::selectedIndices() const {
-    QVector<int> sorted;
-    sorted.reserve(m_selectedIndices.size());
-    for (int idx : m_selectedIndices) {
-        sorted.append(idx);
-    }
+    QVector<int> sorted(m_selectedIndices.cbegin(), m_selectedIndices.cend());
     std::sort(sorted.begin(), sorted.end());
     QVariantList out;
     out.reserve(sorted.size());
-    for (int idx : sorted) {
-        out.append(idx);
-    }
+    for (int idx : sorted) out.append(idx);
     return out;
 }
 
-void MasonryViewportItem::clearSelection() {
-    applySelectionSet({}, -1);
-}
-
 void MasonryViewportItem::selectAll() {
-    if (!m_buffer || m_buffer->totalCount() == 0) {
+    const int n = totalCount();
+    if (n <= 0) {
         clearSelection();
         return;
     }
-    const int n = static_cast<int>(m_buffer->totalCount());
     QSet<int> next;
     next.reserve(n);
-    for (int i = 0; i < n; ++i) {
-        next.insert(i);
-    }
+    for (int i = 0; i < n; ++i) next.insert(i);
     applySelectionSet(next, 0);
 }
 
@@ -76,8 +69,7 @@ void MasonryViewportItem::selectIndices(const QVariantList& indices) {
     QSet<int> next;
     int primary = -1;
     for (const QVariant& v : indices) {
-        const int idx = v.toInt();
-        if (idx >= 0 && idx < limit) {
+        if (const int idx = v.toInt(); idx >= 0 && idx < limit) {
             next.insert(idx);
             primary = idx;
         }
@@ -86,70 +78,32 @@ void MasonryViewportItem::selectIndices(const QVariantList& indices) {
 }
 
 void MasonryViewportItem::toggleCardSelection(int itemIndex) {
-    if (itemIndex < 0 || itemIndex >= totalCount()) {
-        return;
-    }
+    if (itemIndex < 0 || itemIndex >= totalCount()) return;
     QSet<int> next = m_selectedIndices;
-    int primary = m_selectedIndex;
-    if (next.contains(itemIndex)) {
-        next.remove(itemIndex);
-        primary = smallestIndexInSet(next);
-    } else {
-        next.insert(itemIndex);
-        primary = itemIndex;
-    }
-    applySelectionSet(next, primary);
-}
-
-bool MasonryViewportItem::isPointInCardCheckbox(int itemIndex, double localX,
-                                                double localY) const noexcept {
-    if (!m_buffer || itemIndex < 0) {
-        return false;
-    }
-    const auto cards = m_buffer->cards();
-    const auto idx = static_cast<size_t>(itemIndex);
-    if (idx >= cards.size()) {
-        return false;
-    }
-    const LayoutCard& c = cards[idx];
-    if (c.w < 44.0f || c.h < 44.0f) {
-        return false;
-    }
-    const double cx = localX - static_cast<double>(c.x);
-    const double cy = (localY + m_scrollY - m_topPadding) - static_cast<double>(c.y);
-    // 左上角 22×22 勾选框位于 [8..30, 8..30]，命中区扩至 [0..34, 0..34] 便于连续多选勾选
-    return cx >= 0.0 && cx <= 34.0 && cy >= 0.0 && cy <= 34.0;
+    const bool removed = next.remove(itemIndex);
+    if (!removed) next.insert(itemIndex);
+    applySelectionSet(next, removed ? smallestIndexInSet(next) : itemIndex);
 }
 
 void MasonryViewportItem::applySelectionSet(const QSet<int>& next, int primaryIndex) {
     const bool setChanged = (next != m_selectedIndices);
     const bool primaryChanged = (primaryIndex != m_selectedIndex);
-    if (!setChanged && !primaryChanged) {
-        return;
-    }
+    if (!setChanged && !primaryChanged) return;
 
     // 仅遍历当前活跃卡片 O(visible)，避免全选 10 万项时 O(N) 哈希探测卡顿
     for (auto it = m_activeCards.cbegin(); it != m_activeCards.cend(); ++it) {
-        if (it.value() == nullptr) {
-            continue;
-        }
+        QQuickItem* item = it.value().item;
         const int idx = static_cast<int>(it.key());
-        const bool wasSel = m_selectedIndices.contains(idx);
-        const bool nowSel = next.contains(idx);
-        if (wasSel != nowSel) {
-            ensureCardPropCache(it.value());
-            writeCardProp(it.value(), m_cardProps.isSelected, "isSelected", nowSel);
+        if (item && m_selectedIndices.contains(idx) != next.contains(idx)) {
+            ensureCardPropCache(item);
+            writeCardProp(item, CardProp::IsSelected, next.contains(idx));
         }
     }
 
     m_selectedIndices = next;
     m_selectedIndex = primaryIndex;
-    if (primaryChanged) {
-        emit selectedIndexChanged();
-    }
-    if (setChanged || primaryChanged) {
-        emit selectionChanged();
-    }
+    if (primaryChanged) emit selectedIndexChanged();
+    emit selectionChanged();
 }
 
 void MasonryViewportItem::mousePressEvent(QMouseEvent* event) {
@@ -159,14 +113,12 @@ void MasonryViewportItem::mousePressEvent(QMouseEvent* event) {
     }
     if (event->button() == Qt::RightButton) {
         const QPointF pos = event->position();
-        const int hit = m_index->hitTest(m_buffer->cards(), pos.x(), pos.y() + m_scrollY - m_topPadding);
+        const int hit = hitTestAt(pos);
         if (hit >= 0) {
             if (m_selectedIndices.contains(hit)) {
                 applySelectionSet(m_selectedIndices, hit);
             } else {
-                QSet<int> single;
-                single.insert(hit);
-                applySelectionSet(single, hit);
+                selectSingle(hit);
             }
             m_rightPressing = true;
             m_rightPressHitIndex = hit;
@@ -186,11 +138,9 @@ void MasonryViewportItem::mousePressEvent(QMouseEvent* event) {
     m_pressing = true;
     m_dragMode = DragMode::None;
     m_pressPos = event->position();
-    m_pressLogicalY = m_pressPos.y() + m_scrollY - m_topPadding;
+    m_pressLogicalY = toLogicalY(m_pressPos.y());
     m_pressModifiers = event->modifiers();
-    m_pressHitIndex = m_index->hitTest(m_buffer->cards(), m_pressPos.x(), m_pressLogicalY);
-    m_pressOnCheckbox =
-        (m_pressHitIndex >= 0) && isPointInCardCheckbox(m_pressHitIndex, m_pressPos.x(), m_pressPos.y());
+    m_pressHitIndex = hitTestAt(m_pressPos);
     m_preDragSelection = m_selectedIndices;
     event->accept();
 }
@@ -200,38 +150,25 @@ void MasonryViewportItem::mouseMoveEvent(QMouseEvent* event) {
         QQuickItem::mouseMoveEvent(event);
         return;
     }
-    if (m_pressOnCheckbox) {
-        event->accept();
-        return;
-    }
 
     const QPointF cur = event->position();
-    const double dx = std::abs(cur.x() - m_pressPos.x());
-    const double dy = std::abs(cur.y() - m_pressPos.y());
-
     if (m_dragMode == DragMode::None) {
         const bool forceMarquee =
             m_pressHitIndex < 0 || m_pressModifiers.testFlag(Qt::ShiftModifier);
+        const double threshold = forceMarquee ? 4.0 : 8.0;
+        if (std::abs(cur.x() - m_pressPos.x()) < threshold &&
+            std::abs(cur.y() - m_pressPos.y()) < threshold) {
+            event->accept();
+            return;
+        }
         if (forceMarquee) {
-            if (dx < kMarqueeDragThresholdPx && dy < kMarqueeDragThresholdPx) {
-                event->accept();
-                return;
-            }
             m_dragMode = DragMode::Marquee;
             m_marqueeActive = true;
         } else {
-            if (dx < kCardDragThresholdPx && dy < kCardDragThresholdPx) {
-                event->accept();
-                return;
-            }
             m_dragMode = DragMode::CardDrag;
-            if (!m_selectedIndices.contains(m_pressHitIndex)) {
-                QSet<int> single;
-                single.insert(m_pressHitIndex);
-                applySelectionSet(single, m_pressHitIndex);
-            }
-            const QPointF scenePos = mapToScene(cur);
-            emit cardDragStarted(selectedIndices(), scenePos.x(), scenePos.y());
+            if (!m_selectedIndices.contains(m_pressHitIndex)) selectSingle(m_pressHitIndex);
+            const QPointF s = mapToScene(cur);
+            emit cardDragStarted(selectedIndices(), s.x(), s.y());
             event->accept();
             return;
         }
@@ -240,22 +177,20 @@ void MasonryViewportItem::mouseMoveEvent(QMouseEvent* event) {
     if (m_dragMode == DragMode::Marquee) {
         const QPointF clamped(std::clamp(cur.x(), 0.0, width()),
                               std::clamp(cur.y(), 0.0, height()));
-        const double pressViewportY =
+        const double pressVpY =
             std::clamp(m_pressLogicalY - m_scrollY + m_topPadding, 0.0, height());
-        m_marqueeRect =
-            QRectF(QPointF(m_pressPos.x(), pressViewportY), clamped).normalized();
+        m_marqueeRect = QRectF(QPointF(m_pressPos.x(), pressVpY), clamped).normalized();
         emit marqueeChanged();
 
-        const double curLogicalY = clamped.y() + m_scrollY - m_topPadding;
         m_index->queryRect(m_buffer->cards(), m_pressPos.x(), m_pressLogicalY, clamped.x(),
-                           curLogicalY, m_marqueeScratch);
+                           toLogicalY(clamped.y()), m_marqueeScratch);
 
         QSet<int> next =
             m_pressModifiers.testFlag(Qt::ControlModifier) ? m_preDragSelection : QSet<int>{};
         int primary = m_selectedIndex;
         for (uint32_t idx : m_marqueeScratch) {
-            next.insert(static_cast<int>(idx));
             primary = static_cast<int>(idx);
+            next.insert(primary);
         }
         if (next.isEmpty()) {
             primary = -1;
@@ -268,27 +203,26 @@ void MasonryViewportItem::mouseMoveEvent(QMouseEvent* event) {
     }
 
     if (m_dragMode == DragMode::CardDrag) {
-        const QPointF scenePos = mapToScene(cur);
-        emit cardDragMoved(scenePos.x(), scenePos.y());
+        const QPointF s = mapToScene(cur);
+        emit cardDragMoved(s.x(), s.y());
         event->accept();
     }
 }
 
 void MasonryViewportItem::mouseReleaseEvent(QMouseEvent* event) {
     if (event->button() == Qt::RightButton && m_rightPressing) {
-        const int pressedHit = m_rightPressHitIndex;
-        const QPointF pressPos = m_rightPressPos;
+        const int pressedHit = std::exchange(m_rightPressHitIndex, -1);
         m_rightPressing = false;
-        m_rightPressHitIndex = -1;
         if (m_buffer && m_index && pressedHit >= 0) {
             const QPointF pos = event->position();
-            int hit = m_index->hitTest(m_buffer->cards(), pos.x(), pos.y() + m_scrollY - m_topPadding);
-            if (hit < 0 && std::hypot(pos.x() - pressPos.x(), pos.y() - pressPos.y()) <= 12.0) {
+            int hit = hitTestAt(pos);
+            if (hit < 0 && std::hypot(pos.x() - m_rightPressPos.x(),
+                                      pos.y() - m_rightPressPos.y()) <= 12.0) {
                 hit = pressedHit;
             }
             if (hit >= 0) {
-                const QPointF scenePos = mapToScene(pos);
-                emit cardContextMenuRequested(hit, pos.x(), pos.y(), scenePos.x(), scenePos.y());
+                const QPointF s = mapToScene(pos);
+                emit cardContextMenuRequested(hit, pos.x(), pos.y(), s.x(), s.y());
             }
         }
         event->accept();
@@ -299,68 +233,36 @@ void MasonryViewportItem::mouseReleaseEvent(QMouseEvent* event) {
         return;
     }
 
-    const DragMode finishedMode = m_dragMode;
-    const bool pressedCheckbox = m_pressOnCheckbox;
+    const DragMode finishedMode = std::exchange(m_dragMode, DragMode::None);
     m_pressing = false;
-    m_pressOnCheckbox = false;
-    m_dragMode = DragMode::None;
-
-    if (pressedCheckbox && m_pressHitIndex >= 0) {
-        const QPointF relPos = event->position();
-        const double dist = std::hypot(relPos.x() - m_pressPos.x(), relPos.y() - m_pressPos.y());
-        if (dist <= 28.0 || isPointInCardCheckbox(m_pressHitIndex, relPos.x(), relPos.y())) {
-            toggleCardSelection(m_pressHitIndex);
-        }
-        event->accept();
-        return;
-    }
 
     if (finishedMode == DragMode::Marquee) {
-        m_marqueeActive = false;
-        m_marqueeRect = QRectF();
-        emit marqueeChanged();
+        clearMarqueeState();
         event->accept();
         return;
     }
-
     if (finishedMode == DragMode::CardDrag) {
-        const QPointF scenePos = mapToScene(event->position());
-        emit cardDragFinished(scenePos.x(), scenePos.y());
+        const QPointF s = mapToScene(event->position());
+        emit cardDragFinished(s.x(), s.y());
         event->accept();
         return;
     }
 
-    // 普通点击（未达到拖拽阈值）：单击 / Ctrl 增减 / Shift 连选
     const int hit = m_pressHitIndex;
     if (hit < 0) {
-        if (!m_pressModifiers.testFlag(Qt::ControlModifier)) {
-            clearSelection();
-        }
+        if (!m_pressModifiers.testFlag(Qt::ControlModifier)) clearSelection();
     } else if (m_pressModifiers.testFlag(Qt::ControlModifier)) {
-        QSet<int> next = m_selectedIndices;
-        int primary = m_selectedIndex;
-        if (next.contains(hit)) {
-            next.remove(hit);
-            primary = smallestIndexInSet(next);
-        } else {
-            next.insert(hit);
-            primary = hit;
-        }
-        applySelectionSet(next, primary);
+        toggleCardSelection(hit);
     } else if (m_pressModifiers.testFlag(Qt::ShiftModifier) && m_selectedIndex >= 0) {
-        const int lo = std::min(m_selectedIndex, hit);
-        const int hi = std::max(m_selectedIndex, hit);
         QSet<int> next = m_selectedIndices;
-        for (int i = lo; i <= hi; ++i) {
+        for (int i = std::min(m_selectedIndex, hit), hi = std::max(m_selectedIndex, hit); i <= hi;
+             ++i) {
             next.insert(i);
         }
         applySelectionSet(next, hit);
     } else {
-        QSet<int> single;
-        single.insert(hit);
-        applySelectionSet(single, hit);
+        selectSingle(hit);
     }
-
     event->accept();
 }
 
@@ -370,8 +272,8 @@ void MasonryViewportItem::scrollToIndex(int itemIndex) {
     }
     const LayoutCard& card = m_buffer->cards()[static_cast<size_t>(itemIndex)];
     const double viewH = height() > 1.0 ? height() : 600.0;
-    const double targetY = static_cast<double>(card.y) + m_topPadding + static_cast<double>(card.h) * 0.5 - viewH * 0.5;
-    setScrollY(targetY);
+    setScrollY(static_cast<double>(card.y) + m_topPadding + static_cast<double>(card.h) * 0.5 -
+               viewH * 0.5);
     setSelectedIndex(itemIndex);
 }
 
@@ -381,13 +283,7 @@ void MasonryViewportItem::mouseDoubleClickEvent(QMouseEvent* event) {
         return;
     }
     const QPointF pos = event->position();
-    const int hit = m_index->hitTest(m_buffer->cards(), pos.x(), pos.y() + m_scrollY - m_topPadding);
-    if (hit >= 0) {
-        if (isPointInCardCheckbox(hit, pos.x(), pos.y())) {
-            toggleCardSelection(hit);
-            event->accept();
-            return;
-        }
+    if (const int hit = hitTestAt(pos); hit >= 0) {
         setSelectedIndex(hit);
         emit cardDoubleClicked(hit);
         event->accept();
@@ -397,21 +293,7 @@ void MasonryViewportItem::mouseDoubleClickEvent(QMouseEvent* event) {
 }
 
 void MasonryViewportItem::mouseUngrabEvent() {
-    m_rightPressing = false;
-    m_rightPressHitIndex = -1;
-    m_pressOnCheckbox = false;
-    if (m_pressing) {
-        const DragMode prev = m_dragMode;
-        m_pressing = false;
-        m_dragMode = DragMode::None;
-        if (prev == DragMode::Marquee) {
-            m_marqueeActive = false;
-            m_marqueeRect = QRectF();
-            emit marqueeChanged();
-        } else if (prev == DragMode::CardDrag) {
-            emit cardDragCancelled();
-        }
-    }
+    resetDragInteraction();
     QQuickItem::mouseUngrabEvent();
 }
 

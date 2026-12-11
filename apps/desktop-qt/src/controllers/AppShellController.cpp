@@ -1,33 +1,24 @@
 #include "controllers/AppShellController.h"
 
 #include <QCoreApplication>
-#include <QDir>
 #include <QEvent>
-#include <QFile>
-#include <QFileInfo>
 #include <QFont>
 #include <QGuiApplication>
-#include <QJSEngine>
-#include <QJsonDocument>
 #include <QJsonObject>
+#include <QKeyCombination>
 #include <QKeyEvent>
+#include <QKeySequence>
 #include <QMouseEvent>
 #include <QQuickItem>
 #include <QRectF>
-#include <QSaveFile>
 #include <QScreen>
-#include <QStandardPaths>
 #include <QStyleHints>
 #include <QVariantMap>
 
 #include <algorithm>
 #include <cmath>
-#include <type_traits>
 
 namespace miaopic {
-
-static_assert(!std::is_default_constructible_v<AppShellController>,
-              "QML_SINGLETON 必须不可默认构造，确保 Qt 6 调用 create() 工厂方法");
 
 namespace {
 
@@ -37,21 +28,31 @@ bool isTextInputItem(const QQuickItem* item) {
 }
 
 const QQuickItem* findFocusContainer(const QQuickItem* item) {
-    const QQuickItem* cursor = item;
-    while (cursor != nullptr) {
-        if (cursor->property("omniBarFocusContainer").toBool()) {
-            return cursor;
-        }
-        cursor = cursor->parentItem();
+    for (const QQuickItem* cur = item; cur != nullptr; cur = cur->parentItem()) {
+        if (cur->property("omniBarFocusContainer").toBool()) return cur;
     }
     return item;
 }
 
+QSize defaultPrimaryWindowSize() noexcept {
+    if (const auto* scr = QGuiApplication::primaryScreen()) {
+        return AppShellController::computeDefaultWindowSize(scr->size(), scr->devicePixelRatio(),
+                                                            scr->availableGeometry());
+    }
+    return QSize(1467, 1067);
+}
+
 }  // namespace
 
-AppShellController* AppShellController::s_instance = nullptr;
-
-AppShellController::AppShellController(QObject* parent) : QObject(parent), m_frameless(this) {
+AppShellController::AppShellController(QObject* parent)
+    : QObject(parent), m_frameless(this), m_saveDebounceTimer(this) {
+    m_saveDebounceTimer.setSingleShot(true);
+    m_saveDebounceTimer.setInterval(450);
+    connect(&m_saveDebounceTimer, &QTimer::timeout, this, [this]() {
+        if (m_saveDirty) {
+            saveState();
+        }
+    });
     connect(&m_frameless, &FramelessWindowHelper::maximizeHoveredChanged, this,
             &AppShellController::maxButtonHoveredChanged);
     connect(&m_frameless, &FramelessWindowHelper::nativeMaximizedChanged, this,
@@ -90,26 +91,19 @@ AppShellController::AppShellController(QObject* parent) : QObject(parent), m_fra
 }
 
 AppShellController::~AppShellController() {
+    m_saveDebounceTimer.stop();
+    if (m_saveDirty) {
+        saveState();
+    }
     if (m_window) {
         m_window->removeEventFilter(this);
     }
     m_frameless.detach();
 }
 
-void AppShellController::setSingletonInstance(AppShellController* instance) {
-    s_instance = instance;
-}
-
-AppShellController* AppShellController::create(QQmlEngine* qmlEngine, QJSEngine* jsEngine) {
-    Q_UNUSED(qmlEngine);
-    Q_UNUSED(jsEngine);
-    Q_ASSERT(s_instance != nullptr);
-    QJSEngine::setObjectOwnership(s_instance, QJSEngine::CppOwnership);
-    return s_instance;
-}
-
 void AppShellController::initialize(const QString& customConfigDir) {
-    m_configFilePath = resolveConfigFile(customConfigDir);
+    m_configFilePath = AppPaths::resolveConfigFile(
+        customConfigDir, QStringLiteral("ui-state.json"), QStringLiteral("v3-ui-state.json"));
     loadState();
     syncPlatformTheme();
 }
@@ -168,150 +162,41 @@ void AppShellController::attachWindow(QQuickWindow* window) {
 
 void AppShellController::setFontFamilies(const QString& uiFamily, const QString& monoFamily,
                                          bool usingBundledFont, const QString& bundledFontFile) {
+    Q_UNUSED(bundledFontFile);
     if (!uiFamily.isEmpty()) m_uiFontFamily = uiFamily;
     if (!monoFamily.isEmpty()) m_monoFontFamily = monoFamily;
     m_usingBundledFont = usingBundledFont;
-    m_bundledFontFile = bundledFontFile;
 }
 
 void AppShellController::setSidebarWidth(double width) {
-    const double clamped = std::round(std::clamp(width, kMinSidebarWidth, kMaxSidebarWidth));
-    if (clamped == m_sidebarWidth) return;
-    m_sidebarWidth = clamped;
-    emit sidebarChanged();
+    PropUtil::setAndEmit(m_sidebarWidth,
+                         std::round(std::clamp(width, kMinSidebarWidth, kMaxSidebarWidth)), this,
+                         &AppShellController::sidebarChanged);
 }
-
-void AppShellController::setSidebarCollapsed(bool collapsed) {
-    if (m_sidebarCollapsed == collapsed) return;
-    m_sidebarCollapsed = collapsed;
-    emit sidebarChanged();
-    saveState();
-}
-
-void AppShellController::setDockPinned(bool pinned) {
-    if (m_dockPinned == pinned) return;
-    m_dockPinned = pinned;
-    emit dockPinnedChanged();
-    saveState();
-}
-
-void AppShellController::setInspectorOpen(bool open) {
-    if (m_inspectorOpen == open) return;
-    m_inspectorOpen = open;
-    emit inspectorOpenChanged();
-}
-
-void AppShellController::setInspectorPinned(bool pinned) {
-    if (m_inspectorPinned == pinned) return;
-    m_inspectorPinned = pinned;
-    emit inspectorPinnedChanged();
-    saveState();
-}
-
-void AppShellController::setShowCardMeta(bool show) {
-    if (m_showCardMeta == show) return;
-    m_showCardMeta = show;
-    emit showCardMetaChanged();
-    saveState();
-}
-
-void AppShellController::setShowSubfolderContents(bool show) {
-    if (m_showSubfolderContents == show) return;
-    m_showSubfolderContents = show;
-    emit showSubfolderContentsChanged();
-    saveState();
-}
-
-void AppShellController::setHueExplorerOpen(bool open) {
-    if (m_hueExplorerOpen == open) return;
-    m_hueExplorerOpen = open;
-    emit hueExplorerOpenChanged();
-}
-
-void AppShellController::setFilterBarOpen(bool open) {
-    if (m_filterBarOpen == open) return;
-    m_filterBarOpen = open;
-    emit filterBarOpenChanged();
-}
-
 void AppShellController::setAccentPreset(const QString& preset) {
-    QString norm = QStringLiteral("orange");
-    if (preset == QStringLiteral("cobalt") || preset == QStringLiteral("emerald") ||
-        preset == QStringLiteral("mono")) {
-        norm = preset;
-    }
-    if (m_accentPreset == norm) return;
-    m_accentPreset = norm;
-    emit accentPresetChanged();
-    saveState();
+    setPersisted(m_accentPreset,
+                 PropUtil::normalizeChoice(preset, {"cobalt", "emerald", "mono"},
+                                           QStringLiteral("orange")),
+                 &AppShellController::accentPresetChanged);
 }
-
-void AppShellController::setGlassBlurEnabled(bool enabled) {
-    if (m_glassBlurEnabled == enabled) return;
-    m_glassBlurEnabled = enabled;
-    emit glassBlurEnabledChanged();
-    saveState();
-}
-
-void AppShellController::setGalleryFastScrolling(bool fast) {
-    if (m_galleryFastScrolling == fast) return;
-    m_galleryFastScrolling = fast;
-    emit galleryFastScrollingChanged();
-}
-
 void AppShellController::setLightboxDefaultBg(const QString& bg) {
-    QString norm = QStringLiteral("auto");
-    if (bg == QStringLiteral("dark") || bg == QStringLiteral("mid") ||
-        bg == QStringLiteral("light") || bg == QStringLiteral("checker")) {
-        norm = bg;
-    }
-    if (m_lightboxDefaultBg == norm) return;
-    m_lightboxDefaultBg = norm;
-    emit lightboxDefaultBgChanged();
-    saveState();
+    setPersisted(m_lightboxDefaultBg,
+                 PropUtil::normalizeChoice(bg, {"dark", "mid", "light", "checker"},
+                                           QStringLiteral("auto")),
+                 &AppShellController::lightboxDefaultBgChanged);
 }
-
-void AppShellController::setSlideshowIntervalSec(int seconds) {
-    const int clamped = std::clamp(seconds, 2, 30);
-    if (m_slideshowIntervalSec == clamped) return;
-    m_slideshowIntervalSec = clamped;
-    emit slideshowIntervalSecChanged();
-    saveState();
-}
-
 void AppShellController::setThumbMode(const QString& mode) {
-    const QString norm = (mode.trimmed().toLower() == QStringLiteral("speed"))
-                             ? QStringLiteral("speed")
-                             : QStringLiteral("quality");
-    if (m_thumbMode == norm) return;
-    m_thumbMode = norm;
-    emit thumbConfigChanged();
-    saveState();
+    setPersisted(m_thumbMode,
+                 (mode.trimmed().toLower() == QStringLiteral("speed")) ? QStringLiteral("speed")
+                                                                       : QStringLiteral("quality"),
+                 &AppShellController::thumbConfigChanged);
 }
-
 void AppShellController::setThumbGenMode(const QString& mode) {
-    const QString norm = (mode.trimmed().toLower() == QStringLiteral("on_demand"))
-                             ? QStringLiteral("on_demand")
-                             : QStringLiteral("background");
-    if (m_thumbGenMode == norm) return;
-    m_thumbGenMode = norm;
-    emit thumbConfigChanged();
-    saveState();
-}
-
-void AppShellController::setThumbDiskQuotaMb(int quotaMb) {
-    const int clamped = std::clamp(quotaMb, 512, 65536);
-    if (m_thumbDiskQuotaMb == clamped) return;
-    m_thumbDiskQuotaMb = clamped;
-    emit thumbConfigChanged();
-    saveState();
-}
-
-void AppShellController::setSyncThumbsToLibrary(bool enabled) {
-    if (m_syncThumbsToLibrary == enabled) return;
-    m_syncThumbsToLibrary = enabled;
-    emit thumbConfigChanged();
-    saveState();
+    setPersisted(m_thumbGenMode,
+                 (mode.trimmed().toLower() == QStringLiteral("on_demand"))
+                     ? QStringLiteral("on_demand")
+                     : QStringLiteral("background"),
+                 &AppShellController::thumbConfigChanged);
 }
 
 void AppShellController::refreshDisplayProfile() {
@@ -345,21 +230,107 @@ void AppShellController::resetUiDefaults() {
     setThumbGenMode(QStringLiteral("background"));
     setThumbDiskQuotaMb(4096);
     setSyncThumbsToLibrary(false);
+    if (!m_shortcutOverrides.isEmpty()) {
+        m_shortcutOverrides.clear();
+        ++m_shortcutRevision;
+        emit shortcutOverridesChanged();
+    }
     m_suppressSave = false;
     saveState();
     showToast(QStringLiteral("已恢复默认界面与浏览设置"), QStringLiteral("ok"));
 }
 
-void AppShellController::setThemeMode(const QString& mode) {
-    QString normalized = QStringLiteral("light");
-    if (mode == QStringLiteral("dark") || mode == QStringLiteral("system")) {
-        normalized = mode;
+void AppShellController::setShortcutRecording(bool v) {
+    if (PropUtil::setAndEmit(m_shortcutRecording, v, this,
+                             &AppShellController::shortcutRecordingChanged)) {
+        if (v) setAltHeld(false);
     }
+}
+
+void AppShellController::setShortcutOverride(const QString& actionId, const QString& sequence) {
+    const QString id = actionId.trimmed();
+    if (id.isEmpty()) return;
+    const QString trimmed = sequence.trimmed();
+    const QString canonical = trimmed.isEmpty()
+        ? QString()
+        : QKeySequence::fromString(trimmed, QKeySequence::PortableText)
+              .toString(QKeySequence::PortableText);
+    if (canonical.isEmpty()) {
+        resetShortcutOverride(id);
+        return;
+    }
+    if (m_shortcutOverrides.value(id).toString() == canonical) return;
+    m_shortcutOverrides.insert(id, canonical);
+    ++m_shortcutRevision;
+    emit shortcutOverridesChanged();
+    scheduleSaveState();
+}
+
+void AppShellController::resetShortcutOverride(const QString& actionId) {
+    const QString id = actionId.trimmed();
+    if (id.isEmpty() || !m_shortcutOverrides.contains(id)) return;
+    m_shortcutOverrides.remove(id);
+    ++m_shortcutRevision;
+    emit shortcutOverridesChanged();
+    scheduleSaveState();
+}
+
+void AppShellController::resetAllShortcuts() {
+    if (m_shortcutOverrides.isEmpty()) return;
+    m_shortcutOverrides.clear();
+    ++m_shortcutRevision;
+    emit shortcutOverridesChanged();
+    saveState();
+    showToast(QStringLiteral("已恢复全部默认快捷键"), QStringLiteral("ok"));
+}
+
+QString AppShellController::resolveShortcut(const QString& actionId, const QString& fallback,
+                                            int revision) const {
+    Q_UNUSED(revision);
+    const auto it = m_shortcutOverrides.constFind(actionId);
+    if (it != m_shortcutOverrides.constEnd()) {
+        const QString v = it.value().toString().trimmed();
+        if (!v.isEmpty()) return v;
+    }
+    return fallback;
+}
+
+QString AppShellController::formatKeyEventSequence(int key, int modifiers) const {
+    if (key == 0 || key == Qt::Key_unknown || key == Qt::Key_Control || key == Qt::Key_Shift ||
+        key == Qt::Key_Alt || key == Qt::Key_Meta || key == Qt::Key_AltGr ||
+        key == Qt::Key_CapsLock || key == Qt::Key_NumLock || key == Qt::Key_ScrollLock) {
+        return QString();
+    }
+
+    Qt::KeyboardModifiers mods = Qt::KeyboardModifiers(modifiers) &
+        (Qt::ControlModifier | Qt::ShiftModifier | Qt::AltModifier | Qt::MetaModifier);
+
+    int normalizedKey = key;
+    if (normalizedKey == Qt::Key_Backtab) {
+        normalizedKey = Qt::Key_Tab;
+        mods |= Qt::ShiftModifier;
+    }
+
+    const bool isAsciiAlpha = (normalizedKey >= Qt::Key_A && normalizedKey <= Qt::Key_Z);
+    const bool isAsciiDigit = (normalizedKey >= Qt::Key_0 && normalizedKey <= Qt::Key_9);
+    const bool isAsciiPunct =
+        (normalizedKey >= 0x21 && normalizedKey <= 0x7E && !isAsciiAlpha && !isAsciiDigit);
+    if (isAsciiPunct && mods == Qt::ShiftModifier) {
+        mods &= ~Qt::ShiftModifier;
+    }
+
+    const QKeySequence seq(QKeyCombination(mods, Qt::Key(normalizedKey)));
+    return seq.toString(QKeySequence::PortableText);
+}
+
+void AppShellController::setThemeMode(const QString& mode) {
+    const QString normalized =
+        PropUtil::normalizeChoice(mode, {"dark", "system"}, QStringLiteral("light"));
     if (m_themeMode == normalized) return;
     m_themeMode = normalized;
     syncPlatformTheme();
     emit themeChanged();
-    saveState();
+    scheduleSaveState();
 }
 
 bool AppShellController::isDarkTheme() const noexcept {
@@ -400,55 +371,23 @@ void AppShellController::setActivePage(const QString& page) {
 }
 
 void AppShellController::setActiveViewMode(const QString& mode) {
-    QString normalized = QStringLiteral("masonry");
-    if (mode == QStringLiteral("grid") || mode == QStringLiteral("adaptive")) {
-        normalized = mode;
-    }
-    if (m_activeViewMode == normalized) return;
-    m_activeViewMode = normalized;
-    emit activeViewModeChanged();
-    saveState();
-}
-
-void AppShellController::setGalleryColumns(int cols) {
-    const int clamped = std::clamp(cols, kMinGalleryColumns, kMaxGalleryColumns);
-    if (m_galleryColumns == clamped) return;
-    m_galleryColumns = clamped;
-    emit galleryColumnsChanged();
-    saveState();
+    setPersisted(m_activeViewMode,
+                 PropUtil::normalizeChoice(mode, {"grid", "adaptive"}, QStringLiteral("masonry")),
+                 &AppShellController::activeViewModeChanged);
 }
 
 void AppShellController::refreshTextEngineSummary() {
-    if (m_usingBundledFont) {
-        m_textEngineSummary = QStringLiteral("%1 VF (SIL OFL 1.1 · Mac 线性光 R8 图集)")
-                                  .arg(m_uiFontFamily);
-    } else {
-        m_textEngineSummary = QStringLiteral("%1 (系统回退 · Mac 线性光 R8 图集)").arg(m_uiFontFamily);
-    }
+    m_textEngineSummary =
+        (m_usingBundledFont ? QStringLiteral("%1 VF (SIL OFL 1.1 · Mac 线性光 R8 图集)")
+                            : QStringLiteral("%1 (系统回退 · Mac 线性光 R8 图集)"))
+            .arg(m_uiFontFamily);
     emit textEngineSummaryChanged();
 }
 
-void AppShellController::toggleSidebar() { setSidebarCollapsed(!m_sidebarCollapsed); }
-void AppShellController::toggleInspector() { setInspectorOpen(!m_inspectorOpen); }
-void AppShellController::toggleInspectorPinned() { setInspectorPinned(!m_inspectorPinned); }
-void AppShellController::toggleShowCardMeta() { setShowCardMeta(!m_showCardMeta); }
-void AppShellController::toggleShowSubfolderContents() {
-    setShowSubfolderContents(!m_showSubfolderContents);
-}
-void AppShellController::toggleHueExplorer() { setHueExplorerOpen(!m_hueExplorerOpen); }
-void AppShellController::toggleFilterBar() { setFilterBarOpen(!m_filterBarOpen); }
-void AppShellController::toggleTheme() {
-    setThemeMode(isDarkTheme() ? QStringLiteral("light") : QStringLiteral("dark"));
-}
-void AppShellController::toggleDockPinned() { setDockPinned(!m_dockPinned); }
-
 void AppShellController::toggleRating(int stars) {
     const int clamped = std::clamp(stars, 0, 5);
-    const int next = (m_activeRating == clamped) ? 0 : clamped;
-    if (m_activeRating != next) {
-        m_activeRating = next;
-        emit activeRatingChanged();
-    }
+    PropUtil::setAndEmit(m_activeRating, (m_activeRating == clamped) ? 0 : clamped, this,
+                         &AppShellController::activeRatingChanged);
 }
 
 void AppShellController::showToast(const QString& text, const QString& tone) {
@@ -465,28 +404,12 @@ void AppShellController::showDockNotice(const QString& text) {
     emit dockNoticeChanged();
 }
 
-void AppShellController::requestCanvasFocus() {
-    emit canvasFocusRequested();
-}
-
-void AppShellController::minimizeWindow() {
-    if (m_window) {
-        m_window->showMinimized();
-    }
-}
-
 double AppShellController::windowDpr() const noexcept {
-    if (m_window) {
-        const qreal dpr = m_window->effectiveDevicePixelRatio();
-        if (dpr > 0.25) {
-            return static_cast<double>(dpr);
-        }
+    if (m_window && m_window->effectiveDevicePixelRatio() > 0.25) {
+        return static_cast<double>(m_window->effectiveDevicePixelRatio());
     }
-    if (const auto* scr = QGuiApplication::primaryScreen()) {
-        const qreal dpr = scr->devicePixelRatio();
-        if (dpr > 0.25) {
-            return static_cast<double>(dpr);
-        }
+    if (const auto* scr = QGuiApplication::primaryScreen(); scr && scr->devicePixelRatio() > 0.25) {
+        return static_cast<double>(scr->devicePixelRatio());
     }
     return 1.5;
 }
@@ -516,31 +439,11 @@ QSize AppShellController::computeDefaultWindowSize(const QSize& screenLogicalSiz
     return QSize(w, h);
 }
 
-int AppShellController::defaultWindowWidth() const noexcept {
-    if (const auto* scr = QGuiApplication::primaryScreen()) {
-        return computeDefaultWindowSize(scr->size(), scr->devicePixelRatio(),
-                                        scr->availableGeometry())
-            .width();
-    }
-    return 1467;
-}
-
-int AppShellController::defaultWindowHeight() const noexcept {
-    if (const auto* scr = QGuiApplication::primaryScreen()) {
-        return computeDefaultWindowSize(scr->size(), scr->devicePixelRatio(),
-                                        scr->availableGeometry())
-            .height();
-    }
-    return 1067;
-}
+int AppShellController::defaultWindowWidth() const noexcept { return defaultPrimaryWindowSize().width(); }
+int AppShellController::defaultWindowHeight() const noexcept { return defaultPrimaryWindowSize().height(); }
 
 void AppShellController::toggleMaximizeWindow() {
-    if (!m_window) {
-        return;
-    }
-    if (m_frameless.toggleMaximizeNative()) {
-        return;
-    }
+    if (!m_window || m_frameless.toggleMaximizeNative()) return;
     if (windowMaximized()) {
         m_window->showNormal();
     } else {
@@ -548,31 +451,16 @@ void AppShellController::toggleMaximizeWindow() {
     }
 }
 
-void AppShellController::closeWindow() {
-    if (m_window) {
-        m_window->close();
-    }
-}
-
-void AppShellController::setTitleBarHeight(double logicalHeight) {
-    m_frameless.setTitleBarHeight(logicalHeight);
-}
-
-void AppShellController::setMaximizeButtonRect(double x, double y, double w, double h) {
-    m_frameless.setMaximizeButtonRect(QRectF(x, y, w, h));
-}
-
 void AppShellController::setTitleBarInteractiveRects(const QVariantList& rects) {
     QVector<QRectF> parsed;
     parsed.reserve(rects.size());
     for (const QVariant& v : rects) {
         const QVariantMap m = v.toMap();
-        const double x = m.value(QStringLiteral("x")).toDouble();
-        const double y = m.value(QStringLiteral("y")).toDouble();
         const double w = m.value(QStringLiteral("w")).toDouble();
         const double h = m.value(QStringLiteral("h")).toDouble();
         if (w > 0.0 && h > 0.0) {
-            parsed.append(QRectF(x, y, w, h));
+            parsed.append(QRectF(m.value(QStringLiteral("x")).toDouble(),
+                                 m.value(QStringLiteral("y")).toDouble(), w, h));
         }
     }
     m_frameless.setInteractiveRects(parsed);
@@ -605,6 +493,21 @@ bool AppShellController::eventFilter(QObject* watched, QEvent* event) {
             }
             case QEvent::KeyPress: {
                 const auto* keyEvent = static_cast<QKeyEvent*>(event);
+                if (m_shortcutRecording) {
+                    if (keyEvent->isAutoRepeat()) return true;
+                    const Qt::KeyboardModifiers mods = keyEvent->modifiers() &
+                        (Qt::ControlModifier | Qt::ShiftModifier | Qt::AltModifier | Qt::MetaModifier);
+                    if (keyEvent->key() == Qt::Key_Escape && mods == Qt::NoModifier) {
+                        emit shortcutRecordCancelled();
+                        return true;
+                    }
+                    const QString seq =
+                        formatKeyEventSequence(keyEvent->key(), static_cast<int>(keyEvent->modifiers()));
+                    if (!seq.isEmpty()) {
+                        emit shortcutKeyCaptured(seq);
+                    }
+                    return true;
+                }
                 if (keyEvent->key() == Qt::Key_Alt) {
                     setAltHeld(true);
                 }
@@ -612,6 +515,9 @@ bool AppShellController::eventFilter(QObject* watched, QEvent* event) {
             }
             case QEvent::KeyRelease: {
                 const auto* keyEvent = static_cast<QKeyEvent*>(event);
+                if (m_shortcutRecording) {
+                    return true;
+                }
                 if (keyEvent->key() == Qt::Key_Alt) {
                     setAltHeld(false);
                 }
@@ -631,148 +537,109 @@ bool AppShellController::eventFilter(QObject* watched, QEvent* event) {
 }
 
 void AppShellController::setAltHeld(bool held) {
-    if (m_altHeld != held) {
-        m_altHeld = held;
-        emit altHeldChanged();
-    }
+    PropUtil::setAndEmit(m_altHeld, held, this, &AppShellController::altHeldChanged);
 }
 
 void AppShellController::blurActiveTextInput() {
-    if (!m_window) {
-        return;
-    }
-    QQuickItem* focused = m_window->activeFocusItem();
-    if (isTextInputItem(focused)) {
+    if (!m_window) return;
+    if (QQuickItem* focused = m_window->activeFocusItem(); isTextInputItem(focused)) {
         focused->setFocus(false);
         emit canvasFocusRequested();
     }
 }
 
 void AppShellController::blurTextInputIfOutside(const QPointF& scenePos) {
-    if (!m_window) {
-        return;
-    }
+    if (!m_window) return;
     QQuickItem* focused = m_window->activeFocusItem();
-    if (!isTextInputItem(focused)) {
-        return;
-    }
-    const QQuickItem* container = findFocusContainer(focused);
-    if (container == nullptr) {
-        return;
-    }
-    const QPointF localPos = container->mapFromScene(scenePos);
-    if (!container->contains(localPos)) {
+    const QQuickItem* container = isTextInputItem(focused) ? findFocusContainer(focused) : nullptr;
+    if (container != nullptr && !container->contains(container->mapFromScene(scenePos))) {
         focused->setFocus(false);
         emit canvasFocusRequested();
     }
 }
 
-QString AppShellController::resolveConfigFile(const QString& customConfigDir) const {
-    if (!customConfigDir.isEmpty()) return QDir(customConfigDir).filePath(QStringLiteral("ui-state.json"));
-    const QString envDir = qEnvironmentVariable("MIAOPIC_CONFIG_DIR");
-    if (!envDir.isEmpty()) return QDir(envDir).filePath(QStringLiteral("ui-state.json"));
+void AppShellController::loadState() {
+    const QJsonObject obj = JsonStore::readObject(m_configFilePath);
+    if (obj.isEmpty()) return;
+    auto bVal = [&](const char* k, bool def) { return obj.value(QLatin1String(k)).toBool(def); };
+    auto iVal = [&](const char* k, int def, int lo, int hi) {
+        return std::clamp(obj.value(QLatin1String(k)).toInt(def), lo, hi);
+    };
+    auto choice = [&](const char* k, std::initializer_list<const char*> opts, const char* def) {
+        return PropUtil::normalizeChoice(obj.value(QLatin1String(k)).toString(), opts,
+                                         QString::fromLatin1(def));
+    };
 
-    QDir probe(QCoreApplication::applicationDirPath());
-    for (int depth = 0; depth < 7; ++depth) {
-        if (QDir(probe.filePath(QStringLiteral("v3"))).exists()) {
-            return probe.filePath(QStringLiteral(".app-config/v3-ui-state.json"));
+    m_sidebarWidth = std::round(std::clamp(
+        obj.value(QStringLiteral("sidebarWidth")).toDouble(kDefaultSidebarWidth), kMinSidebarWidth,
+        kMaxSidebarWidth));
+    m_sidebarCollapsed = bVal("sidebarCollapsed", false);
+    m_dockPinned = bVal("dockPinned", true);
+    m_inspectorPinned = bVal("inspectorPinned", false);
+    m_showCardMeta = bVal("showCardMeta", true);
+    m_showSubfolderContents = bVal("showSubfolderContents", true);
+    m_themeMode = choice("themeMode", {"dark", "system"}, "light");
+    m_activeViewMode = choice("activeViewMode", {"grid", "adaptive"}, "masonry");
+    m_galleryColumns = iVal("galleryColumns", 5, kMinGalleryColumns, kMaxGalleryColumns);
+    m_accentPreset = choice("accentPreset", {"cobalt", "emerald", "mono"}, "orange");
+    m_glassBlurEnabled = bVal("glassBlurEnabled", true);
+    m_lightboxDefaultBg = choice("lightboxDefaultBg", {"dark", "mid", "light", "checker"}, "auto");
+    m_slideshowIntervalSec = iVal("slideshowIntervalSec", 3, 2, 30);
+    m_thumbMode = choice("thumbMode", {"speed"}, "quality");
+    m_thumbGenMode = choice("thumbGenMode", {"on_demand"}, "background");
+    m_thumbDiskQuotaMb = iVal("thumbDiskQuotaMb", 4096, 512, 65536);
+    m_syncThumbsToLibrary = bVal("syncThumbsToLibrary", false);
+    m_shortcutOverrides.clear();
+    const QJsonObject scObj = obj.value(QStringLiteral("shortcutOverrides")).toObject();
+    for (auto it = scObj.constBegin(); it != scObj.constEnd(); ++it) {
+        const QString k = it.key().trimmed();
+        const QString v = QKeySequence::fromString(it.value().toString().trimmed(),
+                                                   QKeySequence::PortableText)
+                              .toString(QKeySequence::PortableText);
+        if (!k.isEmpty() && !v.isEmpty()) {
+            m_shortcutOverrides.insert(k, v);
         }
-        if (!probe.cdUp()) break;
     }
-    const QString appData = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
-    if (!appData.isEmpty()) {
-        return QDir(appData).filePath(QStringLiteral("v3-ui-state.json"));
-    }
-    return QDir::home().filePath(QStringLiteral(".miaopic/v3-ui-state.json"));
 }
 
-void AppShellController::loadState() {
-    if (m_configFilePath.isEmpty()) return;
-    QFile f(m_configFilePath);
-    if (!f.open(QIODevice::ReadOnly)) return;
-    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
-    if (!doc.isObject()) return;
-
-    const QJsonObject obj = doc.object();
-    m_sidebarWidth = std::round(
-        std::clamp(obj.value(QStringLiteral("sidebarWidth")).toDouble(kDefaultSidebarWidth),
-                   kMinSidebarWidth, kMaxSidebarWidth));
-    m_sidebarCollapsed = obj.value(QStringLiteral("sidebarCollapsed")).toBool(false);
-    m_dockPinned = obj.value(QStringLiteral("dockPinned")).toBool(true);
-    m_inspectorPinned = obj.value(QStringLiteral("inspectorPinned")).toBool(false);
-    m_showCardMeta = obj.value(QStringLiteral("showCardMeta")).toBool(true);
-    m_showSubfolderContents = obj.value(QStringLiteral("showSubfolderContents")).toBool(true);
-    const QString savedTheme = obj.value(QStringLiteral("themeMode")).toString(QStringLiteral("light"));
-    m_themeMode = (savedTheme == QStringLiteral("dark") || savedTheme == QStringLiteral("system"))
-                      ? savedTheme
-                      : QStringLiteral("light");
-    m_activeViewMode = obj.value(QStringLiteral("activeViewMode")).toString(QStringLiteral("masonry"));
-    if (m_activeViewMode != QStringLiteral("grid") &&
-        m_activeViewMode != QStringLiteral("adaptive")) {
-        m_activeViewMode = QStringLiteral("masonry");
-    }
-    m_galleryColumns =
-        std::clamp(obj.value(QStringLiteral("galleryColumns")).toInt(5), kMinGalleryColumns,
-                   kMaxGalleryColumns);
-    const QString savedAccent =
-        obj.value(QStringLiteral("accentPreset")).toString(QStringLiteral("orange"));
-    m_accentPreset = (savedAccent == QStringLiteral("cobalt") ||
-                      savedAccent == QStringLiteral("emerald") ||
-                      savedAccent == QStringLiteral("mono"))
-                         ? savedAccent
-                         : QStringLiteral("orange");
-    m_glassBlurEnabled = obj.value(QStringLiteral("glassBlurEnabled")).toBool(true);
-    const QString savedLbBg =
-        obj.value(QStringLiteral("lightboxDefaultBg")).toString(QStringLiteral("auto"));
-    m_lightboxDefaultBg = (savedLbBg == QStringLiteral("dark") ||
-                           savedLbBg == QStringLiteral("mid") ||
-                           savedLbBg == QStringLiteral("light") ||
-                           savedLbBg == QStringLiteral("checker"))
-                              ? savedLbBg
-                              : QStringLiteral("auto");
-    m_slideshowIntervalSec =
-        std::clamp(obj.value(QStringLiteral("slideshowIntervalSec")).toInt(3), 2, 30);
-    const QString savedThumbMode =
-        obj.value(QStringLiteral("thumbMode")).toString(QStringLiteral("quality"));
-    m_thumbMode = (savedThumbMode == QStringLiteral("speed")) ? QStringLiteral("speed")
-                                                              : QStringLiteral("quality");
-    const QString savedGenMode =
-        obj.value(QStringLiteral("thumbGenMode")).toString(QStringLiteral("background"));
-    m_thumbGenMode = (savedGenMode == QStringLiteral("on_demand"))
-                         ? QStringLiteral("on_demand")
-                         : QStringLiteral("background");
-    m_thumbDiskQuotaMb =
-        std::clamp(obj.value(QStringLiteral("thumbDiskQuotaMb")).toInt(4096), 512, 65536);
-    m_syncThumbsToLibrary = obj.value(QStringLiteral("syncThumbsToLibrary")).toBool(false);
+void AppShellController::scheduleSaveState() {
+    if (m_suppressSave || m_configFilePath.isEmpty()) return;
+    m_saveDirty = true;
+    m_saveDebounceTimer.start();
 }
 
 void AppShellController::saveState() const {
     if (m_suppressSave || m_configFilePath.isEmpty()) return;
-    QDir().mkpath(QFileInfo(m_configFilePath).absolutePath());
-    QJsonObject obj{
-        {QStringLiteral("sidebarWidth"), m_sidebarWidth},
-        {QStringLiteral("sidebarCollapsed"), m_sidebarCollapsed},
-        {QStringLiteral("dockPinned"), m_dockPinned},
-        {QStringLiteral("inspectorPinned"), m_inspectorPinned},
-        {QStringLiteral("showCardMeta"), m_showCardMeta},
-        {QStringLiteral("showSubfolderContents"), m_showSubfolderContents},
-        {QStringLiteral("themeMode"), m_themeMode},
-        {QStringLiteral("accentPreset"), m_accentPreset},
-        {QStringLiteral("glassBlurEnabled"), m_glassBlurEnabled},
-        {QStringLiteral("lightboxDefaultBg"), m_lightboxDefaultBg},
-        {QStringLiteral("slideshowIntervalSec"), m_slideshowIntervalSec},
-        {QStringLiteral("thumbMode"), m_thumbMode},
-        {QStringLiteral("thumbGenMode"), m_thumbGenMode},
-        {QStringLiteral("thumbDiskQuotaMb"), m_thumbDiskQuotaMb},
-        {QStringLiteral("syncThumbsToLibrary"), m_syncThumbsToLibrary},
-        {QStringLiteral("activeViewMode"), m_activeViewMode},
-        {QStringLiteral("galleryColumns"), m_galleryColumns},
-    };
-    QSaveFile f(m_configFilePath);
-    if (f.open(QIODevice::WriteOnly)) {
-        f.write(QJsonDocument(obj).toJson(QJsonDocument::Indented));
-        f.commit();
+    m_saveDirty = false;
+    QJsonObject scObj;
+    for (auto it = m_shortcutOverrides.constBegin(); it != m_shortcutOverrides.constEnd(); ++it) {
+        const QString v = it.value().toString().trimmed();
+        if (!it.key().isEmpty() && !v.isEmpty()) {
+            scObj.insert(it.key(), v);
+        }
     }
+    JsonStore::writeAtomicJson(
+        m_configFilePath,
+        QJsonObject{
+            {QStringLiteral("sidebarWidth"), m_sidebarWidth},
+            {QStringLiteral("sidebarCollapsed"), m_sidebarCollapsed},
+            {QStringLiteral("dockPinned"), m_dockPinned},
+            {QStringLiteral("inspectorPinned"), m_inspectorPinned},
+            {QStringLiteral("showCardMeta"), m_showCardMeta},
+            {QStringLiteral("showSubfolderContents"), m_showSubfolderContents},
+            {QStringLiteral("themeMode"), m_themeMode},
+            {QStringLiteral("accentPreset"), m_accentPreset},
+            {QStringLiteral("glassBlurEnabled"), m_glassBlurEnabled},
+            {QStringLiteral("lightboxDefaultBg"), m_lightboxDefaultBg},
+            {QStringLiteral("slideshowIntervalSec"), m_slideshowIntervalSec},
+            {QStringLiteral("thumbMode"), m_thumbMode},
+            {QStringLiteral("thumbGenMode"), m_thumbGenMode},
+            {QStringLiteral("thumbDiskQuotaMb"), m_thumbDiskQuotaMb},
+            {QStringLiteral("syncThumbsToLibrary"), m_syncThumbsToLibrary},
+            {QStringLiteral("activeViewMode"), m_activeViewMode},
+            {QStringLiteral("galleryColumns"), m_galleryColumns},
+            {QStringLiteral("shortcutOverrides"), scObj},
+        });
 }
 
 }  // namespace miaopic

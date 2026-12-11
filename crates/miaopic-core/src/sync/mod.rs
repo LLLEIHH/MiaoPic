@@ -1,16 +1,9 @@
-//! Phase 2.3 + Phase 5：无服务端统一增量同步引擎（本地变更跟踪 + HLC + Append-only OpLog + 字段级 LWW + 流式 BLAKE3 CAS + 瘦客户端按需加载）。
-//!
-//! 严格遵守三层分离与模式边界：
-//! - **绝不同步 `.db` / `.db-wal` / `.db-shm`**，只同步设备隔离的 `oplogs/{device_id}/`、
-//!   `thumbs/` 与 `blobs/`
-//! - 支持**托管库模式（`mode = 'managed'`）**与 **NAS 共享索引库**，纯本地索引库直接返回 `ERR_INVALID_ARGS`
-//! - 瘦客户端模式（`thin_client = true`）仅拉取 OpLog 元数据与 WebP 缩略图，
-//!   原图在用户双击预览或拖出时经 [`fetch_original_on_demand`] 流式按需下载并校验 BLAKE3。
+//! 无服务端统一增量同步引擎（本地变更触发器 + HLC + OpLog + 字段级 LWW + 流式 BLAKE3 CAS + 瘦客户端按需加载）。
+//! 绝不同步 `.db` / `.db-wal` / `.db-shm`，仅支持托管库与 NAS 共享索引库。
 
 pub mod backend;
 pub mod cas;
 pub mod engine;
-pub mod export;
 pub mod hlc;
 pub mod merge;
 pub mod nas_indexed;
@@ -29,12 +22,9 @@ use crate::error::{MiaoError, MiaoResult};
 use crate::sync::backend::SyncBackend;
 use crate::sync::engine::{run_incremental_sync, SyncMode};
 
-fn db_err(e: rusqlite::Error) -> MiaoError {
-    MiaoError::Unknown(format!("同步引擎 SQLite 错误: {e}"))
-}
-
 /// 同步状态诊断快照。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SyncStatusSnapshot {
     pub is_managed_library: bool,
     pub is_nas_shared: bool,
@@ -46,7 +36,8 @@ pub struct SyncStatusSnapshot {
 }
 
 /// 单次同步执行结果报告。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SyncRunReport {
     pub device_id: String,
     pub pushed_ops: u32,
@@ -66,7 +57,8 @@ pub struct SyncRunReport {
 }
 
 /// 按需下载原图结果。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FetchOriginalOutcome {
     pub asset_id: String,
     pub abs_path: String,
@@ -76,21 +68,11 @@ pub struct FetchOriginalOutcome {
 /// 查询当前库同步就绪状态（区分托管库、NAS 共享索引库与纯本地索引库）。
 pub fn inspect_sync_status(db_path: &Path) -> MiaoResult<SyncStatusSnapshot> {
     if !db_path.is_file() {
-        return Ok(SyncStatusSnapshot {
-            is_managed_library: false,
-            is_nas_shared: false,
-            managed_root_id: None,
-            managed_root_path: None,
-            nas_root_path: None,
-            last_synced_at: 0,
-            tracked_devices: 0,
-        });
+        return Ok(SyncStatusSnapshot::default());
     }
     pool::with_ro(db_path, |db| {
-        let all_roots = roots::list(db.conn())?;
-        let managed = all_roots.into_iter().find(|r| r.mode == RootMode::Managed);
+        let managed = roots::list(db.conn())?.into_iter().find(|r| r.mode == RootMode::Managed);
         let nas_shared = crate::db::indexed_fs::nas_shared_root(db.conn())?;
-
         let (last_synced_at, tracked_devices): (i64, u32) = db
             .conn()
             .query_row(
@@ -126,8 +108,7 @@ pub fn sync_now(
     }
 
     let mode = pool::with_ro(db_path, |db| {
-        if let Some((nas_root, nas_library_id)) = crate::db::indexed_fs::nas_shared_root(db.conn())?
-        {
+        if let Some((nas_root, nas_library_id)) = crate::db::indexed_fs::nas_shared_root(db.conn())? {
             return Ok(SyncMode::NasIndexed {
                 root_id: nas_root.id,
                 root_path: nas_root.root_path,
@@ -152,42 +133,65 @@ pub fn sync_now(
     run_incremental_sync(db_path, cache_root, backend, dev, mode)
 }
 
-/// 瘦客户端按需流式拉取单张原图（双击看原图 / 拖出外部软件时触发）。
+/// 瘦客户端按需流式拉取单张原图。
 pub fn fetch_original_on_demand(
     db_path: &Path,
     backend: &dyn SyncBackend,
     asset_id: &str,
 ) -> MiaoResult<FetchOriginalOutcome> {
     let row: Option<(String, String, String, String, String)> = pool::with_ro(db_path, |db| {
-        db.conn()
+        Ok(db
+            .conn()
             .query_row(
                 "SELECT a.file_hash, a.ext, a.rel_path, r.root_path, r.mode
-                 FROM assets a
-                 JOIN library_roots r ON r.id = a.root_id
-                 WHERE a.id = ?1",
+                 FROM assets a JOIN library_roots r ON r.id = a.root_id WHERE a.id = ?1",
                 params![asset_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
-            .optional()
-            .map_err(db_err)
+            .optional()?)
     })?;
 
-    let Some((file_hash, ext, rel_path, root_path, mode)) = row else {
-        return Err(MiaoError::AssetNotFound(asset_id.to_string()));
-    };
+    let (file_hash, ext, rel_path, root_path, mode) =
+        row.ok_or_else(|| MiaoError::AssetNotFound(asset_id.to_string()))?;
     if mode != "managed" {
-        return Err(MiaoError::InvalidArgs(
-            "仅托管库素材支持瘦客户端按需拉取原图".into(),
-        ));
+        return Err(MiaoError::InvalidArgs("仅托管库素材支持瘦客户端按需拉取原图".into()));
     }
 
-    let target = PathBuf::from(&root_path).join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let target = safe_join_root(Path::new(&root_path), &rel_path)?;
     let downloaded = cas::download_blob_on_demand(backend, &file_hash, &ext, &target)?;
     Ok(FetchOriginalOutcome {
         asset_id: asset_id.to_string(),
         abs_path: target.to_string_lossy().to_string(),
         downloaded,
     })
+}
+
+/// 校验同步 `rel_path` 严格为库根内安全相对路径（拦截 `..`、绝对路径、盘符、空段与 NUL）。
+pub(crate) fn validate_safe_rel_path(rel_path: &str) -> MiaoResult<()> {
+    if rel_path.is_empty()
+        || rel_path.contains(['\0', ':'])
+        || rel_path.starts_with(['/', '\\'])
+        || Path::new(rel_path).is_absolute()
+    {
+        return Err(MiaoError::InvalidArgs(format!(
+            "同步路径非法（禁止绝对路径、盘符或空路径）: {rel_path}"
+        )));
+    }
+    if rel_path.split(['/', '\\']).any(|s| s.is_empty() || s == "." || s == "..") {
+        return Err(MiaoError::InvalidArgs(format!(
+            "同步路径含非法片段（禁止空段/./..）: {rel_path}"
+        )));
+    }
+    Ok(())
+}
+
+/// 校验 `rel_path` 后按纯普通组件安全拼接到 `root` 下，防路径穿越。
+pub(crate) fn safe_join_root(root: &Path, rel_path: &str) -> MiaoResult<PathBuf> {
+    validate_safe_rel_path(rel_path)?;
+    Ok(rel_path.split(['/', '\\']).fold(root.to_path_buf(), |mut p, seg| {
+        p.push(seg);
+        p
+    }))
 }
 
 #[cfg(test)]

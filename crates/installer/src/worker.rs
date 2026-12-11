@@ -1,8 +1,8 @@
-//! 后台安装与卸载工作线程调度（从 `window.rs` 拆出，单文件 ≤ 400 行）。
+//! 后台安装与卸载工作线程调度。
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
@@ -35,7 +35,7 @@ pub fn spawn_install_worker(
     start_menu: bool,
     cancel: Arc<AtomicBool>,
 ) -> (Receiver<WorkerEvent>, JoinHandle<()>) {
-    let (tx, rx): (Sender<WorkerEvent>, Receiver<WorkerEvent>) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
     let handle = thread::spawn(move || {
         let run = || -> Result<(), String> {
             verify_payload_crc(&exe_path, &trailer, &cancel, |r| {
@@ -45,13 +45,8 @@ pub fn spawn_install_worker(
                     format!("正在校验安装包完整性... {:.0}%", r * 100.0),
                 ));
             })?;
-
-            let _ = tx.send(WorkerEvent::Step(
-                InstallStep::Extract,
-                0.12,
-                "准备释放 MiaoPic 核心文件...".into(),
-            ));
-            let _installed = extract_payload(&exe_path, &trailer, &dest_dir, &cancel, |p| {
+            let _ = tx.send(WorkerEvent::Step(InstallStep::Extract, 0.12, "准备释放 MiaoPic 核心文件...".into()));
+            extract_payload(&exe_path, &trailer, &dest_dir, &cancel, |p| {
                 let ratio = if p.total_bytes > 0 {
                     (p.extracted_bytes as f32 / p.total_bytes as f32).clamp(0.0, 1.0)
                 } else {
@@ -66,32 +61,16 @@ pub fn spawn_install_worker(
                     current_file: p.current_file,
                 });
             })?;
-
-            let _ = tx.send(WorkerEvent::Step(
-                InstallStep::Shortcuts,
-                0.92,
-                "正在创建桌面与开始菜单快捷方式...".into(),
-            ));
+            let _ = tx.send(WorkerEvent::Step(InstallStep::Shortcuts, 0.92, "正在创建桌面与开始菜单快捷方式...".into()));
             create_shortcuts(&dest_dir, desktop, start_menu)?;
-
-            let _ = tx.send(WorkerEvent::Step(
-                InstallStep::Register,
-                0.97,
-                "正在写入系统应用与卸载信息...".into(),
-            ));
+            let _ = tx.send(WorkerEvent::Step(InstallStep::Register, 0.97, "正在写入系统应用与卸载信息...".into()));
             let size_kb = (trailer.raw_total_bytes / 1024).min(u32::MAX as u64) as u32;
-            write_uninstall_registry(&dest_dir, APP_VERSION, size_kb)?;
-            Ok(())
+            write_uninstall_registry(&dest_dir, APP_VERSION, size_kb)
         };
-
-        match run() {
-            Ok(()) => {
-                let _ = tx.send(WorkerEvent::DoneInstall);
-            }
-            Err(msg) => {
-                let _ = tx.send(WorkerEvent::Failed(msg));
-            }
-        }
+        let _ = tx.send(match run() {
+            Ok(()) => WorkerEvent::DoneInstall,
+            Err(msg) => WorkerEvent::Failed(msg),
+        });
     });
     (rx, handle)
 }
@@ -100,17 +79,9 @@ pub fn spawn_uninstall_worker(dir: PathBuf) -> (Receiver<WorkerEvent>, JoinHandl
     let (tx, rx) = mpsc::channel();
     let handle = thread::spawn(move || {
         remove_shortcuts();
-        let _ = tx.send(WorkerEvent::Step(
-            InstallStep::Register,
-            0.55,
-            "正在清理系统卸载注册表项...".into(),
-        ));
+        let _ = tx.send(WorkerEvent::Step(InstallStep::Register, 0.55, "正在清理系统卸载注册表项...".into()));
         delete_uninstall_registry();
-        let _ = tx.send(WorkerEvent::Step(
-            InstallStep::Extract,
-            0.85,
-            "正在按安装清单精准清理程序文件...".into(),
-        ));
+        let _ = tx.send(WorkerEvent::Step(InstallStep::Extract, 0.85, "正在按安装清单精准清理程序文件...".into()));
         let _ = uninstall_by_manifest(&dir);
         let _ = tx.send(WorkerEvent::DoneUninstall);
     });

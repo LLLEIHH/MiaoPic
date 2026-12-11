@@ -29,28 +29,29 @@ MModal {
         dirty = false
     }
 
-    Component.onCompleted: {
-        if (open) {
-            dirty = false
-            SyncController.refreshSyncStatus()
-            syncFieldsFromController()
+    function refreshOnOpen(): void {
+        if (!open) return
+        dirty = false
+        SyncController.refreshSyncStatus()
+        syncFieldsFromController()
+    }
+
+    function submitSync(runSync: bool): void {
+        modalRoot.dirty = false
+        if (runSync) {
+            SyncController.saveAndSync(backendInput, remotePathInput, deviceIdInput, thinClientInput, autoSyncInput)
+        } else {
+            SyncController.saveSyncConfig(backendInput, remotePathInput, deviceIdInput, thinClientInput, autoSyncInput, false)
         }
     }
 
-    onOpenChanged: {
-        if (open) {
-            dirty = false
-            SyncController.refreshSyncStatus()
-            syncFieldsFromController()
-        }
-    }
+    Component.onCompleted: refreshOnOpen()
+    onOpenChanged: refreshOnOpen()
 
     Connections {
         target: SyncController
         function onSyncStateChanged(): void {
-            if (modalRoot.open && !SyncController.syncing && !modalRoot.dirty) {
-                modalRoot.syncFieldsFromController()
-            }
+            if (modalRoot.open && !SyncController.syncing && !modalRoot.dirty) modalRoot.syncFieldsFromController()
         }
     }
 
@@ -79,10 +80,7 @@ MModal {
 
             ColumnLayout {
                 id: statusCol
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.top: parent.top
-                anchors.margins: 8
+                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
                 spacing: 6
 
                 RowLayout {
@@ -95,21 +93,15 @@ MModal {
                         fontSize: Theme.fontSizeMd
                         fontWeight: Theme.weightEmphasis
                     }
-
                     MPill {
-                        label: SyncController.isNasShared
-                            ? "NAS 共享索引库 · 多人协同"
-                            : (SyncController.isManagedLibrary ? "托管库 · 可同步" : "本地索引库")
+                        label: SyncController.isNasShared ? "NAS 共享索引库 · 多人协同"
+                             : (SyncController.isManagedLibrary ? "托管库 · 可同步" : "本地索引库")
                         active: SyncController.syncSupported
                     }
-
                     Item { Layout.fillWidth: true }
-
                     MButton {
                         visible: !SyncController.syncSupported && !LibraryController.readOnly
-                        text: "初始化托管根目录"
-                        compact: true
-                        variant: "primary"
+                        text: "初始化托管根目录"; compact: true; variant: "primary"
                         onClicked: SyncController.ensureManagedRoot(LibraryController.libraryName)
                     }
                 }
@@ -138,29 +130,16 @@ MModal {
                 Layout.fillWidth: true
                 spacing: 6
 
-                MText {
-                    Layout.preferredWidth: 88
-                    text: "同步后端："
-                    color: Theme.textSecondary
-                    fontSize: Theme.fontSizeXs
-                }
-
+                MText { Layout.preferredWidth: 88; text: "同步后端："; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
                 MButton {
-                    text: "本地 / SMB / NAS / 挂载盘"
-                    compact: true
+                    text: "本地 / SMB / NAS / 挂载盘"; compact: true
                     active: modalRoot.backendInput === "fs"
-                    onClicked: {
-                        modalRoot.backendInput = "fs"
-                        modalRoot.dirty = true
-                    }
+                    onClicked: { modalRoot.backendInput = "fs"; modalRoot.dirty = true }
                 }
-
                 MText {
                     Layout.fillWidth: true
                     text: "WebDAV / S3 可先挂载为本地盘符后使用"
-                    color: Theme.textMuted
-                    fontSize: Theme.fontSizeXs
-                    elideRight: true
+                    color: Theme.textMuted; fontSize: Theme.fontSizeXs; elideRight: true
                 }
             }
 
@@ -168,62 +147,27 @@ MModal {
                 Layout.fillWidth: true
                 spacing: 6
 
-                MText {
-                    Layout.preferredWidth: 88
-                    text: "同步目录："
-                    color: Theme.textSecondary
+                MText { Layout.preferredWidth: 88; text: "同步目录："; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
+                MTextField {
+                    id: remotePathField
+                    fieldHeight: 30
+                    monospace: true
                     fontSize: Theme.fontSizeXs
-                }
-
-                Rectangle {
-                    Layout.fillWidth: true
-                    implicitHeight: 30
-                    radius: Theme.radiusSm
-                    color: Theme.bgCanvas
-                    border.width: 1
-                    border.color: Theme.borderSubtle
-
-                    TextInput {
-                        id: remotePathField
-                        anchors.fill: parent
-                        anchors.leftMargin: 8
-                        anchors.rightMargin: 8
-                        verticalAlignment: TextInput.AlignVCenter
-                        readOnly: SyncController.isNasShared
-                        Binding {
-                            target: remotePathField
-                            property: "text"
-                            value: modalRoot.remotePathInput
-                            when: !remotePathField.activeFocus
-                            restoreMode: Binding.RestoreNone
-                        }
-                        onTextEdited: {
-                            modalRoot.remotePathInput = text
-                            modalRoot.dirty = true
-                        }
-                        selectByMouse: true
-                        color: SyncController.isNasShared ? Theme.textMuted : Theme.textBody
-                        selectionColor: Theme.textSelectionBg
-                        selectedTextColor: Theme.textSelectionFg
-                        font.family: Theme.monoFamily
-                        font.pixelSize: Theme.fontSizeXs
-                        font.variableAxes: Theme.fontAxesRegular
-                        clip: true
-
-                        MText {
-                            anchors.verticalCenter: parent.verticalCenter
-                            visible: modalRoot.remotePathInput.length === 0
-                            text: "选择同步共享目录..."
-                            color: Theme.textMuted
-                            fontSize: Theme.fontSizeXs
-                        }
+                    bgColor: Theme.bgCanvas
+                    readOnly: SyncController.isNasShared
+                    textColor: SyncController.isNasShared ? Theme.textMuted : Theme.textBody
+                    placeholder: "选择同步共享目录..."
+                    onEdited: (t) => { modalRoot.remotePathInput = t; modalRoot.dirty = true }
+                    Binding {
+                        target: remotePathField
+                        property: "text"
+                        value: modalRoot.remotePathInput
+                        when: !remotePathField.inputFocused
+                        restoreMode: Binding.RestoreNone
                     }
                 }
-
                 MButton {
-                    text: "浏览..."
-                    compact: true
-                    enabled: !SyncController.isNasShared
+                    text: "浏览..."; compact: true; enabled: !SyncController.isNasShared
                     onClicked: remoteDirPicker.open()
                 }
             }
@@ -232,47 +176,22 @@ MModal {
                 Layout.fillWidth: true
                 spacing: 6
 
-                MText {
-                    Layout.preferredWidth: 88
-                    text: "本机设备 ID："
-                    color: Theme.textSecondary
-                    fontSize: Theme.fontSizeXs
-                }
-
-                Rectangle {
-                    Layout.fillWidth: true
+                MText { Layout.preferredWidth: 88; text: "本机设备 ID："; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
+                MTextField {
+                    id: deviceIdField
                     Layout.minimumWidth: 160
-                    implicitHeight: 28
-                    radius: Theme.radiusSm
-                    color: Theme.bgCanvas
-                    border.width: 1
-                    border.color: Theme.borderSubtle
-
-                    TextInput {
-                        id: deviceIdField
-                        anchors.fill: parent
-                        anchors.leftMargin: 8
-                        anchors.rightMargin: 8
-                        verticalAlignment: TextInput.AlignVCenter
-                        Binding {
-                            target: deviceIdField
-                            property: "text"
-                            value: modalRoot.deviceIdInput
-                            when: !deviceIdField.activeFocus
-                            restoreMode: Binding.RestoreNone
-                        }
-                        onTextEdited: {
-                            modalRoot.deviceIdInput = text
-                            modalRoot.dirty = true
-                        }
-                        selectByMouse: true
-                        color: Theme.textBody
-                        selectionColor: Theme.textSelectionBg
-                        selectedTextColor: Theme.textSelectionFg
-                        font.family: Theme.monoFamily
-                        font.pixelSize: Theme.fontSizeXs
-                        font.variableAxes: Theme.fontAxesRegular
-                        clip: true
+                    fieldHeight: 28
+                    monospace: true
+                    fontSize: Theme.fontSizeXs
+                    bgColor: Theme.bgCanvas
+                    textColor: Theme.textBody
+                    onEdited: (t) => { modalRoot.deviceIdInput = t; modalRoot.dirty = true }
+                    Binding {
+                        target: deviceIdField
+                        property: "text"
+                        value: modalRoot.deviceIdInput
+                        when: !deviceIdField.inputFocused
+                        restoreMode: Binding.RestoreNone
                     }
                 }
             }
@@ -282,28 +201,17 @@ MModal {
                 spacing: 6
 
                 Item { Layout.preferredWidth: 88 }
-
                 MButton {
                     text: modalRoot.autoSyncInput ? "✓ 后台自动同步（每 20s）" : "后台自动同步（关闭）"
-                    compact: true
-                    active: modalRoot.autoSyncInput
-                    onClicked: {
-                        modalRoot.autoSyncInput = !modalRoot.autoSyncInput
-                        modalRoot.dirty = true
-                    }
+                    compact: true; active: modalRoot.autoSyncInput
+                    onClicked: { modalRoot.autoSyncInput = !modalRoot.autoSyncInput; modalRoot.dirty = true }
                 }
-
                 MButton {
                     visible: !SyncController.isNasShared
                     text: modalRoot.thinClientInput ? "✓ 瘦客户端（按需拉原图）" : "瘦客户端（按需拉原图）"
-                    compact: true
-                    active: modalRoot.thinClientInput
-                    onClicked: {
-                        modalRoot.thinClientInput = !modalRoot.thinClientInput
-                        modalRoot.dirty = true
-                    }
+                    compact: true; active: modalRoot.thinClientInput
+                    onClicked: { modalRoot.thinClientInput = !modalRoot.thinClientInput; modalRoot.dirty = true }
                 }
-
                 Item { Layout.fillWidth: true }
             }
         }
@@ -320,10 +228,7 @@ MModal {
 
             ColumnLayout {
                 id: repCol
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.top: parent.top
-                anchors.margins: 7
+                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 7 }
                 spacing: 4
 
                 MText {
@@ -340,13 +245,11 @@ MModal {
                     text: {
                         const r = SyncController.lastReport
                         if (!r || r.deviceId === undefined) return ""
+                        const thumbPart = "分片拉取 " + r.pulledSegments + " · 缩略图 ↑" + r.thumbsUploaded + " ↓" + r.thumbsDownloaded
                         if (SyncController.isNasShared) {
-                            return "新增图 " + (r.diskAdded || 0) + " · 新目录 " + (r.diskFoldersAdded || 0)
-                                + " · 分片拉取 " + r.pulledSegments
-                                + " · 缩略图 ↑" + r.thumbsUploaded + " ↓" + r.thumbsDownloaded
+                            return "新增图 " + (r.diskAdded || 0) + " · 新目录 " + (r.diskFoldersAdded || 0) + " · " + thumbPart
                         }
-                        return "分片拉取 " + r.pulledSegments + " · 缩略图 ↑" + r.thumbsUploaded + " ↓" + r.thumbsDownloaded
-                            + " · 原图 ↑" + r.blobsUploaded + " ↓" + r.blobsDownloaded
+                        return thumbPart + " · 原图 ↑" + r.blobsUploaded + " ↓" + r.blobsDownloaded
                             + (r.thinClient ? " · 瘦客户端模式" : " · 全量模式")
                     }
                     color: Theme.textSecondary
@@ -366,39 +269,15 @@ MModal {
                 color: Theme.textMuted
                 fontSize: Theme.fontSizeXs
             }
-
             MButton {
-                text: "保存配置"
-                compact: true
+                text: "保存配置"; compact: true
                 enabled: !LibraryController.readOnly && !SyncController.syncing && SyncController.syncSupported
-                onClicked: {
-                    modalRoot.dirty = false
-                    SyncController.saveSyncConfig(
-                        modalRoot.backendInput,
-                        modalRoot.remotePathInput,
-                        modalRoot.deviceIdInput,
-                        modalRoot.thinClientInput,
-                        modalRoot.autoSyncInput,
-                        false
-                    )
-                }
+                onClicked: modalRoot.submitSync(false)
             }
-
             MButton {
-                text: SyncController.syncing ? "同步中..." : "立即双向同步"
-                compact: true
-                variant: "primary"
+                text: SyncController.syncing ? "同步中..." : "立即双向同步"; compact: true; variant: "primary"
                 enabled: !LibraryController.readOnly && !SyncController.syncing && SyncController.syncSupported && modalRoot.remotePathInput.trim().length > 0
-                onClicked: {
-                    modalRoot.dirty = false
-                    SyncController.saveAndSync(
-                        modalRoot.backendInput,
-                        modalRoot.remotePathInput,
-                        modalRoot.deviceIdInput,
-                        modalRoot.thinClientInput,
-                        modalRoot.autoSyncInput
-                    )
-                }
+                onClicked: modalRoot.submitSync(true)
             }
         }
     }

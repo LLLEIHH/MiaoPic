@@ -24,173 +24,47 @@ ColumnLayout {
     }
 
     // 1. 默认导入模式
-    Rectangle {
-        Layout.fillWidth: true
-        Layout.minimumWidth: 0
-        implicitHeight: impModeRow.implicitHeight + 18
-        radius: Theme.radiusSm
-        color: Theme.bgInput
-        border.width: 1
-        border.color: Theme.borderSubtle
-
-        RowLayout {
-            id: impModeRow
-            anchors.fill: parent
-            anchors.leftMargin: 12
-            anchors.rightMargin: 12
-            spacing: 10
-
-            ColumnLayout {
-                Layout.fillWidth: true
-                Layout.minimumWidth: 0
-                spacing: 2
-
-                MText {
-                    Layout.fillWidth: true
-                    Layout.minimumWidth: 0
-                    text: "默认拖入导入模式"
-                    color: Theme.textBody
-                    fontSize: Theme.fontSizeMd
-                    fontWeight: Theme.weightRegular
-                    elideRight: true
-                }
-                MText {
-                    Layout.fillWidth: true
-                    Layout.minimumWidth: 0
-                    text: ImportController.importMode === "indexed"
-                        ? "本地索引：仅记录原路径，零额外磁盘占用"
-                        : "托管复制：将原图安全复制入库，支持跨设备增量同步"
-                    color: Theme.textMuted
-                    fontSize: Theme.fontSizeXs
-                    elideRight: true
-                }
-            }
-
-            MButton {
-                text: "本地索引"
-                compact: true
-                active: ImportController.importMode === "indexed"
-                onClicked: ImportController.importMode = "indexed"
-            }
-            MButton {
-                text: "托管复制"
-                compact: true
-                active: ImportController.importMode === "managed"
-                onClicked: ImportController.importMode = "managed"
-            }
+    MSettingsRow {
+        title: "默认拖入导入模式"
+        description: ImportController.importMode === "indexed"
+            ? "本地索引：仅记录原路径，零额外磁盘占用"
+            : "托管复制：将原图安全复制入库，支持跨设备增量同步"
+        MOptionChipsRow {
+            model: [
+                { id: "indexed", label: "本地索引" },
+                { id: "managed", label: "托管复制" }
+            ]
+            currentValue: ImportController.importMode
+            onSelected: (v) => { ImportController.importMode = String(v) }
         }
     }
 
     // 2. 重复文件策略
-    Rectangle {
-        Layout.fillWidth: true
-        Layout.minimumWidth: 0
-        implicitHeight: dupRow.implicitHeight + 18
-        radius: Theme.radiusSm
-        color: Theme.bgInput
-        border.width: 1
-        border.color: Theme.borderSubtle
-
-        RowLayout {
-            id: dupRow
-            anchors.fill: parent
-            anchors.leftMargin: 12
-            anchors.rightMargin: 12
-            spacing: 10
-
-            ColumnLayout {
-                Layout.fillWidth: true
-                Layout.minimumWidth: 0
-                spacing: 2
-
-                MText {
-                    Layout.fillWidth: true
-                    Layout.minimumWidth: 0
-                    text: "重复素材处理策略"
-                    color: Theme.textBody
-                    fontSize: Theme.fontSizeMd
-                    fontWeight: Theme.weightRegular
-                    elideRight: true
-                }
-                MText {
-                    Layout.fillWidth: true
-                    Layout.minimumWidth: 0
-                    text: "基于 BLAKE3 内容指纹检测完全相同的文件"
-                    color: Theme.textMuted
-                    fontSize: Theme.fontSizeXs
-                    elideRight: true
-                }
-            }
-
-            MButton {
-                text: "跳过重复"
-                compact: true
-                active: ImportController.duplicatePolicy === "skip"
-                onClicked: ImportController.duplicatePolicy = "skip"
-            }
-            MButton {
-                text: "保留副本"
-                compact: true
-                active: ImportController.duplicatePolicy === "keep"
-                onClicked: ImportController.duplicatePolicy = "keep"
-            }
+    MSettingsRow {
+        title: "重复素材处理策略"
+        description: "基于 BLAKE3 内容指纹检测完全相同的文件"
+        MOptionChipsRow {
+            model: [
+                { id: "skip", label: "跳过重复" },
+                { id: "keep", label: "保留副本" }
+            ]
+            currentValue: ImportController.duplicatePolicy
+            onSelected: (v) => { ImportController.duplicatePolicy = String(v) }
         }
     }
 
     // 3. 常用外部编辑器管理（右键「打开方式」直达）
-    Rectangle {
-        Layout.fillWidth: true
-        Layout.minimumWidth: 0
-        implicitHeight: editorCardCol.implicitHeight + 20
-        radius: Theme.radiusSm
-        color: Theme.bgInput
-        border.width: 1
-        border.color: Theme.borderSubtle
+    MSettingsRow {
+        title: "常用外部编辑器（右键「打开方式」）"
+        description: "配置 Photoshop / Krita / Affinity 等软件，右键一键直达编辑"
 
-        ColumnLayout {
-            id: editorCardCol
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.top: parent.top
-            anchors.margins: 12
-            spacing: 8
+        MButton {
+            text: "+ 添加编辑器..."
+            compact: true
+            onClicked: addEditorPicker.open()
+        }
 
-            RowLayout {
-                Layout.fillWidth: true
-                Layout.minimumWidth: 0
-                spacing: 8
-
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    Layout.minimumWidth: 0
-                    spacing: 2
-
-                    MText {
-                        Layout.fillWidth: true
-                        Layout.minimumWidth: 0
-                        text: "常用外部编辑器（右键「打开方式」）"
-                        color: Theme.textBody
-                        fontSize: Theme.fontSizeMd
-                        fontWeight: Theme.weightRegular
-                        elideRight: true
-                    }
-                    MText {
-                        Layout.fillWidth: true
-                        Layout.minimumWidth: 0
-                        text: "配置 Photoshop / Krita / Affinity 等软件，右键一键直达编辑"
-                        color: Theme.textMuted
-                        fontSize: Theme.fontSizeXs
-                        elideRight: true
-                    }
-                }
-
-                MButton {
-                    text: "+ 添加编辑器..."
-                    compact: true
-                    onClicked: addEditorPicker.open()
-                }
-            }
-
+        footer: [
             Repeater {
                 model: AssetContextController.externalEditors
                 delegate: Rectangle {
@@ -200,14 +74,12 @@ ColumnLayout {
                     Layout.minimumWidth: 0
                     implicitHeight: 34
                     radius: Theme.radiusXs
-                    color: Theme.bgChip
+                    color: "transparent"
                     border.width: 1
-                    border.color: Theme.borderSubtle
+                    border.color: Theme.isDark ? "#24FFFFFF" : "#1F0F172A"
 
                     RowLayout {
-                        anchors.fill: parent
-                        anchors.leftMargin: 10
-                        anchors.rightMargin: 6
+                        anchors { fill: parent; leftMargin: 10; rightMargin: 6 }
                         spacing: 8
 
                         MText {
@@ -216,7 +88,6 @@ ColumnLayout {
                             fontSize: Theme.fontSizeXs
                             fontWeight: Theme.weightEmphasis
                         }
-
                         MText {
                             Layout.fillWidth: true
                             Layout.minimumWidth: 0
@@ -225,7 +96,6 @@ ColumnLayout {
                             fontSize: Theme.fontSizeXs
                             elideRight: true
                         }
-
                         MIconButton {
                             iconText: "✕"
                             tooltipText: "从列表移除"
@@ -235,8 +105,7 @@ ColumnLayout {
                         }
                     }
                 }
-            }
-
+            },
             MText {
                 visible: AssetContextController.externalEditors.length === 0
                 Layout.fillWidth: true
@@ -246,6 +115,6 @@ ColumnLayout {
                 fontSize: Theme.fontSizeXs
                 wrap: true
             }
-        }
+        ]
     }
 }

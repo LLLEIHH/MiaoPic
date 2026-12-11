@@ -1,33 +1,26 @@
-//! 库级互斥锁文件（`.lock`）。
-//!
-//! 契约（AGENTS.md 四.1）：打开库时若检测到 `.lock` 且未传 forceTakeover / readOnly，
-//! 直接返回 `ERR_DB_LOCKED` 交由前端弹窗决策；关闭库时删除 `.lock`。
-//!
-//! 锁文件内容为 JSON，记录持锁进程信息，便于提示"另一端由谁占用"。
-//! 采用"原子创建（create_new）"避免两进程同时抢锁成功。
+//! 库级互斥锁文件（`.miaopic-lock`）：原子 `create_new` 抢锁、同机死进程 TOCTOU 安全恢复、释放前回读防误删。
 
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MiaoError, MiaoResult};
 
-/// 锁文件名（放在库目录下，与 .db 同级）。
+/// 锁文件名（放在库目录下，与 `.db` 同级）。
 pub const LOCK_FILE_NAME: &str = ".miaopic-lock";
 
 /// 写入锁文件的持有者信息。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LockOwner {
-    /// 进程 ID
     pub pid: u32,
-    /// 主机名（多端 NAS 共享时用于区分设备）
     pub host: String,
-    /// 加锁时间（Unix 毫秒）
     pub locked_at: i64,
-    /// 应用版本，便于排查版本不一致
     pub app_version: String,
+    /// 每次加锁生成的唯一随机令牌（防同进程同毫秒接管碰撞误删新锁）
+    #[serde(default)]
+    pub nonce: String,
 }
 
 impl LockOwner {
@@ -37,18 +30,65 @@ impl LockOwner {
             host: hostname(),
             locked_at: super::migrate::now_ms(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
+            nonce: super::ids::new_id(),
         }
     }
 }
 
-/// 取主机名；拿不到时退化为 "unknown"，绝不 panic。
-fn hostname() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "unknown".to_string())
+#[cfg(windows)]
+fn os_hostname() -> Option<String> {
+    const COMPUTER_NAME_DNS_HOSTNAME: u32 = 1;
+    extern "system" {
+        fn GetComputerNameExW(name_type: u32, buffer: *mut u16, size: *mut u32) -> i32;
+    }
+    let mut len: u32 = 0;
+    unsafe {
+        let _ = GetComputerNameExW(COMPUTER_NAME_DNS_HOSTNAME, std::ptr::null_mut(), &mut len);
+    }
+    if len == 0 || len > 1024 {
+        return None;
+    }
+    let mut buf = vec![0u16; len as usize];
+    let ok = unsafe { GetComputerNameExW(COMPUTER_NAME_DNS_HOSTNAME, buf.as_mut_ptr(), &mut len) };
+    if ok == 0 || len == 0 {
+        return None;
+    }
+    let s = String::from_utf16_lossy(&buf[..len as usize]).trim().to_string();
+    (!s.is_empty()).then_some(s)
 }
 
-/// 检测本机指定 PID 是否仍在运行（仅用于同主机残留锁识别）。
+#[cfg(unix)]
+fn os_hostname() -> Option<String> {
+    extern "C" {
+        fn gethostname(name: *mut u8, len: usize) -> i32;
+    }
+    let mut buf = [0u8; 256];
+    if unsafe { gethostname(buf.as_mut_ptr(), buf.len()) } != 0 {
+        return None;
+    }
+    let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let s = String::from_utf8_lossy(&buf[..nul]).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn os_hostname() -> Option<String> {
+    None
+}
+
+fn hostname() -> String {
+    os_hostname()
+        .or_else(|| {
+            std::env::var("COMPUTERNAME")
+                .or_else(|_| std::env::var("HOSTNAME"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// 检测本机指定 PID 是否仍在运行（权限不足如 `ERROR_ACCESS_DENIED`/`EPERM` 保守判存活）。
 #[cfg(windows)]
 fn is_local_pid_alive(pid: u32) -> bool {
     if pid == 0 {
@@ -60,18 +100,15 @@ fn is_local_pid_alive(pid: u32) -> bool {
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const STILL_ACTIVE: u32 = 259;
     const ERROR_ACCESS_DENIED: u32 = 5;
-
     extern "system" {
         fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut core::ffi::c_void;
         fn GetExitCodeProcess(process: *mut core::ffi::c_void, exit_code: *mut u32) -> i32;
         fn CloseHandle(object: *mut core::ffi::c_void) -> i32;
         fn GetLastError() -> u32;
     }
-
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
-            // 若因权限不足（例如提权进程/其他会话进程）无法打开句柄，说明该 PID 仍存活，绝不可误删其锁
             return GetLastError() == ERROR_ACCESS_DENIED;
         }
         let mut exit_code: u32 = 0;
@@ -92,11 +129,7 @@ fn is_local_pid_alive(pid: u32) -> bool {
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
-    if unsafe { kill(pid as i32, 0) } == 0 {
-        return true;
-    }
-    // EPERM (1) 表示进程存在但当前用户无信号权限
-    std::io::Error::last_os_error().raw_os_error() == Some(1)
+    unsafe { kill(pid as i32, 0) == 0 } || std::io::Error::last_os_error().raw_os_error() == Some(1)
 }
 
 #[cfg(not(any(windows, unix)))]
@@ -104,30 +137,40 @@ fn is_local_pid_alive(_pid: u32) -> bool {
     true
 }
 
-/// 判断已有锁是否明确属于本机已退出的旧进程（崩溃或强杀残留）。
+/// 判断已有锁是否明确属于本机已退出的旧进程；绝不对 `"unknown"` 主机名触发自动清理。
 fn is_stale_same_host_lock(holder: &LockOwner, current_host: &str) -> bool {
     holder.pid > 0
         && holder.pid != std::process::id()
         && !current_host.is_empty()
+        && !current_host.eq_ignore_ascii_case("unknown")
+        && !holder.host.eq_ignore_ascii_case("unknown")
         && holder.host.eq_ignore_ascii_case(current_host)
         && !is_local_pid_alive(holder.pid)
 }
 
-/// 一次成功加锁的句柄。Drop 时自动释放锁文件。
+/// 判断 0 字节锁文件是否超过 5 秒未写入（`create_new` 后立即崩溃孤儿）。
+fn is_orphaned_empty_lock(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    meta.len() == 0
+        && meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age >= std::time::Duration::from_secs(5))
+}
+
+/// 一次成功加锁的句柄。`Drop` 时自动释放（先回读确认仍归属本句柄）。
 #[derive(Debug)]
 pub struct LibraryLock {
     path: PathBuf,
     owner: LockOwner,
-    /// 借来的进程是否持锁（true 时 Drop 不删文件，避免误删他人锁）
     owned: bool,
 }
 
 impl LibraryLock {
-    /// 尝试获取锁。
-    ///
-    /// - 成功：原子创建锁文件并写入 owner
-    /// - 已存在且 `takeover = false`：返回 `ERR_DB_LOCKED`，附带占用者信息
-    /// - 已存在且 `takeover = true`：覆盖旧锁（强制接管）
+    /// 尝试获取锁（`takeover = false` 遇活锁返回 `ERR_DB_LOCKED`；`takeover = true` 强制接管）。
     pub fn acquire(library_dir: impl AsRef<Path>, takeover: bool) -> MiaoResult<Self> {
         let dir = library_dir.as_ref();
         fs::create_dir_all(dir)?;
@@ -135,120 +178,125 @@ impl LibraryLock {
         let owner = LockOwner::current();
 
         match Self::try_create_exclusive(&path, &owner) {
-            Ok(()) => Ok(Self {
-                path,
-                owner,
-                owned: true,
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if takeover {
-                    // 强制接管：移除旧锁（容忍另一进程刚好先一步释放产生的 NotFound 竞态），再独占创建
-                    match fs::remove_file(&path) {
-                        Ok(()) => {}
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(err) => return Err(MiaoError::from(err)),
-                    }
-                    match Self::try_create_exclusive(&path, &owner) {
-                        Ok(()) => Ok(Self {
-                            path,
-                            owner,
-                            owned: true,
-                        }),
-                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                            let holder = Self::read_owner(&path);
-                            Err(MiaoError::DbLocked(describe_holder(&holder)))
-                        }
-                        Err(err) => Err(MiaoError::from(err)),
-                    }
-                } else {
-                    let holder = Self::read_owner(&path);
-                    if let Some(ref existing) = holder {
-                        if is_stale_same_host_lock(existing, &owner.host) {
-                            // 同主机且持锁进程已退出（强杀/崩溃残留）：自动清理旧锁并重新独占创建
-                            let _ = fs::remove_file(&path);
-                            if Self::try_create_exclusive(&path, &owner).is_ok() {
-                                return Ok(Self {
-                                    path,
-                                    owner,
-                                    owned: true,
-                                });
-                            }
-                        }
-                    }
-                    Err(MiaoError::DbLocked(describe_holder(&holder)))
-                }
+            Ok(()) => return Ok(Self { path, owner, owned: true }),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(MiaoError::from(e)),
+        }
+
+        if takeover {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(MiaoError::from(err)),
             }
-            Err(e) => Err(MiaoError::from(e)),
+            return match Self::try_create_exclusive(&path, &owner) {
+                Ok(()) => Ok(Self { path, owner, owned: true }),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                    Err(MiaoError::DbLocked(describe_holder(&Self::read_owner(&path))))
+                }
+                Err(err) => Err(MiaoError::from(err)),
+            };
+        }
+
+        let holder = Self::read_owner(&path);
+        let recovered = if let Some(stale) =
+            holder.as_ref().filter(|h| is_stale_same_host_lock(h, &owner.host))
+        {
+            Self::try_claim_and_acquire(dir, &path, &owner, |p| Self::read_owner(p).as_ref() == Some(stale))
+        } else if holder.is_none() && is_orphaned_empty_lock(&path) {
+            Self::try_claim_and_acquire(dir, &path, &owner, |p| {
+                fs::metadata(p).is_ok_and(|m| m.len() == 0)
+            })
+        } else {
+            None
+        };
+
+        if let Some(lock) = recovered {
+            return Ok(lock);
+        }
+        let current_holder = Self::read_owner(&path).or(holder);
+        Err(MiaoError::DbLocked(describe_holder(&current_holder)))
+    }
+
+    /// 原子移走疑似残留锁到唯一临时路径后再二次校验内容，消除双进程并发抢锁 TOCTOU：
+    /// 若移走的文件已不满足预期条件（说明竞态进程刚建了新活锁），立刻还原归位。
+    fn try_claim_and_acquire(
+        dir: &Path,
+        path: &Path,
+        owner: &LockOwner,
+        verify_claimed: impl FnOnce(&Path) -> bool,
+    ) -> Option<Self> {
+        let claim_path = dir.join(format!("{LOCK_FILE_NAME}.stale.{}", super::ids::new_id()));
+        fs::rename(path, &claim_path).ok()?;
+        if verify_claimed(&claim_path) {
+            let _ = fs::remove_file(&claim_path);
+            Self::try_create_exclusive(path, owner)
+                .ok()
+                .map(|()| Self { path: path.to_path_buf(), owner: owner.clone(), owned: true })
+        } else {
+            let _ = fs::rename(&claim_path, path);
+            None
         }
     }
 
-    /// 以 create_new 方式独占创建锁文件。
+    /// 以 `create_new` 独占创建锁文件；写盘失败时回滚删文件避免残留 0 字节死锁。
     fn try_create_exclusive(path: &Path, owner: &LockOwner) -> std::io::Result<()> {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)?;
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
         let json = serde_json::to_string_pretty(owner).unwrap_or_else(|_| "{}".into());
-        f.write_all(json.as_bytes())?;
-        f.sync_all()?;
+        if let Err(e) = f.write_all(json.as_bytes()).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = fs::remove_file(path);
+            return Err(e);
+        }
         Ok(())
     }
 
-    /// 读取锁文件内容；损坏或不存在返回 None。
+    /// 读取锁文件内容；损坏或不存在返回 `None`。
     pub fn read_owner(path: &Path) -> Option<LockOwner> {
-        let text = fs::read_to_string(path).ok()?;
-        serde_json::from_str::<LockOwner>(&text).ok()
+        serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
     }
 
-    /// 检查目录是否已被占用，返回占用者信息（无锁返回 None）。
+    /// 检查目录是否已被占用，返回占用者信息（无锁返回 `None`）。
     pub fn inspect(library_dir: impl AsRef<Path>) -> Option<LockOwner> {
         let path = library_dir.as_ref().join(LOCK_FILE_NAME);
-        if !path.exists() {
-            return None;
-        }
-        Some(Self::read_owner(&path).unwrap_or(LockOwner {
-            pid: 0,
-            host: "unknown".into(),
-            locked_at: 0,
-            app_version: "unknown".into(),
-        }))
+        path.exists().then(|| {
+            Self::read_owner(&path).unwrap_or(LockOwner {
+                pid: 0,
+                host: "unknown".into(),
+                locked_at: 0,
+                app_version: "unknown".into(),
+                nonce: String::new(),
+            })
+        })
     }
 
-    /// 锁文件路径。
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// 持有者信息。
     pub fn owner(&self) -> &LockOwner {
         &self.owner
     }
 
-    /// 不持锁地"借用"（只读模式）：不创建也不删除文件。
+    /// 不持锁地借用（只读模式）：不创建也不删除文件。
     pub fn borrowed() -> Self {
-        Self {
-            path: PathBuf::new(),
-            owner: LockOwner::current(),
-            owned: false,
-        }
+        Self { path: PathBuf::new(), owner: LockOwner::current(), owned: false }
     }
 
-    /// 显式释放锁（等价于 Drop，但可捕获错误）。
-    ///
-    /// 同样做"是否仍属于自己"的校验：被他人接管时不删除对方锁。
+    /// 仅当回读完整且严格属于本句柄写入的那一份时返回 `true`（遇 `None`/竞态写入保守跳过）。
+    fn is_still_mine(&self) -> bool {
+        matches!(Self::read_owner(&self.path), Some(ref cur) if cur == &self.owner)
+    }
+
+    /// 显式释放锁（被他人接管时绝不删除对方锁）。
     pub fn release(mut self) -> MiaoResult<()> {
         self.owned = false;
-
-        // 仅当能够确凿读回并核对“锁文件仍属于本句柄”时才删除；
-        // 若 read_owner 返回 None（锁已不存在，或正被接管者新建尚未写完 JSON），绝不误删！
-        match Self::read_owner(&self.path) {
-            Some(ref current) if current == &self.owner => {}
-            _ => return Ok(()),
+        if !self.is_still_mine() {
+            return Ok(());
         }
-
         match fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             Err(e) => Err(MiaoError::from(e)),
         }
     }
@@ -256,23 +304,12 @@ impl LibraryLock {
 
 impl Drop for LibraryLock {
     fn drop(&mut self) {
-        if !self.owned {
-            return;
+        if self.owned && self.is_still_mine() {
+            let _ = fs::remove_file(&self.path);
         }
-
-        // 关键安全点：只有当锁文件仍完整可读且严格属于「本句柄写入的那一份」时才删除。
-        // 若 read_owner 返回 None（例如另一进程刚接管 create_new 尚未写完 JSON，或文件已消失），
-        // 必须保守跳过，杜绝误删新持有者的锁文件。
-        match Self::read_owner(&self.path) {
-            Some(ref current) if current == &self.owner => {}
-            _ => return,
-        }
-
-        let _ = fs::remove_file(&self.path);
     }
 }
 
-/// 组装给前端的可读提示。
 fn describe_holder(holder: &Option<LockOwner>) -> String {
     match holder {
         Some(o) => format!(
@@ -351,6 +388,7 @@ mod tests {
             host: "other-host".into(),
             locked_at: 1,
             app_version: "9.9.9".into(),
+            nonce: "other-nonce".into(),
         };
         fs::write(
             &lock_path,
@@ -461,6 +499,7 @@ mod tests {
             host: hostname(),
             locked_at: 1_700_000_000_000,
             app_version: "3.0.0".into(),
+            nonce: "stale-nonce".into(),
         };
         fs::write(
             tmp.path().join(LOCK_FILE_NAME),
@@ -493,5 +532,48 @@ mod tests {
             lock_path.exists(),
             "release() 遇到空锁文件（写入竞态窗口）时也不得误删"
         );
+    }
+
+    #[test]
+    fn unknown_host_lock_is_never_auto_recovered() {
+        let tmp = TempDir::new().unwrap();
+        let foreign = LockOwner {
+            pid: 999_991,
+            host: "unknown".into(),
+            locked_at: 1_700_000_000_000,
+            app_version: "3.0.0".into(),
+            nonce: "foreign-unknown".into(),
+        };
+        fs::write(
+            tmp.path().join(LOCK_FILE_NAME),
+            serde_json::to_string_pretty(&foreign).unwrap(),
+        )
+        .unwrap();
+
+        let err = LibraryLock::acquire(tmp.path(), false).unwrap_err();
+        assert_eq!(
+            err.code(),
+            crate::error::ERR_DB_LOCKED,
+            "host='unknown' 不得视作本机死锁自动窃取"
+        );
+    }
+
+    #[test]
+    fn same_ms_takeover_nonce_prevents_old_drop_deleting_new_lock() {
+        let tmp = TempDir::new().unwrap();
+        let first = LibraryLock::acquire(tmp.path(), false).unwrap();
+        let lock_path = first.path().to_path_buf();
+
+        // 同进程同毫秒级立即强制接管：两份 LockOwner 的 ULID nonce 必然不同
+        let second = LibraryLock::acquire(tmp.path(), true).unwrap();
+        assert_ne!(first.owner().nonce, second.owner().nonce);
+
+        drop(first);
+        assert!(
+            lock_path.exists(),
+            "旧锁句柄 Drop 时因 nonce 不匹配，绝不得误删新接管者的锁文件"
+        );
+        let parsed = LibraryLock::read_owner(&lock_path).unwrap();
+        assert_eq!(parsed.nonce, second.owner().nonce);
     }
 }

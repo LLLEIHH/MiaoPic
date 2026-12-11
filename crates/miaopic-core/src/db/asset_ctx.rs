@@ -1,6 +1,6 @@
 //! 素材右键菜单高频扩展核心实现（单图/批量重命名、缩略图/元数据重建、任意白板追加）。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -11,8 +11,9 @@ use rusqlite::{params, Connection};
 
 use crate::board::{self, BoardNodeType, BoardNodeUpsert, BoardPatch};
 use crate::db::asset_similar::compute_dhash64;
+use crate::db::util::{self, with_savepoint};
 use crate::db::{fractional, fts, ids, migrate::now_ms};
-use crate::error::{MiaoError, MiaoResult};
+use crate::error::MiaoResult;
 use crate::media::cache::{content_hash_file, CacheKind, CacheStore};
 use crate::media::decode::DecodedImage;
 use crate::media::format::{self, MAGIC_PROBE_LEN};
@@ -51,57 +52,40 @@ pub struct AppendBoardReport {
 }
 
 pub(crate) fn join_root_rel(root: &str, rel: &str) -> PathBuf {
-    if rel.is_empty() {
-        PathBuf::from(root)
-    } else {
-        PathBuf::from(format!("{}/{}", root.trim_end_matches(['/', '\\']), rel))
-    }
+    PathBuf::from(util::join_root_rel(root, rel))
 }
 
-fn sanitize_file_name(raw: &str) -> Result<String, String> {
+fn sanitize_file_name(raw: &str) -> Result<String, &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("文件名不能为空".to_string());
+        return Err("文件名不能为空");
     }
-    if trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains('\0')
-        || trimmed == "."
-        || trimmed == ".."
-    {
-        return Err("文件名不得包含路径分隔符或保留名".to_string());
+    if trimmed.contains(['/', '\\', '\0']) || matches!(trimmed, "." | "..") {
+        return Err("文件名不得包含路径分隔符或保留名");
     }
-    const BAD: [char; 7] = ['<', '>', ':', '"', '|', '?', '*'];
-    if trimmed.chars().any(|c| BAD.contains(&c)) {
-        return Err("文件名包含系统非法字符".to_string());
+    if trimmed.contains(['<', '>', ':', '"', '|', '?', '*']) {
+        return Err("文件名包含系统非法字符");
     }
     Ok(trimmed.to_string())
 }
 
 fn apply_batch_pattern(pattern: &str, stem: &str, ext: &str, index: usize) -> String {
-    let mut out = if pattern.trim().is_empty() {
-        "{name}_{nn}".to_string()
-    } else {
-        pattern.trim().to_string()
+    let base = match pattern.trim() {
+        "" => "{name}_{nn}",
+        p => p,
     };
-    let n1 = index.to_string();
     let n2 = format!("{index:02}");
-    let n3 = format!("{index:03}");
-    let has_num = out.contains("{nnn}") || out.contains("{nn}") || out.contains("{n}");
-    out = out
-        .replace("{nnn}", &n3)
+    let has_num = base.contains("{nnn}") || base.contains("{nn}") || base.contains("{n}");
+    let mut out = base
+        .replace("{nnn}", &format!("{index:03}"))
         .replace("{nn}", &n2)
-        .replace("{n}", &n1)
+        .replace("{n}", &index.to_string())
         .replace("{name}", stem);
     if !has_num {
         out.push('_');
         out.push_str(&n2);
     }
-    if !ext.is_empty()
-        && !out
-            .to_ascii_lowercase()
-            .ends_with(&format!(".{}", ext.to_ascii_lowercase()))
-    {
+    if !ext.is_empty() && !out.to_ascii_lowercase().ends_with(&format!(".{}", ext.to_ascii_lowercase())) {
         out.push('.');
         out.push_str(ext);
     }
@@ -118,44 +102,41 @@ pub fn rename_assets(
     start_index: usize,
 ) -> MiaoResult<RenameReport> {
     if asset_ids.is_empty() {
-        return Ok(RenameReport {
-            renamed: 0,
-            errors: Vec::new(),
-            items: Vec::new(),
-        });
+        return Ok(RenameReport { renamed: 0, errors: Vec::new(), items: Vec::new() });
     }
     let is_batch = batch || asset_ids.len() > 1;
-    let start = if start_index == 0 { 1 } else { start_index };
+    let start = start_index.max(1);
     let now = now_ms();
-    let mut renamed = 0usize;
-    let mut updated_ids = Vec::new();
-    let mut renamed_items = Vec::new();
+    let mut items = Vec::new();
     let mut errors = Vec::new();
 
     for (idx, aid) in asset_ids.iter().enumerate() {
-        let row: rusqlite::Result<(String, String, String, String, i64)> = conn.query_row(
-            "SELECT r.root_path, a.rel_path, a.file_name, a.ext, (a.is_offline OR r.is_offline)
-             FROM assets a JOIN library_roots r ON r.id = a.root_id WHERE a.id = ?1",
-            [aid],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        );
-        let Ok((root_path, rel_path, old_name, old_ext, offline)) = row else {
+        let Ok((root_path, rel_path, old_name, old_ext, offline)): rusqlite::Result<(
+            String, String, String, String, i64,
+        )> = conn
+            .prepare_cached(
+                "SELECT r.root_path, a.rel_path, a.file_name, a.ext, (a.is_offline OR r.is_offline)
+                 FROM assets a JOIN library_roots r ON r.id = a.root_id WHERE a.id = ?1",
+            )?
+            .query_row([aid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        else {
             errors.push(format!("{aid}: 素材不存在"));
             continue;
         };
-        let old_stem = Path::new(&old_name)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&old_name);
+        if offline != 0 {
+            errors.push(format!("{old_name}: 素材已离线，无法重命名"));
+            continue;
+        }
+        let old_stem = Path::new(&old_name).file_stem().and_then(|s| s.to_str()).unwrap_or(&old_name);
         let candidate = if is_batch {
             apply_batch_pattern(pattern, old_stem, &old_ext, start + idx)
         } else {
-            let mut n = new_name.trim().to_string();
-            if !old_ext.is_empty() && Path::new(&n).extension().is_none() {
-                n.push('.');
-                n.push_str(&old_ext);
+            let trimmed = new_name.trim();
+            if !old_ext.is_empty() && Path::new(trimmed).extension().is_none() {
+                format!("{trimmed}.{old_ext}")
+            } else {
+                trimmed.to_string()
             }
-            n
         };
         let clean_name = match sanitize_file_name(&candidate) {
             Ok(v) => v,
@@ -177,11 +158,10 @@ pub fn rename_assets(
             None => clean_name.clone(),
         };
 
-        let old_abs = join_root_rel(&root_path, &rel_path);
-        let new_abs = join_root_rel(&root_path, &new_rel);
-        if offline == 0 && old_abs.is_file() {
-            let same_ci = old_abs.to_string_lossy().to_ascii_lowercase()
-                == new_abs.to_string_lossy().to_ascii_lowercase();
+        let (old_abs, new_abs) = (join_root_rel(&root_path, &rel_path), join_root_rel(&root_path, &new_rel));
+        let mut disk_renamed = false;
+        if old_abs.is_file() {
+            let same_ci = old_abs.to_string_lossy().eq_ignore_ascii_case(&new_abs.to_string_lossy());
             if new_abs.exists() && !same_ci {
                 errors.push(format!("{clean_name}: 目标文件已存在"));
                 continue;
@@ -190,31 +170,31 @@ pub fn rename_assets(
                 errors.push(format!("{old_name} 磁盘重命名失败: {e}"));
                 continue;
             }
+            disk_renamed = true;
         }
-        if let Err(e) = conn.execute(
-            "UPDATE assets SET file_name = ?1, ext = ?2, rel_path = ?3, updated_at = ?4 WHERE id = ?5",
-            params![clean_name, new_ext, new_rel, now, aid],
-        ) {
+        // DB UPDATE 与 FTS 同步置于同一 SAVEPOINT；任一步失败立即补偿回滚磁盘重命名
+        let sp_res = with_savepoint(conn, "asset_rename_one", || {
+            conn.prepare_cached(
+                "UPDATE assets SET file_name = ?1, ext = ?2, rel_path = ?3, updated_at = ?4 WHERE id = ?5",
+            )?
+            .execute(params![clean_name, new_ext, new_rel, now, aid])?;
+            fts::refresh_for_assets(conn, std::slice::from_ref(aid))
+        });
+        if let Err(e) = sp_res {
+            if disk_renamed {
+                let _ = fs::rename(&new_abs, &old_abs);
+            }
             errors.push(format!("{old_name} 数据库更新失败: {e}"));
             continue;
         }
-        renamed += 1;
-        updated_ids.push(aid.clone());
-        renamed_items.push(RenamedAssetItem {
+        items.push(RenamedAssetItem {
             id: aid.clone(),
             file_name: clean_name,
             ext: new_ext,
             abs_path: new_abs.to_string_lossy().into_owned(),
         });
     }
-    if !updated_ids.is_empty() {
-        fts::refresh_for_assets(conn, &updated_ids)?;
-    }
-    Ok(RenameReport {
-        renamed,
-        errors,
-        items: renamed_items,
-    })
+    Ok(RenameReport { renamed: items.len(), errors, items })
 }
 
 /// 强制重新读取磁盘原图，失效旧缓存并通过统一 `ThumbEngine` 单遍重建缩略图、尺寸、主色调与 64-bit dHash。
@@ -226,7 +206,7 @@ pub fn refresh_asset_thumbs(
     refresh_asset_thumbs_with_engine(conn, cache_root, None, asset_ids)
 }
 
-/// 强制重建缩略图并复用已有 [`ThumbEngine`]（零重复解码、流式哈希，避免落盘旧式非分桶缩略图）。
+/// 强制重建缩略图并复用已有 [`ThumbEngine`]（零重复解码、流式哈希）。
 pub fn refresh_asset_thumbs_with_engine(
     conn: &Connection,
     cache_root: &Path,
@@ -234,10 +214,7 @@ pub fn refresh_asset_thumbs_with_engine(
     asset_ids: &[String],
 ) -> MiaoResult<RefreshThumbsReport> {
     if asset_ids.is_empty() {
-        return Ok(RefreshThumbsReport {
-            refreshed: 0,
-            errors: Vec::new(),
-        });
+        return Ok(RefreshThumbsReport { refreshed: 0, errors: Vec::new() });
     }
 
     let (engine, owned_temp_engine) = match existing_engine {
@@ -253,17 +230,17 @@ pub fn refresh_asset_thumbs_with_engine(
     let mut errors = Vec::new();
 
     for aid in asset_ids {
-        let row: rusqlite::Result<(String, String, String)> = conn.query_row(
-            "SELECT r.root_path, a.rel_path, a.file_hash
-             FROM assets a JOIN library_roots r ON r.id = a.root_id WHERE a.id = ?1",
-            [aid],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        );
-        let Ok((root_path, rel_path, old_hash)) = row else {
+        let Ok((root_path, rel_path, old_hash)): rusqlite::Result<(String, String, String)> = conn
+            .prepare_cached(
+                "SELECT r.root_path, a.rel_path, a.file_hash
+                 FROM assets a JOIN library_roots r ON r.id = a.root_id WHERE a.id = ?1",
+            )?
+            .query_row([aid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        else {
             continue;
         };
         let abs = join_root_rel(&root_path, &rel_path);
-        // 64 KB 流式哈希 + 魔数探针（零整文件 Vec<u8> 读入，百 MB PSD/PSB 峰值仅 64 KB）
+        // 64 KB 流式哈希 + 魔数探针（零整文件读入，百 MB PSD/PSB 峰值仅 64 KB）
         let Ok((new_hash, file_size, probe_buf)) = content_hash_file(&abs, MAGIC_PROBE_LEN) else {
             errors.push(format!("{}: 文件不可读或已离线", abs.display()));
             continue;
@@ -273,14 +250,11 @@ pub fn refresh_asset_thumbs_with_engine(
             continue;
         }
 
-        // 先失效内存 LRU、SQLite 索引及旧/新哈希对应全部磁盘桶缓存与预览缓存
         engine.invalidate_asset(aid);
-        if !old_hash.is_empty() {
-            let _ = cache.remove_all_thumbs_for_hash(&old_hash);
-            let _ = cache.remove(CacheKind::Preview, &old_hash);
+        for h in [old_hash.as_str(), new_hash.as_str()].into_iter().filter(|h| !h.is_empty()) {
+            let _ = cache.remove_all_thumbs_for_hash(h);
+            let _ = cache.remove(CacheKind::Preview, h);
         }
-        let _ = cache.remove_all_thumbs_for_hash(&new_hash);
-        let _ = cache.remove(CacheKind::Preview, &new_hash);
 
         let req = ThumbRequest {
             asset_id: aid.clone(),
@@ -304,71 +278,55 @@ pub fn refresh_asset_thumbs_with_engine(
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(now);
-        let nw = px.natural_width as i64;
-        let nh = px.natural_height as i64;
-        let aspect = if nw > 0 && nh > 0 {
-            nw as f64 / nh as f64
-        } else {
-            1.0
-        };
+            .map_or(now, |d| d.as_millis() as i64);
+        let (nw, nh) = (px.natural_width as i64, px.natural_height as i64);
+        let aspect = if nw > 0 && nh > 0 { nw as f64 / nh as f64 } else { 1.0 };
 
-        // 直接从刚生成的缩略图像素还原直通 RGBA 计算 dHash 与主色调（单遍解码，消除二次/三次重解原图）
-        let mut phash: Option<i64> = None;
-        if let Ok(decoded) = unpremultiply_thumb_pixels(px.width, px.height, &px.rgba_premul) {
-            phash = Some(compute_dhash64(&decoded));
-            let colors = palette::extract(&decoded);
-            if !colors.is_empty() {
-                let _ = palette::store(conn, aid, &colors);
-            }
-        }
+        // 直接从刚生成的缩略图像素还原直通 RGBA 计算 dHash 与主色调（单遍解码）
+        let phash = unpremultiply_thumb_pixels(px.width, px.height, &px.rgba_premul)
+            .ok()
+            .map(|decoded| {
+                let colors = palette::extract(&decoded);
+                if !colors.is_empty() {
+                    let _ = palette::store(conn, aid, &colors);
+                }
+                compute_dhash64(&decoded)
+            });
 
-        let ext = abs
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let ext = abs.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         let hdr_meta = format::detect_format(&abs, &probe_buf)
             .ok()
             .and_then(|fmt| hdr::probe_hdr_metadata(fmt, &ext, &probe_buf));
-        let hdr_type = if let Some(ref hm) = hdr_meta {
-            hm.kind.as_db_str().to_string()
-        } else if px.color_mode == "HDR" {
-            "pq".to_string()
-        } else {
-            "sdr".to_string()
+        let hdr_type = match &hdr_meta {
+            Some(hm) => hm.kind.as_db_str(),
+            None if px.color_mode == "HDR" => "pq",
+            None => "none",
         };
-        let icc_profile = hdr_meta.and_then(|hm| {
-            let trimmed = hm.profile_label.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        });
+        let icc_profile = hdr_meta
+            .map(|hm| hm.profile_label.trim().to_string())
+            .filter(|s| !s.is_empty());
 
-        conn.execute(
+        conn.prepare_cached(
             "UPDATE assets SET file_hash=?1, file_size=?2, mtime_ms=?3, natural_width=?4,
-             natural_height=?5, aspect_ratio=?6, color_mode=?7, bit_depth=?8, icc_profile=?9,
+             natural_height=?5, aspect_ratio=?6, color_mode=?7, bit_depth=?8,
+             icc_profile=COALESCE(?9, icc_profile),
              hdr_type=?10, phash=?11, is_offline=0, updated_at=?12 WHERE id=?13",
-            params![
-                new_hash,
-                file_size as i64,
-                mtime_ms,
-                nw,
-                nh,
-                aspect,
-                px.color_mode,
-                i64::from(px.bit_depth),
-                icc_profile,
-                hdr_type,
-                phash,
-                now,
-                aid
-            ],
-        )
-        .map_err(|e| MiaoError::DbMigration(e.to_string()))?;
+        )?
+        .execute(params![
+            new_hash,
+            file_size as i64,
+            mtime_ms,
+            nw,
+            nh,
+            aspect,
+            px.color_mode,
+            i64::from(px.bit_depth),
+            icc_profile,
+            hdr_type,
+            phash,
+            now,
+            aid
+        ])?;
         refreshed += 1;
     }
 
@@ -378,11 +336,7 @@ pub fn refresh_asset_thumbs_with_engine(
     Ok(RefreshThumbsReport { refreshed, errors })
 }
 
-fn unpremultiply_thumb_pixels(
-    width: u32,
-    height: u32,
-    rgba_premul: &[u8],
-) -> MiaoResult<DecodedImage> {
+fn unpremultiply_thumb_pixels(width: u32, height: u32, rgba_premul: &[u8]) -> MiaoResult<DecodedImage> {
     let mut straight = rgba_premul.to_vec();
     let mut has_alpha = false;
     for px in straight.chunks_exact_mut(4) {
@@ -390,14 +344,12 @@ fn unpremultiply_thumb_pixels(
         if a < 255 {
             has_alpha = true;
             if a == 0 {
-                px[0] = 0;
-                px[1] = 0;
-                px[2] = 0;
+                px[..3].fill(0);
             } else {
                 let a_u16 = u16::from(a);
-                px[0] = ((u16::from(px[0]) * 255 + a_u16 / 2) / a_u16).min(255) as u8;
-                px[1] = ((u16::from(px[1]) * 255 + a_u16 / 2) / a_u16).min(255) as u8;
-                px[2] = ((u16::from(px[2]) * 255 + a_u16 / 2) / a_u16).min(255) as u8;
+                for ch in &mut px[..3] {
+                    *ch = ((u16::from(*ch) * 255 + a_u16 / 2) / a_u16).min(255) as u8;
+                }
             }
         }
     }
@@ -411,84 +363,46 @@ pub fn append_assets_to_board(
     asset_ids: &[String],
 ) -> MiaoResult<AppendBoardReport> {
     let (meta, nodes) = board::load_board(conn, board_id)?;
-    if asset_ids.is_empty() {
-        return Ok(AppendBoardReport {
-            board_id: board_id.to_string(),
-            board_name: meta.name,
-            added: 0,
-        });
-    }
+    let existing: HashSet<&str> = nodes.iter().filter_map(|n| n.asset_id.as_deref()).collect();
     let mut max_right = 80.0_f64;
     let mut top_z = String::new();
-    let existing_assets: HashSet<String> =
-        nodes.iter().filter_map(|n| n.asset_id.clone()).collect();
-    for n in &nodes {
-        if n.parent_id.is_none() {
-            max_right = max_right.max(n.x + n.width + 32.0);
-            if n.z_index > top_z {
-                top_z = n.z_index.clone();
-            }
+    for n in nodes.iter().filter(|n| n.parent_id.is_none()) {
+        max_right = max_right.max(n.x + n.width + 32.0);
+        if n.z_index > top_z {
+            top_z = n.z_index.clone();
         }
-    }
-    let mut aspects: HashMap<String, f64> = HashMap::new();
-    for aid in asset_ids {
-        let ar: f64 = conn
-            .query_row("SELECT aspect_ratio FROM assets WHERE id = ?1", [aid], |r| {
-                r.get(0)
-            })
-            .unwrap_or(1.0);
-        aspects.insert(aid.clone(), if ar > 0.05 { ar } else { 1.0 });
     }
 
     let mut upserts = Vec::new();
-    let mut col = 0usize;
-    let mut row = 0usize;
-    for aid in asset_ids {
-        if existing_assets.contains(aid) {
-            continue;
-        }
-        let ar = aspects.get(aid).copied().unwrap_or(1.0);
+    for (i, aid) in asset_ids.iter().filter(|a| !existing.contains(a.as_str())).enumerate() {
+        let raw_ar: f64 = conn
+            .prepare_cached("SELECT aspect_ratio FROM assets WHERE id = ?1")?
+            .query_row([aid], |r| r.get(0))
+            .unwrap_or(1.0);
+        let ar = if raw_ar > 0.05 { raw_ar } else { 1.0 };
         let w = 280.0_f64;
-        let h = (w / ar).clamp(120.0, 420.0);
-        top_z = fractional::between(
-            if top_z.is_empty() { None } else { Some(top_z.as_str()) },
-            None,
-        )?;
+        top_z = fractional::between((!top_z.is_empty()).then_some(top_z.as_str()), None)?;
         upserts.push(BoardNodeUpsert {
             id: ids::new_id(),
             parent_id: Some(None),
             node_type: Some(BoardNodeType::Image),
             asset_id: Some(Some(aid.clone())),
-            x: Some(max_right + (col as f64) * 304.0),
-            y: Some(80.0 + (row as f64) * 320.0),
+            x: Some(max_right + ((i % 4) as f64) * 304.0),
+            y: Some(80.0 + ((i / 4) as f64) * 320.0),
             width: Some(w),
-            height: Some(h),
+            height: Some((w / ar).clamp(120.0, 420.0)),
             rotation: Some(0.0),
             z_index: Some(top_z.clone()),
             props_json: Some("{}".to_string()),
         });
-        col += 1;
-        if col >= 4 {
-            col = 0;
-            row += 1;
-        }
     }
     let added = upserts.len();
     if added > 0 {
         board::commit_patch(
             conn,
             board_id,
-            &BoardPatch {
-                viewport: None,
-                bg_style: None,
-                upserts,
-                delete_ids: Vec::new(),
-            },
+            &BoardPatch { viewport: None, bg_style: None, upserts, delete_ids: Vec::new() },
         )?;
     }
-    Ok(AppendBoardReport {
-        board_id: board_id.to_string(),
-        board_name: meta.name,
-        added,
-    })
+    Ok(AppendBoardReport { board_id: board_id.to_string(), board_name: meta.name, added })
 }

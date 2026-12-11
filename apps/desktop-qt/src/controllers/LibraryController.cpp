@@ -1,16 +1,11 @@
 #include "controllers/LibraryController.h"
 
-#include <QCoreApplication>
 #include <QDir>
-#include <QFile>
 #include <QFileInfo>
-#include <QJSEngine>
 #include <QJsonArray>
-#include <QJsonDocument>
 #include <QJsonObject>
 
 #include <algorithm>
-#include <type_traits>
 
 #include "controllers/AppShellController.h"
 #include "controllers/EngineController.h"
@@ -19,19 +14,16 @@
 
 namespace miaopic {
 
-static_assert(!std::is_default_constructible_v<LibraryController>,
-              "QML_SINGLETON 必须不可默认构造，确保 Qt 6 调用 create() 工厂方法");
-
-LibraryController* LibraryController::s_instance = nullptr;
-
 LibraryController::LibraryController(QObject* parent)
-    : MasonrySourceBase(parent), m_folderModel(this), m_idleCheckpointTimer(this),
+    : MasonrySourceBase(parent),
+      m_folderModel(this),
+      m_idleCheckpointTimer(this),
       m_watchRefreshDebounce(this) {
     m_watchEventHandle.bind(this);
     connect(&m_folderModel, &FolderTreeModel::inlineCreateChanged, this,
             &LibraryController::inlineFolderCreateChanged);
 
-    // 空闲 60s 自动执行 WAL checkpoint(TRUNCATE)（Step 1.2 / AGENTS.md）
+    // 空闲 60s 自动执行 WAL checkpoint(TRUNCATE)
     m_idleCheckpointTimer.setSingleShot(true);
     m_idleCheckpointTimer.setInterval(60'000);
     connect(&m_idleCheckpointTimer, &QTimer::timeout, this, &LibraryController::checkpointNow);
@@ -47,21 +39,7 @@ LibraryController::LibraryController(QObject* parent)
     });
 }
 
-LibraryController::~LibraryController() {
-    shutdown();
-}
-
-void LibraryController::setSingletonInstance(LibraryController* instance) {
-    s_instance = instance;
-}
-
-LibraryController* LibraryController::create(QQmlEngine* qmlEngine, QJSEngine* jsEngine) {
-    Q_UNUSED(qmlEngine);
-    Q_UNUSED(jsEngine);
-    Q_ASSERT(s_instance != nullptr);
-    QJSEngine::setObjectOwnership(s_instance, QJSEngine::CppOwnership);
-    return s_instance;
-}
+LibraryController::~LibraryController() { shutdown(); }
 
 void LibraryController::initialize(EngineController* engineCtrl, MediaRegistry* mediaRegistry,
                                    AppShellController* shellCtrl, const QString& customConfigDir,
@@ -69,7 +47,9 @@ void LibraryController::initialize(EngineController* engineCtrl, MediaRegistry* 
     m_engineCtrl = engineCtrl;
     m_mediaRegistry = mediaRegistry;
     m_shellCtrl = shellCtrl;
-    m_stateFilePath = resolveStateFile(customConfigDir);
+    m_stateFilePath = AppPaths::resolveConfigFile(
+        customConfigDir, QStringLiteral("library-state.json"),
+        QStringLiteral("v3-library-state.json"));
     loadRecentFoldersState();
 
     if (m_mediaRegistry != nullptr) {
@@ -80,32 +60,25 @@ void LibraryController::initialize(EngineController* engineCtrl, MediaRegistry* 
         connect(m_shellCtrl, &AppShellController::showSubfolderContentsChanged, this,
                 &LibraryController::handleShowSubfolderContentsChanged, Qt::UniqueConnection);
     }
-
-    if (!autoOpen) {
-        return;
-    }
+    if (!autoOpen) return;
 
     QString initialDb = qEnvironmentVariable("MIAOPIC_LIBRARY_DB");
-    if (initialDb.isEmpty()) {
-        initialDb = loadSavedDbPath();
-    }
-    if (initialDb.isEmpty()) {
-        initialDb = defaultLibraryPath();
-    }
-    if (!initialDb.isEmpty()) {
-        openLibrary(initialDb, false, false);
-    }
+    if (initialDb.isEmpty()) initialDb = loadSavedDbPath();
+    if (initialDb.isEmpty()) initialDb = defaultLibraryPath();
+    if (!initialDb.isEmpty()) openLibrary(initialDb, false, false);
 }
 
-void LibraryController::shutdown() {
+void LibraryController::shutdown(bool silent) {
     ++m_openSeq;
     ++m_snapshotSeq;
     m_idleCheckpointTimer.stop();
     m_watchRefreshDebounce.stop();
     m_watchEventHandle.invalidate();
-    if (!m_libraryOpen && m_currentDbPath.isEmpty()) {
-        return;
-    }
+    if (!m_libraryOpen && m_currentDbPath.isEmpty()) return;
+
+    // 在关闭旧 DB 句柄之前通知下游控制器（如 BoardController 同步刷出脏节点至旧库、清空陈旧状态）
+    emit libraryAboutToSwitch();
+    ++m_libraryEpoch;
 
     const QByteArray dbUtf8 = m_currentDbPath.toUtf8();
     const MiaoEngineHandle* rawHandle =
@@ -113,7 +86,7 @@ void LibraryController::shutdown() {
             ? m_engineCtrl->engineHandle().raw()
             : nullptr;
     (void)FfiCallResult::takeRaw(
-        miaopic_library_close(rawHandle, dbUtf8.isEmpty() ? nullptr : dbUtf8.constData()));
+        miaopic_library_close(rawHandle, FfiAsync::cStrOrNull(dbUtf8)));
 
     if (m_mediaRegistry != nullptr) {
         m_mediaRegistry->removeSourcesWithPrefix(QStringLiteral("asset/"));
@@ -139,12 +112,12 @@ void LibraryController::shutdown() {
     m_libraryOpen = false;
     m_readOnly = false;
     m_currentDbPath.clear();
+    if (silent) return;
+
     emit libraryStateChanged();
     emit offlineStateChanged();
     emit watcherStateChanged();
-    if (hadSubfolders) {
-        emit subfoldersChanged();
-    }
+    if (hadSubfolders) emit subfoldersChanged();
     emit recentFoldersChanged();
     emit snapshotChanged();
     emit layoutUpdated();
@@ -156,24 +129,18 @@ void LibraryController::openLibrary(const QString& dbPath, bool readOnly, bool f
         emit libraryStateChanged();
         return;
     }
+    const QString normalized = AppPaths::toNativeLocalPath(dbPath);
+    if (normalized.isEmpty()) return;
 
-    const QString normalized = normalizeLocalPath(dbPath);
-    if (normalized.isEmpty()) {
-        return;
-    }
-
-    stopAllWatchers();
-    m_idleCheckpointTimer.stop();
+    // 仅在目标库成功打开后才停止旧库监听与定时器，确保 ERR_DB_LOCKED 取消时旧库完好保留
     const uint64_t seq = ++m_openSeq;
     m_busy = true;
     emit busyChanged();
 
-    auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest(
-        this, [this, normalized, seq](const FfiCallResult& res) {
-            if (seq != m_openSeq) {
-                return;
-            }
+    FfiAsync::dispatchOrFail(
+        m_engineCtrl->engineHandle(), m_engineCtrl->dispatcher(), this, miaopic_library_open_async,
+        [this, normalized, seq](const FfiCallResult& res) {
+            if (seq != m_openSeq) return;
             m_busy = false;
             emit busyChanged();
 
@@ -181,16 +148,13 @@ void LibraryController::openLibrary(const QString& dbPath, bool readOnly, bool f
                 m_lockConflictOpen = true;
                 m_lockConflictPath = normalized;
                 m_lockConflictMessage = res.message;
-                m_lockConflictOwner.clear();
-                const QJsonDocument doc = QJsonDocument::fromJson(res.payloadJsonUtf8);
-                if (doc.isObject()) {
-                    m_lockConflictOwner =
-                        doc.object().value(QStringLiteral("lockOwner")).toObject().toVariantMap();
-                }
+                m_lockConflictOwner = JsonUtil::parseObject(res.payloadJsonUtf8)
+                                          .value(QStringLiteral("lockOwner"))
+                                          .toObject()
+                                          .toVariantMap();
                 emit lockConflictChanged();
                 return;
             }
-
             if (!res.isOk()) {
                 m_lastError = res.message;
                 emit libraryStateChanged();
@@ -201,13 +165,18 @@ void LibraryController::openLibrary(const QString& dbPath, bool readOnly, bool f
                 return;
             }
 
-            const QJsonDocument doc = QJsonDocument::fromJson(res.payloadJsonUtf8);
-            const QJsonObject obj = doc.object();
+            const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
             m_lockConflictOpen = false;
             m_lockConflictPath.clear();
             m_lockConflictMessage.clear();
             m_lockConflictOwner.clear();
             emit lockConflictChanged();
+
+            // 切库成功：先停旧库监听并广播 libraryAboutToSwitch，再递增 libraryEpoch
+            stopAllWatchers();
+            m_idleCheckpointTimer.stop();
+            if (m_libraryOpen || !m_currentDbPath.isEmpty()) emit libraryAboutToSwitch();
+            ++m_libraryEpoch;
 
             m_currentDbPath = obj.value(QStringLiteral("dbPath")).toString(normalized);
             m_readOnly = obj.value(QStringLiteral("readOnly")).toBool(false);
@@ -226,96 +195,68 @@ void LibraryController::openLibrary(const QString& dbPath, bool readOnly, bool f
 
             if (m_shellCtrl != nullptr) {
                 const QString badge = m_readOnly ? QStringLiteral("（只读模式）") : QString();
-                m_shellCtrl->showToast(
-                    QStringLiteral("已打开素材库%1").arg(badge),
-                    m_readOnly ? QStringLiteral("info") : QStringLiteral("ok"));
+                m_shellCtrl->showToast(QStringLiteral("已打开素材库%1").arg(badge),
+                                       m_readOnly ? QStringLiteral("info") : QStringLiteral("ok"));
             }
 
-            // 启动优先立刻拉取首屏快照并预热可见缩略图；外部目录根路径探测与文件监听延后 350ms 避开首屏冷启 I/O 争抢
+            // 优先立刻拉取首屏快照；外部目录探测与监听延后 350ms 避开首屏冷启 I/O 争抢
             refreshSnapshot();
             QTimer::singleShot(350, this, [this, seq]() {
-                if (seq == m_openSeq && m_libraryOpen) {
-                    refreshOffline();
-                }
+                if (seq == m_openSeq && m_libraryOpen) refreshOffline();
             });
-            if (!m_readOnly) {
-                resetIdleCheckpointTimer();
-            }
-        });
-
-    const QByteArray dbUtf8 = normalized.toUtf8();
-    const FfiCallResult submit = FfiCallResult::takeRaw(miaopic_library_open_async(
-        m_engineCtrl->engineHandle().raw(), reqId, dbUtf8.constData(), readOnly, forceTakeover,
-        &BridgeDispatcher::onAsyncResult, &dispatcher));
-    if (!submit.isOk()) {
-        dispatcher.cancelRequest(reqId);
-        m_busy = false;
-        m_lastError = submit.message;
-        emit busyChanged();
-        emit libraryStateChanged();
-    }
+            if (!m_readOnly) resetIdleCheckpointTimer();
+        },
+        [this](const FfiCallResult& submit) {
+            m_busy = false;
+            m_lastError = submit.message;
+            emit busyChanged();
+            emit libraryStateChanged();
+        },
+        normalized.toUtf8().constData(), readOnly, forceTakeover);
 }
 
 void LibraryController::openLibraryDir(const QString& dirOrUrl) {
-    const QString local = normalizeLocalPath(dirOrUrl);
-    if (local.isEmpty()) {
-        return;
-    }
+    const QString local = AppPaths::toNativeLocalPath(dirOrUrl);
+    if (local.isEmpty()) return;
     const QFileInfo info(local);
-    if (info.isFile() && local.endsWith(QStringLiteral(".db"), Qt::CaseInsensitive)) {
-        openLibrary(local, false, false);
-        return;
-    }
-    openLibrary(QDir(local).filePath(QStringLiteral("library.db")), false, false);
+    openLibrary((info.isFile() && local.endsWith(QStringLiteral(".db"), Qt::CaseInsensitive))
+                    ? local
+                    : QDir(local).filePath(QStringLiteral("library.db")),
+                false, false);
 }
 
-void LibraryController::openReadOnlyAfterConflict() {
-    if (!m_lockConflictPath.isEmpty()) {
-        const QString target = m_lockConflictPath;
-        m_lockConflictOpen = false;
-        emit lockConflictChanged();
-        openLibrary(target, true, false);
-    }
-}
-
-void LibraryController::forceTakeoverAfterConflict() {
-    if (!m_lockConflictPath.isEmpty()) {
-        const QString target = m_lockConflictPath;
-        m_lockConflictOpen = false;
-        emit lockConflictChanged();
-        openLibrary(target, false, true);
-    }
+void LibraryController::resolveLockConflict(bool readOnly, bool forceTakeover) {
+    if (m_lockConflictPath.isEmpty()) return;
+    const QString target = m_lockConflictPath;
+    m_lockConflictOpen = false;
+    emit lockConflictChanged();
+    openLibrary(target, readOnly, forceTakeover);
 }
 
 void LibraryController::dismissLockConflict() {
-    if (m_lockConflictOpen) {
-        m_lockConflictOpen = false;
-        emit lockConflictChanged();
+    if (!m_lockConflictOpen) return;
+    m_lockConflictOpen = false;
+    emit lockConflictChanged();
+    if (m_libraryOpen && !m_readOnly && !m_idleCheckpointTimer.isActive()) {
+        resetIdleCheckpointTimer();
     }
-}
-
-void LibraryController::closeLibrary() {
-    shutdown();
 }
 
 void LibraryController::selectSection(const QString& section, const QString& folderId) {
     const QString normSec = section.isEmpty() ? QStringLiteral("all") : section;
     const QString normFolder = (normSec == QStringLiteral("folder")) ? folderId : QString();
-    const bool clearingSmart = !m_activeSmartFolderId.isEmpty();
-    const bool clearingSimilar = !m_similarAssetIds.isEmpty();
-    const bool clearingTrashSearch = (normSec == QStringLiteral("trash") && !m_activeSearchQuery.isEmpty());
-    if (m_activeSection == normSec && m_activeFolderId == normFolder && !clearingSmart &&
-        !clearingSimilar && !clearingTrashSearch) {
+    const bool clearingTrashSearch =
+        (normSec == QStringLiteral("trash") && !m_nav.searchQuery.isEmpty());
+    if (m_nav.section == normSec && m_nav.folderId == normFolder && m_nav.smartFolderId.isEmpty() &&
+        m_similarAssetIds.isEmpty() && !clearingTrashSearch) {
         return;
     }
-    m_activeSection = normSec;
-    m_activeFolderId = normFolder;
-    m_activeSmartFolderId.clear();
+    m_nav.section = normSec;
+    m_nav.folderId = normFolder;
+    m_nav.smartFolderId.clear();
     m_similarAssetIds.clear();
     m_similarLabel.clear();
-    if (normSec == QStringLiteral("trash")) {
-        m_activeSearchQuery.clear();
-    }
+    if (normSec == QStringLiteral("trash")) m_nav.searchQuery.clear();
     if (normSec == QStringLiteral("folder") && !normFolder.isEmpty()) {
         recordRecentFolder(normFolder);
     }
@@ -323,160 +264,143 @@ void LibraryController::selectSection(const QString& section, const QString& fol
 }
 
 void LibraryController::handleShowSubfolderContentsChanged() {
-    if (m_libraryOpen && m_activeSection == QStringLiteral("folder") &&
-        !m_activeFolderId.isEmpty()) {
+    if (m_libraryOpen && m_nav.section == QStringLiteral("folder") && !m_nav.folderId.isEmpty()) {
         refreshViewOnly();
     }
 }
 
 void LibraryController::openSubfolder(const QString& folderId) {
     const QString fid = folderId.trimmed();
-    if (fid.isEmpty()) {
-        return;
-    }
-    if (!m_activeFolderId.isEmpty()) {
-        m_folderModel.setExpanded(m_activeFolderId, true);
-    }
+    if (fid.isEmpty()) return;
+    if (!m_nav.folderId.isEmpty()) m_folderModel.setExpanded(m_nav.folderId, true);
     selectSection(QStringLiteral("folder"), fid);
 }
 
-void LibraryController::toggleFolderExpanded(const QString& folderId) {
-    m_folderModel.toggleExpanded(folderId);
-}
-
-void LibraryController::setFolderExpanded(const QString& folderId, bool expanded) {
-    if (!folderId.isEmpty()) {
-        m_folderModel.setExpanded(folderId, expanded);
-    }
-}
-
 void LibraryController::beginInlineCreateFolder(const QString& parentId) {
-    if (!m_libraryOpen) {
+    if (!m_libraryOpen || m_readOnly) {
         if (m_shellCtrl != nullptr) {
-            m_shellCtrl->showToast(QStringLiteral("请先打开或创建一个素材库"), QStringLiteral("info"));
-        }
-        return;
-    }
-    if (m_readOnly) {
-        if (m_shellCtrl != nullptr) {
-            m_shellCtrl->showToast(QStringLiteral("当前素材库处于只读模式，无法新建文件夹"), QStringLiteral("info"));
+            m_shellCtrl->showToast(
+                !m_libraryOpen ? QStringLiteral("请先打开或创建一个素材库")
+                               : QStringLiteral("当前素材库处于只读模式，无法新建文件夹"),
+                QStringLiteral("info"));
         }
         return;
     }
     m_folderModel.beginInlineCreate(parentId);
 }
 
-void LibraryController::cancelInlineCreateFolder() {
-    m_folderModel.cancelInlineCreate();
-}
+struct LibraryController::ParsedSnapshotData {
+    QJsonObject rootObj;
+    bool metaIncluded = true;
+    QString libraryName;
+    QString libraryMode;
+    int countAll = 0;
+    int countOrphans = 0;
+    int countUntagged = 0;
+    int countTrashed = 0;
+    QJsonArray folderTreeArr;
+    QVariantList tags;
+    QVariantList subfolders;
+    QHash<QString, MediaSourceEntry> folderPreviewEntries;
+    std::vector<AssetCardRecord> assets;
+    QHash<QString, uint32_t> assetIndexById;
+    QHash<QString, MediaSourceEntry> assetMediaEntries;
+    std::shared_ptr<LayoutBuffer> layoutBuffer;
+    std::shared_ptr<LayoutIndex> layoutIndex;
+    double layoutContainerWidth = 0.0;
+    int layoutColumns = 0;
+    QString layoutViewMode;
+    double layoutFooterHeight = 0.0;
+};
 
-void LibraryController::refreshSnapshot() {
-    requestSnapshot(true);
-}
-
-void LibraryController::refreshViewOnly() {
-    requestSnapshot(!m_metaLoaded);
-}
-
-void LibraryController::requestSnapshot(bool includeMeta) {
-    if (!m_libraryOpen || m_engineCtrl == nullptr || !m_engineCtrl->engineHandle().isValid()) {
-        return;
+QHash<QString, int> LibraryController::collectPrevThumbRevs() const {
+    QHash<QString, int> prev;
+    prev.reserve(static_cast<qsizetype>(m_assets.size()));
+    for (const AssetCardRecord& oldRec : m_assets) {
+        if (oldRec.thumbRevision > m_mediaRevision) prev.insert(oldRec.id, oldRec.thumbRevision);
     }
-
-    const QJsonObject qObj = buildSnapshotQueryObject(includeMeta);
-    const QByteArray dbUtf8 = m_currentDbPath.toUtf8();
-    const QByteArray qUtf8 = QJsonDocument(qObj).toJson(QJsonDocument::Compact);
-    const uint64_t snapSeq = ++m_snapshotSeq;
-    m_snapshotTimer.restart();
-
-    auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest(this, [this, snapSeq](const FfiCallResult& res) {
-        if (snapSeq != m_snapshotSeq) {
-            return;
-        }
-        m_lastQueryMs = static_cast<double>(m_snapshotTimer.nsecsElapsed()) / 1'000'000.0;
-        if (!res.isOk()) {
-            m_lastError = res.message;
-            emit libraryStateChanged();
-            return;
-        }
-        const QJsonDocument doc = QJsonDocument::fromJson(res.payloadJsonUtf8);
-        if (doc.isObject()) {
-            handleSnapshotPayload(doc.object());
-        }
-    });
-
-    const FfiCallResult submit = FfiCallResult::takeRaw(miaopic_library_snapshot_async(
-        m_engineCtrl->engineHandle().raw(), reqId, dbUtf8.constData(), qUtf8.constData(),
-        &BridgeDispatcher::onAsyncResult, &dispatcher));
-    if (!submit.isOk()) {
-        dispatcher.cancelRequest(reqId);
-    }
+    return prev;
 }
 
-void LibraryController::handleSnapshotPayload(const QJsonObject& obj) {
-    const bool metaIncluded = obj.value(QStringLiteral("metaIncluded")).toBool(true);
-    const QString prevName = m_libraryName;
-    const QString prevMode = m_libraryMode;
+bool LibraryController::computeLayoutPair(double containerWidth, int columns,
+                                          const QString& viewMode, double footerHeight,
+                                          size_t itemCount, const std::vector<double>& ratios,
+                                          std::shared_ptr<LayoutBuffer>* outBuf,
+                                          std::shared_ptr<LayoutIndex>* outIdx, QString* outErr) {
+    const MiaoFfiLayoutConfig cfg{
+        containerWidth,
+        static_cast<uint32_t>(columns),
+        (columns >= 7) ? 10.0 : 14.0,
+        footerHeight,
+        0.0,
+    };
+    std::shared_ptr<LayoutBuffer> buf;
+    if (viewMode == QStringLiteral("grid")) {
+        buf = LayoutBuffer::computeGrid(cfg, static_cast<uint32_t>(itemCount), outErr);
+    } else {
+        buf = (viewMode == QStringLiteral("adaptive"))
+                  ? LayoutBuffer::computeAdaptive(cfg, ratios, outErr)
+                  : LayoutBuffer::compute(cfg, ratios, outErr);
+    }
+    if (!buf) return false;
+    auto idx = std::make_shared<LayoutIndex>();
+    idx->build(buf->cards());
+    *outBuf = std::move(buf);
+    *outIdx = std::move(idx);
+    return true;
+}
 
-    if (metaIncluded) {
-        m_metaLoaded = true;
-        const QJsonValue infoVal = obj.value(QStringLiteral("libraryInfo"));
-        if (infoVal.isObject()) {
+std::shared_ptr<LibraryController::ParsedSnapshotData> LibraryController::parseSnapshotInWorker(
+    const QByteArray& payloadUtf8, const QString& currentDbPath, int mediaRevision,
+    const QHash<QString, int>& prevThumbRevs, double containerWidth, int columns,
+    const QString& viewMode, double footerHeight) {
+    const QJsonDocument doc = QJsonDocument::fromJson(payloadUtf8);
+    if (!doc.isObject()) return nullptr;
+    const QJsonObject obj = doc.object();
+    auto out = std::make_shared<ParsedSnapshotData>();
+    out->rootObj = obj;
+    out->metaIncluded = obj.value(QStringLiteral("metaIncluded")).toBool(true);
+
+    if (out->metaIncluded) {
+        if (const QJsonValue infoVal = obj.value(QStringLiteral("libraryInfo"));
+            infoVal.isObject()) {
             const QJsonObject infoObj = infoVal.toObject();
-            m_libraryName =
+            out->libraryName =
                 infoObj.value(QStringLiteral("name")).toString(QStringLiteral("MiaoPic 素材库"));
-            m_libraryMode =
+            out->libraryMode =
                 infoObj.value(QStringLiteral("mode")).toString(QStringLiteral("managed"));
         } else {
-            const QString dirName = QFileInfo(m_currentDbPath).dir().dirName();
-            m_libraryName = dirName.isEmpty() ? QStringLiteral("新建素材库") : dirName;
-            m_libraryMode = QStringLiteral("managed");
+            const QString dirName = QFileInfo(currentDbPath).dir().dirName();
+            out->libraryName = dirName.isEmpty() ? QStringLiteral("新建素材库") : dirName;
+            out->libraryMode = QStringLiteral("managed");
         }
-
         const QJsonObject countsObj = obj.value(QStringLiteral("counts")).toObject();
-        m_countAll = countsObj.value(QStringLiteral("all")).toInt();
-        m_countOrphans = countsObj.value(QStringLiteral("orphans")).toInt();
-        m_countUntagged = countsObj.value(QStringLiteral("untagged")).toInt();
-        m_countTrashed = countsObj.value(QStringLiteral("trashed")).toInt();
-        m_folderModel.setTreeFromJson(obj.value(QStringLiteral("folderTree")).toArray());
-
-        const QJsonArray tagsArr = obj.value(QStringLiteral("tags")).toArray();
-        QVariantList parsedTags;
-        parsedTags.reserve(tagsArr.size());
-        for (const QJsonValue& tv : tagsArr) {
-            if (tv.isObject()) {
-                parsedTags.append(tv.toObject().toVariantMap());
-            }
-        }
-        m_tags = std::move(parsedTags);
+        out->countAll = countsObj.value(QStringLiteral("all")).toInt();
+        out->countOrphans = countsObj.value(QStringLiteral("orphans")).toInt();
+        out->countUntagged = countsObj.value(QStringLiteral("untagged")).toInt();
+        out->countTrashed = countsObj.value(QStringLiteral("trashed")).toInt();
+        out->folderTreeArr = obj.value(QStringLiteral("folderTree")).toArray();
+        out->tags = JsonUtil::toVariantMapList(obj.value(QStringLiteral("tags")).toArray());
     }
 
-    // 解析当前文件夹的直接子文件夹卡片，并将其样例图注册到独立前缀 `folder-preview/`
     const QJsonArray subArr = obj.value(QStringLiteral("subfolders")).toArray();
-    QVariantList parsedSubs;
-    parsedSubs.reserve(subArr.size());
-    QHash<QString, MediaSourceEntry> folderPreviewEntries;
+    out->subfolders.reserve(subArr.size());
     for (const QJsonValue& sv : subArr) {
-        if (!sv.isObject()) {
-            continue;
-        }
+        if (!sv.isObject()) continue;
         const QJsonObject sf = sv.toObject();
         QVariantList sampleList;
         const QJsonArray samplesArr = sf.value(QStringLiteral("samples")).toArray();
         sampleList.reserve(samplesArr.size());
         for (const QJsonValue& itemVal : samplesArr) {
-            if (!itemVal.isObject()) {
-                continue;
-            }
+            if (!itemVal.isObject()) continue;
             const QJsonObject sm = itemVal.toObject();
             const QString sid = sm.value(QStringLiteral("id")).toString();
             const QString absPath = sm.value(QStringLiteral("absPath")).toString();
             const QString fileHash = sm.value(QStringLiteral("fileHash")).toString();
             const bool isOffline = sm.value(QStringLiteral("isOffline")).toBool();
             if (!sid.isEmpty() && !absPath.isEmpty()) {
-                folderPreviewEntries.insert(QStringLiteral("folder-preview/") + sid,
-                                            MediaSourceEntry{absPath, isOffline, fileHash});
+                out->folderPreviewEntries.insert(QStringLiteral("folder-preview/") + sid,
+                                                 MediaSourceEntry{absPath, isOffline, fileHash});
             }
             sampleList.append(QVariantMap{
                 {QStringLiteral("id"), sid},
@@ -488,141 +412,243 @@ void LibraryController::handleSnapshotPayload(const QJsonObject& obj) {
                      ? QString()
                      : QStringLiteral("image://miaopic-thumb/folder-preview/%1?rev=%2")
                            .arg(sid)
-                           .arg(m_mediaRevision)},
+                           .arg(mediaRevision)},
             });
         }
-        parsedSubs.append(QVariantMap{
+        out->subfolders.append(QVariantMap{
             {QStringLiteral("id"), sf.value(QStringLiteral("id")).toString()},
             {QStringLiteral("name"), sf.value(QStringLiteral("name")).toString()},
             {QStringLiteral("color"), sf.value(QStringLiteral("color")).toString()},
             {QStringLiteral("assetCount"), sf.value(QStringLiteral("assetCount")).toInt()},
             {QStringLiteral("totalCount"), sf.value(QStringLiteral("totalCount")).toInt()},
-            {QStringLiteral("childFolderCount"), sf.value(QStringLiteral("childFolderCount")).toInt()},
+            {QStringLiteral("childFolderCount"),
+             sf.value(QStringLiteral("childFolderCount")).toInt()},
             {QStringLiteral("samples"), sampleList},
         });
     }
-    const bool subsChanged = (parsedSubs != m_currentSubfolders);
-    if (m_mediaRegistry != nullptr) {
-        m_mediaRegistry->replaceSourcesWithPrefix(QStringLiteral("folder-preview/"),
-                                                  folderPreviewEntries);
-    }
-    if (subsChanged) {
-        m_currentSubfolders = std::move(parsedSubs);
-    }
-
-    applySnapshotSearchMeta(obj, metaIncluded);
-
-    // 保留每张资产已升级的局部版本号，避免每次切文件夹/筛选无谓刷新 URL 触发二次解码
-    QHash<QString, int> prevThumbRevs;
-    prevThumbRevs.reserve(static_cast<qsizetype>(m_assets.size()));
-    for (const AssetCardRecord& oldRec : m_assets) {
-        if (oldRec.thumbRevision > m_mediaRevision) {
-            prevThumbRevs.insert(oldRec.id, oldRec.thumbRevision);
-        }
-    }
 
     const QJsonArray assetsArr = obj.value(QStringLiteral("assets")).toArray();
-    m_assets.clear();
-    m_assetIndexById.clear();
-    m_assets.reserve(static_cast<size_t>(assetsArr.size()));
-    m_assetIndexById.reserve(assetsArr.size());
+    out->assets.reserve(static_cast<size_t>(assetsArr.size()));
+    out->assetIndexById.reserve(assetsArr.size());
+    out->assetMediaEntries.reserve(assetsArr.size());
+    std::vector<double> ratios;
+    if (viewMode != QStringLiteral("grid")) ratios.reserve(static_cast<size_t>(assetsArr.size()));
     for (const QJsonValue& val : assetsArr) {
-        if (!val.isObject()) {
-            continue;
-        }
+        if (!val.isObject()) continue;
         const QJsonObject a = val.toObject();
+        auto s = [&a](const char* k) { return a.value(QLatin1String(k)).toString(); };
+        auto iv = [&a](const char* k) { return a.value(QLatin1String(k)).toInt(); };
         AssetCardRecord rec;
-        rec.id = a.value(QStringLiteral("id")).toString();
-        rec.fileName = a.value(QStringLiteral("fileName")).toString();
-        rec.ext = a.value(QStringLiteral("ext")).toString();
-        rec.fileHash = a.value(QStringLiteral("fileHash")).toString();
-        rec.naturalWidth = a.value(QStringLiteral("naturalWidth")).toInt();
-        rec.naturalHeight = a.value(QStringLiteral("naturalHeight")).toInt();
+        rec.id = s("id");
+        rec.fileName = s("fileName");
+        rec.ext = s("ext");
+        rec.fileHash = s("fileHash");
+        rec.naturalWidth = iv("naturalWidth");
+        rec.naturalHeight = iv("naturalHeight");
         rec.aspectRatio = a.value(QStringLiteral("aspectRatio")).toDouble(1.0);
-        if (rec.aspectRatio <= 0.0) {
-            rec.aspectRatio = 1.0;
-        }
-        rec.rating = a.value(QStringLiteral("rating")).toInt();
-        rec.note = a.value(QStringLiteral("note")).toString();
-        rec.sourceUrl = a.value(QStringLiteral("sourceUrl")).toString();
-        rec.absPath = a.value(QStringLiteral("absPath")).toString();
+        if (rec.aspectRatio <= 0.0) rec.aspectRatio = 1.0;
+        rec.rating = iv("rating");
+        rec.note = s("note");
+        rec.sourceUrl = s("sourceUrl");
+        rec.absPath = s("absPath");
         rec.isOffline = a.value(QStringLiteral("isOffline")).toBool();
         rec.hdrType = a.value(QStringLiteral("hdrType")).toString(QStringLiteral("none"));
-        rec.thumbRevision = prevThumbRevs.value(rec.id, m_mediaRevision);
-        const QJsonArray tcArr = a.value(QStringLiteral("topColors")).toArray();
-        for (const QJsonValue& cv : tcArr) {
-            if (cv.isString()) {
-                rec.topColors.append(cv.toString());
+        rec.colorMode = a.value(QStringLiteral("colorMode")).toString(QStringLiteral("RGB"));
+        rec.bitDepth = a.value(QStringLiteral("bitDepth")).toInt(8);
+        rec.iccProfile = a.value(QStringLiteral("iccProfile")).toString();
+        const bool isHdrCard = !rec.hdrType.isEmpty() && rec.hdrType != QStringLiteral("none");
+        if (!isHdrCard) {
+            const QString cmUpper = rec.colorMode.toUpper();
+            const QString iccLow = rec.iccProfile.toLower();
+            QString spaceTag;
+            if (cmUpper == QStringLiteral("CMYK")) {
+                spaceTag = QStringLiteral("CMYK");
+            } else if (iccLow.contains(QStringLiteral("p3"))) {
+                spaceTag = QStringLiteral("P3");
+            } else if (iccLow.contains(QStringLiteral("adobe"))) {
+                spaceTag = QStringLiteral("Adobe RGB");
+            } else if (iccLow.contains(QStringLiteral("2020"))) {
+                spaceTag = QStringLiteral("BT.2020");
+            } else if (iccLow.contains(QStringLiteral("prophoto"))) {
+                spaceTag = QStringLiteral("ProPhoto");
+            }
+            if (!spaceTag.isEmpty() && rec.bitDepth >= 16) {
+                rec.colorBadge = spaceTag + QStringLiteral(" · 16b");
+            } else if (!spaceTag.isEmpty()) {
+                rec.colorBadge = spaceTag;
+            } else if (rec.bitDepth >= 16) {
+                rec.colorBadge = QStringLiteral("16-bit");
             }
         }
-        m_assetIndexById.insert(rec.id, static_cast<uint32_t>(m_assets.size()));
-        m_assets.push_back(std::move(rec));
+        rec.thumbRevision = prevThumbRevs.value(rec.id, mediaRevision);
+        rec.topColors = JsonUtil::toStringList(a.value(QStringLiteral("topColors")).toArray());
+        if (viewMode != QStringLiteral("grid")) ratios.push_back(rec.aspectRatio);
+        out->assetMediaEntries.insert(QStringLiteral("asset/") + rec.id,
+                                      MediaSourceEntry{rec.absPath, rec.isOffline, rec.fileHash});
+        out->assetIndexById.insert(rec.id, static_cast<uint32_t>(out->assets.size()));
+        out->assets.push_back(std::move(rec));
     }
 
-    registerAssetsToMediaRegistry();
-    triggerStartupThumbPrewarm();
-    m_layoutUpToDate = false;
-    rebuildLayoutFromAssets();
-    // 仅当库名或库模式发生真实变更时才发射 libraryStateChanged，彻底斩断每次筛选/切文件夹的级联风暴
-    if (m_libraryName != prevName || m_libraryMode != prevMode) {
-        emit libraryStateChanged();
+    // 预计算布局缓冲与 O(log N + k) 线段树索引
+    out->layoutContainerWidth = containerWidth;
+    out->layoutColumns = columns;
+    out->layoutViewMode = viewMode;
+    out->layoutFooterHeight = footerHeight;
+    if (!out->assets.empty()) {
+        computeLayoutPair(containerWidth, columns, viewMode, footerHeight, out->assets.size(),
+                          ratios, &out->layoutBuffer, &out->layoutIndex, nullptr);
     }
-    if (subsChanged) {
-        emit subfoldersChanged();
+    return out;
+}
+
+void LibraryController::requestSnapshot(bool includeMeta) {
+    if (!m_libraryOpen || m_engineCtrl == nullptr || !m_engineCtrl->engineHandle().isValid()) {
+        return;
     }
+    const QJsonObject qObj = buildSnapshotQueryObject(includeMeta);
+    const uint64_t snapSeq = ++m_snapshotSeq;
+    const uint64_t expectedEpoch = m_libraryEpoch;
+    m_snapshotTimer.restart();
+
+    FfiAsync::dispatch(
+        m_engineCtrl->engineHandle(), m_engineCtrl->dispatcher(), this,
+        miaopic_library_snapshot_async,
+        [this, snapSeq, expectedEpoch](const FfiCallResult& res) {
+            if (snapSeq != m_snapshotSeq || expectedEpoch != m_libraryEpoch || !m_libraryOpen) {
+                return;
+            }
+            if (!res.isOk()) {
+                m_lastQueryMs = static_cast<double>(m_snapshotTimer.nsecsElapsed()) / 1'000'000.0;
+                m_lastError = res.message;
+                emit libraryStateChanged();
+                return;
+            }
+
+            // 中小快照（< 32KB）直接同步解析；大快照移至后台线程池解析 JSON + 构建布局线段树，避免 50k+ 图掉帧
+            constexpr qsizetype kAsyncParseThresholdBytes = 32 * 1024;
+            if (res.payloadJsonUtf8.size() < kAsyncParseThresholdBytes) {
+                m_lastQueryMs = static_cast<double>(m_snapshotTimer.nsecsElapsed()) / 1'000'000.0;
+                if (auto parsed = parseSnapshotInWorker(
+                        res.payloadJsonUtf8, m_currentDbPath, m_mediaRevision,
+                        collectPrevThumbRevs(), m_lastContainerWidth, m_lastColumns, m_lastViewMode,
+                        m_lastFooterHeight)) {
+                    applyParsedSnapshot(std::move(parsed));
+                }
+                return;
+            }
+
+            UiAsync::runOnPool(
+                nullptr, this,
+                [payloadCopy = res.payloadJsonUtf8, dbPathCopy = m_currentDbPath,
+                 mediaRevCopy = m_mediaRevision, prevThumbRevs = collectPrevThumbRevs(),
+                 widthCopy = m_lastContainerWidth, colsCopy = m_lastColumns,
+                 viewModeCopy = m_lastViewMode, footerCopy = m_lastFooterHeight]() {
+                    return parseSnapshotInWorker(payloadCopy, dbPathCopy, mediaRevCopy,
+                                                 prevThumbRevs, widthCopy, colsCopy, viewModeCopy,
+                                                 footerCopy);
+                },
+                [this, snapSeq, expectedEpoch](std::shared_ptr<ParsedSnapshotData> parsed) {
+                    if (snapSeq != m_snapshotSeq || expectedEpoch != m_libraryEpoch ||
+                        !m_libraryOpen) {
+                        return;
+                    }
+                    m_lastQueryMs =
+                        static_cast<double>(m_snapshotTimer.nsecsElapsed()) / 1'000'000.0;
+                    if (parsed) applyParsedSnapshot(std::move(parsed));
+                });
+        },
+        m_currentDbPath.toUtf8().constData(), JsonUtil::toCompact(qObj).constData());
+}
+
+void LibraryController::applyParsedSnapshot(std::shared_ptr<ParsedSnapshotData> parsed) {
+    if (!parsed) return;
+    const bool metaIncluded = parsed->metaIncluded;
+    const QString prevName = m_libraryName;
+    const QString prevMode = m_libraryMode;
+
     if (metaIncluded) {
-        emit recentFoldersChanged();
+        m_metaLoaded = true;
+        m_libraryName = std::move(parsed->libraryName);
+        m_libraryMode = std::move(parsed->libraryMode);
+        m_countAll = parsed->countAll;
+        m_countOrphans = parsed->countOrphans;
+        m_countUntagged = parsed->countUntagged;
+        m_countTrashed = parsed->countTrashed;
+        m_folderModel.setTreeFromJson(parsed->folderTreeArr);
+        m_tags = std::move(parsed->tags);
     }
+
+    const bool subsChanged = (parsed->subfolders != m_currentSubfolders);
+    if (m_mediaRegistry != nullptr) {
+        m_mediaRegistry->replaceSourcesWithPrefix(QStringLiteral("folder-preview/"),
+                                                  parsed->folderPreviewEntries);
+    }
+    if (subsChanged) m_currentSubfolders = std::move(parsed->subfolders);
+
+    applySnapshotSearchMeta(parsed->rootObj, metaIncluded);
+
+    m_assets = std::move(parsed->assets);
+    m_assetIndexById = std::move(parsed->assetIndexById);
+    if (m_mediaRegistry != nullptr) {
+        m_mediaRegistry->replaceSourcesWithPrefix(QStringLiteral("asset/"),
+                                                  parsed->assetMediaEntries);
+    }
+    triggerStartupThumbPrewarm();
+
+    const bool layoutMatches = qFuzzyCompare(parsed->layoutContainerWidth, m_lastContainerWidth) &&
+                               parsed->layoutColumns == m_lastColumns &&
+                               parsed->layoutViewMode == m_lastViewMode &&
+                               qFuzzyCompare(parsed->layoutFooterHeight, m_lastFooterHeight);
+    if (m_assets.empty()) {
+        m_buffer.reset();
+        m_index.reset();
+        m_layoutUpToDate = true;
+        emit layoutUpdated();
+    } else if (layoutMatches && parsed->layoutBuffer && parsed->layoutIndex) {
+        m_buffer = std::move(parsed->layoutBuffer);
+        m_index = std::move(parsed->layoutIndex);
+        m_layoutUpToDate = true;
+        emit layoutUpdated();
+    } else {
+        m_layoutUpToDate = false;
+        rebuildLayoutFromAssets();
+    }
+
+    if (m_libraryName != prevName || m_libraryMode != prevMode) emit libraryStateChanged();
+    if (subsChanged) emit subfoldersChanged();
+    if (metaIncluded) emit recentFoldersChanged();
     emit snapshotChanged();
 }
 
 void LibraryController::triggerStartupThumbPrewarm() {
-    if (m_didStartupPrewarm || m_mediaRegistry == nullptr || m_assets.empty()) {
-        return;
-    }
+    if (m_didStartupPrewarm || m_mediaRegistry == nullptr || m_assets.empty()) return;
     const QString cacheRoot = m_mediaRegistry->cacheRoot();
-    if (cacheRoot.isEmpty()) {
-        return;
-    }
+    if (cacheRoot.isEmpty()) return;
     m_didStartupPrewarm = true;
 
     QJsonArray items;
-    constexpr size_t kMaxPrewarmCount = 24;
     for (const AssetCardRecord& rec : m_assets) {
-        if (static_cast<size_t>(items.size()) >= kMaxPrewarmCount) {
-            break;
-        }
-        if (rec.isOffline || rec.id.isEmpty()) {
-            continue;
-        }
-        QJsonObject item;
-        item.insert(QStringLiteral("assetId"), QStringLiteral("asset/") + rec.id);
-        if (!rec.fileHash.isEmpty()) {
-            item.insert(QStringLiteral("fileHash"), rec.fileHash);
-        }
+        if (items.size() >= 24) break;
+        if (rec.isOffline || rec.id.isEmpty()) continue;
+        QJsonObject item{{QStringLiteral("assetId"), QStringLiteral("asset/") + rec.id}};
+        if (!rec.fileHash.isEmpty()) item.insert(QStringLiteral("fileHash"), rec.fileHash);
         items.append(item);
     }
-    if (items.isEmpty()) {
-        return;
-    }
+    if (items.isEmpty()) return;
 
-    QJsonObject req;
-    req.insert(QStringLiteral("bucket"), static_cast<int>(m_mediaRegistry->recommendedBucket()));
-    req.insert(QStringLiteral("tier"), static_cast<int>(m_mediaRegistry->thumbTier()));
-    req.insert(QStringLiteral("displayTier"), static_cast<int>(m_mediaRegistry->displayTier()));
-    req.insert(QStringLiteral("items"), items);
-
-    const QByteArray cacheUtf8 = cacheRoot.toUtf8();
-    const QByteArray reqUtf8 = QJsonDocument(req).toJson(QJsonDocument::Compact);
-    (void)FfiCallResult::takeRaw(
-        miaopic_thumb_prewarm_cached_batch(cacheUtf8.constData(), reqUtf8.constData()));
+    const QJsonObject req{
+        {QStringLiteral("bucket"), static_cast<int>(m_mediaRegistry->recommendedBucket())},
+        {QStringLiteral("tier"), static_cast<int>(m_mediaRegistry->thumbTier())},
+        {QStringLiteral("displayTier"), static_cast<int>(m_mediaRegistry->displayTier())},
+        {QStringLiteral("items"), items},
+    };
+    (void)FfiCallResult::takeRaw(miaopic_thumb_prewarm_cached_batch(
+        cacheRoot.toUtf8().constData(), JsonUtil::toCompact(req).constData()));
 }
 
 void LibraryController::reloadAllThumbnails() {
     ++m_mediaRevision;
-    for (AssetCardRecord& rec : m_assets) {
-        rec.thumbRevision = m_mediaRevision;
-    }
+    for (AssetCardRecord& rec : m_assets) rec.thumbRevision = m_mediaRevision;
     emit cardDataChanged();
 }
 

@@ -2,9 +2,9 @@ use std::ffi::CString;
 use std::path::{Path, PathBuf};
 
 use crate::{
-    miaopic_ffi_hdr_image_result_free, miaopic_ffi_image_result_free, miaopic_ffi_rgba16f_free,
-    miaopic_ffi_rgba_free, miaopic_media_resolve_hdr_preview, miaopic_media_resolve_preview,
-    miaopic_media_resolve_thumb, MiaoFfiErrorCode,
+    miaopic_ffi_hdr_image_result_free, miaopic_ffi_image_result_free, miaopic_ffi_rgba16f_vec_free,
+    miaopic_ffi_rgba_vec_free, miaopic_media_resolve_hdr_preview, miaopic_media_resolve_preview_fast,
+    MiaoFfiErrorCode,
 };
 
 fn fixtures_dir() -> PathBuf {
@@ -56,32 +56,25 @@ fn resolve_thumb_and_preview_all_fixtures_and_cache_hit() {
         let src_c = cstr(&path);
 
         unsafe {
-            // 1) 首次缩略图：未命中缓存
-            let r1 = miaopic_media_resolve_thumb(src_c.as_ptr(), cache_c.as_ptr(), 0);
-            assert_eq!(r1.status.code, MiaoFfiErrorCode::Ok, "缩略图解码失败: {name}");
-            assert!(!r1.from_cache, "{name} 首次应未命中缓存");
+            // 1) 首次高清预览：验证正常解码与像素长度
+            let r1 = miaopic_media_resolve_preview_fast(0, src_c.as_ptr(), cache_c.as_ptr(), std::ptr::null(), 0);
+            assert_eq!(r1.status.code, MiaoFfiErrorCode::Ok, "预览解码失败: {name}");
             assert!(r1.width > 0 && r1.height > 0);
             assert_eq!(r1.rgba_len, (r1.width * r1.height * 4) as usize);
             assert!(!r1.rgba_ptr.is_null());
             miaopic_ffi_image_result_free(r1);
 
-            // 2) 二次缩略图：命中缓存，模拟 C++ 零拷贝接管像素指针后独立释放
-            let mut r2 = miaopic_media_resolve_thumb(src_c.as_ptr(), cache_c.as_ptr(), 0);
+            // 2) 二次高清预览：模拟 C++ 零拷贝接管像素指针后独立释放
+            let mut r2 = miaopic_media_resolve_preview_fast(0, src_c.as_ptr(), cache_c.as_ptr(), std::ptr::null(), 0);
             assert_eq!(r2.status.code, MiaoFfiErrorCode::Ok);
-            assert!(r2.from_cache, "{name} 第二次应命中磁盘缓存");
             let detached_ptr = r2.rgba_ptr;
             let detached_len = r2.rgba_len;
+            let detached_cap = r2.rgba_cap;
             r2.rgba_ptr = std::ptr::null_mut();
             r2.rgba_len = 0;
+            r2.rgba_cap = 0;
             miaopic_ffi_image_result_free(r2);
-            miaopic_ffi_rgba_free(detached_ptr, detached_len);
-
-            // 3) 高清预览图
-            let p1 = miaopic_media_resolve_preview(src_c.as_ptr(), cache_c.as_ptr(), 0);
-            assert_eq!(p1.status.code, MiaoFfiErrorCode::Ok, "预览图解码失败: {name}");
-            assert!(p1.width > 0 && p1.height > 0);
-            assert_eq!(p1.rgba_len, (p1.width * p1.height * 4) as usize);
-            miaopic_ffi_image_result_free(p1);
+            miaopic_ffi_rgba_vec_free(detached_ptr, detached_len, detached_cap);
         }
     }
 }
@@ -109,7 +102,7 @@ fn preview_cmyk_and_16bit_psd_color_matches_v1_baseline() {
 
         let src_c = cstr(&psd_path);
         unsafe {
-            let res = miaopic_media_resolve_preview(src_c.as_ptr(), cache_c.as_ptr(), 0);
+            let res = miaopic_media_resolve_preview_fast(0, src_c.as_ptr(), cache_c.as_ptr(), std::ptr::null(), 0);
             assert_eq!(res.status.code, MiaoFfiErrorCode::Ok, "预览解码失败: {psd_name}");
             assert_eq!(res.width, v1_baseline.width);
             assert_eq!(res.height, v1_baseline.height);
@@ -173,7 +166,7 @@ fn corrupt_and_missing_files_return_stable_error_codes() {
     let bad_c = cstr(&bad_file);
 
     unsafe {
-        let r = miaopic_media_resolve_thumb(bad_c.as_ptr(), cache_c.as_ptr(), 0);
+        let r = miaopic_media_resolve_preview_fast(0, bad_c.as_ptr(), cache_c.as_ptr(), std::ptr::null(), 0);
         assert_eq!(r.status.code, MiaoFfiErrorCode::DecodeFailed);
         assert!(r.rgba_ptr.is_null());
         miaopic_ffi_image_result_free(r);
@@ -181,7 +174,7 @@ fn corrupt_and_missing_files_return_stable_error_codes() {
         // 2) 不存在的文件（存在的卷）
         let missing = tmp.path().join("not_exists.png");
         let missing_c = cstr(&missing);
-        let r2 = miaopic_media_resolve_thumb(missing_c.as_ptr(), cache_c.as_ptr(), 0);
+        let r2 = miaopic_media_resolve_preview_fast(0, missing_c.as_ptr(), cache_c.as_ptr(), std::ptr::null(), 0);
         assert_eq!(r2.status.code, MiaoFfiErrorCode::AssetNotFound);
         miaopic_ffi_image_result_free(r2);
     }
@@ -245,19 +238,16 @@ fn resolve_hdr_preview_returns_linear_rgba16f_with_extended_highlights() {
 
         let ptr = res.rgba16f_ptr;
         let len = res.rgba16f_len;
+        let cap = res.rgba16f_cap;
         res.rgba16f_ptr = std::ptr::null_mut();
         res.rgba16f_len = 0;
+        res.rgba16f_cap = 0;
         miaopic_ffi_hdr_image_result_free(res);
-        miaopic_ffi_rgba16f_free(ptr, len);
+        miaopic_ffi_rgba16f_vec_free(ptr, len, cap);
     }
 
-    // 若外部提供了真实 ImageMagick 生成的 HDR 样本目录，端到端验证缩略图 + RGBA16F 预览
+    // 若外部提供了真实 HDR 样本目录，端到端验证缩略图 + RGBA16F 预览
     if let Ok(dir_str) = std::env::var("MIAOPIC_HDR_E2E_DIR") {
-        let magick_bin = std::env::var("MIAOPIC_MAGICK_BIN").ok().map(PathBuf::from);
-        let st = miaopic_core::media::magick::register_global(magick_bin.as_deref(), None, None)
-            .expect("注册 Tier 2 ImageMagick 失败");
-        assert!(st.available, "E2E 验证需要可用的 ImageMagick Q16-HDRI");
-
         let e2e_dir = PathBuf::from(dir_str);
         let cache_c = cstr(tmp.path());
         for entry in std::fs::read_dir(&e2e_dir).unwrap().flatten() {
@@ -268,7 +258,7 @@ fn resolve_hdr_preview_returns_linear_rgba16f_with_extended_highlights() {
             let name = p.file_name().unwrap().to_string_lossy().to_string();
             let p_c = cstr(&p);
             unsafe {
-                let thumb = miaopic_media_resolve_thumb(p_c.as_ptr(), cache_c.as_ptr(), 0);
+                let thumb = miaopic_media_resolve_preview_fast(0, p_c.as_ptr(), cache_c.as_ptr(), std::ptr::null(), 0);
                 assert_eq!(
                     thumb.status.code,
                     MiaoFfiErrorCode::Ok,
@@ -296,7 +286,6 @@ fn resolve_hdr_preview_returns_linear_rgba16f_with_extended_highlights() {
                 miaopic_ffi_hdr_image_result_free(hdr);
             }
         }
-        miaopic_core::media::magick::clear_global();
     }
 }
 

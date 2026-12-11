@@ -1,102 +1,71 @@
-//! 查询条件构建与执行：`query_assets` / `count_assets`。
+//! 查询条件构建与执行：`QuerySpec` + `query_assets` / `count_assets`。
 //!
-//! 从 `query.rs` 拆出（红线 8：单文件 ≤ 400 行）。
-//!
-//! ## 为什么把所有条件拼成一条 SQL 而不是分支
-//!
-//! Step 1.2 时这里是三条互斥的 `if` 分支（孤儿 / 文件夹 / 全库）。
-//! Step 1.3 加入标签与星级后组合爆炸：文件夹 × 标签 AND/OR × 星级
-//! 会是 2×3×3 条分支，且每条都要单独写 COUNT 版本 —— 必然漏。
-//!
-//! 改成 [`QuerySpec`] + 条件累加：所有条件都是**可选 AND 追加**，
-//! 查询与计数共用同一份条件构造，从根本上消除「改了一处漏另一处」。
-//!
-//! 这正是 Step 1.2 漏改 `count_assets` 那个 `\u{1}` bug 的根治办法：
-//! 当时 `query_assets` 修了前缀上界，`count_assets` 还留着旧写法，
-//! 表现为「文件夹里能看到 30 张，左侧数字显示 3」。
+//! 所有筛选条件以可选 `AND` 累加，查询、计数与 Omni-Bar 检索共用同一份 `QuerySpec`，
+//! 保证筛选语义 100% 一致。
 
-use rusqlite::Connection;
+use std::collections::{HashMap, HashSet};
+
+use rusqlite::{Connection, ToSql};
 
 use crate::error::{MiaoError, MiaoResult};
 
 use super::query::{
     map_card, prefix_upper_bound, AssetCard, AssetQuery, SortField, SortOrder, TagMatchMode,
 };
+use super::util::{in_placeholders, SQL_IN_CHUNK};
 
-/// 卡片查询的列清单（含离线合并表达式）。
-///
-/// 列顺序必须与 `query.rs::map_card` 的下标完全一致 ——
-/// 这是跨文件的隐式契约。
+/// 卡片查询列清单（列序与 `query.rs::map_card` 严格一一对应）。
 const CARD_COLS: &str = "a.id, a.file_name, a.ext, a.file_hash, a.natural_width,
                         a.natural_height, a.aspect_ratio, a.rating, a.note, a.source_url,
                         r.root_path, a.rel_path,
                         CASE WHEN a.is_offline = 1 OR r.is_offline = 1 THEN 1 ELSE 0 END,
-                        a.hdr_type";
+                        a.hdr_type, a.color_mode, a.bit_depth, a.icc_profile";
 
-/// 一份可复用的查询规格：JOIN、WHERE 条件与绑定值。
-///
-/// 查询与计数**共用**它，因此两者的筛选语义不可能走偏。
-///
-/// ## 为什么是 `pub(crate)` 而不是私有（Step 1.4）
-///
-/// Omni-Bar 指令检索（`search/sql.rs`）需要往同一份规格上**追加**
-/// 条件（`W/H/R/S/F/T/*/C/D` 与 FTS 关键词）。让它复用 `QuerySpec`
-/// 而不是另写一套查询器，是 TODO.md 明确的要求 —— 否则「搜索结果
-/// 与搜索计数对不上」这类 bug 会以新形态复活。
-///
-/// 暴露的接口刻意只有三个：`new` / `bind` / `push_condition`。
-/// `joins` 与 `where_clause` 不对检索层开放，因为「怎么 JOIN」
-/// 属于查询引擎的职责，不该由调用方决定。
+/// 可复用查询规格：JOIN、WHERE 条件与绑定值（`query_assets` / `count_assets` / `search` 共用）。
+#[derive(Default)]
 pub(crate) struct QuerySpec {
     joins: String,
-    /// 每个元素是条件片段（不含 `AND` 前缀，由 `where_clause` 加）
     conditions: Vec<String>,
-    binds: Vec<Box<dyn rusqlite::ToSql>>,
-    /// true = 只查回收站（`is_trashed = 1`）；false = 常规画廊/检索（`is_trashed = 0`）
+    binds: Vec<Box<dyn ToSql>>,
+    /// `true` 仅查回收站（`is_trashed = 1`），`false` 常规画廊/检索（`is_trashed = 0`）
     trashed_only: bool,
-    /// 可选排序覆盖（例如内存 CIELAB 色彩检索按 ΔE 升序 `_cm.key ASC, a.id ASC`）
+    /// 可选排序覆盖（如 CIELAB 色彩检索按 ΔE 升序 `_cm.key ASC, a.id ASC`）
     order_override: Option<String>,
 }
 
 impl QuerySpec {
-    pub(crate) fn new() -> Self {
-        Self {
-            joins: String::new(),
-            conditions: Vec::new(),
-            binds: Vec::new(),
-            trashed_only: false,
-            order_override: None,
-        }
-    }
-
-    /// 追加一个绑定值，返回它在 SQL 里的占位符编号（从 1 开始）。
-    pub(crate) fn bind(&mut self, value: Box<dyn rusqlite::ToSql>) -> usize {
+    /// 追加单个绑定值，返回 1-based SQL 占位符编号。
+    pub(crate) fn bind(&mut self, value: Box<dyn ToSql>) -> usize {
         self.binds.push(value);
         self.binds.len()
     }
 
-    /// 追加一个条件（不带绑定值）。
+    /// 批量绑定字符串集合，返回 `?i,?i+1,...` 占位符串。
+    pub(crate) fn bind_list(&mut self, values: impl IntoIterator<Item = String>) -> String {
+        values
+            .into_iter()
+            .map(|v| format!("?{}", self.bind(Box::new(v))))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
     pub(crate) fn push_condition(&mut self, sql: impl Into<String>) {
         self.conditions.push(sql.into());
     }
 
-    /// 追加一个 JOIN 片段（供内存色卡索引 `JOIN json_each(?n)` 驱动查询使用）。
     pub(crate) fn push_join(&mut self, sql: impl AsRef<str>) {
         self.joins.push_str(sql.as_ref());
     }
 
-    /// 指定优先排序子句（如 ΔE 色差升序）。
     pub(crate) fn set_order_override(&mut self, sql: impl Into<String>) {
         self.order_override = Some(sql.into());
     }
 
-    /// WHERE 子句（含 `WHERE` 关键字）。
-    ///
-    /// **`a.is_trashed = 0` 恒在**，不是可选条件 —— 它是所有查询的
-    /// 基线（回收站素材永不进画廊）。早期版本把它写在
-    /// `if !conditions.is_empty()` 里面，导致「无筛选条件时回收站
-    /// 素材全部泄漏到全库视图」。这类 bug 很隐蔽：只在用户
-    /// 清空筛选后才出现。
+    fn bind_refs<'a>(&'a self, extra: &'a [Box<dyn ToSql>]) -> Vec<&'a dyn ToSql> {
+        self.binds.iter().chain(extra.iter()).map(Box::as_ref).collect()
+    }
+
+    /// WHERE 子句：`a.is_trashed` 基线恒在，防止清空筛选时回收站素材泄漏。
     fn where_clause(&self) -> String {
         let mut out = String::from(if self.trashed_only {
             "\n  WHERE a.is_trashed = 1"
@@ -111,23 +80,17 @@ impl QuerySpec {
     }
 }
 
-/// 把 `AssetQuery` 编译成 `QuerySpec`。
-fn build_spec(conn: &Connection, q: &AssetQuery) -> MiaoResult<QuerySpec> {
-    let mut spec = QuerySpec::new();
-    spec.trashed_only = q.only_trashed;
+/// 把 `AssetQuery` 编译成 `QuerySpec`（常规查询、计数与检索层共用）。
+pub(crate) fn build_spec_for_search(conn: &Connection, q: &AssetQuery) -> MiaoResult<QuerySpec> {
+    let mut spec = QuerySpec { trashed_only: q.only_trashed, ..Default::default() };
 
-    // ---- 1) 文件夹子树（含子孙）----
+    // 1) 文件夹子树（非关联 IN 走 idx_folders_path + idx_asset_folders_folder 索引驱动）
     if let Some(folder_id) = &q.folder_id {
         let path: String = conn
-            .query_row("SELECT path FROM folders WHERE id = ?1", [folder_id], |r| {
-                r.get(0)
-            })
+            .query_row("SELECT path FROM folders WHERE id = ?1", [folder_id], |r| r.get(0))
             .map_err(|_| MiaoError::AssetNotFound(format!("文件夹 {folder_id} 不存在")))?;
-
-        // 非关联 IN 子查询：让 SQLite 优先走 idx_folders_path + idx_asset_folders_folder
-        // 仅取出目标子树内的 asset_id 集合，再按主键回表 assets（复杂度 O(文件夹素材数)，避免大库全表扫描）。
-        let path_n = spec.bind(Box::new(path.clone()));
-        let upper_n = spec.bind(Box::new(prefix_upper_bound(&path)));
+        let upper = prefix_upper_bound(&path);
+        let (path_n, upper_n) = (spec.bind(Box::new(path)), spec.bind(Box::new(upper)));
         spec.push_condition(format!(
             "a.id IN (SELECT af.asset_id FROM folders f
                       JOIN asset_folders af ON af.folder_id = f.id
@@ -135,116 +98,73 @@ fn build_spec(conn: &Connection, q: &AssetQuery) -> MiaoResult<QuerySpec> {
         ));
     }
 
-    // ---- 2) 文件夹「仅当前层」（Step 1.4 的 `./` 作用域，不含子孙）----
+    // 2) 仅当前层文件夹（`./` 作用域） / 孤儿素材
     if let Some(folder_id) = &q.folder_exact_id {
-        // 非关联 IN 走 idx_asset_folders_folder(folder_id, asset_id) 索引驱动，避免全表扫描 assets。
         let n = spec.bind(Box::new(folder_id.clone()));
         spec.push_condition(format!(
-            "a.id IN (SELECT af.asset_id FROM asset_folders af
-                      WHERE af.folder_id = ?{n})"
+            "a.id IN (SELECT af.asset_id FROM asset_folders af WHERE af.folder_id = ?{n})"
         ));
     }
-
-    // ---- 3) 孤儿（无任何文件夹归属）----
     if q.only_orphans {
-        spec.push_condition(
-            "NOT EXISTS (SELECT 1 FROM asset_folders af WHERE af.asset_id = a.id)",
-        );
+        spec.push_condition("NOT EXISTS (SELECT 1 FROM asset_folders af WHERE af.asset_id = a.id)");
     }
 
-    // ---- 4) 标签筛选（非关联 IN 子查询，驱动 idx_asset_tags_tag(tag_id, asset_id) 覆盖索引）----
+    // 3) 标签筛选（非关联 IN 驱动 idx_asset_tags_tag 覆盖索引）
     if !q.tag_ids.is_empty() {
-        let mut unique_tags: Vec<&String> = Vec::with_capacity(q.tag_ids.len());
-        let mut seen = std::collections::HashSet::with_capacity(q.tag_ids.len());
-        for id in &q.tag_ids {
-            if seen.insert(id.as_str()) {
-                unique_tags.push(id);
-            }
-        }
-        match q.tag_mode {
-            TagMatchMode::Or => {
-                let placeholders = unique_tags
-                    .iter()
-                    .map(|id| format!("?{}", spec.bind(Box::new((*id).clone()))))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                spec.push_condition(format!(
-                    "a.id IN (SELECT at.asset_id FROM asset_tags at
-                              WHERE at.tag_id IN ({placeholders}))"
-                ));
-            }
-            TagMatchMode::And => {
-                if unique_tags.len() == 1 {
-                    let n = spec.bind(Box::new(unique_tags[0].clone()));
-                    spec.push_condition(format!(
-                        "a.id IN (SELECT at.asset_id FROM asset_tags at
-                                  WHERE at.tag_id = ?{n})"
-                    ));
-                } else {
-                    let placeholders = unique_tags
-                        .iter()
-                        .map(|id| format!("?{}", spec.bind(Box::new((*id).clone()))))
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    let want = spec.bind(Box::new(unique_tags.len() as i64));
-                    // (asset_id, tag_id) 为 asset_tags 联合主键，去重后的 tag_ids 集合内 COUNT(*) 恒等于 COUNT(DISTINCT tag_id)
-                    spec.push_condition(format!(
-                        "a.id IN (SELECT at.asset_id FROM asset_tags at
-                                  WHERE at.tag_id IN ({placeholders})
-                                  GROUP BY at.asset_id
-                                  HAVING COUNT(*) = ?{want})"
-                    ));
-                }
-            }
+        let mut seen = HashSet::with_capacity(q.tag_ids.len());
+        let unique_tags: Vec<String> =
+            q.tag_ids.iter().filter(|id| seen.insert(id.as_str())).cloned().collect();
+        let count = unique_tags.len() as i64;
+        let ph = spec.bind_list(unique_tags);
+        if q.tag_mode == TagMatchMode::And && count > 1 {
+            let want = spec.bind(Box::new(count));
+            // (asset_id, tag_id) 为联合主键，去重后 COUNT(*) 恒等于 COUNT(DISTINCT tag_id)
+            spec.push_condition(format!(
+                "a.id IN (SELECT at.asset_id FROM asset_tags at
+                          WHERE at.tag_id IN ({ph})
+                          GROUP BY at.asset_id HAVING COUNT(*) = ?{want})"
+            ));
+        } else {
+            spec.push_condition(format!(
+                "a.id IN (SELECT at.asset_id FROM asset_tags at WHERE at.tag_id IN ({ph}))"
+            ));
         }
     }
 
-    // ---- 5) 未打标 ----
+    // 4) 未打标 / 最低星级 / 格式分面（schema 约束 ext 恒小写，命中 idx_assets_ext）
     if q.untagged {
         spec.push_condition("NOT EXISTS (SELECT 1 FROM asset_tags at WHERE at.asset_id = a.id)");
     }
-
-    // ---- 6) 最低星级 ----
     if q.min_rating > 0 {
         let n = spec.bind(Box::new(q.min_rating));
         spec.push_condition(format!("a.rating >= ?{n}"));
     }
-
-    // ---- 7) v3 视觉分面：扩展名 / 格式分组 ----
     if !q.extensions.is_empty() {
         let expanded = expand_format_aliases(&q.extensions);
         if !expanded.is_empty() {
-            let placeholders = expanded
-                .into_iter()
-                .map(|e| format!("?{}", spec.bind(Box::new(e))))
-                .collect::<Vec<_>>()
-                .join(",");
-            // schema 约束 assets.ext 恒存小写（迁移 v6 已规范历史数据），直接等值 IN 命中 idx_assets_ext 索引
-            spec.push_condition(format!("a.ext IN ({placeholders})"));
+            let ph = spec.bind_list(expanded);
+            spec.push_condition(format!("a.ext IN ({ph})"));
         }
     }
 
-    // ---- 8) v3 视觉分面：画幅形态 ----
+    // 5) 视觉分面：画幅 / 长边分辨率 / HDR / 色彩模式
     if let Some(orient) = q.orientation.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        match orient.to_ascii_lowercase().as_str() {
-            "landscape" => spec.push_condition("a.aspect_ratio > 1.12"),
-            "portrait" => spec.push_condition("a.aspect_ratio < 0.88"),
-            "square" => spec.push_condition("a.aspect_ratio >= 0.88 AND a.aspect_ratio <= 1.12"),
-            "ultrawide" => spec.push_condition("a.aspect_ratio >= 1.9"),
-            "tall" => spec.push_condition("a.aspect_ratio <= 0.55"),
-            _ => {}
+        let cond = match orient.to_ascii_lowercase().as_str() {
+            "landscape" => Some("a.aspect_ratio > 1.12"),
+            "portrait" => Some("a.aspect_ratio < 0.88"),
+            "square" => Some("a.aspect_ratio >= 0.88 AND a.aspect_ratio <= 1.12"),
+            "ultrawide" => Some("a.aspect_ratio >= 1.9"),
+            "tall" => Some("a.aspect_ratio <= 0.55"),
+            _ => None,
+        };
+        if let Some(c) = cond {
+            spec.push_condition(c);
         }
     }
-
-    // ---- 9) v3 视觉分面：最低分辨率（长边） ----
-    if let Some(min_w) = q.min_width {
-        if min_w > 0 {
-            let n = spec.bind(Box::new(min_w));
-            spec.push_condition(format!("MAX(a.natural_width, a.natural_height) >= ?{n}"));
-        }
+    if let Some(min_w) = q.min_width.filter(|&w| w > 0) {
+        let n = spec.bind(Box::new(min_w));
+        spec.push_condition(format!("MAX(a.natural_width, a.natural_height) >= ?{n}"));
     }
-
-    // ---- 10) v3 视觉分面：仅 HDR / 色彩模式 ----
     if q.only_hdr {
         spec.push_condition("a.hdr_type != 'none'");
     }
@@ -257,37 +177,27 @@ fn build_spec(conn: &Connection, q: &AssetQuery) -> MiaoResult<QuerySpec> {
 }
 
 fn order_by_clause(field: SortField, order: SortOrder) -> &'static str {
-    let dir = match order {
-        SortOrder::Asc => "ASC",
-        SortOrder::Desc => "DESC",
-    };
-    match (field, dir) {
-        (SortField::ImportedAt, "ASC") => "a.imported_at ASC, a.id ASC",
-        (SortField::ImportedAt, _) => "a.imported_at DESC, a.id ASC",
-        (SortField::Mtime, "ASC") => "a.mtime_ms ASC, a.id ASC",
-        (SortField::Mtime, _) => "a.mtime_ms DESC, a.id ASC",
-        (SortField::FileName, "ASC") => "LOWER(a.file_name) ASC, a.id ASC",
-        (SortField::FileName, _) => "LOWER(a.file_name) DESC, a.id ASC",
-        (SortField::Resolution, "ASC") => "(a.natural_width * a.natural_height) ASC, a.id ASC",
-        (SortField::Resolution, _) => "(a.natural_width * a.natural_height) DESC, a.id ASC",
-        (SortField::FileSize, "ASC") => "a.file_size ASC, a.id ASC",
-        (SortField::FileSize, _) => "a.file_size DESC, a.id ASC",
-        (SortField::Rating, "ASC") => "a.rating ASC, a.imported_at DESC, a.id ASC",
-        (SortField::Rating, _) => "a.rating DESC, a.imported_at DESC, a.id ASC",
-        (SortField::Random, _) => "a.imported_at DESC, a.id ASC",
+    match (field, order == SortOrder::Asc) {
+        (SortField::ImportedAt, true) => "a.imported_at ASC, a.id ASC",
+        (SortField::ImportedAt | SortField::Random, _) => "a.imported_at DESC, a.id ASC",
+        (SortField::Mtime, true) => "a.mtime_ms ASC, a.id ASC",
+        (SortField::Mtime, false) => "a.mtime_ms DESC, a.id ASC",
+        (SortField::FileName, true) => "LOWER(a.file_name) ASC, a.id ASC",
+        (SortField::FileName, false) => "LOWER(a.file_name) DESC, a.id ASC",
+        (SortField::Resolution, true) => "(a.natural_width * a.natural_height) ASC, a.id ASC",
+        (SortField::Resolution, false) => "(a.natural_width * a.natural_height) DESC, a.id ASC",
+        (SortField::FileSize, true) => "a.file_size ASC, a.id ASC",
+        (SortField::FileSize, false) => "a.file_size DESC, a.id ASC",
+        (SortField::Rating, true) => "a.rating ASC, a.imported_at DESC, a.id ASC",
+        (SortField::Rating, false) => "a.rating DESC, a.imported_at DESC, a.id ASC",
     }
 }
 
-/// 为 `SortField::Random` 派生 SQLite 安全的双素数同余全局洗牌参数。
-///
-/// 模数 `M1 = 2_147_483_647`（$2^{31}-1$）与 `M2 = 2_147_483_629` 均小于 $2^{31}$，
-/// 中间乘加最大值约 $4.61 \times 10^{18} < \text{i64::MAX}$，绝不触发 SQLite 整数溢出转 REAL，
-/// 且同一 `random_seed` 在任意 `LIMIT / OFFSET` 分页下全局顺序 100% 一致、无重复无遗漏。
+/// 为 `SortField::Random` 派生 SQLite 安全的双素数同余全局洗牌参数（中间值 < i64::MAX，跨页确定）。
 fn random_order_params(raw_seed: u64) -> (i64, i64, i64, i64) {
     const M1: u64 = 2_147_483_647;
     const M2: u64 = 2_147_483_629;
-    let seed = if raw_seed == 0 { 42 } else { raw_seed };
-    let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
+    let mut s = (if raw_seed == 0 { 42 } else { raw_seed }) ^ 0x9E37_79B9_7F4A_7C15;
     let mut next_u64 = || -> u64 {
         s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = s;
@@ -295,284 +205,166 @@ fn random_order_params(raw_seed: u64) -> (i64, i64, i64, i64) {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     };
-    let a1 = (next_u64() % (M1 - 1) + 1) as i64;
-    let b1 = (next_u64() % M1) as i64;
-    let a2 = (next_u64() % (M2 - 1) + 1) as i64;
-    let b2 = (next_u64() % M2) as i64;
-    (a1, b1, a2, b2)
+    (
+        (next_u64() % (M1 - 1) + 1) as i64,
+        (next_u64() % M1) as i64,
+        (next_u64() % (M2 - 1) + 1) as i64,
+        (next_u64() % M2) as i64,
+    )
 }
 
-/// 统一展开格式别名（画廊分面筛选与 Omni-Bar `F=` 指令共用，保证语义 100% 一致）。
+/// 统一展开格式别名（画廊分面筛选与 Omni-Bar `F=` 指令共用）。
 pub(crate) fn expand_format_aliases(raw_exts: &[String]) -> Vec<String> {
-    let mut expanded: Vec<String> = Vec::with_capacity(raw_exts.len());
+    const RAW_EXTS: &[&str] = &[
+        "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "raf", "orf", "rw2", "pef",
+        "srw", "3fr", "fff", "iiq", "rwl", "erf", "dcr", "kdc", "mrw", "x3f", "raw",
+    ];
+    const HDR_EXTS: &[&str] = &["hdr", "exr", "jxr", "avif", "heic", "heif", "hif"];
+
+    let mut expanded = Vec::with_capacity(raw_exts.len());
     for raw in raw_exts {
         let ext = raw.trim().trim_start_matches('.').to_ascii_lowercase();
-        match ext.as_str() {
-            "" => {}
-            "jpg" | "jpeg" | "jfif" => {
-                expanded.push("jpg".into());
-                expanded.push("jpeg".into());
-                expanded.push("jfif".into());
-            }
-            "tif" | "tiff" => {
-                expanded.push("tif".into());
-                expanded.push("tiff".into());
-            }
-            "heif" | "heic" | "hif" => {
-                expanded.push("heif".into());
-                expanded.push("heic".into());
-                expanded.push("hif".into());
-            }
-            "psd" | "psb" => {
-                expanded.push("psd".into());
-                expanded.push("psb".into());
-            }
-            "raw" => {
-                for r in [
-                    "dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "raf", "orf",
-                    "rw2", "pef", "srw", "3fr", "fff", "iiq", "rwl", "erf", "dcr", "kdc", "mrw",
-                    "x3f", "raw",
-                ] {
-                    expanded.push(r.into());
-                }
-            }
-            "hdr" => {
-                for h in ["hdr", "exr", "jxr", "avif", "heic", "heif", "hif"] {
-                    expanded.push(h.into());
-                }
-            }
-            other => expanded.push(other.to_string()),
+        let group: Option<&[&str]> = match ext.as_str() {
+            "" => continue,
+            "jpg" | "jpeg" | "jfif" => Some(&["jpg", "jpeg", "jfif"]),
+            "tif" | "tiff" => Some(&["tif", "tiff"]),
+            "heif" | "heic" | "hif" => Some(&["heif", "heic", "hif"]),
+            "psd" | "psb" => Some(&["psd", "psb"]),
+            "raw" => Some(RAW_EXTS),
+            "hdr" => Some(HDR_EXTS),
+            _ => None,
+        };
+        match group {
+            Some(list) => expanded.extend(list.iter().map(|s| (*s).to_string())),
+            None => expanded.push(ext),
         }
     }
-    let mut seen = std::collections::HashSet::with_capacity(expanded.len());
+    let mut seen = HashSet::with_capacity(expanded.len());
     expanded.retain(|e| seen.insert(e.clone()));
     expanded
 }
 
+/// 组装分页查询 SQL 与附加排序/分页绑定值（`run_query` 与 `run_query_with_total` 共用）。
+fn build_paged_sql(
+    spec: &QuerySpec,
+    q: &AssetQuery,
+    select_cols: &str,
+) -> (String, Vec<Box<dyn ToSql>>, i64) {
+    let limit = q.limit.unwrap_or(AssetQuery::DEFAULT_LIMIT).clamp(1, 100_000);
+    let offset = q.offset.unwrap_or(0).max(0);
+    let base = spec.binds.len();
+    let mut extra: Vec<Box<dyn ToSql>> = Vec::with_capacity(6);
+
+    let order_sql = if let Some(ref custom) = spec.order_override {
+        custom.clone()
+    } else if q.sort_field == SortField::Random {
+        let (a1, b1, a2, b2) = random_order_params(q.random_seed);
+        extra.extend([Box::new(a1) as Box<dyn ToSql>, Box::new(b1), Box::new(a2), Box::new(b2)]);
+        let dir = if q.sort_order == SortOrder::Asc { "ASC" } else { "DESC" };
+        format!(
+            "(((((ABS(a.rowid) % 2147483647) * ?{} + ?{}) % 2147483647) * ?{} + ?{}) % 2147483629) {dir}, a.id ASC",
+            base + 1, base + 2, base + 3, base + 4
+        )
+    } else {
+        order_by_clause(q.sort_field, q.sort_order).to_string()
+    };
+
+    let p_limit = base + extra.len() + 1;
+    let p_offset = p_limit + 1;
+    extra.push(Box::new(limit));
+    extra.push(Box::new(offset));
+
+    let sql = format!(
+        "SELECT {select_cols}
+         FROM assets a
+         JOIN library_roots r ON r.id = a.root_id
+         {}{}
+         ORDER BY {order_sql}
+         LIMIT ?{p_limit} OFFSET ?{p_offset}",
+        spec.joins,
+        spec.where_clause(),
+    );
+    (sql, extra, offset)
+}
+
 /// 按条件取素材卡片。
 pub fn query_assets(conn: &Connection, q: &AssetQuery) -> MiaoResult<Vec<AssetCard>> {
-    let spec = build_spec(conn, q)?;
+    let spec = build_spec_for_search(conn, q)?;
     run_query(conn, &spec, q)
 }
 
-/// 在**已完成条件构建**的规格上执行取卡片（只借用 `&QuerySpec`，不消费规格）。
+/// 在已完成条件构建的规格上执行取卡片。
 pub(crate) fn run_query(
     conn: &Connection,
     spec: &QuerySpec,
     q: &AssetQuery,
 ) -> MiaoResult<Vec<AssetCard>> {
-    let limit = q.limit.unwrap_or(AssetQuery::DEFAULT_LIMIT).clamp(1, 100_000);
-    let offset = q.offset.unwrap_or(0).max(0);
-    let base_binds = spec.binds.len();
-
-    let mut extra_binds: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(6);
-    let order_sql: String = if let Some(ref custom) = spec.order_override {
-        custom.clone()
-    } else if q.sort_field == SortField::Random {
-        let (a1, b1, a2, b2) = random_order_params(q.random_seed);
-        let p_a1 = base_binds + 1;
-        let p_b1 = base_binds + 2;
-        let p_a2 = base_binds + 3;
-        let p_b2 = base_binds + 4;
-        extra_binds.push(Box::new(a1));
-        extra_binds.push(Box::new(b1));
-        extra_binds.push(Box::new(a2));
-        extra_binds.push(Box::new(b2));
-        let dir = match q.sort_order {
-            SortOrder::Asc => "ASC",
-            SortOrder::Desc => "DESC",
-        };
-        format!(
-            "(((((ABS(a.rowid) % 2147483647) * ?{p_a1} + ?{p_b1}) % 2147483647) * ?{p_a2} + ?{p_b2}) % 2147483629) {dir}, a.id ASC"
-        )
-    } else {
-        order_by_clause(q.sort_field, q.sort_order).to_string()
-    };
-
-    let p_limit = base_binds + extra_binds.len() + 1;
-    let p_offset = p_limit + 1;
-    extra_binds.push(Box::new(limit));
-    extra_binds.push(Box::new(offset));
-
-    let sql = format!(
-        "SELECT {CARD_COLS}
-         FROM assets a
-         JOIN library_roots r ON r.id = a.root_id
-         {}{}
-         ORDER BY {order_sql}
-         LIMIT ?{p_limit} OFFSET ?{p_offset}",
-        spec.joins,
-        spec.where_clause(),
-    );
-
-    let mut stmt = conn.prepare(&sql).map_err(db_err)?;
-    let mut binds: Vec<&dyn rusqlite::ToSql> =
-        Vec::with_capacity(spec.binds.len() + extra_binds.len());
-    binds.extend(spec.binds.iter().map(|b| b.as_ref()));
-    binds.extend(extra_binds.iter().map(|b| b.as_ref()));
-
-    let rows = stmt.query_map(binds.as_slice(), map_card).map_err(db_err)?;
-
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row.map_err(db_err)?);
-    }
-    Ok(out)
+    let (sql, extra, _) = build_paged_sql(spec, q, CARD_COLS);
+    let binds = spec.bind_refs(&extra);
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(binds.as_slice(), map_card)?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-/// 单次 SQL 编译与单遍执行同时获取分页卡片与全量命中总数（`COUNT(*) OVER()`），
-/// 彻底消除 `search_ast` 的双重构建与双重 FTS5/JOIN 执行开销。
+/// 单遍执行同时获取分页卡片与全量命中总数（`COUNT(*) OVER()`），消除 `search_ast` 双重扫描。
 pub(crate) fn run_query_with_total(
     conn: &Connection,
     spec: &QuerySpec,
     q: &AssetQuery,
 ) -> MiaoResult<(Vec<AssetCard>, i64)> {
-    let limit = q.limit.unwrap_or(AssetQuery::DEFAULT_LIMIT).clamp(1, 100_000);
-    let offset = q.offset.unwrap_or(0).max(0);
-    let base_binds = spec.binds.len();
-
-    let mut extra_binds: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(6);
-    let order_sql: String = if let Some(ref custom) = spec.order_override {
-        custom.clone()
-    } else if q.sort_field == SortField::Random {
-        let (a1, b1, a2, b2) = random_order_params(q.random_seed);
-        let p_a1 = base_binds + 1;
-        let p_b1 = base_binds + 2;
-        let p_a2 = base_binds + 3;
-        let p_b2 = base_binds + 4;
-        extra_binds.push(Box::new(a1));
-        extra_binds.push(Box::new(b1));
-        extra_binds.push(Box::new(a2));
-        extra_binds.push(Box::new(b2));
-        let dir = match q.sort_order {
-            SortOrder::Asc => "ASC",
-            SortOrder::Desc => "DESC",
-        };
-        format!(
-            "(((((ABS(a.rowid) % 2147483647) * ?{p_a1} + ?{p_b1}) % 2147483647) * ?{p_a2} + ?{p_b2}) % 2147483629) {dir}, a.id ASC"
-        )
-    } else {
-        order_by_clause(q.sort_field, q.sort_order).to_string()
-    };
-
-    let p_limit = base_binds + extra_binds.len() + 1;
-    let p_offset = p_limit + 1;
-    extra_binds.push(Box::new(limit));
-    extra_binds.push(Box::new(offset));
-
-    let sql = format!(
-        "SELECT {CARD_COLS}, COUNT(*) OVER() AS _total_cnt
-         FROM assets a
-         JOIN library_roots r ON r.id = a.root_id
-         {}{}
-         ORDER BY {order_sql}
-         LIMIT ?{p_limit} OFFSET ?{p_offset}",
-        spec.joins,
-        spec.where_clause(),
-    );
-
-    let mut stmt = conn.prepare(&sql).map_err(db_err)?;
-    let mut binds: Vec<&dyn rusqlite::ToSql> =
-        Vec::with_capacity(spec.binds.len() + extra_binds.len());
-    binds.extend(spec.binds.iter().map(|b| b.as_ref()));
-    binds.extend(extra_binds.iter().map(|b| b.as_ref()));
-
-    let rows = stmt
-        .query_map(binds.as_slice(), |r| {
-            let card = map_card(r)?;
-            let total: i64 = r.get(14)?;
-            Ok((card, total))
-        })
-        .map_err(db_err)?;
+    let cols = format!("{CARD_COLS}, COUNT(*) OVER() AS _total_cnt");
+    let (sql, extra, offset) = build_paged_sql(spec, q, &cols);
+    let binds = spec.bind_refs(&extra);
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(binds.as_slice(), |r| Ok((map_card(r)?, r.get::<_, i64>(17)?)))?;
 
     let mut out = Vec::new();
     let mut total: Option<i64> = None;
     for row in rows {
-        let (card, t) = row.map_err(db_err)?;
-        if total.is_none() {
-            total = Some(t);
-        }
+        let (card, t) = row?;
+        total.get_or_insert(t);
         out.push(card);
     }
-
     let resolved_total = match total {
         Some(t) => t,
         None if offset == 0 => 0,
-        // 仅当翻页偏移越过末页导致空结果时，复用同一份 QuerySpec 补一次轻量 COUNT
+        // 翻页偏移越过末页导致空结果时，复用同一份 QuerySpec 补一次轻量 COUNT
         None => run_count(conn, spec)?,
     };
     Ok((out, resolved_total))
 }
 
-/// 按指定素材 ID 列表精确查询卡片（分片 `IN (...)` 避开参数上限并严格保持输入顺序，自动过滤回收站）。
+/// 按指定素材 ID 列表精确查询卡片（分片 `IN (...)` 并严格保持输入顺序，自动过滤回收站）。
 pub fn query_assets_by_ids(conn: &Connection, asset_ids: &[String]) -> MiaoResult<Vec<AssetCard>> {
     if asset_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut by_id = std::collections::HashMap::with_capacity(asset_ids.len());
-    for chunk in asset_ids.chunks(400) {
-        let placeholders = (1..=chunk.len())
-            .map(|i| format!("?{i}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
+    let mut by_id = HashMap::with_capacity(asset_ids.len());
+    for chunk in asset_ids.chunks(SQL_IN_CHUNK) {
+        let ph = in_placeholders(1, chunk.len());
+        let binds: Vec<&dyn ToSql> = chunk.iter().map(|id| id as &dyn ToSql).collect();
+        let mut stmt = conn.prepare(&format!(
             "SELECT {CARD_COLS}
-             FROM assets a
-             JOIN library_roots r ON r.id = a.root_id
-             WHERE a.is_trashed = 0 AND a.id IN ({placeholders})"
-        );
-        let binds: Vec<&dyn rusqlite::ToSql> =
-            chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
-        let mut stmt = conn.prepare(&sql).map_err(db_err)?;
-        let rows = stmt.query_map(binds.as_slice(), map_card).map_err(db_err)?;
-        for row in rows {
-            let card = row.map_err(db_err)?;
+             FROM assets a JOIN library_roots r ON r.id = a.root_id
+             WHERE a.is_trashed = 0 AND a.id IN ({ph})"
+        ))?;
+        for row in stmt.query_map(binds.as_slice(), map_card)? {
+            let card = row?;
             by_id.insert(card.id.clone(), card);
         }
     }
-    let mut ordered = Vec::with_capacity(asset_ids.len());
-    for id in asset_ids {
-        if let Some(card) = by_id.remove(id) {
-            ordered.push(card);
-        }
-    }
-    Ok(ordered)
+    Ok(asset_ids.iter().filter_map(|id| by_id.remove(id)).collect())
 }
 
-/// 统计某条件下的素材总数（前端显示「全部素材 10,000」）。
-///
-/// 与 [`query_assets`] 共用 [`build_spec`]，因此两边的筛选语义
-/// **不可能走偏**。测试 `count_matches_list_for_every_filter_shape`
-/// 守这条不变量。
+/// 统计某条件下的素材总数（与 [`query_assets`] 共用 [`build_spec_for_search`]）。
 pub fn count_assets(conn: &Connection, q: &AssetQuery) -> MiaoResult<i64> {
-    let spec = build_spec(conn, q)?;
+    let spec = build_spec_for_search(conn, q)?;
     run_count(conn, &spec)
 }
 
-/// 在已构建好的规格上计数（检索层复用，保证与 [`run_query`] 同语义）。
+/// 在已构建好的规格上计数（检索层复用）。
 pub(crate) fn run_count(conn: &Connection, spec: &QuerySpec) -> MiaoResult<i64> {
-    // `where_clause()` 恒带 `is_trashed = 0` 基线，因此不需要再写
-    // 一条「全库」特例 SQL —— Step 1.2 时那是两条独立 SQL，
-    // 收拢成一条后消除了一整类「改了一条忘了另一条」的风险。
-    let sql = format!(
-        "SELECT COUNT(*) FROM assets a{} {}",
-        spec.joins,
-        spec.where_clause()
-    );
-
-    let binds: Vec<&dyn rusqlite::ToSql> = spec.binds.iter().map(|b| b.as_ref()).collect();
-    conn.query_row(&sql, binds.as_slice(), |r| r.get(0))
-        .map_err(db_err)
-}
-
-/// 把 `AssetQuery` 编译成 `QuerySpec`（检索层需要先构建再加条件）。
-pub(crate) fn build_spec_for_search(
-    conn: &Connection,
-    q: &AssetQuery,
-) -> MiaoResult<QuerySpec> {
-    build_spec(conn, q)
-}
-
-fn db_err(e: rusqlite::Error) -> MiaoError {
-    MiaoError::DbMigration(e.to_string())
+    let sql = format!("SELECT COUNT(*) FROM assets a{} {}", spec.joins, spec.where_clause());
+    let binds = spec.bind_refs(&[]);
+    Ok(conn.query_row(&sql, binds.as_slice(), |r| r.get(0))?)
 }

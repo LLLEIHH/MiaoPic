@@ -10,6 +10,8 @@
 
 #include <cstdint>
 
+#include "controllers/ControllerCommon.h"
+
 namespace miaopic {
 
 class AppShellController;
@@ -51,12 +53,15 @@ public:
     explicit SyncController(QObject* parent);
     ~SyncController() override = default;
 
-    static void setSingletonInstance(SyncController* instance);
-    static SyncController* create(QQmlEngine* qmlEngine, QJSEngine* jsEngine);
+    MIAOPIC_QML_SINGLETON(SyncController);
 
     void initialize(EngineController* engineCtrl, LibraryController* libraryCtrl,
                     BoardController* boardCtrl, MediaRegistry* mediaRegistry,
                     AppShellController* shellCtrl, const QString& customConfigDir = QString());
+    void stopTimers() {
+        m_autoSyncTimer.stop();
+        m_mutationSyncDebounce.stop();
+    }
 
     // 多库切换与创建
     Q_INVOKABLE void switchLibrary(const QString& dbPath);
@@ -73,12 +78,19 @@ public:
     Q_INVOKABLE void initNasSharedRoot(const QString& nasDir, const QString& nameHint = QString());
     Q_INVOKABLE void saveSyncConfig(const QString& backendType, const QString& remotePath,
                                     const QString& deviceId, bool thinClient, bool autoSync,
-                                    bool ensureManagedRoot = false);
+                                    bool ensureManagedRoot = false) {
+        saveSyncConfigInternal(backendType, remotePath, deviceId, thinClient, autoSync,
+                               ensureManagedRoot, false);
+    }
     Q_INVOKABLE void saveAndSync(const QString& backendType, const QString& remotePath,
-                                 const QString& deviceId, bool thinClient, bool autoSync);
-    Q_INVOKABLE void syncNow();
+                                 const QString& deviceId, bool thinClient, bool autoSync) {
+        saveSyncConfigInternal(backendType, remotePath, deviceId, thinClient, autoSync, false, true);
+    }
+    Q_INVOKABLE void syncNow() { syncNowInternal(false); }
     Q_INVOKABLE void fetchOriginal(const QString& assetId);
-    Q_INVOKABLE QString normalizePathOrUrl(const QString& input) const;
+    Q_INVOKABLE QString normalizePathOrUrl(const QString& input) const {
+        return AppPaths::toCleanLocalPath(input);
+    }
 
     [[nodiscard]] QVariantList recentLibraries() const { return m_recentLibraries; }
     [[nodiscard]] bool isManagedLibrary() const noexcept { return m_isManagedLibrary; }
@@ -110,6 +122,16 @@ signals:
     void originalFetched(const QString& assetId, bool ok, bool downloaded, const QString& absPath);
 
 private:
+    struct PendingCreate {
+        enum Kind { None, Managed, Indexed, Nas } kind = None;
+        QString dbPath;
+        QString name;
+        QString nasRoot;
+    };
+    template <typename FfiFn, typename OkFn, typename ErrFn, typename... Args>
+    void dispatchSyncJson(FfiFn ffiFn, OkFn&& onOk, ErrFn&& onErr, Args&&... args);
+    void failSync(const FfiCallResult& res, bool toast = true);
+    [[nodiscard]] bool canAutoSyncNow() const;
     void finishJoinNasSharedLibrary(const QString& nasDir);
     void onLibraryStateUpdated();
     void onLibraryDataMutated();
@@ -126,11 +148,8 @@ private:
     void applyStatusObject(const QJsonObject& obj);
     void setSyncing(bool value);
     void showToast(const QString& text, const QString& tone = QStringLiteral("info"));
-    [[nodiscard]] QString resolveRecentFile(const QString& customConfigDir) const;
     [[nodiscard]] QString currentDbPath() const;
     [[nodiscard]] QString currentCacheRoot() const;
-
-    static SyncController* s_instance;
 
     EngineController* m_engine = nullptr;
     LibraryController* m_library = nullptr;
@@ -142,13 +161,7 @@ private:
     QVariantList m_recentLibraries;
     uint64_t m_recentProbeSeq = 0;
     uint64_t m_nasProbeSeq = 0;
-    QString m_pendingManagedDbPath;
-    QString m_pendingManagedName;
-    QString m_pendingIndexedDbPath;
-    QString m_pendingIndexedName;
-    QString m_pendingNasDbPath;
-    QString m_pendingNasRootPath;
-    QString m_pendingNasName;
+    PendingCreate m_pending;
 
     bool m_isManagedLibrary = false;
     bool m_isNasShared = false;

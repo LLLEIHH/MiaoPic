@@ -437,5 +437,26 @@ fn in_memory_color_index_supports_dominant_secondary_delta_e_order_and_invalidat
     let after = index::search_conn(db.conn(), target, 15.0, ColorSearchScope::DominantOnly).unwrap();
     assert_eq!(after.len(), 3, "新增 asset_colors 后内存索引必须即时刷新");
 
+    // 4. 懒加载主色视图验证：load_dominant_for_conn 仅加载 rank=0（省 85% RAM），
+    //    随后再发起 DominantAndSecondary 时无缝升级为完整色板。
+    index::evict(&db_path);
+    let dom_only_idx = index::load_dominant_for_conn(db.conn()).unwrap();
+    assert!(!dom_only_idx.has_secondary(), "默认主色视图不应加载次色数组");
+    assert_eq!(dom_only_idx.total_entries(), 0);
+    assert_eq!(dom_only_idx.dominant_len(), 4);
+
+    let upgraded = index::search_conn(
+        db.conn(),
+        target,
+        15.0,
+        ColorSearchScope::DominantAndSecondary {
+            max_rank: 3,
+            min_ratio: 0.2,
+            secondary_penalty: 8.0,
+        },
+    )
+    .unwrap();
+    assert_eq!(upgraded.len(), 4, "主次色检索应无缝升级完整索引并命中 a_sec 次色");
+
     index::evict(&db_path);
 }

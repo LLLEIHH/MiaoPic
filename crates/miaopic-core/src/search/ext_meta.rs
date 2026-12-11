@@ -1,8 +1,6 @@
 //! Omni-Bar 插件扩展检索字段注册表、解析器与参数化 SQL 生成器。
 //!
-//! 支持两种查询形态：
-//! 1. 通用元数据指令：`META:<metaKey><op><value>`（如 `META:ai.model=sdxl`、`META:ai.steps+20`）
-//! 2. 插件声明字段（`manifest.contributes.searchFields`）：如 `ISO+1600`、`MODEL=sdxl`、`MP+12`
+//! 支持 `META:<metaKey><op><value>` 与插件声明的 `contributes.searchFields`。
 
 use std::sync::LazyLock;
 
@@ -12,14 +10,13 @@ use serde::{Deserialize, Serialize};
 use crate::db::query_spec::QuerySpec;
 use crate::error::{MiaoError, MiaoResult};
 
-use super::token::{Op, Term};
+use super::token::{format_directive_label, Op, Term};
 
 /// 已注册的插件 Omni-Bar 检索字段定义。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RegisteredSearchField {
     pub plugin_id: String,
-    /// 规范化大写字段键，如 `"ISO"`、`"MODEL"`、`"MP"`
     pub field_key: String,
     pub label: String,
     pub meta_key: String,
@@ -43,7 +40,7 @@ pub struct ExtDirective {
     pub value: String,
 }
 
-/// 持久化到 `SearchAst.ext_filters` 的插件扩展条件节点（向后兼容旧智能文件夹 AST）。
+/// 持久化到 `SearchAst.ext_filters` 的插件扩展条件节点。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtFilterNode {
     pub field_key: String,
@@ -75,22 +72,16 @@ impl ExtFilterNode {
 static REGISTERED_FIELDS: LazyLock<RwLock<Vec<RegisteredSearchField>>> =
     LazyLock::new(|| RwLock::new(Vec::new()));
 
-/// 原子替换当前生效的插件扩展检索字段（由宿主在刷新/启停插件时同步调用）。
+/// 原子替换当前生效的插件扩展检索字段（长前缀优先，避免短字段截断长字段）。
 pub fn set_registered_search_fields(mut fields: Vec<RegisteredSearchField>) {
     for f in &mut fields {
         f.field_key = f.field_key.trim().to_ascii_uppercase();
     }
-    // 长前缀优先匹配，防止短字段截断长字段
-    fields.sort_by(|a, b| {
-        b.field_key
-            .len()
-            .cmp(&a.field_key.len())
-            .then_with(|| a.field_key.cmp(&b.field_key))
-    });
+    fields.sort_by(|a, b| b.field_key.len().cmp(&a.field_key.len()).then_with(|| a.field_key.cmp(&b.field_key)));
     *REGISTERED_FIELDS.write() = fields;
 }
 
-/// 列出当前已注册的全部插件扩展检索字段（供 Omni-Bar 提示浮层使用）。
+/// 列出当前已注册的全部插件扩展检索字段。
 pub fn list_registered_search_fields() -> Vec<RegisteredSearchField> {
     REGISTERED_FIELDS.read().clone()
 }
@@ -100,13 +91,12 @@ pub(crate) fn try_parse_ext_term(text: &str) -> Option<Term> {
     if let Some(term) = try_parse_universal_meta(text) {
         return Some(term);
     }
-    let fields = REGISTERED_FIELDS.read();
-    for field in fields.iter() {
+    for field in REGISTERED_FIELDS.read().iter() {
         let key_len = field.field_key.len();
-        if text.len() <= key_len || !text.is_char_boundary(key_len) {
-            continue;
-        }
-        if !text[..key_len].eq_ignore_ascii_case(&field.field_key) {
+        if text.len() <= key_len
+            || !text.is_char_boundary(key_len)
+            || !text[..key_len].eq_ignore_ascii_case(&field.field_key)
+        {
             continue;
         }
         let rest = &text[key_len..];
@@ -117,22 +107,14 @@ pub(crate) fn try_parse_ext_term(text: &str) -> Option<Term> {
         if value.is_empty() {
             return None;
         }
-        let op = if field.value_type == "number"
-            && matches!(raw_op, Op::Eq | Op::Range)
-            && value.contains('~')
-        {
+        let op = if field.value_type == "number" && matches!(raw_op, Op::Eq | Op::Range) && value.contains('~') {
             Op::Range
         } else {
             raw_op
         };
-        let label = if op == Op::Range {
-            format!("{} 在 {} 之间", field.label, value.replacen('~', " ~ ", 1))
-        } else {
-            format!("{} {} {value}", field.label, op.label())
-        };
         return Some(Term::ExtDirective {
             raw: text.to_string(),
-            label,
+            label: format_directive_label(&field.label, op, value),
             directive: ExtDirective {
                 field_key: field.field_key.clone(),
                 label: field.label.clone(),
@@ -152,12 +134,21 @@ fn try_parse_universal_meta(text: &str) -> Option<Term> {
         return None;
     }
     let body = &text[5..];
-    let op_pos = body.find(|c: char| Op::from_char(c).is_some())?;
+    // 优先匹配非连字符操作符 (`=`/`!`/`~`/`+`)，避免 `META:ai-model=sdxl` 中的 `-` 被误拆为 `<`；
+    // 仅当不存在上述操作符时，才把后接数字/小数点的 `-` 识别为 `<`（如 `META:steps-20`）。
+    let op_pos = body
+        .find(['=', '!', '~', '+'])
+        .or_else(|| {
+            body.char_indices().find_map(|(idx, c)| {
+                (c == '-'
+                    && idx > 0
+                    && body[idx + 1..].chars().next().is_some_and(|nc| nc.is_ascii_digit() || nc == '.'))
+                .then_some(idx)
+            })
+        })?;
     let meta_key = body[..op_pos].trim();
     if meta_key.is_empty()
-        || !meta_key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        || !meta_key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
         return None;
     }
@@ -172,14 +163,9 @@ fn try_parse_universal_meta(text: &str) -> Option<Term> {
     } else {
         raw_op
     };
-    let label = if op == Op::Range {
-        format!("{meta_key} 在 {} 之间", value.replacen('~', " ~ ", 1))
-    } else {
-        format!("{meta_key} {} {value}", op.label())
-    };
     Some(Term::ExtDirective {
         raw: text.to_string(),
-        label,
+        label: format_directive_label(meta_key, op, value),
         directive: ExtDirective {
             field_key: format!("META:{meta_key}"),
             label: meta_key.to_string(),
@@ -192,7 +178,7 @@ fn try_parse_universal_meta(text: &str) -> Option<Term> {
     })
 }
 
-/// 校验已注册扩展字段是否允许指定操作符（供 SQL 执行与 FFI 胶囊提示共用）。
+/// 校验已注册扩展字段是否允许指定操作符。
 pub fn validate_ext_directive_op(
     field_key: &str,
     plugin_id: Option<&str>,
@@ -201,16 +187,14 @@ pub fn validate_ext_directive_op(
 ) -> MiaoResult<()> {
     let op_str = op.as_char().to_string();
     if let Some(pid) = plugin_id {
-        let fields = REGISTERED_FIELDS.read();
-        if let Some(reg) = fields
+        if let Some(reg) = REGISTERED_FIELDS
+            .read()
             .iter()
             .find(|f| f.plugin_id == pid && f.field_key.eq_ignore_ascii_case(field_key))
         {
             if !reg.supported_ops.is_empty() && !reg.supported_ops.iter().any(|s| s == &op_str) {
                 return Err(MiaoError::QuerySyntax(format!(
-                    "{} 不支持操作符 {}（允许: {}）",
-                    field_key,
-                    op_str,
+                    "{field_key} 不支持操作符 {op_str}（允许: {}）",
                     reg.supported_ops.join(" ")
                 )));
             }
@@ -218,124 +202,84 @@ pub fn validate_ext_directive_op(
     }
     if value_type == "string" && !matches!(op, Op::Eq | Op::Neq) {
         return Err(MiaoError::QuerySyntax(format!(
-            "{} 为文本字段，仅支持 = 与 ! 操作符",
-            field_key
+            "{field_key} 为文本字段，仅支持 = 与 ! 操作符"
         )));
     }
     Ok(())
 }
 
 fn parse_finite_f64(raw: &str) -> Option<f64> {
-    let v: f64 = raw.trim().parse().ok()?;
-    if v.is_finite() {
-        Some(v)
-    } else {
-        None
-    }
+    raw.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn require_finite_f64(field_key: &str, raw: &str) -> MiaoResult<f64> {
+    parse_finite_f64(raw).ok_or_else(|| {
+        MiaoError::QuerySyntax(format!("{field_key} 需要有限数值参数，实际 {raw:?}"))
+    })
 }
 
 fn is_numeric_range(val: &str) -> bool {
-    let Some((a, b)) = val.split_once('~') else {
-        return false;
-    };
-    parse_finite_f64(a).is_some() && parse_finite_f64(b).is_some()
+    val.split_once('~')
+        .is_some_and(|(a, b)| parse_finite_f64(a).is_some() && parse_finite_f64(b).is_some())
 }
 
 /// 将单条插件扩展字段条件追加为 `plugin_asset_meta` 参数化 SQL。
 pub(crate) fn apply_ext_filter(spec: &mut QuerySpec, ef: &ExtFilterNode) -> MiaoResult<()> {
-    let Some(op) = ef.parsed_op() else {
-        return Err(MiaoError::QuerySyntax(format!(
-            "扩展字段 {} 使用了不支持的操作符 {:?}",
-            ef.field_key, ef.op
-        )));
-    };
-
-    // 校验已注册字段声明的 supported_ops 以及文本字段操作符边界
+    let op = ef.parsed_op().ok_or_else(|| {
+        MiaoError::QuerySyntax(format!("扩展字段 {} 使用了不支持的操作符 {:?}", ef.field_key, ef.op))
+    })?;
     validate_ext_directive_op(&ef.field_key, ef.plugin_id.as_deref(), &ef.value_type, op)?;
 
     let auto_numeric_eq = ef.value_type == "auto"
         && matches!(op, Op::Eq | Op::Neq)
         && parse_finite_f64(&ef.value).is_some();
-
     let use_numeric = ef.value_type == "number"
         || (ef.value_type == "auto" && matches!(op, Op::Gt | Op::Lt | Op::Range))
         || auto_numeric_eq;
 
     let mk_idx = spec.bind(Box::new(ef.meta_key.clone()));
-    let plugin_clause = if let Some(pid) = &ef.plugin_id {
-        let p_idx = spec.bind(Box::new(pid.clone()));
-        format!(" AND pm.plugin_id = ?{p_idx}")
-    } else {
-        String::new()
+    let plugin_clause = match &ef.plugin_id {
+        Some(pid) => format!(" AND pm.plugin_id = ?{}", spec.bind(Box::new(pid.clone()))),
+        None => String::new(),
     };
 
-    if use_numeric {
-        let pred = match op {
+    let pred = if use_numeric {
+        match op {
             Op::Range => {
-                let (a_s, b_s) = ef.value.split_once('~').ok_or_else(|| {
-                    MiaoError::QuerySyntax(format!(
-                        "{} 区间语法应为 a~b，实际 {:?}",
-                        ef.field_key, ef.value
-                    ))
-                })?;
-                let lo = parse_finite_f64(a_s).ok_or_else(|| {
-                    MiaoError::QuerySyntax(format!("{} 区间下界不是合法有限数字: {a_s}", ef.field_key))
-                })?;
-                let hi = parse_finite_f64(b_s).ok_or_else(|| {
-                    MiaoError::QuerySyntax(format!("{} 区间上界不是合法有限数字: {b_s}", ef.field_key))
-                })?;
-                let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-                let n1 = spec.bind(Box::new(lo));
-                let n2 = spec.bind(Box::new(hi));
+                let (lo, hi) = super::sql::parse_ordered_range(
+                    &ef.value,
+                    &format!("{} 区间语法应为 a~b", ef.field_key),
+                    |s| require_finite_f64(&ef.field_key, s),
+                )?;
+                let (n1, n2) = (spec.bind(Box::new(lo)), spec.bind(Box::new(hi)));
                 format!("pm.num_value IS NOT NULL AND pm.num_value BETWEEN ?{n1} AND ?{n2}")
             }
             Op::Eq | Op::Neq if auto_numeric_eq => {
-                let num = parse_finite_f64(&ef.value).ok_or_else(|| {
-                    MiaoError::QuerySyntax(format!(
-                        "{} 需要有限数值参数，实际 {:?}",
-                        ef.field_key, ef.value
-                    ))
-                })?;
-                let n = spec.bind(Box::new(num));
-                let exact_text = spec.bind(Box::new(ef.value.trim().to_string()));
-                // 精确数值匹配优先走 num_value；若该元数据仅写了文本数字则按完整等值比较（避免 '%30%' 误中 '300'）
-                format!("(pm.num_value = ?{n} OR (pm.num_value IS NULL AND TRIM(pm.meta_value) = ?{exact_text}))")
+                let n = spec.bind(Box::new(require_finite_f64(&ef.field_key, &ef.value)?));
+                let exact = spec.bind(Box::new(ef.value.trim().to_string()));
+                // 优先走 num_value；纯文本数字按精确等值比较，避免 '%30%' 误中 '300'
+                format!("(pm.num_value = ?{n} OR (pm.num_value IS NULL AND TRIM(pm.meta_value) = ?{exact}))")
             }
             Op::Eq | Op::Neq if ef.value.contains(',') => {
-                let mut nums = Vec::new();
-                for part in ef.value.split(',') {
-                    let trimmed = part.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let num = parse_finite_f64(trimmed).ok_or_else(|| {
-                        MiaoError::QuerySyntax(format!(
-                            "{} 需要有限数值参数，实际 {:?}",
-                            ef.field_key, trimmed
-                        ))
-                    })?;
-                    nums.push(num);
-                }
+                let nums: Vec<f64> = ef
+                    .value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| require_finite_f64(&ef.field_key, s))
+                    .collect::<MiaoResult<_>>()?;
                 if nums.is_empty() {
-                    return Err(MiaoError::QuerySyntax(format!(
-                        "{} 后缺少数值参数",
-                        ef.field_key
-                    )));
+                    return Err(MiaoError::QuerySyntax(format!("{} 后缺少数值参数", ef.field_key)));
                 }
-                let placeholders: Vec<String> = nums
+                let ph = nums
                     .into_iter()
                     .map(|v| format!("?{}", spec.bind(Box::new(v))))
-                    .collect();
-                format!("pm.num_value IS NOT NULL AND pm.num_value IN ({})", placeholders.join(","))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("pm.num_value IS NOT NULL AND pm.num_value IN ({ph})")
             }
             Op::Eq | Op::Gt | Op::Lt | Op::Neq => {
-                let num = parse_finite_f64(&ef.value).ok_or_else(|| {
-                    MiaoError::QuerySyntax(format!(
-                        "{} 需要有限数值参数，实际 {:?}",
-                        ef.field_key, ef.value
-                    ))
-                })?;
-                let n = spec.bind(Box::new(num));
+                let n = spec.bind(Box::new(require_finite_f64(&ef.field_key, &ef.value)?));
                 let cmp = match op {
                     Op::Gt => ">",
                     Op::Lt => "<",
@@ -343,54 +287,33 @@ pub(crate) fn apply_ext_filter(spec: &mut QuerySpec, ef: &ExtFilterNode) -> Miao
                 };
                 format!("pm.num_value IS NOT NULL AND pm.num_value {cmp} ?{n}")
             }
-        };
+        }
+    } else {
+        if !matches!(op, Op::Eq | Op::Neq) {
+            return Err(MiaoError::QuerySyntax(format!(
+                "{} 为文本字段，仅支持 = 与 ! 操作符",
+                ef.field_key
+            )));
+        }
+        let likes: Vec<String> = ef
+            .value
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let esc = s.to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+                format!("LOWER(pm.meta_value) LIKE ?{} ESCAPE '\\'", spec.bind(Box::new(format!("%{esc}%"))))
+            })
+            .collect();
+        if likes.is_empty() {
+            return Err(MiaoError::QuerySyntax(format!("{} 后缺少检索值", ef.field_key)));
+        }
+        format!("({})", likes.join(" OR "))
+    };
 
-        let exists = if op == Op::Neq { "NOT EXISTS" } else { "EXISTS" };
-        spec.push_condition(format!(
-            "{exists} (SELECT 1 FROM plugin_asset_meta pm WHERE pm.asset_id = a.id AND pm.meta_key = ?{mk_idx}{plugin_clause} AND {pred})"
-        ));
-        return Ok(());
-    }
-
-    // 字符串匹配（支持逗号 OR 列表，大小写不敏感包含匹配）
-    if !matches!(op, Op::Eq | Op::Neq) {
-        return Err(MiaoError::QuerySyntax(format!(
-            "{} 为文本字段，仅支持 = 与 ! 操作符",
-            ef.field_key
-        )));
-    }
-    let parts: Vec<String> = ef
-        .value
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            let escaped = s
-                .to_lowercase()
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_");
-            format!("%{escaped}%")
-        })
-        .collect();
-    if parts.is_empty() {
-        return Err(MiaoError::QuerySyntax(format!(
-            "{} 后缺少检索值",
-            ef.field_key
-        )));
-    }
-
-    let likes: Vec<String> = parts
-        .into_iter()
-        .map(|pat| {
-            let idx = spec.bind(Box::new(pat));
-            format!("LOWER(pm.meta_value) LIKE ?{idx} ESCAPE '\\'")
-        })
-        .collect();
-    let combined = likes.join(" OR ");
     let exists = if op == Op::Neq { "NOT EXISTS" } else { "EXISTS" };
     spec.push_condition(format!(
-        "{exists} (SELECT 1 FROM plugin_asset_meta pm WHERE pm.asset_id = a.id AND pm.meta_key = ?{mk_idx}{plugin_clause} AND ({combined}))"
+        "{exists} (SELECT 1 FROM plugin_asset_meta pm WHERE pm.asset_id = a.id AND pm.meta_key = ?{mk_idx}{plugin_clause} AND {pred})"
     ));
     Ok(())
 }

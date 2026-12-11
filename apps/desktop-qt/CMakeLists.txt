@@ -53,6 +53,10 @@ add_library(miaopic_providers STATIC
     src/providers/MediaRegistry.cpp
     src/providers/MediaImageProvider.h
     src/providers/MediaImageProvider.cpp
+    src/providers/ColorLutImageProvider.h
+    src/providers/ColorLutImageProvider.cpp
+    src/platform/DisplayColorProbe.h
+    src/platform/DisplayColorProbe.cpp
     src/platform/DisplayTierProbe.h
     src/platform/DisplayTierProbe.cpp
     src/platform/FontLoader.h
@@ -86,7 +90,7 @@ target_link_libraries(miaopic_providers PUBLIC
 )
 
 if(WIN32)
-    target_link_libraries(miaopic_providers PUBLIC dwmapi user32 comctl32 dxgi)
+    target_link_libraries(miaopic_providers PUBLIC dwmapi gdi32 user32 comctl32 dxgi)
 endif()
 
 if(MSVC)
@@ -116,13 +120,21 @@ set(_qml_components
     qml/components/GlassColorSwatchRow.qml
     qml/components/InlineColorPicker.qml
     qml/components/MButton.qml
+    qml/components/MConfirmModal.qml
+    qml/components/MGlassPopover.qml
     qml/components/MIcon.qml
     qml/components/MIconButton.qml
+    qml/components/MInlineRenameBox.qml
+    qml/components/MOptionChipsRow.qml
     qml/components/MPill.qml
     qml/components/MScrollBar.qml
+    qml/components/MSettingsRow.qml
+    qml/components/MStarRatingRow.qml
     qml/components/MText.qml
+    qml/components/MTextField.qml
     qml/components/MTooltip.qml
     qml/components/MModal.qml
+    qml/components/MWarningCard.qml
     qml/components/MContextMenu.qml
     qml/components/MContextMenuItem.qml
     qml/components/MContextSeparator.qml
@@ -197,6 +209,7 @@ set(_qml_panels
     qml/panels/PreferencesAppearanceTab.qml
     qml/panels/PreferencesBrowseTab.qml
     qml/panels/PreferencesPerformanceTab.qml
+    qml/panels/PreferencesColorTab.qml
     qml/panels/PreferencesWorkflowTab.qml
     qml/panels/PreferencesShortcutsTab.qml
 )
@@ -236,6 +249,8 @@ qt_add_qml_module(miaopic_controllers
         src/platform/HdrDisplayMonitor.cpp
         src/controllers/AppShellController.h
         src/controllers/AppShellController.cpp
+        src/controllers/ColorController.h
+        src/controllers/ColorController.cpp
         src/controllers/EngineController.h
         src/controllers/EngineController.cpp
         src/controllers/LibraryController.h
@@ -274,10 +289,15 @@ qt_add_qml_module(miaopic_controllers
         src/items/MasonryViewportItem.h
         src/items/MasonryViewportItem.cpp
         src/items/MasonryViewportSelection.cpp
+        src/items/MasonryViewportTransition.cpp
         src/items/BoardCanvasItem.h
         src/items/BoardCanvasItem.cpp
         src/items/HdrImageItem.h
         src/items/HdrImageItem.cpp
+        src/items/TiledImageItem.h
+        src/items/TiledImageItem.cpp
+        src/items/AnimatedImageItem.h
+        src/items/AnimatedImageItem.cpp
         src/items/CrispTextItem.h
         src/items/CrispTextItem.cpp
     QML_FILES
@@ -310,9 +330,6 @@ qt_add_shaders(miaopic_controllers "miaopic_effect_shaders"
     BASE "${CMAKE_CURRENT_SOURCE_DIR}"
     FILES
         shaders/rounded_clip.frag
-        shaders/alpha_mask.frag
-        shaders/vertical_fade.frag
-        shaders/folder_back.frag
         shaders/folder_blur_h.frag
         shaders/folder_glass_front.frag
         shaders/folder_sheet.frag

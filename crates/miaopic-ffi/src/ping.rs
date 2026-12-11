@@ -46,9 +46,10 @@ pub(crate) unsafe fn dispatch_ping_async(
     callback: MiaoFfiAsyncCallback,
     user_data: *mut c_void,
 ) -> MiaoFfiResult {
-    if handle.is_null() {
-        return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, "engine handle 不能为空");
-    }
+    let engine = match MiaoEngineHandle::lookup(handle) {
+        Ok(e) => e,
+        Err(err) => return err,
+    };
     let Some(cb) = callback else {
         return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, "callback 不能为空");
     };
@@ -67,7 +68,6 @@ pub(crate) unsafe fn dispatch_ping_async(
         }
     };
 
-    let engine = &*handle;
     let ud = SendUserData(user_data);
 
     match engine.spawn_cancellable(move |shutting_down, notify| async move {

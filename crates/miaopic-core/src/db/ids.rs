@@ -1,71 +1,40 @@
-//! 统一 ID 生成。
-//!
-//! 全库主键使用 ULID（26 字符 Crockford Base32）：
-//! - 前 48 位是毫秒时间戳 → **字典序即时间序**，便于按创建时间排序与分页
-//! - 后 80 位随机 → 无需中心化序列号，多端生成不冲突（Phase 2 同步友好）
-//!
-//! ulid 3 移除了静态的 `Ulid::new()`，改为通过 [`Generator`] 生成。
-//! 本模块用 `Mutex<Generator>` 保证同毫秒内的单调递增，避免极高速插入时乱序。
+//! 统一 ID 生成（单调递增 26 字符 ULID）。
 
 use std::sync::Mutex;
 
 use ulid::{Generator, Ulid};
 
-/// 全局生成器。`ulid::Generator` 内部维护了同毫秒内的随机递增状态，
-/// 必须串行调用才能保证单调性。
 static GENERATOR: Mutex<Option<Generator>> = Mutex::new(None);
 
-/// 生成一个新的 ULID 字符串。
-///
-/// 极端情况下（同毫秒内生成超过 2^80 个ID，实践中不可能）生成器会溢出，
-/// 此时退化为基于当前时间与进程内计数器的确定性 ULID，保证不 panic、不返回空 ID。
+/// 生成一个新的单调递增 ULID 字符串（绝不 panic）。
 pub fn new_id() -> String {
-    // 生成器状态损坏只影响本次取锁，不会毒化后续调用
-    let mut guard = match GENERATOR.lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-
-    if guard.is_none() {
-        *guard = Some(Generator::new());
-    }
-
-    if let Some(gen) = guard.as_mut() {
-        if let Ok(u) = gen.generate() {
-            return u.to_string();
-        }
-    }
-
-    fallback_ulid().to_string()
+    let mut guard = GENERATOR.lock().unwrap_or_else(|p| p.into_inner());
+    guard
+        .get_or_insert_with(Generator::new)
+        .generate()
+        .unwrap_or_else(|_| fallback_ulid())
+        .to_string()
 }
 
-/// 溢出兜底：用当前毫秒时间戳 + 进程内自增计数器构造一个合法 ULID。
-///
-/// 该路径不会在正常业务中出现，仅用于"绝不 panic"的健壮性保证。
 fn fallback_ulid() -> Ulid {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-
-    // 用计数器填充随机部分的高位，保证同毫秒内也单调递增
     let n = COUNTER.fetch_add(1, Ordering::Relaxed) as u128;
-    let random = ((ts as u128) << 64) | (n & 0xFFFF_FFFF_FFFF_FFFF);
-
-    Ulid::from_parts(ts, random)
+    Ulid::from_parts(ts, ((ts as u128) << 64) | (n & 0xFFFF_FFFF_FFFF_FFFF))
 }
 
-/// 解析 ULID 字符串，失败返回 None。
+/// 解析 ULID 字符串，失败返回 `None`。
 pub fn parse_id(s: &str) -> Option<Ulid> {
     Ulid::from_string(s).ok()
 }
 
-/// 提取 ULID 中的毫秒时间戳（用于按时间排序或清理）。
+/// 提取 ULID 中的毫秒时间戳。
 pub fn timestamp_of(s: &str) -> Option<u64> {
     parse_id(s).map(|u| u.timestamp_ms())
 }

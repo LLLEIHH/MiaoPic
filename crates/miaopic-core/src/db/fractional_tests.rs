@@ -288,3 +288,18 @@
         let mid = between(Some(&keys[9_999]), Some(&keys[10_000])).unwrap();
         assert!(mid > keys[9_999] && mid < keys[10_000]);
     }
+
+    #[test]
+    fn consecutive_prepends_succeed_for_100_iterations() {
+        let mut cur = between(None, None).unwrap();
+        let mut all = vec![cur.clone()];
+        for step in 0..100 {
+            let next = between(None, Some(&cur))
+                .unwrap_or_else(|e| panic!("第 {step} 次头部插入失败 (cur={cur:?}): {e}"));
+            assert!(next < cur, "第 {step} 次头部插入不满足严格单调: {next:?} >= {cur:?}");
+            all.push(next.clone());
+            cur = next;
+        }
+        all.reverse();
+        assert!(is_strictly_sorted(&all), "100 次连续头部插入结果必须严格升序");
+    }

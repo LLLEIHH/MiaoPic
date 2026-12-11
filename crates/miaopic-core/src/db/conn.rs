@@ -1,10 +1,4 @@
-//! SQLite 连接建立与 PRAGMA 初始化。
-//!
-//! 严格对齐 schema.sql 头部声明的运行时 PRAGMA：
-//!   foreign_keys = ON / journal_mode = WAL / synchronous = NORMAL
-//!   temp_store = MEMORY / cache_size = -64000 (64MB)
-//!
-//! 额外启用 `busy_timeout`，避免导入批次与 UI 查询短暂争用时直接报 SQLITE_BUSY。
+//! SQLite 连接建立、PRAGMA 初始化（WAL / foreign_keys / cache_size / mmap_size）与关闭收尾。
 
 use std::path::{Path, PathBuf};
 
@@ -13,30 +7,24 @@ use rusqlite::{Connection, OpenFlags};
 use crate::error::{MiaoError, MiaoResult};
 
 /// 单连接默认忙等待上限（毫秒）。
-/// 长事务由业务层拆批（每 200 条提交）保证，5 秒足够覆盖常规争用。
 pub const DEFAULT_BUSY_TIMEOUT_MS: u32 = 5_000;
 
 /// 数据库打开模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenMode {
-    /// 读写（默认）。需要持有 .lock 锁。
     ReadWrite,
-    /// 只读。用于"检测到多端占用时以只读方式打开"的场景。
     ReadOnly,
 }
 
-/// 已初始化的数据库连接包装。
-///
-/// 不实现 Clone：rusqlite::Connection 不可克隆，避免误用导致跨线程共享。
+/// 已初始化的数据库连接包装（不可克隆，避免跨线程误共享）。
 pub struct Db {
-    conn: Connection,
+    conn: Option<Connection>,
     path: PathBuf,
     mode: OpenMode,
 }
 
 impl std::fmt::Debug for Db {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // rusqlite::Connection 不实现 Debug，这里只暴露定位问题所需的字段
         f.debug_struct("Db")
             .field("path", &self.path)
             .field("mode", &self.mode)
@@ -46,25 +34,20 @@ impl std::fmt::Debug for Db {
 
 impl Db {
     /// 打开（或创建）数据库文件并应用 PRAGMA（默认 64 MB 页缓存）。
-    ///
-    /// 父目录不存在时会自动创建，便于测试与首次建库。
     pub fn open(path: impl AsRef<Path>, mode: OpenMode) -> MiaoResult<Self> {
         Self::open_with_cache_kb(path, mode, 64_000)
     }
 
-    /// 打开（或创建）数据库文件并应用自定义页缓存上限（KiB，如 16_000 = 16 MB）。
+    /// 打开（或创建）数据库文件并应用自定义页缓存上限（KiB）。
     pub fn open_with_cache_kb(
         path: impl AsRef<Path>,
         mode: OpenMode,
         cache_kb: i64,
     ) -> MiaoResult<Self> {
         let path = path.as_ref().to_path_buf();
-
         if mode == OpenMode::ReadWrite {
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)?;
-                }
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
             }
         }
 
@@ -78,129 +61,126 @@ impl Db {
         };
 
         let conn = Connection::open_with_flags(&path, flags).map_err(map_sqlite_err)?;
+        conn.busy_timeout(std::time::Duration::from_millis(u64::from(DEFAULT_BUSY_TIMEOUT_MS)))
+            .map_err(map_sqlite_err)?;
+        apply_pragmas(&conn, &path, mode, cache_kb)?;
 
-        conn.busy_timeout(std::time::Duration::from_millis(u64::from(
-            DEFAULT_BUSY_TIMEOUT_MS,
-        )))
-        .map_err(map_sqlite_err)?;
-
-        apply_pragmas(&conn, mode, cache_kb)?;
-
-        Ok(Self { conn, path, mode })
+        Ok(Self { conn: Some(conn), path, mode })
     }
 
-    /// 打开一个纯内存数据库，仅供单元测试使用。
-    ///
-    /// 注意：SQLite 的内存库**不支持 WAL**（`PRAGMA journal_mode` 恒为 `memory`），
-    /// 因此这里跳过 WAL 检查，其余 PRAGMA 照常应用。
+    /// 打开纯内存数据库（单测用；内存库不支持 WAL，其余 PRAGMA 照常应用）。
     pub fn open_in_memory() -> MiaoResult<Self> {
         let conn = Connection::open_in_memory().map_err(map_sqlite_err)?;
-        conn.pragma_update(None, "foreign_keys", "ON")
-            .map_err(map_sqlite_err)?;
-        conn.pragma_update(None, "temp_store", "MEMORY")
-            .map_err(map_sqlite_err)?;
-        conn.pragma_update(None, "cache_size", -64_000i64)
-            .map_err(map_sqlite_err)?;
-        Ok(Self {
-            conn,
-            path: PathBuf::from(":memory:"),
-            mode: OpenMode::ReadWrite,
-        })
+        conn.pragma_update(None, "foreign_keys", "ON").map_err(map_sqlite_err)?;
+        conn.pragma_update(None, "temp_store", "MEMORY").map_err(map_sqlite_err)?;
+        conn.pragma_update(None, "cache_size", -64_000i64).map_err(map_sqlite_err)?;
+        Ok(Self { conn: Some(conn), path: PathBuf::from(":memory:"), mode: OpenMode::ReadWrite })
     }
 
-    /// 底层连接引用。
     pub fn conn(&self) -> &Connection {
-        &self.conn
+        self.conn.as_ref().expect("db connection already closed")
     }
 
-    /// 可变连接引用（执行事务时需要）。
     pub fn conn_mut(&mut self) -> &mut Connection {
-        &mut self.conn
+        self.conn.as_mut().expect("db connection already closed")
     }
 
-    /// 数据库文件路径。
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// 当前打开模式。
     pub fn mode(&self) -> OpenMode {
         self.mode
     }
 
-    /// 执行 `PRAGMA wal_checkpoint(TRUNCATE)`，把 WAL 全量刷回主库并截断。
-    ///
-    /// 契约要求：退出软件或空闲 1 分钟时执行，避免网盘/NAS 同步 WAL 损坏。
-    /// 返回 (busy, log_pages, checkpointed_pages)。
+    /// 执行 `PRAGMA wal_checkpoint(TRUNCATE)`，返回 `(busy, log_pages, checkpointed_pages)`。
     pub fn wal_checkpoint_truncate(&self) -> MiaoResult<(i64, i64, i64)> {
-        let mut stmt = self
-            .conn
+        self.conn()
             .prepare("PRAGMA wal_checkpoint(TRUNCATE)")
-            .map_err(map_sqlite_err)?;
-        let row = stmt
-            .query_row([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            })
-            .map_err(map_sqlite_err)?;
-        Ok(row)
+            .and_then(|mut s| s.query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))))
+            .map_err(map_sqlite_err)
     }
 
-    /// 读取单个 PRAGMA 的整数值，用于自检与测试。
+    /// 安全执行 `VACUUM` 并同步重建所有依赖隐式 `rowid` 的 FTS5 索引及失效内存 `ColorIndex`。
+    pub fn vacuum_and_reindex(&mut self) -> MiaoResult<()> {
+        if self.mode != OpenMode::ReadWrite {
+            return Err(MiaoError::IoPermission("只读连接不允许执行 VACUUM".into()));
+        }
+        self.conn().execute_batch("VACUUM;").map_err(map_sqlite_err)?;
+        super::fts::rebuild_index(self.conn())?;
+        crate::board::fts::rebuild_board_fts(self.conn())?;
+        crate::color::index::invalidate_conn(self.conn());
+        Ok(())
+    }
+
+    fn pragma_value<T: rusqlite::types::FromSql>(&self, name: &str) -> MiaoResult<T> {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(MiaoError::InvalidArgs(format!("非法 PRAGMA 名称: {name}")));
+        }
+        self.conn()
+            .query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))
+            .map_err(map_sqlite_err)
+    }
+
     pub fn pragma_i64(&self, name: &str) -> MiaoResult<i64> {
-        // PRAGMA 名称无法参数化，这里只允许构造器内部传入的常量字面量。
-        let sql = format!("PRAGMA {name}");
-        let v = self
-            .conn
-            .query_row(&sql, [], |r| r.get::<_, i64>(0))
-            .map_err(map_sqlite_err)?;
-        Ok(v)
+        self.pragma_value(name)
     }
 
-    /// 读取单个 PRAGMA 的文本值。
     pub fn pragma_string(&self, name: &str) -> MiaoResult<String> {
-        let sql = format!("PRAGMA {name}");
-        let v = self
-            .conn
-            .query_row(&sql, [], |r| r.get::<_, String>(0))
-            .map_err(map_sqlite_err)?;
-        Ok(v)
+        self.pragma_value(name)
     }
 
-    /// 是否处于 WAL 模式。
     pub fn is_wal(&self) -> MiaoResult<bool> {
         Ok(self.pragma_string("journal_mode")?.eq_ignore_ascii_case("wal"))
     }
 
-    /// 外键约束是否开启（连接级，必须每次打开都设）。
     pub fn is_foreign_keys_on(&self) -> MiaoResult<bool> {
         Ok(self.pragma_i64("foreign_keys")? == 1)
     }
 
-    /// 主动收缩 SQLite 页缓存内存（用于最小化/空闲回落）。
+    /// 主动收缩 SQLite 页缓存内存。
     pub fn shrink_memory(&self) {
-        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
+        let _ = self.conn().execute_batch("PRAGMA shrink_memory;");
     }
 
-    /// 立即关闭连接（消费 self）。调用前由上层确保已完成 WAL checkpoint。
-    pub fn close(self) -> MiaoResult<()> {
-        self.conn.close().map_err(|(_, e)| map_sqlite_err(e))
+    fn prepare_close(conn: &Connection, mode: OpenMode, skip_if_panicking: bool) {
+        if mode == OpenMode::ReadWrite
+            && (!skip_if_panicking || !std::thread::panicking())
+            && conn.is_autocommit()
+        {
+            let _ = conn.execute_batch("PRAGMA optimize;");
+        }
+        crate::color::index::forget_conn(conn);
+    }
+
+    /// 立即关闭连接（消费 self）。
+    pub fn close(mut self) -> MiaoResult<()> {
+        if let Some(conn) = self.conn.take() {
+            Self::prepare_close(&conn, self.mode, false);
+            conn.close().map_err(|(_, e)| map_sqlite_err(e))?;
+        }
+        Ok(())
     }
 }
 
-/// 应用 schema.sql 头部约定的全部 PRAGMA。
-///
-/// WAL 与 synchronous 只对读写连接有意义：只读连接不允许切换 journal_mode，
-/// 否则会返回 "attempt to write a readonly database"。
-fn apply_pragmas(conn: &Connection, mode: OpenMode, cache_kb: i64) -> MiaoResult<()> {
-    conn.pragma_update(None, "foreign_keys", "ON")
-        .map_err(map_sqlite_err)?;
+impl Drop for Db {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            Self::prepare_close(&conn, self.mode, true);
+        }
+    }
+}
+
+/// 判定路径是否位于网络共享（UNC）路径，避免对易断连 SMB/NFS 映射启用 mmap 触发页错误。
+fn is_unc_network_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.starts_with(r"\\") || s.starts_with("//")
+}
+
+fn apply_pragmas(conn: &Connection, path: &Path, mode: OpenMode, cache_kb: i64) -> MiaoResult<()> {
+    conn.pragma_update(None, "foreign_keys", "ON").map_err(map_sqlite_err)?;
 
     if mode == OpenMode::ReadWrite {
-        // journal_mode 返回结果行，必须用 query_row 而非 execute
         let mode_str: String = conn
             .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
             .map_err(map_sqlite_err)?;
@@ -209,16 +189,16 @@ fn apply_pragmas(conn: &Connection, mode: OpenMode, cache_kb: i64) -> MiaoResult
                 "无法启用 WAL 模式，当前为 {mode_str}（可能是网络盘或只读介质）"
             )));
         }
-        conn.pragma_update(None, "synchronous", "NORMAL")
-            .map_err(map_sqlite_err)?;
+        conn.pragma_update(None, "synchronous", "NORMAL").map_err(map_sqlite_err)?;
+        let _ = conn.pragma_update(None, "journal_size_limit", 64_i64 * 1024 * 1024);
     }
 
-    conn.pragma_update(None, "temp_store", "MEMORY")
-        .map_err(map_sqlite_err)?;
-    let kb = cache_kb.max(1_024);
-    conn.pragma_update(None, "cache_size", -kb)
-        .map_err(map_sqlite_err)?;
-
+    conn.pragma_update(None, "temp_store", "MEMORY").map_err(map_sqlite_err)?;
+    conn.pragma_update(None, "cache_size", -cache_kb.max(1_024)).map_err(map_sqlite_err)?;
+    if !is_unc_network_path(path) {
+        // 本地磁盘启用 128 MiB 内存映射读，减少热查询系统调用开销
+        let _ = conn.pragma_update(None, "mmap_size", 128_i64 * 1024 * 1024);
+    }
     Ok(())
 }
 
@@ -227,11 +207,9 @@ fn map_sqlite_err(e: rusqlite::Error) -> MiaoError {
     use rusqlite::ffi::ErrorCode as SqlCode;
     if let rusqlite::Error::SqliteFailure(f, _) = &e {
         match f.code {
-            SqlCode::DatabaseBusy | SqlCode::DatabaseLocked => {
-                return MiaoError::DbLocked(e.to_string())
-            }
+            SqlCode::DatabaseBusy | SqlCode::DatabaseLocked => return MiaoError::DbLocked(e.to_string()),
             SqlCode::CannotOpen | SqlCode::PermissionDenied | SqlCode::ReadOnly => {
-                return MiaoError::IoPermission(e.to_string())
+                return MiaoError::IoPermission(e.to_string());
             }
             _ => {}
         }

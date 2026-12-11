@@ -398,3 +398,18 @@ fn date_range_supports_absolute_and_relative_windows() {
     // 混写绝对与相对日期应报错
     assert!(SearchAst::parse_query("D=20260101~7d").is_err());
 }
+
+#[test]
+fn extreme_relative_date_does_not_overflow_or_panic() {
+    let (db, _t) = open_db();
+    let r = add_root(db.conn());
+    add_asset(db.conn(), &r, Spec { name: "a", ..Default::default() });
+
+    // 极大相对天数不得触发 i64 减法溢出 panic
+    for q in ["D-999999999d", "D+999999999d", "D=1d~999999999d"] {
+        let ast = SearchAst::parse_query(q).unwrap();
+        let mut spec =
+            crate::db::query_spec::build_spec_for_search(db.conn(), &AssetQuery::default()).unwrap();
+        let _ = apply(&mut spec, db.conn(), &ast);
+    }
+}

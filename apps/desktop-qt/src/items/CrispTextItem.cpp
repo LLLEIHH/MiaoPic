@@ -6,7 +6,6 @@
 #include <QSGGeometry>
 #include <QSGGeometryNode>
 
-#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -17,18 +16,31 @@ namespace miaopic {
 
 CrispTextItem::CrispTextItem(QQuickItem* parent) : QQuickItem(parent) {
     setFlag(ItemHasContents, true);
+    CrispGlyphAtlas::instance().registerTextItem(this);
     connect(this, &QQuickItem::windowChanged, this, &CrispTextItem::handleWindowChanged);
     connect(this, &QQuickItem::scaleChanged, this, &QQuickItem::update);
     connect(this, &QQuickItem::rotationChanged, this, &QQuickItem::update);
 }
 
-CrispTextItem::~CrispTextItem() = default;
+CrispTextItem::~CrispTextItem() {
+    CrispGlyphAtlas::instance().unregisterTextItem(this);
+}
 
-void CrispTextItem::setText(const QString& text) {
-    if (m_text == text) return;
-    m_text = text;
-    emit textChanged();
-    markLayoutDirty(true);
+void CrispTextItem::scheduleRepaintIfVisible() {
+    if (isVisible()) {
+        polish();
+        update();
+    }
+}
+
+bool CrispTextItem::isAtlasStale() const {
+    return m_builtAtlasGen != 0 && m_builtAtlasGen != CrispGlyphAtlas::instance().generation();
+}
+
+void CrispTextItem::handleAtlasReset() {
+    m_glyphsDirty = true;
+    m_geometryUploadedDirty = true;
+    if (isComponentComplete()) scheduleRepaintIfVisible();
 }
 
 void CrispTextItem::setColor(const QColor& color) {
@@ -46,66 +58,13 @@ void CrispTextItem::setFontSize(qreal size) {
     markLayoutDirty(true);
 }
 
-void CrispTextItem::setFontWeight(int weight) {
-    const int clamped = std::clamp(weight, 100, 900);
-    if (m_fontWeight == clamped) return;
-    m_fontWeight = clamped;
-    emit fontMetricsChanged();
-    markLayoutDirty(true);
-}
-
-void CrispTextItem::setFontFamily(const QString& family) {
-    if (m_fontFamily == family) return;
-    m_fontFamily = family;
-    emit fontMetricsChanged();
-    markLayoutDirty(true);
-}
-
 void CrispTextItem::setFont(const QFont& font) {
     const bool visualChanged = (m_font.italic() != font.italic() ||
                                 m_font.underline() != font.underline() ||
                                 m_font.family() != font.family());
     m_font = font;
     emit fontChanged();
-    if (visualChanged) {
-        markLayoutDirty(true);
-    }
-}
-
-void CrispTextItem::setWrap(bool wrap) {
-    if (m_wrap == wrap) return;
-    m_wrap = wrap;
-    emit layoutOptionsChanged();
-    markLayoutDirty(true);
-}
-
-void CrispTextItem::setElideRight(bool elide) {
-    if (m_elideRight == elide) return;
-    m_elideRight = elide;
-    emit layoutOptionsChanged();
-    markLayoutDirty(true);
-}
-
-void CrispTextItem::setMaxLines(int maxLines) {
-    const int clamped = std::max(0, maxLines);
-    if (m_maxLines == clamped) return;
-    m_maxLines = clamped;
-    emit layoutOptionsChanged();
-    markLayoutDirty(true);
-}
-
-void CrispTextItem::setHorizontalAlignment(int alignment) {
-    if (m_hAlign == alignment) return;
-    m_hAlign = alignment;
-    emit layoutOptionsChanged();
-    markLayoutDirty(false);
-}
-
-void CrispTextItem::setVerticalAlignment(int alignment) {
-    if (m_vAlign == alignment) return;
-    m_vAlign = alignment;
-    emit layoutOptionsChanged();
-    markLayoutDirty(false);
+    if (visualChanged) markLayoutDirty(true);
 }
 
 void CrispTextItem::componentComplete() {
@@ -113,51 +72,40 @@ void CrispTextItem::componentComplete() {
     m_layoutDpr = resolveDpr();
     updateImplicitMetrics();
     m_glyphsDirty = true;
-    if (isVisible()) {
-        polish();
-        update();
-    }
+    scheduleRepaintIfVisible();
 }
 
 void CrispTextItem::geometryChange(const QRectF& newGeometry, const QRectF& oldGeometry) {
     QQuickItem::geometryChange(newGeometry, oldGeometry);
     const bool wChanged = !qFuzzyCompare(newGeometry.width(), oldGeometry.width());
-    const bool hChanged = !qFuzzyCompare(newGeometry.height(), oldGeometry.height());
-    if (!wChanged && !hChanged) return;
-    if (isComponentComplete() && wChanged && m_wrap) {
-        updateImplicitMetrics();
-    }
+    if (!wChanged && qFuzzyCompare(newGeometry.height(), oldGeometry.height())) return;
+    if (isComponentComplete() && wChanged && m_wrap) updateImplicitMetrics();
     m_glyphsDirty = true;
-    if (isVisible()) {
-        polish();
-        update();
-    }
+    scheduleRepaintIfVisible();
+}
+
+bool CrispTextItem::syncDprMetrics() {
+    const qreal dpr = resolveDpr();
+    if (std::abs(dpr - m_layoutDpr) <= 0.005) return false;
+    m_layoutDpr = dpr;
+    updateImplicitMetrics();
+    return true;
 }
 
 void CrispTextItem::itemChange(ItemChange change, const ItemChangeData& value) {
     QQuickItem::itemChange(change, value);
     if (change == ItemVisibleHasChanged && value.boolValue && isComponentComplete()) {
-        const qreal dpr = resolveDpr();
-        const uint64_t liveGen = CrispGlyphAtlas::instance().generation();
-        const bool staleAtlas = (m_builtAtlasGen != 0 && m_builtAtlasGen != liveGen);
-        const bool staleDpr = (std::abs(dpr - m_layoutDpr) > 0.005);
-        if (staleDpr) {
-            m_layoutDpr = dpr;
-            updateImplicitMetrics();
-        }
-        if (m_glyphsDirty || staleAtlas || staleDpr) {
+        const bool staleDpr = syncDprMetrics();
+        if (m_glyphsDirty || isAtlasStale() || staleDpr) {
             m_glyphsDirty = true;
-            polish();
-            update();
+            scheduleRepaintIfVisible();
         }
     }
 }
 
 void CrispTextItem::handleWindowChanged(QQuickWindow* win) {
     if (m_connectedWindow == win) return;
-    if (m_connectedWindow) {
-        disconnect(m_connectedWindow, nullptr, this, nullptr);
-    }
+    if (m_connectedWindow) disconnect(m_connectedWindow, nullptr, this, nullptr);
     bindScreenSignals(nullptr);
     m_connectedWindow = win;
     if (m_connectedWindow) {
@@ -172,9 +120,7 @@ void CrispTextItem::handleWindowChanged(QQuickWindow* win) {
 
 void CrispTextItem::bindScreenSignals(QScreen* screen) {
     if (m_connectedScreen == screen) return;
-    if (m_connectedScreen) {
-        disconnect(m_connectedScreen, nullptr, this, nullptr);
-    }
+    if (m_connectedScreen) disconnect(m_connectedScreen, nullptr, this, nullptr);
     m_connectedScreen = screen;
     if (m_connectedScreen) {
         connect(m_connectedScreen, &QScreen::logicalDotsPerInchChanged, this,
@@ -185,8 +131,7 @@ void CrispTextItem::bindScreenSignals(QScreen* screen) {
 }
 
 void CrispTextItem::handleDprMaybeChanged() {
-    const qreal dpr = resolveDpr();
-    if (std::abs(dpr - m_layoutDpr) > 0.005) {
+    if (const qreal dpr = resolveDpr(); std::abs(dpr - m_layoutDpr) > 0.005) {
         m_layoutDpr = dpr;
         markLayoutDirty(true);
     }
@@ -198,20 +143,13 @@ void CrispTextItem::handleAsyncRebuildRequest() {
         m_glyphsDirty = true;
         return;
     }
-    const qreal dpr = resolveDpr();
-    if (std::abs(dpr - m_layoutDpr) > 0.005) {
-        m_layoutDpr = dpr;
-        updateImplicitMetrics();
-    }
+    syncDprMetrics();
     m_glyphsDirty = true;
-    polish();
-    update();
+    scheduleRepaintIfVisible();
 }
 
 qreal CrispTextItem::resolveDpr() const {
-    if (window() != nullptr) {
-        return std::max<qreal>(1.0, window()->effectiveDevicePixelRatio());
-    }
+    if (window()) return std::max<qreal>(1.0, window()->effectiveDevicePixelRatio());
     if (const auto* app = qobject_cast<QGuiApplication*>(QCoreApplication::instance())) {
         return std::max<qreal>(1.0, app->devicePixelRatio());
     }
@@ -219,40 +157,22 @@ qreal CrispTextItem::resolveDpr() const {
 }
 
 CrispTextLayoutParams CrispTextItem::currentParams(qreal dpr) const {
-    CrispTextLayoutParams p;
-    p.text = m_text;
-    p.fontFamily = m_fontFamily;
-    p.fontSize = m_fontSize;
-    p.fontWeight = m_fontWeight;
-    p.italic = m_font.italic();
-    p.underline = m_font.underline();
-    p.wrap = m_wrap;
-    p.elideRight = m_elideRight;
-    p.maxLines = m_maxLines;
-    p.hAlign = m_hAlign;
-    p.vAlign = m_vAlign;
-    p.availWidth = (width() > 0.0) ? width() : implicitWidth();
-    p.availHeight = (height() > 0.0) ? height() : implicitHeight();
-    p.dpr = dpr;
-    return p;
+    return {m_text, m_fontFamily, m_fontSize, m_fontWeight, m_font.italic(), m_font.underline(),
+            m_wrap, m_elideRight, m_maxLines, m_hAlign, m_vAlign,
+            (width() > 0.0) ? width() : implicitWidth(),
+            (height() > 0.0) ? height() : implicitHeight(), dpr};
 }
 
 void CrispTextItem::markLayoutDirty(bool metricsChanged) {
     if (!isComponentComplete()) return;
-    if (metricsChanged) {
-        updateImplicitMetrics();
-    }
+    if (metricsChanged) updateImplicitMetrics();
     m_glyphsDirty = true;
-    if (isVisible()) {
-        polish();
-        update();
-    }
+    scheduleRepaintIfVisible();
 }
 
 void CrispTextItem::updateImplicitMetrics() {
-    const qreal dpr = resolveDpr();
-    m_layoutDpr = dpr;
-    CrispTextLayoutParams p = currentParams(dpr);
+    m_layoutDpr = resolveDpr();
+    CrispTextLayoutParams p = currentParams(m_layoutDpr);
     p.availWidth = width();
     p.availHeight = height();
     const CrispTextMetricsResult m = measureCrispTextMetrics(p);
@@ -260,19 +180,15 @@ void CrispTextItem::updateImplicitMetrics() {
 }
 
 void CrispTextItem::updatePolish() {
-    if (!m_glyphsDirty || !isVisible()) {
-        return;
-    }
-    rebuildGlyphGeometry();
+    if (m_glyphsDirty && isVisible()) rebuildGlyphGeometry();
 }
 
 void CrispTextItem::rebuildGlyphGeometry() {
     m_glyphsDirty = false;
     m_geometryUploadedDirty = true;
+    m_layoutDpr = resolveDpr();
 
-    const qreal dpr = resolveDpr();
-    m_layoutDpr = dpr;
-    CrispTextBuildResult built = buildCrispTextGeometry(currentParams(dpr));
+    CrispTextBuildResult built = buildCrispTextGeometry(currentParams(m_layoutDpr));
     m_vertices = std::move(built.vertices);
     m_rasterClamped = built.rasterClamped;
     m_builtAtlasGen = built.atlasGeneration;
@@ -290,14 +206,13 @@ void CrispTextItem::rebuildGlyphGeometry() {
 
 QSGNode* CrispTextItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* /*data*/) {
     QQuickWindow* win = window();
-    if (win == nullptr) {
+    if (!win) {
         delete oldNode;
         return nullptr;
     }
 
     const qreal winDpr = std::max<qreal>(1.0, win->effectiveDevicePixelRatio());
-    const uint64_t liveGen = CrispGlyphAtlas::instance().generation();
-    const bool staleAtlas = (m_builtAtlasGen != 0 && m_builtAtlasGen != liveGen);
+    const bool staleAtlas = isAtlasStale();
     const bool staleDpr = (std::abs(winDpr - m_layoutDpr) > 0.005);
 
     if (!isVisible()) {
@@ -321,16 +236,16 @@ QSGNode* CrispTextItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* /
 
     const bool transformed =
         (std::abs(scale() - 1.0) > 1e-4 || std::abs(rotation()) > 1e-4 || m_rasterClamped);
-    const QSGTexture::Filtering filtering = transformed ? QSGTexture::Linear : QSGTexture::Nearest;
-    QSGTexture* tex = CrispGlyphAtlas::instance().textureForWindow(win, filtering);
-    if (tex == nullptr) {
+    QSGTexture* tex = CrispGlyphAtlas::instance().textureForWindow(
+        win, transformed ? QSGTexture::Linear : QSGTexture::Nearest);
+    if (!tex) {
         delete oldNode;
         return nullptr;
     }
 
     bool createdNode = false;
     auto* node = static_cast<QSGGeometryNode*>(oldNode);
-    if (node == nullptr) {
+    if (!node) {
         createdNode = true;
         node = new QSGGeometryNode();
         auto* geom = new QSGGeometry(QSGGeometry::defaultAttributes_TexturedPoint2D(),
@@ -338,9 +253,7 @@ QSGNode* CrispTextItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* /
         geom->setDrawingMode(QSGGeometry::DrawTriangles);
         node->setGeometry(geom);
         node->setFlag(QSGNode::OwnsGeometry, true);
-
-        auto* mat = new SGCrispTextMaterial();
-        node->setMaterial(mat);
+        node->setMaterial(new SGCrispTextMaterial());
         node->setFlag(QSGNode::OwnsMaterial, true);
         m_geometryUploadedDirty = true;
     }
@@ -348,34 +261,29 @@ QSGNode* CrispTextItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* /
     if (m_geometryUploadedDirty) {
         QSGGeometry* geom = node->geometry();
         const int vCount = static_cast<int>(m_vertices.size());
-        if (geom->vertexCount() != vCount) {
-            geom->allocate(vCount);
-        }
-        auto* dst = geom->vertexDataAsTexturedPoint2D();
+        if (geom->vertexCount() != vCount) geom->allocate(vCount);
         static_assert(sizeof(QSGGeometry::TexturedPoint2D) == sizeof(CrispGlyphVertex),
                       "顶点布局必须与 TexturedPoint2D 完全一致");
-        std::memcpy(dst, m_vertices.data(), m_vertices.size() * sizeof(CrispGlyphVertex));
+        std::memcpy(geom->vertexDataAsTexturedPoint2D(), m_vertices.data(),
+                    m_vertices.size() * sizeof(CrispGlyphVertex));
         node->markDirty(QSGNode::DirtyGeometry);
         m_geometryUploadedDirty = false;
     }
 
     auto* mat = static_cast<SGCrispTextMaterial*>(node->material());
-    const float nextGamma = 1.45f;
+    constexpr float kGamma = 1.45f;
     const float nextStemBoost = crispStemBoostForDpr(winDpr);
     const bool nextSnap = !transformed;
-    const bool matChanged = createdNode || mat->texture() != tex || mat->textColor() != m_color ||
-                            std::abs(mat->gamma() - nextGamma) > 1e-4f ||
-                            std::abs(mat->stemBoost() - nextStemBoost) > 1e-4f ||
-                            mat->snapToPixels() != nextSnap;
-    if (matChanged) {
+    if (createdNode || mat->texture() != tex || mat->textColor() != m_color ||
+        std::abs(mat->gamma() - kGamma) > 1e-4f ||
+        std::abs(mat->stemBoost() - nextStemBoost) > 1e-4f || mat->snapToPixels() != nextSnap) {
         mat->setTexture(tex);
         mat->setTextColor(m_color);
-        mat->setGamma(nextGamma);
+        mat->setGamma(kGamma);
         mat->setStemBoost(nextStemBoost);
         mat->setSnapToPixels(nextSnap);
         node->markDirty(QSGNode::DirtyMaterial);
     }
-
     return node;
 }
 

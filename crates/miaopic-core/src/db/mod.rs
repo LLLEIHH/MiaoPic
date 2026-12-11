@@ -1,12 +1,4 @@
-//! SQLite 存储层。
-//!
-//! 模块划分对应 AGENTS.md「三、推荐代码目录拆分」中的 `db/`：
-//! - [`conn`]     连接池、PRAGMA 初始化、WAL checkpoint
-//! - [`migrate`]  schema.sql 嵌入与版本化迁移
-//! - [`lock`]     `.lock` 库级互斥锁
-//! - [`fractional`] 分数索引（folders.sort_order / board_nodes.z_index）
-//! - [`roots`]    library_roots CRUD、离线卷保护、Relocate Root
-//! - [`folders`]  folders 物化路径与 asset_folders 多分组
+//! SQLite 存储层（连接池、迁移、互斥锁、根目录/文件夹/素材/标签/查询/Studio）。
 
 pub mod annotations;
 pub mod asset_ctx;
@@ -32,6 +24,7 @@ pub mod studio;
 pub mod subfolder_previews;
 pub mod sync_safety;
 pub mod tags;
+pub mod util;
 
 pub use asset_detail::{
     asset_detail, update_meta, AssetDetail, AssetMetaPatch, FolderRef, PaletteSwatch,
@@ -56,23 +49,11 @@ use std::path::{Path, PathBuf};
 
 use crate::error::MiaoResult;
 
-/// 打开素材库的一次性高层入口。
-///
-/// 完整流程严格对齐 AGENTS.md 四.1「打开库」：
-/// 1. 检查 `.lock`，未授权接管则返回 `ERR_DB_LOCKED`
-/// 2. 打开 SQLite，应用 PRAGMA（foreign_keys / WAL ...）
-/// 3. 运行未执行的迁移
-///
-/// 注意：卷可达性校验与色卡预热属于更高层职责，由调用方在拿到 `LibrarySession`
-/// 之后继续完成，避免这里偷偷做磁盘扫描。
+/// 打开素材库的配置项。
 pub struct OpenOptions<'a> {
-    /// 库目录（`.db` 与 `.lock` 所在目录）
     pub library_dir: &'a Path,
-    /// 数据库文件名
     pub db_file_name: &'a str,
-    /// 只读打开：不取锁、不写 WAL
     pub read_only: bool,
-    /// 强制接管已存在的锁
     pub force_takeover: bool,
 }
 
@@ -87,75 +68,49 @@ impl<'a> OpenOptions<'a> {
     }
 }
 
-/// 已打开的库会话。Drop 时自动释放锁文件。
+/// 已打开的库会话（取锁 → 开库 → 迁移），`Drop` 时自动释放锁文件。
 #[derive(Debug)]
 pub struct LibrarySession {
-    /// 关闭时会被 take，故用 Option 包裹
     db: Option<Db>,
     lock: Option<LibraryLock>,
     db_path: PathBuf,
 }
 
 impl LibrarySession {
-    /// 打开素材库（完整流程）。
     pub fn open(opts: OpenOptions<'_>) -> MiaoResult<Self> {
         let db_path = opts.library_dir.join(opts.db_file_name);
-
         if opts.read_only {
-            // 只读：不创建、不抢占锁，仅借用
             let db = Db::open(&db_path, OpenMode::ReadOnly)?;
-            return Ok(Self {
-                db: Some(db),
-                lock: Some(LibraryLock::borrowed()),
-                db_path,
-            });
+            return Ok(Self { db: Some(db), lock: Some(LibraryLock::borrowed()), db_path });
         }
 
         // 先取锁再开库，避免两进程同时写
         let lock = LibraryLock::acquire(opts.library_dir, opts.force_takeover)?;
-
         let mut db = Db::open(&db_path, OpenMode::ReadWrite)?;
         migrate::migrate(db.conn_mut())?;
-
-        Ok(Self {
-            db: Some(db),
-            lock: Some(lock),
-            db_path,
-        })
+        Ok(Self { db: Some(db), lock: Some(lock), db_path })
     }
 
-    /// 数据库文件路径。
     pub fn db_path(&self) -> &Path {
         &self.db_path
     }
 
-    /// 只读引用（执行查询）。
     pub fn db(&self) -> &Db {
-        self.db
-            .as_ref()
-            .expect("LibrarySession 已关闭，db 不可用")
+        self.db.as_ref().expect("LibrarySession 已关闭，db 不可用")
     }
 
-    /// 可变引用（执行事务）。
     pub fn db_mut(&mut self) -> &mut Db {
-        self.db
-            .as_mut()
-            .expect("LibrarySession 已关闭，db 不可用")
+        self.db.as_mut().expect("LibrarySession 已关闭，db 不可用")
     }
 
-    /// 关闭库：先 WAL checkpoint(TRUNCATE)，再关闭连接，最后释放锁。
-    ///
-    /// 严格对齐 AGENTS.md 四.1「关闭库」的 3、4 步。
-    /// 前两步（取消导入、停止监听）由上层在调用本方法前完成。
+    /// 关闭库：先 WAL `checkpoint(TRUNCATE)`，再关闭连接，最后释放锁。
     pub fn close(mut self) -> MiaoResult<()> {
         if let Some(db) = self.db.take() {
-            // 只读连接不需要也不能做 checkpoint
             if db.mode() == OpenMode::ReadWrite {
                 db.wal_checkpoint_truncate()?;
             }
             db.close()?;
         }
-
         if let Some(lock) = self.lock.take() {
             lock.release()?;
         }

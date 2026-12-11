@@ -15,6 +15,8 @@
 #include <utility>
 #include <vector>
 
+#include "controllers/ControllerCommon.h"
+
 namespace miaopic {
 
 class AppShellController;
@@ -37,13 +39,12 @@ public:
     explicit TransferController(QObject* parent);
     ~TransferController() override;
 
-    static void setSingletonInstance(TransferController* instance);
-    static TransferController* create(QQmlEngine* qmlEngine, QJSEngine* jsEngine);
+    MIAOPIC_QML_SINGLETON(TransferController);
 
     void initialize(LibraryController* libraryCtrl, MediaRegistry* registry,
                     QThreadPool* decodePool, AppShellController* shellCtrl);
 
-    /// 异步复制素材位图到系统剪贴板（原生格式走 QImageReader，PSD/CMYK/SVG 等走 Rust 预览解码兜底）。
+    /// 异步复制素材位图到系统剪贴板（全格式统一走 Rust 色彩管理预览解码，零 Qt QImageReader 依赖）。
     Q_INVOKABLE void copyBitmapToClipboard(const QString& assetId);
 
     /// 启动原生 OS 文件拖拽（`QDrag` + `QUrl::fromLocalFile`），供外部软件直接接收真实原图路径。
@@ -67,6 +68,9 @@ public:
 
     /// 校验并收集可用于外部拖拽的本地文件 URL 列表（同时供单测直接验证，不阻塞 OS 拖拽循环）。
     [[nodiscard]] QList<QUrl> buildDragUrls(const QStringList& assetIds) const;
+
+    /// 取消全部尚未完成的高清预览预热任务（含退出收尾阶段调用）。
+    void cancelPendingPreloads();
 
     [[nodiscard]] bool busyCopy() const noexcept { return m_busyCopy; }
 
@@ -92,10 +96,6 @@ private:
     std::shared_ptr<std::atomic<uint64_t>> m_preloadGen;
     std::vector<std::pair<QString, std::shared_ptr<std::atomic_bool>>> m_activePreloadSdr;
     std::vector<std::pair<QString, std::shared_ptr<std::atomic_bool>>> m_activePreloadHdr;
-
-    void cancelPendingPreloads();
-
-    static TransferController* s_instance;
 };
 
 }  // namespace miaopic

@@ -3,6 +3,11 @@
 namespace miaopic {
 
 FfiCallResult FfiCallResult::takeRaw(MiaoFfiResult raw) {
+    struct RawResultGuard {
+        MiaoFfiResult res;
+        ~RawResultGuard() { miaopic_ffi_result_free(res); }
+    } guard{raw};
+
     FfiCallResult out;
     out.code = raw.code;
     if (raw.code_str != nullptr) {
@@ -14,7 +19,6 @@ FfiCallResult FfiCallResult::takeRaw(MiaoFfiResult raw) {
     if (raw.payload_json != nullptr) {
         out.payloadJsonUtf8 = QByteArray(raw.payload_json);
     }
-    miaopic_ffi_result_free(raw);
     return out;
 }
 

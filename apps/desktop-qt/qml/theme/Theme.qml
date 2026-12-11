@@ -142,11 +142,12 @@ QtObject {
     readonly property int radiusXs:           6
     readonly property int radiusSm:           8
     readonly property int radiusCard:         10
-    readonly property int radiusSearch:       12
-    readonly property int radiusInspector:    14
-    readonly property int radiusDock:         16
+    readonly property int radiusHud:          14
+    readonly property int radiusSearch:       radiusHud
+    readonly property int radiusInspector:    radiusHud
+    readonly property int radiusDock:         radiusHud
     readonly property int radiusMd:           radiusCard
-    readonly property int radiusLg:           radiusSearch
+    readonly property int radiusLg:           radiusHud
 
     readonly property int railWidth:          52
     readonly property int drawerWidth:        212

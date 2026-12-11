@@ -2,17 +2,10 @@
 
 #include <QCoreApplication>
 #include <QDir>
-#include <QFile>
-#include <QJSEngine>
 #include <QJsonArray>
-#include <QJsonDocument>
 #include <QJsonObject>
-#include <QSaveFile>
 #include <QStandardPaths>
 
-#include <type_traits>
-
-#include "bridge/BridgeDispatcher.h"
 #include "controllers/AppShellController.h"
 #include "controllers/EngineController.h"
 #include "controllers/LibraryController.h"
@@ -21,39 +14,28 @@
 
 namespace miaopic {
 
-static_assert(!std::is_default_constructible_v<PluginController>,
-              "QML_SINGLETON 必须不可默认构造，确保 Qt 6 调用 create() 工厂方法");
-
-PluginController* PluginController::s_instance = nullptr;
-
 namespace {
 
 QString builtinMetaDisplayLabel(const QString& key) {
-    if (key == QStringLiteral("ai.prompt")) return QStringLiteral("正向提示词");
-    if (key == QStringLiteral("ai.negative_prompt")) return QStringLiteral("负向提示词");
-    if (key == QStringLiteral("ai.model")) return QStringLiteral("生成模型");
-    if (key == QStringLiteral("ai.sampler")) return QStringLiteral("采样器");
-    if (key == QStringLiteral("ai.steps")) return QStringLiteral("迭代步数");
-    if (key == QStringLiteral("ai.cfg")) return QStringLiteral("CFG 引导");
-    if (key == QStringLiteral("ai.seed")) return QStringLiteral("随机种子");
-    if (key == QStringLiteral("ai.engine")) return QStringLiteral("生成引擎");
-    if (key == QStringLiteral("ai.workflow_nodes")) return QStringLiteral("工作流节点数");
-    if (key == QStringLiteral("exif.make")) return QStringLiteral("相机品牌");
-    if (key == QStringLiteral("exif.model")) return QStringLiteral("相机型号");
-    if (key == QStringLiteral("exif.software")) return QStringLiteral("处理软件");
-    if (key == QStringLiteral("exif.iso")) return QStringLiteral("ISO 感光度");
-    if (key == QStringLiteral("exif.exposure")) return QStringLiteral("快门速度");
-    if (key == QStringLiteral("exif.fnumber")) return QStringLiteral("光圈 F 值");
-    if (key == QStringLiteral("exif.focal_length")) return QStringLiteral("焦距 (mm)");
-    return key;
-}
-
-QJsonArray toJsonArray(const QStringList& list) {
-    QJsonArray arr;
-    for (const QString& s : list) {
-        if (!s.isEmpty()) arr.append(s);
-    }
-    return arr;
+    static const QHash<QString, QString> kLabels = {
+        {QStringLiteral("ai.prompt"), QStringLiteral("正向提示词")},
+        {QStringLiteral("ai.negative_prompt"), QStringLiteral("负向提示词")},
+        {QStringLiteral("ai.model"), QStringLiteral("生成模型")},
+        {QStringLiteral("ai.sampler"), QStringLiteral("采样器")},
+        {QStringLiteral("ai.steps"), QStringLiteral("迭代步数")},
+        {QStringLiteral("ai.cfg"), QStringLiteral("CFG 引导")},
+        {QStringLiteral("ai.seed"), QStringLiteral("随机种子")},
+        {QStringLiteral("ai.engine"), QStringLiteral("生成引擎")},
+        {QStringLiteral("ai.workflow_nodes"), QStringLiteral("工作流节点数")},
+        {QStringLiteral("exif.make"), QStringLiteral("相机品牌")},
+        {QStringLiteral("exif.model"), QStringLiteral("相机型号")},
+        {QStringLiteral("exif.software"), QStringLiteral("处理软件")},
+        {QStringLiteral("exif.iso"), QStringLiteral("ISO 感光度")},
+        {QStringLiteral("exif.exposure"), QStringLiteral("快门速度")},
+        {QStringLiteral("exif.fnumber"), QStringLiteral("光圈 F 值")},
+        {QStringLiteral("exif.focal_length"), QStringLiteral("焦距 (mm)")},
+    };
+    return kLabels.value(key, key);
 }
 
 QString normalizeExt(const QString& raw) {
@@ -62,28 +44,23 @@ QString normalizeExt(const QString& raw) {
     return clean;
 }
 
+bool matchesWhenExtensions(const QVariantMap& act, const QSet<QString>& normExts) {
+    const QVariantList whenList = act.value(QStringLiteral("whenExtensions")).toList();
+    if (whenList.isEmpty() || normExts.isEmpty()) return true;
+    return std::any_of(whenList.cbegin(), whenList.cend(), [&](const QVariant& wv) {
+        return normExts.contains(normalizeExt(wv.toString()));
+    });
+}
+
+QString pluginStateFilePath() {
+    if (QStandardPaths::isTestModeEnabled()) return {};
+    const QString appData = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+    return appData.isEmpty() ? QString() : QDir(appData).filePath(QStringLiteral("plugin-state.json"));
+}
+
 }  // namespace
 
-PluginController::PluginController(QObject* parent) : QObject(parent) {
-    m_magickStatus = QVariantMap{
-        {QStringLiteral("available"), false},
-        {QStringLiteral("binPath"), QString()},
-        {QStringLiteral("source"), QString()},
-        {QStringLiteral("maxConcurrency"), 2},
-    };
-}
-
-void PluginController::setSingletonInstance(PluginController* instance) {
-    s_instance = instance;
-}
-
-PluginController* PluginController::create(QQmlEngine* qmlEngine, QJSEngine* jsEngine) {
-    Q_UNUSED(qmlEngine);
-    Q_UNUSED(jsEngine);
-    Q_ASSERT(s_instance != nullptr);
-    QJSEngine::setObjectOwnership(s_instance, QJSEngine::CppOwnership);
-    return s_instance;
-}
+PluginController::PluginController(QObject* parent) : QObject(parent) {}
 
 void PluginController::initialize(EngineController* engineCtrl, LibraryController* libraryCtrl,
                                   OrganizeController* organizeCtrl, AppShellController* shellCtrl) {
@@ -106,14 +83,15 @@ void PluginController::initialize(EngineController* engineCtrl, LibraryControlle
         });
     }
     if (m_library != nullptr) {
+        connect(m_library, &LibraryController::libraryAboutToSwitch, this, [this]() {
+            clearAssetMeta();
+            ++m_listReqSeq;
+        });
         connect(m_library, &LibraryController::libraryStateChanged, this, [this]() {
             refreshPlugins();
-            if (!m_metaAssetId.isEmpty()) {
-                loadAssetMeta(m_metaAssetId);
-            }
+            if (!m_metaAssetId.isEmpty()) loadAssetMeta(m_metaAssetId);
         });
     }
-
     refreshPlugins();
 }
 
@@ -136,77 +114,67 @@ void PluginController::resolveDefaultDirs() {
     m_binDirs.append(appDir);
 
     QDir probe(appDir);
-    const QStringList relCandidates = {
-        QStringLiteral("plugins-official"),
-        QStringLiteral("v3/plugins-official"),
-    };
+    const QStringList relCandidates{QStringLiteral("plugins-official"),
+                                    QStringLiteral("v3/plugins-official")};
     for (int depth = 0; depth < 7; ++depth) {
         bool found = false;
         for (const QString& rel : relCandidates) {
             const QString cand = probe.filePath(rel);
-            if (QDir(cand).exists()) {
-                m_officialPluginsDir = QDir(cand).absolutePath();
-                m_officialDirs.append(m_officialPluginsDir);
-                QDir rootDir(m_officialPluginsDir);
-                rootDir.cdUp();
-                const QString dbgBin = rootDir.filePath(QStringLiteral("target/debug"));
-                const QString relBin = rootDir.filePath(QStringLiteral("target/release"));
-                if (QDir(dbgBin).exists()) m_binDirs.append(QDir(dbgBin).absolutePath());
-                if (QDir(relBin).exists()) m_binDirs.append(QDir(relBin).absolutePath());
-                found = true;
-                break;
+            if (!QDir(cand).exists()) continue;
+            m_officialPluginsDir = QDir(cand).absolutePath();
+            m_officialDirs.append(m_officialPluginsDir);
+            QDir rootDir(m_officialPluginsDir);
+            rootDir.cdUp();
+            for (const char* sub : {"target/debug", "target/release"}) {
+                if (const QString bin = rootDir.filePath(QLatin1String(sub)); QDir(bin).exists()) {
+                    m_binDirs.append(QDir(bin).absolutePath());
+                }
             }
-        }
-        if (found || !probe.cdUp()) {
+            found = true;
             break;
         }
+        if (found || !probe.cdUp()) break;
     }
 
-    const QString envUser = qEnvironmentVariable("MIAOPIC_PLUGINS_DIR").trimmed();
-    if (!envUser.isEmpty()) {
+    if (const QString envUser = qEnvironmentVariable("MIAOPIC_PLUGINS_DIR").trimmed();
+        !envUser.isEmpty()) {
         m_userPluginsDir = QDir(envUser).absolutePath();
         m_userDirs.append(m_userPluginsDir);
     }
-    const QString appData = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
-    if (!appData.isEmpty()) {
+    if (const QString appData = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+        !appData.isEmpty()) {
         const QString defaultUserDir = QDir(appData).filePath(QStringLiteral("plugins"));
-        if (m_userPluginsDir.isEmpty()) {
-            m_userPluginsDir = defaultUserDir;
-        }
-        if (!m_userDirs.contains(defaultUserDir)) {
-            m_userDirs.append(defaultUserDir);
-        }
+        if (m_userPluginsDir.isEmpty()) m_userPluginsDir = defaultUserDir;
+        if (!m_userDirs.contains(defaultUserDir)) m_userDirs.append(defaultUserDir);
     }
 }
 
 QString PluginController::currentDbPath() const {
-    return (m_library != nullptr) ? m_library->currentDbPath() : QString();
+    return m_library != nullptr ? m_library->currentDbPath() : QString();
 }
 
 QString PluginController::pluginDataDirFor(const QString& pluginId) const {
-    if (pluginId.isEmpty()) return QString();
+    if (pluginId.isEmpty()) return {};
     const QString appData = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
-    if (appData.isEmpty()) return QString();
-    return QDir(appData).filePath(QStringLiteral("plugin-data/") + pluginId);
+    return appData.isEmpty() ? QString() : QDir(appData).filePath(QStringLiteral("plugin-data/") + pluginId);
 }
 
 QString PluginController::resolveMetaLabel(const QString& key) const {
-    const auto it = m_metaLabels.constFind(key);
-    if (it != m_metaLabels.constEnd() && !it->isEmpty()) {
+    if (const auto it = m_metaLabels.constFind(key); it != m_metaLabels.constEnd() && !it->isEmpty()) {
         return *it;
     }
     return builtinMetaDisplayLabel(key);
 }
 
 QJsonObject PluginController::baseRootsPayload() const {
-    QJsonObject obj;
-    obj.insert(QStringLiteral("officialDirs"), toJsonArray(m_officialDirs));
-    obj.insert(QStringLiteral("userDirs"), toJsonArray(m_userDirs));
-    obj.insert(QStringLiteral("binDirs"), toJsonArray(m_binDirs));
     QStringList disabledList(m_disabledIds.cbegin(), m_disabledIds.cend());
     disabledList.sort();
-    obj.insert(QStringLiteral("disabledIds"), toJsonArray(disabledList));
-    return obj;
+    return {
+        {QStringLiteral("officialDirs"), JsonUtil::nonEmptyStringArray(m_officialDirs)},
+        {QStringLiteral("userDirs"), JsonUtil::nonEmptyStringArray(m_userDirs)},
+        {QStringLiteral("binDirs"), JsonUtil::nonEmptyStringArray(m_binDirs)},
+        {QStringLiteral("disabledIds"), JsonUtil::nonEmptyStringArray(disabledList)},
+    };
 }
 
 void PluginController::setRunning(bool value, const QString& pluginId) {
@@ -218,25 +186,29 @@ void PluginController::setRunning(bool value, const QString& pluginId) {
 }
 
 void PluginController::setImporting(bool value) {
-    if (m_importing == value) return;
-    m_importing = value;
-    emit importingChanged();
+    PropUtil::setAndEmit(m_importing, value, this, &PluginController::importingChanged);
 }
 
 void PluginController::showToast(const QString& text, const QString& tone) {
-    if (m_shell != nullptr && !text.isEmpty()) {
-        m_shell->showToast(text, tone);
-    }
+    if (m_shell != nullptr && !text.isEmpty()) m_shell->showToast(text, tone);
 }
 
 void PluginController::rebuildActionLists() {
-    QVariantList insp;
-    QVariantList multi;
-    QVariantList ctx;
-    QVariantList palette;
-    QVariantList preview;
+    m_inspectorActions.clear();
+    m_multiSelectActions.clear();
+    m_contextMenuActions.clear();
+    m_commandPaletteActions.clear();
+    m_previewBarActions.clear();
     m_metaLabels.clear();
     m_pluginNames.clear();
+
+    const std::pair<const char*, QVariantList*> slotsMap[] = {
+        {"inspector", &m_inspectorActions},
+        {"multiSelectBar", &m_multiSelectActions},
+        {"contextMenu", &m_contextMenuActions},
+        {"commandPalette", &m_commandPaletteActions},
+        {"previewBar", &m_previewBarActions},
+    };
 
     for (const QVariant& v : m_plugins) {
         const QVariantMap p = v.toMap();
@@ -246,77 +218,41 @@ void PluginController::rebuildActionLists() {
 
         const QVariantMap labels = p.value(QStringLiteral("metaLabels")).toMap();
         for (auto it = labels.cbegin(); it != labels.cend(); ++it) {
-            const QString val = it.value().toString().trimmed();
-            if (!val.isEmpty()) {
+            if (const QString val = it.value().toString().trimmed(); !val.isEmpty()) {
                 m_metaLabels.insert(it.key(), val);
             }
         }
-
         if (!p.value(QStringLiteral("enabled"), true).toBool() ||
             !p.value(QStringLiteral("entryResolved"), false).toBool()) {
             continue;
         }
-        const QVariantList actions = p.value(QStringLiteral("actions")).toList();
-        for (const QVariant& av : actions) {
+        for (const QVariant& av : p.value(QStringLiteral("actions")).toList()) {
             QVariantMap act = av.toMap();
             act.insert(QStringLiteral("pluginId"), pid);
             act.insert(QStringLiteral("pluginName"), pname);
-            const QVariantList placements = act.value(QStringLiteral("placements")).toList();
-            bool inInsp = false;
-            bool inMulti = false;
-            bool inCtx = false;
-            bool inPalette = false;
-            bool inPreview = false;
-            for (const QVariant& pl : placements) {
+            QSet<QString> seenPl;
+            for (const QVariant& pl : act.value(QStringLiteral("placements")).toList()) {
                 const QString s = pl.toString();
-                if (s == QStringLiteral("inspector")) inInsp = true;
-                if (s == QStringLiteral("multiSelectBar")) inMulti = true;
-                if (s == QStringLiteral("contextMenu")) inCtx = true;
-                if (s == QStringLiteral("commandPalette")) inPalette = true;
-                if (s == QStringLiteral("previewBar")) inPreview = true;
+                if (seenPl.contains(s)) continue;
+                seenPl.insert(s);
+                for (const auto& [name, target] : slotsMap) {
+                    if (s == QLatin1String(name)) target->append(act);
+                }
             }
-            if (inInsp) insp.append(act);
-            if (inMulti) multi.append(act);
-            if (inCtx) ctx.append(act);
-            if (inPalette) palette.append(act);
-            if (inPreview) preview.append(act);
         }
     }
-    m_inspectorActions = insp;
-    m_multiSelectActions = multi;
-    m_contextMenuActions = ctx;
-    m_commandPaletteActions = palette;
-    m_previewBarActions = preview;
 }
 
 QVariantList PluginController::filterActionsByExt(const QVariantList& source,
                                                   const QString& extension) const {
-    const QString normExt = normalizeExt(extension);
+    QSet<QString> exts;
+    if (const QString normExt = normalizeExt(extension); !normExt.isEmpty()) exts.insert(normExt);
     QVariantList out;
     for (const QVariant& v : source) {
         const QVariantMap act = v.toMap();
-        const QVariantList whenList = act.value(QStringLiteral("whenExtensions")).toList();
-        if (!whenList.isEmpty() && !normExt.isEmpty()) {
-            bool matched = false;
-            for (const QVariant& wv : whenList) {
-                if (normalizeExt(wv.toString()) == normExt) {
-                    matched = true;
-                    break;
-                }
-            }
-            if (!matched) continue;
-        }
-        out.append(act);
+        if (matchesWhenExtensions(act, exts)) out.append(act);
     }
     return out;
-}
-
-QVariantList PluginController::inspectorActionsFor(const QString& extension) const {
-    return filterActionsByExt(m_inspectorActions, extension);
-}
-
-QVariantList PluginController::previewBarActionsFor(const QString& extension) const {
-    return filterActionsByExt(m_previewBarActions, extension);
 }
 
 QVariantList PluginController::contextMenuActionsFor(const QStringList& extensions,
@@ -324,118 +260,87 @@ QVariantList PluginController::contextMenuActionsFor(const QStringList& extensio
     if (selectionCount <= 0) return {};
     QSet<QString> normExts;
     for (const QString& e : extensions) {
-        const QString clean = normalizeExt(e);
-        if (!clean.isEmpty()) normExts.insert(clean);
+        if (const QString clean = normalizeExt(e); !clean.isEmpty()) normExts.insert(clean);
     }
     QVariantList out;
     for (const QVariant& v : m_contextMenuActions) {
         const QVariantMap act = v.toMap();
         const QString sel = act.value(QStringLiteral("selection")).toString().toLower();
-        if (sel == QStringLiteral("single") && selectionCount != 1) continue;
-        if (sel == QStringLiteral("multiple") && selectionCount < 2) continue;
-
-        const QVariantList whenList = act.value(QStringLiteral("whenExtensions")).toList();
-        if (!whenList.isEmpty()) {
-            QSet<QString> allowed;
-            for (const QVariant& wv : whenList) {
-                const QString w = normalizeExt(wv.toString());
-                if (!w.isEmpty()) allowed.insert(w);
-            }
-            bool anyMatch = normExts.isEmpty();
-            for (const QString& ext : normExts) {
-                if (allowed.contains(ext)) {
-                    anyMatch = true;
-                    break;
-                }
-            }
-            if (!anyMatch) continue;
+        if ((sel == QStringLiteral("single") && selectionCount != 1) ||
+            (sel == QStringLiteral("multiple") && selectionCount < 2)) {
+            continue;
         }
-        out.append(act);
+        if (matchesWhenExtensions(act, normExts)) out.append(act);
     }
     return out;
 }
 
 void PluginController::refreshPlugins() {
+    refreshL3Codecs();
     if (m_engine == nullptr || !m_engine->ready()) return;
-    BridgeDispatcher& dispatcher = m_engine->dispatcher();
-    const QByteArray reqBytes = QJsonDocument(baseRootsPayload()).toJson(QJsonDocument::Compact);
-    const QByteArray dbUtf8 = currentDbPath().toUtf8();
-    const char* dbPtr = dbUtf8.isEmpty() ? nullptr : dbUtf8.constData();
+    const uint64_t listSeq = ++m_listReqSeq;
+    const uint64_t epoch = m_library != nullptr ? m_library->libraryEpoch() : 0;
 
-    const uint64_t reqId = dispatcher.registerRequest(this, [this](const FfiCallResult& res) {
-        if (!res.isOk()) return;
-        const QJsonObject root = QJsonDocument::fromJson(res.payloadJsonUtf8).object();
-        QVariantList list;
-        const QJsonArray arr = root.value(QStringLiteral("plugins")).toArray();
-        for (const QJsonValue& item : arr) {
-            QVariantMap m = item.toObject().toVariantMap();
-            const QString pid = m.value(QStringLiteral("id")).toString();
-            m.insert(QStringLiteral("enabled"), !m_disabledIds.contains(pid));
-            list.append(m);
-        }
-        m_plugins = list;
-        m_searchFields = root.value(QStringLiteral("registeredSearchFields")).toArray().toVariantList();
-        rebuildActionLists();
-        emit pluginsChanged();
-
-        if (root.contains(QStringLiteral("magickStatus"))) {
-            m_magickStatus = root.value(QStringLiteral("magickStatus")).toObject().toVariantMap();
-            emit magickStatusChanged();
-        }
-    });
-
-    const FfiCallResult sub = FfiCallResult::takeRaw(miaopic_plugin_list_async(
-        m_engine->engineHandle().raw(), reqId, reqBytes.constData(), dbPtr,
-        &BridgeDispatcher::onAsyncResult, &dispatcher));
-    if (!sub.isOk()) {
-        dispatcher.cancelRequest(reqId);
-    }
+    FfiAsync::dispatchJson(
+        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_plugin_list_async,
+        [this, listSeq, epoch]() {
+            return listSeq == m_listReqSeq &&
+                   (m_library == nullptr || m_library->libraryEpoch() == epoch);
+        },
+        [this](const QJsonObject& root) {
+            QVariantList list;
+            for (const QJsonValue& item : root.value(QStringLiteral("plugins")).toArray()) {
+                QVariantMap m = item.toObject().toVariantMap();
+                m.insert(QStringLiteral("enabled"),
+                         !m_disabledIds.contains(m.value(QStringLiteral("id")).toString()));
+                list.append(std::move(m));
+            }
+            m_plugins = std::move(list);
+            m_searchFields =
+                root.value(QStringLiteral("registeredSearchFields")).toArray().toVariantList();
+            rebuildActionLists();
+            emit pluginsChanged();
+        },
+        [](const FfiCallResult&) {}, JsonUtil::toCompact(baseRootsPayload()).constData(),
+        FfiAsync::cStrOrNull(currentDbPath().toUtf8()));
 }
 
 void PluginController::loadAssetMeta(const QString& assetId) {
     m_metaAssetId = assetId;
-    if (assetId.isEmpty() || m_engine == nullptr || !m_engine->ready()) {
-        clearAssetMeta();
-        return;
-    }
-    const QString dbPath = currentDbPath();
+    const QString dbPath =
+        (!assetId.isEmpty() && m_engine != nullptr && m_engine->ready()) ? currentDbPath()
+                                                                         : QString();
     if (dbPath.isEmpty()) {
         clearAssetMeta();
         return;
     }
     const uint64_t seq = ++m_metaReqSeq;
-    BridgeDispatcher& dispatcher = m_engine->dispatcher();
-    const QByteArray dbUtf8 = dbPath.toUtf8();
-    const QByteArray aidUtf8 = assetId.toUtf8();
+    const uint64_t epoch = m_library != nullptr ? m_library->libraryEpoch() : 0;
 
-    const uint64_t reqId = dispatcher.registerRequest(this, [this, seq](const FfiCallResult& res) {
-        if (seq != m_metaReqSeq) return;
-        if (!res.isOk()) {
+    FfiAsync::dispatchJson(
+        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_plugin_asset_meta_async,
+        [this, seq, epoch]() {
+            return seq == m_metaReqSeq &&
+                   (m_library == nullptr || m_library->libraryEpoch() == epoch);
+        },
+        [this](const QJsonObject& root) {
+            QVariantList list;
+            for (const QJsonValue& item : root.value(QStringLiteral("items")).toArray()) {
+                QVariantMap m = item.toObject().toVariantMap();
+                const QString key = m.value(QStringLiteral("metaKey")).toString();
+                const QString pid = m.value(QStringLiteral("pluginId")).toString();
+                m.insert(QStringLiteral("label"), resolveMetaLabel(key));
+                m.insert(QStringLiteral("pluginName"), m_pluginNames.value(pid, pid));
+                list.append(std::move(m));
+            }
+            m_activeAssetMeta = std::move(list);
+            emit activeAssetMetaChanged();
+        },
+        [this](const FfiCallResult&) {
             m_activeAssetMeta.clear();
             emit activeAssetMetaChanged();
-            return;
-        }
-        const QJsonObject root = QJsonDocument::fromJson(res.payloadJsonUtf8).object();
-        const QJsonArray arr = root.value(QStringLiteral("items")).toArray();
-        QVariantList list;
-        for (const QJsonValue& item : arr) {
-            QVariantMap m = item.toObject().toVariantMap();
-            const QString key = m.value(QStringLiteral("metaKey")).toString();
-            const QString pid = m.value(QStringLiteral("pluginId")).toString();
-            m.insert(QStringLiteral("label"), resolveMetaLabel(key));
-            m.insert(QStringLiteral("pluginName"), m_pluginNames.value(pid, pid));
-            list.append(m);
-        }
-        m_activeAssetMeta = list;
-        emit activeAssetMetaChanged();
-    });
-
-    const FfiCallResult sub = FfiCallResult::takeRaw(miaopic_plugin_asset_meta_async(
-        m_engine->engineHandle().raw(), reqId, dbUtf8.constData(), aidUtf8.constData(),
-        &BridgeDispatcher::onAsyncResult, &dispatcher));
-    if (!sub.isOk()) {
-        dispatcher.cancelRequest(reqId);
-    }
+        },
+        dbPath.toUtf8().constData(), assetId.toUtf8().constData());
 }
 
 void PluginController::clearAssetMeta() {
@@ -449,37 +354,21 @@ void PluginController::clearAssetMeta() {
 
 void PluginController::loadDisabledIds() {
     m_disabledIds.clear();
-    if (QStandardPaths::isTestModeEnabled()) return;
-    const QString appData = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
-    if (appData.isEmpty()) return;
-    QFile f(QDir(appData).filePath(QStringLiteral("plugin-state.json")));
-    if (!f.open(QIODevice::ReadOnly)) return;
-    const QJsonObject root = QJsonDocument::fromJson(f.readAll()).object();
-    const QJsonArray arr = root.value(QStringLiteral("disabledIds")).toArray();
-    for (const QJsonValue& v : arr) {
-        const QString id = v.toString().trimmed();
-        if (!id.isEmpty()) m_disabledIds.insert(id);
+    const QString path = pluginStateFilePath();
+    if (path.isEmpty()) return;
+    for (const QString& raw :
+         JsonUtil::toStringList(JsonStore::readObject(path).value(QStringLiteral("disabledIds")).toArray())) {
+        if (const QString id = raw.trimmed(); !id.isEmpty()) m_disabledIds.insert(id);
     }
 }
 
 void PluginController::saveDisabledIds() const {
-    if (QStandardPaths::isTestModeEnabled()) return;
-    const QString appData = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
-    if (appData.isEmpty()) return;
-    QDir().mkpath(appData);
-    QJsonArray arr;
+    const QString path = pluginStateFilePath();
+    if (path.isEmpty()) return;
     QStringList sorted(m_disabledIds.cbegin(), m_disabledIds.cend());
     sorted.sort();
-    for (const QString& id : sorted) {
-        arr.append(id);
-    }
-    QJsonObject root;
-    root.insert(QStringLiteral("disabledIds"), arr);
-    QSaveFile f(QDir(appData).filePath(QStringLiteral("plugin-state.json")));
-    if (f.open(QIODevice::WriteOnly)) {
-        f.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
-        f.commit();
-    }
+    JsonStore::writeAtomicJson(
+        path, QJsonObject{{QStringLiteral("disabledIds"), QJsonArray::fromStringList(sorted)}});
 }
 
 }  // namespace miaopic

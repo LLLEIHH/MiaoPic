@@ -95,6 +95,12 @@ impl From<std::io::Error> for MiaoError {
     }
 }
 
+impl From<rusqlite::Error> for MiaoError {
+    fn from(e: rusqlite::Error) -> Self {
+        MiaoError::DbMigration(e.to_string())
+    }
+}
+
 pub type MiaoResult<T> = Result<T, MiaoError>;
 
 #[cfg(test)]

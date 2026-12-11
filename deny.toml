@@ -1,0 +1,40 @@
+# deny.toml — 严守纯 GPL-3.0 开源分发边界的自动化审查配置
+[licenses]
+version = 2
+confidence-threshold = 0.85
+allow = [
+    "GPL-3.0-only",
+    "GPL-3.0-or-later",
+    "LGPL-3.0-only",
+    "LGPL-3.0-or-later",
+    "LGPL-2.1-only",       # 依据 LGPL-2.1 第 3 条合法向 GPL-3.0 组合
+    "LGPL-2.1-or-later",
+    "GPL-2.0-or-later",    # 仅放行带 or-later 升级条款的包；严禁放行 GPL-2.0-only
+    "Apache-2.0",          # 与 GPL-3.0 官方兼容
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSD-3-Clause-Clear",  # SVT-AV1 / libaom 采用，FSF 认证兼容 GPL-3.0
+    "IJG",                 # Independent JPEG Group（jpeg-encoder DCT），FSF 认证兼容 GPL-3.0
+    "ISC",
+    "Zlib",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "CC0-1.0",             # 内置自由 CMYK ICC (CGATS001Compat-v2-micro.icc) 采用
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+deny = [
+    # 严禁回流携带 AGPL-3.0 传递依赖的 ultrahdr-rs / zenjpeg / zentone 或 C 版 lcms2
+    { name = "ultrahdr-rs" },
+    { name = "zenjpeg" },
+    { name = "zentone" },
+    { name = "lcms2" },
+    { name = "lcms2-sys" },
+]
+
+[sources]
+unknown-registry = "warn"
+unknown-git = "warn"

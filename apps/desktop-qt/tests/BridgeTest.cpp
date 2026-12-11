@@ -77,19 +77,23 @@ private slots:
     }
 
     void staleCallbacksAfterDestructionAreSafe() {
-        // 1) BridgeDispatcher 析构后，迟到的 FFI 回调严禁解引用悬空指针
-        void* staleDispatcherPtr = nullptr;
+        // 1) BridgeDispatcher 析构后，迟到的 FFI 回调严禁解引用悬空指针，且同地址重建的新实例令牌严格不同（无 ABA）
+        void* staleDispatcherToken = nullptr;
         uint64_t staleReqId = 0;
         {
             miaopic::BridgeDispatcher tempDispatcher;
-            staleDispatcherPtr = &tempDispatcher;
+            staleDispatcherToken = tempDispatcher.callbackToken();
             staleReqId = tempDispatcher.registerRequest([](const miaopic::FfiCallResult&) {
                 QFAIL("已析构的 BridgeDispatcher 不应触发回调");
             });
         }
+        {
+            miaopic::BridgeDispatcher secondDispatcher;
+            QVERIFY(secondDispatcher.callbackToken() != staleDispatcherToken);
+        }
         MiaoFfiResult fakeRes{};
         fakeRes.code = MiaoFfiErrorCode_Ok;
-        miaopic::BridgeDispatcher::onAsyncResult(staleReqId, fakeRes, staleDispatcherPtr);
+        miaopic::BridgeDispatcher::onAsyncResult(staleReqId, fakeRes, staleDispatcherToken);
         QCoreApplication::processEvents();
 
         // 2) SafeEventHandle 失效后，迟到的跨线程事件安全丢弃

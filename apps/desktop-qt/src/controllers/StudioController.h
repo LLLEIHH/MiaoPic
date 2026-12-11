@@ -11,6 +11,8 @@
 
 #include <cstdint>
 
+#include "controllers/ControllerCommon.h"
+
 namespace miaopic {
 
 class AppShellController;
@@ -50,8 +52,7 @@ public:
     explicit StudioController(QObject* parent);
     ~StudioController() override = default;
 
-    static void setSingletonInstance(StudioController* instance);
-    static StudioController* create(QQmlEngine* qmlEngine, QJSEngine* jsEngine);
+    MIAOPIC_QML_SINGLETON(StudioController);
 
     void initialize(EngineController* engineCtrl, LibraryController* libraryCtrl,
                     MediaRegistry* mediaRegistry, AppShellController* shellCtrl);
@@ -71,8 +72,6 @@ public:
     Q_INVOKABLE void addAnnotation(const QString& assetId, double xNorm, double yNorm,
                                    const QString& content,
                                    const QString& color = QStringLiteral("#FF5A1F"));
-    Q_INVOKABLE void updateAnnotation(const QString& id, const QString& content,
-                                      const QString& color = QString());
     Q_INVOKABLE void deleteAnnotation(const QString& id);
 
     // 4. 批量转码 / 缩放 / 模板重命名导出
@@ -90,8 +89,8 @@ public:
     Q_INVOKABLE void copyPaletteAs(const QVariantList& palettes, const QString& format);
 
     // 7. 通用字节格式化辅助
-    Q_INVOKABLE QString formatBytes(qint64 bytes) const;
-    Q_INVOKABLE QString urlToLocalPath(const QUrl& url) const;
+    Q_INVOKABLE QString formatBytes(qint64 bytes) const { return AppPaths::formatBytes(bytes); }
+    Q_INVOKABLE QString urlToLocalPath(const QUrl& url) const { return AppPaths::urlToNativePath(url); }
 
     [[nodiscard]] bool duplicateScanning() const noexcept { return m_duplicateScanning; }
     [[nodiscard]] QString duplicateMode() const { return m_duplicateMode; }
@@ -119,6 +118,11 @@ signals:
     void sampleImageReady(const QString& absPath);
 
 private:
+    [[nodiscard]] bool isLibraryReady() const;
+    template <typename FfiFn, typename ReplyFn, typename... Args>
+    void dispatchStudioLoad(bool StudioController::* loadingFlag, uint64_t StudioController::* seqField,
+                            void (StudioController::* notifySig)(), FfiFn ffiFn, ReplyFn&& onReply,
+                            Args&&... args);
     QString resolveCacheRoot() const;
     void showToast(const QString& text, const QString& tone = QStringLiteral("info"));
 
@@ -150,9 +154,8 @@ private:
     QString m_cachedSamplePath;
     QString m_sampleLoadingPath;
     QImage m_cachedSampleImage;
+    bool m_sampleHasCmyk = false;
     uint64_t m_sampleSeq = 0;
-
-    static StudioController* s_instance;
 };
 
 }  // namespace miaopic

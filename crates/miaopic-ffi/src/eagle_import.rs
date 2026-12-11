@@ -9,7 +9,6 @@ use miaopic_core::eagle::{self, ImportOptions as EagleImportOptions};
 use miaopic_core::import::types::ProgressSink;
 use serde::Serialize;
 
-use crate::clipboard_import::guard_writable;
 use crate::error::{ffi_catch_unwind, MiaoFfiErrorCode, MiaoFfiResult};
 use crate::import_ops::{FfiProgressSink, SendPtr, TaskGuard};
 use crate::library::{json_ok, opt_cstr, req_cstr};
@@ -46,12 +45,10 @@ pub(crate) unsafe fn import_eagle_async_impl(
     done_user_data: *mut c_void,
 ) -> MiaoFfiResult {
     ffi_catch_unwind(|| {
-        if let Some(ro_err) = guard_writable() {
-            return ro_err;
-        }
-        if handle.is_null() {
-            return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, "engine handle 不能为空");
-        }
+        let engine = match MiaoEngineHandle::lookup(handle) {
+            Ok(e) => e,
+            Err(err) => return err,
+        };
         let Some(done) = done_cb else {
             return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, "done_cb 不能为空");
         };
@@ -59,6 +56,9 @@ pub(crate) unsafe fn import_eagle_async_impl(
             Ok(v) => PathBuf::from(v),
             Err(e) => return e,
         };
+        if let Some(ro_err) = crate::clipboard_import::guard_writable_for(&db) {
+            return ro_err;
+        }
         let dir = match req_cstr(eagle_dir, "eagle_dir") {
             Ok(v) => PathBuf::from(v),
             Err(e) => return e,
@@ -68,7 +68,6 @@ pub(crate) unsafe fn import_eagle_async_impl(
             Err(e) => return e,
         };
 
-        let engine = &*handle;
         let registry = engine.import_tasks();
         let (task_id, cancel_token) = registry.register();
         let task_id_ret = task_id.clone();

@@ -1,27 +1,24 @@
 //! 缩略图系统总控引擎：内存 LRU + SQLite `thumb_cache` + 多级 LIFO 调度 + 后台懒升级 + 磁盘配额清理。
-//!
-//! 对齐 `docs/qt_6_quick_rust-缩略图方案.md` 全链路设计：
-//! 1. **即时内存命中**：`try_memory_hit` 0ms 返回预乘 Alpha `Arc<[u8]>`（零拷贝移交 `QImage`）；
-//! 2. **SQLite 元数据判定**：避免海量 `stat()`，命中旧档位/小像素桶时立刻回传占位图并投递低优懒升级；
-//! 3. **档位切换零清空**：`reconfigure` 仅动态调整内存 LRU 上限与策略，严禁清空既有磁盘/内存缓存；
-//! 4. **多级 LIFO 调度**：高优视口 LIFO / 中优 overscan FIFO / 低优限速懒升级，3 处原子取消检查点；
-//! 5. **磁盘配额自动淘汰**：按 `last_accessed_at`（优先清理历史低档位/旧桶）后台清理超限 WebP。
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use parking_lot::{Condvar, Mutex, RwLock};
 
+use crate::db::migrate::now_ms;
 use crate::error::{MiaoError, MiaoResult};
 
 use super::cache::CacheStore;
-use super::thumb_db::{EvictReport, ThumbCacheIndex, ThumbCacheRecord, ThumbDiskStats};
+use super::thumb_db::{
+    EvictReport, ThumbCacheIndex, ThumbCacheRecord, ThumbDiskStats, COLOR_PIPE_VERSION,
+};
 use super::thumb_generate::{
     check_cancelled, decode_cached_webp_to_pixels, generate_lod_pixels, generate_thumb_pixels,
+    GeneratedThumb,
 };
 use super::thumb_lru::{CachedThumbPixels, ThumbMemKey, ThumbMemoryLru, ThumbMemoryStats};
 use super::thumb_policy::{
@@ -116,11 +113,9 @@ pub struct ThumbEngineStats {
 }
 
 pub type UpgradeListener = Arc<dyn Fn(ThumbUpgradeEvent) + Send + Sync + 'static>;
-
 type PrewarmHandleSlot = (Arc<AtomicBool>, std::thread::JoinHandle<()>);
 
-/// 重型原图解码并发闸门（最多允许 2 个线程同时把完整大图解码进堆内存，杜绝 16 核并发吃爆 2GB+ 瞬时堆峰；
-/// 已命中的磁盘 WebP 缓存完全不受限，仍以全池并发秒出）。
+/// 重型原图解码并发闸门（最多 2 路完整大图并发解码，杜绝瞬时堆峰；磁盘 WebP 命中完全不受限）。
 struct DecodeGate {
     active: Mutex<usize>,
     cv: Condvar,
@@ -163,21 +158,17 @@ impl DecodeGate {
 
 /// 常规缩略图 Singleflight 在途合流状态：防止同键并发重复解码。
 struct InflightResolve {
-    done: Mutex<Option<Result<ThumbResolveOutput, bool>>>,
+    done: Mutex<Option<Option<ThumbResolveOutput>>>,
     cv: Condvar,
 }
 
 impl InflightResolve {
     fn new() -> Self {
-        Self {
-            done: Mutex::new(None),
-            cv: Condvar::new(),
-        }
+        Self { done: Mutex::new(None), cv: Condvar::new() }
     }
 
-    fn finish(&self, outcome: Result<ThumbResolveOutput, bool>) {
-        let mut guard = self.done.lock();
-        *guard = Some(outcome);
+    fn finish(&self, outcome: Option<ThumbResolveOutput>) {
+        *self.done.lock() = Some(outcome);
         self.cv.notify_all();
     }
 
@@ -185,10 +176,7 @@ impl InflightResolve {
         let mut guard = self.done.lock();
         loop {
             if let Some(ref res) = *guard {
-                return match res {
-                    Ok(out) => Ok(Some(out.clone())),
-                    Err(_) => Ok(None),
-                };
+                return Ok(res.clone());
             }
             check_cancelled(cancel)?;
             self.cv.wait_for(&mut guard, Duration::from_millis(15));
@@ -205,11 +193,7 @@ struct InflightResolveGuard<'a> {
 
 impl InflightResolveGuard<'_> {
     fn complete(mut self, res: &MiaoResult<ThumbResolveOutput>) {
-        let outcome = match res {
-            Ok(out) => Ok(out.clone()),
-            Err(_) => Err(true),
-        };
-        self.slot.finish(outcome);
+        self.slot.finish(res.as_ref().ok().cloned());
         self.map.lock().remove(&self.key);
         self.finished = true;
     }
@@ -218,33 +202,10 @@ impl InflightResolveGuard<'_> {
 impl Drop for InflightResolveGuard<'_> {
     fn drop(&mut self) {
         if !self.finished {
-            self.slot.finish(Err(true));
+            self.slot.finish(None);
             self.map.lock().remove(&self.key);
         }
     }
-}
-
-/// 高性能异步缩略图引擎。
-pub struct ThumbEngine {
-    cache: CacheStore,
-    index: Arc<ThumbCacheIndex>,
-    lru: ThumbMemoryLru,
-    scheduler: ThumbScheduler,
-    config: RwLock<ThumbEngineConfig>,
-    system_ram_bytes: u64,
-    decode_gate: DecodeGate,
-    inflight_resolves: Mutex<HashMap<ThumbMemKey, Arc<InflightResolve>>>,
-    inflight_upgrades: Mutex<HashSet<(String, u32, ThumbTier)>>,
-    inflight_uploads: Mutex<HashSet<(String, u32, ThumbTier)>>,
-    shared_counters: Arc<SharedCacheCounters>,
-    bg_pregen_counters: Arc<BgPregenCounters>,
-    fast_scrolling: AtomicBool,
-    observed_active_bucket: AtomicU32,
-    prewarm_slot: Mutex<Option<PrewarmHandleSlot>>,
-    bg_pregen_slot: Mutex<Option<PrewarmHandleSlot>>,
-    retired_prewarms: Mutex<Vec<std::thread::JoinHandle<()>>>,
-    evict_scheduled: AtomicBool,
-    upgrade_listener: RwLock<Option<UpgradeListener>>,
 }
 
 struct HashSetGuard<'a, K: Eq + std::hash::Hash> {
@@ -280,12 +241,32 @@ impl<F: FnOnce(u64, MiaoResult<ThumbResolveOutput>)> PanicSafeCallback<F> {
 impl<F: FnOnce(u64, MiaoResult<ThumbResolveOutput>)> Drop for PanicSafeCallback<F> {
     fn drop(&mut self) {
         if let Some(cb) = self.cb.take() {
-            cb(
-                self.task_id,
-                Err(MiaoError::Unknown("缩略图工作线程内部异常中断".into())),
-            );
+            cb(self.task_id, Err(MiaoError::Unknown("缩略图工作线程内部异常中断".into())));
         }
     }
+}
+
+/// 高性能异步缩略图引擎。
+pub struct ThumbEngine {
+    cache: CacheStore,
+    index: Arc<ThumbCacheIndex>,
+    lru: ThumbMemoryLru,
+    scheduler: ThumbScheduler,
+    config: RwLock<ThumbEngineConfig>,
+    system_ram_bytes: u64,
+    decode_gate: DecodeGate,
+    inflight_resolves: Mutex<HashMap<ThumbMemKey, Arc<InflightResolve>>>,
+    inflight_upgrades: Mutex<HashSet<(String, u32, ThumbTier)>>,
+    inflight_uploads: Mutex<HashSet<(String, u32, ThumbTier)>>,
+    shared_counters: Arc<SharedCacheCounters>,
+    bg_pregen_counters: Arc<BgPregenCounters>,
+    fast_scrolling: AtomicBool,
+    observed_active_bucket: AtomicU32,
+    prewarm_slot: Mutex<Option<PrewarmHandleSlot>>,
+    bg_pregen_slot: Mutex<Option<PrewarmHandleSlot>>,
+    retired_prewarms: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    evict_scheduled: AtomicBool,
+    upgrade_listener: RwLock<Option<UpgradeListener>>,
 }
 
 impl std::fmt::Debug for ThumbEngine {
@@ -306,13 +287,12 @@ impl ThumbEngine {
         let index = Arc::new(ThumbCacheIndex::open(&root)?);
         let ram = detect_system_memory_bytes();
         let budget = config.tier.memory_budget_bytes(ram);
-        let workers = recommended_worker_threads();
 
         Ok(Arc::new(Self {
             cache,
             index,
             lru: ThumbMemoryLru::new(budget),
-            scheduler: ThumbScheduler::new(workers),
+            scheduler: ThumbScheduler::new(recommended_worker_threads()),
             config: RwLock::new(config),
             system_ram_bytes: ram,
             decode_gate: DecodeGate::new(2),
@@ -341,34 +321,17 @@ impl ThumbEngine {
         self.scheduler.set_low_paused(active);
     }
 
-    pub(crate) fn cache(&self) -> &CacheStore {
-        &self.cache
-    }
-
-    pub(crate) fn index(&self) -> &Arc<ThumbCacheIndex> {
-        &self.index
-    }
-
-    pub(crate) fn shared_counters(&self) -> &Arc<SharedCacheCounters> {
-        &self.shared_counters
-    }
-
-    pub(crate) fn config_snapshot(&self) -> ThumbEngineConfig {
-        self.config.read().clone()
-    }
+    pub(crate) fn cache(&self) -> &CacheStore { &self.cache }
+    pub(crate) fn index(&self) -> &Arc<ThumbCacheIndex> { &self.index }
+    pub(crate) fn shared_counters(&self) -> &Arc<SharedCacheCounters> { &self.shared_counters }
+    pub(crate) fn config_snapshot(&self) -> ThumbEngineConfig { self.config.read().clone() }
 
     /// 返回当前生效的活跃离散像素桶（结合显示器 `max_dpr` 与实际观测到的请求桶）。
     pub(crate) fn active_bucket(&self) -> u32 {
         let cfg = self.config.read();
-        let dpr = if cfg.max_dpr.is_finite() && cfg.max_dpr > 0.0 {
-            cfg.max_dpr
-        } else {
-            1.5
-        };
+        let dpr = if cfg.max_dpr.is_finite() && cfg.max_dpr > 0.0 { cfg.max_dpr } else { 1.5 };
         let base_bucket = cfg.display_tier.base_bucket(cfg.tier, dpr);
-        self.observed_active_bucket
-            .load(Ordering::Relaxed)
-            .max(base_bucket)
+        self.observed_active_bucket.load(Ordering::Relaxed).max(base_bucket)
     }
 
     pub(crate) fn should_yield_background(&self) -> bool {
@@ -376,14 +339,10 @@ impl ThumbEngine {
     }
 
     pub(crate) fn is_asset_inflight(&self, asset_id: &str) -> bool {
-        let map = self.inflight_resolves.lock();
-        map.keys().any(|k| k.asset_id == asset_id)
+        self.inflight_resolves.lock().keys().any(|k| k.asset_id == asset_id)
     }
 
-    pub(crate) fn acquire_decode_permit(
-        &self,
-        cancel: &AtomicBool,
-    ) -> MiaoResult<DecodePermit<'_>> {
+    pub(crate) fn acquire_decode_permit(&self, cancel: &AtomicBool) -> MiaoResult<DecodePermit<'_>> {
         self.decode_gate.acquire(cancel)
     }
 
@@ -401,7 +360,7 @@ impl ThumbEngine {
     /// 热更新档位 / 显示档位 / 磁盘配额 / 同步目录（严禁清空既有磁盘与内存缓存，§3.2；非阻塞取消旧预热）。
     pub fn reconfigure(&self, next: ThumbEngineConfig) {
         let budget = next.tier.memory_budget_bytes(self.system_ram_bytes);
-        let (sync_changed, bucket_policy_changed) = {
+        let (sync_changed, bucket_changed) = {
             let mut guard = self.config.write();
             let sync_changed = guard.sync_thumbs_dir != next.sync_thumbs_dir;
             let bucket_changed = guard.tier != next.tier
@@ -410,7 +369,7 @@ impl ThumbEngine {
             *guard = next;
             (sync_changed, bucket_changed)
         };
-        if bucket_policy_changed {
+        if bucket_changed {
             self.observed_active_bucket.store(0, Ordering::Relaxed);
         }
         if sync_changed {
@@ -424,39 +383,45 @@ impl ThumbEngine {
         *self.upgrade_listener.write() = listener;
     }
 
-    /// 0ms 纯内存同步探测 Rust 内存 LRU（零文件系统 stat()，严禁阻塞 Qt GUI 主线程）。
-    ///
+    /// 0ms 纯内存同步探测 Rust 内存 LRU（借用 `&str` 零堆分配快路径，严禁阻塞 Qt GUI 主线程）。
     /// 切到性能档时可直接零拷贝复用内存中已有的同桶高质量档缓冲，避免冗余重复解码。
+    pub fn try_memory_hit_borrowed(
+        &self,
+        asset_id: &str,
+        bucket: u32,
+        tier: ThumbTier,
+        lod_max_edge: u32,
+        requested_edge: u32,
+    ) -> Option<ThumbResolveOutput> {
+        let q_bucket = quantize_disk_bucket(bucket);
+        let pixels = self
+            .lru
+            .get_borrowed(asset_id, q_bucket, tier, lod_max_edge, requested_edge)
+            .or_else(|| {
+                if tier == ThumbTier::Speed && lod_max_edge == 0 {
+                    self.lru.get_borrowed(
+                        asset_id,
+                        q_bucket,
+                        ThumbTier::Quality,
+                        lod_max_edge,
+                        requested_edge,
+                    )
+                } else {
+                    None
+                }
+            })?;
+        Some(ThumbResolveOutput { pixels, from_cache: true, upgrade_pending: false })
+    }
+
+    /// 0ms 纯内存同步探测 Rust 内存 LRU（零文件系统 stat()，严禁阻塞 Qt GUI 主线程）。
     pub fn try_memory_hit(&self, req: &ThumbRequest) -> Option<ThumbResolveOutput> {
-        let bucket = quantize_disk_bucket(req.bucket);
-        let key = ThumbMemKey {
-            asset_id: req.asset_id.clone(),
-            bucket,
-            tier: req.tier,
-            lod_edge: req.lod_max_edge,
-            requested_edge: req.requested_edge,
-        };
-        if let Some(pixels) = self.lru.get(&key) {
-            return Some(ThumbResolveOutput {
-                pixels,
-                from_cache: true,
-                upgrade_pending: false,
-            });
-        }
-        if req.tier == ThumbTier::Speed && req.lod_max_edge == 0 {
-            let quality_key = ThumbMemKey {
-                tier: ThumbTier::Quality,
-                ..key
-            };
-            if let Some(pixels) = self.lru.get(&quality_key) {
-                return Some(ThumbResolveOutput {
-                    pixels,
-                    from_cache: true,
-                    upgrade_pending: false,
-                });
-            }
-        }
-        None
+        self.try_memory_hit_borrowed(
+            &req.asset_id,
+            req.bucket,
+            req.tier,
+            req.lod_max_edge,
+            req.requested_edge,
+        )
     }
 
     /// 向多级 LIFO 调度器投递异步解码请求，返回可传给 [`Self::cancel`] 的任务 ID。
@@ -475,20 +440,13 @@ impl ThumbEngine {
         let engine = Arc::clone(self);
         let priority = req.priority;
         self.scheduler.submit(priority, move |task_id, cancel| {
-            let guard = PanicSafeCallback {
-                task_id,
-                cb: Some(on_done),
-            };
+            let guard = PanicSafeCallback { task_id, cb: Some(on_done) };
             let res = engine.resolve_blocking(&req, cancel);
             guard.invoke(res);
         })
     }
 
-    /// 启动首屏零额外内存预热：在 QML 完成首屏布局挂载前的数十毫秒空窗内，
-    /// 仅把本机 SSD 已有 WebP 缓存的前至多 24 张缩略图并发解码进既有有界 `ThumbMemoryLru`（不扩大内存上限、不读原图、不占 `DecodeGate`）。
-    ///
-    /// 按倒序投递至 `High (LIFO)` 队列，确保栈顶优先弹出第 0、1、2… 张首屏顶部卡片；
-    /// 若 QML 挂载时该卡片正在预热中，由 `inflight_resolves` Singleflight 自动合流，零重复解码。
+    /// 启动首屏零额外内存预热：仅把本机 SSD 已有 WebP 的前至多 24 张缩略图并发解码进既有 `ThumbMemoryLru`。
     pub fn prewarm_cached_batch(
         self: &Arc<Self>,
         items: Vec<(String, Option<String>)>,
@@ -498,14 +456,11 @@ impl ThumbEngine {
     ) -> usize {
         const MAX_STARTUP_PREWARM: usize = 24;
         let bucket = quantize_disk_bucket(bucket);
-        let capped: Vec<(String, Option<String>)> = items
+        let capped: Vec<_> = items
             .into_iter()
             .filter(|(id, _)| !id.trim().is_empty())
             .take(MAX_STARTUP_PREWARM)
             .collect();
-        if capped.is_empty() {
-            return 0;
-        }
         let mut submitted = 0usize;
         for (asset_id, known_file_hash) in capped.into_iter().rev() {
             let req = ThumbRequest {
@@ -544,7 +499,6 @@ impl ThumbEngine {
         cancel: &AtomicBool,
     ) -> MiaoResult<ThumbResolveOutput> {
         check_cancelled(cancel)?;
-
         let bucket = quantize_disk_bucket(req.bucket);
         let mem_key = ThumbMemKey {
             asset_id: req.asset_id.clone(),
@@ -580,7 +534,6 @@ impl ThumbEngine {
                 if let Some(out) = slot.wait(cancel)? {
                     return Ok(out);
                 }
-                // 领头任务被取消或异常中止，当前未取消的等待者重新竞争领头
             }
         }
     }
@@ -592,8 +545,6 @@ impl ThumbEngine {
         mem_key: &ThumbMemKey,
         cancel: &AtomicBool,
     ) -> MiaoResult<ThumbResolveOutput> {
-        // 极速缓存只读路径（高速滚动/拖拽滑块专用）：零原文件 stat、零原图重型解码、零 NAS 网络 I/O，
-        // 若内存 LRU 或本机 SSD 已预生成 WebP 则 ~1ms 出图，未命中立刻取消延后至停驻后解码。
         if req.cache_only {
             return self.resolve_cache_only(req, bucket, mem_key, cancel);
         }
@@ -603,33 +554,27 @@ impl ThumbEngine {
             (cfg.tier, cfg.sync_thumbs_dir.clone())
         };
         if req.lod_max_edge == 0 && req.tier == cfg_tier {
-            self.observed_active_bucket
-                .fetch_max(bucket, Ordering::Relaxed);
+            self.observed_active_bucket.fetch_max(bucket, Ordering::Relaxed);
         }
 
-        // NAS 共享库或 UNC 网络路径下，L1 内存 / L2 SQLite / L2.5 共享缓存命中完全免除远程 SMB stat()；
-        // 仅在真正需要读原图解码（LOD / 缓存未命中）时才访问源文件元数据。
+        // NAS 共享库或 UNC 网络路径下，L1/L2/L2.5 命中免除远程 SMB stat()
         let skip_eager_stat = sync_dir.is_some() || is_unc_path(&req.source_path);
         let mut lazy_mtime = LazyMtime::new(&req.source_path);
 
-        // 1) 先查 L1 内存 LRU（绝不在查缓存前无条件 stat 源文件）
+        // 1) L1 内存 LRU
         if let Some(hit) = self.try_memory_hit(req) {
             if skip_eager_stat || hit.pixels.file_mtime_ns == 0 {
                 return Ok(hit);
             }
-            if let Some(cur_mtime) = lazy_mtime.peek_ok() {
-                if !mtime_matches(hit.pixels.file_mtime_ns, cur_mtime) {
+            match lazy_mtime.peek_ok() {
+                Some(cur_mtime) if !mtime_matches(hit.pixels.file_mtime_ns, cur_mtime) => {
                     self.lru.invalidate_asset(&req.asset_id);
-                } else {
-                    return Ok(hit);
                 }
-            } else {
-                // 原卷暂时离线时允许直接返回内存中已有缩略图
-                return Ok(hit);
+                _ => return Ok(hit), // mtime 一致或原卷暂时离线时直接返回内存缓存
             }
         }
 
-        // 路径 A：质量档静止高清 LOD 降采样（受重型原图解码闸门限流，不落盘、仅入内存 LRU）
+        // 路径 A：质量档静止高清 LOD 降采样（不落盘、仅入内存 LRU）
         if req.lod_max_edge > 0 {
             let file_mtime_ns = lazy_mtime.require_or_classify()?;
             let _permit = self.decode_gate.acquire(cancel)?;
@@ -641,14 +586,10 @@ impl ThumbEngine {
                 cancel,
             )?;
             self.lru.insert(mem_key.clone(), Arc::clone(&pixels));
-            return Ok(ThumbResolveOutput {
-                pixels,
-                from_cache: false,
-                upgrade_pending: false,
-            });
+            return Ok(ThumbResolveOutput { pixels, from_cache: false, upgrade_pending: false });
         }
 
-        // 路径 B：先查 L2 SQLite `thumb_cache` 元数据再按本地/NAS 策略校验 mtime（NAS/UNC 命中零 stat）
+        // 路径 B：L2 SQLite `thumb_cache` 元数据
         let now = now_ms();
         let mut stale_local_record = false;
         if let Some(rec) = self.index.get(&req.asset_id) {
@@ -656,58 +597,36 @@ impl ThumbEngine {
                 (true, rec.file_mtime_ns, true)
             } else {
                 match lazy_mtime.peek_ok() {
-                    Some(cur_mtime) => (mtime_matches(rec.file_mtime_ns, cur_mtime), cur_mtime, true),
-                    None => (true, rec.file_mtime_ns, false), // 原文件不可达时优先兜底展示本机 SSD 缩略图
+                    Some(cur) => (mtime_matches(rec.file_mtime_ns, cur), cur, true),
+                    None => (true, rec.file_mtime_ns, false),
                 }
             };
             if mtime_ok && !rec.source_hash.is_empty() {
-                let exact_or_higher = rec.bucket_size >= bucket && rec.tier >= req.tier;
-                if let Some(webp_bytes) = self.cache.read_bucket_thumb(rec.bucket_size, &rec.source_hash) {
-                    if let Ok(cache_path) = self.cache.bucket_thumb_path(rec.bucket_size, &rec.source_hash) {
-                        if let Ok(pixels) = decode_cached_webp_to_pixels(
-                            &webp_bytes,
-                            cache_path,
-                            rec.source_hash.clone(),
-                            rec.bucket_size,
-                            rec.tier,
-                            rec.is_cropped,
-                            req.requested_edge,
-                            effective_mtime,
-                            cancel,
-                        ) {
-                            self.index.touch_accessed(&req.asset_id, now);
-                            if exact_or_higher || !source_online {
-                                self.lru.insert(mem_key.clone(), Arc::clone(&pixels));
-                                return Ok(ThumbResolveOutput {
-                                    pixels,
-                                    from_cache: true,
-                                    upgrade_pending: false,
-                                });
-                            }
-                            // 命中旧规格缩略图：先立刻回传占位图，同时投递低优后台懒升级（§3.2）
-                            self.schedule_lazy_upgrade(req, bucket, effective_mtime);
-                            return Ok(ThumbResolveOutput {
-                                pixels,
-                                from_cache: true,
-                                upgrade_pending: true,
-                            });
-                        }
-                    }
+                if let Some(pixels) =
+                    self.try_decode_index_record(&rec, req.requested_edge, effective_mtime, cancel)
+                {
+                    self.index.touch_accessed(&req.asset_id, now);
+                    return Ok(self.finish_or_upgrade(
+                        req,
+                        bucket,
+                        rec.bucket_size,
+                        rec.tier,
+                        rec.color_pipe_ver,
+                        effective_mtime,
+                        source_online,
+                        mem_key,
+                        pixels,
+                    ));
                 }
             } else if !skip_eager_stat && source_online {
-                // 确认源文件 mtime 已外部变更：严禁再回退到旧 known_file_hash 污染缓存！
+                // 确认源文件 mtime 已外部变更：严禁再回退到旧 known_file_hash 污染缓存
                 stale_local_record = true;
             }
         }
 
-        // 路径 B2：若原图未被外部修改且已知 file_hash，优先探测本机 SSD 桶缓存与 NAS L2.5 共享缓存（零原图读取！）
+        // 路径 B2：已知 file_hash 探测本机 SSD 桶缓存与 NAS L2.5 共享缓存（免读原图）
         if !stale_local_record {
-            if let Some(known_hash) = req
-                .known_file_hash
-                .as_deref()
-                .map(str::trim)
-                .filter(|h| h.len() >= 8)
-            {
+            if let Some(known_hash) = valid_known_hash(req.known_file_hash.as_deref()) {
                 let (effective_mtime, source_online) = if skip_eager_stat {
                     (0, true)
                 } else {
@@ -732,9 +651,9 @@ impl ThumbEngine {
             }
         }
 
-        // 路径 C：缓存未命中或原文件已变更 -> 受原图解码并发闸门限流，读取原图解码生成缩略图
+        // 路径 C：缓存未命中或原文件已变更 -> 受原图解码闸门限流，解码原图生成缩略图
         let file_mtime_ns = lazy_mtime.require_or_classify()?;
-        let gen = {
+        let mut gen = {
             let _permit = self.decode_gate.acquire(cancel)?;
             generate_thumb_pixels(
                 &req.source_path,
@@ -748,45 +667,19 @@ impl ThumbEngine {
                 cancel,
             )?
         };
-
-        if let Some(byte_size) = gen.persisted_bytes {
-            let _ = self.index.upsert_with_gc(
-                &self.cache,
-                &ThumbCacheRecord {
-                    asset_id: req.asset_id.clone(),
-                    file_mtime_ns,
-                    bucket_size: bucket,
-                    tier: req.tier,
-                    thumb_width: gen.disk_width,
-                    thumb_height: gen.disk_height,
-                    is_cropped: gen.pixels.is_cropped,
-                    byte_size,
-                    last_accessed_at: now,
-                    source_hash: gen.pixels.source_hash.clone(),
-                },
-            );
-            self.maybe_schedule_quota_eviction();
-            if let (Some(dir), Some(webp_bytes)) = (sync_dir, gen.webp_bytes) {
-                self.schedule_shared_upload(
-                    dir,
-                    bucket,
-                    req.tier,
-                    gen.pixels.source_hash.clone(),
-                    webp_bytes,
-                    false,
-                );
-            }
-        } else if stale_local_record {
-            // 修改后的小图触发直通跳过：移除过期索引记录防死循环
-            self.index.remove(&req.asset_id);
-        }
-
+        self.persist_generated_thumb(
+            &req.asset_id,
+            bucket,
+            req.tier,
+            file_mtime_ns,
+            now,
+            sync_dir,
+            false,
+            stale_local_record,
+            &mut gen,
+        );
         self.lru.insert(mem_key.clone(), Arc::clone(&gen.pixels));
-        Ok(ThumbResolveOutput {
-            pixels: gen.pixels,
-            from_cache: false,
-            upgrade_pending: false,
-        })
+        Ok(ThumbResolveOutput { pixels: gen.pixels, from_cache: false, upgrade_pending: false })
     }
 
     /// 高速滚动专用缓存只读通道：仅查内存 LRU 与本机 SSD WebP 缓存，彻底规避原图解码与远程 stat。
@@ -802,45 +695,16 @@ impl ThumbEngine {
             return Ok(hit);
         }
         if let Some(rec) = self.index.get(&req.asset_id) {
-            if !rec.source_hash.is_empty() {
-                if let Some(webp_bytes) =
-                    self.cache.read_bucket_thumb(rec.bucket_size, &rec.source_hash)
-                {
-                    if let Ok(cache_path) =
-                        self.cache.bucket_thumb_path(rec.bucket_size, &rec.source_hash)
-                    {
-                        if let Ok(pixels) = decode_cached_webp_to_pixels(
-                            &webp_bytes,
-                            cache_path,
-                            rec.source_hash.clone(),
-                            rec.bucket_size,
-                            rec.tier,
-                            rec.is_cropped,
-                            req.requested_edge,
-                            rec.file_mtime_ns,
-                            cancel,
-                        ) {
-                            let exact_or_higher =
-                                rec.bucket_size >= bucket && rec.tier >= req.tier;
-                            if exact_or_higher {
-                                self.lru.insert(mem_key.clone(), Arc::clone(&pixels));
-                            }
-                            return Ok(ThumbResolveOutput {
-                                pixels,
-                                from_cache: true,
-                                upgrade_pending: !exact_or_higher,
-                            });
-                        }
-                    }
-                }
+            if let Some(pixels) =
+                self.try_decode_index_record(&rec, req.requested_edge, rec.file_mtime_ns, cancel)
+            {
+                let exact = rec.bucket_size >= bucket
+                    && rec.tier >= req.tier
+                    && rec.color_pipe_ver >= COLOR_PIPE_VERSION;
+                return Ok(self.finish_cache_hit(pixels, mem_key, exact, !exact));
             }
         }
-        if let Some(known_hash) = req
-            .known_file_hash
-            .as_deref()
-            .map(str::trim)
-            .filter(|h| h.len() >= 8)
-        {
+        if let Some(known_hash) = valid_known_hash(req.known_file_hash.as_deref()) {
             if let Some((found_bucket, local_path, webp_bytes)) =
                 self.cache.find_best_thumb(known_hash, bucket)
             {
@@ -857,19 +721,123 @@ impl ThumbEngine {
                     0,
                     cancel,
                 ) {
-                    let exact_or_higher = b >= bucket && found_tier >= req.tier;
-                    if exact_or_higher {
-                        self.lru.insert(mem_key.clone(), Arc::clone(&pixels));
-                    }
-                    return Ok(ThumbResolveOutput {
-                        pixels,
-                        from_cache: true,
-                        upgrade_pending: !exact_or_higher,
-                    });
+                    let exact = b >= bucket && found_tier >= req.tier;
+                    return Ok(self.finish_cache_hit(pixels, mem_key, exact, !exact));
                 }
             }
         }
         Err(MiaoError::Cancelled("高速滚动仅读取本地已缓存缩略图".into()))
+    }
+
+    fn try_decode_index_record(
+        &self,
+        rec: &ThumbCacheRecord,
+        requested_edge: u32,
+        file_mtime_ns: i64,
+        cancel: &AtomicBool,
+    ) -> Option<Arc<CachedThumbPixels>> {
+        if rec.source_hash.is_empty() {
+            return None;
+        }
+        let webp_bytes = self.cache.read_bucket_thumb(rec.bucket_size, &rec.source_hash)?;
+        let cache_path = self.cache.bucket_thumb_path(rec.bucket_size, &rec.source_hash).ok()?;
+        decode_cached_webp_to_pixels(
+            &webp_bytes,
+            cache_path,
+            rec.source_hash.clone(),
+            rec.bucket_size,
+            rec.tier,
+            rec.is_cropped,
+            requested_edge,
+            file_mtime_ns,
+            cancel,
+        )
+        .ok()
+    }
+
+    fn finish_cache_hit(
+        &self,
+        pixels: Arc<CachedThumbPixels>,
+        mem_key: &ThumbMemKey,
+        insert_lru: bool,
+        upgrade_pending: bool,
+    ) -> ThumbResolveOutput {
+        if insert_lru {
+            self.lru.insert(mem_key.clone(), Arc::clone(&pixels));
+        }
+        ThumbResolveOutput { pixels, from_cache: true, upgrade_pending }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_or_upgrade(
+        self: &Arc<Self>,
+        req: &ThumbRequest,
+        target_bucket: u32,
+        found_bucket: u32,
+        found_tier: ThumbTier,
+        found_color_ver: u8,
+        file_mtime_ns: i64,
+        source_online: bool,
+        mem_key: &ThumbMemKey,
+        pixels: Arc<CachedThumbPixels>,
+    ) -> ThumbResolveOutput {
+        if (found_bucket >= target_bucket
+            && found_tier >= req.tier
+            && found_color_ver >= COLOR_PIPE_VERSION)
+            || !source_online
+        {
+            return self.finish_cache_hit(pixels, mem_key, true, false);
+        }
+        // 命中旧规格或旧色彩管线缩略图：立刻回传占位图，同时投递低优后台懒升级（§3.2）
+        self.schedule_lazy_upgrade(req, target_bucket, file_mtime_ns);
+        self.finish_cache_hit(pixels, mem_key, false, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn persist_generated_thumb(
+        self: &Arc<Self>,
+        asset_id: &str,
+        bucket: u32,
+        tier: ThumbTier,
+        file_mtime_ns: i64,
+        now: i64,
+        sync_dir: Option<PathBuf>,
+        overwrite_shared: bool,
+        remove_if_skipped: bool,
+        gen: &mut GeneratedThumb,
+    ) {
+        if let Some(byte_size) = gen.persisted_bytes {
+            let _ = self.index.upsert_with_gc(
+                &self.cache,
+                &ThumbCacheRecord {
+                    asset_id: asset_id.to_string(),
+                    file_mtime_ns,
+                    bucket_size: bucket,
+                    tier,
+                    thumb_width: gen.disk_width,
+                    thumb_height: gen.disk_height,
+                    is_cropped: gen.pixels.is_cropped,
+                    byte_size,
+                    last_accessed_at: now,
+                    source_hash: gen.pixels.source_hash.clone(),
+                    color_pipe_ver: COLOR_PIPE_VERSION,
+                },
+            );
+            self.maybe_schedule_quota_eviction();
+            if let (Some(dir), Some(webp_bytes)) = (sync_dir, gen.webp_bytes.take()) {
+                self.schedule_shared_upload(
+                    dir,
+                    bucket,
+                    tier,
+                    gen.pixels.source_hash.clone(),
+                    webp_bytes,
+                    overwrite_shared,
+                );
+            }
+        } else if remove_if_skipped {
+            // 小图直通跳过不再保留过期索引行，杜绝死循环/重复懒升级
+            self.index.remove(asset_id);
+        }
     }
 
     /// 凭借已知 `file_hash` 依次命中本机 SSD（L2）或 NAS 共享目录（L2.5），彻底绕过原图读取。
@@ -886,27 +854,17 @@ impl ThumbEngine {
         sync_dir: Option<&Path>,
         cancel: &AtomicBool,
     ) -> Option<ThumbResolveOutput> {
-        // 1) L2 本机 SSD 同哈希文件（目标桶优先探测，免无效盘查）
-        let local_or_hydrated = if let Some((found_bucket, local_path, webp_bytes)) =
-            self.cache.find_best_thumb(known_hash, target_bucket)
-        {
+        let (found_bucket, found_tier, local_path, webp_bytes, from_nas) =
+            if let Some((found_bucket, local_path, webp_bytes)) =
+                self.cache.find_best_thumb(known_hash, target_bucket)
+            {
                 let b = quantize_disk_bucket(found_bucket);
-                Some((b, infer_shared_tier(b), local_path, webp_bytes, false))
-            } else if let Some(dir) = sync_dir {
-                // 2) L2.5 NAS 共享目录命中 -> 拷贝回填至本机 SSD
-                let hydrated = try_hydrate_from_shared_cache(&self.cache, dir, known_hash)?;
-                Some((
-                    hydrated.bucket,
-                    hydrated.tier,
-                    hydrated.local_path,
-                    hydrated.webp_bytes,
-                    true,
-                ))
+                (b, infer_shared_tier(b), local_path, webp_bytes, false)
             } else {
-                None
+                let h = try_hydrate_from_shared_cache(&self.cache, sync_dir?, known_hash)?;
+                (h.bucket, h.tier, h.local_path, h.webp_bytes, true)
             };
 
-        let (found_bucket, found_tier, local_path, webp_bytes, from_nas) = local_or_hydrated?;
         let byte_size = webp_bytes.len() as u64;
         let pixels = decode_cached_webp_to_pixels(
             &webp_bytes,
@@ -935,33 +893,25 @@ impl ThumbEngine {
                     byte_size,
                     last_accessed_at: now,
                     source_hash: known_hash.to_string(),
+                    color_pipe_ver: COLOR_PIPE_VERSION,
                 },
             );
         }
         if from_nas {
-            self.shared_counters
-                .nas_hydrated
-                .fetch_add(1, Ordering::Relaxed);
+            self.shared_counters.nas_hydrated.fetch_add(1, Ordering::Relaxed);
             self.maybe_schedule_quota_eviction();
         }
-
-        let exact_or_higher = found_bucket >= target_bucket && found_tier >= req.tier;
-        if exact_or_higher || !source_online {
-            self.lru.insert(mem_key.clone(), Arc::clone(&pixels));
-            return Some(ThumbResolveOutput {
-                pixels,
-                from_cache: true,
-                upgrade_pending: false,
-            });
-        }
-
-        // 命中了同事上传的低桶共享图（如 384px）：立刻作为占位图上屏，后台低优懒升级并回传高桶
-        self.schedule_lazy_upgrade(req, target_bucket, file_mtime_ns);
-        Some(ThumbResolveOutput {
+        Some(self.finish_or_upgrade(
+            req,
+            target_bucket,
+            found_bucket,
+            found_tier,
+            COLOR_PIPE_VERSION,
+            file_mtime_ns,
+            source_online,
+            mem_key,
             pixels,
-            from_cache: true,
-            upgrade_pending: true,
-        })
+        ))
     }
 
     /// 异步低优先级回传新生成的 WebP 到 NAS 共享目录（零阻塞视口首帧，只读权限静默跳过）。
@@ -983,10 +933,7 @@ impl ThumbEngine {
         }
         let engine = Arc::clone(self);
         self.scheduler.submit(ThumbPriority::Low, move |_tid, cancel| {
-            let _guard = HashSetGuard {
-                set: &engine.inflight_uploads,
-                key: Some(dedup_key),
-            };
+            let _guard = HashSetGuard { set: &engine.inflight_uploads, key: Some(dedup_key) };
             if !cancel.load(Ordering::Relaxed)
                 && write_shared_thumb_if_better(
                     &sync_dir,
@@ -997,65 +944,59 @@ impl ThumbEngine {
                     overwrite_same_bucket,
                 )
             {
-                engine
-                    .shared_counters
-                    .nas_uploaded
-                    .fetch_add(1, Ordering::Relaxed);
+                engine.shared_counters.nas_uploaded.fetch_add(1, Ordering::Relaxed);
             }
         });
+    }
+
+    fn replace_bg_slot(
+        &self,
+        slot: &Mutex<Option<PrewarmHandleSlot>>,
+        make_next: impl FnOnce() -> Option<PrewarmHandleSlot>,
+    ) {
+        let mut guard = slot.lock();
+        if let Some((prev_cancel, prev_handle)) = guard.take() {
+            prev_cancel.store(true, Ordering::Release);
+            self.retire_prewarm_handle(prev_handle);
+        }
+        *guard = make_next();
     }
 
     /// 启动受本地 SSD 配额（70%）约束的后台低并发 NAS 共享缩略图预热（非阻塞取消旧任务，绝不阻塞 GUI 主线程）。
     pub fn start_nas_prewarm(self: &Arc<Self>, db_path: PathBuf, sync_dir: PathBuf) {
         let disk_quota_mb = self.config.read().disk_quota_mb;
-        let mut slot_guard = self.prewarm_slot.lock();
-        if let Some((prev_cancel, prev_handle)) = slot_guard.take() {
-            prev_cancel.store(true, Ordering::Release);
-            self.retire_prewarm_handle(prev_handle);
-        }
-        let next_slot = spawn_nas_prewarm(
-            db_path,
-            sync_dir,
-            self.cache.clone(),
-            Arc::clone(&self.index),
-            Arc::clone(&self.shared_counters),
-            disk_quota_mb,
-        );
-        *slot_guard = Some(next_slot);
+        self.replace_bg_slot(&self.prewarm_slot, || {
+            Some(spawn_nas_prewarm(
+                db_path,
+                sync_dir,
+                self.cache.clone(),
+                Arc::clone(&self.index),
+                Arc::clone(&self.shared_counters),
+                disk_quota_mb,
+            ))
+        });
     }
 
-    /// 非阻塞置位取消正在运行的后台 NAS 缩略图预热线程（句柄延后至 `shutdown` 回收，严禁阻塞 GUI 线程）。
+    /// 非阻塞置位取消正在运行的后台 NAS 缩略图预热线程（句柄延后至 `shutdown` 回收）。
     pub fn cancel_nas_prewarm(&self) {
-        let prev = self.prewarm_slot.lock().take();
-        if let Some((cancel, handle)) = prev {
-            cancel.store(true, Ordering::Release);
-            self.retire_prewarm_handle(handle);
-        }
+        self.replace_bg_slot(&self.prewarm_slot, || None);
     }
 
-    /// 启动单线程低优先级后台缩略图预生成（非阻塞取消旧任务，绝不阻塞 GUI 主线程，绝不污染内存 LRU）。
+    /// 启动单线程低优先级后台缩略图预生成（非阻塞取消旧任务，绝不污染内存 LRU）。
     pub fn start_bg_pregen(self: &Arc<Self>, db_path: PathBuf, bucket: u32) {
-        let mut slot_guard = self.bg_pregen_slot.lock();
-        if let Some((prev_cancel, prev_handle)) = slot_guard.take() {
-            prev_cancel.store(true, Ordering::Release);
-            self.retire_prewarm_handle(prev_handle);
-        }
-        let next_slot = spawn_bg_pregen(
-            Arc::downgrade(self),
-            Arc::clone(&self.bg_pregen_counters),
-            db_path,
-            bucket,
-        );
-        *slot_guard = Some(next_slot);
+        self.replace_bg_slot(&self.bg_pregen_slot, || {
+            Some(spawn_bg_pregen(
+                Arc::downgrade(self),
+                Arc::clone(&self.bg_pregen_counters),
+                db_path,
+                bucket,
+            ))
+        });
     }
 
     /// 非阻塞取消正在运行的后台缩略图预生成线程（句柄延后至 `shutdown` 回收）。
     pub fn cancel_bg_pregen(&self) {
-        let prev = self.bg_pregen_slot.lock().take();
-        if let Some((cancel, handle)) = prev {
-            cancel.store(true, Ordering::Release);
-            self.retire_prewarm_handle(handle);
-        }
+        self.replace_bg_slot(&self.bg_pregen_slot, || None);
     }
 
     fn retire_prewarm_handle(&self, handle: std::thread::JoinHandle<()>) {
@@ -1074,30 +1015,21 @@ impl ThumbEngine {
         fallback_mtime_ns: i64,
     ) {
         let dedup_key = (req.asset_id.clone(), target_bucket, req.tier);
-        {
-            let mut set = self.inflight_upgrades.lock();
-            if !set.insert(dedup_key.clone()) {
-                return;
-            }
+        if !self.inflight_upgrades.lock().insert(dedup_key.clone()) {
+            return;
         }
-
-        let engine = Arc::clone(self);
-        let asset_id = req.asset_id.clone();
-        let source_path = req.source_path.clone();
-        let tier = req.tier;
-        let display_tier = req.display_tier;
-        let requested_edge = req.requested_edge;
+        let (engine, asset_id, source_path) =
+            (Arc::clone(self), req.asset_id.clone(), req.source_path.clone());
+        let (tier, display_tier, requested_edge) = (req.tier, req.display_tier, req.requested_edge);
 
         self.scheduler.submit(ThumbPriority::Low, move |_tid, cancel| {
-            let _guard = HashSetGuard {
-                set: &engine.inflight_upgrades,
-                key: Some(dedup_key),
-            };
-            if cancel.load(Ordering::Relaxed) || engine.fast_scrolling.load(Ordering::Relaxed) {
+            let _guard = HashSetGuard { set: &engine.inflight_upgrades, key: Some(dedup_key) };
+            let paused = || cancel.load(Ordering::Relaxed) || engine.fast_scrolling.load(Ordering::Relaxed);
+            if paused() {
                 return;
             }
             let file_mtime_ns = read_mtime_ns(&source_path).unwrap_or(fallback_mtime_ns);
-            if cancel.load(Ordering::Relaxed) || engine.fast_scrolling.load(Ordering::Relaxed) {
+            if paused() {
                 return;
             }
             let sync_dir = engine.config.read().sync_thumbs_dir.clone();
@@ -1120,46 +1052,21 @@ impl ThumbEngine {
                 }
                 Err(e) => Err(e),
             };
-
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-
-            if let Ok(gen) = result {
-                let now = now_ms();
-                if let Some(byte_size) = gen.persisted_bytes {
-                    let _ = engine.index.upsert_with_gc(
-                        &engine.cache,
-                        &ThumbCacheRecord {
-                            asset_id: asset_id.clone(),
-                            file_mtime_ns,
-                            bucket_size: target_bucket,
-                            tier,
-                            thumb_width: gen.disk_width,
-                            thumb_height: gen.disk_height,
-                            is_cropped: gen.pixels.is_cropped,
-                            byte_size,
-                            last_accessed_at: now,
-                            source_hash: gen.pixels.source_hash.clone(),
-                        },
-                    );
-                    engine.maybe_schedule_quota_eviction();
-                    if let (Some(dir), Some(webp_bytes)) = (sync_dir, gen.webp_bytes) {
-                        engine.schedule_shared_upload(
-                            dir,
-                            target_bucket,
-                            tier,
-                            gen.pixels.source_hash.clone(),
-                            webp_bytes,
-                            true,
-                        );
-                    }
-                } else {
-                    // 小图直通跳过不再保留旧低规格索引行，杜绝下次冷启无限触发懒升级
-                    engine.index.remove(&asset_id);
-                }
-
-                // 将新生成的高质量像素放进内存 LRU，单卡片刷版本号时直接 0ms 零拷贝命中
+            if let Ok(mut gen) = result {
+                engine.persist_generated_thumb(
+                    &asset_id,
+                    target_bucket,
+                    tier,
+                    file_mtime_ns,
+                    now_ms(),
+                    sync_dir,
+                    true,
+                    true,
+                    &mut gen,
+                );
                 engine.lru.insert(
                     ThumbMemKey {
                         asset_id: asset_id.clone(),
@@ -1170,9 +1077,7 @@ impl ThumbEngine {
                     },
                     Arc::clone(&gen.pixels),
                 );
-
-                let listener = engine.upgrade_listener.read().clone();
-                if let Some(cb) = listener {
+                if let Some(cb) = engine.upgrade_listener.read().clone() {
                     cb(ThumbUpgradeEvent {
                         asset_id,
                         bucket: target_bucket,
@@ -1187,8 +1092,7 @@ impl ThumbEngine {
     }
 
     fn maybe_schedule_quota_eviction(self: &Arc<Self>) {
-        let cfg = self.config.read().clone();
-        let quota_bytes = cfg.disk_quota_mb.saturating_mul(1024 * 1024);
+        let quota_bytes = self.config.read().disk_quota_mb.saturating_mul(1024 * 1024);
         if quota_bytes == 0 || self.index.disk_stats().total_bytes <= quota_bytes {
             return;
         }
@@ -1198,11 +1102,10 @@ impl ThumbEngine {
         let engine = Arc::clone(self);
         self.scheduler.submit(ThumbPriority::Low, move |_tid, cancel| {
             let _flag_guard = AtomicFlagGuard(&engine.evict_scheduled);
-            if cancel.load(Ordering::Relaxed) {
-                return;
+            if !cancel.load(Ordering::Relaxed) {
+                let live_quota = engine.config.read().disk_quota_mb;
+                let _ = engine.evict_to_quota(live_quota);
             }
-            let live_quota = engine.config.read().disk_quota_mb;
-            let _ = engine.evict_to_quota(live_quota);
         });
     }
 
@@ -1210,9 +1113,12 @@ impl ThumbEngine {
     pub fn evict_to_quota(&self, quota_mb: u64) -> MiaoResult<EvictReport> {
         let active_bucket = self.active_bucket();
         let tier = self.config.read().tier;
-        let quota_bytes = quota_mb.saturating_mul(1024 * 1024);
-        self.index
-            .evict_to_quota(&self.cache, quota_bytes, active_bucket, tier)
+        self.index.evict_to_quota(
+            &self.cache,
+            quota_mb.saturating_mul(1024 * 1024),
+            active_bucket,
+            tier,
+        )
     }
 
     /// 用户手动清空全部本地缩略图缓存（先停预热与预生成，再清内存 LRU + 磁盘 `thumbs/` + SQLite 表）。
@@ -1232,6 +1138,12 @@ impl ThumbEngine {
     pub fn invalidate_asset(&self, asset_id: &str) {
         self.lru.invalidate_asset(asset_id);
         self.index.remove(asset_id);
+    }
+
+    /// 色彩配置切换后平滑失效色彩管线：清空内存 LRU 并将磁盘索引标记为旧版以便后台懒刷新。
+    pub fn invalidate_color_pipeline(&self) -> MiaoResult<()> {
+        self.lru.clear();
+        self.index.mark_color_pipeline_stale()
     }
 
     /// 主动收缩内存 LRU 占用至 `target_bytes` 以下（保留额定上限不变，供闲置/切库/关闭大图后回收内存）。
@@ -1258,10 +1170,7 @@ impl ThumbEngine {
     pub fn shutdown(&self) {
         self.cancel_nas_prewarm();
         self.cancel_bg_pregen();
-        let retired: Vec<std::thread::JoinHandle<()>> = {
-            let mut guard = self.retired_prewarms.lock();
-            std::mem::take(&mut *guard)
-        };
+        let retired = std::mem::take(&mut *self.retired_prewarms.lock());
         for h in retired {
             let _ = h.join();
         }
@@ -1270,24 +1179,23 @@ impl ThumbEngine {
     }
 }
 
-/// 比较磁盘索引记录的 `mtime_ns` 与当前文件 `mtime_ns`。
-///
-/// 兼容预热/同步从 `assets.mtime_ms` 写入的整毫秒时间戳（低 6 位为 0）与 Windows NTFS 100ns 精度双向对比。
+#[inline]
+fn valid_known_hash(h: Option<&str>) -> Option<&str> {
+    h.map(str::trim).filter(|s| s.len() >= 8)
+}
+
+/// 比较磁盘索引记录的 `mtime_ns` 与当前文件 `mtime_ns`（兼容整毫秒时间戳与 NTFS 100ns 精度双向对比）。
 #[inline]
 pub(crate) fn mtime_matches(recorded_ns: i64, current_ns: i64) -> bool {
     if recorded_ns == current_ns {
         return true;
     }
-    if (recorded_ns > 0 && recorded_ns % 1_000_000 == 0)
-        || (current_ns > 0 && current_ns % 1_000_000 == 0)
-    {
-        return (recorded_ns / 1_000_000) == (current_ns / 1_000_000);
-    }
-    false
+    ((recorded_ns > 0 && recorded_ns % 1_000_000 == 0)
+        || (current_ns > 0 && current_ns % 1_000_000 == 0))
+        && (recorded_ns / 1_000_000) == (current_ns / 1_000_000)
 }
 
-/// 惰性单次 `stat()` 缓存：确保一次解析流程至多只触发一次文件系统元数据读取，
-/// 并在 L1/L2/L2.5 命中且允许免 stat 时保持 0 次系统调用。
+/// 惰性单次 `stat()` 缓存：确保一次解析流程至多只触发一次文件系统元数据读取。
 struct LazyMtime<'a> {
     path: &'a Path,
     cached: Option<MiaoResult<i64>>,
@@ -1299,21 +1207,15 @@ impl<'a> LazyMtime<'a> {
     }
 
     fn peek_ok(&mut self) -> Option<i64> {
-        if self.cached.is_none() {
-            self.cached = Some(read_mtime_ns(self.path));
-        }
-        self.cached.as_ref().and_then(|r| r.as_ref().ok().copied())
+        let cached = self.cached.get_or_insert_with(|| read_mtime_ns(self.path));
+        cached.as_ref().ok().copied()
     }
 
     fn require_or_classify(&mut self) -> MiaoResult<i64> {
-        let res = self
-            .cached
+        self.cached
             .take()
-            .unwrap_or_else(|| read_mtime_ns(self.path));
-        match res {
-            Ok(m) => Ok(m),
-            Err(e) => Err(classify_missing_source(self.path, e)),
-        }
+            .unwrap_or_else(|| read_mtime_ns(self.path))
+            .map_err(|e| classify_missing_source(self.path, e))
     }
 }
 
@@ -1353,21 +1255,13 @@ fn classify_missing_source(path: &Path, err: MiaoError) -> MiaoError {
 }
 
 pub(crate) fn read_mtime_ns(path: &Path) -> MiaoResult<i64> {
-    let meta = fs::metadata(path)?;
-    let ns = meta
+    let ns = fs::metadata(path)?
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
         .unwrap_or(0);
     Ok(ns)
-}
-
-pub(crate) fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

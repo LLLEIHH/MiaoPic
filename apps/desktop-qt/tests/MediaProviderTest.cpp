@@ -3,6 +3,9 @@
 #include <QDir>
 #include <QFile>
 #include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QQuickImageResponse>
 #include <QQuickTextureFactory>
 #include <QSignalSpy>
@@ -15,6 +18,7 @@
 #include "miaopic_ffi.h"
 #include "providers/MediaImageProvider.h"
 #include "providers/MediaRegistry.h"
+#include "rendering/HdrUniformMath.h"
 
 namespace {
 
@@ -290,6 +294,360 @@ private slots:
         QCoreApplication::processEvents();
         QCOMPARE(shared->stateFor(QStringLiteral("asset/gone"), QStringLiteral("thumb")).status,
                  QStringLiteral("ready"));
+    }
+
+    void phase2TrackBCmykSampleLutAndVirtualTiling() {
+        const QString fixturesDir = findFixturesDir();
+        QVERIFY2(!fixturesDir.isEmpty(), "未能定位 v3/test-fixtures 目录");
+
+        // 1) 轨 B Linear Display P3 FP16 + 原始 CMYK 油墨吸管（s2_cmyk8.psd & s5_cmyk16.psd）
+        for (const QString& name : {QStringLiteral("s2_cmyk8.psd"), QStringLiteral("s5_cmyk16.psd")}) {
+            const QByteArray pathUtf8 = QDir(fixturesDir).filePath(name).toUtf8();
+            MiaoFfiHdrImageResult hdr =
+                miaopic_media_resolve_hdr_preview(pathUtf8.constData(), 2560, false);
+            QCOMPARE(hdr.status.code, MiaoFfiErrorCode_Ok);
+            QCOMPARE(hdr.color_space, static_cast<uint8_t>(1));  // LinearDisplayP3
+            QVERIFY(hdr.rgba16f_ptr != nullptr && hdr.rgba16f_len > 0);
+            miaopic_ffi_hdr_image_result_free(hdr);
+
+            MiaoFfiResult sampleRes =
+                miaopic_media_sample_source_pixel(pathUtf8.constData(), 0.5, 0.5);
+            QCOMPARE(sampleRes.code, MiaoFfiErrorCode_Ok);
+            const QJsonObject obj =
+                QJsonDocument::fromJson(QByteArray(sampleRes.payload_json)).object();
+            miaopic_ffi_result_free(sampleRes);
+            QVERIFY2(obj.value(QStringLiteral("hasCmyk")).toBool(), qPrintable(name));
+            QCOMPARE(obj.value(QStringLiteral("colorMode")).toString(), QStringLiteral("CMYK"));
+            QVERIFY(obj.value(QStringLiteral("hex")).toString().startsWith(QLatin1Char('#')));
+        }
+        miaopic_media_clear_sample_cache();
+
+        // 2) 画布 33×33×33 RGBA16F 3D LUT FFI 零拷贝构建
+        MiaoFfiLut3DResult lut = miaopic_color_build_canvas_lut_3d(nullptr, nullptr, 0, false);
+        QCOMPARE(lut.status.code, MiaoFfiErrorCode_Ok);
+        QCOMPARE(lut.grid_size, 33u);
+        QCOMPARE(lut.data_len, static_cast<size_t>(33 * 33 * 33 * 4));
+        QVERIFY(lut.data_ptr != nullptr && lut.arc_ctx != nullptr);
+        miaopic_ffi_lut3d_result_free(lut);
+
+        // 3) 128×18000 超长条 PNG 虚拟瓦片鸟瞰 + 分块解码
+        QTemporaryDir tmpDir;
+        QVERIFY(tmpDir.isValid());
+        const QString tallPath = tmpDir.filePath(QStringLiteral("tall_strip.png"));
+        {
+            QImage tall(128, 18000, QImage::Format_RGB888);
+            tall.fill(QColor(220, 40, 50));
+            for (int y = 2048; y < 4096; ++y) {
+                uchar* line = tall.scanLine(y);
+                for (int x = 0; x < 128; ++x) {
+                    line[x * 3] = 40;
+                    line[x * 3 + 1] = 200;
+                    line[x * 3 + 2] = 60;
+                }
+            }
+            QVERIFY(tall.save(tallPath, "PNG"));
+        }
+        const QByteArray tallUtf8 = tallPath.toUtf8();
+        MiaoFfiResult probe = miaopic_media_probe_tile_info(tallUtf8.constData());
+        QCOMPARE(probe.code, MiaoFfiErrorCode_Ok);
+        const QJsonObject pObj = QJsonDocument::fromJson(QByteArray(probe.payload_json)).object();
+        miaopic_ffi_result_free(probe);
+        QVERIFY(pObj.value(QStringLiteral("needsTiling")).toBool());
+        QCOMPARE(pObj.value(QStringLiteral("width")).toInt(), 128);
+        QCOMPARE(pObj.value(QStringLiteral("height")).toInt(), 18000);
+        QCOMPARE(pObj.value(QStringLiteral("rows")).toInt(), 9);
+
+        MiaoFfiImageResult ov = miaopic_media_decode_overview(0, tallUtf8.constData(), 2048);
+        QCOMPARE(ov.status.code, MiaoFfiErrorCode_Ok);
+        QCOMPARE(ov.height, 2048u);
+        miaopic_ffi_image_result_free(ov);
+
+        MiaoFfiImageResult t1 = miaopic_media_decode_tile(0, tallUtf8.constData(), 0, 1, 2048);
+        QCOMPARE(t1.status.code, MiaoFfiErrorCode_Ok);
+        QCOMPARE(t1.width, 128u);
+        QCOMPARE(t1.height, 2048u);
+        QVERIFY(t1.rgba_ptr != nullptr);
+        QCOMPARE(t1.rgba_ptr[0], static_cast<uint8_t>(40));
+        QCOMPARE(t1.rgba_ptr[1], static_cast<uint8_t>(200));
+        QCOMPARE(t1.rgba_ptr[2], static_cast<uint8_t>(60));
+        miaopic_ffi_image_result_free(t1);
+        miaopic_media_clear_tile_cache();
+    }
+
+    void phase3PdfQoiAndStreamingAnimationAbi() {
+        QTemporaryDir tmpDir;
+        QVERIFY(tmpDir.isValid());
+        const QString cacheDir = tmpDir.filePath(QStringLiteral("cache"));
+
+        // 1) 纯 Rust hayro PDF 渲染经 FFI 直出验证
+        const QString pdfPath = tmpDir.filePath(QStringLiteral("red.pdf"));
+        {
+            const QByteArray stream("0 0 1 rg 0 0 100 100 re f\n");
+            QByteArray pdf("%PDF-1.4\n");
+            QList<int> offs{0};
+            auto pushObj = [&](const QByteArray& body) {
+                offs.push_back(pdf.size());
+                pdf.append(body);
+            };
+            pushObj("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+            pushObj("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+            pushObj("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>\nendobj\n");
+            pushObj(QByteArray("4 0 obj\n<< /Length ") + QByteArray::number(stream.size()) +
+                    " >>\nstream\n" + stream + "endstream\nendobj\n");
+            const int xref = pdf.size();
+            pdf.append("xref\n0 " + QByteArray::number(offs.size()) + "\n0000000000 65535 f \n");
+            for (int i = 1; i < offs.size(); ++i) {
+                pdf.append(QStringLiteral("%1 00000 n \n").arg(offs[i], 10, 10, QLatin1Char('0')).toLatin1());
+            }
+            pdf.append("trailer\n<< /Size " + QByteArray::number(offs.size()) +
+                       " /Root 1 0 R >>\nstartxref\n" + QByteArray::number(xref) + "\n%%EOF\n");
+            QFile f(pdfPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(pdf);
+        }
+        const QByteArray pdfUtf8 = pdfPath.toUtf8();
+        const QByteArray cacheUtf8 = cacheDir.toUtf8();
+        MiaoFfiImageResult pdfRes = miaopic_media_resolve_preview_fast(
+            0, pdfUtf8.constData(), cacheUtf8.constData(), nullptr, 128);
+        QCOMPARE(pdfRes.status.code, MiaoFfiErrorCode_Ok);
+        QCOMPARE(pdfRes.width, 128u);
+        QCOMPARE(pdfRes.height, 128u);
+        QVERIFY(pdfRes.rgba_ptr != nullptr);
+        const size_t mid = (64 * 128 + 64) * 4;
+        QVERIFY(pdfRes.rgba_ptr[mid + 2] > 200 && pdfRes.rgba_ptr[mid] < 30);
+        miaopic_ffi_image_result_free(pdfRes);
+
+        // 2) 流式双缓冲动图 C ABI（probe / open / next_frame / reset / close）
+        const QString gifPath = tmpDir.filePath(QStringLiteral("two_frames.gif"));
+        {
+            // 合法最小 2 帧 1×1 GIF89a（帧 0 红色 50ms，帧 1 蓝色 80ms）
+            const unsigned char gifBytes[] = {
+                'G','I','F','8','9','a', 1,0, 1,0, 0x80, 0, 0,
+                255,0,0, 0,0,255,
+                0x21,0xFF,11,'N','E','T','S','C','A','P','E','2','.','0', 3,1,0,0, 0,
+                0x21,0xF9,4, 0x04, 5,0, 0, 0,
+                0x2C, 0,0, 0,0, 1,0, 1,0, 0, 2, 2, 0x44, 0x01, 0,
+                0x21,0xF9,4, 0x04, 8,0, 0, 0,
+                0x2C, 0,0, 0,0, 1,0, 1,0, 0, 2, 2, 0x4C, 0x01, 0,
+                0x3B
+            };
+            QFile f(gifPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(reinterpret_cast<const char*>(gifBytes), sizeof(gifBytes));
+        }
+        const QByteArray gifUtf8 = gifPath.toUtf8();
+        MiaoFfiResult ap = miaopic_anim_probe(gifUtf8.constData());
+        QCOMPARE(ap.code, MiaoFfiErrorCode_Ok);
+        const QJsonObject apObj = QJsonDocument::fromJson(QByteArray(ap.payload_json)).object();
+        miaopic_ffi_result_free(ap);
+        QVERIFY(apObj.value(QStringLiteral("animated")).toBool());
+
+        MiaoAnimHandle* handle = nullptr;
+        MiaoFfiResult openRes = miaopic_anim_open(gifUtf8.constData(), 0, &handle);
+        QCOMPARE(openRes.code, MiaoFfiErrorCode_Ok);
+        QVERIFY(handle != nullptr);
+        miaopic_ffi_result_free(openRes);
+
+        MiaoFfiAnimFrameResult f0 = miaopic_anim_next_frame(handle);
+        QCOMPARE(f0.status.code, MiaoFfiErrorCode_Ok);
+        QVERIFY(!f0.is_eof && f0.rgba_ptr != nullptr);
+        QCOMPARE(f0.delay_ms, 50u);
+        QCOMPARE(f0.rgba_ptr[0], static_cast<uint8_t>(255));
+        miaopic_ffi_anim_frame_free(f0);
+
+        MiaoFfiAnimFrameResult f1 = miaopic_anim_next_frame(handle);
+        QCOMPARE(f1.status.code, MiaoFfiErrorCode_Ok);
+        QVERIFY(!f1.is_eof && f1.rgba_ptr != nullptr);
+        QCOMPARE(f1.delay_ms, 80u);
+        QCOMPARE(f1.rgba_ptr[2], static_cast<uint8_t>(255));
+        miaopic_ffi_anim_frame_free(f1);
+
+        MiaoFfiAnimFrameResult eof = miaopic_anim_next_frame(handle);
+        QCOMPARE(eof.status.code, MiaoFfiErrorCode_Ok);
+        QVERIFY(eof.is_eof);
+        miaopic_ffi_anim_frame_free(eof);
+
+        MiaoFfiResult rst = miaopic_anim_reset(handle);
+        QCOMPARE(rst.code, MiaoFfiErrorCode_Ok);
+        miaopic_ffi_result_free(rst);
+
+        MiaoFfiAnimFrameResult f0Again = miaopic_anim_next_frame(handle);
+        QCOMPARE(f0Again.status.code, MiaoFfiErrorCode_Ok);
+        QCOMPARE(f0Again.frame_index, 0u);
+        miaopic_ffi_anim_frame_free(f0Again);
+
+        miaopic_anim_close(handle);
+    }
+
+    void phase4UltraHdrDualTextureFfiAndUniformLayout() {
+        // 1) 验证 224 字节 std140 UBO 布局与 GainMap / BT.2390 Uniform 计算
+        static_assert(sizeof(miaopic::HdrUniformBlock) == 224, "HdrUniformBlock 必须严格 224B");
+        miaopic::HdrUniformBlock ubo{};
+        miaopic::GainMapShaderParams gm;
+        gm.basePrimaries = 1;  // Display P3
+        gm.gainMapMin = {0.0f, 0.0f, 0.0f};
+        gm.gainMapMax = {2.5f, 2.5f, 2.5f};
+        gm.gamma = {1.0f, 1.0f, 1.0f};
+        gm.hdrCapacityMin = 0.0f;
+        gm.hdrCapacityMax = 2.5f;
+        ubo.hdrOutputMode = 1;
+        ubo.hdrHeadroom = 4.0f;
+        ubo.maxNits = 1000.0f;
+        miaopic::fillGainMapUniforms(ubo, true, gm);
+        miaopic::fillBt2390Uniforms(ubo);
+        QCOMPARE(ubo.inputMode, 1);
+        QCOMPARE(ubo.basePrimaries, 1);
+        QCOMPARE(ubo.gainMapMax[0], 2.5f);
+        QCOMPARE(ubo.gainMapMax[3], 2.5f);
+        QVERIFY(ubo.btHeadroom >= 3.99f);
+
+        // 2) 构造合法 UltraHDR JPEG（主图 JPEG + XMP hdrgm APP1 + 副图 GainMap JPEG）
+        // 验证 FFI 零 CPU 合成双纹理快路径：has_gain_map_dual == true 且 rgba16f_ptr == nullptr
+        QTemporaryDir tmpDir;
+        QVERIFY(tmpDir.isValid());
+        const QString baseJpg = tmpDir.filePath(QStringLiteral("base.jpg"));
+        const QString gmJpg = tmpDir.filePath(QStringLiteral("gm.jpg"));
+        QImage baseImg(16, 16, QImage::Format_RGB888);
+        baseImg.fill(QColor(160, 140, 120));
+        QVERIFY(baseImg.save(baseJpg, "JPG", 92));
+        QImage gmImg(8, 8, QImage::Format_Grayscale8);
+        gmImg.fill(220);
+        QVERIFY(gmImg.save(gmJpg, "JPG", 90));
+
+        QFile bf(baseJpg), gf(gmJpg);
+        QVERIFY(bf.open(QIODevice::ReadOnly) && gf.open(QIODevice::ReadOnly));
+        const QByteArray baseBytes = bf.readAll();
+        const QByteArray gmBytes = gf.readAll();
+        QVERIFY(baseBytes.size() > 4 && gmBytes.size() > 4);
+
+        const QByteArray xmpPrefix("http://ns.adobe.com/xap/1.0/\0", 29);
+        const QByteArray xmpXml(
+            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF "
+            "xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description "
+            "xmlns:hdrgm=\"http://ns.adobe.com/hdr-gain-map/1.0/\" hdrgm:Version=\"1.0\" "
+            "hdrgm:GainMapMin=\"0.0\" hdrgm:GainMapMax=\"2.0\" hdrgm:Gamma=\"1.0\" "
+            "hdrgm:OffsetSDR=\"0.015625\" hdrgm:OffsetHDR=\"0.015625\" "
+            "hdrgm:HDRCapacityMax=\"2.0\"/></rdf:RDF></x:xmpmeta>");
+        const QByteArray app1Body = xmpPrefix + xmpXml;
+        const uint16_t segLen = static_cast<uint16_t>(app1Body.size() + 2);
+
+        QByteArray uhdr;
+        uhdr.append(baseBytes.left(2));
+        uhdr.append('\xFF');
+        uhdr.append('\xE1');
+        uhdr.append(static_cast<char>((segLen >> 8) & 0xFF));
+        uhdr.append(static_cast<char>(segLen & 0xFF));
+        uhdr.append(app1Body);
+        uhdr.append(baseBytes.mid(2));
+        uhdr.append(gmBytes);
+
+        const QString uhdrPath = tmpDir.filePath(QStringLiteral("test_uhdr.jpg"));
+        {
+            QFile uf(uhdrPath);
+            QVERIFY(uf.open(QIODevice::WriteOnly));
+            uf.write(uhdr);
+        }
+
+        const QByteArray pathUtf8 = uhdrPath.toUtf8();
+        MiaoFfiHdrImageResult res = miaopic_media_resolve_hdr_preview(pathUtf8.constData(), 0, false);
+        QCOMPARE(res.status.code, MiaoFfiErrorCode_Ok);
+        QVERIFY(res.is_hdr);
+        QVERIFY(res.has_gain_map_dual);
+        QCOMPARE(res.rgba16f_ptr, nullptr);  // 零 CPU 浮点合成！
+        QVERIFY(res.base_rgba8_ptr != nullptr);
+        QCOMPARE(res.width, 16u);
+        QCOMPARE(res.height, 16u);
+        QCOMPARE(res.base_rgba8_len, static_cast<size_t>(16 * 16 * 4));
+        QVERIFY(res.gainmap_rgba8_ptr != nullptr);
+        QCOMPARE(res.gainmap_width, 8u);
+        QCOMPARE(res.gainmap_height, 8u);
+        QCOMPARE(res.gainmap_rgba8_len, static_cast<size_t>(8 * 8 * 4));
+        QVERIFY(std::abs(res.gain_map_max[0] - 2.0f) < 0.01f);
+        miaopic_ffi_hdr_image_result_free(res);
+    }
+
+    void phase5L3DynamicCodecFfiAndReferenceDll() {
+        // 1) 定位已构建的 miaopic_codec_reference.dll 并通过 FFI 注册到 L3 宿主
+        QString refDllPath;
+        QDir probe(QCoreApplication::applicationDirPath());
+        for (int depth = 0; depth < 8 && refDllPath.isEmpty(); ++depth) {
+            for (const char* rel : {"target/debug/miaopic_codec_reference.dll",
+                                    "target/release/miaopic_codec_reference.dll",
+                                    "codecs-l3/miaopic_codec_reference.dll"}) {
+                const QString cand = probe.filePath(QLatin1String(rel));
+                if (QFileInfo::exists(cand)) {
+                    refDllPath = QFileInfo(cand).absoluteFilePath();
+                    break;
+                }
+            }
+            if (!probe.cdUp()) break;
+        }
+        QVERIFY2(!refDllPath.isEmpty(), "未找到已构建的 miaopic_codec_reference.dll");
+
+        QTemporaryDir tmpDir;
+        QVERIFY(tmpDir.isValid());
+        const QString l3Dir = tmpDir.filePath(QStringLiteral("codecs-l3"));
+        QVERIFY(QDir().mkpath(l3Dir));
+        const QString copiedDll = QDir(l3Dir).filePath(QStringLiteral("miaopic_codec_reference.dll"));
+        QVERIFY(QFile::copy(refDllPath, copiedDll));
+
+        const QByteArray dirUtf8 = QDir::toNativeSeparators(l3Dir).toUtf8();
+        MiaoFfiResult regRes = miaopic_media_register_l3_dir(dirUtf8.constData());
+        QCOMPARE(regRes.code, MiaoFfiErrorCode_Ok);
+        miaopic_ffi_result_free(regRes);
+
+        MiaoFfiResult listRes = miaopic_media_list_l3_codecs();
+        QCOMPARE(listRes.code, MiaoFfiErrorCode_Ok);
+        const QJsonObject statusObj =
+            QJsonDocument::fromJson(QByteArray(listRes.payload_json)).object();
+        miaopic_ffi_result_free(listRes);
+        QCOMPARE(statusObj.value(QStringLiteral("abiVersion")).toInt(), 1);
+        const QJsonArray codecs = statusObj.value(QStringLiteral("codecs")).toArray();
+        bool foundRef = false;
+        for (const QJsonValue& v : codecs) {
+            const QJsonObject c = v.toObject();
+            if (c.value(QStringLiteral("name")).toString() == QStringLiteral("miaopic-codec-tga-dds")) {
+                foundRef = true;
+                QVERIFY(c.value(QStringLiteral("resident")).toBool());
+                QCOMPARE(c.value(QStringLiteral("spdxLicense")).toString(),
+                         QStringLiteral("GPL-3.0-or-later"));
+            }
+        }
+        QVERIFY2(foundRef, "FFI L3 清单中应包含已常驻的 miaopic-codec-tga-dds");
+
+        // 2) 构造 8x8 纯红不透明 TGA，经 miaopic_media_resolve_preview_fast 走 L3 动态插件直出
+        const QString tgaPath = tmpDir.filePath(QStringLiteral("l3_red.tga"));
+        {
+            QByteArray tga(18 + 8 * 8 * 4, '\0');
+            tga[2] = 2;   // uncompressed true-color
+            tga[12] = 8;  // width = 8
+            tga[14] = 8;  // height = 8
+            tga[16] = 32; // 32-bit BGRA
+            tga[17] = 0x28;
+            for (int i = 0; i < 64; ++i) {
+                const int off = 18 + i * 4;
+                tga[off + 0] = static_cast<char>(20);   // B
+                tga[off + 1] = static_cast<char>(40);   // G
+                tga[off + 2] = static_cast<char>(230);  // R
+                tga[off + 3] = static_cast<char>(255);  // A
+            }
+            QFile f(tgaPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(tga);
+        }
+        const QByteArray tgaUtf8 = tgaPath.toUtf8();
+        const QByteArray cacheUtf8 = tmpDir.filePath(QStringLiteral("cache")).toUtf8();
+        MiaoFfiImageResult img = miaopic_media_resolve_preview_fast(
+            0, tgaUtf8.constData(), cacheUtf8.constData(), nullptr, 128);
+        QCOMPARE(img.status.code, MiaoFfiErrorCode_Ok);
+        QCOMPARE(img.width, 8u);
+        QCOMPARE(img.height, 8u);
+        QVERIFY(img.rgba_ptr != nullptr);
+        QCOMPARE(img.rgba_ptr[0], static_cast<uint8_t>(230));
+        QCOMPARE(img.rgba_ptr[1], static_cast<uint8_t>(40));
+        QCOMPARE(img.rgba_ptr[2], static_cast<uint8_t>(20));
+        QCOMPARE(img.rgba_ptr[3], static_cast<uint8_t>(255));
+        miaopic_ffi_image_result_free(img);
     }
 };
 

@@ -6,6 +6,8 @@
 #include <QVariantList>
 #include <QVariantMap>
 
+#include "controllers/ControllerCommon.h"
+
 namespace miaopic {
 
 class AppShellController;
@@ -24,8 +26,7 @@ public:
     explicit SearchController(QObject* parent);
     ~SearchController() override = default;
 
-    static void setSingletonInstance(SearchController* instance);
-    static SearchController* create(QQmlEngine* qmlEngine, QJSEngine* jsEngine);
+    MIAOPIC_QML_SINGLETON(SearchController);
 
     void initialize(EngineController* engineCtrl, LibraryController* libraryCtrl,
                     AppShellController* shellCtrl);
@@ -50,6 +51,9 @@ signals:
     void smartFolderFailed(const QString& action, const QString& code, const QString& message);
 
 private:
+    template <typename FfiFn, typename OkFn, typename... Args>
+    void dispatchSmartOp(const QString& action, const QString& errPrefix, FfiFn ffiFn, OkFn&& onOk,
+                         Args&&... args);
     bool ensureWritable(const QString& action);
     void showToast(const QString& msg, const QString& tone = QStringLiteral("info"));
     static QVariantList buildColorPresets();
@@ -58,8 +62,6 @@ private:
     LibraryController* m_libraryCtrl = nullptr;
     AppShellController* m_shellCtrl = nullptr;
     QVariantList m_colorPresets;
-
-    static SearchController* s_instance;
 };
 
 }  // namespace miaopic

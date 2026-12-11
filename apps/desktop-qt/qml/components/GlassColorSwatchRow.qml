@@ -1,4 +1,4 @@
-// GlassColorSwatchRow.qml — 玻璃上下文菜单专用配色行（恢复默认 + 8 色预设 + 可展开内联 HSV 拾色器）
+// GlassColorSwatchRow.qml — 通用玻璃/菜单配色行（恢复默认 + 预设色点 + 可选内联/外部自定义拾色入口）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -13,7 +13,14 @@ Item {
     property string defaultSeedHex: "#3B82F6"
     property var swatches: []
     property bool pickerExpanded: false
+    property bool inlinePickerEnabled: true
     property bool writable: true
+    property bool fillSlots: true
+    property int slotSize: 22
+    property int dotSize: 17
+    property int swatchSpacing: 0
+    property bool showCheckDot: false
+    property string resetTooltip: "跟随主题默认"
 
     signal colorSelected(string hex)
     signal customToggleRequested()
@@ -33,11 +40,8 @@ Item {
     }
 
     onPickerExpandedChanged: {
-        if (swatchRoot.pickerExpanded) {
-            const seed = swatchRoot.normalizedCurrent.length > 0
-                ? swatchRoot.normalizedCurrent
-                : swatchRoot.defaultSeedHex
-            inlinePicker.syncFromExternal(seed)
+        if (swatchRoot.inlinePickerEnabled && swatchRoot.pickerExpanded) {
+            inlinePicker.syncFromExternal(swatchRoot.normalizedCurrent.length > 0 ? swatchRoot.normalizedCurrent : swatchRoot.defaultSeedHex)
         }
     }
 
@@ -46,64 +50,40 @@ Item {
 
     ColumnLayout {
         id: rootCol
-        anchors.left: parent.left
-        anchors.right: parent.right
+        anchors { left: parent.left; right: parent.right }
         spacing: 6
 
         RowLayout {
             Layout.fillWidth: true
             spacing: 6
 
-            MText {
-                text: swatchRoot.label
-                color: swatchRoot.writable ? Theme.textSecondary : Theme.textMuted
-                fontSize: Theme.fontSizeXs
-                fontWeight: Theme.weightRegular
-            }
-
+            MText { text: swatchRoot.label; color: swatchRoot.writable ? Theme.textSecondary : Theme.textMuted; fontSize: Theme.fontSizeXs }
             Item { Layout.fillWidth: true }
 
             Rectangle {
-                implicitWidth: customRow.implicitWidth + 10
-                implicitHeight: 20
-                radius: Theme.radiusXs
-                color: swatchRoot.pickerExpanded
-                    ? Theme.accentSoft
-                    : ((customMouse.containsMouse && swatchRoot.writable) ? Theme.bgHover : "transparent")
-                border.width: swatchRoot.pickerExpanded ? 1 : 0
-                border.color: Theme.accentRing
+                implicitWidth: customRow.implicitWidth + 10; implicitHeight: 20; radius: Theme.radiusXs
+                color: swatchRoot.pickerExpanded ? Theme.accentSoft : ((customMouse.containsMouse && swatchRoot.writable) ? Theme.bgHover : "transparent")
+                border.width: swatchRoot.pickerExpanded ? 1 : 0; border.color: Theme.accentRing
 
                 RowLayout {
                     id: customRow
-                    anchors.centerIn: parent
-                    spacing: 4
-
+                    anchors.centerIn: parent; spacing: 4
                     Rectangle {
                         visible: swatchRoot.isCustomActive
-                        Layout.preferredWidth: 9
-                        Layout.preferredHeight: 9
-                        radius: 5
+                        Layout.preferredWidth: 9; Layout.preferredHeight: 9; radius: 5
                         color: swatchRoot.isCustomActive ? swatchRoot.normalizedCurrent : "transparent"
-                        border.width: 1
-                        border.color: Theme.borderHud
+                        border.width: 1; border.color: Theme.borderHud
                     }
-
                     MText {
-                        text: swatchRoot.pickerExpanded ? "收起色板" : "自定义..."
-                        color: !swatchRoot.writable
-                            ? Theme.textMuted
+                        text: (swatchRoot.inlinePickerEnabled && swatchRoot.pickerExpanded) ? "收起色板" : "自定义..."
+                        color: !swatchRoot.writable ? Theme.textMuted
                             : (swatchRoot.pickerExpanded || customMouse.containsMouse ? Theme.accentText : Theme.textSecondary)
                         fontSize: Theme.fontSizeXs
-                        fontWeight: Theme.weightRegular
                     }
                 }
-
                 MouseArea {
                     id: customMouse
-                    anchors.fill: parent
-                    enabled: swatchRoot.writable
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
+                    anchors.fill: parent; enabled: swatchRoot.writable; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                     onClicked: swatchRoot.customToggleRequested()
                 }
             }
@@ -112,113 +92,79 @@ Item {
         // 1 个恢复默认圆点 + 预设色点行
         RowLayout {
             Layout.fillWidth: true
-            spacing: 0
+            spacing: swatchRoot.swatchSpacing
 
-            // 恢复主题默认色圆点
             Item {
                 id: resetSlot
-                Layout.fillWidth: true
-                Layout.preferredHeight: 22
+                Layout.fillWidth: swatchRoot.fillSlots
+                Layout.preferredWidth: swatchRoot.slotSize
+                Layout.preferredHeight: swatchRoot.slotSize
                 readonly property bool selected: swatchRoot.normalizedCurrent.length === 0
 
                 Rectangle {
                     anchors.centerIn: parent
-                    width: resetSlot.selected ? 20 : (resetMouse.containsMouse ? 19 : 17)
-                    height: width
-                    radius: width * 0.5
+                    width: resetSlot.selected ? (swatchRoot.dotSize + 3) : (resetMouse.containsMouse ? (swatchRoot.dotSize + 2) : swatchRoot.dotSize)
+                    height: width; radius: width * 0.5
                     color: Theme.isDark ? "#2A2B31" : "#E4E6EC"
                     border.width: resetSlot.selected ? 2 : 1
                     border.color: resetSlot.selected ? Theme.textPrimary : Theme.borderHud
                     opacity: swatchRoot.writable ? 1.0 : 0.45
-
                     Behavior on width { NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
 
-                    Rectangle {
-                        anchors.centerIn: parent
-                        width: 11
-                        height: 1.5
-                        radius: 1
-                        rotation: -45
-                        color: Theme.textSecondary
-                    }
+                    Rectangle { anchors.centerIn: parent; width: 11; height: 1.5; radius: 1; rotation: -45; color: Theme.textSecondary }
                 }
-
                 MouseArea {
                     id: resetMouse
-                    anchors.fill: parent
-                    enabled: swatchRoot.writable
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
+                    anchors.fill: parent; enabled: swatchRoot.writable; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                     onClicked: swatchRoot.colorSelected("")
                 }
-
-                MTooltip {
-                    visible: resetMouse.containsMouse
-                    text: "跟随主题默认"
-                }
+                MTooltip { visible: resetMouse.containsMouse; text: swatchRoot.resetTooltip }
             }
 
             Repeater {
                 model: swatchRoot.swatches
-
                 delegate: Item {
                     id: dotSlot
-                    required property int index
                     required property var modelData
-
                     readonly property string hex: String(dotSlot.modelData.hex).toUpperCase()
-                    readonly property string label: String(dotSlot.modelData.name)
                     readonly property bool selected: swatchRoot.normalizedCurrent === dotSlot.hex
 
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: 22
+                    Layout.fillWidth: swatchRoot.fillSlots
+                    Layout.preferredWidth: swatchRoot.slotSize
+                    Layout.preferredHeight: swatchRoot.slotSize
 
                     Rectangle {
                         anchors.centerIn: parent
-                        width: dotSlot.selected ? 20 : (dotMouse.containsMouse ? 19 : 17)
-                        height: width
-                        radius: width * 0.5
-                        color: dotSlot.hex
+                        width: dotSlot.selected ? (swatchRoot.dotSize + 3) : (dotMouse.containsMouse ? (swatchRoot.dotSize + 2) : swatchRoot.dotSize)
+                        height: width; radius: width * 0.5; color: dotSlot.hex
                         border.width: dotSlot.selected ? 2 : 1
                         border.color: dotSlot.selected
-                            ? Theme.accent
+                            ? (swatchRoot.showCheckDot ? (Theme.isDark ? "#FFFFFF" : "#18181B") : Theme.accent)
                             : (Theme.isDark ? "#38FFFFFF" : "#26000000")
                         opacity: swatchRoot.writable ? 1.0 : 0.45
-
                         Behavior on width { NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
-                    }
 
+                        Rectangle { visible: swatchRoot.showCheckDot && dotSlot.selected; anchors.centerIn: parent; width: 5; height: 5; radius: 3; color: "#FFFFFF" }
+                    }
                     MouseArea {
                         id: dotMouse
-                        anchors.fill: parent
-                        enabled: swatchRoot.writable
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
+                        anchors.fill: parent; enabled: swatchRoot.writable; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                         onClicked: {
                             swatchRoot.colorSelected(dotSlot.hex)
-                            if (swatchRoot.pickerExpanded) {
-                                inlinePicker.syncFromExternal(dotSlot.hex)
-                            }
+                            if (swatchRoot.inlinePickerEnabled && swatchRoot.pickerExpanded) inlinePicker.syncFromExternal(dotSlot.hex)
                         }
                     }
-
-                    MTooltip {
-                        visible: dotMouse.containsMouse
-                        text: dotSlot.label
-                    }
+                    MTooltip { visible: dotMouse.containsMouse; text: String(dotSlot.modelData.name) }
                 }
             }
         }
 
-        // 内联展开的 HSV 拾色器
         InlineColorPicker {
             id: inlinePicker
-            visible: swatchRoot.pickerExpanded
+            visible: swatchRoot.inlinePickerEnabled && swatchRoot.pickerExpanded
             Layout.fillWidth: true
             writable: swatchRoot.writable
-            hexColor: swatchRoot.normalizedCurrent.length > 0
-                ? swatchRoot.normalizedCurrent
-                : swatchRoot.defaultSeedHex
+            hexColor: swatchRoot.normalizedCurrent.length > 0 ? swatchRoot.normalizedCurrent : swatchRoot.defaultSeedHex
             onDragStarted: swatchRoot.dragStarted()
             onColorPreviewed: (hex) => swatchRoot.colorPreviewed(hex)
             onDragFinished: swatchRoot.dragFinished()

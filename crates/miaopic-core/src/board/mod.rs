@@ -1,23 +1,4 @@
-//! 自由白板（Moodboard）核心引擎模块（Step 1.6）。
-//!
-//! ## 模块职责划分（对齐 `miaopic_v1_3.md` §七 与红线 8）
-//!
-//! | 子模块 | 职责 |
-//! |---|---|
-//! | [`store`] | `boards` / `board_nodes` / `board_text_fts` SQLite 读写与单事务脏节点落库 |
-//! | [`geometry`] | 局部↔世界坐标换算、Frame 拖入/拖出、跨小画板对齐/分布、PureRef 四种规格化 |
-//! | [`zorder`] | 基于 `db::fractional` 的 $O(1)$ 分数索引图层排序与键耗尽自动重排 |
-//! | [`export`] | `.mboard` ZIP 导出（`board.json` + 可选原图打包，纯 Rust 零外链依赖） |
-//!
-//! ## 核心架构原则
-//!
-//! 1. **轻量场景图**：只存坐标、样式与 `asset_id` 轻量引用，绝不重复拷贝原图。
-//! 2. **扁平存储 + 局部坐标系**：小画板（Frame）与组内节点同存 `board_nodes`，
-//!    子节点的 `(x, y)` 相对 `parent_id` 存储，拖动含 50 张图的 Frame 仅需更新 1 行。
-//! 3. **原图删除降级**：`board_nodes.asset_id` 声明 `ON DELETE SET NULL`，
-//!    主库永久删除素材时白板节点保留原位并降级为占位符（`asset_id = None`）。
-//! 4. **直通全文检索**：`text` 正文与 `frame` 标题经 jieba 分词同步写入 `board_text_fts`，
-//!    支撑 Omni-Bar `B/` 白板检索。
+//! 自由白板（Moodboard）核心引擎模块：轻量场景图 + 局部坐标系 + FTS5 全文检索。
 
 pub mod export;
 pub mod fts;
@@ -43,17 +24,17 @@ pub enum BoardBgStyle {
 impl BoardBgStyle {
     pub fn as_str(self) -> &'static str {
         match self {
-            BoardBgStyle::Plain => "plain",
-            BoardBgStyle::Dots => "dots",
-            BoardBgStyle::Grid => "grid",
+            Self::Plain => "plain",
+            Self::Dots => "dots",
+            Self::Grid => "grid",
         }
     }
 
     pub fn parse(s: &str) -> MiaoResult<Self> {
         match s {
-            "plain" => Ok(BoardBgStyle::Plain),
-            "dots" => Ok(BoardBgStyle::Dots),
-            "grid" => Ok(BoardBgStyle::Grid),
+            "plain" => Ok(Self::Plain),
+            "dots" => Ok(Self::Dots),
+            "grid" => Ok(Self::Grid),
             other => Err(MiaoError::InvalidArgs(format!(
                 "未知白板背景样式 {other:?}，只允许 plain / dots / grid"
             ))),
@@ -73,17 +54,17 @@ pub enum BoardNodeType {
 impl BoardNodeType {
     pub fn as_str(self) -> &'static str {
         match self {
-            BoardNodeType::Frame => "frame",
-            BoardNodeType::Image => "image",
-            BoardNodeType::Text => "text",
+            Self::Frame => "frame",
+            Self::Image => "image",
+            Self::Text => "text",
         }
     }
 
     pub fn parse(s: &str) -> MiaoResult<Self> {
         match s {
-            "frame" => Ok(BoardNodeType::Frame),
-            "image" => Ok(BoardNodeType::Image),
-            "text" => Ok(BoardNodeType::Text),
+            "frame" => Ok(Self::Frame),
+            "image" => Ok(Self::Image),
+            "text" => Ok(Self::Text),
             other => Err(MiaoError::InvalidArgs(format!(
                 "未知白板节点类型 {other:?}，只允许 frame / image / text"
             ))),
@@ -101,11 +82,7 @@ pub struct Viewport {
 
 impl Default for Viewport {
     fn default() -> Self {
-        Self {
-            x: 0.0,
-            y: 0.0,
-            zoom: 1.0,
-        }
+        Self { x: 0.0, y: 0.0, zoom: 1.0 }
     }
 }
 
@@ -136,9 +113,6 @@ pub struct BoardSummary {
 }
 
 /// 图片节点关联的主库素材摘要（`load_board` 通过 LEFT JOIN 附带）。
-///
-/// 原素材被删除后 `BoardNode.asset_id` 变为 `None`、`asset` 也为 `None`，
-/// 前端据此渲染「原素材已移除，点击替换或移除」占位符。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BoardAssetRef {
     pub file_name: String,
@@ -170,11 +144,7 @@ pub struct BoardNode {
     pub asset: Option<BoardAssetRef>,
 }
 
-/// 单个脏节点的增量补丁（用于 `commit_patch`）。
-///
-/// - 新节点：`id` 在库中不存在，必须提供 `node_type`，其余字段缺省用默认值。
-/// - 既有节点：仅覆盖 `Some(...)` 字段；`parent_id` / `asset_id` 使用双层 `Option`
-///   区分「不修改（`None`）」与「显式清空为 NULL（`Some(None)`）」。
+/// 单个脏节点的增量补丁（双层 `Option` 区分「不改」与「显式清空为 NULL」）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BoardNodeUpsert {
     pub id: String,

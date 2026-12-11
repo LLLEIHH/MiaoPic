@@ -12,7 +12,7 @@ use miaopic_core::import::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::clipboard_import::{guard_writable, resolve_or_create_root};
+use crate::clipboard_import::resolve_or_create_root;
 use crate::error::{ffi_catch_unwind, MiaoFfiErrorCode, MiaoFfiResult};
 use crate::library::{json_ok, req_cstr};
 use crate::ping::MiaoFfiAsyncCallback;
@@ -162,12 +162,10 @@ pub(crate) unsafe fn import_paths_async_impl(
     done_user_data: *mut c_void,
 ) -> MiaoFfiResult {
     ffi_catch_unwind(|| {
-        if let Some(ro_err) = guard_writable() {
-            return ro_err;
-        }
-        if handle.is_null() {
-            return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, "engine handle 不能为空");
-        }
+        let engine = match MiaoEngineHandle::lookup(handle) {
+            Ok(e) => e,
+            Err(err) => return err,
+        };
         let Some(done) = done_cb else {
             return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, "done_cb 不能为空");
         };
@@ -175,6 +173,9 @@ pub(crate) unsafe fn import_paths_async_impl(
             Ok(v) => PathBuf::from(v),
             Err(e) => return e,
         };
+        if let Some(ro_err) = crate::clipboard_import::guard_writable_for(&db) {
+            return ro_err;
+        }
         let raw_req = match req_cstr(request_json, "request_json") {
             Ok(v) => v,
             Err(e) => return e,
@@ -197,7 +198,6 @@ pub(crate) unsafe fn import_paths_async_impl(
             Err(err) => return MiaoFfiResult::from_core_error(&err),
         };
 
-        let engine = &*handle;
         let registry = engine.import_tasks();
         let (task_id, cancel_token) = registry.register();
         let task_id_ret = task_id.clone();
@@ -324,14 +324,15 @@ pub(crate) unsafe fn cancel_import_impl(
     task_id: *const c_char,
 ) -> MiaoFfiResult {
     ffi_catch_unwind(|| {
-        if handle.is_null() {
-            return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, "engine handle 不能为空");
-        }
+        let engine = match MiaoEngineHandle::lookup(handle) {
+            Ok(e) => e,
+            Err(err) => return err,
+        };
         let tid = match req_cstr(task_id, "task_id") {
             Ok(v) => v,
             Err(e) => return e,
         };
-        let cancelled = (&*handle).import_tasks().cancel(&tid);
+        let cancelled = engine.import_tasks().cancel(&tid);
         json_ok(&serde_json::json!({ "taskId": tid, "cancelled": cancelled }))
     })
 }

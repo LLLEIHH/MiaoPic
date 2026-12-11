@@ -13,11 +13,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PluginRuntime {
-    /// 原生可执行二进制（Rust / C++ / Go / .exe）
     Native,
-    /// Python 3 脚本（通过 `python` / `python3` / `py -3` 启动）
     Python,
-    /// Node.js 脚本（通过 `node` 启动）
     Node,
 }
 
@@ -58,13 +55,9 @@ impl PluginRuntime {
 #[derive(Debug, Clone)]
 pub struct ResolvedEntry {
     pub runtime: PluginRuntime,
-    /// 插件目录内（或共享 bin 目录内）的主入口文件路径
     pub entry_file: Option<PathBuf>,
-    /// 实际拉起的可执行程序（Native = `entry_file`；Python/Node = 解释器路径）
     pub launch_exe: Option<PathBuf>,
-    /// 解释器前置参数（如 Python 的 `["-u"]` 或 `py` 的 `["-3", "-u"]`）
     pub launch_prefix_args: Vec<String>,
-    /// 未能就绪时的可读诊断信息
     pub error: Option<String>,
 }
 
@@ -91,17 +84,9 @@ pub fn resolve_plugin_entry(
     let runtime = PluginRuntime::resolve(declared_runtime, main);
     match runtime {
         PluginRuntime::Native => {
-            let effective_extra = if allow_extra_bin_dirs {
-                extra_bin_dirs
-            } else {
-                &[]
-            };
-            let exe = resolve_native_exe(plugin_dir, main, effective_extra);
-            let error = if exe.is_none() {
-                Some(format!("未找到可执行入口文件：{main}"))
-            } else {
-                None
-            };
+            let extra = if allow_extra_bin_dirs { extra_bin_dirs } else { &[] };
+            let exe = resolve_native_exe(plugin_dir, main, extra);
+            let error = exe.is_none().then(|| format!("未找到可执行入口文件：{main}"));
             ResolvedEntry {
                 runtime,
                 entry_file: exe.clone(),
@@ -110,68 +95,72 @@ pub fn resolve_plugin_entry(
                 error,
             }
         }
-        PluginRuntime::Python => {
-            let script = resolve_script_file(plugin_dir, main);
-            if script.is_none() {
-                return ResolvedEntry {
-                    runtime,
-                    entry_file: None,
-                    launch_exe: None,
-                    launch_prefix_args: Vec::new(),
-                    error: Some(format!("未找到 Python 入口脚本：{main}")),
-                };
-            }
-            match find_python_interpreter() {
-                Some((exe, prefix)) => ResolvedEntry {
-                    runtime,
-                    entry_file: script,
-                    launch_exe: Some(exe),
-                    launch_prefix_args: prefix,
-                    error: None,
-                },
-                None => ResolvedEntry {
-                    runtime,
-                    entry_file: script,
-                    launch_exe: None,
-                    launch_prefix_args: Vec::new(),
-                    error: Some("系统 PATH 中未检测到 Python 3 解释器（python / py）".into()),
-                },
-            }
-        }
-        PluginRuntime::Node => {
-            let script = resolve_script_file(plugin_dir, main);
-            if script.is_none() {
-                return ResolvedEntry {
-                    runtime,
-                    entry_file: None,
-                    launch_exe: None,
-                    launch_prefix_args: Vec::new(),
-                    error: Some(format!("未找到 Node.js 入口脚本：{main}")),
-                };
-            }
-            match find_in_path(&["node"]) {
-                Some(exe) => ResolvedEntry {
-                    runtime,
-                    entry_file: script,
-                    launch_exe: Some(exe),
-                    launch_prefix_args: Vec::new(),
-                    error: None,
-                },
-                None => ResolvedEntry {
-                    runtime,
-                    entry_file: script,
-                    launch_exe: None,
-                    launch_prefix_args: Vec::new(),
-                    error: Some("系统 PATH 中未检测到 Node.js 运行时（node）".into()),
-                },
-            }
-        }
+        PluginRuntime::Python => resolve_script_entry(
+            plugin_dir,
+            main,
+            runtime,
+            find_python_interpreter(),
+            "系统 PATH 中未检测到 Python 3 解释器（python / py）",
+        ),
+        PluginRuntime::Node => resolve_script_entry(
+            plugin_dir,
+            main,
+            runtime,
+            find_in_path(&["node"]).map(|p| (p, Vec::new())),
+            "系统 PATH 中未检测到 Node.js 运行时（node）",
+        ),
     }
 }
 
-fn resolve_script_file(plugin_dir: &Path, main: &str) -> Option<PathBuf> {
+fn resolve_script_entry(
+    plugin_dir: &Path,
+    main: &str,
+    runtime: PluginRuntime,
+    interp: Option<(PathBuf, Vec<String>)>,
+    missing_interp: &str,
+) -> ResolvedEntry {
     let direct = plugin_dir.join(main);
-    direct.is_file().then_some(direct)
+    let entry_file = direct.is_file().then_some(direct);
+    if entry_file.is_none() {
+        return ResolvedEntry {
+            runtime,
+            entry_file: None,
+            launch_exe: None,
+            launch_prefix_args: Vec::new(),
+            error: Some(format!("未找到 {} 入口脚本：{main}", runtime.display_label())),
+        };
+    }
+    match interp {
+        Some((exe, prefix)) => ResolvedEntry {
+            runtime,
+            entry_file,
+            launch_exe: Some(exe),
+            launch_prefix_args: prefix,
+            error: None,
+        },
+        None => ResolvedEntry {
+            runtime,
+            entry_file,
+            launch_exe: None,
+            launch_prefix_args: Vec::new(),
+            error: Some(missing_interp.into()),
+        },
+    }
+}
+
+fn find_exe_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
+    let direct = dir.join(name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    #[cfg(windows)]
+    if !name.to_ascii_lowercase().ends_with(".exe") {
+        let with_exe = dir.join(format!("{name}.exe"));
+        if with_exe.is_file() {
+            return Some(with_exe);
+        }
+    }
+    None
 }
 
 fn resolve_native_exe(
@@ -179,36 +168,16 @@ fn resolve_native_exe(
     main: &str,
     extra_bin_dirs: &[PathBuf],
 ) -> Option<PathBuf> {
-    let direct = plugin_dir.join(main);
-    if direct.is_file() {
-        return Some(direct);
-    }
-    #[cfg(windows)]
-    {
-        if !main.to_ascii_lowercase().ends_with(".exe") {
-            let with_exe = plugin_dir.join(format!("{main}.exe"));
-            if with_exe.is_file() {
-                return Some(with_exe);
-            }
-        }
+    if let Some(hit) = find_exe_in_dir(plugin_dir, main) {
+        return Some(hit);
     }
     // 仅允许单段可执行文件名回退至宿主可执行目录/开发 target 目录（如官方共享 sidecar 二进制）
     let p = Path::new(main);
     if p.components().count() == 1 {
         let file_name = p.file_name()?.to_string_lossy();
         for dir in extra_bin_dirs {
-            let cand = dir.join(file_name.as_ref());
-            if cand.is_file() {
-                return Some(cand);
-            }
-            #[cfg(windows)]
-            {
-                if !file_name.to_ascii_lowercase().ends_with(".exe") {
-                    let cand_exe = dir.join(format!("{file_name}.exe"));
-                    if cand_exe.is_file() {
-                        return Some(cand_exe);
-                    }
-                }
+            if let Some(hit) = find_exe_in_dir(dir, file_name.as_ref()) {
+                return Some(hit);
             }
         }
     }
@@ -232,10 +201,8 @@ fn find_python_interpreter() -> Option<(PathBuf, Vec<String>)> {
         }
     }
     #[cfg(not(windows))]
-    {
-        if let Some(p) = find_in_path(&["python3", "python"]) {
-            return Some((p, vec!["-u".to_string()]));
-        }
+    if let Some(p) = find_in_path(&["python3", "python"]) {
+        return Some((p, vec!["-u".to_string()]));
     }
     None
 }
@@ -245,18 +212,13 @@ fn find_in_path(names: &[&str]) -> Option<PathBuf> {
     let mut fallback: Option<PathBuf> = None;
     for name in names {
         for dir in env::split_paths(&path_var) {
-            let is_winapps = dir
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .contains("windowsapps");
+            let is_winapps = dir.to_string_lossy().to_ascii_lowercase().contains("windowsapps");
             let mut check = |cand: PathBuf| -> Option<PathBuf> {
                 if !cand.is_file() {
                     return None;
                 }
                 if is_winapps {
-                    if fallback.is_none() {
-                        fallback = Some(cand);
-                    }
+                    fallback.get_or_insert(cand);
                     return None;
                 }
                 Some(cand)
@@ -265,11 +227,9 @@ fn find_in_path(names: &[&str]) -> Option<PathBuf> {
                 return Some(hit);
             }
             #[cfg(windows)]
-            {
-                for ext in [".exe", ".cmd", ".bat"] {
-                    if let Some(hit) = check(dir.join(format!("{name}{ext}"))) {
-                        return Some(hit);
-                    }
+            for ext in [".exe", ".cmd", ".bat"] {
+                if let Some(hit) = check(dir.join(format!("{name}{ext}"))) {
+                    return Some(hit);
                 }
             }
         }

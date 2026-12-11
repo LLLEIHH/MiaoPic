@@ -1,9 +1,4 @@
-//! Rust 侧按像素字节加权的内存 LRU 缩略图缓存（§3.1 / §5.3）。
-//!
-//! 关键特性：
-//! - 缓存值保存预乘 Alpha 的 `Arc<[u8]>`，命中后零 `memcpy` 直接移交 `QImage::Format_RGBA8888_Premultiplied`；
-//! - 支持性能档（64~96 MB）与质量档（128~160 MB）动态无感调整上限及闲置主动收缩，切换档位不清空既有缓存；
-//! - 使用 `BTreeMap<u64, ThumbMemKey>` + `HashMap` 实现零 `unsafe` 的精确 LRU 淘汰。
+//! Rust 侧按像素字节加权的内存 LRU 缩略图缓存（零分配 `get_borrowed` + O(1) `invalidate_asset`）。
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -13,19 +8,15 @@ use parking_lot::Mutex;
 
 use super::thumb_policy::ThumbTier;
 
-/// 内存 LRU 键：区分素材 ID、像素桶、档位与可选静止高清 LOD 边长。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ThumbMemKey {
     pub asset_id: String,
     pub bucket: u32,
     pub tier: ThumbTier,
-    /// `0` 表示常规缩略图；`> 0` 表示质量档静止原图 LOD 降采样缓存
     pub lod_edge: u32,
-    /// 若 QML 指定了更小的 `sourceSize`（如 256px 胶片条），独立区分
     pub requested_edge: u32,
 }
 
-/// 缓存的预乘 Alpha RGBA8888 缩略图（可零拷贝共享给 Qt `QImage`）。
 #[derive(Debug, Clone)]
 pub struct CachedThumbPixels {
     pub width: u32,
@@ -40,16 +31,22 @@ pub struct CachedThumbPixels {
     pub tier: ThumbTier,
     pub is_cropped: bool,
     pub file_mtime_ns: i64,
-    /// 预乘 Alpha `RGBA8888` 连续像素缓冲（长度 === `width * height * 4`）
     pub rgba_premul: Arc<[u8]>,
 }
 
-/// 内存 LRU 实时统计。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ThumbMemoryStats {
     pub entries: usize,
     pub used_bytes: usize,
     pub max_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ThumbSubKey {
+    bucket: u32,
+    tier: ThumbTier,
+    lod_edge: u32,
+    requested_edge: u32,
 }
 
 struct LruEntry {
@@ -59,14 +56,48 @@ struct LruEntry {
 }
 
 struct LruState {
-    map: HashMap<ThumbMemKey, LruEntry>,
-    order: BTreeMap<u64, ThumbMemKey>,
+    map: HashMap<Arc<str>, Vec<(ThumbSubKey, LruEntry)>>,
+    order: BTreeMap<u64, (Arc<str>, ThumbSubKey)>,
+    entry_count: usize,
     used_bytes: usize,
     max_bytes: usize,
     next_stamp: u64,
 }
 
-/// 线程安全的字节加权内存 LRU 缓存。
+impl LruState {
+    fn next_stamp(&mut self) -> u64 {
+        let s = self.next_stamp;
+        self.next_stamp = self.next_stamp.wrapping_add(1).max(1);
+        s
+    }
+
+    fn remove_slot(&mut self, asset_id: &str, sub: ThumbSubKey, remove_from_order: bool) {
+        let mut empty = false;
+        if let Some(slots) = self.map.get_mut(asset_id) {
+            if let Some(pos) = slots.iter().position(|(s, _)| *s == sub) {
+                let (_, prev) = slots.swap_remove(pos);
+                if remove_from_order {
+                    self.order.remove(&prev.stamp);
+                }
+                self.used_bytes = self.used_bytes.saturating_sub(prev.weight);
+                self.entry_count = self.entry_count.saturating_sub(1);
+            }
+            empty = slots.is_empty();
+        }
+        if empty {
+            self.map.remove(asset_id);
+        }
+    }
+
+    fn evict_to(&mut self, limit_bytes: usize) {
+        while self.used_bytes > limit_bytes {
+            let Some((&oldest_stamp, _)) = self.order.iter().next() else { break };
+            let Some((oldest_id, oldest_sub)) = self.order.remove(&oldest_stamp) else { break };
+            self.remove_slot(&oldest_id, oldest_sub, false);
+        }
+    }
+}
+
 pub struct ThumbMemoryLru {
     state: Mutex<LruState>,
 }
@@ -88,6 +119,7 @@ impl ThumbMemoryLru {
             state: Mutex::new(LruState {
                 map: HashMap::with_capacity(512),
                 order: BTreeMap::new(),
+                entry_count: 0,
                 used_bytes: 0,
                 max_bytes: max_bytes.max(16 * 1024 * 1024),
                 next_stamp: 1,
@@ -95,115 +127,107 @@ impl ThumbMemoryLru {
         }
     }
 
-    /// 查询缓存并刷新 LRU 访问顺序。
-    pub fn get(&self, key: &ThumbMemKey) -> Option<Arc<CachedThumbPixels>> {
+    /// 零堆分配借用查询缓存并刷新 LRU 访问顺序（120fps 滚屏热路径专用）。
+    pub fn get_borrowed(
+        &self,
+        asset_id: &str,
+        bucket: u32,
+        tier: ThumbTier,
+        lod_edge: u32,
+        requested_edge: u32,
+    ) -> Option<Arc<CachedThumbPixels>> {
+        let sub = ThumbSubKey { bucket, tier, lod_edge, requested_edge };
         let mut st = self.state.lock();
-        let old_stamp = st.map.get(key)?.stamp;
+        let (key_arc, old_stamp, cloned) = {
+            let (k_ref, slots) = st.map.get_key_value(asset_id)?;
+            let (_, entry) = slots.iter().find(|(s, _)| *s == sub)?;
+            (Arc::clone(k_ref), entry.stamp, Arc::clone(&entry.value))
+        };
         st.order.remove(&old_stamp);
-        let new_stamp = st.next_stamp;
-        st.next_stamp = st.next_stamp.wrapping_add(1).max(1);
-        let entry = st.map.get_mut(key)?;
-        entry.stamp = new_stamp;
-        let cloned = Arc::clone(&entry.value);
-        st.order.insert(new_stamp, key.clone());
+        let new_stamp = st.next_stamp();
+        if let Some(slots) = st.map.get_mut(asset_id) {
+            if let Some((_, entry)) = slots.iter_mut().find(|(s, _)| *s == sub) {
+                entry.stamp = new_stamp;
+            }
+        }
+        st.order.insert(new_stamp, (key_arc, sub));
         Some(cloned)
     }
 
-    /// 写入缓存并按字节预算淘汰最久未用项。
+    pub fn get(&self, key: &ThumbMemKey) -> Option<Arc<CachedThumbPixels>> {
+        self.get_borrowed(&key.asset_id, key.bucket, key.tier, key.lod_edge, key.requested_edge)
+    }
+
     pub fn insert(&self, key: ThumbMemKey, value: Arc<CachedThumbPixels>) {
         let weight = value.rgba_premul.len();
+        let sub = ThumbSubKey {
+            bucket: key.bucket,
+            tier: key.tier,
+            lod_edge: key.lod_edge,
+            requested_edge: key.requested_edge,
+        };
         let mut st = self.state.lock();
-        // 单张大于整个预算一半的极端图仍允许暂存，但避免反复挤空缓存
+        st.remove_slot(&key.asset_id, sub, true);
         if weight > st.max_bytes {
             return;
         }
-        if let Some(prev) = st.map.remove(&key) {
-            st.order.remove(&prev.stamp);
-            st.used_bytes = st.used_bytes.saturating_sub(prev.weight);
-        }
-        let stamp = st.next_stamp;
-        st.next_stamp = st.next_stamp.wrapping_add(1).max(1);
+        let stamp = st.next_stamp();
         st.used_bytes = st.used_bytes.saturating_add(weight);
-        st.order.insert(stamp, key.clone());
-        st.map.insert(
-            key,
-            LruEntry {
-                value,
-                weight,
-                stamp,
-            },
-        );
-        evict_over_budget(&mut st);
+        st.entry_count += 1;
+
+        let key_arc: Arc<str> = st
+            .map
+            .get_key_value(key.asset_id.as_str())
+            .map(|(k, _)| Arc::clone(k))
+            .unwrap_or_else(|| Arc::from(key.asset_id.into_boxed_str()));
+        st.order.insert(stamp, (Arc::clone(&key_arc), sub));
+        st.map
+            .entry(key_arc)
+            .or_insert_with(|| Vec::with_capacity(2))
+            .push((sub, LruEntry { value, weight, stamp }));
+        let limit = st.max_bytes;
+        st.evict_to(limit);
     }
 
-    /// 动态调整内存上限（切换性能档/质量档时调用，**不清空既有缓存**，仅淘汰超出部分）。
     pub fn set_max_bytes(&self, new_max_bytes: usize) {
         let mut st = self.state.lock();
         st.max_bytes = new_max_bytes.max(16 * 1024 * 1024);
-        evict_over_budget(&mut st);
+        let limit = st.max_bytes;
+        st.evict_to(limit);
     }
 
-    /// 失效指定素材在内存中的全部缓存项（源文件变更或重建缩略图时调用）。
+    /// O(1) 失效指定素材在内存中的全部缓存项。
     pub fn invalidate_asset(&self, asset_id: &str) {
         let mut st = self.state.lock();
-        let keys: Vec<ThumbMemKey> = st
-            .map
-            .keys()
-            .filter(|k| k.asset_id == asset_id)
-            .cloned()
-            .collect();
-        for k in keys {
-            if let Some(removed) = st.map.remove(&k) {
+        if let Some(slots) = st.map.remove(asset_id) {
+            for (_, removed) in slots {
                 st.order.remove(&removed.stamp);
                 st.used_bytes = st.used_bytes.saturating_sub(removed.weight);
+                st.entry_count = st.entry_count.saturating_sub(1);
             }
         }
     }
 
-    /// 主动收缩内存占用至 `target_bytes` 以下（不改变 `max_bytes` 额定上限，供窗口最小化/闲置/关闭预览后回收常驻内存）。
     pub fn trim_to_bytes(&self, target_bytes: usize) {
         let mut st = self.state.lock();
-        evict_to_limit(&mut st, target_bytes);
+        st.evict_to(target_bytes);
         if st.map.len() < st.map.capacity() / 4 {
             let cap = st.map.len().max(64);
             st.map.shrink_to(cap);
         }
     }
 
-    /// 清空全部内存缓存。
     pub fn clear(&self) {
         let mut st = self.state.lock();
         st.map.clear();
         st.map.shrink_to(64);
         st.order.clear();
+        st.entry_count = 0;
         st.used_bytes = 0;
     }
 
     pub fn stats(&self) -> ThumbMemoryStats {
         let st = self.state.lock();
-        ThumbMemoryStats {
-            entries: st.map.len(),
-            used_bytes: st.used_bytes,
-            max_bytes: st.max_bytes,
-        }
-    }
-}
-
-fn evict_over_budget(st: &mut LruState) {
-    let limit = st.max_bytes;
-    evict_to_limit(st, limit);
-}
-
-fn evict_to_limit(st: &mut LruState, limit_bytes: usize) {
-    while st.used_bytes > limit_bytes {
-        let Some((&oldest_stamp, _)) = st.order.iter().next() else {
-            break;
-        };
-        let Some(oldest_key) = st.order.remove(&oldest_stamp) else {
-            break;
-        };
-        if let Some(removed) = st.map.remove(&oldest_key) {
-            st.used_bytes = st.used_bytes.saturating_sub(removed.weight);
-        }
+        ThumbMemoryStats { entries: st.entry_count, used_bytes: st.used_bytes, max_bytes: st.max_bytes }
     }
 }

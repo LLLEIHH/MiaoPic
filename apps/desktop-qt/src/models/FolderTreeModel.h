@@ -72,8 +72,6 @@ public:
 
     Q_INVOKABLE void toggleExpanded(const QString& folderId);
     Q_INVOKABLE void setExpanded(const QString& folderId, bool expanded);
-    Q_INVOKABLE void expandAll();
-    Q_INVOKABLE void collapseAll();
     Q_INVOKABLE void beginInlineCreate(const QString& parentId);
     Q_INVOKABLE void cancelInlineCreate();
 
@@ -95,11 +93,12 @@ private:
     void rebuildVisibleRows();
     void appendVisible(const QVector<FolderTreeNode>& nodes, const QString& parentId, int depth,
                        int ancestorMask, bool appendDraftAtEnd, QVector<VisibleFolderRow>& out);
-    void collectExpandableIds(const QVector<FolderTreeNode>& nodes);
 
     QVector<FolderTreeNode> m_roots;
     QVector<VisibleFolderRow> m_rows;
     QSet<QString> m_expandedIds;
+    mutable QVariantList m_cachedFlatFolders;
+    mutable bool m_flatFoldersDirty = true;
     int m_totalFolders = 0;
     bool m_inlineCreateActive = false;
     QString m_inlineCreateParentId;

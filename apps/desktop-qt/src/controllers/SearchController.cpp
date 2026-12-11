@@ -1,11 +1,5 @@
 #include "controllers/SearchController.h"
 
-#include <QJSEngine>
-#include <QJsonDocument>
-#include <QJsonObject>
-
-#include <type_traits>
-
 #include "controllers/AppShellController.h"
 #include "controllers/EngineController.h"
 #include "controllers/LibraryController.h"
@@ -13,25 +7,8 @@
 
 namespace miaopic {
 
-static_assert(!std::is_default_constructible_v<SearchController>,
-              "QML_SINGLETON 必须不可默认构造，确保 Qt 6 调用 create() 工厂方法");
-
-SearchController* SearchController::s_instance = nullptr;
-
 SearchController::SearchController(QObject* parent)
     : QObject(parent), m_colorPresets(buildColorPresets()) {}
-
-void SearchController::setSingletonInstance(SearchController* instance) {
-    s_instance = instance;
-}
-
-SearchController* SearchController::create(QQmlEngine* qmlEngine, QJSEngine* jsEngine) {
-    Q_UNUSED(qmlEngine);
-    Q_UNUSED(jsEngine);
-    Q_ASSERT(s_instance != nullptr);
-    QJSEngine::setObjectOwnership(s_instance, QJSEngine::CppOwnership);
-    return s_instance;
-}
 
 void SearchController::initialize(EngineController* engineCtrl, LibraryController* libraryCtrl,
                                   AppShellController* shellCtrl) {
@@ -64,10 +41,9 @@ QVariantList SearchController::buildColorPresets() {
 }
 
 QVariantMap SearchController::parseQuery(const QString& queryText) const {
-    const QByteArray utf8 = queryText.toUtf8();
-    const FfiCallResult res = FfiCallResult::takeRaw(miaopic_search_parse(utf8.constData()));
+    const FfiCallResult res = FfiCallResult::takeRaw(miaopic_search_parse(queryText.toUtf8().constData()));
     if (!res.isOk()) {
-        return QVariantMap{
+        return {
             {QStringLiteral("scope"), QStringLiteral("current")},
             {QStringLiteral("scopeRaw"), QString()},
             {QStringLiteral("scopeLabel"), QStringLiteral("当前文件夹及子文件夹")},
@@ -75,8 +51,7 @@ QVariantMap SearchController::parseQuery(const QString& queryText) const {
             {QStringLiteral("hasOnlyErrors"), false},
         };
     }
-    const QJsonDocument doc = QJsonDocument::fromJson(res.payloadJsonUtf8);
-    return doc.isObject() ? doc.object().toVariantMap() : QVariantMap{};
+    return JsonUtil::parseObject(res.payloadJsonUtf8).toVariantMap();
 }
 
 QVariantList SearchController::suggestHints(const QString& pendingToken) const {
@@ -118,9 +93,11 @@ QVariantList SearchController::suggestHints(const QString& pendingToken) const {
         const QString op = trimmed.mid(1, 1);
         const QString suffix = upper.mid(2);
         static const QStringList kFormats = {
-            QStringLiteral("PNG"), QStringLiteral("JPG"), QStringLiteral("PSD"),
-            QStringLiteral("WEBP"), QStringLiteral("SVG"), QStringLiteral("GIF"),
-            QStringLiteral("TIFF"), QStringLiteral("PNG,JPG"),
+            QStringLiteral("PNG"), QStringLiteral("JPG"), QStringLiteral("PSD"), QStringLiteral("PSB"),
+            QStringLiteral("WEBP"), QStringLiteral("SVG"), QStringLiteral("GIF"), QStringLiteral("PDF"),
+            QStringLiteral("AI"), QStringLiteral("EPS"), QStringLiteral("TIFF"), QStringLiteral("ICO"),
+            QStringLiteral("QOI"), QStringLiteral("SKETCH"), QStringLiteral("FIG"), QStringLiteral("BLEND"),
+            QStringLiteral("KRA"), QStringLiteral("ORA"), QStringLiteral("PNG,JPG"),
         };
         for (const QString& fmt : kFormats) {
             if (suffix.isEmpty() || fmt.startsWith(suffix)) {
@@ -180,72 +157,50 @@ QVariantList SearchController::suggestHints(const QString& pendingToken) const {
     return out;
 }
 
+template <typename FfiFn, typename OkFn, typename... Args>
+void SearchController::dispatchSmartOp(const QString& action, const QString& errPrefix, FfiFn ffiFn,
+                                       OkFn&& onOk, Args&&... args) {
+    const uint64_t epoch = m_libraryCtrl->libraryEpoch();
+    FfiAsync::dispatchJson(
+        m_engineCtrl->engineHandle(), m_engineCtrl->dispatcher(), this, ffiFn,
+        [this, epoch]() { return m_libraryCtrl != nullptr && m_libraryCtrl->libraryEpoch() == epoch; },
+        std::forward<OkFn>(onOk),
+        [this, action, errPrefix](const FfiCallResult& res) {
+            emit smartFolderFailed(action, res.codeStr, res.message);
+            showToast(errPrefix + res.message, QStringLiteral("error"));
+        },
+        m_libraryCtrl->currentDbPath().toUtf8().constData(), std::forward<Args>(args)...);
+}
+
 void SearchController::createSmartFolder(const QString& name, const QString& queryText) {
     const QString n = name.trimmed();
     const QString q = queryText.trimmed();
-    if (n.isEmpty() || q.isEmpty() || !ensureWritable(QStringLiteral("createSmartFolder"))) {
-        return;
-    }
-    const QByteArray dbUtf8 = m_libraryCtrl->currentDbPath().toUtf8();
-    const QByteArray nUtf8 = n.toUtf8();
-    const QByteArray qUtf8 = q.toUtf8();
-
-    auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest(this, [this, n](const FfiCallResult& res) {
-        if (!res.isOk()) {
-            emit smartFolderFailed(QStringLiteral("createSmartFolder"), res.codeStr, res.message);
-            showToast(QStringLiteral("保存智能文件夹失败：") + res.message, QStringLiteral("error"));
-            return;
-        }
-        const QString id = QJsonDocument::fromJson(res.payloadJsonUtf8)
-                               .object()
-                               .value(QStringLiteral("id"))
-                               .toString();
-        showToast(QStringLiteral("已保存智能文件夹「%1」").arg(n), QStringLiteral("ok"));
-        if (m_libraryCtrl != nullptr) {
-            m_libraryCtrl->notifyDataMutated();
-        }
-        emit smartFolderCreated(id, n);
-        emit smartFolderMutated(QStringLiteral("create"));
-    });
-
-    const FfiCallResult submit = FfiCallResult::takeRaw(miaopic_smart_folder_create_async(
-        m_engineCtrl->engineHandle().raw(), reqId, dbUtf8.constData(), nUtf8.constData(),
-        qUtf8.constData(), &BridgeDispatcher::onAsyncResult, &dispatcher));
-    if (!submit.isOk()) {
-        dispatcher.cancelRequest(reqId);
-    }
+    if (n.isEmpty() || q.isEmpty() || !ensureWritable(QStringLiteral("createSmartFolder"))) return;
+    dispatchSmartOp(
+        QStringLiteral("createSmartFolder"), QStringLiteral("保存智能文件夹失败："),
+        miaopic_smart_folder_create_async,
+        [this, n](const QJsonObject& obj) {
+            const QString id = obj.value(QStringLiteral("id")).toString();
+            showToast(QStringLiteral("已保存智能文件夹「%1」").arg(n), QStringLiteral("ok"));
+            if (m_libraryCtrl != nullptr) m_libraryCtrl->notifyDataMutated();
+            emit smartFolderCreated(id, n);
+            emit smartFolderMutated(QStringLiteral("create"));
+        },
+        n.toUtf8().constData(), q.toUtf8().constData());
 }
 
 void SearchController::renameSmartFolder(const QString& id, const QString& newName) {
     const QString nn = newName.trimmed();
-    if (id.isEmpty() || nn.isEmpty() || !ensureWritable(QStringLiteral("renameSmartFolder"))) {
-        return;
-    }
-    const QByteArray dbUtf8 = m_libraryCtrl->currentDbPath().toUtf8();
-    const QByteArray idUtf8 = id.toUtf8();
-    const QByteArray nnUtf8 = nn.toUtf8();
-
-    auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest(this, [this, nn](const FfiCallResult& res) {
-        if (!res.isOk()) {
-            emit smartFolderFailed(QStringLiteral("renameSmartFolder"), res.codeStr, res.message);
-            showToast(QStringLiteral("重命名智能文件夹失败：") + res.message, QStringLiteral("error"));
-            return;
-        }
-        showToast(QStringLiteral("已重命名为「%1」").arg(nn), QStringLiteral("ok"));
-        if (m_libraryCtrl != nullptr) {
-            m_libraryCtrl->notifyDataMutated();
-        }
-        emit smartFolderMutated(QStringLiteral("rename"));
-    });
-
-    const FfiCallResult submit = FfiCallResult::takeRaw(miaopic_smart_folder_rename_async(
-        m_engineCtrl->engineHandle().raw(), reqId, dbUtf8.constData(), idUtf8.constData(),
-        nnUtf8.constData(), &BridgeDispatcher::onAsyncResult, &dispatcher));
-    if (!submit.isOk()) {
-        dispatcher.cancelRequest(reqId);
-    }
+    if (id.isEmpty() || nn.isEmpty() || !ensureWritable(QStringLiteral("renameSmartFolder"))) return;
+    dispatchSmartOp(
+        QStringLiteral("renameSmartFolder"), QStringLiteral("重命名智能文件夹失败："),
+        miaopic_smart_folder_rename_async,
+        [this, nn](const QJsonObject&) {
+            showToast(QStringLiteral("已重命名为「%1」").arg(nn), QStringLiteral("ok"));
+            if (m_libraryCtrl != nullptr) m_libraryCtrl->notifyDataMutated();
+            emit smartFolderMutated(QStringLiteral("rename"));
+        },
+        id.toUtf8().constData(), nn.toUtf8().constData());
 }
 
 void SearchController::updateSmartFolderQuery(const QString& id, const QString& queryText) {
@@ -253,63 +208,31 @@ void SearchController::updateSmartFolderQuery(const QString& id, const QString& 
     if (id.isEmpty() || q.isEmpty() || !ensureWritable(QStringLiteral("updateSmartFolderQuery"))) {
         return;
     }
-    const QByteArray dbUtf8 = m_libraryCtrl->currentDbPath().toUtf8();
-    const QByteArray idUtf8 = id.toUtf8();
-    const QByteArray qUtf8 = q.toUtf8();
-
-    auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest(this, [this](const FfiCallResult& res) {
-        if (!res.isOk()) {
-            emit smartFolderFailed(QStringLiteral("updateSmartFolderQuery"), res.codeStr, res.message);
-            showToast(QStringLiteral("更新规则失败：") + res.message, QStringLiteral("error"));
-            return;
-        }
-        showToast(QStringLiteral("智能文件夹规则已更新"), QStringLiteral("ok"));
-        if (m_libraryCtrl != nullptr) {
-            m_libraryCtrl->notifyDataMutated();
-        }
-        emit smartFolderMutated(QStringLiteral("updateQuery"));
-    });
-
-    const FfiCallResult submit = FfiCallResult::takeRaw(miaopic_smart_folder_update_query_async(
-        m_engineCtrl->engineHandle().raw(), reqId, dbUtf8.constData(), idUtf8.constData(),
-        qUtf8.constData(), &BridgeDispatcher::onAsyncResult, &dispatcher));
-    if (!submit.isOk()) {
-        dispatcher.cancelRequest(reqId);
-    }
+    dispatchSmartOp(
+        QStringLiteral("updateSmartFolderQuery"), QStringLiteral("更新规则失败："),
+        miaopic_smart_folder_update_query_async,
+        [this](const QJsonObject&) {
+            showToast(QStringLiteral("智能文件夹规则已更新"), QStringLiteral("ok"));
+            if (m_libraryCtrl != nullptr) m_libraryCtrl->notifyDataMutated();
+            emit smartFolderMutated(QStringLiteral("updateQuery"));
+        },
+        id.toUtf8().constData(), q.toUtf8().constData());
 }
 
 void SearchController::deleteSmartFolder(const QString& id) {
-    if (id.isEmpty() || !ensureWritable(QStringLiteral("deleteSmartFolder"))) {
-        return;
-    }
-    const QByteArray dbUtf8 = m_libraryCtrl->currentDbPath().toUtf8();
-    const QByteArray idUtf8 = id.toUtf8();
-
-    auto& dispatcher = m_engineCtrl->dispatcher();
-    const uint64_t reqId = dispatcher.registerRequest(this, [this, id](const FfiCallResult& res) {
-        if (!res.isOk()) {
-            emit smartFolderFailed(QStringLiteral("deleteSmartFolder"), res.codeStr, res.message);
-            showToast(QStringLiteral("删除智能文件夹失败：") + res.message, QStringLiteral("error"));
-            return;
-        }
-        showToast(QStringLiteral("已删除智能文件夹"), QStringLiteral("info"));
-        if (m_libraryCtrl != nullptr) {
-            if (m_libraryCtrl->activeSmartFolderId() == id) {
-                m_libraryCtrl->clearSearchQuery();
+    if (id.isEmpty() || !ensureWritable(QStringLiteral("deleteSmartFolder"))) return;
+    dispatchSmartOp(
+        QStringLiteral("deleteSmartFolder"), QStringLiteral("删除智能文件夹失败："),
+        miaopic_smart_folder_delete_async,
+        [this, id](const QJsonObject&) {
+            showToast(QStringLiteral("已删除智能文件夹"), QStringLiteral("info"));
+            if (m_libraryCtrl != nullptr) {
+                if (m_libraryCtrl->activeSmartFolderId() == id) m_libraryCtrl->clearSearchQuery();
+                m_libraryCtrl->notifyDataMutated();
             }
-            // 删除智能文件夹后始终触发全量元数据刷新（包括刚才激活被清空的场景），确保左侧栏智能集合列表及时移除该项
-            m_libraryCtrl->notifyDataMutated();
-        }
-        emit smartFolderMutated(QStringLiteral("delete"));
-    });
-
-    const FfiCallResult submit = FfiCallResult::takeRaw(miaopic_smart_folder_delete_async(
-        m_engineCtrl->engineHandle().raw(), reqId, dbUtf8.constData(), idUtf8.constData(),
-        &BridgeDispatcher::onAsyncResult, &dispatcher));
-    if (!submit.isOk()) {
-        dispatcher.cancelRequest(reqId);
-    }
+            emit smartFolderMutated(QStringLiteral("delete"));
+        },
+        id.toUtf8().constData());
 }
 
 bool SearchController::ensureWritable(const QString& action) {

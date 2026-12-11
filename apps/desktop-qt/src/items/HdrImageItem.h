@@ -1,29 +1,29 @@
 #pragma once
 
-#include <QByteArray>
 #include <QQuickItem>
 #include <QRectF>
 #include <QSize>
 #include <QString>
 #include <QtQml/qqmlregistration.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
 
+#include "rendering/HdrUniformMath.h"
+
 namespace miaopic {
 
 struct HdrPixelBuffer;
+struct HdrPreviewEntry;
+struct Lut3DBuffer;
+struct Rgba8Buffer;
 class HdrRhiTexture;
+class Lut3DRhiTexture;
 class HdrViewportWindow;
 
-/// Lightbox 线性 scRGB `RGBA16F` GPU 渲染图元（零主线程阻塞 + SDR/HDR 双路径 0ms 无缝切换 + 离开即释放显存）。
-///
-/// - 当宿主机当前屏幕为 SDR（或用户点击「模拟 SDR 预览」）时，在本图元的 Qt Quick Scene Graph 节点内
-///   通过 `SGHdrImageMaterial` 执行实时曝光与 AgX / BT.2390 / ACES 色调映射；
-/// - 当当前屏幕开启 Windows HDR 且 `nativeHdrEnabled == true` 时，自动将同一份已解码的 `RGBA16F` 缓冲
-///   零拷贝送入独立无边框子窗口 `HdrViewportWindow`（`QRhiSwapChain::HDRExtendedSrgbLinear`）实现真 HDR 显示，
-///   同时保持主画廊窗口 100% SDR，杜绝中性灰 QML UI 发灰。
+/// Lightbox 线性 scRGB `RGBA16F` GPU 渲染图元（SDR Scene Graph 与原生 scRGB HDR 子视口 0ms 瞬切）。
 class HdrImageItem : public QQuickItem {
     Q_OBJECT
     QML_ELEMENT
@@ -61,46 +61,33 @@ public:
 
     [[nodiscard]] QString sourcePath() const { return m_sourcePath; }
     void setSourcePath(const QString& path);
-
     [[nodiscard]] bool active() const noexcept { return m_active; }
     void setActive(bool active);
-
     [[nodiscard]] int maxEdge() const noexcept { return m_maxEdge; }
-    void setMaxEdge(int maxEdge);
-
+    void setMaxEdge(int maxEdge) { setSourceParam(m_maxEdge, std::clamp(maxEdge, 256, 8192)); }
     [[nodiscard]] float exposureEv() const noexcept { return m_exposureEv; }
-    void setExposureEv(float ev);
-
+    void setExposureEv(float ev) { setFloatRenderParam(m_exposureEv, ev, -4.0f, 4.0f); }
     [[nodiscard]] int toneMapMode() const noexcept { return m_toneMapMode; }
-    void setToneMapMode(int mode);
-
+    void setToneMapMode(int mode) { setRenderParam(m_toneMapMode, std::clamp(mode, 0, 4)); }
     [[nodiscard]] float hdrHeadroom() const noexcept { return m_hdrHeadroom; }
-    void setHdrHeadroom(float headroom);
-
+    void setHdrHeadroom(float h) { setFloatRenderParam(m_hdrHeadroom, h, 1.0f, 16.0f); }
     [[nodiscard]] float sdrScale() const noexcept { return m_sdrScale; }
-    void setSdrScale(float scale);
-
+    void setSdrScale(float s) { setFloatRenderParam(m_sdrScale, s, 1.0f, 8.0f); }
     [[nodiscard]] bool rawLinearDevelop() const noexcept { return m_rawLinearDevelop; }
-    void setRawLinearDevelop(bool linear);
+    void setRawLinearDevelop(bool linear) { setSourceParam(m_rawLinearDevelop, linear); }
 
     [[nodiscard]] bool nativeHdrEnabled() const noexcept { return m_nativeHdrEnabled; }
-    void setNativeHdrEnabled(bool enabled);
-
+    void setNativeHdrEnabled(bool on) { setViewportParam(m_nativeHdrEnabled, on, true); }
     [[nodiscard]] int bgMode() const noexcept { return m_bgMode; }
-    void setBgMode(int mode);
-
+    void setBgMode(int mode) { setRenderParam(m_bgMode, std::clamp(mode, 0, 3)); }
     [[nodiscard]] bool mirrorX() const noexcept { return m_mirrorX; }
-    void setMirrorX(bool mirror);
-
+    void setMirrorX(bool m) { setRenderParam(m_mirrorX, m); }
     [[nodiscard]] bool mirrorY() const noexcept { return m_mirrorY; }
-    void setMirrorY(bool mirror);
-
+    void setMirrorY(bool m) { setRenderParam(m_mirrorY, m); }
     [[nodiscard]] QRectF viewportStageRect() const noexcept { return m_viewportStageRect; }
-    void setViewportStageRect(const QRectF& rect);
-
+    void setViewportStageRect(const QRectF& r) { setViewportParam(m_viewportStageRect, r, false); }
     [[nodiscard]] QRectF imageTargetRect() const noexcept { return m_imageTargetRect; }
-    void setImageTargetRect(const QRectF& rect);
-
+    void setImageTargetRect(const QRectF& r) { setViewportParam(m_imageTargetRect, r, false); }
     [[nodiscard]] bool nativeHdrWindowActive() const noexcept { return m_nativeHdrWindowActive; }
 
     [[nodiscard]] QString status() const { return m_status; }
@@ -113,7 +100,6 @@ public:
     [[nodiscard]] int imageHeight() const noexcept { return m_imageSize.height(); }
     [[nodiscard]] QString errorMessage() const { return m_errorMessage; }
 
-    /// 切换图片或重新打开 Lightbox 前立即清空旧缓冲并销毁原生 HDR 子视口，避免闪现旧图。
     Q_INVOKABLE void prepareForSwitch();
 
 signals:
@@ -122,7 +108,6 @@ signals:
     void renderParamsChanged();
     void viewportStateChanged();
     void loadStateChanged();
-
     void viewportWheelZoom(double stageX, double stageY, double angleDeltaY);
     void viewportPanDelta(double dx, double dy);
     void viewportDoubleClicked();
@@ -134,7 +119,37 @@ protected:
     void itemChange(ItemChange change, const ItemChangeData& value) override;
 
 private:
+    template <typename T>
+    void setRenderParam(T& field, T value) {
+        if (field == value) return;
+        field = value;
+        emit renderParamsChanged();
+        syncNativeHdrViewport();
+        update();
+    }
+    void setFloatRenderParam(float& field, float value, float lo, float hi);
+
+    template <typename T>
+    void setViewportParam(T& field, const T& value, bool triggerUpdate) {
+        if (field == value) return;
+        field = value;
+        emit viewportStateChanged();
+        syncNativeHdrViewport();
+        if (triggerUpdate) update();
+    }
+
+    template <typename T>
+    void setSourceParam(T& field, T value) {
+        if (field == value) return;
+        field = value;
+        emit sourceChanged();
+        if (m_active) scheduleDecode();
+    }
+
+    void cancelActiveHdrWaiter();
+    void applyReadyEntry(HdrPreviewEntry entry);
     void scheduleDecode();
+    void refreshCanvasLut();
     void clearBuffers();
     void releaseSceneGraphTextureAsync();
     void syncNativeHdrViewport();
@@ -159,6 +174,8 @@ private:
     bool m_nativeHdrWindowActive = false;
     std::unique_ptr<HdrViewportWindow> m_hdrViewport;
     std::weak_ptr<HdrRhiTexture> m_liveSgTexture;
+    std::weak_ptr<HdrRhiTexture> m_liveSgGainMapTexture;
+    std::weak_ptr<Lut3DRhiTexture> m_liveSgLutTexture;
 
     QString m_status = QStringLiteral("idle");
     QString m_hdrKind = QStringLiteral("none");
@@ -166,14 +183,25 @@ private:
     float m_maxNits = 1000.0f;
     int m_bitDepth = 8;
     bool m_isHdr = false;
+    int m_colorSpace = 0;  // 0 = ScRgb, 1 = LinearDisplayP3
     QString m_errorMessage;
 
     uint64_t m_requestSeq = 0;
     uint64_t m_textureGeneration = 0;
+    uint64_t m_lutGeneration = 0;
+    bool m_sdrLutActive = false;
+    bool m_hdrLutActive = false;
+    std::shared_ptr<const Lut3DBuffer> m_sdrLutBuffer;
+    std::shared_ptr<const Lut3DBuffer> m_hdrLutBuffer;
     QString m_activeHdrFlightKey;
     std::shared_ptr<std::atomic_bool> m_activeHdrWaiterCancel;
     QSize m_imageSize;
     std::shared_ptr<const HdrPixelBuffer> m_rgba16fBytes;
+    bool m_isGainMapDual = false;
+    std::shared_ptr<const Rgba8Buffer> m_baseRgba8Bytes;
+    QSize m_gainMapSize;
+    std::shared_ptr<const Rgba8Buffer> m_gainMapRgba8Bytes;
+    GainMapShaderParams m_gainMapParams;
 };
 
 }  // namespace miaopic

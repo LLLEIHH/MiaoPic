@@ -1,18 +1,16 @@
 //! `media.exportImage` 宿主 RPC 薄包装：权限/只读校验后委托 [`crate::media::convert::convert_single_image`]。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use serde_json::json;
 
-use crate::error::MiaoError;
-use crate::media::convert::{convert_single_image, ConvertSingleParams};
-
-use super::protocol::{
-    RpcRequest, RpcResponse, RPC_ERR_INTERNAL, RPC_ERR_INVALID_PARAMS, RPC_ERR_IO,
-    RPC_ERR_READ_ONLY,
+use crate::db::pool;
+use crate::media::convert::{
+    convert_single_image, paths_refer_to_same_file, ConvertSingleParams,
 };
-use super::rpc_dispatch::{require_perm, HostRpcContext};
+
+use super::protocol::{RpcRequest, RpcResponse, RPC_ERR_INVALID_PARAMS, RPC_ERR_READ_ONLY};
+use super::rpc_dispatch::{miao_err_to_rpc, parse_params, require_perm, run_rpc, HostRpcContext};
 use super::rpc_handlers::resolve_media_source;
 
 #[derive(Deserialize)]
@@ -43,104 +41,143 @@ struct ExportImageParams {
     overwrite_original: bool,
     #[serde(default)]
     overwrite_confirmed: bool,
+    #[serde(default)]
+    color_space: String,
+    #[serde(default = "default_true")]
+    strip_metadata: bool,
+    #[serde(default)]
+    rotate_degrees: i32,
 }
 
-fn default_export_format() -> String {
-    "webp".to_string()
-}
-fn default_export_quality() -> u8 {
-    88
-}
-fn default_true() -> bool {
-    true
-}
-fn default_tone_map() -> String {
-    "auto".to_string()
-}
+fn default_export_format() -> String { "webp".to_string() }
+fn default_export_quality() -> u8 { 88 }
+fn default_true() -> bool { true }
+fn default_tone_map() -> String { "auto".to_string() }
 
 pub(super) fn handle_media_export_image(ctx: &HostRpcContext<'_>, req: &RpcRequest) -> RpcResponse {
-    if let Err(resp) = require_perm(ctx, req.id, "media:process") {
-        return resp;
-    }
-    if let Err(resp) = require_perm(ctx, req.id, "fs:write") {
-        return resp;
-    }
-    let params: ExportImageParams = match serde_json::from_value(req.params.clone()) {
-        Ok(p) => p,
-        Err(e) => return RpcResponse::err(req.id, RPC_ERR_INVALID_PARAMS, format!("参数错误: {e}")),
-    };
+    run_rpc(req.id, || {
+        require_perm(ctx, req.id, "media:process")?;
+        require_perm(ctx, req.id, "fs:write")?;
+        let p: ExportImageParams = parse_params(req)?;
 
-    if params.overwrite_original {
-        if !params.overwrite_confirmed {
-            return RpcResponse::err(
+        if p.overwrite_original {
+            if !p.overwrite_confirmed {
+                return Err(RpcResponse::err(
+                    req.id,
+                    RPC_ERR_INVALID_PARAMS,
+                    "覆盖原图属于不可撤销操作，必须先完成用户二次确认（overwriteConfirmed=true）",
+                ));
+            }
+            if ctx.read_only {
+                return Err(RpcResponse::err(req.id, RPC_ERR_READ_ONLY, "当前素材库处于只读模式，禁止覆盖原图"));
+            }
+            if p.asset_id.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                require_perm(ctx, req.id, "library:write")?;
+            }
+        }
+
+        let src_path = resolve_media_source(ctx, req.id, p.asset_id.as_deref(), p.source_path.as_deref())?;
+        let output_path = PathBuf::from(p.output_path.trim());
+        if output_path.as_os_str().is_empty() {
+            return Err(RpcResponse::err(req.id, RPC_ERR_INVALID_PARAMS, "outputPath 不能为空"));
+        }
+
+        // 禁止绕过 overwriteOriginal/overwriteConfirmed 直接原地覆写源文件
+        if !p.overwrite_original && paths_refer_to_same_file(&src_path, &output_path) {
+            return Err(RpcResponse::err(
                 req.id,
                 RPC_ERR_INVALID_PARAMS,
-                "覆盖原图属于不可撤销操作，必须先完成用户二次确认（overwriteConfirmed=true）",
-            );
+                "非覆盖模式下输出路径不得指向源文件，如需覆盖请传 overwriteOriginal=true 且 overwriteConfirmed=true",
+            ));
         }
-        if ctx.read_only {
-            return RpcResponse::err(
-                req.id,
-                RPC_ERR_READ_ONLY,
-                "当前素材库处于只读模式，禁止覆盖原图",
-            );
-        }
-        if params.asset_id.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-            if let Err(resp) = require_perm(ctx, req.id, "library:write") {
-                return resp;
+
+        // 数据库与素材库根目录写保护：禁止覆写 library.db(-wal/-shm)，且任何修改库内原图均受只读与 library:write 门控
+        if let Some(db_path) = ctx.db_path {
+            if is_db_or_sidecar_file(&output_path, db_path) {
+                return Err(RpcResponse::err(req.id, RPC_ERR_INVALID_PARAMS, "禁止向素材库数据库文件写入导出图像"));
+            }
+            let roots = list_library_root_paths(db_path);
+            let touches_existing_library_asset =
+                (is_path_within_any_root(&output_path, &roots) && output_path.exists())
+                    || (p.overwrite_original && is_path_within_any_root(&src_path, &roots));
+            if touches_existing_library_asset {
+                if ctx.read_only {
+                    return Err(RpcResponse::err(req.id, RPC_ERR_READ_ONLY, "当前素材库处于只读模式，禁止修改或覆盖库内原图文件"));
+                }
+                require_perm(ctx, req.id, "library:write")?;
+                if !(p.overwrite_original && p.overwrite_confirmed) {
+                    return Err(RpcResponse::err(
+                        req.id,
+                        RPC_ERR_INVALID_PARAMS,
+                        "覆盖素材库内已有文件必须声明 overwriteOriginal=true 且完成用户二次确认（overwriteConfirmed=true）",
+                    ));
+                }
             }
         }
-    }
 
-    let src_path = match resolve_media_source(
-        ctx,
-        req.id,
-        params.asset_id.as_deref(),
-        params.source_path.as_deref(),
-    ) {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-
-    let req_single = ConvertSingleParams {
-        src_path,
-        output_path: PathBuf::from(params.output_path.trim()),
-        asset_id: params.asset_id,
-        format: params.format,
-        quality: params.quality,
-        lossless: params.lossless,
-        max_edge: params.max_edge,
-        hdr_to_sdr: params.hdr_to_sdr,
-        tone_map: params.tone_map,
-        exposure_ev: params.exposure_ev,
-        background_hex: params.background_hex,
-        overwrite_original: params.overwrite_original,
-        overwrite_confirmed: params.overwrite_confirmed,
-    };
-
-    match convert_single_image(&req_single, ctx.db_path, ctx.read_only) {
-        Ok(res) => {
-            if res.mutated_library {
-                ctx.mutated_library.set(true);
-            }
-            RpcResponse::ok(
-                req.id,
-                json!({
-                    "outputPath": res.output_path,
-                    "width": res.width,
-                    "height": res.height,
-                    "bytes": res.bytes,
-                    "format": res.format,
-                    "hdrConverted": res.hdr_converted,
-                    "sourceHdrKind": res.source_hdr_kind,
-                    "toneMapUsed": res.tone_map_used,
-                    "overwritten": res.overwritten,
-                    "removedOriginalPath": res.removed_original_path,
-                }),
-            )
+        let req_single = ConvertSingleParams {
+            src_path,
+            output_path,
+            asset_id: p.asset_id,
+            format: p.format,
+            quality: p.quality,
+            lossless: p.lossless,
+            max_edge: p.max_edge,
+            hdr_to_sdr: p.hdr_to_sdr,
+            tone_map: p.tone_map,
+            exposure_ev: p.exposure_ev,
+            background_hex: p.background_hex,
+            overwrite_original: p.overwrite_original,
+            overwrite_confirmed: p.overwrite_confirmed,
+            color_space: p.color_space,
+            strip_metadata: p.strip_metadata,
+            rotate_degrees: p.rotate_degrees,
+        };
+        let res = convert_single_image(&req_single, ctx.db_path, ctx.read_only)
+            .map_err(|e| miao_err_to_rpc(req.id, e))?;
+        if res.mutated_library {
+            ctx.mutated_library.set(true);
         }
-        Err(MiaoError::InvalidArgs(msg)) => RpcResponse::err(req.id, RPC_ERR_INVALID_PARAMS, msg),
-        Err(MiaoError::IoPermission(msg)) => RpcResponse::err(req.id, RPC_ERR_IO, msg),
-        Err(other) => RpcResponse::err(req.id, RPC_ERR_INTERNAL, other.to_string()),
-    }
+        Ok(res)
+    })
+}
+
+fn is_db_or_sidecar_file(target: &Path, db_path: &Path) -> bool {
+    let base = db_path.to_string_lossy();
+    ["", "-wal", "-shm"]
+        .iter()
+        .any(|suf| paths_refer_to_same_file(target, Path::new(&format!("{base}{suf}"))))
+}
+
+fn list_library_root_paths(db_path: &Path) -> Vec<PathBuf> {
+    pool::with_ro(db_path, |db| {
+        let mut stmt = db.conn().prepare_cached("SELECT root_path FROM library_roots")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.flatten().map(PathBuf::from).collect())
+    })
+    .unwrap_or_default()
+}
+
+fn normalize_path_for_prefix(p: &Path) -> String {
+    let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| {
+        p.parent()
+            .zip(p.file_name())
+            .and_then(|(par, name)| std::fs::canonicalize(par).ok().map(|cp| cp.join(name)))
+            .unwrap_or_else(|| p.to_path_buf())
+    });
+    let s = resolved.to_string_lossy().replace('\\', "/");
+    let trimmed = s.strip_prefix("//?/").unwrap_or(&s).trim_end_matches('/');
+    if cfg!(windows) { trimmed.to_ascii_lowercase() } else { trimmed.to_string() }
+}
+
+fn is_path_within_any_root(path: &Path, roots: &[PathBuf]) -> bool {
+    let p_norm = normalize_path_for_prefix(path);
+    roots.iter().any(|r| {
+        let r_norm = normalize_path_for_prefix(r);
+        !r_norm.is_empty()
+            && (p_norm == r_norm
+                || (p_norm.len() > r_norm.len()
+                    && p_norm.starts_with(&r_norm)
+                    && p_norm.as_bytes().get(r_norm.len()) == Some(&b'/')))
+    })
 }

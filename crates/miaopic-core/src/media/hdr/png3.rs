@@ -1,46 +1,32 @@
-//! PNG 3rd Edition（`cICP` / `mDCV` / `cLLI` + 16-bit）纯 Rust HDR 探测与解码。
-//!
-//! 遵循 W3C PNG 3rd Edition 规范：
-//! - 优先解析 `cICP` 块（`Transfer == 16` PQ ST 2084、`Transfer == 18` HLG、`Transfer == 8` Linear）；
-//! - 同时读取 `mDCV` / `cLLI` 获取真实内容峰白亮度 `max_nits`（用于 BT.2390 精确映射）；
-//! - 对未写 `cICP` 但内嵌 PQ / HLG ICC Profile 的高位深 PNG，额外识别 ICC 描述并按对应 EOTF 解码。
+//! PNG 3rd Edition（`cICP` / `mDCV` / `cLLI` + 16-bit / HDR ICC）纯 Rust 探测与解码。
 
 use std::io::Cursor;
 
-use half::f16;
 use rayon::prelude::*;
 
 use crate::error::{MiaoError, MiaoResult};
 
 use super::math::{
-    hlg_rgb_to_scrgb, mul_mat3, pq_u16_to_scrgb_lut, primaries_to_rec709_matrix,
-    sanitize_f32_for_f16, srgb_to_linear, Cicp, TransferFunction, MAT3_IDENTITY,
+    linearize_transfer, mul_mat3, pq_u16_to_scrgb_lut, primaries_to_rec709_matrix, write_f16_rgba,
+    Cicp, TransferFunction, MAT3_IDENTITY,
 };
 use super::{HdrKind, HdrLinearImage, HdrMetadata};
 
 /// 仅解析 PNG 头部与辅助块（不解压 IDAT），快速判断是否为 HDR PNG 3rd Edition。
 pub fn probe_png_hdr(bytes: &[u8]) -> Option<HdrMetadata> {
-    let decoder = png::Decoder::new(Cursor::new(bytes));
-    let reader = decoder.read_info().ok()?;
+    let reader = png::Decoder::new(Cursor::new(bytes)).read_info().ok()?;
     let info = reader.info();
-    let bit_depth = info.bit_depth as u8;
-    let cicp = extract_cicp(info)?;
-    if !cicp.is_hdr() {
-        return None;
-    }
-    let kind = kind_from_transfer(cicp.transfer);
-    let max_nits = extract_max_nits(info, kind);
+    let cicp = extract_cicp(info).filter(|c| c.is_hdr())?;
+    let kind = HdrKind::from_transfer(cicp.transfer);
     Some(HdrMetadata {
         kind,
-        bit_depth,
+        bit_depth: info.bit_depth as u8,
         profile_label: format!("PNG 3rd ({})", cicp.profile_label()),
-        max_nits,
+        max_nits: extract_max_nits(info),
     })
 }
 
-/// 解码 HDR PNG 3rd Edition 为线性 scRGB `RGBA16F`。
-///
-/// 若 PNG 为常规 SDR（无 HDR `cICP`/ICC），返回 `Ok(None)` 让调用方走常规快路径。
+/// 解码 HDR PNG 3rd Edition 为线性 scRGB `RGBA16F`；普通 SDR 返回 `Ok(None)`。
 pub fn decode_png_hdr(bytes: &[u8]) -> MiaoResult<Option<HdrLinearImage>> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND);
@@ -50,89 +36,58 @@ pub fn decode_png_hdr(bytes: &[u8]) -> MiaoResult<Option<HdrLinearImage>> {
 
     let (cicp, kind, max_nits, bit_depth, width, height) = {
         let info = reader.info();
-        let Some(cicp) = extract_cicp(info) else {
+        let Some(cicp) = extract_cicp(info).filter(|c| c.is_hdr()) else {
             return Ok(None);
         };
-        if !cicp.is_hdr() {
-            return Ok(None);
-        }
-        let kind = kind_from_transfer(cicp.transfer);
-        let max_nits = extract_max_nits(info, kind);
         (
             cicp,
-            kind,
-            max_nits,
+            HdrKind::from_transfer(cicp.transfer),
+            extract_max_nits(info),
             info.bit_depth as u8,
             info.width,
             info.height,
         )
     };
 
+    let pixel_count = crate::media::decode::validate_decode_dims(width, height, "HDR PNG")?;
     let buf_len = reader
         .output_buffer_size()
         .ok_or_else(|| MiaoError::DecodeFailed("PNG 输出缓冲溢出".into()))?;
+    if buf_len > crate::media::decode::MAX_DECODE_ALLOC_BYTES {
+        return Err(MiaoError::DecodeFailed(format!("HDR PNG 输出缓冲超限：{buf_len}")));
+    }
     let mut raw = vec![0u8; buf_len];
     let frame = reader
         .next_frame(&mut raw)
         .map_err(|e| MiaoError::DecodeFailed(format!("PNG 像素解码失败: {e}")))?;
     let data = &raw[..frame.buffer_size()];
-    // EXPAND 变换会将 Indexed/tRNS 展开为 RGB/RGBA，必须使用展开后的 `frame.color_type`
-    let color_type = frame.color_type;
-
-    let pixel_count = (width as usize)
-        .checked_mul(height as usize)
-        .ok_or_else(|| MiaoError::DecodeFailed("PNG 尺寸溢出".into()))?;
-    let is_16bit = frame.bit_depth == png::BitDepth::Sixteen;
+    let (color_type, is_16bit) = (frame.color_type, frame.bit_depth == png::BitDepth::Sixteen);
     let mat = primaries_to_rec709_matrix(cicp.primaries);
     let need_mat = mat != MAT3_IDENTITY;
-    let pq_lut = if cicp.transfer == TransferFunction::Pq {
-        Some(pq_u16_to_scrgb_lut())
-    } else {
-        None
-    };
+    let pq_lut = (cicp.transfer == TransferFunction::Pq).then(pq_u16_to_scrgb_lut);
 
-    // 直接多核并行写入 RGBA16F（免除 4K=132MB 中间 f32 分配，且 16-bit PQ 走 65536 项精确 LUT 查表）
     let mut rgba16f = vec![0u16; pixel_count * 4];
-    let chunk_pixels = 4096usize;
+    const CHUNK_PX: usize = 4096;
     rgba16f
-        .par_chunks_mut(chunk_pixels * 4)
+        .par_chunks_mut(CHUNK_PX * 4)
         .enumerate()
         .for_each(|(chunk_idx, out_slice)| {
-            let start_px = chunk_idx * chunk_pixels;
-            let count = out_slice.len() / 4;
-            for local_i in 0..count {
-                let px_idx = start_px + local_i;
-                let (linear_src, a_n) = if let Some(lut) = pq_lut {
-                    let (r_u16, g_u16, b_u16, a) =
-                        read_raw_u16_pixel(data, px_idx, color_type, is_16bit);
-                    (
-                        [
-                            lut[r_u16 as usize],
-                            lut[g_u16 as usize],
-                            lut[b_u16 as usize],
-                        ],
-                        a,
-                    )
+            let start_px = chunk_idx * CHUNK_PX;
+            for (local_i, dst_px) in out_slice.chunks_exact_mut(4).enumerate() {
+                let (r_u16, g_u16, b_u16, a_n) =
+                    read_png_pixel_u16(data, start_px + local_i, color_type, is_16bit);
+                let linear_src = if let Some(lut) = pq_lut {
+                    [lut[r_u16 as usize], lut[g_u16 as usize], lut[b_u16 as usize]]
                 } else {
-                    let (r_n, g_n, b_n, a) =
-                        read_normalized_pixel(data, px_idx, color_type, is_16bit);
-                    let lin = match cicp.transfer {
-                        TransferFunction::Hlg => hlg_rgb_to_scrgb([r_n, g_n, b_n], cicp.primaries),
-                        TransferFunction::Linear => [r_n, g_n, b_n],
-                        _ => [srgb_to_linear(r_n), srgb_to_linear(g_n), srgb_to_linear(b_n)],
-                    };
-                    (lin, a)
+                    let norm = [
+                        f32::from(r_u16) / 65535.0,
+                        f32::from(g_u16) / 65535.0,
+                        f32::from(b_u16) / 65535.0,
+                    ];
+                    linearize_transfer(norm, cicp.transfer, cicp.primaries)
                 };
-                let mapped = if need_mat {
-                    mul_mat3(&mat, linear_src)
-                } else {
-                    linear_src
-                };
-                let dst = local_i * 4;
-                out_slice[dst] = f16::from_f32(sanitize_f32_for_f16(mapped[0])).to_bits();
-                out_slice[dst + 1] = f16::from_f32(sanitize_f32_for_f16(mapped[1])).to_bits();
-                out_slice[dst + 2] = f16::from_f32(sanitize_f32_for_f16(mapped[2])).to_bits();
-                out_slice[dst + 3] = f16::from_f32(a_n.clamp(0.0, 1.0)).to_bits();
+                let mapped = if need_mat { mul_mat3(&mat, linear_src) } else { linear_src };
+                write_f16_rgba(dst_px, mapped, a_n);
             }
         });
 
@@ -140,20 +95,12 @@ pub fn decode_png_hdr(bytes: &[u8]) -> MiaoResult<Option<HdrLinearImage>> {
         width,
         height,
         kind,
+        color_space: super::LinearColorSpace::ScRgb,
         rgba16f,
         bit_depth,
         max_nits,
         profile_label: format!("PNG 3rd ({})", cicp.profile_label()),
     }))
-}
-
-fn kind_from_transfer(tf: TransferFunction) -> HdrKind {
-    match tf {
-        TransferFunction::Pq => HdrKind::DisplayPQ,
-        TransferFunction::Hlg => HdrKind::DisplayHLG,
-        TransferFunction::Linear => HdrKind::SceneLinear,
-        _ => HdrKind::None,
-    }
 }
 
 fn extract_cicp(info: &png::Info<'_>) -> Option<Cicp> {
@@ -165,16 +112,13 @@ fn extract_cicp(info: &png::Info<'_>) -> Option<Cicp> {
             c.is_video_full_range_image,
         ));
     }
-    // 兜底：部分工具（如旧版 PS/ImageMagick）写 HDR ICC 而未写 cICP（仅解析 cicp / desc 标签，绝不扫原始 LUT）
-    if let Some(icc) = &info.icc_profile {
-        return super::detect_hdr_from_icc_profile(icc);
-    }
-    None
+    info.icc_profile
+        .as_deref()
+        .and_then(super::detect_hdr_from_icc_profile)
 }
 
-fn extract_max_nits(info: &png::Info<'_>, kind: HdrKind) -> f32 {
+fn extract_max_nits(info: &png::Info<'_>) -> f32 {
     if let Some(clli) = info.content_light_level {
-        // PNG 3rd Edition cLLI 单位为 0.0001 cd/m²
         let nits = (clli.max_content_light_level as f32) / 10_000.0;
         if nits > 203.0 {
             return nits.min(10_000.0);
@@ -186,122 +130,43 @@ fn extract_max_nits(info: &png::Info<'_>, kind: HdrKind) -> f32 {
             return nits.min(10_000.0);
         }
     }
-    match kind {
-        HdrKind::DisplayPQ => 1000.0,
-        HdrKind::DisplayHLG => 1000.0,
-        _ => 1000.0,
-    }
+    1000.0
 }
 
 #[inline]
-fn read_raw_u16_pixel(
+fn read_png_pixel_u16(
     data: &[u8],
     pixel_idx: usize,
     color_type: png::ColorType,
     is_16bit: bool,
 ) -> (u16, u16, u16, f32) {
-    let read_u16 = |offset: usize| -> u16 {
+    let rd = |offset: usize, default_u16: u16| -> u16 {
         if is_16bit {
             let b = offset * 2;
-            if b + 1 >= data.len() {
-                return 0;
-            }
-            u16::from_be_bytes([data[b], data[b + 1]])
+            data.get(b..b + 2).map_or(default_u16, |s| u16::from_be_bytes([s[0], s[1]]))
         } else {
-            if offset >= data.len() {
-                return 0;
-            }
-            // 255 * 257 == 65535，8-bit 无损映射到 16-bit LUT 索引
-            u16::from(data[offset]) * 257
+            // 255 * 257 == 65535，8-bit 无损映射到 16-bit 标度
+            data.get(offset).map_or(default_u16, |&v| u16::from(v) * 257)
         }
     };
-    let read_alpha = |offset: usize| -> f32 {
-        if is_16bit {
-            let b = offset * 2;
-            if b + 1 >= data.len() {
-                return 1.0;
-            }
-            f32::from(u16::from_be_bytes([data[b], data[b + 1]])) / 65535.0
-        } else {
-            if offset >= data.len() {
-                return 1.0;
-            }
-            f32::from(data[offset]) / 255.0
-        }
-    };
-
     match color_type {
         png::ColorType::Rgb => {
-            let base = pixel_idx * 3;
-            (read_u16(base), read_u16(base + 1), read_u16(base + 2), 1.0)
+            let b = pixel_idx * 3;
+            (rd(b, 0), rd(b + 1, 0), rd(b + 2, 0), 1.0)
         }
         png::ColorType::Rgba => {
-            let base = pixel_idx * 4;
-            (
-                read_u16(base),
-                read_u16(base + 1),
-                read_u16(base + 2),
-                read_alpha(base + 3),
-            )
+            let b = pixel_idx * 4;
+            (rd(b, 0), rd(b + 1, 0), rd(b + 2, 0), f32::from(rd(b + 3, 65535)) / 65535.0)
         }
         png::ColorType::Grayscale => {
-            let g = read_u16(pixel_idx);
+            let g = rd(pixel_idx, 0);
             (g, g, g, 1.0)
         }
         png::ColorType::GrayscaleAlpha => {
-            let base = pixel_idx * 2;
-            let g = read_u16(base);
-            (g, g, g, read_alpha(base + 1))
+            let b = pixel_idx * 2;
+            let g = rd(b, 0);
+            (g, g, g, f32::from(rd(b + 1, 65535)) / 65535.0)
         }
         png::ColorType::Indexed => (0, 0, 0, 1.0),
-    }
-}
-
-#[inline]
-fn read_normalized_pixel(
-    data: &[u8],
-    pixel_idx: usize,
-    color_type: png::ColorType,
-    is_16bit: bool,
-) -> (f32, f32, f32, f32) {
-    let read_ch = |offset: usize| -> f32 {
-        if is_16bit {
-            let b = offset * 2;
-            if b + 1 >= data.len() {
-                return 0.0;
-            }
-            f32::from(u16::from_be_bytes([data[b], data[b + 1]])) / 65535.0
-        } else {
-            if offset >= data.len() {
-                return 0.0;
-            }
-            f32::from(data[offset]) / 255.0
-        }
-    };
-
-    match color_type {
-        png::ColorType::Rgb => {
-            let base = pixel_idx * 3;
-            (read_ch(base), read_ch(base + 1), read_ch(base + 2), 1.0)
-        }
-        png::ColorType::Rgba => {
-            let base = pixel_idx * 4;
-            (
-                read_ch(base),
-                read_ch(base + 1),
-                read_ch(base + 2),
-                read_ch(base + 3),
-            )
-        }
-        png::ColorType::Grayscale => {
-            let g = read_ch(pixel_idx);
-            (g, g, g, 1.0)
-        }
-        png::ColorType::GrayscaleAlpha => {
-            let base = pixel_idx * 2;
-            let g = read_ch(base);
-            (g, g, g, read_ch(base + 1))
-        }
-        png::ColorType::Indexed => (0.0, 0.0, 0.0, 1.0),
     }
 }

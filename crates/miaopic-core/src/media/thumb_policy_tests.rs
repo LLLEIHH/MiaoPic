@@ -142,5 +142,5 @@ fn webp_config_and_memory_budgets_match_spec() {
     assert_eq!(ThumbTier::Quality.memory_budget_bytes(8 * GIB), 128 * MIB);
     assert_eq!(ThumbTier::Quality.memory_budget_bytes(32 * GIB), 160 * MIB);
     let workers = recommended_worker_threads();
-    assert!((2..=6).contains(&workers), "工作线程数应受控于 2..=6，实测 {workers}");
+    assert!((2..=4).contains(&workers), "前台交互工作线程数应受控于 min(物理核数, 4)，实测 {workers}");
 }

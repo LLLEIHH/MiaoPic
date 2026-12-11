@@ -26,6 +26,10 @@ pub struct PsdBuilder {
     icc: Option<Vec<u8>>,
     /// 额外填充到 Layer and Mask 段的占位字节数（用于验证 seek 跳过大体积图层区）
     extra_layer_padding: usize,
+    /// 是否构建 PSB（version 2，64-bit Layer&Mask + 32-bit RLE 行长表）
+    psb: bool,
+    /// 可选写入 Image Resource ID 1057 (`VersionInfo`) 的 `has_real_merged_data` 标记
+    has_real_merged_data: Option<bool>,
 }
 
 /// 像素数据来源。
@@ -56,6 +60,8 @@ impl PsdBuilder {
             negative_layer_count: false,
             icc: None,
             extra_layer_padding: 0,
+            psb: false,
+            has_real_merged_data: None,
         }
     }
 
@@ -121,6 +127,16 @@ impl PsdBuilder {
         self
     }
 
+    pub fn psb(mut self, yes: bool) -> Self {
+        self.psb = yes;
+        self
+    }
+
+    pub fn has_real_merged_data(mut self, flag: Option<bool>) -> Self {
+        self.has_real_merged_data = flag;
+        self
+    }
+
     /// 生成完整的 PSD 字节流。
     pub fn build(self) -> Vec<u8> {
         let bps = (self.depth as usize) / 8;
@@ -131,7 +147,8 @@ impl PsdBuilder {
 
         // ---------- 1. 文件头 ----------
         out.extend_from_slice(b"8BPS");
-        out.extend_from_slice(&1u16.to_be_bytes()); // version 1
+        let version: u16 = if self.psb { 2 } else { 1 };
+        out.extend_from_slice(&version.to_be_bytes());
         out.extend_from_slice(&[0u8; 6]); // reserved
         out.extend_from_slice(&(channels as u16).to_be_bytes());
         out.extend_from_slice(&self.height.to_be_bytes());
@@ -147,7 +164,6 @@ impl PsdBuilder {
         if let Some(icc) = &self.icc {
             resources.extend_from_slice(b"8BIM");
             resources.extend_from_slice(&1039u16.to_be_bytes());
-            // Pascal 名称：长度 0，总长 1 → 补 1 字节 padding
             resources.push(0);
             resources.push(0);
             resources.extend_from_slice(&(icc.len() as u32).to_be_bytes());
@@ -156,34 +172,42 @@ impl PsdBuilder {
                 resources.push(0);
             }
         }
+        if let Some(merged_flag) = self.has_real_merged_data {
+            resources.extend_from_slice(b"8BIM");
+            resources.extend_from_slice(&1057u16.to_be_bytes());
+            resources.push(0);
+            resources.push(0);
+            let payload: [u8; 6] = [0, 0, 0, 1, u8::from(merged_flag), 0];
+            resources.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            resources.extend_from_slice(&payload);
+        }
         out.extend_from_slice(&(resources.len() as u32).to_be_bytes());
         out.extend_from_slice(&resources);
 
         // ---------- 4. Layer and Mask Information ----------
-        //
-        // 构造足够完整的结构，让 psd crate 也能解析（它需要读 layer_info 头部
-        // 的多个字段，简化过度会触发它的越界 panic）。
-        //
-        // 布局：layer_info_len(u32) + layer_count(i16) + 每层记录 + 通道数据
-        // 这里给 0 层，只需 layer_count = 0 即可，但要让 layer_info_len 覆盖
-        // 后续的「通道数据长度」字段（4 字节）。
         let mut layer = Vec::new();
         let count: i16 = if self.negative_layer_count { -1 } else { 1 };
-        // 0 层时 psd crate 仍会读取 channel image data 长度字段
-        layer.extend_from_slice(&8u32.to_be_bytes()); // layer_info_len
+        if self.psb {
+            layer.extend_from_slice(&8u64.to_be_bytes()); // 64-bit layer_info_len
+        } else {
+            layer.extend_from_slice(&8u32.to_be_bytes()); // 32-bit layer_info_len
+        }
         layer.extend_from_slice(&count.to_be_bytes()); // layer_count
         layer.extend_from_slice(&0u32.to_be_bytes()); // channel image data len
         layer.extend_from_slice(&0u32.to_be_bytes()); // global layer mask len
         if self.extra_layer_padding > 0 {
             layer.resize(layer.len() + self.extra_layer_padding, 0xAB);
         }
-        out.extend_from_slice(&(layer.len() as u32).to_be_bytes());
+        if self.psb {
+            out.extend_from_slice(&(layer.len() as u64).to_be_bytes());
+        } else {
+            out.extend_from_slice(&(layer.len() as u32).to_be_bytes());
+        }
         out.extend_from_slice(&layer);
 
         // ---------- 5. Image Data Section ----------
         out.extend_from_slice(&self.compression.to_be_bytes());
 
-        // 生成各通道平面
         let planes = self.make_planes(pixel_count, bps);
 
         match self.compression {
@@ -193,28 +217,58 @@ impl PsdBuilder {
                 }
             }
             1 => {
-                // 先编码所有行（含 alpha 通道），再写行长度表 + 行数据
                 let row_bytes = self.width as usize * bps;
                 let rows_per_channel = self.height as usize;
                 let mut encoded_rows: Vec<Vec<u8>> = Vec::new();
-
                 for p in &planes {
                     for y in 0..rows_per_channel {
                         let row = &p[y * row_bytes..(y + 1) * row_bytes];
                         encoded_rows.push(packbits_encode(row));
                     }
                 }
-
-                // 行长度表
                 for er in &encoded_rows {
-                    out.extend_from_slice(&(er.len() as u16).to_be_bytes());
+                    if self.psb {
+                        out.extend_from_slice(&(er.len() as u32).to_be_bytes());
+                    } else {
+                        out.extend_from_slice(&(er.len() as u16).to_be_bytes());
+                    }
                 }
-                // 行数据
                 for er in &encoded_rows {
                     out.extend_from_slice(er);
                 }
             }
-            _ => unreachable!("测试构造器只支持 0/1 压缩"),
+            2 | 3 => {
+                use flate2::{write::ZlibEncoder, Compression};
+                use std::io::Write;
+                let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+                let w = self.width as usize;
+                let h = self.height as usize;
+                let row_bytes = w * bps;
+                for p in &planes {
+                    if self.compression == 2 {
+                        enc.write_all(p).unwrap();
+                    } else {
+                        let mut pred = p.clone();
+                        for y in 0..h {
+                            let row = &mut pred[y * row_bytes..(y + 1) * row_bytes];
+                            if bps == 1 {
+                                for x in (1..w).rev() {
+                                    row[x] = row[x].wrapping_sub(row[x - 1]);
+                                }
+                            } else if bps == 2 {
+                                for x in (1..w).rev() {
+                                    let cur = u16::from_be_bytes([row[x * 2], row[x * 2 + 1]]);
+                                    let prev = u16::from_be_bytes([row[(x - 1) * 2], row[(x - 1) * 2 + 1]]);
+                                    row[x * 2..x * 2 + 2].copy_from_slice(&cur.wrapping_sub(prev).to_be_bytes());
+                                }
+                            }
+                        }
+                        enc.write_all(&pred).unwrap();
+                    }
+                }
+                out.extend_from_slice(&enc.finish().unwrap());
+            }
+            _ => unreachable!("测试构造器支持 0/1/2/3 压缩"),
         }
 
         out

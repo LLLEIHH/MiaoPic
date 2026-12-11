@@ -23,9 +23,7 @@ Item {
     }
 
     Flickable {
-        anchors.fill: parent
-        anchors.leftMargin: 12
-        anchors.rightMargin: 12
+        anchors { fill: parent; leftMargin: 12; rightMargin: 12 }
         contentWidth: contentRow.implicitWidth
         contentHeight: height
         clip: true
@@ -36,247 +34,71 @@ Item {
             height: parent.height
             spacing: 8
 
-            // 1. 格式分面（支持多选叠加）
-            MText {
-                text: "格式"
-                color: Theme.textMuted
-                fontSize: Theme.fontSizeXs
-                fontWeight: Theme.weightRegular
-            }
-
-            Repeater {
+            MText { text: "格式"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+            MOptionChipsRow {
+                chipStyle: true; multiSelect: true
                 model: [
-                    { id: "png", label: "PNG" },
-                    { id: "jpg", label: "JPG" },
-                    { id: "webp", label: "WEBP" },
-                    { id: "psd", label: "PSD" },
-                    { id: "svg", label: "SVG" },
-                    { id: "hdr", label: "HDR" },
-                    { id: "raw", label: "RAW" }
+                    { id: "png", label: "PNG" }, { id: "jpg", label: "JPG" }, { id: "webp", label: "WEBP" },
+                    { id: "psd", label: "PSD" }, { id: "svg", label: "SVG" }, { id: "hdr", label: "HDR" }, { id: "raw", label: "RAW" }
                 ]
-                delegate: Rectangle {
-                    id: fmtChip
-                    required property var modelData
-                    readonly property string extId: String(fmtChip.modelData.id)
-                    readonly property bool active: LibraryController.filterExtensions.indexOf(extId) >= 0
-
-                    implicitWidth: fmtLbl.implicitWidth + 14
-                    implicitHeight: 26
-                    radius: Theme.radiusXs
-                    color: fmtChip.active ? Theme.accentSoft : (fmtMouse.containsMouse ? Theme.bgHover : Theme.bgChip)
-                    border.width: 1
-                    border.color: fmtChip.active ? Theme.accentRing : Theme.borderSubtle
-
-                    MText {
-                        id: fmtLbl
-                        anchors.centerIn: parent
-                        text: String(fmtChip.modelData.label)
-                        color: fmtChip.active ? Theme.accentText : Theme.textBody
-                        fontSize: Theme.fontSizeXs
-                        fontWeight: fmtChip.active ? Theme.weightEmphasis : Theme.weightRegular
-                    }
-
-                    MouseArea {
-                        id: fmtMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: LibraryController.toggleExtensionFilter(fmtChip.extId)
-                    }
-                }
+                selectedValues: LibraryController.filterExtensions
+                onSelected: (v) => LibraryController.toggleExtensionFilter(String(v))
             }
 
             Rectangle { implicitWidth: 1; implicitHeight: 16; color: Theme.borderSubtle }
 
-            // 2. 画幅形态分面
-            MText {
-                text: "画幅"
-                color: Theme.textMuted
-                fontSize: Theme.fontSizeXs
-                fontWeight: Theme.weightRegular
-            }
-
-            Repeater {
+            MText { text: "画幅"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+            MOptionChipsRow {
+                chipStyle: true
                 model: [
-                    { id: "landscape", label: "横版" },
-                    { id: "portrait", label: "竖版" },
-                    { id: "square", label: "方形" },
-                    { id: "ultrawide", label: "超宽" },
-                    { id: "tall", label: "长图" }
+                    { id: "landscape", label: "横版" }, { id: "portrait", label: "竖版" },
+                    { id: "square", label: "方形" }, { id: "ultrawide", label: "超宽" }, { id: "tall", label: "长图" }
                 ]
-                delegate: Rectangle {
-                    id: shapeChip
-                    required property var modelData
-                    readonly property string sid: String(shapeChip.modelData.id)
-                    readonly property bool active: LibraryController.filterOrientation === sid
+                currentValue: LibraryController.filterOrientation
+                onSelected: (v) => LibraryController.setFilterOrientation(String(v))
+            }
 
-                    implicitWidth: shapeLbl.implicitWidth + 14
-                    implicitHeight: 26
-                    radius: Theme.radiusXs
-                    color: shapeChip.active ? Theme.accentSoft : (shapeMouse.containsMouse ? Theme.bgHover : Theme.bgChip)
-                    border.width: 1
-                    border.color: shapeChip.active ? Theme.accentRing : Theme.borderSubtle
+            Rectangle { implicitWidth: 1; implicitHeight: 16; color: Theme.borderSubtle }
 
-                    MText {
-                        id: shapeLbl
-                        anchors.centerIn: parent
-                        text: String(shapeChip.modelData.label)
-                        color: shapeChip.active ? Theme.accentText : Theme.textBody
-                        fontSize: Theme.fontSizeXs
-                        fontWeight: shapeChip.active ? Theme.weightEmphasis : Theme.weightRegular
-                    }
+            MText { text: "分辨率"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+            MOptionChipsRow {
+                chipStyle: true
+                model: [{ px: 3840, label: "4K+" }, { px: 2048, label: "2K+" }, { px: 1280, label: "HD+" }]
+                currentValue: LibraryController.filterMinWidth
+                onSelected: (v) => LibraryController.setFilterMinWidth(Number(v))
+            }
 
-                    MouseArea {
-                        id: shapeMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: LibraryController.setFilterOrientation(shapeChip.sid)
-                    }
+            Rectangle { implicitWidth: 1; implicitHeight: 16; color: Theme.borderSubtle }
+
+            MOptionChipsRow {
+                chipStyle: true; multiSelect: true
+                model: [{ id: "hdr", label: "真 HDR" }, { id: "cmyk", label: "CMYK" }]
+                selectedValues: {
+                    const out = []
+                    if (LibraryController.filterOnlyHdr) out.push("hdr")
+                    if (LibraryController.filterColorMode === "CMYK") out.push("cmyk")
+                    return out
+                }
+                onSelected: (v) => {
+                    if (String(v) === "hdr") LibraryController.setFilterOnlyHdr(!LibraryController.filterOnlyHdr)
+                    else LibraryController.setFilterColorMode("CMYK")
                 }
             }
 
             Rectangle { implicitWidth: 1; implicitHeight: 16; color: Theme.borderSubtle }
 
-            // 3. 分辨率档位
-            MText {
-                text: "分辨率"
-                color: Theme.textMuted
-                fontSize: Theme.fontSizeXs
-                fontWeight: Theme.weightRegular
-            }
-
-            Repeater {
-                model: [
-                    { px: 3840, label: "4K+" },
-                    { px: 2048, label: "2K+" },
-                    { px: 1280, label: "HD+" }
-                ]
-                delegate: Rectangle {
-                    id: resChip
-                    required property var modelData
-                    readonly property int minPx: Number(resChip.modelData.px)
-                    readonly property bool active: LibraryController.filterMinWidth === minPx
-
-                    implicitWidth: resLbl.implicitWidth + 14
-                    implicitHeight: 26
-                    radius: Theme.radiusXs
-                    color: resChip.active ? Theme.accentSoft : (resMouse.containsMouse ? Theme.bgHover : Theme.bgChip)
-                    border.width: 1
-                    border.color: resChip.active ? Theme.accentRing : Theme.borderSubtle
-
-                    MText {
-                        id: resLbl
-                        anchors.centerIn: parent
-                        text: String(resChip.modelData.label)
-                        color: resChip.active ? Theme.accentText : Theme.textBody
-                        fontSize: Theme.fontSizeXs
-                        fontWeight: resChip.active ? Theme.weightEmphasis : Theme.weightRegular
-                    }
-
-                    MouseArea {
-                        id: resMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: LibraryController.setFilterMinWidth(resChip.minPx)
-                    }
-                }
-            }
-
-            Rectangle { implicitWidth: 1; implicitHeight: 16; color: Theme.borderSubtle }
-
-            // 4. 动态范围与专业色彩空间
-            Rectangle {
-                implicitWidth: hdrOnlyLbl.implicitWidth + 14
-                implicitHeight: 26
-                radius: Theme.radiusXs
-                color: LibraryController.filterOnlyHdr ? Theme.accentSoft : (hdrOnlyMouse.containsMouse ? Theme.bgHover : Theme.bgChip)
-                border.width: 1
-                border.color: LibraryController.filterOnlyHdr ? Theme.accentRing : Theme.borderSubtle
-
-                MText {
-                    id: hdrOnlyLbl
-                    anchors.centerIn: parent
-                    text: "真 HDR"
-                    color: LibraryController.filterOnlyHdr ? Theme.accentText : Theme.textBody
-                    fontSize: Theme.fontSizeXs
-                    fontWeight: LibraryController.filterOnlyHdr ? Theme.weightEmphasis : Theme.weightRegular
-                }
-                MouseArea {
-                    id: hdrOnlyMouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: LibraryController.setFilterOnlyHdr(!LibraryController.filterOnlyHdr)
-                }
-            }
-
-            Rectangle {
-                implicitWidth: cmykLbl.implicitWidth + 14
-                implicitHeight: 26
-                radius: Theme.radiusXs
-                color: LibraryController.filterColorMode === "CMYK" ? Theme.accentSoft : (cmykMouse.containsMouse ? Theme.bgHover : Theme.bgChip)
-                border.width: 1
-                border.color: LibraryController.filterColorMode === "CMYK" ? Theme.accentRing : Theme.borderSubtle
-
-                MText {
-                    id: cmykLbl
-                    anchors.centerIn: parent
-                    text: "CMYK"
-                    color: LibraryController.filterColorMode === "CMYK" ? Theme.accentText : Theme.textBody
-                    fontSize: Theme.fontSizeXs
-                    fontWeight: LibraryController.filterColorMode === "CMYK" ? Theme.weightEmphasis : Theme.weightRegular
-                }
-                MouseArea {
-                    id: cmykMouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: LibraryController.setFilterColorMode("CMYK")
-                }
-            }
-
-            Rectangle { implicitWidth: 1; implicitHeight: 16; color: Theme.borderSubtle }
-
-            // 5. 星级快速筛选
-            Repeater {
+            MOptionChipsRow {
+                chipStyle: true; chipHeight: 24
                 model: [3, 4, 5]
-                delegate: Rectangle {
-                    id: rateChip
-                    required property int modelData
-                    readonly property bool active: LibraryController.minRating === rateChip.modelData
-
-                    implicitWidth: rateLbl.implicitWidth + 12
-                    implicitHeight: 24
-                    radius: Theme.radiusXs
-                    color: rateChip.active ? Theme.accentSoft : (rateMouse.containsMouse ? Theme.bgHover : Theme.bgChip)
-                    border.width: 1
-                    border.color: rateChip.active ? Theme.accentRing : Theme.borderSubtle
-
-                    MText {
-                        id: rateLbl
-                        anchors.centerIn: parent
-                        text: "≥" + rateChip.modelData + "★"
-                        color: rateChip.active ? Theme.accentText : Theme.textBody
-                        fontSize: Theme.fontSizeXs
-                        fontWeight: rateChip.active ? Theme.weightEmphasis : Theme.weightRegular
-                    }
-                    MouseArea {
-                        id: rateMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: LibraryController.setMinRating(rateChip.active ? 0 : rateChip.modelData)
-                    }
-                }
+                labelPrefix: "≥"; labelSuffix: "★"
+                currentValue: LibraryController.minRating
+                onSelected: (v) => { const n = Number(v); LibraryController.setMinRating(LibraryController.minRating === n ? 0 : n) }
             }
 
             MButton {
                 visible: LibraryController.activeFacetCount > 0
                 text: "重置 (" + LibraryController.activeFacetCount + ")"
-                compact: true
-                variant: "ghost"
+                compact: true; variant: "ghost"
                 onClicked: LibraryController.clearVisualFacets()
             }
         }

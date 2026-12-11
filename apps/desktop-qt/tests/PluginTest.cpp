@@ -47,7 +47,7 @@ private slots:
 
         miaopic::PluginController plugins(nullptr);
         plugins.initialize(&engine, &library, &organize, &shell);
-        QTRY_VERIFY_WITH_TIMEOUT(plugins.plugins().size() >= 2, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(plugins.plugins().size() >= 1, 5000);
 
         // 检查检查器动作与多选菜单动作均已从官方 manifest 注入
         QVERIFY(!plugins.inspectorActions().isEmpty());
@@ -176,7 +176,7 @@ private slots:
             plugins.importPlugin(pyExampleDir, true);
             QTRY_COMPARE_WITH_TIMEOUT(importSpy.count(), 1, 5000);
             QCOMPARE(importSpy.at(0).at(0).toBool(), true);
-            QTRY_VERIFY_WITH_TIMEOUT(plugins.plugins().size() >= 3, 5000);
+            QTRY_VERIFY_WITH_TIMEOUT(plugins.plugins().size() >= 2, 5000);
 
             // 若导入后检测到 Python 运行时就绪，直接运行并验证自定义 metaLabels 映射
             const QVariantMap importRep = importSpy.at(0).at(1).toMap();

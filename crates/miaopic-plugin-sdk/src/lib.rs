@@ -32,7 +32,7 @@ pub use client::HostClient;
 pub use types::{
     ActionOutcome, AssetCard, AssetDetail, AssetMetaItem, AssetMetaPatch, AssetQueryParams,
     AssetQueryResult, AssignMode, FolderCreated, FolderNode, FolderRef, HostInfo, KvEntry,
-    MagickStatus, MediaExportParams, MediaExportResult, MediaProbeInfo, MetaEntry, PaletteSwatch,
+    MediaExportParams, MediaExportResult, MediaProbeInfo, MetaEntry, PaletteSwatch,
     SdkError, TagInfo, TagRef, JSONRPC_VERSION, RPC_ERR_CANCELLED, RPC_ERR_INTERNAL,
     RPC_ERR_INVALID_PARAMS, RPC_ERR_INVALID_REQUEST, RPC_ERR_IO, RPC_ERR_METHOD_NOT_FOUND,
     RPC_ERR_NOT_FOUND, RPC_ERR_PARSE, RPC_ERR_PERMISSION_DENIED, RPC_ERR_READ_ONLY,

@@ -164,7 +164,7 @@ acme.my-plugin/
 | `library:write` | **高（写库）** | `library.updateAssetMeta`（星标/备注/来源/标签）、`library.assignFolders`、`library.createFolder` |
 | `meta:write`（同义 `metadata:write`） | 中 | `meta.setAssetMeta`、`meta.deleteAssetMeta`（仅限写入本插件命名空间） |
 | `kv:write` | 低 | `kv.set`、`kv.delete`、`kv.get`、`kv.list`（仅限本插件隔离 KV） |
-| `media:process` | 中 | `media.probe`、`media.extractColors`、`media.exportImage`、`media.magickStatus`、`media.configureMagick` |
+| `media:process` | 中 | `media.probe`、`media.extractColors`、`media.exportImage` |
 | `search:extend` | 低 | 注册 `contributes.searchFields` 至 Omni-Bar 指令检索 |
 | `fs:read` | 中 | 配合 `media.*` 使用外部 `sourcePath` 参数 |
 | `fs:write` | **高（写盘）** | 配合 `media.exportImage` 写出转码/缩放后的图像文件 |
@@ -479,8 +479,6 @@ Python 运行时还会自动注入 `PYTHONIOENCODING=utf-8`、`PYTHONUTF8=1`、`
 | `media.probe` | `media:process` + (`library:read` 或 `fs:read`) | `{ assetId? , sourcePath? }` | `{ format, width, height, aspectRatio, fileSize, supportsAlpha }` |
 | `media.extractColors` | `media:process` + (`library:read` 或 `fs:read`) | `{ assetId? , sourcePath? }` | `[{ rank, hex, labL, labA, labB, ratio }]` |
 | `media.exportImage` | `media:process` + `fs:write` + (`library:read` 或 `fs:read`；覆盖素材库原图时另需 `library:write`) | `{ assetId?, sourcePath?, outputPath, format?: "webp"\|"jpg"\|"png"\|"bmp"\|"tiff"\|"gif"\|"avif"\|"heic"\|"jxl"\|"ico", quality?: 1..100, lossless?: bool, maxEdge?: u32, hdrToSdr?: bool, toneMap?: "auto"\|"agx"\|"bt2390"\|"aces"\|"reinhard"\|"clamp", exposureEv?: -4..4, backgroundHex?: "#FFFFFF", overwriteOriginal?: bool, overwriteConfirmed?: bool }` | `{ outputPath, width, height, bytes, format, hdrConverted, sourceHdrKind, toneMapUsed, overwritten, removedOriginalPath }` |
-| `media.magickStatus` | `media:process` | `{}` | `{ available, binPath, source, configDir, maxConcurrency }` |
-| `media.configureMagick` | `media:process` | `{ userPath?, maxConcurrency? }` | 同 `media.magickStatus` |
 
 ### 6.4 单向通知帧（无 `id`，宿主不回复）
 
@@ -592,7 +590,7 @@ python v3/sdk/tools/miaopic_plugin_cli.py test-rpc ./my-plugin `
 - 99% 是因为插件或第三方库向 `stdout` 输出了非 JSON 文本（例如 `print("debug")` 或库警告信息）。请把所有日志重定向至 `stderr`。
 
 **Q3：为什么导入提示与官方插件 ID 冲突？**
-- 为防止第三方包劫持内置 EXIF/AI 与 ImageMagick 插件，宿主禁止使用与官方插件相同的 `id`。请为第三方插件采用独立的反向域名或组织前缀（如 `yourname.my-tool`）。
+- 为防止第三方包劫持官方内置插件（如 EXIF/AI 解析），宿主禁止使用与官方插件相同的 `id`。请为第三方插件采用独立的反向域名或组织前缀（如 `yourname.my-tool`）。
 
 **Q4：卸载第三方插件会删除本地素材图片吗？**
 - 绝对不会。卸载仅删除用户插件目录中的 `<plugin.id>/` 文件夹，并清理当前素材库 `plugin_kv` 与 `plugin_asset_meta` 表中属于该插件的隔离记录，绝不触碰原图文件。

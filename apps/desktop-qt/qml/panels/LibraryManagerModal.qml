@@ -30,12 +30,8 @@ MModal {
     FolderDialog {
         id: openLibPicker
         title: "选择已有素材库文件夹"
-        onAccepted: {
-            SyncController.openLibraryFromDir(selectedFolder.toString())
-            managerModal.closed()
-        }
+        onAccepted: { SyncController.openLibraryFromDir(selectedFolder.toString()); managerModal.closed() }
     }
-
     FolderDialog {
         id: createLibPicker
         title: "选择新建托管素材库的存放目录"
@@ -46,7 +42,6 @@ MModal {
             managerModal.closed()
         }
     }
-
     FolderDialog {
         id: createIndexedLibPicker
         title: "选择索引素材库的保存文件夹（文件夹名即为素材库名）"
@@ -56,7 +51,6 @@ MModal {
             managerModal.closed()
         }
     }
-
     FolderDialog {
         id: joinNasLibPicker
         title: "选择 NAS 共享素材文件夹（多人同时读写，保留真实目录结构）"
@@ -82,10 +76,7 @@ MModal {
 
             ColumnLayout {
                 id: curCol
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.top: parent.top
-                anchors.margins: 10
+                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
                 spacing: 8
 
                 RowLayout {
@@ -93,15 +84,10 @@ MModal {
                     spacing: 8
 
                     Rectangle {
-                        implicitWidth: 9
-                        implicitHeight: 9
-                        radius: 5
-                        color: {
-                            if (!LibraryController.libraryOpen) return Theme.textMuted
-                            if (LibraryController.offlineRootCount > 0) return Theme.statusBusy
-                            if (LibraryController.readOnly) return Theme.accent
-                            return Theme.statusOk
-                        }
+                        implicitWidth: 9; implicitHeight: 9; radius: 5
+                        color: !LibraryController.libraryOpen ? Theme.textMuted
+                             : (LibraryController.offlineRootCount > 0 ? Theme.statusBusy
+                             : (LibraryController.readOnly ? Theme.accent : Theme.statusOk))
                     }
 
                     MText {
@@ -114,25 +100,10 @@ MModal {
                     }
 
                     MPill {
-                        visible: LibraryController.readOnly
-                        label: "只读"
-                        active: true
-                    }
-
-                    MPill {
-                        visible: !LibraryController.readOnly && SyncController.isNasShared
-                        label: "NAS 共享库"
-                        active: true
-                    }
-
-                    MPill {
-                        visible: !LibraryController.readOnly && SyncController.isManagedLibrary
-                        label: "托管库"
-                    }
-
-                    MPill {
-                        visible: !LibraryController.readOnly && !SyncController.isManagedLibrary && !SyncController.isNasShared
-                        label: "索引库"
+                        label: LibraryController.readOnly ? "只读"
+                             : (SyncController.isNasShared ? "NAS 共享库"
+                             : (SyncController.isManagedLibrary ? "托管库" : "索引库"))
+                        active: LibraryController.readOnly || SyncController.isNasShared
                     }
                 }
 
@@ -146,7 +117,6 @@ MModal {
                                 ? ("  ·  " + LibraryController.lastCheckpointSummary) : ""))
                     color: Theme.textMuted
                     fontSize: Theme.fontSizeXs
-                    fontWeight: Theme.weightRegular
                     elideRight: true
                 }
 
@@ -155,42 +125,24 @@ MModal {
                     spacing: 8
 
                     MButton {
-                        text: "导入素材"
-                        compact: true
-                        variant: "primary"
+                        text: "导入素材"; compact: true; variant: "primary"
                         enabled: LibraryController.libraryOpen && !LibraryController.readOnly
-                        onClicked: {
-                            managerModal.openImportModal()
-                            managerModal.closed()
-                        }
+                        onClicked: { managerModal.openImportModal(); managerModal.closed() }
                     }
-
                     MButton {
                         visible: SyncController.syncSupported && !LibraryController.readOnly
-                        text: SyncController.syncing ? "同步中…" : "立即同步"
-                        compact: true
+                        text: SyncController.syncing ? "同步中…" : "立即同步"; compact: true
                         enabled: !SyncController.syncing
                         onClicked: SyncController.syncNow()
                     }
-
                     MButton {
-                        text: "同步配置"
-                        compact: true
-                        onClicked: {
-                            managerModal.openSyncModal()
-                            managerModal.closed()
-                        }
+                        text: "同步配置"; compact: true
+                        onClicked: { managerModal.openSyncModal(); managerModal.closed() }
                     }
-
                     MButton {
-                        text: "刷新与离线检测"
-                        compact: true
-                        onClicked: {
-                            LibraryController.refreshOffline(true)
-                            LibraryController.refreshSnapshot()
-                        }
+                        text: "刷新与离线检测"; compact: true
+                        onClicked: { LibraryController.refreshOffline(true); LibraryController.refreshSnapshot() }
                     }
-
                     Item { Layout.fillWidth: true }
                 }
             }
@@ -237,9 +189,7 @@ MModal {
                             border.color: libRow.isCur ? Theme.accent : Theme.borderSubtle
 
                             RowLayout {
-                                anchors.fill: parent
-                                anchors.leftMargin: 10
-                                anchors.rightMargin: 8
+                                anchors { fill: parent; leftMargin: 10; rightMargin: 8 }
                                 spacing: 8
 
                                 ColumnLayout {
@@ -258,7 +208,6 @@ MModal {
                                             fontWeight: libRow.isCur ? Theme.weightEmphasis : Theme.weightRegular
                                             elideRight: true
                                         }
-
                                         MPill {
                                             visible: libRow.modelData.isNasShared === true
                                             label: "NAS"
@@ -271,31 +220,24 @@ MModal {
                                         text: String(libRow.modelData.dirPath || "")
                                         color: Theme.textMuted
                                         fontSize: Theme.fontSizeXs
-                                        fontWeight: Theme.weightRegular
                                         elideRight: true
                                     }
                                 }
 
                                 MIconButton {
                                     visible: !libRow.isCur
-                                    iconText: "✕"
-                                    tooltipText: "从最近列表移除"
-                                    buttonSize: 26
-                                    iconSize: 14
+                                    iconText: "✕"; tooltipText: "从最近列表移除"
+                                    buttonSize: 26; iconSize: 14
                                     onClicked: SyncController.removeRecentLibrary(libRow.rowDb)
                                 }
                             }
 
                             MouseArea {
                                 id: libRowMouse
-                                anchors.fill: parent
-                                anchors.rightMargin: libRow.isCur ? 0 : 32
+                                anchors { fill: parent; rightMargin: libRow.isCur ? 0 : 32 }
                                 hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
-                                onClicked: {
-                                    SyncController.switchLibrary(libRow.rowDb)
-                                    managerModal.closed()
-                                }
+                                onClicked: { SyncController.switchLibrary(libRow.rowDb); managerModal.closed() }
                             }
                         }
                     }
@@ -305,7 +247,6 @@ MModal {
                         text: "暂无历史素材库记录"
                         color: Theme.textMuted
                         fontSize: Theme.fontSizeXs
-                        fontWeight: Theme.weightRegular
                     }
                 }
             }
@@ -317,52 +258,26 @@ MModal {
             Layout.fillWidth: true
             spacing: 6
 
-            Rectangle {
-                Layout.fillWidth: true
-                implicitHeight: 32
-                radius: Theme.radiusSm
-                color: Theme.bgCanvas
-                border.width: 1
-                border.color: newLibInput.activeFocus ? Theme.accent : Theme.borderSubtle
-
-                TextInput {
-                    id: newLibInput
-                    anchors.fill: parent
-                    anchors.leftMargin: 10
-                    anchors.rightMargin: 10
-                    verticalAlignment: TextInput.AlignVCenter
-                    Binding {
-                        target: newLibInput
-                        property: "text"
-                        value: managerModal.newLibName
-                        when: !newLibInput.activeFocus
-                        restoreMode: Binding.RestoreNone
-                    }
-                    onTextEdited: managerModal.newLibName = text
-                    selectByMouse: true
-                    color: Theme.textBody
-                    selectionColor: Theme.textSelectionBg
-                    selectedTextColor: Theme.textSelectionFg
-                    font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontSizeMd
-                    font.variableAxes: Theme.fontAxesRegular
-                    clip: true
-
-                    MText {
-                        anchors.verticalCenter: parent.verticalCenter
-                        visible: managerModal.newLibName.length === 0
-                        text: "输入新托管素材库名称..."
-                        color: Theme.textMuted
-                        fontSize: Theme.fontSizeXs
-                        fontWeight: Theme.weightRegular
-                    }
+            MTextField {
+                id: newLibInput
+                fieldHeight: 32
+                sidePadding: 10
+                fontSize: Theme.fontSizeMd
+                bgColor: Theme.bgCanvas
+                textColor: Theme.textBody
+                placeholder: "输入新托管素材库名称..."
+                onEdited: (t) => managerModal.newLibName = t
+                Binding {
+                    target: newLibInput
+                    property: "text"
+                    value: managerModal.newLibName
+                    when: !newLibInput.inputFocused
+                    restoreMode: Binding.RestoreNone
                 }
             }
 
             MButton {
-                text: "选择存放目录…"
-                compact: true
-                variant: "primary"
+                text: "选择存放目录…"; compact: true; variant: "primary"
                 onClicked: createLibPicker.open()
             }
         }
@@ -375,45 +290,33 @@ MModal {
             columnSpacing: 10
             rowSpacing: 10
 
-            MButton {
-                Layout.fillWidth: true
-                Layout.minimumWidth: 0
-                Layout.preferredHeight: 36
-                leftPadding: 14
-                rightPadding: 14
-                text: "连接 NAS 共享库（多人协作）"
-                onClicked: joinNasLibPicker.open()
-            }
+            Repeater {
+                model: [
+                    { id: "nas", text: "连接 NAS 共享库（多人协作）" },
+                    { id: "open", text: "打开已有库…" },
+                    { id: "indexed", text: "新建索引素材库" },
+                    { id: "managed", text: "" }
+                ]
+                delegate: MButton {
+                    id: gridActBtn
+                    required property var modelData
+                    readonly property bool isManagedBtn: gridActBtn.modelData.id === "managed"
 
-            MButton {
-                Layout.fillWidth: true
-                Layout.minimumWidth: 0
-                Layout.preferredHeight: 36
-                leftPadding: 14
-                rightPadding: 14
-                text: "打开已有库…"
-                onClicked: openLibPicker.open()
-            }
-
-            MButton {
-                Layout.fillWidth: true
-                Layout.minimumWidth: 0
-                Layout.preferredHeight: 36
-                leftPadding: 14
-                rightPadding: 14
-                text: "新建索引素材库"
-                onClicked: createIndexedLibPicker.open()
-            }
-
-            MButton {
-                Layout.fillWidth: true
-                Layout.minimumWidth: 0
-                Layout.preferredHeight: 36
-                leftPadding: 14
-                rightPadding: 14
-                text: managerModal.creatingNew ? "取消新建" : "新建托管素材库"
-                variant: managerModal.creatingNew ? "ghost" : "default"
-                onClicked: managerModal.creatingNew = !managerModal.creatingNew
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    Layout.preferredHeight: 36
+                    leftPadding: 14
+                    rightPadding: 14
+                    text: isManagedBtn ? (managerModal.creatingNew ? "取消新建" : "新建托管素材库") : String(gridActBtn.modelData.text)
+                    variant: (isManagedBtn && managerModal.creatingNew) ? "ghost" : "default"
+                    onClicked: {
+                        const actId = String(gridActBtn.modelData.id)
+                        if (actId === "nas") joinNasLibPicker.open()
+                        else if (actId === "open") openLibPicker.open()
+                        else if (actId === "indexed") createIndexedLibPicker.open()
+                        else managerModal.creatingNew = !managerModal.creatingNew
+                    }
+                }
             }
         }
     }

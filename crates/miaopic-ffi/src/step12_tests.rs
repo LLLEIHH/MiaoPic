@@ -329,10 +329,6 @@ fn eagle_import_clipboard_offline_relocate_and_watcher_flow() {
         assert_eq!(wc, MiaoFfiErrorCode::Ok, "{wm}");
         assert_eq!(serde_json::from_str::<Value>(&wj).unwrap()["started"].as_array().unwrap().len(), 1);
 
-        let (stc, _, stj) = take_res(miaopic_watcher_status(eng));
-        assert_eq!(stc, MiaoFfiErrorCode::Ok);
-        assert_eq!(serde_json::from_str::<Value>(&stj).unwrap()["slots"].as_array().unwrap().len(), 1);
-
         let (wstop, _, wstopj) = take_res(miaopic_watcher_stop_all(eng));
         assert_eq!(wstop, MiaoFfiErrorCode::Ok);
         assert_eq!(serde_json::from_str::<Value>(&wstopj).unwrap()["stoppedCount"], 1);

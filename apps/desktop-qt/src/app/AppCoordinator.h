@@ -8,6 +8,7 @@
 #include "controllers/AppShellController.h"
 #include "controllers/AssetContextController.h"
 #include "controllers/BoardController.h"
+#include "controllers/ColorController.h"
 #include "controllers/EngineController.h"
 #include "controllers/ImportController.h"
 #include "controllers/LibraryController.h"
@@ -63,6 +64,7 @@ public:
 
     [[nodiscard]] AppShellController& appShell() noexcept { return m_appShellController; }
     [[nodiscard]] HdrDisplayMonitor& hdrMonitor() noexcept { return m_hdrDisplayMonitor; }
+    [[nodiscard]] ColorController& colorCtrl() noexcept { return m_colorController; }
     [[nodiscard]] EngineController& engine() noexcept { return m_engineController; }
     [[nodiscard]] MediaLabController& mediaLab() noexcept { return m_mediaLabController; }
     [[nodiscard]] LibraryController& library() noexcept { return m_libraryController; }
@@ -79,14 +81,14 @@ public:
     [[nodiscard]] StudioController& studio() noexcept { return m_studioController; }
 
 private:
-    void registerSingletons();
-    static void resetSingletons();
+    void bindSingletons(bool active);
     void syncThumbConfig();
     void triggerBgPregenIfEnabled();
 
     // 声明顺序决定析构反序：底层基础设施先构造、最后析构
     AppShellController m_appShellController;
     HdrDisplayMonitor m_hdrDisplayMonitor;
+    ColorController m_colorController;
     EngineController m_engineController;
     MediaLabController m_mediaLabController;
     LibraryController m_libraryController;

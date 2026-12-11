@@ -12,6 +12,8 @@
 
 #include <cstdint>
 
+#include "controllers/ControllerCommon.h"
+
 namespace miaopic {
 
 class AppShellController;
@@ -34,7 +36,7 @@ class PluginController : public QObject {
     Q_PROPERTY(QVariantList previewBarActions READ previewBarActions NOTIFY pluginsChanged)
     Q_PROPERTY(QVariantList searchFields READ searchFields NOTIFY pluginsChanged)
     Q_PROPERTY(QVariantList activeAssetMeta READ activeAssetMeta NOTIFY activeAssetMetaChanged)
-    Q_PROPERTY(QVariantMap magickStatus READ magickStatus NOTIFY magickStatusChanged)
+    Q_PROPERTY(QVariantMap l3CodecStatus READ l3CodecStatus NOTIFY l3CodecStatusChanged)
     Q_PROPERTY(bool running READ running NOTIFY runningChanged)
     Q_PROPERTY(QString runningPluginId READ runningPluginId NOTIFY runningChanged)
     Q_PROPERTY(bool importing READ importing NOTIFY importingChanged)
@@ -46,8 +48,7 @@ public:
     explicit PluginController(QObject* parent);
     ~PluginController() override = default;
 
-    static void setSingletonInstance(PluginController* instance);
-    static PluginController* create(QQmlEngine* qmlEngine, QJSEngine* jsEngine);
+    MIAOPIC_QML_SINGLETON(PluginController);
 
     void initialize(EngineController* engineCtrl, LibraryController* libraryCtrl,
                     OrganizeController* organizeCtrl, AppShellController* shellCtrl);
@@ -65,7 +66,8 @@ public:
                                const QString& placement = QString());
     Q_INVOKABLE void cancelRunningAction();
     Q_INVOKABLE void setPluginEnabled(const QString& pluginId, bool enabled);
-    Q_INVOKABLE void configureMagick(const QString& userPath, int maxConcurrency = 2);
+    Q_INVOKABLE void refreshL3Codecs();
+    Q_INVOKABLE void openL3CodecsDir();
     Q_INVOKABLE void cleanupPluginData(const QString& pluginId);
 
     // 导入预检 / 导入安装 / 卸载 / 声明式设置 / 目录操作
@@ -74,12 +76,16 @@ public:
     Q_INVOKABLE void uninstallPlugin(const QString& pluginId, bool cleanupData = true);
     Q_INVOKABLE void savePluginSettings(const QString& pluginId, const QVariantMap& settings);
     Q_INVOKABLE void openUserPluginsDir();
-    Q_INVOKABLE QString urlToLocalPath(const QUrl& url) const;
+    Q_INVOKABLE QString urlToLocalPath(const QUrl& url) const { return AppPaths::urlToNativePath(url); }
 
     Q_INVOKABLE QVariantList contextMenuActionsFor(const QStringList& extensions,
                                                    int selectionCount) const;
-    Q_INVOKABLE QVariantList inspectorActionsFor(const QString& extension) const;
-    Q_INVOKABLE QVariantList previewBarActionsFor(const QString& extension) const;
+    Q_INVOKABLE QVariantList inspectorActionsFor(const QString& ext) const {
+        return filterActionsByExt(m_inspectorActions, ext);
+    }
+    Q_INVOKABLE QVariantList previewBarActionsFor(const QString& ext) const {
+        return filterActionsByExt(m_previewBarActions, ext);
+    }
 
     [[nodiscard]] QVariantList plugins() const { return m_plugins; }
     [[nodiscard]] QVariantList inspectorActions() const { return m_inspectorActions; }
@@ -88,7 +94,7 @@ public:
     [[nodiscard]] QVariantList previewBarActions() const { return m_previewBarActions; }
     [[nodiscard]] QVariantList searchFields() const { return m_searchFields; }
     [[nodiscard]] QVariantList activeAssetMeta() const { return m_activeAssetMeta; }
-    [[nodiscard]] QVariantMap magickStatus() const { return m_magickStatus; }
+    [[nodiscard]] QVariantMap l3CodecStatus() const { return m_l3CodecStatus; }
     [[nodiscard]] bool running() const noexcept { return m_running; }
     [[nodiscard]] QString runningPluginId() const { return m_runningPluginId; }
     [[nodiscard]] bool importing() const noexcept { return m_importing; }
@@ -99,7 +105,7 @@ public:
 signals:
     void pluginsChanged();
     void activeAssetMetaChanged();
-    void magickStatusChanged();
+    void l3CodecStatusChanged();
     void runningChanged();
     void importingChanged();
     void lastSummaryChanged();
@@ -122,7 +128,6 @@ private:
     void setImporting(bool value);
     void showToast(const QString& text, const QString& tone = QStringLiteral("info"));
     [[nodiscard]] QString currentDbPath() const;
-    [[nodiscard]] QString resolveLocalPathInput(const QString& pathOrUrl) const;
     [[nodiscard]] QString pluginDataDirFor(const QString& pluginId) const;
     [[nodiscard]] QString resolveMetaLabel(const QString& key) const;
     [[nodiscard]] QJsonObject baseRootsPayload() const;
@@ -130,8 +135,6 @@ private:
                                                   const QString& extension) const;
     [[nodiscard]] QVariantMap findActionMeta(const QString& pluginId, const QString& actionId,
                                              QVariantMap* outSettings) const;
-
-    static PluginController* s_instance;
 
     EngineController* m_engine = nullptr;
     LibraryController* m_library = nullptr;
@@ -155,8 +158,9 @@ private:
     QVariantList m_previewBarActions;
     QVariantList m_searchFields;
     QVariantList m_activeAssetMeta;
-    QVariantMap m_magickStatus;
+    QVariantMap m_l3CodecStatus;
     QString m_metaAssetId;
+    uint64_t m_listReqSeq = 0;
     uint64_t m_metaReqSeq = 0;
     uint64_t m_runningReqId = 0;
     bool m_running = false;

@@ -1,7 +1,4 @@
 //! 缩略图系统总控引擎 FFI 桥接（多级 LIFO 调度 + 原子取消 + 预乘 Alpha 零拷贝 + 懒升级回调）。
-//!
-//! 按 `cache_root` 维护独立的 `Arc<ThumbEngine>` 实例，既保证桌面主程序全局共享单池，
-//! 又确保多线程单元测试各自隔离临时缓存目录互不干扰。
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CString};
@@ -12,39 +9,28 @@ use miaopic_core::media::{
     DisplayTier, ThumbEngine, ThumbEngineConfig, ThumbPriority, ThumbRequest, ThumbResolveOutput,
     ThumbTier, ThumbUpgradeEvent, DEFAULT_DISK_QUOTA_MB,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
-use crate::error::{
-    ffi_catch_unwind, into_c_string, MiaoFfiErrorCode, MiaoFfiResult,
-};
+use crate::error::{into_c_string, MiaoFfiErrorCode, MiaoFfiResult};
+use crate::ffi_util::{ffi_try, json_ok, opt_cstr, opt_path, parse_req, req_cstr, req_path};
 use crate::media::MiaoFfiImageResult;
 use crate::runtime::MiaoFfiEventCallback;
 
-/// 异步缩略图请求入参（C ABI 稳定布局）。
 #[repr(C)]
 pub struct MiaoFfiThumbRequest {
     pub asset_id: *const c_char,
     pub source_path: *const c_char,
     pub cache_root: *const c_char,
-    /// 可选已知原图 BLAKE3 哈希（NAS 协作模式用于直接命中 L2.5 共享缩略图，传空则按需现算）
     pub known_file_hash: *const c_char,
-    /// 目标像素桶（384 / 512 / 768 / 1024）
     pub bucket: u32,
-    /// `0 = Speed`，`1 = Quality`
     pub tier: u8,
-    /// `0 = S`，`1 = M`，`2 = L`，`3 = XL`
     pub display_tier: u8,
-    /// `0 = High (LIFO)`，`1 = Medium (FIFO)`，`2 = Low`
     pub priority: u8,
-    /// `0` 为常规缩略图；`> 0` 为质量档静止高清 LOD 目标物理长边
     pub lod_max_edge: u32,
-    /// 可选 QML 离散 `sourceSize`（如 256px 胶片条）
     pub requested_edge: u32,
-    /// 若为 `true`（高速滚动期），仅允许读内存 LRU 或本机 SSD 已有 WebP 缓存，绝不读取原图解码
     pub cache_only: bool,
 }
 
-/// 异步缩略图完成回调（在 Rust 工作线程触发，所有权完整移交给 C++ 侧）。
 pub type MiaoFfiThumbCallback = Option<
     extern "C" fn(task_id: u64, result: MiaoFfiImageResult, user_data: *mut c_void),
 >;
@@ -59,6 +45,7 @@ struct ThumbRegistryState {
     engines: HashMap<PathBuf, Arc<ThumbEngine>>,
     default_config: ThumbEngineConfig,
     upgrade_cb: Option<UpgradeCallbackSlot>,
+    epoch: u64,
 }
 
 fn registry() -> &'static RwLock<ThumbRegistryState> {
@@ -68,11 +55,11 @@ fn registry() -> &'static RwLock<ThumbRegistryState> {
             engines: HashMap::new(),
             default_config: ThumbEngineConfig::default(),
             upgrade_cb: None,
+            epoch: 0,
         })
     })
 }
 
-/// 仅串行化同目录首次 `ThumbEngine::new` 初始化，绝不阻塞热路径 `registry().read()`。
 fn engine_init_lock() -> &'static Mutex<()> {
     static INIT: OnceLock<Mutex<()>> = OnceLock::new();
     INIT.get_or_init(|| Mutex::new(()))
@@ -80,8 +67,7 @@ fn engine_init_lock() -> &'static Mutex<()> {
 
 fn get_existing_engine(cache_root: &Path) -> Option<Arc<ThumbEngine>> {
     let key = normalize_cache_key(cache_root);
-    let reg = registry().read().unwrap_or_else(|p| p.into_inner());
-    reg.engines.get(&key).cloned()
+    registry().read().unwrap_or_else(|p| p.into_inner()).engines.get(&key).cloned()
 }
 
 pub(crate) fn get_or_create_engine_for_cache(cache_root: &Path) -> Option<Arc<ThumbEngine>> {
@@ -90,133 +76,104 @@ pub(crate) fn get_or_create_engine_for_cache(cache_root: &Path) -> Option<Arc<Th
 
 fn build_upgrade_listener(slot: UpgradeCallbackSlot) -> miaopic_core::media::thumb_engine::UpgradeListener {
     Arc::new(move |ev: ThumbUpgradeEvent| {
-        let Some(func) = slot.cb else {
-            return;
-        };
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct UpgradePayload<'a> {
-            asset_id: &'a str,
-            bucket: u32,
-            tier: &'a str,
-            thumb_width: u32,
-            thumb_height: u32,
-            is_cropped: bool,
-        }
-        let payload = UpgradePayload {
-            asset_id: &ev.asset_id,
-            bucket: ev.bucket,
-            tier: ev.tier.as_str(),
-            thumb_width: ev.thumb_width,
-            thumb_height: ev.thumb_height,
-            is_cropped: ev.is_cropped,
-        };
-        if let Ok(json) = serde_json::to_string(&payload) {
-            if let (Ok(ev_c), Ok(json_c)) = (CString::new("thumb:upgraded"), CString::new(json)) {
-                func(ev_c.as_ptr(), json_c.as_ptr(), slot.user_data as *mut c_void);
-            }
+        let Some(func) = slot.cb else { return };
+        let json = serde_json::json!({
+            "assetId": ev.asset_id,
+            "bucket": ev.bucket,
+            "tier": ev.tier.as_str(),
+            "thumbWidth": ev.thumb_width,
+            "thumbHeight": ev.thumb_height,
+            "isCropped": ev.is_cropped,
+        })
+        .to_string();
+        if let (Ok(ev_c), Ok(json_c)) = (CString::new("thumb:upgraded"), CString::new(json)) {
+            func(ev_c.as_ptr(), json_c.as_ptr(), slot.user_data as *mut c_void);
         }
     })
 }
 
-fn get_or_create_engine(cache_root: &Path) -> Result<Arc<ThumbEngine>, MiaoFfiResult> {
-    let key = normalize_cache_key(cache_root);
-    {
-        let reg = registry().read().unwrap_or_else(|p| p.into_inner());
-        if let Some(existing) = reg.engines.get(&key) {
-            return Ok(Arc::clone(existing));
-        }
+fn insert_new_engine(key: PathBuf, init_epoch: u64, engine: Arc<ThumbEngine>) -> Result<Arc<ThumbEngine>, MiaoFfiResult> {
+    let mut reg = registry().write().unwrap_or_else(|p| p.into_inner());
+    if reg.epoch != init_epoch {
+        drop(reg);
+        engine.set_upgrade_listener(None);
+        engine.shutdown();
+        return Err(MiaoFfiResult::err(MiaoFfiErrorCode::Cancelled, "缩略图引擎正在关闭或释放，已中止并发初始化"));
     }
-    let _init_guard = engine_init_lock().lock().unwrap_or_else(|p| p.into_inner());
-    let (default_cfg, upgrade_cb) = {
-        let reg = registry().read().unwrap_or_else(|p| p.into_inner());
-        if let Some(existing) = reg.engines.get(&key) {
-            return Ok(Arc::clone(existing));
-        }
-        (reg.default_config.clone(), reg.upgrade_cb)
-    };
-    let engine = ThumbEngine::new(&key, default_cfg)
-        .map_err(|e| MiaoFfiResult::from_core_error(&e))?;
-    if let Some(slot) = upgrade_cb {
+    if let Some(slot) = reg.upgrade_cb {
         engine.set_upgrade_listener(Some(build_upgrade_listener(slot)));
     }
-    let mut reg = registry().write().unwrap_or_else(|p| p.into_inner());
     reg.engines.insert(key, Arc::clone(&engine));
     Ok(engine)
 }
 
-/// 初始化或热更新缩略图引擎配置（切换性能档/质量档严禁清空既有缓存）。
-pub(crate) unsafe fn configure_impl(
+fn get_or_create_engine(cache_root: &Path) -> Result<Arc<ThumbEngine>, MiaoFfiResult> {
+    let key = normalize_cache_key(cache_root);
+    if let Some(existing) = registry().read().unwrap_or_else(|p| p.into_inner()).engines.get(&key) {
+        return Ok(Arc::clone(existing));
+    }
+    let _init_guard = engine_init_lock().lock().unwrap_or_else(|p| p.into_inner());
+    let (default_cfg, init_epoch) = {
+        let reg = registry().read().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = reg.engines.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+        (reg.default_config.clone(), reg.epoch)
+    };
+    let engine = ThumbEngine::new(&key, default_cfg).map_err(|e| MiaoFfiResult::from_core_error(&e))?;
+    insert_new_engine(key, init_epoch, engine)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_thumb_configure(
     cache_root: *const c_char,
     tier: u8,
     display_tier: u8,
     disk_quota_mb: u64,
     sync_thumbs_dir: *const c_char,
 ) -> MiaoFfiResult {
-    ffi_catch_unwind(|| {
-        let root = match req_path(cache_root, "cache_root") {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        let sync_dir = match opt_path(sync_thumbs_dir, "sync_thumbs_dir") {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
+    ffi_try(|| {
+        let root = req_path(cache_root, "cache_root")?;
+        let sync_dir = opt_path(sync_thumbs_dir, "sync_thumbs_dir")?;
         let cfg = ThumbEngineConfig {
             tier: ThumbTier::from_u8(tier),
             display_tier: DisplayTier::from_u8(display_tier),
             max_dpr: 1.5,
-            disk_quota_mb: if disk_quota_mb == 0 {
-                DEFAULT_DISK_QUOTA_MB
-            } else {
-                disk_quota_mb
-            },
+            disk_quota_mb: if disk_quota_mb == 0 { DEFAULT_DISK_QUOTA_MB } else { disk_quota_mb },
             sync_thumbs_dir: sync_dir,
         };
-
         let key = normalize_cache_key(&root);
-        let existing_eng = {
+        let existing = {
             let mut reg = registry().write().unwrap_or_else(|p| p.into_inner());
             reg.default_config = cfg.clone();
             reg.engines.get(&key).cloned()
         };
-        if let Some(eng) = existing_eng {
+        if let Some(eng) = existing {
             eng.reconfigure(cfg);
-            return MiaoFfiResult::ok();
+            return Ok(MiaoFfiResult::ok());
         }
         let _init_guard = engine_init_lock().lock().unwrap_or_else(|p| p.into_inner());
-        let (recheck_eng, upgrade_cb) = {
+        let (recheck, init_epoch) = {
             let reg = registry().read().unwrap_or_else(|p| p.into_inner());
-            (reg.engines.get(&key).cloned(), reg.upgrade_cb)
+            (reg.engines.get(&key).cloned(), reg.epoch)
         };
-        if let Some(eng) = recheck_eng {
+        if let Some(eng) = recheck {
             eng.reconfigure(cfg);
-            return MiaoFfiResult::ok();
+            return Ok(MiaoFfiResult::ok());
         }
-        match ThumbEngine::new(&key, cfg) {
-            Ok(eng) => {
-                if let Some(slot) = upgrade_cb {
-                    eng.set_upgrade_listener(Some(build_upgrade_listener(slot)));
-                }
-                let mut reg = registry().write().unwrap_or_else(|p| p.into_inner());
-                reg.engines.insert(key, eng);
-                MiaoFfiResult::ok()
-            }
-            Err(e) => MiaoFfiResult::from_core_error(&e),
-        }
+        let eng = ThumbEngine::new(&key, cfg).map_err(|e| MiaoFfiResult::from_core_error(&e))?;
+        insert_new_engine(key, init_epoch, eng)?;
+        Ok(MiaoFfiResult::ok())
     })
 }
 
-/// 注册全局 `thumb:upgraded` 懒升级回调（传 `None` 可安全解绑）。
-pub(crate) unsafe fn set_upgrade_callback_impl(
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_thumb_set_upgrade_callback(
     callback: MiaoFfiEventCallback,
     user_data: *mut c_void,
 ) -> MiaoFfiResult {
-    ffi_catch_unwind(|| {
-        let slot = callback.map(|_| UpgradeCallbackSlot {
-            cb: callback,
-            user_data: user_data as usize,
-        });
+    ffi_try(|| {
+        let slot = callback.map(|_| UpgradeCallbackSlot { cb: callback, user_data: user_data as usize });
         let engines: Vec<Arc<ThumbEngine>> = {
             let mut reg = registry().write().unwrap_or_else(|p| p.into_inner());
             reg.upgrade_cb = slot;
@@ -225,122 +182,114 @@ pub(crate) unsafe fn set_upgrade_callback_impl(
         for eng in engines {
             eng.set_upgrade_listener(slot.map(build_upgrade_listener));
         }
-        MiaoFfiResult::ok()
+        Ok(MiaoFfiResult::ok())
     })
 }
 
-/// 0ms 纯内存同步探测 Rust 内存 LRU，命中时零拷贝返回 `QImage::Format_RGBA8888_Premultiplied` 缓冲；
-/// 未命中时返回 `status.code = Ok` 且 `rgba_ptr = null`（绝不在 GUI 主线程创建引擎、打开 SQLite 或派生线程池）。
-pub(crate) unsafe fn try_mem_hit_impl(req: MiaoFfiThumbRequest) -> MiaoFfiImageResult {
-    let inner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let parsed = match parse_request(&req) {
-            Ok(p) => p,
-            Err(e) => return MiaoFfiImageResult::from_error(e),
-        };
-        let (cache_root, thumb_req) = parsed;
-        let Some(engine) = get_existing_engine(&cache_root) else {
-            return MiaoFfiImageResult::empty_miss();
-        };
-        match engine.try_memory_hit(&thumb_req) {
-            Some(out) => pack_thumb_output(out),
-            None => MiaoFfiImageResult::empty_miss(),
+fn get_existing_engine_by_str(cache_root_str: &str) -> Option<Arc<ThumbEngine>> {
+    let reg = registry().read().unwrap_or_else(|p| p.into_inner());
+    if reg.engines.is_empty() {
+        return None;
+    }
+    if reg.engines.len() == 1 {
+        let (k, eng) = reg.engines.iter().next()?;
+        if path_matches_cache_key(cache_root_str, k) {
+            return Some(Arc::clone(eng));
         }
-    }));
-    match inner {
-        Ok(res) => res,
-        Err(_) => MiaoFfiImageResult::from_error(MiaoFfiResult::err(
-            MiaoFfiErrorCode::Unknown,
-            "try_mem_hit 内部发生 panic",
-        )),
+    }
+    reg.engines.get(&normalize_cache_key(Path::new(cache_root_str))).cloned()
+}
+
+fn path_matches_cache_key(raw: &str, normalized_key: &Path) -> bool {
+    let Some(key_str) = normalized_key.to_str() else { return false };
+    #[cfg(windows)]
+    {
+        let trimmed = raw.trim_end_matches(['\\', '/']);
+        let a = if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' { raw } else { trimmed };
+        a.len() == key_str.len()
+            && a.bytes().zip(key_str.bytes()).all(|(x, y)| {
+                (if x == b'/' { b'\\' } else { x.to_ascii_lowercase() }) == y
+            })
+    }
+    #[cfg(not(windows))]
+    {
+        let trimmed = if raw.len() > 1 { raw.trim_end_matches('/') } else { raw };
+        trimmed == key_str
     }
 }
 
-/// 向 Rust 多级 LIFO 调度器投递异步缩略图解码请求，返回任务 ID（0 表示参数错误并已同步回调）。
-///
-/// 全程零同步磁盘/网络 `exists()`，已包裹 `catch_unwind`，并通过 `submit_async_with_id` 消除 `task_id` 竞态。
-pub(crate) unsafe fn submit_async_impl(
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_thumb_try_mem_hit(req: MiaoFfiThumbRequest) -> MiaoFfiImageResult {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let asset_id = match req_str_borrowed(req.asset_id, "asset_id") {
+            Ok(s) => s,
+            Err(e) => return MiaoFfiImageResult::from_error(e),
+        };
+        let cache_root = match req_str_borrowed(req.cache_root, "cache_root") {
+            Ok(s) => s,
+            Err(e) => return MiaoFfiImageResult::from_error(e),
+        };
+        let Some(engine) = get_existing_engine_by_str(cache_root) else {
+            return MiaoFfiImageResult::empty_miss();
+        };
+        match engine.try_memory_hit_borrowed(asset_id, req.bucket, ThumbTier::from_u8(req.tier), req.lod_max_edge, req.requested_edge) {
+            Some(out) => pack_thumb_output(out, true),
+            None => MiaoFfiImageResult::empty_miss(),
+        }
+    }))
+    .unwrap_or_else(|_| {
+        MiaoFfiImageResult::from_error(MiaoFfiResult::err(MiaoFfiErrorCode::Unknown, "try_mem_hit 内部发生 panic"))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_thumb_submit_async(
     req: MiaoFfiThumbRequest,
     callback: MiaoFfiThumbCallback,
     user_data: *mut c_void,
 ) -> u64 {
-    let Some(cb) = callback else {
-        return 0;
-    };
+    let Some(cb) = callback else { return 0 };
     let ud = user_data as usize;
-    let inner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let (cache_root, thumb_req) = match parse_request(&req) {
             Ok(p) => p,
-            Err(e) => {
-                cb(0, MiaoFfiImageResult::from_error(e), ud as *mut c_void);
-                return 0;
-            }
+            Err(e) => { cb(0, MiaoFfiImageResult::from_error(e), ud as *mut c_void); return 0; }
         };
         let engine = match get_or_create_engine(&cache_root) {
             Ok(e) => e,
-            Err(e) => {
-                cb(0, MiaoFfiImageResult::from_error(e), ud as *mut c_void);
-                return 0;
-            }
+            Err(e) => { cb(0, MiaoFfiImageResult::from_error(e), ud as *mut c_void); return 0; }
         };
-
         engine.submit_async_with_id(thumb_req, move |tid, res| {
-            let ffi_res = match res {
-                Ok(out) => pack_thumb_output(out),
+            let ffi_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match res {
+                Ok(out) => pack_thumb_output(out, false),
                 Err(err) => MiaoFfiImageResult::from_error(MiaoFfiResult::from_core_error(&err)),
-            };
+            }))
+            .unwrap_or_else(|_| {
+                MiaoFfiImageResult::from_error(MiaoFfiResult::err(MiaoFfiErrorCode::Unknown, "pack_thumb_output 内部发生 panic"))
+            });
             cb(tid, ffi_res, ud as *mut c_void);
         })
-    }));
-    match inner {
-        Ok(tid) => tid,
-        Err(_) => {
-            cb(
-                0,
-                MiaoFfiImageResult::from_error(MiaoFfiResult::err(
-                    MiaoFfiErrorCode::Unknown,
-                    "submit_async 内部发生 panic",
-                )),
-                ud as *mut c_void,
-            );
-            0
-        }
-    }
+    }))
+    .unwrap_or_else(|_| {
+        cb(0, MiaoFfiImageResult::from_error(MiaoFfiResult::err(MiaoFfiErrorCode::Unknown, "submit_async 内部发生 panic")), ud as *mut c_void);
+        0
+    })
 }
 
-/// 置位指定异步缩略图任务的原子取消令牌（已包裹 `catch_unwind` 防跨 ABI panic）。
-pub(crate) unsafe fn cancel_impl(cache_root: *const c_char, task_id: u64) -> bool {
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_thumb_cancel(cache_root: *const c_char, task_id: u64) -> bool {
     if task_id == 0 {
         return false;
     }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let Ok(root) = req_path(cache_root, "cache_root") else {
-            return false;
-        };
-        get_existing_engine(&root).is_some_and(|eng| eng.cancel(task_id))
+        req_path(cache_root, "cache_root")
+            .ok()
+            .and_then(|root| get_existing_engine(&root))
+            .is_some_and(|eng| eng.cancel(task_id))
     }))
     .unwrap_or(false)
 }
 
-/// 失效单个素材在内存 LRU 与 SQLite `thumb_cache` 中的缓存记录。
-pub(crate) unsafe fn invalidate_asset_impl(
-    cache_root: *const c_char,
-    asset_id: *const c_char,
-) -> MiaoFfiResult {
-    ffi_catch_unwind(|| {
-        let root = match req_path(cache_root, "cache_root") {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        let aid = match req_str(asset_id, "asset_id") {
-            Ok(s) => s,
-            Err(e) => return e,
-        };
-        invalidate_assets_for_cache(&root, &[aid]);
-        MiaoFfiResult::ok()
-    })
-}
-
-/// 供内部操作（如右键「重建缩略图」）批量失效内存 LRU 与 SQLite `thumb_cache` 记录。
 pub(crate) fn invalidate_assets_for_cache(cache_root: &Path, asset_ids: &[String]) {
     if let Some(eng) = get_existing_engine(cache_root) {
         for aid in asset_ids {
@@ -352,280 +301,155 @@ pub(crate) fn invalidate_assets_for_cache(cache_root: &Path, asset_ids: &[String
     }
 }
 
-/// 查询缩略图引擎全景统计（JSON）。
-pub(crate) unsafe fn stats_impl(cache_root: *const c_char) -> MiaoFfiResult {
-    ffi_catch_unwind(|| {
-        let root = match req_path(cache_root, "cache_root") {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        let engine = match get_or_create_engine(&root) {
-            Ok(e) => e,
-            Err(e) => return e,
-        };
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_thumb_stats(cache_root: *const c_char) -> MiaoFfiResult {
+    ffi_try(|| {
+        let engine = get_or_create_engine(&req_path(cache_root, "cache_root")?)?;
         let st = engine.stats();
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct StatsPayload {
-            file_count: u64,
-            total_bytes: u64,
-            disk_quota_mb: u64,
-            memory_entries: usize,
-            memory_bytes: usize,
-            memory_budget_bytes: usize,
-            worker_count: usize,
-            pending_high: usize,
-            pending_medium: usize,
-            pending_low: usize,
-            nas_hydrated: u64,
-            nas_uploaded: u64,
-            prewarm_active: bool,
-            prewarm_done: u64,
-            prewarm_total: u64,
-            pregen_active: bool,
-            pregen_paused: bool,
-            pregen_quota_reached: bool,
-            pregen_done: u64,
-            pregen_generated: u64,
-            pregen_total: u64,
-            tier: &'static str,
-            display_tier: &'static str,
-        }
-        let payload = StatsPayload {
-            file_count: st.disk.file_count,
-            total_bytes: st.disk.total_bytes,
-            disk_quota_mb: st.disk_quota_mb,
-            memory_entries: st.memory.entries,
-            memory_bytes: st.memory.used_bytes,
-            memory_budget_bytes: st.memory.max_bytes,
-            worker_count: st.scheduler.worker_count,
-            pending_high: st.scheduler.pending_high,
-            pending_medium: st.scheduler.pending_medium,
-            pending_low: st.scheduler.pending_low,
-            nas_hydrated: st.shared.nas_hydrated,
-            nas_uploaded: st.shared.nas_uploaded,
-            prewarm_active: st.shared.prewarm_active,
-            prewarm_done: st.shared.prewarm_done,
-            prewarm_total: st.shared.prewarm_total,
-            pregen_active: st.pregen.active,
-            pregen_paused: st.pregen.paused,
-            pregen_quota_reached: st.pregen.quota_reached,
-            pregen_done: st.pregen.done,
-            pregen_generated: st.pregen.generated,
-            pregen_total: st.pregen.total,
-            tier: st.tier.as_str(),
-            display_tier: st.display_tier.as_str(),
-        };
-        match serde_json::to_string(&payload) {
-            Ok(json) => MiaoFfiResult::ok_json(json),
-            Err(e) => MiaoFfiResult::err(MiaoFfiErrorCode::Unknown, format!("序列化失败: {e}")),
-        }
+        Ok(json_ok(&serde_json::json!({
+            "fileCount": st.disk.file_count,
+            "totalBytes": st.disk.total_bytes,
+            "diskQuotaMb": st.disk_quota_mb,
+            "memoryEntries": st.memory.entries,
+            "memoryBytes": st.memory.used_bytes,
+            "memoryBudgetBytes": st.memory.max_bytes,
+            "workerCount": st.scheduler.worker_count,
+            "pendingHigh": st.scheduler.pending_high,
+            "pendingMedium": st.scheduler.pending_medium,
+            "pendingLow": st.scheduler.pending_low,
+            "nasHydrated": st.shared.nas_hydrated,
+            "nasUploaded": st.shared.nas_uploaded,
+            "prewarmActive": st.shared.prewarm_active,
+            "prewarmDone": st.shared.prewarm_done,
+            "prewarmTotal": st.shared.prewarm_total,
+            "pregenActive": st.pregen.active,
+            "pregenPaused": st.pregen.paused,
+            "pregenQuotaReached": st.pregen.quota_reached,
+            "pregenDone": st.pregen.done,
+            "pregenGenerated": st.pregen.generated,
+            "pregenTotal": st.pregen.total,
+            "tier": st.tier.as_str(),
+            "displayTier": st.display_tier.as_str(),
+        })))
     })
 }
 
-/// 立即按指定配额（MB）执行磁盘 LRU 清理。
-pub(crate) unsafe fn evict_now_impl(cache_root: *const c_char, quota_mb: u64) -> MiaoFfiResult {
-    ffi_catch_unwind(|| {
-        let root = match req_path(cache_root, "cache_root") {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        let engine = match get_or_create_engine(&root) {
-            Ok(e) => e,
-            Err(e) => return e,
-        };
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_thumb_evict_now(cache_root: *const c_char, quota_mb: u64) -> MiaoFfiResult {
+    ffi_try(|| {
+        let engine = get_or_create_engine(&req_path(cache_root, "cache_root")?)?;
         match engine.evict_to_quota(quota_mb) {
-            Ok(rep) => {
-                let json = serde_json::json!({
-                    "evictedFiles": rep.evicted_files,
-                    "freedBytes": rep.freed_bytes,
-                    "remainingBytes": rep.remaining_bytes,
-                })
-                .to_string();
-                MiaoFfiResult::ok_json(json)
-            }
-            Err(e) => MiaoFfiResult::from_core_error(&e),
+            Ok(rep) => Ok(json_ok(&serde_json::json!({
+                "evictedFiles": rep.evicted_files,
+                "freedBytes": rep.freed_bytes,
+                "remainingBytes": rep.remaining_bytes,
+            }))),
+            Err(e) => Err(MiaoFfiResult::from_core_error(&e)),
         }
     })
 }
 
-/// 用户主动清空全部本地缩略图缓存（内存 LRU + 磁盘 `thumbs/` + SQLite 表）。
-pub(crate) unsafe fn clear_all_impl(cache_root: *const c_char) -> MiaoFfiResult {
-    ffi_catch_unwind(|| {
-        let root = match req_path(cache_root, "cache_root") {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        let engine = match get_or_create_engine(&root) {
-            Ok(e) => e,
-            Err(e) => return e,
-        };
-        match engine.clear_all() {
-            Ok(()) => MiaoFfiResult::ok(),
-            Err(e) => MiaoFfiResult::from_core_error(&e),
-        }
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_thumb_clear_all(cache_root: *const c_char) -> MiaoFfiResult {
+    ffi_try(|| {
+        let engine = get_or_create_engine(&req_path(cache_root, "cache_root")?)?;
+        engine.clear_all().map_err(|e| MiaoFfiResult::from_core_error(&e))?;
+        Ok(MiaoFfiResult::ok())
     })
 }
 
-/// 启动受本机配额（70%）约束的后台低并发 NAS 共享缩略图预热。
-pub(crate) unsafe fn start_nas_prewarm_impl(
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_thumb_start_nas_prewarm(
     cache_root: *const c_char,
     db_path: *const c_char,
     nas_sync_dir: *const c_char,
 ) -> MiaoFfiResult {
-    ffi_catch_unwind(|| {
-        let root = match req_path(cache_root, "cache_root") {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        let db = match req_path(db_path, "db_path") {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        let sync_dir = match req_path(nas_sync_dir, "nas_sync_dir") {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        let engine = match get_or_create_engine(&root) {
-            Ok(e) => e,
-            Err(e) => return e,
-        };
-        engine.start_nas_prewarm(db, sync_dir);
-        MiaoFfiResult::ok()
+    ffi_try(|| {
+        let engine = get_or_create_engine(&req_path(cache_root, "cache_root")?)?;
+        engine.start_nas_prewarm(req_path(db_path, "db_path")?, req_path(nas_sync_dir, "nas_sync_dir")?);
+        Ok(MiaoFfiResult::ok())
     })
 }
 
-/// 取消正在运行的后台 NAS 共享缩略图预热。
-pub(crate) unsafe fn cancel_nas_prewarm_impl(cache_root: *const c_char) -> MiaoFfiResult {
-    ffi_catch_unwind(|| {
-        let root = match req_path(cache_root, "cache_root") {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        if let Some(eng) = get_existing_engine(&root) {
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_thumb_cancel_nas_prewarm(cache_root: *const c_char) -> MiaoFfiResult {
+    ffi_try(|| {
+        if let Some(eng) = get_existing_engine(&req_path(cache_root, "cache_root")?) {
             eng.cancel_nas_prewarm();
         }
-        MiaoFfiResult::ok()
+        Ok(MiaoFfiResult::ok())
     })
 }
 
-/// 启动单线程低优先级后台缩略图预生成（受 85% 磁盘配额约束，遇滚动与视口任务自动让行）。
-pub(crate) unsafe fn start_bg_pregen_impl(
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_thumb_start_bg_pregen(
     cache_root: *const c_char,
     db_path: *const c_char,
     bucket: u32,
 ) -> MiaoFfiResult {
-    ffi_catch_unwind(|| {
-        let root = match req_path(cache_root, "cache_root") {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        let db = match req_path(db_path, "db_path") {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        let engine = match get_or_create_engine(&root) {
-            Ok(e) => e,
-            Err(e) => return e,
-        };
-        engine.start_bg_pregen(db, bucket);
-        MiaoFfiResult::ok()
+    ffi_try(|| {
+        let engine = get_or_create_engine(&req_path(cache_root, "cache_root")?)?;
+        engine.start_bg_pregen(req_path(db_path, "db_path")?, bucket);
+        Ok(MiaoFfiResult::ok())
     })
 }
 
-/// 取消正在运行的后台缩略图预生成线程（非阻塞）。
-pub(crate) unsafe fn cancel_bg_pregen_impl(cache_root: *const c_char) -> MiaoFfiResult {
-    ffi_catch_unwind(|| {
-        let root = match req_path(cache_root, "cache_root") {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        if let Some(eng) = get_existing_engine(&root) {
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_thumb_cancel_bg_pregen(cache_root: *const c_char) -> MiaoFfiResult {
+    ffi_try(|| {
+        if let Some(eng) = get_existing_engine(&req_path(cache_root, "cache_root")?) {
             eng.cancel_bg_pregen();
         }
-        MiaoFfiResult::ok()
+        Ok(MiaoFfiResult::ok())
     })
 }
 
-/// 通知引擎当前画廊是否处于高速滚动状态（供后台预生成主动暂避让行）。
-pub(crate) unsafe fn set_fast_scrolling_impl(
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_thumb_set_fast_scrolling(
     cache_root: *const c_char,
     fast_scrolling: bool,
 ) -> MiaoFfiResult {
-    ffi_catch_unwind(|| {
-        let root = match req_path(cache_root, "cache_root") {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        if let Some(eng) = get_existing_engine(&root) {
+    ffi_try(|| {
+        if let Some(eng) = get_existing_engine(&req_path(cache_root, "cache_root")?) {
             eng.set_fast_scrolling(fast_scrolling);
         }
-        MiaoFfiResult::ok()
+        Ok(MiaoFfiResult::ok())
     })
 }
 
-/// 启动首屏零额外内存预热：仅将本机 SSD 已有 WebP 缓存并发解码至既有有界内存 LRU（上限 24 张，不读原图）。
-pub(crate) unsafe fn prewarm_cached_batch_impl(
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_thumb_prewarm_cached_batch(
     cache_root: *const c_char,
     request_json: *const c_char,
 ) -> MiaoFfiResult {
-    ffi_catch_unwind(|| {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct PrewarmItem {
-            asset_id: String,
-            #[serde(default)]
-            file_hash: Option<String>,
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct PrewarmBatchRequest {
-            bucket: u32,
-            #[serde(default = "default_quality_tier")]
-            tier: u8,
-            #[serde(default = "default_display_tier")]
-            display_tier: u8,
-            #[serde(default)]
-            items: Vec<PrewarmItem>,
-        }
-        fn default_quality_tier() -> u8 {
-            1
-        }
-        fn default_display_tier() -> u8 {
-            2
-        }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PrewarmItem {
+        asset_id: String,
+        #[serde(default)]
+        file_hash: Option<String>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PrewarmBatchRequest {
+        bucket: u32,
+        #[serde(default = "default_one")]
+        tier: u8,
+        #[serde(default = "default_two")]
+        display_tier: u8,
+        #[serde(default)]
+        items: Vec<PrewarmItem>,
+    }
+    fn default_one() -> u8 { 1 }
+    fn default_two() -> u8 { 2 }
 
-        let root = match req_path(cache_root, "cache_root") {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        let raw_json = match req_str(request_json, "request_json") {
-            Ok(s) => s,
-            Err(e) => return e,
-        };
-        let parsed: PrewarmBatchRequest = match serde_json::from_str(&raw_json) {
-            Ok(v) => v,
-            Err(e) => {
-                return MiaoFfiResult::err(
-                    MiaoFfiErrorCode::InvalidArgs,
-                    format!("预热请求 JSON 无效: {e}"),
-                );
-            }
-        };
-        let engine = match get_or_create_engine(&root) {
-            Ok(e) => e,
-            Err(e) => return e,
-        };
-        let pairs: Vec<(String, Option<String>)> = parsed
+    ffi_try(|| {
+        let engine = get_or_create_engine(&req_path(cache_root, "cache_root")?)?;
+        let parsed: PrewarmBatchRequest = parse_req(&req_cstr(request_json, "request_json")?, "预热请求 JSON")?;
+        let pairs = parsed
             .items
             .into_iter()
-            .map(|it| {
-                let hash = it
-                    .file_hash
-                    .map(|h| h.trim().to_string())
-                    .filter(|h| !h.is_empty());
-                (it.asset_id, hash)
-            })
+            .map(|it| (it.asset_id, it.file_hash.map(|h| h.trim().to_string()).filter(|h| !h.is_empty())))
             .collect();
         let submitted = engine.prewarm_cached_batch(
             pairs,
@@ -633,64 +457,72 @@ pub(crate) unsafe fn prewarm_cached_batch_impl(
             ThumbTier::from_u8(parsed.tier),
             DisplayTier::from_u8(parsed.display_tier),
         );
-        MiaoFfiResult::ok_json(serde_json::json!({ "submitted": submitted }).to_string())
+        Ok(json_ok(&serde_json::json!({ "submitted": submitted })))
     })
 }
 
-/// 主动收缩指定缓存根目录的内存 LRU 占用至 `target_bytes` 以下（不新建引擎，供窗口最小化/闲置/关闭大图后回收内存）。
-pub(crate) unsafe fn trim_memory_impl(
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_thumb_trim_memory(
     cache_root: *const c_char,
     target_bytes: usize,
 ) -> MiaoFfiResult {
-    ffi_catch_unwind(|| {
-        // 同步收缩空闲 SQLite 连接池页缓存，向 OS 归还数据库页内存
+    ffi_try(|| {
         miaopic_core::db::pool::shrink_all();
-        let root = match req_path(cache_root, "cache_root") {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        let Some(eng) = get_existing_engine(&root) else {
-            return MiaoFfiResult::ok_json(
-                r#"{"entries":0,"usedBytes":0,"maxBytes":0}"#.to_string(),
-            );
+        let Some(eng) = get_existing_engine(&req_path(cache_root, "cache_root")?) else {
+            return Ok(MiaoFfiResult::ok_json(r#"{"entries":0,"usedBytes":0,"maxBytes":0}"#.to_string()));
         };
         let st = eng.trim_memory(target_bytes);
-        let json = serde_json::json!({
+        Ok(json_ok(&serde_json::json!({
             "entries": st.entries,
             "usedBytes": st.used_bytes,
             "maxBytes": st.max_bytes,
-        })
-        .to_string();
-        MiaoFfiResult::ok_json(json)
+        })))
     })
 }
 
-/// 释放并优雅关闭指定缓存根目录的缩略图引擎（切换素材库时调用，防止旧库引擎与 LRU 常驻泄漏）。
-pub(crate) unsafe fn release_engine_impl(cache_root: *const c_char) -> MiaoFfiResult {
-    ffi_catch_unwind(|| {
-        let root = match req_path(cache_root, "cache_root") {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        let key = normalize_cache_key(&root);
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_thumb_invalidate_color_pipeline(
+    cache_root: *const c_char,
+) -> MiaoFfiResult {
+    ffi_try(|| {
+        let root = req_path(cache_root, "cache_root")?;
+        if let Some(eng) = get_existing_engine(&root) {
+            eng.invalidate_color_pipeline()
+                .map_err(|e| MiaoFfiResult::from_core_error(&e))?;
+        } else if root.join("thumb_cache.db").is_file() {
+            if let Ok(idx) = miaopic_core::media::ThumbCacheIndex::open(&root) {
+                idx.mark_color_pipeline_stale()
+                    .map_err(|e| MiaoFfiResult::from_core_error(&e))?;
+            }
+        }
+        Ok(MiaoFfiResult::ok())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_thumb_release(cache_root: *const c_char) -> MiaoFfiResult {
+    ffi_try(|| {
+        let key = normalize_cache_key(&req_path(cache_root, "cache_root")?);
         let removed = {
             let mut reg = registry().write().unwrap_or_else(|p| p.into_inner());
+            reg.epoch = reg.epoch.wrapping_add(1);
             reg.engines.remove(&key)
         };
         if let Some(eng) = removed {
             eng.set_upgrade_listener(None);
             eng.shutdown();
         }
-        MiaoFfiResult::ok()
+        Ok(MiaoFfiResult::ok())
     })
 }
 
-/// 优雅关闭全部缩略图引擎工作池（应用退出前必调）。
-pub(crate) fn shutdown_all_impl() -> MiaoFfiResult {
-    ffi_catch_unwind(|| {
+#[no_mangle]
+pub extern "C" fn miaopic_thumb_shutdown_all() -> MiaoFfiResult {
+    ffi_try(|| {
         miaopic_core::db::pool::evict_all();
         let engines: Vec<Arc<ThumbEngine>> = {
             let mut reg = registry().write().unwrap_or_else(|p| p.into_inner());
+            reg.epoch = reg.epoch.wrapping_add(1);
             reg.upgrade_cb = None;
             reg.engines.drain().map(|(_, e)| e).collect()
         };
@@ -698,17 +530,16 @@ pub(crate) fn shutdown_all_impl() -> MiaoFfiResult {
             eng.set_upgrade_listener(None);
             eng.shutdown();
         }
-        MiaoFfiResult::ok()
+        Ok(MiaoFfiResult::ok())
     })
 }
 
-fn pack_thumb_output(out: ThumbResolveOutput) -> MiaoFfiImageResult {
+fn pack_thumb_output(out: ThumbResolveOutput, fast_mem_hit: bool) -> MiaoFfiImageResult {
     let px = out.pixels;
     let arc_clone: Arc<[u8]> = Arc::clone(&px.rgba_premul);
     let rgba_ptr = arc_clone.as_ptr() as *mut u8;
     let rgba_len = arc_clone.len();
     let rgba_arc_ctx = Box::into_raw(Box::new(arc_clone)).cast::<c_void>();
-
     MiaoFfiImageResult {
         status: MiaoFfiResult::ok(),
         width: px.width,
@@ -723,25 +554,35 @@ fn pack_thumb_output(out: ThumbResolveOutput) -> MiaoFfiImageResult {
         thumb_tier: px.tier.as_u8(),
         upgrade_pending: out.upgrade_pending,
         color_mode: into_c_string(&px.color_mode),
-        cache_path: into_c_string(&px.cache_path.to_string_lossy()),
-        source_hash: into_c_string(&px.source_hash),
+        cache_path: if fast_mem_hit { std::ptr::null_mut() } else { into_c_string(&px.cache_path.to_string_lossy()) },
+        source_hash: if fast_mem_hit { std::ptr::null_mut() } else { into_c_string(&px.source_hash) },
         rgba_ptr,
         rgba_len,
+        rgba_cap: 0,
         rgba_arc_ctx,
     }
 }
 
+unsafe fn req_str_borrowed<'a>(ptr: *const c_char, name: &str) -> Result<&'a str, MiaoFfiResult> {
+    if ptr.is_null() {
+        return Err(MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, format!("{name} 不能为空")));
+    }
+    let s = std::ffi::CStr::from_ptr(ptr).to_str().map_err(|_| {
+        MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, format!("{name} 不是合法 UTF-8"))
+    })?;
+    if s.trim().is_empty() {
+        return Err(MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, format!("{name} 不能为空字符串")));
+    }
+    Ok(s)
+}
+
 unsafe fn parse_request(req: &MiaoFfiThumbRequest) -> Result<(PathBuf, ThumbRequest), MiaoFfiResult> {
-    let asset_id = req_str(req.asset_id, "asset_id")?;
-    let source_path = req_path(req.source_path, "source_path")?;
-    let cache_root = req_path(req.cache_root, "cache_root")?;
-    let known_file_hash = opt_str(req.known_file_hash, "known_file_hash")?;
     Ok((
-        cache_root,
+        req_path(req.cache_root, "cache_root")?,
         ThumbRequest {
-            asset_id,
-            source_path,
-            known_file_hash,
+            asset_id: req_cstr(req.asset_id, "asset_id")?,
+            source_path: req_path(req.source_path, "source_path")?,
+            known_file_hash: opt_cstr(req.known_file_hash, "known_file_hash")?.map(|s| s.trim().to_string()),
             bucket: req.bucket,
             tier: ThumbTier::from_u8(req.tier),
             display_tier: DisplayTier::from_u8(req.display_tier),
@@ -751,67 +592,6 @@ unsafe fn parse_request(req: &MiaoFfiThumbRequest) -> Result<(PathBuf, ThumbRequ
             cache_only: req.cache_only,
         },
     ))
-}
-
-unsafe fn opt_str(ptr: *const c_char, name: &str) -> Result<Option<String>, MiaoFfiResult> {
-    if ptr.is_null() {
-        return Ok(None);
-    }
-    let s = std::ffi::CStr::from_ptr(ptr).to_str().map_err(|_| {
-        MiaoFfiResult::err(
-            MiaoFfiErrorCode::InvalidArgs,
-            format!("{name} 不是合法 UTF-8"),
-        )
-    })?;
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(trimmed.to_string()))
-    }
-}
-
-unsafe fn req_str(ptr: *const c_char, name: &str) -> Result<String, MiaoFfiResult> {
-    if ptr.is_null() {
-        return Err(MiaoFfiResult::err(
-            MiaoFfiErrorCode::InvalidArgs,
-            format!("{name} 不能为空"),
-        ));
-    }
-    let s = std::ffi::CStr::from_ptr(ptr).to_str().map_err(|_| {
-        MiaoFfiResult::err(
-            MiaoFfiErrorCode::InvalidArgs,
-            format!("{name} 不是合法 UTF-8"),
-        )
-    })?;
-    if s.trim().is_empty() {
-        return Err(MiaoFfiResult::err(
-            MiaoFfiErrorCode::InvalidArgs,
-            format!("{name} 不能为空字符串"),
-        ));
-    }
-    Ok(s.to_string())
-}
-
-unsafe fn req_path(ptr: *const c_char, name: &str) -> Result<PathBuf, MiaoFfiResult> {
-    req_str(ptr, name).map(PathBuf::from)
-}
-
-unsafe fn opt_path(ptr: *const c_char, name: &str) -> Result<Option<PathBuf>, MiaoFfiResult> {
-    if ptr.is_null() {
-        return Ok(None);
-    }
-    let s = std::ffi::CStr::from_ptr(ptr).to_str().map_err(|_| {
-        MiaoFfiResult::err(
-            MiaoFfiErrorCode::InvalidArgs,
-            format!("{name} 不是合法 UTF-8"),
-        )
-    })?;
-    if s.trim().is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(PathBuf::from(s)))
-    }
 }
 
 fn normalize_cache_key(p: &Path) -> PathBuf {

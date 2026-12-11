@@ -1,6 +1,5 @@
 #include "controllers/BoardController.h"
 
-#include <QJsonDocument>
 #include <QJsonObject>
 
 #include <algorithm>
@@ -19,34 +18,21 @@ bool isHexDigit(QChar c) {
 /// 校验并规范化 `#RRGGBB` 颜色字符串；空字符串表示恢复主题默认；非法字符串返回 std::nullopt。
 std::optional<QString> normalizeHexColor(const QString& raw) {
     QString s = raw.trimmed();
-    if (s.isEmpty()) {
-        return QString();
-    }
-    if (s.startsWith(QLatin1Char('#'))) {
-        s = s.mid(1);
-    }
+    if (s.isEmpty()) return QString();
+    if (s.startsWith(QLatin1Char('#'))) s = s.mid(1);
     if (s.size() == 3) {
-        if (!isHexDigit(s[0]) || !isHexDigit(s[1]) || !isHexDigit(s[2])) {
-            return std::nullopt;
-        }
+        if (!std::all_of(s.cbegin(), s.cend(), isHexDigit)) return std::nullopt;
         QString expanded;
         expanded.reserve(7);
         expanded.append(QLatin1Char('#'));
-        for (int i = 0; i < 3; ++i) {
-            const QChar ch = s[i].toUpper();
-            expanded.append(ch);
-            expanded.append(ch);
+        for (const QChar ch : s) {
+            const QChar up = ch.toUpper();
+            expanded.append(up);
+            expanded.append(up);
         }
         return expanded;
     }
-    if (s.size() != 6) {
-        return std::nullopt;
-    }
-    for (const QChar ch : s) {
-        if (!isHexDigit(ch)) {
-            return std::nullopt;
-        }
-    }
+    if (s.size() != 6 || !std::all_of(s.cbegin(), s.cend(), isHexDigit)) return std::nullopt;
     return QLatin1Char('#') + s.toUpper();
 }
 
@@ -55,10 +41,7 @@ std::optional<QString> normalizeHexColor(const QString& raw) {
 QVariantMap BoardController::nodeById(const QString& nodeId) const {
     if (nodeId.isEmpty()) return {};
     const int idx = findNodeIndex(nodeId);
-    if (idx >= 0) {
-        return m_nodesModel.rowVariantMap(idx);
-    }
-    return {};
+    return idx >= 0 ? m_nodesModel.rowVariantMap(idx) : QVariantMap{};
 }
 
 QStringList BoardController::selectedTextNodeIds() const {
@@ -72,9 +55,7 @@ QStringList BoardController::selectedTextNodeIds() const {
     return out;
 }
 
-bool BoardController::hasSelectedTextNode() const {
-    return activeSelectedTextNode() != nullptr;
-}
+bool BoardController::hasSelectedTextNode() const { return activeSelectedTextNode() != nullptr; }
 
 const BoardNodeItemData* BoardController::activeSelectedTextNode() const {
     for (const QString& id : m_selectedIds) {
@@ -88,10 +69,7 @@ const BoardNodeItemData* BoardController::activeSelectedTextNode() const {
 
 QRectF BoardController::selectedTextWorldRect() const {
     bool hasAny = false;
-    double minX = 0.0;
-    double minY = 0.0;
-    double maxX = 0.0;
-    double maxY = 0.0;
+    double minX = 0.0, minY = 0.0, maxX = 0.0, maxY = 0.0;
     for (const QString& id : m_selectedIds) {
         const int idx = findNodeIndex(id);
         if (idx < 0) continue;
@@ -115,97 +93,58 @@ QRectF BoardController::selectedTextWorldRect() const {
                   : QRectF();
 }
 
-QString BoardController::activeTextNodeId() const {
-    const BoardNodeItemData* n = activeSelectedTextNode();
-    return n != nullptr ? n->id : QString();
-}
-
-int BoardController::activeTextFontSize() const {
-    const BoardNodeItemData* n = activeSelectedTextNode();
-    if (n == nullptr) return 14;
-    return static_cast<int>(std::round(n->cachedFontSize));
-}
-
-bool BoardController::activeTextBold() const {
-    const BoardNodeItemData* n = activeSelectedTextNode();
-    if (n == nullptr) return false;
-    return n->cachedBold || n->cachedFontWeight >= 700;
-}
-
-bool BoardController::activeTextItalic() const {
-    const BoardNodeItemData* n = activeSelectedTextNode();
-    return n != nullptr && n->cachedItalic;
-}
-
-bool BoardController::activeTextUnderline() const {
-    const BoardNodeItemData* n = activeSelectedTextNode();
-    return n != nullptr && n->cachedUnderline;
-}
-
-int BoardController::activeTextFontWeight() const {
-    const BoardNodeItemData* n = activeSelectedTextNode();
-    if (n == nullptr) return 400;
-    if (n->cachedFontWeight > 0) return n->cachedFontWeight;
-    return n->cachedBold ? 700 : 400;
-}
-
-QString BoardController::activeTextColor() const {
-    const BoardNodeItemData* n = activeSelectedTextNode();
-    return n != nullptr ? n->cachedTextColor : QString();
-}
-
-QString BoardController::activeTextBgColor() const {
-    const BoardNodeItemData* n = activeSelectedTextNode();
-    return n != nullptr ? n->cachedBgColor : QString();
-}
-
-int BoardController::activeTextBgOpacityPercent() const {
-    const BoardNodeItemData* n = activeSelectedTextNode();
-    if (n == nullptr) return 100;
-    return static_cast<int>(std::round(n->cachedBgOpacity * 100.0));
-}
-
-int BoardController::activeTextBgRadius() const {
-    const BoardNodeItemData* n = activeSelectedTextNode();
-    if (n == nullptr) return 8;
-    return static_cast<int>(std::round(n->cachedBgRadius));
-}
+QString BoardController::activeTextNodeId() const { auto* n = activeSelectedTextNode(); return n ? n->id : QString(); }
+int BoardController::activeTextFontSize() const { auto* n = activeSelectedTextNode(); return n ? static_cast<int>(std::round(n->cachedFontSize)) : 14; }
+bool BoardController::activeTextBold() const { auto* n = activeSelectedTextNode(); return n && (n->cachedBold || n->cachedFontWeight >= 700); }
+bool BoardController::activeTextItalic() const { auto* n = activeSelectedTextNode(); return n && n->cachedItalic; }
+bool BoardController::activeTextUnderline() const { auto* n = activeSelectedTextNode(); return n && n->cachedUnderline; }
+int BoardController::activeTextFontWeight() const { auto* n = activeSelectedTextNode(); return !n ? 400 : (n->cachedFontWeight > 0 ? n->cachedFontWeight : (n->cachedBold ? 700 : 400)); }
+QString BoardController::activeTextColor() const { auto* n = activeSelectedTextNode(); return n ? n->cachedTextColor : QString(); }
+QString BoardController::activeTextBgColor() const { auto* n = activeSelectedTextNode(); return n ? n->cachedBgColor : QString(); }
+int BoardController::activeTextBgOpacityPercent() const { auto* n = activeSelectedTextNode(); return n ? static_cast<int>(std::round(n->cachedBgOpacity * 100.0)) : 100; }
+int BoardController::activeTextBgRadius() const { auto* n = activeSelectedTextNode(); return n ? static_cast<int>(std::round(n->cachedBgRadius)) : 8; }
 
 bool BoardController::applyTextStylePatchInMemory(const QStringList& nodeIds,
                                                   const QVariantMap& stylePatch) {
-    if (!m_boardOpen || nodeIds.isEmpty() || stylePatch.isEmpty()) {
-        return false;
-    }
+    if (!m_boardOpen || nodeIds.isEmpty() || stylePatch.isEmpty()) return false;
 
     bool anyChanged = false;
     QSet<QString> seen;
     for (const QString& id : nodeIds) {
         if (id.isEmpty() || seen.contains(id)) continue;
         seen.insert(id);
-
         const int idx = findNodeIndex(id);
         if (idx < 0) continue;
         BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
         if (n.nodeType != QStringLiteral("text")) continue;
 
-        QJsonObject obj = QJsonDocument::fromJson(n.propsJson.toUtf8()).object();
-
-        if (stylePatch.contains(QStringLiteral("fontSize"))) {
+        QJsonObject obj = JsonUtil::parseObject(n.propsJson);
+        auto patchDouble = [&](const QString& key, double lo, double hi, double scale) {
+            if (!stylePatch.contains(key)) return;
             bool ok = false;
-            const double val = stylePatch.value(QStringLiteral("fontSize")).toDouble(&ok);
+            const double val = stylePatch.value(key).toDouble(&ok);
             if (ok && std::isfinite(val)) {
-                obj.insert(QStringLiteral("fontSize"), std::round(std::clamp(val, 8.0, 200.0)));
+                obj.insert(key, std::round(std::clamp(val, lo, hi) * scale) / scale);
             }
-        }
-        if (stylePatch.contains(QStringLiteral("bold"))) {
-            obj.insert(QStringLiteral("bold"), stylePatch.value(QStringLiteral("bold")).toBool());
-        }
-        if (stylePatch.contains(QStringLiteral("italic"))) {
-            obj.insert(QStringLiteral("italic"), stylePatch.value(QStringLiteral("italic")).toBool());
-        }
-        if (stylePatch.contains(QStringLiteral("underline"))) {
-            obj.insert(QStringLiteral("underline"), stylePatch.value(QStringLiteral("underline")).toBool());
-        }
+        };
+        auto patchBool = [&](const QString& key) {
+            if (stylePatch.contains(key)) obj.insert(key, stylePatch.value(key).toBool());
+        };
+        auto patchHex = [&](const QString& key) {
+            if (!stylePatch.contains(key)) return;
+            if (const auto norm = normalizeHexColor(stylePatch.value(key).toString())) {
+                if (norm->isEmpty()) {
+                    obj.remove(key);
+                } else {
+                    obj.insert(key, *norm);
+                }
+            }
+        };
+
+        patchDouble(QStringLiteral("fontSize"), 8.0, 200.0, 1.0);
+        patchBool(QStringLiteral("bold"));
+        patchBool(QStringLiteral("italic"));
+        patchBool(QStringLiteral("underline"));
         if (stylePatch.contains(QStringLiteral("fontWeight"))) {
             bool ok = false;
             const int w = stylePatch.value(QStringLiteral("fontWeight")).toInt(&ok);
@@ -217,43 +156,12 @@ bool BoardController::applyTextStylePatchInMemory(const QStringList& nodeIds,
                 }
             }
         }
-        if (stylePatch.contains(QStringLiteral("textColor"))) {
-            const auto norm = normalizeHexColor(stylePatch.value(QStringLiteral("textColor")).toString());
-            if (norm.has_value()) {
-                if (norm->isEmpty()) {
-                    obj.remove(QStringLiteral("textColor"));
-                } else {
-                    obj.insert(QStringLiteral("textColor"), *norm);
-                }
-            }
-        }
-        if (stylePatch.contains(QStringLiteral("bgColor"))) {
-            const auto norm = normalizeHexColor(stylePatch.value(QStringLiteral("bgColor")).toString());
-            if (norm.has_value()) {
-                if (norm->isEmpty()) {
-                    obj.remove(QStringLiteral("bgColor"));
-                } else {
-                    obj.insert(QStringLiteral("bgColor"), *norm);
-                }
-            }
-        }
-        if (stylePatch.contains(QStringLiteral("bgOpacity"))) {
-            bool ok = false;
-            const double op = stylePatch.value(QStringLiteral("bgOpacity")).toDouble(&ok);
-            if (ok && std::isfinite(op)) {
-                const double rounded = std::round(std::clamp(op, 0.0, 1.0) * 100.0) / 100.0;
-                obj.insert(QStringLiteral("bgOpacity"), rounded);
-            }
-        }
-        if (stylePatch.contains(QStringLiteral("bgRadius"))) {
-            bool ok = false;
-            const double rad = stylePatch.value(QStringLiteral("bgRadius")).toDouble(&ok);
-            if (ok && std::isfinite(rad)) {
-                obj.insert(QStringLiteral("bgRadius"), std::round(std::clamp(rad, 0.0, 64.0)));
-            }
-        }
+        patchHex(QStringLiteral("textColor"));
+        patchHex(QStringLiteral("bgColor"));
+        patchDouble(QStringLiteral("bgOpacity"), 0.0, 1.0, 100.0);
+        patchDouble(QStringLiteral("bgRadius"), 0.0, 64.0, 1.0);
 
-        const QString nextJson = QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+        const QString nextJson = JsonUtil::toCompactString(obj);
         if (nextJson != n.propsJson) {
             n.propsJson = nextJson;
             n.syncPropsCache();
@@ -264,30 +172,55 @@ bool BoardController::applyTextStylePatchInMemory(const QStringList& nodeIds,
     return anyChanged;
 }
 
+QHash<QString, BoardNodeItemData> BoardController::snapshotTextNodes(
+    const QStringList& nodeIds) const {
+    QHash<QString, BoardNodeItemData> snap;
+    for (const QString& id : nodeIds) {
+        const int idx = findNodeIndex(id);
+        if (idx >= 0 && m_nodes[static_cast<size_t>(idx)].nodeType == QStringLiteral("text")) {
+            snap.insert(id, m_nodes[static_cast<size_t>(idx)]);
+        }
+    }
+    return snap;
+}
+
+void BoardController::commitStyleDiff(const QHash<QString, BoardNodeItemData>& beforeMap,
+                                      bool patchInPlace) {
+    BoardUndoEntry u;
+    QVector<int> affected;
+    for (auto it = beforeMap.cbegin(); it != beforeMap.cend(); ++it) {
+        const int idx = findNodeIndex(it.key());
+        if (idx < 0) continue;
+        const BoardNodeItemData& after = m_nodes[static_cast<size_t>(idx)];
+        if (after.propsJson != it.value().propsJson) {
+            u.beforeNodes.insert(it.key(), it.value());
+            u.afterNodes.insert(it.key(), after);
+            affected.append(idx);
+        }
+    }
+    if (!u.afterNodes.isEmpty()) {
+        pushUndo(std::move(u));
+        if (patchInPlace) patchNodesStyleInPlace(affected);
+        flushDirtyPatch();
+    } else if (patchInPlace) {
+        patchNodesStyleInPlace(affected);
+        flushDirtyPatch();
+    }
+}
+
 void BoardController::beginStyleEdit(const QStringList& nodeIds) {
     if (!m_boardOpen || nodeIds.isEmpty() || !ensureWritable(QStringLiteral("beginStyleEdit"))) {
         return;
     }
-    if (!m_styleBefore.isEmpty()) {
-        commitStyleEdit();
-    }
-    for (const QString& id : nodeIds) {
-        const int idx = findNodeIndex(id);
-        if (idx < 0) continue;
-        const BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
-        if (n.nodeType == QStringLiteral("text")) {
-            m_styleBefore.insert(id, n);
-        }
-    }
+    if (!m_styleBefore.isEmpty()) commitStyleEdit();
+    m_styleBefore = snapshotTextNodes(nodeIds);
 }
 
 void BoardController::previewTextStyle(const QStringList& nodeIds, const QVariantMap& stylePatch) {
     if (!m_boardOpen || nodeIds.isEmpty() || !ensureWritable(QStringLiteral("previewTextStyle"))) {
         return;
     }
-    if (m_styleBefore.isEmpty()) {
-        beginStyleEdit(nodeIds);
-    }
+    if (m_styleBefore.isEmpty()) beginStyleEdit(nodeIds);
     if (applyTextStylePatchInMemory(nodeIds, stylePatch)) {
         QVector<int> affected;
         affected.reserve(nodeIds.size());
@@ -301,27 +234,9 @@ void BoardController::previewTextStyle(const QStringList& nodeIds, const QVarian
 }
 
 void BoardController::commitStyleEdit() {
-    if (m_styleBefore.isEmpty()) {
-        return;
-    }
-    BoardUndoEntry u;
-    bool anyChanged = false;
-    for (auto it = m_styleBefore.cbegin(); it != m_styleBefore.cend(); ++it) {
-        const int idx = findNodeIndex(it.key());
-        if (idx < 0) continue;
-        const BoardNodeItemData& after = m_nodes[static_cast<size_t>(idx)];
-        const BoardNodeItemData& before = it.value();
-        if (after.propsJson != before.propsJson) {
-            u.beforeNodes.insert(it.key(), before);
-            u.afterNodes.insert(it.key(), after);
-            anyChanged = true;
-        }
-    }
-    m_styleBefore.clear();
-    if (anyChanged) {
-        pushUndo(std::move(u));
-        flushDirtyPatch();
-    }
+    if (m_styleBefore.isEmpty()) return;
+    const auto before = std::exchange(m_styleBefore, {});
+    commitStyleDiff(before, false);
 }
 
 void BoardController::updateTextStyle(const QStringList& nodeIds, const QVariantMap& stylePatch) {
@@ -329,48 +244,17 @@ void BoardController::updateTextStyle(const QStringList& nodeIds, const QVariant
         !ensureWritable(QStringLiteral("updateTextStyle"))) {
         return;
     }
-    if (!m_styleBefore.isEmpty()) {
-        commitStyleEdit();
-    }
-    QHash<QString, BoardNodeItemData> beforeMap;
-    for (const QString& id : nodeIds) {
-        const int idx = findNodeIndex(id);
-        if (idx < 0) continue;
-        const BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
-        if (n.nodeType == QStringLiteral("text")) {
-            beforeMap.insert(id, n);
-        }
-    }
-    if (!applyTextStylePatchInMemory(nodeIds, stylePatch)) {
-        return;
-    }
-
-    QVector<int> affected;
-    BoardUndoEntry u;
-    for (auto it = beforeMap.cbegin(); it != beforeMap.cend(); ++it) {
-        const int idx = findNodeIndex(it.key());
-        if (idx < 0) continue;
-        const BoardNodeItemData& after = m_nodes[static_cast<size_t>(idx)];
-        if (after.propsJson != it.value().propsJson) {
-            u.beforeNodes.insert(it.key(), it.value());
-            u.afterNodes.insert(it.key(), after);
-            affected.append(idx);
-        }
-    }
-    if (!u.afterNodes.isEmpty()) {
-        pushUndo(std::move(u));
-    }
-    patchNodesStyleInPlace(affected);
-    flushDirtyPatch();
+    if (!m_styleBefore.isEmpty()) commitStyleEdit();
+    const auto beforeMap = snapshotTextNodes(nodeIds);
+    if (!applyTextStylePatchInMemory(nodeIds, stylePatch)) return;
+    commitStyleDiff(beforeMap, true);
 }
 
 void BoardController::resetTextStyle(const QStringList& nodeIds) {
     if (!m_boardOpen || nodeIds.isEmpty() || !ensureWritable(QStringLiteral("resetTextStyle"))) {
         return;
     }
-    if (!m_styleBefore.isEmpty()) {
-        commitStyleEdit();
-    }
+    if (!m_styleBefore.isEmpty()) commitStyleEdit();
 
     static const QStringList kStyleKeys = {
         QStringLiteral("fontSize"),   QStringLiteral("bold"),      QStringLiteral("italic"),
@@ -380,7 +264,6 @@ void BoardController::resetTextStyle(const QStringList& nodeIds) {
 
     BoardUndoEntry u;
     QVector<int> affected;
-    bool anyChanged = false;
     QSet<QString> seen;
     for (const QString& id : nodeIds) {
         if (id.isEmpty() || seen.contains(id)) continue;
@@ -390,11 +273,9 @@ void BoardController::resetTextStyle(const QStringList& nodeIds) {
         BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
         if (n.nodeType != QStringLiteral("text")) continue;
 
-        QJsonObject obj = QJsonDocument::fromJson(n.propsJson.toUtf8()).object();
-        for (const QString& key : kStyleKeys) {
-            obj.remove(key);
-        }
-        const QString nextJson = QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+        QJsonObject obj = JsonUtil::parseObject(n.propsJson);
+        for (const QString& key : kStyleKeys) obj.remove(key);
+        const QString nextJson = JsonUtil::toCompactString(obj);
         if (nextJson != n.propsJson) {
             u.beforeNodes.insert(n.id, n);
             n.propsJson = nextJson;
@@ -402,115 +283,44 @@ void BoardController::resetTextStyle(const QStringList& nodeIds) {
             u.afterNodes.insert(n.id, n);
             markDirtyUpsert(n.id);
             affected.append(idx);
-            anyChanged = true;
         }
     }
-
-    if (anyChanged) {
+    if (!affected.isEmpty()) {
         pushUndo(std::move(u));
         patchNodesStyleInPlace(affected);
         flushDirtyPatch();
     }
 }
 
-void BoardController::beginSelectedTextStyleEdit() {
-    beginStyleEdit(selectedTextNodeIds());
-}
-
-void BoardController::setSelectedTextFontSize(int size) {
+void BoardController::applySelectedTextPatch(const QVariantMap& patch, bool previewOnly) {
     const QStringList ids = selectedTextNodeIds();
     if (ids.isEmpty()) return;
-    updateTextStyle(ids, QVariantMap{{QStringLiteral("fontSize"), std::clamp(size, 8, 200)}});
+    if (previewOnly) {
+        previewTextStyle(ids, patch);
+    } else {
+        updateTextStyle(ids, patch);
+    }
 }
 
 void BoardController::toggleSelectedTextBold() {
-    const QStringList ids = selectedTextNodeIds();
-    if (ids.isEmpty()) return;
-    if (activeTextBold()) {
-        updateTextStyle(ids, QVariantMap{{QStringLiteral("bold"), false},
-                                         {QStringLiteral("fontWeight"), 0}});
-    } else {
-        updateTextStyle(ids, QVariantMap{{QStringLiteral("bold"), true},
-                                         {QStringLiteral("fontWeight"), 700}});
-    }
-}
-
-void BoardController::toggleSelectedTextItalic() {
-    const QStringList ids = selectedTextNodeIds();
-    if (ids.isEmpty()) return;
-    updateTextStyle(ids, QVariantMap{{QStringLiteral("italic"), !activeTextItalic()}});
-}
-
-void BoardController::toggleSelectedTextUnderline() {
-    const QStringList ids = selectedTextNodeIds();
-    if (ids.isEmpty()) return;
-    updateTextStyle(ids, QVariantMap{{QStringLiteral("underline"), !activeTextUnderline()}});
+    const bool next = !activeTextBold();
+    applySelectedTextPatch(
+        {{QStringLiteral("bold"), next}, {QStringLiteral("fontWeight"), next ? 700 : 0}});
 }
 
 void BoardController::setSelectedTextFontWeight(int weight, bool previewOnly) {
-    const QStringList ids = selectedTextNodeIds();
-    if (ids.isEmpty()) return;
     const int clamped = std::clamp(weight, 100, 900);
-    const QVariantMap patch{{QStringLiteral("fontWeight"), clamped},
-                            {QStringLiteral("bold"), clamped >= 700}};
-    if (previewOnly) {
-        previewTextStyle(ids, patch);
-    } else {
-        updateTextStyle(ids, patch);
-    }
-}
-
-void BoardController::setSelectedTextColor(const QString& hex, bool previewOnly) {
-    const QStringList ids = selectedTextNodeIds();
-    if (ids.isEmpty()) return;
-    const QVariantMap patch{{QStringLiteral("textColor"), hex}};
-    if (previewOnly) {
-        previewTextStyle(ids, patch);
-    } else {
-        updateTextStyle(ids, patch);
-    }
+    applySelectedTextPatch(
+        {{QStringLiteral("fontWeight"), clamped}, {QStringLiteral("bold"), clamped >= 700}},
+        previewOnly);
 }
 
 void BoardController::setSelectedTextBgColor(const QString& hex, bool previewOnly) {
-    const QStringList ids = selectedTextNodeIds();
-    if (ids.isEmpty()) return;
     QVariantMap patch{{QStringLiteral("bgColor"), hex}};
     if (!hex.trimmed().isEmpty() && activeTextBgOpacityPercent() <= 0) {
         patch.insert(QStringLiteral("bgOpacity"), 1.0);
     }
-    if (previewOnly) {
-        previewTextStyle(ids, patch);
-    } else {
-        updateTextStyle(ids, patch);
-    }
-}
-
-void BoardController::setSelectedTextBgOpacity(int percent, bool previewOnly) {
-    const QStringList ids = selectedTextNodeIds();
-    if (ids.isEmpty()) return;
-    const int clamped = std::clamp(percent, 0, 100);
-    const QVariantMap patch{{QStringLiteral("bgOpacity"), static_cast<double>(clamped) / 100.0}};
-    if (previewOnly) {
-        previewTextStyle(ids, patch);
-    } else {
-        updateTextStyle(ids, patch);
-    }
-}
-
-void BoardController::setSelectedTextBgRadius(int radius, bool previewOnly) {
-    const QStringList ids = selectedTextNodeIds();
-    if (ids.isEmpty()) return;
-    const int clamped = std::clamp(radius, 0, 64);
-    const QVariantMap patch{{QStringLiteral("bgRadius"), static_cast<double>(clamped)}};
-    if (previewOnly) {
-        previewTextStyle(ids, patch);
-    } else {
-        updateTextStyle(ids, patch);
-    }
-}
-
-void BoardController::resetSelectedTextStyle() {
-    resetTextStyle(selectedTextNodeIds());
+    applySelectedTextPatch(patch, previewOnly);
 }
 
 }  // namespace miaopic

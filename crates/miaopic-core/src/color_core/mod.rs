@@ -1,0 +1,478 @@
+//! 统一色彩管理引擎（基于纯 Rust `moxcms`，严格遵循 GPL-3.0 自由 ICC + 系统/用户本地发现边界）。
+
+pub mod icc_store;
+pub mod lut3d;
+pub mod probe;
+pub mod transform;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+use moxcms::{
+    ColorProfile, DataColorSpace, Layout, ToneReprCurve, Transform16BitExecutor,
+    Transform8BitExecutor, TransformExecutor,
+};
+use parking_lot::RwLock;
+
+use crate::media::hdr;
+
+pub use icc_store::{
+    icc_bytes_support_soft_proof, probe_display_icc_file, CmykProfileEntry, DiscoveredIcc,
+    DisplayIccInfo, BUILTIN_CMYK_ID, BUILTIN_CMYK_NAME, BUILTIN_FREE_CMYK_ICC,
+};
+pub use lut3d::{
+    build_3d_lut_33_f32, build_canvas_3d_lut_33_rgba16f, build_srgb_to_screen_strip_rgba8,
+    identity_3d_lut_rgba16f_arc, identity_strip_rgba8, identity_strip_rgba8_arc, LUT_3D_F16_LEN,
+    LUT_GRID_SIZE, LUT_STRIP_HEIGHT, LUT_STRIP_WIDTH,
+};
+pub use probe::{
+    extract_jpeg_icc_and_exif_adobe_rgb, extract_tiff_color_info, extract_webp_icc,
+    probe_source_color_meta,
+};
+pub use transform::{
+    convert_cmyk16_to_srgb8, convert_cmyk8_to_srgb8, convert_rgb16_to_srgb8,
+    convert_rgba8_icc_to_srgb8_inplace, oklch_soft_gamut_compress_srgb, tpdf_dither_u8,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WorkingSpace {
+    /// 轨 A：列表缩略图缓存 & 通用 SDR 导出
+    Srgb8,
+    /// 轨 B：精看视口 / 自由画板 / 软打样统一线性中间态
+    LinearDisplayP3Fp16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ColorModel {
+    Rgb,
+    Cmyk,
+    Gray,
+    Lab,
+}
+
+impl ColorModel {
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Rgb => "RGB",
+            Self::Cmyk => "CMYK",
+            Self::Gray => "GRAYSCALE",
+            Self::Lab => "LAB",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceColorMeta {
+    pub model: ColorModel,
+    pub profile_name: String,
+    pub bit_depth: u8,
+    pub is_hdr: bool,
+    pub has_gain_map: bool,
+    pub needs_wide_pipeline: bool,
+}
+
+impl SourceColorMeta {
+    pub fn srgb8() -> Self {
+        Self {
+            model: ColorModel::Rgb,
+            profile_name: "sRGB".into(),
+            bit_depth: 8,
+            is_hdr: false,
+            has_gain_map: false,
+            needs_wide_pipeline: false,
+        }
+    }
+
+    pub fn db_icc_label(&self) -> Option<String> {
+        let p = &self.profile_name;
+        if p.is_empty() || p.eq_ignore_ascii_case("srgb") || p.eq_ignore_ascii_case("grayscale") {
+            None
+        } else {
+            Some(p.clone())
+        }
+    }
+}
+
+struct ActiveCmykState {
+    id: String,
+    name: String,
+    source: String, // "builtin" | "system" | "user"
+    path: Option<PathBuf>,
+    bytes: Arc<[u8]>,
+    profile: ColorProfile,
+    t8_srgb: Arc<Transform8BitExecutor>,
+    t16_srgb: Arc<Transform16BitExecutor>,
+    discovered_system: Vec<DiscoveredIcc>,
+    discovered_user: Vec<DiscoveredIcc>,
+}
+
+pub struct ColorCore {
+    srgb_profile: ColorProfile,
+    linear_srgb_profile: ColorProfile,
+    display_p3_profile: ColorProfile,
+    linear_p3_profile: ColorProfile,
+    adobe_rgb_profile: ColorProfile,
+    adobe_rgb_icc_bytes: Vec<u8>,
+    cmyk: RwLock<ActiveCmykState>,
+}
+
+impl ColorCore {
+    pub fn global() -> &'static Self {
+        static CORE: OnceLock<ColorCore> = OnceLock::new();
+        CORE.get_or_init(Self::new)
+    }
+
+    fn new() -> Self {
+        let srgb_profile = ColorProfile::new_srgb();
+        let mut linear_srgb_profile = ColorProfile::new_srgb();
+        let linear_trc = ToneReprCurve::Parametric(vec![1.0]);
+        linear_srgb_profile.red_trc = Some(linear_trc.clone());
+        linear_srgb_profile.green_trc = Some(linear_trc.clone());
+        linear_srgb_profile.blue_trc = Some(linear_trc.clone());
+        linear_srgb_profile.cicp = None;
+
+        let display_p3_profile = ColorProfile::new_display_p3();
+        let mut linear_p3_profile = ColorProfile::new_display_p3();
+        linear_p3_profile.red_trc = Some(linear_trc.clone());
+        linear_p3_profile.green_trc = Some(linear_trc.clone());
+        linear_p3_profile.blue_trc = Some(linear_trc);
+        linear_p3_profile.cicp = None;
+
+        let adobe_rgb_profile = ColorProfile::new_adobe_rgb();
+        let adobe_rgb_icc_bytes = adobe_rgb_profile.encode().unwrap_or_default();
+
+        let discovered_system = icc_store::scan_os_cmyk_directories();
+        let state = Self::init_cmyk_state(&srgb_profile, discovered_system);
+
+        Self {
+            srgb_profile,
+            linear_srgb_profile,
+            display_p3_profile,
+            linear_p3_profile,
+            adobe_rgb_profile,
+            adobe_rgb_icc_bytes,
+            cmyk: RwLock::new(state),
+        }
+    }
+
+    fn init_cmyk_state(
+        srgb: &ColorProfile,
+        discovered_system: Vec<DiscoveredIcc>,
+    ) -> ActiveCmykState {
+        // 1. 显式环境变量优先（用于测试与高级用户覆盖）
+        if let Ok(env_path) = std::env::var("MIAOPIC_CMYK_ICC") {
+            let pb = PathBuf::from(&env_path);
+            if let Ok(bytes) = fs::read(&pb) {
+                if let Ok(st) = Self::build_cmyk_state(
+                    srgb,
+                    format!("user:{}", pb.to_string_lossy()),
+                    "user",
+                    Some(pb),
+                    Arc::from(bytes.into_boxed_slice()),
+                    discovered_system.clone(),
+                    Vec::new(),
+                ) {
+                    return st;
+                }
+            }
+        }
+        // 2. 自动发现本机操作系统已安装的印刷 CMYK ICC（只读加载，不随包分发）
+        if let Some(sys) = icc_store::pick_preferred_system_cmyk(&discovered_system) {
+            if let Ok(bytes) = fs::read(&sys.path) {
+                if let Ok(st) = Self::build_cmyk_state(
+                    srgb,
+                    format!("system:{}", sys.path.to_string_lossy()),
+                    "system",
+                    Some(sys.path.clone()),
+                    Arc::from(bytes.into_boxed_slice()),
+                    discovered_system.clone(),
+                    Vec::new(),
+                ) {
+                    return st;
+                }
+            }
+        }
+        // 3. 兜底内置 CC0-1.0 自由 CMYK ICC（永不失败）
+        Self::build_cmyk_state(
+            srgb,
+            BUILTIN_CMYK_ID.to_string(),
+            "builtin",
+            None,
+            Arc::from(BUILTIN_FREE_CMYK_ICC),
+            discovered_system,
+            Vec::new(),
+        )
+        .expect("内置 CC0-1.0 CGATS001Compat-v2-micro.icc 必须有效")
+    }
+
+    fn build_cmyk_state(
+        srgb: &ColorProfile,
+        id: String,
+        source: &str,
+        path: Option<PathBuf>,
+        bytes: Arc<[u8]>,
+        discovered_system: Vec<DiscoveredIcc>,
+        discovered_user: Vec<DiscoveredIcc>,
+    ) -> Result<ActiveCmykState, String> {
+        let prof = ColorProfile::new_from_slice(&bytes)
+            .map_err(|e| format!("解析 CMYK ICC 失败: {e:?}"))?;
+        if prof.color_space != DataColorSpace::Cmyk {
+            return Err(format!("期望 CMYK Profile，实际为 {:?}", prof.color_space));
+        }
+        let opts = transform::cmyk_transform_options();
+        let t8_srgb = prof
+            .create_transform_8bit(Layout::Rgba, srgb, Layout::Rgb, opts)
+            .map_err(|e| format!("创建 CMYK8→sRGB 变换失败: {e:?}"))?;
+        let t16_srgb = prof
+            .create_transform_16bit(Layout::Rgba, srgb, Layout::Rgb, opts)
+            .map_err(|e| format!("创建 CMYK16→sRGB 变换失败: {e:?}"))?;
+        let name = if source == "builtin" {
+            BUILTIN_CMYK_NAME.to_string()
+        } else {
+            let fallback = path
+                .as_deref()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .unwrap_or("CMYK ICC");
+            icc_store::profile_display_name(&prof, fallback)
+        };
+        Ok(ActiveCmykState {
+            id,
+            name,
+            source: source.to_string(),
+            path,
+            bytes,
+            profile: prof,
+            t8_srgb,
+            t16_srgb,
+            discovered_system,
+            discovered_user,
+        })
+    }
+
+    pub fn srgb_profile(&self) -> &ColorProfile { &self.srgb_profile }
+    pub fn linear_srgb_profile(&self) -> &ColorProfile { &self.linear_srgb_profile }
+    pub fn display_p3_profile(&self) -> &ColorProfile { &self.display_p3_profile }
+    pub fn linear_display_p3_profile(&self) -> &ColorProfile { &self.linear_p3_profile }
+    pub fn adobe_rgb_profile(&self) -> &ColorProfile { &self.adobe_rgb_profile }
+    pub fn adobe_rgb_icc_bytes(&self) -> &[u8] { &self.adobe_rgb_icc_bytes }
+
+    /// 刷新用户本地 ICC 目录（启动或导入新配置后调用）。
+    pub fn refresh_user_icc_dir(&self, user_icc_dir: &Path) {
+        self.cmyk.write().discovered_user = icc_store::scan_user_cmyk_directory(user_icc_dir);
+    }
+
+    /// 列出全部可用 CMYK 兜底配置（内置 CC0 + 系统只读发现 + 用户个人导入）。
+    pub fn list_cmyk_profiles(&self) -> Vec<CmykProfileEntry> {
+        let st = self.cmyk.read();
+        let mut out = vec![CmykProfileEntry {
+            id: BUILTIN_CMYK_ID.to_string(),
+            name: BUILTIN_CMYK_NAME.to_string(),
+            source: "builtin".to_string(),
+            path: None,
+            active: st.id == BUILTIN_CMYK_ID,
+            can_soft_proof: icc_bytes_support_soft_proof(BUILTIN_FREE_CMYK_ICC),
+        }];
+        for d in &st.discovered_user {
+            let p_str = d.path.to_string_lossy().into_owned();
+            let id = format!("user:{p_str}");
+            out.push(CmykProfileEntry {
+                active: st.id == id || st.path.as_deref() == Some(d.path.as_path()),
+                id,
+                name: d.name.clone(),
+                source: "user".to_string(),
+                path: Some(p_str),
+                can_soft_proof: d.can_soft_proof,
+            });
+        }
+        for d in &st.discovered_system {
+            let p_str = d.path.to_string_lossy().into_owned();
+            let id = format!("system:{p_str}");
+            out.push(CmykProfileEntry {
+                active: st.id == id || st.path.as_deref() == Some(d.path.as_path()),
+                id,
+                name: d.name.clone(),
+                source: "system".to_string(),
+                path: Some(p_str),
+                can_soft_proof: d.can_soft_proof,
+            });
+        }
+        out
+    }
+
+    /// 切换默认 CMYK 兜底回内置 CC0-1.0 微型配置。
+    pub fn set_cmyk_fallback_builtin(&self) -> Result<(), String> {
+        let mut guard = self.cmyk.write();
+        let next = Self::build_cmyk_state(
+            &self.srgb_profile,
+            BUILTIN_CMYK_ID.to_string(),
+            "builtin",
+            None,
+            Arc::from(BUILTIN_FREE_CMYK_ICC),
+            guard.discovered_system.clone(),
+            guard.discovered_user.clone(),
+        )?;
+        *guard = next;
+        Ok(())
+    }
+
+    /// 切换默认 CMYK 兜底为指定本地 `.icc/.icm` 路径（系统目录或用户导入目录）。
+    pub fn set_cmyk_fallback_path(&self, local_path: &Path, is_user: bool) -> Result<String, String> {
+        let bytes = fs::read(local_path).map_err(|e| format!("读取本地 CMYK ICC 失败: {e}"))?;
+        let source = if is_user { "user" } else { "system" };
+        let id = format!("{source}:{}", local_path.to_string_lossy());
+        let mut guard = self.cmyk.write();
+        let next = Self::build_cmyk_state(
+            &self.srgb_profile,
+            id,
+            source,
+            Some(local_path.to_path_buf()),
+            Arc::from(bytes.into_boxed_slice()),
+            guard.discovered_system.clone(),
+            guard.discovered_user.clone(),
+        )?;
+        let active_name = next.name.clone();
+        *guard = next;
+        Ok(active_name)
+    }
+
+    /// 导入本地 `.icc/.icm` 至用户个人目录并自动设为当前 CMYK 兜底。
+    pub fn import_and_activate_user_cmyk_icc(
+        &self,
+        src_path: &Path,
+        user_icc_dir: &Path,
+    ) -> Result<CmykProfileEntry, String> {
+        let (desc, dst_path) = icc_store::copy_user_icc_into_dir(src_path, user_icc_dir)?;
+        self.refresh_user_icc_dir(user_icc_dir);
+        let name = self.set_cmyk_fallback_path(&dst_path, true)?;
+        let p_str = dst_path.to_string_lossy().into_owned();
+        let can_soft_proof = fs::read(&dst_path)
+            .map(|b| icc_bytes_support_soft_proof(&b))
+            .unwrap_or(false);
+        Ok(CmykProfileEntry {
+            id: format!("user:{p_str}"),
+            name: if name.is_empty() { desc } else { name },
+            source: "user".to_string(),
+            path: Some(p_str),
+            active: true,
+            can_soft_proof,
+        })
+    }
+
+    pub fn active_cmyk_summary(&self) -> (String, String, Option<String>) {
+        let st = self.cmyk.read();
+        (st.name.clone(), st.source.clone(), st.path.as_ref().map(|p| p.to_string_lossy().into_owned()))
+    }
+
+    pub fn active_cmyk_bytes(&self) -> Arc<[u8]> { Arc::clone(&self.cmyk.read().bytes) }
+    pub fn active_cmyk_profile(&self) -> ColorProfile { self.cmyk.read().profile.clone() }
+
+    pub fn resolve_cmyk8_to_srgb_transform(
+        &self,
+        embedded_icc: Option<&[u8]>,
+    ) -> Result<Arc<Transform8BitExecutor>, String> {
+        if let Some(prof) = embedded_icc
+            .filter(|b| !b.is_empty())
+            .and_then(|b| ColorProfile::new_from_slice(b).ok())
+            .filter(|p| p.color_space == DataColorSpace::Cmyk)
+        {
+            if let Ok(t) = prof.create_transform_8bit(Layout::Rgba, &self.srgb_profile, Layout::Rgb, transform::cmyk_transform_options()) {
+                return Ok(t);
+            }
+        }
+        Ok(Arc::clone(&self.cmyk.read().t8_srgb))
+    }
+
+    pub fn resolve_cmyk16_to_srgb_transform(
+        &self,
+        embedded_icc: Option<&[u8]>,
+    ) -> Result<Arc<Transform16BitExecutor>, String> {
+        if let Some(prof) = embedded_icc
+            .filter(|b| !b.is_empty())
+            .and_then(|b| ColorProfile::new_from_slice(b).ok())
+            .filter(|p| p.color_space == DataColorSpace::Cmyk)
+        {
+            if let Ok(t) = prof.create_transform_16bit(Layout::Rgba, &self.srgb_profile, Layout::Rgb, transform::cmyk_transform_options()) {
+                return Ok(t);
+            }
+        }
+        Ok(Arc::clone(&self.cmyk.read().t16_srgb))
+    }
+
+    /// 轨 B 专用：创建 `CMYK f32 [0..1] → Linear Display P3 f32` 变换（优先内嵌 ICC，否则回退活动 CMYK 配置）。
+    pub fn resolve_cmyk_to_linear_p3_f32(
+        &self,
+        embedded_icc: Option<&[u8]>,
+    ) -> Result<Arc<dyn TransformExecutor<f32> + Send + Sync>, String> {
+        let mut opts = transform::cmyk_transform_options();
+        opts.allow_extended_range_rgb_xyz = true;
+        if let Some(prof) = embedded_icc
+            .filter(|b| !b.is_empty())
+            .and_then(|b| ColorProfile::new_from_slice(b).ok())
+            .filter(|p| p.color_space == DataColorSpace::Cmyk)
+        {
+            if let Ok(t) = prof.create_transform_f32(
+                Layout::Rgba,
+                &self.linear_p3_profile,
+                Layout::Rgb,
+                opts,
+            ) {
+                return Ok(t);
+            }
+        }
+        let prof = self.cmyk.read().profile.clone();
+        prof.create_transform_f32(Layout::Rgba, &self.linear_p3_profile, Layout::Rgb, opts)
+            .map_err(|e| format!("创建 CMYK→LinearP3 变换失败: {e:?}"))
+    }
+
+    /// 轨 B 专用：创建 `RGB f32 [0..1] → Linear Display P3 f32` 变换（支持内嵌宽色域 ICC 或 sRGB 16-bit 线性化）。
+    pub fn build_rgb_to_linear_p3_f32(
+        &self,
+        embedded_icc: Option<&[u8]>,
+    ) -> Result<(Arc<dyn TransformExecutor<f32> + Send + Sync>, String), String> {
+        let owned = embedded_icc
+            .filter(|b| !b.is_empty())
+            .and_then(|b| ColorProfile::new_from_slice(b).ok())
+            .filter(|p| p.color_space == DataColorSpace::Rgb);
+        let label = owned
+            .as_ref()
+            .map(|p| icc_store::profile_display_name(p, "Wide RGB"))
+            .unwrap_or_else(|| "sRGB".to_string());
+        let src = owned.as_ref().unwrap_or(&self.srgb_profile);
+        let t = src
+            .create_transform_f32(
+                Layout::Rgb,
+                &self.linear_p3_profile,
+                Layout::Rgb,
+                transform::rgb_transform_options(true),
+            )
+            .map_err(|e| format!("创建 RGB→LinearP3 变换失败: {e:?}"))?;
+        Ok((t, label))
+    }
+
+    /// 识别标准非线性 sRGB ICC（用于零计算直通短路）。
+    pub fn is_identity_srgb_icc(icc: &[u8]) -> bool {
+        let Some(desc) = hdr::extract_icc_description_ascii(icc) else { return false };
+        let lower = desc.to_ascii_lowercase();
+        let is_srgb = lower.contains("srgb") || lower.contains("iec61966-2.1");
+        let wide_or_hdr = ["p3", "adobe", "prophoto", "2020", "2100", "linear", "pq", "hlg", "scrgb"]
+            .iter()
+            .any(|k| lower.contains(k));
+        is_srgb && !wide_or_hdr
+    }
+}
+
+/// 将 FFI 渲染意图枚举码映射为 `moxcms::RenderingIntent`（`0 = Perceptual`, `1 = RelativeColorimetric`）。
+pub fn rendering_intent_from_u8(code: u8) -> moxcms::RenderingIntent {
+    match code {
+        1 => moxcms::RenderingIntent::RelativeColorimetric,
+        2 => moxcms::RenderingIntent::Saturation,
+        3 => moxcms::RenderingIntent::AbsoluteColorimetric,
+        _ => moxcms::RenderingIntent::Perceptual,
+    }
+}
+
+#[cfg(test)]
+#[path = "color_core_tests.rs"]
+mod tests;

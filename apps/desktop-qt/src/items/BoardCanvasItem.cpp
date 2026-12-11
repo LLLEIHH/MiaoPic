@@ -6,7 +6,6 @@
 #include <QSGGeometryNode>
 #include <QWheelEvent>
 
-#include <algorithm>
 #include <cmath>
 
 #include "rendering/SGBoardGridMaterial.h"
@@ -19,46 +18,10 @@ BoardCanvasItem::BoardCanvasItem(QQuickItem* parent) : QQuickItem(parent) {
     setClip(true);
 }
 
-void BoardCanvasItem::setViewportX(double x) {
-    if (std::abs(m_vpX - x) < 1e-6) return;
-    m_vpX = x;
+void BoardCanvasItem::setViewportField(double& field, double val) {
+    if (std::abs(field - val) < 1e-6) return;
+    field = val;
     emit viewportChanged();
-    update();
-}
-
-void BoardCanvasItem::setViewportY(double y) {
-    if (std::abs(m_vpY - y) < 1e-6) return;
-    m_vpY = y;
-    emit viewportChanged();
-    update();
-}
-
-void BoardCanvasItem::setViewportZoom(double zoom) {
-    const double clamped = std::clamp(zoom, 0.1, 8.0);
-    if (std::abs(m_vpZoom - clamped) < 1e-6) return;
-    m_vpZoom = clamped;
-    emit viewportChanged();
-    update();
-}
-
-void BoardCanvasItem::setBgStyle(const QString& style) {
-    if (m_bgStyle == style) return;
-    m_bgStyle = style;
-    emit bgStyleChanged();
-    update();
-}
-
-void BoardCanvasItem::setBgColor(const QColor& c) {
-    if (m_bgColor == c) return;
-    m_bgColor = c;
-    emit bgStyleChanged();
-    update();
-}
-
-void BoardCanvasItem::setDotColor(const QColor& c) {
-    if (m_dotColor == c) return;
-    m_dotColor = c;
-    emit bgStyleChanged();
     update();
 }
 
@@ -78,6 +41,13 @@ void BoardCanvasItem::resetViewport() {
     update();
 }
 
+void BoardCanvasItem::clearMarquee() {
+    m_marqueePress = false;
+    m_marqueeActive = false;
+    m_marqueeRect = QRectF();
+    emit marqueeChanged();
+}
+
 int BoardCanvasItem::bgModeInt() const noexcept {
     if (m_bgStyle == QStringLiteral("plain")) return 0;
     if (m_bgStyle == QStringLiteral("grid")) return 2;
@@ -87,20 +57,17 @@ int BoardCanvasItem::bgModeInt() const noexcept {
 QSGNode* BoardCanvasItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* data) {
     Q_UNUSED(data);
     auto* node = static_cast<QSGGeometryNode*>(oldNode);
-    if (node == nullptr) {
+    if (!node) {
         node = new QSGGeometryNode();
         auto* geom = new QSGGeometry(QSGGeometry::defaultAttributes_Point2D(), 4);
         geom->setDrawingMode(QSGGeometry::DrawTriangleStrip);
         node->setGeometry(geom);
         node->setFlag(QSGNode::OwnsGeometry);
-
-        auto* mat = new SGBoardGridMaterial();
-        node->setMaterial(mat);
+        node->setMaterial(new SGBoardGridMaterial());
         node->setFlag(QSGNode::OwnsMaterial);
     }
 
-    auto* geom = node->geometry();
-    auto* verts = geom->vertexDataAsPoint2D();
+    auto* verts = node->geometry()->vertexDataAsPoint2D();
     const float w = static_cast<float>(std::max(1.0, width()));
     const float h = static_cast<float>(std::max(1.0, height()));
     verts[0].set(0.0f, 0.0f);
@@ -125,30 +92,23 @@ void BoardCanvasItem::wheelEvent(QWheelEvent* event) {
         event->ignore();
         return;
     }
-    const double factor = delta > 0.0 ? 1.12 : (1.0 / 1.12);
-    const double nextZoom = std::clamp(m_vpZoom * factor, 0.1, 8.0);
-    if (std::abs(nextZoom - m_vpZoom) < 1e-6) {
-        event->accept();
-        return;
+    const double nextZoom = std::clamp(m_vpZoom * (delta > 0.0 ? 1.12 : (1.0 / 1.12)), 0.1, 8.0);
+    if (std::abs(nextZoom - m_vpZoom) >= 1e-6) {
+        const QPointF cur = event->position();
+        const double wx = (cur.x() - m_vpX) / m_vpZoom;
+        const double wy = (cur.y() - m_vpY) / m_vpZoom;
+        m_vpZoom = nextZoom;
+        m_vpX = cur.x() - wx * m_vpZoom;
+        m_vpY = cur.y() - wy * m_vpZoom;
+        emit viewportChanged();
+        emit viewportInteractionEnded(m_vpX, m_vpY, m_vpZoom);
+        update();
     }
-    // Zoom-to-Cursor：保持光标下的世界坐标严格不动
-    const QPointF cursor = event->position();
-    const double worldX = (cursor.x() - m_vpX) / m_vpZoom;
-    const double worldY = (cursor.y() - m_vpY) / m_vpZoom;
-    m_vpZoom = nextZoom;
-    m_vpX = cursor.x() - worldX * m_vpZoom;
-    m_vpY = cursor.y() - worldY * m_vpZoom;
-
-    emit viewportChanged();
-    emit viewportInteractionEnded(m_vpX, m_vpY, m_vpZoom);
-    update();
     event->accept();
 }
 
 void BoardCanvasItem::mousePressEvent(QMouseEvent* event) {
-    const bool isPan =
-        event->button() == Qt::MiddleButton || (m_spaceHeld && event->button() == Qt::LeftButton);
-    if (isPan) {
+    if (event->button() == Qt::MiddleButton || (m_spaceHeld && event->button() == Qt::LeftButton)) {
         m_panning = true;
         m_dragStartScreen = event->position();
         m_panStartX = m_vpX;
@@ -172,9 +132,9 @@ void BoardCanvasItem::mousePressEvent(QMouseEvent* event) {
 
 void BoardCanvasItem::mouseMoveEvent(QMouseEvent* event) {
     if (m_panning) {
-        const QPointF delta = event->position() - m_dragStartScreen;
-        m_vpX = m_panStartX + delta.x();
-        m_vpY = m_panStartY + delta.y();
+        const QPointF d = event->position() - m_dragStartScreen;
+        m_vpX = m_panStartX + d.x();
+        m_vpY = m_panStartY + d.y();
         emit viewportChanged();
         update();
         event->accept();
@@ -182,9 +142,8 @@ void BoardCanvasItem::mouseMoveEvent(QMouseEvent* event) {
     }
     if (m_marqueePress) {
         const QPointF cur = event->position();
-        if (!m_marqueeActive &&
-            (std::abs(cur.x() - m_dragStartScreen.x()) >= 4.0 ||
-             std::abs(cur.y() - m_dragStartScreen.y()) >= 4.0)) {
+        if (!m_marqueeActive && (std::abs(cur.x() - m_dragStartScreen.x()) >= 4.0 ||
+                                 std::abs(cur.y() - m_dragStartScreen.y()) >= 4.0)) {
             m_marqueeActive = true;
         }
         if (m_marqueeActive) {
@@ -207,18 +166,13 @@ void BoardCanvasItem::mouseReleaseEvent(QMouseEvent* event) {
         return;
     }
     if (m_marqueePress && event->button() == Qt::LeftButton) {
-        m_marqueePress = false;
         if (m_marqueeActive) {
             const QRectF r = m_marqueeRect;
-            m_marqueeActive = false;
-            m_marqueeRect = QRectF();
-            emit marqueeChanged();
-            const double wx = (r.left() - m_vpX) / m_vpZoom;
-            const double wy = (r.top() - m_vpY) / m_vpZoom;
-            const double ww = r.width() / m_vpZoom;
-            const double wh = r.height() / m_vpZoom;
-            emit marqueeFinished(wx, wy, ww, wh, m_marqueeAdditive);
+            clearMarquee();
+            emit marqueeFinished((r.left() - m_vpX) / m_vpZoom, (r.top() - m_vpY) / m_vpZoom,
+                                 r.width() / m_vpZoom, r.height() / m_vpZoom, m_marqueeAdditive);
         } else {
+            m_marqueePress = false;
             emit canvasClicked();
         }
         event->accept();
@@ -233,12 +187,7 @@ void BoardCanvasItem::mouseUngrabEvent() {
         setCursor(Qt::ArrowCursor);
         emit interactionChanged();
     }
-    if (m_marqueePress || m_marqueeActive) {
-        m_marqueePress = false;
-        m_marqueeActive = false;
-        m_marqueeRect = QRectF();
-        emit marqueeChanged();
-    }
+    if (m_marqueePress || m_marqueeActive) clearMarquee();
     QQuickItem::mouseUngrabEvent();
 }
 

@@ -8,6 +8,8 @@
 #include <QString>
 #include <QTimer>
 
+#include "controllers/ControllerCommon.h"
+
 namespace miaopic {
 
 /// Windows 动态 HDR 显示器状态监听器（QML 单例）。
@@ -32,14 +34,16 @@ class HdrDisplayMonitor : public QObject, public QAbstractNativeEventFilter {
     Q_PROPERTY(QString displayStatusLabel READ displayStatusLabel NOTIFY displayStateChanged)
     Q_PROPERTY(bool simulateSdr READ simulateSdr WRITE setSimulateSdr NOTIFY displayStateChanged)
     Q_PROPERTY(bool effectiveHdrOutput READ effectiveHdrOutput NOTIFY displayStateChanged)
+    Q_PROPERTY(QString displayIccPath READ displayIccPath NOTIFY displayStateChanged)
+    Q_PROPERTY(bool osColorManaged READ osColorManaged NOTIFY displayStateChanged)
+    Q_PROPERTY(int bitsPerChannel READ bitsPerChannel NOTIFY displayStateChanged)
 
 public:
     explicit HdrDisplayMonitor(QObject* parent);
     ~HdrDisplayMonitor() override;
 
-    static void setSingletonInstance(HdrDisplayMonitor* instance);
-    static HdrDisplayMonitor* instance() noexcept { return s_instance; }
-    static HdrDisplayMonitor* create(QQmlEngine* qmlEngine, QJSEngine* jsEngine);
+    MIAOPIC_QML_SINGLETON(HdrDisplayMonitor);
+    static HdrDisplayMonitor* instance() noexcept { return singletonSlot(); }
 
     /// 绑定主窗口（用于追踪当前所在屏幕与跨屏切换；传 `nullptr` 解除绑定）。
     void attachWindow(QQuickWindow* window);
@@ -59,6 +63,9 @@ public:
     [[nodiscard]] bool effectiveHdrOutput() const noexcept {
         return m_hdrDisplayActive && !m_simulateSdr;
     }
+    [[nodiscard]] QString displayIccPath() const { return m_displayIccPath; }
+    [[nodiscard]] bool osColorManaged() const noexcept { return m_osColorManaged; }
+    [[nodiscard]] int bitsPerChannel() const noexcept { return m_bitsPerChannel; }
 
     /// 供 `HdrViewportWindow` 在创建 `QRhiSwapChain` 后同步回填 `QRhiSwapChain::hdrInfo()` 探测值。
     void applyRhiSwapChainHint(bool scrgbSupported, float maxNits, float sdrWhiteNits);
@@ -82,8 +89,9 @@ private:
     float m_sdrWhiteLevelNits = 203.0f;
     float m_maxLuminanceNits = 203.0f;
     bool m_simulateSdr = false;
-
-    static HdrDisplayMonitor* s_instance;
+    QString m_displayIccPath;
+    bool m_osColorManaged = false;
+    int m_bitsPerChannel = 8;
 };
 
 }  // namespace miaopic

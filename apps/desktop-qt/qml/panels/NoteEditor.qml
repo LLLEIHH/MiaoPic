@@ -36,6 +36,7 @@ ColumnLayout {
     onAssetIdChanged: syncFromDetail()
     onNoteTextChanged: syncFromDetail()
     Component.onCompleted: syncFromDetail()
+    Component.onDestruction: noteRoot.flushNow()
 
     Layout.fillWidth: true
     Layout.minimumWidth: 0

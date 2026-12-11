@@ -2,33 +2,13 @@
 
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QJSEngine>
-
-#include <type_traits>
 
 namespace miaopic {
-
-static_assert(!std::is_default_constructible_v<EngineController>,
-              "QML_SINGLETON 必须不可默认构造，确保 Qt 6 调用 create() 而非静默 new 新实例");
-
-EngineController* EngineController::s_instance = nullptr;
 
 EngineController::EngineController(QObject* parent) : QObject(parent), m_dispatcher(this) {}
 
 EngineController::~EngineController() {
     shutdown();
-}
-
-void EngineController::setSingletonInstance(EngineController* instance) {
-    s_instance = instance;
-}
-
-EngineController* EngineController::create(QQmlEngine* qmlEngine, QJSEngine* jsEngine) {
-    Q_UNUSED(qmlEngine);
-    Q_UNUSED(jsEngine);
-    Q_ASSERT(s_instance != nullptr);
-    QJSEngine::setObjectOwnership(s_instance, QJSEngine::CppOwnership);
-    return s_instance;
 }
 
 bool EngineController::initialize() {
@@ -76,24 +56,16 @@ void EngineController::ping(const QString& message, int waitMs) {
     }
 
     const uint32_t clampedWait = waitMs < 0 ? 0U : static_cast<uint32_t>(waitMs);
-    const QByteArray utf8Msg = message.toUtf8();
-
     ++m_inFlight;
     setBusy(true);
     m_lastStatus = QStringLiteral("异步心跳执行中...");
     emit pingStateChanged();
 
-    const uint64_t requestId = m_dispatcher.registerRequest(
-        this, [this](const FfiCallResult& result) { handlePingResponse(result); });
-
-    const FfiCallResult submitRes = FfiCallResult::takeRaw(miaopic_engine_ping_async(
-        m_engine.raw(), requestId, utf8Msg.constData(), clampedWait,
-        &BridgeDispatcher::onAsyncResult, &m_dispatcher));
-
-    if (!submitRes.isOk()) {
-        m_dispatcher.cancelRequest(requestId);
-        handlePingResponse(submitRes);
-    }
+    FfiAsync::dispatchOrFail(
+        m_engine, m_dispatcher, this, miaopic_engine_ping_async,
+        [this](const FfiCallResult& result) { handlePingResponse(result); },
+        [this](const FfiCallResult& submitRes) { handlePingResponse(submitRes); },
+        message.toUtf8().constData(), clampedWait);
 }
 
 void EngineController::handlePingResponse(const FfiCallResult& result) {
@@ -139,10 +111,7 @@ void EngineController::handlePingResponse(const FfiCallResult& result) {
 }
 
 void EngineController::setBusy(bool value) {
-    if (m_busy != value) {
-        m_busy = value;
-        emit busyChanged();
-    }
+    PropUtil::setAndEmit(m_busy, value, this, &EngineController::busyChanged);
 }
 
 }  // namespace miaopic

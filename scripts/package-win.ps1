@@ -6,7 +6,7 @@
       1. cargo build --release -p miaopic-ffi -p miaopic-plugin-sidecar -p miaopic-installer
       2. cmake --preset windows-msvc-release && cmake --build --preset windows-msvc-release --target MiaoPic
       3. windeployqt 最小 Qt 6 Quick 运行时裁剪 + 按需 QML 模块部署（含 QtQuick.Shapes / Qt6Svg）+ 隔离 qt.conf
-      4. 打包思源黑体可变字体（Noto Sans SC VF，剔除未使用的旧 MiSansVF）、图标、官方插件清单与 ImageMagick 策略
+      4. 打包思源黑体可变字体（Noto Sans SC VF，剔除未使用的旧 MiSansVF）、图标与官方插件清单
       5. 调用 miaopic-installer.exe --pack 生成单文件 MiaoPic-Setup-win-x64.exe
 #>
 [CmdletBinding()]
@@ -255,7 +255,33 @@ Invoke-Step "准备部署目录并复制核心程序与外部资源" {
     Copy-Item -Path $FfiDllSrc -Destination (Join-Path $StageDir "miaopic_ffi.dll") -Force
     Copy-Item -Path $SidecarExeSrc -Destination (Join-Path $StageDir "miaopic-plugin-sidecar.exe") -Force
 
-    # 部署官方 Sidecar 插件清单（EXIF/AI 与 ImageMagick Tier 2）
+    # 自动刷新第三方开源版权与 Apache NOTICE 保留声明（GPL-3.0 第 7 条义务）
+    & (Join-Path $ScriptDir "generate-third-party-notices.ps1")
+    if ($LASTEXITCODE -ne 0) {
+        throw "generate-third-party-notices.ps1 执行失败。"
+    }
+
+    # 部署 GPL-3.0 发版合规三件套（LICENSE + COPYING + THIRD_PARTY_NOTICES.md）
+    $licenseSrc = Join-Path $RepoRoot "LICENSE"
+    if (-not (Test-Path $licenseSrc)) {
+        throw "缺少根目录 LICENSE（GNU GPL-3.0 正文）！"
+    }
+    Copy-Item -Path $licenseSrc -Destination (Join-Path $StageDir "LICENSE") -Force
+
+    $copyingSrc = Join-Path $RepoRoot "COPYING"
+    if (Test-Path $copyingSrc) {
+        Copy-Item -Path $copyingSrc -Destination (Join-Path $StageDir "COPYING") -Force
+    } else {
+        Copy-Item -Path $licenseSrc -Destination (Join-Path $StageDir "COPYING") -Force
+    }
+
+    $noticesSrc = Join-Path $V3Root "THIRD_PARTY_NOTICES.md"
+    if (-not (Test-Path $noticesSrc)) {
+        throw "缺少 v3/THIRD_PARTY_NOTICES.md！"
+    }
+    Copy-Item -Path $noticesSrc -Destination (Join-Path $StageDir "THIRD_PARTY_NOTICES.md") -Force
+
+    # 部署官方 Sidecar 插件清单（EXIF/AI）
     $officialPluginsSrc = Join-Path $V3Root "plugins-official"
     if (-not (Test-Path $officialPluginsSrc)) {
         throw "缺少官方插件清单目录：$officialPluginsSrc"
@@ -284,10 +310,6 @@ Invoke-Step "准备部署目录并复制核心程序与外部资源" {
     $dstIcons = Join-Path $StageDir "assets\icons"
     New-Item -ItemType Directory -Force -Path $dstIcons | Out-Null
     Copy-Item -Path (Join-Path $V3Root "assets\icons\miaopic.ico") -Destination $dstIcons -Force
-
-    $dstIm = Join-Path $StageDir "assets\imagemagick"
-    New-Item -ItemType Directory -Force -Path $dstIm | Out-Null
-    Copy-Item -Path (Join-Path $V3Root "assets\imagemagick\policy.xml") -Destination $dstIm -Force
 
     Copy-MsvcRuntimeDlls -DestDir $StageDir
 }
@@ -337,7 +359,7 @@ Invoke-Step "运行 windeployqt 并按需裁剪最小 Qt 6 运行时" {
     }
 
     # 裁剪 Release 运行期不需要的调试、网络 TLS、触控台与多余图像解码插件
-    # （图片解码与缩略图由 Rust miaopic-core 直出 RGBA8888，仅保留基础 ICO/PNG/JPEG/WebP/SVG）
+    # （全格式解码、白板超清 LOD、吸管与剪贴板均已迁移至 Rust miaopic-core 直出，仅保留 qsvg.dll 供 MIcon.qml 与 qico.dll）
     $pruneDirs = @(
         "qmltooling",
         "tls",
@@ -352,10 +374,13 @@ Invoke-Step "运行 windeployqt 并按需裁剪最小 Qt 6 运行时" {
         }
     }
     $pruneFiles = @(
+        "imageformats\qgif.dll",
         "imageformats\qicns.dll",
+        "imageformats\qjpeg.dll",
         "imageformats\qtga.dll",
         "imageformats\qtiff.dll",
-        "imageformats\qwbmp.dll"
+        "imageformats\qwbmp.dll",
+        "imageformats\qwebp.dll"
     )
     foreach ($f in $pruneFiles) {
         $p = Join-Path $StageDir $f
@@ -367,6 +392,13 @@ Invoke-Step "运行 windeployqt 并按需裁剪最小 Qt 6 运行时" {
     # 锁定运行期 Qt 查找路径至安装目录自身，彻底隔绝宿主机 Qt SDK 干扰
     $qtConf = "[Paths]`r`nPrefix = .`r`nPlugins = .`r`nQmlImports = qml`r`n"
     [System.IO.File]::WriteAllText((Join-Path $StageDir "qt.conf"), $qtConf, [System.Text.UTF8Encoding]::new($false))
+}
+
+Invoke-Step "执行 GPL-3.0 发版合规三件套与暂存区违禁文件终审" {
+    & (Join-Path $ScriptDir "audit-gpl3-licenses.ps1") -StageDir $StageDir
+    if ($LASTEXITCODE -ne 0) {
+        throw "发版暂存区 GPL-3.0 合规终审未通过，已阻断打包！"
+    }
 }
 
 # -----------------------------------------------------------------------------

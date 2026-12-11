@@ -17,7 +17,6 @@ pub const RPC_ERR_CANCELLED: i32 = -32005;
 pub const RPC_ERR_NOT_FOUND: i32 = -32006;
 pub const RPC_ERR_IO: i32 = -32007;
 
-/// JSON-RPC 请求帧（Host → Plugin 或 Plugin → Host 回调）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcRequest {
     pub jsonrpc: String,
@@ -29,16 +28,10 @@ pub struct RpcRequest {
 
 impl RpcRequest {
     pub fn new(id: u64, method: impl Into<String>, params: Value) -> Self {
-        Self {
-            jsonrpc: JSONRPC_VERSION.to_string(),
-            id,
-            method: method.into(),
-            params,
-        }
+        Self { jsonrpc: JSONRPC_VERSION.to_string(), id, method: method.into(), params }
     }
 }
 
-/// JSON-RPC 单向通知帧（无 `id`，用于 `host.progress` / `host.log` 等实时回传）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcNotification {
     pub jsonrpc: String,
@@ -47,14 +40,12 @@ pub struct RpcNotification {
     pub params: Value,
 }
 
-/// JSON-RPC 错误载荷。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcError {
     pub code: i32,
     pub message: String,
 }
 
-/// JSON-RPC 响应帧。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcResponse {
     pub jsonrpc: String,
@@ -67,12 +58,7 @@ pub struct RpcResponse {
 
 impl RpcResponse {
     pub fn ok(id: u64, result: Value) -> Self {
-        Self {
-            jsonrpc: JSONRPC_VERSION.to_string(),
-            id,
-            result: Some(result),
-            error: None,
-        }
+        Self { jsonrpc: JSONRPC_VERSION.to_string(), id, result: Some(result), error: None }
     }
 
     pub fn err(id: u64, code: i32, message: impl Into<String>) -> Self {
@@ -80,18 +66,11 @@ impl RpcResponse {
             jsonrpc: JSONRPC_VERSION.to_string(),
             id,
             result: None,
-            error: Some(RpcError {
-                code,
-                message: message.into(),
-            }),
+            error: Some(RpcError { code, message: message.into() }),
         }
     }
 }
 
-/// 双向单行 JSON-RPC 帧解包枚举：
-/// - `Request`：带 `id` 且带 `method`（Plugin → Host 同步回调）
-/// - `Notification`：无 `id` 但带 `method`（Plugin → Host 进度/日志通知）
-/// - `Response`：带 `id` 且无 `method`（最终动作响应）
 #[derive(Debug, Clone)]
 pub enum InboundRpcMessage {
     Request(RpcRequest),
@@ -103,18 +82,14 @@ pub enum InboundRpcMessage {
 pub fn parse_inbound_message(raw: &str) -> Result<InboundRpcMessage, serde_json::Error> {
     let val: Value = serde_json::from_str(raw)?;
     let has_method = val.get("method").is_some();
-    let has_id = val.get("id").is_some() && !val.get("id").is_some_and(Value::is_null);
-
-    if has_method && has_id {
-        Ok(InboundRpcMessage::Request(serde_json::from_value(val)?))
-    } else if has_method {
-        Ok(InboundRpcMessage::Notification(serde_json::from_value(val)?))
-    } else {
-        Ok(InboundRpcMessage::Response(serde_json::from_value(val)?))
+    let has_id = val.get("id").is_some_and(|v| !v.is_null());
+    match (has_method, has_id) {
+        (true, true) => Ok(InboundRpcMessage::Request(serde_json::from_value(val)?)),
+        (true, false) => Ok(InboundRpcMessage::Notification(serde_json::from_value(val)?)),
+        (false, _) => Ok(InboundRpcMessage::Response(serde_json::from_value(val)?)),
     }
 }
 
-/// 插件动作执行请求参数（`action.run`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActionRunParams {
@@ -132,7 +107,6 @@ pub struct ActionRunParams {
     pub options: Value,
 }
 
-/// 插件动作执行标准返回结果。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActionRunResult {

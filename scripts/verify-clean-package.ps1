@@ -65,16 +65,24 @@ try {
     $uninstallerExe = Join-Path $installDir "Uninstall MiaoPic.exe"
     $sidecarExe = Join-Path $installDir "miaopic-plugin-sidecar.exe"
     $pluginExif = Join-Path $installDir "plugins-official\miaopic.exif-ai-inspector\manifest.json"
-    $pluginMagick = Join-Path $installDir "plugins-official\miaopic.format-imagemagick\manifest.json"
     $shapesQmldir = Join-Path $installDir "qml\QtQuick\Shapes\qmldir"
     $shapesPlugin = Join-Path $installDir "qml\QtQuick\Shapes\qmlshapesplugin.dll"
     $qsvgPlugin = Join-Path $installDir "imageformats\qsvg.dll"
     $qt6SvgDll = Join-Path $installDir "Qt6Svg.dll"
     $qtConf = Join-Path $installDir "qt.conf"
+    $licenseFile = Join-Path $installDir "LICENSE"
+    $copyingFile = Join-Path $installDir "COPYING"
+    $noticesFile = Join-Path $installDir "THIRD_PARTY_NOTICES.md"
 
-    foreach ($f in @($installedExe, $uninstallerExe, $sidecarExe, $pluginExif, $pluginMagick, $shapesQmldir, $shapesPlugin, $qsvgPlugin, $qt6SvgDll, $qtConf)) {
+    foreach ($f in @($installedExe, $uninstallerExe, $sidecarExe, $pluginExif, $shapesQmldir, $shapesPlugin, $qsvgPlugin, $qt6SvgDll, $qtConf, $licenseFile, $copyingFile, $noticesFile)) {
         if (-not (Test-Path -LiteralPath $f)) {
             throw "安装目录缺少必需文件：$f"
+        }
+    }
+    $forbiddenStageFiles = @("WindowsCodecs.dll", "gswin64c.exe", "gsdll64.dll", "qjpeg.dll", "qgif.dll", "qwebp.dll", "qtiff.dll", "qtga.dll", "qwbmp.dll", "qicns.dll")
+    Get-ChildItem -Path $installDir -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($forbiddenStageFiles -contains $_.Name -or $_.Name -match '(?i)^(GRACoL|ISOcoated|RSWOP|JapanColor|USWebCoated|CoatedFOGRA).*\.(icc|icm)$') {
+            throw "安装目录发现违禁或未裁剪文件：$($_.FullName)"
         }
     }
     $installedNotoFonts = @(Get-ChildItem -Path (Join-Path $installDir "assets\fonts") -Filter "*Noto*.ttf" -File -ErrorAction SilentlyContinue)

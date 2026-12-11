@@ -1,6 +1,4 @@
 //! 图像空间图钉批注（Spatial Pin Annotations）CRUD。
-//!
-//! 允许设计师在任意素材的归一化坐标 `(x_norm, y_norm) ∈ [0.0, 1.0]` 上放置带色标的批注图钉。
 
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -23,40 +21,28 @@ pub struct AssetAnnotation {
     pub updated_at: i64,
 }
 
-fn db_err(e: rusqlite::Error) -> MiaoError {
-    MiaoError::DbMigration(e.to_string())
+const SELECT_COLS: &str = "id, asset_id, x_norm, y_norm, content, color, created_at, updated_at";
+
+fn row_to_annotation(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssetAnnotation> {
+    Ok(AssetAnnotation {
+        id: r.get(0)?,
+        asset_id: r.get(1)?,
+        x_norm: r.get(2)?,
+        y_norm: r.get(3)?,
+        content: r.get(4)?,
+        color: r.get(5)?,
+        created_at: r.get(6)?,
+        updated_at: r.get(7)?,
+    })
 }
 
 pub fn list_annotations(conn: &Connection, asset_id: &str) -> MiaoResult<Vec<AssetAnnotation>> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, asset_id, x_norm, y_norm, content, color, created_at, updated_at
-             FROM asset_annotations
-             WHERE asset_id = ?1
-             ORDER BY created_at ASC, id ASC",
-        )
-        .map_err(db_err)?;
-
-    let rows = stmt
-        .query_map([asset_id], |r| {
-            Ok(AssetAnnotation {
-                id: r.get(0)?,
-                asset_id: r.get(1)?,
-                x_norm: r.get(2)?,
-                y_norm: r.get(3)?,
-                content: r.get(4)?,
-                color: r.get(5)?,
-                created_at: r.get(6)?,
-                updated_at: r.get(7)?,
-            })
-        })
-        .map_err(db_err)?;
-
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row.map_err(db_err)?);
-    }
-    Ok(out)
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {SELECT_COLS} FROM asset_annotations
+         WHERE asset_id = ?1 ORDER BY created_at ASC, id ASC"
+    ))?;
+    let rows = stmt.query_map([asset_id], row_to_annotation)?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 pub fn add_annotation(
@@ -71,21 +57,18 @@ pub fn add_annotation(
     if trimmed.is_empty() {
         return Err(MiaoError::InvalidArgs("批注内容不能为空".into()));
     }
-    let exists: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM assets WHERE id = ?1",
-            [asset_id],
-            |r| r.get(0),
-        )
-        .map_err(db_err)?;
+    let exists: i64 =
+        conn.query_row("SELECT COUNT(*) FROM assets WHERE id = ?1", [asset_id], |r| r.get(0))?;
     if exists == 0 {
         return Err(MiaoError::AssetNotFound(format!("素材 {asset_id} 不存在")));
+    }
+    if !x_norm.is_finite() || !y_norm.is_finite() {
+        return Err(MiaoError::InvalidArgs("批注坐标必须为有限数值".into()));
     }
 
     let id = new_id();
     let now = now_ms();
-    let x = x_norm.clamp(0.0, 1.0);
-    let y = y_norm.clamp(0.0, 1.0);
+    let (x, y) = (x_norm.clamp(0.0, 1.0), y_norm.clamp(0.0, 1.0));
     let col = color
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -96,8 +79,7 @@ pub fn add_annotation(
         "INSERT INTO asset_annotations (id, asset_id, x_norm, y_norm, content, color, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
         params![id, asset_id, x, y, trimmed, col, now],
-    )
-    .map_err(db_err)?;
+    )?;
 
     Ok(AssetAnnotation {
         id,
@@ -121,21 +103,9 @@ pub fn update_annotation(
 ) -> MiaoResult<AssetAnnotation> {
     let mut current: AssetAnnotation = conn
         .query_row(
-            "SELECT id, asset_id, x_norm, y_norm, content, color, created_at, updated_at
-             FROM asset_annotations WHERE id = ?1",
+            &format!("SELECT {SELECT_COLS} FROM asset_annotations WHERE id = ?1"),
             [id],
-            |r| {
-                Ok(AssetAnnotation {
-                    id: r.get(0)?,
-                    asset_id: r.get(1)?,
-                    x_norm: r.get(2)?,
-                    y_norm: r.get(3)?,
-                    content: r.get(4)?,
-                    color: r.get(5)?,
-                    created_at: r.get(6)?,
-                    updated_at: r.get(7)?,
-                })
-            },
+            row_to_annotation,
         )
         .map_err(|_| MiaoError::AssetNotFound(format!("批注 {id} 不存在")))?;
 
@@ -169,15 +139,10 @@ pub fn update_annotation(
             current.updated_at,
             current.id
         ],
-    )
-    .map_err(db_err)?;
-
+    )?;
     Ok(current)
 }
 
 pub fn delete_annotation(conn: &Connection, id: &str) -> MiaoResult<bool> {
-    let n = conn
-        .execute("DELETE FROM asset_annotations WHERE id = ?1", [id])
-        .map_err(db_err)?;
-    Ok(n > 0)
+    Ok(conn.execute("DELETE FROM asset_annotations WHERE id = ?1", [id])? > 0)
 }

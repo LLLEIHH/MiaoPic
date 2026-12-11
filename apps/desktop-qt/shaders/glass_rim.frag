@@ -23,47 +23,35 @@ float sdRoundedBox(vec2 p, vec2 halfSize, float r) {
 void main() {
     vec2 size = max(vec2(itemWidth, itemHeight), vec2(1.0));
     vec2 halfSize = size * 0.5;
-    vec2 p = (qt_TexCoord0 - 0.5) * size;
     float r = clamp(cornerRadius, 0.0, min(halfSize.x, halfSize.y));
+    float d = sdRoundedBox((qt_TexCoord0 - 0.5) * size, halfSize, r);
 
-    float d = sdRoundedBox(p, halfSize, r);
-
-    // 1. 细腻抗锯齿外 1px 描边（严格贴合圆角路径）
+    // Qt ShaderEffect 上传的 QColor uniform 已预乘 Alpha，禁止再乘 color.a
     float outerBand = smoothstep(-1.35, -0.55, d) * (1.0 - smoothstep(-0.20, 0.45, d));
     float bAlpha = borderColor.a * outerBand;
-    vec3 bPremul = borderColor.rgb * bAlpha;
+    vec3 bPremul = borderColor.rgb * outerBand;
 
-    // 2. 沿圆角连续过渡的顶部镜面内高光 + 极微弱底缘反光（无生硬直白条出头）
     vec3 hPremul = vec3(0.0);
     float hAlpha = 0.0;
     if (enableHighlight > 0.5) {
         float innerBand = smoothstep(-2.15, -1.30, d) * (1.0 - smoothstep(-0.95, -0.35, d));
         float yNorm = clamp(qt_TexCoord0.y, 0.0, 1.0);
-        // 顶部及左右上圆角柔和渐变高光，向两侧中部自然隐退
-        float topWeight = pow(clamp(1.0 - yNorm * 1.75, 0.0, 1.0), 1.5);
-        float bottomWeight = pow(clamp((yNorm - 0.58) / 0.42, 0.0, 1.0), 2.0);
-
-        float tA = highlightTopColor.a * innerBand * topWeight;
-        float btA = highlightBottomColor.a * innerBand * bottomWeight;
-
-        // 顶部极淡玻璃表面光泽（仅限圆角内部）
+        float topFactor = innerBand * pow(clamp(1.0 - yNorm * 1.75, 0.0, 1.0), 1.5);
+        float botFactor = innerBand * pow(clamp((yNorm - 0.58) / 0.42, 0.0, 1.0), 2.0);
         float insideMask = 1.0 - smoothstep(-1.2, -0.4, d);
-        float sheenWeight = pow(clamp(1.0 - yNorm * 3.2, 0.0, 1.0), 2.2) * insideMask;
-        float sA = highlightTopColor.a * 0.14 * sheenWeight;
+        float sheenFactor = 0.14 * pow(clamp(1.0 - yNorm * 3.2, 0.0, 1.0), 2.2) * insideMask;
 
-        vec3 topP = highlightTopColor.rgb * tA;
-        vec3 botP = highlightBottomColor.rgb * btA;
-        vec3 sheenP = highlightTopColor.rgb * sA;
+        float tA = highlightTopColor.a * topFactor;
+        float btA = highlightBottomColor.a * botFactor;
+        float sA = highlightTopColor.a * sheenFactor;
 
-        hPremul = topP + botP * (1.0 - tA);
+        hPremul = highlightTopColor.rgb * topFactor + highlightBottomColor.rgb * botFactor * (1.0 - tA);
         hAlpha = tA + btA * (1.0 - tA);
-        hPremul = hPremul + sheenP * (1.0 - hAlpha);
-        hAlpha = hAlpha + sA * (1.0 - hAlpha);
+        hPremul += highlightTopColor.rgb * sheenFactor * (1.0 - hAlpha);
+        hAlpha += sA * (1.0 - hAlpha);
     }
 
-    // 外描边叠在内高光之上
     vec3 outRgb = bPremul + hPremul * (1.0 - bAlpha);
     float outA = bAlpha + hAlpha * (1.0 - bAlpha);
-
     fragColor = vec4(outRgb, outA) * qt_Opacity;
 }

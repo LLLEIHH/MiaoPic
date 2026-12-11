@@ -26,34 +26,25 @@ void main() {
     vec2 halfBox = boxSize * 0.5;
     vec2 totalSize = boxSize + vec2(pad * 2.0);
     vec2 p = (qt_TexCoord0 - 0.5) * totalSize;
-
     float r = clamp(cornerRadius, 0.0, min(halfBox.x, halfBox.y));
 
-    // 严格剔除玻璃内部区域：绝不污染半透明磨砂底色，杜绝双重叠加发白/发脏
-    float dBase = sdRoundedBox(p, halfBox, r);
-    float outside = smoothstep(-0.6, 0.5, dBase);
-
-    // 边界平滑归零衰减，保证外扩缓冲区四边完全无裁切硬边
+    float outside = smoothstep(-0.6, 0.5, sdRoundedBox(p, halfBox, r));
     vec2 edgeDist = (totalSize * 0.5) - abs(p);
     float edgeFade = smoothstep(0.0, 4.0, min(edgeDist.x, edgeDist.y));
 
-    // 1. 贴边接触阴影（极细腻轮廓分离感，让浅色磨砂在浅灰画布上自然浮起）
     float dContact = max(sdRoundedBox(p - vec2(0.0, 1.0), halfBox, r), 0.0);
-    float cAlpha = exp(-(dContact * dContact) / (2.0 * 2.0 * 2.0)) * contactColor.a;
+    float cFalloff = exp(-(dContact * dContact) / (2.0 * 2.0 * 2.0));
+    float cAlpha = contactColor.a * cFalloff;
 
-    // 2. 柔和悬浮环境阴影（轻盈自然向下散射，无发黑脏边）
     vec2 ambHalf = max(halfBox - vec2(1.5, 0.5), vec2(1.0));
     float ambR = clamp(r - 1.0, 0.0, min(ambHalf.x, ambHalf.y));
     float dAmb = max(sdRoundedBox(p - vec2(0.0, ambientOffsetY), ambHalf, ambR), 0.0);
     float sigma = max(ambientBlur * 0.48, 1.0);
-    float aAlpha = exp(-(dAmb * dAmb) / (2.0 * sigma * sigma)) * ambientColor.a;
+    float aFalloff = exp(-(dAmb * dAmb) / (2.0 * sigma * sigma));
+    float aAlpha = ambientColor.a * aFalloff;
 
-    // 预乘 Alpha 合成两层阴影
-    vec3 cPremul = contactColor.rgb * cAlpha;
-    vec3 aPremul = ambientColor.rgb * aAlpha;
-    vec3 outRgb = cPremul + aPremul * (1.0 - cAlpha);
+    // Qt 6 ShaderEffect 上传的 QColor uniform 已预乘 Alpha，仅乘空间衰减因子避免双重预乘
+    vec3 outRgb = contactColor.rgb * cFalloff + ambientColor.rgb * aFalloff * (1.0 - cAlpha);
     float outA = cAlpha + aAlpha * (1.0 - cAlpha);
-
-    float mask = outside * edgeFade * qt_Opacity;
-    fragColor = vec4(outRgb, outA) * mask;
+    fragColor = vec4(outRgb, outA) * (outside * edgeFade * qt_Opacity);
 }

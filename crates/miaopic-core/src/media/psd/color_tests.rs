@@ -153,7 +153,7 @@ fn cmyk_16bit_white_maps_to_white() {
 }
 
 #[test]
-fn cmyk_16bit_big_endian_byte_order_is_swapped_for_lcms2() {
+fn cmyk_16bit_big_endian_byte_order_is_swapped_for_moxcms() {
     // 非回文大端值：0xFF00（≈0.4% 油墨，接近白）vs 0x00FF（≈99.6% 油墨，深黑）
     // 若未交换高低字节，两者亮度会彻底颠倒。
     let near_white = solid_planes(PsdMode::Cmyk, 16, 0xFF00, 1);
@@ -209,15 +209,13 @@ fn color_error_maps_to_miao_error() {
 }
 
 #[test]
-fn intent_and_flags_helpers_are_stable() {
-    // 这些是文档承诺的默认参数，改动需同步更新文档
-    let _ = default_intent();
-    let _ = default_flags();
+fn intent_helper_is_stable() {
+    assert_eq!(default_intent(), moxcms::RenderingIntent::Perceptual);
 }
 
 #[test]
-fn large_image_parallel_cmyk16_and_rgb16_thread_context_match_expected() {
-    // 256×260 = 66,560 像素，超过 PAR_PIXEL_THRESHOLD(65,536)，覆盖 Rayon + lcms2::ThreadContext 并行路径
+fn large_image_parallel_cmyk16_and_rgb16_moxcms_match_expected() {
+    // 256×260 = 66,560 像素，超过 PAR_PIXEL_THRESHOLD(65,536)，覆盖 Rayon + moxcms 并行路径
     let (w, h) = (256usize, 260usize);
     let n = w * h;
 
@@ -225,13 +223,13 @@ fn large_image_parallel_cmyk16_and_rgb16_thread_context_match_expected() {
     let cmyk_rgba = planes_to_srgb_rgba8(&cmyk_planes, w, h, PsdMode::Cmyk, 16, false, None)
         .expect("大图 CMYK16 并行转换应成功");
     assert_eq!(cmyk_rgba.len(), n * 4);
-    assert!(cmyk_rgba[0] > 240 && cmyk_rgba[(n - 1) * 4] > 240);
+    assert!(cmyk_rgba[0] > 235 && cmyk_rgba[(n - 1) * 4] > 235);
     assert_eq!(cmyk_rgba[3], 255);
     assert_eq!(cmyk_rgba[n * 4 - 1], 255);
 
     // sRGB identity profile 短路路径（RGB8 & RGB16）
-    let srgb_icc = lcms2::Profile::new_srgb()
-        .icc()
+    let srgb_icc = moxcms::ColorProfile::new_srgb()
+        .encode()
         .expect("应能导出内置 sRGB ICC");
     let rgb8_planes = vec![vec![123u8; n], vec![45u8; n], vec![67u8; n]];
     let rgb8_rgba = planes_to_srgb_rgba8(

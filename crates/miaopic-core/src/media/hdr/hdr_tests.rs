@@ -11,7 +11,7 @@ use super::math::{
     tone_map_agx, tone_map_bt2390, ColorPrimaries, TransferFunction, SDR_REF_WHITE_NITS,
 };
 use super::png3::{decode_png_hdr, probe_png_hdr};
-use super::raw::{decode_pfm_to_hdr, decode_radiance_hdr, extract_raw_embedded_jpeg};
+use super::raw::{decode_radiance_hdr, extract_raw_embedded_jpeg};
 use super::tiff_hdr::{decode_tiff_hdr, probe_tiff_hdr};
 use super::ultrahdr::{decode_ultrahdr_linear, decode_ultrahdr_sdr_base, probe_ultrahdr};
 use super::{HdrKind, ToneMapOperator};
@@ -344,26 +344,6 @@ fn camera_raw_detection_beats_tiff_magic_and_extracts_embedded_jpeg() {
 }
 
 #[test]
-fn parses_pfm_float32_bridge_output() {
-    let mut pfm = b"PF\n2 1\n-1.0\n".to_vec();
-    for v in [2.5f32, 1.0, 0.5, 0.2, 0.4, 0.8] {
-        pfm.extend_from_slice(&v.to_le_bytes());
-    }
-    let img = decode_pfm_to_hdr(
-        &pfm,
-        HdrKind::SceneLinear,
-        None,
-        true,
-        32,
-        1000.0,
-        "PFM Test".into(),
-    )
-    .unwrap();
-    assert_eq!((img.width, img.height), (2, 1));
-    assert!((f16::from_bits(img.rgba16f[0]).to_f32() - 2.5).abs() < 0.02);
-}
-
-#[test]
 fn omni_bar_hdr_search_filters_by_hdr_type_and_color_shortcut() {
     use crate::db::conn::{Db, OpenMode};
     use crate::db::migrate::migrate;
@@ -580,7 +560,7 @@ fn openexr_supports_decreasing_y_and_rejects_chroma_subsampling() {
     // row 2 (y=12) -> B=3.0
     assert!((f16::from_bits(img.rgba16f[4 * 4 + 2]).to_f32() - 3.0).abs() < 0.01);
 
-    // 2. xSampling = 2 子采样 EXR 必须被拒绝以回退 Tier 2
+    // 2. xSampling = 2 子采样 EXR 必须被拒绝以交由 L3 插件
     let mut sub = Vec::new();
     sub.extend_from_slice(&[0x76, 0x2F, 0x31, 0x01]);
     sub.extend_from_slice(&2u32.to_le_bytes());
@@ -598,7 +578,7 @@ fn openexr_supports_decreasing_y_and_rejects_chroma_subsampling() {
     push_exr_attr(&mut sub, "compression", "compression", &[0u8]);
     push_exr_attr(&mut sub, "dataWindow", "box2i", &dw);
     sub.push(0);
-    assert!(decode_exr(&sub).is_err(), "子采样 EXR 必须返回 Err 交由 Tier 2");
+    assert!(decode_exr(&sub).is_err(), "子采样 EXR 必须返回 Err 交由 L3 插件");
 }
 
 #[test]
@@ -709,6 +689,18 @@ fn ultrahdr_log_domain_interpolation_avoids_linear_halo_and_preserves_icc() {
         "应识别主图 Display P3 原色并在 profile_label 标注，实际: {}",
         hdr_img.profile_label
     );
+}
+
+#[test]
+fn agx_preserves_neutral_gray_balance_without_pink_cast() {
+    for &v in &[0.05f32, 0.18, 0.5, 1.0, 4.0, 12.0] {
+        let out = tone_map_agx([v, v, v]);
+        assert!(
+            (out[0] - out[1]).abs() < 2e-3 && (out[1] - out[2]).abs() < 2e-3,
+            "AgX 对中性灰 {v} 必须保持 RGB 均衡无偏粉，实际 {:?}",
+            out
+        );
+    }
 }
 
 

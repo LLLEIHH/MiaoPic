@@ -10,6 +10,7 @@ layout(std140, binding = 0) uniform buf {
     float gamma;
     float stemBoost;
     float _pad;
+    vec4 snapViewport;
 };
 
 layout(binding = 1) uniform sampler2D atlasTex;

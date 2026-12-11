@@ -1,16 +1,12 @@
-//! 每库轻量 SQLite 连接池：复用 1 条读写连接 + 至多 2 条只读连接，严格收敛页缓存内存。
-//!
-//! 设计动机：
-//! - 此前每次 FFI 请求都重新 `Db::open` 并分配 64 MB `cache_size`，并发 4 路查询瞬间吃掉 256 MB 堆且频繁销毁重建 B-Tree 页缓存；
-//! - 本连接池按规范化库路径缓存 1 条 RW 连接（16 MB `cache_size`）与至多 2 条 RO 连接（各 8 MB `cache_size`），总页缓存峰值 ≤ 32 MB；
-//! - 在 `checkpoint_truncate`、`close_library` 与切库时必须先调用 [`evict`] 关闭全部池化句柄，确保无残留读事务阻塞 `PRAGMA wal_checkpoint(TRUNCATE)`。
+//! 每库轻量 SQLite 连接池：复用 1 条读写连接（16 MB）+ 至多 2 条只读连接（各 8 MB），
+//! 溢出读使用 4 MB 临时连接；支持每库维护闸门确保 `evict` / `wal_checkpoint(TRUNCATE)` 独占无阻塞。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, RwLock};
 
 use crate::error::MiaoResult;
 
@@ -23,19 +19,27 @@ pub const POOL_RW_CACHE_KB: i64 = 16_000;
 pub const POOL_RO_CACHE_KB: i64 = 8_000;
 /// 溢出临时只读连接页缓存上限（4 MB，用完即关闭）。
 pub const OVERFLOW_RO_CACHE_KB: i64 = 4_000;
-/// 每个库最多保留的空闲只读连接数。
 const MAX_IDLE_RO_CONNS: usize = 2;
-/// `evict()` 等待在途 RO 连接归还关闭的最大安全兜底时长（防极端错误重入永久死锁）。
+/// `evict()` 等待在途 RO 连接归还关闭的最大安全兜底时长。
 const EVICT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct RoPoolState {
     idle: Vec<Db>,
-    /// 当前正在执行中的全部 RO 借出数（含池槽位与溢出临时连接）。
     in_flight: usize,
-    /// 当前被借出占用的池内 RO 槽位数（`idle.len() + checked_out_pooled <= MAX_IDLE_RO_CONNS`）。
     checked_out_pooled: usize,
-    /// 已被 `evict` 驱逐：禁止新借出复用池槽位，也禁止归还至 `idle`。
     evicted: bool,
+}
+
+impl RoPoolState {
+    fn finish_lease(&mut self, is_pooled: bool, drained: &Condvar) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+        if is_pooled {
+            self.checked_out_pooled = self.checked_out_pooled.saturating_sub(1);
+        }
+        if self.in_flight == 0 {
+            drained.notify_all();
+        }
+    }
 }
 
 struct PoolEntry {
@@ -73,8 +77,6 @@ impl PoolEntry {
         for db in idle_ros {
             let _ = db.close();
         }
-
-        // 等待在途 RW 闭包结束并关闭句柄
         if let Some(db) = self.rw.lock().take() {
             let _ = db.close();
         }
@@ -82,10 +84,7 @@ impl PoolEntry {
         // 等待全部在途 RO 闭包完成并关闭句柄，防止 WAL checkpoint(TRUNCATE) 被残留读事务阻塞
         let deadline = Instant::now() + EVICT_DRAIN_TIMEOUT;
         let mut state = self.ro.lock();
-        while state.in_flight > 0 {
-            if Instant::now() >= deadline {
-                break;
-            }
+        while state.in_flight > 0 && Instant::now() < deadline {
             let _ = self.ro_drained.wait_until(&mut state, deadline);
         }
         let leftovers = std::mem::take(&mut state.idle);
@@ -102,15 +101,14 @@ impl PoolEntry {
             }
         }
         if let Some(guard) = self.ro.try_lock() {
-            for db in guard.idle.iter() {
+            for db in &guard.idle {
                 db.shrink_memory();
             }
         }
     }
 }
 
-/// RAII 借出守护：保证无论 `Db::open` 失败还是用户闭包 panic，
-/// 都在连接句柄实际关闭后正确扣减 `in_flight` 并唤醒等待中的 `evict()`。
+/// RAII 借出守护：无论失败或 panic，均在连接实际关闭后再扣减 `in_flight` 并唤醒 `evict()`。
 struct RoLeaseGuard {
     entry: Arc<PoolEntry>,
     is_pooled: bool,
@@ -124,28 +122,16 @@ impl RoLeaseGuard {
             let mut state = self.entry.ro.lock();
             if can_keep && !state.evicted && state.idle.len() < MAX_IDLE_RO_CONNS {
                 state.idle.push(db);
-                state.in_flight = state.in_flight.saturating_sub(1);
-                state.checked_out_pooled = state.checked_out_pooled.saturating_sub(1);
-                if state.in_flight == 0 {
-                    self.entry.ro_drained.notify_all();
-                }
+                state.finish_lease(true, &self.entry.ro_drained);
                 None
             } else {
-                // 延迟扣减 in_flight，直到锁外完成 db.close() 后再唤醒 evict()
                 Some(db)
             }
         };
-
+        // 延迟扣减 in_flight，直到锁外完成 db.close() 后再唤醒 evict()
         if let Some(db) = to_close {
             let _ = db.close();
-            let mut state = self.entry.ro.lock();
-            state.in_flight = state.in_flight.saturating_sub(1);
-            if self.is_pooled {
-                state.checked_out_pooled = state.checked_out_pooled.saturating_sub(1);
-            }
-            if state.in_flight == 0 {
-                self.entry.ro_drained.notify_all();
-            }
+            self.entry.ro.lock().finish_lease(self.is_pooled, &self.entry.ro_drained);
         }
         self.active = false;
     }
@@ -153,18 +139,10 @@ impl RoLeaseGuard {
 
 impl Drop for RoLeaseGuard {
     fn drop(&mut self) {
-        if !self.active {
-            return;
+        if self.active {
+            self.entry.ro.lock().finish_lease(self.is_pooled, &self.entry.ro_drained);
+            self.active = false;
         }
-        let mut state = self.entry.ro.lock();
-        state.in_flight = state.in_flight.saturating_sub(1);
-        if self.is_pooled {
-            state.checked_out_pooled = state.checked_out_pooled.saturating_sub(1);
-        }
-        if state.in_flight == 0 {
-            self.entry.ro_drained.notify_all();
-        }
-        self.active = false;
     }
 }
 
@@ -173,19 +151,51 @@ fn pools() -> &'static Mutex<HashMap<String, Arc<PoolEntry>>> {
     POOLS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn entry_for(db_path: &Path) -> (String, Arc<PoolEntry>) {
+/// 每库维护闸门：常规读写持共享 `read_recursive`，维护/驱逐持独占 `write`。
+fn maint_lock_for(key: &str) -> Arc<RwLock<()>> {
+    static GATES: OnceLock<Mutex<HashMap<String, Arc<RwLock<()>>>>> = OnceLock::new();
+    GATES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .entry(key.to_string())
+        .or_insert_with(|| Arc::new(RwLock::new(())))
+        .clone()
+}
+
+/// RAII 读写槽守卫：闭包 panic 或残留未提交事务时强制回滚并丢弃脏连接。
+struct RwSlotGuard<'a> {
+    slot: &'a mut Option<Db>,
+    key: &'a str,
+    entry: &'a Arc<PoolEntry>,
+}
+
+impl Drop for RwSlotGuard<'_> {
+    fn drop(&mut self) {
+        let should_drop = self.slot.as_ref().is_some_and(|db| {
+            !ensure_clean_autocommit(db)
+                || std::thread::panicking()
+                || self.entry.is_evicted()
+                || !entry_still_registered(self.key, self.entry)
+        });
+        if should_drop {
+            if let Some(old) = self.slot.take() {
+                let _ = old.close();
+            }
+        }
+    }
+}
+
+fn entry_for(db_path: &Path) -> Arc<PoolEntry> {
     let key = normalize_path_key(db_path);
-    let mut map = pools().lock();
-    let entry = map
-        .entry(key.clone())
+    pools()
+        .lock()
+        .entry(key)
         .or_insert_with(|| Arc::new(PoolEntry::new(db_path.to_path_buf())))
-        .clone();
-    (key, entry)
+        .clone()
 }
 
 fn entry_still_registered(key: &str, entry: &Arc<PoolEntry>) -> bool {
-    let map = pools().lock();
-    map.get(key).is_some_and(|cur| Arc::ptr_eq(cur, entry))
+    pools().lock().get(key).is_some_and(|cur| Arc::ptr_eq(cur, entry))
 }
 
 fn ensure_clean_autocommit(db: &Db) -> bool {
@@ -196,44 +206,37 @@ fn ensure_clean_autocommit(db: &Db) -> bool {
     db.conn().is_autocommit()
 }
 
-/// 在池化只读连接上执行闭包。
-///
-/// 优先借用空闲 RO 连接（8 MB `cache_size`）；当并发活跃 RO 超过 `MAX_IDLE_RO_CONNS` (2) 路时，
-/// 溢出请求打开 4 MB (`OVERFLOW_RO_CACHE_KB`) 临时只读连接，用完即关闭不入空闲池。
+/// 在池化只读连接上执行闭包（池满 2 路时自动开 4 MB 溢出只读连接，用完即关闭）。
 pub fn with_ro<T>(db_path: &Path, f: impl FnOnce(&Db) -> MiaoResult<T>) -> MiaoResult<T> {
-    let (_key, entry) = entry_for(db_path);
+    let gate = maint_lock_for(&normalize_path_key(db_path));
+    let _maint = gate.read_recursive();
 
-    let (pooled_db, is_pooled) = {
+    let (entry, pooled_db, is_pooled) = loop {
+        let entry = entry_for(db_path);
         let mut state = entry.ro.lock();
-        if let Some(d) = state.idle.pop() {
-            state.in_flight += 1;
+        if state.evicted {
+            continue;
+        }
+        state.in_flight += 1;
+        let (db_opt, pooled) = if let Some(d) = state.idle.pop() {
             state.checked_out_pooled += 1;
             (Some(d), true)
-        } else if !state.evicted && state.checked_out_pooled < MAX_IDLE_RO_CONNS {
-            state.in_flight += 1;
+        } else if state.checked_out_pooled < MAX_IDLE_RO_CONNS {
             state.checked_out_pooled += 1;
             (None, true)
         } else {
-            state.in_flight += 1;
             (None, false)
-        }
+        };
+        drop(state);
+        break (entry, db_opt, pooled);
     };
 
-    // 声明顺序至关重要：lease 先于 db，若 f(&db) panic，db 先 drop 关闭句柄，lease 再扣减 in_flight 并通知 evict()
-    let lease = RoLeaseGuard {
-        entry: Arc::clone(&entry),
-        is_pooled,
-        active: true,
-    };
-
+    // 声明顺序至关重要：lease 先于 db，panic 展开时 db 先 drop 关闭句柄，lease 再扣减 in_flight 通知 evict()
+    let lease = RoLeaseGuard { entry: Arc::clone(&entry), is_pooled, active: true };
     let db = match pooled_db {
         Some(d) => d,
         None => {
-            let cache_kb = if is_pooled {
-                POOL_RO_CACHE_KB
-            } else {
-                OVERFLOW_RO_CACHE_KB
-            };
+            let cache_kb = if is_pooled { POOL_RO_CACHE_KB } else { OVERFLOW_RO_CACHE_KB };
             Db::open_with_cache_kb(&entry.db_path, OpenMode::ReadOnly, cache_kb)?
         }
     };
@@ -245,35 +248,39 @@ pub fn with_ro<T>(db_path: &Path, f: impl FnOnce(&Db) -> MiaoResult<T>) -> MiaoR
 
 /// 在池化唯一读写连接上串行执行闭包（16 MB `cache_size`）。
 pub fn with_rw<T>(db_path: &Path, f: impl FnOnce(&mut Db) -> MiaoResult<T>) -> MiaoResult<T> {
-    let (key, entry) = entry_for(db_path);
-    let mut slot = entry.rw.lock();
-    if slot.is_none() {
-        *slot = Some(Db::open_with_cache_kb(
-            &entry.db_path,
-            OpenMode::ReadWrite,
-            POOL_RW_CACHE_KB,
-        )?);
-    }
-    let db = slot.as_mut().expect("rw connection initialized");
-    let res = f(db);
+    let key = normalize_path_key(db_path);
+    let gate = maint_lock_for(&key);
+    let _maint = gate.read_recursive();
 
-    let healthy = ensure_clean_autocommit(db);
-    if !healthy || entry.is_evicted() || !entry_still_registered(&key, &entry) {
-        if let Some(old) = slot.take() {
-            let _ = old.close();
+    loop {
+        let entry = entry_for(db_path);
+        if entry.is_evicted() {
+            continue;
         }
+        let mut slot = entry.rw.lock();
+        if slot.is_none() {
+            *slot = Some(Db::open_with_cache_kb(&entry.db_path, OpenMode::ReadWrite, POOL_RW_CACHE_KB)?);
+        }
+        let guard = RwSlotGuard { slot: &mut slot, key: &key, entry: &entry };
+        return f(guard.slot.as_mut().expect("rw connection initialized"));
     }
-    res
+}
+
+/// 独占维护闸门：驱逐并关闭指定库的全部池化连接后，在无任何并发池化连接可打开的窗口内执行闭包。
+pub fn with_exclusive_maintenance<T>(db_path: &Path, f: impl FnOnce() -> MiaoResult<T>) -> MiaoResult<T> {
+    crate::color::index::evict(db_path);
+    let key = normalize_path_key(db_path);
+    let gate = maint_lock_for(&key);
+    let _maint = gate.write();
+    if let Some(entry) = pools().lock().remove(&key) {
+        entry.close_all();
+    }
+    f()
 }
 
 /// 立即驱逐并关闭指定库的全部池化连接（切库、关库及 WAL checkpoint 前必须调用）。
 pub fn evict(db_path: &Path) {
-    crate::color::index::evict(db_path);
-    let key = normalize_path_key(db_path);
-    let removed = pools().lock().remove(&key);
-    if let Some(entry) = removed {
-        entry.close_all();
-    }
+    let _ = with_exclusive_maintenance(db_path, || Ok(()));
 }
 
 /// 关闭全部已缓存的数据库连接。
@@ -285,7 +292,7 @@ pub fn evict_all() {
     }
 }
 
-/// 对所有空闲池化连接执行 `PRAGMA shrink_memory`，主动向 OS 归还 SQLite 页缓存。
+/// 对所有空闲池化连接执行 `PRAGMA shrink_memory`，向 OS 归还 SQLite 页缓存。
 pub fn shrink_all() {
     let entries: Vec<Arc<PoolEntry>> = pools().lock().values().cloned().collect();
     for entry in entries {
@@ -402,5 +409,46 @@ mod tests {
             "evict() 必须等待在途 RO 闭包完成并关闭句柄后才返回"
         );
         reader.join().unwrap();
+    }
+
+    #[test]
+    fn panic_inside_with_rw_rolls_back_and_drops_dirty_connection() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("panic_rw.db");
+
+        with_rw(&db_path, |db| {
+            crate::db::migrate::migrate(db.conn_mut())?;
+            Ok(())
+        })
+        .unwrap();
+
+        // 在 with_rw 内部开启未提交事务后直接 panic，验证 RwSlotGuard 回滚并丢弃脏连接
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: MiaoResult<()> = with_rw(&db_path, |db| {
+                db.conn()
+                    .execute_batch("BEGIN IMMEDIATE;")
+                    .map_err(|e| crate::error::MiaoError::DbMigration(e.to_string()))?;
+                crate::db::tags::find_or_create(db.conn(), "ghost_uncommitted_tag")?;
+                panic!("simulated panic mid-transaction");
+            });
+        }));
+        assert!(res.is_err(), "闭包内模拟 panic 应被 catch_unwind 捕获");
+
+        // 后续 with_rw 必须拿到干净的新连接，且先前未提交行已被回滚
+        let tag_cnt: i64 = with_rw(&db_path, |db| {
+            assert!(db.conn().is_autocommit(), "新借出的 RW 连接必须处于干净 autocommit 态");
+            let c: i64 = db
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM tags WHERE name = 'ghost_uncommitted_tag'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| crate::error::MiaoError::DbMigration(e.to_string()))?;
+            Ok(c)
+        })
+        .unwrap();
+        assert_eq!(tag_cnt, 0, "panic 展开时未提交事务必须被回滚");
+        evict(&db_path);
     }
 }

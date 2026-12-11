@@ -79,7 +79,7 @@ private slots:
 
         miaopic::PluginController plugins(nullptr);
         plugins.initialize(&engine, &library, &organize, &shell);
-        QTRY_VERIFY_WITH_TIMEOUT(plugins.plugins().size() >= 2, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(plugins.plugins().size() >= 1, 5000);
 
         miaopic::AssetContextController ctx(nullptr);
         ctx.initialize(&engine, &library, &organize, &board, &registry, &pool, &shell, cfgDir);

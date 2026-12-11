@@ -13,8 +13,7 @@
 - `crates/miaopic-core/`：纯 Rust 核心引擎（已剥离 `napi` / Node 依赖），包含 `db` / `media` / `search` / `board` / `import` / `sync` / `eagle` / `watcher` / `layout` / `color` 全部业务模块、内置 ICC 色彩配置文件（`assets/icc/`）及验证示例（`examples/`）
 - `crates/installer/`：纯 Rust 自绘 Windows 安装与卸载程序（可直接复用于 Qt 6 打包产物）
 - `schema.sql`：SQLite 数据库基线 Schema（`miaopic-core/src/db/migrate.rs` 通过相对路径编译期嵌入）
-- `assets/imagemagick/policy.xml`：ImageMagick Tier 2 安全沙箱策略配置
-- `docs/`：架构无关的核心设计文档（产品总规范、PSD 原生解码、ImageMagick Tier 2、格式边界表、第三方许可、Windows 构建链说明）
+- `docs/`：架构无关的核心设计文档（产品总规范、L3 动态编解码插件构建、插件开发指南、第三方许可、Windows 构建链说明）
 - `test-fixtures/`：真实图片 / CMYK & 16-bit PSD 测试样本
 
 ## 说明

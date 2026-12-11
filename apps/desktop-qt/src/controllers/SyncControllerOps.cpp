@@ -1,23 +1,35 @@
 #include "controllers/SyncController.h"
 
-#include <QDir>
-#include <QJsonDocument>
 #include <QJsonObject>
 
-#include "bridge/BridgeDispatcher.h"
 #include "controllers/EngineController.h"
 #include "controllers/LibraryController.h"
 #include "miaopic_ffi.h"
 
 namespace miaopic {
 
-namespace {
-
-QString canonicalCompareKey(const QString& path) {
-    return QDir::cleanPath(QDir::fromNativeSeparators(path)).toLower();
+void SyncController::failSync(const FfiCallResult& res, bool toast) {
+    m_lastError = res.message;
+    emit syncStateChanged();
+    if (toast) showToast(res.message, QStringLiteral("error"));
 }
 
-}  // namespace
+template <typename FfiFn, typename OkFn, typename ErrFn, typename... Args>
+void SyncController::dispatchSyncJson(FfiFn ffiFn, OkFn&& onOk, ErrFn&& onErr, Args&&... args) {
+    const QString dbPath =
+        (m_engine != nullptr && m_engine->ready()) ? currentDbPath() : QString();
+    if (dbPath.isEmpty()) return;
+    const uint64_t expectedGen = m_libraryGen;
+    const QString expectedDbKey = AppPaths::canonicalPathKey(dbPath);
+    FfiAsync::dispatchJson(
+        m_engine->engineHandle(), m_engine->dispatcher(), this, ffiFn,
+        [this, expectedGen, expectedDbKey]() {
+            return expectedGen == m_libraryGen &&
+                   AppPaths::canonicalPathKey(currentDbPath()) == expectedDbKey;
+        },
+        std::forward<OkFn>(onOk), std::forward<ErrFn>(onErr), dbPath.toUtf8().constData(),
+        std::forward<Args>(args)...);
+}
 
 void SyncController::applyStatusObject(const QJsonObject& obj) {
     m_isManagedLibrary = obj.value(QStringLiteral("isManagedLibrary")).toBool(false);
@@ -27,8 +39,7 @@ void SyncController::applyStatusObject(const QJsonObject& obj) {
     m_lastSyncedAt = static_cast<qint64>(obj.value(QStringLiteral("lastSyncedAt")).toDouble(0));
     m_trackedDevices = obj.value(QStringLiteral("trackedDevices")).toInt(0);
 
-    const QJsonObject cfg = obj.value(QStringLiteral("config")).toObject();
-    if (!cfg.isEmpty()) {
+    if (const QJsonObject cfg = obj.value(QStringLiteral("config")).toObject(); !cfg.isEmpty()) {
         m_backendType = cfg.value(QStringLiteral("backendType")).toString(QStringLiteral("fs"));
         m_remotePath = cfg.value(QStringLiteral("remotePath")).toString();
         m_deviceId = cfg.value(QStringLiteral("deviceId")).toString();
@@ -46,100 +57,37 @@ void SyncController::applyStatusObject(const QJsonObject& obj) {
 }
 
 void SyncController::refreshSyncStatus() {
-    if (m_engine == nullptr || !m_engine->ready()) return;
-    const QString dbPath = currentDbPath();
+    const QString dbPath =
+        (m_engine != nullptr && m_engine->ready()) ? currentDbPath() : QString();
     if (dbPath.isEmpty()) return;
-
     const uint64_t seq = ++m_statusSeq;
-    BridgeDispatcher& dispatcher = m_engine->dispatcher();
-    const QByteArray dbUtf8 = dbPath.toUtf8();
-
-    const uint64_t reqId = dispatcher.registerRequest(this, [this, seq](const FfiCallResult& res) {
-        if (seq != m_statusSeq) return;
-        if (!res.isOk()) {
-            m_lastError = res.message;
-            emit syncStateChanged();
-            return;
-        }
-        const QJsonObject obj = QJsonDocument::fromJson(res.payloadJsonUtf8).object();
-        applyStatusObject(obj);
-    });
-
-    const FfiCallResult sub = FfiCallResult::takeRaw(miaopic_sync_status_async(
-        m_engine->engineHandle().raw(), reqId, dbUtf8.constData(),
-        &BridgeDispatcher::onAsyncResult, &dispatcher));
-    if (!sub.isOk()) {
-        dispatcher.cancelRequest(reqId);
-    }
+    const uint64_t expectedGen = m_libraryGen;
+    FfiAsync::dispatchJson(
+        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_sync_status_async,
+        [this, seq, expectedGen]() { return seq == m_statusSeq && expectedGen == m_libraryGen; },
+        [this](const QJsonObject& obj) { applyStatusObject(obj); },
+        [this](const FfiCallResult& res) { failSync(res, false); }, dbPath.toUtf8().constData());
 }
 
 void SyncController::ensureManagedRoot(const QString& nameHint) {
-    if (m_engine == nullptr || !m_engine->ready()) return;
-    const QString dbPath = currentDbPath();
-    if (dbPath.isEmpty()) return;
-
-    const uint64_t expectedGen = m_libraryGen;
-    const QString expectedDbKey = canonicalCompareKey(dbPath);
-    BridgeDispatcher& dispatcher = m_engine->dispatcher();
-    const QByteArray dbUtf8 = dbPath.toUtf8();
-    const QByteArray hintUtf8 = nameHint.trimmed().toUtf8();
-    const char* hintPtr = hintUtf8.isEmpty() ? nullptr : hintUtf8.constData();
-
-    const uint64_t reqId =
-        dispatcher.registerRequest(this, [this, expectedGen, expectedDbKey](const FfiCallResult& res) {
-            if (expectedGen != m_libraryGen ||
-                canonicalCompareKey(currentDbPath()) != expectedDbKey) {
-                return;
-            }
-            if (!res.isOk()) {
-                m_lastError = res.message;
-                emit syncStateChanged();
-                showToast(res.message, QStringLiteral("error"));
-                return;
-            }
-            const QJsonObject obj = QJsonDocument::fromJson(res.payloadJsonUtf8).object();
+    dispatchSyncJson(
+        miaopic_library_ensure_managed_async,
+        [this](const QJsonObject& obj) {
             if (obj.contains(QStringLiteral("status"))) {
                 applyStatusObject(obj.value(QStringLiteral("status")).toObject());
             }
-            if (m_library != nullptr) {
-                m_library->refreshSnapshot();
-            }
-            showToast(QStringLiteral("托管素材根目录已就绪，可开启跨端增量同步"), QStringLiteral("success"));
-        });
-
-    const FfiCallResult sub = FfiCallResult::takeRaw(miaopic_library_ensure_managed_async(
-        m_engine->engineHandle().raw(), reqId, dbUtf8.constData(), hintPtr,
-        &BridgeDispatcher::onAsyncResult, &dispatcher));
-    if (!sub.isOk()) {
-        dispatcher.cancelRequest(reqId);
-    }
+            if (m_library != nullptr) m_library->refreshSnapshot();
+            showToast(QStringLiteral("托管素材根目录已就绪，可开启跨端增量同步"),
+                      QStringLiteral("success"));
+        },
+        [this](const FfiCallResult& res) { failSync(res); },
+        FfiAsync::cStrOrNull(nameHint.trimmed().toUtf8()));
 }
 
 void SyncController::ensureIndexedRoot(const QString& nameHint) {
-    if (m_engine == nullptr || !m_engine->ready()) return;
-    const QString dbPath = currentDbPath();
-    if (dbPath.isEmpty()) return;
-
-    const uint64_t expectedGen = m_libraryGen;
-    const QString expectedDbKey = canonicalCompareKey(dbPath);
-    BridgeDispatcher& dispatcher = m_engine->dispatcher();
-    const QByteArray dbUtf8 = dbPath.toUtf8();
-    const QByteArray hintUtf8 = nameHint.trimmed().toUtf8();
-    const char* hintPtr = hintUtf8.isEmpty() ? nullptr : hintUtf8.constData();
-
-    const uint64_t reqId =
-        dispatcher.registerRequest(this, [this, expectedGen, expectedDbKey](const FfiCallResult& res) {
-            if (expectedGen != m_libraryGen ||
-                canonicalCompareKey(currentDbPath()) != expectedDbKey) {
-                return;
-            }
-            if (!res.isOk()) {
-                m_lastError = res.message;
-                emit syncStateChanged();
-                showToast(res.message, QStringLiteral("error"));
-                return;
-            }
-            const QJsonObject obj = QJsonDocument::fromJson(res.payloadJsonUtf8).object();
+    dispatchSyncJson(
+        miaopic_library_ensure_indexed_async,
+        [this](const QJsonObject& obj) {
             const QString libName = obj.value(QStringLiteral("libraryName")).toString();
             if (obj.contains(QStringLiteral("status"))) {
                 applyStatusObject(obj.value(QStringLiteral("status")).toObject());
@@ -148,53 +96,27 @@ void SyncController::ensureIndexedRoot(const QString& nameHint) {
                 m_library->refreshSnapshot();
                 m_library->refreshOffline();
             }
-            showToast(libName.isEmpty()
-                          ? QStringLiteral("索引素材库已就绪")
-                          : QStringLiteral("已创建索引素材库「%1」").arg(libName),
+            showToast(libName.isEmpty() ? QStringLiteral("索引素材库已就绪")
+                                        : QStringLiteral("已创建索引素材库「%1」").arg(libName),
                       QStringLiteral("ok"));
-        });
-
-    const FfiCallResult sub = FfiCallResult::takeRaw(miaopic_library_ensure_indexed_async(
-        m_engine->engineHandle().raw(), reqId, dbUtf8.constData(), hintPtr,
-        &BridgeDispatcher::onAsyncResult, &dispatcher));
-    if (!sub.isOk()) {
-        dispatcher.cancelRequest(reqId);
-    }
+        },
+        [this](const FfiCallResult& res) { failSync(res); },
+        FfiAsync::cStrOrNull(nameHint.trimmed().toUtf8()));
 }
 
 void SyncController::initNasSharedRoot(const QString& nasDir, const QString& nameHint) {
-    if (m_engine == nullptr || !m_engine->ready()) return;
-    const QString dbPath = currentDbPath();
     const QString cleanNas = normalizePathOrUrl(nasDir);
-    if (dbPath.isEmpty() || cleanNas.isEmpty()) return;
-
-    const uint64_t expectedGen = m_libraryGen;
-    const QString expectedDbKey = canonicalCompareKey(dbPath);
-    BridgeDispatcher& dispatcher = m_engine->dispatcher();
-    const QByteArray dbUtf8 = dbPath.toUtf8();
-    const QByteArray nasUtf8 = cleanNas.toUtf8();
-    const QByteArray hintUtf8 = nameHint.trimmed().toUtf8();
-    const char* hintPtr = hintUtf8.isEmpty() ? nullptr : hintUtf8.constData();
-
-    const uint64_t reqId = dispatcher.registerRequest(
-        this, [this, dbPath, expectedGen, expectedDbKey](const FfiCallResult& res) {
-            if (expectedGen != m_libraryGen ||
-                canonicalCompareKey(currentDbPath()) != expectedDbKey) {
-                return;
-            }
-            if (!res.isOk()) {
-                m_lastError = res.message;
-                emit syncStateChanged();
-                showToast(res.message, QStringLiteral("error"));
-                return;
-            }
-            const QJsonObject obj = QJsonDocument::fromJson(res.payloadJsonUtf8).object();
+    if (cleanNas.isEmpty()) return;
+    const QString dbPath = currentDbPath();
+    dispatchSyncJson(
+        miaopic_library_init_nas_shared_async,
+        [this, dbPath](const QJsonObject& obj) {
             const QString libName = obj.value(QStringLiteral("libraryName")).toString();
-            const QString nasRoot = obj.value(QStringLiteral("nasRootPath")).toString();
             if (obj.contains(QStringLiteral("status"))) {
                 applyStatusObject(obj.value(QStringLiteral("status")).toObject());
             }
-            recordRecentLibrary(dbPath, libName, nasRoot, true);
+            recordRecentLibrary(dbPath, libName, obj.value(QStringLiteral("nasRootPath")).toString(),
+                                true);
             if (m_library != nullptr) {
                 m_library->refreshSnapshot();
                 m_library->refreshOffline();
@@ -202,225 +124,134 @@ void SyncController::initNasSharedRoot(const QString& nasDir, const QString& nam
             showToast(QStringLiteral("已连接 NAS 共享库「%1」，正在扫描并同步…").arg(libName),
                       QStringLiteral("ok"));
             syncNowInternal(false);
-        });
-
-    const FfiCallResult sub = FfiCallResult::takeRaw(miaopic_library_init_nas_shared_async(
-        m_engine->engineHandle().raw(), reqId, dbUtf8.constData(), nasUtf8.constData(), hintPtr,
-        &BridgeDispatcher::onAsyncResult, &dispatcher));
-    if (!sub.isOk()) {
-        dispatcher.cancelRequest(reqId);
-    }
-}
-
-void SyncController::saveSyncConfig(const QString& backendType, const QString& remotePath,
-                                    const QString& deviceId, bool thinClient, bool autoSync,
-                                    bool ensureManaged) {
-    saveSyncConfigInternal(backendType, remotePath, deviceId, thinClient, autoSync, ensureManaged,
-                           false);
-}
-
-void SyncController::saveAndSync(const QString& backendType, const QString& remotePath,
-                                 const QString& deviceId, bool thinClient, bool autoSync) {
-    saveSyncConfigInternal(backendType, remotePath, deviceId, thinClient, autoSync, false, true);
+        },
+        [this](const FfiCallResult& res) { failSync(res); }, cleanNas.toUtf8().constData(),
+        FfiAsync::cStrOrNull(nameHint.trimmed().toUtf8()));
 }
 
 void SyncController::saveSyncConfigInternal(const QString& backendType, const QString& remotePath,
                                             const QString& deviceId, bool thinClient, bool autoSync,
                                             bool ensureManaged, bool triggerSyncAfter) {
-    if (m_engine == nullptr || !m_engine->ready()) return;
     if (triggerSyncAfter && m_syncing) return;
-    const QString dbPath = currentDbPath();
-    if (dbPath.isEmpty()) return;
-
-    QJsonObject req;
-    req.insert(QStringLiteral("backendType"), backendType.trimmed());
-    req.insert(QStringLiteral("remotePath"), normalizePathOrUrl(remotePath));
-    req.insert(QStringLiteral("deviceId"), deviceId.trimmed());
-    req.insert(QStringLiteral("thinClient"), thinClient);
-    req.insert(QStringLiteral("autoSync"), autoSync);
-    req.insert(QStringLiteral("ensureManagedRoot"), ensureManaged);
-
-    const uint64_t expectedGen = m_libraryGen;
-    const QString expectedDbKey = canonicalCompareKey(dbPath);
-    const QByteArray reqBytes = QJsonDocument(req).toJson(QJsonDocument::Compact);
-    const QByteArray dbUtf8 = dbPath.toUtf8();
-    BridgeDispatcher& dispatcher = m_engine->dispatcher();
-
-    const uint64_t reqId = dispatcher.registerRequest(
-        this, [this, triggerSyncAfter, expectedGen, expectedDbKey](const FfiCallResult& res) {
-            if (expectedGen != m_libraryGen ||
-                canonicalCompareKey(currentDbPath()) != expectedDbKey) {
-                return;
-            }
-            if (!res.isOk()) {
-                m_lastError = res.message;
-                emit syncStateChanged();
-                showToast(res.message, QStringLiteral("error"));
-                if (triggerSyncAfter) {
-                    emit syncCompleted(false, res.message);
-                }
-                return;
-            }
-            const QJsonObject obj = QJsonDocument::fromJson(res.payloadJsonUtf8).object();
+    const QJsonObject req{
+        {QStringLiteral("backendType"), backendType.trimmed()},
+        {QStringLiteral("remotePath"), normalizePathOrUrl(remotePath)},
+        {QStringLiteral("deviceId"), deviceId.trimmed()},
+        {QStringLiteral("thinClient"), thinClient},
+        {QStringLiteral("autoSync"), autoSync},
+        {QStringLiteral("ensureManagedRoot"), ensureManaged},
+    };
+    dispatchSyncJson(
+        miaopic_sync_configure_async,
+        [this, triggerSyncAfter](const QJsonObject& obj) {
             applyStatusObject(obj);
             if (triggerSyncAfter) {
                 syncNow();
             } else {
                 showToast(QStringLiteral("增量同步配置已保存"), QStringLiteral("success"));
             }
-        });
-
-    const FfiCallResult sub = FfiCallResult::takeRaw(miaopic_sync_configure_async(
-        m_engine->engineHandle().raw(), reqId, dbUtf8.constData(), reqBytes.constData(),
-        &BridgeDispatcher::onAsyncResult, &dispatcher));
-    if (!sub.isOk()) {
-        dispatcher.cancelRequest(reqId);
-    }
-}
-
-void SyncController::syncNow() {
-    syncNowInternal(false);
+        },
+        [this, triggerSyncAfter](const FfiCallResult& res) {
+            failSync(res);
+            if (triggerSyncAfter) emit syncCompleted(false, res.message);
+        },
+        JsonUtil::toCompact(req).constData());
 }
 
 void SyncController::syncNowInternal(bool silent) {
     if (m_engine == nullptr || !m_engine->ready() || m_syncing) return;
     const QString dbPath = currentDbPath();
     if (dbPath.isEmpty()) {
-        if (!silent) {
-            showToast(QStringLiteral("请先打开素材库"), QStringLiteral("warning"));
-        }
+        if (!silent) showToast(QStringLiteral("请先打开素材库"), QStringLiteral("warning"));
         return;
     }
 
     setSyncing(true);
     const uint64_t expectedGen = m_libraryGen;
-    const QString expectedDbKey = canonicalCompareKey(dbPath);
-    const QByteArray dbUtf8 = dbPath.toUtf8();
-    const QByteArray cacheUtf8 = currentCacheRoot().toUtf8();
-    BridgeDispatcher& dispatcher = m_engine->dispatcher();
-
-    const uint64_t reqId =
-        dispatcher.registerRequest(this, [this, silent, expectedGen, expectedDbKey](const FfiCallResult& res) {
-            setSyncing(false);
-            // 若在途期间已经切库或关闭库，丢弃过时同步回调以防串库污染
-            if (expectedGen != m_libraryGen || canonicalCompareKey(currentDbPath()) != expectedDbKey) {
+    const QString expectedDbKey = AppPaths::canonicalPathKey(dbPath);
+    FfiAsync::dispatchOrFail(
+        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_sync_now_async,
+        [this, silent, expectedGen, expectedDbKey](const FfiCallResult& res) {
+            // 先校验代际与目标 DB，再修改 m_syncing，防止旧库滞留回调误清状态
+            if (expectedGen != m_libraryGen ||
+                AppPaths::canonicalPathKey(currentDbPath()) != expectedDbKey) {
                 return;
             }
+            setSyncing(false);
             if (!res.isOk()) {
-            m_lastError = res.message;
-            emit syncStateChanged();
-            if (!silent) {
-                showToast(res.message, QStringLiteral("error"));
+                failSync(res, !silent);
+                emit syncCompleted(false, res.message);
+                return;
             }
-            emit syncCompleted(false, res.message);
-            return;
-        }
-        const QJsonObject root = QJsonDocument::fromJson(res.payloadJsonUtf8).object();
-        if (root.contains(QStringLiteral("status"))) {
-            applyStatusObject(root.value(QStringLiteral("status")).toObject());
-        }
-        const QJsonObject rep = root.value(QStringLiteral("report")).toObject();
-        m_lastReport = rep.toVariantMap();
-        const int pushed = rep.value(QStringLiteral("pushedOps")).toInt();
-        const int applied = rep.value(QStringLiteral("appliedOps")).toInt();
-        const int blobsUp = rep.value(QStringLiteral("blobsUploaded")).toInt();
-        const int blobsDown = rep.value(QStringLiteral("blobsDownloaded")).toInt();
-        const int diskAdded = rep.value(QStringLiteral("diskAdded")).toInt();
-        const int diskRestored = rep.value(QStringLiteral("diskRestored")).toInt();
-        const int diskOffline = rep.value(QStringLiteral("diskOffline")).toInt();
-        const int diskFolders = rep.value(QStringLiteral("diskFoldersAdded")).toInt();
-        const int ms = rep.value(QStringLiteral("elapsedMs")).toInt();
+            const QJsonObject root = JsonUtil::parseObject(res.payloadJsonUtf8);
+            if (root.contains(QStringLiteral("status"))) {
+                applyStatusObject(root.value(QStringLiteral("status")).toObject());
+            }
+            const QJsonObject rep = root.value(QStringLiteral("report")).toObject();
+            m_lastReport = rep.toVariantMap();
+            auto iv = [&rep](const char* k) { return rep.value(QLatin1String(k)).toInt(); };
+            const int pushed = iv("pushedOps"), applied = iv("appliedOps");
+            const int diskAdded = iv("diskAdded"), diskFolders = iv("diskFoldersAdded");
+            const int ms = iv("elapsedMs");
 
-        if (m_isNasShared) {
             m_lastSyncSummary =
-                QStringLiteral("NAS 同步完成：发现 %1 图 / %2 目录，推送 %3 条 / 合并 %4 条（%5 ms）")
-                    .arg(diskAdded)
-                    .arg(diskFolders)
-                    .arg(pushed)
-                    .arg(applied)
-                    .arg(ms);
-        } else {
-            m_lastSyncSummary =
-                QStringLiteral("同步完成：推送 %1 条 / 合并 %2 条，原图 ↑%3 ↓%4（%5 ms）")
-                    .arg(pushed)
-                    .arg(applied)
-                    .arg(blobsUp)
-                    .arg(blobsDown)
-                    .arg(ms);
-        }
-        emit lastReportChanged();
-
-        const bool hasRemoteOrDiskDelta =
-            applied > 0 || diskAdded > 0 || diskRestored > 0 || diskOffline > 0 || diskFolders > 0;
-
-        if (!silent) {
-            showToast(m_lastSyncSummary, QStringLiteral("success"));
-        } else if (hasRemoteOrDiskDelta) {
-            showToast(QStringLiteral("已自动同步 NAS 更新（新图 %1 · 变更 %2）")
+                m_isNasShared
+                    ? QStringLiteral("NAS 同步完成：发现 %1 图 / %2 目录，推送 %3 条 / 合并 %4 条（%5 ms）")
                           .arg(diskAdded)
-                          .arg(applied + diskFolders),
-                      QStringLiteral("info"));
-        }
+                          .arg(diskFolders)
+                          .arg(pushed)
+                          .arg(applied)
+                          .arg(ms)
+                    : QStringLiteral("同步完成：推送 %1 条 / 合并 %2 条，原图 ↑%3 ↓%4（%5 ms）")
+                          .arg(pushed)
+                          .arg(applied)
+                          .arg(iv("blobsUploaded"))
+                          .arg(iv("blobsDownloaded"))
+                          .arg(ms);
+            emit lastReportChanged();
 
-        if (m_library != nullptr && (!silent || hasRemoteOrDiskDelta)) {
-            m_library->refreshSnapshot();
-            m_library->refreshOffline();
-        }
-        emit syncCompleted(true, m_lastSyncSummary);
-    });
-
-    const FfiCallResult sub = FfiCallResult::takeRaw(miaopic_sync_now_async(
-        m_engine->engineHandle().raw(), reqId, dbUtf8.constData(), cacheUtf8.constData(),
-        nullptr, &BridgeDispatcher::onAsyncResult, &dispatcher));
-    if (!sub.isOk()) {
-        dispatcher.cancelRequest(reqId);
-        setSyncing(false);
-        if (!silent) {
-            showToast(sub.message, QStringLiteral("error"));
-        }
-    }
+            const bool hasDelta = applied > 0 || diskAdded > 0 || iv("diskRestored") > 0 ||
+                                  iv("diskOffline") > 0 || diskFolders > 0;
+            if (!silent) {
+                showToast(m_lastSyncSummary, QStringLiteral("success"));
+            } else if (hasDelta) {
+                showToast(QStringLiteral("已自动同步 NAS 更新（新图 %1 · 变更 %2）")
+                              .arg(diskAdded)
+                              .arg(applied + diskFolders),
+                          QStringLiteral("info"));
+            }
+            if (m_library != nullptr && (!silent || hasDelta)) {
+                m_library->refreshSnapshot();
+                m_library->refreshOffline();
+            }
+            emit syncCompleted(true, m_lastSyncSummary);
+        },
+        [this, silent](const FfiCallResult& sub) {
+            setSyncing(false);
+            if (!silent) showToast(sub.message, QStringLiteral("error"));
+        },
+        dbPath.toUtf8().constData(), currentCacheRoot().toUtf8().constData(), nullptr);
 }
 
 void SyncController::fetchOriginal(const QString& assetId) {
-    if (m_engine == nullptr || !m_engine->ready() || assetId.isEmpty()) return;
-    const QString dbPath = currentDbPath();
-    if (dbPath.isEmpty()) return;
-
-    const uint64_t expectedGen = m_libraryGen;
-    const QString expectedDbKey = canonicalCompareKey(dbPath);
-    BridgeDispatcher& dispatcher = m_engine->dispatcher();
-    const QByteArray dbUtf8 = dbPath.toUtf8();
-    const QByteArray aidUtf8 = assetId.toUtf8();
-
-    const uint64_t reqId = dispatcher.registerRequest(
-        this, [this, assetId, expectedGen, expectedDbKey](const FfiCallResult& res) {
-            if (expectedGen != m_libraryGen ||
-                canonicalCompareKey(currentDbPath()) != expectedDbKey) {
-                return;
-            }
-            if (!res.isOk()) {
-                showToast(res.message, QStringLiteral("error"));
-                emit originalFetched(assetId, false, false, QString());
-                return;
-            }
-            const QJsonObject obj = QJsonDocument::fromJson(res.payloadJsonUtf8).object();
+    if (assetId.isEmpty()) return;
+    dispatchSyncJson(
+        miaopic_sync_fetch_original_async,
+        [this, assetId](const QJsonObject& obj) {
             const bool downloaded = obj.value(QStringLiteral("downloaded")).toBool(false);
-            const QString absPath = obj.value(QStringLiteral("absPath")).toString();
             if (downloaded) {
-                showToast(QStringLiteral("已按需拉取原图并通过 BLAKE3 校验"), QStringLiteral("success"));
-                if (m_library != nullptr) {
-                    m_library->refreshSnapshot();
-                }
+                showToast(QStringLiteral("已按需拉取原图并通过 BLAKE3 校验"),
+                          QStringLiteral("success"));
+                if (m_library != nullptr) m_library->refreshSnapshot();
             }
-            emit originalFetched(assetId, true, downloaded, absPath);
-        });
-
-    const FfiCallResult sub = FfiCallResult::takeRaw(miaopic_sync_fetch_original_async(
-        m_engine->engineHandle().raw(), reqId, dbUtf8.constData(), aidUtf8.constData(),
-        nullptr, &BridgeDispatcher::onAsyncResult, &dispatcher));
-    if (!sub.isOk()) {
-        dispatcher.cancelRequest(reqId);
-    }
+            emit originalFetched(assetId, true, downloaded,
+                                 obj.value(QStringLiteral("absPath")).toString());
+        },
+        [this, assetId](const FfiCallResult& res) {
+            showToast(res.message, QStringLiteral("error"));
+            emit originalFetched(assetId, false, false, QString());
+        },
+        assetId.toUtf8().constData(), nullptr);
 }
 
 }  // namespace miaopic

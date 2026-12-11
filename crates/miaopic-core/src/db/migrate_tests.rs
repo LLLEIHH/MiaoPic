@@ -44,8 +44,8 @@ fn fresh_db_migrates_to_current_version() {
     assert_eq!(report.before, 0);
     assert_eq!(report.after, CURRENT_SCHEMA_VERSION);
     assert!(report.changed());
-    // 新库也要跑完全部版本（v2/v3/v4/v5/v6 在空库上幂等）
-    assert_eq!(report.applied, vec![1, 2, 3, 4, 5, 6]);
+    // 新库也要跑完全部版本（v2..v7 在空库上幂等）
+    assert_eq!(report.applied, vec![1, 2, 3, 4, 5, 6, 7]);
 }
 
 #[test]
@@ -74,7 +74,7 @@ fn migration_is_idempotent() {
     assert!(second.applied.is_empty());
 
     // 版本记录不得重复插入
-    assert_eq!(applied_versions(db.conn()).unwrap(), vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(applied_versions(db.conn()).unwrap(), vec![1, 2, 3, 4, 5, 6, 7]);
 }
 
 #[test]
@@ -174,7 +174,36 @@ fn partial_indexes_and_views_exist() {
             |r| r.get(0),
         )
         .unwrap();
-    assert!(idx >= 10, "schema.sql 定义了多个索引，实际只有 {idx} 个");
+    assert!(idx >= 14, "schema.sql 定义了多个索引，实际只有 {idx} 个");
+
+    // 确认 v7 新增高 ROI 索引均已就位且冗余 idx_folders_path 已删除
+    for required in [
+        "idx_assets_trashed",
+        "idx_assets_imported_id",
+        "idx_assets_size",
+        "idx_assets_unhashed",
+        "idx_boards_folder",
+        "idx_folders_parent_sort",
+    ] {
+        let exists: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                [required],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(exists, 1, "缺少 v7 性能索引: {required}");
+    }
+    let redundant: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_folders_path'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(redundant, 0, "冗余索引 idx_folders_path 应已移除");
 }
 
 #[test]

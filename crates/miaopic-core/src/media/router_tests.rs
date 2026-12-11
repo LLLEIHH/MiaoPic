@@ -140,14 +140,16 @@ fn empty_file_is_rejected() {
 }
 
 #[test]
-fn tier2_format_returns_actionable_error() {
+fn unknown_format_returns_unsupported_and_corrupt_dds_uses_native_path() {
     let tmp = tempfile::TempDir::new().unwrap();
     let (_c, router) = setup();
-    let src = write_fixture(tmp.path(), "poster.psb", b"not really a psb");
+    let src_dds = write_fixture(tmp.path(), "texture.dds", b"not really a dds");
+    let err_dds = router.thumb(&src_dds).unwrap_err();
+    assert_eq!(err_dds.code(), crate::error::ERR_DECODE_FAILED);
 
-    let err = router.thumb(&src).unwrap_err();
-    assert_eq!(err.code(), crate::error::ERR_UNSUPPORTED_FORMAT);
-    assert!(err.to_string().contains("全格式增强插件"));
+    let src_unk = write_fixture(tmp.path(), "mystery.xyz", b"not an image");
+    let err_unk = router.thumb(&src_unk).unwrap_err();
+    assert_eq!(err_unk.code(), crate::error::ERR_UNSUPPORTED_FORMAT);
 }
 
 /// 核心安全测试：16-bit PSD 经过完整 router 链路也必须被拦截，

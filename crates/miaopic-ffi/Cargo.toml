@@ -4,7 +4,7 @@ version = "3.0.0"
 description = "MiaoPic v3 Rust -> C/C++ 稳定 ABI 桥接层（cdylib + cbindgen）"
 license = "GPL-3.0"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.85"
 
 [lib]
 name = "miaopic_ffi"

@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -14,7 +14,7 @@ use crate::error::{MiaoError, MiaoResult};
 
 use super::rpc_dispatch::HOST_APP_VERSION;
 use super::runtime::{resolve_plugin_entry, PluginRuntime};
-use super::zip_reader::is_windows_reserved_name;
+use super::zip_reader::{is_windows_reserved_name, sanitize_rel_path};
 
 /// 已知权限全集（与 `manifest.schema.json` 严格对齐，兼容 `meta:write` / `metadata:write`）。
 pub const KNOWN_PERMISSIONS: &[&str] = &[
@@ -43,9 +43,15 @@ pub const KNOWN_PLACEMENTS: &[&str] = &[
 ];
 
 /// 保留的内置 Omni-Bar 字段前缀，插件 `searchFields` 不得覆盖。
-const RESERVED_SEARCH_FIELDS: &[&str] = &[
-    "W", "H", "R", "S", "F", "T", "C", "D", "HDR", "META",
-];
+const RESERVED_SEARCH_FIELDS: &[&str] = &["W", "H", "R", "S", "F", "T", "C", "D", "HDR", "META"];
+
+macro_rules! ensure_valid {
+    ($cond:expr, $($arg:tt)+) => {
+        if !$cond {
+            return Err(MiaoError::InvalidArgs(format!($($arg)+)));
+        }
+    };
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -81,7 +87,6 @@ pub struct PluginActionInputContrib {
     pub max: Option<f64>,
     #[serde(default)]
     pub step: Option<f64>,
-    /// 条件可见：当所列字段当前值命中数组内任一项时才显示该输入项
     #[serde(default)]
     pub visible_when: BTreeMap<String, Vec<String>>,
     #[serde(default)]
@@ -218,16 +223,12 @@ pub struct PluginManifest {
     pub api_version: String,
     pub min_app_version: String,
     pub main: String,
-    /// 可选显式运行时类型（省略时根据 `main` 后缀自动推断）
     #[serde(default)]
     pub runtime: Option<PluginRuntime>,
-    /// 可选附加启动参数（在 `--plugin <id>` 之前传入）
     #[serde(default)]
     pub args: Vec<String>,
-    /// 默认动作超时上限（毫秒，范围 1000..=120000）
     #[serde(default)]
     pub timeout_ms: Option<u64>,
-    /// 检查器扩展元数据键名 → 中文/可读显示标题映射表
     #[serde(default)]
     pub meta_labels: BTreeMap<String, String>,
     #[serde(default)]
@@ -243,13 +244,9 @@ pub struct DiscoveredPlugin {
     pub manifest: PluginManifest,
     pub plugin_dir: PathBuf,
     pub runtime: PluginRuntime,
-    /// 主入口文件路径（原生二进制或脚本路径）
     pub entry_file: Option<PathBuf>,
-    /// 可实际拉起的执行程序路径（若入口与运行时均就绪则为 `Some`）
     pub entry_exe: Option<PathBuf>,
-    /// 解释器前置参数（如 Python `-u`）
     pub launch_prefix_args: Vec<String>,
-    /// 未就绪时的诊断错误（例如缺少 Python 解释器或缺失入口文件）
     pub entry_error: Option<String>,
     pub official: bool,
 }
@@ -257,51 +254,50 @@ pub struct DiscoveredPlugin {
 impl PluginManifest {
     /// 校验清单合法性（ID、版本、API 版本、权限、入口路径、动作/设置/搜索字段）。
     pub fn validate(&self) -> MiaoResult<()> {
-        if !is_valid_plugin_id(&self.id) {
-            return Err(MiaoError::InvalidArgs(format!(
-                "非法插件 id {:?}（需为 3~64 位小写字母/数字/._-，且以字母或数字开头）",
-                self.id
-            )));
-        }
-        if self.name.trim().is_empty() || self.name.chars().count() > 64 {
-            return Err(MiaoError::InvalidArgs("插件 name 需为 1~64 字符".into()));
-        }
-        if !is_valid_semver(&self.version) {
-            return Err(MiaoError::InvalidArgs(format!(
-                "插件 {} 的 version {:?} 不符合 SemVer 格式（如 1.0.0）",
-                self.id, self.version
-            )));
-        }
-        if self.api_version != "1.0" {
-            return Err(MiaoError::InvalidArgs(format!(
-                "不支持的插件 apiVersion: {:?}（当前宿主支持 \"1.0\"）",
-                self.api_version
-            )));
-        }
+        ensure_valid!(
+            is_valid_plugin_id(&self.id),
+            "非法插件 id {:?}（需为 3~64 位小写字母/数字/._-，且以字母或数字开头）",
+            self.id
+        );
+        ensure_valid!(
+            !self.name.trim().is_empty() && self.name.chars().count() <= 64,
+            "插件 name 需为 1~64 字符"
+        );
+        ensure_valid!(
+            parse_semver_tuple(&self.version).is_some(),
+            "插件 {} 的 version {:?} 不符合 SemVer 格式（如 1.0.0）",
+            self.id,
+            self.version
+        );
+        ensure_valid!(
+            self.api_version == "1.0",
+            "不支持的插件 apiVersion: {:?}（当前宿主支持 \"1.0\"）",
+            self.api_version
+        );
         validate_min_app_version(&self.id, &self.min_app_version)?;
-        if self.activation_events.is_empty() {
-            return Err(MiaoError::InvalidArgs("activationEvents 至少包含一项".into()));
-        }
-        validate_safe_rel_path(&self.main)?;
+        ensure_valid!(!self.activation_events.is_empty(), "activationEvents 至少包含一项");
+        validate_safe_rel_path_field("main", &self.main)?;
         validate_permissions(&self.id, &self.permissions)?;
         validate_actions(&self.id, &self.contributes.actions)?;
-        validate_settings(&self.id, &self.contributes.settings)?;
-        if !self.contributes.search_fields.is_empty() && !self.has_permission("search:extend") {
-            return Err(MiaoError::InvalidArgs(format!(
-                "插件 {} 声明了 contributes.searchFields，但缺少必需权限 \"search:extend\"",
-                self.id
-            )));
-        }
+        validate_typed_fields(
+            &format!("插件 {} 的设置项", self.id),
+            self.contributes
+                .settings
+                .iter()
+                .map(|s| (s.key.as_str(), s.title.as_str(), s.value_type.as_str(), s.options.is_empty())),
+            &["string", "secret", "number", "boolean", "select"],
+        )?;
+        ensure_valid!(
+            self.contributes.search_fields.is_empty() || self.has_permission("search:extend"),
+            "插件 {} 声明了 contributes.searchFields，但缺少必需权限 \"search:extend\"",
+            self.id
+        );
         validate_search_fields(&self.id, &self.contributes.search_fields)?;
-        for panel in &self.contributes.inspector_panels {
-            if let Some(entry) = panel.entry.as_deref() {
-                validate_safe_rel_path_field("inspectorPanels[].entry", entry)?;
-            }
+        for entry in self.contributes.inspector_panels.iter().filter_map(|p| p.entry.as_deref()) {
+            validate_safe_rel_path_field("inspectorPanels[].entry", entry)?;
         }
-        for fmt in &self.contributes.formats {
-            if let Some(entry) = fmt.preview_entry.as_deref() {
-                validate_safe_rel_path_field("formats[].previewEntry", entry)?;
-            }
+        for entry in self.contributes.formats.iter().filter_map(|f| f.preview_entry.as_deref()) {
+            validate_safe_rel_path_field("formats[].previewEntry", entry)?;
         }
         Ok(())
     }
@@ -309,68 +305,47 @@ impl PluginManifest {
     /// 权限判定（自动兼容 `meta:write` 与 `metadata:write` 同义名）。
     pub fn has_permission(&self, required: &str) -> bool {
         if required == "meta:write" || required == "metadata:write" {
-            return self
-                .permissions
-                .iter()
-                .any(|p| p == "meta:write" || p == "metadata:write");
+            return self.permissions.iter().any(|p| p == "meta:write" || p == "metadata:write");
         }
         self.permissions.iter().any(|p| p == required)
     }
 
     /// 构造带默认值的插件设置对象。
     pub fn default_settings_map(&self) -> serde_json::Map<String, Value> {
-        let mut map = serde_json::Map::new();
-        for s in &self.contributes.settings {
-            map.insert(s.key.clone(), s.default.clone());
-        }
-        map
+        self.contributes
+            .settings
+            .iter()
+            .map(|s| (s.key.clone(), s.default.clone()))
+            .collect()
     }
 }
 
 pub fn is_valid_plugin_id(id: &str) -> bool {
-    let bytes = id.as_bytes();
-    if bytes.len() < 3 || bytes.len() > 64 {
-        return false;
-    }
-    let first = bytes[0];
-    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
-        return false;
-    }
-    if id.ends_with('.') || id.contains("..") || is_windows_reserved_name(id) {
-        return false;
-    }
-    bytes
-        .iter()
-        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+    let b = id.as_bytes();
+    (3..=64).contains(&b.len())
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && !id.ends_with('.')
+        && !id.contains("..")
+        && !is_windows_reserved_name(id)
+        && b.iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-'))
 }
 
 fn parse_semver_tuple(v: &str) -> Option<(u64, u64, u64)> {
-    let core = v.split('-').next()?.split('+').next()?;
-    let mut it = core.split('.');
-    let major = it.next()?;
-    let minor = it.next()?;
-    let patch = it.next()?;
-    if it.next().is_some() {
-        return None;
-    }
-    let parse_num = |s: &str| -> Option<u64> {
+    let mut it = v.split('-').next()?.split('+').next()?.split('.');
+    let parse = |s: Option<&str>| -> Option<u64> {
+        let s = s?;
         if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        s.parse::<u64>().ok()
+        s.parse().ok()
     };
-    Some((parse_num(major)?, parse_num(minor)?, parse_num(patch)?))
-}
-
-fn is_valid_semver(v: &str) -> bool {
-    parse_semver_tuple(v).is_some()
+    let tuple = (parse(it.next())?, parse(it.next())?, parse(it.next())?);
+    it.next().is_none().then_some(tuple)
 }
 
 fn validate_min_app_version(plugin_id: &str, raw: &str) -> MiaoResult<()> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(MiaoError::InvalidArgs("minAppVersion 不能为空".into()));
-    }
+    ensure_valid!(!trimmed.is_empty(), "minAppVersion 不能为空");
     let ver_str = trimmed
         .strip_prefix(">=")
         .or_else(|| trimmed.strip_prefix('^'))
@@ -383,86 +358,38 @@ fn validate_min_app_version(plugin_id: &str, raw: &str) -> MiaoResult<()> {
         ))
     })?;
     let host = parse_semver_tuple(HOST_APP_VERSION).unwrap_or((3, 0, 0));
-    if req > host {
-        return Err(MiaoError::InvalidArgs(format!(
-            "插件 {plugin_id} 要求应用版本 {raw}，当前宿主版本为 {HOST_APP_VERSION}"
-        )));
-    }
+    ensure_valid!(
+        req <= host,
+        "插件 {plugin_id} 要求应用版本 {raw}，当前宿主版本为 {HOST_APP_VERSION}"
+    );
     Ok(())
 }
 
-pub(crate) fn validate_safe_rel_path(rel: &str) -> MiaoResult<()> {
-    validate_safe_rel_path_field("main", rel)
-}
-
 fn validate_safe_rel_path_field(field: &str, rel: &str) -> MiaoResult<()> {
-    let trimmed = rel.trim();
-    if trimmed.is_empty() {
-        return Err(MiaoError::InvalidArgs(format!("插件 {field} 路径不能为空")));
-    }
-    if trimmed.contains('\0') || trimmed.contains(':') || trimmed.starts_with('/') || trimmed.starts_with('\\') {
-        return Err(MiaoError::InvalidArgs(format!(
-            "插件 {field} 不允许使用绝对路径或非法字符: {rel}"
-        )));
-    }
-    let normalized = trimmed.replace('\\', "/");
-    let mut seg_count = 0usize;
-    for seg in normalized.split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            return Err(MiaoError::InvalidArgs(format!(
-                "插件 {field} 存在路径穿越风险: {rel}"
-            )));
-        }
-        if seg.ends_with('.') || seg.ends_with(' ') || is_windows_reserved_name(seg) {
-            return Err(MiaoError::InvalidArgs(format!(
-                "插件 {field} 包含 Windows 保留设备名或非法尾随字符: {rel}"
-            )));
-        }
-        seg_count += 1;
-        if seg_count > 32 {
-            return Err(MiaoError::InvalidArgs(format!(
-                "插件 {field} 路径深度超限: {rel}"
-            )));
-        }
-    }
-    if seg_count == 0 {
-        return Err(MiaoError::InvalidArgs(format!("插件 {field} 路径不能为空")));
-    }
-    let p = Path::new(trimmed);
-    if p.is_absolute() {
-        return Err(MiaoError::InvalidArgs(format!(
-            "插件 {field} 不允许使用绝对路径: {rel}"
-        )));
-    }
-    for comp in p.components() {
-        match comp {
-            Component::Normal(_) | Component::CurDir => {}
-            _ => {
-                return Err(MiaoError::InvalidArgs(format!(
-                    "插件 {field} 存在路径穿越风险: {rel}"
-                )));
-            }
-        }
-    }
+    sanitize_rel_path(rel.trim(), &format!("插件 {field} "), false)?;
     Ok(())
 }
 
 fn validate_permissions(plugin_id: &str, perms: &[String]) -> MiaoResult<()> {
     let mut seen = HashSet::new();
     for perm in perms {
-        if !KNOWN_PERMISSIONS.contains(&perm.as_str()) {
-            return Err(MiaoError::InvalidArgs(format!(
-                "插件 {plugin_id} 声明了未知权限: {perm}"
-            )));
-        }
-        if !seen.insert(perm.as_str()) {
-            return Err(MiaoError::InvalidArgs(format!(
-                "插件 {plugin_id} 重复声明权限: {perm}"
-            )));
-        }
+        ensure_valid!(KNOWN_PERMISSIONS.contains(&perm.as_str()), "插件 {plugin_id} 声明了未知权限: {perm}");
+        ensure_valid!(seen.insert(perm.as_str()), "插件 {plugin_id} 重复声明权限: {perm}");
+    }
+    Ok(())
+}
+
+fn validate_typed_fields<'a>(
+    scope: &str,
+    items: impl Iterator<Item = (&'a str, &'a str, &'a str, bool)>,
+    allowed_types: &[&str],
+) -> MiaoResult<()> {
+    let mut seen = HashSet::new();
+    for (key, title, value_type, options_empty) in items {
+        ensure_valid!(!key.trim().is_empty() && !title.trim().is_empty(), "{scope}存在缺少 key 或 title 的条目");
+        ensure_valid!(seen.insert(key), "{scope}重复声明: {key}");
+        ensure_valid!(allowed_types.contains(&value_type), "{scope} {key} 类型不支持: {value_type}");
+        ensure_valid!(value_type != "select" || !options_empty, "{scope}下拉项 {key} 必须提供 options");
     }
     Ok(())
 }
@@ -470,121 +397,42 @@ fn validate_permissions(plugin_id: &str, perms: &[String]) -> MiaoResult<()> {
 fn validate_actions(plugin_id: &str, actions: &[PluginActionContrib]) -> MiaoResult<()> {
     let mut seen = HashSet::new();
     for act in actions {
-        if act.id.trim().is_empty() || act.title.trim().is_empty() {
-            return Err(MiaoError::InvalidArgs(format!(
-                "插件 {plugin_id} 的 action 缺少 id 或 title"
-            )));
-        }
-        if !seen.insert(act.id.as_str()) {
-            return Err(MiaoError::InvalidArgs(format!(
-                "插件 {plugin_id} 重复声明动作 id: {}",
-                act.id
-            )));
-        }
-        if act.placements.is_empty() {
-            return Err(MiaoError::InvalidArgs(format!(
-                "插件 {plugin_id} 的动作 {} 至少需要一个 placement",
-                act.id
-            )));
-        }
+        ensure_valid!(
+            !act.id.trim().is_empty() && !act.title.trim().is_empty(),
+            "插件 {plugin_id} 的 action 缺少 id 或 title"
+        );
+        ensure_valid!(seen.insert(act.id.as_str()), "插件 {plugin_id} 重复声明动作 id: {}", act.id);
+        ensure_valid!(!act.placements.is_empty(), "插件 {plugin_id} 的动作 {} 至少需要一个 placement", act.id);
         for pl in &act.placements {
-            if !KNOWN_PLACEMENTS.contains(&pl.as_str()) {
-                return Err(MiaoError::InvalidArgs(format!(
-                    "插件 {plugin_id} 的动作 {} 使用了未知挂载点: {pl}",
-                    act.id
-                )));
-            }
+            ensure_valid!(
+                KNOWN_PLACEMENTS.contains(&pl.as_str()),
+                "插件 {plugin_id} 的动作 {} 使用了未知挂载点: {pl}",
+                act.id
+            );
         }
         if let Some(sel) = act.selection.as_deref() {
-            if !matches!(sel, "single" | "multiple" | "any" | "none") {
-                return Err(MiaoError::InvalidArgs(format!(
-                    "插件 {plugin_id} 的动作 {} 使用了无效 selection: {sel}",
-                    act.id
-                )));
-            }
+            ensure_valid!(
+                matches!(sel, "single" | "multiple" | "any" | "none"),
+                "插件 {plugin_id} 的动作 {} 使用了无效 selection: {sel}",
+                act.id
+            );
         }
-        validate_action_inputs(plugin_id, &act.id, &act.inputs)?;
+        validate_typed_fields(
+            &format!("插件 {plugin_id} 的动作 {} 输入项", act.id),
+            act.inputs
+                .iter()
+                .map(|i| (i.key.as_str(), i.title.as_str(), i.value_type.as_str(), i.options.is_empty())),
+            &["select", "number", "boolean", "string", "folder", "saveFile"],
+        )?;
         if let Some(rule) = &act.confirm_when {
-            if rule.field.trim().is_empty()
-                || rule.equals.trim().is_empty()
-                || rule.title.trim().is_empty()
-                || rule.confirm_key.trim().is_empty()
-            {
-                return Err(MiaoError::InvalidArgs(format!(
-                    "插件 {plugin_id} 的动作 {} 的 confirmWhen 缺少必填字段",
-                    act.id
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_action_inputs(
-    plugin_id: &str,
-    action_id: &str,
-    inputs: &[PluginActionInputContrib],
-) -> MiaoResult<()> {
-    let mut seen = HashSet::new();
-    for inp in inputs {
-        if inp.key.trim().is_empty() || inp.title.trim().is_empty() {
-            return Err(MiaoError::InvalidArgs(format!(
-                "插件 {plugin_id} 的动作 {action_id} 存在缺少 key 或 title 的输入项"
-            )));
-        }
-        if !seen.insert(inp.key.as_str()) {
-            return Err(MiaoError::InvalidArgs(format!(
-                "插件 {plugin_id} 的动作 {action_id} 重复声明输入项: {}",
-                inp.key
-            )));
-        }
-        if !matches!(
-            inp.value_type.as_str(),
-            "select" | "number" | "boolean" | "string" | "folder" | "saveFile"
-        ) {
-            return Err(MiaoError::InvalidArgs(format!(
-                "插件 {plugin_id} 的动作 {action_id} 输入项 {} 类型不支持: {}",
-                inp.key, inp.value_type
-            )));
-        }
-        if inp.value_type == "select" && inp.options.is_empty() {
-            return Err(MiaoError::InvalidArgs(format!(
-                "插件 {plugin_id} 的动作 {action_id} 下拉输入项 {} 必须提供 options",
-                inp.key
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn validate_settings(plugin_id: &str, settings: &[PluginSettingContrib]) -> MiaoResult<()> {
-    let mut seen = HashSet::new();
-    for s in settings {
-        if s.key.trim().is_empty() || s.title.trim().is_empty() {
-            return Err(MiaoError::InvalidArgs(format!(
-                "插件 {plugin_id} 的 setting 缺少 key 或 title"
-            )));
-        }
-        if !seen.insert(s.key.as_str()) {
-            return Err(MiaoError::InvalidArgs(format!(
-                "插件 {plugin_id} 重复声明设置项: {}",
-                s.key
-            )));
-        }
-        if !matches!(
-            s.value_type.as_str(),
-            "string" | "secret" | "number" | "boolean" | "select"
-        ) {
-            return Err(MiaoError::InvalidArgs(format!(
-                "插件 {plugin_id} 的设置项 {} 类型不支持: {}",
-                s.key, s.value_type
-            )));
-        }
-        if s.value_type == "select" && s.options.is_empty() {
-            return Err(MiaoError::InvalidArgs(format!(
-                "插件 {plugin_id} 的下拉设置项 {} 必须提供 options",
-                s.key
-            )));
+            ensure_valid!(
+                !rule.field.trim().is_empty()
+                    && !rule.equals.trim().is_empty()
+                    && !rule.title.trim().is_empty()
+                    && !rule.confirm_key.trim().is_empty(),
+                "插件 {plugin_id} 的动作 {} 的 confirmWhen 缺少必填字段",
+                act.id
+            );
         }
     }
     Ok(())
@@ -594,55 +442,38 @@ fn validate_search_fields(plugin_id: &str, fields: &[PluginSearchFieldContrib]) 
     let mut seen = HashSet::new();
     for f in fields {
         let key = f.field_key.trim();
-        let valid_chars = !key.is_empty()
+        let valid = !key.is_empty()
             && key.len() <= 16
             && key.as_bytes()[0].is_ascii_alphabetic()
-            && key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        if !valid_chars {
-            return Err(MiaoError::InvalidArgs(format!(
-                "插件 {plugin_id} 的 searchField {:?} 格式非法（需 1~16 位字母开头 ASCII 标识）",
-                f.field_key
-            )));
-        }
+            && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        ensure_valid!(valid, "插件 {plugin_id} 的 searchField {:?} 格式非法（需 1~16 位字母开头 ASCII 标识）", f.field_key);
         let upper = key.to_ascii_uppercase();
-        if RESERVED_SEARCH_FIELDS.contains(&upper.as_str()) {
-            return Err(MiaoError::InvalidArgs(format!(
-                "插件 {plugin_id} 的 searchField {upper} 与内置字段冲突"
-            )));
-        }
-        if !seen.insert(upper) {
-            return Err(MiaoError::InvalidArgs(format!(
-                "插件 {plugin_id} 重复声明 searchField: {}",
-                f.field_key
-            )));
-        }
-        if f.meta_key.trim().is_empty() {
-            return Err(MiaoError::InvalidArgs(format!(
-                "插件 {plugin_id} 的 searchField {} 缺少 metaKey",
-                f.field_key
-            )));
-        }
-        if !matches!(f.value_type.as_str(), "string" | "number") {
-            return Err(MiaoError::InvalidArgs(format!(
-                "插件 {plugin_id} 的 searchField {} 的 valueType 必须为 string 或 number",
-                f.field_key
-            )));
-        }
-        if f.supported_ops.is_empty()
-            || !f
-                .supported_ops
-                .iter()
-                .all(|op| matches!(op.as_str(), "=" | "+" | "-" | "~" | "!"))
-        {
-            return Err(MiaoError::InvalidArgs(format!(
-                "插件 {plugin_id} 的 searchField {} 包含非法 supportedOps",
-                f.field_key
-            )));
-        }
+        ensure_valid!(!RESERVED_SEARCH_FIELDS.contains(&upper.as_str()), "插件 {plugin_id} 的 searchField {upper} 与内置字段冲突");
+        ensure_valid!(seen.insert(upper), "插件 {plugin_id} 重复声明 searchField: {}", f.field_key);
+        ensure_valid!(!f.meta_key.trim().is_empty(), "插件 {plugin_id} 的 searchField {} 缺少 metaKey", f.field_key);
+        ensure_valid!(matches!(f.value_type.as_str(), "string" | "number"), "插件 {plugin_id} 的 searchField {} 的 valueType 必须为 string 或 number", f.field_key);
+        ensure_valid!(
+            !f.supported_ops.is_empty()
+                && f.supported_ops.iter().all(|op| matches!(op.as_str(), "=" | "+" | "-" | "~" | "!")),
+            "插件 {plugin_id} 的 searchField {} 包含非法 supportedOps",
+            f.field_key
+        );
     }
     Ok(())
+}
+
+pub(crate) fn parse_and_validate_manifest(raw: &str, label: &str) -> MiaoResult<PluginManifest> {
+    let manifest: PluginManifest = serde_json::from_str(raw)
+        .map_err(|e| MiaoError::InvalidArgs(format!("解析 {label} 失败: {e}")))?;
+    manifest.validate()?;
+    Ok(manifest)
+}
+
+pub(crate) fn load_manifest_from_dir(dir: &Path) -> MiaoResult<PluginManifest> {
+    let mp = dir.join("manifest.json");
+    let raw = fs::read_to_string(&mp)
+        .map_err(|e| MiaoError::InvalidArgs(format!("读取 {} 失败: {e}", mp.display())))?;
+    parse_and_validate_manifest(&raw, &mp.display().to_string())
 }
 
 /// 从指定目录加载单个插件清单并解析运行时与入口路径。
@@ -651,13 +482,7 @@ pub fn load_plugin_dir(
     extra_bin_dirs: &[PathBuf],
     official: bool,
 ) -> MiaoResult<DiscoveredPlugin> {
-    let manifest_path = plugin_dir.join("manifest.json");
-    let raw = fs::read_to_string(&manifest_path)
-        .map_err(|e| MiaoError::InvalidArgs(format!("读取 {} 失败: {e}", manifest_path.display())))?;
-    let manifest: PluginManifest = serde_json::from_str(&raw)
-        .map_err(|e| MiaoError::InvalidArgs(format!("解析 {} 失败: {e}", manifest_path.display())))?;
-    manifest.validate()?;
-
+    let manifest = load_manifest_from_dir(plugin_dir)?;
     // 仅官方内置插件允许向宿主 extra_bin_dirs 回退复用共享 sidecar，第三方插件严禁逃逸插件目录
     let resolved = resolve_plugin_entry(
         plugin_dir,
@@ -677,6 +502,9 @@ pub fn load_plugin_dir(
         official,
     })
 }
+
+/// 已退役的官方内置插件 ID（防止覆盖升级残留的旧目录再次出现在插件列表中）。
+const RETIRED_OFFICIAL_PLUGIN_IDS: &[&str] = &["miaopic.format-imagemagick"];
 
 /// 扫描多个插件根目录（如 `plugins-official/` 与用户插件目录），按 `id` 去重返回已发现插件列表。
 pub fn discover_plugins(
@@ -698,6 +526,15 @@ pub fn discover_plugins(
 
         for dir in subdirs {
             if let Ok(plugin) = load_plugin_dir(&dir, extra_bin_dirs, *official) {
+                if RETIRED_OFFICIAL_PLUGIN_IDS.contains(&plugin.manifest.id.as_str()) {
+                    continue;
+                }
+                // 非官方用户插件目录名必须与 manifest.id 一致，防止伪造目录名抢占他人插件 ID / KV 命名空间
+                if !*official
+                    && dir.file_name().and_then(|n| n.to_str()) != Some(plugin.manifest.id.as_str())
+                {
+                    continue;
+                }
                 if seen_ids.insert(plugin.manifest.id.clone()) {
                     out.push(plugin);
                 }

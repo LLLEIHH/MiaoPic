@@ -51,20 +51,10 @@ Item {
     signal toggleFilmstrip()
     signal closeClicked()
 
-    function gridLabel(mode: int): string {
-        if (mode === 1) return "三分"
-        if (mode === 2) return "黄金"
-        if (mode === 3) return "对角"
-        if (mode === 4) return "4×4"
-        return "构图"
-    }
-
-    function bgLabel(mode: int): string {
-        if (mode === 1) return "中性灰"
-        if (mode === 2) return "画廊白"
-        if (mode === 3) return "透明格"
-        return "暗房黑"
-    }
+    readonly property var gridLabels: ["构图", "三分", "黄金", "对角", "4×4"]
+    readonly property var bgLabels: ["暗房黑", "中性灰", "画廊白", "透明格"]
+    function gridLabel(mode: int): string { return gridLabels[mode] || "构图" }
+    function bgLabel(mode: int): string { return bgLabels[mode] || "暗房黑" }
 
     implicitWidth: capsule.implicitWidth
     implicitHeight: capsule.implicitHeight
@@ -102,31 +92,10 @@ Item {
             // 左段：进度、文件名与缩放比例
             RowLayout {
                 spacing: 6
-
-                MPill {
-                    label: (barRoot.totalCount > 0 ? (barRoot.currentIndex + 1) : 0) + " / " + barRoot.totalCount
-                    active: true
-                }
-
-                MText {
-                    Layout.maximumWidth: 160
-                    text: barRoot.fileName
-                    color: Theme.textBody
-                    fontSize: Theme.fontSizeXs
-                    fontWeight: Theme.weightRegular
-                    elideRight: true
-                }
-
-                MText {
-                    text: barRoot.dimensions
-                    color: Theme.textMuted
-                    fontSize: Theme.fontSizeXs
-                }
-
-                MPill {
-                    label: barRoot.isFitMode ? ("适应 " + barRoot.zoomPercent + "%") : (barRoot.zoomPercent + "%")
-                    active: !barRoot.isFitMode
-                }
+                MPill { label: (barRoot.totalCount > 0 ? (barRoot.currentIndex + 1) : 0) + " / " + barRoot.totalCount; active: true }
+                MText { Layout.maximumWidth: 160; text: barRoot.fileName; color: Theme.textBody; fontSize: Theme.fontSizeXs; elideRight: true }
+                MText { text: barRoot.dimensions; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+                MPill { label: barRoot.isFitMode ? ("适应 " + barRoot.zoomPercent + "%") : (barRoot.zoomPercent + "%"); active: !barRoot.isFitMode }
             }
 
             Rectangle { implicitWidth: 1; implicitHeight: 18; color: Theme.borderSubtle }
@@ -135,115 +104,20 @@ Item {
             RowLayout {
                 spacing: 3
 
-                MIconButton {
-                    iconText: "‹"
-                    tooltipText: "上一张 (←)"
-                    buttonSize: 26
-                    enabled: barRoot.currentIndex > 0
-                    onClicked: barRoot.prevClicked()
-                }
-
-                MIconButton {
-                    iconText: "›"
-                    tooltipText: "下一张 (→)"
-                    buttonSize: 26
-                    enabled: barRoot.currentIndex + 1 < barRoot.totalCount
-                    onClicked: barRoot.nextClicked()
-                }
-
-                MButton {
-                    text: "适应"
-                    compact: true
-                    variant: "ghost"
-                    active: barRoot.isFitMode
-                    onClicked: barRoot.fitClicked()
-                }
-
-                MButton {
-                    text: "100%"
-                    compact: true
-                    variant: "ghost"
-                    active: !barRoot.isFitMode
-                    onClicked: barRoot.actualSizeClicked()
-                }
-
-                MIconButton {
-                    iconText: "🔒"
-                    tooltipText: "锁定缩放比例翻图 (L)"
-                    buttonSize: 26
-                    active: barRoot.lockZoom
-                    onClicked: barRoot.toggleLockZoom()
-                }
-
-                MButton {
-                    text: "底:" + barRoot.bgLabel(barRoot.bgMode)
-                    compact: true
-                    variant: "ghost"
-                    onClicked: barRoot.cycleBg()
-                }
-
-                MIconButton {
-                    iconText: "⇄"
-                    tooltipText: "水平镜像翻转 (H)"
-                    buttonSize: 26
-                    active: barRoot.mirrorX
-                    onClicked: barRoot.toggleMirror()
-                }
-
-                MIconButton {
-                    iconText: "↻"
-                    tooltipText: "顺时针旋转 90° (R)"
-                    buttonSize: 26
-                    onClicked: barRoot.rotateCwClicked()
-                }
-
-                MButton {
-                    text: "灰阶"
-                    compact: true
-                    variant: "ghost"
-                    active: barRoot.grayscaleMode
-                    onClicked: barRoot.toggleGrayscale()
-                }
-
-                MButton {
-                    text: barRoot.gridLabel(barRoot.gridMode)
-                    compact: true
-                    variant: "ghost"
-                    active: barRoot.gridMode > 0
-                    onClicked: barRoot.cycleGrid()
-                }
-
-                MButton {
-                    text: "吸管"
-                    compact: true
-                    variant: "ghost"
-                    active: barRoot.eyedropperMode
-                    onClicked: barRoot.toggleEyedropper()
-                }
-
-                MButton {
-                    text: barRoot.pinCount > 0 ? ("图钉 " + barRoot.pinCount) : "图钉"
-                    compact: true
-                    variant: "ghost"
-                    active: barRoot.annotateMode
-                    onClicked: barRoot.toggleAnnotate()
-                }
-
-                MIconButton {
-                    iconText: barRoot.slideshowActive ? "⏸" : "▶"
-                    tooltipText: "幻灯片自动巡检 (P)"
-                    buttonSize: 26
-                    active: barRoot.slideshowActive
-                    onClicked: barRoot.toggleSlideshow()
-                }
-
-                MIconButton {
-                    iconText: "▤"
-                    tooltipText: "显示 / 隐藏底部胶片条 (F)"
-                    buttonSize: 26
-                    active: barRoot.filmstripOpen
-                    onClicked: barRoot.toggleFilmstrip()
-                }
+                MIconButton { iconText: "‹"; tooltipText: "上一张 (←)"; buttonSize: 26; enabled: barRoot.currentIndex > 0; onClicked: barRoot.prevClicked() }
+                MIconButton { iconText: "›"; tooltipText: "下一张 (→)"; buttonSize: 26; enabled: barRoot.currentIndex + 1 < barRoot.totalCount; onClicked: barRoot.nextClicked() }
+                MButton { text: "适应"; compact: true; variant: "ghost"; active: barRoot.isFitMode; onClicked: barRoot.fitClicked() }
+                MButton { text: "100%"; compact: true; variant: "ghost"; active: !barRoot.isFitMode; onClicked: barRoot.actualSizeClicked() }
+                MIconButton { iconText: "🔒"; tooltipText: "锁定缩放比例翻图 (L)"; buttonSize: 26; active: barRoot.lockZoom; onClicked: barRoot.toggleLockZoom() }
+                MButton { text: "底:" + barRoot.bgLabel(barRoot.bgMode); compact: true; variant: "ghost"; onClicked: barRoot.cycleBg() }
+                MIconButton { iconText: "⇄"; tooltipText: "水平镜像翻转 (H)"; buttonSize: 26; active: barRoot.mirrorX; onClicked: barRoot.toggleMirror() }
+                MIconButton { iconText: "↻"; tooltipText: "顺时针旋转 90° (R)"; buttonSize: 26; onClicked: barRoot.rotateCwClicked() }
+                MButton { text: "灰阶"; compact: true; variant: "ghost"; active: barRoot.grayscaleMode; onClicked: barRoot.toggleGrayscale() }
+                MButton { text: barRoot.gridLabel(barRoot.gridMode); compact: true; variant: "ghost"; active: barRoot.gridMode > 0; onClicked: barRoot.cycleGrid() }
+                MButton { text: "吸管"; compact: true; variant: "ghost"; active: barRoot.eyedropperMode; onClicked: barRoot.toggleEyedropper() }
+                MButton { text: barRoot.pinCount > 0 ? ("图钉 " + barRoot.pinCount) : "图钉"; compact: true; variant: "ghost"; active: barRoot.annotateMode; onClicked: barRoot.toggleAnnotate() }
+                MIconButton { iconText: barRoot.slideshowActive ? "⏸" : "▶"; tooltipText: "幻灯片自动巡检 (P)"; buttonSize: 26; active: barRoot.slideshowActive; onClicked: barRoot.toggleSlideshow() }
+                MIconButton { iconText: "▤"; tooltipText: "显示 / 隐藏底部胶片条 (F)"; buttonSize: 26; active: barRoot.filmstripOpen; onClicked: barRoot.toggleFilmstrip() }
             }
 
             Rectangle { implicitWidth: 1; implicitHeight: 18; color: Theme.borderSubtle }
@@ -253,9 +127,7 @@ Item {
                 spacing: 4
 
                 MIconButton {
-                    iconText: "⧉"
-                    tooltipText: "复制位图到剪贴板 (Ctrl+C)"
-                    buttonSize: 26
+                    iconText: "⧉"; tooltipText: "复制位图到剪贴板 (Ctrl+C)"; buttonSize: 26
                     enabled: !barRoot.isOffline && barRoot.assetId.length > 0 && !TransferController.busyCopy
                     onClicked: TransferController.copyBitmapToClipboard(barRoot.assetId)
                 }
@@ -263,37 +135,19 @@ Item {
                 // 原生 QDrag 拖出真实原图手柄（按住拖向 Photoshop / Figma / 浏览器 / 微信）
                 Rectangle {
                     id: dragOutPill
-                    implicitWidth: dragLbl.implicitWidth + 14
-                    implicitHeight: 24
-                    radius: Theme.radiusSm
+                    implicitWidth: dragLbl.implicitWidth + 14; implicitHeight: 24; radius: Theme.radiusSm
                     color: dragMouse.containsMouse ? Theme.bgHover : Theme.bgElevated
-                    border.width: 1
-                    border.color: dragMouse.containsMouse ? Theme.accent : Theme.borderSubtle
+                    border.width: 1; border.color: dragMouse.containsMouse ? Theme.accent : Theme.borderSubtle
                     opacity: barRoot.isOffline ? 0.45 : 1.0
 
-                    MText {
-                        id: dragLbl
-                        anchors.centerIn: parent
-                        text: "↗ 拖出原图"
-                        color: Theme.textBody
-                        fontSize: Theme.fontSizeXs
-                    }
+                    MText { id: dragLbl; anchors.centerIn: parent; text: "↗ 拖出原图"; color: Theme.textBody; fontSize: Theme.fontSizeXs }
 
                     MouseArea {
                         id: dragMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
+                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.OpenHandCursor
                         enabled: !barRoot.isOffline && barRoot.assetId.length > 0
-                        cursorShape: Qt.OpenHandCursor
-                        property real startX: 0
-                        property real startY: 0
-                        property bool dragged: false
-
-                        onPressed: (m) => {
-                            startX = m.x
-                            startY = m.y
-                            dragged = false
-                        }
+                        property real startX: 0; property real startY: 0; property bool dragged: false
+                        onPressed: (m) => { startX = m.x; startY = m.y; dragged = false }
                         onPositionChanged: (m) => {
                             if (!pressed || dragged) return
                             if (Math.abs(m.x - startX) >= 4 || Math.abs(m.y - startY) >= 4) {
@@ -301,24 +155,17 @@ Item {
                                 TransferController.startExternalFileDrag([barRoot.assetId], dragOutPill)
                             }
                         }
-                        onClicked: {
-                            AppShellController.showToast("按住“↗ 拖出原图”直接拖向 PS / Figma / 浏览器", "info")
-                        }
+                        onClicked: AppShellController.showToast("按住“↗ 拖出原图”直接拖向 PS / Figma / 浏览器", "info")
                     }
                 }
 
                 MIconButton {
-                    iconText: "📂"
-                    tooltipText: "在资源管理器中定位原图"
-                    buttonSize: 26
+                    iconText: "📂"; tooltipText: "在资源管理器中定位原图"; buttonSize: 26
                     enabled: !barRoot.isOffline && barRoot.assetId.length > 0
                     onClicked: TransferController.revealInExplorer(barRoot.assetId)
                 }
-
                 MIconButton {
-                    iconText: "↗"
-                    tooltipText: "使用系统默认程序打开原图"
-                    buttonSize: 26
+                    iconText: "↗"; tooltipText: "使用系统默认程序打开原图"; buttonSize: 26
                     enabled: !barRoot.isOffline && barRoot.assetId.length > 0
                     onClicked: TransferController.openWithDefaultApp(barRoot.assetId)
                 }
@@ -327,9 +174,7 @@ Item {
                     id: previewPluginBtn
                     visible: barRoot.pluginActions.length > 0
                     text: PluginController.running ? "插件中..." : "⚡ 插件"
-                    compact: true
-                    variant: "ghost"
-                    active: previewPluginPopup.opened
+                    compact: true; variant: "ghost"; active: previewPluginPopup.opened
                     enabled: !barRoot.isOffline && barRoot.assetId.length > 0 && !PluginController.running
                     onClicked: {
                         if (barRoot.pluginActions.length === 1) {
@@ -344,20 +189,13 @@ Item {
                         id: previewPluginPopup
                         x: Math.round((previewPluginBtn.width - width) * 0.5)
                         y: -implicitHeight - 10
-                        width: 210
-                        padding: 4
-                        modal: false
-                        focus: true
-                        popupType: Popup.Item
+                        width: 210; padding: 4; modal: false; focus: true; popupType: Popup.Item
                         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
 
                         background: GlassSurface {
                             enableBackdropBlur: false
-                            tintColor: Theme.bgPopover
-                            borderColor: Theme.borderHud
-                            cornerRadius: Theme.radiusSm
-                            enableShadow: true
-                            enableHighlight: true
+                            tintColor: Theme.bgPopover; borderColor: Theme.borderHud
+                            cornerRadius: Theme.radiusSm; enableShadow: true; enableHighlight: true
                         }
 
                         contentItem: ColumnLayout {
@@ -367,37 +205,20 @@ Item {
                                 delegate: Rectangle {
                                     id: pActRow
                                     required property var modelData
-                                    Layout.fillWidth: true
-                                    implicitHeight: 28
-                                    radius: Theme.radiusXs
+                                    Layout.fillWidth: true; implicitHeight: 28; radius: Theme.radiusXs
                                     color: pActMouse.containsMouse ? Theme.bgHover : "transparent"
 
                                     MText {
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        anchors.left: parent.left
-                                        anchors.right: parent.right
-                                        anchors.leftMargin: 8
-                                        anchors.rightMargin: 8
+                                        anchors { verticalCenter: parent.verticalCenter; left: parent.left; right: parent.right; leftMargin: 8; rightMargin: 8 }
                                         text: "⚡ " + String(pActRow.modelData.title)
-                                        color: Theme.textBody
-                                        fontSize: Theme.fontSizeXs
-                                        elideRight: true
+                                        color: Theme.textBody; fontSize: Theme.fontSizeXs; elideRight: true
                                     }
-
                                     MouseArea {
                                         id: pActMouse
-                                        anchors.fill: parent
-                                        hoverEnabled: true
-                                        cursorShape: Qt.PointingHandCursor
+                                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                                         onClicked: {
                                             previewPluginPopup.close()
-                                            PluginController.runAction(
-                                                String(pActRow.modelData.pluginId),
-                                                String(pActRow.modelData.id),
-                                                [barRoot.assetId],
-                                                ({}),
-                                                "previewBar"
-                                            )
+                                            PluginController.runAction(String(pActRow.modelData.pluginId), String(pActRow.modelData.id), [barRoot.assetId], ({}), "previewBar")
                                         }
                                     }
                                 }
@@ -407,17 +228,12 @@ Item {
                 }
 
                 MIconButton {
-                    iconText: "ℹ"
-                    tooltipText: "切换检查器 (I)"
-                    buttonSize: 26
+                    iconText: "ℹ"; tooltipText: "切换检查器 (I)"; buttonSize: 26
                     active: AppShellController.inspectorOpen
                     onClicked: AppShellController.toggleInspector()
                 }
-
                 MIconButton {
-                    iconText: "✕"
-                    tooltipText: "退出大图预览 (Space / Esc)"
-                    buttonSize: 26
+                    iconText: "✕"; tooltipText: "退出大图预览 (Space / Esc)"; buttonSize: 26
                     onClicked: barRoot.closeClicked()
                 }
             }

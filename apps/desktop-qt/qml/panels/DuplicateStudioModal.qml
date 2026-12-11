@@ -15,68 +15,39 @@ MModal {
     property string scanMode: "exact" // "exact" | "similar"
     property int hammingDist: 8
 
-    function openStudio(): void {
-        dupModal.open = true
-        StudioController.scanDuplicates(dupModal.scanMode, dupModal.hammingDist)
-    }
+    function rescan(): void { StudioController.scanDuplicates(dupModal.scanMode, dupModal.hammingDist) }
+    function removeMode(): string { return LibraryController.libraryMode === "indexed" ? "index_only" : "trash" }
+    function openStudio(): void { dupModal.open = true; rescan() }
 
-    Component.onCompleted: {
-        if (dupModal.open) {
-            StudioController.scanDuplicates(dupModal.scanMode, dupModal.hammingDist)
-        }
-    }
-
-    Component.onDestruction: {
-        StudioController.clearDuplicates()
-    }
-
-    onOpenChanged: {
-        if (!open) {
-            StudioController.clearDuplicates()
-        }
-    }
+    Component.onCompleted: if (dupModal.open) rescan()
+    Component.onDestruction: StudioController.clearDuplicates()
+    onOpenChanged: if (!open) StudioController.clearDuplicates()
 
     // 顶栏：模式切换 + 相似度阈值 + 一键智能清理
     RowLayout {
         Layout.fillWidth: true
         spacing: 8
 
-        MButton {
-            text: "BLAKE3 精确重复"
-            compact: true
-            active: dupModal.scanMode === "exact"
-            onClicked: {
-                dupModal.scanMode = "exact"
-                StudioController.scanDuplicates("exact", dupModal.hammingDist)
-            }
-        }
-
-        MButton {
-            text: "pHash 视觉相似"
-            compact: true
-            active: dupModal.scanMode === "similar"
-            onClicked: {
-                dupModal.scanMode = "similar"
-                StudioController.scanDuplicates("similar", dupModal.hammingDist)
-            }
+        MOptionChipsRow {
+            spacing: 8
+            model: [
+                { id: "exact", label: "BLAKE3 精确重复" },
+                { id: "similar", label: "pHash 视觉相似" }
+            ]
+            currentValue: dupModal.scanMode
+            onSelected: (v) => { dupModal.scanMode = String(v); dupModal.rescan() }
         }
 
         RowLayout {
             visible: dupModal.scanMode === "similar"
             spacing: 4
             MText { text: "阈值:"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
-            Repeater {
+            MOptionChipsRow {
+                spacing: 4
                 model: [4, 8, 12]
-                delegate: MButton {
-                    required property int modelData
-                    text: "≤" + modelData
-                    compact: true
-                    active: dupModal.hammingDist === modelData
-                    onClicked: {
-                        dupModal.hammingDist = modelData
-                        StudioController.scanDuplicates("similar", modelData)
-                    }
-                }
+                labelPrefix: "≤"
+                currentValue: dupModal.hammingDist
+                onSelected: (v) => { dupModal.hammingDist = Number(v); dupModal.rescan() }
             }
         }
 
@@ -86,7 +57,7 @@ MModal {
             text: StudioController.duplicateScanning ? "扫描中..." : "重新扫描"
             compact: true
             enabled: !StudioController.duplicateScanning
-            onClicked: StudioController.scanDuplicates(dupModal.scanMode, dupModal.hammingDist)
+            onClicked: dupModal.rescan()
         }
     }
 
@@ -100,9 +71,7 @@ MModal {
         border.color: Theme.borderSubtle
 
         RowLayout {
-            anchors.fill: parent
-            anchors.leftMargin: 10
-            anchors.rightMargin: 10
+            anchors { fill: parent; leftMargin: 10; rightMargin: 10 }
             spacing: 10
 
             MText {
@@ -122,14 +91,13 @@ MModal {
             MButton {
                 visible: StudioController.duplicateRedundantCount > 0 && !LibraryController.readOnly
                 text: "✦ 智能保留最高清 · 清理其余 " + StudioController.duplicateRedundantCount + " 项"
-                compact: true
-                variant: "primary"
+                compact: true; variant: "primary"
                 onClicked: {
                     const ids = StudioController.recommendedRedundantIds()
                     if (ids.length > 0) {
-                        OrganizeController.removeAssets(ids, LibraryController.libraryMode === "indexed" ? "index_only" : "trash")
+                        OrganizeController.removeAssets(ids, dupModal.removeMode())
                         AppShellController.showToast("已将 " + ids.length + " 项冗余副本移入回收站", "ok")
-                        Qt.callLater(() => StudioController.scanDuplicates(dupModal.scanMode, dupModal.hammingDist))
+                        Qt.callLater(dupModal.rescan)
                     }
                 }
             }
@@ -161,10 +129,7 @@ MModal {
 
             ColumnLayout {
                 id: grpCol
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.top: parent.top
-                anchors.margins: 8
+                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
                 spacing: 8
 
                 RowLayout {
@@ -175,8 +140,7 @@ MModal {
                         Layout.fillWidth: true
                         text: (grpCard.modelData.items ? grpCard.modelData.items.length : 0)
                             + " 张 · 可释放 " + String(grpCard.modelData.reclaimableText || "0 B")
-                        color: Theme.textSecondary
-                        fontSize: Theme.fontSizeXs
+                        color: Theme.textSecondary; fontSize: Theme.fontSizeXs
                     }
                 }
 
@@ -191,17 +155,13 @@ MModal {
                             required property var modelData
                             readonly property bool keep: itemTile.modelData.recommendedKeep === true
 
-                            width: 170
-                            height: 162
-                            radius: Theme.radiusSm
+                            width: 170; height: 162; radius: Theme.radiusSm; clip: true
                             color: Theme.bgInput
                             border.width: itemTile.keep ? 2 : 1
                             border.color: itemTile.keep ? Theme.statusOk : Theme.borderSubtle
-                            clip: true
 
                             ColumnLayout {
-                                anchors.fill: parent
-                                anchors.margins: 6
+                                anchors { fill: parent; margins: 6 }
                                 spacing: 4
 
                                 Item {
@@ -209,34 +169,23 @@ MModal {
                                     Layout.preferredHeight: 92
                                     Image {
                                         anchors.fill: parent
-                                        asynchronous: true
-                                        cache: false
-                                        smooth: true
-                                        mipmap: false
+                                        asynchronous: true; cache: false; smooth: true; mipmap: false
                                         fillMode: Image.PreserveAspectFit
                                         sourceSize: Qt.size(340, 200)
                                         source: {
                                             if (!dupModal.open) return ""
                                             const raw = String(itemTile.modelData.thumbUrl || "")
-                                            if (raw.length === 0) return ""
-                                            return raw + (raw.indexOf("?") >= 0 ? "&" : "?") + "tier=speed&bucket=384"
+                                            return raw.length > 0 ? (raw + (raw.indexOf("?") >= 0 ? "&" : "?") + "tier=speed&bucket=384") : ""
                                         }
                                     }
                                     Rectangle {
                                         visible: itemTile.keep
-                                        anchors.top: parent.top
-                                        anchors.left: parent.left
-                                        width: keepLbl.implicitWidth + 10
-                                        height: 20
-                                        radius: Theme.radiusXs
+                                        anchors { top: parent.top; left: parent.left }
+                                        width: keepLbl.implicitWidth + 10; height: 20; radius: Theme.radiusXs
                                         color: Theme.statusOk
                                         MText {
-                                            id: keepLbl
-                                            anchors.centerIn: parent
-                                            text: "推荐保留"
-                                            color: "#FFFFFF"
-                                            fontSize: Theme.fontSizeXs
-                                            fontWeight: Theme.weightEmphasis
+                                            id: keepLbl; anchors.centerIn: parent; text: "推荐保留"
+                                            color: "#FFFFFF"; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis
                                         }
                                     }
                                 }
@@ -244,9 +193,7 @@ MModal {
                                 MText {
                                     Layout.fillWidth: true
                                     text: String(itemTile.modelData.fileName || "")
-                                    color: Theme.textBody
-                                    fontSize: Theme.fontSizeXs
-                                    elideRight: true
+                                    color: Theme.textBody; fontSize: Theme.fontSizeXs; elideRight: true
                                 }
 
                                 RowLayout {
@@ -255,18 +202,14 @@ MModal {
                                     MText {
                                         Layout.fillWidth: true
                                         text: String(itemTile.modelData.dimensions || "—") + " · " + String(itemTile.modelData.fileSizeText || "")
-                                        color: Theme.textMuted
-                                        fontSize: Theme.fontSizeXs
-                                        elideRight: true
+                                        color: Theme.textMuted; fontSize: Theme.fontSizeXs; elideRight: true
                                     }
                                     MButton {
                                         visible: !itemTile.keep && !LibraryController.readOnly
-                                        text: "删除"
-                                        compact: true
-                                        variant: "danger"
+                                        text: "删除"; compact: true; variant: "danger"
                                         onClicked: {
-                                            OrganizeController.removeAssets([String(itemTile.modelData.id)], LibraryController.libraryMode === "indexed" ? "index_only" : "trash")
-                                            Qt.callLater(() => StudioController.scanDuplicates(dupModal.scanMode, dupModal.hammingDist))
+                                            OrganizeController.removeAssets([String(itemTile.modelData.id)], dupModal.removeMode())
+                                            Qt.callLater(dupModal.rescan)
                                         }
                                     }
                                 }

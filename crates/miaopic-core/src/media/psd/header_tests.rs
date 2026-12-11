@@ -52,12 +52,24 @@ fn rejects_bad_signature() {
 }
 
 #[test]
-fn rejects_psb_version() {
-    let mut psd = PsdBuilder::rgb8(4, 4).build();
-    psd[4..6].copy_from_slice(&2u16.to_be_bytes());
-    let err = scan_bytes(&psd).unwrap_err();
+fn scans_psb_version_and_rejects_unknown_version() {
+    let psb = PsdBuilder::rgb8(12, 8).psb(true).compression(1).build();
+    let meta = scan_bytes(&psb).unwrap();
+    assert!(meta.is_psb);
+    assert_eq!((meta.width, meta.height, meta.compression), (12, 8, 1));
+
+    let mut bad = PsdBuilder::rgb8(4, 4).build();
+    bad[4..6].copy_from_slice(&3u16.to_be_bytes());
+    let err = scan_bytes(&bad).unwrap_err();
     assert_eq!(err.code(), crate::error::ERR_UNSUPPORTED_FORMAT);
-    assert!(err.to_string().contains("PSB"));
+}
+
+#[test]
+fn parses_version_info_unmerged_placeholder_flag() {
+    let unmerged = PsdBuilder::cmyk8(8, 8).has_real_merged_data(Some(false)).build();
+    let meta = scan_bytes(&unmerged).unwrap();
+    assert_eq!(meta.has_real_merged_data, Some(false));
+    assert!(meta.is_unmerged_placeholder());
 }
 
 #[test]

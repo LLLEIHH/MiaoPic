@@ -6,12 +6,11 @@
 #include <QRectF>
 #include <QString>
 
+#include <algorithm>
+
 namespace miaopic {
 
-/// Step 1.6 自由白板 Qt Scene Graph 硬件加速画布项：
-/// - GLSL/RHI 着色器渲染自适应 LOD 点阵/网格背景（零 CPU 重绘，稳 60/120fps）
-/// - 中键 / 空格+左键丝滑平移、滚轮 Zoom-to-Cursor 光标缩放
-/// - 空白画布左键拖拽橡皮筋框选（发射世界坐标矩形）
+/// 自由白板 Qt Scene Graph 硬件加速画布项（GLSL 点阵/网格背景 + 平移缩放 + 橡皮筋框选）。
 class BoardCanvasItem : public QQuickItem {
     Q_OBJECT
     QML_ELEMENT
@@ -31,22 +30,18 @@ public:
     explicit BoardCanvasItem(QQuickItem* parent = nullptr);
 
     [[nodiscard]] double viewportX() const noexcept { return m_vpX; }
-    void setViewportX(double x);
-
+    void setViewportX(double x) { setViewportField(m_vpX, x); }
     [[nodiscard]] double viewportY() const noexcept { return m_vpY; }
-    void setViewportY(double y);
-
+    void setViewportY(double y) { setViewportField(m_vpY, y); }
     [[nodiscard]] double viewportZoom() const noexcept { return m_vpZoom; }
-    void setViewportZoom(double zoom);
+    void setViewportZoom(double zoom) { setViewportField(m_vpZoom, std::clamp(zoom, 0.1, 8.0)); }
 
     [[nodiscard]] QString bgStyle() const { return m_bgStyle; }
-    void setBgStyle(const QString& style);
-
+    void setBgStyle(const QString& style) { setBgProp(m_bgStyle, style); }
     [[nodiscard]] QColor bgColor() const noexcept { return m_bgColor; }
-    void setBgColor(const QColor& c);
-
+    void setBgColor(const QColor& c) { setBgProp(m_bgColor, c); }
     [[nodiscard]] QColor dotColor() const noexcept { return m_dotColor; }
-    void setDotColor(const QColor& c);
+    void setDotColor(const QColor& c) { setBgProp(m_dotColor, c); }
 
     [[nodiscard]] bool spaceHeld() const noexcept { return m_spaceHeld; }
     void setSpaceHeld(bool held);
@@ -75,7 +70,16 @@ protected:
     void mouseUngrabEvent() override;
 
 private:
-    int bgModeInt() const noexcept;
+    template <typename T>
+    void setBgProp(T& field, const T& val) {
+        if (field == val) return;
+        field = val;
+        emit bgStyleChanged();
+        update();
+    }
+    void setViewportField(double& field, double val);
+    void clearMarquee();
+    [[nodiscard]] int bgModeInt() const noexcept;
 
     double m_vpX = 0.0;
     double m_vpY = 0.0;

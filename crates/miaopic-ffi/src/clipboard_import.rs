@@ -28,9 +28,9 @@ struct ClipboardImportResultDto {
     duplicate: bool,
 }
 
-/// 检查当前库是否允许写入（只读模式返回 `DbLocked`）。
-pub(crate) fn guard_writable() -> Option<MiaoFfiResult> {
-    if sync_safety::is_current_read_only() {
+/// 按目标 `db_path` 精确检查是否允许写入（防止切库窗口全局只读布尔错判跨库请求）。
+pub(crate) fn guard_writable_for(db_path: &Path) -> Option<MiaoFfiResult> {
+    if sync_safety::is_read_only_for(db_path) {
         Some(MiaoFfiResult::err(
             MiaoFfiErrorCode::DbLocked,
             "当前素材库处于只读模式，禁止导入或修改数据",
@@ -39,6 +39,8 @@ pub(crate) fn guard_writable() -> Option<MiaoFfiResult> {
         None
     }
 }
+
+const MAX_CLIPBOARD_PNG_BYTES: usize = 128 * 1024 * 1024;
 
 /// 将剪贴板位图（PNG 字节流）异步写入托管库。
 #[allow(clippy::too_many_arguments)]
@@ -54,16 +56,22 @@ pub(crate) unsafe fn import_clipboard_async_impl(
     user_data: *mut c_void,
 ) -> MiaoFfiResult {
     ffi_catch_unwind(|| {
-        if let Some(ro_err) = guard_writable() {
-            return ro_err;
-        }
         if png_ptr.is_null() || png_len == 0 {
             return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, "剪贴板图像字节不能为空");
+        }
+        if png_len > MAX_CLIPBOARD_PNG_BYTES {
+            return MiaoFfiResult::err(
+                MiaoFfiErrorCode::InvalidArgs,
+                format!("剪贴板图像过大：{png_len} 字节（上限 {MAX_CLIPBOARD_PNG_BYTES}）"),
+            );
         }
         let db = match req_cstr(db_path, "db_path") {
             Ok(v) => PathBuf::from(v),
             Err(e) => return e,
         };
+        if let Some(ro_err) = guard_writable_for(&db) {
+            return ro_err;
+        }
         let fname = match opt_cstr(file_name, "file_name") {
             Ok(v) => v,
             Err(e) => return e,

@@ -98,7 +98,7 @@ impl PluginApp<io::BufReader<io::Stdin>, io::Stdout> {
     /// 启动标准 stdio Sidecar 会话并处理宿主发来的 `action.run` 请求。
     pub fn run(self) {
         let mut client = HostClient::stdio();
-        if let Err(err) = self.dispatch_once(&mut client) {
+        if let Err(err) = self.dispatch_with_client(&mut client) {
             eprintln!("miaopic-plugin-sdk 致命错误: {err}");
             std::process::exit(2);
         }
@@ -107,10 +107,7 @@ impl PluginApp<io::BufReader<io::Stdin>, io::Stdout> {
 
 impl<R: BufRead, W: Write> PluginApp<R, W> {
     pub fn with_io_types() -> Self {
-        Self {
-            handlers: HashMap::new(),
-            fallback: None,
-        }
+        Self { handlers: HashMap::new(), fallback: None }
     }
 
     /// 注册指定 `actionId` 的处理闭包。
@@ -133,38 +130,16 @@ impl<R: BufRead, W: Write> PluginApp<R, W> {
 
     /// 在外部持有 `HostClient` 时直接执行一次调度（便于测试取回输出缓冲）。
     pub fn dispatch_with_client(&self, client: &mut HostClient<R, W>) -> Result<(), SdkError> {
-        self.dispatch_once(client)
-    }
-
-    fn dispatch_once(&self, client: &mut HostClient<R, W>) -> Result<(), SdkError> {
         let req = client.read_initial_request()?;
         if req.method != "action.run" {
-            client.send_error(
-                req.id,
-                RPC_ERR_METHOD_NOT_FOUND,
-                &format!("不支持的方法: {}", req.method),
-            )?;
-            return Ok(());
+            return client.send_error(req.id, RPC_ERR_METHOD_NOT_FOUND, &format!("不支持的方法: {}", req.method));
         }
         let params: ActionRunParams = match serde_json::from_value(req.params) {
             Ok(p) => p,
-            Err(e) => {
-                client.send_error(req.id, RPC_ERR_INVALID_PARAMS, &format!("参数格式错误: {e}"))?;
-                return Ok(());
-            }
+            Err(e) => return client.send_error(req.id, RPC_ERR_INVALID_PARAMS, &format!("参数格式错误: {e}")),
         };
-
-        let Some(handler) = self
-            .handlers
-            .get(&params.action_id)
-            .or(self.fallback.as_ref())
-        else {
-            client.send_error(
-                req.id,
-                RPC_ERR_METHOD_NOT_FOUND,
-                &format!("未注册动作: {}", params.action_id),
-            )?;
-            return Ok(());
+        let Some(handler) = self.handlers.get(&params.action_id).or(self.fallback.as_ref()) else {
+            return client.send_error(req.id, RPC_ERR_METHOD_NOT_FOUND, &format!("未注册动作: {}", params.action_id));
         };
 
         let mut ctx = ActionContext {
@@ -177,11 +152,9 @@ impl<R: BufRead, W: Write> PluginApp<R, W> {
             options: params.options,
             host: client,
         };
-
         match handler(&mut ctx) {
-            Ok(outcome) => ctx.host.send_action_ok(req.id, &outcome)?,
-            Err(err) => ctx.host.send_error(req.id, err.code, &err.message)?,
+            Ok(outcome) => ctx.host.send_action_ok(req.id, &outcome),
+            Err(err) => ctx.host.send_error(req.id, err.code, &err.message),
         }
-        Ok(())
     }
 }

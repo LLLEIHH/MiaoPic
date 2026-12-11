@@ -6,6 +6,7 @@
 
 #include "bridge/BridgeDispatcher.h"
 #include "bridge/EngineHandle.h"
+#include "controllers/ControllerCommon.h"
 
 namespace miaopic {
 
@@ -32,12 +33,10 @@ class EngineController : public QObject {
     Q_PROPERTY(int pingCount READ pingCount NOTIFY pingStateChanged)
 
 public:
-    // 禁止默认构造，强制 Qt 6 QML_SINGLETON 走 `create(QQmlEngine*, QJSEngine*)` 工厂方法
     explicit EngineController(QObject* parent);
     ~EngineController() override;
 
-    static void setSingletonInstance(EngineController* instance);
-    static EngineController* create(QQmlEngine* qmlEngine, QJSEngine* jsEngine);
+    MIAOPIC_QML_SINGLETON(EngineController);
 
     /// 初始化 Rust 引擎句柄。
     bool initialize();
@@ -94,8 +93,6 @@ private:
     qint64 m_lastPid = 0;
     QString m_lastErrorCode;
     QString m_lastErrorMessage;
-
-    static EngineController* s_instance;
 };
 
 }  // namespace miaopic

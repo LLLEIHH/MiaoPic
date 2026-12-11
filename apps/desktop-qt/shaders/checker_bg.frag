@@ -19,6 +19,6 @@ void main() {
     vec2 cell = floor(px / tile);
     float odd = mod(cell.x + cell.y, 2.0);
     vec4 col = mix(colorA, colorB, odd);
-    float a = col.a * qt_Opacity;
-    fragColor = vec4(col.rgb * a, a);
+    // Qt 6 ShaderEffect 上传的 QColor uniform 已预乘 Alpha
+    fragColor = col * qt_Opacity;
 }

@@ -21,15 +21,9 @@ Rectangle {
     readonly property string existingVersion: previewData && previewData.existingVersion ? String(previewData.existingVersion) : ""
     readonly property bool alreadyInstalled: previewData && previewData.alreadyInstalled === true
     readonly property bool conflictsOfficial: previewData && previewData.conflictsOfficial === true
-    readonly property string runtimeLabel: {
-        const rt = previewData && previewData.runtime ? String(previewData.runtime) : "native"
-        if (rt === "python") return "Python"
-        if (rt === "node") return "Node.js"
-        return "Native"
-    }
+    readonly property string runtimeLabel: ({ python: "Python", node: "Node.js" })[previewData && previewData.runtime ? String(previewData.runtime) : ""] || "Native"
     readonly property var perms: manifest && manifest.permissions ? manifest.permissions : []
-    readonly property var actions: manifest && manifest.contributes && manifest.contributes.actions
-        ? manifest.contributes.actions : []
+    readonly property var actions: manifest && manifest.contributes && manifest.contributes.actions ? manifest.contributes.actions : []
     readonly property string entryWarning: previewData && previewData.entryWarning ? String(previewData.entryWarning) : ""
     readonly property string sourcePath: previewData && previewData.sourcePath ? String(previewData.sourcePath) : ""
 
@@ -45,54 +39,38 @@ Rectangle {
 
     Layout.fillWidth: true
     implicitHeight: bodyCol.implicitHeight + 20
-    radius: Theme.radiusMd
-    color: Theme.bgCanvas
+    radius: 12
+    antialiasing: true
+    color: "transparent"
     border.width: 1
     border.color: previewRoot.conflictsOfficial ? Theme.statusError : Theme.accentRing
 
     ColumnLayout {
         id: bodyCol
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: parent.top
-        anchors.margins: 10
+        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
         spacing: 8
 
         RowLayout {
             Layout.fillWidth: true
             spacing: 8
 
-            MIcon {
-                name: "package"
-                size: 16
-                color: previewRoot.conflictsOfficial ? Theme.statusError : Theme.accentText
-            }
-
+            MIcon { name: "package"; size: 16; color: previewRoot.conflictsOfficial ? Theme.statusError : Theme.accentText }
             MText {
                 text: previewRoot.alreadyInstalled ? "准备覆盖更新插件" : "准备导入插件"
-                color: Theme.textPrimary
-                fontSize: Theme.fontSizeMd
-                fontWeight: Theme.weightEmphasis
+                color: Theme.textPrimary; fontSize: Theme.fontSizeMd; fontWeight: Theme.weightEmphasis
             }
-
             MPill {
-                label: previewRoot.alreadyInstalled && previewRoot.existingVersion.length > 0
+                label: (previewRoot.alreadyInstalled && previewRoot.existingVersion.length > 0)
                     ? ("v" + previewRoot.existingVersion + " → v" + previewRoot.version)
                     : ("v" + previewRoot.version)
                 active: !previewRoot.conflictsOfficial
             }
-
-            MPill {
-                label: previewRoot.runtimeLabel
-            }
-
+            MPill { label: previewRoot.runtimeLabel }
             Item { Layout.fillWidth: true }
-
             MText {
                 text: String(previewRoot.previewData.fileCount || 0) + " 个文件 · "
                     + previewRoot.formatSize(Number(previewRoot.previewData.totalBytes || 0))
-                color: Theme.textMuted
-                fontSize: Theme.fontSizeXs
+                color: Theme.textMuted; fontSize: Theme.fontSizeXs
             }
         }
 
@@ -104,24 +82,12 @@ Rectangle {
                 Layout.fillWidth: true
                 spacing: 8
 
-                MText {
-                    text: previewRoot.pluginName
-                    color: Theme.textEmphasis
-                    fontSize: Theme.fontSizeMd
-                    fontWeight: Theme.weightEmphasis
-                }
-
-                MText {
-                    text: previewRoot.pluginId
-                    color: Theme.textMuted
-                    fontSize: Theme.fontSizeXs
-                }
-
+                MText { text: previewRoot.pluginName; color: Theme.textEmphasis; fontSize: Theme.fontSizeMd; fontWeight: Theme.weightEmphasis }
+                MText { text: previewRoot.pluginId; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
                 MText {
                     visible: previewRoot.manifest.author !== undefined && String(previewRoot.manifest.author).length > 0
                     text: "· " + String(previewRoot.manifest.author || "")
-                    color: Theme.textMuted
-                    fontSize: Theme.fontSizeXs
+                    color: Theme.textMuted; fontSize: Theme.fontSizeXs
                 }
             }
 
@@ -129,9 +95,7 @@ Rectangle {
                 Layout.fillWidth: true
                 visible: previewRoot.manifest.description !== undefined && String(previewRoot.manifest.description).length > 0
                 text: String(previewRoot.manifest.description || "")
-                color: Theme.textSecondary
-                fontSize: Theme.fontSizeXs
-                wrap: true
+                color: Theme.textSecondary; fontSize: Theme.fontSizeXs; wrap: true
             }
         }
 
@@ -140,11 +104,7 @@ Rectangle {
             Layout.fillWidth: true
             spacing: 6
 
-            MText {
-                text: "申请权限："
-                color: Theme.textMuted
-                fontSize: Theme.fontSizeXs
-            }
+            MText { text: "申请权限："; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
 
             Flow {
                 Layout.fillWidth: true
@@ -157,40 +117,26 @@ Rectangle {
                         required property string modelData
                         readonly property bool risky: previewRoot.isHighRiskPerm(permBadge.modelData)
 
-                        implicitWidth: pbTxt.implicitWidth + 10
-                        implicitHeight: 20
-                        radius: 4
+                        implicitWidth: pbTxt.implicitWidth + 10; implicitHeight: 20; radius: 4
                         color: permBadge.risky ? Theme.accentSoft : Theme.bgElevated
-                        border.width: 1
-                        border.color: permBadge.risky ? Theme.accentRing : Theme.borderDivider
+                        border.width: 1; border.color: permBadge.risky ? Theme.accentRing : Theme.borderDivider
 
                         MText {
-                            id: pbTxt
-                            anchors.centerIn: parent
-                            text: permBadge.modelData
-                            color: permBadge.risky ? Theme.accentText : Theme.textSecondary
-                            fontSize: Theme.fontSizeXs
+                            id: pbTxt; anchors.centerIn: parent; text: permBadge.modelData
+                            color: permBadge.risky ? Theme.accentText : Theme.textSecondary; fontSize: Theme.fontSizeXs
                         }
                     }
                 }
 
-                MText {
-                    visible: previewRoot.perms.length === 0
-                    text: "无特殊权限"
-                    color: Theme.textMuted
-                    fontSize: Theme.fontSizeXs
-                }
+                MText { visible: previewRoot.perms.length === 0; text: "无特殊权限"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
             }
         }
 
-        // 动作贡献摘要
         MText {
             Layout.fillWidth: true
             visible: previewRoot.actions.length > 0
             text: "提供动作：" + previewRoot.actions.map((a) => String(a.title || a.id)).join(" / ")
-            color: Theme.textSecondary
-            fontSize: Theme.fontSizeXs
-            elideRight: true
+            color: Theme.textSecondary; fontSize: Theme.fontSizeXs; elideRight: true
         }
 
         // 警告或冲突提示条
@@ -198,47 +144,28 @@ Rectangle {
             Layout.fillWidth: true
             visible: previewRoot.conflictsOfficial || previewRoot.entryWarning.length > 0
             implicitHeight: warnTxt.implicitHeight + 12
-            radius: Theme.radiusXs
-            color: Theme.bgElevated
-            border.width: 1
-            border.color: previewRoot.conflictsOfficial ? Theme.statusError : Theme.statusBusy
+            radius: Theme.radiusXs; color: Theme.bgElevated
+            border.width: 1; border.color: previewRoot.conflictsOfficial ? Theme.statusError : Theme.statusBusy
 
             MText {
                 id: warnTxt
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                anchors.leftMargin: 8
-                anchors.rightMargin: 8
+                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 8; rightMargin: 8 }
                 text: previewRoot.conflictsOfficial
                     ? ("冲突：插件 ID「" + previewRoot.pluginId + "」与官方内置插件重名，禁止覆盖导入。")
                     : ("提示：" + previewRoot.entryWarning)
                 color: previewRoot.conflictsOfficial ? Theme.statusError : Theme.statusBusy
-                fontSize: Theme.fontSizeXs
-                wrap: true
+                fontSize: Theme.fontSizeXs; wrap: true
             }
         }
 
         RowLayout {
             Layout.fillWidth: true
             spacing: 8
-
             Item { Layout.fillWidth: true }
-
+            MButton { text: "取消"; compact: true; variant: "ghost"; enabled: !previewRoot.busy; onClicked: previewRoot.cancelled() }
             MButton {
-                text: "取消"
-                compact: true
-                variant: "ghost"
-                enabled: !previewRoot.busy
-                onClicked: previewRoot.cancelled()
-            }
-
-            MButton {
-                text: previewRoot.busy
-                    ? "导入中..."
-                    : (previewRoot.alreadyInstalled ? "确认覆盖更新" : "确认导入插件")
-                compact: true
-                variant: "primary"
+                text: previewRoot.busy ? "导入中..." : (previewRoot.alreadyInstalled ? "确认覆盖更新" : "确认导入插件")
+                compact: true; variant: "primary"
                 enabled: !previewRoot.busy && !previewRoot.conflictsOfficial && previewRoot.sourcePath.length > 0
                 onClicked: previewRoot.confirmImport(previewRoot.sourcePath, true)
             }

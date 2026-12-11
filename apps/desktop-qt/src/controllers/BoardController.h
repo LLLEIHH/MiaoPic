@@ -17,6 +17,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "controllers/ControllerCommon.h"
+
 namespace miaopic {
 
 class AppShellController;
@@ -120,6 +122,8 @@ public:
     [[nodiscard]] QVariantMap rowVariantMap(int row) const;
 
 private:
+    template <typename Fn>
+    void editRowRoles(int row, int reserveCap, Fn&& fn);
     QVector<BoardNodeModelRow> m_rows;
 };
 
@@ -161,6 +165,34 @@ struct BoardNodeItemData {
     double naturalHeight = 0.0;
     bool assetOffline = false;
     bool assetTrashed = false;
+};
+
+struct BoardDirtySet {
+    bool viewport = false;
+    bool bg = false;
+    bool nodeCount = false;
+    QSet<QString> upserts;
+    QSet<QString> deletes;
+
+    [[nodiscard]] bool isEmpty() const noexcept {
+        return !viewport && !bg && upserts.isEmpty() && deletes.isEmpty();
+    }
+    void clear() {
+        viewport = bg = nodeCount = false;
+        upserts.clear();
+        deletes.clear();
+    }
+    void mergeOlder(const BoardDirtySet& older) {
+        viewport = viewport || older.viewport;
+        bg = bg || older.bg;
+        nodeCount = nodeCount || older.nodeCount;
+        for (const QString& id : older.upserts) {
+            if (!deletes.contains(id)) upserts.insert(id);
+        }
+        for (const QString& id : older.deletes) {
+            if (!upserts.contains(id)) deletes.insert(id);
+        }
+    }
 };
 
 /// Patch 撤销 / 重做栈单条记录（记录变更前后的节点快照与增删集合）。
@@ -212,8 +244,7 @@ public:
     explicit BoardController(QObject* parent);
     ~BoardController() override;
 
-    static void setSingletonInstance(BoardController* instance);
-    static BoardController* create(QQmlEngine* qmlEngine, QJSEngine* jsEngine);
+    MIAOPIC_QML_SINGLETON(BoardController);
 
     void initialize(EngineController* engineCtrl, LibraryController* libraryCtrl,
                     MediaRegistry* mediaRegistry, AppShellController* shellCtrl);
@@ -247,22 +278,37 @@ public:
     Q_INVOKABLE void commitStyleEdit();
     Q_INVOKABLE void updateTextStyle(const QStringList& nodeIds, const QVariantMap& stylePatch);
     Q_INVOKABLE void resetTextStyle(const QStringList& nodeIds);
-    Q_INVOKABLE void beginSelectedTextStyleEdit();
-    Q_INVOKABLE void setSelectedTextFontSize(int size);
+    Q_INVOKABLE void beginSelectedTextStyleEdit() { beginStyleEdit(selectedTextNodeIds()); }
+    Q_INVOKABLE void setSelectedTextFontSize(int size) {
+        applySelectedTextPatch({{QStringLiteral("fontSize"), std::clamp(size, 8, 200)}});
+    }
     Q_INVOKABLE void toggleSelectedTextBold();
-    Q_INVOKABLE void toggleSelectedTextItalic();
-    Q_INVOKABLE void toggleSelectedTextUnderline();
+    Q_INVOKABLE void toggleSelectedTextItalic() {
+        applySelectedTextPatch({{QStringLiteral("italic"), !activeTextItalic()}});
+    }
+    Q_INVOKABLE void toggleSelectedTextUnderline() {
+        applySelectedTextPatch({{QStringLiteral("underline"), !activeTextUnderline()}});
+    }
     Q_INVOKABLE void setSelectedTextFontWeight(int weight, bool previewOnly = false);
-    Q_INVOKABLE void setSelectedTextColor(const QString& hex, bool previewOnly = false);
+    Q_INVOKABLE void setSelectedTextColor(const QString& hex, bool previewOnly = false) {
+        applySelectedTextPatch({{QStringLiteral("textColor"), hex}}, previewOnly);
+    }
     Q_INVOKABLE void setSelectedTextBgColor(const QString& hex, bool previewOnly = false);
-    Q_INVOKABLE void setSelectedTextBgOpacity(int percent, bool previewOnly = false);
-    Q_INVOKABLE void setSelectedTextBgRadius(int radius, bool previewOnly = false);
-    Q_INVOKABLE void resetSelectedTextStyle();
+    Q_INVOKABLE void setSelectedTextBgOpacity(int percent, bool previewOnly = false) {
+        applySelectedTextPatch(
+            {{QStringLiteral("bgOpacity"), static_cast<double>(std::clamp(percent, 0, 100)) / 100.0}},
+            previewOnly);
+    }
+    Q_INVOKABLE void setSelectedTextBgRadius(int radius, bool previewOnly = false) {
+        applySelectedTextPatch(
+            {{QStringLiteral("bgRadius"), static_cast<double>(std::clamp(radius, 0, 64))}},
+            previewOnly);
+    }
+    Q_INVOKABLE void resetSelectedTextStyle() { resetTextStyle(selectedTextNodeIds()); }
     Q_INVOKABLE void deleteSelectedNodes();
 
     Q_INVOKABLE void beginTransform(const QStringList& nodeIds);
     Q_INVOKABLE void moveNodesInMemory(const QStringList& nodeIds, double dxWorld, double dyWorld);
-    Q_INVOKABLE void resizeNodeInMemory(const QString& nodeId, double newW, double newH);
     Q_INVOKABLE void setNodeRectInMemory(const QString& nodeId, double newWx, double newWy,
                                          double newW, double newH);
     Q_INVOKABLE void finishTransform(bool tryAutoReparent = true);
@@ -280,8 +326,8 @@ public:
     Q_INVOKABLE void reparentNode(const QString& nodeId, const QString& newParentId);
     Q_INVOKABLE void bringSelectedToFront();
     Q_INVOKABLE void sendSelectedToBack();
-    Q_INVOKABLE void undo();
-    Q_INVOKABLE void redo();
+    Q_INVOKABLE void undo() { stepHistory(true); }
+    Q_INVOKABLE void redo() { stepHistory(false); }
 
     // 导出与画廊删除前反向引用告警
     Q_INVOKABLE void exportMboard(const QString& outputPathOrUrl, bool includeOriginals = true);
@@ -333,6 +379,7 @@ signals:
 
 private:
     bool ensureWritable(const QString& action);
+    [[nodiscard]] bool canEditInMemory() const;
     void showToast(const QString& msg, const QString& tone = QStringLiteral("info"));
     void rebuildNodeIndex();
     void rebuildNodesVariant();
@@ -344,15 +391,30 @@ private:
     QPointF computeWorldPos(const QString& nodeId) const;
     int findNodeIndex(const QString& nodeId) const;
     QString nextLocalTopZ() const;
+    QString addSimpleNode(const QString& nodeType, const QString& propKey, const QString& propVal,
+                          double worldX, double worldY, double minW, double minH, double width,
+                          double height);
+    QJsonObject buildDirtyPatchJson(uint64_t patchSeq) const;
+    void resetSessionTracking();
     QJsonObject buildGeoNodesPayload(const QString& op, const QString& mode) const;
+    template <typename ApplyFn>
+    void applyGeoOp(const QJsonObject& req, const QString& errPrefix, ApplyFn&& applyFn);
+    void reorderSelected(const QString& mode, const QString& targetId);
     void pushUndo(BoardUndoEntry entry);
     void applyUndoEntry(const BoardUndoEntry& entry, bool isUndo);
-    void markDirtyUpsert(const QString& nodeId);
-    void scheduleDirtyFlush();
+    void stepHistory(bool isUndo);
+    void markDirtyUpsert(const QString& nodeId) {
+        m_dirty.deletes.remove(nodeId);
+        m_dirty.upserts.insert(nodeId);
+    }
+    void scheduleDirtyFlush() { m_dirtyFlushTimer.start(); }
     [[nodiscard]] const BoardNodeItemData* activeSelectedTextNode() const;
+    [[nodiscard]] QHash<QString, BoardNodeItemData> snapshotTextNodes(
+        const QStringList& nodeIds) const;
+    void commitStyleDiff(const QHash<QString, BoardNodeItemData>& beforeMap, bool patchInPlace);
     bool applyTextStylePatchInMemory(const QStringList& nodeIds, const QVariantMap& stylePatch);
+    void applySelectedTextPatch(const QVariantMap& patch, bool previewOnly = false);
     static QString makeNodeId();
-    static QString extractPropsString(const QString& propsJson, const QString& key);
 
     EngineController* m_engineCtrl = nullptr;
     LibraryController* m_libraryCtrl = nullptr;
@@ -362,12 +424,15 @@ private:
     QTimer m_dirtyFlushTimer;
     bool m_boardOpen = false;
     QString m_boardId;
+    QString m_boardDbPath;
+    uint64_t m_boardLibraryEpoch = 0;
     QString m_boardName;
     QString m_bgStyle = QStringLiteral("dots");
     double m_vpX = 0.0;
     double m_vpY = 0.0;
     double m_vpZoom = 1.0;
     uint64_t m_loadSeq = 0;
+    uint64_t m_reverseRefSeq = 0;
 
     std::vector<BoardNodeItemData> m_nodes;
     QHash<QString, int> m_nodeIndexById;
@@ -376,22 +441,13 @@ private:
     BoardNodesModel m_nodesModel;
     QStringList m_selectedIds;
 
-    // 脏节点批处理队列（严格串行化在途落库请求，杜绝并发 commit_patch 乱序覆盖）
+    // 脏节点批处理队列（严格串行化在途落库请求，并与 Rust 端单调 patchSeq 协同杜绝乱序覆盖）
     bool m_patchInFlight = false;
     bool m_patchPending = false;
-    bool m_suppressAutoReflush = false;
     uint64_t m_patchSeq = 0;
     QString m_patchBoardId;
-    bool m_viewportDirty = false;
-    bool m_bgDirty = false;
-    bool m_nodeCountDirty = false;
-    QSet<QString> m_dirtyUpserts;
-    QSet<QString> m_dirtyDeletes;
-    bool m_inFlightViewportDirty = false;
-    bool m_inFlightBgDirty = false;
-    bool m_inFlightNodeCountDirty = false;
-    QSet<QString> m_inFlightUpserts;
-    QSet<QString> m_inFlightDeletes;
+    BoardDirtySet m_dirty;
+    BoardDirtySet m_inFlightDirty;
 
     // 拖拽变换 / 样式连续拖拽前快照（用于生成单次 Undo 记录）
     QHash<QString, BoardNodeItemData> m_transformBefore;
@@ -399,8 +455,6 @@ private:
     std::vector<BoardUndoEntry> m_undoStack;
     std::vector<BoardUndoEntry> m_redoStack;
     QVariantList m_reverseRefBoards;
-
-    static BoardController* s_instance;
 };
 
 }  // namespace miaopic

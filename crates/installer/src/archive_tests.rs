@@ -102,6 +102,65 @@ fn manifest_uninstall_removes_only_installed_files_and_preserves_user_data() {
 }
 
 #[test]
+fn upgrade_install_prunes_obsolete_and_retired_files_while_preserving_user_data() {
+    let root = temp_test_dir("upgrade_prune");
+    let stub = root.join("stub.exe");
+    let src_v1 = root.join("src_v1");
+    let src_v2 = root.join("src_v2");
+    let pkg_v1 = root.join("MiaoPic-Setup-v1.exe");
+    let pkg_v2 = root.join("MiaoPic-Setup-v2.exe");
+    let dst = root.join("install_dir");
+
+    fs::create_dir_all(src_v1.join("plugins-official").join("miaopic.exif-ai-inspector")).unwrap();
+    fs::create_dir_all(src_v1.join("plugins-official").join("miaopic.format-imagemagick")).unwrap();
+    fs::create_dir_all(src_v1.join("assets").join("imagemagick")).unwrap();
+    fs::write(src_v1.join("MiaoPic.exe"), b"v1-app").unwrap();
+    fs::write(
+        src_v1.join("plugins-official").join("miaopic.exif-ai-inspector").join("manifest.json"),
+        b"{\"id\":\"miaopic.exif-ai-inspector\"}",
+    )
+    .unwrap();
+    fs::write(
+        src_v1.join("plugins-official").join("miaopic.format-imagemagick").join("manifest.json"),
+        b"{\"id\":\"miaopic.format-imagemagick\"}",
+    )
+    .unwrap();
+    fs::write(src_v1.join("assets").join("imagemagick").join("policy.xml"), b"<policymap/>").unwrap();
+    fs::write(src_v1.join("old_helper.dll"), b"old-dll").unwrap();
+    fs::write(&stub, vec![0x90u8; 1024]).unwrap();
+
+    fs::create_dir_all(src_v2.join("plugins-official").join("miaopic.exif-ai-inspector")).unwrap();
+    fs::write(src_v2.join("MiaoPic.exe"), b"v2-app").unwrap();
+    fs::write(
+        src_v2.join("plugins-official").join("miaopic.exif-ai-inspector").join("manifest.json"),
+        b"{\"id\":\"miaopic.exif-ai-inspector\",\"v\":2}",
+    )
+    .unwrap();
+
+    pack_installer(&stub, &src_v1, &pkg_v1).unwrap();
+    pack_installer(&stub, &src_v2, &pkg_v2).unwrap();
+    let t1 = read_trailer(&pkg_v1).unwrap().unwrap();
+    let t2 = read_trailer(&pkg_v2).unwrap().unwrap();
+    let cancel = AtomicBool::new(false);
+
+    // 安装旧版
+    extract_payload(&pkg_v1, &t1, &dst, &cancel, |_| {}).unwrap();
+    let user_note = dst.join("user_keep.txt");
+    fs::write(&user_note, b"keep-me").unwrap();
+
+    // 覆盖升级安装新版
+    extract_payload(&pkg_v2, &t2, &dst, &cancel, |_| {}).unwrap();
+    assert_eq!(fs::read(dst.join("MiaoPic.exe")).unwrap(), b"v2-app");
+    assert!(dst.join("plugins-official").join("miaopic.exif-ai-inspector").join("manifest.json").is_file());
+    assert!(!dst.join("old_helper.dll").exists(), "旧清单中已下线的文件必须被清理");
+    assert!(!dst.join("plugins-official").join("miaopic.format-imagemagick").exists(), "已移除官方插件目录应清理");
+    assert!(!dst.join("assets").join("imagemagick").exists(), "已移除 ImageMagick 策略目录应清理");
+    assert!(user_note.is_file(), "覆盖升级不得误删用户个人文件");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn clear_pe_security_directory_zeroes_pe32_plus_authenticode_entry() {
     // 构造最小 PE32+ (x64) 头部，填充 Security Directory (DataDirectory[4]) 与 CheckSum
     let mut pe = vec![0u8; 512];

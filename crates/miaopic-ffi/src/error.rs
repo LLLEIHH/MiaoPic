@@ -52,6 +52,27 @@ impl MiaoFfiErrorCode {
             MiaoFfiErrorCode::PluginDenied => ERR_PLUGIN_DENIED,
         }
     }
+
+    /// 返回静态只读 C 字符串指针（零堆分配），由 [`free_ffi_result`] 按指针恒等识别并跳过释放。
+    pub fn as_static_c_ptr(self) -> *mut c_char {
+        let bytes: &'static [u8] = match self {
+            MiaoFfiErrorCode::Ok => b"OK\0",
+            MiaoFfiErrorCode::Unknown => b"ERR_UNKNOWN\0",
+            MiaoFfiErrorCode::InvalidArgs => b"ERR_INVALID_ARGS\0",
+            MiaoFfiErrorCode::DbLocked => b"ERR_DB_LOCKED\0",
+            MiaoFfiErrorCode::DbMigration => b"ERR_DB_MIGRATION\0",
+            MiaoFfiErrorCode::VolumeOffline => b"ERR_VOLUME_OFFLINE\0",
+            MiaoFfiErrorCode::AssetNotFound => b"ERR_ASSET_NOT_FOUND\0",
+            MiaoFfiErrorCode::UnsupportedFormat => b"ERR_UNSUPPORTED_FORMAT\0",
+            MiaoFfiErrorCode::DecodeFailed => b"ERR_DECODE_FAILED\0",
+            MiaoFfiErrorCode::QuerySyntax => b"ERR_QUERY_SYNTAX\0",
+            MiaoFfiErrorCode::IoPermission => b"ERR_IO_PERMISSION\0",
+            MiaoFfiErrorCode::Cancelled => b"ERR_CANCELLED\0",
+            MiaoFfiErrorCode::PluginTimeout => b"ERR_PLUGIN_TIMEOUT\0",
+            MiaoFfiErrorCode::PluginDenied => b"ERR_PLUGIN_DENIED\0",
+        };
+        bytes.as_ptr() as *mut c_char
+    }
 }
 
 impl From<&MiaoError> for MiaoFfiErrorCode {
@@ -89,7 +110,7 @@ impl MiaoFfiResult {
     pub fn ok() -> Self {
         Self {
             code: MiaoFfiErrorCode::Ok,
-            code_str: into_c_string(MiaoFfiErrorCode::Ok.as_str()),
+            code_str: MiaoFfiErrorCode::Ok.as_static_c_ptr(),
             message: ptr::null_mut(),
             payload_json: ptr::null_mut(),
         }
@@ -98,16 +119,16 @@ impl MiaoFfiResult {
     pub fn ok_json(json: String) -> Self {
         Self {
             code: MiaoFfiErrorCode::Ok,
-            code_str: into_c_string(MiaoFfiErrorCode::Ok.as_str()),
+            code_str: MiaoFfiErrorCode::Ok.as_static_c_ptr(),
             message: ptr::null_mut(),
-            payload_json: into_c_string(&json),
+            payload_json: into_c_string_owned(json),
         }
     }
 
     pub fn err(code: MiaoFfiErrorCode, message: impl AsRef<str>) -> Self {
         Self {
             code,
-            code_str: into_c_string(code.as_str()),
+            code_str: code.as_static_c_ptr(),
             message: into_c_string(message.as_ref()),
             payload_json: ptr::null_mut(),
         }
@@ -120,14 +141,28 @@ impl MiaoFfiResult {
     ) -> Self {
         Self {
             code,
-            code_str: into_c_string(code.as_str()),
+            code_str: code.as_static_c_ptr(),
             message: into_c_string(message.as_ref()),
-            payload_json: into_c_string(&payload_json),
+            payload_json: into_c_string_owned(payload_json),
         }
     }
 
     pub fn from_core_error(err: &MiaoError) -> Self {
         Self::err(MiaoFfiErrorCode::from(err), err.to_string())
+    }
+}
+
+/// 零拷贝消费已有 `String` 转为 NUL 结尾 C 字符串：直接复用原堆缓冲，避免 4–8MB 快照 JSON 整块 memcpy。
+pub fn into_c_string_owned(s: String) -> *mut c_char {
+    match CString::new(s.into_bytes()) {
+        Ok(cs) => cs.into_raw(),
+        Err(nul_err) => {
+            let bytes = nul_err.into_vec();
+            let lossy = String::from_utf8_lossy(&bytes).replace('\0', "\\0");
+            CString::new(lossy.into_bytes())
+                .expect("已清理 NUL 字节后不应失败")
+                .into_raw()
+        }
     }
 }
 
@@ -137,7 +172,7 @@ pub fn into_c_string(s: &str) -> *mut c_char {
         Ok(cs) => cs.into_raw(),
         Err(_) => {
             let sanitized = s.replace('\0', "\\0");
-            CString::new(sanitized)
+            CString::new(sanitized.into_bytes())
                 .expect("已清理 NUL 字节后不应失败")
                 .into_raw()
         }
@@ -147,9 +182,9 @@ pub fn into_c_string(s: &str) -> *mut c_char {
 /// 释放 `MiaoFfiResult` 内由 Rust 分配的全部字符串指针。
 ///
 /// # Safety
-/// 每个非空指针必须来源于本动态库 `CString::into_raw()`，且不得重复释放。
+/// 每个非空堆指针必须来源于本动态库 `CString::into_raw()`，静态 `code_str` 自动跳过释放。
 pub unsafe fn free_ffi_result(result: MiaoFfiResult) {
-    if !result.code_str.is_null() {
+    if !result.code_str.is_null() && result.code_str != result.code.as_static_c_ptr() {
         drop(CString::from_raw(result.code_str));
     }
     if !result.message.is_null() {

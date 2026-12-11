@@ -320,19 +320,6 @@ class HostClient:
 
     # ---- Host Rust Media Pipeline (requires `media:process`) ----
 
-    def magick_status(self) -> Dict[str, Any]:
-        return self.call("media.magickStatus", {})
-
-    def configure_magick(
-        self, user_path: Optional[str] = None, max_concurrency: Optional[int] = None
-    ) -> Dict[str, Any]:
-        params: Dict[str, Any] = {}
-        if user_path is not None:
-            params["userPath"] = user_path
-        if max_concurrency is not None:
-            params["maxConcurrency"] = max_concurrency
-        return self.call("media.configureMagick", params)
-
     def media_probe(
         self, *, asset_id: Optional[str] = None, source_path: Optional[str] = None
     ) -> Dict[str, Any]:

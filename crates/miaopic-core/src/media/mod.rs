@@ -1,36 +1,45 @@
-//! 媒体管线（Tier 1 纯 Rust 通道）。
+//! 媒体管线（L1/L2 原生纯 Rust 通道 + L3 动态编解码插件扩展）。
 //!
 //! ## 模块职责
 //!
 //! | 模块 | 职责 |
 //! |---|---|
 //! | [`format`] | 扩展名 + 魔数双重格式识别 |
-//! | [`psd_header`] | PSD 文件头解析与 **16-bit / CMYK 拦截**（防 panic 防线） |
+//! | [`psd_header`] | PSD 文件头解析与安全边界校验 |
 //! | [`decode`] | 各格式统一解码为 RGBA8 |
+//! | [`l3_host`] / [`l3_dispatch`] | L3 常驻动态编解码插件宿主与调度 |
 //! | [`resize`] | Lanczos3 缩放 + WebP 编码 |
 //! | [`cache`] | 两级哈希分片磁盘缓存 + 原子写入 |
 //! | [`router`] | 编排上述步骤，对外提供 `thumb` / `preview` |
-//!
-//! ## 范围边界（Step 0.3a）
-//!
-//! 本模块**不包含** ImageMagick Sidecar 与 Tier 2 路由。
-//! CMYK / 16-bit PSD、PSB、EXR、相机 RAW 等专业格式返回
-//! `ERR_UNSUPPORTED_FORMAT` 并附可操作提示，由未来的 Tier 2 插件接管。
-//! 详见 `docs/AGENTS.md` 的 Step 0.3a / 0.3b 拆分与 `docs/imagemagick-tier2-plugin.md`。
 
+pub mod anim;
+mod anim_backends;
 pub mod cache;
+pub mod container;
 pub mod convert;
 pub mod decode;
+mod decode_color;
+pub mod eps;
 pub mod format;
+pub mod gs_pipe;
 pub mod hdr;
-pub mod magick;
+pub mod hdr_export;
+pub mod l3_dispatch;
+pub mod l3_host;
+mod l3_invoke;
+pub mod lossless_ops;
+mod lossless_rotate;
+pub mod mem_budget;
 pub mod palette;
+pub mod pdf_ai;
 pub mod preview;
 pub mod psd;
 pub mod psd_header;
+pub mod qoi;
 pub mod resize;
 pub mod router;
 pub mod router_hdr;
+pub mod sample_pixel;
 pub mod thumb_db;
 pub mod thumb_engine;
 pub mod thumb_generate;
@@ -39,6 +48,18 @@ pub mod thumb_policy;
 pub mod thumb_pregen;
 pub mod thumb_scheduler;
 pub mod thumb_shared;
+mod tile_codecs;
+pub mod tile_engine;
+pub mod track_b;
+mod track_b_raster;
+#[cfg(test)]
+mod phase2_tests;
+#[cfg(test)]
+mod phase3_tests;
+#[cfg(test)]
+mod phase4_tests;
+#[cfg(test)]
+mod phase5_tests;
 #[cfg(test)]
 pub mod testdata;
 
@@ -49,12 +70,17 @@ pub use convert::{
 };
 pub use decode::DecodedImage;
 pub use format::ImageFormat;
-pub use hdr::{HdrKind, HdrLinearImage, HdrMetadata, ToneMapOperator};
-pub use magick::{MagickOutput, MagickSidecar, MagickStatus};
+pub use hdr::{HdrKind, HdrLinearImage, HdrMetadata, LinearColorSpace, ToneMapOperator};
+pub use hdr_export::ExportColorSpace;
+pub use l3_dispatch::classify_ui_graphics_chroma_444;
+pub use l3_host::{L3CodecInfo, L3HostStatus, L3RejectedCodec};
+pub use lossless_ops::{lossless_rotate_file, lossless_scrub_file, ScrubOptions};
+pub use mem_budget::{global_transcode_budget, precheck_image_header_64k, HeaderPrecheck, PixelByteBudget};
 pub use palette::{extract, PaletteColor, MAX_PALETTE};
 pub use preview::PreviewDirectOutcome;
 pub use resize::{DEFAULT_PREVIEW_MAX_EDGE, DEFAULT_THUMB_MAX_EDGE, DEFAULT_WEBP_QUALITY};
 pub use router::{Router, ThumbOutcome};
+pub use router_hdr::HdrPreviewFrame;
 pub use thumb_db::{EvictReport, ThumbCacheIndex, ThumbCacheRecord, ThumbDiskStats};
 pub use thumb_engine::{
     ThumbEngine, ThumbEngineConfig, ThumbEngineStats, ThumbRequest, ThumbResolveOutput,

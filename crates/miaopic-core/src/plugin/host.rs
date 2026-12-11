@@ -3,9 +3,10 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
@@ -32,15 +33,13 @@ pub const MAX_ACTION_TIMEOUT_SECS: u64 = 120;
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 /// 取消轮询间隔（毫秒）。
 const CANCEL_POLL_MS: u64 = 100;
+/// 单条插件日志消息截断上限（字符数），防止恶意插件刷屏撑爆宿主日志。
+const MAX_PLUGIN_LOG_CHARS: usize = 4096;
 
 /// 插件进度回调类型：`(percent: Option<f64>, message: String)`。
 pub type ProgressCallback = Arc<dyn Fn(Option<f64>, String) + Send + Sync>;
-
 /// 插件日志回调类型：`(level: String, message: String)`。
 pub type LogCallback = Arc<dyn Fn(String, String) + Send + Sync>;
-
-/// 单条插件日志消息截断上限（字符数），防止恶意插件刷屏撑爆宿主日志。
-const MAX_PLUGIN_LOG_CHARS: usize = 4096;
 
 /// 插件动作调用配置。
 #[derive(Clone)]
@@ -92,6 +91,95 @@ enum PipeEvent {
     IoErr(String),
 }
 
+/// 看门狗守卫：独立线程监控取消与超时，打破 stdin 写阻塞并记录原子熔断原因。
+struct Watchdog {
+    done: Arc<AtomicBool>,
+    timed_out: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+    cancel_token: Option<Arc<AtomicBool>>,
+    deadline: Instant,
+    effective_timeout: Duration,
+    plugin_id: String,
+    action_id: String,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Watchdog {
+    fn spawn(
+        guard: Arc<ProcessIsolationGuard>,
+        cancel_token: Option<Arc<AtomicBool>>,
+        effective_timeout: Duration,
+        plugin_id: &str,
+        action_id: &str,
+    ) -> Self {
+        let deadline = Instant::now() + effective_timeout;
+        let done = Arc::new(AtomicBool::new(false));
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (d, to, ca, ct) = (
+            Arc::clone(&done),
+            Arc::clone(&timed_out),
+            Arc::clone(&cancelled),
+            cancel_token.clone(),
+        );
+        let handle = std::thread::spawn(move || {
+            while !d.load(Ordering::Acquire) {
+                if ct.as_ref().is_some_and(|t| t.load(Ordering::Relaxed)) {
+                    ca.store(true, Ordering::Release);
+                    guard.terminate_now();
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    to.store(true, Ordering::Release);
+                    guard.terminate_now();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(CANCEL_POLL_MS.min(50)));
+            }
+        });
+        Self {
+            done,
+            timed_out,
+            cancelled,
+            cancel_token,
+            deadline,
+            effective_timeout,
+            plugin_id: plugin_id.to_string(),
+            action_id: action_id.to_string(),
+            handle: Some(handle),
+        }
+    }
+
+    fn abort_error(&self) -> Option<MiaoError> {
+        if self.cancelled.load(Ordering::Acquire)
+            || self.cancel_token.as_ref().is_some_and(|t| t.load(Ordering::Relaxed))
+        {
+            return Some(MiaoError::Unknown(format!(
+                "已中止插件 {} 的动作 {}",
+                self.plugin_id, self.action_id
+            )));
+        }
+        if self.timed_out.load(Ordering::Acquire) || Instant::now() >= self.deadline {
+            return Some(MiaoError::Unknown(format!(
+                "插件 {} 执行动作 {} 超时熔断（>{}ms），已强杀隔离进程树",
+                self.plugin_id,
+                self.action_id,
+                self.effective_timeout.as_millis()
+            )));
+        }
+        None
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// 合并清单默认值与 `plugin_kv["settings"]` 中的已保存设置。
 pub fn load_merged_plugin_settings(plugin: &DiscoveredPlugin, db_path: Option<&Path>) -> Value {
     let mut merged = plugin.manifest.default_settings_map();
@@ -100,9 +188,7 @@ pub fn load_merged_plugin_settings(plugin: &DiscoveredPlugin, db_path: Option<&P
             pool::with_ro(dbp, |db| plugin_store::kv_get(db.conn(), &plugin.manifest.id, "settings"))
         {
             if let Ok(Value::Object(saved)) = serde_json::from_str::<Value>(&raw) {
-                for (k, v) in saved {
-                    merged.insert(k, v);
-                }
+                merged.extend(saved);
             }
         }
     }
@@ -118,10 +204,7 @@ pub fn run_plugin_action(
     opts: &PluginRunOptions,
 ) -> MiaoResult<ActionRunResult> {
     let exe_path = plugin.entry_exe.as_ref().ok_or_else(|| {
-        let reason = plugin
-            .entry_error
-            .as_deref()
-            .unwrap_or("未找到可执行入口或运行时解释器");
+        let reason = plugin.entry_error.as_deref().unwrap_or("未找到可执行入口或运行时解释器");
         MiaoError::InvalidArgs(format!(
             "插件 {} 无法启动（{}，manifest.main = {:?}）",
             plugin.manifest.id, reason, plugin.manifest.main
@@ -133,107 +216,35 @@ pub fn run_plugin_action(
     }
 
     let mut cmd = build_sidecar_command(plugin, exe_path, opts);
-    // 先以 CREATE_SUSPENDED 启动并绑定带内存/进程数限额的 Job Object，再恢复主线程执行
     let (guard, shared_child) =
-        ProcessIsolationGuard::spawn_isolated(&mut cmd, JobLimits::plugin_default()).map_err(
-            |e| {
-                MiaoError::Unknown(format!(
-                    "启动插件 {} Sidecar 进程失败 ({}): {e}",
-                    plugin.manifest.id,
-                    exe_path.display()
-                ))
-            },
-        )?;
+        ProcessIsolationGuard::spawn_isolated(&mut cmd, JobLimits::plugin_default()).map_err(|e| {
+            MiaoError::Unknown(format!(
+                "启动插件 {} Sidecar 进程失败 ({}): {e}",
+                plugin.manifest.id,
+                exe_path.display()
+            ))
+        })?;
 
     let (mut child_stdin, child_stdout, child_stderr) = {
         let mut lock = shared_child.lock();
-        let child = lock
-            .as_mut()
-            .ok_or_else(|| MiaoError::Unknown("Sidecar 进程句柄缺失".into()))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| MiaoError::Unknown("无法打开 Sidecar stdin 管道".into()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| MiaoError::Unknown("无法打开 Sidecar stdout 管道".into()))?;
-        let stderr = child.stderr.take();
-        (stdin, stdout, stderr)
+        let child = lock.as_mut().ok_or_else(|| MiaoError::Unknown("Sidecar 进程句柄缺失".into()))?;
+        let stdin = child.stdin.take().ok_or_else(|| MiaoError::Unknown("无法打开 Sidecar stdin 管道".into()))?;
+        let stdout = child.stdout.take().ok_or_else(|| MiaoError::Unknown("无法打开 Sidecar stdout 管道".into()))?;
+        (stdin, stdout, child.stderr.take())
     };
 
-    // 持续排空 stderr 直至 EOF，绝不提前关闭读端（防止超过 64KB 后触发子进程 BrokenPipe）；
-    // 内存侧仅保留前 32KB + 尾部滚动 32KB 供崩溃诊断。
-    let stderr_handle = std::thread::spawn(move || {
-        const HEAD_CAP: usize = 32 * 1024;
-        const TAIL_CAP: usize = 32 * 1024;
-        let mut head: Vec<u8> = Vec::new();
-        let mut tail: Vec<u8> = Vec::new();
-        let mut truncated = false;
-        if let Some(mut err_pipe) = child_stderr {
-            let mut chunk = [0u8; 8192];
-            loop {
-                match err_pipe.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let data = &chunk[..n];
-                        if head.len() < HEAD_CAP {
-                            let take = (HEAD_CAP - head.len()).min(data.len());
-                            head.extend_from_slice(&data[..take]);
-                            let rem = &data[take..];
-                            if !rem.is_empty() {
-                                truncated = true;
-                                append_bounded_tail(&mut tail, rem, TAIL_CAP);
-                            }
-                        } else {
-                            truncated = true;
-                            append_bounded_tail(&mut tail, data, TAIL_CAP);
-                        }
-                    }
-                }
-            }
-        }
-        if !truncated {
-            String::from_utf8_lossy(&head).into_owned()
-        } else {
-            let mut s = String::from_utf8_lossy(&head).into_owned();
-            s.push_str("\n...[stderr 日志过长，已省略中间部分]...\n");
-            s.push_str(&String::from_utf8_lossy(&tail));
-            s
-        }
-    });
+    let stderr_handle = spawn_stderr_drain(child_stderr);
+    let (rx, stdout_handle) = spawn_stdout_reader(child_stdout);
 
-    let (tx, rx) = mpsc::channel::<PipeEvent>();
-    let _stdout_handle = std::thread::spawn(move || {
-        let mut reader = BufReader::new(child_stdout);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let mut limited = reader.by_ref().take((MAX_LINE_BYTES + 1) as u64);
-            match limited.read_line(&mut line) {
-                Ok(0) => {
-                    let _ = tx.send(PipeEvent::Eof);
-                    break;
-                }
-                Ok(n) if n > MAX_LINE_BYTES => {
-                    let _ = tx.send(PipeEvent::IoErr(format!(
-                        "插件输出单行超过上限 ({MAX_LINE_BYTES} 字节)"
-                    )));
-                    break;
-                }
-                Ok(_) => {
-                    let trimmed = line.trim().to_string();
-                    if !trimmed.is_empty() && tx.send(PipeEvent::Line(trimmed)).is_err() {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    let _ = tx.send(PipeEvent::IoErr(e.to_string()));
-                    break;
-                }
-            }
-        }
-    });
+    let effective_timeout = resolve_effective_timeout(plugin, action_id, opts.timeout);
+    let guard = Arc::new(guard);
+    let watchdog = Watchdog::spawn(
+        Arc::clone(&guard),
+        opts.cancel_token.clone(),
+        effective_timeout,
+        &plugin.manifest.id,
+        action_id,
+    );
 
     let resolved_settings = if opts.settings.is_null() {
         load_merged_plugin_settings(plugin, db_path)
@@ -257,7 +268,7 @@ pub fn run_plugin_action(
         "action.run",
         serde_json::to_value(params).map_err(|e| MiaoError::Unknown(e.to_string()))?,
     );
-    write_ndjson_line(&mut child_stdin, &req)?;
+    write_ndjson_line(&mut child_stdin, &req).map_err(|e| watchdog.abort_error().unwrap_or(e))?;
 
     let rpc_ctx = HostRpcContext::new(
         &plugin.manifest,
@@ -268,40 +279,23 @@ pub fn run_plugin_action(
     )
     .with_official(plugin.official);
 
-    let effective_timeout = resolve_effective_timeout(plugin, action_id, opts.timeout);
-    let deadline = Instant::now() + effective_timeout;
     let mut final_result: Option<ActionRunResult> = None;
 
     // 2. 双向 JSON-RPC 消息泵
     loop {
-        if opts
-            .cancel_token
-            .as_ref()
-            .is_some_and(|t| t.load(Ordering::Relaxed))
-        {
+        if let Some(err) = watchdog.abort_error() {
             guard.terminate_now();
-            return Err(MiaoError::Unknown(format!(
-                "已中止插件 {} 的动作 {}",
-                plugin.manifest.id, action_id
-            )));
+            return Err(err);
         }
-
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        let Some(remaining) = watchdog.deadline.checked_duration_since(Instant::now()) else {
             guard.terminate_now();
-            return Err(MiaoError::Unknown(format!(
-                "插件 {} 执行动作 {} 超时熔断（>{}ms），已强杀隔离进程树",
-                plugin.manifest.id,
-                action_id,
-                effective_timeout.as_millis()
-            )));
+            return Err(watchdog.abort_error().unwrap_or_else(|| MiaoError::Unknown("超时".into())));
         };
-
         let slice = if opts.cancel_token.is_some() {
             remaining.min(Duration::from_millis(CANCEL_POLL_MS))
         } else {
             remaining
         };
-
         let ev = match rx.recv_timeout(slice) {
             Ok(e) => e,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -312,19 +306,16 @@ pub fn run_plugin_action(
             PipeEvent::Line(raw_line) => {
                 let msg = parse_inbound_message(&raw_line).map_err(|e| {
                     guard.terminate_now();
-                    MiaoError::Unknown(format!(
-                        "插件 {} 返回非法 JSON-RPC 帧: {e}",
-                        plugin.manifest.id
-                    ))
+                    MiaoError::Unknown(format!("插件 {} 返回非法 JSON-RPC 帧: {e}", plugin.manifest.id))
                 })?;
-
                 match msg {
                     InboundRpcMessage::Request(host_req) => {
                         let resp = dispatch_host_rpc(&rpc_ctx, &host_req);
-                        write_ndjson_line(&mut child_stdin, &resp)?;
+                        write_ndjson_line(&mut child_stdin, &resp)
+                            .map_err(|e| watchdog.abort_error().unwrap_or(e))?;
                     }
-                    InboundRpcMessage::Notification(notif) => {
-                        dispatch_host_notification(&plugin.manifest.id, &notif.method, &notif.params, opts);
+                    InboundRpcMessage::Notification(n) => {
+                        dispatch_host_notification(&plugin.manifest.id, &n.method, &n.params, opts);
                     }
                     InboundRpcMessage::Response(resp) if resp.id == ROOT_REQ_ID => {
                         if let Some(err) = resp.error {
@@ -334,20 +325,12 @@ pub fn run_plugin_action(
                                 plugin.manifest.id, err.code, err.message
                             )));
                         }
-                        let val = resp.result.unwrap_or(Value::Null);
                         let mut parsed: ActionRunResult =
-                            serde_json::from_value(val).map_err(|e| {
-                                MiaoError::Unknown(format!(
-                                    "插件 {} 返回结果格式异常: {e}",
-                                    plugin.manifest.id
-                                ))
+                            serde_json::from_value(resp.result.unwrap_or(Value::Null)).map_err(|e| {
+                                MiaoError::Unknown(format!("插件 {} 返回结果格式异常: {e}", plugin.manifest.id))
                             })?;
-                        if rpc_ctx.mutated_meta.get() {
-                            parsed.refresh_inspector = true;
-                        }
-                        if rpc_ctx.mutated_library.get() {
-                            parsed.refresh_library = true;
-                        }
+                        parsed.refresh_inspector |= rpc_ctx.mutated_meta.get();
+                        parsed.refresh_library |= rpc_ctx.mutated_library.get();
                         final_result = Some(parsed);
                         break;
                     }
@@ -356,75 +339,126 @@ pub fn run_plugin_action(
             }
             PipeEvent::IoErr(msg) => {
                 guard.terminate_now();
-                return Err(MiaoError::Unknown(format!(
-                    "插件 {} 通信管道异常: {msg}",
-                    plugin.manifest.id
-                )));
+                return Err(watchdog.abort_error().unwrap_or_else(|| {
+                    MiaoError::Unknown(format!("插件 {} 通信管道异常: {msg}", plugin.manifest.id))
+                }));
             }
             PipeEvent::Eof => break,
         }
     }
 
-    // 3. 优雅关闭 stdin，等待短暂退出，超时仍由 ProcessIsolationGuard 强杀兜底
+    // 3. 优雅关闭 stdin，等待短暂退出，超时后立即终止整棵 Job Object 进程树再 join 管道线程
     drop(child_stdin);
     let exit_status = wait_short_exit(&shared_child, Duration::from_millis(300));
     guard.terminate_now();
+    drop(rx);
     let stderr_text = stderr_handle.join().unwrap_or_default();
+    let _ = stdout_handle.join();
 
     if let Some(res) = final_result {
         return Ok(res);
     }
+    if let Some(reason) = watchdog.abort_error() {
+        return Err(reason);
+    }
 
     let detail = stderr_text.trim();
-    let code_desc = exit_status
-        .map(|s| format!("exit={s}"))
-        .unwrap_or_else(|| "异常退出".to_string());
-    if detail.is_empty() {
-        Err(MiaoError::Unknown(format!(
-            "插件 {} Sidecar 进程崩溃（{code_desc}），已由隔离沙箱安全拦截",
-            plugin.manifest.id
-        )))
+    let code_desc = exit_status.map_or_else(|| "异常退出".to_string(), |s| format!("exit={s}"));
+    let suffix = if detail.is_empty() {
+        "，已由隔离沙箱安全拦截".to_string()
     } else {
-        Err(MiaoError::Unknown(format!(
-            "插件 {} Sidecar 进程崩溃（{code_desc}）：{detail}",
-            plugin.manifest.id
-        )))
-    }
+        format!("：{detail}")
+    };
+    Err(MiaoError::Unknown(format!(
+        "插件 {} Sidecar 进程崩溃（{code_desc}）{suffix}",
+        plugin.manifest.id
+    )))
 }
 
-fn dispatch_host_notification(
-    plugin_id: &str,
-    method: &str,
-    params: &Value,
-    opts: &PluginRunOptions,
-) {
+/// 持续排空 stderr 直至 EOF，内存侧仅保留首 32KB + 尾 32KB 供崩溃诊断。
+fn spawn_stderr_drain(child_stderr: Option<ChildStderr>) -> JoinHandle<String> {
+    std::thread::spawn(move || {
+        const CAP: usize = 32 * 1024;
+        let (mut head, mut tail, mut truncated) = (Vec::new(), Vec::new(), false);
+        if let Some(mut err_pipe) = child_stderr {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = err_pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let data = &chunk[..n];
+                let take = CAP.saturating_sub(head.len()).min(data.len());
+                head.extend_from_slice(&data[..take]);
+                let rem = &data[take..];
+                if !rem.is_empty() {
+                    truncated = true;
+                    append_bounded_tail(&mut tail, rem, CAP);
+                }
+            }
+        }
+        let mut s = String::from_utf8_lossy(&head).into_owned();
+        if truncated {
+            s.push_str("\n...[stderr 日志过长，已省略中间部分]...\n");
+            s.push_str(&String::from_utf8_lossy(&tail));
+        }
+        s
+    })
+}
+
+/// 有界 sync_channel(64) 读取 stdout NDJSON 帧，施加背压防止洪泛 OOM。
+fn spawn_stdout_reader(child_stdout: ChildStdout) -> (mpsc::Receiver<PipeEvent>, JoinHandle<()>) {
+    let (tx, rx) = mpsc::sync_channel::<PipeEvent>(64);
+    let handle = std::thread::spawn(move || {
+        let mut reader = BufReader::new(child_stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.by_ref().take((MAX_LINE_BYTES + 1) as u64).read_line(&mut line) {
+                Ok(0) => {
+                    let _ = tx.send(PipeEvent::Eof);
+                    break;
+                }
+                Ok(n) if n > MAX_LINE_BYTES => {
+                    let _ = tx.send(PipeEvent::IoErr(format!("插件输出单行超过上限 ({MAX_LINE_BYTES} 字节)")));
+                    break;
+                }
+                Ok(_) => {
+                    let trimmed = line.trim().to_string();
+                    if !trimmed.is_empty() && tx.send(PipeEvent::Line(trimmed)).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(PipeEvent::IoErr(e.to_string()));
+                    break;
+                }
+            }
+        }
+    });
+    (rx, handle)
+}
+
+fn dispatch_host_notification(plugin_id: &str, method: &str, params: &Value, opts: &PluginRunOptions) {
     match method {
         "host.progress" => {
             if let Some(cb) = &opts.progress_cb {
                 let pct = params.get("percent").and_then(Value::as_f64);
-                let msg = params
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
+                let msg = params.get("message").and_then(Value::as_str).unwrap_or("").to_string();
                 cb(pct, msg);
             }
         }
         "host.log" => {
-            let level = normalize_log_level(
-                params.get("level").and_then(Value::as_str).unwrap_or("info"),
-            );
-            let raw_msg = params
+            let level = normalize_log_level(params.get("level").and_then(Value::as_str).unwrap_or("info"));
+            let sanitized: String = params
                 .get("message")
                 .and_then(Value::as_str)
-                .unwrap_or("");
-            let sanitized: String = raw_msg
+                .unwrap_or("")
                 .chars()
                 .take(MAX_PLUGIN_LOG_CHARS)
                 .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
                 .collect();
             if let Some(cb) = &opts.log_cb {
-                cb(level.to_string(), sanitized.clone());
+                cb(level.to_string(), sanitized);
             } else {
                 eprintln!("[MiaoPic Plugin][{plugin_id}][{level}] {sanitized}");
             }
@@ -442,27 +476,17 @@ fn normalize_log_level(raw: &str) -> &'static str {
     }
 }
 
-fn build_sidecar_command(
-    plugin: &DiscoveredPlugin,
-    exe_path: &Path,
-    opts: &PluginRunOptions,
-) -> Command {
+fn build_sidecar_command(plugin: &DiscoveredPlugin, exe_path: &Path, opts: &PluginRunOptions) -> Command {
     let mut cmd = Command::new(exe_path);
-    cmd.current_dir(&plugin.plugin_dir);
-
-    for pre in &plugin.launch_prefix_args {
-        cmd.arg(pre);
-    }
+    cmd.current_dir(&plugin.plugin_dir)
+        .args(&plugin.launch_prefix_args);
     if plugin.runtime != PluginRuntime::Native {
         if let Some(script) = &plugin.entry_file {
             cmd.arg(script);
         }
     }
-    for extra in &plugin.manifest.args {
-        cmd.arg(extra);
-    }
-
-    cmd.arg("--plugin")
+    cmd.args(&plugin.manifest.args)
+        .arg("--plugin")
         .arg(&plugin.manifest.id)
         .env("MIAOPIC_PLUGIN_ID", &plugin.manifest.id)
         .env("MIAOPIC_PLUGIN_DIR", &plugin.plugin_dir)
@@ -481,37 +505,25 @@ fn build_sidecar_command(
             .env("PYTHONUTF8", "1")
             .env("PYTHONDONTWRITEBYTECODE", "1");
     }
-
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-
     cmd
 }
 
-fn resolve_effective_timeout(
-    plugin: &DiscoveredPlugin,
-    action_id: &str,
-    requested: Duration,
-) -> Duration {
+fn resolve_effective_timeout(plugin: &DiscoveredPlugin, action_id: &str, requested: Duration) -> Duration {
     let default_dur = Duration::from_secs(DEFAULT_ACTION_TIMEOUT_SECS);
     if requested != default_dur {
-        return requested.clamp(
-            Duration::from_millis(50),
-            Duration::from_secs(MAX_ACTION_TIMEOUT_SECS),
-        );
+        return requested.clamp(Duration::from_millis(50), Duration::from_secs(MAX_ACTION_TIMEOUT_SECS));
     }
-    let action_ms = plugin
+    let ms = plugin
         .manifest
         .contributes
         .actions
         .iter()
         .find(|a| a.id == action_id)
-        .and_then(|a| a.timeout_ms);
-    let ms = action_ms.or(plugin.manifest.timeout_ms);
-    match ms {
-        Some(v) => Duration::from_millis(v.clamp(1_000, MAX_ACTION_TIMEOUT_SECS * 1_000)),
-        None => default_dur,
-    }
+        .and_then(|a| a.timeout_ms)
+        .or(plugin.manifest.timeout_ms);
+    ms.map_or(default_dur, |v| Duration::from_millis(v.clamp(1_000, MAX_ACTION_TIMEOUT_SECS * 1_000)))
 }
 
 fn append_bounded_tail(tail: &mut Vec<u8>, data: &[u8], cap: usize) {
@@ -545,8 +557,7 @@ fn wait_short_exit(
     loop {
         {
             let mut lock = shared_child.lock();
-            let child = lock.as_mut()?;
-            if let Ok(Some(st)) = child.try_wait() {
+            if let Ok(Some(st)) = lock.as_mut()?.try_wait() {
                 let _ = lock.take();
                 return Some(st);
             }

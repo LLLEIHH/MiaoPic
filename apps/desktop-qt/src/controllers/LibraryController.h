@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "bridge/SafeCallbackRegistry.h"
+#include "controllers/ControllerCommon.h"
 #include "layout/MasonrySourceBase.h"
 #include "models/FolderTreeModel.h"
 
@@ -39,6 +40,10 @@ struct AssetCardRecord {
     QString absPath;
     bool isOffline = false;
     QString hdrType = QStringLiteral("none");
+    QString colorMode = QStringLiteral("RGB");
+    int bitDepth = 8;
+    QString iccProfile;
+    QString colorBadge;
     QStringList topColors;
     int thumbRevision = 1;
 };
@@ -132,21 +137,20 @@ public:
     explicit LibraryController(QObject* parent);
     ~LibraryController() override;
 
-    static void setSingletonInstance(LibraryController* instance);
-    static LibraryController* create(QQmlEngine* qmlEngine, QJSEngine* jsEngine);
+    MIAOPIC_QML_SINGLETON(LibraryController);
 
     void initialize(EngineController* engineCtrl, MediaRegistry* mediaRegistry,
                     AppShellController* shellCtrl, const QString& customConfigDir = QString(),
                     bool autoOpen = true);
-    void shutdown();
+    void shutdown(bool silent = false);
 
     Q_INVOKABLE void openLibrary(const QString& dbPath, bool readOnly = false,
                                  bool forceTakeover = false);
     Q_INVOKABLE void openLibraryDir(const QString& dirOrUrl);
-    Q_INVOKABLE void openReadOnlyAfterConflict();
-    Q_INVOKABLE void forceTakeoverAfterConflict();
+    Q_INVOKABLE void openReadOnlyAfterConflict() { resolveLockConflict(true, false); }
+    Q_INVOKABLE void forceTakeoverAfterConflict() { resolveLockConflict(false, true); }
     Q_INVOKABLE void dismissLockConflict();
-    Q_INVOKABLE void closeLibrary();
+    Q_INVOKABLE void closeLibrary() { shutdown(); }
 
     Q_INVOKABLE void selectSection(const QString& section, const QString& folderId = QString());
     Q_INVOKABLE void openSubfolder(const QString& folderId);
@@ -158,11 +162,13 @@ public:
     Q_INVOKABLE void clearSearchQuery();
     Q_INVOKABLE void setSimilarFilter(const QStringList& assetIds, const QString& label);
     Q_INVOKABLE void clearSimilarFilter();
-    Q_INVOKABLE void bumpMediaRevisionAndRefresh();
-    Q_INVOKABLE void toggleFolderExpanded(const QString& folderId);
-    Q_INVOKABLE void setFolderExpanded(const QString& folderId, bool expanded);
+    Q_INVOKABLE void bumpMediaRevisionAndRefresh() { ++m_mediaRevision; notifyDataMutated(); }
+    Q_INVOKABLE void toggleFolderExpanded(const QString& folderId) { m_folderModel.toggleExpanded(folderId); }
+    Q_INVOKABLE void setFolderExpanded(const QString& folderId, bool expanded) {
+        if (!folderId.isEmpty()) m_folderModel.setExpanded(folderId, expanded);
+    }
     Q_INVOKABLE void beginInlineCreateFolder(const QString& parentId = QString());
-    Q_INVOKABLE void cancelInlineCreateFolder();
+    Q_INVOKABLE void cancelInlineCreateFolder() { m_folderModel.cancelInlineCreate(); }
     Q_INVOKABLE void toggleTagFilter(const QString& tagId);
     Q_INVOKABLE void clearTagFilters();
     Q_INVOKABLE void setTagMatchMode(const QString& mode);
@@ -176,16 +182,20 @@ public:
     Q_INVOKABLE void setFilterOnlyHdr(bool onlyHdr);
     Q_INVOKABLE void setFilterColorMode(const QString& colorMode);
     Q_INVOKABLE void clearVisualFacets();
-    Q_INVOKABLE void beginFilterBatch();
+    Q_INVOKABLE void beginFilterBatch() { ++m_filterBatchDepth; }
     Q_INVOKABLE void endFilterBatch();
     Q_INVOKABLE void resetAllFilters();
-    Q_INVOKABLE void goBack();
-    Q_INVOKABLE void goForward();
+    Q_INVOKABLE void goBack() {
+        if (canGoBack()) applyNavState(m_history[static_cast<size_t>(--m_historyIndex)]);
+    }
+    Q_INVOKABLE void goForward() {
+        if (canGoForward()) applyNavState(m_history[static_cast<size_t>(++m_historyIndex)]);
+    }
     Q_INVOKABLE QStringList assetIdsForIndices(const QVariantList& indices) const;
-    Q_INVOKABLE QString folderIdAtVisibleRow(int row) const;
-    Q_INVOKABLE QVariantMap folderInfoAtVisibleRow(int row) const;
-    Q_INVOKABLE int inlineDraftRowIndex() const;
-    Q_INVOKABLE void refreshSnapshot();
+    Q_INVOKABLE QString folderIdAtVisibleRow(int row) const { return m_folderModel.folderIdAtVisibleRow(row); }
+    Q_INVOKABLE QVariantMap folderInfoAtVisibleRow(int row) const { return m_folderModel.folderInfoAtVisibleRow(row); }
+    Q_INVOKABLE int inlineDraftRowIndex() const { return m_folderModel.inlineDraftRowIndex(); }
+    Q_INVOKABLE void refreshSnapshot() { requestSnapshot(true); }
     Q_INVOKABLE void reloadAllThumbnails();
     Q_INVOKABLE void recomputeLayout(double containerWidth, int columns,
                                      const QString& viewMode = QStringLiteral("masonry"),
@@ -198,7 +208,7 @@ public:
 
     Q_INVOKABLE QVariantMap assetAt(int index) const;
     Q_INVOKABLE QVariantMap assetById(const QString& assetId) const;
-    Q_INVOKABLE QString urlToLocalPath(const QUrl& url) const;
+    Q_INVOKABLE QString urlToLocalPath(const QUrl& url) const { return AppPaths::urlToNativePath(url); }
     Q_INVOKABLE QString defaultLibraryPath() const;
 
     void notifyDataMutated();
@@ -211,31 +221,33 @@ public:
     [[nodiscard]] std::shared_ptr<const LayoutBuffer> buffer() const override { return m_buffer; }
     [[nodiscard]] std::shared_ptr<const LayoutIndex> index() const override { return m_index; }
     [[nodiscard]] QString thumbnailUrlForIndex(uint32_t itemIndex) const override;
-    [[nodiscard]] QString cardTitleForIndex(uint32_t itemIndex) const override;
+    [[nodiscard]] QString cardTitleForIndex(uint32_t i) const override { return i < m_assets.size() ? m_assets[i].fileName : QString(); }
     [[nodiscard]] QString cardSubtitleForIndex(uint32_t itemIndex) const override;
-    [[nodiscard]] bool cardOfflineForIndex(uint32_t itemIndex) const override;
-    [[nodiscard]] QString cardAssetIdForIndex(uint32_t itemIndex) const override;
-    [[nodiscard]] QString cardHdrTypeForIndex(uint32_t itemIndex) const override;
-    [[nodiscard]] int cardRatingForIndex(uint32_t itemIndex) const override;
-    [[nodiscard]] QString cardExtForIndex(uint32_t itemIndex) const override;
-    [[nodiscard]] QStringList cardColorsForIndex(uint32_t itemIndex) const override;
-    [[nodiscard]] int cardThumbRevisionForIndex(uint32_t itemIndex) const override;
-    [[nodiscard]] int cardNaturalWidthForIndex(uint32_t itemIndex) const override;
-    [[nodiscard]] int cardNaturalHeightForIndex(uint32_t itemIndex) const override;
+    [[nodiscard]] bool cardOfflineForIndex(uint32_t i) const override { return i < m_assets.size() && m_assets[i].isOffline; }
+    [[nodiscard]] QString cardAssetIdForIndex(uint32_t i) const override { return i < m_assets.size() ? m_assets[i].id : QString(); }
+    [[nodiscard]] QString cardHdrTypeForIndex(uint32_t i) const override { return i < m_assets.size() ? m_assets[i].hdrType : QString(); }
+    [[nodiscard]] QString cardColorBadgeForIndex(uint32_t i) const override { return i < m_assets.size() ? m_assets[i].colorBadge : QString(); }
+    [[nodiscard]] int cardRatingForIndex(uint32_t i) const override { return i < m_assets.size() ? m_assets[i].rating : 0; }
+    [[nodiscard]] QString cardExtForIndex(uint32_t i) const override { return i < m_assets.size() ? m_assets[i].ext.toUpper() : QString(); }
+    [[nodiscard]] QStringList cardColorsForIndex(uint32_t i) const override { return i < m_assets.size() ? m_assets[i].topColors : QStringList(); }
+    [[nodiscard]] int cardThumbRevisionForIndex(uint32_t i) const override { return i < m_assets.size() ? m_assets[i].thumbRevision : 1; }
+    [[nodiscard]] int cardNaturalWidthForIndex(uint32_t i) const override { return i < m_assets.size() ? m_assets[i].naturalWidth : 0; }
+    [[nodiscard]] int cardNaturalHeightForIndex(uint32_t i) const override { return i < m_assets.size() ? m_assets[i].naturalHeight : 0; }
 
     [[nodiscard]] bool libraryOpen() const noexcept { return m_libraryOpen; }
     [[nodiscard]] bool readOnly() const noexcept { return m_readOnly; }
     [[nodiscard]] bool busy() const noexcept { return m_busy; }
+    [[nodiscard]] uint64_t libraryEpoch() const noexcept { return m_libraryEpoch; }
     [[nodiscard]] QString currentDbPath() const { return m_currentDbPath; }
     [[nodiscard]] QString libraryName() const { return m_libraryName; }
     [[nodiscard]] QString libraryMode() const { return m_libraryMode; }
-    [[nodiscard]] QString activeSection() const { return m_activeSection; }
-    [[nodiscard]] QString activeFolderId() const { return m_activeFolderId; }
-    [[nodiscard]] QString activeSmartFolderId() const { return m_activeSmartFolderId; }
-    [[nodiscard]] QString activeSearchQuery() const { return m_activeSearchQuery; }
+    [[nodiscard]] QString activeSection() const { return m_nav.section; }
+    [[nodiscard]] QString activeFolderId() const { return m_nav.folderId; }
+    [[nodiscard]] QString activeSmartFolderId() const { return m_nav.smartFolderId; }
+    [[nodiscard]] QString activeSearchQuery() const { return m_nav.searchQuery; }
     [[nodiscard]] bool searchActive() const noexcept {
-        return !m_activeSearchQuery.isEmpty() ||
-               (m_activeSection == QStringLiteral("smart") && !m_activeSmartFolderId.isEmpty());
+        return !m_nav.searchQuery.isEmpty() ||
+               (m_nav.section == QStringLiteral("smart") && !m_nav.smartFolderId.isEmpty());
     }
     [[nodiscard]] bool similarActive() const noexcept { return !m_similarAssetIds.isEmpty(); }
     [[nodiscard]] QString similarLabel() const { return m_similarLabel; }
@@ -258,16 +270,16 @@ public:
     [[nodiscard]] QVariantList boards() const { return m_boards; }
     [[nodiscard]] QVariantList flatFolders() const { return m_folderModel.allFoldersFlat(); }
     [[nodiscard]] QVariantList recentFolders() const;
-    [[nodiscard]] QStringList activeTagIds() const { return m_activeTagIds; }
-    [[nodiscard]] QString tagMatchMode() const { return m_tagMatchMode; }
-    [[nodiscard]] int minRating() const noexcept { return m_minRating; }
-    [[nodiscard]] QString sortField() const { return m_sortField; }
-    [[nodiscard]] QString sortOrder() const { return m_sortOrder; }
-    [[nodiscard]] QStringList filterExtensions() const { return m_filterExtensions; }
-    [[nodiscard]] QString filterOrientation() const { return m_filterOrientation; }
-    [[nodiscard]] int filterMinWidth() const noexcept { return m_filterMinWidth; }
-    [[nodiscard]] bool filterOnlyHdr() const noexcept { return m_filterOnlyHdr; }
-    [[nodiscard]] QString filterColorMode() const { return m_filterColorMode; }
+    [[nodiscard]] QStringList activeTagIds() const { return m_nav.tagIds; }
+    [[nodiscard]] QString tagMatchMode() const { return m_nav.tagMatchMode; }
+    [[nodiscard]] int minRating() const noexcept { return m_nav.minRating; }
+    [[nodiscard]] QString sortField() const { return m_nav.sortField; }
+    [[nodiscard]] QString sortOrder() const { return m_nav.sortOrder; }
+    [[nodiscard]] QStringList filterExtensions() const { return m_nav.filterExtensions; }
+    [[nodiscard]] QString filterOrientation() const { return m_nav.filterOrientation; }
+    [[nodiscard]] int filterMinWidth() const noexcept { return m_nav.filterMinWidth; }
+    [[nodiscard]] bool filterOnlyHdr() const noexcept { return m_nav.filterOnlyHdr; }
+    [[nodiscard]] QString filterColorMode() const { return m_nav.filterColorMode; }
     [[nodiscard]] int activeFacetCount() const noexcept;
     [[nodiscard]] bool canGoBack() const noexcept { return m_historyIndex > 0; }
     [[nodiscard]] bool canGoForward() const noexcept {
@@ -293,6 +305,7 @@ public:
     [[nodiscard]] QString lastCheckpointSummary() const { return m_lastCheckpointSummary; }
 
 signals:
+    void libraryAboutToSwitch();
     void libraryStateChanged();
     void busyChanged();
     void filterChanged();
@@ -309,30 +322,42 @@ signals:
     void watchBatchReceived(const QString& rootId, int created, int restored, int markedOffline);
 
 private:
-    static void onWatchEventStatic(const char* eventType, const char* payloadJson, void* userData);
+    static void onWatchEventStatic(const char* eventType, const char* payloadJson,
+                                   void* userData) noexcept;
     void handleWatchEventOnGui(const QByteArray& payloadJsonUtf8);
     void handleThumbUpgraded(const QString& assetKey, int bucket, const QString& tier);
     void handleShowSubfolderContentsChanged();
+    void resolveLockConflict(bool readOnly, bool forceTakeover);
     void requestSnapshot(bool includeMeta);
-    void refreshViewOnly();
-    void handleSnapshotPayload(const QJsonObject& obj);
+    void refreshViewOnly() { requestSnapshot(!m_metaLoaded); }
+    struct ParsedSnapshotData;
+    [[nodiscard]] QHash<QString, int> collectPrevThumbRevs() const;
+    static bool computeLayoutPair(double containerWidth, int columns, const QString& viewMode,
+                                  double footerHeight, size_t itemCount,
+                                  const std::vector<double>& ratios,
+                                  std::shared_ptr<LayoutBuffer>* outBuf,
+                                  std::shared_ptr<LayoutIndex>* outIdx, QString* outErr);
+    static std::shared_ptr<ParsedSnapshotData> parseSnapshotInWorker(
+        const QByteArray& payloadUtf8, const QString& currentDbPath, int mediaRevision,
+        const QHash<QString, int>& prevThumbRevs, double containerWidth, int columns,
+        const QString& viewMode, double footerHeight);
+    void applyParsedSnapshot(std::shared_ptr<ParsedSnapshotData> parsed);
     QJsonObject buildSnapshotQueryObject(bool includeMeta = true) const;
     void applySnapshotSearchMeta(const QJsonObject& obj, bool metaIncluded);
+    void leaveNonFilterableSection(bool includeUntagged = false);
+    void clearSearchMeta();
     void resetFilterState();
     void commitFilterChange(bool recordHistory = true);
-    NavHistoryEntry captureNavState() const;
     void recordNavHistory();
     void applyNavState(const NavHistoryEntry& st);
+    bool patchAssetStringField(const QString& assetId, QString AssetCardRecord::* field,
+                               const QString& value);
     void rebuildLayoutFromAssets();
-    void registerAssetsToMediaRegistry();
     void triggerStartupThumbPrewarm();
     void resetIdleCheckpointTimer();
     void saveLibraryState() const;
     void loadRecentFoldersState();
     QString loadSavedDbPath() const;
-    QString resolveStateFile(const QString& customConfigDir) const;
-    static QString dbStateKey(const QString& dbPath);
-    static QString normalizeLocalPath(const QString& input);
 
     EngineController* m_engineCtrl = nullptr;
     MediaRegistry* m_mediaRegistry = nullptr;
@@ -356,6 +381,7 @@ private:
     double m_lastQueryMs = 0.0;
     QElapsedTimer m_snapshotTimer;
     int m_mediaRevision = 1;
+    uint64_t m_libraryEpoch = 1;
     uint64_t m_openSeq = 0;
     uint64_t m_snapshotSeq = 0;
     bool m_metaLoaded = false;
@@ -368,23 +394,10 @@ private:
     QString m_currentDbPath;
     QString m_libraryName = QStringLiteral("未打开素材库");
     QString m_libraryMode = QStringLiteral("managed");
-    QString m_activeSection = QStringLiteral("all");
-    QString m_activeFolderId;
-    QString m_activeSmartFolderId;
-    QString m_activeSearchQuery;
+    NavHistoryEntry m_nav;
     QStringList m_similarAssetIds;
     QString m_similarLabel;
-    QStringList m_activeTagIds;
-    QString m_tagMatchMode = QStringLiteral("or");
-    int m_minRating = 0;
-    QString m_sortField = QStringLiteral("importedAt");
-    QString m_sortOrder = QStringLiteral("desc");
     uint64_t m_randomSeed = 42;
-    QStringList m_filterExtensions;
-    QString m_filterOrientation;
-    int m_filterMinWidth = 0;
-    bool m_filterOnlyHdr = false;
-    QString m_filterColorMode;
     std::vector<NavHistoryEntry> m_history;
     int m_historyIndex = -1;
     bool m_restoringHistory = false;
@@ -417,8 +430,6 @@ private:
     QString m_watcherSummary = QStringLiteral("未监听");
     QString m_lastError;
     QString m_lastCheckpointSummary;
-
-    static LibraryController* s_instance;
 };
 
 }  // namespace miaopic

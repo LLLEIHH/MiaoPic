@@ -9,8 +9,11 @@
 #include <QSize>
 #include <QString>
 #include <QStringList>
+#include <QTimer>
 #include <QVariantList>
+#include <QVariantMap>
 
+#include "controllers/ControllerCommon.h"
 #include "platform/DisplayTierProbe.h"
 #include "platform/FramelessWindowHelper.h"
 
@@ -71,6 +74,9 @@ class AppShellController : public QObject {
     Q_PROPERTY(QString dockNoticeText READ dockNoticeText NOTIFY dockNoticeChanged)
     Q_PROPERTY(int dockNoticeSeq READ dockNoticeSeq NOTIFY dockNoticeChanged)
     Q_PROPERTY(bool galleryFastScrolling READ galleryFastScrolling WRITE setGalleryFastScrolling NOTIFY galleryFastScrollingChanged)
+    Q_PROPERTY(QVariantMap shortcutOverrides READ shortcutOverrides NOTIFY shortcutOverridesChanged)
+    Q_PROPERTY(int shortcutRevision READ shortcutRevision NOTIFY shortcutOverridesChanged)
+    Q_PROPERTY(bool shortcutRecording READ shortcutRecording WRITE setShortcutRecording NOTIFY shortcutRecordingChanged)
 
 public:
     static constexpr double kMinSidebarWidth = 168.0;
@@ -79,12 +85,10 @@ public:
     static constexpr int kMinGalleryColumns = 2;
     static constexpr int kMaxGalleryColumns = 12;
 
-    // 禁止默认构造，强制 Qt 6 QML_SINGLETON 始终走 `create()` 工厂方法
     explicit AppShellController(QObject* parent);
     ~AppShellController() override;
 
-    static void setSingletonInstance(AppShellController* instance);
-    static AppShellController* create(QQmlEngine* qmlEngine, QJSEngine* jsEngine);
+    MIAOPIC_QML_SINGLETON(AppShellController);
 
     /// 初始化配置目录并恢复持久化 UI 状态。
     void initialize(const QString& customConfigDir = QString());
@@ -97,57 +101,68 @@ public:
                          const QString& bundledFontFile = QString());
 
     void setSidebarWidth(double width);
-    void setSidebarCollapsed(bool collapsed);
-    void setDockPinned(bool pinned);
-    void setInspectorOpen(bool open);
-    void setInspectorPinned(bool pinned);
-    void setShowCardMeta(bool show);
-    void setShowSubfolderContents(bool show);
-    void setHueExplorerOpen(bool open);
-    void setFilterBarOpen(bool open);
+    void setSidebarCollapsed(bool v) { setPersisted(m_sidebarCollapsed, v, &AppShellController::sidebarChanged); }
+    void setDockPinned(bool v) { setPersisted(m_dockPinned, v, &AppShellController::dockPinnedChanged); }
+    void setInspectorOpen(bool v) { PropUtil::setAndEmit(m_inspectorOpen, v, this, &AppShellController::inspectorOpenChanged); }
+    void setInspectorPinned(bool v) { setPersisted(m_inspectorPinned, v, &AppShellController::inspectorPinnedChanged); }
+    void setShowCardMeta(bool v) { setPersisted(m_showCardMeta, v, &AppShellController::showCardMetaChanged); }
+    void setShowSubfolderContents(bool v) { setPersisted(m_showSubfolderContents, v, &AppShellController::showSubfolderContentsChanged); }
+    void setHueExplorerOpen(bool v) { PropUtil::setAndEmit(m_hueExplorerOpen, v, this, &AppShellController::hueExplorerOpenChanged); }
+    void setFilterBarOpen(bool v) { PropUtil::setAndEmit(m_filterBarOpen, v, this, &AppShellController::filterBarOpenChanged); }
     void setAccentPreset(const QString& preset);
-    void setGlassBlurEnabled(bool enabled);
-    void setGalleryFastScrolling(bool fast);
+    void setGlassBlurEnabled(bool v) { setPersisted(m_glassBlurEnabled, v, &AppShellController::glassBlurEnabledChanged); }
+    void setGalleryFastScrolling(bool v) { PropUtil::setAndEmit(m_galleryFastScrolling, v, this, &AppShellController::galleryFastScrollingChanged); }
+    void setShortcutRecording(bool v);
     void setLightboxDefaultBg(const QString& bg);
-    void setSlideshowIntervalSec(int seconds);
+    void setSlideshowIntervalSec(int s) { setPersisted(m_slideshowIntervalSec, std::clamp(s, 2, 30), &AppShellController::slideshowIntervalSecChanged); }
     void setThumbMode(const QString& mode);
     void setThumbGenMode(const QString& mode);
-    void setThumbDiskQuotaMb(int quotaMb);
-    void setSyncThumbsToLibrary(bool enabled);
+    void setThumbDiskQuotaMb(int mb) { setPersisted(m_thumbDiskQuotaMb, std::clamp(mb, 512, 65536), &AppShellController::thumbConfigChanged); }
+    void setSyncThumbsToLibrary(bool v) { setPersisted(m_syncThumbsToLibrary, v, &AppShellController::thumbConfigChanged); }
     void refreshDisplayProfile();
     void setThemeMode(const QString& mode);
     void setActivePage(const QString& page);
     void setActiveViewMode(const QString& mode);
-    void setGalleryColumns(int cols);
+    void setGalleryColumns(int c) { setPersisted(m_galleryColumns, std::clamp(c, kMinGalleryColumns, kMaxGalleryColumns), &AppShellController::galleryColumnsChanged); }
     void refreshTextEngineSummary();
 
     /// 立即落盘当前 UI 状态（供侧栏拖拽松手或测试调用）。
     Q_INVOKABLE void saveState() const;
     /// 一键恢复外观与浏览偏好为默认配置并落盘。
     Q_INVOKABLE void resetUiDefaults();
+    /// 自定义单个快捷键（规范化为 Qt PortableText 序列并落盘）。
+    Q_INVOKABLE void setShortcutOverride(const QString& actionId, const QString& sequence);
+    /// 恢复单个快捷键为默认值。
+    Q_INVOKABLE void resetShortcutOverride(const QString& actionId);
+    /// 恢复全部自定义快捷键为默认值。
+    Q_INVOKABLE void resetAllShortcuts();
+    /// 将按键事件转换为规范 Qt 快捷键字符串（如 Ctrl+Shift+Z / Alt+Left / F2）。
+    Q_INVOKABLE QString formatKeyEventSequence(int key, int modifiers) const;
+    /// 解析指定动作当前生效的快捷键（带 revision 参数供 QML 声明式绑定依赖追踪）。
+    Q_INVOKABLE QString resolveShortcut(const QString& actionId, const QString& fallback,
+                                        int revision = 0) const;
 
-    Q_INVOKABLE void toggleSidebar();
-    Q_INVOKABLE void toggleInspector();
-    Q_INVOKABLE void toggleInspectorPinned();
-    Q_INVOKABLE void toggleShowCardMeta();
-    Q_INVOKABLE void toggleShowSubfolderContents();
-    Q_INVOKABLE void toggleHueExplorer();
-    Q_INVOKABLE void toggleFilterBar();
-    Q_INVOKABLE void toggleTheme();
-    Q_INVOKABLE void toggleDockPinned();
+    Q_INVOKABLE void toggleSidebar() { setSidebarCollapsed(!m_sidebarCollapsed); }
+    Q_INVOKABLE void toggleInspector() { setInspectorOpen(!m_inspectorOpen); }
+    Q_INVOKABLE void toggleInspectorPinned() { setInspectorPinned(!m_inspectorPinned); }
+    Q_INVOKABLE void toggleShowCardMeta() { setShowCardMeta(!m_showCardMeta); }
+    Q_INVOKABLE void toggleShowSubfolderContents() { setShowSubfolderContents(!m_showSubfolderContents); }
+    Q_INVOKABLE void toggleHueExplorer() { setHueExplorerOpen(!m_hueExplorerOpen); }
+    Q_INVOKABLE void toggleFilterBar() { setFilterBarOpen(!m_filterBarOpen); }
+    Q_INVOKABLE void toggleTheme() { setThemeMode(isDarkTheme() ? QStringLiteral("light") : QStringLiteral("dark")); }
     /// 星标切换语义：再点同一颗星清零（与 v1 / Lightbox 0 键一致）。
     Q_INVOKABLE void toggleRating(int stars);
     Q_INVOKABLE void showToast(const QString& text, const QString& tone = QStringLiteral("info"));
     Q_INVOKABLE void showDockNotice(const QString& text);
     /// 将键盘焦点交还给主画布根容器，确保退出 Omni-Bar 后全局单键快捷键立即可用。
-    Q_INVOKABLE void requestCanvasFocus();
+    Q_INVOKABLE void requestCanvasFocus() { emit canvasFocusRequested(); }
 
     // Windows 无边框窗口操作与热区同步
-    Q_INVOKABLE void minimizeWindow();
+    Q_INVOKABLE void minimizeWindow() { if (m_window) m_window->showMinimized(); }
     Q_INVOKABLE void toggleMaximizeWindow();
-    Q_INVOKABLE void closeWindow();
-    Q_INVOKABLE void setTitleBarHeight(double logicalHeight);
-    Q_INVOKABLE void setMaximizeButtonRect(double x, double y, double w, double h);
+    Q_INVOKABLE void closeWindow() { if (m_window) m_window->close(); }
+    Q_INVOKABLE void setTitleBarHeight(double h) { m_frameless.setTitleBarHeight(h); }
+    Q_INVOKABLE void setMaximizeButtonRect(double x, double y, double w, double h) { m_frameless.setMaximizeButtonRect(QRectF(x, y, w, h)); }
     Q_INVOKABLE void setTitleBarInteractiveRects(const QVariantList& rects);
 
     [[nodiscard]] double sidebarWidth() const noexcept { return m_sidebarWidth; }
@@ -199,6 +214,9 @@ public:
     [[nodiscard]] QString dockNoticeText() const { return m_dockNoticeText; }
     [[nodiscard]] int dockNoticeSeq() const noexcept { return m_dockNoticeSeq; }
     [[nodiscard]] bool galleryFastScrolling() const noexcept { return m_galleryFastScrolling; }
+    [[nodiscard]] QVariantMap shortcutOverrides() const { return m_shortcutOverrides; }
+    [[nodiscard]] int shortcutRevision() const noexcept { return m_shortcutRevision; }
+    [[nodiscard]] bool shortcutRecording() const noexcept { return m_shortcutRecording; }
 
 signals:
     void sidebarChanged();
@@ -231,13 +249,21 @@ signals:
     void toastChanged();
     void dockNoticeChanged();
     void canvasFocusRequested();
+    void shortcutOverridesChanged();
+    void shortcutRecordingChanged();
+    void shortcutKeyCaptured(const QString& sequence);
+    void shortcutRecordCancelled();
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
 
 private:
-    QString resolveConfigFile(const QString& customConfigDir) const;
+    template <typename T, typename Sig>
+    void setPersisted(T& field, const T& value, Sig sig) {
+        if (PropUtil::setAndEmit(field, value, this, sig)) scheduleSaveState();
+    }
     void loadState();
+    void scheduleSaveState();
     void syncPlatformTheme();
     void setAltHeld(bool held);
     void blurActiveTextInput();
@@ -248,6 +274,8 @@ private:
     QPointer<QScreen> m_connectedScreen;
     QString m_configFilePath;
     bool m_suppressSave = false;
+    mutable bool m_saveDirty = false;
+    QTimer m_saveDebounceTimer;
 
     double m_sidebarWidth = kDefaultSidebarWidth;
     bool m_sidebarCollapsed = false;
@@ -278,15 +306,15 @@ private:
     QString m_uiFontFamily = QStringLiteral("Noto Sans SC");
     QString m_monoFontFamily = QStringLiteral("Noto Sans SC");
     bool m_usingBundledFont = false;
-    QString m_bundledFontFile;
     QString m_textEngineSummary = QStringLiteral("Noto Sans SC (SIL OFL 1.1 · FreeType)");
     QString m_toastText;
     QString m_toastTone = QStringLiteral("info");
     int m_toastSeq = 0;
     QString m_dockNoticeText;
     int m_dockNoticeSeq = 0;
-
-    static AppShellController* s_instance;
+    QVariantMap m_shortcutOverrides;
+    int m_shortcutRevision = 0;
+    bool m_shortcutRecording = false;
 };
 
 }  // namespace miaopic

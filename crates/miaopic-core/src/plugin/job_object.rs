@@ -10,19 +10,14 @@ use parking_lot::Mutex;
 /// Windows Job Object 资源限额配置。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct JobLimits {
-    /// 作业内最大并发活跃进程数（0 表示不限制）
     pub active_process_limit: u32,
-    /// 作业总提交内存上限字节数（0 表示不限制）
     pub job_memory_limit: usize,
 }
 
 impl JobLimits {
     /// Sidecar 插件默认隔离限额：最多 16 个派生进程、2 GiB 总内存上限。
     pub const fn plugin_default() -> Self {
-        Self {
-            active_process_limit: 16,
-            job_memory_limit: 2 * 1024 * 1024 * 1024,
-        }
+        Self { active_process_limit: 16, job_memory_limit: 2 * 1024 * 1024 * 1024 }
     }
 }
 
@@ -37,7 +32,7 @@ mod win_job {
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
@@ -45,7 +40,6 @@ mod win_job {
 
     use super::JobLimits;
 
-    /// Windows Job Object RAII 句柄：关闭句柄时由内核级联终止整个子进程树，杜绝僵尸与孤儿进程。
     pub struct JobGuard {
         handle: HANDLE,
     }
@@ -72,23 +66,34 @@ mod win_job {
                     info.JobMemoryLimit = limits.job_memory_limit;
                 }
                 info.BasicLimitInformation.LimitFlags = flags;
-                let ok = SetInformationJobObject(
+                let ok_set = SetInformationJobObject(
                     job,
                     JobObjectExtendedLimitInformation,
                     (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
                     std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
                 );
-                if ok == 0 {
-                    CloseHandle(job);
-                    return None;
-                }
-                let proc_handle = child.as_raw_handle() as HANDLE;
-                if AssignProcessToJobObject(job, proc_handle) == 0 {
+                if ok_set == 0 || AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) == 0 {
                     CloseHandle(job);
                     return None;
                 }
                 Some(Self { handle: job })
             }
+        }
+
+        pub fn terminate_tree(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    let _ = TerminateJobObject(self.handle, 1);
+                    CloseHandle(self.handle);
+                }
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+
+    impl Drop for JobGuard {
+        fn drop(&mut self) {
+            self.terminate_tree();
         }
     }
 
@@ -107,9 +112,7 @@ mod win_job {
                     if te.th32OwnerProcessID == pid {
                         let th = OpenThread(THREAD_SUSPEND_RESUME, 0, te.th32ThreadID);
                         if !th.is_null() {
-                            if ResumeThread(th) != u32::MAX {
-                                resumed_any = true;
-                            }
+                            resumed_any |= ResumeThread(th) != u32::MAX;
                             CloseHandle(th);
                         }
                     }
@@ -122,44 +125,29 @@ mod win_job {
             resumed_any
         }
     }
-
-    impl Drop for JobGuard {
-        fn drop(&mut self) {
-            if !self.handle.is_null() {
-                unsafe {
-                    CloseHandle(self.handle);
-                }
-                self.handle = std::ptr::null_mut();
-            }
-        }
-    }
 }
 
-/// Sidecar 子进程 RAII 隔离守卫：
-/// - 正常退出后显式调用 `disarm` 或直接 Drop；
-/// - 发生超时、取消或协议异常时，先 `kill()` + `wait()`，再由 Windows Job Object 关闭兜底清空派生子进程树。
+/// Sidecar 子进程 RAII 隔离守卫：主动或 Drop 时终止 Job Object 整棵进程树并回收子进程。
 pub struct ProcessIsolationGuard {
     child: Arc<Mutex<Option<Child>>>,
     #[cfg(windows)]
-    _job: Option<win_job::JobGuard>,
+    job: Mutex<Option<win_job::JobGuard>>,
 }
 
 impl ProcessIsolationGuard {
     pub fn new(child: Child) -> (Self, Arc<Mutex<Option<Child>>>) {
         #[cfg(windows)]
         let job = win_job::JobGuard::attach(&child, JobLimits::default());
-
         let shared = Arc::new(Mutex::new(Some(child)));
         let guard = Self {
             child: Arc::clone(&shared),
             #[cfg(windows)]
-            _job: job,
+            job: Mutex::new(job),
         };
         (guard, shared)
     }
 
-    /// 以挂起态启动子进程并先完成 Job Object 绑定与资源限额配置，再恢复主线程执行，
-    /// 彻底封堵“子进程在绑定 Job Object 前提前 fork 逃逸进程”的竞态窗口。
+    /// 以挂起态启动子进程并先完成 Job Object 绑定与资源限额配置，再恢复主线程执行。
     pub fn spawn_isolated(
         cmd: &mut Command,
         limits: JobLimits,
@@ -167,48 +155,37 @@ impl ProcessIsolationGuard {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            const CREATE_SUSPENDED: u32 = 0x0000_0004;
-
-            cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+            cmd.creation_flags(0x0800_0000 | 0x0000_0004); // CREATE_NO_WINDOW | CREATE_SUSPENDED
             let mut child = cmd.spawn()?;
-            let pid = child.id();
             let job = win_job::JobGuard::attach(&child, limits);
-            if !win_job::resume_process_threads(pid) {
+            if !win_job::resume_process_threads(child.id()) {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "无法恢复挂起启动的 Sidecar 子进程主线程",
-                ));
+                return Err(io::Error::other("无法恢复挂起启动的 Sidecar 子进程主线程"));
             }
             let shared = Arc::new(Mutex::new(Some(child)));
-            let guard = Self {
-                child: Arc::clone(&shared),
-                _job: job,
-            };
-            Ok((guard, shared))
+            Ok((Self { child: Arc::clone(&shared), job: Mutex::new(job) }, shared))
         }
         #[cfg(not(windows))]
         {
             let _ = limits;
-            let child = cmd.spawn()?;
-            Ok(Self::new(child))
+            Ok(Self::new(cmd.spawn()?))
         }
     }
 
-    #[cfg(windows)]
     pub fn has_job_object(&self) -> bool {
-        self._job.is_some()
+        #[cfg(windows)]
+        { self.job.lock().is_some() }
+        #[cfg(not(windows))]
+        { false }
     }
 
-    #[cfg(not(windows))]
-    pub fn has_job_object(&self) -> bool {
-        false
-    }
-
-    /// 主动强杀子进程（用于超时熔断或协议违约）。
+    /// 主动强杀整棵子进程树（先关闭 Job Object 释放孙进程继承的管道句柄，杜绝 `stderr.join()` 死锁）。
     pub fn terminate_now(&self) {
+        #[cfg(windows)]
+        if let Some(mut j) = self.job.lock().take() {
+            j.terminate_tree();
+        }
         if let Some(mut c) = self.child.lock().take() {
             let _ = c.kill();
             let _ = c.wait();

@@ -134,29 +134,35 @@ fn format_from_ext_normalizes_case_and_dot() {
     assert_eq!(format_from_ext("JPG"), Some(ImageFormat::Jpeg));
     assert_eq!(format_from_ext(" jpeg "), Some(ImageFormat::Jpeg));
     assert_eq!(format_from_ext("tiff"), Some(ImageFormat::Tiff));
-    assert_eq!(format_from_ext("psb"), None, "psb 属于 Tier 2");
+    assert_eq!(format_from_ext("psb"), Some(ImageFormat::PsdRgb8), "PSB 已升格为 L1 原生解码");
+    assert_eq!(format_from_ext("pdf"), Some(ImageFormat::Pdf));
+    assert_eq!(format_from_ext("ai"), Some(ImageFormat::Ai));
+    assert_eq!(format_from_ext("eps"), Some(ImageFormat::Eps));
+    assert_eq!(format_from_ext("ico"), Some(ImageFormat::Ico));
+    assert_eq!(format_from_ext("qoi"), Some(ImageFormat::Qoi));
+    assert_eq!(format_from_ext("sketch"), Some(ImageFormat::DesignContainer));
+    assert_eq!(format_from_ext("blend"), Some(ImageFormat::DesignContainer));
 }
 
 #[test]
-fn tier2_extensions_are_recognized() {
-    for e in ["psb", "tga", "dds", "ora", "kra", "ai", "eps", "pdf"] {
-        assert!(is_tier2_ext(e), "{e} 应属于 Tier 2");
-        assert!(format_from_ext(e).is_none(), "{e} 不应被 Tier 1 接受");
-    }
-    // 9 种 HDR / RAW 格式现在为一级识别格式
-    for e in ["exr", "hdr", "avif", "heic", "heif", "jxl", "cr2", "cr3", "nef", "arw", "dng", "raf"] {
-        assert!(format_from_ext(e).is_some(), "{e} 应被识别为一级 HDR/RAW 格式");
+fn tier1_and_hdr_raw_tga_dds_extensions_are_recognized() {
+    for e in [
+        "psb", "pdf", "ai", "eps", "ico", "qoi", "tga", "dds", "sketch", "fig", "afdesign",
+        "afphoto", "afpub", "blend", "c4d", "kra", "ora", "exr", "hdr", "avif", "heic", "heif",
+        "jxl", "cr2", "cr3", "nef", "arw", "dng", "raf",
+    ] {
+        assert!(format_from_ext(e).is_some(), "{e} 应被识别为内置一级格式");
+        assert!(!is_tier2_ext(e), "{e} 已内置，不再属于未支持 Tier 2");
     }
     assert!(!is_tier2_ext("png"));
     assert!(!is_tier2_ext("psd"), "psd 由 Tier 1 处理");
+    assert!(!is_tier2_ext("psb"), "psb 由 Tier 1 处理");
 }
 
 #[test]
-fn tier2_error_message_is_actionable() {
-    let err = detect_format(&PathBuf::from("poster.psb"), &[]).unwrap_err();
-    assert_eq!(err.code(), crate::error::ERR_UNSUPPORTED_FORMAT);
-    let msg = err.to_string();
-    assert!(msg.contains("全格式增强插件"), "应提示可安装插件: {msg}");
+fn dds_magic_and_extension_resolve_to_dds_format() {
+    assert_eq!(detect_format(&PathBuf::from("texture.dds"), b"DDS \x7C\x00\x00\x00").unwrap(), ImageFormat::Dds);
+    assert_eq!(detect_format(&PathBuf::from("sprite.tga"), &[]).unwrap(), ImageFormat::Tga);
 }
 
 #[test]

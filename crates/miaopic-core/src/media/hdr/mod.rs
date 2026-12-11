@@ -1,24 +1,19 @@
-//! HDR 统一中间表示、格式探测、色调映射与缩放（覆盖 9 种 HDR 格式 / 3 大范式）。
-//!
-//! ## 三大 HDR 范式归一化
-//! - **范式 A（场景线性浮点 `SceneLinear`）**：OpenEXR、Radiance HDR、Float TIFF、相机 RAW 线性显影
-//! - **范式 B（显示参考 CICP `DisplayPQ` / `DisplayHLG`）**：PNG 3rd Edition、AVIF、JPEG XL、10-bit HEIC
-//! - **范式 C（双层增益图 `GainMap`）**：Ultra HDR JPEG、Apple HDR HEIC Gain Map
-//!
-//! 所有范式均归一化为线性 scRGB `RGBA16F`（Rec.709 原色、`1.0` = 203 nits 参考白、保留负值表达广色域）：
-//! - **瀑布流缩略图（SSD 缓存）**：Rust 侧快速色调映射（SceneLinear→AgX、PQ/HLG→BT.2390、GainMap→原 SDR 底图）
-//!   编码为紧凑 8-bit sRGB WebP；
-//! - **Lightbox 大图预览（GPU 显存）**：直接把线性 `RGBA16F` 上传至 Qt 6 `QRhiTexture::RGBA16F`，
-//!   由 GLSL 440 着色器实时完成 EV 曝光补偿与色调映射 / HDR 直出。
+//! HDR 统一中间表示、格式探测、色调映射与缩放（覆盖 9 种 HDR 格式 / 3 大范式，统一归一化至线性 scRGB `RGBA16F`）。
 
+pub mod avif;
+pub mod dds;
 pub mod exr;
+pub mod heif;
 pub mod isobmff;
+pub mod jxl;
 pub mod jxr;
 pub mod math;
 pub mod png3;
 pub mod raw;
 pub mod tiff_hdr;
 pub mod ultrahdr;
+pub mod ultrahdr_encode;
+mod ultrahdr_meta;
 
 use half::f16;
 use rayon::prelude::*;
@@ -30,22 +25,35 @@ use super::format::ImageFormat;
 use super::resize::fit_dimensions;
 
 use self::math::{
-    linear_to_srgb, sanitize_f32_for_f16, soft_gamut_compress, tone_map_aces, tone_map_agx,
-    tone_map_bt2390_with_params, tone_map_reinhard_fast, Bt2390Params,
+    linear_to_srgb, mul_mat3, sanitize_f32_for_f16, soft_gamut_compress, tone_map_aces,
+    tone_map_agx, tone_map_bt2390_with_params, tone_map_reinhard_fast, Bt2390Params,
+    TransferFunction, MAT3_P3_TO_REC709,
 };
+
+/// 轨 B 线性 `RGBA16F` 工作空间原色基准（与 GPU `hdr_image.frag` 严格对齐）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LinearColorSpace {
+    /// 线性 scRGB（Rec.709 原色，`1.0` = 203 nits，允许负值承载超 sRGB 广色域）。
+    #[default]
+    ScRgb = 0,
+    /// 线性 Display P3（P3 原色完全落在 `[0, 1]` 内，适合 3D LUT 屏幕校准与 CMYK 软打样）。
+    LinearDisplayP3 = 1,
+}
+
+impl LinearColorSpace {
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
 
 /// HDR 编码范式枚举（与 `assets.hdr_type` 数据库列严格对齐）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HdrKind {
     #[default]
     None,
-    /// OpenEXR / Radiance HDR / Float TIFF / Linear RAW -> SDR 默认用 AgX
     SceneLinear,
-    /// PNG 3rd / AVIF / JXL / HEIC (ST 2084 PQ) -> SDR 默认用 BT.2390
     DisplayPQ,
-    /// HEIC / AVIF / PNG 3rd / JXL (ARIB STD-B67 HLG) -> SDR 默认用 BT.2390
     DisplayHLG,
-    /// Ultra HDR JPEG / Apple HEIC Gain Map -> SDR 直接用原底图，HDR 动态合成
     GainMap,
 }
 
@@ -73,23 +81,29 @@ impl HdrKind {
     pub fn is_hdr(self) -> bool {
         !matches!(self, Self::None)
     }
+
+    pub(crate) fn from_transfer(tf: TransferFunction) -> Self {
+        match tf {
+            TransferFunction::Pq => Self::DisplayPQ,
+            TransferFunction::Hlg => Self::DisplayHLG,
+            TransferFunction::Linear => Self::SceneLinear,
+            _ => Self::None,
+        }
+    }
 }
 
 /// CPU 色调映射算子选择（用于缩略图 WebP 编码与离线渲染）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToneMapOperator {
-    /// 按 `HdrKind` 自动选择最优算子（SceneLinear→AgX，PQ/HLG/GainMap→BT.2390）
     #[default]
     Auto,
     AgX,
     Bt2390,
     Aces,
-    /// 性能档快速 Reinhard 映射（§3.1 / §5.2）
     FastReinhard,
     LinearClamp,
 }
 
-/// 轻量 HDR 元数据探测结果（入库与检查器展示用）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct HdrMetadata {
     pub kind: HdrKind,
@@ -98,13 +112,13 @@ pub struct HdrMetadata {
     pub max_nits: f32,
 }
 
-/// 统一线性 scRGB `RGBA16F` 中间图像缓冲。
+/// 统一线性 `RGBA16F` 中间图像缓冲（支持 `scRGB` 与 `Linear Display P3` 两种线性原色空间）。
 #[derive(Clone)]
 pub struct HdrLinearImage {
     pub width: u32,
     pub height: u32,
     pub kind: HdrKind,
-    /// 线性 scRGB RGBA16F（每通道 IEEE 754 binary16 位表示，1.0 = 203 nits）
+    pub color_space: LinearColorSpace,
     pub rgba16f: Vec<u16>,
     pub bit_depth: u8,
     pub max_nits: f32,
@@ -117,6 +131,7 @@ impl std::fmt::Debug for HdrLinearImage {
             .field("width", &self.width)
             .field("height", &self.height)
             .field("kind", &self.kind)
+            .field("color_space", &self.color_space)
             .field("bit_depth", &self.bit_depth)
             .field("max_nits", &self.max_nits)
             .field("profile_label", &self.profile_label)
@@ -126,7 +141,7 @@ impl std::fmt::Debug for HdrLinearImage {
 }
 
 impl HdrLinearImage {
-    /// 快速 CPU 色调映射为 8-bit sRGB `DecodedImage`（供画廊 WebP 缩略图与主色提取使用）。
+    /// 快速 CPU 色调映射为 8-bit sRGB `DecodedImage`。
     pub fn to_srgb_rgba8(&self, op: ToneMapOperator, exposure_ev: f32) -> MiaoResult<DecodedImage> {
         let pixel_count = (self.width as usize)
             .checked_mul(self.height as usize)
@@ -138,9 +153,7 @@ impl HdrLinearImage {
         let effective_op = match op {
             ToneMapOperator::Auto => match self.kind {
                 HdrKind::SceneLinear => ToneMapOperator::AgX,
-                HdrKind::DisplayPQ | HdrKind::DisplayHLG | HdrKind::GainMap => {
-                    ToneMapOperator::Bt2390
-                }
+                HdrKind::DisplayPQ | HdrKind::DisplayHLG | HdrKind::GainMap => ToneMapOperator::Bt2390,
                 HdrKind::None => ToneMapOperator::LinearClamp,
             },
             other => other,
@@ -148,112 +161,108 @@ impl HdrLinearImage {
         let gain = 2.0_f32.powf(exposure_ev);
         let mut rgba = vec![0u8; pixel_count * 4];
         let src = &self.rgba16f;
-        let bt2390_params = Bt2390Params::new(self.max_nits, 1.0);
+        let bt2390 = Bt2390Params::new(self.max_nits, 1.0);
 
-        rgba.par_chunks_mut(4)
-            .enumerate()
-            .for_each(|(i, dst_px)| {
-                let s = i * 4;
-                let r = f16::from_bits(src[s]).to_f32() * gain;
-                let g = f16::from_bits(src[s + 1]).to_f32() * gain;
-                let b = f16::from_bits(src[s + 2]).to_f32() * gain;
-                let a = f16::from_bits(src[s + 3]).to_f32().clamp(0.0, 1.0);
-
-                let mapped = match effective_op {
-                    ToneMapOperator::AgX => tone_map_agx([r, g, b]),
-                    ToneMapOperator::Bt2390 => {
-                        tone_map_bt2390_with_params([r, g, b], &bt2390_params)
-                    }
-                    ToneMapOperator::Aces => tone_map_aces([r, g, b]),
-                    ToneMapOperator::FastReinhard => tone_map_reinhard_fast([r, g, b]),
-                    ToneMapOperator::LinearClamp | ToneMapOperator::Auto => {
-                        let c = soft_gamut_compress([r, g, b]);
-                        [c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0)]
-                    }
-                };
-
-                dst_px[0] = (linear_to_srgb(mapped[0]) * 255.0).round() as u8;
-                dst_px[1] = (linear_to_srgb(mapped[1]) * 255.0).round() as u8;
-                dst_px[2] = (linear_to_srgb(mapped[2]) * 255.0).round() as u8;
-                dst_px[3] = (a * 255.0).round() as u8;
-            });
+        let is_p3 = self.color_space == LinearColorSpace::LinearDisplayP3;
+        rgba.par_chunks_mut(4).enumerate().for_each(|(i, dst_px)| {
+            let s = i * 4;
+            let raw_rgb = [
+                f16::from_bits(src[s]).to_f32() * gain,
+                f16::from_bits(src[s + 1]).to_f32() * gain,
+                f16::from_bits(src[s + 2]).to_f32() * gain,
+            ];
+            let rgb = if is_p3 { mul_mat3(&MAT3_P3_TO_REC709, raw_rgb) } else { raw_rgb };
+            let a = f16::from_bits(src[s + 3]).to_f32().clamp(0.0, 1.0);
+            let mapped = match effective_op {
+                ToneMapOperator::AgX => tone_map_agx(rgb),
+                ToneMapOperator::Bt2390 => tone_map_bt2390_with_params(rgb, &bt2390),
+                ToneMapOperator::Aces => tone_map_aces(rgb),
+                ToneMapOperator::FastReinhard => tone_map_reinhard_fast(rgb),
+                ToneMapOperator::LinearClamp | ToneMapOperator::Auto => {
+                    let c = soft_gamut_compress(rgb);
+                    [c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0)]
+                }
+            };
+            dst_px[0] = crate::color_core::tpdf_dither_u8(linear_to_srgb(mapped[0]), i * 3);
+            dst_px[1] = crate::color_core::tpdf_dither_u8(linear_to_srgb(mapped[1]), i * 3 + 1);
+            dst_px[2] = crate::color_core::tpdf_dither_u8(linear_to_srgb(mapped[2]), i * 3 + 2);
+            dst_px[3] = (a * 255.0).round() as u8;
+        });
 
         DecodedImage::new(self.width, self.height, rgba)
     }
 
-    /// 线性空间多核双线性缩小至长边不超过 `max_edge`（保留完整浮点 HDR 动态范围与广色域负值）。
+    /// 线性空间多核双线性缩小至长边不超过 `max_edge`（保留 HDR 浮点范围与广色域负值）。
     pub fn resize_max_edge(&self, max_edge: u32) -> MiaoResult<Self> {
+        if self.width == 0 || self.height == 0 {
+            return Err(MiaoError::InvalidArgs("HDR 图像尺寸不得为 0".into()));
+        }
+        let (sw, sh) = (self.width as usize, self.height as usize);
+        let expected_len = sw
+            .checked_mul(sh)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| MiaoError::InvalidArgs("HDR 图像尺寸溢出".into()))?;
+        if self.rgba16f.len() < expected_len {
+            return Err(MiaoError::InvalidArgs(format!(
+                "HDR 像素缓冲长度不足：期望 {expected_len}，实际 {}",
+                self.rgba16f.len()
+            )));
+        }
         let (tw, th) = fit_dimensions(self.width, self.height, max_edge);
         if tw == self.width && th == self.height {
             return Ok(self.clone());
         }
-        let sw = self.width as usize;
-        let sh = self.height as usize;
-        let dw = tw as usize;
-        let dh = th as usize;
-        let src = &self.rgba16f;
+        let (dw, dh) = (tw as usize, th as usize);
+        let src = &self.rgba16f[..expected_len];
         let mut dst = vec![0u16; dw * dh * 4];
+        let x_samples = bilinear_axis_samples(sw, dw, 4);
+        let y_samples = bilinear_axis_samples(sh, dh, sw * 4);
 
-        // 预计算每列 x 采样坐标，消除 dw * dh 次浮点除法与 floor()
-        let x_samples: Vec<(usize, usize, f32)> = (0..dw)
-            .map(|x| {
-                let fx = if dw > 1 {
-                    (x as f32) * ((sw - 1) as f32) / ((dw - 1) as f32)
-                } else {
-                    0.0
-                };
-                let x0 = (fx.floor() as usize).min(sw.saturating_sub(1));
-                let x1 = (x0 + 1).min(sw.saturating_sub(1));
-                (x0 * 4, x1 * 4, fx - (x0 as f32))
-            })
-            .collect();
-
-        dst.par_chunks_mut(dw * 4)
-            .enumerate()
-            .for_each(|(y, dst_row)| {
-                let fy = if dh > 1 {
-                    (y as f32) * ((sh - 1) as f32) / ((dh - 1) as f32)
-                } else {
-                    0.0
-                };
-                let y0 = (fy.floor() as usize).min(sh.saturating_sub(1));
-                let y1 = (y0 + 1).min(sh.saturating_sub(1));
-                let ty = fy - (y0 as f32);
-                let inv_ty = 1.0 - ty;
-                let row0 = y0 * sw * 4;
-                let row1 = y1 * sw * 4;
-
-                for (x, &(x0_off, x1_off, tx)) in x_samples.iter().enumerate() {
-                    let inv_tx = 1.0 - tx;
-                    let i00 = row0 + x0_off;
-                    let i10 = row0 + x1_off;
-                    let i01 = row1 + x0_off;
-                    let i11 = row1 + x1_off;
-                    let out_i = x * 4;
-
-                    for c in 0..4 {
-                        let v00 = f16::from_bits(src[i00 + c]).to_f32();
-                        let v10 = f16::from_bits(src[i10 + c]).to_f32();
-                        let v01 = f16::from_bits(src[i01 + c]).to_f32();
-                        let v11 = f16::from_bits(src[i11 + c]).to_f32();
-                        let top = v00 * inv_tx + v10 * tx;
-                        let bot = v01 * inv_tx + v11 * tx;
-                        let v = sanitize_f32_for_f16(top * inv_ty + bot * ty);
-                        dst_row[out_i + c] = f16::from_f32(v).to_bits();
-                    }
+        dst.par_chunks_mut(dw * 4).enumerate().for_each(|(y, dst_row)| {
+            let (row0, row1, ty) = y_samples[y];
+            let inv_ty = 1.0 - ty;
+            for (x, &(x0_off, x1_off, tx)) in x_samples.iter().enumerate() {
+                let inv_tx = 1.0 - tx;
+                let (i00, i10, i01, i11, out_i) =
+                    (row0 + x0_off, row0 + x1_off, row1 + x0_off, row1 + x1_off, x * 4);
+                for c in 0..4 {
+                    let top = f16::from_bits(src[i00 + c]).to_f32() * inv_tx
+                        + f16::from_bits(src[i10 + c]).to_f32() * tx;
+                    let bot = f16::from_bits(src[i01 + c]).to_f32() * inv_tx
+                        + f16::from_bits(src[i11 + c]).to_f32() * tx;
+                    dst_row[out_i + c] = f16::from_f32(sanitize_f32_for_f16(top * inv_ty + bot * ty)).to_bits();
                 }
-            });
+            }
+        });
 
         Ok(Self {
             width: tw,
             height: th,
             kind: self.kind,
+            color_space: self.color_space,
             rgba16f: dst,
             bit_depth: self.bit_depth,
             max_nits: self.max_nits,
             profile_label: self.profile_label.clone(),
         })
     }
+}
+
+/// 预计算双线性采样坐标 `(idx0 * stride, idx1 * stride, frac)`，消除内循环重复除法与 `floor`。
+pub(crate) fn bilinear_axis_samples(src_len: usize, dst_len: usize, stride: usize) -> Vec<(usize, usize, f32)> {
+    let max_idx = src_len.saturating_sub(1);
+    (0..dst_len)
+        .map(|i| {
+            let f = if dst_len > 1 {
+                (i as f32) * (max_idx as f32) / ((dst_len - 1) as f32)
+            } else {
+                0.0
+            };
+            let i0 = (f.floor() as usize).min(max_idx);
+            let i1 = (i0 + 1).min(max_idx);
+            (i0 * stride, i1 * stride, f - (i0 as f32))
+        })
+        .collect()
 }
 
 /// 跨 9 种格式的轻量 HDR 元数据探测（仅扫描头部/盒子，不做全图解码）。
@@ -266,20 +275,16 @@ pub fn probe_hdr_metadata(fmt: ImageFormat, ext: &str, bytes: &[u8]) -> Option<H
         ImageFormat::Tiff => tiff_hdr::probe_tiff_hdr(bytes),
         ImageFormat::Avif => isobmff::probe_isobmff(bytes).to_hdr_metadata("AVIF"),
         ImageFormat::Heif => isobmff::probe_isobmff(bytes).to_hdr_metadata("HEIF/HEIC"),
-        ImageFormat::Jxl => isobmff::probe_jxl(bytes),
+        ImageFormat::Jxl => jxl::probe_jxl_metadata(bytes),
         ImageFormat::Jxr => jxr::probe_jxr_metadata(bytes),
+        ImageFormat::Dds => dds::probe_dds_hdr_metadata(bytes),
         ImageFormat::CameraRaw => Some(raw::probe_camera_raw_metadata(ext)),
         _ => None,
     }
 }
 
-/// Tier 1 纯 Rust HDR 线性解码（支持 OpenEXR、Radiance HDR、JPEG XR、PNG 3rd、Ultra HDR JPEG、Float/ICC TIFF）。
-///
-/// 返回 `Ok(None)` 表示该文件是普通 SDR 或需要 Tier 2（AVIF/HEIC/JXL/RAW 线性显影）。
-pub fn decode_hdr_linear_tier1(
-    fmt: ImageFormat,
-    bytes: &[u8],
-) -> MiaoResult<Option<HdrLinearImage>> {
+/// 纯 Rust 原生 HDR 线性解码；返回 `Ok(None)` 表示普通 SDR 或需由 L3 插件处理。
+pub fn decode_hdr_linear_tier1(fmt: ImageFormat, bytes: &[u8]) -> MiaoResult<Option<HdrLinearImage>> {
     match fmt {
         ImageFormat::Exr => exr::decode_exr(bytes).map(Some),
         ImageFormat::RadianceHdr => raw::decode_radiance_hdr(bytes).map(Some),
@@ -287,87 +292,65 @@ pub fn decode_hdr_linear_tier1(
         ImageFormat::Png => png3::decode_png_hdr(bytes),
         ImageFormat::Jpeg => ultrahdr::decode_ultrahdr_linear(bytes, 1.0),
         ImageFormat::Tiff => tiff_hdr::decode_tiff_hdr(bytes),
+        ImageFormat::Avif => avif::decode_avif_hdr(bytes),
+        ImageFormat::Jxl => jxl::decode_jxl_hdr(bytes),
+        ImageFormat::Heif => heif::decode_heif_hdr(bytes),
+        ImageFormat::Dds => dds::decode_dds_hdr(bytes),
         _ => Ok(None),
     }
 }
 
-#[cfg(test)]
-#[path = "hdr_tests.rs"]
-mod tests;
-
-/// 从 ICC Profile 二进制数据中仅解析 `'desc'`（`desc` / `mluc`）文本标签描述（严禁扫描原始 LUT 二进制表）。
-pub fn extract_icc_description_ascii(icc: &[u8]) -> Option<String> {
+/// 在合法 ICC Profile 标签表中定位指定 4 字节签名的载荷切片。
+pub(crate) fn find_icc_tag<'a>(icc: &'a [u8], sig: &[u8; 4]) -> Option<&'a [u8]> {
     if icc.len() < 132 || &icc[36..40] != b"acsp" {
         return None;
     }
-    let tag_count = u32::from_be_bytes([icc[128], icc[129], icc[130], icc[131]]) as usize;
-    let max_tags = tag_count.min(256);
-    for i in 0..max_tags {
-        let entry_off = 132usize.checked_add(i.checked_mul(12)?)?;
-        if entry_off + 12 > icc.len() {
+    let tag_count = (u32::from_be_bytes(icc[128..132].try_into().ok()?) as usize).min(256);
+    for i in 0..tag_count {
+        let off = 132 + i * 12;
+        if off + 12 > icc.len() {
             break;
         }
-        if &icc[entry_off..entry_off + 4] != b"desc" {
-            continue;
-        }
-        let data_off = u32::from_be_bytes([
-            icc[entry_off + 4],
-            icc[entry_off + 5],
-            icc[entry_off + 6],
-            icc[entry_off + 7],
-        ]) as usize;
-        let data_len = u32::from_be_bytes([
-            icc[entry_off + 8],
-            icc[entry_off + 9],
-            icc[entry_off + 10],
-            icc[entry_off + 11],
-        ]) as usize;
-        let end = data_off.checked_add(data_len)?;
-        if end > icc.len() || data_len < 12 {
-            return None;
-        }
-        let tag = &icc[data_off..end];
-        match &tag[0..4] {
-            b"desc" => {
-                // ICC v2 textDescriptionType: [0..4]="desc", [8..12]=ascii_count, [12..]=ASCII
-                let ascii_len = u32::from_be_bytes([tag[8], tag[9], tag[10], tag[11]]) as usize;
-                let s_end = 12usize.checked_add(ascii_len)?.min(tag.len());
-                let raw = &tag[12..s_end];
-                let clean = String::from_utf8_lossy(raw)
-                    .trim_end_matches('\0')
-                    .trim()
-                    .to_string();
-                if !clean.is_empty() {
-                    return Some(clean);
-                }
+        if &icc[off..off + 4] == sig {
+            let data_off = u32::from_be_bytes(icc[off + 4..off + 8].try_into().ok()?) as usize;
+            let data_len = u32::from_be_bytes(icc[off + 8..off + 12].try_into().ok()?) as usize;
+            let end = data_off.checked_add(data_len)?;
+            if end <= icc.len() {
+                return Some(&icc[data_off..end]);
             }
-            b"mluc" => {
-                // ICC v4 multiLocalizedUnicodeType: [8..12]=record_count, [12..16]=record_size(>=12)
-                if tag.len() < 16 {
-                    return None;
+        }
+    }
+    None
+}
+
+/// 从 ICC Profile 的 `'desc'`（`desc` / `mluc`）提取文本描述（绝不扫描原始 LUT 二进制表）。
+pub fn extract_icc_description_ascii(icc: &[u8]) -> Option<String> {
+    let tag = find_icc_tag(icc, b"desc")?;
+    if tag.len() < 12 {
+        return None;
+    }
+    match &tag[0..4] {
+        b"desc" => {
+            let ascii_len = u32::from_be_bytes(tag[8..12].try_into().ok()?) as usize;
+            let s_end = 12usize.checked_add(ascii_len)?.min(tag.len());
+            let clean = String::from_utf8_lossy(&tag[12..s_end])
+                .trim_end_matches('\0')
+                .trim()
+                .to_string();
+            (!clean.is_empty()).then_some(clean)
+        }
+        b"mluc" if tag.len() >= 16 => {
+            let rec_count = (u32::from_be_bytes(tag[8..12].try_into().ok()?) as usize).min(32);
+            let rec_size = (u32::from_be_bytes(tag[12..16].try_into().ok()?) as usize).max(12);
+            for r in 0..rec_count {
+                let roff = 16usize.checked_add(r.checked_mul(rec_size)?)?;
+                if roff + 12 > tag.len() {
+                    break;
                 }
-                let rec_count =
-                    (u32::from_be_bytes([tag[8], tag[9], tag[10], tag[11]]) as usize).min(32);
-                let rec_size =
-                    (u32::from_be_bytes([tag[12], tag[13], tag[14], tag[15]]) as usize).max(12);
-                for r in 0..rec_count {
-                    let roff = 16usize.checked_add(r.checked_mul(rec_size)?)?;
-                    if roff + 12 > tag.len() {
-                        break;
-                    }
-                    let slen =
-                        u32::from_be_bytes([tag[roff + 4], tag[roff + 5], tag[roff + 6], tag[roff + 7]])
-                            as usize;
-                    let soff = u32::from_be_bytes([
-                        tag[roff + 8],
-                        tag[roff + 9],
-                        tag[roff + 10],
-                        tag[roff + 11],
-                    ]) as usize;
-                    let send = soff.checked_add(slen)?.min(tag.len());
-                    if soff >= send || (send - soff) < 2 {
-                        continue;
-                    }
+                let slen = u32::from_be_bytes(tag[roff + 4..roff + 8].try_into().ok()?) as usize;
+                let soff = u32::from_be_bytes(tag[roff + 8..roff + 12].try_into().ok()?) as usize;
+                let send = soff.checked_add(slen)?.min(tag.len());
+                if soff < send && send - soff >= 2 {
                     let u16s: Vec<u16> = tag[soff..send]
                         .chunks_exact(2)
                         .map(|b| u16::from_be_bytes([b[0], b[1]]))
@@ -378,66 +361,25 @@ pub fn extract_icc_description_ascii(icc: &[u8]) -> Option<String> {
                     }
                 }
             }
-            _ => {}
+            None
         }
+        _ => None,
     }
-    None
 }
 
-/// 从 ICC Profile 的 `cicp` 标签或 `desc` 描述文本精确识别 HDR 传输特性与色域（杜绝二进制 LUT 误匹配 `"pq"`）。
+/// 从 ICC Profile 的 `cicp` 标签或 `desc` 描述文本精确识别 HDR 传输特性与色域。
 pub fn detect_hdr_from_icc_profile(icc: &[u8]) -> Option<math::Cicp> {
-    if icc.len() < 132 || &icc[36..40] != b"acsp" {
-        return None;
-    }
-    // 1. 优先读取 ICC v4.4 标准 `cicp` 标签（若存在，精确 4 字节）
-    let tag_count = (u32::from_be_bytes([icc[128], icc[129], icc[130], icc[131]]) as usize).min(256);
-    for i in 0..tag_count {
-        let entry_off = 132 + i * 12;
-        if entry_off + 12 > icc.len() {
-            break;
-        }
-        if &icc[entry_off..entry_off + 4] == b"cicp" {
-            let data_off = u32::from_be_bytes([
-                icc[entry_off + 4],
-                icc[entry_off + 5],
-                icc[entry_off + 6],
-                icc[entry_off + 7],
-            ]) as usize;
-            let data_len = u32::from_be_bytes([
-                icc[entry_off + 8],
-                icc[entry_off + 9],
-                icc[entry_off + 10],
-                icc[entry_off + 11],
-            ]) as usize;
-            if data_len >= 12 && data_off.saturating_add(12) <= icc.len() {
-                let c = math::Cicp::from_raw(
-                    icc[data_off + 8],
-                    icc[data_off + 9],
-                    icc[data_off + 10],
-                    icc[data_off + 11] != 0,
-                );
-                if c.is_hdr() {
-                    return Some(c);
-                }
-            }
+    if let Some(tag) = find_icc_tag(icc, b"cicp").filter(|t| t.len() >= 12) {
+        let c = math::Cicp::from_raw(tag[8], tag[9], tag[10], tag[11] != 0);
+        if c.is_hdr() {
+            return Some(c);
         }
     }
-
-    // 2. 兜底仅检查标准 `'desc'` 文本描述字段（避免把 LUT 里的随机字节 0x50 0x51 误判为 PQ）
-    let desc = extract_icc_description_ascii(icc)?;
-    let lower = desc.to_ascii_lowercase();
-    let is_pq = lower.contains("2084")
-        || lower.contains("st2084")
-        || lower.contains("st 2084")
-        || contains_word(&lower, "pq");
-    let is_hlg = lower.contains("hlg")
-        || lower.contains("std-b67")
-        || lower.contains("arib")
-        || contains_word(&lower, "b67");
-    let transfer = if is_pq {
-        math::TransferFunction::Pq
-    } else if is_hlg {
-        math::TransferFunction::Hlg
+    let lower = extract_icc_description_ascii(icc)?.to_ascii_lowercase();
+    let transfer = if lower.contains("2084") || lower.contains("st2084") || contains_word(&lower, "pq") {
+        TransferFunction::Pq
+    } else if lower.contains("hlg") || lower.contains("std-b67") || lower.contains("arib") || contains_word(&lower, "b67") {
+        TransferFunction::Hlg
     } else {
         return None;
     };
@@ -448,18 +390,11 @@ pub fn detect_hdr_from_icc_profile(icc: &[u8]) -> Option<math::Cicp> {
     } else {
         math::ColorPrimaries::Bt709
     };
-    Some(math::Cicp {
-        primaries,
-        transfer,
-        matrix_coeffs: 0,
-        full_range: true,
-    })
+    Some(math::Cicp { primaries, transfer, matrix_coeffs: 0, full_range: true })
 }
 
 fn contains_word(haystack: &str, word: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    let wlen = word.len();
-    let mut start = 0;
+    let (bytes, wlen, mut start) = (haystack.as_bytes(), word.len(), 0);
     while let Some(rel) = haystack[start..].find(word) {
         let pos = start + rel;
         let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
@@ -471,3 +406,7 @@ fn contains_word(haystack: &str, word: &str) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+#[path = "hdr_tests.rs"]
+mod tests;

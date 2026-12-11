@@ -26,7 +26,9 @@ Item {
 
         MouseArea {
             anchors.fill: parent
+            hoverEnabled: true
             onClicked: modal.closed()
+            onWheel: (wheel) => { wheel.accepted = true }
         }
     }
 
@@ -47,9 +49,11 @@ Item {
             enableHighlight: true
         }
 
-        // 拦截点击防止穿透关闭
+        // 拦截点击、悬停与滚轮事件，防止穿透至底层画廊/白板
         MouseArea {
             anchors.fill: parent
+            hoverEnabled: true
+            onWheel: (wheel) => { wheel.accepted = true }
         }
 
         ColumnLayout {

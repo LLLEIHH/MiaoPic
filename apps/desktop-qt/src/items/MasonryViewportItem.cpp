@@ -1,27 +1,41 @@
 #include "items/MasonryViewportItem.h"
 
 #include <QCursor>
-#include <QElapsedTimer>
 #include <QHoverEvent>
 #include <QMouseEvent>
 #include <QQmlContext>
-#include <QQmlEngine>
 #include <QWheelEvent>
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
+#include <utility>
 
 namespace miaopic {
 
+namespace {
+
+constexpr std::array<const char*, 21> kCardPropNames = {
+    "cardHydrating",     "cardIndex",         "cardFooterHeight", "isHovered",
+    "isSelected",        "cardInViewport",    "cardLodSettled",
+    "cardFastScrolling", "cardTitle",         "cardSubtitle",     "cardOffline",
+    "cardAssetId",       "cardHdrType",       "cardColorBadge",   "cardRating",       "cardExt",
+    "cardColors",        "cardThumbRevision", "cardNaturalWidth", "cardNaturalHeight",
+    "cardImageUrl",
+};
+
+}  // namespace
+
 MasonryViewportItem::MasonryViewportItem(QQuickItem* parent) : QQuickItem(parent) {
+    static_assert(kCardPropNames.size() == kCardPropCount, "CardProp 名称表必须与枚举严格对齐");
     setClip(true);
     setAcceptedMouseButtons(Qt::LeftButton | Qt::RightButton);
     setAcceptHoverEvents(true);
 
-    // 质量档静止 LOD 判定防抖定时器（180ms，对齐方案 §4.3）
-    m_scrollIdleTimer.setSingleShot(true);
-    m_scrollIdleTimer.setInterval(180);
+    auto initSingleShot = [](QTimer& t, int ms) {
+        t.setSingleShot(true);
+        t.setInterval(ms);
+    };
+    initSingleShot(m_scrollIdleTimer, 180);
     connect(&m_scrollIdleTimer, &QTimer::timeout, this, [this]() {
         if (m_scrolling) {
             m_scrolling = false;
@@ -30,34 +44,23 @@ MasonryViewportItem::MasonryViewportItem(QQuickItem* parent) : QQuickItem(parent
         if (!m_lodSettled) {
             m_lodSettled = true;
             emit lodSettledChanged();
-            updateActiveCardsLodState();
+            broadcastActiveCardProp(CardProp::LodSettled, true);
         }
     });
 
-    // 高速滚动/拖拽滑块停驻恢复定时器（停驻 75ms 或松开滚动条 25ms 后恢复磁盘解码与 overscan）
-    m_fastScrollSettleTimer.setSingleShot(true);
-    m_fastScrollSettleTimer.setInterval(75);
+    initSingleShot(m_fastScrollSettleTimer, 75);
     connect(&m_fastScrollSettleTimer, &QTimer::timeout, this, [this]() {
-        if (!m_scrollbarDragging) {
-            setFastScrolling(false);
-        }
+        if (!m_scrollbarDragging) setFastScrolling(false);
     });
 
-    // 空闲 2 秒后主动收缩卡片回收池至 4 个，避免离屏 QQuickItem 与纹理常驻堆内存
-    m_poolTrimTimer.setSingleShot(true);
-    m_poolTrimTimer.setInterval(2000);
+    initSingleShot(m_poolTrimTimer, 2000);
     connect(&m_poolTrimTimer, &QTimer::timeout, this, [this]() { trimFreePool(4); });
 }
 
-MasonryViewportItem::~MasonryViewportItem() {
-    releaseAllCards();
-}
-
 void MasonryViewportItem::setCardDelegate(QQmlComponent* delegate) {
-    if (m_cardDelegate == delegate) {
-        return;
-    }
+    if (m_cardDelegate == delegate) return;
     releaseAllCards();
+    m_cardPropMeta = nullptr;
     m_cardProps = {};
     m_cardDelegate = delegate;
     emit cardDelegateChanged();
@@ -65,96 +68,71 @@ void MasonryViewportItem::setCardDelegate(QQmlComponent* delegate) {
 }
 
 void MasonryViewportItem::ensureCardPropCache(const QQuickItem* item) {
-    if (item == nullptr) {
-        return;
-    }
+    if (!item) return;
     const QMetaObject* mo = item->metaObject();
-    if (mo == nullptr || mo == m_cardProps.meta) {
-        return;
+    if (!mo || mo == m_cardPropMeta) return;
+    m_cardPropMeta = mo;
+    for (size_t i = 0; i < kCardPropCount; ++i) {
+        const int idx = mo->indexOfProperty(kCardPropNames[i]);
+        m_cardProps[i] = idx >= 0 ? mo->property(idx) : QMetaProperty{};
     }
-    auto resolve = [mo](const char* name) -> QMetaProperty {
-        const int idx = mo->indexOfProperty(name);
-        return idx >= 0 ? mo->property(idx) : QMetaProperty{};
-    };
-    m_cardProps.meta = mo;
-    m_cardProps.cardHydrating = resolve("cardHydrating");
-    m_cardProps.cardIndex = resolve("cardIndex");
-    m_cardProps.cardFooterHeight = resolve("cardFooterHeight");
-    m_cardProps.isHovered = resolve("isHovered");
-    m_cardProps.isCheckboxHovered = resolve("isCheckboxHovered");
-    m_cardProps.isSelected = resolve("isSelected");
-    m_cardProps.cardInViewport = resolve("cardInViewport");
-    m_cardProps.cardLodSettled = resolve("cardLodSettled");
-    m_cardProps.cardFastScrolling = resolve("cardFastScrolling");
-    m_cardProps.cardTitle = resolve("cardTitle");
-    m_cardProps.cardSubtitle = resolve("cardSubtitle");
-    m_cardProps.cardOffline = resolve("cardOffline");
-    m_cardProps.cardAssetId = resolve("cardAssetId");
-    m_cardProps.cardHdrType = resolve("cardHdrType");
-    m_cardProps.cardRating = resolve("cardRating");
-    m_cardProps.cardExt = resolve("cardExt");
-    m_cardProps.cardColors = resolve("cardColors");
-    m_cardProps.cardThumbRevision = resolve("cardThumbRevision");
-    m_cardProps.cardNaturalWidth = resolve("cardNaturalWidth");
-    m_cardProps.cardNaturalHeight = resolve("cardNaturalHeight");
-    m_cardProps.cardImageUrl = resolve("cardImageUrl");
 }
 
-void MasonryViewportItem::writeCardProp(QQuickItem* item, const QMetaProperty& prop,
-                                        const char* fallbackName, const QVariant& value) {
-    if (prop.isValid()) {
-        prop.write(item, value);
+void MasonryViewportItem::writeCardProp(QQuickItem* item, CardProp prop, const QVariant& value) {
+    const size_t i = static_cast<size_t>(prop);
+    if (m_cardProps[i].isValid()) {
+        m_cardProps[i].write(item, value);
     } else {
-        item->setProperty(fallbackName, value);
+        item->setProperty(kCardPropNames[i], value);
     }
 }
 
-QVariant MasonryViewportItem::readCardProp(const QQuickItem* item, const QMetaProperty& prop,
-                                           const char* fallbackName) {
-    return prop.isValid() ? prop.read(item) : item->property(fallbackName);
+QVariant MasonryViewportItem::readCardProp(const QQuickItem* item, CardProp prop) const {
+    const size_t i = static_cast<size_t>(prop);
+    return m_cardProps[i].isValid() ? m_cardProps[i].read(item) : item->property(kCardPropNames[i]);
 }
 
 void MasonryViewportItem::setController(MasonrySourceBase* controller) {
-    if (m_controller == controller) {
-        return;
-    }
-    if (m_controller != nullptr) {
-        disconnect(m_controller, nullptr, this, nullptr);
-    }
+    if (m_controller == controller) return;
+    if (m_controller) disconnect(m_controller, nullptr, this, nullptr);
     m_controller = controller;
-    if (m_controller != nullptr) {
+    if (m_controller) {
         connect(m_controller, &MasonrySourceBase::layoutUpdated, this,
                 &MasonryViewportItem::pullFromController);
         connect(m_controller, &MasonrySourceBase::cardDataChanged, this, [this]() {
-            if (!m_buffer) {
-                return;
-            }
-            const auto cards = m_buffer->cards();
+            // 栈上固定 shared_ptr，防止 applyCardData 同步 QML 回调重入替换 m_buffer 造成 UAF
+            const auto buf = m_buffer;
+            if (!buf) return;
+            const auto cards = buf->cards();
+            QList<QPair<uint32_t, QQuickItem*>> snapshot;
+            snapshot.reserve(m_activeCards.size());
             for (auto it = m_activeCards.cbegin(); it != m_activeCards.cend(); ++it) {
-                if (it.key() < cards.size()) {
-                    applyCardData(it.value(), cards[it.key()]);
+                snapshot.emplaceBack(it.key(), it.value().item);
+            }
+            for (const auto& [idx, item] : snapshot) {
+                const auto curIt = m_activeCards.constFind(idx);
+                if (item && idx < cards.size() && curIt != m_activeCards.cend() &&
+                    curIt.value().item == item) {
+                    applyCardData(item, cards[idx]);
                 }
             }
         });
         connect(m_controller, &MasonrySourceBase::singleCardDataChanged, this,
                 [this](uint32_t itemIndex) {
-                    if (!m_buffer) {
-                        return;
-                    }
-                    const auto cards = m_buffer->cards();
+                    const auto buf = m_buffer;
+                    if (!buf) return;
+                    const auto cards = buf->cards();
                     const auto it = m_activeCards.constFind(itemIndex);
-                    if (it != m_activeCards.cend() && it.value() != nullptr &&
-                        itemIndex < cards.size()) {
-                        applyCardData(it.value(), cards[itemIndex]);
+                    if (it != m_activeCards.cend() && it.value().item && itemIndex < cards.size()) {
+                        applyCardData(it.value().item, cards[itemIndex]);
                     }
                 });
         connect(m_controller, &MasonrySourceBase::singleCardRevisionChanged, this,
                 [this](uint32_t itemIndex, int revision) {
-                    const auto it = m_activeCards.constFind(itemIndex);
-                    if (it != m_activeCards.cend() && it.value() != nullptr) {
-                        ensureCardPropCache(it.value());
-                        writeCardProp(it.value(), m_cardProps.cardThumbRevision,
-                                      "cardThumbRevision", revision);
+                    if (const auto it = m_activeCards.constFind(itemIndex);
+                        it != m_activeCards.cend() && it.value().item) {
+                        ensureCardPropCache(it.value().item);
+                        writeCardProp(it.value().item, CardProp::ThumbRevision, revision);
                     }
                 });
     }
@@ -162,24 +140,37 @@ void MasonryViewportItem::setController(MasonrySourceBase* controller) {
     pullFromController();
 }
 
-double MasonryViewportItem::maxScrollY() const noexcept {
-    return std::max(0.0, logicalHeight() + m_topPadding + m_bottomPadding - height());
+bool MasonryViewportItem::clampScrollAndNotify() {
+    const double clamped = std::clamp(m_scrollY, 0.0, maxScrollY());
+    if (clamped == m_scrollY) return false;
+    m_scrollY = clamped;
+    emit scrollYChanged();
+    return true;
+}
+
+int MasonryViewportItem::hitTestAt(const QPointF& pos) const {
+    return (m_buffer && m_index) ? m_index->hitTest(m_buffer->cards(), pos.x(), toLogicalY(pos.y()))
+                                 : -1;
 }
 
 void MasonryViewportItem::setScrollY(double y) {
     const double clamped = std::clamp(y, 0.0, maxScrollY());
-    if (clamped == m_scrollY) {
-        return;
-    }
+    if (clamped == m_scrollY) return;
     const double delta = std::abs(clamped - m_scrollY);
-    double dtMs = 16.0;
-    if (m_lastScrollClock.isValid()) {
-        dtMs = std::max(1.0, static_cast<double>(m_lastScrollClock.nsecsElapsed()) / 1'000'000.0);
-    }
+    const double dtMs =
+        m_lastScrollClock.isValid()
+            ? std::max(1.0, static_cast<double>(m_lastScrollClock.nsecsElapsed()) / 1'000'000.0)
+            : 16.0;
     m_lastScrollClock.restart();
     const double velocityPxPerSec = (delta * 1000.0) / dtMs;
 
     m_scrollY = clamped;
+    if (m_layoutTransitionActive) {
+        m_transitionScrollAnimating = false;
+        emit scrollYChanged();
+        applyTransitionGeometry(m_layoutTransitionProgress);
+        return;
+    }
     if (!m_scrolling) {
         m_scrolling = true;
         emit scrollingChanged();
@@ -187,13 +178,11 @@ void MasonryViewportItem::setScrollY(double y) {
     if (m_lodSettled) {
         m_lodSettled = false;
         emit lodSettledChanged();
-        updateActiveCardsLodState();
+        broadcastActiveCardProp(CardProp::LodSettled, false);
     }
     if (m_scrollbarDragging || delta >= 520.0 || velocityPxPerSec >= 2600.0) {
         setFastScrolling(true);
-        if (!m_scrollbarDragging) {
-            m_fastScrollSettleTimer.start(75);
-        }
+        if (!m_scrollbarDragging) m_fastScrollSettleTimer.start(75);
     } else if (m_fastScrolling && !m_scrollbarDragging && !m_fastScrollSettleTimer.isActive()) {
         m_fastScrollSettleTimer.start(75);
     }
@@ -203,9 +192,7 @@ void MasonryViewportItem::setScrollY(double y) {
 }
 
 void MasonryViewportItem::setScrollbarDragging(bool dragging) {
-    if (m_scrollbarDragging == dragging) {
-        return;
-    }
+    if (m_scrollbarDragging == dragging) return;
     m_scrollbarDragging = dragging;
     if (dragging) {
         m_fastScrollSettleTimer.stop();
@@ -216,19 +203,15 @@ void MasonryViewportItem::setScrollbarDragging(bool dragging) {
 }
 
 void MasonryViewportItem::setFastScrolling(bool fast) {
-    if (m_fastScrolling == fast) {
-        return;
-    }
+    if (m_fastScrolling == fast) return;
     m_fastScrolling = fast;
     emit fastScrollingChanged();
-    updateActiveCardsFastScrollState();
-    if (!fast) {
-        scheduleSyncVisibleCards(false);
-    }
+    broadcastActiveCardProp(CardProp::FastScrolling, m_fastScrolling);
+    if (!fast) scheduleSyncVisibleCards(false);
 }
 
 void MasonryViewportItem::scheduleSyncVisibleCards(bool forceUpdateGeometry) {
-    if (window() == nullptr) {
+    if (!window()) {
         m_syncPending = false;
         m_forceSyncPending = false;
         syncVisibleCards(forceUpdateGeometry);
@@ -240,125 +223,76 @@ void MasonryViewportItem::scheduleSyncVisibleCards(bool forceUpdateGeometry) {
 }
 
 void MasonryViewportItem::updatePolish() {
-    if (!m_syncPending) {
-        return;
-    }
-    const bool force = m_forceSyncPending;
+    if (!m_syncPending) return;
+    const bool force = std::exchange(m_forceSyncPending, false);
     m_syncPending = false;
-    m_forceSyncPending = false;
     syncVisibleCards(force);
 }
 
 void MasonryViewportItem::setOverscan(double px) {
     const double clamped = std::max(0.0, px);
-    if (clamped == m_overscan) {
-        return;
-    }
+    if (clamped == m_overscan) return;
     m_overscan = clamped;
     emit overscanChanged();
     syncVisibleCards(false);
 }
 
-void MasonryViewportItem::setTopPadding(double px) {
+void MasonryViewportItem::setPadding(double& field, double px) {
     const double clamped = std::max(0.0, px);
-    if (qFuzzyCompare(clamped, m_topPadding)) return;
-    m_topPadding = clamped;
+    if (qFuzzyCompare(clamped, field)) return;
+    field = clamped;
     const double nextScroll = std::clamp(m_scrollY, 0.0, maxScrollY());
     const bool scrollChanged = (nextScroll != m_scrollY);
     m_scrollY = nextScroll;
     emit paddingChanged();
-    if (scrollChanged) {
-        emit scrollYChanged();
-    }
+    if (scrollChanged) emit scrollYChanged();
     emit layoutMetricsChanged();
     scheduleSyncVisibleCards(false);
-}
-
-void MasonryViewportItem::setBottomPadding(double px) {
-    const double clamped = std::max(0.0, px);
-    if (qFuzzyCompare(clamped, m_bottomPadding)) return;
-    m_bottomPadding = clamped;
-    const double nextScroll = std::clamp(m_scrollY, 0.0, maxScrollY());
-    const bool scrollChanged = (nextScroll != m_scrollY);
-    m_scrollY = nextScroll;
-    emit paddingChanged();
-    if (scrollChanged) {
-        emit scrollYChanged();
-    }
-    emit layoutMetricsChanged();
-    scheduleSyncVisibleCards(false);
-}
-
-void MasonryViewportItem::scrollBy(double deltaY) {
-    setScrollY(m_scrollY + deltaY);
-}
-
-void MasonryViewportItem::scrollToRatio(double ratio) {
-    const double clamped = std::clamp(ratio, 0.0, 1.0);
-    setScrollY(clamped * maxScrollY());
 }
 
 QVariantMap MasonryViewportItem::cardRect(int itemIndex) const {
-    if (!m_buffer || itemIndex < 0) {
-        return {};
-    }
+    if (!m_buffer || itemIndex < 0) return {};
     const auto cards = m_buffer->cards();
     const auto idx = static_cast<size_t>(itemIndex);
-    if (idx >= cards.size()) {
-        return {};
-    }
+    if (idx >= cards.size()) return {};
     const LayoutCard& c = cards[idx];
-    return QVariantMap{
-        {QStringLiteral("itemIndex"), static_cast<int>(c.itemIndex)},
-        {QStringLiteral("x"), static_cast<double>(c.x)},
-        {QStringLiteral("y"), static_cast<double>(c.y)},
-        {QStringLiteral("w"), static_cast<double>(c.w)},
-        {QStringLiteral("h"), static_cast<double>(c.h)},
-    };
+    return {{QStringLiteral("itemIndex"), static_cast<int>(c.itemIndex)},
+            {QStringLiteral("x"), static_cast<double>(c.x)},
+            {QStringLiteral("y"), static_cast<double>(c.y)},
+            {QStringLiteral("w"), static_cast<double>(c.w)},
+            {QStringLiteral("h"), static_cast<double>(c.h)}};
 }
 
 double MasonryViewportItem::runRoundTripDriftCheck(int anchorIndex) {
-    if (!m_buffer || m_buffer->totalCount() == 0) {
-        return 0.0;
-    }
-    const auto cards = m_buffer->cards();
+    const auto buf = m_buffer;
+    if (!buf || buf->totalCount() == 0) return 0.0;
+    const auto cards = buf->cards();
     const uint32_t safeIdx =
         static_cast<uint32_t>(std::clamp(anchorIndex, 0, static_cast<int>(cards.size()) - 1));
-    const LayoutCard& target = cards[safeIdx];
+    // 按值拷贝 target，避免 setScrollY 发射信号触发重入替换 m_buffer 导致悬垂引用
+    const LayoutCard target = cards[safeIdx];
     const double anchorScroll =
         std::clamp(static_cast<double>(target.y) + m_topPadding - 120.0, 0.0, maxScrollY());
 
-    // 极端往返：锚点 → 底部 → 中部 → 顶部 → 锚点
-    setScrollY(anchorScroll);
-    setScrollY(maxScrollY());
-    setScrollY(maxScrollY() * 0.5);
-    setScrollY(0.0);
-    setScrollY(anchorScroll);
+    for (double y : {anchorScroll, maxScrollY(), maxScrollY() * 0.5, 0.0, anchorScroll}) {
+        setScrollY(y);
+    }
     syncVisibleCards(false);
 
-    auto it = m_activeCards.constFind(safeIdx);
-    if (it == m_activeCards.cend() || it.value() == nullptr) {
-        return -1.0;
-    }
-    const double reconstructedLogicalY = it.value()->y() + m_scrollY - m_topPadding;
-    return std::abs(reconstructedLogicalY - static_cast<double>(target.y));
+    const auto it = m_activeCards.constFind(safeIdx);
+    if (it == m_activeCards.cend() || !it.value().item) return -1.0;
+    return std::abs(toLogicalY(it.value().item->y()) - static_cast<double>(target.y));
 }
 
 void MasonryViewportItem::itemChange(ItemChange change, const ItemChangeData& value) {
     QQuickItem::itemChange(change, value);
-    if (change == ItemVisibleHasChanged && !value.boolValue) {
-        trimFreePool(0);
-    }
+    if (change == ItemVisibleHasChanged && !value.boolValue) trimFreePool(0);
 }
 
 void MasonryViewportItem::geometryChange(const QRectF& newGeometry, const QRectF& oldGeometry) {
     QQuickItem::geometryChange(newGeometry, oldGeometry);
     if (newGeometry.height() != oldGeometry.height()) {
-        const double clamped = std::clamp(m_scrollY, 0.0, maxScrollY());
-        if (clamped != m_scrollY) {
-            m_scrollY = clamped;
-            emit scrollYChanged();
-        }
+        clampScrollAndNotify();
         emit layoutMetricsChanged();
         syncVisibleCards(false);
     }
@@ -367,18 +301,14 @@ void MasonryViewportItem::geometryChange(const QRectF& newGeometry, const QRectF
 void MasonryViewportItem::wheelEvent(QWheelEvent* event) {
     if (event->modifiers().testFlag(Qt::ControlModifier)) {
         int delta = event->angleDelta().y();
-        if (delta == 0) {
-            delta = event->pixelDelta().y() * 2;
-        }
+        if (delta == 0) delta = event->pixelDelta().y() * 2;
         if (delta != 0) {
             if ((m_ctrlWheelAccum > 0 && delta < 0) || (m_ctrlWheelAccum < 0 && delta > 0)) {
                 m_ctrlWheelAccum = 0;
             }
             m_ctrlWheelAccum += delta;
-            constexpr int kStepUnits = 120;
-            const int steps = m_ctrlWheelAccum / kStepUnits;
-            if (steps != 0) {
-                m_ctrlWheelAccum -= steps * kStepUnits;
+            if (const int steps = m_ctrlWheelAccum / 120; steps != 0) {
+                m_ctrlWheelAccum -= steps * 120;
                 emit zoomWheelRequested(steps);
             }
             event->accept();
@@ -387,14 +317,10 @@ void MasonryViewportItem::wheelEvent(QWheelEvent* event) {
     }
     m_ctrlWheelAccum = 0;
 
-    const QPoint pixelDelta = event->pixelDelta();
-    const QPoint angleDelta = event->angleDelta();
-    double dy = 0.0;
-    if (!pixelDelta.isNull()) {
-        dy = -static_cast<double>(pixelDelta.y());
-    } else if (!angleDelta.isNull()) {
-        dy = -static_cast<double>(angleDelta.y()) * 0.9;
-    }
+    const QPoint px = event->pixelDelta();
+    const QPoint ang = event->angleDelta();
+    const double dy = !px.isNull() ? -static_cast<double>(px.y())
+                                   : (!ang.isNull() ? -static_cast<double>(ang.y()) * 0.9 : 0.0);
     if (dy != 0.0) {
         scrollBy(dy);
         event->accept();
@@ -403,80 +329,40 @@ void MasonryViewportItem::wheelEvent(QWheelEvent* event) {
     }
 }
 
-void MasonryViewportItem::hoverMoveEvent(QHoverEvent* event) {
-    if (!m_buffer || !m_index) {
-        return;
-    }
-    const QPointF pos = event->position();
-    const int32_t hit = m_index->hitTest(m_buffer->cards(), pos.x(), pos.y() + m_scrollY - m_topPadding);
-    if (hit != m_hoveredIndex) {
-        const int prev = m_hoveredIndex;
-        m_hoveredIndex = hit;
-        updateCardInteractionFlag(prev, "isHovered", false);
-        updateCardInteractionFlag(m_hoveredIndex, "isHovered", true);
+void MasonryViewportItem::setHoverState(int nextCard) {
+    if (nextCard != m_hoveredIndex) {
+        updateCardInteractionFlag(std::exchange(m_hoveredIndex, nextCard), CardProp::IsHovered, false);
+        updateCardInteractionFlag(m_hoveredIndex, CardProp::IsHovered, true);
         emit hoveredIndexChanged();
     }
-    const int nextCbHover =
-        (hit >= 0 && isPointInCardCheckbox(hit, pos.x(), pos.y())) ? hit : -1;
-    if (nextCbHover != m_hoveredCheckboxIndex) {
-        const int prevCb = m_hoveredCheckboxIndex;
-        m_hoveredCheckboxIndex = nextCbHover;
-        updateCardInteractionFlag(prevCb, "isCheckboxHovered", false);
-        updateCardInteractionFlag(m_hoveredCheckboxIndex, "isCheckboxHovered", true);
-        if (m_hoveredCheckboxIndex >= 0) {
-            setCursor(Qt::PointingHandCursor);
-        } else {
-            unsetCursor();
-        }
-    }
+}
+
+void MasonryViewportItem::hoverMoveEvent(QHoverEvent* event) {
+    if (!m_buffer || !m_index) return;
+    setHoverState(hitTestAt(event->position()));
 }
 
 void MasonryViewportItem::hoverLeaveEvent(QHoverEvent* event) {
     Q_UNUSED(event);
-    if (m_hoveredCheckboxIndex != -1) {
-        const int prevCb = m_hoveredCheckboxIndex;
-        m_hoveredCheckboxIndex = -1;
-        updateCardInteractionFlag(prevCb, "isCheckboxHovered", false);
-        unsetCursor();
-    }
-    if (m_hoveredIndex != -1) {
-        const int prev = m_hoveredIndex;
-        m_hoveredIndex = -1;
-        updateCardInteractionFlag(prev, "isHovered", false);
-        emit hoveredIndexChanged();
-    }
+    setHoverState(-1);
 }
 
 void MasonryViewportItem::pullFromController() {
-    if (m_hoveredCheckboxIndex != -1) {
-        m_hoveredCheckboxIndex = -1;
-        unsetCursor();
-    }
-    if (m_hoveredIndex != -1) {
-        m_hoveredIndex = -1;
-        emit hoveredIndexChanged();
-    }
+    resetDragInteraction();
+    setHoverState(-1);
 
-    if (m_controller == nullptr) {
-        m_buffer.reset();
-        m_index.reset();
-    } else {
-        m_buffer = m_controller->buffer();
-        m_index = m_controller->index();
-    }
+    m_buffer = m_controller ? m_controller->buffer() : nullptr;
+    m_index = m_controller ? m_controller->index() : nullptr;
 
     const size_t n = m_buffer ? m_buffer->cards().size() : 0;
     m_seenScratch.assign(n, 0);
 
-    // 清理越界选中下标，防止切筛选或删除后残留无效槽位
     if (!m_selectedIndices.isEmpty()) {
         QSet<int> valid;
         for (int idx : m_selectedIndices) {
-            if (idx >= 0 && static_cast<size_t>(idx) < n) {
-                valid.insert(idx);
-            }
+            if (idx >= 0 && static_cast<size_t>(idx) < n) valid.insert(idx);
         }
-        int nextPrimary =
+        const int nextPrimary =
             (m_selectedIndex >= 0 && static_cast<size_t>(m_selectedIndex) < n &&
              valid.contains(m_selectedIndex))
                 ? m_selectedIndex
@@ -486,26 +372,54 @@ void MasonryViewportItem::pullFromController() {
         }
     }
 
-    const double clamped = std::clamp(m_scrollY, 0.0, maxScrollY());
-    if (clamped != m_scrollY) {
-        m_scrollY = clamped;
-        emit scrollYChanged();
+    if (m_layoutTransitionArmed) {
+        startTransitionFromNewLayout();
+        return;
     }
+    cancelLayoutTransition();
+
+    clampScrollAndNotify();
     emit layoutMetricsChanged();
     syncVisibleCards(true);
 }
 
+void MasonryViewportItem::setCardGeometry(QQuickItem* item, const LayoutCard& card) const {
+    item->setX(static_cast<double>(card.x));
+    item->setY(static_cast<double>(card.y) + m_topPadding - m_scrollY);
+    item->setWidth(static_cast<double>(card.w));
+    item->setHeight(static_cast<double>(card.h));
+}
+
 void MasonryViewportItem::syncVisibleCards(bool forceUpdateGeometry) {
+    if (m_layoutTransitionActive) {
+        applyTransitionGeometry(m_layoutTransitionProgress);
+        return;
+    }
+    if (m_inSync) {
+        // 阻止 acquireCardItem / applyCardData 触发 QML 信号重入破坏 m_visibleScratch 与 m_activeCards
+        scheduleSyncVisibleCards(forceUpdateGeometry);
+        return;
+    }
+    struct SyncGuard {
+        bool& flag;
+        explicit SyncGuard(bool& f) : flag(f) { flag = true; }
+        ~SyncGuard() { flag = false; }
+    } syncGuard{m_inSync};
+
+    m_syncPending = false;
+    m_forceSyncPending = false;
+
+    // 栈上固定零拷贝 LayoutBuffer 与 LayoutIndex 生命周期，防止回调重入释放底层 Rust 缓冲导致 UAF
+    const auto buf = m_buffer;
+    const auto idxPtr = m_index;
+
     constexpr size_t kMaxFreePool = 12;
     auto recycleItem = [this](QQuickItem* item) {
-        if (item == nullptr) {
-            return;
-        }
+        if (!item) return;
         ensureCardPropCache(item);
-        // 回收时立即清空 cardImageUrl，取消离屏在途解码并释放 GPU 纹理
-        writeCardProp(item, m_cardProps.cardHydrating, "cardHydrating", true);
-        writeCardProp(item, m_cardProps.cardInViewport, "cardInViewport", false);
-        writeCardProp(item, m_cardProps.cardImageUrl, "cardImageUrl", QString());
+        writeCardProp(item, CardProp::Hydrating, true);
+        writeCardProp(item, CardProp::InViewport, false);
+        writeCardProp(item, CardProp::ImageUrl, QString());
         item->setVisible(false);
         if (m_freePool.size() < kMaxFreePool) {
             m_freePool.push_back(item);
@@ -514,245 +428,195 @@ void MasonryViewportItem::syncVisibleCards(bool forceUpdateGeometry) {
         }
     };
 
-    if (!m_buffer || !m_index || m_cardDelegate == nullptr || height() <= 0.0) {
+    auto emitPoolMetricsIfChanged = [this]() {
+        const int active = static_cast<int>(m_activeCards.size());
+        const int freeSz = static_cast<int>(m_freePool.size());
+        if (active != m_lastReportedActiveCount || freeSz != m_lastReportedFreePoolSize) {
+            m_lastReportedActiveCount = active;
+            m_lastReportedFreePoolSize = freeSz;
+            emit poolMetricsChanged();
+        }
+    };
+
+    auto recycleAllActive = [&]() {
         for (auto it = m_activeCards.begin(); it != m_activeCards.end(); ++it) {
-            recycleItem(it.value());
+            recycleItem(it.value().item);
         }
         m_activeCards.clear();
-        emit poolMetricsChanged();
+        emitPoolMetricsIfChanged();
+    };
+
+    if (!buf || !idxPtr || !m_cardDelegate || height() <= 0.0) {
+        recycleAllActive();
         return;
     }
 
     QElapsedTimer totalTimer;
     totalTimer.start();
+    const auto cards = buf->cards();
+    if (m_seenScratch.size() != cards.size()) m_seenScratch.assign(cards.size(), 0);
 
-    const auto cards = m_buffer->cards();
-    if (m_seenScratch.size() != cards.size()) {
-        m_seenScratch.assign(cards.size(), 0);
-    }
-
-    // 高速滚动/拖拽滑块期间动态收窄 overscan 为 0，仅保留严格在屏卡片，直接减半挂载与显存波动
     const double effectiveOverscan = m_fastScrolling ? 0.0 : m_overscan;
-    const double yTop = std::max(0.0, m_scrollY - m_topPadding - effectiveOverscan);
-    const double yBottom = std::max(0.0, m_scrollY - m_topPadding + height() + effectiveOverscan);
+    const double visTop = m_scrollY - m_topPadding;
+    const double visBottom = visTop + height();
+    const double yBottom = visBottom + effectiveOverscan;
+    if (yBottom <= 0.0) {
+        recycleAllActive();
+        return;
+    }
 
     QElapsedTimer queryTimer;
     queryTimer.start();
-    m_index->queryVisible(cards, yTop, yBottom, m_visibleScratch);
+    idxPtr->queryVisible(cards, std::max(0.0, visTop - effectiveOverscan), yBottom, m_visibleScratch);
     m_lastQueryUs = static_cast<double>(queryTimer.nsecsElapsed()) / 1000.0;
 
-    for (uint32_t idx : m_visibleScratch) {
-        m_seenScratch[idx] = 1;
-    }
+    for (uint32_t idx : m_visibleScratch) m_seenScratch[idx] = 1;
 
-    const double visTop = m_scrollY - m_topPadding;
-    const double visBottom = visTop + height();
-
-    // 1) 回收已滚出视口 + overscan 的卡片到池中
     m_toRecycleScratch.clear();
     for (auto it = m_activeCards.cbegin(); it != m_activeCards.cend(); ++it) {
-        const uint32_t idx = it.key();
-        if (idx >= m_seenScratch.size() || m_seenScratch[idx] == 0) {
-            m_toRecycleScratch.push_back(idx);
+        if (it.key() >= m_seenScratch.size() || m_seenScratch[it.key()] == 0) {
+            m_toRecycleScratch.push_back(it.key());
         }
     }
-    for (uint32_t idx : m_toRecycleScratch) {
-        recycleItem(m_activeCards.take(idx));
-    }
+    for (uint32_t idx : m_toRecycleScratch) recycleItem(m_activeCards.take(idx).item);
 
-    // 2) 更新可见卡片位置或从回收池挂载新进入卡片
+    // 使用 ActiveCardSlot.inViewport 缓存避免热滚动循环内调用 QMetaProperty::read
     for (uint32_t idx : m_visibleScratch) {
         const LayoutCard& card = cards[idx];
         const bool inVp = (static_cast<double>(card.y + card.h) > visTop) &&
                           (static_cast<double>(card.y) < visBottom);
-        auto it = m_activeCards.constFind(idx);
-        if (it != m_activeCards.cend()) {
-            QQuickItem* item = it.value();
-            item->setY(static_cast<double>(card.y) + m_topPadding - m_scrollY);
+        if (auto it = m_activeCards.find(idx); it != m_activeCards.end()) {
+            QQuickItem* item = it.value().item;
             if (forceUpdateGeometry) {
-                item->setX(static_cast<double>(card.x));
-                item->setWidth(static_cast<double>(card.w));
-                item->setHeight(static_cast<double>(card.h));
+                setCardGeometry(item, card);
                 applyCardData(item, card);
-            } else if (readCardProp(item, m_cardProps.cardInViewport, "cardInViewport").toBool() != inVp) {
-                writeCardProp(item, m_cardProps.cardInViewport, "cardInViewport", inVp);
+                it.value().inViewport = inVp;
+            } else {
+                item->setY(static_cast<double>(card.y) + m_topPadding - m_scrollY);
+                if (it.value().inViewport != inVp) {
+                    it.value().inViewport = inVp;
+                    writeCardProp(item, CardProp::InViewport, inVp);
+                }
             }
-        } else {
-            QQuickItem* item = acquireCardItem(card);
-            if (item != nullptr) {
-                m_activeCards.insert(idx, item);
+        } else if (QQuickItem* item = acquireCardItem(card); item) {
+            if (auto oldIt = m_activeCards.find(idx); oldIt != m_activeCards.end()) {
+                recycleItem(oldIt.value().item);
+                oldIt.value() = ActiveCardSlot{item, inVp};
+            } else {
+                m_activeCards.insert(idx, ActiveCardSlot{item, inVp});
             }
         }
         m_seenScratch[idx] = 0;
     }
 
     m_lastSyncMs = static_cast<double>(totalTimer.nsecsElapsed()) / 1'000'000.0;
-    if (m_freePool.size() > 4) {
-        m_poolTrimTimer.start();
-    }
-    emit poolMetricsChanged();
+    if (m_freePool.size() > 4) m_poolTrimTimer.start();
+    emitPoolMetricsIfChanged();
 }
 
 QQuickItem* MasonryViewportItem::acquireCardItem(const LayoutCard& card) {
-    if (!m_freePool.empty()) {
-        QQuickItem* item = m_freePool.back();
+    QQuickItem* item = nullptr;
+    const bool fromPool = !m_freePool.empty();
+    if (fromPool) {
+        item = m_freePool.back();
         m_freePool.pop_back();
-        item->setX(static_cast<double>(card.x));
-        item->setY(static_cast<double>(card.y) + m_topPadding - m_scrollY);
-        item->setWidth(static_cast<double>(card.w));
-        item->setHeight(static_cast<double>(card.h));
-        applyCardData(item, card);
-        item->setVisible(true);
-        return item;
+    } else {
+        QObject* rawObj = m_cardDelegate->beginCreate(qmlContext(this));
+        item = qobject_cast<QQuickItem*>(rawObj);
+        if (!item) {
+            delete rawObj;
+            m_cardDelegate->completeCreate();
+            return nullptr;
+        }
+        item->setParent(this);
+        item->setParentItem(this);
     }
-
-    QQmlContext* ctx = qmlContext(this);
-    QObject* rawObj = m_cardDelegate->beginCreate(ctx);
-    auto* item = qobject_cast<QQuickItem*>(rawObj);
-    if (item == nullptr) {
-        delete rawObj;
-        m_cardDelegate->completeCreate();
-        return nullptr;
-    }
-
-    item->setParent(this);
-    item->setParentItem(this);
-    item->setX(static_cast<double>(card.x));
-    item->setY(static_cast<double>(card.y) + m_topPadding - m_scrollY);
-    item->setWidth(static_cast<double>(card.w));
-    item->setHeight(static_cast<double>(card.h));
+    setCardGeometry(item, card);
     applyCardData(item, card);
-    m_cardDelegate->completeCreate();
+    if (!fromPool) m_cardDelegate->completeCreate();
     item->setVisible(true);
     return item;
 }
 
 void MasonryViewportItem::applyCardData(QQuickItem* item, const LayoutCard& card) {
     ensureCardPropCache(item);
+    auto set = [&](CardProp p, const QVariant& v) { writeCardProp(item, p, v); };
     const int idx = static_cast<int>(card.itemIndex);
     const double visTop = m_scrollY - m_topPadding;
-    const double visBottom = visTop + height();
     const bool inVp = (static_cast<double>(card.y + card.h) > visTop) &&
-                      (static_cast<double>(card.y) < visBottom);
-    const QString nextUrl =
-        m_controller != nullptr ? m_controller->thumbnailUrlForIndex(card.itemIndex) : QString();
-    const bool urlChanged =
-        (readCardProp(item, m_cardProps.cardImageUrl, "cardImageUrl").toString() != nextUrl) ||
-        readCardProp(item, m_cardProps.cardHydrating, "cardHydrating").toBool();
-    if (urlChanged) {
-        writeCardProp(item, m_cardProps.cardHydrating, "cardHydrating", true);
-    }
-    writeCardProp(item, m_cardProps.cardIndex, "cardIndex", idx);
-    writeCardProp(item, m_cardProps.cardFooterHeight, "cardFooterHeight",
-                  m_buffer ? m_buffer->footerHeight() : 44.0);
-    writeCardProp(item, m_cardProps.isHovered, "isHovered", idx == m_hoveredIndex);
-    writeCardProp(item, m_cardProps.isCheckboxHovered, "isCheckboxHovered",
-                  idx == m_hoveredCheckboxIndex);
-    writeCardProp(item, m_cardProps.isSelected, "isSelected", m_selectedIndices.contains(idx));
-    writeCardProp(item, m_cardProps.cardInViewport, "cardInViewport", inVp);
-    writeCardProp(item, m_cardProps.cardLodSettled, "cardLodSettled", m_lodSettled);
-    writeCardProp(item, m_cardProps.cardFastScrolling, "cardFastScrolling", m_fastScrolling);
-    if (m_controller != nullptr) {
-        writeCardProp(item, m_cardProps.cardTitle, "cardTitle",
-                      m_controller->cardTitleForIndex(card.itemIndex));
-        writeCardProp(item, m_cardProps.cardSubtitle, "cardSubtitle",
-                      m_controller->cardSubtitleForIndex(card.itemIndex));
-        writeCardProp(item, m_cardProps.cardOffline, "cardOffline",
-                      m_controller->cardOfflineForIndex(card.itemIndex));
-        writeCardProp(item, m_cardProps.cardAssetId, "cardAssetId",
-                      m_controller->cardAssetIdForIndex(card.itemIndex));
-        writeCardProp(item, m_cardProps.cardHdrType, "cardHdrType",
-                      m_controller->cardHdrTypeForIndex(card.itemIndex));
-        writeCardProp(item, m_cardProps.cardRating, "cardRating",
-                      m_controller->cardRatingForIndex(card.itemIndex));
-        writeCardProp(item, m_cardProps.cardExt, "cardExt",
-                      m_controller->cardExtForIndex(card.itemIndex));
-        writeCardProp(item, m_cardProps.cardColors, "cardColors",
-                      m_controller->cardColorsForIndex(card.itemIndex));
-        writeCardProp(item, m_cardProps.cardThumbRevision, "cardThumbRevision",
-                      m_controller->cardThumbRevisionForIndex(card.itemIndex));
-        writeCardProp(item, m_cardProps.cardNaturalWidth, "cardNaturalWidth",
-                      m_controller->cardNaturalWidthForIndex(card.itemIndex));
-        writeCardProp(item, m_cardProps.cardNaturalHeight, "cardNaturalHeight",
-                      m_controller->cardNaturalHeightForIndex(card.itemIndex));
-        writeCardProp(item, m_cardProps.cardImageUrl, "cardImageUrl", nextUrl);
-    } else {
-        writeCardProp(item, m_cardProps.cardTitle, "cardTitle", QString());
-        writeCardProp(item, m_cardProps.cardSubtitle, "cardSubtitle", QString());
-        writeCardProp(item, m_cardProps.cardOffline, "cardOffline", false);
-        writeCardProp(item, m_cardProps.cardAssetId, "cardAssetId", QString());
-        writeCardProp(item, m_cardProps.cardHdrType, "cardHdrType", QString());
-        writeCardProp(item, m_cardProps.cardRating, "cardRating", 0);
-        writeCardProp(item, m_cardProps.cardExt, "cardExt", QString());
-        writeCardProp(item, m_cardProps.cardColors, "cardColors", QStringList());
-        writeCardProp(item, m_cardProps.cardThumbRevision, "cardThumbRevision", 1);
-        writeCardProp(item, m_cardProps.cardNaturalWidth, "cardNaturalWidth", 0);
-        writeCardProp(item, m_cardProps.cardNaturalHeight, "cardNaturalHeight", 0);
-        writeCardProp(item, m_cardProps.cardImageUrl, "cardImageUrl", QString());
-    }
-    if (urlChanged) {
-        writeCardProp(item, m_cardProps.cardHydrating, "cardHydrating", false);
-    }
+                      (static_cast<double>(card.y) < visTop + height());
+    const MasonrySourceBase* c = m_controller.data();
+    const uint32_t ci = card.itemIndex;
+    const QString nextUrl = c ? c->thumbnailUrlForIndex(ci) : QString();
+    const bool urlChanged = (readCardProp(item, CardProp::ImageUrl).toString() != nextUrl) ||
+                            readCardProp(item, CardProp::Hydrating).toBool();
+    if (urlChanged) set(CardProp::Hydrating, true);
+
+    set(CardProp::Index, idx);
+    set(CardProp::FooterHeight, m_buffer ? m_buffer->footerHeight() : 44.0);
+    set(CardProp::IsHovered, idx == m_hoveredIndex);
+    set(CardProp::IsSelected, m_selectedIndices.contains(idx));
+    set(CardProp::InViewport, inVp);
+    set(CardProp::LodSettled, m_lodSettled);
+    set(CardProp::FastScrolling, m_fastScrolling);
+    set(CardProp::Title, c ? c->cardTitleForIndex(ci) : QString());
+    set(CardProp::Subtitle, c ? c->cardSubtitleForIndex(ci) : QString());
+    set(CardProp::Offline, c ? c->cardOfflineForIndex(ci) : false);
+    set(CardProp::AssetId, c ? c->cardAssetIdForIndex(ci) : QString());
+    set(CardProp::HdrType, c ? c->cardHdrTypeForIndex(ci) : QString());
+    set(CardProp::ColorBadge, c ? c->cardColorBadgeForIndex(ci) : QString());
+    set(CardProp::Rating, c ? c->cardRatingForIndex(ci) : 0);
+    set(CardProp::Ext, c ? c->cardExtForIndex(ci) : QString());
+    set(CardProp::Colors, c ? c->cardColorsForIndex(ci) : QStringList());
+    set(CardProp::ThumbRevision, c ? c->cardThumbRevisionForIndex(ci) : 1);
+    set(CardProp::NaturalWidth, c ? c->cardNaturalWidthForIndex(ci) : 0);
+    set(CardProp::NaturalHeight, c ? c->cardNaturalHeightForIndex(ci) : 0);
+    set(CardProp::ImageUrl, nextUrl);
+
+    if (urlChanged) set(CardProp::Hydrating, false);
 }
 
-void MasonryViewportItem::updateActiveCardsLodState() {
+void MasonryViewportItem::broadcastActiveCardProp(CardProp prop, const QVariant& value) {
     for (auto it = m_activeCards.cbegin(); it != m_activeCards.cend(); ++it) {
-        if (it.value() != nullptr) {
-            ensureCardPropCache(it.value());
-            writeCardProp(it.value(), m_cardProps.cardLodSettled, "cardLodSettled", m_lodSettled);
+        if (it.value().item) {
+            ensureCardPropCache(it.value().item);
+            writeCardProp(it.value().item, prop, value);
         }
     }
 }
 
-void MasonryViewportItem::updateActiveCardsFastScrollState() {
-    for (auto it = m_activeCards.cbegin(); it != m_activeCards.cend(); ++it) {
-        if (it.value() != nullptr) {
-            ensureCardPropCache(it.value());
-            writeCardProp(it.value(), m_cardProps.cardFastScrolling, "cardFastScrolling",
-                          m_fastScrolling);
-        }
-    }
-}
-
-void MasonryViewportItem::updateCardInteractionFlag(int itemIndex, const char* propName,
-                                                    bool value) {
-    if (itemIndex < 0) {
-        return;
-    }
-    auto it = m_activeCards.constFind(static_cast<uint32_t>(itemIndex));
-    if (it != m_activeCards.cend() && it.value() != nullptr) {
-        ensureCardPropCache(it.value());
-        if (std::strcmp(propName, "isHovered") == 0) {
-            writeCardProp(it.value(), m_cardProps.isHovered, propName, value);
-        } else if (std::strcmp(propName, "isCheckboxHovered") == 0) {
-            writeCardProp(it.value(), m_cardProps.isCheckboxHovered, propName, value);
-        } else {
-            it.value()->setProperty(propName, value);
-        }
+void MasonryViewportItem::updateCardInteractionFlag(int itemIndex, CardProp prop, bool value) {
+    if (itemIndex < 0) return;
+    if (const auto it = m_activeCards.constFind(static_cast<uint32_t>(itemIndex));
+        it != m_activeCards.cend() && it.value().item) {
+        ensureCardPropCache(it.value().item);
+        writeCardProp(it.value().item, prop, value);
     }
 }
 
 void MasonryViewportItem::trimFreePool(size_t targetSize) {
-    if (m_freePool.size() <= targetSize) {
-        return;
-    }
+    if (m_freePool.size() <= targetSize) return;
     while (m_freePool.size() > targetSize) {
         delete m_freePool.back();
         m_freePool.pop_back();
     }
+    m_lastReportedActiveCount = static_cast<int>(m_activeCards.size());
+    m_lastReportedFreePoolSize = static_cast<int>(m_freePool.size());
     emit poolMetricsChanged();
 }
 
 void MasonryViewportItem::releaseAllCards() {
     m_poolTrimTimer.stop();
-    for (auto it = m_activeCards.begin(); it != m_activeCards.end(); ++it) {
-        delete it.value();
-    }
+    m_layoutTransitionArmed = false;
+    m_layoutTransitionActive = false;
+    m_transitionStartRects.clear();
+    m_transitionFromBuffer.reset();
+    for (auto it = m_activeCards.begin(); it != m_activeCards.end(); ++it) delete it.value().item;
     m_activeCards.clear();
-    for (QQuickItem* item : m_freePool) {
-        delete item;
-    }
+    for (QQuickItem* item : m_freePool) delete item;
     m_freePool.clear();
+    m_lastReportedActiveCount = 0;
+    m_lastReportedFreePoolSize = 0;
 }
 
 }  // namespace miaopic

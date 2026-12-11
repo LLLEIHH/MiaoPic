@@ -1,13 +1,12 @@
 //! Step 2.1 Sidecar 进程隔离插件体系真实进程集成测试。
 //!
 //! 覆盖：
-//! 1. 清单发现（`plugins-official/` 两款官方插件）与可执行 Sidecar 路径解析；
+//! 1. 清单发现（`plugins-official/` 官方插件）与可执行 Sidecar 路径解析；
 //! 2. 真实 `miaopic-plugin-sidecar.exe` 进程解析含 Stable Diffusion A1111 PNG Info 的样本并落库；
-//! 3. ImageMagick Tier 2 状态诊断动作；
-//! 4. 权限矩阵拦截（缺少 `meta:write` 时宿主拒绝写入）；
-//! 5. 超时熔断（`__test_hang` 在 300ms 强杀隔离进程树）；
-//! 6. 崩溃隔离（`__test_crash` 非零退出不影响宿主进程）；
-//! 7. 插件数据一键清理（`plugin_kv` + `plugin_asset_meta` 归零）。
+//! 3. 权限矩阵拦截（缺少 `meta:write` 时宿主拒绝写入）；
+//! 4. 超时熔断（`__test_hang` 在 300ms 强杀隔离进程树）；
+//! 5. 崩溃隔离（`__test_crash` 非零退出不影响宿主进程）；
+//! 6. 插件数据一键清理（`plugin_kv` + `plugin_asset_meta` 归零）。
 
 use std::ffi::CStr;
 use std::fs;
@@ -79,7 +78,7 @@ fn write_png_with_a1111_params(path: &Path, params_text: &str) {
 }
 
 #[test]
-fn step21_sidecar_exif_ai_magick_permissions_timeout_crash_and_cleanup() {
+fn step21_sidecar_exif_ai_permissions_timeout_crash_and_cleanup() {
     let _serial = crate::step12_tests::SERIAL.lock().unwrap();
     let bin_dir = find_sidecar_bin_dir();
     let has_bin = bin_dir.join("miaopic-plugin-sidecar.exe").is_file()
@@ -137,7 +136,7 @@ fn step21_sidecar_exif_ai_magick_permissions_timeout_crash_and_cleanup() {
     let (lc, lp, lm) = take_json(plugin_ops::plugin_list_sync(&list_req, Some(&db_path)));
     assert_eq!(lc, MiaoFfiErrorCode::Ok, "plugin_list: {lm}");
     let plugins = lp["plugins"].as_array().unwrap();
-    assert_eq!(plugins.len(), 2, "应发现 2 款官方插件");
+    assert_eq!(plugins.len(), 1, "应发现 1 款官方插件");
     assert!(plugins.iter().all(|p| p["entryResolved"] == true));
 
     // 2. 在隔离 Sidecar 进程运行 EXIF/AI 解析并校验落库元数据
@@ -162,20 +161,7 @@ fn step21_sidecar_exif_ai_magick_permissions_timeout_crash_and_cleanup() {
     assert!(items.iter().any(|i| i["metaKey"] == "ai.steps" && i["numValue"] == 28.0));
     assert!(items.iter().any(|i| i["metaKey"] == "ai.prompt"));
 
-    // 3. 运行 ImageMagick Tier 2 诊断插件
-    let run_im = json!({
-        "pluginId": "miaopic.format-imagemagick",
-        "actionId": "im-diagnose",
-        "assetIds": ["asset_ai_1"],
-        "officialDirs": [official_dir.to_string_lossy()],
-        "binDirs": [bin_dir.to_string_lossy()],
-    })
-    .to_string();
-    let (ic, ip, im) = take_json(plugin_ops::plugin_run_action_sync(Some(&db_path), &run_im));
-    assert_eq!(ic, MiaoFfiErrorCode::Ok, "run_im failed: {im}");
-    assert_eq!(ip["ok"], true);
-
-    // 4. 权限矩阵校验：构造只带 library:read 的第三方插件尝试写元数据 -> 必被拒绝
+    // 3. 权限矩阵校验：构造只带 library:read 的第三方插件尝试写元数据 -> 必被拒绝
     //    同时验证第三方插件不得回退借用宿主 binDirs，必须自带插件目录内的可执行文件。
     let user_plugins = tmp.path().join("user-plugins");
     let ro_plugin = user_plugins.join("thirdparty.readonly");

@@ -98,20 +98,22 @@ Item {
             antialiasing: true
             visible: false
             layer.enabled: root.blurActive
+            // 掩码仅需单通道 Alpha，相比默认 RGBA8 削减 75% FBO 显存与带宽
+            layer.format: ShaderEffectSource.Alpha
             layer.smooth: true
         }
 
         MultiEffect {
             visible: root.blurActive
             anchors.fill: parent
-            source: backdropCapture
+            source: root.blurActive ? backdropCapture : null
             autoPaddingEnabled: false
             blurEnabled: true
             blurMax: Theme.glassBlurMax
             blur: Theme.glassBlurStrength
             saturation: Theme.glassSaturation
             maskEnabled: true
-            maskSource: glassMask
+            maskSource: root.blurActive ? glassMask : null
             maskThresholdMin: 0.5
             maskSpreadAtMin: 0.5
         }

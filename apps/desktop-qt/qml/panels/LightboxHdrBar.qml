@@ -19,35 +19,37 @@ Item {
     property bool hdrDisplayActive: false
     property bool simulateSdr: false
     property string displayStatusLabel: "SDR 显示器"
+    property string colorBadge: ""
+    property bool softProofEnabled: false
+    property int softProofIntent: 0
+    property bool softProofAvailable: false
+    property string softProofProfileName: ""
 
     readonly property bool hovered: hdrHover.hovered
+    readonly property bool isWideSdrOnly: hdrBar.hdrType === "none" && !hdrBar.isRaw
+    readonly property bool trueHdrActive: hdrBar.hdrDisplayActive && !hdrBar.simulateSdr && !hdrBar.isWideSdrOnly
 
     signal exposureEvEdited(real ev)
     signal resetExposureClicked()
     signal cycleToneMapClicked()
     signal toggleRawDevelopClicked()
     signal toggleSimulateSdrClicked()
+    signal toggleSoftProofClicked()
+    signal cycleSoftProofIntentClicked()
+
+    readonly property var toneMapLabels: ["自动", "AgX", "BT.2390", "ACES", "线性直出"]
 
     function hdrBadgeText(kind: string): string {
         if (kind === "pq") return "HDR · PQ"
         if (kind === "hlg") return "HDR · HLG"
         if (kind === "gain_map") return "HDR · GAIN"
         if (kind === "scene_linear") return hdrBar.isRaw ? "RAW · HDR" : "HDR · LINEAR"
-        return hdrBar.isRaw ? "RAW" : "HDR"
+        if (hdrBar.isRaw) return "RAW"
+        return hdrBar.colorBadge.length > 0 ? (hdrBar.colorBadge + " · FP16") : "广色域 · FP16"
     }
 
-    function toneMapLabel(mode: int): string {
-        if (mode === 1) return "AgX"
-        if (mode === 2) return "BT.2390"
-        if (mode === 3) return "ACES"
-        if (mode === 4) return "线性直出"
-        return "自动"
-    }
-
-    function formatEv(ev: real): string {
-        const sign = ev > 0.005 ? "+" : ""
-        return sign + ev.toFixed(1) + " EV"
-    }
+    function toneMapLabel(mode: int): string { return toneMapLabels[mode] || "自动" }
+    function formatEv(ev: real): string { return (ev > 0.005 ? "+" : "") + ev.toFixed(1) + " EV" }
 
     implicitWidth: capsule.implicitWidth
     implicitHeight: capsule.implicitHeight
@@ -57,7 +59,7 @@ Item {
 
     Rectangle {
         id: capsule
-        implicitWidth: Math.min(920, row.implicitWidth + 20)
+        implicitWidth: Math.min(1060, row.implicitWidth + 20)
         implicitHeight: 34
         radius: Theme.radiusLg
         color: Theme.bgChrome
@@ -77,11 +79,9 @@ Item {
                 implicitWidth: badgeRow.implicitWidth + 12
                 implicitHeight: 22
                 radius: 4
-                color: (hdrBar.hdrDisplayActive && !hdrBar.simulateSdr)
-                    ? Theme.bgHover : Theme.bgElevated
+                color: hdrBar.trueHdrActive ? Theme.bgHover : Theme.bgElevated
                 border.width: 1
-                border.color: (hdrBar.hdrDisplayActive && !hdrBar.simulateSdr)
-                    ? Theme.starActive : Theme.borderStrong
+                border.color: hdrBar.trueHdrActive ? Theme.starActive : Theme.borderStrong
 
                 RowLayout {
                     id: badgeRow
@@ -89,22 +89,17 @@ Item {
                     spacing: 5
 
                     Rectangle {
-                        implicitWidth: 6
-                        implicitHeight: 6
-                        radius: 3
-                        color: (hdrBar.hdrDisplayActive && !hdrBar.simulateSdr)
-                            ? Theme.starActive : Theme.textMuted
+                        implicitWidth: 6; implicitHeight: 6; radius: 3
+                        color: hdrBar.trueHdrActive ? Theme.starActive : Theme.textMuted
                     }
-
                     MText {
-                        text: hdrBar.hdrBadgeText(hdrBar.hdrType)
-                            + (hdrBar.hdrDisplayActive
-                                ? (hdrBar.simulateSdr ? " · 模拟SDR" : " · 真彩输出")
-                                : " · SDR映射")
-                        color: (hdrBar.hdrDisplayActive && !hdrBar.simulateSdr)
-                            ? Theme.starActive : Theme.textSecondary
+                        text: hdrBar.isWideSdrOnly
+                            ? (hdrBar.hdrBadgeText(hdrBar.hdrType) + (hdrBar.softProofEnabled ? " · 软打样" : ""))
+                            : (hdrBar.hdrBadgeText(hdrBar.hdrType)
+                                + (hdrBar.hdrDisplayActive ? (hdrBar.simulateSdr ? " · 模拟SDR" : " · 真彩输出") : " · SDR映射"))
+                        color: hdrBar.trueHdrActive ? Theme.starActive : Theme.textSecondary
                         fontSize: Theme.fontSizeXs
-                        fontWeight: (hdrBar.hdrDisplayActive && !hdrBar.simulateSdr) ? Theme.weightEmphasis : Theme.weightRegular
+                        fontWeight: hdrBar.trueHdrActive ? Theme.weightEmphasis : Theme.weightRegular
                     }
                 }
 
@@ -114,14 +109,12 @@ Item {
                     cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
                     onClicked: hdrBar.toggleSimulateSdrClicked()
                 }
-
                 MTooltip {
                     visible: badgeHover.hovered
                     text: hdrBar.hdrDisplayActive
                         ? (hdrBar.displayStatusLabel + "（点击切换模拟 SDR 对比）")
                         : "当前屏幕未开启系统 HDR，已自动启用 GPU 色调映射"
                 }
-
                 HoverHandler { id: badgeHover }
             }
 
@@ -129,64 +122,41 @@ Item {
                 visible: hdrBar.profileLabel.length > 0
                 Layout.maximumWidth: 168
                 text: hdrBar.profileLabel
-                color: Theme.textSecondary
-                fontSize: Theme.fontSizeXs
-                elideRight: true
+                color: Theme.textSecondary; fontSize: Theme.fontSizeXs; elideRight: true
             }
 
             Rectangle { implicitWidth: 1; implicitHeight: 14; color: Theme.borderSubtle }
 
             // 实时 GPU 曝光滑块（-3.0 EV ~ +3.0 EV）
-            MText {
-                text: "曝光"
-                color: Theme.textMuted
-                fontSize: Theme.fontSizeXs
-            }
+            MText { text: "曝光"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
 
             Slider {
                 id: evSlider
-                implicitWidth: 116
-                implicitHeight: 20
-                from: -3.0
-                to: 3.0
-                stepSize: 0.1
+                implicitWidth: 116; implicitHeight: 20
+                from: -3.0; to: 3.0; stepSize: 0.1
                 value: hdrBar.exposureEv
                 onMoved: hdrBar.exposureEvEdited(value)
 
                 background: Rectangle {
                     x: evSlider.leftPadding
                     y: evSlider.topPadding + evSlider.availableHeight / 2 - height / 2
-                    implicitWidth: 116
-                    implicitHeight: 3
-                    width: evSlider.availableWidth
-                    height: implicitHeight
-                    radius: 2
-                    color: Theme.borderStrong
-
-                    Rectangle {
-                        width: evSlider.visualPosition * parent.width
-                        height: parent.height
-                        radius: 2
-                        color: Theme.accent
-                    }
+                    implicitWidth: 116; implicitHeight: 3
+                    width: evSlider.availableWidth; height: implicitHeight
+                    radius: 2; color: Theme.borderStrong
+                    Rectangle { width: evSlider.visualPosition * parent.width; height: parent.height; radius: 2; color: Theme.accent }
                 }
 
                 handle: Rectangle {
                     x: evSlider.leftPadding + evSlider.visualPosition * (evSlider.availableWidth - width)
                     y: evSlider.topPadding + evSlider.availableHeight / 2 - height / 2
-                    implicitWidth: 12
-                    implicitHeight: 12
-                    radius: 6
+                    implicitWidth: 12; implicitHeight: 12; radius: 6
                     color: evSlider.pressed ? Theme.accent : Theme.textPrimary
-                    border.width: 1
-                    border.color: Theme.bgCanvas
+                    border.width: 1; border.color: Theme.bgCanvas
                 }
             }
 
             MButton {
-                text: hdrBar.formatEv(hdrBar.exposureEv)
-                compact: true
-                variant: "ghost"
+                text: hdrBar.formatEv(hdrBar.exposureEv); compact: true; variant: "ghost"
                 active: Math.abs(hdrBar.exposureEv) > 0.05
                 onClicked: hdrBar.resetExposureClicked()
             }
@@ -196,9 +166,7 @@ Item {
             // 色调映射算子切换（自动 / AgX / BT.2390 / ACES / 线性）
             MButton {
                 text: "映射:" + hdrBar.toneMapLabel(hdrBar.toneMapMode)
-                compact: true
-                variant: "ghost"
-                active: hdrBar.toneMapMode !== 0
+                compact: true; variant: "ghost"; active: hdrBar.toneMapMode !== 0
                 onClicked: hdrBar.cycleToneMapClicked()
             }
 
@@ -206,18 +174,40 @@ Item {
             MButton {
                 visible: hdrBar.isRaw
                 text: hdrBar.rawLinearDevelop ? "RAW 线性显影" : "RAW 机内预览"
-                compact: true
-                variant: "ghost"
-                active: hdrBar.rawLinearDevelop
+                compact: true; variant: "ghost"; active: hdrBar.rawLinearDevelop
                 onClicked: hdrBar.toggleRawDevelopClicked()
             }
 
-            MText {
-                visible: hdrBar.hdrStatus === "loading"
-                text: "解码中…"
-                color: Theme.textMuted
-                fontSize: Theme.fontSizeXs
+            Rectangle { implicitWidth: 1; implicitHeight: 14; color: Theme.borderSubtle }
+
+            // CMYK 印刷软打样实时 3D LUT 切换（0ms 热切，零重解码）
+            MButton {
+                id: softProofBtn
+                text: hdrBar.softProofEnabled ? "软打样:开" : "软打样"
+                compact: true; variant: "ghost"
+                active: hdrBar.softProofEnabled
+                onClicked: hdrBar.toggleSoftProofClicked()
+                MTooltip {
+                    visible: softProofBtn.hovered
+                    text: hdrBar.softProofAvailable
+                        ? ("CMYK 印刷软打样 (" + hdrBar.softProofProfileName + ") · 0ms 3D LUT 实时切换")
+                        : "未检测到双向印刷 CMYK ICC，请到「偏好设置 → 色彩管理」导入本地 .icc/.icm"
+                }
             }
+
+            MButton {
+                id: softProofIntentBtn
+                visible: hdrBar.softProofEnabled
+                text: hdrBar.softProofIntent === 1 ? "相对色度" : "感知意图"
+                compact: true; variant: "ghost"; active: true
+                onClicked: hdrBar.cycleSoftProofIntentClicked()
+                MTooltip {
+                    visible: softProofIntentBtn.hovered
+                    text: "切换软打样渲染意图（感知 / 相对色度）"
+                }
+            }
+
+            MText { visible: hdrBar.hdrStatus === "loading"; text: "解码中…"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
         }
     }
 }

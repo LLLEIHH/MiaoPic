@@ -1,21 +1,13 @@
 #include "controllers/AssetContextController.h"
 
-#include <QCoreApplication>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
-#include <QJsonDocument>
 #include <QJsonObject>
-#include <QMetaObject>
-#include <QPair>
 #include <QPointer>
-#include <QRegularExpression>
-#include <QRunnable>
-#include <QVector>
 
 #include <algorithm>
 
-#include "bridge/BridgeDispatcher.h"
 #include "controllers/AppShellController.h"
 #include "controllers/BoardController.h"
 #include "controllers/EngineController.h"
@@ -26,156 +18,140 @@
 
 namespace miaopic {
 
-void AssetContextController::renameSingle(const QString& assetId, const QString& newName) {
-    if (m_engine == nullptr || !m_engine->ready() || assetId.isEmpty() || newName.trimmed().isEmpty()) {
-        return;
+QVector<QPair<QString, QString>> AssetContextController::collectPreviewTargets(
+    const QStringList& assetIds, qsizetype maxCount) const {
+    QVector<QPair<QString, QString>> targets;
+    if (m_library != nullptr && assetIds.size() <= maxCount) {
+        targets.reserve(assetIds.size());
+        for (const QString& aid : assetIds) {
+            targets.append(
+                {aid, m_library->assetById(aid).value(QStringLiteral("absPath")).toString()});
+        }
     }
+    return targets;
+}
+
+void AssetContextController::invalidatePreviews(const QVector<QPair<QString, QString>>& targets) {
+    if (m_mediaRegistry == nullptr) return;
+    if (!targets.isEmpty()) {
+        for (const auto& pair : targets) {
+            m_mediaRegistry->invalidatePreviewForAsset(QStringLiteral("asset/") + pair.first,
+                                                       pair.second);
+        }
+    } else {
+        m_mediaRegistry->clearPreviewCache();
+    }
+}
+
+void AssetContextController::dispatchRename(const QJsonObject& req, const QString& singleAssetId,
+                                            bool isBatch) {
     const QString dbPath = currentDbPath();
     if (dbPath.isEmpty()) return;
+    const uint64_t epoch = m_library != nullptr ? m_library->libraryEpoch() : 0;
 
-    QJsonObject req;
-    req.insert(QStringLiteral("assetIds"), QJsonArray{assetId});
-    req.insert(QStringLiteral("mode"), QStringLiteral("single"));
-    req.insert(QStringLiteral("newName"), newName.trimmed());
-
-    const QByteArray dbUtf8 = dbPath.toUtf8();
-    const QByteArray reqUtf8 = QJsonDocument(req).toJson(QJsonDocument::Compact);
-    BridgeDispatcher& dispatcher = m_engine->dispatcher();
-
-    const uint64_t reqId = dispatcher.registerRequest(this, [this, assetId](const FfiCallResult& res) {
-        if (!res.isOk()) {
+    FfiAsync::dispatchJson(
+        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_assets_rename_async,
+        [this, epoch]() { return m_library == nullptr || m_library->libraryEpoch() == epoch; },
+        [this, singleAssetId, isBatch](const QJsonObject& obj) {
+            const int renamed = obj.value(QStringLiteral("renamed")).toInt();
+            const QJsonArray errs = obj.value(QStringLiteral("errors")).toArray();
+            const QString errMsg = errs.isEmpty() ? QString() : errs.first().toString();
+            if (renamed > 0) {
+                showToast(isBatch ? QStringLiteral("已批量重命名 %1 项素材").arg(renamed)
+                                  : QStringLiteral("已重命名素材"),
+                          QStringLiteral("ok"));
+                const QJsonArray items = obj.value(QStringLiteral("items")).toArray();
+                if (m_library != nullptr && !m_library->patchAssetsRenamed(items)) {
+                    m_library->notifyDataMutated();
+                }
+                if (!isBatch && m_organize != nullptr &&
+                    m_organize->activeDetailAssetId() == singleAssetId) {
+                    m_organize->loadAssetDetail(singleAssetId);
+                }
+            } else if (!errMsg.isEmpty()) {
+                showToast(errMsg, QStringLiteral("error"));
+            }
+            emit renameCompleted(renamed, errMsg);
+        },
+        [this](const FfiCallResult& res) {
             showToast(res.message, QStringLiteral("error"));
             emit renameCompleted(0, res.message);
-            return;
-        }
-        const QJsonObject obj = QJsonDocument::fromJson(res.payloadJsonUtf8).object();
-        const int renamed = obj.value(QStringLiteral("renamed")).toInt();
-        const QJsonArray errs = obj.value(QStringLiteral("errors")).toArray();
-        QString errMsg;
-        if (!errs.isEmpty()) errMsg = errs.first().toString();
-        if (renamed > 0) {
-            showToast(QStringLiteral("已重命名素材"), QStringLiteral("ok"));
-            const QJsonArray items = obj.value(QStringLiteral("items")).toArray();
-            if (m_library != nullptr && !m_library->patchAssetsRenamed(items)) {
-                m_library->notifyDataMutated();
-            }
-            if (m_organize != nullptr && m_organize->activeDetailAssetId() == assetId) {
-                m_organize->loadAssetDetail(assetId);
-            }
-        } else if (!errMsg.isEmpty()) {
-            showToast(errMsg, QStringLiteral("error"));
-        }
-        emit renameCompleted(renamed, errMsg);
-    });
+        },
+        dbPath.toUtf8().constData(), JsonUtil::toCompact(req).constData());
+}
 
-    const FfiCallResult sub = FfiCallResult::takeRaw(miaopic_assets_rename_async(
-        m_engine->engineHandle().raw(), reqId, dbUtf8.constData(), reqUtf8.constData(),
-        &BridgeDispatcher::onAsyncResult, &dispatcher));
-    if (!sub.isOk()) dispatcher.cancelRequest(reqId);
+bool AssetContextController::rejectIfReadOnly(const QString& msg) {
+    if (m_library != nullptr && m_library->readOnly()) {
+        showToast(msg, QStringLiteral("error"));
+        return true;
+    }
+    return false;
+}
+
+void AssetContextController::renameSingle(const QString& assetId, const QString& newName) {
+    if (m_engine == nullptr || !m_engine->ready() || assetId.isEmpty() ||
+        newName.trimmed().isEmpty()) {
+        return;
+    }
+    if (const QString msg = QStringLiteral("当前素材库处于只读模式，禁止重命名");
+        rejectIfReadOnly(msg)) {
+        emit renameCompleted(0, msg);
+        return;
+    }
+    dispatchRename({{QStringLiteral("assetIds"), QJsonArray{assetId}},
+                    {QStringLiteral("mode"), QStringLiteral("single")},
+                    {QStringLiteral("newName"), newName.trimmed()}},
+                   assetId, false);
 }
 
 void AssetContextController::renameBatch(const QStringList& assetIds, const QString& pattern,
                                          int startIndex) {
     if (m_engine == nullptr || !m_engine->ready() || assetIds.isEmpty()) return;
-    const QString dbPath = currentDbPath();
-    if (dbPath.isEmpty()) return;
-
-    QJsonObject req;
-    req.insert(QStringLiteral("assetIds"), QJsonArray::fromStringList(assetIds));
-    req.insert(QStringLiteral("mode"), QStringLiteral("batch"));
-    req.insert(QStringLiteral("pattern"), pattern.trimmed());
-    req.insert(QStringLiteral("startIndex"), std::max(1, startIndex));
-
-    const QByteArray dbUtf8 = dbPath.toUtf8();
-    const QByteArray reqUtf8 = QJsonDocument(req).toJson(QJsonDocument::Compact);
-    BridgeDispatcher& dispatcher = m_engine->dispatcher();
-
-    const uint64_t reqId = dispatcher.registerRequest(this, [this](const FfiCallResult& res) {
-        if (!res.isOk()) {
-            showToast(res.message, QStringLiteral("error"));
-            emit renameCompleted(0, res.message);
-            return;
-        }
-        const QJsonObject obj = QJsonDocument::fromJson(res.payloadJsonUtf8).object();
-        const int renamed = obj.value(QStringLiteral("renamed")).toInt();
-        const QJsonArray errs = obj.value(QStringLiteral("errors")).toArray();
-        const QString errMsg = errs.isEmpty() ? QString() : errs.first().toString();
-        if (renamed > 0) {
-            showToast(QStringLiteral("已批量重命名 %1 项素材").arg(renamed), QStringLiteral("ok"));
-            const QJsonArray items = obj.value(QStringLiteral("items")).toArray();
-            if (m_library != nullptr && !m_library->patchAssetsRenamed(items)) {
-                m_library->notifyDataMutated();
-            }
-        } else if (!errMsg.isEmpty()) {
-            showToast(errMsg, QStringLiteral("error"));
-        }
-        emit renameCompleted(renamed, errMsg);
-    });
-
-    const FfiCallResult sub = FfiCallResult::takeRaw(miaopic_assets_rename_async(
-        m_engine->engineHandle().raw(), reqId, dbUtf8.constData(), reqUtf8.constData(),
-        &BridgeDispatcher::onAsyncResult, &dispatcher));
-    if (!sub.isOk()) dispatcher.cancelRequest(reqId);
+    if (const QString msg = QStringLiteral("当前素材库处于只读模式，禁止批量重命名");
+        rejectIfReadOnly(msg)) {
+        emit renameCompleted(0, msg);
+        return;
+    }
+    dispatchRename({{QStringLiteral("assetIds"), QJsonArray::fromStringList(assetIds)},
+                    {QStringLiteral("mode"), QStringLiteral("batch")},
+                    {QStringLiteral("pattern"), pattern.trimmed()},
+                    {QStringLiteral("startIndex"), std::max(1, startIndex)}},
+                   {}, true);
 }
 
 void AssetContextController::refreshThumbnails(const QStringList& assetIds) {
-    if (m_engine == nullptr || !m_engine->ready() || assetIds.isEmpty()) return;
+    if (m_engine == nullptr || !m_engine->ready() || assetIds.isEmpty() ||
+        rejectIfReadOnly(QStringLiteral("当前素材库处于只读模式，禁止刷新缩略图与元数据"))) {
+        return;
+    }
     const QString dbPath = currentDbPath();
     const QString cacheRoot = currentCacheRoot();
     if (dbPath.isEmpty() || cacheRoot.isEmpty()) return;
 
+    const uint64_t epoch = m_library != nullptr ? m_library->libraryEpoch() : 0;
+    const auto targets = collectPreviewTargets(assetIds, 16);
     setBusy(true);
-    QJsonObject req;
-    req.insert(QStringLiteral("assetIds"), QJsonArray::fromStringList(assetIds));
-    const QByteArray dbUtf8 = dbPath.toUtf8();
-    const QByteArray cacheUtf8 = cacheRoot.toUtf8();
-    const QByteArray reqUtf8 = QJsonDocument(req).toJson(QJsonDocument::Compact);
-    BridgeDispatcher& dispatcher = m_engine->dispatcher();
 
-    QVector<QPair<QString, QString>> targets;
-    if (m_library != nullptr && assetIds.size() <= 16) {
-        targets.reserve(assetIds.size());
-        for (const QString& aid : assetIds) {
-            const QString absPath =
-                m_library->assetById(aid).value(QStringLiteral("absPath")).toString();
-            targets.append({aid, absPath});
-        }
-    }
-
-    const uint64_t reqId =
-        dispatcher.registerRequest(this, [this, targets](const FfiCallResult& res) {
+    const QJsonObject req{{QStringLiteral("assetIds"), QJsonArray::fromStringList(assetIds)}};
+    FfiAsync::dispatchOrFail(
+        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_assets_refresh_thumbs_async,
+        [this, epoch, targets](const FfiCallResult& res) {
             setBusy(false);
+            if (m_library != nullptr && m_library->libraryEpoch() != epoch) return;
             if (!res.isOk()) {
                 showToast(res.message, QStringLiteral("error"));
                 return;
             }
-            const QJsonObject obj = QJsonDocument::fromJson(res.payloadJsonUtf8).object();
-            const int refreshed = obj.value(QStringLiteral("refreshed")).toInt();
-            if (m_mediaRegistry != nullptr) {
-                if (!targets.isEmpty()) {
-                    for (const auto& pair : targets) {
-                        m_mediaRegistry->invalidatePreviewForAsset(
-                            QStringLiteral("asset/") + pair.first, pair.second);
-                    }
-                } else {
-                    m_mediaRegistry->clearPreviewCache();
-                }
-            }
-            if (m_library != nullptr) {
-                m_library->bumpMediaRevisionAndRefresh();
-            }
+            const int refreshed =
+                JsonUtil::parseObject(res.payloadJsonUtf8).value(QStringLiteral("refreshed")).toInt();
+            invalidatePreviews(targets);
+            if (m_library != nullptr) m_library->bumpMediaRevisionAndRefresh();
             showToast(QStringLiteral("已强制刷新 %1 项缩略图与元数据").arg(refreshed),
                       QStringLiteral("ok"));
             emit refreshCompleted(refreshed);
-        });
-
-    const FfiCallResult sub = FfiCallResult::takeRaw(miaopic_assets_refresh_thumbs_async(
-        m_engine->engineHandle().raw(), reqId, dbUtf8.constData(), cacheUtf8.constData(),
-        reqUtf8.constData(), &BridgeDispatcher::onAsyncResult, &dispatcher));
-    if (!sub.isOk()) {
-        dispatcher.cancelRequest(reqId);
-        setBusy(false);
-    }
+        },
+        [this](const FfiCallResult&) { setBusy(false); }, dbPath.toUtf8().constData(),
+        cacheRoot.toUtf8().constData(), JsonUtil::toCompact(req).constData());
 }
 
 void AssetContextController::findSimilarImages(const QString& assetId, int maxDistance) {
@@ -184,104 +160,83 @@ void AssetContextController::findSimilarImages(const QString& assetId, int maxDi
     const QString cacheRoot = currentCacheRoot();
     if (dbPath.isEmpty() || cacheRoot.isEmpty()) return;
 
+    const uint64_t epoch = m_library != nullptr ? m_library->libraryEpoch() : 0;
     setBusy(true);
-    QJsonObject req;
-    req.insert(QStringLiteral("assetId"), assetId);
-    req.insert(QStringLiteral("maxDistance"), maxDistance);
-    req.insert(QStringLiteral("limit"), 80);
-
-    const QByteArray dbUtf8 = dbPath.toUtf8();
-    const QByteArray cacheUtf8 = cacheRoot.toUtf8();
-    const QByteArray reqUtf8 = QJsonDocument(req).toJson(QJsonDocument::Compact);
-    BridgeDispatcher& dispatcher = m_engine->dispatcher();
-
-    const uint64_t reqId = dispatcher.registerRequest(this, [this](const FfiCallResult& res) {
-        setBusy(false);
-        if (!res.isOk()) {
-            showToast(res.message, QStringLiteral("error"));
-            emit similarSearchCompleted(0, QString());
-            return;
-        }
-        const QJsonObject obj = QJsonDocument::fromJson(res.payloadJsonUtf8).object();
-        const QString targetName = obj.value(QStringLiteral("targetName")).toString();
-        const QJsonArray arr = obj.value(QStringLiteral("assetIds")).toArray();
-        QStringList ids;
-        ids.reserve(arr.size());
-        for (const QJsonValue& v : arr) {
-            if (v.isString()) ids.append(v.toString());
-        }
-        if (ids.isEmpty()) {
-            showToast(QStringLiteral("未找到相似构图素材"), QStringLiteral("info"));
-        } else {
-            if (m_shell != nullptr) m_shell->setActivePage(QStringLiteral("gallery"));
-            if (m_library != nullptr) {
-                m_library->setSimilarFilter(ids, targetName);
+    const QJsonObject req{
+        {QStringLiteral("assetId"), assetId},
+        {QStringLiteral("maxDistance"), maxDistance},
+        {QStringLiteral("limit"), 80},
+    };
+    FfiAsync::dispatchOrFail(
+        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_assets_find_similar_async,
+        [this, epoch](const FfiCallResult& res) {
+            setBusy(false);
+            if (m_library != nullptr && m_library->libraryEpoch() != epoch) return;
+            if (!res.isOk()) {
+                showToast(res.message, QStringLiteral("error"));
+                emit similarSearchCompleted(0, QString());
+                return;
             }
-            showToast(QStringLiteral("pHash 相似图命中 %1 项").arg(ids.size()), QStringLiteral("ok"));
-        }
-        emit similarSearchCompleted(static_cast<int>(ids.size()), targetName);
-    });
-
-    const FfiCallResult sub = FfiCallResult::takeRaw(miaopic_assets_find_similar_async(
-        m_engine->engineHandle().raw(), reqId, dbUtf8.constData(), cacheUtf8.constData(),
-        reqUtf8.constData(), &BridgeDispatcher::onAsyncResult, &dispatcher));
-    if (!sub.isOk()) {
-        dispatcher.cancelRequest(reqId);
-        setBusy(false);
-    }
+            const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
+            const QString targetName = obj.value(QStringLiteral("targetName")).toString();
+            const QStringList ids =
+                JsonUtil::toStringList(obj.value(QStringLiteral("assetIds")).toArray());
+            if (ids.isEmpty()) {
+                showToast(QStringLiteral("未找到相似构图素材"), QStringLiteral("info"));
+            } else {
+                if (m_shell != nullptr) m_shell->setActivePage(QStringLiteral("gallery"));
+                if (m_library != nullptr) m_library->setSimilarFilter(ids, targetName);
+                showToast(QStringLiteral("pHash 相似图命中 %1 项").arg(ids.size()),
+                          QStringLiteral("ok"));
+            }
+            emit similarSearchCompleted(static_cast<int>(ids.size()), targetName);
+        },
+        [this](const FfiCallResult&) { setBusy(false); }, dbPath.toUtf8().constData(),
+        cacheRoot.toUtf8().constData(), JsonUtil::toCompact(req).constData());
 }
 
 void AssetContextController::fetchPrimaryHexThen(const QString& assetId,
                                                  std::function<void(const QString&)> callback) {
-    const QString cached = primaryColorHexForActive(assetId);
-    if (!cached.isEmpty()) {
+    if (const QString cached = primaryColorHexForActive(assetId); !cached.isEmpty()) {
         callback(cached);
         return;
     }
-    if (m_engine == nullptr || !m_engine->ready()) {
-        callback({});
-        return;
-    }
-    const QString dbPath = currentDbPath();
+    const QString dbPath =
+        (m_engine != nullptr && m_engine->ready()) ? currentDbPath() : QString();
     if (dbPath.isEmpty()) {
         callback({});
         return;
     }
-    const QByteArray dbUtf8 = dbPath.toUtf8();
-    const QByteArray aidUtf8 = assetId.toUtf8();
-    BridgeDispatcher& dispatcher = m_engine->dispatcher();
-    const uint64_t reqId =
-        dispatcher.registerRequest([cb = std::move(callback)](const FfiCallResult& res) {
+    // FfiAsync::dispatch 内部经 BridgeDispatcher::registerRequest(this, ...) 带 QPointer 保护，杜绝析构期 UAF
+    FfiAsync::dispatch(
+        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_asset_detail_async,
+        [cb = std::move(callback)](const FfiCallResult& res) {
             if (!res.isOk()) {
                 cb({});
                 return;
             }
-            const QJsonObject obj = QJsonDocument::fromJson(res.payloadJsonUtf8).object();
-            const QJsonArray pals = obj.value(QStringLiteral("palettes")).toArray();
-            const QString hex = pals.isEmpty()
-                                    ? QString()
-                                    : pals.first().toObject().value(QStringLiteral("hex")).toString();
-            cb(hex);
-        });
-    const FfiCallResult sub = FfiCallResult::takeRaw(miaopic_asset_detail_async(
-        m_engine->engineHandle().raw(), reqId, dbUtf8.constData(), aidUtf8.constData(),
-        &BridgeDispatcher::onAsyncResult, &dispatcher));
-    if (!sub.isOk()) {
-        dispatcher.cancelRequest(reqId);
-    }
+            const QJsonArray pals =
+                JsonUtil::parseObject(res.payloadJsonUtf8).value(QStringLiteral("palettes")).toArray();
+            cb(pals.isEmpty() ? QString()
+                              : pals.first().toObject().value(QStringLiteral("hex")).toString());
+        },
+        dbPath.toUtf8().constData(), assetId.toUtf8().constData());
 }
 
 void AssetContextController::searchSimilarColor(const QString& assetId, const QString& knownHex) {
     if (assetId.isEmpty() || m_library == nullptr) return;
-    auto runSearch = [this](const QString& hex) {
+    QPointer<AssetContextController> self(this);
+    auto runSearch = [self](const QString& hex) {
+        if (!self || self->m_library == nullptr) return;
         if (hex.isEmpty()) {
-            showToast(QStringLiteral("该素材尚无主色调数据，可先执行“刷新缩略图”提取"),
-                      QStringLiteral("info"));
+            self->showToast(QStringLiteral("该素材尚无主色调数据，可先执行“刷新缩略图”提取"),
+                            QStringLiteral("info"));
             return;
         }
-        if (m_shell != nullptr) m_shell->setActivePage(QStringLiteral("gallery"));
-        m_library->setSearchQuery(QStringLiteral("A/C=") + hex);
-        showToast(QStringLiteral("已按 CIELAB 主色 %1 检索相近色调").arg(hex), QStringLiteral("ok"));
+        if (self->m_shell != nullptr) self->m_shell->setActivePage(QStringLiteral("gallery"));
+        self->m_library->setSearchQuery(QStringLiteral("A/C=") + hex);
+        self->showToast(QStringLiteral("已按 CIELAB 主色 %1 检索相近色调").arg(hex),
+                        QStringLiteral("ok"));
     };
     if (!knownHex.trimmed().isEmpty()) {
         runSearch(knownHex.trimmed());
@@ -292,12 +247,14 @@ void AssetContextController::searchSimilarColor(const QString& assetId, const QS
 
 void AssetContextController::copyPrimaryColorHex(const QString& assetId, const QString& knownHex) {
     if (assetId.isEmpty() || m_organize == nullptr) return;
-    auto runCopy = [this](const QString& hex) {
+    QPointer<AssetContextController> self(this);
+    auto runCopy = [self](const QString& hex) {
+        if (!self || self->m_organize == nullptr) return;
         if (hex.isEmpty()) {
-            showToast(QStringLiteral("该素材尚无主色调数据"), QStringLiteral("info"));
+            self->showToast(QStringLiteral("该素材尚无主色调数据"), QStringLiteral("info"));
             return;
         }
-        m_organize->copyTextToClipboard(hex, QStringLiteral("主色调 Hex"));
+        self->m_organize->copyTextToClipboard(hex, QStringLiteral("主色调 Hex"));
     };
     if (!knownHex.trimmed().isEmpty()) {
         runCopy(knownHex.trimmed());
@@ -307,132 +264,112 @@ void AssetContextController::copyPrimaryColorHex(const QString& assetId, const Q
 }
 
 void AssetContextController::sendAssetsToBoard(const QString& boardId, const QStringList& assetIds) {
-    if (m_engine == nullptr || !m_engine->ready() || boardId.isEmpty() || assetIds.isEmpty()) return;
+    if (m_engine == nullptr || !m_engine->ready() || boardId.isEmpty() || assetIds.isEmpty() ||
+        rejectIfReadOnly(QStringLiteral("当前素材库处于只读模式，禁止修改白板"))) {
+        return;
+    }
     const QString dbPath = currentDbPath();
     if (dbPath.isEmpty()) return;
 
-    const QByteArray dbUtf8 = dbPath.toUtf8();
-    const QByteArray bidUtf8 = boardId.toUtf8();
-    const QByteArray idsUtf8 =
-        QJsonDocument(QJsonArray::fromStringList(assetIds)).toJson(QJsonDocument::Compact);
-    BridgeDispatcher& dispatcher = m_engine->dispatcher();
-
-    const uint64_t reqId = dispatcher.registerRequest(this, [this, boardId](const FfiCallResult& res) {
-        if (!res.isOk()) {
-            showToast(res.message, QStringLiteral("error"));
-            return;
-        }
-        const QJsonObject obj = QJsonDocument::fromJson(res.payloadJsonUtf8).object();
-        const QString name = obj.value(QStringLiteral("boardName")).toString();
-        const int added = obj.value(QStringLiteral("added")).toInt();
-        if (m_library != nullptr) m_library->notifyDataMutated();
-        if (m_board != nullptr && m_board->boardOpen() && m_board->boardId() == boardId) {
-            m_board->openBoard(boardId);
-        }
-        const QString msg = added > 0
-                                ? QStringLiteral("已发送 %1 项到白板「%2」").arg(added).arg(name)
-                                : QStringLiteral("所选素材均已在白板「%1」中").arg(name);
-        showToast(msg, QStringLiteral("ok"));
-        emit boardSentCompleted(boardId, name, added);
-    });
-
-    const FfiCallResult sub = FfiCallResult::takeRaw(miaopic_board_append_assets_async(
-        m_engine->engineHandle().raw(), reqId, dbUtf8.constData(), bidUtf8.constData(),
-        idsUtf8.constData(), &BridgeDispatcher::onAsyncResult, &dispatcher));
-    if (!sub.isOk()) dispatcher.cancelRequest(reqId);
+    const uint64_t epoch = m_library != nullptr ? m_library->libraryEpoch() : 0;
+    FfiAsync::dispatchJson(
+        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_board_append_assets_async,
+        [this, epoch]() { return m_library == nullptr || m_library->libraryEpoch() == epoch; },
+        [this, boardId](const QJsonObject& obj) {
+            const QString name = obj.value(QStringLiteral("boardName")).toString();
+            const int added = obj.value(QStringLiteral("added")).toInt();
+            if (m_library != nullptr) m_library->notifyDataMutated();
+            if (m_board != nullptr && m_board->boardOpen() && m_board->boardId() == boardId) {
+                m_board->openBoard(boardId);
+            }
+            showToast(added > 0 ? QStringLiteral("已发送 %1 项到白板「%2」").arg(added).arg(name)
+                                : QStringLiteral("所选素材均已在白板「%1」中").arg(name),
+                      QStringLiteral("ok"));
+            emit boardSentCompleted(boardId, name, added);
+        },
+        [this](const FfiCallResult& res) { showToast(res.message, QStringLiteral("error")); },
+        dbPath.toUtf8().constData(), boardId.toUtf8().constData(),
+        JsonUtil::toCompact(QJsonArray::fromStringList(assetIds)).constData());
 }
 
 void AssetContextController::createBoardAndSendAssets(const QString& boardName,
                                                       const QStringList& assetIds) {
-    if (m_board == nullptr || assetIds.isEmpty()) return;
-    const QString clean = boardName.trimmed().isEmpty() ? QStringLiteral("灵感白板") : boardName.trimmed();
-    if (m_pendingBoardSendConn) {
+    if (m_board == nullptr || assetIds.isEmpty() ||
+        rejectIfReadOnly(QStringLiteral("当前素材库处于只读模式，禁止创建白板"))) {
+        return;
+    }
+    const QString clean =
+        boardName.trimmed().isEmpty() ? QStringLiteral("灵感白板") : boardName.trimmed();
+    auto disconnectPending = [this]() {
         QObject::disconnect(m_pendingBoardSendConn);
-    }
-    if (m_pendingBoardFailConn) {
         QObject::disconnect(m_pendingBoardFailConn);
-    }
+    };
+    disconnectPending();
     m_pendingBoardSendConn = QObject::connect(
         m_board, &BoardController::boardCreated, this,
-        [this, clean, assetIds](const QString& newBoardId, const QString& createdName) {
-            if (createdName != clean) {
-                return;
-            }
-            QObject::disconnect(m_pendingBoardSendConn);
-            QObject::disconnect(m_pendingBoardFailConn);
+        [this, clean, assetIds, disconnectPending](const QString& newBoardId,
+                                                   const QString& createdName) {
+            if (createdName != clean) return;
+            disconnectPending();
             sendAssetsToBoard(newBoardId, assetIds);
         });
     m_pendingBoardFailConn = QObject::connect(
         m_board, &BoardController::boardCreateFailed, this,
-        [this, clean](const QString& failedName) {
-            if (failedName != clean) {
-                return;
-            }
-            QObject::disconnect(m_pendingBoardSendConn);
-            QObject::disconnect(m_pendingBoardFailConn);
+        [clean, disconnectPending](const QString& failedName) {
+            if (failedName == clean) disconnectPending();
         });
     m_board->createBoard(clean, QStringLiteral("dots"), false);
 }
 
 void AssetContextController::moveAssetsToSystemTrash(const QStringList& assetIds) {
-    if (m_library == nullptr || m_organize == nullptr || assetIds.isEmpty()) return;
-    if (m_library->readOnly()) {
-        showToast(QStringLiteral("只读模式禁止删除操作"), QStringLiteral("error"));
+    if (m_library == nullptr || m_organize == nullptr || assetIds.isEmpty() ||
+        rejectIfReadOnly(QStringLiteral("只读模式禁止删除操作"))) {
         return;
     }
-
+    const uint64_t epoch = m_library->libraryEpoch();
     QVector<QPair<QString, QString>> items;
     items.reserve(assetIds.size());
     for (const QString& aid : assetIds) {
-        const QString absPath =
-            m_library->assetById(aid).value(QStringLiteral("absPath")).toString();
-        items.append({aid, absPath});
+        items.append({aid, m_library->assetById(aid).value(QStringLiteral("absPath")).toString()});
     }
-
-    setBusy(true);
-    QPointer<AssetContextController> self(this);
-    QThreadPool* targetPool = m_pool != nullptr ? m_pool : QThreadPool::globalInstance();
-    targetPool->start(QRunnable::create([self, items = std::move(items)]() {
+    struct TrashResult {
         QStringList removableIds;
-        removableIds.reserve(items.size());
         int trashed = 0;
         int errs = 0;
-        for (const auto& pair : items) {
-            const QString& aid = pair.first;
-            const QString& absPath = pair.second;
-            if (!absPath.isEmpty() && QFileInfo::exists(absPath)) {
-                if (QFile::moveToTrash(absPath)) {
-                    ++trashed;
-                    removableIds.append(aid);
+    };
+    setBusy(true);
+    UiAsync::runOnPool(
+        m_pool, this,
+        [items = std::move(items)]() {
+            TrashResult r;
+            r.removableIds.reserve(items.size());
+            for (const auto& [aid, absPath] : items) {
+                if (!absPath.isEmpty() && QFileInfo::exists(absPath)) {
+                    if (QFile::moveToTrash(absPath)) {
+                        ++r.trashed;
+                        r.removableIds.append(aid);
+                    } else {
+                        ++r.errs;
+                    }
                 } else {
-                    ++errs;
+                    r.removableIds.append(aid);
                 }
-            } else {
-                removableIds.append(aid);
             }
-        }
-        QObject* dispatcher = QCoreApplication::instance();
-        if (dispatcher == nullptr) {
-            return;
-        }
-        QMetaObject::invokeMethod(
-            dispatcher,
-            [self, removableIds = std::move(removableIds), trashed, errs]() {
-                if (!self) return;
-                self->setBusy(false);
-                if (!removableIds.isEmpty() && self->m_organize != nullptr) {
-                    self->m_organize->removeAssets(removableIds, QStringLiteral("index_only"));
-                }
-                self->showToast(
-                    errs == 0
-                        ? QStringLiteral("已将 %1 个原文件移入系统回收站并清除索引").arg(trashed)
-                        : QStringLiteral("移入系统回收站 %1 项，失败 %2 项（失败项已保留索引）")
-                              .arg(trashed)
-                              .arg(errs),
-                    errs == 0 ? QStringLiteral("ok") : QStringLiteral("error"));
-            },
-            Qt::QueuedConnection);
-    }));
+            return r;
+        },
+        [this, epoch](TrashResult r) {
+            setBusy(false);
+            if (m_library == nullptr || m_library->libraryEpoch() != epoch) return;
+            if (!r.removableIds.isEmpty() && m_organize != nullptr) {
+                m_organize->removeAssets(r.removableIds, QStringLiteral("index_only"));
+            }
+            showToast(r.errs == 0
+                          ? QStringLiteral("已将 %1 个原文件移入系统回收站并清除索引").arg(r.trashed)
+                          : QStringLiteral("移入系统回收站 %1 项，失败 %2 项（失败项已保留索引）")
+                                .arg(r.trashed)
+                                .arg(r.errs),
+                      r.errs == 0 ? QStringLiteral("ok") : QStringLiteral("error"));
+        });
 }
 
 QStringList AssetContextController::extensionsForAssetIds(const QStringList& assetIds) const {
@@ -456,7 +393,9 @@ QVariantList AssetContextController::recentBoards(int maxCount) const {
 }
 
 QString AssetContextController::primaryColorHexForActive(const QString& assetId) const {
-    if (m_organize == nullptr || assetId.isEmpty() || m_organize->activeDetailAssetId() != assetId) return {};
+    if (m_organize == nullptr || assetId.isEmpty() || m_organize->activeDetailAssetId() != assetId) {
+        return {};
+    }
     const QVariantList pals = m_organize->activeDetail().value(QStringLiteral("palettes")).toList();
     return pals.isEmpty() ? QString() : pals.first().toMap().value(QStringLiteral("hex")).toString();
 }
@@ -464,9 +403,7 @@ QString AssetContextController::primaryColorHexForActive(const QString& assetId)
 QUrl AssetContextController::parentFolderUrlOfAsset(const QString& assetId) const {
     if (m_library == nullptr || assetId.isEmpty()) return {};
     const QString absPath = m_library->assetById(assetId).value(QStringLiteral("absPath")).toString();
-    if (absPath.isEmpty()) return {};
-    const QFileInfo fi(absPath);
-    return QUrl::fromLocalFile(fi.absolutePath());
+    return absPath.isEmpty() ? QUrl{} : QUrl::fromLocalFile(QFileInfo(absPath).absolutePath());
 }
 
 QUrl AssetContextController::suggestedSaveFileUrl(const QString& assetId,
@@ -485,25 +422,18 @@ QUrl AssetContextController::suggestedSaveFileUrl(const QString& assetId,
     QString stem;
     if (!displayFileName.isEmpty()) {
         const qsizetype dot = displayFileName.lastIndexOf(QLatin1Char('.'));
-        stem = (dot > 0) ? displayFileName.left(dot) : displayFileName;
-        static const QRegularExpression kIllegal(QStringLiteral(R"([\\/:*?"<>|\x00-\x1f])"));
-        stem.replace(kIllegal, QStringLiteral("_"));
-        while (stem.endsWith(QLatin1Char('.')) || stem.endsWith(QLatin1Char(' '))) {
-            stem.chop(1);
-        }
-        stem = stem.trimmed();
+        stem = AppPaths::sanitizeFileComponent(dot > 0 ? displayFileName.left(dot) : displayFileName);
     }
     if (stem.isEmpty()) {
         stem = fi.completeBaseName().isEmpty() ? QStringLiteral("image") : fi.completeBaseName();
     }
-    return QUrl::fromLocalFile(fi.absolutePath() + QLatin1Char('/') + stem + QLatin1Char('.') + cleanExt);
+    return QUrl::fromLocalFile(fi.absolutePath() + QLatin1Char('/') + stem + QLatin1Char('.') +
+                               cleanExt);
 }
 
 void AssetContextController::convertAssetsFormat(const QStringList& assetIds,
                                                  const QVariantMap& options) {
-    if (m_engine == nullptr || !m_engine->ready() || assetIds.isEmpty()) {
-        return;
-    }
+    if (m_engine == nullptr || !m_engine->ready() || assetIds.isEmpty()) return;
     const QString dbPath = currentDbPath();
     const QString cacheRoot = currentCacheRoot();
     if (dbPath.isEmpty() || cacheRoot.isEmpty()) {
@@ -512,64 +442,48 @@ void AssetContextController::convertAssetsFormat(const QStringList& assetIds,
     }
 
     QVariantMap cleanOpts = options;
-    const QString rawOut = cleanOpts.value(QStringLiteral("outputPath")).toString();
-    if (!rawOut.trimmed().isEmpty()) {
+    const bool wantsOverwrite =
+        cleanOpts.value(QStringLiteral("overwriteOriginal")).toBool() ||
+        cleanOpts.value(QStringLiteral("mode")).toString() == QStringLiteral("overwrite");
+    if (const QString msg = QStringLiteral("当前素材库处于只读模式，禁止覆盖原图转换");
+        wantsOverwrite && rejectIfReadOnly(msg)) {
+        emit formatConvertCompleted(0, static_cast<int>(assetIds.size()), msg);
+        return;
+    }
+    if (const QString rawOut = cleanOpts.value(QStringLiteral("outputPath")).toString();
+        !rawOut.trimmed().isEmpty()) {
         cleanOpts.insert(QStringLiteral("outputPath"), normalizePathOrUrl(rawOut));
     }
 
     QJsonObject req = QJsonObject::fromVariantMap(cleanOpts);
     req.insert(QStringLiteral("assetIds"), QJsonArray::fromStringList(assetIds));
 
-    // 记录待覆盖资产旧路径，便于覆盖成功后即时清理预览缓存
-    QVector<QPair<QString, QString>> oldTargets;
-    if (m_library != nullptr && assetIds.size() <= 32) {
-        oldTargets.reserve(assetIds.size());
-        for (const QString& aid : assetIds) {
-            const QString absPath =
-                m_library->assetById(aid).value(QStringLiteral("absPath")).toString();
-            oldTargets.append({aid, absPath});
-        }
-    }
-
+    const uint64_t epoch = m_library != nullptr ? m_library->libraryEpoch() : 0;
+    const auto oldTargets = collectPreviewTargets(assetIds, 32);
     setBusy(true);
-    const QByteArray dbUtf8 = dbPath.toUtf8();
-    const QByteArray cacheUtf8 = cacheRoot.toUtf8();
-    const QByteArray reqUtf8 = QJsonDocument(req).toJson(QJsonDocument::Compact);
-    BridgeDispatcher& dispatcher = m_engine->dispatcher();
 
-    const uint64_t reqId = dispatcher.registerRequest(
-        this, [this, oldTargets](const FfiCallResult& res) {
+    FfiAsync::dispatchOrFail(
+        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_assets_convert_format_async,
+        [this, epoch, oldTargets](const FfiCallResult& res) {
             setBusy(false);
             if (!res.isOk()) {
                 showToast(res.message, QStringLiteral("error"));
                 emit formatConvertCompleted(0, 1, res.message);
                 return;
             }
-            const QJsonObject obj = QJsonDocument::fromJson(res.payloadJsonUtf8).object();
+            const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
             const int converted = obj.value(QStringLiteral("converted")).toInt();
             const int failed = obj.value(QStringLiteral("failed")).toInt();
-            const bool overwritten = obj.value(QStringLiteral("overwritten")).toBool();
             const QString summary = obj.value(QStringLiteral("summary")).toString();
 
-            if (overwritten) {
-                if (m_mediaRegistry != nullptr) {
-                    if (!oldTargets.isEmpty()) {
-                        for (const auto& pair : oldTargets) {
-                            m_mediaRegistry->invalidatePreviewForAsset(
-                                QStringLiteral("asset/") + pair.first, pair.second);
-                        }
-                    } else {
-                        m_mediaRegistry->clearPreviewCache();
-                    }
-                }
-                if (m_library != nullptr) {
-                    m_library->bumpMediaRevisionAndRefresh();
-                }
+            if (obj.value(QStringLiteral("overwritten")).toBool() &&
+                (m_library == nullptr || m_library->libraryEpoch() == epoch)) {
+                invalidatePreviews(oldTargets);
+                if (m_library != nullptr) m_library->bumpMediaRevisionAndRefresh();
                 if (m_organize != nullptr && !m_organize->activeDetailAssetId().isEmpty()) {
                     m_organize->loadAssetDetail(m_organize->activeDetailAssetId());
                 }
             }
-
             if (converted > 0 && failed == 0) {
                 showDockNotice(summary);
                 showToast(summary, QStringLiteral("ok"));
@@ -580,17 +494,14 @@ void AssetContextController::convertAssetsFormat(const QStringList& assetIds,
                           QStringLiteral("error"));
             }
             emit formatConvertCompleted(converted, failed, summary);
-        });
-
-    const FfiCallResult sub = FfiCallResult::takeRaw(miaopic_assets_convert_format_async(
-        m_engine->engineHandle().raw(), reqId, dbUtf8.constData(), cacheUtf8.constData(),
-        reqUtf8.constData(), &BridgeDispatcher::onAsyncResult, &dispatcher));
-    if (!sub.isOk()) {
-        dispatcher.cancelRequest(reqId);
-        setBusy(false);
-        showToast(sub.message, QStringLiteral("error"));
-        emit formatConvertCompleted(0, assetIds.size(), sub.message);
-    }
+        },
+        [this, count = static_cast<int>(assetIds.size())](const FfiCallResult& sub) {
+            setBusy(false);
+            showToast(sub.message, QStringLiteral("error"));
+            emit formatConvertCompleted(0, count, sub.message);
+        },
+        dbPath.toUtf8().constData(), cacheRoot.toUtf8().constData(),
+        JsonUtil::toCompact(req).constData());
 }
 
 }  // namespace miaopic

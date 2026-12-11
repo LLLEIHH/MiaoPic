@@ -174,3 +174,84 @@ fn null_args_and_panic_firewall_are_safe() {
         miaopic_ffi_result_free(panic_res);
     }
 }
+
+#[test]
+fn double_destroy_and_use_after_destroy_return_invalid_args_safely() {
+    unsafe {
+        let mut handle: *mut MiaoEngineHandle = ptr::null_mut();
+        let create_res = miaopic_engine_create(&mut handle);
+        assert_eq!(create_res.code, MiaoFfiErrorCode::Ok);
+        miaopic_ffi_result_free(create_res);
+        assert!(!handle.is_null());
+
+        let d1 = miaopic_engine_destroy(handle);
+        assert_eq!(d1.code, MiaoFfiErrorCode::Ok);
+        miaopic_ffi_result_free(d1);
+
+        // 二次销毁同一令牌必须幂等返回 Ok（不 double-free）
+        let d2 = miaopic_engine_destroy(handle);
+        assert_eq!(d2.code, MiaoFfiErrorCode::Ok);
+        miaopic_ffi_result_free(d2);
+
+        // 销毁后继续调用异步接口必须返回 InvalidArgs（不 UAF）
+        let msg = CString::new("after-destroy").unwrap();
+        let ping_res =
+            miaopic_engine_ping_async(handle, 999, msg.as_ptr(), 0, Some(test_callback), ptr::null_mut());
+        assert_eq!(ping_res.code, MiaoFfiErrorCode::InvalidArgs);
+        miaopic_ffi_result_free(ping_res);
+    }
+}
+
+#[test]
+fn board_commit_patch_monotonic_seq_skips_stale_patch() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let session = miaopic_core::db::LibrarySession::open(
+        miaopic_core::db::OpenOptions::new(tmp.path()),
+    )
+    .unwrap();
+    let db_path = session.db_path().to_path_buf();
+    let board = miaopic_core::board::create_board(session.db().conn(), "SeqTest", None, None).unwrap();
+    session.close().unwrap();
+
+    // 先提交新序号 patchSeq=20（x=200），再模拟晚到的旧序号 patchSeq=10（x=100）
+    let p20 = serde_json::json!({
+        "patchSeq": 20,
+        "viewport": { "x": 200.0, "y": 50.0, "zoom": 1.5 },
+        "upserts": [],
+        "deleteIds": []
+    })
+    .to_string();
+    let p10 = serde_json::json!({
+        "patchSeq": 10,
+        "viewport": { "x": 100.0, "y": 10.0, "zoom": 1.0 },
+        "upserts": [],
+        "deleteIds": []
+    })
+    .to_string();
+
+    let r1 = crate::board_ops::board_commit_patch_sync(&db_path, &board.id, &p20);
+    assert_eq!(r1.code, MiaoFfiErrorCode::Ok);
+    unsafe { miaopic_ffi_result_free(r1) };
+
+    let r2 = crate::board_ops::board_commit_patch_sync(&db_path, &board.id, &p10);
+    assert_eq!(r2.code, MiaoFfiErrorCode::Ok);
+    let r2_payload = unsafe { CStr::from_ptr(r2.payload_json).to_string_lossy().into_owned() };
+    unsafe { miaopic_ffi_result_free(r2) };
+    assert!(
+        r2_payload.contains("\"staleSkipped\":true"),
+        "较旧 patchSeq 必须被标记 staleSkipped，实际: {r2_payload}"
+    );
+
+    let loaded = crate::board_ops::board_load_sync(&db_path, &board.id);
+    assert_eq!(loaded.code, MiaoFfiErrorCode::Ok);
+    let loaded_json: serde_json::Value = unsafe {
+        serde_json::from_str(&CStr::from_ptr(loaded.payload_json).to_string_lossy()).unwrap()
+    };
+    unsafe { miaopic_ffi_result_free(loaded) };
+    assert_eq!(
+        loaded_json["board"]["viewport"]["x"].as_f64(),
+        Some(200.0),
+        "晚到的旧序号补丁不得覆盖较新视口坐标"
+    );
+    miaopic_core::db::pool::evict(&db_path);
+}

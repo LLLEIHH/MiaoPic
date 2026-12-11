@@ -7,13 +7,17 @@ use crate::media::psd::testpsd::PsdBuilder;
 #[test]
 fn rgb8_uses_crate_fast_path() {
     let meta = PsdMeta {
+        is_psb: false,
         width: 10,
         height: 10,
         channels: 3,
         depth: 8,
         mode: PsdMode::Rgb,
         has_alpha: false,
+        layer_count: 0,
+        has_real_merged_data: None,
         embedded_icc: None,
+        embedded_exif: None,
         image_data_offset: 0,
         compression: 0,
     };
@@ -24,13 +28,17 @@ fn rgb8_uses_crate_fast_path() {
 fn cmyk_always_uses_native_path() {
     for depth in [8u16, 16] {
         let meta = PsdMeta {
+            is_psb: false,
             width: 10,
             height: 10,
             channels: 4,
             depth,
             mode: PsdMode::Cmyk,
             has_alpha: false,
+            layer_count: 0,
+            has_real_merged_data: None,
             embedded_icc: None,
+            embedded_exif: None,
             image_data_offset: 0,
             compression: 0,
         };
@@ -42,13 +50,17 @@ fn cmyk_always_uses_native_path() {
 fn sixteen_bit_always_uses_native_path() {
     for mode in [PsdMode::Rgb, PsdMode::Grayscale, PsdMode::Cmyk] {
         let meta = PsdMeta {
+            is_psb: false,
             width: 10,
             height: 10,
             channels: mode.base_channels(),
             depth: 16,
             mode,
             has_alpha: false,
+            layer_count: 0,
+            has_real_merged_data: None,
             embedded_icc: None,
+            embedded_exif: None,
             image_data_offset: 0,
             compression: 0,
         };
@@ -146,12 +158,16 @@ fn empty_input_is_rejected() {
 }
 
 #[test]
-fn psb_is_rejected_with_actionable_message() {
-    let mut psd = PsdBuilder::rgb8(4, 4).build();
-    psd[4..6].copy_from_slice(&2u16.to_be_bytes());
-    let err = decode(&psd).unwrap_err();
+fn psb_native_decode_succeeds_and_unknown_version_is_rejected() {
+    let psb = PsdBuilder::rgb8(4, 4).psb(true).solid(180).build();
+    let out = decode(&psb).expect("PSB v2 应由原生通道解码成功");
+    assert_eq!((out.image.width, out.image.height), (4, 4));
+    assert_eq!(out.image.rgba[0], 180);
+
+    let mut bad = PsdBuilder::rgb8(4, 4).build();
+    bad[4..6].copy_from_slice(&3u16.to_be_bytes());
+    let err = decode(&bad).unwrap_err();
     assert_eq!(err.code(), crate::error::ERR_UNSUPPORTED_FORMAT);
-    assert!(err.to_string().contains("PSB"));
 }
 
 #[test]

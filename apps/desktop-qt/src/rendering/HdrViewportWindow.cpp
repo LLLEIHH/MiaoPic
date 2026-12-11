@@ -16,6 +16,16 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <vector>
+
+#if defined(Q_OS_WIN)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(Q_OS_LINUX) && QT_CONFIG(vulkan)
+#include <QVulkanInstance>
+#endif
 
 #include "providers/MediaRegistry.h"
 #include "rendering/HdrUniformMath.h"
@@ -25,100 +35,156 @@ namespace miaopic {
 namespace {
 
 struct QuadVertex {
-    float x;
-    float y;
-    float u;
-    float v;
+    float x, y, u, v;
 };
 
 QShader loadQsbShader(const QString& resourcePath) {
     QFile f(resourcePath);
-    if (!f.open(QIODevice::ReadOnly)) {
-        return {};
-    }
-    return QShader::fromSerialized(f.readAll());
+    return f.open(QIODevice::ReadOnly) ? QShader::fromSerialized(f.readAll()) : QShader{};
 }
 
-float srgbChannelToLinear(float c) {
-    const float v = std::clamp(c, 0.0f, 1.0f);
-    return (v <= 0.04045f) ? (v / 12.92f) : std::pow((v + 0.055f) / 1.055f, 2.4f);
+float srgbByteToClearChannel(int byteVal, bool scrgbLinear, float sdrScale) {
+    const float v = std::clamp(byteVal / 255.0f, 0.0f, 1.0f);
+    if (!scrgbLinear) return v;
+    const float lin = (v <= 0.04045f) ? (v / 12.92f) : std::pow((v + 0.055f) / 1.055f, 2.4f);
+    return lin * std::max(sdrScale, 1.0f);
 }
 
-/// 计算未截断的线性清屏浮点值 `float[4]`（scRGB 下亮色主题 0xD8 可超过 1.0，与周围 QML 亮灰 UI 亮度完全一致）。
 std::array<float, 4> clearColorLinearForBg(int bgMode, bool scrgbLinear, float sdrScale) {
-    float r = 0x12 / 255.0f;
-    float g = 0x12 / 255.0f;
-    float b = 0x12 / 255.0f;
+    // 严格对齐 Theme.qml 的 lightboxBgDark (#0E0E11) / lightboxBgMid (#808080) / lightboxBgLight (#F5F5F7)
+    int r = 0x0E;
+    int g = 0x0E;
+    int b = 0x11;
     if (bgMode == 1) {
-        r = g = b = 0x2A / 255.0f;
+        r = g = b = 0x80;
     } else if (bgMode == 2) {
-        r = g = b = 0xD8 / 255.0f;
+        r = 0xF5;
+        g = 0xF5;
+        b = 0xF7;
     }
-    if (scrgbLinear) {
-        const float scale = std::max(sdrScale, 1.0f);
-        return {
-            srgbChannelToLinear(r) * scale,
-            srgbChannelToLinear(g) * scale,
-            srgbChannelToLinear(b) * scale,
-            1.0f,
-        };
+    return {srgbByteToClearChannel(r, scrgbLinear, sdrScale),
+            srgbByteToClearChannel(g, scrgbLinear, sdrScale),
+            srgbByteToClearChannel(b, scrgbLinear, sdrScale), 1.0f};
+}
+
+void uploadViewportLut3D(QRhiResourceUpdateBatch* updates, QRhiTexture* tex, const char* data,
+                         int gridSize) {
+    const qsizetype sliceBytes = static_cast<qsizetype>(gridSize) * gridSize * 8;
+    std::vector<QRhiTextureUploadEntry> entries;
+    entries.reserve(static_cast<size_t>(gridSize));
+    for (int z = 0; z < gridSize; ++z) {
+        const QByteArray sliceView = QByteArray::fromRawData(data + z * sliceBytes, sliceBytes);
+        QRhiTextureSubresourceUploadDescription desc(sliceView);
+        desc.setSourceSize(QSize(gridSize, gridSize));
+        desc.setDestinationTopLeft(QPoint(0, 0));
+        desc.setDataStride(static_cast<quint32>(gridSize) * 8u);
+        entries.emplace_back(z, 0, desc);
     }
-    return {r, g, b, 1.0f};
+    QRhiTextureUploadDescription uploadDesc;
+    uploadDesc.setEntries(entries.cbegin(), entries.cend());
+    updates->uploadTexture(tex, uploadDesc);
 }
 
 }  // namespace
 
 HdrViewportWindow::HdrViewportWindow(QWindow* parentWindow) : QWindow(parentWindow) {
     setFlags(Qt::FramelessWindowHint);
-#ifdef Q_OS_WIN
+#if defined(Q_OS_WIN)
     setSurfaceType(QSurface::Direct3DSurface);
+#elif defined(Q_OS_MACOS)
+    setSurfaceType(QSurface::MetalSurface);
+#elif defined(Q_OS_LINUX) && QT_CONFIG(vulkan)
+    setSurfaceType(QSurface::VulkanSurface);
 #else
     setSurfaceType(QSurface::OpenGLSurface);
 #endif
+    // 事件驱动 Headroom 刷新：仅在跨屏移动时查询一次 swapChain->hdrInfo()，绝不逐帧轮询
+    connect(this, &QWindow::screenChanged, this, [this](QScreen*) { refreshSwapChainHdrInfo(); });
 }
 
-HdrViewportWindow::~HdrViewportWindow() {
-    releaseGpuResources();
+void HdrViewportWindow::refreshSwapChainHdrInfo() {
+    if (!m_swapChain || !m_hasSwapChain) return;
+    const QRhiSwapChainHdrInfo info = m_swapChain->hdrInfo();
+    const float rhiMaxNits = (info.limitsType == QRhiSwapChainHdrInfo::LuminanceInNits)
+                                 ? info.limits.luminanceInNits.maxLuminance
+                                 : 0.0f;
+    emit rhiHdrInfoDetected(m_scrgbActive, rhiMaxNits, info.sdrWhiteLevel);
+}
+
+HdrViewportWindow::~HdrViewportWindow() { releaseGpuResources(); }
+
+void HdrViewportWindow::requestUpdateIfActive() {
+    if (m_active && isExposed()) requestUpdate();
 }
 
 void HdrViewportWindow::setPixelBuffer(std::shared_ptr<const HdrPixelBuffer> rgba16fBytes,
                                        QSize imageSize, uint64_t generation) {
+    m_isGainMapDual = false;
+    m_baseRgba8.reset();
+    m_gainMapRgba8.reset();
+    m_gainMapSize = {};
     m_pixelBytes = std::move(rgba16fBytes);
     m_imageSize = imageSize;
     m_pixelGen = generation;
-    if (m_active && isExposed()) {
-        requestUpdate();
-    }
+    requestUpdateIfActive();
+}
+
+void HdrViewportWindow::setGainMapBuffers(std::shared_ptr<const Rgba8Buffer> baseRgba8,
+                                          QSize baseSize,
+                                          std::shared_ptr<const Rgba8Buffer> gainMapRgba8,
+                                          QSize gainMapSize, const GainMapShaderParams& params,
+                                          uint64_t generation) {
+    m_isGainMapDual = true;
+    m_pixelBytes.reset();
+    m_baseRgba8 = std::move(baseRgba8);
+    m_gainMapRgba8 = std::move(gainMapRgba8);
+    m_imageSize = baseSize;
+    m_gainMapSize = gainMapSize;
+    m_gainMapParams = params;
+    m_pixelGen = generation;
+    requestUpdateIfActive();
+}
+
+void HdrViewportWindow::setLutBuffer(std::shared_ptr<const Lut3DBuffer> lut, uint64_t generation,
+                                     bool enabled) {
+    m_lutBuffer = std::move(lut);
+    m_lutGen = generation;
+    m_lutEnabled = enabled && m_lutBuffer && m_lutBuffer->data && m_lutBuffer->gridSize >= 2;
+    requestUpdateIfActive();
 }
 
 void HdrViewportWindow::clearPixelBuffer() {
     m_pixelBytes.reset();
-    m_imageSize = QSize();
+    m_baseRgba8.reset();
+    m_gainMapRgba8.reset();
+    m_isGainMapDual = false;
+    m_uploadedIsRgba8 = false;
+    m_imageSize = {};
+    m_gainMapSize = {};
     m_pixelGen = 0;
     m_uploadedGen = 0;
-    m_uploadedSize = QSize();
+    m_presentedGen = 0;
+    m_exposedPresentedGen = 0;
+    m_uploadedSize = {};
+    m_uploadedGainMapSize = {};
     m_texture.reset();
+    m_gainMapTexture.reset();
     m_srb.reset();
     m_bgSrb.reset();
-    // 保留 m_pipeline 供切图复用（SRB 布局与 RenderPassDesc 不随图片尺寸变化，避免每切一张图重编管线）
 }
 
 void HdrViewportWindow::setImageRect(const QRectF& logicalRect, bool mirrorX, bool mirrorY) {
-    if (m_imageRect == logicalRect && m_mirrorX == mirrorX && m_mirrorY == mirrorY) {
-        return;
-    }
+    if (m_imageRect == logicalRect && m_mirrorX == mirrorX && m_mirrorY == mirrorY) return;
     m_imageRect = logicalRect;
     m_mirrorX = mirrorX;
     m_mirrorY = mirrorY;
     m_vbufDirty = true;
-    if (m_active && isExposed()) {
-        requestUpdate();
-    }
+    requestUpdateIfActive();
 }
 
 void HdrViewportWindow::setRenderParams(float exposureEv, float maxNits, float hdrHeadroom,
                                         int toneMapMode, int hdrKind, float sdrScale,
-                                        bool hdrOutputMode, int bgMode) {
+                                        bool hdrOutputMode, int bgMode, int inputColorSpace) {
     m_exposureEv = exposureEv;
     m_maxNits = maxNits;
     m_hdrHeadroom = hdrHeadroom;
@@ -127,57 +193,56 @@ void HdrViewportWindow::setRenderParams(float exposureEv, float maxNits, float h
     m_sdrScale = sdrScale;
     m_hdrOutputMode = hdrOutputMode;
     m_bgMode = bgMode;
-    if (m_active && isExposed()) {
-        requestUpdate();
-    }
+    m_inputColorSpace = inputColorSpace;
+    requestUpdateIfActive();
 }
 
 void HdrViewportWindow::setViewportActive(bool active, const QRect& parentRelativeGeometry) {
     const bool wasActive = m_active;
     m_active = active;
-
     if (!active || parentRelativeGeometry.width() < 16 || parentRelativeGeometry.height() < 16) {
-        if (isVisible()) {
-            hide();
+        if (isVisible()) hide();
+        if (wasActive || m_rhi || m_swapChain) releaseGpuResources();
+        if (handle() != nullptr) destroy();
+        return;
+    }
+    if (m_rhiFailed) {
+        if (isVisible()) hide();
+        m_active = false;
+        return;
+    }
+    if (geometry() != parentRelativeGeometry) setGeometry(parentRelativeGeometry);
+    if (!isVisible()) {
+        // 先在隐藏状态下创建原生窗口句柄、初始化 scRGB SwapChain、上传纹理并完成首帧 Present，
+        // 避免 Win32 ShowWindow 先弹出空白子窗口再异步等待 exposeEvent 导致的数帧空白闪烁。
+        if (handle() == nullptr) create();
+        renderFrame(/*allowUnexposed=*/true);
+        if (m_rhiFailed) {
+            m_active = false;
+            return;
         }
-        if (wasActive || m_rhi || m_swapChain) {
-            releaseGpuResources();
-        }
-        // 销毁底层 Win32 HWND，彻底释放 DWM 缓存的上一帧 DXGI Flip-Model 表面，
-        // 杜绝下次打开其他 HDR 图片时闪现上一张旧图。
-        if (handle() != nullptr) {
-            destroy();
+        show();
+        if (isExposed() && !hasExposedFrameForCurrent()) {
+            renderFrame(/*allowUnexposed=*/false);
         }
         return;
     }
-
-    if (geometry() != parentRelativeGeometry) {
-        setGeometry(parentRelativeGeometry);
-    }
-    if (!isVisible()) {
-        show();
-    }
-    if (isExposed()) {
-        renderFrame();
-    }
+    if (isExposed()) renderFrame(/*allowUnexposed=*/false);
 }
 
 void HdrViewportWindow::hideForSwitch() {
     m_active = false;
     m_dragging = false;
+    m_vbufDirty = true;
     clearPixelBuffer();
-    if (isVisible()) {
-        hide();
-    }
+    if (isVisible()) hide();
 }
 
 void HdrViewportWindow::exposeEvent(QExposeEvent* event) {
     QWindow::exposeEvent(event);
     if (!isExposed()) {
         m_dragging = false;
-        return;
-    }
-    if (m_active) {
+    } else if (m_active) {
         renderFrame();
     }
 }
@@ -185,29 +250,37 @@ void HdrViewportWindow::exposeEvent(QExposeEvent* event) {
 void HdrViewportWindow::resizeEvent(QResizeEvent* event) {
     QWindow::resizeEvent(event);
     m_vbufDirty = true;
-    if (m_active && isExposed()) {
-        requestUpdate();
-    }
+    requestUpdateIfActive();
 }
 
 bool HdrViewportWindow::event(QEvent* event) {
     if (event->type() == QEvent::UpdateRequest) {
-        if (m_active && isExposed()) {
-            renderFrame();
-        }
+        if (m_active && isExposed()) renderFrame();
         return true;
     }
     if (event->type() == QEvent::FocusOut || event->type() == QEvent::Hide) {
         m_dragging = false;
-    }
-    if (event->type() == QEvent::PlatformSurface) {
-        auto* surfaceEv = static_cast<QPlatformSurfaceEvent*>(event);
-        if (surfaceEv->surfaceEventType() == QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed) {
-            releaseGpuResources();
-        }
+    } else if (event->type() == QEvent::PlatformSurface &&
+               static_cast<QPlatformSurfaceEvent*>(event)->surfaceEventType() ==
+                   QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed) {
+        releaseGpuResources();
     }
     return QWindow::event(event);
 }
+
+#ifdef Q_OS_WIN
+bool HdrViewportWindow::nativeEvent(const QByteArray& eventType, void* message, qintptr* result) {
+    if (eventType == QByteArrayLiteral("windows_generic_MSG") && message != nullptr) {
+        const auto* msg = static_cast<const MSG*>(message);
+        if (msg->message == WM_ERASEBKGND) {
+            // 禁止 Win32 GDI 在 ShowWindow / Resize 时擦除背景，避免与 DXGI scRGB 帧切换冲突产生空白闪帧
+            if (result) *result = 1;
+            return true;
+        }
+    }
+    return QWindow::nativeEvent(eventType, message, result);
+}
+#endif
 
 void HdrViewportWindow::mousePressEvent(QMouseEvent* event) {
     if (event->button() == Qt::LeftButton) {
@@ -222,85 +295,96 @@ void HdrViewportWindow::mouseMoveEvent(QMouseEvent* event) {
     emit pointerActivity();
     if (m_dragging) {
         const QPointF cur = event->position();
-        const QPointF delta = cur - m_lastMousePos;
+        const QPointF d = cur - m_lastMousePos;
         m_lastMousePos = cur;
-        emit dragPanDelta(delta.x(), delta.y());
+        emit dragPanDelta(d.x(), d.y());
     }
     event->accept();
 }
 
 void HdrViewportWindow::mouseReleaseEvent(QMouseEvent* event) {
-    if (event->button() == Qt::LeftButton) {
-        m_dragging = false;
-    }
+    if (event->button() == Qt::LeftButton) m_dragging = false;
     event->accept();
 }
 
 void HdrViewportWindow::mouseDoubleClickEvent(QMouseEvent* event) {
-    if (event->button() == Qt::LeftButton) {
-        emit doubleClicked();
-    }
+    if (event->button() == Qt::LeftButton) emit doubleClicked();
     event->accept();
 }
 
 void HdrViewportWindow::wheelEvent(QWheelEvent* event) {
     emit pointerActivity();
-    const QPointF pos = event->position();
-    emit wheelZoomRequested(pos.x(), pos.y(), static_cast<double>(event->angleDelta().y()));
+    const QPointF p = event->position();
+    emit wheelZoomRequested(p.x(), p.y(), static_cast<double>(event->angleDelta().y()));
     event->accept();
 }
 
 bool HdrViewportWindow::ensureRhiInitialized() {
-    if (m_rhi) {
-        return true;
-    }
-    if (m_rhiFailed) {
-        return false;
-    }
-    // 非真实 Windows 桌面平台（如 CI 的 offscreen）安全跳过原生 D3D 交换链创建
-    if (QGuiApplication::platformName().compare(QStringLiteral("windows"), Qt::CaseInsensitive) !=
-        0) {
-        m_rhiFailed = true;
-        return false;
-    }
-
-#ifdef Q_OS_WIN
-    QRhiD3D11InitParams params;
-    m_rhi.reset(QRhi::create(QRhi::D3D11, &params));
-#endif
-    if (!m_rhi) {
-        m_rhiFailed = true;
-        return false;
-    }
-
-    // 前 4 个顶点：全视口背景清屏 quad；后 4 个顶点：图像区域 quad
-    m_vbuf.reset(m_rhi->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::VertexBuffer,
-                                  sizeof(QuadVertex) * 8));
-    m_ubuf.reset(m_rhi->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer,
-                                  sizeof(HdrUniformBlock)));
-    m_bgUbuf.reset(m_rhi->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer,
-                                    sizeof(HdrUniformBlock)));
-    m_sampler.reset(m_rhi->newSampler(QRhiSampler::Linear, QRhiSampler::Linear, QRhiSampler::None,
-                                      QRhiSampler::ClampToEdge, QRhiSampler::ClampToEdge));
-    if (!m_vbuf->create() || !m_ubuf->create() || !m_bgUbuf->create() || !m_sampler->create()) {
+    if (m_rhi) return true;
+    if (m_rhiFailed) return false;
+    auto failRhi = [this]() {
         releaseGpuResources();
         m_rhiFailed = true;
         return false;
+    };
+    const QString platform = QGuiApplication::platformName().toLower();
+    if (platform == QStringLiteral("offscreen") || platform == QStringLiteral("minimal")) {
+        return failRhi();
+    }
+#if defined(Q_OS_WIN)
+    if (platform == QStringLiteral("windows")) {
+        QRhiD3D11InitParams params;
+        m_rhi.reset(QRhi::create(QRhi::D3D11, &params));
+    }
+#elif defined(Q_OS_MACOS)
+    if (platform == QStringLiteral("cocoa")) {
+        QRhiMetalInitParams params;
+        m_rhi.reset(QRhi::create(QRhi::Metal, &params));
+    }
+#elif defined(Q_OS_LINUX)
+#if QT_CONFIG(vulkan)
+    if (surfaceType() == QSurface::VulkanSurface) {
+        static QVulkanInstance s_vkInst;
+        static const bool s_vkOk = s_vkInst.create();
+        if (s_vkOk) {
+            setVulkanInstance(&s_vkInst);
+            QRhiVulkanInitParams params;
+            params.inst = &s_vkInst;
+            params.window = this;
+            m_rhi.reset(QRhi::create(QRhi::Vulkan, &params));
+        }
+    }
+#endif
+    if (!m_rhi) {
+        QRhiGles2InitParams params;
+        params.window = this;
+        m_rhi.reset(QRhi::create(QRhi::OpenGLES2, &params));
+    }
+#endif
+    if (!m_rhi) return failRhi();
+    m_vbuf.reset(m_rhi->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::VertexBuffer, sizeof(QuadVertex) * 8));
+    m_ubuf.reset(m_rhi->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer, sizeof(HdrUniformBlock)));
+    m_bgUbuf.reset(m_rhi->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer, sizeof(HdrUniformBlock)));
+    m_sampler.reset(m_rhi->newSampler(QRhiSampler::Linear, QRhiSampler::Linear, QRhiSampler::None,
+                                      QRhiSampler::ClampToEdge, QRhiSampler::ClampToEdge));
+    m_lutSampler.reset(m_rhi->newSampler(QRhiSampler::Linear, QRhiSampler::Linear, QRhiSampler::None,
+                                         QRhiSampler::ClampToEdge, QRhiSampler::ClampToEdge,
+                                         QRhiSampler::ClampToEdge));
+    if (!m_vbuf->create() || !m_ubuf->create() || !m_bgUbuf->create() || !m_sampler->create() ||
+        !m_lutSampler->create()) {
+        return failRhi();
     }
     return true;
 }
 
 bool HdrViewportWindow::ensureSwapChainValid() {
-    if (!ensureRhiInitialized()) {
-        return false;
-    }
+    if (!ensureRhiInitialized()) return false;
     if (!m_swapChain) {
         m_swapChain.reset(m_rhi->newSwapChain());
         m_swapChain->setWindow(this);
         const bool scrgbOk = m_swapChain->isFormatSupported(QRhiSwapChain::HDRExtendedSrgbLinear);
         m_scrgbActive = scrgbOk;
-        m_swapChain->setFormat(scrgbOk ? QRhiSwapChain::HDRExtendedSrgbLinear
-                                       : QRhiSwapChain::SDR);
+        m_swapChain->setFormat(scrgbOk ? QRhiSwapChain::HDRExtendedSrgbLinear : QRhiSwapChain::SDR);
         m_renderPassDesc.reset(m_swapChain->newCompatibleRenderPassDescriptor());
         m_swapChain->setRenderPassDescriptor(m_renderPassDesc.get());
         if (!m_swapChain->createOrResize()) {
@@ -308,32 +392,69 @@ bool HdrViewportWindow::ensureSwapChainValid() {
             return false;
         }
         m_hasSwapChain = true;
-
-        // 同步回填 Qt 6 RHI 探测到的显示器 HDR 元数据
-        const QRhiSwapChainHdrInfo info = m_swapChain->hdrInfo();
-        float rhiMaxNits = 0.0f;
-        if (info.limitsType == QRhiSwapChainHdrInfo::LuminanceInNits) {
-            rhiMaxNits = info.limits.luminanceInNits.maxLuminance;
-        }
-        emit rhiHdrInfoDetected(scrgbOk, rhiMaxNits, info.sdrWhiteLevel);
+        refreshSwapChainHdrInfo();
         return true;
     }
-
-    const QSize curPx = m_swapChain->currentPixelSize();
     const QSize surfPx = m_swapChain->surfacePixelSize();
-    if (curPx != surfPx && !surfPx.isEmpty()) {
-        if (!m_swapChain->createOrResize()) {
-            return false;
-        }
+    if (m_swapChain->currentPixelSize() != surfPx && !surfPx.isEmpty() && !m_swapChain->createOrResize()) {
+        return false;
     }
     return m_hasSwapChain;
+}
+
+std::unique_ptr<QRhiShaderResourceBindings> HdrViewportWindow::createSrb(QRhiBuffer* ubuf) {
+    std::unique_ptr<QRhiShaderResourceBindings> srb(m_rhi->newShaderResourceBindings());
+    srb->setBindings({
+        QRhiShaderResourceBinding::uniformBuffer(
+            0, QRhiShaderResourceBinding::VertexStage | QRhiShaderResourceBinding::FragmentStage, ubuf),
+        QRhiShaderResourceBinding::sampledTexture(1, QRhiShaderResourceBinding::FragmentStage,
+                                                  m_texture.get(), m_sampler.get()),
+        QRhiShaderResourceBinding::sampledTexture(2, QRhiShaderResourceBinding::FragmentStage,
+                                                  m_lutTexture.get(), m_lutSampler.get()),
+        QRhiShaderResourceBinding::sampledTexture(3, QRhiShaderResourceBinding::FragmentStage,
+                                                  m_gainMapTexture.get(), m_sampler.get()),
+    });
+    if (!srb->create()) srb.reset();
+    return srb;
+}
+
+bool HdrViewportWindow::ensurePipeline() {
+    if (m_pipeline) return true;
+    const QShader vs = loadQsbShader(QStringLiteral(":/qt/qml/MiaoPic/shaders/hdr_image.vert.qsb"));
+    const QShader fs = loadQsbShader(QStringLiteral(":/qt/qml/MiaoPic/shaders/hdr_image.frag.qsb"));
+    if (!vs.isValid() || !fs.isValid()) return false;
+
+    m_pipeline.reset(m_rhi->newGraphicsPipeline());
+    m_pipeline->setTopology(QRhiGraphicsPipeline::TriangleStrip);
+    m_pipeline->setShaderStages({{QRhiShaderStage::Vertex, vs}, {QRhiShaderStage::Fragment, fs}});
+    QRhiVertexInputLayout layout;
+    layout.setBindings({{sizeof(QuadVertex)}});
+    layout.setAttributes({{0, 0, QRhiVertexInputAttribute::Float2, 0},
+                          {0, 1, QRhiVertexInputAttribute::Float2, sizeof(float) * 2}});
+    m_pipeline->setVertexInputLayout(layout);
+    m_pipeline->setShaderResourceBindings(m_srb.get());
+    m_pipeline->setRenderPassDescriptor(m_renderPassDesc.get());
+
+    QRhiGraphicsPipeline::TargetBlend blend;
+    blend.enable = true;
+    blend.srcColor = blend.srcAlpha = QRhiGraphicsPipeline::One;
+    blend.dstColor = blend.dstAlpha = QRhiGraphicsPipeline::OneMinusSrcAlpha;
+    m_pipeline->setTargetBlends({blend});
+    if (!m_pipeline->create()) {
+        m_pipeline.reset();
+        return false;
+    }
+    return true;
 }
 
 void HdrViewportWindow::releaseGpuResources() {
     m_pipeline.reset();
     m_bgSrb.reset();
     m_srb.reset();
+    m_gainMapTexture.reset();
+    m_lutTexture.reset();
     m_texture.reset();
+    m_lutSampler.reset();
     m_sampler.reset();
     m_bgUbuf.reset();
     m_ubuf.reset();
@@ -341,148 +462,151 @@ void HdrViewportWindow::releaseGpuResources() {
     m_renderPassDesc.reset();
     m_swapChain.reset();
     m_rhi.reset();
-    m_hasSwapChain = false;
-    m_scrgbActive = false;
+    m_hasSwapChain = m_scrgbActive = false;
     m_uploadedGen = 0;
-    m_uploadedSize = QSize();
+    m_presentedGen = 0;
+    m_exposedPresentedGen = 0;
+    m_uploadedIsRgba8 = false;
+    m_uploadedSize = {};
+    m_uploadedGainMapSize = {};
+    m_uploadedLutGen = 0;
+    m_uploadedLutGrid = 0;
     m_vbufDirty = true;
 }
 
-void HdrViewportWindow::renderFrame() {
-    if (!m_active || !isExposed() || !ensureSwapChainValid()) {
-        return;
+bool HdrViewportWindow::renderFrame(bool allowUnexposed) {
+    if (!m_active) return false;
+    if (!allowUnexposed && !isExposed()) return false;
+    if (allowUnexposed && (handle() == nullptr || width() < 16 || height() < 16)) return false;
+    if (!ensureSwapChainValid()) {
+        if (!allowUnexposed || m_rhiFailed) {
+            m_active = false;
+            if (isVisible()) hide();
+            emit viewportFallbackRequired();
+        }
+        return false;
     }
-    if (!m_pixelBytes || m_imageSize.isEmpty()) {
-        return;
-    }
-    const qsizetype expectedBytes =
-        static_cast<qsizetype>(m_imageSize.width()) * m_imageSize.height() * 8;
-    if (m_pixelBytes->byteLength() < expectedBytes) {
-        return;
-    }
-
-    const bool needTexUpload =
-        (!m_texture || m_uploadedGen != m_pixelGen || m_uploadedSize != m_imageSize);
-    if (needTexUpload) {
-        if (!m_texture || m_uploadedSize != m_imageSize) {
-            // 仅重建纹理与 SRB，复用既有 QRhiGraphicsPipeline（SRB 布局一致，消除切图管线卡顿）
-            m_bgSrb.reset();
-            m_srb.reset();
-            m_texture.reset(
-                m_rhi->newTexture(QRhiTexture::RGBA16F, m_imageSize, 1, QRhiTexture::Flags{}));
-            if (!m_texture || !m_texture->create()) {
-                m_texture.reset();
-                return;
-            }
-            m_uploadedSize = m_imageSize;
+    if (m_imageSize.isEmpty()) return false;
+    if (m_isGainMapDual) {
+        if (!m_baseRgba8 || !m_gainMapRgba8 || m_gainMapSize.isEmpty()) return false;
+        if (m_baseRgba8->byteLength() < static_cast<qsizetype>(m_imageSize.width()) * m_imageSize.height() * 4 ||
+            m_gainMapRgba8->byteLength() < static_cast<qsizetype>(m_gainMapSize.width()) * m_gainMapSize.height() * 4) {
+            return false;
+        }
+    } else {
+        if (!m_pixelBytes ||
+            m_pixelBytes->byteLength() < static_cast<qsizetype>(m_imageSize.width()) * m_imageSize.height() * 8) {
+            return false;
         }
     }
 
-    if (!m_srb || !m_bgSrb) {
-        m_srb.reset(m_rhi->newShaderResourceBindings());
-        m_srb->setBindings({
-            QRhiShaderResourceBinding::uniformBuffer(
-                0,
-                QRhiShaderResourceBinding::VertexStage | QRhiShaderResourceBinding::FragmentStage,
-                m_ubuf.get()),
-            QRhiShaderResourceBinding::sampledTexture(
-                1, QRhiShaderResourceBinding::FragmentStage, m_texture.get(), m_sampler.get()),
-        });
-        if (!m_srb->create()) {
-            m_srb.reset();
-            return;
+    const bool needTexUpload = (!m_texture || m_uploadedGen != m_pixelGen ||
+                                m_uploadedSize != m_imageSize || m_uploadedIsRgba8 != m_isGainMapDual);
+    if (needTexUpload && (!m_texture || m_uploadedSize != m_imageSize || m_uploadedIsRgba8 != m_isGainMapDual)) {
+        m_bgSrb.reset();
+        m_srb.reset();
+        const QRhiTexture::Format texFmt = m_isGainMapDual ? QRhiTexture::RGBA8 : QRhiTexture::RGBA16F;
+        m_texture.reset(m_rhi->newTexture(texFmt, m_imageSize, 1, QRhiTexture::Flags{}));
+        if (!m_texture || !m_texture->create()) {
+            m_texture.reset();
+            return false;
         }
-
-        m_bgSrb.reset(m_rhi->newShaderResourceBindings());
-        m_bgSrb->setBindings({
-            QRhiShaderResourceBinding::uniformBuffer(
-                0,
-                QRhiShaderResourceBinding::VertexStage | QRhiShaderResourceBinding::FragmentStage,
-                m_bgUbuf.get()),
-            QRhiShaderResourceBinding::sampledTexture(
-                1, QRhiShaderResourceBinding::FragmentStage, m_texture.get(), m_sampler.get()),
-        });
-        if (!m_bgSrb->create()) {
-            m_bgSrb.reset();
-            return;
-        }
+        m_uploadedSize = m_imageSize;
+        m_uploadedIsRgba8 = m_isGainMapDual;
     }
 
-    if (!m_pipeline) {
-        const QShader vs = loadQsbShader(QStringLiteral(":/qt/qml/MiaoPic/shaders/hdr_image.vert.qsb"));
-        const QShader fs = loadQsbShader(QStringLiteral(":/qt/qml/MiaoPic/shaders/hdr_image.frag.qsb"));
-        if (!vs.isValid() || !fs.isValid()) {
-            return;
+    const QSize desiredGmSize = m_isGainMapDual ? m_gainMapSize : QSize(1, 1);
+    const bool needGmUpload =
+        !m_gainMapTexture || m_uploadedGainMapSize != desiredGmSize || (m_isGainMapDual && needTexUpload);
+    if (needGmUpload && (!m_gainMapTexture || m_uploadedGainMapSize != desiredGmSize)) {
+        m_bgSrb.reset();
+        m_srb.reset();
+        m_gainMapTexture.reset(m_rhi->newTexture(QRhiTexture::RGBA8, desiredGmSize, 1, QRhiTexture::Flags{}));
+        if (!m_gainMapTexture || !m_gainMapTexture->create()) {
+            m_gainMapTexture.reset();
+            return false;
         }
-
-        m_pipeline.reset(m_rhi->newGraphicsPipeline());
-        m_pipeline->setTopology(QRhiGraphicsPipeline::TriangleStrip);
-        m_pipeline->setShaderStages({
-            {QRhiShaderStage::Vertex, vs},
-            {QRhiShaderStage::Fragment, fs},
-        });
-        QRhiVertexInputLayout inputLayout;
-        inputLayout.setBindings({{sizeof(QuadVertex)}});
-        inputLayout.setAttributes({
-            {0, 0, QRhiVertexInputAttribute::Float2, 0},
-            {0, 1, QRhiVertexInputAttribute::Float2, sizeof(float) * 2},
-        });
-        m_pipeline->setVertexInputLayout(inputLayout);
-        m_pipeline->setShaderResourceBindings(m_srb.get());
-        m_pipeline->setRenderPassDescriptor(m_renderPassDesc.get());
-
-        QRhiGraphicsPipeline::TargetBlend blend;
-        blend.enable = true;
-        blend.srcColor = QRhiGraphicsPipeline::One;
-        blend.dstColor = QRhiGraphicsPipeline::OneMinusSrcAlpha;
-        blend.srcAlpha = QRhiGraphicsPipeline::One;
-        blend.dstAlpha = QRhiGraphicsPipeline::OneMinusSrcAlpha;
-        m_pipeline->setTargetBlends({blend});
-
-        if (!m_pipeline->create()) {
-            m_pipeline.reset();
-            return;
-        }
+        m_uploadedGainMapSize = desiredGmSize;
     }
 
-    QRhiCommandBuffer* cb = nullptr;
-    const QRhi::FrameOpResult frameRes = m_rhi->beginFrame(m_swapChain.get());
+    const bool wantLut3D =
+        m_lutEnabled && m_lutBuffer && m_lutBuffer->data && m_lutBuffer->gridSize >= 2 &&
+        m_rhi->isFeatureSupported(QRhi::ThreeDimensionalTextures);
+    const int desiredLutGrid = wantLut3D ? m_lutBuffer->gridSize : 1;
+    const bool needLutUpload = !m_lutTexture || m_uploadedLutGrid != desiredLutGrid ||
+                               (wantLut3D && m_uploadedLutGen != m_lutGen);
+    if (needLutUpload && (!m_lutTexture || m_uploadedLutGrid != desiredLutGrid)) {
+        m_bgSrb.reset();
+        m_srb.reset();
+        m_lutTexture.reset(m_rhi->newTexture(QRhiTexture::RGBA16F, desiredLutGrid, desiredLutGrid,
+                                             desiredLutGrid, 1, QRhiTexture::ThreeDimensional));
+        if (!m_lutTexture || !m_lutTexture->create()) {
+            m_lutTexture.reset();
+            return false;
+        }
+        m_uploadedLutGrid = desiredLutGrid;
+    }
+
+    if (!m_srb) m_srb = createSrb(m_ubuf.get());
+    if (!m_bgSrb) m_bgSrb = createSrb(m_bgUbuf.get());
+    if (!m_srb || !m_bgSrb || !ensurePipeline()) return false;
+
+    QRhi::FrameOpResult frameRes = m_rhi->beginFrame(m_swapChain.get());
     if (frameRes == QRhi::FrameOpSwapChainOutOfDate) {
-        m_swapChain->createOrResize();
-        requestUpdate();
-        return;
+        if (m_swapChain->createOrResize()) {
+            frameRes = m_rhi->beginFrame(m_swapChain.get());
+        }
+        if (frameRes == QRhi::FrameOpSwapChainOutOfDate) {
+            requestUpdateIfActive();
+            return false;
+        }
     }
-    if (frameRes != QRhi::FrameOpSuccess) {
-        return;
-    }
+    if (frameRes != QRhi::FrameOpSuccess) return false;
 
-    cb = m_swapChain->currentFrameCommandBuffer();
+    QRhiCommandBuffer* cb = m_swapChain->currentFrameCommandBuffer();
     QRhiResourceUpdateBatch* u = m_rhi->nextResourceUpdateBatch();
 
     if (needTexUpload) {
-        QRhiTextureSubresourceUploadDescription desc(m_pixelBytes->rawView());
+        const QByteArray raw = m_isGainMapDual ? m_baseRgba8->rawView() : m_pixelBytes->rawView();
+        const quint32 bpp = m_isGainMapDual ? 4u : 8u;
+        QRhiTextureSubresourceUploadDescription desc(raw);
         desc.setSourceSize(m_imageSize);
         desc.setDestinationTopLeft(QPoint(0, 0));
-        desc.setDataStride(static_cast<quint32>(m_imageSize.width()) * 8u);
+        desc.setDataStride(static_cast<quint32>(m_imageSize.width()) * bpp);
         u->uploadTexture(m_texture.get(), QRhiTextureUploadEntry(0, 0, desc));
         m_uploadedGen = m_pixelGen;
+    }
+    if (needGmUpload) {
+        static const QByteArray kDummyGm(4, '\0');
+        const QByteArray gmRaw = m_isGainMapDual ? m_gainMapRgba8->rawView() : kDummyGm;
+        QRhiTextureSubresourceUploadDescription gmDesc(gmRaw);
+        gmDesc.setSourceSize(desiredGmSize);
+        gmDesc.setDestinationTopLeft(QPoint(0, 0));
+        gmDesc.setDataStride(static_cast<quint32>(desiredGmSize.width()) * 4u);
+        u->uploadTexture(m_gainMapTexture.get(), QRhiTextureUploadEntry(0, 0, gmDesc));
+    }
+    if (needLutUpload) {
+        if (wantLut3D) {
+            uploadViewportLut3D(u, m_lutTexture.get(), m_lutBuffer->rawBytes(), desiredLutGrid);
+            m_uploadedLutGen = m_lutGen;
+        } else {
+            static constexpr uint16_t kWhiteF16[4] = {0x3C00, 0x3C00, 0x3C00, 0x3C00};
+            uploadViewportLut3D(u, m_lutTexture.get(), reinterpret_cast<const char*>(kWhiteF16), 1);
+            m_uploadedLutGen = 0;
+        }
     }
 
     const float w = static_cast<float>(std::max(1, width()));
     const float h = static_cast<float>(std::max(1, height()));
     if (m_vbufDirty) {
         const QRectF r = m_imageRect.isEmpty() ? QRectF(0.0, 0.0, w, h) : m_imageRect;
-        const float u0 = m_mirrorX ? 1.0f : 0.0f;
-        const float u1 = m_mirrorX ? 0.0f : 1.0f;
-        const float v0 = m_mirrorY ? 1.0f : 0.0f;
-        const float v1 = m_mirrorY ? 0.0f : 1.0f;
+        const float u0 = m_mirrorX ? 1.0f : 0.0f, u1 = 1.0f - u0;
+        const float v0 = m_mirrorY ? 1.0f : 0.0f, v1 = 1.0f - v0;
         const QuadVertex verts[8] = {
-            // 0..3: 全视口背景清屏 quad
             {0.0f, 0.0f, 0.0f, 0.0f},
             {0.0f, h, 0.0f, 1.0f},
             {w, 0.0f, 1.0f, 0.0f},
             {w, h, 1.0f, 1.0f},
-            // 4..7: 图像绘制 quad
             {static_cast<float>(r.left()), static_cast<float>(r.top()), u0, v0},
             {static_cast<float>(r.left()), static_cast<float>(r.bottom()), u0, v1},
             {static_cast<float>(r.right()), static_cast<float>(r.top()), u1, v0},
@@ -505,6 +629,9 @@ void HdrViewportWindow::renderFrame() {
     ubo.hdrKind = m_hdrKind;
     ubo.sdrScale = m_sdrScale;
     ubo.hdrOutputMode = (m_scrgbActive && m_hdrOutputMode) ? 1 : 0;
+    ubo.inputColorSpace = m_inputColorSpace;
+    ubo.lutEnabled = wantLut3D ? 1 : 0;
+    fillGainMapUniforms(ubo, m_isGainMapDual, m_gainMapParams);
     fillBt2390Uniforms(ubo);
     u->updateDynamicBuffer(m_ubuf.get(), 0, sizeof(ubo), &ubo);
 
@@ -516,11 +643,8 @@ void HdrViewportWindow::renderFrame() {
         HdrUniformBlock bgUbo{};
         std::memcpy(bgUbo.matrix, proj.constData(), sizeof(bgUbo.matrix));
         bgUbo.opacity = 1.0f;
-        bgUbo.hdrOutputMode = 2;  // 未截断线性浮点全屏填充模式
-        bgUbo.solidColor[0] = clearLin[0];
-        bgUbo.solidColor[1] = clearLin[1];
-        bgUbo.solidColor[2] = clearLin[2];
-        bgUbo.solidColor[3] = clearLin[3];
+        bgUbo.hdrOutputMode = 2;
+        std::memcpy(bgUbo.solidColor, clearLin.data(), sizeof(bgUbo.solidColor));
         u->updateDynamicBuffer(m_bgUbuf.get(), 0, sizeof(bgUbo), &bgUbo);
         passClearColor = QColor(0, 0, 0, 255);
     } else {
@@ -530,7 +654,6 @@ void HdrViewportWindow::renderFrame() {
     }
 
     const QSize outPx = m_swapChain->currentPixelSize();
-
     cb->beginPass(m_swapChain->currentFrameRenderTarget(), passClearColor, {1.0f, 0}, u);
     cb->setGraphicsPipeline(m_pipeline.get());
     cb->setViewport(QRhiViewport(0.0f, 0.0f, static_cast<float>(outPx.width()),
@@ -544,8 +667,18 @@ void HdrViewportWindow::renderFrame() {
     cb->setShaderResources(m_srb.get());
     cb->draw(4, 1, 4);
     cb->endPass();
-
-    m_rhi->endFrame(m_swapChain.get());
+    if (m_rhi->endFrame(m_swapChain.get()) != QRhi::FrameOpSuccess) return false;
+    if (!isVisible()) {
+        // 首帧隐藏预渲染：等待 GPU 将纹理上传与 Present 提交给 DXGI，再显示子窗口
+        m_rhi->finish();
+    }
+    m_presentedGen = m_pixelGen;
+    if (isVisible() && isExposed()) {
+        const bool newlyExposed = (m_exposedPresentedGen != m_pixelGen);
+        m_exposedPresentedGen = m_pixelGen;
+        if (newlyExposed) emit exposedFramePresented();
+    }
+    return true;
 }
 
 }  // namespace miaopic

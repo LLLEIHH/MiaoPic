@@ -27,12 +27,7 @@ pub enum InstallStep {
 
 impl InstallStep {
     pub fn index(self) -> usize {
-        match self {
-            Self::Verify => 0,
-            Self::Extract => 1,
-            Self::Shortcuts => 2,
-            Self::Register => 3,
-        }
+        self as usize
     }
 
     pub fn label(self) -> &'static str {
@@ -142,22 +137,36 @@ impl InstallerState {
     pub fn tick(&mut self, dt: f32) {
         self.anim_t += dt;
         let diff = self.target_progress - self.display_progress;
-        if diff.abs() < 0.001 {
-            self.display_progress = self.target_progress;
+        self.display_progress = if diff.abs() < 0.001 {
+            self.target_progress
         } else {
-            self.display_progress += diff * (dt * 10.0).min(0.35);
-        }
+            self.display_progress + diff * (dt * 10.0).min(0.35)
+        };
     }
 
-    /// 仅在安装/卸载动态进度页面启用 60fps 定时器，静态页面完全按事件重绘以实现零 CPU 空刷。
+    /// 仅在安装/卸载动态进度页面启用 60fps 定时器，静态页面按事件重绘以实现零 CPU 空刷。
     pub fn needs_animation_timer(&self) -> bool {
         matches!(self.page, Page::Installing | Page::Uninstalling)
     }
 
     pub fn current_slide(&self) -> &'static FeatureSlide {
-        let idx = ((self.anim_t / 3.2) as usize) % FEATURE_SLIDES.len();
-        &FEATURE_SLIDES[idx]
+        &FEATURE_SLIDES[((self.anim_t / 3.2) as usize) % FEATURE_SLIDES.len()]
     }
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [(f64, &str, usize); 3] = [
+        (1024.0 * 1024.0 * 1024.0, "GB", 1),
+        (1024.0 * 1024.0, "MB", 1),
+        (1024.0, "KB", 0),
+    ];
+    let b = bytes as f64;
+    for (div, unit, prec) in UNITS {
+        if b >= div {
+            return format!("{val:.prec$} {unit}", val = b / div);
+        }
+    }
+    format!("{bytes} B")
 }
 
 #[cfg(test)]
@@ -168,11 +177,7 @@ mod tests {
     fn animation_timer_disabled_on_static_pages() {
         let mut st = InstallerState::new_install(PathBuf::from(r"C:\Temp\MiaoPic"), None, 1024);
         for static_page in [
-            Page::Welcome,
-            Page::Complete,
-            Page::Error,
-            Page::UninstallConfirm,
-            Page::Uninstalled,
+            Page::Welcome, Page::Complete, Page::Error, Page::UninstallConfirm, Page::Uninstalled,
         ] {
             st.page = static_page;
             assert!(!st.needs_animation_timer(), "静态页 {static_page:?} 不应空刷 60fps 定时器");
@@ -181,21 +186,5 @@ mod tests {
             st.page = active_page;
             assert!(st.needs_animation_timer(), "动态页 {active_page:?} 应启用 60fps 定时器");
         }
-    }
-}
-
-pub fn format_bytes(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    let b = bytes as f64;
-    if b >= GB {
-        format!("{:.1} GB", b / GB)
-    } else if b >= MB {
-        format!("{:.1} MB", b / MB)
-    } else if b >= KB {
-        format!("{:.0} KB", b / KB)
-    } else {
-        format!("{bytes} B")
     }
 }

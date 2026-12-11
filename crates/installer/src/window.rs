@@ -42,6 +42,10 @@ use crate::worker::{spawn_install_worker, spawn_uninstall_worker, WorkerEvent};
 
 const ANIM_TIMER_ID: usize = 1;
 
+fn lparam_xy(lp: LPARAM) -> (i32, i32) {
+    ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32)
+}
+
 struct WindowApp {
     state: InstallerState,
     scale: f32,
@@ -64,14 +68,10 @@ impl WindowApp {
         let want = !self.destroyed && (self.rx.is_some() || self.state.needs_animation_timer());
         if want && !self.timer_running {
             self.last_tick = Instant::now();
-            unsafe {
-                SetTimer(hwnd, ANIM_TIMER_ID, 16, None);
-            }
+            unsafe { SetTimer(hwnd, ANIM_TIMER_ID, 16, None); }
             self.timer_running = true;
         } else if !want && self.timer_running {
-            unsafe {
-                KillTimer(hwnd, ANIM_TIMER_ID);
-            }
+            unsafe { KillTimer(hwnd, ANIM_TIMER_ID); }
             self.timer_running = false;
         }
     }
@@ -90,9 +90,7 @@ impl WindowApp {
         }
         self.destroyed = true;
         self.cancel.store(true, Ordering::Relaxed);
-        unsafe {
-            DestroyWindow(hwnd);
-        }
+        unsafe { DestroyWindow(hwnd); }
     }
 
     fn redraw(&mut self) {
@@ -101,10 +99,32 @@ impl WindowApp {
         self.hits = frame.hits;
     }
 
+    fn redraw_now(&mut self, hwnd: HWND) {
+        self.redraw();
+        unsafe { InvalidateRect(hwnd, std::ptr::null(), 0); }
+    }
+
     fn hit_at(&self, px_phys: i32, py_phys: i32) -> Option<ControlId> {
-        let lx = px_phys as f32 / self.scale;
-        let ly = py_phys as f32 / self.scale;
+        let (lx, ly) = (px_phys as f32 / self.scale, py_phys as f32 / self.scale);
         self.hits.iter().rev().find(|h| h.contains(lx, ly)).map(|h| h.id)
+    }
+
+    /// 预检写权限并在需要时触发 UAC 提权重启；返回 `true` 表示已接管流程（重启或报错）。
+    fn try_elevate_if_needed(&mut self, hwnd: HWND, args: &str) -> bool {
+        let Err(err) = probe_dir_writable(&self.state.install_dir) else {
+            return false;
+        };
+        if err.kind() != std::io::ErrorKind::PermissionDenied || is_process_elevated() {
+            return false;
+        }
+        match relaunch_elevated(hwnd as isize, &self.exe_path, args) {
+            Ok(()) => self.destroy_window_safely(hwnd),
+            Err(msg) => {
+                self.state.error_message = msg;
+                self.state.page = Page::Error;
+            }
+        }
+        true
     }
 
     fn start_install(&mut self, hwnd: HWND) {
@@ -113,34 +133,15 @@ impl WindowApp {
             self.state.page = Page::Error;
             return;
         };
-
-        // 预检目录写权限：若用户选择了 C:\Program Files 等受保护路径且尚未提权，按需自动触发 UAC
-        if let Err(err) = probe_dir_writable(&self.state.install_dir) {
-            if err.kind() == std::io::ErrorKind::PermissionDenied && !is_process_elevated() {
-                let clean_dir = self
-                    .state
-                    .install_dir
-                    .to_string_lossy()
-                    .replace('"', "")
-                    .trim_end_matches('\\')
-                    .to_string();
-                let args = format!(
-                    "--autoinstall --dir \"{clean_dir}\" --desktop {} --startmenu {}",
-                    if self.state.create_desktop { 1 } else { 0 },
-                    if self.state.create_start_menu { 1 } else { 0 }
-                );
-                match relaunch_elevated(hwnd as isize, &self.exe_path, &args) {
-                    Ok(()) => {
-                        self.destroy_window_safely(hwnd);
-                        return;
-                    }
-                    Err(msg) => {
-                        self.state.error_message = msg;
-                        self.state.page = Page::Error;
-                        return;
-                    }
-                }
-            }
+        let clean_dir = self.state.install_dir.to_string_lossy().replace('"', "");
+        let args = format!(
+            "--autoinstall --dir \"{}\" --desktop {} --startmenu {}",
+            clean_dir.trim_end_matches('\\'),
+            u8::from(self.state.create_desktop),
+            u8::from(self.state.create_start_menu),
+        );
+        if self.try_elevate_if_needed(hwnd, &args) {
+            return;
         }
 
         self.join_worker();
@@ -169,20 +170,8 @@ impl WindowApp {
     }
 
     fn start_uninstall(&mut self, hwnd: HWND) {
-        if let Err(err) = probe_dir_writable(&self.state.install_dir) {
-            if err.kind() == std::io::ErrorKind::PermissionDenied && !is_process_elevated() {
-                match relaunch_elevated(hwnd as isize, &self.exe_path, "--uninstall --autouninstall") {
-                    Ok(()) => {
-                        self.destroy_window_safely(hwnd);
-                        return;
-                    }
-                    Err(msg) => {
-                        self.state.error_message = msg;
-                        self.state.page = Page::Error;
-                        return;
-                    }
-                }
-            }
+        if self.try_elevate_if_needed(hwnd, "--uninstall --autouninstall") {
+            return;
         }
         self.join_worker();
         self.state.page = Page::Uninstalling;
@@ -208,12 +197,7 @@ impl WindowApp {
                         self.state.current_file = msg;
                     }
                     WorkerEvent::Progress {
-                        progress,
-                        extracted_bytes,
-                        total_bytes,
-                        extracted_files,
-                        total_files,
-                        current_file,
+                        progress, extracted_bytes, total_bytes, extracted_files, total_files, current_file,
                     } => {
                         self.state.step = InstallStep::Extract;
                         self.state.target_progress = progress;
@@ -254,12 +238,8 @@ impl WindowApp {
 
     fn on_click(&mut self, hwnd: HWND, id: ControlId) {
         match id {
-            ControlId::Minimize => unsafe {
-                ShowWindow(hwnd, SW_MINIMIZE);
-            },
-            ControlId::Close => {
-                self.destroy_window_safely(hwnd);
-            }
+            ControlId::Minimize => unsafe { ShowWindow(hwnd, SW_MINIMIZE); },
+            ControlId::Close => self.destroy_window_safely(hwnd),
             ControlId::BrowseDir => {
                 if let Some(dir) = pick_install_folder(hwnd as isize) {
                     self.state.free_space_bytes = free_space_bytes(&dir);
@@ -279,12 +259,11 @@ impl WindowApp {
                 Page::Uninstalled => self.destroy_window_safely(hwnd),
                 _ => {}
             },
-            ControlId::SecondaryAction => match self.state.page {
-                Page::Complete | Page::Error | Page::UninstallConfirm => {
+            ControlId::SecondaryAction => {
+                if matches!(self.state.page, Page::Complete | Page::Error | Page::UninstallConfirm) {
                     self.destroy_window_safely(hwnd);
                 }
-                _ => {}
-            },
+            }
         }
     }
 }
@@ -299,20 +278,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     match msg {
         WM_ERASEBKGND => 1,
         WM_TIMER => {
-            if app.destroyed {
-                return 0;
+            if !app.destroyed {
+                let now = Instant::now();
+                let dt = (now - app.last_tick).as_secs_f32().clamp(0.001, 0.1);
+                app.last_tick = now;
+                app.poll_worker(hwnd);
+                if app.state.needs_animation_timer() {
+                    app.state.tick(dt);
+                } else {
+                    app.sync_animation_timer(hwnd);
+                }
+                app.redraw_now(hwnd);
             }
-            let now = Instant::now();
-            let dt = (now - app.last_tick).as_secs_f32().clamp(0.001, 0.1);
-            app.last_tick = now;
-            app.poll_worker(hwnd);
-            if app.state.needs_animation_timer() {
-                app.state.tick(dt);
-            } else {
-                app.sync_animation_timer(hwnd);
-            }
-            app.redraw();
-            InvalidateRect(hwnd, std::ptr::null(), 0);
             0
         }
         WM_PAINT => {
@@ -323,13 +300,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             0
         }
         WM_MOUSEMOVE => {
-            let x = (lparam & 0xFFFF) as i16 as i32;
-            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let (x, y) = lparam_xy(lparam);
             let next = app.hit_at(x, y);
             if next != app.state.hover {
                 app.state.hover = next;
-                app.redraw();
-                InvalidateRect(hwnd, std::ptr::null(), 0);
+                app.redraw_now(hwnd);
             }
             0
         }
@@ -339,34 +314,25 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             1
         }
         WM_LBUTTONDOWN => {
-            let x = (lparam & 0xFFFF) as i16 as i32;
-            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let (x, y) = lparam_xy(lparam);
             if let Some(id) = app.hit_at(x, y) {
                 app.state.pressed = Some(id);
-                app.redraw();
-                InvalidateRect(hwnd, std::ptr::null(), 0);
-            } else {
-                let lx = x as f32 / app.scale;
-                let ly = y as f32 / app.scale;
-                if ly < 52.0 || lx < 248.0 {
-                    ReleaseCapture();
-                    SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as WPARAM, 0);
-                }
+                app.redraw_now(hwnd);
+            } else if (y as f32 / app.scale) < 52.0 || (x as f32 / app.scale) < 248.0 {
+                ReleaseCapture();
+                SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as WPARAM, 0);
             }
             0
         }
         WM_LBUTTONUP => {
-            let x = (lparam & 0xFFFF) as i16 as i32;
-            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            let was = app.state.pressed.take();
-            if let Some(id) = was {
+            let (x, y) = lparam_xy(lparam);
+            if let Some(id) = app.state.pressed.take() {
                 if app.hit_at(x, y) == Some(id) {
                     app.on_click(hwnd, id);
                 }
             }
             if !app.destroyed {
-                app.redraw();
-                InvalidateRect(hwnd, std::ptr::null(), 0);
+                app.redraw_now(hwnd);
             }
             0
         }
@@ -389,6 +355,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
 }
 
+unsafe fn set_dwm_attr<T>(hwnd: HWND, attr: u32, val: &T) {
+    DwmSetWindowAttribute(hwnd, attr, val as *const _ as *const _, std::mem::size_of_val(val) as u32);
+}
+
 /// 启动自绘无边框安装/卸载 GUI 窗口。
 pub fn run_gui(
     state: InstallerState,
@@ -398,19 +368,15 @@ pub fn run_gui(
 ) -> Result<(), String> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let dpi = GetDpiForSystem().max(96);
-        let scale = dpi as f32 / 96.0;
+        let scale = GetDpiForSystem().max(96) as f32 / 96.0;
         let phys_w = (WINDOW_W as f32 * scale).round() as u32;
         let phys_h = (WINDOW_H as f32 * scale).round() as u32;
-
-        let pixmap = Pixmap::new(phys_w, phys_h).ok_or("创建绘图缓冲区失败")?;
-        let canvas = DibCanvas::new(phys_w, phys_h)?;
 
         let mut app = Box::new(WindowApp {
             state,
             scale,
-            pixmap,
-            canvas,
+            pixmap: Pixmap::new(phys_w, phys_h).ok_or("创建绘图缓冲区失败")?,
+            canvas: DibCanvas::new(phys_w, phys_h)?,
             hits: Vec::new(),
             last_tick: Instant::now(),
             timer_running: false,
@@ -425,69 +391,33 @@ pub fn run_gui(
         app.redraw();
 
         let hinst = GetModuleHandleW(std::ptr::null());
-        let class_name = to_wide_null("MiaoPicCustomInstallerClass");
-        let title = to_wide_null("MiaoPic 安装程序");
+        let (class_name, title) = (to_wide_null("MiaoPicCustomInstallerClass"), to_wide_null("MiaoPic 安装程序"));
         let icon = LoadIconW(hinst, std::ptr::without_provenance::<u16>(1));
-
-        let wc = WNDCLASSW {
+        RegisterClassW(&WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wnd_proc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
             hInstance: hinst,
             hIcon: icon,
             hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-            hbrBackground: std::ptr::null_mut(),
-            lpszMenuName: std::ptr::null(),
             lpszClassName: class_name.as_ptr(),
-        };
-        RegisterClassW(&wc);
+            ..std::mem::zeroed()
+        });
 
-        let scr_w = GetSystemMetrics(SM_CXSCREEN);
-        let scr_h = GetSystemMetrics(SM_CYSCREEN);
-        let pos_x = ((scr_w - phys_w as i32) / 2).max(0);
-        let pos_y = ((scr_h - phys_h as i32) / 2).max(0);
-
+        let pos_x = ((GetSystemMetrics(SM_CXSCREEN) - phys_w as i32) / 2).max(0);
+        let pos_y = ((GetSystemMetrics(SM_CYSCREEN) - phys_h as i32) / 2).max(0);
         let hwnd = CreateWindowExW(
-            0,
-            class_name.as_ptr(),
-            title.as_ptr(),
-            WS_POPUP | WS_MINIMIZEBOX | WS_VISIBLE,
-            pos_x,
-            pos_y,
-            phys_w as i32,
-            phys_h as i32,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            hinst,
-            std::ptr::null(),
+            0, class_name.as_ptr(), title.as_ptr(), WS_POPUP | WS_MINIMIZEBOX | WS_VISIBLE,
+            pos_x, pos_y, phys_w as i32, phys_h as i32,
+            std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null(),
         );
         if hwnd.is_null() {
             return Err("创建安装窗口失败".into());
         }
 
         // 启用 Win11 原生圆角、暗黑沉浸式与 DWM 阴影
-        let corner = DWMWCP_ROUND;
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-            &corner as *const _ as *const _,
-            std::mem::size_of_val(&corner) as u32,
-        );
-        let dark: i32 = 1;
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
-            &dark as *const _ as *const _,
-            std::mem::size_of_val(&dark) as u32,
-        );
-        let margins = MARGINS {
-            cxLeftWidth: 1,
-            cxRightWidth: 1,
-            cyTopHeight: 1,
-            cyBottomHeight: 1,
-        };
-        DwmExtendFrameIntoClientArea(hwnd, &margins);
+        set_dwm_attr(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &DWMWCP_ROUND);
+        set_dwm_attr(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &1i32);
+        DwmExtendFrameIntoClientArea(hwnd, &MARGINS { cxLeftWidth: 1, cxRightWidth: 1, cyTopHeight: 1, cyBottomHeight: 1 });
         if !icon.is_null() {
             SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, icon as LPARAM);
             SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, icon as LPARAM);
@@ -506,19 +436,16 @@ pub fn run_gui(
                 app_ref.redraw();
             }
         }
-        if !(&*app_ptr).destroyed {
+        if !(*app_ptr).destroyed {
             ShowWindow(hwnd, SW_SHOW);
-            (&mut *app_ptr).sync_animation_timer(hwnd);
-
+            (*app_ptr).sync_animation_timer(hwnd);
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
-
-        let mut owned = Box::from_raw(app_ptr);
-        owned.join_worker();
+        Box::from_raw(app_ptr).join_worker();
     }
     Ok(())
 }

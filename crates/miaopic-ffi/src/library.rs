@@ -1,21 +1,20 @@
 //! 素材库生命周期、快照查询与离线卷保护 FFI 核心实现（Step 1.2）。
 
-use std::ffi::{c_char, CStr};
 use std::path::Path;
 
 use miaopic_core::board;
 use miaopic_core::db::conn::{Db, OpenMode};
 use miaopic_core::db::migrate;
-use miaopic_core::db::pool;
 use miaopic_core::db::query::{self, AssetQuery, SortField, SortOrder, TagMatchMode};
 use miaopic_core::db::roots;
 use miaopic_core::db::subfolder_previews;
 use miaopic_core::db::sync_safety::{self, WalCheckpointStats};
 use miaopic_core::db::tags;
 use miaopic_core::error::MiaoError;
-use serde::Serialize;
 
 use crate::error::{MiaoFfiErrorCode, MiaoFfiResult};
+pub(crate) use crate::ffi_util::{json_ok, opt_cstr, req_cstr};
+use crate::ffi_util::{parse_opt_req, ro_json_op, rw_json_op};
 use crate::library_dto::*;
 use crate::runtime::MiaoEngineHandle;
 use crate::search_ops;
@@ -83,12 +82,44 @@ pub(crate) fn close_library_sync(
 
 /// 执行 `PRAGMA wal_checkpoint(TRUNCATE)`（只读模式安全跳过）。
 pub(crate) fn checkpoint_library_sync(db_path: &Path) -> MiaoFfiResult {
-    if sync_safety::is_current_read_only() {
+    if sync_safety::is_read_only_for(db_path) {
         return json_ok(&CheckpointDto::from_stats(WalCheckpointStats::default(), true));
     }
     match sync_safety::checkpoint_truncate(db_path) {
         Ok(stats) => json_ok(&CheckpointDto::from_stats(stats, false)),
         Err(err) => MiaoFfiResult::from_core_error(&err),
+    }
+}
+
+/// RAII 只读快照事务守卫：保证即便闭包发生错误或 panic 展开，也始终结束 DEFERRED 事务不毒化池连接。
+struct DeferredTxGuard<'a> {
+    db: &'a miaopic_core::db::Db,
+    finished: bool,
+}
+
+impl<'a> DeferredTxGuard<'a> {
+    fn begin(db: &'a miaopic_core::db::Db) -> miaopic_core::MiaoResult<Self> {
+        db.conn()
+            .execute_batch("BEGIN DEFERRED;")
+            .map_err(|e| MiaoError::DbMigration(e.to_string()))?;
+        Ok(Self {
+            db,
+            finished: false,
+        })
+    }
+
+    fn commit(mut self) {
+        let _ = self.db.conn().execute_batch("COMMIT;");
+        self.finished = true;
+    }
+}
+
+impl Drop for DeferredTxGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.db.conn().execute_batch("ROLLBACK;");
+            self.finished = true;
+        }
     }
 }
 
@@ -111,36 +142,26 @@ pub(crate) fn library_snapshot_sync(db_path: &Path, query_json: &str) -> MiaoFfi
             search_scope_label: None,
             search_issues: Vec::new(),
             search_error: None,
-            read_only: sync_safety::is_current_read_only(),
+            read_only: sync_safety::is_read_only_for(db_path),
         });
     }
 
-    let req: SnapshotQueryReq = if query_json.trim().is_empty() {
-        SnapshotQueryReq::default()
-    } else {
-        match serde_json::from_str(query_json) {
-            Ok(v) => v,
-            Err(e) => {
-                return MiaoFfiResult::err(
-                    MiaoFfiErrorCode::InvalidArgs,
-                    format!("query_json 解析失败: {e}"),
-                );
-            }
-        }
+    let req: SnapshotQueryReq = match parse_opt_req(query_json, "query_json") {
+        Ok(v) => v,
+        Err(e) => return e,
     };
 
-    let res = pool::with_ro(db_path, |db| {
+    ro_json_op(db_path, |db| {
         let conn = db.conn();
-        // 使用单条 DEFERRED 只读事务保证目录树/计数/卡片/主色调读取同一 MVCC 快照，避免并发写入产生撕裂视图
-        conn.execute_batch("BEGIN DEFERRED;")
-            .map_err(|e| MiaoError::DbMigration(e.to_string()))?;
+        // 使用 RAII DEFERRED 只读事务守卫保证 MVCC 一致性且 panic/早退绝不遗留未闭合事务
+        let tx_guard = DeferredTxGuard::begin(db)?;
         let snap = (|| -> miaopic_core::MiaoResult<LibrarySnapshotDto> {
             let include_meta = req.include_meta;
             let (info, root_list, tree, tag_list, smart_folders, boards, counts) = if include_meta {
-                let info = query::library_info(conn)?.map(LibraryInfoDto::from);
+                let info = query::library_info(conn)?;
                 let root_list = roots::list(conn)?.iter().map(RootDto::from).collect();
-                let tree = query::folder_tree(conn)?.into_iter().map(FolderNodeDto::from).collect();
-                let tag_list = tags::list_tags(conn)?.into_iter().map(TagInfoDto::from).collect();
+                let tree = query::folder_tree(conn)?;
+                let tag_list = tags::list_tags(conn)?;
                 let smart_folders = search_ops::list_smart_folders_with_counts(db)?;
                 let boards =
                     board::list_boards(conn, None)?.into_iter().map(BoardSummaryDto::from).collect();
@@ -161,15 +182,7 @@ pub(crate) fn library_snapshot_sync(db_path: &Path, query_json: &str) -> MiaoFfi
                 };
                 (info, root_list, tree, tag_list, smart_folders, boards, counts)
             } else {
-                (
-                    None,
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    LibraryCountsDto { all: 0, orphans: 0, untagged: 0, trashed: 0 },
-                )
+                (None, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), LibraryCountsDto::default())
             };
 
             let smart_id = req.smart_folder_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -178,7 +191,7 @@ pub(crate) fn library_snapshot_sync(db_path: &Path, query_json: &str) -> MiaoFfi
             let limit = req.limit.or(Some(AssetQuery::DEFAULT_LIMIT));
 
             // 当前处于普通文件夹视图（非相似图 / 非智能集合 / 非检索 / 非回收站）时返回直接子文件夹预览卡片
-            let subfolders: Vec<SubfolderCardDto> = if req.asset_ids.is_empty()
+            let subfolders = if req.asset_ids.is_empty()
                 && smart_id.is_none()
                 && search_q.is_none()
                 && !req.only_trashed
@@ -187,9 +200,6 @@ pub(crate) fn library_snapshot_sync(db_path: &Path, query_json: &str) -> MiaoFfi
             {
                 if let Some(fid) = cur_folder {
                     subfolder_previews::list_subfolder_cards(conn, fid)?
-                        .into_iter()
-                        .map(SubfolderCardDto::from)
-                        .collect()
                 } else {
                     Vec::new()
                 }
@@ -199,10 +209,7 @@ pub(crate) fn library_snapshot_sync(db_path: &Path, query_json: &str) -> MiaoFfi
 
             let (mut assets, search_total, search_scope, search_scope_label, search_issues, search_error) =
                 if !req.asset_ids.is_empty() {
-                    let ordered: Vec<AssetCardDto> = query::query_assets_by_ids(conn, &req.asset_ids)?
-                        .into_iter()
-                        .map(AssetCardDto::from)
-                        .collect();
+                    let ordered = query::query_assets_by_ids(conn, &req.asset_ids)?;
                     let n = ordered.len() as i64;
                     (ordered, Some(n), Some("similar".to_string()), Some("pHash 相似图".to_string()), Vec::new(), None)
                 } else if let Some(sf_id) = smart_id {
@@ -237,11 +244,10 @@ pub(crate) fn library_snapshot_sync(db_path: &Path, query_json: &str) -> MiaoFfi
                         limit,
                         offset: req.offset,
                     };
-                    let cards = query::query_assets(conn, &q)?.into_iter().map(AssetCardDto::from).collect();
-                    (cards, None, None, None, Vec::new(), None)
+                    (query::query_assets(conn, &q)?, None, None, None, Vec::new(), None)
                 };
 
-            // 批量附加当前返回卡片的 Top 3 主色调（由 core 分批 IN 查询，避免大库全表扫描 30 万行 asset_colors）
+            // 批量附加当前返回卡片的 Top 3 主色调
             if !assets.is_empty() {
                 let id_refs: Vec<&str> = assets.iter().map(|c| c.id.as_str()).collect();
                 let mut color_map =
@@ -269,119 +275,66 @@ pub(crate) fn library_snapshot_sync(db_path: &Path, query_json: &str) -> MiaoFfi
                 search_scope_label,
                 search_issues,
                 search_error,
-                read_only: sync_safety::is_current_read_only(),
+                read_only: sync_safety::is_read_only_for(db_path),
             })
         })();
-        let _ = conn.execute_batch("COMMIT;");
+        if snap.is_ok() {
+            tx_guard.commit();
+        }
         snap
-    });
-
-    match res {
-        Ok(dto) => json_ok(&dto),
-        Err(err) => MiaoFfiResult::from_core_error(&err),
-    }
+    })
 }
 
 /// 探测全部根目录可达性并写回 `is_offline`（绝不删除元数据；只读模式仅内存探测）。
 pub(crate) fn refresh_offline_sync(db_path: &Path) -> MiaoFfiResult {
     if !db_path.exists() {
-        return json_ok(&OfflineScanDto {
-            online: 0, offline: 0, newly_offline: 0, recovered: 0, offline_roots: Vec::new(),
+        return json_ok(&OfflineScanDto::default());
+    }
+    if sync_safety::is_read_only_for(db_path) {
+        return ro_json_op(db_path, |db| {
+            let mut dto = OfflineScanDto::default();
+            for mut r in roots::list(db.conn())? {
+                if roots::path_reachable(&r.root_path) {
+                    dto.online += 1;
+                } else {
+                    r.is_offline = true;
+                    dto.offline += 1;
+                    dto.offline_roots.push(RootDto::from(&r));
+                }
+            }
+            Ok(dto)
         });
     }
-
-    if sync_safety::is_current_read_only() {
-        let all = match pool::with_ro(db_path, |db| roots::list(db.conn())) {
-            Ok(v) => v,
-            Err(err) => return MiaoFfiResult::from_core_error(&err),
-        };
-        let mut dto = OfflineScanDto {
-            online: 0, offline: 0, newly_offline: 0, recovered: 0, offline_roots: Vec::new(),
-        };
-        for mut r in all {
-            if roots::path_reachable(&r.root_path) {
-                dto.online += 1;
-            } else {
-                r.is_offline = true;
-                dto.offline += 1;
-                dto.offline_roots.push(RootDto::from(&r));
-            }
-        }
-        return json_ok(&dto);
-    }
-
-    let scan_res = pool::with_rw(db_path, |db| roots::refresh_offline(db.conn_mut()));
-
-    match scan_res {
-        Ok(scan) => json_ok(&OfflineScanDto {
+    rw_json_op(db_path, |db| {
+        let scan = roots::refresh_offline(db.conn_mut())?;
+        Ok(OfflineScanDto {
             online: scan.online,
             offline: scan.offline,
             newly_offline: scan.newly_offline,
             recovered: scan.recovered,
             offline_roots: scan.offline_roots.iter().map(RootDto::from).collect(),
-        }),
-        Err(err) => MiaoFfiResult::from_core_error(&err),
-    }
+        })
+    })
 }
 
 /// 一键重定位根目录并立即复检可达性。
 pub(crate) fn relocate_root_sync(db_path: &Path, root_id: &str, new_root_path: &str) -> MiaoFfiResult {
-    if sync_safety::is_current_read_only() {
-        return MiaoFfiResult::err(MiaoFfiErrorCode::DbLocked, "当前素材库处于只读模式，禁止重定位根目录");
-    }
-    let res = pool::with_rw(db_path, |db| {
-        let affected = roots::relocate(db.conn_mut(), root_id, new_root_path)?;
+    rw_json_op(db_path, |db| {
+        let affected_assets = roots::relocate(db.conn_mut(), root_id, new_root_path)?;
         let reachable = roots::refresh_one(db.conn(), root_id)?;
         Ok(RelocateDto {
             root_id: root_id.to_string(),
             new_root_path: new_root_path.to_string(),
-            affected_assets: affected,
+            affected_assets,
             reachable,
         })
-    });
-
-    match res {
-        Ok(dto) => json_ok(&dto),
-        Err(err) => MiaoFfiResult::from_core_error(&err),
-    }
-}
-
-pub(crate) unsafe fn req_cstr(ptr: *const c_char, name: &str) -> Result<String, MiaoFfiResult> {
-    if ptr.is_null() {
-        return Err(MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, format!("{name} 不能为空")));
-    }
-    let s = CStr::from_ptr(ptr).to_str().map_err(|_| {
-        MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, format!("{name} 不是合法 UTF-8"))
-    })?;
-    if s.trim().is_empty() {
-        return Err(MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, format!("{name} 不能为空字符串")));
-    }
-    Ok(s.to_string())
-}
-
-pub(crate) unsafe fn opt_cstr(ptr: *const c_char, name: &str) -> Result<Option<String>, MiaoFfiResult> {
-    if ptr.is_null() {
-        return Ok(None);
-    }
-    let s = CStr::from_ptr(ptr).to_str().map_err(|_| {
-        MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, format!("{name} 不是合法 UTF-8"))
-    })?;
-    if s.trim().is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(s.to_string()))
-}
-
-pub(crate) fn json_ok<T: Serialize>(value: &T) -> MiaoFfiResult {
-    match serde_json::to_string(value) {
-        Ok(json) => MiaoFfiResult::ok_json(json),
-        Err(e) => MiaoFfiResult::err(MiaoFfiErrorCode::Unknown, format!("JSON 序列化失败: {e}")),
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CStr;
     use crate::miaopic_ffi_result_free;
     use miaopic_core::db::folders;
     use tempfile::TempDir;

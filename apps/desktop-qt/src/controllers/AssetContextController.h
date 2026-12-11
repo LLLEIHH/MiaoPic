@@ -10,6 +10,9 @@
 #include <QVariantMap>
 
 #include <cstdint>
+#include <functional>
+
+#include "controllers/ControllerCommon.h"
 
 namespace miaopic {
 
@@ -38,8 +41,7 @@ public:
     explicit AssetContextController(QObject* parent);
     ~AssetContextController() override = default;
 
-    static void setSingletonInstance(AssetContextController* instance);
-    static AssetContextController* create(QQmlEngine* qmlEngine, QJSEngine* jsEngine);
+    MIAOPIC_QML_SINGLETON(AssetContextController);
 
     void initialize(EngineController* engineCtrl, LibraryController* libraryCtrl,
                     OrganizeController* organizeCtrl, BoardController* boardCtrl,
@@ -75,7 +77,9 @@ public:
     Q_INVOKABLE QStringList extensionsForAssetIds(const QStringList& assetIds) const;
     Q_INVOKABLE QVariantList recentBoards(int maxCount = 5) const;
     Q_INVOKABLE QString primaryColorHexForActive(const QString& assetId) const;
-    Q_INVOKABLE QString normalizePathOrUrl(const QString& input) const;
+    Q_INVOKABLE QString normalizePathOrUrl(const QString& input) const {
+        return AppPaths::toCleanLocalPath(input);
+    }
     Q_INVOKABLE QUrl parentFolderUrlOfAsset(const QString& assetId) const;
     Q_INVOKABLE QUrl suggestedSaveFileUrl(const QString& assetId, const QString& targetExt) const;
 
@@ -96,7 +100,12 @@ private:
     void loadExternalEditors();
     void saveExternalEditors() const;
     QVariantList detectDefaultEditors() const;
-    QString resolveConfigFile(const QString& customConfigDir) const;
+    QString resolveOnlineAssetPath(const QString& assetId);
+    bool rejectIfReadOnly(const QString& msg);
+    void dispatchRename(const QJsonObject& req, const QString& singleAssetId, bool isBatch);
+    QVector<QPair<QString, QString>> collectPreviewTargets(const QStringList& assetIds,
+                                                           qsizetype maxCount) const;
+    void invalidatePreviews(const QVector<QPair<QString, QString>>& targets);
     QString currentDbPath() const;
     QString currentCacheRoot() const;
     void setBusy(bool value);
@@ -106,8 +115,6 @@ private:
                               const QStringList& exportedNames);
     void fetchPrimaryHexThen(const QString& assetId,
                              std::function<void(const QString& hex)> callback);
-
-    static AssetContextController* s_instance;
 
     EngineController* m_engine = nullptr;
     LibraryController* m_library = nullptr;

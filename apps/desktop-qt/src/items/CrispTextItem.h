@@ -8,6 +8,7 @@
 #include <QString>
 #include <QtQml/qqmlregistration.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <vector>
@@ -47,42 +48,38 @@ public:
     ~CrispTextItem() override;
 
     [[nodiscard]] QString text() const noexcept { return m_text; }
-    void setText(const QString& text);
-
+    void setText(const QString& t) { setLayoutProp(m_text, t, &CrispTextItem::textChanged, true); }
     [[nodiscard]] QColor color() const noexcept { return m_color; }
     void setColor(const QColor& color);
-
     [[nodiscard]] qreal fontSize() const noexcept { return m_fontSize; }
     void setFontSize(qreal size);
-
     [[nodiscard]] int fontWeight() const noexcept { return m_fontWeight; }
-    void setFontWeight(int weight);
-
+    void setFontWeight(int w) {
+        setLayoutProp(m_fontWeight, std::clamp(w, 100, 900), &CrispTextItem::fontMetricsChanged, true);
+    }
     [[nodiscard]] QString fontFamily() const noexcept { return m_fontFamily; }
-    void setFontFamily(const QString& family);
-
+    void setFontFamily(const QString& f) {
+        setLayoutProp(m_fontFamily, f, &CrispTextItem::fontMetricsChanged, true);
+    }
     [[nodiscard]] QFont font() const noexcept { return m_font; }
     void setFont(const QFont& font);
-
     [[nodiscard]] bool wrap() const noexcept { return m_wrap; }
-    void setWrap(bool wrap);
-
+    void setWrap(bool w) { setLayoutProp(m_wrap, w, &CrispTextItem::layoutOptionsChanged, true); }
     [[nodiscard]] bool elideRight() const noexcept { return m_elideRight; }
-    void setElideRight(bool elide);
-
+    void setElideRight(bool e) { setLayoutProp(m_elideRight, e, &CrispTextItem::layoutOptionsChanged, true); }
     [[nodiscard]] int maxLines() const noexcept { return m_maxLines; }
-    void setMaxLines(int maxLines);
-
+    void setMaxLines(int n) { setLayoutProp(m_maxLines, std::max(0, n), &CrispTextItem::layoutOptionsChanged, true); }
     [[nodiscard]] int horizontalAlignment() const noexcept { return m_hAlign; }
-    void setHorizontalAlignment(int alignment);
-
+    void setHorizontalAlignment(int a) { setLayoutProp(m_hAlign, a, &CrispTextItem::layoutOptionsChanged, false); }
     [[nodiscard]] int verticalAlignment() const noexcept { return m_vAlign; }
-    void setVerticalAlignment(int alignment);
+    void setVerticalAlignment(int a) { setLayoutProp(m_vAlign, a, &CrispTextItem::layoutOptionsChanged, false); }
 
     [[nodiscard]] qreal contentWidth() const noexcept { return m_contentWidth; }
     [[nodiscard]] qreal contentHeight() const noexcept { return m_contentHeight; }
     [[nodiscard]] bool truncated() const noexcept { return m_truncated; }
     [[nodiscard]] int lineCount() const noexcept { return m_lineCount; }
+
+    void handleAtlasReset();
 
 signals:
     void textChanged();
@@ -105,8 +102,19 @@ private slots:
     void handleAsyncRebuildRequest();
 
 private:
+    template <typename T, typename Signal>
+    void setLayoutProp(T& field, const T& value, Signal sig, bool metricsChanged) {
+        if (field == value) return;
+        field = value;
+        (this->*sig)();
+        markLayoutDirty(metricsChanged);
+    }
+
     [[nodiscard]] qreal resolveDpr() const;
+    [[nodiscard]] bool isAtlasStale() const;
+    bool syncDprMetrics();
     [[nodiscard]] CrispTextLayoutParams currentParams(qreal dpr) const;
+    void scheduleRepaintIfVisible();
     void markLayoutDirty(bool metricsChanged);
     void updateImplicitMetrics();
     void rebuildGlyphGeometry();

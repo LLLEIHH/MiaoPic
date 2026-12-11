@@ -26,17 +26,10 @@ Item {
     }
 
     RowLayout {
-        anchors.fill: parent
-        anchors.leftMargin: 12
-        anchors.rightMargin: 10
+        anchors { fill: parent; leftMargin: 12; rightMargin: 10 }
         spacing: 8
 
-        MText {
-            text: "色相探索"
-            color: Theme.textMuted
-            fontSize: Theme.fontSizeXs
-            fontWeight: Theme.weightRegular
-        }
+        MText { text: "色相探索"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
 
         RowLayout {
             Layout.fillWidth: true
@@ -61,24 +54,13 @@ Item {
                     Row {
                         anchors.centerIn: parent
                         spacing: 4
-
                         Rectangle {
                             anchors.verticalCenter: parent.verticalCenter
-                            width: 10
-                            height: 10
-                            radius: 5
+                            width: 10; height: 10; radius: 5
                             color: swItem.chex.length > 0 ? swItem.chex : Theme.accent
-                            border.width: 1
-                            border.color: Theme.borderSubtle
+                            border.width: 1; border.color: Theme.borderSubtle
                         }
-
-                        MText {
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: swItem.cname
-                            color: Theme.textBody
-                            fontSize: Theme.fontSizeXs
-                            fontWeight: Theme.weightRegular
-                        }
+                        MText { anchors.verticalCenter: parent.verticalCenter; text: swItem.cname; color: Theme.textBody; fontSize: Theme.fontSizeXs }
                     }
 
                     MouseArea {
@@ -92,19 +74,7 @@ Item {
             }
         }
 
-        MButton {
-            visible: LibraryController.searchActive
-            text: "重置"
-            compact: true
-            variant: "ghost"
-            onClicked: hueBar.clearRequested()
-        }
-
-        MIconButton {
-            iconText: "✕"
-            tooltipText: "收起色相探索条"
-            buttonSize: 22
-            onClicked: AppShellController.hueExplorerOpen = false
-        }
+        MButton { visible: LibraryController.searchActive; text: "重置"; compact: true; variant: "ghost"; onClicked: hueBar.clearRequested() }
+        MIconButton { iconText: "✕"; tooltipText: "收起色相探索条"; buttonSize: 22; onClicked: AppShellController.hueExplorerOpen = false }
     }
 }

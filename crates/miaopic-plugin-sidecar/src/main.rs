@@ -5,7 +5,6 @@
 #![deny(clippy::all)]
 
 mod exif_ai;
-mod imagemagick;
 mod jpeg_exif;
 
 #[cfg(debug_assertions)]
@@ -48,7 +47,6 @@ fn main() {
 
     app.default_action(|ctx: &mut ActionContext| match ctx.plugin_id.as_str() {
         "miaopic.exif-ai-inspector" => exif_ai::run_extract_action(ctx),
-        "miaopic.format-imagemagick" => imagemagick::run_imagemagick_action(ctx),
         other => Err(SdkError::custom(format!("未识别的官方插件 ID: {other}"))),
     })
     .run();

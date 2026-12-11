@@ -168,6 +168,53 @@ private slots:
         }
         QVERIFY(hasDifferentHeight);
     }
+
+    void segmentTreeHandlesExtremeTallCardAndNanQueriesSafely() {
+        // 第 0 行放置极端 1:32 超长竖图（height = 120000px）+ 20,000 张常规卡：
+        // 验证线段树严格 O(log N + k) 剪枝且与暴力结果 100% 一致，同时验证 NaN 边界防御（P2-03）。
+        std::vector<miaopic::LayoutCard> cards;
+        cards.reserve(20001);
+        cards.push_back(miaopic::LayoutCard{0U, 0.0f, 0.0f, 200.0f, 120000.0f});
+        for (uint32_t i = 1; i <= 20000; ++i) {
+            const float col = static_cast<float>((i % 4) + 1);
+            const float row = static_cast<float>(i / 4);
+            cards.push_back(miaopic::LayoutCard{i, col * 212.0f, row * 220.0f, 200.0f, 200.0f});
+        }
+
+        miaopic::LayoutIndex index;
+        index.build(cards);
+
+        std::vector<uint32_t> indexedOut;
+        const double yTop = 50000.0;
+        const double yBottom = 51200.0;
+        QElapsedTimer timer;
+        timer.start();
+        for (int iter = 0; iter < 100; ++iter) {
+            index.queryVisible(cards, yTop, yBottom, indexedOut);
+        }
+        const double avgUs = static_cast<double>(timer.nsecsElapsed()) / (100.0 * 1000.0);
+
+        std::vector<uint32_t> bruteOut;
+        for (uint32_t i = 0; i < cards.size(); ++i) {
+            if (static_cast<double>(cards[i].y + cards[i].h) >= yTop &&
+                static_cast<double>(cards[i].y) <= yBottom) {
+                bruteOut.push_back(i);
+            }
+        }
+        std::sort(indexedOut.begin(), indexedOut.end());
+        std::sort(bruteOut.begin(), bruteOut.end());
+        QCOMPARE(indexedOut, bruteOut);
+        QVERIFY(std::binary_search(indexedOut.begin(), indexedOut.end(), 0U));
+        QVERIFY2(avgUs < 200.0, "极端超长竖图下线段树查询平均耗时应远低于 200us");
+
+        // NaN 输入必须安全返回空集而非误命中全表
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        index.queryRect(cards, 0.0, nan, 500.0, nan, indexedOut);
+        QVERIFY(indexedOut.empty());
+        index.queryVisible(cards, nan, 1000.0, indexedOut);
+        QVERIFY(indexedOut.empty());
+        QCOMPARE(index.hitTest(cards, 100.0, nan), -1);
+    }
 };
 
 QTEST_GUILESS_MAIN(LayoutBenchmarkTest)

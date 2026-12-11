@@ -22,23 +22,19 @@ Item {
     readonly property string omniFullQuery: omniBar.fullQueryText()
     readonly property real omniSceneX: {
         const _d = hudRoot.x + hudRoot.width + omniBar.x + omniBar.width
-        if (_d !== _d || !hudRoot.windowRoot) return hudRoot.x + omniBar.x
-        return omniBar.mapToItem(hudRoot.windowRoot, 0, 0).x
+        return (_d !== _d || !hudRoot.windowRoot) ? (hudRoot.x + omniBar.x) : omniBar.mapToItem(hudRoot.windowRoot, 0, 0).x
     }
     readonly property real omniSceneY: {
         const _d = hudRoot.y + hudRoot.height + omniBar.y + omniBar.height
-        if (_d !== _d || !hudRoot.windowRoot) return hudRoot.y + hudRoot.height
-        return omniBar.mapToItem(hudRoot.windowRoot, 0, 0).y + omniBar.height
+        return (_d !== _d || !hudRoot.windowRoot) ? (hudRoot.y + hudRoot.height) : (omniBar.mapToItem(hudRoot.windowRoot, 0, 0).y + omniBar.height)
     }
     readonly property real omniBarWidth: omniBar.width
 
     readonly property bool isFiltered: AppShellController.activePage !== "gallery"
-        || LibraryController.activeSection !== "all"
-        || LibraryController.minRating > 0
-        || LibraryController.activeTagIds.length > 0
-        || LibraryController.searchActive
-        || LibraryController.similarActive
+        || LibraryController.activeSection !== "all" || LibraryController.minRating > 0
+        || LibraryController.activeTagIds.length > 0 || LibraryController.searchActive || LibraryController.similarActive
 
+    readonly property var sectionLabels: ({ smart: "智能集合", orphans: "未分类", untagged: "未打标", trash: "回收站" })
     readonly property string breadcrumbText: {
         if (AppShellController.activePage === "board") {
             const bn = BoardController.boardName === "新建情绪板" ? "新建白板" : BoardController.boardName
@@ -46,16 +42,10 @@ Item {
         }
         if (LibraryController.similarActive) return "相似图"
         if (LibraryController.searchActive && LibraryController.activeSection !== "smart") return "检索结果"
-        if (LibraryController.activeSection === "smart") return "智能集合"
-        if (LibraryController.activeSection === "orphans") return "未分类"
-        if (LibraryController.activeSection === "untagged") return "未打标"
-        if (LibraryController.activeSection === "trash") return "回收站"
+        if (hudRoot.sectionLabels[LibraryController.activeSection]) return hudRoot.sectionLabels[LibraryController.activeSection]
         if (LibraryController.activeSection === "folder") {
-            const fid = LibraryController.activeFolderId
-            const list = LibraryController.flatFolders
-            for (let i = 0; i < list.length; ++i) {
-                if (String(list[i].id) === fid) return String(list[i].name)
-            }
+            const fid = LibraryController.activeFolderId, list = LibraryController.flatFolders
+            for (let i = 0; i < list.length; ++i) if (String(list[i].id) === fid) return String(list[i].name)
             return "文件夹"
         }
         if (LibraryController.minRating >= 5) return "五星精选"
@@ -71,15 +61,11 @@ Item {
     function syncHitTestRegions(): void {
         if (!hudRoot.windowRoot) return
         AppShellController.setTitleBarHeight(hudRoot.y + hudRoot.height + 4)
-
         const maxPos = maxBtn.mapToItem(hudRoot.windowRoot, 0, 0)
         AppShellController.setMaximizeButtonRect(maxPos.x, maxPos.y, maxBtn.width, maxBtn.height)
 
         const items = [leftGroup, omniBar, rightTools, minBtn, closeBtn]
-        const rects = [
-            // 左侧 48px 导轨 + 抽屉顶缘交互区保留点击事件
-            { x: 0, y: 0, w: Theme.railWidth + (AppShellController.sidebarCollapsed ? 0 : AppShellController.sidebarWidth), h: hudRoot.y + hudRoot.height + 4 }
-        ]
+        const rects = [{ x: 0, y: 0, w: Theme.railWidth + (AppShellController.sidebarCollapsed ? 0 : AppShellController.sidebarWidth), h: hudRoot.y + hudRoot.height + 4 }]
         for (let i = 0; i < items.length; ++i) {
             const it = items[i]
             if (!it || !it.visible) continue
@@ -87,6 +73,57 @@ Item {
             rects.push({ x: p.x, y: p.y, w: it.width, h: it.height })
         }
         AppShellController.setTitleBarInteractiveRects(rects)
+    }
+
+    component HudChipButton: Rectangle {
+        id: chipBtn
+        property string iconName: ""
+        property string tip: ""
+        property bool active: false
+        property int badgeCount: 0
+        signal triggered()
+
+        implicitWidth: chipBtn.badgeCount > 0 ? 48 : 32
+        implicitHeight: 32
+        radius: Theme.radiusSm
+        color: chipBtn.active ? Theme.accentSoft : (chipMouse.containsMouse ? Theme.bgHover : Theme.bgChip)
+        border.width: 1
+        border.color: chipBtn.active ? Theme.accentRing : Theme.borderSubtle
+
+        Row {
+            anchors.centerIn: parent; spacing: 4
+            MIcon {
+                anchors.verticalCenter: parent.verticalCenter
+                name: chipBtn.iconName; size: 16
+                color: chipBtn.active ? Theme.accentText : (chipMouse.containsMouse && chipBtn.iconName === "command" ? Theme.accentText : Theme.textSecondary)
+            }
+            MText {
+                visible: chipBtn.badgeCount > 0
+                anchors.verticalCenter: parent.verticalCenter
+                text: String(chipBtn.badgeCount)
+                color: Theme.accentText; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis
+            }
+        }
+        MouseArea { id: chipMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: chipBtn.triggered() }
+        MTooltip { visible: chipMouse.containsMouse; text: chipBtn.tip }
+    }
+
+    component WinCaptionBtn: Rectangle {
+        id: capBtn
+        property string iconName: ""
+        property bool danger: false
+        property bool externalHover: false
+        signal triggered()
+        readonly property bool isHot: capBtn.externalHover || capMouse.containsMouse
+
+        width: 32; height: 30; radius: Theme.radiusSm
+        color: capBtn.isHot ? (capBtn.danger ? Theme.closeHover : Theme.bgHover) : "transparent"
+
+        MIcon {
+            anchors.centerIn: parent; name: capBtn.iconName; size: 13
+            color: capBtn.isHot ? (capBtn.danger ? Theme.textOnAccent : Theme.textPrimary) : Theme.textSecondary
+        }
+        MouseArea { id: capMouse; anchors.fill: parent; hoverEnabled: true; onClicked: capBtn.triggered() }
     }
 
     implicitHeight: Theme.topHudHeight
@@ -103,12 +140,7 @@ Item {
         function onSidebarChanged(): void { syncTimer.restart() }
     }
 
-    Timer {
-        id: syncTimer
-        interval: 35
-        repeat: false
-        onTriggered: hudRoot.syncHitTestRegions()
-    }
+    Timer { id: syncTimer; interval: 35; repeat: false; onTriggered: hudRoot.syncHitTestRegions() }
 
     GlassSurface {
         anchors.fill: parent
@@ -120,343 +152,77 @@ Item {
     }
 
     RowLayout {
-        anchors.fill: parent
-        anchors.leftMargin: 10
-        anchors.rightMargin: 8
+        anchors { fill: parent; leftMargin: 10; rightMargin: 8 }
         spacing: 8
 
-        // 左段：导航历史后退/前进 + 当前路径面包屑胶囊（点击 × 回到全部素材）
+        // 左段：导航历史后退/前进 + 当前路径面包屑胶囊
         RowLayout {
             id: leftGroup
             spacing: 4
 
-            Rectangle {
-                implicitWidth: 30
-                implicitHeight: 30
-                radius: Theme.radiusSm
-                color: backMouse.containsMouse && LibraryController.canGoBack ? Theme.bgHover : "transparent"
-                opacity: LibraryController.canGoBack ? 1.0 : 0.35
-
-                MIcon {
-                    anchors.centerIn: parent
-                    name: "arrow-left"
-                    size: 15
-                    color: Theme.textSecondary
-                }
-                MouseArea {
-                    id: backMouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    enabled: LibraryController.canGoBack
-                    cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-                    onClicked: LibraryController.goBack()
-                }
-                MTooltip { visible: backMouse.containsMouse; text: "后退 (Alt+← / 鼠标侧键)" }
-            }
+            MIconButton { iconName: "arrow-left"; iconSize: 15; buttonSize: 30; enabled: LibraryController.canGoBack; tooltipText: "后退 (Alt+← / 鼠标侧键)"; onClicked: LibraryController.goBack() }
+            MIconButton { iconName: "arrow-right"; iconSize: 15; buttonSize: 30; enabled: LibraryController.canGoForward; tooltipText: "前进 (Alt+→ / 鼠标侧键)"; onClicked: LibraryController.goForward() }
 
             Rectangle {
-                implicitWidth: 30
-                implicitHeight: 30
-                radius: Theme.radiusSm
-                color: fwdMouse.containsMouse && LibraryController.canGoForward ? Theme.bgHover : "transparent"
-                opacity: LibraryController.canGoForward ? 1.0 : 0.35
-
-                MIcon {
-                    anchors.centerIn: parent
-                    name: "arrow-right"
-                    size: 15
-                    color: Theme.textSecondary
-                }
-                MouseArea {
-                    id: fwdMouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    enabled: LibraryController.canGoForward
-                    cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-                    onClicked: LibraryController.goForward()
-                }
-                MTooltip { visible: fwdMouse.containsMouse; text: "前进 (Alt+→ / 鼠标侧键)" }
-            }
-
-            Rectangle {
-                id: crumbPill
-                implicitWidth: crumbRow.implicitWidth + 16
-                implicitHeight: 30
-                radius: Theme.radiusSm
+                implicitWidth: crumbRow.implicitWidth + 16; implicitHeight: 30; radius: Theme.radiusSm
                 color: hudRoot.isFiltered ? Theme.accentSoft : Theme.bgChip
-                border.width: 1
-                border.color: hudRoot.isFiltered ? Theme.accentRing : Theme.borderSubtle
+                border.width: 1; border.color: hudRoot.isFiltered ? Theme.accentRing : Theme.borderSubtle
 
                 RowLayout {
                     id: crumbRow
-                    anchors.centerIn: parent
-                    spacing: 6
-
+                    anchors.centerIn: parent; spacing: 6
                     MText {
-                        Layout.alignment: Qt.AlignVCenter
+                        Layout.alignment: Qt.AlignVCenter; Layout.maximumWidth: 132
                         text: hudRoot.breadcrumbText
                         color: hudRoot.isFiltered ? Theme.accentText : Theme.textEmphasis
-                        fontSize: Theme.fontSizeMd
-                        fontWeight: Theme.weightEmphasis
-                        Layout.maximumWidth: 132
-                        elideRight: true
+                        fontSize: Theme.fontSizeMd; fontWeight: Theme.weightEmphasis; elideRight: true
                     }
-
                     MIcon {
-                        Layout.alignment: Qt.AlignVCenter
-                        visible: hudRoot.isFiltered
-                        name: "close"
-                        size: 11
-                        color: crumbClearMouse.containsMouse ? Theme.textPrimary : Theme.accentText
-
-                        MouseArea {
-                            id: crumbClearMouse
-                            anchors.fill: parent
-                            anchors.margins: -5
-                            hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: hudRoot.resetBreadcrumb()
-                        }
+                        Layout.alignment: Qt.AlignVCenter; visible: hudRoot.isFiltered
+                        name: "close"; size: 11; color: crumbClearMouse.containsMouse ? Theme.textPrimary : Theme.accentText
+                        MouseArea { id: crumbClearMouse; anchors { fill: parent; margins: -5 } hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: hudRoot.resetBreadcrumb() }
                     }
                 }
             }
         }
 
-        // 中段：检索命令行（Omni-Bar，内嵌快捷键标）
+        // 中段：检索命令行（Omni-Bar）
         OmniBarShell {
             id: omniBar
-            Layout.fillWidth: true
-            Layout.minimumWidth: 220
-            Layout.maximumWidth: 680
-            Layout.alignment: Qt.AlignVCenter
+            Layout.fillWidth: true; Layout.minimumWidth: 220; Layout.maximumWidth: 680; Layout.alignment: Qt.AlignVCenter
             onSubmitted: (q) => hudRoot.omniSubmitted(q)
             onRequestSaveSmartFolder: (q) => hudRoot.omniSaveSmartFolder(q)
         }
 
-        // 弹性拖拽空白区（供 Win32 HTCAPTION 拖动窗口 / 双击最大化，宽屏下自动撑开以确保右段工具与窗控始终贴右不动）
-        Item {
-            Layout.fillWidth: true
-            Layout.minimumWidth: 8
-            implicitHeight: 24
-        }
+        // 弹性拖拽空白区（供 Win32 HTCAPTION 拖动窗口）
+        Item { Layout.fillWidth: true; Layout.minimumWidth: 8; implicitHeight: 24 }
 
-        // 右段：多维筛选 + 命令面板 + 色相快筛 + 检查器开关 + Win11 窗控三键
+        // 右段：多维筛选 + 命令面板 + 色相快筛 + 检查器开关
         RowLayout {
             id: rightTools
             objectName: "topSearchRightTools"
             spacing: 5
 
-            // 多维视觉分面筛选条开关 (F)
-            Rectangle {
-                implicitWidth: LibraryController.activeFacetCount > 0 ? 48 : 32
-                implicitHeight: 32
-                radius: Theme.radiusSm
-                color: (AppShellController.filterBarOpen || LibraryController.activeFacetCount > 0)
-                    ? Theme.accentSoft
-                    : (filterBarMouse.containsMouse ? Theme.bgHover : Theme.bgChip)
-                border.width: 1
-                border.color: (AppShellController.filterBarOpen || LibraryController.activeFacetCount > 0)
-                    ? Theme.accentRing : Theme.borderSubtle
-
-                Row {
-                    anchors.centerIn: parent
-                    spacing: 4
-                    MIcon {
-                        anchors.verticalCenter: parent.verticalCenter
-                        name: "filter"
-                        size: 16
-                        color: (AppShellController.filterBarOpen || LibraryController.activeFacetCount > 0)
-                            ? Theme.accentText : Theme.textSecondary
-                    }
-                    MText {
-                        visible: LibraryController.activeFacetCount > 0
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: String(LibraryController.activeFacetCount)
-                        color: Theme.accentText
-                        fontSize: Theme.fontSizeXs
-                        fontWeight: Theme.weightEmphasis
-                    }
-                }
-
-                MouseArea {
-                    id: filterBarMouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: AppShellController.toggleFilterBar()
-                }
-                MTooltip {
-                    visible: filterBarMouse.containsMouse
-                    text: "多维视觉筛选条 (F)：格式 / 画幅 / 分辨率 / HDR / CMYK"
-                }
+            HudChipButton {
+                iconName: "filter"
+                badgeCount: LibraryController.activeFacetCount
+                active: AppShellController.filterBarOpen || LibraryController.activeFacetCount > 0
+                tip: "多维视觉筛选条 (F)：格式 / 画幅 / 分辨率 / HDR / CMYK"
+                onTriggered: AppShellController.toggleFilterBar()
             }
-
-            // 命令面板与快跳入口 (Ctrl+P / J)
-            Rectangle {
-                implicitWidth: 32
-                implicitHeight: 32
-                radius: Theme.radiusSm
-                color: cmdMouse.containsMouse ? Theme.bgHover : Theme.bgChip
-                border.width: 1
-                border.color: Theme.borderSubtle
-
-                MIcon {
-                    anchors.centerIn: parent
-                    name: "command"
-                    size: 16
-                    color: cmdMouse.containsMouse ? Theme.accentText : Theme.textSecondary
-                }
-                MouseArea {
-                    id: cmdMouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: hudRoot.openCommandPalette()
-                }
-                MTooltip {
-                    visible: cmdMouse.containsMouse
-                    text: "快跳与命令面板 (Ctrl+P / J)"
-                }
-            }
-
-            // 色相快筛按钮
-            Rectangle {
-                implicitWidth: 32
-                implicitHeight: 32
-                radius: Theme.radiusSm
-                color: AppShellController.hueExplorerOpen
-                    ? Theme.accentSoft
-                    : (hueMouse.containsMouse ? Theme.bgHover : Theme.bgChip)
-                border.width: 1
-                border.color: AppShellController.hueExplorerOpen ? Theme.accentRing : Theme.borderSubtle
-
-                MIcon {
-                    anchors.centerIn: parent
-                    name: "palette"
-                    size: 16
-                    color: AppShellController.hueExplorerOpen ? Theme.accentText : Theme.textSecondary
-                }
-
-                MouseArea {
-                    id: hueMouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: AppShellController.toggleHueExplorer()
-                }
-                MTooltip {
-                    visible: hueMouse.containsMouse
-                    text: "展开 / 收起跨目录色相探索条"
-                }
-            }
-
-            // 检查器开关 (I)
-            Rectangle {
-                implicitWidth: 32
-                implicitHeight: 32
-                radius: Theme.radiusSm
-                color: AppShellController.inspectorOpen
-                    ? Theme.accentSoft
-                    : (inspToggleMouse.containsMouse ? Theme.bgHover : Theme.bgChip)
-                border.width: 1
-                border.color: AppShellController.inspectorOpen ? Theme.accentRing : Theme.borderSubtle
-
-                MIcon {
-                    anchors.centerIn: parent
-                    name: "inspector"
-                    size: 16
-                    color: AppShellController.inspectorOpen ? Theme.accentText : Theme.textSecondary
-                }
-
-                MouseArea {
-                    id: inspToggleMouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: AppShellController.toggleInspector()
-                }
-                MTooltip {
-                    visible: inspToggleMouse.containsMouse
-                    text: "切换右侧悬浮玻璃检查器 (I)"
-                }
-            }
+            HudChipButton { iconName: "command"; tip: "快跳与命令面板 (" + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqCommandPalette) + " / " + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqCommandPaletteAlt) + ")"; onTriggered: hudRoot.openCommandPalette() }
+            HudChipButton { iconName: "palette"; active: AppShellController.hueExplorerOpen; tip: "展开 / 收起跨目录色相探索条"; onTriggered: AppShellController.toggleHueExplorer() }
+            HudChipButton { iconName: "inspector"; active: AppShellController.inspectorOpen; tip: "切换右侧属性检查器 (I)"; onTriggered: AppShellController.toggleInspector() }
         }
 
-        // 窗控分割线
-        Rectangle {
-            implicitWidth: 1
-            implicitHeight: 18
-            color: Theme.borderSubtle
-        }
+        Rectangle { implicitWidth: 1; implicitHeight: 18; color: Theme.borderSubtle }
 
-        // 无边框 Windows 11 矢量窗控三键（最小化 / 最大化 Snap Layout / 关闭）
+        // 无边框 Windows 11 矢量窗控三键
         Row {
             spacing: 2
-
-            Rectangle {
-                id: minBtn
-                width: 32
-                height: 30
-                radius: Theme.radiusSm
-                color: minMouse.containsMouse ? Theme.bgHover : "transparent"
-
-                MIcon {
-                    anchors.centerIn: parent
-                    name: "win-min"
-                    size: 13
-                    color: minMouse.containsMouse ? Theme.textPrimary : Theme.textSecondary
-                }
-                MouseArea {
-                    id: minMouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    onClicked: AppShellController.minimizeWindow()
-                }
-            }
-
-            Rectangle {
-                id: maxBtn
-                width: 32
-                height: 30
-                radius: Theme.radiusSm
-                color: (AppShellController.maxButtonHovered || maxMouse.containsMouse)
-                    ? Theme.bgHover : "transparent"
-
-                MIcon {
-                    anchors.centerIn: parent
-                    name: AppShellController.windowMaximized ? "win-restore" : "win-max"
-                    size: 13
-                    color: (AppShellController.maxButtonHovered || maxMouse.containsMouse)
-                        ? Theme.textPrimary : Theme.textSecondary
-                }
-                MouseArea {
-                    id: maxMouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    onClicked: AppShellController.toggleMaximizeWindow()
-                }
-            }
-
-            Rectangle {
-                id: closeBtn
-                width: 32
-                height: 30
-                radius: Theme.radiusSm
-                color: closeMouse.containsMouse ? Theme.closeHover : "transparent"
-
-                MIcon {
-                    anchors.centerIn: parent
-                    name: "close"
-                    size: 13
-                    color: closeMouse.containsMouse ? Theme.textOnAccent : Theme.textSecondary
-                }
-                MouseArea {
-                    id: closeMouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    onClicked: AppShellController.closeWindow()
-                }
-            }
+            WinCaptionBtn { id: minBtn; iconName: "win-min"; onTriggered: AppShellController.minimizeWindow() }
+            WinCaptionBtn { id: maxBtn; iconName: AppShellController.windowMaximized ? "win-restore" : "win-max"; externalHover: AppShellController.maxButtonHovered; onTriggered: AppShellController.toggleMaximizeWindow() }
+            WinCaptionBtn { id: closeBtn; iconName: "close"; danger: true; onTriggered: AppShellController.closeWindow() }
         }
     }
 }

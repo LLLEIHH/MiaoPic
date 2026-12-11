@@ -709,6 +709,7 @@ fn shared_hash_quota_eviction_preserves_disk_file_for_other_asset() {
         byte_size: payload.len() as u64,
         last_accessed_at: 100,
         source_hash: shared_hash.into(),
+        color_pipe_ver: crate::media::thumb_db::COLOR_PIPE_VERSION,
     })
     .unwrap();
     db.upsert(&crate::media::thumb_db::ThumbCacheRecord {
@@ -722,6 +723,7 @@ fn shared_hash_quota_eviction_preserves_disk_file_for_other_asset() {
         byte_size: payload.len() as u64,
         last_accessed_at: 200,
         source_hash: shared_hash.into(),
+        color_pipe_ver: crate::media::thumb_db::COLOR_PIPE_VERSION,
     })
     .unwrap();
 
@@ -1033,6 +1035,7 @@ fn thumb_cache_index_concurrent_wal_readers_with_writer() {
             file_mtime_ns: 1_700_000_000_000_000_000 + i64::from(i),
             byte_size: 12_345,
             last_accessed_at: 1_700_000_000_000,
+            color_pipe_ver: crate::media::thumb_db::COLOR_PIPE_VERSION,
         })
         .unwrap();
     }
@@ -1062,6 +1065,7 @@ fn thumb_cache_index_concurrent_wal_readers_with_writer() {
             file_mtime_ns: 1_700_000_000_000_000_000 + i64::from(i),
             byte_size: 20_000,
             last_accessed_at: 1_700_000_000_500,
+            color_pipe_ver: crate::media::thumb_db::COLOR_PIPE_VERSION,
         })
         .unwrap();
     }
@@ -1093,6 +1097,7 @@ fn evict_queries_use_idx_thumb_lru_without_temp_btree() {
         byte_size: 4000,
         last_accessed_at: 10,
         source_hash: "aaaa1111bbbb2222".into(),
+        color_pipe_ver: crate::media::thumb_db::COLOR_PIPE_VERSION,
     })
     .unwrap();
     idx.upsert(&ThumbCacheRecord {
@@ -1106,6 +1111,7 @@ fn evict_queries_use_idx_thumb_lru_without_temp_btree() {
         byte_size: 4000,
         last_accessed_at: 500,
         source_hash: "cccc3333dddd4444".into(),
+        color_pipe_ver: crate::media::thumb_db::COLOR_PIPE_VERSION,
     })
     .unwrap();
 

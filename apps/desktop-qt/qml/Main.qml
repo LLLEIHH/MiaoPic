@@ -27,17 +27,21 @@ Window {
     property bool folderDissolveConfirmOpen: false
     property var folderDissolvePlan: ({})
     property bool boardLoaderWarm: false
+    property bool inspectorLoaderWarm: false
     property bool boardSpaceHeld: false
 
     readonly property bool anyModalOpen: root.preferencesModalOpen || root.pluginModalOpen
         || root.syncModalOpen || root.libraryManagerModalOpen || root.importModalOpen
         || root.duplicateStudioOpen || root.insightsModalOpen || root.batchExportModalOpen
         || root.trashConfirmOpen || root.folderDeleteConfirmOpen || root.folderDissolveConfirmOpen
-        || folderActionModal.open
-        || folderColorPickerModal.open || indexedFolderActionModal.open
+        || folderActionModal.open || folderColorPickerModal.open || indexedFolderActionModal.open
         || LibraryController.lockConflictOpen || commandPalette.open
-        || pluginActionDialog.open
-        || ctxOverlays.anyModalOpen
+        || pluginActionDialog.open || ctxOverlays.anyModalOpen
+    readonly property bool shortcutBaseOk: !root.anyModalOpen && !root.isEditingText() && !AppShellController.shortcutRecording
+    readonly property bool galleryShortcutOk: root.shortcutBaseOk && root.pageIndex() === 0 && !lightbox.open
+    readonly property bool lightboxShortcutOk: root.shortcutBaseOk && lightbox.open
+
+    component ModalLoader: Loader { anchors.fill: parent; z: 80 }
 
     function openBatchExport(ids: var): void {
         if (!ids || ids.length === 0) {
@@ -49,15 +53,14 @@ Window {
     }
 
     onClosing: ctxOverlays.closeAllPopups()
+    onActiveChanged: if (!active) root.boardSpaceHeld = false
 
     function isEditingText(): bool {
-        const focused = root.activeFocusItem
-        return focused !== null && (focused instanceof TextInput || focused instanceof TextEdit)
+        const f = root.activeFocusItem
+        return f !== null && (f instanceof TextInput || f instanceof TextEdit)
     }
 
-    function pageIndex(): int {
-        return AppShellController.activePage === "board" ? 1 : 0
-    }
+    function pageIndex(): int { return AppShellController.activePage === "board" ? 1 : 0 }
 
     function resetAllFilters(): void {
         root.activeRailTab = "all"
@@ -69,25 +72,62 @@ Window {
     }
 
     function applyQuickRating(stars: int): void {
-        if (root.pageIndex() !== 0 || LibraryController.readOnly || LibraryController.activeSection === "trash") {
-            return
-        }
-        if (lightbox.open && lightbox.currentAssetId.length > 0) {
-            OrganizeController.setRating([lightbox.currentAssetId], stars)
-            return
-        }
-        if (galleryView.selectedAssetIds && galleryView.selectedAssetIds.length > 0) {
-            OrganizeController.setRating(galleryView.selectedAssetIds, stars)
-        }
+        if (root.pageIndex() !== 0 || LibraryController.readOnly || LibraryController.activeSection === "trash") return
+        if (lightbox.open && lightbox.currentAssetId.length > 0) OrganizeController.setRating([lightbox.currentAssetId], stars)
+        else if (galleryView.selectedAssetIds && galleryView.selectedAssetIds.length > 0) OrganizeController.setRating(galleryView.selectedAssetIds, stars)
     }
 
     function openLightboxAtSelection(): void {
         if (root.pageIndex() !== 0 || LibraryController.currentAssetCount <= 0) return
-        const idx = galleryView.selectedCardIndex >= 0 ? galleryView.selectedCardIndex : 0
-        lightbox.openAt(idx)
+        lightbox.openAt(galleryView.selectedCardIndex >= 0 ? galleryView.selectedCardIndex : 0)
     }
 
-    // 默认启动尺寸：4K 分辨率下 2200×1600，其他分辨率按屏幕比例等比缩放
+    function handleGalleryContextAction(act: string, payload: var): void {
+        if (act === "compare") ctxOverlays.openCompare(payload)
+        else if (act === "pin") ctxOverlays.openPinnedPreview(String(payload))
+        else if (act === "editTags") AppShellController.inspectorOpen = true
+        else if (act === "rename") ctxOverlays.openRename(payload)
+        else if (act === "convertFormat") ctxOverlays.openConvertFormat(payload.ids, String(payload.format || "webp"))
+        else if (act === "boardRefs") ctxOverlays.openBoardRefs(String(payload))
+        else if (act === "createBoard") folderActionModal.openCreateBoardWithAssets(payload)
+        else if (act === "sysTrash") ctxOverlays.openSystemTrashConfirm(payload)
+        else if (act === "relocate") ctxOverlays.openRelocateOffline()
+        else if (act === "createSubfolder") folderActionModal.openAction("createFolder", String(payload), "", "")
+        else if (act === "renameSubfolder") folderActionModal.openAction("renameFolder", String(payload.id), String(payload.name), "")
+        else if (act === "customFolderColor") folderColorPickerModal.openForFolder(String(payload.id), String(payload.name), String(payload.color || ""))
+    }
+
+    function handleEscape(): void {
+        // PluginActionDialog 必须位于 seqEscape 首位，确保插件弹窗优先关闭
+        if (pluginActionDialog.open) { pluginActionDialog.open = false; return }
+        if (commandPalette.open) { commandPalette.closePalette(); return }
+        if (root.duplicateStudioOpen) { root.duplicateStudioOpen = false; return }
+        if (root.insightsModalOpen) { root.insightsModalOpen = false; return }
+        if (root.batchExportModalOpen) { root.batchExportModalOpen = false; return }
+        if (LibraryController.lockConflictOpen) { LibraryController.dismissLockConflict(); return }
+        if (ctxOverlays.dismissTop()) return
+        if (root.trashConfirmOpen) { root.trashConfirmOpen = false; return }
+        if (root.folderDeleteConfirmOpen) { root.folderDeleteConfirmOpen = false; return }
+        if (root.folderDissolveConfirmOpen) { root.folderDissolveConfirmOpen = false; return }
+        if (indexedFolderActionModal.open) { indexedFolderActionModal.cancelAndClose(); return }
+        if (folderColorPickerModal.open) { folderColorPickerModal.open = false; return }
+        if (folderActionModal.open) { folderActionModal.open = false; return }
+        if (root.libraryManagerModalOpen) { root.libraryManagerModalOpen = false; return }
+        if (root.importModalOpen) { root.importModalOpen = false; return }
+        if (root.pluginModalOpen) { root.pluginModalOpen = false; return }
+        if (root.syncModalOpen) { root.syncModalOpen = false; return }
+        if (root.preferencesModalOpen) { root.preferencesModalOpen = false; return }
+        if (LibraryController.inlineFolderCreateActive) { LibraryController.cancelInlineCreateFolder(); return }
+        if (appSidebar.isInlineRenaming()) { appSidebar.cancelInlineRename(); return }
+        if (root.isEditingText()) { topSearchHud.blurOmniBar(); shellRoot.forceActiveFocus(); return }
+        if (lightbox.open) { lightbox.close(); return }
+        if (galleryView.selectedCount > 0) { galleryView.clearSelection(); return }
+        if (bottomDock.popoverOpen) { bottomDock.closePopovers(); return }
+        if (AppShellController.filterBarOpen) { AppShellController.filterBarOpen = false; return }
+        if (AppShellController.hueExplorerOpen) { AppShellController.hueExplorerOpen = false; return }
+        if (AppShellController.inspectorOpen) AppShellController.inspectorOpen = false
+    }
+
     width: AppShellController.defaultWindowWidth
     height: AppShellController.defaultWindowHeight
     minimumWidth: 900
@@ -95,91 +135,80 @@ Window {
     visible: true
     color: Theme.bgCanvas
     title: "MiaoPic 喵图 v3"
-
     Behavior on color { ColorAnimation { duration: Theme.animNormal } }
 
     Timer {
         id: boardUnloadTimer
         interval: 5000
         repeat: false
-        onTriggered: {
-            if (root.pageIndex() !== 1) {
-                root.boardLoaderWarm = false
-            }
-        }
+        onTriggered: if (root.pageIndex() !== 1) root.boardLoaderWarm = false
+    }
+
+    // 冷启动后静默预热属性检查器，消除首次唤出时的 QML 实例化帧卡顿
+    Timer {
+        id: inspectorWarmTimer
+        interval: 650
+        running: true
+        repeat: false
+        onTriggered: root.inspectorLoaderWarm = true
     }
 
     Connections {
         target: AppShellController
         function onActivePageChanged(): void {
-            if (AppShellController.activePage === "board") {
-                boardUnloadTimer.stop()
-                root.boardLoaderWarm = true
-            } else if (root.boardLoaderWarm) {
-                boardUnloadTimer.restart()
-            }
+            if (AppShellController.activePage === "board") { boardUnloadTimer.stop(); root.boardLoaderWarm = true }
+            else if (root.boardLoaderWarm) boardUnloadTimer.restart()
         }
         function onCanvasFocusRequested(): void { shellRoot.forceActiveFocus() }
-        function onNavigationBackRequested(): void {
-            if (!lightbox.open && !root.anyModalOpen && root.pageIndex() === 0) LibraryController.goBack()
-        }
-        function onNavigationForwardRequested(): void {
-            if (!lightbox.open && !root.anyModalOpen && root.pageIndex() === 0) LibraryController.goForward()
-        }
+        function onNavigationBackRequested(): void { if (!lightbox.open && !root.anyModalOpen && root.pageIndex() === 0) LibraryController.goBack() }
+        function onNavigationForwardRequested(): void { if (!lightbox.open && !root.anyModalOpen && root.pageIndex() === 0) LibraryController.goForward() }
     }
 
     // ---- 全局键盘快捷键契约（绑定至 ShortcutRegistry 单一真相源；输入文本或弹窗打开时自动避让） ----
-    Shortcut { sequence: ShortcutRegistry.seqCommandPalette; enabled: !root.anyModalOpen || commandPalette.open; onActivated: commandPalette.openPalette() }
-    Shortcut { sequence: ShortcutRegistry.seqCommandPaletteAlt; enabled: !root.anyModalOpen && !root.isEditingText() && !lightbox.open; onActivated: commandPalette.openPalette() }
+    Shortcut { sequence: ShortcutRegistry.seqCommandPalette; enabled: (!root.anyModalOpen || commandPalette.open) && !AppShellController.shortcutRecording; onActivated: commandPalette.openPalette() }
+    Shortcut { sequence: ShortcutRegistry.seqCommandPaletteAlt; enabled: root.shortcutBaseOk && !lightbox.open; onActivated: commandPalette.openPalette() }
     Shortcut { sequence: ShortcutRegistry.seqNavBack; enabled: !root.anyModalOpen && !lightbox.open && root.pageIndex() === 0; onActivated: LibraryController.goBack() }
     Shortcut { sequence: ShortcutRegistry.seqNavForward; enabled: !root.anyModalOpen && !lightbox.open && root.pageIndex() === 0; onActivated: LibraryController.goForward() }
-    Shortcut { sequence: ShortcutRegistry.seqToggleTheme; enabled: !root.anyModalOpen && !root.isEditingText(); onActivated: Theme.toggleTheme() }
+    Shortcut { sequence: ShortcutRegistry.seqToggleTheme; enabled: root.shortcutBaseOk; onActivated: Theme.toggleTheme() }
     Shortcut { sequence: ShortcutRegistry.seqSearchFocus; enabled: !root.anyModalOpen; onActivated: { if (lightbox.open) lightbox.close(); topSearchHud.focusOmniBar() } }
-    Shortcut { sequence: ShortcutRegistry.seqSearchFocusAlt; enabled: !root.anyModalOpen && !root.isEditingText() && !lightbox.open; onActivated: topSearchHud.focusOmniBar() }
-    Shortcut {
-        sequence: ShortcutRegistry.seqToggleSidebar
-        enabled: !root.anyModalOpen && !root.isEditingText()
-        onActivated: {
-            if (lightbox.open) lightbox.cycleBg()
-            else AppShellController.toggleSidebar()
-        }
-    }
-    Shortcut { sequence: ShortcutRegistry.seqToggleSidebarAlt; enabled: !root.anyModalOpen && !root.isEditingText() && !lightbox.open; onActivated: AppShellController.toggleSidebar() }
-    Shortcut { sequence: ShortcutRegistry.seqToggleInspector; enabled: !root.anyModalOpen && !root.isEditingText(); onActivated: AppShellController.toggleInspector() }
+    Shortcut { sequence: ShortcutRegistry.seqSearchFocusAlt; enabled: root.shortcutBaseOk && !lightbox.open; onActivated: topSearchHud.focusOmniBar() }
+    Shortcut { sequence: ShortcutRegistry.seqToggleSidebar; enabled: root.shortcutBaseOk; onActivated: lightbox.open ? lightbox.lbCall("cycleBg") : AppShellController.toggleSidebar() }
+    Shortcut { sequence: ShortcutRegistry.seqToggleSidebarAlt; enabled: root.shortcutBaseOk && !lightbox.open; onActivated: AppShellController.toggleSidebar() }
+    Shortcut { sequence: ShortcutRegistry.seqToggleInspector; enabled: root.shortcutBaseOk; onActivated: AppShellController.toggleInspector() }
     Shortcut {
         sequence: ShortcutRegistry.seqCopyBitmap
-        enabled: !root.anyModalOpen && !root.isEditingText() && root.pageIndex() === 0
+        enabled: root.shortcutBaseOk && root.pageIndex() === 0
         onActivated: {
             if (lightbox.open && lightbox.currentAssetId.length > 0) TransferController.copyBitmapToClipboard(lightbox.currentAssetId)
             else if (galleryView.selectedAssetIds && galleryView.selectedAssetIds.length > 0) TransferController.copyBitmapToClipboard(galleryView.selectedAssetIds[0])
         }
     }
-    Shortcut { sequence: ShortcutRegistry.seqPasteImport; enabled: !root.anyModalOpen && !root.isEditingText() && root.pageIndex() === 0 && !lightbox.open; onActivated: ImportController.pasteFromClipboard() }
-    Shortcut { sequence: ShortcutRegistry.seqSelectAll; enabled: !root.anyModalOpen && !root.isEditingText() && root.pageIndex() === 0 && !lightbox.open; onActivated: galleryView.selectAll() }
-    Shortcut { sequence: ShortcutRegistry.seqOpenLightbox; enabled: !root.anyModalOpen && !root.isEditingText() && root.pageIndex() === 0; onActivated: lightbox.open ? lightbox.close() : root.openLightboxAtSelection() }
-    Shortcut { sequence: ShortcutRegistry.seqLightboxPrev; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.prev() }
-    Shortcut { sequence: ShortcutRegistry.seqLightboxNext; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.next() }
-    Shortcut { sequence: ShortcutRegistry.seqLightboxMirrorX; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.toggleMirrorX() }
-    Shortcut { sequence: ShortcutRegistry.seqLightboxMirrorY; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.toggleMirrorY() }
-    Shortcut { sequence: ShortcutRegistry.seqLightboxRotateCw; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.rotateCw() }
-    Shortcut { sequence: ShortcutRegistry.seqLightboxRotateCcw; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.rotateCcw() }
-    Shortcut { sequence: ShortcutRegistry.seqLightboxGrid; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.cycleGrid() }
-    Shortcut { sequence: ShortcutRegistry.seqLightboxGrayscale; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.toggleGrayscale() }
-    Shortcut { sequence: ShortcutRegistry.seqLightboxEyedropper; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.toggleEyedropper() }
-    Shortcut { sequence: ShortcutRegistry.seqLightboxAnnotate; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.toggleAnnotate() }
-    Shortcut { sequence: ShortcutRegistry.seqLightboxSlideshow; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.toggleSlideshow() }
-    Shortcut { sequence: ShortcutRegistry.seqLightboxLockZoom; enabled: !root.anyModalOpen && !root.isEditingText() && lightbox.open; onActivated: lightbox.toggleLockZoom() }
+    Shortcut { sequence: ShortcutRegistry.seqPasteImport; enabled: root.galleryShortcutOk; onActivated: ImportController.pasteFromClipboard() }
+    Shortcut { sequence: ShortcutRegistry.seqSelectAll; enabled: root.galleryShortcutOk; onActivated: galleryView.selectAll() }
+    Shortcut { sequence: ShortcutRegistry.seqOpenLightbox; enabled: root.shortcutBaseOk && root.pageIndex() === 0; onActivated: lightbox.open ? lightbox.close() : root.openLightboxAtSelection() }
+    Shortcut { sequence: ShortcutRegistry.seqLightboxPrev; enabled: root.lightboxShortcutOk; onActivated: lightbox.lbCall("prev") }
+    Shortcut { sequence: ShortcutRegistry.seqLightboxNext; enabled: root.lightboxShortcutOk; onActivated: lightbox.lbCall("next") }
+    Shortcut { sequence: ShortcutRegistry.seqLightboxMirrorX; enabled: root.lightboxShortcutOk; onActivated: lightbox.lbToggle("mirrorX") }
+    Shortcut { sequence: ShortcutRegistry.seqLightboxMirrorY; enabled: root.lightboxShortcutOk; onActivated: lightbox.lbToggle("mirrorY") }
+    Shortcut { sequence: ShortcutRegistry.seqLightboxRotateCw; enabled: root.lightboxShortcutOk; onActivated: lightbox.lbCall("rotateCw") }
+    Shortcut { sequence: ShortcutRegistry.seqLightboxRotateCcw; enabled: root.lightboxShortcutOk; onActivated: lightbox.lbCall("rotateCcw") }
+    Shortcut { sequence: ShortcutRegistry.seqLightboxGrid; enabled: root.lightboxShortcutOk; onActivated: lightbox.lbCall("cycleGrid") }
+    Shortcut { sequence: ShortcutRegistry.seqLightboxGrayscale; enabled: root.lightboxShortcutOk; onActivated: lightbox.lbToggle("grayscaleMode") }
+    Shortcut { sequence: ShortcutRegistry.seqLightboxEyedropper; enabled: root.lightboxShortcutOk; onActivated: lightbox.lbCall("toggleEyedropper") }
+    Shortcut { sequence: ShortcutRegistry.seqLightboxAnnotate; enabled: root.lightboxShortcutOk; onActivated: lightbox.lbCall("toggleAnnotate") }
+    Shortcut { sequence: ShortcutRegistry.seqLightboxSlideshow; enabled: root.lightboxShortcutOk; onActivated: lightbox.lbCall("toggleSlideshow") }
+    Shortcut { sequence: ShortcutRegistry.seqLightboxLockZoom; enabled: root.lightboxShortcutOk; onActivated: lightbox.lbToggle("lockZoom") }
     Shortcut {
         sequence: ShortcutRegistry.seqToggleFilterBar
-        enabled: !root.anyModalOpen && !root.isEditingText()
+        enabled: root.shortcutBaseOk
         onActivated: {
-            if (lightbox.open) lightbox.toggleFilmstrip()
+            if (lightbox.open) lightbox.lbToggle("filmstripOpen")
             else if (root.pageIndex() === 0) AppShellController.toggleFilterBar()
         }
     }
     Shortcut {
         sequence: ShortcutRegistry.seqDelete
-        enabled: !root.anyModalOpen && !root.isEditingText() && !LibraryController.readOnly && !lightbox.open
+        enabled: root.shortcutBaseOk && !LibraryController.readOnly && !lightbox.open
         onActivated: {
             if (root.pageIndex() === 1) { BoardController.deleteSelectedNodes(); return }
             if (root.pageIndex() !== 0) return
@@ -189,93 +218,50 @@ Window {
                 root.trashConfirmAssetIds = ids; root.trashConfirmOpen = true
             } else {
                 const ctxFid = LibraryController.activeSection === "folder" ? LibraryController.activeFolderId : ""
-                OrganizeController.requestRemoveAssets(
-                    ids,
-                    LibraryController.libraryMode === "indexed" ? "index_only" : "trash",
-                    ctxFid
-                )
+                OrganizeController.requestRemoveAssets(ids, LibraryController.libraryMode === "indexed" ? "index_only" : "trash", ctxFid)
                 galleryView.clearSelection()
             }
         }
     }
     Shortcut {
         sequence: ShortcutRegistry.seqSystemTrash
-        enabled: !root.anyModalOpen && !root.isEditingText() && !LibraryController.readOnly && root.pageIndex() === 0 && !lightbox.open
+        enabled: root.galleryShortcutOk && !LibraryController.readOnly
         onActivated: {
-            if (galleryView.selectedAssetIds.length > 0) {
-                if (LibraryController.libraryMode === "indexed") {
-                    const ctxFid = LibraryController.activeSection === "folder" ? LibraryController.activeFolderId : ""
-                    OrganizeController.requestRemoveAssets(galleryView.selectedAssetIds, "system_trash", ctxFid)
-                } else {
-                    ctxOverlays.openSystemTrashConfirm(galleryView.selectedAssetIds)
-                }
+            if (galleryView.selectedAssetIds.length === 0) return
+            if (LibraryController.libraryMode === "indexed") {
+                const ctxFid = LibraryController.activeSection === "folder" ? LibraryController.activeFolderId : ""
+                OrganizeController.requestRemoveAssets(galleryView.selectedAssetIds, "system_trash", ctxFid)
+            } else {
+                ctxOverlays.openSystemTrashConfirm(galleryView.selectedAssetIds)
             }
         }
     }
     Shortcut {
         sequence: ShortcutRegistry.seqRename
-        enabled: !root.anyModalOpen && !root.isEditingText() && !LibraryController.readOnly && root.pageIndex() === 0 && !lightbox.open
+        enabled: root.galleryShortcutOk && !LibraryController.readOnly
         onActivated: {
             const hasFolder = LibraryController.activeSection === "folder" && LibraryController.activeFolderId.length > 0
             const hasAssets = galleryView.selectedAssetIds && galleryView.selectedAssetIds.length > 0
             if (hasFolder && (!hasAssets || root.lastFocusScope === "folder")) {
-                if (AppShellController.sidebarCollapsed) {
-                    AppShellController.sidebarCollapsed = false
-                }
-                if (root.activeRailTab !== "all" && root.activeRailTab !== "folders") {
-                    root.activeRailTab = "folders"
-                }
+                if (AppShellController.sidebarCollapsed) AppShellController.sidebarCollapsed = false
+                if (root.activeRailTab !== "all" && root.activeRailTab !== "folders") root.activeRailTab = "folders"
                 appSidebar.beginInlineRenameActiveFolder()
             } else if (hasAssets) {
                 ctxOverlays.openRename(galleryView.selectedAssetIds)
             }
         }
     }
-    Shortcut {
-        sequence: ShortcutRegistry.seqExportSelected
-        enabled: !root.anyModalOpen && !root.isEditingText() && root.pageIndex() === 0 && !lightbox.open
-        onActivated: if (galleryView.selectedAssetIds.length > 0) galleryView.openExportDialog(galleryView.selectedAssetIds)
-    }
-    Shortcut { sequence: ShortcutRegistry.seqBoardUndo; enabled: !root.anyModalOpen && !root.isEditingText() && root.pageIndex() === 1; onActivated: BoardController.undo() }
-    Shortcut { sequence: ShortcutRegistry.seqBoardRedo; enabled: !root.anyModalOpen && !root.isEditingText() && root.pageIndex() === 1; onActivated: BoardController.redo() }
-    Shortcut { sequence: ShortcutRegistry.seqBoardRedoAlt; enabled: !root.anyModalOpen && !root.isEditingText() && root.pageIndex() === 1; onActivated: BoardController.redo() }
-    Shortcut { sequence: ShortcutRegistry.seqRate0; enabled: !root.anyModalOpen && !root.isEditingText(); onActivated: lightbox.open ? lightbox.resetFit() : root.applyQuickRating(0) }
-    Shortcut { sequence: ShortcutRegistry.seqRate1; enabled: !root.anyModalOpen && !root.isEditingText(); onActivated: lightbox.open ? lightbox.setActualSize() : root.applyQuickRating(1) }
-    Shortcut { sequence: ShortcutRegistry.seqRate2; enabled: !root.anyModalOpen && !root.isEditingText(); onActivated: root.applyQuickRating(2) }
-    Shortcut { sequence: ShortcutRegistry.seqRate3; enabled: !root.anyModalOpen && !root.isEditingText(); onActivated: root.applyQuickRating(3) }
-    Shortcut { sequence: ShortcutRegistry.seqRate4; enabled: !root.anyModalOpen && !root.isEditingText(); onActivated: root.applyQuickRating(4) }
-    Shortcut { sequence: ShortcutRegistry.seqRate5; enabled: !root.anyModalOpen && !root.isEditingText(); onActivated: root.applyQuickRating(5) }
-    Shortcut {
-        sequence: ShortcutRegistry.seqEscape
-        onActivated: {
-            if (commandPalette.open) commandPalette.closePalette()
-            else if (root.duplicateStudioOpen) root.duplicateStudioOpen = false
-            else if (root.insightsModalOpen) root.insightsModalOpen = false
-            else if (root.batchExportModalOpen) root.batchExportModalOpen = false
-            else if (LibraryController.lockConflictOpen) LibraryController.dismissLockConflict()
-            else if (ctxOverlays.dismissTop()) return
-            else if (root.trashConfirmOpen) root.trashConfirmOpen = false
-            else if (root.folderDeleteConfirmOpen) root.folderDeleteConfirmOpen = false
-            else if (root.folderDissolveConfirmOpen) root.folderDissolveConfirmOpen = false
-            else if (indexedFolderActionModal.open) indexedFolderActionModal.cancelAndClose()
-            else if (folderColorPickerModal.open) folderColorPickerModal.open = false
-            else if (folderActionModal.open) folderActionModal.open = false
-            else if (root.libraryManagerModalOpen) root.libraryManagerModalOpen = false
-            else if (root.importModalOpen) root.importModalOpen = false
-            else if (root.pluginModalOpen) root.pluginModalOpen = false
-            else if (root.syncModalOpen) root.syncModalOpen = false
-            else if (root.preferencesModalOpen) root.preferencesModalOpen = false
-            else if (LibraryController.inlineFolderCreateActive) LibraryController.cancelInlineCreateFolder()
-            else if (appSidebar.isInlineRenaming()) appSidebar.cancelInlineRename()
-            else if (root.isEditingText()) { topSearchHud.blurOmniBar(); shellRoot.forceActiveFocus() }
-            else if (lightbox.open) lightbox.close()
-            else if (galleryView.selectedCount > 0) galleryView.clearSelection()
-            else if (bottomDock.popoverOpen) bottomDock.closePopovers()
-            else if (AppShellController.filterBarOpen) AppShellController.filterBarOpen = false
-            else if (AppShellController.hueExplorerOpen) AppShellController.hueExplorerOpen = false
-            else if (AppShellController.inspectorOpen) AppShellController.inspectorOpen = false
-        }
-    }
+    Shortcut { sequence: ShortcutRegistry.seqExportSelected; enabled: root.galleryShortcutOk; onActivated: if (galleryView.selectedAssetIds.length > 0) galleryView.openExportDialog(galleryView.selectedAssetIds) }
+    Shortcut { sequence: ShortcutRegistry.seqBoardUndo; enabled: root.shortcutBaseOk && root.pageIndex() === 1; onActivated: BoardController.undo() }
+    Shortcut { sequence: ShortcutRegistry.seqBoardRedo; enabled: root.shortcutBaseOk && root.pageIndex() === 1; onActivated: BoardController.redo() }
+    Shortcut { sequence: ShortcutRegistry.seqBoardRedoAlt; enabled: root.shortcutBaseOk && root.pageIndex() === 1; onActivated: BoardController.redo() }
+    Shortcut { sequence: ShortcutRegistry.seqRate0; enabled: root.shortcutBaseOk; onActivated: lightbox.open ? lightbox.lbCall("resetFit") : root.applyQuickRating(0) }
+    Shortcut { sequence: ShortcutRegistry.seqRate1; enabled: root.shortcutBaseOk; onActivated: lightbox.open ? lightbox.lbCall("setActualSize") : root.applyQuickRating(1) }
+    Shortcut { sequence: ShortcutRegistry.seqRate2; enabled: root.shortcutBaseOk; onActivated: root.applyQuickRating(2) }
+    Shortcut { sequence: ShortcutRegistry.seqRate3; enabled: root.shortcutBaseOk; onActivated: root.applyQuickRating(3) }
+    Shortcut { sequence: ShortcutRegistry.seqRate4; enabled: root.shortcutBaseOk; onActivated: root.applyQuickRating(4) }
+    Shortcut { sequence: ShortcutRegistry.seqRate5; enabled: root.shortcutBaseOk; onActivated: root.applyQuickRating(5) }
+    Shortcut { sequence: ShortcutRegistry.seqEscape; enabled: !AppShellController.shortcutRecording; onActivated: root.handleEscape() }
 
     Item {
         id: shellRoot
@@ -284,18 +270,13 @@ Window {
         focus: true
 
         Keys.onPressed: (ev) => {
-            if (ev.key === Qt.Key_Space && !ev.isAutoRepeat && root.pageIndex() === 1 && !root.isEditingText()) {
-                root.boardSpaceHeld = true
-            }
+            if (ev.key === Qt.Key_Space && !ev.isAutoRepeat && root.pageIndex() === 1 && !root.isEditingText()) root.boardSpaceHeld = true
         }
-        Keys.onReleased: (ev) => {
-            if (ev.key === Qt.Key_Space && !ev.isAutoRepeat) {
-                root.boardSpaceHeld = false
-            }
-        }
+        Keys.onReleased: (ev) => { if (ev.key === Qt.Key_Space && !ev.isAutoRepeat) root.boardSpaceHeld = false }
 
         // ---- 16:9 宽屏主骨架：48px 极窄导轨 + 184px 常驻紧凑抽屉 + ~88% 全高主画布 ----
         RowLayout {
+            id: workspaceBackdrop
             anchors.fill: parent
             spacing: 0
 
@@ -305,10 +286,7 @@ Window {
                 onSelectRailTab: (tabId) => { root.activeRailTab = tabId }
                 onOpenSyncModal: root.syncModalOpen = true
                 onOpenPluginModal: root.pluginModalOpen = true
-                onOpenPreferencesModal: {
-                    root.preferencesModalTab = "appearance"
-                    root.preferencesModalOpen = true
-                }
+                onOpenPreferencesModal: { root.preferencesModalTab = "appearance"; root.preferencesModalOpen = true }
                 onOpenDuplicateStudio: root.duplicateStudioOpen = true
                 onOpenInsightsModal: root.insightsModalOpen = true
                 onResetAllFilters: root.resetAllFilters()
@@ -340,15 +318,52 @@ Window {
                 Layout.fillHeight: true
                 clip: true
 
-                property real inspectorReservedWidth: (AppShellController.inspectorOpen && !lightbox.open)
-                    ? (Theme.inspectorWidth + (AppShellController.inspectorPinned ? 0 : 12))
-                    : 0
-
-                Behavior on inspectorReservedWidth {
-                    NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutCubic }
+                readonly property real inspectorFullReservedWidth: Theme.inspectorWidth + 12
+                // 打开灯箱期间保持画廊预留宽度不变，防止底层瀑布流在平滑淡入/淡出动画背后发生列宽重排跳动
+                readonly property real inspectorTargetReservedWidth: AppShellController.inspectorOpen
+                    ? inspectorFullReservedWidth : 0
+                property real inspectorReservedWidth: 0
+                property real inspectorTransitionStart: 0
+                property real inspectorTransitionEnd: 0
+                property bool inspectorAnimCancelled: false
+                readonly property real inspectorTransitionProgress: {
+                    const span = inspectorTransitionEnd - inspectorTransitionStart
+                    if (!inspectorWidthAnim.running || Math.abs(span) < 0.5) return 1.0
+                    return Math.max(0.0, Math.min(1.0, (inspectorReservedWidth - inspectorTransitionStart) / span))
                 }
 
-                // 满宽背景采样容器（供所有悬浮 GlassSurface 无循环依赖且不越界地实时采样）
+                Component.onCompleted: canvasArea.inspectorReservedWidth = canvasArea.inspectorTargetReservedWidth
+
+                NumberAnimation {
+                    id: inspectorWidthAnim
+                    target: canvasArea
+                    property: "inspectorReservedWidth"
+                    duration: Theme.animNormal
+                    easing.type: Easing.OutCubic
+                    onFinished: if (!canvasArea.inspectorAnimCancelled) galleryView.finishInspectorTransition()
+                }
+
+                onInspectorTargetReservedWidthChanged: {
+                    const targetW = canvasArea.inspectorTargetReservedWidth
+                    if (Math.abs(canvasArea.inspectorReservedWidth - targetW) < 0.5) {
+                        canvasArea.inspectorAnimCancelled = true
+                        inspectorWidthAnim.stop()
+                        canvasArea.inspectorAnimCancelled = false
+                        canvasArea.inspectorReservedWidth = targetW
+                        galleryView.finishInspectorTransition()
+                        return
+                    }
+                    canvasArea.inspectorAnimCancelled = true
+                    inspectorWidthAnim.stop()
+                    canvasArea.inspectorAnimCancelled = false
+                    canvasArea.inspectorTransitionStart = canvasArea.inspectorReservedWidth
+                    canvasArea.inspectorTransitionEnd = targetW
+                    galleryView.beginInspectorTransition(Math.max(100, canvasArea.width - targetW - 26))
+                    inspectorWidthAnim.from = canvasArea.inspectorReservedWidth
+                    inspectorWidthAnim.to = targetW
+                    inspectorWidthAnim.start()
+                }
+
                 Item {
                     id: stageBackdrop
                     anchors.fill: parent
@@ -359,57 +374,34 @@ Window {
                         Behavior on color { ColorAnimation { duration: Theme.animNormal } }
                     }
 
-                    // 底层全高滚动内容（唤出检查器时仅缩窄下方画廊宽度触发重排，杜绝遮挡缩略图）
                     StackLayout {
                         id: stageContent
-                        anchors.top: parent.top
-                        anchors.bottom: parent.bottom
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.rightMargin: canvasArea.inspectorReservedWidth
+                        anchors { top: parent.top; bottom: parent.bottom; left: parent.left; right: parent.right; rightMargin: canvasArea.inspectorReservedWidth }
                         currentIndex: root.pageIndex()
 
                         GalleryShellView {
                             id: galleryView
                             objectName: "galleryView"
                             galleryPaused: lightbox.open || ctxOverlays.compareOpen
+                            inspectorTransitionProgress: canvasArea.inspectorTransitionProgress
                             onSelectedCountChanged: if (selectedCount > 0) root.lastFocusScope = "gallery"
                             topSafeInset: Theme.galleryTopSafe
                                 + (AppShellController.filterBarOpen ? 54 : 0)
                                 + (AppShellController.hueExplorerOpen ? 48 : 0)
                             bottomSafeInset: Theme.galleryBottomSafe
                             onOpenImportModal: root.importModalOpen = true
-                            onOpenPerformanceSettings: {
-                                root.preferencesModalTab = "performance"
-                                root.preferencesModalOpen = true
-                            }
+                            onOpenPerformanceSettings: { root.preferencesModalTab = "performance"; root.preferencesModalOpen = true }
                             onRequestSaveSmartFolder: (q) => folderActionModal.openAction("createSmartFolder", "", "", q)
                             onRequestClearSearch: topSearchHud.clearOmniBar()
                             onRequestOpenLightbox: (idx) => lightbox.openAt(idx)
-                            onRequestContextAction: (act, payload) => {
-                                if (act === "compare") ctxOverlays.openCompare(payload)
-                                else if (act === "pin") ctxOverlays.openPinnedPreview(String(payload))
-                                else if (act === "editTags") AppShellController.inspectorOpen = true
-                                else if (act === "rename") ctxOverlays.openRename(payload)
-                                else if (act === "convertFormat") ctxOverlays.openConvertFormat(payload.ids, String(payload.format || "webp"))
-                                else if (act === "boardRefs") ctxOverlays.openBoardRefs(String(payload))
-                                else if (act === "createBoard") folderActionModal.openCreateBoardWithAssets(payload)
-                                else if (act === "sysTrash") ctxOverlays.openSystemTrashConfirm(payload)
-                                else if (act === "relocate") ctxOverlays.openRelocateOffline()
-                                else if (act === "createSubfolder") folderActionModal.openAction("createFolder", String(payload), "", "")
-                                else if (act === "renameSubfolder") folderActionModal.openAction("renameFolder", String(payload.id), String(payload.name), "")
-                                else if (act === "customFolderColor") folderColorPickerModal.openForFolder(String(payload.id), String(payload.name), String(payload.color || ""))
-                            }
+                            onRequestContextAction: (act, payload) => root.handleGalleryContextAction(act, payload)
                         }
 
                         Loader {
                             id: boardLoader
                             active: root.boardLoaderWarm || root.pageIndex() === 1
                             sourceComponent: Component {
-                                BoardView {
-                                    topHudOffset: Theme.galleryTopSafe
-                                    spaceHeld: root.boardSpaceHeld
-                                }
+                                BoardView { topHudOffset: Theme.galleryTopSafe; spaceHeld: root.boardSpaceHeld }
                             }
                         }
                     }
@@ -419,128 +411,121 @@ Window {
                 TopSearchHud {
                     id: topSearchHud
                     objectName: "topSearchHud"
-                    visible: !lightbox.open && !ctxOverlays.compareOpen
-                    anchors.top: parent.top
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.topMargin: 12
-                    anchors.leftMargin: 12
-                    anchors.rightMargin: 12
+                    visible: !lightbox.fullyOpaque && !ctxOverlays.compareOpen
+                    enabled: !lightbox.open
+                    anchors { top: parent.top; left: parent.left; right: parent.right; margins: 12 }
                     z: 30
                     backdropSource: stageBackdrop
                     windowRoot: shellRoot
                     onOmniSubmitted: (q) => {
-                        if (q.length > 0) {
-                            AppShellController.activePage = "gallery"
-                            LibraryController.setSearchQuery(q)
-                        } else {
-                            LibraryController.clearSearchQuery()
-                        }
+                        if (q.length > 0) { AppShellController.activePage = "gallery"; LibraryController.setSearchQuery(q) }
+                        else LibraryController.clearSearchQuery()
                     }
-                    onOmniSaveSmartFolder: (q) => {
-                        topSearchHud.blurOmniBar()
-                        folderActionModal.openAction("createSmartFolder", "", "", q)
-                    }
+                    onOmniSaveSmartFolder: (q) => { topSearchHud.blurOmniBar(); folderActionModal.openAction("createSmartFolder", "", "", q) }
                     onResetBreadcrumb: root.resetAllFilters()
                     onOpenCommandPalette: commandPalette.openPalette()
                     onOpenInsightsModal: root.insightsModalOpen = true
                 }
 
-                // v3 多维视觉分面筛选条（格式 / 画幅 / 分辨率 / HDR / CMYK / 星级）
-                VisualFilterBar {
+                // v3 多维视觉分面筛选条（按需 Loader 懒加载：冷启动零 GlassSurface/ShaderEffect 实例化）
+                Loader {
                     id: visualFilterBar
-                    visible: root.pageIndex() === 0 && !lightbox.open && AppShellController.filterBarOpen
-                    anchors.top: topSearchHud.bottom
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.topMargin: 8
-                    anchors.leftMargin: 12
-                    anchors.rightMargin: 12 + canvasArea.inspectorReservedWidth
+                    active: root.pageIndex() === 0 && !lightbox.fullyOpaque && AppShellController.filterBarOpen
+                    visible: active
+                    enabled: !lightbox.open
+                    anchors { top: topSearchHud.bottom; left: parent.left; right: parent.right; topMargin: 8; leftMargin: 12; rightMargin: 12 + canvasArea.inspectorReservedWidth }
+                    height: item ? item.implicitHeight : 0
                     z: 29
-                    backdropSource: stageBackdrop
+                    sourceComponent: Component {
+                        VisualFilterBar { anchors { left: parent.left; right: parent.right } backdropSource: stageBackdrop }
+                    }
                 }
 
-                // 跨目录色相探索悬浮条（激活色相探索时悬浮于顶部栏/筛选条正下方）
-                HueExplorerBar {
+                // 跨目录色相探索悬浮条（按需 Loader 懒加载）
+                Loader {
                     id: hueBar
-                    visible: root.pageIndex() === 0 && !lightbox.open && AppShellController.hueExplorerOpen
-                    anchors.top: visualFilterBar.visible ? visualFilterBar.bottom : topSearchHud.bottom
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.topMargin: 8
-                    anchors.leftMargin: 12
-                    anchors.rightMargin: 12 + canvasArea.inspectorReservedWidth
+                    active: root.pageIndex() === 0 && !lightbox.fullyOpaque && AppShellController.hueExplorerOpen
+                    visible: active
+                    enabled: !lightbox.open
+                    anchors { top: visualFilterBar.visible ? visualFilterBar.bottom : topSearchHud.bottom; left: parent.left; right: parent.right; topMargin: 8; leftMargin: 12; rightMargin: 12 + canvasArea.inspectorReservedWidth }
+                    height: item ? item.implicitHeight : 0
                     z: 28
-                    backdropSource: stageBackdrop
-                    onColorChosen: (tok) => {
-                        topSearchHud.applyOmniHint(tok)
-                        topSearchHud.blurOmniBar()
-                        shellRoot.forceActiveFocus()
+                    sourceComponent: Component {
+                        HueExplorerBar {
+                            anchors { left: parent.left; right: parent.right }
+                            backdropSource: stageBackdrop
+                            onColorChosen: (tok) => { topSearchHud.applyOmniHint(tok); topSearchHud.blurOmniBar(); shellRoot.forceActiveFocus() }
+                            onClearRequested: topSearchHud.clearOmniBar()
+                        }
                     }
-                    onClearRequested: topSearchHud.clearOmniBar()
                 }
 
-                // 多选批处理 HUD（悬浮在常驻 Dock 正上方 bottom: 68px，使用 GlassSurface）
-                MultiSelectBar {
+                // 多选批处理 HUD（按需 Loader 懒加载）
+                Loader {
                     id: multiSelectBar
-                    visible: root.pageIndex() === 0 && !lightbox.open && shouldShow
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    anchors.horizontalCenterOffset: -canvasArea.inspectorReservedWidth * 0.5
-                    anchors.bottom: parent.bottom
-                    anchors.bottomMargin: 68
+                    readonly property bool shouldShow: (LibraryController.activeSection === "trash" && galleryView.selectedCount >= 1) || galleryView.selectedCount >= 2
+                    active: root.pageIndex() === 0 && !lightbox.fullyOpaque && shouldShow
+                    visible: active
+                    enabled: !lightbox.open
+                    anchors { horizontalCenter: parent.horizontalCenter; horizontalCenterOffset: -canvasArea.inspectorReservedWidth * 0.5; bottom: parent.bottom; bottomMargin: 68 }
+                    width: item ? item.implicitWidth : 0
+                    height: item ? item.implicitHeight : 0
                     z: 24
-                    backdropSource: stageBackdrop
-                    selectedAssetIds: galleryView.selectedAssetIds
-                    onRequestClearSelection: galleryView.clearSelection()
-                    onRequestSelectAll: galleryView.selectAll()
-                    onRequestOpenTrashConfirm: (ids) => {
-                        root.trashConfirmAssetIds = ids
-                        root.trashConfirmOpen = true
+                    sourceComponent: Component {
+                        MultiSelectBar {
+                            backdropSource: stageBackdrop
+                            selectedAssetIds: galleryView.selectedAssetIds
+                            onRequestClearSelection: galleryView.clearSelection()
+                            onRequestSelectAll: galleryView.selectAll()
+                            onRequestOpenTrashConfirm: (ids) => { root.trashConfirmAssetIds = ids; root.trashConfirmOpen = true }
+                            onRequestCompare: (ids) => ctxOverlays.openCompare(ids)
+                            onRequestBatchExport: (ids) => root.openBatchExport(ids)
+                        }
                     }
-                    onRequestCompare: (ids) => ctxOverlays.openCompare(ids)
-                    onRequestBatchExport: (ids) => root.openBatchExport(ids)
                 }
 
                 // 底部 Dock 上方半透明圆角矩形导出成功提示
                 DockNoticeBanner {
                     id: dockNoticeBanner
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    anchors.horizontalCenterOffset: -canvasArea.inspectorReservedWidth * 0.5
-                    anchors.bottom: parent.bottom
-                    anchors.bottomMargin: multiSelectBar.visible
-                        ? (68 + multiSelectBar.implicitHeight + 10)
-                        : (bottomDock.visible ? (14 + bottomDock.height + 12) : 24)
+                    anchors {
+                        horizontalCenter: parent.horizontalCenter
+                        horizontalCenterOffset: -canvasArea.inspectorReservedWidth * 0.5
+                        bottom: parent.bottom
+                        bottomMargin: multiSelectBar.visible ? (68 + multiSelectBar.height + 10) : (bottomDock.visible ? (14 + bottomDock.height + 12) : 24)
+                    }
                     z: 32
                     backdropSource: stageBackdrop
                     maxWidth: Math.max(240, Math.min(560, canvasArea.width - canvasArea.inspectorReservedWidth - 48))
                     message: AppShellController.dockNoticeText
                     triggerSeq: AppShellController.dockNoticeSeq
-
-                    Behavior on anchors.bottomMargin {
-                        NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic }
-                    }
+                    Behavior on anchors.bottomMargin { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
                 }
 
-                // 底部 46px 常驻悬浮磨砂 Dock（距底 14px，使用 GlassSurface）
+                // 底部 46px 常驻悬浮磨砂 Dock
                 BottomDock {
                     id: bottomDock
-                    visible: root.pageIndex() === 0 && !lightbox.open
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    anchors.horizontalCenterOffset: -canvasArea.inspectorReservedWidth * 0.5
-                    anchors.bottom: parent.bottom
-                    anchors.bottomMargin: 14
+                    visible: root.pageIndex() === 0 && !lightbox.fullyOpaque
+                    enabled: !lightbox.open
+                    anchors { horizontalCenter: parent.horizontalCenter; horizontalCenterOffset: -canvasArea.inspectorReservedWidth * 0.5; bottom: parent.bottom; bottomMargin: 14 }
                     z: bottomDock.popoverOpen ? 26 : 20
                     backdropSource: stageBackdrop
                     selectedCount: galleryView.selectedCount
                     selectedAssetIds: galleryView.selectedAssetIds
-                    currentRating: (OrganizeController.activeDetail && OrganizeController.activeDetail.rating !== undefined)
-                        ? Number(OrganizeController.activeDetail.rating) : 0
+                    currentRating: (OrganizeController.activeDetail && OrganizeController.activeDetail.rating !== undefined) ? Number(OrganizeController.activeDetail.rating) : 0
                     onRequestOpenLightbox: root.openLightboxAtSelection()
                 }
             }
         }
 
-        // 全屏沉浸式灯箱预览（按需 Loader 懒加载：冷启动零实例化 HDR/灯箱子组件）
+        // 灯箱关闭动画完全结束后延迟卸载（绝不在动画 onFinished 同步销毁自身，杜绝 Qt 动画 UAF 闪退）
+        Timer {
+            id: lightboxUnloadTimer
+            interval: 5000
+            repeat: false
+            onTriggered: if (!lightbox.open && !lightbox.closing) lightbox.active = false
+        }
+
+        // 全屏沉浸式灯箱预览（卡片平滑缩放弹出 + 延迟安全卸载）
         Loader {
             id: lightbox
             anchors.fill: parent
@@ -548,70 +533,59 @@ Window {
             active: false
 
             readonly property bool open: item ? Boolean(item.open) : false
+            readonly property bool closing: item ? Boolean(item.closing) : false
+            readonly property bool fullyOpaque: item ? (Boolean(item.open) && Number(item.revealProgress) >= 0.98) : false
             readonly property int currentIndex: item ? Number(item.currentIndex) : -1
             readonly property string currentAssetId: item ? String(item.currentAssetId) : ""
             readonly property string currentThumbUrl: item ? String(item.currentThumbUrl) : ""
 
             function openAt(idx: int): void {
+                lightboxUnloadTimer.stop()
+                const originRect = (root.pageIndex() === 0) ? galleryView.cardMediaRectIn(idx, shellRoot) : null
                 if (!active) active = true
-                if (item) item.openAt(idx)
+                if (item) item.openAt(idx, originRect)
             }
-            function close(): void { if (item) item.close() }
-            function prev(): void { if (item) item.prev() }
-            function next(): void { if (item) item.next() }
-            function cycleBg(): void { if (item) item.cycleBg() }
-            function rotateCw(): void { if (item) item.rotateCw() }
-            function rotateCcw(): void { if (item) item.rotateCcw() }
-            function cycleGrid(): void { if (item) item.cycleGrid() }
-            function toggleEyedropper(): void { if (item) item.toggleEyedropper() }
-            function toggleAnnotate(): void { if (item) item.toggleAnnotate() }
-            function toggleSlideshow(): void { if (item) item.toggleSlideshow() }
-            function resetFit(): void { if (item) item.resetFit() }
-            function setActualSize(): void { if (item) item.setActualSize() }
-            function toggleMirrorX(): void { if (item) item.mirrorX = !item.mirrorX }
-            function toggleMirrorY(): void { if (item) item.mirrorY = !item.mirrorY }
-            function toggleGrayscale(): void { if (item) item.grayscaleMode = !item.grayscaleMode }
-            function toggleLockZoom(): void { if (item) item.lockZoom = !item.lockZoom }
-            function toggleFilmstrip(): void { if (item) item.filmstripOpen = !item.filmstripOpen }
+            function close(): void {
+                if (!item || !item.open) return
+                const landed = Number(item.currentIndex)
+                if (landed >= 0 && landed !== galleryView.selectedCardIndex) {
+                    galleryView.scrollToAndSelectIndex(landed)
+                }
+                const targetRect = (landed >= 0 && root.pageIndex() === 0)
+                    ? galleryView.cardMediaRectIn(landed, shellRoot) : null
+                item.close(targetRect)
+            }
+            function lbCall(fn: string): void { if (item && typeof item[fn] === "function") item[fn]() }
+            function lbToggle(prop: string): void { if (item) item[prop] = !item[prop] }
 
             sourceComponent: Component {
                 LightboxOverlay {
                     anchors.fill: parent
-                    occludedByOverlay: root.preferencesModalOpen || root.pluginModalOpen || root.syncModalOpen
-                        || root.libraryManagerModalOpen || root.importModalOpen || root.trashConfirmOpen
-                        || root.folderDeleteConfirmOpen || root.folderDissolveConfirmOpen
-                        || folderActionModal.open || folderColorPickerModal.open || indexedFolderActionModal.open
-                        || ctxOverlays.anyModalOpen
-                        || LibraryController.lockConflictOpen || topSearchHud.omniFocused
-                        || commandPalette.open || root.duplicateStudioOpen || root.insightsModalOpen || root.batchExportModalOpen
-                    onClosedAtIndex: (idx) => {
-                        if (idx >= 0) {
-                            galleryView.scrollToAndSelectIndex(idx)
-                        }
-                    }
+                    occludedByOverlay: root.anyModalOpen || topSearchHud.omniFocused
+                    onRequestClose: lightbox.close()
+                    onCloseFinished: if (!lightbox.open) lightboxUnloadTimer.restart()
                 }
             }
         }
 
-        // 右侧检查器 HUD（按需 Loader 懒加载：仅当检查器打开时实例化，冷启动零开销）
+        // 右侧纯色属性检查器面板（启动后静默预热并常驻，唤出/收起与缩略图缩放逐帧同步）
         Loader {
             id: floatingInspector
             width: Theme.inspectorWidth
-            anchors.top: shellRoot.top
-            anchors.topMargin: Theme.galleryTopSafe
-            anchors.bottom: shellRoot.bottom
-            anchors.bottomMargin: (AppShellController.inspectorPinned && !lightbox.open) ? 0 : 14
-            anchors.right: shellRoot.right
-            anchors.rightMargin: (AppShellController.inspectorPinned && !lightbox.open) ? 0 : 12
+            anchors {
+                top: shellRoot.top; topMargin: Theme.galleryTopSafe
+                bottom: shellRoot.bottom; bottomMargin: 14
+                right: shellRoot.right; rightMargin: 12
+            }
             z: 65
-            active: AppShellController.inspectorOpen
+            active: root.inspectorLoaderWarm || AppShellController.inspectorOpen
             sourceComponent: Component {
                 FloatingInspector {
-                    anchors.top: parent.top
-                    anchors.bottom: parent.bottom
-                    anchors.right: parent.right
-                    backdropSource: lightbox.open ? null : stageBackdrop
+                    anchors { top: parent.top; bottom: parent.bottom; right: parent.right }
                     pinnedMode: AppShellController.inspectorPinned && !lightbox.open
+                    externalReveal: lightbox.open ? -1
+                        : Math.max(0.0, Math.min(1.0, canvasArea.inspectorReservedWidth / Math.max(1, canvasArea.inspectorFullReservedWidth)))
+                    externalSlideDistance: canvasArea.inspectorFullReservedWidth
                     selectedCount: lightbox.open ? 1 : galleryView.selectedCount
                     selectedIndex: lightbox.open ? lightbox.currentIndex : galleryView.selectedCardIndex
                     previewImageUrl: lightbox.open ? lightbox.currentThumbUrl : galleryView.selectedCardImage
@@ -623,11 +597,8 @@ Window {
             }
         }
 
-        // 全局轻提示 Toast（窗口内 X 轴居中，Y 轴保持在顶部安全区）
         MToast {
-            anchors.top: parent.top
-            anchors.horizontalCenter: parent.horizontalCenter
-            anchors.topMargin: Theme.galleryTopSafe
+            anchors { top: parent.top; horizontalCenter: parent.horizontalCenter; topMargin: Theme.galleryTopSafe }
             maxWidth: Math.max(240, parent.width - 32)
             z: 95
             message: AppShellController.toastText
@@ -635,20 +606,23 @@ Window {
             triggerSeq: AppShellController.toastSeq
         }
 
-        // Omni-Bar 实时键入语法与色彩提示浮层
-        OmniHintPopover {
-            visible: topSearchHud.omniFocused && !lightbox.open
+        // Omni-Bar 实时键入语法与色彩提示浮层（按需 Loader 懒加载）
+        Loader {
+            active: topSearchHud.omniFocused && !lightbox.open
             z: 80
-            backdropSource: stageBackdrop
             width: Math.max(460, topSearchHud.omniBarWidth)
             x: Math.max(Theme.railWidth + 12, Math.min(shellRoot.width - width - 12, topSearchHud.omniSceneX + (topSearchHud.omniBarWidth - width) * 0.5))
             y: topSearchHud.omniSceneY + 8
-            pendingText: topSearchHud.omniPendingText
-            fullQuery: topSearchHud.omniFullQuery
-            onHintChosen: (ins) => topSearchHud.applyOmniHint(ins)
-            onSaveSmartFolderRequested: (q) => {
-                topSearchHud.blurOmniBar()
-                folderActionModal.openAction("createSmartFolder", "", "", q)
+            sourceComponent: Component {
+                OmniHintPopover {
+                    visible: true
+                    backdropSource: stageBackdrop
+                    width: parent.width
+                    pendingText: topSearchHud.omniPendingText
+                    fullQuery: topSearchHud.omniFullQuery
+                    onHintChosen: (ins) => topSearchHud.applyOmniHint(ins)
+                    onSaveSmartFolderRequested: (q) => { topSearchHud.blurOmniBar(); folderActionModal.openAction("createSmartFolder", "", "", q) }
+                }
             }
         }
 
@@ -670,16 +644,31 @@ Window {
                 anchors.centerIn: parent
                 text: "归类 " + OrganizeController.cardDragCount + " 项"
                     + (OrganizeController.hoveredDropFolderId.length > 0 ? " → 松手加入分组" : " → 拖至左侧文件夹")
-                color: Theme.textEmphasis
-                fontSize: Theme.fontSizeXs
-                fontWeight: Theme.weightEmphasis
+                color: Theme.textEmphasis; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis
             }
         }
 
-        LibraryLockModal {}
-        Loader {
-            anchors.fill: parent
-            z: 80
+        Connections {
+            target: OrganizeController
+            function onFolderDissolveConfirmRequested(plan: var): void { root.folderDissolvePlan = plan || ({}); root.folderDissolveConfirmOpen = true }
+            function onFolderDeleteAssetsConfirmRequested(plan: var): void { root.folderDeletePlan = plan || ({}); root.folderDeleteConfirmOpen = true }
+            function onIndexedMultiFolderConfirmRequested(plan: var): void { indexedFolderActionModal.openWithPlan(plan) }
+            function onIndexedRealDeleteConfirmRequested(plan: var): void { indexedFolderActionModal.openWithPlan(plan) }
+            function onSystemTrashProceedRequested(ids: var): void { ctxOverlays.openSystemTrashConfirm(ids) }
+        }
+        Connections {
+            target: ImportController
+            function onIndexedDuplicateImportConfirmRequested(plan: var): void { indexedFolderActionModal.openWithPlan(plan) }
+        }
+        Connections {
+            target: PluginController
+            function onActionInputRequested(pluginId: string, actionId: string, actionMeta: var, assetIds: var, placement: string, pluginSettings: var): void {
+                pluginActionDialog.openForRequest(pluginId, actionId, actionMeta, assetIds, placement, pluginSettings)
+            }
+        }
+
+        ModalLoader { z: 90; active: LibraryController.lockConflictOpen; sourceComponent: Component { LibraryLockModal {} } }
+        ModalLoader {
             active: root.libraryManagerModalOpen
             sourceComponent: Component {
                 LibraryManagerModal {
@@ -691,274 +680,136 @@ Window {
                 }
             }
         }
-        Loader {
-            anchors.fill: parent
-            z: 80
-            active: root.importModalOpen
+        ModalLoader { active: root.importModalOpen; sourceComponent: Component { ImportModal { open: true; onClosed: root.importModalOpen = false } } }
+        ModalLoader {
+            active: root.trashConfirmOpen
             sourceComponent: Component {
-                ImportModal {
-                    open: true
-                    onClosed: root.importModalOpen = false
-                }
+                TrashConfirmModal { open: true; pendingAssetIds: root.trashConfirmAssetIds; onConfirmed: galleryView.clearSelection(); onClosed: root.trashConfirmOpen = false }
             }
         }
-        TrashConfirmModal {
-            open: root.trashConfirmOpen
-            pendingAssetIds: root.trashConfirmAssetIds
-            onConfirmed: galleryView.clearSelection()
-            onClosed: root.trashConfirmOpen = false
-        }
-        Connections {
-            target: OrganizeController
-            function onFolderDissolveConfirmRequested(plan: var): void {
-                root.folderDissolvePlan = plan || ({})
-                root.folderDissolveConfirmOpen = true
-            }
-            function onFolderDeleteAssetsConfirmRequested(plan: var): void {
-                root.folderDeletePlan = plan || ({})
-                root.folderDeleteConfirmOpen = true
-            }
-            function onIndexedMultiFolderConfirmRequested(plan: var): void {
-                indexedFolderActionModal.openWithPlan(plan)
-            }
-            function onIndexedRealDeleteConfirmRequested(plan: var): void {
-                indexedFolderActionModal.openWithPlan(plan)
-            }
-            function onSystemTrashProceedRequested(ids: var): void {
-                ctxOverlays.openSystemTrashConfirm(ids)
-            }
-        }
-        Connections {
-            target: ImportController
-            function onIndexedDuplicateImportConfirmRequested(plan: var): void {
-                indexedFolderActionModal.openWithPlan(plan)
-            }
-        }
-        IndexedFolderActionModal {
+        ModalLoader {
             id: indexedFolderActionModal
-            onSelectionCleared: galleryView.clearSelection()
-            onProceedSystemTrash: (ids) => ctxOverlays.openSystemTrashConfirm(ids)
-        }
-        MModal {
-            id: folderDeleteConfirmModal
-            objectName: "folderDeleteConfirmModal"
-            open: root.folderDeleteConfirmOpen
-            title: "确认删除文件夹及独占素材"
-            dialogWidth: 460
-            onClosed: root.folderDeleteConfirmOpen = false
-
-            readonly property string delFolderId: root.folderDeletePlan.folderId ? String(root.folderDeletePlan.folderId) : ""
-            readonly property string delFolderName: root.folderDeletePlan.folderName ? String(root.folderDeletePlan.folderName) : ""
-            readonly property int delSubfolderCount: root.folderDeletePlan.subfolderCount ? Number(root.folderDeletePlan.subfolderCount) : 0
-            readonly property int delExclusiveCount: root.folderDeletePlan.exclusiveCount ? Number(root.folderDeletePlan.exclusiveCount) : 0
-            readonly property int delSharedCount: root.folderDeletePlan.sharedCount ? Number(root.folderDeletePlan.sharedCount) : 0
-
-            ColumnLayout {
-                Layout.fillWidth: true
-                spacing: 12
-
-                Rectangle {
-                    Layout.fillWidth: true
-                    implicitHeight: delWarnCol.implicitHeight + 20
-                    radius: Theme.radiusSm
-                    color: Theme.bgCanvas
-                    border.width: 1
-                    border.color: Theme.statusError
-
-                    ColumnLayout {
-                        id: delWarnCol
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.top: parent.top
-                        anchors.margins: 10
-                        spacing: 6
-
-                        MText {
-                            Layout.fillWidth: true
-                            text: "即将删除文件夹「" + folderDeleteConfirmModal.delFolderName + "」"
-                                + (folderDeleteConfirmModal.delSubfolderCount > 0
-                                    ? ("（含 " + folderDeleteConfirmModal.delSubfolderCount + " 个子文件夹）")
-                                    : "")
-                            color: Theme.textEmphasis
-                            fontSize: Theme.fontSizeMd
-                            fontWeight: Theme.weightEmphasis
-                            wrap: true
-                        }
-
-                        MText {
-                            Layout.fillWidth: true
-                            text: "• 仅属于此文件夹的 " + folderDeleteConfirmModal.delExclusiveCount + " 项素材：原文件将移入系统回收站，并从素材库移除。"
-                            color: Theme.statusError
-                            fontSize: Theme.fontSizeXs
-                            fontWeight: Theme.weightRegular
-                            wrap: true
-                        }
-
-                        MText {
-                            Layout.fillWidth: true
-                            text: "• 同时属于其他文件夹的 " + folderDeleteConfirmModal.delSharedCount + " 项素材：仅从当前删除的文件夹中移除，其他文件夹内的素材保留不动。"
-                            color: Theme.textSecondary
-                            fontSize: Theme.fontSizeXs
-                            fontWeight: Theme.weightRegular
-                            wrap: true
-                        }
-                    }
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 8
-
-                    Item { Layout.fillWidth: true }
-
-                    MButton {
-                        text: "取消"
-                        variant: "ghost"
-                        onClicked: root.folderDeleteConfirmOpen = false
-                    }
-
-                    MButton {
-                        text: folderDeleteConfirmModal.delExclusiveCount > 0
-                            ? "确认删除并移入系统回收站"
-                            : "确认删除文件夹"
-                        variant: "danger"
-                        onClicked: {
-                            const fid = folderDeleteConfirmModal.delFolderId
-                            root.folderDeleteConfirmOpen = false
-                            if (fid.length > 0) {
-                                OrganizeController.confirmDeleteFolderWithAssets(fid)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        MModal {
-            id: folderDissolveConfirmModal
-            objectName: "folderDissolveConfirmModal"
-            open: root.folderDissolveConfirmOpen
-            title: "确认解散文件夹"
-            dialogWidth: 460
-            onClosed: root.folderDissolveConfirmOpen = false
-
-            readonly property string disFolderId: root.folderDissolvePlan.folderId ? String(root.folderDissolvePlan.folderId) : ""
-            readonly property string disFolderName: root.folderDissolvePlan.folderName ? String(root.folderDissolvePlan.folderName) : ""
-            readonly property string disParentName: root.folderDissolvePlan.parentName ? String(root.folderDissolvePlan.parentName) : ""
-            readonly property int disChildCount: root.folderDissolvePlan.directChildFolderCount ? Number(root.folderDissolvePlan.directChildFolderCount) : 0
-            readonly property int disAssetCount: root.folderDissolvePlan.directAssetCount ? Number(root.folderDissolvePlan.directAssetCount) : 0
-            readonly property int disUncatCount: root.folderDissolvePlan.uncategorizedAssetCount ? Number(root.folderDissolvePlan.uncategorizedAssetCount) : 0
-
-            ColumnLayout {
-                Layout.fillWidth: true
-                spacing: 12
-
-                Rectangle {
-                    Layout.fillWidth: true
-                    implicitHeight: disWarnCol.implicitHeight + 20
-                    radius: Theme.radiusSm
-                    color: Theme.bgCanvas
-                    border.width: 1
-                    border.color: Theme.statusError
-
-                    ColumnLayout {
-                        id: disWarnCol
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        anchors.top: parent.top
-                        anchors.margins: 10
-                        spacing: 6
-
-                        MText {
-                            Layout.fillWidth: true
-                            text: "即将解散文件夹「" + folderDissolveConfirmModal.disFolderName + "」"
-                            color: Theme.textEmphasis
-                            fontSize: Theme.fontSizeMd
-                            fontWeight: Theme.weightEmphasis
-                            wrap: true
-                        }
-
-                        MText {
-                            Layout.fillWidth: true
-                            text: folderDissolveConfirmModal.disParentName.length > 0
-                                ? ("• " + folderDissolveConfirmModal.disChildCount + " 个直接子文件夹与 " + folderDissolveConfirmModal.disAssetCount + " 项直属素材将上移至上一级文件夹「" + folderDissolveConfirmModal.disParentName + "」。")
-                                : ("• " + folderDissolveConfirmModal.disChildCount + " 个直接子文件夹将上移至根目录；仅属于该文件夹的 " + folderDissolveConfirmModal.disUncatCount + " 项素材将移至「未分类」。")
-                            color: Theme.statusError
-                            fontSize: Theme.fontSizeXs
-                            fontWeight: Theme.weightRegular
-                            wrap: true
-                        }
-
-                        MText {
-                            Layout.fillWidth: true
-                            text: "• 解散操作仅移除此文件夹层级，不会删除任何本地原图文件。"
-                            color: Theme.textSecondary
-                            fontSize: Theme.fontSizeXs
-                            fontWeight: Theme.weightRegular
-                            wrap: true
-                        }
-                    }
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 8
-
-                    Item { Layout.fillWidth: true }
-
-                    MButton {
-                        text: "取消"
-                        variant: "ghost"
-                        onClicked: root.folderDissolveConfirmOpen = false
-                    }
-
-                    MButton {
-                        text: "确认解散文件夹"
-                        variant: "danger"
-                        onClicked: {
-                            const fid = folderDissolveConfirmModal.disFolderId
-                            root.folderDissolveConfirmOpen = false
-                            if (fid.length > 0) {
-                                OrganizeController.dissolveFolder(fid)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        FolderActionModal { id: folderActionModal; objectName: "folderActionModal"; onClosed: folderActionModal.open = false }
-        FolderColorPickerModal { id: folderColorPickerModal; objectName: "folderColorPickerModal"; onClosed: folderColorPickerModal.open = false }
-        Loader {
-            anchors.fill: parent
-            z: 80
-            active: root.pluginModalOpen
+            z: 82
+            property bool open: false
+            active: open
+            function openWithPlan(plan: var): void { open = true; if (item) item.openWithPlan(plan); if (!item || !item.open) open = false }
+            function cancelAndClose(): void { if (item) item.cancelAndClose(); open = false }
             sourceComponent: Component {
-                PluginManagerModal {
-                    open: true
-                    selectedAssetIds: galleryView.selectedAssetIds
-                    onClosed: root.pluginModalOpen = false
+                IndexedFolderActionModal {
+                    onSelectionCleared: galleryView.clearSelection()
+                    onProceedSystemTrash: (ids) => ctxOverlays.openSystemTrashConfirm(ids)
+                    onClosed: indexedFolderActionModal.open = false
+                    onOpenChanged: if (!open) Qt.callLater(() => { if (!indexedFolderActionModal.item || !indexedFolderActionModal.item.open) indexedFolderActionModal.open = false })
                 }
             }
         }
-        Loader {
-            anchors.fill: parent
-            z: 80
-            active: root.syncModalOpen
+        ModalLoader {
+            z: 82
+            active: root.folderDeleteConfirmOpen
             sourceComponent: Component {
-                SyncModal {
+                MConfirmModal {
+                    objectName: "folderDeleteConfirmModal"
+                    readonly property string fid: root.folderDeletePlan.folderId ? String(root.folderDeletePlan.folderId) : ""
+                    readonly property string fname: root.folderDeletePlan.folderName ? String(root.folderDeletePlan.folderName) : ""
+                    readonly property int subCount: Number(root.folderDeletePlan.subfolderCount || 0)
+                    readonly property int exclCount: Number(root.folderDeletePlan.exclusiveCount || 0)
+                    readonly property int sharedCount: Number(root.folderDeletePlan.sharedCount || 0)
+
                     open: true
-                    onClosed: root.syncModalOpen = false
+                    title: "确认删除文件夹及独占素材"
+                    warningTitle: "即将删除文件夹「" + fname + "」" + (subCount > 0 ? ("（含 " + subCount + " 个子文件夹）") : "")
+                    bullets: [
+                        { text: "• 仅属于此文件夹的 " + exclCount + " 项素材：原文件将移入系统回收站，并从素材库移除。", danger: true },
+                        { text: "• 同时属于其他文件夹的 " + sharedCount + " 项素材：仅从当前删除的文件夹中移除，其他文件夹内的素材保留不动。" }
+                    ]
+                    confirmText: exclCount > 0 ? "确认删除并移入系统回收站" : "确认删除文件夹"
+                    onClosed: root.folderDeleteConfirmOpen = false
+                    onPrimaryClicked: {
+                        const target = fid
+                        root.folderDeleteConfirmOpen = false
+                        if (target.length > 0) OrganizeController.confirmDeleteFolderWithAssets(target)
+                    }
                 }
             }
         }
-        Loader {
+        ModalLoader {
+            z: 82
+            active: root.folderDissolveConfirmOpen
+            sourceComponent: Component {
+                MConfirmModal {
+                    objectName: "folderDissolveConfirmModal"
+                    readonly property string fid: root.folderDissolvePlan.folderId ? String(root.folderDissolvePlan.folderId) : ""
+                    readonly property string fname: root.folderDissolvePlan.folderName ? String(root.folderDissolvePlan.folderName) : ""
+                    readonly property string pname: root.folderDissolvePlan.parentName ? String(root.folderDissolvePlan.parentName) : ""
+                    readonly property int childCount: Number(root.folderDissolvePlan.directChildFolderCount || 0)
+                    readonly property int assetCount: Number(root.folderDissolvePlan.directAssetCount || 0)
+                    readonly property int uncatCount: Number(root.folderDissolvePlan.uncategorizedAssetCount || 0)
+
+                    open: true
+                    title: "确认解散文件夹"
+                    warningTitle: "即将解散文件夹「" + fname + "」"
+                    bullets: [
+                        {
+                            text: pname.length > 0
+                                ? ("• " + childCount + " 个直接子文件夹与 " + assetCount + " 项直属素材将上移至上一级文件夹「" + pname + "」。")
+                                : ("• " + childCount + " 个直接子文件夹将上移至根目录；仅属于该文件夹的 " + uncatCount + " 项素材将移至「未分类」。"),
+                            danger: true
+                        },
+                        { text: "• 解散操作仅移除此文件夹层级，不会删除任何本地原图文件。" }
+                    ]
+                    confirmText: "确认解散文件夹"
+                    onClosed: root.folderDissolveConfirmOpen = false
+                    onPrimaryClicked: {
+                        const target = fid
+                        root.folderDissolveConfirmOpen = false
+                        if (target.length > 0) OrganizeController.dissolveFolder(target)
+                    }
+                }
+            }
+        }
+        ModalLoader {
+            id: folderActionModal
+            objectName: "folderActionModal"
+            z: 82
+            property bool open: false
+            active: open
+            function openAction(mode: string, id: string, initialText: string, queryText: string): void {
+                open = true; if (item) item.openAction(mode, id, initialText, queryText); if (!item || !item.open) open = false
+            }
+            function openCreateBoardWithAssets(ids: var): void {
+                open = true; if (item) item.openCreateBoardWithAssets(ids); if (!item || !item.open) open = false
+            }
+            sourceComponent: Component {
+                FolderActionModal {
+                    onClosed: folderActionModal.open = false
+                    onOpenChanged: if (!open) Qt.callLater(() => { if (!folderActionModal.item || !folderActionModal.item.open) folderActionModal.open = false })
+                }
+            }
+        }
+        ModalLoader {
+            id: folderColorPickerModal
+            objectName: "folderColorPickerModal"
+            z: 82
+            property bool open: false
+            active: open
+            function openForFolder(folderId: string, folderName: string, currentColor: string): void {
+                open = true; if (item) item.openForFolder(folderId, folderName, currentColor); if (!item || !item.open) open = false
+            }
+            sourceComponent: Component {
+                FolderColorPickerModal {
+                    onClosed: folderColorPickerModal.open = false
+                    onOpenChanged: if (!open) Qt.callLater(() => { if (!folderColorPickerModal.item || !folderColorPickerModal.item.open) folderColorPickerModal.open = false })
+                }
+            }
+        }
+        ModalLoader { active: root.pluginModalOpen; sourceComponent: Component { PluginManagerModal { open: true; backdropSource: workspaceBackdrop; selectedAssetIds: galleryView.selectedAssetIds; onClosed: root.pluginModalOpen = false } } }
+        ModalLoader { active: root.syncModalOpen; sourceComponent: Component { SyncModal { open: true; onClosed: root.syncModalOpen = false } } }
+        ModalLoader {
             id: ctxOverlays
-            anchors.fill: parent
             z: 70
             active: false
-
             readonly property bool anyModalOpen: item ? Boolean(item.anyModalOpen) : false
             readonly property bool compareOpen: item ? Boolean(item.compareOpen) : false
-
             function ensureLoaded(): void { if (!active) active = true }
             function dismissTop(): bool { return item ? Boolean(item.dismissTop()) : false }
             function closeAllPopups(): void { if (item) item.closeAllPopups() }
@@ -969,110 +820,77 @@ Window {
             function openBoardRefs(assetId: string): void { ensureLoaded(); if (item) item.openBoardRefs(assetId) }
             function openSystemTrashConfirm(ids: var): void { ensureLoaded(); if (item) item.openSystemTrashConfirm(ids) }
             function openRelocateOffline(): void { ensureLoaded(); if (item) item.openRelocateOffline() }
-
-            sourceComponent: Component {
-                GalleryOverlaysHost {
-                    anchors.fill: parent
-                    onSelectionCleared: galleryView.clearSelection()
-                }
-            }
+            sourceComponent: Component { GalleryOverlaysHost { anchors.fill: parent; onSelectionCleared: galleryView.clearSelection() } }
         }
-        Loader {
-            anchors.fill: parent
-            z: 80
-            active: root.preferencesModalOpen
-            sourceComponent: Component {
-                PreferencesModal {
-                    activeTab: root.preferencesModalTab
-                    open: true
-                    onClosed: root.preferencesModalOpen = false
-                }
-            }
-        }
-        Loader {
-            anchors.fill: parent
-            z: 80
-            active: root.duplicateStudioOpen
-            sourceComponent: Component {
-                DuplicateStudioModal {
-                    open: true
-                    onClosed: root.duplicateStudioOpen = false
-                }
-            }
-        }
-        Loader {
-            anchors.fill: parent
-            z: 80
-            active: root.batchExportModalOpen
-            sourceComponent: Component {
-                BatchExportModal {
-                    pendingAssetIds: root.batchExportAssetIds
-                    open: true
-                    onClosed: root.batchExportModalOpen = false
-                }
-            }
-        }
-        Loader {
-            anchors.fill: parent
-            z: 80
+        ModalLoader { active: root.preferencesModalOpen; sourceComponent: Component { PreferencesModal { activeTab: root.preferencesModalTab; open: true; backdropSource: workspaceBackdrop; onClosed: root.preferencesModalOpen = false } } }
+        ModalLoader { active: root.duplicateStudioOpen; sourceComponent: Component { DuplicateStudioModal { open: true; onClosed: root.duplicateStudioOpen = false } } }
+        ModalLoader { active: root.batchExportModalOpen; sourceComponent: Component { BatchExportModal { pendingAssetIds: root.batchExportAssetIds; open: true; onClosed: root.batchExportModalOpen = false } } }
+        ModalLoader {
             active: root.insightsModalOpen
             sourceComponent: Component {
                 LibraryInsightsModal {
                     open: true
                     onClosed: root.insightsModalOpen = false
-                    onJumpToSection: (sec) => {
-                        AppShellController.activePage = "gallery"
-                        LibraryController.selectSection(sec)
-                    }
+                    onJumpToSection: (sec) => { AppShellController.activePage = "gallery"; LibraryController.selectSection(sec) }
                     onOpenDuplicateStudio: root.duplicateStudioOpen = true
                 }
             }
         }
-        Loader {
+        ModalLoader {
             id: commandPalette
-            anchors.fill: parent
             z: 85
-            active: false
-
-            readonly property bool open: item ? Boolean(item.open) : false
-
-            function openPalette(): void {
-                if (!active) active = true
-                if (item) item.openPalette()
-            }
-            function closePalette(): void {
-                if (item) item.closePalette()
-            }
-
+            property bool open: false
+            active: open
+            function openPalette(): void { open = true; if (item) item.openPalette() }
+            function closePalette(): void { if (item) item.closePalette(); open = false }
             sourceComponent: Component {
                 CommandPaletteModal {
                     anchors.fill: parent
+                    backdropSource: workspaceBackdrop
                     selectedAssetIds: galleryView.selectedAssetIds
+                    onClosed: commandPalette.open = false
                     onTriggerAction: (act) => {
-                        if (act === "shuffle") { AppShellController.activePage = "gallery"; LibraryController.shuffleGallery() }
+                        if (act === "closeLightbox") { if (lightbox.open) lightbox.close(); return }
+                        if (act === "shuffle") { if (lightbox.open) lightbox.close(); AppShellController.activePage = "gallery"; LibraryController.shuffleGallery() }
                         else if (act === "duplicates") root.duplicateStudioOpen = true
                         else if (act === "insights") root.insightsModalOpen = true
                         else if (act === "batchExport") root.openBatchExport(galleryView.selectedAssetIds)
-                        else if (act === "toggleFilterBar") { AppShellController.activePage = "gallery"; AppShellController.toggleFilterBar() }
-                        else if (act === "toggleHue") { AppShellController.activePage = "gallery"; AppShellController.toggleHueExplorer() }
+                        else if (act === "toggleFilterBar") { if (lightbox.open) lightbox.close(); AppShellController.activePage = "gallery"; AppShellController.toggleFilterBar() }
+                        else if (act === "toggleHue") { if (lightbox.open) lightbox.close(); AppShellController.activePage = "gallery"; AppShellController.toggleHueExplorer() }
                         else if (act === "toggleTheme") Theme.toggleTheme()
                         else if (act === "import") root.importModalOpen = true
+                        else if (act === "libraryManager") root.libraryManagerModalOpen = true
                         else if (act === "sync") root.syncModalOpen = true
                         else if (act === "plugins") root.pluginModalOpen = true
-                        else if (act === "resetFilters") root.resetAllFilters()
+                        else if (act === "preferences") { root.preferencesModalTab = "appearance"; root.preferencesModalOpen = true }
+                        else if (act === "resetFilters") { if (lightbox.open) lightbox.close(); root.resetAllFilters() }
+                        else if (act.indexOf("section:") === 0) {
+                            const sec = act.substring(8)
+                            if (lightbox.open) lightbox.close()
+                            AppShellController.activePage = "gallery"
+                            if (sec === "orphans" || sec === "trash") root.activeRailTab = sec
+                            else root.activeRailTab = "all"
+                            LibraryController.selectSection(sec)
+                        }
                     }
                 }
             }
         }
-        PluginActionDialog {
+        ModalLoader {
             id: pluginActionDialog
             z: 95
-            onClosed: pluginActionDialog.open = false
-        }
-        Connections {
-            target: PluginController
-            function onActionInputRequested(pluginId: string, actionId: string, actionMeta: var, assetIds: var, placement: string, pluginSettings: var): void {
-                pluginActionDialog.openForRequest(pluginId, actionId, actionMeta, assetIds, placement, pluginSettings)
+            property bool open: false
+            active: open
+            function openForRequest(pluginId: string, actionId: string, actionMeta: var, assetIds: var, placement: string, pluginSettings: var): void {
+                open = true
+                if (item) item.openForRequest(pluginId, actionId, actionMeta, assetIds, placement, pluginSettings)
+                if (!item || !item.open) open = false
+            }
+            sourceComponent: Component {
+                PluginActionDialog {
+                    onClosed: pluginActionDialog.open = false
+                    onOpenChanged: if (!open) Qt.callLater(() => { if (!pluginActionDialog.item || !pluginActionDialog.item.open) pluginActionDialog.open = false })
+                }
             }
         }
     }

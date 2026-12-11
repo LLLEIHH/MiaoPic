@@ -1,101 +1,51 @@
-# 第三方资源与授权
+# 第三方资源与 GPL-3.0 合规声明
 
-本项目为 GPL-3.0 开源项目。本文件记录**随仓库分发的第三方文件**及其授权依据，
-以便合规审计。
-
----
-
-## 1. ICC 色彩配置文件
-
-### GRACoL2013_CRPC6.icc（默认内置）
-
-| 项 | 内容 |
-|---|---|
-| 路径 | `crates/core-engine/assets/icc/GRACoL2013_CRPC6.icc` |
-| 大小 | 3,462,308 字节（3.30 MB） |
-| 来源 | [ICC 官方注册库](https://registry.color.org/profile-registry/GRACoL2013_CRPC6) |
-| 提供方 | IDEAlliance |
-| 版权 | X-Rite, Inc |
-| Profile ID | `978f11fd9202f7de7acf16acc355750a`（可与官方页面核对） |
-
-**授权原文**（registry.color.org 页面）：
-
-> This profile is made available by IDEAlliance, with permission of X-Rite, Inc.,
-> and may be used, embedded, exchanged, and shared **without restriction**.
-> It may not be altered, or sold without written permission of IDEAlliance.
-
-**合规判断**：
-
-| 行为 | 是否允许 | 说明 |
-|---|---|---|
-| 打包进开源安装包分发 | ✅ | "shared without restriction" |
-| 嵌入到生成的 WebP / 导出文件 | ✅ | "embedded" |
-| 修改 / 裁剪以减小体积 | ❌ | "may not be altered" —— 因此**不做任何瘦身** |
-| 单独销售 | ❌ | 本项目免费开源，不涉及 |
-
-**为什么选它**：
-
-- 对应 ISO 15339-2 / CGATS.21-2 的 CRPC6，是北美商业印刷的实际标准
-- 含 A2B0 / A2B1 / A2B2 三种渲染意图（精简替代品只有 A2B0）
-- `OutputClass` + `CmykData` + `Lab` PCS，ICC v4
+本项目严格遵循 **GNU General Public License v3.0（GPL-3.0）** 开源分发。
+本文件记录**随源码仓库与安装包分发的第三方资产与核心依赖**及其授权依据，配合根目录 [deny.toml](../deny.toml) 与 [audit-gpl3-licenses.ps1](../scripts/audit-gpl3-licenses.ps1) 进行持续合规审计。
 
 ---
 
-### CGATS001Compat-v2-micro.icc（轻量备选，未启用）
+## 1. ICC 色彩配置文件（自由内置 + 本地只读挂载）
+
+### CGATS001Compat-v2-micro.icc（唯一内置默认兜底）
 
 | 项 | 内容 |
 |---|---|
-| 路径 | `crates/core-engine/assets/icc/CGATS001Compat-v2-micro.icc` |
+| 路径 | `v3/crates/miaopic-core/assets/icc/CGATS001Compat-v2-micro.icc` |
 | 大小 | 8,464 字节（8.3 KB） |
 | 来源 | [saucecontrol/Compact-ICC-Profiles](https://github.com/saucecontrol/Compact-ICC-Profiles) |
-| 授权 | **CC0 1.0 公共领域** |
+| 授权 | **CC0-1.0（Public Domain）** |
 
-**当前状态**：保留在仓库中但**未编译进二进制**（未被 `include_bytes!` 引用）。
-
-用途：若未来需要缩减分发包体积，可把 `media/psd/icc.rs` 的
-`BUILTIN_CMYK_ICC` 指向此文件即可切换，无需其它改动。
-
-**与 GRACoL 的实测差异**（同一 CMYK 输入转 sRGB）：
-
-| 样本 | CGATS001 (8KB) | GRACoL (3.3MB) | 最大通道差 |
-|---|---|---|---|
-| 纸白 | `[255,255,255]` | `[255,255,255]` | 0 |
-| 肤色 | `[243,203,182]` | `[241,204,181]` | 2 |
-| 50% 黑 | `[147,149,151]` | `[148,149,148]` | 3 |
-| 100% 黄 | `[255,242,0]` | `[255,240,0]` | 2 |
-| 100% 青 | `[0,174,239]` | `[0,165,229]` | 10 |
-| 100% 黑 | `[35,31,32]` | `[22,23,19]` | 13 |
-
-平均最大通道差 7.2。常见色彩（肤色/灰阶/纸白）几乎无差异，
-高饱和区域有可见差异 —— 这是 6 点 4D LUT 与完整 CLUT 的固有差距。
+**合规边界**：
+* 源码仓库与安装包**不再随包分发** `GRACoL2013_CRPC6.icc`（其授权包含 `"may not be altered, or sold"` 非自由条款，与 GPL-3.0 衍生修改自由冲突）、`ISOcoated_v2_eci` 或 `RSWOP.icm`。
+* 有内嵌 ICC 的印刷/设计文件优先使用文件自身内嵌 ICC，色准完全不受内置兜底影响。
+* 对于无标记 CMYK 文件，采用**三级合规兜底**：
+  1. **Level 1**：内置 `CC0-1.0` 自由配置 `CGATS001Compat-v2-micro.icc`；
+  2. **Level 2**：运行期后台只读扫描本机操作系统色彩目录（Windows `C:\Windows\System32\spool\drivers\color`、macOS `/Library/ColorSync/Profiles`、Linux `/usr/share/color/icc`），自动发现已安装的 `RSWOP` / `GRACoL` / `ISOcoated` 等配置文件（仅本地读取，绝不复制分发）；
+  3. **Level 3**：用户可在「偏好设置 → 色彩管理」中导入本地 `.icc/.icm` 至个人配置目录（与开源安装包彻底物理隔离）。
 
 ---
 
-## 2. 为什么不使用系统自带的 CMYK profile
+## 2. 字体资产
 
-Windows 系统自带 `C:\Windows\System32\spool\drivers\color\RSWOP.icm`
-（U.S. Web Coated SWOP v2），但：
-
-- 它是 Adobe / 微软随系统分发的文件，**直接复制进 GPL 仓库有版权风险**
-- 各版本 Windows 的 profile 内容可能不同，不利于结果可复现
-
-因此代码采用**运行时查找**：若 `MIAOPIC_CMYK_ICC` 环境变量或系统路径存在
-可用 profile，会优先使用；否则回退到内置的 GRACoL。
-详见 `crates/core-engine/src/media/psd/icc.rs` 的查找优先级说明。
+* **Noto Sans SC Variable (`NotoSansSC-VariableFont_wght.ttf`)**：SIL Open Font License 1.1（`OFL-1.1`），见 `v3/assets/fonts/OFL.txt`。运行期按需映射加载。
 
 ---
 
-## 3. 其它第三方依赖
+## 3. 核心 Rust / C++ 依赖许可证摘要
 
-Rust 与 npm 依赖的授权信息由各自的包管理器维护，未在此重复列举。
-所有依赖均通过 `Cargo.toml` / `package.json` 声明，可随时用
-`cargo tree` / `pnpm list` 审计。
+以下核心依赖均 100% 兼容 GNU GPL-3.0（已通过 `v3/deny.toml` 白名单约束，彻底清零 `AGPL-3.0`、`GPL-2.0-only` 与已移除的 `lcms2`）：
 
-**特别说明**：
+| 组件 | 用途 | SPDX 许可证 |
+|---|---|---|
+| Qt 6 (`Core` / `Gui` / `Quick` / `ShaderTools`) | 桌面 UI、QRhi 渲染与着色器编译 | `GPL-3.0-only` / `LGPL-3.0-only` |
+| `moxcms` | 纯 Rust ICC v2/v4 色彩管理、CMYK/广色域/OkLCh 与 33³ 3D LUT | `BSD-3-Clause OR Apache-2.0` |
+| `png` / `fdeflate` / `zune-jpeg` / `tiff` / `gif` / `image` | L1 纯 Rust 位图解码 | `MIT OR Apache-2.0` / `Zlib` |
+| `fast_image_resize` | SIMD 高质量重采样与 Alpha 预乘 | `MIT OR Apache-2.0` |
+| `resvg` | 纯 Rust SVG 光栅化 | `Apache-2.0 OR MIT` |
+| `webp` (`libwebp-sys`) | WebP 缩略图编码 | `BSD-3-Clause` |
+| `rusqlite` (bundled SQLite) | 本地素材库与缩略图索引 | `MIT` + Public Domain (`SQLite`) |
+| `blake3` / `rayon` / `tokio` / `parking_lot` | 哈希、并行调度与异步运行时 | `CC0-1.0 OR Apache-2.0` / `MIT OR Apache-2.0` |
+| Windows WIC (`windowscodecs.dll`) / DXGI / GDI ICM | `.jxr` 硬件补位、HDR 监测与显示器 ICC 读取 | OS 系统库（GPL-3.0 第 1 条豁免，绝不随包分发） |
 
-- `webp`（libwebp-sys）：BSD 3-Clause
-- `lcms2`（Little CMS）：MIT
-- `rusqlite`（SQLite）：Public Domain
-- `resvg` / `psd` / `image`：MIT / Apache-2.0 / Zlib 等宽松许可
-
-均与 GPL-3.0 兼容。
+完整随包版权保留文本见 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)。

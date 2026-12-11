@@ -7,6 +7,8 @@
 --   PRAGMA synchronous = NORMAL;
 --   PRAGMA temp_store = MEMORY;
 --   PRAGMA cache_size = -64000; -- 64MB page cache
+--   PRAGMA journal_size_limit = 67108864; -- 64MB WAL cap
+--   PRAGMA mmap_size = 134217728; -- 128MB memory-mapped reads (local disks)
 -- ============================================================================
 
 PRAGMA foreign_keys = ON;
@@ -73,6 +75,10 @@ CREATE INDEX IF NOT EXISTS idx_assets_dims       ON assets(natural_width, natura
 CREATE INDEX IF NOT EXISTS idx_assets_ratio      ON assets(aspect_ratio) WHERE is_trashed = 0;
 CREATE INDEX IF NOT EXISTS idx_assets_rating     ON assets(rating) WHERE is_trashed = 0;
 CREATE INDEX IF NOT EXISTS idx_assets_imported   ON assets(imported_at DESC) WHERE is_trashed = 0;
+CREATE INDEX IF NOT EXISTS idx_assets_imported_id ON assets(imported_at DESC, id ASC) WHERE is_trashed = 0;
+CREATE INDEX IF NOT EXISTS idx_assets_trashed    ON assets(trashed_at DESC) WHERE is_trashed = 1;
+CREATE INDEX IF NOT EXISTS idx_assets_size       ON assets(file_size DESC) WHERE is_trashed = 0;
+CREATE INDEX IF NOT EXISTS idx_assets_unhashed   ON assets(imported_at DESC, id ASC) WHERE is_trashed = 0 AND phash IS NULL;
 CREATE INDEX IF NOT EXISTS idx_assets_hdr        ON assets(hdr_type) WHERE is_trashed = 0 AND hdr_type != 'none';
 CREATE INDEX IF NOT EXISTS idx_assets_root_off   ON assets(root_id, is_offline);
 
@@ -92,8 +98,7 @@ CREATE TABLE IF NOT EXISTS folders (
     hlc_ts      TEXT    NOT NULL DEFAULT ''
 );
 
-CREATE INDEX IF NOT EXISTS idx_folders_parent ON folders(parent_id);
-CREATE INDEX IF NOT EXISTS idx_folders_path   ON folders(path);
+CREATE INDEX IF NOT EXISTS idx_folders_parent_sort ON folders(parent_id, sort_order);
 
 CREATE TABLE IF NOT EXISTS asset_folders (
     asset_id    TEXT    NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
@@ -186,6 +191,7 @@ CREATE TABLE IF NOT EXISTS board_nodes (
     hlc_ts      TEXT    NOT NULL DEFAULT ''
 );
 
+CREATE INDEX IF NOT EXISTS idx_boards_folder         ON boards(folder_id) WHERE folder_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_board_nodes_board_z   ON board_nodes(board_id, z_index);
 CREATE INDEX IF NOT EXISTS idx_board_nodes_parent    ON board_nodes(parent_id) WHERE parent_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_board_nodes_asset     ON board_nodes(asset_id)  WHERE asset_id IS NOT NULL;

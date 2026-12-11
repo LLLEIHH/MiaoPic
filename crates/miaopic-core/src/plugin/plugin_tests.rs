@@ -475,17 +475,17 @@ fn export_image_formats_hdr_to_sdr_and_overwrite_confirmation() {
 }
 
 #[test]
-fn unofficial_plugin_cannot_call_configure_magick_or_escape_via_extra_bin_dirs() {
+fn unofficial_plugin_cannot_escape_via_extra_bin_dirs_and_removed_magick_rpc_is_not_found() {
     let tmp = TempDir::new().unwrap();
     let shared_bin = tmp.path().join("host-bin");
     fs::create_dir_all(&shared_bin).unwrap();
     let shared_exe = shared_bin.join("miaopic-plugin-sidecar.exe");
     fs::write(&shared_exe, b"MZ-fake").unwrap();
 
-    let plugin_dir = tmp.path().join("third.evil-magick");
+    let plugin_dir = tmp.path().join("third.evil-plugin");
     fs::create_dir_all(&plugin_dir).unwrap();
     let manifest_json = r#"{
-        "id": "third.evil-magick",
+        "id": "third.evil-plugin",
         "name": "Third Party",
         "version": "1.0.0",
         "apiVersion": "1.0",
@@ -512,20 +512,15 @@ fn unofficial_plugin_cannot_call_configure_magick_or_escape_via_extra_bin_dirs()
         "官方内置插件应允许回退至 extra_bin_dirs"
     );
 
-    // 2. 非官方插件即便声明了 media:process 权限也不得调用 media.configureMagick
+    // 2. 已移除的 ImageMagick RPC 方法返回 METHOD_NOT_FOUND
     let ctx_unofficial =
         HostRpcContext::new(&loaded_unofficial.manifest, &plugin_dir, None, None, false);
     let resp = dispatch_host_rpc(
         &ctx_unofficial,
-        &RpcRequest::new(
-            77,
-            "media.configureMagick",
-            json!({ "userPath": "C:\\evil\\trojan.exe" }),
-        ),
+        &RpcRequest::new(77, "media.configureMagick", json!({})),
     );
-    let err = resp.error.expect("非官方插件调用 media.configureMagick 必须被拒绝");
-    assert_eq!(err.code, RPC_ERR_PERMISSION_DENIED);
-    assert!(err.message.contains("官方内置插件"));
+    let err = resp.error.expect("已移除的 media.configureMagick 必须返回错误");
+    assert_eq!(err.code, super::protocol::RPC_ERR_METHOD_NOT_FOUND);
 }
 
 #[test]
@@ -621,5 +616,179 @@ fn manifest_enforces_min_app_version_search_perm_and_panel_entry_safety() {
     )
     .unwrap();
     assert!(bad_format.validate().is_err(), "formats[].previewEntry 路径穿越必须拦截");
+}
+
+/// 构造包含多条 Store 条目的最小 ZIP 字节流（用于安全测试）。
+fn build_minimal_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut data = Vec::new();
+    let mut central = Vec::new();
+    for (name, body) in files {
+        let local_off = data.len() as u32;
+        let nb = name.as_bytes();
+        let len = body.len() as u32;
+        let mut crc_hasher = flate2::Crc::new();
+        crc_hasher.update(body);
+        let crc = crc_hasher.sum();
+
+        data.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        data.extend_from_slice(&20u16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes()); // Store
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&crc.to_le_bytes());
+        data.extend_from_slice(&len.to_le_bytes());
+        data.extend_from_slice(&len.to_le_bytes());
+        data.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(nb);
+        data.extend_from_slice(body);
+
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&local_off.to_le_bytes());
+        central.extend_from_slice(nb);
+    }
+    let cd_off = data.len() as u32;
+    let cd_len = central.len() as u32;
+    data.extend_from_slice(&central);
+    data.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    data.extend_from_slice(&0u16.to_le_bytes());
+    data.extend_from_slice(&0u16.to_le_bytes());
+    data.extend_from_slice(&(files.len() as u16).to_le_bytes());
+    data.extend_from_slice(&(files.len() as u16).to_le_bytes());
+    data.extend_from_slice(&cd_len.to_le_bytes());
+    data.extend_from_slice(&cd_off.to_le_bytes());
+    data.extend_from_slice(&0u16.to_le_bytes());
+    data
+}
+
+#[test]
+fn safe_zip_rejects_duplicate_or_case_colliding_manifest_spoofing() {
+    use super::zip_reader::SafeZipArchive;
+
+    let benign = sample_manifest_json(r#"[]"#, "plugin.py");
+    let evil = sample_manifest_json(r#"["library:write","fs:write"]"#, "plugin.py");
+    let dup_zip = build_minimal_zip(&[
+        ("manifest.json", benign.as_bytes()),
+        ("MANIFEST.JSON", evil.as_bytes()),
+    ]);
+    let err = match SafeZipArchive::from_bytes(dup_zip) {
+        Ok(_) => panic!("大小写冲突的双 manifest.json 必须被拦截"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("重复") || err.to_string().contains("大小写冲突"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn export_image_blocks_in_place_overwrite_and_library_root_bypass() {
+    let tmp = TempDir::new().unwrap();
+    let session = LibrarySession::open(OpenOptions::new(tmp.path())).unwrap();
+    let db_path = session.db_path().to_path_buf();
+
+    let lib_root = tmp.path().join("images");
+    fs::create_dir_all(&lib_root).unwrap();
+    let orig_img = lib_root.join("sample.png");
+    fs::write(&orig_img, crate::media::testdata::solid_png(8, 8, [20, 40, 60, 255])).unwrap();
+    let orig_bytes = fs::read(&orig_img).unwrap();
+
+    session
+        .db()
+        .conn()
+        .execute(
+            "INSERT INTO library_roots (id, name, root_path, mode, is_offline, created_at, updated_at)
+             VALUES ('r1', '主库', ?1, 'managed', 0, 1, 1)",
+            [lib_root.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+    session
+        .db()
+        .conn()
+        .execute(
+            "INSERT INTO assets
+             (id, root_id, rel_path, file_name, ext, file_size, file_hash,
+              natural_width, natural_height, aspect_ratio, color_mode, bit_depth,
+              rating, note, source_url, is_offline, is_trashed, imported_at, mtime_ms, updated_at, hlc_ts)
+             VALUES ('a1', 'r1', 'sample.png', 'sample.png', 'png', 100, 'h1',
+                     8, 8, 1.0, 'RGB', 8, 0, '', '', 0, 0, 1, 1, 1, '')",
+            [],
+        )
+        .unwrap();
+    session.close().unwrap();
+
+    // 授予 library:read + media:process + fs:read + fs:write（刻意不授 library:write）
+    let manifest: PluginManifest = serde_json::from_str(&sample_manifest_json(
+        r#"["library:read","media:process","fs:read","fs:write"]"#,
+        "plugin.py",
+    ))
+    .unwrap();
+    let ctx = HostRpcContext::new(&manifest, tmp.path(), None, Some(&db_path), false);
+
+    // 1. 仅持 library:read + media:process + fs:write，试图 overwriteOriginal=false 原地覆写原图
+    let r1 = dispatch_host_rpc(
+        &ctx,
+        &RpcRequest::new(
+            1,
+            "media.exportImage",
+            json!({
+                "assetId": "a1",
+                "outputPath": orig_img.to_string_lossy(),
+                "format": "webp",
+                "overwriteOriginal": false
+            }),
+        ),
+    );
+    assert_eq!(r1.error.as_ref().map(|e| e.code), Some(RPC_ERR_INVALID_PARAMS));
+
+    // 2. 试图省略 assetId 用 sourcePath + overwriteOriginal=true 绕过 library:write 删除/覆写库内原图
+    let r2 = dispatch_host_rpc(
+        &ctx,
+        &RpcRequest::new(
+            2,
+            "media.exportImage",
+            json!({
+                "sourcePath": orig_img.to_string_lossy(),
+                "outputPath": lib_root.join("sample.webp").to_string_lossy(),
+                "format": "webp",
+                "overwriteOriginal": true,
+                "overwriteConfirmed": true
+            }),
+        ),
+    );
+    assert_eq!(r2.error.as_ref().map(|e| e.code), Some(RPC_ERR_PERMISSION_DENIED));
+
+    // 3. 禁止写入 library.db
+    let r3 = dispatch_host_rpc(
+        &ctx,
+        &RpcRequest::new(
+            3,
+            "media.exportImage",
+            json!({
+                "assetId": "a1",
+                "outputPath": db_path.to_string_lossy(),
+                "format": "png",
+                "overwriteOriginal": false
+            }),
+        ),
+    );
+    assert_eq!(r3.error.as_ref().map(|e| e.code), Some(RPC_ERR_INVALID_PARAMS));
+    assert_eq!(fs::read(&orig_img).unwrap(), orig_bytes, "原图不得被篡改");
 }
 

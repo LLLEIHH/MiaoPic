@@ -27,9 +27,9 @@ public:
     void attach(QQuickWindow* window);
     void detach();
 
-    void setTitleBarHeight(double logicalHeight);
-    void setMaximizeButtonRect(const QRectF& logicalRect);
-    void setInteractiveRects(const QVector<QRectF>& logicalRects);
+    void setTitleBarHeight(double h) { m_titleBarHeight = h > 0.0 ? h : 40.0; }
+    void setMaximizeButtonRect(const QRectF& r) { m_maximizeBtnRect = r; }
+    void setInteractiveRects(const QVector<QRectF>& rects) { m_interactiveRects = rects; }
     void setDarkMode(bool dark);
 
     /// 通过原生 Win32 `WM_SYSCOMMAND` 切换最大化 / 还原状态。

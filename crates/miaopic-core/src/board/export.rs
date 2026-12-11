@@ -1,11 +1,4 @@
-//! `.mboard` 分享包导出（标准 ZIP：`board.json` + 可选原图文件）。
-//!
-//! ## 为什么手写极简 Store ZIP 写入器而不是引 `zip` crate
-//!
-//! 1. 图片素材（PNG / JPEG / WebP / PSD）自身已高度压缩，再跑 DEFLATE 几乎零收益却白耗 CPU；
-//! 2. 零外部依赖即可在离线环境通过构建，写入 100% 符合 PKWARE APPNOTE 的标准 ZIP（带 IEEE CRC-32 与 UTF-8 文件名标志位 `0x0800`），
-//!    Windows 资源管理器、macOS 归档实用工具、7-Zip、Python `zipfile` 均可直接解压校验；
-//! 3. 写入 `.part` 临时文件后原子 rename，避免导出中断留下损坏的 `.mboard` 文件。
+//! `.mboard` 分享包导出（标准 Store ZIP：`board.json` + 可选 64 KB 流式原图打包，`.part` 原子落盘）。
 
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -44,7 +37,6 @@ struct MboardManifest {
 struct MboardNodeEntry {
     #[serde(flatten)]
     node: BoardNode,
-    /// 若导出包含原图且源文件存在，则为压缩包内相对路径（如 `assets/<asset_id>.png`）
     bundled_path: Option<String>,
 }
 
@@ -57,39 +49,30 @@ pub fn export_mboard(
 ) -> MiaoResult<MboardExportOutcome> {
     let (board, nodes) = load_board(conn, board_id)?;
 
-    if let Some(parent) = output_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| {
-                io_err(&format!("创建导出目录 {} 失败", parent.display()), e)
-            })?;
-        }
+    if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|e| io_err(&format!("创建导出目录 {} 失败", parent.display()), e))?;
     }
 
-    // 仅收集待流式归档的文件路径（绝不把所有原图一次性读入 RAM）
     let mut bundled_files: Vec<(String, PathBuf)> = Vec::new();
     let mut seen_assets: HashSet<String> = HashSet::new();
     let mut missing_assets: Vec<String> = Vec::new();
-    let mut manifest_nodes: Vec<MboardNodeEntry> = Vec::with_capacity(nodes.len());
+    let mut manifest_nodes = Vec::with_capacity(nodes.len());
 
     for node in nodes {
         let mut bundled_path = None;
         if include_originals {
             if let (Some(aid), Some(asset_ref)) = (&node.asset_id, &node.asset) {
                 let ext = sanitize_ext(&asset_ref.ext);
-                let rel_entry = if ext.is_empty() {
-                    format!("assets/{aid}")
-                } else {
-                    format!("assets/{aid}.{ext}")
-                };
-
+                let rel = if ext.is_empty() { format!("assets/{aid}") } else { format!("assets/{aid}.{ext}") };
                 if seen_assets.contains(aid) {
-                    bundled_path = Some(rel_entry);
+                    bundled_path = Some(rel);
                 } else {
                     let src = Path::new(&asset_ref.abs_path);
                     if src.is_file() && File::open(src).is_ok() {
                         seen_assets.insert(aid.clone());
-                        bundled_files.push((rel_entry.clone(), src.to_path_buf()));
-                        bundled_path = Some(rel_entry);
+                        bundled_files.push((rel.clone(), src.to_path_buf()));
+                        bundled_path = Some(rel);
                     } else {
                         missing_assets.push(asset_ref.file_name.clone());
                     }
@@ -101,24 +84,21 @@ pub fn export_mboard(
 
     let node_count = manifest_nodes.len();
     let bundled_assets = bundled_files.len();
-    let manifest = MboardManifest {
+    let manifest_bytes = serde_json::to_vec_pretty(&MboardManifest {
         schema_version: 1,
         exported_at: now_ms(),
         include_originals,
         board,
         nodes: manifest_nodes,
-    };
-    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
-        .map_err(|e| MiaoError::Unknown(format!("序列化 board.json 失败: {e}")))?;
+    })
+    .map_err(|e| MiaoError::Unknown(format!("序列化 board.json 失败: {e}")))?;
 
-    let nonce = crate::db::ids::new_id();
     let mut part_os = output_path.as_os_str().to_os_string();
-    part_os.push(format!(".{}.{}.part", std::process::id(), nonce));
+    part_os.push(format!(".{}.{}.part", std::process::id(), crate::db::ids::new_id()));
     let part_path = PathBuf::from(part_os);
 
     let write_res = (|| -> MiaoResult<u64> {
-        let file =
-            File::create(&part_path).map_err(|e| io_err("创建临时导出文件失败", e))?;
+        let file = File::create(&part_path).map_err(|e| io_err("创建临时导出文件失败", e))?;
         let mut zip = ZipStoreWriter::new(BufWriter::with_capacity(64 * 1024, file));
         zip.add_entry("board.json", &manifest_bytes)?;
         for (name, src_path) in &bundled_files {
@@ -127,16 +107,11 @@ pub fn export_mboard(
         zip.finish()
     })();
 
-    let total_bytes = match write_res {
-        Ok(sz) => sz,
-        Err(e) => {
-            let _ = fs::remove_file(&part_path);
-            return Err(e);
-        }
-    };
+    let total_bytes = write_res.inspect_err(|_| {
+        let _ = fs::remove_file(&part_path);
+    })?;
 
-    // Windows 上 fs::rename 底层为 MoveFileExW(MOVEFILE_REPLACE_EXISTING)；
-    // 禁止先删旧目标再重命名，避免 rename 失败导致用户既有 .mboard 丢失。
+    // Windows 上 fs::rename 底层为 MoveFileExW(MOVEFILE_REPLACE_EXISTING)；禁止先删旧目标
     if let Err(e) = fs::rename(&part_path, output_path) {
         let _ = fs::remove_file(&part_path);
         return Err(io_err("写入目标 .mboard 失败", e));
@@ -178,58 +153,46 @@ struct ZipStoreWriter<W: Write> {
 
 impl<W: Write> ZipStoreWriter<W> {
     fn new(inner: W) -> Self {
-        Self {
-            inner,
-            offset: 0,
-            entries: Vec::new(),
-        }
+        Self { inner, offset: 0, entries: Vec::new() }
+    }
+
+    /// 写入 30B Local File Header + 文件名，返回待入队的中央目录记录。
+    fn write_local_header(&mut self, name: &str, crc: u32, size: u32) -> MiaoResult<CentralEntry> {
+        let name_bytes = name.as_bytes();
+        let local_offset = u32::try_from(self.offset)
+            .map_err(|_| MiaoError::Unknown("归档总大小超过 ZIP 32-bit 上限".into()))?;
+        let name_len = u16::try_from(name_bytes.len())
+            .map_err(|_| MiaoError::InvalidArgs(format!("归档文件名过长: {name}")))?;
+
+        let mut hdr = [0u8; 30];
+        hdr[0..4].copy_from_slice(&0x0403_4b50u32.to_le_bytes());
+        hdr[4..6].copy_from_slice(&20u16.to_le_bytes());
+        hdr[6..8].copy_from_slice(&0x0800u16.to_le_bytes()); // UTF-8
+        hdr[12..14].copy_from_slice(&0x0021u16.to_le_bytes()); // 1980-01-01
+        hdr[14..18].copy_from_slice(&crc.to_le_bytes());
+        hdr[18..22].copy_from_slice(&size.to_le_bytes());
+        hdr[22..26].copy_from_slice(&size.to_le_bytes());
+        hdr[26..28].copy_from_slice(&name_len.to_le_bytes());
+        self.write_all_counted(&hdr)?;
+        self.write_all_counted(name_bytes)?;
+
+        Ok(CentralEntry { name: name_bytes.to_vec(), crc32: crc, size, local_offset })
     }
 
     fn add_entry(&mut self, name: &str, data: &[u8]) -> MiaoResult<()> {
-        let name_bytes = name.as_bytes();
         let size = u32::try_from(data.len())
             .map_err(|_| MiaoError::Unknown(format!("归档条目过大（超过 4GB）: {name}")))?;
-        let local_offset = u32::try_from(self.offset)
-            .map_err(|_| MiaoError::Unknown("归档总大小超过 ZIP 32-bit 上限".into()))?;
-        let name_len = u16::try_from(name_bytes.len())
-            .map_err(|_| MiaoError::InvalidArgs(format!("归档文件名过长: {name}")))?;
-        let crc = crc32_ieee(data);
-
-        // Local file header (30 bytes) + filename + data
-        self.write_u32(0x0403_4b50)?; // signature
-        self.write_u16(20)?; // version needed: 2.0
-        self.write_u16(0x0800)?; // flags: UTF-8
-        self.write_u16(0)?; // method: store
-        self.write_u16(0)?; // mod time
-        self.write_u16(0x0021)?; // mod date (1980-01-01)
-        self.write_u32(crc)?;
-        self.write_u32(size)?;
-        self.write_u32(size)?;
-        self.write_u16(name_len)?;
-        self.write_u16(0)?; // extra len
-        self.write_all_counted(name_bytes)?;
+        let entry = self.write_local_header(name, crc32_ieee(data), size)?;
         self.write_all_counted(data)?;
-
-        self.entries.push(CentralEntry {
-            name: name_bytes.to_vec(),
-            crc32: crc,
-            size,
-            local_offset,
-        });
+        self.entries.push(entry);
         Ok(())
     }
 
-    /// 64 KB 流式归档本地文件（两遍只读流：第一遍流式算 IEEE CRC-32 与精确字节数，第二遍直拷写入 ZIP），峰值内存恒定 64 KB。
+    /// 64 KB 两遍只读流式归档（第一遍算 CRC-32 与精确长度，第二遍严格按该长度直拷）。
     fn add_file_stream(&mut self, name: &str, path: &Path) -> MiaoResult<()> {
-        let name_bytes = name.as_bytes();
-        let local_offset = u32::try_from(self.offset)
-            .map_err(|_| MiaoError::Unknown("归档总大小超过 ZIP 32-bit 上限".into()))?;
-        let name_len = u16::try_from(name_bytes.len())
-            .map_err(|_| MiaoError::InvalidArgs(format!("归档文件名过长: {name}")))?;
-
         let mut buf = vec![0u8; 64 * 1024];
         let mut crc_state = 0xFFFF_FFFFu32;
-        let mut total_len: u64 = 0;
+        let mut total_len = 0u64;
         {
             let mut f = File::open(path)
                 .map_err(|e| io_err(&format!("打开待导出原图 {} 失败", path.display()), e))?;
@@ -237,32 +200,15 @@ impl<W: Write> ZipStoreWriter<W> {
                 let n = f
                     .read(&mut buf)
                     .map_err(|e| io_err(&format!("读取原图 {} 失败", path.display()), e))?;
-                if n == 0 {
-                    break;
-                }
+                if n == 0 { break; }
                 crc_state = crc32_update(crc_state, &buf[..n]);
                 total_len = total_len.saturating_add(n as u64);
             }
         }
-        let crc = !crc_state;
         let size = u32::try_from(total_len)
             .map_err(|_| MiaoError::Unknown(format!("归档条目过大（超过 4GB）: {name}")))?;
+        let entry = self.write_local_header(name, !crc_state, size)?;
 
-        // Local file header (30 bytes) + filename
-        self.write_u32(0x0403_4b50)?;
-        self.write_u16(20)?;
-        self.write_u16(0x0800)?;
-        self.write_u16(0)?;
-        self.write_u16(0)?;
-        self.write_u16(0x0021)?;
-        self.write_u32(crc)?;
-        self.write_u32(size)?;
-        self.write_u32(size)?;
-        self.write_u16(name_len)?;
-        self.write_u16(0)?;
-        self.write_all_counted(name_bytes)?;
-
-        // 流式拷贝正文，严格截断到第一遍测得的精确长度防并发修改导致 ZIP 错位
         let mut f = File::open(path)
             .map_err(|e| io_err(&format!("重新打开原图 {} 失败", path.display()), e))?;
         let mut remaining = total_len;
@@ -272,21 +218,12 @@ impl<W: Write> ZipStoreWriter<W> {
                 .read(&mut buf[..chunk])
                 .map_err(|e| io_err(&format!("流式读取原图 {} 失败", path.display()), e))?;
             if n == 0 {
-                return Err(MiaoError::Unknown(format!(
-                    "导出期间源文件被截断: {}",
-                    path.display()
-                )));
+                return Err(MiaoError::Unknown(format!("导出期间源文件被截断: {}", path.display())));
             }
             self.write_all_counted(&buf[..n])?;
             remaining -= n as u64;
         }
-
-        self.entries.push(CentralEntry {
-            name: name_bytes.to_vec(),
-            crc32: crc,
-            size,
-            local_offset,
-        });
+        self.entries.push(entry);
         Ok(())
     }
 
@@ -297,24 +234,18 @@ impl<W: Write> ZipStoreWriter<W> {
 
         let entries = std::mem::take(&mut self.entries);
         for e in &entries {
-            let name_len = e.name.len() as u16;
-            self.write_u32(0x0201_4b50)?; // central dir signature
-            self.write_u16(20)?; // version made by
-            self.write_u16(20)?; // version needed
-            self.write_u16(0x0800)?; // flags: UTF-8
-            self.write_u16(0)?; // method: store
-            self.write_u16(0)?; // mod time
-            self.write_u16(0x0021)?; // mod date
-            self.write_u32(e.crc32)?;
-            self.write_u32(e.size)?;
-            self.write_u32(e.size)?;
-            self.write_u16(name_len)?;
-            self.write_u16(0)?; // extra len
-            self.write_u16(0)?; // comment len
-            self.write_u16(0)?; // disk start
-            self.write_u16(0)?; // internal attrs
-            self.write_u32(0)?; // external attrs
-            self.write_u32(e.local_offset)?;
+            let mut hdr = [0u8; 46];
+            hdr[0..4].copy_from_slice(&0x0201_4b50u32.to_le_bytes());
+            hdr[4..6].copy_from_slice(&20u16.to_le_bytes());
+            hdr[6..8].copy_from_slice(&20u16.to_le_bytes());
+            hdr[8..10].copy_from_slice(&0x0800u16.to_le_bytes());
+            hdr[14..16].copy_from_slice(&0x0021u16.to_le_bytes());
+            hdr[16..20].copy_from_slice(&e.crc32.to_le_bytes());
+            hdr[20..24].copy_from_slice(&e.size.to_le_bytes());
+            hdr[24..28].copy_from_slice(&e.size.to_le_bytes());
+            hdr[28..30].copy_from_slice(&(e.name.len() as u16).to_le_bytes());
+            hdr[42..46].copy_from_slice(&e.local_offset.to_le_bytes());
+            self.write_all_counted(&hdr)?;
             self.write_all_counted(&e.name)?;
         }
 
@@ -323,34 +254,20 @@ impl<W: Write> ZipStoreWriter<W> {
         let count = u16::try_from(entries.len())
             .map_err(|_| MiaoError::Unknown("ZIP 条目数超出上限".into()))?;
 
-        // End of central directory record (22 bytes)
-        self.write_u32(0x0605_4b50)?;
-        self.write_u16(0)?; // disk number
-        self.write_u16(0)?; // cd start disk
-        self.write_u16(count)?;
-        self.write_u16(count)?;
-        self.write_u32(cd_size)?;
-        self.write_u32(cd_offset)?;
-        self.write_u16(0)?; // comment len
+        let mut eocd = [0u8; 22];
+        eocd[0..4].copy_from_slice(&0x0605_4b50u32.to_le_bytes());
+        eocd[8..10].copy_from_slice(&count.to_le_bytes());
+        eocd[10..12].copy_from_slice(&count.to_le_bytes());
+        eocd[12..16].copy_from_slice(&cd_size.to_le_bytes());
+        eocd[16..20].copy_from_slice(&cd_offset.to_le_bytes());
+        self.write_all_counted(&eocd)?;
 
-        self.inner
-            .flush()
-            .map_err(|e| io_err("刷新 ZIP 输出失败", e))?;
+        self.inner.flush().map_err(|e| io_err("刷新 ZIP 输出失败", e))?;
         Ok(self.offset)
     }
 
-    fn write_u16(&mut self, v: u16) -> MiaoResult<()> {
-        self.write_all_counted(&v.to_le_bytes())
-    }
-
-    fn write_u32(&mut self, v: u32) -> MiaoResult<()> {
-        self.write_all_counted(&v.to_le_bytes())
-    }
-
     fn write_all_counted(&mut self, bytes: &[u8]) -> MiaoResult<()> {
-        self.inner
-            .write_all(bytes)
-            .map_err(|e| io_err("写入 ZIP 数据失败", e))?;
+        self.inner.write_all(bytes).map_err(|e| io_err("写入 ZIP 数据失败", e))?;
         self.offset += bytes.len() as u64;
         Ok(())
     }
@@ -373,8 +290,7 @@ fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     for &b in data {
         crc ^= u32::from(b);
         for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
         }
     }
     crc

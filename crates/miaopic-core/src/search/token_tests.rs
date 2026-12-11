@@ -458,3 +458,37 @@ fn unicode_values_are_byte_safe() {
     let q = parse("\"纯文本 带空格\" F=PNG");
     assert_eq!(q.terms[0].raw(), "纯文本 带空格");
 }
+
+#[test]
+fn english_words_starting_with_field_letter_parse_without_missing_op() {
+    for word in ["cyberpunk", "dark", "design", "hero", "framework", "color", "star", "watercolor", "type"] {
+        let t = parse_term(word);
+        expect_keyword(&t);
+        assert_eq!(
+            t.issue(),
+            None,
+            "普通英文单词 {word:?} 不得误判为 MissingOp 指令缺操作符"
+        );
+    }
+    // 仍应拦截真正疑似漏写操作符的数字/色号形态
+    assert_eq!(
+        parse_term("C#FF0000").issue(),
+        Some(&ParseIssue::MissingOp { field: Field::Color })
+    );
+    assert_eq!(
+        parse_term("D7d").issue(),
+        Some(&ParseIssue::MissingOp { field: Field::Date })
+    );
+}
+
+#[test]
+fn meta_directive_prefers_comparison_op_over_hyphen_in_key() {
+    let q = parse("META:ai-model=sdxl");
+    assert_eq!(q.terms.len(), 1);
+    let Term::ExtDirective { directive, .. } = &q.terms[0] else {
+        panic!("META:ai-model=sdxl 应解析为扩展元数据指令，实际: {:?}", q.terms[0]);
+    };
+    assert_eq!(directive.meta_key, "ai-model");
+    assert_eq!(directive.op, Op::Eq);
+    assert_eq!(directive.value, "sdxl");
+}

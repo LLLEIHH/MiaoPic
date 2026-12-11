@@ -4,21 +4,20 @@ use std::path::Path;
 
 use miaopic_core::color;
 use miaopic_core::db::conn::Db;
-use miaopic_core::db::pool;
-use miaopic_core::db::query::AssetQuery;
+use miaopic_core::db::query::AssetCard;
 use miaopic_core::db::smart_folders;
 use miaopic_core::error::{MiaoError, MiaoResult};
 use miaopic_core::search::token::{self, Field, Op, Scope, Term};
 use miaopic_core::search::{self, SearchRequest};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use serde_json::json;
 
-use crate::clipboard_import::guard_writable;
-use crate::error::{MiaoFfiErrorCode, MiaoFfiResult};
-use crate::library::json_ok;
-use crate::library_dto::{AssetCardDto, SmartFolderDto};
+use crate::error::MiaoFfiResult;
+use crate::ffi_util::{json_ok, rw_json_op};
+use crate::library_dto::SmartFolderDto;
 
 pub(crate) type SnapshotSearchOutput = (
-    Vec<AssetCardDto>,
+    Vec<AssetCard>,
     Option<i64>,
     Option<String>,
     Option<String>,
@@ -29,50 +28,13 @@ pub(crate) type SnapshotSearchOutput = (
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ParsedTermDto {
-    kind: String,
+    kind: &'static str,
     raw: String,
     prefix: String,
     label: String,
     quoted: bool,
     issue: Option<String>,
     color_hex: Option<String>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ParsedQueryDto {
-    scope: String,
-    scope_raw: String,
-    scope_label: String,
-    terms: Vec<ParsedTermDto>,
-    has_only_errors: bool,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct SearchReqDto {
-    #[serde(default)]
-    query_text: String,
-    #[serde(default)]
-    current_folder_id: Option<String>,
-    #[serde(default)]
-    limit: Option<i64>,
-    #[serde(default)]
-    offset: Option<i64>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SearchResultDto {
-    cards: Vec<AssetCardDto>,
-    total: i64,
-    scope: String,
-    scope_label: String,
-    issues: Vec<String>,
-}
-
-fn preview_color_hex(val: &str) -> Option<String> {
-    color::parse_color_rgb(val).map(|(r, g, b)| format!("#{r:02X}{g:02X}{b:02X}"))
 }
 
 fn scope_prefix_str(scope: Scope) -> &'static str {
@@ -94,51 +56,55 @@ fn op_symbol(op: Op) -> &'static str {
     }
 }
 
-/// 纯内存同步词法解析（供 QML `OmniBar` 实时渲染与 Rust 完全一致的胶囊/警告色/色点）。
+fn format_compact_label(op: Op, value: &str, fallback: &str) -> String {
+    let s = if op == Op::Range {
+        value.replace('~', " ~ ")
+    } else {
+        format!("{} {}", op_symbol(op), value)
+    };
+    if s.trim().is_empty() { fallback.to_string() } else { s }
+}
+
 pub(crate) fn parse_query_sync(query_text: &str) -> MiaoFfiResult {
     let parsed = token::parse(query_text);
-    let terms = parsed
+    let terms: Vec<ParsedTermDto> = parsed
         .terms
         .iter()
         .map(|term| match term {
             Term::Directive { raw, directive, label } => {
                 let mut color_hex = None;
                 let mut issue = None;
-                if directive.field == Field::Color {
-                    color_hex = preview_color_hex(&directive.value);
-                    if !matches!(directive.op, Op::Eq | Op::Neq) {
-                        issue = Some("C 色彩仅支持 = 与 ! 操作符".to_string());
-                    } else if color::parse_color(&directive.value).is_none() {
-                        issue = Some(format!("无法识别颜色「{}」", directive.value));
+                match directive.field {
+                    Field::Color => {
+                        color_hex = color::parse_color_rgb(&directive.value)
+                            .map(|(r, g, b)| format!("#{r:02X}{g:02X}{b:02X}"));
+                        if !matches!(directive.op, Op::Eq | Op::Neq) {
+                            issue = Some("C 色彩仅支持 = 与 ! 操作符".to_string());
+                        } else if color::parse_color(&directive.value).is_none() {
+                            issue = Some(format!("无法识别颜色「{}」", directive.value));
+                        }
                     }
-                } else if directive.field == Field::Format && !matches!(directive.op, Op::Eq | Op::Neq) {
-                    issue = Some("F 格式仅支持 = 与 ! 操作符".to_string());
-                } else if directive.field == Field::Date {
-                    if directive.op == Op::Range {
-                        let ok = directive
-                            .value
-                            .split_once('~')
-                            .is_some_and(|(a, b)| {
+                    Field::Format if !matches!(directive.op, Op::Eq | Op::Neq) => {
+                        issue = Some("F 格式仅支持 = 与 ! 操作符".to_string());
+                    }
+                    Field::Date => {
+                        if directive.op == Op::Range {
+                            let ok = directive.value.split_once('~').is_some_and(|(a, b)| {
                                 search::value::parse_date_value(a).is_ok()
                                     && search::value::parse_date_value(b).is_ok()
                             });
-                        if !ok {
-                            issue = Some("日期区间格式无效".to_string());
+                            if !ok { issue = Some("日期区间格式无效".to_string()); }
+                        } else if search::value::parse_date_value(&directive.value).is_err() {
+                            issue = Some(format!("日期格式无效（如 7d / 20260101）：{}", directive.value));
                         }
-                    } else if search::value::parse_date_value(&directive.value).is_err() {
-                        issue = Some(format!("日期格式无效（如 7d / 20260101）：{}", directive.value));
                     }
+                    _ => {}
                 }
-                let compact_label = if directive.op == Op::Range {
-                    directive.value.replace('~', " ~ ")
-                } else {
-                    format!("{} {}", op_symbol(directive.op), directive.value)
-                };
                 ParsedTermDto {
-                    kind: if issue.is_some() { "issue" } else { "directive" }.to_string(),
+                    kind: if issue.is_some() { "issue" } else { "directive" },
                     raw: raw.clone(),
                     prefix: directive.field.label().to_string(),
-                    label: if compact_label.trim().is_empty() { label.clone() } else { compact_label },
+                    label: format_compact_label(directive.op, &directive.value, label),
                     quoted: false,
                     issue,
                     color_hex,
@@ -153,27 +119,18 @@ pub(crate) fn parse_query_sync(query_text: &str) -> MiaoFfiResult {
                 )
                 .err()
                 .map(|e| e.to_string());
-                let compact_label = if directive.op == Op::Range {
-                    directive.value.replace('~', " ~ ")
-                } else {
-                    format!("{} {}", op_symbol(directive.op), directive.value)
-                };
                 ParsedTermDto {
-                    kind: if issue.is_some() { "issue" } else { "directive" }.to_string(),
+                    kind: if issue.is_some() { "issue" } else { "directive" },
                     raw: raw.clone(),
                     prefix: directive.label.clone(),
-                    label: if compact_label.trim().is_empty() {
-                        label.clone()
-                    } else {
-                        compact_label
-                    },
+                    label: format_compact_label(directive.op, &directive.value, label),
                     quoted: false,
                     issue,
                     color_hex: None,
                 }
             }
             Term::Keyword { raw, quoted, issue } => ParsedTermDto {
-                kind: if issue.is_some() { "issue" } else { "keyword" }.to_string(),
+                kind: if issue.is_some() { "issue" } else { "keyword" },
                 raw: if *quoted { format!("\"{raw}\"") } else { raw.clone() },
                 prefix: if *quoted { "文本".to_string() } else { String::new() },
                 label: raw.clone(),
@@ -184,38 +141,52 @@ pub(crate) fn parse_query_sync(query_text: &str) -> MiaoFfiResult {
         })
         .collect();
 
-    json_ok(&ParsedQueryDto {
-        scope: parsed.scope.as_str().to_string(),
-        scope_raw: scope_prefix_str(parsed.scope).to_string(),
-        scope_label: parsed.scope.label().to_string(),
-        terms,
-        has_only_errors: parsed.has_only_errors(),
-    })
+    json_ok(&json!({
+        "scope": parsed.scope.as_str(),
+        "scopeRaw": scope_prefix_str(parsed.scope),
+        "scopeLabel": parsed.scope.label(),
+        "terms": terms,
+        "hasOnlyErrors": parsed.has_only_errors(),
+    }))
 }
 
-/// 列出全部智能文件夹并实时计算每条动态视图的命中总数（同一读连接内保证计数严格一致）。
 pub(crate) fn list_smart_folders_with_counts(db: &Db) -> MiaoResult<Vec<SmartFolderDto>> {
     let conn = db.conn();
     let folders = smart_folders::list(conn)?;
-    let mut out = Vec::with_capacity(folders.len());
-    for sf in folders {
-        let count = match smart_folders::resolvable_ast(&sf) {
-            Ok(ast) => search::count_ast(conn, &ast, None).unwrap_or(0),
-            Err(_) => 0,
-        };
-        out.push(SmartFolderDto {
-            id: sf.id,
-            name: sf.name,
-            query_text: sf.query_text,
-            asset_count: count,
-            created_at: sf.created_at,
-            updated_at: sf.updated_at,
-        });
-    }
-    Ok(out)
+    Ok(folders
+        .into_iter()
+        .map(|sf| {
+            let count = smart_folders::resolvable_ast(&sf)
+                .ok()
+                .and_then(|ast| search::count_ast(conn, &ast, None).ok())
+                .unwrap_or(0);
+            SmartFolderDto {
+                id: sf.id,
+                name: sf.name,
+                query_text: sf.query_text,
+                asset_count: count,
+                created_at: sf.created_at,
+                updated_at: sf.updated_at,
+            }
+        })
+        .collect())
 }
 
-/// 在库快照读事务内执行智能文件夹检索。
+fn map_search_result(res: MiaoResult<search::SearchResult>) -> MiaoResult<SnapshotSearchOutput> {
+    match res {
+        Ok(sr) => Ok((
+            sr.cards,
+            Some(sr.total),
+            Some(sr.scope.as_str().to_string()),
+            Some(sr.scope.label().to_string()),
+            sr.issues,
+            None,
+        )),
+        Err(MiaoError::QuerySyntax(msg)) => Ok((Vec::new(), Some(0), None, None, Vec::new(), Some(msg))),
+        Err(other) => Err(other),
+    }
+}
+
 pub(crate) fn run_snapshot_smart_folder(
     db: &Db,
     sf_id: &str,
@@ -224,44 +195,16 @@ pub(crate) fn run_snapshot_smart_folder(
 ) -> MiaoResult<SnapshotSearchOutput> {
     let conn = db.conn();
     let Some(sf) = smart_folders::get(conn, sf_id)? else {
-        return Ok((
-            Vec::new(),
-            Some(0),
-            None,
-            None,
-            Vec::new(),
-            Some("目标智能文件夹不存在或已被删除".to_string()),
-        ));
+        return Ok((Vec::new(), Some(0), None, None, Vec::new(), Some("目标智能文件夹不存在或已被删除".to_string())));
     };
     let ast = match smart_folders::resolvable_ast(&sf) {
         Ok(a) => a,
-        Err(e) => {
-            return Ok((Vec::new(), Some(0), None, None, Vec::new(), Some(e.to_string())));
-        }
+        Err(e) => return Ok((Vec::new(), Some(0), None, None, Vec::new(), Some(e.to_string()))),
     };
-    let req = SearchRequest {
-        query_text: sf.query_text,
-        current_folder_id: None,
-        limit,
-        offset,
-    };
-    match search::search_ast(conn, &ast, &req) {
-        Ok(sr) => Ok((
-            sr.cards.into_iter().map(AssetCardDto::from).collect(),
-            Some(sr.total),
-            Some(sr.scope.as_str().to_string()),
-            Some(sr.scope.label().to_string()),
-            sr.issues,
-            None,
-        )),
-        Err(MiaoError::QuerySyntax(msg)) => {
-            Ok((Vec::new(), Some(0), None, None, Vec::new(), Some(msg)))
-        }
-        Err(other) => Err(other),
-    }
+    let req = SearchRequest { query_text: sf.query_text, current_folder_id: None, limit, offset };
+    map_search_result(search::search_ast(conn, &ast, &req))
 }
 
-/// 在库快照读事务内执行 Omni-Bar 即时检索（语法错误降级返回 `search_error`，不中断快照渲染）。
 pub(crate) fn run_snapshot_search(
     db: &Db,
     query_text: &str,
@@ -275,115 +218,88 @@ pub(crate) fn run_snapshot_search(
         limit,
         offset,
     };
-    match search::search(db.conn(), &req) {
-        Ok(sr) => Ok((
-            sr.cards.into_iter().map(AssetCardDto::from).collect(),
-            Some(sr.total),
-            Some(sr.scope.as_str().to_string()),
-            Some(sr.scope.label().to_string()),
-            sr.issues,
-            None,
-        )),
-        Err(MiaoError::QuerySyntax(msg)) => {
-            Ok((Vec::new(), Some(0), None, None, Vec::new(), Some(msg)))
-        }
-        Err(other) => Err(other),
-    }
+    map_search_result(search::search(db.conn(), &req))
 }
 
+#[cfg(test)]
 pub(crate) fn search_assets_sync(db_path: &Path, req_json: &str) -> MiaoFfiResult {
-    let req: SearchReqDto = match serde_json::from_str(req_json) {
+    #[derive(serde::Deserialize, Default)]
+    #[serde(rename_all = "camelCase")]
+    struct SearchReqDto {
+        #[serde(default)]
+        query_text: String,
+        #[serde(default)]
+        current_folder_id: Option<String>,
+        #[serde(default)]
+        limit: Option<i64>,
+        #[serde(default)]
+        offset: Option<i64>,
+    }
+    let req: SearchReqDto = match crate::ffi_util::parse_req(req_json, "req_json") {
         Ok(v) => v,
-        Err(e) => {
-            return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, format!("req_json 解析失败: {e}"));
-        }
+        Err(e) => return e,
     };
     let sreq = SearchRequest {
         query_text: req.query_text,
         current_folder_id: req.current_folder_id.filter(|s| !s.is_empty()),
-        limit: req.limit.or(Some(AssetQuery::DEFAULT_LIMIT)),
+        limit: req.limit.or(Some(miaopic_core::db::query::AssetQuery::DEFAULT_LIMIT)),
         offset: req.offset,
     };
-    let res = pool::with_ro(db_path, |db| search::search(db.conn(), &sreq));
-    match res {
-        Ok(sr) => json_ok(&SearchResultDto {
-            cards: sr.cards.into_iter().map(AssetCardDto::from).collect(),
-            total: sr.total,
-            scope: sr.scope.as_str().to_string(),
-            scope_label: sr.scope.label().to_string(),
-            issues: sr.issues,
-        }),
-        Err(err) => MiaoFfiResult::from_core_error(&err),
-    }
+    crate::ffi_util::ro_json_op(db_path, |db| {
+        let sr = search::search(db.conn(), &sreq)?;
+        Ok(json!({
+            "cards": sr.cards,
+            "total": sr.total,
+            "scope": sr.scope.as_str(),
+            "scopeLabel": sr.scope.label(),
+            "issues": sr.issues,
+        }))
+    })
 }
 
+#[cfg(test)]
 pub(crate) fn smart_folder_list_sync(db_path: &Path) -> MiaoFfiResult {
     if !db_path.exists() {
         return json_ok(&Vec::<SmartFolderDto>::new());
     }
-    let res = pool::with_ro(db_path, list_smart_folders_with_counts);
-    match res {
-        Ok(list) => json_ok(&list),
-        Err(err) => MiaoFfiResult::from_core_error(&err),
-    }
-}
-
-fn with_rw_db<F>(db_path: &Path, f: F) -> MiaoFfiResult
-where
-    F: FnOnce(&Db) -> MiaoFfiResult,
-{
-    if let Some(r) = guard_writable() {
-        return r;
-    }
-    match pool::with_rw(db_path, |db| Ok(f(db))) {
-        Ok(out) => out,
-        Err(err) => MiaoFfiResult::from_core_error(&err),
-    }
+    crate::ffi_util::ro_json_op(db_path, list_smart_folders_with_counts)
 }
 
 pub(crate) fn smart_folder_create_sync(db_path: &Path, name: &str, query_text: &str) -> MiaoFfiResult {
-    with_rw_db(db_path, |db| {
-        match smart_folders::create(db.conn(), name, query_text) {
-            Ok(sf) => {
-                let count = smart_folders::resolvable_ast(&sf)
-                    .ok()
-                    .and_then(|ast| search::count_ast(db.conn(), &ast, None).ok())
-                    .unwrap_or(0);
-                json_ok(&SmartFolderDto {
-                    id: sf.id,
-                    name: sf.name,
-                    query_text: sf.query_text,
-                    asset_count: count,
-                    created_at: sf.created_at,
-                    updated_at: sf.updated_at,
-                })
-            }
-            Err(err) => MiaoFfiResult::from_core_error(&err),
-        }
+    rw_json_op(db_path, |db| {
+        let sf = smart_folders::create(db.conn(), name, query_text)?;
+        let asset_count = smart_folders::resolvable_ast(&sf)
+            .ok()
+            .and_then(|ast| search::count_ast(db.conn(), &ast, None).ok())
+            .unwrap_or(0);
+        Ok(SmartFolderDto {
+            id: sf.id,
+            name: sf.name,
+            query_text: sf.query_text,
+            asset_count,
+            created_at: sf.created_at,
+            updated_at: sf.updated_at,
+        })
     })
 }
 
 pub(crate) fn smart_folder_rename_sync(db_path: &Path, id: &str, new_name: &str) -> MiaoFfiResult {
-    with_rw_db(db_path, |db| match smart_folders::rename(db.conn(), id, new_name) {
-        Ok(()) => json_ok(&serde_json::json!({ "id": id, "name": new_name.trim() })),
-        Err(err) => MiaoFfiResult::from_core_error(&err),
+    rw_json_op(db_path, |db| {
+        smart_folders::rename(db.conn(), id, new_name)?;
+        Ok(json!({ "id": id, "name": new_name.trim() }))
     })
 }
 
-pub(crate) fn smart_folder_update_query_sync(
-    db_path: &Path,
-    id: &str,
-    query_text: &str,
-) -> MiaoFfiResult {
-    with_rw_db(db_path, |db| match smart_folders::update_query(db.conn(), id, query_text) {
-        Ok(()) => json_ok(&serde_json::json!({ "id": id, "queryText": query_text })),
-        Err(err) => MiaoFfiResult::from_core_error(&err),
+pub(crate) fn smart_folder_update_query_sync(db_path: &Path, id: &str, query_text: &str) -> MiaoFfiResult {
+    rw_json_op(db_path, |db| {
+        smart_folders::update_query(db.conn(), id, query_text)?;
+        Ok(json!({ "id": id, "queryText": query_text }))
     })
 }
 
 pub(crate) fn smart_folder_delete_sync(db_path: &Path, id: &str) -> MiaoFfiResult {
-    with_rw_db(db_path, |db| match smart_folders::delete(db.conn(), id) {
-        Ok(()) => json_ok(&serde_json::json!({ "deleted": id })),
-        Err(err) => MiaoFfiResult::from_core_error(&err),
+    rw_json_op(db_path, |db| {
+        smart_folders::delete(db.conn(), id)?;
+        Ok(json!({ "deleted": id }))
     })
 }

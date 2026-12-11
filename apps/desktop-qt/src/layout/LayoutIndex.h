@@ -69,10 +69,10 @@ private:
     double m_subFoldersOffsetY = 0.0;
 };
 
-/// 确定性瀑布流 O(log N) 视口裁剪与空间命中索引（复刻并加速 v1 `LayoutIndex`）。
+/// 确定性瀑布流严格 O(log N + k) 视口裁剪与空间命中索引。
 ///
-/// 维护按 `y` 升序排列的间接索引 `m_order` 及单调不减的前缀最大底边 `m_prefixMaxBottom`，
-/// 确保即使存在数千 px 的超长竖图（1:32）也能零漏检、O(log N + k) 返回精确可见集。
+/// 维护按 `y` 升序排列的间接索引 `m_order` 及静态最大底边线段树 `m_segMaxBottom`，
+/// 确保即使第 0 行存在数万 px 超长竖图（1:32），仍能以 O(log N + k) 剪枝返回精确可见集（永不退化 O(N)）。
 class LayoutIndex final {
 public:
     void clear();
@@ -89,14 +89,27 @@ public:
     /// O(log N + k) 点命中测试：返回命中卡片的 `itemIndex`，未命中返回 `-1`。
     [[nodiscard]] int32_t hitTest(std::span<const LayoutCard> cards, double x, double y) const;
 
-    /// O(log N + k) 矩形框选查询（为 Step 1.3 橡皮筋框选预留）。
+    /// O(log N + k) 矩形框选查询（对非有限 NaN/Inf 输入防御性返回空集）。
     void queryRect(std::span<const LayoutCard> cards, double x1, double y1, double x2, double y2,
                    std::vector<uint32_t>& outCardIndices) const;
 
 private:
+    struct VerticalRange {
+        size_t end = 0;
+        float minBottom = 0.0f;
+    };
+    void buildSegNode(size_t node, size_t l, size_t r);
+    [[nodiscard]] bool computeVerticalRange(std::span<const LayoutCard> cards, double minY,
+                                            double maxY, VerticalRange* out) const;
+    template <typename LeafFn>
+    void visitSegRange(size_t node, size_t l, size_t r, size_t ql, size_t qr, float minBottom,
+                       const LeafFn& onLeaf) const;
+    int32_t hitTestSeg(size_t node, size_t l, size_t r, size_t ql, size_t qr, float minBottom,
+                       std::span<const LayoutCard> cards, double x, double y) const;
+
     std::vector<uint32_t> m_order;
     std::vector<float> m_bottoms;
-    std::vector<float> m_prefixMaxBottom;
+    std::vector<float> m_segMaxBottom;
 };
 
 }  // namespace miaopic

@@ -11,7 +11,7 @@
 
 namespace miaopic {
 
-/// 确定性虚拟瀑布流数据源基类（供 `MasonryViewportItem` 统一消费 Phase 0 压测源与真实素材库源）。
+/// 确定性虚拟瀑布流数据源基类（供 `MasonryViewportItem` 统一消费压测源与真实素材库源）。
 class MasonrySourceBase : public QObject {
     Q_OBJECT
     QML_ELEMENT
@@ -25,50 +25,18 @@ public:
     [[nodiscard]] virtual std::shared_ptr<const LayoutIndex> index() const = 0;
     [[nodiscard]] virtual QString thumbnailUrlForIndex(uint32_t itemIndex) const = 0;
 
-    [[nodiscard]] virtual QString cardTitleForIndex(uint32_t itemIndex) const {
-        Q_UNUSED(itemIndex);
-        return {};
-    }
-    [[nodiscard]] virtual QString cardSubtitleForIndex(uint32_t itemIndex) const {
-        Q_UNUSED(itemIndex);
-        return {};
-    }
-    [[nodiscard]] virtual bool cardOfflineForIndex(uint32_t itemIndex) const {
-        Q_UNUSED(itemIndex);
-        return false;
-    }
-    [[nodiscard]] virtual QString cardAssetIdForIndex(uint32_t itemIndex) const {
-        Q_UNUSED(itemIndex);
-        return {};
-    }
-    [[nodiscard]] virtual QString cardHdrTypeForIndex(uint32_t itemIndex) const {
-        Q_UNUSED(itemIndex);
-        return {};
-    }
-    [[nodiscard]] virtual int cardRatingForIndex(uint32_t itemIndex) const {
-        Q_UNUSED(itemIndex);
-        return 0;
-    }
-    [[nodiscard]] virtual QString cardExtForIndex(uint32_t itemIndex) const {
-        Q_UNUSED(itemIndex);
-        return {};
-    }
-    [[nodiscard]] virtual QStringList cardColorsForIndex(uint32_t itemIndex) const {
-        Q_UNUSED(itemIndex);
-        return {};
-    }
-    [[nodiscard]] virtual int cardThumbRevisionForIndex(uint32_t itemIndex) const {
-        Q_UNUSED(itemIndex);
-        return 1;
-    }
-    [[nodiscard]] virtual int cardNaturalWidthForIndex(uint32_t itemIndex) const {
-        Q_UNUSED(itemIndex);
-        return 0;
-    }
-    [[nodiscard]] virtual int cardNaturalHeightForIndex(uint32_t itemIndex) const {
-        Q_UNUSED(itemIndex);
-        return 0;
-    }
+    [[nodiscard]] virtual QString cardTitleForIndex(uint32_t) const { return {}; }
+    [[nodiscard]] virtual QString cardSubtitleForIndex(uint32_t) const { return {}; }
+    [[nodiscard]] virtual bool cardOfflineForIndex(uint32_t) const { return false; }
+    [[nodiscard]] virtual QString cardAssetIdForIndex(uint32_t) const { return {}; }
+    [[nodiscard]] virtual QString cardHdrTypeForIndex(uint32_t) const { return {}; }
+    [[nodiscard]] virtual QString cardColorBadgeForIndex(uint32_t) const { return {}; }
+    [[nodiscard]] virtual int cardRatingForIndex(uint32_t) const { return 0; }
+    [[nodiscard]] virtual QString cardExtForIndex(uint32_t) const { return {}; }
+    [[nodiscard]] virtual QStringList cardColorsForIndex(uint32_t) const { return {}; }
+    [[nodiscard]] virtual int cardThumbRevisionForIndex(uint32_t) const { return 1; }
+    [[nodiscard]] virtual int cardNaturalWidthForIndex(uint32_t) const { return 0; }
+    [[nodiscard]] virtual int cardNaturalHeightForIndex(uint32_t) const { return 0; }
 
 signals:
     void layoutUpdated();

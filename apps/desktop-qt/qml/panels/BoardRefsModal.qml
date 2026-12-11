@@ -19,79 +19,43 @@ MModal {
         refsModal.open = true
     }
 
-    onOpenChanged: {
-        if (!open) BoardController.clearReverseRefBoards()
-    }
+    onOpenChanged: if (!open) BoardController.clearReverseRefBoards()
+    Component.onDestruction: BoardController.clearReverseRefBoards()
 
     title: "引用该素材的自由白板"
     dialogWidth: 420
 
     ColumnLayout {
-        Layout.fillWidth: true
-        spacing: 8
+        Layout.fillWidth: true; spacing: 8
 
-        MText {
-            Layout.fillWidth: true
-            text: "素材：" + refsModal.targetFileName
-            color: Theme.textSecondary
-            fontSize: Theme.fontSizeXs
-            elideRight: true
-        }
+        MText { Layout.fillWidth: true; text: "素材：" + refsModal.targetFileName; color: Theme.textSecondary; fontSize: Theme.fontSizeXs; elideRight: true }
 
         Repeater {
             model: BoardController.reverseRefBoards
             delegate: Rectangle {
                 id: refRow
                 required property var modelData
-                Layout.fillWidth: true
-                implicitHeight: 34
-                radius: Theme.radiusSm
-                color: Theme.bgElevated
-                border.width: 1
-                border.color: Theme.borderSubtle
+                Layout.fillWidth: true; implicitHeight: 34; radius: Theme.radiusSm
+                color: Theme.bgElevated; border.width: 1; border.color: Theme.borderSubtle
 
                 RowLayout {
-                    anchors.fill: parent
-                    anchors.leftMargin: 10
-                    anchors.rightMargin: 8
+                    anchors { fill: parent; leftMargin: 10; rightMargin: 8 }
                     spacing: 8
-
-                    MIcon {
-                        name: "board"
-                        size: 15
-                        color: Theme.textSecondary
-                    }
-
-                    MText {
-                        Layout.fillWidth: true
-                        text: String(refRow.modelData.name)
-                        color: Theme.textPrimary
-                        fontSize: Theme.fontSizeSm
-                        elideRight: true
-                    }
-
+                    MIcon { name: "board"; size: 15; color: Theme.textSecondary }
+                    MText { Layout.fillWidth: true; text: String(refRow.modelData.name); color: Theme.textPrimary; fontSize: Theme.fontSizeSm; elideRight: true }
                     MButton {
-                        text: "打开白板"
-                        compact: true
-                        variant: "primary"
+                        text: "打开白板"; compact: true; variant: "primary"
                         onClicked: {
                             AppShellController.activePage = "board"
                             BoardController.openBoard(String(refRow.modelData.id))
-                            refsModal.open = false
-                            refsModal.closed()
+                            refsModal.open = false; refsModal.closed()
                         }
                     }
                 }
             }
         }
 
-        MText {
-            visible: BoardController.reverseRefBoards.length === 0
-            Layout.fillWidth: true
-            text: "当前没有任何自由白板引用此素材。"
-            color: Theme.textMuted
-            fontSize: Theme.fontSizeSm
-        }
+        MText { visible: BoardController.reverseRefBoards.length === 0; Layout.fillWidth: true; text: "当前没有任何自由白板引用此素材。"; color: Theme.textMuted; fontSize: Theme.fontSizeSm }
 
         RowLayout {
             Layout.fillWidth: true

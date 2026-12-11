@@ -27,20 +27,14 @@ pub struct SdkError {
 
 impl SdkError {
     pub fn new(code: i32, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
+        Self { code, message: message.into() }
     }
-
     pub fn custom(message: impl Into<String>) -> Self {
         Self::new(-32000, message)
     }
-
     pub fn is_permission_denied(&self) -> bool {
         self.code == RPC_ERR_PERMISSION_DENIED
     }
-
     pub fn is_read_only(&self) -> bool {
         self.code == RPC_ERR_READ_ONLY
     }
@@ -51,25 +45,15 @@ impl fmt::Display for SdkError {
         write!(f, "({}) {}", self.code, self.message)
     }
 }
-
 impl std::error::Error for SdkError {}
-
 impl From<String> for SdkError {
-    fn from(s: String) -> Self {
-        Self::custom(s)
-    }
+    fn from(s: String) -> Self { Self::custom(s) }
 }
-
 impl From<&str> for SdkError {
-    fn from(s: &str) -> Self {
-        Self::custom(s)
-    }
+    fn from(s: &str) -> Self { Self::custom(s) }
 }
-
 impl From<serde_json::Error> for SdkError {
-    fn from(e: serde_json::Error) -> Self {
-        Self::new(RPC_ERR_PARSE, format!("JSON 解析失败: {e}"))
-    }
+    fn from(e: serde_json::Error) -> Self { Self::new(RPC_ERR_PARSE, format!("JSON 解析失败: {e}")) }
 }
 
 /// `host.info` 返回的宿主与插件运行上下文摘要。
@@ -283,19 +267,10 @@ pub struct MetaEntry {
 
 impl MetaEntry {
     pub fn text(key: impl Into<String>, value: impl Into<String>) -> Self {
-        Self {
-            meta_key: key.into(),
-            meta_value: value.into(),
-            num_value: None,
-        }
+        Self { meta_key: key.into(), meta_value: value.into(), num_value: None }
     }
-
     pub fn number(key: impl Into<String>, label: impl Into<String>, num: f64) -> Self {
-        Self {
-            meta_key: key.into(),
-            meta_value: label.into(),
-            num_value: num.is_finite().then_some(num),
-        }
+        Self { meta_key: key.into(), meta_value: label.into(), num_value: num.is_finite().then_some(num) }
     }
 }
 
@@ -315,19 +290,6 @@ pub struct KvEntry {
     pub key: String,
     pub value: Value,
     pub updated_at: i64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MagickStatus {
-    pub available: bool,
-    #[serde(default)]
-    pub bin_path: Option<String>,
-    #[serde(default)]
-    pub source: Option<String>,
-    #[serde(default)]
-    pub config_dir: Option<String>,
-    pub max_concurrency: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -367,11 +329,7 @@ pub struct MediaExportParams {
 
 impl MediaExportParams {
     /// 构造默认转码参数（按素材 ID，默认 WebP q=88、开启 HDR→SDR 自动色调映射）。
-    pub fn for_asset(
-        asset_id: impl Into<String>,
-        output_path: impl Into<String>,
-        format: impl Into<String>,
-    ) -> Self {
+    pub fn for_asset(asset_id: impl Into<String>, output_path: impl Into<String>, format: impl Into<String>) -> Self {
         Self {
             asset_id: Some(asset_id.into()),
             source_path: None,
@@ -426,41 +384,12 @@ pub struct ActionOutcome {
 
 impl ActionOutcome {
     pub fn ok(summary: impl Into<String>) -> Self {
-        Self {
-            ok: true,
-            summary: summary.into(),
-            details: json!({}),
-            refresh_inspector: false,
-            refresh_library: false,
-            toast_tone: None,
-        }
+        Self { ok: true, summary: summary.into(), details: json!({}), refresh_inspector: false, refresh_library: false, toast_tone: None }
     }
-
-    pub fn info(summary: impl Into<String>) -> Self {
-        Self::ok(summary).with_tone("info")
-    }
-
-    pub fn warn(summary: impl Into<String>) -> Self {
-        Self::ok(summary).with_tone("warning")
-    }
-
-    pub fn with_details(mut self, details: Value) -> Self {
-        self.details = details;
-        self
-    }
-
-    pub fn refresh_inspector(mut self) -> Self {
-        self.refresh_inspector = true;
-        self
-    }
-
-    pub fn refresh_library(mut self) -> Self {
-        self.refresh_library = true;
-        self
-    }
-
-    pub fn with_tone(mut self, tone: impl Into<String>) -> Self {
-        self.toast_tone = Some(tone.into());
-        self
-    }
+    pub fn info(summary: impl Into<String>) -> Self { Self::ok(summary).with_tone("info") }
+    pub fn warn(summary: impl Into<String>) -> Self { Self::ok(summary).with_tone("warning") }
+    pub fn with_details(mut self, details: Value) -> Self { self.details = details; self }
+    pub fn refresh_inspector(mut self) -> Self { self.refresh_inspector = true; self }
+    pub fn refresh_library(mut self) -> Self { self.refresh_library = true; self }
+    pub fn with_tone(mut self, tone: impl Into<String>) -> Self { self.toast_tone = Some(tone.into()); self }
 }

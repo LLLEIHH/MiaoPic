@@ -8,6 +8,8 @@
 
 #include <cstdint>
 
+#include "controllers/ControllerCommon.h"
+
 namespace miaopic {
 
 class AppShellController;
@@ -38,8 +40,7 @@ public:
     explicit OrganizeController(QObject* parent);
     ~OrganizeController() override = default;
 
-    static void setSingletonInstance(OrganizeController* instance);
-    static OrganizeController* create(QQmlEngine* qmlEngine, QJSEngine* jsEngine);
+    MIAOPIC_QML_SINGLETON(OrganizeController);
 
     void initialize(EngineController* engineCtrl, LibraryController* libraryCtrl,
                     AppShellController* shellCtrl);
@@ -50,8 +51,12 @@ public:
     Q_INVOKABLE void setRating(const QStringList& assetIds, int rating);
     Q_INVOKABLE void updateNote(const QString& assetId, const QString& note);
     Q_INVOKABLE void updateSourceUrl(const QString& assetId, const QString& sourceUrl);
-    Q_INVOKABLE void addTags(const QStringList& assetIds, const QStringList& tagNames);
-    Q_INVOKABLE void removeTags(const QStringList& assetIds, const QStringList& tagNames);
+    Q_INVOKABLE void addTags(const QStringList& assetIds, const QStringList& tagNames) {
+        dispatchTagMutation(assetIds, tagNames, true);
+    }
+    Q_INVOKABLE void removeTags(const QStringList& assetIds, const QStringList& tagNames) {
+        dispatchTagMutation(assetIds, tagNames, false);
+    }
 
     // 文件夹 CRUD 与一图多分组
     Q_INVOKABLE void createFolder(const QString& parentId, const QString& name);
@@ -67,7 +72,9 @@ public:
     Q_INVOKABLE void assignFolders(const QStringList& assetIds, const QStringList& folderIds,
                                    const QString& mode = QStringLiteral("add"));
     Q_INVOKABLE void forceAssignFolders(const QStringList& assetIds, const QStringList& folderIds,
-                                        const QString& mode = QStringLiteral("add"));
+                                        const QString& mode = QStringLiteral("add")) {
+        executeAssignFoldersDirect(assetIds, folderIds, mode);
+    }
     Q_INVOKABLE void confirmIndexedAssign(const QStringList& assetIds, const QStringList& folderIds,
                                           const QString& strategy);
     Q_INVOKABLE void confirmIndexedRelocateAndDetach(const QStringList& assetIds,
@@ -121,12 +128,46 @@ signals:
     void systemTrashProceedRequested(const QStringList& assetIds);
 
 private:
+    EngineHandle& engineHandle() const;
+    BridgeDispatcher& dispatcher() const;
+    uint64_t currentEpoch() const;
+    bool isEpochCurrent(uint64_t epoch) const;
+    QByteArray currentDbUtf8() const;
+
+    template <typename FfiFn, typename OkFn, typename... Args>
+    void dispatchOrg(FfiFn ffiFn, const QString& action, const QString& errPrefix,
+                     bool failOnSubmit, OkFn&& onOk, Args&&... args) {
+        const uint64_t epoch = currentEpoch();
+        FfiAsync::dispatchOrFail(
+            engineHandle(), dispatcher(), this, ffiFn,
+            [this, epoch, action, errPrefix,
+             ok = std::forward<OkFn>(onOk)](const FfiCallResult& res) mutable {
+                if (!isEpochCurrent(epoch)) return;
+                if (!res.isOk()) {
+                    failMutation(action, errPrefix, res);
+                    return;
+                }
+                ok(JsonUtil::parseObject(res.payloadJsonUtf8));
+            },
+            [this, failOnSubmit, action, errPrefix](const FfiCallResult& sub) {
+                if (failOnSubmit) failMutation(action, errPrefix, sub);
+            },
+            currentDbUtf8().constData(), std::forward<Args>(args)...);
+    }
+
+    void completeMutation(const QString& action, const QString& toastMsg, bool reloadDetail,
+                          int affected = 1, const QString& tone = QStringLiteral("ok"));
+    void dispatchTagMutation(const QStringList& assetIds, const QStringList& tagNames, bool add);
     void executeAssignFoldersDirect(const QStringList& assetIds, const QStringList& folderIds,
                                     const QString& mode);
+    void runIndexedDeletePlan(const QString& action, const QString& errPrefix,
+                              const QStringList& assetIds, const QString& contextFolderId,
+                              const QString& actionType, const QStringList& folderIds,
+                              std::function<void()> onProceed);
+    void failMutation(const QString& action, const QString& errPrefix, const FfiCallResult& res);
     bool ensureWritable(const QString& action);
     void refreshAfterMutation(bool reloadDetail);
     void showToast(const QString& msg, const QString& tone = QStringLiteral("info"));
-    static QString formatFileSize(qint64 bytes);
     static QString formatTimestamp(qint64 ms);
 
     EngineController* m_engineCtrl = nullptr;
@@ -147,11 +188,6 @@ private:
     double m_cardDragSceneX = 0.0;
     double m_cardDragSceneY = 0.0;
     QString m_hoveredDropFolderId;
-
-    QString m_pendingDeleteFolderId;
-    QStringList m_pendingDeleteExclusivePaths;
-
-    static OrganizeController* s_instance;
 };
 
 }  // namespace miaopic

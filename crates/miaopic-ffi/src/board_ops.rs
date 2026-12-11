@@ -1,18 +1,24 @@
-//! Step 1.6 自由白板（Moodboard）FFI 核心逻辑：CRUD、单事务 Patch、几何/图层纯函数、导出与反向引用。
+//! Step 1.6 自由白板（Moodboard）FFI 核心逻辑：CRUD、单事务 Patch、导出与反向引用。
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use miaopic_core::board::{
-    self, BoardAssetRef, BoardBgStyle, BoardMeta, BoardNode, BoardNodeType, BoardNodeUpsert,
-    BoardPatch, Viewport,
+    self, BoardBgStyle, BoardMeta, BoardNode, BoardNodeType, BoardNodeUpsert, BoardPatch, Viewport,
 };
-use miaopic_core::db::pool;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
-use crate::clipboard_import::guard_writable;
-use crate::error::{MiaoFfiErrorCode, MiaoFfiResult};
-use crate::library::json_ok;
+use crate::error::MiaoFfiResult;
+use crate::ffi_util::{parse_req, ro_json_op, rw_json_op};
+#[cfg(test)]
+use crate::ffi_util::json_ok;
+#[cfg(test)]
 use crate::library_dto::BoardSummaryDto;
+
+static LAST_BOARD_PATCH_SEQ: LazyLock<Mutex<HashMap<(PathBuf, String), u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -48,72 +54,35 @@ impl From<BoardMeta> for BoardMetaDto {
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct BoardAssetRefDto {
-    file_name: String,
-    ext: String,
-    file_hash: String,
-    natural_width: i64,
-    natural_height: i64,
-    abs_path: String,
-    is_offline: bool,
-    is_trashed: bool,
-}
-
-impl From<BoardAssetRef> for BoardAssetRefDto {
-    fn from(a: BoardAssetRef) -> Self {
-        Self {
-            file_name: a.file_name,
-            ext: a.ext,
-            file_hash: a.file_hash,
-            natural_width: a.natural_width,
-            natural_height: a.natural_height,
-            abs_path: a.abs_path,
-            is_offline: a.is_offline,
-            is_trashed: a.is_trashed,
-        }
-    }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct BoardNodeDto {
-    id: String,
-    board_id: String,
-    parent_id: Option<String>,
-    node_type: String,
-    asset_id: Option<String>,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-    rotation: f64,
-    z_index: String,
-    props_json: String,
-    updated_at: i64,
-    asset: Option<BoardAssetRefDto>,
-}
-
-impl From<BoardNode> for BoardNodeDto {
-    fn from(n: BoardNode) -> Self {
-        Self {
-            id: n.id,
-            board_id: n.board_id,
-            parent_id: n.parent_id,
-            node_type: n.node_type.as_str().to_string(),
-            asset_id: n.asset_id,
-            x: n.x,
-            y: n.y,
-            width: n.width,
-            height: n.height,
-            rotation: n.rotation,
-            z_index: n.z_index,
-            props_json: n.props_json,
-            updated_at: n.updated_at,
-            asset: n.asset.map(BoardAssetRefDto::from),
-        }
-    }
+fn node_to_camel_json(n: BoardNode) -> serde_json::Value {
+    let asset = n.asset.map(|a| {
+        json!({
+            "fileName": a.file_name,
+            "ext": a.ext,
+            "fileHash": a.file_hash,
+            "naturalWidth": a.natural_width,
+            "naturalHeight": a.natural_height,
+            "absPath": a.abs_path,
+            "isOffline": a.is_offline,
+            "isTrashed": a.is_trashed,
+        })
+    });
+    json!({
+        "id": n.id,
+        "boardId": n.board_id,
+        "parentId": n.parent_id,
+        "nodeType": n.node_type.as_str(),
+        "assetId": n.asset_id,
+        "x": n.x,
+        "y": n.y,
+        "width": n.width,
+        "height": n.height,
+        "rotation": n.rotation,
+        "zIndex": n.z_index,
+        "propsJson": n.props_json,
+        "updatedAt": n.updated_at,
+        "asset": asset,
+    })
 }
 
 #[derive(Deserialize)]
@@ -153,6 +122,8 @@ where
 #[serde(rename_all = "camelCase")]
 struct PatchReqDto {
     #[serde(default)]
+    patch_seq: Option<u64>,
+    #[serde(default)]
     viewport: Option<ViewportDto>,
     #[serde(default)]
     bg_style: Option<String>,
@@ -162,14 +133,17 @@ struct PatchReqDto {
     delete_ids: Vec<String>,
 }
 
+#[cfg(test)]
 pub(crate) fn board_list_sync(db_path: &Path) -> MiaoFfiResult {
     if !db_path.exists() {
         return json_ok(&Vec::<BoardSummaryDto>::new());
     }
-    match pool::with_ro(db_path, |db| board::list_boards(db.conn(), None)) {
-        Ok(list) => json_ok(&list.into_iter().map(BoardSummaryDto::from).collect::<Vec<_>>()),
-        Err(err) => MiaoFfiResult::from_core_error(&err),
-    }
+    ro_json_op(db_path, |db| {
+        Ok(board::list_boards(db.conn(), None)?
+            .into_iter()
+            .map(BoardSummaryDto::from)
+            .collect::<Vec<_>>())
+    })
 }
 
 pub(crate) fn board_create_sync(
@@ -178,79 +152,60 @@ pub(crate) fn board_create_sync(
     folder_id: Option<&str>,
     bg_style: Option<&str>,
 ) -> MiaoFfiResult {
-    if let Some(r) = guard_writable() {
-        return r;
-    }
-    let bg = match bg_style {
-        Some(s) if !s.trim().is_empty() => match BoardBgStyle::parse(s.trim()) {
+    let bg = match bg_style.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => match BoardBgStyle::parse(s) {
             Ok(v) => Some(v),
             Err(e) => return MiaoFfiResult::from_core_error(&e),
         },
-        _ => None,
+        None => None,
     };
-    match pool::with_rw(db_path, |db| board::create_board(db.conn(), name, folder_id, bg)) {
-        Ok(meta) => json_ok(&BoardMetaDto::from(meta)),
-        Err(err) => MiaoFfiResult::from_core_error(&err),
-    }
+    rw_json_op(db_path, |db| Ok(BoardMetaDto::from(board::create_board(db.conn(), name, folder_id, bg)?)))
 }
 
 pub(crate) fn board_rename_sync(db_path: &Path, board_id: &str, new_name: &str) -> MiaoFfiResult {
-    if let Some(r) = guard_writable() {
-        return r;
-    }
-    match pool::with_rw(db_path, |db| board::rename_board(db.conn(), board_id, new_name)) {
-        Ok(()) => json_ok(&serde_json::json!({ "id": board_id, "name": new_name.trim() })),
-        Err(err) => MiaoFfiResult::from_core_error(&err),
-    }
+    rw_json_op(db_path, |db| {
+        board::rename_board(db.conn(), board_id, new_name)?;
+        Ok(json!({ "id": board_id, "name": new_name.trim() }))
+    })
 }
 
 pub(crate) fn board_delete_sync(db_path: &Path, board_id: &str) -> MiaoFfiResult {
-    if let Some(r) = guard_writable() {
-        return r;
-    }
-    match pool::with_rw(db_path, |db| board::delete_board(db.conn_mut(), board_id)) {
-        Ok(()) => json_ok(&serde_json::json!({ "deleted": board_id })),
-        Err(err) => MiaoFfiResult::from_core_error(&err),
-    }
+    rw_json_op(db_path, |db| {
+        board::delete_board(db.conn_mut(), board_id)?;
+        Ok(json!({ "deleted": board_id }))
+    })
 }
 
 pub(crate) fn board_load_sync(db_path: &Path, board_id: &str) -> MiaoFfiResult {
-    match pool::with_ro(db_path, |db| board::load_board(db.conn(), board_id)) {
-        Ok((meta, nodes)) => json_ok(&serde_json::json!({
+    ro_json_op(db_path, |db| {
+        let (meta, nodes) = board::load_board(db.conn(), board_id)?;
+        Ok(json!({
             "board": BoardMetaDto::from(meta),
-            "nodes": nodes.into_iter().map(BoardNodeDto::from).collect::<Vec<_>>(),
-        })),
-        Err(err) => MiaoFfiResult::from_core_error(&err),
-    }
+            "nodes": nodes.into_iter().map(node_to_camel_json).collect::<Vec<_>>(),
+        }))
+    })
 }
 
-pub(crate) fn board_commit_patch_sync(
-    db_path: &Path,
-    board_id: &str,
-    patch_json: &str,
-) -> MiaoFfiResult {
-    if let Some(r) = guard_writable() {
-        return r;
-    }
-    let req: PatchReqDto = match serde_json::from_str(patch_json) {
+pub(crate) fn board_commit_patch_sync(db_path: &Path, board_id: &str, patch_json: &str) -> MiaoFfiResult {
+    let req: PatchReqDto = match parse_req(patch_json, "patch_json") {
         Ok(v) => v,
-        Err(e) => return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, format!("patch_json 解析失败: {e}")),
+        Err(e) => return e,
     };
-    let bg_style = match req.bg_style.as_deref() {
-        Some(s) if !s.is_empty() => match BoardBgStyle::parse(s) {
+    let bg_style = match req.bg_style.as_deref().filter(|s| !s.is_empty()) {
+        Some(s) => match BoardBgStyle::parse(s) {
             Ok(v) => Some(v),
             Err(e) => return MiaoFfiResult::from_core_error(&e),
         },
-        _ => None,
+        None => None,
     };
     let mut upserts = Vec::with_capacity(req.upserts.len());
     for u in req.upserts {
-        let nt = match u.node_type.as_deref() {
-            Some(s) if !s.is_empty() => match BoardNodeType::parse(s) {
+        let nt = match u.node_type.as_deref().filter(|s| !s.is_empty()) {
+            Some(s) => match BoardNodeType::parse(s) {
                 Ok(v) => Some(v),
                 Err(e) => return MiaoFfiResult::from_core_error(&e),
             },
-            _ => None,
+            None => None,
         };
         upserts.push(BoardNodeUpsert {
             id: u.id,
@@ -272,10 +227,27 @@ pub(crate) fn board_commit_patch_sync(
         upserts,
         delete_ids: req.delete_ids,
     };
-    match pool::with_rw(db_path, |db| board::commit_patch(db.conn_mut(), board_id, &patch)) {
-        Ok(()) => json_ok(&serde_json::json!({ "ok": true, "boardId": board_id })),
-        Err(err) => MiaoFfiResult::from_core_error(&err),
-    }
+    let patch_seq = req.patch_seq;
+    let db_key = std::fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+    rw_json_op(db_path, |db| {
+        let stale_skipped = if let Some(seq) = patch_seq {
+            let key = (db_key.clone(), board_id.to_string());
+            let last_seq = LAST_BOARD_PATCH_SEQ.lock().unwrap_or_else(|e| e.into_inner()).get(&key).copied().unwrap_or(0);
+            if seq <= last_seq {
+                true
+            } else {
+                board::commit_patch(db.conn_mut(), board_id, &patch)?;
+                let mut map = LAST_BOARD_PATCH_SEQ.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = map.entry(key).or_insert(0);
+                if seq > *entry { *entry = seq; }
+                false
+            }
+        } else {
+            board::commit_patch(db.conn_mut(), board_id, &patch)?;
+            false
+        };
+        Ok(json!({ "ok": true, "boardId": board_id, "staleSkipped": stale_skipped }))
+    })
 }
 
 pub(crate) fn board_export_mboard_sync(
@@ -284,37 +256,30 @@ pub(crate) fn board_export_mboard_sync(
     output_path: &Path,
     include_originals: bool,
 ) -> MiaoFfiResult {
-    match pool::with_ro(db_path, |db| {
-        board::export_mboard(db.conn(), board_id, output_path, include_originals)
-    }) {
-        Ok(out) => json_ok(&serde_json::json!({
+    ro_json_op(db_path, |db| {
+        let out = board::export_mboard(db.conn(), board_id, output_path, include_originals)?;
+        Ok(json!({
             "outputPath": out.output_path,
             "nodeCount": out.node_count,
             "bundledAssets": out.bundled_assets,
             "missingAssets": out.missing_assets,
             "totalBytes": out.total_bytes,
-        })),
-        Err(err) => MiaoFfiResult::from_core_error(&err),
-    }
+        }))
+    })
 }
 
 pub(crate) fn board_referenced_for_assets_sync(db_path: &Path, ids_json: &str) -> MiaoFfiResult {
-    let asset_ids: Vec<String> = match serde_json::from_str(ids_json) {
+    let asset_ids: Vec<String> = match parse_req(ids_json, "assetIds") {
         Ok(v) => v,
-        Err(e) => return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, format!("assetIds 解析失败: {e}")),
+        Err(e) => return e,
     };
-    let res = pool::with_ro(db_path, |db| {
+    ro_json_op(db_path, |db| {
         let board_ids = board::referenced_boards_for_assets(db.conn(), &asset_ids)?;
-        let all = board::list_boards(db.conn(), None)?;
-        let boards: Vec<_> = all
+        let boards: Vec<_> = board::list_boards(db.conn(), None)?
             .into_iter()
             .filter(|b| board_ids.contains(&b.id))
-            .map(|b| serde_json::json!({ "id": b.id, "name": b.name }))
+            .map(|b| json!({ "id": b.id, "name": b.name }))
             .collect();
-        Ok(serde_json::json!({ "boardIds": board_ids, "boards": boards }))
-    });
-    match res {
-        Ok(v) => json_ok(&v),
-        Err(err) => MiaoFfiResult::from_core_error(&err),
-    }
+        Ok(json!({ "boardIds": board_ids, "boards": boards }))
+    })
 }

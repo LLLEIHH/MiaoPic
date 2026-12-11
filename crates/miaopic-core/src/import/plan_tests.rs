@@ -136,16 +136,16 @@ fn backup_files_with_tilde_are_skipped() {
 }
 
 #[test]
-fn tier2_extensions_are_counted_separately() {
-    let t = TmpTree::new("tier2");
+fn tga_and_dds_extensions_are_collected_for_import() {
+    let t = TmpTree::new("tga-dds");
     t.write("a.png", b"aa");
     t.write("b.tga", b"tga");
     t.write("c.dds", b"dds");
 
     let plan = plan_import(&[t.s()]).unwrap();
 
-    assert_eq!(plan.files.len(), 1);
-    assert_eq!(plan.skipped_tier2, 2, "Tier 2 格式应单独统计，便于提示用户装插件");
+    assert_eq!(plan.files.len(), 3, "内置 TGA/DDS 应随 PNG 一并纳入导入计划");
+    assert_eq!(plan.skipped_tier2, 0);
 }
 
 #[test]

@@ -105,27 +105,51 @@ impl MiaoFfiLayoutView {
     }
 }
 
-/// 基于调用方传入的宽高比数组计算确定性瀑布流布局。
-///
-/// # Safety
-/// 当 `count > 0` 时，`aspect_ratios` 必须指向至少包含 `count` 个 `f64` 的有效只读内存。
-pub(crate) unsafe fn compute_layout_impl(
+/// 单次布局 FFI 允许的最大宽高比数组项数（同时满足对齐与 `<= isize::MAX` 安全前提）。
+const MAX_LAYOUT_INPUT_COUNT: usize = 2_000_000;
+
+unsafe fn validated_ratio_slice<'a>(
+    aspect_ratios: *const f64,
+    count: usize,
+) -> Result<&'a [f64], MiaoFfiLayoutView> {
+    if count == 0 {
+        return Ok(&[]);
+    }
+    if aspect_ratios.is_null() {
+        return Err(MiaoFfiLayoutView::from_error(MiaoFfiResult::err(
+            MiaoFfiErrorCode::InvalidArgs,
+            "count > 0 时 aspect_ratios 不能为空",
+        )));
+    }
+    if count > MAX_LAYOUT_INPUT_COUNT
+        || count
+            .checked_mul(std::mem::size_of::<f64>())
+            .is_none_or(|bytes| bytes > isize::MAX as usize)
+    {
+        return Err(MiaoFfiLayoutView::from_error(MiaoFfiResult::err(
+            MiaoFfiErrorCode::InvalidArgs,
+            format!("layout count={count} 超出安全上限 {MAX_LAYOUT_INPUT_COUNT}"),
+        )));
+    }
+    if !(aspect_ratios as usize).is_multiple_of(std::mem::align_of::<f64>()) {
+        return Err(MiaoFfiLayoutView::from_error(MiaoFfiResult::err(
+            MiaoFfiErrorCode::InvalidArgs,
+            "aspect_ratios 指针未按 8 字节对齐",
+        )));
+    }
+    Ok(std::slice::from_raw_parts(aspect_ratios, count))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_layout_compute(
     config: MiaoFfiLayoutConfig,
     aspect_ratios: *const f64,
     count: usize,
 ) -> MiaoFfiLayoutView {
     catch_layout_unwind(|| {
-        if count > 0 && aspect_ratios.is_null() {
-            return MiaoFfiLayoutView::from_error(MiaoFfiResult::err(
-                MiaoFfiErrorCode::InvalidArgs,
-                "count > 0 时 aspect_ratios 不能为空",
-            ));
-        }
-
-        let ratios: &[f64] = if count == 0 {
-            &[]
-        } else {
-            std::slice::from_raw_parts(aspect_ratios, count)
+        let ratios = match validated_ratio_slice(aspect_ratios, count) {
+            Ok(s) => s,
+            Err(view) => return view,
         };
 
         let cfg = LayoutConfig::from(config);
@@ -136,8 +160,8 @@ pub(crate) unsafe fn compute_layout_impl(
     })
 }
 
-/// 生成确定性 PoC 模拟宽高比并直接计算瀑布流布局（Step 0.3 压测专用）。
-pub(crate) fn compute_mock_layout_impl(
+#[no_mangle]
+pub extern "C" fn miaopic_layout_compute_mock(
     config: MiaoFfiLayoutConfig,
     count: u32,
     seed: u64,
@@ -163,8 +187,8 @@ pub(crate) fn compute_mock_layout_impl(
     })
 }
 
-/// 计算确定性等宽等高网格（1:1 方形图区 + 固定底栏）布局。
-pub(crate) fn compute_grid_layout_impl(
+#[no_mangle]
+pub extern "C" fn miaopic_layout_compute_grid(
     config: MiaoFfiLayoutConfig,
     count: u32,
 ) -> MiaoFfiLayoutView {
@@ -184,27 +208,16 @@ pub(crate) fn compute_grid_layout_impl(
     })
 }
 
-/// 基于宽高比数组计算确定性自适应行排（保比例铺满画布宽度）布局。
-///
-/// # Safety
-/// 当 `count > 0` 时，`aspect_ratios` 必须指向至少包含 `count` 个 `f64` 的有效只读内存。
-pub(crate) unsafe fn compute_adaptive_layout_impl(
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_layout_compute_adaptive(
     config: MiaoFfiLayoutConfig,
     aspect_ratios: *const f64,
     count: usize,
 ) -> MiaoFfiLayoutView {
     catch_layout_unwind(|| {
-        if count > 0 && aspect_ratios.is_null() {
-            return MiaoFfiLayoutView::from_error(MiaoFfiResult::err(
-                MiaoFfiErrorCode::InvalidArgs,
-                "count > 0 时 aspect_ratios 不能为空",
-            ));
-        }
-
-        let ratios: &[f64] = if count == 0 {
-            &[]
-        } else {
-            std::slice::from_raw_parts(aspect_ratios, count)
+        let ratios = match validated_ratio_slice(aspect_ratios, count) {
+            Ok(s) => s,
+            Err(view) => return view,
         };
 
         let cfg = LayoutConfig::from(config);
@@ -215,14 +228,13 @@ pub(crate) unsafe fn compute_adaptive_layout_impl(
     })
 }
 
-/// 销毁 [`MiaoLayoutHandle`] 并释放内部 20B/项缓冲区。
-///
-/// # Safety
-/// `handle` 必须为空或由本库返回且尚未释放的指针。
-pub(crate) unsafe fn destroy_layout_impl(handle: *mut MiaoLayoutHandle) {
-    if !handle.is_null() {
-        drop(Box::from_raw(handle));
-    }
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_layout_destroy(handle: *mut MiaoLayoutHandle) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !handle.is_null() {
+            drop(Box::from_raw(handle));
+        }
+    }));
 }
 
 fn catch_layout_unwind<F>(f: F) -> MiaoFfiLayoutView

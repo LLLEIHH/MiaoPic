@@ -51,11 +51,11 @@ Item {
             return "<path d='M3 6.5A1.8 1.8 0 0 1 4.8 4.7H9.2L11.2 6.9H18.7A1.6 1.6 0 0 1 20.3 8.5V10.3H5.7L3.3 18.4Z' " + s + "/>"
                 + "<path d='M3.3 18.5L5.6 10.3H21L18.9 18.5A1.5 1.5 0 0 1 17.4 19.6H4.7A1.4 1.4 0 0 1 3.3 18.5Z' " + s + "/>"
         case "chevron-right":
-            return "<path d='M9 5.5L15.5 12L9 18.5' fill='none' stroke='" + col + "' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'/>"
+            return "<path d='M9 6L15 12L9 18' fill='none' stroke='" + col + "' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'/>"
         case "chevron-down":
-            return "<path d='M5.5 9L12 15.5L18.5 9' fill='none' stroke='" + col + "' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'/>"
+            return "<path d='M6 9L12 15L18 9' fill='none' stroke='" + col + "' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'/>"
         case "chevron-up":
-            return "<path d='M5.5 15L12 8.5L18.5 15' fill='none' stroke='" + col + "' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'/>"
+            return "<path d='M6 15L12 9L18 15' fill='none' stroke='" + col + "' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'/>"
         case "smart":
             return "<path d='M12 3L14.4 9.6L21 12L14.4 14.4L12 21L9.6 14.4L3 12L9.6 9.6Z' " + s + "/>"
         case "palette":
@@ -98,10 +98,19 @@ Item {
         case "refresh":
             return "<path d='M20 12A8 8 0 1 1 17.6 6.3M20 4.5V8.5H16' " + s + "/>"
         case "plugins":
-            return "<rect x='3.6' y='3.6' width='7' height='7' rx='1.4' " + s + "/>"
-                + "<rect x='13.4' y='3.6' width='7' height='7' rx='1.4' " + s + "/>"
-                + "<rect x='3.6' y='13.4' width='7' height='7' rx='1.4' " + s + "/>"
-                + "<path d='M16.9 13.4V20.4M13.4 16.9H20.4' " + s + "/>"
+        case "puzzle":
+            return "<path d='M4.6 7 H8 V5.2 A2 2 0 0 1 12 5.2 V7 H15.4 A1.6 1.6 0 0 1 17 8.6 V12 H18.8 A2 2 0 0 1 18.8 16 H17 V19.4 A1.6 1.6 0 0 1 15.4 21 H12 V19.2 A2 2 0 0 0 8 19.2 V21 H4.6 A1.6 1.6 0 0 1 3 19.4 V16 H4.8 A2 2 0 0 0 4.8 12 H3 V8.6 A1.6 1.6 0 0 1 4.6 7 Z' " + s + "/>"
+        case "list":
+            return "<path d='M8.5 6.5H20M8.5 12H20M8.5 17.5H20' " + s + "/>"
+                + "<circle cx='4.5' cy='6.5' r='1.15' fill='" + col + "'/>"
+                + "<circle cx='4.5' cy='12' r='1.15' fill='" + col + "'/>"
+                + "<circle cx='4.5' cy='17.5' r='1.15' fill='" + col + "'/>"
+        case "code":
+            return "<path d='M8.5 8L4.2 12L8.5 16M15.5 8L19.8 12L15.5 16M13.4 5.5L10.6 18.5' " + s + "/>"
+        case "cpu":
+            return "<rect x='7' y='7' width='10' height='10' rx='1.8' " + s + "/>"
+                + "<rect x='10' y='10' width='4' height='4' rx='0.6' " + s + "/>"
+                + "<path d='M9.5 3.5V7M14.5 3.5V7M9.5 17V20.5M14.5 17V20.5M3.5 9.5H7M3.5 14.5H7M17 9.5H20.5M17 14.5H20.5' " + s + "/>"
         case "settings":
             return "<path d='M12.22 2.4h-.44a1.9 1.9 0 0 0-1.9 1.9v.16a1.9 1.9 0 0 1-.95 1.65l-.4.24a1.9 1.9 0 0 1-1.9 0l-.15-.08a1.9 1.9 0 0 0-2.6.7l-.2.36a1.9 1.9 0 0 0 .7 2.6l.14.09a1.9 1.9 0 0 1 .95 1.64v.48a1.9 1.9 0 0 1-.95 1.65l-.14.09a1.9 1.9 0 0 0-.7 2.6l.2.36a1.9 1.9 0 0 0 2.6.7l.15-.08a1.9 1.9 0 0 1 1.9 0l.4.24a1.9 1.9 0 0 1 .95 1.65v.16a1.9 1.9 0 0 0 1.9 1.9h.44a1.9 1.9 0 0 0 1.9-1.9v-.16a1.9 1.9 0 0 1 .95-1.65l.4-.24a1.9 1.9 0 0 1 1.9 0l.15.08a1.9 1.9 0 0 0 2.6-.7l.2-.36a1.9 1.9 0 0 0-.7-2.6l-.14-.08a1.9 1.9 0 0 1-.95-1.65v-.48a1.9 1.9 0 0 1 .95-1.65l.14-.09a1.9 1.9 0 0 0 .7-2.6l-.2-.36a1.9 1.9 0 0 0-2.6-.7l-.15.08a1.9 1.9 0 0 1-1.9 0l-.4-.24a1.9 1.9 0 0 1-.95-1.65v-.16a1.9 1.9 0 0 0-1.9-1.9Z' " + s + "/>"
                 + "<circle cx='12' cy='12' r='3' " + s + "/>"
@@ -125,7 +134,14 @@ Item {
         case "arrow-right":
             return "<path d='M8.5 5L15.5 12L8.5 19' " + s + "/>"
         case "command":
-            return "<path d='M7.2 7.2A2.4 2.4 0 1 1 9.6 9.6H14.4A2.4 2.4 0 1 1 16.8 7.2A2.4 2.4 0 0 1 14.4 9.6V14.4A2.4 2.4 0 1 1 16.8 16.8A2.4 2.4 0 0 1 14.4 14.4H9.6A2.4 2.4 0 1 1 7.2 16.8A2.4 2.4 0 0 1 9.6 14.4V9.6A2.4 2.4 0 0 1 7.2 7.2Z' " + s + "/>"
+            return "<rect x='3.2' y='4.2' width='17.6' height='15.6' rx='3.2' " + s + "/>"
+                + "<path d='M7.5 9.2L10.8 12L7.5 14.8' " + s + "/>"
+                + "<path d='M12.6 14.8H16.5' " + s + "/>"
+        case "keyboard":
+            return "<rect x='2.8' y='5.2' width='18.4' height='13.6' rx='2.8' " + s + "/>"
+                + "<path d='M6.5 9.5H7.5M10.5 9.5H11.5M14.5 9.5H15.5M17.5 9.5H18' " + s + "/>"
+                + "<path d='M6.5 12.5H7.5M10.5 12.5H11.5M14.5 12.5H17.5' " + s + "/>"
+                + "<path d='M8 15.5H16' " + s + "/>"
         case "duplicates":
             return "<rect x='3.5' y='7.3' width='11' height='13' rx='2' " + s + "/>"
                 + "<path d='M8.8 7.3V5.5A1.8 1.8 0 0 1 10.6 3.7H18.7A1.8 1.8 0 0 1 20.5 5.5V15.5A1.8 1.8 0 0 1 18.7 17.3H14.5' " + s + "/>"
@@ -187,7 +203,7 @@ Item {
         }
     }
 
-    // 静态纯白 SVG 模板纹理（按图标名+像素尺寸全局复用 1 份缓存，零悬停重解析，通过 0-FBO ShaderEffect 实时着色）
+    // 静态纯白 SVG 模板纹理（按图标名+物理像素尺寸全局复用 1 份缓存，开启平滑双线性采样杜绝斜线锯齿断点，通过 0-FBO ShaderEffect 实时着色）
     Image {
         id: maskImg
         x: 0
@@ -198,10 +214,10 @@ Item {
         visible: status === Image.Ready
         asynchronous: false
         cache: true
-        smooth: false
+        smooth: true
         mipmap: false
-        sourceSize.width: Math.max(16, Math.round(iconRoot.size * iconRoot.effectiveDpr))
-        sourceSize.height: Math.max(16, Math.round(iconRoot.size * iconRoot.effectiveDpr))
+        sourceSize.width: Math.max(8, Math.round(iconRoot.size * iconRoot.effectiveDpr))
+        sourceSize.height: Math.max(8, Math.round(iconRoot.size * iconRoot.effectiveDpr))
         source: {
             const body = iconRoot.svgBody(iconRoot.name)
             if (body.length === 0) return ""
@@ -212,6 +228,7 @@ Item {
     ShaderEffect {
         anchors.fill: parent
         visible: maskImg.status === Image.Ready
+        smooth: true
         property var source: maskImg
         property color tintColor: iconRoot.color
         fragmentShader: "qrc:/qt/qml/MiaoPic/shaders/icon_tint.frag.qsb"

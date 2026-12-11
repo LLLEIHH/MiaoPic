@@ -4,7 +4,7 @@ version = "3.0.0"
 description = "MiaoPic 纯 Rust 核心引擎：数据库、媒体管线、色彩、检索、排版、白板、监听、同步（架构无关）"
 license = "GPL-3.0"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.85"
 
 [lib]
 name = "miaopic_core"
@@ -31,15 +31,32 @@ image = { version = "0.25", default-features = false, features = [
     "webp",
     "gif",
     "bmp",
+    "ico",
     "tiff",
     "hdr",
+    "tga",
+    "dds",
 ] }
-# HDR 原生底层依赖（均已在 workspace 依赖树中，零新增外部包）
+# HDR 与流式动图底层依赖（均已在 workspace 依赖树中，零新增外部包）
 png = "0.18"
+gif = "0.14"
+image-webp = "0.2"
 tiff = "0.11"
 half = "2"
 flate2 = "1"
 zune-jpeg = "0.5"
+# 纯 Rust JPEG 编码器（(MIT OR Apache-2.0) AND IJG，支持 ICC 嵌入与 CMYK/灰度 Gain Map 编码）
+jpeg-encoder = "0.7"
+# 纯 Rust UltraHDR 增益图数学内核（no_std+alloc + SIMD + FP16，彻底规避带 AGPL `zentone` 的 tonemap/std 特性）
+ultrahdr-core = { version = "0.6", default-features = false, features = ["f16", "simd"] }
+# 纯 Rust AVIF 解码（基于 rav1d + yuv，BSD-3-Clause/BSD-2-Clause，支持 8/10/12-bit 与 HDR PQ/HLG）
+avif-decode = { version = "3.0", default-features = false }
+# 纯 Rust JPEG XL 解码（MIT OR Apache-2.0，内置 moxcms 色彩管理与 rayon 并行，支持 HDR/广色域/CMYK）
+jxl-oxide = { version = "0.12", features = ["rayon", "moxcms"] }
+# 纯 Rust 完整 OpenEXR 解码（BSD-3-Clause，零 unsafe，补齐 PIZ/PXR24/B44/Tiled/Multi-part）
+exr = "1.74"
+# 纯 Rust 相机 RAW 16-bit 线性原片解码与显影（LGPL-2.1，兼容 GPL-3.0）
+rawler = { version = "0.8", default-features = false }
 # 高质量重采样（Lanczos3），纯 Rust
 fast_image_resize = "6"
 # WebP 编码。注意：libwebp-sys 在 clang-cl 下需 CFLAGS="-msse4.1 -mssse3"，
@@ -47,11 +64,17 @@ fast_image_resize = "6"
 webp = "0.3"
 # SVG 栅格化（纯 Rust）
 resvg = "0.50"
+# PDF / AI 快速预览光栅化（纯 Rust，Apache-2.0 OR MIT）
+hayro = "0.9"
 # PSD：仅用于 8-bit RGB 快路径；CMYK 与 16-bit 走自研原生解码
 # （见 media/psd/，遵循 docs/PSD Image Data Section 原生解码.md）
 psd = "0.3"
-# ICC 色彩管理（C 库）：CMYK/广色域 -> sRGB 需要真实 ICC profile
-lcms2 = "6"
+# 纯 Rust 色彩管理核心（BSD-3-Clause OR Apache-2.0，完全替代 C 库 lcms2）：
+# 支持 ICC v2/v4 多维 CLUT、四面体插值、CMYK/广色域/OkLCh 与 33^3 GPU 3D LUT 烘培
+moxcms = { version = "0.8", features = ["options", "in_place", "extended_range", "any_to_any"] }
+# L3 动态编解码插件宿主（ISC 许可证，进程内按需加载后常驻，宿主统一分配像素内存）
+miaopic-codec-abi = { path = "../miaopic-codec-abi" }
+libloading = "0.8"
 # 内容哈希：去重、缓存分片、CAS（Phase 2）
 blake3 = "1"
 # CPU 并行：批量缩略图生成

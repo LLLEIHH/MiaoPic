@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
 use miaopic_core::import::TaskRegistry;
@@ -22,9 +22,15 @@ pub type MiaoFfiEventCallback = Option<
     extern "C" fn(event_type: *const c_char, payload_json: *const c_char, user_data: *mut c_void),
 >;
 
+/// 全局引擎句柄注册表：用单调递增的非空对齐令牌替换裸指针 `Box::from_raw`，
+/// 彻底根除并发调用 UAF、野指针解引用与重复 `miaopic_engine_destroy` Double-Free。
+static ENGINE_TABLE: LazyLock<RwLock<HashMap<usize, Arc<MiaoEngineHandle>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+static NEXT_ENGINE_TOKEN: AtomicUsize = AtomicUsize::new(0x1000);
+
 /// 供 C++ 持有的不透明引擎句柄，内部管理 Tokio 运行时、取消令牌与多槽监听器。
 pub struct MiaoEngineHandle {
-    runtime: Option<Runtime>,
+    runtime: Mutex<Option<Runtime>>,
     shutting_down: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
     import_tasks: Arc<TaskRegistry>,
@@ -36,7 +42,8 @@ impl MiaoEngineHandle {
     pub fn new() -> Result<Self, MiaoFfiResult> {
         let _ = miaopic_core::media::init_global_rayon_pool();
         let runtime = Builder::new_multi_thread()
-            .worker_threads(4)
+            .worker_threads(2)
+            .max_blocking_threads(32)
             .thread_name("miaopic-tokio")
             .enable_all()
             .build()
@@ -48,12 +55,54 @@ impl MiaoEngineHandle {
             })?;
 
         Ok(Self {
-            runtime: Some(runtime),
+            runtime: Mutex::new(Some(runtime)),
             shutting_down: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(Notify::new()),
             import_tasks: Arc::new(TaskRegistry::new()),
             watchers: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// 注册句柄到进程级代际句柄表并返回不透明 C 指针令牌（零 C ABI 破坏）。
+    pub fn register(self) -> *mut MiaoEngineHandle {
+        let token = NEXT_ENGINE_TOKEN.fetch_add(8, Ordering::Relaxed);
+        let arc = Arc::new(self);
+        let mut table = ENGINE_TABLE.write().unwrap_or_else(|p| p.into_inner());
+        table.insert(token, arc);
+        token as *mut MiaoEngineHandle
+    }
+
+    /// 线程安全查找并克隆 `Arc<MiaoEngineHandle>`；空指针、已销毁或伪造句柄均返回结构化错误而非 UAF。
+    pub fn lookup(raw: *const MiaoEngineHandle) -> Result<Arc<MiaoEngineHandle>, MiaoFfiResult> {
+        if raw.is_null() {
+            return Err(MiaoFfiResult::err(
+                MiaoFfiErrorCode::InvalidArgs,
+                "engine handle 不能为空",
+            ));
+        }
+        let token = raw as usize;
+        let table = ENGINE_TABLE.read().unwrap_or_else(|p| p.into_inner());
+        table.get(&token).cloned().ok_or_else(|| {
+            MiaoFfiResult::err(
+                MiaoFfiErrorCode::InvalidArgs,
+                "engine handle 无效或已销毁",
+            )
+        })
+    }
+
+    /// 从句柄表原子移除并关闭引擎（幂等：重复销毁安全空操作，杜绝 Double-Free）。
+    pub fn destroy_raw(raw: *mut MiaoEngineHandle) {
+        if raw.is_null() {
+            return;
+        }
+        let token = raw as usize;
+        let removed = {
+            let mut table = ENGINE_TABLE.write().unwrap_or_else(|p| p.into_inner());
+            table.remove(&token)
+        };
+        if let Some(arc) = removed {
+            arc.shutdown();
+        }
     }
 
     pub fn is_shutting_down(&self) -> bool {
@@ -98,7 +147,8 @@ impl MiaoEngineHandle {
             ));
         }
 
-        let Some(rt) = self.runtime.as_ref() else {
+        let guard = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(rt) = guard.as_ref() else {
             return Err(MiaoFfiResult::err(
                 MiaoFfiErrorCode::Cancelled,
                 "引擎运行时已销毁",
@@ -123,7 +173,8 @@ impl MiaoEngineHandle {
             ));
         }
 
-        let Some(rt) = self.runtime.as_ref() else {
+        let guard = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(rt) = guard.as_ref() else {
             return Err(MiaoFfiResult::err(
                 MiaoFfiErrorCode::Cancelled,
                 "引擎运行时已销毁",
@@ -134,13 +185,15 @@ impl MiaoEngineHandle {
         Ok(())
     }
 
-    /// 优雅关闭运行时：先取消全部导入任务、停止监听器、广播取消通知，再在超时内等待工作线程退出。
-    pub fn shutdown(&mut self) {
+    /// 优雅关闭运行时：先取消全部导入与插件任务、停止监听器、广播取消通知，再在超时内等待工作线程退出。
+    pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         let _ = self.import_tasks.cancel_all();
+        crate::plugin_ops::cancel_all_plugin_actions();
         self.shutdown_notify.notify_waiters();
         self.stop_all_watchers();
-        if let Some(rt) = self.runtime.take() {
+        let rt = self.runtime.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(rt) = rt {
             rt.shutdown_timeout(Duration::from_secs(3));
         }
     }

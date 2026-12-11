@@ -1,0 +1,67 @@
+// MGlassPopover.qml — 通用磨砂玻璃动画弹出卡片（含进出场位移/淡入、点击拦截与悬停过渡桥）
+pragma ComponentBehavior: Bound
+
+import QtQuick
+import QtQuick.Layouts
+import MiaoPic
+
+Item {
+    id: popRoot
+
+    property bool open: false
+    property Item backdropSource: null
+    property int captureEpoch: 0
+    property int popoverWidth: 220
+    property int contentMargins: 10
+    property int contentSpacing: 6
+    property real cornerRadius: Theme.radiusSearch
+    property int hoverBridgeHeight: 10
+    property color tintColor: Theme.glassHud
+    property bool enableBackdropBlur: true
+
+    default property alias content: bodyCol.data
+
+    implicitWidth: popRoot.popoverWidth
+    implicitHeight: card.implicitHeight + popRoot.hoverBridgeHeight
+    width: implicitWidth
+    height: implicitHeight
+    visible: popRoot.open || card.opacity > 0.01
+
+    Item {
+        id: card
+        anchors.horizontalCenter: parent.horizontalCenter
+        y: popRoot.open ? 0 : 8
+        opacity: popRoot.open ? 1 : 0
+        enabled: popRoot.open
+        implicitWidth: popRoot.popoverWidth
+        implicitHeight: bodyCol.implicitHeight + popRoot.contentMargins * 2
+        width: implicitWidth
+        height: implicitHeight
+
+        Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+        Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+
+        GlassSurface {
+            anchors.fill: parent
+            enableBackdropBlur: popRoot.enableBackdropBlur
+            backdropSource: popRoot.backdropSource
+            captureEpoch: popRoot.captureEpoch
+            tintColor: popRoot.tintColor
+            borderColor: Theme.borderHud
+            cornerRadius: popRoot.cornerRadius
+            enableShadow: true
+            enableHighlight: true
+        }
+
+        MouseArea {
+            anchors.fill: parent
+            acceptedButtons: Qt.AllButtons
+        }
+
+        ColumnLayout {
+            id: bodyCol
+            anchors { left: parent.left; right: parent.right; top: parent.top; margins: popRoot.contentMargins }
+            spacing: popRoot.contentSpacing
+        }
+    }
+}

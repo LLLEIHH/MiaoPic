@@ -9,28 +9,65 @@ Item {
 
     signal selectionCleared()
 
-    readonly property bool anyModalOpen: renameModal.open || convertFormatModal.open || refsModal.open || sysTrashModal.open || compareOverlay.open
-    readonly property bool compareOpen: compareOverlay.open
+    property bool renameOpen: false
+    property bool convertOpen: false
+    property bool refsOpen: false
+    property bool sysTrashOpen: false
+    property var sysTrashAssetIds: []
+    property bool compareOpenState: false
+    property bool pinWindowActive: false
+
+    readonly property bool anyModalOpen: hostRoot.renameOpen || hostRoot.convertOpen
+        || hostRoot.refsOpen || hostRoot.sysTrashOpen || hostRoot.compareOpenState
+    readonly property bool compareOpen: hostRoot.compareOpenState
 
     function dismissTop(): bool {
-        if (sysTrashModal.open) { sysTrashModal.open = false; return true }
-        if (convertFormatModal.open) { convertFormatModal.open = false; return true }
-        if (renameModal.open) { renameModal.open = false; return true }
-        if (refsModal.open) { refsModal.open = false; return true }
-        if (compareOverlay.open) { compareOverlay.close(); return true }
+        if (hostRoot.sysTrashOpen) { hostRoot.sysTrashOpen = false; return true }
+        if (hostRoot.convertOpen) { hostRoot.convertOpen = false; return true }
+        if (hostRoot.renameOpen) { hostRoot.renameOpen = false; return true }
+        if (hostRoot.refsOpen) { hostRoot.refsOpen = false; return true }
+        if (hostRoot.compareOpenState) {
+            if (compareLoader.item) compareLoader.item.close()
+            hostRoot.compareOpenState = false
+            return true
+        }
         return false
     }
 
-    function openRename(ids: var): void { renameModal.openForAssets(ids) }
-    function openConvertFormat(ids: var, fmt: string): void { convertFormatModal.openForAssets(ids, fmt) }
-    function openCompare(ids: var): void { compareOverlay.openWithAssets(ids) }
-    function openPinnedPreview(assetId: string): void { pinWindow.openAsset(assetId) }
-    function openBoardRefs(assetId: string): void { refsModal.openForAsset(assetId) }
-    function closeAllPopups(): void { pinWindow.close() }
+    function openRename(ids: var): void {
+        hostRoot.renameOpen = true
+        if (renameLoader.item) renameLoader.item.openForAssets(ids)
+        if (!renameLoader.item || !renameLoader.item.open) hostRoot.renameOpen = false
+    }
+    function openConvertFormat(ids: var, fmt: string): void {
+        hostRoot.convertOpen = true
+        if (convertLoader.item) convertLoader.item.openForAssets(ids, fmt)
+        if (!convertLoader.item || !convertLoader.item.open) hostRoot.convertOpen = false
+    }
+    function openCompare(ids: var): void {
+        if (!ids || ids.length < 2) return
+        hostRoot.compareOpenState = true
+        if (compareLoader.item) compareLoader.item.openWithAssets(ids)
+        if (!compareLoader.item || !compareLoader.item.open) hostRoot.compareOpenState = false
+    }
+    function openPinnedPreview(assetId: string): void {
+        if (!assetId || assetId.length === 0) return
+        hostRoot.pinWindowActive = true
+        if (pinWindowLoader.item) pinWindowLoader.item.openAsset(assetId)
+    }
+    function openBoardRefs(assetId: string): void {
+        hostRoot.refsOpen = true
+        if (refsLoader.item) refsLoader.item.openForAsset(assetId)
+        if (!refsLoader.item || !refsLoader.item.open) hostRoot.refsOpen = false
+    }
+    function closeAllPopups(): void {
+        if (pinWindowLoader.item) pinWindowLoader.item.close()
+        hostRoot.pinWindowActive = false
+    }
     function openSystemTrashConfirm(ids: var): void {
         if (!ids || ids.length === 0) return
-        sysTrashModal.pendingAssetIds = ids
-        sysTrashModal.open = true
+        hostRoot.sysTrashAssetIds = ids
+        hostRoot.sysTrashOpen = true
     }
     function openRelocateOffline(): void {
         if (LibraryController.offlineRoots.length > 0) {
@@ -52,19 +89,91 @@ Item {
         }
     }
 
-    CompareOverlay {
-        id: compareOverlay
+    // 6 个右键衍生浮层/独立窗口均独立按需 Loader 懒加载、关闭即卸载，杜绝触发任一项即常驻全部弹窗与显存
+    Loader {
+        id: compareLoader
         anchors.fill: parent
         z: 58
+        active: hostRoot.compareOpenState
+        sourceComponent: Component {
+            CompareOverlay {
+                anchors.fill: parent
+                onClosed: hostRoot.compareOpenState = false
+            }
+        }
     }
 
-    PinnedPreviewWindow { id: pinWindow }
-    RenameAssetModal { id: renameModal; onClosed: renameModal.open = false }
-    ConvertFormatModal { id: convertFormatModal; onClosed: convertFormatModal.open = false }
-    BoardRefsModal { id: refsModal; onClosed: refsModal.open = false }
-    SystemTrashConfirmModal {
-        id: sysTrashModal
-        onConfirmed: hostRoot.selectionCleared()
-        onClosed: sysTrashModal.open = false
+    Loader {
+        id: pinWindowLoader
+        active: hostRoot.pinWindowActive
+        sourceComponent: Component {
+            PinnedPreviewWindow {
+                onVisibleChanged: {
+                    if (!visible) Qt.callLater(() => {
+                        if (!pinWindowLoader.item || !pinWindowLoader.item.visible) hostRoot.pinWindowActive = false
+                    })
+                }
+            }
+        }
+    }
+
+    Loader {
+        id: renameLoader
+        anchors.fill: parent
+        z: 80
+        active: hostRoot.renameOpen
+        sourceComponent: Component {
+            RenameAssetModal {
+                onClosed: hostRoot.renameOpen = false
+                onOpenChanged: if (!open) Qt.callLater(() => {
+                    if (!renameLoader.item || !renameLoader.item.open) hostRoot.renameOpen = false
+                })
+            }
+        }
+    }
+
+    Loader {
+        id: convertLoader
+        anchors.fill: parent
+        z: 80
+        active: hostRoot.convertOpen
+        sourceComponent: Component {
+            ConvertFormatModal {
+                onClosed: hostRoot.convertOpen = false
+                onOpenChanged: if (!open) Qt.callLater(() => {
+                    if (!convertLoader.item || !convertLoader.item.open) hostRoot.convertOpen = false
+                })
+            }
+        }
+    }
+
+    Loader {
+        id: refsLoader
+        anchors.fill: parent
+        z: 80
+        active: hostRoot.refsOpen
+        sourceComponent: Component {
+            BoardRefsModal {
+                onClosed: hostRoot.refsOpen = false
+                onOpenChanged: if (!open) Qt.callLater(() => {
+                    if (!refsLoader.item || !refsLoader.item.open) hostRoot.refsOpen = false
+                })
+            }
+        }
+    }
+
+    Loader {
+        id: sysTrashLoader
+        anchors.fill: parent
+        z: 80
+        active: hostRoot.sysTrashOpen
+        sourceComponent: Component {
+            SystemTrashConfirmModal {
+                open: true
+                pendingAssetIds: hostRoot.sysTrashAssetIds
+                onConfirmed: hostRoot.selectionCleared()
+                onClosed: hostRoot.sysTrashOpen = false
+            }
+        }
     }
 }

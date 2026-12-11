@@ -17,178 +17,55 @@ export declare const RPC_ERR_IO = -32007;
 export type ToastTone = 'success' | 'info' | 'warning' | 'error';
 
 export interface HostInfo {
-  appVersion: string;
-  apiVersion: string;
-  pluginId: string;
-  pluginDir: string;
-  dataDir: string | null;
-  readOnly: boolean;
-  libraryOpen: boolean;
-  permissions: string[];
+  appVersion: string; apiVersion: string; pluginId: string; pluginDir: string;
+  dataDir: string | null; readOnly: boolean; libraryOpen: boolean; permissions: string[];
 }
 
-export interface TagRef {
-  id: string;
-  name: string;
-  color: string | null;
+export interface TagRef { id: string; name: string; color: string | null; }
+export interface TagInfo extends TagRef { groupName: string; assetCount: number; }
+export interface FolderRef { id: string; name: string; }
+export interface FolderNode extends FolderRef {
+  assetCount: number; totalCount: number; color: string | null; icon: string | null; children: FolderNode[];
 }
-
-export interface TagInfo extends TagRef {
-  groupName: string;
-  assetCount: number;
-}
-
-export interface FolderRef {
-  id: string;
-  name: string;
-}
-
-export interface FolderNode {
-  id: string;
-  name: string;
-  assetCount: number;
-  totalCount: number;
-  color: string | null;
-  icon: string | null;
-  children: FolderNode[];
-}
-
-export interface PaletteSwatch {
-  rank: number;
-  hex: string;
-  labL: number;
-  labA: number;
-  labB: number;
-  ratio: number;
-}
-
-export interface AssetDetail {
-  id: string;
-  fileName: string;
-  ext: string;
-  fileHash: string;
-  fileSize: number;
-  naturalWidth: number;
-  naturalHeight: number;
-  aspectRatio: number;
-  colorMode: string;
-  bitDepth: number;
-  iccProfile: string | null;
-  hdrType: string;
-  rating: number;
-  note: string;
-  sourceUrl: string;
-  importedAt: number;
-  mtimeMs: number;
-  rootName: string;
-  absPath: string;
-  isOffline: boolean;
-  tags: TagRef[];
-  folders: FolderRef[];
-  palettes: PaletteSwatch[];
-}
+export interface PaletteSwatch { rank: number; hex: string; labL: number; labA: number; labB: number; ratio: number; }
 
 export interface AssetCard {
-  id: string;
-  fileName: string;
-  ext: string;
-  fileHash: string;
-  naturalWidth: number;
-  naturalHeight: number;
-  aspectRatio: number;
-  rating: number;
-  note: string;
-  sourceUrl: string;
-  absPath: string;
-  isOffline: boolean;
-  hdrType: string;
+  id: string; fileName: string; ext: string; fileHash: string;
+  naturalWidth: number; naturalHeight: number; aspectRatio: number;
+  rating: number; note: string; sourceUrl: string; absPath: string; isOffline: boolean; hdrType: string;
+}
+
+export interface AssetDetail extends AssetCard {
+  fileSize: number; colorMode: string; bitDepth: number; iccProfile: string | null;
+  importedAt: number; mtimeMs: number; rootName: string;
+  tags: TagRef[]; folders: FolderRef[]; palettes: PaletteSwatch[];
 }
 
 export interface AssetQueryParams {
-  queryText?: string;
-  folderId?: string;
-  tagIds?: string[];
-  minRating?: number;
-  limit?: number;
-  offset?: number;
+  queryText?: string; folderId?: string; tagIds?: string[]; minRating?: number; limit?: number; offset?: number;
 }
-
-export interface AssetQueryResult {
-  total: number;
-  items: AssetCard[];
-}
-
+export interface AssetQueryResult { total: number; items: AssetCard[]; }
 export interface AssetMetaPatch {
-  rating?: number;
-  note?: string;
-  sourceUrl?: string;
-  addTags?: string[];
-  removeTags?: string[];
+  rating?: number; note?: string; sourceUrl?: string; addTags?: string[]; removeTags?: string[];
 }
-
-export interface MetaEntryInput {
-  metaKey: string;
-  metaValue: string;
-  numValue: number | null;
-}
-
-export interface AssetMetaItem {
-  metaKey: string;
-  metaValue: string;
-  numValue: number | null;
-  updatedAt: number;
-}
-
-export interface KvEntry {
-  key: string;
-  value: unknown;
-  updatedAt: number;
-}
-
-export interface MagickStatus {
-  available: boolean;
-  binPath: string | null;
-  source: string | null;
-  configDir: string | null;
-  maxConcurrency: number;
-}
-
+export interface MetaEntryInput { metaKey: string; metaValue: string; numValue: number | null; }
+export interface AssetMetaItem extends MetaEntryInput { updatedAt: number; }
+export interface KvEntry { key: string; value: unknown; updatedAt: number; }
 export interface MediaProbeInfo {
-  format: string;
-  width: number;
-  height: number;
-  aspectRatio: number;
-  fileSize: number;
-  supportsAlpha: boolean;
+  format: string; width: number; height: number; aspectRatio: number; fileSize: number; supportsAlpha: boolean;
 }
 
 export interface MediaExportParams {
-  assetId?: string;
-  sourcePath?: string;
-  outputPath: string;
-  format?: 'png' | 'jpg' | 'webp';
-  quality?: number;
-  lossless?: boolean;
-  maxEdge?: number;
-  hdrToSdr?: boolean;
-  toneMap?: 'auto' | 'agx' | 'bt2390' | 'aces' | 'reinhard' | 'clamp';
-  exposureEv?: number;
-  backgroundHex?: string;
-  overwriteOriginal?: boolean;
-  overwriteConfirmed?: boolean;
+  assetId?: string; sourcePath?: string; outputPath: string;
+  format?: 'png' | 'jpg' | 'webp'; quality?: number; lossless?: boolean; maxEdge?: number;
+  hdrToSdr?: boolean; toneMap?: 'auto' | 'agx' | 'bt2390' | 'aces' | 'reinhard' | 'clamp';
+  exposureEv?: number; backgroundHex?: string; overwriteOriginal?: boolean; overwriteConfirmed?: boolean;
 }
 
 export interface MediaExportResult {
-  outputPath: string;
-  width: number;
-  height: number;
-  bytes: number;
-  format?: string;
-  hdrConverted?: boolean;
-  sourceHdrKind?: string;
-  toneMapUsed?: string | null;
-  overwritten?: boolean;
-  removedOriginalPath?: string | null;
+  outputPath: string; width: number; height: number; bytes: number; format?: string;
+  hdrConverted?: boolean; sourceHdrKind?: string; toneMapUsed?: string | null;
+  overwritten?: boolean; removedOriginalPath?: string | null;
 }
 
 export class HostRpcError extends Error {
@@ -209,12 +86,8 @@ export class ActionOutcome {
   toastTone?: ToastTone;
 
   constructor(init?: {
-    ok?: boolean;
-    summary?: string;
-    details?: Record<string, unknown>;
-    refreshInspector?: boolean;
-    refreshLibrary?: boolean;
-    toastTone?: ToastTone;
+    ok?: boolean; summary?: string; details?: Record<string, unknown>;
+    refreshInspector?: boolean; refreshLibrary?: boolean; toastTone?: ToastTone;
   });
 
   static ok(summary: string, details?: Record<string, unknown>): ActionOutcome;
@@ -247,8 +120,6 @@ export class HostClient {
   kvSet(key: string, value: unknown): Promise<boolean>;
   kvDelete(key: string): Promise<boolean>;
   kvList(): Promise<KvEntry[]>;
-  magickStatus(): Promise<MagickStatus>;
-  configureMagick(params?: { userPath?: string; maxConcurrency?: number }): Promise<MagickStatus>;
   mediaProbe(params: { assetId?: string; sourcePath?: string }): Promise<MediaProbeInfo>;
   mediaExtractColors(params: { assetId?: string; sourcePath?: string }): Promise<PaletteSwatch[]>;
   mediaExportImage(params: MediaExportParams): Promise<MediaExportResult>;

@@ -179,13 +179,12 @@ fn psd_cmyk_no_longer_blocked_by_format() {
     }
 }
 #[test]
-fn psb_is_blocked() {
+fn psb_uses_native_path_and_rejects_truncated_skeleton() {
     let mut bytes = testdata::psb_skeleton(100, 100);
     bytes.extend_from_slice(&vec![0u8; 1000]);
 
     let err = decode(ImageFormat::PsdRgb8, &bytes).unwrap_err();
-    assert_eq!(err.code(), crate::error::ERR_UNSUPPORTED_FORMAT);
-    assert!(err.to_string().contains("PSB"));
+    assert_eq!(err.code(), crate::error::ERR_DECODE_FAILED);
 }
 
 #[test]
@@ -239,13 +238,17 @@ fn decode_file_works_end_to_end() {
 }
 
 #[test]
-fn decode_file_reports_tier2_as_unsupported() {
+fn decode_file_reports_unknown_format_as_unsupported_and_corrupt_dds_as_decode_failed() {
     let tmp = tempfile::TempDir::new().unwrap();
-    let p = tmp.path().join("poster.psb");
-    std::fs::write(&p, b"some psb content").unwrap();
+    let p_dds = tmp.path().join("texture.dds");
+    std::fs::write(&p_dds, b"some dds content").unwrap();
+    let err_dds = decode_file(&p_dds).unwrap_err();
+    assert_eq!(err_dds.code(), crate::error::ERR_DECODE_FAILED);
 
-    let err = decode_file(&p).unwrap_err();
-    assert_eq!(err.code(), crate::error::ERR_UNSUPPORTED_FORMAT);
+    let p_unk = tmp.path().join("mystery.xyz");
+    std::fs::write(&p_unk, b"unknown bytes").unwrap();
+    let err_unk = decode_file(&p_unk).unwrap_err();
+    assert_eq!(err_unk.code(), crate::error::ERR_UNSUPPORTED_FORMAT);
 }
 
 #[test]
@@ -267,4 +270,54 @@ fn read_probe_on_missing_file_returns_io_error() {
     let tmp = tempfile::TempDir::new().unwrap();
     let err = read_probe(&tmp.path().join("nope.png")).unwrap_err();
     assert_eq!(err.code(), crate::error::ERR_ASSET_NOT_FOUND);
+}
+
+#[test]
+fn oom_dimensions_rejected_by_validate_decode_dims() {
+    // 超过单边 16384 或 64MP 像素上限必须立即拒绝，防畸形图像 OOM
+    assert!(validate_decode_dims(20_000, 100, "test").is_err());
+    assert!(validate_decode_dims(10_000, 10_000, "test").is_err());
+    assert!(validate_decode_dims(0, 100, "test").is_err());
+    assert!(validate_decode_dims(4096, 4096, "test").is_ok());
+}
+
+#[test]
+fn exif_orientation_6_swaps_dims_and_rotates_pixels() {
+    // 2x1 图像：左像素红色，右像素绿色；Orientation=6（顺时针 90°）应变为 1x2：上红下绿
+    let img = DecodedImage {
+        width: 2,
+        height: 1,
+        rgba: vec![255, 0, 0, 255, 0, 255, 0, 255],
+        has_alpha: false,
+    };
+    let rotated = apply_exif_orientation(img, 6);
+    assert_eq!((rotated.width, rotated.height), (1, 2));
+    assert_eq!(&rotated.rgba[0..4], &[255, 0, 0, 255]);
+    assert_eq!(&rotated.rgba[4..8], &[0, 255, 0, 255]);
+}
+
+#[test]
+fn bt2390_inverted_nits_and_nan_alpha_never_panic() {
+    use super::hdr::math::{pack_rgba16f, Bt2390Params, tone_map_bt2390_with_params};
+
+    // 极端/倒置/非有限参数不得在 clamp(min, max) 中 panic
+    for (peak, headroom) in [
+        (100.0, 100.0),
+        (50.0, 16.0),
+        (f32::NAN, f32::INFINITY),
+        (-10.0, 0.0),
+        (100_000.0, 1.0),
+    ] {
+        let p = Bt2390Params::new(peak, headroom);
+        let mapped = tone_map_bt2390_with_params([0.5, 2.0, 10.0], &p);
+        assert!(mapped.iter().all(|v| v.is_finite() && *v >= 0.0));
+    }
+
+    // pack_rgba16f 必须清洗 NaN / Inf Alpha 为有限 [0, 1]
+    let packed = pack_rgba16f(&[0.5, f32::NAN, f32::INFINITY, f32::NAN]);
+    assert_eq!(packed.len(), 4);
+    for h in packed {
+        let v = half::f16::from_bits(h).to_f32();
+        assert!(v.is_finite(), "打包后的半浮点像素不得含 NaN/Inf: {v}");
+    }
 }

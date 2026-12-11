@@ -395,6 +395,56 @@ private slots:
         QVERIFY(wrapped.lineCount >= 1 && wrapped.lineCount <= 2);
         QVERIFY(!wrapped.vertices.empty());
     }
+
+    void shortcutOverridesFormatAndPersistenceRoundTrip() {
+        QTemporaryDir cfgDir;
+        QVERIFY(cfgDir.isValid());
+
+        {
+            miaopic::AppShellController ctrl(nullptr);
+            ctrl.initialize(cfgDir.path());
+            QVERIFY(ctrl.shortcutOverrides().isEmpty());
+
+            // 纯修饰键应返回空串，组合键规范输出 PortableText
+            QCOMPARE(ctrl.formatKeyEventSequence(Qt::Key_Control, Qt::ControlModifier), QString());
+            QCOMPARE(ctrl.formatKeyEventSequence(Qt::Key_Shift, Qt::ShiftModifier), QString());
+            QCOMPARE(ctrl.formatKeyEventSequence(Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier),
+                     QStringLiteral("Ctrl+Shift+Z"));
+            QCOMPARE(ctrl.formatKeyEventSequence(Qt::Key_Left, Qt::AltModifier),
+                     QStringLiteral("Alt+Left"));
+            QCOMPARE(ctrl.formatKeyEventSequence(Qt::Key_F2, Qt::NoModifier),
+                     QStringLiteral("F2"));
+            QCOMPARE(ctrl.formatKeyEventSequence(Qt::Key_Backtab, Qt::ShiftModifier),
+                     QStringLiteral("Shift+Tab"));
+
+            QSignalSpy spy(&ctrl, &miaopic::AppShellController::shortcutOverridesChanged);
+            ctrl.setShortcutOverride(QStringLiteral("seqToggleTheme"), QStringLiteral("Ctrl+Shift+T"));
+            ctrl.setShortcutOverride(QStringLiteral("seqRename"), QStringLiteral("F3"));
+            QCOMPARE(spy.count(), 2);
+            QCOMPARE(ctrl.shortcutOverrides().value(QStringLiteral("seqToggleTheme")).toString(),
+                     QStringLiteral("Ctrl+Shift+T"));
+            QCOMPARE(ctrl.shortcutOverrides().value(QStringLiteral("seqRename")).toString(),
+                     QStringLiteral("F3"));
+            ctrl.saveState();
+        }
+
+        // 重启后自定义快捷键持久恢复，且支持单项还原与全部重置
+        {
+            miaopic::AppShellController ctrl2(nullptr);
+            ctrl2.initialize(cfgDir.path());
+            QCOMPARE(ctrl2.shortcutOverrides().value(QStringLiteral("seqToggleTheme")).toString(),
+                     QStringLiteral("Ctrl+Shift+T"));
+            QCOMPARE(ctrl2.shortcutOverrides().value(QStringLiteral("seqRename")).toString(),
+                     QStringLiteral("F3"));
+
+            ctrl2.resetShortcutOverride(QStringLiteral("seqRename"));
+            QVERIFY(!ctrl2.shortcutOverrides().contains(QStringLiteral("seqRename")));
+            QVERIFY(ctrl2.shortcutOverrides().contains(QStringLiteral("seqToggleTheme")));
+
+            ctrl2.resetAllShortcuts();
+            QVERIFY(ctrl2.shortcutOverrides().isEmpty());
+        }
+    }
 };
 
 QTEST_MAIN(AppShellTest)

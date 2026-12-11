@@ -9,9 +9,11 @@ use rusqlite::{params, Connection};
 use crate::error::{MiaoError, MiaoResult};
 
 use super::folders::{self, Folder};
+use super::util::sanitize_fs_component;
 
 /// 文件夹层级导出统计结果。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExportFolderResult {
     pub folder_id: String,
     pub folder_name: String,
@@ -24,45 +26,15 @@ pub struct ExportFolderResult {
 }
 
 struct FolderAssetRow {
-    folder_id: String,
     file_name: String,
     ext: String,
     abs_path: PathBuf,
 }
 
-const WINDOWS_RESERVED: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-];
-
-/// 清洗单个目录名或文件名片段，剔除 Windows 非法字符与保留设备名。
-fn sanitize_component(raw: &str, fallback: &str) -> String {
-    let mut cleaned = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        let invalid = matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-            || ch.is_control();
-        cleaned.push(if invalid { '_' } else { ch });
-    }
-    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
-        return fallback.to_string();
-    }
-    let stem_upper = trimmed
-        .split('.')
-        .next()
-        .unwrap_or(trimmed)
-        .to_ascii_uppercase();
-    if WINDOWS_RESERVED.contains(&stem_upper.as_str()) {
-        return format!("_{trimmed}");
-    }
-    trimmed.to_string()
-}
-
 /// 在 `parent` 目录下分配不冲突的子目录名（优先原名，冲突时追加 ` (2)`、` (3)`）。
 fn pick_unique_dir(parent: &Path, desired_name: &str, used_lower: &mut HashSet<String>) -> PathBuf {
-    let base = sanitize_component(desired_name, "未命名文件夹");
-    let mut idx = 1usize;
-    loop {
+    let base = sanitize_fs_component(desired_name, "未命名文件夹");
+    for idx in 1usize.. {
         let cand_name = if idx == 1 {
             base.clone()
         } else {
@@ -74,13 +46,13 @@ fn pick_unique_dir(parent: &Path, desired_name: &str, used_lower: &mut HashSet<S
             used_lower.insert(key);
             return cand_path;
         }
-        idx += 1;
     }
+    unreachable!()
 }
 
 /// 拆分主文件名与扩展名，并在目录内分配不冲突的文件路径。
 fn pick_unique_file(dir: &Path, raw_name: &str, ext: &str) -> PathBuf {
-    let clean_name = sanitize_component(raw_name, "asset");
+    let clean_name = sanitize_fs_component(raw_name, "asset");
     let clean_ext = ext.trim().trim_start_matches('.');
     let full_name = if !clean_ext.is_empty()
         && !clean_name
@@ -101,14 +73,13 @@ fn pick_unique_file(dir: &Path, raw_name: &str, ext: &str) -> PathBuf {
         Some(pos) if pos > 0 => (&full_name[..pos], &full_name[pos..]),
         _ => (full_name.as_str(), ""),
     };
-    let mut idx = 2usize;
-    loop {
+    for idx in 2usize.. {
         let next = dir.join(format!("{stem} ({idx}){suffix}"));
         if !next.exists() {
             return next;
         }
-        idx += 1;
     }
+    unreachable!()
 }
 
 fn paths_refer_same_file(a: &Path, b: &Path) -> bool {
@@ -118,22 +89,7 @@ fn paths_refer_same_file(a: &Path, b: &Path) -> bool {
     a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
-fn subtree_path_range(prefix: &str) -> (String, String) {
-    let lower = prefix.to_string();
-    let upper = if let Some(stem) = prefix.strip_suffix('/') {
-        format!("{stem}0")
-    } else {
-        format!("{prefix}\u{10FFFF}")
-    };
-    (lower, upper)
-}
-
 /// 将指定文件夹及其全部子文件夹按层级顺序导出到 `target_parent_dir/<文件夹名>` 下。
-///
-/// - 保持与左侧文件夹树一致的层级结构与同级排序（`sort_order ASC, name ASC`）；
-/// - 保留空子文件夹目录结构；
-/// - 仅导出未删除素材（`is_deleted = 0`），离线/缺失原文件计入 `missing_files` 而不中断导出；
-/// - 目标路径内自动处理目录与文件名冲突（追加 ` (2)` 等序号），绝不覆盖已有文件。
 pub fn export_folder_tree(
     conn: &Connection,
     folder_id: &str,
@@ -144,7 +100,6 @@ pub fn export_folder_tree(
     }
     let root_folder = folders::get(conn, folder_id)?
         .ok_or_else(|| MiaoError::AssetNotFound(format!("文件夹 {folder_id} 不存在")))?;
-
     fs::create_dir_all(target_parent_dir)
         .map_err(|e| MiaoError::Unknown(format!("无法创建导出目标目录：{e}")))?;
 
@@ -163,8 +118,7 @@ pub fn export_folder_tree(
     // 同级子文件夹严格按文件夹树顺序（sort_order ASC, name ASC, id ASC）排列
     for child_ids in children_map.values_mut() {
         child_ids.sort_by(|a, b| {
-            let fa = &folder_by_id[a];
-            let fb = &folder_by_id[b];
+            let (fa, fb) = (&folder_by_id[a], &folder_by_id[b]);
             fa.sort_order
                 .cmp(&fb.sort_order)
                 .then_with(|| fa.name.cmp(&fb.name))
@@ -172,58 +126,46 @@ pub fn export_folder_tree(
         });
     }
 
-    // 一次批量查询拉取整棵子树的非删除素材，按文件夹分组
-    let (lower, upper) = subtree_path_range(&root_folder.path);
+    let (lower, upper) = folders::path_range(&root_folder.path);
     let mut assets_by_folder: HashMap<String, Vec<FolderAssetRow>> = HashMap::new();
     {
-        let mut stmt = conn
-            .prepare(
-                "SELECT af.folder_id, a.file_name, a.ext, r.root_path, a.rel_path
-                 FROM asset_folders af
-                 JOIN folders f ON f.id = af.folder_id
-                 JOIN assets a ON a.id = af.asset_id
-                 JOIN library_roots r ON r.id = a.root_id
-                 WHERE f.path >= ?1 AND f.path < ?2
-                   AND a.is_trashed = 0
-                 ORDER BY af.folder_id ASC, a.file_name ASC, a.id ASC",
-            )
-            .map_err(|e| MiaoError::DbMigration(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![lower, upper], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            })
-            .map_err(|e| MiaoError::DbMigration(e.to_string()))?;
-        for row in rows {
-            let (fid, file_name, ext, root_path, rel_path) =
-                row.map_err(|e| MiaoError::DbMigration(e.to_string()))?;
+        let mut stmt = conn.prepare(
+            "SELECT af.folder_id, a.file_name, a.ext, r.root_path, a.rel_path
+             FROM asset_folders af
+             JOIN folders f ON f.id = af.folder_id
+             JOIN assets a ON a.id = af.asset_id
+             JOIN library_roots r ON r.id = a.root_id
+             WHERE f.path >= ?1 AND f.path < ?2 AND a.is_trashed = 0
+             ORDER BY af.folder_id ASC, a.file_name ASC, a.id ASC",
+        )?;
+        for row in stmt.query_map(params![lower, upper], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })? {
+            let (fid, file_name, ext, root_path, rel_path) = row?;
+            // 使用 Path::join 直接拼接，避免 trim_end_matches 把 Windows 盘符根 "D:\" 裁成相对路径 "D:"
             let abs_path = if rel_path.is_empty() {
                 PathBuf::from(&root_path)
             } else {
-                // 使用 Path::join 直接拼接，避免 trim_end_matches 把 Windows 盘符根 "D:\" 裁成相对路径 "D:"
                 Path::new(&root_path).join(rel_path.trim_start_matches(['/', '\\']))
             };
-            assets_by_folder.entry(fid.clone()).or_default().push(FolderAssetRow {
-                folder_id: fid,
-                file_name,
-                ext,
-                abs_path,
-            });
+            assets_by_folder
+                .entry(fid)
+                .or_default()
+                .push(FolderAssetRow { file_name, ext, abs_path });
         }
     }
 
-    let mut root_used = HashSet::new();
-    let export_root_dir = pick_unique_dir(target_parent_dir, &root_folder.name, &mut root_used);
-
+    let export_root_dir = pick_unique_dir(target_parent_dir, &root_folder.name, &mut HashSet::new());
     let mut result = ExportFolderResult {
         folder_id: root_folder.id.clone(),
         folder_name: root_folder.name.clone(),
-        export_root_path: export_root_dir.to_string_lossy().to_string(),
+        export_root_path: export_root_dir.to_string_lossy().into_owned(),
         exported_folders: 0,
         exported_files: 0,
         missing_files: 0,
@@ -232,7 +174,7 @@ pub fn export_folder_tree(
     };
 
     // 前序 DFS 严格按层级顺序逐层创建目录并导出素材
-    let mut stack: Vec<(String, PathBuf)> = vec![(root_folder.id.clone(), export_root_dir)];
+    let mut stack = vec![(root_folder.id, export_root_dir)];
     while let Some((cur_id, cur_dir)) = stack.pop() {
         fs::create_dir_all(&cur_dir)
             .map_err(|e| MiaoError::Unknown(format!("创建导出目录失败（{}）：{e}", cur_dir.display())))?;
@@ -240,7 +182,6 @@ pub fn export_folder_tree(
 
         if let Some(items) = assets_by_folder.get(&cur_id) {
             for item in items {
-                let _ = &item.folder_id;
                 if !item.abs_path.is_file() {
                     result.missing_files += 1;
                     continue;
@@ -255,26 +196,21 @@ pub fn export_folder_tree(
                         result.exported_files += 1;
                         result.total_bytes += bytes;
                     }
-                    Err(_) => {
-                        result.failed_files += 1;
-                    }
+                    Err(_) => result.failed_files += 1,
                 }
             }
         }
 
         if let Some(child_ids) = children_map.get(&cur_id) {
             let mut used_names = HashSet::new();
-            let mut planned_children: Vec<(String, PathBuf)> = Vec::with_capacity(child_ids.len());
-            for cid in child_ids {
-                if let Some(cf) = folder_by_id.get(cid) {
-                    let cdir = pick_unique_dir(&cur_dir, &cf.name, &mut used_names);
-                    planned_children.push((cid.clone(), cdir));
-                }
-            }
-            // 逆序入栈以保证出栈顺序与 planned_children（sort_order 升序）完全一致
-            for entry in planned_children.into_iter().rev() {
-                stack.push(entry);
-            }
+            let planned: Vec<(String, PathBuf)> = child_ids
+                .iter()
+                .filter_map(|cid| {
+                    let cf = folder_by_id.get(cid)?;
+                    Some((cid.clone(), pick_unique_dir(&cur_dir, &cf.name, &mut used_names)))
+                })
+                .collect();
+            stack.extend(planned.into_iter().rev());
         }
     }
 

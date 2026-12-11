@@ -2,7 +2,6 @@
 
 #include <QClipboard>
 #include <QColorSpace>
-#include <QCoreApplication>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
@@ -11,19 +10,11 @@
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QImage>
-#include <QImageReader>
-#include <QJSEngine>
-#include <QMetaObject>
 #include <QMimeData>
 #include <QPainter>
 #include <QPixmap>
-#include <QPointer>
 #include <QProcess>
-#include <QRunnable>
 #include <QVariantMap>
-
-#include <cstring>
-#include <type_traits>
 
 #ifdef Q_OS_WIN
 #ifndef WIN32_LEAN_AND_MEAN
@@ -43,17 +34,17 @@
 
 namespace miaopic {
 
-static_assert(!std::is_default_constructible_v<TransferController>,
-              "QML_SINGLETON 必须不可默认构造，确保 Qt 6 调用 create() 工厂方法");
-
-TransferController* TransferController::s_instance = nullptr;
-
 namespace {
 
-bool isQtFastFormat(const QString& extLower) {
-    return extLower == QStringLiteral("png") || extLower == QStringLiteral("jpg") ||
-           extLower == QStringLiteral("jpeg") || extLower == QStringLiteral("bmp") ||
-           extLower == QStringLiteral("gif");
+bool isExtInList(const QString& extLower, std::initializer_list<const char*> exts) {
+    return std::any_of(exts.begin(), exts.end(),
+                       [&](const char* e) { return extLower == QLatin1String(e); });
+}
+
+bool isRawExtension(const QString& extLower) {
+    return isExtInList(extLower, {"dng", "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf",
+                                  "sr2", "raf", "orf", "rw2", "pef", "srw", "3fr", "fff",
+                                  "iiq", "rwl", "erf", "dcr", "kdc", "mrw", "x3f", "raw"});
 }
 
 QImage decodeViaRustPreview(const QString& absPath, const QString& cacheRoot, QString* outErr) {
@@ -65,222 +56,16 @@ QImage decodeViaRustPreview(const QString& absPath, const QString& cacheRoot, QS
         }
         return {};
     }
-    // 深拷贝为 Qt 自有内存 ARGB32，确保写入 Windows 剪贴板跨进程粘贴零悬垂
     QImage owned = img.convertToFormat(QImage::Format_ARGB32);
     owned.setColorSpace(QColorSpace::SRgb);
     return owned;
 }
 
-class CopyBitmapTask final : public QRunnable {
-public:
-    CopyBitmapTask(QPointer<TransferController> owner, uint64_t seq, QString assetId,
-                   QString absPath, QString extLower, QString cacheRoot,
-                   std::function<void(uint64_t, QString, QImage, QString)> done)
-        : m_owner(std::move(owner)),
-          m_seq(seq),
-          m_assetId(std::move(assetId)),
-          m_absPath(std::move(absPath)),
-          m_extLower(std::move(extLower)),
-          m_cacheRoot(std::move(cacheRoot)),
-          m_done(std::move(done)) {
-        setAutoDelete(true);
-    }
-
-    void run() override {
-        QImage img;
-        QString err;
-        if (isQtFastFormat(m_extLower)) {
-            QImageReader reader(m_absPath);
-            reader.setAutoTransform(true);
-            img = reader.read();
-            if (!img.isNull()) {
-                img = img.convertToFormat(QImage::Format_ARGB32);
-            }
-        }
-        if (img.isNull()) {
-            img = decodeViaRustPreview(m_absPath, m_cacheRoot, &err);
-        }
-        QObject* dispatcher = QCoreApplication::instance();
-        if (dispatcher != nullptr) {
-            QPointer<TransferController> target = m_owner;
-            QMetaObject::invokeMethod(
-                dispatcher,
-                [target, cb = std::move(m_done), seq = m_seq, id = m_assetId,
-                 image = std::move(img), error = std::move(err)]() mutable {
-                    if (target) {
-                        cb(seq, id, std::move(image), error);
-                    }
-                },
-                Qt::QueuedConnection);
-        }
-    }
-
-private:
-    QPointer<TransferController> m_owner;
-    uint64_t m_seq = 0;
-    QString m_assetId;
-    QString m_absPath;
-    QString m_extLower;
-    QString m_cacheRoot;
-    std::function<void(uint64_t, QString, QImage, QString)> m_done;
-};
-
-bool isRawExtension(const QString& extLower) {
-    static const QStringList kRawExts = {
-        QStringLiteral("dng"), QStringLiteral("cr2"), QStringLiteral("cr3"), QStringLiteral("crw"),
-        QStringLiteral("nef"), QStringLiteral("nrw"), QStringLiteral("arw"), QStringLiteral("srf"),
-        QStringLiteral("sr2"), QStringLiteral("raf"), QStringLiteral("orf"), QStringLiteral("rw2"),
-        QStringLiteral("pef"), QStringLiteral("srw"), QStringLiteral("3fr"), QStringLiteral("fff"),
-        QStringLiteral("iiq"), QStringLiteral("rwl"), QStringLiteral("erf"), QStringLiteral("dcr"),
-        QStringLiteral("kdc"), QStringLiteral("mrw"), QStringLiteral("x3f"), QStringLiteral("raw"),
-    };
-    return kRawExts.contains(extLower);
-}
-
-class PreloadSdrLeaderTask final : public QRunnable {
-public:
-    PreloadSdrLeaderTask(std::shared_ptr<MediaRegistryState> registryState, QString flightKey,
-                         QString regKey, QString absPath, QString cacheRoot, QString knownHash,
-                         uint64_t taskId, std::shared_ptr<std::atomic_bool> taskCancelled)
-        : m_registryState(std::move(registryState)),
-          m_flightKey(std::move(flightKey)),
-          m_regKey(std::move(regKey)),
-          m_absPath(std::move(absPath)),
-          m_cacheRoot(std::move(cacheRoot)),
-          m_knownHash(std::move(knownHash)),
-          m_taskId(taskId),
-          m_taskCancelled(std::move(taskCancelled)) {
-        setAutoDelete(true);
-    }
-
-    void run() override {
-        if (!m_registryState || !m_registryState->isAlive()) {
-            return;
-        }
-        if (m_taskCancelled && m_taskCancelled->load(std::memory_order_relaxed)) {
-            MediaLoadState st;
-            st.status = QStringLiteral("cancelled");
-            m_registryState->finishSdrPreview(m_flightKey, m_taskId, {}, st,
-                                              QStringLiteral("ERR_CANCELLED: 预热已取消"));
-            return;
-        }
-        MediaLoadState state;
-        const QImage img =
-            decodeRustPreviewToImage(m_absPath, m_cacheRoot, 2560, &state, m_knownHash, m_taskId);
-        if (!img.isNull()) {
-            m_registryState->storePreviewImage(m_regKey, img);
-            m_registryState->updateState(m_regKey, QStringLiteral("preview"), state);
-            m_registryState->finishSdrPreview(m_flightKey, m_taskId, img, state, {});
-        } else {
-            const QString err = state.errorMessage.isEmpty()
-                                    ? QStringLiteral("ERR_DECODE_FAILED: 预览预热失败")
-                                    : (state.errorCode + QStringLiteral(": ") + state.errorMessage);
-            m_registryState->finishSdrPreview(m_flightKey, m_taskId, {}, state, err);
-        }
-    }
-
-private:
-    std::shared_ptr<MediaRegistryState> m_registryState;
-    QString m_flightKey;
-    QString m_regKey;
-    QString m_absPath;
-    QString m_cacheRoot;
-    QString m_knownHash;
-    uint64_t m_taskId = 0;
-    std::shared_ptr<std::atomic_bool> m_taskCancelled;
-};
-
-class PreloadHdrLeaderTask final : public QRunnable {
-public:
-    PreloadHdrLeaderTask(std::shared_ptr<MediaRegistryState> registryState, QString hdrKey,
-                         QString absPath, uint64_t taskId,
-                         std::shared_ptr<std::atomic_bool> taskCancelled)
-        : m_registryState(std::move(registryState)),
-          m_hdrKey(std::move(hdrKey)),
-          m_absPath(std::move(absPath)),
-          m_taskId(taskId),
-          m_taskCancelled(std::move(taskCancelled)) {
-        setAutoDelete(true);
-    }
-
-    void run() override {
-        if (!m_registryState || !m_registryState->isAlive()) {
-            return;
-        }
-        if (m_taskCancelled && m_taskCancelled->load(std::memory_order_relaxed)) {
-            m_registryState->finishHdrPreview(m_hdrKey, m_taskId, false, {},
-                                              QStringLiteral("ERR_CANCELLED: HDR 预热已取消"));
-            return;
-        }
-        const QByteArray pathUtf8 = m_absPath.toUtf8();
-        MiaoFfiHdrImageResult res =
-            miaopic_media_resolve_hdr_preview_cancellable(m_taskId, pathUtf8.constData(), 2560, false);
-        bool ok = false;
-        HdrPreviewEntry entry;
-        QString err;
-        if (res.status.code == MiaoFfiErrorCode_Ok && res.rgba16f_ptr != nullptr &&
-            res.width > 0 && res.height > 0 && res.rgba16f_len > 0) {
-            entry.size = QSize(static_cast<int>(res.width), static_cast<int>(res.height));
-            entry.hdrKind =
-                res.hdr_kind != nullptr ? QString::fromUtf8(res.hdr_kind) : QStringLiteral("none");
-            entry.profileLabel =
-                res.profile_label != nullptr ? QString::fromUtf8(res.profile_label) : QString();
-            entry.maxNits = res.max_nits;
-            entry.bitDepth = static_cast<int>(res.bit_depth);
-            entry.isHdr = res.is_hdr;
-            entry.rgba16fBytes =
-                std::make_shared<HdrPixelBuffer>(res.rgba16f_ptr, res.rgba16f_len);
-            res.rgba16f_ptr = nullptr;
-            res.rgba16f_len = 0;
-            m_registryState->storeHdrPreview(m_hdrKey, entry);
-            ok = true;
-        } else {
-            err = res.status.message != nullptr ? QString::fromUtf8(res.status.message)
-                                                : QStringLiteral("HDR 预热失败");
-        }
-        miaopic_ffi_hdr_image_result_free(res);
-        m_registryState->finishHdrPreview(m_hdrKey, m_taskId, ok, entry, err);
-    }
-
-private:
-    std::shared_ptr<MediaRegistryState> m_registryState;
-    QString m_hdrKey;
-    QString m_absPath;
-    uint64_t m_taskId = 0;
-    std::shared_ptr<std::atomic_bool> m_taskCancelled;
-};
-
-QString sanitizeDragFileName(const QString& rawName, const QString& fallbackExt,
-                             const QString& fallbackFileName) {
-    QString base = QFileInfo(rawName.trimmed()).fileName();
-    for (QChar& ch : base) {
-        const ushort code = ch.unicode();
-        if (code < 0x20 || ch == u'<' || ch == u'>' || ch == u':' || ch == u'"' || ch == u'/' ||
-            ch == u'\\' || ch == u'|' || ch == u'?' || ch == u'*') {
-            ch = u'_';
-        }
-    }
-    while (!base.isEmpty() && (base.endsWith(u' ') || base.endsWith(u'.'))) {
-        base.chop(1);
-    }
-    base = base.trimmed();
-    if (base.isEmpty()) {
-        return fallbackFileName;
-    }
-    if (QFileInfo(base).suffix().isEmpty() && !fallbackExt.isEmpty()) {
-        base += QLatin1Char('.') + fallbackExt;
-    }
-    return base;
-}
-
 void cleanupOldDragSessions(const QString& dragRootDir, qint64 maxAgeSecs = 1800) {
     QDir root(dragRootDir);
-    if (!root.exists()) {
-        return;
-    }
+    if (!root.exists()) return;
     const QDateTime cutoff = QDateTime::currentDateTimeUtc().addSecs(-maxAgeSecs);
-    const QFileInfoList entries = root.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
-    for (const QFileInfo& info : entries) {
+    for (const QFileInfo& info : root.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot)) {
         if (info.lastModified().toUTC() < cutoff) {
             QDir(info.absoluteFilePath()).removeRecursively();
         }
@@ -289,27 +74,22 @@ void cleanupOldDragSessions(const QString& dragRootDir, qint64 maxAgeSecs = 1800
 
 QString uniqueTargetPath(const QDir& sessionDir, const QString& fileName) {
     const QString direct = sessionDir.filePath(fileName);
-    if (!QFileInfo::exists(direct)) {
-        return direct;
-    }
+    if (!QFileInfo::exists(direct)) return direct;
     const QFileInfo fi(fileName);
     const QString stem = fi.completeBaseName();
     const QString suffix = fi.suffix();
     for (int i = 1; i < 10000; ++i) {
-        const QString candName = suffix.isEmpty()
-                                     ? QStringLiteral("%1 (%2)").arg(stem).arg(i)
-                                     : QStringLiteral("%1 (%2).%3").arg(stem).arg(i).arg(suffix);
-        const QString candPath = sessionDir.filePath(candName);
-        if (!QFileInfo::exists(candPath)) {
-            return candPath;
-        }
+        const QString cand = sessionDir.filePath(
+            suffix.isEmpty() ? QStringLiteral("%1 (%2)").arg(stem).arg(i)
+                             : QStringLiteral("%1 (%2).%3").arg(stem).arg(i).arg(suffix));
+        if (!QFileInfo::exists(cand)) return cand;
     }
     return direct;
 }
 
 QPixmap makeDragBadgePixmap(int count, const QString& firstName) {
-    const int w = 180;
-    const int h = 34;
+    constexpr int w = 180;
+    constexpr int h = 34;
     QPixmap pm(w, h);
     pm.fill(Qt::transparent);
     QPainter p(&pm);
@@ -333,9 +113,7 @@ TransferController::TransferController(QObject* parent)
     m_lightboxTrimTimer.setSingleShot(true);
     m_lightboxTrimTimer.setInterval(5000);
     connect(&m_lightboxTrimTimer, &QTimer::timeout, this, [this]() {
-        if (m_registry != nullptr) {
-            m_registry->clearPreviewCache();
-        }
+        if (m_registry != nullptr) m_registry->clearPreviewCache();
     });
 }
 
@@ -345,42 +123,24 @@ void TransferController::scheduleLightboxCacheTrim() {
 }
 
 TransferController::~TransferController() {
-    if (m_preloadGen) {
-        m_preloadGen->fetch_add(1, std::memory_order_relaxed);
-    }
+    if (m_preloadGen) m_preloadGen->fetch_add(1, std::memory_order_relaxed);
     cancelPendingPreloads();
 }
 
 void TransferController::cancelPendingPreloads() {
     if (m_registry != nullptr) {
-        for (const auto& item : m_activePreloadSdr) {
-            m_registry->cancelSdrPreviewWaiter(item.first, item.second);
-        }
-        for (const auto& item : m_activePreloadHdr) {
-            m_registry->cancelHdrPreviewWaiter(item.first, item.second);
-        }
+        for (const auto& [k, c] : m_activePreloadSdr) m_registry->cancelSdrPreviewWaiter(k, c);
+        for (const auto& [k, c] : m_activePreloadHdr) m_registry->cancelHdrPreviewWaiter(k, c);
     } else {
-        for (const auto& item : m_activePreloadSdr) {
-            if (item.second) item.second->store(true, std::memory_order_relaxed);
+        for (const auto& [k, c] : m_activePreloadSdr) {
+            if (c) c->store(true, std::memory_order_relaxed);
         }
-        for (const auto& item : m_activePreloadHdr) {
-            if (item.second) item.second->store(true, std::memory_order_relaxed);
+        for (const auto& [k, c] : m_activePreloadHdr) {
+            if (c) c->store(true, std::memory_order_relaxed);
         }
     }
     m_activePreloadSdr.clear();
     m_activePreloadHdr.clear();
-}
-
-void TransferController::setSingletonInstance(TransferController* instance) {
-    s_instance = instance;
-}
-
-TransferController* TransferController::create(QQmlEngine* qmlEngine, QJSEngine* jsEngine) {
-    Q_UNUSED(qmlEngine);
-    Q_UNUSED(jsEngine);
-    Q_ASSERT(s_instance != nullptr);
-    QJSEngine::setObjectOwnership(s_instance, QJSEngine::CppOwnership);
-    return s_instance;
 }
 
 void TransferController::initialize(LibraryController* libraryCtrl, MediaRegistry* registry,
@@ -392,8 +152,8 @@ void TransferController::initialize(LibraryController* libraryCtrl, MediaRegistr
 }
 
 bool TransferController::resolveOnlinePath(const QString& assetId, QString* outPath,
-                                           QString* outExt, QString* outName,
-                                           QString* outErr, bool checkDiskExists) const {
+                                           QString* outExt, QString* outName, QString* outErr,
+                                           bool checkDiskExists) const {
     if (assetId.isEmpty()) {
         if (outErr != nullptr) *outErr = QStringLiteral("未选中素材");
         return false;
@@ -404,8 +164,7 @@ bool TransferController::resolveOnlinePath(const QString& assetId, QString* outP
     bool offline = false;
 
     if (m_libraryCtrl != nullptr) {
-        const QVariantMap meta = m_libraryCtrl->assetById(assetId);
-        if (!meta.isEmpty()) {
+        if (const QVariantMap meta = m_libraryCtrl->assetById(assetId); !meta.isEmpty()) {
             absPath = meta.value(QStringLiteral("absPath")).toString();
             ext = meta.value(QStringLiteral("ext")).toString().toLower();
             name = meta.value(QStringLiteral("fileName")).toString();
@@ -438,10 +197,8 @@ bool TransferController::resolveOnlinePath(const QString& assetId, QString* outP
 
 void TransferController::copyBitmapToClipboard(const QString& assetId) {
     QString absPath;
-    QString extLower;
-    QString name;
     QString err;
-    if (!resolveOnlinePath(assetId, &absPath, &extLower, &name, &err)) {
+    if (!resolveOnlinePath(assetId, &absPath, nullptr, nullptr, &err)) {
         showToast(QStringLiteral("复制位图失败：") + err, QStringLiteral("error"));
         emit copyBitmapCompleted(assetId, false, err);
         return;
@@ -450,61 +207,54 @@ void TransferController::copyBitmapToClipboard(const QString& assetId) {
     const uint64_t seq = ++m_copySeq;
     m_busyCopy = true;
     emit busyChanged();
-
     const QString cacheRoot = m_registry != nullptr ? m_registry->cacheRoot() : QString();
-    auto* task = new CopyBitmapTask(
-        this, seq, assetId, absPath, extLower, cacheRoot,
-        [this, name](uint64_t cbSeq, const QString& id, QImage img, const QString& decodeErr) {
-            if (cbSeq != m_copySeq) {
-                return;
-            }
+
+    UiAsync::runOnPool(
+        m_pool, this,
+        [absPath, cacheRoot]() {
+            QString decodeErr;
+            QImage img = decodeViaRustPreview(absPath, cacheRoot, &decodeErr);
+            return std::pair<QImage, QString>{std::move(img), std::move(decodeErr)};
+        },
+        [this, seq, assetId](std::pair<QImage, QString> res) {
+            if (seq != m_copySeq) return;
             m_busyCopy = false;
             emit busyChanged();
+            auto& [img, decodeErr] = res;
             if (img.isNull()) {
                 const QString msg = decodeErr.isEmpty() ? QStringLiteral("位图解码失败") : decodeErr;
                 showToast(QStringLiteral("复制位图失败：") + msg, QStringLiteral("error"));
-                emit copyBitmapCompleted(id, false, msg);
+                emit copyBitmapCompleted(assetId, false, msg);
                 return;
             }
-            if (QClipboard* cb = QGuiApplication::clipboard(); cb != nullptr) {
-                cb->setImage(img);
-            }
-            const QString okMsg = QStringLiteral("已复制位图到剪贴板（%1×%2）")
-                                      .arg(img.width())
-                                      .arg(img.height());
+            if (QClipboard* cb = QGuiApplication::clipboard(); cb != nullptr) cb->setImage(img);
+            const QString okMsg =
+                QStringLiteral("已复制位图到剪贴板（%1×%2）").arg(img.width()).arg(img.height());
             showToast(okMsg, QStringLiteral("ok"));
-            emit copyBitmapCompleted(id, true, okMsg);
-        });
-
-    QThreadPool* targetPool = m_pool != nullptr ? m_pool : QThreadPool::globalInstance();
-    targetPool->start(task, 2);
+            emit copyBitmapCompleted(assetId, true, okMsg);
+        },
+        2);
 }
 
 QList<QUrl> TransferController::buildDragUrls(const QStringList& assetIds) const {
     static std::atomic<uint64_t> s_dragSessionSeq{0};
-
     QList<QUrl> urls;
     urls.reserve(assetIds.size());
 
     QString sessionDirPath;
     bool sessionReady = false;
     auto ensureSessionDir = [&]() -> bool {
-        if (sessionReady) {
-            return true;
-        }
+        if (sessionReady) return true;
         const QString baseRoot =
             (m_registry != nullptr && !m_registry->cacheRoot().isEmpty())
                 ? QDir(m_registry->cacheRoot()).filePath(QStringLiteral("drag-out"))
                 : QDir::temp().filePath(QStringLiteral("MiaoPic-DragOut"));
         const uint64_t seq = s_dragSessionSeq.fetch_add(1, std::memory_order_relaxed) + 1;
-        const QString subName = QStringLiteral("%1-%2")
-                                    .arg(QDateTime::currentMSecsSinceEpoch())
-                                    .arg(seq);
-        sessionDirPath = QDir(baseRoot).filePath(subName);
+        sessionDirPath = QDir(baseRoot).filePath(
+            QStringLiteral("%1-%2").arg(QDateTime::currentMSecsSinceEpoch()).arg(seq));
         sessionReady = QDir().mkpath(sessionDirPath);
-        // 清理过期暂存会话异步移交后台线程，绝不阻塞拖拽起手帧
-        QThreadPool* targetPool = m_pool != nullptr ? m_pool : QThreadPool::globalInstance();
-        if (targetPool != nullptr) {
+        if (QThreadPool* targetPool = m_pool != nullptr ? m_pool : QThreadPool::globalInstance();
+            targetPool != nullptr) {
             targetPool->start(QRunnable::create([baseRoot]() { cleanupOldDragSessions(baseRoot); }));
         }
         return sessionReady;
@@ -518,22 +268,15 @@ QList<QUrl> TransferController::buildDragUrls(const QStringList& assetIds) const
         QString absPath;
         QString extLower;
         QString origName;
-        if (!resolveOnlinePath(id, &absPath, &extLower, &origName, nullptr)) {
-            continue;
-        }
+        if (!resolveOnlinePath(id, &absPath, &extLower, &origName, nullptr)) continue;
         const QString cleanAbs = QDir::cleanPath(absPath);
         const QFileInfo srcFi(cleanAbs);
         const QString diskName = srcFi.fileName();
-        const QString desiredName = sanitizeDragFileName(origName, extLower, diskName);
-
-        // 若磁盘原文件已直接使用原名（如索引模式未改名），零复制直出；
-        // 若磁盘为托管哈希/UUID 命名或库内已重命名，同卷优先 0 字节 NTFS 硬链接；
-        // 跨卷时仅对小文件回退复制，大文件直出原路径避免阻塞 GUI 拖拽起手帧。
+        const QString desiredName = AppPaths::sanitizeFileName(origName, extLower, diskName, false);
         if (diskName == desiredName) {
             urls.append(QUrl::fromLocalFile(cleanAbs));
             continue;
         }
-
         if (ensureSessionDir()) {
             const QString stagedPath = uniqueTargetPath(QDir(sessionDirPath), desiredName);
             bool staged = false;
@@ -545,11 +288,10 @@ QList<QUrl> TransferController::buildDragUrls(const QStringList& assetIds) const
             if (!staged) {
                 const qint64 sz = srcFi.size();
                 if (sz >= 0 && sz <= kMaxSyncFallbackCopySingleBytes &&
-                    syncFallbackCopiedBytes + sz <= kMaxSyncFallbackCopyTotalBytes) {
-                    staged = QFile::copy(cleanAbs, stagedPath);
-                    if (staged) {
-                        syncFallbackCopiedBytes += sz;
-                    }
+                    syncFallbackCopiedBytes + sz <= kMaxSyncFallbackCopyTotalBytes &&
+                    QFile::copy(cleanAbs, stagedPath)) {
+                    staged = true;
+                    syncFallbackCopiedBytes += sz;
                 }
             }
             if (staged) {
@@ -562,23 +304,20 @@ QList<QUrl> TransferController::buildDragUrls(const QStringList& assetIds) const
     return urls;
 }
 
-bool TransferController::startExternalFileDrag(const QStringList& assetIds,
-                                               QObject* sourceObject) {
+bool TransferController::startExternalFileDrag(const QStringList& assetIds, QObject* sourceObject) {
     const QList<QUrl> urls = buildDragUrls(assetIds);
     if (urls.isEmpty()) {
         showToast(QStringLiteral("所选素材均处于离线或不可访问状态，无法拖出原图"),
                   QStringLiteral("error"));
         return false;
     }
-    QObject* dragParent = sourceObject != nullptr ? sourceObject : static_cast<QObject*>(this);
-    QDrag drag(dragParent);
+    QDrag drag(sourceObject != nullptr ? sourceObject : static_cast<QObject*>(this));
     auto* mime = new QMimeData();
     mime->setUrls(urls);
     mime->setText(QDir::toNativeSeparators(urls.first().toLocalFile()));
     drag.setMimeData(mime);
-
-    const QString firstName = QFileInfo(urls.first().toLocalFile()).fileName();
-    drag.setPixmap(makeDragBadgePixmap(static_cast<int>(urls.size()), firstName));
+    drag.setPixmap(makeDragBadgePixmap(static_cast<int>(urls.size()),
+                                       QFileInfo(urls.first().toLocalFile()).fileName()));
     drag.setHotSpot(QPoint(14, 17));
     drag.exec(Qt::CopyAction);
     return true;
@@ -605,24 +344,20 @@ bool TransferController::revealInExplorer(const QString& assetId) {
         showToast(QStringLiteral("定位原图失败：") + err, QStringLiteral("error"));
         return false;
     }
-    const QString nativePath = QDir::toNativeSeparators(absPath);
 #ifdef Q_OS_WIN
-    const bool ok =
-        QProcess::startDetached(QStringLiteral("explorer.exe"), {QStringLiteral("/select,"), nativePath});
+    const bool ok = QProcess::startDetached(
+        QStringLiteral("explorer.exe"),
+        {QStringLiteral("/select,"), QDir::toNativeSeparators(absPath)});
 #else
     const bool ok = QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(absPath).absolutePath()));
 #endif
-    if (!ok) {
-        showToast(QStringLiteral("无法启动资源管理器定位该文件"), QStringLiteral("error"));
-    }
+    if (!ok) showToast(QStringLiteral("无法启动资源管理器定位该文件"), QStringLiteral("error"));
     return ok;
 }
 
 void TransferController::preloadPreviewNeighbors(const QStringList& assetIds) {
     m_lightboxTrimTimer.stop();
-    if (m_registry == nullptr || m_registry->cacheRoot().isEmpty()) {
-        return;
-    }
+    if (m_registry == nullptr || m_registry->cacheRoot().isEmpty()) return;
     const uint64_t nextGen = m_preloadGen->fetch_add(1, std::memory_order_relaxed) + 1;
     cancelPendingPreloads();
 
@@ -632,33 +367,17 @@ void TransferController::preloadPreviewNeighbors(const QStringList& assetIds) {
     auto genRef = m_preloadGen;
 
     auto notifyDone = [self, genRef, nextGen](const QString& assetId, bool ok) {
-        if (!genRef || genRef->load(std::memory_order_relaxed) != nextGen) {
-            return;
-        }
-        QObject* dispatcher = QCoreApplication::instance();
-        if (dispatcher == nullptr) {
-            return;
-        }
-        QMetaObject::invokeMethod(
-            dispatcher,
-            [self, assetId, ok]() {
-                if (self) {
-                    emit self->preloadCompleted(assetId, ok);
-                }
-            },
-            Qt::QueuedConnection);
+        if (!genRef || genRef->load(std::memory_order_relaxed) != nextGen) return;
+        UiAsync::postToGui(self, [self, assetId, ok]() { emit self->preloadCompleted(assetId, ok); });
     };
 
     for (const QString& id : assetIds) {
         QString absPath;
         QString extLower;
-        if (!resolveOnlinePath(id, &absPath, &extLower, nullptr, nullptr, false)) {
-            continue;
-        }
+        if (!resolveOnlinePath(id, &absPath, &extLower, nullptr, nullptr, false)) continue;
         bool useHdr = isRawExtension(extLower);
         if (!useHdr && m_libraryCtrl != nullptr) {
-            const QVariantMap meta = m_libraryCtrl->assetById(id);
-            useHdr = meta.value(QStringLiteral("isHdr")).toBool();
+            useHdr = m_libraryCtrl->assetById(id).value(QStringLiteral("isHdr")).toBool();
         }
 
         if (useHdr) {
@@ -669,19 +388,57 @@ void TransferController::preloadPreviewNeighbors(const QStringList& assetIds) {
             }
             auto waiterCancel = std::make_shared<std::atomic_bool>(false);
             m_activePreloadHdr.emplace_back(hdrKey, waiterCancel);
-
-            MediaRegistry::HdrPreviewWaiter waiter;
-            waiter.cancelled = waiterCancel;
-            waiter.onDone = [notifyDone, id](bool ok, const HdrPreviewEntry&, const QString&) {
-                notifyDone(id, ok);
-            };
+            MediaRegistry::HdrPreviewWaiter waiter{
+                waiterCancel,
+                [notifyDone, id](bool ok, const HdrPreviewEntry&, const QString&) {
+                    notifyDone(id, ok);
+                }};
             uint64_t taskId = 0;
             std::shared_ptr<std::atomic_bool> taskCancelled;
             if (m_registry->joinOrStartHdrPreview(hdrKey, std::move(waiter), &taskId,
                                                   &taskCancelled)) {
-                auto* task = new PreloadHdrLeaderTask(m_registry->sharedState(), hdrKey, absPath,
-                                                      taskId, std::move(taskCancelled));
-                targetPool->start(task, -1);  // 低优先级后台预热，绝不抢占当前大图解码
+                auto regState = m_registry->sharedState();
+                targetPool->start(
+                    QRunnable::create([regState, hdrKey, absPath, taskId, taskCancelled]() {
+                        if (!regState || !regState->isAlive()) return;
+                        if (taskCancelled && taskCancelled->load(std::memory_order_relaxed)) {
+                            regState->finishHdrPreview(
+                                hdrKey, taskId, false, {},
+                                QStringLiteral("ERR_CANCELLED: HDR 预热已取消"));
+                            return;
+                        }
+                        MiaoFfiHdrImageResult res = miaopic_media_resolve_hdr_preview_cancellable(
+                            taskId, absPath.toUtf8().constData(), 2560, false);
+                        bool ok = false;
+                        HdrPreviewEntry entry;
+                        QString err;
+                        if (res.status.code == MiaoFfiErrorCode_Ok && res.rgba16f_ptr != nullptr &&
+                            res.width > 0 && res.height > 0 && res.rgba16f_len > 0) {
+                            entry.size = QSize(static_cast<int>(res.width),
+                                               static_cast<int>(res.height));
+                            entry.hdrKind = res.hdr_kind != nullptr ? QString::fromUtf8(res.hdr_kind)
+                                                                    : QStringLiteral("none");
+                            entry.profileLabel = res.profile_label != nullptr
+                                                     ? QString::fromUtf8(res.profile_label)
+                                                     : QString();
+                            entry.maxNits = res.max_nits;
+                            entry.bitDepth = static_cast<int>(res.bit_depth);
+                            entry.isHdr = res.is_hdr;
+                            entry.rgba16fBytes = std::make_shared<HdrPixelBuffer>(
+                                res.rgba16f_ptr, res.rgba16f_len, res.rgba16f_cap);
+                            res.rgba16f_ptr = nullptr;
+                            res.rgba16f_len = 0;
+                            res.rgba16f_cap = 0;
+                            regState->storeHdrPreview(hdrKey, entry);
+                            ok = true;
+                        } else {
+                            err = res.status.message != nullptr ? QString::fromUtf8(res.status.message)
+                                                                : QStringLiteral("HDR 预热失败");
+                        }
+                        miaopic_ffi_hdr_image_result_free(res);
+                        regState->finishHdrPreview(hdrKey, taskId, ok, entry, err);
+                    }),
+                    -1);
             }
         } else {
             const QString regKey = QStringLiteral("asset/") + id;
@@ -689,51 +446,65 @@ void TransferController::preloadPreviewNeighbors(const QStringList& assetIds) {
                 notifyDone(id, true);
                 continue;
             }
-            QString knownHash;
             MediaSourceEntry srcEntry;
-            if (m_registry->lookupSource(regKey, &srcEntry)) {
-                knownHash = srcEntry.fileHash;
-            }
-
+            const QString knownHash =
+                m_registry->lookupSource(regKey, &srcEntry) ? srcEntry.fileHash : QString();
             const QString flightKey = makeSdrPreviewFlightKey(regKey, 2560);
             auto waiterCancel = std::make_shared<std::atomic_bool>(false);
             m_activePreloadSdr.emplace_back(flightKey, waiterCancel);
-
-            MediaRegistry::SdrPreviewWaiter waiter;
-            waiter.cancelled = waiterCancel;
-            waiter.onDone = [notifyDone, id](const QImage& img, const MediaLoadState&,
-                                             const QString&) { notifyDone(id, !img.isNull()); };
+            MediaRegistry::SdrPreviewWaiter waiter{
+                waiterCancel,
+                [notifyDone, id](const QImage& img, const MediaLoadState&, const QString&) {
+                    notifyDone(id, !img.isNull());
+                }};
             uint64_t taskId = 0;
             std::shared_ptr<std::atomic_bool> taskCancelled;
             if (m_registry->joinOrStartSdrPreview(flightKey, std::move(waiter), &taskId,
                                                   &taskCancelled)) {
-                auto* task = new PreloadSdrLeaderTask(m_registry->sharedState(), flightKey, regKey,
-                                                      absPath, cacheRoot, knownHash, taskId,
-                                                      std::move(taskCancelled));
-                targetPool->start(task, -1);
+                auto regState = m_registry->sharedState();
+                targetPool->start(
+                    QRunnable::create([regState, flightKey, regKey, absPath, cacheRoot, knownHash,
+                                       taskId, taskCancelled]() {
+                        if (!regState || !regState->isAlive()) return;
+                        if (taskCancelled && taskCancelled->load(std::memory_order_relaxed)) {
+                            MediaLoadState st;
+                            st.status = QStringLiteral("cancelled");
+                            regState->finishSdrPreview(
+                                flightKey, taskId, {}, st,
+                                QStringLiteral("ERR_CANCELLED: 预热已取消"));
+                            return;
+                        }
+                        MediaLoadState state;
+                        const QImage img = decodeRustPreviewToImage(absPath, cacheRoot, 2560, &state,
+                                                                    knownHash, taskId);
+                        if (!img.isNull()) {
+                            regState->storePreviewImage(regKey, img);
+                            regState->updateState(regKey, QStringLiteral("preview"), state);
+                            regState->finishSdrPreview(flightKey, taskId, img, state, {});
+                        } else {
+                            const QString err =
+                                state.errorMessage.isEmpty()
+                                    ? QStringLiteral("ERR_DECODE_FAILED: 预览预热失败")
+                                    : (state.errorCode + QStringLiteral(": ") + state.errorMessage);
+                            regState->finishSdrPreview(flightKey, taskId, {}, state, err);
+                        }
+                    }),
+                    -1);
             }
         }
     }
 }
 
 bool TransferController::hasCachedPreview(const QString& assetId) const {
-    if (m_registry == nullptr || assetId.isEmpty()) {
-        return false;
-    }
-    if (m_registry->hasPreviewImage(QStringLiteral("asset/") + assetId)) {
-        return true;
-    }
+    if (m_registry == nullptr || assetId.isEmpty()) return false;
+    if (m_registry->hasPreviewImage(QStringLiteral("asset/") + assetId)) return true;
     QString absPath;
-    if (resolveOnlinePath(assetId, &absPath, nullptr, nullptr, nullptr, false)) {
-        return m_registry->hasHdrPreview(MediaRegistry::hdrCacheKey(absPath, 2560, false));
-    }
-    return false;
+    return resolveOnlinePath(assetId, &absPath, nullptr, nullptr, nullptr, false) &&
+           m_registry->hasHdrPreview(MediaRegistry::hdrCacheKey(absPath, 2560, false));
 }
 
 void TransferController::showToast(const QString& msg, const QString& tone) {
-    if (m_shellCtrl != nullptr) {
-        m_shellCtrl->showToast(msg, tone);
-    }
+    if (m_shellCtrl != nullptr) m_shellCtrl->showToast(msg, tone);
 }
 
 }  // namespace miaopic

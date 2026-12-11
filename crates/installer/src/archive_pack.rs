@@ -15,19 +15,6 @@ struct CrcCountingWriter<W: Write> {
     written: u64,
 }
 
-impl<W: Write> CrcCountingWriter<W> {
-    fn new(inner: W) -> Self {
-        Self {
-            inner,
-            hasher: Crc32Hasher::new(),
-            written: 0,
-        }
-    }
-    fn finish(self) -> (W, u64, u32) {
-        (self.inner, self.written, self.hasher.finalize())
-    }
-}
-
 impl<W: Write> Write for CrcCountingWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = self.inner.write(buf)?;
@@ -41,11 +28,7 @@ impl<W: Write> Write for CrcCountingWriter<W> {
 }
 
 /// 将 `source_dir`（如 `win-unpacked/`）流式压缩并拼接到 `stub_exe` 后生成单文件安装包。
-pub fn pack_installer(
-    stub_exe: &Path,
-    source_dir: &Path,
-    output_exe: &Path,
-) -> Result<PackStats, String> {
+pub fn pack_installer(stub_exe: &Path, source_dir: &Path, output_exe: &Path) -> Result<PackStats, String> {
     if !source_dir.is_dir() {
         return Err(format!("源目录不存在: {}", source_dir.display()));
     }
@@ -53,17 +36,16 @@ pub fn pack_installer(
         fs::create_dir_all(parent).map_err(|e| format!("创建输出目录失败: {e}"))?;
     }
 
-    // 若 stub 本身已带载荷，则仅拷贝干净的 stub 前缀
     let stub_bytes = match read_trailer(stub_exe)? {
         Some(t) => t.payload_offset,
-        None => fs::metadata(stub_exe)
-            .map_err(|e| format!("读取 stub 信息失败: {e}"))?
-            .len(),
+        None => fs::metadata(stub_exe).map_err(|e| format!("读取 stub 信息失败: {e}"))?.len(),
     };
 
     let mut stub_in = File::open(stub_exe).map_err(|e| format!("打开 stub 失败: {e}"))?;
-    let out_file = File::create(output_exe).map_err(|e| format!("创建输出安装包失败: {e}"))?;
-    let mut out = BufWriter::with_capacity(256 * 1024, out_file);
+    let mut out = BufWriter::with_capacity(
+        256 * 1024,
+        File::create(output_exe).map_err(|e| format!("创建输出安装包失败: {e}"))?,
+    );
     io::copy(&mut Read::by_ref(&mut stub_in).take(stub_bytes), &mut out)
         .map_err(|e| format!("写入 stub 失败: {e}"))?;
     out.flush().map_err(|e| format!("刷新 stub 失败: {e}"))?;
@@ -74,36 +56,22 @@ pub fn pack_installer(
             continue;
         }
         let abs = entry.path().to_path_buf();
-        let rel = abs
-            .strip_prefix(source_dir)
-            .map_err(|e| format!("计算相对路径失败: {e}"))?;
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        let len = entry
-            .metadata()
-            .map_err(|e| format!("读取文件大小失败: {e}"))?
-            .len();
-        entries.push((rel_str, abs, len));
+        let rel = abs.strip_prefix(source_dir).map_err(|e| format!("计算相对路径失败: {e}"))?;
+        let len = entry.metadata().map_err(|e| format!("读取文件大小失败: {e}"))?.len();
+        entries.push((rel.to_string_lossy().replace('\\', "/"), abs, len));
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let crc_writer = CrcCountingWriter::new(out);
+    let crc_writer = CrcCountingWriter { inner: out, hasher: Crc32Hasher::new(), written: 0 };
     let mut encoder = DeflateEncoder::new(crc_writer, Compression::new(5));
-    let mut raw_total_bytes = 0u64;
-    let mut buf = vec![0u8; 128 * 1024];
+    let (mut raw_total_bytes, mut buf) = (0u64, vec![0u8; 128 * 1024]);
 
     for (rel_str, abs, len) in &entries {
         let rel_bytes = rel_str.as_bytes();
-        let path_len = u16::try_from(rel_bytes.len())
-            .map_err(|_| format!("文件路径过长: {rel_str}"))?;
-        encoder
-            .write_all(&path_len.to_le_bytes())
-            .map_err(|e| format!("写入条目头失败: {e}"))?;
-        encoder
-            .write_all(rel_bytes)
-            .map_err(|e| format!("写入条目路径失败: {e}"))?;
-        encoder
-            .write_all(&len.to_le_bytes())
-            .map_err(|e| format!("写入条目大小失败: {e}"))?;
+        let path_len = u16::try_from(rel_bytes.len()).map_err(|_| format!("文件路径过长: {rel_str}"))?;
+        encoder.write_all(&path_len.to_le_bytes()).map_err(|e| format!("写入条目头失败: {e}"))?;
+        encoder.write_all(rel_bytes).map_err(|e| format!("写入条目路径失败: {e}"))?;
+        encoder.write_all(&len.to_le_bytes()).map_err(|e| format!("写入条目大小失败: {e}"))?;
 
         let mut f = File::open(abs).map_err(|e| format!("打开源文件失败 {}: {e}", abs.display()))?;
         let mut copied = 0u64;
@@ -112,9 +80,7 @@ pub fn pack_installer(
             if n == 0 {
                 break;
             }
-            encoder
-                .write_all(&buf[..n])
-                .map_err(|e| format!("压缩写入失败: {e}"))?;
+            encoder.write_all(&buf[..n]).map_err(|e| format!("压缩写入失败: {e}"))?;
             copied += n as u64;
         }
         if copied != *len {
@@ -123,12 +89,9 @@ pub fn pack_installer(
         raw_total_bytes += copied;
     }
 
-    // EOF 哨兵
-    encoder
-        .write_all(&0u16.to_le_bytes())
-        .map_err(|e| format!("写入结束哨兵失败: {e}"))?;
-    let crc_writer = encoder.finish().map_err(|e| format!("结束压缩流失败: {e}"))?;
-    let (mut out, payload_bytes, payload_crc32) = crc_writer.finish();
+    encoder.write_all(&0u16.to_le_bytes()).map_err(|e| format!("写入结束哨兵失败: {e}"))?;
+    let cw = encoder.finish().map_err(|e| format!("结束压缩流失败: {e}"))?;
+    let (mut out, payload_bytes, payload_crc32) = (cw.inner, cw.written, cw.hasher.finalize());
 
     let file_count = entries.len() as u32;
     let mut trailer = [0u8; TRAILER_LEN as usize];
@@ -138,8 +101,7 @@ pub fn pack_installer(
     trailer[32..40].copy_from_slice(&raw_total_bytes.to_le_bytes());
     trailer[40..44].copy_from_slice(&file_count.to_le_bytes());
     trailer[44..48].copy_from_slice(&payload_crc32.to_le_bytes());
-    out.write_all(&trailer)
-        .map_err(|e| format!("写入安装包尾标失败: {e}"))?;
+    out.write_all(&trailer).map_err(|e| format!("写入安装包尾标失败: {e}"))?;
     out.flush().map_err(|e| format!("刷新安装包失败: {e}"))?;
 
     Ok(PackStats {

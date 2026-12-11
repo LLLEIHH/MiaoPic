@@ -1,42 +1,36 @@
-//! 字段级 LWW（Last-Write-Wins）合并引擎（Phase 2.3 + Phase 5 FK 延迟队列与全量元数据迁移）。
-//!
-//! 数学不变量：
-//! - 每个 `(entity_type, entity_id, field_name)` 在 `sync_field_hlc` 中维护独立 HLC 水位
-//! - 仅当目标外键存在且 `incoming_hlc > current_hlc` 时才写入水位并覆盖数据（绝不提前燃烧外键缺失操作的水位）
-//! - 并发改同一素材的星标与备注时，因分属不同字段槽位，同步后两者同时保留
-//! - 路径去重合并时完整保留 `phash`、`icc_profile`、`hdr_type`、`asset_colors`、`asset_annotations`、
-//!   `plugin_asset_meta` 与字段水位，绝不因 `ON DELETE CASCADE` 丢元数据
-//! - 变更后自动同步 `assets_fts` 与 `board_text_fts`（由本地派生，绝不同步 FTS 表本身）
+//! 字段级 LWW 合并引擎：独立 HLC 槽位 + Delete-Wins 墓碑 + 确定性同路径 ID 决胜 + 多轮 FK 延迟收敛。
 
 use std::cmp::Ordering;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::board::BoardNodeType;
-use crate::error::{MiaoError, MiaoResult};
+use crate::error::MiaoResult;
 use crate::sync::hlc::{system_now_ms, HlcClock, HlcTimestamp};
 use crate::sync::oplog::{AssetFieldValue, OpEntry, OpKind};
 use crate::sync::tracker;
 
-/// 延迟队列中单条操作的最大重试轮次，超过后视为远端父实体永久缺失并淘汰。
 const MAX_DEFERRED_RETRIES: i64 = 20;
-
-fn db_err(e: rusqlite::Error) -> MiaoError {
-    MiaoError::Unknown(format!("同步合并 SQLite 错误: {e}"))
-}
+const MAX_DEFER_FUTURE_MS: u64 = 24 * 60 * 60 * 1000;
+const MAX_CONVERGENCE_PASSES: usize = 64;
 
 /// 单条远端 OpLog 合并结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplyOutcome {
-    /// 水位胜出且已实际改写本地表
     Applied,
-    /// 被更晚的 LWW 水位拒绝或属于合法无操作
     Skipped,
-    /// 目标外键父实体尚未到达，未燃烧水位，应留待后续 pass 或下次同步重试
     Deferred,
 }
 
-/// 确保本地同步辅助表与变更跟踪触发器存在（幂等，仅存本地，绝不跨端传输 .db）。
+#[derive(Clone, Copy)]
+enum EntityTable {
+    Assets,
+    Folders,
+    Boards,
+    BoardNodes,
+}
+
+/// 确保本地同步辅助表与变更跟踪触发器存在（幂等，仅存本地）。
 pub fn ensure_sync_tables(conn: &Connection) -> MiaoResult<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS sync_field_hlc (
@@ -60,107 +54,163 @@ pub fn ensure_sync_tables(conn: &Connection) -> MiaoResult<()> {
         );
         CREATE TABLE IF NOT EXISTS sync_pushed_blobs (
             blob_key TEXT PRIMARY KEY
+        );
+        CREATE TABLE IF NOT EXISTS sync_tombstones (
+            entity_type TEXT NOT NULL,
+            entity_id   TEXT NOT NULL,
+            deleted_hlc TEXT NOT NULL,
+            PRIMARY KEY (entity_type, entity_id)
+        );
+        CREATE TABLE IF NOT EXISTS sync_id_aliases (
+            entity_type  TEXT NOT NULL,
+            loser_id     TEXT NOT NULL,
+            canonical_id TEXT NOT NULL,
+            PRIMARY KEY (entity_type, loser_id)
         );",
-    )
-    .map_err(db_err)?;
-    tracker::ensure_tracker_tables(conn)?;
-    Ok(())
+    )?;
+    tracker::ensure_tracker_tables(conn)
 }
 
-/// 从 `sync_field_hlc` 中已有最大水位初始化本地 HLC 时钟，防止进程重启或时钟回拨导致新操作被 LWW 丢弃。
-/// 受 [`HlcClock::receive`] 前向漂移钳位保护，历史异常未来水位不会污染本地时钟。
+/// 从 `sync_field_hlc` 最大水位初始化本地 HLC 时钟（受前向漂移钳位保护）。
 pub fn seed_hlc_clock(conn: &Connection, clock: &mut HlcClock) {
     let max_hlc: Option<String> = conn
         .query_row("SELECT MAX(hlc_ts) FROM sync_field_hlc", [], |r| r.get(0))
         .optional()
         .ok()
         .flatten();
-    if let Some(s) = max_hlc {
-        if let Ok(parsed) = s.parse::<HlcTimestamp>() {
-            clock.receive(&parsed, system_now_ms());
-        }
+    if let Some(parsed) = max_hlc.and_then(|s| s.parse::<HlcTimestamp>().ok()) {
+        clock.receive(&parsed, system_now_ms());
     }
 }
 
-/// 为同一毫秒内多次同步分配严格递增的段序号，防止覆盖远端既有 OpLog 分片。
+/// 为同一毫秒内多次同步分配严格递增的段序号。
 pub fn next_segment_seq(conn: &Connection, device_id: &str, now_ms: u64) -> u32 {
-    let prefix = format!("oplogs/{device_id}/{now_ms:013}_");
+    let pat = format!("oplogs/{device_id}/{now_ms:013}_%");
     let count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sync_applied_logs WHERE segment_key LIKE ?1",
-            params![format!("{prefix}%")],
-            |r| r.get(0),
-        )
+        .query_row("SELECT COUNT(*) FROM sync_applied_logs WHERE segment_key LIKE ?1", params![pat], |r| r.get(0))
         .unwrap_or(0);
     (count.max(0) as u32).saturating_add(1)
 }
 
-/// 将本机增量编辑的 HLC 水位提前写入 `sync_field_hlc`（必须在 Pull 合并远端 OpLog 之前调用，
-/// 防止同事更旧的远端 OpLog 覆盖本机更新的并发编辑造成双端永久 LWW 分叉）。
-///
-/// 键名严格与 [`apply_op_outcome`] 中的槽位三元组对齐。
+fn asset_field_key(change: &AssetFieldValue) -> &'static str {
+    match change {
+        AssetFieldValue::Rating(_) => "rating",
+        AssetFieldValue::Note(_) => "note",
+        AssetFieldValue::SourceUrl(_) => "source_url",
+        AssetFieldValue::Trashed { .. } => "is_trashed",
+    }
+}
+
+/// 统一计算 `OpKind` 对应的 LWW 水位槽位 `(entity_type, entity_id, field_name, is_delete)`。
+fn op_hlc_slot(kind: &OpKind) -> Option<(&'static str, String, String, bool)> {
+    Some(match kind {
+        OpKind::AssetUpsert { id, .. } => ("asset", id.clone(), "__base".into(), false),
+        OpKind::AssetDelete { id } => ("asset", id.clone(), "__base".into(), true),
+        OpKind::AssetSetField { asset_id, change } => ("asset", asset_id.clone(), asset_field_key(change).into(), false),
+        OpKind::AssetTagSet { asset_id, tag_name, .. } => {
+            let norm = tag_name.trim().to_lowercase();
+            if norm.is_empty() { return None; }
+            ("asset", asset_id.clone(), format!("tag:{norm}"), false)
+        }
+        OpKind::FolderUpsert { id, .. } => ("folder", id.clone(), "__row".into(), false),
+        OpKind::FolderDelete { id } => ("folder", id.clone(), "__row".into(), true),
+        OpKind::AssetFolderSet { asset_id, folder_id, .. } => ("asset", asset_id.clone(), format!("folder:{folder_id}"), false),
+        OpKind::BoardUpsert { id, .. } => ("board", id.clone(), "__row".into(), false),
+        OpKind::BoardDelete { id } => ("board", id.clone(), "__row".into(), true),
+        OpKind::BoardNodeUpsert { id, .. } => ("board_node", id.clone(), "__row".into(), false),
+        OpKind::BoardNodeDelete { node_id, .. } => ("board_node", node_id.clone(), "__row".into(), true),
+        OpKind::AnnotationUpsert { id, .. } => ("annotation", id.clone(), "__row".into(), false),
+        OpKind::AnnotationDelete { id, .. } => ("annotation", id.clone(), "__row".into(), true),
+        OpKind::PluginMetaSet { asset_id, plugin_id, meta_key, .. } => {
+            ("plugin_meta", asset_id.clone(), format!("{plugin_id}\x1f{meta_key}"), false)
+        }
+    })
+}
+
+/// 将本机增量编辑的 HLC 水位提前写入 `sync_field_hlc`（Pull 前调用防并发编辑分叉）。
 pub fn record_local_op_watermarks(conn: &Connection, ops: &[OpEntry]) -> MiaoResult<()> {
     for op in ops {
-        match &op.kind {
-            OpKind::AssetUpsert { id, .. } | OpKind::AssetDelete { id } => {
-                let _ = claim_field(conn, "asset", id, "__base", &op.hlc)?;
+        if let Some((etype, eid, field, is_del)) = op_hlc_slot(&op.kind) {
+            if is_del {
+                record_tombstone(conn, etype, &eid, &op.hlc)?;
             }
-            OpKind::AssetSetField { asset_id, change } => {
-                let field_key = match change {
-                    AssetFieldValue::Rating(_) => "rating",
-                    AssetFieldValue::Note(_) => "note",
-                    AssetFieldValue::SourceUrl(_) => "source_url",
-                    AssetFieldValue::Trashed { .. } => "is_trashed",
-                };
-                let _ = claim_field(conn, "asset", asset_id, field_key, &op.hlc)?;
-            }
-            OpKind::AssetTagSet {
-                asset_id, tag_name, ..
-            } => {
-                let norm = tag_name.trim().to_lowercase();
-                if !norm.is_empty() {
-                    let field_key = format!("tag:{norm}");
-                    let _ = claim_field(conn, "asset", asset_id, &field_key, &op.hlc)?;
-                }
-            }
-            OpKind::FolderUpsert { id, .. } | OpKind::FolderDelete { id } => {
-                let _ = claim_field(conn, "folder", id, "__row", &op.hlc)?;
-            }
-            OpKind::AssetFolderSet {
-                asset_id,
-                folder_id,
-                ..
-            } => {
-                let field_key = format!("folder:{folder_id}");
-                let _ = claim_field(conn, "asset", asset_id, &field_key, &op.hlc)?;
-            }
-            OpKind::BoardUpsert { id, .. } | OpKind::BoardDelete { id } => {
-                let _ = claim_field(conn, "board", id, "__row", &op.hlc)?;
-            }
-            OpKind::BoardNodeUpsert { id, .. } => {
-                let _ = claim_field(conn, "board_node", id, "__row", &op.hlc)?;
-            }
-            OpKind::BoardNodeDelete { node_id, .. } => {
-                let _ = claim_field(conn, "board_node", node_id, "__row", &op.hlc)?;
-            }
-            OpKind::AnnotationUpsert { id, .. } | OpKind::AnnotationDelete { id, .. } => {
-                let _ = claim_field(conn, "annotation", id, "__row", &op.hlc)?;
-            }
-            OpKind::PluginMetaSet {
-                asset_id,
-                plugin_id,
-                meta_key,
-                ..
-            } => {
-                let field_key = format!("{plugin_id}\x1f{meta_key}");
-                let _ = claim_field(conn, "plugin_meta", asset_id, &field_key, &op.hlc)?;
-            }
+            let _ = claim_field(conn, etype, &eid, &field, &op.hlc)?;
         }
     }
     Ok(())
 }
 
-/// 只读检查 `incoming_hlc` 是否严格大于当前水位（绝不提前写入，避免 FK 缺失时燃烧水位）。
+fn is_tombstoned(conn: &Connection, entity_type: &str, entity_id: &str) -> MiaoResult<bool> {
+    let found: i64 = conn
+        .prepare_cached("SELECT COUNT(*) FROM sync_tombstones WHERE entity_type = ?1 AND entity_id = ?2")?
+        .query_row(params![entity_type, entity_id], |r| r.get(0))
+        .unwrap_or(0);
+    Ok(found > 0)
+}
+
+fn record_tombstone(conn: &Connection, entity_type: &str, entity_id: &str, hlc: &str) -> MiaoResult<()> {
+    conn.prepare_cached(
+        "INSERT INTO sync_tombstones (entity_type, entity_id, deleted_hlc) VALUES (?1, ?2, ?3)
+         ON CONFLICT(entity_type, entity_id) DO UPDATE SET
+           deleted_hlc = CASE WHEN excluded.deleted_hlc > sync_tombstones.deleted_hlc
+                              THEN excluded.deleted_hlc ELSE sync_tombstones.deleted_hlc END",
+    )?
+    .execute(params![entity_type, entity_id, hlc])?;
+    Ok(())
+}
+
+fn record_id_alias(conn: &Connection, entity_type: &str, loser_id: &str, canonical_id: &str) -> MiaoResult<()> {
+    if loser_id != canonical_id {
+        conn.prepare_cached(
+            "INSERT OR REPLACE INTO sync_id_aliases (entity_type, loser_id, canonical_id) VALUES (?1, ?2, ?3)",
+        )?
+        .execute(params![entity_type, loser_id, canonical_id])?;
+    }
+    Ok(())
+}
+
+fn resolve_canonical_id(conn: &Connection, entity_type: &str, raw_id: &str) -> MiaoResult<String> {
+    let mut cur = raw_id.to_string();
+    let mut stmt = conn.prepare_cached(
+        "SELECT canonical_id FROM sync_id_aliases WHERE entity_type = ?1 AND loser_id = ?2",
+    )?;
+    for _ in 0..8 {
+        match stmt.query_row(params![entity_type, &cur], |r| r.get::<_, String>(0)).optional().unwrap_or(None) {
+            Some(next) if next != cur => cur = next,
+            _ => break,
+        }
+    }
+    Ok(cur)
+}
+
+/// 同路径冲突确定性决胜：本地未同步初扫行让渡给远端 ID；双方均已同步时按 `incoming_id < existing_id` 决胜。
+fn should_migrate_dup(
+    conn: &Connection,
+    entity_type: &str,
+    field_name: &str,
+    existing_id: &str,
+    incoming_id: &str,
+) -> MiaoResult<bool> {
+    if !has_entity_hlc(conn, entity_type, existing_id, field_name)? {
+        return Ok(true);
+    }
+    Ok(incoming_id < existing_id)
+}
+
+fn current_field_hlc(
+    conn: &Connection,
+    entity_type: &str,
+    entity_id: &str,
+    field_name: &str,
+) -> MiaoResult<Option<String>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT hlc_ts FROM sync_field_hlc WHERE entity_type = ?1 AND entity_id = ?2 AND field_name = ?3",
+        )?
+        .query_row(params![entity_type, entity_id, field_name], |r| r.get(0))
+        .optional()?)
+}
+
 fn can_claim_field(
     conn: &Connection,
     entity_type: &str,
@@ -168,25 +218,10 @@ fn can_claim_field(
     field_name: &str,
     incoming_hlc: &str,
 ) -> MiaoResult<bool> {
-    let current: Option<String> = conn
-        .query_row(
-            "SELECT hlc_ts FROM sync_field_hlc
-             WHERE entity_type = ?1 AND entity_id = ?2 AND field_name = ?3",
-            params![entity_type, entity_id, field_name],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(db_err)?;
-
-    if let Some(cur) = current {
-        if HlcTimestamp::compare_canonical(incoming_hlc, &cur) != Ordering::Greater {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    Ok(current_field_hlc(conn, entity_type, entity_id, field_name)?
+        .is_none_or(|cur| HlcTimestamp::compare_canonical(incoming_hlc, &cur) == Ordering::Greater))
 }
 
-/// 写入（推进）字段水位。应在目标外键校验全部通过后调用。
 fn write_claim_field(
     conn: &Connection,
     entity_type: &str,
@@ -194,18 +229,14 @@ fn write_claim_field(
     field_name: &str,
     incoming_hlc: &str,
 ) -> MiaoResult<()> {
-    conn.execute(
-        "INSERT INTO sync_field_hlc (entity_type, entity_id, field_name, hlc_ts)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(entity_type, entity_id, field_name) DO UPDATE
-           SET hlc_ts = excluded.hlc_ts",
-        params![entity_type, entity_id, field_name, incoming_hlc],
-    )
-    .map_err(db_err)?;
+    conn.prepare_cached(
+        "INSERT INTO sync_field_hlc (entity_type, entity_id, field_name, hlc_ts) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(entity_type, entity_id, field_name) DO UPDATE SET hlc_ts = excluded.hlc_ts",
+    )?
+    .execute(params![entity_type, entity_id, field_name, incoming_hlc])?;
     Ok(())
 }
 
-/// 尝试以字段级 HLC 抢占写入权：仅当 `incoming_hlc > current_hlc` 时更新水位并返回 `true`。
 fn claim_field(
     conn: &Connection,
     entity_type: &str,
@@ -220,67 +251,88 @@ fn claim_field(
     Ok(true)
 }
 
-/// 检查指定实体是否曾在本地同步历史上出现过（用于区分「已被墓碑删除」与「乱序尚未到达」）。
 fn has_entity_hlc(conn: &Connection, entity_type: &str, entity_id: &str, field_name: &str) -> MiaoResult<bool> {
-    let found: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM sync_field_hlc
-             WHERE entity_type = ?1 AND entity_id = ?2 AND field_name = ?3",
-            params![entity_type, entity_id, field_name],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(db_err)?;
-    Ok(found.is_some())
+    Ok(current_field_hlc(conn, entity_type, entity_id, field_name)?.is_some())
 }
 
-fn asset_exists(conn: &Connection, asset_id: &str) -> MiaoResult<bool> {
-    let found: Option<i64> = conn
-        .query_row("SELECT 1 FROM assets WHERE id = ?1", params![asset_id], |r| r.get(0))
-        .optional()
-        .map_err(db_err)?;
-    Ok(found.is_some())
+fn row_exists(conn: &Connection, table: EntityTable, id: &str) -> MiaoResult<bool> {
+    let sql = match table {
+        EntityTable::Assets => "SELECT 1 FROM assets WHERE id = ?1",
+        EntityTable::Folders => "SELECT 1 FROM folders WHERE id = ?1",
+        EntityTable::Boards => "SELECT 1 FROM boards WHERE id = ?1",
+        EntityTable::BoardNodes => "SELECT 1 FROM board_nodes WHERE id = ?1",
+    };
+    Ok(conn.prepare_cached(sql)?.query_row(params![id], |r| r.get::<_, i64>(0)).optional()?.is_some())
 }
 
-fn folder_exists(conn: &Connection, folder_id: &str) -> MiaoResult<bool> {
-    let found: Option<i64> = conn
-        .query_row("SELECT 1 FROM folders WHERE id = ?1", params![folder_id], |r| r.get(0))
-        .optional()
-        .map_err(db_err)?;
-    Ok(found.is_some())
+/// 校验必填外键父实体：存在返回 `None`；曾同步过（已删）返回 `Some(Skipped)`；否则 `Some(Deferred)`。
+fn require_parent(
+    conn: &Connection,
+    table: EntityTable,
+    etype: &str,
+    field: &str,
+    id: &str,
+) -> MiaoResult<Option<ApplyOutcome>> {
+    if row_exists(conn, table, id)? {
+        Ok(None)
+    } else if has_entity_hlc(conn, etype, id, field)? {
+        Ok(Some(ApplyOutcome::Skipped))
+    } else {
+        Ok(Some(ApplyOutcome::Deferred))
+    }
 }
 
-fn board_exists(conn: &Connection, board_id: &str) -> MiaoResult<bool> {
-    let found: Option<i64> = conn
-        .query_row("SELECT 1 FROM boards WHERE id = ?1", params![board_id], |r| r.get(0))
-        .optional()
-        .map_err(db_err)?;
-    Ok(found.is_some())
+/// 解析可选外键引用：存在则保留；已删/墓碑则安全降级为 `None`；未到达则返回 `Err(Deferred)`。
+fn resolve_optional_fk(
+    conn: &Connection,
+    table: EntityTable,
+    etype: &str,
+    field: &str,
+    raw: Option<&str>,
+    resolve_alias: bool,
+    forbid_id: Option<&str>,
+) -> MiaoResult<Result<Option<String>, ApplyOutcome>> {
+    let Some(raw_id) = raw.filter(|s| !s.is_empty()) else {
+        return Ok(Ok(None));
+    };
+    let pid = if resolve_alias { resolve_canonical_id(conn, etype, raw_id)? } else { raw_id.to_string() };
+    if pid.is_empty() || forbid_id == Some(pid.as_str()) {
+        return Ok(Ok(None));
+    }
+    if row_exists(conn, table, &pid)? {
+        Ok(Ok(Some(pid)))
+    } else if is_tombstoned(conn, etype, &pid)? || has_entity_hlc(conn, etype, &pid, field)? {
+        Ok(Ok(None))
+    } else {
+        Ok(Err(ApplyOutcome::Deferred))
+    }
 }
 
-fn board_node_exists(conn: &Connection, node_id: &str) -> MiaoResult<bool> {
-    let found: Option<i64> = conn
-        .query_row("SELECT 1 FROM board_nodes WHERE id = ?1", params![node_id], |r| r.get(0))
-        .optional()
-        .map_err(db_err)?;
-    Ok(found.is_some())
+fn finalize_delete(
+    conn: &Connection,
+    etype: &str,
+    raw_id: &str,
+    target_id: &str,
+    field: &str,
+    hlc: &str,
+) -> MiaoResult<ApplyOutcome> {
+    record_tombstone(conn, etype, target_id, hlc)?;
+    if target_id != raw_id {
+        record_tombstone(conn, etype, raw_id, hlc)?;
+    }
+    write_claim_field(conn, etype, target_id, field, hlc)?;
+    Ok(ApplyOutcome::Applied)
 }
 
-/// 按最新表数据重建单张素材的 FTS5 索引行。
 fn refresh_asset_fts(conn: &Connection, asset_id: &str) -> MiaoResult<()> {
-    let row: Option<(String, String)> = conn
-        .query_row(
-            "SELECT file_name, note FROM assets WHERE id = ?1",
-            params![asset_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(db_err)?;
-    let Some((file_name, note)) = row else {
+    let Some((file_name, note)): Option<(String, String)> = conn
+        .prepare_cached("SELECT file_name, note FROM assets WHERE id = ?1")?
+        .query_row(params![asset_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+    else {
         return Ok(());
     };
-    let tags = crate::db::tags::tags_of_asset(conn, asset_id)?;
-    let tags_text = tags
+    let tags_text = crate::db::tags::tags_of_asset(conn, asset_id)?
         .into_iter()
         .map(|t| t.name)
         .collect::<Vec<_>>()
@@ -288,7 +340,68 @@ fn refresh_asset_fts(conn: &Connection, asset_id: &str) -> MiaoResult<()> {
     crate::db::fts::insert_row(conn, asset_id, &file_name, &note, &tags_text)
 }
 
-/// 将单条远端 OpLog 合并到本地 SQLite。返回 `true` 表示该操作胜出并实际改写了本地数据。
+struct AssetBaseRef<'a> {
+    rel_path: &'a str,
+    file_name: &'a str,
+    ext: &'a str,
+    file_size: i64,
+    file_hash: &'a str,
+    natural_width: i64,
+    natural_height: i64,
+    aspect_ratio: f64,
+    color_mode: &'a str,
+    bit_depth: i64,
+    icc_profile: Option<&'a str>,
+    hdr_type: &'a str,
+    imported_at: i64,
+    mtime_ms: i64,
+}
+
+fn update_asset_base(conn: &Connection, id: &str, a: &AssetBaseRef<'_>, ts: i64, hlc: &str) -> MiaoResult<()> {
+    conn.prepare_cached(
+        "UPDATE assets
+         SET rel_path = ?2, file_name = ?3, ext = ?4, file_size = ?5, file_hash = ?6,
+             natural_width = ?7, natural_height = ?8, aspect_ratio = ?9,
+             color_mode = ?10, bit_depth = ?11,
+             icc_profile = COALESCE(?12, icc_profile),
+             hdr_type = CASE WHEN ?13 != 'none' THEN ?13 ELSE hdr_type END,
+             mtime_ms = ?14, is_offline = 0, updated_at = ?15, hlc_ts = ?16
+         WHERE id = ?1",
+    )?
+    .execute(params![
+        id, a.rel_path, a.file_name, a.ext, a.file_size, a.file_hash,
+        a.natural_width, a.natural_height, a.aspect_ratio, a.color_mode, a.bit_depth,
+        a.icc_profile, a.hdr_type, a.mtime_ms, ts, hlc,
+    ])?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_folder_row(
+    conn: &Connection,
+    id: &str,
+    parent_id: Option<&str>,
+    name: &str,
+    path: &str,
+    sort_order: &str,
+    color: Option<&str>,
+    icon: Option<&str>,
+    ts: i64,
+    hlc: &str,
+) -> MiaoResult<()> {
+    conn.prepare_cached(
+        "INSERT INTO folders (id, parent_id, name, path, sort_order, color, icon, created_at, updated_at, hlc_ts)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)
+         ON CONFLICT(id) DO UPDATE SET
+           parent_id = excluded.parent_id, name = excluded.name, path = excluded.path,
+           sort_order = excluded.sort_order, color = excluded.color, icon = excluded.icon,
+           updated_at = excluded.updated_at, hlc_ts = excluded.hlc_ts",
+    )?
+    .execute(params![id, parent_id, name, path, sort_order, color, icon, ts, hlc])?;
+    Ok(())
+}
+
+/// 将单条远端 OpLog 合并到本地 SQLite。
 pub fn apply_op(conn: &Connection, managed_root_id: &str, op: &OpEntry) -> MiaoResult<bool> {
     Ok(apply_op_outcome(conn, managed_root_id, op)? == ApplyOutcome::Applied)
 }
@@ -302,722 +415,428 @@ pub fn apply_op_outcome(
     let ts = system_now_ms() as i64;
     match &op.kind {
         OpKind::AssetUpsert {
-            id,
-            rel_path,
-            file_name,
-            ext,
-            file_size,
-            file_hash,
-            natural_width,
-            natural_height,
-            aspect_ratio,
-            color_mode,
-            bit_depth,
-            icc_profile,
-            hdr_type,
-            imported_at,
-            mtime_ms,
+            id, rel_path, file_name, ext, file_size, file_hash,
+            natural_width, natural_height, aspect_ratio, color_mode, bit_depth,
+            icc_profile, hdr_type, imported_at, mtime_ms,
         } => {
-            if !can_claim_field(conn, "asset", id, "__base", &op.hlc)? {
+            super::validate_safe_rel_path(rel_path)?;
+            let target_id = resolve_canonical_id(conn, "asset", id)?;
+            if is_tombstoned(conn, "asset", &target_id)? || is_tombstoned(conn, "asset", id)? {
                 return Ok(ApplyOutcome::Skipped);
             }
-            let exists = asset_exists(conn, id)?;
-            if !exists {
-                // 若同一 `(root_id, rel_path)` 已以其他 ID 存在（例如多端并发扫盘），完整迁移全部关联数据到远端 ID
-                let dup_by_path: Option<String> = conn
-                    .query_row(
-                        "SELECT id FROM assets WHERE root_id = ?1 AND rel_path = ?2 AND id != ?3",
-                        params![managed_root_id, rel_path, id],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(db_err)?;
-
-                if let Some(old_id) = dup_by_path {
-                    migrate_asset_by_path(
-                        conn,
-                        managed_root_id,
-                        &old_id,
-                        id,
-                        rel_path,
-                        file_name,
-                        ext,
-                        *file_size,
-                        file_hash,
-                        *natural_width,
-                        *natural_height,
-                        *aspect_ratio,
-                        color_mode,
-                        *bit_depth,
-                        icc_profile.as_deref(),
-                        hdr_type,
-                        *imported_at,
-                        *mtime_ms,
-                        ts,
-                        &op.hlc,
-                    )?;
-                } else {
-                    conn.execute(
-                        "INSERT INTO assets
-                           (id, root_id, rel_path, file_name, ext, file_size, file_hash,
-                            natural_width, natural_height, aspect_ratio, color_mode, bit_depth,
-                            icc_profile, hdr_type,
-                            rating, note, source_url, is_offline, is_trashed, imported_at, mtime_ms, updated_at, hlc_ts)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7,
-                                 ?8, ?9, ?10, ?11, ?12,
-                                 ?13, ?14,
-                                 0, '', '', 0, 0, ?15, ?16, ?17, ?18)",
-                        params![
-                            id,
-                            managed_root_id,
-                            rel_path,
-                            file_name,
-                            ext,
-                            file_size,
-                            file_hash,
-                            natural_width,
-                            natural_height,
-                            aspect_ratio,
-                            color_mode,
-                            bit_depth,
-                            icc_profile,
-                            hdr_type,
-                            imported_at,
-                            mtime_ms,
-                            ts,
-                            op.hlc,
-                        ],
-                    )
-                    .map_err(db_err)?;
-                }
-            } else {
-                conn.execute(
-                    "UPDATE assets
-                     SET rel_path = ?2, file_name = ?3, ext = ?4, file_size = ?5, file_hash = ?6,
-                         natural_width = ?7, natural_height = ?8, aspect_ratio = ?9,
-                         color_mode = ?10, bit_depth = ?11,
-                         icc_profile = COALESCE(?12, icc_profile),
-                         hdr_type = CASE WHEN ?13 != 'none' THEN ?13 ELSE hdr_type END,
-                         mtime_ms = ?14, is_offline = 0,
-                         updated_at = ?15, hlc_ts = ?16
-                     WHERE id = ?1",
-                    params![
-                        id,
-                        rel_path,
-                        file_name,
-                        ext,
-                        file_size,
-                        file_hash,
-                        natural_width,
-                        natural_height,
-                        aspect_ratio,
-                        color_mode,
-                        bit_depth,
-                        icc_profile,
-                        hdr_type,
-                        mtime_ms,
-                        ts,
-                        op.hlc,
-                    ],
-                )
-                .map_err(db_err)?;
+            if !can_claim_field(conn, "asset", &target_id, "__base", &op.hlc)? {
+                return Ok(ApplyOutcome::Skipped);
             }
-            write_claim_field(conn, "asset", id, "__base", &op.hlc)?;
-            refresh_asset_fts(conn, id)?;
+            let base = AssetBaseRef {
+                rel_path, file_name, ext, file_size: *file_size, file_hash,
+                natural_width: *natural_width, natural_height: *natural_height,
+                aspect_ratio: *aspect_ratio, color_mode, bit_depth: *bit_depth,
+                icc_profile: icc_profile.as_deref(), hdr_type,
+                imported_at: *imported_at, mtime_ms: *mtime_ms,
+            };
+
+            if row_exists(conn, EntityTable::Assets, &target_id)? {
+                update_asset_base(conn, &target_id, &base, ts, &op.hlc)?;
+                write_claim_field(conn, "asset", &target_id, "__base", &op.hlc)?;
+                refresh_asset_fts(conn, &target_id)?;
+                return Ok(ApplyOutcome::Applied);
+            }
+
+            let dup_by_path: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM assets WHERE root_id = ?1 AND rel_path = ?2 AND id != ?3",
+                    params![managed_root_id, rel_path, &target_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+
+            if let Some(old_id) = dup_by_path {
+                if should_migrate_dup(conn, "asset", "__base", &old_id, &target_id)? {
+                    let incoming_fresher = can_claim_field(conn, "asset", &old_id, "__base", &op.hlc)?;
+                    let preserved = current_field_hlc(conn, "asset", &old_id, "__base")?;
+                    let winning_hlc = if incoming_fresher {
+                        op.hlc.as_str()
+                    } else {
+                        preserved.as_deref().unwrap_or(op.hlc.as_str())
+                    };
+                    migrate_asset_by_path(conn, managed_root_id, &old_id, &target_id, &base, ts, winning_hlc)?;
+                    record_id_alias(conn, "asset", &old_id, &target_id)?;
+                    write_claim_field(conn, "asset", &target_id, "__base", winning_hlc)?;
+                    refresh_asset_fts(conn, &target_id)?;
+                } else {
+                    record_id_alias(conn, "asset", &target_id, &old_id)?;
+                    if !can_claim_field(conn, "asset", &old_id, "__base", &op.hlc)? {
+                        return Ok(ApplyOutcome::Skipped);
+                    }
+                    update_asset_base(conn, &old_id, &base, ts, &op.hlc)?;
+                    write_claim_field(conn, "asset", &old_id, "__base", &op.hlc)?;
+                    refresh_asset_fts(conn, &old_id)?;
+                }
+                return Ok(ApplyOutcome::Applied);
+            }
+
+            conn.prepare_cached(
+                "INSERT INTO assets
+                   (id, root_id, rel_path, file_name, ext, file_size, file_hash,
+                    natural_width, natural_height, aspect_ratio, color_mode, bit_depth,
+                    icc_profile, hdr_type,
+                    rating, note, source_url, is_offline, is_trashed, imported_at, mtime_ms, updated_at, hlc_ts)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,0,'','',0,0,?15,?16,?17,?18)",
+            )?
+            .execute(params![
+                &target_id, managed_root_id, rel_path, file_name, ext, file_size, file_hash,
+                natural_width, natural_height, aspect_ratio, color_mode, bit_depth,
+                icc_profile, hdr_type, imported_at, mtime_ms, ts, op.hlc,
+            ])?;
+            write_claim_field(conn, "asset", &target_id, "__base", &op.hlc)?;
+            refresh_asset_fts(conn, &target_id)?;
             Ok(ApplyOutcome::Applied)
         }
 
         OpKind::AssetDelete { id } => {
-            if !can_claim_field(conn, "asset", id, "__base", &op.hlc)? {
+            let target_id = resolve_canonical_id(conn, "asset", id)?;
+            if is_tombstoned(conn, "asset", &target_id)? {
                 return Ok(ApplyOutcome::Skipped);
             }
-            // 必须先按 rowid 删除 FTS，再删 assets 行（级联清理子表）
-            let _ = crate::db::fts::delete_row(conn, id);
-            conn.execute("DELETE FROM assets WHERE id = ?1", params![id])
-                .map_err(db_err)?;
-            write_claim_field(conn, "asset", id, "__base", &op.hlc)?;
-            Ok(ApplyOutcome::Applied)
+            let _ = crate::db::fts::delete_row(conn, &target_id);
+            conn.execute("DELETE FROM assets WHERE id = ?1", params![&target_id])?;
+            crate::color::index::invalidate_conn(conn);
+            finalize_delete(conn, "asset", id, &target_id, "__base", &op.hlc)
         }
 
         OpKind::AssetSetField { asset_id, change } => {
-            let field_key = match change {
-                AssetFieldValue::Rating(_) => "rating",
-                AssetFieldValue::Note(_) => "note",
-                AssetFieldValue::SourceUrl(_) => "source_url",
-                AssetFieldValue::Trashed { .. } => "is_trashed",
-            };
-            if !can_claim_field(conn, "asset", asset_id, field_key, &op.hlc)? {
+            let target_id = resolve_canonical_id(conn, "asset", asset_id)?;
+            let field_key = asset_field_key(change);
+            if is_tombstoned(conn, "asset", &target_id)?
+                || !can_claim_field(conn, "asset", &target_id, field_key, &op.hlc)?
+            {
                 return Ok(ApplyOutcome::Skipped);
             }
-            if !asset_exists(conn, asset_id)? {
-                if has_entity_hlc(conn, "asset", asset_id, "__base")? {
-                    return Ok(ApplyOutcome::Skipped);
-                }
-                return Ok(ApplyOutcome::Deferred);
+            if let Some(out) = require_parent(conn, EntityTable::Assets, "asset", "__base", &target_id)? {
+                return Ok(out);
             }
             match change {
                 AssetFieldValue::Rating(r) => {
-                    let clamped = (*r).clamp(0, 5);
-                    conn.execute(
-                        "UPDATE assets SET rating = ?2, updated_at = ?3, hlc_ts = ?4 WHERE id = ?1",
-                        params![asset_id, clamped, ts, op.hlc],
-                    )
-                    .map_err(db_err)?;
+                    conn.prepare_cached("UPDATE assets SET rating = ?2, updated_at = ?3, hlc_ts = ?4 WHERE id = ?1")?
+                        .execute(params![&target_id, (*r).clamp(0, 5), ts, op.hlc])?;
                 }
                 AssetFieldValue::Note(note) => {
-                    conn.execute(
-                        "UPDATE assets SET note = ?2, updated_at = ?3, hlc_ts = ?4 WHERE id = ?1",
-                        params![asset_id, note, ts, op.hlc],
-                    )
-                    .map_err(db_err)?;
-                    refresh_asset_fts(conn, asset_id)?;
+                    conn.prepare_cached("UPDATE assets SET note = ?2, updated_at = ?3, hlc_ts = ?4 WHERE id = ?1")?
+                        .execute(params![&target_id, note, ts, op.hlc])?;
+                    refresh_asset_fts(conn, &target_id)?;
                 }
                 AssetFieldValue::SourceUrl(url) => {
-                    conn.execute(
-                        "UPDATE assets SET source_url = ?2, updated_at = ?3, hlc_ts = ?4 WHERE id = ?1",
-                        params![asset_id, url, ts, op.hlc],
-                    )
-                    .map_err(db_err)?;
+                    conn.prepare_cached("UPDATE assets SET source_url = ?2, updated_at = ?3, hlc_ts = ?4 WHERE id = ?1")?
+                        .execute(params![&target_id, url, ts, op.hlc])?;
                 }
-                AssetFieldValue::Trashed {
-                    is_trashed,
-                    trashed_at,
-                } => {
-                    conn.execute(
+                AssetFieldValue::Trashed { is_trashed, trashed_at } => {
+                    let norm_at = is_trashed.then(|| trashed_at.unwrap_or(ts));
+                    conn.prepare_cached(
                         "UPDATE assets SET is_trashed = ?2, trashed_at = ?3, updated_at = ?4, hlc_ts = ?5 WHERE id = ?1",
-                        params![asset_id, i64::from(*is_trashed), trashed_at, ts, op.hlc],
-                    )
-                    .map_err(db_err)?;
+                    )?
+                    .execute(params![&target_id, i64::from(*is_trashed), norm_at, ts, op.hlc])?;
                 }
             }
-            write_claim_field(conn, "asset", asset_id, field_key, &op.hlc)?;
+            write_claim_field(conn, "asset", &target_id, field_key, &op.hlc)?;
             Ok(ApplyOutcome::Applied)
         }
 
-        OpKind::AssetTagSet {
-            asset_id,
-            tag_name,
-            present,
-        } => {
+        OpKind::AssetTagSet { asset_id, tag_name, present } => {
+            let target_id = resolve_canonical_id(conn, "asset", asset_id)?;
             let norm = tag_name.trim().to_lowercase();
-            if norm.is_empty() {
-                return Ok(ApplyOutcome::Skipped);
-            }
             let field_key = format!("tag:{norm}");
-            if !can_claim_field(conn, "asset", asset_id, &field_key, &op.hlc)? {
+            if norm.is_empty()
+                || is_tombstoned(conn, "asset", &target_id)?
+                || !can_claim_field(conn, "asset", &target_id, &field_key, &op.hlc)?
+            {
                 return Ok(ApplyOutcome::Skipped);
             }
-            if !asset_exists(conn, asset_id)? {
-                if has_entity_hlc(conn, "asset", asset_id, "__base")? {
-                    return Ok(ApplyOutcome::Skipped);
-                }
-                // 外键缺失绝不燃烧 sync_field_hlc 水位
-                return Ok(ApplyOutcome::Deferred);
+            if let Some(out) = require_parent(conn, EntityTable::Assets, "asset", "__base", &target_id)? {
+                return Ok(out);
             }
             let tag_id = crate::db::tags::find_or_create(conn, tag_name)?;
             if *present {
-                conn.execute(
-                    "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id, added_at) VALUES (?1, ?2, ?3)",
-                    params![asset_id, tag_id, ts],
-                )
-                .map_err(db_err)?;
+                conn.prepare_cached("INSERT OR IGNORE INTO asset_tags (asset_id, tag_id, added_at) VALUES (?1, ?2, ?3)")?
+                    .execute(params![&target_id, tag_id, ts])?;
             } else {
-                conn.execute(
-                    "DELETE FROM asset_tags WHERE asset_id = ?1 AND tag_id = ?2",
-                    params![asset_id, tag_id],
-                )
-                .map_err(db_err)?;
+                conn.prepare_cached("DELETE FROM asset_tags WHERE asset_id = ?1 AND tag_id = ?2")?
+                    .execute(params![&target_id, tag_id])?;
             }
-            write_claim_field(conn, "asset", asset_id, &field_key, &op.hlc)?;
-            refresh_asset_fts(conn, asset_id)?;
+            write_claim_field(conn, "asset", &target_id, &field_key, &op.hlc)?;
+            refresh_asset_fts(conn, &target_id)?;
             Ok(ApplyOutcome::Applied)
         }
 
-        OpKind::FolderUpsert {
-            id,
-            parent_id,
-            name,
-            path,
-            sort_order,
-            color,
-            icon,
-        } => {
-            if !can_claim_field(conn, "folder", id, "__row", &op.hlc)? {
+        OpKind::FolderUpsert { id, parent_id, name, path, sort_order, color, icon } => {
+            let target_id = resolve_canonical_id(conn, "folder", id)?;
+            if is_tombstoned(conn, "folder", &target_id)?
+                || is_tombstoned(conn, "folder", id)?
+                || !can_claim_field(conn, "folder", &target_id, "__row", &op.hlc)?
+            {
                 return Ok(ApplyOutcome::Skipped);
             }
-            let effective_parent: Option<&str> = match parent_id.as_deref() {
-                Some(pid) if !pid.is_empty() => {
-                    if folder_exists(conn, pid)? {
-                        Some(pid)
-                    } else if has_entity_hlc(conn, "folder", pid, "__row")? {
-                        // 父目录已被删（墓碑存在），安全挂载根层避免外键失败
-                        None
-                    } else {
-                        // 父目录尚未到达，延后等待父目录落地，绝不提前燃烧水位或错误挂载根层
-                        return Ok(ApplyOutcome::Deferred);
-                    }
-                }
-                _ => None,
+            let effective_parent = match resolve_optional_fk(
+                conn, EntityTable::Folders, "folder", "__row", parent_id.as_deref(), true, Some(&target_id),
+            )? {
+                Ok(p) => p,
+                Err(out) => return Ok(out),
             };
 
-            // 若同路径文件夹已以其他 ID 存在（多端各自扫盘创建），平滑合并到远端 ID 并迁移全部外键与水位
             let dup_by_path: Option<String> = conn
-                .query_row(
-                    "SELECT id FROM folders WHERE path = ?1 AND id != ?2",
-                    params![path, id],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(db_err)?;
+                .query_row("SELECT id FROM folders WHERE path = ?1 AND id != ?2", params![path, &target_id], |r| r.get(0))
+                .optional()?;
             if let Some(old_id) = dup_by_path {
-                let tmp_path = format!("/__merge_tmp__{old_id}");
-                conn.execute(
-                    "UPDATE folders SET path = ?2 WHERE id = ?1",
-                    params![old_id, tmp_path],
-                )
-                .map_err(db_err)?;
-                conn.execute(
-                    "INSERT INTO folders (id, parent_id, name, path, sort_order, color, icon, created_at, updated_at, hlc_ts)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)
-                     ON CONFLICT(id) DO UPDATE SET
-                       parent_id = excluded.parent_id,
-                       name = excluded.name,
-                       path = excluded.path,
-                       sort_order = excluded.sort_order,
-                       color = excluded.color,
-                       icon = excluded.icon,
-                       updated_at = excluded.updated_at,
-                       hlc_ts = excluded.hlc_ts",
-                    params![id, effective_parent, name, path, sort_order, color, icon, ts, op.hlc],
-                )
-                .map_err(db_err)?;
-                conn.execute(
-                    "UPDATE folders SET parent_id = ?1 WHERE parent_id = ?2",
-                    params![id, old_id],
-                )
-                .map_err(db_err)?;
-                conn.execute(
-                    "INSERT OR IGNORE INTO asset_folders (asset_id, folder_id, added_at)
-                     SELECT asset_id, ?1, added_at FROM asset_folders WHERE folder_id = ?2",
-                    params![id, old_id],
-                )
-                .map_err(db_err)?;
-                conn.execute(
-                    "UPDATE boards SET folder_id = ?1 WHERE folder_id = ?2",
-                    params![id, old_id],
-                )
-                .map_err(db_err)?;
-                // 迁移旧目录关联水位（`asset` / `folder:{old_id}` → `folder:{id}`）
-                let old_fk = format!("folder:{old_id}");
-                let new_fk = format!("folder:{id}");
-                conn.execute(
-                    "INSERT INTO sync_field_hlc (entity_type, entity_id, field_name, hlc_ts)
-                     SELECT entity_type, entity_id, ?1, hlc_ts
-                     FROM sync_field_hlc
-                     WHERE entity_type = 'asset' AND field_name = ?2
-                     ON CONFLICT(entity_type, entity_id, field_name) DO UPDATE SET
-                       hlc_ts = CASE WHEN excluded.hlc_ts > sync_field_hlc.hlc_ts
-                                     THEN excluded.hlc_ts ELSE sync_field_hlc.hlc_ts END",
-                    params![new_fk, old_fk],
-                )
-                .map_err(db_err)?;
-                conn.execute("DELETE FROM folders WHERE id = ?1", params![old_id])
-                    .map_err(db_err)?;
-                write_claim_field(conn, "folder", id, "__row", &op.hlc)?;
+                if should_migrate_dup(conn, "folder", "__row", &old_id, &target_id)? {
+                    conn.execute("UPDATE folders SET path = ?2 WHERE id = ?1", params![&old_id, format!("/__merge_tmp__{old_id}")])?;
+                    upsert_folder_row(conn, &target_id, effective_parent.as_deref(), name, path, sort_order, color.as_deref(), icon.as_deref(), ts, &op.hlc)?;
+                    conn.execute("UPDATE folders SET parent_id = ?1 WHERE parent_id = ?2", params![&target_id, &old_id])?;
+                    conn.execute(
+                        "INSERT OR IGNORE INTO asset_folders (asset_id, folder_id, added_at)
+                         SELECT asset_id, ?1, added_at FROM asset_folders WHERE folder_id = ?2",
+                        params![&target_id, &old_id],
+                    )?;
+                    conn.execute("UPDATE boards SET folder_id = ?1 WHERE folder_id = ?2", params![&target_id, &old_id])?;
+                    conn.execute(
+                        "INSERT INTO sync_field_hlc (entity_type, entity_id, field_name, hlc_ts)
+                         SELECT entity_type, entity_id, ?1, hlc_ts FROM sync_field_hlc
+                         WHERE entity_type = 'asset' AND field_name = ?2
+                         ON CONFLICT(entity_type, entity_id, field_name) DO UPDATE SET
+                           hlc_ts = CASE WHEN excluded.hlc_ts > sync_field_hlc.hlc_ts THEN excluded.hlc_ts ELSE sync_field_hlc.hlc_ts END",
+                        params![format!("folder:{target_id}"), format!("folder:{old_id}")],
+                    )?;
+                    conn.execute("DELETE FROM folders WHERE id = ?1", params![&old_id])?;
+                    record_id_alias(conn, "folder", &old_id, &target_id)?;
+                    write_claim_field(conn, "folder", &target_id, "__row", &op.hlc)?;
+                } else {
+                    record_id_alias(conn, "folder", &target_id, &old_id)?;
+                    if !can_claim_field(conn, "folder", &old_id, "__row", &op.hlc)? {
+                        return Ok(ApplyOutcome::Skipped);
+                    }
+                    conn.execute(
+                        "UPDATE folders SET parent_id = ?2, name = ?3, sort_order = ?4, color = ?5, icon = ?6, updated_at = ?7, hlc_ts = ?8 WHERE id = ?1",
+                        params![&old_id, effective_parent.as_deref(), name, sort_order, color, icon, ts, op.hlc],
+                    )?;
+                    write_claim_field(conn, "folder", &old_id, "__row", &op.hlc)?;
+                }
                 return Ok(ApplyOutcome::Applied);
             }
 
-            conn.execute(
-                "INSERT INTO folders (id, parent_id, name, path, sort_order, color, icon, created_at, updated_at, hlc_ts)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)
-                 ON CONFLICT(id) DO UPDATE SET
-                   parent_id = excluded.parent_id,
-                   name = excluded.name,
-                   path = excluded.path,
-                   sort_order = excluded.sort_order,
-                   color = excluded.color,
-                   icon = excluded.icon,
-                   updated_at = excluded.updated_at,
-                   hlc_ts = excluded.hlc_ts",
-                params![id, effective_parent, name, path, sort_order, color, icon, ts, op.hlc],
-            )
-            .map_err(db_err)?;
-            write_claim_field(conn, "folder", id, "__row", &op.hlc)?;
+            upsert_folder_row(conn, &target_id, effective_parent.as_deref(), name, path, sort_order, color.as_deref(), icon.as_deref(), ts, &op.hlc)?;
+            write_claim_field(conn, "folder", &target_id, "__row", &op.hlc)?;
             Ok(ApplyOutcome::Applied)
         }
 
         OpKind::FolderDelete { id } => {
-            if !can_claim_field(conn, "folder", id, "__row", &op.hlc)? {
+            let target_id = resolve_canonical_id(conn, "folder", id)?;
+            if is_tombstoned(conn, "folder", &target_id)? {
                 return Ok(ApplyOutcome::Skipped);
             }
-            conn.execute("DELETE FROM folders WHERE id = ?1", params![id])
-                .map_err(db_err)?;
-            write_claim_field(conn, "folder", id, "__row", &op.hlc)?;
-            Ok(ApplyOutcome::Applied)
+            conn.execute("DELETE FROM folders WHERE id = ?1", params![&target_id])?;
+            finalize_delete(conn, "folder", id, &target_id, "__row", &op.hlc)
         }
 
-        OpKind::AssetFolderSet {
-            asset_id,
-            folder_id,
-            present,
-        } => {
-            let field_key = format!("folder:{folder_id}");
-            if !can_claim_field(conn, "asset", asset_id, &field_key, &op.hlc)? {
+        OpKind::AssetFolderSet { asset_id, folder_id, present } => {
+            let target_asset = resolve_canonical_id(conn, "asset", asset_id)?;
+            let target_folder = resolve_canonical_id(conn, "folder", folder_id)?;
+            let field_key = format!("folder:{target_folder}");
+            if is_tombstoned(conn, "asset", &target_asset)?
+                || is_tombstoned(conn, "folder", &target_folder)?
+                || !can_claim_field(conn, "asset", &target_asset, &field_key, &op.hlc)?
+            {
                 return Ok(ApplyOutcome::Skipped);
             }
             if *present {
-                let has_asset = asset_exists(conn, asset_id)?;
-                let has_folder = folder_exists(conn, folder_id)?;
-                if !has_asset || !has_folder {
-                    let asset_dead = !has_asset && has_entity_hlc(conn, "asset", asset_id, "__base")?;
-                    let folder_dead =
-                        !has_folder && has_entity_hlc(conn, "folder", folder_id, "__row")?;
-                    if asset_dead || folder_dead {
-                        return Ok(ApplyOutcome::Skipped);
-                    }
-                    // 外键尚未就绪：绝不提前燃烧水位，留待重放
+                let a_miss = require_parent(conn, EntityTable::Assets, "asset", "__base", &target_asset)?;
+                let f_miss = require_parent(conn, EntityTable::Folders, "folder", "__row", &target_folder)?;
+                if a_miss == Some(ApplyOutcome::Skipped) || f_miss == Some(ApplyOutcome::Skipped) {
+                    return Ok(ApplyOutcome::Skipped);
+                }
+                if a_miss.is_some() || f_miss.is_some() {
                     return Ok(ApplyOutcome::Deferred);
                 }
-                conn.execute(
-                    "INSERT OR IGNORE INTO asset_folders (asset_id, folder_id, added_at) VALUES (?1, ?2, ?3)",
-                    params![asset_id, folder_id, ts],
-                )
-                .map_err(db_err)?;
+                conn.prepare_cached("INSERT OR IGNORE INTO asset_folders (asset_id, folder_id, added_at) VALUES (?1, ?2, ?3)")?
+                    .execute(params![&target_asset, &target_folder, ts])?;
             } else {
-                conn.execute(
-                    "DELETE FROM asset_folders WHERE asset_id = ?1 AND folder_id = ?2",
-                    params![asset_id, folder_id],
-                )
-                .map_err(db_err)?;
+                conn.prepare_cached("DELETE FROM asset_folders WHERE asset_id = ?1 AND folder_id = ?2")?
+                    .execute(params![&target_asset, &target_folder])?;
             }
-            write_claim_field(conn, "asset", asset_id, &field_key, &op.hlc)?;
+            write_claim_field(conn, "asset", &target_asset, &field_key, &op.hlc)?;
             Ok(ApplyOutcome::Applied)
         }
 
-        OpKind::BoardUpsert {
-            id,
-            name,
-            folder_id,
-            viewport_x,
-            viewport_y,
-            viewport_zoom,
-            bg_style,
-        } => {
-            if !can_claim_field(conn, "board", id, "__row", &op.hlc)? {
+        OpKind::BoardUpsert { id, name, folder_id, viewport_x, viewport_y, viewport_zoom, bg_style } => {
+            if is_tombstoned(conn, "board", id)? || !can_claim_field(conn, "board", id, "__row", &op.hlc)? {
                 return Ok(ApplyOutcome::Skipped);
             }
-            let effective_folder: Option<&str> = match folder_id.as_deref() {
-                Some(fid) if !fid.is_empty() => {
-                    if folder_exists(conn, fid)? {
-                        Some(fid)
-                    } else if has_entity_hlc(conn, "folder", fid, "__row")? {
-                        None
-                    } else {
-                        return Ok(ApplyOutcome::Deferred);
-                    }
-                }
-                _ => None,
+            let effective_folder = match resolve_optional_fk(
+                conn, EntityTable::Folders, "folder", "__row", folder_id.as_deref(), true, None,
+            )? {
+                Ok(f) => f,
+                Err(out) => return Ok(out),
             };
-            conn.execute(
+            conn.prepare_cached(
                 "INSERT INTO boards (id, name, folder_id, viewport_x, viewport_y, viewport_zoom, bg_style, created_at, updated_at, hlc_ts)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)
                  ON CONFLICT(id) DO UPDATE SET
-                   name = excluded.name,
-                   folder_id = excluded.folder_id,
-                   viewport_x = excluded.viewport_x,
-                   viewport_y = excluded.viewport_y,
-                   viewport_zoom = excluded.viewport_zoom,
-                   bg_style = excluded.bg_style,
-                   updated_at = excluded.updated_at,
-                   hlc_ts = excluded.hlc_ts",
-                params![id, name, effective_folder, viewport_x, viewport_y, viewport_zoom, bg_style, ts, op.hlc],
-            )
-            .map_err(db_err)?;
+                   name = excluded.name, folder_id = excluded.folder_id,
+                   viewport_x = excluded.viewport_x, viewport_y = excluded.viewport_y,
+                   viewport_zoom = excluded.viewport_zoom, bg_style = excluded.bg_style,
+                   updated_at = excluded.updated_at, hlc_ts = excluded.hlc_ts",
+            )?
+            .execute(params![id, name, effective_folder.as_deref(), viewport_x, viewport_y, viewport_zoom, bg_style, ts, op.hlc])?;
             write_claim_field(conn, "board", id, "__row", &op.hlc)?;
             Ok(ApplyOutcome::Applied)
         }
 
         OpKind::BoardDelete { id } => {
-            if !can_claim_field(conn, "board", id, "__row", &op.hlc)? {
+            if is_tombstoned(conn, "board", id)? {
                 return Ok(ApplyOutcome::Skipped);
             }
-            // 先按 rowid 清理该白板全部文本节点的 FTS，再删白板触发 ON DELETE CASCADE
-            let node_ids: Vec<String> = {
-                let mut stmt = conn
-                    .prepare("SELECT id FROM board_nodes WHERE board_id = ?1")
-                    .map_err(db_err)?;
-                let rows = stmt
-                    .query_map(params![id], |r| r.get::<_, String>(0))
-                    .map_err(db_err)?;
-                rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?
-            };
-            for nid in &node_ids {
-                let _ = crate::board::fts::delete_node_fts(conn, nid);
-            }
-            conn.execute("DELETE FROM boards WHERE id = ?1", params![id])
-                .map_err(db_err)?;
-            write_claim_field(conn, "board", id, "__row", &op.hlc)?;
-            Ok(ApplyOutcome::Applied)
+            let _ = crate::board::fts::delete_board_fts(conn, id);
+            conn.execute("DELETE FROM boards WHERE id = ?1", params![id])?;
+            finalize_delete(conn, "board", id, id, "__row", &op.hlc)
         }
 
         OpKind::BoardNodeUpsert {
-            id,
-            board_id,
-            parent_id,
-            node_type,
-            asset_id,
-            x,
-            y,
-            width,
-            height,
-            rotation,
-            z_index,
-            props_json,
+            id, board_id, parent_id, node_type, asset_id, x, y, width, height, rotation, z_index, props_json,
         } => {
-            if !can_claim_field(conn, "board_node", id, "__row", &op.hlc)? {
+            if is_tombstoned(conn, "board_node", id)?
+                || is_tombstoned(conn, "board", board_id)?
+                || !can_claim_field(conn, "board_node", id, "__row", &op.hlc)?
+            {
                 return Ok(ApplyOutcome::Skipped);
             }
-            if !board_exists(conn, board_id)? {
-                if has_entity_hlc(conn, "board", board_id, "__row")? {
-                    return Ok(ApplyOutcome::Skipped);
-                }
-                return Ok(ApplyOutcome::Deferred);
+            if let Some(out) = require_parent(conn, EntityTable::Boards, "board", "__row", board_id)? {
+                return Ok(out);
             }
-            let effective_parent: Option<&str> = match parent_id.as_deref() {
-                Some(pid) if !pid.is_empty() => {
-                    if board_node_exists(conn, pid)? {
-                        Some(pid)
-                    } else if has_entity_hlc(conn, "board_node", pid, "__row")? {
-                        None
-                    } else {
-                        return Ok(ApplyOutcome::Deferred);
-                    }
-                }
-                _ => None,
+            let effective_parent = match resolve_optional_fk(
+                conn, EntityTable::BoardNodes, "board_node", "__row", parent_id.as_deref(), false, None,
+            )? {
+                Ok(Some(pid)) => crate::board::patch::validate_parent(conn, board_id, id, &pid).ok().map(|()| pid),
+                Ok(None) => None,
+                Err(out) => return Ok(out),
             };
-            let effective_asset: Option<&str> = match asset_id.as_deref() {
-                Some(aid) if !aid.is_empty() => {
-                    if asset_exists(conn, aid)? {
-                        Some(aid)
-                    } else if has_entity_hlc(conn, "asset", aid, "__base")? {
-                        // 原图已删：按 schema 语义降级为占位节点（asset_id = NULL）
-                        None
-                    } else {
-                        return Ok(ApplyOutcome::Deferred);
-                    }
-                }
-                _ => None,
+            let effective_asset = match resolve_optional_fk(
+                conn, EntityTable::Assets, "asset", "__base", asset_id.as_deref(), true, None,
+            )? {
+                Ok(a) => a,
+                Err(out) => return Ok(out),
             };
-
             let parsed_type = BoardNodeType::parse(node_type)?;
-            conn.execute(
+            conn.prepare_cached(
                 "INSERT INTO board_nodes
                    (id, board_id, parent_id, type, asset_id, x, y, width, height, rotation, z_index, props_json, updated_at, hlc_ts)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
                  ON CONFLICT(id) DO UPDATE SET
-                   parent_id = excluded.parent_id,
-                   asset_id = excluded.asset_id,
-                   x = excluded.x, y = excluded.y,
-                   width = excluded.width, height = excluded.height,
+                   parent_id = excluded.parent_id, asset_id = excluded.asset_id,
+                   x = excluded.x, y = excluded.y, width = excluded.width, height = excluded.height,
                    rotation = excluded.rotation, z_index = excluded.z_index,
-                   props_json = excluded.props_json,
-                   updated_at = excluded.updated_at, hlc_ts = excluded.hlc_ts",
-                params![
-                    id,
-                    board_id,
-                    effective_parent,
-                    node_type,
-                    effective_asset,
-                    x,
-                    y,
-                    width,
-                    height,
-                    rotation,
-                    z_index,
-                    props_json,
-                    ts,
-                    op.hlc
-                ],
-            )
-            .map_err(db_err)?;
+                   props_json = excluded.props_json, updated_at = excluded.updated_at, hlc_ts = excluded.hlc_ts",
+            )?
+            .execute(params![
+                id, board_id, effective_parent.as_deref(), node_type, effective_asset.as_deref(),
+                x, y, width, height, rotation, z_index, props_json, ts, op.hlc,
+            ])?;
             write_claim_field(conn, "board_node", id, "__row", &op.hlc)?;
             crate::board::fts::sync_node_fts(conn, board_id, id, parsed_type, props_json)?;
             Ok(ApplyOutcome::Applied)
         }
 
-        OpKind::BoardNodeDelete { node_id, .. } => {
-            if !can_claim_field(conn, "board_node", node_id, "__row", &op.hlc)? {
+        OpKind::BoardNodeDelete { board_id, node_id } => {
+            if is_tombstoned(conn, "board_node", node_id)? {
                 return Ok(ApplyOutcome::Skipped);
             }
-            crate::board::fts::delete_node_fts(conn, node_id)?;
-            conn.execute("DELETE FROM board_nodes WHERE id = ?1", params![node_id])
-                .map_err(db_err)?;
-            write_claim_field(conn, "board_node", node_id, "__row", &op.hlc)?;
-            Ok(ApplyOutcome::Applied)
+            crate::board::fts::delete_node_fts_in_board(conn, board_id, node_id)?;
+            conn.execute("DELETE FROM board_nodes WHERE board_id = ?1 AND id = ?2", params![board_id, node_id])?;
+            finalize_delete(conn, "board_node", node_id, node_id, "__row", &op.hlc)
         }
 
-        OpKind::AnnotationUpsert {
-            id,
-            asset_id,
-            x_norm,
-            y_norm,
-            content,
-            color,
-        } => {
-            if !can_claim_field(conn, "annotation", id, "__row", &op.hlc)? {
+        OpKind::AnnotationUpsert { id, asset_id, x_norm, y_norm, content, color } => {
+            let target_asset = resolve_canonical_id(conn, "asset", asset_id)?;
+            if is_tombstoned(conn, "annotation", id)?
+                || is_tombstoned(conn, "asset", &target_asset)?
+                || !can_claim_field(conn, "annotation", id, "__row", &op.hlc)?
+            {
                 return Ok(ApplyOutcome::Skipped);
             }
-            if !asset_exists(conn, asset_id)? {
-                if has_entity_hlc(conn, "asset", asset_id, "__base")? {
-                    return Ok(ApplyOutcome::Skipped);
-                }
-                return Ok(ApplyOutcome::Deferred);
+            if let Some(out) = require_parent(conn, EntityTable::Assets, "asset", "__base", &target_asset)? {
+                return Ok(out);
             }
-            conn.execute(
+            let x = if x_norm.is_finite() { x_norm.clamp(0.0, 1.0) } else { 0.5 };
+            let y = if y_norm.is_finite() { y_norm.clamp(0.0, 1.0) } else { 0.5 };
+            conn.prepare_cached(
                 "INSERT INTO asset_annotations (id, asset_id, x_norm, y_norm, content, color, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
                  ON CONFLICT(id) DO UPDATE SET
-                   x_norm = excluded.x_norm,
-                   y_norm = excluded.y_norm,
-                   content = excluded.content,
-                   color = excluded.color,
-                   updated_at = excluded.updated_at",
-                params![id, asset_id, x_norm, y_norm, content, color, ts],
-            )
-            .map_err(db_err)?;
+                   x_norm = excluded.x_norm, y_norm = excluded.y_norm,
+                   content = excluded.content, color = excluded.color, updated_at = excluded.updated_at",
+            )?
+            .execute(params![id, &target_asset, x, y, content, color, ts])?;
             write_claim_field(conn, "annotation", id, "__row", &op.hlc)?;
             Ok(ApplyOutcome::Applied)
         }
 
         OpKind::AnnotationDelete { id, .. } => {
-            if !can_claim_field(conn, "annotation", id, "__row", &op.hlc)? {
+            if is_tombstoned(conn, "annotation", id)? {
                 return Ok(ApplyOutcome::Skipped);
             }
-            conn.execute("DELETE FROM asset_annotations WHERE id = ?1", params![id])
-                .map_err(db_err)?;
-            write_claim_field(conn, "annotation", id, "__row", &op.hlc)?;
-            Ok(ApplyOutcome::Applied)
+            conn.execute("DELETE FROM asset_annotations WHERE id = ?1", params![id])?;
+            finalize_delete(conn, "annotation", id, id, "__row", &op.hlc)
         }
 
-        OpKind::PluginMetaSet {
-            asset_id,
-            plugin_id,
-            meta_key,
-            present,
-            meta_value,
-            num_value,
-        } => {
+        OpKind::PluginMetaSet { asset_id, plugin_id, meta_key, present, meta_value, num_value } => {
+            let target_asset = resolve_canonical_id(conn, "asset", asset_id)?;
             let field_key = format!("{plugin_id}\x1f{meta_key}");
-            if !can_claim_field(conn, "plugin_meta", asset_id, &field_key, &op.hlc)? {
+            if is_tombstoned(conn, "asset", &target_asset)?
+                || !can_claim_field(conn, "plugin_meta", &target_asset, &field_key, &op.hlc)?
+            {
                 return Ok(ApplyOutcome::Skipped);
             }
             if *present {
-                if !asset_exists(conn, asset_id)? {
-                    if has_entity_hlc(conn, "asset", asset_id, "__base")? {
-                        return Ok(ApplyOutcome::Skipped);
-                    }
-                    return Ok(ApplyOutcome::Deferred);
+                if let Some(out) = require_parent(conn, EntityTable::Assets, "asset", "__base", &target_asset)? {
+                    return Ok(out);
                 }
-                conn.execute(
+                conn.prepare_cached(
                     "INSERT INTO plugin_asset_meta (asset_id, plugin_id, meta_key, meta_value, num_value, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                      ON CONFLICT(asset_id, plugin_id, meta_key) DO UPDATE SET
-                       meta_value = excluded.meta_value,
-                       num_value = excluded.num_value,
-                       updated_at = excluded.updated_at",
-                    params![asset_id, plugin_id, meta_key, meta_value, num_value, ts],
-                )
-                .map_err(db_err)?;
+                       meta_value = excluded.meta_value, num_value = excluded.num_value, updated_at = excluded.updated_at",
+                )?
+                .execute(params![&target_asset, plugin_id, meta_key, meta_value, num_value, ts])?;
             } else {
-                conn.execute(
+                conn.prepare_cached(
                     "DELETE FROM plugin_asset_meta WHERE asset_id = ?1 AND plugin_id = ?2 AND meta_key = ?3",
-                    params![asset_id, plugin_id, meta_key],
-                )
-                .map_err(db_err)?;
+                )?
+                .execute(params![&target_asset, plugin_id, meta_key])?;
             }
-            write_claim_field(conn, "plugin_meta", asset_id, &field_key, &op.hlc)?;
+            write_claim_field(conn, "plugin_meta", &target_asset, &field_key, &op.hlc)?;
             Ok(ApplyOutcome::Applied)
         }
     }
 }
 
-/// 同路径冲突合并：将本地旧素材 `old_id` 的全部业务字段、色板、图钉批注、插件扩展元数据、
-/// 标签、文件夹、白板引用及字段级 HLC 水位无损迁移至远端权威 `new_id`，再安全清理 `old_id`。
-#[allow(clippy::too_many_arguments)]
+/// 同路径冲突无损迁移：保留 `old_id` 全部业务字段、子表与字段级 HLC 水位至 `new_id`，再清理 `old_id`。
 fn migrate_asset_by_path(
     conn: &Connection,
     managed_root_id: &str,
     old_id: &str,
     new_id: &str,
-    rel_path: &str,
-    file_name: &str,
-    ext: &str,
-    file_size: i64,
-    file_hash: &str,
-    natural_width: i64,
-    natural_height: i64,
-    aspect_ratio: f64,
-    color_mode: &str,
-    bit_depth: i64,
-    incoming_icc: Option<&str>,
-    incoming_hdr: &str,
-    imported_at: i64,
-    mtime_ms: i64,
+    a: &AssetBaseRef<'_>,
     ts: i64,
     hlc: &str,
 ) -> MiaoResult<()> {
-    let (
-        old_rating,
-        old_note,
-        old_url,
-        old_trashed,
-        old_trashed_at,
-        old_phash,
-        old_icc,
-        old_hdr,
-    ): (
-        i64,
-        String,
-        String,
-        i64,
-        Option<i64>,
-        Option<i64>,
-        Option<String>,
-        String,
-    ) = conn
-        .query_row(
-            "SELECT rating, note, source_url, is_trashed, trashed_at, phash, icc_profile, hdr_type
-             FROM assets WHERE id = ?1",
-            params![old_id],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                ))
-            },
-        )
-        .map_err(db_err)?;
+    let (old_rating, old_note, old_url, old_trashed, old_trashed_at, old_phash, old_icc, old_hdr): (
+        i64, String, String, i64, Option<i64>, Option<i64>, Option<String>, String,
+    ) = conn.query_row(
+        "SELECT rating, note, source_url, is_trashed, trashed_at, phash, icc_profile, hdr_type FROM assets WHERE id = ?1",
+        params![old_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+    )?;
 
-    let effective_icc = incoming_icc.or(old_icc.as_deref());
-    let effective_hdr = if incoming_hdr != "none" {
-        incoming_hdr
-    } else {
-        old_hdr.as_str()
-    };
+    let effective_icc = a.icc_profile.or(old_icc.as_deref());
+    let effective_hdr = if a.hdr_type != "none" { a.hdr_type } else { old_hdr.as_str() };
 
-    let tmp_rel = format!("__merge_tmp__{old_id}");
-    conn.execute(
-        "UPDATE assets SET rel_path = ?2 WHERE id = ?1",
-        params![old_id, tmp_rel],
-    )
-    .map_err(db_err)?;
-
+    conn.execute("UPDATE assets SET rel_path = ?2 WHERE id = ?1", params![old_id, format!("__merge_tmp__{old_id}")])?;
     conn.execute(
         "INSERT INTO assets
            (id, root_id, rel_path, file_name, ext, file_size, file_hash, phash,
@@ -1025,99 +844,58 @@ fn migrate_asset_by_path(
             icc_profile, hdr_type,
             rating, note, source_url, is_offline, is_trashed, trashed_at,
             imported_at, mtime_ms, updated_at, hlc_ts)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                 ?9, ?10, ?11, ?12, ?13,
-                 ?14, ?15,
-                 ?16, ?17, ?18, 0, ?19, ?20,
-                 ?21, ?22, ?23, ?24)",
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,0,?19,?20,?21,?22,?23,?24)",
         params![
-            new_id,
-            managed_root_id,
-            rel_path,
-            file_name,
-            ext,
-            file_size,
-            file_hash,
-            old_phash,
-            natural_width,
-            natural_height,
-            aspect_ratio,
-            color_mode,
-            bit_depth,
-            effective_icc,
-            effective_hdr,
-            old_rating,
-            old_note,
-            old_url,
-            old_trashed,
-            old_trashed_at,
-            imported_at,
-            mtime_ms,
-            ts,
-            hlc,
+            new_id, managed_root_id, a.rel_path, a.file_name, a.ext, a.file_size, a.file_hash, old_phash,
+            a.natural_width, a.natural_height, a.aspect_ratio, a.color_mode, a.bit_depth,
+            effective_icc, effective_hdr,
+            old_rating, old_note, old_url, old_trashed, old_trashed_at,
+            a.imported_at, a.mtime_ms, ts, hlc,
         ],
-    )
-    .map_err(db_err)?;
+    )?;
 
-    // 完整迁移全部子表，防止 DELETE FROM assets 触发 ON DELETE CASCADE 丢失数据
-    conn.execute(
-        "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id, added_at)
-         SELECT ?1, tag_id, added_at FROM asset_tags WHERE asset_id = ?2",
-        params![new_id, old_id],
-    )
-    .map_err(db_err)?;
-    conn.execute(
-        "INSERT OR IGNORE INTO asset_folders (asset_id, folder_id, added_at)
-         SELECT ?1, folder_id, added_at FROM asset_folders WHERE asset_id = ?2",
-        params![new_id, old_id],
-    )
-    .map_err(db_err)?;
-    conn.execute(
-        "INSERT OR IGNORE INTO asset_colors (asset_id, rank, hex, lab_l, lab_a, lab_b, ratio)
-         SELECT ?1, rank, hex, lab_l, lab_a, lab_b, ratio FROM asset_colors WHERE asset_id = ?2",
-        params![new_id, old_id],
-    )
-    .map_err(db_err)?;
-    conn.execute(
+    for sql in [
+        "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id, added_at) SELECT ?1, tag_id, added_at FROM asset_tags WHERE asset_id = ?2",
+        "INSERT OR IGNORE INTO asset_folders (asset_id, folder_id, added_at) SELECT ?1, folder_id, added_at FROM asset_folders WHERE asset_id = ?2",
+        "INSERT OR IGNORE INTO asset_colors (asset_id, rank, hex, lab_l, lab_a, lab_b, ratio) SELECT ?1, rank, hex, lab_l, lab_a, lab_b, ratio FROM asset_colors WHERE asset_id = ?2",
         "UPDATE asset_annotations SET asset_id = ?1 WHERE asset_id = ?2",
-        params![new_id, old_id],
-    )
-    .map_err(db_err)?;
-    conn.execute(
-        "INSERT OR IGNORE INTO plugin_asset_meta (asset_id, plugin_id, meta_key, meta_value, num_value, updated_at)
-         SELECT ?1, plugin_id, meta_key, meta_value, num_value, updated_at
-         FROM plugin_asset_meta WHERE asset_id = ?2",
-        params![new_id, old_id],
-    )
-    .map_err(db_err)?;
-    conn.execute(
+        "INSERT OR IGNORE INTO plugin_asset_meta (asset_id, plugin_id, meta_key, meta_value, num_value, updated_at) SELECT ?1, plugin_id, meta_key, meta_value, num_value, updated_at FROM plugin_asset_meta WHERE asset_id = ?2",
         "UPDATE board_nodes SET asset_id = ?1 WHERE asset_id = ?2",
-        params![new_id, old_id],
-    )
-    .map_err(db_err)?;
-
-    // 迁移旧素材的字段级 LWW 水位与插件元数据水位（保留较大 HLC）
-    conn.execute(
         "INSERT INTO sync_field_hlc (entity_type, entity_id, field_name, hlc_ts)
-         SELECT entity_type, ?1, field_name, hlc_ts
-         FROM sync_field_hlc
+         SELECT entity_type, ?1, field_name, hlc_ts FROM sync_field_hlc
          WHERE entity_type IN ('asset', 'plugin_meta') AND entity_id = ?2 AND field_name != '__base'
          ON CONFLICT(entity_type, entity_id, field_name) DO UPDATE SET
-           hlc_ts = CASE WHEN excluded.hlc_ts > sync_field_hlc.hlc_ts
-                         THEN excluded.hlc_ts ELSE sync_field_hlc.hlc_ts END",
-        params![new_id, old_id],
-    )
-    .map_err(db_err)?;
+           hlc_ts = CASE WHEN excluded.hlc_ts > sync_field_hlc.hlc_ts THEN excluded.hlc_ts ELSE sync_field_hlc.hlc_ts END",
+    ] {
+        conn.execute(sql, params![new_id, old_id])?;
+    }
 
-    // 必须先按 rowid 删除 FTS，再删旧 assets 行
     crate::db::fts::delete_row(conn, old_id)?;
-    conn.execute("DELETE FROM assets WHERE id = ?1", params![old_id])
-        .map_err(db_err)?;
+    conn.execute("DELETE FROM assets WHERE id = ?1", params![old_id])?;
     crate::color::index::invalidate_conn(conn);
     Ok(())
 }
 
-/// 批量按 HLC 全序合并远端 OpLog（带前向漂移过滤、多轮外键收敛与持久化延迟重试队列）。
+fn enqueue_with_drift_check(
+    op: OpEntry,
+    retries: i64,
+    clock: &mut HlcClock,
+    now_ms: u64,
+    ready: &mut Vec<(OpEntry, i64)>,
+    future: &mut Vec<(OpEntry, i64)>,
+) {
+    let Ok(parsed) = op.hlc.parse::<HlcTimestamp>() else {
+        return;
+    };
+    if parsed.is_within_drift(now_ms) {
+        clock.receive(&parsed, now_ms);
+        ready.push((op, retries));
+    } else if now_ms > 0 && parsed.physical_ms <= now_ms.saturating_add(MAX_DEFER_FUTURE_MS) {
+        future.push((op, retries));
+    }
+}
+
+/// 批量按 HLC 全序合并远端 OpLog（前向漂移过滤 + 64 轮 FK 不动点收敛 + 延迟队列落盘）。
 pub fn apply_remote_batch(
     conn: &Connection,
     target_root_id: &str,
@@ -1125,43 +903,27 @@ pub fn apply_remote_batch(
     clock: &mut HlcClock,
     now_ms: u64,
 ) -> MiaoResult<u32> {
-    // 1. 取出历史延迟队列中的待重试操作
-    let mut queue: Vec<(OpEntry, i64)> = {
-        let mut stmt = conn
-            .prepare("SELECT op_json, retries FROM sync_deferred_ops ORDER BY hlc ASC")
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-            .map_err(db_err)?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (json_str, retries) = row.map_err(db_err)?;
+    let mut ready_queue = Vec::new();
+    let mut future_deferred = Vec::new();
+    {
+        let mut stmt = conn.prepare("SELECT op_json, retries FROM sync_deferred_ops ORDER BY hlc ASC")?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (json_str, retries) = row?;
             if let Ok(op) = serde_json::from_str::<OpEntry>(&json_str) {
-                out.push((op, retries));
+                enqueue_with_drift_check(op, retries, clock, now_ms, &mut ready_queue, &mut future_deferred);
             }
         }
-        out
-    };
-    conn.execute("DELETE FROM sync_deferred_ops", [])
-        .map_err(db_err)?;
-
-    // 2. 过滤超过前向时钟漂移上限的异常远端操作，防止误设未来时间的设备永久锁死 LWW 字段
-    for op in incoming_ops {
-        if let Ok(parsed) = op.hlc.parse::<HlcTimestamp>() {
-            if !parsed.is_within_drift(now_ms) {
-                continue;
-            }
-            clock.receive(&parsed, now_ms);
-        }
-        queue.push((op, 0));
     }
+    conn.execute("DELETE FROM sync_deferred_ops", [])?;
 
-    queue.sort_by(|a, b| HlcTimestamp::compare_canonical(&a.0.hlc, &b.0.hlc));
+    for op in incoming_ops {
+        enqueue_with_drift_check(op, 0, clock, now_ms, &mut ready_queue, &mut future_deferred);
+    }
+    ready_queue.sort_by(|a, b| HlcTimestamp::compare_canonical(&a.0.hlc, &b.0.hlc));
 
-    // 3. 多轮收敛（最多 4 轮），解决同批次乱序父子外键依赖（如子文件夹先于父文件夹、标签先于素材）
     let mut total_applied = 0u32;
-    let mut pending = queue;
-    for _pass in 0..4 {
+    let mut pending = ready_queue;
+    for _ in 0..MAX_CONVERGENCE_PASSES {
         if pending.is_empty() {
             break;
         }
@@ -1174,9 +936,7 @@ pub fn apply_remote_batch(
                     total_applied += 1;
                 }
                 ApplyOutcome::Skipped => {}
-                ApplyOutcome::Deferred => {
-                    next_pending.push((op, retries));
-                }
+                ApplyOutcome::Deferred => next_pending.push((op, retries)),
             }
         }
         pending = next_pending;
@@ -1185,22 +945,17 @@ pub fn apply_remote_batch(
         }
     }
 
-    // 4. 仍因跨分片乱序缺父实体的操作落盘 `sync_deferred_ops`（水位未燃烧，下次拉到父分片自动回放）
-    if !pending.is_empty() {
-        let mut ins = conn
-            .prepare(
-                "INSERT OR REPLACE INTO sync_deferred_ops (op_id, hlc, op_json, retries)
-                 VALUES (?1, ?2, ?3, ?4)",
-            )
-            .map_err(db_err)?;
-        for (op, retries) in pending {
-            let next_retry = retries + 1;
-            if next_retry > MAX_DEFERRED_RETRIES {
-                continue;
-            }
+    if !pending.is_empty() || !future_deferred.is_empty() {
+        let mut ins = conn.prepare(
+            "INSERT OR REPLACE INTO sync_deferred_ops (op_id, hlc, op_json, retries) VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        let to_save = pending
+            .into_iter()
+            .filter_map(|(op, r)| (r + 1 <= MAX_DEFERRED_RETRIES).then_some((op, r + 1)))
+            .chain(future_deferred);
+        for (op, retries) in to_save {
             if let Ok(json_str) = serde_json::to_string(&op) {
-                ins.execute(params![op.op_id, op.hlc, json_str, next_retry])
-                    .map_err(db_err)?;
+                ins.execute(params![op.op_id, op.hlc, json_str, retries])?;
             }
         }
     }

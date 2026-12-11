@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/miaopic-codec-abi",
+    "crates/miaopic-codec-reference",
     "crates/miaopic-core",
     "crates/miaopic-ffi",
     "crates/miaopic-plugin-sdk",
@@ -18,10 +20,51 @@ opt-level = 3
 opt-level = 2
 
 [profile.release]
-lto = "thin"
-opt-level = 3
+# 容器解析、FFI 胶水与任务调度追求最小机器码体积；
+# 保留默认 panic = "unwind" 确保 miaopic-ffi / ThumbScheduler 的 catch_unwind 防崩溃隔离有效。
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
 
+# 仅对像素编解码、色彩矩阵、矢量光栅化与缩放核心单独开启最高 SIMD 自动向量化
+[profile.release.package.png]
+opt-level = 3
+[profile.release.package.fdeflate]
+opt-level = 3
+[profile.release.package.zune-jpeg]
+opt-level = 3
+[profile.release.package.jpeg-encoder]
+opt-level = 3
+[profile.release.package.ultrahdr-core]
+opt-level = 3
+[profile.release.package.image-webp]
+opt-level = 3
+[profile.release.package.tiff]
+opt-level = 3
+[profile.release.package.fast_image_resize]
+opt-level = 3
+[profile.release.package.moxcms]
+opt-level = 3
+[profile.release.package.resvg]
+opt-level = 3
+[profile.release.package.hayro]
+opt-level = 3
+[profile.release.package.webp]
+opt-level = 3
+[profile.release.package.rav1d]
+opt-level = 3
+[profile.release.package.avif-decode]
+opt-level = 3
+[profile.release.package.yuv]
+opt-level = 3
+[profile.release.package.jxl-oxide]
+opt-level = 3
+[profile.release.package.jxl-render]
+opt-level = 3
+[profile.release.package.exr]
+opt-level = 3
+[profile.release.package.rawler]
+opt-level = 3
 [profile.release.package.miaopic-installer]
 opt-level = "z"

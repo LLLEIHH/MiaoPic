@@ -631,3 +631,298 @@ fn local_watermarks_protect_newer_local_ops_against_stale_remote_ops() {
         assert!(!applied, "较旧远端 op {:?} 不得穿透本地水位", stale.kind);
     }
 }
+
+#[test]
+fn sync_rejects_path_traversal_and_absolute_rel_paths() {
+    let tmp = TempDir::new().unwrap();
+    let (session, root_id) = setup_managed_db(tmp.path(), "traversal_guard");
+    let conn = session.db().conn();
+
+    for bad in [
+        "../secret.txt",
+        "images/../../evil.png",
+        "/etc/passwd",
+        r"C:\Windows\win.ini",
+        r"images\..\escape.png",
+        "",
+        "images/./a.png",
+        "images//a.png",
+    ] {
+        assert!(
+            super::validate_safe_rel_path(bad).is_err(),
+            "应拒绝非法同步 rel_path: {bad:?}"
+        );
+        let op = OpEntry {
+            op_id: "bad_path".into(),
+            hlc: "9999999999999-000001-dev".into(),
+            device_id: "dev".into(),
+            kind: OpKind::AssetUpsert {
+                id: "a_evil".into(),
+                rel_path: bad.into(),
+                file_name: "evil.png".into(),
+                ext: "png".into(),
+                file_size: 10,
+                file_hash: "h".into(),
+                natural_width: 10,
+                natural_height: 10,
+                aspect_ratio: 1.0,
+                color_mode: "RGB".into(),
+                bit_depth: 8,
+                icc_profile: None,
+                hdr_type: "none".into(),
+                imported_at: 1,
+                mtime_ms: 1,
+            },
+        };
+        assert!(
+            apply_op(conn, &root_id, &op).is_err(),
+            "apply_op 必须拒绝非法 rel_path: {bad:?}"
+        );
+    }
+
+    assert!(super::validate_safe_rel_path("images/ab/sample.png").is_ok());
+}
+
+#[test]
+fn delete_wins_tombstone_is_commutative_regardless_of_delivery_order() {
+    let make_upsert = |hlc: &str| OpEntry {
+        op_id: "op_up".into(),
+        hlc: hlc.into(),
+        device_id: "dev_a".into(),
+        kind: OpKind::AssetUpsert {
+            id: "a_dw".into(),
+            rel_path: "images/dw.png".into(),
+            file_name: "dw.png".into(),
+            ext: "png".into(),
+            file_size: 100,
+            file_hash: "a".repeat(64),
+            natural_width: 100,
+            natural_height: 100,
+            aspect_ratio: 1.0,
+            color_mode: "RGB".into(),
+            bit_depth: 8,
+            icc_profile: None,
+            hdr_type: "none".into(),
+            imported_at: 100,
+            mtime_ms: 100,
+        },
+    };
+    let make_delete = |hlc: &str| OpEntry {
+        op_id: "op_del".into(),
+        hlc: hlc.into(),
+        device_id: "dev_b".into(),
+        kind: OpKind::AssetDelete { id: "a_dw".into() },
+    };
+
+    let hlc_del = HlcTimestamp::new(2000, 0, "dev_b").to_canonical();
+    let hlc_later_up = HlcTimestamp::new(3000, 0, "dev_a").to_canonical();
+
+    let now_ms = 5_000u64;
+    // 顺序 1：先 Upsert@3000 再 Delete@2000
+    let tmp1 = TempDir::new().unwrap();
+    let (s1, r1) = setup_managed_db(tmp1.path(), "dw1");
+    ensure_sync_tables(s1.db().conn()).unwrap();
+    let mut c1 = HlcClock::new("dev_local");
+    apply_remote_batch(s1.db().conn(), &r1, vec![make_upsert(&hlc_later_up)], &mut c1, now_ms).unwrap();
+    apply_remote_batch(s1.db().conn(), &r1, vec![make_delete(&hlc_del)], &mut c1, now_ms).unwrap();
+
+    // 顺序 2：先 Delete@2000 再 Upsert@3000
+    let tmp2 = TempDir::new().unwrap();
+    let (s2, r2) = setup_managed_db(tmp2.path(), "dw2");
+    ensure_sync_tables(s2.db().conn()).unwrap();
+    let mut c2 = HlcClock::new("dev_local");
+    apply_remote_batch(s2.db().conn(), &r2, vec![make_delete(&hlc_del)], &mut c2, now_ms).unwrap();
+    apply_remote_batch(s2.db().conn(), &r2, vec![make_upsert(&hlc_later_up)], &mut c2, now_ms).unwrap();
+
+    for s in [&s1, &s2] {
+        let cnt: i64 = s
+            .db()
+            .conn()
+            .query_row("SELECT COUNT(*) FROM assets WHERE id = 'a_dw'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 0, "Delete-Wins 墓碑在任意投递顺序下都必须收敛为已删除");
+    }
+}
+
+#[test]
+fn same_path_concurrent_ids_converge_deterministically_with_alias() {
+    let make_upsert = |id: &str, hlc: &str, dev: &str| OpEntry {
+        op_id: format!("op_{id}"),
+        hlc: hlc.into(),
+        device_id: dev.into(),
+        kind: OpKind::AssetUpsert {
+            id: id.into(),
+            rel_path: "images/same.png".into(),
+            file_name: "same.png".into(),
+            ext: "png".into(),
+            file_size: 256,
+            file_hash: "b".repeat(64),
+            natural_width: 64,
+            natural_height: 64,
+            aspect_ratio: 1.0,
+            color_mode: "RGB".into(),
+            bit_depth: 8,
+            icc_profile: None,
+            hdr_type: "none".into(),
+            imported_at: 100,
+            mtime_ms: 100,
+        },
+    };
+    let op_a = make_upsert("asset_aaa", &HlcTimestamp::new(1000, 0, "dev_a").to_canonical(), "dev_a");
+    let op_z = make_upsert("asset_zzz", &HlcTimestamp::new(1000, 0, "dev_b").to_canonical(), "dev_b");
+    let op_rate_z = OpEntry {
+        op_id: "op_rate_z".into(),
+        hlc: HlcTimestamp::new(1500, 0, "dev_b").to_canonical(),
+        device_id: "dev_b".into(),
+        kind: OpKind::AssetSetField {
+            asset_id: "asset_zzz".into(),
+            change: AssetFieldValue::Rating(4),
+        },
+    };
+    let now_ms = 5_000u64;
+
+    // 设备 1：先收 asset_aaa 再收 asset_zzz 与指向 loser 的改星标操作
+    let tmp1 = TempDir::new().unwrap();
+    let (s1, r1) = setup_managed_db(tmp1.path(), "conv1");
+    ensure_sync_tables(s1.db().conn()).unwrap();
+    let mut c1 = HlcClock::new("dev_1");
+    apply_remote_batch(
+        s1.db().conn(),
+        &r1,
+        vec![op_a.clone(), op_z.clone(), op_rate_z.clone()],
+        &mut c1,
+        now_ms,
+    )
+    .unwrap();
+
+    // 设备 2：先收 asset_zzz 再收 asset_aaa 与改星标操作
+    let tmp2 = TempDir::new().unwrap();
+    let (s2, r2) = setup_managed_db(tmp2.path(), "conv2");
+    ensure_sync_tables(s2.db().conn()).unwrap();
+    let mut c2 = HlcClock::new("dev_2");
+    apply_remote_batch(s2.db().conn(), &r2, vec![op_z, op_a, op_rate_z], &mut c2, now_ms).unwrap();
+
+    for s in [&s1, &s2] {
+        let (id, rating): (String, i64) = s
+            .db()
+            .conn()
+            .query_row(
+                "SELECT id, rating FROM assets WHERE rel_path = 'images/same.png'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(id, "asset_aaa", "同路径并发冲突必须按字典序确定性收敛至 min(id)");
+        assert_eq!(rating, 4, "指向败者 ID 的后续字段操作必须通过 sync_id_aliases 路由到胜者");
+    }
+}
+
+#[test]
+fn cas_rejects_hash_mismatch_and_overwrites_stale_local_file() {
+    let tmp = TempDir::new().unwrap();
+    let remote_dir = tmp.path().join("remote");
+    let backend = FsSyncBackend::new(&remote_dir).unwrap();
+
+    let good_bytes = b"fresh-v2-image-content";
+    let stale_bytes = b"stale-v1-image-content";
+    let good_hash = blake3::hash(good_bytes).to_hex().to_string();
+
+    let local_path = tmp.path().join("asset.png");
+    fs::write(&local_path, stale_bytes).unwrap();
+
+    // 1) 本地字节与声明的 file_hash 不符 -> 拒绝上传，避免毒化 CAS 不可变键
+    let uploaded_bad = super::cas::upload_blob_if_missing(&backend, &good_hash, "png", &local_path).unwrap();
+    assert!(!uploaded_bad, "本地文件哈希失配时绝不允许上传毒化远端 CAS");
+
+    // 2) 合法文件正常上传至 CAS
+    let src_good = tmp.path().join("good_src.png");
+    fs::write(&src_good, good_bytes).unwrap();
+    let uploaded_ok = super::cas::upload_blob_if_missing(&backend, &good_hash, "png", &src_good).unwrap();
+    assert!(uploaded_ok);
+
+    // 3) 本地存在陈旧同名文件时，download_blob_on_demand 不得盲目短路，必须原子覆盖为最新内容
+    let downloaded = super::cas::download_blob_on_demand(&backend, &good_hash, "png", &local_path).unwrap();
+    assert!(downloaded, "本地文件哈希与期望不符时必须下载覆盖");
+    assert_eq!(fs::read(&local_path).unwrap(), good_bytes);
+
+    // 4) 再次下载因哈希已匹配应 0 I/O 短路
+    let downloaded_again =
+        super::cas::download_blob_on_demand(&backend, &good_hash, "png", &local_path).unwrap();
+    assert!(!downloaded_again);
+}
+
+#[test]
+fn malformed_hlc_rejected_and_near_future_drift_is_deferred() {
+    let tmp = TempDir::new().unwrap();
+    let (session, root_id) = setup_managed_db(tmp.path(), "hlc_guard");
+    let conn = session.db().conn();
+    ensure_sync_tables(conn).unwrap();
+    let mut clock = HlcClock::new("dev_local");
+
+    // 畸形 HLC "zzzz" 不得作为高水位覆盖本地数据
+    let bad_hlc_op = OpEntry {
+        op_id: "op_bad_hlc".into(),
+        hlc: "zzzz-not-an-hlc".into(),
+        device_id: "dev_rogue".into(),
+        kind: OpKind::AssetUpsert {
+            id: "a_bad".into(),
+            rel_path: "images/bad.png".into(),
+            file_name: "bad.png".into(),
+            ext: "png".into(),
+            file_size: 10,
+            file_hash: "d".repeat(64),
+            natural_width: 10,
+            natural_height: 10,
+            aspect_ratio: 1.0,
+            color_mode: "RGB".into(),
+            bit_depth: 8,
+            icc_profile: None,
+            hdr_type: "none".into(),
+            imported_at: 1,
+            mtime_ms: 1,
+        },
+    };
+    // 适度未来偏差（+10 分钟，在 5m..24h 窗口内）：应暂存至 sync_deferred_ops 而非丢弃
+    let future_ms = system_now_ms() + MAX_FUTURE_DRIFT_MS + 300_000;
+    let drift_op = OpEntry {
+        op_id: "op_drift".into(),
+        hlc: HlcTimestamp::new(future_ms, 0, "dev_ahead").to_canonical(),
+        device_id: "dev_ahead".into(),
+        kind: OpKind::AssetUpsert {
+            id: "a_future".into(),
+            rel_path: "images/future.png".into(),
+            file_name: "future.png".into(),
+            ext: "png".into(),
+            file_size: 10,
+            file_hash: "e".repeat(64),
+            natural_width: 10,
+            natural_height: 10,
+            aspect_ratio: 1.0,
+            color_mode: "RGB".into(),
+            bit_depth: 8,
+            icc_profile: None,
+            hdr_type: "none".into(),
+            imported_at: 1,
+            mtime_ms: 1,
+        },
+    };
+
+    let now_ms = system_now_ms();
+    let applied =
+        apply_remote_batch(conn, &root_id, vec![bad_hlc_op, drift_op], &mut clock, now_ms).unwrap();
+    assert_eq!(applied, 0, "畸形 HLC 应被拒绝，未来偏差 op 应进入延迟队列");
+
+    let bad_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM assets WHERE id = 'a_bad'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(bad_cnt, 0);
+
+    let deferred_cnt: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sync_deferred_ops WHERE op_id = 'op_drift'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(deferred_cnt, 1, "10 分钟时钟偏差操作应落入 sync_deferred_ops 等待追上");
+}

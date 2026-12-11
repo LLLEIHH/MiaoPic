@@ -20,6 +20,15 @@ layout(std140, binding = 0) uniform buf {
     float btKs;
     float btHeadroom;
     vec4 solidColor;
+    int inputColorSpace;
+    int lutEnabled;
+    int inputMode;
+    int basePrimaries;
+    vec4 gainMapMin;
+    vec4 gainMapMax;
+    vec4 gainMapGamma;
+    vec4 gainMapOffsetSdr;
+    vec4 gainMapOffsetHdr;
 };
 
 void main() {

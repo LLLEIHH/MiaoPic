@@ -8,6 +8,7 @@
 #include <QUrl>
 
 #include "bridge/SafeCallbackRegistry.h"
+#include "controllers/ControllerCommon.h"
 
 namespace miaopic {
 
@@ -42,8 +43,7 @@ public:
     explicit ImportController(QObject* parent);
     ~ImportController() override = default;
 
-    static void setSingletonInstance(ImportController* instance);
-    static ImportController* create(QQmlEngine* qmlEngine, QJSEngine* jsEngine);
+    MIAOPIC_QML_SINGLETON(ImportController);
 
     void initialize(EngineController* engineCtrl, LibraryController* libraryCtrl,
                     AppShellController* shellCtrl);
@@ -91,16 +91,20 @@ signals:
     void indexedDuplicateImportConfirmRequested(const QVariantMap& plan);
 
 private:
+    void beginImportProgress(const QString& initialLabel);
+    void failImportTask(const QString& toastPrefix, const FfiCallResult& res);
+    template <typename SubmitFn, typename OkFn>
+    void submitImportTask(const QString& initialLabel, const QString& errPrefix,
+                          SubmitFn&& submitFn, OkFn&& onOk);
     void startBatchImport(const QStringList& cleanPaths, const QString& effectiveMode,
                           const QString& effectiveFolder, bool preserveFolderStructure,
                           const QString& expandFolderAfter,
                           const QString& duplicatePolicyOverride = QString());
     static void onProgressEventStatic(const char* eventType, const char* payloadJson,
-                                      void* userData);
+                                      void* userData) noexcept;
     void handleProgressOnGui(const QByteArray& payloadJsonUtf8);
     bool ensureWritableLibrary();
     void showToast(const QString& msg, const QString& tone = QStringLiteral("info"));
-    static QString toLocalPath(const QString& raw);
 
     EngineController* m_engineCtrl = nullptr;
     LibraryController* m_libraryCtrl = nullptr;
@@ -125,8 +129,6 @@ private:
     QString m_pendingIndexedMode;
     QString m_pendingIndexedFolder;
     SafeEventHandle m_progressEventHandle;
-
-    static ImportController* s_instance;
 };
 
 }  // namespace miaopic

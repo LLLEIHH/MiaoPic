@@ -7,7 +7,6 @@ import MiaoPic
 MModal {
     id: actionModal
 
-    // "createFolder" | "renameFolder" | "renameTag" | "createSmartFolder" | "renameSmartFolder"
     property string actionMode: "createFolder"
     property string targetId: ""
     property var pendingAssetIds: []
@@ -15,6 +14,15 @@ MModal {
     property string initialQuery: ""
 
     readonly property bool isSmartCreate: actionModal.actionMode === "createSmartFolder"
+    readonly property var titleMap: ({
+        renameFolder: "重命名文件夹",
+        renameTag: "重命名标签",
+        createSmartFolder: "保存为智能文件夹",
+        renameSmartFolder: "重命名智能文件夹",
+        createBoard: "新建白板",
+        createBoardWithAssets: "新建白板",
+        renameBoard: "重命名自由白板"
+    })
 
     function openCreateBoardWithAssets(ids: var): void {
         actionModal.pendingAssetIds = ids || []
@@ -29,161 +37,59 @@ MModal {
         nameInput.text = initialText
         queryInput.text = queryText || ""
         actionModal.open = true
-        nameInput.forceActiveFocus()
+        nameInput.forceInputFocus()
         nameInput.selectAll()
     }
 
     function submit(): void {
-        const val = nameInput.text.trim()
+        const val = nameInput.text.trim(), m = actionModal.actionMode, tid = actionModal.targetId
         if (val.length === 0) return
-        if (actionModal.actionMode === "createFolder") {
-            OrganizeController.createFolder(actionModal.targetId, val)
-        } else if (actionModal.actionMode === "renameFolder") {
-            OrganizeController.renameFolder(actionModal.targetId, val)
-        } else if (actionModal.actionMode === "renameTag") {
-            OrganizeController.renameTag(actionModal.targetId, val)
-        } else if (actionModal.actionMode === "createSmartFolder") {
+        if (m === "createFolder") OrganizeController.createFolder(tid, val)
+        else if (m === "renameFolder") OrganizeController.renameFolder(tid, val)
+        else if (m === "renameTag") OrganizeController.renameTag(tid, val)
+        else if (m === "createSmartFolder") {
             const q = queryInput.text.trim()
             if (q.length === 0) return
             SearchController.createSmartFolder(val, q)
-        } else if (actionModal.actionMode === "renameSmartFolder") {
-            SearchController.renameSmartFolder(actionModal.targetId, val)
-        } else if (actionModal.actionMode === "createBoard") {
-            AppShellController.activePage = "board"
-            BoardController.createBoard(val, "dots", true)
-        } else if (actionModal.actionMode === "createBoardWithAssets") {
-            AssetContextController.createBoardAndSendAssets(val, actionModal.pendingAssetIds)
-        } else if (actionModal.actionMode === "renameBoard") {
-            BoardController.renameBoard(actionModal.targetId, val)
-        }
+        } else if (m === "renameSmartFolder") SearchController.renameSmartFolder(tid, val)
+        else if (m === "createBoard") { AppShellController.activePage = "board"; BoardController.createBoard(val, "dots", true) }
+        else if (m === "createBoardWithAssets") AssetContextController.createBoardAndSendAssets(val, actionModal.pendingAssetIds)
+        else if (m === "renameBoard") BoardController.renameBoard(tid, val)
         actionModal.open = false
         actionModal.closed()
     }
 
-    title: {
-        if (actionMode === "renameFolder") return "重命名文件夹"
-        if (actionMode === "renameTag") return "重命名标签"
-        if (actionMode === "createSmartFolder") return "保存为智能文件夹"
-        if (actionMode === "renameSmartFolder") return "重命名智能文件夹"
-        if (actionMode === "createBoard" || actionMode === "createBoardWithAssets") return "新建白板"
-        if (actionMode === "renameBoard") return "重命名自由白板"
-        return targetId.length > 0 ? "新建子文件夹" : "新建文件夹"
-    }
+    title: actionModal.titleMap[actionModal.actionMode] || (actionModal.targetId.length > 0 ? "新建子文件夹" : "新建文件夹")
     dialogWidth: isSmartCreate ? 420 : 380
 
     ColumnLayout {
-        Layout.fillWidth: true
-        spacing: 8
+        Layout.fillWidth: true; spacing: 8
 
-        MText {
+        MText { visible: actionModal.isSmartCreate; text: "名称"; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
+        MTextField {
+            id: nameInput
+            placeholder: actionModal.isSmartCreate ? "例如：高星暖黄海报..." : "输入名称..."
+            onAccepted: actionModal.submit()
+        }
+
+        MText { visible: actionModal.isSmartCreate; text: "检索指令（Omni-Bar 语法，如 A/C=暖黄 W+2000 *+4）"; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
+        MTextField {
+            id: queryInput
             visible: actionModal.isSmartCreate
-            text: "名称"
-            color: Theme.textSecondary
+            monospace: true
             fontSize: Theme.fontSizeXs
-        }
-
-        Rectangle {
-            Layout.fillWidth: true
-            implicitHeight: Theme.controlHeight
-            radius: Theme.radiusSm
-            color: Theme.bgElevated
-            border.width: 1
-            border.color: nameInput.activeFocus ? Theme.accent : Theme.borderSubtle
-
-            TextInput {
-                id: nameInput
-                anchors.fill: parent
-                anchors.leftMargin: 8
-                anchors.rightMargin: 8
-                verticalAlignment: TextInput.AlignVCenter
-                color: Theme.textPrimary
-                selectionColor: Theme.textSelectionBg
-                selectedTextColor: Theme.textSelectionFg
-                selectByMouse: true
-                font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontSizeSm
-                font.hintingPreference: Font.PreferNoHinting
-                font.variableAxes: Theme.fontAxesRegular
-                clip: true
-                onAccepted: actionModal.submit()
-
-                MText {
-                    anchors.verticalCenter: parent.verticalCenter
-                    visible: nameInput.text.length === 0
-                    text: actionModal.isSmartCreate ? "例如：高星暖黄海报..." : "输入名称..."
-                    color: Theme.textMuted
-                    fontSize: Theme.fontSizeSm
-                }
-            }
-        }
-
-        MText {
-            visible: actionModal.isSmartCreate
-            text: "检索指令（Omni-Bar 语法，如 A/C=暖黄 W+2000 *+4）"
-            color: Theme.textSecondary
-            fontSize: Theme.fontSizeXs
-        }
-
-        Rectangle {
-            visible: actionModal.isSmartCreate
-            Layout.fillWidth: true
-            implicitHeight: Theme.controlHeight
-            radius: Theme.radiusSm
-            color: Theme.bgElevated
-            border.width: 1
-            border.color: queryInput.activeFocus ? Theme.accent : Theme.borderSubtle
-
-            TextInput {
-                id: queryInput
-                anchors.fill: parent
-                anchors.leftMargin: 8
-                anchors.rightMargin: 8
-                verticalAlignment: TextInput.AlignVCenter
-                color: Theme.textPrimary
-                selectionColor: Theme.textSelectionBg
-                selectedTextColor: Theme.textSelectionFg
-                selectByMouse: true
-                font.family: Theme.monoFamily
-                font.pixelSize: Theme.fontSizeXs
-                font.hintingPreference: Font.PreferNoHinting
-                font.variableAxes: Theme.fontAxesRegular
-                clip: true
-                onAccepted: actionModal.submit()
-
-                MText {
-                    anchors.verticalCenter: parent.verticalCenter
-                    visible: queryInput.text.length === 0
-                    text: "输入指令规则..."
-                    color: Theme.textMuted
-                    fontSize: Theme.fontSizeXs
-                }
-            }
+            placeholder: "输入指令规则..."
+            onAccepted: actionModal.submit()
         }
     }
 
     RowLayout {
-        Layout.fillWidth: true
-        Layout.topMargin: 4
-        spacing: 8
-
+        Layout.fillWidth: true; Layout.topMargin: 4; spacing: 8
         Item { Layout.fillWidth: true }
-
+        MButton { text: "取消"; compact: true; variant: "ghost"; onClicked: { actionModal.open = false; actionModal.closed() } }
         MButton {
-            text: "取消"
-            compact: true
-            variant: "ghost"
-            onClicked: {
-                actionModal.open = false
-                actionModal.closed()
-            }
-        }
-
-        MButton {
-            text: "确定"
-            compact: true
-            variant: "primary"
-            enabled: nameInput.text.trim().length > 0
-                && (!actionModal.isSmartCreate || queryInput.text.trim().length > 0)
+            text: "确定"; compact: true; variant: "primary"
+            enabled: nameInput.text.trim().length > 0 && (!actionModal.isSmartCreate || queryInput.text.trim().length > 0)
             onClicked: actionModal.submit()
         }
     }

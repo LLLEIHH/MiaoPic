@@ -1,5 +1,7 @@
 #include "app/AppCoordinator.h"
 
+#include "providers/ColorLutImageProvider.h"
+
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
@@ -28,6 +30,7 @@ AppCoordinator::AppCoordinator(QObject* parent)
     : QObject(parent),
       m_appShellController(nullptr),
       m_hdrDisplayMonitor(nullptr),
+      m_colorController(nullptr),
       m_engineController(nullptr),
       m_mediaLabController(nullptr),
       m_libraryController(nullptr),
@@ -55,7 +58,7 @@ AppCoordinator::AppCoordinator(QObject* parent)
 AppCoordinator::~AppCoordinator() {
     teardown();
     if (m_singletonsRegistered) {
-        resetSingletons();
+        bindSingletons(false);
         m_singletonsRegistered = false;
     }
 }
@@ -69,39 +72,26 @@ QIcon AppCoordinator::loadAppIcon() {
     return appIcon;
 }
 
-void AppCoordinator::registerSingletons() {
-    AppShellController::setSingletonInstance(&m_appShellController);
-    HdrDisplayMonitor::setSingletonInstance(&m_hdrDisplayMonitor);
-    EngineController::setSingletonInstance(&m_engineController);
-    MediaLabController::setSingletonInstance(&m_mediaLabController);
-    LibraryController::setSingletonInstance(&m_libraryController);
-    ImportController::setSingletonInstance(&m_importController);
-    OrganizeController::setSingletonInstance(&m_organizeController);
-    SearchController::setSingletonInstance(&m_searchController);
-    TransferController::setSingletonInstance(&m_transferController);
-    BoardController::setSingletonInstance(&m_boardController);
-    PluginController::setSingletonInstance(&m_pluginController);
-    SyncController::setSingletonInstance(&m_syncController);
-    AssetContextController::setSingletonInstance(&m_assetContextController);
-    StudioController::setSingletonInstance(&m_studioController);
-    m_singletonsRegistered = true;
-}
-
-void AppCoordinator::resetSingletons() {
-    StudioController::setSingletonInstance(nullptr);
-    AssetContextController::setSingletonInstance(nullptr);
-    SyncController::setSingletonInstance(nullptr);
-    PluginController::setSingletonInstance(nullptr);
-    BoardController::setSingletonInstance(nullptr);
-    TransferController::setSingletonInstance(nullptr);
-    SearchController::setSingletonInstance(nullptr);
-    OrganizeController::setSingletonInstance(nullptr);
-    ImportController::setSingletonInstance(nullptr);
-    LibraryController::setSingletonInstance(nullptr);
-    MediaLabController::setSingletonInstance(nullptr);
-    EngineController::setSingletonInstance(nullptr);
-    HdrDisplayMonitor::setSingletonInstance(nullptr);
-    AppShellController::setSingletonInstance(nullptr);
+void AppCoordinator::bindSingletons(bool active) {
+    auto set = [active](auto& ctrl) {
+        std::remove_reference_t<decltype(ctrl)>::setSingletonInstance(active ? &ctrl : nullptr);
+    };
+    set(m_appShellController);
+    set(m_hdrDisplayMonitor);
+    set(m_colorController);
+    set(m_engineController);
+    set(m_mediaLabController);
+    set(m_libraryController);
+    set(m_importController);
+    set(m_organizeController);
+    set(m_searchController);
+    set(m_transferController);
+    set(m_boardController);
+    set(m_pluginController);
+    set(m_syncController);
+    set(m_assetContextController);
+    set(m_studioController);
+    m_singletonsRegistered = active;
 }
 
 void AppCoordinator::initialize(QGuiApplication& app, const FontLoadSummary& fonts,
@@ -136,8 +126,10 @@ void AppCoordinator::initialize(QGuiApplication& app, const FontLoadSummary& fon
                                         m_mediaLabController.decodePool(), &m_appShellController);
     m_studioController.initialize(&m_engineController, &m_libraryController,
                                   m_mediaLabController.registry(), &m_appShellController);
+    m_colorController.initialize(&m_hdrDisplayMonitor, &m_mediaLabController, &m_libraryController,
+                                 &m_appShellController, opts.customConfigDir);
 
-    registerSingletons();
+    bindSingletons(true);
 
     connect(&m_bgStartupDeferTimer, &QTimer::timeout, this, [this]() {
         m_startupBgSettled = true;
@@ -167,37 +159,24 @@ void AppCoordinator::initialize(QGuiApplication& app, const FontLoadSummary& fon
             m_mediaLabController.cancelBackgroundThumbPregen();
         }
     });
+    auto resumePregen = [this](bool force) {
+        if (std::exchange(m_pausedPregenForImport, false) || force) triggerBgPregenIfEnabled();
+    };
     connect(&m_importController, &ImportController::importCompleted, this,
-            [this](bool /*cancelled*/, int created, int /*failed*/, int /*duplicates*/) {
-                const bool shouldResume = m_pausedPregenForImport;
-                m_pausedPregenForImport = false;
-                if (created > 0 || shouldResume) {
-                    triggerBgPregenIfEnabled();
-                }
-            });
+            [resumePregen](bool, int created, int, int) { resumePregen(created > 0); });
     connect(&m_importController, &ImportController::importFailed, this,
-            [this](const QString&, const QString&) {
-                if (m_pausedPregenForImport) {
-                    m_pausedPregenForImport = false;
-                    triggerBgPregenIfEnabled();
-                }
-            });
+            [resumePregen](const QString&, const QString&) { resumePregen(false); });
     connect(&m_libraryController, &LibraryController::watchBatchReceived, this,
-            [this](const QString& /*rootId*/, int created, int restored, int /*markedOffline*/) {
-                if (created > 0 || restored > 0) {
-                    triggerBgPregenIfEnabled();
-                }
+            [this](const QString&, int created, int restored, int) {
+                if (created > 0 || restored > 0) triggerBgPregenIfEnabled();
             });
     connect(&m_syncController, &SyncController::syncCompleted, this,
             [this](bool ok, const QString&) {
-                if (!ok || !m_libraryController.libraryOpen()) {
-                    return;
-                }
+                if (!ok || !m_libraryController.libraryOpen()) return;
                 if (m_syncController.isNasShared() && !m_syncController.nasRootPath().isEmpty()) {
-                    const QString syncDir = QDir(m_syncController.nasRootPath())
-                                                .filePath(QStringLiteral(".miaopic-sync"));
-                    m_mediaLabController.startNasThumbPrewarm(m_libraryController.currentDbPath(),
-                                                              syncDir);
+                    m_mediaLabController.startNasThumbPrewarm(
+                        m_libraryController.currentDbPath(),
+                        QDir(m_syncController.nasRootPath()).filePath(QStringLiteral(".miaopic-sync")));
                 } else {
                     triggerBgPregenIfEnabled();
                 }
@@ -229,29 +208,22 @@ QQuickWindow* AppCoordinator::attachQmlEngine(QQmlApplicationEngine& engine, QGu
                             m_mediaLabController.createThumbProvider());
     engine.addImageProvider(QStringLiteral("miaopic-preview"),
                             m_mediaLabController.createPreviewProvider());
-
-    connect(
-        &engine, &QQmlApplicationEngine::objectCreationFailed, &app,
-        []() { QCoreApplication::exit(-1); }, Qt::QueuedConnection);
-
+    engine.addImageProvider(
+        QStringLiteral("miaopic-lut"),
+        new ColorLutImageProvider([this]() { return m_colorController.activeLutIccPath(); }));
+    connect(&engine, &QQmlApplicationEngine::objectCreationFailed, &app,
+            []() { QCoreApplication::exit(-1); }, Qt::QueuedConnection);
     engine.loadFromModule("MiaoPic", "Main");
-
-    if (engine.rootObjects().isEmpty()) {
-        return nullptr;
-    }
+    if (engine.rootObjects().isEmpty()) return nullptr;
 
     auto* mainWindow = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
     if (mainWindow != nullptr) {
-        if (!appIcon.isNull()) {
-            mainWindow->setIcon(appIcon);
-        }
-        if (const QScreen* scr = mainWindow->screen() != nullptr
-                                     ? mainWindow->screen()
-                                     : QGuiApplication::primaryScreen()) {
+        if (!appIcon.isNull()) mainWindow->setIcon(appIcon);
+        if (const QScreen* scr = mainWindow->screen() ? mainWindow->screen()
+                                                      : QGuiApplication::primaryScreen()) {
             const QRect avail = scr->availableGeometry();
-            const int cx = avail.x() + std::max(0, (avail.width() - mainWindow->width()) / 2);
-            const int cy = avail.y() + std::max(0, (avail.height() - mainWindow->height()) / 2);
-            mainWindow->setPosition(cx, cy);
+            mainWindow->setPosition(avail.x() + std::max(0, (avail.width() - mainWindow->width()) / 2),
+                                    avail.y() + std::max(0, (avail.height() - mainWindow->height()) / 2));
         }
         m_appShellController.attachWindow(mainWindow);
         m_hdrDisplayMonitor.attachWindow(mainWindow);
@@ -260,22 +232,21 @@ QQuickWindow* AppCoordinator::attachQmlEngine(QQmlApplicationEngine& engine, QGu
 }
 
 void AppCoordinator::syncThumbConfig() {
-    QString syncDir;
+    if (m_tornDown) return;
+    const bool libOpen = m_libraryController.libraryOpen();
+    const QString dbPath = libOpen ? m_libraryController.currentDbPath() : QString();
     const bool nasShared =
         m_syncController.isNasShared() && !m_syncController.nasRootPath().isEmpty();
+
+    QString syncDir;
     if (nasShared) {
         syncDir = QDir(m_syncController.nasRootPath()).filePath(QStringLiteral(".miaopic-sync"));
-    } else if (m_appShellController.syncThumbsToLibrary() && m_libraryController.libraryOpen()) {
-        const QString remote = m_syncController.remotePath().trimmed();
-        if (!remote.isEmpty()) {
+    } else if (m_appShellController.syncThumbsToLibrary() && libOpen) {
+        if (const QString remote = m_syncController.remotePath().trimmed(); !remote.isEmpty()) {
             syncDir = remote;
-        } else {
-            const QString dbPath = m_libraryController.currentDbPath();
-            if (!dbPath.isEmpty()) {
-                // 使用隐藏 `.miaopic-sync` 避免在用户原图目录直接生成可见 `thumbs/` 文件夹
-                syncDir = QDir(QFileInfo(dbPath).absolutePath())
-                              .filePath(QStringLiteral(".miaopic-sync"));
-            }
+        } else if (!dbPath.isEmpty()) {
+            // 使用隐藏 `.miaopic-sync` 避免在用户原图目录直接生成可见 `thumbs/` 文件夹
+            syncDir = QDir(QFileInfo(dbPath).absolutePath()).filePath(QStringLiteral(".miaopic-sync"));
         }
     }
 
@@ -292,21 +263,16 @@ void AppCoordinator::syncThumbConfig() {
             m_appShellController.thumbMode(), m_appShellController.displayTierCode(), recBucket,
             m_appShellController.thumbDiskQuotaMb(), syncDir);
     }
-    m_mediaLabController.setBackgroundPregenTarget(
-        m_libraryController.libraryOpen() ? m_libraryController.currentDbPath() : QString(),
-        recBucket);
+    m_mediaLabController.setBackgroundPregenTarget(dbPath, recBucket);
 
-    if (m_libraryController.libraryOpen() && !m_startupBgSettled) {
-        if (!m_bgStartupDeferTimer.isActive()) {
-            m_bgStartupDeferTimer.start();
-        }
+    if (libOpen && !m_startupBgSettled) {
+        if (!m_bgStartupDeferTimer.isActive()) m_bgStartupDeferTimer.start();
         return;
     }
 
-    if (nasShared && m_libraryController.libraryOpen()) {
-        const QString dbPath = m_libraryController.currentDbPath();
-        const QString nextKey = dbPath + QLatin1Char('|') + syncDir;
-        if (!dbPath.isEmpty() && nextKey != m_lastPrewarmKey) {
+    if (nasShared && libOpen) {
+        if (const QString nextKey = dbPath + QLatin1Char('|') + syncDir;
+            !dbPath.isEmpty() && nextKey != m_lastPrewarmKey) {
             m_lastPrewarmKey = nextKey;
             m_mediaLabController.startNasThumbPrewarm(dbPath, syncDir);
         }
@@ -315,11 +281,8 @@ void AppCoordinator::syncThumbConfig() {
         m_mediaLabController.cancelNasThumbPrewarm();
     }
 
-    const bool wantBgPregen =
-        !m_disableBackgroundPregen && m_libraryController.libraryOpen() &&
-        m_appShellController.thumbGenMode() == QStringLiteral("background");
-    if (wantBgPregen) {
-        const QString dbPath = m_libraryController.currentDbPath();
+    const bool isBgMode = (m_appShellController.thumbGenMode() == QStringLiteral("background"));
+    if (!m_disableBackgroundPregen && libOpen && isBgMode) {
         const QString nextBgKey = QStringLiteral("%1|%2|%3|%4")
                                       .arg(dbPath, m_appShellController.thumbMode())
                                       .arg(recBucket)
@@ -328,40 +291,56 @@ void AppCoordinator::syncThumbConfig() {
             m_lastBgPregenKey = nextBgKey;
             m_mediaLabController.startBackgroundThumbPregen(dbPath, recBucket);
         }
-    } else if (!m_lastBgPregenKey.isEmpty() ||
-               m_appShellController.thumbGenMode() != QStringLiteral("background")) {
+    } else if (!m_lastBgPregenKey.isEmpty() || !isBgMode) {
         m_lastBgPregenKey.clear();
         m_mediaLabController.cancelBackgroundThumbPregen();
     }
 }
 
 void AppCoordinator::triggerBgPregenIfEnabled() {
-    if (m_disableBackgroundPregen || !m_libraryController.libraryOpen() ||
+    if (m_tornDown || m_disableBackgroundPregen || !m_libraryController.libraryOpen() ||
         m_appShellController.thumbGenMode() != QStringLiteral("background")) {
         return;
     }
-    const QString dbPath = m_libraryController.currentDbPath();
-    if (!dbPath.isEmpty()) {
+    if (const QString dbPath = m_libraryController.currentDbPath(); !dbPath.isEmpty()) {
         m_mediaLabController.startBackgroundThumbPregen(
             dbPath, m_appShellController.recommendedThumbBucket());
     }
 }
 
 void AppCoordinator::teardown() {
-    if (m_tornDown) {
-        return;
-    }
+    if (m_tornDown) return;
     m_tornDown = true;
+
+    // 1. 立即停全部周期定时器，阻止退出期间再触发新任务
     m_bgStartupDeferTimer.stop();
     m_idleTrimTimer.stop();
+    m_syncController.stopTimers();
+
+    // 2. 在引擎与素材库仍打开时刷盘白板脏补丁与壳层配置
     m_boardController.flushDirtyPatchSync();
     m_appShellController.saveState();
+
+    // 3. 静默解绑窗口（HdrDisplayMonitor 解绑时不再触发同步 DXGI 探测）
     m_hdrDisplayMonitor.attachWindow(nullptr);
     m_appShellController.attachWindow(nullptr);
+
+    // 4. 主动取消全部在途生产者（导入、插件 Sidecar、预览预热、缩略图预热/预生成）
+    m_importController.cancelImport();
+    m_pluginController.cancelRunningAction();
+    m_transferController.cancelPendingPreloads();
+    m_mediaLabController.cancelNasThumbPrewarm();
+    m_mediaLabController.cancelBackgroundThumbPregen();
+
+    // 5. 先排空 Rust Tokio 运行时与全部目录监听（确保零后台写线程再触碰 library.db）
+    m_engineController.shutdown();
+
+    // 6. 再关闭缩略图引擎工作池与 Qt 线程池
     m_mediaLabController.shutdown();
     QThreadPool::globalInstance()->waitForDone(2000);
-    m_libraryController.shutdown();
-    m_engineController.shutdown();
+
+    // 7. 最后静默执行 WAL checkpoint(TRUNCATE) 并释放 .miaopic-lock（不向 UI 发重载信号）
+    m_libraryController.shutdown(true);
 }
 
 }  // namespace miaopic

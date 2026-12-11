@@ -1,12 +1,12 @@
 #include "platform/HdrDisplayMonitor.h"
 
+#include "platform/DisplayColorProbe.h"
+
 #include <QCoreApplication>
-#include <QJSEngine>
 #include <QScreen>
 
 #include <algorithm>
 #include <cmath>
-#include <type_traits>
 #include <vector>
 
 #ifdef Q_OS_WIN
@@ -20,11 +20,6 @@
 
 namespace miaopic {
 
-static_assert(!std::is_default_constructible_v<HdrDisplayMonitor>,
-              "QML_SINGLETON 必须不可默认构造，确保 Qt 6 调用 create() 工厂方法");
-
-HdrDisplayMonitor* HdrDisplayMonitor::s_instance = nullptr;
-
 namespace {
 
 #ifdef Q_OS_WIN
@@ -35,23 +30,27 @@ struct WinDisplayHdrProbe {
     bool valid = false;
 };
 
-float querySdrWhiteLevelForMonitor(HMONITOR hmon) {
-    if (hmon == nullptr) {
-        return 203.0f;
+HMONITOR resolveTargetMonitor(HWND hwnd) {
+    HMONITOR mon =
+        (hwnd != nullptr && IsWindow(hwnd)) ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
+    if (mon == nullptr) {
+        const POINT origin{0, 0};
+        mon = MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
     }
+    return mon;
+}
+
+float querySdrWhiteLevelForMonitor(HMONITOR hmon) {
+    if (hmon == nullptr) return 203.0f;
     MONITORINFOEXW mi{};
     mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(hmon, &mi)) {
-        return 203.0f;
-    }
+    if (!GetMonitorInfoW(hmon, &mi)) return 203.0f;
 
-    UINT32 numPaths = 0;
-    UINT32 numModes = 0;
+    UINT32 numPaths = 0, numModes = 0;
     if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &numPaths, &numModes) != ERROR_SUCCESS ||
         numPaths == 0) {
         return 203.0f;
     }
-
     std::vector<DISPLAYCONFIG_PATH_INFO> paths(numPaths);
     std::vector<DISPLAYCONFIG_MODE_INFO> modes(numModes);
     if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &numPaths, paths.data(), &numModes, modes.data(),
@@ -65,13 +64,10 @@ float querySdrWhiteLevelForMonitor(HMONITOR hmon) {
         srcName.header.size = sizeof(srcName);
         srcName.header.adapterId = paths[i].sourceInfo.adapterId;
         srcName.header.id = paths[i].sourceInfo.id;
-        if (DisplayConfigGetDeviceInfo(&srcName.header) != ERROR_SUCCESS) {
+        if (DisplayConfigGetDeviceInfo(&srcName.header) != ERROR_SUCCESS ||
+            wcscmp(srcName.viewGdiDeviceName, mi.szDevice) != 0) {
             continue;
         }
-        if (wcscmp(srcName.viewGdiDeviceName, mi.szDevice) != 0) {
-            continue;
-        }
-
         DISPLAYCONFIG_SDR_WHITE_LEVEL whiteLevel{};
         whiteLevel.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
         whiteLevel.header.size = sizeof(whiteLevel);
@@ -79,70 +75,39 @@ float querySdrWhiteLevelForMonitor(HMONITOR hmon) {
         whiteLevel.header.id = paths[i].targetInfo.id;
         if (DisplayConfigGetDeviceInfo(&whiteLevel.header) == ERROR_SUCCESS &&
             whiteLevel.SDRWhiteLevel > 0) {
-            const float nits = (static_cast<float>(whiteLevel.SDRWhiteLevel) * 80.0f) / 1000.0f;
-            return std::clamp(nits, 80.0f, 600.0f);
+            return std::clamp((static_cast<float>(whiteLevel.SDRWhiteLevel) * 80.0f) / 1000.0f,
+                              80.0f, 600.0f);
         }
     }
     return 203.0f;
 }
 
-WinDisplayHdrProbe probeWindowsMonitorHdr(HWND hwnd) {
+WinDisplayHdrProbe probeWindowsMonitorHdr(HMONITOR targetMon) {
     WinDisplayHdrProbe out;
-    HMONITOR targetMon = nullptr;
-    if (hwnd != nullptr && IsWindow(hwnd)) {
-        targetMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-    }
-    if (targetMon == nullptr) {
-        const POINT origin{0, 0};
-        targetMon = MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
-    }
-    if (targetMon == nullptr) {
-        return out;
-    }
+    if (targetMon == nullptr) return out;
 
     Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
-    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || !factory) {
-        return out;
-    }
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || !factory) return out;
 
     for (UINT a = 0;; ++a) {
         Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
-        if (factory->EnumAdapters1(a, &adapter) == DXGI_ERROR_NOT_FOUND) {
-            break;
-        }
-        if (!adapter) {
-            continue;
-        }
-
+        if (factory->EnumAdapters1(a, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+        if (!adapter) continue;
         for (UINT o = 0;; ++o) {
             Microsoft::WRL::ComPtr<IDXGIOutput> output;
-            if (adapter->EnumOutputs(o, &output) == DXGI_ERROR_NOT_FOUND) {
-                break;
-            }
-            if (!output) {
-                continue;
-            }
+            if (adapter->EnumOutputs(o, &output) == DXGI_ERROR_NOT_FOUND) break;
             Microsoft::WRL::ComPtr<IDXGIOutput6> output6;
-            if (FAILED(output.As(&output6)) || !output6) {
-                continue;
-            }
             DXGI_OUTPUT_DESC1 desc1{};
-            if (FAILED(output6->GetDesc1(&desc1))) {
+            if (!output || FAILED(output.As(&output6)) || !output6 ||
+                FAILED(output6->GetDesc1(&desc1)) || desc1.Monitor != targetMon) {
                 continue;
             }
-            if (desc1.Monitor != targetMon) {
-                continue;
-            }
-
             out.valid = true;
             out.hdrActive = (desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
             if (out.hdrActive) {
                 const float peak = desc1.MaxLuminance > 100.0f ? desc1.MaxLuminance : 1000.0f;
                 out.maxLuminanceNits = std::clamp(peak, 250.0f, 10000.0f);
                 out.sdrWhiteLevelNits = querySdrWhiteLevelForMonitor(targetMon);
-            } else {
-                out.maxLuminanceNits = 203.0f;
-                out.sdrWhiteLevelNits = 203.0f;
             }
             return out;
         }
@@ -160,7 +125,6 @@ HdrDisplayMonitor::HdrDisplayMonitor(QObject* parent) : QObject(parent), m_debou
         m_pendingForceProbe = false;
         queryCurrentDisplay(force);
     });
-
     if (auto* app = QCoreApplication::instance()) {
         app->installNativeEventFilter(this);
         m_nativeFilterInstalled = true;
@@ -170,40 +134,30 @@ HdrDisplayMonitor::HdrDisplayMonitor(QObject* parent) : QObject(parent), m_debou
 
 HdrDisplayMonitor::~HdrDisplayMonitor() {
     if (m_nativeFilterInstalled) {
-        if (auto* app = QCoreApplication::instance()) {
-            app->removeNativeEventFilter(this);
-        }
+        if (auto* app = QCoreApplication::instance()) app->removeNativeEventFilter(this);
         m_nativeFilterInstalled = false;
     }
 }
 
-void HdrDisplayMonitor::setSingletonInstance(HdrDisplayMonitor* instance) {
-    s_instance = instance;
-}
-
-HdrDisplayMonitor* HdrDisplayMonitor::create(QQmlEngine* qmlEngine, QJSEngine* jsEngine) {
-    Q_UNUSED(qmlEngine);
-    Q_UNUSED(jsEngine);
-    Q_ASSERT(s_instance != nullptr);
-    QJSEngine::setObjectOwnership(s_instance, QJSEngine::CppOwnership);
-    return s_instance;
-}
-
 void HdrDisplayMonitor::attachWindow(QQuickWindow* window) {
     if (m_window == window) {
+        if (window == nullptr) {
+            m_debounceTimer.stop();
+            m_pendingForceProbe = false;
+        }
         return;
     }
-    if (m_window) {
-        disconnect(m_window, nullptr, this, nullptr);
-    }
+    if (m_window) disconnect(m_window, nullptr, this, nullptr);
     m_window = window;
-    if (m_window) {
-        connect(m_window, &QWindow::screenChanged, this,
-                [this](QScreen*) { scheduleRefresh(80, true); });
-        connect(m_window, &QWindow::xChanged, this, [this]() { scheduleRefresh(220, false); });
-        connect(m_window, &QWindow::yChanged, this, [this]() { scheduleRefresh(220, false); });
-    }
     m_lastMonitor = nullptr;
+    if (!m_window) {
+        m_debounceTimer.stop();
+        m_pendingForceProbe = false;
+        return;
+    }
+    connect(m_window, &QWindow::screenChanged, this, [this](QScreen*) { scheduleRefresh(80, true); });
+    connect(m_window, &QWindow::xChanged, this, [this]() { scheduleRefresh(220, false); });
+    connect(m_window, &QWindow::yChanged, this, [this]() { scheduleRefresh(220, false); });
     queryCurrentDisplay(true);
 }
 
@@ -213,36 +167,23 @@ void HdrDisplayMonitor::refresh() {
     queryCurrentDisplay(true);
 }
 
-void HdrDisplayMonitor::toggleSimulateSdr() {
-    setSimulateSdr(!m_simulateSdr);
-}
+void HdrDisplayMonitor::toggleSimulateSdr() { setSimulateSdr(!m_simulateSdr); }
 
 void HdrDisplayMonitor::setSimulateSdr(bool simulate) {
-    if (m_simulateSdr == simulate) {
-        return;
-    }
-    m_simulateSdr = simulate;
-    emit displayStateChanged();
+    PropUtil::setAndEmit(m_simulateSdr, simulate, this, &HdrDisplayMonitor::displayStateChanged);
 }
 
 float HdrDisplayMonitor::hdrHeadroom() const noexcept {
-    if (!effectiveHdrOutput()) {
-        return 1.0f;
-    }
-    const float denom = std::max(80.0f, m_sdrWhiteLevelNits);
-    return std::clamp(m_maxLuminanceNits / denom, 1.0f, 16.0f);
+    if (!effectiveHdrOutput()) return 1.0f;
+    return std::clamp(m_maxLuminanceNits / std::max(80.0f, m_sdrWhiteLevelNits), 1.0f, 16.0f);
 }
 
 QString HdrDisplayMonitor::displayStatusLabel() const {
-    if (!m_hdrDisplayActive) {
-        return QStringLiteral("SDR 显示器");
-    }
-    if (m_simulateSdr) {
-        return QStringLiteral("模拟 SDR 预览 · %1 nits 屏")
-            .arg(static_cast<int>(std::lround(m_maxLuminanceNits)));
-    }
-    return QStringLiteral("HDR 真彩 · %1 nits")
-        .arg(static_cast<int>(std::lround(m_maxLuminanceNits)));
+    if (!m_hdrDisplayActive) return QStringLiteral("SDR 显示器");
+    const int nits = static_cast<int>(std::lround(m_maxLuminanceNits));
+    return (m_simulateSdr ? QStringLiteral("模拟 SDR 预览 · %1 nits 屏")
+                          : QStringLiteral("HDR 真彩 · %1 nits"))
+        .arg(nits);
 }
 
 void HdrDisplayMonitor::applyRhiSwapChainHint(bool scrgbSupported, float maxNits,
@@ -261,9 +202,7 @@ void HdrDisplayMonitor::applyRhiSwapChainHint(bool scrgbSupported, float maxNits
         m_sdrWhiteLevelNits = sdrWhiteNits;
         changed = true;
     }
-    if (changed) {
-        emit displayStateChanged();
-    }
+    if (changed) emit displayStateChanged();
 }
 
 bool HdrDisplayMonitor::nativeEventFilter(const QByteArray& eventType, void* message,
@@ -272,7 +211,6 @@ bool HdrDisplayMonitor::nativeEventFilter(const QByteArray& eventType, void* mes
 #ifdef Q_OS_WIN
     if (eventType == QByteArrayLiteral("windows_generic_MSG") && message != nullptr) {
         const auto* msg = static_cast<const MSG*>(message);
-        // Win + Alt + B 切换系统 HDR、修改显示器配置或拖动“SDR 内容亮度”滑块
         if (msg->message == WM_DISPLAYCHANGE || msg->message == WM_SETTINGCHANGE) {
             scheduleRefresh(150);
         }
@@ -285,9 +223,7 @@ bool HdrDisplayMonitor::nativeEventFilter(const QByteArray& eventType, void* mes
 }
 
 void HdrDisplayMonitor::scheduleRefresh(int delayMs, bool forceFullProbe) {
-    if (forceFullProbe) {
-        m_pendingForceProbe = true;
-    }
+    if (forceFullProbe) m_pendingForceProbe = true;
     m_debounceTimer.start(delayMs);
 }
 
@@ -295,45 +231,46 @@ void HdrDisplayMonitor::queryCurrentDisplay(bool forceFullProbe) {
     bool nextActive = false;
     float nextMaxNits = 203.0f;
     float nextSdrWhite = 203.0f;
+    QString nextIccPath = m_displayIccPath;
+    bool nextOsManaged = m_osColorManaged;
+    int nextBpc = m_bitsPerChannel;
 
 #ifdef Q_OS_WIN
-    HWND hwnd = nullptr;
-    if (m_window && m_window->handle() != nullptr) {
-        hwnd = reinterpret_cast<HWND>(m_window->winId());
-    }
-    HMONITOR curMon = nullptr;
-    if (hwnd != nullptr && IsWindow(hwnd)) {
-        curMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-    }
-    if (curMon == nullptr) {
-        const POINT origin{0, 0};
-        curMon = MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
-    }
-    // 窗口在同一显示器内拖拽平移时跳过昂贵的 DXGI + QueryDisplayConfig 全量枚举
+    HWND hwnd = (m_window && m_window->handle() != nullptr)
+                    ? reinterpret_cast<HWND>(m_window->winId())
+                    : nullptr;
+    HMONITOR curMon = resolveTargetMonitor(hwnd);
     if (!forceFullProbe && curMon != nullptr &&
         reinterpret_cast<void*>(curMon) == m_lastMonitor) {
         return;
     }
     m_lastMonitor = reinterpret_cast<void*>(curMon);
-    const WinDisplayHdrProbe probe = probeWindowsMonitorHdr(hwnd);
-    if (probe.valid) {
+    if (const WinDisplayHdrProbe probe = probeWindowsMonitorHdr(curMon); probe.valid) {
         nextActive = probe.hdrActive;
         nextMaxNits = probe.maxLuminanceNits;
         nextSdrWhite = probe.sdrWhiteLevelNits;
     }
+    const DisplayColorProbeResult colorProbe = probeDisplayColorForNativeWindow(hwnd);
+    nextIccPath = colorProbe.iccPath;
+    nextOsManaged = colorProbe.osColorManaged;
+    nextBpc = colorProbe.bitsPerChannel;
 #else
     Q_UNUSED(forceFullProbe);
 #endif
 
     const bool changed = (m_hdrDisplayActive != nextActive) ||
                          (std::abs(m_maxLuminanceNits - nextMaxNits) > 1.0f) ||
-                         (std::abs(m_sdrWhiteLevelNits - nextSdrWhite) > 1.0f);
+                         (std::abs(m_sdrWhiteLevelNits - nextSdrWhite) > 1.0f) ||
+                         (m_displayIccPath != nextIccPath) ||
+                         (m_osColorManaged != nextOsManaged) ||
+                         (m_bitsPerChannel != nextBpc);
     m_hdrDisplayActive = nextActive;
     m_maxLuminanceNits = nextMaxNits;
     m_sdrWhiteLevelNits = nextSdrWhite;
-    if (changed) {
-        emit displayStateChanged();
-    }
+    m_displayIccPath = nextIccPath;
+    m_osColorManaged = nextOsManaged;
+    m_bitsPerChannel = nextBpc;
+    if (changed) emit displayStateChanged();
 }
 
 }  // namespace miaopic
