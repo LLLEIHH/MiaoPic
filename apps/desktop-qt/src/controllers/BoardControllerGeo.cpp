@@ -256,6 +256,99 @@ void BoardController::reparentNode(const QString& nodeId, const QString& newPare
     rebuildNodesVariant();
 }
 
+void BoardController::autoArrangeSelected(const QString& mode, double gap) {
+    if (!m_boardOpen || m_selectedIds.size() < 2 || !ensureWritable(QStringLiteral("arrange"))) {
+        return;
+    }
+    QJsonObject req = buildGeoNodesPayload(QStringLiteral("arrange"), mode);
+    if (gap >= 0.0) req.insert(QStringLiteral("targetValue"), gap);
+    applyGeoOp(req, QStringLiteral("自动排列失败："),
+               [](BoardNodeItemData& n, const QJsonObject& o) {
+                   n.x = o.value(QStringLiteral("x")).toDouble(n.x);
+                   n.y = o.value(QStringLiteral("y")).toDouble(n.y);
+               });
+}
+
+QJsonObject BoardController::buildZOrderPayload(const QString& mode,
+                                                const QStringList& selectedLayerIds,
+                                                bool framesLayer) const {
+    QJsonArray arr;
+    for (const BoardNodeItemData& n : m_nodes) {
+        const bool isFrame = (n.nodeType == QStringLiteral("frame"));
+        if (isFrame != framesLayer) continue;
+        arr.append(QJsonObject{
+            {QStringLiteral("id"), n.id},
+            {QStringLiteral("parentId"), JsonUtil::nullableString(n.parentId)},
+            {QStringLiteral("x"), n.x},
+            {QStringLiteral("y"), n.y},
+            {QStringLiteral("width"), n.width},
+            {QStringLiteral("height"), n.height},
+            {QStringLiteral("zIndex"), n.zIndex},
+        });
+    }
+    return {
+        {QStringLiteral("op"), QStringLiteral("zorder")},
+        {QStringLiteral("mode"), mode},
+        {QStringLiteral("selectedIds"), QJsonArray::fromStringList(selectedLayerIds)},
+        {QStringLiteral("nodes"), arr},
+    };
+}
+
+void BoardController::reorderSelectedLayer(const QString& mode) {
+    if (!m_boardOpen || m_selectedIds.isEmpty() || !ensureWritable(QStringLiteral("zorder"))) {
+        return;
+    }
+    QStringList frameSel;
+    QStringList contentSel;
+    for (const QString& id : m_selectedIds) {
+        const int idx = findNodeIndex(id);
+        if (idx < 0) continue;
+        if (m_nodes[static_cast<size_t>(idx)].nodeType == QStringLiteral("frame")) {
+            frameSel.append(id);
+        } else {
+            contentSel.append(id);
+        }
+    }
+
+    BoardUndoEntry u;
+    auto runLayer = [&](const QStringList& sel, bool isFrames) {
+        if (sel.isEmpty()) return;
+        const bool batch = (sel.size() > 1) &&
+                           (mode == QStringLiteral("front") || mode == QStringLiteral("back"));
+        const QString effMode =
+            batch ? (mode == QStringLiteral("front") ? QStringLiteral("batch_front")
+                                                     : QStringLiteral("batch_back"))
+                  : mode;
+        QJsonObject req = buildZOrderPayload(effMode, sel, isFrames);
+        if (!batch) req.insert(QStringLiteral("targetId"), sel.last());
+        const FfiCallResult res =
+            FfiCallResult::takeRaw(miaopic_board_geometry_op(JsonUtil::toCompact(req).constData()));
+        if (!res.isOk()) return;
+        const QJsonArray updates =
+            JsonUtil::parseObject(res.payloadJsonUtf8).value(QStringLiteral("updates")).toArray();
+        for (const QJsonValue& v : updates) {
+            const QJsonObject o = v.toObject();
+            const int idx = findNodeIndex(o.value(QStringLiteral("id")).toString());
+            if (idx < 0) continue;
+            BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
+            const QString nextZ = o.value(QStringLiteral("zIndex")).toString(n.zIndex);
+            if (nextZ == n.zIndex) continue;
+            if (!u.beforeNodes.contains(n.id)) u.beforeNodes.insert(n.id, n);
+            n.zIndex = nextZ;
+            u.afterNodes.insert(n.id, n);
+            markDirtyUpsert(n.id);
+        }
+    };
+
+    runLayer(contentSel, false);
+    runLayer(frameSel, true);
+    if (!u.afterNodes.isEmpty()) {
+        pushUndo(std::move(u));
+        rebuildNodesVariant();
+        flushDirtyPatch();
+    }
+}
+
 void BoardController::reorderSelected(const QString& mode, const QString& targetId) {
     if (!m_boardOpen || m_selectedIds.isEmpty() || !ensureWritable(QStringLiteral("zorder"))) return;
     QJsonObject req = buildGeoNodesPayload(QStringLiteral("zorder"), mode);
@@ -266,11 +359,19 @@ void BoardController::reorderSelected(const QString& mode, const QString& target
 }
 
 void BoardController::bringSelectedToFront() {
-    if (!m_selectedIds.isEmpty()) reorderSelected(QStringLiteral("front"), m_selectedIds.last());
+    reorderSelectedLayer(QStringLiteral("front"));
+}
+
+void BoardController::bringSelectedForward() {
+    reorderSelectedLayer(QStringLiteral("up"));
+}
+
+void BoardController::sendSelectedBackward() {
+    reorderSelectedLayer(QStringLiteral("down"));
 }
 
 void BoardController::sendSelectedToBack() {
-    if (!m_selectedIds.isEmpty()) reorderSelected(QStringLiteral("back"), m_selectedIds.first());
+    reorderSelectedLayer(QStringLiteral("back"));
 }
 
 void BoardController::pushUndo(BoardUndoEntry entry) {

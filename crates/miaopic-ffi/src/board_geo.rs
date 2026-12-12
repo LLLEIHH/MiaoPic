@@ -1,6 +1,6 @@
 //! Step 1.6 白板纯内存几何与图层 FFI 运算（从 `board_ops.rs` 拆出，严守单文件 ≤ 400 行）。
 
-use miaopic_core::board::{self, AlignOp, NodeGeo, NormalizeMode, ZOrderChange};
+use miaopic_core::board::{self, AlignOp, ArrangeMode, NodeGeo, NormalizeMode, ZOrderChange};
 use serde::Deserialize;
 
 use crate::error::{MiaoFfiErrorCode, MiaoFfiResult};
@@ -118,6 +118,31 @@ pub(crate) fn board_geometry_op_sync(req_json: &str) -> MiaoFfiResult {
                 Err(e) => MiaoFfiResult::from_core_error(&e),
             }
         }
+        "arrange" => {
+            let amode = match req.mode.as_str() {
+                "compact" => ArrangeMode::Compact,
+                "grid" => ArrangeMode::Grid,
+                "row" => ArrangeMode::Row,
+                "column" => ArrangeMode::Column,
+                other => {
+                    return MiaoFfiResult::err(
+                        MiaoFfiErrorCode::InvalidArgs,
+                        format!("未知自动排列模式: {other}"),
+                    );
+                }
+            };
+            let gap = req.target_value.unwrap_or(14.0);
+            match board::arrange_nodes(&req.selected_ids, &geos, amode, gap) {
+                Ok(items) => {
+                    let updates: Vec<_> = items
+                        .into_iter()
+                        .map(|(id, x, y)| serde_json::json!({ "id": id, "x": x, "y": y }))
+                        .collect();
+                    json_ok(&serde_json::json!({ "updates": updates }))
+                }
+                Err(e) => MiaoFfiResult::from_core_error(&e),
+            }
+        }
         "reparent" => {
             let np = req.new_parent_id.as_deref().filter(|s| !s.is_empty());
             match board::reparent_node(&req.target_id, np, &geos) {
@@ -136,6 +161,10 @@ pub(crate) fn board_geometry_op_sync(req_json: &str) -> MiaoFfiResult {
             let change = match req.mode.as_str() {
                 "front" => board::bring_to_front(&ordered, &req.target_id),
                 "back" => board::send_to_back(&ordered, &req.target_id),
+                "up" => board::bring_forward(&ordered, &req.target_id),
+                "down" => board::send_backward(&ordered, &req.target_id),
+                "batch_front" => board::bring_batch_to_front(&ordered, &req.selected_ids),
+                "batch_back" => board::send_batch_to_back(&ordered, &req.selected_ids),
                 other => {
                     return MiaoFfiResult::err(
                         MiaoFfiErrorCode::InvalidArgs,

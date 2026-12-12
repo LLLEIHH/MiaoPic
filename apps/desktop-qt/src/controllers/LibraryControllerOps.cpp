@@ -394,6 +394,68 @@ QVariantMap LibraryController::assetAt(int index) const {
     };
 }
 
+int LibraryController::indexForAssetId(const QString& assetId) const {
+    if (assetId.isEmpty()) return -1;
+    const auto it = m_assetIndexById.constFind(assetId);
+    if (it == m_assetIndexById.constEnd() || it.value() >= m_assets.size()) return -1;
+    return static_cast<int>(it.value());
+}
+
+void LibraryController::locateAssetInLibrary(const QString& assetId) {
+    if (!m_libraryOpen || assetId.isEmpty() || m_engineCtrl == nullptr ||
+        !m_engineCtrl->engineHandle().isValid()) {
+        return;
+    }
+    const uint64_t seq = ++m_locateSeq;
+    const uint64_t epoch = m_libraryEpoch;
+    FfiAsync::dispatchJson(
+        m_engineCtrl->engineHandle(), m_engineCtrl->dispatcher(), this, miaopic_asset_detail_async,
+        [this, seq, epoch]() { return seq == m_locateSeq && epoch == m_libraryEpoch && m_libraryOpen; },
+        [this, assetId](const QJsonObject& obj) {
+            QString folderId;
+            const QJsonArray folders = obj.value(QStringLiteral("folders")).toArray();
+            if (!folders.isEmpty() && folders.first().isObject()) {
+                folderId = folders.first().toObject().value(QStringLiteral("id")).toString();
+            }
+            const bool isTrashed = obj.value(QStringLiteral("isTrashed")).toBool();
+            if (m_shellCtrl != nullptr) m_shellCtrl->setActivePage(QStringLiteral("gallery"));
+
+            const QString targetSection = isTrashed
+                                              ? QStringLiteral("trash")
+                                              : (!folderId.isEmpty() ? QStringLiteral("folder")
+                                                                     : QStringLiteral("all"));
+            const bool alreadyThere =
+                (m_nav.section == targetSection) &&
+                (targetSection != QStringLiteral("folder") || m_nav.folderId == folderId) &&
+                m_nav.searchQuery.isEmpty() && m_nav.tagIds.isEmpty() && m_nav.minRating == 0 &&
+                m_similarAssetIds.isEmpty();
+
+            if (alreadyThere) {
+                if (const int idx = indexForAssetId(assetId); idx >= 0) {
+                    emit assetLocateReady(idx, assetId);
+                    return;
+                }
+            }
+            m_pendingLocateAssetId = assetId;
+            beginFilterBatch();
+            resetFilterState();
+            m_nav.section = targetSection;
+            m_nav.folderId = (targetSection == QStringLiteral("folder")) ? folderId : QString();
+            m_nav.smartFolderId.clear();
+            m_similarAssetIds.clear();
+            m_similarLabel.clear();
+            commitFilterChange(true);
+            endFilterBatch();
+        },
+        [this](const FfiCallResult& res) {
+            if (m_shellCtrl != nullptr) {
+                m_shellCtrl->showToast(QStringLiteral("无法定位原图：") + res.message,
+                                       QStringLiteral("error"));
+            }
+        },
+        m_currentDbPath.toUtf8().constData(), assetId.toUtf8().constData());
+}
+
 QString LibraryController::defaultLibraryPath() const {
     if (const QString root = AppPaths::findAncestorContaining(QStringLiteral("v3"));
         !root.isEmpty()) {

@@ -189,9 +189,52 @@ Item {
         case "layer-top":
             return "<path d='M5 5H19' " + s + "/>"
                 + "<path d='M12 19V9M8 13L12 9L16 13' " + s + "/>"
+        case "layer-up":
+            return "<path d='M12 18V6M7.5 10.5L12 6L16.5 10.5' " + s + "/>"
+        case "layer-down":
+            return "<path d='M12 6V18M7.5 13.5L12 18L16.5 13.5' " + s + "/>"
         case "layer-bottom":
             return "<path d='M5 19H19' " + s + "/>"
                 + "<path d='M12 5V15M8 11L12 15L16 11' " + s + "/>"
+        case "align-left":
+            return "<path d='M4.5 4V20' " + s + "/>"
+                + "<rect x='7.5' y='6.5' width='12' height='4' rx='1' " + s + "/>"
+                + "<rect x='7.5' y='13.5' width='8' height='4' rx='1' " + s + "/>"
+        case "align-center-h":
+            return "<path d='M12 3.5V20.5' " + s + "/>"
+                + "<rect x='5.5' y='6.5' width='13' height='4' rx='1' " + s + "/>"
+                + "<rect x='7.5' y='13.5' width='9' height='4' rx='1' " + s + "/>"
+        case "align-right":
+            return "<path d='M19.5 4V20' " + s + "/>"
+                + "<rect x='4.5' y='6.5' width='12' height='4' rx='1' " + s + "/>"
+                + "<rect x='8.5' y='13.5' width='8' height='4' rx='1' " + s + "/>"
+        case "align-top":
+            return "<path d='M4 4.5H20' " + s + "/>"
+                + "<rect x='6.5' y='7.5' width='4' height='12' rx='1' " + s + "/>"
+                + "<rect x='13.5' y='7.5' width='4' height='8' rx='1' " + s + "/>"
+        case "align-center-v":
+            return "<path d='M3.5 12H20.5' " + s + "/>"
+                + "<rect x='6.5' y='5.5' width='4' height='13' rx='1' " + s + "/>"
+                + "<rect x='13.5' y='7.5' width='4' height='9' rx='1' " + s + "/>"
+        case "align-bottom":
+            return "<path d='M4 19.5H20' " + s + "/>"
+                + "<rect x='6.5' y='4.5' width='4' height='12' rx='1' " + s + "/>"
+                + "<rect x='13.5' y='8.5' width='4' height='8' rx='1' " + s + "/>"
+        case "distribute-h":
+            return "<path d='M4.5 4.5V19.5M19.5 4.5V19.5' " + s + "/>"
+                + "<rect x='9.5' y='7' width='5' height='10' rx='1' " + s + "/>"
+        case "distribute-v":
+            return "<path d='M4.5 4.5H19.5M4.5 19.5H19.5' " + s + "/>"
+                + "<rect x='7' y='9.5' width='10' height='5' rx='1' " + s + "/>"
+        case "lock":
+            return "<rect x='5.5' y='11' width='13' height='9' rx='2' " + s + "/>"
+                + "<path d='M8.5 11V8A3.5 3.5 0 0 1 15.5 8V11' " + s + "/>"
+        case "unlock":
+            return "<rect x='5.5' y='11' width='13' height='9' rx='2' " + s + "/>"
+                + "<path d='M8.5 11V8A3.5 3.5 0 0 1 15.2 6.8' " + s + "/>"
+        case "crop":
+            return "<path d='M7 3.5V17H20.5' " + s + "/>"
+                + "<path d='M3.5 7H17V20.5' " + s + "/>"
         case "undo":
             return "<path d='M8.5 5L4.5 9L8.5 13' " + s + "/>"
                 + "<path d='M4.5 9H14.5A5 5 0 0 1 14.5 19H9.5' " + s + "/>"

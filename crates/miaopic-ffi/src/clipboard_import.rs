@@ -23,6 +23,8 @@ struct ClipboardImportResultDto {
     asset_id: String,
     root_id: String,
     file_name: String,
+    abs_path: String,
+    file_hash: String,
     width: u32,
     height: u32,
     duplicate: bool,
@@ -113,10 +115,16 @@ pub(crate) fn import_clipboard_bytes_sync(
             target_folder_id.as_deref(),
             is_indexed_lib,
         )?;
+        let detail = miaopic_core::db::asset_detail::asset_detail(db.conn(), &out.asset_id).ok().flatten();
+        let (abs_path, file_hash) = detail
+            .map(|d| (d.abs_path, d.file_hash))
+            .unwrap_or_default();
         Ok(ClipboardImportResultDto {
             asset_id: out.asset_id,
             root_id: out.root_id,
             file_name: out.file_name,
+            abs_path,
+            file_hash,
             width: out.width,
             height: out.height,
             duplicate: out.duplicate,

@@ -29,6 +29,7 @@ Window {
     property bool boardLoaderWarm: false
     property bool inspectorLoaderWarm: false
     property bool boardSpaceHeld: false
+    property bool boardSpacePanned: false
 
     readonly property bool anyModalOpen: root.preferencesModalOpen || root.pluginModalOpen
         || root.syncModalOpen || root.libraryManagerModalOpen || root.importModalOpen
@@ -39,7 +40,12 @@ Window {
         || pluginActionDialog.open || ctxOverlays.anyModalOpen
     readonly property bool shortcutBaseOk: !root.anyModalOpen && !root.isEditingText() && !AppShellController.shortcutRecording
     readonly property bool galleryShortcutOk: root.shortcutBaseOk && root.pageIndex() === 0 && !lightbox.open
+    readonly property bool boardShortcutOk: root.shortcutBaseOk && root.pageIndex() === 1 && !lightbox.open
     readonly property bool lightboxShortcutOk: root.shortcutBaseOk && lightbox.open
+
+    function boardCall(act: string): void {
+        if (boardLoader.item) boardLoader.item.handleBoardAction(act)
+    }
 
     component ModalLoader: Loader { anchors.fill: parent; z: 80 }
 
@@ -120,6 +126,7 @@ Window {
         if (LibraryController.inlineFolderCreateActive) { LibraryController.cancelInlineCreateFolder(); return }
         if (appSidebar.isInlineRenaming()) { appSidebar.cancelInlineRename(); return }
         if (root.isEditingText()) { topSearchHud.blurOmniBar(); shellRoot.forceActiveFocus(); return }
+        if (boardLoader.item && boardLoader.item.cropOverlayActive) { boardLoader.item.cancelCrop(); return }
         if (lightbox.open) { lightbox.close(); return }
         if (galleryView.selectedCount > 0) { galleryView.clearSelection(); return }
         if (bottomDock.popoverOpen) { bottomDock.closePopovers(); return }
@@ -164,31 +171,78 @@ Window {
         function onNavigationForwardRequested(): void { if (!lightbox.open && !root.anyModalOpen && root.pageIndex() === 0) LibraryController.goForward() }
     }
 
+    Connections {
+        target: LibraryController
+        function onAssetLocateReady(idx: int, assetId: string): void {
+            AppShellController.activePage = "gallery"
+            Qt.callLater(() => {
+                if (idx >= 0) galleryView.scrollToAndSelectIndex(idx)
+            })
+        }
+    }
+
     // ---- 全局键盘快捷键契约（绑定至 ShortcutRegistry 单一真相源；输入文本或弹窗打开时自动避让） ----
-    Shortcut { sequence: ShortcutRegistry.seqCommandPalette; enabled: (!root.anyModalOpen || commandPalette.open) && !AppShellController.shortcutRecording; onActivated: commandPalette.openPalette() }
+    Shortcut {
+        sequence: ShortcutRegistry.seqCommandPalette
+        enabled: (!root.anyModalOpen || commandPalette.open) && !AppShellController.shortcutRecording
+        onActivated: {
+            if (root.boardShortcutOk && BoardController.selectedCount >= 2 && !LibraryController.readOnly) {
+                root.boardCall("arrangeCompact")
+            } else {
+                commandPalette.openPalette()
+            }
+        }
+    }
     Shortcut { sequence: ShortcutRegistry.seqCommandPaletteAlt; enabled: root.shortcutBaseOk && !lightbox.open; onActivated: commandPalette.openPalette() }
     Shortcut { sequence: ShortcutRegistry.seqNavBack; enabled: !root.anyModalOpen && !lightbox.open && root.pageIndex() === 0; onActivated: LibraryController.goBack() }
     Shortcut { sequence: ShortcutRegistry.seqNavForward; enabled: !root.anyModalOpen && !lightbox.open && root.pageIndex() === 0; onActivated: LibraryController.goForward() }
-    Shortcut { sequence: ShortcutRegistry.seqToggleTheme; enabled: root.shortcutBaseOk; onActivated: Theme.toggleTheme() }
+    Shortcut {
+        sequence: ShortcutRegistry.seqToggleTheme
+        enabled: root.shortcutBaseOk
+        onActivated: {
+            if (root.boardShortcutOk && !LibraryController.readOnly) root.boardCall("newText")
+            else Theme.toggleTheme()
+        }
+    }
     Shortcut { sequence: ShortcutRegistry.seqSearchFocus; enabled: !root.anyModalOpen; onActivated: { if (lightbox.open) lightbox.close(); topSearchHud.focusOmniBar() } }
     Shortcut { sequence: ShortcutRegistry.seqSearchFocusAlt; enabled: root.shortcutBaseOk && !lightbox.open; onActivated: topSearchHud.focusOmniBar() }
     Shortcut { sequence: ShortcutRegistry.seqToggleSidebar; enabled: root.shortcutBaseOk; onActivated: lightbox.open ? lightbox.lbCall("cycleBg") : AppShellController.toggleSidebar() }
-    Shortcut { sequence: ShortcutRegistry.seqToggleSidebarAlt; enabled: root.shortcutBaseOk && !lightbox.open; onActivated: AppShellController.toggleSidebar() }
+    Shortcut {
+        sequence: ShortcutRegistry.seqToggleSidebarAlt
+        enabled: root.shortcutBaseOk && !lightbox.open
+        onActivated: {
+            if (root.boardShortcutOk && BoardController.selectedCount > 0 && !LibraryController.readOnly) root.boardCall("layerDown")
+            else AppShellController.toggleSidebar()
+        }
+    }
     Shortcut { sequence: ShortcutRegistry.seqToggleInspector; enabled: root.shortcutBaseOk; onActivated: AppShellController.toggleInspector() }
     Shortcut {
         sequence: ShortcutRegistry.seqCopyBitmap
-        enabled: root.shortcutBaseOk && root.pageIndex() === 0
+        enabled: root.shortcutBaseOk
         onActivated: {
+            if (root.pageIndex() === 1 && !lightbox.open) { root.boardCall("copy"); return }
             if (lightbox.open && lightbox.currentAssetId.length > 0) TransferController.copyBitmapToClipboard(lightbox.currentAssetId)
             else if (galleryView.selectedAssetIds && galleryView.selectedAssetIds.length > 0) TransferController.copyBitmapToClipboard(galleryView.selectedAssetIds[0])
         }
     }
-    Shortcut { sequence: ShortcutRegistry.seqPasteImport; enabled: root.galleryShortcutOk; onActivated: ImportController.pasteFromClipboard() }
-    Shortcut { sequence: ShortcutRegistry.seqSelectAll; enabled: root.galleryShortcutOk; onActivated: galleryView.selectAll() }
+    Shortcut {
+        sequence: ShortcutRegistry.seqPasteImport
+        enabled: root.galleryShortcutOk || root.boardShortcutOk
+        onActivated: root.pageIndex() === 1 ? root.boardCall("paste") : ImportController.pasteFromClipboard()
+    }
+    Shortcut {
+        sequence: ShortcutRegistry.seqSelectAll
+        enabled: root.galleryShortcutOk || root.boardShortcutOk
+        onActivated: root.pageIndex() === 1 ? root.boardCall("selectAll") : galleryView.selectAll()
+    }
     Shortcut { sequence: ShortcutRegistry.seqOpenLightbox; enabled: root.shortcutBaseOk && root.pageIndex() === 0; onActivated: lightbox.open ? lightbox.close() : root.openLightboxAtSelection() }
     Shortcut { sequence: ShortcutRegistry.seqLightboxPrev; enabled: root.lightboxShortcutOk; onActivated: lightbox.lbCall("prev") }
     Shortcut { sequence: ShortcutRegistry.seqLightboxNext; enabled: root.lightboxShortcutOk; onActivated: lightbox.lbCall("next") }
-    Shortcut { sequence: ShortcutRegistry.seqLightboxMirrorX; enabled: root.lightboxShortcutOk; onActivated: lightbox.lbToggle("mirrorX") }
+    Shortcut {
+        sequence: ShortcutRegistry.seqLightboxMirrorX
+        enabled: root.lightboxShortcutOk || (root.boardShortcutOk && BoardController.selectedCount > 0 && !LibraryController.readOnly)
+        onActivated: lightbox.open ? lightbox.lbToggle("mirrorX") : root.boardCall("flipH")
+    }
     Shortcut { sequence: ShortcutRegistry.seqLightboxMirrorY; enabled: root.lightboxShortcutOk; onActivated: lightbox.lbToggle("mirrorY") }
     Shortcut { sequence: ShortcutRegistry.seqLightboxRotateCw; enabled: root.lightboxShortcutOk; onActivated: lightbox.lbCall("rotateCw") }
     Shortcut { sequence: ShortcutRegistry.seqLightboxRotateCcw; enabled: root.lightboxShortcutOk; onActivated: lightbox.lbCall("rotateCcw") }
@@ -203,6 +257,7 @@ Window {
         enabled: root.shortcutBaseOk
         onActivated: {
             if (lightbox.open) lightbox.lbToggle("filmstripOpen")
+            else if (root.boardShortcutOk && !LibraryController.readOnly) root.boardCall("newFrame")
             else if (root.pageIndex() === 0) AppShellController.toggleFilterBar()
         }
     }
@@ -238,8 +293,9 @@ Window {
     }
     Shortcut {
         sequence: ShortcutRegistry.seqRename
-        enabled: root.galleryShortcutOk && !LibraryController.readOnly
+        enabled: (root.galleryShortcutOk || root.boardShortcutOk) && !LibraryController.readOnly
         onActivated: {
+            if (root.pageIndex() === 1) { root.boardCall("editFrame"); return }
             const hasFolder = LibraryController.activeSection === "folder" && LibraryController.activeFolderId.length > 0
             const hasAssets = galleryView.selectedAssetIds && galleryView.selectedAssetIds.length > 0
             if (hasFolder && (!hasAssets || root.lastFocusScope === "folder")) {
@@ -255,8 +311,30 @@ Window {
     Shortcut { sequence: ShortcutRegistry.seqBoardUndo; enabled: root.shortcutBaseOk && root.pageIndex() === 1; onActivated: BoardController.undo() }
     Shortcut { sequence: ShortcutRegistry.seqBoardRedo; enabled: root.shortcutBaseOk && root.pageIndex() === 1; onActivated: BoardController.redo() }
     Shortcut { sequence: ShortcutRegistry.seqBoardRedoAlt; enabled: root.shortcutBaseOk && root.pageIndex() === 1; onActivated: BoardController.redo() }
-    Shortcut { sequence: ShortcutRegistry.seqRate0; enabled: root.shortcutBaseOk; onActivated: lightbox.open ? lightbox.lbCall("resetFit") : root.applyQuickRating(0) }
-    Shortcut { sequence: ShortcutRegistry.seqRate1; enabled: root.shortcutBaseOk; onActivated: lightbox.open ? lightbox.lbCall("setActualSize") : root.applyQuickRating(1) }
+    Shortcut { sequence: "Ctrl+D"; enabled: root.boardShortcutOk && !LibraryController.readOnly; onActivated: root.boardCall("clone") }
+    Shortcut { sequence: "Ctrl+G"; enabled: root.boardShortcutOk && !LibraryController.readOnly; onActivated: root.boardCall("wrapFrame") }
+    Shortcut { sequence: "Ctrl+Shift+G"; enabled: root.boardShortcutOk && !LibraryController.readOnly; onActivated: root.boardCall("ungroupFrame") }
+    Shortcut { sequence: "Ctrl+L"; enabled: root.boardShortcutOk && !LibraryController.readOnly; onActivated: root.boardCall("toggleLock") }
+    Shortcut { sequence: "]"; enabled: root.boardShortcutOk && BoardController.selectedCount > 0 && !LibraryController.readOnly; onActivated: root.boardCall("layerUp") }
+    Shortcut { sequence: "Return"; enabled: root.boardShortcutOk && BoardController.hasSelectedTextNode && !LibraryController.readOnly; onActivated: root.boardCall("editText") }
+    Shortcut {
+        sequence: ShortcutRegistry.seqRate0
+        enabled: root.shortcutBaseOk
+        onActivated: {
+            if (lightbox.open) lightbox.lbCall("resetFit")
+            else if (root.boardShortcutOk) root.boardCall("fitAll")
+            else root.applyQuickRating(0)
+        }
+    }
+    Shortcut {
+        sequence: ShortcutRegistry.seqRate1
+        enabled: root.shortcutBaseOk
+        onActivated: {
+            if (lightbox.open) lightbox.lbCall("setActualSize")
+            else if (root.boardShortcutOk) root.boardCall("zoom100")
+            else root.applyQuickRating(1)
+        }
+    }
     Shortcut { sequence: ShortcutRegistry.seqRate2; enabled: root.shortcutBaseOk; onActivated: root.applyQuickRating(2) }
     Shortcut { sequence: ShortcutRegistry.seqRate3; enabled: root.shortcutBaseOk; onActivated: root.applyQuickRating(3) }
     Shortcut { sequence: ShortcutRegistry.seqRate4; enabled: root.shortcutBaseOk; onActivated: root.applyQuickRating(4) }
@@ -270,9 +348,22 @@ Window {
         focus: true
 
         Keys.onPressed: (ev) => {
-            if (ev.key === Qt.Key_Space && !ev.isAutoRepeat && root.pageIndex() === 1 && !root.isEditingText()) root.boardSpaceHeld = true
+            if (ev.key === Qt.Key_Space && !ev.isAutoRepeat && root.pageIndex() === 1 && !root.isEditingText() && !lightbox.open) {
+                root.boardSpaceHeld = true
+                root.boardSpacePanned = false
+            }
         }
-        Keys.onReleased: (ev) => { if (ev.key === Qt.Key_Space && !ev.isAutoRepeat) root.boardSpaceHeld = false }
+        Keys.onReleased: (ev) => {
+            if (ev.key === Qt.Key_Space && !ev.isAutoRepeat) {
+                const wasHeld = root.boardSpaceHeld
+                const panned = root.boardSpacePanned || (boardLoader.item && boardLoader.item.canvasPanning)
+                root.boardSpaceHeld = false
+                root.boardSpacePanned = false
+                if (wasHeld && !panned && root.boardShortcutOk && boardLoader.item) {
+                    boardLoader.item.openSelectedImageLightbox()
+                }
+            }
+        }
 
         // ---- 16:9 宽屏主骨架：48px 极窄导轨 + 184px 常驻紧凑抽屉 + ~88% 全高主画布 ----
         RowLayout {
@@ -401,7 +492,15 @@ Window {
                             id: boardLoader
                             active: root.boardLoaderWarm || root.pageIndex() === 1
                             sourceComponent: Component {
-                                BoardView { topHudOffset: Theme.galleryTopSafe; spaceHeld: root.boardSpaceHeld }
+                                BoardView {
+                                    topHudOffset: Theme.galleryTopSafe
+                                    spaceHeld: root.boardSpaceHeld
+                                    onCanvasPanningChanged: if (canvasPanning && root.boardSpaceHeld) root.boardSpacePanned = true
+                                    onRequestOpenLightboxAsset: (aid, meta) => lightbox.openAssetFromBoard(aid, meta)
+                                    onRequestLocateInLibrary: (aid) => LibraryController.locateAssetInLibrary(aid)
+                                    onRequestCompareAssets: (ids) => ctxOverlays.openCompare(ids)
+                                    onRequestRelocateOffline: ctxOverlays.openRelocateOffline()
+                                }
                             }
                         }
                     }
@@ -544,6 +643,29 @@ Window {
                 const originRect = (root.pageIndex() === 0) ? galleryView.cardMediaRectIn(idx, shellRoot) : null
                 if (!active) active = true
                 if (item) item.openAt(idx, originRect)
+            }
+            function openAssetFromBoard(assetId: string, nodeMeta: var): void {
+                if (!assetId || assetId.length === 0) return
+                const idx = LibraryController.indexForAssetId(assetId)
+                if (idx >= 0) {
+                    lightbox.openAt(idx)
+                    return
+                }
+                lightboxUnloadTimer.stop()
+                if (!active) active = true
+                const libMeta = LibraryController.assetById(assetId)
+                const fallbackMeta = {
+                    id: assetId,
+                    fileName: String(nodeMeta.fileName || ""),
+                    ext: String(nodeMeta.assetExt || "").toUpperCase(),
+                    absPath: "",
+                    thumbUrl: String(nodeMeta.thumbUrl || ("image://miaopic-thumb/asset/" + assetId)),
+                    previewUrl: String(nodeMeta.previewUrl || ("image://miaopic-preview/asset/" + assetId)),
+                    naturalWidth: Number(nodeMeta.naturalWidth || 0),
+                    naturalHeight: Number(nodeMeta.naturalHeight || 0),
+                    isOffline: Boolean(nodeMeta.isOffline)
+                }
+                if (item) item.openStandalone((libMeta && libMeta.id) ? libMeta : fallbackMeta)
             }
             function close(): void {
                 if (!item || !item.open) return

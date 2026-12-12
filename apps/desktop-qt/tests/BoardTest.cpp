@@ -46,6 +46,7 @@ private slots:
     void bundledFontWeightGlyphConsistency();
     void boardCrudAlignNormalizeUndoExportBSearchAndReverseRefDegrade();
     void granularModelUpdatesAndFractionalTopZOrder();
+    void contextMenuActionsTransformsGroupingAndCollageExport();
 };
 
 void BoardTest::bundledFontWeightGlyphConsistency() {
@@ -430,6 +431,168 @@ void BoardTest::granularModelUpdatesAndFractionalTopZOrder() {
     QVERIFY(std::abs(movedMap.value(QStringLiteral("wx")).toDouble() - 45.0) < 1e-4);
     QVERIFY(std::abs(movedMap.value(QStringLiteral("fontSize")).toDouble() - 28.0) < 1e-4);
 
+    board.closeBoard();
+    lib.shutdown();
+    engine.shutdown();
+}
+
+void BoardTest::contextMenuActionsTransformsGroupingAndCollageExport() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dbPath = tmp.filePath(QStringLiteral("ctx-board/library.db"));
+    const QString imgDir = tmp.filePath(QStringLiteral("imgs"));
+    QDir().mkpath(imgDir);
+
+    QVERIFY(writePng(imgDir + QStringLiteral("/a.png"), 320, 160, QColor(200, 60, 60)));
+    QVERIFY(writePng(imgDir + QStringLiteral("/b.png"), 160, 320, QColor(60, 140, 220)));
+
+    miaopic::AppShellController shell(nullptr);
+    shell.initialize(tmp.filePath(QStringLiteral("cfg")));
+    miaopic::EngineController engine(nullptr);
+    QVERIFY(engine.initialize());
+    miaopic::MediaRegistry registry;
+    registry.setCacheRoot(tmp.filePath(QStringLiteral("cache")));
+    miaopic::LibraryController lib(nullptr);
+    lib.initialize(&engine, &registry, &shell, tmp.filePath(QStringLiteral("cfg")), false);
+    lib.openLibrary(dbPath, false, false);
+    QTRY_VERIFY_WITH_TIMEOUT(lib.libraryOpen(), 5000);
+
+    miaopic::ImportController imp(nullptr);
+    imp.initialize(&engine, &lib, &shell);
+    miaopic::BoardController board(nullptr);
+    board.initialize(&engine, &lib, &registry, &shell);
+
+    QSignalSpy impSpy(&imp, &miaopic::ImportController::importCompleted);
+    imp.importPaths({imgDir}, QStringLiteral("managed"));
+    QTRY_VERIFY_WITH_TIMEOUT(impSpy.count() == 1, 10000);
+    QTRY_COMPARE_WITH_TIMEOUT(lib.countAll(), 2, 5000);
+
+    const QString a0 = lib.cardAssetIdForIndex(0);
+    const QString a1 = lib.cardAssetIdForIndex(1);
+
+    QSignalSpy loadedSpy(&board, &miaopic::BoardController::boardLoaded);
+    board.createBoard(QStringLiteral("右键规范验证板"), QStringLiteral("dots"), true);
+    QTRY_COMPARE_WITH_TIMEOUT(loadedSpy.count(), 1, 5000);
+
+    board.addImageNodes({a0, a1}, 100.0, 100.0);
+    const QString txtId = board.addTextNode(QStringLiteral("明度检查备注"), 700.0, 120.0, 220.0, 90.0);
+    QCOMPARE(board.nodeCount(), 3);
+
+    QString img0Id;
+    QString img1Id;
+    for (const QVariant& v : board.nodes()) {
+        const QVariantMap m = v.toMap();
+        if (m.value(QStringLiteral("nodeType")).toString() == QStringLiteral("image")) {
+            if (m.value(QStringLiteral("assetId")).toString() == a0) img0Id = m.value(QStringLiteral("id")).toString();
+            if (m.value(QStringLiteral("assetId")).toString() == a1) img1Id = m.value(QStringLiteral("id")).toString();
+        }
+    }
+    QVERIFY(!img0Id.isEmpty() && !img1Id.isEmpty());
+
+    // 1) 右键命中测试优先级 & 多选保持规则
+    board.selectNode(img0Id, false);
+    board.selectNode(img1Id, true);
+    const QVariantMap img0Before = board.nodeById(img0Id);
+    const QString hit = board.hitTestNodeAtWorld(
+        img0Before.value(QStringLiteral("wx")).toDouble() + 20.0,
+        img0Before.value(QStringLiteral("wy")).toDouble() + 20.0);
+    QCOMPARE(hit, img0Id);
+    // 右键点在已多选集合内的节点上：保持多选态不变
+    board.prepareContextMenuSelection(img0Id);
+    QCOMPARE(board.selectedCount(), 2);
+    QCOMPARE(board.selectionSummary().value(QStringLiteral("mode")).toString(), QStringLiteral("multi_image"));
+    // 右键点在未选中的文字节点上：切换为单选该节点
+    board.prepareContextMenuSelection(txtId);
+    QCOMPARE(board.selectedCount(), 1);
+    QCOMPARE(board.selectionSummary().value(QStringLiteral("mode")).toString(), QStringLiteral("single_text"));
+
+    // 2) 非破坏性图片变换（镜像/翻转/旋转/灰度/裁切/重置）+ 单步 Undo
+    board.toggleImageFlipH({img0Id});
+    board.toggleImageFlipV({img0Id});
+    board.rotateImageCw90({img0Id});
+    board.toggleImageGrayscale({img0Id});
+    board.setImageCrop(img0Id, 0.1, 0.2, 0.6, 0.5);
+    const QVariantMap xform = board.nodeById(img0Id);
+    QCOMPARE(xform.value(QStringLiteral("flipH")).toBool(), true);
+    QCOMPARE(xform.value(QStringLiteral("flipV")).toBool(), true);
+    QCOMPARE(xform.value(QStringLiteral("rotation")).toDouble(), 90.0);
+    QCOMPARE(xform.value(QStringLiteral("grayscale")).toBool(), true);
+    QCOMPARE(xform.value(QStringLiteral("hasCrop")).toBool(), true);
+    QVERIFY(std::abs(xform.value(QStringLiteral("cropX")).toDouble() - 0.1) < 1e-4);
+
+    board.resetImageTransforms(img0Id);
+    QCOMPARE(board.nodeById(img0Id).value(QStringLiteral("rotation")).toDouble(), 0.0);
+    QCOMPARE(board.nodeById(img0Id).value(QStringLiteral("flipH")).toBool(), false);
+    QCOMPARE(board.nodeById(img0Id).value(QStringLiteral("grayscale")).toBool(), false);
+    board.clearImageCrop(img0Id);
+    QCOMPARE(board.nodeById(img0Id).value(QStringLiteral("hasCrop")).toBool(), false);
+    board.resetImageSize1to1(img0Id);
+    QVERIFY(std::abs(board.nodeById(img0Id).value(QStringLiteral("width")).toDouble() -
+                     board.nodeById(img0Id).value(QStringLiteral("naturalWidth")).toDouble()) < 1e-3);
+
+    // 3) 文字形态切换（sticky <-> plain）与对齐
+    board.toggleTextVariant(txtId);
+    QCOMPARE(board.nodeById(txtId).value(QStringLiteral("textVariant")).toString(), QStringLiteral("plain"));
+    QCOMPARE(board.nodeById(txtId).value(QStringLiteral("bgOpacity")).toDouble(), 0.0);
+    board.toggleTextVariant(txtId);
+    QCOMPARE(board.nodeById(txtId).value(QStringLiteral("textVariant")).toString(), QStringLiteral("sticky"));
+    board.setTextAlign({txtId}, QStringLiteral("center"));
+    QCOMPARE(board.nodeById(txtId).value(QStringLiteral("textAlign")).toString(), QStringLiteral("center"));
+
+    // 4) 框选为小画板（单次 Undo）+ 配色 + 锁定含内部节点 + 锁定防拖拽 + 自适应尺寸 + 解散小画板
+    board.selectNode(img0Id, false);
+    board.selectNode(img1Id, true);
+    board.autoArrangeSelected(QStringLiteral("row"), 16.0);
+    const QString wrappedFrm = board.wrapSelectedInFrame(QStringLiteral("分组画板"), 24.0);
+    QVERIFY(!wrappedFrm.isEmpty());
+    QCOMPARE(board.nodeById(img0Id).value(QStringLiteral("parentId")).toString(), wrappedFrm);
+    QCOMPARE(board.nodeById(img1Id).value(QStringLiteral("parentId")).toString(), wrappedFrm);
+
+    board.setFrameColors(wrappedFrm, QStringLiteral("#25364A"), QStringLiteral("#3E5A7A"));
+    QCOMPARE(board.nodeById(wrappedFrm).value(QStringLiteral("bgColor")).toString(), QStringLiteral("#25364A"));
+
+    board.selectNode(wrappedFrm, false);
+    board.toggleLockSelected();
+    QVERIFY(board.isNodeEffectivelyLocked(wrappedFrm));
+    QVERIFY(board.isNodeEffectivelyLocked(img0Id));
+    const double lockedWx = board.nodeById(img0Id).value(QStringLiteral("wx")).toDouble();
+    board.moveNodesInMemory({img0Id}, 50.0, 50.0);
+    QVERIFY(std::abs(board.nodeById(img0Id).value(QStringLiteral("wx")).toDouble() - lockedWx) < 1e-4);
+    board.toggleLockSelected();
+    QVERIFY(!board.isNodeEffectivelyLocked(wrappedFrm));
+
+    board.fitFrameToContent(wrappedFrm, 24.0);
+
+    // 5) 高清拼图 PNG 离屏导出（覆盖小画板及内部节点）
+    const QString collageOut = tmp.filePath(QStringLiteral("export/collage.png"));
+    QSignalSpy expSpy(&board, &miaopic::BoardController::exportCompleted);
+    board.exportNodesAsCollagePng({wrappedFrm}, collageOut, 1.5);
+    QTRY_COMPARE_WITH_TIMEOUT(expSpy.count(), 1, 10000);
+    QCOMPARE(expSpy.at(0).at(0).toBool(), true);
+    QImage exported(collageOut);
+    QVERIFY(!exported.isNull());
+    QVERIFY(exported.width() > 100 && exported.height() > 100);
+
+    // 6) 解散小画板（子节点保持世界坐标不变）+ 克隆 + 全选 + 适应视口 + 替换素材
+    const double wxBeforeUngroup = board.nodeById(img0Id).value(QStringLiteral("wx")).toDouble();
+    board.ungroupFrame(wrappedFrm);
+    QVERIFY(board.nodeById(wrappedFrm).isEmpty());
+    QCOMPARE(board.nodeById(img0Id).value(QStringLiteral("parentId")).toString(), QString());
+    QVERIFY(std::abs(board.nodeById(img0Id).value(QStringLiteral("wx")).toDouble() - wxBeforeUngroup) < 1e-4);
+
+    board.selectNode(img0Id, false);
+    board.cloneSelectedNodes();
+    QCOMPARE(board.nodeCount(), 4);
+
+    board.replaceImageNodeAsset(img0Id, a1);
+    QCOMPARE(board.nodeById(img0Id).value(QStringLiteral("assetId")).toString(), a1);
+
+    board.selectAllNodes();
+    QCOMPARE(board.selectedCount(), 4);
+    const QVariantMap fitVp = board.computeFitAllViewport(1280.0, 720.0, 64.0);
+    QVERIFY(fitVp.value(QStringLiteral("zoom")).toDouble() >= 0.1);
+
+    board.flushDirtyPatchSync();
     board.closeBoard();
     lib.shutdown();
     engine.shutdown();

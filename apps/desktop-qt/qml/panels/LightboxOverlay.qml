@@ -15,6 +15,7 @@ Item {
     property real revealProgress: 0.0
     property var heroRect: null
     property bool pendingOpenReveal: false
+    property var standaloneMeta: null
 
     // 视图交互状态
     property real zoomScale: 1.0
@@ -41,9 +42,15 @@ Item {
     property bool rawLinearDevelop: false
 
     readonly property bool activeDisplay: lightbox.open || lightbox.closing
-    readonly property int totalCount: LibraryController.currentAssetCount
-    readonly property var currentMeta: (lightbox.activeDisplay && lightbox.currentIndex >= 0 && lightbox.currentIndex < lightbox.totalCount)
-        ? LibraryController.assetAt(lightbox.currentIndex) : ({})
+    readonly property int totalCount: lightbox.standaloneMeta !== null ? 1 : LibraryController.currentAssetCount
+    readonly property var currentMeta: {
+        if (!lightbox.activeDisplay) return ({})
+        if (lightbox.standaloneMeta !== null) return lightbox.standaloneMeta
+        if (lightbox.currentIndex >= 0 && lightbox.currentIndex < LibraryController.currentAssetCount) {
+            return LibraryController.assetAt(lightbox.currentIndex)
+        }
+        return ({})
+    }
     readonly property string currentAssetId: currentMeta && currentMeta.id ? String(currentMeta.id) : ""
     readonly property string currentThumbUrl: currentMeta && currentMeta.thumbUrl ? String(currentMeta.thumbUrl) : ""
     readonly property string currentPreviewUrl: currentMeta && currentMeta.previewUrl ? String(currentMeta.previewUrl) : ""
@@ -151,6 +158,7 @@ Item {
         previewImg.loadedSource = ""
         lightbox.debouncedPreviewUrl = ""
         lightbox.currentIndex = -1
+        lightbox.standaloneMeta = null
         lightbox.closedAtIndex(landed)
         lightbox.closeFinished()
     }
@@ -184,8 +192,9 @@ Item {
     }
 
     function openAt(index: int, sourceRect: var): void {
-        if (lightbox.totalCount <= 0) return
-        const clamped = Math.max(0, Math.min(lightbox.totalCount - 1, index))
+        if (LibraryController.currentAssetCount <= 0) return
+        lightbox.standaloneMeta = null
+        const clamped = Math.max(0, Math.min(LibraryController.currentAssetCount - 1, index))
         if (lightbox.open && clamped === lightbox.currentIndex) { lightbox.wakeChrome(); return }
         openAnim.stop(); closeAnim.stop(); revealFallbackTimer.stop(); previewRetryTimer.stop()
         const sameAsPrevious = (lightbox.closing && clamped === lightbox.currentIndex)
@@ -220,6 +229,38 @@ Item {
         else revealFallbackTimer.restart()
     }
 
+    function openStandalone(meta: var): void {
+        if (!meta || !meta.id || String(meta.id).length === 0) return
+        openAnim.stop(); closeAnim.stop(); revealFallbackTimer.stop(); previewRetryTimer.stop()
+        lightbox.closing = false
+        lightbox.heroRect = null
+        lightbox.revealProgress = 0.0
+        lightbox.previewRetryCount = 0
+        hdrStageItem.prepareForSwitch()
+        tiledStageItem.prepareForSwitch()
+        animStageItem.prepareForSwitch()
+        thumbImg.loadedSource = ""
+        previewImg.loadedSource = ""
+        lightbox.debouncedPreviewUrl = ""
+        lightbox.currentIndex = -1
+        lightbox.standaloneMeta = meta
+        lightbox.resetFit()
+        lightbox.mirrorX = false; lightbox.mirrorY = false; lightbox.rotationDeg = 0
+        lightbox.grayscaleMode = false; lightbox.eyedropperMode = false; lightbox.annotateMode = false; lightbox.slideshowActive = false
+        lightbox.bgMode = ({ dark: 0, mid: 1, light: 2, checker: 3 })[AppShellController.lightboxDefaultBg] ?? (Theme.isDark ? 0 : 2)
+        lightbox.hdrExposureEv = 0.0; lightbox.hdrToneMapMode = 0; lightbox.rawLinearDevelop = false
+        lightbox.pendingOpenReveal = true
+        lightbox.open = true
+        lightbox.wakeChrome()
+        previewDebounceTimer.stop()
+        lightbox.previewFromRamCache = TransferController.hasCachedPreview(lightbox.currentAssetId)
+        lightbox.debouncedPreviewUrl = lightbox.currentPreviewUrl
+        OrganizeController.loadAssetDetail(lightbox.currentAssetId)
+        StudioController.loadAnnotations(lightbox.currentAssetId)
+        if (lightbox.firstFrameReady) lightbox.startOpenReveal()
+        else revealFallbackTimer.restart()
+    }
+
     function close(targetRect: var): void {
         if (!lightbox.open) return
         openAnim.stop(); revealFallbackTimer.stop(); previewRetryTimer.stop()
@@ -240,7 +281,7 @@ Item {
     }
 
     function goTo(index: int): void {
-        if (!lightbox.open || lightbox.totalCount <= 0) return
+        if (!lightbox.open || lightbox.standaloneMeta !== null || lightbox.totalCount <= 0) return
         const clamped = Math.max(0, Math.min(lightbox.totalCount - 1, index))
         if (clamped === lightbox.currentIndex) return
         previewRetryTimer.stop()

@@ -15,6 +15,7 @@
 #include <QVariantMap>
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "controllers/ControllerCommon.h"
@@ -53,6 +54,18 @@ struct BoardNodeModelRow {
     QString bgColor;
     double bgOpacity = 1.0;
     double bgRadius = 8.0;
+    QString textVariant = QStringLiteral("sticky");
+    QString textAlign = QStringLiteral("left");
+    QString borderColor;
+    bool locked = false;
+    bool flipH = false;
+    bool flipV = false;
+    bool grayscale = false;
+    double cropX = 0.0;
+    double cropY = 0.0;
+    double cropW = 1.0;
+    double cropH = 1.0;
+    bool hasCrop = false;
     QString thumbUrl;
     QString previewUrl;
     QString fileUrl;
@@ -97,6 +110,18 @@ public:
         BgColorRole,
         BgOpacityRole,
         BgRadiusRole,
+        TextVariantRole,
+        TextAlignRole,
+        BorderColorRole,
+        LockedRole,
+        FlipHRole,
+        FlipVRole,
+        GrayscaleRole,
+        CropXRole,
+        CropYRole,
+        CropWRole,
+        CropHRole,
+        HasCropRole,
         ThumbUrlRole,
         PreviewUrlRole,
         FileUrlRole,
@@ -117,6 +142,7 @@ public:
     void syncFrom(QVector<BoardNodeModelRow> nextRows);
     void updateRowGeometry(int row, double x, double y, double wx, double wy, double w, double h);
     void updateRowStyle(int row, const BoardNodeItemData& n);
+    void updateRowVisualProps(int row, const BoardNodeItemData& n, bool effectiveLocked);
     void updateRowText(int row, const QString& title, const QString& text);
     [[nodiscard]] QVariantList toVariantList() const;
     [[nodiscard]] QVariantMap rowVariantMap(int row) const;
@@ -153,6 +179,18 @@ struct BoardNodeItemData {
     QString cachedBgColor;
     double cachedBgOpacity = 1.0;
     double cachedBgRadius = 8.0;
+    QString cachedTextVariant = QStringLiteral("sticky");
+    QString cachedTextAlign = QStringLiteral("left");
+    QString cachedBorderColor;
+    bool cachedLocked = false;
+    bool cachedFlipH = false;
+    bool cachedFlipV = false;
+    bool cachedGrayscale = false;
+    double cachedCropX = 0.0;
+    double cachedCropY = 0.0;
+    double cachedCropW = 1.0;
+    double cachedCropH = 1.0;
+    bool cachedHasCrop = false;
 
     void syncPropsCache();
 
@@ -313,21 +351,63 @@ public:
                                          double newW, double newH);
     Q_INVOKABLE void finishTransform(bool tryAutoReparent = true);
 
-    // 选择集
+    // 选择集与命中测试
     Q_INVOKABLE void selectNode(const QString& nodeId, bool additive = false);
     Q_INVOKABLE void selectNodesInWorldRect(double wx, double wy, double ww, double wh,
                                             bool additive = false,
                                             const QString& excludeFrameId = QString());
+    Q_INVOKABLE void selectAllNodes();
     Q_INVOKABLE void clearSelection();
+    Q_INVOKABLE QString hitTestNodeAtWorld(double wx, double wy) const;
+    Q_INVOKABLE void prepareContextMenuSelection(const QString& hitNodeId);
+    Q_INVOKABLE QVariantMap selectionSummary() const;
+    Q_INVOKABLE bool isNodeEffectivelyLocked(const QString& nodeId) const;
 
-    // Rust 单一真源几何运算、PureRef 四种规格化、跨小画板重挂、Fractional Z-Order、Undo/Redo
+    // Rust 单一真源几何运算、PureRef 四种规格化、自动排列、跨小画板重挂、Fractional Z-Order、Undo/Redo
     Q_INVOKABLE void alignSelected(const QString& mode);
     Q_INVOKABLE void normalizeSelected(const QString& mode, double targetValue = 0.0);
+    Q_INVOKABLE void autoArrangeSelected(const QString& mode, double gap = 14.0);
     Q_INVOKABLE void reparentNode(const QString& nodeId, const QString& newParentId);
     Q_INVOKABLE void bringSelectedToFront();
+    Q_INVOKABLE void bringSelectedForward();
+    Q_INVOKABLE void sendSelectedBackward();
     Q_INVOKABLE void sendSelectedToBack();
     Q_INVOKABLE void undo() { stepHistory(true); }
     Q_INVOKABLE void redo() { stepHistory(false); }
+
+    // 非破坏性图片变换、裁剪、重置与替换
+    Q_INVOKABLE void toggleImageFlipH(const QStringList& nodeIds);
+    Q_INVOKABLE void toggleImageFlipV(const QStringList& nodeIds);
+    Q_INVOKABLE void rotateImageCw90(const QStringList& nodeIds);
+    Q_INVOKABLE void toggleImageGrayscale(const QStringList& nodeIds);
+    Q_INVOKABLE void setImageCrop(const QString& nodeId, double cx, double cy, double cw, double ch);
+    Q_INVOKABLE void clearImageCrop(const QString& nodeId);
+    Q_INVOKABLE void resetImageSize1to1(const QString& nodeId);
+    Q_INVOKABLE void resetImageTransforms(const QString& nodeId);
+    Q_INVOKABLE void replaceImageNodeAsset(const QString& nodeId, const QString& newAssetId);
+
+    // 分组、小画板、锁定、便签形态与对齐、克隆、剪贴板与拼图导出
+    Q_INVOKABLE QString wrapSelectedInFrame(const QString& title = QStringLiteral("小画板"),
+                                            double padding = 24.0);
+    Q_INVOKABLE void detachSelectedFromFrame();
+    Q_INVOKABLE void attachNodeToOverlappingFrame(const QString& nodeId);
+    Q_INVOKABLE void ungroupFrame(const QString& frameId);
+    Q_INVOKABLE void fitFrameToContent(const QString& frameId, double padding = 24.0);
+    Q_INVOKABLE void deleteFrameWithChildren(const QString& frameId);
+    Q_INVOKABLE void toggleLockSelected();
+    Q_INVOKABLE void toggleTextVariant(const QString& nodeId);
+    Q_INVOKABLE void setTextAlign(const QStringList& nodeIds, const QString& align);
+    Q_INVOKABLE void setFrameColors(const QString& frameId, const QString& bgColor,
+                                    const QString& borderColor);
+    Q_INVOKABLE void cloneSelectedNodes();
+    Q_INVOKABLE void copySelectedNodesToClipboard();
+    Q_INVOKABLE void copyImageNodeBitmap(const QString& nodeId);
+    Q_INVOKABLE void pasteAtWorld(double worldX, double worldY);
+    Q_INVOKABLE bool canPaste() const;
+    Q_INVOKABLE QVariantMap computeFitAllViewport(double viewWidth, double viewHeight,
+                                                  double margin = 64.0) const;
+    Q_INVOKABLE void exportNodesAsCollagePng(const QStringList& nodeIds,
+                                             const QString& outputPathOrUrl, double scale = 2.0);
 
     // 导出与画廊删除前反向引用告警
     Q_INVOKABLE void exportMboard(const QString& outputPathOrUrl, bool includeOriginals = true);
@@ -386,6 +466,7 @@ private:
     BoardNodeModelRow makeModelRow(const BoardNodeItemData& n) const;
     void patchNodesGeometryInPlace(const QVector<int>& rows);
     void patchNodesStyleInPlace(const QVector<int>& rows);
+    void patchNodesVisualPropsInPlace(const QVector<int>& rows);
     void patchNodeTextInPlace(int row);
     void registerNodeAssets();
     QPointF computeWorldPos(const QString& nodeId) const;
@@ -397,9 +478,16 @@ private:
     QJsonObject buildDirtyPatchJson(uint64_t patchSeq) const;
     void resetSessionTracking();
     QJsonObject buildGeoNodesPayload(const QString& op, const QString& mode) const;
+    QJsonObject buildZOrderPayload(const QString& mode, const QStringList& selectedLayerIds,
+                                   bool framesLayer) const;
     template <typename ApplyFn>
     void applyGeoOp(const QJsonObject& req, const QString& errPrefix, ApplyFn&& applyFn);
     void reorderSelected(const QString& mode, const QString& targetId);
+    void reorderSelectedLayer(const QString& mode);
+    QString findOverlappingFrameId(const QString& nodeId) const;
+    QStringList collectDescendantIds(const QString& frameId) const;
+    bool mutateImageNodesProps(const QStringList& nodeIds,
+                               const std::function<bool(BoardNodeItemData&, QJsonObject&)>& fn);
     void pushUndo(BoardUndoEntry entry);
     void applyUndoEntry(const BoardUndoEntry& entry, bool isUndo);
     void stepHistory(bool isUndo);
@@ -454,6 +542,8 @@ private:
     QHash<QString, BoardNodeItemData> m_styleBefore;
     std::vector<BoardUndoEntry> m_undoStack;
     std::vector<BoardUndoEntry> m_redoStack;
+    std::vector<BoardNodeItemData> m_nodeClipboard;
+    QString m_lastCopiedClipboardMarker;
     QVariantList m_reverseRefBoards;
 };
 

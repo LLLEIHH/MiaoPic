@@ -166,6 +166,12 @@ set(_qml_panels
     qml/panels/BoardTextDockBar.qml
     qml/panels/BoardTextWeightPopover.qml
     qml/panels/BoardTextBoxPopover.qml
+    qml/panels/BoardMenuIconBar.qml
+    qml/panels/BoardMenuSwatchBar.qml
+    qml/panels/BoardImageCropOverlay.qml
+    qml/panels/BoardImageMenu.qml
+    qml/panels/BoardMultiMenu.qml
+    qml/panels/BoardContextMenu.qml
     qml/panels/SmartFolderPanel.qml
     qml/panels/FolderTreePanel.qml
     qml/panels/TagFilterPanel.qml
@@ -272,6 +278,8 @@ qt_add_qml_module(miaopic_controllers
         src/controllers/BoardControllerOps.cpp
         src/controllers/BoardControllerGeo.cpp
         src/controllers/BoardControllerStyle.cpp
+        src/controllers/BoardControllerActions.cpp
+        src/controllers/BoardControllerExport.cpp
         src/controllers/PluginController.h
         src/controllers/PluginController.cpp
         src/controllers/PluginControllerOps.cpp

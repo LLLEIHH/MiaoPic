@@ -1,5 +1,6 @@
 //! 自由白板（Moodboard）核心引擎模块：轻量场景图 + 局部坐标系 + FTS5 全文检索。
 
+pub mod arrange;
 pub mod export;
 pub mod fts;
 pub mod geometry;
@@ -179,6 +180,7 @@ pub struct BoardTextHit {
     pub content: String,
 }
 
+pub use arrange::{arrange_nodes, ArrangeMode};
 pub use export::{export_mboard, MboardExportOutcome};
 pub use geometry::{
     align_nodes, normalize_nodes, reparent_node, to_local, to_world, AlignOp, NodeGeo,
@@ -189,7 +191,8 @@ pub use store::{
     referenced_boards_for_assets, rename_board, search_board_text,
 };
 pub use zorder::{
-    bring_to_front, move_between, next_bottom, next_top, send_to_back, ZOrderChange,
+    bring_batch_to_front, bring_forward, bring_to_front, move_between, next_bottom, next_top,
+    send_backward, send_batch_to_back, send_to_back, ZOrderChange,
 };
 
 #[cfg(test)]

@@ -60,6 +60,7 @@ signals:
     void marqueeChanged();
     void marqueeFinished(double worldX, double worldY, double worldW, double worldH, bool additive);
     void canvasClicked();
+    void contextMenuRequested(double screenX, double screenY, double worldX, double worldY);
 
 protected:
     QSGNode* updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* data) override;
@@ -93,6 +94,7 @@ private:
     bool m_marqueePress = false;
     bool m_marqueeActive = false;
     bool m_marqueeAdditive = false;
+    bool m_rightPressing = false;
     QPointF m_dragStartScreen;
     double m_panStartX = 0.0;
     double m_panStartY = 0.0;

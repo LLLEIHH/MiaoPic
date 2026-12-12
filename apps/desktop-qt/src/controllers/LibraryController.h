@@ -208,6 +208,8 @@ public:
 
     Q_INVOKABLE QVariantMap assetAt(int index) const;
     Q_INVOKABLE QVariantMap assetById(const QString& assetId) const;
+    Q_INVOKABLE int indexForAssetId(const QString& assetId) const;
+    Q_INVOKABLE void locateAssetInLibrary(const QString& assetId);
     Q_INVOKABLE QString urlToLocalPath(const QUrl& url) const { return AppPaths::urlToNativePath(url); }
     Q_INVOKABLE QString defaultLibraryPath() const;
 
@@ -319,6 +321,7 @@ signals:
     void checkpointChanged();
     void inlineFolderCreateChanged();
     void dataMutated();
+    void assetLocateReady(int index, const QString& assetId);
     void watchBatchReceived(const QString& rootId, int created, int restored, int markedOffline);
 
 private:
@@ -430,6 +433,8 @@ private:
     QString m_watcherSummary = QStringLiteral("未监听");
     QString m_lastError;
     QString m_lastCheckpointSummary;
+    QString m_pendingLocateAssetId;
+    uint64_t m_locateSeq = 0;
 };
 
 }  // namespace miaopic

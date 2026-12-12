@@ -618,6 +618,17 @@ void LibraryController::applyParsedSnapshot(std::shared_ptr<ParsedSnapshotData> 
     if (subsChanged) emit subfoldersChanged();
     if (metaIncluded) emit recentFoldersChanged();
     emit snapshotChanged();
+
+    if (!m_pendingLocateAssetId.isEmpty()) {
+        const QString targetId = std::exchange(m_pendingLocateAssetId, QString());
+        const auto it = m_assetIndexById.constFind(targetId);
+        if (it != m_assetIndexById.constEnd() && it.value() < m_assets.size()) {
+            emit assetLocateReady(static_cast<int>(it.value()), targetId);
+        } else if (m_nav.section != QStringLiteral("all")) {
+            m_pendingLocateAssetId = targetId;
+            resetAllFilters();
+        }
+    }
 }
 
 void LibraryController::triggerStartupThumbPrewarm() {

@@ -160,6 +160,19 @@ bool BoardController::applyTextStylePatchInMemory(const QStringList& nodeIds,
         patchHex(QStringLiteral("bgColor"));
         patchDouble(QStringLiteral("bgOpacity"), 0.0, 1.0, 100.0);
         patchDouble(QStringLiteral("bgRadius"), 0.0, 64.0, 1.0);
+        if (stylePatch.contains(QStringLiteral("variant"))) {
+            const QString v = stylePatch.value(QStringLiteral("variant")).toString();
+            if (v == QStringLiteral("plain") || v == QStringLiteral("sticky")) {
+                obj.insert(QStringLiteral("variant"), v);
+            }
+        }
+        if (stylePatch.contains(QStringLiteral("textAlign"))) {
+            const QString a = stylePatch.value(QStringLiteral("textAlign")).toString();
+            if (a == QStringLiteral("left") || a == QStringLiteral("center") ||
+                a == QStringLiteral("right")) {
+                obj.insert(QStringLiteral("textAlign"), a);
+            }
+        }
 
         const QString nextJson = JsonUtil::toCompactString(obj);
         if (nextJson != n.propsJson) {
@@ -260,6 +273,7 @@ void BoardController::resetTextStyle(const QStringList& nodeIds) {
         QStringLiteral("fontSize"),   QStringLiteral("bold"),      QStringLiteral("italic"),
         QStringLiteral("underline"),  QStringLiteral("fontWeight"), QStringLiteral("textColor"),
         QStringLiteral("bgColor"),    QStringLiteral("bgOpacity"), QStringLiteral("bgRadius"),
+        QStringLiteral("variant"),    QStringLiteral("textAlign"),
     };
 
     BoardUndoEntry u;

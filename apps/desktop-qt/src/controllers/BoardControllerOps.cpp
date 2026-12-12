@@ -130,7 +130,7 @@ void BoardController::addImageNodes(const QStringList& assetIds, double worldX, 
 void BoardController::updateNodeText(const QString& nodeId, const QString& textOrTitle) {
     if (!m_boardOpen || !ensureWritable(QStringLiteral("updateText"))) return;
     const int idx = findNodeIndex(nodeId);
-    if (idx < 0) return;
+    if (idx < 0 || isNodeEffectivelyLocked(nodeId)) return;
 
     BoardUndoEntry u;
     BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
@@ -206,6 +206,7 @@ void BoardController::moveNodesInMemory(const QStringList& nodeIds, double dxWor
     for (size_t i = 0; i < m_nodes.size(); ++i) {
         BoardNodeItemData& n = m_nodes[i];
         if (!moving.contains(n.id)) continue;
+        if (isNodeEffectivelyLocked(n.id)) continue;
         // 若父小画板也在本次移动集中，不重复叠加子节点局部坐标
         if (!n.parentId.isEmpty() && moving.contains(n.parentId)) continue;
         n.x += dxWorld;
@@ -241,7 +242,7 @@ void BoardController::setNodeRectInMemory(const QString& nodeId, double newWx, d
                                           double newW, double newH) {
     if (!canEditInMemory()) return;
     const int idx = findNodeIndex(nodeId);
-    if (idx < 0) return;
+    if (idx < 0 || isNodeEffectivelyLocked(nodeId)) return;
     BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
     const QPointF parentW = n.parentId.isEmpty() ? QPointF(0.0, 0.0) : computeWorldPos(n.parentId);
     n.x = newWx - parentW.x();
@@ -375,6 +376,16 @@ void BoardController::cycleBgStyle() {
                    ? QStringLiteral("grid")
                    : (m_bgStyle == QStringLiteral("grid") ? QStringLiteral("plain")
                                                           : QStringLiteral("dots")));
+}
+
+void BoardController::selectAllNodes() {
+    if (!m_boardOpen) return;
+    QStringList all;
+    all.reserve(static_cast<qsizetype>(m_nodes.size()));
+    for (const BoardNodeItemData& n : m_nodes) all.append(n.id);
+    if (m_selectedIds == all) return;
+    m_selectedIds = std::move(all);
+    emit selectionChanged();
 }
 
 void BoardController::clearSelection() {

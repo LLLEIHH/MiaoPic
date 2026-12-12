@@ -14,7 +14,7 @@ namespace miaopic {
 
 BoardCanvasItem::BoardCanvasItem(QQuickItem* parent) : QQuickItem(parent) {
     setFlag(ItemHasContents, true);
-    setAcceptedMouseButtons(Qt::LeftButton | Qt::MiddleButton);
+    setAcceptedMouseButtons(Qt::LeftButton | Qt::MiddleButton | Qt::RightButton);
     setClip(true);
 }
 
@@ -118,6 +118,11 @@ void BoardCanvasItem::mousePressEvent(QMouseEvent* event) {
         event->accept();
         return;
     }
+    if (event->button() == Qt::RightButton) {
+        m_rightPressing = true;
+        event->accept();
+        return;
+    }
     if (event->button() == Qt::LeftButton) {
         m_marqueePress = true;
         m_marqueeActive = false;
@@ -132,9 +137,9 @@ void BoardCanvasItem::mousePressEvent(QMouseEvent* event) {
 
 void BoardCanvasItem::mouseMoveEvent(QMouseEvent* event) {
     if (m_panning) {
-        const QPointF d = event->position() - m_dragStartScreen;
-        m_vpX = m_panStartX + d.x();
-        m_vpY = m_panStartY + d.y();
+        const QPointF delta = event->position() - m_dragStartScreen;
+        m_vpX = m_panStartX + delta.x();
+        m_vpY = m_panStartY + delta.y();
         emit viewportChanged();
         update();
         event->accept();
@@ -165,6 +170,14 @@ void BoardCanvasItem::mouseReleaseEvent(QMouseEvent* event) {
         event->accept();
         return;
     }
+    if (m_rightPressing && event->button() == Qt::RightButton) {
+        m_rightPressing = false;
+        const QPointF p = event->position();
+        emit contextMenuRequested(p.x(), p.y(), (p.x() - m_vpX) / m_vpZoom,
+                                  (p.y() - m_vpY) / m_vpZoom);
+        event->accept();
+        return;
+    }
     if (m_marqueePress && event->button() == Qt::LeftButton) {
         if (m_marqueeActive) {
             const QRectF r = m_marqueeRect;
@@ -187,6 +200,7 @@ void BoardCanvasItem::mouseUngrabEvent() {
         setCursor(Qt::ArrowCursor);
         emit interactionChanged();
     }
+    m_rightPressing = false;
     if (m_marqueePress || m_marqueeActive) clearMarquee();
     QQuickItem::mouseUngrabEvent();
 }

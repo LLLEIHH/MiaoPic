@@ -11,10 +11,18 @@ Item {
 
     property bool spaceHeld: false
     property bool drawerOpen: false
+    property string replacingNodeId: ""
     property real topHudOffset: Theme.galleryTopSafe
     property real settledZoom: 1.0
     property bool frameMarqueeActive: false
     property rect frameMarqueeRect: Qt.rect(0, 0, 0, 0)
+    readonly property bool cropOverlayActive: cropOverlay.active
+    readonly property bool canvasPanning: canvas.panning
+
+    signal requestOpenLightboxAsset(string assetId, var nodeMeta)
+    signal requestLocateInLibrary(string assetId)
+    signal requestCompareAssets(var assetIds)
+    signal requestRelocateOffline()
 
     function centerWorldPoint(): point {
         const z = Math.max(0.1, canvas.viewportZoom)
@@ -22,6 +30,76 @@ Item {
             (boardView.width * 0.5 - canvas.viewportX) / z,
             (boardView.height * 0.5 - canvas.viewportY) / z
         )
+    }
+
+    function fitAllContent(): void {
+        const vp = BoardController.computeFitAllViewport(boardView.width, boardView.height, 64.0)
+        canvas.viewportX = Number(vp.vpX)
+        canvas.viewportY = Number(vp.vpY)
+        canvas.viewportZoom = Number(vp.zoom)
+        boardView.settledZoom = canvas.viewportZoom
+        BoardController.setViewportInMemory(canvas.viewportX, canvas.viewportY, canvas.viewportZoom, true)
+    }
+
+    function resetZoom100(): void {
+        const c = boardView.centerWorldPoint()
+        canvas.viewportZoom = 1.0
+        canvas.viewportX = boardView.width * 0.5 - c.x
+        canvas.viewportY = boardView.height * 0.5 - c.y
+        boardView.settledZoom = 1.0
+        BoardController.setViewportInMemory(canvas.viewportX, canvas.viewportY, 1.0, true)
+    }
+
+    function startEditNode(nodeId: string): void {
+        if (!nodeId || nodeId.length === 0) return
+        for (let i = 0; i < nodeRepeater.count; ++i) {
+            const it = nodeRepeater.itemAt(i) as BoardNodeItem
+            if (it && it.nodeId === nodeId) {
+                it.startEdit()
+                return
+            }
+        }
+    }
+
+    function cancelCrop(): void {
+        cropOverlay.cancelCrop()
+    }
+
+    function openSelectedImageLightbox(): bool {
+        const sum = BoardController.selectionSummary()
+        if (String(sum.mode || "") === "single_image" && !sum.missingAsset && !sum.offlineAsset) {
+            boardView.requestOpenLightboxAsset(String(sum.primaryAssetId || ""), sum.primaryNode || ({}))
+            return true
+        }
+        return false
+    }
+
+    function handleBoardAction(act: string): void {
+        if (!BoardController.boardOpen) return
+        const sum = BoardController.selectionSummary()
+        const c = boardView.centerWorldPoint()
+        if (act === "copy") BoardController.copySelectedNodesToClipboard()
+        else if (act === "paste") BoardController.pasteAtWorld(c.x - 100, c.y - 80)
+        else if (act === "clone") BoardController.cloneSelectedNodes()
+        else if (act === "selectAll") BoardController.selectAllNodes()
+        else if (act === "wrapFrame") BoardController.wrapSelectedInFrame("小画板", 24.0)
+        else if (act === "ungroupFrame") {
+            if (String(sum.mode || "") === "single_frame") BoardController.ungroupFrame(String(sum.primaryId || ""))
+        } else if (act === "toggleLock") BoardController.toggleLockSelected()
+        else if (act === "flipH") {
+            if (BoardController.selectedCount > 0) BoardController.toggleImageFlipH(BoardController.selectedNodeIds)
+        } else if (act === "arrangeCompact") {
+            if (BoardController.selectedCount >= 2) BoardController.autoArrangeSelected("compact", 12)
+        } else if (act === "layerUp") BoardController.bringSelectedForward()
+        else if (act === "layerDown") BoardController.sendSelectedBackward()
+        else if (act === "newText") BoardController.addTextNode("双击编辑文字注释...", c.x - 120, c.y - 55, 240, 110)
+        else if (act === "newFrame") BoardController.addFrameNode("小画板", c.x - 280, c.y - 200, 560, 400)
+        else if (act === "editText") {
+            if (String(sum.mode || "") === "single_text") boardView.startEditNode(String(sum.primaryId || ""))
+        } else if (act === "editFrame") {
+            if (String(sum.mode || "") === "single_frame") boardView.startEditNode(String(sum.primaryId || ""))
+        } else if (act === "fitAll") boardView.fitAllContent()
+        else if (act === "zoom100") boardView.resetZoom100()
     }
 
     // 缩放防抖：快速滚轮期间平滑过渡，停稳 80ms 后按真实屏幕字号重光栅化文本与升级高清图
@@ -66,6 +144,14 @@ Item {
             onCanvasClicked: {
                 textDockBar.closePopovers()
                 BoardController.clearSelection()
+            }
+            onContextMenuRequested: (sx, sy, wx, wy) => {
+                if (!BoardController.boardOpen) return
+                textDockBar.closePopovers()
+                if (cropOverlay.active) cropOverlay.cancelCrop()
+                const hitId = BoardController.hitTestNodeAtWorld(wx, wy)
+                BoardController.prepareContextMenuSelection(hitId)
+                boardContextMenu.openAt(boardView, sx, sy, wx, wy)
             }
         }
 
@@ -151,7 +237,10 @@ Item {
             const c = boardView.centerWorldPoint()
             BoardController.addTextNode("双击编辑文字注释...", c.x - 120, c.y - 55, 240, 110)
         }
-        onToggleDrawerRequested: boardView.drawerOpen = !boardView.drawerOpen
+        onToggleDrawerRequested: {
+            boardView.replacingNodeId = ""
+            boardView.drawerOpen = !boardView.drawerOpen
+        }
         onResetViewportRequested: canvas.resetViewport()
         onExportRequested: exportDialog.open()
     }
@@ -180,15 +269,15 @@ Item {
                 Layout.fillWidth: true
                 MText {
                     Layout.fillWidth: true
-                    text: "点击素材加入当前白板"
-                    color: Theme.textEmphasis
+                    text: boardView.replacingNodeId.length > 0 ? "选择素材替换失效占位节点" : "点击素材加入当前白板"
+                    color: boardView.replacingNodeId.length > 0 ? Theme.accentText : Theme.textEmphasis
                     fontSize: Theme.fontSizeMd
                     fontWeight: Theme.weightEmphasis
                 }
                 MIconButton {
                     iconText: "✕"
                     buttonSize: 20
-                    onClicked: boardView.drawerOpen = false
+                    onClicked: { boardView.replacingNodeId = ""; boardView.drawerOpen = false }
                 }
             }
 
@@ -246,8 +335,14 @@ Item {
                             cursorShape: Qt.PointingHandCursor
                             onClicked: {
                                 if (pickCell.meta && pickCell.meta.id) {
-                                    const c = boardView.centerWorldPoint()
-                                    BoardController.addImageNodes([String(pickCell.meta.id)], c.x - 120, c.y - 90)
+                                    if (boardView.replacingNodeId.length > 0) {
+                                        BoardController.replaceImageNodeAsset(boardView.replacingNodeId, String(pickCell.meta.id))
+                                        boardView.replacingNodeId = ""
+                                        boardView.drawerOpen = false
+                                    } else {
+                                        const c = boardView.centerWorldPoint()
+                                        BoardController.addImageNodes([String(pickCell.meta.id)], c.x - 120, c.y - 90)
+                                    }
                                 }
                             }
                         }
@@ -278,6 +373,32 @@ Item {
             enabled: LibraryController.libraryOpen && !LibraryController.readOnly
             onClicked: BoardController.createBoard("新建白板", "dots", true)
         }
+    }
+
+    // 6) 画布内非破坏性图片裁剪编辑层
+    BoardImageCropOverlay {
+        id: cropOverlay
+        z: 36
+        viewportX: canvas.viewportX
+        viewportY: canvas.viewportY
+        canvasZoom: canvas.viewportZoom
+    }
+
+    // 7) 自由白板上下文右键菜单（单图 / 多选 / 文字便签 / 小画板 / 空白画布）
+    BoardContextMenu {
+        id: boardContextMenu
+        onRequestLightbox: (aid, meta) => boardView.requestOpenLightboxAsset(aid, meta)
+        onRequestLocateInLibrary: (aid) => boardView.requestLocateInLibrary(aid)
+        onRequestCompare: (ids) => boardView.requestCompareAssets(ids)
+        onRequestStartCrop: (nid) => cropOverlay.beginCrop(nid)
+        onRequestReplaceAsset: (nid) => {
+            boardView.replacingNodeId = nid
+            boardView.drawerOpen = true
+        }
+        onRequestRelocateOffline: boardView.requestRelocateOffline()
+        onRequestStartNodeEdit: (nid) => boardView.startEditNode(nid)
+        onRequestFitAllViewport: boardView.fitAllContent()
+        onRequestResetZoom100: boardView.resetZoom100()
     }
 
     // .mboard 分享包导出对话框

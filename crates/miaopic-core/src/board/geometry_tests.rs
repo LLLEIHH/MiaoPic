@@ -1,10 +1,14 @@
 //! 白板几何运算与分数索引单元测试（Step 1.6）。
 
+use super::arrange::{arrange_nodes, ArrangeMode};
 use super::geometry::{
     align_nodes, normalize_nodes, reparent_node, to_local, to_world, AlignOp, NodeGeo,
     NormalizeMode,
 };
-use super::zorder::{bring_to_front, move_between, next_bottom, next_top, send_to_back, ZOrderChange};
+use super::zorder::{
+    bring_batch_to_front, bring_forward, bring_to_front, move_between, next_bottom, next_top,
+    send_backward, send_batch_to_back, send_to_back, ZOrderChange,
+};
 use std::collections::HashMap;
 
 fn approx(a: f64, b: f64) {
@@ -188,4 +192,68 @@ fn zorder_fractional_indexing_updates_single_row_and_maintains_order() {
     };
     assert_eq!(node_id, "c");
     assert!(z_index > z1 && z_index < z2);
+
+    // 单步上移 / 下移
+    let ZOrderChange::Single { node_id: up_id, z_index: up_z } = bring_forward(&ordered, "a").unwrap() else {
+        panic!("expected single up");
+    };
+    assert_eq!(up_id, "a");
+    assert!(up_z > z2 && up_z < z3);
+
+    let ZOrderChange::Single { node_id: dn_id, z_index: dn_z } = send_backward(&ordered, "c").unwrap() else {
+        panic!("expected single down");
+    };
+    assert_eq!(dn_id, "c");
+    assert!(dn_z > z1 && dn_z < z2);
+
+    // 批量置顶 / 置底保持相对顺序
+    let ZOrderChange::Renumber(front_batch) =
+        bring_batch_to_front(&ordered, &["a".into(), "b".into()]).unwrap()
+    else {
+        panic!("expected batch front");
+    };
+    assert_eq!(front_batch.len(), 2);
+    assert_eq!(front_batch[0].0, "a");
+    assert_eq!(front_batch[1].0, "b");
+    assert!(front_batch[0].1 > z3 && front_batch[1].1 > front_batch[0].1);
+
+    let ZOrderChange::Renumber(back_batch) =
+        send_batch_to_back(&ordered, &["b".into(), "c".into()]).unwrap()
+    else {
+        panic!("expected batch back");
+    };
+    assert_eq!(back_batch.len(), 2);
+    assert_eq!(back_batch[0].0, "b");
+    assert_eq!(back_batch[1].0, "c");
+    assert!(back_batch[0].1 < back_batch[1].1 && back_batch[1].1 < z1);
+}
+
+#[test]
+fn auto_arrange_modes_respect_world_and_local_coords() {
+    let nodes = vec![
+        geo("frm", None, 100.0, 50.0, 400.0, 400.0),
+        geo("n1", Some("frm"), 10.0, 20.0, 120.0, 80.0), // world (110, 70)
+        geo("n2", None, 400.0, 200.0, 100.0, 100.0),     // world (400, 200)
+        geo("n3", None, 260.0, 120.0, 80.0, 60.0),       // world (260, 120)
+    ];
+    let sel = vec!["n1".into(), "n2".into(), "n3".into()];
+
+    let row = arrange_nodes(&sel, &nodes, ArrangeMode::Row, 10.0).unwrap();
+    let row_map: HashMap<&str, (f64, f64)> = row.iter().map(|(id, x, y)| (id.as_str(), (*x, *y))).collect();
+    // n1(wx=110,w=120) -> n3(wx=240,w=80) -> n2(wx=330,w=100)
+    approx(row_map["n1"].0 + 100.0, 110.0);
+    approx(row_map["n3"].0, 240.0);
+    approx(row_map["n2"].0, 330.0);
+
+    let col = arrange_nodes(&sel, &nodes, ArrangeMode::Column, 12.0).unwrap();
+    let col_map: HashMap<&str, (f64, f64)> = col.iter().map(|(id, x, y)| (id.as_str(), (*x, *y))).collect();
+    approx(col_map["n1"].1 + 50.0, 70.0);
+    approx(col_map["n3"].1, 162.0);
+    approx(col_map["n2"].1, 234.0);
+
+    let grid = arrange_nodes(&sel, &nodes, ArrangeMode::Grid, 10.0).unwrap();
+    assert_eq!(grid.len(), 3);
+
+    let compact = arrange_nodes(&sel, &nodes, ArrangeMode::Compact, 10.0).unwrap();
+    assert_eq!(compact.len(), 3);
 }

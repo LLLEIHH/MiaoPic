@@ -38,6 +38,18 @@ namespace miaopic {
     X(BgColorRole, bgColor, "bgColor", "bgColor")                    \
     X(BgOpacityRole, bgOpacity, "bgOpacity", "bgOpacity")            \
     X(BgRadiusRole, bgRadius, "bgRadius", "bgRadius")                \
+    X(TextVariantRole, textVariant, "textVariant", "textVariant")    \
+    X(TextAlignRole, textAlign, "textAlign", "textAlign")            \
+    X(BorderColorRole, borderColor, "borderColor", "borderColor")    \
+    X(LockedRole, locked, "locked", "locked")                        \
+    X(FlipHRole, flipH, "flipH", "flipH")                            \
+    X(FlipVRole, flipV, "flipV", "flipV")                            \
+    X(GrayscaleRole, grayscale, "grayscale", "grayscale")            \
+    X(CropXRole, cropX, "cropX", "cropX")                            \
+    X(CropYRole, cropY, "cropY", "cropY")                            \
+    X(CropWRole, cropW, "cropW", "cropW")                            \
+    X(CropHRole, cropH, "cropH", "cropH")                            \
+    X(HasCropRole, hasCrop, "hasCrop", "hasCrop")                    \
     X(ThumbUrlRole, thumbUrl, "thumbUrl", "thumbUrl")                \
     X(PreviewUrlRole, previewUrl, "previewUrl", "previewUrl")        \
     X(FileUrlRole, fileUrl, "fileUrl", "fileUrl")                    \
@@ -62,6 +74,39 @@ void BoardNodeItemData::syncPropsCache() {
     cachedBgColor = props.value(QStringLiteral("bgColor")).toString();
     cachedBgOpacity = std::clamp(props.value(QStringLiteral("bgOpacity")).toDouble(1.0), 0.0, 1.0);
     cachedBgRadius = std::clamp(props.value(QStringLiteral("bgRadius")).toDouble(8.0), 0.0, 64.0);
+    const QString rawVariant = props.value(QStringLiteral("variant")).toString();
+    if (rawVariant == QStringLiteral("plain") || rawVariant == QStringLiteral("sticky")) {
+        cachedTextVariant = rawVariant;
+    } else {
+        cachedTextVariant = (cachedBgOpacity <= 0.01) ? QStringLiteral("plain") : QStringLiteral("sticky");
+    }
+    const QString rawAlign = props.value(QStringLiteral("textAlign")).toString();
+    cachedTextAlign = (rawAlign == QStringLiteral("center") || rawAlign == QStringLiteral("right"))
+                          ? rawAlign
+                          : QStringLiteral("left");
+    cachedBorderColor = props.value(QStringLiteral("borderColor")).toString();
+    cachedLocked = props.value(QStringLiteral("locked")).toBool(false);
+    cachedFlipH = props.value(QStringLiteral("flipH")).toBool(false);
+    cachedFlipV = props.value(QStringLiteral("flipV")).toBool(false);
+    cachedGrayscale = props.value(QStringLiteral("grayscale")).toBool(false);
+    cachedCropX = 0.0;
+    cachedCropY = 0.0;
+    cachedCropW = 1.0;
+    cachedCropH = 1.0;
+    cachedHasCrop = false;
+    if (const QJsonArray crop = props.value(QStringLiteral("crop")).toArray(); crop.size() == 4) {
+        const double cx = std::clamp(crop.at(0).toDouble(0.0), 0.0, 0.95);
+        const double cy = std::clamp(crop.at(1).toDouble(0.0), 0.0, 0.95);
+        const double cw = std::clamp(crop.at(2).toDouble(1.0), 0.05, 1.0 - cx);
+        const double ch = std::clamp(crop.at(3).toDouble(1.0), 0.05, 1.0 - cy);
+        if (cx > 1e-4 || cy > 1e-4 || cw < 1.0 - 1e-4 || ch < 1.0 - 1e-4) {
+            cachedCropX = cx;
+            cachedCropY = cy;
+            cachedCropW = cw;
+            cachedCropH = ch;
+            cachedHasCrop = true;
+        }
+    }
 }
 
 QVariantMap BoardNodeModelRow::toVariantMap() const {
@@ -226,7 +271,7 @@ void BoardNodesModel::updateRowGeometry(int row, double x, double y, double wx, 
 }
 
 void BoardNodesModel::updateRowStyle(int row, const BoardNodeItemData& n) {
-    editRowRoles(row, 10, [&](BoardNodeModelRow& r, auto& update) {
+    editRowRoles(row, 13, [&](BoardNodeModelRow& r, auto& update) {
         update(r.fontSize, n.cachedFontSize, FontSizeRole);
         update(r.bold, n.cachedBold, BoldRole);
         update(r.italic, n.cachedItalic, ItalicRole);
@@ -236,6 +281,30 @@ void BoardNodesModel::updateRowStyle(int row, const BoardNodeItemData& n) {
         update(r.bgColor, n.cachedBgColor, BgColorRole);
         update(r.bgOpacity, n.cachedBgOpacity, BgOpacityRole);
         update(r.bgRadius, n.cachedBgRadius, BgRadiusRole);
+        update(r.textVariant, n.cachedTextVariant, TextVariantRole);
+        update(r.textAlign, n.cachedTextAlign, TextAlignRole);
+        update(r.borderColor, n.cachedBorderColor, BorderColorRole);
+    });
+}
+
+void BoardNodesModel::updateRowVisualProps(int row, const BoardNodeItemData& n,
+                                           bool effectiveLocked) {
+    editRowRoles(row, 14, [&](BoardNodeModelRow& r, auto& update) {
+        update(r.rotation, n.rotation, RotationRole);
+        update(r.bgColor, n.cachedBgColor, BgColorRole);
+        update(r.bgOpacity, n.cachedBgOpacity, BgOpacityRole);
+        update(r.textVariant, n.cachedTextVariant, TextVariantRole);
+        update(r.textAlign, n.cachedTextAlign, TextAlignRole);
+        update(r.borderColor, n.cachedBorderColor, BorderColorRole);
+        update(r.locked, effectiveLocked, LockedRole);
+        update(r.flipH, n.cachedFlipH, FlipHRole);
+        update(r.flipV, n.cachedFlipV, FlipVRole);
+        update(r.grayscale, n.cachedGrayscale, GrayscaleRole);
+        update(r.cropX, n.cachedCropX, CropXRole);
+        update(r.cropY, n.cachedCropY, CropYRole);
+        update(r.cropW, n.cachedCropW, CropWRole);
+        update(r.cropH, n.cachedCropH, CropHRole);
+        update(r.hasCrop, n.cachedHasCrop, HasCropRole);
     });
 }
 
@@ -517,6 +586,18 @@ BoardNodeModelRow BoardController::makeModelRow(const BoardNodeItemData& n) cons
         n.cachedBgColor,
         n.cachedBgOpacity,
         n.cachedBgRadius,
+        n.cachedTextVariant,
+        n.cachedTextAlign,
+        n.cachedBorderColor,
+        isNodeEffectivelyLocked(n.id),
+        n.cachedFlipH,
+        n.cachedFlipV,
+        n.cachedGrayscale,
+        n.cachedCropX,
+        n.cachedCropY,
+        n.cachedCropW,
+        n.cachedCropH,
+        n.cachedHasCrop,
         hasValidAsset ? QStringLiteral("image://miaopic-thumb/asset/") + n.assetId : QString(),
         hasValidAsset ? QStringLiteral("image://miaopic-preview/asset/") + n.assetId : QString(),
         (hasValidAsset && !n.assetAbsPath.isEmpty()) ? QUrl::fromLocalFile(n.assetAbsPath).toString()
@@ -569,6 +650,18 @@ void BoardController::patchNodesStyleInPlace(const QVector<int>& rows) {
     for (const int row : rows) {
         if (row >= 0 && static_cast<size_t>(row) < m_nodes.size()) {
             m_nodesModel.updateRowStyle(row, m_nodes[static_cast<size_t>(row)]);
+        }
+    }
+    m_nodesVariantDirty = true;
+    emit activeTextStyleChanged();
+}
+
+void BoardController::patchNodesVisualPropsInPlace(const QVector<int>& rows) {
+    if (rows.isEmpty()) return;
+    for (const int row : rows) {
+        if (row >= 0 && static_cast<size_t>(row) < m_nodes.size()) {
+            const BoardNodeItemData& n = m_nodes[static_cast<size_t>(row)];
+            m_nodesModel.updateRowVisualProps(row, n, isNodeEffectivelyLocked(n.id));
         }
     }
     m_nodesVariantDirty = true;
