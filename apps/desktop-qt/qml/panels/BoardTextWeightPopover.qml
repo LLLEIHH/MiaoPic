@@ -47,7 +47,7 @@ MGlassPopover {
 
                 Item {
                     implicitWidth: 14; implicitHeight: 14
-                    MIcon { anchors.centerIn: parent; visible: optRow.isActive; name: "check"; size: 13; color: Theme.accentText }
+                    MIcon { anchors.centerIn: parent; visible: optRow.isActive; name: "check"; size: 14; color: Theme.accentText }
                 }
                 MText {
                     Layout.fillWidth: true

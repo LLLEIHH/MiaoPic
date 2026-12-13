@@ -77,7 +77,7 @@ Item {
         RowLayout {
             anchors { fill: parent; leftMargin: 10; rightMargin: 9 }
             spacing: 8
-            MIcon { Layout.alignment: Qt.AlignVCenter; Layout.preferredWidth: 16; Layout.preferredHeight: 16; name: navRow.iconName; size: 15; color: navRow.iconColor }
+            MIcon { Layout.alignment: Qt.AlignVCenter; Layout.preferredWidth: 16; Layout.preferredHeight: 16; name: navRow.iconName; size: 16; color: navRow.iconColor }
             MText {
                 Layout.fillWidth: true; Layout.alignment: Qt.AlignVCenter
                 text: navRow.label; color: navRow.active ? Theme.accentText : (navRowMouse.containsMouse ? Theme.textPrimary : Theme.textBody)

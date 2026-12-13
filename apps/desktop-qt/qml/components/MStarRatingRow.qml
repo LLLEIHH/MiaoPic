@@ -11,7 +11,7 @@ RowLayout {
     property int rating: 0
     property bool interactive: true
     property int buttonSize: 24
-    property int iconSize: 15
+    property int iconSize: 16
     property bool useGlyphText: false
     property int glyphFontSize: Theme.fontSizeMd
     property string tooltipPrefix: ""

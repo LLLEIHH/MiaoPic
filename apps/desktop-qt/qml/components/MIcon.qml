@@ -3,7 +3,10 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import MiaoPic
 
-/// 统一规范的 24×24 像素网格矢量 SVG 图标组件（16px 逻辑尺寸在 4K 150% 缩放下精准 1:1 映射 24×24 物理像素，杜绝模糊发虚）。
+/// 统一规范的 24×24 像素网格矢量 SVG 图标组件：
+/// 1) 光学笔划归一化：跨 10px–32px 逻辑尺寸自动补偿 SVG stroke-width，保持全软件视觉粗细高度一致；
+/// 2) 物理像素严格对齐：ShaderEffect 尺寸精确取整至 physSize/dpr，配合 icon_tint.vert 原点锚定对齐物理像素网格，消除半像素双线性发虚；
+/// 3) 感知对比度校准：icon_tint.frag 复用与 CrispTextItem 同源的线性光 Gamma + 浅色背景笔划增益，明暗双主题锐利通透。
 Item {
     id: iconRoot
 
@@ -11,237 +14,286 @@ Item {
     property int size: 16
     property color color: Theme.textSecondary
     readonly property real effectiveDpr: AppShellController.windowDpr > 0.25 ? AppShellController.windowDpr : 1.5
+    readonly property int physSize: Math.max(8, Math.round(Math.max(8, iconRoot.size) * iconRoot.effectiveDpr))
+    readonly property real snappedLogicalSize: iconRoot.physSize / iconRoot.effectiveDpr
+
+    // 光学笔划补偿：以 16dp → 1.27dp 逻辑粗细（24×24 网格 1.90u，150% DPI 下恰好 1.9px 不溢出第三像素）为基准，
+    // 小图标略微补强避免发细发断，大图标温和收敛避免过粗笨重。
+    readonly property string opticalStrokeWidth: {
+        const sz = Math.max(8, iconRoot.size)
+        const targetDp = Math.max(1.12, Math.min(1.65, 1.27 + (sz - 16) * 0.025))
+        return (targetDp * 24.0 / sz).toFixed(2)
+    }
+
+    readonly property var hostWindow: iconRoot.Window.window
+    readonly property real vpHalfW: hostWindow ? (Math.round(hostWindow.width * iconRoot.effectiveDpr) * 0.5) : 0
+    readonly property real vpHalfH: hostWindow ? (Math.round(hostWindow.height * iconRoot.effectiveDpr) * 0.5) : 0
+    readonly property real stemBoost: iconRoot.effectiveDpr <= 1.05 ? 0.20 : (iconRoot.effectiveDpr < 1.95 ? 0.14 : 0.08)
 
     implicitWidth: size
     implicitHeight: size
     width: size
     height: size
 
-    function svgBody(iconName: string): string {
+    function svgBody(iconName: string, sw: string): string {
         const col = "#FFFFFF"
-        const s = "fill='none' stroke='#FFFFFF' stroke-width='1.85' stroke-linecap='round' stroke-linejoin='round'"
+        const s = "fill='none' stroke='#FFFFFF' stroke-width='" + sw + "' stroke-linecap='round' stroke-linejoin='round'"
         switch (iconName) {
         case "all":
-            return "<rect x='3.5' y='3.5' width='7' height='7' rx='1.5' " + s + "/>"
-                + "<rect x='13.5' y='3.5' width='7' height='7' rx='1.5' " + s + "/>"
-                + "<rect x='3.5' y='13.5' width='7' height='7' rx='1.5' " + s + "/>"
-                + "<rect x='13.5' y='13.5' width='7' height='7' rx='1.5' " + s + "/>"
+            return "<rect x='4' y='4' width='6' height='6' rx='1.5' " + s + "/>"
+                + "<rect x='14' y='4' width='6' height='6' rx='1.5' " + s + "/>"
+                + "<rect x='4' y='14' width='6' height='6' rx='1.5' " + s + "/>"
+                + "<rect x='14' y='14' width='6' height='6' rx='1.5' " + s + "/>"
         case "orphans":
-            return "<path d='M5 4.2H19L21 13.2V17.8A2 2 0 0 1 19 19.8H5A2 2 0 0 1 3 17.8V13.2Z' " + s + "/>"
-                + "<path d='M3.2 13.2H8.5L10 16.2H14L15.5 13.2H20.8' " + s + "/>"
+            return "<path d='M5 4H19L21 13V18A2 2 0 0 1 19 20H5A2 2 0 0 1 3 18V13Z' " + s + "/>"
+                + "<path d='M3 13H8.5L10 16H14L15.5 13H21' " + s + "/>"
         case "tag":
         case "untagged":
-            return "<path d='M3.5 12.2V5.2A1.7 1.7 0 0 1 5.2 3.5H12.2L20.2 11.5A1.7 1.7 0 0 1 20.2 13.9L13.9 20.2A1.7 1.7 0 0 1 11.5 20.2Z' " + s + "/>"
-                + "<circle cx='8.3' cy='8.3' r='1.35' fill='" + col + "'/>"
+            return "<path d='M4 12V6A2 2 0 0 1 6 4H12L20 12A1.8 1.8 0 0 1 20 14.5L14.5 20A1.8 1.8 0 0 1 12 20Z' " + s + "/>"
+                + "<circle cx='8.5' cy='8.5' r='1.3' fill='" + col + "'/>"
         case "trash":
-            return "<path d='M4 6.5H20' " + s + "/>"
-                + "<path d='M9 6.5V4.5A1.2 1.2 0 0 1 10.2 3.3H13.8A1.2 1.2 0 0 1 15 4.5V6.5' " + s + "/>"
-                + "<path d='M6 6.5L7 19A1.8 1.8 0 0 0 8.8 20.7H15.2A1.8 1.8 0 0 0 17 19L18 6.5' " + s + "/>"
-                + "<path d='M10 10.5V16.5M14 10.5V16.5' " + s + "/>"
+            return "<path d='M4 6H20' " + s + "/>"
+                + "<path d='M9 6V4A1 1 0 0 1 10 3H14A1 1 0 0 1 15 4V6' " + s + "/>"
+                + "<path d='M6 6L7 19A2 2 0 0 0 9 21H15A2 2 0 0 0 17 19L18 6' " + s + "/>"
+                + "<path d='M10 11V16M14 11V16' " + s + "/>"
         case "board":
-            return "<rect x='3' y='4' width='18' height='16' rx='2.2' " + s + "/>"
-                + "<rect x='6.2' y='7' width='4.8' height='6.5' rx='0.9' " + s + "/>"
-                + "<rect x='13.5' y='7' width='4.3' height='3.8' rx='0.9' " + s + "/>"
-                + "<rect x='13.5' y='13.2' width='4.3' height='3.8' rx='0.9' " + s + "/>"
+            return "<rect x='3' y='4' width='18' height='16' rx='2' " + s + "/>"
+                + "<rect x='6' y='7' width='5' height='7' rx='1' " + s + "/>"
+                + "<rect x='14' y='7' width='4' height='4' rx='1' " + s + "/>"
+                + "<rect x='14' y='13' width='4' height='4' rx='1' " + s + "/>"
         case "board-item":
-            return "<rect x='3' y='5' width='18' height='14' rx='2.6' " + s + "/>"
+            return "<rect x='3' y='5' width='18' height='14' rx='2.5' " + s + "/>"
         case "folder":
-            return "<path d='M3 6.5A1.8 1.8 0 0 1 4.8 4.7H9.4L11.4 7H19.2A1.8 1.8 0 0 1 21 8.8V17.7A1.8 1.8 0 0 1 19.2 19.5H4.8A1.8 1.8 0 0 1 3 17.7Z' " + s + "/>"
+            return "<path d='M3 6A2 2 0 0 1 5 4H9.5L11.5 7H19A2 2 0 0 1 21 9V18A2 2 0 0 1 19 20H5A2 2 0 0 1 3 18Z' " + s + "/>"
         case "folder-open":
-            return "<path d='M3 6.5A1.8 1.8 0 0 1 4.8 4.7H9.2L11.2 6.9H18.7A1.6 1.6 0 0 1 20.3 8.5V10.3H5.7L3.3 18.4Z' " + s + "/>"
-                + "<path d='M3.3 18.5L5.6 10.3H21L18.9 18.5A1.5 1.5 0 0 1 17.4 19.6H4.7A1.4 1.4 0 0 1 3.3 18.5Z' " + s + "/>"
+            return "<path d='M3 6A2 2 0 0 1 5 4H9.5L11.5 7H19A1.5 1.5 0 0 1 20.5 8.5V10H5.5L3 18Z' " + s + "/>"
+                + "<path d='M3 18L5.5 10H21L18.8 18.5A1.8 1.8 0 0 1 17 20H4.8A1.8 1.8 0 0 1 3 18Z' " + s + "/>"
+        case "chevron-left":
+            return "<path d='M15 6L9 12L15 18' " + s + "/>"
         case "chevron-right":
-            return "<path d='M9 6L15 12L9 18' fill='none' stroke='" + col + "' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'/>"
+            return "<path d='M9 6L15 12L9 18' " + s + "/>"
         case "chevron-down":
-            return "<path d='M6 9L12 15L18 9' fill='none' stroke='" + col + "' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'/>"
+            return "<path d='M6 9L12 15L18 9' " + s + "/>"
         case "smart":
-            return "<path d='M12 3L14.4 9.6L21 12L14.4 14.4L12 21L9.6 14.4L3 12L9.6 9.6Z' " + s + "/>"
+            return "<path d='M12 3L14.3 9.7L21 12L14.3 14.3L12 21L9.7 14.3L3 12L9.7 9.7Z' " + s + "/>"
         case "palette":
             return "<circle cx='12' cy='12' r='8.5' " + s + "/>"
-                + "<circle cx='9' cy='9.5' r='1.25' fill='" + col + "'/>"
-                + "<circle cx='14.6' cy='8.8' r='1.25' fill='" + col + "'/>"
-                + "<circle cx='16' cy='13.5' r='1.25' fill='" + col + "'/>"
-                + "<circle cx='9.3' cy='15.2' r='1.25' fill='" + col + "'/>"
+                + "<circle cx='9' cy='9.5' r='1.2' fill='" + col + "'/>"
+                + "<circle cx='14.5' cy='8.8' r='1.2' fill='" + col + "'/>"
+                + "<circle cx='15.8' cy='13.5' r='1.2' fill='" + col + "'/>"
+                + "<circle cx='9.3' cy='15.2' r='1.2' fill='" + col + "'/>"
         case "sun":
-            return "<circle cx='12' cy='12' r='4.2' " + s + "/>"
-                + "<path d='M12 2.8V5M12 19V21.2M2.8 12H5M19 12H21.2M5.5 5.5L7.1 7.1M16.9 16.9L18.5 18.5M18.5 5.5L16.9 7.1M7.1 16.9L5.5 18.5' " + s + "/>"
+            return "<circle cx='12' cy='12' r='4' " + s + "/>"
+                + "<path d='M12 3V5M12 19V21M3 12H5M19 12H21M5.6 5.6L7 7M17 17L18.4 18.4M18.4 5.6L17 7M7 17L5.6 18.4' " + s + "/>"
         case "moon":
             return "<path d='M19.2 14.4A7.6 7.6 0 1 1 9.6 4.8A6 6 0 0 0 19.2 14.4Z' " + s + "/>"
         case "sidebar":
-            return "<rect x='3' y='4' width='18' height='16' rx='2.4' " + s + "/>"
+            return "<rect x='3' y='4' width='18' height='16' rx='2' " + s + "/>"
                 + "<path d='M9 4V20' " + s + "/>"
         case "inspector":
-            return "<rect x='3' y='4' width='18' height='16' rx='2.4' " + s + "/>"
+            return "<rect x='3' y='4' width='18' height='16' rx='2' " + s + "/>"
                 + "<path d='M15 4V20' " + s + "/>"
         case "eye":
-            return "<path d='M2.8 12C5 7.7 8.2 5.8 12 5.8C15.8 5.8 19 7.7 21.2 12C19 16.3 15.8 18.2 12 18.2C8.2 18.2 5 16.3 2.8 12Z' " + s + "/>"
-                + "<circle cx='12' cy='12' r='2.8' " + s + "/>"
+            return "<path d='M3 12C5.2 7.8 8.3 6 12 6C15.7 6 18.8 7.8 21 12C18.8 16.2 15.7 18 12 18C8.3 18 5.2 16.2 3 12Z' " + s + "/>"
+                + "<circle cx='12' cy='12' r='3' " + s + "/>"
         case "eye-off":
-            return "<path d='M3.5 3.5L20.5 20.5' " + s + "/>"
-                + "<path d='M9.6 6.2A9.8 9.8 0 0 1 12 5.8C15.8 5.8 19 7.7 21.2 12A12 12 0 0 1 17.6 16.4' " + s + "/>"
-                + "<path d='M6.3 7.8A12 12 0 0 0 2.8 12C5 16.3 8.2 18.2 12 18.2A9.6 9.6 0 0 0 14.4 17.9' " + s + "/>"
+            return "<path d='M4 4L20 20' " + s + "/>"
+                + "<path d='M9.5 6.3A9.5 9.5 0 0 1 12 6C15.7 6 18.8 7.8 21 12A11.8 11.8 0 0 1 17.6 16.3' " + s + "/>"
+                + "<path d='M6.4 7.7A11.8 11.8 0 0 0 3 12C5.2 16.2 8.3 18 12 18A9.5 9.5 0 0 0 14.5 17.7' " + s + "/>"
         case "star":
             return "<path d='M12 3.5L14.7 9L20.8 9.9L16.4 14.2L17.4 20.3L12 17.4L6.6 20.3L7.6 14.2L3.2 9.9L9.3 9Z' " + s + "/>"
         case "star-filled":
-            return "<path d='M12 3.5L14.7 9L20.8 9.9L16.4 14.2L17.4 20.3L12 17.4L6.6 20.3L7.6 14.2L3.2 9.9L9.3 9Z' fill='" + col + "' stroke='" + col + "' stroke-width='1.3' stroke-linejoin='round'/>"
+            return "<path d='M12 3.5L14.7 9L20.8 9.9L16.4 14.2L17.4 20.3L12 17.4L6.6 20.3L7.6 14.2L3.2 9.9L9.3 9Z' fill='" + col + "' stroke='" + col + "' stroke-width='1.2' stroke-linejoin='round'/>"
         case "pin":
-            return "<path d='M8 4.5H16L14.7 10.8L18 14H6L9.3 10.8Z' " + s + "/>"
-                + "<path d='M12 14V20.5' " + s + "/>"
+            return "<path d='M8 4H16L15 10L18 14H6L9 10Z' " + s + "/>"
+                + "<path d='M12 14V21' " + s + "/>"
         case "sync":
-            return "<path d='M7.2 5V17.6M7.2 5L4 8.2M7.2 5L10.4 8.2' " + s + "/>"
-                + "<path d='M16.8 19V6.4M16.8 19L13.6 15.8M16.8 19L20 15.8' " + s + "/>"
+            return "<path d='M7 5V18M7 5L4 8M7 5L10 8' " + s + "/>"
+                + "<path d='M17 19V6M17 19L14 16M17 19L20 16' " + s + "/>"
         case "swap":
-            return "<path d='M4.5 9H19.5M16 5.5L19.5 9L16 12.5' " + s + "/>"
-                + "<path d='M19.5 15H4.5M8 11.5L4.5 15L8 18.5' " + s + "/>"
+            return "<path d='M4 9H20M16 5L20 9L16 13' " + s + "/>"
+                + "<path d='M20 15H4M8 11L4 15L8 19' " + s + "/>"
         case "refresh":
-            return "<path d='M20 12A8 8 0 1 1 17.6 6.3M20 4.5V8.5H16' " + s + "/>"
+            return "<path d='M20 12A8 8 0 1 1 17.5 6.2M20 4V9H15' " + s + "/>"
+        case "rotate-cw":
+            return "<path d='M20 12A8 8 0 1 1 17.5 6.2M20 4V9H15' " + s + "/>"
+        case "rotate-ccw":
+            return "<path d='M4 12A8 8 0 1 0 6.5 6.2M4 4V9H9' " + s + "/>"
+        case "flip-h":
+            return "<path d='M12 4V20' " + s + "/>"
+                + "<path d='M8 7L4 12L8 17Z' " + s + "/>"
+                + "<path d='M16 7L20 12L16 17Z' " + s + "/>"
+        case "play":
+            return "<path d='M7 5L19 12L7 19Z' " + s + "/>"
+        case "pause":
+            return "<path d='M8 5V19M16 5V19' " + s + "/>"
+        case "filmstrip":
+            return "<rect x='3' y='5' width='18' height='14' rx='2' " + s + "/>"
+                + "<path d='M3 14H21M9 14V19M15 14V19' " + s + "/>"
+        case "info":
+            return "<circle cx='12' cy='12' r='9' " + s + "/>"
+                + "<path d='M12 11V16' " + s + "/>"
+                + "<circle cx='12' cy='8' r='1.1' fill='" + col + "'/>"
+        case "maximize":
+            return "<path d='M4 9V5A1 1 0 0 1 5 4H9M15 4H19A1 1 0 0 1 20 5V9M20 15V19A1 1 0 0 1 19 20H15M9 20H5A1 1 0 0 1 4 19V15' " + s + "/>"
+        case "copy":
+            return "<rect x='9' y='9' width='11' height='11' rx='2' " + s + "/>"
+                + "<path d='M5 15H4A1 1 0 0 1 3 14V5A2 2 0 0 1 5 3H14A1 1 0 0 1 15 4V5' " + s + "/>"
+        case "download":
+            return "<path d='M12 4V15M7 10L12 15L17 10' " + s + "/>"
+                + "<path d='M5 20H19' " + s + "/>"
+        case "circle-dot":
+            return "<circle cx='12' cy='12' r='8' " + s + "/>"
+                + "<circle cx='12' cy='12' r='3' fill='" + col + "'/>"
+        case "circle":
+            return "<circle cx='12' cy='12' r='8' " + s + "/>"
         case "plugins":
         case "puzzle":
-            return "<path d='M4.6 7 H8 V5.2 A2 2 0 0 1 12 5.2 V7 H15.4 A1.6 1.6 0 0 1 17 8.6 V12 H18.8 A2 2 0 0 1 18.8 16 H17 V19.4 A1.6 1.6 0 0 1 15.4 21 H12 V19.2 A2 2 0 0 0 8 19.2 V21 H4.6 A1.6 1.6 0 0 1 3 19.4 V16 H4.8 A2 2 0 0 0 4.8 12 H3 V8.6 A1.6 1.6 0 0 1 4.6 7 Z' " + s + "/>"
+            return "<path d='M5 7H8V5A2 2 0 0 1 12 5V7H15A2 2 0 0 1 17 9V12H19A2 2 0 0 1 19 16H17V19A2 2 0 0 1 15 21H12V19A2 2 0 0 0 8 19V21H5A2 2 0 0 1 3 19V16H5A2 2 0 0 0 5 12H3V9A2 2 0 0 1 5 7Z' " + s + "/>"
         case "list":
-            return "<path d='M8.5 6.5H20M8.5 12H20M8.5 17.5H20' " + s + "/>"
-                + "<circle cx='4.5' cy='6.5' r='1.15' fill='" + col + "'/>"
+            return "<path d='M9 6H20M9 12H20M9 18H20' " + s + "/>"
+                + "<circle cx='4.5' cy='6' r='1.15' fill='" + col + "'/>"
                 + "<circle cx='4.5' cy='12' r='1.15' fill='" + col + "'/>"
-                + "<circle cx='4.5' cy='17.5' r='1.15' fill='" + col + "'/>"
+                + "<circle cx='4.5' cy='18' r='1.15' fill='" + col + "'/>"
         case "code":
-            return "<path d='M8.5 8L4.2 12L8.5 16M15.5 8L19.8 12L15.5 16M13.4 5.5L10.6 18.5' " + s + "/>"
+            return "<path d='M8 8L4 12L8 16M16 8L20 12L16 16M13.5 5L10.5 19' " + s + "/>"
         case "cpu":
-            return "<rect x='7' y='7' width='10' height='10' rx='1.8' " + s + "/>"
+            return "<rect x='7' y='7' width='10' height='10' rx='2' " + s + "/>"
                 + "<rect x='10' y='10' width='4' height='4' rx='0.6' " + s + "/>"
-                + "<path d='M9.5 3.5V7M14.5 3.5V7M9.5 17V20.5M14.5 17V20.5M3.5 9.5H7M3.5 14.5H7M17 9.5H20.5M17 14.5H20.5' " + s + "/>"
+                + "<path d='M10 3V7M14 3V7M10 17V21M14 17V21M3 10H7M3 14H7M17 10H21M17 14H21' " + s + "/>"
         case "settings":
             return "<path d='M12.22 2.4h-.44a1.9 1.9 0 0 0-1.9 1.9v.16a1.9 1.9 0 0 1-.95 1.65l-.4.24a1.9 1.9 0 0 1-1.9 0l-.15-.08a1.9 1.9 0 0 0-2.6.7l-.2.36a1.9 1.9 0 0 0 .7 2.6l.14.09a1.9 1.9 0 0 1 .95 1.64v.48a1.9 1.9 0 0 1-.95 1.65l-.14.09a1.9 1.9 0 0 0-.7 2.6l.2.36a1.9 1.9 0 0 0 2.6.7l.15-.08a1.9 1.9 0 0 1 1.9 0l.4.24a1.9 1.9 0 0 1 .95 1.65v.16a1.9 1.9 0 0 0 1.9 1.9h.44a1.9 1.9 0 0 0 1.9-1.9v-.16a1.9 1.9 0 0 1 .95-1.65l.4-.24a1.9 1.9 0 0 1 1.9 0l.15.08a1.9 1.9 0 0 0 2.6-.7l.2-.36a1.9 1.9 0 0 0-.7-2.6l-.14-.08a1.9 1.9 0 0 1-.95-1.65v-.48a1.9 1.9 0 0 1 .95-1.65l.14-.09a1.9 1.9 0 0 0 .7-2.6l-.2-.36a1.9 1.9 0 0 0-2.6-.7l-.15.08a1.9 1.9 0 0 1-1.9 0l-.4-.24a1.9 1.9 0 0 1-.95-1.65v-.16a1.9 1.9 0 0 0-1.9-1.9Z' " + s + "/>"
                 + "<circle cx='12' cy='12' r='3' " + s + "/>"
         case "masonry":
-            return "<rect x='3.5' y='3.5' width='7.2' height='9.8' rx='1.4' " + s + "/>"
-                + "<rect x='13.3' y='3.5' width='7.2' height='6.5' rx='1.4' " + s + "/>"
-                + "<rect x='3.5' y='15.8' width='7.2' height='4.7' rx='1.4' " + s + "/>"
-                + "<rect x='13.3' y='12.5' width='7.2' height='8' rx='1.4' " + s + "/>"
+            return "<rect x='4' y='4' width='6' height='9' rx='1.5' " + s + "/>"
+                + "<rect x='14' y='4' width='6' height='6' rx='1.5' " + s + "/>"
+                + "<rect x='4' y='16' width='6' height='4' rx='1.5' " + s + "/>"
+                + "<rect x='14' y='13' width='6' height='7' rx='1.5' " + s + "/>"
         case "justified":
-            return "<rect x='3.5' y='3.8' width='9.8' height='7' rx='1.4' " + s + "/>"
-                + "<rect x='15.5' y='3.8' width='5' height='7' rx='1.4' " + s + "/>"
-                + "<rect x='3.5' y='13.2' width='6' height='7' rx='1.4' " + s + "/>"
-                + "<rect x='11.8' y='13.2' width='8.7' height='7' rx='1.4' " + s + "/>"
+            return "<rect x='4' y='4' width='9' height='6' rx='1.5' " + s + "/>"
+                + "<rect x='16' y='4' width='4' height='6' rx='1.5' " + s + "/>"
+                + "<rect x='4' y='14' width='5' height='6' rx='1.5' " + s + "/>"
+                + "<rect x='12' y='14' width='8' height='6' rx='1.5' " + s + "/>"
         case "search":
-            return "<circle cx='10.6' cy='10.6' r='6.5' " + s + "/>"
-                + "<path d='M15.5 15.5L20.2 20.2' " + s + "/>"
+            return "<circle cx='11' cy='11' r='6.5' " + s + "/>"
+                + "<path d='M16 16L20 20' " + s + "/>"
         case "filter":
-            return "<path d='M3.5 4.2H20.5L14 11.8V18.1L10 19.8V11.8Z' " + s + "/>"
+            return "<path d='M4 4H20L14 12V18L10 20V12Z' " + s + "/>"
         case "arrow-left":
-            return "<path d='M15.5 5L8.5 12L15.5 19' " + s + "/>"
+            return "<path d='M15 5L8 12L15 19' " + s + "/>"
         case "arrow-right":
-            return "<path d='M8.5 5L15.5 12L8.5 19' " + s + "/>"
+            return "<path d='M9 5L16 12L9 19' " + s + "/>"
         case "command":
-            return "<rect x='3.2' y='4.2' width='17.6' height='15.6' rx='3.2' " + s + "/>"
-                + "<path d='M7.5 9.2L10.8 12L7.5 14.8' " + s + "/>"
-                + "<path d='M12.6 14.8H16.5' " + s + "/>"
+            return "<rect x='3' y='4' width='18' height='16' rx='3' " + s + "/>"
+                + "<path d='M7 9L11 12L7 15' " + s + "/>"
+                + "<path d='M13 15H17' " + s + "/>"
         case "keyboard":
-            return "<rect x='2.8' y='5.2' width='18.4' height='13.6' rx='2.8' " + s + "/>"
-                + "<path d='M6.5 9.5H7.5M10.5 9.5H11.5M14.5 9.5H15.5M17.5 9.5H18' " + s + "/>"
-                + "<path d='M6.5 12.5H7.5M10.5 12.5H11.5M14.5 12.5H17.5' " + s + "/>"
-                + "<path d='M8 15.5H16' " + s + "/>"
+            return "<rect x='3' y='5' width='18' height='14' rx='2.5' " + s + "/>"
+                + "<path d='M7 9H8M11 9H12M15 9H17' " + s + "/>"
+                + "<path d='M7 12H8M11 12H12M15 12H17' " + s + "/>"
+                + "<path d='M8 15H16' " + s + "/>"
         case "duplicates":
-            return "<rect x='3.5' y='7.3' width='11' height='13' rx='2' " + s + "/>"
-                + "<path d='M8.8 7.3V5.5A1.8 1.8 0 0 1 10.6 3.7H18.7A1.8 1.8 0 0 1 20.5 5.5V15.5A1.8 1.8 0 0 1 18.7 17.3H14.5' " + s + "/>"
+            return "<rect x='4' y='8' width='10' height='12' rx='2' " + s + "/>"
+                + "<path d='M9 8V6A2 2 0 0 1 11 4H18A2 2 0 0 1 20 6V16A2 2 0 0 1 18 18H14' " + s + "/>"
         case "chart":
-            return "<path d='M4.5 19.5V12.5M9.5 19.5V6.5M14.5 19.5V10M19.5 19.5V4.5' " + s + "/>"
+            return "<path d='M5 19V13M10 19V7M15 19V11M20 19V5' " + s + "/>"
         case "shuffle":
-            return "<path d='M3.5 7H7.8L15.8 17H20.5M17.2 14L20.5 17L17.2 20' " + s + "/>"
-                + "<path d='M3.5 17H7.8L10.2 14M13.5 10L15.8 7H20.5M17.2 4L20.5 7L17.2 10' " + s + "/>"
+            return "<path d='M4 7H8L16 17H20M17 14L20 17L17 20' " + s + "/>"
+                + "<path d='M4 17H8L10 14M14 10L16 7H20M17 4L20 7L17 10' " + s + "/>"
         case "sort-desc":
-            return "<path d='M3.5 6.5H12.5M3.5 12H10.5M3.5 17.5H8.5' " + s + "/>"
-                + "<path d='M17.5 5.5V18.5M14.5 15.5L17.5 18.5L20.5 15.5' " + s + "/>"
+            return "<path d='M4 6H12M4 12H10M4 18H8' " + s + "/>"
+                + "<path d='M17 5V19M14 16L17 19L20 16' " + s + "/>"
         case "sort-asc":
-            return "<path d='M3.5 6.5H8.5M3.5 12H10.5M3.5 17.5H12.5' " + s + "/>"
-                + "<path d='M17.5 18.5V5.5M14.5 8.5L17.5 5.5L20.5 8.5' " + s + "/>"
+            return "<path d='M4 6H8M4 12H10M4 18H12' " + s + "/>"
+                + "<path d='M17 19V5M14 8L17 5L20 8' " + s + "/>"
         case "export":
-            return "<path d='M12 3.8V14.5M7.8 8L12 3.8L16.2 8' " + s + "/>"
-                + "<path d='M4 14.8V18.5A1.8 1.8 0 0 0 5.8 20.3H18.2A1.8 1.8 0 0 0 20 18.5V14.8' " + s + "/>"
+            return "<path d='M12 4V15M8 8L12 4L16 8' " + s + "/>"
+                + "<path d='M4 15V18A2 2 0 0 0 6 20H18A2 2 0 0 0 20 18V15' " + s + "/>"
         case "import":
-            return "<path d='M12 14.5V3.8M7.8 10.3L12 14.5L16.2 10.3' " + s + "/>"
-                + "<path d='M4 14.8V18.5A1.8 1.8 0 0 0 5.8 20.3H18.2A1.8 1.8 0 0 0 20 18.5V14.8' " + s + "/>"
+            return "<path d='M12 15V4M8 11L12 15L16 11' " + s + "/>"
+                + "<path d='M4 15V18A2 2 0 0 0 6 20H18A2 2 0 0 0 20 18V15' " + s + "/>"
         case "package":
-            return "<path d='M12 3.2L20 7.6V16.4L12 20.8L4 16.4V7.6Z' " + s + "/>"
-                + "<path d='M4 7.6L12 12L20 7.6M12 12V20.8' " + s + "/>"
+            return "<path d='M12 3L20 7.5V16.5L12 21L4 16.5V7.5Z' " + s + "/>"
+                + "<path d='M4 7.5L12 12L20 7.5M12 12V21' " + s + "/>"
         case "plus":
-            return "<path d='M12 5V19M5 12H19' fill='none' stroke='" + col + "' stroke-width='2.0' stroke-linecap='round'/>"
+            return "<path d='M12 5V19M5 12H19' " + s + "/>"
         case "minus":
-            return "<path d='M5 12H19' fill='none' stroke='" + col + "' stroke-width='2.0' stroke-linecap='round'/>"
+            return "<path d='M5 12H19' " + s + "/>"
         case "close":
-            return "<path d='M5.5 5.5L18.5 18.5M18.5 5.5L5.5 18.5' " + s + "/>"
+            return "<path d='M6 6L18 18M18 6L6 18' " + s + "/>"
         case "edit":
-            return "<path d='M16.2 4L20 7.8L8.4 19.4H4.6V15.6Z' " + s + "/>"
-                + "<path d='M13.8 6.4L17.6 10.2' " + s + "/>"
+            return "<path d='M16 4L20 8L8 20H4V16Z' " + s + "/>"
+                + "<path d='M13.5 6.5L17.5 10.5' " + s + "/>"
         case "external":
-            return "<path d='M14 4.5H19.5V10M19.5 4.5L11.2 12.8' " + s + "/>"
-                + "<path d='M17.5 13.5V18.2A1.8 1.8 0 0 1 15.7 20H5.8A1.8 1.8 0 0 1 4 18.2V8.3A1.8 1.8 0 0 1 5.8 6.5H10.5' " + s + "/>"
+            return "<path d='M14 4H20V10M20 4L11 13' " + s + "/>"
+                + "<path d='M18 14V18A2 2 0 0 1 16 20H6A2 2 0 0 1 4 18V8A2 2 0 0 1 6 6H10' " + s + "/>"
         case "win-min":
-            return "<path d='M5 12H19' fill='none' stroke='" + col + "' stroke-width='1.8' stroke-linecap='round'/>"
+            return "<path d='M5 12H19' " + s + "/>"
         case "win-max":
-            return "<rect x='5' y='5' width='14' height='14' rx='2' fill='none' stroke='" + col + "' stroke-width='1.8'/>"
+            return "<rect x='5' y='5' width='14' height='14' rx='2' " + s + "/>"
         case "win-restore":
-            return "<rect x='4.5' y='7.5' width='12' height='12' rx='1.8' fill='none' stroke='" + col + "' stroke-width='1.8'/>"
-                + "<path d='M8.5 7.5V5.8A1.8 1.8 0 0 1 10.3 4H18.2A1.8 1.8 0 0 1 20 5.8V13.7A1.8 1.8 0 0 1 18.2 15.5H16.5' fill='none' stroke='" + col + "' stroke-width='1.8' stroke-linecap='round'/>"
+            return "<rect x='4' y='8' width='12' height='12' rx='2' " + s + "/>"
+                + "<path d='M8 8V6A2 2 0 0 1 10 4H18A2 2 0 0 1 20 6V14A2 2 0 0 1 18 16H16' " + s + "/>"
         case "check":
-            return "<path d='M5 12.5L9.8 17.2L19 7' fill='none' stroke='" + col + "' stroke-width='2.3' stroke-linecap='round' stroke-linejoin='round'/>"
+            return "<path d='M5 12L10 17L19 7' " + s + "/>"
         case "layer-top":
             return "<path d='M5 5H19' " + s + "/>"
                 + "<path d='M12 19V9M8 13L12 9L16 13' " + s + "/>"
         case "layer-up":
-            return "<path d='M12 18V6M7.5 10.5L12 6L16.5 10.5' " + s + "/>"
+            return "<path d='M12 18V6M8 10L12 6L16 10' " + s + "/>"
         case "layer-down":
-            return "<path d='M12 6V18M7.5 13.5L12 18L16.5 13.5' " + s + "/>"
+            return "<path d='M12 6V18M8 14L12 18L16 14' " + s + "/>"
         case "layer-bottom":
             return "<path d='M5 19H19' " + s + "/>"
                 + "<path d='M12 5V15M8 11L12 15L16 11' " + s + "/>"
         case "align-left":
-            return "<path d='M4.5 4V20' " + s + "/>"
-                + "<rect x='7.5' y='6.5' width='12' height='4' rx='1' " + s + "/>"
-                + "<rect x='7.5' y='13.5' width='8' height='4' rx='1' " + s + "/>"
+            return "<path d='M4 4V20' " + s + "/>"
+                + "<rect x='8' y='6' width='12' height='4' rx='1' " + s + "/>"
+                + "<rect x='8' y='14' width='8' height='4' rx='1' " + s + "/>"
         case "align-center-h":
-            return "<path d='M12 3.5V20.5' " + s + "/>"
-                + "<rect x='5.5' y='6.5' width='13' height='4' rx='1' " + s + "/>"
-                + "<rect x='7.5' y='13.5' width='9' height='4' rx='1' " + s + "/>"
+            return "<path d='M12 4V20' " + s + "/>"
+                + "<rect x='5' y='6' width='14' height='4' rx='1' " + s + "/>"
+                + "<rect x='7' y='14' width='10' height='4' rx='1' " + s + "/>"
         case "align-right":
-            return "<path d='M19.5 4V20' " + s + "/>"
-                + "<rect x='4.5' y='6.5' width='12' height='4' rx='1' " + s + "/>"
-                + "<rect x='8.5' y='13.5' width='8' height='4' rx='1' " + s + "/>"
+            return "<path d='M20 4V20' " + s + "/>"
+                + "<rect x='4' y='6' width='12' height='4' rx='1' " + s + "/>"
+                + "<rect x='8' y='14' width='8' height='4' rx='1' " + s + "/>"
         case "align-top":
-            return "<path d='M4 4.5H20' " + s + "/>"
-                + "<rect x='6.5' y='7.5' width='4' height='12' rx='1' " + s + "/>"
-                + "<rect x='13.5' y='7.5' width='4' height='8' rx='1' " + s + "/>"
+            return "<path d='M4 4H20' " + s + "/>"
+                + "<rect x='6' y='8' width='4' height='12' rx='1' " + s + "/>"
+                + "<rect x='14' y='8' width='4' height='8' rx='1' " + s + "/>"
         case "align-center-v":
-            return "<path d='M3.5 12H20.5' " + s + "/>"
-                + "<rect x='6.5' y='5.5' width='4' height='13' rx='1' " + s + "/>"
-                + "<rect x='13.5' y='7.5' width='4' height='9' rx='1' " + s + "/>"
+            return "<path d='M4 12H20' " + s + "/>"
+                + "<rect x='6' y='5' width='4' height='14' rx='1' " + s + "/>"
+                + "<rect x='14' y='7' width='4' height='10' rx='1' " + s + "/>"
         case "align-bottom":
-            return "<path d='M4 19.5H20' " + s + "/>"
-                + "<rect x='6.5' y='4.5' width='4' height='12' rx='1' " + s + "/>"
-                + "<rect x='13.5' y='8.5' width='4' height='8' rx='1' " + s + "/>"
+            return "<path d='M4 20H20' " + s + "/>"
+                + "<rect x='6' y='4' width='4' height='12' rx='1' " + s + "/>"
+                + "<rect x='14' y='8' width='4' height='8' rx='1' " + s + "/>"
         case "distribute-h":
-            return "<path d='M4.5 4.5V19.5M19.5 4.5V19.5' " + s + "/>"
-                + "<rect x='9.5' y='7' width='5' height='10' rx='1' " + s + "/>"
+            return "<path d='M4 4V20M20 4V20' " + s + "/>"
+                + "<rect x='9' y='7' width='6' height='10' rx='1' " + s + "/>"
         case "distribute-v":
-            return "<path d='M4.5 4.5H19.5M4.5 19.5H19.5' " + s + "/>"
-                + "<rect x='7' y='9.5' width='10' height='5' rx='1' " + s + "/>"
+            return "<path d='M4 4H20M4 20H20' " + s + "/>"
+                + "<rect x='7' y='9' width='10' height='6' rx='1' " + s + "/>"
         case "lock":
-            return "<rect x='5.5' y='11' width='13' height='9' rx='2' " + s + "/>"
-                + "<path d='M8.5 11V8A3.5 3.5 0 0 1 15.5 8V11' " + s + "/>"
+            return "<rect x='5' y='11' width='14' height='9' rx='2' " + s + "/>"
+                + "<path d='M8 11V8A4 4 0 0 1 16 8V11' " + s + "/>"
         case "crop":
-            return "<path d='M7 3.5V17H20.5' " + s + "/>"
-                + "<path d='M3.5 7H17V20.5' " + s + "/>"
+            return "<path d='M7 4V17H20' " + s + "/>"
+                + "<path d='M4 7H17V20' " + s + "/>"
         case "undo":
-            return "<path d='M8.5 5L4.5 9L8.5 13' " + s + "/>"
-                + "<path d='M4.5 9H14.5A5 5 0 0 1 14.5 19H9.5' " + s + "/>"
+            return "<path d='M9 5L5 9L9 13' " + s + "/>"
+                + "<path d='M5 9H15A5 5 0 0 1 15 19H10' " + s + "/>"
         case "redo":
-            return "<path d='M15.5 5L19.5 9L15.5 13' " + s + "/>"
-                + "<path d='M19.5 9H9.5A5 5 0 0 0 9.5 19H14.5' " + s + "/>"
+            return "<path d='M15 5L19 9L15 13' " + s + "/>"
+                + "<path d='M19 9H9A5 5 0 0 0 9 19H14' " + s + "/>"
         default:
             return ""
         }
     }
 
-    // 静态纯白 SVG 模板纹理（按图标名+物理像素尺寸全局复用 1 份缓存，开启平滑双线性采样杜绝斜线锯齿断点，通过 0-FBO ShaderEffect 实时着色）
+    // 静态纯白 SVG 模板纹理（按图标名+笔划+物理像素尺寸全局复用 1 份缓存，0-FBO 像素对齐着色器实时上色）
     Image {
         id: maskImg
         x: 0
@@ -254,21 +306,26 @@ Item {
         cache: true
         smooth: true
         mipmap: false
-        sourceSize.width: Math.max(8, Math.round(iconRoot.size * iconRoot.effectiveDpr))
-        sourceSize.height: Math.max(8, Math.round(iconRoot.size * iconRoot.effectiveDpr))
+        sourceSize.width: iconRoot.physSize
+        sourceSize.height: iconRoot.physSize
         source: {
-            const body = iconRoot.svgBody(iconRoot.name)
+            const body = iconRoot.svgBody(iconRoot.name, iconRoot.opticalStrokeWidth)
             if (body.length === 0) return ""
             return "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>" + body + "</svg>"
         }
     }
 
     ShaderEffect {
-        anchors.fill: parent
+        anchors.centerIn: parent
+        width: iconRoot.snappedLogicalSize
+        height: iconRoot.snappedLogicalSize
         visible: maskImg.status === Image.Ready
         smooth: true
         property var source: maskImg
         property color tintColor: iconRoot.color
+        property vector4d snapViewport: Qt.vector4d(iconRoot.vpHalfW, iconRoot.vpHalfH, 1.0, iconRoot.effectiveDpr)
+        property vector4d crispParams: Qt.vector4d(1.38, iconRoot.stemBoost, 0.0, 0.0)
+        vertexShader: "qrc:/qt/qml/MiaoPic/shaders/icon_tint.vert.qsb"
         fragmentShader: "qrc:/qt/qml/MiaoPic/shaders/icon_tint.frag.qsb"
     }
 }

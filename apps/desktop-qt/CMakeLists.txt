@@ -347,6 +347,7 @@ qt_add_shaders(miaopic_controllers "miaopic_effect_shaders"
     PREFIX "/qt/qml/MiaoPic"
     BASE "${CMAKE_CURRENT_SOURCE_DIR}"
     FILES
+        shaders/icon_tint.vert
         shaders/icon_tint.frag
         shaders/rounded_clip.frag
         shaders/folder_blur_h.frag

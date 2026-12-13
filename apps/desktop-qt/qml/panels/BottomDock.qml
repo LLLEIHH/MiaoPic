@@ -263,7 +263,7 @@ Item {
                             RowLayout {
                                 anchors { fill: parent; leftMargin: 8; rightMargin: 8 }
                                 spacing: 6
-                                Item { implicitWidth: 14; implicitHeight: 14; MIcon { anchors.centerIn: parent; visible: sortOptRow.isActive; name: "check"; size: 13; color: Theme.accentText } }
+                                Item { implicitWidth: 14; implicitHeight: 14; MIcon { anchors.centerIn: parent; visible: sortOptRow.isActive; name: "check"; size: 14; color: Theme.accentText } }
                                 MText { Layout.fillWidth: true; text: String(sortOptRow.modelData.label); color: sortOptRow.isActive ? Theme.accentText : Theme.textPrimary; fontSize: Theme.fontSizeXs; fontWeight: sortOptRow.isActive ? Theme.weightEmphasis : Theme.weightRegular }
                                 MIcon { visible: sortOptRow.isActive && sortOptRow.optId === "random"; name: "shuffle"; size: 12; color: Theme.accentText }
                                 MText { visible: sortOptRow.isActive && sortOptRow.optId !== "random"; text: LibraryController.sortOrder === "asc" ? "↑" : "↓"; color: Theme.accentText; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis }
@@ -314,7 +314,7 @@ Item {
             }
 
             MIconButton {
-                iconName: "shuffle"; buttonSize: 28; iconSize: 15
+                iconName: "shuffle"; buttonSize: 28; iconSize: 16
                 active: LibraryController.sortField === "random"
                 tooltipText: "随机漫游重排（激发创作灵感）"
                 onClicked: LibraryController.shuffleGallery()
@@ -330,7 +330,7 @@ Item {
             MStarRatingRow {
                 rating: dockRoot.displayedRating
                 interactive: !LibraryController.readOnly
-                buttonSize: 24; iconSize: 15
+                buttonSize: 24; iconSize: 16
                 onStarClicked: (stars) => {
                     if (dockRoot.selectedAssetIds && dockRoot.selectedAssetIds.length > 0) {
                         OrganizeController.setRating(dockRoot.selectedAssetIds, stars === dockRoot.currentRating ? 0 : stars)
@@ -340,8 +340,8 @@ Item {
                 }
             }
 
-            MIconButton { iconText: "⛶"; tooltipText: "大图灯箱预览 (Space)"; buttonSize: 28; enabled: dockRoot.selectedAssetIds && dockRoot.selectedAssetIds.length > 0; onClicked: dockRoot.requestOpenLightbox() }
-            MIconButton { iconText: "⧉"; tooltipText: "复制位图到剪贴板 (Ctrl+C)"; buttonSize: 28; enabled: dockRoot.selectedAssetIds && dockRoot.selectedAssetIds.length > 0 && !TransferController.busyCopy; onClicked: TransferController.copyBitmapToClipboard(dockRoot.selectedAssetIds[0]) }
+            MIconButton { iconName: "maximize"; tooltipText: "大图灯箱预览 (Space)"; buttonSize: 28; enabled: dockRoot.selectedAssetIds && dockRoot.selectedAssetIds.length > 0; onClicked: dockRoot.requestOpenLightbox() }
+            MIconButton { iconName: "copy"; tooltipText: "复制位图到剪贴板 (Ctrl+C)"; buttonSize: 28; enabled: dockRoot.selectedAssetIds && dockRoot.selectedAssetIds.length > 0 && !TransferController.busyCopy; onClicked: TransferController.copyBitmapToClipboard(dockRoot.selectedAssetIds[0]) }
         }
 
         Rectangle { implicitWidth: 1; implicitHeight: 20; color: Theme.borderSubtle }

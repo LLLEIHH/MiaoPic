@@ -73,7 +73,7 @@ Rectangle {
             visible: fieldRoot.leadingIconName.length > 0
             Layout.alignment: Qt.AlignVCenter
             name: fieldRoot.leadingIconName
-            size: 13
+            size: 14
             color: input.activeFocus ? Theme.accentText : Theme.textMuted
         }
 
@@ -124,7 +124,7 @@ Rectangle {
             radius: 8
             color: clearMouse.containsMouse ? Theme.bgHover : "transparent"
 
-            MText { anchors.centerIn: parent; text: "×"; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
+            MIcon { anchors.centerIn: parent; name: "close"; size: 10; color: clearMouse.containsMouse ? Theme.textPrimary : Theme.textSecondary }
             MouseArea {
                 id: clearMouse
                 anchors.fill: parent

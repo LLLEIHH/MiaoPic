@@ -126,7 +126,7 @@ Item {
         Behavior on color { ColorAnimation { duration: 90 } }
 
         MIcon {
-            anchors.centerIn: parent; name: capBtn.iconName; size: 13
+            anchors.centerIn: parent; name: capBtn.iconName; size: 14
             color: capBtn.isHot ? (capBtn.danger ? Theme.textOnAccent : Theme.textPrimary) : Theme.textSecondary
         }
         MouseArea { id: capMouse; anchors.fill: parent; hoverEnabled: true; onClicked: capBtn.triggered() }
@@ -167,8 +167,8 @@ Item {
             id: leftGroup
             spacing: 4
 
-            MIconButton { iconName: "arrow-left"; iconSize: 15; buttonSize: 30; enabled: LibraryController.canGoBack; tooltipText: "后退 (Alt+← / 鼠标侧键)"; onClicked: LibraryController.goBack() }
-            MIconButton { iconName: "arrow-right"; iconSize: 15; buttonSize: 30; enabled: LibraryController.canGoForward; tooltipText: "前进 (Alt+→ / 鼠标侧键)"; onClicked: LibraryController.goForward() }
+            MIconButton { iconName: "arrow-left"; iconSize: 16; buttonSize: 30; enabled: LibraryController.canGoBack; tooltipText: "后退 (Alt+← / 鼠标侧键)"; onClicked: LibraryController.goBack() }
+            MIconButton { iconName: "arrow-right"; iconSize: 16; buttonSize: 30; enabled: LibraryController.canGoForward; tooltipText: "前进 (Alt+→ / 鼠标侧键)"; onClicked: LibraryController.goForward() }
 
             Rectangle {
                 implicitWidth: crumbRow.implicitWidth + 16; implicitHeight: 30; radius: Theme.radiusSm

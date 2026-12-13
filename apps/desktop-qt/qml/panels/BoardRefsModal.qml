@@ -41,7 +41,7 @@ MModal {
                 RowLayout {
                     anchors { fill: parent; leftMargin: 10; rightMargin: 8 }
                     spacing: 8
-                    MIcon { name: "board"; size: 15; color: Theme.textSecondary }
+                    MIcon { name: "board"; size: 16; color: Theme.textSecondary }
                     MText { Layout.fillWidth: true; text: String(refRow.modelData.name); color: Theme.textPrimary; fontSize: Theme.fontSizeSm; elideRight: true }
                     MButton {
                         text: "打开白板"; compact: true; variant: "primary"

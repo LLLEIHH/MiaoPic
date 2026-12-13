@@ -136,10 +136,10 @@ MGlassSplitModal {
                 }
 
                 MIconButton {
-                    iconText: "✕"
+                    iconName: "close"
                     tooltipText: "关闭 (Esc)"
                     buttonSize: 30
-                    iconSize: 15
+                    iconSize: 16
                     onClicked: prefModal.closed()
                 }
             }

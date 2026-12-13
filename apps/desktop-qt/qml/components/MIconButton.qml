@@ -13,16 +13,36 @@ Button {
     property bool active: false
     property bool danger: false
     property int buttonSize: Theme.controlHeight
-    property int iconSize: Math.max(12, Math.round(buttonSize * 0.56))
+    property int iconSize: Math.max(12, Math.round(buttonSize * 0.56 / 2) * 2)
 
     readonly property string resolvedSvgName: {
         if (control.iconName.length > 0) return control.iconName
-        if (control.iconText === "+") return "plus"
-        if (control.iconText === "−" || control.iconText === "-") return "minus"
-        if (control.iconText === "✕" || control.iconText === "×") return "close"
-        if (control.iconText === "✎") return "edit"
-        if (control.iconText === "↗") return "external"
-        return ""
+        switch (control.iconText) {
+        case "+": return "plus"
+        case "−":
+        case "-": return "minus"
+        case "✕":
+        case "×": return "close"
+        case "✎": return "edit"
+        case "↗": return "external"
+        case "↓": return "download"
+        case "‹": return "chevron-left"
+        case "›": return "chevron-right"
+        case "⛶": return "maximize"
+        case "⧉": return "copy"
+        case "🔒": return "lock"
+        case "⇄": return "flip-h"
+        case "↻": return "rotate-cw"
+        case "↺": return "rotate-ccw"
+        case "▶": return "play"
+        case "⏸": return "pause"
+        case "▤": return "filmstrip"
+        case "ℹ": return "info"
+        case "✦": return "smart"
+        case "◉": return "circle-dot"
+        case "◎": return "circle"
+        default: return ""
+        }
     }
     readonly property color resolvedColor: {
         if (control.danger && control.hovered) return Theme.textOnAccent

@@ -223,7 +223,7 @@ Rectangle {
         MIcon {
             Layout.alignment: Qt.AlignVCenter
             name: "search"
-            size: 15
+            size: 16
             color: input.activeFocus ? Theme.accentText : Theme.textMuted
         }
 
@@ -405,7 +405,7 @@ Rectangle {
 
         MIconButton {
             visible: bar.hasQuery && LibraryController.libraryOpen && !LibraryController.readOnly
-            iconText: "✦"
+            iconName: "smart"
             tooltipText: "将当前指令保存为智能文件夹"
             buttonSize: 20
             onClicked: bar.requestSaveSmartFolder(bar.fullQueryText())

@@ -133,7 +133,7 @@ Item {
                     color: Theme.textEmphasis; fontSize: Theme.fontSizeMd; fontWeight: Theme.weightEmphasis; elideRight: true
                 }
                 MIconButton {
-                    iconName: "pin"; buttonSize: 28; iconSize: 15
+                    iconName: "pin"; buttonSize: 28; iconSize: 16
                     active: AppShellController.inspectorPinned
                     tooltipText: AppShellController.inspectorPinned ? "取消固定属性检查器" : "固定属性检查器"
                     onClicked: AppShellController.toggleInspectorPinned()
@@ -215,7 +215,7 @@ Item {
                                 focus = false
                             }
                         }
-                        MIcon { Layout.alignment: Qt.AlignVCenter; visible: inspectorRoot.hasDetail && !LibraryController.readOnly; name: "edit"; size: 13; color: inlineTitleInput.activeFocus ? Theme.accentText : (titleHover.hovered ? Theme.textSecondary : Theme.textMuted) }
+                        MIcon { Layout.alignment: Qt.AlignVCenter; visible: inspectorRoot.hasDetail && !LibraryController.readOnly; name: "edit"; size: 14; color: inlineTitleInput.activeFocus ? Theme.accentText : (titleHover.hovered ? Theme.textSecondary : Theme.textMuted) }
                     }
                 }
 

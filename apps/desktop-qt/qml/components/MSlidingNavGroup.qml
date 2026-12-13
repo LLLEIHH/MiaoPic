@@ -115,7 +115,7 @@ Item {
 
                     MIcon {
                         name: String(navRow.modelData.icon || "")
-                        size: 15
+                        size: 16
                         color: navRow.active
                             ? Theme.accentText
                             : (!groupRoot.selectable && navRow.isHovered ? Theme.textPrimary : Theme.textSecondary)

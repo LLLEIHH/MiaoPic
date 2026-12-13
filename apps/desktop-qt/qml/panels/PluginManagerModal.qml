@@ -400,15 +400,15 @@ MGlassSplitModal {
                     iconName: "refresh"
                     tooltipText: "刷新插件列表"
                     buttonSize: 30
-                    iconSize: 15
+                    iconSize: 16
                     onClicked: PluginController.refreshPlugins()
                 }
 
                 MIconButton {
-                    iconText: "✕"
+                    iconName: "close"
                     tooltipText: "关闭 (Esc)"
                     buttonSize: 30
-                    iconSize: 15
+                    iconSize: 16
                     onClicked: modalRoot.closed()
                 }
             }
