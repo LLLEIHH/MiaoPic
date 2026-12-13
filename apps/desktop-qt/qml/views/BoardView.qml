@@ -234,6 +234,7 @@ Item {
     // 4) 顶部悬浮工具栏
     BoardToolbar {
         visible: BoardController.boardOpen
+        backdropSource: boardBackdropLayer
         anchors.top: parent.top
         anchors.topMargin: boardView.topHudOffset
         anchors.horizontalCenter: parent.horizontalCenter

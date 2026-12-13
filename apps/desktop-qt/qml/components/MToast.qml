@@ -24,9 +24,13 @@ Item {
     implicitHeight: pillBox.implicitHeight
     visible: opacity > 0.01
     opacity: toast.shown ? 1.0 : 0.0
+    transform: Translate {
+        y: toast.shown ? 0 : 8
+        Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+    }
 
     Behavior on opacity {
-        NumberAnimation { duration: 160 }
+        NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic }
     }
 
     Timer {
@@ -57,15 +61,33 @@ Item {
             anchors.rightMargin: 12
             spacing: 8
 
-            Rectangle {
-                implicitWidth: 7
-                implicitHeight: 7
-                radius: 4
-                color: {
+            Item {
+                id: dotWrap
+                implicitWidth: 11
+                implicitHeight: 11
+
+                readonly property color dotToneColor: {
                     if (toast.tone === "ok" || toast.tone === "success") return Theme.statusOk
                     if (toast.tone === "warn" || toast.tone === "warning") return Theme.statusBusy
                     if (toast.tone === "error") return Theme.statusError
                     return Theme.accent
+                }
+
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: 11
+                    height: 11
+                    radius: 5.5
+                    color: dotWrap.dotToneColor
+                    opacity: 0.24
+                }
+
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: 7
+                    height: 7
+                    radius: 3.5
+                    color: dotWrap.dotToneColor
                 }
             }
 

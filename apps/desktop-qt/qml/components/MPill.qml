@@ -19,9 +19,14 @@ Rectangle {
     implicitWidth: pillRow.implicitWidth + 14
     implicitHeight: 22
     radius: Theme.radiusXs
-    color: pill.active ? Theme.accentSoft : (pillMouse.containsMouse ? Theme.bgHover : Theme.bgChip)
+    color: pill.active ? Theme.accentSoft : (pillMouse.pressed ? Theme.bgPressed : (pillMouse.containsMouse ? Theme.bgHover : Theme.bgChip))
     border.width: 1
-    border.color: pill.active ? Theme.accentRing : Theme.borderSubtle
+    border.color: pill.active ? Theme.accentRing : (pillMouse.containsMouse ? Theme.borderStrong : Theme.borderSubtle)
+    scale: pillMouse.pressed ? 0.97 : 1.0
+
+    Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+    Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
+    Behavior on scale { NumberAnimation { duration: 95; easing.type: Easing.OutCubic } }
 
     MouseArea {
         id: pillMouse

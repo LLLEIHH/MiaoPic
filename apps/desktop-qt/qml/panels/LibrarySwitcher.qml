@@ -13,12 +13,14 @@ Rectangle {
     Layout.fillWidth: true
     implicitHeight: 38
     radius: Theme.radiusSm
-    color: cardMouse.containsMouse ? Theme.bgHover : Theme.bgCard
+    color: cardMouse.pressed ? Theme.bgPressed : (cardMouse.containsMouse ? Theme.bgCardHover : Theme.bgCard)
     border.width: 1
     border.color: cardMouse.containsMouse ? Theme.borderStrong : Theme.borderCard
+    scale: cardMouse.pressed ? 0.985 : 1.0
 
-    Behavior on color { ColorAnimation { duration: Theme.animFast } }
-    Behavior on border.color { ColorAnimation { duration: Theme.animFast } }
+    Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+    Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
+    Behavior on scale { NumberAnimation { duration: 95; easing.type: Easing.OutCubic } }
 
     RowLayout {
         anchors.fill: parent
@@ -61,7 +63,10 @@ Rectangle {
             implicitWidth: 26
             implicitHeight: 26
             radius: Theme.radiusXs
-            color: switchMouse.containsMouse ? Theme.accentSoft : "transparent"
+            color: switchMouse.pressed ? Theme.accentRing : (switchMouse.containsMouse ? Theme.accentSoft : "transparent")
+            scale: switchMouse.pressed ? 0.92 : 1.0
+            Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+            Behavior on scale { NumberAnimation { duration: 95; easing.type: Easing.OutCubic } }
 
             MIcon {
                 anchors.centerIn: parent

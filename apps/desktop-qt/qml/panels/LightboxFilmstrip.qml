@@ -3,7 +3,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import MiaoPic
 
-Rectangle {
+Item {
     id: stripRoot
 
     property bool mounted: false
@@ -18,16 +18,25 @@ Rectangle {
     signal selectIndex(int index)
 
     visible: opacity > 0.01
+    enabled: stripRoot.open
     opacity: stripRoot.open ? 1.0 : 0.0
-    height: stripRoot.open ? 66 : 0
-    radius: Theme.radiusMd
-    color: Theme.bgChrome
-    border.width: 1
-    border.color: Theme.borderSubtle
-    clip: true
+    implicitHeight: stripRoot.open ? 66 : 0
+    height: implicitHeight
 
-    Behavior on opacity { NumberAnimation { duration: 150 } }
-    Behavior on height { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+    Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+    Behavior on implicitHeight { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+
+    GlassSurface {
+        anchors.fill: parent
+        enableBackdropBlur: false
+        tintColor: Theme.glassHud
+        borderColor: Theme.borderHud
+        cornerRadius: Theme.radiusMd
+        enableShadow: true
+        enableHighlight: true
+        shadowOffsetY: Theme.isDark ? 5.0 : 4.0
+        shadowBlur: Theme.isDark ? 14.0 : 11.0
+    }
 
     onCurrentIndexChanged: {
         if (stripRoot.open && stripRoot.currentIndex >= 0 && stripRoot.currentIndex < stripRoot.totalCount) {
@@ -68,7 +77,10 @@ Rectangle {
             color: Theme.bgElevated
             border.width: cell.isCurrent ? 2 : 1
             border.color: cell.isCurrent ? Theme.accent : (cellMouse.containsMouse ? Theme.borderStrong : Theme.borderSubtle)
+            scale: cellMouse.pressed ? 0.94 : 1.0
             clip: true
+            Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
+            Behavior on scale { NumberAnimation { duration: 90; easing.type: Easing.OutCubic } }
 
             Image {
                 anchors.fill: parent

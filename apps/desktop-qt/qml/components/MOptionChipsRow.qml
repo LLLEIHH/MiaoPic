@@ -78,9 +78,14 @@ RowLayout {
             implicitWidth: chipInner.implicitWidth + 14
             implicitHeight: chipsRoot.chipHeight
             radius: optChip.swatch.length > 0 ? Theme.radiusSm : Theme.radiusXs
-            color: optChip.isAct ? Theme.accentSoft : (chipMouse.containsMouse ? Theme.bgHover : Theme.bgChip)
+            color: optChip.isAct ? Theme.accentSoft : (chipMouse.pressed ? Theme.bgPressed : (chipMouse.containsMouse ? Theme.bgHover : Theme.bgChip))
             border.width: 1
-            border.color: optChip.isAct ? Theme.accentRing : (chipMouse.containsMouse && optChip.swatch.length > 0 ? Theme.borderStrong : Theme.borderSubtle)
+            border.color: optChip.isAct ? Theme.accentRing : (chipMouse.containsMouse ? Theme.borderStrong : Theme.borderSubtle)
+            scale: (chipMouse.pressed && chipsRoot.itemsEnabled) ? 0.97 : 1.0
+
+            Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+            Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
+            Behavior on scale { NumberAnimation { duration: 95; easing.type: Easing.OutCubic } }
 
             RowLayout {
                 id: chipInner
@@ -97,7 +102,7 @@ RowLayout {
 
                 MText {
                     text: chipsRoot.extractLabel(optChip.modelData)
-                    color: optChip.isAct ? Theme.accentText : (chipMouse.containsMouse && optChip.swatch.length > 0 ? Theme.textPrimary : Theme.textBody)
+                    color: optChip.isAct ? Theme.accentText : (chipMouse.containsMouse ? Theme.textPrimary : Theme.textBody)
                     fontSize: Theme.fontSizeXs
                     fontWeight: optChip.isAct ? Theme.weightEmphasis : Theme.weightRegular
                 }

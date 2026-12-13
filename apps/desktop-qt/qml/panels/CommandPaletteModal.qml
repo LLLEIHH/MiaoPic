@@ -391,10 +391,16 @@ MGlassSplitModal {
                         color: rowItem.isCurrent ? Theme.accentSoft : "transparent"
                         border.width: rowItem.isCurrent ? 1 : 0
                         border.color: Theme.accentRing
-                        Behavior on color { ColorAnimation { duration: 100 } }
+                        Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+
+                        Rectangle {
+                            visible: rowItem.isCurrent
+                            anchors { left: parent.left; leftMargin: 2; verticalCenter: parent.verticalCenter }
+                            width: 3; height: 18; radius: 1.5; color: Theme.accent
+                        }
 
                         RowLayout {
-                            anchors { fill: parent; leftMargin: 10; rightMargin: 10 }
+                            anchors { fill: parent; leftMargin: 12; rightMargin: 10 }
                             spacing: 10
 
                             MIcon {
@@ -427,12 +433,10 @@ MGlassSplitModal {
                             Rectangle {
                                 implicitWidth: badgeLbl.implicitWidth + 12
                                 implicitHeight: 20
-                                radius: 6
-                                color: "transparent"
+                                radius: Theme.radiusXs
+                                color: rowItem.isCurrent ? Theme.accentSoft : Theme.bgSurfaceSubtle
                                 border.width: 1
-                                border.color: rowItem.isCurrent
-                                    ? Theme.accentRing
-                                    : (Theme.isDark ? "#22FFFFFF" : "#1F0F172A")
+                                border.color: rowItem.isCurrent ? Theme.accentRing : Theme.borderSubtle
                                 MText {
                                     id: badgeLbl
                                     anchors.centerIn: parent

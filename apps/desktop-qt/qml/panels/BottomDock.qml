@@ -61,16 +61,50 @@ Item {
         anchors.centerIn: parent
         spacing: 8
 
-        // 左段：三态排版引擎切换（瀑布流 / 网格 / 等高行）
+        // 左段：三态排版引擎切换（瀑布流 / 网格 / 等高行，带平滑滑动胶囊）
         Rectangle {
+            id: modeSeg
+            property bool pillReady: false
+            readonly property int activeModeIndex: AppShellController.activeViewMode === "grid" ? 1
+                : (AppShellController.activeViewMode === "adaptive" ? 2 : 0)
+            readonly property Item activeModeItem: modeRepeater.count > activeModeIndex ? modeRepeater.itemAt(activeModeIndex) : null
+
+            Component.onCompleted: Qt.callLater(() => { modeSeg.pillReady = true })
+
             implicitWidth: modeRow.implicitWidth + 6; implicitHeight: 34; radius: Theme.radiusSm
             color: Theme.bgChip; border.width: 1; border.color: Theme.borderSubtle
+
+            // 共享滑动活跃胶囊
+            Rectangle {
+                id: activeModePill
+                visible: modeSeg.activeModeItem !== null && modeSeg.activeModeItem.width > 0
+                x: modeSeg.activeModeItem ? (modeRow.x + modeSeg.activeModeItem.x) : 3
+                y: 3
+                width: modeSeg.activeModeItem ? modeSeg.activeModeItem.width : 58
+                height: 28
+                radius: Theme.radiusXs
+                color: Theme.bgCard
+                border.width: 1
+                border.color: Theme.borderCard
+
+                Behavior on x { enabled: modeSeg.pillReady; NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+                Behavior on width { enabled: modeSeg.pillReady; NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+                Behavior on color { ColorAnimation { duration: Theme.animNormal } }
+
+                Rectangle {
+                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 1 }
+                    height: 1; radius: Theme.radiusXs
+                    color: Theme.highlightTop
+                    opacity: Theme.isDark ? 0.35 : 0.7
+                }
+            }
 
             RowLayout {
                 id: modeRow
                 anchors.centerIn: parent; spacing: 2
 
                 Repeater {
+                    id: modeRepeater
                     model: [
                         { id: "masonry", icon: "masonry", label: "瀑布流" },
                         { id: "grid", icon: "all", label: "网格" },
@@ -82,15 +116,16 @@ Item {
                         readonly property bool active: AppShellController.activeViewMode === String(modeChip.modelData.id)
 
                         implicitWidth: modeChipRow.implicitWidth + 14; implicitHeight: 28; radius: Theme.radiusXs
-                        color: modeChip.active ? Theme.bgCard : (modeHover.containsMouse ? Theme.bgHover : "transparent")
-                        border.width: modeChip.active ? 1 : 0; border.color: Theme.borderCard
-                        Behavior on color { ColorAnimation { duration: Theme.animFast } }
+                        color: modeChip.active ? "transparent" : (modeHover.pressed ? Theme.bgPressed : (modeHover.containsMouse ? Theme.bgHover : "transparent"))
+                        scale: (modeHover.pressed && !modeChip.active) ? 0.96 : 1.0
+                        Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+                        Behavior on scale { NumberAnimation { duration: 90; easing.type: Easing.OutCubic } }
 
                         Row {
                             id: modeChipRow
                             anchors.centerIn: parent; spacing: 5
-                            MIcon { anchors.verticalCenter: parent.verticalCenter; name: String(modeChip.modelData.icon); size: 14; color: modeChip.active ? Theme.accentText : Theme.textSecondary }
-                            MText { anchors.verticalCenter: parent.verticalCenter; text: String(modeChip.modelData.label); color: modeChip.active ? Theme.textPrimary : Theme.textSecondary; fontSize: Theme.fontSizeXs; fontWeight: modeChip.active ? Theme.weightEmphasis : Theme.weightRegular }
+                            MIcon { anchors.verticalCenter: parent.verticalCenter; name: String(modeChip.modelData.icon); size: 14; color: modeChip.active ? Theme.accentText : (modeHover.containsMouse ? Theme.textPrimary : Theme.textSecondary) }
+                            MText { anchors.verticalCenter: parent.verticalCenter; text: String(modeChip.modelData.label); color: modeChip.active ? Theme.textPrimary : (modeHover.containsMouse ? Theme.textPrimary : Theme.textSecondary); fontSize: Theme.fontSizeXs; fontWeight: modeChip.active ? Theme.weightEmphasis : Theme.weightRegular }
                         }
                         MouseArea { id: modeHover; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: AppShellController.activeViewMode = String(modeChip.modelData.id) }
                     }
@@ -119,11 +154,24 @@ Item {
                     Rectangle { anchors { left: parent.left; top: parent.top; bottom: parent.bottom } width: parent.width * colSlider.norm; radius: 2; color: Theme.accent }
                 }
                 Rectangle {
+                    id: colThumb
                     x: Math.round((colSlider.width - width) * colSlider.norm); anchors.verticalCenter: parent.verticalCenter
-                    width: 12; height: 12; radius: 6; color: Theme.accent; border.width: 2; border.color: Theme.bgCard
+                    width: colMouse.pressed ? 14 : (colMouse.containsMouse ? 13 : 12)
+                    height: width; radius: width * 0.5
+                    color: Theme.isDark ? "#F4F4F7" : "#FFFFFF"
+                    border.width: 2; border.color: Theme.accent
+                    Behavior on width { NumberAnimation { duration: 100; easing.type: Easing.OutCubic } }
+
+                    Rectangle {
+                        anchors { fill: parent; margins: -3 }
+                        z: -1; radius: width * 0.5; color: Theme.accentSoft
+                        opacity: colMouse.pressed ? 1.0 : 0.0
+                        Behavior on opacity { NumberAnimation { duration: Theme.animMicro } }
+                    }
                 }
                 MouseArea {
-                    anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                    id: colMouse
+                    anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                     function updateFromX(mx: real): void { AppShellController.galleryColumns = Math.round(colSlider.maxC - Math.max(0, Math.min(1, mx / colSlider.width)) * (colSlider.maxC - colSlider.minC)) }
                     onPressed: (m) => updateFromX(m.x)
                     onPositionChanged: (m) => { if (pressed) updateFromX(m.x) }
@@ -151,7 +199,8 @@ Item {
                     && (LibraryController.sortField !== "importedAt" || LibraryController.sortOrder !== "desc")
                 color: (dockRoot.sortMenuOpen || sortBtn.customActive) ? Theme.accentSoft : (sortBtnHover.hovered ? Theme.bgHover : "transparent")
                 border.width: (dockRoot.sortMenuOpen || sortBtn.customActive) ? 1 : 0; border.color: Theme.accentRing
-                Behavior on color { ColorAnimation { duration: Theme.animFast } }
+                Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+                Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
 
                 MIcon {
                     anchors.centerIn: parent

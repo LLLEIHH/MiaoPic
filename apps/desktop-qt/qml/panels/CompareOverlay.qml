@@ -123,83 +123,114 @@ Item {
         }
     }
 
-    visible: opacity > 0.01
+    visible: cmpRoot.open || opacity > 0.01
+    enabled: cmpRoot.open
     opacity: cmpRoot.open ? 1.0 : 0.0
-    Behavior on opacity { NumberAnimation { duration: 140 } }
+    Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
 
     Rectangle {
         anchors.fill: parent
-        color: Theme.lightboxBgDark
+        color: Theme.bgStage
 
         ColumnLayout {
             anchors { fill: parent; margins: 12 }
             spacing: 10
 
-            // 顶部专业对比控制栏
-            RowLayout {
+            // 顶部专业对比控制栏（统一悬浮胶囊底板，深浅双主题均保证清晰对比度）
+            Item {
                 Layout.fillWidth: true
-                spacing: 8
+                implicitHeight: 44
 
-                MText {
-                    text: "对比工作室（" + (cmpRoot.assetIds ? cmpRoot.assetIds.length : 0) + " 张）"
-                    color: Theme.textPrimary; fontSize: Theme.fontSizeLg; fontWeight: Theme.weightEmphasis
+                GlassSurface {
+                    anchors.fill: parent
+                    enableBackdropBlur: false
+                    tintColor: Theme.glassHud
+                    borderColor: Theme.borderHud
+                    cornerRadius: Theme.radiusDock
+                    enableShadow: true
+                    enableHighlight: true
+                    shadowOffsetY: Theme.isDark ? 5.0 : 4.0
+                    shadowBlur: Theme.isDark ? 14.0 : 11.0
                 }
 
-                MOptionChipsRow {
-                    spacing: 8
-                    model: [
-                        { id: "side", label: "并排同步" },
-                        { id: "curtain", label: "卷帘擦除" },
-                        { id: "overlay", label: "叠图透视" }
-                    ]
-                    currentValue: cmpRoot.compareMode
-                    onSelected: (v) => cmpRoot.compareMode = String(v)
-                }
-
-                MPill { label: Math.round(cmpRoot.syncZoom * 100) + "%" }
-
-                MButton {
-                    visible: cmpRoot.compareMode === "side"
-                    text: cmpRoot.linkZoom ? "✓ 同步缩放平移" : "独立缩放平移"
-                    compact: true; active: cmpRoot.linkZoom
-                    onClicked: cmpRoot.linkZoom = !cmpRoot.linkZoom
-                }
-
-                // 叠图透明度滑轨
                 RowLayout {
-                    visible: cmpRoot.compareMode === "overlay"
-                    spacing: 6
-                    MText { text: "B图透明度"; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
-                    Rectangle {
-                        id: alphaTrack
-                        implicitWidth: 110; implicitHeight: 20; color: "transparent"
+                    anchors { fill: parent; leftMargin: 12; rightMargin: 10 }
+                    spacing: 8
+
+                    MText {
+                        text: "对比工作室（" + (cmpRoot.assetIds ? cmpRoot.assetIds.length : 0) + " 张）"
+                        color: Theme.textPrimary; fontSize: Theme.fontSizeMd; fontWeight: Theme.weightEmphasis
+                    }
+
+                    MOptionChipsRow {
+                        spacing: 6
+                        model: [
+                            { id: "side", label: "并排同步" },
+                            { id: "curtain", label: "卷帘擦除" },
+                            { id: "overlay", label: "叠图透视" }
+                        ]
+                        currentValue: cmpRoot.compareMode
+                        onSelected: (v) => cmpRoot.compareMode = String(v)
+                    }
+
+                    MPill { label: Math.round(cmpRoot.syncZoom * 100) + "%" }
+
+                    MButton {
+                        visible: cmpRoot.compareMode === "side"
+                        text: cmpRoot.linkZoom ? "✓ 同步缩放平移" : "独立缩放平移"
+                        compact: true; active: cmpRoot.linkZoom
+                        onClicked: cmpRoot.linkZoom = !cmpRoot.linkZoom
+                    }
+
+                    // 叠图透明度滑轨
+                    RowLayout {
+                        visible: cmpRoot.compareMode === "overlay"
+                        spacing: 6
+                        MText { text: "B图透明度"; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
                         Rectangle {
-                            anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter }
-                            height: 4; radius: 2; color: Theme.borderStrong
+                            id: alphaTrack
+                            implicitWidth: 110; implicitHeight: 20; color: "transparent"
                             Rectangle {
-                                anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
-                                width: parent.width * cmpRoot.overlayAlpha; radius: 2; color: Theme.accent
+                                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter }
+                                height: 4; radius: 2; color: Theme.borderStrong
+                                Rectangle {
+                                    anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
+                                    width: parent.width * cmpRoot.overlayAlpha; radius: 2; color: Theme.accent
+                                }
+                            }
+                            Rectangle {
+                                x: Math.round((alphaTrack.width - width) * cmpRoot.overlayAlpha)
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: alphaMouse.pressed ? 14 : (alphaMouse.containsMouse ? 13 : 12)
+                                height: width; radius: width * 0.5
+                                color: Theme.isDark ? "#F4F4F7" : "#FFFFFF"
+                                border.width: 2; border.color: Theme.accent
+                                Behavior on width { NumberAnimation { duration: 100; easing.type: Easing.OutCubic } }
+
+                                Rectangle {
+                                    anchors { fill: parent; margins: -3 }
+                                    z: -1; radius: width * 0.5; color: Theme.accentSoft
+                                    opacity: alphaMouse.pressed ? 1.0 : 0.0
+                                    Behavior on opacity { NumberAnimation { duration: Theme.animMicro } }
+                                }
+                            }
+                            MouseArea {
+                                id: alphaMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                function updateAlpha(mx: real): void { cmpRoot.overlayAlpha = Math.max(0, Math.min(1, mx / alphaTrack.width)) }
+                                onPressed: (m) => updateAlpha(m.x)
+                                onPositionChanged: (m) => { if (pressed) updateAlpha(m.x) }
                             }
                         }
-                        Rectangle {
-                            x: Math.round((alphaTrack.width - width) * cmpRoot.overlayAlpha)
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: 12; height: 12; radius: 6; color: Theme.accent
-                        }
-                        MouseArea {
-                            anchors.fill: parent
-                            cursorShape: Qt.PointingHandCursor
-                            function updateAlpha(mx: real): void { cmpRoot.overlayAlpha = Math.max(0, Math.min(1, mx / alphaTrack.width)) }
-                            onPressed: (m) => updateAlpha(m.x)
-                            onPositionChanged: (m) => { if (pressed) updateAlpha(m.x) }
-                        }
+                        MText { text: Math.round(cmpRoot.overlayAlpha * 100) + "%"; color: Theme.accentText; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis }
                     }
-                    MText { text: Math.round(cmpRoot.overlayAlpha * 100) + "%"; color: Theme.accentText; fontSize: Theme.fontSizeXs }
-                }
 
-                MButton { text: "重置视图"; compact: true; onClicked: cmpRoot.resetView() }
-                Item { Layout.fillWidth: true }
-                MButton { text: "关闭 (Esc)"; compact: true; variant: "ghost"; onClicked: cmpRoot.close() }
+                    MButton { text: "重置视图"; compact: true; onClicked: cmpRoot.resetView() }
+                    Item { Layout.fillWidth: true }
+                    MButton { text: "关闭 (Esc)"; compact: true; variant: "ghost"; onClicked: cmpRoot.close() }
+                }
             }
 
             // 模式 1：2~4 栏并排同步缩放 + 同步拖拽平移

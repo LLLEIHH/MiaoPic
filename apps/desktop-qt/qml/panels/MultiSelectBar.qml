@@ -34,13 +34,29 @@ Item {
 
     onShouldShowChanged: if (!barRoot.shouldShow) barRoot.activeSubbar = ""
 
-    visible: shouldShow
+    visible: barRoot.shouldShow || barRoot.opacity > 0.01
+    enabled: barRoot.shouldShow
+    opacity: barRoot.shouldShow ? 1.0 : 0.0
+    transform: Translate {
+        y: barRoot.shouldShow ? 0 : 10
+        Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+    }
+    Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+
     implicitWidth: Math.max(capsule.implicitWidth, 420)
     implicitHeight: capsule.implicitHeight + (barRoot.subbarOpen ? 46 : 0)
 
     // 辅助弹出条：快速选择分组（一图多分组）/ 批量打标 / Sidecar 插件批量动作
     Item {
-        visible: barRoot.subbarOpen
+        id: subbarBox
+        visible: barRoot.subbarOpen || subbarBox.opacity > 0.01
+        enabled: barRoot.subbarOpen
+        opacity: barRoot.subbarOpen ? 1.0 : 0.0
+        transform: Translate {
+            y: barRoot.subbarOpen ? 0 : 6
+            Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+        }
+        Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
         anchors { bottom: capsule.top; bottomMargin: 6; horizontalCenter: parent.horizontalCenter }
         width: Math.min(540, Math.max(340, popoverRow.implicitWidth + 20))
         height: 36
@@ -53,6 +69,8 @@ Item {
             borderColor: Theme.borderHud
             cornerRadius: Theme.radiusSearch
             enableShadow: true
+            shadowOffsetY: Theme.isDark ? 5.0 : 4.0
+            shadowBlur: Theme.isDark ? 13.0 : 10.0
         }
 
         RowLayout {

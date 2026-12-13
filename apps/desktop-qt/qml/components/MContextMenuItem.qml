@@ -34,9 +34,19 @@ MenuItem {
         }
     }
 
+    HoverHandler {
+        cursorShape: itemDel.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+    }
+
     background: Rectangle {
         radius: Theme.radiusXs
-        color: (itemDel.highlighted && itemDel.enabled) ? Theme.bgHover : "transparent"
+        color: {
+            if (!(itemDel.highlighted && itemDel.enabled)) return "transparent"
+            if (itemDel.danger) return Theme.dangerSoft
+            if (itemDel.accent) return Theme.accentSoft
+            return Theme.bgHover
+        }
+        Behavior on color { ColorAnimation { duration: 85 } }
     }
 
     arrow: Item {
@@ -71,8 +81,8 @@ MenuItem {
                 color: {
                     if (!itemDel.enabled) return Theme.textMuted
                     if (itemDel.danger) return Theme.statusError
-                    if (itemDel.accent) return Theme.accent
-                    return Theme.textSecondary
+                    if (itemDel.accent) return Theme.accentText
+                    return itemDel.highlighted ? Theme.textPrimary : Theme.textSecondary
                 }
             }
         }
@@ -88,8 +98,8 @@ MenuItem {
             color: {
                 if (!itemDel.enabled) return Theme.textMuted
                 if (itemDel.danger) return Theme.statusError
-                if (itemDel.accent) return Theme.accent
-                return Theme.textBody
+                if (itemDel.accent) return Theme.accentText
+                return itemDel.highlighted ? Theme.textPrimary : Theme.textBody
             }
             fontSize: Theme.fontSizeMd
             fontWeight: itemDel.accent ? Theme.weightEmphasis : Theme.weightRegular

@@ -86,16 +86,21 @@ Item {
         implicitWidth: chipBtn.badgeCount > 0 ? 48 : 32
         implicitHeight: 32
         radius: Theme.radiusSm
-        color: chipBtn.active ? Theme.accentSoft : (chipMouse.containsMouse ? Theme.bgHover : Theme.bgChip)
+        color: chipBtn.active ? Theme.accentSoft : (chipMouse.pressed ? Theme.bgPressed : (chipMouse.containsMouse ? Theme.bgHover : Theme.bgChip))
         border.width: 1
-        border.color: chipBtn.active ? Theme.accentRing : Theme.borderSubtle
+        border.color: chipBtn.active ? Theme.accentRing : (chipMouse.containsMouse ? Theme.borderStrong : Theme.borderSubtle)
+        scale: chipMouse.pressed ? 0.94 : 1.0
+
+        Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+        Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
+        Behavior on scale { NumberAnimation { duration: 95; easing.type: Easing.OutCubic } }
 
         Row {
             anchors.centerIn: parent; spacing: 4
             MIcon {
                 anchors.verticalCenter: parent.verticalCenter
                 name: chipBtn.iconName; size: 16
-                color: chipBtn.active ? Theme.accentText : (chipMouse.containsMouse && chipBtn.iconName === "command" ? Theme.accentText : Theme.textSecondary)
+                color: chipBtn.active ? Theme.accentText : (chipMouse.containsMouse ? (chipBtn.iconName === "command" ? Theme.accentText : Theme.textPrimary) : Theme.textSecondary)
             }
             MText {
                 visible: chipBtn.badgeCount > 0
@@ -117,7 +122,8 @@ Item {
         readonly property bool isHot: capBtn.externalHover || capMouse.containsMouse
 
         width: 32; height: 30; radius: Theme.radiusSm
-        color: capBtn.isHot ? (capBtn.danger ? Theme.closeHover : Theme.bgHover) : "transparent"
+        color: capBtn.isHot ? (capBtn.danger ? Theme.closeHover : (capMouse.pressed ? Theme.bgPressed : Theme.bgHover)) : "transparent"
+        Behavior on color { ColorAnimation { duration: 90 } }
 
         MIcon {
             anchors.centerIn: parent; name: capBtn.iconName; size: 13
@@ -168,6 +174,8 @@ Item {
                 implicitWidth: crumbRow.implicitWidth + 16; implicitHeight: 30; radius: Theme.radiusSm
                 color: hudRoot.isFiltered ? Theme.accentSoft : Theme.bgChip
                 border.width: 1; border.color: hudRoot.isFiltered ? Theme.accentRing : Theme.borderSubtle
+                Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+                Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
 
                 RowLayout {
                     id: crumbRow
@@ -178,10 +186,16 @@ Item {
                         color: hudRoot.isFiltered ? Theme.accentText : Theme.textEmphasis
                         fontSize: Theme.fontSizeMd; fontWeight: Theme.weightEmphasis; elideRight: true
                     }
-                    MIcon {
+                    Rectangle {
                         Layout.alignment: Qt.AlignVCenter; visible: hudRoot.isFiltered
-                        name: "close"; size: 11; color: crumbClearMouse.containsMouse ? Theme.textPrimary : Theme.accentText
-                        MouseArea { id: crumbClearMouse; anchors { fill: parent; margins: -5 } hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: hudRoot.resetBreadcrumb() }
+                        implicitWidth: 16; implicitHeight: 16; radius: 8
+                        color: crumbClearMouse.containsMouse ? Theme.accentRing : "transparent"
+                        Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+                        MIcon {
+                            anchors.centerIn: parent
+                            name: "close"; size: 10; color: crumbClearMouse.containsMouse ? Theme.textPrimary : Theme.accentText
+                        }
+                        MouseArea { id: crumbClearMouse; anchors { fill: parent; margins: -3 } hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: hudRoot.resetBreadcrumb() }
                     }
                 }
             }

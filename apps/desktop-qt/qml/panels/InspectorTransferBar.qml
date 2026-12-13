@@ -34,11 +34,15 @@ RowLayout {
         implicitWidth: Math.max(dragOutLbl.implicitWidth + 16, 32)
         implicitHeight: Theme.controlHeightSm
         radius: Theme.radiusSm
-        color: dragOutMouse.containsMouse ? Theme.bgHover : Theme.bgChip
+        color: dragOutMouse.pressed ? Theme.bgPressed : (dragOutMouse.containsMouse ? Theme.bgHover : Theme.bgChip)
         border.width: 1
         border.color: dragOutMouse.containsMouse ? Theme.borderStrong : Theme.borderSubtle
         opacity: transferRow.isOffline ? 0.45 : 1.0
+        scale: (dragOutMouse.pressed && !transferRow.isOffline) ? 0.97 : 1.0
         clip: true
+        Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+        Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
+        Behavior on scale { NumberAnimation { duration: 95; easing.type: Easing.OutCubic } }
 
         MText {
             id: dragOutLbl
@@ -87,7 +91,8 @@ RowLayout {
     }
 
     MIconButton {
-        iconText: "📂"
+        iconName: "folder"
+        iconSize: 14
         tooltipText: "在资源管理器中定位原图"
         buttonSize: 24
         enabled: !transferRow.isOffline

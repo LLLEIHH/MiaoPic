@@ -58,6 +58,7 @@ MModal {
                         anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
                         width: Math.max(4, parent.width * distRow.ratio); radius: 4
                         color: distCol.barColor
+                        Behavior on width { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutCubic } }
                     }
                 }
                 MText {
@@ -84,8 +85,13 @@ MModal {
             delegate: Rectangle {
                 id: kpiCard
                 required property var modelData
-                Layout.fillWidth: true; implicitHeight: 68; radius: Theme.radiusCard
-                color: Theme.bgInput; border.width: 1; border.color: Theme.borderSubtle
+                Layout.fillWidth: true; implicitHeight: 70; radius: Theme.radiusCard
+                color: Theme.bgSurfaceSubtle; border.width: 1; border.color: Theme.borderSubtle
+
+                Rectangle {
+                    anchors { left: parent.left; right: parent.right; top: parent.top; leftMargin: Theme.radiusCard; rightMargin: Theme.radiusCard; topMargin: 1 }
+                    height: 1; color: Theme.highlightTop; opacity: Theme.isDark ? 0.2 : 0.65
+                }
 
                 Column {
                     anchors { fill: parent; margins: 10 }

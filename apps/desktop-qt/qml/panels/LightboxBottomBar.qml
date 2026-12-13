@@ -137,11 +137,15 @@ Item {
                 Rectangle {
                     id: dragOutPill
                     implicitWidth: dragLbl.implicitWidth + 14; implicitHeight: 24; radius: Theme.radiusSm
-                    color: dragMouse.containsMouse ? Theme.bgHover : Theme.bgElevated
-                    border.width: 1; border.color: dragMouse.containsMouse ? Theme.accent : Theme.borderSubtle
+                    color: dragMouse.pressed ? Theme.bgPressed : (dragMouse.containsMouse ? Theme.bgHover : Theme.bgChip)
+                    border.width: 1; border.color: dragMouse.containsMouse ? Theme.borderStrong : Theme.borderSubtle
                     opacity: barRoot.isOffline ? 0.45 : 1.0
+                    scale: (dragMouse.pressed && !barRoot.isOffline) ? 0.97 : 1.0
+                    Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+                    Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
+                    Behavior on scale { NumberAnimation { duration: 95; easing.type: Easing.OutCubic } }
 
-                    MText { id: dragLbl; anchors.centerIn: parent; text: "↗ 拖出原图"; color: Theme.textBody; fontSize: Theme.fontSizeXs }
+                    MText { id: dragLbl; anchors.centerIn: parent; text: "↗ 拖出原图"; color: dragMouse.containsMouse ? Theme.textPrimary : Theme.textBody; fontSize: Theme.fontSizeXs }
 
                     MouseArea {
                         id: dragMouse
@@ -161,7 +165,7 @@ Item {
                 }
 
                 MIconButton {
-                    iconText: "📂"; tooltipText: "在资源管理器中定位原图"; buttonSize: 26
+                    iconName: "folder"; iconSize: 14; tooltipText: "在资源管理器中定位原图"; buttonSize: 26
                     enabled: !barRoot.isOffline && barRoot.assetId.length > 0
                     onClicked: TransferController.revealInExplorer(barRoot.assetId)
                 }
@@ -207,7 +211,8 @@ Item {
                                     id: pActRow
                                     required property var modelData
                                     Layout.fillWidth: true; implicitHeight: 28; radius: Theme.radiusXs
-                                    color: pActMouse.containsMouse ? Theme.bgHover : "transparent"
+                                    color: pActMouse.pressed ? Theme.bgPressed : (pActMouse.containsMouse ? Theme.bgHover : "transparent")
+                                    Behavior on color { ColorAnimation { duration: Theme.animMicro } }
 
                                     MText {
                                         anchors { verticalCenter: parent.verticalCenter; left: parent.left; right: parent.right; leftMargin: 8; rightMargin: 8 }

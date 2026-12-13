@@ -68,26 +68,30 @@ MModal {
         // 1. 当前素材库状态与快捷操作
         Rectangle {
             Layout.fillWidth: true
-            implicitHeight: curCol.implicitHeight + 20
+            implicitHeight: curCol.implicitHeight + 24
             radius: Theme.radiusMd
-            color: Theme.bgCanvas
+            color: Theme.bgSurfaceSubtle
             border.width: 1
             border.color: Theme.borderSubtle
 
             ColumnLayout {
                 id: curCol
-                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
+                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
                 spacing: 8
 
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: 8
 
-                    Rectangle {
-                        implicitWidth: 9; implicitHeight: 9; radius: 5
-                        color: !LibraryController.libraryOpen ? Theme.textMuted
+                    Item {
+                        id: libDotWrap
+                        implicitWidth: 12; implicitHeight: 12
+                        readonly property color dotColor: !LibraryController.libraryOpen ? Theme.textMuted
                              : (LibraryController.offlineRootCount > 0 ? Theme.statusBusy
                              : (LibraryController.readOnly ? Theme.accent : Theme.statusOk))
+
+                        Rectangle { anchors.centerIn: parent; width: 12; height: 12; radius: 6; color: libDotWrap.dotColor; opacity: 0.24 }
+                        Rectangle { anchors.centerIn: parent; width: 8; height: 8; radius: 4; color: libDotWrap.dotColor }
                     }
 
                     MText {

@@ -21,37 +21,41 @@ QtObject {
     }
 
     // 1. 中性画布与实体表面（浅色画布绝不用纯白，深色画布锁死中性暗房灰黑）
-    readonly property color bgStage:          isDark ? "#050507" : "#DEDEE4"
-    readonly property color bgCanvas:         isDark ? "#0C0C0E" : "#EFEFF1"
-    readonly property color bgRail:           isDark ? "#111114" : "#E6E6EA"
-    readonly property color bgCard:           isDark ? "#16161A" : "#FFFFFF"
-    readonly property color bgCardMedia:      isDark ? "#0E0E11" : "#E9E9EE"
-    readonly property color bgHudSolid:       isDark ? "#141419" : "#F7F7FA"
+    readonly property color bgStage:          isDark ? "#050507" : "#DCDCE3"
+    readonly property color bgCanvas:         isDark ? "#0B0B0E" : "#EEEEF2"
+    readonly property color bgRail:           isDark ? "#101014" : "#E5E5EA"
+    readonly property color bgCard:           isDark ? "#16161B" : "#FFFFFF"
+    readonly property color bgCardHover:      isDark ? "#1B1B21" : "#FFFFFF"
+    readonly property color bgCardMedia:      isDark ? "#0D0D11" : "#E8E8EE"
+    readonly property color bgHudSolid:       isDark ? "#141419" : "#F8F8FB"
+    readonly property color bgSurfaceSubtle:  isDark ? "#0AFFFFFF" : "#070F1118"
 
     // 2. 高穿透磨砂玻璃着色层（搭配 GlassSurface.qml 的 MultiEffect + SDF 阴影/内高光使用）
-    readonly property color glassDrawer:      isDark ? "#C7121216" : "#CCF4F4F7" // 78% / 80%
-    readonly property color glassHud:         isDark ? "#C418181E" : "#D6FFFFFF" // 77% / 84%
-    readonly property color glassPopover:     isDark ? "#E018181E" : "#E6FFFFFF" // 88% / 90%
-    readonly property color glassBadge:       isDark ? "#B80E0E12" : "#CCFFFFFF" // 72% / 80%
+    readonly property color glassDrawer:      isDark ? "#CC121217" : "#D4F4F4F8" // 80% / 83%
+    readonly property color glassHud:         isDark ? "#C717171E" : "#DCFFFFFF" // 78% / 86%
+    readonly property color glassPopover:     isDark ? "#E317171E" : "#EBFFFFFF" // 89% / 92%
+    readonly property color glassBadge:       isDark ? "#BD0D0D12" : "#D6FFFFFF" // 74% / 84%
     readonly property color bgBadge:          glassBadge
 
     // 3. 输入、交互底色与结构描边
-    readonly property color bgInput:          isDark ? "#57000000" : "#0B0F0F18"
-    readonly property color bgInputFocus:     isDark ? "#8F000000" : "#EBFFFFFF"
-    readonly property color bgHover:          isDark ? "#0FFFFFFF" : "#0E0F0F18"
-    readonly property color bgChip:           isDark ? "#0FFFFFFF" : "#0E0F0F18"
+    readonly property color bgInput:          isDark ? "#4D000000" : "#090F1118"
+    readonly property color bgInputHover:     isDark ? "#61000000" : "#0F0F1118"
+    readonly property color bgInputFocus:     isDark ? "#87000000" : "#F5FFFFFF"
+    readonly property color bgHover:          isDark ? "#12FFFFFF" : "#0D0F1118"
+    readonly property color bgPressed:        isDark ? "#1CFFFFFF" : "#160F1118"
+    readonly property color bgChip:           isDark ? "#0DFFFFFF" : "#090F1118"
 
-    readonly property color borderSubtle:     isDark ? "#12FFFFFF" : "#12000000" // 7%
-    readonly property color borderHud:        isDark ? "#22FFFFFF" : "#160F1118" // 13% / 8.6% 细腻玻璃描边
-    readonly property color borderCard:       isDark ? "#12FFFFFF" : "#0F000000" // 7% / 6%
-    readonly property color borderStrong:     isDark ? "#24FFFFFF" : "#1F000000" // 14% / 12%
-    readonly property color highlightTop:     isDark ? "#2EFFFFFF" : "#E0FFFFFF" // 顶部柔和圆角内高光
-    readonly property color highlightBottom:  isDark ? "#0DFFFFFF" : "#26FFFFFF" // 底部极淡玻璃反光
+    readonly property color borderSubtle:     isDark ? "#14FFFFFF" : "#120F1118" // 8% / 7% 精致发丝边
+    readonly property color borderHud:        isDark ? "#26FFFFFF" : "#1A0F1118" // 15% / 10% 细腻玻璃描边
+    readonly property color borderCard:       isDark ? "#14FFFFFF" : "#100F1118" // 8% / 6.3% 卡片界线
+    readonly property color borderStrong:     isDark ? "#2CFFFFFF" : "#260F1118" // 17% / 15% 悬停/强调描边
+    readonly property color highlightTop:     isDark ? "#33FFFFFF" : "#EBFFFFFF" // 顶部柔和圆角镜面内高光
+    readonly property color highlightBottom:  isDark ? "#10FFFFFF" : "#33FFFFFF" // 底部极淡玻璃反光
     readonly property color highlightHud:     highlightTop
-    readonly property color shadowContactColor: isDark ? "#33000000" : "#0A0F1118" // 轻柔贴边接触影
-    readonly property color shadowHudColor:   isDark ? "#42000000" : "#0D0F1118" // 轻盈透气悬浮环境影
-    readonly property color shadowCardColor:  isDark ? "#00000000" : "#0A000000" // 浅色卡片轻柔环境影
-    readonly property color shadowCardHover:  isDark ? "#38000000" : "#140F0F14"
+    readonly property color shadowContactColor: isDark ? "#3D000000" : "#0D0F1118" // 轻柔贴边接触影
+    readonly property color shadowHudColor:   isDark ? "#4D000000" : "#120F1118" // 轻盈透气悬浮环境影
+    readonly property color shadowCardColor:  isDark ? "#1F000000" : "#0A0F1118" // 卡片轻柔环境影
+    readonly property color shadowCardHover:  isDark ? "#40000000" : "#170F1118"
 
     // 4. 四级文字明度层级与自适应对比度强调色（搭配两级字重与偶数逻辑字号）：
     // L1 主标题：100%（textPrimary）  | L2 局部强调：95%（textEmphasis）
@@ -74,6 +78,12 @@ QtObject {
         if (accentPreset === "emerald") return isDark ? "#34D399" : "#047857"
         if (accentPreset === "mono")    return isDark ? "#FFFFFF" : "#141418"
         return isDark ? "#FF6E3A" : "#D13E0A"
+    }
+    readonly property color accentPressed: {
+        if (accentPreset === "cobalt")  return isDark ? "#2563EB" : "#1E40AF"
+        if (accentPreset === "emerald") return isDark ? "#059669" : "#065F46"
+        if (accentPreset === "mono")    return isDark ? "#D4D4DC" : "#09090D"
+        return isDark ? "#E64E17" : "#B83407"
     }
     readonly property color accentSoft: {
         if (accentPreset === "cobalt")  return isDark ? "#293B82F6" : "#1A2563EB"
@@ -102,8 +112,14 @@ QtObject {
     }
     readonly property color textSelectionFg:  textPrimary
     readonly property color statusOk:         isDark ? "#34D399" : "#10B981"
+    readonly property color statusOkSoft:     isDark ? "#2434D399" : "#1610B981"
     readonly property color statusBusy:       isDark ? "#F59E0B" : "#D97706"
+    readonly property color statusBusySoft:   isDark ? "#24F59E0B" : "#16D97706"
+    readonly property color statusBusyRing:   isDark ? "#59F59E0B" : "#47D97706"
     readonly property color statusError:      isDark ? "#F87171" : "#DC2626"
+    readonly property color dangerSoft:       isDark ? "#24F87171" : "#14DC2626"
+    readonly property color dangerHover:      isDark ? "#38F87171" : "#22DC2626"
+    readonly property color dangerRing:       isDark ? "#61F87171" : "#4DDC2626"
     readonly property color starActive:       accent
     readonly property color syntaxText:       isDark ? "#38BDF8" : "#0369A1"
 
@@ -183,10 +199,12 @@ QtObject {
     readonly property var fontAxesRegular:    ({ "wght": weightRegular })
     readonly property var fontAxesEmphasis:   ({ "wght": weightEmphasis })
 
-    // 7. 磨砂参数（浅色适度提高饱和度，避免发灰发脏）
+    // 7. 磨砂与微交互节奏参数（浅色适度提高饱和度，避免发灰发脏）
     readonly property real glassBlurMax:      48
     readonly property real glassBlurStrength: 0.85
-    readonly property real glassSaturation:   isDark ? 0.20 : 0.35
-    readonly property int animFast:           160
-    readonly property int animNormal:         220
+    readonly property real glassSaturation:   isDark ? 0.22 : 0.36
+    readonly property int animMicro:          110
+    readonly property int animFast:           150
+    readonly property int animNormal:         200
+    readonly property int animModal:          165
 }

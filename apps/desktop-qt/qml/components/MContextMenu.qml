@@ -22,7 +22,14 @@ Menu {
     cascade: true
     popupType: Popup.Item
     implicitWidth: 236
-    padding: 4
+    padding: 5
+
+    enter: Transition {
+        NumberAnimation { property: "opacity"; from: 0.0; to: 1.0; duration: Theme.animMicro; easing.type: Easing.OutCubic }
+    }
+    exit: Transition {
+        NumberAnimation { property: "opacity"; from: 1.0; to: 0.0; duration: 85; easing.type: Easing.OutQuad }
+    }
 
     Timer {
         id: subMenuHoverTimer
@@ -165,9 +172,11 @@ Menu {
         liveBackdrop: false
         tintColor: backdropSource !== null ? Theme.glassHud : Theme.bgPopover
         borderColor: Theme.borderHud
-        cornerRadius: Theme.radiusSm
+        cornerRadius: Theme.radiusMd
         enableShadow: true
         enableHighlight: true
+        shadowOffsetY: Theme.isDark ? 6.0 : 4.0
+        shadowBlur: Theme.isDark ? 15.0 : 11.0
     }
 
     delegate: MContextMenuItem {
@@ -175,6 +184,6 @@ Menu {
         visible: subItemDel.subMenu !== null ? (subItemDel.subMenu.objectName !== "hiddenSubMenu") : true
         implicitWidth: menuRoot.autoFitWidth
             ? subItemDel.naturalWidth
-            : Math.max(180, menuRoot.implicitWidth - 8)
+            : Math.max(180, menuRoot.implicitWidth - 10)
     }
 }

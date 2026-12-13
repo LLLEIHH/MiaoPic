@@ -64,15 +64,21 @@ MModal {
     // 汇总横幅
     Rectangle {
         Layout.fillWidth: true
-        implicitHeight: 38
+        implicitHeight: 40
         radius: Theme.radiusSm
-        color: Theme.bgInput
+        color: Theme.bgSurfaceSubtle
         border.width: 1
         border.color: Theme.borderSubtle
 
         RowLayout {
-            anchors { fill: parent; leftMargin: 10; rightMargin: 10 }
+            anchors { fill: parent; leftMargin: 12; rightMargin: 10 }
             spacing: 10
+
+            Rectangle {
+                implicitWidth: 7; implicitHeight: 7; radius: 3.5
+                color: StudioController.duplicateScanning ? Theme.statusBusy
+                    : (StudioController.duplicateGroupCount > 0 ? Theme.accent : Theme.statusOk)
+            }
 
             MText {
                 Layout.fillWidth: true

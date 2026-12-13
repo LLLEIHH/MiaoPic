@@ -56,8 +56,9 @@ Item {
     Item {
         id: card
         anchors.horizontalCenter: parent.horizontalCenter
-        y: popRoot.open ? 0 : 8
+        y: popRoot.open ? 0 : 7
         opacity: popRoot.open ? 1 : 0
+        scale: popRoot.open ? 1.0 : 0.975
         enabled: popRoot.open
         implicitWidth: popRoot.popoverWidth
         implicitHeight: bodyCol.implicitHeight + popRoot.contentMargins * 2
@@ -66,6 +67,7 @@ Item {
 
         Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
         Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+        Behavior on scale { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
 
         GlassSurface {
             anchors.fill: parent
@@ -78,10 +80,13 @@ Item {
             cornerRadius: popRoot.cornerRadius
             enableShadow: true
             enableHighlight: true
+            shadowOffsetY: Theme.isDark ? 5.0 : 4.0
+            shadowBlur: Theme.isDark ? 14.0 : 11.0
         }
 
         MouseArea {
             anchors.fill: parent
+            enabled: popRoot.open
             acceptedButtons: Qt.AllButtons
         }
 

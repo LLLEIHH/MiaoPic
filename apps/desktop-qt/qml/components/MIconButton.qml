@@ -35,6 +35,12 @@ Button {
     padding: 0
     hoverEnabled: true
     focusPolicy: Qt.NoFocus
+    scale: (control.down && control.enabled) ? 0.93 : 1.0
+    Behavior on scale { NumberAnimation { duration: 95; easing.type: Easing.OutCubic } }
+
+    HoverHandler {
+        cursorShape: control.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+    }
 
     contentItem: Item {
         opacity: control.enabled ? 1.0 : 0.35
@@ -64,11 +70,14 @@ Button {
         opacity: control.enabled ? 1.0 : 0.4
         color: {
             if (control.danger && control.hovered) return Theme.closeHover
-            if (control.active) return Theme.accentSoft
-            return control.down ? Theme.accentSoft : (control.hovered ? Theme.bgHover : "transparent")
+            if (control.active) return control.down ? Theme.accentRing : Theme.accentSoft
+            return control.down ? Theme.bgPressed : (control.hovered ? Theme.bgHover : "transparent")
         }
         border.width: control.active ? 1 : 0
         border.color: Theme.accentRing
+
+        Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+        Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
     }
 
     MTooltip {

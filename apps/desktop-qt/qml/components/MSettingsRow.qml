@@ -14,8 +14,8 @@ Rectangle {
     property bool titleBold: false
     property int controlSpacing: 8
     property bool showFooterDivider: false
-    property color cardColor: "transparent"
-    property color cardBorderColor: Theme.isDark ? "#26FFFFFF" : "#220F172A"
+    property color cardColor: Theme.bgSurfaceSubtle
+    property color cardBorderColor: Theme.borderSubtle
 
     default property alias controls: controlRow.data
     property alias footer: footerCol.data
@@ -23,11 +23,13 @@ Rectangle {
     Layout.fillWidth: true
     Layout.minimumWidth: 0
     implicitHeight: cardCol.implicitHeight + 22
-    radius: 12
+    radius: Theme.radiusCard
     antialiasing: true
     color: rowRoot.cardColor
     border.width: 1
     border.color: rowRoot.cardBorderColor
+    Behavior on color { ColorAnimation { duration: Theme.animNormal } }
+    Behavior on border.color { ColorAnimation { duration: Theme.animNormal } }
 
     ColumnLayout {
         id: cardCol

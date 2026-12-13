@@ -78,10 +78,12 @@ Item {
                 Layout.preferredWidth: 20
                 Layout.preferredHeight: 20
                 radius: Theme.radiusXs
-                color: (minusMouse.containsMouse && rowRoot.writable) ? Theme.bgHover : Theme.bgChip
+                color: (minusMouse.pressed && rowRoot.writable) ? Theme.bgPressed : ((minusMouse.containsMouse && rowRoot.writable) ? Theme.bgHover : Theme.bgChip)
                 border.width: 1
-                border.color: Theme.borderSubtle
+                border.color: (minusMouse.containsMouse && rowRoot.writable) ? Theme.borderStrong : Theme.borderSubtle
                 opacity: rowRoot.writable ? 1.0 : 0.45
+                Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+                Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
 
                 MText {
                     anchors.centerIn: parent
@@ -140,6 +142,16 @@ Item {
                     border.color: rowRoot.writable ? Theme.accent : Theme.textMuted
 
                     Behavior on width { NumberAnimation { duration: 100; easing.type: Easing.OutCubic } }
+
+                    // 拖拽态柔和聚焦环
+                    Rectangle {
+                        anchors { fill: parent; margins: -3 }
+                        z: -1
+                        radius: width * 0.5
+                        color: Theme.accentSoft
+                        opacity: (trackMouse.pressed && rowRoot.writable) ? 1.0 : 0.0
+                        Behavior on opacity { NumberAnimation { duration: Theme.animMicro } }
+                    }
                 }
 
                 MouseArea {
@@ -174,10 +186,12 @@ Item {
                 Layout.preferredWidth: 20
                 Layout.preferredHeight: 20
                 radius: Theme.radiusXs
-                color: (plusMouse.containsMouse && rowRoot.writable) ? Theme.bgHover : Theme.bgChip
+                color: (plusMouse.pressed && rowRoot.writable) ? Theme.bgPressed : ((plusMouse.containsMouse && rowRoot.writable) ? Theme.bgHover : Theme.bgChip)
                 border.width: 1
-                border.color: Theme.borderSubtle
+                border.color: (plusMouse.containsMouse && rowRoot.writable) ? Theme.borderStrong : Theme.borderSubtle
                 opacity: rowRoot.writable ? 1.0 : 0.45
+                Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+                Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
 
                 MText {
                     anchors.centerIn: parent

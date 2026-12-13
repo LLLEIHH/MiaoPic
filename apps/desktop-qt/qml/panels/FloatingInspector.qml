@@ -91,7 +91,7 @@ Item {
     }
     Behavior on opacity { enabled: !inspectorRoot.usingExternalReveal; NumberAnimation { duration: Theme.animFast } }
 
-    // 纯色实体圆角悬浮底板（去玻璃模糊、去底层阴影；固定态同样保持非贴边圆角矩形）
+    // 纯色实体圆角悬浮底板（高可读精密底板，配柔和顶部微光边与 1px 玻璃界线）
     Rectangle {
         anchors.fill: parent
         radius: Theme.radiusInspector
@@ -100,11 +100,19 @@ Item {
         border.color: Theme.borderHud
         antialiasing: true
         Behavior on color { ColorAnimation { duration: Theme.animNormal } }
+        Behavior on border.color { ColorAnimation { duration: Theme.animNormal } }
+
+        Rectangle {
+            anchors { left: parent.left; right: parent.right; top: parent.top; leftMargin: Theme.radiusInspector; rightMargin: Theme.radiusInspector; topMargin: 1 }
+            height: 1
+            color: Theme.highlightTop
+            opacity: Theme.isDark ? 0.25 : 0.75
+        }
     }
 
     Flickable {
         id: inspFlick
-        anchors { fill: parent; margins: 12 }
+        anchors { fill: parent; leftMargin: 14; rightMargin: 10; topMargin: 12; bottomMargin: 12 }
         contentWidth: width
         contentHeight: contentCol.implicitHeight + 12
         clip: true
@@ -114,7 +122,7 @@ Item {
         ColumnLayout {
             id: contentCol
             width: Math.max(0, inspFlick.width - 10)
-            spacing: 10
+            spacing: 11
 
             // 顶栏
             RowLayout {
@@ -138,6 +146,7 @@ Item {
                 Layout.fillWidth: true; Layout.minimumWidth: 0; implicitHeight: 146
                 radius: Theme.radiusCard; color: Theme.bgCardMedia
                 border.width: 1; border.color: previewMouse.containsMouse ? Theme.borderStrong : Theme.borderSubtle; clip: true
+                Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
 
                 Image {
                     anchors { fill: parent; margins: 4 }
@@ -152,6 +161,15 @@ Item {
                     text: inspectorRoot.selectedCount > 1 ? ("已多选 " + inspectorRoot.selectedCount + " 项，使用底部批处理 HUD") : "点击任意卡片查看详情"
                     color: Theme.textMuted; fontSize: Theme.fontSizeXs; horizontalAlignment: Qt.AlignHCenter; wrap: true
                 }
+                // 悬停轻盈大图预览提示胶囊
+                Rectangle {
+                    anchors { right: parent.right; bottom: parent.bottom; margins: 7 }
+                    implicitWidth: previewHintLbl.implicitWidth + 12; implicitHeight: 20; radius: Theme.radiusXs
+                    color: Theme.glassBadge; border.width: 1; border.color: Theme.borderHud
+                    opacity: (previewMouse.containsMouse && inspectorRoot.resolvedThumb.length > 0) ? 1.0 : 0.0
+                    Behavior on opacity { NumberAnimation { duration: Theme.animMicro } }
+                    MText { id: previewHintLbl; anchors.centerIn: parent; text: "点击大图预览"; color: Theme.textPrimary; fontSize: Theme.fontSizeXs }
+                }
                 MouseArea {
                     id: previewMouse
                     anchors.fill: parent; hoverEnabled: true; enabled: inspectorRoot.resolvedThumb.length > 0
@@ -162,30 +180,43 @@ Item {
 
             // 标题 + 来源 URL + 星标 + 流转条
             ColumnLayout {
-                Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 4
+                Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 6
 
-                RowLayout {
-                    Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 4
-                    TextInput {
-                        id: inlineTitleInput
-                        Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.preferredWidth: 0
-                        readOnly: !inspectorRoot.hasDetail || LibraryController.readOnly; selectByMouse: true
-                        color: Theme.textPrimary; selectionColor: Theme.textSelectionBg; selectedTextColor: Theme.textSelectionFg
-                        font.family: Theme.fontSans; font.pixelSize: Theme.fontSizeMd; font.variableAxes: Theme.fontAxesEmphasis; clip: true
-                        Binding {
-                            target: inlineTitleInput; property: "text"
-                            value: inspectorRoot.hasDetail ? String(inspectorRoot.detail.fileName)
-                                : (inspectorRoot.selectedCount > 1 ? ("共选中 " + inspectorRoot.selectedCount + " 项素材") : inspectorRoot.assetTitle)
-                            when: !inlineTitleInput.activeFocus; restoreMode: Binding.RestoreNone
+                Rectangle {
+                    Layout.fillWidth: true; Layout.minimumWidth: 0; implicitHeight: 30
+                    radius: Theme.radiusXs
+                    color: inlineTitleInput.activeFocus ? Theme.bgInputFocus : (titleHover.hovered && inspectorRoot.hasDetail && !LibraryController.readOnly ? Theme.bgSurfaceSubtle : "transparent")
+                    border.width: 1
+                    border.color: inlineTitleInput.activeFocus ? Theme.accent : (titleHover.hovered && inspectorRoot.hasDetail && !LibraryController.readOnly ? Theme.borderSubtle : "transparent")
+                    Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+                    Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
+
+                    HoverHandler { id: titleHover }
+
+                    RowLayout {
+                        anchors { fill: parent; leftMargin: 6; rightMargin: 6 }
+                        spacing: 4
+                        TextInput {
+                            id: inlineTitleInput
+                            Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.preferredWidth: 0
+                            readOnly: !inspectorRoot.hasDetail || LibraryController.readOnly; selectByMouse: true
+                            color: Theme.textPrimary; selectionColor: Theme.textSelectionBg; selectedTextColor: Theme.textSelectionFg
+                            font.family: Theme.fontSans; font.pixelSize: Theme.fontSizeMd; font.variableAxes: Theme.fontAxesEmphasis; clip: true
+                            Binding {
+                                target: inlineTitleInput; property: "text"
+                                value: inspectorRoot.hasDetail ? String(inspectorRoot.detail.fileName)
+                                    : (inspectorRoot.selectedCount > 1 ? ("共选中 " + inspectorRoot.selectedCount + " 项素材") : inspectorRoot.assetTitle)
+                                when: !inlineTitleInput.activeFocus; restoreMode: Binding.RestoreNone
+                            }
+                            onAccepted: {
+                                if (!inspectorRoot.hasDetail || LibraryController.readOnly) return
+                                const next = text.trim()
+                                if (next.length > 0 && next !== String(inspectorRoot.detail.fileName)) AssetContextController.renameSingle(inspectorRoot.detailId, next)
+                                focus = false
+                            }
                         }
-                        onAccepted: {
-                            if (!inspectorRoot.hasDetail || LibraryController.readOnly) return
-                            const next = text.trim()
-                            if (next.length > 0 && next !== String(inspectorRoot.detail.fileName)) AssetContextController.renameSingle(inspectorRoot.detailId, next)
-                            focus = false
-                        }
+                        MIcon { Layout.alignment: Qt.AlignVCenter; visible: inspectorRoot.hasDetail && !LibraryController.readOnly; name: "edit"; size: 13; color: inlineTitleInput.activeFocus ? Theme.accentText : (titleHover.hovered ? Theme.textSecondary : Theme.textMuted) }
                     }
-                    MIcon { Layout.alignment: Qt.AlignVCenter; visible: inspectorRoot.hasDetail && !LibraryController.readOnly; name: "edit"; size: 14; color: inlineTitleInput.activeFocus ? Theme.accentText : Theme.textMuted }
                 }
 
                 RowLayout {
@@ -248,7 +279,10 @@ Item {
                             required property var modelData
                             visible: inspectorRoot.detailPalettes.length > 0 && inspectorRoot.hoveredHex.length === 0
                             implicitWidth: cpLbl.implicitWidth + 10; implicitHeight: 20; radius: 4
-                            color: cpMouse.containsMouse ? Theme.accentSoft : Theme.bgChip
+                            color: cpMouse.pressed ? Theme.accentRing : (cpMouse.containsMouse ? Theme.accentSoft : Theme.bgChip)
+                            border.width: 1; border.color: cpMouse.containsMouse ? Theme.accentRing : Theme.borderSubtle
+                            Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+                            Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
                             MText { id: cpLbl; anchors.centerIn: parent; text: String(cpChip.modelData.lbl); color: cpMouse.containsMouse ? Theme.accentText : Theme.textSecondary; fontSize: Theme.fontSizeXs }
                             MouseArea { id: cpMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: StudioController.copyPaletteAs(inspectorRoot.detailPalettes, String(cpChip.modelData.id)) }
                         }
@@ -307,12 +341,12 @@ Item {
                         id: mCell
                         required property var modelData
                         Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.preferredWidth: 1; implicitHeight: 48
-                        radius: Theme.radiusSm; color: Theme.bgInput; border.width: 1; border.color: Theme.borderSubtle
+                        radius: Theme.radiusSm; color: Theme.bgSurfaceSubtle; border.width: 1; border.color: Theme.borderSubtle
                         Column {
-                            anchors { fill: parent; leftMargin: 9; rightMargin: 9; topMargin: 6 }
+                            anchors { fill: parent; leftMargin: 10; rightMargin: 10; topMargin: 6 }
                             spacing: 3
                             MText { width: parent.width; text: String(mCell.modelData.k); color: Theme.textMuted; fontSize: Theme.fontSizeXs; elideRight: true }
-                            MText { width: parent.width; text: String(mCell.modelData.v); color: Theme.textBody; fontSize: Theme.fontSizeXs; elideRight: true }
+                            MText { width: parent.width; text: String(mCell.modelData.v); color: Theme.textEmphasis; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; elideRight: true }
                         }
                     }
                 }

@@ -22,6 +22,8 @@ Item {
         borderColor: Theme.borderHud
         cornerRadius: Theme.radiusSearch
         enableShadow: true
+        shadowOffsetY: Theme.isDark ? 5.0 : 4.0
+        shadowBlur: Theme.isDark ? 14.0 : 11.0
     }
 
     Flickable {

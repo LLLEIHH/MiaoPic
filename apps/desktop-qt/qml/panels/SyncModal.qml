@@ -72,15 +72,15 @@ MModal {
         // 架构红线与库模式状态栏
         Rectangle {
             Layout.fillWidth: true
-            implicitHeight: statusCol.implicitHeight + 16
+            implicitHeight: statusCol.implicitHeight + 24
             radius: Theme.radiusMd
-            color: Theme.bgCanvas
+            color: SyncController.syncSupported ? Theme.bgSurfaceSubtle : Theme.statusBusySoft
             border.width: 1
-            border.color: SyncController.syncSupported ? Theme.borderSubtle : Theme.statusBusy
+            border.color: SyncController.syncSupported ? Theme.borderSubtle : Theme.statusBusyRing
 
             ColumnLayout {
                 id: statusCol
-                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
+                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
                 spacing: 6
 
                 RowLayout {

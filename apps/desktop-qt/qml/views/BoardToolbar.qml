@@ -7,8 +7,10 @@ import MiaoPic
 Item {
     id: barRoot
 
+    property Item backdropSource: null
     property bool drawerOpen: false
     property real canvasZoom: 1.0
+    property int glassEpoch: 0
 
     signal addFrameRequested()
     signal addTextRequested()
@@ -18,6 +20,16 @@ Item {
 
     property string openMenu: ""  // "" | "align" | "normalize"
 
+    onVisibleChanged: if (visible) barRoot.glassEpoch += 1
+    onOpenMenuChanged: if (openMenu.length > 0) barRoot.glassEpoch += 1
+    onWidthChanged: if (visible) barRoot.glassEpoch += 1
+
+    Connections {
+        target: AppShellController
+        function onThemeChanged(): void { if (barRoot.visible) barRoot.glassEpoch += 1 }
+        function onAccentPresetChanged(): void { if (barRoot.visible) barRoot.glassEpoch += 1 }
+    }
+
     function bgLabel(): string {
         if (BoardController.bgStyle === "grid") return "网格"
         if (BoardController.bgStyle === "plain") return "纯色"
@@ -25,19 +37,37 @@ Item {
     }
 
     implicitWidth: Math.min(1100, mainCapsule.implicitWidth)
-    implicitHeight: mainCapsule.implicitHeight + (openMenu.length > 0 ? 42 : 0)
+    implicitHeight: mainCapsule.implicitHeight + (openMenu.length > 0 ? 46 : 0)
 
-    // 主悬浮胶囊工具条
-    Rectangle {
+    // 主悬浮磨砂胶囊工具条（与 BottomDock / BoardTextDockBar 保持一致的 Monolith Glass 质感）
+    Item {
         id: mainCapsule
         anchors.top: parent.top
         anchors.horizontalCenter: parent.horizontalCenter
-        implicitWidth: barRow.implicitWidth + 20
-        implicitHeight: 38
-        radius: Theme.radiusLg
-        color: Theme.bgChrome
-        border.width: 1
-        border.color: Theme.borderSubtle
+        implicitWidth: barRow.implicitWidth + 22
+        implicitHeight: 42
+        width: implicitWidth
+        height: implicitHeight
+
+        GlassSurface {
+            anchors.fill: parent
+            backdropSource: barRoot.backdropSource
+            enableBackdropBlur: barRoot.backdropSource !== null
+            liveBackdrop: false
+            captureEpoch: barRoot.glassEpoch
+            tintColor: Theme.glassHud
+            borderColor: Theme.borderHud
+            cornerRadius: Theme.radiusDock
+            enableShadow: true
+            enableHighlight: true
+            shadowOffsetY: Theme.isDark ? 6.0 : 4.0
+            shadowBlur: Theme.isDark ? 15.0 : 12.0
+        }
+
+        MouseArea {
+            anchors.fill: parent
+            acceptedButtons: Qt.AllButtons
+        }
 
         RowLayout {
             id: barRow
@@ -159,18 +189,47 @@ Item {
         }
     }
 
-    // 二级子菜单胶囊（对齐 / PureRef 四种规格化）
-    Rectangle {
-        visible: barRoot.openMenu.length > 0
+    // 二级子菜单磨砂胶囊（对齐 / PureRef 四种规格化，带轻盈淡入微移）
+    Item {
+        id: subCapsule
+        readonly property bool menuOpen: barRoot.openMenu.length > 0
+        visible: menuOpen || opacity > 0.01
+        enabled: menuOpen
+        opacity: menuOpen ? 1.0 : 0.0
+        transform: Translate {
+            y: subCapsule.menuOpen ? 0 : -6
+            Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+        }
+        Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+
         anchors.top: mainCapsule.bottom
         anchors.topMargin: 6
         anchors.horizontalCenter: parent.horizontalCenter
         implicitWidth: subRow.implicitWidth + 18
-        implicitHeight: 34
-        radius: Theme.radiusMd
-        color: Theme.bgPopover
-        border.width: 1
-        border.color: Theme.borderStrong
+        implicitHeight: 36
+        width: implicitWidth
+        height: implicitHeight
+
+        GlassSurface {
+            anchors.fill: parent
+            backdropSource: barRoot.backdropSource
+            enableBackdropBlur: barRoot.backdropSource !== null
+            liveBackdrop: false
+            captureEpoch: barRoot.glassEpoch
+            tintColor: Theme.glassPopover
+            borderColor: Theme.borderHud
+            cornerRadius: Theme.radiusMd
+            enableShadow: true
+            enableHighlight: true
+            shadowOffsetY: Theme.isDark ? 5.0 : 4.0
+            shadowBlur: Theme.isDark ? 14.0 : 11.0
+        }
+
+        MouseArea {
+            anchors.fill: parent
+            enabled: subCapsule.menuOpen
+            acceptedButtons: Qt.AllButtons
+        }
 
         RowLayout {
             id: subRow

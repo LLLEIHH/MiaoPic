@@ -12,8 +12,8 @@ MModal {
     property string warningTitle: ""
     property color warningTitleColor: Theme.textEmphasis
     property var bullets: []
-    property color cardColor: Theme.bgCanvas
-    property color cardBorderColor: Theme.statusError
+    property color cardColor: Theme.dangerSoft
+    property color cardBorderColor: Theme.dangerRing
     property string cancelText: "取消"
     property string secondaryText: ""
     property string secondaryVariant: "default"

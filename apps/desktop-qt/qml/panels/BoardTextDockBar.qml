@@ -150,9 +150,11 @@ Item {
             implicitWidth: sizeRow.implicitWidth + 6
             implicitHeight: 30
             radius: Theme.radiusSm
-            color: Theme.bgChip
+            color: fontSizeInput.activeFocus ? Theme.bgInputFocus : Theme.bgChip
             border.width: 1
             border.color: fontSizeInput.activeFocus ? Theme.accent : Theme.borderSubtle
+            Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+            Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
 
             RowLayout {
                 id: sizeRow

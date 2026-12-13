@@ -15,6 +15,8 @@ Item {
     property bool enableShadow: true
     property bool enableHighlight: true
     property bool enableBackdropBlur: true
+    property real shadowOffsetY: Theme.isDark ? 6.0 : 5.0
+    property real shadowBlur: Theme.isDark ? 16.0 : 13.0
     property bool liveBackdrop: true
     property int captureEpoch: 0
     property bool throttleActive: false
@@ -125,8 +127,8 @@ Item {
         readonly property real boxWidth: root.width
         readonly property real boxHeight: root.height
         readonly property real cornerRadius: root.cornerRadius
-        readonly property real ambientOffsetY: Theme.isDark ? 6.0 : 4.0
-        readonly property real ambientBlur: Theme.isDark ? 15.0 : 12.0
+        readonly property real ambientOffsetY: root.shadowOffsetY
+        readonly property real ambientBlur: root.shadowBlur
         readonly property color contactColor: Theme.shadowContactColor
         readonly property color ambientColor: Theme.shadowHudColor
 

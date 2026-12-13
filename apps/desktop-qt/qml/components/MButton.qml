@@ -16,6 +16,12 @@ Button {
     implicitWidth: Math.max(contentText.implicitWidth + (control.compact ? 16 : 22), 32)
     hoverEnabled: true
     focusPolicy: Qt.NoFocus
+    scale: (control.down && control.enabled) ? 0.975 : 1.0
+    Behavior on scale { NumberAnimation { duration: 95; easing.type: Easing.OutCubic } }
+
+    HoverHandler {
+        cursorShape: control.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+    }
 
     contentItem: MText {
         id: contentText
@@ -35,24 +41,39 @@ Button {
 
     background: Rectangle {
         radius: Theme.radiusSm
-        opacity: control.enabled ? 1.0 : 0.45
+        opacity: control.enabled ? 1.0 : 0.42
         color: {
             if (control.variant === "primary") {
-                return control.down ? Theme.accentHover : (control.hovered ? Theme.accentHover : Theme.accent)
+                return control.down ? Theme.accentPressed : (control.hovered ? Theme.accentHover : Theme.accent)
+            }
+            if (control.variant === "danger") {
+                return control.down ? Theme.dangerHover : (control.hovered ? Theme.dangerHover : Theme.dangerSoft)
             }
             if (control.variant === "ghost") {
                 if (control.active) return Theme.accentSoft
-                return control.down ? Theme.accentSoft : (control.hovered ? Theme.bgHover : "transparent")
+                return control.down ? Theme.bgPressed : (control.hovered ? Theme.bgHover : "transparent")
             }
             if (control.active) return Theme.accentSoft
-            return control.down ? Theme.bgHover : (control.hovered ? Theme.bgHover : Theme.bgChip)
+            return control.down ? Theme.bgPressed : (control.hovered ? Theme.bgHover : Theme.bgChip)
         }
         border.width: control.variant === "ghost" && !control.active ? 0 : 1
         border.color: {
-            if (control.variant === "primary") return Theme.accent
-            if (control.variant === "danger") return Theme.statusError
+            if (control.variant === "primary") return control.down ? Theme.accentPressed : (control.hovered ? Theme.accentHover : Theme.accent)
+            if (control.variant === "danger") return control.hovered ? Theme.statusError : Theme.dangerRing
             if (control.active) return Theme.accentRing
             return control.hovered ? Theme.borderStrong : Theme.borderSubtle
+        }
+
+        Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+        Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
+
+        // 主操作按钮顶部微光折边（macOS / Linear 质感）
+        Rectangle {
+            visible: control.variant === "primary" && control.enabled
+            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 1 }
+            height: 1
+            radius: Theme.radiusSm
+            color: Theme.isDark ? "#2EFFFFFF" : "#38FFFFFF"
         }
     }
 }

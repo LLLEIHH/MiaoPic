@@ -44,7 +44,26 @@ Rectangle {
     radius: Theme.radiusSm
     color: input.activeFocus ? fieldRoot.focusBgColor : fieldRoot.bgColor
     border.width: 1
-    border.color: input.activeFocus ? fieldRoot.focusBorderColor : fieldRoot.borderColor
+    border.color: input.activeFocus
+        ? fieldRoot.focusBorderColor
+        : (fieldHover.hovered && !fieldRoot.readOnly ? Theme.borderStrong : fieldRoot.borderColor)
+
+    Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+    Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
+
+    HoverHandler { id: fieldHover }
+
+    // 聚焦态极细柔和外环（macOS / Linear 精度聚焦反馈）
+    Rectangle {
+        anchors { fill: parent; margins: -2 }
+        z: -1
+        radius: fieldRoot.radius + 2
+        color: "transparent"
+        border.width: 2
+        border.color: Theme.accentRing
+        opacity: input.activeFocus ? 0.65 : 0.0
+        Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+    }
 
     RowLayout {
         anchors { fill: parent; leftMargin: fieldRoot.sidePadding; rightMargin: fieldRoot.clearable ? 6 : fieldRoot.sidePadding }

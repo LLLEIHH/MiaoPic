@@ -193,12 +193,26 @@ Rectangle {
 
     implicitHeight: 32
     radius: Theme.radiusSm
-    color: input.activeFocus ? Theme.bgInputFocus : Theme.bgInput
+    color: input.activeFocus ? Theme.bgInputFocus : (omniHover.hovered ? Theme.bgInputHover : Theme.bgInput)
     border.width: 1
-    border.color: input.activeFocus ? Theme.accent : Theme.borderSubtle
+    border.color: input.activeFocus ? Theme.accent : (omniHover.hovered ? Theme.borderStrong : Theme.borderSubtle)
 
-    Behavior on color { ColorAnimation { duration: Theme.animFast } }
-    Behavior on border.color { ColorAnimation { duration: Theme.animFast } }
+    Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+    Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
+
+    HoverHandler { id: omniHover }
+
+    // 聚焦态极细柔和外环（与 MTextField 保持一致）
+    Rectangle {
+        anchors { fill: parent; margins: -2 }
+        z: -1
+        radius: bar.radius + 2
+        color: "transparent"
+        border.width: 2
+        border.color: Theme.accentRing
+        opacity: input.activeFocus ? 0.60 : 0.0
+        Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+    }
 
     RowLayout {
         anchors.fill: parent

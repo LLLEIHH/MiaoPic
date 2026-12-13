@@ -53,18 +53,33 @@ Item {
 
     implicitWidth: capsule.implicitWidth
     implicitHeight: capsule.implicitHeight
-    visible: hdrBar.visibleBar
+    visible: hdrBar.visibleBar || hdrBar.opacity > 0.01
+    enabled: hdrBar.visibleBar
     opacity: hdrBar.visibleBar ? 1.0 : 0.0
-    Behavior on opacity { NumberAnimation { duration: 140 } }
+    transform: Translate {
+        y: hdrBar.visibleBar ? 0 : 8
+        Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+    }
+    Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
 
-    Rectangle {
+    Item {
         id: capsule
-        implicitWidth: Math.min(1060, row.implicitWidth + 20)
-        implicitHeight: 34
-        radius: Theme.radiusLg
-        color: Theme.bgChrome
-        border.width: 1
-        border.color: Theme.borderStrong
+        implicitWidth: Math.min(1060, row.implicitWidth + 22)
+        implicitHeight: 36
+        width: implicitWidth
+        height: implicitHeight
+
+        GlassSurface {
+            anchors.fill: parent
+            enableBackdropBlur: false
+            tintColor: Theme.glassHud
+            borderColor: Theme.borderHud
+            cornerRadius: Theme.radiusDock
+            enableShadow: true
+            enableHighlight: true
+            shadowOffsetY: Theme.isDark ? 5.0 : 4.0
+            shadowBlur: Theme.isDark ? 14.0 : 11.0
+        }
 
         HoverHandler { id: hdrHover }
 
@@ -78,10 +93,12 @@ Item {
                 id: displayBadge
                 implicitWidth: badgeRow.implicitWidth + 12
                 implicitHeight: 22
-                radius: 4
-                color: hdrBar.trueHdrActive ? Theme.bgHover : Theme.bgElevated
+                radius: Theme.radiusXs
+                color: hdrBar.trueHdrActive ? Theme.accentSoft : Theme.bgChip
                 border.width: 1
-                border.color: hdrBar.trueHdrActive ? Theme.starActive : Theme.borderStrong
+                border.color: hdrBar.trueHdrActive ? Theme.accentRing : Theme.borderSubtle
+                Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+                Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
 
                 RowLayout {
                     id: badgeRow

@@ -9,6 +9,38 @@ Rectangle {
     id: railRoot
 
     property string activeRailTab: "all"
+    readonly property var navItems: [
+        { id: "all", icon: "all", tip: "全部素材" }, { id: "folders", icon: "folder", tip: "分类文件夹" },
+        { id: "tags", icon: "tag", tip: "标签" }, { id: "stars", icon: "star", tip: "星标筛选" },
+        { id: "board", icon: "board", tip: "自由画板" }, { id: "orphans", icon: "orphans", tip: "未分类素材" },
+        { id: "duplicates", icon: "duplicates", tip: "重复与相似图清理" }, { id: "trash", icon: "trash", tip: "回收站" }
+    ]
+    readonly property int activeNavIndex: {
+        for (let i = 0; i < railRoot.navItems.length; ++i) {
+            if (String(railRoot.navItems[i].id) === railRoot.activeRailTab) return i
+        }
+        return -1
+    }
+    property int hoveredNavIdx: -1
+    property int pillNavIdx: 0
+    property bool pillAnimateY: false
+
+    function enterNavRow(idx: int): void {
+        navLeaveTimer.stop()
+        railRoot.pillAnimateY = (railRoot.hoveredNavIdx >= 0 && railRoot.hoveredNavIdx !== idx)
+        railRoot.pillNavIdx = idx
+        railRoot.hoveredNavIdx = idx
+    }
+    function exitNavRow(idx: int): void {
+        if (railRoot.hoveredNavIdx === idx) navLeaveTimer.restart()
+    }
+
+    Timer {
+        id: navLeaveTimer
+        interval: 45
+        repeat: false
+        onTriggered: railRoot.hoveredNavIdx = -1
+    }
 
     signal selectRailTab(string tabId)
     signal openSyncModal()
@@ -53,7 +85,13 @@ Rectangle {
 
         Rectangle {
             anchors.fill: parent; radius: Theme.radiusSm
-            color: toolBtn.activeBg ? Theme.accentSoft : (toolMouse.containsMouse ? Theme.bgHover : "transparent")
+            color: toolBtn.activeBg ? Theme.accentSoft : (toolMouse.pressed ? Theme.bgPressed : (toolMouse.containsMouse ? Theme.bgHover : "transparent"))
+            border.width: toolBtn.activeBg ? 1 : 0
+            border.color: Theme.accentRing
+            scale: toolMouse.pressed ? 0.93 : 1.0
+            Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+            Behavior on scale { NumberAnimation { duration: 95; easing.type: Easing.OutCubic } }
+
             MIcon {
                 anchors.centerIn: parent; name: toolBtn.iconName; size: 16
                 color: toolBtn.activeIcon ? Theme.accentText
@@ -94,41 +132,81 @@ Rectangle {
 
         Item { implicitHeight: 2 }
 
-        // 核心导航按钮组
-        Repeater {
-            model: [
-                { id: "all", icon: "all", tip: "全部素材" }, { id: "folders", icon: "folder", tip: "分类文件夹" },
-                { id: "tags", icon: "tag", tip: "标签" }, { id: "stars", icon: "star", tip: "星标筛选" },
-                { id: "board", icon: "board", tip: "自由画板" }, { id: "orphans", icon: "orphans", tip: "未分类素材" },
-                { id: "duplicates", icon: "duplicates", tip: "重复与相似图清理" }, { id: "trash", icon: "trash", tip: "回收站" }
-            ]
-            delegate: Item {
-                id: railBtn
-                required property var modelData
-                readonly property string itemId: String(railBtn.modelData.id)
-                readonly property bool isActive: railRoot.activeRailTab === itemId
+        // 核心导航按钮组（共享滑动悬浮胶囊 + 滑动左侧活跃指示条）
+        Item {
+            Layout.fillWidth: true
+            implicitHeight: navCol.implicitHeight
 
-                Layout.fillWidth: true; implicitHeight: 36
+            // 滑动左侧 3px 活跃指示条
+            Rectangle {
+                visible: railRoot.activeNavIndex >= 0
+                anchors.left: parent.left
+                width: 3
+                height: 20
+                radius: 1.5
+                y: Math.max(0, railRoot.activeNavIndex) * (36 + 6) + 8
+                color: Theme.accent
+                Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+                Behavior on color { ColorAnimation { duration: Theme.animNormal } }
+            }
 
-                Rectangle {
-                    visible: railBtn.isActive
-                    anchors { left: parent.left; verticalCenter: parent.verticalCenter }
-                    width: 3; height: 20; radius: 2; color: Theme.accent
+            // 滑动悬浮胶囊（非当前激活项平滑跟随，消除跨项间隙闪烁）
+            Rectangle {
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: 36
+                height: 34
+                radius: Theme.radiusSm
+                y: railRoot.pillNavIdx * (36 + 6) + 1
+                opacity: (railRoot.hoveredNavIdx >= 0 && railRoot.hoveredNavIdx !== railRoot.activeNavIndex) ? 1.0 : 0.0
+                color: Theme.bgHover
+                border.width: 1
+                border.color: Theme.borderSubtle
+                Behavior on y {
+                    enabled: railRoot.pillAnimateY
+                    NumberAnimation { duration: 115; easing.type: Easing.OutCubic }
                 }
+                Behavior on opacity { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutQuad } }
+            }
 
-                Rectangle {
-                    objectName: "railBtn_" + railBtn.itemId
-                    anchors.centerIn: parent; width: 36; height: 34; radius: Theme.radiusSm
-                    color: railBtn.isActive ? Theme.accentSoft : (btnMouse.containsMouse ? Theme.bgHover : "transparent")
-                    border.width: railBtn.isActive ? 1 : 0; border.color: Theme.accentRing
-                    Behavior on color { ColorAnimation { duration: Theme.animFast } }
+            ColumnLayout {
+                id: navCol
+                anchors { left: parent.left; right: parent.right; top: parent.top }
+                spacing: 6
 
-                    MIcon {
-                        anchors.centerIn: parent; name: String(railBtn.modelData.icon); size: 16
-                        color: railBtn.isActive ? Theme.accentText : (btnMouse.containsMouse ? Theme.textPrimary : Theme.textSecondary)
+                Repeater {
+                    model: railRoot.navItems
+                    delegate: Item {
+                        id: railBtn
+                        required property var modelData
+                        required property int index
+                        readonly property string itemId: String(railBtn.modelData.id)
+                        readonly property bool isActive: railRoot.activeRailTab === itemId
+
+                        Layout.fillWidth: true; implicitHeight: 36
+
+                        Rectangle {
+                            objectName: "railBtn_" + railBtn.itemId
+                            anchors.centerIn: parent; width: 36; height: 34; radius: Theme.radiusSm
+                            color: railBtn.isActive ? Theme.accentSoft : (btnMouse.pressed ? Theme.bgPressed : "transparent")
+                            border.width: railBtn.isActive ? 1 : 0; border.color: Theme.accentRing
+                            scale: btnMouse.pressed ? 0.93 : 1.0
+                            Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+                            Behavior on scale { NumberAnimation { duration: 95; easing.type: Easing.OutCubic } }
+
+                            MIcon {
+                                anchors.centerIn: parent; name: String(railBtn.modelData.icon); size: 16
+                                color: railBtn.isActive ? Theme.accentText : (btnMouse.containsMouse ? Theme.textPrimary : Theme.textSecondary)
+                            }
+                            MouseArea {
+                                id: btnMouse
+                                anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onEntered: railRoot.enterNavRow(railBtn.index)
+                                onExited: railRoot.exitNavRow(railBtn.index)
+                                onClicked: railRoot.activateNavTab(railBtn.itemId)
+                            }
+                            MTooltip { visible: btnMouse.containsMouse; text: String(railBtn.modelData.tip) }
+                        }
                     }
-                    MouseArea { id: btnMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: railRoot.activateNavTab(railBtn.itemId) }
-                    MTooltip { visible: btnMouse.containsMouse; text: String(railBtn.modelData.tip) }
                 }
             }
         }

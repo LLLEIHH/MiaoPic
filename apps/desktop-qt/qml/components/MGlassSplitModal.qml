@@ -38,7 +38,8 @@ Item {
     }
 
     anchors.fill: parent
-    visible: modal.open
+    visible: modal.open || scrimRect.opacity > 0.01
+    enabled: modal.open
     z: 80
 
     Component.onCompleted: modal.bumpGlassCapture()
@@ -59,13 +60,17 @@ Item {
         }
     }
 
-    // 背景半透明遮罩（点击关闭 + 拦截滚轮防穿透）
+    // 背景半透明遮罩（点击关闭 + 拦截滚轮防穿透；关闭动效期立即放行底层事件）
     Rectangle {
+        id: scrimRect
         anchors.fill: parent
         color: Theme.overlayScrim
+        opacity: modal.open ? 1.0 : 0.0
+        Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
 
         MouseArea {
             anchors.fill: parent
+            enabled: modal.open
             hoverEnabled: true
             onClicked: if (modal.closeOnBackdrop) modal.closed()
             onWheel: (wheel) => { wheel.accepted = true }
@@ -81,6 +86,10 @@ Item {
         height: modal.explicitHeight > 0
             ? Math.min(modal.maxModalHeight, modal.explicitHeight)
             : Math.min(modal.maxModalHeight, Math.max(200, parent.height - modal.verticalMargin))
+        opacity: modal.open ? 1.0 : 0.0
+        scale: modal.open ? 1.0 : 0.97
+        Behavior on opacity { NumberAnimation { duration: Theme.animModal; easing.type: Easing.OutCubic } }
+        Behavior on scale { NumberAnimation { duration: Theme.animModal; easing.type: Easing.OutCubic } }
 
         onWidthChanged: modal.bumpGlassCapture()
         onHeightChanged: modal.bumpGlassCapture()
@@ -93,17 +102,20 @@ Item {
             liveBackdrop: false
             captureEpoch: modal.glassEpoch
             tintColor: modal.backdropSource !== null
-                ? (Theme.isDark ? "#AD121216" : "#C4F4F4F7")
+                ? (Theme.isDark ? "#B5121217" : "#CCF4F4F8")
                 : modal.fallbackTintColor
             borderColor: Theme.borderHud
             cornerRadius: Theme.radiusInspector
             enableShadow: true
             enableHighlight: true
+            shadowOffsetY: Theme.isDark ? 9.0 : 7.0
+            shadowBlur: Theme.isDark ? 20.0 : 16.0
         }
 
         // 拦截点击、悬停与滚轮事件，防止穿透至底层画廊/白板
         MouseArea {
             anchors.fill: parent
+            enabled: modal.open
             hoverEnabled: true
             onWheel: (wheel) => { wheel.accepted = true }
         }

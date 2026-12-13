@@ -77,15 +77,33 @@ ColumnLayout {
         Layout.minimumWidth: 0
         implicitHeight: Math.max(66, Math.min(130, noteEdit.contentHeight + 16))
         radius: Theme.radiusSm
-        color: noteEdit.activeFocus ? Theme.bgInputFocus : Theme.bgInput
+        color: noteEdit.activeFocus ? Theme.bgInputFocus : (noteHover.hovered && !noteRoot.readOnly ? Theme.bgInputHover : Theme.bgInput)
         border.width: 1
-        border.color: noteEdit.activeFocus ? Theme.accent : Theme.borderSubtle
-        clip: true
+        border.color: noteEdit.activeFocus ? Theme.accent : (noteHover.hovered && !noteRoot.readOnly ? Theme.borderStrong : Theme.borderSubtle)
+        clip: false
+
+        Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+        Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
+
+        HoverHandler { id: noteHover }
+
+        // 聚焦态柔和外环
+        Rectangle {
+            anchors { fill: parent; margins: -2 }
+            z: -1
+            radius: Theme.radiusSm + 2
+            color: "transparent"
+            border.width: 2
+            border.color: Theme.accentRing
+            opacity: noteEdit.activeFocus ? 0.60 : 0.0
+            Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+        }
 
         TextEdit {
             id: noteEdit
             anchors.fill: parent
             anchors.margins: 8
+            clip: true
             readOnly: noteRoot.readOnly || noteRoot.assetId.length === 0
             selectByMouse: true
             wrapMode: TextEdit.WrapAtWordBoundaryOrAnywhere

@@ -15,9 +15,9 @@ Rectangle {
     property var bullets: []
     property string previewHeader: ""
     property var previewLines: []
-    property color cardColor: Theme.bgCanvas
-    property color cardBorderColor: Theme.statusError
-    property int cardPadding: 10
+    property color cardColor: Theme.dangerSoft
+    property color cardBorderColor: Theme.dangerRing
+    property int cardPadding: 12
     property int contentSpacing: 6
 
     Layout.fillWidth: true
@@ -27,6 +27,8 @@ Rectangle {
     color: cardRoot.cardColor
     border.width: 1
     border.color: cardRoot.cardBorderColor
+    Behavior on color { ColorAnimation { duration: Theme.animNormal } }
+    Behavior on border.color { ColorAnimation { duration: Theme.animNormal } }
 
     ColumnLayout {
         id: innerCol

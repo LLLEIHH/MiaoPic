@@ -5,7 +5,10 @@ import QtQuick.Controls.Basic
 import MiaoPic
 
 MenuSeparator {
-    padding: 3
+    topPadding: 4
+    bottomPadding: 4
+    leftPadding: 8
+    rightPadding: 8
     height: visible ? implicitHeight : 0
     contentItem: Rectangle {
         implicitHeight: 1

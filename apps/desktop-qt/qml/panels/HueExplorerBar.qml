@@ -47,11 +47,16 @@ Item {
 
                     Layout.fillWidth: true
                     Layout.maximumWidth: 66
-                    implicitHeight: 22
+                    implicitHeight: 24
                     radius: Theme.radiusXs
-                    color: swHover.containsMouse ? Theme.bgHover : Theme.bgChip
+                    color: swHover.pressed ? Theme.bgPressed : (swHover.containsMouse ? Theme.bgHover : Theme.bgChip)
                     border.width: 1
                     border.color: swHover.containsMouse ? Theme.borderStrong : Theme.borderSubtle
+                    scale: swHover.pressed ? 0.96 : 1.0
+
+                    Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+                    Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
+                    Behavior on scale { NumberAnimation { duration: 90; easing.type: Easing.OutCubic } }
 
                     Row {
                         anchors.centerIn: parent
@@ -60,9 +65,9 @@ Item {
                             anchors.verticalCenter: parent.verticalCenter
                             width: 10; height: 10; radius: 5
                             color: swItem.chex.length > 0 ? swItem.chex : Theme.accent
-                            border.width: 1; border.color: Theme.borderSubtle
+                            border.width: 1; border.color: Theme.borderCard
                         }
-                        MText { anchors.verticalCenter: parent.verticalCenter; text: swItem.cname; color: Theme.textBody; fontSize: Theme.fontSizeXs }
+                        MText { anchors.verticalCenter: parent.verticalCenter; text: swItem.cname; color: swHover.containsMouse ? Theme.textPrimary : Theme.textBody; fontSize: Theme.fontSizeXs }
                     }
 
                     MouseArea {

@@ -47,26 +47,40 @@ Item {
     component SidebarNavRow: Rectangle {
         id: navRow
         property string iconName: ""
-        property color iconColor: navRow.active ? Theme.accentText : Theme.textSecondary
+        property color iconColor: navRow.active ? Theme.accentText : (navRowMouse.containsMouse ? Theme.textPrimary : Theme.textSecondary)
         property string label: ""
         property string trailingText: ""
         property bool active: false
+        property bool suppressHoverBg: false
         property int rowHeight: 30
         signal triggered()
+        signal hoverEntered()
+        signal hoverExited()
 
         Layout.fillWidth: true
         implicitHeight: navRow.rowHeight
         radius: Theme.radiusSm
-        color: navRow.active ? Theme.accentSoft : (navRowMouse.containsMouse ? Theme.bgHover : "transparent")
-        Behavior on color { ColorAnimation { duration: Theme.animFast } }
+        color: navRow.active
+            ? Theme.accentSoft
+            : (navRowMouse.pressed ? Theme.bgPressed : ((navRowMouse.containsMouse && !navRow.suppressHoverBg) ? Theme.bgHover : "transparent"))
+        border.width: navRow.active ? 1 : 0
+        border.color: Theme.accentRing
+        Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+
+        // 活跃态左侧 3px 微强调条
+        Rectangle {
+            visible: navRow.active
+            anchors { left: parent.left; leftMargin: 2; verticalCenter: parent.verticalCenter }
+            width: 3; height: 14; radius: 1.5; color: Theme.accent
+        }
 
         RowLayout {
-            anchors { fill: parent; leftMargin: 8; rightMargin: 8 }
+            anchors { fill: parent; leftMargin: 10; rightMargin: 9 }
             spacing: 8
-            MIcon { Layout.alignment: Qt.AlignVCenter; Layout.preferredWidth: 16; Layout.preferredHeight: 16; name: navRow.iconName; size: 16; color: navRow.iconColor }
+            MIcon { Layout.alignment: Qt.AlignVCenter; Layout.preferredWidth: 16; Layout.preferredHeight: 16; name: navRow.iconName; size: 15; color: navRow.iconColor }
             MText {
                 Layout.fillWidth: true; Layout.alignment: Qt.AlignVCenter
-                text: navRow.label; color: navRow.active ? Theme.accentText : Theme.textBody
+                text: navRow.label; color: navRow.active ? Theme.accentText : (navRowMouse.containsMouse ? Theme.textPrimary : Theme.textBody)
                 fontSize: Theme.fontSizeMd; fontWeight: navRow.active ? Theme.weightEmphasis : Theme.weightRegular; elideRight: true
             }
             MText {
@@ -74,7 +88,13 @@ Item {
                 text: navRow.trailingText; color: navRow.active ? Theme.accentText : Theme.textMuted; fontSize: Theme.fontSizeXs
             }
         }
-        MouseArea { id: navRowMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: navRow.triggered() }
+        MouseArea {
+            id: navRowMouse
+            anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+            onEntered: navRow.hoverEntered()
+            onExited: navRow.hoverExited()
+            onClicked: navRow.triggered()
+        }
     }
 
     component SidebarFocusPane: ColumnLayout {
@@ -90,9 +110,13 @@ Item {
         Layout.fillWidth: true; Layout.fillHeight: true; spacing: 10
 
         RowLayout {
-            Layout.fillWidth: true; Layout.leftMargin: 8; Layout.rightMargin: 8; spacing: 6
-            MIcon { Layout.alignment: Qt.AlignVCenter; Layout.preferredWidth: 16; Layout.preferredHeight: 16; name: paneRoot.iconName; size: 16; color: Theme.accentText }
-            MText { Layout.fillWidth: true; Layout.alignment: Qt.AlignVCenter; text: paneRoot.title; color: Theme.textEmphasis; fontSize: Theme.fontSizeMd; fontWeight: Theme.weightEmphasis }
+            Layout.fillWidth: true; Layout.leftMargin: 6; Layout.rightMargin: 6; Layout.topMargin: 2; spacing: 8
+            Rectangle {
+                implicitWidth: 26; implicitHeight: 26; radius: 7
+                color: Theme.accentSoft; border.width: 1; border.color: Theme.accentRing
+                MIcon { anchors.centerIn: parent; name: paneRoot.iconName; size: 14; color: Theme.accentText }
+            }
+            MText { Layout.fillWidth: true; Layout.alignment: Qt.AlignVCenter; text: paneRoot.title; color: Theme.textEmphasis; fontSize: Theme.fontSizeMd; fontWeight: Theme.weightEmphasis; elideRight: true }
             MText { visible: paneRoot.countText.length > 0; Layout.alignment: Qt.AlignVCenter; text: paneRoot.countText; color: Theme.accentText; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis }
         }
         MText { Layout.fillWidth: true; Layout.leftMargin: 8; Layout.rightMargin: 8; text: paneRoot.description; color: Theme.textMuted; fontSize: Theme.fontSizeXs; wrap: true }
@@ -127,41 +151,91 @@ Item {
                 onOpenLibraryManager: sidebarRoot.openLibraryManager()
             }
 
-            // 一、快捷入口（仅「全部素材」模式显示）
-            ColumnLayout {
+            // 一、快捷入口（仅「全部素材」模式显示，带平滑滑动悬浮胶囊）
+            Item {
+                id: quickNavWrap
                 visible: sidebarRoot.activeRailTab === "all"
-                Layout.fillWidth: true; spacing: 2
+                Layout.fillWidth: true
+                implicitHeight: quickNavCol.implicitHeight
 
-                Repeater {
-                    model: sidebarRoot.quickNavItems
-                    delegate: SidebarNavRow {
-                        id: navItem
-                        required property var modelData
-                        readonly property string nid: String(navItem.modelData.id)
+                property int hoveredIdx: -1
+                property int pillIdx: 0
+                property bool pillAnimY: false
+                readonly property int activeQuickIdx: {
+                    if (AppShellController.activePage !== "gallery") return -1
+                    if (LibraryController.activeSection === "all" && LibraryController.minRating >= 5) return 2
+                    if (LibraryController.activeSection === "all" && LibraryController.minRating === 0) return 0
+                    if (LibraryController.activeSection === "orphans") return 1
+                    if (LibraryController.activeSection === "untagged") return 3
+                    if (LibraryController.activeSection === "trash") return 4
+                    return -1
+                }
 
-                        iconName: String(navItem.modelData.icon)
-                        label: String(navItem.modelData.label)
-                        trailingText: {
-                            if (nid === "all") return String(LibraryController.countAll)
-                            if (nid === "orphans") return String(LibraryController.countOrphans)
-                            if (nid === "untagged") return String(LibraryController.countUntagged)
-                            if (nid === "trash") return String(LibraryController.countTrashed)
-                            return nid === "fiveStar" ? "5★" : ""
-                        }
-                        active: {
-                            if (AppShellController.activePage !== "gallery") return false
-                            if (nid === "fiveStar") return LibraryController.activeSection === "all" && LibraryController.minRating >= 5
-                            if (nid === "all") return LibraryController.activeSection === "all" && LibraryController.minRating === 0
-                            return LibraryController.activeSection === nid
-                        }
-                        onTriggered: {
-                            AppShellController.activePage = "gallery"
-                            if (navItem.nid === "fiveStar") {
-                                LibraryController.selectSection("all")
-                                LibraryController.setMinRating(LibraryController.minRating >= 5 ? 0 : 5)
-                            } else {
-                                LibraryController.setMinRating(0)
-                                LibraryController.selectSection(navItem.nid)
+                Timer {
+                    id: quickNavLeaveTimer
+                    interval: 45
+                    repeat: false
+                    onTriggered: quickNavWrap.hoveredIdx = -1
+                }
+
+                Rectangle {
+                    width: parent.width
+                    height: 30
+                    radius: Theme.radiusSm
+                    y: quickNavWrap.pillIdx * (30 + 2)
+                    opacity: (quickNavWrap.hoveredIdx >= 0 && quickNavWrap.hoveredIdx !== quickNavWrap.activeQuickIdx) ? 1.0 : 0.0
+                    color: Theme.bgHover
+                    border.width: 1
+                    border.color: Theme.borderSubtle
+                    Behavior on y { enabled: quickNavWrap.pillAnimY; NumberAnimation { duration: 115; easing.type: Easing.OutCubic } }
+                    Behavior on opacity { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutQuad } }
+                }
+
+                ColumnLayout {
+                    id: quickNavCol
+                    anchors { left: parent.left; right: parent.right; top: parent.top }
+                    spacing: 2
+
+                    Repeater {
+                        model: sidebarRoot.quickNavItems
+                        delegate: SidebarNavRow {
+                            id: navItem
+                            required property var modelData
+                            required property int index
+                            readonly property string nid: String(navItem.modelData.id)
+
+                            suppressHoverBg: true
+                            iconName: String(navItem.modelData.icon)
+                            label: String(navItem.modelData.label)
+                            trailingText: {
+                                if (nid === "all") return String(LibraryController.countAll)
+                                if (nid === "orphans") return String(LibraryController.countOrphans)
+                                if (nid === "untagged") return String(LibraryController.countUntagged)
+                                if (nid === "trash") return String(LibraryController.countTrashed)
+                                return nid === "fiveStar" ? "5★" : ""
+                            }
+                            active: {
+                                if (AppShellController.activePage !== "gallery") return false
+                                if (nid === "fiveStar") return LibraryController.activeSection === "all" && LibraryController.minRating >= 5
+                                if (nid === "all") return LibraryController.activeSection === "all" && LibraryController.minRating === 0
+                                return LibraryController.activeSection === nid
+                            }
+                            onHoverEntered: {
+                                quickNavLeaveTimer.stop()
+                                quickNavWrap.pillAnimY = (quickNavWrap.hoveredIdx >= 0 && quickNavWrap.hoveredIdx !== navItem.index)
+                                quickNavWrap.pillIdx = navItem.index
+                                quickNavWrap.hoveredIdx = navItem.index
+                            }
+                            onHoverExited: if (quickNavWrap.hoveredIdx === navItem.index) quickNavLeaveTimer.restart()
+                            onTriggered: {
+                                AppShellController.activePage = "gallery"
+                                if (navItem.nid === "fiveStar") {
+                                    LibraryController.selectSection("all")
+                                    LibraryController.setMinRating(LibraryController.minRating >= 5 ? 0 : 5)
+                                } else {
+                                    LibraryController.setMinRating(0)
+                                    LibraryController.selectSection(navItem.nid)
+                                }
                             }
                         }
                     }
@@ -314,7 +388,10 @@ Item {
 
         Rectangle {
             anchors { top: parent.top; bottom: parent.bottom; right: parent.right }
-            width: 2; color: (resizer.pressed || resizer.containsMouse) ? Theme.accent : "transparent"; opacity: 0.8
+            width: resizer.pressed ? 2 : 1
+            color: Theme.accent
+            opacity: resizer.pressed ? 0.9 : (resizer.containsMouse ? 0.55 : 0.0)
+            Behavior on opacity { NumberAnimation { duration: Theme.animMicro } }
         }
         onPressed: (m) => { sidebarRoot.dragging = true; startGlobalX = mapToGlobal(m.x, m.y).x; startWidth = AppShellController.sidebarWidth }
         onPositionChanged: (m) => { if (pressed) AppShellController.sidebarWidth = startWidth + (mapToGlobal(m.x, m.y).x - startGlobalX) }
