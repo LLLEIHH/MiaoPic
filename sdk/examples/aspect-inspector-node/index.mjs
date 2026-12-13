@@ -1,4 +1,9 @@
-import { ActionOutcome, MetaEntry, MiaoPlugin } from './miaopic-sdk.mjs';
+import fs from 'node:fs';
+
+const sdkUrl = fs.existsSync(new URL('./miaopic-sdk.mjs', import.meta.url))
+  ? './miaopic-sdk.mjs'
+  : '../../node/miaopic-sdk.mjs';
+const { ActionOutcome, MetaEntry, MiaoPlugin } = await import(sdkUrl);
 
 const plugin = new MiaoPlugin();
 

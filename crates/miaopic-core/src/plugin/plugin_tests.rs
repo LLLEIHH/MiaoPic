@@ -311,7 +311,7 @@ fn export_image_formats_hdr_to_sdr_and_overwrite_confirmation() {
     // 1. 生成 4x4 RGBA PNG 与 2x2 Radiance HDR (.hdr) 测试素材
     let src_png = lib_dir.join("sample.png");
     let mut png_bytes = Vec::new();
-    let rgba = vec![240u8, 80, 40, 200].repeat(16);
+    let rgba = [240u8, 80, 40, 200].repeat(16);
     image::codecs::png::PngEncoder::new(&mut png_bytes)
         .write_image(&rgba, 4, 4, ColorType::Rgba8.into())
         .unwrap();
@@ -569,7 +569,7 @@ fn manifest_enforces_min_app_version_search_perm_and_panel_entry_safety() {
         "未声明 search:extend 权限不得注册 searchFields"
     );
 
-    // 3. inspectorPanels[].entry 与 formats[].previewEntry 路径穿越必须拒绝
+    // 3. inspectorPanels[].entry 路径穿越必须拒绝
     let bad_panel: PluginManifest = serde_json::from_str(
         r#"{
             "id": "third.bad-panel",
@@ -592,30 +592,6 @@ fn manifest_enforces_min_app_version_search_perm_and_panel_entry_safety() {
     )
     .unwrap();
     assert!(bad_panel.validate().is_err(), "inspectorPanels[].entry 路径穿越必须拦截");
-
-    let bad_format: PluginManifest = serde_json::from_str(
-        r#"{
-            "id": "third.bad-fmt",
-            "name": "BadFmt",
-            "version": "1.0.0",
-            "apiVersion": "1.0",
-            "minAppVersion": ">=3.0.0",
-            "main": "plugin.py",
-            "permissions": ["library:read"],
-            "activationEvents": ["onStartup"],
-            "contributes": {
-                "formats": [{
-                    "extensions": ["xyz"],
-                    "displayName": "XYZ",
-                    "supportsThumbnail": false,
-                    "supportsPreviewer": true,
-                    "previewEntry": "..\\evil.html"
-                }]
-            }
-        }"#,
-    )
-    .unwrap();
-    assert!(bad_format.validate().is_err(), "formats[].previewEntry 路径穿越必须拦截");
 }
 
 /// 构造包含多条 Store 条目的最小 ZIP 字节流（用于安全测试）。

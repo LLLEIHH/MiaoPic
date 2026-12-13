@@ -18,6 +18,7 @@ Item {
     property rect frameMarqueeRect: Qt.rect(0, 0, 0, 0)
     readonly property bool cropOverlayActive: cropOverlay.active
     readonly property bool canvasPanning: canvas.panning
+    readonly property bool viewportMoving: canvas.panning || zoomSettleTimer.running
 
     signal requestOpenLightboxAsset(string assetId, var nodeMeta)
     signal requestLocateInLibrary(string assetId)
@@ -110,13 +111,23 @@ Item {
         onTriggered: boardView.settledZoom = canvas.viewportZoom
     }
 
+    function syncViewportFromController(): void {
+        canvas.viewportX = BoardController.viewportX
+        canvas.viewportY = BoardController.viewportY
+        canvas.viewportZoom = BoardController.viewportZoom
+        boardView.settledZoom = canvas.viewportZoom
+    }
+
+    Component.onCompleted: {
+        if (BoardController.boardOpen) {
+            boardView.syncViewportFromController()
+        }
+    }
+
     Connections {
         target: BoardController
         function onBoardLoaded(): void {
-            canvas.viewportX = BoardController.viewportX
-            canvas.viewportY = BoardController.viewportY
-            canvas.viewportZoom = BoardController.viewportZoom
-            boardView.settledZoom = canvas.viewportZoom
+            boardView.syncViewportFromController()
         }
     }
 

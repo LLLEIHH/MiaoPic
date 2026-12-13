@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use miaopic_core::db::{asset_ctx, asset_similar, pool, sync_safety};
+use miaopic_core::db::{asset_ctx, asset_similar, sync_safety};
 use miaopic_core::media::convert::{self, ConvertBatchRequest};
 use serde::Deserialize;
 use serde_json::json;
@@ -58,11 +58,14 @@ pub(crate) fn assets_refresh_thumbs_sync(db_path: &Path, cache_root: &Path, requ
         Ok(v) => v,
         Err(e) => return e,
     };
+    if let Some(ro) = guard_writable_for(db_path) {
+        return ro;
+    }
     let engine = crate::thumb::get_or_create_engine_for_cache(cache_root);
-    let out = rw_json_op(db_path, |db| {
-        let rep = asset_ctx::refresh_asset_thumbs_with_engine(db.conn(), cache_root, engine.as_ref(), &req.asset_ids)?;
-        Ok(json!({ "refreshed": rep.refreshed, "errors": rep.errors }))
-    });
+    let out = core_result_json(
+        asset_ctx::refresh_asset_thumbs_pooled(db_path, cache_root, engine.as_ref(), &req.asset_ids)
+            .map(|rep| json!({ "refreshed": rep.refreshed, "errors": rep.errors })),
+    );
     if engine.is_none() {
         crate::thumb::invalidate_assets_for_cache(cache_root, &req.asset_ids);
     }
@@ -74,19 +77,15 @@ pub(crate) fn assets_find_similar_sync(db_path: &Path, cache_root: &Path, reques
         Ok(v) => v,
         Err(e) => return e,
     };
-    let run_ro = || {
-        pool::with_ro(db_path, |db| {
-            asset_similar::find_similar_assets(db.conn(), cache_root, &req.asset_id, req.max_distance, req.limit, false)
-        })
-    };
-    let res = if guard_writable_for(db_path).is_none() {
-        pool::with_rw(db_path, |db| {
-            asset_similar::find_similar_assets(db.conn(), cache_root, &req.asset_id, req.max_distance, req.limit, true)
-        })
-        .or_else(|_| run_ro())
-    } else {
-        run_ro()
-    };
+    let persist = guard_writable_for(db_path).is_none();
+    let res = asset_similar::find_similar_assets_pooled(
+        db_path,
+        cache_root,
+        &req.asset_id,
+        req.max_distance,
+        req.limit,
+        persist,
+    );
     core_result_json(res.map(|rep| {
         json!({
             "targetId": rep.target_id,
@@ -114,10 +113,9 @@ pub(crate) fn assets_convert_format_sync(db_path: &Path, cache_root: &Path, requ
         Err(e) => return e,
     };
     let read_only = sync_safety::is_read_only_for(db_path);
-    core_result_json(convert::convert_assets_batch(db_path, read_only, &req).map(|report| {
+    core_result_json(convert::convert_assets_batch(db_path, read_only, &req).inspect(|report| {
         if report.overwritten {
             crate::thumb::invalidate_assets_for_cache(cache_root, &req.asset_ids);
         }
-        report
     }))
 }

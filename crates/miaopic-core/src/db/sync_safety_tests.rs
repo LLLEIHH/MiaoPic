@@ -156,6 +156,63 @@ fn lifecycle_lock_blocks_concurrent_open_supports_readonly_and_takeover() {
     drop(external_lock);
 }
 
+#[test]
+fn rebind_managed_roots_supports_canonical_and_legacy_assets_layouts() {
+    // 1) 标准布局：<lib>/images -> 重绑至 <lib>
+    let tmp_canon = TempDir::new().unwrap();
+    fs::create_dir_all(tmp_canon.path().join("images")).unwrap();
+    let mut db_c = Db::open(tmp_canon.path().join("miaopic.db"), OpenMode::ReadWrite).unwrap();
+    migrate(db_c.conn_mut()).unwrap();
+    db_c.conn()
+        .execute(
+            "INSERT INTO library_roots (id,name,root_path,mode,is_offline,created_at,updated_at)
+             VALUES ('r_c','托管','X:/old/location','managed',1,1,1)",
+            [],
+        )
+        .unwrap();
+    let n_c = rebind_managed_roots_to_dir(db_c.conn(), tmp_canon.path()).unwrap();
+    assert_eq!(n_c, 1);
+    let path_c: String = db_c
+        .conn()
+        .query_row("SELECT root_path FROM library_roots WHERE id = 'r_c'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(path_c, tmp_canon.path().to_string_lossy().replace('\\', "/"));
+
+    // 2) 历史兼容布局：<lib>/assets/images -> 重绑至 <lib>/assets
+    let tmp_legacy = TempDir::new().unwrap();
+    let legacy_assets = tmp_legacy.path().join("assets");
+    fs::create_dir_all(legacy_assets.join("images")).unwrap();
+    let mut db_l = Db::open(tmp_legacy.path().join("miaopic.db"), OpenMode::ReadWrite).unwrap();
+    migrate(db_l.conn_mut()).unwrap();
+    db_l.conn()
+        .execute(
+            "INSERT INTO library_roots (id,name,root_path,mode,is_offline,created_at,updated_at)
+             VALUES ('r_l','旧托管','Y:/old/assets','managed',1,1,1)",
+            [],
+        )
+        .unwrap();
+    let n_l = rebind_managed_roots_to_dir(db_l.conn(), tmp_legacy.path()).unwrap();
+    assert_eq!(n_l, 1);
+    let path_l: String = db_l
+        .conn()
+        .query_row("SELECT root_path FROM library_roots WHERE id = 'r_l'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(path_l, legacy_assets.to_string_lossy().replace('\\', "/"));
+
+    // 3) 两种布局均不存在 -> 返回 0，不改动
+    let tmp_empty = TempDir::new().unwrap();
+    let mut db_e = Db::open(tmp_empty.path().join("miaopic.db"), OpenMode::ReadWrite).unwrap();
+    migrate(db_e.conn_mut()).unwrap();
+    db_e.conn()
+        .execute(
+            "INSERT INTO library_roots (id,name,root_path,mode,is_offline,created_at,updated_at)
+             VALUES ('r_e','无图','Z:/orig','managed',0,1,1)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(rebind_managed_roots_to_dir(db_e.conn(), tmp_empty.path()).unwrap(), 0);
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path) {
     fs::create_dir_all(dst).unwrap();
     for entry in fs::read_dir(src).unwrap() {

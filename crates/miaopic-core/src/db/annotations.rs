@@ -117,9 +117,15 @@ pub fn update_annotation(
         current.content = trimmed.to_string();
     }
     if let Some(x) = x_norm {
+        if !x.is_finite() {
+            return Err(MiaoError::InvalidArgs("批注坐标必须为有限数值".into()));
+        }
         current.x_norm = x.clamp(0.0, 1.0);
     }
     if let Some(y) = y_norm {
+        if !y.is_finite() {
+            return Err(MiaoError::InvalidArgs("批注坐标必须为有限数值".into()));
+        }
         current.y_norm = y.clamp(0.0, 1.0);
     }
     if let Some(col) = color.map(str::trim).filter(|s| !s.is_empty()) {

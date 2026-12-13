@@ -77,6 +77,7 @@ impl ImageFormat {
                 | Self::Tiff
                 | Self::Svg
                 | Self::DesignContainer
+                | Self::PsdRgb8
                 | Self::Exr
                 | Self::Avif
                 | Self::Heif
@@ -143,14 +144,6 @@ pub fn camera_raw_extensions() -> &'static [&'static str] {
 
 pub fn is_camera_raw_ext(ext: &str) -> bool {
     camera_raw_extensions().contains(&norm_ext(ext).as_str())
-}
-
-pub fn tier2_extensions() -> &'static [&'static str] {
-    &[]
-}
-
-pub fn is_tier2_ext(ext: &str) -> bool {
-    tier2_extensions().contains(&norm_ext(ext).as_str())
 }
 
 pub fn detect_by_magic(bytes: &[u8]) -> DetectedByMagic {
@@ -355,11 +348,6 @@ pub fn detect_format(path: &Path, head: &[u8]) -> MiaoResult<ImageFormat> {
 
     if let Some(fmt) = magic_format.or_else(|| format_from_ext(&ext)) {
         return Ok(fmt);
-    }
-    if is_tier2_ext(&ext) {
-        return Err(MiaoError::UnsupportedFormat(format!(
-            "格式 .{ext} 需要安装对应 L3 原生编解码插件才能预览"
-        )));
     }
     Err(MiaoError::UnsupportedFormat(format!(
         "无法识别的图像格式：扩展名 .{ext}，文件头 {by_magic:?}"

@@ -9,7 +9,7 @@ use rusqlite::{params, Connection};
 use crate::error::{MiaoError, MiaoResult};
 
 use super::folders::{self, Folder};
-use super::util::sanitize_fs_component;
+use super::util::{join_root_rel_path, sanitize_fs_component};
 
 /// 文件夹层级导出统计结果。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -89,19 +89,16 @@ fn paths_refer_same_file(a: &Path, b: &Path) -> bool {
     a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
-/// 将指定文件夹及其全部子文件夹按层级顺序导出到 `target_parent_dir/<文件夹名>` 下。
-pub fn export_folder_tree(
-    conn: &Connection,
-    folder_id: &str,
-    target_parent_dir: &Path,
-) -> MiaoResult<ExportFolderResult> {
-    if target_parent_dir.as_os_str().is_empty() {
-        return Err(MiaoError::InvalidArgs("导出目标目录不得为空".into()));
-    }
+struct FolderExportPlan {
+    root_folder: Folder,
+    folder_by_id: HashMap<String, Folder>,
+    children_map: HashMap<String, Vec<String>>,
+    assets_by_folder: HashMap<String, Vec<FolderAssetRow>>,
+}
+
+fn build_export_plan(conn: &Connection, folder_id: &str) -> MiaoResult<FolderExportPlan> {
     let root_folder = folders::get(conn, folder_id)?
         .ok_or_else(|| MiaoError::AssetNotFound(format!("文件夹 {folder_id} 不存在")))?;
-    fs::create_dir_all(target_parent_dir)
-        .map_err(|e| MiaoError::Unknown(format!("无法创建导出目标目录：{e}")))?;
 
     let subtree = folders::descendants(conn, folder_id)?;
     let mut folder_by_id: HashMap<String, Folder> = HashMap::with_capacity(subtree.len());
@@ -148,12 +145,7 @@ pub fn export_folder_tree(
             ))
         })? {
             let (fid, file_name, ext, root_path, rel_path) = row?;
-            // 使用 Path::join 直接拼接，避免 trim_end_matches 把 Windows 盘符根 "D:\" 裁成相对路径 "D:"
-            let abs_path = if rel_path.is_empty() {
-                PathBuf::from(&root_path)
-            } else {
-                Path::new(&root_path).join(rel_path.trim_start_matches(['/', '\\']))
-            };
+            let abs_path = join_root_rel_path(&root_path, &rel_path);
             assets_by_folder
                 .entry(fid)
                 .or_default()
@@ -161,10 +153,20 @@ pub fn export_folder_tree(
         }
     }
 
-    let export_root_dir = pick_unique_dir(target_parent_dir, &root_folder.name, &mut HashSet::new());
+    Ok(FolderExportPlan { root_folder, folder_by_id, children_map, assets_by_folder })
+}
+
+fn execute_export_plan(
+    plan: FolderExportPlan,
+    target_parent_dir: &Path,
+) -> MiaoResult<ExportFolderResult> {
+    fs::create_dir_all(target_parent_dir)
+        .map_err(|e| MiaoError::Unknown(format!("无法创建导出目标目录：{e}")))?;
+
+    let export_root_dir = pick_unique_dir(target_parent_dir, &plan.root_folder.name, &mut HashSet::new());
     let mut result = ExportFolderResult {
-        folder_id: root_folder.id.clone(),
-        folder_name: root_folder.name.clone(),
+        folder_id: plan.root_folder.id.clone(),
+        folder_name: plan.root_folder.name.clone(),
         export_root_path: export_root_dir.to_string_lossy().into_owned(),
         exported_folders: 0,
         exported_files: 0,
@@ -174,13 +176,13 @@ pub fn export_folder_tree(
     };
 
     // 前序 DFS 严格按层级顺序逐层创建目录并导出素材
-    let mut stack = vec![(root_folder.id, export_root_dir)];
+    let mut stack = vec![(plan.root_folder.id, export_root_dir)];
     while let Some((cur_id, cur_dir)) = stack.pop() {
         fs::create_dir_all(&cur_dir)
             .map_err(|e| MiaoError::Unknown(format!("创建导出目录失败（{}）：{e}", cur_dir.display())))?;
         result.exported_folders += 1;
 
-        if let Some(items) = assets_by_folder.get(&cur_id) {
+        if let Some(items) = plan.assets_by_folder.get(&cur_id) {
             for item in items {
                 if !item.abs_path.is_file() {
                     result.missing_files += 1;
@@ -201,12 +203,12 @@ pub fn export_folder_tree(
             }
         }
 
-        if let Some(child_ids) = children_map.get(&cur_id) {
+        if let Some(child_ids) = plan.children_map.get(&cur_id) {
             let mut used_names = HashSet::new();
             let planned: Vec<(String, PathBuf)> = child_ids
                 .iter()
                 .filter_map(|cid| {
-                    let cf = folder_by_id.get(cid)?;
+                    let cf = plan.folder_by_id.get(cid)?;
                     Some((cid.clone(), pick_unique_dir(&cur_dir, &cf.name, &mut used_names)))
                 })
                 .collect();
@@ -215,6 +217,32 @@ pub fn export_folder_tree(
     }
 
     Ok(result)
+}
+
+/// 将指定文件夹及其全部子文件夹按层级顺序导出到 `target_parent_dir/<文件夹名>` 下。
+pub fn export_folder_tree(
+    conn: &Connection,
+    folder_id: &str,
+    target_parent_dir: &Path,
+) -> MiaoResult<ExportFolderResult> {
+    if target_parent_dir.as_os_str().is_empty() {
+        return Err(MiaoError::InvalidArgs("导出目标目录不得为空".into()));
+    }
+    let plan = build_export_plan(conn, folder_id)?;
+    execute_export_plan(plan, target_parent_dir)
+}
+
+/// 连接池版本：短 RO 读取目录树与素材路径 → 释放池锁 → 锁外执行全部磁盘目录创建与大文件复制。
+pub fn export_folder_tree_pooled(
+    db_path: &Path,
+    folder_id: &str,
+    target_parent_dir: &Path,
+) -> MiaoResult<ExportFolderResult> {
+    if target_parent_dir.as_os_str().is_empty() {
+        return Err(MiaoError::InvalidArgs("导出目标目录不得为空".into()));
+    }
+    let plan = super::pool::with_ro(db_path, |db| build_export_plan(db.conn(), folder_id))?;
+    execute_export_plan(plan, target_parent_dir)
 }
 
 #[cfg(test)]

@@ -267,7 +267,8 @@ fn build_sync_triggers_sql() -> String {
         Some(&diff_clause(&asset_base_cols)),
         &log_values("asset", "NEW.id", "'__base'", "upsert", "NEW.root_id"),
     );
-    let asset_field_triggers: [(&str, &str, &[(&str, DiffCmp)]); 4] = [
+    type FieldTriggerSpec<'a> = (&'a str, &'a str, &'a [(&'a str, DiffCmp)]);
+    let asset_field_triggers: [FieldTriggerSpec<'_>; 4] = [
         ("trg_sync_assets_au_rating", "rating", &[("rating", DiffCmp::Eq)]),
         ("trg_sync_assets_au_note", "note", &[("note", DiffCmp::Eq)]),
         ("trg_sync_assets_au_url", "source_url", &[("source_url", DiffCmp::Eq)]),
@@ -387,7 +388,6 @@ pub fn mark_bootstrapped(conn: &Connection) -> MiaoResult<()> {
          ON CONFLICT(key) DO UPDATE SET value = '1'",
         [],
     )?;
-    let _ = conn.execute("DELETE FROM sync_last_exported", []);
     Ok(())
 }
 

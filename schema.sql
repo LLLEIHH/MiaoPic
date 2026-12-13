@@ -74,7 +74,6 @@ CREATE INDEX IF NOT EXISTS idx_assets_ext        ON assets(ext) WHERE is_trashed
 CREATE INDEX IF NOT EXISTS idx_assets_dims       ON assets(natural_width, natural_height) WHERE is_trashed = 0;
 CREATE INDEX IF NOT EXISTS idx_assets_ratio      ON assets(aspect_ratio) WHERE is_trashed = 0;
 CREATE INDEX IF NOT EXISTS idx_assets_rating     ON assets(rating) WHERE is_trashed = 0;
-CREATE INDEX IF NOT EXISTS idx_assets_imported   ON assets(imported_at DESC) WHERE is_trashed = 0;
 CREATE INDEX IF NOT EXISTS idx_assets_imported_id ON assets(imported_at DESC, id ASC) WHERE is_trashed = 0;
 CREATE INDEX IF NOT EXISTS idx_assets_trashed    ON assets(trashed_at DESC) WHERE is_trashed = 1;
 CREATE INDEX IF NOT EXISTS idx_assets_size       ON assets(file_size DESC) WHERE is_trashed = 0;

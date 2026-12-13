@@ -926,3 +926,73 @@ fn malformed_hlc_rejected_and_near_future_drift_is_deferred() {
         .unwrap();
     assert_eq!(deferred_cnt, 1, "10 分钟时钟偏差操作应落入 sync_deferred_ops 等待追上");
 }
+
+#[test]
+fn folder_merge_breaks_multihop_cycles_and_rewrites_descendant_paths() {
+    let tmp = TempDir::new().unwrap();
+    let (session, root_id) = setup_managed_db(tmp.path(), "folder_cycle");
+    let conn = session.db().conn();
+    ensure_sync_tables(conn).unwrap();
+
+    let mk_folder = |op_id: &str, hlc_ms: u64, id: &str, parent: Option<&str>, name: &str, path: &str| OpEntry {
+        op_id: op_id.into(),
+        hlc: HlcTimestamp::new(hlc_ms, 0, "dev_a").to_canonical(),
+        device_id: "dev_a".into(),
+        kind: OpKind::FolderUpsert {
+            id: id.into(),
+            parent_id: parent.map(str::to_string),
+            name: name.into(),
+            path: path.into(),
+            sort_order: "V".into(),
+            color: None,
+            icon: None,
+        },
+    };
+
+    // 1) 建立 3 级链：f1 -> f2 -> f3
+    apply_op(conn, &root_id, &mk_folder("o1", 1000, "f1", None, "A", "/f1/")).unwrap();
+    apply_op(conn, &root_id, &mk_folder("o2", 1001, "f2", Some("f1"), "B", "/f1/f2/")).unwrap();
+    apply_op(conn, &root_id, &mk_folder("o3", 1002, "f3", Some("f2"), "C", "/f1/f2/f3/")).unwrap();
+
+    // 2) 远端尝试把 f1 挂到其孙节点 f3 下（3 跳环）：必须确定性破环为根且路径保持 /f1/
+    let applied = apply_op(conn, &root_id, &mk_folder("o4", 2000, "f1", Some("f3"), "A", "/f1/f2/f3/f1/")).unwrap();
+    assert!(applied);
+    let (f1_parent, f1_path): (Option<String>, String) = conn
+        .query_row("SELECT parent_id, path FROM folders WHERE id = 'f1'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!(f1_parent, None, "多跳环必须确定性降级为根文件夹");
+    assert_eq!(f1_path, "/f1/");
+
+    // 3) 远端父文件夹被墓碑删除时，f2 降级为根且 f2 + 后代 f3 的物化路径必须同步重写
+    let del_f1 = OpEntry {
+        op_id: "o5".into(),
+        hlc: HlcTimestamp::new(2500, 0, "dev_b").to_canonical(),
+        device_id: "dev_b".into(),
+        kind: OpKind::FolderDelete { id: "f_gone".into() },
+    };
+    apply_op(conn, &root_id, &del_f1).unwrap();
+    apply_op(conn, &root_id, &mk_folder("o6", 3000, "f2", Some("f_gone"), "B", "/f_gone/f2/")).unwrap();
+
+    let (f2_parent, f2_path): (Option<String>, String) = conn
+        .query_row("SELECT parent_id, path FROM folders WHERE id = 'f2'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    let f3_path: String = conn
+        .query_row("SELECT path FROM folders WHERE id = 'f3'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(f2_parent, None, "远端父文件夹已删时应降级为根");
+    assert_eq!(f2_path, "/f2/", "降级为根后不得残留旧嵌套路径");
+    assert_eq!(f3_path, "/f2/f3/", "后代文件夹物化路径必须同步重写");
+
+    // 4) dup_by_path 合并旧文件夹 ID 时，子节点 parent_id 与物化 path 同步一致
+    apply_op(conn, &root_id, &mk_folder("o7", 3100, "f_zzz", None, "Shared", "/shared/")).unwrap();
+    apply_op(conn, &root_id, &mk_folder("o8", 3101, "f_child", Some("f_zzz"), "Sub", "/shared/f_child/")).unwrap();
+    // 胜者 f_aaa（id 字典序更小）以同路径 /shared/ 到达
+    apply_op(conn, &root_id, &mk_folder("o9", 3200, "f_aaa", None, "Shared", "/shared/")).unwrap();
+
+    let (child_parent, child_path): (Option<String>, String) = conn
+        .query_row("SELECT parent_id, path FROM folders WHERE id = 'f_child'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!(child_parent.as_deref(), Some("f_aaa"));
+    assert_eq!(child_path, "/shared/f_child/");
+    assert_eq!(folders::descendants(conn, "f_aaa").unwrap().len(), 2);
+}

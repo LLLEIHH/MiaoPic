@@ -46,7 +46,7 @@ private slots:
         organize.initialize(&engine, &library, &shell);
 
         miaopic::PluginController plugins(nullptr);
-        plugins.initialize(&engine, &library, &organize, &shell);
+        plugins.initialize(&engine, &library, &organize, &shell, tmp.filePath(QStringLiteral("cfg")));
         QTRY_VERIFY_WITH_TIMEOUT(plugins.plugins().size() >= 1, 5000);
 
         // 检查检查器动作与多选菜单动作均已从官方 manifest 注入
@@ -150,30 +150,49 @@ private slots:
 
         // 测试第三方插件导入（预检 -> 导入 -> 启用与元数据自定义 label -> 卸载）
         QString pyExampleDir;
+        QString canonicalPySdk;
         QDir probeSdk(QCoreApplication::applicationDirPath());
         for (int i = 0; i < 7; ++i) {
             const QString cand =
                 probeSdk.filePath(QStringLiteral("sdk/examples/resolution-tagger-python"));
             if (QDir(cand).exists()) {
                 pyExampleDir = QDir(cand).absolutePath();
+                canonicalPySdk = QDir(probeSdk.filePath(QStringLiteral("sdk/python")))
+                                     .filePath(QStringLiteral("miaopic_sdk.py"));
                 break;
             }
             if (!probeSdk.cdUp()) break;
         }
         if (!pyExampleDir.isEmpty()) {
+            // 模拟打包器（miaopic_plugin_cli.py pack）将唯一规范版 miaopic_sdk.py 打入待导入插件目录
+            const QString stagedPyDir =
+                QDir(tmp.path()).filePath(QStringLiteral("staged-resolution-tagger-python"));
+            QVERIFY(QDir().mkpath(stagedPyDir));
+            const QFileInfoList entries =
+                QDir(pyExampleDir).entryInfoList(QDir::Files | QDir::NoDotAndDotDot);
+            for (const QFileInfo& fi : entries) {
+                QVERIFY(QFile::copy(fi.absoluteFilePath(),
+                                    QDir(stagedPyDir).filePath(fi.fileName())));
+            }
+            if (!QFile::exists(QDir(stagedPyDir).filePath(QStringLiteral("miaopic_sdk.py"))) &&
+                QFile::exists(canonicalPySdk)) {
+                QVERIFY(QFile::copy(canonicalPySdk,
+                                    QDir(stagedPyDir).filePath(QStringLiteral("miaopic_sdk.py"))));
+            }
+
             const QString userDir = QDir(tmp.path()).filePath(QStringLiteral("user-plugins"));
             plugins.setSearchDirs({plugins.officialPluginsDir()}, {userDir},
                                   {QCoreApplication::applicationDirPath()});
 
             QSignalSpy inspectSpy(&plugins, &miaopic::PluginController::pluginInspectCompleted);
-            plugins.inspectPluginSource(pyExampleDir);
+            plugins.inspectPluginSource(stagedPyDir);
             QTRY_COMPARE_WITH_TIMEOUT(inspectSpy.count(), 1, 5000);
             QCOMPARE(inspectSpy.at(0).at(0).toBool(), true);
             const QVariantMap preview = inspectSpy.at(0).at(1).toMap();
             QCOMPARE(preview.value(QStringLiteral("runtime")).toString(), QStringLiteral("python"));
 
             QSignalSpy importSpy(&plugins, &miaopic::PluginController::pluginImportCompleted);
-            plugins.importPlugin(pyExampleDir, true);
+            plugins.importPlugin(stagedPyDir, true);
             QTRY_COMPARE_WITH_TIMEOUT(importSpy.count(), 1, 5000);
             QCOMPARE(importSpy.at(0).at(0).toBool(), true);
             QTRY_VERIFY_WITH_TIMEOUT(plugins.plugins().size() >= 2, 5000);

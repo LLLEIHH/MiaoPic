@@ -126,6 +126,7 @@ where
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn dispatch_db_str<F>(
     handle: *const MiaoEngineHandle,
     request_id: u64,

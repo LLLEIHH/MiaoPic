@@ -15,6 +15,12 @@ pub mod ultrahdr;
 pub mod ultrahdr_encode;
 mod ultrahdr_meta;
 
+pub(crate) use ultrahdr_meta::find_jpeg_eoi;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use fast_image_resize::images::{Image, ImageRef};
+use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use half::f16;
 use rayon::prelude::*;
 
@@ -192,15 +198,19 @@ impl HdrLinearImage {
         DecodedImage::new(self.width, self.height, rgba)
     }
 
-    /// 线性空间多核双线性缩小至长边不超过 `max_edge`（保留 HDR 浮点范围与广色域负值）。
+    /// 线性空间预乘 SIMD `fast_image_resize` `F32x4` Lanczos3 高质量缩小至长边不超过 `max_edge`
+    /// （消除 4-tap 双线性混叠与透明边缘暗晕，同时保留 HDR 浮点范围与广色域负值）。
     pub fn resize_max_edge(&self, max_edge: u32) -> MiaoResult<Self> {
+        const PAR_PIXEL_THRESHOLD: usize = 65_536;
         if self.width == 0 || self.height == 0 {
             return Err(MiaoError::InvalidArgs("HDR 图像尺寸不得为 0".into()));
         }
         let (sw, sh) = (self.width as usize, self.height as usize);
-        let expected_len = sw
+        let src_px = sw
             .checked_mul(sh)
-            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| MiaoError::InvalidArgs("HDR 图像尺寸溢出".into()))?;
+        let expected_len = src_px
+            .checked_mul(4)
             .ok_or_else(|| MiaoError::InvalidArgs("HDR 图像尺寸溢出".into()))?;
         if self.rgba16f.len() < expected_len {
             return Err(MiaoError::InvalidArgs(format!(
@@ -213,27 +223,100 @@ impl HdrLinearImage {
             return Ok(self.clone());
         }
         let (dw, dh) = (tw as usize, th as usize);
+        let dst_px = dw * dh;
         let src = &self.rgba16f[..expected_len];
-        let mut dst = vec![0u16; dw * dh * 4];
-        let x_samples = bilinear_axis_samples(sw, dw, 4);
-        let y_samples = bilinear_axis_samples(sh, dh, sw * 4);
 
-        dst.par_chunks_mut(dw * 4).enumerate().for_each(|(y, dst_row)| {
-            let (row0, row1, ty) = y_samples[y];
-            let inv_ty = 1.0 - ty;
-            for (x, &(x0_off, x1_off, tx)) in x_samples.iter().enumerate() {
-                let inv_tx = 1.0 - tx;
-                let (i00, i10, i01, i11, out_i) =
-                    (row0 + x0_off, row0 + x1_off, row1 + x0_off, row1 + x1_off, x * 4);
-                for c in 0..4 {
-                    let top = f16::from_bits(src[i00 + c]).to_f32() * inv_tx
-                        + f16::from_bits(src[i10 + c]).to_f32() * tx;
-                    let bot = f16::from_bits(src[i01 + c]).to_f32() * inv_tx
-                        + f16::from_bits(src[i11 + c]).to_f32() * tx;
-                    dst_row[out_i + c] = f16::from_f32(sanitize_f32_for_f16(top * inv_ty + bot * ty)).to_bits();
-                }
+        // 1) 解包 FP16 -> F32x4 并显式执行 Alpha 预乘（与 track_b.rs 保持一致，避免透明边暗晕）
+        let mut rgba_f32 = vec![0.0f32; expected_len];
+        let any_transparent = AtomicBool::new(false);
+        let unpack_premul = |(d, s): (&mut [f32], &[u16])| {
+            let a = sanitize_f32_for_f16(f16::from_bits(s[3]).to_f32()).clamp(0.0, 1.0);
+            let r = sanitize_f32_for_f16(f16::from_bits(s[0]).to_f32());
+            let g = sanitize_f32_for_f16(f16::from_bits(s[1]).to_f32());
+            let b = sanitize_f32_for_f16(f16::from_bits(s[2]).to_f32());
+            if a < 0.9999 {
+                any_transparent.store(true, Ordering::Relaxed);
+                d[0] = r * a;
+                d[1] = g * a;
+                d[2] = b * a;
+                d[3] = a;
+            } else {
+                d[0] = r;
+                d[1] = g;
+                d[2] = b;
+                d[3] = 1.0;
             }
-        });
+        };
+        if src_px >= PAR_PIXEL_THRESHOLD {
+            rgba_f32
+                .par_chunks_exact_mut(4)
+                .zip(src.par_chunks_exact(4))
+                .for_each(unpack_premul);
+        } else {
+            rgba_f32
+                .chunks_exact_mut(4)
+                .zip(src.chunks_exact(4))
+                .for_each(unpack_premul);
+        }
+
+        // 2) SIMD `F32x4` Lanczos3 重采样（已显式预乘，设置 `.use_alpha(false)`）
+        let mut dst_img = Image::new(tw, th, PixelType::F32x4);
+        {
+            // SAFETY: `rgba_f32` 为 `Vec<f32>`，4 字节对齐，字节长恰好为 `w * h * 16`，匹配 `PixelType::F32x4`；
+            // 块结束即释放 `src_img` 与 `src_bytes`，早于 `drop(rgba_f32)`。
+            let src_bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(rgba_f32.as_ptr().cast::<u8>(), rgba_f32.len() * 4)
+            };
+            let src_img = ImageRef::new(self.width, self.height, src_bytes, PixelType::F32x4)
+                .map_err(|e| MiaoError::DecodeFailed(format!("HDR 线性源图封装失败: {e}")))?;
+            let mut resizer = Resizer::new();
+            let opts = ResizeOptions::new()
+                .resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3))
+                .use_alpha(false);
+            resizer
+                .resize(&src_img, &mut dst_img, &opts)
+                .map_err(|e| MiaoError::DecodeFailed(format!("HDR 线性 SIMD 缩放失败: {e}")))?;
+        }
+        drop(rgba_f32);
+
+        // 3) 单遍反预乘并重新打包为 `RGBA16F`（零中间 `Vec<f32>` 分配）
+        let dst_bytes = dst_img.into_vec();
+        let has_alpha = any_transparent.load(Ordering::Relaxed);
+        let one_f16 = f16::from_f32(1.0).to_bits();
+        let mut dst = vec![0u16; dst_px * 4];
+        let repack = |(out_px, in_bytes): (&mut [u16], &[u8])| {
+            let mut r = f32::from_ne_bytes([in_bytes[0], in_bytes[1], in_bytes[2], in_bytes[3]]);
+            let mut g = f32::from_ne_bytes([in_bytes[4], in_bytes[5], in_bytes[6], in_bytes[7]]);
+            let mut b = f32::from_ne_bytes([in_bytes[8], in_bytes[9], in_bytes[10], in_bytes[11]]);
+            if has_alpha {
+                let a = f32::from_ne_bytes([in_bytes[12], in_bytes[13], in_bytes[14], in_bytes[15]]).clamp(0.0, 1.0);
+                if a > 1e-5 {
+                    let inv = 1.0 / a;
+                    r *= inv;
+                    g *= inv;
+                    b *= inv;
+                } else {
+                    r = 0.0;
+                    g = 0.0;
+                    b = 0.0;
+                }
+                out_px[3] = f16::from_f32(a).to_bits();
+            } else {
+                out_px[3] = one_f16;
+            }
+            out_px[0] = f16::from_f32(sanitize_f32_for_f16(r)).to_bits();
+            out_px[1] = f16::from_f32(sanitize_f32_for_f16(g)).to_bits();
+            out_px[2] = f16::from_f32(sanitize_f32_for_f16(b)).to_bits();
+        };
+        if dst_px >= PAR_PIXEL_THRESHOLD {
+            dst.par_chunks_exact_mut(4)
+                .zip(dst_bytes.par_chunks_exact(16))
+                .for_each(repack);
+        } else {
+            dst.chunks_exact_mut(4)
+                .zip(dst_bytes.chunks_exact(16))
+                .for_each(repack);
+        }
 
         Ok(Self {
             width: tw,

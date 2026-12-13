@@ -37,7 +37,6 @@ class ImportController : public QObject {
     Q_PROPERTY(double progressRatio READ progressRatio NOTIFY progressChanged)
     Q_PROPERTY(QString currentFile READ currentFile NOTIFY progressChanged)
     Q_PROPERTY(QString lastSummary READ lastSummary NOTIFY progressChanged)
-    Q_PROPERTY(QStringList recentErrors READ recentErrors NOTIFY progressChanged)
 
 public:
     explicit ImportController(QObject* parent);
@@ -81,7 +80,6 @@ public:
     [[nodiscard]] double progressRatio() const noexcept;
     [[nodiscard]] QString currentFile() const { return m_currentFile; }
     [[nodiscard]] QString lastSummary() const { return m_lastSummary; }
-    [[nodiscard]] QStringList recentErrors() const { return m_recentErrors; }
 
 signals:
     void progressChanged();
@@ -123,7 +121,6 @@ private:
     int m_duplicateCount = 0;
     QString m_currentFile;
     QString m_lastSummary;
-    QStringList m_recentErrors;
 
     QStringList m_pendingIndexedPaths;
     QString m_pendingIndexedMode;

@@ -43,7 +43,6 @@ MasonryViewportItem::MasonryViewportItem(QQuickItem* parent) : QQuickItem(parent
         }
         if (!m_lodSettled) {
             m_lodSettled = true;
-            emit lodSettledChanged();
             broadcastActiveCardProp(CardProp::LodSettled, true);
         }
     });
@@ -177,7 +176,6 @@ void MasonryViewportItem::setScrollY(double y) {
     }
     if (m_lodSettled) {
         m_lodSettled = false;
-        emit lodSettledChanged();
         broadcastActiveCardProp(CardProp::LodSettled, false);
     }
     if (m_scrollbarDragging || delta >= 520.0 || velocityPxPerSec >= 2600.0) {
@@ -263,27 +261,6 @@ QVariantMap MasonryViewportItem::cardRect(int itemIndex) const {
             {QStringLiteral("h"), static_cast<double>(c.h)}};
 }
 
-double MasonryViewportItem::runRoundTripDriftCheck(int anchorIndex) {
-    const auto buf = m_buffer;
-    if (!buf || buf->totalCount() == 0) return 0.0;
-    const auto cards = buf->cards();
-    const uint32_t safeIdx =
-        static_cast<uint32_t>(std::clamp(anchorIndex, 0, static_cast<int>(cards.size()) - 1));
-    // 按值拷贝 target，避免 setScrollY 发射信号触发重入替换 m_buffer 导致悬垂引用
-    const LayoutCard target = cards[safeIdx];
-    const double anchorScroll =
-        std::clamp(static_cast<double>(target.y) + m_topPadding - 120.0, 0.0, maxScrollY());
-
-    for (double y : {anchorScroll, maxScrollY(), maxScrollY() * 0.5, 0.0, anchorScroll}) {
-        setScrollY(y);
-    }
-    syncVisibleCards(false);
-
-    const auto it = m_activeCards.constFind(safeIdx);
-    if (it == m_activeCards.cend() || !it.value().item) return -1.0;
-    return std::abs(toLogicalY(it.value().item->y()) - static_cast<double>(target.y));
-}
-
 void MasonryViewportItem::itemChange(ItemChange change, const ItemChangeData& value) {
     QQuickItem::itemChange(change, value);
     if (change == ItemVisibleHasChanged && !value.boolValue) trimFreePool(0);
@@ -322,7 +299,7 @@ void MasonryViewportItem::wheelEvent(QWheelEvent* event) {
     const double dy = !px.isNull() ? -static_cast<double>(px.y())
                                    : (!ang.isNull() ? -static_cast<double>(ang.y()) * 0.9 : 0.0);
     if (dy != 0.0) {
-        scrollBy(dy);
+        setScrollY(m_scrollY + dy);
         event->accept();
     } else {
         event->ignore();
@@ -333,7 +310,6 @@ void MasonryViewportItem::setHoverState(int nextCard) {
     if (nextCard != m_hoveredIndex) {
         updateCardInteractionFlag(std::exchange(m_hoveredIndex, nextCard), CardProp::IsHovered, false);
         updateCardInteractionFlag(m_hoveredIndex, CardProp::IsHovered, true);
-        emit hoveredIndexChanged();
     }
 }
 
@@ -428,22 +404,11 @@ void MasonryViewportItem::syncVisibleCards(bool forceUpdateGeometry) {
         }
     };
 
-    auto emitPoolMetricsIfChanged = [this]() {
-        const int active = static_cast<int>(m_activeCards.size());
-        const int freeSz = static_cast<int>(m_freePool.size());
-        if (active != m_lastReportedActiveCount || freeSz != m_lastReportedFreePoolSize) {
-            m_lastReportedActiveCount = active;
-            m_lastReportedFreePoolSize = freeSz;
-            emit poolMetricsChanged();
-        }
-    };
-
     auto recycleAllActive = [&]() {
         for (auto it = m_activeCards.begin(); it != m_activeCards.end(); ++it) {
             recycleItem(it.value().item);
         }
         m_activeCards.clear();
-        emitPoolMetricsIfChanged();
     };
 
     if (!buf || !idxPtr || !m_cardDelegate || height() <= 0.0) {
@@ -451,8 +416,6 @@ void MasonryViewportItem::syncVisibleCards(bool forceUpdateGeometry) {
         return;
     }
 
-    QElapsedTimer totalTimer;
-    totalTimer.start();
     const auto cards = buf->cards();
     if (m_seenScratch.size() != cards.size()) m_seenScratch.assign(cards.size(), 0);
 
@@ -465,10 +428,7 @@ void MasonryViewportItem::syncVisibleCards(bool forceUpdateGeometry) {
         return;
     }
 
-    QElapsedTimer queryTimer;
-    queryTimer.start();
     idxPtr->queryVisible(cards, std::max(0.0, visTop - effectiveOverscan), yBottom, m_visibleScratch);
-    m_lastQueryUs = static_cast<double>(queryTimer.nsecsElapsed()) / 1000.0;
 
     for (uint32_t idx : m_visibleScratch) m_seenScratch[idx] = 1;
 
@@ -509,9 +469,7 @@ void MasonryViewportItem::syncVisibleCards(bool forceUpdateGeometry) {
         m_seenScratch[idx] = 0;
     }
 
-    m_lastSyncMs = static_cast<double>(totalTimer.nsecsElapsed()) / 1'000'000.0;
     if (m_freePool.size() > 4) m_poolTrimTimer.start();
-    emitPoolMetricsIfChanged();
 }
 
 QQuickItem* MasonryViewportItem::acquireCardItem(const LayoutCard& card) {
@@ -600,9 +558,6 @@ void MasonryViewportItem::trimFreePool(size_t targetSize) {
         delete m_freePool.back();
         m_freePool.pop_back();
     }
-    m_lastReportedActiveCount = static_cast<int>(m_activeCards.size());
-    m_lastReportedFreePoolSize = static_cast<int>(m_freePool.size());
-    emit poolMetricsChanged();
 }
 
 void MasonryViewportItem::releaseAllCards() {
@@ -615,8 +570,6 @@ void MasonryViewportItem::releaseAllCards() {
     m_activeCards.clear();
     for (QQuickItem* item : m_freePool) delete item;
     m_freePool.clear();
-    m_lastReportedActiveCount = 0;
-    m_lastReportedFreePoolSize = 0;
 }
 
 }  // namespace miaopic

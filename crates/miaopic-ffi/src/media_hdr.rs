@@ -4,7 +4,7 @@ use std::ffi::c_char;
 use std::mem::ManuallyDrop;
 use std::ptr;
 
-use miaopic_core::media::{HdrPreviewFrame, Router};
+use miaopic_core::media::{decode_hdr_preview_frame_cancellable, HdrPreviewFrame};
 
 use crate::error::{free_ffi_result, into_c_string, MiaoFfiErrorCode, MiaoFfiResult};
 use crate::ffi_util::{check_volume_offline, req_path};
@@ -102,13 +102,6 @@ pub unsafe extern "C" fn miaopic_ffi_rgba16f_vec_free(ptr: *mut u16, len: usize,
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn miaopic_ffi_rgba16f_free(ptr: *mut u16, len: usize) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        free_rgba16f_vec_buffer(ptr, len, len);
-    }));
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn miaopic_ffi_hdr_image_result_free(result: MiaoFfiHdrImageResult) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         free_ffi_result(result.status);
@@ -158,8 +151,7 @@ pub unsafe extern "C" fn miaopic_media_resolve_hdr_preview_cancellable(
         }
         let _cancel_guard = crate::media::PreviewCancelGuard::register(task_id);
         let cancel_ref = _cancel_guard.as_ref().map(|g| g.flag());
-        let router = Router::new(std::env::temp_dir().join("miaopic-hdr-nocache"));
-        let frame = match router.decode_hdr_preview_frame_cancellable(
+        let frame = match decode_hdr_preview_frame_cancellable(
             &src,
             requested_max_edge,
             raw_linear_develop,

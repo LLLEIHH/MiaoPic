@@ -94,13 +94,17 @@ MediaRegistryState::MediaRegistryState(MediaRegistry* owner)
       m_previewCache(3, 64LL * 1024 * 1024),
       m_hdrPreviewCache(2, 96LL * 1024 * 1024) {}
 
-void MediaRegistryState::markDestroyed() noexcept {
-    m_alive.store(false, std::memory_order_release);
-    const QString msg = QStringLiteral("ERR_CANCELLED: MediaRegistry 已销毁");
+void MediaRegistryState::cancelAllPreviews() noexcept {
+    const QString msg = QStringLiteral("ERR_CANCELLED: 预览请求已取消");
     m_sdrFlights.drainAll(&miaopic_preview_cancel,
                           [&msg](SdrPreviewWaiter& w) { cancelSdr(w, {}, msg); });
     m_hdrFlights.drainAll(&miaopic_preview_cancel,
                           [&msg](HdrPreviewWaiter& w) { cancelHdr(w, msg); });
+}
+
+void MediaRegistryState::markDestroyed() noexcept {
+    m_alive.store(false, std::memory_order_release);
+    cancelAllPreviews();
 }
 
 void MediaRegistryState::dispatchToOwner(std::function<void(MediaRegistry*)> fn) {
@@ -158,6 +162,66 @@ void MediaRegistryState::registerSource(const QString& key, const QString& sourc
     }
 }
 
+void MediaRegistryState::upsertSources(const QVector<QPair<QString, MediaSourceEntry>>& entries) {
+    if (entries.isEmpty()) return;
+
+    // 读锁快速预检：筛选/排序/二次快照若映射未变则零写锁短路，不阻塞并发缩略图工作线程
+    QVector<qsizetype> dirtyIndices;
+    {
+        QReadLocker readLocker(&m_sourceLock);
+        for (qsizetype i = 0; i < entries.size(); ++i) {
+            const auto& [key, next] = entries.at(i);
+            const auto it = m_sources.constFind(key);
+            if (it == m_sources.constEnd()) {
+                dirtyIndices.append(i);
+                continue;
+            }
+            const MediaSourceEntry& prev = it.value();
+            const QString& effectiveHash =
+                (next.fileHash.isEmpty() && prev.sourcePath == next.sourcePath) ? prev.fileHash
+                                                                                : next.fileHash;
+            if (prev.sourcePath != next.sourcePath || prev.forceOffline != next.forceOffline ||
+                prev.fileHash != effectiveHash) {
+                dirtyIndices.append(i);
+            }
+        }
+    }
+    if (dirtyIndices.isEmpty()) return;
+
+    QWriteLocker writeLocker(&m_sourceLock);
+    QStringList evictPreviewKeys;
+    QStringList evictHdrPaths;
+    for (const qsizetype i : dirtyIndices) {
+        const auto& [key, next] = entries.at(i);
+        QString effectiveHash = next.fileHash;
+        QString oldPath;
+        bool changed = false;
+        if (const auto it = m_sources.constFind(key); it != m_sources.constEnd()) {
+            oldPath = it.value().sourcePath;
+            if (effectiveHash.isEmpty() && oldPath == next.sourcePath) {
+                effectiveHash = it.value().fileHash;
+            }
+            if (it.value().sourcePath == next.sourcePath &&
+                it.value().forceOffline == next.forceOffline &&
+                it.value().fileHash == effectiveHash) {
+                continue;
+            }
+            changed = sourceChanged(it.value(), next.sourcePath, effectiveHash, next.forceOffline);
+        }
+        m_sources.insert(key, MediaSourceEntry{next.sourcePath, next.forceOffline, effectiveHash});
+        if (changed) {
+            evictPreviewKeys.append(key);
+            if (!oldPath.isEmpty()) evictHdrPaths.append(oldPath);
+            if (next.sourcePath != oldPath && !next.sourcePath.isEmpty()) {
+                evictHdrPaths.append(next.sourcePath);
+            }
+        }
+    }
+    if (!evictPreviewKeys.isEmpty()) {
+        evictPreviewAndBumpEpoch(evictPreviewKeys, evictHdrPaths);
+    }
+}
+
 void MediaRegistryState::replaceSourcesWithPrefix(const QString& prefix,
                                                   const QHash<QString, MediaSourceEntry>& entries) {
     QWriteLocker locker(&m_sourceLock);
@@ -193,19 +257,6 @@ void MediaRegistryState::replaceSourcesWithPrefix(const QString& prefix,
     }
 }
 
-void MediaRegistryState::clearSources() {
-    {
-        QWriteLocker locker(&m_sourceLock);
-        m_sources.clear();
-        std::lock_guard<std::mutex> previewGuard(m_previewLock);
-        m_previewCache.clear();
-        m_hdrPreviewCache.clear();
-        m_sourceEpoch.fetch_add(1, std::memory_order_release);
-    }
-    QWriteLocker stateLocker(&m_stateLock);
-    m_states.clear();
-}
-
 bool MediaRegistryState::lookupSource(const QString& key, MediaSourceEntry* outEntry) const {
     QReadLocker locker(&m_sourceLock);
     auto it = m_sources.constFind(key);
@@ -219,13 +270,17 @@ bool MediaRegistryState::lookupSource(const QString& key, MediaSourceEntry* outE
 
 void MediaRegistryState::updateState(const QString& key, const QString& kind,
                                      const MediaLoadState& state) {
+    const int listeners = m_stateListenerCount.load(std::memory_order_relaxed);
+    if (!m_stateTrackingEnabled.load(std::memory_order_relaxed) && listeners <= 0) {
+        return;
+    }
     {
         QWriteLocker locker(&m_stateLock);
         const QString sk = kind + QLatin1Char(':') + key;
         if (m_states.size() >= 512 && !m_states.contains(sk)) m_states.clear();
         m_states.insert(sk, state);
     }
-    if (m_stateListenerCount.load(std::memory_order_relaxed) > 0) {
+    if (listeners > 0) {
         dispatchToOwner([key, kind](MediaRegistry* o) { emit o->mediaStateChanged(key, kind); });
     }
 }

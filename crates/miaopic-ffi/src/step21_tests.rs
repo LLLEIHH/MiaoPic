@@ -245,10 +245,25 @@ fn step21_sidecar_exif_ai_permissions_timeout_crash_and_cleanup() {
         .join("sdk")
         .join("examples")
         .join("resolution-tagger-python");
-    if py_example.is_dir() && miaopic_core::plugin::is_runtime_available(miaopic_core::plugin::PluginRuntime::Python) {
+    let canonical_py_sdk = v2_root.join("sdk").join("python").join("miaopic_sdk.py");
+    if py_example.is_dir()
+        && canonical_py_sdk.is_file()
+        && miaopic_core::plugin::is_runtime_available(miaopic_core::plugin::PluginRuntime::Python)
+    {
+        // 模拟打包器将规范单文件 SDK 随示例插件打入待导入目录
+        let staged_py_src = tmp.path().join("staged-resolution-tagger-python");
+        fs::create_dir_all(&staged_py_src).unwrap();
+        for entry in fs::read_dir(&py_example).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_file() {
+                fs::copy(&p, staged_py_src.join(p.file_name().unwrap())).unwrap();
+            }
+        }
+        fs::copy(&canonical_py_sdk, staged_py_src.join("miaopic_sdk.py")).unwrap();
+
         let imported_root = tmp.path().join("imported-user-plugins");
         let inspect_req = json!({
-            "sourcePath": py_example.to_string_lossy(),
+            "sourcePath": staged_py_src.to_string_lossy(),
             "officialDirs": [official_dir.to_string_lossy()],
             "userPluginsDir": imported_root.to_string_lossy(),
             "binDirs": [bin_dir.to_string_lossy()],
@@ -261,7 +276,7 @@ fn step21_sidecar_exif_ai_permissions_timeout_crash_and_cleanup() {
         assert_eq!(sp["entryExistsInSource"], true);
 
         let import_req = json!({
-            "sourcePath": py_example.to_string_lossy(),
+            "sourcePath": staged_py_src.to_string_lossy(),
             "userPluginsDir": imported_root.to_string_lossy(),
             "officialDirs": [official_dir.to_string_lossy()],
             "binDirs": [bin_dir.to_string_lossy()],

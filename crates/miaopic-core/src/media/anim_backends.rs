@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
+use std::sync::Arc;
 
 use gif::{DecodeOptions as GifOptions, DisposalMethod};
 use image_webp::{DecodingError as WebpError, WebPDecoder};
@@ -11,14 +12,14 @@ use png::{BlendOp, ColorType as PngColorType, DisposeOp, Transformations};
 use crate::error::{MiaoError, MiaoResult};
 
 use super::anim::DEFAULT_FRAME_DELAY_MS;
-use super::decode::{validate_decode_dims, DecodedImage};
+use super::decode::{validate_decode_dims, DecodedImage, MAX_DECODE_ALLOC_BYTES};
 
 pub(super) struct RawAnimFrame {
     pub image: DecodedImage,
     pub delay_ms: u32,
     pub frame_index: u32,
     pub frame_count: u32,
-    pub icc: Option<Vec<u8>>,
+    pub icc: Option<Arc<[u8]>>,
 }
 
 pub(super) struct GifStream {
@@ -46,7 +47,7 @@ impl GifStream {
             width: w,
             height: h,
             canvas: vec![0u8; px * 4],
-            prev_canvas: vec![0u8; px * 4],
+            prev_canvas: Vec::new(),
             pending_dispose: DisposalMethod::Any,
             prev_rect: (0, 0, w, h),
             frame_index: 0,
@@ -56,7 +57,11 @@ impl GifStream {
     pub(super) fn next_frame(&mut self) -> MiaoResult<Option<RawAnimFrame>> {
         match self.pending_dispose {
             DisposalMethod::Background => clear_rect(&mut self.canvas, self.width, self.prev_rect),
-            DisposalMethod::Previous => self.canvas.copy_from_slice(&self.prev_canvas),
+            DisposalMethod::Previous => {
+                if self.prev_canvas.len() == self.canvas.len() {
+                    self.canvas.copy_from_slice(&self.prev_canvas);
+                }
+            }
             DisposalMethod::Any | DisposalMethod::Keep => {}
         }
         let Some(frame) = self
@@ -67,6 +72,9 @@ impl GifStream {
             return Ok(None);
         };
         if frame.dispose == DisposalMethod::Previous {
+            if self.prev_canvas.len() != self.canvas.len() {
+                self.prev_canvas.resize(self.canvas.len(), 0);
+            }
             self.prev_canvas.copy_from_slice(&self.canvas);
         }
         let rect = (
@@ -95,9 +103,13 @@ pub(super) struct ApngStream {
     width: u32,
     height: u32,
     frame_count: u32,
-    icc: Option<Vec<u8>>,
+    icc: Option<Arc<[u8]>>,
     canvas: Vec<u8>,
     prev_canvas: Vec<u8>,
+    /// 跨帧复用的原始 PNG 帧解码暂存缓冲（消除每帧全帧 `Vec<u8>` 分配）
+    raw_buf: Vec<u8>,
+    /// 跨帧复用的非 RGBA 通道展开暂存缓冲
+    rgba_scratch: Vec<u8>,
     pending_dispose: DisposeOp,
     prev_rect: (u32, u32, u32, u32),
     frame_index: u32,
@@ -107,14 +119,36 @@ impl ApngStream {
     pub(super) fn open(path: &Path) -> MiaoResult<Self> {
         let mut dec = png::Decoder::new(BufReader::new(File::open(path)?));
         dec.set_transformations(Transformations::EXPAND | Transformations::STRIP_16);
-        let reader = dec
+        let mut reader = dec
             .read_info()
             .map_err(|e| MiaoError::DecodeFailed(format!("打开 APNG 流失败: {e}")))?;
-        let info = reader.info();
-        let (w, h) = (info.width, info.height);
+        let (w, h, frame_count, skip_static_idat, icc) = {
+            let info = reader.info();
+            let (fc, skip_idat) = match info.animation_control() {
+                Some(ac) => (ac.num_frames, info.frame_control().is_none()),
+                None => (1, false),
+            };
+            (
+                info.width,
+                info.height,
+                fc,
+                skip_idat,
+                info.icc_profile.as_ref().map(|c| Arc::<[u8]>::from(&c[..])),
+            )
+        };
         let px = validate_decode_dims(w, h, "APNG 动图")?;
-        let frame_count = info.animation_control().map_or(1, |ac| ac.num_frames);
-        let icc = info.icc_profile.as_ref().map(|c| c.to_vec());
+        let init_buf_len = reader.output_buffer_size().unwrap_or(0);
+        if init_buf_len > MAX_DECODE_ALLOC_BYTES {
+            return Err(MiaoError::DecodeFailed(format!(
+                "APNG 帧缓冲超限：{init_buf_len} > {MAX_DECODE_ALLOC_BYTES}"
+            )));
+        }
+        if skip_static_idat && frame_count > 0 {
+            // acTL 存在但 IDAT 前无 fcTL：IDAT 为非动画静态回退帧，跳过以对齐首个 fcTL + fdAT 动画帧
+            reader
+                .next_frame_info()
+                .map_err(|e| MiaoError::DecodeFailed(format!("跳过 APNG 静态回退 IDAT 失败: {e}")))?;
+        }
         Ok(Self {
             reader,
             width: w,
@@ -122,7 +156,9 @@ impl ApngStream {
             frame_count,
             icc,
             canvas: vec![0u8; px * 4],
-            prev_canvas: vec![0u8; px * 4],
+            prev_canvas: Vec::new(),
+            raw_buf: Vec::with_capacity(init_buf_len),
+            rgba_scratch: Vec::new(),
             pending_dispose: DisposeOp::None,
             prev_rect: (0, 0, w, h),
             frame_index: 0,
@@ -135,14 +171,23 @@ impl ApngStream {
         }
         match self.pending_dispose {
             DisposeOp::Background => clear_rect(&mut self.canvas, self.width, self.prev_rect),
-            DisposeOp::Previous => self.canvas.copy_from_slice(&self.prev_canvas),
+            DisposeOp::Previous => {
+                if self.prev_canvas.len() == self.canvas.len() {
+                    self.canvas.copy_from_slice(&self.prev_canvas);
+                }
+            }
             DisposeOp::None => {}
         }
         let Some(buf_len) = self.reader.output_buffer_size() else {
             return Ok(None);
         };
-        let mut raw = vec![0u8; buf_len];
-        let Ok(out_info) = self.reader.next_frame(&mut raw) else {
+        if buf_len > MAX_DECODE_ALLOC_BYTES {
+            return Err(MiaoError::DecodeFailed(format!(
+                "APNG 帧缓冲超限：{buf_len} > {MAX_DECODE_ALLOC_BYTES}"
+            )));
+        }
+        self.raw_buf.resize(buf_len, 0);
+        let Ok(out_info) = self.reader.next_frame(&mut self.raw_buf) else {
             return Ok(None);
         };
         let (fx, fy, fw, fh, dispose, blend, delay_ms) = match self.reader.info().frame_control() {
@@ -154,11 +199,19 @@ impl ApngStream {
             None => (0, 0, out_info.width, out_info.height, DisposeOp::None, BlendOp::Source, DEFAULT_FRAME_DELAY_MS),
         };
         if dispose == DisposeOp::Previous {
+            if self.prev_canvas.len() != self.canvas.len() {
+                self.prev_canvas.resize(self.canvas.len(), 0);
+            }
             self.prev_canvas.copy_from_slice(&self.canvas);
         }
-        let frame_rgba = expand_png_frame_to_rgba(&raw[..out_info.buffer_size()], out_info.color_type);
+        let used = out_info.buffer_size();
         let rect = (fx, fy, fw, fh);
-        blit_rgba_over(&mut self.canvas, self.width, self.height, &frame_rgba, rect, blend == BlendOp::Over);
+        if out_info.color_type == PngColorType::Rgba {
+            blit_rgba_over(&mut self.canvas, self.width, self.height, &self.raw_buf[..used], rect, blend == BlendOp::Over);
+        } else {
+            expand_png_frame_into(&self.raw_buf[..used], out_info.color_type, &mut self.rgba_scratch);
+            blit_rgba_over(&mut self.canvas, self.width, self.height, &self.rgba_scratch, rect, blend == BlendOp::Over);
+        }
         self.pending_dispose = dispose;
         self.prev_rect = rect;
         let idx = self.frame_index;
@@ -168,7 +221,7 @@ impl ApngStream {
             delay_ms,
             frame_index: idx,
             frame_count: self.frame_count,
-            icc: self.icc.clone(),
+            icc: self.icc.as_ref().map(Arc::clone),
         }))
     }
 }
@@ -179,7 +232,7 @@ pub(super) struct WebpStream {
     height: u32,
     has_alpha: bool,
     frame_count: u32,
-    icc: Option<Vec<u8>>,
+    icc: Option<Arc<[u8]>>,
     frame_buf: Vec<u8>,
     frame_index: u32,
 }
@@ -195,10 +248,19 @@ impl WebpStream {
         }
         let has_alpha = dec.has_alpha();
         let frame_count = dec.num_frames();
-        let icc = dec.icc_profile().ok().flatten();
+        let icc = dec
+            .icc_profile()
+            .ok()
+            .flatten()
+            .map(|v| Arc::<[u8]>::from(v.into_boxed_slice()));
         let buf_len = dec
             .output_buffer_size()
             .ok_or_else(|| MiaoError::DecodeFailed("WebP 动图帧缓冲大小溢出".into()))?;
+        if buf_len > MAX_DECODE_ALLOC_BYTES {
+            return Err(MiaoError::DecodeFailed(format!(
+                "WebP 动图帧缓冲超限：{buf_len} > {MAX_DECODE_ALLOC_BYTES}"
+            )));
+        }
         Ok(Self {
             decoder: dec,
             width: w,
@@ -217,9 +279,12 @@ impl WebpStream {
                 let rgba = if self.has_alpha {
                     self.frame_buf.clone()
                 } else {
-                    let mut out = Vec::with_capacity((self.width as usize) * (self.height as usize) * 4);
-                    for rgb in self.frame_buf.chunks_exact(3) {
-                        out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                    let px = (self.width as usize) * (self.height as usize);
+                    let mut out = vec![255u8; px * 4];
+                    for (dst, rgb) in out.chunks_exact_mut(4).zip(self.frame_buf.chunks_exact(3)) {
+                        dst[0] = rgb[0];
+                        dst[1] = rgb[1];
+                        dst[2] = rgb[2];
                     }
                     out
                 };
@@ -230,7 +295,7 @@ impl WebpStream {
                     delay_ms,
                     frame_index: idx,
                     frame_count: self.frame_count,
-                    icc: self.icc.clone(),
+                    icc: self.icc.as_ref().map(Arc::clone),
                 }))
             }
             Err(WebpError::NoMoreFrames) => Ok(None),
@@ -242,11 +307,21 @@ impl WebpStream {
 fn clear_rect(canvas: &mut [u8], cw: u32, rect: (u32, u32, u32, u32)) {
     let (rx, ry, rw, rh) = rect;
     let cw_u = cw as usize;
+    if cw_u == 0 || rw == 0 || rh == 0 {
+        return;
+    }
     let ch_u = canvas.len() / (cw_u * 4);
-    for y in (ry as usize)..((ry + rh) as usize).min(ch_u) {
-        let start = (y * cw_u + (rx as usize).min(cw_u)) * 4;
-        let end = (y * cw_u + ((rx + rw) as usize).min(cw_u)) * 4;
-        if start < end {
+    let y_start = (ry as usize).min(ch_u);
+    let y_end = (ry as usize).saturating_add(rh as usize).min(ch_u);
+    let x_start = (rx as usize).min(cw_u);
+    let x_end = (rx as usize).saturating_add(rw as usize).min(cw_u);
+    if x_start >= x_end {
+        return;
+    }
+    for y in y_start..y_end {
+        let start = (y * cw_u + x_start) * 4;
+        let end = (y * cw_u + x_end) * 4;
+        if end <= canvas.len() && start < end {
             canvas[start..end].fill(0);
         }
     }
@@ -295,29 +370,27 @@ fn blit_rgba_over(
     }
 }
 
-fn expand_png_frame_to_rgba(raw: &[u8], ct: PngColorType) -> Vec<u8> {
+fn expand_png_frame_into(raw: &[u8], ct: PngColorType, out: &mut Vec<u8>) {
+    out.clear();
     match ct {
-        PngColorType::Rgba => raw.to_vec(),
+        PngColorType::Rgba => out.extend_from_slice(raw),
         PngColorType::Rgb => {
-            let mut out = Vec::with_capacity(raw.len() / 3 * 4);
+            out.reserve(raw.len() / 3 * 4);
             for p in raw.chunks_exact(3) {
                 out.extend_from_slice(&[p[0], p[1], p[2], 255]);
             }
-            out
         }
         PngColorType::GrayscaleAlpha => {
-            let mut out = Vec::with_capacity(raw.len() * 2);
+            out.reserve(raw.len() * 2);
             for p in raw.chunks_exact(2) {
                 out.extend_from_slice(&[p[0], p[0], p[0], p[1]]);
             }
-            out
         }
         _ => {
-            let mut out = Vec::with_capacity(raw.len() * 4);
+            out.reserve(raw.len() * 4);
             for &g in raw {
                 out.extend_from_slice(&[g, g, g, 255]);
             }
-            out
         }
     }
 }

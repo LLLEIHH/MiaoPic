@@ -264,6 +264,7 @@ def cmd_pack(args: argparse.Namespace) -> int:
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     file_count = 0
+    packed_names: Set[str] = set()
     with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for root, dirs, files in os.walk(plugin_dir):
             dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
@@ -271,8 +272,20 @@ def cmd_pack(args: argparse.Namespace) -> int:
                 if fname not in SKIP_FILES and not fname.endswith(".mplugin"):
                     fpath = Path(root) / fname
                     if fpath.resolve() != out_path:
-                        zf.write(fpath, fpath.relative_to(plugin_dir).as_posix())
+                        rel = fpath.relative_to(plugin_dir).as_posix()
+                        zf.write(fpath, rel)
+                        packed_names.add(rel.lower())
                         file_count += 1
+        main = str(manifest.get("main", "")).lower()
+        rt = manifest.get("runtime") or (
+            "python" if main.endswith(".py") else "node" if main.endswith((".js", ".mjs", ".cjs")) else "native"
+        )
+        sdk_bundle = {"python": ("python", "miaopic_sdk.py"), "node": ("node", "miaopic-sdk.mjs")}.get(rt)
+        if sdk_bundle and sdk_bundle[1].lower() not in packed_names:
+            canon_sdk = SDK_ROOT / sdk_bundle[0] / sdk_bundle[1]
+            if canon_sdk.is_file():
+                zf.write(canon_sdk, sdk_bundle[1])
+                file_count += 1
     print(f"[OK] 已打包 {file_count} 个文件 -> {out_path} ({out_path.stat().st_size / 1024.0:.1f} KB)")
     return 0
 

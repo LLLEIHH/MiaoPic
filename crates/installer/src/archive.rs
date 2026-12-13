@@ -13,8 +13,10 @@ use std::time::{Duration, Instant};
 use crc32fast::Hasher as Crc32Hasher;
 use flate2::read::DeflateDecoder;
 
+#[cfg(any(feature = "dev-tools", test))]
 #[path = "archive_pack.rs"]
 mod pack;
+#[cfg(any(feature = "dev-tools", test))]
 pub use pack::pack_installer;
 
 const TRAILER_MAGIC: &[u8; 16] = b"MIAOPIC_PKG_V1\0\0";
@@ -38,6 +40,8 @@ pub struct ArchiveTrailer {
     pub payload_crc32: u32,
 }
 
+#[cfg(any(feature = "dev-tools", test))]
+#[cfg_attr(not(feature = "dev-tools"), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub struct PackStats {
     pub stub_bytes: u64,
@@ -343,7 +347,12 @@ fn prune_obsolete_files_on_upgrade(
         }
     }
 
-    candidate_dirs.sort_by_key(|a| std::cmp::Reverse(a.components().count()));
+    candidate_dirs.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| a.cmp(b))
+    });
     candidate_dirs.dedup();
     for sub in candidate_dirs {
         let _ = fs::remove_dir(&sub);
@@ -457,9 +466,26 @@ pub fn read_install_manifest(dir: &Path) -> Option<Vec<String>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// 运行中的卸载器进程自身可能加载同目录 MSVC CRT DLL，若删除被锁交由退出后延迟清理脚本处理。
+const DEFERRED_SELF_CLEANUP_FILES: &[&str] = &[
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+    "msvcp140.dll",
+    "msvcp140_1.dll",
+    "msvcp140_2.dll",
+];
+
+fn is_deferred_self_cleanup(rel: &str) -> bool {
+    let norm = normalize_manifest_key(rel);
+    DEFERRED_SELF_CLEANUP_FILES.contains(&norm.as_str())
+}
+
 /// 按 `install-manifest.json` 精准卸载已安装文件并仅移除变空的子目录（绝不盲目递归删除用户目录）。
+///
+/// 若存在被占用（如 `MiaoPic.exe` 仍在运行）或无权删除的程序文件，返回包含文件清单的明确错误，绝不静默报成功。
 pub fn uninstall_by_manifest(dir: &Path) -> Result<usize, String> {
     let mut removed_files = 0usize;
+    let mut failed_files: Vec<String> = Vec::new();
     let mut candidate_dirs: Vec<PathBuf> = Vec::new();
 
     if let Some(manifest_files) = read_install_manifest(dir) {
@@ -471,8 +497,13 @@ pub fn uninstall_by_manifest(dir: &Path) -> Result<usize, String> {
                 continue;
             };
             let target = dir.join(&clean_rel);
-            if target.is_file() && fs::remove_file(&target).is_ok() {
-                removed_files += 1;
+            if target.is_file() {
+                match fs::remove_file(&target) {
+                    Ok(()) => removed_files += 1,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) if is_deferred_self_cleanup(&rel) => {}
+                    Err(e) => failed_files.push(format!("{rel} ({e})")),
+                }
             }
             let mut cur = target.parent();
             while let Some(p) = cur {
@@ -487,16 +518,41 @@ pub fn uninstall_by_manifest(dir: &Path) -> Result<usize, String> {
         // 历史版本无清单兜底：严禁 remove_dir_all，仅移除已知核心程序文件
         for name in ["MiaoPic.exe", "miaopic_ffi.dll", "miaopic-plugin-sidecar.exe", "qt.conf"] {
             let p = dir.join(name);
-            if p.is_file() && fs::remove_file(&p).is_ok() {
-                removed_files += 1;
+            if p.is_file() {
+                match fs::remove_file(&p) {
+                    Ok(()) => removed_files += 1,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => failed_files.push(format!("{name} ({e})")),
+                }
             }
         }
     }
 
-    candidate_dirs.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
+    candidate_dirs.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| a.cmp(b))
+    });
     candidate_dirs.dedup();
     for sub in candidate_dirs {
         let _ = fs::remove_dir(&sub);
     }
+
+    if !failed_files.is_empty() {
+        let preview: Vec<&str> = failed_files.iter().take(5).map(String::as_str).collect();
+        let more = if failed_files.len() > 5 {
+            format!("\n... 另有 {} 个文件未能删除", failed_files.len() - 5)
+        } else {
+            String::new()
+        };
+        return Err(format!(
+            "以下 {} 个程序文件正被占用或无权限删除（请先完全退出 MiaoPic 后点击「返回重试」）：\n{}{}",
+            failed_files.len(),
+            preview.join("\n"),
+            more
+        ));
+    }
+
     Ok(removed_files)
 }

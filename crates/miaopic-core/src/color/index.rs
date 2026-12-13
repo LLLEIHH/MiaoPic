@@ -259,24 +259,18 @@ fn cache_store() -> &'static Mutex<ColorCacheState> {
 static GLOBAL_GEN: AtomicU64 = AtomicU64::new(1);
 
 fn db_file_key(conn: &Connection) -> Option<String> {
-    let mut stmt = conn.prepare("PRAGMA database_list").ok()?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
-        .ok()?;
-    let found = rows
-        .flatten()
-        .find(|(name, _)| name == "main")
-        .and_then(|(_, path)| {
-            let trimmed = path.trim();
-            (!trimmed.is_empty() && trimmed != ":memory:")
-                .then(|| normalize_path_key(Path::new(trimmed)))
-        });
-    found
+    // 直接通过 `sqlite3_db_filename` C API 获取主库路径，免除每次检索执行未缓存 `PRAGMA database_list`
+    let trimmed = conn.path()?.trim();
+    (!trimmed.is_empty() && trimmed != ":memory:").then(|| normalize_path_key(Path::new(trimmed)))
 }
 
 fn conn_state_token(conn: &Connection) -> (usize, i64, u64) {
     let ptr = (conn as *const Connection) as usize;
-    let data_ver = conn.query_row("PRAGMA data_version", [], |r| r.get(0)).unwrap_or(0);
+    let data_ver = conn
+        .prepare_cached("PRAGMA data_version")
+        .ok()
+        .and_then(|mut s| s.query_row([], |r| r.get(0)).ok())
+        .unwrap_or(0);
     (ptr, data_ver, conn.total_changes())
 }
 

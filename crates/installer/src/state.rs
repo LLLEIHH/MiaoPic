@@ -83,6 +83,7 @@ pub const FEATURE_SLIDES: &[FeatureSlide] = &[
 
 pub struct InstallerState {
     pub page: Page,
+    pub is_uninstall: bool,
     pub install_dir: PathBuf,
     pub create_desktop: bool,
     pub create_start_menu: bool,
@@ -106,6 +107,7 @@ impl InstallerState {
     pub fn new_install(install_dir: PathBuf, free_space_bytes: Option<u64>, required_bytes: u64) -> Self {
         Self {
             page: Page::Welcome,
+            is_uninstall: false,
             install_dir,
             create_desktop: true,
             create_start_menu: true,
@@ -129,6 +131,7 @@ impl InstallerState {
     pub fn new_uninstall(install_dir: PathBuf) -> Self {
         let mut s = Self::new_install(install_dir, None, 0);
         s.page = Page::UninstallConfirm;
+        s.is_uninstall = true;
         s.current_file = "等待确认卸载...".into();
         s
     }

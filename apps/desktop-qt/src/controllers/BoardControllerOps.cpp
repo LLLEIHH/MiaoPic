@@ -1,6 +1,8 @@
 #include "controllers/BoardController.h"
 
 #include <QJsonObject>
+#include <QPair>
+#include <QVector>
 
 #include <algorithm>
 #include <cmath>
@@ -11,10 +13,59 @@
 
 namespace miaopic {
 
-QString BoardController::nextLocalTopZ() const {
+QString BoardController::currentMaxZ() const {
     QString maxZ;
     for (const BoardNodeItemData& n : m_nodes) {
         if (n.zIndex > maxZ) maxZ = n.zIndex;
+    }
+    return maxZ;
+}
+
+QString BoardController::nextFractionalZAfter(const QString& prevZ) {
+    static constexpr char kDigits[] =
+        "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    static constexpr int kBase = 62;
+    static constexpr int kMaxDigit = kBase - 1;
+    static constexpr int kMidDigit = kBase / 2;  // 'V'
+    static constexpr qsizetype kInitialLen = 4;
+    static constexpr qsizetype kMaxLen = 64;
+
+    auto digitIndex = [](QChar ch) noexcept -> int {
+        const ushort u = ch.unicode();
+        if (u >= u'0' && u <= u'9') return static_cast<int>(u - u'0');
+        if (u >= u'A' && u <= u'Z') return static_cast<int>(u - u'A' + 10);
+        if (u >= u'a' && u <= u'z') return static_cast<int>(u - u'a' + 36);
+        return -1;
+    };
+
+    if (prevZ.isEmpty()) {
+        return QString(kInitialLen, QLatin1Char(kDigits[kMidDigit]));
+    }
+    if (prevZ.size() > kMaxLen) return {};
+    for (const QChar ch : prevZ) {
+        if (digitIndex(ch) < 0) return {};
+    }
+    for (qsizetype i = prevZ.size() - 1; i >= 0; --i) {
+        const int d = digitIndex(prevZ.at(i));
+        if (d < kMaxDigit) {
+            QString out = prevZ.left(i);
+            out.append(QLatin1Char(kDigits[(d + kMaxDigit) / 2]));
+            if (out > prevZ) return out;
+            out.chop(1);
+            out.append(QLatin1Char(kDigits[kMaxDigit]));
+            if (out > prevZ) return out;
+        }
+    }
+    if (prevZ.size() < kMaxLen) {
+        return prevZ + QLatin1Char(kDigits[kMidDigit]);
+    }
+    return {};
+}
+
+QString BoardController::nextLocalTopZ() const {
+    const QString maxZ = currentMaxZ();
+    if (const QString local = nextFractionalZAfter(maxZ); !local.isEmpty()) {
+        return local;
     }
     const QJsonObject req{{QStringLiteral("op"), QStringLiteral("next_top_z")},
                           {QStringLiteral("mode"), maxZ}};
@@ -25,7 +76,7 @@ QString BoardController::nextLocalTopZ() const {
             JsonUtil::parseObject(res.payloadJsonUtf8).value(QStringLiteral("zIndex")).toString();
         if (!z.isEmpty()) return z;
     }
-    return maxZ.isEmpty() ? QStringLiteral("a0") : (maxZ + QStringLiteral("V"));
+    return maxZ.isEmpty() ? QStringLiteral("VVVV") : (maxZ + QStringLiteral("V"));
 }
 
 QString BoardController::addSimpleNode(const QString& nodeType, const QString& propKey,
@@ -76,6 +127,8 @@ void BoardController::addImageNodes(const QStringList& assetIds, double worldX, 
     if (!m_boardOpen || assetIds.isEmpty() || !ensureWritable(QStringLiteral("addImages"))) return;
     BoardUndoEntry u;
     QStringList created;
+    created.reserve(assetIds.size());
+    QString topZ = currentMaxZ();
     int col = 0;
     for (const QString& aid : assetIds) {
         const QVariantMap meta =
@@ -101,7 +154,9 @@ void BoardController::addImageNodes(const QStringList& assetIds, double worldX, 
         }
         n.width = initW;
         n.height = initH;
-        n.zIndex = nextLocalTopZ();
+        topZ = nextFractionalZAfter(topZ);
+        if (topZ.isEmpty()) topZ = nextLocalTopZ();
+        n.zIndex = topZ;
         n.assetFileName = meta.value(QStringLiteral("fileName")).toString();
         n.assetExt = meta.value(QStringLiteral("ext")).toString();
         n.assetAbsPath = meta.value(QStringLiteral("absPath")).toString();
@@ -153,7 +208,23 @@ void BoardController::deleteSelectedNodes() {
     if (!m_boardOpen || m_selectedIds.isEmpty() || !ensureWritable(QStringLiteral("deleteNodes"))) {
         return;
     }
-    const QSet<QString> toRemove(m_selectedIds.begin(), m_selectedIds.end());
+    QSet<QString> toRemove;
+    int lockedSkipped = 0;
+    for (const QString& id : m_selectedIds) {
+        if (findNodeIndex(id) < 0) continue;
+        if (isNodeEffectivelyLocked(id)) {
+            ++lockedSkipped;
+            continue;
+        }
+        toRemove.insert(id);
+    }
+    if (toRemove.isEmpty()) {
+        if (lockedSkipped > 0) {
+            showToast(QStringLiteral("所选节点已锁定，无法删除"), QStringLiteral("info"));
+        }
+        return;
+    }
+
     BoardUndoEntry u;
     for (const BoardNodeItemData& n : m_nodes) {
         if (toRemove.contains(n.id)) {
@@ -181,10 +252,13 @@ void BoardController::deleteSelectedNodes() {
     }
     if (!u.deletedIds.isEmpty()) m_dirty.nodeCount = true;
     pushUndo(std::move(u));
-    m_selectedIds.clear();
+    m_selectedIds.removeIf([&](const QString& id) { return toRemove.contains(id); });
     rebuildNodesVariant();
     emit selectionChanged();
     flushDirtyPatch();
+    if (lockedSkipped > 0) {
+        showToast(QStringLiteral("已跳过 %1 个已锁定节点").arg(lockedSkipped), QStringLiteral("info"));
+    }
 }
 
 void BoardController::beginTransform(const QStringList& nodeIds) {
@@ -252,8 +326,11 @@ void BoardController::setNodeRectInMemory(const QString& nodeId, double newWx, d
     markDirtyUpsert(n.id);
     QVector<int> affectedRows{idx};
     if (n.nodeType == QStringLiteral("frame")) {
-        for (size_t i = 0; i < m_nodes.size(); ++i) {
-            if (m_nodes[i].parentId == n.id) affectedRows.append(static_cast<int>(i));
+        for (const QString& descId : collectDescendantIds(n.id)) {
+            const int dIdx = findNodeIndex(descId);
+            if (dIdx >= 0 && !affectedRows.contains(dIdx)) {
+                affectedRows.append(dIdx);
+            }
         }
     }
     patchNodesGeometryInPlace(affectedRows);
@@ -265,10 +342,20 @@ void BoardController::finishTransform(bool tryAutoReparent) {
         flushDirtyPatch();
         return;
     }
-    // 拖拽结束后自动检测非 Frame 节点是否拖入/拖出小画板（保持世界坐标不变）
+    // 拖拽结束后自动检测非 Frame 未锁定节点是否拖入/拖出未锁定的小画板（保持世界坐标不变，循环末单次重排同步）
     if (tryAutoReparent) {
+        QVector<QPair<QString, QRectF>> unlockedFrames;
+        for (const BoardNodeItemData& cand : m_nodes) {
+            if (cand.nodeType != QStringLiteral("frame")) continue;
+            if (isNodeEffectivelyLocked(cand.id)) continue;
+            const QPointF fw = computeWorldPos(cand.id);
+            unlockedFrames.append({cand.id, QRectF(fw.x(), fw.y(), cand.width, cand.height)});
+        }
+
+        bool anyReparented = false;
         const QList<QString> movedIds = m_transformBefore.keys();
         for (const QString& id : movedIds) {
+            if (isNodeEffectivelyLocked(id)) continue;
             const int idx = findNodeIndex(id);
             if (idx < 0) continue;
             const BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
@@ -276,14 +363,19 @@ void BoardController::finishTransform(bool tryAutoReparent) {
             const QPointF w = computeWorldPos(id);
             const QPointF center(w.x() + n.width * 0.5, w.y() + n.height * 0.5);
             QString hitFrameId;
-            for (const BoardNodeItemData& cand : m_nodes) {
-                if (cand.nodeType != QStringLiteral("frame") || cand.id == id) continue;
-                const QPointF fw = computeWorldPos(cand.id);
-                if (QRectF(fw.x(), fw.y(), cand.width, cand.height).contains(center)) {
-                    hitFrameId = cand.id;
+            for (const auto& [frameId, frameRect] : unlockedFrames) {
+                if (frameId != id && frameRect.contains(center)) {
+                    hitFrameId = frameId;
                 }
             }
-            if (hitFrameId != n.parentId) reparentNode(id, hitFrameId);
+            if (hitFrameId != n.parentId) {
+                if (reparentNodeInternal(id, hitFrameId, false, false, true)) {
+                    anyReparented = true;
+                }
+            }
+        }
+        if (anyReparented) {
+            rebuildNodesVariant();
         }
     }
 

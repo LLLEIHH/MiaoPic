@@ -1,6 +1,7 @@
 //! 白板单事务增量落库（`commit_patch`）。
 
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -46,6 +47,8 @@ pub fn commit_patch(conn: &mut Connection, board_id: &str, patch: &BoardPatch) -
         tx.execute("UPDATE boards SET updated_at = ?1 WHERE id = ?2", params![now, board_id])?;
     }
 
+    lift_orphaned_children_before_delete(&tx, board_id, &patch.delete_ids, &patch.upserts, now)?;
+
     for del_id in &patch.delete_ids {
         delete_node_fts_in_board(&tx, board_id, del_id)?;
         tx.execute(
@@ -54,12 +57,8 @@ pub fn commit_patch(conn: &mut Connection, board_id: &str, patch: &BoardPatch) -
         )?;
     }
 
-    // 父节点 / Frame 优先写入，确保同批次创建 Frame + 子节点不违反 FK
-    let mut ordered: Vec<&BoardNodeUpsert> = patch.upserts.iter().collect();
-    ordered.sort_by_key(|u| (
-        !matches!(u.node_type, Some(BoardNodeType::Frame)),
-        matches!(u.parent_id, Some(Some(_))),
-    ));
+    // 完整拓扑排序：任意深度的嵌套 Frame（含省略 node_type 的部分更新）均严格先父后子落库
+    let ordered = topo_sort_upserts(&patch.upserts);
 
     for up in ordered {
         apply_upsert(&tx, board_id, up, now)?;
@@ -67,6 +66,145 @@ pub fn commit_patch(conn: &mut Connection, board_id: &str, patch: &BoardPatch) -
 
     tx.commit()?;
     Ok(())
+}
+
+/// 删除 Frame 前，将未被同批删除且未被 `upserts` 重新挂靠的存活子节点提升为世界坐标，
+/// 防止外键 `ON DELETE SET NULL` 将其局部坐标误当作世界坐标瞬移至 `(0, 0)` 附近。
+fn lift_orphaned_children_before_delete(
+    tx: &Connection,
+    board_id: &str,
+    delete_ids: &[String],
+    upserts: &[BoardNodeUpsert],
+    now: i64,
+) -> MiaoResult<()> {
+    if delete_ids.is_empty() {
+        return Ok(());
+    }
+    let delete_set: HashSet<&str> = delete_ids.iter().map(String::as_str).collect();
+    let reparented_set: HashSet<&str> = upserts
+        .iter()
+        .filter(|u| u.parent_id.is_some())
+        .map(|u| u.id.as_str())
+        .collect();
+
+    let all_nodes: HashMap<String, (Option<String>, f64, f64)> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT id, parent_id, x, y FROM board_nodes WHERE board_id = ?1",
+        )?;
+        let rows = stmt.query_map([board_id], |r| {
+            Ok((r.get::<_, String>(0)?, (r.get::<_, Option<String>>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?)))
+        })?
+        .collect::<Result<_, _>>()?;
+        rows
+    };
+
+    let mut to_lift: Vec<(&str, f64, f64)> = Vec::new();
+    for (id, (parent_id, _, _)) in &all_nodes {
+        if delete_set.contains(id.as_str()) || reparented_set.contains(id.as_str()) {
+            continue;
+        }
+        let Some(pid) = parent_id.as_deref() else {
+            continue;
+        };
+        if !delete_set.contains(pid) {
+            continue;
+        }
+        // 沿父链累加至根画布，得到精准世界坐标（支持多层嵌套 Frame 被删）
+        let (mut wx, mut wy) = (0.0, 0.0);
+        let mut cur = Some(id.as_str());
+        let mut visited = HashSet::new();
+        while let Some(cid) = cur {
+            if !visited.insert(cid) {
+                break;
+            }
+            let Some((next_p, x, y)) = all_nodes.get(cid) else {
+                break;
+            };
+            wx += x;
+            wy += y;
+            cur = next_p.as_deref();
+        }
+        to_lift.push((id.as_str(), wx, wy));
+    }
+
+    if !to_lift.is_empty() {
+        let mut upd = tx.prepare_cached(
+            "UPDATE board_nodes SET parent_id = NULL, x = ?1, y = ?2, updated_at = ?3
+             WHERE board_id = ?4 AND id = ?5",
+        )?;
+        for (id, wx, wy) in to_lift {
+            upd.execute(params![wx, wy, now, board_id, id])?;
+        }
+    }
+    Ok(())
+}
+
+/// 按 `parent_id` 依赖对同批 `upserts` 执行稳定 Kahn 拓扑排序（最小堆保持无约束项的原序）。
+fn topo_sort_upserts(upserts: &[BoardNodeUpsert]) -> Vec<&BoardNodeUpsert> {
+    let n = upserts.len();
+    if n <= 1 {
+        return upserts.iter().collect();
+    }
+
+    let mut positions_by_id: HashMap<&str, Vec<usize>> = HashMap::with_capacity(n);
+    for (i, up) in upserts.iter().enumerate() {
+        positions_by_id.entry(up.id.as_str()).or_default().push(i);
+    }
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut in_deg: Vec<usize> = vec![0; n];
+
+    // 同一节点在单批出现多次时保持输入先后顺序
+    for indices in positions_by_id.values() {
+        for pair in indices.windows(2) {
+            adj[pair[0]].push(pair[1]);
+            in_deg[pair[1]] += 1;
+        }
+    }
+
+    // 父节点更新必须先于子节点写入
+    for (i, up) in upserts.iter().enumerate() {
+        if let Some(Some(pid)) = up.parent_id.as_ref() {
+            if pid.as_str() != up.id.as_str() {
+                if let Some(parent_indices) = positions_by_id.get(pid.as_str()) {
+                    for &p_idx in parent_indices {
+                        adj[p_idx].push(i);
+                        in_deg[i] += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut ready = BinaryHeap::new();
+    for (i, &deg) in in_deg.iter().enumerate() {
+        if deg == 0 {
+            ready.push(Reverse(i));
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(n);
+    let mut emitted = vec![false; n];
+    while let Some(Reverse(u)) = ready.pop() {
+        emitted[u] = true;
+        ordered.push(&upserts[u]);
+        for &v in &adj[u] {
+            in_deg[v] -= 1;
+            if in_deg[v] == 0 {
+                ready.push(Reverse(v));
+            }
+        }
+    }
+
+    // 若批内存在循环 parent_id，按原序补齐交由 validate_parent 报错并回滚事务
+    if ordered.len() < n {
+        for (i, up) in upserts.iter().enumerate() {
+            if !emitted[i] {
+                ordered.push(up);
+            }
+        }
+    }
+    ordered
 }
 
 struct ExistingNode {

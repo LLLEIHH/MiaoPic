@@ -4,6 +4,7 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QSet>
 
 #include "controllers/EngineController.h"
 #include "controllers/LibraryController.h"
@@ -51,15 +52,6 @@ void OrganizeController::setFolderColor(const QString& folderId, const QString& 
                              false);
         },
         folderId.toUtf8().constData(), FfiAsync::cStrOrNull(trimmed.toUtf8()));
-}
-
-void OrganizeController::moveFolder(const QString& folderId, const QString& newParentId) {
-    if (folderId.isEmpty() || !ensureWritable(QStringLiteral("moveFolder"))) return;
-    dispatchOrg(
-        miaopic_folder_move_async, QStringLiteral("moveFolder"),
-        QStringLiteral("移动文件夹失败："), false,
-        [this](const QJsonObject&) { completeMutation(QStringLiteral("moveFolder"), {}, false); },
-        folderId.toUtf8().constData(), FfiAsync::cStrOrNull(newParentId.trimmed().toUtf8()));
 }
 
 void OrganizeController::deleteFolder(const QString& folderId) {
@@ -182,11 +174,14 @@ void OrganizeController::requestDeleteFolderWithAssets(const QString& folderId) 
 void OrganizeController::confirmDeleteFolderWithAssets(const QString& folderId) {
     if (folderId.isEmpty() || !ensureWritable(QStringLiteral("deleteFolderWithAssets"))) return;
     const uint64_t epoch = currentEpoch();
+    const QSet<QString> deletedSubtreeIds =
+        m_libraryCtrl != nullptr ? m_libraryCtrl->folderSubtreeIds(folderId)
+                                 : QSet<QString>{folderId};
 
     // 完全以本次 Rust 删除事务返回的精确 deletedExclusivePaths 为准，防止多分组归属并发变更导致误删。
     FfiAsync::dispatch(
         engineHandle(), dispatcher(), this, miaopic_folder_delete_with_assets_async,
-        [this, epoch](const FfiCallResult& res) {
+        [this, epoch, deletedSubtreeIds](const FfiCallResult& res) {
             if (!res.isOk()) {
                 if (isEpochCurrent(epoch)) {
                     failMutation(QStringLiteral("deleteFolderWithAssets"),
@@ -203,10 +198,11 @@ void OrganizeController::confirmDeleteFolderWithAssets(const QString& folderId) 
                 if (!p.isEmpty()) pathsToTrash.append(p);
             }
 
-            auto finalizeUi = [this, epoch, deletedExcl, preservedShared](int trashedFiles,
-                                                                          int trashErrors) {
+            auto finalizeUi = [this, epoch, deletedSubtreeIds, deletedExcl, preservedShared](
+                                  int trashedFiles, int trashErrors) {
                 if (!isEpochCurrent(epoch)) return;
-                if (m_libraryCtrl->activeSection() == QStringLiteral("folder")) {
+                if (m_libraryCtrl->activeSection() == QStringLiteral("folder") &&
+                    deletedSubtreeIds.contains(m_libraryCtrl->activeFolderId())) {
                     m_libraryCtrl->selectSection(QStringLiteral("all"));
                 }
                 const int shown = trashedFiles > 0 ? trashedFiles : deletedExcl;

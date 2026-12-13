@@ -15,7 +15,7 @@ use crate::media::format::ImageFormat;
 use crate::media::hdr::math::{mul_mat3, MAT3_P3_TO_REC709, MAT3_REC709_TO_P3};
 use crate::media::hdr::LinearColorSpace;
 use crate::media::psd::testpsd::PsdBuilder;
-use crate::media::router::Router;
+use crate::media::router_hdr;
 use crate::media::sample_pixel::{clear_sample_source_cache, sample_source_pixel};
 use crate::media::tile_engine::{
     clear_tile_session_cache, decode_overview_file, decode_tile_file, probe_tile_info,
@@ -121,9 +121,7 @@ fn track_b_preserves_display_p3_red_in_linear_p3_fp16() {
     let path = dir.path().join("p3_red.png");
     std::fs::write(&path, &png_bytes).unwrap();
 
-    let router = Router::new(dir.path().join("cache"));
-    let hdr_img = router
-        .decode_hdr_preview(&path, 2560, false)
+    let hdr_img = router_hdr::decode_hdr_preview(&path, 2560, false)
         .expect("Display P3 PNG 应成功走轨 B Linear P3 FP16");
     assert_eq!(hdr_img.color_space, LinearColorSpace::LinearDisplayP3);
     assert_eq!((hdr_img.width, hdr_img.height), (32, 32));
@@ -140,13 +138,12 @@ fn track_b_preserves_display_p3_red_in_linear_p3_fp16() {
 #[test]
 fn track_b_decodes_cmyk_psd_and_16bit_png_to_linear_p3() {
     let dir = tempfile::tempdir().unwrap();
-    let router = Router::new(dir.path().join("cache"));
 
     // 1) CMYK 16-bit PSD -> Linear Display P3 FP16
     let psd_path = dir.path().join("cmyk16.psd");
     let psd_bytes = PsdBuilder::cmyk8(48, 32).depth(16).solid(0xFFFF).build(); // 反相全满 = 0% 油墨纸白
     std::fs::write(&psd_path, &psd_bytes).unwrap();
-    let cmyk_img = router.decode_hdr_preview(&psd_path, 2560, false).unwrap();
+    let cmyk_img = router_hdr::decode_hdr_preview(&psd_path, 2560, false).unwrap();
     assert_eq!(cmyk_img.color_space, LinearColorSpace::LinearDisplayP3);
     assert_eq!(cmyk_img.bit_depth, 16);
     let r = f16::from_bits(cmyk_img.rgba16f[0]).to_f32();
@@ -157,7 +154,7 @@ fn track_b_decodes_cmyk_psd_and_16bit_png_to_linear_p3() {
     // 2) 16-bit PNG -> Linear Display P3 FP16 + 线性光缩放
     let png16_path = dir.path().join("grad16.png");
     std::fs::write(&png16_path, build_png_16bit_rgb(64, 48, [32768, 32768, 32768])).unwrap();
-    let png16_img = router.decode_hdr_preview(&png16_path, 32, false).unwrap();
+    let png16_img = router_hdr::decode_hdr_preview(&png16_path, 32, false).unwrap();
     assert_eq!(png16_img.color_space, LinearColorSpace::LinearDisplayP3);
     assert_eq!(png16_img.bit_depth, 16);
     assert_eq!((png16_img.width, png16_img.height), (32, 24));
@@ -268,6 +265,86 @@ fn oversized_tall_strip_png_decodes_overview_and_virtual_tiles_without_error() {
     let t8 = decode_tile_file(&path, 0, 8, 2048, None).unwrap();
     assert_eq!((t8.image.width, t8.image.height), (256, 1616));
     assert_eq!(&t8.image.rgba[0..4], &[25, 80, 235, 255]);
+
+    clear_tile_session_cache();
+}
+
+/// 构造超大尺寸 Adam7 隔行扫描（interlaced）PNG：前 2048 行为红色，其余为绿色。
+fn build_adam7_interlaced_tall_png(w: u32, h: u32) -> Vec<u8> {
+    use std::io::Write;
+    const PASSES: [(u32, u32, u32, u32); 7] = [
+        (0, 8, 0, 8),
+        (4, 8, 0, 8),
+        (0, 4, 4, 8),
+        (2, 4, 0, 4),
+        (0, 2, 2, 4),
+        (1, 2, 0, 2),
+        (0, 1, 1, 2),
+    ];
+
+    let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    for (x0, xs, y0, ys) in PASSES {
+        if w <= x0 || h <= y0 {
+            continue;
+        }
+        let pass_w = (w - x0).div_ceil(xs) as usize;
+        let mut red_line = Vec::with_capacity(1 + pass_w * 3);
+        red_line.push(0); // Filter: None
+        for _ in 0..pass_w {
+            red_line.extend_from_slice(&[220, 30, 40]);
+        }
+        let mut green_line = Vec::with_capacity(1 + pass_w * 3);
+        green_line.push(0); // Filter: None
+        for _ in 0..pass_w {
+            green_line.extend_from_slice(&[30, 200, 50]);
+        }
+        let mut y = y0;
+        while y < h {
+            zlib.write_all(if y < 2048 { &red_line } else { &green_line }).unwrap();
+            y += ys;
+        }
+    }
+    let idat = zlib.finish().unwrap();
+
+    let mut out = Vec::new();
+    {
+        let mut info = png::Info::with_size(w, h);
+        info.color_type = png::ColorType::Rgb;
+        info.bit_depth = png::BitDepth::Eight;
+        info.interlaced = true;
+        let mut writer = png::Encoder::with_info(Cursor::new(&mut out), info)
+            .unwrap()
+            .write_header()
+            .unwrap();
+        writer.write_chunk(png::chunk::IDAT, &idat).unwrap();
+        drop(writer); // Drop 自动写入 IEND
+    }
+    out
+}
+
+#[test]
+fn oversized_adam7_interlaced_png_decodes_overview_and_tiles_cleanly() {
+    clear_tile_session_cache();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("adam7_tall.png");
+    let png_bytes = build_adam7_interlaced_tall_png(128, 9000);
+    std::fs::write(&path, &png_bytes).unwrap();
+
+    let info = probe_tile_info(&path).unwrap();
+    assert!(info.needs_tiling);
+    assert_eq!((info.width, info.height), (128, 9000));
+
+    let ov = decode_overview_file(&path, 1024, None).unwrap();
+    assert_eq!((ov.natural_width, ov.natural_height), (128, 9000));
+    assert_eq!(ov.image.height, 1024);
+
+    let t0 = decode_tile_file(&path, 0, 0, 2048, None).unwrap();
+    assert_eq!((t0.image.width, t0.image.height), (128, 2048));
+    assert_eq!(&t0.image.rgba[0..4], &[220, 30, 40, 255], "Adam7 第 0 瓦片应为红色");
+
+    let t1 = decode_tile_file(&path, 0, 1, 2048, None).unwrap();
+    assert_eq!((t1.image.width, t1.image.height), (128, 2048));
+    assert_eq!(&t1.image.rgba[0..4], &[30, 200, 50, 255], "Adam7 第 1 瓦片应为绿色");
 
     clear_tile_session_cache();
 }

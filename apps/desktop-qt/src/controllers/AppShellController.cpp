@@ -128,7 +128,10 @@ void AppShellController::attachWindow(QQuickWindow* window) {
         disconnect(m_window, nullptr, this, nullptr);
     }
     m_window = window;
-    setAltHeld(false);
+    if (m_shortcutRecording) {
+        setShortcutRecording(false);
+        emit shortcutRecordCancelled();
+    }
     auto bindScreen = [this, unbindScreenDpr](QScreen* scr) {
         if (m_connectedScreen == scr) {
             return;
@@ -241,10 +244,8 @@ void AppShellController::resetUiDefaults() {
 }
 
 void AppShellController::setShortcutRecording(bool v) {
-    if (PropUtil::setAndEmit(m_shortcutRecording, v, this,
-                             &AppShellController::shortcutRecordingChanged)) {
-        if (v) setAltHeld(false);
-    }
+    PropUtil::setAndEmit(m_shortcutRecording, v, this,
+                         &AppShellController::shortcutRecordingChanged);
 }
 
 void AppShellController::setShortcutOverride(const QString& actionId, const QString& sequence) {
@@ -508,25 +509,20 @@ bool AppShellController::eventFilter(QObject* watched, QEvent* event) {
                     }
                     return true;
                 }
-                if (keyEvent->key() == Qt::Key_Alt) {
-                    setAltHeld(true);
-                }
                 break;
             }
             case QEvent::KeyRelease: {
-                const auto* keyEvent = static_cast<QKeyEvent*>(event);
                 if (m_shortcutRecording) {
                     return true;
-                }
-                if (keyEvent->key() == Qt::Key_Alt) {
-                    setAltHeld(false);
                 }
                 break;
             }
             case QEvent::FocusOut:
             case QEvent::WindowDeactivate: {
-                // 防止 Alt+Tab 切窗后 Alt 状态残留导致底部 Dock 无法自动隐身
-                setAltHeld(false);
+                if (m_shortcutRecording) {
+                    setShortcutRecording(false);
+                    emit shortcutRecordCancelled();
+                }
                 break;
             }
             default:
@@ -534,10 +530,6 @@ bool AppShellController::eventFilter(QObject* watched, QEvent* event) {
         }
     }
     return QObject::eventFilter(watched, event);
-}
-
-void AppShellController::setAltHeld(bool held) {
-    PropUtil::setAndEmit(m_altHeld, held, this, &AppShellController::altHeldChanged);
 }
 
 void AppShellController::blurActiveTextInput() {

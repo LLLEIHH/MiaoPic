@@ -17,6 +17,7 @@ impl Fixture {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path().join("lib");
         std::fs::create_dir_all(root.join("images")).unwrap();
+        std::fs::write(root.join("metadata.json"), r#"{"folders":[]}"#).unwrap();
         Self { tmp, root }
     }
 
@@ -513,5 +514,75 @@ fn removed_folder_with_underscore_does_not_mark_unrelated_folder_offline() {
         )
         .unwrap();
     assert_eq!(other_offline, 0);
+}
+
+#[test]
+fn regular_library_with_images_subdir_is_not_misclassified_as_eagle() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path().join("regular-with-images");
+    let images_dir = root.join("images");
+    std::fs::create_dir_all(&images_dir).unwrap();
+
+    let db_path = tmp.path().join("plain_img.db");
+    let mut db = Db::open(&db_path, OpenMode::ReadWrite).unwrap();
+    crate::db::migrate::migrate(db.conn_mut()).unwrap();
+    let root_id = crate::db::ids::new_id();
+    let now = crate::db::migrate::now_ms();
+    db.conn()
+        .execute(
+            "INSERT INTO library_roots
+             (id, name, root_path, volume_id, mode, is_offline, created_at, updated_at)
+             VALUES (?1,'含images普通库',?2,NULL,'indexed',0,?3,?3)",
+            params![root_id, root.to_string_lossy(), now],
+        )
+        .unwrap();
+
+    let img_path = images_dir.join("poster.png");
+    let png = crate::media::testdata::solid_png(16, 16, [50, 120, 220, 255]);
+    std::fs::write(&img_path, &png).unwrap();
+
+    let out = apply_changes(
+        db.conn_mut(),
+        &root_id,
+        &root,
+        &[FsChange { kind: ChangeKind::Added, path: img_path }],
+    )
+    .unwrap();
+    assert_eq!(out.created, 1, "普通索引库下 images/ 内的常规图片应正常入库");
+}
+
+#[test]
+fn eagle_info_dir_preserves_rating_and_falls_back_to_actual_file_size() {
+    let f = Fixture::new();
+    let mut db = f.db();
+    let root_id = f.add_root(&db);
+
+    let dir = f.root.join("images").join("STAR1.info");
+    std::fs::create_dir_all(&dir).unwrap();
+    let png = crate::media::testdata::solid_png(16, 16, [20, 40, 80, 255]);
+    std::fs::write(dir.join("rated.png"), &png).unwrap();
+    std::fs::write(
+        dir.join("metadata.json"),
+        r#"{"id":"STAR1","name":"rated","ext":"png","width":16,"height":16,"size":0,"star":4,"isDeleted":false,"annotation":"高分","tags":[],"folders":[],"url":""}"#,
+    )
+    .unwrap();
+
+    let out = apply_changes(
+        db.conn_mut(),
+        &root_id,
+        &f.root,
+        &[FsChange { kind: ChangeKind::Added, path: dir }],
+    )
+    .unwrap();
+    assert_eq!(out.created, 1);
+
+    let (rating, size): (i64, i64) = db
+        .conn()
+        .query_row("SELECT rating, file_size FROM assets LIMIT 1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(rating, 4, "应保留 Eagle metadata.json 中的星标评分");
+    assert_eq!(size, png.len() as i64, "size=0 时应回退为源文件真实字节大小");
 }
 

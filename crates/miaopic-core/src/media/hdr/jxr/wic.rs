@@ -185,6 +185,12 @@ fn decode_jxr_into_buffer(
         .checked_mul(height as usize)
         .and_then(|v| u32::try_from(v).ok())
         .ok_or_else(|| MiaoError::DecodeFailed("JXR 像素缓冲大小溢出".into()))?;
+    if (total_bytes as usize) > crate::media::decode::MAX_DECODE_ALLOC_BYTES {
+        return Err(MiaoError::DecodeFailed(format!(
+            "WIC 像素缓冲超限：{total_bytes} > {}（{width}×{height} × {bytes_per_pixel}B）",
+            crate::media::decode::MAX_DECODE_ALLOC_BYTES
+        )));
+    }
 
     alloc_and_copy(width, height, stride, total_bytes, &converter)?;
     Ok((width, height))

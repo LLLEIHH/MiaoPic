@@ -15,12 +15,30 @@ Item {
     property bool shown: false
     property int glassEpoch: 0
 
+    Component.onCompleted: {
+        if (noticeRoot.triggerSeq > 0 && noticeRoot.message.length > 0) {
+            noticeRoot.shown = true
+            noticeRoot.glassEpoch += 1
+            hideTimer.restart()
+        }
+    }
+
     onTriggerSeqChanged: {
         if (noticeRoot.message.length > 0) {
             noticeRoot.shown = true
             noticeRoot.glassEpoch += 1
             hideTimer.restart()
         }
+    }
+    onXChanged: if (noticeRoot.shown) noticeRoot.glassEpoch += 1
+    onYChanged: if (noticeRoot.shown) noticeRoot.glassEpoch += 1
+    onWidthChanged: if (noticeRoot.shown) noticeRoot.glassEpoch += 1
+    onHeightChanged: if (noticeRoot.shown) noticeRoot.glassEpoch += 1
+
+    Connections {
+        target: AppShellController
+        function onThemeChanged(): void { if (noticeRoot.shown) noticeRoot.glassEpoch += 1 }
+        function onAccentPresetChanged(): void { if (noticeRoot.shown) noticeRoot.glassEpoch += 1 }
     }
 
     implicitWidth: Math.min(noticeRoot.maxWidth, contentRow.implicitWidth + 28)
@@ -51,6 +69,7 @@ Item {
     GlassSurface {
         anchors.fill: parent
         backdropSource: noticeRoot.backdropSource
+        liveBackdrop: false
         captureEpoch: noticeRoot.glassEpoch
         tintColor: Theme.glassHud
         borderColor: Theme.borderHud

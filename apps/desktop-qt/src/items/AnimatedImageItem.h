@@ -15,6 +15,8 @@ struct MiaoAnimHandle;
 
 namespace miaopic {
 
+class ReusableAnimRhiTexture;
+
 /// 基于 Rust 流式双缓冲 C ABI (`miaopic_anim_*`) 的动图渲染组件（GIF / APNG / 动图 WebP）。
 ///
 /// 零依赖 Qt `QMovie` / `qgif.dll` / `qwebp.dll`，后台单线程按需流式解码下一帧并经
@@ -27,6 +29,7 @@ class AnimatedImageItem : public QQuickItem {
     Q_PROPERTY(bool active READ active WRITE setActive NOTIFY activeChanged)
     Q_PROPERTY(bool playing READ playing WRITE setPlaying NOTIFY playbackChanged)
     Q_PROPERTY(int maxEdge READ maxEdge WRITE setMaxEdge NOTIFY sourceChanged)
+    Q_PROPERTY(bool grayscale READ grayscale WRITE setGrayscale NOTIFY renderParamsChanged)
     Q_PROPERTY(QString status READ status NOTIFY stateChanged)
     Q_PROPERTY(bool animated READ animated NOTIFY stateChanged)
     Q_PROPERTY(bool hasFrame READ hasFrame NOTIFY stateChanged)
@@ -49,6 +52,9 @@ public:
     int maxEdge() const { return m_maxEdge; }
     void setMaxEdge(int edge);
 
+    bool grayscale() const noexcept { return m_grayscale; }
+    void setGrayscale(bool grayscale);
+
     QString status() const { return m_status; }
     bool animated() const { return m_animated; }
     bool hasFrame() const { return !m_currentImage.isNull(); }
@@ -63,6 +69,7 @@ signals:
     void sourceChanged();
     void activeChanged();
     void playbackChanged();
+    void renderParamsChanged();
     void stateChanged();
     void frameChanged();
 
@@ -82,11 +89,13 @@ private:
     void onFrameTimer();
     void commitDisplayFrame(QImage img, int frameIndex, int frameCount, int delayMs);
     void resetSession();
+    void releaseSceneGraphTextureAsync();
 
     QString m_sourcePath;
     bool m_active = false;
     bool m_playing = true;
     int m_maxEdge = 2560;
+    bool m_grayscale = false;
     QString m_status = QStringLiteral("idle");
     bool m_animated = false;
     int m_currentFrame = 0;
@@ -104,6 +113,7 @@ private:
     int m_prefetchedDelayMs = 100;
     bool m_decodeInFlight = false;
     QTimer m_frameTimer;
+    std::weak_ptr<ReusableAnimRhiTexture> m_liveRhiTex;
 };
 
 }  // namespace miaopic

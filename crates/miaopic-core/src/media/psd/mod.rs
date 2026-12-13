@@ -2,7 +2,6 @@
 
 pub mod color;
 pub mod header;
-pub mod icc;
 pub mod rle;
 #[cfg(test)]
 pub mod testpsd;
@@ -72,6 +71,11 @@ pub fn decode_file_for_thumb(path: &Path, thumb_target_edge: u32) -> MiaoResult<
 
 /// 解码内存中的 PSD 字节（自动选择原生 seek 路径或 `psd` crate 回退路径）。
 pub fn decode(bytes: &[u8]) -> MiaoResult<PsdDecoded> {
+    decode_bytes_for_thumb(bytes, 0)
+}
+
+/// 内存字节流版 PSD 缩略图/导入分析解码：大图先在通道平面预降采样再做 `moxcms` 色彩转换，`info.width/height` 保留真实原图尺寸。
+pub fn decode_bytes_for_thumb(bytes: &[u8], thumb_target_edge: u32) -> MiaoResult<PsdDecoded> {
     if bytes.is_empty() {
         return Err(MiaoError::DecodeFailed("PSD 文件为空".into()));
     }
@@ -80,7 +84,7 @@ pub fn decode(bytes: &[u8]) -> MiaoResult<PsdDecoded> {
     dispatch_decode(
         &meta,
         &mut cursor,
-        |c| decode_native_reader(c, &meta, 0),
+        |c| decode_native_reader(c, &meta, thumb_target_edge),
         |_| decode_with_crate(bytes, &meta),
     )
 }
@@ -109,7 +113,13 @@ fn dispatch_decode<C>(
     if needs_native_path(meta) {
         native(ctx)
     } else if meta.compression <= 1 {
-        native(ctx).or_else(|_| fallback(ctx))
+        match native(ctx) {
+            Ok(decoded) => Ok(decoded),
+            // 像素/内存上限或明确不支持错误禁止回退 psd crate，防止绕过 512 MB 防线
+            Err(e @ MiaoError::UnsupportedFormat(_)) => Err(e),
+            Err(e) if e.to_string().contains("超限") || e.to_string().contains("溢出") => Err(e),
+            Err(_) => fallback(ctx),
+        }
     } else {
         native(ctx)
     }
@@ -165,11 +175,13 @@ fn decode_with_crate(bytes: &[u8], meta: &PsdMeta) -> MiaoResult<PsdDecoded> {
     Ok(build_decoded(image, meta, applied_icc))
 }
 
-fn decode_native_reader<R: Read + Seek>(
+/// 校验 PSD 平面字节预算，在流上定位至 `image_data_offset` 并流式解码所需通道平面。
+/// 当总平面字节数超出 `max_plane_bytes` 时返回 `Ok(None)`（便于轨 B / 吸管优雅回退）。
+pub(crate) fn read_planes_streaming<R: Read + Seek>(
     reader: &mut R,
     meta: &PsdMeta,
-    thumb_target_edge: u32,
-) -> MiaoResult<PsdDecoded> {
+    max_plane_bytes: usize,
+) -> MiaoResult<Option<Vec<Vec<u8>>>> {
     let (width, height, bps, needed) = (
         meta.width as usize,
         meta.height as usize,
@@ -181,17 +193,12 @@ fn decode_native_reader<R: Read + Seek>(
         .and_then(|n| n.checked_mul(bps))
         .and_then(|n| n.checked_mul(needed))
         .ok_or_else(|| MiaoError::DecodeFailed("PSD 平面缓冲大小溢出".into()))?;
-    if plane_bytes > MAX_PLANE_BYTES {
-        return Err(MiaoError::UnsupportedFormat(format!(
-            "PSD 解码缓冲需要 {:.0} MB，超过 Tier 1 上限 512 MB",
-            plane_bytes as f64 / (1024.0 * 1024.0)
-        )));
+    if plane_bytes > max_plane_bytes {
+        return Ok(None);
     }
-
     reader
         .seek(SeekFrom::Start(meta.image_data_offset))
         .map_err(|e| MiaoError::DecodeFailed(format!("PSD seek 到图像数据失败: {e}")))?;
-
     let planes = rle::decode_planes_with_psb(
         reader,
         width,
@@ -202,9 +209,27 @@ fn decode_native_reader<R: Read + Seek>(
         meta.compression,
         meta.is_psb,
     )?;
+    Ok(Some(planes))
+}
 
-    let use_embedded = meta.embedded_icc.as_deref().is_some_and(|b| !b.is_empty());
-    let (rgba, out_w, out_h) = color::planes_to_srgb_rgba8_scaled(
+fn decode_native_reader<R: Read + Seek>(
+    reader: &mut R,
+    meta: &PsdMeta,
+    thumb_target_edge: u32,
+) -> MiaoResult<PsdDecoded> {
+    let (width, height) = (meta.width as usize, meta.height as usize);
+    let Some(planes) = read_planes_streaming(reader, meta, MAX_PLANE_BYTES)? else {
+        let plane_mb = (width as f64)
+            * (height as f64)
+            * (meta.bytes_per_sample() as f64)
+            * (meta.needed_channels() as f64)
+            / (1024.0 * 1024.0);
+        return Err(MiaoError::UnsupportedFormat(format!(
+            "PSD 解码缓冲需要 {plane_mb:.0} MB，超过 Tier 1 上限 512 MB"
+        )));
+    };
+
+    let (rgba, out_w, out_h, used_embedded) = color::planes_to_srgb_rgba8_scaled_with_icc_flag(
         &planes,
         width,
         height,
@@ -215,7 +240,7 @@ fn decode_native_reader<R: Read + Seek>(
         thumb_target_edge,
     )?;
     let image = DecodedImage::new_with_alpha(out_w as u32, out_h as u32, rgba, meta.has_alpha)?;
-    Ok(build_decoded(image, meta, use_embedded))
+    Ok(build_decoded(image, meta, used_embedded))
 }
 
 fn build_decoded(image: DecodedImage, meta: &PsdMeta, used_embedded_icc: bool) -> PsdDecoded {

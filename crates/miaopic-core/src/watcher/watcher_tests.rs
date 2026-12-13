@@ -52,6 +52,7 @@ impl TmpLib {
         ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("images")).unwrap();
+        std::fs::write(root.join("metadata.json"), r#"{"folders":[]}"#).unwrap();
         Self { root }
     }
 
@@ -405,5 +406,36 @@ fn plain_indexed_root_watches_nested_subdirectories_recursively() {
         "普通索引库应递归感知子目录内新增文件"
     );
     w.stop();
+}
+
+#[test]
+fn is_eagle_layout_requires_both_images_dir_and_metadata_json() {
+    let tmp = tempfile::TempDir::new().unwrap();
+
+    // 1) 普通目录包含 images/ 子目录但缺少根 metadata.json：不得误判为 Eagle 库
+    std::fs::create_dir_all(tmp.path().join("images")).unwrap();
+    let cfg = WatcherConfig::new("r_plain_images", tmp.path());
+    assert!(!cfg.is_eagle_layout(), "仅含 images/ 目录不得判为 Eagle 布局");
+    assert_eq!(cfg.watch_dir(), tmp.path(), "普通库含 images/ 仍应监听库根目录");
+
+    // 2) 补齐 metadata.json 后识别为 Eagle 布局
+    std::fs::write(tmp.path().join("metadata.json"), r#"{"folders":[]}"#).unwrap();
+    assert!(cfg.is_eagle_layout(), "同时存在 images/ 与 metadata.json 应判为 Eagle 布局");
+    assert_eq!(cfg.watch_dir(), tmp.path().join("images"));
+
+    // 3) 仅存在 metadata.json 无 images/ 目录：非 Eagle 布局
+    std::fs::remove_dir_all(tmp.path().join("images")).unwrap();
+    assert!(!cfg.is_eagle_layout(), "仅有 metadata.json 无 images/ 不得判为 Eagle 布局");
+    assert_eq!(cfg.watch_dir(), tmp.path());
+}
+
+#[test]
+fn internal_meta_filter_ignores_miaopic_db_wal_and_part_files() {
+    assert!(is_internal_meta_path(Path::new("/lib/miaopic.db")));
+    assert!(is_internal_meta_path(Path::new("/lib/miaopic.db-wal")));
+    assert!(is_internal_meta_path(Path::new("/lib/miaopic.db-shm")));
+    assert!(is_internal_meta_path(Path::new("/lib/miaopic.db-journal")));
+    assert!(is_internal_meta_path(Path::new("/lib/images/ab/photo.png.part")));
+    assert!(!is_internal_meta_path(Path::new("/lib/images/ab/photo.png")));
 }
 

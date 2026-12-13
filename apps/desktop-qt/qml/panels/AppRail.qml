@@ -15,7 +15,6 @@ Rectangle {
     signal openPluginModal()
     signal openPreferencesModal()
     signal openDuplicateStudio()
-    signal openInsightsModal()
     signal resetAllFilters()
 
     function activateNavTab(itemId: string): void {

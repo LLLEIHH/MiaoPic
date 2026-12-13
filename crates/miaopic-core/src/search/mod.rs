@@ -49,7 +49,7 @@ pub fn search(conn: &Connection, req: &SearchRequest) -> MiaoResult<SearchResult
     search_ast(conn, &ast, req)
 }
 
-/// 用已构建的 AST 检索（单次构建 QuerySpec 并以 `COUNT(*) OVER()` 单遍执行）。
+/// 用已构建的 AST 检索（先执行分页查询，未满页零额外计数，满页时补跑无 `ORDER BY` 的轻量 `COUNT(*)`）。
 pub fn search_ast(
     conn: &Connection,
     ast: &SearchAst,

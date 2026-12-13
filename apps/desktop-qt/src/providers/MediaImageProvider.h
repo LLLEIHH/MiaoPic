@@ -87,6 +87,19 @@ public:
     return key + QLatin1Char('|') + QString::number(maxEdge == 0 ? 2560U : maxEdge);
 }
 
+[[nodiscard]] QImage wrapRustRgba8Image(uint8_t*& ptr, uintptr_t& len, uintptr_t& cap,
+                                        void*& arcCtx, uint32_t width, uint32_t height,
+                                        bool premultiplied);
+
+[[nodiscard]] QImage wrapRustRgba8Image(uint8_t*& ptr, uintptr_t& len, uintptr_t& cap,
+                                        uint32_t width, uint32_t height, bool premultiplied);
+
+[[nodiscard]] QImage toGrayscaleRgba8(const QImage& src);
+
+[[nodiscard]] bool decodeHdrEntrySync(const QString& sourcePath, uint32_t maxEdge, bool rawLinear,
+                                      uint64_t taskId, HdrPreviewEntry& outEntry,
+                                      QString& outError);
+
 [[nodiscard]] QImage decodeRustPreviewToImage(const QString& absPath, const QString& cacheRoot,
                                               uint32_t maxEdge = 2560,
                                               MediaLoadState* outState = nullptr,

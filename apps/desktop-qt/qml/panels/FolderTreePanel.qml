@@ -9,8 +9,6 @@ import MiaoPic
 ColumnLayout {
     id: treeRoot
 
-    signal requestCreateFolder(string parentId)
-    signal requestRenameFolder(string folderId, string currentName)
     signal requestCustomFolderColor(string folderId, string folderName, string currentColor)
     signal folderSelected(string folderId)
 
@@ -152,6 +150,10 @@ ColumnLayout {
 
     function syncDragHover(): void {
         if (!OrganizeController.cardDragActive) return
+        if (!folderList.visible || !treeRoot.visible || folderList.width <= 0 || folderList.height <= 0) {
+            OrganizeController.setHoveredDropFolder("")
+            return
+        }
         const pt = folderList.mapFromItem(null, OrganizeController.cardDragSceneX, OrganizeController.cardDragSceneY)
         if (pt.x < 0 || pt.y < 0 || pt.x > folderList.width || pt.y > folderList.height) { OrganizeController.setHoveredDropFolder(""); return }
         const idx = folderList.indexAt(pt.x, pt.y + folderList.contentY)

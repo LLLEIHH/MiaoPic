@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::error::{MiaoError, MiaoResult};
-use crate::media::format::{format_from_ext, is_tier2_ext};
+use crate::media::format::format_from_ext;
 
 use super::bundle::file_mtime_ms;
 pub use super::types::ImportMode;
@@ -25,13 +25,12 @@ pub struct ImportPlan {
     pub discovered_dirs: Vec<Vec<String>>,
     pub skipped_unsupported: usize,
     pub skipped_empty: usize,
-    pub skipped_tier2: usize,
     pub skipped_unreadable: usize,
 }
 
 impl ImportPlan {
     pub fn skipped_total(&self) -> usize {
-        self.skipped_unsupported + self.skipped_empty + self.skipped_tier2 + self.skipped_unreadable
+        self.skipped_unsupported + self.skipped_empty + self.skipped_unreadable
     }
 }
 
@@ -142,10 +141,6 @@ fn push_file(plan: &mut ImportPlan, path: &Path, from_dir_scan: bool, folder_seg
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    if is_tier2_ext(&ext) {
-        plan.skipped_tier2 += 1;
-        return;
-    }
     let known = format_from_ext(&ext).is_some() || ext == "psb";
     if from_dir_scan && (!known || ext.is_empty()) {
         plan.skipped_unsupported += 1;

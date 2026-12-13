@@ -10,11 +10,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::db::util::is_windows_reserved_name;
 use crate::error::{MiaoError, MiaoResult};
 
 use super::rpc_dispatch::HOST_APP_VERSION;
 use super::runtime::{resolve_plugin_entry, PluginRuntime};
-use super::zip_reader::{is_windows_reserved_name, sanitize_rel_path};
+use super::zip_reader::sanitize_rel_path;
 
 /// 已知权限全集（与 `manifest.schema.json` 严格对齐，兼容 `meta:write` / `metadata:write`）。
 pub const KNOWN_PERMISSIONS: &[&str] = &[
@@ -51,17 +52,6 @@ macro_rules! ensure_valid {
             return Err(MiaoError::InvalidArgs(format!($($arg)+)));
         }
     };
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PluginFormatContrib {
-    pub extensions: Vec<String>,
-    pub display_name: String,
-    pub supports_thumbnail: bool,
-    pub supports_previewer: bool,
-    #[serde(default)]
-    pub preview_entry: Option<String>,
 }
 
 /// 动作执行前声明式交互表单输入项（宿主自动渲染 Monolith Glass 参数弹窗并注入 `options`）。
@@ -193,8 +183,6 @@ pub struct PluginSearchFieldContrib {
 #[serde(rename_all = "camelCase")]
 pub struct PluginContributes {
     #[serde(default)]
-    pub formats: Vec<PluginFormatContrib>,
-    #[serde(default)]
     pub actions: Vec<PluginActionContrib>,
     #[serde(default)]
     pub inspector_panels: Vec<PluginInspectorPanelContrib>,
@@ -295,9 +283,6 @@ impl PluginManifest {
         validate_search_fields(&self.id, &self.contributes.search_fields)?;
         for entry in self.contributes.inspector_panels.iter().filter_map(|p| p.entry.as_deref()) {
             validate_safe_rel_path_field("inspectorPanels[].entry", entry)?;
-        }
-        for entry in self.contributes.formats.iter().filter_map(|f| f.preview_entry.as_deref()) {
-            validate_safe_rel_path_field("formats[].previewEntry", entry)?;
         }
         Ok(())
     }

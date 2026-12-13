@@ -40,7 +40,6 @@ public:
     // 智能文件夹 CRUD
     Q_INVOKABLE void createSmartFolder(const QString& name, const QString& queryText);
     Q_INVOKABLE void renameSmartFolder(const QString& id, const QString& newName);
-    Q_INVOKABLE void updateSmartFolderQuery(const QString& id, const QString& queryText);
     Q_INVOKABLE void deleteSmartFolder(const QString& id);
 
     [[nodiscard]] QVariantList colorPresets() const { return m_colorPresets; }

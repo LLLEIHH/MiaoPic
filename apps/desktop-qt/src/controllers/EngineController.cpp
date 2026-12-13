@@ -18,7 +18,6 @@ bool EngineController::initialize() {
 
     const FfiCallResult res = m_engine.initialize();
     if (!res.isOk()) {
-        m_lastStatus = QStringLiteral("初始化失败");
         m_lastErrorCode = res.codeStr;
         m_lastErrorMessage = res.message;
         emit pingStateChanged();
@@ -26,7 +25,6 @@ bool EngineController::initialize() {
     }
 
     m_ready = true;
-    m_lastStatus = QStringLiteral("引擎已就绪");
     m_lastErrorCode.clear();
     m_lastErrorMessage.clear();
     emit readyChanged();
@@ -47,7 +45,6 @@ void EngineController::shutdown() {
 
 void EngineController::ping(const QString& message, int waitMs) {
     if (!m_engine.isValid()) {
-        m_lastStatus = QStringLiteral("引擎未初始化");
         m_lastErrorCode = QStringLiteral("ERR_INVALID_ARGS");
         m_lastErrorMessage = QStringLiteral("引擎句柄尚未初始化");
         emit pingStateChanged();
@@ -58,7 +55,6 @@ void EngineController::ping(const QString& message, int waitMs) {
     const uint32_t clampedWait = waitMs < 0 ? 0U : static_cast<uint32_t>(waitMs);
     ++m_inFlight;
     setBusy(true);
-    m_lastStatus = QStringLiteral("异步心跳执行中...");
     emit pingStateChanged();
 
     FfiAsync::dispatchOrFail(
@@ -75,7 +71,6 @@ void EngineController::handlePingResponse(const FfiCallResult& result) {
     setBusy(m_inFlight > 0);
 
     if (!result.isOk()) {
-        m_lastStatus = QStringLiteral("心跳返回错误");
         m_lastErrorCode = result.codeStr;
         m_lastErrorMessage = result.message;
         emit pingStateChanged();
@@ -86,7 +81,6 @@ void EngineController::handlePingResponse(const FfiCallResult& result) {
     QJsonParseError parseError{};
     const QJsonDocument doc = QJsonDocument::fromJson(result.payloadJsonUtf8, &parseError);
     if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
-        m_lastStatus = QStringLiteral("响应 JSON 解析失败");
         m_lastErrorCode = QStringLiteral("ERR_UNKNOWN");
         m_lastErrorMessage = parseError.errorString();
         emit pingStateChanged();
@@ -96,7 +90,6 @@ void EngineController::handlePingResponse(const FfiCallResult& result) {
 
     const QJsonObject obj = doc.object();
     m_lastEngine = obj.value(QStringLiteral("engine")).toString();
-    m_lastVersion = obj.value(QStringLiteral("version")).toString();
     m_lastRuntime = obj.value(QStringLiteral("runtime")).toString();
     m_lastEcho = obj.value(QStringLiteral("echo")).toString();
     m_lastWaitedMs = obj.value(QStringLiteral("waitedMs")).toDouble();
@@ -104,7 +97,6 @@ void EngineController::handlePingResponse(const FfiCallResult& result) {
     m_lastErrorCode.clear();
     m_lastErrorMessage.clear();
     ++m_pingCount;
-    m_lastStatus = QStringLiteral("心跳正常（未阻塞主线程）");
 
     emit pingStateChanged();
     emit pingSucceeded(m_lastEngine, m_lastRuntime, m_lastWaitedMs, m_lastEcho);

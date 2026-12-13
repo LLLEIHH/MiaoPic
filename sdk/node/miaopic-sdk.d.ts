@@ -33,10 +33,11 @@ export interface AssetCard {
   id: string; fileName: string; ext: string; fileHash: string;
   naturalWidth: number; naturalHeight: number; aspectRatio: number;
   rating: number; note: string; sourceUrl: string; absPath: string; isOffline: boolean; hdrType: string;
+  colorMode: string; bitDepth: number; iccProfile: string | null; topColors: string[];
 }
 
-export interface AssetDetail extends AssetCard {
-  fileSize: number; colorMode: string; bitDepth: number; iccProfile: string | null;
+export interface AssetDetail extends Omit<AssetCard, 'topColors'> {
+  fileSize: number;
   importedAt: number; mtimeMs: number; rootName: string;
   tags: TagRef[]; folders: FolderRef[]; palettes: PaletteSwatch[];
 }
@@ -57,9 +58,11 @@ export interface MediaProbeInfo {
 
 export interface MediaExportParams {
   assetId?: string; sourcePath?: string; outputPath: string;
-  format?: 'png' | 'jpg' | 'webp'; quality?: number; lossless?: boolean; maxEdge?: number;
+  format?: 'png' | 'jpg' | 'webp' | 'bmp' | 'tiff' | 'gif' | 'ultrahdr' | 'avif' | 'heic' | 'jxl' | 'ico';
+  quality?: number; lossless?: boolean; maxEdge?: number;
   hdrToSdr?: boolean; toneMap?: 'auto' | 'agx' | 'bt2390' | 'aces' | 'reinhard' | 'clamp';
   exposureEv?: number; backgroundHex?: string; overwriteOriginal?: boolean; overwriteConfirmed?: boolean;
+  colorSpace?: 'srgb' | 'display_p3' | 'cmyk' | string; stripMetadata?: boolean; rotateDegrees?: number;
 }
 
 export interface MediaExportResult {

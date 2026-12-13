@@ -29,8 +29,7 @@ use crate::media::lossless_ops::{
     compose_exif_orientation, lossless_rotate_orientation, lossless_scrub_bytes, ScrubOptions,
 };
 use crate::media::mem_budget::{precheck_image_header_bytes, PixelByteBudget};
-use crate::media::router::Router;
-use crate::media::router_hdr::HdrPreviewFrame;
+use crate::media::router_hdr::{self, HdrPreviewFrame};
 use crate::media::testdata;
 
 fn build_synthetic_hdr_image(w: u32, h: u32, body_val: f32, firefly_val: f32, firefly_count: usize) -> HdrLinearImage {
@@ -124,8 +123,7 @@ fn ultrahdr_encode_probe_and_zero_cpu_dual_texture_roundtrip() {
     let tmp = tempfile::TempDir::new().unwrap();
     let uhdr_path = tmp.path().join("sample_uhdr.jpg");
     fs::write(&uhdr_path, &uhdr_bytes).unwrap();
-    let router = Router::new(tmp.path().join("cache"));
-    match router.decode_hdr_preview_frame_cancellable(&uhdr_path, 0, false, None).unwrap() {
+    match router_hdr::decode_hdr_preview_frame_cancellable(&uhdr_path, 0, false, None).unwrap() {
         HdrPreviewFrame::GainMapDual(d) => assert_eq!((d.width, d.height), (w, h)),
         HdrPreviewFrame::Linear(_) => panic!("UltraHDR 预览必须走零 CPU 双纹理快路径"),
     }
@@ -332,4 +330,166 @@ fn pixel_byte_budget_semaphore_and_64k_progressive_jpeg_bomb_guard() {
 
     let err = decode::decode_jpeg_fast_with_icc(&bomb, false).unwrap_err();
     assert!(err.to_string().contains("Progressive JPEG"), "应明确拦截 Progressive JPEG 炸弹: {err}");
+}
+
+#[test]
+fn pixel_byte_budget_reentrant_same_thread_does_not_deadlock() {
+    const MIB: usize = 1024 * 1024;
+    let budget = Arc::new(PixelByteBudget::new(64 * MIB));
+
+    // 外层已占满 64 MiB 配额，同线程重入嵌套申请不得自锁
+    {
+        let outer = budget.acquire(64 * MIB);
+        assert_eq!(budget.in_flight_bytes(), 64 * MIB);
+        {
+            let inner_small = budget.acquire(32 * MIB);
+            assert_eq!(budget.in_flight_bytes(), 64 * MIB);
+            {
+                let inner_large = budget.acquire(64 * MIB);
+                assert_eq!(budget.in_flight_bytes(), 64 * MIB);
+                drop(inner_large);
+            }
+            drop(inner_small);
+        }
+        assert_eq!(budget.in_flight_bytes(), 64 * MIB);
+        drop(outer);
+    }
+    assert_eq!(budget.in_flight_bytes(), 0, "嵌套重入全部释放后在途字节必须精确归零");
+
+    // 验证外层申请较小额度、内层申请更大额度时能正确按差值计账并在 Drop 后归零
+    {
+        let outer = budget.acquire(16 * MIB);
+        assert_eq!(budget.in_flight_bytes(), 16 * MIB);
+        {
+            let inner = budget.acquire(48 * MIB);
+            assert_eq!(budget.in_flight_bytes(), 48 * MIB);
+            drop(inner);
+        }
+        assert_eq!(budget.in_flight_bytes(), 16 * MIB);
+        drop(outer);
+    }
+    assert_eq!(budget.in_flight_bytes(), 0);
+}
+
+#[test]
+fn cmyk_export_resize_preserves_cmy_when_k_is_zero_and_embeds_tiff_icc() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let src = tmp.path().join("pure_yellow.png");
+    // 纯黄 RGB(255, 255, 0) 转 CMYK 后 K≈0、Y 极高；若错误按 RGBA 预乘会把 C/M/Y 全部乘以 K=0 变成纯白
+    fs::write(&src, testdata::solid_png(32, 32, [255, 255, 0, 255])).unwrap();
+
+    let out_tif = tmp.path().join("yellow_cmyk_16.tiff");
+    let mut params = default_convert_params(&src, &out_tif, "tiff");
+    params.color_space = "cmyk".into();
+    params.max_edge = 16; // 触发 resize_and_rotate_export_buf 缩放分支
+    let res = convert_single_image(&params, None, false).unwrap();
+    assert_eq!((res.width, res.height), (16, 16));
+
+    let tif_bytes = fs::read(&out_tif).unwrap();
+    let mut dec = tiff::decoder::Decoder::new(Cursor::new(&tif_bytes)).unwrap();
+    assert_eq!(dec.colortype().unwrap(), tiff::ColorType::CMYK(8));
+    assert_eq!(dec.dimensions().unwrap(), (16, 16));
+    let tiff::decoder::DecodingResult::U8(pixels) = dec.read_image().unwrap() else {
+        panic!("预期 CMYK8 U8 解码结果");
+    };
+    let (c, m, y, k) = (pixels[0], pixels[1], pixels[2], pixels[3]);
+    assert!(
+        y > 150 && k < 30,
+        "CMYK 缩放严禁将 K 当作 Alpha 预乘销毁 Y 通道，实际 CMYK=({c},{m},{y},{k})"
+    );
+
+    // 同时验证 Tag 34675 内嵌 ICC 已写入 TIFF
+    let (model, _bits, icc) = crate::color_core::extract_tiff_color_info(&tif_bytes)
+        .expect("应能读取导出 TIFF 色彩信息");
+    assert_eq!(model, crate::color_core::ColorModel::Cmyk);
+    assert!(
+        icc.as_deref().is_some_and(|b| b.len() >= 128),
+        "CMYK 导出 TIFF 必须写入 Tag 34675 内嵌 ICC"
+    );
+}
+
+#[test]
+fn lossless_scrub_preserves_exif_orientation_and_refuses_clobbering_non_orient_exif() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let base_jpg = testdata::solid_jpeg(24, 16, [120, 180, 90]);
+    let rot90_jpg = lossless_rotate_orientation(ImageFormat::Jpeg, &base_jpg, 90).unwrap();
+    assert_eq!(decode::extract_exif_orientation(ImageFormat::Jpeg, &rot90_jpg), 6);
+
+    // 注入 COM 隐私注释
+    let mut dirty_jpg = Vec::new();
+    dirty_jpg.extend_from_slice(&rot90_jpg[..2]);
+    let secret = b"GPS:31.2304,121.4737";
+    dirty_jpg.extend_from_slice(&[0xFF, 0xFE]);
+    dirty_jpg.extend_from_slice(&((secret.len() + 2) as u16).to_be_bytes());
+    dirty_jpg.extend_from_slice(secret);
+    dirty_jpg.extend_from_slice(&rot90_jpg[2..]);
+
+    let src = tmp.path().join("oriented_dirty.jpg");
+    fs::write(&src, &dirty_jpg).unwrap();
+
+    // 1) strip_metadata=true + rotate=0 + quality>=95：走无损清洗快车道，洗掉隐私注释但保留 EXIF 方向 6
+    let dst_keep = tmp.path().join("scrubbed_keep_orient.jpg");
+    let mut p_keep = default_convert_params(&src, &dst_keep, "jpg");
+    p_keep.quality = 95;
+    p_keep.strip_metadata = true;
+    p_keep.rotate_degrees = 0;
+    convert_single_image(&p_keep, None, false).unwrap();
+    let keep_bytes = fs::read(&dst_keep).unwrap();
+    assert!(!keep_bytes.windows(secret.len()).any(|w| w == secret));
+    assert_eq!(
+        decode::extract_exif_orientation(ImageFormat::Jpeg, &keep_bytes),
+        6,
+        "无损清洗隐私元数据时必须保留原始 EXIF 旋转方向"
+    );
+
+    // 2) strip_metadata=true + rotate=90：方向 6 再顺转 90° -> 方向 3
+    let dst_rot = tmp.path().join("scrubbed_rot90.jpg");
+    let mut p_rot = default_convert_params(&src, &dst_rot, "jpg");
+    p_rot.strip_metadata = true;
+    p_rot.rotate_degrees = 90;
+    convert_single_image(&p_rot, None, false).unwrap();
+    let rot_bytes = fs::read(&dst_rot).unwrap();
+    assert!(!rot_bytes.windows(secret.len()).any(|w| w == secret));
+    assert_eq!(decode::extract_exif_orientation(ImageFormat::Jpeg, &rot_bytes), 3);
+
+    // 3) 已有 EXIF 块不含 0x0112 标签时，无损旋转必须拒绝静默覆盖整块 EXIF（返回 UnsupportedFormat）
+    let mut custom_tiff = Vec::new();
+    custom_tiff.extend_from_slice(b"MM");
+    custom_tiff.extend_from_slice(&42u16.to_be_bytes());
+    custom_tiff.extend_from_slice(&8u32.to_be_bytes());
+    custom_tiff.extend_from_slice(&1u16.to_be_bytes());
+    // Tag 0x010F (Make) 而非 0x0112 (Orientation)
+    custom_tiff.extend_from_slice(&0x010Fu16.to_be_bytes());
+    custom_tiff.extend_from_slice(&2u16.to_be_bytes());
+    custom_tiff.extend_from_slice(&4u32.to_be_bytes());
+    custom_tiff.extend_from_slice(b"CAM\0");
+    custom_tiff.extend_from_slice(&0u32.to_be_bytes());
+
+    let mut exif_app1 = b"Exif\0\0".to_vec();
+    exif_app1.extend_from_slice(&custom_tiff);
+    let mut jpg_no_orient_tag = Vec::new();
+    jpg_no_orient_tag.extend_from_slice(&base_jpg[..2]);
+    jpg_no_orient_tag.extend_from_slice(&[0xFF, 0xE1]);
+    jpg_no_orient_tag.extend_from_slice(&((exif_app1.len() + 2) as u16).to_be_bytes());
+    jpg_no_orient_tag.extend_from_slice(&exif_app1);
+    jpg_no_orient_tag.extend_from_slice(&base_jpg[2..]);
+
+    let rot_err = lossless_rotate_orientation(ImageFormat::Jpeg, &jpg_no_orient_tag, 90)
+        .expect_err("已有 EXIF 缺失 0x0112 标签时不得静默抹除原有 EXIF");
+    assert_eq!(rot_err.code(), crate::error::ERR_UNSUPPORTED_FORMAT);
+
+    // 4) WebP 仅清 HDR (strip_hdr=true, strip_privacy=false) 时必须保留 EXIF 块
+    let raw_webp = webp::Encoder::from_rgba(&[80u8; 8 * 6 * 4], 8, 6).encode_lossless().to_vec();
+    let webp_with_exif = lossless_rotate_orientation(ImageFormat::WebP, &raw_webp, 90).unwrap();
+    let webp_hdr_only = lossless_scrub_bytes(
+        ImageFormat::WebP,
+        &webp_with_exif,
+        ScrubOptions { keep_icc: true, strip_privacy: false, strip_hdr: true },
+    )
+    .unwrap();
+    assert_eq!(
+        decode::extract_exif_orientation(ImageFormat::WebP, &webp_hdr_only),
+        6,
+        "WebP strip_hdr=true, strip_privacy=false 时不得误删 EXIF"
+    );
 }

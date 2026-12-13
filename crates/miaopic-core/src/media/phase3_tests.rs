@@ -286,6 +286,34 @@ fn streaming_animation_decodes_multiframe_gif_and_resets() {
     assert_eq!(a_again.frame_index, 0);
 }
 
+#[test]
+fn pdf_scale_guard_blocks_oversized_mediabox_oom_and_qoi_rejects_truncation() {
+    // 1) 超大 PDF 页面 (1,000,000 × 1,000,000 pt)：移除 0.05 下限后输出边长必须收敛至 MAX_PDF_RENDER_EDGE 以内
+    let (scale, out_w, out_h) = pdf_ai::compute_pdf_render_scale(1_000_000.0, 1_000_000.0, 2560)
+        .expect("超大 PDF 页面应按比例安全缩小而非触发 OOM");
+    assert!(scale < 0.05, "不得再被 0.05 下限钳制导致 50000×50000 炸弹，实际 scale={scale}");
+    assert!(
+        out_w.max(out_h) <= pdf_ai::MAX_PDF_RENDER_EDGE,
+        "输出尺寸超限：{out_w}×{out_h}"
+    );
+    assert!(pdf_ai::compute_pdf_render_scale(0.0, 100.0, 2560).is_err());
+    assert!(pdf_ai::compute_pdf_render_scale(f32::NAN, 100.0, 2560).is_err());
+
+    // 2) QOI 截断像素流与缺失结束标记必须报错，不得静默填充残留像素
+    let qoi_src = vec![200u8; 8 * 4 * 4];
+    let valid_qoi = qoi::encode_qoi_for_test(8, 4, &qoi_src, 4);
+    assert!(qoi::decode_qoi(&valid_qoi).is_ok());
+
+    let mut bad_marker = valid_qoi.clone();
+    *bad_marker.last_mut().unwrap() = 0x00; // 破坏 8 字节结束标记
+    assert!(qoi::decode_qoi(&bad_marker).is_err(), "损坏的 QOI 结束标记必须报错");
+
+    let mut truncated_stream = Vec::new();
+    truncated_stream.extend_from_slice(&valid_qoi[..14]); // 仅保留 14 字节头
+    truncated_stream.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]); // 无像素数据直接结束
+    assert!(qoi::decode_qoi(&truncated_stream).is_err(), "截断的 QOI 像素流必须报错");
+}
+
 fn encode_base64_for_test(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);

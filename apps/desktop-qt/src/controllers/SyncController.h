@@ -74,8 +74,8 @@ public:
     // 增量同步配置与执行
     Q_INVOKABLE void refreshSyncStatus();
     Q_INVOKABLE void ensureManagedRoot(const QString& nameHint = QString());
-    Q_INVOKABLE void ensureIndexedRoot(const QString& nameHint = QString());
-    Q_INVOKABLE void initNasSharedRoot(const QString& nasDir, const QString& nameHint = QString());
+    void ensureIndexedRoot(const QString& nameHint = QString());
+    void initNasSharedRoot(const QString& nasDir, const QString& nameHint = QString());
     Q_INVOKABLE void saveSyncConfig(const QString& backendType, const QString& remotePath,
                                     const QString& deviceId, bool thinClient, bool autoSync,
                                     bool ensureManagedRoot = false) {
@@ -131,6 +131,7 @@ private:
     template <typename FfiFn, typename OkFn, typename ErrFn, typename... Args>
     void dispatchSyncJson(FfiFn ffiFn, OkFn&& onOk, ErrFn&& onErr, Args&&... args);
     void failSync(const FfiCallResult& res, bool toast = true);
+    bool rejectIfReadOnly(const QString& msg, bool silent = false);
     [[nodiscard]] bool canAutoSyncNow() const;
     void finishJoinNasSharedLibrary(const QString& nasDir);
     void onLibraryStateUpdated();
@@ -181,6 +182,8 @@ private:
     QString m_lastSyncSummary;
     QString m_lastError;
     QString m_lastSyncedDbKey;
+    QString m_lastStatusRefreshedDbKey;
+    uint64_t m_lastStatusRefreshedEpoch = 0;
     uint64_t m_libraryGen = 0;
     uint64_t m_statusSeq = 0;
     QTimer m_autoSyncTimer;

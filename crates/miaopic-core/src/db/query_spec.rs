@@ -244,12 +244,12 @@ pub(crate) fn expand_format_aliases(raw_exts: &[String]) -> Vec<String> {
     expanded
 }
 
-/// 组装分页查询 SQL 与附加排序/分页绑定值（`run_query` 与 `run_query_with_total` 共用）。
+/// 组装分页查询 SQL 与附加排序/分页绑定值。
 fn build_paged_sql(
     spec: &QuerySpec,
     q: &AssetQuery,
     select_cols: &str,
-) -> (String, Vec<Box<dyn ToSql>>, i64) {
+) -> (String, Vec<Box<dyn ToSql>>) {
     let limit = q.limit.unwrap_or(AssetQuery::DEFAULT_LIMIT).clamp(1, 100_000);
     let offset = q.offset.unwrap_or(0).max(0);
     let base = spec.binds.len();
@@ -284,7 +284,7 @@ fn build_paged_sql(
         spec.joins,
         spec.where_clause(),
     );
-    (sql, extra, offset)
+    (sql, extra)
 }
 
 /// 按条件取素材卡片。
@@ -299,37 +299,30 @@ pub(crate) fn run_query(
     spec: &QuerySpec,
     q: &AssetQuery,
 ) -> MiaoResult<Vec<AssetCard>> {
-    let (sql, extra, _) = build_paged_sql(spec, q, CARD_COLS);
+    let (sql, extra) = build_paged_sql(spec, q, CARD_COLS);
     let binds = spec.bind_refs(&extra);
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(binds.as_slice(), map_card)?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-/// 单遍执行同时获取分页卡片与全量命中总数（`COUNT(*) OVER()`），消除 `search_ast` 双重扫描。
+/// 先执行分页 `LIMIT`/`OFFSET` 查询（避免 `COUNT(*) OVER()` 迫使 SQLite 提前物化全集破坏索引短路）；
+/// 若未满页则直接算出精确总数，零额外计数查询，否则执行无 `ORDER BY` 的轻量 `SELECT COUNT(*)`。
 pub(crate) fn run_query_with_total(
     conn: &Connection,
     spec: &QuerySpec,
     q: &AssetQuery,
 ) -> MiaoResult<(Vec<AssetCard>, i64)> {
-    let cols = format!("{CARD_COLS}, COUNT(*) OVER() AS _total_cnt");
-    let (sql, extra, offset) = build_paged_sql(spec, q, &cols);
-    let binds = spec.bind_refs(&extra);
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(binds.as_slice(), |r| Ok((map_card(r)?, r.get::<_, i64>(17)?)))?;
-
-    let mut out = Vec::new();
-    let mut total: Option<i64> = None;
-    for row in rows {
-        let (card, t) = row?;
-        total.get_or_insert(t);
-        out.push(card);
-    }
-    let resolved_total = match total {
-        Some(t) => t,
-        None if offset == 0 => 0,
-        // 翻页偏移越过末页导致空结果时，复用同一份 QuerySpec 补一次轻量 COUNT
-        None => run_count(conn, spec)?,
+    let limit = q.limit.unwrap_or(AssetQuery::DEFAULT_LIMIT).clamp(1, 100_000);
+    let offset = q.offset.unwrap_or(0).max(0);
+    let out = run_query(conn, spec, q)?;
+    let len = out.len() as i64;
+    let resolved_total = if offset == 0 && len < limit {
+        len
+    } else if offset > 0 && len > 0 && len < limit {
+        offset.saturating_add(len)
+    } else {
+        run_count(conn, spec)?
     };
     Ok((out, resolved_total))
 }

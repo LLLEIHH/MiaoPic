@@ -125,7 +125,7 @@ Item {
             ShaderEffect {
                 id: thumbShader
                 anchors.fill: parent; z: -1
-                visible: card.shouldLoadThumb && thumbImage.status === Image.Ready && !(card.wantLodUpgrade && lodImage.status === Image.Ready) && width > 0 && height > 0
+                visible: card.shouldLoadThumb && thumbImage.status === Image.Ready && !(lodShader.visible && lodShader.opacity >= 0.99) && width > 0 && height > 0
                 property var source: thumbImage
                 property var lutTex: card.gridLutSource ? card.gridLutSource : thumbImage
                 property real itemWidth: thumbShader.width; property real itemHeight: thumbShader.height
@@ -151,7 +151,7 @@ Item {
                 property real bottomRadius: card.cardFooterHeight > 0 ? 0 : Math.max(1, Theme.radiusCard - 1)
                 property real lutEnabled: (card.gridLutEnabled && card.gridLutSource !== null) ? 1.0 : 0.0
                 fragmentShader: "qrc:/qt/qml/MiaoPic/shaders/rounded_clip.frag.qsb"
-                Behavior on opacity { enabled: card.wantLodUpgrade && lodImage.status === Image.Ready; OpacityAnimator { duration: 120; easing.type: Easing.OutCubic } }
+                Behavior on opacity { enabled: card.wantLodUpgrade && lodImage.status === Image.Ready; NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
             }
 
             Column {

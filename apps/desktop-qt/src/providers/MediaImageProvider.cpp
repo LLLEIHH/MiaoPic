@@ -80,44 +80,15 @@ uint32_t requestedEdgeFor(const QSize& size) {
 
 /// 将 `MiaoFfiImageResult` 零拷贝移交为 `QImage`（支持预乘 Alpha 与只读 `Arc<[u8]>` 共享缓冲）。
 QImage takeZeroCopyImage(MiaoFfiImageResult& ffiRes, double elapsedMs, MediaLoadState* outState) {
-    const uint64_t expectedBytes =
-        static_cast<uint64_t>(ffiRes.width) * static_cast<uint64_t>(ffiRes.height) * 4ULL;
-    if (!ffiRes.rgba_ptr || ffiRes.width == 0 || ffiRes.height == 0 ||
-        ffiRes.width > static_cast<uint32_t>(std::numeric_limits<int>::max() / 4) ||
-        ffiRes.height > static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
-        static_cast<uint64_t>(ffiRes.rgba_len) < expectedBytes) {
-        return {};
-    }
-
-    const bool isSharedArc = (ffiRes.rgba_arc_ctx != nullptr);
-    auto* cleanup = new RustRgbaCleanup{ffiRes.rgba_ptr, ffiRes.rgba_len, ffiRes.rgba_cap,
-                                        ffiRes.rgba_arc_ctx};
-    const int imgW = static_cast<int>(ffiRes.width);
-    const int imgH = static_cast<int>(ffiRes.height);
-    const qsizetype stride = static_cast<qsizetype>(ffiRes.width) * 4;
-    const QImage::Format fmt =
-        ffiRes.premultiplied ? QImage::Format_RGBA8888_Premultiplied : QImage::Format_RGBA8888;
-
-    // 共享 `Arc<[u8]>` 构造为只读 `const uchar*`，且不调用 `setColorSpace()` 避免 Qt 6 `detach()` 深拷贝。
-    QImage image =
-        isSharedArc ? QImage(static_cast<const uchar*>(ffiRes.rgba_ptr), imgW, imgH, stride, fmt,
-                             &freeRustRgba, cleanup)
-                    : QImage(ffiRes.rgba_ptr, imgW, imgH, stride, fmt, &freeRustRgba, cleanup);
-
-    ffiRes.rgba_ptr = nullptr;
-    ffiRes.rgba_len = 0;
-    ffiRes.rgba_cap = 0;
-    ffiRes.rgba_arc_ctx = nullptr;
-    if (image.isNull()) {
-        freeRustRgba(cleanup);
-        return {};
-    }
-    if (!isSharedArc) image.setColorSpace(QColorSpace::SRgb);
+    QImage image = wrapRustRgba8Image(ffiRes.rgba_ptr, ffiRes.rgba_len, ffiRes.rgba_cap,
+                                      ffiRes.rgba_arc_ctx, ffiRes.width, ffiRes.height,
+                                      ffiRes.premultiplied);
+    if (image.isNull()) return {};
 
     if (outState) {
         outState->status = QStringLiteral("ready");
-        outState->width = imgW;
-        outState->height = imgH;
+        outState->width = image.width();
+        outState->height = image.height();
         outState->naturalWidth = static_cast<int>(ffiRes.natural_width);
         outState->naturalHeight = static_cast<int>(ffiRes.natural_height);
         outState->colorMode = takeCString(ffiRes.color_mode);
@@ -281,22 +252,26 @@ struct RustThumbCallbackCtx {
                 static_cast<RustThumbCallbackCtx*>(userData));
             if (!ctx) return;
 
-            const double elapsedMs = static_cast<double>(ctx->timer.nsecsElapsed()) / 1'000'000.0;
-            const QString kind = QStringLiteral("thumb");
+            const bool trackState = ctx->registryState && ctx->registryState->isAlive() &&
+                                    ctx->registryState->isStateTrackingEnabled();
+            const double elapsedMs =
+                (trackState && ctx->timer.isValid())
+                    ? (static_cast<double>(ctx->timer.nsecsElapsed()) / 1'000'000.0)
+                    : 0.0;
             MediaLoadState st;
             QString err;
             QImage image;
             if (ctx->cancelled->load(std::memory_order_relaxed)) {
                 ffiGuard.releaseNow();
-                st = makeStatusState(QStringLiteral("cancelled"), elapsedMs);
+                if (trackState) st = makeStatusState(QStringLiteral("cancelled"), elapsedMs);
                 err = QStringLiteral("ERR_CANCELLED: 缩略图任务已取消");
             } else {
                 image = extractFfiImage(ffiRes, ffiGuard, elapsedMs,
                                         QStringLiteral("缩略图像素缓冲区无效或零拷贝封装失败"),
-                                        &st, &err);
+                                        trackState ? &st : nullptr, &err);
             }
-            if (ctx->registryState && ctx->registryState->isAlive()) {
-                ctx->registryState->updateState(ctx->key, kind, st);
+            if (trackState) {
+                ctx->registryState->updateState(ctx->key, QStringLiteral("thumb"), st);
             }
             MediaImageResponse::deliver(ctx->response, std::move(image), std::move(err));
         } catch (...) {
@@ -335,7 +310,7 @@ bool MediaImageResponse::resolveSourceOrFail(MediaRegistry* registry, const QStr
         return false;
     }
     auto failWith = [&](const MediaLoadState& st) {
-        registry->updateState(key, kind, st);
+        if (registry->isStateTrackingEnabled()) registry->updateState(key, kind, st);
         deliver(this, {}, st.errorCode + QStringLiteral(": ") + st.errorMessage);
         return false;
     };
@@ -391,23 +366,26 @@ void MediaImageResponse::startPreviewRequest(MediaRegistry* registry, QThreadPoo
                            taskCancelled = std::move(taskCancelled)]() {
             const QString kind = QStringLiteral("preview");
             if (!state || !state->isAlive()) return;
+            const bool trackState = state->isStateTrackingEnabled();
             auto finishCancelled = [&](double ms, const QString& msg) {
-                const MediaLoadState st = makeStatusState(QStringLiteral("cancelled"), ms);
-                state->updateState(key, kind, st);
+                const MediaLoadState st =
+                    trackState ? makeStatusState(QStringLiteral("cancelled"), ms) : MediaLoadState{};
+                if (trackState) state->updateState(key, kind, st);
                 state->finishSdrPreview(flightKey, taskId, {}, st, msg);
             };
             if (taskCancelled && taskCancelled->load(std::memory_order_relaxed)) {
                 finishCancelled(0.0, QStringLiteral("ERR_CANCELLED: 请求已取消"));
                 return;
             }
-            state->updateState(key, kind, makeStatusState(QStringLiteral("loading")));
+            if (trackState) state->updateState(key, kind, makeStatusState(QStringLiteral("loading")));
 
             QElapsedTimer timer;
-            timer.start();
+            if (trackState) timer.start();
             MiaoFfiImageResult ffiRes = resolvePreviewFastFfi(
                 taskId, entry.sourcePath, state->cacheRoot(), entry.fileHash, effectiveEdge);
             FfiImageGuard ffiGuard{ffiRes};
-            const double elapsedMs = static_cast<double>(timer.nsecsElapsed()) / 1'000'000.0;
+            const double elapsedMs =
+                trackState ? (static_cast<double>(timer.nsecsElapsed()) / 1'000'000.0) : 0.0;
 
             if ((taskCancelled && taskCancelled->load(std::memory_order_relaxed)) ||
                 ffiRes.status.code == MiaoFfiErrorCode_Cancelled) {
@@ -420,8 +398,8 @@ void MediaImageResponse::startPreviewRequest(MediaRegistry* registry, QThreadPoo
             QString err;
             QImage image = extractFfiImage(
                 ffiRes, ffiGuard, elapsedMs, QStringLiteral("预览像素缓冲区无效或零拷贝封装失败"),
-                &st, &err);
-            state->updateState(key, kind, st);
+                trackState ? &st : nullptr, &err);
+            if (trackState) state->updateState(key, kind, st);
             if (image.isNull()) {
                 state->finishSdrPreview(flightKey, taskId, {}, st, err);
                 return;
@@ -459,18 +437,20 @@ void MediaImageResponse::startThumbRequest(MediaRegistry* registry, const QStrin
                                      q.requestedEdge,
                                      q.cacheOnly};
 
+    const bool trackState = registry->isStateTrackingEnabled();
     QElapsedTimer memTimer;
-    memTimer.start();
+    if (trackState) memTimer.start();
     MiaoFfiImageResult memHit = miaopic_thumb_try_mem_hit(ffiReq);
     {
         FfiImageGuard memGuard{memHit};
         if (memHit.status.code == MiaoFfiErrorCode_Ok && memHit.rgba_ptr && memHit.width > 0 &&
             memHit.height > 0) {
             MediaLoadState ready;
-            QImage image = takeZeroCopyImage(
-                memHit, static_cast<double>(memTimer.nsecsElapsed()) / 1'000'000.0, &ready);
+            const double elapsedMs =
+                trackState ? (static_cast<double>(memTimer.nsecsElapsed()) / 1'000'000.0) : 0.0;
+            QImage image = takeZeroCopyImage(memHit, elapsedMs, trackState ? &ready : nullptr);
             memGuard.releaseNow();
-            registry->updateState(key, kind, ready);
+            if (trackState) registry->updateState(key, kind, ready);
             deliver(this, std::move(image), {});
             return;
         }
@@ -480,14 +460,143 @@ void MediaImageResponse::startThumbRequest(MediaRegistry* registry, const QStrin
         deliver(this, {}, QStringLiteral("ERR_DEFERRED_SCROLL: 高速滚动暂缓磁盘解码"));
         return;
     }
-    if (!q.cacheOnly) {
+    if (!q.cacheOnly && trackState) {
         registry->updateState(key, kind, makeStatusState(QStringLiteral("loading")));
     }
 
     auto* ctx = new RustThumbCallbackCtx{this, m_registryState, m_cancelled, key, {}};
-    ctx->timer.start();
+    if (trackState) ctx->timer.start();
     m_rustTaskId.store(miaopic_thumb_submit_async(ffiReq, &RustThumbCallbackCtx::onComplete, ctx),
                        std::memory_order_release);
+}
+
+QImage wrapRustRgba8Image(uint8_t*& ptr, uintptr_t& len, uintptr_t& cap, void*& arcCtx,
+                          uint32_t width, uint32_t height, bool premultiplied) {
+    const uint64_t expectedBytes =
+        static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4ULL;
+    if (!ptr || width == 0 || height == 0 ||
+        width > static_cast<uint32_t>(std::numeric_limits<int>::max() / 4) ||
+        height > static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
+        static_cast<uint64_t>(len) < expectedBytes) {
+        return {};
+    }
+
+    const bool isSharedArc = (arcCtx != nullptr);
+    auto* cleanup = new RustRgbaCleanup{ptr, len, cap, arcCtx};
+    const int imgW = static_cast<int>(width);
+    const int imgH = static_cast<int>(height);
+    const qsizetype stride = static_cast<qsizetype>(width) * 4;
+    const QImage::Format fmt =
+        premultiplied ? QImage::Format_RGBA8888_Premultiplied : QImage::Format_RGBA8888;
+
+    // 共享 `Arc<[u8]>` 构造为只读 `const uchar*`，且不调用 `setColorSpace()` 避免 Qt 6 `detach()` 深拷贝。
+    QImage image =
+        isSharedArc ? QImage(static_cast<const uchar*>(ptr), imgW, imgH, stride, fmt,
+                             &freeRustRgba, cleanup)
+                    : QImage(ptr, imgW, imgH, stride, fmt, &freeRustRgba, cleanup);
+
+    ptr = nullptr;
+    len = 0;
+    cap = 0;
+    arcCtx = nullptr;
+    if (image.isNull()) {
+        freeRustRgba(cleanup);
+        return {};
+    }
+    if (!isSharedArc) image.setColorSpace(QColorSpace::SRgb);
+    return image;
+}
+
+QImage wrapRustRgba8Image(uint8_t*& ptr, uintptr_t& len, uintptr_t& cap, uint32_t width,
+                          uint32_t height, bool premultiplied) {
+    void* noArc = nullptr;
+    return wrapRustRgba8Image(ptr, len, cap, noArc, width, height, premultiplied);
+}
+
+QImage toGrayscaleRgba8(const QImage& src) {
+    if (src.isNull()) return {};
+    const bool premul = (src.format() == QImage::Format_RGBA8888_Premultiplied);
+    QImage out = (premul || src.format() == QImage::Format_RGBA8888)
+                     ? src.copy()
+                     : src.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
+    const bool isPremulOut = (out.format() == QImage::Format_RGBA8888_Premultiplied);
+    const int h = out.height();
+    const int w = out.width();
+    for (int y = 0; y < h; ++y) {
+        auto* px = out.scanLine(y);
+        for (int x = 0; x < w; ++x, px += 4) {
+            uint32_t luma = (54u * px[0] + 183u * px[1] + 19u * px[2] + 128u) >> 8;
+            if (isPremulOut && luma > px[3]) luma = px[3];
+            const auto g = static_cast<uchar>(luma);
+            px[0] = px[1] = px[2] = g;
+        }
+    }
+    return out;
+}
+
+bool decodeHdrEntrySync(const QString& sourcePath, uint32_t maxEdge, bool rawLinear,
+                        uint64_t taskId, HdrPreviewEntry& outEntry, QString& outError) {
+    const QByteArray pathUtf8 = sourcePath.toUtf8();
+    MiaoFfiHdrImageResult res =
+        taskId != 0
+            ? miaopic_media_resolve_hdr_preview_cancellable(taskId, pathUtf8.constData(), maxEdge,
+                                                            rawLinear)
+            : miaopic_media_resolve_hdr_preview(pathUtf8.constData(), maxEdge, rawLinear);
+    bool ok = false;
+    if (res.status.code == MiaoFfiErrorCode_Ok && res.width > 0 && res.height > 0) {
+        if (res.has_gain_map_dual && res.base_rgba8_ptr != nullptr && res.base_rgba8_len > 0 &&
+            res.gainmap_rgba8_ptr != nullptr && res.gainmap_rgba8_len > 0 &&
+            res.gainmap_width > 0 && res.gainmap_height > 0) {
+            ok = true;
+            outEntry.isGainMapDual = true;
+            outEntry.baseRgba8Bytes = std::make_shared<Rgba8Buffer>(
+                res.base_rgba8_ptr, res.base_rgba8_len, res.base_rgba8_cap);
+            outEntry.gainMapSize =
+                QSize(static_cast<int>(res.gainmap_width), static_cast<int>(res.gainmap_height));
+            outEntry.gainMapRgba8Bytes = std::make_shared<Rgba8Buffer>(
+                res.gainmap_rgba8_ptr, res.gainmap_rgba8_len, res.gainmap_rgba8_cap);
+            outEntry.gainMapParams.basePrimaries = static_cast<int32_t>(res.base_primaries);
+            for (int i = 0; i < 3; ++i) {
+                outEntry.gainMapParams.gainMapMin[static_cast<size_t>(i)] = res.gain_map_min[i];
+                outEntry.gainMapParams.gainMapMax[static_cast<size_t>(i)] = res.gain_map_max[i];
+                outEntry.gainMapParams.gamma[static_cast<size_t>(i)] = res.gain_map_gamma[i];
+                outEntry.gainMapParams.offsetSdr[static_cast<size_t>(i)] =
+                    res.gain_map_offset_sdr[i];
+                outEntry.gainMapParams.offsetHdr[static_cast<size_t>(i)] =
+                    res.gain_map_offset_hdr[i];
+            }
+            outEntry.gainMapParams.hdrCapacityMin = res.hdr_capacity_min;
+            outEntry.gainMapParams.hdrCapacityMax = res.hdr_capacity_max;
+            res.base_rgba8_ptr = nullptr;
+            res.base_rgba8_len = res.base_rgba8_cap = 0;
+            res.gainmap_rgba8_ptr = nullptr;
+            res.gainmap_rgba8_len = res.gainmap_rgba8_cap = 0;
+        } else if (res.rgba16f_ptr != nullptr && res.rgba16f_len > 0) {
+            ok = true;
+            outEntry.isGainMapDual = false;
+            outEntry.rgba16fBytes = std::make_shared<HdrPixelBuffer>(
+                res.rgba16f_ptr, res.rgba16f_len, res.rgba16f_cap);
+            res.rgba16f_ptr = nullptr;
+            res.rgba16f_len = res.rgba16f_cap = 0;
+        }
+        if (ok) {
+            outEntry.size = QSize(static_cast<int>(res.width), static_cast<int>(res.height));
+            outEntry.hdrKind =
+                res.hdr_kind != nullptr ? QString::fromUtf8(res.hdr_kind) : QStringLiteral("none");
+            outEntry.profileLabel =
+                res.profile_label != nullptr ? QString::fromUtf8(res.profile_label) : QString();
+            outEntry.maxNits = res.max_nits;
+            outEntry.bitDepth = static_cast<int>(res.bit_depth);
+            outEntry.isHdr = res.is_hdr;
+            outEntry.colorSpace = static_cast<int>(res.color_space);
+        }
+    }
+    if (!ok) {
+        outError = res.status.message != nullptr ? QString::fromUtf8(res.status.message)
+                                                 : QStringLiteral("HDR 解码失败");
+    }
+    miaopic_ffi_hdr_image_result_free(res);
+    return ok;
 }
 
 QImage decodeRustPreviewToImage(const QString& absPath, const QString& cacheRoot, uint32_t maxEdge,

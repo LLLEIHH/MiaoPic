@@ -53,7 +53,7 @@ MContextMenu {
         visible: !imgMenu.isMissing
         enabled: !imgMenu.isOffline
         text: "打开大图预览"
-        shortcutHint: "Space"
+        shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqOpenLightbox)
         onTriggered: imgMenu.requestLightbox(imgMenu.assetId, imgMenu.node)
     }
     MContextMenuItem {
@@ -101,14 +101,14 @@ MContextMenu {
         visible: !imgMenu.isMissing
         enabled: !imgMenu.isOffline
         text: "复制图片（位图）"
-        shortcutHint: "Ctrl+C"
+        shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqCopyBitmap)
         onTriggered: BoardController.copySelectedNodesToClipboard()
     }
     MContextMenuItem {
         visible: !imgMenu.isMissing
         enabled: imgMenu.canWrite
         text: "在白板内克隆节点"
-        shortcutHint: "Ctrl+D"
+        shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardClone)
         onTriggered: BoardController.cloneSelectedNodes()
     }
 
@@ -131,7 +131,7 @@ MContextMenu {
 
         MContextMenuItem {
             text: (imgMenu.isFlipH ? "✓ " : "") + "水平镜像"
-            shortcutHint: "H"
+            shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardFlipH)
             onTriggered: BoardController.toggleImageFlipH([imgMenu.nodeId])
         }
         MContextMenuItem {
@@ -174,30 +174,17 @@ MContextMenu {
     MContextSeparator { visible: !imgMenu.isMissing }
 
     // ═══ 三、层级与分组 ═══
-    BoardMenuIconBar {
+    BoardLayerOrderRow {
         visible: !imgMenu.isMissing
         menuInnerWidth: imgMenu.implicitWidth - 8
-        label: "排列层级"
-        shortcutHint: "[ / ]"
         barEnabled: imgMenu.canWrite
-        buttons: [
-            { op: "front", icon: "layer-top", tip: "置顶" },
-            { op: "up", icon: "layer-up", tip: "上移一层 (])" },
-            { op: "down", icon: "layer-down", tip: "下移一层 ([)" },
-            { op: "back", icon: "layer-bottom", tip: "置底" }
-        ]
-        onActionTriggered: (op) => {
-            if (op === "front") BoardController.bringSelectedToFront()
-            else if (op === "up") BoardController.bringSelectedForward()
-            else if (op === "down") BoardController.sendSelectedBackward()
-            else if (op === "back") BoardController.sendSelectedToBack()
-            imgMenu.close()
-        }
+        onMenuCloseRequested: imgMenu.close()
     }
     MContextMenuItem {
         visible: !imgMenu.isMissing
         enabled: imgMenu.canWrite
         text: imgMenu.inFrame ? "移出当前小画板" : "用小画板包裹"
+        shortcutHint: imgMenu.inFrame ? "" : ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardWrapFrame)
         onTriggered: {
             if (imgMenu.inFrame) BoardController.detachSelectedFromFrame()
             else BoardController.wrapSelectedInFrame("小画板", 24.0)
@@ -207,7 +194,7 @@ MContextMenu {
         visible: !imgMenu.isMissing
         enabled: imgMenu.canWrite
         text: imgMenu.isLocked ? "解锁节点" : "锁定节点"
-        shortcutHint: "Ctrl+L"
+        shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardToggleLock)
         onTriggered: BoardController.toggleLockSelected()
     }
 
@@ -218,7 +205,7 @@ MContextMenu {
         danger: true
         enabled: imgMenu.canWrite
         text: "移出白板"
-        shortcutHint: "Del"
+        shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqDelete)
         onTriggered: BoardController.deleteSelectedNodes()
     }
 }

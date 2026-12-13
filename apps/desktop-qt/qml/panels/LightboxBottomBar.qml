@@ -29,7 +29,8 @@ Item {
     property bool filmstripOpen: false
     property bool isOffline: false
 
-    readonly property bool hovered: barHover.hovered || previewPluginPopup.opened
+    readonly property bool popupOpen: previewPluginPopup.opened || previewPluginPopup.visible
+    readonly property bool hovered: barHover.hovered || barRoot.popupOpen
     readonly property var pluginActions: {
         const _dep = PluginController.plugins
         return PluginController.previewBarActionsFor(barRoot.assetExt)

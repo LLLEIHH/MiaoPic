@@ -9,7 +9,7 @@
 .PARAMETER Profile
     Cargo 构建配置：debug 或 release（默认 release）。
 .PARAMETER OutDir
-    插件部署目录（默认 v3/codecs-l3）。
+    插件部署目录（`-Target reference` 默认部署到仅限测试的 `v3/codecs-l3-dev`；`-Target audit` 默认审计生产目录 `v3/codecs-l3`）。
 #>
 [CmdletBinding()]
 param(
@@ -27,12 +27,22 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $V3Root = (Resolve-Path (Join-Path $ScriptDir "..")).Path
 $RepoRoot = (Resolve-Path (Join-Path $V3Root "..")).Path
 $VendorDir = Join-Path $RepoRoot ".cargo-vendor"
+$ProdCodecDir = Join-Path $V3Root "codecs-l3"
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
-    $OutDir = Join-Path $V3Root "codecs-l3"
+    $OutDir = if ($Target -eq "reference") {
+        Join-Path $V3Root "codecs-l3-dev"
+    } else {
+        $ProdCodecDir
+    }
 }
 
 function Invoke-BuildReference {
-    Write-Host "==> 构建 MiaoPic 官方 L3 参考插件 (miaopic-codec-reference, $Profile)" -ForegroundColor Cyan
+    $normOut = [System.IO.Path]::GetFullPath($OutDir).TrimEnd('\', '/')
+    $normProd = [System.IO.Path]::GetFullPath($ProdCodecDir).TrimEnd('\', '/')
+    if ($normOut.Equals($normProd, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "禁止将开发测试夹具 miaopic_codec_reference.dll 部署到生产目录 $ProdCodecDir，请改用 v3/codecs-l3-dev。"
+    }
+    Write-Host "==> 构建 MiaoPic L3 开发测试参考插件 (miaopic-codec-reference, $Profile)" -ForegroundColor Cyan
     $cargoArgs = @(
         "build",
         "--manifest-path", (Join-Path $V3Root "Cargo.toml"),
@@ -65,16 +75,20 @@ function Invoke-BuildReference {
 }
 
 function Invoke-AuditOutDir {
+    param([switch]$AllowDevReference)
     Write-Host "==> 审计 L3 插件目录: $OutDir" -ForegroundColor Cyan
     if (-not (Test-Path $OutDir)) {
         Write-Host "  目录尚不存在，跳过（主程序内置 L1+L2 独立运行）" -ForegroundColor Yellow
         return
     }
     $forbidden = @("WindowsCodecs.dll", "gswin64c.exe", "gsdll64.dll", "gsdll32.dll")
+    if (-not $AllowDevReference) {
+        $forbidden += "miaopic_codec_reference.dll"
+    }
     $dlls = Get-ChildItem -Path $OutDir -File -Filter "*.dll"
     foreach ($f in $dlls) {
         if ($forbidden -contains $f.Name) {
-            throw "GPL-3.0 违规：L3 插件目录禁止混入系统或 AGPL 动态库 $($f.Name)"
+            throw "发版合规拦截：生产 L3 插件目录禁止混入测试夹具、系统库或 AGPL 动态库 $($f.Name)"
         }
         if ($f.Name -notmatch '^miaopic_codec_[a-z0-9_]+\.dll$') {
             Write-Host "  [警告] 非标准 L3 命名，宿主将自动忽略: $($f.Name)" -ForegroundColor Yellow
@@ -97,7 +111,7 @@ function Show-ExternalBuildPlan {
 }
 
 switch ($Target) {
-    "reference"  { Invoke-BuildReference; Invoke-AuditOutDir }
+    "reference"  { Invoke-BuildReference; Invoke-AuditOutDir -AllowDevReference }
     "audit"      { Invoke-AuditOutDir }
     "print-plan" { Show-ExternalBuildPlan }
 }

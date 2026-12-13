@@ -244,3 +244,56 @@ fn mode_mapping_to_db_strings() {
     assert_eq!(PsdMode::Rgb.base_channels(), 3);
     assert_eq!(PsdMode::Grayscale.base_channels(), 1);
 }
+
+fn make_raw_header(
+    version: u16,
+    channels: u16,
+    width: u32,
+    height: u32,
+    depth: u16,
+    color_mode: u16,
+) -> Vec<u8> {
+    let mut b = Vec::with_capacity(HEADER_LEN);
+    b.extend_from_slice(SIGNATURE);
+    b.extend_from_slice(&version.to_be_bytes());
+    b.extend_from_slice(&[0u8; 6]);
+    b.extend_from_slice(&channels.to_be_bytes());
+    b.extend_from_slice(&height.to_be_bytes());
+    b.extend_from_slice(&width.to_be_bytes());
+    b.extend_from_slice(&depth.to_be_bytes());
+    b.extend_from_slice(&color_mode.to_be_bytes());
+    b
+}
+
+#[test]
+fn parse_header_bytes_validates_fields_and_color_modes() {
+    let h = parse_header_bytes(&make_raw_header(1, 3, 200, 150, 8, 3)).unwrap();
+    assert_eq!((h.version, h.channels, h.width, h.height, h.depth), (1, 3, 200, 150, 8));
+    assert_eq!(h.color_mode, PsdColorMode::Rgb);
+    assert!(!h.is_psb());
+    assert_eq!(h.pixel_count(), 30_000);
+
+    let psb = parse_header_bytes(&make_raw_header(2, 4, 100, 100, 16, 4)).unwrap();
+    assert!(psb.is_psb());
+    assert_eq!(psb.color_mode, PsdColorMode::Cmyk);
+
+    // 非零保留位、越界通道数、非法位深必须拒绝
+    let mut bad_reserved = make_raw_header(1, 3, 10, 10, 8, 3);
+    bad_reserved[7] = 1;
+    assert!(parse_header_bytes(&bad_reserved).unwrap_err().to_string().contains("保留位"));
+    assert!(parse_header_bytes(&make_raw_header(1, 0, 10, 10, 8, 3)).is_err());
+    assert!(parse_header_bytes(&make_raw_header(1, 57, 10, 10, 8, 3)).is_err());
+    for bad_depth in [2u16, 4, 12, 64] {
+        assert!(parse_header_bytes(&make_raw_header(1, 3, 10, 10, bad_depth, 3)).is_err());
+    }
+    for ok_depth in [1u16, 8, 16, 32] {
+        assert!(parse_header_bytes(&make_raw_header(1, 3, 10, 10, ok_depth, 3)).is_ok());
+    }
+
+    assert_eq!(PsdColorMode::from_u16(0).as_db_str(), "GRAYSCALE");
+    assert_eq!(PsdColorMode::from_u16(1).as_db_str(), "GRAYSCALE");
+    assert_eq!(PsdColorMode::from_u16(4).as_db_str(), "CMYK");
+    assert_eq!(PsdColorMode::from_u16(9).as_db_str(), "LAB");
+    assert_eq!(PsdColorMode::from_u16(2).as_db_str(), "RGB");
+    assert_eq!(PsdColorMode::from_u16(99), PsdColorMode::Unknown(99));
+}

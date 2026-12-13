@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use miaopic_core::db::roots::{self, NewLibraryRoot, RootMode};
 use miaopic_core::db::{plugin_store, pool};
 use miaopic_core::sync::backend::FsSyncBackend;
-use miaopic_core::sync::{self, SyncStatusSnapshot};
+use miaopic_core::sync::{self, default_device_id, SyncStatusSnapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -44,18 +44,6 @@ impl Default for SyncConfigDto {
             auto_sync: false,
         }
     }
-}
-
-fn default_device_id() -> String {
-    let host = std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "desktop".to_string());
-    let clean: String = host
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .take(24)
-        .collect();
-    if clean.is_empty() { "miaopic-dev".to_string() } else { format!("dev-{}", clean.to_ascii_lowercase()) }
 }
 
 #[derive(Default, Deserialize)]
@@ -113,11 +101,17 @@ fn ensure_managed_root_inner(db_path: &Path, name_hint: Option<&str>) -> Result<
     {
         return Ok(p);
     }
-    let assets_dir = db_path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(".")).join("assets");
-    fs::create_dir_all(&assets_dir)
+    let lib_dir = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    fs::create_dir_all(&lib_dir)
         .map_err(|e| MiaoFfiResult::err(MiaoFfiErrorCode::IoPermission, format!("创建托管素材目录失败: {e}")))?;
+    miaopic_core::import::ensure_images_dir(&lib_dir)
+        .map_err(|e| MiaoFfiResult::from_core_error(&e))?;
     let root_name = name_hint.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("托管素材库");
-    let root_path_str = assets_dir.to_string_lossy().into_owned();
+    let root_path_str = lib_dir.to_string_lossy().replace('\\', "/");
     pool::with_rw(db_path, |db| {
         if let Some(existing) = roots::list(db.conn())?.into_iter().find(|r| r.mode == RootMode::Managed) {
             return Ok(existing.root_path);

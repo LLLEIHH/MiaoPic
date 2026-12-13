@@ -25,7 +25,6 @@ class OrganizeController : public QObject {
     QML_SINGLETON
 
     Q_PROPERTY(QVariantMap activeDetail READ activeDetail NOTIFY detailChanged)
-    Q_PROPERTY(bool detailLoading READ detailLoading NOTIFY detailChanged)
     Q_PROPERTY(QString activeDetailAssetId READ activeDetailAssetId NOTIFY detailChanged)
     Q_PROPERTY(bool noteSaving READ noteSaving NOTIFY noteStateChanged)
     Q_PROPERTY(QString noteSaveState READ noteSaveState NOTIFY noteStateChanged)
@@ -62,7 +61,6 @@ public:
     Q_INVOKABLE void createFolder(const QString& parentId, const QString& name);
     Q_INVOKABLE void renameFolder(const QString& folderId, const QString& newName);
     Q_INVOKABLE void setFolderColor(const QString& folderId, const QString& color);
-    Q_INVOKABLE void moveFolder(const QString& folderId, const QString& newParentId);
     Q_INVOKABLE void deleteFolder(const QString& folderId);
     Q_INVOKABLE void requestDissolveFolder(const QString& folderId);
     Q_INVOKABLE void dissolveFolder(const QString& folderId);
@@ -102,7 +100,6 @@ public:
     Q_INVOKABLE void cancelCardDrag();
 
     [[nodiscard]] QVariantMap activeDetail() const { return m_activeDetail; }
-    [[nodiscard]] bool detailLoading() const noexcept { return m_detailLoading; }
     [[nodiscard]] QString activeDetailAssetId() const { return m_activeDetailAssetId; }
     [[nodiscard]] bool noteSaving() const noexcept { return m_noteSaving; }
     [[nodiscard]] QString noteSaveState() const { return m_noteSaveState; }
@@ -176,7 +173,6 @@ private:
 
     QVariantMap m_activeDetail;
     QString m_activeDetailAssetId;
-    bool m_detailLoading = false;
     uint64_t m_detailSeq = 0;
 
     bool m_noteSaving = false;

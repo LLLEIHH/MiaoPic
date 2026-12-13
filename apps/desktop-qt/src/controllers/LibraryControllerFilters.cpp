@@ -20,7 +20,6 @@ void LibraryController::leaveNonFilterableSection(bool includeUntagged) {
 }
 
 void LibraryController::clearSearchMeta() {
-    m_searchScope.clear();
     m_searchScopeLabel.clear();
     m_searchTotal = 0;
     m_searchIssues.clear();
@@ -218,6 +217,8 @@ void LibraryController::toggleExtensionFilter(const QString& ext) {
         m_nav.filterExtensions.append(norm);
     }
     m_nav.searchQuery.clear();
+    m_similarAssetIds.clear();
+    m_similarLabel.clear();
     leaveNonFilterableSection();
     commitFilterChange(true);
 }
@@ -226,6 +227,9 @@ void LibraryController::setFilterOrientation(const QString& orientation) {
     const QString norm = orientation.trimmed().toLower();
     m_nav.filterOrientation = (m_nav.filterOrientation == norm) ? QString() : norm;
     m_nav.searchQuery.clear();
+    m_similarAssetIds.clear();
+    m_similarLabel.clear();
+    leaveNonFilterableSection();
     commitFilterChange(true);
 }
 
@@ -233,6 +237,9 @@ void LibraryController::setFilterMinWidth(int minWidth) {
     const int clamped = std::max(0, minWidth);
     m_nav.filterMinWidth = (m_nav.filterMinWidth == clamped) ? 0 : clamped;
     m_nav.searchQuery.clear();
+    m_similarAssetIds.clear();
+    m_similarLabel.clear();
+    leaveNonFilterableSection();
     commitFilterChange(true);
 }
 
@@ -240,6 +247,9 @@ void LibraryController::setFilterOnlyHdr(bool onlyHdr) {
     if (m_nav.filterOnlyHdr == onlyHdr) return;
     m_nav.filterOnlyHdr = onlyHdr;
     m_nav.searchQuery.clear();
+    m_similarAssetIds.clear();
+    m_similarLabel.clear();
+    leaveNonFilterableSection();
     commitFilterChange(true);
 }
 
@@ -247,6 +257,9 @@ void LibraryController::setFilterColorMode(const QString& colorMode) {
     const QString norm = colorMode.trimmed().toUpper();
     m_nav.filterColorMode = (m_nav.filterColorMode == norm) ? QString() : norm;
     m_nav.searchQuery.clear();
+    m_similarAssetIds.clear();
+    m_similarLabel.clear();
+    leaveNonFilterableSection();
     commitFilterChange(true);
 }
 
@@ -321,7 +334,6 @@ void LibraryController::applySnapshotSearchMeta(const QJsonObject& obj, bool met
     }
     const QJsonValue totalVal = obj.value(QStringLiteral("searchTotal"));
     m_searchTotal = totalVal.isDouble() ? totalVal.toInt() : 0;
-    m_searchScope = obj.value(QStringLiteral("searchScope")).toString();
     m_searchScopeLabel = obj.value(QStringLiteral("searchScopeLabel")).toString();
     m_searchError = obj.value(QStringLiteral("searchError")).toString();
     m_searchIssues = JsonUtil::toStringList(obj.value(QStringLiteral("searchIssues")).toArray());
@@ -336,6 +348,8 @@ void LibraryController::toggleTagFilter(const QString& tagId) {
     }
     leaveNonFilterableSection(true);
     m_nav.searchQuery.clear();
+    m_similarAssetIds.clear();
+    m_similarLabel.clear();
     commitFilterChange(true);
 }
 

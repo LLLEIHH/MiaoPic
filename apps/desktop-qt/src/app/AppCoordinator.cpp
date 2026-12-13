@@ -6,6 +6,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QPointer>
 #include <QQmlApplicationEngine>
 #include <QQuickWindow>
 #include <QScreen>
@@ -116,7 +117,7 @@ void AppCoordinator::initialize(QGuiApplication& app, const FontLoadSummary& fon
     m_boardController.initialize(&m_engineController, &m_libraryController,
                                  m_mediaLabController.registry(), &m_appShellController);
     m_pluginController.initialize(&m_engineController, &m_libraryController, &m_organizeController,
-                                  &m_appShellController);
+                                  &m_appShellController, opts.customConfigDir);
     m_syncController.initialize(&m_engineController, &m_libraryController, &m_boardController,
                                 m_mediaLabController.registry(), &m_appShellController,
                                 opts.customConfigDir);
@@ -187,9 +188,11 @@ void AppCoordinator::initialize(QGuiApplication& app, const FontLoadSummary& fon
 
 QQuickWindow* AppCoordinator::attachQmlEngine(QQmlApplicationEngine& engine, QGuiApplication& app,
                                               const QIcon& appIcon) {
-    connect(&m_idleTrimTimer, &QTimer::timeout, this, [this, &engine]() {
+    QPointer<QQmlEngine> enginePtr(&engine);
+    connect(&m_idleTrimTimer, &QTimer::timeout, this, [this, enginePtr]() {
+        if (m_tornDown) return;
         m_mediaLabController.trimMemory(32);
-        engine.collectGarbage();
+        if (enginePtr) enginePtr->collectGarbage();
 #ifdef Q_OS_WIN
         _heapmin();
         HeapCompact(GetProcessHeap(), 0);
@@ -325,10 +328,12 @@ void AppCoordinator::teardown() {
     m_hdrDisplayMonitor.attachWindow(nullptr);
     m_appShellController.attachWindow(nullptr);
 
-    // 4. 主动取消全部在途生产者（导入、插件 Sidecar、预览预热、缩略图预热/预生成）
+    // 4. 主动取消全部在途生产者（导入、插件 Sidecar、预览解码/预热、目录监听、缩略图预热/预生成）
     m_importController.cancelImport();
     m_pluginController.cancelRunningAction();
     m_transferController.cancelPendingPreloads();
+    if (auto* reg = m_mediaLabController.registry()) reg->cancelAllPreviews();
+    m_libraryController.stopAllWatchers();
     m_mediaLabController.cancelNasThumbPrewarm();
     m_mediaLabController.cancelBackgroundThumbPregen();
 

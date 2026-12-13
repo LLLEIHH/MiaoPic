@@ -81,6 +81,17 @@ pub fn join_root_rel(root_path: &str, rel_path: &str) -> String {
     }
 }
 
+/// 拼接根目录与相对路径为 `PathBuf`（安全处理 Windows 盘符根 `D:\` 与绝对路径 `rel_path`）。
+pub fn join_root_rel_path(root_path: &str, rel_path: &str) -> PathBuf {
+    if rel_path.is_empty() {
+        PathBuf::from(root_path)
+    } else if Path::new(rel_path).is_absolute() {
+        PathBuf::from(rel_path)
+    } else {
+        Path::new(root_path).join(rel_path.trim_start_matches(['/', '\\']))
+    }
+}
+
 /// 计算字符串前缀范围查询的排他上界（替代 `LIKE 'prefix%'` 走索引范围扫描）。
 pub fn prefix_upper_bound(prefix: &str) -> String {
     let mut bytes = prefix.as_bytes().to_vec();
@@ -100,6 +111,18 @@ const WINDOWS_RESERVED: &[&str] = &[
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
+/// 判断文件名或目录名片段是否命中 Windows 保留设备名（如 `CON`、`NUL`、`COM1.png`）。
+pub fn is_windows_reserved_name(name: &str) -> bool {
+    let stem_upper = name
+        .trim()
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    WINDOWS_RESERVED.contains(&stem_upper.as_str())
+}
+
 /// 清洗单个目录名或文件名片段，剔除 Windows 非法字符、尾点/尾空格与保留设备名。
 pub fn sanitize_fs_component(raw: &str, fallback: &str) -> String {
     let mut cleaned = String::with_capacity(raw.len());
@@ -112,12 +135,7 @@ pub fn sanitize_fs_component(raw: &str, fallback: &str) -> String {
     if trimmed.is_empty() {
         return fallback.to_string();
     }
-    let stem_upper = trimmed
-        .split('.')
-        .next()
-        .unwrap_or(trimmed)
-        .to_ascii_uppercase();
-    if WINDOWS_RESERVED.contains(&stem_upper.as_str()) {
+    if is_windows_reserved_name(trimmed) {
         format!("_{trimmed}")
     } else {
         trimmed.to_string()
@@ -159,17 +177,16 @@ pub fn write_part_atomic(dest: &Path, data: &[u8]) -> MiaoResult<()> {
     Ok(())
 }
 
+/// 跨平台原子替换目标文件（Windows 在普通 `fs::rename` 失败时回退 `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`）。
 #[cfg(windows)]
-fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+pub fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
         Err(_) => {
             use std::os::windows::ffi::OsStrExt;
-            const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-            const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-            extern "system" {
-                fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
-            }
+            use windows_sys::Win32::Storage::FileSystem::{
+                MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+            };
             let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
             let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
             let ok = unsafe {
@@ -188,7 +205,8 @@ fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
 }
 
+/// 跨平台原子替换目标文件。
 #[cfg(not(windows))]
-fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+pub fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
     fs::rename(src, dst)
 }

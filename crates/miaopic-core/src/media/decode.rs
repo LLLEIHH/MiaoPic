@@ -1,6 +1,7 @@
 //! 统一解码入口（Tier 1 纯 Rust 通道，支持双档位加速、延迟 ICC 转换、EXIF 方向校正与 OOM 上限防线）。
 
 use std::io::Cursor;
+use std::ops::ControlFlow;
 
 use crate::error::{MiaoError, MiaoResult};
 
@@ -143,7 +144,7 @@ pub(crate) fn decode_raw_with_icc(
                 Ok((img, nw, nh)) => Ok((img, nw, nh, None)),
                 Err(l1_err) => {
                     if let Some(Ok(res)) = super::l3_dispatch::try_decode_srgb8_with_icc(
-                        fmt, Some("pdf"), bytes, target_edge_hint, hdr_op,
+                        "pdf", bytes, target_edge_hint, hdr_op,
                     ) {
                         return Ok(res);
                     }
@@ -156,7 +157,7 @@ pub(crate) fn decode_raw_with_icc(
                 Ok((img, nw, nh)) => Ok((img, nw, nh, None)),
                 Err(l1_err) => {
                     if let Some(Ok(res)) = super::l3_dispatch::try_decode_srgb8_with_icc(
-                        fmt, Some("ai"), bytes, target_edge_hint, hdr_op,
+                        "ai", bytes, target_edge_hint, hdr_op,
                     ) {
                         return Ok(res);
                     }
@@ -178,9 +179,11 @@ pub(crate) fn decode_raw_with_icc(
             Ok((img, nw, nh, None))
         }
         ImageFormat::PsdRgb8 => {
-            let img = super::psd::decode(bytes)?.image;
-            let (nw, nh) = (img.width, img.height);
-            Ok((img, nw, nh, None))
+            let p = match target_edge_hint.filter(|&e| e > 0) {
+                Some(edge) => super::psd::decode_bytes_for_thumb(bytes, edge)?,
+                None => super::psd::decode(bytes)?,
+            };
+            Ok((p.image, p.info.width, p.info.height, None))
         }
         ImageFormat::Exr => {
             match hdr::exr::decode_exr(bytes).and_then(|h| h.to_srgb_rgba8(hdr_op, 0.0)) {
@@ -190,7 +193,7 @@ pub(crate) fn decode_raw_with_icc(
                 }
                 Err(l1_err) => {
                     if let Some(Ok(res)) = super::l3_dispatch::try_decode_srgb8_with_icc(
-                        fmt, Some("exr"), bytes, target_edge_hint, hdr_op,
+                        "exr", bytes, target_edge_hint, hdr_op,
                     ) {
                         return Ok(res);
                     }
@@ -209,7 +212,7 @@ pub(crate) fn decode_raw_with_icc(
             Ok((img, nw, nh, None))
         }
         ImageFormat::Png => {
-            if let Some((pw, ph)) = probe_fast_dimensions(fmt, bytes) {
+            if let Some((pw, ph)) = probe_png_ihdr_dimensions(bytes) {
                 if pw > MAX_DECODE_DIM || ph > MAX_DECODE_DIM || (pw as usize).saturating_mul(ph as usize) > MAX_DECODE_PIXELS {
                     return super::tile_engine::decode_oversized_overview_bytes(
                         fmt,
@@ -218,32 +221,46 @@ pub(crate) fn decode_raw_with_icc(
                     );
                 }
             }
-            if let Some(hdr_img) = hdr::png3::decode_png_hdr(bytes)? {
-                return finish_oriented(fmt, bytes, hdr_img.to_srgb_rgba8(hdr_op, 0.0)?, None);
-            }
-            let (img, icc) = decode_png_fast_with_icc(bytes, true)?;
-            finish_oriented(fmt, bytes, img, icc)
+            decode_png_single_pass(bytes, hdr_op)
         }
         ImageFormat::Jpeg => {
-            if let Some((jw, jh)) = probe_fast_dimensions(fmt, bytes) {
-                if jw > MAX_DECODE_DIM || jh > MAX_DECODE_DIM || (jw as usize).saturating_mul(jh as usize) > MAX_DECODE_PIXELS {
+            let scan = scan_jpeg_headers_once(bytes);
+            if scan.width > 0 && scan.height > 0 {
+                if scan.width > MAX_DECODE_DIM
+                    || scan.height > MAX_DECODE_DIM
+                    || (scan.width as usize).saturating_mul(scan.height as usize) > MAX_DECODE_PIXELS
+                {
+                    if scan.is_progressive_bomb() {
+                        return Err(MiaoError::DecodeFailed(format!(
+                            "已拦截畸形超大 Progressive JPEG（{}×{}），禁止全量 DCT 系数分配",
+                            scan.width, scan.height
+                        )));
+                    }
                     return super::tile_engine::decode_oversized_overview_bytes(
                         fmt,
                         bytes,
                         target_edge_hint.unwrap_or(super::tile_engine::DEFAULT_OVERVIEW_MAX_EDGE),
                     );
                 }
+                if scan.is_progressive_bomb() {
+                    return Err(MiaoError::DecodeFailed(format!(
+                        "已拦截畸形超大 Progressive JPEG（{}×{}），禁止全量 DCT 系数分配",
+                        scan.width, scan.height
+                    )));
+                }
             }
-            let (img, icc) = if hdr::ultrahdr::probe_ultrahdr(bytes).is_some() {
+            let (img, icc) = if scan.may_be_ultrahdr && hdr::ultrahdr::probe_ultrahdr(bytes).is_some() {
                 // Ultra HDR SDR Base（常为 Display P3）在性能档与质量档均须提取 Base ICC 转 sRGB8
                 hdr::ultrahdr::decode_ultrahdr_sdr_base_with_icc(bytes, true)?
             } else {
-                decode_jpeg_fast_with_icc(bytes, true)?
+                decode_jpeg_fast_with_scan(bytes, true, &scan)?
             };
-            finish_oriented(fmt, bytes, img, icc)
+            let img = apply_exif_orientation(img, scan.exif_orientation);
+            let (nw, nh) = (img.width, img.height);
+            Ok((img, nw, nh, icc))
         }
         ImageFormat::WebP => {
-            if let Some((ww, wh)) = probe_fast_dimensions(fmt, bytes) {
+            if let Some((ww, wh)) = super::router::webp_dimensions(bytes) {
                 if ww > MAX_DECODE_DIM || wh > MAX_DECODE_DIM || (ww as usize).saturating_mul(wh as usize) > MAX_DECODE_PIXELS {
                     return super::tile_engine::decode_oversized_overview_bytes(
                         fmt,
@@ -257,81 +274,61 @@ pub(crate) fn decode_raw_with_icc(
             finish_oriented(fmt, bytes, img, icc)
         }
         ImageFormat::Tiff => {
-            if let Ok(mut d) = tiff::decoder::Decoder::new(Cursor::new(bytes)) {
-                if let Ok((tw, th)) = d.dimensions() {
-                    if tw > MAX_DECODE_DIM || th > MAX_DECODE_DIM || (tw as usize).saturating_mul(th as usize) > MAX_DECODE_PIXELS {
-                        return super::tile_engine::decode_oversized_overview_bytes(
-                            fmt,
-                            bytes,
-                            target_edge_hint.unwrap_or(super::tile_engine::DEFAULT_OVERVIEW_MAX_EDGE),
-                        );
-                    }
-                }
-            }
-            if let Some(hdr_img) = hdr::tiff_hdr::decode_tiff_hdr(bytes)? {
-                return finish_oriented(fmt, bytes, hdr_img.to_srgb_rgba8(hdr_op, 0.0)?, None);
-            }
-            let (managed_img, deferred_icc) = super::decode_color::try_decode_tiff_color_managed(bytes)?;
-            let img = match managed_img {
-                Some(im) => im,
-                None => decode_with_image_crate(fmt, bytes)?,
-            };
-            finish_oriented(fmt, bytes, img, deferred_icc)
+            decode_tiff_single_pass(bytes, hdr_op, target_edge_hint)
         }
         ImageFormat::CameraRaw => {
-            if let Some(embedded) = hdr::raw::extract_raw_embedded_jpeg(bytes) {
-                if let Ok((img, icc)) = decode_jpeg_fast_with_icc(embedded, true) {
-                    return finish_oriented(ImageFormat::Jpeg, embedded, img, icc);
-                }
+            if let Some((img, icc)) = hdr::raw::decode_raw_embedded_preview_with_icc(bytes) {
+                let (nw, nh) = (img.width, img.height);
+                return Ok((img, nw, nh, icc));
             }
-            if let Some(res) = super::l3_dispatch::try_decode_srgb8_with_icc(
-                fmt, Some("raw"), bytes, target_edge_hint, hdr_op,
+            if let Some(Ok(res)) = super::l3_dispatch::try_decode_srgb8_with_icc(
+                "raw", bytes, target_edge_hint, hdr_op,
             ) {
-                return res;
+                return Ok(res);
             }
             let img = hdr::raw::decode_camera_raw_linear("raw", bytes)?.to_srgb_rgba8(hdr_op, 0.0)?;
             let (nw, nh) = (img.width, img.height);
             Ok((img, nw, nh, None))
         }
         ImageFormat::Avif => {
-            if let Some(res) = super::l3_dispatch::try_decode_srgb8_with_icc(
-                fmt, None, bytes, target_edge_hint, hdr_op,
+            if let Some(Ok(res)) = super::l3_dispatch::try_decode_srgb8_with_icc(
+                fmt.ext(), bytes, target_edge_hint, hdr_op,
             ) {
-                return res;
+                return Ok(res);
             }
             hdr::avif::decode_avif_srgb8_with_icc(bytes, hdr_op)
         }
         ImageFormat::Jxl => {
-            if let Some(res) = super::l3_dispatch::try_decode_srgb8_with_icc(
-                fmt, None, bytes, target_edge_hint, hdr_op,
+            if let Some(Ok(res)) = super::l3_dispatch::try_decode_srgb8_with_icc(
+                fmt.ext(), bytes, target_edge_hint, hdr_op,
             ) {
-                return res;
+                return Ok(res);
             }
             hdr::jxl::decode_jxl_srgb8_with_icc(bytes, hdr_op)
         }
         ImageFormat::Heif => {
-            if let Some(res) = super::l3_dispatch::try_decode_srgb8_with_icc(
-                fmt, None, bytes, target_edge_hint, hdr_op,
+            if let Some(Ok(res)) = super::l3_dispatch::try_decode_srgb8_with_icc(
+                fmt.ext(), bytes, target_edge_hint, hdr_op,
             ) {
-                return res;
+                return Ok(res);
             }
             hdr::heif::decode_heif_srgb8_with_icc(bytes, hdr_op)
         }
         ImageFormat::Dds => {
-            if let Some(res) = super::l3_dispatch::try_decode_srgb8_with_icc(
-                fmt, Some("dds"), bytes, target_edge_hint, hdr_op,
+            if let Some(Ok(res)) = super::l3_dispatch::try_decode_srgb8_with_icc(
+                "dds", bytes, target_edge_hint, hdr_op,
             ) {
-                return res;
+                return Ok(res);
             }
             let img = hdr::dds::decode_dds_srgb8(bytes, hdr_op)?;
             let (nw, nh) = (img.width, img.height);
             Ok((img, nw, nh, None))
         }
         ImageFormat::Tga => {
-            if let Some(res) = super::l3_dispatch::try_decode_srgb8_with_icc(
-                fmt, Some("tga"), bytes, target_edge_hint, hdr_op,
+            if let Some(Ok(res)) = super::l3_dispatch::try_decode_srgb8_with_icc(
+                "tga", bytes, target_edge_hint, hdr_op,
             ) {
-                return res;
+                return Ok(res);
             }
             let img = hdr::dds::decode_tga_srgb8(bytes)?;
             let (nw, nh) = (img.width, img.height);
@@ -345,14 +342,193 @@ pub(crate) fn decode_raw_with_icc(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct JpegHeaderScan {
+    pub width: u32,
+    pub height: u32,
+    pub components: u8,
+    pub is_progressive: bool,
+    pub exif_orientation: u16,
+    pub exif_adobe_rgb: bool,
+    pub has_adobe_app14: bool,
+    pub has_app2_icc: bool,
+    pub may_be_ultrahdr: bool,
+}
+
+impl Default for JpegHeaderScan {
+    fn default() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            components: 0,
+            is_progressive: false,
+            exif_orientation: 1,
+            exif_adobe_rgb: false,
+            has_adobe_app14: false,
+            has_app2_icc: false,
+            may_be_ultrahdr: false,
+        }
+    }
+}
+
+impl JpegHeaderScan {
+    pub(crate) fn is_progressive_bomb(&self) -> bool {
+        if !self.is_progressive || self.width == 0 || self.height == 0 {
+            return false;
+        }
+        let pixels = (self.width as usize).saturating_mul(self.height as usize);
+        let est = pixels
+            .saturating_mul(usize::from(self.components).max(4))
+            .saturating_mul(3);
+        self.width > MAX_DECODE_DIM
+            || self.height > MAX_DECODE_DIM
+            || pixels > MAX_DECODE_PIXELS
+            || est > MAX_DECODE_ALLOC_BYTES
+    }
+}
+
+/// JPEG 头部带载荷标记段视图（供全项目所有 JPEG 扫描器复用）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct JpegMarkerSegment<'a> {
+    pub marker: u8,
+    pub payload_start: usize,
+    pub payload: &'a [u8],
+}
+
+/// 统一遍历 JPEG 头部所有带长度载荷的标记段（截至 SOS `0xDA` 或 EOI `0xD9`）。
+///
+/// 回调返回 `ControlFlow::Break(())` 时立即停止并返回 `None`；
+/// 自然扫描到 `0xDA`/`0xD9` 时返回 `Some((marker, marker_start))`。
+pub(crate) fn for_each_jpeg_marker<'a>(
+    bytes: &'a [u8],
+    mut visit: impl FnMut(JpegMarkerSegment<'a>) -> ControlFlow<()>,
+) -> Option<(u8, usize)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut pos = 2usize;
+    while pos + 2 <= bytes.len() {
+        if bytes[pos] != 0xFF {
+            pos += 1;
+            continue;
+        }
+        let marker_start = pos;
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        if marker == 0xDA || marker == 0xD9 {
+            return Some((marker, marker_start));
+        }
+        if matches!(marker, 0x01 | 0xD0..=0xD8) {
+            continue;
+        }
+        if pos + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            break;
+        }
+        let seg = JpegMarkerSegment {
+            marker,
+            payload_start: pos + 2,
+            payload: &bytes[pos + 2..pos + seg_len],
+        };
+        if visit(seg).is_break() {
+            return None;
+        }
+        pos += seg_len;
+    }
+    None
+}
+
+/// 单遍扫描 JPEG 头部标记段（截至 SOS `0xDA`），一次提取宽高/渐进标志、EXIF 方向与 Adobe RGB、APP14、APP2 ICC 与 UltraHDR 线索。
+pub(crate) fn scan_jpeg_headers_once(bytes: &[u8]) -> JpegHeaderScan {
+    let mut out = JpegHeaderScan::default();
+    for_each_jpeg_marker(bytes, |seg| {
+        match seg.marker {
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+                if out.width == 0 && seg.payload.len() >= 6 =>
+            {
+                out.height = u32::from(u16::from_be_bytes([seg.payload[1], seg.payload[2]]));
+                out.width = u32::from(u16::from_be_bytes([seg.payload[3], seg.payload[4]]));
+                out.components = seg.payload[5];
+                out.is_progressive = matches!(seg.marker, 0xC2 | 0xC6 | 0xCA | 0xCE);
+            }
+            0xE1 => {
+                if let Some(tiff) = seg.payload.strip_prefix(b"Exif\0\0") {
+                    if out.exif_orientation == 1 {
+                        if let Some(o) = parse_tiff_orientation(tiff).filter(|&o| (1..=8).contains(&o)) {
+                            out.exif_orientation = o;
+                        }
+                    }
+                    if !out.exif_adobe_rgb && crate::color_core::probe::exif_indicates_adobe_rgb(tiff) {
+                        out.exif_adobe_rgb = true;
+                    }
+                } else if !out.may_be_ultrahdr {
+                    if let Some(xmp) = seg
+                        .payload
+                        .strip_prefix(b"http://ns.adobe.com/xap/1.0/\0")
+                        .and_then(|r| std::str::from_utf8(r).ok())
+                    {
+                        if xmp.contains("hdrgm:") || xmp.contains("HDRGainMap") || xmp.contains("GainMap") {
+                            out.may_be_ultrahdr = true;
+                        }
+                    }
+                }
+            }
+            0xE2 => {
+                if seg.payload.starts_with(b"ICC_PROFILE\0") {
+                    out.has_app2_icc = true;
+                } else if seg.payload.starts_with(b"MPF\0")
+                    || seg.payload.starts_with(b"urn:iso:std:iso:ts:21496:-1\0")
+                {
+                    out.may_be_ultrahdr = true;
+                }
+            }
+            0xEE if seg.payload.starts_with(b"Adobe") => {
+                out.has_adobe_app14 = true;
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    });
+    out
+}
+
+#[inline]
+fn probe_png_ihdr_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    None
+}
+
 /// 快速探测常规位图头部尺寸（自动结合 EXIF Orientation 校正横竖边长）。
 pub fn probe_fast_dimensions(fmt: ImageFormat, bytes: &[u8]) -> Option<(u32, u32)> {
+    if fmt == ImageFormat::Jpeg {
+        let scan = scan_jpeg_headers_once(bytes);
+        if scan.width > 0 && scan.height > 0 {
+            return Some(if matches!(scan.exif_orientation, 5..=8) {
+                (scan.height, scan.width)
+            } else {
+                (scan.width, scan.height)
+            });
+        }
+    }
     let raw_dims = match fmt {
         ImageFormat::WebP => super::router::webp_dimensions(bytes),
-        ImageFormat::Png => {
+        ImageFormat::Png => probe_png_ihdr_dimensions(bytes).or_else(|| {
             let r = png::Decoder::new(Cursor::new(bytes)).read_info().ok()?;
             Some((r.info().width, r.info().height))
-        }
+        }),
         ImageFormat::Jpeg => {
             let opts = zune_jpeg::zune_core::options::DecoderOptions::default()
                 .set_max_width(super::tile_engine::MAX_TILE_SOURCE_DIM as usize)
@@ -425,13 +601,171 @@ pub fn decode_webp_fast(bytes: &[u8]) -> MiaoResult<DecodedImage> {
     decode_with_image_crate(ImageFormat::WebP, bytes)
 }
 
+/// 单遍 PNG 解析与解码快路径（单次 `read_info()` 同时完成尺寸校验、HDR 判别、ICC 提取与 EXIF 方向解析）。
+fn decode_png_single_pass(
+    bytes: &[u8],
+    hdr_op: ToneMapOperator,
+) -> MiaoResult<(DecodedImage, u32, u32, Option<Vec<u8>>)> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    if let Ok(mut reader) = decoder.read_info() {
+        if hdr::png3::is_hdr_png_info(reader.info()) {
+            drop(reader);
+            if let Some(hdr_img) = hdr::png3::decode_png_hdr(bytes)? {
+                let img = hdr_img.to_srgb_rgba8(hdr_op, 0.0)?;
+                let (nw, nh) = (img.width, img.height);
+                return Ok((img, nw, nh, None));
+            }
+            return decode_png_fast_with_icc(bytes, true)
+                .and_then(|(img, icc)| finish_oriented(ImageFormat::Png, bytes, img, icc));
+        }
+
+        validate_decode_dims(reader.info().width, reader.info().height, "PNG")?;
+        let icc = reader
+            .info()
+            .icc_profile
+            .as_ref()
+            .map(|c| c.to_vec())
+            .or_else(|| hdr::png3::cicp_wide_gamut_icc(reader.info()));
+        let orient = reader
+            .info()
+            .exif_metadata
+            .as_deref()
+            .and_then(parse_tiff_orientation)
+            .filter(|&o| (1..=8).contains(&o))
+            .unwrap_or_else(|| extract_exif_orientation(ImageFormat::Png, bytes));
+
+        if let Some(buf_len) = reader.output_buffer_size() {
+            if buf_len > MAX_DECODE_ALLOC_BYTES {
+                return Err(MiaoError::DecodeFailed(format!(
+                    "PNG 解码缓冲超限：{buf_len} > {MAX_DECODE_ALLOC_BYTES}"
+                )));
+            }
+            let mut raw = vec![0u8; buf_len];
+            if let Ok(frame) = reader.next_frame(&mut raw) {
+                let (w, h, used) = (frame.width, frame.height, frame.buffer_size());
+                let px = (w as usize).saturating_mul(h as usize);
+                let maybe = if frame.bit_depth == png::BitDepth::Eight {
+                    match frame.color_type {
+                        png::ColorType::Rgba if used == px.saturating_mul(4) => {
+                            raw.truncate(used);
+                            Some((raw, true))
+                        }
+                        png::ColorType::Rgb if used == px.saturating_mul(3) => {
+                            Some((expand_channels_to_rgba(&raw[..used], 3, px), false))
+                        }
+                        png::ColorType::Grayscale if used == px => {
+                            Some((expand_channels_to_rgba(&raw[..used], 1, px), false))
+                        }
+                        png::ColorType::GrayscaleAlpha if used == px.saturating_mul(2) => {
+                            Some((expand_channels_to_rgba(&raw[..used], 2, px), true))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some((rgba, has_alpha)) = maybe {
+                    if let Ok(img) = DecodedImage::new_with_alpha(w, h, rgba, has_alpha) {
+                        let img = apply_exif_orientation(img, orient);
+                        let (nw, nh) = (img.width, img.height);
+                        return Ok((img, nw, nh, icc));
+                    }
+                }
+            }
+        }
+        let img = decode_with_image_crate(ImageFormat::Png, bytes)?;
+        let img = apply_exif_orientation(img, orient);
+        let (nw, nh) = (img.width, img.height);
+        return Ok((img, nw, nh, icc));
+    }
+
+    let img = decode_with_image_crate(ImageFormat::Png, bytes)?;
+    finish_oriented(ImageFormat::Png, bytes, img, None)
+}
+
+/// 单遍 TIFF 解码（单次打开 `tiff::Decoder` 完成超限判定、Orientation/ICC/HDR 标签读取与像素解码）。
+fn decode_tiff_single_pass(
+    bytes: &[u8],
+    hdr_op: ToneMapOperator,
+    target_edge_hint: Option<u32>,
+) -> MiaoResult<(DecodedImage, u32, u32, Option<Vec<u8>>)> {
+    use tiff::tags::{SampleFormat, Tag};
+
+    if let Some(mut dec) = super::decode_color::open_tiff_decoder(bytes, MAX_DECODE_ALLOC_BYTES) {
+        if let Ok((tw, th)) = dec.dimensions() {
+            if tw > MAX_DECODE_DIM
+                || th > MAX_DECODE_DIM
+                || (tw as usize).saturating_mul(th as usize) > MAX_DECODE_PIXELS
+            {
+                return super::tile_engine::decode_oversized_overview_bytes(
+                    ImageFormat::Tiff,
+                    bytes,
+                    target_edge_hint.unwrap_or(super::tile_engine::DEFAULT_OVERVIEW_MAX_EDGE),
+                );
+            }
+
+            let orient = dec
+                .find_tag_unsigned::<u16>(Tag::Orientation)
+                .ok()
+                .flatten()
+                .filter(|o| (1..=8).contains(o))
+                .unwrap_or(1);
+            let is_float = dec
+                .find_tag_unsigned_vec::<u16>(Tag::SampleFormat)
+                .ok()
+                .flatten()
+                .is_some_and(|v| v.first().copied() == Some(SampleFormat::IEEEFP.to_u16()));
+            let icc = super::decode_color::read_tiff_icc(&mut dec);
+            let hdr_icc = icc
+                .as_deref()
+                .and_then(hdr::detect_hdr_from_icc_profile)
+                .map(|c| (c.primaries, c.transfer));
+
+            if is_float || hdr_icc.is_some() {
+                if let Some(hdr_img) =
+                    hdr::tiff_hdr::decode_tiff_hdr_with_decoder(dec, tw, th, is_float, hdr_icc, orient)?
+                {
+                    let img = hdr_img.to_srgb_rgba8(hdr_op, 0.0)?;
+                    let (nw, nh) = (img.width, img.height);
+                    return Ok((img, nw, nh, None));
+                }
+                let img = decode_with_image_crate(ImageFormat::Tiff, bytes)?;
+                let img = apply_exif_orientation(img, orient);
+                let (nw, nh) = (img.width, img.height);
+                return Ok((img, nw, nh, icc));
+            }
+
+            let (managed_img, deferred_icc) =
+                super::decode_color::try_decode_tiff_color_managed_with_decoder(dec, tw, th, icc)?;
+            let img = match managed_img {
+                Some(im) => im,
+                None => decode_with_image_crate(ImageFormat::Tiff, bytes)?,
+            };
+            let img = apply_exif_orientation(img, orient);
+            let (nw, nh) = (img.width, img.height);
+            return Ok((img, nw, nh, deferred_icc));
+        }
+    }
+
+    let img = decode_with_image_crate(ImageFormat::Tiff, bytes)?;
+    finish_oriented(ImageFormat::Tiff, bytes, img, None)
+}
+
 pub(crate) fn decode_png_fast_with_icc(bytes: &[u8], extract_icc: bool) -> MiaoResult<(DecodedImage, Option<Vec<u8>>)> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     if let Ok(mut reader) = decoder.read_info() {
         validate_decode_dims(reader.info().width, reader.info().height, "PNG")?;
         let icc = extract_icc
-            .then(|| reader.info().icc_profile.as_ref().map(|c| c.to_vec()))
+            .then(|| {
+                reader
+                    .info()
+                    .icc_profile
+                    .as_ref()
+                    .map(|c| c.to_vec())
+                    .or_else(|| hdr::png3::cicp_wide_gamut_icc(reader.info()))
+            })
             .flatten();
         if let Some(buf_len) = reader.output_buffer_size() {
             if buf_len > MAX_DECODE_ALLOC_BYTES {
@@ -477,23 +811,54 @@ pub(crate) fn decode_png_fast_with_icc(bytes: &[u8], extract_icc: bool) -> MiaoR
             png::Decoder::new(Cursor::new(bytes))
                 .read_info()
                 .ok()
-                .and_then(|r| r.info().icc_profile.as_ref().map(|c| c.to_vec()))
+                .and_then(|r| {
+                    r.info()
+                        .icc_profile
+                        .as_ref()
+                        .map(|c| c.to_vec())
+                        .or_else(|| hdr::png3::cicp_wide_gamut_icc(r.info()))
+                })
         })
         .flatten();
     Ok((img, icc))
 }
 
 pub(crate) fn decode_jpeg_fast_with_icc(bytes: &[u8], extract_icc: bool) -> MiaoResult<(DecodedImage, Option<Vec<u8>>)> {
-    use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
-
-    let head = &bytes[..bytes.len().min(super::mem_budget::HEADER_PRECHECK_BYTES)];
-    let pre = super::mem_budget::precheck_image_header_bytes(ImageFormat::Jpeg, head);
-    if pre.is_progressive_jpeg_bomb() {
+    let scan = scan_jpeg_headers_once(bytes);
+    if scan.is_progressive_bomb() {
         return Err(MiaoError::DecodeFailed(format!(
             "已拦截畸形超大 Progressive JPEG（{}×{}），禁止全量 DCT 系数分配",
-            pre.width, pre.height
+            scan.width, scan.height
         )));
     }
+    decode_jpeg_fast_with_scan(bytes, extract_icc, &scan)
+}
+
+fn decode_jpeg_fast_with_scan(
+    bytes: &[u8],
+    extract_icc: bool,
+    scan: &JpegHeaderScan,
+) -> MiaoResult<(DecodedImage, Option<Vec<u8>>)> {
+    use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+
+    let resolve_icc = |zune_icc: Option<Vec<u8>>| -> Option<Vec<u8>> {
+        if !extract_icc {
+            return None;
+        }
+        if let Some(icc) = zune_icc.filter(|b| !b.is_empty()) {
+            return Some(icc);
+        }
+        if scan.has_app2_icc {
+            return super::decode_color::resolve_jpeg_rgb_icc(bytes, None);
+        }
+        if scan.exif_adobe_rgb {
+            let adobe = crate::color_core::ColorCore::global().adobe_rgb_icc_bytes();
+            if !adobe.is_empty() {
+                return Some(adobe.to_vec());
+            }
+        }
+        None
+    };
 
     let opts = DecoderOptions::default()
         .jpeg_set_out_colorspace(ColorSpace::RGBA)
@@ -506,15 +871,31 @@ pub(crate) fn decode_jpeg_fast_with_icc(bytes: &[u8], extract_icc: bool) -> Miao
         }
         match dec.input_colorspace() {
             Some(ColorSpace::CMYK) => {
-                return Ok((super::decode_color::decode_jpeg_cmyk_or_ycck(bytes, false)?, None));
+                let icc_known = if scan.has_app2_icc { None } else { Some(None) };
+                return Ok((
+                    super::decode_color::decode_jpeg_cmyk_or_ycck_with_app14(
+                        bytes,
+                        false,
+                        Some(scan.has_adobe_app14),
+                        icc_known,
+                    )?,
+                    None,
+                ));
             }
             Some(ColorSpace::YCCK) => {
-                return Ok((super::decode_color::decode_jpeg_cmyk_or_ycck(bytes, true)?, None));
+                let icc_known = if scan.has_app2_icc { None } else { Some(None) };
+                return Ok((
+                    super::decode_color::decode_jpeg_cmyk_or_ycck_with_app14(
+                        bytes,
+                        true,
+                        Some(scan.has_adobe_app14),
+                        icc_known,
+                    )?,
+                    None,
+                ));
             }
             _ => {
-                let icc = extract_icc
-                    .then(|| super::decode_color::resolve_jpeg_rgb_icc(bytes, dec.icc_profile()))
-                    .flatten();
+                let icc = resolve_icc(dec.icc_profile());
                 if let (Ok(pixels), Some(info)) = (dec.decode(), dec.info()) {
                     if let Ok(img) = DecodedImage::new_opaque(u32::from(info.width), u32::from(info.height), pixels) {
                         return Ok((img, icc));
@@ -523,9 +904,7 @@ pub(crate) fn decode_jpeg_fast_with_icc(bytes: &[u8], extract_icc: bool) -> Miao
             }
         }
     }
-    let icc = extract_icc
-        .then(|| super::decode_color::resolve_jpeg_rgb_icc(bytes, None))
-        .flatten();
+    let icc = resolve_icc(None);
     Ok((decode_with_image_crate(ImageFormat::Jpeg, bytes)?, icc))
 }
 
@@ -621,40 +1000,17 @@ pub fn extract_exif_orientation(fmt: ImageFormat, bytes: &[u8]) -> u16 {
 }
 
 fn find_jpeg_exif_tiff(bytes: &[u8]) -> Option<&[u8]> {
-    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
-        return None;
-    }
-    let mut i = 2usize;
-    while i + 4 <= bytes.len() {
-        while i < bytes.len() && bytes[i] == 0xFF {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let marker = bytes[i];
-        i += 1;
-        if marker == 0xDA || marker == 0xD9 {
-            break;
-        }
-        if matches!(marker, 0x01 | 0xD0..=0xD8) {
-            continue;
-        }
-        if i + 2 > bytes.len() {
-            break;
-        }
-        let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
-        if seg_len < 2 || i + seg_len > bytes.len() {
-            break;
-        }
-        if marker == 0xE1 {
-            if let Some(rest) = bytes[i + 2..i + seg_len].strip_prefix(b"Exif\0\0") {
-                return Some(rest);
+    let mut found = None;
+    for_each_jpeg_marker(bytes, |seg| {
+        if seg.marker == 0xE1 {
+            if let Some(rest) = seg.payload.strip_prefix(b"Exif\0\0") {
+                found = Some(rest);
+                return ControlFlow::Break(());
             }
         }
-        i += seg_len;
-    }
-    None
+        ControlFlow::Continue(())
+    });
+    found
 }
 
 fn find_png_exif_tiff(bytes: &[u8]) -> Option<&[u8]> {
@@ -701,7 +1057,7 @@ fn find_webp_exif_tiff(bytes: &[u8]) -> Option<&[u8]> {
     None
 }
 
-fn parse_tiff_orientation(tiff: &[u8]) -> Option<u16> {
+pub(crate) fn parse_tiff_orientation(tiff: &[u8]) -> Option<u16> {
     if tiff.len() < 8 {
         return None;
     }
@@ -735,17 +1091,24 @@ fn parse_tiff_orientation(tiff: &[u8]) -> Option<u16> {
     None
 }
 
-/// 按 EXIF Orientation（1..=8）将 `DecodedImage` 旋转/翻转到正向显示朝向。
-pub fn apply_exif_orientation(img: DecodedImage, orientation: u16) -> DecodedImage {
-    if !matches!(orientation, 2..=8) {
-        return img;
+/// 按 EXIF Orientation（1..=8）将任意多通道交错像素缓冲旋转/翻转到正向显示朝向。
+pub(crate) fn orient_interleaved<T: Copy + Default>(
+    data: Vec<T>,
+    width: u32,
+    height: u32,
+    channels: usize,
+    orientation: u16,
+) -> (Vec<T>, u32, u32) {
+    if !matches!(orientation, 2..=8) || channels == 0 {
+        return (data, width, height);
     }
-    let (w, h) = (img.width as usize, img.height as usize);
-    if w == 0 || h == 0 || img.rgba.len() != w.saturating_mul(h).saturating_mul(4) {
-        return img;
-    }
+    let (w, h) = (width as usize, height as usize);
+    let expected = match w.checked_mul(h).and_then(|n| n.checked_mul(channels)) {
+        Some(n) if n == data.len() && w > 0 && h > 0 => n,
+        _ => return (data, width, height),
+    };
     let (dw, dh) = if matches!(orientation, 5..=8) { (h, w) } else { (w, h) };
-    let mut out = vec![0u8; img.rgba.len()];
+    let mut out = vec![T::default(); expected];
     for y in 0..h {
         for x in 0..w {
             let (dx, dy) = match orientation {
@@ -758,11 +1121,19 @@ pub fn apply_exif_orientation(img: DecodedImage, orientation: u16) -> DecodedIma
                 8 => (y, w - 1 - x),
                 _ => (x, y),
             };
-            let (s, d) = ((y * w + x) * 4, (dy * dw + dx) * 4);
-            out[d..d + 4].copy_from_slice(&img.rgba[s..s + 4]);
+            let s = (y * w + x) * channels;
+            let d = (dy * dw + dx) * channels;
+            out[d..d + channels].copy_from_slice(&data[s..s + channels]);
         }
     }
-    DecodedImage { width: dw as u32, height: dh as u32, rgba: out, has_alpha: img.has_alpha }
+    (out, dw as u32, dh as u32)
+}
+
+/// 按 EXIF Orientation（1..=8）将 `DecodedImage` 旋转/翻转到正向显示朝向。
+pub fn apply_exif_orientation(img: DecodedImage, orientation: u16) -> DecodedImage {
+    let has_alpha = img.has_alpha;
+    let (rgba, width, height) = orient_interleaved(img.rgba, img.width, img.height, 4, orientation);
+    DecodedImage { width, height, rgba, has_alpha }
 }
 
 pub fn read_probe(path: &std::path::Path) -> MiaoResult<Vec<u8>> {

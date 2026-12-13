@@ -13,6 +13,7 @@ struct TgaHeader {
     height: u32,
     bpp: u8,
     top_origin: bool,
+    right_origin: bool,
     has_alpha: bool,
 }
 
@@ -40,7 +41,8 @@ fn parse_tga_header(bytes: &[u8]) -> Result<TgaHeader, MiaoCodecStatus> {
         height,
         bpp,
         top_origin: (desc & 0x20) != 0,
-        has_alpha: bpp == 32,
+        right_origin: (desc & 0x10) != 0,
+        has_alpha: bpp == 32 && (desc & 0x0F) > 0,
     })
 }
 
@@ -83,14 +85,18 @@ pub(crate) fn decode_tga_into(bytes: &[u8], dst: &mut [u8]) -> Result<(), MiaoCo
         let row = px_idx / w;
         let col = px_idx % w;
         let dst_row = if hdr.top_origin { row } else { h - 1 - row };
-        let off = (dst_row * w + col) * 4;
+        let dst_col = if hdr.right_origin { w - 1 - col } else { col };
+        let off = (dst_row * w + dst_col) * 4;
         match sample.len() {
             1 => {
                 let g = sample[0];
                 dst[off..off + 4].copy_from_slice(&[g, g, g, 255]);
             }
             3 => dst[off..off + 4].copy_from_slice(&[sample[2], sample[1], sample[0], 255]),
-            4 => dst[off..off + 4].copy_from_slice(&[sample[2], sample[1], sample[0], sample[3]]),
+            4 => {
+                let a = if hdr.has_alpha { sample[3] } else { 255 };
+                dst[off..off + 4].copy_from_slice(&[sample[2], sample[1], sample[0], a]);
+            }
             _ => {}
         }
     };
@@ -140,31 +146,40 @@ pub(crate) fn decode_tga_into(bytes: &[u8], dst: &mut [u8]) -> Result<(), MiaoCo
     Ok(())
 }
 
-pub(crate) fn encode_tga_into(
+pub(crate) fn encode_tga_to_sink<F>(
     rgba: &[u8],
     width: u32,
     height: u32,
-    dst: &mut [u8],
-) -> Result<usize, MiaoCodecStatus> {
+    mut write_chunk: F,
+) -> Result<(), MiaoCodecStatus>
+where
+    F: FnMut(&[u8]) -> Result<(), MiaoCodecStatus>,
+{
     let pixel_bytes = (width as usize)
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(4))
         .ok_or(MiaoCodecStatus::InvalidArg)?;
-    let needed = 18usize + pixel_bytes;
-    if rgba.len() < pixel_bytes || dst.len() < needed {
-        return Err(MiaoCodecStatus::BufferTooSmall);
+    if rgba.len() < pixel_bytes {
+        return Err(MiaoCodecStatus::InvalidArg);
     }
-    dst[..18].fill(0);
-    dst[2] = 2;
-    dst[12..14].copy_from_slice(&(width as u16).to_le_bytes());
-    dst[14..16].copy_from_slice(&(height as u16).to_le_bytes());
-    dst[16] = 32;
-    dst[17] = 0x28;
-    for (src_px, dst_px) in rgba[..pixel_bytes].chunks_exact(4).zip(dst[18..needed].chunks_exact_mut(4)) {
-        dst_px[0] = src_px[2];
-        dst_px[1] = src_px[1];
-        dst_px[2] = src_px[0];
-        dst_px[3] = src_px[3];
+    let mut header = [0u8; 18];
+    header[2] = 2;
+    header[12..14].copy_from_slice(&(width as u16).to_le_bytes());
+    header[14..16].copy_from_slice(&(height as u16).to_le_bytes());
+    header[16] = 32;
+    header[17] = 0x28;
+    write_chunk(&header)?;
+
+    let mut scratch = [0u8; 4096];
+    for chunk in rgba[..pixel_bytes].chunks(scratch.len()) {
+        for (src_px, dst_px) in chunk.chunks_exact(4).zip(scratch[..chunk.len()].chunks_exact_mut(4))
+        {
+            dst_px[0] = src_px[2];
+            dst_px[1] = src_px[1];
+            dst_px[2] = src_px[0];
+            dst_px[3] = src_px[3];
+        }
+        write_chunk(&scratch[..chunk.len()])?;
     }
-    Ok(needed)
+    Ok(())
 }

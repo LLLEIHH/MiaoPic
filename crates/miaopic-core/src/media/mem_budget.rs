@@ -1,14 +1,19 @@
 //! 全局在途像素字节预算信号量（512 MiB 上限）与 64 KB 文件头预检防解压炸弹护栏。
 
+use std::cell::RefCell;
 use std::fs::File;
 use std::io::Read;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::OnceLock;
+use std::thread::ThreadId;
 
 use parking_lot::{Condvar, Mutex};
 
 use crate::error::{MiaoError, MiaoResult};
-use crate::media::decode::{MAX_DECODE_ALLOC_BYTES, MAX_DECODE_DIM, MAX_DECODE_PIXELS};
+use crate::media::decode::{
+    for_each_jpeg_marker, MAX_DECODE_ALLOC_BYTES, MAX_DECODE_DIM, MAX_DECODE_PIXELS,
+};
 use crate::media::format::{self, ImageFormat};
 
 /// 后台批量转码全局在途像素内存预算上限（512 MiB）。
@@ -28,10 +33,17 @@ pub struct PixelByteBudget {
     cv: Condvar,
 }
 
+thread_local! {
+    /// 记录当前线程在各个 `PixelByteBudget` 实例上持有的 `(budget_addr, depth, held_bytes)`，
+    /// 避免同线程嵌套申请预算时（例如转码外层已持有配额再进入 L3 解码/编码）在条件变量上自死锁。
+    static HELD_BUDGETS: RefCell<Vec<(usize, usize, usize)>> = const { RefCell::new(Vec::new()) };
+}
+
 /// RAII 预算许可：作用域退出或发生 panic 时自动归还字节配额并唤醒等待线程。
 pub struct BudgetPermit<'a> {
     budget: &'a PixelByteBudget,
     reserved: usize,
+    owner_thread: ThreadId,
 }
 
 impl PixelByteBudget {
@@ -55,26 +67,77 @@ impl PixelByteBudget {
         self.state.lock().peak_in_flight
     }
 
-    /// 申请 `requested_bytes` 像素预算；单张超上限时独占全量配额，绝不死锁。
+    /// 申请 `requested_bytes` 像素预算；单张超上限时独占全量配额，同线程重入不阻塞且精确记账。
     pub fn acquire(&self, requested_bytes: usize) -> BudgetPermit<'_> {
         let reserve = requested_bytes.clamp(1, self.capacity);
-        let mut st = self.state.lock();
-        while st.in_flight.saturating_add(reserve) > self.capacity {
-            self.cv.wait(&mut st);
+        let addr = (self as *const PixelByteBudget) as usize;
+        let (is_reentrant, already_held) = HELD_BUDGETS.with(|cell| {
+            let list = cell.borrow();
+            list.iter()
+                .find(|&&(a, _, _)| a == addr)
+                .map_or((false, 0), |&(_, depth, held)| (depth > 0, held))
+        });
+
+        let added = if is_reentrant {
+            let delta = reserve.saturating_sub(already_held);
+            if delta > 0 {
+                let mut st = self.state.lock();
+                st.in_flight = st.in_flight.saturating_add(delta);
+                if st.in_flight > st.peak_in_flight {
+                    st.peak_in_flight = st.in_flight;
+                }
+            }
+            delta
+        } else {
+            let mut st = self.state.lock();
+            while st.in_flight.saturating_add(reserve) > self.capacity {
+                self.cv.wait(&mut st);
+            }
+            st.in_flight += reserve;
+            if st.in_flight > st.peak_in_flight {
+                st.peak_in_flight = st.in_flight;
+            }
+            reserve
+        };
+
+        HELD_BUDGETS.with(|cell| {
+            let mut list = cell.borrow_mut();
+            if let Some(entry) = list.iter_mut().find(|e| e.0 == addr) {
+                entry.1 += 1;
+                entry.2 = entry.2.saturating_add(added);
+            } else {
+                list.push((addr, 1, added));
+            }
+        });
+
+        BudgetPermit {
+            budget: self,
+            reserved: added,
+            owner_thread: std::thread::current().id(),
         }
-        st.in_flight += reserve;
-        if st.in_flight > st.peak_in_flight {
-            st.peak_in_flight = st.in_flight;
-        }
-        BudgetPermit { budget: self, reserved: reserve }
     }
 }
 
 impl Drop for BudgetPermit<'_> {
     fn drop(&mut self) {
-        let mut st = self.budget.state.lock();
-        st.in_flight = st.in_flight.saturating_sub(self.reserved);
-        self.budget.cv.notify_all();
+        if std::thread::current().id() == self.owner_thread {
+            let addr = (self.budget as *const PixelByteBudget) as usize;
+            let _ = HELD_BUDGETS.try_with(|cell| {
+                let mut list = cell.borrow_mut();
+                if let Some(idx) = list.iter().position(|e| e.0 == addr) {
+                    list[idx].1 = list[idx].1.saturating_sub(1);
+                    list[idx].2 = list[idx].2.saturating_sub(self.reserved);
+                    if list[idx].1 == 0 {
+                        list.swap_remove(idx);
+                    }
+                }
+            });
+        }
+        if self.reserved > 0 {
+            let mut st = self.budget.state.lock();
+            st.in_flight = st.in_flight.saturating_sub(self.reserved);
+            self.budget.cv.notify_all();
+        }
     }
 }
 
@@ -200,46 +263,19 @@ pub fn precheck_image_header_bytes(fmt: ImageFormat, header: &[u8]) -> HeaderPre
 
 /// 扫描前 64 KB JPEG 头部定位 SOF0/SOF1/SOF2（精确识别 Progressive `0xC2`/`0xCA` 与宽高）。
 fn scan_jpeg_sof_64k(bytes: &[u8]) -> Option<(u32, u32, u8, bool)> {
-    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
-        return None;
-    }
-    let mut pos = 2usize;
-    while pos + 4 <= bytes.len() {
-        if bytes[pos] != 0xFF {
-            pos += 1;
-            continue;
-        }
-        while pos < bytes.len() && bytes[pos] == 0xFF {
-            pos += 1;
-        }
-        if pos >= bytes.len() {
-            break;
-        }
-        let marker = bytes[pos];
-        pos += 1;
-        if marker == 0xDA || marker == 0xD9 {
-            break;
-        }
-        if matches!(marker, 0x01 | 0xD0..=0xD8) {
-            continue;
-        }
-        if pos + 2 > bytes.len() {
-            break;
-        }
-        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
-        if seg_len < 2 || pos + seg_len > bytes.len() {
-            break;
-        }
+    let mut found = None;
+    for_each_jpeg_marker(bytes, |seg| {
         // SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15（排除 DHT=C4, JPG=C8, DAC=CC）
-        let is_sof = matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF);
-        if is_sof && seg_len >= 8 {
-            let h = u32::from(u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]));
-            let w = u32::from(u16::from_be_bytes([bytes[pos + 5], bytes[pos + 6]]));
-            let comp = bytes[pos + 7];
-            let progressive = matches!(marker, 0xC2 | 0xC6 | 0xCA | 0xCE);
-            return Some((w, h, comp, progressive));
+        let is_sof = matches!(seg.marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF);
+        if is_sof && seg.payload.len() >= 6 {
+            let h = u32::from(u16::from_be_bytes([seg.payload[1], seg.payload[2]]));
+            let w = u32::from(u16::from_be_bytes([seg.payload[3], seg.payload[4]]));
+            let comp = seg.payload[5];
+            let progressive = matches!(seg.marker, 0xC2 | 0xC6 | 0xCA | 0xCE);
+            found = Some((w, h, comp, progressive));
+            return ControlFlow::Break(());
         }
-        pos += seg_len;
-    }
-    None
+        ControlFlow::Continue(())
+    });
+    found
 }

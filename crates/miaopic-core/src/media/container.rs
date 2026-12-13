@@ -143,7 +143,7 @@ pub(crate) fn extract_zip_entry<R: Read + Seek>(
         let loc = &tail[eocd_rel - 20..eocd_rel];
         if loc[0..4] == ZIP64_LOCATOR_SIG {
             let z64_off = rd_u64_le(loc, 8);
-            if z64_off + 56 <= file_len {
+            if z64_off.checked_add(56).is_some_and(|end| end <= file_len) {
                 r.seek(SeekFrom::Start(z64_off))?;
                 let mut z64 = [0u8; 56];
                 r.read_exact(&mut z64)?;
@@ -199,7 +199,11 @@ pub(crate) fn extract_zip_entry<R: Read + Seek>(
     let (_, method, comp_size, uncomp_size, local_off) = best.ok_or_else(|| {
         MiaoError::UnsupportedFormat("该工程包未包含标准内嵌预览图（preview.png / thumbnail.png）".into())
     })?;
-    if uncomp_size == 0 || uncomp_size as usize > MAX_ZIP_PREVIEW_BYTES || comp_size as usize > MAX_ZIP_PREVIEW_BYTES {
+    let uncomp_len = usize::try_from(uncomp_size)
+        .map_err(|_| MiaoError::DecodeFailed("ZIP 内嵌预览图解压大小溢出".into()))?;
+    let comp_len = usize::try_from(comp_size)
+        .map_err(|_| MiaoError::DecodeFailed("ZIP 内嵌预览图压缩大小溢出".into()))?;
+    if uncomp_len == 0 || uncomp_len > MAX_ZIP_PREVIEW_BYTES || comp_len > MAX_ZIP_PREVIEW_BYTES {
         return Err(MiaoError::DecodeFailed("ZIP 内嵌预览图大小超限或为空".into()));
     }
 
@@ -211,16 +215,19 @@ pub(crate) fn extract_zip_entry<R: Read + Seek>(
     }
     r.seek(SeekFrom::Current((u64::from(rd_u16_le(&lfh, 26)) + u64::from(rd_u16_le(&lfh, 28))) as i64))?;
 
-    let mut comp_buf = vec![0u8; comp_size as usize];
+    let mut comp_buf = vec![0u8; comp_len];
     r.read_exact(&mut comp_buf)?;
     match method {
         0 => Ok(comp_buf),
         8 => {
-            let mut out = Vec::with_capacity(uncomp_size as usize);
+            let mut out = Vec::with_capacity(uncomp_len.min(1024 * 1024));
             DeflateDecoder::new(Cursor::new(&comp_buf))
                 .take(MAX_ZIP_PREVIEW_BYTES as u64 + 1)
                 .read_to_end(&mut out)
                 .map_err(|e| MiaoError::DecodeFailed(format!("ZIP Deflate 解压预览失败: {e}")))?;
+            if out.len() > MAX_ZIP_PREVIEW_BYTES {
+                return Err(MiaoError::DecodeFailed("ZIP 内嵌预览图解压后超出安全上限".into()));
+            }
             Ok(out)
         }
         other => Err(MiaoError::UnsupportedFormat(format!("ZIP 内嵌预览使用不支持的压缩方式 {other}"))),
@@ -352,10 +359,9 @@ fn find_embedded_jpeg(buf: &[u8]) -> Option<&[u8]> {
     let mut search = 0;
     while let Some(rel) = buf[search..].windows(3).position(|w| w == [0xFF, 0xD8, 0xFF]) {
         let start = search + rel;
-        if let Some(eoi_rel) = buf[start + 3..].windows(2).position(|w| w == [0xFF, 0xD9]) {
-            let end = start + 3 + eoi_rel + 2;
-            if end - start >= 128 {
-                return Some(&buf[start..end]);
+        if let Some(len) = super::hdr::find_jpeg_eoi(&buf[start..], false) {
+            if len >= 128 {
+                return Some(&buf[start..start + len]);
             }
         }
         search = start + 3;

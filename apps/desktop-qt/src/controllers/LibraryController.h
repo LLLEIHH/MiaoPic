@@ -1,16 +1,17 @@
 #pragma once
 
-#include <QElapsedTimer>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QQmlEngine>
+#include <QSet>
 #include <QString>
 #include <QTimer>
 #include <QUrl>
 #include <QVariantList>
 #include <QVariantMap>
 
+#include <atomic>
 #include <memory>
 #include <vector>
 
@@ -114,12 +115,10 @@ class LibraryController : public MasonrySourceBase {
     Q_PROPERTY(int activeFacetCount READ activeFacetCount NOTIFY filterChanged)
     Q_PROPERTY(bool canGoBack READ canGoBack NOTIFY historyChanged)
     Q_PROPERTY(bool canGoForward READ canGoForward NOTIFY historyChanged)
-    Q_PROPERTY(QString searchScope READ searchScope NOTIFY snapshotChanged)
     Q_PROPERTY(QString searchScopeLabel READ searchScopeLabel NOTIFY snapshotChanged)
     Q_PROPERTY(int searchTotal READ searchTotal NOTIFY snapshotChanged)
     Q_PROPERTY(QStringList searchIssues READ searchIssues NOTIFY snapshotChanged)
     Q_PROPERTY(QString searchError READ searchError NOTIFY snapshotChanged)
-    Q_PROPERTY(double lastQueryMs READ lastQueryMs NOTIFY snapshotChanged)
 
     Q_PROPERTY(bool lockConflictOpen READ lockConflictOpen NOTIFY lockConflictChanged)
     Q_PROPERTY(QString lockConflictPath READ lockConflictPath NOTIFY lockConflictChanged)
@@ -160,11 +159,11 @@ public:
     Q_INVOKABLE QString smartFolderQuery(const QString& smartFolderId) const;
     Q_INVOKABLE void setSearchQuery(const QString& queryText);
     Q_INVOKABLE void clearSearchQuery();
-    Q_INVOKABLE void setSimilarFilter(const QStringList& assetIds, const QString& label);
+    void setSimilarFilter(const QStringList& assetIds, const QString& label);
     Q_INVOKABLE void clearSimilarFilter();
-    Q_INVOKABLE void bumpMediaRevisionAndRefresh() { ++m_mediaRevision; notifyDataMutated(); }
+    void bumpMediaRevisionAndRefresh() { ++m_mediaRevision; notifyDataMutated(); }
     Q_INVOKABLE void toggleFolderExpanded(const QString& folderId) { m_folderModel.toggleExpanded(folderId); }
-    Q_INVOKABLE void setFolderExpanded(const QString& folderId, bool expanded) {
+    void setFolderExpanded(const QString& folderId, bool expanded) {
         if (!folderId.isEmpty()) m_folderModel.setExpanded(folderId, expanded);
     }
     Q_INVOKABLE void beginInlineCreateFolder(const QString& parentId = QString());
@@ -196,14 +195,14 @@ public:
     Q_INVOKABLE QVariantMap folderInfoAtVisibleRow(int row) const { return m_folderModel.folderInfoAtVisibleRow(row); }
     Q_INVOKABLE int inlineDraftRowIndex() const { return m_folderModel.inlineDraftRowIndex(); }
     Q_INVOKABLE void refreshSnapshot() { requestSnapshot(true); }
-    Q_INVOKABLE void reloadAllThumbnails();
+    void reloadAllThumbnails();
     Q_INVOKABLE void recomputeLayout(double containerWidth, int columns,
                                      const QString& viewMode = QStringLiteral("masonry"),
                                      double footerHeight = 44.0);
     Q_INVOKABLE void refreshOffline(bool notifyUser = false);
     Q_INVOKABLE void relocateRoot(const QString& rootId, const QString& newPathOrUrl);
-    Q_INVOKABLE void checkpointNow();
-    Q_INVOKABLE void startIndexedWatchers();
+    void checkpointNow();
+    void startIndexedWatchers();
     Q_INVOKABLE void stopAllWatchers();
 
     Q_INVOKABLE QVariantMap assetAt(int index) const;
@@ -211,7 +210,7 @@ public:
     Q_INVOKABLE int indexForAssetId(const QString& assetId) const;
     Q_INVOKABLE void locateAssetInLibrary(const QString& assetId);
     Q_INVOKABLE QString urlToLocalPath(const QUrl& url) const { return AppPaths::urlToNativePath(url); }
-    Q_INVOKABLE QString defaultLibraryPath() const;
+    [[nodiscard]] QString defaultLibraryPath() const;
 
     void notifyDataMutated();
     bool patchAssetsRating(const QStringList& assetIds, int rating);
@@ -271,6 +270,9 @@ public:
     [[nodiscard]] QVariantList smartFolders() const { return m_smartFolders; }
     [[nodiscard]] QVariantList boards() const { return m_boards; }
     [[nodiscard]] QVariantList flatFolders() const { return m_folderModel.allFoldersFlat(); }
+    [[nodiscard]] QSet<QString> folderSubtreeIds(const QString& folderId) const {
+        return m_folderModel.subtreeIds(folderId);
+    }
     [[nodiscard]] QVariantList recentFolders() const;
     [[nodiscard]] QStringList activeTagIds() const { return m_nav.tagIds; }
     [[nodiscard]] QString tagMatchMode() const { return m_nav.tagMatchMode; }
@@ -287,12 +289,10 @@ public:
     [[nodiscard]] bool canGoForward() const noexcept {
         return m_historyIndex >= 0 && m_historyIndex + 1 < static_cast<int>(m_history.size());
     }
-    [[nodiscard]] QString searchScope() const { return m_searchScope; }
     [[nodiscard]] QString searchScopeLabel() const { return m_searchScopeLabel; }
     [[nodiscard]] int searchTotal() const noexcept { return m_searchTotal; }
     [[nodiscard]] QStringList searchIssues() const { return m_searchIssues; }
     [[nodiscard]] QString searchError() const { return m_searchError; }
-    [[nodiscard]] double lastQueryMs() const noexcept { return m_lastQueryMs; }
 
     [[nodiscard]] bool lockConflictOpen() const noexcept { return m_lockConflictOpen; }
     [[nodiscard]] QString lockConflictPath() const { return m_lockConflictPath; }
@@ -308,6 +308,7 @@ public:
 
 signals:
     void libraryAboutToSwitch();
+    void libraryOpenFailed(const QString& dbPath, bool isLockConflict, const QString& message);
     void libraryStateChanged();
     void busyChanged();
     void filterChanged();
@@ -327,7 +328,7 @@ signals:
 private:
     static void onWatchEventStatic(const char* eventType, const char* payloadJson,
                                    void* userData) noexcept;
-    void handleWatchEventOnGui(const QByteArray& payloadJsonUtf8);
+    void handleWatchEventOnGui(const QByteArray& payloadJsonUtf8, uint64_t handleId);
     void handleThumbUpgraded(const QString& assetKey, int bucket, const QString& tier);
     void handleShowSubfolderContentsChanged();
     void resolveLockConflict(bool readOnly, bool forceTakeover);
@@ -371,6 +372,8 @@ private:
     QTimer m_idleCheckpointTimer;
     QTimer m_watchRefreshDebounce;
     SafeEventHandle m_watchEventHandle;
+    std::shared_ptr<std::atomic<uint64_t>> m_watchEpoch;
+    uint64_t m_watchBoundEpoch = 0;
 
     std::vector<AssetCardRecord> m_assets;
     QHash<QString, uint32_t> m_assetIndexById;
@@ -381,8 +384,6 @@ private:
     int m_lastColumns = 5;
     QString m_lastViewMode = QStringLiteral("masonry");
     double m_lastFooterHeight = 44.0;
-    double m_lastQueryMs = 0.0;
-    QElapsedTimer m_snapshotTimer;
     int m_mediaRevision = 1;
     uint64_t m_libraryEpoch = 1;
     uint64_t m_openSeq = 0;
@@ -412,7 +413,6 @@ private:
     QVariantList m_boards;
     QVariantList m_currentSubfolders;
     QHash<QString, QStringList> m_recentFolderIdsByDb;
-    QString m_searchScope;
     QString m_searchScopeLabel;
     int m_searchTotal = 0;
     QStringList m_searchIssues;

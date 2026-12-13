@@ -16,10 +16,15 @@ BoardCanvasItem::BoardCanvasItem(QQuickItem* parent) : QQuickItem(parent) {
     setFlag(ItemHasContents, true);
     setAcceptedMouseButtons(Qt::LeftButton | Qt::MiddleButton | Qt::RightButton);
     setClip(true);
+    m_wheelEndTimer.setSingleShot(true);
+    m_wheelEndTimer.setInterval(250);
+    connect(&m_wheelEndTimer, &QTimer::timeout, this,
+            [this]() { emit viewportInteractionEnded(m_vpX, m_vpY, m_vpZoom); });
 }
 
 void BoardCanvasItem::setViewportField(double& field, double val) {
     if (std::abs(field - val) < 1e-6) return;
+    m_wheelEndTimer.stop();
     field = val;
     emit viewportChanged();
     update();
@@ -33,6 +38,7 @@ void BoardCanvasItem::setSpaceHeld(bool held) {
 }
 
 void BoardCanvasItem::resetViewport() {
+    m_wheelEndTimer.stop();
     m_vpX = 0.0;
     m_vpY = 0.0;
     m_vpZoom = 1.0;
@@ -101,7 +107,8 @@ void BoardCanvasItem::wheelEvent(QWheelEvent* event) {
         m_vpX = cur.x() - wx * m_vpZoom;
         m_vpY = cur.y() - wy * m_vpZoom;
         emit viewportChanged();
-        emit viewportInteractionEnded(m_vpX, m_vpY, m_vpZoom);
+        // 防抖合并连续滚轮缩放落盘信号，避免每格滚轮均触发 scheduleDirtyFlush
+        m_wheelEndTimer.start();
         update();
     }
     event->accept();
@@ -109,6 +116,7 @@ void BoardCanvasItem::wheelEvent(QWheelEvent* event) {
 
 void BoardCanvasItem::mousePressEvent(QMouseEvent* event) {
     if (event->button() == Qt::MiddleButton || (m_spaceHeld && event->button() == Qt::LeftButton)) {
+        m_wheelEndTimer.stop();
         m_panning = true;
         m_dragStartScreen = event->position();
         m_panStartX = m_vpX;
@@ -164,6 +172,7 @@ void BoardCanvasItem::mouseMoveEvent(QMouseEvent* event) {
 void BoardCanvasItem::mouseReleaseEvent(QMouseEvent* event) {
     if (m_panning) {
         m_panning = false;
+        m_wheelEndTimer.stop();
         setCursor(m_spaceHeld ? Qt::OpenHandCursor : Qt::ArrowCursor);
         emit interactionChanged();
         emit viewportInteractionEnded(m_vpX, m_vpY, m_vpZoom);

@@ -40,7 +40,6 @@ void OrganizeController::loadAssetDetail(const QString& assetId) {
     const uint64_t seq = ++m_detailSeq;
     const uint64_t epoch = m_libraryCtrl->libraryEpoch();
     m_activeDetailAssetId = assetId;
-    m_detailLoading = true;
     m_noteSaveState.clear();
     emit detailChanged();
     emit noteStateChanged();
@@ -52,7 +51,6 @@ void OrganizeController::loadAssetDetail(const QString& assetId) {
                 m_libraryCtrl->libraryEpoch() != epoch) {
                 return;
             }
-            m_detailLoading = false;
             if (!res.isOk()) {
                 emit detailChanged();
                 return;
@@ -84,10 +82,7 @@ void OrganizeController::loadAssetDetail(const QString& assetId) {
             m_activeDetail = std::move(map);
             emit detailChanged();
         },
-        [this](const FfiCallResult&) {
-            m_detailLoading = false;
-            emit detailChanged();
-        },
+        [this](const FfiCallResult&) { emit detailChanged(); },
         m_libraryCtrl->currentDbPath().toUtf8().constData(), assetId.toUtf8().constData());
 }
 
@@ -96,7 +91,6 @@ void OrganizeController::clearAssetDetail() {
     ++m_noteSeq;
     m_activeDetailAssetId.clear();
     m_activeDetail.clear();
-    m_detailLoading = false;
     m_noteSaving = false;
     m_noteSaveState.clear();
     emit detailChanged();

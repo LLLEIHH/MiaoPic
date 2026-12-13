@@ -14,7 +14,7 @@ use notify::{Event, EventKind, RecursiveMode, Watcher as NotifyWatcher};
 
 use crate::error::{MiaoError, MiaoResult};
 
-pub use scan::{apply_changes, ChangeKind, FsChange};
+pub use scan::{apply_changes, apply_changes_pooled, ChangeKind, FsChange};
 
 const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(500);
 const POLL_TICK: Duration = Duration::from_millis(50);
@@ -38,14 +38,22 @@ impl WatcherConfig {
 
     /// 实际监听目录：Eagle 布局监听 `<root>/images`，通用索引库监听 `<root>`。
     pub fn watch_dir(&self) -> PathBuf {
-        let images = self.root_path.join(crate::import::IMAGES_DIR);
-        if images.is_dir() { images } else { self.root_path.clone() }
+        if self.is_eagle_layout() {
+            self.root_path.join(crate::import::IMAGES_DIR)
+        } else {
+            self.root_path.clone()
+        }
     }
 
-    /// 是否为 Eagle `.info` 扁平目录布局（存在 `<root>/images` 目录）。
+    /// 是否为 Eagle `.info` 扁平目录布局（须同时存在 `<root>/images` 目录与 `<root>/metadata.json` 文件）。
     pub fn is_eagle_layout(&self) -> bool {
-        self.root_path.join(crate::import::IMAGES_DIR).is_dir()
+        is_eagle_root(&self.root_path)
     }
+}
+
+/// 判定根目录是否为 Eagle `.library` 布局（与 `eagle::parse_scan::validate_library_dir` 一致）。
+pub(crate) fn is_eagle_root(root_path: &Path) -> bool {
+    root_path.join(crate::import::IMAGES_DIR).is_dir() && root_path.join("metadata.json").is_file()
 }
 
 /// 一次合批后的变更事件（对齐前端 `WatchChangeEvent`）。
@@ -231,7 +239,7 @@ fn spawn_aggregator(
         .expect("创建监听线程失败")
 }
 
-/// 过滤 MiaoPic 内部元数据/锁/WAL 路径，防止递归监听自身写库造成事件风暴。
+/// 过滤 MiaoPic 内部元数据/锁/WAL/临时落盘路径，防止递归监听自身写库造成事件风暴。
 fn is_internal_meta_path(p: &Path) -> bool {
     p.components().any(|comp| {
         if let std::path::Component::Normal(s) = comp {
@@ -240,7 +248,9 @@ fn is_internal_meta_path(p: &Path) -> bool {
                 || lower.ends_with(".db-wal")
                 || lower.ends_with(".db-shm")
                 || lower.ends_with(".db-journal")
+                || lower.ends_with(".part")
                 || lower == "library.db"
+                || lower == "miaopic.db"
         } else {
             false
         }

@@ -4,6 +4,7 @@
 #include <QHash>
 #include <QImage>
 #include <QObject>
+#include <QPair>
 #include <QPointer>
 #include <QReadWriteLock>
 #include <QSize>
@@ -11,6 +12,7 @@
 #include <QStringList>
 #include <QThreadPool>
 #include <QVariantMap>
+#include <QVector>
 
 #include <atomic>
 #include <cstdint>
@@ -155,6 +157,7 @@ public:
     explicit MediaRegistryState(MediaRegistry* owner);
 
     void markDestroyed() noexcept;
+    void cancelAllPreviews() noexcept;
     [[nodiscard]] bool isAlive() const noexcept { return m_alive.load(std::memory_order_acquire); }
     [[nodiscard]] uint64_t sourceEpoch() const noexcept { return m_sourceEpoch.load(std::memory_order_acquire); }
 
@@ -173,11 +176,18 @@ public:
     void notifyThumbUpgraded(const QString& assetKey, int bucket, const QString& tier);
     void registerSource(const QString& key, const QString& sourcePath, bool forceOffline = false,
                         const QString& fileHash = QString());
+    void upsertSources(const QVector<QPair<QString, MediaSourceEntry>>& entries);
     void replaceSourcesWithPrefix(const QString& prefix, const QHash<QString, MediaSourceEntry>& entries);
     void removeSourcesWithPrefix(const QString& prefix) { replaceSourcesWithPrefix(prefix, {}); }
-    void clearSources();
     [[nodiscard]] bool lookupSource(const QString& key, MediaSourceEntry* outEntry) const;
 
+    void setStateTrackingEnabled(bool enabled) noexcept {
+        m_stateTrackingEnabled.store(enabled, std::memory_order_relaxed);
+    }
+    [[nodiscard]] bool isStateTrackingEnabled() const noexcept {
+        return m_stateTrackingEnabled.load(std::memory_order_relaxed) ||
+               m_stateListenerCount.load(std::memory_order_relaxed) > 0;
+    }
     void updateState(const QString& key, const QString& kind, const MediaLoadState& state);
     void resetAllStates();
     [[nodiscard]] MediaLoadState stateFor(const QString& key, const QString& kind) const {
@@ -206,7 +216,6 @@ public:
     [[nodiscard]] bool hasHdrPreview(const QString& k) const {
         return !k.isEmpty() && withPreviewLock([&] { return m_hdrPreviewCache.contains(k); });
     }
-    void clearHdrPreviewCache() { withPreviewLock([&] { m_hdrPreviewCache.clear(); }); }
 
     void setDecodePool(QThreadPool* pool) noexcept { m_decodePool.store(pool, std::memory_order_release); }
     [[nodiscard]] QThreadPool* decodePool() const noexcept { return m_decodePool.load(std::memory_order_acquire); }
@@ -267,6 +276,7 @@ private:
     QHash<QString, MediaSourceEntry> m_sources;
 
     mutable QReadWriteLock m_stateLock;
+    std::atomic<bool> m_stateTrackingEnabled{true};
     std::atomic<int> m_stateListenerCount{0};
     QHash<QString, MediaLoadState> m_states;
 
@@ -305,13 +315,17 @@ public:
     void registerSource(const QString& key, const QString& path, bool forceOffline = false, const QString& fileHash = QString()) {
         m_state->registerSource(key, path, forceOffline, fileHash);
     }
+    void upsertSources(const QVector<QPair<QString, MediaSourceEntry>>& entries) {
+        m_state->upsertSources(entries);
+    }
     void replaceSourcesWithPrefix(const QString& prefix, const QHash<QString, MediaSourceEntry>& entries) {
         m_state->replaceSourcesWithPrefix(prefix, entries);
     }
     void removeSourcesWithPrefix(const QString& prefix) { m_state->removeSourcesWithPrefix(prefix); }
-    void clearSources() { m_state->clearSources(); }
     [[nodiscard]] bool lookupSource(const QString& key, MediaSourceEntry* out) const { return m_state->lookupSource(key, out); }
 
+    void setStateTrackingEnabled(bool enabled) noexcept { m_state->setStateTrackingEnabled(enabled); }
+    [[nodiscard]] bool isStateTrackingEnabled() const noexcept { return m_state->isStateTrackingEnabled(); }
     void updateState(const QString& key, const QString& kind, const MediaLoadState& st) { m_state->updateState(key, kind, st); }
     void resetAllStates() { m_state->resetAllStates(); }
     [[nodiscard]] MediaLoadState stateFor(const QString& key, const QString& kind) const { return m_state->stateFor(key, kind); }
@@ -326,7 +340,6 @@ public:
     void storeHdrPreview(const QString& key, const HdrPreviewEntry& e) { m_state->storeHdrPreview(key, e); }
     [[nodiscard]] bool lookupHdrPreview(const QString& key, HdrPreviewEntry* out) const { return m_state->lookupHdrPreview(key, out); }
     [[nodiscard]] bool hasHdrPreview(const QString& key) const { return m_state->hasHdrPreview(key); }
-    void clearHdrPreviewCache() { m_state->clearHdrPreviewCache(); }
 
     void setDecodePool(QThreadPool* pool) noexcept { m_state->setDecodePool(pool); }
     [[nodiscard]] QThreadPool* decodePool() const noexcept { return m_state->decodePool(); }
@@ -352,6 +365,9 @@ public:
     }
     void cancelHdrPreviewWaiter(const QString& key, const std::shared_ptr<std::atomic_bool>& flag) {
         m_state->cancelHdrPreviewWaiter(key, flag);
+    }
+    void cancelAllPreviews() noexcept {
+        if (m_state) m_state->cancelAllPreviews();
     }
 
     [[nodiscard]] static QString normalizeImageId(const QString& rawId);

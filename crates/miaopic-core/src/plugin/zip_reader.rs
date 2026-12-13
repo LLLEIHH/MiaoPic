@@ -13,6 +13,7 @@ use std::path::{Component, Path, PathBuf};
 
 use flate2::read::DeflateDecoder;
 
+use crate::db::util::is_windows_reserved_name;
 use crate::error::{MiaoError, MiaoResult};
 
 const SIG_LOCAL_HEADER: u32 = 0x0403_4b50;
@@ -285,20 +286,6 @@ pub(crate) fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = flate2::Crc::new();
     crc.update(data);
     crc.sum()
-}
-
-/// 判断路径段是否为 Windows 保留设备名（CON/PRN/AUX/NUL/COM1..9/LPT1..9，含带扩展名变体如 `CON.txt`）。
-pub(crate) fn is_windows_reserved_name(segment: &str) -> bool {
-    let upper = segment
-        .split('.')
-        .next()
-        .unwrap_or(segment)
-        .trim_end_matches(' ')
-        .to_ascii_uppercase();
-    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (upper.len() == 4
-            && (upper.starts_with("COM") || upper.starts_with("LPT"))
-            && matches!(upper.as_bytes()[3], b'1'..=b'9'))
 }
 
 /// 判断单个文件名段是否非法（尾随点/空格或 Windows 保留设备名）。

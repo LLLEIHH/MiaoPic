@@ -1,38 +1,143 @@
 #include "items/AnimatedImageItem.h"
 
-#include <QColorSpace>
 #include <QCoreApplication>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMetaObject>
+#include <QPoint>
 #include <QPointer>
 #include <QQuickWindow>
 #include <QRunnable>
 #include <QSGSimpleTextureNode>
 #include <QSGTexture>
 #include <QThreadPool>
+#include <rhi/qrhi.h>
 
 #include <algorithm>
-#include <limits>
+#include <vector>
 
 #include "miaopic_ffi.h"
+#include "providers/MediaImageProvider.h"
 #include "providers/MediaRegistry.h"
 
 namespace miaopic {
+
 namespace {
 
-struct AnimVecCleanup {
-    uint8_t* ptr = nullptr;
-    uintptr_t len = 0;
-    uintptr_t cap = 0;
+qint64 nextAnimTextureKey() noexcept {
+    static std::atomic<qint64> s_nextKey{1};
+    return s_nextKey.fetch_add(1, std::memory_order_relaxed);
+}
+
+}  // namespace
+
+/// 复用单张 `QRhiTexture`（RGBA8 预乘）按帧原地上传的动图 `QSGTexture` 封装：
+/// 同尺寸帧播放零 GPU 纹理分配/释放抖动，仅在帧尺寸变化或切图时重建纹理。
+class ReusableAnimRhiTexture final : public QSGTexture {
+public:
+    ReusableAnimRhiTexture() : m_comparisonKey(nextAnimTextureKey()) {
+        setFiltering(QSGTexture::Linear);
+        setMipmapFiltering(QSGTexture::None);
+        setHorizontalWrapMode(QSGTexture::ClampToEdge);
+        setVerticalWrapMode(QSGTexture::ClampToEdge);
+    }
+
+    ~ReusableAnimRhiTexture() override { releaseRhiResources(); }
+
+    void setFrameImage(const QImage& img, uint64_t generation) {
+        if (img.isNull() || img.size().isEmpty()) return;
+        if (m_rhiTexture && m_uploadedGen == generation && m_rhiTexture->pixelSize() == img.size()) {
+            return;
+        }
+        m_pendingImage = (img.format() == QImage::Format_RGBA8888_Premultiplied)
+                             ? img
+                             : img.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
+        m_pendingGen = generation;
+        m_size = m_pendingImage.size();
+    }
+
+    [[nodiscard]] bool hasPendingFrame() const noexcept { return !m_pendingImage.isNull(); }
+
+    void clearRetired() { m_retiredTextures.clear(); }
+
+    void releaseRhiResources() {
+        m_rhiTexture.reset();
+        m_retiredTextures.clear();
+        m_pendingImage = QImage();
+        m_size = {};
+        m_pendingGen = 0;
+        m_uploadedGen = 0;
+        m_comparisonKey = nextAnimTextureKey();
+    }
+
+    [[nodiscard]] qint64 comparisonKey() const override { return m_comparisonKey; }
+    [[nodiscard]] QRhiTexture* rhiTexture() const override { return m_rhiTexture.get(); }
+    [[nodiscard]] QSize textureSize() const override { return m_size; }
+    [[nodiscard]] bool hasAlphaChannel() const override { return true; }
+    [[nodiscard]] bool hasMipmaps() const override { return false; }
+
+    void commitTextureOperations(QRhi* rhi, QRhiResourceUpdateBatch* resourceUpdates) override {
+        if (rhi == nullptr || resourceUpdates == nullptr) return;
+        if (m_pendingImage.isNull() || m_pendingImage.size().isEmpty()) {
+            if (!m_rhiTexture) {
+                m_rhiTexture.reset(
+                    rhi->newTexture(QRhiTexture::RGBA8, QSize(1, 1), 1, QRhiTexture::Flags{}));
+                if (m_rhiTexture && m_rhiTexture->create()) {
+                    static const QByteArray kZero4(4, '\0');
+                    QRhiTextureSubresourceUploadDescription desc(kZero4);
+                    desc.setSourceSize(QSize(1, 1));
+                    desc.setDestinationTopLeft(QPoint(0, 0));
+                    desc.setDataStride(4u);
+                    resourceUpdates->uploadTexture(m_rhiTexture.get(),
+                                                   QRhiTextureUploadEntry(0, 0, desc));
+                    m_size = QSize(1, 1);
+                    m_comparisonKey = nextAnimTextureKey();
+                } else {
+                    m_rhiTexture.reset();
+                }
+            }
+            return;
+        }
+        if (m_rhiTexture && m_uploadedGen == m_pendingGen &&
+            m_rhiTexture->pixelSize() == m_pendingImage.size()) {
+            m_pendingImage = QImage();
+            return;
+        }
+
+        const QSize imgSize = m_pendingImage.size();
+        if (!m_rhiTexture || m_rhiTexture->pixelSize() != imgSize) {
+            std::unique_ptr<QRhiTexture> nextTex(
+                rhi->newTexture(QRhiTexture::RGBA8, imgSize, 1, QRhiTexture::Flags{}));
+            if (!nextTex || !nextTex->create()) {
+                m_pendingImage = QImage();
+                return;
+            }
+            if (m_rhiTexture) {
+                m_retiredTextures.push_back(std::move(m_rhiTexture));
+            }
+            m_rhiTexture = std::move(nextTex);
+            m_size = imgSize;
+            m_comparisonKey = nextAnimTextureKey();
+        }
+
+        QRhiTextureSubresourceUploadDescription desc(m_pendingImage);
+        desc.setDestinationTopLeft(QPoint(0, 0));
+        resourceUpdates->uploadTexture(m_rhiTexture.get(), QRhiTextureUploadEntry(0, 0, desc));
+        m_uploadedGen = m_pendingGen;
+        m_pendingImage = QImage();
+    }
+
+private:
+    QImage m_pendingImage;
+    QSize m_size;
+    uint64_t m_pendingGen = 0;
+    uint64_t m_uploadedGen = 0;
+    std::unique_ptr<QRhiTexture> m_rhiTexture;
+    std::vector<std::unique_ptr<QRhiTexture>> m_retiredTextures;
+    qint64 m_comparisonKey = 0;
 };
 
-void freeAnimVec(void* info) {
-    auto* c = static_cast<AnimVecCleanup*>(info);
-    if (!c) return;
-    miaopic_ffi_rgba_vec_free(c->ptr, c->len, (c->cap > 0) ? c->cap : c->len);
-    delete c;
-}
+namespace {
 
 QThreadPool* resolveAnimPool() {
     auto* reg = MediaRegistry::globalInstance();
@@ -40,28 +145,9 @@ QThreadPool* resolveAnimPool() {
 }
 
 QImage takeAnimFrameZeroCopy(MiaoFfiAnimFrameResult& res) {
-    const uint64_t expected =
-        static_cast<uint64_t>(res.width) * static_cast<uint64_t>(res.height) * 4ULL;
-    if (res.status.code != MiaoFfiErrorCode_Ok || res.is_eof || !res.rgba_ptr || res.width == 0 ||
-        res.height == 0 || res.width > static_cast<uint32_t>(std::numeric_limits<int>::max() / 4) ||
-        res.height > static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
-        static_cast<uint64_t>(res.rgba_len) < expected) {
-        return {};
-    }
-    auto* cleanup = new AnimVecCleanup{res.rgba_ptr, res.rgba_len, res.rgba_cap};
-    const QImage::Format fmt =
-        res.premultiplied ? QImage::Format_RGBA8888_Premultiplied : QImage::Format_RGBA8888;
-    QImage img(res.rgba_ptr, static_cast<int>(res.width), static_cast<int>(res.height),
-               static_cast<qsizetype>(res.width) * 4, fmt, &freeAnimVec, cleanup);
-    res.rgba_ptr = nullptr;
-    res.rgba_len = 0;
-    res.rgba_cap = 0;
-    if (img.isNull()) {
-        freeAnimVec(cleanup);
-        return {};
-    }
-    img.setColorSpace(QColorSpace::SRgb);
-    return img;
+    if (res.status.code != MiaoFfiErrorCode_Ok || res.is_eof) return {};
+    return wrapRustRgba8Image(res.rgba_ptr, res.rgba_len, res.rgba_cap, res.width, res.height,
+                              res.premultiplied);
 }
 
 class AnimTextureNode final : public QSGSimpleTextureNode {
@@ -70,7 +156,12 @@ public:
         setOwnsTexture(false);
         setFiltering(QSGTexture::Linear);
     }
-    std::unique_ptr<QSGTexture> tex;
+    ~AnimTextureNode() override {
+        setTexture(nullptr);
+        if (rhiTex) rhiTex->releaseRhiResources();
+    }
+    std::shared_ptr<ReusableAnimRhiTexture> rhiTex;
+    std::unique_ptr<QSGTexture> fallbackTex;
     uint64_t gen = 0;
 };
 
@@ -135,6 +226,17 @@ void AnimatedImageItem::setMaxEdge(int edge) {
     if (m_maxEdge == clamped) return;
     m_maxEdge = clamped;
     emit sourceChanged();
+    if (m_active && !m_sourcePath.trimmed().isEmpty()) {
+        startProbeAndOpen();
+    }
+}
+
+void AnimatedImageItem::setGrayscale(bool grayscale) {
+    if (m_grayscale == grayscale) return;
+    m_grayscale = grayscale;
+    ++m_textureGen;
+    emit renderParamsChanged();
+    update();
 }
 
 void AnimatedImageItem::togglePlay() { setPlaying(!m_playing); }
@@ -153,6 +255,7 @@ void AnimatedImageItem::stepNext() {
 
 void AnimatedImageItem::prepareForSwitch() {
     resetSession();
+    releaseSceneGraphTextureAsync();
     m_status = QStringLiteral("idle");
     m_animated = false;
     m_currentFrame = 0;
@@ -160,6 +263,21 @@ void AnimatedImageItem::prepareForSwitch() {
     emit stateChanged();
     emit frameChanged();
     update();
+}
+
+void AnimatedImageItem::releaseSceneGraphTextureAsync() {
+    auto weakTex = m_liveRhiTex;
+    if (weakTex.expired()) return;
+    if (QQuickWindow* win = window()) {
+        win->scheduleRenderJob(
+            QRunnable::create([weakTex]() {
+                if (auto tex = weakTex.lock(); tex && !tex->hasPendingFrame()) {
+                    tex->releaseRhiResources();
+                }
+            }),
+            QQuickWindow::BeforeSynchronizingStage);
+        win->update();
+    }
 }
 
 void AnimatedImageItem::resetSession() {
@@ -272,32 +390,36 @@ void AnimatedImageItem::requestNextFrame(bool immediateDisplay) {
 
     resolveAnimPool()->start(
         QRunnable::create([self, seq, stream, cancel, immediateDisplay]() {
-            if (cancel && cancel->load(std::memory_order_relaxed)) return;
+            const bool cancelled = (cancel && cancel->load(std::memory_order_relaxed));
             QImage nextImg;
             int frameIdx = 0;
             int frameCount = 0;
             int delayMs = 100;
 
-            {
+            if (!cancelled) {
                 std::lock_guard<std::mutex> lock(stream->mu);
-                if (!stream->handle) return;
-                MiaoFfiAnimFrameResult res = miaopic_anim_next_frame(stream->handle);
-                if (res.status.code == MiaoFfiErrorCode_Ok && res.is_eof) {
-                    miaopic_ffi_anim_frame_free(res);
-                    MiaoFfiResult r = miaopic_anim_reset(stream->handle);
-                    const bool ok = (r.code == MiaoFfiErrorCode_Ok);
-                    miaopic_ffi_result_free(r);
-                    if (ok) {
-                        res = miaopic_anim_next_frame(stream->handle);
-                    } else {
-                        return;
+                if (stream->handle) {
+                    MiaoFfiAnimFrameResult res = miaopic_anim_next_frame(stream->handle);
+                    bool haveRes = true;
+                    if (res.status.code == MiaoFfiErrorCode_Ok && res.is_eof) {
+                        miaopic_ffi_anim_frame_free(res);
+                        MiaoFfiResult r = miaopic_anim_reset(stream->handle);
+                        const bool ok = (r.code == MiaoFfiErrorCode_Ok);
+                        miaopic_ffi_result_free(r);
+                        if (ok) {
+                            res = miaopic_anim_next_frame(stream->handle);
+                        } else {
+                            haveRes = false;
+                        }
+                    }
+                    if (haveRes) {
+                        nextImg = takeAnimFrameZeroCopy(res);
+                        frameIdx = static_cast<int>(res.frame_index);
+                        frameCount = static_cast<int>(res.frame_count);
+                        delayMs = std::max(16, static_cast<int>(res.delay_ms));
+                        miaopic_ffi_anim_frame_free(res);
                     }
                 }
-                nextImg = takeAnimFrameZeroCopy(res);
-                frameIdx = static_cast<int>(res.frame_index);
-                frameCount = static_cast<int>(res.frame_count);
-                delayMs = std::max(16, static_cast<int>(res.delay_ms));
-                miaopic_ffi_anim_frame_free(res);
             }
 
             if (QObject* app = QCoreApplication::instance()) {
@@ -354,7 +476,16 @@ void AnimatedImageItem::commitDisplayFrame(QImage img, int frameIndex, int frame
     update();
 }
 
-void AnimatedImageItem::releaseResources() { resetSession(); }
+void AnimatedImageItem::releaseResources() {
+    resetSession();
+    releaseSceneGraphTextureAsync();
+    m_status = QStringLiteral("idle");
+    m_animated = false;
+    m_currentFrame = 0;
+    m_frameCount = 0;
+    emit stateChanged();
+    emit frameChanged();
+}
 
 QSGNode* AnimatedImageItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* data) {
     Q_UNUSED(data);
@@ -364,12 +495,61 @@ QSGNode* AnimatedImageItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeDat
         return nullptr;
     }
     auto* node = oldNode ? static_cast<AnimTextureNode*>(oldNode) : new AnimTextureNode();
-    if (!node->tex || node->gen != m_textureGen) {
-        node->tex.reset(win->createTextureFromImage(m_currentImage));
-        node->gen = m_textureGen;
+    if (win->rhi() != nullptr) {
+        node->fallbackTex.reset();
+        const bool createdTex = !node->rhiTex;
+        if (createdTex) {
+            node->rhiTex = std::make_shared<ReusableAnimRhiTexture>();
+        }
+        m_liveRhiTex = node->rhiTex;
+        const bool frameUpdated = createdTex || (node->gen != m_textureGen);
+        if (frameUpdated) {
+            const QImage grayImg = m_grayscale ? toGrayscaleRgba8(m_currentImage) : QImage();
+            const QImage& uploadImg = m_grayscale ? grayImg : m_currentImage;
+            const QSize prevSize = node->rhiTex->textureSize();
+            const bool willResize = !prevSize.isEmpty() && prevSize != uploadImg.size();
+            node->rhiTex->setFrameImage(uploadImg, m_textureGen);
+            node->gen = m_textureGen;
+            if (willResize) {
+                std::weak_ptr<ReusableAnimRhiTexture> weakTex = node->rhiTex;
+                win->scheduleRenderJob(
+                    QRunnable::create([weakTex]() {
+                        if (auto tex = weakTex.lock()) tex->clearRetired();
+                    }),
+                    QQuickWindow::AfterRenderingStage);
+            }
+        }
+        node->setTexture(node->rhiTex.get());
+        if (frameUpdated) {
+            // QSGSimpleTextureNode::setTexture 对同指针会早退，显式标脏以触发原地 uploadTexture
+            node->markDirty(QSGNode::DirtyMaterial);
+        }
+    } else {
+        // 软件/无 RHI 渲染后端回退路径
+        if (node->rhiTex) {
+            node->rhiTex->releaseRhiResources();
+            node->rhiTex.reset();
+        }
+        if (!node->fallbackTex || node->gen != m_textureGen) {
+            const QImage grayImg = m_grayscale ? toGrayscaleRgba8(m_currentImage) : QImage();
+            const QImage& uploadImg = m_grayscale ? grayImg : m_currentImage;
+            std::unique_ptr<QSGTexture> nextTex(win->createTextureFromImage(uploadImg));
+            if (!nextTex) {
+                node->setTexture(nullptr);
+                delete node;
+                return nullptr;
+            }
+            node->setTexture(nextTex.get());
+            node->fallbackTex = std::move(nextTex);
+            node->gen = m_textureGen;
+        }
+        if (!node->fallbackTex) {
+            node->setTexture(nullptr);
+            delete node;
+            return nullptr;
+        }
+        node->setTexture(node->fallbackTex.get());
     }
-    if (!node->tex) return node;
-    node->setTexture(node->tex.get());
     node->setRect(QRectF(0.0, 0.0, width(), height()));
     return node;
 }

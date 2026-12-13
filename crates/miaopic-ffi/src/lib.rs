@@ -4,6 +4,7 @@
 //! 所有导出函数统一经 [`error::ffi_catch_unwind`] / [`ffi_util::ffi_try`] 兜底，严禁 panic 跨越边界。
 
 #![deny(clippy::all)]
+#![allow(clippy::missing_safety_doc)]
 
 pub mod anim_api;
 pub mod asset_ctx_api;
@@ -49,9 +50,9 @@ pub use anim_api::{
 };
 pub use color_api::{
     miaopic_color_build_canvas_lut_3d, miaopic_color_build_grid_lut_strip,
-    miaopic_color_import_cmyk_icc, miaopic_color_init_user_dir, miaopic_color_list_cmyk_profiles,
-    miaopic_color_probe_icc_info, miaopic_color_set_cmyk_profile, miaopic_ffi_lut3d_result_free,
-    miaopic_ffi_u16_arc_free, MiaoFfiLut3DResult,
+    miaopic_color_import_cmyk_icc, miaopic_color_init_user_dir, miaopic_color_probe_icc_info,
+    miaopic_color_set_cmyk_profile, miaopic_ffi_lut3d_result_free, miaopic_ffi_u16_arc_free,
+    MiaoFfiLut3DResult,
 };
 pub use error::{MiaoFfiErrorCode, MiaoFfiResult};
 pub use layout::{
@@ -60,17 +61,16 @@ pub use layout::{
     MiaoLayoutHandle,
 };
 pub use media::{
-    miaopic_ffi_image_result_free, miaopic_ffi_rgba_arc_free, miaopic_ffi_rgba_free,
-    miaopic_ffi_rgba_vec_free, miaopic_media_clear_sample_cache,
-    miaopic_media_resolve_preview_fast, miaopic_media_sample_source_pixel, miaopic_preview_cancel,
-    MiaoFfiImageResult,
+    miaopic_ffi_image_result_free, miaopic_ffi_rgba_arc_free, miaopic_ffi_rgba_vec_free,
+    miaopic_media_clear_sample_cache, miaopic_media_resolve_preview_fast,
+    miaopic_media_sample_source_pixel, miaopic_preview_cancel, MiaoFfiImageResult,
 };
 pub use tile_api::{
     miaopic_media_clear_tile_cache, miaopic_media_decode_overview, miaopic_media_decode_tile,
     miaopic_media_probe_tile_info,
 };
 pub use media_hdr::{
-    miaopic_ffi_hdr_image_result_free, miaopic_ffi_rgba16f_free, miaopic_ffi_rgba16f_vec_free,
+    miaopic_ffi_hdr_image_result_free, miaopic_ffi_rgba16f_vec_free,
     miaopic_media_resolve_hdr_preview, miaopic_media_resolve_hdr_preview_cancellable,
     MiaoFfiHdrImageResult,
 };
@@ -78,9 +78,8 @@ pub use ping::MiaoFfiAsyncCallback;
 pub use runtime::{MiaoEngineHandle, MiaoFfiEventCallback};
 pub use thumb::{
     miaopic_thumb_cancel, miaopic_thumb_cancel_bg_pregen, miaopic_thumb_cancel_nas_prewarm,
-    miaopic_thumb_clear_all, miaopic_thumb_configure, miaopic_thumb_evict_now,
-    miaopic_thumb_invalidate_color_pipeline, miaopic_thumb_prewarm_cached_batch,
-    miaopic_thumb_release, miaopic_thumb_set_fast_scrolling,
+    miaopic_thumb_clear_all, miaopic_thumb_configure, miaopic_thumb_invalidate_color_pipeline,
+    miaopic_thumb_prewarm_cached_batch, miaopic_thumb_set_fast_scrolling,
     miaopic_thumb_set_upgrade_callback, miaopic_thumb_shutdown_all, miaopic_thumb_start_bg_pregen,
     miaopic_thumb_start_nas_prewarm, miaopic_thumb_stats, miaopic_thumb_submit_async,
     miaopic_thumb_trim_memory, miaopic_thumb_try_mem_hit, MiaoFfiThumbCallback,

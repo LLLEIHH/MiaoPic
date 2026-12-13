@@ -26,6 +26,7 @@ Item {
     property int selectedCardIndex: viewport.selectedIndex
     property int selectedCount: viewport.selectedCount
     property var selectedIndices: viewport.selectedIndices
+    readonly property bool scrolling: viewport.scrolling
     property var selectedAssetIds: []
     property string selectedCardImage: ""
     property string selectedCardTitle: "未选中素材"
@@ -237,7 +238,7 @@ Item {
         controller: LibraryController
         cardDelegate: galleryCardComp
         overscan: 240
-        topPadding: galleryRoot.baseTopPadding + (galleryRoot.hasSubfolders ? (subfolderSection.implicitHeight + 12) : 0)
+        topPadding: galleryRoot.baseTopPadding + (galleryRoot.hasSubfolders ? (subfolderSection.estimatedHeight + 12) : 0)
         bottomPadding: galleryRoot.bottomSafeInset
         layoutTransitionProgress: galleryRoot.inspectorTransitionProgress
 

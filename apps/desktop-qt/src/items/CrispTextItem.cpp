@@ -17,7 +17,6 @@ namespace miaopic {
 CrispTextItem::CrispTextItem(QQuickItem* parent) : QQuickItem(parent) {
     setFlag(ItemHasContents, true);
     CrispGlyphAtlas::instance().registerTextItem(this);
-    connect(this, &QQuickItem::windowChanged, this, &CrispTextItem::handleWindowChanged);
     connect(this, &QQuickItem::scaleChanged, this, &QQuickItem::update);
     connect(this, &QQuickItem::rotationChanged, this, &QQuickItem::update);
 }
@@ -59,9 +58,14 @@ void CrispTextItem::setFontSize(qreal size) {
 }
 
 void CrispTextItem::setFont(const QFont& font) {
-    const bool visualChanged = (m_font.italic() != font.italic() ||
+    const bool visualChanged = (m_font.resolveMask() != font.resolveMask() ||
+                                m_font.italic() != font.italic() ||
                                 m_font.underline() != font.underline() ||
-                                m_font.family() != font.family());
+                                m_font.family() != font.family() ||
+                                m_font.pixelSize() != font.pixelSize() ||
+                                std::abs(m_font.pointSizeF() - font.pointSizeF()) > 1e-4 ||
+                                m_font.weight() != font.weight() ||
+                                m_font.bold() != font.bold());
     m_font = font;
     emit fontChanged();
     if (visualChanged) markLayoutDirty(true);
@@ -94,39 +98,16 @@ bool CrispTextItem::syncDprMetrics() {
 
 void CrispTextItem::itemChange(ItemChange change, const ItemChangeData& value) {
     QQuickItem::itemChange(change, value);
-    if (change == ItemVisibleHasChanged && value.boolValue && isComponentComplete()) {
+    if (change == ItemDevicePixelRatioHasChanged) {
+        handleDprMaybeChanged();
+    } else if (change == ItemSceneChange) {
+        if (value.window) handleDprMaybeChanged();
+    } else if (change == ItemVisibleHasChanged && value.boolValue && isComponentComplete()) {
         const bool staleDpr = syncDprMetrics();
         if (m_glyphsDirty || isAtlasStale() || staleDpr) {
             m_glyphsDirty = true;
             scheduleRepaintIfVisible();
         }
-    }
-}
-
-void CrispTextItem::handleWindowChanged(QQuickWindow* win) {
-    if (m_connectedWindow == win) return;
-    if (m_connectedWindow) disconnect(m_connectedWindow, nullptr, this, nullptr);
-    bindScreenSignals(nullptr);
-    m_connectedWindow = win;
-    if (m_connectedWindow) {
-        connect(m_connectedWindow, &QWindow::screenChanged, this, [this](QScreen* scr) {
-            bindScreenSignals(scr);
-            handleDprMaybeChanged();
-        });
-        bindScreenSignals(m_connectedWindow->screen());
-        handleDprMaybeChanged();
-    }
-}
-
-void CrispTextItem::bindScreenSignals(QScreen* screen) {
-    if (m_connectedScreen == screen) return;
-    if (m_connectedScreen) disconnect(m_connectedScreen, nullptr, this, nullptr);
-    m_connectedScreen = screen;
-    if (m_connectedScreen) {
-        connect(m_connectedScreen, &QScreen::logicalDotsPerInchChanged, this,
-                &CrispTextItem::handleDprMaybeChanged);
-        connect(m_connectedScreen, &QScreen::physicalDotsPerInchChanged, this,
-                &CrispTextItem::handleDprMaybeChanged);
     }
 }
 
@@ -157,7 +138,27 @@ qreal CrispTextItem::resolveDpr() const {
 }
 
 CrispTextLayoutParams CrispTextItem::currentParams(qreal dpr) const {
-    return {m_text, m_fontFamily, m_fontSize, m_fontWeight, m_font.italic(), m_font.underline(),
+    const uint mask = m_font.resolveMask();
+    QString family = m_fontFamily;
+    if ((mask & static_cast<uint>(QFont::FamilyResolved | QFont::FamiliesResolved)) != 0u &&
+        !m_font.family().isEmpty()) {
+        family = m_font.family();
+    }
+    qreal fontSize = m_fontSize;
+    if ((mask & static_cast<uint>(QFont::SizeResolved)) != 0u) {
+        if (m_font.pixelSize() > 0) {
+            fontSize = std::max<qreal>(4.0, static_cast<qreal>(m_font.pixelSize()));
+        } else if (m_font.pointSizeF() > 0.0) {
+            fontSize = std::max<qreal>(4.0, m_font.pointSizeF() * (96.0 / 72.0));
+        }
+    }
+    int fontWeight = m_fontWeight;
+    if ((mask & static_cast<uint>(QFont::WeightResolved)) != 0u) {
+        fontWeight = std::clamp(static_cast<int>(m_font.weight()), 100, 900);
+    } else if (m_font.bold()) {
+        fontWeight = std::max(fontWeight, static_cast<int>(QFont::Bold));
+    }
+    return {m_text, family, fontSize, fontWeight, m_font.italic(), m_font.underline(),
             m_wrap, m_elideRight, m_maxLines, m_hAlign, m_vAlign,
             (width() > 0.0) ? width() : implicitWidth(),
             (height() > 0.0) ? height() : implicitHeight(), dpr};
@@ -192,16 +193,6 @@ void CrispTextItem::rebuildGlyphGeometry() {
     m_vertices = std::move(built.vertices);
     m_rasterClamped = built.rasterClamped;
     m_builtAtlasGen = built.atlasGeneration;
-
-    if (!qFuzzyCompare(m_contentWidth, built.contentWidth) ||
-        !qFuzzyCompare(m_contentHeight, built.contentHeight) || m_truncated != built.truncated ||
-        m_lineCount != built.lineCount) {
-        m_contentWidth = built.contentWidth;
-        m_contentHeight = built.contentHeight;
-        m_truncated = built.truncated;
-        m_lineCount = built.lineCount;
-        emit contentMetricsChanged();
-    }
 }
 
 QSGNode* CrispTextItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* /*data*/) {

@@ -196,6 +196,7 @@ impl MiaoEngineHandle {
         if let Some(rt) = rt {
             rt.shutdown_timeout(Duration::from_secs(3));
         }
+        miaopic_core::media::gs_pipe::shutdown_gs_pool();
     }
 }
 

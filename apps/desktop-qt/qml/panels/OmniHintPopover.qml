@@ -8,6 +8,7 @@ Item {
     id: popoverRoot
 
     property Item backdropSource: null
+    property bool scrollThrottled: false
 
     // 标记为 Omni-Bar 焦点安全区，避免点击提示项时触发窗口全局失焦收起
     property bool omniBarFocusContainer: true
@@ -25,6 +26,7 @@ Item {
     GlassSurface {
         anchors.fill: parent
         backdropSource: popoverRoot.backdropSource
+        throttleActive: popoverRoot.scrollThrottled
         tintColor: Theme.glassPopover
         borderColor: Theme.borderHud
         cornerRadius: Theme.radiusSearch

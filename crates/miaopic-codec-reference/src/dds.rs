@@ -14,9 +14,10 @@ const DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: u32 = 91;
 
 #[derive(Clone, Copy)]
 enum DdsLayout {
-    Rgba8,
-    Bgra8,
-    Rgb8,
+    Rgba8 { has_alpha: bool },
+    Bgra8 { has_alpha: bool },
+    Bgr24,
+    Rgb24,
     Rgba16F,
 }
 
@@ -49,8 +50,12 @@ fn parse_dds_header(bytes: &[u8]) -> Result<DdsInfo, MiaoCodecStatus> {
         }
         let layout = match le_u32(bytes, 128) {
             DXGI_FORMAT_R16G16B16A16_FLOAT => DdsLayout::Rgba16F,
-            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => DdsLayout::Rgba8,
-            DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => DdsLayout::Bgra8,
+            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => {
+                DdsLayout::Rgba8 { has_alpha: true }
+            }
+            DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
+                DdsLayout::Bgra8 { has_alpha: true }
+            }
             _ => return Err(MiaoCodecStatus::Unsupported),
         };
         return Ok(DdsInfo { width, height, data_offset: 148, layout });
@@ -58,10 +63,12 @@ fn parse_dds_header(bytes: &[u8]) -> Result<DdsInfo, MiaoCodecStatus> {
     if (pf_flags & 0x40) != 0 {
         let bit_count = le_u32(bytes, 88);
         let r_mask = le_u32(bytes, 92);
+        let has_alpha = (pf_flags & 0x1) != 0; // DDPF_ALPHAPIXELS
         let layout = match bit_count {
-            32 if r_mask == 0x0000_00FF => DdsLayout::Rgba8,
-            32 => DdsLayout::Bgra8,
-            24 => DdsLayout::Rgb8,
+            32 if r_mask == 0x0000_00FF => DdsLayout::Rgba8 { has_alpha },
+            32 => DdsLayout::Bgra8 { has_alpha },
+            24 if r_mask == 0x0000_00FF => DdsLayout::Rgb24,
+            24 => DdsLayout::Bgr24,
             _ => return Err(MiaoCodecStatus::Unsupported),
         };
         return Ok(DdsInfo { width, height, data_offset: 128, layout });
@@ -71,7 +78,7 @@ fn parse_dds_header(bytes: &[u8]) -> Result<DdsInfo, MiaoCodecStatus> {
 
 pub(crate) fn probe_dds(bytes: &[u8]) -> Result<MiaoCodecProbeInfo, MiaoCodecStatus> {
     let info = parse_dds_header(bytes)?;
-    let (pixel_format, color_space, hdr_kind, bit_depth, bpp, max_nits) = match info.layout {
+    let (pixel_format, color_space, hdr_kind, bit_depth, bpp, max_nits, has_alpha) = match info.layout {
         DdsLayout::Rgba16F => (
             MiaoCodecPixelFormat::Rgba16F as u32,
             MiaoCodecColorSpace::LinearScRgb as u32,
@@ -79,14 +86,25 @@ pub(crate) fn probe_dds(bytes: &[u8]) -> Result<MiaoCodecProbeInfo, MiaoCodecSta
             16u8,
             8usize,
             1000.0f32,
+            true,
         ),
-        _ => (
+        DdsLayout::Rgba8 { has_alpha } | DdsLayout::Bgra8 { has_alpha } => (
             MiaoCodecPixelFormat::Rgba8 as u32,
             MiaoCodecColorSpace::Srgb8 as u32,
             MiaoCodecHdrKind::None as u32,
             8u8,
             4usize,
             203.0f32,
+            has_alpha,
+        ),
+        DdsLayout::Bgr24 | DdsLayout::Rgb24 => (
+            MiaoCodecPixelFormat::Rgba8 as u32,
+            MiaoCodecColorSpace::Srgb8 as u32,
+            MiaoCodecHdrKind::None as u32,
+            8u8,
+            4usize,
+            203.0f32,
+            false,
         ),
     };
     let required_pixel_bytes = (info.width as usize)
@@ -102,7 +120,7 @@ pub(crate) fn probe_dds(bytes: &[u8]) -> Result<MiaoCodecProbeInfo, MiaoCodecSta
         color_space,
         hdr_kind,
         bit_depth,
-        has_alpha: u8::from(!matches!(info.layout, DdsLayout::Rgb8)),
+        has_alpha: u8::from(has_alpha),
         _reserved: [0; 2],
         max_nits,
         required_pixel_bytes,
@@ -119,34 +137,71 @@ pub(crate) fn decode_dds_into(bytes: &[u8], dst: &mut [u8]) -> Result<(), MiaoCo
     match info.layout {
         DdsLayout::Rgba16F => {
             let need = pixels.checked_mul(8).ok_or(MiaoCodecStatus::DecodeError)?;
-            if src.len() < need || dst.len() < need {
+            if src.len() < need {
+                return Err(MiaoCodecStatus::DecodeError);
+            }
+            if dst.len() < need {
                 return Err(MiaoCodecStatus::BufferTooSmall);
             }
             dst[..need].copy_from_slice(&src[..need]);
         }
-        DdsLayout::Rgba8 => {
+        DdsLayout::Rgba8 { has_alpha } => {
             let need = pixels.checked_mul(4).ok_or(MiaoCodecStatus::DecodeError)?;
-            if src.len() < need || dst.len() < need {
+            if src.len() < need {
+                return Err(MiaoCodecStatus::DecodeError);
+            }
+            if dst.len() < need {
                 return Err(MiaoCodecStatus::BufferTooSmall);
             }
-            dst[..need].copy_from_slice(&src[..need]);
+            if has_alpha {
+                dst[..need].copy_from_slice(&src[..need]);
+            } else {
+                for (s, d) in src[..need].chunks_exact(4).zip(dst[..need].chunks_exact_mut(4)) {
+                    d[0] = s[0];
+                    d[1] = s[1];
+                    d[2] = s[2];
+                    d[3] = 255;
+                }
+            }
         }
-        DdsLayout::Bgra8 => {
+        DdsLayout::Bgra8 { has_alpha } => {
             let need = pixels.checked_mul(4).ok_or(MiaoCodecStatus::DecodeError)?;
-            if src.len() < need || dst.len() < need {
+            if src.len() < need {
+                return Err(MiaoCodecStatus::DecodeError);
+            }
+            if dst.len() < need {
                 return Err(MiaoCodecStatus::BufferTooSmall);
             }
             for (s, d) in src[..need].chunks_exact(4).zip(dst[..need].chunks_exact_mut(4)) {
                 d[0] = s[2];
                 d[1] = s[1];
                 d[2] = s[0];
-                d[3] = s[3];
+                d[3] = if has_alpha { s[3] } else { 255 };
             }
         }
-        DdsLayout::Rgb8 => {
+        DdsLayout::Rgb24 => {
             let src_need = pixels.checked_mul(3).ok_or(MiaoCodecStatus::DecodeError)?;
             let dst_need = pixels.checked_mul(4).ok_or(MiaoCodecStatus::DecodeError)?;
-            if src.len() < src_need || dst.len() < dst_need {
+            if src.len() < src_need {
+                return Err(MiaoCodecStatus::DecodeError);
+            }
+            if dst.len() < dst_need {
+                return Err(MiaoCodecStatus::BufferTooSmall);
+            }
+            for (s, d) in src[..src_need].chunks_exact(3).zip(dst[..dst_need].chunks_exact_mut(4)) {
+                d[0] = s[0];
+                d[1] = s[1];
+                d[2] = s[2];
+                d[3] = 255;
+            }
+        }
+        DdsLayout::Bgr24 => {
+            let src_need = pixels.checked_mul(3).ok_or(MiaoCodecStatus::DecodeError)?;
+            let dst_need = pixels.checked_mul(4).ok_or(MiaoCodecStatus::DecodeError)?;
+            if src.len() < src_need {
+                return Err(MiaoCodecStatus::DecodeError);
+            }
+            if dst.len() < dst_need {
                 return Err(MiaoCodecStatus::BufferTooSmall);
             }
             for (s, d) in src[..src_need].chunks_exact(3).zip(dst[..dst_need].chunks_exact_mut(4)) {

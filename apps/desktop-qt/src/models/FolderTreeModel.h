@@ -14,7 +14,6 @@ struct FolderTreeNode {
     QString id;
     QString name;
     QString color;
-    QString icon;
     int assetCount = 0;
     int totalCount = 0;
     QVector<FolderTreeNode> children;
@@ -43,7 +42,6 @@ class FolderTreeModel final : public QAbstractListModel {
     Q_OBJECT
 
     Q_PROPERTY(int totalFolders READ totalFolders NOTIFY treeChanged)
-    Q_PROPERTY(bool inlineCreateActive READ inlineCreateActive NOTIFY inlineCreateChanged)
 
 public:
     enum Roles {
@@ -76,6 +74,7 @@ public:
     Q_INVOKABLE void cancelInlineCreate();
 
     [[nodiscard]] QVariantList allFoldersFlat() const;
+    [[nodiscard]] QSet<QString> subtreeIds(const QString& rootFolderId) const;
     [[nodiscard]] QString folderIdAtVisibleRow(int row) const;
     [[nodiscard]] QVariantMap folderInfoAtVisibleRow(int row) const;
     [[nodiscard]] int inlineDraftRowIndex() const noexcept;
@@ -89,6 +88,9 @@ signals:
 private:
     static FolderTreeNode parseNode(const QJsonObject& obj, int* counter);
     static void appendFlat(const QVector<FolderTreeNode>& nodes, int depth, QVariantList& out);
+    static void collectSubtree(const FolderTreeNode& node, QSet<QString>& out);
+    static const FolderTreeNode* findNode(const QVector<FolderTreeNode>& nodes,
+                                          const QString& targetId);
     bool expandPathTo(const QVector<FolderTreeNode>& nodes, const QString& targetId);
     void rebuildVisibleRows();
     void appendVisible(const QVector<FolderTreeNode>& nodes, const QString& parentId, int depth,

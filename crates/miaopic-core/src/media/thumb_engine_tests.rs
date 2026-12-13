@@ -691,13 +691,18 @@ fn shared_hash_quota_eviction_preserves_disk_file_for_other_asset() {
     .unwrap();
 
     let shared_hash = "deadbeef0123456789abcdef01234567";
+    let other_hash = "cafebabe0123456789abcdef01234567";
     let payload = vec![0x52u8; 4096];
     let thumb_path = cache
         .write_bucket_thumb(768, shared_hash, &payload, true)
         .unwrap();
+    let other_path = cache
+        .write_bucket_thumb(768, other_hash, &payload, true)
+        .unwrap();
     assert!(thumb_path.exists());
+    assert!(other_path.exists());
 
-    // 两个重复素材共享同一个 (bucket=768, source_hash) 磁盘文件
+    // 两个重复素材共享同一个 (bucket=768, source_hash) 磁盘文件，另加一个独立文件
     db.upsert(&crate::media::thumb_db::ThumbCacheRecord {
         asset_id: "asset/dup1".into(),
         file_mtime_ns: 1000,
@@ -709,6 +714,20 @@ fn shared_hash_quota_eviction_preserves_disk_file_for_other_asset() {
         byte_size: payload.len() as u64,
         last_accessed_at: 100,
         source_hash: shared_hash.into(),
+        color_pipe_ver: crate::media::thumb_db::COLOR_PIPE_VERSION,
+    })
+    .unwrap();
+    db.upsert(&crate::media::thumb_db::ThumbCacheRecord {
+        asset_id: "asset/other".into(),
+        file_mtime_ns: 1500,
+        bucket_size: 768,
+        tier: ThumbTier::Quality,
+        thumb_width: 768,
+        thumb_height: 576,
+        is_cropped: false,
+        byte_size: payload.len() as u64,
+        last_accessed_at: 150,
+        source_hash: other_hash.into(),
         color_pipe_ver: crate::media::thumb_db::COLOR_PIPE_VERSION,
     })
     .unwrap();
@@ -727,13 +746,23 @@ fn shared_hash_quota_eviction_preserves_disk_file_for_other_asset() {
     })
     .unwrap();
 
-    // 配额 5000B（目标 4500B）刚好只容 1 条 4096B 记录 -> 淘汰最旧的 dup1，但 dup2 仍引用同一内容寻址文件
+    // 共享 source_hash 不得重复计费：3 条资产记录仅占用 2 个物理文件（8192B 而非 12288B）
+    let st = db.disk_stats();
+    assert_eq!(st.file_count, 2);
+    assert_eq!(st.total_bytes, 8192);
+
+    // 配额 5000B（目标 4500B）刚好只容 1 个 4096B 物理文件：
+    // 先删最旧的 dup1（引用计数 2->1，不删共享文件、不释放字节），再删 other（释放 4096B -> 4096 <= 4500）
     let rep = db
         .evict_to_quota(&cache, 5000, 768, ThumbTier::Quality)
         .unwrap();
     assert_eq!(rep.evicted_files, 1);
+    assert_eq!(rep.freed_bytes, 4096);
+    assert_eq!(rep.remaining_bytes, 4096);
     assert!(db.get("asset/dup1").is_none());
+    assert!(db.get("asset/other").is_none());
     assert!(db.get("asset/dup2").is_some());
+    assert!(!other_path.exists(), "无引用的独立缩略图文件应被删除");
     assert!(
         thumb_path.exists(),
         "仍有另一条资产引用相同 (bucket, source_hash)，LRU 淘汰不得删除共享磁盘缩略图"
@@ -1263,4 +1292,134 @@ fn unc_path_detection_and_nas_zero_stat_cache_hit() {
     assert!(hit.from_cache, "NAS 模式下 L2 SQLite 缓存命中应零 stat 直接出图");
     assert!(hit.pixels.rgba_premul[0] > 150, "应直接返回已缓存的红色缩略图");
     engine.shutdown();
+}
+
+#[test]
+fn flush_touches_is_monotonic_and_never_regresses_last_accessed_at() {
+    use crate::media::thumb_db::{ThumbCacheIndex, ThumbCacheRecord};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let idx = ThumbCacheIndex::open(tmp.path()).unwrap();
+    idx.upsert(&ThumbCacheRecord {
+        asset_id: "asset/mono".into(),
+        file_mtime_ns: 1,
+        bucket_size: 512,
+        tier: ThumbTier::Quality,
+        thumb_width: 512,
+        thumb_height: 384,
+        is_cropped: false,
+        byte_size: 1024,
+        last_accessed_at: 5_000,
+        source_hash: "1122334455667788".into(),
+        color_pipe_ver: crate::media::thumb_db::COLOR_PIPE_VERSION,
+    })
+    .unwrap();
+
+    // 旧时间戳 touch 不得覆盖更新的 last_accessed_at
+    idx.touch_accessed("asset/mono", 1_000);
+    idx.flush_touches();
+    assert_eq!(idx.get("asset/mono").unwrap().last_accessed_at, 5_000);
+
+    // 较新时间戳 touch 必须正常推进
+    idx.touch_accessed("asset/mono", 9_000);
+    idx.flush_touches();
+    assert_eq!(idx.get("asset/mono").unwrap().last_accessed_at, 9_000);
+}
+
+#[test]
+fn singleflight_propagates_leader_error_and_clear_all_fences_stale_writes() {
+    // 1) Singleflight：leader 失败时应直接将错误透传给等待方，不得返回 None 触发惊群重试
+    let slot = Arc::new(InflightResolve::new());
+    let waiter_slot = Arc::clone(&slot);
+    let waiter = std::thread::spawn(move || {
+        let cancel = AtomicBool::new(false);
+        waiter_slot.wait(&cancel)
+    });
+    std::thread::sleep(Duration::from_millis(15));
+    slot.finish(InflightOutcome::Err(MiaoError::DecodeFailed("corrupt stream".into())));
+    let waiter_res = waiter.join().unwrap();
+    match waiter_res {
+        Err(MiaoError::DecodeFailed(msg)) => assert!(msg.contains("corrupt stream")),
+        other => panic!("等待方必须直接收到 leader 的 DecodeFailed 错误，实际 {other:?}"),
+    }
+
+    // 2) clear_all() 世代屏障：clear_all 前捕获的旧世代写入必须被拦截，禁止回填已清空的缓存
+    let (tmp, engine) = make_engine();
+    let src = tmp.path().join("fence_img.png");
+    std::fs::write(&src, testdata::solid_png(1400, 1000, [100, 150, 200, 255])).unwrap();
+    let cancel = AtomicBool::new(false);
+    let req = ThumbRequest {
+        asset_id: "asset/fence1".into(),
+        source_path: src,
+        known_file_hash: None,
+        bucket: 512,
+        tier: ThumbTier::Quality,
+        display_tier: DisplayTier::L,
+        priority: ThumbPriority::High,
+        lod_max_edge: 0,
+        requested_edge: 0,
+        cache_only: false,
+    };
+    engine.resolve_blocking(&req, &cancel).unwrap();
+    assert_eq!(engine.stats().disk.file_count, 1);
+
+    let stale_gen = engine.clear_fence().current();
+    engine.clear_all().unwrap();
+    assert_eq!(engine.stats().disk.file_count, 0);
+    assert_eq!(engine.stats().memory.entries, 0);
+
+    let ran = engine.clear_fence().run_if_current(stale_gen, || {
+        panic!("旧世代写入闭包在 clear_all() 之后绝不得被执行");
+    });
+    assert!(ran.is_none());
+    engine.shutdown();
+}
+
+#[test]
+fn infer_shared_tier_aligns_with_display_tier_and_xl_speed_768() {
+    use crate::media::thumb_shared::{infer_shared_tier, infer_shared_tier_for};
+
+    // 无显示档位上下文时，768 可能是 XL + Speed，不能盲判为 Quality
+    assert_eq!(infer_shared_tier(768), ThumbTier::Speed);
+    assert_eq!(infer_shared_tier(1024), ThumbTier::Quality);
+
+    // 结合 DisplayTier 时严格对齐 ThumbPolicy::base_bucket
+    assert_eq!(infer_shared_tier_for(768, DisplayTier::XL), ThumbTier::Speed);
+    assert_eq!(infer_shared_tier_for(1024, DisplayTier::XL), ThumbTier::Quality);
+    assert_eq!(infer_shared_tier_for(768, DisplayTier::L), ThumbTier::Quality);
+    assert_eq!(infer_shared_tier_for(512, DisplayTier::S), ThumbTier::Quality);
+    assert_eq!(infer_shared_tier_for(384, DisplayTier::S), ThumbTier::Speed);
+}
+
+#[test]
+fn decode_gate_reserves_foreground_permit_against_background_saturation() {
+    let gate = Arc::new(DecodeGate::new(2));
+    let cancel = AtomicBool::new(false);
+
+    // 1 个后台任务占满全部后台配额 (max_bg_permits = 1)
+    let bg1 = gate.acquire_background(&cancel).unwrap();
+
+    // 第二个后台任务在 bg1 释放前不得抢占为前景预留的第 2 个名额
+    let gate_bg2 = Arc::clone(&gate);
+    let bg2_cancel = Arc::new(AtomicBool::new(false));
+    let bg2_cancel_t = Arc::clone(&bg2_cancel);
+    let bg2_acquired = Arc::new(AtomicBool::new(false));
+    let bg2_acquired_t = Arc::clone(&bg2_acquired);
+    let bg2_handle = std::thread::spawn(move || {
+        if gate_bg2.acquire_background(&bg2_cancel_t).is_ok() {
+            bg2_acquired_t.store(true, Ordering::Release);
+        }
+    });
+    std::thread::sleep(Duration::from_millis(35));
+    assert!(
+        !bg2_acquired.load(Ordering::Acquire),
+        "后台任务不得占满全部 DecodeGate 名额导致前景饥饿"
+    );
+
+    // 前景 High 请求必须立刻拿到预留的第 2 个名额（零等待）
+    let fg = gate.acquire_foreground(&cancel).unwrap();
+    drop(fg);
+    bg2_cancel.store(true, Ordering::Release);
+    drop(bg1);
+    bg2_handle.join().unwrap();
 }

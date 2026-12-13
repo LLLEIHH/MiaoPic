@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::error::{MiaoFfiErrorCode, MiaoFfiResult};
-use crate::ffi_util::{parse_opt_req, parse_req, ro_json_op, rw_json_op};
+use crate::ffi_util::{core_result_json, parse_opt_req, parse_req, ro_json_op, rw_json_op};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,34 +43,20 @@ struct AddAnnotationReq {
     color: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UpdateAnnotationReq {
-    id: String,
-    #[serde(default)]
-    content: Option<String>,
-    #[serde(default)]
-    x_norm: Option<f64>,
-    #[serde(default)]
-    y_norm: Option<f64>,
-    #[serde(default)]
-    color: Option<String>,
-}
-
 pub(crate) fn scan_duplicates_sync(db_path: &Path, cache_root: &Path, request_json: &str) -> MiaoFfiResult {
     let req: ScanDuplicatesReq = match parse_opt_req(request_json, "scan_duplicates 参数") {
         Ok(v) => v,
         Err(e) => return e,
     };
-    if sync_safety::is_read_only_for(db_path) {
-        ro_json_op(db_path, |db| {
-            studio::scan_duplicates(db.conn(), cache_root, &req.mode, req.max_distance, req.max_groups, false)
-        })
-    } else {
-        rw_json_op(db_path, |db| {
-            studio::scan_duplicates(db.conn(), cache_root, &req.mode, req.max_distance, req.max_groups, true)
-        })
-    }
+    let persist = !sync_safety::is_read_only_for(db_path);
+    core_result_json(studio::scan_duplicates_pooled(
+        db_path,
+        cache_root,
+        &req.mode,
+        req.max_distance,
+        req.max_groups,
+        persist,
+    ))
 }
 
 pub(crate) fn library_insights_sync(db_path: &Path) -> MiaoFfiResult {
@@ -97,16 +83,6 @@ pub(crate) fn annotation_add_sync(db_path: &Path, request_json: &str) -> MiaoFfi
     })
 }
 
-pub(crate) fn annotation_update_sync(db_path: &Path, request_json: &str) -> MiaoFfiResult {
-    let req: UpdateAnnotationReq = match parse_req(request_json, "annotation_update 参数") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    rw_json_op(db_path, |db| {
-        annotations::update_annotation(db.conn(), &req.id, req.content.as_deref(), req.x_norm, req.y_norm, req.color.as_deref())
-    })
-}
-
 pub(crate) fn annotation_delete_sync(db_path: &Path, annotation_id: &str) -> MiaoFfiResult {
     rw_json_op(db_path, |db| {
         let deleted = annotations::delete_annotation(db.conn(), annotation_id)?;
@@ -119,5 +95,5 @@ pub(crate) fn batch_export_sync(db_path: &Path, request_json: &str) -> MiaoFfiRe
         Ok(v) => v,
         Err(e) => return e,
     };
-    ro_json_op(db_path, |db| studio::batch_transcode_export(db.conn(), &req))
+    core_result_json(studio::batch_transcode_export_pooled(db_path, &req))
 }

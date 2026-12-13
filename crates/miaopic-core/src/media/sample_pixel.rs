@@ -4,17 +4,15 @@
 //! 切换素材或关闭 Lightbox 时通过 [`clear_sample_source_cache`] 立即释放内存。
 
 use std::fs::{self, File};
-use std::io::{BufReader, Cursor, Seek, SeekFrom};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
 
 use parking_lot::Mutex;
 use serde::Serialize;
-use tiff::decoder::{Decoder as TiffDecoder, DecodingResult, Limits as TiffLimits};
-use tiff::tags::Tag;
 use tiff::ColorType as TiffColorType;
-use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace};
 
 use crate::color_core;
 use crate::error::{MiaoError, MiaoResult};
@@ -22,7 +20,10 @@ use crate::error::{MiaoError, MiaoResult};
 use super::decode::{
     self, extract_exif_orientation, validate_decode_dims, MAX_DECODE_ALLOC_BYTES, MAX_DECODE_DIM,
 };
-use super::decode_color::has_adobe_app14;
+use super::decode_color::{
+    decode_jpeg_cmyk_raw, decode_tiff_raw_with_decoder, open_tiff_decoder, read_tiff_icc,
+    TiffRawPixels,
+};
 use super::format::{self, ImageFormat};
 use super::psd::{self, PsdMode};
 use super::track_b::orient_interleaved;
@@ -194,25 +195,8 @@ fn load_psd_sample(path: &Path, mtime_ns: i128, file_len: u64) -> MiaoResult<Cac
         && meta.compression <= 3
         && !meta.is_unmerged_placeholder()
     {
-        let (w, h, bps, needed) = (
-            meta.width as usize,
-            meta.height as usize,
-            meta.bytes_per_sample(),
-            meta.needed_channels(),
-        );
-        let plane_bytes = w
-            .checked_mul(h)
-            .and_then(|n| n.checked_mul(bps))
-            .and_then(|n| n.checked_mul(needed))
-            .ok_or_else(|| MiaoError::DecodeFailed("CMYK PSD 吸管缓冲溢出".into()))?;
-        if plane_bytes <= MAX_DECODE_ALLOC_BYTES {
-            reader
-                .seek(SeekFrom::Start(meta.image_data_offset))
-                .map_err(|e| MiaoError::DecodeFailed(format!("PSD seek 失败: {e}")))?;
-            let planes = psd::rle::decode_planes_with_psb(
-                &mut reader, w, h, meta.channels, needed, bps, meta.compression, meta.is_psb,
-            )?;
-            let n = w * h;
+        if let Some(planes) = psd::read_planes_streaming(&mut reader, &meta, MAX_DECODE_ALLOC_BYTES)? {
+            let n = (meta.width as usize) * (meta.height as usize);
             let mut cmyk_u16 = vec![0u16; n * 4];
             let srgb_rgba = if meta.depth == 8 {
                 let mut cmyk8 = vec![0u8; n * 4];
@@ -269,53 +253,34 @@ fn try_load_cmyk_tiff_sample(
     mtime_ns: i128,
     file_len: u64,
 ) -> MiaoResult<Option<CachedSampleSource>> {
-    let mut limits = TiffLimits::default();
-    limits.decoding_buffer_size = MAX_DECODE_ALLOC_BYTES;
-    limits.intermediate_buffer_size = MAX_DECODE_ALLOC_BYTES;
-    let Ok(mut dec) = TiffDecoder::new(Cursor::new(bytes)).map(|d| d.with_limits(limits)) else {
+    let Some(mut dec) = open_tiff_decoder(bytes, MAX_DECODE_ALLOC_BYTES) else {
         return Ok(None);
     };
-    let Ok(ct) = dec.colortype() else { return Ok(None) };
-    if !matches!(ct, TiffColorType::CMYK(8 | 16) | TiffColorType::CMYKA(8 | 16)) {
+    let Ok((w, h)) = dec.dimensions() else { return Ok(None) };
+    let icc = read_tiff_icc(&mut dec);
+    let Some(raw) = decode_tiff_raw_with_decoder(dec, w, h, icc, |ct, _| {
+        matches!(ct, TiffColorType::CMYK(8 | 16) | TiffColorType::CMYKA(8 | 16))
+    })?
+    else {
         return Ok(None);
-    }
-    let (w, h) = dec.dimensions().map_err(|e| MiaoError::DecodeFailed(e.to_string()))?;
-    let n = validate_decode_dims(w, h, "CMYK TIFF 吸管")?;
-    let icc = dec.find_tag_unsigned_vec::<u8>(Tag::Unknown(34675)).ok().flatten().filter(|v| !v.is_empty());
-    let has_alpha = matches!(ct, TiffColorType::CMYKA(_));
-    let ch = if has_alpha { 5 } else { 4 };
-    let res = dec.read_image().map_err(|e| MiaoError::DecodeFailed(e.to_string()))?;
+    };
 
-    let (cmyk_u16, srgb_rgba, bit_depth) = match (ct, res) {
-        (TiffColorType::CMYK(8) | TiffColorType::CMYKA(8), DecodingResult::U8(raw)) if raw.len() >= n * ch => {
-            let mut cmyk8 = Vec::with_capacity(n * 4);
-            let mut cmyk16 = Vec::with_capacity(n * 4);
-            let mut alpha = has_alpha.then(|| Vec::with_capacity(n));
-            for px in raw[..n * ch].chunks_exact(ch) {
-                cmyk8.extend_from_slice(&px[..4]);
-                for &v in &px[..4] {
-                    cmyk16.push(u16::from(v) * 257);
-                }
-                if let Some(ref mut a) = alpha {
-                    a.push(px[4]);
-                }
-            }
-            let srgb = color_core::convert_cmyk8_to_srgb8(&cmyk8, alpha.as_deref(), icc.as_deref())
+    let icc_ref = raw.icc.as_deref();
+    let (cmyk_u16, srgb_rgba, has_alpha, bit_depth) = match raw.pixels {
+        TiffRawPixels::Cmyk8 { cmyk, alpha } => {
+            let has_a = alpha.is_some();
+            let cmyk16: Vec<u16> = cmyk.iter().map(|&v| u16::from(v) * 257).collect();
+            let srgb = color_core::convert_cmyk8_to_srgb8(&cmyk, alpha.as_deref(), icc_ref)
                 .map_err(MiaoError::DecodeFailed)?;
-            (cmyk16, srgb, 8u8)
+            (cmyk16, srgb, has_a, 8u8)
         }
-        (TiffColorType::CMYK(16) | TiffColorType::CMYKA(16), DecodingResult::U16(raw)) if raw.len() >= n * ch => {
-            let mut cmyk16 = Vec::with_capacity(n * 4);
-            let mut alpha = has_alpha.then(|| Vec::with_capacity(n));
-            for px in raw[..n * ch].chunks_exact(ch) {
-                cmyk16.extend_from_slice(&px[..4]);
-                if let Some(ref mut a) = alpha {
-                    a.push((px[4] >> 8) as u8);
-                }
-            }
-            let srgb = color_core::convert_cmyk16_to_srgb8(&cmyk16, alpha.as_deref(), icc.as_deref())
+        TiffRawPixels::Cmyk16 { cmyk, alpha } => {
+            let has_a = alpha.is_some();
+            let alpha8: Option<Vec<u8>> =
+                alpha.map(|a| a.into_iter().map(|v| (v >> 8) as u8).collect());
+            let srgb = color_core::convert_cmyk16_to_srgb8(&cmyk, alpha8.as_deref(), icc_ref)
                 .map_err(MiaoError::DecodeFailed)?;
-            (cmyk16, srgb, 16u8)
+            (cmyk, srgb, has_a, 16u8)
         }
         _ => return Ok(None),
     };
@@ -343,35 +308,9 @@ fn try_load_cmyk_jpeg_sample(
         Some(ColorSpace::CMYK) => false,
         _ => return Ok(None),
     };
-    let opts = DecoderOptions::default()
-        .jpeg_set_out_colorspace(if is_ycck { ColorSpace::YCCK } else { ColorSpace::CMYK })
-        .set_max_width(MAX_DECODE_DIM as usize)
-        .set_max_height(MAX_DECODE_DIM as usize);
-    let mut dec = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), opts);
-    dec.decode_headers().map_err(|e| MiaoError::DecodeFailed(format!("CMYK JPEG 头部解析失败: {e:?}")))?;
-    let info = dec.info().ok_or_else(|| MiaoError::DecodeFailed("CMYK JPEG 缺少尺寸头".into()))?;
-    let (w, h) = (u32::from(info.width), u32::from(info.height));
-    let n = validate_decode_dims(w, h, "CMYK JPEG 吸管")?;
-    let (icc, _) = color_core::extract_jpeg_icc_and_exif_adobe_rgb(bytes);
-
-    let mut raw = dec.decode().map_err(|e| MiaoError::DecodeFailed(format!("CMYK JPEG 解码失败: {e:?}")))?;
-    if raw.len() < n * 4 {
-        return Err(MiaoError::DecodeFailed("CMYK JPEG 缓冲不足".into()));
-    }
-    raw.truncate(n * 4);
-    if is_ycck {
-        for px in raw.chunks_exact_mut(4) {
-            let (y, cb, cr) = (f32::from(px[0]), f32::from(px[1]) - 128.0, f32::from(px[2]) - 128.0);
-            px[0] = (y + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
-            px[1] = (y - 0.344_136 * cb - 0.714_136 * cr).round().clamp(0.0, 255.0) as u8;
-            px[2] = (y + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
-            px[3] = !px[3];
-        }
-    } else if has_adobe_app14(bytes) {
-        for b in &mut raw {
-            *b = !*b;
-        }
-    }
+    let (raw, w, h, zune_icc) = decode_jpeg_cmyk_raw(bytes, is_ycck, None, MAX_DECODE_DIM)?;
+    validate_decode_dims(w, h, "CMYK JPEG 吸管")?;
+    let icc = zune_icc.or_else(|| color_core::extract_jpeg_icc_and_exif_adobe_rgb(bytes).0);
     let cmyk_u16: Vec<u16> = raw.iter().map(|&b| u16::from(b) * 257).collect();
     let srgb = color_core::convert_cmyk8_to_srgb8(&raw, None, icc.as_deref())
         .map_err(MiaoError::DecodeFailed)?;

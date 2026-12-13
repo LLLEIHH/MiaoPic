@@ -8,7 +8,6 @@ ColumnLayout {
     id: boardPanel
 
     signal requestCreateBoard()
-    signal requestRenameBoard(string boardId, string currentName)
 
     property string editingBoardId: ""
 

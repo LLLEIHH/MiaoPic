@@ -26,6 +26,8 @@ add_library(miaopic_bridge STATIC
     src/bridge/BridgeDispatcher.cpp
     src/layout/LayoutIndex.h
     src/layout/LayoutIndex.cpp
+    src/models/BoardNodesModel.h
+    src/models/BoardNodesModel.cpp
     src/models/FolderTreeModel.h
     src/models/FolderTreeModel.cpp
 )
@@ -63,6 +65,7 @@ add_library(miaopic_providers STATIC
     src/platform/FontLoader.cpp
     src/platform/FramelessWindowHelper.h
     src/platform/FramelessWindowHelper.cpp
+    src/rendering/HdrRhiHelpers.h
     src/rendering/SGHdrImageMaterial.h
     src/rendering/SGHdrImageMaterial.cpp
     src/rendering/HdrViewportWindow.h
@@ -122,6 +125,7 @@ set(_qml_components
     qml/components/MButton.qml
     qml/components/MConfirmModal.qml
     qml/components/MGlassPopover.qml
+    qml/components/MGlassSplitModal.qml
     qml/components/MIcon.qml
     qml/components/MIconButton.qml
     qml/components/MInlineRenameBox.qml
@@ -129,6 +133,7 @@ set(_qml_components
     qml/components/MPill.qml
     qml/components/MScrollBar.qml
     qml/components/MSettingsRow.qml
+    qml/components/MSlidingNavGroup.qml
     qml/components/MStarRatingRow.qml
     qml/components/MText.qml
     qml/components/MTextField.qml
@@ -149,6 +154,8 @@ endforeach()
 
 # 主界面悬浮面板
 set(_qml_panels
+    qml/panels/GlobalShortcuts.qml
+    qml/panels/AppModalsHost.qml
     qml/panels/AppRail.qml
     qml/panels/TopSearchHud.qml
     qml/panels/VisualFilterBar.qml
@@ -168,6 +175,7 @@ set(_qml_panels
     qml/panels/BoardTextBoxPopover.qml
     qml/panels/BoardMenuIconBar.qml
     qml/panels/BoardMenuSwatchBar.qml
+    qml/panels/BoardLayerOrderRow.qml
     qml/panels/BoardImageCropOverlay.qml
     qml/panels/BoardImageMenu.qml
     qml/panels/BoardMultiMenu.qml
@@ -183,6 +191,7 @@ set(_qml_panels
     qml/panels/InspectorPluginPanel.qml
     qml/panels/PluginActionDialog.qml
     qml/panels/PluginCardItem.qml
+    qml/panels/PluginSettingsForm.qml
     qml/panels/PluginImportPreviewCard.qml
     qml/panels/PluginManagerModal.qml
     qml/panels/SyncModal.qml
@@ -280,6 +289,8 @@ qt_add_qml_module(miaopic_controllers
         src/controllers/BoardControllerStyle.cpp
         src/controllers/BoardControllerActions.cpp
         src/controllers/BoardControllerExport.cpp
+        src/controllers/BoardExportHelper.h
+        src/controllers/BoardExportHelper.cpp
         src/controllers/PluginController.h
         src/controllers/PluginController.cpp
         src/controllers/PluginControllerOps.cpp
@@ -327,16 +338,16 @@ qt_add_shaders(miaopic_controllers "miaopic_glyph_shaders"
         shaders/hdr_image.frag
         shaders/board_bg.vert
         shaders/board_bg.frag
-        shaders/icon_tint.frag
         shaders/crisp_text.vert
         shaders/crisp_text.frag
 )
 
-# 编译 QML ShaderEffect 专用单通道 SDF 圆角裁切、严格蒙版与玻璃高光着色器
+# 编译 QML ShaderEffect 专用单通道 SDF 圆角裁切、严格蒙版、图标着色与玻璃高光着色器
 qt_add_shaders(miaopic_controllers "miaopic_effect_shaders"
     PREFIX "/qt/qml/MiaoPic"
     BASE "${CMAKE_CURRENT_SOURCE_DIR}"
     FILES
+        shaders/icon_tint.frag
         shaders/rounded_clip.frag
         shaders/folder_blur_h.frag
         shaders/folder_glass_front.frag

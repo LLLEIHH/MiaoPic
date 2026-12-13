@@ -1,6 +1,7 @@
 //! Sidecar 插件 → 宿主 JSON-RPC 扩展处理器：`library.*` 读写与 `media.*` 处理管线。
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufReader, Read};
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -219,10 +220,66 @@ fn decode_media_source(
 
 pub(super) fn handle_media_probe(ctx: &HostRpcContext<'_>, req: &RpcRequest) -> RpcResponse {
     handle_rpc(ctx, req, &["media:process"], |ctx, p: MediaSourceParams| {
-        let (fmt, file_size, decoded) = decode_media_source(ctx, req.id, &p)?;
+        let path = resolve_media_source(ctx, req.id, p.asset_id.as_deref(), p.source_path.as_deref())?;
+        let mut file = File::open(&path)
+            .map_err(|e| RpcResponse::err(req.id, RPC_ERR_IO, format!("读取文件失败: {e}")))?;
+        let file_size = file
+            .metadata()
+            .map(|m| m.len())
+            .map_err(|e| RpcResponse::err(req.id, RPC_ERR_IO, format!("读取文件信息失败: {e}")))?;
+
+        let mut header = Vec::with_capacity(crate::media::mem_budget::HEADER_PRECHECK_BYTES.min(8192));
+        (&mut file)
+            .take(crate::media::mem_budget::HEADER_PRECHECK_BYTES as u64)
+            .read_to_end(&mut header)
+            .map_err(|e| RpcResponse::err(req.id, RPC_ERR_IO, format!("读取文件头失败: {e}")))?;
+        if header.is_empty() {
+            return Err(RpcResponse::err(req.id, RPC_ERR_INTERNAL, "文件内容为空"));
+        }
+
+        let probe_slice = &header[..header.len().min(media_format::MAGIC_PROBE_LEN)];
+        let fmt = media_format::detect_format(&path, probe_slice)
+            .map_err(|e| RpcResponse::err(req.id, RPC_ERR_INTERNAL, e.to_string()))?;
+
+        // 优先走轻量化文件头尺寸探测（免全像素解码），无法确定尺寸时才回退完整解码
+        let fast_dims = decode::probe_fast_dimensions(fmt, &header).or_else(|| match fmt {
+            ImageFormat::PsdRgb8 => crate::media::psd::header::parse_header_bytes(&header)
+                .ok()
+                .filter(|h| h.width > 0 && h.height > 0)
+                .map(|h| (h.width, h.height)),
+            ImageFormat::Tiff => File::open(&path)
+                .ok()
+                .and_then(|f| tiff::decoder::Decoder::new(BufReader::new(f)).ok())
+                .and_then(|mut d| d.dimensions().ok())
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .map(|(w, h)| {
+                    if matches!(decode::extract_exif_orientation(ImageFormat::Tiff, &header), 5..=8) {
+                        (h, w)
+                    } else {
+                        (w, h)
+                    }
+                }),
+            _ => {
+                let pre = crate::media::mem_budget::precheck_image_header_bytes(fmt, &header);
+                (pre.width > 0 && pre.height > 0).then_some((pre.width, pre.height))
+            }
+        });
+
+        let (width, height) = match fast_dims {
+            Some((w, h)) if w > 0 && h > 0 => (w, h),
+            _ => {
+                let bytes = fs::read(&path)
+                    .map_err(|e| RpcResponse::err(req.id, RPC_ERR_IO, format!("读取文件失败: {e}")))?;
+                let decoded = decode::decode(fmt, &bytes)
+                    .map_err(|e| RpcResponse::err(req.id, RPC_ERR_INTERNAL, e.to_string()))?;
+                (decoded.width, decoded.height)
+            }
+        };
+
+        let aspect_ratio = if height == 0 { 1.0 } else { f64::from(width) / f64::from(height) };
         Ok(json!({
-            "format": fmt.ext(), "width": decoded.width, "height": decoded.height,
-            "aspectRatio": decoded.aspect_ratio(), "fileSize": file_size,
+            "format": fmt.ext(), "width": width, "height": height,
+            "aspectRatio": aspect_ratio, "fileSize": file_size,
             "supportsAlpha": fmt.supports_alpha(),
         }))
     })

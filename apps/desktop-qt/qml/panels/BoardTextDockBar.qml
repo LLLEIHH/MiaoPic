@@ -73,6 +73,7 @@ Item {
         if (!fontSizeInput.activeFocus) fontSizeInput.text = String(dockRoot.curFontSize)
     }
 
+    Component.onCompleted: if (dockRoot.visible) dockRoot.glassEpoch += 1
     onCurFontSizeChanged: syncFontSizeInput()
     onVisibleChanged: {
         if (!visible) dockRoot.closePopovers()
@@ -80,6 +81,17 @@ Item {
     }
     onXChanged: if (visible) dockRoot.glassEpoch += 1
     onYChanged: if (visible) dockRoot.glassEpoch += 1
+    onWidthChanged: if (visible) dockRoot.glassEpoch += 1
+    onHeightChanged: if (visible) dockRoot.glassEpoch += 1
+    onViewportXChanged: if (visible) dockRoot.glassEpoch += 1
+    onViewportYChanged: if (visible) dockRoot.glassEpoch += 1
+    onCanvasZoomChanged: if (visible) dockRoot.glassEpoch += 1
+
+    Connections {
+        target: AppShellController
+        function onThemeChanged(): void { if (dockRoot.visible) dockRoot.glassEpoch += 1 }
+        function onAccentPresetChanged(): void { if (dockRoot.visible) dockRoot.glassEpoch += 1 }
+    }
 
     Connections {
         target: BoardController
@@ -110,6 +122,7 @@ Item {
     GlassSurface {
         anchors.fill: parent
         backdropSource: dockRoot.backdropSource
+        liveBackdrop: false
         captureEpoch: dockRoot.glassEpoch
         tintColor: Theme.glassHud
         borderColor: Theme.borderHud

@@ -28,6 +28,7 @@
 #endif
 
 #include "providers/MediaRegistry.h"
+#include "rendering/HdrRhiHelpers.h"
 #include "rendering/HdrUniformMath.h"
 
 namespace miaopic {
@@ -65,24 +66,6 @@ std::array<float, 4> clearColorLinearForBg(int bgMode, bool scrgbLinear, float s
     return {srgbByteToClearChannel(r, scrgbLinear, sdrScale),
             srgbByteToClearChannel(g, scrgbLinear, sdrScale),
             srgbByteToClearChannel(b, scrgbLinear, sdrScale), 1.0f};
-}
-
-void uploadViewportLut3D(QRhiResourceUpdateBatch* updates, QRhiTexture* tex, const char* data,
-                         int gridSize) {
-    const qsizetype sliceBytes = static_cast<qsizetype>(gridSize) * gridSize * 8;
-    std::vector<QRhiTextureUploadEntry> entries;
-    entries.reserve(static_cast<size_t>(gridSize));
-    for (int z = 0; z < gridSize; ++z) {
-        const QByteArray sliceView = QByteArray::fromRawData(data + z * sliceBytes, sliceBytes);
-        QRhiTextureSubresourceUploadDescription desc(sliceView);
-        desc.setSourceSize(QSize(gridSize, gridSize));
-        desc.setDestinationTopLeft(QPoint(0, 0));
-        desc.setDataStride(static_cast<quint32>(gridSize) * 8u);
-        entries.emplace_back(z, 0, desc);
-    }
-    QRhiTextureUploadDescription uploadDesc;
-    uploadDesc.setEntries(entries.cbegin(), entries.cend());
-    updates->uploadTexture(tex, uploadDesc);
 }
 
 }  // namespace
@@ -163,7 +146,6 @@ void HdrViewportWindow::clearPixelBuffer() {
     m_gainMapSize = {};
     m_pixelGen = 0;
     m_uploadedGen = 0;
-    m_presentedGen = 0;
     m_exposedPresentedGen = 0;
     m_uploadedSize = {};
     m_uploadedGainMapSize = {};
@@ -184,7 +166,8 @@ void HdrViewportWindow::setImageRect(const QRectF& logicalRect, bool mirrorX, bo
 
 void HdrViewportWindow::setRenderParams(float exposureEv, float maxNits, float hdrHeadroom,
                                         int toneMapMode, int hdrKind, float sdrScale,
-                                        bool hdrOutputMode, int bgMode, int inputColorSpace) {
+                                        bool hdrOutputMode, int bgMode, int inputColorSpace,
+                                        bool grayscale) {
     m_exposureEv = exposureEv;
     m_maxNits = maxNits;
     m_hdrHeadroom = hdrHeadroom;
@@ -194,6 +177,7 @@ void HdrViewportWindow::setRenderParams(float exposureEv, float maxNits, float h
     m_hdrOutputMode = hdrOutputMode;
     m_bgMode = bgMode;
     m_inputColorSpace = inputColorSpace;
+    m_grayscale = grayscale;
     requestUpdateIfActive();
 }
 
@@ -201,7 +185,9 @@ void HdrViewportWindow::setViewportActive(bool active, const QRect& parentRelati
     const bool wasActive = m_active;
     m_active = active;
     if (!active || parentRelativeGeometry.width() < 16 || parentRelativeGeometry.height() < 16) {
+        m_dragging = false;
         if (isVisible()) hide();
+        clearPixelBuffer();
         if (wasActive || m_rhi || m_swapChain) releaseGpuResources();
         if (handle() != nullptr) destroy();
         return;
@@ -362,6 +348,9 @@ bool HdrViewportWindow::ensureRhiInitialized() {
     }
 #endif
     if (!m_rhi) return failRhi();
+    if (!m_rhi->isFeatureSupported(QRhi::ThreeDimensionalTextures)) {
+        return failRhi();
+    }
     m_vbuf.reset(m_rhi->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::VertexBuffer, sizeof(QuadVertex) * 8));
     m_ubuf.reset(m_rhi->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer, sizeof(HdrUniformBlock)));
     m_bgUbuf.reset(m_rhi->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer, sizeof(HdrUniformBlock)));
@@ -382,6 +371,11 @@ bool HdrViewportWindow::ensureSwapChainValid() {
     if (!m_swapChain) {
         m_swapChain.reset(m_rhi->newSwapChain());
         m_swapChain->setWindow(this);
+        const QSize surfPx = m_swapChain->surfacePixelSize();
+        if (surfPx.isEmpty()) {
+            m_swapChain.reset();
+            return false;
+        }
         const bool scrgbOk = m_swapChain->isFormatSupported(QRhiSwapChain::HDRExtendedSrgbLinear);
         m_scrgbActive = scrgbOk;
         m_swapChain->setFormat(scrgbOk ? QRhiSwapChain::HDRExtendedSrgbLinear : QRhiSwapChain::SDR);
@@ -396,8 +390,22 @@ bool HdrViewportWindow::ensureSwapChainValid() {
         return true;
     }
     const QSize surfPx = m_swapChain->surfacePixelSize();
-    if (m_swapChain->currentPixelSize() != surfPx && !surfPx.isEmpty() && !m_swapChain->createOrResize()) {
-        return false;
+    if (surfPx.isEmpty()) return false;
+    const bool scrgbOk = m_swapChain->isFormatSupported(QRhiSwapChain::HDRExtendedSrgbLinear);
+    const bool formatChanged = (m_scrgbActive != scrgbOk);
+    if (formatChanged || m_swapChain->currentPixelSize() != surfPx) {
+        if (formatChanged) {
+            m_scrgbActive = scrgbOk;
+            m_swapChain->setFormat(scrgbOk ? QRhiSwapChain::HDRExtendedSrgbLinear
+                                           : QRhiSwapChain::SDR);
+            m_pipeline.reset();
+            m_renderPassDesc.reset(m_swapChain->newCompatibleRenderPassDescriptor());
+            m_swapChain->setRenderPassDescriptor(m_renderPassDesc.get());
+        }
+        if (!m_swapChain->createOrResize()) {
+            return false;
+        }
+        refreshSwapChainHdrInfo();
     }
     return m_hasSwapChain;
 }
@@ -464,7 +472,6 @@ void HdrViewportWindow::releaseGpuResources() {
     m_rhi.reset();
     m_hasSwapChain = m_scrgbActive = false;
     m_uploadedGen = 0;
-    m_presentedGen = 0;
     m_exposedPresentedGen = 0;
     m_uploadedIsRgba8 = false;
     m_uploadedSize = {};
@@ -472,6 +479,15 @@ void HdrViewportWindow::releaseGpuResources() {
     m_uploadedLutGen = 0;
     m_uploadedLutGrid = 0;
     m_vbufDirty = true;
+}
+
+void HdrViewportWindow::handleDeviceLost() {
+    releaseGpuResources();
+    m_rhiFailed = true;
+    m_active = false;
+    m_dragging = false;
+    if (isVisible()) hide();
+    emit viewportFallbackRequired();
 }
 
 bool HdrViewportWindow::renderFrame(bool allowUnexposed) {
@@ -500,52 +516,65 @@ bool HdrViewportWindow::renderFrame(bool allowUnexposed) {
         }
     }
 
-    const bool needTexUpload = (!m_texture || m_uploadedGen != m_pixelGen ||
-                                m_uploadedSize != m_imageSize || m_uploadedIsRgba8 != m_isGainMapDual);
-    if (needTexUpload && (!m_texture || m_uploadedSize != m_imageSize || m_uploadedIsRgba8 != m_isGainMapDual)) {
+    if (!m_rhi->isFeatureSupported(QRhi::ThreeDimensionalTextures)) {
+        handleDeviceLost();
+        return false;
+    }
+
+    const QRhiTexture::Format desiredTexFmt =
+        m_isGainMapDual ? QRhiTexture::RGBA8 : QRhiTexture::RGBA16F;
+    const bool allocTex =
+        !m_texture || m_texture->pixelSize() != m_imageSize || m_texture->format() != desiredTexFmt;
+    if (allocTex) {
         m_bgSrb.reset();
         m_srb.reset();
-        const QRhiTexture::Format texFmt = m_isGainMapDual ? QRhiTexture::RGBA8 : QRhiTexture::RGBA16F;
-        m_texture.reset(m_rhi->newTexture(texFmt, m_imageSize, 1, QRhiTexture::Flags{}));
+        m_uploadedGen = 0;
+        m_uploadedSize = {};
+        m_texture.reset(m_rhi->newTexture(desiredTexFmt, m_imageSize, 1, QRhiTexture::Flags{}));
         if (!m_texture || !m_texture->create()) {
             m_texture.reset();
             return false;
         }
-        m_uploadedSize = m_imageSize;
-        m_uploadedIsRgba8 = m_isGainMapDual;
     }
+    const bool needTexUpload = allocTex || m_uploadedGen != m_pixelGen ||
+                               m_uploadedSize != m_imageSize ||
+                               m_uploadedIsRgba8 != m_isGainMapDual;
 
     const QSize desiredGmSize = m_isGainMapDual ? m_gainMapSize : QSize(1, 1);
-    const bool needGmUpload =
-        !m_gainMapTexture || m_uploadedGainMapSize != desiredGmSize || (m_isGainMapDual && needTexUpload);
-    if (needGmUpload && (!m_gainMapTexture || m_uploadedGainMapSize != desiredGmSize)) {
+    const bool allocGm = !m_gainMapTexture || m_gainMapTexture->pixelSize() != desiredGmSize;
+    if (allocGm) {
         m_bgSrb.reset();
         m_srb.reset();
-        m_gainMapTexture.reset(m_rhi->newTexture(QRhiTexture::RGBA8, desiredGmSize, 1, QRhiTexture::Flags{}));
+        m_uploadedGainMapSize = {};
+        m_gainMapTexture.reset(
+            m_rhi->newTexture(QRhiTexture::RGBA8, desiredGmSize, 1, QRhiTexture::Flags{}));
         if (!m_gainMapTexture || !m_gainMapTexture->create()) {
             m_gainMapTexture.reset();
             return false;
         }
-        m_uploadedGainMapSize = desiredGmSize;
     }
+    const bool needGmUpload =
+        allocGm || m_uploadedGainMapSize != desiredGmSize || (m_isGainMapDual && needTexUpload);
 
     const bool wantLut3D =
-        m_lutEnabled && m_lutBuffer && m_lutBuffer->data && m_lutBuffer->gridSize >= 2 &&
-        m_rhi->isFeatureSupported(QRhi::ThreeDimensionalTextures);
+        m_lutEnabled && m_lutBuffer && m_lutBuffer->data && m_lutBuffer->gridSize >= 2;
     const int desiredLutGrid = wantLut3D ? m_lutBuffer->gridSize : 1;
-    const bool needLutUpload = !m_lutTexture || m_uploadedLutGrid != desiredLutGrid ||
-                               (wantLut3D && m_uploadedLutGen != m_lutGen);
-    if (needLutUpload && (!m_lutTexture || m_uploadedLutGrid != desiredLutGrid)) {
+    const bool allocLut = !m_lutTexture || m_lutTexture->depth() != desiredLutGrid ||
+                          m_lutTexture->pixelSize() != QSize(desiredLutGrid, desiredLutGrid);
+    if (allocLut) {
         m_bgSrb.reset();
         m_srb.reset();
+        m_uploadedLutGrid = 0;
+        m_uploadedLutGen = 0;
         m_lutTexture.reset(m_rhi->newTexture(QRhiTexture::RGBA16F, desiredLutGrid, desiredLutGrid,
                                              desiredLutGrid, 1, QRhiTexture::ThreeDimensional));
         if (!m_lutTexture || !m_lutTexture->create()) {
             m_lutTexture.reset();
             return false;
         }
-        m_uploadedLutGrid = desiredLutGrid;
     }
+    const bool needLutUpload =
+        allocLut || m_uploadedLutGrid != desiredLutGrid || (wantLut3D && m_uploadedLutGen != m_lutGen);
 
     if (!m_srb) m_srb = createSrb(m_ubuf.get());
     if (!m_bgSrb) m_bgSrb = createSrb(m_bgUbuf.get());
@@ -553,13 +582,32 @@ bool HdrViewportWindow::renderFrame(bool allowUnexposed) {
 
     QRhi::FrameOpResult frameRes = m_rhi->beginFrame(m_swapChain.get());
     if (frameRes == QRhi::FrameOpSwapChainOutOfDate) {
-        if (m_swapChain->createOrResize()) {
-            frameRes = m_rhi->beginFrame(m_swapChain.get());
+        const QSize surfPx = m_swapChain->surfacePixelSize();
+        if (!surfPx.isEmpty()) {
+            const bool scrgbOk =
+                m_swapChain->isFormatSupported(QRhiSwapChain::HDRExtendedSrgbLinear);
+            if (m_scrgbActive != scrgbOk) {
+                m_scrgbActive = scrgbOk;
+                m_swapChain->setFormat(scrgbOk ? QRhiSwapChain::HDRExtendedSrgbLinear
+                                               : QRhiSwapChain::SDR);
+                m_pipeline.reset();
+                m_renderPassDesc.reset(m_swapChain->newCompatibleRenderPassDescriptor());
+                m_swapChain->setRenderPassDescriptor(m_renderPassDesc.get());
+            }
+            if (m_swapChain->createOrResize()) {
+                refreshSwapChainHdrInfo();
+                if (!ensurePipeline()) return false;
+                frameRes = m_rhi->beginFrame(m_swapChain.get());
+            }
         }
         if (frameRes == QRhi::FrameOpSwapChainOutOfDate) {
             requestUpdateIfActive();
             return false;
         }
+    }
+    if (frameRes == QRhi::FrameOpDeviceLost || m_rhi->isDeviceLost()) {
+        handleDeviceLost();
+        return false;
     }
     if (frameRes != QRhi::FrameOpSuccess) return false;
 
@@ -569,31 +617,27 @@ bool HdrViewportWindow::renderFrame(bool allowUnexposed) {
     if (needTexUpload) {
         const QByteArray raw = m_isGainMapDual ? m_baseRgba8->rawView() : m_pixelBytes->rawView();
         const quint32 bpp = m_isGainMapDual ? 4u : 8u;
-        QRhiTextureSubresourceUploadDescription desc(raw);
-        desc.setSourceSize(m_imageSize);
-        desc.setDestinationTopLeft(QPoint(0, 0));
-        desc.setDataStride(static_cast<quint32>(m_imageSize.width()) * bpp);
-        u->uploadTexture(m_texture.get(), QRhiTextureUploadEntry(0, 0, desc));
+        uploadTexture2D(u, m_texture.get(), raw, m_imageSize, bpp);
         m_uploadedGen = m_pixelGen;
+        m_uploadedSize = m_imageSize;
+        m_uploadedIsRgba8 = m_isGainMapDual;
     }
     if (needGmUpload) {
         static const QByteArray kDummyGm(4, '\0');
         const QByteArray gmRaw = m_isGainMapDual ? m_gainMapRgba8->rawView() : kDummyGm;
-        QRhiTextureSubresourceUploadDescription gmDesc(gmRaw);
-        gmDesc.setSourceSize(desiredGmSize);
-        gmDesc.setDestinationTopLeft(QPoint(0, 0));
-        gmDesc.setDataStride(static_cast<quint32>(desiredGmSize.width()) * 4u);
-        u->uploadTexture(m_gainMapTexture.get(), QRhiTextureUploadEntry(0, 0, gmDesc));
+        uploadTexture2D(u, m_gainMapTexture.get(), gmRaw, desiredGmSize, 4u);
+        m_uploadedGainMapSize = desiredGmSize;
     }
     if (needLutUpload) {
         if (wantLut3D) {
-            uploadViewportLut3D(u, m_lutTexture.get(), m_lutBuffer->rawBytes(), desiredLutGrid);
+            uploadLut3DRgba16f(u, m_lutTexture.get(), m_lutBuffer->rawBytes(), desiredLutGrid);
             m_uploadedLutGen = m_lutGen;
         } else {
             static constexpr uint16_t kWhiteF16[4] = {0x3C00, 0x3C00, 0x3C00, 0x3C00};
-            uploadViewportLut3D(u, m_lutTexture.get(), reinterpret_cast<const char*>(kWhiteF16), 1);
+            uploadLut3DRgba16f(u, m_lutTexture.get(), reinterpret_cast<const char*>(kWhiteF16), 1);
             m_uploadedLutGen = 0;
         }
+        m_uploadedLutGrid = desiredLutGrid;
     }
 
     const float w = static_cast<float>(std::max(1, width()));
@@ -632,6 +676,7 @@ bool HdrViewportWindow::renderFrame(bool allowUnexposed) {
     ubo.inputColorSpace = m_inputColorSpace;
     ubo.lutEnabled = wantLut3D ? 1 : 0;
     fillGainMapUniforms(ubo, m_isGainMapDual, m_gainMapParams);
+    setHdrGrayscaleUniform(ubo, m_grayscale ? 1.0f : 0.0f);
     fillBt2390Uniforms(ubo);
     u->updateDynamicBuffer(m_ubuf.get(), 0, sizeof(ubo), &ubo);
 
@@ -667,12 +712,20 @@ bool HdrViewportWindow::renderFrame(bool allowUnexposed) {
     cb->setShaderResources(m_srb.get());
     cb->draw(4, 1, 4);
     cb->endPass();
-    if (m_rhi->endFrame(m_swapChain.get()) != QRhi::FrameOpSuccess) return false;
+    const QRhi::FrameOpResult endRes = m_rhi->endFrame(m_swapChain.get());
+    if (endRes == QRhi::FrameOpDeviceLost || m_rhi->isDeviceLost()) {
+        handleDeviceLost();
+        return false;
+    }
+    if (endRes == QRhi::FrameOpSwapChainOutOfDate) {
+        requestUpdateIfActive();
+        return false;
+    }
+    if (endRes != QRhi::FrameOpSuccess) return false;
     if (!isVisible()) {
         // 首帧隐藏预渲染：等待 GPU 将纹理上传与 Present 提交给 DXGI，再显示子窗口
         m_rhi->finish();
     }
-    m_presentedGen = m_pixelGen;
     if (isVisible() && isExposed()) {
         const bool newlyExposed = (m_exposedPresentedGen != m_pixelGen);
         m_exposedPresentedGen = m_pixelGen;

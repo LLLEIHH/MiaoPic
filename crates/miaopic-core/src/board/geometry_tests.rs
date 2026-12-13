@@ -23,6 +23,21 @@ fn geo(id: &str, parent: Option<&str>, x: f64, y: f64, w: f64, h: f64) -> NodeGe
         y,
         width: w,
         height: h,
+        rotation: 0.0,
+        natural_width: None,
+        natural_height: None,
+    }
+}
+
+fn rotated_geo(id: &str, parent: Option<&str>, x: f64, y: f64, w: f64, h: f64, rotation: f64) -> NodeGeo {
+    NodeGeo {
+        id: id.into(),
+        parent_id: parent.map(str::to_string),
+        x,
+        y,
+        width: w,
+        height: h,
+        rotation,
         natural_width: None,
         natural_height: None,
     }
@@ -36,6 +51,7 @@ fn img_geo(id: &str, w: f64, h: f64, nw: f64, nh: f64) -> NodeGeo {
         y: 0.0,
         width: w,
         height: h,
+        rotation: 0.0,
         natural_width: Some(nw),
         natural_height: Some(nh),
     }
@@ -256,4 +272,49 @@ fn auto_arrange_modes_respect_world_and_local_coords() {
 
     let compact = arrange_nodes(&sel, &nodes, ArrangeMode::Compact, 10.0).unwrap();
     assert_eq!(compact.len(), 3);
+}
+
+#[test]
+fn align_and_arrange_dedup_exclude_selected_descendants_and_respect_rotation() {
+    // 1) 同时选中 Frame 与其子节点 + 重复 ID：子节点应被过滤，避免双重平移；仅剩 1 个顶层目标时不移动
+    let nodes = vec![
+        geo("frm", None, 100.0, 50.0, 300.0, 200.0),
+        geo("child", Some("frm"), 20.0, 30.0, 80.0, 60.0),
+        geo("other", None, 500.0, 120.0, 100.0, 100.0),
+    ];
+    let only_frame_and_child = vec!["frm".into(), "child".into(), "frm".into()];
+    assert!(
+        arrange_nodes(&only_frame_and_child, &nodes, ArrangeMode::Row, 10.0)
+            .unwrap()
+            .is_empty(),
+        "仅选中 Frame 与其后代去重过滤后不足 2 个顶层节点，应返回空更新"
+    );
+
+    let with_other = vec!["frm".into(), "child".into(), "other".into(), "other".into()];
+    let row = arrange_nodes(&with_other, &nodes, ArrangeMode::Row, 20.0).unwrap();
+    assert_eq!(row.len(), 2, "结果仅应包含 frm 与 other，不含已被父级携带的 child");
+    assert!(row.iter().all(|(id, _, _)| id != "child"));
+
+    let aligned = align_nodes(&with_other, &nodes, AlignOp::Left).unwrap();
+    assert_eq!(aligned.len(), 2);
+    assert!(aligned.iter().all(|(id, _, _)| id != "child"));
+
+    // 2) 旋转 90° 的 200×100 节点：视觉包围盒宽 100、高 200，视觉左边界在 x + (200-100)/2 = x + 50
+    let rot_nodes = vec![
+        rotated_geo("r90", None, 100.0, 100.0, 200.0, 100.0, 90.0), // AABB x:[150,250], y:[50,250]
+        geo("plain", None, 0.0, 100.0, 100.0, 100.0),               // AABB x:[0,100],   y:[100,200]
+    ];
+    let sel_rot = vec!["r90".into(), "plain".into()];
+    let left_rot = align_nodes(&sel_rot, &rot_nodes, AlignOp::Left).unwrap();
+    let lm: HashMap<&str, (f64, f64)> = left_rot.iter().map(|(id, x, y)| (id.as_str(), (*x, *y))).collect();
+    // 视觉左边界对齐到 0 => r90 未旋转左上角 x = 0 + (100 - 200)/2 = -50
+    approx(lm["r90"].0, -50.0);
+    approx(lm["r90"].1, 100.0);
+    approx(lm["plain"].0, 0.0);
+
+    // 横排 gap=10：plain(AABB w=100, x=0..100) 后紧接 r90(AABB w=100, x=110..210) => r90.x = 110 + (100-200)/2 = 60
+    let row_rot = arrange_nodes(&sel_rot, &rot_nodes, ArrangeMode::Row, 10.0).unwrap();
+    let rm: HashMap<&str, (f64, f64)> = row_rot.iter().map(|(id, x, y)| (id.as_str(), (*x, *y))).collect();
+    approx(rm["plain"].0, 0.0);
+    approx(rm["r90"].0, 60.0);
 }

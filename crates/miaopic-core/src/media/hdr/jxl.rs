@@ -40,6 +40,85 @@ fn init_jxl_header_only(bytes: &[u8]) -> Option<JxlImage> {
     }
 }
 
+/// 快速探测 JXL 色彩模型、位深与广色域/HDR 元信息（供 `color_core::probe` 调用，零全图解码）。
+pub(crate) fn probe_jxl_color_meta(bytes: &[u8]) -> Option<crate::color_core::SourceColorMeta> {
+    use crate::color_core::{ColorModel, SourceColorMeta};
+    let img = init_jxl_header_only(bytes)?;
+    let meta = &img.image_header().metadata;
+    let bit_depth = meta.bit_depth.bits_per_sample().clamp(8, 32) as u8;
+    let pix_fmt = img.pixel_format();
+    let model = if pix_fmt.has_black() {
+        ColorModel::Cmyk
+    } else if matches!(pix_fmt, PixelFormat::Gray | PixelFormat::Graya) {
+        ColorModel::Gray
+    } else {
+        ColorModel::Rgb
+    };
+
+    if let Some(ht) = img.hdr_type() {
+        let tf_label = match ht {
+            HdrType::Pq => "PQ",
+            HdrType::Hlg => "HLG",
+        };
+        let primaries = img
+            .rendered_cicp()
+            .map(|c| ColorPrimaries::from_cicp(c[0]).label())
+            .unwrap_or("BT.2020");
+        return Some(SourceColorMeta {
+            model,
+            profile_name: format!("JPEG XL ({primaries} {tf_label})"),
+            bit_depth: bit_depth.max(10),
+            is_hdr: true,
+            has_gain_map: false,
+            needs_wide_pipeline: true,
+        });
+    }
+    if let Some(c) = img.rendered_cicp() {
+        let cicp = Cicp::from_raw(c[0], c[1], c[2], c[3] != 0);
+        if cicp.is_hdr() {
+            return Some(SourceColorMeta {
+                model,
+                profile_name: format!("JPEG XL ({})", cicp.profile_label()),
+                bit_depth: bit_depth.max(10),
+                is_hdr: true,
+                has_gain_map: false,
+                needs_wide_pipeline: true,
+            });
+        }
+        if img.original_icc().is_none() {
+            match cicp.primaries {
+                ColorPrimaries::DisplayP3 => {
+                    return Some(SourceColorMeta {
+                        model,
+                        profile_name: "Display P3".into(),
+                        bit_depth,
+                        is_hdr: false,
+                        has_gain_map: false,
+                        needs_wide_pipeline: true,
+                    });
+                }
+                ColorPrimaries::Bt2020 => {
+                    return Some(SourceColorMeta {
+                        model,
+                        profile_name: "BT.2020".into(),
+                        bit_depth,
+                        is_hdr: false,
+                        has_gain_map: false,
+                        needs_wide_pipeline: true,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(crate::color_core::probe::classify_from_icc(
+        model,
+        bit_depth,
+        img.original_icc(),
+        false,
+    ))
+}
+
 /// 快速探测 JXL（裸码流或 ISOBMFF 容器）已应用旋转后的自然宽高。
 pub fn probe_jxl_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let img = init_jxl_header_only(bytes)?;

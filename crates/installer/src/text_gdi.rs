@@ -1,8 +1,11 @@
 //! 32-bit DIBSection 双缓冲 + Windows 原生 ClearType 微软雅黑文本叠加 + PNG 截图导出。
 
 use std::collections::HashMap;
+#[cfg(feature = "dev-tools")]
 use std::fs::File;
+#[cfg(feature = "dev-tools")]
 use std::io::BufWriter;
+#[cfg(feature = "dev-tools")]
 use std::path::Path;
 
 use tiny_skia::Pixmap;
@@ -40,7 +43,7 @@ pub struct TextCommand {
 }
 
 fn swap_rb_opaque(src: &[u8], dst: &mut [u8]) {
-    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+    for (s, d) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
         d[0] = s[2];
         d[1] = s[1];
         d[2] = s[0];
@@ -165,7 +168,8 @@ impl DibCanvas {
         }
     }
 
-    /// 导出当前合成画面为 PNG（供视觉验收截图）。
+    /// 导出当前合成画面为 PNG（供视觉验收截图，仅 `dev-tools` 特性启用）。
+    #[cfg(feature = "dev-tools")]
     pub fn save_png(&self, out_path: &Path) -> Result<(), String> {
         let byte_len = (self.width as usize) * (self.height as usize) * 4;
         let src = unsafe { std::slice::from_raw_parts(self.bits, byte_len) };

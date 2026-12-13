@@ -6,17 +6,25 @@ import QtQuick.Controls.Basic
 import QtQuick.Layouts
 import MiaoPic
 
-Item {
+MGlassSplitModal {
     id: palRoot
 
-    property bool open: false
-    property Item backdropSource: null
     property string query: ""
     property int activeIdx: 0
     property var selectedAssetIds: []
 
-    signal closed()
     signal triggerAction(string actionId)
+
+    splitLayout: false
+    z: 92
+    maxModalWidth: 600
+    maxModalHeight: 500
+    horizontalMargin: 40
+    topOffset: Math.max(54, palRoot.height * 0.12)
+    explicitHeight: col.implicitHeight + 22
+    fallbackTintColor: Theme.bgPopover
+
+    onClosed: palRoot.open = false
 
     // 根据当前素材库与选中上下文动态构建有效命令列表（自动剔除不可用或过时项）
     function currentBuiltInActions(): var {
@@ -161,6 +169,7 @@ Item {
         palRoot.activeIdx = 0
         searchField.text = ""
         palRoot.open = true
+        palRoot.bumpGlassCapture()
         searchField.forceActiveFocus()
     }
 
@@ -266,8 +275,8 @@ Item {
             LibraryController.toggleTagFilter(id)
             palRoot.closePalette()
         } else if (k === "pluginAction") {
-            palRoot.closePalette()
             PluginController.runAction(pluginId, actionId, assetIds, ({}), "commandPalette")
+            palRoot.closePalette()
         } else if (k === "action") {
             palRoot.triggerAction(id)
             palRoot.closePalette()
@@ -287,220 +296,172 @@ Item {
         }
     }
 
-    anchors.fill: parent
-    z: 92
-    visible: palRoot.open
+    ColumnLayout {
+        id: col
+        anchors { fill: parent; margins: 10 }
+        spacing: 8
 
-    Rectangle {
-        anchors.fill: parent
-        color: Theme.overlayScrim
-        MouseArea {
-            anchors.fill: parent
-            hoverEnabled: true
-            onClicked: palRoot.closePalette()
-            onWheel: (wheel) => { wheel.accepted = true }
-        }
-    }
+        // 顶部模糊检索输入框（通透圆角线框）
+        Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: 38
+            radius: Theme.radiusSm
+            antialiasing: true
+            color: Theme.isDark ? "#14FFFFFF" : "#33FFFFFF"
+            border.width: 1
+            border.color: Theme.accentRing
 
-    Item {
-        id: card
-        anchors.horizontalCenter: parent.horizontalCenter
-        y: Math.max(54, parent.height * 0.12)
-        width: Math.min(600, parent.width - 40)
-        height: Math.min(500, col.implicitHeight + 22)
-
-        GlassSurface {
-            anchors.fill: parent
-            backdropSource: palRoot.backdropSource
-            enableBackdropBlur: palRoot.backdropSource !== null
-            liveBackdrop: true
-            tintColor: palRoot.backdropSource !== null
-                ? (Theme.isDark ? "#AD121216" : "#C4F4F4F7")
-                : Theme.bgPopover
-            borderColor: Theme.borderHud
-            cornerRadius: Theme.radiusInspector
-            enableShadow: true
-            enableHighlight: true
-        }
-
-        MouseArea {
-            anchors.fill: parent
-            hoverEnabled: true
-            onWheel: (wheel) => { wheel.accepted = true }
-        }
-
-        Item {
-            anchors.fill: parent
-            anchors.margins: 1
-
-            ColumnLayout {
-                id: col
-                anchors { fill: parent; margins: 10 }
+            RowLayout {
+                anchors { fill: parent; leftMargin: 10; rightMargin: 10 }
                 spacing: 8
 
-                // 顶部模糊检索输入框（通透圆角线框）
-                Rectangle {
+                MIcon {
+                    Layout.alignment: Qt.AlignVCenter
+                    name: "command"
+                    size: 15
+                    color: Theme.accentText
+                }
+
+                TextInput {
+                    id: searchField
                     Layout.fillWidth: true
-                    implicitHeight: 38
-                    radius: Theme.radiusSm
-                    antialiasing: true
-                    color: Theme.isDark ? "#14FFFFFF" : "#33FFFFFF"
-                    border.width: 1
-                    border.color: Theme.accentRing
+                    Layout.alignment: Qt.AlignVCenter
+                    selectByMouse: true
+                    color: Theme.textPrimary
+                    selectionColor: Theme.textSelectionBg
+                    selectedTextColor: Theme.textSelectionFg
+                    font.family: Theme.fontSans
+                    font.pixelSize: Theme.fontSizeMd
+                    font.variableAxes: Theme.fontAxesRegular
+                    clip: true
+                    Binding {
+                        target: searchField
+                        property: "text"
+                        value: palRoot.query
+                        when: !searchField.activeFocus
+                        restoreMode: Binding.RestoreNone
+                    }
+                    onTextEdited: { palRoot.query = text; palRoot.activeIdx = 0 }
+                    Keys.onUpPressed: if (palRoot.items.length > 0) palRoot.activeIdx = (palRoot.activeIdx - 1 + palRoot.items.length) % palRoot.items.length
+                    Keys.onDownPressed: if (palRoot.items.length > 0) palRoot.activeIdx = (palRoot.activeIdx + 1) % palRoot.items.length
+                    Keys.onReturnPressed: if (palRoot.activeIdx >= 0 && palRoot.activeIdx < palRoot.items.length) palRoot.executeItem(palRoot.items[palRoot.activeIdx])
+                    Keys.onEscapePressed: palRoot.closePalette()
 
-                    RowLayout {
-                        anchors { fill: parent; leftMargin: 10; rightMargin: 10 }
-                        spacing: 8
-
-                        MIcon {
-                            Layout.alignment: Qt.AlignVCenter
-                            name: "command"
-                            size: 15
-                            color: Theme.accentText
-                        }
-
-                        TextInput {
-                            id: searchField
-                            Layout.fillWidth: true
-                            Layout.alignment: Qt.AlignVCenter
-                            selectByMouse: true
-                            color: Theme.textPrimary
-                            selectionColor: Theme.textSelectionBg
-                            selectedTextColor: Theme.textSelectionFg
-                            font.family: Theme.fontSans
-                            font.pixelSize: Theme.fontSizeMd
-                            font.variableAxes: Theme.fontAxesRegular
-                            clip: true
-                            Binding {
-                                target: searchField
-                                property: "text"
-                                value: palRoot.query
-                                when: !searchField.activeFocus
-                                restoreMode: Binding.RestoreNone
-                            }
-                            onTextEdited: { palRoot.query = text; palRoot.activeIdx = 0 }
-                            Keys.onUpPressed: if (palRoot.items.length > 0) palRoot.activeIdx = (palRoot.activeIdx - 1 + palRoot.items.length) % palRoot.items.length
-                            Keys.onDownPressed: if (palRoot.items.length > 0) palRoot.activeIdx = (palRoot.activeIdx + 1) % palRoot.items.length
-                            Keys.onReturnPressed: if (palRoot.activeIdx >= 0 && palRoot.activeIdx < palRoot.items.length) palRoot.executeItem(palRoot.items[palRoot.activeIdx])
-                            Keys.onEscapePressed: palRoot.closePalette()
-
-                            MText {
-                                anchors.verticalCenter: parent.verticalCenter
-                                visible: searchField.text.length === 0
-                                text: "快跳任意文件夹、标签、白板，或执行快捷命令..."
-                                color: Theme.textMuted; fontSize: Theme.fontSizeXs
-                            }
-                        }
-
-                        MText { text: "↑↓ · ↵"; color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontFamily: Theme.fontMono }
+                    MText {
+                        anchors.verticalCenter: parent.verticalCenter
+                        visible: searchField.text.length === 0
+                        text: "快跳任意文件夹、标签、白板，或执行快捷命令..."
+                        color: Theme.textMuted; fontSize: Theme.fontSizeXs
                     }
                 }
 
-                // 结果列表
-                Flickable {
-                    id: resultFlick
-                    Layout.fillWidth: true
-                    Layout.fillHeight: true
-                    Layout.preferredHeight: Math.min(410, listCol.implicitHeight)
-                    contentWidth: width - (resultVBar.visible ? 8 : 0)
-                    contentHeight: listCol.implicitHeight
-                    clip: true
-                    boundsBehavior: Flickable.StopAtBounds
-                    ScrollBar.vertical: MScrollBar { id: resultVBar }
+                MText { text: "↑↓ · ↵"; color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontFamily: Theme.fontMono }
+            }
+        }
 
-                    ColumnLayout {
-                        id: listCol
-                        width: resultFlick.contentWidth
-                        spacing: 3
+        // 结果列表
+        Flickable {
+            id: resultFlick
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            Layout.preferredHeight: Math.min(410, listCol.implicitHeight)
+            contentWidth: width - (resultVBar.visible ? 8 : 0)
+            contentHeight: listCol.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: MScrollBar { id: resultVBar }
 
-                        Repeater {
-                            model: palRoot.items
-                            delegate: Rectangle {
-                                id: rowItem
-                                required property int index
-                                required property var modelData
-                                readonly property bool isCurrent: index === palRoot.activeIdx
+            ColumnLayout {
+                id: listCol
+                width: resultFlick.contentWidth
+                spacing: 3
 
+                Repeater {
+                    model: palRoot.items
+                    delegate: Rectangle {
+                        id: rowItem
+                        required property int index
+                        required property var modelData
+                        readonly property bool isCurrent: index === palRoot.activeIdx
+
+                        Layout.fillWidth: true
+                        implicitHeight: 42
+                        radius: Theme.radiusSm
+                        antialiasing: true
+                        color: rowItem.isCurrent ? Theme.accentSoft : "transparent"
+                        border.width: rowItem.isCurrent ? 1 : 0
+                        border.color: Theme.accentRing
+                        Behavior on color { ColorAnimation { duration: 100 } }
+
+                        RowLayout {
+                            anchors { fill: parent; leftMargin: 10; rightMargin: 10 }
+                            spacing: 10
+
+                            MIcon {
+                                name: String(rowItem.modelData.icon || "command")
+                                size: 15
+                                color: rowItem.isCurrent ? Theme.accentText : Theme.textSecondary
+                            }
+
+                            ColumnLayout {
                                 Layout.fillWidth: true
-                                implicitHeight: 42
-                                radius: Theme.radiusSm
-                                antialiasing: true
-                                color: rowItem.isCurrent ? Theme.accentSoft : "transparent"
-                                border.width: rowItem.isCurrent ? 1 : 0
-                                border.color: Theme.accentRing
-                                Behavior on color { ColorAnimation { duration: 100 } }
-
-                                RowLayout {
-                                    anchors { fill: parent; leftMargin: 10; rightMargin: 10 }
-                                    spacing: 10
-
-                                    MIcon {
-                                        name: String(rowItem.modelData.icon || "command")
-                                        size: 15
-                                        color: rowItem.isCurrent ? Theme.accentText : Theme.textSecondary
-                                    }
-
-                                    ColumnLayout {
-                                        Layout.fillWidth: true
-                                        Layout.minimumWidth: 0
-                                        spacing: 1
-                                        MText {
-                                            Layout.fillWidth: true
-                                            text: String(rowItem.modelData.title)
-                                            color: rowItem.isCurrent ? Theme.textPrimary : Theme.textBody
-                                            fontSize: Theme.fontSizeSm
-                                            fontWeight: rowItem.isCurrent ? Theme.weightEmphasis : Theme.weightRegular
-                                            elideRight: true
-                                        }
-                                        MText {
-                                            Layout.fillWidth: true
-                                            text: String(rowItem.modelData.subtitle)
-                                            color: Theme.textMuted
-                                            fontSize: Theme.fontSizeXs
-                                            elideRight: true
-                                        }
-                                    }
-
-                                    Rectangle {
-                                        implicitWidth: badgeLbl.implicitWidth + 12
-                                        implicitHeight: 20
-                                        radius: 6
-                                        color: "transparent"
-                                        border.width: 1
-                                        border.color: rowItem.isCurrent
-                                            ? Theme.accentRing
-                                            : (Theme.isDark ? "#22FFFFFF" : "#1F0F172A")
-                                        MText {
-                                            id: badgeLbl
-                                            anchors.centerIn: parent
-                                            text: String(rowItem.modelData.badge)
-                                            color: rowItem.isCurrent ? Theme.accentText : Theme.textMuted
-                                            fontSize: Theme.fontSizeXs
-                                        }
-                                    }
+                                Layout.minimumWidth: 0
+                                spacing: 1
+                                MText {
+                                    Layout.fillWidth: true
+                                    text: String(rowItem.modelData.title)
+                                    color: rowItem.isCurrent ? Theme.textPrimary : Theme.textBody
+                                    fontSize: Theme.fontSizeSm
+                                    fontWeight: rowItem.isCurrent ? Theme.weightEmphasis : Theme.weightRegular
+                                    elideRight: true
                                 }
+                                MText {
+                                    Layout.fillWidth: true
+                                    text: String(rowItem.modelData.subtitle)
+                                    color: Theme.textMuted
+                                    fontSize: Theme.fontSizeXs
+                                    elideRight: true
+                                }
+                            }
 
-                                MouseArea {
-                                    id: rowMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onEntered: palRoot.activeIdx = rowItem.index
-                                    onClicked: palRoot.executeItem(rowItem.modelData)
+                            Rectangle {
+                                implicitWidth: badgeLbl.implicitWidth + 12
+                                implicitHeight: 20
+                                radius: 6
+                                color: "transparent"
+                                border.width: 1
+                                border.color: rowItem.isCurrent
+                                    ? Theme.accentRing
+                                    : (Theme.isDark ? "#22FFFFFF" : "#1F0F172A")
+                                MText {
+                                    id: badgeLbl
+                                    anchors.centerIn: parent
+                                    text: String(rowItem.modelData.badge)
+                                    color: rowItem.isCurrent ? Theme.accentText : Theme.textMuted
+                                    fontSize: Theme.fontSizeXs
                                 }
                             }
                         }
 
-                        MText {
-                            visible: palRoot.items.length === 0
-                            Layout.alignment: Qt.AlignHCenter
-                            Layout.topMargin: 24
-                            Layout.bottomMargin: 24
-                            text: "未找到匹配的文件夹、标签或命令"
-                            color: Theme.textMuted
-                            fontSize: Theme.fontSizeXs
+                        MouseArea {
+                            id: rowMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onEntered: palRoot.activeIdx = rowItem.index
+                            onClicked: palRoot.executeItem(rowItem.modelData)
                         }
                     }
+                }
+
+                MText {
+                    visible: palRoot.items.length === 0
+                    Layout.alignment: Qt.AlignHCenter
+                    Layout.topMargin: 24
+                    Layout.bottomMargin: 24
+                    text: "未找到匹配的文件夹、标签或命令"
+                    color: Theme.textMuted
+                    fontSize: Theme.fontSizeXs
                 }
             }
         }

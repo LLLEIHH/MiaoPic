@@ -1,10 +1,10 @@
 //! 第五阶段集成测试：L3 宿主托管动态编解码插件（真机 `libloading` 加载 `miaopic_codec_reference.dll`）、
-//! TGA/DDS(DX10 RGBA16F HDR) 全管线贯通、两步宿主分配编码、AVIF UI 4:4:4 分类器与 GPL-3.0 门禁。
+//! TGA/DDS(DX10 RGBA16F HDR) 全管线贯通、ABI v2 单次流式宿主编码、AVIF UI 4:4:4 分类器与 GPL-3.0 门禁。
 
 use std::path::{Path, PathBuf};
 
 use half::f16;
-use miaopic_codec_abi::{is_gpl3_compatible_spdx, MIAOPIC_CODEC_ABI_V1};
+use miaopic_codec_abi::{is_gpl3_compatible_spdx, MIAOPIC_CODEC_ABI_V2};
 use tempfile::tempdir;
 
 use super::convert::{convert_single_image, ConvertSingleParams};
@@ -12,6 +12,7 @@ use super::hdr::HdrKind;
 use super::l3_dispatch::classify_ui_graphics_chroma_444;
 use super::l3_host;
 use super::router::Router;
+use super::router_hdr;
 
 fn locate_reference_dll() -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -19,7 +20,7 @@ fn locate_reference_dll() -> PathBuf {
     let candidates = [
         v3_root.join("target").join("debug").join("miaopic_codec_reference.dll"),
         v3_root.join("target").join("release").join("miaopic_codec_reference.dll"),
-        v3_root.join("codecs-l3").join("miaopic_codec_reference.dll"),
+        v3_root.join("codecs-l3-dev").join("miaopic_codec_reference.dll"),
     ];
     for c in &candidates {
         if c.is_file() {
@@ -91,7 +92,7 @@ fn l3_resident_dll_host_allocated_tga_decode_encode_and_convert() {
     assert_eq!(c1.info.spdx_license, "GPL-3.0-or-later");
 
     let st = l3_host::host_status();
-    assert_eq!(st.abi_version, MIAOPIC_CODEC_ABI_V1);
+    assert_eq!(st.abi_version, MIAOPIC_CODEC_ABI_V2);
     assert!(st.codecs.iter().any(|c| c.name == "miaopic-codec-tga-dds"));
 
     // 1) RLE TGA 两步宿主托管解码 + Router 预览 + convert 转 PNG
@@ -135,7 +136,7 @@ fn l3_resident_dll_host_allocated_tga_decode_encode_and_convert() {
     assert_eq!((conv.width, conv.height), (12, 10));
     assert!(png_out.is_file());
 
-    // 2) 两步宿主分配 L3 编码（RGBA8 -> TGA -> 再解码逐像素一致）
+    // 2) ABI v2 单次流式宿主托管编码（RGBA8 -> TGA -> 再解码逐像素一致）
     let mut src_rgba = Vec::with_capacity(6 * 4 * 4);
     for y in 0..4u8 {
         for x in 0..6u8 {
@@ -151,9 +152,10 @@ fn l3_resident_dll_host_allocated_tga_decode_encode_and_convert() {
             quality: 95,
             lossless: true,
             chroma_444: false,
+            bg_rgb: Some([255, 255, 255]),
             icc: None,
         })
-        .expect("L3 two-step host-allocated encode");
+        .expect("L3 v2 single-pass host-sink encode");
     let decoded_back = c1.decode_bytes(&encoded_tga, "tga", 0).expect("decode back");
     assert_eq!((decoded_back.width, decoded_back.height), (6, 4));
     assert_eq!(decoded_back.pixels, src_rgba);
@@ -170,9 +172,7 @@ fn l3_resident_dll_dx10_rgba16f_hdr_dds_pipeline_and_concurrency() {
     std::fs::write(&dds_path, &dds_bytes).expect("write hdr dds");
 
     // 1) 轨 B HDR 线性预览：直出 RGBA16F + SceneLinear，高光保留 > 2.0
-    let router = Router::new(tmp.path().join("cache"));
-    let hdr_img = router
-        .decode_hdr_preview(&dds_path, 0, false)
+    let hdr_img = router_hdr::decode_hdr_preview(&dds_path, 0, false)
         .expect("L3 HDR DDS preview");
     assert_eq!((hdr_img.width, hdr_img.height), (16, 12));
     assert_eq!(hdr_img.kind, HdrKind::SceneLinear);
@@ -268,5 +268,47 @@ fn l3_gpl3_spdx_gate_and_invalid_library_rejection() {
             .iter()
             .any(|r| r.library_path.ends_with("miaopic_codec_broken.dll")),
         "异常动态库应记录在 host_status().rejected 中便于审计"
+    );
+}
+
+#[test]
+fn l3_unsupported_dds_falls_back_to_tier1_decoder() {
+    let dll = locate_reference_dll();
+    let _codec = l3_host::load_plugin_file(&dll).expect("load reference L3 DLL");
+
+    // 构造 4×4 DXT1 块压缩 DDS：L3 参考插件不支持 DXT1（返回 Unsupported），但内置 Tier-1 支持
+    let mut dds = Vec::with_capacity(136);
+    dds.extend_from_slice(b"DDS ");
+    let mut hdr = [0u8; 124];
+    hdr[0..4].copy_from_slice(&124u32.to_le_bytes()); // dwSize
+    hdr[4..8].copy_from_slice(&0x1007u32.to_le_bytes()); // CAPS|HEIGHT|WIDTH|PIXELFORMAT
+    hdr[8..12].copy_from_slice(&4u32.to_le_bytes()); // height
+    hdr[12..16].copy_from_slice(&4u32.to_le_bytes()); // width
+    hdr[72..76].copy_from_slice(&32u32.to_le_bytes()); // ddspf.dwSize
+    hdr[76..80].copy_from_slice(&0x4u32.to_le_bytes()); // DDPF_FOURCC
+    hdr[80..84].copy_from_slice(b"DXT1");
+    hdr[104..108].copy_from_slice(&0x1000u32.to_le_bytes()); // DDSCAPS_TEXTURE
+    dds.extend_from_slice(&hdr);
+    // 8 字节 DXT1 块：color0 = 纯红 RGB565 (0xF800), color1 = 纯蓝 (0x001F), 全选 color0
+    dds.extend_from_slice(&0xF800u16.to_le_bytes());
+    dds.extend_from_slice(&0x001Fu16.to_le_bytes());
+    dds.extend_from_slice(&0u32.to_le_bytes());
+
+    // 确认 L3 插件确实返回了 Err，而 decode::decode 能平滑回退至内置 Tier-1 解码成功
+    let l3_res = super::l3_dispatch::try_decode_srgb8_with_icc(
+        "dds",
+        &dds,
+        None,
+        super::hdr::ToneMapOperator::Auto,
+    );
+    assert!(matches!(l3_res, Some(Err(_))), "L3 参考插件应对 DXT1 返回 Err");
+
+    let decoded = super::decode::decode(super::format::ImageFormat::Dds, &dds)
+        .expect("L3 返回 Unsupported/失败时必须自动回退至内置 Tier-1 解码器");
+    assert_eq!((decoded.width, decoded.height), (4, 4));
+    assert!(
+        decoded.rgba[0] > 240 && decoded.rgba[1] < 15 && decoded.rgba[2] < 15,
+        "Tier-1 DXT1 回退解码像素应为纯红，实际 {:?}",
+        &decoded.rgba[0..4]
     );
 }

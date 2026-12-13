@@ -262,6 +262,32 @@ pub fn probe_jxr_metadata(bytes: &[u8]) -> Option<HdrMetadata> {
     })
 }
 
+/// 将 ISO/IEC 29199-2 `TRANSFORMATION` (0xBC02, 0..=7) 映射为标准 EXIF Orientation (1..=8)。
+#[cfg(windows)]
+fn jxr_orientation_to_exif(jxr_orient: u32) -> u16 {
+    match jxr_orient {
+        1 => 4, // Flip vertical
+        2 => 2, // Flip horizontal
+        3 => 3, // Rotate 180°
+        4 => 6, // Rotate 90° CW
+        5 => 7, // Rotate 90° CW + Flip vertical
+        6 => 5, // Rotate 90° CW + Flip horizontal
+        7 => 8, // Rotate 270° CW
+        _ => 1,
+    }
+}
+
+#[cfg(windows)]
+fn jxr_needs_orient(w: u32, h: u32, info: &JxrHeaderInfo, exif_orient: u16) -> bool {
+    if !matches!(exif_orient, 2..=8) {
+        return false;
+    }
+    if matches!(exif_orient, 5..=8) && info.width != info.height && w == info.height && h == info.width {
+        return false;
+    }
+    true
+}
+
 /// 解码 JPEG XR 为线性 scRGB `RGBA16F`（单遍缩放 + 打包，免除额外 `Vec<f32>` 复制）。
 pub fn decode_jxr_hdr(bytes: &[u8]) -> MiaoResult<HdrLinearImage> {
     let info = parse_jxr_header(bytes)?;
@@ -279,15 +305,39 @@ pub fn decode_jxr_hdr(bytes: &[u8]) -> MiaoResult<HdrLinearImage> {
         let is_hdr = info.pixel_format.is_hdr_linear() || info.icc_hdr_kind.is_hdr();
         let scale = if info.pixel_format.is_windows_80nit_scrgb() { WINDOWS_SCRGB_TO_BT2408 } else { 1.0 };
         let mut rgba16f = vec![0u16; pixel_count * 4];
-        let mut peak_val = 1.0_f32;
-
-        for (src, dst) in rgba_f32.chunks_exact(4).take(pixel_count).zip(rgba16f.chunks_exact_mut(4)) {
-            let rgb = [src[0] * scale, src[1] * scale, src[2] * scale];
-            if rgb.iter().all(|v| v.is_finite()) {
-                peak_val = peak_val.max(rgb[0]).max(rgb[1]).max(rgb[2]);
+        let peak_val = if pixel_count >= 65_536 {
+            use rayon::prelude::*;
+            rgba16f
+                .par_chunks_exact_mut(4)
+                .zip(rgba_f32[..pixel_count * 4].par_chunks_exact(4))
+                .map(|(dst, src)| {
+                    let rgb = [src[0] * scale, src[1] * scale, src[2] * scale];
+                    write_f16_rgba(dst, rgb, src[3]);
+                    if rgb.iter().all(|v| v.is_finite()) {
+                        rgb[0].max(rgb[1]).max(rgb[2]).max(1.0_f32)
+                    } else {
+                        1.0_f32
+                    }
+                })
+                .reduce(|| 1.0_f32, f32::max)
+        } else {
+            let mut peak = 1.0_f32;
+            for (src, dst) in rgba_f32.chunks_exact(4).take(pixel_count).zip(rgba16f.chunks_exact_mut(4)) {
+                let rgb = [src[0] * scale, src[1] * scale, src[2] * scale];
+                if rgb.iter().all(|v| v.is_finite()) {
+                    peak = peak.max(rgb[0]).max(rgb[1]).max(rgb[2]);
+                }
+                write_f16_rgba(dst, rgb, src[3]);
             }
-            write_f16_rgba(dst, rgb, src[3]);
-        }
+            peak
+        };
+
+        let exif_orient = jxr_orientation_to_exif(info.orientation);
+        let (rgba16f, out_w, out_h) = if jxr_needs_orient(w, h, &info, exif_orient) {
+            crate::media::decode::orient_interleaved(rgba16f, w, h, 4, exif_orient)
+        } else {
+            (rgba16f, w, h)
+        };
 
         let kind = if is_hdr {
             if info.icc_hdr_kind.is_hdr() && !info.pixel_format.is_hdr_linear() {
@@ -307,8 +357,8 @@ pub fn decode_jxr_hdr(bytes: &[u8]) -> MiaoResult<HdrLinearImage> {
         };
 
         Ok(HdrLinearImage {
-            width: w,
-            height: h,
+            width: out_w,
+            height: out_h,
             kind,
             color_space: super::LinearColorSpace::ScRgb,
             rgba16f,
@@ -333,7 +383,13 @@ pub fn decode_jxr_srgb(bytes: &[u8]) -> MiaoResult<DecodedImage> {
     #[cfg(windows)]
     {
         let (w, h, rgba) = wic::decode_jxr_rgba8(bytes)?;
-        DecodedImage::new(w, h, rgba)
+        let exif_orient = jxr_orientation_to_exif(info.orientation);
+        let (rgba, out_w, out_h) = if jxr_needs_orient(w, h, &info, exif_orient) {
+            crate::media::decode::orient_interleaved(rgba, w, h, 4, exif_orient)
+        } else {
+            (rgba, w, h)
+        };
+        DecodedImage::new(out_w, out_h, rgba)
     }
     #[cfg(not(windows))]
     Err(MiaoError::UnsupportedFormat("当前平台暂不支持 JPEG XR (.jxr) 码流解码".into()))

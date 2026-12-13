@@ -38,19 +38,13 @@ class MasonryViewportItem : public QQuickItem {
     Q_PROPERTY(double logicalHeight READ logicalHeight NOTIFY layoutMetricsChanged)
     Q_PROPERTY(double maxScrollY READ maxScrollY NOTIFY layoutMetricsChanged)
     Q_PROPERTY(int totalCount READ totalCount NOTIFY layoutMetricsChanged)
-    Q_PROPERTY(int visibleCount READ visibleCount NOTIFY poolMetricsChanged)
-    Q_PROPERTY(int poolSize READ poolSize NOTIFY poolMetricsChanged)
-    Q_PROPERTY(int hoveredIndex READ hoveredIndex NOTIFY hoveredIndexChanged)
     Q_PROPERTY(int selectedIndex READ selectedIndex WRITE setSelectedIndex NOTIFY selectedIndexChanged)
     Q_PROPERTY(int selectedCount READ selectedCount NOTIFY selectionChanged)
     Q_PROPERTY(QVariantList selectedIndices READ selectedIndices NOTIFY selectionChanged)
     Q_PROPERTY(bool marqueeActive READ marqueeActive NOTIFY marqueeChanged)
     Q_PROPERTY(QRectF marqueeRect READ marqueeRect NOTIFY marqueeChanged)
-    Q_PROPERTY(double lastQueryUs READ lastQueryUs NOTIFY poolMetricsChanged)
-    Q_PROPERTY(double lastSyncMs READ lastSyncMs NOTIFY poolMetricsChanged)
     Q_PROPERTY(bool scrolling READ scrolling NOTIFY scrollingChanged)
     Q_PROPERTY(bool fastScrolling READ fastScrolling NOTIFY fastScrollingChanged)
-    Q_PROPERTY(bool lodSettled READ lodSettled NOTIFY lodSettledChanged)
     Q_PROPERTY(bool layoutTransitionActive READ layoutTransitionActive NOTIFY layoutTransitionChanged)
     Q_PROPERTY(double layoutTransitionProgress READ layoutTransitionProgress WRITE setLayoutTransitionProgress NOTIFY layoutTransitionChanged)
 
@@ -76,20 +70,14 @@ public:
         return std::max(0.0, logicalHeight() + m_topPadding + m_bottomPadding - height());
     }
     [[nodiscard]] int totalCount() const noexcept { return m_buffer ? static_cast<int>(m_buffer->totalCount()) : 0; }
-    [[nodiscard]] int visibleCount() const noexcept { return static_cast<int>(m_activeCards.size()); }
-    [[nodiscard]] int poolSize() const noexcept { return static_cast<int>(m_activeCards.size() + m_freePool.size()); }
-    [[nodiscard]] int hoveredIndex() const noexcept { return m_hoveredIndex; }
     [[nodiscard]] int selectedIndex() const noexcept { return m_selectedIndex; }
     void setSelectedIndex(int idx);
     [[nodiscard]] int selectedCount() const noexcept { return static_cast<int>(m_selectedIndices.size()); }
     [[nodiscard]] QVariantList selectedIndices() const;
     [[nodiscard]] bool marqueeActive() const noexcept { return m_marqueeActive; }
     [[nodiscard]] QRectF marqueeRect() const noexcept { return m_marqueeRect; }
-    [[nodiscard]] double lastQueryUs() const noexcept { return m_lastQueryUs; }
-    [[nodiscard]] double lastSyncMs() const noexcept { return m_lastSyncMs; }
     [[nodiscard]] bool scrolling() const noexcept { return m_scrolling; }
     [[nodiscard]] bool fastScrolling() const noexcept { return m_fastScrolling; }
-    [[nodiscard]] bool lodSettled() const noexcept { return m_lodSettled; }
     [[nodiscard]] bool layoutTransitionActive() const noexcept { return m_layoutTransitionActive; }
     [[nodiscard]] double layoutTransitionProgress() const noexcept { return m_layoutTransitionProgress; }
     void setLayoutTransitionProgress(double progress);
@@ -97,7 +85,6 @@ public:
     Q_INVOKABLE void beginLayoutTransition();
     Q_INVOKABLE void finishLayoutTransition();
 
-    Q_INVOKABLE void scrollBy(double deltaY) { setScrollY(m_scrollY + deltaY); }
     Q_INVOKABLE void scrollToRatio(double ratio) { setScrollY(std::clamp(ratio, 0.0, 1.0) * maxScrollY()); }
     Q_INVOKABLE void scrollToIndex(int itemIndex);
     Q_INVOKABLE void setScrollbarDragging(bool dragging);
@@ -106,7 +93,6 @@ public:
     Q_INVOKABLE void selectIndices(const QVariantList& indices);
     Q_INVOKABLE void toggleCardSelection(int itemIndex);
     Q_INVOKABLE QVariantMap cardRect(int itemIndex) const;
-    Q_INVOKABLE double runRoundTripDriftCheck(int anchorIndex);
 
 signals:
     void cardDelegateChanged();
@@ -115,8 +101,6 @@ signals:
     void overscanChanged();
     void paddingChanged();
     void layoutMetricsChanged();
-    void poolMetricsChanged();
-    void hoveredIndexChanged();
     void selectedIndexChanged();
     void selectionChanged();
     void marqueeChanged();
@@ -130,7 +114,6 @@ signals:
     void zoomWheelRequested(int steps);
     void scrollingChanged();
     void fastScrollingChanged();
-    void lodSettledChanged();
     void layoutTransitionChanged();
 
 protected:
@@ -200,8 +183,6 @@ private:
     int m_hoveredIndex = -1;
     int m_selectedIndex = -1;
     QSet<int> m_selectedIndices;
-    double m_lastQueryUs = 0.0;
-    double m_lastSyncMs = 0.0;
     QTimer m_scrollIdleTimer;
     QTimer m_fastScrollSettleTimer;
     QTimer m_poolTrimTimer;
@@ -244,8 +225,6 @@ private:
     };
 
     QHash<uint32_t, ActiveCardSlot> m_activeCards;
-    int m_lastReportedActiveCount = -1;
-    int m_lastReportedFreePoolSize = -1;
     std::vector<QQuickItem*> m_freePool;
     const QMetaObject* m_cardPropMeta = nullptr;
     std::array<QMetaProperty, kCardPropCount> m_cardProps{};

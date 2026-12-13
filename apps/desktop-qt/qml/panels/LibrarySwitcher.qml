@@ -9,8 +9,6 @@ Rectangle {
     id: switcherRoot
 
     signal openLibraryManager()
-    signal openImportModal()
-    signal openSyncModal()
 
     Layout.fillWidth: true
     implicitHeight: 38

@@ -7,6 +7,7 @@
 #include <cmath>
 
 #include "providers/MediaRegistry.h"
+#include "rendering/HdrRhiHelpers.h"
 
 namespace miaopic {
 
@@ -17,31 +18,10 @@ qint64 nextRhiTextureKey() noexcept {
     return s_nextKey.fetch_add(1, std::memory_order_relaxed);
 }
 
-void uploadTexture2D(QRhiResourceUpdateBatch* updates, QRhiTexture* tex, const QByteArray& rawBytes,
-                     QSize size, quint32 bytesPerPixel) {
-    QRhiTextureSubresourceUploadDescription desc(rawBytes);
-    desc.setSourceSize(size);
-    desc.setDestinationTopLeft(QPoint(0, 0));
-    desc.setDataStride(static_cast<quint32>(size.width()) * bytesPerPixel);
-    updates->uploadTexture(tex, QRhiTextureUploadEntry(0, 0, desc));
-}
-
-void uploadLut3DRgba16f(QRhiResourceUpdateBatch* updates, QRhiTexture* tex, const char* data,
-                        int gridSize) {
-    const qsizetype sliceBytes = static_cast<qsizetype>(gridSize) * gridSize * 8;
-    std::vector<QRhiTextureUploadEntry> entries;
-    entries.reserve(static_cast<size_t>(gridSize));
-    for (int z = 0; z < gridSize; ++z) {
-        const QByteArray sliceView = QByteArray::fromRawData(data + z * sliceBytes, sliceBytes);
-        QRhiTextureSubresourceUploadDescription desc(sliceView);
-        desc.setSourceSize(QSize(gridSize, gridSize));
-        desc.setDestinationTopLeft(QPoint(0, 0));
-        desc.setDataStride(static_cast<quint32>(gridSize) * 8u);
-        entries.emplace_back(z, 0, desc);
-    }
-    QRhiTextureUploadDescription uploadDesc;
-    uploadDesc.setEntries(entries.cbegin(), entries.cend());
-    updates->uploadTexture(tex, uploadDesc);
+int compareVec3Strict(const std::array<float, 3>& a, const std::array<float, 3>& b) noexcept {
+    return sg::compareChain(sg::compareFloatStrict(a[0], b[0]),
+                            sg::compareFloatStrict(a[1], b[1]),
+                            sg::compareFloatStrict(a[2], b[2]));
 }
 
 class SGHdrImageMaterialShader final : public sg::SGShaderBase {
@@ -57,6 +37,10 @@ public:
         auto* ubo = sg::uniformBlock<HdrUniformBlock>(state);
         if (ubo == nullptr) return false;
 
+        const bool supports3dLut =
+            state.rhi() != nullptr && state.rhi()->isFeatureSupported(QRhi::ThreeDimensionalTextures);
+        const int effLutEnabled = (mat->lutEnabled() && supports3dLut) ? 1 : 0;
+
         bool changed = sg::syncMatrixAndOpacity(state, ubo, oldMat == nullptr);
         if (oldMat == nullptr || std::abs(oldMat->exposureEv() - mat->exposureEv()) > 1e-4f ||
             std::abs(oldMat->maxNits() - mat->maxNits()) > 1e-2f ||
@@ -65,9 +49,11 @@ public:
             std::abs(oldMat->sdrScale() - mat->sdrScale()) > 1e-4f ||
             oldMat->hdrOutputMode() != mat->hdrOutputMode() ||
             oldMat->inputColorSpace() != mat->inputColorSpace() ||
+            ubo->lutEnabled != effLutEnabled ||
             oldMat->lutEnabled() != mat->lutEnabled() ||
             oldMat->isGainMapDual() != mat->isGainMapDual() ||
-            !(oldMat->gainMapParams() == mat->gainMapParams())) {
+            !(oldMat->gainMapParams() == mat->gainMapParams()) ||
+            std::abs(oldMat->grayscale() - mat->grayscale()) > 1e-4f) {
             ubo->exposureEv = mat->exposureEv();
             ubo->maxNits = mat->maxNits();
             ubo->hdrHeadroom = mat->hdrHeadroom();
@@ -76,8 +62,9 @@ public:
             ubo->sdrScale = mat->sdrScale();
             ubo->hdrOutputMode = mat->hdrOutputMode();
             ubo->inputColorSpace = mat->inputColorSpace();
-            ubo->lutEnabled = mat->lutEnabled() ? 1 : 0;
+            ubo->lutEnabled = effLutEnabled;
             fillGainMapUniforms(*ubo, mat->isGainMapDual(), mat->gainMapParams());
+            setHdrGrayscaleUniform(*ubo, mat->grayscale());
             fillBt2390Uniforms(*ubo);
             ubo->solidColor[0] = ubo->solidColor[1] = ubo->solidColor[2] = ubo->solidColor[3] = 0.0f;
             changed = true;
@@ -97,7 +84,12 @@ public:
             if (lutTex != nullptr) {
                 lutTex->commitTextureOperations(state.rhi(), state.resourceUpdateBatch());
             }
-            *texture = (lutTex != nullptr && lutTex->rhiTexture() != nullptr) ? lutTex : nullptr;
+            if (lutTex != nullptr && lutTex->rhiTexture() != nullptr) {
+                *texture = lutTex;
+            } else if (QSGTexture* fallback = mat->texture(); fallback != nullptr) {
+                fallback->commitTextureOperations(state.rhi(), state.resourceUpdateBatch());
+                if (fallback->rhiTexture() != nullptr) *texture = fallback;
+            }
         } else if (binding == 3) {
             sg::commitBoundTexture(state, binding, texture, mat->gainMapTexture(),
                                    /*requireRhiTexture=*/true, /*expectedBinding=*/3);
@@ -122,9 +114,24 @@ HdrRhiTexture::~HdrRhiTexture() { releaseRhiResources(); }
 
 void HdrRhiTexture::setPixelData(std::shared_ptr<const HdrPixelBuffer> rgba16fBytes, QSize size,
                                  uint64_t generation) {
-    if (m_rhiTexture && !m_uploadedIsRgba8 && m_uploadedGeneration == generation && m_size == size) {
+    if (!rgba16fBytes || size.isEmpty()) {
+        if (m_rhiTexture && m_uploadedIsRgba8 == m_defaultRgba8 && m_size == QSize(1, 1) &&
+            m_uploadedGeneration == 0 && !m_pendingBytes16 && !m_pendingBytes8 && !m_pendingClear) {
+            return;
+        }
+        m_pendingClear = true;
+        m_pendingIsRgba8 = m_defaultRgba8;
+        m_pendingBytes16.reset();
+        m_pendingBytes8.reset();
+        m_pendingSize = {};
+        m_pendingGeneration = 0;
         return;
     }
+    if (m_rhiTexture && !m_uploadedIsRgba8 && m_uploadedGeneration == generation && m_size == size &&
+        !m_pendingClear) {
+        return;
+    }
+    m_pendingClear = false;
     m_pendingIsRgba8 = false;
     m_pendingBytes8.reset();
     m_pendingBytes16 = std::move(rgba16fBytes);
@@ -134,9 +141,24 @@ void HdrRhiTexture::setPixelData(std::shared_ptr<const HdrPixelBuffer> rgba16fBy
 
 void HdrRhiTexture::setRgba8Data(std::shared_ptr<const Rgba8Buffer> rgba8Bytes, QSize size,
                                  uint64_t generation) {
-    if (m_rhiTexture && m_uploadedIsRgba8 && m_uploadedGeneration == generation && m_size == size) {
+    if (!rgba8Bytes || size.isEmpty()) {
+        if (m_rhiTexture && m_uploadedIsRgba8 == m_defaultRgba8 && m_size == QSize(1, 1) &&
+            m_uploadedGeneration == 0 && !m_pendingBytes16 && !m_pendingBytes8 && !m_pendingClear) {
+            return;
+        }
+        m_pendingClear = true;
+        m_pendingIsRgba8 = m_defaultRgba8;
+        m_pendingBytes16.reset();
+        m_pendingBytes8.reset();
+        m_pendingSize = {};
+        m_pendingGeneration = 0;
         return;
     }
+    if (m_rhiTexture && m_uploadedIsRgba8 && m_uploadedGeneration == generation && m_size == size &&
+        !m_pendingClear) {
+        return;
+    }
+    m_pendingClear = false;
     m_pendingIsRgba8 = true;
     m_pendingBytes16.reset();
     m_pendingBytes8 = std::move(rgba8Bytes);
@@ -160,6 +182,7 @@ void HdrRhiTexture::releaseRhiResources() {
     m_size = {};
     m_pendingSize = {};
     m_pendingIsRgba8 = m_uploadedIsRgba8 = m_defaultRgba8;
+    m_pendingClear = false;
     m_uploadedGeneration = m_pendingGeneration = 0;
     m_comparisonKey = nextRhiTextureKey();
 }
@@ -169,21 +192,32 @@ void HdrRhiTexture::commitTextureOperations(QRhi* rhi, QRhiResourceUpdateBatch* 
     const bool hasData = m_pendingIsRgba8 ? static_cast<bool>(m_pendingBytes8)
                                           : static_cast<bool>(m_pendingBytes16);
     if (!hasData || m_pendingSize.isEmpty()) {
-        if (!m_rhiTexture) {
+        // 显式清空（如从 UltraHDR 增益图切换至常规 HDR/广色域图）时必须收缩回 1×1 哑纹理，杜绝旧 48MB 显存常驻泄漏
+        const bool needShrinkToDummy =
+            m_pendingClear && (m_size != QSize(1, 1) || m_uploadedIsRgba8 != m_defaultRgba8 ||
+                               m_uploadedGeneration != 0);
+        if (!m_rhiTexture || needShrinkToDummy) {
             const QRhiTexture::Format fmt =
                 m_defaultRgba8 ? QRhiTexture::RGBA8 : QRhiTexture::RGBA16F;
             const quint32 bpp = m_defaultRgba8 ? 4u : 8u;
-            m_rhiTexture.reset(rhi->newTexture(fmt, QSize(1, 1), 1, QRhiTexture::Flags{}));
-            if (m_rhiTexture && m_rhiTexture->create()) {
+            std::unique_ptr<QRhiTexture> dummyTex(
+                rhi->newTexture(fmt, QSize(1, 1), 1, QRhiTexture::Flags{}));
+            if (dummyTex && dummyTex->create()) {
                 static const QByteArray kZero8(8, '\0');
-                uploadTexture2D(resourceUpdates, m_rhiTexture.get(), kZero8.left(bpp), QSize(1, 1),
+                uploadTexture2D(resourceUpdates, dummyTex.get(), kZero8.left(bpp), QSize(1, 1),
                                 bpp);
+                if (m_rhiTexture) m_retiredTextures.push_back(std::move(m_rhiTexture));
+                m_rhiTexture = std::move(dummyTex);
                 m_size = QSize(1, 1);
                 m_uploadedIsRgba8 = m_defaultRgba8;
+                m_uploadedGeneration = 0;
+                m_uploadedBytes16.reset();
+                m_uploadedBytes8.reset();
                 m_comparisonKey = nextRhiTextureKey();
-            } else {
-                m_rhiTexture.reset();
+                m_pendingClear = false;
             }
+        } else {
+            m_pendingClear = false;
         }
         return;
     }
@@ -310,23 +344,29 @@ QSGMaterialShader* SGHdrImageMaterial::createShader(
 
 int SGHdrImageMaterial::compare(const QSGMaterial* other) const {
     const auto* o = static_cast<const SGHdrImageMaterial*>(other);
-    return sg::compareChain(sg::compareTexture(m_texture, o->m_texture),
-                            sg::compareTexture(m_lutTexture, o->m_lutTexture),
-                            sg::compareTexture(m_gainMapTexture, o->m_gainMapTexture),
-                            sg::compareKey(m_toneMapMode, o->m_toneMapMode),
-                            sg::compareKey(m_hdrKind, o->m_hdrKind),
-                            sg::compareFloatStrict(m_exposureEv, o->m_exposureEv),
-                            sg::compareFloatStrict(m_maxNits, o->m_maxNits),
-                            sg::compareFloatStrict(m_hdrHeadroom, o->m_hdrHeadroom),
-                            sg::compareKey(m_hdrOutputMode, o->m_hdrOutputMode),
-                            sg::compareKey(m_inputColorSpace, o->m_inputColorSpace),
-                            sg::compareKey(m_lutEnabled, o->m_lutEnabled),
-                            sg::compareKey(m_isGainMapDual, o->m_isGainMapDual),
-                            sg::compareKey(m_gainMapParams.basePrimaries,
-                                           o->m_gainMapParams.basePrimaries),
-                            sg::compareFloatStrict(m_gainMapParams.hdrCapacityMax,
-                                                   o->m_gainMapParams.hdrCapacityMax),
-                            sg::compareFloatStrict(m_sdrScale, o->m_sdrScale));
+    return sg::compareChain(
+        sg::compareTexture(m_texture, o->m_texture),
+        sg::compareTexture(m_lutTexture, o->m_lutTexture),
+        sg::compareTexture(m_gainMapTexture, o->m_gainMapTexture),
+        sg::compareKey(m_toneMapMode, o->m_toneMapMode),
+        sg::compareKey(m_hdrKind, o->m_hdrKind),
+        sg::compareFloatStrict(m_exposureEv, o->m_exposureEv),
+        sg::compareFloatStrict(m_maxNits, o->m_maxNits),
+        sg::compareFloatStrict(m_hdrHeadroom, o->m_hdrHeadroom),
+        sg::compareKey(m_hdrOutputMode, o->m_hdrOutputMode),
+        sg::compareKey(m_inputColorSpace, o->m_inputColorSpace),
+        sg::compareKey(m_lutEnabled, o->m_lutEnabled),
+        sg::compareKey(m_isGainMapDual, o->m_isGainMapDual),
+        sg::compareKey(m_gainMapParams.basePrimaries, o->m_gainMapParams.basePrimaries),
+        compareVec3Strict(m_gainMapParams.gainMapMin, o->m_gainMapParams.gainMapMin),
+        compareVec3Strict(m_gainMapParams.gainMapMax, o->m_gainMapParams.gainMapMax),
+        compareVec3Strict(m_gainMapParams.gamma, o->m_gainMapParams.gamma),
+        compareVec3Strict(m_gainMapParams.offsetSdr, o->m_gainMapParams.offsetSdr),
+        compareVec3Strict(m_gainMapParams.offsetHdr, o->m_gainMapParams.offsetHdr),
+        sg::compareFloatStrict(m_gainMapParams.hdrCapacityMin, o->m_gainMapParams.hdrCapacityMin),
+        sg::compareFloatStrict(m_gainMapParams.hdrCapacityMax, o->m_gainMapParams.hdrCapacityMax),
+        sg::compareFloatStrict(m_grayscale, o->m_grayscale),
+        sg::compareFloatStrict(m_sdrScale, o->m_sdrScale));
 }
 
 }  // namespace miaopic

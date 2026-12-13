@@ -1,6 +1,5 @@
 #include "controllers/ImportController.h"
 
-#include <QBuffer>
 #include <QClipboard>
 #include <QDir>
 #include <QGuiApplication>
@@ -57,30 +56,30 @@ void ImportController::pasteFromClipboard(const QString& targetFolderId) {
                    ? m_libraryCtrl->activeFolderId()
                    : QString());
     const QString dbPathSnapshot = m_libraryCtrl->currentDbPath();
+    const uint64_t epoch = m_libraryCtrl->libraryEpoch();
 
     // 在后台线程执行 PNG 编码（4K 截图编码需 100~400ms，严禁阻塞 GUI 线程）
     UiAsync::runOnPool(
-        nullptr, this,
-        [img]() {
-            QByteArray pngBytes;
-            QBuffer buffer(&pngBytes);
-            buffer.open(QIODevice::WriteOnly);
-            if (!img.save(&buffer, "PNG")) pngBytes.clear();
-            return pngBytes;
-        },
-        [this, dbPathSnapshot, effectiveFolder](QByteArray pngBytes) {
+        nullptr, this, [img]() { return encodeQImageToPngBytes(img); },
+        [this, dbPathSnapshot, epoch, effectiveFolder](QByteArray pngBytes) {
+            if (m_libraryCtrl == nullptr || m_libraryCtrl->libraryEpoch() != epoch ||
+                m_libraryCtrl->currentDbPath() != dbPathSnapshot) {
+                return;
+            }
             if (pngBytes.isEmpty()) {
                 showToast(QStringLiteral("剪贴板位图编码 PNG 失败"), QStringLiteral("error"));
                 return;
             }
-            if (!ensureWritableLibrary() || m_libraryCtrl->currentDbPath() != dbPathSnapshot) {
+            if (!ensureWritableLibrary()) {
                 return;
             }
-            const uint64_t epoch = m_libraryCtrl->libraryEpoch();
             FfiAsync::dispatchOrFail(
                 m_engineCtrl->engineHandle(), m_engineCtrl->dispatcher(), this,
                 miaopic_import_clipboard_async,
                 [this, epoch](const FfiCallResult& res) {
+                    if (m_libraryCtrl == nullptr || m_libraryCtrl->libraryEpoch() != epoch) {
+                        return;
+                    }
                     if (!res.isOk()) {
                         showToast(QStringLiteral("剪贴板入库失败：") + res.message,
                                   QStringLiteral("error"));
@@ -95,11 +94,12 @@ void ImportController::pasteFromClipboard(const QString& targetFolderId) {
                                   : QStringLiteral("已从剪贴板入库（%1×%2 PNG）").arg(w).arg(h),
                               dup ? QStringLiteral("info") : QStringLiteral("ok"));
                     emit importCompleted(false, dup ? 0 : 1, 0, dup ? 1 : 0);
-                    if (m_libraryCtrl != nullptr && m_libraryCtrl->libraryEpoch() == epoch) {
-                        m_libraryCtrl->notifyDataMutated();
-                    }
+                    m_libraryCtrl->notifyDataMutated();
                 },
-                [this](const FfiCallResult& submit) {
+                [this, epoch](const FfiCallResult& submit) {
+                    if (m_libraryCtrl == nullptr || m_libraryCtrl->libraryEpoch() != epoch) {
+                        return;
+                    }
                     showToast(submit.message, QStringLiteral("error"));
                 },
                 dbPathSnapshot.toUtf8().constData(),

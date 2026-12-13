@@ -207,11 +207,32 @@ fn find_python_interpreter() -> Option<(PathBuf, Vec<String>)> {
     None
 }
 
+fn is_winapps_python_stub(dir: &Path, name: &str) -> bool {
+    let in_winapps = dir.to_string_lossy().to_ascii_lowercase().contains("windowsapps");
+    in_winapps
+        && matches!(
+            name.to_ascii_lowercase().as_str(),
+            "python" | "python3" | "python.exe" | "python3.exe"
+        )
+}
+
 fn find_in_path(names: &[&str]) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
+    find_in_path_dirs(names, env::split_paths(&path_var))
+}
+
+fn find_in_path_dirs<I>(names: &[&str], dirs: I) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = PathBuf>,
+{
+    let dir_list: Vec<PathBuf> = dirs.into_iter().collect();
     let mut fallback: Option<PathBuf> = None;
     for name in names {
-        for dir in env::split_paths(&path_var) {
+        for dir in &dir_list {
+            // 彻底拒绝 Microsoft Store App Execution Alias 占位桩（WindowsApps\python.exe / python3.exe）
+            if is_winapps_python_stub(dir, name) {
+                continue;
+            }
             let is_winapps = dir.to_string_lossy().to_ascii_lowercase().contains("windowsapps");
             let mut check = |cand: PathBuf| -> Option<PathBuf> {
                 if !cand.is_file() {
@@ -235,4 +256,38 @@ fn find_in_path(names: &[&str]) -> Option<PathBuf> {
         }
     }
     fallback
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn find_in_path_completely_rejects_windowsapps_python_stubs() {
+        let tmp = TempDir::new().unwrap();
+        let winapps = tmp.path().join("Microsoft").join("WindowsApps");
+        fs::create_dir_all(&winapps).unwrap();
+        fs::write(winapps.join("python"), b"").unwrap();
+        fs::write(winapps.join("python.exe"), b"").unwrap();
+        fs::write(winapps.join("python3"), b"").unwrap();
+        fs::write(winapps.join("python3.exe"), b"").unwrap();
+
+        // 仅存在 WindowsApps 占位桩时必须返回 None，不得回退返回占位桩
+        assert_eq!(
+            find_in_path_dirs(&["python", "python3"], [winapps.clone()]),
+            None
+        );
+
+        // 真实 Python 目录位于其后时，应跳过占位桩并命中真实解释器
+        let real_py = tmp.path().join("Python312");
+        fs::create_dir_all(&real_py).unwrap();
+        let real_exe = real_py.join(if cfg!(windows) { "python.exe" } else { "python" });
+        fs::write(&real_exe, b"real").unwrap();
+        assert_eq!(
+            find_in_path_dirs(&["python", "python3"], [winapps, real_py]),
+            Some(real_exe)
+        );
+    }
 }

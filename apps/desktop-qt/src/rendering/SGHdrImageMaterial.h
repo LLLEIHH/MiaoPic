@@ -65,7 +65,8 @@ public:
     void releaseRhiResources();
 
     [[nodiscard]] bool hasPendingUpload() const noexcept {
-        return static_cast<bool>(m_pendingBytes16) || static_cast<bool>(m_pendingBytes8);
+        return static_cast<bool>(m_pendingBytes16) || static_cast<bool>(m_pendingBytes8) ||
+               m_pendingClear;
     }
     [[nodiscard]] qint64 comparisonKey() const override { return m_comparisonKey; }
     [[nodiscard]] QRhiTexture* rhiTexture() const override { return m_rhiTexture.get(); }
@@ -79,6 +80,7 @@ private:
     bool m_defaultRgba8 = false;
     bool m_pendingIsRgba8 = false;
     bool m_uploadedIsRgba8 = false;
+    bool m_pendingClear = false;
     std::shared_ptr<const HdrPixelBuffer> m_pendingBytes16;
     std::shared_ptr<const HdrPixelBuffer> m_uploadedBytes16;
     std::shared_ptr<const Rgba8Buffer> m_pendingBytes8;
@@ -131,6 +133,8 @@ public:
     }
     [[nodiscard]] bool isGainMapDual() const { return m_isGainMapDual; }
     [[nodiscard]] const GainMapShaderParams& gainMapParams() const { return m_gainMapParams; }
+    void setGrayscale(float grayscale) { m_grayscale = std::clamp(grayscale, 0.0f, 1.0f); }
+    [[nodiscard]] float grayscale() const { return m_grayscale; }
 
 private:
     HdrRhiTexture* m_texture = nullptr;
@@ -147,6 +151,7 @@ private:
     bool m_lutEnabled = false;
     bool m_isGainMapDual = false;
     GainMapShaderParams m_gainMapParams;
+    float m_grayscale = 0.0f;
 };
 
 }  // namespace miaopic

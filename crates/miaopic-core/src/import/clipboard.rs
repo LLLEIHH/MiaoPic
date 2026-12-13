@@ -1,15 +1,17 @@
-//! 剪贴板位图字节入库（托管/索引双模式 + 去重 + probe + 8 色主色调 + FTS5）。
+//! 剪贴板位图字节入库（锁外解码/取色/BLAKE3/dHash/落盘 + 短事务原子入库，失败自动清理新文件）。
 
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection};
 
+use crate::db::util::with_savepoint;
 use crate::error::{MiaoError, MiaoResult};
 use crate::media::cache::content_hash;
+use crate::media::router::ImportMediaAnalysis;
 use crate::media::Router;
 
 use super::bundle::{insert_asset_bundle, AssetBundle, FtsPayload};
-use super::copy::copy_into_library;
+use super::copy::{copy_into_library, copy_into_library_unique, managed_path};
 use super::run::{ensure_images_dir, rel_path_of};
 
 /// 剪贴板位图入库结果。
@@ -21,6 +23,247 @@ pub struct ClipboardImportOutcome {
     pub width: u32,
     pub height: u32,
     pub duplicate: bool,
+}
+
+/// 阶段 1（零 DB 锁）：剪贴板图像解码、BLAKE3、8 色主色调与 64-bit dHash 预处理结果。
+pub struct PreparedClipboardMedia {
+    pub final_name: String,
+    pub hash: String,
+    pub analysis: ImportMediaAnalysis,
+    pub now_ms: i64,
+}
+
+/// 阶段 2（零 DB 锁）：落盘后的相对路径、最终文件名、绝对路径与回滚清理路径。
+pub struct WrittenClipboardFile {
+    pub rel_path: String,
+    pub stored_name: String,
+    pub abs_path: String,
+    /// 仅当本次调用实际新建了磁盘文件时为 `Some`，供 DB 失败或并发去重时清理。
+    pub cleanup_path: Option<PathBuf>,
+    pub fts_name_tok: String,
+}
+
+/// 剪贴板入库前的短 RO 预检结果（无磁盘写、无图像解码）。
+pub struct ClipboardPrecheck {
+    /// 若同哈希未回收素材已存在，则返回 `(asset_id, abs_path, file_hash)`。
+    pub existing_dup: Option<(String, String, String)>,
+    /// 索引库模式下目标文件夹对应的真实磁盘目录。
+    pub indexed_target_dir: Option<PathBuf>,
+    /// 托管库模式下默认相对路径是否已被（含回收站）记录占用。
+    pub managed_rel_occupied: bool,
+}
+
+/// 短 RO 预检：检查同哈希是否已存在、解析索引目标目录或托管默认路径占用情况。
+pub fn precheck_clipboard_target(
+    conn: &Connection,
+    root_id: &str,
+    root_path: &Path,
+    is_indexed_lib: bool,
+    target_folder_id: Option<&str>,
+    prep: &PreparedClipboardMedia,
+) -> MiaoResult<ClipboardPrecheck> {
+    let existing_dup: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT a.id, r.root_path, a.rel_path, a.file_hash
+             FROM assets a JOIN library_roots r ON r.id = a.root_id
+             WHERE a.root_id = ?1 AND a.file_hash = ?2 AND a.is_trashed = 0 LIMIT 1",
+            params![root_id, prep.hash],
+            |r| {
+                let (rp, rel): (String, String) = (r.get(1)?, r.get(2)?);
+                Ok((r.get(0)?, crate::db::util::join_root_rel(&rp, &rel), r.get(3)?))
+            },
+        )
+        .ok();
+    if existing_dup.is_some() {
+        return Ok(ClipboardPrecheck {
+            existing_dup,
+            indexed_target_dir: None,
+            managed_rel_occupied: false,
+        });
+    }
+    let indexed_target_dir = if is_indexed_lib {
+        Some(crate::db::indexed_fs::folder_disk_dir(conn, root_path, target_folder_id)?)
+    } else {
+        None
+    };
+    let managed_rel_occupied = if !is_indexed_lib {
+        let ext = prep.analysis.meta.format.ext();
+        let default_target = managed_path(root_path, &prep.hash, ext)?;
+        let default_rel = rel_path_of(root_path, &default_target);
+        conn.query_row(
+            "SELECT 1 FROM assets WHERE root_id = ?1 AND rel_path = ?2 LIMIT 1",
+            params![root_id, &default_rel],
+            |_| Ok(true),
+        )
+        .unwrap_or(false)
+    } else {
+        false
+    };
+    Ok(ClipboardPrecheck { existing_dup: None, indexed_target_dir, managed_rel_occupied })
+}
+
+/// 将已存在素材关联到指定文件夹（剪贴板命中同哈希去重时的极短写操作）。
+pub fn attach_existing_asset_to_folder(
+    conn: &Connection,
+    asset_id: &str,
+    folder_id: &str,
+    now_ms: i64,
+) -> MiaoResult<()> {
+    let _ = conn.execute(
+        "INSERT OR IGNORE INTO asset_folders (asset_id, folder_id, added_at) VALUES (?1,?2,?3)",
+        params![asset_id, folder_id, now_ms],
+    );
+    Ok(())
+}
+
+/// 在任何 DB 锁外解码剪贴板位图并单遍计算 BLAKE3、主色调与 64-bit dHash。
+pub fn prepare_clipboard_media(
+    bytes: &[u8],
+    file_name: Option<&str>,
+) -> MiaoResult<PreparedClipboardMedia> {
+    if bytes.is_empty() {
+        return Err(MiaoError::InvalidArgs("剪贴板图像字节不能为空".into()));
+    }
+    let now_ms = crate::db::migrate::now_ms();
+    let final_name = file_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("clipboard-{now_ms}.png"));
+    let hash = content_hash(bytes);
+    let analysis = Router::analyze_for_import(&PathBuf::from(&final_name), bytes, Some(hash.clone()))?;
+    Ok(PreparedClipboardMedia { final_name, hash, analysis, now_ms })
+}
+
+/// 在任何 DB 锁外将剪贴板原图写入目标磁盘路径并完成 FTS 预分词。
+pub fn write_clipboard_file_to_disk(
+    root_path: &Path,
+    indexed_target_dir: Option<&Path>,
+    managed_rel_occupied: bool,
+    asset_id: &str,
+    prep: &PreparedClipboardMedia,
+    bytes: &[u8],
+) -> MiaoResult<WrittenClipboardFile> {
+    let ext = prep.analysis.meta.format.ext();
+    let (rel_path, stored_name, abs_path, cleanup_path) = if let Some(target_dir) = indexed_target_dir {
+        std::fs::create_dir_all(target_dir)
+            .map_err(|e| MiaoError::IoPermission(format!("创建目标目录失败: {e}")))?;
+        let dest = crate::db::indexed_fs::unique_dest_path(target_dir, &prep.final_name);
+        std::fs::write(&dest, bytes)
+            .map_err(|e| MiaoError::IoPermission(format!("写入剪贴板图片失败: {e}")))?;
+        let actual_name = dest
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| prep.final_name.clone());
+        let rel = crate::db::indexed_fs::rel_path_from_root(root_path, &dest);
+        let abs = dest.to_string_lossy().into_owned();
+        (rel, actual_name, abs, Some(dest))
+    } else {
+        ensure_images_dir(root_path)?;
+        let (target, newly_created) = if managed_rel_occupied {
+            let suffix = &asset_id[asset_id.len().saturating_sub(8)..];
+            let p = copy_into_library_unique(root_path, &prep.hash, ext, suffix, bytes)?;
+            (p, true)
+        } else {
+            let default_target = managed_path(root_path, &prep.hash, ext)?;
+            let existed_before = default_target.exists();
+            let p = copy_into_library(root_path, &prep.hash, ext, bytes)?;
+            (p, !existed_before)
+        };
+        let rel = rel_path_of(root_path, &target);
+        let abs = crate::db::util::join_root_rel(&root_path.to_string_lossy(), &rel);
+        let cleanup = newly_created.then_some(target);
+        (rel, prep.final_name.clone(), abs, cleanup)
+    };
+
+    let fts_name_tok = crate::search::fts::tokenize_for_index(&stored_name).unwrap_or_default();
+    Ok(WrittenClipboardFile { rel_path, stored_name, abs_path, cleanup_path, fts_name_tok })
+}
+
+/// 在短写事务中落库已预处理的剪贴板素材（若命中同哈希未回收重复项则关联文件夹并回报 `duplicate = true`）。
+pub fn commit_prepared_clipboard_asset(
+    conn: &Connection,
+    root_id: &str,
+    asset_id: &str,
+    target_folder_id: Option<&str>,
+    prep: &PreparedClipboardMedia,
+    written: &WrittenClipboardFile,
+    bytes_len: usize,
+) -> MiaoResult<ClipboardImportOutcome> {
+    let folder_ids: Vec<String> = target_folder_id
+        .filter(|s| !s.is_empty())
+        .map(|s| vec![s.to_string()])
+        .unwrap_or_default();
+
+    if let Ok(existing_id) = conn.query_row(
+        "SELECT id FROM assets WHERE root_id = ?1 AND file_hash = ?2 AND is_trashed = 0 LIMIT 1",
+        params![root_id, prep.hash],
+        |r| r.get::<_, String>(0),
+    ) {
+        if let Some(fid) = folder_ids.first() {
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO asset_folders (asset_id, folder_id, added_at) VALUES (?1,?2,?3)",
+                params![existing_id, fid, prep.now_ms],
+            );
+        }
+        return Ok(ClipboardImportOutcome {
+            asset_id: existing_id,
+            root_id: root_id.to_string(),
+            file_name: prep.final_name.clone(),
+            width: prep.analysis.meta.width,
+            height: prep.analysis.meta.height,
+            duplicate: true,
+        });
+    }
+
+    let meta = &prep.analysis.meta;
+    let ext = meta.format.ext();
+    with_savepoint(conn, "sp_clipboard_import", || {
+        insert_asset_bundle(
+            conn,
+            &AssetBundle {
+                id: asset_id,
+                root_id,
+                rel_path: &written.rel_path,
+                file_name: &written.stored_name,
+                ext,
+                file_size: bytes_len as i64,
+                file_hash: &prep.hash,
+                phash: prep.analysis.phash,
+                width: i64::from(meta.width),
+                height: i64::from(meta.height),
+                aspect_ratio: meta.aspect_ratio(),
+                color_mode: &meta.color_mode,
+                bit_depth: i64::from(meta.bit_depth),
+                icc_profile: meta.icc_profile.as_deref(),
+                hdr_type: &meta.hdr_type,
+                rating: 0,
+                note: "",
+                source_url: "",
+                mtime_ms: prep.now_ms,
+                now_ms: prep.now_ms,
+                folder_ids: &folder_ids,
+                palette: &prep.analysis.palette,
+                fts: FtsPayload::Tokenized {
+                    file_name: &written.fts_name_tok,
+                    note: "",
+                    tags: "",
+                },
+                ignore_conflict: false,
+                best_effort_extras: false,
+            },
+        )?;
+        Ok(())
+    })?;
+
+    Ok(ClipboardImportOutcome {
+        asset_id: asset_id.to_string(),
+        root_id: root_id.to_string(),
+        file_name: written.stored_name.clone(),
+        width: meta.width,
+        height: meta.height,
+        duplicate: false,
+    })
 }
 
 /// 将内存位图写入托管库根目录。
@@ -45,104 +288,116 @@ pub fn import_clipboard_bytes_with_mode(
     target_folder_id: Option<&str>,
     write_to_folder_dir: bool,
 ) -> MiaoResult<ClipboardImportOutcome> {
-    if bytes.is_empty() {
-        return Err(MiaoError::InvalidArgs("剪贴板图像字节不能为空".into()));
-    }
-    let now = crate::db::migrate::now_ms();
-    let final_name = file_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| format!("clipboard-{now}.png"));
-
-    let (meta, palette) = Router::probe_and_palette_from_bytes(&PathBuf::from(&final_name), bytes)?;
-    let hash = content_hash(bytes);
-    if !write_to_folder_dir {
-        ensure_images_dir(root_path)?;
-    }
-
-    let folder_ids: Vec<String> = target_folder_id
-        .filter(|s| !s.is_empty())
-        .map(|s| vec![s.to_string()])
-        .unwrap_or_default();
+    let prep = prepare_clipboard_media(bytes, file_name)?;
 
     if let Ok(existing_id) = conn.query_row(
         "SELECT id FROM assets WHERE root_id = ?1 AND file_hash = ?2 AND is_trashed = 0 LIMIT 1",
-        params![root_id, hash],
+        params![root_id, prep.hash],
         |r| r.get::<_, String>(0),
     ) {
-        if let Some(fid) = folder_ids.first() {
+        if let Some(fid) = target_folder_id.filter(|s| !s.is_empty()) {
             let _ = conn.execute(
                 "INSERT OR IGNORE INTO asset_folders (asset_id, folder_id, added_at) VALUES (?1,?2,?3)",
-                params![existing_id, fid, now],
+                params![existing_id, fid, prep.now_ms],
             );
         }
         return Ok(ClipboardImportOutcome {
             asset_id: existing_id,
             root_id: root_id.to_string(),
-            file_name: final_name,
-            width: meta.width,
-            height: meta.height,
+            file_name: prep.final_name,
+            width: prep.analysis.meta.width,
+            height: prep.analysis.meta.height,
             duplicate: true,
         });
     }
 
-    let ext = meta.format.ext();
-    let (rel_path, stored_name) = if write_to_folder_dir {
-        let target_dir = crate::db::indexed_fs::folder_disk_dir(conn, root_path, target_folder_id)?;
-        std::fs::create_dir_all(&target_dir)
-            .map_err(|e| MiaoError::IoPermission(format!("创建目标目录失败: {e}")))?;
-        let dest = crate::db::indexed_fs::unique_dest_path(&target_dir, &final_name);
-        std::fs::write(&dest, bytes)
-            .map_err(|e| MiaoError::IoPermission(format!("写入剪贴板图片失败: {e}")))?;
-        let actual_name = dest
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| final_name.clone());
-        (crate::db::indexed_fs::rel_path_from_root(root_path, &dest), actual_name)
+    let asset_id = crate::db::ids::new_id();
+    let indexed_target_dir = if write_to_folder_dir {
+        Some(crate::db::indexed_fs::folder_disk_dir(conn, root_path, target_folder_id)?)
     } else {
-        let target = copy_into_library(root_path, &hash, ext, bytes)?;
-        (rel_path_of(root_path, &target), final_name)
+        None
+    };
+    let managed_rel_occupied = if !write_to_folder_dir {
+        let ext = prep.analysis.meta.format.ext();
+        let default_target = managed_path(root_path, &prep.hash, ext)?;
+        let default_rel = rel_path_of(root_path, &default_target);
+        conn.query_row(
+            "SELECT 1 FROM assets WHERE root_id = ?1 AND rel_path = ?2 LIMIT 1",
+            params![root_id, &default_rel],
+            |_| Ok(true),
+        )
+        .unwrap_or(false)
+    } else {
+        false
     };
 
-    let asset_id = crate::db::ids::new_id();
-    insert_asset_bundle(
-        conn,
-        &AssetBundle {
-            id: &asset_id,
-            root_id,
-            rel_path: &rel_path,
-            file_name: &stored_name,
-            ext,
-            file_size: bytes.len() as i64,
-            file_hash: &hash,
-            phash: None,
-            width: i64::from(meta.width),
-            height: i64::from(meta.height),
-            aspect_ratio: meta.aspect_ratio(),
-            color_mode: &meta.color_mode,
-            bit_depth: i64::from(meta.bit_depth),
-            icc_profile: meta.icc_profile.as_deref(),
-            hdr_type: &meta.hdr_type,
-            rating: 0,
-            note: "",
-            source_url: "",
-            mtime_ms: now,
-            now_ms: now,
-            folder_ids: &folder_ids,
-            palette: &palette,
-            fts: FtsPayload::Raw { file_name: &stored_name, note: "", tags: "" },
-            ignore_conflict: false,
-            best_effort_extras: false,
-        },
+    let written = write_clipboard_file_to_disk(
+        root_path,
+        indexed_target_dir.as_deref(),
+        managed_rel_occupied,
+        &asset_id,
+        &prep,
+        bytes,
     )?;
 
-    Ok(ClipboardImportOutcome {
-        asset_id,
-        root_id: root_id.to_string(),
-        file_name: stored_name,
-        width: meta.width,
-        height: meta.height,
-        duplicate: false,
-    })
+    match commit_prepared_clipboard_asset(
+        conn,
+        root_id,
+        &asset_id,
+        target_folder_id,
+        &prep,
+        &written,
+        bytes.len(),
+    ) {
+        Ok(out) => {
+            if let Some(p) = written.cleanup_path.filter(|_| out.duplicate) {
+                let _ = std::fs::remove_file(p);
+            }
+            Ok(out)
+        }
+        Err(e) => {
+            if let Some(p) = written.cleanup_path {
+                let _ = std::fs::remove_file(p);
+            }
+            Err(e)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::roots::{self, NewLibraryRoot, RootMode};
+    use crate::db::{Db, OpenMode};
+
+    #[test]
+    fn clipboard_reimport_after_trash_avoids_unique_rel_path_collision() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut db = Db::open(tmp.path().join("clip.db"), OpenMode::ReadWrite).unwrap();
+        crate::db::migrate::migrate(db.conn_mut()).unwrap();
+        let root = roots::create(
+            db.conn(),
+            NewLibraryRoot {
+                name: "托管库",
+                root_path: &tmp.path().to_string_lossy().replace('\\', "/"),
+                volume_id: None,
+                mode: RootMode::Managed,
+            },
+        )
+        .unwrap();
+
+        let png = crate::media::testdata::solid_png(12, 12, [40, 120, 200, 255]);
+        let first = import_clipboard_bytes(db.conn(), &root.id, tmp.path(), &png, Some("clip.png"), None).unwrap();
+        assert!(!first.duplicate);
+
+        // 模拟将该素材移入回收站（行仍占用 (root_id, rel_path)）
+        db.conn()
+            .execute("UPDATE assets SET is_trashed = 1 WHERE id = ?1", [&first.asset_id])
+            .unwrap();
+
+        // 再次粘贴同一位图不得因 UNIQUE(root_id, rel_path) 报错
+        let second = import_clipboard_bytes(db.conn(), &root.id, tmp.path(), &png, Some("clip2.png"), None).unwrap();
+        assert!(!second.duplicate);
+        assert_ne!(second.asset_id, first.asset_id);
+    }
 }

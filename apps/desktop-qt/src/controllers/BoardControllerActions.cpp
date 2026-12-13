@@ -197,11 +197,16 @@ bool BoardController::mutateImageNodesProps(
     }
     BoardUndoEntry u;
     QVector<int> affected;
+    int lockedSkipped = 0;
     for (const QString& id : nodeIds) {
         const int idx = findNodeIndex(id);
         if (idx < 0) continue;
         BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
         if (n.nodeType != QStringLiteral("image")) continue;
+        if (isNodeEffectivelyLocked(id)) {
+            ++lockedSkipped;
+            continue;
+        }
         const BoardNodeItemData before = n;
         QJsonObject obj = JsonUtil::parseObject(n.propsJson);
         if (!fn(n, obj)) continue;
@@ -212,7 +217,12 @@ bool BoardController::mutateImageNodesProps(
         markDirtyUpsert(n.id);
         affected.append(idx);
     }
-    if (affected.isEmpty()) return false;
+    if (affected.isEmpty()) {
+        if (lockedSkipped > 0) {
+            showToast(QStringLiteral("所选节点已锁定，无法修改"), QStringLiteral("info"));
+        }
+        return false;
+    }
     pushUndo(std::move(u));
     patchNodesVisualPropsInPlace(affected);
     flushDirtyPatch();
@@ -255,6 +265,10 @@ void BoardController::setImageCrop(const QString& nodeId, double cx, double cy, 
     if (!m_boardOpen || nodeId.isEmpty() || !ensureWritable(QStringLiteral("crop"))) return;
     const int idx = findNodeIndex(nodeId);
     if (idx < 0) return;
+    if (isNodeEffectivelyLocked(nodeId)) {
+        showToast(QStringLiteral("该节点已锁定，无法裁剪"), QStringLiteral("info"));
+        return;
+    }
     BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
     if (n.nodeType != QStringLiteral("image")) return;
 
@@ -304,6 +318,10 @@ void BoardController::resetImageSize1to1(const QString& nodeId) {
     if (!m_boardOpen || nodeId.isEmpty() || !ensureWritable(QStringLiteral("resetSize"))) return;
     const int idx = findNodeIndex(nodeId);
     if (idx < 0) return;
+    if (isNodeEffectivelyLocked(nodeId)) {
+        showToast(QStringLiteral("该节点已锁定，无法重置尺寸"), QStringLiteral("info"));
+        return;
+    }
     BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
     if (n.nodeType != QStringLiteral("image") || n.naturalWidth <= 0.0 || n.naturalHeight <= 0.0) {
         return;
@@ -346,6 +364,10 @@ void BoardController::replaceImageNodeAsset(const QString& nodeId, const QString
     }
     const int idx = findNodeIndex(nodeId);
     if (idx < 0) return;
+    if (isNodeEffectivelyLocked(nodeId)) {
+        showToast(QStringLiteral("该节点已锁定，无法替换素材"), QStringLiteral("info"));
+        return;
+    }
     BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
     if (n.nodeType != QStringLiteral("image")) return;
 
@@ -389,9 +411,14 @@ QString BoardController::wrapSelectedInFrame(const QString& title, double paddin
     double maxX = -std::numeric_limits<double>::infinity();
     double maxY = -std::numeric_limits<double>::infinity();
     QStringList childIds;
+    int lockedSkipped = 0;
     for (const QString& id : m_selectedIds) {
         const int idx = findNodeIndex(id);
         if (idx < 0) continue;
+        if (isNodeEffectivelyLocked(id)) {
+            ++lockedSkipped;
+            continue;
+        }
         const BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
         const QPointF w = computeWorldPos(n.id);
         minX = std::min(minX, w.x());
@@ -400,7 +427,12 @@ QString BoardController::wrapSelectedInFrame(const QString& title, double paddin
         maxY = std::max(maxY, w.y() + n.height);
         childIds.append(n.id);
     }
-    if (childIds.isEmpty()) return {};
+    if (childIds.isEmpty()) {
+        if (lockedSkipped > 0) {
+            showToast(QStringLiteral("所选节点已锁定，无法编组到小画板"), QStringLiteral("info"));
+        }
+        return {};
+    }
 
     const double pad = std::max(8.0, padding);
     constexpr double kHeaderSpace = 36.0;
@@ -463,11 +495,16 @@ void BoardController::detachSelectedFromFrame() {
     for (const QString& id : m_selectedIds) worldMap.insert(id, computeWorldPos(id));
 
     BoardUndoEntry u;
+    int lockedSkipped = 0;
     for (const QString& id : m_selectedIds) {
         const int idx = findNodeIndex(id);
         if (idx < 0) continue;
         BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
         if (n.parentId.isEmpty()) continue;
+        if (isNodeEffectivelyLocked(id)) {
+            ++lockedSkipped;
+            continue;
+        }
         u.beforeNodes.insert(n.id, n);
         const QPointF w = worldMap.value(n.id);
         n.parentId.clear();
@@ -476,7 +513,12 @@ void BoardController::detachSelectedFromFrame() {
         u.afterNodes.insert(n.id, n);
         markDirtyUpsert(n.id);
     }
-    if (u.afterNodes.isEmpty()) return;
+    if (u.afterNodes.isEmpty()) {
+        if (lockedSkipped > 0) {
+            showToast(QStringLiteral("所选节点或所属小画板已锁定，无法移出"), QStringLiteral("info"));
+        }
+        return;
+    }
     pushUndo(std::move(u));
     rebuildNodesVariant();
     flushDirtyPatch();
@@ -484,8 +526,16 @@ void BoardController::detachSelectedFromFrame() {
 
 void BoardController::attachNodeToOverlappingFrame(const QString& nodeId) {
     if (!m_boardOpen || nodeId.isEmpty() || !ensureWritable(QStringLiteral("attachFrame"))) return;
+    if (isNodeEffectivelyLocked(nodeId)) {
+        showToast(QStringLiteral("该节点已锁定，无法移入小画板"), QStringLiteral("info"));
+        return;
+    }
     const QString targetFrame = findOverlappingFrameId(nodeId);
     if (targetFrame.isEmpty()) return;
+    if (isNodeEffectivelyLocked(targetFrame)) {
+        showToast(QStringLiteral("目标小画板已锁定，无法移入节点"), QStringLiteral("info"));
+        return;
+    }
     const int idx = findNodeIndex(nodeId);
     if (idx < 0) return;
     BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
@@ -513,6 +563,17 @@ void BoardController::ungroupFrame(const QString& frameId) {
     }
     const int fIdx = findNodeIndex(frameId);
     if (fIdx < 0 || m_nodes[static_cast<size_t>(fIdx)].nodeType != QStringLiteral("frame")) return;
+    if (isNodeEffectivelyLocked(frameId)) {
+        showToast(QStringLiteral("该小画板已锁定，无法解散"), QStringLiteral("info"));
+        return;
+    }
+    for (const BoardNodeItemData& n : m_nodes) {
+        if (n.parentId == frameId && isNodeEffectivelyLocked(n.id)) {
+            showToast(QStringLiteral("小画板内包含已锁定节点，请先解锁后再解散"),
+                      QStringLiteral("info"));
+            return;
+        }
+    }
 
     const QString grandParent = m_nodes[static_cast<size_t>(fIdx)].parentId;
     const QPointF grandParentW =
@@ -552,6 +613,10 @@ void BoardController::fitFrameToContent(const QString& frameId, double padding) 
     if (!m_boardOpen || frameId.isEmpty() || !ensureWritable(QStringLiteral("fitFrame"))) return;
     const int fIdx = findNodeIndex(frameId);
     if (fIdx < 0 || m_nodes[static_cast<size_t>(fIdx)].nodeType != QStringLiteral("frame")) return;
+    if (isNodeEffectivelyLocked(frameId)) {
+        showToast(QStringLiteral("该小画板已锁定，无法调整尺寸"), QStringLiteral("info"));
+        return;
+    }
 
     double minX = std::numeric_limits<double>::infinity();
     double minY = std::numeric_limits<double>::infinity();
@@ -610,8 +675,21 @@ void BoardController::fitFrameToContent(const QString& frameId, double padding) 
 
 void BoardController::deleteFrameWithChildren(const QString& frameId) {
     if (!m_boardOpen || frameId.isEmpty() || !ensureWritable(QStringLiteral("deleteFrame"))) return;
+    if (findNodeIndex(frameId) < 0) return;
+    if (isNodeEffectivelyLocked(frameId)) {
+        showToast(QStringLiteral("该小画板已锁定，无法删除"), QStringLiteral("info"));
+        return;
+    }
+    const QStringList descendants = collectDescendantIds(frameId);
+    for (const QString& cid : descendants) {
+        if (isNodeEffectivelyLocked(cid)) {
+            showToast(QStringLiteral("小画板内包含已锁定节点，请先解锁后再删除"),
+                      QStringLiteral("info"));
+            return;
+        }
+    }
     QSet<QString> toRemove{frameId};
-    for (const QString& cid : collectDescendantIds(frameId)) toRemove.insert(cid);
+    for (const QString& cid : descendants) toRemove.insert(cid);
 
     BoardUndoEntry u;
     for (const BoardNodeItemData& n : m_nodes) {
@@ -629,7 +707,7 @@ void BoardController::deleteFrameWithChildren(const QString& frameId) {
     }
     m_dirty.nodeCount = true;
     pushUndo(std::move(u));
-    m_selectedIds.clear();
+    m_selectedIds.removeIf([&](const QString& id) { return toRemove.contains(id); });
     rebuildNodesVariant();
     emit selectionChanged();
     flushDirtyPatch();
@@ -649,21 +727,45 @@ void BoardController::toggleLockSelected() {
             }
         }
     }
+    // 与 selectionSummary() 一致：按有效锁定状态判定，避免选中已锁定小画板内子节点点「解锁」反向加锁
     bool anyUnlocked = false;
     for (const QString& id : m_selectedIds) {
-        const int idx = findNodeIndex(id);
-        if (idx >= 0 && !m_nodes[static_cast<size_t>(idx)].cachedLocked) {
+        if (findNodeIndex(id) >= 0 && !isNodeEffectivelyLocked(id)) {
             anyUnlocked = true;
             break;
         }
     }
     const bool nextLocked = anyUnlocked;
+    const QSet<QString> targetSet(targets.cbegin(), targets.cend());
+    auto hasLockedExternalAncestor = [&](const QString& nodeId) -> bool {
+        const int startIdx = findNodeIndex(nodeId);
+        if (startIdx < 0) return false;
+        QSet<QString> visited{nodeId};
+        for (QString anc = m_nodes[static_cast<size_t>(startIdx)].parentId;
+             !anc.isEmpty() && !visited.contains(anc);) {
+            visited.insert(anc);
+            const int pIdx = findNodeIndex(anc);
+            if (pIdx < 0) break;
+            const BoardNodeItemData& p = m_nodes[static_cast<size_t>(pIdx)];
+            if (p.cachedLocked && !targetSet.contains(p.id)) return true;
+            anc = p.parentId;
+        }
+        return false;
+    };
 
     BoardUndoEntry u;
-    QVector<int> affected;
+    QVector<int> visualRefreshRows;
+    visualRefreshRows.reserve(targets.size());
+    bool anyMutated = false;
+    bool blockedByLockedAncestor = false;
     for (const QString& id : targets) {
         const int idx = findNodeIndex(id);
         if (idx < 0) continue;
+        if (!nextLocked && hasLockedExternalAncestor(id)) {
+            blockedByLockedAncestor = true;
+            continue;
+        }
+        if (!visualRefreshRows.contains(idx)) visualRefreshRows.append(idx);
         BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
         if (n.cachedLocked == nextLocked) continue;
         u.beforeNodes.insert(n.id, n);
@@ -677,12 +779,21 @@ void BoardController::toggleLockSelected() {
         n.syncPropsCache();
         u.afterNodes.insert(n.id, n);
         markDirtyUpsert(n.id);
-        affected.append(idx);
+        anyMutated = true;
     }
-    if (affected.isEmpty()) return;
+    if (!anyMutated) {
+        if (blockedByLockedAncestor) {
+            showToast(QStringLiteral("所属小画板已锁定，请先解锁小画板"), QStringLiteral("info"));
+        }
+        return;
+    }
     pushUndo(std::move(u));
-    patchNodesVisualPropsInPlace(affected);
+    patchNodesVisualPropsInPlace(visualRefreshRows);
     flushDirtyPatch();
+    if (blockedByLockedAncestor) {
+        showToast(QStringLiteral("部分节点所属小画板已锁定，请先解锁小画板"),
+                  QStringLiteral("info"));
+    }
 }
 
 void BoardController::toggleTextVariant(const QString& nodeId) {
@@ -716,6 +827,10 @@ void BoardController::setFrameColors(const QString& frameId, const QString& bgCo
     if (!m_boardOpen || frameId.isEmpty() || !ensureWritable(QStringLiteral("frameColor"))) return;
     const int idx = findNodeIndex(frameId);
     if (idx < 0) return;
+    if (isNodeEffectivelyLocked(frameId)) {
+        showToast(QStringLiteral("该小画板已锁定，无法修改配色"), QStringLiteral("info"));
+        return;
+    }
     BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
     if (n.nodeType != QStringLiteral("frame")) return;
 
@@ -765,6 +880,7 @@ void BoardController::cloneSelectedNodes() {
 
     BoardUndoEntry u;
     QStringList newTopSelection;
+    QString topZ = currentMaxZ();
     for (const QString& id : srcIds) {
         const int idx = findNodeIndex(id);
         if (idx < 0) continue;
@@ -777,7 +893,9 @@ void BoardController::cloneSelectedNodes() {
             copy.x += 24.0;
             copy.y += 24.0;
         }
-        copy.zIndex = nextLocalTopZ();
+        topZ = nextFractionalZAfter(topZ);
+        if (topZ.isEmpty()) topZ = nextLocalTopZ();
+        copy.zIndex = topZ;
         m_nodeIndexById.insert(copy.id, static_cast<int>(m_nodes.size()));
         m_nodes.push_back(copy);
         m_dirty.nodeCount = true;

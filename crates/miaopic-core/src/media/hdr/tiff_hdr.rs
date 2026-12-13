@@ -75,10 +75,31 @@ pub fn decode_tiff_hdr(bytes: &[u8]) -> MiaoResult<Option<HdrLinearImage>> {
     if !is_float && hdr_icc.is_none() {
         return Ok(None);
     }
-
     let (w, h) = dec
         .dimensions()
         .map_err(|e| MiaoError::DecodeFailed(format!("TIFF 尺寸读取失败: {e}")))?;
+    let orient = dec
+        .find_tag_unsigned::<u16>(Tag::Orientation)
+        .ok()
+        .flatten()
+        .filter(|o| (1..=8).contains(o))
+        .unwrap_or(1);
+    decode_tiff_hdr_with_decoder(dec, w, h, is_float, hdr_icc, orient)
+}
+
+/// 复用已打开的 `tiff::decoder::Decoder` 与已解析标志位执行 HDR TIFF 解码（避免重复打开 TIFF 解码器）。
+pub(crate) fn decode_tiff_hdr_with_decoder(
+    mut dec: Decoder<Cursor<&[u8]>>,
+    w: u32,
+    h: u32,
+    is_float: bool,
+    hdr_icc: Option<(ColorPrimaries, TransferFunction)>,
+    orient: u16,
+) -> MiaoResult<Option<HdrLinearImage>> {
+    if !is_float && hdr_icc.is_none() {
+        return Ok(None);
+    }
+
     let color_type = dec
         .colortype()
         .map_err(|e| MiaoError::DecodeFailed(format!("TIFF 色彩类型读取失败: {e}")))?;
@@ -133,9 +154,11 @@ pub fn decode_tiff_hdr(bytes: &[u8]) -> MiaoResult<Option<HdrLinearImage>> {
         _ => unreachable!(),
     }
 
+    let (rgba16f, out_w, out_h) = crate::media::decode::orient_interleaved(rgba16f, w, h, 4, orient);
+
     Ok(Some(HdrLinearImage {
-        width: w,
-        height: h,
+        width: out_w,
+        height: out_h,
         kind,
         color_space: super::LinearColorSpace::ScRgb,
         rgba16f,

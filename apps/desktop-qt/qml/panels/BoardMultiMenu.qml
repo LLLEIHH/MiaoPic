@@ -58,7 +58,7 @@ MContextMenu {
 
         MContextMenuItem {
             text: "紧凑拼贴"
-            shortcutHint: "Ctrl+P"
+            shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardAutoArrangeCompact)
             onTriggered: BoardController.autoArrangeSelected("compact", 12)
         }
         MContextMenuItem {
@@ -115,7 +115,7 @@ MContextMenu {
     MContextMenuItem {
         enabled: multiMenu.canWrite
         text: "框选为小画板（Frame）"
-        shortcutHint: "Ctrl+G"
+        shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardWrapFrame)
         onTriggered: BoardController.wrapSelectedInFrame("小画板", 24.0)
     }
     MContextMenuItem {
@@ -124,26 +124,15 @@ MContextMenu {
         text: "移出当前小画板"
         onTriggered: BoardController.detachSelectedFromFrame()
     }
-    MContextMenu {
-        id: multiLayerSub
-        title: "排列层级"
-        enabled: multiMenu.canWrite
-        autoFitWidth: true
-        implicitWidth: 168
-
-        MContextMenuItem {
-            text: "整体置顶"
-            onTriggered: BoardController.bringSelectedToFront()
-        }
-        MContextMenuItem {
-            text: "整体置底"
-            onTriggered: BoardController.sendSelectedToBack()
-        }
+    BoardLayerOrderRow {
+        menuInnerWidth: multiMenu.implicitWidth - 8
+        barEnabled: multiMenu.canWrite
+        onMenuCloseRequested: multiMenu.close()
     }
     MContextMenuItem {
         enabled: multiMenu.canWrite
         text: multiMenu.anyUnlocked ? "批量锁定" : "批量解锁"
-        shortcutHint: "Ctrl+L"
+        shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardToggleLock)
         onTriggered: BoardController.toggleLockSelected()
     }
 
@@ -164,7 +153,7 @@ MContextMenu {
         danger: true
         enabled: multiMenu.canWrite
         text: "全部移出白板"
-        shortcutHint: "Del"
+        shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqDelete)
         onTriggered: BoardController.deleteSelectedNodes()
     }
 }

@@ -573,7 +573,7 @@ private slots:
         for (int depth = 0; depth < 8 && refDllPath.isEmpty(); ++depth) {
             for (const char* rel : {"target/debug/miaopic_codec_reference.dll",
                                     "target/release/miaopic_codec_reference.dll",
-                                    "codecs-l3/miaopic_codec_reference.dll"}) {
+                                    "codecs-l3-dev/miaopic_codec_reference.dll"}) {
                 const QString cand = probe.filePath(QLatin1String(rel));
                 if (QFileInfo::exists(cand)) {
                     refDllPath = QFileInfo(cand).absoluteFilePath();
@@ -601,7 +601,7 @@ private slots:
         const QJsonObject statusObj =
             QJsonDocument::fromJson(QByteArray(listRes.payload_json)).object();
         miaopic_ffi_result_free(listRes);
-        QCOMPARE(statusObj.value(QStringLiteral("abiVersion")).toInt(), 1);
+        QCOMPARE(statusObj.value(QStringLiteral("abiVersion")).toInt(), 2);
         const QJsonArray codecs = statusObj.value(QStringLiteral("codecs")).toArray();
         bool foundRef = false;
         for (const QJsonValue& v : codecs) {

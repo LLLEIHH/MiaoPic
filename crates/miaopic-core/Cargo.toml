@@ -12,7 +12,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 
 # SQLite：必须 bundled（AGENTS.md 红线：禁止依赖系统 SQLite 动态库）。
 # FTS5 在 rusqlite 0.43 已不是独立 feature —— libsqlite3-sys 的 bundled
@@ -99,6 +99,7 @@ notify = "9"
 # Windows Job Object 崩溃/超时进程树强杀隔离（Step 2.1 Sidecar 插件宿主）
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
+    "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
     "Win32_System_Threading",

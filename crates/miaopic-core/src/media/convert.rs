@@ -3,9 +3,9 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
-use image::ColorType;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
@@ -16,18 +16,14 @@ use crate::db::migrate::now_ms;
 use crate::db::pool;
 use crate::db::util::write_part_atomic;
 use crate::error::{MiaoError, MiaoResult};
-use crate::media::decode::{self, DecodedImage};
-use crate::media::format::{self as media_format, ImageFormat};
-use crate::media::hdr::{self, HdrKind, HdrLinearImage, ToneMapOperator};
-use crate::media::hdr_export::{
-    convert_sdr_to_export_color_space, encode_clean_jpeg, encode_clean_png, encode_clean_tiff,
-    hdr_to_sdr_export_pixels, ExportColorSpace, ExportPixelBuffer,
+use crate::media::convert_encode::{
+    decode_source_for_export, encode_export_buffer, encode_ultrahdr_export,
+    resize_and_rotate_export_buf, try_zero_decode_fast_path,
 };
-use crate::media::lossless_ops::{
-    inject_webp_icc, lossless_rotate_orientation, lossless_scrub_bytes, ScrubOptions,
-};
+use crate::media::format as media_format;
+use crate::media::hdr::ToneMapOperator;
+use crate::media::hdr_export::ExportColorSpace;
 use crate::media::mem_budget::{global_transcode_budget, precheck_image_header_64k};
-use crate::media::resize;
 use crate::media::thumb_policy::recommended_worker_threads;
 
 #[derive(Debug, Clone)]
@@ -386,7 +382,7 @@ pub fn convert_single_image(
     let precheck = match precheck_image_header_64k(&params.src_path) {
         Ok(p) => Some(p),
         Err(err) => {
-            if !src_ext.is_empty() && !crate::media::l3_host::codecs_for_decode(&src_ext, 0).is_empty() {
+            if crate::media::l3_host::has_decode_codec(&src_ext) {
                 None
             } else {
                 return Err(err);
@@ -406,7 +402,15 @@ pub fn convert_single_image(
 
     let (w, h, encoded_bytes, hdr_converted, source_hdr_kind, tone_map_used) =
         if target_fmt == "ultrahdr" {
-            encode_ultrahdr_export(&params.src_path, params, tone_map_op, exposure_ev, target_cs)?
+            encode_ultrahdr_export(
+                &params.src_path,
+                params,
+                tone_map_op,
+                exposure_ev,
+                target_cs,
+                rot_deg,
+                bg_rgb,
+            )?
         } else if let Some(fast) = precheck
             .map(|p| {
                 try_zero_decode_fast_path(
@@ -451,16 +455,25 @@ pub fn convert_single_image(
         .then(|| params.asset_id.as_deref().map(str::trim).filter(|s| !s.is_empty()))
         .flatten();
 
-    if let (Some(aid), Some(dbp)) = (overwrite_aid, db_path) {
-        precheck_overwrite_conflict(dbp, aid, &params.output_path)?;
-    }
-    write_part_atomic(&params.output_path, &encoded_bytes)?;
-
     let mut mutated_library = false;
     let same_file = paths_refer_to_same_file(&params.src_path, &params.output_path);
     if let (Some(aid), Some(dbp)) = (overwrite_aid, db_path) {
+        precheck_overwrite_conflict(dbp, aid, &params.output_path)?;
+        let backup_path = if params.output_path.is_file() {
+            let bp = unique_rollback_backup_path(&params.output_path);
+            fs::copy(&params.output_path, &bp)?;
+            Some(bp)
+        } else {
+            None
+        };
+        if let Err(write_err) = write_part_atomic(&params.output_path, &encoded_bytes) {
+            if let Some(bp) = backup_path {
+                let _ = fs::remove_file(bp);
+            }
+            return Err(write_err);
+        }
         let mtime_ms = file_mtime_ms(&params.output_path).unwrap_or_else(now_ms);
-        sync_overwritten_asset_db(
+        if let Err(db_err) = sync_overwritten_asset_db(
             dbp,
             aid,
             &params.output_path,
@@ -472,8 +485,24 @@ pub fn convert_single_image(
             mtime_ms,
             target_cs,
             target_fmt == "ultrahdr",
-        )?;
+        ) {
+            // DB 事务失败时回滚磁盘文件，防止覆盖模式下磁盘与数据库脱节
+            if let Some(bp) = backup_path {
+                if let Ok(orig) = fs::read(&bp) {
+                    let _ = write_part_atomic(&params.output_path, &orig);
+                }
+                let _ = fs::remove_file(bp);
+            } else {
+                let _ = fs::remove_file(&params.output_path);
+            }
+            return Err(db_err);
+        }
+        if let Some(bp) = backup_path {
+            let _ = fs::remove_file(bp);
+        }
         mutated_library = true;
+    } else {
+        write_part_atomic(&params.output_path, &encoded_bytes)?;
     }
 
     let removed_original_path = (params.overwrite_original && !same_file && params.src_path.is_file())
@@ -532,415 +561,13 @@ fn parse_tone_map(raw: &str) -> MiaoResult<ToneMapOperator> {
     }
 }
 
-fn effective_tone_map_label(op: ToneMapOperator, kind: HdrKind) -> &'static str {
-    match op {
-        ToneMapOperator::Auto => match kind {
-            HdrKind::SceneLinear => "agx",
-            HdrKind::DisplayPQ | HdrKind::DisplayHLG | HdrKind::GainMap => "bt2390",
-            HdrKind::None => "clamp",
-        },
-        ToneMapOperator::AgX => "agx",
-        ToneMapOperator::Bt2390 => "bt2390",
-        ToneMapOperator::Aces => "aces",
-        ToneMapOperator::FastReinhard => "reinhard",
-        ToneMapOperator::LinearClamp => "clamp",
-    }
-}
-
-struct DecodeOutcome {
-    pixels: ExportPixelBuffer,
-    hdr_converted: bool,
-    source_hdr_kind: String,
-    tone_map_used: Option<String>,
-}
-
-type ExportResultTuple = (u32, u32, Vec<u8>, bool, String, Option<String>);
-
-#[allow(clippy::too_many_arguments)]
-fn try_zero_decode_fast_path(
-    src_path: &Path,
-    src_fmt: ImageFormat,
-    target_fmt: &str,
-    target_cs: ExportColorSpace,
-    params: &ConvertSingleParams,
-    tone_map_op: ToneMapOperator,
-    exposure_ev: f32,
-    rot_deg: i32,
-) -> MiaoResult<Option<ExportResultTuple>> {
-    // 0) L3 `libjxl` JPEG ⇄ JXL 无损逐字节可逆重打包快车道（15%–22% 体积缩减）
-    if matches!(
-        (src_fmt, target_fmt),
-        (ImageFormat::Jpeg, "jxl") | (ImageFormat::Jxl, "jpg")
-    ) && target_cs == ExportColorSpace::Srgb
-        && params.max_edge == 0
-        && rot_deg == 0
-        && exposure_ev.abs() < 1e-4
-        && (params.lossless || target_fmt == "jpg")
-    {
-        let bytes = fs::read(src_path)?;
-        if let Some(Ok((repacked, _plugin_name))) = crate::media::l3_dispatch::try_transcode_lossless_via_l3(
-            &bytes,
-            src_fmt.ext(),
-            target_fmt,
-        ) {
-            let (w, h) = if src_fmt == ImageFormat::Jpeg {
-                decode::probe_fast_dimensions(ImageFormat::Jpeg, &bytes).unwrap_or((0, 0))
-            } else {
-                decode::probe_fast_dimensions(ImageFormat::Jpeg, &repacked).unwrap_or((0, 0))
-            };
-            return Ok(Some((w, h, repacked, false, "none".to_string(), Some("l3_jpeg_jxl_lossless".to_string()))));
-        }
-    }
-
-    let same_fmt = matches!(
-        (src_fmt, target_fmt),
-        (ImageFormat::Jpeg, "jpg") | (ImageFormat::Png, "png") | (ImageFormat::WebP, "webp")
-    );
-    if !same_fmt || target_cs != ExportColorSpace::Srgb || params.max_edge != 0 || exposure_ev.abs() >= 1e-4 {
-        return Ok(None);
-    }
-    let bytes = fs::read(src_path)?;
-    // UltraHDR JPEG → SDR JPEG 且 EV == 0 + Auto：若主图已是 sRGB，零重编码直剥 Gain Map
-    if src_fmt == ImageFormat::Jpeg && hdr::ultrahdr::probe_ultrahdr(&bytes).is_some() {
-        if !(params.hdr_to_sdr && tone_map_op == ToneMapOperator::Auto && rot_deg == 0) {
-            return Ok(None);
-        }
-        let primary = hdr::ultrahdr::extract_ultrahdr_primary_jpeg(&bytes).unwrap_or(&bytes);
-        let (icc, _) = crate::color_core::extract_jpeg_icc_and_exif_adobe_rgb(primary);
-        let is_srgb_base = icc.as_deref().is_none_or(crate::color_core::ColorCore::is_identity_srgb_icc);
-        if is_srgb_base && decode::extract_exif_orientation(ImageFormat::Jpeg, primary) == 1 {
-            let scrubbed = lossless_scrub_bytes(
-                ImageFormat::Jpeg,
-                primary,
-                ScrubOptions { keep_icc: true, strip_hdr: true, strip_privacy: params.strip_metadata },
-            )?;
-            let (w, h) = decode::probe_fast_dimensions(ImageFormat::Jpeg, &scrubbed).unwrap_or((0, 0));
-            return Ok(Some((
-                w,
-                h,
-                scrubbed,
-                true,
-                "gain_map".to_string(),
-                Some("sdr_base_lossless".to_string()),
-            )));
-        }
-        return Ok(None);
-    }
-
-    // 常规同格式无损清洗/无损旋转（非 HDR、且源非广色域 ICC）
-    let ext = media_format::lower_ext(src_path);
-    if hdr::probe_hdr_metadata(src_fmt, &ext, &bytes).is_some_and(|m| m.kind.is_hdr()) {
-        return Ok(None);
-    }
-    if !(params.strip_metadata || rot_deg != 0) {
-        return Ok(None);
-    }
-    // 仅在质量接近无损意图（无显式重压缩降质）或请求无损旋转时走零解码快车道
-    if target_fmt == "jpg" && rot_deg == 0 && params.quality < 95 {
-        return Ok(None);
-    }
-    if target_fmt == "webp" && !params.lossless && rot_deg == 0 {
-        return Ok(None);
-    }
-    let mut cur = bytes;
-    if params.strip_metadata {
-        cur = lossless_scrub_bytes(
-            src_fmt,
-            &cur,
-            ScrubOptions { keep_icc: true, strip_hdr: true, strip_privacy: true },
-        )?;
-    }
-    if rot_deg != 0 {
-        cur = lossless_rotate_orientation(src_fmt, &cur, rot_deg)?;
-    }
-    let (w, h) = decode::probe_fast_dimensions(src_fmt, &cur).unwrap_or((0, 0));
-    Ok(Some((w, h, cur, false, "none".to_string(), None)))
-}
-
-fn encode_ultrahdr_export(
-    src_path: &Path,
-    params: &ConvertSingleParams,
-    tone_map_op: ToneMapOperator,
-    exposure_ev: f32,
-    target_cs: ExportColorSpace,
-) -> MiaoResult<ExportResultTuple> {
-    if target_cs == ExportColorSpace::Cmyk {
-        return Err(MiaoError::InvalidArgs("UltraHDR JPEG 仅支持 sRGB 或 Display P3 基图色域".into()));
-    }
-    let router = crate::media::Router::new(std::env::temp_dir().join("miaopic-uhdr-export"));
-    let mut hdr_img = router.decode_hdr_preview(src_path, params.max_edge, false)?;
-    if params.max_edge > 0 {
-        hdr_img = hdr_img.resize_max_edge(params.max_edge)?;
-    }
-    let sdr_buf = hdr_to_sdr_export_pixels(&hdr_img, tone_map_op, exposure_ev, target_cs)?;
-    let sdr_img = DecodedImage::new(sdr_buf.width, sdr_buf.height, sdr_buf.pixels)?;
-    let icc = target_cs.icc_bytes();
-    let encoded = hdr::ultrahdr_encode::encode_ultrahdr_jpeg(
-        &hdr_img,
-        &sdr_img,
-        params.quality.clamp(1, 100),
-        (!icc.is_empty()).then_some(icc.as_slice()),
-        target_cs == ExportColorSpace::DisplayP3,
-    )?;
-    Ok((
-        hdr_img.width,
-        hdr_img.height,
-        encoded,
-        false,
-        hdr_img.kind.as_db_str().to_string(),
-        Some("ultrahdr_gainmap".to_string()),
-    ))
-}
-
-fn outcome_from_hdr(
-    hdr_img: HdrLinearImage,
-    hdr_to_sdr: bool,
-    tone_map_op: ToneMapOperator,
-    exposure_ev: f32,
-    target_cs: ExportColorSpace,
-) -> MiaoResult<DecodeOutcome> {
-    let kind = hdr_img.kind;
-    let apply_tm = hdr_to_sdr && kind.is_hdr();
-    let pixels = hdr_to_sdr_export_pixels(
-        &hdr_img,
-        if apply_tm { tone_map_op } else { ToneMapOperator::LinearClamp },
-        if apply_tm { exposure_ev } else { 0.0 },
-        target_cs,
-    )?;
-    Ok(DecodeOutcome {
-        pixels,
-        hdr_converted: apply_tm,
-        source_hdr_kind: kind.as_db_str().to_string(),
-        tone_map_used: apply_tm.then(|| effective_tone_map_label(tone_map_op, kind).to_string()),
-    })
-}
-
-fn decode_source_for_export(
-    src_path: &Path,
-    hdr_to_sdr: bool,
-    tone_map_op: ToneMapOperator,
-    exposure_ev: f32,
-    target_cs: ExportColorSpace,
-) -> MiaoResult<DecodeOutcome> {
-    let probe = decode::read_probe(src_path)?;
-    if probe.is_empty() {
-        return Err(MiaoError::DecodeFailed("源文件为空".into()));
-    }
-    let ext = media_format::lower_ext(src_path);
-    let fmt = match media_format::detect_format(src_path, &probe) {
-        Ok(f) => f,
-        Err(detect_err) => {
-            if !ext.is_empty() && !crate::media::l3_host::codecs_for_decode(&ext, 0).is_empty() {
-                let bytes = fs::read(src_path)?;
-                if let Some(Ok((decoded, _, _, icc))) = crate::media::l3_dispatch::try_decode_srgb8_with_icc(
-                    ImageFormat::Png,
-                    Some(&ext),
-                    &bytes,
-                    None,
-                    tone_map_op,
-                ) {
-                    return Ok(DecodeOutcome {
-                        pixels: convert_sdr_to_export_color_space(decoded, icc.as_deref(), target_cs)?,
-                        hdr_converted: false,
-                        source_hdr_kind: "none".to_string(),
-                        tone_map_used: None,
-                    });
-                }
-            }
-            return Err(detect_err);
-        }
-    };
-
-    if fmt == ImageFormat::PsdRgb8 {
-        let psd_out = crate::media::psd::decode_file(src_path)
-            .map_err(|e| MiaoError::DecodeFailed(format!("PSD 解码失败: {e}")))?;
-        return Ok(DecodeOutcome {
-            pixels: convert_sdr_to_export_color_space(psd_out.image, None, target_cs)?,
-            hdr_converted: false,
-            source_hdr_kind: "none".to_string(),
-            tone_map_used: None,
-        });
-    }
-
-    let bytes = fs::read(src_path)?;
-    if bytes.is_empty() {
-        return Err(MiaoError::DecodeFailed("源文件为空".into()));
-    }
-    let hdr_meta = hdr::probe_hdr_metadata(fmt, &ext, &bytes);
-
-    if hdr_to_sdr {
-        if fmt == ImageFormat::Jpeg && hdr::ultrahdr::probe_ultrahdr(&bytes).is_some() {
-            // Step 1：Gain Map HDR 且未调曝光（EV==0, Auto）时优先直出内嵌原生 SDR Base + ICC 归一化
-            if exposure_ev.abs() < 1e-4 && tone_map_op == ToneMapOperator::Auto {
-                let (base_raw, base_icc) = hdr::ultrahdr::decode_ultrahdr_sdr_base_with_icc(&bytes, true)?;
-                let oriented = decode::apply_exif_orientation(
-                    base_raw,
-                    decode::extract_exif_orientation(ImageFormat::Jpeg, &bytes),
-                );
-                let pixels = convert_sdr_to_export_color_space(oriented, base_icc.as_deref(), target_cs)?;
-                return Ok(DecodeOutcome {
-                    pixels,
-                    hdr_converted: true,
-                    source_hdr_kind: "gain_map".to_string(),
-                    tone_map_used: Some("sdr_base_extract".to_string()),
-                });
-            }
-            if let Ok(Some(hdr_img)) = hdr::ultrahdr::decode_ultrahdr_linear_scaled(&bytes, 1.0, u32::MAX) {
-                if hdr_img.kind.is_hdr() {
-                    return outcome_from_hdr(hdr_img, true, tone_map_op, exposure_ev, target_cs);
-                }
-            }
-        }
-        if let Ok(Some(hdr_img)) = hdr::decode_hdr_linear_tier1(fmt, &bytes) {
-            if hdr_img.kind.is_hdr() {
-                return outcome_from_hdr(hdr_img, true, tone_map_op, exposure_ev, target_cs);
-            }
-        }
-        if matches!(fmt, ImageFormat::Avif | ImageFormat::Heif | ImageFormat::Jxl | ImageFormat::CameraRaw)
-            && (hdr_meta.as_ref().is_some_and(|m| m.kind.is_hdr()) || fmt == ImageFormat::CameraRaw)
-        {
-            let req_caps = if fmt == ImageFormat::CameraRaw {
-                miaopic_codec_abi::caps::RAW_LINEAR_16BIT
-            } else {
-                0
-            };
-            if let Some(Ok(hdr_img)) = crate::media::l3_dispatch::try_decode_hdr_linear(&ext, &bytes, 0, req_caps) {
-                return outcome_from_hdr(hdr_img, true, tone_map_op, exposure_ev, target_cs);
-            }
-        }
-    }
-
-    match decode::decode_raw_with_icc(fmt, &bytes, crate::media::thumb_policy::ThumbTier::Quality, None) {
-        Ok((decoded, _, _, icc)) => Ok(DecodeOutcome {
-            pixels: convert_sdr_to_export_color_space(decoded, icc.as_deref(), target_cs)?,
-            hdr_converted: false,
-            source_hdr_kind: hdr_meta.map(|m| m.kind.as_db_str().to_string()).unwrap_or_else(|| "none".into()),
-            tone_map_used: None,
-        }),
-        Err(tier1_err) => Err(MiaoError::DecodeFailed(format!(
-            "解码失败（若为 AVIF/HEIC/JXL/RAW 请先安装对应 L3 原生编解码插件）: {tier1_err}"
-        ))),
-    }
-}
-
-fn resize_and_rotate_export_buf(
-    buf: ExportPixelBuffer,
-    max_edge: u32,
-    rot_deg: i32,
-) -> MiaoResult<ExportPixelBuffer> {
-    let mut img = DecodedImage::new(buf.width, buf.height, buf.pixels)?;
-    if max_edge > 0 {
-        img = resize::fit_and_resize(img, max_edge)?;
-    }
-    if rot_deg != 0 {
-        let orient = match rot_deg {
-            90 => 6,
-            180 => 3,
-            270 => 8,
-            _ => 1,
-        };
-        img = decode::apply_exif_orientation(img, orient);
-    }
-    Ok(ExportPixelBuffer {
-        width: img.width,
-        height: img.height,
-        color_space: buf.color_space,
-        pixels: img.rgba,
-    })
-}
-
-fn flatten_rgba_to_rgb(rgba: &[u8], w: u32, h: u32, bg: [u8; 3]) -> Vec<u8> {
-    let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-    let (bg_r, bg_g, bg_b) = (u16::from(bg[0]), u16::from(bg[1]), u16::from(bg[2]));
-    for px in rgba.chunks_exact(4) {
-        let a = u16::from(px[3]);
-        let inv = 255 - a;
-        rgb.push(((u16::from(px[0]) * a + bg_r * inv) / 255) as u8);
-        rgb.push(((u16::from(px[1]) * a + bg_g * inv) / 255) as u8);
-        rgb.push(((u16::from(px[2]) * a + bg_b * inv) / 255) as u8);
-    }
-    rgb
-}
-
-fn encode_export_buffer(
-    buf: &ExportPixelBuffer,
-    fmt: &str,
-    quality: u8,
-    lossless: bool,
-    bg_rgb: [u8; 3],
-) -> MiaoResult<Vec<u8>> {
-    let (w, h, pixels, cs) = (buf.width, buf.height, buf.pixels.as_slice(), buf.color_space);
-    if cs == ExportColorSpace::Cmyk && !matches!(fmt, "jpg" | "tiff") {
-        return Err(MiaoError::InvalidArgs(format!(
-            "导出 CMYK 色域仅支持 JPEG (.jpg) 与 TIFF (.tiff)，当前目标格式为 .{fmt}"
-        )));
-    }
-    let mut out = Vec::new();
-    match fmt {
-        "png" => return encode_clean_png(pixels, w, h, cs),
-        "jpg" => {
-            if cs != ExportColorSpace::Cmyk {
-                let icc = cs.icc_bytes();
-                let icc_opt = (!icc.is_empty()).then_some(icc.as_slice());
-                if let Some(Ok((l3_bytes, _, _))) = crate::media::l3_dispatch::try_encode_rgba8_via_l3(
-                    pixels, w, h, "jpg", quality, lossless, icc_opt,
-                ) {
-                    return Ok(l3_bytes);
-                }
-            }
-            return encode_clean_jpeg(pixels, w, h, quality, bg_rgb, cs);
-        }
-        "webp" => {
-            let icc = cs.icc_bytes();
-            let icc_opt = (!icc.is_empty()).then_some(icc.as_slice());
-            if !lossless {
-                if let Some(Ok((l3_bytes, _, _))) = crate::media::l3_dispatch::try_encode_rgba8_via_l3(
-                    pixels, w, h, "webp", quality, false, icc_opt,
-                ) {
-                    return Ok(if cs == ExportColorSpace::DisplayP3 {
-                        inject_webp_icc(&l3_bytes, &icc, w, h)
-                    } else {
-                        l3_bytes
-                    });
-                }
-            }
-            let enc = webp::Encoder::from_rgba(pixels, w, h);
-            let raw = if lossless {
-                enc.encode_lossless().to_vec()
-            } else {
-                enc.encode(f32::from(quality)).to_vec()
-            };
-            return Ok(if cs == ExportColorSpace::DisplayP3 {
-                inject_webp_icc(&raw, &icc, w, h)
-            } else {
-                raw
-            });
-        }
-        "bmp" => {
-            let rgb = flatten_rgba_to_rgb(pixels, w, h, bg_rgb);
-            image::codecs::bmp::BmpEncoder::new(&mut out)
-                .encode(&rgb, w, h, ColorType::Rgb8.into())
-                .map_err(|e| MiaoError::DecodeFailed(format!("BMP 编码失败: {e}")))?;
-        }
-        "tiff" => return encode_clean_tiff(pixels, w, h, cs),
-        "gif" => image::codecs::gif::GifEncoder::new(&mut out)
-            .encode(pixels, w, h, ColorType::Rgba8.into())
-            .map_err(|e| MiaoError::DecodeFailed(format!("GIF 编码失败: {e}")))?,
-        "avif" | "heic" | "jxl" | "ico" => {
-            let icc = cs.icc_bytes();
-            let icc_opt = (!icc.is_empty()).then_some(icc.as_slice());
-            if let Some(Ok((l3_bytes, _, _))) = crate::media::l3_dispatch::try_encode_rgba8_via_l3(
-                pixels, w, h, fmt, quality, lossless, icc_opt,
-            ) {
-                return Ok(l3_bytes);
-            }
-            return Err(MiaoError::UnsupportedFormat(format!(
-                "输出 .{fmt} 格式需要安装对应 L3 原生编解码插件（codecs-l3）"
-            )));
-        }
-        other => return Err(MiaoError::UnsupportedFormat(format!("不支持的导出格式: {other}"))),
-    }
-    Ok(out)
+fn unique_rollback_backup_path(target: &Path) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let mut os = target.as_os_str().to_os_string();
+    os.push(format!(".miaobak.{pid}.{seq}"));
+    PathBuf::from(os)
 }
 
 fn sanitize_filename_stem(raw: &str) -> String {
@@ -973,7 +600,7 @@ fn extract_original_stem(display_file_name: &str, fallback_src: &Path) -> String
 
 fn is_known_image_ext(ext: &str) -> bool {
     let e = ext.to_ascii_lowercase();
-    e == "ico" || media_format::format_from_ext(&e).is_some() || media_format::is_tier2_ext(&e)
+    e == "ico" || media_format::format_from_ext(&e).is_some()
 }
 
 #[allow(clippy::too_many_arguments)]

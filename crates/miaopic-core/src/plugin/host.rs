@@ -154,13 +154,13 @@ impl Watchdog {
         if self.cancelled.load(Ordering::Acquire)
             || self.cancel_token.as_ref().is_some_and(|t| t.load(Ordering::Relaxed))
         {
-            return Some(MiaoError::Unknown(format!(
+            return Some(MiaoError::Cancelled(format!(
                 "已中止插件 {} 的动作 {}",
                 self.plugin_id, self.action_id
             )));
         }
         if self.timed_out.load(Ordering::Acquire) || Instant::now() >= self.deadline {
-            return Some(MiaoError::Unknown(format!(
+            return Some(MiaoError::PluginTimeout(format!(
                 "插件 {} 执行动作 {} 超时熔断（>{}ms），已强杀隔离进程树",
                 self.plugin_id,
                 self.action_id,
@@ -252,24 +252,6 @@ pub fn run_plugin_action(
         opts.settings.clone()
     };
 
-    // 1. 发送初始动作调用请求（id = 1）
-    const ROOT_REQ_ID: u64 = 1;
-    let params = ActionRunParams {
-        plugin_id: plugin.manifest.id.clone(),
-        action_id: action_id.to_string(),
-        asset_ids: asset_ids.to_vec(),
-        placement: opts.placement.clone(),
-        current_folder_id: opts.current_folder_id.clone(),
-        settings: resolved_settings,
-        options: opts.extra_options.clone(),
-    };
-    let req = RpcRequest::new(
-        ROOT_REQ_ID,
-        "action.run",
-        serde_json::to_value(params).map_err(|e| MiaoError::Unknown(e.to_string()))?,
-    );
-    write_ndjson_line(&mut child_stdin, &req).map_err(|e| watchdog.abort_error().unwrap_or(e))?;
-
     let rpc_ctx = HostRpcContext::new(
         &plugin.manifest,
         &plugin.plugin_dir,
@@ -279,82 +261,108 @@ pub fn run_plugin_action(
     )
     .with_official(plugin.official);
 
-    let mut final_result: Option<ActionRunResult> = None;
+    // 将请求发送与双向 JSON-RPC 消息泵收拢到闭包中，确保所有早期 Err 路径都统一走收尾：
+    // 强杀子进程树 + 断开通道 + join stdout/stderr 读写线程（绝不泄漏/分离线程）。
+    let pump_result: MiaoResult<Option<ActionRunResult>> = (|| {
+        // 1. 发送初始动作调用请求（id = 1）
+        const ROOT_REQ_ID: u64 = 1;
+        let params = ActionRunParams {
+            plugin_id: plugin.manifest.id.clone(),
+            action_id: action_id.to_string(),
+            asset_ids: asset_ids.to_vec(),
+            placement: opts.placement.clone(),
+            current_folder_id: opts.current_folder_id.clone(),
+            settings: resolved_settings,
+            options: opts.extra_options.clone(),
+        };
+        let req = RpcRequest::new(
+            ROOT_REQ_ID,
+            "action.run",
+            serde_json::to_value(params).map_err(|e| MiaoError::Unknown(e.to_string()))?,
+        );
+        write_ndjson_line(&mut child_stdin, &req).map_err(|e| watchdog.abort_error().unwrap_or(e))?;
 
-    // 2. 双向 JSON-RPC 消息泵
-    loop {
-        if let Some(err) = watchdog.abort_error() {
-            guard.terminate_now();
-            return Err(err);
-        }
-        let Some(remaining) = watchdog.deadline.checked_duration_since(Instant::now()) else {
-            guard.terminate_now();
-            return Err(watchdog.abort_error().unwrap_or_else(|| MiaoError::Unknown("超时".into())));
-        };
-        let slice = if opts.cancel_token.is_some() {
-            remaining.min(Duration::from_millis(CANCEL_POLL_MS))
-        } else {
-            remaining
-        };
-        let ev = match rx.recv_timeout(slice) {
-            Ok(e) => e,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => PipeEvent::Eof,
-        };
-
-        match ev {
-            PipeEvent::Line(raw_line) => {
-                let msg = parse_inbound_message(&raw_line).map_err(|e| {
-                    guard.terminate_now();
-                    MiaoError::Unknown(format!("插件 {} 返回非法 JSON-RPC 帧: {e}", plugin.manifest.id))
-                })?;
-                match msg {
-                    InboundRpcMessage::Request(host_req) => {
-                        let resp = dispatch_host_rpc(&rpc_ctx, &host_req);
-                        write_ndjson_line(&mut child_stdin, &resp)
-                            .map_err(|e| watchdog.abort_error().unwrap_or(e))?;
-                    }
-                    InboundRpcMessage::Notification(n) => {
-                        dispatch_host_notification(&plugin.manifest.id, &n.method, &n.params, opts);
-                    }
-                    InboundRpcMessage::Response(resp) if resp.id == ROOT_REQ_ID => {
-                        if let Some(err) = resp.error {
-                            guard.terminate_now();
-                            return Err(MiaoError::Unknown(format!(
-                                "插件 {} 返回错误 ({}): {}",
-                                plugin.manifest.id, err.code, err.message
-                            )));
-                        }
-                        let mut parsed: ActionRunResult =
-                            serde_json::from_value(resp.result.unwrap_or(Value::Null)).map_err(|e| {
-                                MiaoError::Unknown(format!("插件 {} 返回结果格式异常: {e}", plugin.manifest.id))
-                            })?;
-                        parsed.refresh_inspector |= rpc_ctx.mutated_meta.get();
-                        parsed.refresh_library |= rpc_ctx.mutated_library.get();
-                        final_result = Some(parsed);
-                        break;
-                    }
-                    InboundRpcMessage::Response(_) => {}
-                }
+        // 2. 双向 JSON-RPC 消息泵
+        loop {
+            if let Some(err) = watchdog.abort_error() {
+                return Err(err);
             }
-            PipeEvent::IoErr(msg) => {
-                guard.terminate_now();
+            let Some(remaining) = watchdog.deadline.checked_duration_since(Instant::now()) else {
                 return Err(watchdog.abort_error().unwrap_or_else(|| {
-                    MiaoError::Unknown(format!("插件 {} 通信管道异常: {msg}", plugin.manifest.id))
+                    MiaoError::PluginTimeout(format!(
+                        "插件 {} 执行动作 {} 超时熔断（>{}ms），已强杀隔离进程树",
+                        plugin.manifest.id,
+                        action_id,
+                        effective_timeout.as_millis()
+                    ))
                 }));
-            }
-            PipeEvent::Eof => break,
-        }
-    }
+            };
+            let slice = if opts.cancel_token.is_some() {
+                remaining.min(Duration::from_millis(CANCEL_POLL_MS))
+            } else {
+                remaining
+            };
+            let ev = match rx.recv_timeout(slice) {
+                Ok(e) => e,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => PipeEvent::Eof,
+            };
 
-    // 3. 优雅关闭 stdin，等待短暂退出，超时后立即终止整棵 Job Object 进程树再 join 管道线程
+            match ev {
+                PipeEvent::Line(raw_line) => {
+                    let msg = parse_inbound_message(&raw_line).map_err(|e| {
+                        MiaoError::Unknown(format!("插件 {} 返回非法 JSON-RPC 帧: {e}", plugin.manifest.id))
+                    })?;
+                    match msg {
+                        InboundRpcMessage::Request(host_req) => {
+                            let resp = dispatch_host_rpc(&rpc_ctx, &host_req);
+                            write_ndjson_line(&mut child_stdin, &resp)
+                                .map_err(|e| watchdog.abort_error().unwrap_or(e))?;
+                        }
+                        InboundRpcMessage::Notification(n) => {
+                            dispatch_host_notification(&plugin.manifest.id, &n.method, &n.params, opts);
+                        }
+                        InboundRpcMessage::Response(resp) if resp.id == ROOT_REQ_ID => {
+                            if let Some(err) = resp.error {
+                                return Err(MiaoError::Unknown(format!(
+                                    "插件 {} 返回错误 ({}): {}",
+                                    plugin.manifest.id, err.code, err.message
+                                )));
+                            }
+                            let mut parsed: ActionRunResult =
+                                serde_json::from_value(resp.result.unwrap_or(Value::Null)).map_err(|e| {
+                                    MiaoError::Unknown(format!("插件 {} 返回结果格式异常: {e}", plugin.manifest.id))
+                                })?;
+                            parsed.refresh_inspector |= rpc_ctx.mutated_meta.get();
+                            parsed.refresh_library |= rpc_ctx.mutated_library.get();
+                            return Ok(Some(parsed));
+                        }
+                        InboundRpcMessage::Response(_) => {}
+                    }
+                }
+                PipeEvent::IoErr(msg) => {
+                    return Err(watchdog.abort_error().unwrap_or_else(|| {
+                        MiaoError::Unknown(format!("插件 {} 通信管道异常: {msg}", plugin.manifest.id))
+                    }));
+                }
+                PipeEvent::Eof => return Ok(None),
+            }
+        }
+    })();
+
+    // 3. 统一关闭 stdin、按需等待短暂退出、强杀整棵 Job Object 进程树并 join 管道线程
     drop(child_stdin);
-    let exit_status = wait_short_exit(&shared_child, Duration::from_millis(300));
+    let exit_status = if pump_result.is_ok() {
+        wait_short_exit(&shared_child, Duration::from_millis(300))
+    } else {
+        None
+    };
     guard.terminate_now();
     drop(rx);
     let stderr_text = stderr_handle.join().unwrap_or_default();
     let _ = stdout_handle.join();
 
+    let final_result = pump_result?;
     if let Some(res) = final_result {
         return Ok(res);
     }
@@ -604,5 +612,41 @@ mod host_log_tests {
         assert_eq!(captured[0], ("warn".to_string(), "line1 line2  ok".to_string()));
         assert_eq!(captured[1].0, "info");
         assert_eq!(captured[1].1.chars().count(), MAX_PLUGIN_LOG_CHARS);
+    }
+
+    #[test]
+    fn watchdog_abort_error_maps_cancel_and_timeout_to_typed_errors() {
+        let cancel_tok = Arc::new(AtomicBool::new(false));
+        let wd_cancel = Watchdog {
+            done: Arc::new(AtomicBool::new(true)),
+            timed_out: Arc::new(AtomicBool::new(false)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            cancel_token: Some(Arc::clone(&cancel_tok)),
+            deadline: Instant::now() + Duration::from_secs(60),
+            effective_timeout: Duration::from_secs(60),
+            plugin_id: "demo.plugin".into(),
+            action_id: "run".into(),
+            handle: None,
+        };
+        assert!(wd_cancel.abort_error().is_none());
+        cancel_tok.store(true, Ordering::Relaxed);
+        let cancel_err = wd_cancel.abort_error().expect("取消应返回错误");
+        assert!(matches!(cancel_err, MiaoError::Cancelled(_)));
+        assert_eq!(cancel_err.code(), crate::error::ERR_CANCELLED);
+
+        let wd_timeout = Watchdog {
+            done: Arc::new(AtomicBool::new(true)),
+            timed_out: Arc::new(AtomicBool::new(true)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            cancel_token: None,
+            deadline: Instant::now(),
+            effective_timeout: Duration::from_millis(250),
+            plugin_id: "demo.plugin".into(),
+            action_id: "hang".into(),
+            handle: None,
+        };
+        let timeout_err = wd_timeout.abort_error().expect("超时应返回错误");
+        assert!(matches!(timeout_err, MiaoError::PluginTimeout(_)));
+        assert_eq!(timeout_err.code(), crate::error::ERR_PLUGIN_TIMEOUT);
     }
 }

@@ -107,7 +107,6 @@ fn plugin_summary_json(p: &DiscoveredPlugin, db_path: Option<&Path>) -> Value {
         "metaLabels": p.manifest.meta_labels,
         "permissions": p.manifest.permissions,
         "actions": p.manifest.contributes.actions,
-        "formats": p.manifest.contributes.formats,
         "inspectorPanels": p.manifest.contributes.inspector_panels,
         "settings": p.manifest.contributes.settings,
         "settingValues": setting_values,

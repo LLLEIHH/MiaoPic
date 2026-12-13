@@ -1,10 +1,13 @@
 //! 64-bit 感知哈希（9×8 面积平均降采样 dHash）计算与相似图片反查。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use rayon::prelude::*;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::db::asset_ctx::join_root_rel;
+use crate::db::pool;
+use crate::db::util::with_savepoint;
 use crate::error::{MiaoError, MiaoResult};
 use crate::media::cache::CacheStore;
 use crate::media::decode::{self, DecodedImage};
@@ -139,40 +142,22 @@ pub(crate) fn decode_for_hash(
         .flatten()
 }
 
-fn ensure_asset_phash(
-    conn: &Connection,
-    cache: &CacheStore,
-    id: &str,
-    existing: Option<i64>,
-    file_hash: &str,
-    abs_path: &Path,
-    persist: bool,
-) -> Option<i64> {
-    if existing.is_some() {
-        return existing;
-    }
-    let h = compute_dhash64(&decode_for_hash(cache, file_hash, abs_path)?);
-    if persist {
-        let _ = conn.execute("UPDATE assets SET phash = ?1 WHERE id = ?2", params![h, id]);
-    }
-    Some(h)
+struct SimilarCandidates {
+    target_name: String,
+    target_file_hash: String,
+    target_phash: Option<i64>,
+    target_abs_path: PathBuf,
+    hashed: Vec<(String, i64)>,
+    unhashed: Vec<(String, String, PathBuf)>,
 }
 
-/// 基于 64-bit 感知哈希反查相似图片（按汉明距离升序返回）。
-pub fn find_similar_assets(
-    conn: &Connection,
-    cache_root: &Path,
-    target_id: &str,
-    max_distance: u32,
-    limit: usize,
-    persist_hashes: bool,
-) -> MiaoResult<SimilarAssetsReport> {
-    let max_dist = if max_distance == 0 { 16 } else { max_distance.min(32) };
-    let cap = if limit == 0 { 60 } else { limit.min(300) };
-    let cache = CacheStore::new(cache_root);
-
-    let Some((target_name, t_hash, t_phash, t_root, t_rel)): Option<(
-        String, String, Option<i64>, String, String,
+fn load_similar_candidates(conn: &Connection, target_id: &str) -> MiaoResult<SimilarCandidates> {
+    let Some((target_name, target_file_hash, target_phash, t_root, t_rel)): Option<(
+        String,
+        String,
+        Option<i64>,
+        String,
+        String,
     )> = conn
         .query_row(
             "SELECT a.file_name, a.file_hash, a.phash, r.root_path, a.rel_path
@@ -186,41 +171,17 @@ pub fn find_similar_assets(
         return Err(MiaoError::AssetNotFound("目标素材不存在或已离线".into()));
     };
 
-    let Some(target_bits) = ensure_asset_phash(
-        conn,
-        &cache,
-        target_id,
-        t_phash,
-        &t_hash,
-        &join_root_rel(&t_root, &t_rel),
-        persist_hashes,
-    ) else {
-        return Err(MiaoError::DecodeFailed("无法解码目标图片以计算感知哈希".into()));
-    };
-
-    let mut scored: Vec<(u32, String)> = vec![(0, target_id.to_string())];
-    let target_u64 = target_bits as u64;
-
-    // 1) 全库已计算 phash 候选集直接 64-bit XOR 汉明距离扫描
-    {
-        let mut stmt = conn.prepare(
+    let hashed: Vec<(String, i64)> = conn
+        .prepare(
             "SELECT a.id, a.phash FROM assets a JOIN library_roots r ON r.id = a.root_id
              WHERE a.is_trashed = 0 AND a.is_offline = 0 AND r.is_offline = 0
                AND a.phash IS NOT NULL AND a.id != ?1",
-        )?;
-        for (id, bits) in stmt
-            .query_map(params![target_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
-            .flatten()
-        {
-            let dist = (target_u64 ^ (bits as u64)).count_ones();
-            if dist <= max_dist {
-                scored.push((dist, id));
-            }
-        }
-    }
+        )?
+        .query_map(params![target_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+        .flatten()
+        .collect();
 
-    // 2) 对未生成 phash 的最新 400 张素材按需现算并可选回写
-    let unhashed: Vec<(String, String, String, String)> = conn
+    let unhashed: Vec<(String, String, PathBuf)> = conn
         .prepare(
             "SELECT a.id, a.file_hash, r.root_path, a.rel_path
              FROM assets a JOIN library_roots r ON r.id = a.root_id
@@ -228,26 +189,134 @@ pub fn find_similar_assets(
                AND a.phash IS NULL AND a.id != ?1
              ORDER BY a.imported_at DESC LIMIT 400",
         )?
-        .query_map(params![target_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .query_map(params![target_id], |r| {
+            let (rp, rel): (String, String) = (r.get(2)?, r.get(3)?);
+            Ok((r.get(0)?, r.get(1)?, join_root_rel(&rp, &rel)))
+        })?
         .flatten()
         .collect();
 
-    for (id, fhash, rp, rel) in &unhashed {
-        if let Some(bits) =
-            ensure_asset_phash(conn, &cache, id, None, fhash, &join_root_rel(rp, rel), persist_hashes)
-        {
-            let dist = (target_u64 ^ (bits as u64)).count_ones();
+    Ok(SimilarCandidates {
+        target_name,
+        target_file_hash,
+        target_phash,
+        target_abs_path: join_root_rel(&t_root, &t_rel),
+        hashed,
+        unhashed,
+    })
+}
+
+fn compute_similar_report(
+    candidates: SimilarCandidates,
+    cache_root: &Path,
+    target_id: &str,
+    max_distance: u32,
+    limit: usize,
+) -> MiaoResult<(SimilarAssetsReport, Vec<(String, i64)>)> {
+    let max_dist = if max_distance == 0 { 16 } else { max_distance.min(32) };
+    let cap = if limit == 0 { 60 } else { limit.min(300) };
+    let cache = CacheStore::new(cache_root);
+    let mut newly_computed = Vec::new();
+
+    let target_bits = match candidates.target_phash {
+        Some(bits) => bits,
+        None => {
+            let Some(img) = decode_for_hash(&cache, &candidates.target_file_hash, &candidates.target_abs_path)
+            else {
+                return Err(MiaoError::DecodeFailed("无法解码目标图片以计算感知哈希".into()));
+            };
+            let bits = compute_dhash64(&img);
+            newly_computed.push((target_id.to_string(), bits));
+            bits
+        }
+    };
+
+    let target_u64 = target_bits as u64;
+    let mut scored: Vec<(u32, String)> = vec![(0, target_id.to_string())];
+
+    for (id, bits) in candidates.hashed {
+        let dist = (target_u64 ^ (bits as u64)).count_ones();
+        if dist <= max_dist {
+            scored.push((dist, id));
+        }
+    }
+
+    // 锁外 Rayon 并行计算未生成 phash 的最新 400 张素材
+    if !candidates.unhashed.is_empty() {
+        let computed: Vec<(String, i64)> = candidates
+            .unhashed
+            .into_par_iter()
+            .filter_map(|(id, fhash, abs_path)| {
+                let img = decode_for_hash(&cache, &fhash, &abs_path)?;
+                Some((id, compute_dhash64(&img)))
+            })
+            .collect();
+        for (id, bits) in &computed {
+            let dist = (target_u64 ^ (*bits as u64)).count_ones();
             if dist <= max_dist {
                 scored.push((dist, id.clone()));
             }
         }
+        newly_computed.extend(computed);
     }
 
     scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     scored.truncate(cap);
-    Ok(SimilarAssetsReport {
-        target_id: target_id.to_string(),
-        target_name,
-        asset_ids: scored.into_iter().map(|(_, id)| id).collect(),
-    })
+    Ok((
+        SimilarAssetsReport {
+            target_id: target_id.to_string(),
+            target_name: candidates.target_name,
+            asset_ids: scored.into_iter().map(|(_, id)| id).collect(),
+        },
+        newly_computed,
+    ))
+}
+
+fn persist_phashes(conn: &Connection, computed: &[(String, i64)]) -> MiaoResult<()> {
+    let mut upd = conn.prepare_cached("UPDATE assets SET phash = ?1 WHERE id = ?2")?;
+    for (id, h) in computed {
+        upd.execute(params![h, id])?;
+    }
+    Ok(())
+}
+
+/// 基于 64-bit 感知哈希反查相似图片（按汉明距离升序返回，并行现算并单次合批回写）。
+pub fn find_similar_assets(
+    conn: &Connection,
+    cache_root: &Path,
+    target_id: &str,
+    max_distance: u32,
+    limit: usize,
+    persist_hashes: bool,
+) -> MiaoResult<SimilarAssetsReport> {
+    let candidates = load_similar_candidates(conn, target_id)?;
+    let (report, newly_computed) =
+        compute_similar_report(candidates, cache_root, target_id, max_distance, limit)?;
+    if persist_hashes && !newly_computed.is_empty() {
+        let _ = with_savepoint(conn, "sp_similar_phash", || persist_phashes(conn, &newly_computed));
+    }
+    Ok(report)
+}
+
+/// 连接池版本：短 RO 读取候选集 → 零 DB 锁 Rayon 并行补算缺失 phash → 单次短 RW 事务合批回写。
+pub fn find_similar_assets_pooled(
+    db_path: &Path,
+    cache_root: &Path,
+    target_id: &str,
+    max_distance: u32,
+    limit: usize,
+    persist_hashes: bool,
+) -> MiaoResult<SimilarAssetsReport> {
+    let candidates = pool::with_ro(db_path, |db| load_similar_candidates(db.conn(), target_id))?;
+    let (report, newly_computed) =
+        compute_similar_report(candidates, cache_root, target_id, max_distance, limit)?;
+    if persist_hashes && !newly_computed.is_empty() {
+        let _ = pool::with_rw(db_path, |db| {
+            let tx = db.conn_mut().transaction()?;
+            persist_phashes(&tx, &newly_computed)?;
+            tx.commit()?;
+            Ok(())
+        });
+    }
+    Ok(report)
 }

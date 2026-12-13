@@ -5,6 +5,7 @@ use std::path::Path;
 use miaopic_core::board;
 use miaopic_core::db::conn::{Db, OpenMode};
 use miaopic_core::db::migrate;
+use miaopic_core::db::pool;
 use miaopic_core::db::query::{self, AssetQuery, SortField, SortOrder, TagMatchMode};
 use miaopic_core::db::roots;
 use miaopic_core::db::subfolder_previews;
@@ -14,7 +15,7 @@ use miaopic_core::error::MiaoError;
 
 use crate::error::{MiaoFfiErrorCode, MiaoFfiResult};
 pub(crate) use crate::ffi_util::{json_ok, opt_cstr, req_cstr};
-use crate::ffi_util::{parse_opt_req, ro_json_op, rw_json_op};
+use crate::ffi_util::{core_result_json, parse_opt_req, ro_json_op, rw_json_op};
 use crate::library_dto::*;
 use crate::runtime::MiaoEngineHandle;
 use crate::search_ops;
@@ -73,6 +74,8 @@ pub(crate) fn close_library_sync(
         let _ = eng.import_tasks().cancel_all();
         let _ = eng.stop_all_watchers();
     }
+    crate::board_ops::prune_board_patch_seq_for_db(db_path);
+    search_ops::evict_smart_folder_cache(db_path);
     let was_ro = sync_safety::is_current_read_only();
     match sync_safety::close_library(db_path) {
         Ok(stats) => json_ok(&CheckpointDto::from_stats(stats, was_ro)),
@@ -153,32 +156,29 @@ pub(crate) fn library_snapshot_sync(db_path: &Path, query_json: &str) -> MiaoFfi
 
     ro_json_op(db_path, |db| {
         let conn = db.conn();
+        let gen_before = pool::db_write_gen(db.path());
         // 使用 RAII DEFERRED 只读事务守卫保证 MVCC 一致性且 panic/早退绝不遗留未闭合事务
         let tx_guard = DeferredTxGuard::begin(db)?;
         let snap = (|| -> miaopic_core::MiaoResult<LibrarySnapshotDto> {
             let include_meta = req.include_meta;
             let (info, root_list, tree, tag_list, smart_folders, boards, counts) = if include_meta {
                 let info = query::library_info(conn)?;
+                // 首个 SELECT 后 SQLite MVCC 读快照已锁定：若写代数未变，则该快照严格对应 gen_before
+                let gen_after = pool::db_write_gen(db.path());
+                let snapshot_write_gen = if gen_before == gen_after { gen_before } else { 0 };
                 let root_list = roots::list(conn)?.iter().map(RootDto::from).collect();
                 let tree = query::folder_tree(conn)?;
                 let tag_list = tags::list_tags(conn)?;
-                let smart_folders = search_ops::list_smart_folders_with_counts(db)?;
+                let smart_folders =
+                    search_ops::list_smart_folders_with_counts_at(db, Some(snapshot_write_gen))?;
                 let boards =
                     board::list_boards(conn, None)?.into_iter().map(BoardSummaryDto::from).collect();
+                let c = query::library_counts(conn)?;
                 let counts = LibraryCountsDto {
-                    all: query::count_assets(conn, &AssetQuery::default())?,
-                    orphans: query::count_assets(
-                        conn,
-                        &AssetQuery { only_orphans: true, ..Default::default() },
-                    )?,
-                    untagged: query::count_assets(
-                        conn,
-                        &AssetQuery { untagged: true, ..Default::default() },
-                    )?,
-                    trashed: query::count_assets(
-                        conn,
-                        &AssetQuery { only_trashed: true, ..Default::default() },
-                    )?,
+                    all: c.all,
+                    orphans: c.orphans,
+                    untagged: c.untagged,
+                    trashed: c.trashed,
                 };
                 (info, root_list, tree, tag_list, smart_folders, boards, counts)
             } else {
@@ -285,36 +285,35 @@ pub(crate) fn library_snapshot_sync(db_path: &Path, query_json: &str) -> MiaoFfi
     })
 }
 
-/// 探测全部根目录可达性并写回 `is_offline`（绝不删除元数据；只读模式仅内存探测）。
+/// 探测全部根目录可达性并写回 `is_offline`（绝不删除元数据；SMB/磁盘探测全程在 DB 锁外执行）。
 pub(crate) fn refresh_offline_sync(db_path: &Path) -> MiaoFfiResult {
     if !db_path.exists() {
         return json_ok(&OfflineScanDto::default());
     }
     if sync_safety::is_read_only_for(db_path) {
-        return ro_json_op(db_path, |db| {
-            let mut dto = OfflineScanDto::default();
-            for mut r in roots::list(db.conn())? {
-                if roots::path_reachable(&r.root_path) {
-                    dto.online += 1;
-                } else {
-                    r.is_offline = true;
-                    dto.offline += 1;
-                    dto.offline_roots.push(RootDto::from(&r));
-                }
+        let all = match pool::with_ro(db_path, |db| roots::list(db.conn())) {
+            Ok(v) => v,
+            Err(err) => return MiaoFfiResult::from_core_error(&err),
+        };
+        let mut dto = OfflineScanDto::default();
+        for mut r in all {
+            if roots::path_reachable(&r.root_path) {
+                dto.online += 1;
+            } else {
+                r.is_offline = true;
+                dto.offline += 1;
+                dto.offline_roots.push(RootDto::from(&r));
             }
-            Ok(dto)
-        });
+        }
+        return json_ok(&dto);
     }
-    rw_json_op(db_path, |db| {
-        let scan = roots::refresh_offline(db.conn_mut())?;
-        Ok(OfflineScanDto {
-            online: scan.online,
-            offline: scan.offline,
-            newly_offline: scan.newly_offline,
-            recovered: scan.recovered,
-            offline_roots: scan.offline_roots.iter().map(RootDto::from).collect(),
-        })
-    })
+    core_result_json(roots::refresh_offline_pooled(db_path).map(|scan| OfflineScanDto {
+        online: scan.online,
+        offline: scan.offline,
+        newly_offline: scan.newly_offline,
+        recovered: scan.recovered,
+        offline_roots: scan.offline_roots.iter().map(RootDto::from).collect(),
+    }))
 }
 
 /// 一键重定位根目录并立即复检可达性。

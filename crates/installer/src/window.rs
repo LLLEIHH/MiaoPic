@@ -177,9 +177,9 @@ impl WindowApp {
         self.state.page = Page::Uninstalling;
         self.state.target_progress = 0.25;
         self.state.display_progress = 0.15;
-        self.state.current_file = "正在移除桌面与开始菜单快捷方式...".into();
+        self.state.current_file = "正在按安装清单精准清理程序文件...".into();
+        self.schedule_cleanup_on_exit = None;
         let dir = self.state.install_dir.clone();
-        self.schedule_cleanup_on_exit = Some(dir.clone());
         let (rx, handle) = spawn_uninstall_worker(dir);
         self.rx = Some(rx);
         self.worker_handle = Some(handle);
@@ -217,6 +217,7 @@ impl WindowApp {
                         self.state.target_progress = 1.0;
                         self.state.display_progress = 1.0;
                         self.state.page = Page::Uninstalled;
+                        self.schedule_cleanup_on_exit = Some(self.state.install_dir.clone());
                         finished = true;
                     }
                     WorkerEvent::Failed(msg) => {
@@ -254,7 +255,13 @@ impl WindowApp {
                     let _ = launch_installed_app(&self.state.install_dir);
                     self.destroy_window_safely(hwnd);
                 }
-                Page::Error => self.state.page = Page::Welcome,
+                Page::Error => {
+                    self.state.page = if self.state.is_uninstall {
+                        Page::UninstallConfirm
+                    } else {
+                        Page::Welcome
+                    };
+                }
                 Page::UninstallConfirm => self.start_uninstall(hwnd),
                 Page::Uninstalled => self.destroy_window_safely(hwnd),
                 _ => {}

@@ -48,10 +48,14 @@ struct alignas(16) HdrUniformBlock {
     float gainMapMax[4];       // offset 160 (16B) xyz=max log2 gain, w=hdrCapacityMax
     float gainMapGamma[4];     // offset 176 (16B) xyz=gamma, w=0
     float gainMapOffsetSdr[4]; // offset 192 (16B) xyz=offsetSdr, w=0
-    float gainMapOffsetHdr[4]; // offset 208 (16B) xyz=offsetHdr, w=0 -> total 224B
+    float gainMapOffsetHdr[4]; // offset 208 (16B) xyz=offsetHdr, w=grayscale (0.0/1.0) -> total 224B
 };
 
 static_assert(sizeof(HdrUniformBlock) == 224, "HdrUniformBlock 必须严格对齐 224 字节 std140");
+
+inline void setHdrGrayscaleUniform(HdrUniformBlock& ubo, float grayscale) noexcept {
+    ubo.gainMapOffsetHdr[3] = std::clamp(grayscale, 0.0f, 1.0f);
+}
 
 inline void fillGainMapUniforms(HdrUniformBlock& ubo, bool isGainMapDual,
                                 const GainMapShaderParams& p) {

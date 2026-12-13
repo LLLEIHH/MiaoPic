@@ -5,18 +5,19 @@
 //! | 模块 | 职责 |
 //! |---|---|
 //! | [`format`] | 扩展名 + 魔数双重格式识别 |
-//! | [`psd_header`] | PSD 文件头解析与安全边界校验 |
+//! | [`psd`] | PSD/PSB 文件头解析、流式平面解码与色彩转换 |
 //! | [`decode`] | 各格式统一解码为 RGBA8 |
-//! | [`l3_host`] / [`l3_dispatch`] | L3 常驻动态编解码插件宿主与调度 |
+//! | [`l3_host`] / [`l3_dispatch`] | L3 常驻动态编解码插件宿主与调度（C ABI v2） |
 //! | [`resize`] | Lanczos3 缩放 + WebP 编码 |
 //! | [`cache`] | 两级哈希分片磁盘缓存 + 原子写入 |
-//! | [`router`] | 编排上述步骤，对外提供 `thumb` / `preview` |
+//! | [`router`] / [`router_hdr`] | 导入分析、直出预览与线性 HDR/广色域解码 |
 
 pub mod anim;
 mod anim_backends;
 pub mod cache;
 pub mod container;
 pub mod convert;
+mod convert_encode;
 pub mod decode;
 mod decode_color;
 pub mod eps;
@@ -26,7 +27,6 @@ pub mod hdr;
 pub mod hdr_export;
 pub mod l3_dispatch;
 pub mod l3_host;
-mod l3_invoke;
 pub mod lossless_ops;
 mod lossless_rotate;
 pub mod mem_budget;
@@ -34,7 +34,6 @@ pub mod palette;
 pub mod pdf_ai;
 pub mod preview;
 pub mod psd;
-pub mod psd_header;
 pub mod qoi;
 pub mod resize;
 pub mod router;
@@ -74,13 +73,16 @@ pub use hdr::{HdrKind, HdrLinearImage, HdrMetadata, LinearColorSpace, ToneMapOpe
 pub use hdr_export::ExportColorSpace;
 pub use l3_dispatch::classify_ui_graphics_chroma_444;
 pub use l3_host::{L3CodecInfo, L3HostStatus, L3RejectedCodec};
-pub use lossless_ops::{lossless_rotate_file, lossless_scrub_file, ScrubOptions};
+pub use lossless_ops::ScrubOptions;
 pub use mem_budget::{global_transcode_budget, precheck_image_header_64k, HeaderPrecheck, PixelByteBudget};
 pub use palette::{extract, PaletteColor, MAX_PALETTE};
 pub use preview::PreviewDirectOutcome;
 pub use resize::{DEFAULT_PREVIEW_MAX_EDGE, DEFAULT_THUMB_MAX_EDGE, DEFAULT_WEBP_QUALITY};
-pub use router::{Router, ThumbOutcome};
-pub use router_hdr::HdrPreviewFrame;
+pub use router::Router;
+pub use router_hdr::{
+    decode_hdr_preview, decode_hdr_preview_cancellable, decode_hdr_preview_frame_cancellable,
+    HdrPreviewFrame,
+};
 pub use thumb_db::{EvictReport, ThumbCacheIndex, ThumbCacheRecord, ThumbDiskStats};
 pub use thumb_engine::{
     ThumbEngine, ThumbEngineConfig, ThumbEngineStats, ThumbRequest, ThumbResolveOutput,

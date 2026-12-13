@@ -54,8 +54,6 @@ Item {
             return "<path d='M9 6L15 12L9 18' fill='none' stroke='" + col + "' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'/>"
         case "chevron-down":
             return "<path d='M6 9L12 15L18 9' fill='none' stroke='" + col + "' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'/>"
-        case "chevron-up":
-            return "<path d='M6 15L12 9L18 15' fill='none' stroke='" + col + "' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'/>"
         case "smart":
             return "<path d='M12 3L14.4 9.6L21 12L14.4 14.4L12 21L9.6 14.4L3 12L9.6 9.6Z' " + s + "/>"
         case "palette":
@@ -229,9 +227,6 @@ Item {
         case "lock":
             return "<rect x='5.5' y='11' width='13' height='9' rx='2' " + s + "/>"
                 + "<path d='M8.5 11V8A3.5 3.5 0 0 1 15.5 8V11' " + s + "/>"
-        case "unlock":
-            return "<rect x='5.5' y='11' width='13' height='9' rx='2' " + s + "/>"
-                + "<path d='M8.5 11V8A3.5 3.5 0 0 1 15.2 6.8' " + s + "/>"
         case "crop":
             return "<path d='M7 3.5V17H20.5' " + s + "/>"
                 + "<path d='M3.5 7H17V20.5' " + s + "/>"

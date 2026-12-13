@@ -19,14 +19,21 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
+#[cfg(feature = "dev-tools")]
 use tiny_skia::Pixmap;
 
+#[cfg(any(feature = "dev-tools", test))]
+use crate::archive::pack_installer;
 use crate::archive::{
-    extract_payload, pack_installer, read_trailer, uninstall_by_manifest, verify_payload_crc,
+    extract_payload, read_trailer, uninstall_by_manifest, verify_payload_crc,
     INSTALL_MANIFEST_NAME, UNINSTALLER_EXE_NAME,
 };
+#[cfg(feature = "dev-tools")]
 use crate::draw_ui::render_frame;
-use crate::state::{InstallStep, InstallerState, Page, APP_VERSION, WINDOW_H, WINDOW_W};
+use crate::state::{InstallerState, APP_VERSION};
+#[cfg(feature = "dev-tools")]
+use crate::state::{InstallStep, Page, WINDOW_H, WINDOW_W};
+#[cfg(feature = "dev-tools")]
 use crate::text_gdi::DibCanvas;
 use crate::win_sys::{
     create_shortcuts, default_install_dir, delete_uninstall_registry, free_space_bytes,
@@ -41,6 +48,7 @@ fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
+#[cfg(feature = "dev-tools")]
 fn render_preview_screenshots(out_dir: &Path) -> Result<(), String> {
     fs::create_dir_all(out_dir).map_err(|e| format!("创建截图目录失败: {e}"))?;
     let scale = 2.0_f32;
@@ -118,12 +126,13 @@ fn run_silent_uninstall(exe_path: &Path, install_dir: &Path, schedule_self_clean
             install_dir.display()
         ));
     }
-    remove_shortcuts();
-    delete_uninstall_registry();
     let running_inside = exe_path.parent().is_some_and(|p| paths_same_dir(p, install_dir));
 
-    // 安全红线：与 GUI 卸载共用 install-manifest.json 精准清理，绝不盲目 remove_dir_all 误删用户库
+    // 安全红线：与 GUI 卸载共用 install-manifest.json 精准清理，绝不盲目 remove_dir_all 误删用户库；
+    // 先清理程序文件，若存在被占用文件则返回错误，不提前移除快捷方式与卸载注册表项
     uninstall_by_manifest(install_dir)?;
+    remove_shortcuts();
+    delete_uninstall_registry();
 
     if running_inside && schedule_self_cleanup {
         schedule_cleanup_dir(install_dir);
@@ -143,12 +152,14 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(&args[0]));
 
+    #[cfg(feature = "dev-tools")]
     if let Some(pos) = args.iter().position(|a| a == "--pack") {
         let (Some(src), Some(out)) = (args.get(pos + 1), args.get(pos + 2)) else {
             std::process::exit(2);
         };
+        let stub = arg_after(&args, "--stub").map(PathBuf::from).unwrap_or_else(|| exe_path.clone());
         let log_path = PathBuf::from(out).with_extension("pack.txt");
-        match pack_installer(&exe_path, Path::new(src), Path::new(out)) {
+        match pack_installer(&stub, Path::new(src), Path::new(out)) {
             Ok(s) => {
                 let _ = fs::write(
                     &log_path,
@@ -163,6 +174,7 @@ fn main() {
         }
     }
 
+    #[cfg(feature = "dev-tools")]
     if has_flag(&args, "--preview-screenshots") {
         let out = arg_after(&args, "--preview-screenshots").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".tmp-preview"));
         if render_preview_screenshots(&out).is_err() {

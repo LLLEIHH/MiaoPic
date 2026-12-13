@@ -13,7 +13,6 @@ use super::hdr::math::{srgb_u8_to_f16_bits_lut, u8_to_f16_bits_lut};
 use super::hdr::ultrahdr::GainMapDualImage;
 use super::hdr::{self, HdrKind, HdrLinearImage};
 use super::resize::{self, DEFAULT_PREVIEW_MAX_EDGE};
-use super::router::Router;
 
 #[inline]
 pub(crate) fn check_cancelled_msg(cancel: Option<&AtomicBool>, msg: &str) -> MiaoResult<()> {
@@ -45,153 +44,191 @@ pub enum HdrPreviewFrame {
     GainMapDual(GainMapDualImage),
 }
 
-impl Router {
-    /// 供 Qt6 `QRhi` 使用的双模预览解码：UltraHDR 零 CPU 拆分直出双纹理，其余走线性 `RGBA16F`。
-    pub fn decode_hdr_preview_frame_cancellable(
-        &self,
-        source: &Path,
-        max_edge: u32,
-        raw_linear_develop: bool,
-        cancel: Option<&AtomicBool>,
-    ) -> MiaoResult<HdrPreviewFrame> {
-        let cancel_msg = "HDR 预览解码已取消";
-        check_cancelled_msg(cancel, cancel_msg)?;
-        let probe = decode::read_probe(source)?;
-        if probe.is_empty() {
-            return Err(MiaoError::DecodeFailed(format!("源文件为空：{}", source.display())));
-        }
-        let target_edge = if max_edge == 0 { DEFAULT_PREVIEW_MAX_EDGE } else { max_edge };
-        if let Ok(ImageFormat::Jpeg) = format::detect_format(source, &probe) {
-            let bytes = std::fs::read(source)?;
-            check_cancelled_msg(cancel, cancel_msg)?;
-            if let Some(dual) = hdr::ultrahdr::decode_ultrahdr_dual_scaled(&bytes, target_edge)? {
-                return Ok(HdrPreviewFrame::GainMapDual(dual));
-            }
-        }
-        self.decode_hdr_preview_cancellable(source, max_edge, raw_linear_develop, cancel)
-            .map(HdrPreviewFrame::Linear)
+/// 供 Qt6 `QRhi` 使用的双模预览解码：UltraHDR 零 CPU 拆分直出双纹理，其余走线性 `RGBA16F`（非 UltraHDR JPEG 复用已读字节避免二次读盘）。
+pub fn decode_hdr_preview_frame_cancellable(
+    source: &Path,
+    max_edge: u32,
+    raw_linear_develop: bool,
+    cancel: Option<&AtomicBool>,
+) -> MiaoResult<HdrPreviewFrame> {
+    let cancel_msg = "HDR 预览解码已取消";
+    check_cancelled_msg(cancel, cancel_msg)?;
+    let probe = decode::read_probe(source)?;
+    if probe.is_empty() {
+        return Err(MiaoError::DecodeFailed(format!("源文件为空：{}", source.display())));
     }
-
-    /// 为 Lightbox 实时解码线性 scRGB `RGBA16F` 图像缓冲（`max_edge = 0` 默认 `2560`）。
-    pub fn decode_hdr_preview(
-        &self,
-        source: &Path,
-        max_edge: u32,
-        raw_linear_develop: bool,
-    ) -> MiaoResult<HdrLinearImage> {
-        self.decode_hdr_preview_cancellable(source, max_edge, raw_linear_develop, None)
-    }
-
-    /// 可中断版本的 Lightbox HDR 线性预览解码。
-    pub fn decode_hdr_preview_cancellable(
-        &self,
-        source: &Path,
-        max_edge: u32,
-        raw_linear_develop: bool,
-        cancel: Option<&AtomicBool>,
-    ) -> MiaoResult<HdrLinearImage> {
-        let cancel_msg = "HDR 预览解码已取消";
-        check_cancelled_msg(cancel, cancel_msg)?;
-        let probe = decode::read_probe(source)?;
-        if probe.is_empty() {
-            return Err(MiaoError::DecodeFailed(format!("源文件为空：{}", source.display())));
-        }
-        check_cancelled_msg(cancel, cancel_msg)?;
-
-        let ext = format::lower_ext(source);
-        let target_edge = if max_edge == 0 { DEFAULT_PREVIEW_MAX_EDGE } else { max_edge };
-        let fmt = match format::detect_format(source, &probe) {
-            Ok(f) => f,
-            Err(detect_err) => {
-                if !ext.is_empty() && !super::l3_host::codecs_for_decode(&ext, 0).is_empty() {
-                    let bytes = std::fs::read(source)?;
-                    check_cancelled_msg(cancel, cancel_msg)?;
-                    if let Some(Ok(hdr_img)) = super::l3_dispatch::try_decode_hdr_linear(&ext, &bytes, target_edge, 0) {
-                        return hdr_img.resize_max_edge(target_edge);
-                    }
-                }
-                return Err(detect_err);
-            }
-        };
-
-        // PSD 真流式解码：CMYK / 16-bit / 广色域 ICC 走轨 B Linear Display P3 FP16，普通 8-bit sRGB 走轻路径
-        if fmt == ImageFormat::PsdRgb8 {
-            if let Some(p3_img) = super::track_b::try_decode_wide_sdr_linear_p3(fmt, source, None, target_edge, cancel)? {
-                return Ok(p3_img);
-            }
-            let decoded = super::psd::decode_file(source)?.image;
-            return finish_srgb_to_linear(decoded, target_edge, HdrKind::None, 8, "sRGB", cancel);
-        }
-
+    let target_edge = if max_edge == 0 { DEFAULT_PREVIEW_MAX_EDGE } else { max_edge };
+    let ext = format::lower_ext(source);
+    let fmt_res = format::detect_format(source, &probe);
+    if let Ok(ImageFormat::Jpeg) = fmt_res {
         let bytes = std::fs::read(source)?;
         if bytes.is_empty() {
             return Err(MiaoError::DecodeFailed(format!("源文件为空：{}", source.display())));
         }
         check_cancelled_msg(cancel, cancel_msg)?;
+        if let Some(dual) = hdr::ultrahdr::decode_ultrahdr_dual_scaled(&bytes, target_edge)? {
+            return Ok(HdrPreviewFrame::GainMapDual(dual));
+        }
+        return decode_hdr_preview_from_bytes(
+            source,
+            ImageFormat::Jpeg,
+            &ext,
+            bytes,
+            target_edge,
+            raw_linear_develop,
+            cancel,
+            true,
+        )
+        .map(HdrPreviewFrame::Linear);
+    }
+    decode_hdr_preview_with_probe(source, &ext, fmt_res, target_edge, raw_linear_develop, cancel)
+        .map(HdrPreviewFrame::Linear)
+}
 
-        // 相机 RAW：线性显影优先走 L3 `rawler`，未装插件时走内置纯 Rust `rawler` 16-bit 线性原片；
-        // 默认预览优先 0ms 机内 JPEG，若无内嵌 JPEG 则自动回退至内置 16-bit 线性显影
-        if fmt == ImageFormat::CameraRaw {
-            if raw_linear_develop {
-                if let Some(Ok(hdr_img)) = super::l3_dispatch::try_decode_hdr_linear(
-                    &ext,
-                    &bytes,
-                    target_edge,
-                    miaopic_codec_abi::caps::RAW_LINEAR_16BIT,
-                ) {
-                    check_cancelled_msg(cancel, cancel_msg)?;
+/// 为 Lightbox 实时解码线性 scRGB `RGBA16F` 图像缓冲（`max_edge = 0` 默认 `2560`）。
+pub fn decode_hdr_preview(
+    source: &Path,
+    max_edge: u32,
+    raw_linear_develop: bool,
+) -> MiaoResult<HdrLinearImage> {
+    decode_hdr_preview_cancellable(source, max_edge, raw_linear_develop, None)
+}
+
+/// 可中断版本的 Lightbox HDR 线性预览解码。
+pub fn decode_hdr_preview_cancellable(
+    source: &Path,
+    max_edge: u32,
+    raw_linear_develop: bool,
+    cancel: Option<&AtomicBool>,
+) -> MiaoResult<HdrLinearImage> {
+    let cancel_msg = "HDR 预览解码已取消";
+    check_cancelled_msg(cancel, cancel_msg)?;
+    let probe = decode::read_probe(source)?;
+    if probe.is_empty() {
+        return Err(MiaoError::DecodeFailed(format!("源文件为空：{}", source.display())));
+    }
+    check_cancelled_msg(cancel, cancel_msg)?;
+    let ext = format::lower_ext(source);
+    let target_edge = if max_edge == 0 { DEFAULT_PREVIEW_MAX_EDGE } else { max_edge };
+    let fmt_res = format::detect_format(source, &probe);
+    decode_hdr_preview_with_probe(source, &ext, fmt_res, target_edge, raw_linear_develop, cancel)
+}
+
+fn decode_hdr_preview_with_probe(
+    source: &Path,
+    ext: &str,
+    fmt_res: MiaoResult<ImageFormat>,
+    target_edge: u32,
+    raw_linear_develop: bool,
+    cancel: Option<&AtomicBool>,
+) -> MiaoResult<HdrLinearImage> {
+    let cancel_msg = "HDR 预览解码已取消";
+    let fmt = match fmt_res {
+        Ok(f) => f,
+        Err(detect_err) => {
+            if super::l3_host::has_decode_codec(ext) {
+                let bytes = std::fs::read(source)?;
+                check_cancelled_msg(cancel, cancel_msg)?;
+                if let Some(Ok(hdr_img)) = super::l3_dispatch::try_decode_hdr_linear(ext, &bytes, target_edge, 0) {
                     return hdr_img.resize_max_edge(target_edge);
                 }
-                let hdr_img = hdr::raw::decode_camera_raw_linear(&ext, &bytes)?;
+            }
+            return Err(detect_err);
+        }
+    };
+
+    // PSD 真流式解码：CMYK / 16-bit / 广色域 ICC 走轨 B Linear Display P3 FP16，普通 8-bit sRGB 走轻路径
+    if fmt == ImageFormat::PsdRgb8 {
+        if let Some(p3_img) = super::track_b::try_decode_wide_sdr_linear_p3(fmt, source, None, target_edge, cancel)? {
+            return Ok(p3_img);
+        }
+        let decoded = super::psd::decode_file(source)?.image;
+        return finish_srgb_to_linear(decoded, target_edge, HdrKind::None, 8, "sRGB", cancel);
+    }
+
+    let bytes = std::fs::read(source)?;
+    if bytes.is_empty() {
+        return Err(MiaoError::DecodeFailed(format!("源文件为空：{}", source.display())));
+    }
+    check_cancelled_msg(cancel, cancel_msg)?;
+    decode_hdr_preview_from_bytes(source, fmt, ext, bytes, target_edge, raw_linear_develop, cancel, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_hdr_preview_from_bytes(
+    source: &Path,
+    fmt: ImageFormat,
+    ext: &str,
+    bytes: Vec<u8>,
+    target_edge: u32,
+    raw_linear_develop: bool,
+    cancel: Option<&AtomicBool>,
+    skip_ultrahdr: bool,
+) -> MiaoResult<HdrLinearImage> {
+    let cancel_msg = "HDR 预览解码已取消";
+
+    // 相机 RAW：线性显影优先走 L3 `rawler`，未装插件时走内置纯 Rust `rawler` 16-bit 线性原片；
+    // 默认预览优先 0ms 机内 JPEG，若无内嵌 JPEG 则自动回退至内置 16-bit 线性显影
+    if fmt == ImageFormat::CameraRaw {
+        if raw_linear_develop {
+            if let Some(Ok(hdr_img)) = super::l3_dispatch::try_decode_hdr_linear(
+                ext,
+                &bytes,
+                target_edge,
+                miaopic_codec_abi::caps::RAW_LINEAR_16BIT,
+            ) {
                 check_cancelled_msg(cancel, cancel_msg)?;
                 return hdr_img.resize_max_edge(target_edge);
             }
-            if let Ok(decoded) = decode::decode(fmt, &bytes) {
-                let label = format!("RAW 机内预览 ({})", ext.to_ascii_uppercase());
-                return finish_srgb_to_linear(decoded, target_edge, HdrKind::None, 8, &label, cancel);
-            }
-            let hdr_img = hdr::raw::decode_camera_raw_linear(&ext, &bytes)?;
+            let hdr_img = hdr::raw::decode_camera_raw_linear(ext, &bytes)?;
             check_cancelled_msg(cancel, cancel_msg)?;
             return hdr_img.resize_max_edge(target_edge);
         }
-
-        // DDS / TGA：若用户显式加载了 L3 插件则优先委托 L3，否则走内置 Tier 1（含 DX10 RGBA16F HDR）
-        if matches!(fmt, ImageFormat::Dds | ImageFormat::Tga) {
-            if let Some(Ok(hdr_img)) = super::l3_dispatch::try_decode_hdr_linear(&ext, &bytes, target_edge, 0) {
-                check_cancelled_msg(cancel, cancel_msg)?;
-                return hdr_img.resize_max_edge(target_edge);
-            }
+        if let Ok(decoded) = decode::decode(fmt, &bytes) {
+            let label = format!("RAW 机内预览 ({})", ext.to_ascii_uppercase());
+            return finish_srgb_to_linear(decoded, target_edge, HdrKind::None, 8, &label, cancel);
         }
-
-        if fmt == ImageFormat::Jpeg {
-            if let Some(hdr_img) = hdr::ultrahdr::decode_ultrahdr_linear_scaled(&bytes, 1.0, target_edge)? {
-                return Ok(hdr_img);
-            }
-        }
-
-        match hdr::decode_hdr_linear_tier1(fmt, &bytes) {
-            Ok(Some(hdr_img)) => {
-                check_cancelled_msg(cancel, cancel_msg)?;
-                return hdr_img.resize_max_edge(target_edge);
-            }
-            Ok(None) => {}
-            Err(tier1_err) => {
-                if let Some(Ok(hdr_img)) = super::l3_dispatch::try_decode_hdr_linear(&ext, &bytes, target_edge, 0) {
-                    check_cancelled_msg(cancel, cancel_msg)?;
-                    return hdr_img.resize_max_edge(target_edge);
-                }
-                return Err(tier1_err);
-            }
-        }
-
-        // 轨 B 广色域 SDR / CMYK / 16-bit：直接转 Linear Display P3 FP16 并线性光缩放（零 8-bit 截断）
-        if let Some(p3_img) = super::track_b::try_decode_wide_sdr_linear_p3(fmt, source, Some(&bytes), target_edge, cancel)? {
-            return Ok(p3_img);
-        }
-
-        let decoded = decode::decode(fmt, &bytes)?;
-        finish_srgb_to_linear(decoded, target_edge, HdrKind::None, 8, "sRGB", cancel)
+        let hdr_img = hdr::raw::decode_camera_raw_linear(ext, &bytes)?;
+        check_cancelled_msg(cancel, cancel_msg)?;
+        return hdr_img.resize_max_edge(target_edge);
     }
+
+    // DDS / TGA：若用户显式加载了 L3 插件则优先委托 L3，否则走内置 Tier 1（含 DX10 RGBA16F HDR）
+    if matches!(fmt, ImageFormat::Dds | ImageFormat::Tga) {
+        if let Some(Ok(hdr_img)) = super::l3_dispatch::try_decode_hdr_linear(ext, &bytes, target_edge, 0) {
+            check_cancelled_msg(cancel, cancel_msg)?;
+            return hdr_img.resize_max_edge(target_edge);
+        }
+    }
+
+    if fmt == ImageFormat::Jpeg && !skip_ultrahdr {
+        if let Some(hdr_img) = hdr::ultrahdr::decode_ultrahdr_linear_scaled(&bytes, 1.0, target_edge)? {
+            return Ok(hdr_img);
+        }
+    }
+
+    match hdr::decode_hdr_linear_tier1(fmt, &bytes) {
+        Ok(Some(hdr_img)) => {
+            check_cancelled_msg(cancel, cancel_msg)?;
+            return hdr_img.resize_max_edge(target_edge);
+        }
+        Ok(None) => {}
+        Err(tier1_err) => {
+            if let Some(Ok(hdr_img)) = super::l3_dispatch::try_decode_hdr_linear(ext, &bytes, target_edge, 0) {
+                check_cancelled_msg(cancel, cancel_msg)?;
+                return hdr_img.resize_max_edge(target_edge);
+            }
+            return Err(tier1_err);
+        }
+    }
+
+    // 轨 B 广色域 SDR / CMYK / 16-bit：直接转 Linear Display P3 FP16 并线性光缩放（零 8-bit 截断）
+    if let Some(p3_img) = super::track_b::try_decode_wide_sdr_linear_p3(fmt, source, Some(&bytes), target_edge, cancel)? {
+        return Ok(p3_img);
+    }
+
+    let decoded = decode::decode(fmt, &bytes)?;
+    finish_srgb_to_linear(decoded, target_edge, HdrKind::None, 8, "sRGB", cancel)
 }
 
 /// 将 8-bit sRGB `DecodedImage` 通过 256 项 LUT 直出线性 scRGB `RGBA16F`（零中间 `f32` 缓冲）。

@@ -72,7 +72,6 @@ void MasonryViewportItem::cancelLayoutTransition() {
     if (wasActive) {
         if (!m_scrolling && !m_lodSettled) {
             m_lodSettled = true;
-            emit lodSettledChanged();
             broadcastActiveCardProp(CardProp::LodSettled, true);
         }
         emit layoutTransitionChanged();
@@ -126,7 +125,6 @@ void MasonryViewportItem::startTransitionFromNewLayout() {
     m_layoutTransitionProgress = 0.0;
     if (m_lodSettled) {
         m_lodSettled = false;
-        emit lodSettledChanged();
         broadcastActiveCardProp(CardProp::LodSettled, false);
     }
 
@@ -236,7 +234,6 @@ void MasonryViewportItem::finishLayoutTransition() {
     syncVisibleCards(false);
     if (!m_scrolling && !m_lodSettled) {
         m_lodSettled = true;
-        emit lodSettledChanged();
         broadcastActiveCardProp(CardProp::LodSettled, true);
     }
     emit layoutTransitionChanged();

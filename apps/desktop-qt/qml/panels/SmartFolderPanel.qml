@@ -8,7 +8,6 @@ ColumnLayout {
     id: sfPanel
 
     signal requestCreateSmartFolder(string initialQuery)
-    signal requestRenameSmartFolder(string id, string currentName)
 
     property string editingSmartId: ""
 

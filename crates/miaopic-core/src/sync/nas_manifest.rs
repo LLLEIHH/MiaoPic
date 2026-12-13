@@ -158,7 +158,7 @@ pub fn init_nas_shared_library(
     })
 }
 
-fn default_device_id() -> String {
+pub fn default_device_id() -> String {
     let host = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "desktop".to_string());

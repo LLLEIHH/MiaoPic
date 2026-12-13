@@ -17,16 +17,25 @@ Item {
     property bool linkZoom: true
     property real splitRatio: 0.5
     property real overlayAlpha: 0.5
+    property int snapshotRev: 0
 
-    readonly property var metaA: (cmpRoot.open && cmpRoot.assetIds && cmpRoot.assetIds.length >= 1)
-        ? LibraryController.assetById(String(cmpRoot.assetIds[0])) : ({})
-    readonly property var metaB: (cmpRoot.open && cmpRoot.assetIds && cmpRoot.assetIds.length >= 2)
-        ? LibraryController.assetById(String(cmpRoot.assetIds[1])) : ({})
+    readonly property var metaA: {
+        const _rev = cmpRoot.snapshotRev
+        return (cmpRoot.open && cmpRoot.assetIds && cmpRoot.assetIds.length >= 1)
+            ? LibraryController.assetById(String(cmpRoot.assetIds[0])) : ({})
+    }
+    readonly property var metaB: {
+        const _rev = cmpRoot.snapshotRev
+        return (cmpRoot.open && cmpRoot.assetIds && cmpRoot.assetIds.length >= 2)
+            ? LibraryController.assetById(String(cmpRoot.assetIds[1])) : ({})
+    }
 
     signal closed()
+    signal closeFinished()
 
     function openWithAssets(ids: var): void {
         if (!ids || ids.length < 2) return
+        closeUnloadTimer.stop()
         cmpRoot.assetIds = ids.slice(0, 4)
         resetView()
         cmpRoot.splitRatio = 0.5
@@ -52,6 +61,34 @@ Item {
         if (!cmpRoot.open) return
         cmpRoot.open = false
         cmpRoot.closed()
+        closeUnloadTimer.restart()
+    }
+
+    Timer {
+        id: closeUnloadTimer
+        interval: 160
+        repeat: false
+        onTriggered: if (!cmpRoot.open) cmpRoot.closeFinished()
+    }
+
+    Connections {
+        target: LibraryController
+        function onSnapshotChanged(): void {
+            cmpRoot.snapshotRev += 1
+            if (!cmpRoot.open) return
+            const valid = []
+            const src = cmpRoot.assetIds || []
+            for (let i = 0; i < src.length; ++i) {
+                const aid = String(src[i])
+                const m = LibraryController.assetById(aid)
+                if (m && m.id && String(m.id).length > 0) valid.push(aid)
+            }
+            if (valid.length < 2) {
+                cmpRoot.close()
+            } else if (valid.length !== src.length) {
+                cmpRoot.assetIds = valid
+            }
+        }
     }
 
     component StageImage: Image {
@@ -177,7 +214,7 @@ Item {
                     delegate: Rectangle {
                         id: pane
                         required property string modelData
-                        readonly property var meta: LibraryController.assetById(pane.modelData)
+                        readonly property var meta: (cmpRoot.snapshotRev >= 0) ? LibraryController.assetById(pane.modelData) : ({})
                         property real localZoom: 1.0
                         property real localPanX: 0.0
                         property real localPanY: 0.0

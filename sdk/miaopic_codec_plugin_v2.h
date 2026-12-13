@@ -1,5 +1,5 @@
 /*
- * MiaoPic L3 Host-Allocated Dynamic Codec Plugin C ABI (v1)
+ * MiaoPic L3 Host-Allocated Dynamic Codec Plugin C ABI (v2)
  * License: GPL-3.0-or-later
  *
  * Host Memory Contract:
@@ -9,14 +9,18 @@
  *      dimensions, pixel format and required buffer sizes, enforces memory
  *      budgets, allocates buffers, and passes writable pointers into
  *      miaopic_codec_decode_into().
- *   3. Libraries are loaded on demand and kept process-resident (never unloaded
+ *   3. Encoding and lossless transcoding are single-pass (ABI v2): host passes
+ *      a MiaoCodecOutputSink containing write_fn(ctx, data, len) so plugins
+ *      encode ONCE and stream bytes into the host-owned buffer without double
+ *      encoding or cross-CRT frees.
+ *   4. Libraries are loaded on demand and kept process-resident (never unloaded
  *      with FreeLibrary/dlclose) so codec thread pools / TLS remain safe.
- *   4. Plugins MUST declare a GPL-3.0 compatible SPDX license string (no AGPL,
+ *   5. Plugins MUST declare a GPL-3.0 compatible SPDX license string (no AGPL,
  *      no GPL-2.0-only, no Proprietary).
  */
 
-#ifndef MIAOPIC_CODEC_PLUGIN_V1_H
-#define MIAOPIC_CODEC_PLUGIN_V1_H
+#ifndef MIAOPIC_CODEC_PLUGIN_V2_H
+#define MIAOPIC_CODEC_PLUGIN_V2_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -31,7 +35,8 @@ extern "C" {
 #define MIAOPIC_CODEC_EXPORT __attribute__((visibility("default")))
 #endif
 
-#define MIAOPIC_CODEC_ABI_V1 1u
+#define MIAOPIC_CODEC_ABI_V2 2u
+#define MIAOPIC_CODEC_ABI_CURRENT MIAOPIC_CODEC_ABI_V2
 
 /* Capability bitflags (MiaoCodecPluginInfo.caps_flags) */
 #define MIAOPIC_CODEC_CAP_DECODE_RGBA8       (1ULL << 0)
@@ -102,13 +107,26 @@ typedef struct MiaoCodecProbeInfo {
     size_t required_icc_bytes;
 } MiaoCodecProbeInfo;
 
+/* Host-owned single-pass output writer callback (ABI v2).
+ * Return MIAOPIC_CODEC_OK (0) on success; non-zero aborts encoding immediately.
+ */
+typedef int32_t (*MiaoCodecHostWriteFn)(void* ctx, const uint8_t* data, size_t len);
+
+typedef struct MiaoCodecOutputSink {
+    void* ctx;
+    MiaoCodecHostWriteFn write_fn;
+} MiaoCodecOutputSink;
+
 typedef struct MiaoCodecEncodeParams {
+    uint32_t struct_size;
     uint32_t width;
     uint32_t height;
     uint8_t quality;
     uint8_t lossless;
     uint8_t chroma_444;
-    uint8_t _reserved;
+    uint8_t has_bg_rgb;
+    uint8_t bg_rgb[3];
+    uint8_t _reserved[5];
     const char* format_ext_utf8;
     const uint8_t* icc_ptr;
     size_t icc_len;
@@ -140,21 +158,17 @@ MIAOPIC_CODEC_EXPORT int32_t miaopic_codec_encode_into(
     const uint8_t* rgba_ptr,
     size_t rgba_len,
     const MiaoCodecEncodeParams* params,
-    uint8_t* dst_ptr,
-    size_t dst_cap,
-    size_t* out_written);
+    const MiaoCodecOutputSink* out_sink);
 
 MIAOPIC_CODEC_EXPORT int32_t miaopic_codec_transcode_into(
     const uint8_t* src_ptr,
     size_t src_len,
     const char* src_ext_utf8,
     const char* dst_ext_utf8,
-    uint8_t* dst_ptr,
-    size_t dst_cap,
-    size_t* out_written);
+    const MiaoCodecOutputSink* out_sink);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* MIAOPIC_CODEC_PLUGIN_V1_H */
+#endif /* MIAOPIC_CODEC_PLUGIN_V2_H */

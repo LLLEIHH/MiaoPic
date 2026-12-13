@@ -21,9 +21,7 @@ class EngineController : public QObject {
     Q_PROPERTY(bool ready READ ready NOTIFY readyChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
     Q_PROPERTY(QString ffiVersion READ ffiVersion CONSTANT)
-    Q_PROPERTY(QString lastStatus READ lastStatus NOTIFY pingStateChanged)
     Q_PROPERTY(QString lastEngine READ lastEngine NOTIFY pingStateChanged)
-    Q_PROPERTY(QString lastVersion READ lastVersion NOTIFY pingStateChanged)
     Q_PROPERTY(QString lastRuntime READ lastRuntime NOTIFY pingStateChanged)
     Q_PROPERTY(QString lastEcho READ lastEcho NOTIFY pingStateChanged)
     Q_PROPERTY(double lastWaitedMs READ lastWaitedMs NOTIFY pingStateChanged)
@@ -50,9 +48,7 @@ public:
     [[nodiscard]] bool ready() const noexcept { return m_ready; }
     [[nodiscard]] bool busy() const noexcept { return m_busy; }
     [[nodiscard]] QString ffiVersion() const { return EngineHandle::ffiVersion(); }
-    [[nodiscard]] QString lastStatus() const { return m_lastStatus; }
     [[nodiscard]] QString lastEngine() const { return m_lastEngine; }
-    [[nodiscard]] QString lastVersion() const { return m_lastVersion; }
     [[nodiscard]] QString lastRuntime() const { return m_lastRuntime; }
     [[nodiscard]] QString lastEcho() const { return m_lastEcho; }
     [[nodiscard]] double lastWaitedMs() const noexcept { return m_lastWaitedMs; }
@@ -84,9 +80,7 @@ private:
     int m_inFlight = 0;
     int m_pingCount = 0;
 
-    QString m_lastStatus = QStringLiteral("未检测");
     QString m_lastEngine;
-    QString m_lastVersion;
     QString m_lastRuntime;
     QString m_lastEcho;
     double m_lastWaitedMs = 0.0;

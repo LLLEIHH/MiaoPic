@@ -209,11 +209,6 @@ fn color_error_maps_to_miao_error() {
 }
 
 #[test]
-fn intent_helper_is_stable() {
-    assert_eq!(default_intent(), moxcms::RenderingIntent::Perceptual);
-}
-
-#[test]
 fn large_image_parallel_cmyk16_and_rgb16_moxcms_match_expected() {
     // 256×260 = 66,560 像素，超过 PAR_PIXEL_THRESHOLD(65,536)，覆盖 Rayon + moxcms 并行路径
     let (w, h) = (256usize, 260usize);

@@ -152,11 +152,7 @@ fn tier1_and_hdr_raw_tga_dds_extensions_are_recognized() {
         "jxl", "cr2", "cr3", "nef", "arw", "dng", "raf",
     ] {
         assert!(format_from_ext(e).is_some(), "{e} 应被识别为内置一级格式");
-        assert!(!is_tier2_ext(e), "{e} 已内置，不再属于未支持 Tier 2");
     }
-    assert!(!is_tier2_ext("png"));
-    assert!(!is_tier2_ext("psd"), "psd 由 Tier 1 处理");
-    assert!(!is_tier2_ext("psb"), "psb 由 Tier 1 处理");
 }
 
 #[test]

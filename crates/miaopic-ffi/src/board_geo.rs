@@ -17,6 +17,8 @@ struct NodeGeoReqDto {
     width: f64,
     height: f64,
     #[serde(default)]
+    rotation: f64,
+    #[serde(default)]
     natural_width: Option<f64>,
     #[serde(default)]
     natural_height: Option<f64>,
@@ -60,6 +62,7 @@ pub(crate) fn board_geometry_op_sync(req_json: &str) -> MiaoFfiResult {
             y: n.y,
             width: n.width,
             height: n.height,
+            rotation: n.rotation,
             natural_width: n.natural_width,
             natural_height: n.natural_height,
         })

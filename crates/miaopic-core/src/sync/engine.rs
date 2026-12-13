@@ -282,10 +282,10 @@ fn sync_managed_cas(
     let cache = CacheStore::new(cache_root);
     let (assets, known_pushed_blobs, known_pushed_thumbs) = pool::with_ro(db_path, |db| {
         let mut stmt = db.conn().prepare_cached(
-            "SELECT file_hash, ext, rel_path FROM assets WHERE root_id = ?1 AND is_trashed = 0 AND file_hash != ''",
+            "SELECT file_hash, ext, rel_path, file_size FROM assets WHERE root_id = ?1 AND is_trashed = 0 AND file_hash != ''",
         )?;
-        let rows: Vec<(String, String, String)> = stmt
-            .query_map(params![managed_root_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        let rows: Vec<(String, String, String, i64)> = stmt
+            .query_map(params![managed_root_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<Result<_, _>>()?;
         let pushed_blobs: HashSet<String> = db
             .conn()
@@ -302,7 +302,7 @@ fn sync_managed_cas(
 
     let mut newly_blobs = Vec::new();
     let mut newly_thumbs = Vec::new();
-    for (hash, ext, rel_path) in assets {
+    for (hash, ext, rel_path, expected_size) in assets {
         // 仅 stat 探测本地缩略图（零字节读盘）
         if let Some((local_bucket, local_thumb)) = cache.find_any_thumb_path(&hash) {
             if !known_pushed_thumbs.contains(&hash) {
@@ -324,18 +324,29 @@ fn sync_managed_cas(
             continue;
         };
         let is_known_blob = known_pushed_blobs.contains(&bkey);
-        if local_orig.is_file() {
-            if thin_client && is_known_blob {
-                continue;
-            }
-            if cas::file_matches_hash(&local_orig, &hash).unwrap_or(false) {
-                if !is_known_blob {
-                    if cas::upload_blob_if_missing(backend, &hash, &ext, &local_orig)? {
-                        report.blobs_uploaded += 1;
-                    }
-                    newly_blobs.push(bkey);
+        if let Some(fs_meta) = std::fs::metadata(&local_orig).ok().filter(|m| m.is_file()) {
+            if is_known_blob {
+                // 已入 CAS 且记录于 sync_pushed_blobs 的不可变对象：仅校验 stat 尺寸，避免每轮同步全库重哈希
+                if thin_client
+                    || expected_size <= 0
+                    || fs_meta.len() == expected_size as u64
+                    || cas::file_matches_hash(&local_orig, &hash).unwrap_or(false)
+                {
+                    continue;
                 }
-                continue;
+            } else {
+                match cas::upload_blob_single_pass(backend, &hash, &ext, &local_orig)? {
+                    cas::BlobUploadState::Uploaded => {
+                        report.blobs_uploaded += 1;
+                        newly_blobs.push(bkey);
+                        continue;
+                    }
+                    cas::BlobUploadState::AlreadyRemote => {
+                        newly_blobs.push(bkey);
+                        continue;
+                    }
+                    cas::BlobUploadState::LocalMismatch => {}
+                }
             }
         }
         // 本地缺失或陈旧字节：非瘦客户端在远端存在时拉取覆盖

@@ -53,13 +53,15 @@ impl IsobmffProbe {
     }
 }
 
-/// 扫描 ISOBMFF（AVIF / HEIC / HEIF / JXL 容器）顶层及 `meta` 盒子，提取 HDR 属性。
+/// 扫描 ISOBMFF（AVIF / HEIC / HEIF / JXL 容器）顶层及 `meta` 盒子，按 `pitm` + `ipma` 精确提取主图属性。
 pub fn probe_isobmff(bytes: &[u8]) -> IsobmffProbe {
     let mut probe = IsobmffProbe::default();
     if bytes.len() < 12 {
         return probe;
     }
-    walk_boxes(bytes, 0, &mut probe);
+    let mut ctx = MetaParseCtx::default();
+    walk_boxes(bytes, 0, &mut probe, &mut ctx);
+    finalize_meta_properties(&ctx, &mut probe);
 
     if !probe.has_gain_map {
         let head = &bytes[..bytes.len().min(512 * 1024)];
@@ -80,14 +82,23 @@ pub fn probe_jxl(bytes: &[u8]) -> Option<HdrMetadata> {
     None
 }
 
-fn walk_boxes(data: &[u8], depth: u8, out: &mut IsobmffProbe) {
+#[derive(Default)]
+struct MetaParseCtx<'a> {
+    primary_item_id: Option<u32>,
+    /// `ipco` 直接子盒子（1-based 索引对应 `ipma` 的 property_index）
+    ipco_props: Vec<([u8; 4], &'a [u8])>,
+    /// `ipma` 解析出的 `(item_id, vec![1-based prop_idx])`
+    ipma_assocs: Vec<(u32, Vec<usize>)>,
+}
+
+fn walk_boxes<'a>(data: &'a [u8], depth: u8, out: &mut IsobmffProbe, ctx: &mut MetaParseCtx<'a>) {
     if depth > 6 {
         return;
     }
     let mut pos = 0usize;
     while pos + 8 <= data.len() {
         let size32 = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as u64;
-        let box_type = &data[pos + 4..pos + 8];
+        let box_type: [u8; 4] = data[pos + 4..pos + 8].try_into().unwrap();
         let (hdr_len, box_size) = match size32 {
             1 => {
                 if pos.checked_add(16).is_none_or(|e| e > data.len()) {
@@ -107,85 +118,238 @@ fn walk_boxes(data: &[u8], depth: u8, out: &mut IsobmffProbe) {
         }
         let body = &data[pos + hdr_len..box_end];
 
-        match box_type {
-            b"meta" if body.len() > 4 => walk_boxes(&body[4..], depth + 1, out),
-            b"iprp" | b"ipco" | b"dinf" | b"moov" | b"trak" | b"mdia" => walk_boxes(body, depth + 1, out),
-            b"ispe" if body.len() >= 12 => {
-                let w = u32::from_be_bytes(body[4..8].try_into().unwrap());
-                let h = u32::from_be_bytes(body[8..12].try_into().unwrap());
-                if w > 0 && h > 0 && u64::from(w) * u64::from(h) > u64::from(out.width) * u64::from(out.height) {
-                    out.width = w;
-                    out.height = h;
-                }
-            }
-            b"irot" => {
-                if let Some(&b) = body.first() {
-                    out.rotation_quarter_turns = b & 0x03;
-                }
-            }
-            b"imir" => {
-                if let Some(&b) = body.first() {
-                    out.mirror_axis = Some(b & 0x01);
-                }
-            }
-            b"pixi" if body.len() >= 6 => {
-                let n = body[4] as usize;
-                if body.len() >= 5 + n {
-                    for &b in &body[5..5 + n] {
-                        if b > out.bit_depth && b <= 32 {
-                            out.bit_depth = b;
-                        }
-                    }
-                }
-            }
-            b"colr" if body.len() >= 4 => match &body[0..4] {
-                b"nclx" if body.len() >= 11 => {
-                    let cicp = Cicp::from_raw(
-                        u16::from_be_bytes([body[4], body[5]]) as u8,
-                        u16::from_be_bytes([body[6], body[7]]) as u8,
-                        u16::from_be_bytes([body[8], body[9]]) as u8,
-                        (body[10] & 0x80) != 0,
-                    );
-                    if cicp.is_hdr() || out.cicp.is_none() {
-                        out.cicp = Some(cicp);
-                    }
-                }
-                b"prof" | b"rICC" => {
-                    let icc = &body[4..];
-                    if out.icc_profile.is_none() && icc.len() >= 128 && &icc[36..40] == b"acsp" {
-                        out.icc_profile = Some(icc.to_vec());
-                    }
-                    if out.cicp.is_none() {
-                        out.cicp = super::detect_hdr_from_icc_profile(icc);
-                    }
-                }
-                _ => {}
-            },
-            b"clli" if body.len() >= 4 => {
-                let max_cll = u16::from_be_bytes([body[0], body[1]]) as f32;
-                if max_cll > out.max_nits {
-                    out.max_nits = max_cll.min(10_000.0);
-                }
-            }
-            b"mdcv" if body.len() >= 20 => {
-                let max_lum = u32::from_be_bytes(body[16..20].try_into().unwrap()) as f32 / 10_000.0;
-                if max_lum > out.max_nits {
-                    out.max_nits = max_lum.min(10_000.0);
-                }
-            }
-            b"auxC" if body.len() > 4 => {
-                let urn = String::from_utf8_lossy(&body[4..]);
-                if urn.contains("hdrgainmap") {
-                    out.has_gain_map = true;
-                    out.is_apple_gain_map = true;
-                } else if urn.contains("21496") {
-                    out.has_gain_map = true;
-                }
-            }
+        match &box_type {
+            b"meta" if body.len() > 4 => walk_boxes(&body[4..], depth + 1, out, ctx),
+            b"iprp" | b"dinf" | b"moov" | b"trak" | b"mdia" => walk_boxes(body, depth + 1, out, ctx),
+            b"pitm" => parse_pitm(body, ctx),
+            b"ipco" => collect_ipco_properties(body, out, ctx),
+            b"ipma" => parse_ipma(body, ctx),
+            b"auxC" if body.len() > 4 => inspect_auxc(body, out),
             b"tmap" | b"jhgm" => out.has_gain_map = true,
+            // 兼容非 ipco 容器直接出现的属性盒子（例如无 ipco 封装的简写轨道）
+            b"ispe" | b"irot" | b"imir" | b"pixi" | b"colr" | b"clli" | b"mdcv"
+                if ctx.ipco_props.is_empty() =>
+            {
+                apply_property_box(&box_type, body, out, false);
+            }
             _ => {}
         }
         pos += box_size;
+    }
+}
+
+fn parse_pitm(body: &[u8], ctx: &mut MetaParseCtx<'_>) {
+    if body.len() < 6 {
+        return;
+    }
+    let version = body[0];
+    let id = if version == 0 {
+        u32::from(u16::from_be_bytes([body[4], body[5]]))
+    } else if body.len() >= 8 {
+        u32::from_be_bytes(body[4..8].try_into().unwrap())
+    } else {
+        return;
+    };
+    if ctx.primary_item_id.is_none() {
+        ctx.primary_item_id = Some(id);
+    }
+}
+
+fn collect_ipco_properties<'a>(body: &'a [u8], out: &mut IsobmffProbe, ctx: &mut MetaParseCtx<'a>) {
+    let mut pos = 0usize;
+    while pos + 8 <= body.len() {
+        let size32 = u32::from_be_bytes(body[pos..pos + 4].try_into().unwrap()) as u64;
+        let box_type: [u8; 4] = body[pos + 4..pos + 8].try_into().unwrap();
+        let (hdr_len, box_size) = match size32 {
+            1 => {
+                if pos.checked_add(16).is_none_or(|e| e > body.len()) {
+                    break;
+                }
+                let Ok(sz) = usize::try_from(u64::from_be_bytes(body[pos + 8..pos + 16].try_into().unwrap())) else {
+                    break;
+                };
+                (16usize, sz)
+            }
+            0 => (8usize, body.len() - pos),
+            n => (8usize, n as usize),
+        };
+        let Some(box_end) = pos.checked_add(box_size) else { break };
+        if box_size < hdr_len || box_end > body.len() {
+            break;
+        }
+        let prop_body = &body[pos + hdr_len..box_end];
+        if &box_type == b"auxC" && prop_body.len() > 4 {
+            inspect_auxc(prop_body, out);
+        }
+        ctx.ipco_props.push((box_type, prop_body));
+        pos += box_size;
+    }
+}
+
+fn parse_ipma(body: &[u8], ctx: &mut MetaParseCtx<'_>) {
+    if body.len() < 8 {
+        return;
+    }
+    let version = body[0];
+    let flags = u32::from_be_bytes([0, body[1], body[2], body[3]]);
+    let entry_count = (u32::from_be_bytes(body[4..8].try_into().unwrap()) as usize).min(65_536);
+    let wide_prop = (flags & 1) != 0;
+    let mut pos = 8usize;
+
+    for _ in 0..entry_count {
+        let item_id = if version < 1 {
+            if pos + 2 > body.len() {
+                break;
+            }
+            let id = u32::from(u16::from_be_bytes([body[pos], body[pos + 1]]));
+            pos += 2;
+            id
+        } else {
+            if pos + 4 > body.len() {
+                break;
+            }
+            let id = u32::from_be_bytes(body[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            id
+        };
+        if pos >= body.len() {
+            break;
+        }
+        let assoc_count = usize::from(body[pos]);
+        pos += 1;
+        let mut indices = Vec::with_capacity(assoc_count);
+        for _ in 0..assoc_count {
+            let prop_idx = if wide_prop {
+                if pos + 2 > body.len() {
+                    break;
+                }
+                let raw = u16::from_be_bytes([body[pos], body[pos + 1]]);
+                pos += 2;
+                usize::from(raw & 0x7FFF)
+            } else {
+                if pos >= body.len() {
+                    break;
+                }
+                let raw = body[pos];
+                pos += 1;
+                usize::from(raw & 0x7F)
+            };
+            if prop_idx > 0 {
+                indices.push(prop_idx);
+            }
+        }
+        if let Some((_, existing)) = ctx.ipma_assocs.iter_mut().find(|(id, _)| *id == item_id) {
+            existing.extend(indices);
+        } else {
+            ctx.ipma_assocs.push((item_id, indices));
+        }
+    }
+}
+
+fn finalize_meta_properties(ctx: &MetaParseCtx<'_>, out: &mut IsobmffProbe) {
+    if ctx.ipco_props.is_empty() {
+        return;
+    }
+    if let Some(primary_id) = ctx.primary_item_id {
+        if let Some((_, indices)) = ctx.ipma_assocs.iter().find(|(id, _)| *id == primary_id) {
+            // 仅应用与主图项（pitm）关联的属性，彻底隔离缩略图/辅助图/GainMap 的 irot/imir/colr/ispe
+            for &idx_1based in indices {
+                if let Some((box_type, body)) = ctx.ipco_props.get(idx_1based.saturating_sub(1)) {
+                    apply_property_box(box_type, body, out, true);
+                }
+            }
+            return;
+        }
+    }
+    // 兼容无 pitm/ipma 的简化测试容器：按历史最大面积启发式扫描全部 ipco 属性
+    for (box_type, body) in &ctx.ipco_props {
+        apply_property_box(box_type, body, out, false);
+    }
+}
+
+fn inspect_auxc(body: &[u8], out: &mut IsobmffProbe) {
+    let urn = String::from_utf8_lossy(&body[4..]);
+    if urn.contains("hdrgainmap") {
+        out.has_gain_map = true;
+        out.is_apple_gain_map = true;
+    } else if urn.contains("21496") {
+        out.has_gain_map = true;
+    }
+}
+
+fn apply_property_box(box_type: &[u8; 4], body: &[u8], out: &mut IsobmffProbe, primary_scoped: bool) {
+    match box_type {
+        b"ispe" if body.len() >= 12 => {
+            let w = u32::from_be_bytes(body[4..8].try_into().unwrap());
+            let h = u32::from_be_bytes(body[8..12].try_into().unwrap());
+            if w > 0
+                && h > 0
+                && (primary_scoped
+                    || u64::from(w) * u64::from(h) > u64::from(out.width) * u64::from(out.height))
+            {
+                out.width = w;
+                out.height = h;
+            }
+        }
+        b"irot" => {
+            if let Some(&b) = body.first() {
+                out.rotation_quarter_turns = b & 0x03;
+            }
+        }
+        b"imir" => {
+            if let Some(&b) = body.first() {
+                out.mirror_axis = Some(b & 0x01);
+            }
+        }
+        b"pixi" if body.len() >= 6 => {
+            let n = body[4] as usize;
+            if body.len() >= 5 + n {
+                for &b in &body[5..5 + n] {
+                    if b > out.bit_depth && b <= 32 {
+                        out.bit_depth = b;
+                    }
+                }
+            }
+        }
+        b"colr" if body.len() >= 4 => match &body[0..4] {
+            b"nclx" if body.len() >= 11 => {
+                let cicp = Cicp::from_raw(
+                    u16::from_be_bytes([body[4], body[5]]) as u8,
+                    u16::from_be_bytes([body[6], body[7]]) as u8,
+                    u16::from_be_bytes([body[8], body[9]]) as u8,
+                    (body[10] & 0x80) != 0,
+                );
+                if primary_scoped || cicp.is_hdr() || out.cicp.is_none() {
+                    out.cicp = Some(cicp);
+                }
+            }
+            b"prof" | b"rICC" => {
+                let icc = &body[4..];
+                if (primary_scoped || out.icc_profile.is_none())
+                    && icc.len() >= 128
+                    && &icc[36..40] == b"acsp"
+                {
+                    out.icc_profile = Some(icc.to_vec());
+                }
+                if out.cicp.is_none() {
+                    out.cicp = super::detect_hdr_from_icc_profile(icc);
+                }
+            }
+            _ => {}
+        },
+        b"clli" if body.len() >= 4 => {
+            let max_cll = u16::from_be_bytes([body[0], body[1]]) as f32;
+            if max_cll > out.max_nits {
+                out.max_nits = max_cll.min(10_000.0);
+            }
+        }
+        b"mdcv" if body.len() >= 20 => {
+            let max_lum = u32::from_be_bytes(body[16..20].try_into().unwrap()) as f32 / 10_000.0;
+            if max_lum > out.max_nits {
+                out.max_nits = max_lum.min(10_000.0);
+            }
+        }
+        _ => {}
     }
 }
 

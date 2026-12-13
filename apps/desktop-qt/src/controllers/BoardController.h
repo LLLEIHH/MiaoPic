@@ -1,6 +1,5 @@
 #pragma once
 
-#include <QAbstractListModel>
 #include <QHash>
 #include <QJsonObject>
 #include <QObject>
@@ -19,6 +18,7 @@
 #include <vector>
 
 #include "controllers/ControllerCommon.h"
+#include "models/BoardNodesModel.h"
 
 namespace miaopic {
 
@@ -26,184 +26,6 @@ class AppShellController;
 class EngineController;
 class LibraryController;
 class MediaRegistry;
-
-struct BoardNodeItemData;
-
-/// 白板节点模型单行强类型快照（用于 60fps 细粒度 role 更新，零每帧 QVariantMap 堆分配）。
-struct BoardNodeModelRow {
-    QString id;
-    QString parentId;
-    QString nodeType;
-    QString assetId;
-    double x = 0.0;
-    double y = 0.0;
-    double wx = 0.0;
-    double wy = 0.0;
-    double width = 200.0;
-    double height = 200.0;
-    double rotation = 0.0;
-    QString zIndex;
-    QString title;
-    QString text;
-    double fontSize = 14.0;
-    bool bold = false;
-    bool italic = false;
-    bool underline = false;
-    int fontWeight = 0;
-    QString textColor;
-    QString bgColor;
-    double bgOpacity = 1.0;
-    double bgRadius = 8.0;
-    QString textVariant = QStringLiteral("sticky");
-    QString textAlign = QStringLiteral("left");
-    QString borderColor;
-    bool locked = false;
-    bool flipH = false;
-    bool flipV = false;
-    bool grayscale = false;
-    double cropX = 0.0;
-    double cropY = 0.0;
-    double cropW = 1.0;
-    double cropH = 1.0;
-    bool hasCrop = false;
-    QString thumbUrl;
-    QString previewUrl;
-    QString fileUrl;
-    QString ext;
-    double naturalWidth = 0.0;
-    double naturalHeight = 0.0;
-    QString fileName;
-    bool isOffline = false;
-    bool missingAsset = false;
-
-    [[nodiscard]] QVariantMap toVariantMap() const;
-    bool operator==(const BoardNodeModelRow& o) const = default;
-};
-
-/// 稳定的白板节点列表模型：
-/// 暴露细粒度独立 Role，拖拽移动、调整大小、调节文字样式时仅原地更新目标节点与变更字段，
-/// 彻底避免全节点排序、QVariantMap 全量重建与非相关 QML 绑定级联重算。
-class BoardNodesModel final : public QAbstractListModel {
-    Q_OBJECT
-
-public:
-    enum Roles {
-        NodeDataRole = Qt::UserRole + 1,
-        NodeIdRole,
-        ParentIdRole,
-        NodeTypeRole,
-        AssetIdRole,
-        WxRole,
-        WyRole,
-        WidthRole,
-        HeightRole,
-        RotationRole,
-        ZIndexRole,
-        TitleRole,
-        TextRole,
-        FontSizeRole,
-        BoldRole,
-        ItalicRole,
-        UnderlineRole,
-        FontWeightRole,
-        TextColorRole,
-        BgColorRole,
-        BgOpacityRole,
-        BgRadiusRole,
-        TextVariantRole,
-        TextAlignRole,
-        BorderColorRole,
-        LockedRole,
-        FlipHRole,
-        FlipVRole,
-        GrayscaleRole,
-        CropXRole,
-        CropYRole,
-        CropWRole,
-        CropHRole,
-        HasCropRole,
-        ThumbUrlRole,
-        PreviewUrlRole,
-        FileUrlRole,
-        ExtRole,
-        NaturalWidthRole,
-        NaturalHeightRole,
-        FileNameRole,
-        IsOfflineRole,
-        MissingAssetRole,
-    };
-
-    explicit BoardNodesModel(QObject* parent = nullptr);
-
-    [[nodiscard]] int rowCount(const QModelIndex& parent = QModelIndex()) const override;
-    [[nodiscard]] QVariant data(const QModelIndex& index, int role = Qt::DisplayRole) const override;
-    [[nodiscard]] QHash<int, QByteArray> roleNames() const override;
-
-    void syncFrom(QVector<BoardNodeModelRow> nextRows);
-    void updateRowGeometry(int row, double x, double y, double wx, double wy, double w, double h);
-    void updateRowStyle(int row, const BoardNodeItemData& n);
-    void updateRowVisualProps(int row, const BoardNodeItemData& n, bool effectiveLocked);
-    void updateRowText(int row, const QString& title, const QString& text);
-    [[nodiscard]] QVariantList toVariantList() const;
-    [[nodiscard]] QVariantMap rowVariantMap(int row) const;
-
-private:
-    template <typename Fn>
-    void editRowRoles(int row, int reserveCap, Fn&& fn);
-    QVector<BoardNodeModelRow> m_rows;
-};
-
-/// 内存中单个白板节点（含局部坐标与渲染用派生世界坐标）。
-struct BoardNodeItemData {
-    QString id;
-    QString parentId;
-    QString nodeType;  // "frame" | "image" | "text"
-    QString assetId;
-    double x = 0.0;
-    double y = 0.0;
-    double width = 200.0;
-    double height = 200.0;
-    double rotation = 0.0;
-    QString zIndex;
-    QString propsJson = QStringLiteral("{}");
-
-    // 预解析后的 propsJson 缓存（仅在 propsJson 变更时刷新，60fps 拖拽/缩放与属性读取零 JSON 解析）
-    QString cachedTitle;
-    QString cachedText;
-    double cachedFontSize = 14.0;
-    bool cachedBold = false;
-    bool cachedItalic = false;
-    bool cachedUnderline = false;
-    int cachedFontWeight = 0;
-    QString cachedTextColor;
-    QString cachedBgColor;
-    double cachedBgOpacity = 1.0;
-    double cachedBgRadius = 8.0;
-    QString cachedTextVariant = QStringLiteral("sticky");
-    QString cachedTextAlign = QStringLiteral("left");
-    QString cachedBorderColor;
-    bool cachedLocked = false;
-    bool cachedFlipH = false;
-    bool cachedFlipV = false;
-    bool cachedGrayscale = false;
-    double cachedCropX = 0.0;
-    double cachedCropY = 0.0;
-    double cachedCropW = 1.0;
-    double cachedCropH = 1.0;
-    bool cachedHasCrop = false;
-
-    void syncPropsCache();
-
-    // 关联素材摘要（若 nodeType == "image" 且 assetId 存在）
-    QString assetFileName;
-    QString assetExt;
-    QString assetAbsPath;
-    QString assetFileHash;
-    double naturalWidth = 0.0;
-    double naturalHeight = 0.0;
-    bool assetOffline = false;
-    bool assetTrashed = false;
-};
 
 struct BoardDirtySet {
     bool viewport = false;
@@ -311,11 +133,11 @@ public:
     Q_INVOKABLE void updateNodeText(const QString& nodeId, const QString& textOrTitle);
     Q_INVOKABLE QVariantMap nodeById(const QString& nodeId) const;
     Q_INVOKABLE QStringList selectedTextNodeIds() const;
-    Q_INVOKABLE void beginStyleEdit(const QStringList& nodeIds);
+    void beginStyleEdit(const QStringList& nodeIds);
     Q_INVOKABLE void previewTextStyle(const QStringList& nodeIds, const QVariantMap& stylePatch);
     Q_INVOKABLE void commitStyleEdit();
     Q_INVOKABLE void updateTextStyle(const QStringList& nodeIds, const QVariantMap& stylePatch);
-    Q_INVOKABLE void resetTextStyle(const QStringList& nodeIds);
+    void resetTextStyle(const QStringList& nodeIds);
     Q_INVOKABLE void beginSelectedTextStyleEdit() { beginStyleEdit(selectedTextNodeIds()); }
     Q_INVOKABLE void setSelectedTextFontSize(int size) {
         applySelectedTextPatch({{QStringLiteral("fontSize"), std::clamp(size, 8, 200)}});
@@ -401,7 +223,6 @@ public:
                                     const QString& borderColor);
     Q_INVOKABLE void cloneSelectedNodes();
     Q_INVOKABLE void copySelectedNodesToClipboard();
-    Q_INVOKABLE void copyImageNodeBitmap(const QString& nodeId);
     Q_INVOKABLE void pasteAtWorld(double worldX, double worldY);
     Q_INVOKABLE bool canPaste() const;
     Q_INVOKABLE QVariantMap computeFitAllViewport(double viewWidth, double viewHeight,
@@ -471,18 +292,29 @@ private:
     void registerNodeAssets();
     QPointF computeWorldPos(const QString& nodeId) const;
     int findNodeIndex(const QString& nodeId) const;
+    [[nodiscard]] QString currentMaxZ() const;
+    [[nodiscard]] static QString nextFractionalZAfter(const QString& prevZ);
     QString nextLocalTopZ() const;
     QString addSimpleNode(const QString& nodeType, const QString& propKey, const QString& propVal,
                           double worldX, double worldY, double minW, double minH, double width,
                           double height);
     QJsonObject buildDirtyPatchJson(uint64_t patchSeq) const;
     void resetSessionTracking();
-    QJsonObject buildGeoNodesPayload(const QString& op, const QString& mode) const;
+    QJsonObject buildGeoNodesPayload(const QString& op, const QString& mode,
+                                     const QStringList& selectedIds) const;
+    QJsonObject buildGeoNodesPayload(const QString& op, const QString& mode) const {
+        return buildGeoNodesPayload(op, mode, m_selectedIds);
+    }
+    [[nodiscard]] QStringList filterUnlockedSelected(int* outLockedCount = nullptr) const;
+    bool reparentNodeInternal(const QString& nodeId, const QString& newParentId,
+                              bool recordUndoAndFlush, bool notifyLocked,
+                              bool deferRebuild = false);
+    void copyImageNodeBitmapInternal(const QString& nodeId, bool includeBoardNodes,
+                                     const QString& boardMarker);
     QJsonObject buildZOrderPayload(const QString& mode, const QStringList& selectedLayerIds,
                                    bool framesLayer) const;
     template <typename ApplyFn>
     void applyGeoOp(const QJsonObject& req, const QString& errPrefix, ApplyFn&& applyFn);
-    void reorderSelected(const QString& mode, const QString& targetId);
     void reorderSelectedLayer(const QString& mode);
     QString findOverlappingFrameId(const QString& nodeId) const;
     QStringList collectDescendantIds(const QString& frameId) const;
@@ -521,6 +353,7 @@ private:
     double m_vpZoom = 1.0;
     uint64_t m_loadSeq = 0;
     uint64_t m_reverseRefSeq = 0;
+    uint64_t m_copySeq = 0;
 
     std::vector<BoardNodeItemData> m_nodes;
     QHash<QString, int> m_nodeIndexById;

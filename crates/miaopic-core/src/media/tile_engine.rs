@@ -5,7 +5,7 @@
 //! - 预算内的大图（如 `1920×32000` 电商长图）装入单槽会话缓存，后续所有瓦片 `< 1 ms` 命中。
 
 use std::fs::{self, File};
-use std::io::{BufReader, Cursor, Read};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::OnceLock;
@@ -14,11 +14,10 @@ use std::time::UNIX_EPOCH;
 use parking_lot::Mutex;
 use serde::Serialize;
 use tiff::decoder::Decoder as TiffDecoder;
-use zune_jpeg::zune_core::{bytestream::ZCursor, options::DecoderOptions};
 
 use crate::error::{MiaoError, MiaoResult};
 
-use super::decode::{self, extract_exif_orientation, DecodedImage};
+use super::decode::{self, DecodedImage};
 use super::format::{self, ImageFormat};
 use super::psd;
 use super::resize;
@@ -242,6 +241,14 @@ pub fn decode_tile_file(
         resize::premultiply_rgba_inplace(&mut img.rgba, img.width, img.height)?;
         return Ok(DecodedTile { image: img, natural_width: nw, natural_height: nh, premultiplied: true });
     }
+    let est_min = (nw as usize).saturating_mul(nh as usize).saturating_mul(3);
+    if est_min > SESSION_CACHE_MAX_BYTES {
+        return Err(MiaoError::DecodeFailed(format!(
+            "格式 .{} 超大图（{nw}×{nh}）缓冲超出会话预算上限（{} MiB）",
+            fmt.ext(),
+            SESSION_CACHE_MAX_BYTES / (1024 * 1024)
+        )));
+    }
 
     let session = load_tile_session(path, fmt, mtime_ns, file_len, cancel)?;
     let tile = crop_session_tile(&session, tile_x, tile_y, ts)?;
@@ -343,32 +350,39 @@ fn probe_file_dimensions(path: &Path) -> MiaoResult<(u32, u32, ImageFormat)> {
             let f = File::open(path)?;
             let dec = png::Decoder::new(BufReader::with_capacity(32 * 1024, f));
             let r = dec.read_info().map_err(|e| MiaoError::DecodeFailed(format!("PNG 头部解析失败: {e}")))?;
-            (r.info().width, r.info().height)
+            let (rw, rh) = (r.info().width, r.info().height);
+            let orient = r
+                .info()
+                .exif_metadata
+                .as_deref()
+                .and_then(decode::parse_tiff_orientation)
+                .filter(|o| (1..=8).contains(o))
+                .unwrap_or(1);
+            if matches!(orient, 5..=8) { (rh, rw) } else { (rw, rh) }
         }
-        ImageFormat::Jpeg => {
-            let bytes = fs::read(path)?;
-            let opts = DecoderOptions::default()
-                .set_max_width(MAX_TILE_SOURCE_DIM as usize)
-                .set_max_height(MAX_TILE_SOURCE_DIM as usize);
-            let mut dec = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(&bytes), opts);
-            dec.decode_headers().map_err(|e| MiaoError::DecodeFailed(format!("JPEG 头部解析失败: {e:?}")))?;
-            let info = dec.info().ok_or_else(|| MiaoError::DecodeFailed("JPEG 缺少尺寸".into()))?;
-            let (rw, rh) = (u32::from(info.width), u32::from(info.height));
-            if matches!(extract_exif_orientation(ImageFormat::Jpeg, &bytes), 5..=8) { (rh, rw) } else { (rw, rh) }
-        }
+        ImageFormat::Jpeg => probe_jpeg_dimensions_stream(path)?,
         ImageFormat::WebP => {
             let mut f = File::open(path)?;
             let mut head = vec![0u8; 64 * 1024];
             let n = f.read(&mut head)?;
             head.truncate(n);
-            super::router::webp_dimensions(&head)
-                .ok_or_else(|| MiaoError::DecodeFailed("WebP 尺寸探测失败".into()))?
+            let (rw, rh) = super::router::webp_dimensions(&head)
+                .ok_or_else(|| MiaoError::DecodeFailed("WebP 尺寸探测失败".into()))?;
+            let orient = probe_webp_exif_orientation_stream(&mut f).unwrap_or(1);
+            if matches!(orient, 5..=8) { (rh, rw) } else { (rw, rh) }
         }
         ImageFormat::Tiff => {
             let f = File::open(path)?;
             let mut dec = TiffDecoder::new(BufReader::new(f))
                 .map_err(|e| MiaoError::DecodeFailed(format!("TIFF 头部解析失败: {e}")))?;
-            dec.dimensions().map_err(|e| MiaoError::DecodeFailed(e.to_string()))?
+            let (rw, rh) = dec.dimensions().map_err(|e| MiaoError::DecodeFailed(e.to_string()))?;
+            let orient = dec
+                .find_tag_unsigned::<u16>(tiff::tags::Tag::Orientation)
+                .ok()
+                .flatten()
+                .filter(|o| (1..=8).contains(o))
+                .unwrap_or(1);
+            if matches!(orient, 5..=8) { (rh, rw) } else { (rw, rh) }
         }
         ImageFormat::PsdRgb8 => {
             let f = File::open(path)?;
@@ -376,10 +390,136 @@ fn probe_file_dimensions(path: &Path) -> MiaoResult<(u32, u32, ImageFormat)> {
             (m.width, m.height)
         }
         _ => {
-            let bytes = fs::read(path)?;
-            decode::probe_fast_dimensions(fmt, &bytes)
-                .ok_or_else(|| MiaoError::DecodeFailed("无法探测图像尺寸".into()))?
+            let mut f = File::open(path)?;
+            let mut head = Vec::with_capacity(64 * 1024);
+            (&mut f).take(256 * 1024).read_to_end(&mut head)?;
+            if let Some(dims) = decode::probe_fast_dimensions(fmt, &head) {
+                dims
+            } else {
+                let bytes = fs::read(path)?;
+                decode::probe_fast_dimensions(fmt, &bytes)
+                    .ok_or_else(|| MiaoError::DecodeFailed("无法探测图像尺寸".into()))?
+            }
         }
     };
     Ok((w, h, fmt))
+}
+
+/// 零全量读盘流式探测 JPEG 尺寸与 EXIF Orientation（先读 64 KB 头部快路径，大 APP 段时逐段 `seek` 跳过）。
+fn probe_jpeg_dimensions_stream(path: &Path) -> MiaoResult<(u32, u32)> {
+    let mut f = File::open(path)?;
+    let mut head = Vec::with_capacity(64 * 1024);
+    (&mut f).take(64 * 1024).read_to_end(&mut head)?;
+    let scan = decode::scan_jpeg_headers_once(&head);
+    if scan.width > 0 && scan.height > 0 {
+        return Ok(if matches!(scan.exif_orientation, 5..=8) {
+            (scan.height, scan.width)
+        } else {
+            (scan.width, scan.height)
+        });
+    }
+
+    // 罕见超大 APP/XMP/ICC 头部超出 64 KB：直接按标记段流式 seek 定位 SOF 与 APP1 EXIF
+    f.seek(SeekFrom::Start(0))?;
+    let mut soi = [0u8; 2];
+    f.read_exact(&mut soi)
+        .map_err(|e| MiaoError::DecodeFailed(format!("JPEG 头部读取失败: {e}")))?;
+    if soi != [0xFF, 0xD8] {
+        return Err(MiaoError::DecodeFailed("JPEG 缺少 SOI 标记".into()));
+    }
+
+    let mut orient = scan.exif_orientation;
+    let mut dims: Option<(u32, u32)> = None;
+    let mut b = [0u8; 1];
+    for _ in 0..512 {
+        loop {
+            if f.read(&mut b)? == 0 {
+                break;
+            }
+            if b[0] == 0xFF {
+                break;
+            }
+        }
+        let mut marker = 0xFFu8;
+        while marker == 0xFF {
+            if f.read(&mut b)? == 0 {
+                break;
+            }
+            marker = b[0];
+        }
+        if marker == 0xFF || marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        if matches!(marker, 0x01 | 0xD0..=0xD8) {
+            continue;
+        }
+        let mut len_buf = [0u8; 2];
+        if f.read_exact(&mut len_buf).is_err() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes(len_buf) as usize;
+        if seg_len < 2 {
+            break;
+        }
+        let payload_len = seg_len - 2;
+        let is_sof = matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF);
+        if is_sof && payload_len >= 5 {
+            let mut sof = [0u8; 5];
+            f.read_exact(&mut sof)
+                .map_err(|e| MiaoError::DecodeFailed(format!("JPEG SOF 读取失败: {e}")))?;
+            let rh = u32::from(u16::from_be_bytes([sof[1], sof[2]]));
+            let rw = u32::from(u16::from_be_bytes([sof[3], sof[4]]));
+            dims = Some((rw, rh));
+            break;
+        } else if marker == 0xE1 && orient == 1 && (14..=256 * 1024).contains(&payload_len) {
+            let mut payload = vec![0u8; payload_len];
+            if f.read_exact(&mut payload).is_err() {
+                break;
+            }
+            if let Some(tiff) = payload.strip_prefix(b"Exif\0\0") {
+                if let Some(o) = decode::parse_tiff_orientation(tiff).filter(|&o| (1..=8).contains(&o)) {
+                    orient = o;
+                }
+            }
+        } else if f.seek(SeekFrom::Current(payload_len as i64)).is_err() {
+            break;
+        }
+    }
+
+    let (rw, rh) = dims.filter(|&(w, h)| w > 0 && h > 0)
+        .ok_or_else(|| MiaoError::DecodeFailed("JPEG 缺少尺寸".into()))?;
+    Ok(if matches!(orient, 5..=8) { (rh, rw) } else { (rw, rh) })
+}
+
+/// 零全量读盘扫描 WebP RIFF 块头定位尾部/中部 `EXIF` 块，解析 EXIF Orientation。
+fn probe_webp_exif_orientation_stream(f: &mut File) -> Option<u16> {
+    f.seek(SeekFrom::Start(0)).ok()?;
+    let mut riff = [0u8; 12];
+    f.read_exact(&mut riff).ok()?;
+    if &riff[0..4] != b"RIFF" || &riff[8..12] != b"WEBP" {
+        return None;
+    }
+    let file_len = f.metadata().ok()?.len();
+    let mut pos = 12u64;
+    let mut hdr = [0u8; 8];
+    for _ in 0..256 {
+        if pos.checked_add(8)? > file_len {
+            break;
+        }
+        f.seek(SeekFrom::Start(pos)).ok()?;
+        f.read_exact(&mut hdr).ok()?;
+        let len = u64::from(u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]));
+        let data_end = pos.checked_add(8)?.checked_add(len)?;
+        if data_end > file_len {
+            break;
+        }
+        if &hdr[0..4] == b"EXIF" && len > 0 && len <= 1024 * 1024 {
+            let mut buf = vec![0u8; len as usize];
+            f.read_exact(&mut buf).ok()?;
+            let tiff = buf.strip_prefix(b"Exif\0\0").unwrap_or(&buf);
+            return decode::parse_tiff_orientation(tiff).filter(|o| (1..=8).contains(o));
+        }
+        pos = data_end.checked_add(len & 1)?;
+    }
+    None
 }

@@ -1,19 +1,23 @@
 //! NAS 协作模式 L2.5 共享缩略图缓存与后台低并发配额预热。
 
+use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use parking_lot::Mutex;
 use rusqlite::params;
 
 use crate::db::migrate::now_ms;
 use crate::db::pool;
 
-use super::cache::CacheStore;
+use super::cache::{read_webp_header_dims_and_len, CacheKind, CacheStore};
 use super::decode;
 use super::format::ImageFormat;
 use super::thumb_db::{ThumbCacheIndex, ThumbCacheRecord, COLOR_PIPE_VERSION};
-use super::thumb_policy::{quantize_disk_bucket, ThumbTier, STANDARD_BUCKETS};
+use super::thumb_engine::ClearFence;
+use super::thumb_policy::{quantize_disk_bucket, DisplayTier, ThumbTier, STANDARD_BUCKETS};
 
 pub const SHARED_NAS_THUMB_BUCKET: u32 = 768;
 pub const PREWARM_QUOTA_RATIO_NUM: u64 = 7;
@@ -59,9 +63,46 @@ impl SharedCacheCounters {
     }
 }
 
+/// 无显示档位上下文时的保守档位推断：
+/// 仅 `>= 1024` 在全显示档位（含 `DisplayTier::XL`）下严格属于 `Quality`，避免将 `XL + Speed (768)` 误判为 `Quality`。
 #[inline]
 pub fn infer_shared_tier(bucket: u32) -> ThumbTier {
-    if bucket >= SHARED_NAS_THUMB_BUCKET { ThumbTier::Quality } else { ThumbTier::Speed }
+    if bucket >= 1024 { ThumbTier::Quality } else { ThumbTier::Speed }
+}
+
+/// 结合当前 `DisplayTier` 与 `ThumbPolicy::base_bucket` 阈值精确推断已落盘桶的档位（避免 `XL + Speed (768)` 误判为 `Quality`）。
+#[inline]
+pub fn infer_shared_tier_for(bucket: u32, display_tier: DisplayTier) -> ThumbTier {
+    let quality_threshold = display_tier.base_bucket(ThumbTier::Quality, 1.5);
+    if bucket >= quality_threshold { ThumbTier::Quality } else { ThumbTier::Speed }
+}
+
+/// 登记已知尺寸与字节大小的 WebP 缩略图元数据至本地 SQLite `thumb_cache`（零像素解码、零全文件读取）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn upsert_webp_record_dims(
+    index: &ThumbCacheIndex,
+    asset_id: &str,
+    file_mtime_ns: i64,
+    bucket: u32,
+    tier: ThumbTier,
+    source_hash: &str,
+    thumb_width: u32,
+    thumb_height: u32,
+    byte_size: u64,
+) {
+    let _ = index.upsert(&ThumbCacheRecord {
+        asset_id: asset_id.to_string(),
+        file_mtime_ns,
+        bucket_size: quantize_disk_bucket(bucket),
+        tier,
+        thumb_width,
+        thumb_height,
+        is_cropped: false,
+        byte_size,
+        last_accessed_at: now_ms(),
+        source_hash: source_hash.to_string(),
+        color_pipe_ver: COLOR_PIPE_VERSION,
+    });
 }
 
 /// 探测已有 WebP 尺寸头并登记至本地 SQLite `thumb_cache`（零像素解码）。
@@ -75,37 +116,55 @@ pub(crate) fn upsert_webp_record(
     webp_bytes: &[u8],
 ) {
     let (tw, th) = decode::probe_fast_dimensions(ImageFormat::WebP, webp_bytes).unwrap_or((0, 0));
-    let _ = index.upsert(&ThumbCacheRecord {
-        asset_id: asset_id.to_string(),
+    upsert_webp_record_dims(
+        index,
+        asset_id,
         file_mtime_ns,
-        bucket_size: quantize_disk_bucket(bucket),
+        bucket,
         tier,
-        thumb_width: tw,
-        thumb_height: th,
-        is_cropped: false,
-        byte_size: webp_bytes.len() as u64,
-        last_accessed_at: now_ms(),
-        source_hash: source_hash.to_string(),
-        color_pipe_ver: COLOR_PIPE_VERSION,
-    });
+        source_hash,
+        tw,
+        th,
+        webp_bytes.len() as u64,
+    );
 }
 
-/// 从 L2.5 共享缓存读取 `file_hash` 最高规格 WebP 并原子回填至本机 SSD。
+/// 从 L2.5 共享缓存读取 `file_hash` 最高规格 WebP 并原子回填至本机 SSD（受 `clear_fence` 世代屏障约束）。
 pub(crate) fn try_hydrate_from_shared_cache(
     local_cache: &CacheStore,
     sync_dir: &Path,
     file_hash: &str,
+    display_tier: DisplayTier,
+    preferred_bucket: Option<u32>,
+    clear_fence: Option<(&ClearFence, u64)>,
 ) -> Option<HydratedSharedThumb> {
     if !is_valid_hash(file_hash) || !sync_dir.is_dir() {
         return None;
     }
-    let (found_bucket, _, webp_bytes) = CacheStore::new(sync_dir).find_any_thumb(file_hash)?;
+    let shared = CacheStore::new(sync_dir);
+    let (found_bucket, _, webp_bytes) = match preferred_bucket {
+        Some(pb) => shared.find_best_thumb(file_hash, pb)?,
+        None => shared.find_any_thumb(file_hash)?,
+    };
     if webp_bytes.is_empty() {
         return None;
     }
     let bucket = quantize_disk_bucket(found_bucket);
-    let local_path = local_cache.write_bucket_thumb(bucket, file_hash, &webp_bytes, false).ok()?;
-    Some(HydratedSharedThumb { bucket, tier: infer_shared_tier(bucket), local_path, webp_bytes })
+    let local_path = if let Some((fence, start_gen)) = clear_fence {
+        fence
+            .run_if_current(start_gen, || {
+                local_cache.write_bucket_thumb(bucket, file_hash, &webp_bytes, false)
+            })?
+            .ok()?
+    } else {
+        local_cache.write_bucket_thumb(bucket, file_hash, &webp_bytes, false).ok()?
+    };
+    Some(HydratedSharedThumb {
+        bucket,
+        tier: infer_shared_tier_for(bucket, display_tier),
+        local_path,
+        webp_bytes,
+    })
 }
 
 /// 将本机新生成的 WebP 原子回传到 NAS 共享目录（严禁降级覆盖，只读/断网静默跳过）。
@@ -158,13 +217,133 @@ impl Drop for ActiveGuard<'_> {
     }
 }
 
+/// NAS 预热目录分片缓存：先一次列举 `sync_dir/thumbs` 确定存在的桶目录，再按需缓存每个 `(bucket, shard_d1)` 的目录列表，
+/// 将 1 万张未缓存素材的 5 万次串行 SMB `CreateFile` 探测压缩到最多几百次 `QUERY_DIRECTORY`（空目录仅 1 次）。
+type ShardCache<K> = Mutex<HashMap<K, Option<HashSet<String>>>>;
+
+struct SharedDirCatalog {
+    shared_cache: CacheStore,
+    thumbs_dir: PathBuf,
+    /// 按降序排列、NAS 上实际存在的标准像素桶目录
+    existing_buckets: Vec<u32>,
+    /// NAS 上实际存在的旧两级分片一级目录集合（如 `a3`）
+    existing_legacy_d1: HashSet<String>,
+    /// `(bucket, d1)` -> 该分片下所有 `.webp` 文件名集合（`None` 表示分片目录不存在）
+    bucket_shards: ShardCache<(u32, String)>,
+    /// `(d1, d2)` -> 旧布局分片下所有 `.webp` 文件名集合
+    legacy_shards: ShardCache<(String, String)>,
+}
+
+impl SharedDirCatalog {
+    fn open(sync_dir: &Path) -> Self {
+        let thumbs_dir = sync_dir.join("thumbs");
+        let mut present_names: HashSet<String> = HashSet::new();
+        if let Ok(entries) = fs::read_dir(&thumbs_dir) {
+            for e in entries.flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    if let Some(name) = e.file_name().to_str() {
+                        present_names.insert(name.to_string());
+                    }
+                }
+            }
+        }
+        let existing_buckets: Vec<u32> = STANDARD_BUCKETS
+            .iter()
+            .rev()
+            .copied()
+            .filter(|b| present_names.contains(&b.to_string()))
+            .collect();
+        let existing_legacy_d1: HashSet<String> = present_names
+            .into_iter()
+            .filter(|n| n.len() == 2 && n.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .collect();
+        Self {
+            shared_cache: CacheStore::new(sync_dir),
+            thumbs_dir,
+            existing_buckets,
+            existing_legacy_d1,
+            bucket_shards: Mutex::new(HashMap::new()),
+            legacy_shards: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.existing_buckets.is_empty() && self.existing_legacy_d1.is_empty()
+    }
+
+    fn list_webp_names(dir: &Path) -> Option<HashSet<String>> {
+        let entries = fs::read_dir(dir).ok()?;
+        let mut names = HashSet::new();
+        for e in entries.flatten() {
+            if let Some(name) = e.file_name().to_str() {
+                if name.ends_with(".webp") {
+                    names.insert(name.to_string());
+                }
+            }
+        }
+        Some(names)
+    }
+
+    fn has_in_bucket_shard(&self, bucket: u32, d1: &str, filename: &str) -> bool {
+        let key = (bucket, d1.to_string());
+        if let Some(cached) = self.bucket_shards.lock().get(&key) {
+            return cached.as_ref().is_some_and(|s| s.contains(filename));
+        }
+        let dir = self.thumbs_dir.join(bucket.to_string()).join(d1);
+        let listed = Self::list_webp_names(&dir);
+        let hit = listed.as_ref().is_some_and(|s| s.contains(filename));
+        self.bucket_shards.lock().insert(key, listed);
+        hit
+    }
+
+    fn has_in_legacy_shard(&self, d1: &str, d2: &str, filename: &str) -> bool {
+        let key = (d1.to_string(), d2.to_string());
+        if let Some(cached) = self.legacy_shards.lock().get(&key) {
+            return cached.as_ref().is_some_and(|s| s.contains(filename));
+        }
+        let dir = self.thumbs_dir.join(d1).join(d2);
+        let listed = Self::list_webp_names(&dir);
+        let hit = listed.as_ref().is_some_and(|s| s.contains(filename));
+        self.legacy_shards.lock().insert(key, listed);
+        hit
+    }
+
+    /// 零盲探 SMB：仅在分片目录索引确认目标 `.webp` 存在时才发起单次文件读取。
+    fn locate_and_read(&self, file_hash: &str) -> Option<(u32, Vec<u8>)> {
+        if !is_valid_hash(file_hash) {
+            return None;
+        }
+        let d1 = &file_hash[0..2];
+        let filename = format!("{file_hash}.webp");
+        for &bucket in &self.existing_buckets {
+            if self.has_in_bucket_shard(bucket, d1, &filename) {
+                if let Some(bytes) = self.shared_cache.read_bucket_thumb(bucket, file_hash) {
+                    return Some((bucket, bytes));
+                }
+            }
+        }
+        if self.existing_legacy_d1.contains(d1) {
+            let d2 = &file_hash[2..4];
+            if self.has_in_legacy_shard(d1, d2, &filename) {
+                if let Some(bytes) = self.shared_cache.read(CacheKind::Thumb, file_hash) {
+                    return Some((384, bytes));
+                }
+            }
+        }
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_nas_prewarm(
     db_path: PathBuf,
     sync_dir: PathBuf,
     local_cache: CacheStore,
     index: Arc<ThumbCacheIndex>,
     counters: Arc<SharedCacheCounters>,
+    clear_fence: Arc<ClearFence>,
     disk_quota_mb: u64,
+    display_tier: DisplayTier,
 ) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_clone = Arc::clone(&cancel);
@@ -177,7 +356,18 @@ pub(crate) fn spawn_nas_prewarm(
     let handle = std::thread::Builder::new()
         .name("miaopic-nas-prewarm".into())
         .spawn(move || {
-            run_nas_prewarm(&db_path, &sync_dir, &local_cache, &index, &counters_clone, disk_quota_mb, generation, &cancel_clone);
+            run_nas_prewarm(
+                &db_path,
+                &sync_dir,
+                &local_cache,
+                &index,
+                &counters_clone,
+                &clear_fence,
+                disk_quota_mb,
+                display_tier,
+                generation,
+                &cancel_clone,
+            );
         })
         .unwrap_or_else(|_| {
             if counters.prewarm_generation.load(Ordering::Acquire) == generation {
@@ -195,7 +385,9 @@ fn run_nas_prewarm(
     local_cache: &CacheStore,
     index: &ThumbCacheIndex,
     counters: &SharedCacheCounters,
+    clear_fence: &ClearFence,
     disk_quota_mb: u64,
+    display_tier: DisplayTier,
     generation: u64,
     cancel: &AtomicBool,
 ) {
@@ -215,6 +407,7 @@ fn run_nas_prewarm(
         return;
     }
     counters.prewarm_total.store(candidates.len() as u64, Ordering::Relaxed);
+    let catalog = SharedDirCatalog::open(sync_dir);
 
     let worker_count = PREWARM_MAX_WORKERS.min(candidates.len()).max(1);
     let cursor = AtomicUsize::new(0);
@@ -226,7 +419,7 @@ fn run_nas_prewarm(
                 }
                 let idx = cursor.fetch_add(1, Ordering::Relaxed);
                 let Some(cand) = candidates.get(idx) else { break };
-                process_prewarm_item(cand, sync_dir, local_cache, index, counters);
+                process_prewarm_item(cand, &catalog, local_cache, index, counters, clear_fence, display_tier);
                 counters.prewarm_done.fetch_add(1, Ordering::Relaxed);
             });
         }
@@ -235,22 +428,58 @@ fn run_nas_prewarm(
 
 fn process_prewarm_item(
     cand: &PrewarmCandidate,
-    sync_dir: &Path,
+    catalog: &SharedDirCatalog,
     local_cache: &CacheStore,
     index: &ThumbCacheIndex,
     counters: &SharedCacheCounters,
+    clear_fence: &ClearFence,
+    display_tier: DisplayTier,
 ) {
+    let start_gen = clear_fence.current();
     let asset_key = format!("asset/{}", cand.asset_id);
     if index.get(&asset_key).is_some() {
         return;
     }
     let mtime_ns = cand.mtime_ms.saturating_mul(1_000_000);
-    if let Some((bucket, _, bytes)) = local_cache.find_any_thumb(&cand.file_hash) {
-        upsert_webp_record(index, &asset_key, mtime_ns, bucket, infer_shared_tier(bucket), &cand.file_hash, &bytes);
+    if let Some((bucket, path)) = local_cache.find_any_thumb_path(&cand.file_hash) {
+        if let Some((tw, th, byte_size)) = read_webp_header_dims_and_len(&path) {
+            let b = quantize_disk_bucket(bucket);
+            let _ = clear_fence.run_if_current(start_gen, || {
+                upsert_webp_record_dims(
+                    index,
+                    &asset_key,
+                    mtime_ns,
+                    b,
+                    infer_shared_tier_for(b, display_tier),
+                    &cand.file_hash,
+                    tw,
+                    th,
+                    byte_size,
+                );
+            });
+            return;
+        }
+    }
+    if catalog.is_empty() {
         return;
     }
-    if let Some(h) = try_hydrate_from_shared_cache(local_cache, sync_dir, &cand.file_hash) {
-        upsert_webp_record(index, &asset_key, mtime_ns, h.bucket, h.tier, &cand.file_hash, &h.webp_bytes);
+    let Some((found_bucket, webp_bytes)) = catalog.locate_and_read(&cand.file_hash) else {
+        return;
+    };
+    let bucket = quantize_disk_bucket(found_bucket);
+    let tier = infer_shared_tier_for(bucket, display_tier);
+    let written = clear_fence
+        .run_if_current(start_gen, || {
+            local_cache.write_bucket_thumb(bucket, &cand.file_hash, &webp_bytes, false)
+        })
+        .and_then(Result::ok);
+    if written.is_some()
+        && clear_fence
+            .run_if_current(start_gen, || {
+                upsert_webp_record(index, &asset_key, mtime_ns, bucket, tier, &cand.file_hash, &webp_bytes);
+            })
+            .is_some()
+    {
         counters.nas_hydrated.fetch_add(1, Ordering::Relaxed);
     }
 }

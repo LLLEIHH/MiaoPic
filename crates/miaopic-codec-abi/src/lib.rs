@@ -1,19 +1,22 @@
-//! MiaoPic L3 动态编解码插件稳定 C ABI（v1）。
+//! MiaoPic L3 动态编解码插件稳定 C ABI（v2）。
 //!
 //! ## 核心安全契约（对应架构文档 §2.3）
 //! 1. **宿主统一分配内存**：严禁插件返回自行 `malloc`/CRT 分配的堆指针给宿主释放，避免
 //!    Windows 多 CRT 堆跨模块释放崩溃。解码采用两步接口：`miaopic_codec_probe` 汇报所需
 //!    像素/ICC 缓冲字节数，宿主校验尺寸与字节预算并分配 `Vec<u8>` 后再调
-//!    `miaopic_codec_decode_into` 填充。
+//!    `miaopic_codec_decode_into` 填充；编码与无损重打包采用 ABI v2 单次流式回调
+//!    `MiaoCodecOutputSink`，由插件编码一次并逐块写入宿主 `Vec<u8>`（消除两次重编码）。
 //! 2. **进程生命周期常驻**：`libjxl`/`SVT-AV1` 等多线程编解码库持有内部线程池与 TLS，
 //!    宿主首次按需加载后永不调用 `FreeLibrary`/`dlclose`，规避卸载死锁与异步 `QImage` UAF。
 //! 3. **GPL-3.0 运行期许可证门禁**：插件必须通过 `spdx_license` 如实声明 SPDX 许可证；
 //!    宿主加载前自动拒绝 `AGPL-*`、`GPL-2.0-only`、`SSPL-*` 与专有许可证。
 
-use std::ffi::c_char;
+use std::ffi::{c_char, c_void};
 
-/// 当前 L3 动态插件 ABI 版本号。
-pub const MIAOPIC_CODEC_ABI_V1: u32 = 1;
+/// L3 动态插件 ABI v2 版本号（单次流式输出回调 + 编码背景色字段）。
+pub const MIAOPIC_CODEC_ABI_V2: u32 = 2;
+/// 当前宿主与插件共同约定的 L3 动态插件 ABI 版本号。
+pub const MIAOPIC_CODEC_ABI_CURRENT: u32 = MIAOPIC_CODEC_ABI_V2;
 
 /// 插件导出符号名常量（供宿主 `libloading` 与插件 `#[no_mangle]` 共用）。
 pub const SYM_PLUGIN_INFO: &[u8] = b"miaopic_codec_plugin_info\0";
@@ -153,17 +156,39 @@ pub struct MiaoCodecProbeInfo {
     pub required_icc_bytes: usize,
 }
 
-/// L3 编码参数（传给可选的 `miaopic_codec_encode_into`）。
+/// 宿主提供的单次流式输出写入回调（ABI v2）。
+///
+/// 插件在单次编码/无损转码期间可多次调用 `write_fn(ctx, data, len)` 将字节流追加到
+/// 宿主拥有的 `Vec<u8>` 中，彻底避免二次编码与跨 CRT 堆释放。
+/// 返回 `MiaoCodecStatus::Ok as i32`（`0`）表示写入成功；返回非零状态码表示宿主拒收或预算溢出，
+/// 插件必须立即中止并返回该状态码。
+pub type HostWriteOutputFn =
+    unsafe extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize) -> i32;
+
+/// 宿主单次流式输出接收器（ABI v2）。
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MiaoCodecOutputSink {
+    pub ctx: *mut c_void,
+    pub write_fn: HostWriteOutputFn,
+}
+
+/// L3 编码参数（传给可选的 `miaopic_codec_encode_into`，ABI v2）。
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct MiaoCodecEncodeParams {
+    pub struct_size: u32,
     pub width: u32,
     pub height: u32,
     pub quality: u8,
     pub lossless: u8,
     /// 为 1 时指示 AVIF 等编码器切换至 YUV 4:4:4 通道，避免细小红字/UI 图标渗色发虚。
     pub chroma_444: u8,
-    pub _reserved: u8,
+    /// 为 1 时表示 `bg_rgb` 有效，JPEG 等不透明格式编码器应按该背景色扁平化透明像素。
+    pub has_bg_rgb: u8,
+    /// 不透明格式（如 JPEG）的背景扁平化 RGB 值（仅 `has_bg_rgb != 0` 时有效）。
+    pub bg_rgb: [u8; 3],
+    pub _reserved: [u8; 5],
     pub format_ext_utf8: *const c_char,
     pub icc_ptr: *const u8,
     pub icc_len: usize,
@@ -192,26 +217,21 @@ pub type PluginDecodeIntoFn = unsafe extern "C" fn(
     out_written_icc: *mut usize,
 ) -> i32;
 
-/// 可选编码接口：若 `dst_ptr == NULL` 或 `dst_cap < required`，写入所需字节数至 `out_written`
-/// 并返回 `MiaoCodecStatus::BufferTooSmall`（宿主再按需精确分配缓冲调用第二次）。
+/// 可选单次流式编码接口（ABI v2）：插件仅编码一次，并通过 `out_sink->write_fn` 将字节写入宿主。
 pub type PluginEncodeIntoFn = unsafe extern "C" fn(
     rgba_ptr: *const u8,
     rgba_len: usize,
     params: *const MiaoCodecEncodeParams,
-    dst_ptr: *mut u8,
-    dst_cap: usize,
-    out_written: *mut usize,
+    out_sink: *const MiaoCodecOutputSink,
 ) -> i32;
 
-/// 可选无损转码接口（如 `libjxl` 的 JPEG ⇄ JXL 无损重打包）。
+/// 可选单次流式无损转码接口（ABI v2，如 `libjxl` 的 JPEG ⇄ JXL 无损重打包）。
 pub type PluginTranscodeIntoFn = unsafe extern "C" fn(
     src_ptr: *const u8,
     src_len: usize,
     src_ext_utf8: *const c_char,
     dst_ext_utf8: *const c_char,
-    dst_ptr: *mut u8,
-    dst_cap: usize,
-    out_written: *mut usize,
+    out_sink: *const MiaoCodecOutputSink,
 ) -> i32;
 
 /// 校验 SPDX 许可证字符串是否满足 MiaoPic GPL-3.0 内存级加载合规门禁。
@@ -276,5 +296,19 @@ mod tests {
         assert!(!is_gpl3_compatible_spdx("GPL-2.0-only"));
         assert!(!is_gpl3_compatible_spdx("Proprietary"));
         assert!(!is_gpl3_compatible_spdx(""));
+    }
+
+    #[test]
+    fn abi_v2_version_and_encode_params_layout() {
+        assert_eq!(MIAOPIC_CODEC_ABI_V2, 2);
+        assert_eq!(MIAOPIC_CODEC_ABI_CURRENT, 2);
+        assert_eq!(
+            std::mem::size_of::<MiaoCodecEncodeParams>(),
+            24 + 3 * std::mem::size_of::<usize>()
+        );
+        assert_eq!(
+            std::mem::size_of::<MiaoCodecOutputSink>(),
+            2 * std::mem::size_of::<usize>()
+        );
     }
 }

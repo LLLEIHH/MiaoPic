@@ -13,7 +13,7 @@ use super::math::{
 use super::png3::{decode_png_hdr, probe_png_hdr};
 use super::raw::{decode_radiance_hdr, extract_raw_embedded_jpeg};
 use super::tiff_hdr::{decode_tiff_hdr, probe_tiff_hdr};
-use super::ultrahdr::{decode_ultrahdr_linear, decode_ultrahdr_sdr_base, probe_ultrahdr};
+use super::ultrahdr::{decode_ultrahdr_linear, decode_ultrahdr_sdr_base_with_icc, probe_ultrahdr};
 use super::{HdrKind, ToneMapOperator};
 use crate::media::format::{detect_by_magic, detect_format, DetectedByMagic, ImageFormat};
 use crate::media::testdata;
@@ -210,7 +210,7 @@ fn decodes_ultrahdr_jpeg_xmp_and_gain_map() {
     let meta = probe_ultrahdr(&uhdr).expect("应识别 Ultra HDR JPEG");
     assert_eq!(meta.kind, HdrKind::GainMap);
 
-    let base_img = decode_ultrahdr_sdr_base(&uhdr).unwrap();
+    let (base_img, _) = decode_ultrahdr_sdr_base_with_icc(&uhdr, false).unwrap();
     assert_eq!((base_img.width, base_img.height), (8, 8));
 
     let hdr_img = decode_ultrahdr_linear(&uhdr, 1.0).unwrap().unwrap();
@@ -701,6 +701,89 @@ fn agx_preserves_neutral_gray_balance_without_pink_cast() {
             out
         );
     }
+}
+
+#[test]
+fn isobmff_pitm_ipma_isolates_primary_properties_from_auxiliary_item() {
+    fn make_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    // pitm: version=0, flags=0, primary_item_id = 1
+    let pitm = make_box(b"pitm", &[0, 0, 0, 0, 0, 1]);
+
+    // ipco 属性表（1-based）：
+    // #1: 主图 ispe (100x50)
+    let mut ispe1 = vec![0u8; 12];
+    ispe1[4..8].copy_from_slice(&100u32.to_be_bytes());
+    ispe1[8..12].copy_from_slice(&50u32.to_be_bytes());
+    // #2: 主图 irot = 3 (270° CCW)
+    let irot1 = [3u8];
+    // #3: 主图 colr nclx Display P3 (primaries=12, transfer=13, matrix=0, full=1)
+    let mut colr1 = b"nclx".to_vec();
+    colr1.extend_from_slice(&12u16.to_be_bytes());
+    colr1.extend_from_slice(&13u16.to_be_bytes());
+    colr1.extend_from_slice(&0u16.to_be_bytes());
+    colr1.push(0x80);
+    // #4: 缩略图/辅助图 ispe (320x240 更大，若未按 pitm/ipma 隔离会覆盖主图尺寸)
+    let mut ispe2 = vec![0u8; 12];
+    ispe2[4..8].copy_from_slice(&320u32.to_be_bytes());
+    ispe2[8..12].copy_from_slice(&240u32.to_be_bytes());
+    // #5: 辅助图 irot = 0
+    let irot2 = [0u8];
+    // #6: 辅助图 colr nclx sRGB (primaries=1, transfer=13)
+    let mut colr2 = b"nclx".to_vec();
+    colr2.extend_from_slice(&1u16.to_be_bytes());
+    colr2.extend_from_slice(&13u16.to_be_bytes());
+    colr2.extend_from_slice(&0u16.to_be_bytes());
+    colr2.push(0x80);
+
+    let mut ipco_body = Vec::new();
+    ipco_body.extend_from_slice(&make_box(b"ispe", &ispe1));
+    ipco_body.extend_from_slice(&make_box(b"irot", &irot1));
+    ipco_body.extend_from_slice(&make_box(b"colr", &colr1));
+    ipco_body.extend_from_slice(&make_box(b"ispe", &ispe2));
+    ipco_body.extend_from_slice(&make_box(b"irot", &irot2));
+    ipco_body.extend_from_slice(&make_box(b"colr", &colr2));
+    let ipco = make_box(b"ipco", &ipco_body);
+
+    // ipma: version=0, flags=0, entry_count=2
+    // item 1 -> props [1, 2, 3]; item 2 -> props [4, 5, 6]
+    let mut ipma_body = vec![0u8, 0, 0, 0];
+    ipma_body.extend_from_slice(&2u32.to_be_bytes());
+    ipma_body.extend_from_slice(&1u16.to_be_bytes());
+    ipma_body.push(3);
+    ipma_body.extend_from_slice(&[1, 2, 3]);
+    ipma_body.extend_from_slice(&2u16.to_be_bytes());
+    ipma_body.push(3);
+    ipma_body.extend_from_slice(&[4, 5, 6]);
+    let ipma = make_box(b"ipma", &ipma_body);
+
+    let mut iprp_body = Vec::new();
+    iprp_body.extend_from_slice(&ipco);
+    iprp_body.extend_from_slice(&ipma);
+    let iprp = make_box(b"iprp", &iprp_body);
+
+    let mut meta_body = vec![0u8; 4]; // fullbox version+flags
+    meta_body.extend_from_slice(&pitm);
+    meta_body.extend_from_slice(&iprp);
+    let meta = make_box(b"meta", &meta_body);
+
+    let mut buf = make_box(b"ftyp", b"avif\0\0\0\0mif1avif");
+    buf.extend_from_slice(&meta);
+
+    let probe = super::isobmff::probe_isobmff(&buf);
+    assert_eq!((probe.width, probe.height), (100, 50), "主图尺寸不得被辅助图 ispe 覆盖");
+    assert_eq!(probe.rotation_quarter_turns, 3, "主图 irot 不得被辅助图覆盖");
+    assert_eq!(
+        probe.cicp.map(|c| c.primaries),
+        Some(super::math::ColorPrimaries::DisplayP3),
+        "主图 Display P3 colr 不得被辅助图 sRGB colr 覆盖"
+    );
 }
 
 

@@ -1,4 +1,4 @@
-// PreferencesShortcutsTab.qml — 偏好设置：全局键盘快捷键管理（每项独立一栏，支持点击录制自定义、冲突检测与一键还原）
+// PreferencesShortcutsTab.qml — 偏好设置：全局与白板作用域键盘快捷键管理（支持按作用域筛选、在线录制自定义、冲突检测与一键还原）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -9,7 +9,16 @@ ColumnLayout {
     id: shortcutsTab
 
     property string searchQuery: ""
+    property string activeScopeFilter: "all"  // "all" | "global" | "gallery" | "lightbox" | "board"
     property string recordingId: ""
+
+    readonly property var scopeFilters: [
+        { id: "all",      label: "全部" },
+        { id: "global",   label: "全局" },
+        { id: "gallery",  label: "画廊" },
+        { id: "lightbox", label: "灯箱" },
+        { id: "board",    label: "白板" }
+    ]
 
     readonly property var groupOrder: [
         "全局与导航",
@@ -19,8 +28,15 @@ ColumnLayout {
         "鼠标与固定交互"
     ]
 
+    function matchesScopeFilter(itemScope: string, filterId: string): bool {
+        if (filterId === "all") return true
+        if (filterId === "global") return itemScope === "global"
+        return itemScope === filterId || itemScope.split("|").indexOf(filterId) >= 0
+    }
+
     readonly property var groupedSections: {
         const q = shortcutsTab.searchQuery.trim().toLowerCase()
+        const sf = shortcutsTab.activeScopeFilter
         const all = ShortcutRegistry.shortcutDefinitions || []
         const sections = []
         for (let g = 0; g < shortcutsTab.groupOrder.length; ++g) {
@@ -29,12 +45,15 @@ ColumnLayout {
             for (let i = 0; i < all.length; ++i) {
                 const it = all[i]
                 if (String(it.group) !== gName) continue
+                const scStr = String(it.scope || "")
+                if (!shortcutsTab.matchesScopeFilter(scStr, sf)) continue
                 if (q.length > 0) {
                     const hay = (
                         String(it.title || "") + " " +
                         String(it.desc || "") + " " +
                         String(it.key || "") + " " +
                         ShortcutRegistry.formatDisplay(String(it.key || "")) + " " +
+                        ShortcutRegistry.scopeLabel(scStr) + " " +
                         gName
                     ).toLowerCase()
                     if (hay.indexOf(q) < 0) continue
@@ -123,7 +142,7 @@ ColumnLayout {
             radius: 8
             leadingIconName: "search"
             clearable: true
-            placeholder: "搜索快捷键名称或按键（如 Ctrl+K、灯箱、旋转）..."
+            placeholder: "搜索快捷键名称、作用域或按键（如 Ctrl+K、白板、旋转）..."
             bgColor: "transparent"
             focusBgColor: Theme.isDark ? "#14FFFFFF" : "#33FFFFFF"
             borderColor: Theme.isDark ? "#26FFFFFF" : "#220F172A"
@@ -147,6 +166,57 @@ ColumnLayout {
                 AppShellController.resetAllShortcuts()
             }
         }
+    }
+
+    // 作用域快速筛选胶囊（全局 / 画廊 / 灯箱 / 白板）
+    RowLayout {
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        spacing: 6
+
+        Repeater {
+            model: shortcutsTab.scopeFilters
+            delegate: Rectangle {
+                id: scopeChip
+                required property var modelData
+                readonly property string fid: String(scopeChip.modelData.id)
+                readonly property bool isCur: shortcutsTab.activeScopeFilter === scopeChip.fid
+
+                implicitWidth: scopeChipLbl.implicitWidth + 18
+                implicitHeight: 24
+                radius: 12
+                color: scopeChip.isCur
+                    ? Theme.accentSoft
+                    : (scopeChipMouse.containsMouse ? (Theme.isDark ? "#14FFFFFF" : "#120F172A") : "transparent")
+                border.width: 1
+                border.color: scopeChip.isCur
+                    ? Theme.accentRing
+                    : (Theme.isDark ? "#24FFFFFF" : "#200F172A")
+                Behavior on color { ColorAnimation { duration: Theme.animFast } }
+                Behavior on border.color { ColorAnimation { duration: Theme.animFast } }
+
+                MText {
+                    id: scopeChipLbl
+                    anchors.centerIn: parent
+                    text: String(scopeChip.modelData.label)
+                    color: scopeChip.isCur ? Theme.accentText : Theme.textSecondary
+                    fontSize: Theme.fontSizeXs
+                    fontWeight: scopeChip.isCur ? Theme.weightEmphasis : Theme.weightRegular
+                }
+                MouseArea {
+                    id: scopeChipMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        shortcutsTab.cancelRecording()
+                        shortcutsTab.activeScopeFilter = scopeChip.fid
+                    }
+                }
+            }
+        }
+
+        Item { Layout.fillWidth: true }
     }
 
     // 录制引导提示条（录制中高亮显示）
@@ -234,6 +304,7 @@ ColumnLayout {
                     required property var modelData
 
                     readonly property string scId: String(scRow.modelData.id || "")
+                    readonly property string scScope: String(scRow.modelData.scope || "global")
                     readonly property string scTitle: String(scRow.modelData.title || "")
                     readonly property string scDesc: String(scRow.modelData.desc || "")
                     readonly property string scKey: String(scRow.modelData.key || "")
@@ -273,7 +344,7 @@ ColumnLayout {
                         anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 12; rightMargin: 10 }
                         spacing: 10
 
-                        // 左侧：功能名称 + 简短说明 + 已修改标签
+                        // 左侧：功能名称 + 作用域徽章 + 已修改标签 + 简短说明
                         ColumnLayout {
                             Layout.fillWidth: true
                             Layout.minimumWidth: 0
@@ -290,6 +361,24 @@ ColumnLayout {
                                     fontSize: Theme.fontSizeSm
                                     fontWeight: (scRow.isRecording || scRow.isCustomized) ? Theme.weightEmphasis : Theme.weightRegular
                                     elideRight: true
+                                }
+
+                                Rectangle {
+                                    implicitWidth: scopeBadgeLbl.implicitWidth + 10
+                                    implicitHeight: 18
+                                    radius: 9
+                                    color: "transparent"
+                                    border.width: 1
+                                    border.color: scRow.scScope === "board"
+                                        ? Theme.accentRing
+                                        : (Theme.isDark ? "#22FFFFFF" : "#1E0F172A")
+                                    MText {
+                                        id: scopeBadgeLbl
+                                        anchors.centerIn: parent
+                                        text: ShortcutRegistry.scopeLabel(scRow.scScope)
+                                        color: scRow.scScope === "board" ? Theme.accentText : Theme.textMuted
+                                        fontSize: Theme.fontSizeXs
+                                    }
                                 }
 
                                 Rectangle {

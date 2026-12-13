@@ -118,6 +118,13 @@ void LibraryController::relocateRoot(const QString& rootId, const QString& newPa
     if (!m_libraryOpen || m_engineCtrl == nullptr || !m_engineCtrl->engineHandle().isValid()) {
         return;
     }
+    if (m_readOnly) {
+        if (m_shellCtrl != nullptr) {
+            m_shellCtrl->showToast(QStringLiteral("当前素材库处于只读模式，禁止重定位根目录"),
+                                   QStringLiteral("error"));
+        }
+        return;
+    }
     const QString local = AppPaths::toNativeLocalPath(newPathOrUrl);
     if (rootId.isEmpty() || local.isEmpty()) return;
 
@@ -172,16 +179,24 @@ void LibraryController::startIndexedWatchers() {
         !m_engineCtrl->engineHandle().isValid()) {
         return;
     }
-    if (!m_watchEventHandle.isBound()) m_watchEventHandle.bind(this);
+    const uint64_t expectedEpoch = m_libraryEpoch;
+    if (m_watchEpoch) m_watchEpoch->store(expectedEpoch, std::memory_order_release);
+    if (!m_watchEventHandle.isBound() || m_watchBoundEpoch != expectedEpoch) {
+        m_watchEventHandle.bind(this);
+        m_watchBoundEpoch = expectedEpoch;
+    }
     // 异步在后台线程池启动目录监听：离线 SMB/NAS 目录探测绝不阻塞 GUI 主线程
     const MiaoEngineHandle* rawEngine = m_engineCtrl->engineHandle().raw();
     const QByteArray dbUtf8 = m_currentDbPath.toUtf8();
     void* userData = m_watchEventHandle.asUserData();
-    const uint64_t expectedEpoch = m_libraryEpoch;
+    auto watchEpoch = m_watchEpoch;
 
     UiAsync::runOnPool(
         nullptr, this,
-        [rawEngine, dbUtf8, userData]() -> int {
+        [rawEngine, dbUtf8, userData, watchEpoch, expectedEpoch]() -> int {
+            if (!watchEpoch || watchEpoch->load(std::memory_order_acquire) != expectedEpoch) {
+                return -1;
+            }
             const FfiCallResult res = FfiCallResult::takeRaw(miaopic_watcher_start_all_indexed(
                 rawEngine, dbUtf8.constData(), 500, &LibraryController::onWatchEventStatic,
                 userData));
@@ -192,7 +207,21 @@ void LibraryController::startIndexedWatchers() {
                                         .size());
         },
         [this, expectedEpoch](int startedCount) {
-            if (startedCount < 0 || !m_libraryOpen || m_libraryEpoch != expectedEpoch) return;
+            if (startedCount < 0) return;
+            if (!m_libraryOpen || m_readOnly || m_libraryEpoch != expectedEpoch ||
+                m_watchBoundEpoch != expectedEpoch) {
+                // 启动期间已切库或停监听：立即停止滞后启动的旧库监听器，若新库已就绪则重新拉起新库监听
+                if (startedCount > 0 && m_engineCtrl != nullptr &&
+                    m_engineCtrl->engineHandle().isValid()) {
+                    (void)FfiCallResult::takeRaw(
+                        miaopic_watcher_stop_all(m_engineCtrl->engineHandle().raw()));
+                    m_watcherCount = 0;
+                    m_watcherSummary = QStringLiteral("未监听");
+                    emit watcherStateChanged();
+                    if (m_libraryOpen && !m_readOnly) startIndexedWatchers();
+                }
+                return;
+            }
             m_watcherCount = startedCount;
             m_watcherSummary = startedCount > 0
                                    ? QStringLiteral("监听中（%1 槽）").arg(startedCount)
@@ -202,6 +231,10 @@ void LibraryController::startIndexedWatchers() {
 }
 
 void LibraryController::stopAllWatchers() {
+    m_watchRefreshDebounce.stop();
+    m_watchEventHandle.invalidate();
+    m_watchBoundEpoch = 0;
+    if (m_watchEpoch) m_watchEpoch->store(0, std::memory_order_release);
     if (m_engineCtrl == nullptr || !m_engineCtrl->engineHandle().isValid()) return;
     (void)FfiCallResult::takeRaw(miaopic_watcher_stop_all(m_engineCtrl->engineHandle().raw()));
     m_watcherCount = 0;
@@ -299,14 +332,23 @@ void LibraryController::onWatchEventStatic(const char* eventType, const char* pa
         if (eventType == nullptr || payloadJson == nullptr || userData == nullptr) return;
         if (QString::fromUtf8(eventType) != QStringLiteral("watch:changed")) return;
         const QByteArray payload(payloadJson);
+        const uint64_t handleId = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(userData));
         SafeEventHandle::postToGui<LibraryController>(
-            userData, [payload](LibraryController* self) { self->handleWatchEventOnGui(payload); });
+            userData, [payload, handleId](LibraryController* self) {
+                self->handleWatchEventOnGui(payload, handleId);
+            });
     } catch (...) {
         // 严禁 C++ 异常跨越 extern "C" 回调边界
     }
 }
 
-void LibraryController::handleWatchEventOnGui(const QByteArray& payloadJsonUtf8) {
+void LibraryController::handleWatchEventOnGui(const QByteArray& payloadJsonUtf8, uint64_t handleId) {
+    const uint64_t activeHandleId =
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(m_watchEventHandle.asUserData()));
+    if (!m_libraryOpen || m_readOnly || handleId == 0 || handleId != activeHandleId ||
+        m_watchBoundEpoch != m_libraryEpoch) {
+        return;
+    }
     const QJsonObject obj = JsonUtil::parseObject(payloadJsonUtf8);
     const int created = obj.value(QStringLiteral("created")).toInt();
     const int restored = obj.value(QStringLiteral("restored")).toInt();

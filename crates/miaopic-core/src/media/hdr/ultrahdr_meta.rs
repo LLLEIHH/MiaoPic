@@ -1,6 +1,10 @@
 //! Ultra HDR JPEG 头部扫描：XMP `hdrgm`、ISO 21496-1 二进制 APP2 与 MPF 偏移表解析。
 
+use std::ops::ControlFlow;
+
 use ultrahdr_core::{parse_iso21496_fmt, Iso21496Format};
+
+use crate::media::decode::for_each_jpeg_marker;
 
 #[derive(Debug, Clone)]
 pub struct GainMapParams {
@@ -104,9 +108,10 @@ fn inspect_gain_map_markers(
     mut mpf_slot: Option<&mut Option<usize>>,
 ) -> bool {
     let mut found_hdrgm = false;
-    scan_jpeg_markers(slice, |marker, payload, seg_start| {
-        if marker == 0xE1 {
-            if let Some(xmp) = payload
+    for_each_jpeg_marker(slice, |seg| {
+        if seg.marker == 0xE1 {
+            if let Some(xmp) = seg
+                .payload
                 .strip_prefix(b"http://ns.adobe.com/xap/1.0/\0")
                 .and_then(|r| std::str::from_utf8(r).ok())
             {
@@ -118,14 +123,14 @@ fn inspect_gain_map_markers(
                     }
                 }
             }
-        } else if marker == 0xE2 {
-            if let (Some(slot), Some(mpf)) = (mpf_slot.as_deref_mut(), payload.strip_prefix(b"MPF\0")) {
-                if let Some(off) = parse_mpf_second_image_offset(mpf, seg_start + 8) {
+        } else if seg.marker == 0xE2 {
+            if let (Some(slot), Some(mpf)) = (mpf_slot.as_deref_mut(), seg.payload.strip_prefix(b"MPF\0")) {
+                if let Some(off) = parse_mpf_second_image_offset(mpf, seg.payload_start + 4) {
                     *slot = Some(off);
                 }
-            } else if payload.starts_with(b"urn:iso:std:iso:ts:21496:-1\0") {
+            } else if seg.payload.starts_with(b"urn:iso:std:iso:ts:21496:-1\0") {
                 found_hdrgm = true;
-                if let Ok(iso) = parse_iso21496_fmt(payload, Iso21496Format::JpegApp2BodyWithUrn) {
+                if let Ok(iso) = parse_iso21496_fmt(seg.payload, Iso21496Format::JpegApp2BodyWithUrn) {
                     *params = GainMapParams {
                         gain_map_min: std::array::from_fn(|i| iso.channels[i].min as f32),
                         gain_map_max: std::array::from_fn(|i| iso.channels[i].max as f32),
@@ -139,42 +144,9 @@ fn inspect_gain_map_markers(
                 }
             }
         }
+        ControlFlow::Continue(())
     });
     found_hdrgm
-}
-
-fn scan_jpeg_markers(bytes: &[u8], mut f: impl FnMut(u8, &[u8], usize)) {
-    let mut pos = 2usize;
-    while pos + 4 <= bytes.len() {
-        if bytes[pos] != 0xFF {
-            pos += 1;
-            continue;
-        }
-        while pos < bytes.len() && bytes[pos] == 0xFF {
-            pos += 1;
-        }
-        if pos >= bytes.len() {
-            break;
-        }
-        let marker = bytes[pos];
-        pos += 1;
-        if marker == 0xDA || marker == 0xD9 {
-            break;
-        }
-        if matches!(marker, 0x01 | 0xD0..=0xD8) {
-            continue;
-        }
-        if pos + 2 > bytes.len() {
-            break;
-        }
-        let seg_start = pos - 2;
-        let len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
-        if len < 2 || pos + len > bytes.len() {
-            break;
-        }
-        f(marker, &bytes[pos + 2..pos + len], seg_start);
-        pos += len;
-    }
 }
 
 fn parse_xmp_hdrgm(xmp: &str) -> Option<GainMapParams> {

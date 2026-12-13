@@ -93,11 +93,17 @@ QVariantList SearchController::suggestHints(const QString& pendingToken) const {
         const QString op = trimmed.mid(1, 1);
         const QString suffix = upper.mid(2);
         static const QStringList kFormats = {
-            QStringLiteral("PNG"), QStringLiteral("JPG"), QStringLiteral("PSD"), QStringLiteral("PSB"),
-            QStringLiteral("WEBP"), QStringLiteral("SVG"), QStringLiteral("GIF"), QStringLiteral("PDF"),
-            QStringLiteral("AI"), QStringLiteral("EPS"), QStringLiteral("TIFF"), QStringLiteral("ICO"),
-            QStringLiteral("QOI"), QStringLiteral("SKETCH"), QStringLiteral("FIG"), QStringLiteral("BLEND"),
-            QStringLiteral("KRA"), QStringLiteral("ORA"), QStringLiteral("PNG,JPG"),
+            QStringLiteral("PNG"),    QStringLiteral("JPG"),    QStringLiteral("PSD"),
+            QStringLiteral("PSB"),    QStringLiteral("WEBP"),   QStringLiteral("SVG"),
+            QStringLiteral("GIF"),    QStringLiteral("PDF"),    QStringLiteral("AVIF"),
+            QStringLiteral("JXL"),    QStringLiteral("HEIF"),   QStringLiteral("HEIC"),
+            QStringLiteral("EXR"),    QStringLiteral("HDR"),    QStringLiteral("DNG"),
+            QStringLiteral("CR2"),    QStringLiteral("ARW"),    QStringLiteral("NEF"),
+            QStringLiteral("TGA"),    QStringLiteral("DDS"),    QStringLiteral("AI"),
+            QStringLiteral("EPS"),    QStringLiteral("TIFF"),   QStringLiteral("ICO"),
+            QStringLiteral("QOI"),    QStringLiteral("SKETCH"), QStringLiteral("FIG"),
+            QStringLiteral("BLEND"),  QStringLiteral("KRA"),    QStringLiteral("ORA"),
+            QStringLiteral("PNG,JPG"),
         };
         for (const QString& fmt : kFormats) {
             if (suffix.isEmpty() || fmt.startsWith(suffix)) {
@@ -201,22 +207,6 @@ void SearchController::renameSmartFolder(const QString& id, const QString& newNa
             emit smartFolderMutated(QStringLiteral("rename"));
         },
         id.toUtf8().constData(), nn.toUtf8().constData());
-}
-
-void SearchController::updateSmartFolderQuery(const QString& id, const QString& queryText) {
-    const QString q = queryText.trimmed();
-    if (id.isEmpty() || q.isEmpty() || !ensureWritable(QStringLiteral("updateSmartFolderQuery"))) {
-        return;
-    }
-    dispatchSmartOp(
-        QStringLiteral("updateSmartFolderQuery"), QStringLiteral("更新规则失败："),
-        miaopic_smart_folder_update_query_async,
-        [this](const QJsonObject&) {
-            showToast(QStringLiteral("智能文件夹规则已更新"), QStringLiteral("ok"));
-            if (m_libraryCtrl != nullptr) m_libraryCtrl->notifyDataMutated();
-            emit smartFolderMutated(QStringLiteral("updateQuery"));
-        },
-        id.toUtf8().constData(), q.toUtf8().constData());
 }
 
 void SearchController::deleteSmartFolder(const QString& id) {

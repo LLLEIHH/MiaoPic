@@ -28,7 +28,6 @@
 
 #include "controllers/AppShellController.h"
 #include "controllers/LibraryController.h"
-#include "miaopic_ffi.h"
 #include "providers/MediaImageProvider.h"
 #include "providers/MediaRegistry.h"
 
@@ -238,6 +237,7 @@ void TransferController::copyBitmapToClipboard(const QString& assetId) {
 
 QList<QUrl> TransferController::buildDragUrls(const QStringList& assetIds) const {
     static std::atomic<uint64_t> s_dragSessionSeq{0};
+    static std::atomic<qint64> s_lastCleanupMs{0};
     QList<QUrl> urls;
     urls.reserve(assetIds.size());
 
@@ -249,19 +249,26 @@ QList<QUrl> TransferController::buildDragUrls(const QStringList& assetIds) const
             (m_registry != nullptr && !m_registry->cacheRoot().isEmpty())
                 ? QDir(m_registry->cacheRoot()).filePath(QStringLiteral("drag-out"))
                 : QDir::temp().filePath(QStringLiteral("MiaoPic-DragOut"));
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
         const uint64_t seq = s_dragSessionSeq.fetch_add(1, std::memory_order_relaxed) + 1;
-        sessionDirPath = QDir(baseRoot).filePath(
-            QStringLiteral("%1-%2").arg(QDateTime::currentMSecsSinceEpoch()).arg(seq));
+        sessionDirPath = QDir(baseRoot).filePath(QStringLiteral("%1-%2").arg(nowMs).arg(seq));
         sessionReady = QDir().mkpath(sessionDirPath);
-        if (QThreadPool* targetPool = m_pool != nullptr ? m_pool : QThreadPool::globalInstance();
-            targetPool != nullptr) {
-            targetPool->start(QRunnable::create([baseRoot]() { cleanupOldDragSessions(baseRoot); }));
+        qint64 prevCleanup = s_lastCleanupMs.load(std::memory_order_relaxed);
+        if (nowMs - prevCleanup >= 60'000 &&
+            s_lastCleanupMs.compare_exchange_strong(prevCleanup, nowMs,
+                                                    std::memory_order_relaxed)) {
+            if (QThreadPool* targetPool = m_pool != nullptr ? m_pool : QThreadPool::globalInstance();
+                targetPool != nullptr) {
+                targetPool->start(
+                    QRunnable::create([baseRoot]() { cleanupOldDragSessions(baseRoot); }));
+            }
         }
         return sessionReady;
     };
 
-    constexpr qint64 kMaxSyncFallbackCopySingleBytes = 8LL * 1024 * 1024;
-    constexpr qint64 kMaxSyncFallbackCopyTotalBytes = 16LL * 1024 * 1024;
+    // 跨卷硬链接失败时仅对极小文件执行微秒级同步拷贝兜底，大文件直接回落原路径，严禁在 GUI 线程同步拷贝多 MB 原图
+    constexpr qint64 kMaxSyncFallbackCopySingleBytes = 512LL * 1024;
+    constexpr qint64 kMaxSyncFallbackCopyTotalBytes = 1024LL * 1024;
     qint64 syncFallbackCopiedBytes = 0;
 
     for (const QString& id : assetIds) {
@@ -386,6 +393,8 @@ void TransferController::preloadPreviewNeighbors(const QStringList& assetIds) {
                 notifyDone(id, true);
                 continue;
             }
+            auto regState = m_registry->sharedState();
+            const uint64_t sourceEpoch = regState ? regState->sourceEpoch() : 0;
             auto waiterCancel = std::make_shared<std::atomic_bool>(false);
             m_activePreloadHdr.emplace_back(hdrKey, waiterCancel);
             MediaRegistry::HdrPreviewWaiter waiter{
@@ -397,9 +406,9 @@ void TransferController::preloadPreviewNeighbors(const QStringList& assetIds) {
             std::shared_ptr<std::atomic_bool> taskCancelled;
             if (m_registry->joinOrStartHdrPreview(hdrKey, std::move(waiter), &taskId,
                                                   &taskCancelled)) {
-                auto regState = m_registry->sharedState();
                 targetPool->start(
-                    QRunnable::create([regState, hdrKey, absPath, taskId, taskCancelled]() {
+                    QRunnable::create([regState, hdrKey, absPath, taskId, sourceEpoch,
+                                       taskCancelled]() {
                         if (!regState || !regState->isAlive()) return;
                         if (taskCancelled && taskCancelled->load(std::memory_order_relaxed)) {
                             regState->finishHdrPreview(
@@ -407,35 +416,17 @@ void TransferController::preloadPreviewNeighbors(const QStringList& assetIds) {
                                 QStringLiteral("ERR_CANCELLED: HDR 预热已取消"));
                             return;
                         }
-                        MiaoFfiHdrImageResult res = miaopic_media_resolve_hdr_preview_cancellable(
-                            taskId, absPath.toUtf8().constData(), 2560, false);
-                        bool ok = false;
                         HdrPreviewEntry entry;
                         QString err;
-                        if (res.status.code == MiaoFfiErrorCode_Ok && res.rgba16f_ptr != nullptr &&
-                            res.width > 0 && res.height > 0 && res.rgba16f_len > 0) {
-                            entry.size = QSize(static_cast<int>(res.width),
-                                               static_cast<int>(res.height));
-                            entry.hdrKind = res.hdr_kind != nullptr ? QString::fromUtf8(res.hdr_kind)
-                                                                    : QStringLiteral("none");
-                            entry.profileLabel = res.profile_label != nullptr
-                                                     ? QString::fromUtf8(res.profile_label)
-                                                     : QString();
-                            entry.maxNits = res.max_nits;
-                            entry.bitDepth = static_cast<int>(res.bit_depth);
-                            entry.isHdr = res.is_hdr;
-                            entry.rgba16fBytes = std::make_shared<HdrPixelBuffer>(
-                                res.rgba16f_ptr, res.rgba16f_len, res.rgba16f_cap);
-                            res.rgba16f_ptr = nullptr;
-                            res.rgba16f_len = 0;
-                            res.rgba16f_cap = 0;
-                            regState->storeHdrPreview(hdrKey, entry);
-                            ok = true;
-                        } else {
-                            err = res.status.message != nullptr ? QString::fromUtf8(res.status.message)
-                                                                : QStringLiteral("HDR 预热失败");
+                        const bool ok =
+                            decodeHdrEntrySync(absPath, 2560, false, taskId, entry, err);
+                        if (ok) {
+                            const bool cancelledNow =
+                                taskCancelled && taskCancelled->load(std::memory_order_relaxed);
+                            if (!cancelledNow && regState->sourceEpoch() == sourceEpoch) {
+                                regState->storeHdrPreview(hdrKey, entry);
+                            }
                         }
-                        miaopic_ffi_hdr_image_result_free(res);
                         regState->finishHdrPreview(hdrKey, taskId, ok, entry, err);
                     }),
                     -1);
@@ -449,6 +440,8 @@ void TransferController::preloadPreviewNeighbors(const QStringList& assetIds) {
             MediaSourceEntry srcEntry;
             const QString knownHash =
                 m_registry->lookupSource(regKey, &srcEntry) ? srcEntry.fileHash : QString();
+            auto regState = m_registry->sharedState();
+            const uint64_t sourceEpoch = regState ? regState->sourceEpoch() : 0;
             const QString flightKey = makeSdrPreviewFlightKey(regKey, 2560);
             auto waiterCancel = std::make_shared<std::atomic_bool>(false);
             m_activePreloadSdr.emplace_back(flightKey, waiterCancel);
@@ -461,10 +454,9 @@ void TransferController::preloadPreviewNeighbors(const QStringList& assetIds) {
             std::shared_ptr<std::atomic_bool> taskCancelled;
             if (m_registry->joinOrStartSdrPreview(flightKey, std::move(waiter), &taskId,
                                                   &taskCancelled)) {
-                auto regState = m_registry->sharedState();
                 targetPool->start(
                     QRunnable::create([regState, flightKey, regKey, absPath, cacheRoot, knownHash,
-                                       taskId, taskCancelled]() {
+                                       taskId, sourceEpoch, taskCancelled]() {
                         if (!regState || !regState->isAlive()) return;
                         if (taskCancelled && taskCancelled->load(std::memory_order_relaxed)) {
                             MediaLoadState st;
@@ -478,8 +470,12 @@ void TransferController::preloadPreviewNeighbors(const QStringList& assetIds) {
                         const QImage img = decodeRustPreviewToImage(absPath, cacheRoot, 2560, &state,
                                                                     knownHash, taskId);
                         if (!img.isNull()) {
-                            regState->storePreviewImage(regKey, img);
-                            regState->updateState(regKey, QStringLiteral("preview"), state);
+                            const bool cancelledNow =
+                                taskCancelled && taskCancelled->load(std::memory_order_relaxed);
+                            if (!cancelledNow && regState->sourceEpoch() == sourceEpoch) {
+                                regState->storePreviewImage(regKey, img);
+                                regState->updateState(regKey, QStringLiteral("preview"), state);
+                            }
                             regState->finishSdrPreview(flightKey, taskId, img, state, {});
                         } else {
                             const QString err =

@@ -123,6 +123,30 @@ QVariantList FolderTreeModel::allFoldersFlat() const {
     return m_cachedFlatFolders;
 }
 
+void FolderTreeModel::collectSubtree(const FolderTreeNode& node, QSet<QString>& out) {
+    if (!node.id.isEmpty()) out.insert(node.id);
+    for (const FolderTreeNode& child : node.children) collectSubtree(child, out);
+}
+
+const FolderTreeNode* FolderTreeModel::findNode(const QVector<FolderTreeNode>& nodes,
+                                                const QString& targetId) {
+    for (const FolderTreeNode& n : nodes) {
+        if (n.id == targetId) return &n;
+        if (const FolderTreeNode* hit = findNode(n.children, targetId); hit != nullptr) return hit;
+    }
+    return nullptr;
+}
+
+QSet<QString> FolderTreeModel::subtreeIds(const QString& rootFolderId) const {
+    QSet<QString> ids;
+    if (rootFolderId.isEmpty()) return ids;
+    ids.insert(rootFolderId);
+    if (const FolderTreeNode* root = findNode(m_roots, rootFolderId); root != nullptr) {
+        collectSubtree(*root, ids);
+    }
+    return ids;
+}
+
 QString FolderTreeModel::folderIdAtVisibleRow(int row) const {
     if (row < 0 || row >= m_rows.size()) return {};
     const VisibleFolderRow& r = m_rows.at(row);
@@ -180,7 +204,6 @@ FolderTreeNode FolderTreeModel::parseNode(const QJsonObject& obj, int* counter) 
     node.id = obj.value(QStringLiteral("id")).toString();
     node.name = obj.value(QStringLiteral("name")).toString();
     node.color = obj.value(QStringLiteral("color")).toString();
-    node.icon = obj.value(QStringLiteral("icon")).toString();
     node.assetCount = obj.value(QStringLiteral("assetCount")).toInt();
     node.totalCount = obj.value(QStringLiteral("totalCount")).toInt();
 

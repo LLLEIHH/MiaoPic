@@ -1,10 +1,10 @@
 //! 统一远端存储传输层抽象（本地/SMB/NAS 原子 `.part` + 256 KB 流式大文件读写）。
 
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::db::util::write_part_atomic;
+use crate::db::util::{replace_file_atomic, write_part_atomic};
 use crate::error::{MiaoError, MiaoResult};
 
 const STREAM_BUF_SIZE: usize = 256 * 1024;
@@ -18,6 +18,26 @@ pub trait SyncBackend: Send + Sync {
 
     fn put_file_atomic(&self, key: &str, src_path: &Path) -> MiaoResult<()> {
         self.put_atomic(key, &fs::read(src_path)?)
+    }
+
+    /// 单遍流式读取 `src_path` 并校验 BLAKE3 是否等于 `expected_hash`；
+    /// 仅哈希匹配时原子落入远端 `key` 并返回 `Ok(true)`，失配时清理临时文件并返回 `Ok(false)`。
+    fn put_file_verified_atomic(
+        &self,
+        key: &str,
+        src_path: &Path,
+        expected_hash: &str,
+    ) -> MiaoResult<bool> {
+        let data = fs::read(src_path)?;
+        if !blake3::hash(&data)
+            .to_hex()
+            .as_str()
+            .eq_ignore_ascii_case(expected_hash)
+        {
+            return Ok(false);
+        }
+        self.put_atomic(key, &data)?;
+        Ok(true)
     }
 
     fn get_to_writer(&self, key: &str, dst: &mut dyn Write) -> MiaoResult<bool> {
@@ -78,13 +98,61 @@ impl SyncBackend for FsSyncBackend {
             let mut reader = BufReader::with_capacity(STREAM_BUF_SIZE, File::open(src_path)?);
             let mut writer = BufWriter::with_capacity(STREAM_BUF_SIZE, File::create(&tmp)?);
             io::copy(&mut reader, &mut writer)?;
-            writer.flush()
+            writer.flush()?;
+            writer.get_ref().sync_data()
         })();
-        if let Err(e) = res.and_then(|()| fs::rename(&tmp, &target)) {
+        if let Err(e) = res.and_then(|()| replace_file_atomic(&tmp, &target)) {
             let _ = fs::remove_file(&tmp);
             return Err(MiaoError::from(e));
         }
         Ok(())
+    }
+
+    fn put_file_verified_atomic(
+        &self,
+        key: &str,
+        src_path: &Path,
+        expected_hash: &str,
+    ) -> MiaoResult<bool> {
+        let target = safe_join(&self.root, key)?;
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("sync");
+        let tmp = target.with_file_name(format!(".{name}.{}.part", crate::db::ids::new_id()));
+        let hash_res = (|| -> io::Result<String> {
+            let mut reader = File::open(src_path)?;
+            let mut writer = BufWriter::with_capacity(STREAM_BUF_SIZE, File::create(&tmp)?);
+            let mut hasher = blake3::Hasher::new();
+            let mut buf = vec![0u8; STREAM_BUF_SIZE];
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                writer.write_all(&buf[..n])?;
+            }
+            writer.flush()?;
+            writer.get_ref().sync_data()?;
+            Ok(hasher.finalize().to_hex().to_string())
+        })();
+        let actual_hash = match hash_res {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(MiaoError::from(e));
+            }
+        };
+        if !actual_hash.eq_ignore_ascii_case(expected_hash) {
+            let _ = fs::remove_file(&tmp);
+            return Ok(false);
+        }
+        if let Err(e) = replace_file_atomic(&tmp, &target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(MiaoError::from(e));
+        }
+        Ok(true)
     }
 
     fn get(&self, key: &str) -> MiaoResult<Option<Vec<u8>>> {

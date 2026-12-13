@@ -13,6 +13,7 @@ pub struct NodeGeo {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    pub rotation: f64,
     pub natural_width: Option<f64>,
     pub natural_height: Option<f64>,
 }
@@ -57,18 +58,77 @@ struct WorldItem<'a> {
     node: &'a NodeGeo,
     wx: f64,
     wy: f64,
+    ax: f64,
+    ay: f64,
+    bw: f64,
+    bh: f64,
 }
 
 impl Axis {
     fn pos(self, i: &WorldItem<'_>) -> f64 {
-        match self { Self::X => i.wx, Self::Y => i.wy }
+        match self { Self::X => i.ax, Self::Y => i.ay }
     }
     fn size(self, i: &WorldItem<'_>) -> f64 {
-        match self { Self::X => i.node.width, Self::Y => i.node.height }
+        match self { Self::X => i.bw, Self::Y => i.bh }
     }
-    fn with_pos(self, i: &WorldItem<'_>, v: f64) -> (f64, f64) {
-        match self { Self::X => (v, i.wy), Self::Y => (i.wx, v) }
+    fn with_pos(self, i: &WorldItem<'_>, target_aabb_pos: f64) -> (f64, f64) {
+        match self {
+            Self::X => (target_aabb_pos + (i.bw - i.node.width) * 0.5, i.wy),
+            Self::Y => (i.wx, target_aabb_pos + (i.bh - i.node.height) * 0.5),
+        }
     }
+}
+
+/// 计算绕中心旋转 `rotation_deg`（角度制）后的精确轴对齐包围盒尺寸 `(bw, bh)`。
+pub(crate) fn rotated_aabb_size(width: f64, height: f64, rotation_deg: f64) -> (f64, f64) {
+    if !rotation_deg.is_finite() || rotation_deg.abs() <= 1e-6 {
+        return (width, height);
+    }
+    let rad = rotation_deg.to_radians();
+    let c = rad.cos().abs();
+    let s = rad.sin().abs();
+    (width * c + height * s, width * s + height * c)
+}
+
+/// 对 `selected_ids` 保序去重，并剔除祖先 Frame 同时被选中的后代节点（避免父子双重平移）。
+pub(crate) fn filter_top_level_selected<'a>(
+    selected_ids: &'a [String],
+    map: &HashMap<&str, &NodeGeo>,
+) -> MiaoResult<Vec<&'a str>> {
+    let mut seen = HashSet::with_capacity(selected_ids.len());
+    let mut unique = Vec::with_capacity(selected_ids.len());
+    for id in selected_ids {
+        if !map.contains_key(id.as_str()) {
+            return Err(MiaoError::AssetNotFound(format!("白板节点 {id} 不存在")));
+        }
+        if seen.insert(id.as_str()) {
+            unique.push(id.as_str());
+        }
+    }
+
+    let mut filtered = Vec::with_capacity(unique.len());
+    for id in unique {
+        let mut has_selected_ancestor = false;
+        let mut cur = map[id].parent_id.as_deref();
+        let mut visited = HashSet::new();
+        while let Some(pid) = cur {
+            if !visited.insert(pid) {
+                return Err(MiaoError::InvalidArgs(format!("白板节点父子关系存在循环引用: {pid}")));
+            }
+            if seen.contains(pid) {
+                has_selected_ancestor = true;
+                break;
+            }
+            let parent = map
+                .get(pid)
+                .ok_or_else(|| MiaoError::AssetNotFound(format!("白板节点 {pid} 不存在")))?;
+            cur = parent.parent_id.as_deref();
+        }
+        if !has_selected_ancestor {
+            filtered.push(id);
+        }
+    }
+    Ok(filtered)
 }
 
 /// 计算节点在根画布（世界坐标系）下的左上角位置（带防环保护）。
@@ -165,13 +225,18 @@ pub fn align_nodes(
     }
 
     let map = index_nodes(all_nodes);
-    let mut items = Vec::with_capacity(selected_ids.len());
-    for id in selected_ids {
-        let node = *map
-            .get(id.as_str())
-            .ok_or_else(|| MiaoError::AssetNotFound(format!("白板节点 {id} 不存在")))?;
+    let effective_ids = filter_top_level_selected(selected_ids, &map)?;
+    if effective_ids.len() < min_count {
+        return Ok(Vec::new());
+    }
+    let mut items = Vec::with_capacity(effective_ids.len());
+    for id in effective_ids {
+        let node = map[id];
         let (wx, wy) = to_world(id, &map)?;
-        items.push(WorldItem { node, wx, wy });
+        let (bw, bh) = rotated_aabb_size(node.width, node.height, node.rotation);
+        let ax = wx + (node.width - bw) * 0.5;
+        let ay = wy + (node.height - bh) * 0.5;
+        items.push(WorldItem { node, wx, wy, ax, ay, bw, bh });
     }
 
     let target_worlds: Vec<(&NodeGeo, f64, f64)> = match kind {
@@ -240,14 +305,16 @@ pub fn normalize_nodes(
         return Ok(Vec::new());
     }
     let map = index_nodes(all_nodes);
-    let selected: Vec<&NodeGeo> = selected_ids
-        .iter()
-        .map(|id| {
-            map.get(id.as_str())
-                .copied()
-                .ok_or_else(|| MiaoError::AssetNotFound(format!("白板节点 {id} 不存在")))
-        })
-        .collect::<MiaoResult<_>>()?;
+    let mut seen = HashSet::with_capacity(selected_ids.len());
+    let mut selected = Vec::with_capacity(selected_ids.len());
+    for id in selected_ids {
+        let node = *map
+            .get(id.as_str())
+            .ok_or_else(|| MiaoError::AssetNotFound(format!("白板节点 {id} 不存在")))?;
+        if seen.insert(id.as_str()) {
+            selected.push(node);
+        }
+    }
     let count = selected.len() as f64;
 
     let out = match mode {

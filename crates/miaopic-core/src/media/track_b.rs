@@ -4,7 +4,7 @@
 //! 避免精看审稿前过早压死到 8-bit sRGB，同时确保原生 8-bit sRGB 返回 `Ok(None)` 走轻量路径。
 
 use std::fs::File;
-use std::io::{BufReader, Seek, SeekFrom};
+use std::io::BufReader;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -16,7 +16,8 @@ use rayon::prelude::*;
 use crate::color_core::ColorCore;
 use crate::error::{MiaoError, MiaoResult};
 
-use super::decode::MAX_DECODE_ALLOC_BYTES;
+use super::decode::{validate_decode_dims, MAX_DECODE_ALLOC_BYTES};
+pub(super) use super::decode::orient_interleaved;
 use super::format::ImageFormat;
 use super::hdr::math::pack_rgba16f;
 use super::hdr::{HdrKind, HdrLinearImage, LinearColorSpace};
@@ -74,37 +75,18 @@ fn decode_psd_track_b(
     }
     check_cancelled_msg(cancel, CANCEL_MSG)?;
 
-    let (w, h, bps, needed) = (
-        meta.width as usize,
-        meta.height as usize,
-        meta.bytes_per_sample(),
-        meta.needed_channels(),
-    );
-    let plane_bytes = w
-        .checked_mul(h)
-        .and_then(|n| n.checked_mul(bps))
-        .and_then(|n| n.checked_mul(needed))
-        .ok_or_else(|| MiaoError::DecodeFailed("PSD 轨 B 平面缓冲溢出".into()))?;
-    if plane_bytes > MAX_DECODE_ALLOC_BYTES {
+    let n = validate_decode_dims(meta.width, meta.height, "PSD 轨 B")?;
+    let rgba_f32_bytes = n
+        .checked_mul(std::mem::size_of::<f32>() * 4)
+        .ok_or_else(|| MiaoError::DecodeFailed("PSD 轨 B 浮点缓冲溢出".into()))?;
+    if rgba_f32_bytes > MAX_DECODE_ALLOC_BYTES {
         return Ok(None);
     }
-
-    reader
-        .seek(SeekFrom::Start(meta.image_data_offset))
-        .map_err(|e| MiaoError::DecodeFailed(format!("PSD seek 失败: {e}")))?;
-    let planes = psd::rle::decode_planes_with_psb(
-        &mut reader,
-        w,
-        h,
-        meta.channels,
-        needed,
-        bps,
-        meta.compression,
-        meta.is_psb,
-    )?;
+    let Some(planes) = psd::read_planes_streaming(&mut reader, &meta, MAX_DECODE_ALLOC_BYTES)? else {
+        return Ok(None);
+    };
     check_cancelled_msg(cancel, CANCEL_MSG)?;
 
-    let n = w * h;
     let core = ColorCore::global();
     let rd16 = |p: &[u8], i: usize| u16::from_be_bytes([p[i * 2], p[i * 2 + 1]]);
     let (rgba_f32, label) = match (meta.mode, meta.depth) {
@@ -120,7 +102,7 @@ fn decode_psd_track_b(
                     f32::from(!planes[3][i]) / 255.0,
                 ],
                 |i| if meta.has_alpha { f32::from(planes[4][i]) / 255.0 } else { 1.0 },
-            );
+            )?;
             (rgba, cmyk_profile_label(meta.embedded_icc.as_deref(), 8))
         }
         (PsdMode::Cmyk, 16) => {
@@ -135,7 +117,7 @@ fn decode_psd_track_b(
                     f32::from(!rd16(&planes[3], i)) / 65535.0,
                 ],
                 |i| if meta.has_alpha { f32::from(rd16(&planes[4], i)) / 65535.0 } else { 1.0 },
-            );
+            )?;
             (rgba, cmyk_profile_label(meta.embedded_icc.as_deref(), 16))
         }
         (PsdMode::Rgb, 16) => {
@@ -149,7 +131,7 @@ fn decode_psd_track_b(
                     f32::from(rd16(&planes[2], i)) / 65535.0,
                 ],
                 |i| if meta.has_alpha { f32::from(rd16(&planes[3], i)) / 65535.0 } else { 1.0 },
-            );
+            )?;
             (rgba, format!("{name} (16-bit)"))
         }
         (PsdMode::Rgb, 8) => {
@@ -163,7 +145,7 @@ fn decode_psd_track_b(
                     f32::from(planes[2][i]) / 255.0,
                 ],
                 |i| if meta.has_alpha { f32::from(planes[3][i]) / 255.0 } else { 1.0 },
-            );
+            )?;
             (rgba, name)
         }
         _ => return Ok(None),
@@ -190,9 +172,17 @@ pub(super) fn transform_3ch_to_linear_p3(
     n: usize,
     read_rgb: impl Fn(usize) -> [f32; 3] + Sync,
     read_alpha: impl Fn(usize) -> f32 + Sync,
-) -> Vec<f32> {
+) -> MiaoResult<Vec<f32>> {
+    let f32_bytes = n
+        .checked_mul(std::mem::size_of::<f32>() * 4)
+        .ok_or_else(|| MiaoError::DecodeFailed("轨 B RGB 浮点缓冲长度溢出".into()))?;
+    if f32_bytes > MAX_DECODE_ALLOC_BYTES {
+        return Err(MiaoError::DecodeFailed(format!(
+            "轨 B RGB 浮点缓冲超限：{f32_bytes} > {MAX_DECODE_ALLOC_BYTES}"
+        )));
+    }
     let mut out = vec![0.0f32; n * 4];
-    let run = |start: usize, dst: &mut [f32], src_buf: &mut Vec<f32>, rgb_buf: &mut Vec<f32>| {
+    let run = |start: usize, dst: &mut [f32], src_buf: &mut Vec<f32>, rgb_buf: &mut Vec<f32>| -> MiaoResult<()> {
         let cnt = dst.len() / 4;
         src_buf.clear();
         src_buf.reserve(cnt * 3);
@@ -200,25 +190,27 @@ pub(super) fn transform_3ch_to_linear_p3(
             src_buf.extend_from_slice(&read_rgb(start + i));
         }
         rgb_buf.resize(cnt * 3, 0.0);
-        if transform.transform(src_buf, rgb_buf).is_ok() {
-            for (i, (px, rgb)) in dst.chunks_exact_mut(4).zip(rgb_buf.chunks_exact(3)).enumerate() {
-                px[0] = rgb[0];
-                px[1] = rgb[1];
-                px[2] = rgb[2];
-                px[3] = read_alpha(start + i);
-            }
+        transform
+            .transform(src_buf, rgb_buf)
+            .map_err(|e| MiaoError::DecodeFailed(format!("轨 B RGB→Linear P3 变换失败: {e:?}")))?;
+        for (i, (px, rgb)) in dst.chunks_exact_mut(4).zip(rgb_buf.chunks_exact(3)).enumerate() {
+            px[0] = rgb[0];
+            px[1] = rgb[1];
+            px[2] = rgb[2];
+            px[3] = read_alpha(start + i);
         }
+        Ok(())
     };
     if n >= PAR_PIXEL_THRESHOLD {
-        out.par_chunks_mut(CHUNK_PX * 4).enumerate().for_each_init(
+        out.par_chunks_mut(CHUNK_PX * 4).enumerate().try_for_each_init(
             || (Vec::with_capacity(CHUNK_PX * 3), Vec::with_capacity(CHUNK_PX * 3)),
             |(s, d), (ci, chunk)| run(ci * CHUNK_PX, chunk, s, d),
-        );
+        )?;
     } else {
         let (mut s, mut d) = (Vec::with_capacity(n * 3), Vec::with_capacity(n * 3));
-        run(0, &mut out, &mut s, &mut d);
+        run(0, &mut out, &mut s, &mut d)?;
     }
-    out
+    Ok(out)
 }
 
 pub(super) fn transform_4ch_to_linear_p3(
@@ -226,9 +218,17 @@ pub(super) fn transform_4ch_to_linear_p3(
     n: usize,
     read_cmyk: impl Fn(usize) -> [f32; 4] + Sync,
     read_alpha: impl Fn(usize) -> f32 + Sync,
-) -> Vec<f32> {
+) -> MiaoResult<Vec<f32>> {
+    let f32_bytes = n
+        .checked_mul(std::mem::size_of::<f32>() * 4)
+        .ok_or_else(|| MiaoError::DecodeFailed("轨 B CMYK 浮点缓冲长度溢出".into()))?;
+    if f32_bytes > MAX_DECODE_ALLOC_BYTES {
+        return Err(MiaoError::DecodeFailed(format!(
+            "轨 B CMYK 浮点缓冲超限：{f32_bytes} > {MAX_DECODE_ALLOC_BYTES}"
+        )));
+    }
     let mut out = vec![0.0f32; n * 4];
-    let run = |start: usize, dst: &mut [f32], src_buf: &mut Vec<f32>, rgb_buf: &mut Vec<f32>| {
+    let run = |start: usize, dst: &mut [f32], src_buf: &mut Vec<f32>, rgb_buf: &mut Vec<f32>| -> MiaoResult<()> {
         let cnt = dst.len() / 4;
         src_buf.clear();
         src_buf.reserve(cnt * 4);
@@ -236,25 +236,27 @@ pub(super) fn transform_4ch_to_linear_p3(
             src_buf.extend_from_slice(&read_cmyk(start + i));
         }
         rgb_buf.resize(cnt * 3, 0.0);
-        if transform.transform(src_buf, rgb_buf).is_ok() {
-            for (i, (px, rgb)) in dst.chunks_exact_mut(4).zip(rgb_buf.chunks_exact(3)).enumerate() {
-                px[0] = rgb[0];
-                px[1] = rgb[1];
-                px[2] = rgb[2];
-                px[3] = read_alpha(start + i);
-            }
+        transform
+            .transform(src_buf, rgb_buf)
+            .map_err(|e| MiaoError::DecodeFailed(format!("轨 B CMYK→Linear P3 变换失败: {e:?}")))?;
+        for (i, (px, rgb)) in dst.chunks_exact_mut(4).zip(rgb_buf.chunks_exact(3)).enumerate() {
+            px[0] = rgb[0];
+            px[1] = rgb[1];
+            px[2] = rgb[2];
+            px[3] = read_alpha(start + i);
         }
+        Ok(())
     };
     if n >= PAR_PIXEL_THRESHOLD {
-        out.par_chunks_mut(CHUNK_PX * 4).enumerate().for_each_init(
+        out.par_chunks_mut(CHUNK_PX * 4).enumerate().try_for_each_init(
             || (Vec::with_capacity(CHUNK_PX * 4), Vec::with_capacity(CHUNK_PX * 3)),
             |(s, d), (ci, chunk)| run(ci * CHUNK_PX, chunk, s, d),
-        );
+        )?;
     } else {
         let (mut s, mut d) = (Vec::with_capacity(n * 4), Vec::with_capacity(n * 3));
-        run(0, &mut out, &mut s, &mut d);
+        run(0, &mut out, &mut s, &mut d)?;
     }
-    out
+    Ok(out)
 }
 
 /// 轨 B 线性光缩放与 `RGBA16F` 打包（带透明通道时严格执行 预乘 → SIMD `F32x4` 线性光缩放 → 反预乘）。
@@ -287,7 +289,9 @@ pub(super) fn finish_linear_p3(
             .map_err(|e| MiaoError::DecodeFailed(format!("轨 B 线性源图封装失败: {e}")))?;
         let mut dst_img = Image::new(tw, th, PixelType::F32x4);
         let mut resizer = Resizer::new();
-        let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
+        let opts = ResizeOptions::new()
+            .resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3))
+            .use_alpha(false);
         resizer
             .resize(&src_img, &mut dst_img, &opts)
             .map_err(|e| MiaoError::DecodeFailed(format!("轨 B 线性缩放失败: {e}")))?;
@@ -326,36 +330,4 @@ pub(super) fn finish_linear_p3(
         max_nits: 203.0,
         profile_label,
     })
-}
-
-pub(super) fn orient_interleaved<T: Copy + Default>(
-    buf: Vec<T>,
-    w: u32,
-    h: u32,
-    ch: usize,
-    orientation: u16,
-) -> (Vec<T>, u32, u32) {
-    if !(2..=8).contains(&orientation) {
-        return (buf, w, h);
-    }
-    let (sw, sh) = (w as usize, h as usize);
-    let (dw, dh) = if (5..=8).contains(&orientation) { (sh, sw) } else { (sw, sh) };
-    let mut dst = vec![T::default(); dw * dh * ch];
-    for sy in 0..sh {
-        for sx in 0..sw {
-            let (dx, dy) = match orientation {
-                2 => (sw - 1 - sx, sy),
-                3 => (sw - 1 - sx, sh - 1 - sy),
-                4 => (sx, sh - 1 - sy),
-                5 => (sy, sx),
-                6 => (sh - 1 - sy, sx),
-                7 => (sh - 1 - sy, sw - 1 - sx),
-                8 => (sy, sw - 1 - sx),
-                _ => (sx, sy),
-            };
-            let (s, d) = ((sy * sw + sx) * ch, (dy * dw + dx) * ch);
-            dst[d..d + ch].copy_from_slice(&buf[s..s + ch]);
-        }
-    }
-    (dst, dw as u32, dh as u32)
 }

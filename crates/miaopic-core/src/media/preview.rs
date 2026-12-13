@@ -1,10 +1,14 @@
 //! Lightbox 高清大图极速直出管线（快格式零缓存直出 + 慢格式已知哈希零读原图 + 后台异步落盘）。
 
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::{self, SyncSender};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
+
+use parking_lot::{Condvar, Mutex};
 
 use crate::error::{MiaoError, MiaoResult};
 
@@ -32,16 +36,90 @@ pub struct PreviewDirectOutcome {
     pub cache_path: PathBuf,
 }
 
+/// 零拷贝共享像素版本的高清预览直出结果（通过 `Arc<Vec<u8>>` 与后台 WebP 落盘线程零拷贝共享像素缓冲）。
+#[derive(Debug, Clone)]
+pub struct PreviewDirectSharedOutcome {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<Vec<u8>>,
+    pub has_alpha: bool,
+    pub natural_width: u32,
+    pub natural_height: u32,
+    pub color_mode: String,
+    pub bit_depth: u8,
+    pub from_cache: bool,
+    pub premultiplied: bool,
+    pub source_hash: String,
+    pub cache_path: PathBuf,
+}
+
+const ASYNC_PREVIEW_QUEUE_CAP: usize = 2;
+
 struct AsyncPreviewCacheJob {
     cache: CacheStore,
     hash: String,
-    image: DecodedImage,
+    width: u32,
+    height: u32,
+    rgba: Arc<Vec<u8>>,
+    unpremultiply: bool,
 }
 
-fn async_cache_sender() -> &'static SyncSender<AsyncPreviewCacheJob> {
-    static TX: OnceLock<SyncSender<AsyncPreviewCacheJob>> = OnceLock::new();
-    TX.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<AsyncPreviewCacheJob>(2);
+struct AsyncPreviewQueue {
+    queue: Mutex<VecDeque<AsyncPreviewCacheJob>>,
+    cv: Condvar,
+}
+
+impl AsyncPreviewQueue {
+    fn has_slot(&self) -> bool {
+        self.queue.lock().len() < ASYNC_PREVIEW_QUEUE_CAP
+    }
+
+    fn try_push(&self, job: AsyncPreviewCacheJob) -> bool {
+        let mut q = self.queue.lock();
+        if q.len() >= ASYNC_PREVIEW_QUEUE_CAP {
+            return false;
+        }
+        q.push_back(job);
+        self.cv.notify_one();
+        true
+    }
+}
+
+fn unpremultiply_rgba_copy(premul: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; premul.len()];
+    for (src, dst) in premul.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+        let a = src[3];
+        dst[3] = a;
+        match a {
+            0 => {
+                dst[0] = 0;
+                dst[1] = 0;
+                dst[2] = 0;
+            }
+            255 => {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+            }
+            _ => {
+                let inv = 255.0 / f32::from(a);
+                dst[0] = (f32::from(src[0]) * inv).round().clamp(0.0, 255.0) as u8;
+                dst[1] = (f32::from(src[1]) * inv).round().clamp(0.0, 255.0) as u8;
+                dst[2] = (f32::from(src[2]) * inv).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
+fn async_cache_queue() -> &'static Arc<AsyncPreviewQueue> {
+    static Q: OnceLock<Arc<AsyncPreviewQueue>> = OnceLock::new();
+    Q.get_or_init(|| {
+        let q = Arc::new(AsyncPreviewQueue {
+            queue: Mutex::new(VecDeque::with_capacity(ASYNC_PREVIEW_QUEUE_CAP)),
+            cv: Condvar::new(),
+        });
+        let worker_q = Arc::clone(&q);
         let _ = std::thread::Builder::new()
             .name("miaopic-preview-cache".into())
             .spawn(move || {
@@ -51,15 +129,34 @@ fn async_cache_sender() -> &'static SyncSender<AsyncPreviewCacheJob> {
                     use_sharp_yuv: false,
                     alpha_quality: 90,
                 };
-                while let Ok(job) = rx.recv() {
+                loop {
+                    let job = {
+                        let mut guard = worker_q.queue.lock();
+                        while guard.is_empty() {
+                            worker_q.cv.wait(&mut guard);
+                        }
+                        guard.pop_front()
+                    };
+                    let Some(job) = job else { continue };
                     if !job.cache.contains(CacheKind::Preview, &job.hash) {
-                        let webp = resize::encode_webp_with_config(&job.image, CFG);
+                        let webp = if job.unpremultiply {
+                            let straight = unpremultiply_rgba_copy(&job.rgba);
+                            resize::encode_webp_rgba_with_config(&straight, job.width, job.height, CFG)
+                        } else {
+                            resize::encode_webp_rgba_with_config(&job.rgba, job.width, job.height, CFG)
+                        };
                         let _ = job.cache.write(CacheKind::Preview, &job.hash, &webp);
                     }
                 }
             });
-        tx
+        q
     })
+}
+
+fn touch_file_mtime(path: &Path) {
+    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = f.set_modified(SystemTime::now());
+    }
 }
 
 fn is_fast_direct_format(fmt: ImageFormat) -> bool {
@@ -86,6 +183,30 @@ impl Router {
         requested_max_edge: u32,
         cancel: Option<&AtomicBool>,
     ) -> MiaoResult<PreviewDirectOutcome> {
+        self.decode_preview_direct_impl(source, known_file_hash, requested_max_edge, cancel, false)
+            .map(DirectResult::into_owned)
+    }
+
+    /// 零拷贝 `Arc<Vec<u8>>` 共享版本的高清预览直出（不透明图与后台 WebP 落盘线程彻底零拷贝共享 26MB 像素缓冲）。
+    pub fn decode_preview_direct_shared(
+        &self,
+        source: &Path,
+        known_file_hash: Option<&str>,
+        requested_max_edge: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> MiaoResult<PreviewDirectSharedOutcome> {
+        self.decode_preview_direct_impl(source, known_file_hash, requested_max_edge, cancel, true)
+            .map(DirectResult::into_shared)
+    }
+
+    fn decode_preview_direct_impl(
+        &self,
+        source: &Path,
+        known_file_hash: Option<&str>,
+        requested_max_edge: u32,
+        cancel: Option<&AtomicBool>,
+        shared_arc: bool,
+    ) -> MiaoResult<DirectResult> {
         check_cancelled_msg(cancel, CANCEL_MSG)?;
         let target_edge = if requested_max_edge == 0 { DEFAULT_PREVIEW_MAX_EDGE } else { requested_max_edge };
         let ext = format::lower_ext(source);
@@ -93,8 +214,8 @@ impl Router {
 
         // 1) 慢格式已知哈希且磁盘缓存新鲜：零原图读取 + 零 BLAKE3
         if let Some(hash) = known_hash.filter(|_| is_likely_slow_ext(&ext)) {
-            if let Some(hit) = self.try_read_cached_preview(hash, Some(source), target_edge, cancel)? {
-                return Ok(hit);
+            if let Some(hit) = self.try_read_cached_preview(hash, source, true, target_edge, cancel)? {
+                return Ok(DirectResult::from_owned(hit, shared_arc));
             }
         }
 
@@ -108,17 +229,16 @@ impl Router {
         let fmt = match format::detect_format(source, &probe) {
             Ok(f) => f,
             Err(detect_err) => {
-                if !ext.is_empty() && !super::l3_host::codecs_for_decode(&ext, 0).is_empty() {
+                if super::l3_host::has_decode_codec(&ext) {
                     let bytes = std::fs::read(source)?;
                     if !bytes.is_empty() {
                         let source_hash = content_hash(&bytes);
-                        if let Some(hit) = self.try_read_cached_preview(&source_hash, None, target_edge, cancel)? {
-                            return Ok(hit);
+                        if let Some(hit) = self.try_read_cached_preview(&source_hash, source, false, target_edge, cancel)? {
+                            return Ok(DirectResult::from_owned(hit, shared_arc));
                         }
-                        if let Some(Ok((decoded, nat_w, nat_h, icc))) =
-                            super::l3_dispatch::try_decode_srgb8_with_icc(
-                                ImageFormat::Png,
-                                Some(&ext),
+                        if let Some((decoded, nat_w, nat_h, icc)) =
+                            super::l3_dispatch::try_decode_unknown_ext_via_l3(
+                                &ext,
                                 &bytes,
                                 Some(target_edge),
                                 hdr::ToneMapOperator::Auto,
@@ -134,6 +254,7 @@ impl Router {
                                 target_edge,
                                 true,
                                 source_hash,
+                                shared_arc,
                                 cancel,
                             );
                         }
@@ -147,8 +268,8 @@ impl Router {
         if fmt == ImageFormat::PsdRgb8 {
             let (source_hash, _, _) = content_hash_file(source, 0)?;
             check_cancelled_msg(cancel, CANCEL_MSG)?;
-            if let Some(hit) = self.try_read_cached_preview(&source_hash, None, target_edge, cancel)? {
-                return Ok(hit);
+            if let Some(hit) = self.try_read_cached_preview(&source_hash, source, false, target_edge, cancel)? {
+                return Ok(DirectResult::from_owned(hit, shared_arc));
             }
             let psd_out = super::psd::decode_file(source)?;
             return self.finalize_direct(
@@ -161,6 +282,7 @@ impl Router {
                 target_edge,
                 true,
                 source_hash,
+                shared_arc,
                 cancel,
             );
         }
@@ -169,12 +291,12 @@ impl Router {
         if fmt == ImageFormat::DesignContainer {
             let (source_hash, _, _) = content_hash_file(source, 0)?;
             check_cancelled_msg(cancel, CANCEL_MSG)?;
-            if let Some(hit) = self.try_read_cached_preview(&source_hash, None, target_edge, cancel)? {
-                return Ok(hit);
+            if let Some(hit) = self.try_read_cached_preview(&source_hash, source, false, target_edge, cancel)? {
+                return Ok(DirectResult::from_owned(hit, shared_arc));
             }
             let (img, nat_w, nat_h) = super::container::decode_design_container_file(source)?;
             return self.finalize_direct(
-                img, nat_w, nat_h, "RGB".to_string(), 8, None, target_edge, true, source_hash, cancel,
+                img, nat_w, nat_h, "RGB".to_string(), 8, None, target_edge, true, source_hash, shared_arc, cancel,
             );
         }
 
@@ -199,6 +321,7 @@ impl Router {
                 target_edge,
                 false,
                 known_hash.unwrap_or("").to_string(),
+                shared_arc,
                 cancel,
             );
         }
@@ -206,8 +329,33 @@ impl Router {
         // 4) 其他慢格式：先按内容哈希查磁盘预览缓存，未命中再解码并异步落盘
         let source_hash = content_hash(&bytes);
         check_cancelled_msg(cancel, CANCEL_MSG)?;
-        if let Some(hit) = self.try_read_cached_preview(&source_hash, None, target_edge, cancel)? {
-            return Ok(hit);
+        if let Some(hit) = self.try_read_cached_preview(&source_hash, source, false, target_edge, cancel)? {
+            return Ok(DirectResult::from_owned(hit, shared_arc));
+        }
+
+        if matches!(fmt, ImageFormat::Pdf | ImageFormat::Ai) {
+            let is_ai = fmt == ImageFormat::Ai;
+            let shared_pdf = Arc::new(bytes);
+            let res = match super::pdf_ai::decode_pdf_or_ai_scaled_arc(Arc::clone(&shared_pdf), Some(target_edge), is_ai) {
+                Ok((img, nw, nh)) => Ok((img, nw, nh, None)),
+                Err(l1_err) => {
+                    if let Some(Ok(l3_res)) = super::l3_dispatch::try_decode_srgb8_with_icc(
+                        if is_ai { "ai" } else { "pdf" },
+                        &shared_pdf,
+                        Some(target_edge),
+                        hdr::ToneMapOperator::Auto,
+                    ) {
+                        Ok(l3_res)
+                    } else {
+                        Err(l1_err)
+                    }
+                }
+            };
+            let (decoded, nat_w, nat_h, icc_opt) = res?;
+            drop(shared_pdf);
+            return self.finalize_direct(
+                decoded, nat_w, nat_h, "RGB".to_string(), 8, icc_opt, target_edge, true, source_hash, shared_arc, cancel,
+            );
         }
 
         let hdr_meta = hdr::probe_hdr_metadata(fmt, &ext, &bytes);
@@ -216,7 +364,9 @@ impl Router {
         let (color_mode, bit_depth, _, _) = color_meta(fmt, &bytes, hdr_meta.as_ref());
         drop(bytes);
 
-        self.finalize_direct(decoded, nat_w, nat_h, color_mode, bit_depth, icc_opt, target_edge, true, source_hash, cancel)
+        self.finalize_direct(
+            decoded, nat_w, nat_h, color_mode, bit_depth, icc_opt, target_edge, true, source_hash, shared_arc, cancel,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -231,8 +381,9 @@ impl Router {
         target_edge: u32,
         async_cache: bool,
         source_hash: String,
+        shared_arc: bool,
         cancel: Option<&AtomicBool>,
-    ) -> MiaoResult<PreviewDirectOutcome> {
+    ) -> MiaoResult<DirectResult> {
         check_cancelled_msg(cancel, CANCEL_MSG)?;
         let mut decoded = resize::fit_and_resize(decoded, target_edge)?;
         check_cancelled_msg(cancel, CANCEL_MSG)?;
@@ -241,20 +392,60 @@ impl Router {
         }
 
         let cache_path = if async_cache {
-            if target_edge == DEFAULT_PREVIEW_MAX_EDGE {
-                let _ = async_cache_sender().try_send(AsyncPreviewCacheJob {
-                    cache: self.cache().clone(),
-                    hash: source_hash.clone(),
-                    image: decoded.clone(),
-                });
-            }
             self.cache().path_for(CacheKind::Preview, &source_hash).unwrap_or_default()
         } else {
             PathBuf::new()
         };
+        let want_async_write = async_cache
+            && target_edge == DEFAULT_PREVIEW_MAX_EDGE
+            && !source_hash.is_empty()
+            && async_cache_queue().has_slot()
+            && !self.cache().contains(CacheKind::Preview, &source_hash);
+
+        if shared_arc {
+            let (w, h, has_alpha) = (decoded.width, decoded.height, decoded.has_alpha);
+            resize::premultiply_rgba_inplace(&mut decoded.rgba, w, h)?;
+            let shared_rgba = Arc::new(decoded.rgba);
+            if want_async_write {
+                let _ = async_cache_queue().try_push(AsyncPreviewCacheJob {
+                    cache: self.cache().clone(),
+                    hash: source_hash.clone(),
+                    width: w,
+                    height: h,
+                    rgba: Arc::clone(&shared_rgba),
+                    unpremultiply: has_alpha,
+                });
+            }
+            return Ok(DirectResult::Shared(PreviewDirectSharedOutcome {
+                width: w,
+                height: h,
+                rgba: shared_rgba,
+                has_alpha,
+                natural_width,
+                natural_height,
+                color_mode,
+                bit_depth,
+                from_cache: false,
+                premultiplied: true,
+                source_hash,
+                cache_path,
+            }));
+        }
+
+        if want_async_write {
+            let rgba_copy = Arc::new(decoded.rgba.clone());
+            let _ = async_cache_queue().try_push(AsyncPreviewCacheJob {
+                cache: self.cache().clone(),
+                hash: source_hash.clone(),
+                width: decoded.width,
+                height: decoded.height,
+                rgba: rgba_copy,
+                unpremultiply: false,
+            });
+        }
         resize::premultiply_rgba_inplace(&mut decoded.rgba, decoded.width, decoded.height)?;
 
-        Ok(PreviewDirectOutcome {
+        Ok(DirectResult::Owned(PreviewDirectOutcome {
             decoded,
             natural_width,
             natural_height,
@@ -264,20 +455,21 @@ impl Router {
             premultiplied: true,
             source_hash,
             cache_path,
-        })
+        }))
     }
 
     fn try_read_cached_preview(
         &self,
         hash: &str,
-        freshness_source: Option<&Path>,
+        source: &Path,
+        check_freshness: bool,
         target_edge: u32,
         cancel: Option<&AtomicBool>,
     ) -> MiaoResult<Option<PreviewDirectOutcome>> {
         let Ok(cache_path) = self.cache().path_for(CacheKind::Preview, hash) else {
             return Ok(None);
         };
-        if let Some(source) = freshness_source {
+        if check_freshness {
             let Some(cache_mtime) = file_mtime(&cache_path) else {
                 return Ok(None);
             };
@@ -291,19 +483,44 @@ impl Router {
         if webp_bytes.is_empty() {
             return Ok(None);
         }
+        let nat_dims = probe_source_natural_dims(source);
+        if let Some((cw, ch)) = super::router::webp_dimensions(&webp_bytes) {
+            let cached_edge = cw.max(ch);
+            if target_edge > cached_edge {
+                let source_is_larger = match nat_dims {
+                    Some((nw, nh)) => nw.max(nh) > cached_edge,
+                    None => cached_edge >= DEFAULT_PREVIEW_MAX_EDGE,
+                };
+                if source_is_larger {
+                    return Ok(None);
+                }
+            }
+        }
         check_cancelled_msg(cancel, CANCEL_MSG)?;
         let Ok(decoded) = decode::decode_webp_fast(&webp_bytes) else {
             return Ok(None);
         };
         check_cancelled_msg(cancel, CANCEL_MSG)?;
         let (cw, ch) = (decoded.width, decoded.height);
+        let cached_edge = cw.max(ch);
+        if target_edge > cached_edge {
+            let source_is_larger = match nat_dims {
+                Some((nw, nh)) => nw.max(nh) > cached_edge,
+                None => cached_edge >= DEFAULT_PREVIEW_MAX_EDGE,
+            };
+            if source_is_larger {
+                return Ok(None);
+            }
+        }
+        let (natural_width, natural_height) = nat_dims.unwrap_or((cw, ch));
         let mut decoded = resize::fit_and_resize(decoded, target_edge)?;
         resize::premultiply_rgba_inplace(&mut decoded.rgba, decoded.width, decoded.height)?;
+        touch_file_mtime(&cache_path);
 
         Ok(Some(PreviewDirectOutcome {
             decoded,
-            natural_width: cw,
-            natural_height: ch,
+            natural_width,
+            natural_height,
             color_mode: "RGB".to_string(),
             bit_depth: 8,
             from_cache: true,
@@ -311,6 +528,119 @@ impl Router {
             source_hash: hash.to_string(),
             cache_path,
         }))
+    }
+}
+
+enum DirectResult {
+    Owned(PreviewDirectOutcome),
+    Shared(PreviewDirectSharedOutcome),
+}
+
+impl DirectResult {
+    fn from_owned(out: PreviewDirectOutcome, shared_arc: bool) -> Self {
+        if shared_arc {
+            Self::Shared(PreviewDirectSharedOutcome {
+                width: out.decoded.width,
+                height: out.decoded.height,
+                rgba: Arc::new(out.decoded.rgba),
+                has_alpha: out.decoded.has_alpha,
+                natural_width: out.natural_width,
+                natural_height: out.natural_height,
+                color_mode: out.color_mode,
+                bit_depth: out.bit_depth,
+                from_cache: out.from_cache,
+                premultiplied: out.premultiplied,
+                source_hash: out.source_hash,
+                cache_path: out.cache_path,
+            })
+        } else {
+            Self::Owned(out)
+        }
+    }
+
+    fn into_owned(self) -> PreviewDirectOutcome {
+        match self {
+            Self::Owned(o) => o,
+            Self::Shared(s) => PreviewDirectOutcome {
+                decoded: DecodedImage {
+                    width: s.width,
+                    height: s.height,
+                    rgba: Arc::try_unwrap(s.rgba).unwrap_or_else(|a| (*a).clone()),
+                    has_alpha: s.has_alpha,
+                },
+                natural_width: s.natural_width,
+                natural_height: s.natural_height,
+                color_mode: s.color_mode,
+                bit_depth: s.bit_depth,
+                from_cache: s.from_cache,
+                premultiplied: s.premultiplied,
+                source_hash: s.source_hash,
+                cache_path: s.cache_path,
+            },
+        }
+    }
+
+    fn into_shared(self) -> PreviewDirectSharedOutcome {
+        match self {
+            Self::Shared(s) => s,
+            Self::Owned(o) => PreviewDirectSharedOutcome {
+                width: o.decoded.width,
+                height: o.decoded.height,
+                rgba: Arc::new(o.decoded.rgba),
+                has_alpha: o.decoded.has_alpha,
+                natural_width: o.natural_width,
+                natural_height: o.natural_height,
+                color_mode: o.color_mode,
+                bit_depth: o.bit_depth,
+                from_cache: o.from_cache,
+                premultiplied: o.premultiplied,
+                source_hash: o.source_hash,
+                cache_path: o.cache_path,
+            },
+        }
+    }
+}
+
+/// 零解码探测源文件真实自然宽高（避免预览缓存命中时将降采样缩略图尺寸误报为 `natural_width/height`）。
+fn probe_source_natural_dims(source: &Path) -> Option<(u32, u32)> {
+    let probe = decode::read_probe(source).ok()?;
+    if probe.is_empty() {
+        return None;
+    }
+    let fmt = format::detect_format(source, &probe).ok()?;
+    match fmt {
+        ImageFormat::PsdRgb8 => {
+            let f = File::open(source).ok()?;
+            let m = super::psd::header::scan(&mut BufReader::with_capacity(16 * 1024, f)).ok()?;
+            Some((m.width, m.height))
+        }
+        ImageFormat::Tiff => {
+            let f = File::open(source).ok()?;
+            let mut dec = tiff::decoder::Decoder::new(BufReader::new(f)).ok()?;
+            let (rw, rh) = dec.dimensions().ok()?;
+            let orient = dec
+                .find_tag_unsigned::<u16>(tiff::tags::Tag::Orientation)
+                .ok()
+                .flatten()
+                .filter(|o| (1..=8).contains(o))
+                .unwrap_or(1);
+            Some(if matches!(orient, 5..=8) { (rh, rw) } else { (rw, rh) })
+        }
+        ImageFormat::Avif | ImageFormat::Heif | ImageFormat::Jxl | ImageFormat::Dds | ImageFormat::Tga => {
+            let mut f = File::open(source).ok()?;
+            let mut head = Vec::with_capacity(64 * 1024);
+            (&mut f).take(256 * 1024).read_to_end(&mut head).ok()?;
+            decode::probe_fast_dimensions(fmt, &head)
+        }
+        ImageFormat::Pdf | ImageFormat::Ai => {
+            let len = std::fs::metadata(source).ok()?.len();
+            if len > 16 * 1024 * 1024 {
+                return None;
+            }
+            let bytes = std::fs::read(source).ok()?;
+            super::pdf_ai::probe_pdf_dimensions_owned(bytes)
+        }
+        _ => None,
     }
 }
 
@@ -392,5 +722,29 @@ mod tests {
             .decode_preview_direct(&src, None, 2560, Some(&cancel))
             .expect_err("已取消的任务必须返回 Cancelled 错误");
         assert!(matches!(err, MiaoError::Cancelled(_)));
+    }
+
+    #[test]
+    fn shared_arc_preview_populates_disk_cache_without_extra_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("shared.psd");
+        let psd_bytes = PsdBuilder::cmyk8(80, 60).solid(180).build();
+        std::fs::write(&src, &psd_bytes).unwrap();
+        let cache = dir.path().join("cache");
+        let router = Router::new(&cache);
+
+        let out = router
+            .decode_preview_direct_shared(&src, None, 2560, None)
+            .expect("Arc 共享直出应成功");
+        assert_eq!((out.width, out.height), (80, 60));
+        assert_eq!(out.rgba.len(), 80 * 60 * 4);
+        assert!(out.premultiplied);
+        for _ in 0..100 {
+            if router.cache().contains(CacheKind::Preview, &out.source_hash) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(router.cache().contains(CacheKind::Preview, &out.source_hash));
     }
 }

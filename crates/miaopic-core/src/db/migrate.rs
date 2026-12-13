@@ -8,7 +8,7 @@ use rusqlite::{params, Connection};
 use crate::error::{MiaoError, MiaoResult};
 
 /// 当前 schema 版本。
-pub const CURRENT_SCHEMA_VERSION: i64 = 7;
+pub const CURRENT_SCHEMA_VERSION: i64 = 8;
 
 /// 初始 schema（仓库根目录 `schema.sql` 唯一事实来源）。
 pub const BASELINE_SQL: &str = include_str!("../../../../schema.sql");
@@ -53,6 +53,11 @@ CREATE INDEX IF NOT EXISTS idx_boards_folder      ON boards(folder_id) WHERE fol
 UPDATE assets SET hdr_type = 'none' WHERE hdr_type = 'sdr';
 ";
 
+/// v8：移除被 `idx_assets_imported_id(imported_at DESC, id ASC) WHERE is_trashed = 0` 严格覆盖的冗余前缀索引。
+pub const V8_DROP_REDUNDANT_IMPORTED_IDX_SQL: &str = "
+DROP INDEX IF EXISTS idx_assets_imported;
+";
+
 /// 迁移脚本条目。
 pub struct Migration {
     pub version: i64,
@@ -69,6 +74,7 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 5, name: "repair_isobmff_dimensions", sql: V5_REPAIR_ISOBMFF_DIMS_SQL },
     Migration { version: 6, name: "fts_rowid_sync", sql: V6_FTS_ROWID_SYNC_SQL },
     Migration { version: 7, name: "perf_indexes_and_hdr_cleanup", sql: V7_PERF_INDEXES_SQL },
+    Migration { version: 8, name: "drop_redundant_assets_imported_idx", sql: V8_DROP_REDUNDANT_IMPORTED_IDX_SQL },
 ];
 
 /// 迁移执行结果。

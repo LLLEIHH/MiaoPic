@@ -17,21 +17,82 @@ Item {
     property bool enableBackdropBlur: true
     property bool liveBackdrop: true
     property int captureEpoch: 0
+    property bool throttleActive: false
+    property int throttleIntervalMs: 60
 
-    function scheduleBackdropUpdate(): void {
-        if (root.blurActive) {
+    function requestStaticCapture(): void {
+        if (root.blurActive && !root.liveBackdrop) {
+            staticCaptureTimer.restart()
+        }
+    }
+
+    Timer {
+        id: staticCaptureTimer
+        interval: 0
+        repeat: false
+        onTriggered: if (root.blurActive && !root.liveBackdrop) backdropCapture.scheduleUpdate()
+    }
+
+    Timer {
+        id: themeSettleCaptureTimer
+        interval: Theme.animNormal + 30
+        repeat: false
+        onTriggered: if (root.blurActive && !root.liveBackdrop) backdropCapture.scheduleUpdate()
+    }
+
+    Timer {
+        id: scrollThrottleTimer
+        interval: Math.max(33, root.throttleIntervalMs)
+        repeat: true
+        running: root.blurActive && root.liveBackdrop && root.throttleActive && !AppShellController.galleryFastScrolling
+        onTriggered: backdropCapture.scheduleUpdate()
+    }
+
+    Connections {
+        target: AppShellController
+        function onThemeChanged(): void {
+            if (root.blurActive && !root.liveBackdrop) {
+                staticCaptureTimer.restart()
+                themeSettleCaptureTimer.restart()
+            }
+        }
+        function onAccentPresetChanged(): void {
+            if (root.blurActive && !root.liveBackdrop) {
+                staticCaptureTimer.restart()
+                themeSettleCaptureTimer.restart()
+            }
+        }
+        function onGalleryFastScrollingChanged(): void {
+            if (!AppShellController.galleryFastScrolling && root.blurActive) {
+                if (root.liveBackdrop) backdropCapture.scheduleUpdate()
+                else staticCaptureTimer.restart()
+            }
+        }
+    }
+
+    Component.onCompleted: root.requestStaticCapture()
+    onBlurActiveChanged: root.requestStaticCapture()
+    onCaptureEpochChanged: root.requestStaticCapture()
+    onCaptureRectChanged: root.requestStaticCapture()
+    onThrottleActiveChanged: {
+        if (!root.throttleActive && root.blurActive && root.liveBackdrop && !AppShellController.galleryFastScrolling) {
             backdropCapture.scheduleUpdate()
         }
     }
 
-    onBlurActiveChanged: if (root.blurActive && !root.liveBackdrop) backdropCapture.scheduleUpdate()
-    onCaptureEpochChanged: if (root.blurActive && !root.liveBackdrop) backdropCapture.scheduleUpdate()
-    onCaptureRectChanged: if (root.blurActive && !root.liveBackdrop) backdropCapture.scheduleUpdate()
+    // 追踪最多 4 层祖先节点几何（含 Loader / ModalFrame / HUD 容器），确保任一祖先位移动画时采样区实时重算
+    readonly property Item anc1: root.parent
+    readonly property Item anc2: anc1 ? anc1.parent : null
+    readonly property Item anc3: anc2 ? anc2.parent : null
+    readonly property Item anc4: anc3 ? anc3.parent : null
 
     // 动态计算自身在 backdropSource 坐标系中的精确采样区域（支持任意层级嵌套）
     readonly property rect captureRect: {
         const _trigger = root.x + root.y + root.width + root.height + root.captureEpoch + (root.visible ? 1 : 0)
-            + (root.parent ? (root.parent.x + root.parent.y + root.parent.width + root.parent.height) : 0)
+            + (root.anc1 ? (root.anc1.x + root.anc1.y + root.anc1.width + root.anc1.height) : 0)
+            + (root.anc2 ? (root.anc2.x + root.anc2.y + root.anc2.width + root.anc2.height) : 0)
+            + (root.anc3 ? (root.anc3.x + root.anc3.y + root.anc3.width + root.anc3.height) : 0)
+            + (root.anc4 ? (root.anc4.x + root.anc4.y + root.anc4.width + root.anc4.height) : 0)
             + (root.backdropSource ? (root.backdropSource.x + root.backdropSource.y + root.backdropSource.width + root.backdropSource.height) : 0)
         if (_trigger !== _trigger || !root.backdropSource || root.width <= 1 || root.height <= 1) {
             return Qt.rect(0, 0, 1, 1)
@@ -81,9 +142,9 @@ Item {
             id: backdropCapture
             anchors.fill: parent
             sourceItem: root.blurActive ? root.backdropSource : null
-            // 高速滚动/拖拽滑块期间冻结实时重绘采样；右键菜单等静态浮层使用 liveBackdrop: false 单帧抓拍，
-            // 并按 0.5× 边长采样供高斯模糊消费，直接削减 75% 模糊显存与填充率开销
-            live: root.blurActive && root.liveBackdrop && !AppShellController.galleryFastScrolling
+            // 高速滚动/拖拽滑块期间完全冻结；常规滚轮滚动期切入节流抓拍（~16.7Hz），停滚立即刷新；
+            // 静态弹窗与浮层使用 liveBackdrop: false 单帧抓拍，按 0.5× 边长采样供高斯模糊消费
+            live: root.blurActive && root.liveBackdrop && !AppShellController.galleryFastScrolling && !root.throttleActive
             hideSource: false
             sourceRect: root.captureRect
             textureSize: Qt.size(Math.max(1, Math.round(root.width * 0.5)), Math.max(1, Math.round(root.height * 0.5)))

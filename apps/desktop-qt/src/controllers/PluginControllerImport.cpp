@@ -97,7 +97,7 @@ void PluginController::importPlugin(const QString& pathOrUrl, bool overwrite) {
                 }
             }
             showToast(toast, resolved ? QStringLiteral("success") : QStringLiteral("warning"));
-            refreshPlugins();
+            refreshPluginsInternal(false);
             emit pluginImportCompleted(true, report, {});
         },
         [this](const FfiCallResult& sub) {
@@ -138,7 +138,7 @@ void PluginController::uninstallPlugin(const QString& pluginId, bool cleanupData
             if (m_disabledIds.remove(pluginId)) saveDisabledIds();
             const QString msg = QStringLiteral("已卸载插件：%1").arg(pluginId);
             showToast(msg, QStringLiteral("success"));
-            refreshPlugins();
+            refreshPluginsInternal(false);
             if ((m_library == nullptr || m_library->libraryEpoch() == epoch) &&
                 !m_metaAssetId.isEmpty()) {
                 loadAssetMeta(m_metaAssetId);
@@ -182,7 +182,7 @@ void PluginController::savePluginSettings(const QString& pluginId, const QVarian
             }
             showToast(QStringLiteral("已保存插件设置：%1").arg(pluginId),
                       QStringLiteral("success"));
-            refreshPlugins();
+            refreshPluginsInternal(false);
             emit pluginSettingsSaved(pluginId, true);
         },
         [this, pluginId](const FfiCallResult&) { emit pluginSettingsSaved(pluginId, false); },

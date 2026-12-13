@@ -1,12 +1,16 @@
 #include "controllers/AssetContextController.h"
 
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QPointer>
+#include <QSet>
 
 #include <algorithm>
+#include <memory>
 
 #include "controllers/AppShellController.h"
 #include "controllers/BoardController.h"
@@ -208,9 +212,11 @@ void AssetContextController::fetchPrimaryHexThen(const QString& assetId,
         return;
     }
     // FfiAsync::dispatch 内部经 BridgeDispatcher::registerRequest(this, ...) 带 QPointer 保护，杜绝析构期 UAF
+    const uint64_t epoch = m_library != nullptr ? m_library->libraryEpoch() : 0;
     FfiAsync::dispatch(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_asset_detail_async,
-        [cb = std::move(callback)](const FfiCallResult& res) {
+        [this, epoch, cb = std::move(callback)](const FfiCallResult& res) {
+            if (m_library != nullptr && m_library->libraryEpoch() != epoch) return;
             if (!res.isOk()) {
                 cb({});
                 return;
@@ -300,26 +306,65 @@ void AssetContextController::createBoardAndSendAssets(const QString& boardName,
     }
     const QString clean =
         boardName.trimmed().isEmpty() ? QStringLiteral("灵感白板") : boardName.trimmed();
-    auto disconnectPending = [this]() {
-        QObject::disconnect(m_pendingBoardSendConn);
-        QObject::disconnect(m_pendingBoardFailConn);
-    };
-    disconnectPending();
+    const uint64_t epoch = m_library != nullptr ? m_library->libraryEpoch() : 0;
+    disconnectPendingBoardSend();
     m_pendingBoardSendConn = QObject::connect(
         m_board, &BoardController::boardCreated, this,
-        [this, clean, assetIds, disconnectPending](const QString& newBoardId,
-                                                   const QString& createdName) {
+        [this, epoch, clean, assetIds](const QString& newBoardId, const QString& createdName) {
+            if (m_library != nullptr && m_library->libraryEpoch() != epoch) {
+                disconnectPendingBoardSend();
+                return;
+            }
             if (createdName != clean) return;
-            disconnectPending();
+            disconnectPendingBoardSend();
             sendAssetsToBoard(newBoardId, assetIds);
         });
     m_pendingBoardFailConn = QObject::connect(
         m_board, &BoardController::boardCreateFailed, this,
-        [clean, disconnectPending](const QString& failedName) {
-            if (failedName == clean) disconnectPending();
+        [this, epoch, clean](const QString& failedName) {
+            if ((m_library != nullptr && m_library->libraryEpoch() != epoch) ||
+                failedName == clean) {
+                disconnectPendingBoardSend();
+            }
         });
     m_board->createBoard(clean, QStringLiteral("dots"), false);
 }
+
+namespace {
+
+struct TrashTarget {
+    QString assetId;
+    QString absPath;
+    bool isOffline = false;
+    bool resolved = false;
+};
+
+struct TrashResult {
+    QStringList removableIds;
+    int trashed = 0;
+    int missingRemoved = 0;
+    int errs = 0;
+};
+
+bool isPathRootOnline(const QString& absPath) {
+    if (absPath.isEmpty()) return false;
+    const QString clean = QDir::cleanPath(QDir::fromNativeSeparators(absPath));
+#ifdef Q_OS_WIN
+    if (clean.startsWith(QStringLiteral("//"))) {
+        const qsizetype slash1 = clean.indexOf(QLatin1Char('/'), 2);
+        if (slash1 <= 2) return false;
+        const qsizetype slash2 = clean.indexOf(QLatin1Char('/'), slash1 + 1);
+        const QString shareRoot = (slash2 > 0) ? clean.left(slash2) : clean;
+        return QFileInfo::exists(shareRoot);
+    }
+    if (clean.size() >= 2 && clean.at(1) == QLatin1Char(':')) {
+        return QFileInfo::exists(clean.left(2) + QLatin1Char('/'));
+    }
+#endif
+    return QFileInfo(clean).dir().exists();
+}
+
+}  // namespace
 
 void AssetContextController::moveAssetsToSystemTrash(const QStringList& assetIds) {
     if (m_library == nullptr || m_organize == nullptr || assetIds.isEmpty() ||
@@ -327,49 +372,196 @@ void AssetContextController::moveAssetsToSystemTrash(const QStringList& assetIds
         return;
     }
     const uint64_t epoch = m_library->libraryEpoch();
-    QVector<QPair<QString, QString>> items;
-    items.reserve(assetIds.size());
+    auto targets = std::make_shared<QVector<TrashTarget>>();
+    targets->reserve(assetIds.size());
+    QHash<QString, int> indexById;
+    indexById.reserve(assetIds.size());
+    QStringList unresolvedIds;
+
     for (const QString& aid : assetIds) {
-        items.append({aid, m_library->assetById(aid).value(QStringLiteral("absPath")).toString()});
+        if (aid.isEmpty() || indexById.contains(aid)) continue;
+        TrashTarget t;
+        t.assetId = aid;
+        if (const QVariantMap meta = m_library->assetById(aid); !meta.isEmpty()) {
+            t.absPath = meta.value(QStringLiteral("absPath")).toString();
+            t.isOffline = meta.value(QStringLiteral("isOffline")).toBool();
+            t.resolved = !t.absPath.isEmpty();
+        }
+        if (!t.resolved && m_mediaRegistry != nullptr) {
+            MediaSourceEntry srcEntry;
+            if (m_mediaRegistry->lookupSource(QStringLiteral("asset/") + aid, &srcEntry) &&
+                !srcEntry.sourcePath.isEmpty()) {
+                t.absPath = srcEntry.sourcePath;
+                t.isOffline = srcEntry.forceOffline;
+                t.resolved = true;
+            }
+        }
+        indexById.insert(aid, static_cast<int>(targets->size()));
+        if (!t.resolved) unresolvedIds.append(aid);
+        targets->append(std::move(t));
     }
-    struct TrashResult {
-        QStringList removableIds;
-        int trashed = 0;
-        int errs = 0;
-    };
+    if (targets->isEmpty()) return;
+
     setBusy(true);
-    UiAsync::runOnPool(
-        m_pool, this,
-        [items = std::move(items)]() {
-            TrashResult r;
-            r.removableIds.reserve(items.size());
-            for (const auto& [aid, absPath] : items) {
-                if (!absPath.isEmpty() && QFileInfo::exists(absPath)) {
-                    if (QFile::moveToTrash(absPath)) {
-                        ++r.trashed;
-                        r.removableIds.append(aid);
+    auto busyHeld = std::make_shared<bool>(true);
+    auto releaseBusy = [this, busyHeld]() {
+        if (*busyHeld) {
+            *busyHeld = false;
+            setBusy(false);
+        }
+    };
+
+    auto runTrashOnPool = [this, epoch, targets, releaseBusy]() {
+        if (m_library == nullptr || m_library->libraryEpoch() != epoch || m_library->readOnly()) {
+            releaseBusy();
+            return;
+        }
+        QVector<TrashTarget> items = *targets;
+        UiAsync::runOnPool(
+            m_pool, this,
+            [items = std::move(items)]() {
+                TrashResult r;
+                r.removableIds.reserve(items.size());
+                for (const TrashTarget& t : items) {
+                    if (!t.resolved || t.absPath.isEmpty() || t.isOffline) {
+                        ++r.errs;
+                        continue;
+                    }
+                    if (QFileInfo::exists(t.absPath)) {
+                        if (QFile::moveToTrash(t.absPath)) {
+                            ++r.trashed;
+                            r.removableIds.append(t.assetId);
+                        } else {
+                            ++r.errs;
+                        }
+                    } else if (isPathRootOnline(t.absPath)) {
+                        ++r.missingRemoved;
+                        r.removableIds.append(t.assetId);
                     } else {
                         ++r.errs;
                     }
+                }
+                return r;
+            },
+            [this, epoch, releaseBusy](TrashResult r) {
+                releaseBusy();
+                if (m_library == nullptr || m_library->libraryEpoch() != epoch) return;
+                if (!r.removableIds.isEmpty() && m_organize != nullptr) {
+                    m_organize->removeAssets(r.removableIds, QStringLiteral("index_only"));
+                }
+                QString msg;
+                if (r.errs == 0 && r.missingRemoved == 0) {
+                    msg = QStringLiteral("已将 %1 个原文件移入系统回收站并清除索引").arg(r.trashed);
+                } else if (r.errs == 0 && r.trashed == 0) {
+                    msg = QStringLiteral("原文件已不存在，已清理 %1 项失效索引").arg(r.missingRemoved);
+                } else if (r.errs == 0) {
+                    msg = QStringLiteral("已移入系统回收站 %1 项，清理 %2 项失效索引")
+                              .arg(r.trashed)
+                              .arg(r.missingRemoved);
                 } else {
-                    r.removableIds.append(aid);
+                    msg = QStringLiteral("移入系统回收站 %1 项，失败或离线跳过 %2 项（失败/离线项已保留索引）")
+                              .arg(r.trashed)
+                              .arg(r.errs);
+                }
+                showToast(msg, r.errs == 0 ? QStringLiteral("ok") : QStringLiteral("error"));
+            });
+    };
+
+    if (unresolvedIds.isEmpty()) {
+        runTrashOnPool();
+        return;
+    }
+
+    const QString dbPath =
+        (m_engine != nullptr && m_engine->ready()) ? currentDbPath() : QString();
+    if (dbPath.isEmpty()) {
+        runTrashOnPool();
+        return;
+    }
+
+    const QJsonObject snapReq{
+        {QStringLiteral("includeMeta"), false},
+        {QStringLiteral("assetIds"), QJsonArray::fromStringList(unresolvedIds)},
+    };
+    FfiAsync::dispatchOrFail(
+        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_library_snapshot_async,
+        [this, epoch, dbPath, targets, indexById, unresolvedIds, runTrashOnPool,
+         releaseBusy](const FfiCallResult& res) {
+            if (m_library == nullptr || m_library->libraryEpoch() != epoch) {
+                releaseBusy();
+                return;
+            }
+            if (res.isOk()) {
+                const QJsonArray assetsArr =
+                    JsonUtil::parseObject(res.payloadJsonUtf8).value(QStringLiteral("assets")).toArray();
+                for (const QJsonValue& v : assetsArr) {
+                    if (!v.isObject()) continue;
+                    const QJsonObject a = v.toObject();
+                    const QString aid = a.value(QStringLiteral("id")).toString();
+                    const auto it = indexById.constFind(aid);
+                    if (it == indexById.constEnd()) continue;
+                    TrashTarget& t = (*targets)[it.value()];
+                    const QString p = a.value(QStringLiteral("absPath")).toString();
+                    if (!p.isEmpty()) {
+                        t.absPath = p;
+                        t.isOffline = a.value(QStringLiteral("isOffline")).toBool();
+                        t.resolved = true;
+                    }
                 }
             }
-            return r;
-        },
-        [this, epoch](TrashResult r) {
-            setBusy(false);
-            if (m_library == nullptr || m_library->libraryEpoch() != epoch) return;
-            if (!r.removableIds.isEmpty() && m_organize != nullptr) {
-                m_organize->removeAssets(r.removableIds, QStringLiteral("index_only"));
+            QStringList stillUnresolved;
+            for (const QString& aid : unresolvedIds) {
+                const auto it = indexById.constFind(aid);
+                if (it != indexById.constEnd() && !(*targets)[it.value()].resolved) {
+                    stillUnresolved.append(aid);
+                }
             }
-            showToast(r.errs == 0
-                          ? QStringLiteral("已将 %1 个原文件移入系统回收站并清除索引").arg(r.trashed)
-                          : QStringLiteral("移入系统回收站 %1 项，失败 %2 项（失败项已保留索引）")
-                                .arg(r.trashed)
-                                .arg(r.errs),
-                      r.errs == 0 ? QStringLiteral("ok") : QStringLiteral("error"));
-        });
+            if (stillUnresolved.isEmpty() || m_engine == nullptr || !m_engine->ready()) {
+                runTrashOnPool();
+                return;
+            }
+            auto remaining = std::make_shared<int>(static_cast<int>(stillUnresolved.size()));
+            const QByteArray dbUtf8 = dbPath.toUtf8();
+            for (const QString& aid : stillUnresolved) {
+                FfiAsync::dispatchOrFail(
+                    m_engine->engineHandle(), m_engine->dispatcher(), this,
+                    miaopic_asset_detail_async,
+                    [this, epoch, aid, targets, indexById, remaining, runTrashOnPool,
+                     releaseBusy](const FfiCallResult& dres) {
+                        if (m_library != nullptr && m_library->libraryEpoch() == epoch &&
+                            dres.isOk()) {
+                            const QJsonObject obj = JsonUtil::parseObject(dres.payloadJsonUtf8);
+                            const auto it = indexById.constFind(aid);
+                            const QString p = obj.value(QStringLiteral("absPath")).toString();
+                            if (it != indexById.constEnd() && !p.isEmpty()) {
+                                TrashTarget& t = (*targets)[it.value()];
+                                t.absPath = p;
+                                t.isOffline = obj.value(QStringLiteral("isOffline")).toBool();
+                                t.resolved = true;
+                            }
+                        }
+                        if (--(*remaining) == 0) {
+                            if (m_library == nullptr || m_library->libraryEpoch() != epoch) {
+                                releaseBusy();
+                            } else {
+                                runTrashOnPool();
+                            }
+                        }
+                    },
+                    [this, epoch, remaining, runTrashOnPool, releaseBusy](const FfiCallResult&) {
+                        if (--(*remaining) == 0) {
+                            if (m_library == nullptr || m_library->libraryEpoch() != epoch) {
+                                releaseBusy();
+                            } else {
+                                runTrashOnPool();
+                            }
+                        }
+                    },
+                    dbUtf8.constData(), aid.toUtf8().constData());
+            }
+        },
+        [runTrashOnPool](const FfiCallResult&) { runTrashOnPool(); }, dbPath.toUtf8().constData(),
+        JsonUtil::toCompact(snapReq).constData());
 }
 
 QStringList AssetContextController::extensionsForAssetIds(const QStringList& assetIds) const {
@@ -444,7 +636,10 @@ void AssetContextController::convertAssetsFormat(const QStringList& assetIds,
     QVariantMap cleanOpts = options;
     const bool wantsOverwrite =
         cleanOpts.value(QStringLiteral("overwriteOriginal")).toBool() ||
-        cleanOpts.value(QStringLiteral("mode")).toString() == QStringLiteral("overwrite");
+        cleanOpts.value(QStringLiteral("mode")).toString().trimmed().compare(
+            QStringLiteral("overwrite"), Qt::CaseInsensitive) == 0 ||
+        cleanOpts.value(QStringLiteral("saveMode")).toString().trimmed().compare(
+            QStringLiteral("overwrite"), Qt::CaseInsensitive) == 0;
     if (const QString msg = QStringLiteral("当前素材库处于只读模式，禁止覆盖原图转换");
         wantsOverwrite && rejectIfReadOnly(msg)) {
         emit formatConvertCompleted(0, static_cast<int>(assetIds.size()), msg);

@@ -96,29 +96,121 @@ pub(crate) fn import_clipboard_bytes_sync(
     file_name: Option<String>,
     target_folder_id: Option<String>,
 ) -> MiaoFfiResult {
+    if let Some(ro_err) = guard_writable_for(db_path) {
+        return ro_err;
+    }
+
+    // Stage 1（完全零 DB 锁）：解码位图、计算 BLAKE3、8 色主色调与 64-bit dHash
+    let prep = match miaopic_core::import::clipboard::prepare_clipboard_media(bytes, file_name.as_deref()) {
+        Ok(p) => p,
+        Err(err) => return MiaoFfiResult::from_core_error(&err),
+    };
+
+    // Stage 2（短 RO 预检，仅首次空库需极短 RW 创建默认托管根）
+    let resolved = pool::with_ro(db_path, |db| {
+        let root_opt = if let Some(idx_root) =
+            miaopic_core::db::indexed_fs::primary_indexed_root(db.conn(), db_path)?
+        {
+            Some((idx_root.id, PathBuf::from(idx_root.root_path), true))
+        } else {
+            roots::list(db.conn())?
+                .into_iter()
+                .find(|r| r.mode == RootMode::Managed)
+                .map(|r| (r.id, PathBuf::from(r.root_path), false))
+        };
+        match root_opt {
+            Some((rid, rp, is_idx)) => {
+                let precheck = miaopic_core::import::clipboard::precheck_clipboard_target(
+                    db.conn(),
+                    &rid,
+                    &rp,
+                    is_idx,
+                    target_folder_id.as_deref(),
+                    &prep,
+                )?;
+                Ok(Some((rid, rp, precheck)))
+            }
+            None => Ok(None),
+        }
+    });
+
+    let (root_id, root_path, precheck) = match resolved {
+        Ok(Some(v)) => v,
+        Ok(None) => match pool::with_rw(db_path, |db| {
+            let (rid, rp) = resolve_or_create_root(db, db_path, ImportMode::Managed, None, &[])?;
+            let precheck = miaopic_core::import::clipboard::precheck_clipboard_target(
+                db.conn(),
+                &rid,
+                &rp,
+                false,
+                target_folder_id.as_deref(),
+                &prep,
+            )?;
+            Ok((rid, rp, precheck))
+        }) {
+            Ok(v) => v,
+            Err(err) => return MiaoFfiResult::from_core_error(&err),
+        },
+        Err(err) => return MiaoFfiResult::from_core_error(&err),
+    };
+
+    if let Some((dup_id, dup_abs, dup_hash)) = precheck.existing_dup {
+        if let Some(fid) = target_folder_id.as_deref().filter(|s| !s.is_empty()) {
+            let _ = pool::with_rw(db_path, |db| {
+                miaopic_core::import::clipboard::attach_existing_asset_to_folder(
+                    db.conn(),
+                    &dup_id,
+                    fid,
+                    prep.now_ms,
+                )
+            });
+        }
+        return json_ok(&ClipboardImportResultDto {
+            asset_id: dup_id,
+            root_id,
+            file_name: prep.final_name,
+            abs_path: dup_abs,
+            file_hash: dup_hash,
+            width: prep.analysis.meta.width,
+            height: prep.analysis.meta.height,
+            duplicate: true,
+        });
+    }
+
+    // Stage 3（完全零 DB 锁）：落盘原图文件并预分词 FTS
+    let asset_id = miaopic_core::db::ids::new_id();
+    let written = match miaopic_core::import::clipboard::write_clipboard_file_to_disk(
+        &root_path,
+        precheck.indexed_target_dir.as_deref(),
+        precheck.managed_rel_occupied,
+        &asset_id,
+        &prep,
+        bytes,
+    ) {
+        Ok(w) => w,
+        Err(err) => return MiaoFfiResult::from_core_error(&err),
+    };
+
+    // Stage 4（极短 RW 事务）：仅执行元数据落库；若失败或并发去重命中则清理新写文件
     let res = pool::with_rw(db_path, |db| {
-        let (root_id, root_path, is_indexed_lib) =
-            if let Some(idx_root) =
-                miaopic_core::db::indexed_fs::primary_indexed_root(db.conn(), db_path)?
-            {
-                (idx_root.id, PathBuf::from(idx_root.root_path), true)
-            } else {
-                let (rid, rp) = resolve_or_create_root(db, db_path, ImportMode::Managed, None, &[])?;
-                (rid, rp, false)
-            };
-        let out = miaopic_core::import::clipboard::import_clipboard_bytes_with_mode(
+        let out = miaopic_core::import::clipboard::commit_prepared_clipboard_asset(
             db.conn(),
             &root_id,
-            &root_path,
-            bytes,
-            file_name.as_deref(),
+            &asset_id,
             target_folder_id.as_deref(),
-            is_indexed_lib,
+            &prep,
+            &written,
+            bytes.len(),
         )?;
-        let detail = miaopic_core::db::asset_detail::asset_detail(db.conn(), &out.asset_id).ok().flatten();
-        let (abs_path, file_hash) = detail
-            .map(|d| (d.abs_path, d.file_hash))
-            .unwrap_or_default();
+        let (abs_path, file_hash) = if out.duplicate {
+            miaopic_core::db::asset_detail::asset_detail(db.conn(), &out.asset_id)
+                .ok()
+                .flatten()
+                .map(|d| (d.abs_path, d.file_hash))
+                .unwrap_or_else(|| (written.abs_path.clone(), prep.hash.clone()))
+        } else {
+            (written.abs_path.clone(), prep.hash.clone())
+        };
         Ok(ClipboardImportResultDto {
             asset_id: out.asset_id,
             root_id: out.root_id,
@@ -132,8 +224,18 @@ pub(crate) fn import_clipboard_bytes_sync(
     });
 
     match res {
-        Ok(dto) => json_ok(&dto),
-        Err(err) => MiaoFfiResult::from_core_error(&err),
+        Ok(dto) => {
+            if let Some(p) = written.cleanup_path.filter(|_| dto.duplicate) {
+                let _ = std::fs::remove_file(p);
+            }
+            json_ok(&dto)
+        }
+        Err(err) => {
+            if let Some(p) = written.cleanup_path {
+                let _ = std::fs::remove_file(p);
+            }
+            MiaoFfiResult::from_core_error(&err)
+        }
     }
 }
 

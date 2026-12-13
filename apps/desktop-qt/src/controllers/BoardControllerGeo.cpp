@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 
 #include "controllers/EngineController.h"
 #include "controllers/LibraryController.h"
@@ -160,7 +161,24 @@ void BoardController::flushDirtyPatchSync() {
     }
 }
 
-QJsonObject BoardController::buildGeoNodesPayload(const QString& op, const QString& mode) const {
+QStringList BoardController::filterUnlockedSelected(int* outLockedCount) const {
+    QStringList unlocked;
+    unlocked.reserve(m_selectedIds.size());
+    int lockedCount = 0;
+    for (const QString& id : m_selectedIds) {
+        if (findNodeIndex(id) < 0) continue;
+        if (isNodeEffectivelyLocked(id)) {
+            ++lockedCount;
+            continue;
+        }
+        unlocked.append(id);
+    }
+    if (outLockedCount != nullptr) *outLockedCount = lockedCount;
+    return unlocked;
+}
+
+QJsonObject BoardController::buildGeoNodesPayload(const QString& op, const QString& mode,
+                                                  const QStringList& selectedIds) const {
     QJsonArray arr;
     for (const BoardNodeItemData& n : m_nodes) {
         QJsonObject o{
@@ -181,7 +199,7 @@ QJsonObject BoardController::buildGeoNodesPayload(const QString& op, const QStri
     return {
         {QStringLiteral("op"), op},
         {QStringLiteral("mode"), mode},
-        {QStringLiteral("selectedIds"), QJsonArray::fromStringList(m_selectedIds)},
+        {QStringLiteral("selectedIds"), QJsonArray::fromStringList(selectedIds)},
         {QStringLiteral("nodes"), arr},
     };
 }
@@ -205,11 +223,13 @@ void BoardController::applyGeoOp(const QJsonObject& req, const QString& errPrefi
         const int idx = findNodeIndex(o.value(QStringLiteral("id")).toString());
         if (idx < 0) continue;
         BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
+        if (isNodeEffectivelyLocked(n.id)) continue;
         u.beforeNodes.insert(n.id, n);
         applyFn(n, o);
         u.afterNodes.insert(n.id, n);
         markDirtyUpsert(n.id);
     }
+    if (u.afterNodes.isEmpty()) return;
     pushUndo(std::move(u));
     rebuildNodesVariant();
     flushDirtyPatch();
@@ -217,8 +237,16 @@ void BoardController::applyGeoOp(const QJsonObject& req, const QString& errPrefi
 
 void BoardController::alignSelected(const QString& mode) {
     if (!m_boardOpen || m_selectedIds.size() < 2 || !ensureWritable(QStringLiteral("align"))) return;
-    applyGeoOp(buildGeoNodesPayload(QStringLiteral("align"), mode), QStringLiteral("对齐失败："),
-               [](BoardNodeItemData& n, const QJsonObject& o) {
+    int lockedCount = 0;
+    const QStringList unlockedIds = filterUnlockedSelected(&lockedCount);
+    if (unlockedIds.size() < 2) {
+        if (lockedCount > 0) {
+            showToast(QStringLiteral("所选节点已锁定，无法对齐"), QStringLiteral("info"));
+        }
+        return;
+    }
+    applyGeoOp(buildGeoNodesPayload(QStringLiteral("align"), mode, unlockedIds),
+               QStringLiteral("对齐失败："), [](BoardNodeItemData& n, const QJsonObject& o) {
                    n.x = o.value(QStringLiteral("x")).toDouble(n.x);
                    n.y = o.value(QStringLiteral("y")).toDouble(n.y);
                });
@@ -228,7 +256,15 @@ void BoardController::normalizeSelected(const QString& mode, double targetValue)
     if (!m_boardOpen || m_selectedIds.isEmpty() || !ensureWritable(QStringLiteral("normalize"))) {
         return;
     }
-    QJsonObject req = buildGeoNodesPayload(QStringLiteral("normalize"), mode);
+    int lockedCount = 0;
+    const QStringList unlockedIds = filterUnlockedSelected(&lockedCount);
+    if (unlockedIds.isEmpty()) {
+        if (lockedCount > 0) {
+            showToast(QStringLiteral("所选节点已锁定，无法规格化"), QStringLiteral("info"));
+        }
+        return;
+    }
+    QJsonObject req = buildGeoNodesPayload(QStringLiteral("normalize"), mode, unlockedIds);
     if (targetValue > 0.0) req.insert(QStringLiteral("targetValue"), targetValue);
     applyGeoOp(req, QStringLiteral("规格化失败："), [](BoardNodeItemData& n, const QJsonObject& o) {
         n.width = std::max(24.0, o.value(QStringLiteral("width")).toDouble(n.width));
@@ -236,31 +272,78 @@ void BoardController::normalizeSelected(const QString& mode, double targetValue)
     });
 }
 
-void BoardController::reparentNode(const QString& nodeId, const QString& newParentId) {
-    if (!m_boardOpen || nodeId.isEmpty() || !ensureWritable(QStringLiteral("reparent"))) return;
-    QJsonObject req = buildGeoNodesPayload(QStringLiteral("reparent"), QString());
-    req.insert(QStringLiteral("targetId"), nodeId);
-    req.insert(QStringLiteral("newParentId"), JsonUtil::nullableString(newParentId));
-    const FfiCallResult res =
-        FfiCallResult::takeRaw(miaopic_board_geometry_op(JsonUtil::toCompact(req).constData()));
-    if (!res.isOk()) return;
-
+bool BoardController::reparentNodeInternal(const QString& nodeId, const QString& newParentId,
+                                           bool recordUndoAndFlush, bool notifyLocked,
+                                           bool deferRebuild) {
+    if (!m_boardOpen || nodeId.isEmpty() || !ensureWritable(QStringLiteral("reparent"))) {
+        return false;
+    }
     const int idx = findNodeIndex(nodeId);
-    if (idx < 0) return;
-    const QJsonObject o = JsonUtil::parseObject(res.payloadJsonUtf8);
+    if (idx < 0) return false;
+    if (isNodeEffectivelyLocked(nodeId) ||
+        (!newParentId.isEmpty() && isNodeEffectivelyLocked(newParentId))) {
+        if (notifyLocked) {
+            showToast(QStringLiteral("节点或目标小画板已锁定，无法更改父级"), QStringLiteral("info"));
+        }
+        return false;
+    }
+
+    if (!newParentId.isEmpty()) {
+        if (newParentId == nodeId) return false;
+        QSet<QString> visited;
+        for (QString cur = newParentId; !cur.isEmpty();) {
+            if (cur == nodeId || visited.contains(cur)) return false;
+            visited.insert(cur);
+            const int pIdx = findNodeIndex(cur);
+            if (pIdx < 0) return false;
+            cur = m_nodes[static_cast<size_t>(pIdx)].parentId;
+        }
+    }
+
+    const QPointF wPos = computeWorldPos(nodeId);
+    const QPointF parentW =
+        newParentId.isEmpty() ? QPointF(0.0, 0.0) : computeWorldPos(newParentId);
+    const double nextX = wPos.x() - parentW.x();
+    const double nextY = wPos.y() - parentW.y();
+
     BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
-    n.parentId = o.value(QStringLiteral("parentId")).toString();
-    n.x = o.value(QStringLiteral("x")).toDouble(n.x);
-    n.y = o.value(QStringLiteral("y")).toDouble(n.y);
+    const BoardNodeItemData before = n;
+    if (n.parentId == newParentId && std::abs(n.x - nextX) <= 1e-4 &&
+        std::abs(n.y - nextY) <= 1e-4) {
+        return false;
+    }
+    n.parentId = newParentId;
+    n.x = nextX;
+    n.y = nextY;
     markDirtyUpsert(n.id);
-    rebuildNodesVariant();
+    if (recordUndoAndFlush) {
+        BoardUndoEntry u;
+        u.beforeNodes.insert(n.id, before);
+        u.afterNodes.insert(n.id, n);
+        pushUndo(std::move(u));
+    }
+    if (!deferRebuild) rebuildNodesVariant();
+    if (recordUndoAndFlush) flushDirtyPatch();
+    return true;
+}
+
+void BoardController::reparentNode(const QString& nodeId, const QString& newParentId) {
+    (void)reparentNodeInternal(nodeId, newParentId, true, true);
 }
 
 void BoardController::autoArrangeSelected(const QString& mode, double gap) {
     if (!m_boardOpen || m_selectedIds.size() < 2 || !ensureWritable(QStringLiteral("arrange"))) {
         return;
     }
-    QJsonObject req = buildGeoNodesPayload(QStringLiteral("arrange"), mode);
+    int lockedCount = 0;
+    const QStringList unlockedIds = filterUnlockedSelected(&lockedCount);
+    if (unlockedIds.size() < 2) {
+        if (lockedCount > 0) {
+            showToast(QStringLiteral("所选节点已锁定，无法自动排列"), QStringLiteral("info"));
+        }
+        return;
+    }
+    QJsonObject req = buildGeoNodesPayload(QStringLiteral("arrange"), mode, unlockedIds);
     if (gap >= 0.0) req.insert(QStringLiteral("targetValue"), gap);
     applyGeoOp(req, QStringLiteral("自动排列失败："),
                [](BoardNodeItemData& n, const QJsonObject& o) {
@@ -300,14 +383,25 @@ void BoardController::reorderSelectedLayer(const QString& mode) {
     }
     QStringList frameSel;
     QStringList contentSel;
+    int lockedSkipped = 0;
     for (const QString& id : m_selectedIds) {
         const int idx = findNodeIndex(id);
         if (idx < 0) continue;
+        if (isNodeEffectivelyLocked(id)) {
+            ++lockedSkipped;
+            continue;
+        }
         if (m_nodes[static_cast<size_t>(idx)].nodeType == QStringLiteral("frame")) {
             frameSel.append(id);
         } else {
             contentSel.append(id);
         }
+    }
+    if (frameSel.isEmpty() && contentSel.isEmpty()) {
+        if (lockedSkipped > 0) {
+            showToast(QStringLiteral("所选节点已锁定，无法调整层级"), QStringLiteral("info"));
+        }
+        return;
     }
 
     BoardUndoEntry u;
@@ -331,6 +425,7 @@ void BoardController::reorderSelectedLayer(const QString& mode) {
             const int idx = findNodeIndex(o.value(QStringLiteral("id")).toString());
             if (idx < 0) continue;
             BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
+            if (isNodeEffectivelyLocked(n.id)) continue;
             const QString nextZ = o.value(QStringLiteral("zIndex")).toString(n.zIndex);
             if (nextZ == n.zIndex) continue;
             if (!u.beforeNodes.contains(n.id)) u.beforeNodes.insert(n.id, n);
@@ -347,15 +442,6 @@ void BoardController::reorderSelectedLayer(const QString& mode) {
         rebuildNodesVariant();
         flushDirtyPatch();
     }
-}
-
-void BoardController::reorderSelected(const QString& mode, const QString& targetId) {
-    if (!m_boardOpen || m_selectedIds.isEmpty() || !ensureWritable(QStringLiteral("zorder"))) return;
-    QJsonObject req = buildGeoNodesPayload(QStringLiteral("zorder"), mode);
-    req.insert(QStringLiteral("targetId"), targetId);
-    applyGeoOp(req, {}, [](BoardNodeItemData& n, const QJsonObject& o) {
-        n.zIndex = o.value(QStringLiteral("zIndex")).toString(n.zIndex);
-    });
 }
 
 void BoardController::bringSelectedToFront() {

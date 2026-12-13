@@ -9,6 +9,7 @@ Item {
     id: filterBar
 
     property Item backdropSource: null
+    property bool scrollThrottled: false
 
     implicitHeight: 46
     height: 46
@@ -16,6 +17,7 @@ Item {
     GlassSurface {
         anchors.fill: parent
         backdropSource: filterBar.backdropSource
+        throttleActive: filterBar.scrollThrottled
         tintColor: Theme.glassPopover
         borderColor: Theme.borderHud
         cornerRadius: Theme.radiusSearch

@@ -4,8 +4,10 @@
 #include <QObject>
 #include <QQmlEngine>
 #include <QString>
+#include <QThreadPool>
 #include <QVariantList>
 
+#include <cstdint>
 #include <memory>
 
 #include "controllers/ControllerCommon.h"
@@ -28,31 +30,20 @@ class ColorController : public QObject {
     QML_SINGLETON
 
     Q_PROPERTY(QString displayIccPath READ displayIccPath NOTIFY displayColorChanged)
-    Q_PROPERTY(QString displayIccName READ displayIccName NOTIFY displayColorChanged)
-    Q_PROPERTY(bool displayIccValid READ displayIccValid NOTIFY displayColorChanged)
-    Q_PROPERTY(bool displayIccIsSrgb READ displayIccIsSrgb NOTIFY displayColorChanged)
-    Q_PROPERTY(bool displayIsWideGamut READ displayIsWideGamut NOTIFY displayColorChanged)
     Q_PROPERTY(bool displayOsManaged READ displayOsManaged NOTIFY displayColorChanged)
-    Q_PROPERTY(int displayBitsPerChannel READ displayBitsPerChannel NOTIFY displayColorChanged)
     Q_PROPERTY(QString displayStatusSummary READ displayStatusSummary NOTIFY displayColorChanged)
     Q_PROPERTY(bool gridLutUserEnabled READ gridLutUserEnabled WRITE setGridLutUserEnabled NOTIFY displayColorChanged)
     Q_PROPERTY(bool gridLutActive READ gridLutActive NOTIFY displayColorChanged)
-    Q_PROPERTY(int gridLutRevision READ gridLutRevision NOTIFY displayColorChanged)
     Q_PROPERTY(QString gridLutUrl READ gridLutUrl NOTIFY displayColorChanged)
 
     Q_PROPERTY(QVariantList cmykProfiles READ cmykProfiles NOTIFY cmykProfilesChanged)
     Q_PROPERTY(QString activeCmykName READ activeCmykName NOTIFY cmykProfilesChanged)
     Q_PROPERTY(QString activeCmykSource READ activeCmykSource NOTIFY cmykProfilesChanged)
-    Q_PROPERTY(QString activeCmykPath READ activeCmykPath NOTIFY cmykProfilesChanged)
-    Q_PROPERTY(QString userIccDir READ userIccDir NOTIFY cmykProfilesChanged)
 
     Q_PROPERTY(bool softProofEnabled READ softProofEnabled WRITE setSoftProofEnabled NOTIFY softProofChanged)
     Q_PROPERTY(int softProofIntent READ softProofIntent WRITE setSoftProofIntent NOTIFY softProofChanged)
-    Q_PROPERTY(QString softProofProfilePath READ softProofProfilePath NOTIFY softProofChanged)
     Q_PROPERTY(QString softProofProfileName READ softProofProfileName NOTIFY softProofChanged)
     Q_PROPERTY(bool softProofAvailable READ softProofAvailable NOTIFY softProofChanged)
-    Q_PROPERTY(int canvasLutRevision READ canvasLutRevision NOTIFY canvasLutChanged)
-    Q_PROPERTY(bool canvasLutActive READ canvasLutActive NOTIFY canvasLutChanged)
 
 public:
     explicit ColorController(QObject* parent);
@@ -77,20 +68,13 @@ public:
     Q_INVOKABLE void importCmykIcc(const QString& fileUrl);
     Q_INVOKABLE void toggleSoftProof();
     Q_INVOKABLE void cycleSoftProofIntent();
-    Q_INVOKABLE void selectSoftProofProfile(const QString& path, const QString& name);
 
     [[nodiscard]] QString displayIccPath() const { return m_displayIccPath; }
-    [[nodiscard]] QString displayIccName() const { return m_displayIccName; }
-    [[nodiscard]] bool displayIccValid() const noexcept { return m_displayIccValid; }
-    [[nodiscard]] bool displayIccIsSrgb() const noexcept { return m_displayIccIsSrgb; }
-    [[nodiscard]] bool displayIsWideGamut() const noexcept { return m_displayIsWideGamut; }
     [[nodiscard]] bool displayOsManaged() const noexcept { return m_displayOsManaged; }
-    [[nodiscard]] int displayBitsPerChannel() const noexcept { return m_displayBitsPerChannel; }
     [[nodiscard]] QString displayStatusSummary() const;
     [[nodiscard]] bool gridLutUserEnabled() const noexcept { return m_gridLutUserEnabled; }
     void setGridLutUserEnabled(bool enabled);
     [[nodiscard]] bool gridLutActive() const noexcept;
-    [[nodiscard]] int gridLutRevision() const noexcept { return m_gridLutRevision; }
     [[nodiscard]] QString gridLutUrl() const {
         return QStringLiteral("image://miaopic-lut/grid?v=%1").arg(m_gridLutRevision);
     }
@@ -98,18 +82,13 @@ public:
     [[nodiscard]] QVariantList cmykProfiles() const { return m_cmykProfiles; }
     [[nodiscard]] QString activeCmykName() const { return m_activeCmykName; }
     [[nodiscard]] QString activeCmykSource() const { return m_activeCmykSource; }
-    [[nodiscard]] QString activeCmykPath() const { return m_activeCmykPath; }
-    [[nodiscard]] QString userIccDir() const { return m_userIccDir; }
 
     [[nodiscard]] bool softProofEnabled() const noexcept { return m_softProofEnabled; }
     void setSoftProofEnabled(bool enabled);
     [[nodiscard]] int softProofIntent() const noexcept { return m_softProofIntent; }
     void setSoftProofIntent(int intent);
-    [[nodiscard]] QString softProofProfilePath() const { return m_softProofProfilePath; }
     [[nodiscard]] QString softProofProfileName() const { return m_softProofProfileName; }
     [[nodiscard]] bool softProofAvailable() const noexcept { return !m_softProofProfilePath.isEmpty(); }
-    [[nodiscard]] int canvasLutRevision() const noexcept { return m_canvasLutRevision; }
-    [[nodiscard]] bool canvasLutActive() const noexcept;
 
 signals:
     void displayColorChanged();
@@ -118,7 +97,24 @@ signals:
     void canvasLutChanged();
 
 private:
+    struct CanvasLutSpec {
+        bool active = false;
+        QString screenPath;
+        QString proofPath;
+        int intent = 0;
+        bool outputLinearScrgb = false;
+
+        bool operator==(const CanvasLutSpec&) const = default;
+    };
+
+    [[nodiscard]] QThreadPool* workerPool() const noexcept;
+    [[nodiscard]] CanvasLutSpec currentCanvasLutSpec(bool outputLinearScrgb) const;
+    [[nodiscard]] static std::shared_ptr<const Lut3DBuffer> bakeCanvasLut3DSync(
+        const CanvasLutSpec& spec, QString* outError = nullptr);
     void syncFromDisplayMonitor();
+    void syncFromDisplayMonitorInternal(bool forceReprobe);
+    void applyDisplayProbeResult(const QString& probedPath, bool valid, const QString& name,
+                                 bool isSrgb, bool isWide, bool forceRebuildLut);
     void applyCmykPayload(const QJsonObject& obj);
     void refreshDefaultSoftProofTarget();
     void bumpCanvasLut();
@@ -137,6 +133,21 @@ private:
     mutable QMutex m_lutPathMutex;
     QString m_activeLutIccPath;
 
+    mutable QMutex m_canvasLutMutex;
+    CanvasLutSpec m_cachedSdrLutSpec;
+    std::shared_ptr<const Lut3DBuffer> m_cachedSdrLut;
+    QString m_cachedSdrLutError;
+    CanvasLutSpec m_cachedHdrLutSpec;
+    std::shared_ptr<const Lut3DBuffer> m_cachedHdrLut;
+    QString m_cachedHdrLutError;
+
+    uint64_t m_cmykSeq = 0;
+    uint64_t m_displayProbeSeq = 0;
+    uint64_t m_canvasLutSeq = 0;
+    uint64_t m_thumbInvalidateSeq = 0;
+    bool m_displayIccProbed = false;
+    bool m_syncHandledInRefresh = false;
+
     QString m_displayIccPath;
     QString m_displayIccName;
     bool m_displayIccValid = false;
@@ -144,7 +155,6 @@ private:
     bool m_displayIsWideGamut = false;
     bool m_displayOsManaged = false;
     bool m_displayHdrActive = false;
-    int m_displayBitsPerChannel = 8;
     bool m_gridLutUserEnabled = true;
     int m_gridLutRevision = 1;
 
@@ -161,7 +171,6 @@ private:
     QString m_softProofProfilePath;
     QString m_softProofProfileName;
     QString m_savedSoftProofPath;
-    int m_canvasLutRevision = 1;
 };
 
 }  // namespace miaopic

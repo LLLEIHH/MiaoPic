@@ -1,6 +1,7 @@
 //! 字段级 LWW 合并引擎：独立 HLC 槽位 + Delete-Wins 墓碑 + 确定性同路径 ID 决胜 + 多轮 FK 延迟收敛。
 
 use std::cmp::Ordering;
+use std::collections::{HashSet, VecDeque};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -43,10 +44,6 @@ pub fn ensure_sync_tables(conn: &Connection) -> MiaoResult<()> {
         CREATE TABLE IF NOT EXISTS sync_applied_logs (
             segment_key TEXT PRIMARY KEY,
             applied_at  INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS sync_last_exported (
-            entity_key TEXT PRIMARY KEY,
-            state_json TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS sync_pushed_thumbs (
             file_hash TEXT PRIMARY KEY,
@@ -376,6 +373,136 @@ fn update_asset_base(conn: &Connection, id: &str, a: &AssetBaseRef<'_>, ts: i64,
     Ok(())
 }
 
+fn folder_would_cycle(
+    conn: &Connection,
+    folder_id: &str,
+    candidate_parent_id: &str,
+) -> MiaoResult<bool> {
+    if candidate_parent_id == folder_id {
+        return Ok(true);
+    }
+    let mut cur = Some(candidate_parent_id.to_string());
+    let mut visited = HashSet::new();
+    while let Some(pid) = cur {
+        if pid == folder_id || !visited.insert(pid.clone()) {
+            return Ok(true);
+        }
+        cur = conn
+            .prepare_cached("SELECT parent_id FROM folders WHERE id = ?1")?
+            .query_row(params![pid], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten();
+    }
+    Ok(false)
+}
+
+fn is_valid_root_folder_path(p: &str) -> bool {
+    let Some(inner) = p.strip_prefix('/').and_then(|s| s.strip_suffix('/')) else {
+        return false;
+    };
+    !inner.is_empty() && !inner.contains('/')
+}
+
+fn compute_effective_folder_path(
+    conn: &Connection,
+    folder_id: &str,
+    requested_parent: Option<&str>,
+    effective_parent: Option<&str>,
+    requested_path: &str,
+) -> MiaoResult<String> {
+    match effective_parent {
+        Some(pid) => {
+            let parent_raw = conn
+                .prepare_cached("SELECT path FROM folders WHERE id = ?1")?
+                .query_row(params![pid], |r| r.get::<_, String>(0))
+                .optional()?
+                .unwrap_or_else(|| "/".to_string());
+            let parent_prefix = if parent_raw.ends_with('/') {
+                parent_raw
+            } else {
+                format!("{parent_raw}/")
+            };
+            if let Some(rest) = requested_path.strip_prefix(&parent_prefix) {
+                if let Some(leaf) = rest.strip_suffix('/') {
+                    if !leaf.is_empty() && !leaf.contains('/') {
+                        return Ok(requested_path.to_string());
+                    }
+                }
+            }
+            Ok(format!("{parent_prefix}{folder_id}/"))
+        }
+        None => {
+            if requested_parent.is_some_and(|p| !p.is_empty())
+                || !is_valid_root_folder_path(requested_path)
+            {
+                Ok(format!("/{folder_id}/"))
+            } else {
+                Ok(requested_path.to_string())
+            }
+        }
+    }
+}
+
+/// 沿 `parent_id` 树广度优先重写全部后代文件夹的物化 `path` 前缀（防环保护）。
+fn rewrite_descendant_folder_paths(
+    conn: &Connection,
+    root_folder_id: &str,
+    old_root_path: Option<&str>,
+    new_root_path: &str,
+    ts: i64,
+) -> MiaoResult<()> {
+    let mut queue = VecDeque::new();
+    let mut visited = HashSet::new();
+    visited.insert(root_folder_id.to_string());
+    let norm_old = old_root_path.map(|s| {
+        if s.ends_with('/') { s.to_string() } else { format!("{s}/") }
+    });
+    let norm_new = if new_root_path.ends_with('/') {
+        new_root_path.to_string()
+    } else {
+        format!("{new_root_path}/")
+    };
+    queue.push_back((root_folder_id.to_string(), norm_old, norm_new));
+
+    while let Some((pid, old_parent_prefix, new_parent_prefix)) = queue.pop_front() {
+        let children: Vec<(String, String)> = {
+            let mut stmt = conn.prepare_cached("SELECT id, path FROM folders WHERE parent_id = ?1")?;
+            let rows = stmt.query_map(params![&pid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for (cid, cur_path) in children {
+            if !visited.insert(cid.clone()) {
+                continue;
+            }
+            let next_path = old_parent_prefix
+                .as_deref()
+                .and_then(|op| cur_path.strip_prefix(op))
+                .filter(|rest| !rest.is_empty() && !rest.starts_with('/'))
+                .map(|rest| {
+                    let norm = if rest.ends_with('/') {
+                        rest.to_string()
+                    } else {
+                        format!("{rest}/")
+                    };
+                    format!("{new_parent_prefix}{norm}")
+                })
+                .unwrap_or_else(|| format!("{new_parent_prefix}{cid}/"));
+            if next_path != cur_path {
+                conn.prepare_cached("UPDATE folders SET path = ?2, updated_at = ?3 WHERE id = ?1")?
+                    .execute(params![&cid, &next_path, ts])?;
+            }
+            let next_old = if cur_path.ends_with('/') {
+                cur_path
+            } else {
+                format!("{cur_path}/")
+            };
+            queue.push_back((cid, Some(next_old), next_path));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn upsert_folder_row(
     conn: &Connection,
@@ -575,20 +702,48 @@ pub fn apply_op_outcome(
             {
                 return Ok(ApplyOutcome::Skipped);
             }
-            let effective_parent = match resolve_optional_fk(
+            let mut effective_parent = match resolve_optional_fk(
                 conn, EntityTable::Folders, "folder", "__row", parent_id.as_deref(), true, Some(&target_id),
             )? {
                 Ok(p) => p,
                 Err(out) => return Ok(out),
             };
+            if let Some(ref pid) = effective_parent {
+                if folder_would_cycle(conn, &target_id, pid)? {
+                    effective_parent = None;
+                }
+            }
+            let mut effective_path = compute_effective_folder_path(
+                conn,
+                &target_id,
+                parent_id.as_deref(),
+                effective_parent.as_deref(),
+                path,
+            )?;
 
-            let dup_by_path: Option<String> = conn
-                .query_row("SELECT id FROM folders WHERE path = ?1 AND id != ?2", params![path, &target_id], |r| r.get(0))
+            let dup_by_path: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT id, path FROM folders WHERE path = ?1 AND id != ?2",
+                    params![&effective_path, &target_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
                 .optional()?;
-            if let Some(old_id) = dup_by_path {
+            if let Some((old_id, old_path)) = dup_by_path {
                 if should_migrate_dup(conn, "folder", "__row", &old_id, &target_id)? {
+                    if let Some(ref pid) = effective_parent {
+                        if folder_would_cycle(conn, &old_id, pid)? {
+                            effective_parent = None;
+                            effective_path = compute_effective_folder_path(
+                                conn,
+                                &target_id,
+                                Some("__cycle_broken__"),
+                                None,
+                                path,
+                            )?;
+                        }
+                    }
                     conn.execute("UPDATE folders SET path = ?2 WHERE id = ?1", params![&old_id, format!("/__merge_tmp__{old_id}")])?;
-                    upsert_folder_row(conn, &target_id, effective_parent.as_deref(), name, path, sort_order, color.as_deref(), icon.as_deref(), ts, &op.hlc)?;
+                    upsert_folder_row(conn, &target_id, effective_parent.as_deref(), name, &effective_path, sort_order, color.as_deref(), icon.as_deref(), ts, &op.hlc)?;
                     conn.execute("UPDATE folders SET parent_id = ?1 WHERE parent_id = ?2", params![&target_id, &old_id])?;
                     conn.execute(
                         "INSERT OR IGNORE INTO asset_folders (asset_id, folder_id, added_at)
@@ -605,6 +760,7 @@ pub fn apply_op_outcome(
                         params![format!("folder:{target_id}"), format!("folder:{old_id}")],
                     )?;
                     conn.execute("DELETE FROM folders WHERE id = ?1", params![&old_id])?;
+                    rewrite_descendant_folder_paths(conn, &target_id, Some(&old_path), &effective_path, ts)?;
                     record_id_alias(conn, "folder", &old_id, &target_id)?;
                     write_claim_field(conn, "folder", &target_id, "__row", &op.hlc)?;
                 } else {
@@ -612,16 +768,38 @@ pub fn apply_op_outcome(
                     if !can_claim_field(conn, "folder", &old_id, "__row", &op.hlc)? {
                         return Ok(ApplyOutcome::Skipped);
                     }
-                    conn.execute(
-                        "UPDATE folders SET parent_id = ?2, name = ?3, sort_order = ?4, color = ?5, icon = ?6, updated_at = ?7, hlc_ts = ?8 WHERE id = ?1",
-                        params![&old_id, effective_parent.as_deref(), name, sort_order, color, icon, ts, op.hlc],
+                    let mut old_effective_parent = effective_parent;
+                    if let Some(ref pid) = old_effective_parent {
+                        if folder_would_cycle(conn, &old_id, pid)? {
+                            old_effective_parent = None;
+                        }
+                    }
+                    let new_old_path = compute_effective_folder_path(
+                        conn,
+                        &old_id,
+                        parent_id.as_deref(),
+                        old_effective_parent.as_deref(),
+                        &old_path,
                     )?;
+                    conn.execute(
+                        "UPDATE folders SET parent_id = ?2, name = ?3, path = ?4, sort_order = ?5, color = ?6, icon = ?7, updated_at = ?8, hlc_ts = ?9 WHERE id = ?1",
+                        params![&old_id, old_effective_parent.as_deref(), name, &new_old_path, sort_order, color, icon, ts, op.hlc],
+                    )?;
+                    if new_old_path != old_path {
+                        rewrite_descendant_folder_paths(conn, &old_id, Some(&old_path), &new_old_path, ts)?;
+                    }
                     write_claim_field(conn, "folder", &old_id, "__row", &op.hlc)?;
                 }
                 return Ok(ApplyOutcome::Applied);
             }
 
-            upsert_folder_row(conn, &target_id, effective_parent.as_deref(), name, path, sort_order, color.as_deref(), icon.as_deref(), ts, &op.hlc)?;
+            let prev_path: Option<String> = conn
+                .query_row("SELECT path FROM folders WHERE id = ?1", params![&target_id], |r| r.get(0))
+                .optional()?;
+            upsert_folder_row(conn, &target_id, effective_parent.as_deref(), name, &effective_path, sort_order, color.as_deref(), icon.as_deref(), ts, &op.hlc)?;
+            if prev_path.as_deref() != Some(effective_path.as_str()) {
+                rewrite_descendant_folder_paths(conn, &target_id, prev_path.as_deref(), &effective_path, ts)?;
+            }
             write_claim_field(conn, "folder", &target_id, "__row", &op.hlc)?;
             Ok(ApplyOutcome::Applied)
         }
@@ -825,9 +1003,8 @@ fn migrate_asset_by_path(
     ts: i64,
     hlc: &str,
 ) -> MiaoResult<()> {
-    let (old_rating, old_note, old_url, old_trashed, old_trashed_at, old_phash, old_icc, old_hdr): (
-        i64, String, String, i64, Option<i64>, Option<i64>, Option<String>, String,
-    ) = conn.query_row(
+    type OldAssetMeta = (i64, String, String, i64, Option<i64>, Option<i64>, Option<String>, String);
+    let (old_rating, old_note, old_url, old_trashed, old_trashed_at, old_phash, old_icc, old_hdr): OldAssetMeta = conn.query_row(
         "SELECT rating, note, source_url, is_trashed, trashed_at, phash, icc_profile, hdr_type FROM assets WHERE id = ?1",
         params![old_id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
@@ -951,7 +1128,7 @@ pub fn apply_remote_batch(
         )?;
         let to_save = pending
             .into_iter()
-            .filter_map(|(op, r)| (r + 1 <= MAX_DEFERRED_RETRIES).then_some((op, r + 1)))
+            .filter_map(|(op, r)| (r < MAX_DEFERRED_RETRIES).then_some((op, r + 1)))
             .chain(future_deferred);
         for (op, retries) in to_save {
             if let Ok(json_str) = serde_json::to_string(&op) {

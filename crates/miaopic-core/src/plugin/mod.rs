@@ -33,8 +33,8 @@ pub use installer::{
 pub use manifest::{
     discover_plugins, is_valid_plugin_id, load_plugin_dir, DiscoveredPlugin,
     PluginActionConfirmRule, PluginActionContrib, PluginActionInputContrib, PluginContributes,
-    PluginFormatContrib, PluginInspectorPanelContrib, PluginManifest, PluginSearchFieldContrib,
-    PluginSettingContrib, KNOWN_PERMISSIONS, KNOWN_PLACEMENTS,
+    PluginInspectorPanelContrib, PluginManifest, PluginSearchFieldContrib, PluginSettingContrib,
+    KNOWN_PERMISSIONS, KNOWN_PLACEMENTS,
 };
 pub use protocol::{
     ActionRunParams, ActionRunResult, RpcError, RpcNotification, RpcRequest, RpcResponse,

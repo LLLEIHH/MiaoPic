@@ -236,8 +236,12 @@ MModal {
                                 id: libRowMouse
                                 anchors { fill: parent; rightMargin: libRow.isCur ? 0 : 32 }
                                 hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: { SyncController.switchLibrary(libRow.rowDb); managerModal.closed() }
+                                cursorShape: libRow.isCur ? Qt.ArrowCursor : Qt.PointingHandCursor
+                                onClicked: {
+                                    if (libRow.isCur) return
+                                    SyncController.switchLibrary(libRow.rowDb)
+                                    managerModal.closed()
+                                }
                             }
                         }
                     }

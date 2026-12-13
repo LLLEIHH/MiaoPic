@@ -273,10 +273,10 @@ struct MiaoFfiAnimFrameResult miaopic_anim_next_frame(struct MiaoAnimHandle *han
 struct MiaoFfiResult miaopic_anim_reset(struct MiaoAnimHandle *handle);
 
 /**
- * 释放流式动图句柄及内部双缓冲内存（允许传入空指针，幂等安全）。
+ * 释放流式动图句柄及内部双缓冲内存（允许传入空指针或重复调用，幂等且线程安全）。
  *
  * # Safety
- * `handle` 须为空或由 `miaopic_anim_open` 分配且仅释放一次。
+ * `handle` 可为空或由 `miaopic_anim_open` 分配的不透明句柄令牌。
  */
 void miaopic_anim_close(struct MiaoAnimHandle *handle);
 
@@ -392,11 +392,6 @@ struct MiaoFfiResult miaopic_board_geometry_op(const char *req_json);
  * 初始化或刷新用户个人 CMYK ICC 目录，并返回当前全部可用 CMYK 配置清单。
  */
 struct MiaoFfiResult miaopic_color_init_user_dir(const char *user_icc_dir);
-
-/**
- * 列出全部可用默认 CMYK ICC（内置 CC0-1.0 + 系统只读发现 + 用户个人导入）。
- */
-struct MiaoFfiResult miaopic_color_list_cmyk_profiles(void);
 
 /**
  * 切换未嵌 ICC 的 CMYK 素材默认兜底 Profile（传空或 `builtin:cgats001-micro` 切回内置 CC0）。
@@ -572,8 +567,6 @@ struct MiaoFfiResult miaopic_watcher_stop_all(const struct MiaoEngineHandle *han
 
 void miaopic_ffi_rgba_vec_free(uint8_t *ptr, uintptr_t len, uintptr_t cap);
 
-void miaopic_ffi_rgba_free(uint8_t *ptr, uintptr_t len);
-
 void miaopic_ffi_rgba_arc_free(void *ctx);
 
 void miaopic_ffi_image_result_free(struct MiaoFfiImageResult result);
@@ -609,8 +602,6 @@ struct MiaoFfiResult miaopic_media_register_l3_dir(const char *dir_path);
 struct MiaoFfiResult miaopic_media_list_l3_codecs(void);
 
 void miaopic_ffi_rgba16f_vec_free(uint16_t *ptr, uintptr_t len, uintptr_t cap);
-
-void miaopic_ffi_rgba16f_free(uint16_t *ptr, uintptr_t len);
 
 void miaopic_ffi_hdr_image_result_free(struct MiaoFfiHdrImageResult result);
 
@@ -858,13 +849,6 @@ struct MiaoFfiResult miaopic_studio_annotation_add_async(const struct MiaoEngine
                                                          MiaoFfiAsyncCallback callback,
                                                          void *user_data);
 
-struct MiaoFfiResult miaopic_studio_annotation_update_async(const struct MiaoEngineHandle *handle,
-                                                            uint64_t request_id,
-                                                            const char *db_path,
-                                                            const char *request_json,
-                                                            MiaoFfiAsyncCallback callback,
-                                                            void *user_data);
-
 struct MiaoFfiResult miaopic_studio_annotation_delete_async(const struct MiaoEngineHandle *handle,
                                                             uint64_t request_id,
                                                             const char *db_path,
@@ -949,8 +933,6 @@ bool miaopic_thumb_cancel(const char *cache_root, uint64_t task_id);
 
 struct MiaoFfiResult miaopic_thumb_stats(const char *cache_root);
 
-struct MiaoFfiResult miaopic_thumb_evict_now(const char *cache_root, uint64_t quota_mb);
-
 struct MiaoFfiResult miaopic_thumb_clear_all(const char *cache_root);
 
 struct MiaoFfiResult miaopic_thumb_start_nas_prewarm(const char *cache_root,
@@ -973,8 +955,6 @@ struct MiaoFfiResult miaopic_thumb_prewarm_cached_batch(const char *cache_root,
 struct MiaoFfiResult miaopic_thumb_trim_memory(const char *cache_root, uintptr_t target_bytes);
 
 struct MiaoFfiResult miaopic_thumb_invalidate_color_pipeline(const char *cache_root);
-
-struct MiaoFfiResult miaopic_thumb_release(const char *cache_root);
 
 struct MiaoFfiResult miaopic_thumb_shutdown_all(void);
 

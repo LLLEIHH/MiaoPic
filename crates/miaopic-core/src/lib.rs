@@ -43,7 +43,7 @@ pub use import::{
     TaskRegistry,
 };
 pub use layout::{compute, LayoutConfig, LayoutResult, LAYOUT_STRIDE_BYTES, LAYOUT_STRIDE_WORDS};
-pub use media::{CacheKind, CacheStore, DecodedImage, ImageFormat, Router, ThumbOutcome};
+pub use media::{CacheKind, CacheStore, DecodedImage, ImageFormat, Router};
 pub use search::{
     parse_only, search, search_ast, SearchAst, SearchRequest, SearchResult, Term,
 };

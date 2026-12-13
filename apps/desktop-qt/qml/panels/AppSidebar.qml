@@ -13,16 +13,11 @@ Item {
 
     signal openLibraryManager()
     signal openImportModal()
-    signal openSyncModal()
     signal openDuplicateStudio()
-    signal requestCreateFolder(string parentId)
-    signal requestRenameFolder(string folderId, string currentName)
     signal requestCustomFolderColor(string folderId, string folderName, string currentColor)
     signal requestRenameTag(string tagId, string currentName)
     signal requestCreateSmartFolder(string initialQuery)
-    signal requestRenameSmartFolder(string id, string currentName)
     signal requestCreateBoard()
-    signal requestRenameBoard(string boardId, string currentName)
     signal folderSelected(string folderId)
 
     property bool dragging: false
@@ -130,8 +125,6 @@ Item {
 
             LibrarySwitcher {
                 onOpenLibraryManager: sidebarRoot.openLibraryManager()
-                onOpenImportModal: sidebarRoot.openImportModal()
-                onOpenSyncModal: sidebarRoot.openSyncModal()
             }
 
             // 一、快捷入口（仅「全部素材」模式显示）
@@ -191,7 +184,6 @@ Item {
                     id: boardPanel
                     width: parent.width - (boardVBar.visible ? 8 : 0)
                     onRequestCreateBoard: sidebarRoot.requestCreateBoard()
-                    onRequestRenameBoard: (bid, cur) => sidebarRoot.requestRenameBoard(bid, cur)
                 }
             }
 
@@ -210,7 +202,6 @@ Item {
                     id: smartPanel
                     width: parent.width - (smartVBar.visible ? 8 : 0)
                     onRequestCreateSmartFolder: (q) => sidebarRoot.requestCreateSmartFolder(q)
-                    onRequestRenameSmartFolder: (id, cur) => sidebarRoot.requestRenameSmartFolder(id, cur)
                 }
             }
 
@@ -222,8 +213,6 @@ Item {
                 objectName: "folderTreePanel"
                 visible: sidebarRoot.activeRailTab === "all" || sidebarRoot.activeRailTab === "folders"
                 Layout.fillWidth: true; Layout.fillHeight: true
-                onRequestCreateFolder: (parentId) => sidebarRoot.requestCreateFolder(parentId)
-                onRequestRenameFolder: (fid, curName) => sidebarRoot.requestRenameFolder(fid, curName)
                 onRequestCustomFolderColor: (fid, fname, fcol) => sidebarRoot.requestCustomFolderColor(fid, fname, fcol)
                 onFolderSelected: (fid) => sidebarRoot.folderSelected(fid)
             }

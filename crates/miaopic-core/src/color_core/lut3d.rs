@@ -50,6 +50,66 @@ fn canvas_lut_cache() -> &'static Mutex<CanvasLutCacheMap> {
     CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(8)))
 }
 
+fn evaluate_lut_grid_rgb_f32(
+    src_prof: &ColorProfile,
+    dst_prof: &ColorProfile,
+    soft_proof_icc: Option<&[u8]>,
+    proof_intent: RenderingIntent,
+    allow_extended_range_dst: bool,
+) -> Result<Vec<f32>, String> {
+    let grid_in = lut_grid_inputs();
+    let mut rgb_out = vec![0.0f32; grid_in.len()];
+    let dst_opts = TransformOptions {
+        rendering_intent: RenderingIntent::RelativeColorimetric,
+        allow_use_cicp_transfer: true,
+        prefer_fixed_point: false,
+        interpolation_method: InterpolationMethod::Tetrahedral,
+        barycentric_weight_scale: BarycentricWeightScale::High,
+        allow_extended_range_rgb_xyz: allow_extended_range_dst,
+    };
+
+    if let Some(proof_bytes) = soft_proof_icc {
+        let proof_prof = ColorProfile::new_from_slice(proof_bytes)
+            .map_err(|e| format!("解析软打样 ICC 失败: {e:?}"))?;
+        let proof_opts = TransformOptions {
+            rendering_intent: proof_intent,
+            allow_extended_range_rgb_xyz: false,
+            ..dst_opts
+        };
+        let proof_layout = match proof_prof.color_space {
+            DataColorSpace::Cmyk => Layout::Rgba,
+            DataColorSpace::Rgb => Layout::Rgb,
+            other => return Err(format!("不支持的软打样色彩空间: {other:?}")),
+        };
+        let mut proof_buf =
+            vec![0.0f32; LUT_GRID_SIZE * LUT_GRID_SIZE * LUT_GRID_SIZE * proof_layout.channels()];
+        let t_to_proof = src_prof
+            .create_transform_f32(Layout::Rgb, &proof_prof, proof_layout, proof_opts)
+            .map_err(|e| {
+                format!(
+                    "当前软打样 ICC 缺少双向 BToA 查表（如 8KB 精简内置配置），请在「色彩管理」选择本机印刷 ICC 或导入双向 CMYK .icc/.icm（{e:?}）"
+                )
+            })?;
+        t_to_proof
+            .transform(grid_in, &mut proof_buf)
+            .map_err(|e| format!("执行软打样前段变换失败: {e:?}"))?;
+        let t_to_dst = proof_prof
+            .create_transform_f32(proof_layout, dst_prof, Layout::Rgb, dst_opts)
+            .map_err(|e| format!("创建软打样输出变换失败: {e:?}"))?;
+        t_to_dst
+            .transform(&proof_buf, &mut rgb_out)
+            .map_err(|e| format!("执行软打样输出变换失败: {e:?}"))?;
+    } else {
+        let t_direct = src_prof
+            .create_transform_f32(Layout::Rgb, dst_prof, Layout::Rgb, dst_opts)
+            .map_err(|e| format!("创建 3D LUT 变换失败: {e:?}"))?;
+        t_direct
+            .transform(grid_in, &mut rgb_out)
+            .map_err(|e| format!("执行 3D LUT 变换失败: {e:?}"))?;
+    }
+    Ok(rgb_out)
+}
+
 /// 烘培 `33×33×33` RGBA32F GPU 3D LUT（排列顺序 `b` 最外层、`g` 中层、`r` 最内层）。
 ///
 /// 支持可选的印刷软打样中间 Profile（`工作空间 → [软打样 ICC] → 屏幕 ICC`）。
@@ -70,57 +130,7 @@ pub fn build_3d_lut_33_f32(
         return Err(format!("屏幕 ICC 必须是 RGB 色彩空间，实际为 {:?}", dst_prof.color_space));
     }
 
-    let grid_in = lut_grid_inputs();
-    let mut rgb_mid = vec![0.0f32; grid_in.len()];
-    let rel_opts = TransformOptions {
-        rendering_intent: RenderingIntent::RelativeColorimetric,
-        allow_use_cicp_transfer: true,
-        prefer_fixed_point: false,
-        interpolation_method: InterpolationMethod::Tetrahedral,
-        barycentric_weight_scale: BarycentricWeightScale::High,
-        allow_extended_range_rgb_xyz: false,
-    };
-
-    if let Some(proof_bytes) = soft_proof_icc {
-        let proof_prof = ColorProfile::new_from_slice(proof_bytes)
-            .map_err(|e| format!("解析软打样 ICC 失败: {e:?}"))?;
-        let proof_opts = TransformOptions {
-            rendering_intent: proof_intent,
-            ..rel_opts
-        };
-        let proof_layout = match proof_prof.color_space {
-            DataColorSpace::Cmyk => Layout::Rgba,
-            DataColorSpace::Rgb => Layout::Rgb,
-            other => return Err(format!("不支持的软打样色彩空间: {other:?}")),
-        };
-        let proof_ch = proof_layout.channels();
-        let mut proof_buf = vec![0.0f32; LUT_GRID_SIZE * LUT_GRID_SIZE * LUT_GRID_SIZE * proof_ch];
-        let t_to_proof = src_prof
-            .create_transform_f32(Layout::Rgb, &proof_prof, proof_layout, proof_opts)
-            .map_err(|e| {
-                format!(
-                    "当前软打样 ICC 缺少双向 BToA 查表（如 8KB 精简内置配置），请选择系统印刷 ICC 或导入本地双向 CMYK .icc/.icm（{e:?}）"
-                )
-            })?;
-        t_to_proof
-            .transform(grid_in, &mut proof_buf)
-            .map_err(|e| format!("执行软打样前段变换失败: {e:?}"))?;
-
-        let t_to_screen = proof_prof
-            .create_transform_f32(proof_layout, &dst_prof, Layout::Rgb, rel_opts)
-            .map_err(|e| format!("创建软打样屏幕变换失败: {e:?}"))?;
-        t_to_screen
-            .transform(&proof_buf, &mut rgb_mid)
-            .map_err(|e| format!("执行软打样屏幕变换失败: {e:?}"))?;
-    } else {
-        let t_direct = src_prof
-            .create_transform_f32(Layout::Rgb, &dst_prof, Layout::Rgb, rel_opts)
-            .map_err(|e| format!("创建屏幕 3D LUT 变换失败: {e:?}"))?;
-        t_direct
-            .transform(grid_in, &mut rgb_mid)
-            .map_err(|e| format!("执行屏幕 3D LUT 变换失败: {e:?}"))?;
-    }
-
+    let rgb_mid = evaluate_lut_grid_rgb_f32(src_prof, &dst_prof, soft_proof_icc, proof_intent, false)?;
     let mut rgba_out = Vec::with_capacity(LUT_GRID_SIZE * LUT_GRID_SIZE * LUT_GRID_SIZE * 4);
     for chunk in rgb_mid.chunks_exact(3) {
         rgba_out.extend_from_slice(&[
@@ -251,56 +261,13 @@ pub fn build_canvas_3d_lut_33_rgba16f(
         owned_screen.as_ref().unwrap_or_else(|| core.srgb_profile())
     };
 
-    let grid_in = lut_grid_inputs();
-    let mut rgb_out = vec![0.0f32; grid_in.len()];
-    let dst_opts = TransformOptions {
-        rendering_intent: RenderingIntent::RelativeColorimetric,
-        allow_use_cicp_transfer: true,
-        prefer_fixed_point: false,
-        interpolation_method: InterpolationMethod::Tetrahedral,
-        barycentric_weight_scale: BarycentricWeightScale::High,
-        allow_extended_range_rgb_xyz: output_linear_scrgb,
-    };
-
-    if let Some(proof_bytes) = soft_proof_icc {
-        let proof_prof = ColorProfile::new_from_slice(proof_bytes)
-            .map_err(|e| format!("解析软打样 ICC 失败: {e:?}"))?;
-        let proof_opts = TransformOptions {
-            rendering_intent: proof_intent,
-            allow_extended_range_rgb_xyz: false,
-            ..dst_opts
-        };
-        let proof_layout = match proof_prof.color_space {
-            DataColorSpace::Cmyk => Layout::Rgba,
-            DataColorSpace::Rgb => Layout::Rgb,
-            other => return Err(format!("不支持的软打样色彩空间: {other:?}")),
-        };
-        let mut proof_buf =
-            vec![0.0f32; LUT_GRID_SIZE * LUT_GRID_SIZE * LUT_GRID_SIZE * proof_layout.channels()];
-        let t_to_proof = src_prof
-            .create_transform_f32(Layout::Rgb, &proof_prof, proof_layout, proof_opts)
-            .map_err(|e| {
-                format!(
-                    "当前软打样 ICC 缺少双向 BToA 查表（如 8KB 精简内置配置），请在「色彩管理」选择本机印刷 ICC 或导入双向 CMYK .icc/.icm（{e:?}）"
-                )
-            })?;
-        t_to_proof
-            .transform(grid_in, &mut proof_buf)
-            .map_err(|e| format!("执行软打样前段变换失败: {e:?}"))?;
-        let t_to_dst = proof_prof
-            .create_transform_f32(proof_layout, dst_prof, Layout::Rgb, dst_opts)
-            .map_err(|e| format!("创建软打样输出变换失败: {e:?}"))?;
-        t_to_dst
-            .transform(&proof_buf, &mut rgb_out)
-            .map_err(|e| format!("执行软打样输出变换失败: {e:?}"))?;
-    } else {
-        let t_direct = src_prof
-            .create_transform_f32(Layout::Rgb, dst_prof, Layout::Rgb, dst_opts)
-            .map_err(|e| format!("创建画布 3D LUT 变换失败: {e:?}"))?;
-        t_direct
-            .transform(grid_in, &mut rgb_out)
-            .map_err(|e| format!("执行画布 3D LUT 变换失败: {e:?}"))?;
-    }
+    let rgb_out = evaluate_lut_grid_rgb_f32(
+        src_prof,
+        dst_prof,
+        soft_proof_icc,
+        proof_intent,
+        output_linear_scrgb,
+    )?;
 
     let one_f16 = f16::from_f32(1.0).to_bits();
     let mut lut_f16 = Vec::with_capacity(LUT_3D_F16_LEN);

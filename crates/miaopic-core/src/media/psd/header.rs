@@ -5,6 +5,8 @@ use std::io::{Read, Seek, SeekFrom};
 use crate::error::{MiaoError, MiaoResult};
 
 pub const HEADER_LEN: usize = 26;
+pub const SIGNATURE: &[u8; 4] = b"8BPS";
+pub const MAX_PSD_CHANNELS: u16 = 56;
 pub const MAX_PIXELS: u64 = 256_000_000;
 pub const RES_ICC_PROFILE: u16 = 1039;
 pub const RES_VERSION_INFO: u16 = 1057;
@@ -12,6 +14,104 @@ pub const RES_EXIF_1: u16 = 1058;
 pub const RES_EXIF_3: u16 = 1059;
 const MAX_ICC_BYTES: u32 = 16 * 1024 * 1024;
 const MAX_EXIF_BYTES: u32 = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PsdColorMode {
+    Bitmap,
+    Grayscale,
+    Indexed,
+    Rgb,
+    Cmyk,
+    Multichannel,
+    Duotone,
+    Lab,
+    Unknown(u16),
+}
+
+impl PsdColorMode {
+    pub fn from_u16(v: u16) -> Self {
+        match v {
+            0 => Self::Bitmap,
+            1 => Self::Grayscale,
+            2 => Self::Indexed,
+            3 => Self::Rgb,
+            4 => Self::Cmyk,
+            7 => Self::Multichannel,
+            8 => Self::Duotone,
+            9 => Self::Lab,
+            other => Self::Unknown(other),
+        }
+    }
+
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Cmyk => "CMYK",
+            Self::Grayscale | Self::Bitmap => "GRAYSCALE",
+            Self::Lab => "LAB",
+            _ => "RGB",
+        }
+    }
+}
+
+/// 轻量 PSD/PSB 26 字节文件头解析结果（零 I/O、零像素读取，供色彩探测与元数据提取复用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PsdBasicHeader {
+    pub version: u16,
+    pub channels: u16,
+    pub height: u32,
+    pub width: u32,
+    pub depth: u16,
+    pub color_mode: PsdColorMode,
+}
+
+impl PsdBasicHeader {
+    pub fn is_psb(&self) -> bool {
+        self.version == 2
+    }
+
+    pub fn pixel_count(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height)
+    }
+}
+
+/// 从内存前缀 O(1) 解析 PSD/PSB 前 26 字节文件头。
+pub fn parse_header_bytes(bytes: &[u8]) -> MiaoResult<PsdBasicHeader> {
+    if bytes.len() < HEADER_LEN {
+        return Err(MiaoError::DecodeFailed(format!(
+            "PSD 文件头不完整：需要 {HEADER_LEN} 字节，实际 {}",
+            bytes.len()
+        )));
+    }
+    if &bytes[0..4] != SIGNATURE {
+        return Err(MiaoError::DecodeFailed("PSD 签名校验失败，不是有效的 PSD/PSB 文件".into()));
+    }
+    let version = u16::from_be_bytes([bytes[4], bytes[5]]);
+    if version != 1 && version != 2 {
+        return Err(MiaoError::UnsupportedFormat(format!(
+            "不支持的 PSD 版本 {version}（仅接受 1=PSD, 2=PSB）"
+        )));
+    }
+    if bytes[6..12].iter().any(|&b| b != 0) {
+        return Err(MiaoError::DecodeFailed("PSD 文件头保留位非零，文件可能已损坏".into()));
+    }
+    let channels = u16::from_be_bytes([bytes[12], bytes[13]]);
+    if channels == 0 || channels > MAX_PSD_CHANNELS {
+        return Err(MiaoError::DecodeFailed(format!(
+            "PSD 通道数非法：{channels}（应在 1..={MAX_PSD_CHANNELS}）"
+        )));
+    }
+    let height = u32::from_be_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+    let width = u32::from_be_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+    if width == 0 || height == 0 {
+        return Err(MiaoError::DecodeFailed(format!("PSD 尺寸非法：{width}×{height}")));
+    }
+    let depth = u16::from_be_bytes([bytes[22], bytes[23]]);
+    if !matches!(depth, 1 | 8 | 16 | 32) {
+        return Err(MiaoError::DecodeFailed(format!("PSD 位深非法：{depth}（应为 1/8/16/32）")));
+    }
+    let color_mode = PsdColorMode::from_u16(u16::from_be_bytes([bytes[24], bytes[25]]));
+    Ok(PsdBasicHeader { version, channels, height, width, depth, color_mode })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PsdMode {
@@ -132,33 +232,16 @@ struct ScannedResources {
 pub fn scan<R: Read + Seek>(r: &mut R) -> MiaoResult<PsdMeta> {
     // 1. File Header (26B)
     let header = read_bytes::<HEADER_LEN, _>(r, "文件头")?;
-    if &header[0..4] != b"8BPS" {
-        return Err(MiaoError::DecodeFailed("PSD 签名校验失败，不是有效的 PSD/PSB 文件".into()));
-    }
-    let version = u16::from_be_bytes([header[4], header[5]]);
-    let is_psb = match version {
-        1 => false,
-        2 => true,
-        other => {
-            return Err(MiaoError::UnsupportedFormat(format!(
-                "不支持的 PSD 版本 {other}（仅接受 1=PSD, 2=PSB）"
-            )))
-        }
-    };
-    if header[6..12].iter().any(|&b| b != 0) {
-        return Err(MiaoError::DecodeFailed("PSD 文件头保留位非零，文件可能已损坏".into()));
-    }
+    let basic = parse_header_bytes(&header)?;
+    let (is_psb, channels, width, height, depth) = (
+        basic.is_psb(),
+        usize::from(basic.channels),
+        basic.width,
+        basic.height,
+        basic.depth,
+    );
 
-    let channels = u16::from_be_bytes([header[12], header[13]]) as usize;
-    let height = u32::from_be_bytes([header[14], header[15], header[16], header[17]]);
-    let width = u32::from_be_bytes([header[18], header[19], header[20], header[21]]);
-    let depth = u16::from_be_bytes([header[22], header[23]]);
-    let mode_raw = u16::from_be_bytes([header[24], header[25]]);
-
-    if width == 0 || height == 0 {
-        return Err(MiaoError::DecodeFailed(format!("PSD 尺寸非法：{width}×{height}")));
-    }
-    let pixels = u64::from(width) * u64::from(height);
+    let pixels = basic.pixel_count();
     if pixels > MAX_PIXELS {
         return Err(MiaoError::UnsupportedFormat(format!(
             "PSD 尺寸 {width}×{height} = {pixels} 像素，超过 Tier 1 上限 {MAX_PIXELS}"
@@ -169,13 +252,13 @@ pub fn scan<R: Read + Seek>(r: &mut R) -> MiaoResult<PsdMeta> {
             "{depth}-bit PSD 不是 Tier 1 支持范围（仅 8/16-bit）"
         )));
     }
-    let mode = match mode_raw {
-        1 => PsdMode::Grayscale,
-        3 => PsdMode::Rgb,
-        4 => PsdMode::Cmyk,
+    let mode = match basic.color_mode {
+        PsdColorMode::Grayscale => PsdMode::Grayscale,
+        PsdColorMode::Rgb => PsdMode::Rgb,
+        PsdColorMode::Cmyk => PsdMode::Cmyk,
         other => {
             return Err(MiaoError::UnsupportedFormat(format!(
-                "PSD 色彩模式 {other} 不是 Tier 1 支持范围（仅 1=Gray, 3=RGB, 4=CMYK）"
+                "PSD 色彩模式 {other:?} 不是 Tier 1 支持范围（仅 Gray / RGB / CMYK）"
             )))
         }
     };
@@ -183,12 +266,6 @@ pub fn scan<R: Read + Seek>(r: &mut R) -> MiaoResult<PsdMeta> {
         return Err(MiaoError::DecodeFailed(format!(
             "PSD 通道数 {channels} 小于色彩模式要求的基础通道数 {}",
             mode.base_channels()
-        )));
-    }
-    if channels > crate::media::decode::MAX_DECODE_CHANNELS {
-        return Err(MiaoError::UnsupportedFormat(format!(
-            "PSD 通道数 {channels} 超过 Tier 1 安全上限 {}",
-            crate::media::decode::MAX_DECODE_CHANNELS
         )));
     }
 
@@ -250,11 +327,19 @@ fn scan_resources<R: Read + Seek>(r: &mut R, end_pos: u64) -> MiaoResult<Scanned
         }
         let res_id = read_u16_be(r)?;
         let name_len = read_bytes::<1, _>(r, "资源名")?[0] as u64;
-        skip(r, name_len + ((1 + name_len) & 1))?;
+        let name_skip = name_len + ((1 + name_len) & 1);
+        if stream_pos(r)?
+            .checked_add(name_skip)
+            .and_then(|p| p.checked_add(4))
+            .is_none_or(|p| p > end_pos)
+        {
+            break;
+        }
+        skip(r, name_skip)?;
         let data_size = read_u32_be(r)?;
-        let padded_size = u64::from(data_size) + u64::from(data_size & 1);
+        let padded_size = u64::from(data_size).saturating_add(u64::from(data_size & 1));
         let data_start = stream_pos(r)?;
-        if data_start.saturating_add(u64::from(data_size)) > end_pos {
+        if data_start.checked_add(u64::from(data_size)).is_none_or(|e| e > end_pos) {
             break;
         }
 
@@ -278,7 +363,8 @@ fn scan_resources<R: Read + Seek>(r: &mut R, end_pos: u64) -> MiaoResult<Scanned
             }
             _ => {}
         }
-        seek_to(r, data_start + padded_size)?;
+        let next_pos = data_start.saturating_add(padded_size).min(end_pos);
+        seek_to(r, next_pos)?;
     }
     Ok(out)
 }

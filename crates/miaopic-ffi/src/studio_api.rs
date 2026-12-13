@@ -41,14 +41,6 @@ pub unsafe extern "C" fn miaopic_studio_annotation_add_async(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn miaopic_studio_annotation_update_async(
-    handle: *const MiaoEngineHandle, request_id: u64, db_path: *const c_char, request_json: *const c_char,
-    callback: MiaoFfiAsyncCallback, user_data: *mut c_void,
-) -> MiaoFfiResult {
-    dispatch_db_str(handle, request_id, db_path, request_json, "request_json", callback, user_data, studio_ops::annotation_update_sync)
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn miaopic_studio_annotation_delete_async(
     handle: *const MiaoEngineHandle, request_id: u64, db_path: *const c_char, annotation_id: *const c_char,
     callback: MiaoFfiAsyncCallback, user_data: *mut c_void,

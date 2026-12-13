@@ -6,6 +6,7 @@
 #include <QThread>
 
 #include <algorithm>
+#include <cmath>
 
 #include "miaopic_ffi.h"
 
@@ -24,6 +25,8 @@ MediaLabController::~MediaLabController() { shutdown(); }
 
 void MediaLabController::initialize() {
     m_shuttingDown.store(false, std::memory_order_release);
+    // 生产运行态无人监听 mediaStateChanged，关闭缩略图逐张状态写入以消除全局写锁争用
+    m_registry.setStateTrackingEnabled(false);
     MediaRegistry::setGlobalInstance(&m_registry);
     m_registry.setDecodePool(&m_pool);
     m_cacheDir = resolveCacheDir();
@@ -64,11 +67,14 @@ void MediaLabController::startNasThumbPrewarm(const QString& dbPath, const QStri
         m_cacheDir.toUtf8().constData(), dbPath.toUtf8().constData(),
         nasSyncDir.toUtf8().constData()));
     refreshThumbCacheStats();
+    if (!m_pregenPollTimer.isActive()) m_pregenPollTimer.start();
 }
 
 void MediaLabController::cancelNasThumbPrewarm() {
+    if (!m_thumbPregenActive) m_pregenPollTimer.stop();
     if (!m_cacheDir.isEmpty()) {
         (void)FfiCallResult::takeRaw(miaopic_thumb_cancel_nas_prewarm(m_cacheDir.toUtf8().constData()));
+        if (!m_shuttingDown.load(std::memory_order_acquire)) refreshThumbCacheStats();
     }
 }
 
@@ -104,6 +110,8 @@ void MediaLabController::shutdown() {
     m_pregenPollTimer.stop();
     m_rustEventHandle.invalidate();
     (void)FfiCallResult::takeRaw(miaopic_thumb_set_upgrade_callback(nullptr, nullptr));
+    // 先通知全部在途 SDR/HDR 预览解码中止，避免 m_pool.waitForDone() 长时间阻塞
+    m_registry.cancelAllPreviews();
     m_pool.clear();
     m_pool.waitForDone();
     (void)FfiCallResult::takeRaw(miaopic_thumb_shutdown_all());
@@ -140,64 +148,88 @@ void MediaLabController::applyThumbCacheStatsPayload(const QJsonObject& obj) {
     auto mb = [&obj](const char* k) {
         return static_cast<double>(obj.value(QLatin1String(k)).toInteger()) / kMb;
     };
-    m_thumbDiskFileCount = iv("fileCount");
-    m_thumbDiskUsedMb = mb("totalBytes");
-    m_thumbMemUsedMb = mb("memoryBytes");
-    m_thumbMemBudgetMb = mb("memoryBudgetBytes");
-    m_thumbWorkerCount = iv("workerCount", 2);
+    const int nextDiskFileCount = iv("fileCount");
+    const double nextDiskUsedMb = mb("totalBytes");
+    const double nextMemUsedMb = mb("memoryBytes");
+    const double nextMemBudgetMb = mb("memoryBudgetBytes");
+    const int nextWorkerCount = iv("workerCount", 2);
     const int nasHydrated = iv("nasHydrated"), nasUploaded = iv("nasUploaded");
     const bool prewarmActive = bv("prewarmActive");
     const int prewarmDone = iv("prewarmDone"), prewarmTotal = iv("prewarmTotal");
-    m_thumbPregenActive = bv("pregenActive");
-    m_thumbPregenPaused = bv("pregenPaused");
-    m_thumbPregenQuotaReached = bv("pregenQuotaReached");
-    m_thumbPregenDone = iv("pregenDone");
-    m_thumbPregenGenerated = iv("pregenGenerated");
-    m_thumbPregenTotal = iv("pregenTotal");
+    const bool nextPregenActive = bv("pregenActive");
+    const bool nextPregenPaused = bv("pregenPaused");
+    const bool nextPregenQuotaReached = bv("pregenQuotaReached");
+    const int nextPregenDone = iv("pregenDone");
+    const int nextPregenGenerated = iv("pregenGenerated");
+    const int nextPregenTotal = iv("pregenTotal");
 
-    if (m_thumbPregenActive) {
-        m_thumbPregenSummary =
-            m_thumbPregenTotal <= 0
-                ? QStringLiteral("正在扫描待预生成素材...")
-                : (m_thumbPregenPaused
-                       ? QStringLiteral("浏览优先 · 后台已暂避让行（%1 / %2）")
-                             .arg(m_thumbPregenDone)
-                             .arg(m_thumbPregenTotal)
-                       : QStringLiteral("后台静默预生成中 %1 / %2（新增 %3）")
-                             .arg(m_thumbPregenDone)
-                             .arg(m_thumbPregenTotal)
-                             .arg(m_thumbPregenGenerated));
+    if (nextPregenActive || prewarmActive) {
         if (!m_pregenPollTimer.isActive()) m_pregenPollTimer.start();
     } else {
         m_pregenPollTimer.stop();
-        m_thumbPregenSummary =
-            m_thumbPregenQuotaReached
+    }
+
+    QString nextPregenSummary;
+    if (nextPregenActive) {
+        nextPregenSummary =
+            nextPregenTotal <= 0
+                ? QStringLiteral("正在扫描待预生成素材...")
+                : (nextPregenPaused
+                       ? QStringLiteral("浏览优先 · 后台已暂避让行（%1 / %2）")
+                             .arg(nextPregenDone)
+                             .arg(nextPregenTotal)
+                       : QStringLiteral("后台静默预生成中 %1 / %2（新增 %3）")
+                             .arg(nextPregenDone)
+                             .arg(nextPregenTotal)
+                             .arg(nextPregenGenerated));
+    } else {
+        nextPregenSummary =
+            nextPregenQuotaReached
                 ? QStringLiteral("已达缓存配额安全水位（85%），已就绪 %1 / %2")
-                      .arg(m_thumbPregenDone)
-                      .arg(m_thumbPregenTotal)
-            : (m_thumbPregenTotal > 0 && m_thumbPregenDone >= m_thumbPregenTotal)
-                ? QStringLiteral("全库 %1 项素材缩略图已就绪").arg(m_thumbPregenTotal)
+                      .arg(nextPregenDone)
+                      .arg(nextPregenTotal)
+            : (nextPregenTotal > 0 && nextPregenDone >= nextPregenTotal)
+                ? QStringLiteral("全库 %1 项素材缩略图已就绪").arg(nextPregenTotal)
                 : QStringLiteral("空闲 · 导入素材后自动在后台低占用生成");
     }
 
-    m_thumbCacheSummary =
+    QString nextCacheSummary =
         QStringLiteral("磁盘 %1 MB（%2 张）· 内存 LRU %3 / %4 MB · %5 核池")
-            .arg(m_thumbDiskUsedMb, 0, 'f', 1)
-            .arg(m_thumbDiskFileCount)
-            .arg(m_thumbMemUsedMb, 0, 'f', 1)
-            .arg(m_thumbMemBudgetMb, 0, 'f', 0)
-            .arg(m_thumbWorkerCount);
+            .arg(nextDiskUsedMb, 0, 'f', 1)
+            .arg(nextDiskFileCount)
+            .arg(nextMemUsedMb, 0, 'f', 1)
+            .arg(nextMemBudgetMb, 0, 'f', 0)
+            .arg(nextWorkerCount);
     if (prewarmActive && prewarmTotal > 0) {
-        m_thumbCacheSummary += QStringLiteral(" · NAS 预热 %1/%2").arg(prewarmDone).arg(prewarmTotal);
+        nextCacheSummary += QStringLiteral(" · NAS 预热 %1/%2").arg(prewarmDone).arg(prewarmTotal);
     } else if (nasHydrated > 0 || nasUploaded > 0) {
-        m_thumbCacheSummary +=
+        nextCacheSummary +=
             QStringLiteral(" · NAS L2.5 拉取 %1 / 回传 %2").arg(nasHydrated).arg(nasUploaded);
     }
+
+    const bool changed =
+        (m_thumbPregenActive != nextPregenActive) ||
+        (m_thumbPregenPaused != nextPregenPaused) ||
+        (m_thumbPregenQuotaReached != nextPregenQuotaReached) ||
+        (m_thumbPregenDone != nextPregenDone) ||
+        (m_thumbPregenTotal != nextPregenTotal) ||
+        (m_thumbPregenSummary != nextPregenSummary) ||
+        (m_thumbCacheSummary != nextCacheSummary);
+
+    if (!changed) return;
+
+    m_thumbPregenActive = nextPregenActive;
+    m_thumbPregenPaused = nextPregenPaused;
+    m_thumbPregenQuotaReached = nextPregenQuotaReached;
+    m_thumbPregenDone = nextPregenDone;
+    m_thumbPregenTotal = nextPregenTotal;
+    m_thumbPregenSummary = std::move(nextPregenSummary);
+    m_thumbCacheSummary = std::move(nextCacheSummary);
     emit thumbStatsChanged();
 }
 
 void MediaLabController::clearThumbCache() {
-    if (m_cacheDir.isEmpty()) return;
+    if (m_cacheDir.isEmpty() || m_shuttingDown.load(std::memory_order_acquire)) return;
     m_registry.clearPreviewCache();
     m_registry.resetAllStates();
     UiAsync::runOnPool(
@@ -207,6 +239,7 @@ void MediaLabController::clearThumbCache() {
             QDir(cacheDir + QStringLiteral("/previews")).removeRecursively();
         },
         [this]() {
+            if (m_shuttingDown.load(std::memory_order_acquire)) return;
             refreshThumbCacheStats();
             emit thumbCacheCleared();
         });

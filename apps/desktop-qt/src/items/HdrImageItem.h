@@ -41,6 +41,7 @@ class HdrImageItem : public QQuickItem {
     Q_PROPERTY(int bgMode READ bgMode WRITE setBgMode NOTIFY renderParamsChanged)
     Q_PROPERTY(bool mirrorX READ mirrorX WRITE setMirrorX NOTIFY renderParamsChanged)
     Q_PROPERTY(bool mirrorY READ mirrorY WRITE setMirrorY NOTIFY renderParamsChanged)
+    Q_PROPERTY(bool grayscale READ grayscale WRITE setGrayscale NOTIFY renderParamsChanged)
     Q_PROPERTY(QRectF viewportStageRect READ viewportStageRect WRITE setViewportStageRect NOTIFY viewportStateChanged)
     Q_PROPERTY(QRectF imageTargetRect READ imageTargetRect WRITE setImageTargetRect NOTIFY viewportStateChanged)
     Q_PROPERTY(bool nativeHdrWindowActive READ nativeHdrWindowActive NOTIFY viewportStateChanged)
@@ -51,9 +52,6 @@ class HdrImageItem : public QQuickItem {
     Q_PROPERTY(float maxNits READ maxNits NOTIFY loadStateChanged)
     Q_PROPERTY(int bitDepth READ bitDepth NOTIFY loadStateChanged)
     Q_PROPERTY(bool isHdr READ isHdr NOTIFY loadStateChanged)
-    Q_PROPERTY(int imageWidth READ imageWidth NOTIFY loadStateChanged)
-    Q_PROPERTY(int imageHeight READ imageHeight NOTIFY loadStateChanged)
-    Q_PROPERTY(QString errorMessage READ errorMessage NOTIFY loadStateChanged)
 
 public:
     explicit HdrImageItem(QQuickItem* parent = nullptr);
@@ -84,6 +82,8 @@ public:
     void setMirrorX(bool m) { setRenderParam(m_mirrorX, m); }
     [[nodiscard]] bool mirrorY() const noexcept { return m_mirrorY; }
     void setMirrorY(bool m) { setRenderParam(m_mirrorY, m); }
+    [[nodiscard]] bool grayscale() const noexcept { return m_grayscale; }
+    void setGrayscale(bool g) { setRenderParam(m_grayscale, g); }
     [[nodiscard]] QRectF viewportStageRect() const noexcept { return m_viewportStageRect; }
     void setViewportStageRect(const QRectF& r) { setViewportParam(m_viewportStageRect, r, false); }
     [[nodiscard]] QRectF imageTargetRect() const noexcept { return m_imageTargetRect; }
@@ -96,9 +96,6 @@ public:
     [[nodiscard]] float maxNits() const noexcept { return m_maxNits; }
     [[nodiscard]] int bitDepth() const noexcept { return m_bitDepth; }
     [[nodiscard]] bool isHdr() const noexcept { return m_isHdr; }
-    [[nodiscard]] int imageWidth() const noexcept { return m_imageSize.width(); }
-    [[nodiscard]] int imageHeight() const noexcept { return m_imageSize.height(); }
-    [[nodiscard]] QString errorMessage() const { return m_errorMessage; }
 
     Q_INVOKABLE void prepareForSwitch();
 
@@ -169,6 +166,7 @@ private:
     int m_bgMode = 0;
     bool m_mirrorX = false;
     bool m_mirrorY = false;
+    bool m_grayscale = false;
     QRectF m_viewportStageRect;
     QRectF m_imageTargetRect;
     bool m_nativeHdrWindowActive = false;
@@ -184,7 +182,6 @@ private:
     int m_bitDepth = 8;
     bool m_isHdr = false;
     int m_colorSpace = 0;  // 0 = ScRgb, 1 = LinearDisplayP3
-    QString m_errorMessage;
 
     uint64_t m_requestSeq = 0;
     uint64_t m_textureGeneration = 0;

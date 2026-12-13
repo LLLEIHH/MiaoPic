@@ -17,7 +17,7 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows_sys::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED,
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
@@ -128,8 +128,37 @@ pub fn free_space_bytes(path: &Path) -> Option<u64> {
     (ok != 0).then_some(avail)
 }
 
+/// RAII COM STA 守卫：`SHBrowseForFolderW` 与 `IShellLinkW` 均要求当前线程已初始化 STA；
+/// 离开作用域时自动配对调用 `CoUninitialize()`（`RPC_E_CHANGED_MODE` 失败时不误释放）。
+struct ComStaGuard {
+    need_uninit: bool,
+}
+
+impl ComStaGuard {
+    fn init() -> Self {
+        let hr = unsafe {
+            CoInitializeEx(
+                std::ptr::null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            )
+        };
+        Self { need_uninit: hr >= 0 }
+    }
+}
+
+impl Drop for ComStaGuard {
+    fn drop(&mut self) {
+        if self.need_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
 /// 弹出 Windows 原生文件夹选择对话框。
 pub fn pick_install_folder(owner_hwnd: isize) -> Option<PathBuf> {
+    let _com = ComStaGuard::init();
     let title = to_wide_null("选择 MiaoPic 安装目录");
     let mut display = [0u16; MAX_PATH as usize];
     let bi = BROWSEINFOW {
@@ -165,57 +194,51 @@ pub fn pick_install_folder(owner_hwnd: isize) -> Option<PathBuf> {
 
 /// 使用原生 COM `IShellLinkW` + `IPersistFile` 直接写入 `.lnk` 文件（STA 隔离，零 PowerShell 子进程开销）。
 fn create_lnk_com(lnk_path: &Path, target_exe: &Path, working_dir: &Path, description: &str) -> Result<(), String> {
+    let _com = ComStaGuard::init();
     unsafe {
-        let need_uninit = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) >= 0;
-        let res = (|| -> Result<(), String> {
-            let mut shell_link: *mut c_void = std::ptr::null_mut();
-            let hr = CoCreateInstance(
-                &CLSID_SHELL_LINK,
-                std::ptr::null_mut(),
-                CLSCTX_INPROC_SERVER,
-                &IID_ISHELL_LINK_W,
-                &mut shell_link,
-            );
-            check_hr(hr, "CoCreateInstance(IShellLinkW)")?;
-            if shell_link.is_null() {
-                return Err("CoCreateInstance(IShellLinkW) 返回空指针".into());
-            }
-
-            let vtbl = &*(*(shell_link as *const *const IShellLinkWVtbl));
-            let (target_w, dir_w, desc_w, lnk_w) = (
-                to_wide_null(&target_exe.to_string_lossy()),
-                to_wide_null(&working_dir.to_string_lossy()),
-                to_wide_null(description),
-                to_wide_null(&lnk_path.to_string_lossy()),
-            );
-
-            let step = (|| -> Result<(), String> {
-                check_hr((vtbl.set_path)(shell_link, target_w.as_ptr()), "IShellLinkW::SetPath")?;
-                check_hr((vtbl.set_working_directory)(shell_link, dir_w.as_ptr()), "IShellLinkW::SetWorkingDirectory")?;
-                check_hr((vtbl.set_icon_location)(shell_link, target_w.as_ptr(), 0), "IShellLinkW::SetIconLocation")?;
-                check_hr((vtbl.set_description)(shell_link, desc_w.as_ptr()), "IShellLinkW::SetDescription")?;
-
-                let mut persist_file: *mut c_void = std::ptr::null_mut();
-                check_hr(
-                    (vtbl.query_interface)(shell_link, &IID_IPERSIST_FILE, &mut persist_file),
-                    "QueryInterface(IPersistFile)",
-                )?;
-                if persist_file.is_null() {
-                    return Err("QueryInterface(IPersistFile) 返回空指针".into());
-                }
-                let pf_vtbl = &*(*(persist_file as *const *const IPersistFileVtbl));
-                let hr_save = (pf_vtbl.save)(persist_file, lnk_w.as_ptr(), 1);
-                (pf_vtbl.release)(persist_file);
-                check_hr(hr_save, "IPersistFile::Save")
-            })();
-
-            (vtbl.release)(shell_link);
-            step
-        })();
-        if need_uninit {
-            CoUninitialize();
+        let mut shell_link: *mut c_void = std::ptr::null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_SHELL_LINK,
+            std::ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_ISHELL_LINK_W,
+            &mut shell_link,
+        );
+        check_hr(hr, "CoCreateInstance(IShellLinkW)")?;
+        if shell_link.is_null() {
+            return Err("CoCreateInstance(IShellLinkW) 返回空指针".into());
         }
-        res
+
+        let vtbl = &*(*(shell_link as *const *const IShellLinkWVtbl));
+        let (target_w, dir_w, desc_w, lnk_w) = (
+            to_wide_null(&target_exe.to_string_lossy()),
+            to_wide_null(&working_dir.to_string_lossy()),
+            to_wide_null(description),
+            to_wide_null(&lnk_path.to_string_lossy()),
+        );
+
+        let step = (|| -> Result<(), String> {
+            check_hr((vtbl.set_path)(shell_link, target_w.as_ptr()), "IShellLinkW::SetPath")?;
+            check_hr((vtbl.set_working_directory)(shell_link, dir_w.as_ptr()), "IShellLinkW::SetWorkingDirectory")?;
+            check_hr((vtbl.set_icon_location)(shell_link, target_w.as_ptr(), 0), "IShellLinkW::SetIconLocation")?;
+            check_hr((vtbl.set_description)(shell_link, desc_w.as_ptr()), "IShellLinkW::SetDescription")?;
+
+            let mut persist_file: *mut c_void = std::ptr::null_mut();
+            check_hr(
+                (vtbl.query_interface)(shell_link, &IID_IPERSIST_FILE, &mut persist_file),
+                "QueryInterface(IPersistFile)",
+            )?;
+            if persist_file.is_null() {
+                return Err("QueryInterface(IPersistFile) 返回空指针".into());
+            }
+            let pf_vtbl = &*(*(persist_file as *const *const IPersistFileVtbl));
+            let hr_save = (pf_vtbl.save)(persist_file, lnk_w.as_ptr(), 1);
+            (pf_vtbl.release)(persist_file);
+            check_hr(hr_save, "IPersistFile::Save")
+        })();
+
+        (vtbl.release)(shell_link);
+        step
     }
 }
 

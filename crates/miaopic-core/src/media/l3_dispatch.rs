@@ -10,7 +10,6 @@ use miaopic_codec_abi::{
 use crate::error::{MiaoError, MiaoResult};
 
 use super::decode::DecodedImage;
-use super::format::ImageFormat;
 use super::hdr::math::srgb_u8_to_f16_bits_lut;
 use super::hdr::{HdrKind, HdrLinearImage, LinearColorSpace, ToneMapOperator};
 use super::l3_host::{
@@ -21,13 +20,15 @@ pub(crate) type L3DecodedSrgbTuple = (DecodedImage, u32, u32, Option<Vec<u8>>);
 
 /// 尝试通过已常驻的 L3 插件解码为 8-bit sRGB `DecodedImage`（含自然尺寸与延迟 ICC）。
 pub(crate) fn try_decode_srgb8_with_icc(
-    fmt: ImageFormat,
-    ext_override: Option<&str>,
+    ext: &str,
     bytes: &[u8],
     target_edge_hint: Option<u32>,
     hdr_op: ToneMapOperator,
 ) -> Option<MiaoResult<L3DecodedSrgbTuple>> {
-    let ext = ext_override.filter(|s| !s.is_empty()).unwrap_or_else(|| fmt.ext());
+    let ext = ext.trim().trim_start_matches('.');
+    if ext.is_empty() {
+        return None;
+    }
     let codecs = codecs_for_decode(ext, 0);
     if codecs.is_empty() {
         return None;
@@ -41,6 +42,16 @@ pub(crate) fn try_decode_srgb8_with_icc(
         }
     }
     last_err.map(Err)
+}
+
+/// 统一未知扩展名 L3 解码回退入口（消除多处伪造 `ImageFormat::Png` 的重复样板）。
+pub(crate) fn try_decode_unknown_ext_via_l3(
+    ext: &str,
+    bytes: &[u8],
+    target_edge_hint: Option<u32>,
+    hdr_op: ToneMapOperator,
+) -> Option<L3DecodedSrgbTuple> {
+    try_decode_srgb8_with_icc(ext, bytes, target_edge_hint, hdr_op).and_then(Result::ok)
 }
 
 /// 尝试通过已常驻的 L3 插件解码为轨 B 线性 `HdrLinearImage`（支持 `RAW_LINEAR_16BIT` 等能力优先）。
@@ -71,7 +82,10 @@ pub(crate) fn try_decode_hdr_linear(
 /// 摄影与 3D 渲染图返回 `false`，走 `SVT-AV1` 4:2:0 极速高压缩路径。
 pub fn classify_ui_graphics_chroma_444(rgba: &[u8], width: u32, height: u32) -> bool {
     let (w, h) = (width as usize, height as usize);
-    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+    let Some(min_len) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else {
+        return false;
+    };
+    if w == 0 || h == 0 || rgba.len() < min_len {
         return false;
     }
     // 1) 透明图标 / UI 切图通常含大量纯透明或半透明边界，直接启用 4:4:4 护边缘
@@ -122,6 +136,7 @@ pub fn classify_ui_graphics_chroma_444(rgba: &[u8], width: u32, height: u32) -> 
 }
 
 /// 尝试通过 L3 编码插件编码 8-bit RGBA（AVIF 自动按 UI 分类优先挑选 4:4:4 或 4:2:0 插件）。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn try_encode_rgba8_via_l3(
     rgba: &[u8],
     width: u32,
@@ -129,6 +144,7 @@ pub(crate) fn try_encode_rgba8_via_l3(
     target_fmt: &str,
     quality: u8,
     lossless: bool,
+    bg_rgb: Option<[u8; 3]>,
     icc: Option<&[u8]>,
 ) -> Option<MiaoResult<(Vec<u8>, String, bool)>> {
     let want_444 = target_fmt == "avif" && (lossless || classify_ui_graphics_chroma_444(rgba, width, height));
@@ -150,20 +166,30 @@ pub(crate) fn try_encode_rgba8_via_l3(
     if candidates.is_empty() {
         return None;
     }
-    let req = L3EncodeRequest {
-        rgba,
-        width,
-        height,
-        format_ext: target_fmt,
-        quality,
-        lossless,
-        chroma_444: want_444,
-        icc,
-    };
     let mut last_err = None;
     for codec in candidates.drain(..) {
+        let caps_flags = codec.info.caps_flags;
+        // 若回退到仅支持 4:2:0（不含 ENCODE_AVIF_444）的 AVIF 插件，降级请求标志避免误报不支持
+        let use_444 = if target_fmt == "avif" {
+            want_444
+                && ((caps_flags & caps::ENCODE_AVIF_444) != 0
+                    || (caps_flags & caps::ENCODE_AVIF_420) == 0)
+        } else {
+            false
+        };
+        let req = L3EncodeRequest {
+            rgba,
+            width,
+            height,
+            format_ext: target_fmt,
+            quality,
+            lossless,
+            chroma_444: use_444,
+            bg_rgb,
+            icc,
+        };
         match codec.encode_rgba8(&req) {
-            Ok(bytes) => return Some(Ok((bytes, codec.info.name.clone(), want_444))),
+            Ok(bytes) => return Some(Ok((bytes, codec.info.name.clone(), use_444))),
             Err(err) => last_err = Some(err),
         }
     }
@@ -201,6 +227,16 @@ fn raw_to_srgb8_tuple(
     let (nw, nh) = (raw.natural_width, raw.natural_height);
     match raw.pixel_format {
         MiaoCodecPixelFormat::Rgba8 => {
+            if raw.color_space == MiaoCodecColorSpace::Cmyk8 {
+                let rgba = crate::color_core::convert_cmyk8_to_srgb8(
+                    &raw.pixels,
+                    None,
+                    raw.icc.as_deref(),
+                )
+                .map_err(MiaoError::DecodeFailed)?;
+                let img = DecodedImage::new_opaque(raw.width, raw.height, rgba)?;
+                return Ok((img, nw, nh, None));
+            }
             let img = DecodedImage::new_with_alpha(raw.width, raw.height, raw.pixels, raw.has_alpha)?;
             Ok((img, nw, nh, raw.icc))
         }
@@ -216,6 +252,43 @@ fn raw_to_hdr_linear(raw: L3DecodedRaw) -> MiaoResult<HdrLinearImage> {
     let pixel_count = (raw.width as usize)
         .checked_mul(raw.height as usize)
         .ok_or_else(|| MiaoError::DecodeFailed("L3 HDR 尺寸溢出".into()))?;
+    if raw.pixel_format == MiaoCodecPixelFormat::Rgba8 && raw.color_space == MiaoCodecColorSpace::Cmyk8 {
+        if raw.pixels.len() < pixel_count * 4 {
+            return Err(MiaoError::DecodeFailed("L3 CMYK8 像素长度不足".into()));
+        }
+        let transform = crate::color_core::ColorCore::global()
+            .resolve_cmyk_to_linear_p3_f32(raw.icc.as_deref())
+            .map_err(MiaoError::DecodeFailed)?;
+        let mut cmyk_f32 = Vec::with_capacity(pixel_count * 4);
+        for px in raw.pixels[..pixel_count * 4].chunks_exact(4) {
+            cmyk_f32.push(f32::from(px[0]) / 255.0);
+            cmyk_f32.push(f32::from(px[1]) / 255.0);
+            cmyk_f32.push(f32::from(px[2]) / 255.0);
+            cmyk_f32.push(f32::from(px[3]) / 255.0);
+        }
+        let mut rgb_f32 = vec![0.0f32; pixel_count * 3];
+        transform
+            .transform(&cmyk_f32, &mut rgb_f32)
+            .map_err(|e| MiaoError::DecodeFailed(format!("L3 CMYK8→Linear P3 变换失败: {e:?}")))?;
+        let one_f16 = f16::from_f32(1.0).to_bits();
+        let mut rgba16f = Vec::with_capacity(pixel_count * 4);
+        for rgb in rgb_f32.chunks_exact(3) {
+            rgba16f.push(f16::from_f32(if rgb[0].is_finite() { rgb[0] } else { 0.0 }).to_bits());
+            rgba16f.push(f16::from_f32(if rgb[1].is_finite() { rgb[1] } else { 0.0 }).to_bits());
+            rgba16f.push(f16::from_f32(if rgb[2].is_finite() { rgb[2] } else { 0.0 }).to_bits());
+            rgba16f.push(one_f16);
+        }
+        return Ok(HdrLinearImage {
+            width: raw.width,
+            height: raw.height,
+            kind: HdrKind::None,
+            color_space: LinearColorSpace::LinearDisplayP3,
+            rgba16f,
+            bit_depth: raw.bit_depth.max(8),
+            max_nits: 203.0,
+            profile_label: format!("L3:{}:CMYK", raw.plugin_name),
+        });
+    }
     let color_space = match raw.color_space {
         MiaoCodecColorSpace::LinearDisplayP3 => LinearColorSpace::LinearDisplayP3,
         _ => LinearColorSpace::ScRgb,

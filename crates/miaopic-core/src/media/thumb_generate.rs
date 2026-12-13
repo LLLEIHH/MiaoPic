@@ -6,12 +6,13 @@ use std::sync::Arc;
 
 use crate::error::{MiaoError, MiaoResult};
 
-use super::cache::{content_hash_file, CacheStore};
+use super::cache::{content_hash, content_hash_file, read_webp_header_dims_and_len, CacheStore};
 use super::decode::{self, DecodedImage};
 use super::format::{self, ImageFormat};
 use super::hdr::{self, ToneMapOperator};
 use super::resize;
 use super::router::color_meta;
+use super::thumb_engine::ClearFence;
 use super::thumb_lru::CachedThumbPixels;
 use super::thumb_policy::{
     is_basic_raster, plan_thumb_geometry, should_skip_disk_thumb, DisplayTier, ThumbGeometryPlan,
@@ -51,6 +52,7 @@ pub(crate) fn check_cancelled(cancel: &AtomicBool) -> MiaoResult<()> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn generate_thumb_pixels(
     source: &Path,
+    known_file_hash: Option<&str>,
     cache: &CacheStore,
     bucket: u32,
     tier: ThumbTier,
@@ -58,10 +60,12 @@ pub(crate) fn generate_thumb_pixels(
     requested_edge: u32,
     file_mtime_ns: i64,
     overwrite_existing: bool,
+    clear_fence: Option<(&ClearFence, u64)>,
     cancel: &AtomicBool,
 ) -> MiaoResult<GeneratedThumb> {
     let out = generate_bucket_thumb_core(
         source,
+        known_file_hash,
         cache,
         bucket,
         tier,
@@ -70,6 +74,7 @@ pub(crate) fn generate_thumb_pixels(
         file_mtime_ns,
         overwrite_existing,
         true,
+        clear_fence,
         cancel,
     )?;
     let pixels = out
@@ -84,10 +89,81 @@ pub(crate) fn generate_thumb_pixels(
     })
 }
 
-/// 统一单图缩略图磁盘桶生成核心（前景视口解码、懒升级与后台预生成共用唯一实现）。
+#[inline]
+fn sanitize_known_hash(h: Option<&str>) -> Option<&str> {
+    h.map(str::trim).filter(|s| {
+        s.len() >= 8 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_reuse_existing_bucket_thumb(
+    cache: &CacheStore,
+    bucket: u32,
+    tier: ThumbTier,
+    requested_edge: u32,
+    file_mtime_ns: i64,
+    need_pixels: bool,
+    source_hash: &str,
+    cancel: &AtomicBool,
+) -> MiaoResult<Option<DiskThumbOutcome>> {
+    let Ok(cache_path) = cache.bucket_thumb_path(bucket, source_hash) else {
+        return Ok(None);
+    };
+    if !need_pixels {
+        let Some((tw, th, byte_len)) = read_webp_header_dims_and_len(&cache_path) else {
+            return Ok(None);
+        };
+        return Ok(Some(DiskThumbOutcome {
+            pixels: None,
+            persisted_bytes: Some(byte_len),
+            webp_bytes: None,
+            disk_width: tw,
+            disk_height: th,
+            is_cropped: false,
+            source_hash: source_hash.to_string(),
+            reused_existing: true,
+        }));
+    }
+    let Some(existing_webp) = cache.read_bucket_thumb(bucket, source_hash) else {
+        return Ok(None);
+    };
+    check_cancelled(cancel)?;
+    let Ok(decoded_webp) = decode::decode_webp_fast(&existing_webp) else {
+        return Ok(None);
+    };
+    let (disk_w, disk_h) = (decoded_webp.width, decoded_webp.height);
+    let display_img = downscale_if_requested(decoded_webp, requested_edge, tier)?;
+    let pixels = pack_premultiplied(
+        display_img,
+        disk_w,
+        disk_h,
+        8,
+        "RGB".into(),
+        source_hash.to_string(),
+        cache_path,
+        bucket,
+        tier,
+        false,
+        file_mtime_ns,
+    )?;
+    Ok(Some(DiskThumbOutcome {
+        pixels: Some(pixels),
+        persisted_bytes: Some(existing_webp.len() as u64),
+        webp_bytes: Some(existing_webp),
+        disk_width: disk_w,
+        disk_height: disk_h,
+        is_cropped: false,
+        source_hash: source_hash.to_string(),
+        reused_existing: true,
+    }))
+}
+
+/// 统一单图缩略图磁盘桶生成核心（前景视口解码、懒升级与后台预生成共用唯一实现；先探 64B 魔数避免非流式格式二次全文件读取）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn generate_bucket_thumb_core(
     source: &Path,
+    known_file_hash: Option<&str>,
     cache: &CacheStore,
     bucket: u32,
     tier: ThumbTier,
@@ -96,125 +172,147 @@ pub(crate) fn generate_bucket_thumb_core(
     file_mtime_ns: i64,
     overwrite_existing: bool,
     need_pixels: bool,
+    clear_fence: Option<(&ClearFence, u64)>,
     cancel: &AtomicBool,
 ) -> MiaoResult<DiskThumbOutcome> {
     check_cancelled(cancel)?;
-    let (source_hash, file_size, probe_buf) = content_hash_file(source, format::MAGIC_PROBE_LEN)?;
-    if file_size == 0 {
-        return Err(MiaoError::DecodeFailed(format!("源文件为空：{}", source.display())));
-    }
-    let ext = format::lower_ext(source);
-    let probe = probe_buf.as_slice();
-    check_cancelled(cancel)?;
+    let known_hash = sanitize_known_hash(known_file_hash);
 
-    // 1) 同内容哈希若本地已有现成 WebP 桶文件：前景解 WebP 返回像素，后台预生成仅读 30B 尺寸头零解码
+    // 1) 若已知可靠哈希且不要求覆写，先查本机同桶缓存（零原图读取）
     if !overwrite_existing {
-        if let Some(existing_webp) = cache.read_bucket_thumb(bucket, &source_hash) {
-            let cache_path = cache.bucket_thumb_path(bucket, &source_hash)?;
-            check_cancelled(cancel)?;
-            if !need_pixels {
-                let (tw, th) = decode::probe_fast_dimensions(ImageFormat::WebP, &existing_webp).unwrap_or((0, 0));
-                return Ok(DiskThumbOutcome {
-                    pixels: None,
-                    persisted_bytes: Some(existing_webp.len() as u64),
-                    webp_bytes: None,
-                    disk_width: tw,
-                    disk_height: th,
-                    is_cropped: false,
-                    source_hash,
-                    reused_existing: true,
-                });
-            }
-            if let Ok(decoded_webp) = decode::decode_webp_fast(&existing_webp) {
-                let (disk_w, disk_h) = (decoded_webp.width, decoded_webp.height);
-                let display_img = downscale_if_requested(decoded_webp, requested_edge, tier)?;
-                let pixels = pack_premultiplied(
-                    display_img, disk_w, disk_h, 8, "RGB".into(), source_hash.clone(), cache_path,
-                    bucket, tier, false, file_mtime_ns,
-                )?;
-                return Ok(DiskThumbOutcome {
-                    pixels: Some(pixels),
-                    persisted_bytes: Some(existing_webp.len() as u64),
-                    webp_bytes: Some(existing_webp),
-                    disk_width: disk_w,
-                    disk_height: disk_h,
-                    is_cropped: false,
-                    source_hash,
-                    reused_existing: true,
-                });
+        if let Some(kh) = known_hash {
+            if let Some(hit) = try_reuse_existing_bucket_thumb(
+                cache,
+                bucket,
+                tier,
+                requested_edge,
+                file_mtime_ns,
+                need_pixels,
+                kh,
+                cancel,
+            )? {
+                return Ok(hit);
             }
         }
     }
 
-    let fmt = match format::detect_format(source, probe) {
+    // 仅先读 64B 头部魔数探针，区分流式格式（PSD / 商业工程容器）与内存一次性读取格式
+    let probe_buf = decode::read_probe(source)?;
+    if probe_buf.is_empty() {
+        return Err(MiaoError::DecodeFailed(format!("源文件为空：{}", source.display())));
+    }
+    let ext = format::lower_ext(source);
+    let fmt_res = format::detect_format(source, &probe_buf);
+    check_cancelled(cancel)?;
+
+    // 2) PSD / 商业设计工程容器：真流式通道（无已知哈希时仅流式哈希一次）
+    if let Ok(fmt @ (ImageFormat::PsdRgb8 | ImageFormat::DesignContainer)) = fmt_res {
+        let source_hash = match known_hash {
+            Some(kh) => kh.to_string(),
+            None => {
+                let (h, file_size, _) = content_hash_file(source, 0)?;
+                if file_size == 0 {
+                    return Err(MiaoError::DecodeFailed(format!("源文件为空：{}", source.display())));
+                }
+                h
+            }
+        };
+        check_cancelled(cancel)?;
+        if !overwrite_existing && known_hash.is_none() {
+            if let Some(hit) = try_reuse_existing_bucket_thumb(
+                cache,
+                bucket,
+                tier,
+                requested_edge,
+                file_mtime_ns,
+                need_pixels,
+                &source_hash,
+                cancel,
+            )? {
+                return Ok(hit);
+            }
+        }
+        if fmt == ImageFormat::PsdRgb8 {
+            check_cancelled(cancel)?;
+            let psd_out = super::psd::decode_file_for_thumb(source, bucket)?;
+            return persist_decoded_to_bucket(
+                fmt,
+                psd_out.image,
+                psd_out.info.width,
+                psd_out.info.height,
+                psd_out.info.bit_depth as u8,
+                psd_out.info.color_mode.to_string(),
+                None,
+                cache,
+                source_hash,
+                bucket,
+                tier,
+                requested_edge,
+                file_mtime_ns,
+                overwrite_existing,
+                need_pixels,
+                clear_fence,
+                cancel,
+            );
+        }
+        check_cancelled(cancel)?;
+        let (img, nat_w, nat_h) = super::container::decode_design_container_file(source)?;
+        return persist_decoded_to_bucket(
+            fmt, img, nat_w, nat_h, 8, "RGB".to_string(), None, cache, source_hash, bucket, tier,
+            requested_edge, file_mtime_ns, overwrite_existing, need_pixels, clear_fence, cancel,
+        );
+    }
+
+    // 3) 其余所有格式：单次 fs::read 读入内存后直接对内存切片做 BLAKE3（零额外读盘，且彻底防止过时 known_hash 污染缓存）
+    check_cancelled(cancel)?;
+    let bytes = std::fs::read(source)?;
+    if bytes.is_empty() {
+        return Err(MiaoError::DecodeFailed(format!("源文件为空：{}", source.display())));
+    }
+    let file_size = bytes.len() as u64;
+    let source_hash = content_hash(&bytes);
+    check_cancelled(cancel)?;
+
+    if !overwrite_existing && known_hash != Some(source_hash.as_str()) {
+        if let Some(hit) = try_reuse_existing_bucket_thumb(
+            cache,
+            bucket,
+            tier,
+            requested_edge,
+            file_mtime_ns,
+            need_pixels,
+            &source_hash,
+            cancel,
+        )? {
+            return Ok(hit);
+        }
+    }
+
+    let fmt = match fmt_res {
         Ok(f) => f,
         Err(detect_err) => {
-            if !ext.is_empty() && !super::l3_host::codecs_for_decode(&ext, 0).is_empty() {
+            if super::l3_host::has_decode_codec(&ext) {
                 check_cancelled(cancel)?;
-                let bytes = std::fs::read(source)?;
-                if !bytes.is_empty() {
-                    let hdr_op = if tier.is_quality() { ToneMapOperator::Auto } else { ToneMapOperator::FastReinhard };
-                    if let Some(Ok((decoded, nat_w, nat_h, icc))) =
-                        super::l3_dispatch::try_decode_srgb8_with_icc(
-                            ImageFormat::Png,
-                            Some(&ext),
-                            &bytes,
-                            Some(bucket),
-                            hdr_op,
-                        )
-                    {
-                        return persist_decoded_to_bucket(
-                            ImageFormat::Png, decoded, nat_w, nat_h, 8, "RGB".to_string(), icc, cache,
-                            source_hash, bucket, tier, requested_edge, file_mtime_ns, overwrite_existing,
-                            need_pixels, cancel,
-                        );
-                    }
+                let hdr_op = if tier.is_quality() { ToneMapOperator::Auto } else { ToneMapOperator::FastReinhard };
+                if let Some((decoded, nat_w, nat_h, icc)) =
+                    super::l3_dispatch::try_decode_unknown_ext_via_l3(
+                        &ext,
+                        &bytes,
+                        Some(bucket),
+                        hdr_op,
+                    )
+                {
+                    return persist_decoded_to_bucket(
+                        ImageFormat::Png, decoded, nat_w, nat_h, 8, "RGB".to_string(), icc, cache,
+                        source_hash, bucket, tier, requested_edge, file_mtime_ns, overwrite_existing,
+                        need_pixels, clear_fence, cancel,
+                    );
                 }
             }
             return Err(detect_err);
         }
     };
 
-    // 2) PSD 真流式解码快路径（BufReader<File> + seek 跳过 80%~95% 图层区；大图缩略图前置平面降采样后再走 moxcms）
-    if fmt == ImageFormat::PsdRgb8 {
-        check_cancelled(cancel)?;
-        let psd_out = super::psd::decode_file_for_thumb(source, bucket)?;
-        return persist_decoded_to_bucket(
-            fmt,
-            psd_out.image,
-            psd_out.info.width,
-            psd_out.info.height,
-            psd_out.info.bit_depth as u8,
-            psd_out.info.color_mode.to_string(),
-            None,
-            cache,
-            source_hash,
-            bucket,
-            tier,
-            requested_edge,
-            file_mtime_ns,
-            overwrite_existing,
-            need_pixels,
-            cancel,
-        );
-    }
-
-    // 2b) 商业设计工程容器（Sketch / Figma / Affinity / Blender / C4D / KRA / ORA）流式提取内嵌预览图
-    if fmt == ImageFormat::DesignContainer {
-        check_cancelled(cancel)?;
-        let (img, nat_w, nat_h) = super::container::decode_design_container_file(source)?;
-        return persist_decoded_to_bucket(
-            fmt, img, nat_w, nat_h, 8, "RGB".to_string(), None, cache, source_hash, bucket, tier,
-            requested_edge, file_mtime_ns, overwrite_existing, need_pixels, cancel,
-        );
-    }
-
-    // 3) 非 PSD/工程包格式读入字节
-    check_cancelled(cancel)?;
-    let bytes = std::fs::read(source)?;
-    if bytes.is_empty() {
-        return Err(MiaoError::DecodeFailed(format!("源文件为空：{}", source.display())));
-    }
     let hdr_meta = hdr::probe_hdr_metadata(fmt, &ext, &bytes);
     let is_hdr = hdr_meta.as_ref().is_some_and(|m| m.kind.is_hdr());
 
@@ -256,7 +354,34 @@ pub(crate) fn generate_bucket_thumb_core(
         }
     }
 
-    // 5) 原生/L3 解码
+    // 5) 原生/L3 解码（PDF/AI 直接共享 Arc<Vec<u8>> 给 hayro，消除整文件二次拷贝）
+    if matches!(fmt, ImageFormat::Pdf | ImageFormat::Ai) {
+        let is_ai = fmt == ImageFormat::Ai;
+        let hdr_op = if tier.is_quality() { ToneMapOperator::Auto } else { ToneMapOperator::FastReinhard };
+        let shared_pdf = Arc::new(bytes);
+        let (decoded, nat_w, nat_h, deferred_icc) =
+            match super::pdf_ai::decode_pdf_or_ai_scaled_arc(Arc::clone(&shared_pdf), Some(bucket), is_ai) {
+                Ok((img, nw, nh)) => (img, nw, nh, None),
+                Err(l1_err) => {
+                    if let Some(Ok(l3_res)) = super::l3_dispatch::try_decode_srgb8_with_icc(
+                        if is_ai { "ai" } else { "pdf" },
+                        &shared_pdf,
+                        Some(bucket),
+                        hdr_op,
+                    ) {
+                        l3_res
+                    } else {
+                        return Err(l1_err);
+                    }
+                }
+            };
+        drop(shared_pdf);
+        return persist_decoded_to_bucket(
+            fmt, decoded, nat_w, nat_h, 8, "RGB".to_string(), deferred_icc, cache, source_hash, bucket,
+            tier, requested_edge, file_mtime_ns, overwrite_existing, need_pixels, clear_fence, cancel,
+        );
+    }
+
     let svg_hint = fmt.is_vector().then_some(bucket);
     let (decoded, nat_w, nat_h, deferred_icc) = decode::decode_raw_with_icc(fmt, &bytes, tier, svg_hint)?;
 
@@ -265,7 +390,7 @@ pub(crate) fn generate_bucket_thumb_core(
 
     persist_decoded_to_bucket(
         fmt, decoded, nat_w, nat_h, bit_depth, color_mode, deferred_icc, cache, source_hash, bucket,
-        tier, requested_edge, file_mtime_ns, overwrite_existing, need_pixels, cancel,
+        tier, requested_edge, file_mtime_ns, overwrite_existing, need_pixels, clear_fence, cancel,
     )
 }
 
@@ -286,6 +411,7 @@ fn persist_decoded_to_bucket(
     file_mtime_ns: i64,
     overwrite_existing: bool,
     need_pixels: bool,
+    clear_fence: Option<(&ClearFence, u64)>,
     cancel: &AtomicBool,
 ) -> MiaoResult<DiskThumbOutcome> {
     check_cancelled(cancel)?;
@@ -305,7 +431,19 @@ fn persist_decoded_to_bucket(
     let (disk_w, disk_h) = (resized.width, resized.height);
     let webp_bytes = resize::encode_webp_for_thumb(fmt, &resized, tier.webp_config());
     let byte_len = webp_bytes.len() as u64;
-    let cache_path = cache.write_bucket_thumb(bucket, &source_hash, &webp_bytes, overwrite_existing)?;
+    let (cache_path, persisted_bytes) = if let Some((fence, start_gen)) = clear_fence {
+        match fence.run_if_current(start_gen, || {
+            cache.write_bucket_thumb(bucket, &source_hash, &webp_bytes, overwrite_existing)
+        }) {
+            Some(res) => (res?, Some(byte_len)),
+            None => (cache.bucket_thumb_path(bucket, &source_hash)?, None),
+        }
+    } else {
+        (
+            cache.write_bucket_thumb(bucket, &source_hash, &webp_bytes, overwrite_existing)?,
+            Some(byte_len),
+        )
+    };
 
     let pixels = if need_pixels {
         let display_img = downscale_if_requested(resized, requested_edge, tier)?;
@@ -319,8 +457,8 @@ fn persist_decoded_to_bucket(
 
     Ok(DiskThumbOutcome {
         pixels,
-        persisted_bytes: Some(byte_len),
-        webp_bytes: Some(webp_bytes),
+        persisted_bytes,
+        webp_bytes: persisted_bytes.map(|_| webp_bytes),
         disk_width: disk_w,
         disk_height: disk_h,
         is_cropped: plan.is_cropped,
@@ -329,47 +467,61 @@ fn persist_decoded_to_bucket(
     })
 }
 
-/// 质量档静止原图 LOD 降采样（零污染磁盘缩略图，仅进内存 LRU）。
+/// 质量档静止原图 LOD 降采样（零污染磁盘缩略图，仅进内存 LRU；PSD 走前置平面降采样避免全分辨率解码）。
 pub(crate) fn generate_lod_pixels(
     source: &Path,
+    known_file_hash: Option<&str>,
     lod_max_edge: u32,
     bucket: u32,
     file_mtime_ns: i64,
     cancel: &AtomicBool,
 ) -> MiaoResult<Arc<CachedThumbPixels>> {
     check_cancelled(cancel)?;
-    let (source_hash, file_size, probe_buf) = content_hash_file(source, format::MAGIC_PROBE_LEN)?;
-    if file_size == 0 {
+    let probe_buf = decode::read_probe(source)?;
+    if probe_buf.is_empty() {
         return Err(MiaoError::DecodeFailed("源文件为空".into()));
     }
     let ext = format::lower_ext(source);
-    let probe = probe_buf.as_slice();
     let safe_lod = lod_max_edge.clamp(512, 2560);
-    let fmt_opt = format::detect_format(source, probe).ok();
+    let fmt_opt = format::detect_format(source, &probe_buf).ok();
+    let known_hash = sanitize_known_hash(known_file_hash);
 
-    let (decoded, nat_w, nat_h, color_mode, bit_depth, deferred_icc) = match fmt_opt {
+    let (source_hash, decoded, nat_w, nat_h, color_mode, bit_depth, deferred_icc) = match fmt_opt {
         Some(ImageFormat::PsdRgb8) => {
             check_cancelled(cancel)?;
-            let p = super::psd::decode_file(source)?;
-            (p.image, p.info.width, p.info.height, p.info.color_mode.to_string(), p.info.bit_depth as u8, None)
+            let source_hash = match known_hash {
+                Some(kh) => kh.to_string(),
+                None => content_hash_file(source, 0)?.0,
+            };
+            check_cancelled(cancel)?;
+            let p = super::psd::decode_file_for_thumb(source, safe_lod)?;
+            (source_hash, p.image, p.info.width, p.info.height, p.info.color_mode.to_string(), p.info.bit_depth as u8, None)
         }
         Some(ImageFormat::DesignContainer) => {
             check_cancelled(cancel)?;
+            let source_hash = match known_hash {
+                Some(kh) => kh.to_string(),
+                None => content_hash_file(source, 0)?.0,
+            };
+            check_cancelled(cancel)?;
             let (img, nw, nh) = super::container::decode_design_container_file(source)?;
-            (img, nw, nh, "RGB".to_string(), 8, None)
+            (source_hash, img, nw, nh, "RGB".to_string(), 8, None)
         }
         None => {
-            if !ext.is_empty() && !super::l3_host::codecs_for_decode(&ext, 0).is_empty() {
+            if super::l3_host::has_decode_codec(&ext) {
                 check_cancelled(cancel)?;
                 let bytes = std::fs::read(source)?;
-                if let Some(Ok((dec, nw, nh, icc))) = super::l3_dispatch::try_decode_srgb8_with_icc(
-                    ImageFormat::Png,
-                    Some(&ext),
+                if bytes.is_empty() {
+                    return Err(MiaoError::DecodeFailed("源文件为空".into()));
+                }
+                let source_hash = known_hash.map(str::to_owned).unwrap_or_else(|| content_hash(&bytes));
+                if let Some((dec, nw, nh, icc)) = super::l3_dispatch::try_decode_unknown_ext_via_l3(
+                    &ext,
                     &bytes,
                     Some(safe_lod),
                     ToneMapOperator::Auto,
                 ) {
-                    (dec, nw, nh, "RGB".to_string(), 8, icc)
+                    (source_hash, dec, nw, nh, "RGB".to_string(), 8, icc)
                 } else {
                     return Err(MiaoError::UnsupportedFormat(format!("格式 .{ext} 需要安装对应 L3 原生编解码插件才能预览")));
                 }
@@ -382,12 +534,13 @@ pub(crate) fn generate_lod_pixels(
             if bytes.is_empty() {
                 return Err(MiaoError::DecodeFailed("源文件为空".into()));
             }
+            let source_hash = known_hash.map(str::to_owned).unwrap_or_else(|| content_hash(&bytes));
             let hdr_meta = hdr::probe_hdr_metadata(fmt, &ext, &bytes);
             check_cancelled(cancel)?;
             let svg_hint = fmt.is_vector().then_some(safe_lod);
             let (dec, nw, nh, icc) = decode::decode_raw_with_icc(fmt, &bytes, ThumbTier::Quality, svg_hint)?;
             let (cm, bd, _, _) = color_meta(fmt, &bytes, hdr_meta.as_ref());
-            (dec, nw, nh, cm, bd, icc)
+            (source_hash, dec, nw, nh, cm, bd, icc)
         }
     };
 

@@ -5,6 +5,7 @@
 #include <QQuickItem>
 #include <QRectF>
 #include <QString>
+#include <QTimer>
 
 #include <algorithm>
 
@@ -99,6 +100,7 @@ private:
     double m_panStartX = 0.0;
     double m_panStartY = 0.0;
     QRectF m_marqueeRect;
+    QTimer m_wheelEndTimer;
 };
 
 }  // namespace miaopic

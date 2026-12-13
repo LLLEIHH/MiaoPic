@@ -15,6 +15,9 @@ Item {
     property bool annotateMode: false
     property bool eyedropperMode: false
     property bool readOnly: false
+    property bool mirrorX: false
+    property bool mirrorY: false
+    property int rotationDeg: 0
 
     property bool draftOpen: false
     property real draftXNorm: 0.5
@@ -30,6 +33,44 @@ Item {
         [], [1.0 / 3.0, 2.0 / 3.0], [0.381966, 0.618034], [0.5], [0.25, 0.5, 0.75]
     ])[creativeRoot.gridMode] || []
 
+    // 逆变换：屏幕叠层归一化坐标 (nx, ny) -> 原图未翻转未旋转归一化坐标 (u, v)
+    function viewToImageNorm(nx: real, ny: real): point {
+        const dx = nx - 0.5
+        const dy = ny - 0.5
+        const rot = ((creativeRoot.rotationDeg % 360) + 360) % 360
+        let mx = dx, my = dy
+        if (rot === 90) { mx = dy; my = -dx }
+        else if (rot === 180) { mx = -dx; my = -dy }
+        else if (rot === 270) { mx = -dy; my = dx }
+        const lx = creativeRoot.mirrorX ? -mx : mx
+        const ly = creativeRoot.mirrorY ? -my : my
+        return Qt.point(Math.max(0.0, Math.min(1.0, 0.5 + lx)),
+                        Math.max(0.0, Math.min(1.0, 0.5 + ly)))
+    }
+
+    // 正变换：原图归一化坐标 (u, v) -> 屏幕叠层归一化坐标 (nx, ny)
+    function imageToViewNorm(u: real, v: real): point {
+        const lx = u - 0.5
+        const ly = v - 0.5
+        const mx = creativeRoot.mirrorX ? -lx : lx
+        const my = creativeRoot.mirrorY ? -ly : ly
+        const rot = ((creativeRoot.rotationDeg % 360) + 360) % 360
+        let nx = 0.5 + mx, ny = 0.5 + my
+        if (rot === 90) { nx = 0.5 - my; ny = 0.5 + mx }
+        else if (rot === 180) { nx = 0.5 - mx; ny = 0.5 - my }
+        else if (rot === 270) { nx = 0.5 + my; ny = 0.5 - mx }
+        return Qt.point(Math.max(0.0, Math.min(1.0, nx)),
+                        Math.max(0.0, Math.min(1.0, ny)))
+    }
+
+    function sampleAtCursor(): void {
+        if (!creativeRoot.eyedropperMode || !creativeRoot.cursorInside || creativeRoot.absPath.length === 0
+            || creativeRoot.width <= 1 || creativeRoot.height <= 1) return
+        const pt = creativeRoot.viewToImageNorm(creativeRoot.cursorX / creativeRoot.width,
+                                                creativeRoot.cursorY / creativeRoot.height)
+        creativeRoot.sampledColor = StudioController.samplePixel(creativeRoot.absPath, pt.x, pt.y)
+    }
+
     function refreshSampleImage(): void {
         if (creativeRoot.eyedropperMode && creativeRoot.absPath.length > 0) StudioController.prepareSampleImage(creativeRoot.absPath, creativeRoot.assetId)
     }
@@ -44,13 +85,14 @@ Item {
     onAssetIdChanged: { creativeRoot.draftOpen = false; creativeRoot.selectedPinId = ""; creativeRoot.sampledColor = ({}); creativeRoot.refreshSampleImage() }
     onAbsPathChanged: creativeRoot.refreshSampleImage()
     onEyedropperModeChanged: creativeRoot.refreshSampleImage()
+    onMirrorXChanged: creativeRoot.sampleAtCursor()
+    onMirrorYChanged: creativeRoot.sampleAtCursor()
+    onRotationDegChanged: creativeRoot.sampleAtCursor()
 
     Connections {
         target: StudioController
         function onSampleImageReady(readyPath: string): void {
-            if (creativeRoot.eyedropperMode && creativeRoot.cursorInside && readyPath === creativeRoot.absPath && creativeRoot.width > 1 && creativeRoot.height > 1) {
-                creativeRoot.sampledColor = StudioController.samplePixel(creativeRoot.absPath, creativeRoot.cursorX / creativeRoot.width, creativeRoot.cursorY / creativeRoot.height)
-            }
+            if (readyPath === creativeRoot.absPath) creativeRoot.sampleAtCursor()
         }
     }
 
@@ -102,21 +144,21 @@ Item {
 
         onPositionChanged: (m) => {
             creativeRoot.cursorX = m.x; creativeRoot.cursorY = m.y; creativeRoot.cursorInside = true
-            if (creativeRoot.eyedropperMode && creativeRoot.absPath.length > 0 && width > 1 && height > 1) {
-                creativeRoot.sampledColor = StudioController.samplePixel(creativeRoot.absPath, m.x / width, m.y / height)
-            }
+            creativeRoot.sampleAtCursor()
         }
         onExited: creativeRoot.cursorInside = false
         onClicked: (m) => {
+            if (width <= 1 || height <= 1) return
+            const pt = creativeRoot.viewToImageNorm(m.x / width, m.y / height)
             if (creativeRoot.eyedropperMode) {
-                const s = StudioController.samplePixel(creativeRoot.absPath, m.x / width, m.y / height)
+                const s = StudioController.samplePixel(creativeRoot.absPath, pt.x, pt.y)
                 creativeRoot.sampledColor = s
                 if (s && s.hex) OrganizeController.copyTextToClipboard(String(s.hex), "吸管色值")
                 return
             }
-            if (creativeRoot.annotateMode && !creativeRoot.readOnly && width > 1 && height > 1) {
-                creativeRoot.draftXNorm = Math.max(0.02, Math.min(0.98, m.x / width))
-                creativeRoot.draftYNorm = Math.max(0.02, Math.min(0.98, m.y / height))
+            if (creativeRoot.annotateMode && !creativeRoot.readOnly) {
+                creativeRoot.draftXNorm = Math.max(0.02, Math.min(0.98, pt.x))
+                creativeRoot.draftYNorm = Math.max(0.02, Math.min(0.98, pt.y))
                 creativeRoot.selectedPinId = ""; creativeRoot.draftOpen = true
                 draftInput.text = ""; draftInput.forceInputFocus()
             }
@@ -132,9 +174,10 @@ Item {
             required property var modelData
             readonly property string pid: String(pinItem.modelData.id)
             readonly property bool expanded: creativeRoot.selectedPinId === pid || pinMouse.containsMouse
+            readonly property point viewNorm: creativeRoot.imageToViewNorm(Number(pinItem.modelData.xNorm), Number(pinItem.modelData.yNorm))
 
-            x: Number(pinItem.modelData.xNorm) * creativeRoot.width
-            y: Number(pinItem.modelData.yNorm) * creativeRoot.height
+            x: pinItem.viewNorm.x * creativeRoot.width
+            y: pinItem.viewNorm.y * creativeRoot.height
             z: expanded ? 18 : 10
 
             Rectangle {
@@ -171,9 +214,10 @@ Item {
 
     // 4. 新建图钉批注内联输入浮窗
     Rectangle {
+        readonly property point draftViewNorm: creativeRoot.imageToViewNorm(creativeRoot.draftXNorm, creativeRoot.draftYNorm)
         visible: creativeRoot.draftOpen; z: 25
-        x: Math.max(8, Math.min(creativeRoot.width - width - 8, creativeRoot.draftXNorm * creativeRoot.width + 14))
-        y: Math.max(8, Math.min(creativeRoot.height - height - 8, creativeRoot.draftYNorm * creativeRoot.height - 14))
+        x: Math.max(8, Math.min(creativeRoot.width - width - 8, draftViewNorm.x * creativeRoot.width + 14))
+        y: Math.max(8, Math.min(creativeRoot.height - height - 8, draftViewNorm.y * creativeRoot.height - 14))
         width: 244; height: draftCol.implicitHeight + 18; radius: Theme.radiusSearch
         color: Theme.bgPopover; border.width: 1; border.color: Theme.accentRing
 

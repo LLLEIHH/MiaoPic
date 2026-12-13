@@ -220,25 +220,23 @@ fn is_reachable(root_path: &str) -> bool {
     !root_path.trim().is_empty() && Path::new(root_path).is_dir()
 }
 
-/// 探测全部根目录的可达性，并把结果写回 `is_offline`（绝不删除元数据）。
-pub fn refresh_offline(conn: &mut Connection) -> MiaoResult<OfflineScan> {
-    let all = list(conn)?;
+/// 纯文件系统可达性探测（不持有任何数据库连接或事务），返回扫描结果与发生变化的 `(root_id, is_offline)` 列表。
+pub fn probe_roots_reachability(all: Vec<LibraryRoot>) -> (OfflineScan, Vec<(String, bool)>) {
     let mut scan = OfflineScan::default();
-    let tx = conn.transaction()?;
-    let now = now_ms();
+    let mut changes = Vec::new();
 
     for mut root in all {
         let reachable = is_reachable(&root.root_path);
         if reachable {
             if root.is_offline {
                 scan.recovered += 1;
-                set_root_and_assets_offline(&tx, &root.id, false, now)?;
+                changes.push((root.id.clone(), false));
             }
             scan.online += 1;
         } else {
             if !root.is_offline {
                 scan.newly_offline += 1;
-                set_root_and_assets_offline(&tx, &root.id, true, now)?;
+                changes.push((root.id.clone(), true));
             }
             scan.offline += 1;
             root.is_offline = true;
@@ -246,7 +244,41 @@ pub fn refresh_offline(conn: &mut Connection) -> MiaoResult<OfflineScan> {
         }
     }
 
+    (scan, changes)
+}
+
+/// 仅当存在离线状态变更时开启短写事务批量落库。
+pub fn apply_offline_changes(conn: &mut Connection, changes: &[(String, bool)]) -> MiaoResult<()> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    let now = now_ms();
+    for (id, offline) in changes {
+        set_root_and_assets_offline(&tx, id, *offline, now)?;
+    }
     tx.commit()?;
+    Ok(())
+}
+
+/// 探测全部根目录的可达性，并把结果写回 `is_offline`（绝不删除元数据）。
+///
+/// 先读取根目录列表（无活跃写事务），再在事务外执行磁盘/SMB 可达性探测，
+/// 仅当任一根目录离线状态发生变化时才开启短事务写入。
+pub fn refresh_offline(conn: &mut Connection) -> MiaoResult<OfflineScan> {
+    let all = list(conn)?;
+    let (scan, changes) = probe_roots_reachability(all);
+    apply_offline_changes(conn, &changes)?;
+    Ok(scan)
+}
+
+/// 连接池版本：短 RO 读取根列表 → 释放全部 DB 锁执行磁盘/SMB 探测 → 仅状态变化时短 RW 事务落库。
+pub fn refresh_offline_pooled(db_path: &Path) -> MiaoResult<OfflineScan> {
+    let all = super::pool::with_ro(db_path, |db| list(db.conn()))?;
+    let (scan, changes) = probe_roots_reachability(all);
+    if !changes.is_empty() {
+        super::pool::with_rw(db_path, |db| apply_offline_changes(db.conn_mut(), &changes))?;
+    }
     Ok(scan)
 }
 

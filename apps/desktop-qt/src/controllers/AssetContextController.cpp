@@ -30,30 +30,7 @@ struct ExportResult {
     QStringList names;
 };
 
-}  // namespace
-
-AssetContextController::AssetContextController(QObject* parent) : QObject(parent) {}
-
-void AssetContextController::initialize(EngineController* engineCtrl,
-                                        LibraryController* libraryCtrl,
-                                        OrganizeController* organizeCtrl,
-                                        BoardController* boardCtrl, MediaRegistry* mediaRegistry,
-                                        QThreadPool* workerPool, AppShellController* shellCtrl,
-                                        const QString& customConfigDir) {
-    m_engine = engineCtrl;
-    m_library = libraryCtrl;
-    m_organize = organizeCtrl;
-    m_board = boardCtrl;
-    m_mediaRegistry = mediaRegistry;
-    m_pool = workerPool;
-    m_shell = shellCtrl;
-    m_configFilePath = AppPaths::resolveConfigFile(
-        customConfigDir, QStringLiteral("config.json"), QStringLiteral("config.json"),
-        QStringLiteral(".app-config"), true);
-    loadExternalEditors();
-}
-
-QVariantList AssetContextController::detectDefaultEditors() const {
+QVariantList scanDefaultEditorsOnWorker() {
     QVariantList found;
 #ifdef Q_OS_WIN
     const QString pf = qEnvironmentVariable("ProgramFiles", QStringLiteral("C:/Program Files"));
@@ -85,7 +62,39 @@ QVariantList AssetContextController::detectDefaultEditors() const {
     return found;
 }
 
+}  // namespace
+
+AssetContextController::AssetContextController(QObject* parent) : QObject(parent) {}
+
+void AssetContextController::initialize(EngineController* engineCtrl,
+                                        LibraryController* libraryCtrl,
+                                        OrganizeController* organizeCtrl,
+                                        BoardController* boardCtrl, MediaRegistry* mediaRegistry,
+                                        QThreadPool* workerPool, AppShellController* shellCtrl,
+                                        const QString& customConfigDir) {
+    m_engine = engineCtrl;
+    m_library = libraryCtrl;
+    m_organize = organizeCtrl;
+    m_board = boardCtrl;
+    m_mediaRegistry = mediaRegistry;
+    m_pool = workerPool;
+    m_shell = shellCtrl;
+    m_configFilePath = AppPaths::resolveConfigFile(
+        customConfigDir, QStringLiteral("config.json"), QStringLiteral("config.json"),
+        QStringLiteral(".app-config"), true);
+    if (m_library != nullptr) {
+        connect(m_library, &LibraryController::libraryAboutToSwitch, this,
+                &AssetContextController::disconnectPendingBoardSend);
+    }
+    loadExternalEditors();
+}
+
+QVariantList AssetContextController::detectDefaultEditors() const {
+    return scanDefaultEditorsOnWorker();
+}
+
 void AssetContextController::loadExternalEditors() {
+    const uint64_t seq = ++m_editorsSeq;
     QVariantList list;
     const QJsonArray arr =
         JsonStore::readObject(m_configFilePath).value(QStringLiteral("externalEditors")).toArray();
@@ -100,8 +109,22 @@ void AssetContextController::loadExternalEditors() {
             {QStringLiteral("path"), path},
         });
     }
-    m_externalEditors = list.isEmpty() ? detectDefaultEditors() : list;
+    if (!list.isEmpty()) {
+        m_externalEditors = std::move(list);
+        emit externalEditorsChanged();
+        return;
+    }
+    m_externalEditors.clear();
     emit externalEditorsChanged();
+
+    // 冷启动无自定义外部编辑器配置时，将 Program Files 磁盘探测下沉至后台线程池
+    UiAsync::runOnPool(
+        m_pool, this, []() { return scanDefaultEditorsOnWorker(); },
+        [this, seq](QVariantList detected) {
+            if (seq != m_editorsSeq || detected.isEmpty()) return;
+            m_externalEditors = std::move(detected);
+            emit externalEditorsChanged();
+        });
 }
 
 void AssetContextController::saveExternalEditors() const {
@@ -125,6 +148,7 @@ void AssetContextController::addExternalEditor(const QString& name, const QStrin
         showToast(QStringLiteral("所选应用程序路径无效"), QStringLiteral("error"));
         return;
     }
+    ++m_editorsSeq;
     const QString label =
         name.trimmed().isEmpty() ? QFileInfo(path).completeBaseName() : name.trimmed();
     m_externalEditors.removeIf([&](const QVariant& v) {
@@ -143,6 +167,7 @@ void AssetContextController::removeExternalEditor(const QString& editorPath) {
         }) == 0) {
         return;
     }
+    ++m_editorsSeq;
     saveExternalEditors();
     emit externalEditorsChanged();
 }
@@ -266,8 +291,19 @@ QString AssetContextController::currentCacheRoot() const {
                             : QDir(QFileInfo(dbPath).absolutePath()).filePath(QStringLiteral(".cache"));
 }
 
+void AssetContextController::disconnectPendingBoardSend() {
+    QObject::disconnect(m_pendingBoardSendConn);
+    QObject::disconnect(m_pendingBoardFailConn);
+}
+
 void AssetContextController::setBusy(bool value) {
-    PropUtil::setAndEmit(m_busy, value, this, &AssetContextController::busyChanged);
+    const bool wasBusy = (m_busyCount > 0);
+    if (value) {
+        ++m_busyCount;
+    } else if (m_busyCount > 0) {
+        --m_busyCount;
+    }
+    if ((m_busyCount > 0) != wasBusy) emit busyChanged();
 }
 
 void AssetContextController::showToast(const QString& msg, const QString& tone) {

@@ -282,9 +282,9 @@ pub unsafe extern "C" fn miaopic_thumb_cancel(cache_root: *const c_char, task_id
         return false;
     }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        req_path(cache_root, "cache_root")
+        req_str_borrowed(cache_root, "cache_root")
             .ok()
-            .and_then(|root| get_existing_engine(&root))
+            .and_then(get_existing_engine_by_str)
             .is_some_and(|eng| eng.cancel(task_id))
     }))
     .unwrap_or(false)
@@ -331,21 +331,6 @@ pub unsafe extern "C" fn miaopic_thumb_stats(cache_root: *const c_char) -> MiaoF
             "tier": st.tier.as_str(),
             "displayTier": st.display_tier.as_str(),
         })))
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn miaopic_thumb_evict_now(cache_root: *const c_char, quota_mb: u64) -> MiaoFfiResult {
-    ffi_try(|| {
-        let engine = get_or_create_engine(&req_path(cache_root, "cache_root")?)?;
-        match engine.evict_to_quota(quota_mb) {
-            Ok(rep) => Ok(json_ok(&serde_json::json!({
-                "evictedFiles": rep.evicted_files,
-                "freedBytes": rep.freed_bytes,
-                "remainingBytes": rep.remaining_bytes,
-            }))),
-            Err(e) => Err(MiaoFfiResult::from_core_error(&e)),
-        }
     })
 }
 
@@ -500,26 +485,11 @@ pub unsafe extern "C" fn miaopic_thumb_invalidate_color_pipeline(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn miaopic_thumb_release(cache_root: *const c_char) -> MiaoFfiResult {
-    ffi_try(|| {
-        let key = normalize_cache_key(&req_path(cache_root, "cache_root")?);
-        let removed = {
-            let mut reg = registry().write().unwrap_or_else(|p| p.into_inner());
-            reg.epoch = reg.epoch.wrapping_add(1);
-            reg.engines.remove(&key)
-        };
-        if let Some(eng) = removed {
-            eng.set_upgrade_listener(None);
-            eng.shutdown();
-        }
-        Ok(MiaoFfiResult::ok())
-    })
-}
-
-#[no_mangle]
 pub extern "C" fn miaopic_thumb_shutdown_all() -> MiaoFfiResult {
     ffi_try(|| {
         miaopic_core::db::pool::evict_all();
+        crate::board_ops::prune_board_patch_seq_for_db(None);
+        crate::search_ops::evict_smart_folder_cache(None);
         let engines: Vec<Arc<ThumbEngine>> = {
             let mut reg = registry().write().unwrap_or_else(|p| p.into_inner());
             reg.epoch = reg.epoch.wrapping_add(1);

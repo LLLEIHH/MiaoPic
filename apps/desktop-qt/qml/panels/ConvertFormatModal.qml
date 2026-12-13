@@ -35,6 +35,7 @@ MModal {
     readonly property bool supportsQuality: ["webp", "jpg", "ultrahdr", "avif", "ico"].indexOf(targetFormat) >= 0
     readonly property bool supportsCmyk: ["jpg", "tiff"].indexOf(targetFormat) >= 0
     readonly property bool isWebp: targetFormat === "webp"
+    readonly property string targetFileExt: targetFormat === "ultrahdr" ? "jpg" : targetFormat
     readonly property var formatNames: ({ webp: "WebP", jpg: "JPEG (.jpg)", ultrahdr: "UltraHDR JPEG", png: "PNG", bmp: "BMP", tiff: "TIFF", gif: "GIF", avif: "AVIF", ico: "ICO 图标" })
     readonly property var losslessHints: ({
         png: "PNG 采用无损编码，将保留原始像素清晰度与透明通道。",
@@ -70,7 +71,7 @@ MModal {
         if (dir.length === 0 || !cvtModal.isSingle) return dir
         const stem = cvtModal.customFileName.trim().replace(/[\\/:*?"<>|]/g, "_").replace(/[. ]+$/, "").trim()
         if (stem.length === 0) return dir
-        const suffix = "." + (cvtModal.targetFormat === "ultrahdr" ? "jpg" : cvtModal.targetFormat)
+        const suffix = "." + cvtModal.targetFileExt
         return dir + "/" + (stem.toLowerCase().endsWith(suffix.toLowerCase()) ? stem : (stem + suffix))
     }
 
@@ -177,8 +178,8 @@ MModal {
         id: saveFilePicker
         title: "另存为图片文件"
         fileMode: FileDialog.SaveFile
-        defaultSuffix: cvtModal.targetFormat
-        nameFilters: [cvtModal.formatDisplayName(cvtModal.targetFormat) + " (*." + cvtModal.targetFormat + ")", "所有文件 (*)"]
+        defaultSuffix: cvtModal.targetFileExt
+        nameFilters: [cvtModal.formatDisplayName(cvtModal.targetFormat) + " (*." + cvtModal.targetFileExt + ")", "所有文件 (*)"]
         onAccepted: {
             const p = AssetContextController.normalizePathOrUrl(selectedFile.toString())
             if (p.length > 0) { cvtModal.splitPickedFilePath(p); cvtModal.finishPickedPath() }
@@ -382,11 +383,17 @@ MModal {
                         id: customNameInput
                         bgColor: Theme.bgInputFocus
                         fontSize: Theme.fontSizeXs
-                        text: cvtModal.customFileName
                         placeholder: cvtModal.originalStem.length > 0 ? ("留空则保留原名：" + cvtModal.originalStem) : "留空则保留原文件名"
                         onEdited: (txt) => cvtModal.customFileName = txt
+                        Binding {
+                            target: customNameInput
+                            property: "text"
+                            value: cvtModal.customFileName
+                            when: !customNameInput.inputFocused
+                            restoreMode: Binding.RestoreNone
+                        }
                     }
-                    MPill { label: "." + cvtModal.targetFormat; active: false }
+                    MPill { label: "." + cvtModal.targetFileExt; active: false }
                 }
 
                 MText {

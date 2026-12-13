@@ -12,6 +12,8 @@ pub mod nas_scan;
 pub mod oplog;
 pub mod tracker;
 
+pub use nas_manifest::default_device_id;
+
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, OptionalExtension};

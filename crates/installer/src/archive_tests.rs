@@ -183,3 +183,26 @@ fn clear_pe_security_directory_zeroes_pe32_plus_authenticode_entry() {
     assert!(!clear_pe_security_directory(&mut pe), "已清零后再次调用应返回 false");
 }
 
+#[cfg(windows)]
+#[test]
+fn uninstall_by_manifest_reports_error_when_file_is_locked() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let root = temp_test_dir("locked_uninstall");
+    let dst = root.join("install_dir");
+    fs::create_dir_all(&dst).unwrap();
+    let exe = dst.join("MiaoPic.exe");
+    fs::write(&exe, b"running-app").unwrap();
+    write_install_manifest(&dst, "3.0.0", &["MiaoPic.exe".to_string()]).unwrap();
+
+    // 以无共享删除标志打开文件，模拟 MiaoPic.exe 正在运行导致删除失败
+    let _lock = OpenOptions::new().read(true).share_mode(0).open(&exe).unwrap();
+    let err = uninstall_by_manifest(&dst).expect_err("锁定文件无法删除时不得静默报告卸载成功");
+    assert!(err.contains("MiaoPic.exe"), "错误提示应列出被占用的文件名，实际: {err}");
+    drop(_lock);
+
+    // 解锁后重试卸载应成功
+    assert_eq!(uninstall_by_manifest(&dst).unwrap(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+

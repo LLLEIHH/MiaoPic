@@ -43,15 +43,11 @@ public:
     void setImageRect(const QRectF& logicalRect, bool mirrorX, bool mirrorY);
     void setRenderParams(float exposureEv, float maxNits, float hdrHeadroom, int toneMapMode,
                          int hdrKind, float sdrScale, bool hdrOutputMode, int bgMode,
-                         int inputColorSpace = 0);
+                         int inputColorSpace = 0, bool grayscale = false);
     void setViewportActive(bool active, const QRect& parentRelativeGeometry);
     void hideForSwitch();
 
-    [[nodiscard]] bool isScrgbSwapChainActive() const noexcept { return m_scrgbActive; }
     [[nodiscard]] bool isRhiFailed() const noexcept { return m_rhiFailed; }
-    [[nodiscard]] bool hasPresentedCurrentFrame() const noexcept {
-        return !m_rhiFailed && m_pixelGen != 0 && m_presentedGen == m_pixelGen;
-    }
     [[nodiscard]] bool hasExposedFrameForCurrent() const noexcept {
         return !m_rhiFailed && m_pixelGen != 0 && m_exposedPresentedGen == m_pixelGen;
     }
@@ -86,6 +82,7 @@ private:
     std::unique_ptr<QRhiShaderResourceBindings> createSrb(QRhiBuffer* ubuf);
     bool ensurePipeline();
     void releaseGpuResources();
+    void handleDeviceLost();
     bool renderFrame(bool allowUnexposed = false);
 
     std::unique_ptr<QRhi> m_rhi;
@@ -118,7 +115,6 @@ private:
     GainMapShaderParams m_gainMapParams;
     uint64_t m_pixelGen = 0;
     uint64_t m_uploadedGen = 0;
-    uint64_t m_presentedGen = 0;
     uint64_t m_exposedPresentedGen = 0;
     QSize m_uploadedSize;
     QSize m_uploadedGainMapSize;
@@ -143,6 +139,7 @@ private:
     bool m_hdrOutputMode = true;
     int m_bgMode = 0;
     int m_inputColorSpace = 0;
+    bool m_grayscale = false;
 
     bool m_dragging = false;
     QPointF m_lastMousePos;

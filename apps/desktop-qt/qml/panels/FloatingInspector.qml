@@ -9,13 +9,11 @@ import MiaoPic
 Item {
     id: inspectorRoot
 
-    property bool pinnedMode: false
     property bool open: AppShellController.inspectorOpen
     property real externalReveal: -1
     property real externalSlideDistance: Theme.inspectorWidth + 12
     readonly property bool usingExternalReveal: inspectorRoot.externalReveal >= 0
     property int selectedCount: 0
-    property int selectedIndex: -1
     property string previewImageUrl: ""
     property string assetTitle: "未选中素材"
     property string assetDimensions: "—"
@@ -63,9 +61,10 @@ Item {
         ]
     }
 
-    function extraMetaRows(): var {
+    readonly property var cachedExtraMetaRows: {
         if (!inspectorRoot.hasDetail) return []
-        const d = inspectorRoot.detail, rows = []
+        const d = inspectorRoot.detail
+        const rows = []
         const hLbl = inspectorRoot.hdrLabels[d.hdrType ? String(d.hdrType) : ""] || ""
         if (hLbl.length > 0) rows.push({ k: "动态范围", v: hLbl })
         if (d.iccProfile && String(d.iccProfile).length > 0) rows.push({ k: "色彩配置", v: String(d.iccProfile) })
@@ -73,6 +72,8 @@ Item {
         if (d.absPath && String(d.absPath).length > 0) rows.push({ k: "文件路径", v: String(d.absPath) })
         return rows
     }
+
+    function extraMetaRows(): var { return inspectorRoot.cachedExtraMetaRows }
 
     implicitWidth: Theme.inspectorWidth
     width: Theme.inspectorWidth
@@ -112,7 +113,7 @@ Item {
 
         ColumnLayout {
             id: contentCol
-            width: inspFlick.width - (inspVBar.visible ? 10 : 0)
+            width: Math.max(0, inspFlick.width - 10)
             spacing: 10
 
             // 顶栏
@@ -226,7 +227,7 @@ Item {
                 InspectorTransferBar {
                     visible: inspectorRoot.hasDetail
                     assetId: inspectorRoot.detailId
-                    isOffline: inspectorRoot.detail.isOffline === true
+                    isOffline: inspectorRoot.hasDetail && inspectorRoot.detail.isOffline === true
                     onRequestOpenLightbox: inspectorRoot.requestOpenLightbox()
                 }
             }
@@ -319,10 +320,10 @@ Item {
 
             // 扩展路径 / 色彩配置 / HDR 明细
             ColumnLayout {
-                visible: inspectorRoot.extraMetaRows().length > 0
+                visible: inspectorRoot.cachedExtraMetaRows.length > 0
                 Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 5
                 Repeater {
-                    model: inspectorRoot.extraMetaRows()
+                    model: inspectorRoot.cachedExtraMetaRows
                     delegate: RowLayout {
                         id: extRow
                         required property var modelData

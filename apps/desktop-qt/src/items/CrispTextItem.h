@@ -2,9 +2,7 @@
 
 #include <QColor>
 #include <QFont>
-#include <QPointer>
 #include <QQuickItem>
-#include <QScreen>
 #include <QString>
 #include <QtQml/qqmlregistration.h>
 
@@ -14,8 +12,6 @@
 #include <vector>
 
 #include "rendering/CrispTextLayout.h"
-
-class QQuickWindow;
 
 namespace miaopic {
 
@@ -37,11 +33,6 @@ class CrispTextItem : public QQuickItem {
                    NOTIFY layoutOptionsChanged)
     Q_PROPERTY(int verticalAlignment READ verticalAlignment WRITE setVerticalAlignment
                    NOTIFY layoutOptionsChanged)
-
-    Q_PROPERTY(qreal contentWidth READ contentWidth NOTIFY contentMetricsChanged)
-    Q_PROPERTY(qreal contentHeight READ contentHeight NOTIFY contentMetricsChanged)
-    Q_PROPERTY(bool truncated READ truncated NOTIFY contentMetricsChanged)
-    Q_PROPERTY(int lineCount READ lineCount NOTIFY contentMetricsChanged)
 
 public:
     explicit CrispTextItem(QQuickItem* parent = nullptr);
@@ -74,11 +65,6 @@ public:
     [[nodiscard]] int verticalAlignment() const noexcept { return m_vAlign; }
     void setVerticalAlignment(int a) { setLayoutProp(m_vAlign, a, &CrispTextItem::layoutOptionsChanged, false); }
 
-    [[nodiscard]] qreal contentWidth() const noexcept { return m_contentWidth; }
-    [[nodiscard]] qreal contentHeight() const noexcept { return m_contentHeight; }
-    [[nodiscard]] bool truncated() const noexcept { return m_truncated; }
-    [[nodiscard]] int lineCount() const noexcept { return m_lineCount; }
-
     void handleAtlasReset();
 
 signals:
@@ -87,7 +73,6 @@ signals:
     void fontMetricsChanged();
     void fontChanged();
     void layoutOptionsChanged();
-    void contentMetricsChanged();
 
 protected:
     void componentComplete() override;
@@ -97,8 +82,6 @@ protected:
     QSGNode* updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* data) override;
 
 private slots:
-    void handleWindowChanged(QQuickWindow* window);
-    void handleDprMaybeChanged();
     void handleAsyncRebuildRequest();
 
 private:
@@ -113,12 +96,12 @@ private:
     [[nodiscard]] qreal resolveDpr() const;
     [[nodiscard]] bool isAtlasStale() const;
     bool syncDprMetrics();
+    void handleDprMaybeChanged();
     [[nodiscard]] CrispTextLayoutParams currentParams(qreal dpr) const;
     void scheduleRepaintIfVisible();
     void markLayoutDirty(bool metricsChanged);
     void updateImplicitMetrics();
     void rebuildGlyphGeometry();
-    void bindScreenSignals(QScreen* screen);
 
     QString m_text;
     QColor m_color = QColor(0x14, 0x14, 0x19);
@@ -132,11 +115,6 @@ private:
     int m_hAlign = Qt::AlignLeft;
     int m_vAlign = Qt::AlignVCenter;
 
-    qreal m_contentWidth = 0.0;
-    qreal m_contentHeight = 0.0;
-    bool m_truncated = false;
-    int m_lineCount = 0;
-
     qreal m_layoutDpr = 1.0;
     bool m_glyphsDirty = true;
     bool m_geometryUploadedDirty = true;
@@ -145,8 +123,6 @@ private:
     std::vector<CrispGlyphVertex> m_vertices;
 
     std::atomic<bool> m_asyncRebuildPending{false};
-    QPointer<QQuickWindow> m_connectedWindow;
-    QPointer<QScreen> m_connectedScreen;
 };
 
 }  // namespace miaopic

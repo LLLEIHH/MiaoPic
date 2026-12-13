@@ -9,6 +9,7 @@ Item {
     id: hueBar
 
     property Item backdropSource: null
+    property bool scrollThrottled: false
 
     signal colorChosen(string colorToken)
     signal clearRequested()
@@ -19,6 +20,7 @@ Item {
     GlassSurface {
         anchors.fill: parent
         backdropSource: hueBar.backdropSource
+        throttleActive: hueBar.scrollThrottled
         tintColor: Theme.glassHud
         borderColor: Theme.borderHud
         cornerRadius: Theme.radiusSearch

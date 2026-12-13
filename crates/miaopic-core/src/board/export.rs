@@ -48,7 +48,26 @@ pub fn export_mboard(
     include_originals: bool,
 ) -> MiaoResult<MboardExportOutcome> {
     let (board, nodes) = load_board(conn, board_id)?;
+    export_mboard_from_loaded(board, nodes, output_path, include_originals)
+}
 
+/// 连接池版本：短 RO 读取白板与节点元数据 → 释放池锁 → 锁外执行全部 ZIP 流式打包与原图复制。
+pub fn export_mboard_pooled(
+    db_path: &Path,
+    board_id: &str,
+    output_path: &Path,
+    include_originals: bool,
+) -> MiaoResult<MboardExportOutcome> {
+    let (board, nodes) = crate::db::pool::with_ro(db_path, |db| load_board(db.conn(), board_id))?;
+    export_mboard_from_loaded(board, nodes, output_path, include_originals)
+}
+
+fn export_mboard_from_loaded(
+    board: BoardMeta,
+    nodes: Vec<BoardNode>,
+    output_path: &Path,
+    include_originals: bool,
+) -> MiaoResult<MboardExportOutcome> {
     if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .map_err(|e| io_err(&format!("创建导出目录 {} 失败", parent.display()), e))?;
@@ -56,6 +75,8 @@ pub fn export_mboard(
 
     let mut bundled_files: Vec<(String, PathBuf)> = Vec::new();
     let mut seen_assets: HashSet<String> = HashSet::new();
+    let mut failed_assets: HashSet<String> = HashSet::new();
+    let mut seen_missing_names: HashSet<String> = HashSet::new();
     let mut missing_assets: Vec<String> = Vec::new();
     let mut manifest_nodes = Vec::with_capacity(nodes.len());
 
@@ -67,14 +88,17 @@ pub fn export_mboard(
                 let rel = if ext.is_empty() { format!("assets/{aid}") } else { format!("assets/{aid}.{ext}") };
                 if seen_assets.contains(aid) {
                     bundled_path = Some(rel);
-                } else {
+                } else if !failed_assets.contains(aid) {
                     let src = Path::new(&asset_ref.abs_path);
                     if src.is_file() && File::open(src).is_ok() {
                         seen_assets.insert(aid.clone());
                         bundled_files.push((rel.clone(), src.to_path_buf()));
                         bundled_path = Some(rel);
                     } else {
-                        missing_assets.push(asset_ref.file_name.clone());
+                        failed_assets.insert(aid.clone());
+                        if seen_missing_names.insert(asset_ref.file_name.clone()) {
+                            missing_assets.push(asset_ref.file_name.clone());
+                        }
                     }
                 }
             }
@@ -188,10 +212,10 @@ impl<W: Write> ZipStoreWriter<W> {
         Ok(())
     }
 
-    /// 64 KB 两遍只读流式归档（第一遍算 CRC-32 与精确长度，第二遍严格按该长度直拷）。
+    /// 64 KB 两遍只读流式归档（第一遍 SIMD CRC-32 算校验与精确长度，第二遍严格按该长度直拷）。
     fn add_file_stream(&mut self, name: &str, path: &Path) -> MiaoResult<()> {
         let mut buf = vec![0u8; 64 * 1024];
-        let mut crc_state = 0xFFFF_FFFFu32;
+        let mut crc = flate2::Crc::new();
         let mut total_len = 0u64;
         {
             let mut f = File::open(path)
@@ -200,28 +224,50 @@ impl<W: Write> ZipStoreWriter<W> {
                 let n = f
                     .read(&mut buf)
                     .map_err(|e| io_err(&format!("读取原图 {} 失败", path.display()), e))?;
-                if n == 0 { break; }
-                crc_state = crc32_update(crc_state, &buf[..n]);
+                if n == 0 {
+                    break;
+                }
+                crc.update(&buf[..n]);
                 total_len = total_len.saturating_add(n as u64);
             }
         }
+        let expected_crc = crc.sum();
         let size = u32::try_from(total_len)
             .map_err(|_| MiaoError::Unknown(format!("归档条目过大（超过 4GB）: {name}")))?;
-        let entry = self.write_local_header(name, !crc_state, size)?;
+        let entry = self.write_local_header(name, expected_crc, size)?;
 
         let mut f = File::open(path)
             .map_err(|e| io_err(&format!("重新打开原图 {} 失败", path.display()), e))?;
-        let mut remaining = total_len;
-        while remaining > 0 {
-            let chunk = (remaining as usize).min(buf.len());
+        let mut pass2_crc = flate2::Crc::new();
+        let mut pass2_len = 0u64;
+        loop {
             let n = f
-                .read(&mut buf[..chunk])
+                .read(&mut buf)
                 .map_err(|e| io_err(&format!("流式读取原图 {} 失败", path.display()), e))?;
             if n == 0 {
-                return Err(MiaoError::Unknown(format!("导出期间源文件被截断: {}", path.display())));
+                break;
             }
+            pass2_len = pass2_len.saturating_add(n as u64);
+            if pass2_len > total_len {
+                return Err(MiaoError::Unknown(format!(
+                    "导出期间源文件大小发生增长（预期 {total_len} 字节）: {}",
+                    path.display()
+                )));
+            }
+            pass2_crc.update(&buf[..n]);
             self.write_all_counted(&buf[..n])?;
-            remaining -= n as u64;
+        }
+        if pass2_len != total_len {
+            return Err(MiaoError::Unknown(format!(
+                "导出期间源文件被截断（预期 {total_len} 字节，实际 {pass2_len} 字节）: {}",
+                path.display()
+            )));
+        }
+        if pass2_crc.sum() != expected_crc {
+            return Err(MiaoError::Unknown(format!(
+                "导出期间源文件发生并发修改（CRC32 校验不匹配）: {}",
+                path.display()
+            )));
         }
         self.entries.push(entry);
         Ok(())
@@ -281,17 +327,9 @@ fn io_err(ctx: &str, e: std::io::Error) -> MiaoError {
     }
 }
 
-/// 标准 IEEE 802.3 CRC-32（多项式 `0xEDB88320`）。
+/// 标准 IEEE 802.3 CRC-32（由 `flate2::Crc` SIMD/查表加速）。
 pub(crate) fn crc32_ieee(data: &[u8]) -> u32 {
-    !crc32_update(0xFFFF_FFFFu32, data)
-}
-
-fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
-        }
-    }
-    crc
+    let mut crc = flate2::Crc::new();
+    crc.update(data);
+    crc.sum()
 }

@@ -131,7 +131,7 @@ unsafe fn validated_ratio_slice<'a>(
             format!("layout count={count} 超出安全上限 {MAX_LAYOUT_INPUT_COUNT}"),
         )));
     }
-    if !(aspect_ratios as usize).is_multiple_of(std::mem::align_of::<f64>()) {
+    if (aspect_ratios as usize) % std::mem::align_of::<f64>() != 0 {
         return Err(MiaoFfiLayoutView::from_error(MiaoFfiResult::err(
             MiaoFfiErrorCode::InvalidArgs,
             "aspect_ratios 指针未按 8 字节对齐",

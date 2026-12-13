@@ -2,6 +2,7 @@
 
 #include <QHash>
 #include <QObject>
+#include <QPair>
 #include <QQmlEngine>
 #include <QSet>
 #include <QString>
@@ -9,6 +10,7 @@
 #include <QUrl>
 #include <QVariantList>
 #include <QVariantMap>
+#include <QVector>
 
 #include <cstdint>
 
@@ -42,7 +44,6 @@ class PluginController : public QObject {
     Q_PROPERTY(bool importing READ importing NOTIFY importingChanged)
     Q_PROPERTY(QString lastSummary READ lastSummary NOTIFY lastSummaryChanged)
     Q_PROPERTY(QString officialPluginsDir READ officialPluginsDir CONSTANT)
-    Q_PROPERTY(QString userPluginsDir READ userPluginsDir NOTIFY pluginsChanged)
 
 public:
     explicit PluginController(QObject* parent);
@@ -51,22 +52,23 @@ public:
     MIAOPIC_QML_SINGLETON(PluginController);
 
     void initialize(EngineController* engineCtrl, LibraryController* libraryCtrl,
-                    OrganizeController* organizeCtrl, AppShellController* shellCtrl);
+                    OrganizeController* organizeCtrl, AppShellController* shellCtrl,
+                    const QString& customConfigDir = QString());
 
     /// 测试或外部环境可覆写插件目录与 Sidecar 二进制搜索目录。
     void setSearchDirs(const QStringList& officialDirs, const QStringList& userDirs,
                        const QStringList& binDirs);
 
     Q_INVOKABLE void refreshPlugins();
-    Q_INVOKABLE void loadAssetMeta(const QString& assetId);
-    Q_INVOKABLE void clearAssetMeta();
+    void loadAssetMeta(const QString& assetId);
+    void clearAssetMeta();
     Q_INVOKABLE void runAction(const QString& pluginId, const QString& actionId,
                                const QStringList& assetIds,
                                const QVariantMap& options = QVariantMap(),
                                const QString& placement = QString());
     Q_INVOKABLE void cancelRunningAction();
     Q_INVOKABLE void setPluginEnabled(const QString& pluginId, bool enabled);
-    Q_INVOKABLE void refreshL3Codecs();
+    void refreshL3Codecs();
     Q_INVOKABLE void openL3CodecsDir();
     Q_INVOKABLE void cleanupPluginData(const QString& pluginId);
 
@@ -100,7 +102,6 @@ public:
     [[nodiscard]] bool importing() const noexcept { return m_importing; }
     [[nodiscard]] QString lastSummary() const { return m_lastSummary; }
     [[nodiscard]] QString officialPluginsDir() const { return m_officialPluginsDir; }
-    [[nodiscard]] QString userPluginsDir() const { return m_userPluginsDir; }
 
 signals:
     void pluginsChanged();
@@ -121,10 +122,14 @@ signals:
 
 private:
     void resolveDefaultDirs();
+    [[nodiscard]] QString pluginStateFilePath() const { return m_stateFilePath; }
+    void refreshPluginsInternal(bool includeL3);
     void loadDisabledIds();
     void saveDisabledIds() const;
     void rebuildActionLists();
     void setRunning(bool value, const QString& pluginId = QString());
+    void removeRunningRequest(uint64_t reqId);
+    void cancelAllRunningActionsSilent();
     void setImporting(bool value);
     void showToast(const QString& text, const QString& tone = QStringLiteral("info"));
     [[nodiscard]] QString currentDbPath() const;
@@ -141,6 +146,7 @@ private:
     OrganizeController* m_organize = nullptr;
     AppShellController* m_shell = nullptr;
 
+    QString m_stateFilePath;
     QString m_officialPluginsDir;
     QString m_userPluginsDir;
     QStringList m_officialDirs;
@@ -162,7 +168,10 @@ private:
     QString m_metaAssetId;
     uint64_t m_listReqSeq = 0;
     uint64_t m_metaReqSeq = 0;
-    uint64_t m_runningReqId = 0;
+    uint64_t m_l3Seq = 0;
+    QString m_lastListDbKey;
+    uint64_t m_lastListEpoch = 0;
+    QVector<QPair<uint64_t, QString>> m_runningRequests;
     bool m_running = false;
     QString m_runningPluginId;
     bool m_importing = false;

@@ -26,7 +26,7 @@ layout(std140, binding = 0) uniform buf {
     vec4 gainMapMax;     // xyz = max log2 gain, w = hdrCapacityMax (log2)
     vec4 gainMapGamma;   // xyz = gamma
     vec4 gainMapOffsetSdr;
-    vec4 gainMapOffsetHdr;
+    vec4 gainMapOffsetHdr; // xyz = offsetHdr, w = grayscale (0.0=彩色, 1.0=黑白灰度)
 };
 
 layout(binding = 1) uniform sampler2D hdrTex;
@@ -170,6 +170,13 @@ vec3 sampleDisplayLut(vec3 linearP3) {
     return texture(displayLut, coord).rgb;
 }
 
+vec3 applyGrayscale(vec3 c) {
+    float gs = clamp(gainMapOffsetHdr.w, 0.0, 1.0);
+    if (gs <= 0.001) return c;
+    float lum = max(dot(c, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+    return mix(c, vec3(lum), gs);
+}
+
 void main() {
     if (hdrOutputMode == 2) {
         fragColor = solidColor;
@@ -223,6 +230,7 @@ void main() {
                                    ? rawRgb
                                    : (REC709_TO_P3 * mapped709))
             : mapped709;
+        outLin = applyGrayscale(outLin);
         fragColor = vec4(outLin * max(sdrScale, 1.0) * alpha, alpha);
         return;
     }
@@ -240,9 +248,11 @@ void main() {
         vec3 p3Lin = (mode >= 1 && mode <= 3)
             ? (REC709_TO_P3 * applyExplicitToneMap(mode, rgb709, rgb709))
             : (preserveP3Direct ? rawRgb : (REC709_TO_P3 * rgb709));
-        fragColor = vec4(sampleDisplayLut(p3Lin) * alpha, alpha);
+        vec3 outRgb = applyGrayscale(sampleDisplayLut(p3Lin));
+        fragColor = vec4(outRgb * alpha, alpha);
         return;
     }
-    vec3 mapped = applyExplicitToneMap(mode, rgb709, clamp(softGamutCompress(rgb709), 0.0, 1.0));
+    vec3 mapped = applyGrayscale(
+        applyExplicitToneMap(mode, rgb709, clamp(softGamutCompress(rgb709), 0.0, 1.0)));
     fragColor = vec4(linearToSrgb(mapped) * alpha, alpha);
 }

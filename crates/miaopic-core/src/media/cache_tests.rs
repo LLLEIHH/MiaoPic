@@ -263,3 +263,48 @@ fn concurrent_writes_do_not_corrupt() {
     assert_eq!(got.len(), 4096, "并发写入导致文件损坏");
     assert!(got.iter().all(|&b| b == 7));
 }
+
+// ---------- previews/ 独立 LRU 配额淘汰 ----------
+
+#[test]
+fn previews_eviction_removes_oldest_mtime_down_to_watermark() {
+    use std::time::{Duration, SystemTime};
+
+    let (_tmp, s) = store();
+    // 写入 1 个 thumb 文件，确保 previews 淘汰不会波及 thumbs/
+    let thumb_h = hash(200);
+    s.write(CacheKind::Thumb, &thumb_h, &[9u8; 500]).unwrap();
+
+    let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let mut hashes = Vec::new();
+    for i in 0..5u8 {
+        let h = hash(100 + i);
+        let p = s.write(CacheKind::Preview, &h, &[i; 300]).unwrap();
+        let mtime = base + Duration::from_secs(u64::from(i) * 60);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        hashes.push(h);
+    }
+    assert_eq!(s.stats(CacheKind::Preview).unwrap().total_bytes, 1500);
+
+    // 未超配额时不淘汰
+    let (ev0, freed0) = s.evict_previews_to_quota(2000, 1200).unwrap();
+    assert_eq!((ev0, freed0), (0, 0));
+
+    // 配额 1000B，水位 600B -> 应按最旧 mtime 顺序淘汰前 3 个（900B），保留最新 2 个（600B）
+    let (evicted, freed) = s.evict_previews_to_quota(1000, 600).unwrap();
+    assert_eq!(evicted, 3);
+    assert_eq!(freed, 900);
+    for h in &hashes[..3] {
+        assert!(!s.contains(CacheKind::Preview, h), "最旧的 preview 应已被淘汰");
+    }
+    for h in &hashes[3..] {
+        assert!(s.contains(CacheKind::Preview, h), "较新的 preview 应保留");
+    }
+    assert_eq!(s.stats(CacheKind::Preview).unwrap().total_bytes, 600);
+    assert!(s.contains(CacheKind::Thumb, &thumb_h), "thumbs/ 目录不得受 previews 淘汰影响");
+}

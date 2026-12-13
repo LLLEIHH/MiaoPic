@@ -99,40 +99,33 @@ fn resize_preserves_color_in_interior() {
 }
 
 #[test]
-fn resize_mode_fit_uses_default_edge() {
-    let src = solid(2000, 1000, [0, 0, 0, 255]);
-    let out = resize(&src, ResizeMode::Fit).unwrap();
+fn fit_and_resize_scales_down_and_keeps_small_images() {
+    let big = solid(2000, 1000, [0, 0, 0, 255]);
+    let out = fit_and_resize(big, DEFAULT_THUMB_MAX_EDGE).unwrap();
     assert_eq!(out.width, DEFAULT_THUMB_MAX_EDGE);
     assert_eq!(out.height, DEFAULT_THUMB_MAX_EDGE / 2);
-}
 
-#[test]
-fn resize_mode_exact_honors_target() {
-    let src = solid(100, 100, [0, 0, 0, 255]);
-    let out = resize(&src, ResizeMode::Exact { width: 33, height: 77 }).unwrap();
-    assert_eq!((out.width, out.height), (33, 77));
-}
-
-#[test]
-fn resize_mode_exact_rejects_zero() {
-    let src = solid(10, 10, [0, 0, 0, 255]);
-    let err = resize(&src, ResizeMode::Exact { width: 0, height: 5 }).unwrap_err();
-    assert_eq!(err.code(), crate::error::ERR_INVALID_ARGS);
+    let small = solid(100, 80, [1, 2, 3, 255]);
+    let kept = fit_and_resize(small, DEFAULT_THUMB_MAX_EDGE).unwrap();
+    assert_eq!((kept.width, kept.height), (100, 80));
 }
 
 // ---------- WebP 编码 ----------
+
+fn has_webp_header(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
+}
 
 #[test]
 fn encodes_valid_webp() {
     let img = solid(64, 64, [255, 85, 0, 255]);
     let webp = encode_webp(&img, 82);
     assert!(!webp.is_empty());
-    assert!(is_valid_webp(&webp), "编码结果必须是合法 WebP 容器");
+    assert!(has_webp_header(&webp), "编码结果必须是合法 WebP 容器");
 }
 
 #[test]
 fn webp_quality_affects_size() {
-    // 用渐变图，纯色图质量差异不明显
     let mut buf = Vec::with_capacity(256 * 256 * 4);
     for y in 0..256u32 {
         for x in 0..256u32 {
@@ -154,71 +147,42 @@ fn webp_quality_affects_size() {
 #[test]
 fn webp_quality_is_clamped_not_rejected() {
     let img = solid(16, 16, [1, 2, 3, 255]);
-    // 0 与 101 都应被钳制而非 panic
-    assert!(is_valid_webp(&encode_webp(&img, 0)));
-    assert!(is_valid_webp(&encode_webp(&img, 101)));
+    assert!(has_webp_header(&encode_webp(&img, 0)));
+    assert!(has_webp_header(&encode_webp(&img, 101)));
 }
 
 #[test]
 fn webp_preserves_alpha() {
     let img = solid(32, 32, [255, 0, 0, 128]);
     let webp = encode_webp(&img, 90);
-    assert!(is_valid_webp(&webp));
+    assert!(has_webp_header(&webp));
 
-    // 用 webp crate 解回来验证 alpha 保留
     let decoded = webp::Decoder::new(&webp)
         .decode()
         .expect("应能解码自己编码的 WebP");
     let rgba = decoded.to_image();
     assert_eq!(rgba.width(), 32);
     assert_eq!(rgba.height(), 32);
-    // alpha 允许有损偏差
     let a = rgba.to_rgba8().as_raw()[3];
     assert!((a as i32 - 128).abs() < 20, "alpha 应接近 128，实际 {a}");
 }
 
-// ---------- 组合：make_webp ----------
-
 #[test]
-fn make_webp_scales_and_encodes() {
-    let src = solid(1600, 900, [200, 100, 50, 255]);
-    let (bytes, w, h) = make_webp(&src, 400, 82).unwrap();
-
-    assert!(is_valid_webp(&bytes));
-    assert_eq!(w, 400);
-    assert_eq!(h, 225, "900 * 400 / 1600 = 225");
+fn resize_then_encode_scales_and_handles_transparency() {
+    let big = solid(1600, 900, [200, 100, 50, 255]);
+    let resized = fit_and_resize(big, 400).unwrap();
+    assert_eq!((resized.width, resized.height), (400, 225));
+    let bytes = encode_webp(&resized, 82);
+    assert!(has_webp_header(&bytes));
     assert!(bytes.len() < 10_000, "纯色图应压缩得很小");
-}
 
-#[test]
-fn make_webp_keeps_small_image_size() {
-    let src = solid(100, 80, [1, 2, 3, 255]);
-    let (bytes, w, h) = make_webp(&src, 400, 82).unwrap();
-    assert_eq!((w, h), (100, 80), "小图不应被放大");
-    assert!(is_valid_webp(&bytes));
-}
-
-#[test]
-fn is_valid_webp_rejects_other_formats() {
-    assert!(!is_valid_webp(b""));
-    assert!(!is_valid_webp(b"RIFF"));
-    assert!(!is_valid_webp(b"\x89PNG\r\n\x1a\n............"));
-    // RIFF 但不是 WEBP（如 WAV）
-    let mut wav = b"RIFF\0\0\0\0WAVE".to_vec();
-    wav.extend_from_slice(&[0u8; 8]);
-    assert!(!is_valid_webp(&wav));
-}
-
-#[test]
-fn resize_then_encode_handles_transparency() {
     let mut buf = Vec::with_capacity(100 * 100 * 4);
     for i in 0..(100 * 100) {
-        // 渐变的 alpha
         let a = (i % 256) as u8;
         buf.extend_from_slice(&[255, 0, 0, a]);
     }
     let img = DecodedImage::new(100, 100, buf).unwrap();
-    let (bytes, w, h) = make_webp(&img, 50, 90).unwrap();
-    assert_eq!((w, h), (50, 50));
-    assert!(is_valid_webp(&bytes));
+    let scaled = fit_and_resize(img, 50).unwrap();
+    assert_eq!((scaled.width, scaled.height), (50, 50));
+    assert!(has_webp_header(&encode_webp(&scaled, 90)));
 }

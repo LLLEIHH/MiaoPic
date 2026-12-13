@@ -16,6 +16,8 @@ Item {
     property var heroRect: null
     property bool pendingOpenReveal: false
     property var standaloneMeta: null
+    property string trackedAssetId: ""
+    property int snapshotRev: 0
 
     // 视图交互状态
     property real zoomScale: 1.0
@@ -41,11 +43,13 @@ Item {
     property int hdrToneMapMode: 0
     property bool rawLinearDevelop: false
 
+    readonly property bool standaloneMode: lightbox.standaloneMeta !== null
     readonly property bool activeDisplay: lightbox.open || lightbox.closing
-    readonly property int totalCount: lightbox.standaloneMeta !== null ? 1 : LibraryController.currentAssetCount
+    readonly property int totalCount: lightbox.standaloneMode ? 1 : LibraryController.currentAssetCount
     readonly property var currentMeta: {
+        const _rev = lightbox.snapshotRev
         if (!lightbox.activeDisplay) return ({})
-        if (lightbox.standaloneMeta !== null) return lightbox.standaloneMeta
+        if (lightbox.standaloneMode) return lightbox.standaloneMeta
         if (lightbox.currentIndex >= 0 && lightbox.currentIndex < LibraryController.currentAssetCount) {
             return LibraryController.assetAt(lightbox.currentIndex)
         }
@@ -97,8 +101,11 @@ Item {
         || lightbox.animActiveShowing
 
     readonly property real inspectorReserve: AppShellController.inspectorOpen ? Theme.inspectorWidth : 0
+    // 原生 HDR 子视口底部固定预留底栏安全区（与 barVisible 解耦），杜绝 1.8s 闲置淡隐/鼠标移动反复重建 DXGI SwapChain 且绝不遮挡底栏
+    readonly property real hdrBottomReserve: lightbox.useHdrGpuPipeline ? 116 : 0
+    readonly property real stageCenterY: (stageArea.height - lightbox.hdrBottomReserve) * 0.5
     readonly property real availW: Math.max(120, stageArea.width - inspectorReserve - 32)
-    readonly property real availH: Math.max(120, stageArea.height - (lightbox.filmstripOpen ? 168 : 124))
+    readonly property real availH: Math.max(120, stageArea.height - (lightbox.filmstripOpen ? 168 : (lightbox.useHdrGpuPipeline ? 132 : 124)))
     readonly property real aspect: (naturalW > 0 && naturalH > 0) ? (naturalW / naturalH) : 1.0
     readonly property real fittedW: (availW / availH > aspect) ? (availH * aspect) : availW
     readonly property real fittedH: (availW / availH > aspect) ? availH : (availW / aspect)
@@ -111,7 +118,7 @@ Item {
     readonly property real targetFrameW: lightbox.fittedW * lightbox.zoomScale
     readonly property real targetFrameH: lightbox.fittedH * lightbox.zoomScale
     readonly property real targetFrameX: (stageArea.width - lightbox.inspectorReserve - lightbox.targetFrameW) * 0.5 + lightbox.panX
-    readonly property real targetFrameY: (stageArea.height - lightbox.targetFrameH) * 0.5 + lightbox.panY
+    readonly property real targetFrameY: lightbox.stageCenterY - lightbox.targetFrameH * 0.5 + lightbox.panY
     readonly property real targetFrameCx: lightbox.targetFrameX + lightbox.targetFrameW * 0.5
     readonly property real targetFrameCy: lightbox.targetFrameY + lightbox.targetFrameH * 0.5
     readonly property real heroStartCx: lightbox.hasHeroRect
@@ -133,7 +140,6 @@ Item {
 
     signal requestClose()
     signal closeFinished()
-    signal closedAtIndex(int index)
 
     function startOpenReveal(): void {
         if (!lightbox.open || !lightbox.pendingOpenReveal) return
@@ -145,7 +151,6 @@ Item {
 
     function finishCloseTeardown(): void {
         if (lightbox.open) return
-        const landed = lightbox.currentIndex
         lightbox.closing = false
         lightbox.revealProgress = 0.0
         lightbox.heroRect = null
@@ -159,7 +164,7 @@ Item {
         lightbox.debouncedPreviewUrl = ""
         lightbox.currentIndex = -1
         lightbox.standaloneMeta = null
-        lightbox.closedAtIndex(landed)
+        lightbox.trackedAssetId = ""
         lightbox.closeFinished()
     }
 
@@ -191,26 +196,22 @@ Item {
         } else slideshowTimer.stop()
     }
 
-    function openAt(index: int, sourceRect: var): void {
-        if (LibraryController.currentAssetCount <= 0) return
-        lightbox.standaloneMeta = null
-        const clamped = Math.max(0, Math.min(LibraryController.currentAssetCount - 1, index))
-        if (lightbox.open && clamped === lightbox.currentIndex) { lightbox.wakeChrome(); return }
+    function resetSessionForOpen(targetIndex: int, standalone: var, sourceRect: var, clearStage: bool, preloadNeighbors: bool): void {
         openAnim.stop(); closeAnim.stop(); revealFallbackTimer.stop(); previewRetryTimer.stop()
-        const sameAsPrevious = (lightbox.closing && clamped === lightbox.currentIndex)
         lightbox.closing = false
         lightbox.heroRect = (sourceRect !== undefined && sourceRect !== null) ? sourceRect : null
         lightbox.revealProgress = 0.0
         lightbox.previewRetryCount = 0
-        if (!sameAsPrevious) {
+        if (clearStage) {
             hdrStageItem.prepareForSwitch()
             tiledStageItem.prepareForSwitch()
             animStageItem.prepareForSwitch()
             thumbImg.loadedSource = ""
             previewImg.loadedSource = ""
             lightbox.debouncedPreviewUrl = ""
-            lightbox.currentIndex = clamped
+            lightbox.currentIndex = targetIndex
         }
+        lightbox.standaloneMeta = standalone
         lightbox.resetFit()
         lightbox.mirrorX = false; lightbox.mirrorY = false; lightbox.rotationDeg = 0
         lightbox.grayscaleMode = false; lightbox.eyedropperMode = false; lightbox.annotateMode = false; lightbox.slideshowActive = false
@@ -218,47 +219,30 @@ Item {
         lightbox.hdrExposureEv = 0.0; lightbox.hdrToneMapMode = 0; lightbox.rawLinearDevelop = false
         lightbox.pendingOpenReveal = true
         lightbox.open = true
+        lightbox.trackedAssetId = lightbox.currentAssetId
         lightbox.wakeChrome()
         previewDebounceTimer.stop()
         lightbox.previewFromRamCache = TransferController.hasCachedPreview(lightbox.currentAssetId)
         lightbox.debouncedPreviewUrl = lightbox.currentPreviewUrl
-        preloadTimer.restart()
+        if (preloadNeighbors) preloadTimer.restart()
         OrganizeController.loadAssetDetail(lightbox.currentAssetId)
         StudioController.loadAnnotations(lightbox.currentAssetId)
         if (lightbox.firstFrameReady) lightbox.startOpenReveal()
         else revealFallbackTimer.restart()
     }
 
+    function openAt(index: int, sourceRect: var): void {
+        if (LibraryController.currentAssetCount <= 0) return
+        lightbox.standaloneMeta = null
+        const clamped = Math.max(0, Math.min(LibraryController.currentAssetCount - 1, index))
+        if (lightbox.open && clamped === lightbox.currentIndex) { lightbox.wakeChrome(); return }
+        const sameAsPrevious = (lightbox.closing && clamped === lightbox.currentIndex)
+        lightbox.resetSessionForOpen(clamped, null, sourceRect, !sameAsPrevious, true)
+    }
+
     function openStandalone(meta: var): void {
         if (!meta || !meta.id || String(meta.id).length === 0) return
-        openAnim.stop(); closeAnim.stop(); revealFallbackTimer.stop(); previewRetryTimer.stop()
-        lightbox.closing = false
-        lightbox.heroRect = null
-        lightbox.revealProgress = 0.0
-        lightbox.previewRetryCount = 0
-        hdrStageItem.prepareForSwitch()
-        tiledStageItem.prepareForSwitch()
-        animStageItem.prepareForSwitch()
-        thumbImg.loadedSource = ""
-        previewImg.loadedSource = ""
-        lightbox.debouncedPreviewUrl = ""
-        lightbox.currentIndex = -1
-        lightbox.standaloneMeta = meta
-        lightbox.resetFit()
-        lightbox.mirrorX = false; lightbox.mirrorY = false; lightbox.rotationDeg = 0
-        lightbox.grayscaleMode = false; lightbox.eyedropperMode = false; lightbox.annotateMode = false; lightbox.slideshowActive = false
-        lightbox.bgMode = ({ dark: 0, mid: 1, light: 2, checker: 3 })[AppShellController.lightboxDefaultBg] ?? (Theme.isDark ? 0 : 2)
-        lightbox.hdrExposureEv = 0.0; lightbox.hdrToneMapMode = 0; lightbox.rawLinearDevelop = false
-        lightbox.pendingOpenReveal = true
-        lightbox.open = true
-        lightbox.wakeChrome()
-        previewDebounceTimer.stop()
-        lightbox.previewFromRamCache = TransferController.hasCachedPreview(lightbox.currentAssetId)
-        lightbox.debouncedPreviewUrl = lightbox.currentPreviewUrl
-        OrganizeController.loadAssetDetail(lightbox.currentAssetId)
-        StudioController.loadAnnotations(lightbox.currentAssetId)
-        if (lightbox.firstFrameReady) lightbox.startOpenReveal()
-        else revealFallbackTimer.restart()
+        lightbox.resetSessionForOpen(-1, meta, null, true, false)
     }
 
     function close(targetRect: var): void {
@@ -303,6 +287,7 @@ Item {
         previewImg.loadedSource = ""
         lightbox.debouncedPreviewUrl = ""
         lightbox.currentIndex = clamped
+        lightbox.trackedAssetId = lightbox.currentAssetId
         lightbox.hdrExposureEv = 0.0; lightbox.rawLinearDevelop = false
         if (!lightbox.lockZoom) lightbox.resetFit()
         if (TransferController.hasCachedPreview(lightbox.currentAssetId)) {
@@ -320,7 +305,7 @@ Item {
         if (Math.abs(nextScale - oldScale) < 0.0005) return
         const r = nextScale / oldScale - 1.0
         lightbox.panX -= (cursorX - (stageArea.width - lightbox.inspectorReserve) * 0.5 - lightbox.panX) * r
-        lightbox.panY -= (cursorY - stageArea.height * 0.5 - lightbox.panY) * r
+        lightbox.panY -= (cursorY - lightbox.stageCenterY - lightbox.panY) * r
         lightbox.zoomScale = nextScale
         if (nextScale <= 1.01) { lightbox.panX = 0.0; lightbox.panY = 0.0 }
     }
@@ -328,9 +313,34 @@ Item {
     Connections {
         target: LibraryController
         function onSnapshotChanged(): void {
+            lightbox.snapshotRev += 1
             if (!lightbox.open) return
-            if (LibraryController.currentAssetCount <= 0) lightbox.close(null)
-            else if (lightbox.currentIndex >= LibraryController.currentAssetCount) lightbox.goTo(LibraryController.currentAssetCount - 1)
+            if (lightbox.standaloneMode) return
+            if (LibraryController.currentAssetCount <= 0) {
+                hdrStageItem.prepareForSwitch()
+                tiledStageItem.prepareForSwitch()
+                animStageItem.prepareForSwitch()
+                lightbox.close(null)
+                return
+            }
+            const prevId = lightbox.trackedAssetId
+            if (prevId.length > 0) {
+                const foundIdx = LibraryController.indexForAssetId(prevId)
+                if (foundIdx >= 0) {
+                    if (foundIdx !== lightbox.currentIndex) {
+                        lightbox.currentIndex = foundIdx
+                    }
+                    return
+                }
+                hdrStageItem.prepareForSwitch()
+                tiledStageItem.prepareForSwitch()
+                animStageItem.prepareForSwitch()
+                lightbox.close(null)
+                return
+            }
+            if (lightbox.currentIndex >= LibraryController.currentAssetCount) {
+                lightbox.goTo(LibraryController.currentAssetCount - 1)
+            }
         }
     }
 
@@ -458,6 +468,7 @@ Item {
                     && !(lightbox.useTiledPipeline && tiledStageItem.status === "ready")
                     && !lightbox.animActiveShowing
                     && !(lightbox.usePreviewImgPipeline && previewImg.readyForCurrent)
+                    && !lightbox.grayscaleMode
                 source: lightbox.activeDisplay ? lightbox.currentThumbUrl : ""
                 onSourceChanged: if (source.toString() !== loadedSource) loadedSource = ""
                 onStatusChanged: loadedSource = (status === Image.Ready) ? source.toString() : ""
@@ -494,16 +505,8 @@ Item {
                 anchors.fill: parent
                 active: lightbox.useAnimPipeline
                 sourcePath: lightbox.useAnimPipeline ? lightbox.currentAbsPath : ""
-                visible: lightbox.animActiveShowing && !lightbox.grayscaleMode
-            }
-
-            // 非灰阶态断开 source 避免强制为 2560px 原图分配 26MB 离屏 FBO
-            MultiEffect {
-                id: grayscaleEffect
-                anchors.fill: previewImg
-                visible: lightbox.grayscaleMode && lightbox.usePreviewImgPipeline && previewImg.readyForCurrent
-                source: grayscaleEffect.visible ? previewImg : null
-                saturation: -1.0
+                grayscale: lightbox.grayscaleMode
+                visible: lightbox.animActiveShowing
             }
 
             TiledImageItem {
@@ -513,13 +516,54 @@ Item {
                 sourcePath: lightbox.useTiledPipeline ? lightbox.currentAbsPath : ""
                 naturalWidth: lightbox.naturalW
                 naturalHeight: lightbox.naturalH
-                visibleRect: Qt.rect(
-                    Math.max(0, -lightbox.targetFrameX),
-                    Math.max(0, -lightbox.targetFrameY),
-                    Math.max(0, Math.min(lightbox.targetFrameW, stageArea.width - lightbox.inspectorReserve - lightbox.targetFrameX) - Math.max(0, -lightbox.targetFrameX)),
-                    Math.max(0, Math.min(lightbox.targetFrameH, stageArea.height - lightbox.targetFrameY) - Math.max(0, -lightbox.targetFrameY))
-                )
+                grayscale: lightbox.grayscaleMode
+                visibleRect: {
+                    const fw = lightbox.targetFrameW
+                    const fh = lightbox.targetFrameH
+                    if (fw <= 1 || fh <= 1) return Qt.rect(0, 0, 0, 0)
+                    const vpW = Math.max(0, stageArea.width - lightbox.inspectorReserve)
+                    const vpH = Math.max(0, stageArea.height)
+                    const cx = lightbox.targetFrameCx
+                    const cy = lightbox.targetFrameCy
+                    const rot = ((lightbox.rotationDeg % 360) + 360) % 360
+                    const mapCorner = (sx, sy) => {
+                        const ox = sx - cx
+                        const oy = sy - cy
+                        let rx = ox, ry = oy
+                        if (rot === 90) { rx = oy; ry = -ox }
+                        else if (rot === 180) { rx = -ox; ry = -oy }
+                        else if (rot === 270) { rx = -oy; ry = ox }
+                        const lx = (lightbox.mirrorX ? -rx : rx) + fw * 0.5
+                        const ly = (lightbox.mirrorY ? -ry : ry) + fh * 0.5
+                        return [lx, ly]
+                    }
+                    const c0 = mapCorner(0, 0)
+                    const c1 = mapCorner(vpW, vpH)
+                    const minX = Math.max(0, Math.min(c0[0], c1[0]))
+                    const maxX = Math.min(fw, Math.max(c0[0], c1[0]))
+                    const minY = Math.max(0, Math.min(c0[1], c1[1]))
+                    const maxY = Math.min(fh, Math.max(c0[1], c1[1]))
+                    return Qt.rect(minX, minY, Math.max(0, maxX - minX), Math.max(0, maxY - minY))
+                }
                 visible: lightbox.useTiledPipeline && status === "ready"
+            }
+
+            // 仅普通 QML Image（SDR 预览 / 缩略图）按需挂载灰阶 MultiEffect；HDR / Tiled / Animated 已走内置 GPU 灰阶零 FBO 渲染
+            MultiEffect {
+                id: grayscaleEffect
+                readonly property Item targetSource: {
+                    if (!lightbox.grayscaleMode || lightbox.isOffline) return null
+                    if (lightbox.useHdrGpuPipeline && hdrStageItem.status === "ready") return null
+                    if (lightbox.useTiledPipeline && tiledStageItem.status === "ready") return null
+                    if (lightbox.animActiveShowing) return null
+                    if (lightbox.usePreviewImgPipeline && previewImg.readyForCurrent) return previewImg
+                    if (lightbox.activeDisplay && thumbImg.readyForCurrent && !hdrStageItem.nativeHdrWindowActive) return thumbImg
+                    return null
+                }
+                anchors.fill: parent
+                visible: grayscaleEffect.targetSource !== null
+                source: grayscaleEffect.targetSource
+                saturation: -1.0
             }
 
             HdrImageItem {
@@ -530,13 +574,13 @@ Item {
                 exposureEv: lightbox.hdrExposureEv; toneMapMode: lightbox.hdrToneMapMode
                 hdrHeadroom: HdrDisplayMonitor.hdrHeadroom; sdrScale: HdrDisplayMonitor.sdrScale
                 rawLinearDevelop: lightbox.rawLinearDevelop; bgMode: lightbox.bgMode
-                mirrorX: lightbox.mirrorX; mirrorY: lightbox.mirrorY
+                mirrorX: lightbox.mirrorX; mirrorY: lightbox.mirrorY; grayscale: lightbox.grayscaleMode
                 nativeHdrEnabled: lightbox.open && !lightbox.closing && lightbox.revealProgress >= 0.99
                     && lightbox.useHdrGpuPipeline && HdrDisplayMonitor.effectiveHdrOutput
-                    && !lightbox.occludedByOverlay && !lightbox.filmstripOpen && !lightbox.grayscaleMode
+                    && !lightbox.occludedByOverlay && !bottomBar.popupOpen && !lightbox.filmstripOpen
                     && !lightbox.eyedropperMode && !lightbox.annotateMode && lightbox.gridMode === 0
                     && lightbox.rotationDeg === 0 && lightbox.bgMode !== 3
-                viewportStageRect: Qt.rect(lightbox.x, lightbox.y, Math.max(0, stageArea.width - lightbox.inspectorReserve), Math.max(0, stageArea.height - (lightbox.barVisible ? 116 : 0)))
+                viewportStageRect: Qt.rect(lightbox.x, lightbox.y, Math.max(0, stageArea.width - lightbox.inspectorReserve), Math.max(0, stageArea.height - lightbox.hdrBottomReserve))
                 imageTargetRect: Qt.rect(lightbox.x + lightbox.targetFrameX, lightbox.y + lightbox.targetFrameY, lightbox.targetFrameW, lightbox.targetFrameH)
                 visible: lightbox.useHdrGpuPipeline && status === "ready" && !nativeHdrWindowActive
                 onViewportHovered: lightbox.wakeChrome()
@@ -555,6 +599,7 @@ Item {
             assetId: lightbox.currentAssetId; absPath: lightbox.currentAbsPath
             gridMode: lightbox.gridMode; pinsVisible: lightbox.pinsVisible
             annotateMode: lightbox.annotateMode; eyedropperMode: lightbox.eyedropperMode; readOnly: LibraryController.readOnly
+            mirrorX: lightbox.mirrorX; mirrorY: lightbox.mirrorY; rotationDeg: lightbox.rotationDeg
         }
 
         MText { anchors.centerIn: parent; visible: lightbox.isOffline; text: "该素材所在磁盘卷已离线，无法加载高清预览"; color: Theme.statusBusy; fontSize: Theme.fontSizeLg; fontWeight: Theme.weightEmphasis }
@@ -606,8 +651,12 @@ Item {
         LightboxFilmstrip {
             id: filmstrip
             Layout.alignment: Qt.AlignHCenter; Layout.preferredWidth: Math.min(820, lightbox.width - 80)
-            mounted: lightbox.open && lightbox.filmstripOpen; open: lightbox.open && lightbox.filmstripOpen && lightbox.barVisible
-            currentIndex: lightbox.currentIndex; totalCount: lightbox.totalCount
+            mounted: lightbox.open && lightbox.filmstripOpen && !lightbox.standaloneMode
+            open: lightbox.open && lightbox.filmstripOpen && lightbox.barVisible && !lightbox.standaloneMode
+            currentIndex: lightbox.standaloneMode ? 0 : lightbox.currentIndex
+            totalCount: lightbox.totalCount
+            standaloneMode: lightbox.standaloneMode
+            standaloneMeta: lightbox.standaloneMeta
             onSelectIndex: (idx) => lightbox.goTo(idx)
         }
 
@@ -636,7 +685,7 @@ Item {
         LightboxBottomBar {
             id: bottomBar
             Layout.alignment: Qt.AlignHCenter; visibleBar: lightbox.barVisible
-            currentIndex: lightbox.currentIndex; totalCount: lightbox.totalCount; assetId: lightbox.currentAssetId
+            currentIndex: lightbox.standaloneMode ? 0 : lightbox.currentIndex; totalCount: lightbox.totalCount; assetId: lightbox.currentAssetId
             assetExt: lightbox.currentMeta && lightbox.currentMeta.ext ? String(lightbox.currentMeta.ext) : ""
             fileName: lightbox.currentMeta && lightbox.currentMeta.fileName ? String(lightbox.currentMeta.fileName) : ""
             dimensions: lightbox.currentMeta && lightbox.currentMeta.dimensions ? String(lightbox.currentMeta.dimensions) : "—"

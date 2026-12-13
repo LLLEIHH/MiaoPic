@@ -13,7 +13,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use crate::error::{MiaoError, MiaoResult};
 
@@ -26,8 +26,61 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(windows)]
+struct GsJobGuard(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: Windows Job Object 内核句柄可跨线程安全持有并在 Drop 时单线程 CloseHandle 关闭。
+#[cfg(windows)]
+unsafe impl Send for GsJobGuard {}
+
+#[cfg(windows)]
+impl GsJobGuard {
+    fn attach(child: &Child) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok_set = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok_set == 0 || AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self(job))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for GsJobGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
 struct GsWorker {
     child: Child,
+    #[cfg(windows)]
+    _job: Option<GsJobGuard>,
     stdin: ChildStdin,
     stdout_rx: Receiver<String>,
     work_dir: PathBuf,
@@ -70,6 +123,8 @@ impl GsWorker {
         let mut child = cmd
             .spawn()
             .map_err(|e| MiaoError::DecodeFailed(format!("启动 Ghostscript CLI 失败: {e}")))?;
+        #[cfg(windows)]
+        let job = GsJobGuard::attach(&child);
         let stdin = child
             .stdin
             .take()
@@ -94,6 +149,8 @@ impl GsWorker {
 
         Ok(Self {
             child,
+            #[cfg(windows)]
+            _job: job,
             stdin,
             stdout_rx: rx,
             work_dir,
@@ -181,14 +238,33 @@ impl Drop for TempJobCleanup {
     }
 }
 
+struct GsPoolState {
+    idle: Vec<GsWorker>,
+    active: usize,
+}
+
 struct GsPool {
-    idle: Mutex<Vec<GsWorker>>,
+    state: Mutex<GsPoolState>,
+    cv: Condvar,
+}
+
+struct ActiveWorkerSlot;
+
+impl Drop for ActiveWorkerSlot {
+    fn drop(&mut self) {
+        let mut st = pool().state.lock();
+        st.active = st.active.saturating_sub(1);
+        pool().cv.notify_one();
+    }
 }
 
 fn pool() -> &'static GsPool {
     static POOL: OnceLock<GsPool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let p = GsPool { idle: Mutex::new(Vec::new()) };
+        let p = GsPool {
+            state: Mutex::new(GsPoolState { idle: Vec::new(), active: 0 }),
+            cv: Condvar::new(),
+        };
         let _ = std::thread::Builder::new()
             .name("miaopic-gs-reaper".into())
             .spawn(|| loop {
@@ -199,26 +275,39 @@ fn pool() -> &'static GsPool {
     })
 }
 
-/// 清理空闲超过 10 秒的常驻 `gs` 子进程。
+/// 清理空闲超过 10 秒的常驻 `gs` 子进程（先移出池并释放互斥锁，再在锁外执行 kill/wait 防止卡死并发线程）。
 pub fn reap_idle_workers() {
-    let mut guard = pool().idle.lock();
-    let now = Instant::now();
-    guard.retain(|w| now.saturating_duration_since(w.last_used) < IDLE_TTL);
-}
-
-/// 立即关闭全部常驻 `gs` 子进程（退出或测试收尾调用）。
-pub fn shutdown_gs_pool() {
-    pool().idle.lock().clear();
-}
-
-/// 检测本机是否安装 Ghostscript 可执行文件（或设置了 `MIAOPIC_GS_BIN`）。
-pub fn find_gs_executable() -> Option<PathBuf> {
-    if let Ok(custom) = std::env::var("MIAOPIC_GS_BIN") {
-        let p = PathBuf::from(custom.trim());
-        if p.is_file() {
-            return Some(p);
+    let expired: Vec<GsWorker> = {
+        let mut st = pool().state.lock();
+        let now = Instant::now();
+        let mut keep = Vec::with_capacity(st.idle.len());
+        let mut to_drop = Vec::new();
+        for w in st.idle.drain(..) {
+            if now.saturating_duration_since(w.last_used) < IDLE_TTL {
+                keep.push(w);
+            } else {
+                to_drop.push(w);
+            }
         }
-    }
+        st.idle = keep;
+        to_drop
+    };
+    drop(expired);
+}
+
+/// 立即关闭全部常驻 `gs` 子进程（锁外销毁，退出或测试收尾调用）。
+pub fn shutdown_gs_pool() {
+    let workers: Vec<GsWorker> = {
+        let mut st = pool().state.lock();
+        std::mem::take(&mut st.idle)
+    };
+    drop(workers);
+}
+
+/// 进程级缓存的系统 Ghostscript 探测结果（`PATH` 与 `C:\Program Files\gs` 全生命周期仅扫描一次）。
+static CACHED_SYSTEM_GS_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+fn scan_system_gs_executable() -> Option<PathBuf> {
     let candidates: &[&str] = if cfg!(windows) {
         &["gswin64c.exe", "gswin32c.exe", "gs.exe"]
     } else {
@@ -254,6 +343,19 @@ pub fn find_gs_executable() -> Option<PathBuf> {
     None
 }
 
+/// 检测本机是否安装 Ghostscript 可执行文件（优先 `MIAOPIC_GS_BIN`，系统目录探测结果缓存于 `OnceLock`）。
+pub fn find_gs_executable() -> Option<PathBuf> {
+    if let Ok(custom) = std::env::var("MIAOPIC_GS_BIN") {
+        let p = PathBuf::from(custom.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    CACHED_SYSTEM_GS_BIN
+        .get_or_init(scan_system_gs_executable)
+        .clone()
+}
+
 pub fn is_gs_available() -> bool {
     find_gs_executable().is_some()
 }
@@ -263,25 +365,46 @@ pub fn render_eps_via_gs(eps_bytes: &[u8], target_edge_hint: Option<u32>) -> Mia
     let gs_bin = find_gs_executable().ok_or_else(|| {
         MiaoError::UnsupportedFormat("未检测到本机 Ghostscript (gs) 可执行文件".into())
     })?;
+    render_eps_via_gs_bin(&gs_bin, eps_bytes, target_edge_hint)
+}
+
+/// 复用已探测的 Ghostscript 路径执行 EPS 渲染（免除调用方重复探测）。
+pub fn render_eps_via_gs_bin(
+    gs_bin: &Path,
+    eps_bytes: &[u8],
+    target_edge_hint: Option<u32>,
+) -> MiaoResult<Vec<u8>> {
     let dpi: u32 = match target_edge_hint.unwrap_or(1440) {
         0..=512 => 96,
         513..=1200 => 144,
         _ => 200,
     };
 
-    let mut worker = {
-        let mut guard = pool().idle.lock();
-        guard.pop()
-    }
-    .map(Ok)
-    .unwrap_or_else(|| GsWorker::spawn(&gs_bin))?;
+    // 全局活跃并发上限：最多同时运行 MAX_GS_WORKERS 个 gs 子进程，防止并发风暴打满内存
+    let existing = {
+        let mut st = pool().state.lock();
+        while st.active >= MAX_GS_WORKERS {
+            pool().cv.wait(&mut st);
+        }
+        st.active += 1;
+        st.idle.pop()
+    };
+    let _slot = ActiveWorkerSlot;
+
+    let mut worker = existing.map(Ok).unwrap_or_else(|| GsWorker::spawn(gs_bin))?;
 
     match worker.run_job(eps_bytes, dpi) {
         Ok(png) => {
-            let mut guard = pool().idle.lock();
-            if guard.len() < MAX_GS_WORKERS {
-                guard.push(worker);
-            }
+            let overflow_worker = {
+                let mut st = pool().state.lock();
+                if st.idle.len() < MAX_GS_WORKERS {
+                    st.idle.push(worker);
+                    None
+                } else {
+                    Some(worker)
+                }
+            };
+            drop(overflow_worker);
             Ok(png)
         }
         Err(err) => {

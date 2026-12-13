@@ -10,12 +10,12 @@ Item {
 
     property Item backdropSource: null
     property Item windowRoot: null
+    property bool scrollThrottled: false
 
     signal omniSubmitted(string query)
     signal omniSaveSmartFolder(string query)
     signal resetBreadcrumb()
     signal openCommandPalette()
-    signal openInsightsModal()
 
     readonly property bool omniFocused: omniBar.inputFocused
     readonly property string omniPendingText: omniBar.pendingText
@@ -145,6 +145,7 @@ Item {
     GlassSurface {
         anchors.fill: parent
         backdropSource: hudRoot.backdropSource
+        throttleActive: hudRoot.scrollThrottled
         tintColor: Theme.glassHud
         borderColor: Theme.borderHud
         cornerRadius: Theme.radiusSearch

@@ -4,6 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 
+use crate::db::util::replace_file_atomic;
 use crate::error::{MiaoError, MiaoResult};
 use crate::sync::backend::SyncBackend;
 
@@ -71,28 +72,6 @@ pub fn file_matches_hash(path: &Path, expected_hash: &str) -> MiaoResult<bool> {
     Ok(hasher.finalize().to_hex().as_str().eq_ignore_ascii_case(expected_hash))
 }
 
-fn replace_file_atomic(tmp: &Path, dest: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        extern "system" {
-            fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
-        }
-        let s: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
-        let d: Vec<u16> = dest.as_os_str().encode_wide().chain(Some(0)).collect();
-        // MOVEFILE_REPLACE_EXISTING (0x1) | MOVEFILE_WRITE_THROUGH (0x8)
-        if unsafe { MoveFileExW(s.as_ptr(), d.as_ptr(), 0x9) } != 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        fs::rename(tmp, dest)
-    }
-}
-
 /// 流式下载远端对象至 `.part`（可选单遍校验 BLAKE3）并原子替换到 `target`。
 fn download_stream_atomic(
     backend: &dyn SyncBackend,
@@ -144,7 +123,45 @@ fn download_stream_atomic(
     Ok(true)
 }
 
-/// 若远端尚无该原图则先校验本地 BLAKE3 一致（防 CAS 投毒）再流式上传。
+/// 单遍原图上传/校验结果（供 `sync_managed_cas` 消除重复读盘）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlobUploadState {
+    /// 本地文件在单遍流式拷贝中通过 BLAKE3 校验并原子落入远端 CAS
+    Uploaded,
+    /// 远端 CAS 已存在且本地文件 BLAKE3 匹配
+    AlreadyRemote,
+    /// 本地文件缺失或 BLAKE3 与期望值不符（需视策略从远端覆盖）
+    LocalMismatch,
+}
+
+/// 单遍同步本地原图至远端 CAS：
+/// - 远端不存在时：单遍流式拷贝至 `.part` 同时算 BLAKE3，匹配后原子重命名落入 CAS（1 次读盘替代 3 次）；
+/// - 远端已存在时：单遍校验本地是否与期望哈希一致。
+pub(crate) fn upload_blob_single_pass(
+    backend: &dyn SyncBackend,
+    file_hash: &str,
+    ext: &str,
+    local_path: &Path,
+) -> MiaoResult<BlobUploadState> {
+    if !local_path.is_file() {
+        return Ok(BlobUploadState::LocalMismatch);
+    }
+    let key = blob_key(file_hash, ext)?;
+    if backend.exists(&key)? {
+        return if file_matches_hash(local_path, file_hash)? {
+            Ok(BlobUploadState::AlreadyRemote)
+        } else {
+            Ok(BlobUploadState::LocalMismatch)
+        };
+    }
+    if backend.put_file_verified_atomic(&key, local_path, file_hash)? {
+        Ok(BlobUploadState::Uploaded)
+    } else {
+        Ok(BlobUploadState::LocalMismatch)
+    }
+}
+
+/// 若远端尚无该原图则单遍流式拷贝至临时文件同时校验 BLAKE3（防 CAS 投毒）再原子落盘。
 pub fn upload_blob_if_missing(
     backend: &dyn SyncBackend,
     file_hash: &str,
@@ -155,11 +172,10 @@ pub fn upload_blob_if_missing(
         return Ok(false);
     }
     let key = blob_key(file_hash, ext)?;
-    if backend.exists(&key)? || !file_matches_hash(local_path, file_hash)? {
+    if backend.exists(&key)? {
         return Ok(false);
     }
-    backend.put_file_atomic(&key, local_path)?;
-    Ok(true)
+    backend.put_file_verified_atomic(&key, local_path, file_hash)
 }
 
 /// 瘦客户端流式按需下载原图：仅当本地文件存在且 BLAKE3 匹配时短路返回 `false`。

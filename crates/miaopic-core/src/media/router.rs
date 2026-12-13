@@ -4,26 +4,11 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{MiaoError, MiaoResult};
 
-use super::cache::{content_hash, CacheKind, CacheStore};
+use super::cache::{content_hash, CacheStore};
 use super::decode::{self, DecodedImage};
 use super::format::{self, ImageFormat};
-use super::hdr::{self, HdrKind, ToneMapOperator};
-use super::resize::{self, DEFAULT_PREVIEW_MAX_EDGE, DEFAULT_THUMB_MAX_EDGE, DEFAULT_WEBP_QUALITY};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ThumbOutcome {
-    pub path: PathBuf,
-    pub source_hash: String,
-    pub from_cache: bool,
-    pub width: u32,
-    pub height: u32,
-    pub natural_width: u32,
-    pub natural_height: u32,
-    pub color_mode: String,
-    pub bit_depth: u8,
-    pub hdr_type: String,
-    pub icc_profile: Option<String>,
-}
+use super::hdr;
+use super::resize;
 
 #[derive(Debug, Clone)]
 pub struct Router {
@@ -37,103 +22,6 @@ impl Router {
 
     pub fn cache(&self) -> &CacheStore {
         &self.cache
-    }
-
-    pub fn thumb(&self, source: &Path) -> MiaoResult<ThumbOutcome> {
-        self.produce(source, CacheKind::Thumb, DEFAULT_THUMB_MAX_EDGE)
-    }
-
-    pub fn preview(&self, source: &Path) -> MiaoResult<ThumbOutcome> {
-        self.produce(source, CacheKind::Preview, DEFAULT_PREVIEW_MAX_EDGE)
-    }
-
-    fn produce(&self, source: &Path, kind: CacheKind, max_edge: u32) -> MiaoResult<ThumbOutcome> {
-        let bytes = std::fs::read(source)?;
-        if bytes.is_empty() {
-            return Err(MiaoError::DecodeFailed(format!("源文件为空：{}", source.display())));
-        }
-        let source_hash = content_hash(&bytes);
-
-        if let Some((w, h)) = self.cached_dimensions(kind, &source_hash) {
-            return Ok(ThumbOutcome {
-                path: self.cache.path_for(kind, &source_hash)?,
-                source_hash,
-                from_cache: true,
-                width: w,
-                height: h,
-                natural_width: w,
-                natural_height: h,
-                color_mode: "RGB".to_string(),
-                bit_depth: 8,
-                hdr_type: HdrKind::None.as_db_str().to_string(),
-                icc_profile: None,
-            });
-        }
-
-        let ext = format::lower_ext(source);
-        let probe = &bytes[..bytes.len().min(format::MAGIC_PROBE_LEN)];
-        let fmt = match format::detect_format(source, probe) {
-            Ok(f) => f,
-            Err(detect_err) => {
-                if let Some(Ok((mut decoded, nat_w, nat_h, icc))) =
-                    super::l3_dispatch::try_decode_srgb8_with_icc(
-                        ImageFormat::Png,
-                        Some(&ext),
-                        &bytes,
-                        Some(max_edge),
-                        ToneMapOperator::Auto,
-                    )
-                {
-                    if let Some(icc_bytes) = icc {
-                        decode::apply_rgb_icc_to_srgb_rgba8(&mut decoded.rgba, &icc_bytes);
-                    }
-                    let resized = resize::fit_and_resize(decoded, max_edge)?;
-                    let webp = resize::encode_webp(&resized, DEFAULT_WEBP_QUALITY);
-                    let path = self.cache.write(kind, &source_hash, &webp)?;
-                    return Ok(ThumbOutcome {
-                        path,
-                        source_hash,
-                        from_cache: false,
-                        width: resized.width,
-                        height: resized.height,
-                        natural_width: nat_w,
-                        natural_height: nat_h,
-                        color_mode: "RGB".to_string(),
-                        bit_depth: 8,
-                        hdr_type: HdrKind::None.as_db_str().to_string(),
-                        icc_profile: None,
-                    });
-                }
-                return Err(detect_err);
-            }
-        };
-
-        let hdr_meta = hdr::probe_hdr_metadata(fmt, &ext, &bytes);
-        let decoded = decode::decode(fmt, &bytes)?;
-
-        let (nat_w, nat_h) = (decoded.width, decoded.height);
-        let resized = resize::fit_and_resize(decoded, max_edge)?;
-        let webp = resize::encode_webp(&resized, DEFAULT_WEBP_QUALITY);
-        let path = self.cache.write(kind, &source_hash, &webp)?;
-        let (color_mode, bit_depth, hdr_type, icc_profile) = color_meta(fmt, &bytes, hdr_meta.as_ref());
-
-        Ok(ThumbOutcome {
-            path,
-            source_hash,
-            from_cache: false,
-            width: resized.width,
-            height: resized.height,
-            natural_width: nat_w,
-            natural_height: nat_h,
-            color_mode,
-            bit_depth,
-            hdr_type,
-            icc_profile,
-        })
-    }
-
-    fn cached_dimensions(&self, kind: CacheKind, hash: &str) -> Option<(u32, u32)> {
-        webp_dimensions(&self.cache.read(kind, hash)?)
     }
 
     pub fn probe_metadata(source: &Path) -> MiaoResult<MediaMetadata> {
@@ -152,12 +40,13 @@ impl Router {
         Ok((a.meta, a.palette))
     }
 
-    /// 导入管线专用单遍分析：元信息 + HDR 类型 + 8 色主色调 + 64-bit dHash。
+    /// 导入管线专用单遍分析：元信息 + HDR 类型 + 8 色主色调 + 64-bit dHash（按 512px 目标降采样避免 50MP 全量处理，同时保留真实自然宽高）。
     pub fn analyze_for_import(
         source: &Path,
         bytes: &[u8],
         precomputed_hash: Option<String>,
     ) -> MiaoResult<ImportMediaAnalysis> {
+        const IMPORT_ANALYSIS_MAX_EDGE: u32 = 512;
         if bytes.is_empty() {
             return Err(MiaoError::DecodeFailed("源文件为空".into()));
         }
@@ -166,7 +55,33 @@ impl Router {
         let hdr_meta = hdr::probe_hdr_metadata(fmt, &ext, bytes);
         let hash = precomputed_hash.unwrap_or_else(|| content_hash(bytes));
 
-        let decoded = decode::decode(fmt, bytes)?;
+        let is_hdr = hdr_meta.as_ref().is_some_and(|m| m.kind.is_hdr());
+        let streamed_png = if fmt == ImageFormat::Png
+            && !is_hdr
+            && decode::probe_fast_dimensions(fmt, bytes)
+                .is_some_and(|(w, h)| (w as usize).saturating_mul(h as usize) > 4_000_000)
+        {
+            super::tile_engine::decode_oversized_overview_bytes(fmt, bytes, IMPORT_ANALYSIS_MAX_EDGE).ok()
+        } else {
+            None
+        };
+
+        let (mut decoded, nat_w, nat_h, icc_opt) = match streamed_png {
+            Some(res) => res,
+            None => decode::decode_raw_with_icc(
+                fmt,
+                bytes,
+                super::thumb_policy::ThumbTier::Speed,
+                Some(IMPORT_ANALYSIS_MAX_EDGE),
+            )?,
+        };
+        if decoded.width.max(decoded.height) > IMPORT_ANALYSIS_MAX_EDGE {
+            decoded = resize::fit_and_resize(decoded, IMPORT_ANALYSIS_MAX_EDGE)?;
+        }
+        if let Some(icc_bytes) = icc_opt {
+            decode::apply_rgb_icc_to_srgb_rgba8(&mut decoded.rgba, &icc_bytes);
+        }
+
         let (color_mode, bit_depth, hdr_type, icc_profile) = color_meta(fmt, bytes, hdr_meta.as_ref());
         let palette = super::palette::extract(&decoded);
         let phash = Some(crate::db::asset_similar::compute_dhash64(&decoded));
@@ -174,8 +89,8 @@ impl Router {
             meta: MediaMetadata {
                 hash,
                 format: fmt,
-                width: decoded.width,
-                height: decoded.height,
+                width: nat_w,
+                height: nat_h,
                 color_mode,
                 bit_depth,
                 hdr_type,

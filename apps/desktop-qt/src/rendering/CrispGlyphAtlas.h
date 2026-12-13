@@ -75,7 +75,6 @@ public:
     static CrispGlyphAtlas& instance();
 
     [[nodiscard]] uint64_t generation() const { QMutexLocker l(&m_atlasMutex); return m_generation; }
-    [[nodiscard]] uint32_t atlasSize() const { QMutexLocker l(&m_atlasMutex); return m_size; }
     [[nodiscard]] QPointF solidWhiteUv() const {
         QMutexLocker l(&m_atlasMutex);
         const qreal uv = 2.0 / static_cast<qreal>(m_size);
@@ -92,7 +91,7 @@ public:
     void uploadToRhi(QRhi* rhi, QRhiResourceUpdateBatch* updates,
                      std::unique_ptr<QRhiTexture>& textureSlot,
                      std::vector<std::pair<uint64_t, std::unique_ptr<QRhiTexture>>>& retiredTextures,
-                     uint64_t& commitFrame, QSize& uploadedSize, uint64_t& uploadedGeneration,
+                     uint64_t currentFrame, QSize& uploadedSize, uint64_t& uploadedGeneration,
                      size_t& uploadedDirtyCursor) const;
 
     void releaseWindow(QQuickWindow* window, bool onRenderThread);
@@ -109,10 +108,13 @@ private:
     struct WindowEntry {
         std::unique_ptr<CrispAtlasTexture> nearest;
         std::unique_ptr<CrispAtlasLinearProxy> linear;
+        QMetaObject::Connection beforeRenderConn;
         QMetaObject::Connection invalidatedConn;
         QMetaObject::Connection destroyedConn;
     };
 
+    void advanceWindowFrame(QQuickWindow* window);
+    void cleanupDestroyedWindow(QQuickWindow* window);
     void resetAtlasLocked(uint32_t newSize);
     bool allocateRectLocked(uint32_t cellW, uint32_t cellH, uint32_t& outX, uint32_t& outY);
     void notifyAllItemsAtlasReset();

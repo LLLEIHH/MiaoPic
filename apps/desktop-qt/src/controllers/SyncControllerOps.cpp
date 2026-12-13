@@ -14,6 +14,16 @@ void SyncController::failSync(const FfiCallResult& res, bool toast) {
     if (toast) showToast(res.message, QStringLiteral("error"));
 }
 
+bool SyncController::rejectIfReadOnly(const QString& msg, bool silent) {
+    if (m_library != nullptr && m_library->readOnly()) {
+        m_lastError = msg;
+        emit syncStateChanged();
+        if (!silent) showToast(msg, QStringLiteral("error"));
+        return true;
+    }
+    return false;
+}
+
 template <typename FfiFn, typename OkFn, typename ErrFn, typename... Args>
 void SyncController::dispatchSyncJson(FfiFn ffiFn, OkFn&& onOk, ErrFn&& onErr, Args&&... args) {
     const QString dbPath =
@@ -70,6 +80,7 @@ void SyncController::refreshSyncStatus() {
 }
 
 void SyncController::ensureManagedRoot(const QString& nameHint) {
+    if (rejectIfReadOnly(QStringLiteral("当前素材库处于只读模式，禁止初始化托管根目录"))) return;
     dispatchSyncJson(
         miaopic_library_ensure_managed_async,
         [this](const QJsonObject& obj) {
@@ -85,6 +96,7 @@ void SyncController::ensureManagedRoot(const QString& nameHint) {
 }
 
 void SyncController::ensureIndexedRoot(const QString& nameHint) {
+    if (rejectIfReadOnly(QStringLiteral("当前素材库处于只读模式，禁止初始化索引根目录"))) return;
     dispatchSyncJson(
         miaopic_library_ensure_indexed_async,
         [this](const QJsonObject& obj) {
@@ -105,6 +117,7 @@ void SyncController::ensureIndexedRoot(const QString& nameHint) {
 }
 
 void SyncController::initNasSharedRoot(const QString& nasDir, const QString& nameHint) {
+    if (rejectIfReadOnly(QStringLiteral("当前素材库处于只读模式，禁止初始化 NAS 共享库"))) return;
     const QString cleanNas = normalizePathOrUrl(nasDir);
     if (cleanNas.isEmpty()) return;
     const QString dbPath = currentDbPath();
@@ -133,6 +146,10 @@ void SyncController::saveSyncConfigInternal(const QString& backendType, const QS
                                             const QString& deviceId, bool thinClient, bool autoSync,
                                             bool ensureManaged, bool triggerSyncAfter) {
     if (triggerSyncAfter && m_syncing) return;
+    if (rejectIfReadOnly(QStringLiteral("当前素材库处于只读模式，禁止修改同步配置"))) {
+        if (triggerSyncAfter) emit syncCompleted(false, m_lastError);
+        return;
+    }
     const QJsonObject req{
         {QStringLiteral("backendType"), backendType.trimmed()},
         {QStringLiteral("remotePath"), normalizePathOrUrl(remotePath)},
@@ -160,6 +177,10 @@ void SyncController::saveSyncConfigInternal(const QString& backendType, const QS
 
 void SyncController::syncNowInternal(bool silent) {
     if (m_engine == nullptr || !m_engine->ready() || m_syncing) return;
+    if (rejectIfReadOnly(QStringLiteral("当前素材库处于只读模式，禁止执行同步"), silent)) {
+        if (!silent) emit syncCompleted(false, m_lastError);
+        return;
+    }
     const QString dbPath = currentDbPath();
     if (dbPath.isEmpty()) {
         if (!silent) showToast(QStringLiteral("请先打开素材库"), QStringLiteral("warning"));
@@ -235,6 +256,10 @@ void SyncController::syncNowInternal(bool silent) {
 
 void SyncController::fetchOriginal(const QString& assetId) {
     if (assetId.isEmpty()) return;
+    if (rejectIfReadOnly(QStringLiteral("当前素材库处于只读模式，禁止拉取原图"))) {
+        emit originalFetched(assetId, false, false, QString());
+        return;
+    }
     dispatchSyncJson(
         miaopic_sync_fetch_original_async,
         [this, assetId](const QJsonObject& obj) {

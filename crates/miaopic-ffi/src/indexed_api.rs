@@ -6,8 +6,9 @@ use std::path::Path;
 use miaopic_core::db::indexed_fs;
 use serde::Deserialize;
 
+use crate::clipboard_import::guard_writable_for;
 use crate::error::MiaoFfiResult;
-use crate::ffi_util::{dispatch_db_str, parse_req, ro_json_op, rw_json_op};
+use crate::ffi_util::{core_result_json, dispatch_db_str, parse_req, ro_json_op};
 use crate::ping::MiaoFfiAsyncCallback;
 use crate::runtime::MiaoEngineHandle;
 
@@ -56,10 +57,13 @@ fn indexed_copy_to_folders_sync(db_path: &Path, request_json: &str) -> MiaoFfiRe
         Ok(v) => v,
         Err(e) => return e,
     };
-    rw_json_op(db_path, |db| {
-        let created = indexed_fs::copy_assets_to_folders(db.conn_mut(), db_path, &req.asset_ids, &req.folder_ids)?;
-        Ok(serde_json::json!({ "created": created }))
-    })
+    if let Some(ro) = guard_writable_for(db_path) {
+        return ro;
+    }
+    core_result_json(
+        indexed_fs::copy_assets_to_folders_pooled(db_path, &req.asset_ids, &req.folder_ids)
+            .map(|created| serde_json::json!({ "created": created })),
+    )
 }
 
 fn indexed_delete_plan_sync(db_path: &Path, request_json: &str) -> MiaoFfiResult {
@@ -77,12 +81,18 @@ fn indexed_relocate_and_detach_sync(db_path: &Path, request_json: &str) -> MiaoF
         Ok(v) => v,
         Err(e) => return e,
     };
-    rw_json_op(db_path, |db| {
-        let moved = indexed_fs::relocate_and_detach_assets(
-            db.conn_mut(), db_path, &req.asset_ids, &req.target_folder_id, req.detach_folder_id.as_deref(),
-        )?;
-        Ok(serde_json::json!({ "moved": moved }))
-    })
+    if let Some(ro) = guard_writable_for(db_path) {
+        return ro;
+    }
+    core_result_json(
+        indexed_fs::relocate_and_detach_assets_pooled(
+            db_path,
+            &req.asset_ids,
+            &req.target_folder_id,
+            req.detach_folder_id.as_deref(),
+        )
+        .map(|moved| serde_json::json!({ "moved": moved })),
+    )
 }
 
 fn import_check_indexed_dups_sync(db_path: &Path, request_json: &str) -> MiaoFfiResult {
@@ -90,9 +100,11 @@ fn import_check_indexed_dups_sync(db_path: &Path, request_json: &str) -> MiaoFfi
         Ok(v) => v,
         Err(e) => return e,
     };
-    ro_json_op(db_path, |db| {
-        indexed_fs::check_indexed_import_dups(db.conn(), db_path, &req.paths, req.target_folder_id.as_deref())
-    })
+    core_result_json(indexed_fs::check_indexed_import_dups_pooled(
+        db_path,
+        &req.paths,
+        req.target_folder_id.as_deref(),
+    ))
 }
 
 #[no_mangle]

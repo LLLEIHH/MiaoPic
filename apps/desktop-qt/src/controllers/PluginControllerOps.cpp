@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <utility>
 
 #include "controllers/EngineController.h"
 #include "controllers/LibraryController.h"
@@ -35,7 +36,7 @@ void PluginController::setPluginEnabled(const QString& pluginId, bool enabled) {
     rebuildActionLists();
     saveDisabledIds();
     emit pluginsChanged();
-    refreshPlugins();
+    refreshPluginsInternal(false);
     showToast((enabled ? QStringLiteral("已启用插件：%1") : QStringLiteral("已停用插件：%1"))
                   .arg(pluginId),
               QStringLiteral("info"));
@@ -60,10 +61,39 @@ QVariantMap PluginController::findActionMeta(const QString& pluginId, const QStr
     return {};
 }
 
+void PluginController::removeRunningRequest(uint64_t reqId) {
+    if (reqId == 0) return;
+    m_runningRequests.removeIf([reqId](const QPair<uint64_t, QString>& p) { return p.first == reqId; });
+    if (m_runningRequests.isEmpty()) {
+        setRunning(false);
+    } else {
+        setRunning(true, m_runningRequests.last().second);
+    }
+}
+
+void PluginController::cancelAllRunningActionsSilent() {
+    if (m_runningRequests.isEmpty()) {
+        setRunning(false);
+        return;
+    }
+    const auto active = std::exchange(m_runningRequests, {});
+    setRunning(false);
+    for (const auto& [reqId, pid] : active) {
+        Q_UNUSED(pid);
+        if (reqId != 0) miaopic_plugin_cancel_action(reqId);
+    }
+}
+
 void PluginController::runAction(const QString& pluginId, const QString& actionId,
                                  const QStringList& assetIds, const QVariantMap& options,
                                  const QString& placement) {
     if (m_engine == nullptr || !m_engine->ready() || pluginId.isEmpty() || actionId.isEmpty()) {
+        return;
+    }
+    if (m_library != nullptr && m_library->readOnly()) {
+        const QString msg = QStringLiteral("当前素材库处于只读模式，禁止执行插件动作");
+        showToast(msg, QStringLiteral("error"));
+        emit actionCompleted(pluginId, actionId, false, msg);
         return;
     }
     if (m_disabledIds.contains(pluginId)) {
@@ -89,7 +119,6 @@ void PluginController::runAction(const QString& pluginId, const QString& actionI
         }
     }
 
-    setRunning(true, pluginId);
     QJsonObject req = baseRootsPayload();
     req.insert(QStringLiteral("pluginId"), pluginId);
     req.insert(QStringLiteral("actionId"), actionId);
@@ -112,16 +141,16 @@ void PluginController::runAction(const QString& pluginId, const QString& actionI
         m_engine->dispatcher(), this,
         [&](uint64_t reqId, MiaoFfiAsyncCallback cb, void* tok) {
             *reqIdHolder = reqId;
-            m_runningReqId = reqId;
+            m_runningRequests.append({reqId, pluginId});
+            setRunning(true, pluginId);
             return miaopic_plugin_run_action_async(m_engine->engineHandle().raw(), reqId,
                                                    FfiAsync::cStrOrNull(dbUtf8),
                                                    reqBytes.constData(), cb, tok);
         },
         [this, reqIdHolder, epoch, pluginId, actionId, assetIds](const FfiCallResult& res) {
-            if (m_runningReqId == *reqIdHolder) {
-                m_runningReqId = 0;
-                setRunning(false);
-            }
+            removeRunningRequest(*reqIdHolder);
+            const bool sameLibrary = (m_library == nullptr || m_library->libraryEpoch() == epoch);
+            if (!sameLibrary) return;
             if (!res.isOk()) {
                 m_lastSummary = res.message;
                 emit lastSummaryChanged();
@@ -137,15 +166,13 @@ void PluginController::runAction(const QString& pluginId, const QString& actionI
             emit lastSummaryChanged();
             showToast(summary, tone.isEmpty() ? QStringLiteral("success") : tone);
 
-            const bool sameLibrary = (m_library == nullptr || m_library->libraryEpoch() == epoch);
-            if (sameLibrary && root.value(QStringLiteral("refreshLibrary")).toBool() &&
-                m_library != nullptr) {
+            if (root.value(QStringLiteral("refreshLibrary")).toBool() && m_library != nullptr) {
                 m_library->notifyDataMutated();
                 if (m_organize != nullptr && !m_organize->activeDetailAssetId().isEmpty()) {
                     m_organize->loadAssetDetail(m_organize->activeDetailAssetId());
                 }
             }
-            if (sameLibrary && root.value(QStringLiteral("refreshInspector")).toBool()) {
+            if (root.value(QStringLiteral("refreshInspector")).toBool()) {
                 const QString targetId =
                     !m_metaAssetId.isEmpty()
                         ? m_metaAssetId
@@ -154,16 +181,20 @@ void PluginController::runAction(const QString& pluginId, const QString& actionI
             }
             emit actionCompleted(pluginId, actionId, true, summary);
         },
-        [this](const FfiCallResult& sub) {
-            m_runningReqId = 0;
-            setRunning(false);
+        [this, reqIdHolder](const FfiCallResult& sub) {
+            removeRunningRequest(*reqIdHolder);
             showToast(sub.message, QStringLiteral("error"));
         });
 }
 
 void PluginController::cancelRunningAction() {
-    if (!m_running || m_runningReqId == 0) return;
-    if (miaopic_plugin_cancel_action(m_runningReqId)) {
+    if (m_runningRequests.isEmpty()) return;
+    bool anyCancelled = false;
+    for (const auto& [reqId, pid] : m_runningRequests) {
+        Q_UNUSED(pid);
+        if (reqId != 0 && miaopic_plugin_cancel_action(reqId)) anyCancelled = true;
+    }
+    if (anyCancelled) {
         showToast(QStringLiteral("正在中止插件动作..."), QStringLiteral("info"));
     }
 }
@@ -194,29 +225,45 @@ void PluginController::cleanupPluginData(const QString& pluginId) {
 }
 
 void PluginController::refreshL3Codecs() {
-    const QString appL3 = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("codecs-l3"));
-    if (QDir(appL3).exists()) {
-        const QByteArray utf8 = QDir::toNativeSeparators(appL3).toUtf8();
-        miaopic_ffi_result_free(miaopic_media_register_l3_dir(utf8.constData()));
-    }
+    const uint64_t seq = ++m_l3Seq;
+    const QString appL3 =
+        QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("codecs-l3"));
+    QString userL3;
     if (!QStandardPaths::isTestModeEnabled()) {
-        const QString appData = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
-        if (!appData.isEmpty()) {
-            const QString userL3 = QDir(appData).filePath(QStringLiteral("codecs-l3"));
-            if (QDir(userL3).exists()) {
-                const QByteArray utf8 = QDir::toNativeSeparators(userL3).toUtf8();
-                miaopic_ffi_result_free(miaopic_media_register_l3_dir(utf8.constData()));
-            }
+        if (const QString appData =
+                QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+            !appData.isEmpty()) {
+            userL3 = QDir(appData).filePath(QStringLiteral("codecs-l3"));
         }
     }
 
-    MiaoFfiResult raw = miaopic_media_list_l3_codecs();
-    if (raw.code == MiaoFfiErrorCode_Ok && raw.payload_json != nullptr) {
-        const QByteArray json(raw.payload_json);
-        m_l3CodecStatus = JsonUtil::parseObject(json).toVariantMap();
-        emit l3CodecStatusChanged();
-    }
-    miaopic_ffi_result_free(raw);
+    UiAsync::runOnPool(
+        nullptr, this,
+        [appL3, userL3]() -> std::pair<bool, QVariantMap> {
+            if (QDir(appL3).exists()) {
+                const QByteArray utf8 = QDir::toNativeSeparators(appL3).toUtf8();
+                miaopic_ffi_result_free(miaopic_media_register_l3_dir(utf8.constData()));
+            }
+            if (!userL3.isEmpty() && QDir(userL3).exists()) {
+                const QByteArray utf8 = QDir::toNativeSeparators(userL3).toUtf8();
+                miaopic_ffi_result_free(miaopic_media_register_l3_dir(utf8.constData()));
+            }
+            MiaoFfiResult raw = miaopic_media_list_l3_codecs();
+            std::pair<bool, QVariantMap> out{false, {}};
+            if (raw.code == MiaoFfiErrorCode_Ok && raw.payload_json != nullptr) {
+                out.first = true;
+                out.second = JsonUtil::parseObject(QByteArray(raw.payload_json)).toVariantMap();
+            }
+            miaopic_ffi_result_free(raw);
+            return out;
+        },
+        [this, seq](std::pair<bool, QVariantMap> res) {
+            if (seq != m_l3Seq || !res.first) return;
+            if (m_l3CodecStatus != res.second) {
+                m_l3CodecStatus = std::move(res.second);
+                emit l3CodecStatusChanged();
+            }
+        });
 }
 
 void PluginController::openL3CodecsDir() {

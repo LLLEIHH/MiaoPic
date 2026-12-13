@@ -161,3 +161,35 @@ fn webp_iccp_chunk_extraction_works() {
     riff.push(0); // padding byte for odd length
     assert_eq!(extract_webp_icc(&riff).as_deref(), Some(icc_payload.as_slice()));
 }
+
+#[test]
+fn is_identity_srgb_icc_rejects_monitor_profile_with_srgb_substring() {
+    let std_srgb = ColorProfile::new_srgb().encode().expect("encode std sRGB");
+    assert!(
+        ColorCore::is_identity_srgb_icc(&std_srgb),
+        "标准 sRGB ICC 应被判定为恒等 sRGB"
+    );
+
+    let p3 = ColorProfile::new_display_p3().encode().expect("encode Display P3");
+    assert!(
+        !ColorCore::is_identity_srgb_icc(&p3),
+        "Display P3 绝不得被判定为恒等 sRGB"
+    );
+
+    // 构造 desc 为 "Dell U2723QE sRGB Mode" 的显示器配置文件桩
+    let desc_ascii = b"Dell U2723QE sRGB Mode\0";
+    let mut monitor_icc = vec![0u8; 200];
+    monitor_icc[0..4].copy_from_slice(&200u32.to_be_bytes());
+    monitor_icc[36..40].copy_from_slice(b"acsp");
+    monitor_icc[128..132].copy_from_slice(&1u32.to_be_bytes());
+    monitor_icc[132..136].copy_from_slice(b"desc");
+    monitor_icc[136..140].copy_from_slice(&144u32.to_be_bytes());
+    monitor_icc[140..144].copy_from_slice(&((12 + desc_ascii.len()) as u32).to_be_bytes());
+    monitor_icc[144..148].copy_from_slice(b"desc");
+    monitor_icc[152..156].copy_from_slice(&(desc_ascii.len() as u32).to_be_bytes());
+    monitor_icc[156..156 + desc_ascii.len()].copy_from_slice(desc_ascii);
+    assert!(
+        !ColorCore::is_identity_srgb_icc(&monitor_icc),
+        "含 'sRGB' 子串的显示器校色配置（如 Dell U2723QE sRGB Mode）不得误判为恒等 sRGB"
+    );
+}

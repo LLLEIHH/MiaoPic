@@ -112,22 +112,25 @@ fn try_decode_uncompressed_dds(bytes: &[u8]) -> MiaoResult<Option<DecodedImage>>
     let width = le_u32(bytes, 16);
     let pf_flags = le_u32(bytes, 80);
 
-    let (data_off, kind) = if (pf_flags & 0x4) != 0 && &bytes[84..88] == b"DX10" {
+    let (data_off, kind, alpha_channel_valid) = if (pf_flags & 0x4) != 0 && &bytes[84..88] == b"DX10" {
         if bytes.len() < 148 {
             return Ok(None);
         }
         match le_u32(bytes, 128) {
-            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => (148usize, 0u8),
-            DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => (148usize, 1u8),
+            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => (148usize, 0u8, true),
+            DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => (148usize, 1u8, true),
             _ => return Ok(None),
         }
     } else if (pf_flags & 0x40) != 0 {
         let bit_count = le_u32(bytes, 88);
         let r_mask = le_u32(bytes, 92);
+        // DDPF_ALPHAPIXELS (0x1)：未置位时 32-bit 属 X8R8G8B8 / X8B8G8R8，第 4 字节为未定义填充位而非 Alpha
+        let has_alpha_flag = (pf_flags & 0x1) != 0;
         match bit_count {
-            32 if r_mask == 0x0000_00FF => (128usize, 0u8),
-            32 => (128usize, 1u8),
-            24 => (128usize, 2u8),
+            32 if r_mask == 0x0000_00FF => (128usize, 0u8, has_alpha_flag),
+            32 => (128usize, 1u8, has_alpha_flag),
+            24 if r_mask == 0x0000_00FF => (128usize, 3u8, false),
+            24 => (128usize, 2u8, false),
             _ => return Ok(None),
         }
     } else {
@@ -142,8 +145,15 @@ fn try_decode_uncompressed_dds(bytes: &[u8]) -> MiaoResult<Option<DecodedImage>>
             if src.len() < need {
                 return Err(MiaoError::DecodeFailed("DDS RGBA8 数据截断".into()));
             }
-            let raw = src[..need].to_vec();
-            let alpha = raw.chunks_exact(4).any(|p| p[3] < 255);
+            let mut raw = src[..need].to_vec();
+            let alpha = if alpha_channel_valid {
+                raw.chunks_exact(4).any(|p| p[3] < 255)
+            } else {
+                for px in raw.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+                false
+            };
             (raw, alpha)
         }
         1 => {
@@ -154,17 +164,33 @@ fn try_decode_uncompressed_dds(bytes: &[u8]) -> MiaoResult<Option<DecodedImage>>
             let mut out = Vec::with_capacity(need);
             let mut alpha = false;
             for px in src[..need].chunks_exact(4) {
-                if px[3] < 255 {
-                    alpha = true;
-                }
-                out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                let a = if alpha_channel_valid {
+                    if px[3] < 255 {
+                        alpha = true;
+                    }
+                    px[3]
+                } else {
+                    255
+                };
+                out.extend_from_slice(&[px[2], px[1], px[0], a]);
             }
             (out, alpha)
+        }
+        3 => {
+            let need = pixels * 3;
+            if src.len() < need {
+                return Err(MiaoError::DecodeFailed("DDS RGB8 数据截断".into()));
+            }
+            let mut out = Vec::with_capacity(pixels * 4);
+            for px in src[..need].chunks_exact(3) {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            (out, false)
         }
         _ => {
             let need = pixels * 3;
             if src.len() < need {
-                return Err(MiaoError::DecodeFailed("DDS RGB8 数据截断".into()));
+                return Err(MiaoError::DecodeFailed("DDS BGR8 数据截断".into()));
             }
             let mut out = Vec::with_capacity(pixels * 4);
             for px in src[..need].chunks_exact(3) {

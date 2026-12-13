@@ -150,7 +150,15 @@ fn encode_primary_jpeg(
     );
     let mut rgb = Vec::with_capacity((sdr.width as usize) * (sdr.height as usize) * 3);
     for px in sdr.rgba.chunks_exact(4) {
-        rgb.extend_from_slice(&px[..3]);
+        if px[3] == 255 {
+            rgb.extend_from_slice(&px[..3]);
+        } else {
+            let a = u16::from(px[3]);
+            let inv = 255 - a;
+            rgb.push(((u16::from(px[0]) * a + 255 * inv) / 255) as u8);
+            rgb.push(((u16::from(px[1]) * a + 255 * inv) / 255) as u8);
+            rgb.push(((u16::from(px[2]) * a + 255 * inv) / 255) as u8);
+        }
     }
 
     let mut primary = Vec::new();

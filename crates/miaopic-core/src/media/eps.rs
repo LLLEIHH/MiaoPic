@@ -93,15 +93,20 @@ pub fn decode_eps_scaled(
         })
         .unwrap_or(bytes);
 
-    // 2. 慢车道：L4 独立进程常驻 Ghostscript CLI 管道（仅调用用户本机已安装的 gs）
-    if gs_pipe::is_gs_available() {
-        let png_bytes = gs_pipe::render_eps_via_gs(ps_slice, target_edge_hint)?;
-        let (mut img, icc) = decode::decode_png_fast_with_icc(&png_bytes, true)?;
-        if let Some(icc_bytes) = icc {
-            decode::apply_rgb_icc_to_srgb_rgba8(&mut img.rgba, &icc_bytes);
+    // 2. 慢车道：L4 独立进程常驻 Ghostscript CLI 管道（单次查询缓存路径，失败或超时后继续尝试 EPSI 预览兜底）
+    let mut gs_err: Option<MiaoError> = None;
+    if let Some(gs_bin) = gs_pipe::find_gs_executable() {
+        match gs_pipe::render_eps_via_gs_bin(&gs_bin, ps_slice, target_edge_hint).and_then(|png_bytes| {
+            let (mut img, icc) = decode::decode_png_fast_with_icc(&png_bytes, true)?;
+            if let Some(icc_bytes) = icc {
+                decode::apply_rgb_icc_to_srgb_rgba8(&mut img.rgba, &icc_bytes);
+            }
+            let (nw, nh) = (img.width, img.height);
+            Ok((img, nw, nh))
+        }) {
+            Ok(out) => return Ok(out),
+            Err(err) => gs_err = Some(err),
         }
-        let (nw, nh) = (img.width, img.height);
-        return Ok((img, nw, nh));
     }
 
     // 3. 纯 Rust 兜底：ASCII EPSI `%%BeginPreview:` 嵌入式单色/灰度预览
@@ -110,17 +115,30 @@ pub fn decode_eps_scaled(
         return Ok((img, nw, nh));
     }
 
+    if let Some(err) = gs_err {
+        return Err(err);
+    }
+
     Err(MiaoError::UnsupportedFormat(
         "该纯文本 EPS 未含内嵌 TIFF 预览，请在本机安装 Ghostscript (gs) 或启用「全格式增强插件」预览".into(),
     ))
 }
 
-/// 纯 Rust 解析 EPSI `%%BeginPreview: <width> <height> <depth> <lines>` 预览段（支持 1-bit 与 8-bit 灰度）。
+/// 纯 Rust 字节扫描解析 EPSI `%%BeginPreview: <width> <height> <depth> <lines>`（不受后文二进制非 UTF-8 载荷影响）。
 fn decode_epsi_preview(ps: &[u8]) -> Option<DecodedImage> {
-    let text = std::str::from_utf8(&ps[..ps.len().min(2 * 1024 * 1024)]).ok()?;
-    let begin_idx = text.find("%%BeginPreview:")?;
-    let mut lines = text[begin_idx..].lines();
-    let header_line = lines.next()?.trim_start_matches("%%BeginPreview:").trim();
+    const BEGIN_TAG: &[u8] = b"%%BeginPreview:";
+    const END_TAG: &[u8] = b"%%EndPreview";
+    let window = &ps[..ps.len().min(2 * 1024 * 1024)];
+    let begin_idx = window.windows(BEGIN_TAG.len()).position(|w| w == BEGIN_TAG)?;
+    let rest = &window[begin_idx + BEGIN_TAG.len()..];
+    let end_idx = rest
+        .windows(END_TAG.len())
+        .position(|w| w == END_TAG)
+        .unwrap_or(rest.len());
+    let section = &rest[..end_idx];
+
+    let mut lines = section.split(|&b| b == b'\n' || b == b'\r');
+    let header_line = std::str::from_utf8(lines.next()?).ok()?.trim();
     let mut nums = header_line.split_whitespace();
     let width: u32 = nums.next()?.parse().ok()?;
     let height: u32 = nums.next()?.parse().ok()?;
@@ -130,13 +148,19 @@ fn decode_epsi_preview(ps: &[u8]) -> Option<DecodedImage> {
     }
 
     let mut hex_bytes = Vec::new();
-    for line in lines {
-        let t = line.trim();
-        if t.starts_with("%%EndPreview") {
+    for raw_line in lines {
+        let trimmed = raw_line.trim_ascii();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with(END_TAG) {
             break;
         }
-        let payload = t.trim_start_matches('%').trim();
-        let mut nibbles = payload.bytes().filter(u8::is_ascii_hexdigit);
+        let mut payload = trimmed;
+        while let Some(r) = payload.strip_prefix(b"%") {
+            payload = r;
+        }
+        let mut nibbles = payload.iter().copied().filter(u8::is_ascii_hexdigit);
         while let (Some(hi), Some(lo)) = (nibbles.next(), nibbles.next()) {
             let v = (hex_val(hi)? << 4) | hex_val(lo)?;
             hex_bytes.push(v);

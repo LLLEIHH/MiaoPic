@@ -1,24 +1,36 @@
 //! Step 1.6 自由白板（Moodboard）FFI 核心逻辑：CRUD、单事务 Patch、导出与反向引用。
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 
 use miaopic_core::board::{
     self, BoardBgStyle, BoardMeta, BoardNode, BoardNodeType, BoardNodeUpsert, BoardPatch, Viewport,
 };
+use miaopic_core::db::indexed_fs::normalize_path_key;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::error::MiaoFfiResult;
-use crate::ffi_util::{parse_req, ro_json_op, rw_json_op};
+use crate::ffi_util::{core_result_json, parse_req, ro_json_op, rw_json_op};
 #[cfg(test)]
 use crate::ffi_util::json_ok;
 #[cfg(test)]
 use crate::library_dto::BoardSummaryDto;
 
-static LAST_BOARD_PATCH_SEQ: LazyLock<Mutex<HashMap<(PathBuf, String), u64>>> =
+static LAST_BOARD_PATCH_SEQ: LazyLock<Mutex<HashMap<(String, String), u64>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(crate) fn prune_board_patch_seq_for_db(db_path: Option<&Path>) {
+    let mut map = LAST_BOARD_PATCH_SEQ.lock().unwrap_or_else(|e| e.into_inner());
+    match db_path {
+        Some(p) => {
+            let key = normalize_path_key(p);
+            map.retain(|(k, _), _| k != &key);
+        }
+        None => map.clear(),
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -170,8 +182,13 @@ pub(crate) fn board_rename_sync(db_path: &Path, board_id: &str, new_name: &str) 
 }
 
 pub(crate) fn board_delete_sync(db_path: &Path, board_id: &str) -> MiaoFfiResult {
+    let db_key = normalize_path_key(db_path);
     rw_json_op(db_path, |db| {
         board::delete_board(db.conn_mut(), board_id)?;
+        LAST_BOARD_PATCH_SEQ
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(db_key, board_id.to_string()));
         Ok(json!({ "deleted": board_id }))
     })
 }
@@ -228,7 +245,7 @@ pub(crate) fn board_commit_patch_sync(db_path: &Path, board_id: &str, patch_json
         delete_ids: req.delete_ids,
     };
     let patch_seq = req.patch_seq;
-    let db_key = std::fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+    let db_key = normalize_path_key(db_path);
     rw_json_op(db_path, |db| {
         let stale_skipped = if let Some(seq) = patch_seq {
             let key = (db_key.clone(), board_id.to_string());
@@ -256,16 +273,17 @@ pub(crate) fn board_export_mboard_sync(
     output_path: &Path,
     include_originals: bool,
 ) -> MiaoFfiResult {
-    ro_json_op(db_path, |db| {
-        let out = board::export_mboard(db.conn(), board_id, output_path, include_originals)?;
-        Ok(json!({
-            "outputPath": out.output_path,
-            "nodeCount": out.node_count,
-            "bundledAssets": out.bundled_assets,
-            "missingAssets": out.missing_assets,
-            "totalBytes": out.total_bytes,
-        }))
-    })
+    core_result_json(
+        board::export_mboard_pooled(db_path, board_id, output_path, include_originals).map(|out| {
+            json!({
+                "outputPath": out.output_path,
+                "nodeCount": out.node_count,
+                "bundledAssets": out.bundled_assets,
+                "missingAssets": out.missing_assets,
+                "totalBytes": out.total_bytes,
+            })
+        }),
+    )
 }
 
 pub(crate) fn board_referenced_for_assets_sync(db_path: &Path, ids_json: &str) -> MiaoFfiResult {

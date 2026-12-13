@@ -10,6 +10,8 @@ Rectangle {
     property bool open: false
     property int currentIndex: 0
     property int totalCount: 0
+    property bool standaloneMode: false
+    property var standaloneMeta: null
 
     readonly property bool hovered: stripHover.hovered
 
@@ -53,8 +55,12 @@ Rectangle {
         delegate: Rectangle {
             id: cell
             required property int index
-            readonly property var meta: LibraryController.assetAt(cell.index)
-            readonly property bool isCurrent: cell.index === stripRoot.currentIndex
+            readonly property var meta: stripRoot.standaloneMode
+                ? (stripRoot.standaloneMeta || ({}))
+                : LibraryController.assetAt(cell.index)
+            readonly property bool isCurrent: stripRoot.standaloneMode
+                ? (cell.index === 0)
+                : (cell.index === stripRoot.currentIndex)
 
             width: 54
             height: 54

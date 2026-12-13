@@ -58,12 +58,6 @@ pub unsafe extern "C" fn miaopic_color_init_user_dir(user_icc_dir: *const c_char
     })
 }
 
-/// 列出全部可用默认 CMYK ICC（内置 CC0-1.0 + 系统只读发现 + 用户个人导入）。
-#[no_mangle]
-pub extern "C" fn miaopic_color_list_cmyk_profiles() -> MiaoFfiResult {
-    ffi_try(|| Ok(json_ok(&current_cmyk_payload())))
-}
-
 /// 切换未嵌 ICC 的 CMYK 素材默认兜底 Profile（传空或 `builtin:cgats001-micro` 切回内置 CC0）。
 #[no_mangle]
 pub unsafe extern "C" fn miaopic_color_set_cmyk_profile(

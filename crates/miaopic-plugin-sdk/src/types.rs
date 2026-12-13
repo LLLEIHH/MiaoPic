@@ -198,6 +198,14 @@ pub struct AssetCard {
     pub abs_path: String,
     pub is_offline: bool,
     pub hdr_type: String,
+    #[serde(default)]
+    pub color_mode: String,
+    #[serde(default)]
+    pub bit_depth: i64,
+    #[serde(default)]
+    pub icc_profile: Option<String>,
+    #[serde(default)]
+    pub top_colors: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -325,6 +333,11 @@ pub struct MediaExportParams {
     pub overwrite_original: bool,
     #[serde(default)]
     pub overwrite_confirmed: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub color_space: String,
+    pub strip_metadata: bool,
+    #[serde(default)]
+    pub rotate_degrees: i32,
 }
 
 impl MediaExportParams {
@@ -344,6 +357,9 @@ impl MediaExportParams {
             background_hex: None,
             overwrite_original: false,
             overwrite_confirmed: false,
+            color_space: String::new(),
+            strip_metadata: true,
+            rotate_degrees: 0,
         }
     }
 }

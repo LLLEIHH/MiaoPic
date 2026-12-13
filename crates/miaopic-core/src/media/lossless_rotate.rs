@@ -1,7 +1,9 @@
 //! 无损 90°/180°/270° 旋转（$D_4$ 群 EXIF 方向无损复合与 JPEG / PNG / WebP 流式容器重写）。
 
+use std::ops::ControlFlow;
+
 use crate::error::{MiaoError, MiaoResult};
-use crate::media::decode::extract_exif_orientation;
+use crate::media::decode::{extract_exif_orientation, for_each_jpeg_marker};
 use crate::media::format::ImageFormat;
 
 use super::lossless_ops::{assemble_webp_riff, ensure_webp_vp8x, parse_webp_chunks};
@@ -43,6 +45,25 @@ pub fn lossless_rotate_orientation(
         return Ok(bytes.to_vec());
     }
     let next = compose_exif_orientation(extract_exif_orientation(fmt, bytes), norm_deg);
+    write_orientation_exif(fmt, bytes, next)
+}
+
+/// 将指定 EXIF Orientation（1..=8）写入容器（仅在无现有 EXIF 或现有 EXIF 含 `0x0112` 时生效；绝不覆盖摧毁原有 EXIF）。
+pub(crate) fn set_exif_orientation(
+    fmt: ImageFormat,
+    bytes: &[u8],
+    orientation: u16,
+) -> MiaoResult<Vec<u8>> {
+    if !(1..=8).contains(&orientation) {
+        return Err(MiaoError::InvalidArgs(format!("非法 EXIF Orientation: {orientation}")));
+    }
+    if orientation == 1 && extract_exif_orientation(fmt, bytes) == 1 {
+        return Ok(bytes.to_vec());
+    }
+    write_orientation_exif(fmt, bytes, orientation)
+}
+
+fn write_orientation_exif(fmt: ImageFormat, bytes: &[u8], next: u16) -> MiaoResult<Vec<u8>> {
     match fmt {
         ImageFormat::Jpeg => rewrite_jpeg_orientation(bytes, next),
         ImageFormat::Png => rewrite_png_orientation(bytes, next),
@@ -111,48 +132,22 @@ fn rewrite_jpeg_orientation(bytes: &[u8], next_orient: u16) -> MiaoResult<Vec<u8
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         return Err(MiaoError::DecodeFailed("非法 JPEG 文件头".into()));
     }
-    let mut out = bytes.to_vec();
-    let mut pos = 2usize;
-    while pos + 4 <= out.len() {
-        if out[pos] != 0xFF {
-            break;
+    let mut exif_tiff_range = None;
+    for_each_jpeg_marker(bytes, |seg| {
+        if seg.marker == 0xE1 && seg.payload.starts_with(b"Exif\0\0") {
+            exif_tiff_range = Some((seg.payload_start + 6)..(seg.payload_start + seg.payload.len()));
+            return ControlFlow::Break(());
         }
-        while pos < out.len() && out[pos] == 0xFF {
-            pos += 1;
+        ControlFlow::Continue(())
+    });
+    if let Some(range) = exif_tiff_range {
+        let mut out = bytes.to_vec();
+        if patch_tiff_orientation_inplace(&mut out[range], next_orient) {
+            return Ok(out);
         }
-        if pos >= out.len() {
-            break;
-        }
-        let marker = out[pos];
-        pos += 1;
-        if marker == 0xDA || marker == 0xD9 {
-            break;
-        }
-        if matches!(marker, 0x01 | 0xD0..=0xD8) {
-            continue;
-        }
-        if pos + 2 > out.len() {
-            break;
-        }
-        let seg_len = u16::from_be_bytes([out[pos], out[pos + 1]]) as usize;
-        if seg_len < 2 || pos + seg_len > out.len() {
-            break;
-        }
-        if marker == 0xE1 && out[pos + 2..pos + seg_len].starts_with(b"Exif\0\0") {
-            let tiff_slice = &mut out[pos + 8..pos + seg_len];
-            if patch_tiff_orientation_inplace(tiff_slice, next_orient) {
-                return Ok(out);
-            }
-            let mut app1 = b"Exif\0\0".to_vec();
-            app1.extend_from_slice(&build_minimal_exif_tiff(next_orient));
-            let mut replacement = Vec::with_capacity(out.len() + app1.len());
-            replacement.extend_from_slice(&out[..pos]);
-            replacement.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
-            replacement.extend_from_slice(&app1);
-            replacement.extend_from_slice(&out[pos + seg_len..]);
-            return Ok(replacement);
-        }
-        pos += seg_len;
+        return Err(MiaoError::UnsupportedFormat(
+            "JPEG 现有 EXIF 缺少 Orientation (0x0112) 标签，拒绝整块覆盖以保护原有相机/版权元数据".into(),
+        ));
     }
 
     let mut app1 = b"Exif\0\0".to_vec();
@@ -201,7 +196,9 @@ fn rewrite_png_orientation(bytes: &[u8], next_orient: u16) -> MiaoResult<Vec<u8>
         if ctype == b"eXIf" {
             let mut exif = bytes[pos + 8..pos + 8 + len].to_vec();
             if !patch_tiff_orientation_inplace(&mut exif, next_orient) {
-                exif = build_minimal_exif_tiff(next_orient);
+                return Err(MiaoError::UnsupportedFormat(
+                    "PNG 现有 eXIf 缺少 Orientation (0x0112) 标签，拒绝整块覆盖以保护原有元数据".into(),
+                ));
             }
             push_png_chunk(&mut out, b"eXIf", &exif);
             wrote_exif = true;
@@ -228,7 +225,9 @@ fn rewrite_webp_orientation(bytes: &[u8], next_orient: u16) -> MiaoResult<Vec<u8
         if fourcc == b"EXIF" {
             let prefix_len = if data.starts_with(b"Exif\0\0") { 6 } else { 0 };
             if !patch_tiff_orientation_inplace(&mut data[prefix_len..], next_orient) {
-                *data = build_minimal_exif_tiff(next_orient);
+                return Err(MiaoError::UnsupportedFormat(
+                    "WebP 现有 EXIF 缺少 Orientation (0x0112) 标签，拒绝整块覆盖以保护原有元数据".into(),
+                ));
             }
             patched_exif = true;
         }

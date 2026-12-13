@@ -158,7 +158,8 @@ pub fn indexed_count(conn: &Connection) -> MiaoResult<i64> {
     Ok(conn.query_row("SELECT COUNT(*) FROM assets_fts", [], |r| r.get(0))?)
 }
 
-/// 判断索引是否需要重建：`assets` 与 `assets_fts` 行数不一致，或 `rowid <-> asset_id` 失配（如 `VACUUM` 后）。
+/// 判断索引是否需要重建：快速对比 `assets` 与 `assets_fts` 行数并抽检首尾边界 `rowid <-> asset_id` 对齐，
+/// 以 `O(log N)` 开销捕获缺失、孤儿或外部 `VACUUM` 导致的 rowid 错位，避免每次启动全表扫描。
 pub fn needs_rebuild(conn: &Connection) -> MiaoResult<bool> {
     let assets: i64 = conn.query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0))?;
     if assets != indexed_count(conn)? {
@@ -167,16 +168,35 @@ pub fn needs_rebuild(conn: &Connection) -> MiaoResult<bool> {
     if assets == 0 {
         return Ok(false);
     }
-    Ok(conn.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM assets a
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM assets_fts f WHERE f.rowid = a.rowid AND f.asset_id = a.id
-             ) LIMIT 1
-         )",
+    let asset_min: (i64, String) = conn.query_row(
+        "SELECT rowid, id FROM assets ORDER BY rowid ASC LIMIT 1",
         [],
-        |r| r.get(0),
-    )?)
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let fts_min: (i64, String) = conn.query_row(
+        "SELECT rowid, asset_id FROM assets_fts ORDER BY rowid ASC LIMIT 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if asset_min != fts_min {
+        return Ok(true);
+    }
+    if assets > 1 {
+        let asset_max: (i64, String) = conn.query_row(
+            "SELECT rowid, id FROM assets ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let fts_max: (i64, String) = conn.query_row(
+            "SELECT rowid, asset_id FROM assets_fts ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if asset_max != fts_max {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]

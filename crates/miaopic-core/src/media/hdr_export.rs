@@ -31,6 +31,8 @@ use crate::media::hdr::{HdrKind, HdrLinearImage, LinearColorSpace, ToneMapOperat
 const HIST_BINS: usize = 4096;
 const LOG2_MIN: f32 = -10.0; // 2^-10 ≈ 0.00098 (≈ 0.2 nits)
 const LOG2_MAX: f32 = 6.65;  // 2^6.65 ≈ 100.4 (≈ 20,380 nits)
+const PAR_PIXEL_THRESHOLD: usize = 65_536;
+const CMYK_CHUNK_PX: usize = 16_384;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExportColorSpace {
@@ -165,17 +167,30 @@ pub fn hdr_to_sdr_export_pixels(
     let is_p3 = hdr.color_space == LinearColorSpace::LinearDisplayP3;
     let src = &hdr.rgba16f;
 
-    // 针对 CMYK 目标：先生成线性/OkLCh 收敛的浮点 sRGB，再交由 moxcms 四面体 + BPC 转印刷 CMYK 并做 TPDF 抖动
+    // 针对 CMYK 目标：将色调映射后的线性 Display P3 经 sRGB TRC 直接送入 Display P3 → CMYK 四面体 + BPC，
+    // 避免先压死到 sRGB 色域而丢失可印刷青/绿色域，同时分块并行复用 16K 暂存缓冲。
     if target_cs == ExportColorSpace::Cmyk {
-        let mut srgb_f32 = vec![0.0f32; pixel_count * 3];
-        srgb_f32.par_chunks_mut(3).enumerate().for_each(|(i, dst)| {
-            let mapped = map_pixel_to_linear_rec709(src, i, gain, is_p3, effective_op, &bt2390);
-            let comp = oklch_soft_gamut_compress_srgb(mapped);
-            dst[0] = linear_to_srgb(comp[0]);
-            dst[1] = linear_to_srgb(comp[1]);
-            dst[2] = linear_to_srgb(comp[2]);
-        });
-        let cmyk = srgb_f32_to_cmyk8_dithered(&srgb_f32, pixel_count)?;
+        let cmyk = transform_rgb_to_cmyk8_chunked(
+            ColorCore::global().display_p3_profile(),
+            pixel_count,
+            |start_px, count, p3_buf| {
+                p3_buf.clear();
+                p3_buf.reserve(count * 3);
+                for local_i in 0..count {
+                    let p3_lin = map_pixel_to_linear_p3(
+                        src,
+                        start_px + local_i,
+                        gain,
+                        is_p3,
+                        effective_op,
+                        &bt2390,
+                    );
+                    p3_buf.push(linear_to_srgb(p3_lin[0]));
+                    p3_buf.push(linear_to_srgb(p3_lin[1]));
+                    p3_buf.push(linear_to_srgb(p3_lin[2]));
+                }
+            },
+        )?;
         return Ok(ExportPixelBuffer {
             width: hdr.width,
             height: hdr.height,
@@ -188,13 +203,13 @@ pub fn hdr_to_sdr_export_pixels(
     rgba.par_chunks_mut(4).enumerate().for_each(|(i, dst_px)| {
         let s = i * 4;
         let a = f16::from_bits(src[s + 3]).to_f32().clamp(0.0, 1.0);
-        let mapped709 = map_pixel_to_linear_rec709(src, i, gain, is_p3, effective_op, &bt2390);
         let lin_target = match target_cs {
-            ExportColorSpace::Srgb => oklch_soft_gamut_compress_srgb(mapped709),
+            ExportColorSpace::Srgb => {
+                let mapped709 = map_pixel_to_linear_rec709(src, i, gain, is_p3, effective_op, &bt2390);
+                oklch_soft_gamut_compress_srgb(mapped709)
+            }
             ExportColorSpace::DisplayP3 => {
-                let p3 = mul_mat3(&MAT3_REC709_TO_P3, mapped709);
-                let c = soft_gamut_compress(p3);
-                [c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0)]
+                map_pixel_to_linear_p3(src, i, gain, is_p3, effective_op, &bt2390)
             }
             ExportColorSpace::Cmyk => unreachable!(),
         };
@@ -228,6 +243,32 @@ fn map_pixel_to_linear_rec709(
         f16::from_bits(src[s + 2]).to_f32() * gain,
     ];
     let rgb = if is_p3 { mul_mat3(&MAT3_P3_TO_REC709, raw) } else { raw };
+    apply_tone_map(rgb, op, bt2390)
+}
+
+#[inline]
+fn map_pixel_to_linear_p3(
+    src: &[u16],
+    idx: usize,
+    gain: f32,
+    is_p3: bool,
+    op: ToneMapOperator,
+    bt2390: &Bt2390Params,
+) -> [f32; 3] {
+    let s = idx * 4;
+    let raw = [
+        f16::from_bits(src[s]).to_f32() * gain,
+        f16::from_bits(src[s + 1]).to_f32() * gain,
+        f16::from_bits(src[s + 2]).to_f32() * gain,
+    ];
+    let p3_raw = if is_p3 { raw } else { mul_mat3(&MAT3_REC709_TO_P3, raw) };
+    let mapped = apply_tone_map(p3_raw, op, bt2390);
+    let comp = soft_gamut_compress(mapped);
+    [comp[0].clamp(0.0, 1.0), comp[1].clamp(0.0, 1.0), comp[2].clamp(0.0, 1.0)]
+}
+
+#[inline]
+fn apply_tone_map(rgb: [f32; 3], op: ToneMapOperator, bt2390: &Bt2390Params) -> [f32; 3] {
     match op {
         ToneMapOperator::AgX => tone_map_agx(rgb),
         ToneMapOperator::Bt2390 => tone_map_bt2390_with_params(rgb, bt2390),
@@ -245,11 +286,11 @@ pub fn convert_sdr_to_export_color_space(
 ) -> MiaoResult<ExportPixelBuffer> {
     let pixel_count = (img.width as usize) * (img.height as usize);
     let core = ColorCore::global();
-    let src_prof = src_icc
-        .filter(|b| !b.is_empty())
+    let custom_rgb_prof = src_icc
+        .filter(|b| !b.is_empty() && !ColorCore::is_identity_srgb_icc(b))
         .and_then(|b| ColorProfile::new_from_slice(b).ok())
-        .filter(|p| p.color_space == DataColorSpace::Rgb)
-        .unwrap_or_else(|| core.srgb_profile().clone());
+        .filter(|p| p.color_space == DataColorSpace::Rgb);
+    let effective_src_prof = custom_rgb_prof.as_ref().unwrap_or_else(|| core.srgb_profile());
 
     match target_cs {
         ExportColorSpace::Srgb => {
@@ -259,52 +300,113 @@ pub fn convert_sdr_to_export_color_space(
             Ok(ExportPixelBuffer { width: img.width, height: img.height, color_space: target_cs, pixels: img.rgba })
         }
         ExportColorSpace::DisplayP3 => {
-            let t = src_prof
+            let t = effective_src_prof
                 .create_transform_8bit(Layout::Rgba, core.display_p3_profile(), Layout::Rgba, transform::rgb_transform_options(false))
                 .map_err(|e| MiaoError::DecodeFailed(format!("创建目标 Display P3 色彩变换失败: {e:?}")))?;
             let mut dst = vec![0u8; img.rgba.len()];
-            t.transform(&img.rgba, &mut dst)
-                .map_err(|e| MiaoError::DecodeFailed(format!("Display P3 色彩转换失败: {e:?}")))?;
-            for (d, s) in dst.chunks_exact_mut(4).zip(img.rgba.chunks_exact(4)) {
-                d[3] = s[3];
+            let run_chunk = |src_chunk: &[u8], dst_chunk: &mut [u8]| -> MiaoResult<()> {
+                t.transform(src_chunk, dst_chunk)
+                    .map_err(|e| MiaoError::DecodeFailed(format!("Display P3 色彩转换失败: {e:?}")))?;
+                for (d, s) in dst_chunk.chunks_exact_mut(4).zip(src_chunk.chunks_exact(4)) {
+                    d[3] = s[3];
+                }
+                Ok(())
+            };
+            if pixel_count >= PAR_PIXEL_THRESHOLD {
+                dst.par_chunks_mut(CMYK_CHUNK_PX * 4)
+                    .zip(img.rgba.par_chunks(CMYK_CHUNK_PX * 4))
+                    .try_for_each(|(d, s)| run_chunk(s, d))?;
+            } else {
+                run_chunk(&img.rgba, &mut dst)?;
             }
             Ok(ExportPixelBuffer { width: img.width, height: img.height, color_space: target_cs, pixels: dst })
         }
         ExportColorSpace::Cmyk => {
-            if let Some(icc) = src_icc {
-                let _ = crate::color_core::convert_rgba8_icc_to_srgb8_inplace(&mut img.rgba, icc);
-            }
-            let mut srgb_f32 = Vec::with_capacity(pixel_count * 3);
-            for px in img.rgba.chunks_exact(4) {
-                srgb_f32.extend_from_slice(&[f32::from(px[0]) / 255.0, f32::from(px[1]) / 255.0, f32::from(px[2]) / 255.0]);
-            }
-            let cmyk = srgb_f32_to_cmyk8_dithered(&srgb_f32, pixel_count)?;
+            // 广色域 RGB ICC（Display P3 / Adobe RGB / ProPhoto 等）直连 active_cmyk_profile，
+            // 跳过 8-bit sRGB 往返裁切，完整保留印刷青/绿色域。
+            let direct_res = transform_rgba8_to_cmyk8(effective_src_prof, &img.rgba, pixel_count);
+            let cmyk = match direct_res {
+                Ok(out) => out,
+                Err(_) if custom_rgb_prof.is_some() => {
+                    if let Some(icc) = src_icc {
+                        let _ = crate::color_core::convert_rgba8_icc_to_srgb8_inplace(&mut img.rgba, icc);
+                    }
+                    transform_rgba8_to_cmyk8(core.srgb_profile(), &img.rgba, pixel_count)?
+                }
+                Err(err) => return Err(err),
+            };
             Ok(ExportPixelBuffer { width: img.width, height: img.height, color_space: target_cs, pixels: cmyk })
         }
     }
 }
 
-fn srgb_f32_to_cmyk8_dithered(srgb_f32: &[f32], pixel_count: usize) -> MiaoResult<Vec<u8>> {
+fn transform_rgba8_to_cmyk8(
+    src_prof: &ColorProfile,
+    src_rgba: &[u8],
+    pixel_count: usize,
+) -> MiaoResult<Vec<u8>> {
+    transform_rgb_to_cmyk8_chunked(src_prof, pixel_count, |start_px, count, rgb_buf| {
+        rgb_buf.clear();
+        rgb_buf.reserve(count * 3);
+        let byte_start = start_px * 4;
+        for px in src_rgba[byte_start..byte_start + count * 4].chunks_exact(4) {
+            rgb_buf.push(f32::from(px[0]) / 255.0);
+            rgb_buf.push(f32::from(px[1]) / 255.0);
+            rgb_buf.push(f32::from(px[2]) / 255.0);
+        }
+    })
+}
+
+/// 分块 Rayon 并行执行 `src_prof(RGB f32) -> active_cmyk_profile(CMYK f32) -> TPDF CMYK8`，
+/// 每线程仅复用 `16K` 像素暂存缓冲（彻底规避 64MP 图像 2.5GB 峰值内存）。
+fn transform_rgb_to_cmyk8_chunked(
+    src_prof: &ColorProfile,
+    pixel_count: usize,
+    fill_rgb_chunk: impl Fn(usize, usize, &mut Vec<f32>) + Sync,
+) -> MiaoResult<Vec<u8>> {
     let core = ColorCore::global();
     let cmyk_prof = core.active_cmyk_profile();
-    let t = core
-        .srgb_profile()
+    let t = src_prof
         .create_transform_f32(
             Layout::Rgb,
             &cmyk_prof,
             Layout::Rgba,
             transform::cmyk_transform_options(),
         )
-        .map_err(|e| MiaoError::DecodeFailed(format!("创建 sRGB→CMYK 导出变换失败: {e:?}")))?;
-    let mut cmyk_f32 = vec![0.0f32; pixel_count * 4];
-    t.transform(srgb_f32, &mut cmyk_f32)
-        .map_err(|e| MiaoError::DecodeFailed(format!("CMYK 导出色彩转换失败: {e:?}")))?;
+        .map_err(|e| MiaoError::DecodeFailed(format!("创建 RGB→CMYK 导出变换失败: {e:?}")))?;
+
     let mut out = vec![0u8; pixel_count * 4];
-    for (i, (dst, src)) in out.chunks_exact_mut(4).zip(cmyk_f32.chunks_exact(4)).enumerate() {
-        dst[0] = tpdf_dither_u8(src[0], i * 4);
-        dst[1] = tpdf_dither_u8(src[1], i * 4 + 1);
-        dst[2] = tpdf_dither_u8(src[2], i * 4 + 2);
-        dst[3] = tpdf_dither_u8(src[3], i * 4 + 3);
+    let run_chunk = |start_px: usize, dst_chunk: &mut [u8], rgb_buf: &mut Vec<f32>, cmyk_buf: &mut Vec<f32>| -> MiaoResult<()> {
+        let count = dst_chunk.len() / 4;
+        fill_rgb_chunk(start_px, count, rgb_buf);
+        cmyk_buf.resize(count * 4, 0.0);
+        t.transform(rgb_buf, cmyk_buf)
+            .map_err(|e| MiaoError::DecodeFailed(format!("CMYK 导出色彩转换失败: {e:?}")))?;
+        for (local_i, (dst, src)) in dst_chunk.chunks_exact_mut(4).zip(cmyk_buf.chunks_exact(4)).enumerate() {
+            let idx = start_px + local_i;
+            dst[0] = tpdf_dither_u8(src[0], idx * 4);
+            dst[1] = tpdf_dither_u8(src[1], idx * 4 + 1);
+            dst[2] = tpdf_dither_u8(src[2], idx * 4 + 2);
+            dst[3] = tpdf_dither_u8(src[3], idx * 4 + 3);
+        }
+        Ok(())
+    };
+
+    if pixel_count >= PAR_PIXEL_THRESHOLD {
+        out.par_chunks_mut(CMYK_CHUNK_PX * 4)
+            .enumerate()
+            .try_for_each_init(
+                || (Vec::with_capacity(CMYK_CHUNK_PX * 3), Vec::with_capacity(CMYK_CHUNK_PX * 4)),
+                |(rgb_buf, cmyk_buf), (ci, dst_chunk)| {
+                    run_chunk(ci * CMYK_CHUNK_PX, dst_chunk, rgb_buf, cmyk_buf)
+                },
+            )?;
+    } else {
+        let cap = pixel_count.min(CMYK_CHUNK_PX);
+        let (mut rgb_buf, mut cmyk_buf) = (Vec::with_capacity(cap * 3), Vec::with_capacity(cap * 4));
+        for (ci, dst_chunk) in out.chunks_mut(CMYK_CHUNK_PX * 4).enumerate() {
+            run_chunk(ci * CMYK_CHUNK_PX, dst_chunk, &mut rgb_buf, &mut cmyk_buf)?;
+        }
     }
     Ok(out)
 }
@@ -388,7 +490,7 @@ pub fn encode_clean_png(
     Ok(out)
 }
 
-/// Step 6 洁净编码：TIFF（支持 RGBA8 与印刷 CMYK8，零 HDR 残留块）。
+/// Step 6 洁净编码：TIFF（支持 RGBA8 与印刷 CMYK8，写入 Tag `34675` 目标 ICC，零 HDR 残留块）。
 pub fn encode_clean_tiff(
     pixels: &[u8],
     w: u32,
@@ -398,12 +500,120 @@ pub fn encode_clean_tiff(
     let mut out = Vec::new();
     let mut enc = tiff::encoder::TiffEncoder::new(Cursor::new(&mut out))
         .map_err(|e| MiaoError::DecodeFailed(format!("TIFF 编码器初始化失败: {e}")))?;
+    let icc = target_cs.icc_bytes();
     if target_cs == ExportColorSpace::Cmyk {
-        enc.write_image::<tiff::encoder::colortype::CMYK8>(w, h, pixels)
+        let mut img = enc
+            .new_image::<tiff::encoder::colortype::CMYK8>(w, h)
+            .map_err(|e| MiaoError::DecodeFailed(format!("CMYK TIFF 头部初始化失败: {e}")))?;
+        if !icc.is_empty() {
+            img.encoder()
+                .write_tag(tiff::tags::Tag::Unknown(34675), icc.as_slice())
+                .map_err(|e| MiaoError::DecodeFailed(format!("写入 CMYK TIFF ICC 失败: {e}")))?;
+        }
+        img.write_data(pixels)
             .map_err(|e| MiaoError::DecodeFailed(format!("CMYK TIFF 编码失败: {e}")))?;
     } else {
-        enc.write_image::<tiff::encoder::colortype::RGBA8>(w, h, pixels)
+        let mut img = enc
+            .new_image::<tiff::encoder::colortype::RGBA8>(w, h)
+            .map_err(|e| MiaoError::DecodeFailed(format!("RGBA TIFF 头部初始化失败: {e}")))?;
+        if !icc.is_empty() {
+            img.encoder()
+                .write_tag(tiff::tags::Tag::Unknown(34675), icc.as_slice())
+                .map_err(|e| MiaoError::DecodeFailed(format!("写入 RGBA TIFF ICC 失败: {e}")))?;
+        }
+        img.write_data(pixels)
             .map_err(|e| MiaoError::DecodeFailed(format!("RGBA TIFF 编码失败: {e}")))?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_gamut_adobe_rgb_direct_cmyk_preserves_printable_cyan_over_srgb_roundtrip() {
+        // Adobe RGB 饱和青绿 [0, 220, 190] 远超 sRGB 色域但在印刷 CMYK 可表达范围内；
+        // 直连 Adobe RGB → CMYK 必须保留比先裁切到 8-bit sRGB 再转 CMYK 更高的青色墨量。
+        let adobe_icc = ColorCore::global().adobe_rgb_icc_bytes();
+        let src_rgba = [0u8, 220, 190, 255].repeat(16);
+
+        let direct = convert_sdr_to_export_color_space(
+            DecodedImage::new_opaque(4, 4, src_rgba.clone()).unwrap(),
+            Some(adobe_icc),
+            ExportColorSpace::Cmyk,
+        )
+        .unwrap();
+
+        let mut clipped = src_rgba;
+        assert!(crate::color_core::convert_rgba8_icc_to_srgb8_inplace(&mut clipped, adobe_icc));
+        let via_srgb = convert_sdr_to_export_color_space(
+            DecodedImage::new_opaque(4, 4, clipped).unwrap(),
+            None,
+            ExportColorSpace::Cmyk,
+        )
+        .unwrap();
+
+        let avg_c = |buf: &[u8]| -> f32 {
+            buf.chunks_exact(4).map(|px| f32::from(px[0])).sum::<f32>() / (buf.len() / 4) as f32
+        };
+        assert!(
+            avg_c(&direct.pixels) > avg_c(&via_srgb.pixels) + 2.0,
+            "直连 Adobe RGB → CMYK 应比经 sRGB 往返保留更高青色墨量：direct={:.1}, via_srgb={:.1}",
+            avg_c(&direct.pixels),
+            avg_c(&via_srgb.pixels)
+        );
+    }
+
+    #[test]
+    fn linear_p3_hdr_to_cmyk_preserves_wide_gamut_without_srgb_clipping() {
+        // Linear Display P3 纯青绿 (0.0, 0.65, 0.55) 处于 Display P3 内部但在 Rec.709/sRGB 中 R 为负
+        let px = [
+            f16::from_f32(0.0).to_bits(),
+            f16::from_f32(0.65).to_bits(),
+            f16::from_f32(0.55).to_bits(),
+            f16::from_f32(1.0).to_bits(),
+        ];
+        let hdr = HdrLinearImage {
+            width: 4,
+            height: 4,
+            kind: HdrKind::None,
+            color_space: LinearColorSpace::LinearDisplayP3,
+            rgba16f: px.repeat(16),
+            bit_depth: 16,
+            max_nits: 203.0,
+            profile_label: "Linear Display P3".into(),
+        };
+
+        let direct_cmyk = hdr_to_sdr_export_pixels(
+            &hdr,
+            ToneMapOperator::LinearClamp,
+            0.0,
+            ExportColorSpace::Cmyk,
+        )
+        .unwrap();
+        let srgb_clipped = hdr_to_sdr_export_pixels(
+            &hdr,
+            ToneMapOperator::LinearClamp,
+            0.0,
+            ExportColorSpace::Srgb,
+        )
+        .unwrap();
+        let via_srgb_cmyk = convert_sdr_to_export_color_space(
+            DecodedImage::new_opaque(4, 4, srgb_clipped.pixels).unwrap(),
+            None,
+            ExportColorSpace::Cmyk,
+        )
+        .unwrap();
+
+        let avg_c = |buf: &[u8]| -> f32 {
+            buf.chunks_exact(4).map(|p| f32::from(p[0])).sum::<f32>() / (buf.len() / 4) as f32
+        };
+        assert!(
+            avg_c(&direct_cmyk.pixels) > avg_c(&via_srgb_cmyk.pixels) + 1.0,
+            "Linear P3 直连 CMYK 应保留更高青色墨量：direct={:.1}, via_srgb={:.1}",
+            avg_c(&direct_cmyk.pixels),
+            avg_c(&via_srgb_cmyk.pixels)
+        );
+    }
 }

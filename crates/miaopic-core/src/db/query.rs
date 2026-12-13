@@ -244,6 +244,41 @@ pub fn count_assets(conn: &Connection, q: &AssetQuery) -> MiaoResult<i64> {
     super::query_spec::count_assets(conn, q)
 }
 
+/// 侧栏全局计数快照（单次聚合扫描替代 4 遍全表计数）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LibraryCounts {
+    pub all: i64,
+    pub orphans: i64,
+    pub untagged: i64,
+    pub trashed: i64,
+}
+
+/// 单遍聚合查询 `all` / `orphans` / `untagged` / `trashed` 四项库计数。
+pub fn library_counts(conn: &Connection) -> MiaoResult<LibraryCounts> {
+    let row = conn
+        .prepare_cached(
+            "SELECT
+                COALESCE(SUM(CASE WHEN a.is_trashed = 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN a.is_trashed = 0 AND NOT EXISTS (
+                    SELECT 1 FROM asset_folders af WHERE af.asset_id = a.id
+                ) THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN a.is_trashed = 0 AND NOT EXISTS (
+                    SELECT 1 FROM asset_tags at WHERE at.asset_id = a.id
+                ) THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN a.is_trashed = 1 THEN 1 ELSE 0 END), 0)
+             FROM assets a",
+        )?
+        .query_row([], |r| {
+            Ok(LibraryCounts {
+                all: r.get(0)?,
+                orphans: r.get(1)?,
+                untagged: r.get(2)?,
+                trashed: r.get(3)?,
+            })
+        })?;
+    Ok(row)
+}
+
 /// 当前库的根目录信息。
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]

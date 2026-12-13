@@ -11,11 +11,17 @@ Rectangle {
     property var pluginData: ({})
     property var selectedAssetIds: []
     property bool compactGrid: false
-    property int accentIndex: 0
     property bool detailsExpanded: false
     property bool settingsExpanded: false
     property bool uninstallConfirmOpen: false
+    property bool managedState: false
+    property var initialDraftSettings: null
     property var draftSettings: ({})
+
+    signal detailsToggled(string pluginId, bool expanded)
+    signal settingsToggled(string pluginId, bool expanded)
+    signal draftSettingsEdited(string pluginId, var draft)
+    signal draftSettingsSaved(string pluginId)
 
     readonly property bool isL3: pluginData.isL3 === true
     readonly property string pid: String(pluginData.id || pluginData.name || "")
@@ -85,10 +91,12 @@ Rectangle {
 
     function syncDraftSettings(): void {
         const vals = pluginData && pluginData.settingValues ? pluginData.settingValues : ({})
+        const cached = pCard.initialDraftSettings
         const next = ({})
         for (let i = 0; i < pSettings.length; ++i) {
             const def = pSettings[i], k = String(def.key)
-            next[k] = (vals && vals[k] !== undefined) ? vals[k] : def.default
+            if (cached && cached[k] !== undefined) next[k] = cached[k]
+            else next[k] = (vals && vals[k] !== undefined) ? vals[k] : def.default
         }
         pCard.draftSettings = next
     }
@@ -97,6 +105,7 @@ Rectangle {
         const next = Object.assign({}, pCard.draftSettings)
         next[key] = val
         pCard.draftSettings = next
+        pCard.draftSettingsEdited(pCard.pid, next)
     }
 
     Component.onCompleted: syncDraftSettings()
@@ -149,7 +158,11 @@ Rectangle {
         anchors.fill: parent
         hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
-        onClicked: pCard.detailsExpanded = !pCard.detailsExpanded
+        onClicked: {
+            const next = !pCard.detailsExpanded
+            if (!pCard.managedState) pCard.detailsExpanded = next
+            pCard.detailsToggled(pCard.pid, next)
+        }
     }
 
     ColumnLayout {
@@ -490,8 +503,10 @@ Rectangle {
                     compact: true
                     active: pCard.settingsExpanded
                     onClicked: {
-                        if (!pCard.settingsExpanded) pCard.syncDraftSettings()
-                        pCard.settingsExpanded = !pCard.settingsExpanded
+                        const next = !pCard.settingsExpanded
+                        if (next) pCard.syncDraftSettings()
+                        if (!pCard.managedState) pCard.settingsExpanded = next
+                        pCard.settingsToggled(pCard.pid, next)
                     }
                 }
                 MButton {
@@ -530,84 +545,17 @@ Rectangle {
                 }
             }
 
-            // 声明式插件设置面板
-            Rectangle {
+            // 声明式插件设置面板（抽离至独立组件 PluginSettingsForm）
+            PluginSettingsForm {
                 Layout.fillWidth: true
                 visible: !pCard.isL3 && pCard.settingsExpanded && pCard.pSettings.length > 0
-                implicitHeight: setCol.implicitHeight + 16
-                radius: Theme.radiusSm
-                antialiasing: true
-                color: "transparent"
-                border.width: 1
-                border.color: Theme.isDark ? "#24FFFFFF" : "#1F0F172A"
-
-                ColumnLayout {
-                    id: setCol
-                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
-                    spacing: 8
-
-                    Repeater {
-                        model: pCard.pSettings
-                        delegate: RowLayout {
-                            id: sRow
-                            required property var modelData
-                            readonly property string sKey: String(sRow.modelData.key || "")
-                            readonly property string sType: String(sRow.modelData.type || "string")
-                            readonly property var sVal: pCard.draftSettings[sRow.sKey]
-
-                            Layout.fillWidth: true
-                            spacing: 8
-
-                            ColumnLayout {
-                                Layout.fillWidth: true
-                                spacing: 1
-                                MText { text: String(sRow.modelData.title || sRow.sKey); color: Theme.textBody; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis }
-                                MText { visible: String(sRow.modelData.description || "").length > 0; Layout.fillWidth: true; text: String(sRow.modelData.description || ""); color: Theme.textMuted; fontSize: Theme.fontSizeXs; elideRight: true }
-                            }
-
-                            MButton {
-                                visible: sRow.sType === "boolean"
-                                text: Boolean(sRow.sVal) ? "已开启" : "已关闭"
-                                compact: true
-                                active: Boolean(sRow.sVal)
-                                onClicked: pCard.setDraftValue(sRow.sKey, !Boolean(sRow.sVal))
-                            }
-
-                            MOptionChipsRow {
-                                visible: sRow.sType === "select"
-                                spacing: 4
-                                model: sRow.modelData.options ? sRow.modelData.options : []
-                                currentValue: String(sRow.sVal || "")
-                                onSelected: (v) => pCard.setDraftValue(sRow.sKey, String(v))
-                            }
-
-                            MTextField {
-                                visible: sRow.sType === "string" || sRow.sType === "secret" || sRow.sType === "number"
-                                Layout.fillWidth: false
-                                Layout.preferredWidth: sRow.sType === "number" ? 96 : 190
-                                fieldHeight: 26
-                                radius: Theme.radiusXs
-                                bgColor: Theme.bgCanvas
-                                focusBorderColor: Theme.accentRing
-                                textColor: Theme.textBody
-                                monospace: true
-                                fontSize: Theme.fontSizeXs
-                                secret: sRow.sType === "secret"
-                                text: sRow.sVal !== undefined && sRow.sVal !== null ? String(sRow.sVal) : ""
-                                onEdited: (txt) => {
-                                    if (sRow.sType === "number") { const n = Number(txt); if (!isNaN(n)) pCard.setDraftValue(sRow.sKey, n) }
-                                    else pCard.setDraftValue(sRow.sKey, txt)
-                                }
-                            }
-                        }
-                    }
-
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 6
-                        MText { Layout.fillWidth: true; text: LibraryController.readOnly ? "只读模式不可保存设置" : "设置将隔离保存至当前素材库"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
-                        MButton { text: "保存设置"; compact: true; variant: "primary"; enabled: !LibraryController.readOnly; onClicked: PluginController.savePluginSettings(pCard.pid, pCard.draftSettings) }
-                    }
+                pluginId: pCard.pid
+                settingsSchema: pCard.pSettings
+                draftSettings: pCard.draftSettings
+                onDraftValueChanged: (key, val) => pCard.setDraftValue(key, val)
+                onSaveRequested: {
+                    pCard.draftSettingsSaved(pCard.pid)
+                    PluginController.savePluginSettings(pCard.pid, pCard.draftSettings)
                 }
             }
         }

@@ -112,13 +112,14 @@ Item {
         }
     }
 
-    // 2) 前景磨砂玻璃袋 S 曲线纯白 Alpha 轮廓蒙版
+    // 2) 前景磨砂玻璃袋 S 曲线纯白 Alpha 轮廓蒙版（单通道 Alpha 削减 75% FBO 显存与带宽）
     Item {
         id: frontMaskLayer
         width: atlas.stageW
         height: atlas.frontH
         visible: false
         layer.enabled: atlas.ready
+        layer.format: ShaderEffectSource.Alpha
         layer.smooth: true
         layer.textureSize: atlas.frontTexSize
 

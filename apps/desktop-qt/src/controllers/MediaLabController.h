@@ -26,17 +26,11 @@ class MediaLabController : public QObject {
     QML_SINGLETON
 
     Q_PROPERTY(QString cacheDir READ cacheDir NOTIFY pathsChanged)
-    Q_PROPERTY(double thumbDiskUsedMb READ thumbDiskUsedMb NOTIFY thumbStatsChanged)
-    Q_PROPERTY(int thumbDiskFileCount READ thumbDiskFileCount NOTIFY thumbStatsChanged)
-    Q_PROPERTY(double thumbMemUsedMb READ thumbMemUsedMb NOTIFY thumbStatsChanged)
-    Q_PROPERTY(double thumbMemBudgetMb READ thumbMemBudgetMb NOTIFY thumbStatsChanged)
-    Q_PROPERTY(int thumbWorkerCount READ thumbWorkerCount NOTIFY thumbStatsChanged)
     Q_PROPERTY(QString thumbCacheSummary READ thumbCacheSummary NOTIFY thumbStatsChanged)
     Q_PROPERTY(bool thumbPregenActive READ thumbPregenActive NOTIFY thumbStatsChanged)
     Q_PROPERTY(bool thumbPregenPaused READ thumbPregenPaused NOTIFY thumbStatsChanged)
     Q_PROPERTY(bool thumbPregenQuotaReached READ thumbPregenQuotaReached NOTIFY thumbStatsChanged)
     Q_PROPERTY(int thumbPregenDone READ thumbPregenDone NOTIFY thumbStatsChanged)
-    Q_PROPERTY(int thumbPregenGenerated READ thumbPregenGenerated NOTIFY thumbStatsChanged)
     Q_PROPERTY(int thumbPregenTotal READ thumbPregenTotal NOTIFY thumbStatsChanged)
     Q_PROPERTY(double thumbPregenRatio READ thumbPregenRatio NOTIFY thumbStatsChanged)
     Q_PROPERTY(QString thumbPregenSummary READ thumbPregenSummary NOTIFY thumbStatsChanged)
@@ -86,17 +80,11 @@ public:
     Q_INVOKABLE void trimMemory(int targetMb = 32);
 
     [[nodiscard]] QString cacheDir() const { return m_cacheDir; }
-    [[nodiscard]] double thumbDiskUsedMb() const noexcept { return m_thumbDiskUsedMb; }
-    [[nodiscard]] int thumbDiskFileCount() const noexcept { return m_thumbDiskFileCount; }
-    [[nodiscard]] double thumbMemUsedMb() const noexcept { return m_thumbMemUsedMb; }
-    [[nodiscard]] double thumbMemBudgetMb() const noexcept { return m_thumbMemBudgetMb; }
-    [[nodiscard]] int thumbWorkerCount() const noexcept { return m_thumbWorkerCount; }
     [[nodiscard]] QString thumbCacheSummary() const { return m_thumbCacheSummary; }
     [[nodiscard]] bool thumbPregenActive() const noexcept { return m_thumbPregenActive; }
     [[nodiscard]] bool thumbPregenPaused() const noexcept { return m_thumbPregenPaused; }
     [[nodiscard]] bool thumbPregenQuotaReached() const noexcept { return m_thumbPregenQuotaReached; }
     [[nodiscard]] int thumbPregenDone() const noexcept { return m_thumbPregenDone; }
-    [[nodiscard]] int thumbPregenGenerated() const noexcept { return m_thumbPregenGenerated; }
     [[nodiscard]] int thumbPregenTotal() const noexcept { return m_thumbPregenTotal; }
     [[nodiscard]] double thumbPregenRatio() const noexcept {
         return m_thumbPregenTotal > 0
@@ -131,17 +119,11 @@ private:
     QString m_cacheDir;
     QString m_lastPregenDbPath;
     int m_lastPregenBucket = 768;
-    double m_thumbDiskUsedMb = 0.0;
-    int m_thumbDiskFileCount = 0;
-    double m_thumbMemUsedMb = 0.0;
-    double m_thumbMemBudgetMb = 160.0;
-    int m_thumbWorkerCount = 2;
     QString m_thumbCacheSummary = QStringLiteral("统计中...");
     bool m_thumbPregenActive = false;
     bool m_thumbPregenPaused = false;
     bool m_thumbPregenQuotaReached = false;
     int m_thumbPregenDone = 0;
-    int m_thumbPregenGenerated = 0;
     int m_thumbPregenTotal = 0;
     QString m_thumbPregenSummary = QStringLiteral("空闲 · 导入素材后自动在后台低占用生成");
 };

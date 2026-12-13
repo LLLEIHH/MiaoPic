@@ -181,7 +181,7 @@ pub struct BoardTextHit {
 }
 
 pub use arrange::{arrange_nodes, ArrangeMode};
-pub use export::{export_mboard, MboardExportOutcome};
+pub use export::{export_mboard, export_mboard_pooled, MboardExportOutcome};
 pub use geometry::{
     align_nodes, normalize_nodes, reparent_node, to_local, to_world, AlignOp, NodeGeo,
     NormalizeMode,

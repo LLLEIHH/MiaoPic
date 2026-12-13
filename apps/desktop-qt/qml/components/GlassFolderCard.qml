@@ -40,6 +40,7 @@ Item {
     property bool hoverActive: false
     property bool backdropAnimating: false
     property bool backdropDirty: true
+    property bool pendingStaticBlurH: false
 
     readonly property bool hovered: card.hoverActive && !card.scrolling && !AppShellController.galleryFastScrolling
     readonly property bool dark: Theme.isDark
@@ -59,49 +60,30 @@ Item {
     function stopBackdropTimers(clearHover: bool): void {
         if (clearHover) card.hoverActive = false
         card.backdropAnimating = false
+        card.pendingStaticBlurH = false
         backdropSettleTimer.stop()
-        backdropOneShotTimer.stop()
-        blurHOneShotTimer.stop()
     }
 
-    // 悬停叠页动画期间短时开启 live，其余时刻采用两阶段错帧静态抓拍；滚动期仅标脏零 FBO 重绘
+    // 悬停叠页动画期间短时开启 live，其余时刻采用 ShaderEffectSource.onScheduledUpdateCompleted 严格链式静态抓拍；滚动期仅标脏零 FBO 重绘
     function scheduleStaticBackdrop(): void {
         if (!card.blurOn) return
         if (!card.canCaptureNow) {
             card.backdropDirty = true
-            backdropOneShotTimer.stop()
-            blurHOneShotTimer.stop()
+            card.pendingStaticBlurH = false
             return
         }
         card.backdropDirty = false
-        backdropOneShotTimer.restart()
+        card.pendingStaticBlurH = true
+        frontBackdropCapture.scheduleUpdate()
     }
 
     function wakeBackdropForHover(): void {
         if (!card.canCaptureNow) return
         card.backdropDirty = false
         card.backdropAnimating = true
+        card.pendingStaticBlurH = true
         backdropSettleTimer.restart()
         frontBackdropCapture.scheduleUpdate()
-        frontBlurHCache.scheduleUpdate()
-    }
-
-    Timer {
-        id: backdropOneShotTimer
-        interval: 24; repeat: false
-        onTriggered: {
-            if (card.canCaptureNow) { card.backdropDirty = false; frontBackdropCapture.scheduleUpdate(); blurHOneShotTimer.restart() }
-            else if (card.blurOn) card.backdropDirty = true
-        }
-    }
-
-    Timer {
-        id: blurHOneShotTimer
-        interval: 32; repeat: false
-        onTriggered: {
-            if (card.canCaptureNow) frontBlurHCache.scheduleUpdate()
-            else if (card.blurOn) card.backdropDirty = true
-        }
     }
 
     Timer {
@@ -302,6 +284,13 @@ Item {
                 live: frontGlassFlap.liveCapture; hideSource: false
                 sourceRect: Qt.rect(0, card.topHeadroom + card.frontY, card.stageW, card.frontH)
                 textureSize: Qt.size(card.blurTexW, card.blurTexH); smooth: true; visible: false
+                onScheduledUpdateCompleted: {
+                    if (card.pendingStaticBlurH) {
+                        card.pendingStaticBlurH = false
+                        if (card.canCaptureNow) frontBlurHCache.scheduleUpdate()
+                        else if (card.blurOn) card.backdropDirty = true
+                    }
+                }
             }
 
             ShaderEffect {

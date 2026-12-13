@@ -48,9 +48,14 @@ Item {
         else if (mode === "single_text") targetMenu = textMenu
         else if (mode === "single_frame") targetMenu = frameMenu
 
-        // 视口边界钳制，防止靠近右/底边弹出被裁切
+        // 视口边界钳制，按目标菜单真实高度估算，防止高菜单（如单图 ~540px）靠近右/底边被裁切
+        let sumH = targetMenu.topPadding + targetMenu.bottomPadding
+        for (let i = 0; i < targetMenu.count; ++i) {
+            const it = targetMenu.itemAt(i)
+            if (it && it.visible) sumH += (it.implicitHeight > 0 ? it.implicitHeight : it.height)
+        }
         const estW = Math.max(220, targetMenu.implicitWidth)
-        const estH = 340
+        const estH = Math.max(targetMenu.implicitHeight, sumH, 120)
         const maxX = Math.max(8, anchorItem.width - estW - 8)
         const maxY = Math.max(8, anchorItem.height - estH - 8)
         const clampedX = Math.max(8, Math.min(maxX, sx))
@@ -119,18 +124,17 @@ Item {
         MContextMenuItem {
             enabled: ctxRoot.canWrite && !ctxRoot.primaryLocked
             text: "编辑文字"
-            shortcutHint: "Enter"
+            shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardEditText)
             onTriggered: ctxRoot.requestStartNodeEdit(ctxRoot.primaryId)
         }
         MContextMenuItem {
             text: "复制纯文本"
-            shortcutHint: "Ctrl+C"
             onTriggered: OrganizeController.copyTextToClipboard(String(ctxRoot.primaryNode.text || ""), "注释文本")
         }
         MContextMenuItem {
             enabled: ctxRoot.canWrite
             text: "克隆注释节点"
-            shortcutHint: "Ctrl+D"
+            shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardClone)
             onTriggered: BoardController.cloneSelectedNodes()
         }
 
@@ -200,25 +204,15 @@ Item {
                 else BoardController.attachNodeToOverlappingFrame(ctxRoot.primaryId)
             }
         }
-        BoardMenuIconBar {
+        BoardLayerOrderRow {
             menuInnerWidth: textMenu.implicitWidth - 8
-            label: "排列层级"
-            shortcutHint: "[ / ]"
             barEnabled: ctxRoot.canWrite
-            buttons: [
-                { op: "front", icon: "layer-top", tip: "置顶" },
-                { op: "back", icon: "layer-bottom", tip: "置底" }
-            ]
-            onActionTriggered: (op) => {
-                if (op === "front") BoardController.bringSelectedToFront()
-                else BoardController.sendSelectedToBack()
-                textMenu.close()
-            }
+            onMenuCloseRequested: textMenu.close()
         }
         MContextMenuItem {
             enabled: ctxRoot.canWrite
             text: ctxRoot.primaryLocked ? "解锁节点" : "锁定节点"
-            shortcutHint: "Ctrl+L"
+            shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardToggleLock)
             onTriggered: BoardController.toggleLockSelected()
         }
 
@@ -228,7 +222,7 @@ Item {
             danger: true
             enabled: ctxRoot.canWrite
             text: "删除注释"
-            shortcutHint: "Del"
+            shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqDelete)
             onTriggered: BoardController.deleteSelectedNodes()
         }
     }
@@ -241,7 +235,7 @@ Item {
         MContextMenuItem {
             enabled: ctxRoot.canWrite && !ctxRoot.primaryLocked
             text: "重命名小画板"
-            shortcutHint: "F2"
+            shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqRename)
             onTriggered: ctxRoot.requestStartNodeEdit(ctxRoot.primaryId)
         }
         BoardMenuSwatchBar {
@@ -263,7 +257,7 @@ Item {
         MContextMenuItem {
             enabled: ctxRoot.canWrite
             text: "解散小画板（Ungroup）"
-            shortcutHint: "Ctrl+Shift+G"
+            shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardUngroupFrame)
             onTriggered: BoardController.ungroupFrame(ctxRoot.primaryId)
         }
 
@@ -273,22 +267,15 @@ Item {
             text: "将小画板导出为拼图..."
             onTriggered: ctxRoot.openCollageExport([ctxRoot.primaryId])
         }
-        MContextMenu {
-            id: frameLayerSub
-            title: "排列层级"
-            enabled: ctxRoot.canWrite
-            autoFitWidth: true
-            implicitWidth: 168
-
-            MContextMenuItem { text: "置顶"; onTriggered: BoardController.bringSelectedToFront() }
-            MContextMenuItem { text: "上移一层"; onTriggered: BoardController.bringSelectedForward() }
-            MContextMenuItem { text: "下移一层"; onTriggered: BoardController.sendSelectedBackward() }
-            MContextMenuItem { text: "置底"; onTriggered: BoardController.sendSelectedToBack() }
+        BoardLayerOrderRow {
+            menuInnerWidth: frameMenu.implicitWidth - 8
+            barEnabled: ctxRoot.canWrite
+            onMenuCloseRequested: frameMenu.close()
         }
         MContextMenuItem {
             enabled: ctxRoot.canWrite
             text: ctxRoot.primaryLocked ? "解锁小画板（含内部节点）" : "锁定小画板（含内部节点）"
-            shortcutHint: "Ctrl+L"
+            shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardToggleLock)
             onTriggered: BoardController.toggleLockSelected()
         }
 
@@ -298,7 +285,7 @@ Item {
             danger: true
             enabled: ctxRoot.canWrite
             text: "删除小画板及内部节点"
-            shortcutHint: "Del"
+            shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqDelete)
             onTriggered: BoardController.deleteFrameWithChildren(ctxRoot.primaryId)
         }
     }
@@ -311,7 +298,7 @@ Item {
         MContextMenuItem {
             enabled: ctxRoot.canWrite && ctxRoot.canPasteNow
             text: "粘贴"
-            shortcutHint: "Ctrl+V"
+            shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqPasteImport)
             onTriggered: BoardController.pasteAtWorld(ctxRoot.menuWorldX, ctxRoot.menuWorldY)
         }
 
@@ -320,13 +307,13 @@ Item {
         MContextMenuItem {
             enabled: ctxRoot.canWrite
             text: "新建文字注释"
-            shortcutHint: "T"
+            shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardNewText)
             onTriggered: BoardController.addTextNode("双击编辑文字注释...", ctxRoot.menuWorldX - 120, ctxRoot.menuWorldY - 55, 240, 110)
         }
         MContextMenuItem {
             enabled: ctxRoot.canWrite
             text: "新建小画板（Frame）"
-            shortcutHint: "F"
+            shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardNewFrame)
             onTriggered: BoardController.addFrameNode("小画板", ctxRoot.menuWorldX - 280, ctxRoot.menuWorldY - 200, 560, 400)
         }
 
@@ -355,12 +342,12 @@ Item {
         MContextMenuItem {
             enabled: BoardController.nodeCount > 0
             text: "适应全部内容"
-            shortcutHint: "0"
+            shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardFitAll)
             onTriggered: ctxRoot.requestFitAllViewport()
         }
         MContextMenuItem {
             text: "重置缩放为 100%"
-            shortcutHint: "1"
+            shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardZoom100)
             onTriggered: ctxRoot.requestResetZoom100()
         }
 
@@ -369,7 +356,7 @@ Item {
         MContextMenuItem {
             enabled: BoardController.nodeCount > 0
             text: "全选节点"
-            shortcutHint: "Ctrl+A"
+            shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqSelectAll)
             onTriggered: BoardController.selectAllNodes()
         }
     }

@@ -7,20 +7,19 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use fast_image_resize::images::Image as FirImage;
-use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
-use image::{ColorType, ImageEncoder};
 use rayon::prelude::*;
 use rusqlite::{params, Connection, Row};
 use serde::{Deserialize, Serialize};
 
 use crate::db::asset_similar::{compute_dhash64, decode_for_hash};
+use crate::db::pool;
 use crate::db::util::{
-    in_placeholders, join_root_rel, sanitize_fs_component, with_savepoint, SQL_IN_CHUNK,
+    in_placeholders, join_root_rel, join_root_rel_path, sanitize_fs_component, with_savepoint,
+    SQL_IN_CHUNK,
 };
 use crate::error::{MiaoError, MiaoResult};
 use crate::media::cache::CacheStore;
-use crate::media::decode;
+use crate::media::convert::{convert_single_image, ConvertSingleParams};
 
 /// 单次相似图扫描最多按需现算并补写的无 phash 素材数，避免超大未分析库卡顿。
 const MAX_ON_DEMAND_HASH_BACKFILL: usize = 600;
@@ -293,6 +292,138 @@ pub(crate) fn cluster_similar_hashes(hashes: &[u64], dist_limit: u32) -> Vec<Vec
     clusters
 }
 
+fn load_exact_duplicate_items(conn: &Connection) -> MiaoResult<HashMap<String, Vec<DuplicateItem>>> {
+    let mut stmt = conn.prepare(&format!(
+        "{DUP_ITEM_SELECT}
+         WHERE {ACTIVE_ONLINE} AND a.file_hash != ''
+           AND a.file_hash IN (
+               SELECT a2.file_hash FROM assets a2 JOIN library_roots r2 ON r2.id = a2.root_id
+               WHERE a2.is_trashed = 0 AND a2.is_offline = 0 AND r2.is_offline = 0
+                 AND a2.file_hash != ''
+               GROUP BY a2.file_hash HAVING COUNT(*) > 1
+           )
+         ORDER BY a.file_hash ASC"
+    ))?;
+    let mut by_hash: HashMap<String, Vec<DuplicateItem>> = HashMap::new();
+    for row in stmt.query_map([], map_duplicate_item)? {
+        let item = row?;
+        by_hash.entry(item.file_hash.clone()).or_default().push(item);
+    }
+    Ok(by_hash)
+}
+
+type SimilarScanCandidates = (Vec<String>, Vec<u64>, Vec<(String, String, PathBuf)>);
+
+fn load_similar_scan_candidates(conn: &Connection) -> MiaoResult<SimilarScanCandidates> {
+    let mut asset_ids = Vec::new();
+    let mut hashes = Vec::new();
+    {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT a.id, a.phash FROM assets a JOIN library_roots r ON r.id = a.root_id
+             WHERE {ACTIVE_ONLINE} AND a.phash IS NOT NULL
+             ORDER BY a.imported_at DESC, a.id ASC"
+        ))?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (id, ph) = row?;
+            asset_ids.push(id);
+            hashes.push(ph as u64);
+        }
+    }
+
+    let unhashed: Vec<(String, String, PathBuf)> = conn
+        .prepare(&format!(
+            "SELECT a.id, a.file_hash, r.root_path, a.rel_path
+             FROM assets a JOIN library_roots r ON r.id = a.root_id
+             WHERE {ACTIVE_ONLINE} AND a.phash IS NULL
+             ORDER BY a.imported_at DESC, a.id ASC LIMIT ?1"
+        ))?
+        .query_map(params![MAX_ON_DEMAND_HASH_BACKFILL as i64], |r| {
+            let (rp, rel): (String, String) = (r.get(2)?, r.get(3)?);
+            Ok((r.get(0)?, r.get(1)?, join_root_rel_path(&rp, &rel)))
+        })?
+        .flatten()
+        .collect();
+
+    Ok((asset_ids, hashes, unhashed))
+}
+
+fn compute_missing_phashes(
+    cache_root: &Path,
+    unhashed: Vec<(String, String, PathBuf)>,
+) -> Vec<(String, i64)> {
+    if unhashed.is_empty() {
+        return Vec::new();
+    }
+    let cache = CacheStore::new(cache_root);
+    unhashed
+        .into_par_iter()
+        .filter_map(|(id, fhash, abs_path)| {
+            let img = decode_for_hash(&cache, &fhash, &abs_path)?;
+            Some((id, compute_dhash64(&img)))
+        })
+        .collect()
+}
+
+fn write_computed_phashes(conn: &Connection, computed: &[(String, i64)]) -> MiaoResult<()> {
+    let mut upd = conn.prepare_cached("UPDATE assets SET phash = ?1 WHERE id = ?2")?;
+    for (id, h) in computed {
+        upd.execute(params![h, id])?;
+    }
+    Ok(())
+}
+
+fn hydrate_duplicate_items(
+    conn: &Connection,
+    needed_ids: &[String],
+) -> MiaoResult<HashMap<String, DuplicateItem>> {
+    chunked_by_ids(conn, needed_ids, DUP_ITEM_SELECT, |r| {
+        let it = map_duplicate_item(r)?;
+        Ok((it.id.clone(), it))
+    })
+}
+
+fn assemble_similar_groups(
+    asset_ids: &[String],
+    clusters: Vec<Vec<usize>>,
+    mut hydrated: HashMap<String, DuplicateItem>,
+) -> Vec<DuplicateGroup> {
+    let mut groups = Vec::with_capacity(clusters.len());
+    for (cid, indices) in clusters.into_iter().enumerate() {
+        let items: Vec<DuplicateItem> = indices
+            .into_iter()
+            .filter_map(|idx| hydrated.remove(&asset_ids[idx]))
+            .collect();
+        if items.len() >= 2 {
+            groups.push(finalize_group(format!("sim-{cid}"), "similar", items));
+        }
+    }
+    groups
+}
+
+fn finalize_duplicate_report(
+    norm_mode: &str,
+    dist_limit: u32,
+    cap: usize,
+    mut groups: Vec<DuplicateGroup>,
+) -> DuplicateScanReport {
+    groups.sort_by(|a, b| {
+        b.reclaimable_bytes
+            .cmp(&a.reclaimable_bytes)
+            .then_with(|| b.items.len().cmp(&a.items.len()))
+            .then_with(|| a.group_id.cmp(&b.group_id))
+    });
+    groups.truncate(cap);
+
+    DuplicateScanReport {
+        mode: norm_mode.to_string(),
+        max_distance: dist_limit,
+        group_count: groups.len(),
+        redundant_count: groups.iter().map(|g| g.items.len().saturating_sub(1)).sum(),
+        total_reclaimable_bytes: groups.iter().map(|g| g.reclaimable_bytes).sum(),
+        groups,
+    }
+}
+
 pub fn scan_duplicates(
     conn: &Connection,
     cache_root: &Path,
@@ -304,124 +435,98 @@ pub fn scan_duplicates(
     let cap = if max_groups == 0 { 120 } else { max_groups.min(500) };
     let dist_limit = if max_distance == 0 { 8 } else { max_distance.min(24) };
     let norm_mode = if mode == "similar" { "similar" } else { "exact" };
-    let mut groups = Vec::new();
 
-    if norm_mode == "exact" {
+    let groups = if norm_mode == "exact" {
         // 无 10,000 行截断：直接在 SQL 侧走 idx_assets_hash 分组，仅将真正重复的行读入内存
-        let mut stmt = conn.prepare(&format!(
-            "{DUP_ITEM_SELECT}
-             WHERE {ACTIVE_ONLINE} AND a.file_hash != ''
-               AND a.file_hash IN (
-                   SELECT a2.file_hash FROM assets a2 JOIN library_roots r2 ON r2.id = a2.root_id
-                   WHERE a2.is_trashed = 0 AND a2.is_offline = 0 AND r2.is_offline = 0
-                     AND a2.file_hash != ''
-                   GROUP BY a2.file_hash HAVING COUNT(*) > 1
-               )
-             ORDER BY a.file_hash ASC"
-        ))?;
-        let mut by_hash: HashMap<String, Vec<DuplicateItem>> = HashMap::new();
-        for row in stmt.query_map([], map_duplicate_item)? {
-            let item = row?;
-            by_hash.entry(item.file_hash.clone()).or_default().push(item);
-        }
-        for (hash, list) in by_hash {
-            if list.len() >= 2 {
-                groups.push(finalize_group(hash[..hash.len().min(12)].to_string(), "exact", list));
-            }
-        }
+        load_exact_duplicate_items(conn)?
+            .into_iter()
+            .filter(|(_, list)| list.len() >= 2)
+            .map(|(hash, list)| finalize_group(hash[..hash.len().min(12)].to_string(), "exact", list))
+            .collect()
     } else {
-        let mut asset_ids = Vec::new();
-        let mut hashes = Vec::new();
-        {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT a.id, a.phash FROM assets a JOIN library_roots r ON r.id = a.root_id
-                 WHERE {ACTIVE_ONLINE} AND a.phash IS NOT NULL
-                 ORDER BY a.imported_at DESC, a.id ASC"
-            ))?;
-            for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
-                let (id, ph) = row?;
-                asset_ids.push(id);
-                hashes.push(ph as u64);
-            }
+        let (mut asset_ids, mut hashes, unhashed) = load_similar_scan_candidates(conn)?;
+        let computed = compute_missing_phashes(cache_root, unhashed);
+        if persist_hashes && !computed.is_empty() {
+            // 使用 SAVEPOINT 合批回写 phash，避免逐条 autocommit fsync
+            let _ = with_savepoint(conn, "sp_phash_backfill", || {
+                write_computed_phashes(conn, &computed)
+            });
         }
-
-        let unhashed: Vec<(String, String, PathBuf)> = conn
-            .prepare(&format!(
-                "SELECT a.id, a.file_hash, r.root_path, a.rel_path
-                 FROM assets a JOIN library_roots r ON r.id = a.root_id
-                 WHERE {ACTIVE_ONLINE} AND a.phash IS NULL
-                 ORDER BY a.imported_at DESC, a.id ASC LIMIT ?1"
-            ))?
-            .query_map(params![MAX_ON_DEMAND_HASH_BACKFILL as i64], |r| {
-                let (rp, rel): (String, String) = (r.get(2)?, r.get(3)?);
-                Ok((r.get(0)?, r.get(1)?, PathBuf::from(join_root_rel(&rp, &rel))))
-            })?
-            .flatten()
-            .collect();
-
-        if !unhashed.is_empty() {
-            let computed: Vec<(String, i64)> = unhashed
-                .into_par_iter()
-                .filter_map(|(id, fhash, abs_path)| {
-                    let img = decode_for_hash(&CacheStore::new(cache_root), &fhash, &abs_path)?;
-                    Some((id, compute_dhash64(&img)))
-                })
-                .collect();
-
-            if persist_hashes && !computed.is_empty() {
-                // 使用 SAVEPOINT 合批回写 phash，避免逐条 autocommit fsync
-                let _ = with_savepoint(conn, "sp_phash_backfill", || {
-                    let mut upd = conn.prepare_cached("UPDATE assets SET phash = ?1 WHERE id = ?2")?;
-                    for (id, h) in &computed {
-                        upd.execute(params![h, id])?;
-                    }
-                    Ok(())
-                });
-            }
-            for (id, h) in computed {
-                asset_ids.push(id);
-                hashes.push(h as u64);
-            }
+        for (id, h) in computed {
+            asset_ids.push(id);
+            hashes.push(h as u64);
         }
 
         let clusters = cluster_similar_hashes(&hashes, dist_limit);
-        if !clusters.is_empty() {
+        if clusters.is_empty() {
+            Vec::new()
+        } else {
             let needed_ids: Vec<String> = clusters
                 .iter()
                 .flat_map(|c| c.iter().map(|&idx| asset_ids[idx].clone()))
                 .collect();
-            let mut hydrated = chunked_by_ids(conn, &needed_ids, DUP_ITEM_SELECT, |r| {
-                let it = map_duplicate_item(r)?;
-                Ok((it.id.clone(), it))
-            })?;
-            for (cid, indices) in clusters.into_iter().enumerate() {
-                let items: Vec<DuplicateItem> = indices
-                    .into_iter()
-                    .filter_map(|idx| hydrated.remove(&asset_ids[idx]))
-                    .collect();
-                if items.len() >= 2 {
-                    groups.push(finalize_group(format!("sim-{cid}"), "similar", items));
-                }
-            }
+            let hydrated = hydrate_duplicate_items(conn, &needed_ids)?;
+            assemble_similar_groups(&asset_ids, clusters, hydrated)
         }
-    }
+    };
 
-    groups.sort_by(|a, b| {
-        b.reclaimable_bytes
-            .cmp(&a.reclaimable_bytes)
-            .then_with(|| b.items.len().cmp(&a.items.len()))
-            .then_with(|| a.group_id.cmp(&b.group_id))
-    });
-    groups.truncate(cap);
+    Ok(finalize_duplicate_report(norm_mode, dist_limit, cap, groups))
+}
 
-    Ok(DuplicateScanReport {
-        mode: norm_mode.to_string(),
-        max_distance: dist_limit,
-        group_count: groups.len(),
-        redundant_count: groups.iter().map(|g| g.items.len().saturating_sub(1)).sum(),
-        total_reclaimable_bytes: groups.iter().map(|g| g.reclaimable_bytes).sum(),
-        groups,
-    })
+/// 连接池版本：短 RO 读取候选集 → 零 DB 锁 Rayon 计算缺失 phash 与 MIH 聚类 → 单次短 RW 事务回写 phash → 短 RO 水合结果。
+pub fn scan_duplicates_pooled(
+    db_path: &Path,
+    cache_root: &Path,
+    mode: &str,
+    max_distance: u32,
+    max_groups: usize,
+    persist_hashes: bool,
+) -> MiaoResult<DuplicateScanReport> {
+    let cap = if max_groups == 0 { 120 } else { max_groups.min(500) };
+    let dist_limit = if max_distance == 0 { 8 } else { max_distance.min(24) };
+    let norm_mode = if mode == "similar" { "similar" } else { "exact" };
+
+    let groups = if norm_mode == "exact" {
+        let by_hash = pool::with_ro(db_path, |db| load_exact_duplicate_items(db.conn()))?;
+        by_hash
+            .into_iter()
+            .filter(|(_, list)| list.len() >= 2)
+            .map(|(hash, list)| finalize_group(hash[..hash.len().min(12)].to_string(), "exact", list))
+            .collect()
+    } else {
+        let (mut asset_ids, mut hashes, unhashed) =
+            pool::with_ro(db_path, |db| load_similar_scan_candidates(db.conn()))?;
+
+        // 零 DB 锁并行计算缺失 phash 与 4×16-bit MIH 相似图聚类
+        let computed = compute_missing_phashes(cache_root, unhashed);
+        for (id, h) in &computed {
+            asset_ids.push(id.clone());
+            hashes.push(*h as u64);
+        }
+        let clusters = cluster_similar_hashes(&hashes, dist_limit);
+
+        if persist_hashes && !computed.is_empty() {
+            let _ = pool::with_rw(db_path, |db| {
+                let tx = db.conn_mut().transaction()?;
+                write_computed_phashes(&tx, &computed)?;
+                tx.commit()?;
+                Ok(())
+            });
+        }
+
+        if clusters.is_empty() {
+            Vec::new()
+        } else {
+            let needed_ids: Vec<String> = clusters
+                .iter()
+                .flat_map(|c| c.iter().map(|&idx| asset_ids[idx].clone()))
+                .collect();
+            let hydrated = pool::with_ro(db_path, |db| hydrate_duplicate_items(db.conn(), &needed_ids))?;
+            assemble_similar_groups(&asset_ids, clusters, hydrated)
+        }
+    };
+
+    Ok(finalize_duplicate_report(norm_mode, dist_limit, cap, groups))
 }
 
 // ----------------------------------------------------------------------------
@@ -651,89 +756,18 @@ fn sanitize_stem(raw: &str) -> String {
     if trimmed.is_empty() { "asset".to_string() } else { trimmed.to_string() }
 }
 
-fn resize_rgba_owned(rgba: Vec<u8>, w: u32, h: u32, max_edge: u32) -> MiaoResult<(Vec<u8>, u32, u32)> {
-    if max_edge == 0 || (w <= max_edge && h <= max_edge) {
-        return Ok((rgba, w, h));
-    }
-    let scale = f64::from(max_edge) / f64::from(w.max(h));
-    let dst_w = ((f64::from(w) * scale).round() as u32).max(1);
-    let dst_h = ((f64::from(h) * scale).round() as u32).max(1);
-
-    let src = FirImage::from_vec_u8(w, h, rgba, PixelType::U8x4)
-        .map_err(|e| MiaoError::DecodeFailed(format!("构建缩放源图失败: {e}")))?;
-    let mut dst = FirImage::new(dst_w, dst_h, PixelType::U8x4);
-    Resizer::new()
-        .resize(
-            &src,
-            &mut dst,
-            &ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3)),
-        )
-        .map_err(|e| MiaoError::DecodeFailed(format!("高质量缩放失败: {e}")))?;
-    Ok((dst.into_vec(), dst_w, dst_h))
-}
-
-fn checked_pixel_buf_len(w: u32, h: u32, channels: usize) -> MiaoResult<usize> {
+/// 以 `usize` 溢出保护计算 RGB 缓冲区字节数，避免 `w * h * 3` 在 `u32` 下溢出或回绕。
+#[cfg(test)]
+pub(crate) fn checked_rgb_buffer_len(w: u32, h: u32) -> MiaoResult<usize> {
     (w as usize)
         .checked_mul(h as usize)
-        .and_then(|px| px.checked_mul(channels))
+        .and_then(|px| px.checked_mul(3))
         .ok_or_else(|| MiaoError::DecodeFailed(format!("导出图像尺寸超出缓冲区上限: {w}x{h}")))
 }
 
-/// 以 `usize` 溢出保护计算 RGB 缓冲区字节数，避免 `w * h * 3` 在 `u32` 下溢出或回绕。
-pub(crate) fn checked_rgb_buffer_len(w: u32, h: u32) -> MiaoResult<usize> {
-    checked_pixel_buf_len(w, h, 3)
-}
+type BatchExportAssetMeta = (String, String, i64, i64, String, String);
 
-fn encode_and_write(
-    rgba: &[u8],
-    w: u32,
-    h: u32,
-    fmt: &str,
-    quality: u8,
-    dest_path: &Path,
-) -> MiaoResult<()> {
-    let expected = checked_pixel_buf_len(w, h, 4)?;
-    if rgba.len() < expected {
-        return Err(MiaoError::DecodeFailed(format!(
-            "像素缓冲长度不足: 期望 {expected} 字节，实际 {} 字节",
-            rgba.len()
-        )));
-    }
-    let q = quality.clamp(50, 100);
-    let pixels = &rgba[..expected];
-
-    match fmt {
-        "png" => {
-            let mut buf = Vec::new();
-            image::codecs::png::PngEncoder::new(&mut buf)
-                .write_image(pixels, w, h, ColorType::Rgba8.into())
-                .map_err(|e| MiaoError::DecodeFailed(format!("PNG 编码失败: {e}")))?;
-            fs::write(dest_path, buf)?;
-        }
-        "jpg" | "jpeg" => {
-            let mut rgb = Vec::with_capacity(checked_rgb_buffer_len(w, h)?);
-            for px in pixels.chunks_exact(4) {
-                let a = u16::from(px[3]);
-                for &c in &px[..3] {
-                    rgb.push(((u16::from(c) * a + 255 * (255 - a)) / 255) as u8);
-                }
-            }
-            let mut buf = Vec::new();
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, q)
-                .encode(&rgb, w, h, ColorType::Rgb8.into())
-                .map_err(|e| MiaoError::DecodeFailed(format!("JPEG 编码失败: {e}")))?;
-            fs::write(dest_path, buf)?;
-        }
-        "webp" => {
-            let mem = webp::Encoder::from_rgba(pixels, w, h).encode(f32::from(q));
-            fs::write(dest_path, &*mem)?;
-        }
-        other => return Err(MiaoError::InvalidArgs(format!("不支持的导出格式: {other}"))),
-    }
-    Ok(())
-}
-
-pub fn batch_transcode_export(conn: &Connection, req: &BatchExportReq) -> MiaoResult<BatchExportReport> {
+fn validate_batch_export_req(req: &BatchExportReq) -> MiaoResult<PathBuf> {
     if req.asset_ids.is_empty() {
         return Err(MiaoError::InvalidArgs("待导出素材列表为空".into()));
     }
@@ -741,6 +775,27 @@ pub fn batch_transcode_export(conn: &Connection, req: &BatchExportReq) -> MiaoRe
     if dest_dir.as_os_str().is_empty() {
         return Err(MiaoError::InvalidArgs("导出目录不能为空".into()));
     }
+    Ok(dest_dir)
+}
+
+fn load_batch_export_meta(
+    conn: &Connection,
+    asset_ids: &[String],
+) -> MiaoResult<HashMap<String, BatchExportAssetMeta>> {
+    chunked_by_ids(
+        conn,
+        asset_ids,
+        "SELECT a.id, a.file_name, a.ext, a.natural_width, a.natural_height, r.root_path, a.rel_path
+         FROM assets a JOIN library_roots r ON r.id = a.root_id",
+        |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))),
+    )
+}
+
+fn execute_batch_export(
+    dest_dir: PathBuf,
+    meta_map: HashMap<String, BatchExportAssetMeta>,
+    req: &BatchExportReq,
+) -> MiaoResult<BatchExportReport> {
     fs::create_dir_all(&dest_dir)?;
 
     let target_fmt = req.format.trim().to_ascii_lowercase();
@@ -748,16 +803,6 @@ pub fn batch_transcode_export(conn: &Connection, req: &BatchExportReq) -> MiaoRe
         "" => "{name}",
         p => p,
     };
-
-    // 批量查出待导出素材元数据，避免逐条 N+1 查询
-    type AssetMeta = (String, String, i64, i64, String, String);
-    let meta_map: HashMap<String, AssetMeta> = chunked_by_ids(
-        conn,
-        &req.asset_ids,
-        "SELECT a.id, a.file_name, a.ext, a.natural_width, a.natural_height, r.root_path, a.rel_path
-         FROM assets a JOIN library_roots r ON r.id = a.root_id",
-        |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))),
-    )?;
 
     let max_edge = req.max_edge;
     let copy_direct = (target_fmt == "original" || target_fmt.is_empty()) && max_edge == 0;
@@ -799,14 +844,14 @@ pub fn batch_transcode_export(conn: &Connection, req: &BatchExportReq) -> MiaoRe
         }
         used.insert(candidate.to_ascii_lowercase());
         planned.push(ExportJob {
-            abs_path: PathBuf::from(join_root_rel(rp, rel)),
+            abs_path: join_root_rel_path(rp, rel),
             stem,
             out_path: dest_dir.join(candidate),
             out_ext,
         });
     }
 
-    let quality = req.quality;
+    let quality = req.quality.clamp(50, 100);
     let results: Vec<Result<(), String>> = planned
         .into_par_iter()
         .map(|job| {
@@ -818,16 +863,30 @@ pub fn batch_transcode_export(conn: &Connection, req: &BatchExportReq) -> MiaoRe
                     .map(|_| ())
                     .map_err(|e| format!("复制 {} 失败: {e}", job.stem));
             }
-            let (_, decoded) = decode::decode_file(&job.abs_path)
-                .map_err(|e| format!("解码 {} 失败: {e}", job.stem))?;
-            let (pixels, w, h) =
-                resize_rgba_owned(decoded.rgba, decoded.width, decoded.height, max_edge)
-                    .map_err(|e| format!("缩放 {} 失败: {e}", job.stem))?;
             let enc_fmt = match job.out_ext.as_str() {
                 "png" | "jpg" | "jpeg" | "webp" => job.out_ext.as_str(),
                 _ => "png",
             };
-            encode_and_write(&pixels, w, h, enc_fmt, quality, &job.out_path)
+            let params = ConvertSingleParams {
+                src_path: job.abs_path,
+                output_path: job.out_path,
+                asset_id: None,
+                format: enc_fmt.to_string(),
+                quality,
+                lossless: false,
+                max_edge,
+                hdr_to_sdr: true,
+                tone_map: "auto".to_string(),
+                exposure_ev: 0.0,
+                background_hex: None,
+                overwrite_original: false,
+                overwrite_confirmed: false,
+                color_space: String::new(),
+                strip_metadata: true,
+                rotate_degrees: 0,
+            };
+            convert_single_image(&params, None, true)
+                .map(|_| ())
                 .map_err(|e| format!("导出 {} 失败: {e}", job.stem))
         })
         .collect();
@@ -847,6 +906,22 @@ pub fn batch_transcode_export(conn: &Connection, req: &BatchExportReq) -> MiaoRe
         dest_dir: dest_dir.to_string_lossy().into_owned(),
         errors,
     })
+}
+
+pub fn batch_transcode_export(conn: &Connection, req: &BatchExportReq) -> MiaoResult<BatchExportReport> {
+    let dest_dir = validate_batch_export_req(req)?;
+    let meta_map = load_batch_export_meta(conn, &req.asset_ids)?;
+    execute_batch_export(dest_dir, meta_map, req)
+}
+
+/// 连接池版本：短 RO 批量读取素材元数据 → 彻底释放池锁 → 锁外 Rayon 并发复制/解码/缩放/编码导出。
+pub fn batch_transcode_export_pooled(
+    db_path: &Path,
+    req: &BatchExportReq,
+) -> MiaoResult<BatchExportReport> {
+    let dest_dir = validate_batch_export_req(req)?;
+    let meta_map = pool::with_ro(db_path, |db| load_batch_export_meta(db.conn(), &req.asset_ids))?;
+    execute_batch_export(dest_dir, meta_map, req)
 }
 
 #[cfg(test)]

@@ -12,7 +12,13 @@ struct DisplayColorProbeResult {
     bool osColorManaged = false;
     /// 显示管线每通道位深（如 8 / 10）。
     int bitsPerChannel = 8;
+    /// Windows HDR 下的用户“SDR 内容亮度”白电平（nits，单次 QueryDisplayConfig 一并采集）。
+    float sdrWhiteLevelNits = 203.0f;
+    bool hasSdrWhiteLevel = false;
 };
+
+/// 根据原生显示器句柄（Windows 为 `HMONITOR`）单次探测 ICC 路径、ACM/HDR 托管态与 SDR 白电平。
+[[nodiscard]] DisplayColorProbeResult probeDisplayColorForMonitor(void* nativeMonitorHandle);
 
 /// 根据原生窗口句柄（Windows 为 `HWND`）探测所在显示器的 ICC 路径与 ACM/HDR 托管状态。
 [[nodiscard]] DisplayColorProbeResult probeDisplayColorForNativeWindow(void* nativeWindowHandle);

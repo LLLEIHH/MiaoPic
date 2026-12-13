@@ -145,7 +145,7 @@ fn tga_and_dds_extensions_are_collected_for_import() {
     let plan = plan_import(&[t.s()]).unwrap();
 
     assert_eq!(plan.files.len(), 3, "内置 TGA/DDS 应随 PNG 一并纳入导入计划");
-    assert_eq!(plan.skipped_tier2, 0);
+    assert_eq!(plan.skipped_total(), 0);
 }
 
 #[test]
@@ -160,7 +160,7 @@ fn hdr_and_raw_extensions_are_collected_for_import() {
 
     let plan = plan_import(&[t.s()]).unwrap();
     assert_eq!(plan.files.len(), 11, "全部 9 类 HDR/RAW 扩展名都应被导入计划收集");
-    assert_eq!(plan.skipped_tier2, 0);
+    assert_eq!(plan.skipped_total(), 0);
 }
 
 #[test]
@@ -220,10 +220,9 @@ fn plan_skipped_total_sums_all_buckets() {
         discovered_dirs: Vec::new(),
         skipped_unsupported: 1,
         skipped_empty: 2,
-        skipped_tier2: 3,
         skipped_unreadable: 4,
     };
-    assert_eq!(plan.skipped_total(), 10);
+    assert_eq!(plan.skipped_total(), 7);
 }
 
 #[cfg(windows)]

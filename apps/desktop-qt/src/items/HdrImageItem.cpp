@@ -8,12 +8,13 @@
 #include <QSGGeometry>
 #include <QSGGeometryNode>
 #include <QThreadPool>
+#include <rhi/qrhi.h>
 
 #include <cmath>
 
 #include "controllers/ColorController.h"
-#include "miaopic_ffi.h"
 #include "platform/HdrDisplayMonitor.h"
+#include "providers/MediaImageProvider.h"
 #include "providers/MediaRegistry.h"
 #include "rendering/HdrViewportWindow.h"
 #include "rendering/SGHdrImageMaterial.h"
@@ -21,69 +22,6 @@
 namespace miaopic {
 
 namespace {
-
-bool decodeHdrEntrySync(const QString& path, uint32_t maxEdge, bool rawLinear, uint64_t taskId,
-                        HdrPreviewEntry& outEntry, QString& outError) {
-    const QByteArray pathUtf8 = path.toUtf8();
-    MiaoFfiHdrImageResult res =
-        taskId != 0
-            ? miaopic_media_resolve_hdr_preview_cancellable(taskId, pathUtf8.constData(), maxEdge,
-                                                            rawLinear)
-            : miaopic_media_resolve_hdr_preview(pathUtf8.constData(), maxEdge, rawLinear);
-    bool ok = false;
-    if (res.status.code == MiaoFfiErrorCode_Ok && res.width > 0 && res.height > 0) {
-        if (res.has_gain_map_dual && res.base_rgba8_ptr && res.base_rgba8_len > 0 &&
-            res.gainmap_rgba8_ptr && res.gainmap_rgba8_len > 0 && res.gainmap_width > 0 &&
-            res.gainmap_height > 0) {
-            ok = true;
-            outEntry.isGainMapDual = true;
-            outEntry.baseRgba8Bytes = std::make_shared<Rgba8Buffer>(
-                res.base_rgba8_ptr, res.base_rgba8_len, res.base_rgba8_cap);
-            outEntry.gainMapSize =
-                QSize(static_cast<int>(res.gainmap_width), static_cast<int>(res.gainmap_height));
-            outEntry.gainMapRgba8Bytes = std::make_shared<Rgba8Buffer>(
-                res.gainmap_rgba8_ptr, res.gainmap_rgba8_len, res.gainmap_rgba8_cap);
-            outEntry.gainMapParams.basePrimaries = static_cast<int32_t>(res.base_primaries);
-            for (int i = 0; i < 3; ++i) {
-                outEntry.gainMapParams.gainMapMin[static_cast<size_t>(i)] = res.gain_map_min[i];
-                outEntry.gainMapParams.gainMapMax[static_cast<size_t>(i)] = res.gain_map_max[i];
-                outEntry.gainMapParams.gamma[static_cast<size_t>(i)] = res.gain_map_gamma[i];
-                outEntry.gainMapParams.offsetSdr[static_cast<size_t>(i)] = res.gain_map_offset_sdr[i];
-                outEntry.gainMapParams.offsetHdr[static_cast<size_t>(i)] = res.gain_map_offset_hdr[i];
-            }
-            outEntry.gainMapParams.hdrCapacityMin = res.hdr_capacity_min;
-            outEntry.gainMapParams.hdrCapacityMax = res.hdr_capacity_max;
-            res.base_rgba8_ptr = nullptr;
-            res.base_rgba8_len = res.base_rgba8_cap = 0;
-            res.gainmap_rgba8_ptr = nullptr;
-            res.gainmap_rgba8_len = res.gainmap_rgba8_cap = 0;
-        } else if (res.rgba16f_ptr && res.rgba16f_len > 0) {
-            ok = true;
-            outEntry.isGainMapDual = false;
-            outEntry.rgba16fBytes =
-                std::make_shared<HdrPixelBuffer>(res.rgba16f_ptr, res.rgba16f_len, res.rgba16f_cap);
-            res.rgba16f_ptr = nullptr;
-            res.rgba16f_len = res.rgba16f_cap = 0;
-        }
-        if (ok) {
-            outEntry.size = QSize(static_cast<int>(res.width), static_cast<int>(res.height));
-            outEntry.hdrKind =
-                res.hdr_kind ? QString::fromUtf8(res.hdr_kind) : QStringLiteral("none");
-            outEntry.profileLabel =
-                res.profile_label ? QString::fromUtf8(res.profile_label) : QString();
-            outEntry.maxNits = res.max_nits;
-            outEntry.bitDepth = static_cast<int>(res.bit_depth);
-            outEntry.isHdr = res.is_hdr;
-            outEntry.colorSpace = static_cast<int>(res.color_space);
-        }
-    }
-    if (!ok) {
-        outError = res.status.message ? QString::fromUtf8(res.status.message)
-                                      : QStringLiteral("HDR 解码失败");
-    }
-    miaopic_ffi_hdr_image_result_free(res);
-    return ok;
-}
 
 QRectF fitAspectRect(const QRectF& box, const QSize& imgSize) {
     const double imgAspect =
@@ -199,7 +137,8 @@ void HdrImageItem::setActive(bool active) {
             if (m_hdrViewport->isRhiFailed()) {
                 destroyNativeViewport();
             } else {
-                m_hdrViewport->hideForSwitch();
+                // Lightbox 关闭或切出广色域/HDR 管线时彻底释放次级 QRhi 设备与 RGBA16F SwapChain 显存
+                m_hdrViewport->setViewportActive(false, QRect());
             }
         }
         if (m_nativeHdrWindowActive) {
@@ -207,6 +146,7 @@ void HdrImageItem::setActive(bool active) {
             emit viewportStateChanged();
         }
         clearBuffers();
+        releaseSceneGraphTextureAsync();
         m_status = QStringLiteral("idle");
         emit loadStateChanged();
         update();
@@ -218,7 +158,13 @@ void HdrImageItem::setActive(bool active) {
 void HdrImageItem::prepareForSwitch() {
     ++m_requestSeq;
     cancelActiveHdrWaiter();
-    if (m_hdrViewport) m_hdrViewport->hideForSwitch();
+    if (m_hdrViewport) {
+        if (!m_active) {
+            m_hdrViewport->setViewportActive(false, QRect());
+        } else {
+            m_hdrViewport->hideForSwitch();
+        }
+    }
     if (m_nativeHdrWindowActive) {
         m_nativeHdrWindowActive = false;
         emit viewportStateChanged();
@@ -226,7 +172,6 @@ void HdrImageItem::prepareForSwitch() {
     clearBuffers();
     if (m_status != QStringLiteral("idle")) {
         m_status = QStringLiteral("idle");
-        m_errorMessage.clear();
         emit loadStateChanged();
     }
     update();
@@ -240,7 +185,6 @@ void HdrImageItem::applyReadyEntry(HdrPreviewEntry entry) {
     m_bitDepth = entry.bitDepth;
     m_isHdr = entry.isHdr;
     m_colorSpace = entry.colorSpace;
-    m_errorMessage.clear();
     m_isGainMapDual = entry.isGainMapDual;
     m_rgba16fBytes = std::move(entry.rgba16fBytes);
     m_baseRgba8Bytes = std::move(entry.baseRgba8Bytes);
@@ -285,7 +229,6 @@ void HdrImageItem::scheduleDecode() {
 
     if (!m_active || m_sourcePath.trimmed().isEmpty()) {
         m_status = QStringLiteral("idle");
-        m_errorMessage.clear();
         notifySyncUpdate();
         return;
     }
@@ -302,24 +245,22 @@ void HdrImageItem::scheduleDecode() {
     }
 
     m_status = QStringLiteral("loading");
-    m_errorMessage.clear();
     notifySyncUpdate();
 
     const uint64_t seq = m_requestSeq;
     QPointer<HdrImageItem> self(this);
-    auto deliverResult = [self, seq](bool ok, HdrPreviewEntry entry, QString errorMessage) {
+    auto deliverResult = [self, seq](bool ok, HdrPreviewEntry entry, QString /*errorMessage*/) {
         QObject* dispatcher = QCoreApplication::instance();
         if (!dispatcher) return;
         QMetaObject::invokeMethod(
             dispatcher,
-            [self, seq, ok, entry = std::move(entry), err = std::move(errorMessage)]() mutable {
+            [self, seq, ok, entry = std::move(entry)]() mutable {
                 if (!self || seq != self->m_requestSeq || !self->m_active) return;
                 self->m_activeHdrWaiterCancel.reset();
                 self->m_activeHdrFlightKey.clear();
                 if (ok && entry.hasValidPixels()) {
                     self->applyReadyEntry(std::move(entry));
                 } else {
-                    self->m_errorMessage = err;
                     self->m_status = QStringLiteral("error");
                 }
                 emit self->loadStateChanged();
@@ -434,7 +375,10 @@ void HdrImageItem::syncNativeHdrViewport() {
         if (m_hdrViewport) {
             if (m_hdrViewport->isRhiFailed()) {
                 destroyNativeViewport();
+            } else if (!m_active) {
+                m_hdrViewport->setViewportActive(false, QRect());
             } else {
+                // Lightbox 保持打开且处于瞬时切图/弹窗/Toast 遮挡期：仅隐藏避免 0ms 闪烁
                 m_hdrViewport->hideForSwitch();
             }
         }
@@ -472,8 +416,8 @@ void HdrImageItem::syncNativeHdrViewport() {
                 if (m_nativeHdrWindowActive) {
                     m_nativeHdrWindowActive = false;
                     emit viewportStateChanged();
-                    update();
                 }
+                update();
             },
             Qt::QueuedConnection);
         connect(
@@ -510,7 +454,7 @@ void HdrImageItem::syncNativeHdrViewport() {
     m_hdrViewport->setLutBuffer(m_hdrLutBuffer, m_lutGeneration, m_hdrLutActive);
     m_hdrViewport->setRenderParams(m_exposureEv, m_maxNits, m_hdrHeadroom, m_toneMapMode,
                                    hdrKindToInt(m_hdrKind), m_sdrScale, true, m_bgMode,
-                                   m_colorSpace);
+                                   m_colorSpace, m_grayscale);
 
     const QRectF localBox =
         m_imageTargetRect.isEmpty()
@@ -567,6 +511,21 @@ QSGNode* HdrImageItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* da
         return nullptr;
     }
 
+    if (QRhi* rhi = window() ? window()->rhi() : nullptr;
+        rhi != nullptr && !rhi->isFeatureSupported(QRhi::ThreeDimensionalTextures)) {
+        delete oldNode;
+        QPointer<HdrImageItem> self(this);
+        QMetaObject::invokeMethod(
+            this,
+            [self]() {
+                if (!self || !self->m_active || self->m_status == QStringLiteral("error")) return;
+                self->m_status = QStringLiteral("error");
+                emit self->loadStateChanged();
+            },
+            Qt::QueuedConnection);
+        return nullptr;
+    }
+
     auto* node = oldNode ? static_cast<HdrImageNode*>(oldNode) : new HdrImageNode();
     m_liveSgTexture = node->sharedTexture();
     m_liveSgGainMapTexture = node->sharedGainMapTexture();
@@ -618,6 +577,7 @@ QSGNode* HdrImageItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* da
     mat->setInputColorSpace(m_colorSpace);
     mat->setLutEnabled(m_sdrLutActive);
     mat->setGainMapDual(m_isGainMapDual, m_gainMapParams);
+    mat->setGrayscale(m_grayscale ? 1.0f : 0.0f);
     node->markDirty(QSGNode::DirtyMaterial);
     return node;
 }

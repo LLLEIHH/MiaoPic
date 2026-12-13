@@ -28,12 +28,6 @@ fn srgb_mapper() -> &'static PixelComponentMapper {
     MAPPER.get_or_init(create_srgb_mapper)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResizeMode {
-    Fit,
-    Exact { width: u32, height: u32 },
-}
-
 /// 计算等比缩放后的目标尺寸（长边不超 `max_edge`，小图不放大）。
 pub fn fit_dimensions(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
     if width == 0 || height == 0 {
@@ -56,19 +50,6 @@ pub(crate) fn fit_and_resize(img: DecodedImage, max_edge: u32) -> MiaoResult<Dec
     }
     let (tw, th) = fit_dimensions(img.width, img.height, max_edge);
     resize_to(&img, tw, th)
-}
-
-pub fn resize(src: &DecodedImage, mode: ResizeMode) -> MiaoResult<DecodedImage> {
-    let (tw, th) = match mode {
-        ResizeMode::Fit => fit_dimensions(src.width, src.height, DEFAULT_THUMB_MAX_EDGE),
-        ResizeMode::Exact { width, height } => {
-            if width == 0 || height == 0 {
-                return Err(MiaoError::InvalidArgs("缩放目标尺寸不得为 0".into()));
-            }
-            (width, height)
-        }
-    };
-    resize_to(src, tw, th)
 }
 
 pub fn resize_to(src: &DecodedImage, target_w: u32, target_h: u32) -> MiaoResult<DecodedImage> {
@@ -224,7 +205,9 @@ fn resize_srgb_owned_with_filter(
         return resize_srgb_with_filter(src, crop, target_w, target_h, filter);
     }
     let mut dst = FirImage::new(target_w, target_h, PixelType::U8x4);
-    let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(filter));
+    let options = ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(filter))
+        .use_alpha(false);
     let mut premul_src = FirImage::from_slice_u8(src.width, src.height, &mut src.rgba, PixelType::U8x4)
         .map_err(|e| MiaoError::DecodeFailed(format!("构建原地预乘源视图失败: {e}")))?;
     let mul_div = MulDiv::new();
@@ -253,7 +236,9 @@ fn resize_srgb_with_filter(
         return Ok(src.clone());
     }
 
-    let mut options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(filter));
+    let mut options = ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(filter))
+        .use_alpha(false);
     if let Some(c) = crop {
         if c.w == 0 || c.h == 0 || c.x >= src.width || c.y >= src.height {
             return Err(MiaoError::InvalidArgs(format!(
@@ -278,7 +263,7 @@ fn resize_srgb_with_filter(
             let (cw, ch, sub) = crop_rgba_subregion(src, c);
             let img = FirImage::from_vec_u8(cw, ch, sub, PixelType::U8x4)
                 .map_err(|e| MiaoError::DecodeFailed(format!("构建预乘裁切源图像失败: {e}")))?;
-            (img, ResizeOptions::new().resize_alg(ResizeAlg::Convolution(filter)))
+            (img, ResizeOptions::new().resize_alg(ResizeAlg::Convolution(filter)).use_alpha(false))
         } else {
             let img = FirImage::from_vec_u8(src.width, src.height, src.rgba.clone(), PixelType::U8x4)
                 .map_err(|e| MiaoError::DecodeFailed(format!("构建预乘源图像失败: {e}")))?;
@@ -347,7 +332,9 @@ fn resize_linear_lanczos3(
     }
 
     let mut linear_dst = FirImage::new(target_w, target_h, PixelType::U16x4);
-    let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
+    let options = ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3))
+        .use_alpha(false);
     run_tls_resizer(&linear_src, &mut linear_dst, &options, true, "线性光 Lanczos3 缩放失败")?;
 
     if has_transparency {
@@ -441,7 +428,11 @@ pub fn encode_webp_for_thumb(fmt: ImageFormat, img: &DecodedImage, cfg: WebpThum
 }
 
 pub fn encode_webp_with_config(img: &DecodedImage, cfg: WebpThumbConfig) -> Vec<u8> {
-    let encoder = webp::Encoder::from_rgba(&img.rgba, img.width, img.height);
+    encode_webp_rgba_with_config(&img.rgba, img.width, img.height, cfg)
+}
+
+pub fn encode_webp_rgba_with_config(rgba: &[u8], width: u32, height: u32, cfg: WebpThumbConfig) -> Vec<u8> {
+    let encoder = webp::Encoder::from_rgba(rgba, width, height);
     if let Ok(mut wcfg) = webp::WebPConfig::new() {
         wcfg.lossless = 0;
         wcfg.quality = cfg.quality.clamp(1.0, 100.0);
@@ -454,17 +445,6 @@ pub fn encode_webp_with_config(img: &DecodedImage, cfg: WebpThumbConfig) -> Vec<
         }
     }
     encoder.encode(cfg.quality.clamp(1.0, 100.0)).to_vec()
-}
-
-pub fn make_webp(src: &DecodedImage, max_edge: u32, quality: u8) -> MiaoResult<(Vec<u8>, u32, u32)> {
-    let (tw, th) = fit_dimensions(src.width, src.height, max_edge);
-    let resized = resize_to(src, tw, th)?;
-    let webp = encode_webp(&resized, quality);
-    Ok((webp, resized.width, resized.height))
-}
-
-pub fn is_valid_webp(bytes: &[u8]) -> bool {
-    bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
 }
 
 #[cfg(test)]

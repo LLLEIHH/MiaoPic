@@ -4,8 +4,10 @@
 //! - 未开启 PDF 兼容的旧版 `.ai`：优先极速抽取 XMP 内嵌 `<xmpGImg:image>` Base64 JPEG 缩略图，
 //!   无缩略图且为 PostScript 流时交由 [`super::eps`]（DOS-EPS 预览头或 L4 常驻 `gs` CLI 管道）兜底。
 
+use std::sync::Arc;
+
 use hayro::hayro_interpret::InterpreterSettings;
-use hayro::hayro_syntax::Pdf;
+use hayro::hayro_syntax::{Pdf, PdfData};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{render, PixmapSettings, RenderCache, RenderSettings};
 
@@ -15,8 +17,36 @@ use super::decode::{self, DecodedImage};
 use super::eps;
 use super::resize::DEFAULT_PREVIEW_MAX_EDGE;
 
-const MAX_PDF_RENDER_EDGE: u32 = 4096;
+pub(crate) const MAX_PDF_RENDER_EDGE: u32 = 4096;
 const PDF_DEFAULT_DPI_SCALE: f32 = 2.0; // 72pt × 2 = 144 DPI 自然参考分辨率
+
+/// 安全计算 PDF 光栅化缩放因子与输出宽高：彻底消除超大页面（如 1,000,000 pt）触发 OOM 炸弹。
+pub(crate) fn compute_pdf_render_scale(pw: f32, ph: f32, target_edge: u32) -> MiaoResult<(f32, u32, u32)> {
+    if !pw.is_finite() || !ph.is_finite() || pw <= 0.0 || ph <= 0.0 {
+        return Err(MiaoError::DecodeFailed(format!("PDF 页面尺寸非法：{pw}×{ph}")));
+    }
+    let max_edge = target_edge.clamp(64, MAX_PDF_RENDER_EDGE);
+    let max_pt = pw.max(ph);
+    let scale = (max_edge as f32 / max_pt).min(8.0);
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(MiaoError::DecodeFailed(format!("PDF 页面尺寸过大，无法安全缩放：{pw}×{ph}")));
+    }
+    let out_w = ((pw * scale).round() as u32).clamp(1, MAX_PDF_RENDER_EDGE);
+    let out_h = ((ph * scale).round() as u32).clamp(1, MAX_PDF_RENDER_EDGE);
+    let eff_scale = scale.min(out_w as f32 / pw).min(out_h as f32 / ph);
+    if !eff_scale.is_finite() || eff_scale <= 0.0 {
+        return Err(MiaoError::DecodeFailed(format!("PDF 页面尺寸过大，无法安全缩放：{pw}×{ph}")));
+    }
+    let est_w = ((pw * eff_scale).ceil() as u32).max(1);
+    let est_h = ((ph * eff_scale).ceil() as u32).max(1);
+    if est_w > MAX_PDF_RENDER_EDGE || est_h > MAX_PDF_RENDER_EDGE {
+        return Err(MiaoError::DecodeFailed(format!(
+            "PDF 光栅化尺寸超限：{est_w}×{est_h}（上限 {MAX_PDF_RENDER_EDGE}）"
+        )));
+    }
+    decode::validate_decode_dims(est_w, est_h, "PDF")?;
+    Ok((eff_scale, out_w, out_h))
+}
 
 /// 探测字节前 1024 字节中是否包含 `%PDF-` 魔数头。
 pub fn has_pdf_header(bytes: &[u8]) -> bool {
@@ -30,11 +60,29 @@ pub fn decode_pdf_or_ai_scaled(
     target_edge_hint: Option<u32>,
     is_ai: bool,
 ) -> MiaoResult<(DecodedImage, u32, u32)> {
+    decode_pdf_or_ai_scaled_arc(Arc::new(bytes.to_vec()), target_edge_hint, is_ai)
+}
+
+/// 零额外整文件拷贝版本的 PDF/AI 解码（直接接管调用方已读 `Vec<u8>` 并包装为 `Arc<Vec<u8>>` 传给 `hayro`）。
+pub fn decode_pdf_or_ai_scaled_owned(
+    bytes: Vec<u8>,
+    target_edge_hint: Option<u32>,
+    is_ai: bool,
+) -> MiaoResult<(DecodedImage, u32, u32)> {
+    decode_pdf_or_ai_scaled_arc(Arc::new(bytes), target_edge_hint, is_ai)
+}
+
+/// 零拷贝共享 `Arc<Vec<u8>>` 版本的 PDF/AI 解码（`hayro::PdfData` 直接共享 `Arc` 而不复制原始 PDF 字节）。
+pub fn decode_pdf_or_ai_scaled_arc(
+    bytes: Arc<Vec<u8>>,
+    target_edge_hint: Option<u32>,
+    is_ai: bool,
+) -> MiaoResult<(DecodedImage, u32, u32)> {
     if bytes.is_empty() {
         return Err(MiaoError::DecodeFailed("PDF/AI 文件为空".into()));
     }
-    if has_pdf_header(bytes) {
-        match render_pdf_first_page(bytes, target_edge_hint) {
+    if has_pdf_header(&bytes) {
+        match render_pdf_first_page_data(PdfData::from(Arc::clone(&bytes)), target_edge_hint) {
             Ok(out) => return Ok(out),
             Err(pdf_err) if !is_ai => return Err(pdf_err),
             Err(_) => {
@@ -44,7 +92,7 @@ pub fn decode_pdf_or_ai_scaled(
     }
 
     if is_ai {
-        if let Some(jpeg) = extract_xmp_embedded_jpeg(bytes) {
+        if let Some(jpeg) = extract_xmp_embedded_jpeg(&bytes) {
             if let Ok((mut img, icc)) = decode::decode_jpeg_fast_with_icc(&jpeg, true) {
                 if let Some(icc_bytes) = icc {
                     decode::apply_rgb_icc_to_srgb_rgba8(&mut img.rgba, &icc_bytes);
@@ -54,8 +102,8 @@ pub fn decode_pdf_or_ai_scaled(
             }
         }
         // 非 PDF 兼容的旧版 PostScript `.ai` 尝试走 DOS-EPS / L4 `gs` 通道
-        if eps::looks_like_eps_or_ps(bytes) {
-            return eps::decode_eps_scaled(bytes, target_edge_hint);
+        if eps::looks_like_eps_or_ps(&bytes) {
+            return eps::decode_eps_scaled(&bytes, target_edge_hint);
         }
         return Err(MiaoError::UnsupportedFormat(
             "该 .ai 文件未勾选「创建 PDF 兼容文件」且不含 XMP 缩略图，需要安装 Ghostscript 或「全格式增强插件」预览".into(),
@@ -70,9 +118,20 @@ pub fn probe_pdf_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if !has_pdf_header(bytes) {
         return None;
     }
-    let bytes_owned = bytes.to_vec();
+    probe_pdf_dimensions_data(PdfData::from(bytes.to_vec()))
+}
+
+/// 零额外整文件拷贝版本的 PDF 尺寸探测（直接移交 `Vec<u8>` 给 `hayro::PdfData`）。
+pub fn probe_pdf_dimensions_owned(bytes: Vec<u8>) -> Option<(u32, u32)> {
+    if !has_pdf_header(&bytes) {
+        return None;
+    }
+    probe_pdf_dimensions_data(PdfData::from(bytes))
+}
+
+fn probe_pdf_dimensions_data(data: PdfData) -> Option<(u32, u32)> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        let pdf = Pdf::new(bytes_owned).ok()?;
+        let pdf = Pdf::new(data).ok()?;
         let page = pdf.pages().first()?;
         let (pw, ph) = page.render_dimensions();
         if !pw.is_finite() || !ph.is_finite() || pw <= 0.0 || ph <= 0.0 {
@@ -86,32 +145,24 @@ pub fn probe_pdf_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     .flatten()
 }
 
-fn render_pdf_first_page(
-    bytes: &[u8],
+fn render_pdf_first_page_data(
+    data: PdfData,
     target_edge_hint: Option<u32>,
 ) -> MiaoResult<(DecodedImage, u32, u32)> {
     let target_edge = target_edge_hint
         .filter(|&e| e > 0)
         .unwrap_or(DEFAULT_PREVIEW_MAX_EDGE)
         .clamp(64, MAX_PDF_RENDER_EDGE);
-    let owned = bytes.to_vec();
 
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        let pdf = Pdf::new(owned)
+        let pdf = Pdf::new(data)
             .map_err(|e| MiaoError::DecodeFailed(format!("hayro 解析 PDF 失败: {e:?}")))?;
         let page = pdf
             .pages()
             .first()
             .ok_or_else(|| MiaoError::DecodeFailed("PDF 不含任何页面".into()))?;
         let (pw, ph) = page.render_dimensions();
-        if !pw.is_finite() || !ph.is_finite() || pw <= 0.0 || ph <= 0.0 {
-            return Err(MiaoError::DecodeFailed(format!("PDF 页面尺寸非法：{pw}×{ph}")));
-        }
-        let max_pt = pw.max(ph);
-        let scale = (target_edge as f32 / max_pt).clamp(0.05, 8.0);
-        let out_w = (pw * scale).round().clamp(1.0, f32::from(u16::MAX)) as u32;
-        let out_h = (ph * scale).round().clamp(1.0, f32::from(u16::MAX)) as u32;
-        let eff_scale = scale.min(out_w as f32 / pw).min(out_h as f32 / ph).max(0.01);
+        let (eff_scale, _, _) = compute_pdf_render_scale(pw, ph, target_edge)?;
 
         let cache = RenderCache::new();
         let interpreter_settings = InterpreterSettings::default();

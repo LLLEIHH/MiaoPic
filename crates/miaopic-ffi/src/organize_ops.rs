@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::error::MiaoFfiResult;
-use crate::ffi_util::{parse_req, ro_json_op, rw_json_op};
+use crate::ffi_util::{core_result_json, parse_req, ro_json_op, rw_json_op};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -150,7 +150,7 @@ pub(crate) fn folder_dissolve_plan_sync(db_path: &Path, folder_id: &str) -> Miao
 }
 
 pub(crate) fn folder_export_sync(db_path: &Path, folder_id: &str, target_dir: &Path) -> MiaoFfiResult {
-    ro_json_op(db_path, |db| folder_export::export_folder_tree(db.conn(), folder_id, target_dir))
+    core_result_json(folder_export::export_folder_tree_pooled(db_path, folder_id, target_dir))
 }
 
 pub(crate) fn folder_dissolve_sync(db_path: &Path, folder_id: &str) -> MiaoFfiResult {

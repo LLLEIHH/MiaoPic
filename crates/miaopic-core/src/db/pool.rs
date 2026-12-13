@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -42,11 +43,15 @@ impl RoPoolState {
     }
 }
 
+/// 全局单调写代数分配器（从 1 开始，确保驱逐重建后不会与旧缓存键碰撞）。
+static NEXT_WRITE_GEN: AtomicU64 = AtomicU64::new(1);
+
 struct PoolEntry {
     db_path: PathBuf,
     rw: Mutex<Option<Db>>,
     ro: Mutex<RoPoolState>,
     ro_drained: Condvar,
+    write_gen: AtomicU64,
 }
 
 impl PoolEntry {
@@ -61,6 +66,7 @@ impl PoolEntry {
                 evicted: false,
             }),
             ro_drained: Condvar::new(),
+            write_gen: AtomicU64::new(NEXT_WRITE_GEN.fetch_add(1, Ordering::Relaxed)),
         }
     }
 
@@ -151,15 +157,31 @@ fn pools() -> &'static Mutex<HashMap<String, Arc<PoolEntry>>> {
     POOLS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn gates() -> &'static Mutex<HashMap<String, Arc<RwLock<()>>>> {
+    static GATES: OnceLock<Mutex<HashMap<String, Arc<RwLock<()>>>>> = OnceLock::new();
+    GATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// 每库维护闸门：常规读写持共享 `read_recursive`，维护/驱逐持独占 `write`。
 fn maint_lock_for(key: &str) -> Arc<RwLock<()>> {
-    static GATES: OnceLock<Mutex<HashMap<String, Arc<RwLock<()>>>>> = OnceLock::new();
-    GATES
-        .get_or_init(|| Mutex::new(HashMap::new()))
+    gates()
         .lock()
         .entry(key.to_string())
         .or_insert_with(|| Arc::new(RwLock::new(())))
         .clone()
+}
+
+/// 在已释放 `RwLockWriteGuard` 后回收不再被任何池条目或其它调用方引用的 `GATES` 键。
+fn prune_unused_gate(key: &str, gate: Arc<RwLock<()>>) {
+    let mut gmap = gates().lock();
+    let in_pool = pools().lock().contains_key(key);
+    if !in_pool
+        && gmap
+            .get(key)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &gate) && Arc::strong_count(cur) == 2)
+    {
+        gmap.remove(key);
+    }
 }
 
 /// RAII 读写槽守卫：闭包 panic 或残留未提交事务时强制回滚并丢弃脏连接。
@@ -262,8 +284,26 @@ pub fn with_rw<T>(db_path: &Path, f: impl FnOnce(&mut Db) -> MiaoResult<T>) -> M
             *slot = Some(Db::open_with_cache_kb(&entry.db_path, OpenMode::ReadWrite, POOL_RW_CACHE_KB)?);
         }
         let guard = RwSlotGuard { slot: &mut slot, key: &key, entry: &entry };
-        return f(guard.slot.as_mut().expect("rw connection initialized"));
+        // 写前/写后双推进（seqlock 语义）：消除 SQLite 提交与代数递增之间的竞态窗口，确保只读快照线性一致
+        entry
+            .write_gen
+            .store(NEXT_WRITE_GEN.fetch_add(1, Ordering::Relaxed), Ordering::Release);
+        let res = f(guard.slot.as_mut().expect("rw connection initialized"));
+        entry
+            .write_gen
+            .store(NEXT_WRITE_GEN.fetch_add(1, Ordering::Relaxed), Ordering::Release);
+        return res;
     }
+}
+
+/// 返回指定数据库在当前连接池中的单调写代数；未在池中或已驱逐时返回 `0`。
+pub fn db_write_gen(db_path: &Path) -> u64 {
+    let key = normalize_path_key(db_path);
+    pools()
+        .lock()
+        .get(&key)
+        .map(|e| e.write_gen.load(Ordering::Acquire))
+        .unwrap_or(0)
 }
 
 /// 独占维护闸门：驱逐并关闭指定库的全部池化连接后，在无任何并发池化连接可打开的窗口内执行闭包。
@@ -271,11 +311,15 @@ pub fn with_exclusive_maintenance<T>(db_path: &Path, f: impl FnOnce() -> MiaoRes
     crate::color::index::evict(db_path);
     let key = normalize_path_key(db_path);
     let gate = maint_lock_for(&key);
-    let _maint = gate.write();
-    if let Some(entry) = pools().lock().remove(&key) {
-        entry.close_all();
-    }
-    f()
+    let res = {
+        let _maint = gate.write();
+        if let Some(entry) = pools().lock().remove(&key) {
+            entry.close_all();
+        }
+        f()
+    };
+    prune_unused_gate(&key, gate);
+    res
 }
 
 /// 立即驱逐并关闭指定库的全部池化连接（切库、关库及 WAL checkpoint 前必须调用）。
@@ -283,13 +327,24 @@ pub fn evict(db_path: &Path) {
     let _ = with_exclusive_maintenance(db_path, || Ok(()));
 }
 
-/// 关闭全部已缓存的数据库连接。
+/// 关闭全部已缓存的数据库连接（逐库获取独占维护闸门，并回收已空闲的 `GATES` 条目）。
 pub fn evict_all() {
     crate::color::index::evict_all();
-    let entries: Vec<Arc<PoolEntry>> = pools().lock().drain().map(|(_, e)| e).collect();
-    for entry in entries {
-        entry.close_all();
+    let mut keys: Vec<String> = pools().lock().keys().cloned().collect();
+    keys.sort();
+    for key in keys {
+        let gate = maint_lock_for(&key);
+        {
+            let _maint = gate.write();
+            if let Some(entry) = pools().lock().remove(&key) {
+                entry.close_all();
+            }
+        }
+        prune_unused_gate(&key, gate);
     }
+    let mut gmap = gates().lock();
+    let pmap = pools().lock();
+    gmap.retain(|k, g| pmap.contains_key(k) || Arc::strong_count(g) > 1);
 }
 
 /// 对所有空闲池化连接执行 `PRAGMA shrink_memory`，向 OS 归还 SQLite 页缓存。
@@ -449,6 +504,56 @@ mod tests {
         })
         .unwrap();
         assert_eq!(tag_cnt, 0, "panic 展开时未提交事务必须被回滚");
+        evict(&db_path);
+    }
+
+    #[test]
+    fn evict_prunes_unused_gate_entry() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("prune_gate_test.db");
+        let key = normalize_path_key(&db_path);
+
+        with_rw(&db_path, |db| {
+            crate::db::migrate::migrate(db.conn_mut())?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(gates().lock().contains_key(&key));
+
+        evict(&db_path);
+        assert!(
+            !gates().lock().contains_key(&key),
+            "evict 完成后无并发引用时应回收 GATES 条目"
+        );
+    }
+
+    #[test]
+    fn write_gen_bumps_on_rw_stays_stable_on_ro_and_resets_on_evict() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("write_gen_test.db");
+        assert_eq!(db_write_gen(&db_path), 0);
+
+        with_rw(&db_path, |db| {
+            crate::db::migrate::migrate(db.conn_mut())?;
+            Ok(())
+        })
+        .unwrap();
+        let g1 = db_write_gen(&db_path);
+        assert!(g1 > 0);
+
+        with_ro(&db_path, |_| Ok(())).unwrap();
+        assert_eq!(db_write_gen(&db_path), g1, "只读查询不应推进写代数");
+
+        with_rw(&db_path, |_| Ok(())).unwrap();
+        let g2 = db_write_gen(&db_path);
+        assert!(g2 > g1, "with_rw 后写代数应严格单调递增");
+
+        evict(&db_path);
+        assert_eq!(db_write_gen(&db_path), 0, "evict 后应清理该库写代数条目");
+
+        with_ro(&db_path, |_| Ok(())).unwrap();
+        let g3 = db_write_gen(&db_path);
+        assert!(g3 > g2, "驱逐重开后写代数不得回退碰撞旧缓存");
         evict(&db_path);
     }
 }

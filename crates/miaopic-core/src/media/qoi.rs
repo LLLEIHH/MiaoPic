@@ -45,18 +45,24 @@ pub fn decode_qoi(bytes: &[u8]) -> MiaoResult<DecodedImage> {
         )));
     }
     let total_pixels = validate_decode_dims(w, h, "QOI")?;
+    let data_end = bytes.len() - QOI_END_MARKER.len();
+    if bytes[data_end..] != QOI_END_MARKER {
+        return Err(MiaoError::DecodeFailed("QOI 缺少合法 8 字节结束标记".into()));
+    }
 
     let mut rgba = vec![0u8; total_pixels * 4];
     let mut index = [[0u8; 4]; 64];
     let mut px = [0u8, 0u8, 0u8, 255u8];
     let mut run = 0usize;
     let mut pos = QOI_HEADER_LEN;
-    let data_end = bytes.len() - QOI_END_MARKER.len();
 
     for out in rgba.chunks_exact_mut(4) {
         if run > 0 {
             run -= 1;
-        } else if pos < data_end {
+        } else {
+            if pos >= data_end {
+                return Err(MiaoError::DecodeFailed("QOI 像素数据被截断".into()));
+            }
             let b1 = bytes[pos];
             pos += 1;
             if b1 == 0xFE {
@@ -112,6 +118,9 @@ pub fn decode_qoi(bytes: &[u8]) -> MiaoResult<DecodedImage> {
             index[hash] = px;
         }
         out.copy_from_slice(&px);
+    }
+    if run > 0 {
+        return Err(MiaoError::DecodeFailed("QOI RLE 行程越界（像素数与文件头不一致）".into()));
     }
 
     DecodedImage::new_with_alpha(w, h, rgba, channels == 4)

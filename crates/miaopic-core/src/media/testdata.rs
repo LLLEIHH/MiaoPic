@@ -102,8 +102,8 @@ pub fn simple_svg(width: u32, height: u32, fill: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-/// 构造一个只有合法文件头的 8-bit RGB PSD（不足以被 psd crate 完整解析，
-/// 但足以验证 [`super::psd_header`] 的拦截逻辑）。
+/// 构造一个只有合法文件头的 8-bit RGB PSD（不足以被完整解析，
+/// 但足以验证 [`super::psd::header`] 的头部解析与拦截逻辑）。
 pub fn psd_rgb8_header_only(width: u32, height: u32) -> Vec<u8> {
     let mut b = Vec::with_capacity(26);
     b.extend_from_slice(b"8BPS");
@@ -142,7 +142,7 @@ pub fn psb_header_only(width: u32, height: u32) -> Vec<u8> {
 
 /// 构造一个「骨架完整」的 8-bit RGB PSD：文件头 + 三段空段落 + Image Data 标志。
 ///
-/// 这是能通过 [`super::psd_header::prepare_psd`] 结构校验的最小形态，
+/// 这是能通过 [`super::psd::header::scan`] 结构校验的最小形态，
 /// 但不含真实像素数据，因此 `psd` crate 解码时仍会失败（返回错误而非 panic）。
 pub fn psd_rgb8_skeleton(width: u32, height: u32) -> Vec<u8> {
     let mut b = psd_rgb8_header_only(width, height);

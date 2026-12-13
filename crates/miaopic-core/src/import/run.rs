@@ -565,11 +565,7 @@ fn commit_prepared_batch(
                     }
                 }
                 CommitAction::Insert(prep) => {
-                    let folders: &[String] = prep
-                        .effective_folder_id
-                        .as_ref()
-                        .map(std::slice::from_ref)
-                        .unwrap_or(&[]);
+                    let folders: &[String] = prep.effective_folder_id.as_slice();
                     let res = with_savepoint(c, "sp_import_item", || {
                         insert_asset_bundle(
                             c,

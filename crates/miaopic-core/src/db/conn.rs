@@ -171,10 +171,50 @@ impl Drop for Db {
     }
 }
 
-/// 判定路径是否位于网络共享（UNC）路径，避免对易断连 SMB/NFS 映射启用 mmap 触发页错误。
-fn is_unc_network_path(path: &Path) -> bool {
+/// 判定路径是否位于网络共享（UNC 或 Windows 映射网络盘），避免对易断连 SMB/NFS 启用 mmap 触发页错误。
+fn is_network_path(path: &Path) -> bool {
     let s = path.to_string_lossy();
-    s.starts_with(r"\\") || s.starts_with("//")
+    #[cfg(windows)]
+    {
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            let rb = rest.as_bytes();
+            if rb.len() >= 2 && rb[0].is_ascii_alphabetic() && rb[1] == b':' {
+                return is_remote_drive_letter(rb[0]);
+            }
+            return true;
+        }
+        if s.starts_with(r"\\") || s.starts_with("//") {
+            return true;
+        }
+        let bytes = s.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return is_remote_drive_letter(bytes[0]);
+        }
+        is_current_dir_remote_drive()
+    }
+    #[cfg(not(windows))]
+    {
+        s.starts_with(r"\\") || s.starts_with("//")
+    }
+}
+
+#[cfg(windows)]
+fn is_remote_drive_letter(letter: u8) -> bool {
+    const DRIVE_REMOTE: u32 = 4;
+    extern "system" {
+        fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+    }
+    let root = [u16::from(letter.to_ascii_uppercase()), u16::from(b':'), u16::from(b'\\'), 0];
+    unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
+}
+
+#[cfg(windows)]
+fn is_current_dir_remote_drive() -> bool {
+    const DRIVE_REMOTE: u32 = 4;
+    extern "system" {
+        fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+    }
+    unsafe { GetDriveTypeW(std::ptr::null()) == DRIVE_REMOTE }
 }
 
 fn apply_pragmas(conn: &Connection, path: &Path, mode: OpenMode, cache_kb: i64) -> MiaoResult<()> {
@@ -195,7 +235,7 @@ fn apply_pragmas(conn: &Connection, path: &Path, mode: OpenMode, cache_kb: i64) 
 
     conn.pragma_update(None, "temp_store", "MEMORY").map_err(map_sqlite_err)?;
     conn.pragma_update(None, "cache_size", -cache_kb.max(1_024)).map_err(map_sqlite_err)?;
-    if !is_unc_network_path(path) {
+    if !is_network_path(path) {
         // 本地磁盘启用 128 MiB 内存映射读，减少热查询系统调用开销
         let _ = conn.pragma_update(None, "mmap_size", 128_i64 * 1024 * 1024);
     }

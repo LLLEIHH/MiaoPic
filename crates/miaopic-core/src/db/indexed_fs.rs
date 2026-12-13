@@ -13,7 +13,9 @@ use super::fts;
 use super::migrate::now_ms;
 use super::plugin_store;
 use super::roots::{self, LibraryRoot, RootMode};
-use super::util::{in_placeholders, sanitize_fs_component, with_savepoint, SQL_IN_CHUNK};
+use super::util::{
+    in_placeholders, join_root_rel_path, sanitize_fs_component, with_savepoint, SQL_IN_CHUNK,
+};
 
 /// 库级扩展元数据 `plugin_kv` 命名空间。
 pub const LIB_KV_PLUGIN_ID: &str = "miaopic.library";
@@ -81,16 +83,6 @@ pub fn normalize_path_key(p: &Path) -> String {
     #[cfg(not(windows))]
     {
         trimmed.to_string()
-    }
-}
-
-fn resolve_abs_path(root_path: &str, rel_path: &str) -> PathBuf {
-    if rel_path.is_empty() {
-        PathBuf::from(root_path)
-    } else if Path::new(rel_path).is_absolute() {
-        PathBuf::from(rel_path)
-    } else {
-        Path::new(root_path).join(rel_path)
     }
 }
 
@@ -376,7 +368,7 @@ fn batch_load_asset_locations_and_folders(
                 r.get::<_, String>(0)?,
                 AssetLoc {
                     file_name: r.get(1)?,
-                    abs_path: resolve_abs_path(&rp, &rel),
+                    abs_path: join_root_rel_path(&rp, &rel),
                     folders: Vec::new(),
                 },
             ))
@@ -476,7 +468,7 @@ pub fn copy_assets_to_folders(
             )?
             .query_row([aid], |r| {
                 let (rp, rel): (String, String) = (r.get(1)?, r.get(2)?);
-                Ok((r.get::<_, String>(0)?, resolve_abs_path(&rp, &rel)))
+                Ok((r.get::<_, String>(0)?, join_root_rel_path(&rp, &rel)))
             })
             .optional()?
         else {
@@ -507,11 +499,11 @@ pub fn copy_assets_to_folders(
                     // 直接在 SQL 侧克隆原素材元数据、色卡与标签，省去 17 字段手工搬运与中间 Vec
                     tx.execute(
                         "INSERT INTO assets
-                         (id, root_id, rel_path, file_name, ext, file_size, file_hash,
+                         (id, root_id, rel_path, file_name, ext, file_size, file_hash, phash,
                           natural_width, natural_height, aspect_ratio,
                           color_mode, bit_depth, icc_profile, hdr_type, rating, note, source_url,
                           is_offline, is_trashed, mtime_ms, imported_at, updated_at, hlc_ts)
-                         SELECT ?1, ?2, ?3, ?4, ext, file_size, file_hash,
+                         SELECT ?1, ?2, ?3, ?4, ext, file_size, file_hash, phash,
                                 natural_width, natural_height, aspect_ratio,
                                 color_mode, bit_depth, icc_profile, hdr_type, rating, note, source_url,
                                 0, 0, mtime_ms, ?5, ?5, ''
@@ -545,6 +537,153 @@ pub fn copy_assets_to_folders(
         crate::color::index::invalidate_conn(conn);
     }
     Ok(created)
+}
+
+/// 连接池版本：短 RO 读取源路径与目标目录 → 锁外执行全部磁盘复制 → 单次短 RW 事务批量落库（失败自动清理新副本）。
+pub fn copy_assets_to_folders_pooled(
+    db_path: &Path,
+    asset_ids: &[String],
+    target_folder_ids: &[String],
+) -> MiaoResult<usize> {
+    if asset_ids.is_empty() || target_folder_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let (root, target_dirs, sources) = super::pool::with_ro(db_path, |db| {
+        let conn = db.conn();
+        let root = require_indexed_root(conn, db_path)?;
+        let root_path = Path::new(&root.root_path);
+        let mut dirs = Vec::with_capacity(target_folder_ids.len());
+        for fid in target_folder_ids {
+            dirs.push((fid.clone(), folder_disk_dir(conn, root_path, Some(fid))?));
+        }
+
+        let mut src_map: HashMap<String, (String, PathBuf)> = HashMap::with_capacity(asset_ids.len());
+        for chunk in asset_ids.chunks(SQL_IN_CHUNK) {
+            let ph = in_placeholders(1, chunk.len());
+            let binds: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+            let mut stmt = conn.prepare(&format!(
+                "SELECT a.id, a.file_name, r.root_path, a.rel_path
+                 FROM assets a JOIN library_roots r ON r.id = a.root_id
+                 WHERE a.is_trashed = 0 AND a.id IN ({ph})"
+            ))?;
+            for row in stmt.query_map(binds.as_slice(), |r| {
+                let (rp, rel): (String, String) = (r.get(2)?, r.get(3)?);
+                Ok((r.get::<_, String>(0)?, (r.get::<_, String>(1)?, join_root_rel_path(&rp, &rel))))
+            })? {
+                let (aid, val) = row?;
+                src_map.insert(aid, val);
+            }
+        }
+        let ordered: Vec<(String, String, PathBuf)> = asset_ids
+            .iter()
+            .filter_map(|aid| src_map.remove(aid).map(|(name, abs)| (aid.clone(), name, abs)))
+            .collect();
+        Ok((root, dirs, ordered))
+    })?;
+
+    struct CopiedAsset {
+        src_id: String,
+        folder_id: String,
+        new_id: String,
+        dest_path: PathBuf,
+        dest_rel: String,
+        dest_name: String,
+    }
+
+    let root_path = Path::new(&root.root_path);
+    let mut same_dir_links: Vec<(String, String)> = Vec::new();
+    let mut copied: Vec<CopiedAsset> = Vec::new();
+
+    for (aid, file_name, src_abs) in sources {
+        if !src_abs.is_file() {
+            continue;
+        }
+        for (fid, target_dir) in &target_dirs {
+            if same_parent_dir(&src_abs, target_dir) {
+                same_dir_links.push((aid.clone(), fid.clone()));
+                continue;
+            }
+            match copy_file_to_dir(&src_abs, target_dir, &file_name) {
+                Ok(dest_path) => {
+                    let dest_rel = rel_path_from_root(root_path, &dest_path);
+                    let dest_name = file_name_or(&dest_path, &file_name);
+                    copied.push(CopiedAsset {
+                        src_id: aid.clone(),
+                        folder_id: fid.clone(),
+                        new_id: super::ids::new_id(),
+                        dest_path,
+                        dest_rel,
+                        dest_name,
+                    });
+                }
+                Err(e) => {
+                    for c in &copied {
+                        let _ = fs::remove_file(&c.dest_path);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    if same_dir_links.is_empty() && copied.is_empty() {
+        return Ok(0);
+    }
+
+    let now = now_ms();
+    let commit_res = super::pool::with_rw(db_path, |db| {
+        let tx = db.conn_mut().transaction()?;
+        for (aid, fid) in &same_dir_links {
+            let _ = tx.execute(
+                "INSERT OR IGNORE INTO asset_folders (asset_id, folder_id, added_at) VALUES (?1, ?2, ?3)",
+                params![aid, fid, now],
+            );
+        }
+        for c in &copied {
+            tx.execute(
+                "INSERT INTO assets
+                 (id, root_id, rel_path, file_name, ext, file_size, file_hash, phash,
+                  natural_width, natural_height, aspect_ratio,
+                  color_mode, bit_depth, icc_profile, hdr_type, rating, note, source_url,
+                  is_offline, is_trashed, mtime_ms, imported_at, updated_at, hlc_ts)
+                 SELECT ?1, ?2, ?3, ?4, ext, file_size, file_hash, phash,
+                        natural_width, natural_height, aspect_ratio,
+                        color_mode, bit_depth, icc_profile, hdr_type, rating, note, source_url,
+                        0, 0, mtime_ms, ?5, ?5, ''
+                 FROM assets WHERE id = ?6",
+                params![c.new_id, root.id, c.dest_rel, c.dest_name, now, c.src_id],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO asset_folders (asset_id, folder_id, added_at) VALUES (?1, ?2, ?3)",
+                params![c.new_id, c.folder_id, now],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO asset_colors (asset_id, rank, hex, lab_l, lab_a, lab_b, ratio)
+                 SELECT ?1, rank, hex, lab_l, lab_a, lab_b, ratio FROM asset_colors WHERE asset_id = ?2",
+                params![c.new_id, c.src_id],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id, added_at)
+                 SELECT ?1, tag_id, ?2 FROM asset_tags WHERE asset_id = ?3",
+                params![c.new_id, now, c.src_id],
+            )?;
+            fts::refresh_for_assets(&tx, std::slice::from_ref(&c.new_id))?;
+        }
+        tx.commit()?;
+        if !copied.is_empty() {
+            crate::color::index::invalidate_conn(db.conn());
+        }
+        Ok(copied.len())
+    });
+
+    if commit_res.is_err() {
+        for c in &copied {
+            let _ = fs::remove_file(&c.dest_path);
+        }
+    }
+    commit_res
 }
 
 /// 预检索引素材库删除/移除操作：是否删到了真实路径所在的那一张、且其他文件夹仍有引用。
@@ -660,6 +799,110 @@ pub fn relocate_and_detach_assets(
     Ok(moved)
 }
 
+/// 连接池版本：短 RO 读取定位与文件夹映射 → 锁外执行文件迁移（含跨卷复制）→ 单次短 RW 事务更新路径与 FTS。
+pub fn relocate_and_detach_assets_pooled(
+    db_path: &Path,
+    asset_ids: &[String],
+    target_folder_id: &str,
+    detach_folder_id: Option<&str>,
+) -> MiaoResult<usize> {
+    if asset_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let (root, target_dir, folder_dir_keys, mut loaded) = super::pool::with_ro(db_path, |db| {
+        let conn = db.conn();
+        let root = require_indexed_root(conn, db_path)?;
+        let root_path = Path::new(&root.root_path);
+        let target_dir = folder_disk_dir(conn, root_path, Some(target_folder_id))?;
+        let folder_dir_keys = build_folder_dir_key_map(conn, root_path)?;
+        let loaded = batch_load_asset_locations_and_folders(conn, asset_ids)?;
+        Ok((root, target_dir, folder_dir_keys, loaded))
+    })?;
+
+    struct MovedAsset {
+        aid: String,
+        old_abs: PathBuf,
+        new_abs: PathBuf,
+        new_rel: String,
+        new_name: String,
+        effective_detach: Option<String>,
+    }
+
+    let root_path = Path::new(&root.root_path);
+    let explicit_detach = detach_folder_id.filter(|s| !s.is_empty());
+    let mut moved_items: Vec<MovedAsset> = Vec::new();
+    let mut move_err: Option<MiaoError> = None;
+
+    for aid in asset_ids {
+        let Some(loc) = loaded.remove(aid).filter(|l| l.abs_path.is_file()) else {
+            continue;
+        };
+        let effective_detach = explicit_detach
+            .map(str::to_string)
+            .or_else(|| physical_folder(&loc.abs_path, &loc.folders, &folder_dir_keys).map(|f| f.id.clone()));
+
+        match move_file_to_dir(&loc.abs_path, &target_dir, &loc.file_name) {
+            Ok(new_abs) => {
+                let new_rel = rel_path_from_root(root_path, &new_abs);
+                let new_name = file_name_or(&new_abs, &loc.file_name);
+                moved_items.push(MovedAsset {
+                    aid: aid.clone(),
+                    old_abs: loc.abs_path,
+                    new_abs,
+                    new_rel,
+                    new_name,
+                    effective_detach,
+                });
+            }
+            Err(e) => {
+                move_err = Some(e);
+                break;
+            }
+        }
+    }
+
+    if !moved_items.is_empty() {
+        let now = now_ms();
+        let commit_res = super::pool::with_rw(db_path, |db| {
+            let tx = db.conn_mut().transaction()?;
+            for m in &moved_items {
+                tx.execute(
+                    "UPDATE assets SET root_id = ?2, rel_path = ?3, file_name = ?4, updated_at = ?5 WHERE id = ?1",
+                    params![m.aid, root.id, m.new_rel, m.new_name, now],
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO asset_folders (asset_id, folder_id, added_at) VALUES (?1, ?2, ?3)",
+                    params![m.aid, target_folder_id, now],
+                )?;
+                if let Some(df) = m.effective_detach.as_deref().filter(|&df| df != target_folder_id) {
+                    tx.execute(
+                        "DELETE FROM asset_folders WHERE asset_id = ?1 AND folder_id = ?2",
+                        params![m.aid, df],
+                    )?;
+                }
+                fts::refresh_for_assets(&tx, std::slice::from_ref(&m.aid))?;
+            }
+            tx.commit()?;
+            Ok(())
+        });
+
+        if let Err(e) = commit_res {
+            for m in &moved_items {
+                if m.new_abs != m.old_abs && m.new_abs.exists() && !m.old_abs.exists() {
+                    let _ = fs::rename(&m.new_abs, &m.old_abs);
+                }
+            }
+            return Err(e);
+        }
+    }
+
+    if let Some(err) = move_err {
+        return Err(err);
+    }
+    Ok(moved_items.len())
+}
+
 /// 预检索引库导入到目标文件夹前，待导入文件里是否存在已在其他文件夹入库的重复图片。
 pub fn check_indexed_import_dups(
     conn: &Connection,
@@ -683,11 +926,12 @@ pub fn check_indexed_import_dups(
     let mut dup_count = 0usize;
     let mut sample_name = String::new();
     for f in plan.files.iter().take(200) {
-        let Ok(bytes) = fs::read(&f.path) else { continue };
-        if bytes.is_empty() {
+        let Ok((hash, file_size, _)) = crate::media::cache::content_hash_file(&f.path, 0) else {
+            continue;
+        };
+        if file_size == 0 {
             continue;
         }
-        let hash = crate::media::cache::content_hash(&bytes);
         let Some(aid): Option<String> = conn
             .prepare_cached(
                 "SELECT id FROM assets WHERE root_id = ?1 AND file_hash = ?2 AND is_trashed = 0 LIMIT 1",
@@ -715,6 +959,87 @@ pub fn check_indexed_import_dups(
         duplicate_count: dup_count,
         sample_file_name: sample_name,
         target_folder_name: target_name,
+    })
+}
+
+/// 连接池版本：短 RO 检查索引根与目标文件夹 → 彻底释放池锁执行目录扫描与 64 KB 流式哈希 → 短 RO 批量核对重复。
+pub fn check_indexed_import_dups_pooled(
+    db_path: &Path,
+    paths: &[String],
+    target_folder_id: Option<&str>,
+) -> MiaoResult<IndexedImportDupPlan> {
+    let Some(target_fid) = target_folder_id.filter(|s| !s.is_empty()) else {
+        return Ok(IndexedImportDupPlan::default());
+    };
+    let Some((root_id, target_name)) = super::pool::with_ro(db_path, |db| {
+        let Some(idx_root) = primary_indexed_root(db.conn(), db_path)? else {
+            return Ok(None);
+        };
+        let target_name = folders::get(db.conn(), target_fid)?
+            .map(|f| f.name)
+            .unwrap_or_else(|| idx_root.name.clone());
+        Ok(Some((idx_root.id, target_name)))
+    })?
+    else {
+        return Ok(IndexedImportDupPlan::default());
+    };
+
+    // 锁外遍历待导入目录并以 64 KB 缓冲流式计算 BLAKE3（零整文件读入、零 DB 锁占用）
+    let Ok(plan) = crate::import::plan_import(paths) else {
+        return Ok(IndexedImportDupPlan::default());
+    };
+    let mut hashed_files: Vec<(String, String)> = Vec::new();
+    for f in plan.files.iter().take(200) {
+        let Ok((hash, file_size, _)) = crate::media::cache::content_hash_file(&f.path, 0) else {
+            continue;
+        };
+        if file_size > 0 {
+            hashed_files.push((file_name_or(&f.path, ""), hash));
+        }
+    }
+    if hashed_files.is_empty() {
+        return Ok(IndexedImportDupPlan {
+            needs_confirm: false,
+            duplicate_count: 0,
+            sample_file_name: String::new(),
+            target_folder_name: target_name,
+        });
+    }
+
+    super::pool::with_ro(db_path, |db| {
+        let conn = db.conn();
+        let mut dup_count = 0usize;
+        let mut sample_name = String::new();
+        for (fname, hash) in &hashed_files {
+            let Some(aid): Option<String> = conn
+                .prepare_cached(
+                    "SELECT id FROM assets WHERE root_id = ?1 AND file_hash = ?2 AND is_trashed = 0 LIMIT 1",
+                )?
+                .query_row(params![root_id, hash], |r| r.get(0))
+                .ok()
+            else {
+                continue;
+            };
+            let already_in_target: bool = conn
+                .prepare_cached(
+                    "SELECT COUNT(*) FROM asset_folders WHERE asset_id = ?1 AND folder_id = ?2",
+                )?
+                .query_row(params![aid, target_fid], |r| r.get::<_, i64>(0))
+                .unwrap_or(0)
+                > 0;
+            if !already_in_target {
+                dup_count += 1;
+                if sample_name.is_empty() {
+                    sample_name = fname.clone();
+                }
+            }
+        }
+        Ok(IndexedImportDupPlan {
+            needs_confirm: dup_count > 0,
+            duplicate_count: dup_count,
+            sample_file_name: sample_name,
+            target_folder_name: target_name,
+        })
     })
 }
 

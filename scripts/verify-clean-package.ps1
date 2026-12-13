@@ -79,7 +79,7 @@ try {
             throw "安装目录缺少必需文件：$f"
         }
     }
-    $forbiddenStageFiles = @("WindowsCodecs.dll", "gswin64c.exe", "gsdll64.dll", "qjpeg.dll", "qgif.dll", "qwebp.dll", "qtiff.dll", "qtga.dll", "qwbmp.dll", "qicns.dll")
+    $forbiddenStageFiles = @("WindowsCodecs.dll", "gswin64c.exe", "gsdll64.dll", "miaopic_codec_reference.dll", "qjpeg.dll", "qgif.dll", "qwebp.dll", "qtiff.dll", "qtga.dll", "qwbmp.dll", "qicns.dll")
     Get-ChildItem -Path $installDir -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
         if ($forbiddenStageFiles -contains $_.Name -or $_.Name -match '(?i)^(GRACoL|ISOcoated|RSWOP|JapanColor|USWebCoated|CoatedFOGRA).*\.(icc|icm)$') {
             throw "安装目录发现违禁或未裁剪文件：$($_.FullName)"

@@ -98,11 +98,18 @@ pub fn verify_managed_relative_paths(conn: &Connection) -> MiaoResult<ManagedPat
     Ok(report)
 }
 
-/// 当托管库目录被网盘/NAS 同步或整体搬迁到新路径时，自动重绑 `managed` 根的 `root_path`。
+/// 当托管库目录被网盘/NAS 同步或整体搬迁到新路径时，自动重绑 `managed` 根的 `root_path`（兼容 `<lib>/images` 与历史 `<lib>/assets/images` 双布局）。
 pub fn rebind_managed_roots_to_dir(conn: &Connection, library_dir: &Path) -> MiaoResult<usize> {
-    if !library_dir.join(crate::import::copy::IMAGES_DIR).is_dir() {
-        return Ok(0);
-    }
+    let target_root = if library_dir.join(crate::import::copy::IMAGES_DIR).is_dir() {
+        library_dir.to_path_buf()
+    } else {
+        let legacy_assets = library_dir.join("assets");
+        if legacy_assets.join(crate::import::copy::IMAGES_DIR).is_dir() {
+            legacy_assets
+        } else {
+            return Ok(0);
+        }
+    };
     let has_table = conn
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'library_roots' LIMIT 1",
@@ -113,7 +120,7 @@ pub fn rebind_managed_roots_to_dir(conn: &Connection, library_dir: &Path) -> Mia
     if !has_table {
         return Ok(0);
     }
-    let normalized = library_dir.to_string_lossy().replace('\\', "/");
+    let normalized = target_root.to_string_lossy().replace('\\', "/");
     let now = now_ms();
     with_savepoint(conn, "rebind_managed_roots", || {
         let affected = conn.execute(
@@ -227,12 +234,8 @@ pub fn open_library(
         if rebound == 0 && report.changed() {
             rebound = rebind_managed_roots_to_dir(db.conn(), &library_dir)?;
         }
-        let fixed_sdr = db
-            .conn()
-            .execute("UPDATE assets SET hdr_type = 'none' WHERE hdr_type = 'sdr'", [])
-            .unwrap_or(0);
-        // 启动期自检 FTS5 rowid 对齐（防外部 VACUUM 重排隐式 rowid 后检索归零/错删）
-        let mut repaired = fixed_sdr > 0;
+        // 启动期 O(log N) 自检 FTS5 行数与边界 rowid 对齐（防外部 VACUUM 重排隐式 rowid 后检索归零/错删）
+        let mut repaired = false;
         if super::fts::needs_rebuild(db.conn()).unwrap_or(false) {
             let _ = super::fts::rebuild_index(db.conn())?;
             repaired = true;

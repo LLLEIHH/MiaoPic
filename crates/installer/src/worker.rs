@@ -78,11 +78,27 @@ pub fn spawn_install_worker(
 pub fn spawn_uninstall_worker(dir: PathBuf) -> (Receiver<WorkerEvent>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
     let handle = thread::spawn(move || {
+        let _ = tx.send(WorkerEvent::Step(
+            InstallStep::Extract,
+            0.35,
+            "正在按安装清单精准清理程序文件...".into(),
+        ));
+        if let Err(msg) = uninstall_by_manifest(&dir) {
+            let _ = tx.send(WorkerEvent::Failed(msg));
+            return;
+        }
+        let _ = tx.send(WorkerEvent::Step(
+            InstallStep::Shortcuts,
+            0.70,
+            "正在移除桌面与开始菜单快捷方式...".into(),
+        ));
         remove_shortcuts();
-        let _ = tx.send(WorkerEvent::Step(InstallStep::Register, 0.55, "正在清理系统卸载注册表项...".into()));
+        let _ = tx.send(WorkerEvent::Step(
+            InstallStep::Register,
+            0.90,
+            "正在清理系统卸载注册表项...".into(),
+        ));
         delete_uninstall_registry();
-        let _ = tx.send(WorkerEvent::Step(InstallStep::Extract, 0.85, "正在按安装清单精准清理程序文件...".into()));
-        let _ = uninstall_by_manifest(&dir);
         let _ = tx.send(WorkerEvent::DoneUninstall);
     });
     (rx, handle)

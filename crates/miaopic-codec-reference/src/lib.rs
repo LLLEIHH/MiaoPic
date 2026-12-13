@@ -6,23 +6,23 @@ mod dds;
 mod tga;
 
 use std::ffi::{c_char, CStr};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
 use miaopic_codec_abi::{
-    caps, MiaoCodecEncodeParams, MiaoCodecPluginInfo, MiaoCodecProbeInfo, MiaoCodecStatus,
-    MIAOPIC_CODEC_ABI_V1,
+    caps, MiaoCodecEncodeParams, MiaoCodecOutputSink, MiaoCodecPluginInfo, MiaoCodecProbeInfo,
+    MiaoCodecStatus, MIAOPIC_CODEC_ABI_CURRENT,
 };
 
 const NAME_C: &[u8] = b"miaopic-codec-tga-dds\0";
-const VERSION_C: &[u8] = b"1.0.0\0";
+const VERSION_C: &[u8] = b"2.0.0\0";
 const SPDX_C: &[u8] = b"GPL-3.0-or-later\0";
 const DECODE_EXTS_C: &[u8] = b"tga,dds\0";
 const ENCODE_EXTS_C: &[u8] = b"tga\0";
 
-#[no_mangle]
-pub extern "C" fn miaopic_codec_plugin_info() -> MiaoCodecPluginInfo {
+const fn build_plugin_info() -> MiaoCodecPluginInfo {
     MiaoCodecPluginInfo {
-        abi_version: MIAOPIC_CODEC_ABI_V1,
+        abi_version: MIAOPIC_CODEC_ABI_CURRENT,
         struct_size: std::mem::size_of::<MiaoCodecPluginInfo>() as u32,
         name: NAME_C.as_ptr().cast::<c_char>(),
         version: VERSION_C.as_ptr().cast::<c_char>(),
@@ -31,6 +31,11 @@ pub extern "C" fn miaopic_codec_plugin_info() -> MiaoCodecPluginInfo {
         encode_exts_csv: ENCODE_EXTS_C.as_ptr().cast::<c_char>(),
         caps_flags: caps::DECODE_RGBA8 | caps::DECODE_HDR_LINEAR | caps::ENCODE_RGBA8,
     }
+}
+
+#[no_mangle]
+pub extern "C" fn miaopic_codec_plugin_info() -> MiaoCodecPluginInfo {
+    catch_unwind(build_plugin_info).unwrap_or_else(|_| build_plugin_info())
 }
 
 /// 探测输入字节流的尺寸、像素格式及宿主所需缓冲区字节数。
@@ -46,25 +51,28 @@ pub unsafe extern "C" fn miaopic_codec_probe(
     _max_edge: u32,
     out_probe: *mut MiaoCodecProbeInfo,
 ) -> i32 {
-    if src_ptr.is_null() || src_len == 0 || out_probe.is_null() {
-        return MiaoCodecStatus::InvalidArg as i32;
-    }
-    let bytes = slice::from_raw_parts(src_ptr, src_len);
-    let ext = read_ext(ext_utf8);
-    let probed = if ext == "dds" || bytes.starts_with(dds::DDS_MAGIC) {
-        dds::probe_dds(bytes)
-    } else if ext == "tga" {
-        tga::probe_tga(bytes)
-    } else {
-        Err(MiaoCodecStatus::Unsupported)
-    };
-    match probed {
-        Ok(info) => {
-            *out_probe = info;
-            MiaoCodecStatus::Ok as i32
+    catch_unwind(AssertUnwindSafe(|| {
+        if src_ptr.is_null() || src_len == 0 || out_probe.is_null() {
+            return MiaoCodecStatus::InvalidArg as i32;
         }
-        Err(st) => st as i32,
-    }
+        let bytes = slice::from_raw_parts(src_ptr, src_len);
+        let ext = read_ext(ext_utf8);
+        let probed = if ext == "dds" || bytes.starts_with(dds::DDS_MAGIC) {
+            dds::probe_dds(bytes)
+        } else if ext == "tga" {
+            tga::probe_tga(bytes)
+        } else {
+            Err(MiaoCodecStatus::Unsupported)
+        };
+        match probed {
+            Ok(info) => {
+                *out_probe = info;
+                MiaoCodecStatus::Ok as i32
+            }
+            Err(st) => st as i32,
+        }
+    }))
+    .unwrap_or(MiaoCodecStatus::DecodeError as i32)
 }
 
 /// 将图像解码并写入宿主已分配的 `dst_pixels` 缓冲区。
@@ -84,77 +92,83 @@ pub unsafe extern "C" fn miaopic_codec_decode_into(
     _dst_icc_cap: usize,
     out_written_icc: *mut usize,
 ) -> i32 {
-    if !out_written_icc.is_null() {
-        *out_written_icc = 0;
-    }
-    if src_ptr.is_null() || src_len == 0 || dst_pixels.is_null() {
-        return MiaoCodecStatus::InvalidArg as i32;
-    }
-    let bytes = slice::from_raw_parts(src_ptr, src_len);
-    let dst = slice::from_raw_parts_mut(dst_pixels, dst_pixels_cap);
-    let ext = read_ext(ext_utf8);
-    let res = if ext == "dds" || bytes.starts_with(dds::DDS_MAGIC) {
-        dds::decode_dds_into(bytes, dst)
-    } else if ext == "tga" {
-        tga::decode_tga_into(bytes, dst)
-    } else {
-        Err(MiaoCodecStatus::Unsupported)
-    };
-    match res {
-        Ok(()) => MiaoCodecStatus::Ok as i32,
-        Err(st) => st as i32,
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if !out_written_icc.is_null() {
+            *out_written_icc = 0;
+        }
+        if src_ptr.is_null() || src_len == 0 || dst_pixels.is_null() {
+            return MiaoCodecStatus::InvalidArg as i32;
+        }
+        let bytes = slice::from_raw_parts(src_ptr, src_len);
+        let dst = slice::from_raw_parts_mut(dst_pixels, dst_pixels_cap);
+        let ext = read_ext(ext_utf8);
+        let res = if ext == "dds" || bytes.starts_with(dds::DDS_MAGIC) {
+            dds::decode_dds_into(bytes, dst)
+        } else if ext == "tga" {
+            tga::decode_tga_into(bytes, dst)
+        } else {
+            Err(MiaoCodecStatus::Unsupported)
+        };
+        match res {
+            Ok(()) => MiaoCodecStatus::Ok as i32,
+            Err(st) => st as i32,
+        }
+    }))
+    .unwrap_or(MiaoCodecStatus::DecodeError as i32)
 }
 
-/// 两步宿主分配编码：当 `dst_ptr` 为空或容量不足时写入所需长度至 `out_written` 并返回 `BufferTooSmall`。
+/// 单次流式宿主托管编码（ABI v2）：编码一次并通过 `out_sink->write_fn` 将字节写入宿主。
 ///
 /// # Safety
-/// 调用方必须确保 `rgba_ptr`（`rgba_len` 字节）与 `params` 有效可读、`out_written` 有效可写，
-/// 当 `dst_ptr` 非空时指向至少 `dst_cap` 字节有效可写内存。
+/// 调用方必须确保 `rgba_ptr`（`rgba_len` 字节）、`params` 与 `out_sink` 有效可读，
+/// 且 `out_sink->write_fn` 在当前调用期间可安全多次回调。
 #[no_mangle]
 pub unsafe extern "C" fn miaopic_codec_encode_into(
     rgba_ptr: *const u8,
     rgba_len: usize,
     params: *const MiaoCodecEncodeParams,
-    dst_ptr: *mut u8,
-    dst_cap: usize,
-    out_written: *mut usize,
+    out_sink: *const MiaoCodecOutputSink,
 ) -> i32 {
-    if rgba_ptr.is_null() || params.is_null() || out_written.is_null() {
-        return MiaoCodecStatus::InvalidArg as i32;
-    }
-    let p = &*params;
-    if read_ext(p.format_ext_utf8) != "tga" {
-        return MiaoCodecStatus::Unsupported as i32;
-    }
-    let Some(pixel_bytes) = (p.width as usize)
-        .checked_mul(p.height as usize)
-        .and_then(|n| n.checked_mul(4))
-    else {
-        return MiaoCodecStatus::InvalidArg as i32;
-    };
-    if p.width == 0
-        || p.height == 0
-        || p.width > u16::MAX as u32
-        || p.height > u16::MAX as u32
-        || rgba_len < pixel_bytes
-    {
-        return MiaoCodecStatus::InvalidArg as i32;
-    }
-    let needed = 18usize + pixel_bytes;
-    *out_written = needed;
-    if dst_ptr.is_null() || dst_cap < needed {
-        return MiaoCodecStatus::BufferTooSmall as i32;
-    }
-    let rgba = slice::from_raw_parts(rgba_ptr, pixel_bytes);
-    let dst = slice::from_raw_parts_mut(dst_ptr, needed);
-    match tga::encode_tga_into(rgba, p.width, p.height, dst) {
-        Ok(written) => {
-            *out_written = written;
-            MiaoCodecStatus::Ok as i32
+    catch_unwind(AssertUnwindSafe(|| {
+        if rgba_ptr.is_null() || params.is_null() || out_sink.is_null() {
+            return MiaoCodecStatus::InvalidArg as i32;
         }
-        Err(st) => st as i32,
-    }
+        let p = &*params;
+        if (p.struct_size as usize) < std::mem::size_of::<MiaoCodecEncodeParams>() {
+            return MiaoCodecStatus::InvalidArg as i32;
+        }
+        if read_ext(p.format_ext_utf8) != "tga" {
+            return MiaoCodecStatus::Unsupported as i32;
+        }
+        let Some(pixel_bytes) = (p.width as usize)
+            .checked_mul(p.height as usize)
+            .and_then(|n| n.checked_mul(4))
+        else {
+            return MiaoCodecStatus::InvalidArg as i32;
+        };
+        if p.width == 0
+            || p.height == 0
+            || p.width > u16::MAX as u32
+            || p.height > u16::MAX as u32
+            || rgba_len < pixel_bytes
+        {
+            return MiaoCodecStatus::InvalidArg as i32;
+        }
+        let rgba = slice::from_raw_parts(rgba_ptr, pixel_bytes);
+        let sink = &*out_sink;
+        match tga::encode_tga_to_sink(rgba, p.width, p.height, |chunk| {
+            let rc = (sink.write_fn)(sink.ctx, chunk.as_ptr(), chunk.len());
+            if rc == MiaoCodecStatus::Ok as i32 {
+                Ok(())
+            } else {
+                Err(MiaoCodecStatus::from_i32(rc))
+            }
+        }) {
+            Ok(()) => MiaoCodecStatus::Ok as i32,
+            Err(st) => st as i32,
+        }
+    }))
+    .unwrap_or(MiaoCodecStatus::EncodeError as i32)
 }
 
 unsafe fn read_ext(ptr: *const c_char) -> String {

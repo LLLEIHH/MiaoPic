@@ -44,8 +44,8 @@ fn fresh_db_migrates_to_current_version() {
     assert_eq!(report.before, 0);
     assert_eq!(report.after, CURRENT_SCHEMA_VERSION);
     assert!(report.changed());
-    // 新库也要跑完全部版本（v2..v7 在空库上幂等）
-    assert_eq!(report.applied, vec![1, 2, 3, 4, 5, 6, 7]);
+    // 新库也要跑完全部版本（v2..v8 在空库上幂等）
+    assert_eq!(report.applied, vec![1, 2, 3, 4, 5, 6, 7, 8]);
 }
 
 #[test]
@@ -74,7 +74,7 @@ fn migration_is_idempotent() {
     assert!(second.applied.is_empty());
 
     // 版本记录不得重复插入
-    assert_eq!(applied_versions(db.conn()).unwrap(), vec![1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(applied_versions(db.conn()).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
 }
 
 #[test]
@@ -195,15 +195,17 @@ fn partial_indexes_and_views_exist() {
             .unwrap();
         assert_eq!(exists, 1, "缺少 v7 性能索引: {required}");
     }
-    let redundant: i64 = db
-        .conn()
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_folders_path'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(redundant, 0, "冗余索引 idx_folders_path 应已移除");
+    for redundant_name in ["idx_folders_path", "idx_assets_imported"] {
+        let redundant: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                [redundant_name],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(redundant, 0, "冗余索引 {redundant_name} 应已移除");
+    }
 }
 
 #[test]

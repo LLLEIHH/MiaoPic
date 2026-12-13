@@ -1,13 +1,15 @@
 //! 全格式源色彩元数据与内嵌 ICC 统一探测器（PNG / JPEG / WebP / TIFF / PSD / HDR）。
 
 use std::io::Cursor;
+use std::ops::ControlFlow;
 
 use moxcms::{ColorProfile, DataColorSpace};
 use tiff::tags::Tag;
 
+use crate::media::decode::for_each_jpeg_marker;
 use crate::media::format::ImageFormat;
 use crate::media::hdr::HdrMetadata;
-use crate::media::psd_header;
+use crate::media::psd::header::{self as psd_header, PsdColorMode};
 
 use super::icc_store::profile_display_name;
 use super::{ColorCore, ColorModel, SourceColorMeta};
@@ -35,6 +37,9 @@ pub fn probe_source_color_meta(
         ImageFormat::Jpeg => probe_jpeg_color_meta(bytes),
         ImageFormat::WebP => probe_webp_color_meta(bytes),
         ImageFormat::Tiff => probe_tiff_color_meta(bytes),
+        ImageFormat::Avif | ImageFormat::Heif => probe_isobmff_color_meta(bytes),
+        ImageFormat::Jxl => crate::media::hdr::jxl::probe_jxl_color_meta(bytes)
+            .unwrap_or_else(|| probe_isobmff_color_meta(bytes)),
         _ => SourceColorMeta::srgb8(),
     }
 }
@@ -61,53 +66,27 @@ pub fn extract_webp_icc(bytes: &[u8]) -> Option<Vec<u8>> {
 
 /// 从 JPEG `APP2 (ICC_PROFILE\0)` 拼接完整多段 ICC，并探测 EXIF `Uncalibrated + R03`（Adobe RGB）。
 pub fn extract_jpeg_icc_and_exif_adobe_rgb(bytes: &[u8]) -> (Option<Vec<u8>>, bool) {
-    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
-        return (None, false);
-    }
     let mut icc_chunks: Vec<(u8, &[u8])> = Vec::new();
     let mut total_chunks: u8 = 0;
     let mut exif_adobe = false;
 
-    let mut pos = 2usize;
-    while pos + 4 <= bytes.len() {
-        while pos < bytes.len() && bytes[pos] == 0xFF {
-            pos += 1;
-        }
-        if pos >= bytes.len() {
-            break;
-        }
-        let marker = bytes[pos];
-        pos += 1;
-        if marker == 0xDA || marker == 0xD9 {
-            break;
-        }
-        if matches!(marker, 0x01 | 0xD0..=0xD8) {
-            continue;
-        }
-        if pos + 2 > bytes.len() {
-            break;
-        }
-        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
-        if seg_len < 2 || pos + seg_len > bytes.len() {
-            break;
-        }
-        let payload = &bytes[pos + 2..pos + seg_len];
-        if marker == 0xE2 {
-            if let Some(rest) = payload.strip_prefix(b"ICC_PROFILE\0") {
+    for_each_jpeg_marker(bytes, |seg| {
+        if seg.marker == 0xE2 {
+            if let Some(rest) = seg.payload.strip_prefix(b"ICC_PROFILE\0") {
                 if rest.len() >= 2 && rest[0] >= 1 && rest[1] >= 1 {
                     total_chunks = rest[1];
                     icc_chunks.push((rest[0], &rest[2..]));
                 }
             }
-        } else if marker == 0xE1 {
-            if let Some(tiff) = payload.strip_prefix(b"Exif\0\0") {
+        } else if seg.marker == 0xE1 {
+            if let Some(tiff) = seg.payload.strip_prefix(b"Exif\0\0") {
                 if exif_indicates_adobe_rgb(tiff) {
                     exif_adobe = true;
                 }
             }
         }
-        pos += seg_len;
-    }
+        ControlFlow::Continue(())
+    });
 
     if !icc_chunks.is_empty() && total_chunks > 0 {
         icc_chunks.sort_by_key(|(seq, _)| *seq);
@@ -154,19 +133,17 @@ pub fn extract_tiff_color_info(bytes: &[u8]) -> Option<(ColorModel, u8, Option<V
 }
 
 fn probe_psd_color_meta(bytes: &[u8]) -> SourceColorMeta {
-    let Ok(h) = psd_header::parse_header(bytes) else {
+    let Ok(h) = psd_header::parse_header_bytes(bytes) else {
         return SourceColorMeta::srgb8();
     };
     let model = match h.color_mode {
-        psd_header::PsdColorMode::Cmyk => ColorModel::Cmyk,
-        psd_header::PsdColorMode::Grayscale | psd_header::PsdColorMode::Bitmap => ColorModel::Gray,
-        psd_header::PsdColorMode::Lab => ColorModel::Lab,
+        PsdColorMode::Cmyk => ColorModel::Cmyk,
+        PsdColorMode::Grayscale | PsdColorMode::Bitmap => ColorModel::Gray,
+        PsdColorMode::Lab => ColorModel::Lab,
         _ => ColorModel::Rgb,
     };
     let mut cursor = Cursor::new(bytes);
-    let embedded_icc = crate::media::psd::header::scan(&mut cursor)
-        .ok()
-        .and_then(|m| m.embedded_icc);
+    let embedded_icc = psd_header::scan(&mut cursor).ok().and_then(|m| m.embedded_icc);
     classify_from_icc(model, h.depth as u8, embedded_icc.as_deref(), false)
 }
 
@@ -236,7 +213,64 @@ fn probe_tiff_color_meta(bytes: &[u8]) -> SourceColorMeta {
     classify_from_icc(model, bits, icc.as_deref(), false)
 }
 
-fn classify_from_icc(
+fn probe_isobmff_color_meta(bytes: &[u8]) -> SourceColorMeta {
+    let p = crate::media::hdr::isobmff::probe_isobmff(bytes);
+    let bit_depth = if p.bit_depth > 0 { p.bit_depth } else { 8 };
+    if p.has_gain_map {
+        return SourceColorMeta {
+            model: ColorModel::Rgb,
+            profile_name: if p.is_apple_gain_map {
+                "Apple HDR Gain Map".into()
+            } else {
+                "ISO 21496-1 Gain Map".into()
+            },
+            bit_depth: bit_depth.max(8),
+            is_hdr: true,
+            has_gain_map: true,
+            needs_wide_pipeline: true,
+        };
+    }
+    if let Some(cicp) = p.cicp {
+        if cicp.is_hdr() {
+            return SourceColorMeta {
+                model: ColorModel::Rgb,
+                profile_name: cicp.profile_label(),
+                bit_depth: bit_depth.max(10),
+                is_hdr: true,
+                has_gain_map: false,
+                needs_wide_pipeline: true,
+            };
+        }
+        if p.icc_profile.is_none() {
+            match cicp.primaries {
+                crate::media::hdr::math::ColorPrimaries::DisplayP3 => {
+                    return SourceColorMeta {
+                        model: ColorModel::Rgb,
+                        profile_name: "Display P3".into(),
+                        bit_depth,
+                        is_hdr: false,
+                        has_gain_map: false,
+                        needs_wide_pipeline: true,
+                    };
+                }
+                crate::media::hdr::math::ColorPrimaries::Bt2020 => {
+                    return SourceColorMeta {
+                        model: ColorModel::Rgb,
+                        profile_name: "BT.2020".into(),
+                        bit_depth,
+                        is_hdr: false,
+                        has_gain_map: false,
+                        needs_wide_pipeline: true,
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+    classify_from_icc(ColorModel::Rgb, bit_depth, p.icc_profile.as_deref(), false)
+}
+
+pub(crate) fn classify_from_icc(
     model: ColorModel,
     bit_depth: u8,
     icc_bytes: Option<&[u8]>,
@@ -314,7 +348,7 @@ fn normalize_profile_badge_name(raw_desc: &str, model: ColorModel) -> String {
 }
 
 /// 检查 EXIF TIFF 块中是否同时声明 `ColorSpace = 0xFFFF (Uncalibrated)` 与 `InteropIndex = "R03"`（相机 Adobe RGB 惯例）。
-fn exif_indicates_adobe_rgb(tiff: &[u8]) -> bool {
+pub(crate) fn exif_indicates_adobe_rgb(tiff: &[u8]) -> bool {
     if tiff.len() < 16 {
         return false;
     }

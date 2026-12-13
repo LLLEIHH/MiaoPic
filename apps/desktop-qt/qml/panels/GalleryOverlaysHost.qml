@@ -15,6 +15,7 @@ Item {
     property bool sysTrashOpen: false
     property var sysTrashAssetIds: []
     property bool compareOpenState: false
+    property bool compareMounted: false
     property bool pinWindowActive: false
 
     readonly property bool anyModalOpen: hostRoot.renameOpen || hostRoot.convertOpen
@@ -46,9 +47,13 @@ Item {
     }
     function openCompare(ids: var): void {
         if (!ids || ids.length < 2) return
+        hostRoot.compareMounted = true
         hostRoot.compareOpenState = true
         if (compareLoader.item) compareLoader.item.openWithAssets(ids)
-        if (!compareLoader.item || !compareLoader.item.open) hostRoot.compareOpenState = false
+        if (!compareLoader.item || !compareLoader.item.open) {
+            hostRoot.compareOpenState = false
+            hostRoot.compareMounted = false
+        }
     }
     function openPinnedPreview(assetId: string): void {
         if (!assetId || assetId.length === 0) return
@@ -63,6 +68,8 @@ Item {
     function closeAllPopups(): void {
         if (pinWindowLoader.item) pinWindowLoader.item.close()
         hostRoot.pinWindowActive = false
+        hostRoot.compareOpenState = false
+        hostRoot.compareMounted = false
     }
     function openSystemTrashConfirm(ids: var): void {
         if (!ids || ids.length === 0) return
@@ -94,11 +101,12 @@ Item {
         id: compareLoader
         anchors.fill: parent
         z: 58
-        active: hostRoot.compareOpenState
+        active: hostRoot.compareMounted
         sourceComponent: Component {
             CompareOverlay {
                 anchors.fill: parent
                 onClosed: hostRoot.compareOpenState = false
+                onCloseFinished: if (!hostRoot.compareOpenState) hostRoot.compareMounted = false
             }
         }
     }

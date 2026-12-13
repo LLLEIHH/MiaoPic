@@ -18,8 +18,8 @@ LibraryController::LibraryController(QObject* parent)
     : MasonrySourceBase(parent),
       m_folderModel(this),
       m_idleCheckpointTimer(this),
-      m_watchRefreshDebounce(this) {
-    m_watchEventHandle.bind(this);
+      m_watchRefreshDebounce(this),
+      m_watchEpoch(std::make_shared<std::atomic<uint64_t>>(0)) {
     connect(&m_folderModel, &FolderTreeModel::inlineCreateChanged, this,
             &LibraryController::inlineFolderCreateChanged);
 
@@ -71,9 +71,13 @@ void LibraryController::initialize(EngineController* engineCtrl, MediaRegistry* 
 void LibraryController::shutdown(bool silent) {
     ++m_openSeq;
     ++m_snapshotSeq;
+    ++m_locateSeq;
+    m_pendingLocateAssetId.clear();
     m_idleCheckpointTimer.stop();
     m_watchRefreshDebounce.stop();
     m_watchEventHandle.invalidate();
+    m_watchBoundEpoch = 0;
+    if (m_watchEpoch) m_watchEpoch->store(0, std::memory_order_release);
     if (!m_libraryOpen && m_currentDbPath.isEmpty()) return;
 
     // 在关闭旧 DB 句柄之前通知下游控制器（如 BoardController 同步刷出脏节点至旧库、清空陈旧状态）
@@ -127,12 +131,22 @@ void LibraryController::openLibrary(const QString& dbPath, bool readOnly, bool f
     if (m_engineCtrl == nullptr || !m_engineCtrl->engineHandle().isValid()) {
         m_lastError = QStringLiteral("引擎尚未就绪");
         emit libraryStateChanged();
+        emit libraryOpenFailed(dbPath, false, m_lastError);
         return;
     }
     const QString normalized = AppPaths::toNativeLocalPath(dbPath);
     if (normalized.isEmpty()) return;
 
-    // 仅在目标库成功打开后才停止旧库监听与定时器，确保 ERR_DB_LOCKED 取消时旧库完好保留
+    // 在 Rust 切库释放旧库 .miaopic-lock 之前先停旧库监听与定时，并广播 libraryAboutToSwitch
+    // 让 BoardController 等下游在旧库仍持锁时完成同步落盘
+    if (m_libraryOpen || !m_currentDbPath.isEmpty()) {
+        stopAllWatchers();
+        m_idleCheckpointTimer.stop();
+        m_pendingLocateAssetId.clear();
+        ++m_locateSeq;
+        emit libraryAboutToSwitch();
+    }
+
     const uint64_t seq = ++m_openSeq;
     m_busy = true;
     emit busyChanged();
@@ -153,11 +167,17 @@ void LibraryController::openLibrary(const QString& dbPath, bool readOnly, bool f
                                           .toObject()
                                           .toVariantMap();
                 emit lockConflictChanged();
+                emit libraryOpenFailed(normalized, true, res.message);
                 return;
             }
             if (!res.isOk()) {
                 m_lastError = res.message;
+                if (m_libraryOpen && !m_readOnly) {
+                    resetIdleCheckpointTimer();
+                    startIndexedWatchers();
+                }
                 emit libraryStateChanged();
+                emit libraryOpenFailed(normalized, false, res.message);
                 if (m_shellCtrl != nullptr) {
                     m_shellCtrl->showToast(QStringLiteral("打开素材库失败：") + res.message,
                                            QStringLiteral("error"));
@@ -172,11 +192,17 @@ void LibraryController::openLibrary(const QString& dbPath, bool readOnly, bool f
             m_lockConflictOwner.clear();
             emit lockConflictChanged();
 
-            // 切库成功：先停旧库监听并广播 libraryAboutToSwitch，再递增 libraryEpoch
+            // 切库成功：清理残余监听/定位状态、按库域清空旧库媒体源映射并推进 libraryEpoch
             stopAllWatchers();
             m_idleCheckpointTimer.stop();
-            if (m_libraryOpen || !m_currentDbPath.isEmpty()) emit libraryAboutToSwitch();
+            m_pendingLocateAssetId.clear();
+            ++m_locateSeq;
             ++m_libraryEpoch;
+            if (m_watchEpoch) m_watchEpoch->store(m_libraryEpoch, std::memory_order_release);
+            if (m_mediaRegistry != nullptr) {
+                m_mediaRegistry->removeSourcesWithPrefix(QStringLiteral("asset/"));
+                m_mediaRegistry->removeSourcesWithPrefix(QStringLiteral("folder-preview/"));
+            }
 
             m_currentDbPath = obj.value(QStringLiteral("dbPath")).toString(normalized);
             m_readOnly = obj.value(QStringLiteral("readOnly")).toBool(false);
@@ -206,11 +232,17 @@ void LibraryController::openLibrary(const QString& dbPath, bool readOnly, bool f
             });
             if (!m_readOnly) resetIdleCheckpointTimer();
         },
-        [this](const FfiCallResult& submit) {
+        [this, normalized, seq](const FfiCallResult& submit) {
+            if (seq != m_openSeq) return;
             m_busy = false;
             m_lastError = submit.message;
+            if (m_libraryOpen && !m_readOnly) {
+                resetIdleCheckpointTimer();
+                startIndexedWatchers();
+            }
             emit busyChanged();
             emit libraryStateChanged();
+            emit libraryOpenFailed(normalized, false, submit.message);
         },
         normalized.toUtf8().constData(), readOnly, forceTakeover);
 }
@@ -235,11 +267,17 @@ void LibraryController::resolveLockConflict(bool readOnly, bool forceTakeover) {
 
 void LibraryController::dismissLockConflict() {
     if (!m_lockConflictOpen) return;
+    const QString conflictPath = m_lockConflictPath;
     m_lockConflictOpen = false;
+    m_lockConflictPath.clear();
+    m_lockConflictMessage.clear();
+    m_lockConflictOwner.clear();
     emit lockConflictChanged();
-    if (m_libraryOpen && !m_readOnly && !m_idleCheckpointTimer.isActive()) {
-        resetIdleCheckpointTimer();
+    if (m_libraryOpen && !m_readOnly) {
+        if (!m_idleCheckpointTimer.isActive()) resetIdleCheckpointTimer();
+        if (m_watcherCount == 0) startIndexedWatchers();
     }
+    emit libraryOpenFailed(conflictPath, false, QString());
 }
 
 void LibraryController::selectSection(const QString& section, const QString& folderId) {
@@ -301,10 +339,10 @@ struct LibraryController::ParsedSnapshotData {
     QJsonArray folderTreeArr;
     QVariantList tags;
     QVariantList subfolders;
-    QHash<QString, MediaSourceEntry> folderPreviewEntries;
+    QVector<QPair<QString, MediaSourceEntry>> folderPreviewEntries;
     std::vector<AssetCardRecord> assets;
     QHash<QString, uint32_t> assetIndexById;
-    QHash<QString, MediaSourceEntry> assetMediaEntries;
+    QVector<QPair<QString, MediaSourceEntry>> assetMediaEntries;
     std::shared_ptr<LayoutBuffer> layoutBuffer;
     std::shared_ptr<LayoutIndex> layoutIndex;
     double layoutContainerWidth = 0.0;
@@ -399,8 +437,9 @@ std::shared_ptr<LibraryController::ParsedSnapshotData> LibraryController::parseS
             const QString fileHash = sm.value(QStringLiteral("fileHash")).toString();
             const bool isOffline = sm.value(QStringLiteral("isOffline")).toBool();
             if (!sid.isEmpty() && !absPath.isEmpty()) {
-                out->folderPreviewEntries.insert(QStringLiteral("folder-preview/") + sid,
-                                                 MediaSourceEntry{absPath, isOffline, fileHash});
+                out->folderPreviewEntries.append(
+                    {QStringLiteral("folder-preview/") + sid,
+                     MediaSourceEntry{absPath, isOffline, fileHash}});
             }
             sampleList.append(QVariantMap{
                 {QStringLiteral("id"), sid},
@@ -483,8 +522,9 @@ std::shared_ptr<LibraryController::ParsedSnapshotData> LibraryController::parseS
         rec.thumbRevision = prevThumbRevs.value(rec.id, mediaRevision);
         rec.topColors = JsonUtil::toStringList(a.value(QStringLiteral("topColors")).toArray());
         if (viewMode != QStringLiteral("grid")) ratios.push_back(rec.aspectRatio);
-        out->assetMediaEntries.insert(QStringLiteral("asset/") + rec.id,
-                                      MediaSourceEntry{rec.absPath, rec.isOffline, rec.fileHash});
+        out->assetMediaEntries.append(
+            {QStringLiteral("asset/") + rec.id,
+             MediaSourceEntry{rec.absPath, rec.isOffline, rec.fileHash}});
         out->assetIndexById.insert(rec.id, static_cast<uint32_t>(out->assets.size()));
         out->assets.push_back(std::move(rec));
     }
@@ -508,7 +548,6 @@ void LibraryController::requestSnapshot(bool includeMeta) {
     const QJsonObject qObj = buildSnapshotQueryObject(includeMeta);
     const uint64_t snapSeq = ++m_snapshotSeq;
     const uint64_t expectedEpoch = m_libraryEpoch;
-    m_snapshotTimer.restart();
 
     FfiAsync::dispatch(
         m_engineCtrl->engineHandle(), m_engineCtrl->dispatcher(), this,
@@ -518,7 +557,6 @@ void LibraryController::requestSnapshot(bool includeMeta) {
                 return;
             }
             if (!res.isOk()) {
-                m_lastQueryMs = static_cast<double>(m_snapshotTimer.nsecsElapsed()) / 1'000'000.0;
                 m_lastError = res.message;
                 emit libraryStateChanged();
                 return;
@@ -527,7 +565,6 @@ void LibraryController::requestSnapshot(bool includeMeta) {
             // 中小快照（< 32KB）直接同步解析；大快照移至后台线程池解析 JSON + 构建布局线段树，避免 50k+ 图掉帧
             constexpr qsizetype kAsyncParseThresholdBytes = 32 * 1024;
             if (res.payloadJsonUtf8.size() < kAsyncParseThresholdBytes) {
-                m_lastQueryMs = static_cast<double>(m_snapshotTimer.nsecsElapsed()) / 1'000'000.0;
                 if (auto parsed = parseSnapshotInWorker(
                         res.payloadJsonUtf8, m_currentDbPath, m_mediaRevision,
                         collectPrevThumbRevs(), m_lastContainerWidth, m_lastColumns, m_lastViewMode,
@@ -552,8 +589,6 @@ void LibraryController::requestSnapshot(bool includeMeta) {
                         !m_libraryOpen) {
                         return;
                     }
-                    m_lastQueryMs =
-                        static_cast<double>(m_snapshotTimer.nsecsElapsed()) / 1'000'000.0;
                     if (parsed) applyParsedSnapshot(std::move(parsed));
                 });
         },
@@ -580,8 +615,7 @@ void LibraryController::applyParsedSnapshot(std::shared_ptr<ParsedSnapshotData> 
 
     const bool subsChanged = (parsed->subfolders != m_currentSubfolders);
     if (m_mediaRegistry != nullptr) {
-        m_mediaRegistry->replaceSourcesWithPrefix(QStringLiteral("folder-preview/"),
-                                                  parsed->folderPreviewEntries);
+        m_mediaRegistry->upsertSources(parsed->folderPreviewEntries);
     }
     if (subsChanged) m_currentSubfolders = std::move(parsed->subfolders);
 
@@ -590,8 +624,7 @@ void LibraryController::applyParsedSnapshot(std::shared_ptr<ParsedSnapshotData> 
     m_assets = std::move(parsed->assets);
     m_assetIndexById = std::move(parsed->assetIndexById);
     if (m_mediaRegistry != nullptr) {
-        m_mediaRegistry->replaceSourcesWithPrefix(QStringLiteral("asset/"),
-                                                  parsed->assetMediaEntries);
+        m_mediaRegistry->upsertSources(parsed->assetMediaEntries);
     }
     triggerStartupThumbPrewarm();
 

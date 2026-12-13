@@ -1,27 +1,49 @@
-//! L3 动态编解码插件进程内常驻宿主（基于 `libloading` + 宿主内存托管 C ABI v1）。
+//! L3 动态编解码插件进程内常驻宿主与安全调用器（基于 `libloading` + 宿主内存托管 C ABI v2）。
 //!
 //! - **首次加载后进程内常驻**：每个动态库通过 `Box::leak` 永久托管，运行期绝不调用
 //!   `FreeLibrary`/`dlclose`，杜绝 `libjxl`/`SVT-AV1` 线程池 TLS 死锁与异步 `QImage` UAF。
+//! - **单次流式编码输出（ABI v2）**：编码/转码通过 `MiaoCodecOutputSink` 回调直接写入宿主 `Vec<u8>`，
+//!   彻底消除二次重编码与跨 CRT 堆释放风险。
 //! - **GPL-3.0 运行期门禁**：自动拒绝任何声明 `AGPL`、`GPL-2.0-only` 或专有许可证的插件。
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::CStr;
+use std::ffi::{c_void, CStr, CString};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::ptr;
 use std::sync::{Arc, OnceLock};
 
 use libloading::Library;
 use miaopic_codec_abi::{
-    caps, is_gpl3_compatible_spdx, MiaoCodecColorSpace, MiaoCodecHdrKind, MiaoCodecPixelFormat,
-    MiaoCodecPluginInfo, PluginDecodeIntoFn, PluginEncodeIntoFn, PluginInfoFn, PluginProbeFn,
-    PluginTranscodeIntoFn, MIAOPIC_CODEC_ABI_V1, SYM_DECODE_INTO, SYM_ENCODE_INTO, SYM_PLUGIN_INFO,
-    SYM_PROBE, SYM_TRANSCODE_INTO,
+    caps, is_gpl3_compatible_spdx, MiaoCodecColorSpace, MiaoCodecEncodeParams, MiaoCodecHdrKind,
+    MiaoCodecOutputSink, MiaoCodecPixelFormat, MiaoCodecPluginInfo, MiaoCodecProbeInfo,
+    MiaoCodecStatus, PluginDecodeIntoFn, PluginEncodeIntoFn, PluginInfoFn, PluginProbeFn,
+    PluginTranscodeIntoFn, MIAOPIC_CODEC_ABI_CURRENT, SYM_DECODE_INTO, SYM_ENCODE_INTO,
+    SYM_PLUGIN_INFO, SYM_PROBE, SYM_TRANSCODE_INTO,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 
 use crate::error::{MiaoError, MiaoResult};
 
-pub use super::l3_invoke::L3EncodeRequest;
+use super::decode::{validate_decode_dims, MAX_DECODE_ALLOC_BYTES};
+use super::mem_budget::global_transcode_budget;
+
+const MAX_PLUGIN_ICC_BYTES: usize = 16 * 1024 * 1024;
+
+/// L3 宿主托管编码请求参数（ABI v2）。
+#[derive(Debug, Clone, Copy)]
+pub struct L3EncodeRequest<'a> {
+    pub rgba: &'a [u8],
+    pub width: u32,
+    pub height: u32,
+    pub format_ext: &'a str,
+    pub quality: u8,
+    pub lossless: bool,
+    pub chroma_444: bool,
+    pub bg_rgb: Option<[u8; 3]>,
+    pub icc: Option<&'a [u8]>,
+}
 
 /// 已加载且通过 GPL-3.0 门禁的 L3 插件只读快照（供 FFI / UI 面板展示）。
 #[derive(Debug, Clone, Serialize)]
@@ -76,10 +98,10 @@ pub struct L3DecodedRaw {
 
 pub struct LoadedL3Codec {
     pub info: L3CodecInfo,
-    pub(super) probe_fn: PluginProbeFn,
-    pub(super) decode_into_fn: PluginDecodeIntoFn,
-    pub(super) encode_into_fn: Option<PluginEncodeIntoFn>,
-    pub(super) transcode_into_fn: Option<PluginTranscodeIntoFn>,
+    probe_fn: PluginProbeFn,
+    decode_into_fn: PluginDecodeIntoFn,
+    encode_into_fn: Option<PluginEncodeIntoFn>,
+    transcode_into_fn: Option<PluginTranscodeIntoFn>,
     /// 进程内常驻动态库引用（永不 Drop / `FreeLibrary` / `dlclose`）。
     _resident_lib: &'static Library,
 }
@@ -100,6 +122,12 @@ struct L3RegistryState {
 fn global_registry() -> &'static RwLock<L3RegistryState> {
     static REGISTRY: OnceLock<RwLock<L3RegistryState>> = OnceLock::new();
     REGISTRY.get_or_init(|| RwLock::new(L3RegistryState::default()))
+}
+
+/// 串行化动态库首次加载锁，消除多线程并发加载同一 DLL 时的 TOCTOU 双重 `Box::leak` 泄漏。
+fn load_file_lock() -> &'static Mutex<()> {
+    static LOAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOAD_LOCK.get_or_init(|| Mutex::new(()))
 }
 
 /// 确保默认目录（`MIAOPIC_L3_PLUGINS_DIR` 与可执行文件同级 `codecs-l3/`）已完成一次扫描。
@@ -168,6 +196,11 @@ pub fn load_plugin_file(path: &Path) -> MiaoResult<Arc<LoadedL3Codec>> {
         return Ok(Arc::clone(existing));
     }
 
+    let _load_guard = load_file_lock().lock();
+    if let Some(existing) = global_registry().read().loaded_by_path.get(&canonical) {
+        return Ok(Arc::clone(existing));
+    }
+
     match load_library_resident(&canonical) {
         Ok(codec) => {
             let mut st = global_registry().write();
@@ -199,11 +232,16 @@ pub fn host_status() -> L3HostStatus {
     let mut rejected: Vec<L3RejectedCodec> = st.rejected_by_path.values().cloned().collect();
     rejected.sort_by(|a, b| a.library_path.cmp(&b.library_path));
     L3HostStatus {
-        abi_version: MIAOPIC_CODEC_ABI_V1,
+        abi_version: MIAOPIC_CODEC_ABI_CURRENT,
         search_dirs: st.search_dirs.iter().map(|p| p.to_string_lossy().into_owned()).collect(),
         codecs: st.loaded_order.iter().map(|c| c.info.clone()).collect(),
         rejected,
     }
+}
+
+/// 快速检查是否存在可解码指定扩展名的已常驻 L3 插件。
+pub fn has_decode_codec(ext: &str) -> bool {
+    !ext.trim().trim_start_matches('.').is_empty() && !codecs_for_decode(ext, 0).is_empty()
 }
 
 /// 筛选支持指定解码扩展名（与可选能力位）的已常驻 L3 插件列表。
@@ -274,11 +312,11 @@ fn load_library_resident(canonical_path: &Path) -> MiaoResult<Arc<LoadedL3Codec>
             })?;
         info_sym()
     };
-    if info_raw.abi_version != MIAOPIC_CODEC_ABI_V1
+    if info_raw.abi_version != MIAOPIC_CODEC_ABI_CURRENT
         || (info_raw.struct_size as usize) < std::mem::size_of::<MiaoCodecPluginInfo>()
     {
         return Err(MiaoError::InvalidArgs(format!(
-            "L3 插件 ABI 版本不匹配：期望 v{MIAOPIC_CODEC_ABI_V1}，实际 v{}",
+            "L3 插件 ABI 版本不匹配：期望 v{MIAOPIC_CODEC_ABI_CURRENT}，实际 v{}",
             info_raw.abi_version
         )));
     }
@@ -292,7 +330,19 @@ fn load_library_resident(canonical_path: &Path) -> MiaoResult<Arc<LoadedL3Codec>
         )));
     }
 
-    // 通过 ABI 与许可证校验后永久常驻（不调用 FreeLibrary/dlclose）
+    // 永久常驻前先在局部 Library 上校验必需符号，缺失时自动 Drop 卸载避免内存/句柄泄漏
+    unsafe {
+        let _probe_check: libloading::Symbol<'_, PluginProbeFn> =
+            lib.get(SYM_PROBE).map_err(|e| {
+                MiaoError::InvalidArgs(format!("L3 插件 {name} 缺少 miaopic_codec_probe：{e}"))
+            })?;
+        let _decode_check: libloading::Symbol<'_, PluginDecodeIntoFn> =
+            lib.get(SYM_DECODE_INTO).map_err(|e| {
+                MiaoError::InvalidArgs(format!("L3 插件 {name} 缺少 miaopic_codec_decode_into：{e}"))
+            })?;
+    }
+
+    // 通过 ABI、许可证与必需符号校验后永久常驻（不调用 FreeLibrary/dlclose）
     let resident_lib: &'static Library = Box::leak(Box::new(lib));
     let probe_fn = unsafe {
         *resident_lib.get::<PluginProbeFn>(SYM_PROBE).map_err(|e| {
@@ -382,5 +432,256 @@ fn is_l3_codec_library_file(path: &Path) -> bool {
     {
         (low.starts_with("libmiaopic_codec_") || low.starts_with("miaopic_codec_"))
             && low.ends_with(".so")
+    }
+}
+
+struct HostOutputSinkState {
+    out: Vec<u8>,
+    max_bytes: usize,
+    overflowed: bool,
+}
+
+unsafe extern "C" fn host_sink_write(ctx: *mut c_void, data: *const u8, len: usize) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if ctx.is_null() {
+            return MiaoCodecStatus::InvalidArg as i32;
+        }
+        if len == 0 {
+            return MiaoCodecStatus::Ok as i32;
+        }
+        if data.is_null() {
+            return MiaoCodecStatus::InvalidArg as i32;
+        }
+        let state = &mut *ctx.cast::<HostOutputSinkState>();
+        let Some(new_len) = state.out.len().checked_add(len) else {
+            state.overflowed = true;
+            return MiaoCodecStatus::BufferTooSmall as i32;
+        };
+        if new_len > state.max_bytes || state.out.try_reserve(len).is_err() {
+            state.overflowed = true;
+            return MiaoCodecStatus::BufferTooSmall as i32;
+        }
+        state.out.extend_from_slice(std::slice::from_raw_parts(data, len));
+        MiaoCodecStatus::Ok as i32
+    }))
+    .unwrap_or(MiaoCodecStatus::EncodeError as i32)
+}
+
+impl LoadedL3Codec {
+    /// 两步宿主托管解码：`probe` → 尺寸/字节预算校验 → 宿主分配 → `decode_into`。
+    pub fn decode_bytes(&self, bytes: &[u8], ext: &str, max_edge: u32) -> MiaoResult<L3DecodedRaw> {
+        if bytes.is_empty() {
+            return Err(MiaoError::DecodeFailed("L3 解码输入为空".into()));
+        }
+        let ext_c = CString::new(ext.trim().trim_start_matches('.').to_ascii_lowercase())
+            .map_err(|_| MiaoError::InvalidArgs("扩展名包含非法 NUL 字节".into()))?;
+        let mut probe = MiaoCodecProbeInfo::default();
+        let probe_rc = unsafe {
+            (self.probe_fn)(bytes.as_ptr(), bytes.len(), ext_c.as_ptr(), max_edge, &mut probe)
+        };
+        if MiaoCodecStatus::from_i32(probe_rc) != MiaoCodecStatus::Ok {
+            return Err(MiaoError::DecodeFailed(format!(
+                "L3 插件 {} probe 失败 (status={probe_rc})",
+                self.info.name
+            )));
+        }
+
+        let pixels_n = validate_decode_dims(probe.width, probe.height, &self.info.name)?;
+        let pixel_fmt = parse_pixel_format(probe.pixel_format)?;
+        let min_bytes = pixels_n
+            .checked_mul(pixel_fmt.bytes_per_pixel())
+            .ok_or_else(|| MiaoError::DecodeFailed("L3 像素缓冲尺寸溢出".into()))?;
+        if probe.required_pixel_bytes < min_bytes || probe.required_pixel_bytes > MAX_DECODE_ALLOC_BYTES {
+            return Err(MiaoError::DecodeFailed(format!(
+                "L3 插件 {} 声明异常像素缓冲大小：{} bytes（合法区间 {min_bytes}..={MAX_DECODE_ALLOC_BYTES}）",
+                self.info.name, probe.required_pixel_bytes
+            )));
+        }
+        if probe.required_icc_bytes > MAX_PLUGIN_ICC_BYTES {
+            return Err(MiaoError::DecodeFailed(format!(
+                "L3 插件 {} 声明异常 ICC 大小：{} bytes",
+                self.info.name, probe.required_icc_bytes
+            )));
+        }
+
+        let _budget = global_transcode_budget().acquire(probe.required_pixel_bytes);
+        let mut pixel_buf = vec![0u8; probe.required_pixel_bytes];
+        let mut icc_buf = vec![0u8; probe.required_icc_bytes];
+        let mut written_icc: usize = 0;
+
+        let dec_rc = unsafe {
+            (self.decode_into_fn)(
+                bytes.as_ptr(),
+                bytes.len(),
+                ext_c.as_ptr(),
+                max_edge,
+                pixel_buf.as_mut_ptr(),
+                pixel_buf.len(),
+                if icc_buf.is_empty() { ptr::null_mut() } else { icc_buf.as_mut_ptr() },
+                icc_buf.len(),
+                &mut written_icc,
+            )
+        };
+        if MiaoCodecStatus::from_i32(dec_rc) != MiaoCodecStatus::Ok {
+            return Err(MiaoError::DecodeFailed(format!(
+                "L3 插件 {} decode_into 失败 (status={dec_rc})",
+                self.info.name
+            )));
+        }
+        pixel_buf.truncate(min_bytes);
+        let icc = if written_icc > 0 && written_icc <= icc_buf.len() {
+            icc_buf.truncate(written_icc);
+            Some(icc_buf)
+        } else {
+            None
+        };
+
+        Ok(L3DecodedRaw {
+            plugin_name: self.info.name.clone(),
+            width: probe.width,
+            height: probe.height,
+            natural_width: probe.natural_width.max(probe.width),
+            natural_height: probe.natural_height.max(probe.height),
+            pixel_format: pixel_fmt,
+            color_space: parse_color_space(probe.color_space),
+            hdr_kind: parse_hdr_kind(probe.hdr_kind),
+            bit_depth: probe.bit_depth.max(8),
+            has_alpha: probe.has_alpha != 0,
+            max_nits: if probe.max_nits.is_finite() && probe.max_nits > 0.0 {
+                probe.max_nits
+            } else {
+                203.0
+            },
+            pixels: pixel_buf,
+            icc,
+        })
+    }
+
+    /// 单次流式宿主托管编码（ABI v2）：插件仅编码一次并逐块写入宿主 `Vec<u8>`。
+    pub fn encode_rgba8(&self, req: &L3EncodeRequest<'_>) -> MiaoResult<Vec<u8>> {
+        let Some(encode_fn) = self.encode_into_fn else {
+            return Err(MiaoError::UnsupportedFormat(format!(
+                "L3 插件 {} 未导出编码接口",
+                self.info.name
+            )));
+        };
+        let pixel_count = validate_decode_dims(req.width, req.height, &self.info.name)?;
+        let expected_rgba = pixel_count
+            .checked_mul(4)
+            .ok_or_else(|| MiaoError::InvalidArgs("L3 编码尺寸溢出".into()))?;
+        if req.rgba.len() < expected_rgba {
+            return Err(MiaoError::InvalidArgs("L3 编码 RGBA 输入缓冲长度不足".into()));
+        }
+        let fmt_c = CString::new(req.format_ext.trim().trim_start_matches('.').to_ascii_lowercase())
+            .map_err(|_| MiaoError::InvalidArgs("目标格式名非法".into()))?;
+        let params = MiaoCodecEncodeParams {
+            struct_size: std::mem::size_of::<MiaoCodecEncodeParams>() as u32,
+            width: req.width,
+            height: req.height,
+            quality: req.quality,
+            lossless: u8::from(req.lossless),
+            chroma_444: u8::from(req.chroma_444),
+            has_bg_rgb: u8::from(req.bg_rgb.is_some()),
+            bg_rgb: req.bg_rgb.unwrap_or([0, 0, 0]),
+            _reserved: [0; 5],
+            format_ext_utf8: fmt_c.as_ptr(),
+            icc_ptr: req.icc.map_or(ptr::null(), |b| b.as_ptr()),
+            icc_len: req.icc.map_or(0, |b| b.len()),
+        };
+
+        let _budget = global_transcode_budget().acquire(expected_rgba.min(MAX_DECODE_ALLOC_BYTES));
+        let mut sink_state = HostOutputSinkState {
+            out: Vec::new(),
+            max_bytes: MAX_DECODE_ALLOC_BYTES,
+            overflowed: false,
+        };
+        let sink = MiaoCodecOutputSink {
+            ctx: ptr::from_mut(&mut sink_state).cast::<c_void>(),
+            write_fn: host_sink_write,
+        };
+        let enc_rc = unsafe { encode_fn(req.rgba.as_ptr(), expected_rgba, &params, &sink) };
+        if MiaoCodecStatus::from_i32(enc_rc) != MiaoCodecStatus::Ok
+            || sink_state.overflowed
+            || sink_state.out.is_empty()
+        {
+            return Err(MiaoError::DecodeFailed(format!(
+                "L3 插件 {} 编码失败 (status={enc_rc}, written={}, overflowed={})",
+                self.info.name,
+                sink_state.out.len(),
+                sink_state.overflowed
+            )));
+        }
+        Ok(sink_state.out)
+    }
+
+    /// 单次流式无损重打包（ABI v2，如 `libjxl` JPEG⇄JXL）。
+    pub fn transcode_bytes(&self, src: &[u8], src_ext: &str, dst_ext: &str) -> MiaoResult<Vec<u8>> {
+        let Some(transcode_fn) = self.transcode_into_fn else {
+            return Err(MiaoError::UnsupportedFormat(format!(
+                "L3 插件 {} 未导出无损重打包接口",
+                self.info.name
+            )));
+        };
+        if src.is_empty() {
+            return Err(MiaoError::InvalidArgs("L3 无损转码输入为空".into()));
+        }
+        let src_c = CString::new(src_ext.trim().trim_start_matches('.').to_ascii_lowercase())
+            .map_err(|_| MiaoError::InvalidArgs("源格式名非法".into()))?;
+        let dst_c = CString::new(dst_ext.trim().trim_start_matches('.').to_ascii_lowercase())
+            .map_err(|_| MiaoError::InvalidArgs("目标格式名非法".into()))?;
+
+        let _budget = global_transcode_budget().acquire(src.len().min(MAX_DECODE_ALLOC_BYTES));
+        let mut sink_state = HostOutputSinkState {
+            out: Vec::new(),
+            max_bytes: MAX_DECODE_ALLOC_BYTES,
+            overflowed: false,
+        };
+        let sink = MiaoCodecOutputSink {
+            ctx: ptr::from_mut(&mut sink_state).cast::<c_void>(),
+            write_fn: host_sink_write,
+        };
+        let rc = unsafe {
+            transcode_fn(src.as_ptr(), src.len(), src_c.as_ptr(), dst_c.as_ptr(), &sink)
+        };
+        if MiaoCodecStatus::from_i32(rc) != MiaoCodecStatus::Ok
+            || sink_state.overflowed
+            || sink_state.out.is_empty()
+        {
+            return Err(MiaoError::DecodeFailed(format!(
+                "L3 插件 {} 无损转码失败 (status={rc}, written={}, overflowed={})",
+                self.info.name,
+                sink_state.out.len(),
+                sink_state.overflowed
+            )));
+        }
+        Ok(sink_state.out)
+    }
+}
+
+fn parse_pixel_format(raw: u32) -> MiaoResult<MiaoCodecPixelFormat> {
+    match raw {
+        0 => Ok(MiaoCodecPixelFormat::Rgba8),
+        1 => Ok(MiaoCodecPixelFormat::Rgba16F),
+        2 => Ok(MiaoCodecPixelFormat::Rgba32F),
+        other => Err(MiaoError::DecodeFailed(format!("L3 插件返回未知像素格式：{other}"))),
+    }
+}
+
+fn parse_color_space(raw: u32) -> MiaoCodecColorSpace {
+    match raw {
+        1 => MiaoCodecColorSpace::LinearScRgb,
+        2 => MiaoCodecColorSpace::LinearDisplayP3,
+        3 => MiaoCodecColorSpace::Cmyk8,
+        _ => MiaoCodecColorSpace::Srgb8,
+    }
+}
+
+fn parse_hdr_kind(raw: u32) -> MiaoCodecHdrKind {
+    match raw {
+        1 => MiaoCodecHdrKind::SceneLinear,
+        2 => MiaoCodecHdrKind::DisplayPq,
+        3 => MiaoCodecHdrKind::DisplayHlg,
+        4 => MiaoCodecHdrKind::GainMap,
+        _ => MiaoCodecHdrKind::None,
     }
 }

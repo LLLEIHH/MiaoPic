@@ -1,9 +1,11 @@
 #pragma once
 
+#include <QBuffer>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QImage>
 #include <QJSEngine>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -391,5 +393,14 @@ inline void runOnPool(QThreadPool* pool, Receiver* receiver, WorkFn&& work, GuiF
 }
 
 }  // namespace UiAsync
+
+/// 将 QImage 编码为无损 PNG 字节流（可在后台线程调用，供剪贴板入库与白板粘贴复用）。
+[[nodiscard]] inline QByteArray encodeQImageToPngBytes(const QImage& img) {
+    if (img.isNull()) return {};
+    QByteArray pngBytes;
+    QBuffer buffer(&pngBytes);
+    if (!buffer.open(QIODevice::WriteOnly) || !img.save(&buffer, "PNG")) return {};
+    return pngBytes;
+}
 
 }  // namespace miaopic

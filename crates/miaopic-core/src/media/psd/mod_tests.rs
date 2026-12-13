@@ -1,5 +1,5 @@
 use super::*;
-use crate::media::psd::icc::BUILTIN_CMYK_ICC;
+use crate::color_core::BUILTIN_FREE_CMYK_ICC;
 use crate::media::psd::testpsd::PsdBuilder;
 
 // ---------- 路由决策 ----------
@@ -136,7 +136,7 @@ fn packbits_compression_is_detected() {
 fn embedded_icc_is_used_when_present() {
     let psd = PsdBuilder::cmyk8(4, 4)
         .solid(0)
-        .with_icc(BUILTIN_CMYK_ICC.to_vec())
+        .with_icc(BUILTIN_FREE_CMYK_ICC.to_vec())
         .build();
     let out = decode(&psd).expect("带内嵌 ICC 的 CMYK 应解码成功");
     assert!(out.info.used_embedded_icc, "应记录使用了内嵌 ICC");

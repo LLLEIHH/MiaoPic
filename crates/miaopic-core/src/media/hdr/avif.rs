@@ -36,13 +36,15 @@ enum DecodedAvifPixels {
     },
 }
 
-/// 纯 Rust 解码 AVIF 为线性 scRGB `RGBA16F`（支持 10/12-bit PQ/HLG HDR、Display P3 / BT.2020 广色域）；
-/// 普通 8-bit sRGB AVIF 返回 `Ok(None)` 走轻量路径避免重复解码。
+/// 纯 Rust 解码 AVIF 为线性 scRGB `RGBA16F`（仅对真 PQ/HLG/Linear HDR 执行线性管线；
+/// 无真 HDR 传输曲线的 SDR 基图或未解增益图返回 `Ok(None)` 走 SDR + 广色域 ICC 路径，避免 BT.2390 误压高光）。
 pub fn decode_avif_hdr(bytes: &[u8]) -> MiaoResult<Option<HdrLinearImage>> {
     let probe = isobmff::probe_isobmff(bytes);
+    if probe.width > 0 && probe.height > 0 {
+        validate_decode_dims(probe.width, probe.height, "AVIF")?;
+    }
     let cicp = probe.cicp.unwrap_or_else(|| Cicp::from_raw(1, 13, 1, true));
-    let is_wide_gamut = matches!(cicp.primaries, ColorPrimaries::DisplayP3 | ColorPrimaries::Bt2020);
-    if !cicp.is_hdr() && !probe.has_gain_map && !is_wide_gamut && probe.bit_depth > 0 && probe.bit_depth <= 8 {
+    if !cicp.is_hdr() {
         return Ok(None);
     }
     let raw = decode_avif_pixels(bytes, /*prefer_16bit=*/ true)?;
@@ -60,25 +62,9 @@ pub fn decode_avif_hdr(bytes: &[u8]) -> MiaoResult<Option<HdrLinearImage>> {
         }
     };
 
-    let kind = if cicp.is_hdr() {
-        HdrKind::from_transfer(cicp.transfer)
-    } else if probe.has_gain_map {
-        HdrKind::GainMap
-    } else {
-        HdrKind::None
-    };
-    let max_nits = if kind.is_hdr() {
-        if probe.max_nits > 203.0 { probe.max_nits } else { 1000.0 }
-    } else {
-        203.0
-    };
-    let profile_label = if cicp.is_hdr() || !matches!(cicp.primaries, ColorPrimaries::Bt709 | ColorPrimaries::Unknown(_)) {
-        format!("AVIF ({})", cicp.profile_label())
-    } else if probe.icc_profile.is_some() {
-        "AVIF (ICC)".to_string()
-    } else {
-        "AVIF (sRGB)".to_string()
-    };
+    let kind = HdrKind::from_transfer(cicp.transfer);
+    let max_nits = if probe.max_nits > 203.0 { probe.max_nits } else { 1000.0 };
+    let profile_label = format!("AVIF ({})", cicp.profile_label());
 
     Ok(Some(HdrLinearImage {
         width,
@@ -98,6 +84,9 @@ pub fn decode_avif_srgb8_with_icc(
     hdr_op: ToneMapOperator,
 ) -> MiaoResult<(DecodedImage, u32, u32, Option<Vec<u8>>)> {
     let probe = isobmff::probe_isobmff(bytes);
+    if probe.width > 0 && probe.height > 0 {
+        validate_decode_dims(probe.width, probe.height, "AVIF")?;
+    }
     let cicp = probe.cicp.unwrap_or_else(|| Cicp::from_raw(1, 13, 1, true));
     if cicp.is_hdr() {
         let hdr_img = decode_avif_hdr(bytes)?
@@ -398,7 +387,7 @@ fn maybe_transform_rgba16(
 }
 
 /// 按 ISO/IEC 23008-12 规范应用 `irot`（逆时针 90°×k）与 `imir`（0=上下翻转，1=左右翻转）。
-fn transform_rgba_chunks<T: Copy + Default>(
+pub(super) fn transform_rgba_chunks<T: Copy + Default>(
     src: &[T],
     width: u32,
     height: u32,

@@ -9,6 +9,7 @@ Item {
     id: dockRoot
 
     property Item backdropSource: null
+    property bool scrollThrottled: false
     property int selectedCount: 0
     property var selectedAssetIds: []
     property int currentRating: 0
@@ -48,6 +49,7 @@ Item {
     GlassSurface {
         anchors.fill: parent
         backdropSource: dockRoot.backdropSource
+        throttleActive: dockRoot.scrollThrottled
         tintColor: Theme.glassHud
         borderColor: Theme.borderHud
         cornerRadius: Theme.radiusDock

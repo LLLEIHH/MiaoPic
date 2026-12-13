@@ -89,7 +89,7 @@ Item {
 
             MIconButton {
                 iconName: "layer-top"
-                tooltipText: "置顶图层 (Fractional Indexing)"
+                tooltipText: "置顶图层（上移一层：" + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardLayerUp) + "）"
                 buttonSize: 28
                 iconSize: 16
                 enabled: BoardController.selectedCount >= 1 && !LibraryController.readOnly
@@ -98,7 +98,7 @@ Item {
 
             MIconButton {
                 iconName: "layer-bottom"
-                tooltipText: "置底图层"
+                tooltipText: "置底图层（下移一层：" + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardLayerDown) + "）"
                 buttonSize: 28
                 iconSize: 16
                 enabled: BoardController.selectedCount >= 1 && !LibraryController.readOnly
@@ -108,7 +108,7 @@ Item {
             MIconButton {
                 iconName: "trash"
                 danger: true
-                tooltipText: "删除选中节点 (Delete)"
+                tooltipText: "删除选中节点 (" + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqDelete) + ")"
                 buttonSize: 28
                 iconSize: 16
                 enabled: BoardController.selectedCount >= 1 && !LibraryController.readOnly
@@ -119,7 +119,7 @@ Item {
 
             MIconButton {
                 iconName: "undo"
-                tooltipText: "撤销 (Ctrl+Z)"
+                tooltipText: "撤销 (" + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardUndo) + ")"
                 buttonSize: 28
                 iconSize: 16
                 enabled: BoardController.canUndo && !LibraryController.readOnly
@@ -128,7 +128,7 @@ Item {
 
             MIconButton {
                 iconName: "redo"
-                tooltipText: "重做 (Ctrl+Shift+Z)"
+                tooltipText: "重做 (" + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardRedo) + ")"
                 buttonSize: 28
                 iconSize: 16
                 enabled: BoardController.canRedo && !LibraryController.readOnly

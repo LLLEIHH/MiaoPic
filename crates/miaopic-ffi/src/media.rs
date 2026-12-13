@@ -92,13 +92,6 @@ pub unsafe extern "C" fn miaopic_ffi_rgba_vec_free(ptr: *mut u8, len: usize, cap
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn miaopic_ffi_rgba_free(ptr: *mut u8, len: usize) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        free_rgba_vec_buffer(ptr, len, len);
-    }));
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn miaopic_ffi_rgba_arc_free(ctx: *mut c_void) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| free_rgba_arc_buffer(ctx)));
 }

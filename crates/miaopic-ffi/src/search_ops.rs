@@ -1,9 +1,14 @@
 //! Step 1.4 Omni-Bar 词法解析、即时检索与智能文件夹 FFI 核心逻辑。
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{LazyLock, Mutex};
 
 use miaopic_core::color;
 use miaopic_core::db::conn::Db;
+use miaopic_core::db::indexed_fs::normalize_path_key;
+use miaopic_core::db::migrate::now_ms;
+use miaopic_core::db::pool;
 use miaopic_core::db::query::AssetCard;
 use miaopic_core::db::smart_folders;
 use miaopic_core::error::{MiaoError, MiaoResult};
@@ -15,6 +20,31 @@ use serde_json::json;
 use crate::error::MiaoFfiResult;
 use crate::ffi_util::{json_ok, rw_json_op};
 use crate::library_dto::SmartFolderDto;
+
+const MAX_CACHED_SMART_DBS: usize = 16;
+const MAX_CACHED_SMART_FOLDERS_PER_DB: usize = 256;
+
+type SmartFolderKey = (String, String, i64);
+
+#[derive(Default)]
+struct DbSmartFolderCountCache {
+    data_version: i64,
+    write_gen: u64,
+    counts: HashMap<SmartFolderKey, i64>,
+}
+
+static SMART_FOLDER_COUNT_CACHE: LazyLock<Mutex<HashMap<String, DbSmartFolderCountCache>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(crate) fn evict_smart_folder_cache(db_path: Option<&Path>) {
+    let mut map = SMART_FOLDER_COUNT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    match db_path {
+        Some(p) => {
+            map.remove(&normalize_path_key(p));
+        }
+        None => map.clear(),
+    }
+}
 
 pub(crate) type SnapshotSearchOutput = (
     Vec<AssetCard>,
@@ -150,24 +180,117 @@ pub(crate) fn parse_query_sync(query_text: &str) -> MiaoFfiResult {
     }))
 }
 
+fn smart_folder_fingerprint(sf: &smart_folders::SmartFolder, minute_bucket: i64) -> SmartFolderKey {
+    // 含日期条件的智能文件夹引入分钟桶，保证相对时间窗口（如 D-7d）不会长期滞后
+    let has_dates = !sf.ast_json.starts_with('{')
+        || (sf.ast_json.contains("\"dates\":[") && !sf.ast_json.contains("\"dates\":[]"));
+    let time_bucket = if has_dates { minute_bucket } else { 0 };
+    (sf.query_text.clone(), sf.ast_json.clone(), time_bucket)
+}
+
+#[cfg(test)]
 pub(crate) fn list_smart_folders_with_counts(db: &Db) -> MiaoResult<Vec<SmartFolderDto>> {
+    list_smart_folders_with_counts_at(db, None)
+}
+
+pub(crate) fn list_smart_folders_with_counts_at(
+    db: &Db,
+    snapshot_write_gen: Option<u64>,
+) -> MiaoResult<Vec<SmartFolderDto>> {
     let conn = db.conn();
     let folders = smart_folders::list(conn)?;
-    Ok(folders
-        .into_iter()
-        .map(|sf| {
-            let count = smart_folders::resolvable_ast(&sf)
+    if folders.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let write_gen = snapshot_write_gen.unwrap_or_else(|| pool::db_write_gen(db.path()));
+    if write_gen == 0 {
+        return Ok(folders
+            .into_iter()
+            .map(|sf| {
+                let count = smart_folders::resolvable_ast(&sf)
+                    .ok()
+                    .and_then(|ast| search::count_ast(conn, &ast, None).ok())
+                    .unwrap_or(0);
+                SmartFolderDto {
+                    id: sf.id,
+                    name: sf.name,
+                    query_text: sf.query_text,
+                    asset_count: count,
+                    created_at: sf.created_at,
+                    updated_at: sf.updated_at,
+                }
+            })
+            .collect());
+    }
+
+    let db_key = normalize_path_key(db.path());
+    let data_version = db.pragma_i64("data_version").unwrap_or(0);
+    let minute_bucket = now_ms() / 60_000;
+    let keys: Vec<SmartFolderKey> = folders
+        .iter()
+        .map(|sf| smart_folder_fingerprint(sf, minute_bucket))
+        .collect();
+
+    let mut counts: Vec<Option<i64>> = vec![None; folders.len()];
+    {
+        let map = SMART_FOLDER_COUNT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map
+            .get(&db_key)
+            .filter(|e| e.data_version == data_version && e.write_gen == write_gen)
+        {
+            for (idx, k) in keys.iter().enumerate() {
+                counts[idx] = entry.counts.get(k).copied();
+            }
+        }
+    }
+
+    let mut newly_computed: Vec<(SmartFolderKey, i64)> = Vec::new();
+    for (idx, sf) in folders.iter().enumerate() {
+        if counts[idx].is_none() {
+            let count = smart_folders::resolvable_ast(sf)
                 .ok()
                 .and_then(|ast| search::count_ast(conn, &ast, None).ok())
                 .unwrap_or(0);
-            SmartFolderDto {
-                id: sf.id,
-                name: sf.name,
-                query_text: sf.query_text,
-                asset_count: count,
-                created_at: sf.created_at,
-                updated_at: sf.updated_at,
+            counts[idx] = Some(count);
+            newly_computed.push((keys[idx].clone(), count));
+        }
+    }
+
+    // 仅当整个计算期间未发生并发写（write_gen 未推进）时才回填缓存，防止 MVCC 旧快照污染新代数
+    if !newly_computed.is_empty() && pool::db_write_gen(db.path()) == write_gen {
+        let mut map = SMART_FOLDER_COUNT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(&db_key) && map.len() >= MAX_CACHED_SMART_DBS {
+            map.clear();
+        }
+        let entry = map.entry(db_key).or_default();
+        if (entry.data_version != data_version || entry.write_gen != write_gen)
+            && write_gen >= entry.write_gen
+        {
+            entry.data_version = data_version;
+            entry.write_gen = write_gen;
+            entry.counts.clear();
+        }
+        if entry.data_version == data_version && entry.write_gen == write_gen {
+            if entry.counts.len() + newly_computed.len() > MAX_CACHED_SMART_FOLDERS_PER_DB {
+                entry.counts.clear();
             }
+            for (k, v) in newly_computed {
+                entry.counts.insert(k, v);
+            }
+        }
+    }
+
+    Ok(folders
+        .into_iter()
+        .zip(counts)
+        .map(|(sf, count)| SmartFolderDto {
+            id: sf.id,
+            name: sf.name,
+            query_text: sf.query_text,
+            asset_count: count.unwrap_or(0),
+            created_at: sf.created_at,
+            updated_at: sf.updated_at,
         })
         .collect())
 }

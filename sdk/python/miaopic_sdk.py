@@ -228,6 +228,7 @@ class HostClient:
         format: str = "webp", quality: int = 88, lossless: bool = False, max_edge: int = 0,
         hdr_to_sdr: bool = True, tone_map: str = "auto", exposure_ev: float = 0.0,
         background_hex: Optional[str] = None, overwrite_original: bool = False, overwrite_confirmed: bool = False,
+        color_space: str = "", strip_metadata: bool = True, rotate_degrees: int = 0,
     ) -> Dict[str, Any]:
         return self.call("media.exportImage", _opt(
             {
@@ -235,6 +236,7 @@ class HostClient:
                 "maxEdge": max_edge, "hdrToSdr": hdr_to_sdr, "toneMap": tone_map,
                 "exposureEv": exposure_ev, "overwriteOriginal": overwrite_original,
                 "overwriteConfirmed": overwrite_confirmed,
+                "colorSpace": color_space, "stripMetadata": strip_metadata, "rotateDegrees": rotate_degrees,
             },
             assetId=asset_id or None, sourcePath=source_path or None, backgroundHex=background_hex or None,
         ))

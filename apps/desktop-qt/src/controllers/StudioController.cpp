@@ -15,6 +15,7 @@
 #include "controllers/EngineController.h"
 #include "controllers/LibraryController.h"
 #include "miaopic_ffi.h"
+#include "providers/MediaImageProvider.h"
 #include "providers/MediaRegistry.h"
 
 namespace miaopic {
@@ -36,6 +37,11 @@ void StudioController::initialize(EngineController* engineCtrl, LibraryControlle
             m_insightsLoading = false;
             m_insights.clear();
             emit insightsChanged();
+            if (m_exportRunning) {
+                m_exportRunning = false;
+                m_lastExportSummary.clear();
+                emit exportStateChanged();
+            }
         });
     }
 }
@@ -91,7 +97,6 @@ void StudioController::scanDuplicates(const QString& mode, int maxDistance) {
     }
     const QString normMode =
         (mode == QStringLiteral("similar")) ? QStringLiteral("similar") : QStringLiteral("exact");
-    m_duplicateMode = normMode;
     const QJsonObject req{
         {QStringLiteral("mode"), normMode},
         {QStringLiteral("maxDistance"), std::clamp(maxDistance, 2, 24)},
@@ -128,8 +133,15 @@ void StudioController::scanDuplicates(const QString& mode, int maxDistance) {
                     const QString id = io.value(QStringLiteral("id")).toString();
                     const QString absPath = io.value(QStringLiteral("absPath")).toString();
                     if (m_mediaRegistry != nullptr && !id.isEmpty() && !absPath.isEmpty()) {
+                        const QString regKey = QStringLiteral("asset/") + id;
+                        MediaSourceEntry existing;
+                        const bool hasExisting = m_mediaRegistry->lookupSource(regKey, &existing);
+                        const bool isOffline =
+                            io.contains(QStringLiteral("isOffline"))
+                                ? io.value(QStringLiteral("isOffline")).toBool(false)
+                                : (hasExisting ? existing.forceOffline : false);
                         m_mediaRegistry->registerSource(
-                            QStringLiteral("asset/") + id, absPath, false,
+                            regKey, absPath, isOffline,
                             io.value(QStringLiteral("fileHash")).toString());
                     }
                     const int w = io.value(QStringLiteral("naturalWidth")).toInt();
@@ -230,8 +242,9 @@ void StudioController::clearAnnotations() {
 
 void StudioController::addAnnotation(const QString& assetId, double xNorm, double yNorm,
                                      const QString& content, const QString& color) {
-    if (assetId.isEmpty() || content.trimmed().isEmpty() || !isLibraryReady() ||
-        m_libraryCtrl->readOnly()) {
+    if (assetId.isEmpty() || content.trimmed().isEmpty() || !isLibraryReady()) return;
+    if (m_libraryCtrl->readOnly()) {
+        showToast(QStringLiteral("当前素材库处于只读模式，禁止添加图钉批注"), QStringLiteral("error"));
         return;
     }
     const QJsonObject req{
@@ -257,7 +270,11 @@ void StudioController::addAnnotation(const QString& assetId, double xNorm, doubl
 }
 
 void StudioController::deleteAnnotation(const QString& id) {
-    if (id.isEmpty() || !isLibraryReady() || m_libraryCtrl->readOnly()) return;
+    if (id.isEmpty() || !isLibraryReady()) return;
+    if (m_libraryCtrl->readOnly()) {
+        showToast(QStringLiteral("当前素材库处于只读模式，禁止删除图钉批注"), QStringLiteral("error"));
+        return;
+    }
     const uint64_t epoch = m_libraryCtrl->libraryEpoch();
     const QString aid = m_annotationsAssetId;
     FfiAsync::dispatchJson(
@@ -279,12 +296,19 @@ void StudioController::runBatchExport(const QStringList& assetIds, const QString
                                       const QString& format, int quality, int maxEdge,
                                       const QString& renamePattern) {
     if (assetIds.isEmpty() || !isLibraryReady()) return;
+    if (m_exportRunning) {
+        showToast(QStringLiteral("当前已有批量导出任务正在执行，请稍候"), QStringLiteral("info"));
+        return;
+    }
     const QString destDir = AppPaths::toNativeLocalPath(destDirOrUrl);
     if (destDir.isEmpty()) {
         showToast(QStringLiteral("请选择导出目录"), QStringLiteral("error"));
         return;
     }
 
+    const uint64_t epoch = m_libraryCtrl->libraryEpoch();
+    const QString effectivePattern =
+        renamePattern.trimmed().isEmpty() ? QStringLiteral("{name}") : renamePattern.trimmed();
     m_exportRunning = true;
     m_lastExportSummary = QStringLiteral("正在导出 %1 项...").arg(assetIds.size());
     emit exportStateChanged();
@@ -295,31 +319,52 @@ void StudioController::runBatchExport(const QStringList& assetIds, const QString
         {QStringLiteral("format"), format.isEmpty() ? QStringLiteral("original") : format},
         {QStringLiteral("quality"), std::clamp(quality, 50, 100)},
         {QStringLiteral("maxEdge"), std::max(0, maxEdge)},
-        {QStringLiteral("renamePattern"),
-         renamePattern.trimmed().isEmpty() ? QStringLiteral("{name}") : renamePattern.trimmed()},
+        {QStringLiteral("renamePattern"), effectivePattern},
     };
 
     QString firstExportLabel;
     if (!assetIds.isEmpty()) {
-        const QString origName =
-            m_libraryCtrl->assetById(assetIds.first()).value(QStringLiteral("fileName")).toString().trimmed();
+        const QVariantMap meta = m_libraryCtrl->assetById(assetIds.first());
+        const QString origName = meta.value(QStringLiteral("fileName")).toString().trimmed();
         if (!origName.isEmpty()) {
             const QString normFmt = format.trimmed().toLower();
-            if (normFmt.isEmpty() || normFmt == QStringLiteral("original")) {
-                firstExportLabel = origName;
-            } else {
-                const QString outExt =
-                    (normFmt == QStringLiteral("jpeg")) ? QStringLiteral("jpg") : normFmt;
-                const QString stem = QFileInfo(origName).completeBaseName();
-                firstExportLabel = stem.isEmpty() ? origName : (stem + QLatin1Char('.') + outExt);
+            const QString origExt = meta.value(QStringLiteral("ext")).toString().trimmed().toLower();
+            const QString rawExt =
+                (normFmt.isEmpty() || normFmt == QStringLiteral("original"))
+                    ? (origExt.isEmpty() ? QStringLiteral("png") : origExt)
+                    : (normFmt == QStringLiteral("jpeg") ? QStringLiteral("jpg") : normFmt);
+            const bool copyDirect =
+                (normFmt.isEmpty() || normFmt == QStringLiteral("original")) &&
+                std::max(0, maxEdge) == 0;
+            const bool encSupported = (rawExt == QStringLiteral("png") ||
+                                       rawExt == QStringLiteral("jpg") ||
+                                       rawExt == QStringLiteral("jpeg") ||
+                                       rawExt == QStringLiteral("webp"));
+            const QString outExt = (copyDirect || encSupported) ? rawExt : QStringLiteral("png");
+            const qsizetype lastDot = origName.lastIndexOf(QLatin1Char('.'));
+            const QString stem = (lastDot > 0) ? origName.left(lastDot) : origName;
+            const int nw = meta.value(QStringLiteral("naturalWidth")).toInt();
+            const int nh = meta.value(QStringLiteral("naturalHeight")).toInt();
+            QString rendered = effectivePattern;
+            rendered.replace(QStringLiteral("{name}"), stem);
+            rendered.replace(QStringLiteral("{w}"), QString::number(nw));
+            rendered.replace(QStringLiteral("{h}"), QString::number(nh));
+            rendered.replace(QStringLiteral("{index}"), QStringLiteral("001"));
+            rendered.replace(QStringLiteral("{ext}"), outExt);
+            QString cleanStem = AppPaths::sanitizeFileComponent(rendered);
+            while (!cleanStem.isEmpty() && cleanStem.startsWith(QLatin1Char('.'))) {
+                cleanStem.remove(0, 1);
             }
+            if (cleanStem.isEmpty()) cleanStem = QStringLiteral("asset");
+            firstExportLabel = cleanStem + QLatin1Char('.') + outExt;
         }
     }
 
     FfiAsync::dispatchOrFail(
         m_engineCtrl->engineHandle(), m_engineCtrl->dispatcher(), this,
         miaopic_studio_batch_export_async,
-        [this, firstExportLabel](const FfiCallResult& res) {
+        [this, epoch, firstExportLabel](const FfiCallResult& res) {
+            if (m_libraryCtrl == nullptr || m_libraryCtrl->libraryEpoch() != epoch) return;
             m_exportRunning = false;
             if (!res.isOk()) {
                 m_lastExportSummary = QStringLiteral("导出失败：") + res.message;
@@ -343,7 +388,8 @@ void StudioController::runBatchExport(const QStringList& assetIds, const QString
             }
             emit batchExportFinished(failed == 0, m_lastExportSummary);
         },
-        [this](const FfiCallResult& submit) {
+        [this, epoch](const FfiCallResult& submit) {
+            if (m_libraryCtrl == nullptr || m_libraryCtrl->libraryEpoch() != epoch) return;
             m_exportRunning = false;
             m_lastExportSummary = submit.message;
             emit exportStateChanged();
@@ -377,7 +423,8 @@ void StudioController::prepareSampleImage(const QString& absPath, const QString&
             m_cachedSamplePath = absPath;
             m_sampleLoadingPath.clear();
             m_sampleHasCmyk = false;
-            m_cachedSampleImage = cachedPreview.convertToFormat(QImage::Format_RGBA8888);
+            // O(1) 共享只读预览缓冲（零 26MB 格式拷贝）；pixelColor() 原生支持预乘 RGBA8888 自动反预乘
+            m_cachedSampleImage = std::move(cachedPreview);
             emit sampleImageReady(absPath);
             return;
         }
@@ -393,7 +440,6 @@ void StudioController::prepareSampleImage(const QString& absPath, const QString&
     UiAsync::runOnPool(
         targetPool, this,
         [absPath, cacheRoot, isLikelyCmyk]() {
-            QImage decoded;
             bool hasCmyk = false;
             const QByteArray pathUtf8 = absPath.toUtf8();
             if (isLikelyCmyk) {
@@ -405,33 +451,18 @@ void StudioController::prepareSampleImage(const QString& absPath, const QString&
                                   .toBool(false);
                 }
             }
-            MiaoFfiImageResult ffiRes = miaopic_media_resolve_preview_fast(
-                0, pathUtf8.constData(), cacheRoot.toUtf8().constData(), nullptr, 2560);
-            const uint64_t expectedBytes =
-                static_cast<uint64_t>(ffiRes.width) * static_cast<uint64_t>(ffiRes.height) * 4ULL;
-            if (ffiRes.status.code == MiaoFfiErrorCode_Ok && ffiRes.rgba_ptr != nullptr &&
-                ffiRes.width > 0 && ffiRes.height > 0 &&
-                static_cast<uint64_t>(ffiRes.rgba_len) >= expectedBytes) {
-                if (!hasCmyk && ffiRes.color_mode != nullptr &&
-                    QString::fromUtf8(ffiRes.color_mode).compare(
-                        QStringLiteral("CMYK"), Qt::CaseInsensitive) == 0) {
-                    const FfiCallResult probe = FfiCallResult::takeRaw(
-                        miaopic_media_sample_source_pixel(pathUtf8.constData(), 0.5, 0.5));
-                    if (probe.isOk()) {
-                        hasCmyk = JsonUtil::parseObject(probe.payloadJsonUtf8)
-                                      .value(QStringLiteral("hasCmyk"))
-                                      .toBool(false);
-                    }
+            MediaLoadState st;
+            QImage decoded = decodeRustPreviewToImage(absPath, cacheRoot, 2560, &st);
+            if (!decoded.isNull() && !hasCmyk &&
+                st.colorMode.compare(QStringLiteral("CMYK"), Qt::CaseInsensitive) == 0) {
+                const FfiCallResult probe = FfiCallResult::takeRaw(
+                    miaopic_media_sample_source_pixel(pathUtf8.constData(), 0.5, 0.5));
+                if (probe.isOk()) {
+                    hasCmyk = JsonUtil::parseObject(probe.payloadJsonUtf8)
+                                  .value(QStringLiteral("hasCmyk"))
+                                  .toBool(false);
                 }
-                const QImage::Format fmt = ffiRes.premultiplied
-                                               ? QImage::Format_RGBA8888_Premultiplied
-                                               : QImage::Format_RGBA8888;
-                QImage view(static_cast<const uchar*>(ffiRes.rgba_ptr),
-                            static_cast<int>(ffiRes.width), static_cast<int>(ffiRes.height),
-                            static_cast<qsizetype>(ffiRes.width) * 4, fmt);
-                decoded = view.convertToFormat(QImage::Format_RGBA8888);
             }
-            miaopic_ffi_image_result_free(ffiRes);
             return std::pair<QImage, bool>{std::move(decoded), hasCmyk};
         },
         [this, seq, absPath](std::pair<QImage, bool> out) {

@@ -13,7 +13,15 @@ MiaoPic v3 示例 Python 插件：分辨率规格与自动打标（demo.resoluti
 from __future__ import annotations
 
 import math
+import sys
+from pathlib import Path
 from typing import List, Tuple
+
+_HERE = Path(__file__).resolve().parent
+if not (_HERE / "miaopic_sdk.py").is_file():
+    _SDK_PY = _HERE.parents[1] / "python"
+    if _SDK_PY.is_dir() and str(_SDK_PY) not in sys.path:
+        sys.path.insert(0, str(_SDK_PY))
 
 from miaopic_sdk import ActionContext, ActionOutcome, MetaEntry, MiaoPlugin
 

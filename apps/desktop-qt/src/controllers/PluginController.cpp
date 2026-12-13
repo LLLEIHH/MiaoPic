@@ -52,22 +52,20 @@ bool matchesWhenExtensions(const QVariantMap& act, const QSet<QString>& normExts
     });
 }
 
-QString pluginStateFilePath() {
-    if (QStandardPaths::isTestModeEnabled()) return {};
-    const QString appData = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
-    return appData.isEmpty() ? QString() : QDir(appData).filePath(QStringLiteral("plugin-state.json"));
-}
-
 }  // namespace
 
 PluginController::PluginController(QObject* parent) : QObject(parent) {}
 
 void PluginController::initialize(EngineController* engineCtrl, LibraryController* libraryCtrl,
-                                  OrganizeController* organizeCtrl, AppShellController* shellCtrl) {
+                                  OrganizeController* organizeCtrl, AppShellController* shellCtrl,
+                                  const QString& customConfigDir) {
     m_engine = engineCtrl;
     m_library = libraryCtrl;
     m_organize = organizeCtrl;
     m_shell = shellCtrl;
+    m_stateFilePath = AppPaths::resolveConfigFile(
+        customConfigDir, QStringLiteral("plugin-state.json"),
+        QStringLiteral("v3-plugin-state.json"));
 
     resolveDefaultDirs();
     loadDisabledIds();
@@ -84,15 +82,21 @@ void PluginController::initialize(EngineController* engineCtrl, LibraryControlle
     }
     if (m_library != nullptr) {
         connect(m_library, &LibraryController::libraryAboutToSwitch, this, [this]() {
+            cancelAllRunningActionsSilent();
             clearAssetMeta();
             ++m_listReqSeq;
         });
         connect(m_library, &LibraryController::libraryStateChanged, this, [this]() {
-            refreshPlugins();
+            const QString dbKey = AppPaths::canonicalPathKey(currentDbPath());
+            const uint64_t epoch = m_library->libraryEpoch();
+            if (dbKey != m_lastListDbKey || epoch != m_lastListEpoch) {
+                refreshPluginsInternal(false);
+            }
             if (!m_metaAssetId.isEmpty()) loadAssetMeta(m_metaAssetId);
         });
     }
-    refreshPlugins();
+    refreshL3Codecs();
+    refreshPluginsInternal(false);
 }
 
 void PluginController::setSearchDirs(const QStringList& officialDirs, const QStringList& userDirs,
@@ -275,11 +279,15 @@ QVariantList PluginController::contextMenuActionsFor(const QStringList& extensio
     return out;
 }
 
-void PluginController::refreshPlugins() {
-    refreshL3Codecs();
+void PluginController::refreshPlugins() { refreshPluginsInternal(true); }
+
+void PluginController::refreshPluginsInternal(bool includeL3) {
+    if (includeL3) refreshL3Codecs();
     if (m_engine == nullptr || !m_engine->ready()) return;
     const uint64_t listSeq = ++m_listReqSeq;
     const uint64_t epoch = m_library != nullptr ? m_library->libraryEpoch() : 0;
+    m_lastListDbKey = AppPaths::canonicalPathKey(currentDbPath());
+    m_lastListEpoch = epoch;
 
     FfiAsync::dispatchJson(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_plugin_list_async,

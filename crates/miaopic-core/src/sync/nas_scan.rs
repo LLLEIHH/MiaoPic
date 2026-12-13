@@ -4,7 +4,8 @@
 //! 并在子目录 `read_dir` 失败时跳过该子树离线标记。
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -14,12 +15,16 @@ use crate::import::bundle::{
     file_mtime_ms, insert_asset_bundle, stored_ext, AssetBundle, DbAccess, DirectConn, FtsPayload,
     PooledDb,
 };
-use crate::media::format::format_from_ext;
+use crate::media::format::{format_from_ext, ImageFormat, MAGIC_PROBE_LEN};
 use crate::media::router::MediaMetadata;
 use crate::media::{PaletteColor, Router};
 use crate::sync::nas_manifest::verify_nas_manifest;
 
 const MAX_SCAN_DEPTH: usize = 24;
+/// 常规图片全量读盘提取色板阈值（超过则流式哈希 + 64 KB 文件头探测，避免 SMB 内存峰值）。
+const MAX_NAS_FULL_READ_BYTES: u64 = 16 * 1024 * 1024;
+/// PSD/PSB/TIFF/RAW/EXR 等重型专业格式在 SMB 上直接走流式哈希 + 头部探测的阈值。
+const MAX_NAS_HEAVY_READ_BYTES: u64 = 4 * 1024 * 1024;
 
 /// NAS 增量扫盘统计。
 #[derive(Debug, Clone, Default)]
@@ -184,7 +189,9 @@ fn scan_nas_disk_inner(
                     mtime_ms: f.mtime_ms,
                 });
             } else if existing.file_size != f.file_size as i64 || existing.mtime_ms != f.mtime_ms {
-                if let Some((actual_size, hash, meta, palette)) = read_and_probe(&f.abs_path) {
+                if let Some((actual_size, hash, meta, palette)) =
+                    read_and_probe(&f.abs_path, f.file_size, &f.ext)
+                {
                     actions.push(PreparedNasAction::Update {
                         id: existing.id.clone(),
                         actual_size,
@@ -198,7 +205,9 @@ fn scan_nas_disk_inner(
             continue;
         }
 
-        let Some((actual_size, hash, meta, palette)) = read_and_probe(&f.abs_path) else {
+        let Some((actual_size, hash, meta, palette)) =
+            read_and_probe(&f.abs_path, f.file_size, &f.ext)
+        else {
             continue;
         };
         let file_name = f
@@ -325,10 +334,7 @@ fn scan_nas_disk_inner(
                                 source_url: "",
                                 mtime_ms: *mtime_ms,
                                 now_ms: now,
-                                folder_ids: folder_id
-                                    .as_ref()
-                                    .map(std::slice::from_ref)
-                                    .unwrap_or(&[]),
+                                folder_ids: folder_id.as_slice(),
                                 palette,
                                 fts: FtsPayload::Raw { file_name, note: "", tags: "" },
                                 ignore_conflict: true,
@@ -385,14 +391,92 @@ fn scan_nas_disk_inner(
     Ok(stats)
 }
 
-fn read_and_probe(path: &Path) -> Option<(i64, String, MediaMetadata, Vec<PaletteColor>)> {
+/// 64 KB 流式哈希 + 文件头轻探测（绝不整文件读入百 MB PSD/PSB/TIFF/RAW）。
+pub(crate) fn stream_hash_and_probe_header(path: &Path) -> Option<(i64, String, MediaMetadata)> {
+    let (hash, file_size, header) = crate::media::cache::content_hash_file(
+        path,
+        crate::media::mem_budget::HEADER_PRECHECK_BYTES,
+    )
+    .ok()?;
+    if file_size == 0 || header.is_empty() {
+        return None;
+    }
+    let probe_slice = &header[..header.len().min(MAGIC_PROBE_LEN)];
+    let fmt = crate::media::format::detect_format(path, probe_slice).ok()?;
+    let (width, height) = probe_dimensions_lightweight(path, fmt, &header).unwrap_or((0, 0));
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let hdr_meta = crate::media::hdr::probe_hdr_metadata(fmt, &ext, &header);
+    let (color_mode, bit_depth, hdr_type, icc_profile) =
+        crate::media::router::color_meta(fmt, &header, hdr_meta.as_ref());
+    let meta = MediaMetadata {
+        hash: hash.clone(),
+        format: fmt,
+        width,
+        height,
+        color_mode,
+        bit_depth,
+        hdr_type,
+        icc_profile,
+    };
+    Some((file_size as i64, hash, meta))
+}
+
+fn probe_dimensions_lightweight(path: &Path, fmt: ImageFormat, header: &[u8]) -> Option<(u32, u32)> {
+    if let Some(dims) = crate::media::decode::probe_fast_dimensions(fmt, header)
+        .filter(|&(w, h)| w > 0 && h > 0)
+    {
+        return Some(dims);
+    }
+    match fmt {
+        ImageFormat::PsdRgb8 => crate::media::psd::header::parse_header_bytes(header)
+            .ok()
+            .filter(|h| h.width > 0 && h.height > 0)
+            .map(|h| (h.width, h.height)),
+        ImageFormat::Tiff => {
+            let file = File::open(path).ok()?;
+            let mut dec = tiff::decoder::Decoder::new(BufReader::new(file)).ok()?;
+            let (w, h) = dec.dimensions().ok()?;
+            if w == 0 || h == 0 {
+                return None;
+            }
+            if matches!(crate::media::decode::extract_exif_orientation(ImageFormat::Tiff, header), 5..=8) {
+                Some((h, w))
+            } else {
+                Some((w, h))
+            }
+        }
+        _ => {
+            let pre = crate::media::mem_budget::precheck_image_header_bytes(fmt, header);
+            (pre.width > 0 && pre.height > 0).then_some((pre.width, pre.height))
+        }
+    }
+}
+
+fn read_and_probe(
+    path: &Path,
+    known_size: u64,
+    ext: &str,
+) -> Option<(i64, String, MediaMetadata, Vec<PaletteColor>)> {
+    let is_heavy = matches!(
+        format_from_ext(ext),
+        Some(ImageFormat::PsdRgb8 | ImageFormat::Tiff | ImageFormat::CameraRaw | ImageFormat::Exr)
+    );
+    let threshold = if is_heavy { MAX_NAS_HEAVY_READ_BYTES } else { MAX_NAS_FULL_READ_BYTES };
+    if known_size > threshold {
+        let (actual_size, hash, meta) = stream_hash_and_probe_header(path)?;
+        return Some((actual_size, hash, meta, Vec::new()));
+    }
     let bytes = fs::read(path).ok()?;
     if bytes.is_empty() {
         return None;
     }
     let hash = blake3::hash(&bytes).to_hex().to_string();
-    let (meta, palette) = Router::probe_and_palette_from_bytes(path, &bytes).ok()?;
-    Some((bytes.len() as i64, hash, meta, palette))
+    let analyzed = Router::analyze_for_import(path, &bytes, Some(hash.clone())).ok()?;
+    Some((bytes.len() as i64, hash, analyzed.meta, analyzed.palette))
 }
 
 type FolderParentMap = HashMap<(Option<String>, String), (String, String)>;
@@ -470,17 +554,33 @@ fn ensure_nas_folders_in_tx(
                 .flatten();
             let sort_order = crate::db::fractional::between(last_sort.as_deref(), None)
                 .unwrap_or_else(|_| "V".to_string());
-            tx.prepare_cached(
-                "INSERT OR IGNORE INTO folders
-                   (id, parent_id, name, path, sort_order, color, icon, created_at, updated_at, hlc_ts)
-                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, ?6, ?6, '')",
-            )?
-            .execute(params![fid, cur_parent, seg, mat_path, sort_order, now])?;
-            folder_by_parent_name.insert(lookup_key, (fid.clone(), mat_path.clone()));
-            folder_id_by_rel.insert(cur_rel_key.clone(), fid.clone());
-            cur_parent = Some(fid);
-            cur_parent_mat_path = mat_path;
-            stats.folders_added += 1;
+            let inserted = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO folders
+                       (id, parent_id, name, path, sort_order, color, icon, created_at, updated_at, hlc_ts)
+                     VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, ?6, ?6, '')",
+                )?
+                .execute(params![fid, cur_parent, seg, mat_path, sort_order, now])?;
+            let (actual_id, actual_path) = if inserted > 0 {
+                stats.folders_added += 1;
+                (fid, mat_path)
+            } else {
+                tx.prepare_cached("SELECT id, path FROM folders WHERE id = ?1 OR path = ?2 LIMIT 1")?
+                    .query_row(params![&fid, &mat_path], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .optional()?
+                    .unwrap_or((fid, mat_path))
+            };
+            let actual_mat = if actual_path.ends_with('/') {
+                actual_path
+            } else {
+                format!("{actual_path}/")
+            };
+            folder_by_parent_name.insert(lookup_key, (actual_id.clone(), actual_mat.clone()));
+            folder_id_by_rel.insert(cur_rel_key.clone(), actual_id.clone());
+            cur_parent = Some(actual_id);
+            cur_parent_mat_path = actual_mat;
         }
     }
     Ok(())

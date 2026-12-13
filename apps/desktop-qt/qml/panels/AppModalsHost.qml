@@ -1,0 +1,371 @@
+// AppModalsHost.qml — 全局模态弹窗与浮层统一按需懒加载宿主（从 Main.qml 拆离，保持冷启动零冗余实例化）
+pragma ComponentBehavior: Bound
+
+import QtQuick
+import MiaoPic
+
+Item {
+    id: host
+
+    property Item backdropSource: null
+    property var selectedAssetIds: []
+    property bool lightboxOpen: false
+
+    property bool libraryManagerModalOpen: false
+    property bool preferencesModalOpen: false
+    property string preferencesModalTab: "appearance"
+    property bool pluginModalOpen: false
+    property bool syncModalOpen: false
+    property bool importModalOpen: false
+    property bool duplicateStudioOpen: false
+    property bool insightsModalOpen: false
+    property bool batchExportModalOpen: false
+    property var batchExportAssetIds: []
+    property bool trashConfirmOpen: false
+    property var trashConfirmAssetIds: []
+    property bool folderDeleteConfirmOpen: false
+    property var folderDeletePlan: ({})
+    property bool folderDissolveConfirmOpen: false
+    property var folderDissolvePlan: ({})
+
+    readonly property bool commandPaletteOpen: commandPalette.open
+    readonly property bool compareOpen: ctxOverlays.compareOpen
+    readonly property bool anyModalOpen: host.preferencesModalOpen || host.pluginModalOpen
+        || host.syncModalOpen || host.libraryManagerModalOpen || host.importModalOpen
+        || host.duplicateStudioOpen || host.insightsModalOpen || host.batchExportModalOpen
+        || host.trashConfirmOpen || host.folderDeleteConfirmOpen || host.folderDissolveConfirmOpen
+        || folderActionModal.open || folderColorPickerModal.open || indexedFolderActionModal.open
+        || LibraryController.lockConflictOpen || commandPalette.open
+        || pluginActionDialog.open || ctxOverlays.anyModalOpen
+
+    signal clearGallerySelection()
+    signal closeLightboxRequested()
+    signal resetAllFiltersRequested()
+    signal selectRailTabRequested(string tabId)
+
+    component ModalLoader: Loader { anchors.fill: parent; z: 10 }
+
+    function openBatchExport(ids: var): void {
+        if (!ids || ids.length === 0) {
+            AppShellController.showToast("请先选择至少 1 项素材再执行批量导出", "info")
+            return
+        }
+        host.batchExportAssetIds = ids
+        host.batchExportModalOpen = true
+    }
+
+    function openTrashConfirm(ids: var): void {
+        host.trashConfirmAssetIds = ids
+        host.trashConfirmOpen = true
+    }
+
+    function openPreferences(tabId: string): void {
+        host.preferencesModalTab = tabId && tabId.length > 0 ? tabId : "appearance"
+        host.preferencesModalOpen = true
+    }
+
+    function openCommandPalette(): void { commandPalette.openPalette() }
+    function openFolderAction(mode: string, id: string, initialText: string, queryText: string): void {
+        folderActionModal.openAction(mode, id, initialText, queryText)
+    }
+    function openCreateBoardWithAssets(ids: var): void { folderActionModal.openCreateBoardWithAssets(ids) }
+    function openFolderColorPicker(folderId: string, folderName: string, currentColor: string): void {
+        folderColorPickerModal.openForFolder(folderId, folderName, currentColor)
+    }
+    function openRename(ids: var): void { ctxOverlays.openRename(ids) }
+    function openConvertFormat(ids: var, fmt: string): void { ctxOverlays.openConvertFormat(ids, fmt) }
+    function openCompare(ids: var): void { ctxOverlays.openCompare(ids) }
+    function openPinnedPreview(assetId: string): void { ctxOverlays.openPinnedPreview(assetId) }
+    function openBoardRefs(assetId: string): void { ctxOverlays.openBoardRefs(assetId) }
+    function openSystemTrashConfirm(ids: var): void { ctxOverlays.openSystemTrashConfirm(ids) }
+    function openRelocateOffline(): void { ctxOverlays.openRelocateOffline() }
+    function closeAllPopups(): void { ctxOverlays.closeAllPopups() }
+
+    function dismissTopModal(): bool {
+        // PluginActionDialog 必须位于 seqEscape 首位，确保插件弹窗优先关闭
+        if (pluginActionDialog.open) { pluginActionDialog.open = false; return true }
+        if (commandPalette.open) { commandPalette.closePalette(); return true }
+        if (host.duplicateStudioOpen) { host.duplicateStudioOpen = false; return true }
+        if (host.insightsModalOpen) { host.insightsModalOpen = false; return true }
+        if (host.batchExportModalOpen) { host.batchExportModalOpen = false; return true }
+        if (LibraryController.lockConflictOpen) { LibraryController.dismissLockConflict(); return true }
+        if (ctxOverlays.dismissTop()) return true
+        if (host.trashConfirmOpen) { host.trashConfirmOpen = false; return true }
+        if (host.folderDeleteConfirmOpen) { host.folderDeleteConfirmOpen = false; return true }
+        if (host.folderDissolveConfirmOpen) { host.folderDissolveConfirmOpen = false; return true }
+        if (indexedFolderActionModal.open) { indexedFolderActionModal.cancelAndClose(); return true }
+        if (folderColorPickerModal.open) { folderColorPickerModal.open = false; return true }
+        if (folderActionModal.open) { folderActionModal.open = false; return true }
+        if (host.libraryManagerModalOpen) { host.libraryManagerModalOpen = false; return true }
+        if (host.importModalOpen) { host.importModalOpen = false; return true }
+        if (host.pluginModalOpen) { host.pluginModalOpen = false; return true }
+        if (host.syncModalOpen) { host.syncModalOpen = false; return true }
+        if (host.preferencesModalOpen) { host.preferencesModalOpen = false; return true }
+        return false
+    }
+
+    Connections {
+        target: OrganizeController
+        function onFolderDissolveConfirmRequested(plan: var): void { host.folderDissolvePlan = plan || ({}); host.folderDissolveConfirmOpen = true }
+        function onFolderDeleteAssetsConfirmRequested(plan: var): void { host.folderDeletePlan = plan || ({}); host.folderDeleteConfirmOpen = true }
+        function onIndexedMultiFolderConfirmRequested(plan: var): void { indexedFolderActionModal.openWithPlan(plan) }
+        function onIndexedRealDeleteConfirmRequested(plan: var): void { indexedFolderActionModal.openWithPlan(plan) }
+        function onSystemTrashProceedRequested(ids: var): void { ctxOverlays.openSystemTrashConfirm(ids) }
+    }
+    Connections {
+        target: ImportController
+        function onIndexedDuplicateImportConfirmRequested(plan: var): void { indexedFolderActionModal.openWithPlan(plan) }
+    }
+    Connections {
+        target: PluginController
+        function onActionInputRequested(pluginId: string, actionId: string, actionMeta: var, assetIds: var, placement: string, pluginSettings: var): void {
+            pluginActionDialog.openForRequest(pluginId, actionId, actionMeta, assetIds, placement, pluginSettings)
+        }
+    }
+
+    ModalLoader { z: 20; active: LibraryController.lockConflictOpen; sourceComponent: Component { LibraryLockModal {} } }
+    ModalLoader {
+        active: host.libraryManagerModalOpen
+        sourceComponent: Component {
+            LibraryManagerModal {
+                objectName: "libraryManagerModal"
+                open: true
+                onOpenImportModal: host.importModalOpen = true
+                onOpenSyncModal: host.syncModalOpen = true
+                onClosed: host.libraryManagerModalOpen = false
+            }
+        }
+    }
+    ModalLoader { active: host.importModalOpen; sourceComponent: Component { ImportModal { open: true; onClosed: host.importModalOpen = false } } }
+    ModalLoader {
+        active: host.trashConfirmOpen
+        sourceComponent: Component {
+            TrashConfirmModal { open: true; pendingAssetIds: host.trashConfirmAssetIds; onConfirmed: host.clearGallerySelection(); onClosed: host.trashConfirmOpen = false }
+        }
+    }
+    ModalLoader {
+        id: indexedFolderActionModal
+        z: 12
+        property bool open: false
+        active: open
+        function openWithPlan(plan: var): void { open = true; if (item) item.openWithPlan(plan); if (!item || !item.open) open = false }
+        function cancelAndClose(): void { if (item) item.cancelAndClose(); open = false }
+        sourceComponent: Component {
+            IndexedFolderActionModal {
+                onSelectionCleared: host.clearGallerySelection()
+                onProceedSystemTrash: (ids) => ctxOverlays.openSystemTrashConfirm(ids)
+                onClosed: indexedFolderActionModal.open = false
+                onOpenChanged: if (!open) Qt.callLater(() => { if (!indexedFolderActionModal.item || !indexedFolderActionModal.item.open) indexedFolderActionModal.open = false })
+            }
+        }
+    }
+    ModalLoader {
+        z: 12
+        active: host.folderDeleteConfirmOpen
+        sourceComponent: Component {
+            MConfirmModal {
+                objectName: "folderDeleteConfirmModal"
+                readonly property string fid: host.folderDeletePlan.folderId ? String(host.folderDeletePlan.folderId) : ""
+                readonly property string fname: host.folderDeletePlan.folderName ? String(host.folderDeletePlan.folderName) : ""
+                readonly property int subCount: Number(host.folderDeletePlan.subfolderCount || 0)
+                readonly property int exclCount: Number(host.folderDeletePlan.exclusiveCount || 0)
+                readonly property int sharedCount: Number(host.folderDeletePlan.sharedCount || 0)
+
+                open: true
+                title: "确认删除文件夹及独占素材"
+                warningTitle: "即将删除文件夹「" + fname + "」" + (subCount > 0 ? ("（含 " + subCount + " 个子文件夹）") : "")
+                bullets: [
+                    { text: "• 仅属于此文件夹的 " + exclCount + " 项素材：原文件将移入系统回收站，并从素材库移除。", danger: true },
+                    { text: "• 同时属于其他文件夹的 " + sharedCount + " 项素材：仅从当前删除的文件夹中移除，其他文件夹内的素材保留不动。" }
+                ]
+                confirmText: exclCount > 0 ? "确认删除并移入系统回收站" : "确认删除文件夹"
+                onClosed: host.folderDeleteConfirmOpen = false
+                onPrimaryClicked: {
+                    const target = fid
+                    host.folderDeleteConfirmOpen = false
+                    if (target.length > 0) OrganizeController.confirmDeleteFolderWithAssets(target)
+                }
+            }
+        }
+    }
+    ModalLoader {
+        z: 12
+        active: host.folderDissolveConfirmOpen
+        sourceComponent: Component {
+            MConfirmModal {
+                objectName: "folderDissolveConfirmModal"
+                readonly property string fid: host.folderDissolvePlan.folderId ? String(host.folderDissolvePlan.folderId) : ""
+                readonly property string fname: host.folderDissolvePlan.folderName ? String(host.folderDissolvePlan.folderName) : ""
+                readonly property string pname: host.folderDissolvePlan.parentName ? String(host.folderDissolvePlan.parentName) : ""
+                readonly property int childCount: Number(host.folderDissolvePlan.directChildFolderCount || 0)
+                readonly property int assetCount: Number(host.folderDissolvePlan.directAssetCount || 0)
+                readonly property int uncatCount: Number(host.folderDissolvePlan.uncategorizedAssetCount || 0)
+
+                open: true
+                title: "确认解散文件夹"
+                warningTitle: "即将解散文件夹「" + fname + "」"
+                bullets: [
+                    {
+                        text: pname.length > 0
+                            ? ("• " + childCount + " 个直接子文件夹与 " + assetCount + " 项直属素材将上移至上一级文件夹「" + pname + "」。")
+                            : ("• " + childCount + " 个直接子文件夹将上移至根目录；仅属于该文件夹的 " + uncatCount + " 项素材将移至「未分类」。"),
+                        danger: true
+                    },
+                    { text: "• 解散操作仅移除此文件夹层级，不会删除任何本地原图文件。" }
+                ]
+                confirmText: "确认解散文件夹"
+                onClosed: host.folderDissolveConfirmOpen = false
+                onPrimaryClicked: {
+                    const target = fid
+                    host.folderDissolveConfirmOpen = false
+                    if (target.length > 0) OrganizeController.dissolveFolder(target)
+                }
+            }
+        }
+    }
+    ModalLoader {
+        id: folderActionModal
+        objectName: "folderActionModal"
+        z: 12
+        property bool open: false
+        active: open
+        function openAction(mode: string, id: string, initialText: string, queryText: string): void {
+            open = true; if (item) item.openAction(mode, id, initialText, queryText); if (!item || !item.open) open = false
+        }
+        function openCreateBoardWithAssets(ids: var): void {
+            open = true; if (item) item.openCreateBoardWithAssets(ids); if (!item || !item.open) open = false
+        }
+        sourceComponent: Component {
+            FolderActionModal {
+                onClosed: folderActionModal.open = false
+                onOpenChanged: if (!open) Qt.callLater(() => { if (!folderActionModal.item || !folderActionModal.item.open) folderActionModal.open = false })
+            }
+        }
+    }
+    ModalLoader {
+        id: folderColorPickerModal
+        objectName: "folderColorPickerModal"
+        z: 12
+        property bool open: false
+        active: open
+        function openForFolder(folderId: string, folderName: string, currentColor: string): void {
+            open = true; if (item) item.openForFolder(folderId, folderName, currentColor); if (!item || !item.open) open = false
+        }
+        sourceComponent: Component {
+            FolderColorPickerModal {
+                onClosed: folderColorPickerModal.open = false
+                onOpenChanged: if (!open) Qt.callLater(() => { if (!folderColorPickerModal.item || !folderColorPickerModal.item.open) folderColorPickerModal.open = false })
+            }
+        }
+    }
+    ModalLoader {
+        active: host.pluginModalOpen
+        sourceComponent: Component {
+            PluginManagerModal {
+                open: true
+                backdropSource: host.backdropSource
+                selectedAssetIds: host.selectedAssetIds
+                onClosed: host.pluginModalOpen = false
+            }
+        }
+    }
+    ModalLoader { active: host.syncModalOpen; sourceComponent: Component { SyncModal { open: true; onClosed: host.syncModalOpen = false } } }
+    ModalLoader {
+        id: ctxOverlays
+        z: 0
+        active: false
+        readonly property bool anyModalOpen: item ? Boolean(item.anyModalOpen) : false
+        readonly property bool compareOpen: item ? Boolean(item.compareOpen) : false
+        function ensureLoaded(): void { if (!active) active = true }
+        function dismissTop(): bool { return item ? Boolean(item.dismissTop()) : false }
+        function closeAllPopups(): void { if (item) item.closeAllPopups() }
+        function openRename(ids: var): void { ensureLoaded(); if (item) item.openRename(ids) }
+        function openConvertFormat(ids: var, fmt: string): void { ensureLoaded(); if (item) item.openConvertFormat(ids, fmt) }
+        function openCompare(ids: var): void { ensureLoaded(); if (item) item.openCompare(ids) }
+        function openPinnedPreview(assetId: string): void { ensureLoaded(); if (item) item.openPinnedPreview(assetId) }
+        function openBoardRefs(assetId: string): void { ensureLoaded(); if (item) item.openBoardRefs(assetId) }
+        function openSystemTrashConfirm(ids: var): void { ensureLoaded(); if (item) item.openSystemTrashConfirm(ids) }
+        function openRelocateOffline(): void { ensureLoaded(); if (item) item.openRelocateOffline() }
+        sourceComponent: Component { GalleryOverlaysHost { anchors.fill: parent; onSelectionCleared: host.clearGallerySelection() } }
+    }
+    ModalLoader {
+        active: host.preferencesModalOpen
+        sourceComponent: Component {
+            PreferencesModal {
+                activeTab: host.preferencesModalTab
+                open: true
+                backdropSource: host.backdropSource
+                onClosed: host.preferencesModalOpen = false
+            }
+        }
+    }
+    ModalLoader { active: host.duplicateStudioOpen; sourceComponent: Component { DuplicateStudioModal { open: true; onClosed: host.duplicateStudioOpen = false } } }
+    ModalLoader { active: host.batchExportModalOpen; sourceComponent: Component { BatchExportModal { pendingAssetIds: host.batchExportAssetIds; open: true; onClosed: host.batchExportModalOpen = false } } }
+    ModalLoader {
+        active: host.insightsModalOpen
+        sourceComponent: Component {
+            LibraryInsightsModal {
+                open: true
+                onClosed: host.insightsModalOpen = false
+                onJumpToSection: (sec) => { AppShellController.activePage = "gallery"; LibraryController.selectSection(sec) }
+                onOpenDuplicateStudio: host.duplicateStudioOpen = true
+            }
+        }
+    }
+    ModalLoader {
+        id: commandPalette
+        z: 15
+        property bool open: false
+        active: open
+        function openPalette(): void { open = true; if (item) item.openPalette() }
+        function closePalette(): void { if (item) item.closePalette(); open = false }
+        sourceComponent: Component {
+            CommandPaletteModal {
+                anchors.fill: parent
+                backdropSource: host.backdropSource
+                selectedAssetIds: host.selectedAssetIds
+                onClosed: commandPalette.open = false
+                onTriggerAction: (act) => {
+                    if (act === "closeLightbox") { if (host.lightboxOpen) host.closeLightboxRequested(); return }
+                    if (act === "shuffle") { if (host.lightboxOpen) host.closeLightboxRequested(); AppShellController.activePage = "gallery"; LibraryController.shuffleGallery() }
+                    else if (act === "duplicates") host.duplicateStudioOpen = true
+                    else if (act === "insights") host.insightsModalOpen = true
+                    else if (act === "batchExport") host.openBatchExport(host.selectedAssetIds)
+                    else if (act === "toggleFilterBar") { if (host.lightboxOpen) host.closeLightboxRequested(); AppShellController.activePage = "gallery"; AppShellController.toggleFilterBar() }
+                    else if (act === "toggleHue") { if (host.lightboxOpen) host.closeLightboxRequested(); AppShellController.activePage = "gallery"; AppShellController.toggleHueExplorer() }
+                    else if (act === "toggleTheme") Theme.toggleTheme()
+                    else if (act === "import") host.importModalOpen = true
+                    else if (act === "libraryManager") host.libraryManagerModalOpen = true
+                    else if (act === "sync") host.syncModalOpen = true
+                    else if (act === "plugins") host.pluginModalOpen = true
+                    else if (act === "preferences") host.openPreferences("appearance")
+                    else if (act === "resetFilters") { if (host.lightboxOpen) host.closeLightboxRequested(); host.resetAllFiltersRequested() }
+                    else if (act.indexOf("section:") === 0) {
+                        const sec = act.substring(8)
+                        if (host.lightboxOpen) host.closeLightboxRequested()
+                        AppShellController.activePage = "gallery"
+                        host.selectRailTabRequested((sec === "orphans" || sec === "trash") ? sec : "all")
+                        LibraryController.selectSection(sec)
+                    }
+                }
+            }
+        }
+    }
+    ModalLoader {
+        id: pluginActionDialog
+        z: 25
+        property bool open: false
+        active: open
+        function openForRequest(pluginId: string, actionId: string, actionMeta: var, assetIds: var, placement: string, pluginSettings: var): void {
+            open = true
+            if (item) item.openForRequest(pluginId, actionId, actionMeta, assetIds, placement, pluginSettings)
+            if (!item || !item.open) open = false
+        }
+        sourceComponent: Component {
+            PluginActionDialog {
+                onClosed: pluginActionDialog.open = false
+                onOpenChanged: if (!open) Qt.callLater(() => { if (!pluginActionDialog.item || !pluginActionDialog.item.open) pluginActionDialog.open = false })
+            }
+        }
+    }
+}

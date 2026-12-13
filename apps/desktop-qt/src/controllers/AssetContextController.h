@@ -76,7 +76,7 @@ public:
     // 菜单辅助查询
     Q_INVOKABLE QStringList extensionsForAssetIds(const QStringList& assetIds) const;
     Q_INVOKABLE QVariantList recentBoards(int maxCount = 5) const;
-    Q_INVOKABLE QString primaryColorHexForActive(const QString& assetId) const;
+    [[nodiscard]] QString primaryColorHexForActive(const QString& assetId) const;
     Q_INVOKABLE QString normalizePathOrUrl(const QString& input) const {
         return AppPaths::toCleanLocalPath(input);
     }
@@ -84,7 +84,7 @@ public:
     Q_INVOKABLE QUrl suggestedSaveFileUrl(const QString& assetId, const QString& targetExt) const;
 
     [[nodiscard]] QVariantList externalEditors() const { return m_externalEditors; }
-    [[nodiscard]] bool busy() const noexcept { return m_busy; }
+    [[nodiscard]] bool busy() const noexcept { return m_busyCount > 0; }
 
 signals:
     void externalEditorsChanged();
@@ -109,6 +109,7 @@ private:
     QString currentDbPath() const;
     QString currentCacheRoot() const;
     void setBusy(bool value);
+    void disconnectPendingBoardSend();
     void showToast(const QString& msg, const QString& tone = QStringLiteral("info"));
     void showDockNotice(const QString& msg);
     void onExportTaskFinished(int exported, int failed, const QString& destDir,
@@ -126,9 +127,10 @@ private:
 
     QString m_configFilePath;
     QVariantList m_externalEditors;
+    uint64_t m_editorsSeq = 0;
     QMetaObject::Connection m_pendingBoardSendConn;
     QMetaObject::Connection m_pendingBoardFailConn;
-    bool m_busy = false;
+    int m_busyCount = 0;
 };
 
 }  // namespace miaopic

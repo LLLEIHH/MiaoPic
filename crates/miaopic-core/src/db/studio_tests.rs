@@ -24,6 +24,7 @@ fn setup_db() -> (TempDir, Db) {
     (tmp, db)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn insert_asset(
     conn: &Connection,
     id: &str,

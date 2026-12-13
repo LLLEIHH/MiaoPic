@@ -123,7 +123,8 @@ pub fn draw_complete(ui: &mut UiCtx<'_>, rx: f32, rw: f32) {
 
 pub fn draw_error(ui: &mut UiCtx<'_>, rx: f32, rw: f32) {
     let err_msg = ui.st.error_message.clone();
-    ui.text([rx, 56.0, rw, 30.0], "安装未能完成", 22.0, true, (245, 245, 245), TextAlign::Left);
+    let title = if ui.st.is_uninstall { "卸载未能完成" } else { "安装未能完成" };
+    ui.text([rx, 56.0, rw, 30.0], title, 22.0, true, (245, 245, 245), TextAlign::Left);
     ui.card([rx, 108.0, rw, 150.0], 10.0, rgba(245, 158, 11, 20), rgba(245, 158, 11, 90));
     ui.text([rx + 18.0, 126.0, rw - 36.0, 114.0], err_msg, 13.0, false, (251, 191, 36), TextAlign::Left).wrap = true;
     ui.secondary_btn(ControlId::SecondaryAction, [rx + rw - 240.0, 408.0, 106.0, 40.0], "关闭");

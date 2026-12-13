@@ -212,13 +212,24 @@ if (-not $SkipBuild) {
         $cargoVendorCmd = " --config `"source.crates-io.replace-with='vendored-sources'`" --config `"source.vendored-sources.directory='$vendorNorm'`""
     }
 
-    Invoke-Step "构建 Rust Release (miaopic-ffi + miaopic-plugin-sidecar + miaopic-installer)" {
+    Invoke-Step "构建 Rust Release (miaopic-ffi + miaopic-plugin-sidecar + 精简 miaopic-installer stub + dev-tools 打包器)" {
         # 通过 vcvars64.bat 初始化 link.exe 与 rc.exe，确保 VS 2026 / 受限环境下均可正常链接并嵌入安装器图标清单
         $cargoCmd = "set VSLANG=1033 && call `"$($vs.VcVars)`" && cd /d `"$V3Root`" && cargo build --release -p miaopic-ffi -p miaopic-plugin-sidecar -p miaopic-installer$cargoVendorCmd"
         & cmd.exe /c $cargoCmd
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build --release 失败（退出码 $LASTEXITCODE）。"
         }
+        New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+        Copy-Item -Path (Join-Path $V3Root "target\release\miaopic-installer.exe") -Destination (Join-Path $OutDir "miaopic-installer-stub.exe") -Force
+
+        # 启用 dev-tools 特性单独构建打包器/预览截图工具，使随安装包分发的 stub 与卸载程序零 png/walkdir 依赖
+        $packerCmd = "set VSLANG=1033 && call `"$($vs.VcVars)`" && cd /d `"$V3Root`" && cargo build --release -p miaopic-installer --features dev-tools$cargoVendorCmd"
+        & cmd.exe /c $packerCmd
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build --release -p miaopic-installer --features dev-tools 失败（退出码 $LASTEXITCODE）。"
+        }
+        Copy-Item -Path (Join-Path $V3Root "target\release\miaopic-installer.exe") -Destination (Join-Path $OutDir "miaopic-installer-packer.exe") -Force
+        Copy-Item -Path (Join-Path $OutDir "miaopic-installer-stub.exe") -Destination (Join-Path $V3Root "target\release\miaopic-installer.exe") -Force
     }
 
     Invoke-Step "构建 Qt 6 Release (windows-msvc-release / MiaoPic.exe)" {
@@ -234,9 +245,16 @@ if (-not $SkipBuild) {
 $AppExeSrc = Join-Path $V3Root "build\windows-msvc-release\apps\desktop-qt\MiaoPic.exe"
 $FfiDllSrc = Join-Path $V3Root "target\release\miaopic_ffi.dll"
 $SidecarExeSrc = Join-Path $V3Root "target\release\miaopic-plugin-sidecar.exe"
-$InstallerStub = Join-Path $V3Root "target\release\miaopic-installer.exe"
+$InstallerStub = Join-Path $OutDir "miaopic-installer-stub.exe"
+if (-not (Test-Path $InstallerStub)) {
+    $InstallerStub = Join-Path $V3Root "target\release\miaopic-installer.exe"
+}
+$InstallerPacker = Join-Path $OutDir "miaopic-installer-packer.exe"
+if (-not (Test-Path $InstallerPacker)) {
+    $InstallerPacker = $InstallerStub
+}
 
-foreach ($req in @($AppExeSrc, $FfiDllSrc, $SidecarExeSrc, $InstallerStub)) {
+foreach ($req in @($AppExeSrc, $FfiDllSrc, $SidecarExeSrc, $InstallerStub, $InstallerPacker)) {
     if (-not (Test-Path $req)) {
         throw "缺少必需构建产物：$req"
     }
@@ -395,6 +413,11 @@ Invoke-Step "运行 windeployqt 并按需裁剪最小 Qt 6 运行时" {
 }
 
 Invoke-Step "执行 GPL-3.0 发版合规三件套与暂存区违禁文件终审" {
+    # 严禁将仅用于开发/单测夹具的 miaopic_codec_reference.dll 打包进生产 staging / codecs-l3/
+    $devRefHit = Get-ChildItem -Path $StageDir -Recurse -File -Filter "miaopic_codec_reference.dll" -ErrorAction SilentlyContinue
+    if ($null -ne $devRefHit) {
+        throw "发版暂存区禁止携带开发测试夹具 miaopic_codec_reference.dll：$($devRefHit.FullName)"
+    }
     & (Join-Path $ScriptDir "audit-gpl3-licenses.ps1") -StageDir $StageDir
     if ($LASTEXITCODE -ne 0) {
         throw "发版暂存区 GPL-3.0 合规终审未通过，已阻断打包！"
@@ -409,7 +432,7 @@ Invoke-Step "封装单文件自绘安装包 (miaopic-installer --pack)" {
     if (Test-Path $SetupExe) {
         Remove-Item -Force $SetupExe
     }
-    $proc = Start-Process -FilePath $InstallerStub -ArgumentList @("--pack", "`"$StageDir`"", "`"$SetupExe`"") -Wait -PassThru
+    $proc = Start-Process -FilePath $InstallerPacker -ArgumentList @("--pack", "`"$StageDir`"", "`"$SetupExe`"", "--stub", "`"$InstallerStub`"") -Wait -PassThru
     $packLog = [System.IO.Path]::ChangeExtension($SetupExe, ".pack.txt")
     if (Test-Path $packLog) {
         Write-Host "  打包日志: $(Get-Content $packLog -Raw)"
@@ -419,7 +442,7 @@ Invoke-Step "封装单文件自绘安装包 (miaopic-installer --pack)" {
     }
 
     # 生成 4 张高分安装界面预览图供视觉验收
-    $prevProc = Start-Process -FilePath $InstallerStub -ArgumentList @("--preview-screenshots", "`"$PreviewDir`"") -Wait -PassThru
+    $prevProc = Start-Process -FilePath $InstallerPacker -ArgumentList @("--preview-screenshots", "`"$PreviewDir`"") -Wait -PassThru
     if ($prevProc.ExitCode -ne 0) {
         Write-Warning "生成安装器预览截图失败（退出码 $($prevProc.ExitCode)），跳过。"
     }

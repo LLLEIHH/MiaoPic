@@ -372,32 +372,46 @@ impl ColorCore {
         &self,
         embedded_icc: Option<&[u8]>,
     ) -> Result<Arc<Transform8BitExecutor>, String> {
+        self.resolve_cmyk8_to_srgb_transform_flagged(embedded_icc).map(|(t, _)| t)
+    }
+
+    pub(crate) fn resolve_cmyk8_to_srgb_transform_flagged(
+        &self,
+        embedded_icc: Option<&[u8]>,
+    ) -> Result<(Arc<Transform8BitExecutor>, bool), String> {
         if let Some(prof) = embedded_icc
             .filter(|b| !b.is_empty())
             .and_then(|b| ColorProfile::new_from_slice(b).ok())
             .filter(|p| p.color_space == DataColorSpace::Cmyk)
         {
             if let Ok(t) = prof.create_transform_8bit(Layout::Rgba, &self.srgb_profile, Layout::Rgb, transform::cmyk_transform_options()) {
-                return Ok(t);
+                return Ok((t, true));
             }
         }
-        Ok(Arc::clone(&self.cmyk.read().t8_srgb))
+        Ok((Arc::clone(&self.cmyk.read().t8_srgb), false))
     }
 
     pub fn resolve_cmyk16_to_srgb_transform(
         &self,
         embedded_icc: Option<&[u8]>,
     ) -> Result<Arc<Transform16BitExecutor>, String> {
+        self.resolve_cmyk16_to_srgb_transform_flagged(embedded_icc).map(|(t, _)| t)
+    }
+
+    pub(crate) fn resolve_cmyk16_to_srgb_transform_flagged(
+        &self,
+        embedded_icc: Option<&[u8]>,
+    ) -> Result<(Arc<Transform16BitExecutor>, bool), String> {
         if let Some(prof) = embedded_icc
             .filter(|b| !b.is_empty())
             .and_then(|b| ColorProfile::new_from_slice(b).ok())
             .filter(|p| p.color_space == DataColorSpace::Cmyk)
         {
             if let Ok(t) = prof.create_transform_16bit(Layout::Rgba, &self.srgb_profile, Layout::Rgb, transform::cmyk_transform_options()) {
-                return Ok(t);
+                return Ok((t, true));
             }
         }
-        Ok(Arc::clone(&self.cmyk.read().t16_srgb))
+        Ok((Arc::clone(&self.cmyk.read().t16_srgb), false))
     }
 
     /// 轨 B 专用：创建 `CMYK f32 [0..1] → Linear Display P3 f32` 变换（优先内嵌 ICC，否则回退活动 CMYK 配置）。
@@ -451,16 +465,110 @@ impl ColorCore {
         Ok((t, label))
     }
 
-    /// 识别标准非线性 sRGB ICC（用于零计算直通短路）。
+    /// 严格识别标准非线性 sRGB ICC（用于零计算直通短路，绝不误判含 `"sRGB"` 字样的显示器校准配置如 `"Dell U2723QE sRGB Mode"`）。
     pub fn is_identity_srgb_icc(icc: &[u8]) -> bool {
         let Some(desc) = hdr::extract_icc_description_ascii(icc) else { return false };
-        let lower = desc.to_ascii_lowercase();
-        let is_srgb = lower.contains("srgb") || lower.contains("iec61966-2.1");
-        let wide_or_hdr = ["p3", "adobe", "prophoto", "2020", "2100", "linear", "pq", "hlg", "scrgb"]
+        if !is_standard_srgb_description(&desc) {
+            return false;
+        }
+        let Ok(prof) = ColorProfile::new_from_slice(icc) else {
+            // 仅含合法头部与标准 sRGB desc 标签的极简桩 Profile：以严格名称匹配放行
+            return true;
+        };
+        if prof.color_space != DataColorSpace::Rgb || !prof.is_matrix_shaper() {
+            return false;
+        }
+        if prof.lut_a_to_b_perceptual.is_some()
+            || prof.lut_a_to_b_colorimetric.is_some()
+            || prof.lut_a_to_b_saturation.is_some()
+        {
+            return false;
+        }
+        if let Some(cicp) = prof.cicp {
+            if cicp.color_primaries != moxcms::CicpColorPrimaries::Bt709
+                || !matches!(
+                    cicp.transfer_characteristics,
+                    moxcms::TransferCharacteristics::Srgb
+                        | moxcms::TransferCharacteristics::Bt709
+                        | moxcms::TransferCharacteristics::Unspecified
+                )
+            {
+                return false;
+            }
+        }
+        let srgb = ColorProfile::new_srgb();
+        let dr = (prof.red_colorant.x - srgb.red_colorant.x).abs()
+            + (prof.red_colorant.y - srgb.red_colorant.y).abs()
+            + (prof.red_colorant.z - srgb.red_colorant.z).abs();
+        let dg = (prof.green_colorant.x - srgb.green_colorant.x).abs()
+            + (prof.green_colorant.y - srgb.green_colorant.y).abs()
+            + (prof.green_colorant.z - srgb.green_colorant.z).abs();
+        let db = (prof.blue_colorant.x - srgb.blue_colorant.x).abs()
+            + (prof.blue_colorant.y - srgb.blue_colorant.y).abs()
+            + (prof.blue_colorant.z - srgb.blue_colorant.z).abs();
+        if dr + dg + db > 0.025 {
+            return false;
+        }
+        // 4 点色彩恒等抽检（防止白点或自定义 Gamma 曲线偏移的显示器配置文件冒充标准 sRGB）
+        let Ok(t) = prof.create_transform_8bit(
+            Layout::Rgb,
+            &srgb,
+            Layout::Rgb,
+            transform::rgb_transform_options(false),
+        ) else {
+            return false;
+        };
+        let probe_in: [u8; 12] = [0, 0, 0, 64, 128, 192, 180, 90, 45, 255, 255, 255];
+        let mut probe_out = [0u8; 12];
+        if t.transform(&probe_in, &mut probe_out).is_err() {
+            return false;
+        }
+        probe_in
             .iter()
-            .any(|k| lower.contains(k));
-        is_srgb && !wide_or_hdr
+            .zip(probe_out.iter())
+            .all(|(&a, &b)| a.abs_diff(b) <= 2)
     }
+}
+
+fn is_standard_srgb_description(desc: &str) -> bool {
+    let norm = desc.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+    if matches!(
+        norm.as_str(),
+        "srgb"
+            | "srgb iec61966-2.1"
+            | "srgb iec61966-2-1"
+            | "srgb built-in"
+            | "srgb color space profile"
+            | "srgb colour space profile"
+            | "srgb2014"
+            | "srgb v2"
+            | "srgb v4"
+            | "srgb_v4_icc_preference"
+            | "iec 61966-2.1 default rgb colour space - srgb"
+            | "iec 61966-2-1 default rgb colour space - srgb"
+            | "rt_srgb"
+            | "rtv4_srgb"
+            | "gimp built-in srgb"
+            | "skia srgb"
+            | "lcms srgb"
+            | "c2"
+    ) {
+        return true;
+    }
+    let starts_standard = norm.starts_with("srgb iec61966")
+        || norm.starts_with("srgb v2")
+        || norm.starts_with("srgb v4")
+        || norm.starts_with("srgb2014");
+    let has_disallowed = [
+        "mode", "monitor", "display", "calibrated", "custom", "wide", "p3", "adobe", "prophoto",
+        "2020", "2100", "linear", "pq", "hlg", "scrgb", "gamma",
+    ]
+    .iter()
+    .any(|k| norm.contains(k));
+    starts_standard && !has_disallowed
 }
 
 /// 将 FFI 渲染意图枚举码映射为 `moxcms::RenderingIntent`（`0 = Perceptual`, `1 = RelativeColorimetric`）。

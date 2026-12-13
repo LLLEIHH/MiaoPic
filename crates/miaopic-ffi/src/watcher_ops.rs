@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use miaopic_core::db::roots::{self, RootMode};
 use miaopic_core::db::{pool, sync_safety};
-use miaopic_core::watcher::{apply_changes, ChangeCallback, WatchEvent, Watcher, WatcherConfig};
+use miaopic_core::watcher::{
+    apply_changes_pooled, ChangeCallback, WatchEvent, Watcher, WatcherConfig,
+};
 use serde::Serialize;
 
 use crate::error::MiaoFfiResult;
@@ -108,13 +110,10 @@ fn start_one_watcher(
             }
             let (mut created, mut restored, mut marked_offline, mut applied) = (0, 0, 0, false);
             if !sync_safety::is_read_only_for(&db_owned) && db_owned.exists() {
-                let _ = pool::with_rw(&db_owned, |db| {
-                    if let Ok(out) = apply_changes(db.conn_mut(), &root_id_owned, &root_path_owned, &ev.changes) {
-                        (created, restored, marked_offline, applied) =
-                            (out.created, out.restored, out.marked_offline, out.changed());
-                    }
-                    Ok(())
-                });
+                if let Ok(out) = apply_changes_pooled(&db_owned, &root_id_owned, &root_path_owned, &ev.changes) {
+                    (created, restored, marked_offline, applied) =
+                        (out.created, out.restored, out.marked_offline, out.changed());
+                }
             }
             if shutting_down.load(Ordering::SeqCst) {
                 return;

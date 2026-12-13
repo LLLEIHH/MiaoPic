@@ -35,7 +35,6 @@ class AppShellController : public QObject {
     Q_PROPERTY(double sidebarWidth READ sidebarWidth WRITE setSidebarWidth NOTIFY sidebarChanged)
     Q_PROPERTY(bool sidebarCollapsed READ sidebarCollapsed WRITE setSidebarCollapsed NOTIFY sidebarChanged)
     Q_PROPERTY(bool dockPinned READ dockPinned WRITE setDockPinned NOTIFY dockPinnedChanged)
-    Q_PROPERTY(bool altHeld READ altHeld NOTIFY altHeldChanged)
     Q_PROPERTY(bool inspectorOpen READ inspectorOpen WRITE setInspectorOpen NOTIFY inspectorOpenChanged)
     Q_PROPERTY(bool inspectorPinned READ inspectorPinned WRITE setInspectorPinned NOTIFY inspectorPinnedChanged)
     Q_PROPERTY(bool showCardMeta READ showCardMeta WRITE setShowCardMeta NOTIFY showCardMetaChanged)
@@ -168,7 +167,6 @@ public:
     [[nodiscard]] double sidebarWidth() const noexcept { return m_sidebarWidth; }
     [[nodiscard]] bool sidebarCollapsed() const noexcept { return m_sidebarCollapsed; }
     [[nodiscard]] bool dockPinned() const noexcept { return m_dockPinned; }
-    [[nodiscard]] bool altHeld() const noexcept { return m_altHeld; }
     [[nodiscard]] bool inspectorOpen() const noexcept { return m_inspectorOpen; }
     [[nodiscard]] bool inspectorPinned() const noexcept { return m_inspectorPinned; }
     [[nodiscard]] bool showCardMeta() const noexcept { return m_showCardMeta; }
@@ -221,7 +219,6 @@ public:
 signals:
     void sidebarChanged();
     void dockPinnedChanged();
-    void altHeldChanged();
     void inspectorOpenChanged();
     void inspectorPinnedChanged();
     void showCardMetaChanged();
@@ -265,7 +262,6 @@ private:
     void loadState();
     void scheduleSaveState();
     void syncPlatformTheme();
-    void setAltHeld(bool held);
     void blurActiveTextInput();
     void blurTextInputIfOutside(const QPointF& scenePos);
 
@@ -280,7 +276,6 @@ private:
     double m_sidebarWidth = kDefaultSidebarWidth;
     bool m_sidebarCollapsed = false;
     bool m_dockPinned = true;
-    bool m_altHeld = false;
     bool m_inspectorOpen = false;
     bool m_inspectorPinned = false;
     bool m_showCardMeta = true;

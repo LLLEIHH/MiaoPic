@@ -3,12 +3,29 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use crate::error::{MiaoError, MiaoResult};
 
 use super::thumb_policy::{quantize_disk_bucket, STANDARD_BUCKETS};
+
+/// `previews/` 磁盘缓存独立配额（512 MiB）与淘汰低水位（~410 MiB）。
+pub const DEFAULT_PREVIEW_QUOTA_BYTES: u64 = 512 * 1024 * 1024;
+pub const DEFAULT_PREVIEW_WATERMARK_BYTES: u64 = 410 * 1024 * 1024;
+const PREVIEW_EVICT_CHECK_INTERVAL_WRITES: u64 = 16;
+const PREVIEW_EVICT_CHECK_INTERVAL_BYTES: u64 = 16 * 1024 * 1024;
+
+static PREVIEW_WRITES_SINCE_CHECK: AtomicU64 = AtomicU64::new(0);
+static PREVIEW_BYTES_SINCE_CHECK: AtomicU64 = AtomicU64::new(0);
+static PREVIEW_EVICT_RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct PreviewEvictGuard;
+impl Drop for PreviewEvictGuard {
+    fn drop(&mut self) {
+        PREVIEW_EVICT_RUNNING.store(false, Ordering::Release);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheKind {
@@ -124,7 +141,64 @@ impl CacheStore {
     pub fn write(&self, kind: CacheKind, hash: &str, data: &[u8]) -> MiaoResult<PathBuf> {
         let target = self.path_for(kind, hash)?;
         atomic_write_file(&target, data, false)?;
+        if kind == CacheKind::Preview {
+            self.maybe_evict_previews(data.len() as u64);
+        }
         Ok(target)
+    }
+
+    /// 节流巡检 `previews/` 磁盘缓存：累计写入达到周期阈值时按最旧 mtime 淘汰至 ~410 MiB 水位。
+    pub fn maybe_evict_previews(&self, written_bytes: u64) {
+        let writes = PREVIEW_WRITES_SINCE_CHECK.fetch_add(1, Ordering::Relaxed) + 1;
+        let bytes = PREVIEW_BYTES_SINCE_CHECK.fetch_add(written_bytes, Ordering::Relaxed) + written_bytes;
+        if writes < PREVIEW_EVICT_CHECK_INTERVAL_WRITES && bytes < PREVIEW_EVICT_CHECK_INTERVAL_BYTES {
+            return;
+        }
+        if PREVIEW_EVICT_RUNNING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let _guard = PreviewEvictGuard;
+        PREVIEW_WRITES_SINCE_CHECK.store(0, Ordering::Relaxed);
+        PREVIEW_BYTES_SINCE_CHECK.store(0, Ordering::Relaxed);
+        let _ = self.evict_previews_to_quota(DEFAULT_PREVIEW_QUOTA_BYTES, DEFAULT_PREVIEW_WATERMARK_BYTES);
+    }
+
+    /// 对 `previews/` 目录执行独立 LRU（最旧 mtime 优先）配额淘汰：
+    /// 超过 `quota_bytes` 时依次删除最旧文件直至总字节降至 `watermark_bytes` 以下，返回 `(evicted_files, freed_bytes)`。
+    pub fn evict_previews_to_quota(&self, quota_bytes: u64, watermark_bytes: u64) -> MiaoResult<(u64, u64)> {
+        if quota_bytes == 0 {
+            return Ok((0, 0));
+        }
+        let dir = self.root.join(CacheKind::Preview.dir_name());
+        if !dir.is_dir() {
+            return Ok((0, 0));
+        }
+        let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+        let mut total_bytes: u64 = 0;
+        collect_evictable_files(&dir, &mut files, &mut total_bytes)?;
+        if total_bytes <= quota_bytes {
+            return Ok((0, 0));
+        }
+
+        let target = watermark_bytes.min(quota_bytes);
+        files.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+
+        let mut evicted_files: u64 = 0;
+        let mut freed_bytes: u64 = 0;
+        for (path, len, _) in files {
+            if total_bytes <= target {
+                break;
+            }
+            if remove_if_exists(&path).is_ok() {
+                total_bytes = total_bytes.saturating_sub(len);
+                evicted_files += 1;
+                freed_bytes = freed_bytes.saturating_add(len);
+            }
+        }
+        Ok((evicted_files, freed_bytes))
     }
 
     pub fn write_bucket_thumb(&self, bucket: u32, hash: &str, data: &[u8], overwrite: bool) -> MiaoResult<PathBuf> {
@@ -161,7 +235,7 @@ impl CacheStore {
 
 static PART_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// 并发安全的原子写盘（`.part` → `sync_data` → `rename`，支持 Windows 并发写竞态短重试）。
+/// 并发安全的原子写盘（`.part` → `rename`，可再生缓存跳过 `sync_data`/`FlushFileBuffers` 以免写放大，支持 Windows 并发写竞态短重试）。
 pub fn atomic_write_file(target: &Path, data: &[u8], overwrite: bool) -> MiaoResult<()> {
     if data.is_empty() {
         return Err(MiaoError::InvalidArgs("拒绝写入空缓存数据".into()));
@@ -188,8 +262,7 @@ pub fn atomic_write_file(target: &Path, data: &[u8], overwrite: bool) -> MiaoRes
     ));
     let write_res = (|| -> std::io::Result<()> {
         let mut f = fs::File::create(&part_path)?;
-        f.write_all(data)?;
-        f.sync_data()
+        f.write_all(data)
     })();
     if let Err(e) = write_res {
         let _ = fs::remove_file(&part_path);
@@ -248,6 +321,51 @@ pub fn shard_dirs(hash: &str) -> MiaoResult<(String, String)> {
         return Err(MiaoError::InvalidArgs(format!("缓存哈希含非法字符：{hash:?}")));
     }
     Ok((hash[0..2].to_string(), hash[2..4].to_string()))
+}
+
+fn collect_evictable_files(
+    dir: &Path,
+    out: &mut Vec<(PathBuf, u64, SystemTime)>,
+    total_bytes: &mut u64,
+) -> MiaoResult<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(it) => it,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(MiaoError::from(e)),
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(MiaoError::from(e)),
+        };
+        if meta.is_dir() {
+            collect_evictable_files(&path, out, total_bytes)?;
+        } else if meta.is_file() {
+            if entry.file_name().to_string_lossy().contains(".part") {
+                continue;
+            }
+            let len = meta.len();
+            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            *total_bytes = total_bytes.saturating_add(len);
+            out.push((path, len, mtime));
+        }
+    }
+    Ok(())
+}
+
+/// 仅读取 WebP 文件前 32 字节解析尺寸头与文件长度（零全量读盘，供后台预生成校验复用）。
+pub fn read_webp_header_dims_and_len(path: &Path) -> Option<(u32, u32, u64)> {
+    let mut f = fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len < 25 {
+        return None;
+    }
+    let mut head = [0u8; 32];
+    let n = f.read(&mut head).ok()?;
+    let (w, h) = super::router::webp_dimensions(&head[..n])?;
+    Some((w, h, len))
 }
 
 fn collect_stats(dir: &Path, stats: &mut CacheStats) -> MiaoResult<()> {

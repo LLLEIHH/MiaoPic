@@ -28,15 +28,12 @@ class HdrDisplayMonitor : public QObject, public QAbstractNativeEventFilter {
 
     Q_PROPERTY(bool hdrDisplayActive READ hdrDisplayActive NOTIFY displayStateChanged)
     Q_PROPERTY(float sdrWhiteLevelNits READ sdrWhiteLevelNits NOTIFY displayStateChanged)
-    Q_PROPERTY(float maxLuminanceNits READ maxLuminanceNits NOTIFY displayStateChanged)
     Q_PROPERTY(float sdrScale READ sdrScale NOTIFY displayStateChanged)
     Q_PROPERTY(float hdrHeadroom READ hdrHeadroom NOTIFY displayStateChanged)
     Q_PROPERTY(QString displayStatusLabel READ displayStatusLabel NOTIFY displayStateChanged)
     Q_PROPERTY(bool simulateSdr READ simulateSdr WRITE setSimulateSdr NOTIFY displayStateChanged)
     Q_PROPERTY(bool effectiveHdrOutput READ effectiveHdrOutput NOTIFY displayStateChanged)
     Q_PROPERTY(QString displayIccPath READ displayIccPath NOTIFY displayStateChanged)
-    Q_PROPERTY(bool osColorManaged READ osColorManaged NOTIFY displayStateChanged)
-    Q_PROPERTY(int bitsPerChannel READ bitsPerChannel NOTIFY displayStateChanged)
 
 public:
     explicit HdrDisplayMonitor(QObject* parent);
@@ -83,6 +80,7 @@ private:
     QTimer m_debounceTimer;
     bool m_nativeFilterInstalled = false;
     bool m_pendingForceProbe = true;
+    bool m_hasProbedOnce = false;
     void* m_lastMonitor = nullptr;
 
     bool m_hdrDisplayActive = false;

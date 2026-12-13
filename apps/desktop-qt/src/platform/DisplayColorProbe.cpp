@@ -1,5 +1,6 @@
 #include "platform/DisplayColorProbe.h"
 
+#include <algorithm>
 #include <vector>
 
 #ifdef Q_OS_WIN
@@ -11,13 +12,10 @@
 
 namespace miaopic {
 
-DisplayColorProbeResult probeDisplayColorForNativeWindow(void* nativeWindowHandle) {
+DisplayColorProbeResult probeDisplayColorForMonitor(void* nativeMonitorHandle) {
     DisplayColorProbeResult out;
 #ifdef Q_OS_WIN
-    HWND hwnd = static_cast<HWND>(nativeWindowHandle);
-    HMONITOR hmon =
-        (hwnd != nullptr && IsWindow(hwnd)) ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
-                                            : nullptr;
+    auto hmon = static_cast<HMONITOR>(nativeMonitorHandle);
     if (hmon == nullptr) {
         const POINT origin{0, 0};
         hmon = MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
@@ -41,7 +39,7 @@ DisplayColorProbeResult probeDisplayColorForNativeWindow(void* nativeWindowHandl
         DeleteDC(hdc);
     }
 
-    // 2. 检测 Windows 11 自动色彩管理 (ACM) / 高级色彩（HDR）接管状态，防与软件 3D LUT 双重校准
+    // 2. 单次 QueryDisplayConfig 同时获取 ACM/HDR 接管态、通道位深与 SDR 白电平（避免重复遍历活动显示路径）
     UINT32 numPaths = 0, numModes = 0;
     if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &numPaths, &numModes) == ERROR_SUCCESS &&
         numPaths > 0) {
@@ -71,14 +69,39 @@ DisplayColorProbeResult probeDisplayColorForNativeWindow(void* nativeWindowHandl
                         out.bitsPerChannel = static_cast<int>(adv.bitsPerColorChannel);
                     }
                 }
+                DISPLAYCONFIG_SDR_WHITE_LEVEL whiteLevel{};
+                whiteLevel.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+                whiteLevel.header.size = sizeof(whiteLevel);
+                whiteLevel.header.adapterId = paths[i].targetInfo.adapterId;
+                whiteLevel.header.id = paths[i].targetInfo.id;
+                if (DisplayConfigGetDeviceInfo(&whiteLevel.header) == ERROR_SUCCESS &&
+                    whiteLevel.SDRWhiteLevel > 0) {
+                    out.sdrWhiteLevelNits = std::clamp(
+                        (static_cast<float>(whiteLevel.SDRWhiteLevel) * 80.0f) / 1000.0f, 80.0f,
+                        600.0f);
+                    out.hasSdrWhiteLevel = true;
+                }
                 break;
             }
         }
     }
 #else
-    Q_UNUSED(nativeWindowHandle);
+    Q_UNUSED(nativeMonitorHandle);
 #endif
     return out;
+}
+
+DisplayColorProbeResult probeDisplayColorForNativeWindow(void* nativeWindowHandle) {
+#ifdef Q_OS_WIN
+    HWND hwnd = static_cast<HWND>(nativeWindowHandle);
+    HMONITOR hmon =
+        (hwnd != nullptr && IsWindow(hwnd)) ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+                                            : nullptr;
+    return probeDisplayColorForMonitor(reinterpret_cast<void*>(hmon));
+#else
+    Q_UNUSED(nativeWindowHandle);
+    return {};
+#endif
 }
 
 }  // namespace miaopic

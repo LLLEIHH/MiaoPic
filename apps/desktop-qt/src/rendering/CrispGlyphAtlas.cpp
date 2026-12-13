@@ -6,6 +6,7 @@
 #include <QObject>
 #include <QPoint>
 #include <QQuickWindow>
+#include <QRunnable>
 #include <rhi/qrhi.h>
 
 #include <algorithm>
@@ -30,23 +31,62 @@ class CrispAtlasTexture final : public CrispAtlasTextureBase {
 public:
     explicit CrispAtlasTexture(CrispGlyphAtlas* atlas)
         : CrispAtlasTextureBase(QSGTexture::Nearest), m_atlas(atlas) {}
-    ~CrispAtlasTexture() override { releaseRhiResources(); }
+    ~CrispAtlasTexture() override {
+        // 析构若在非渲染线程触发（例如窗口已析构或退出阶段），严禁销毁 QRhiTexture
+        abandonRhiResources();
+    }
 
     QRhiTexture* rhiTexture() const override { return m_rhiTexture.get(); }
     QSize textureSize() const override { return m_size; }
+    [[nodiscard]] bool hasRhiResources() const noexcept {
+        return m_rhiTexture != nullptr || !m_retiredTextures.empty();
+    }
 
+    /// 仅在渲染线程调用：真正销毁本窗口持有的所有 QRhiTexture。
     void releaseRhiResources() {
         m_rhiTexture.reset();
         m_retiredTextures.clear();
-        m_commitFrame = m_uploadedGeneration = 0;
+        m_frameIndex = 0;
+        m_uploadedGeneration = 0;
         m_uploadedDirtyCursor = 0;
         m_size = {};
+    }
+
+    /// 仅清理 CPU 侧记账并放弃裸指针所有权，绝不在 GUI 线程或已销毁的 QRhi 上触发 delete。
+    void abandonRhiResources() noexcept {
+        [[maybe_unused]] QRhiTexture* detachedCurrent = m_rhiTexture.release();
+        for (auto& [retiredFrame, tex] : m_retiredTextures) {
+            Q_UNUSED(retiredFrame);
+            [[maybe_unused]] QRhiTexture* detachedRetired = tex.release();
+        }
+        m_retiredTextures.clear();
+        m_frameIndex = 0;
+        m_uploadedGeneration = 0;
+        m_uploadedDirtyCursor = 0;
+        m_size = {};
+    }
+
+    /// 仅在渲染线程每帧 beforeRendering 调用一次：递增真实帧计数并摘出已满 3 帧的过期纹理。
+    std::vector<std::unique_ptr<QRhiTexture>> advanceFrameAndTakeExpired() {
+        ++m_frameIndex;
+        std::vector<std::unique_ptr<QRhiTexture>> expired;
+        const uint64_t frame = m_frameIndex;
+        auto it = m_retiredTextures.begin();
+        while (it != m_retiredTextures.end()) {
+            if (frame >= it->first + 3u) {
+                expired.push_back(std::move(it->second));
+                it = m_retiredTextures.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        return expired;
     }
 
     void commitTextureOperations(QRhi* rhi, QRhiResourceUpdateBatch* resourceUpdates) override {
         if (m_atlas && rhi && resourceUpdates) {
             m_atlas->uploadToRhi(rhi, resourceUpdates, m_rhiTexture, m_retiredTextures,
-                                 m_commitFrame, m_size, m_uploadedGeneration, m_uploadedDirtyCursor);
+                                 m_frameIndex, m_size, m_uploadedGeneration, m_uploadedDirtyCursor);
         }
     }
 
@@ -54,7 +94,7 @@ private:
     CrispGlyphAtlas* m_atlas = nullptr;
     std::unique_ptr<QRhiTexture> m_rhiTexture;
     std::vector<std::pair<uint64_t, std::unique_ptr<QRhiTexture>>> m_retiredTextures;
-    uint64_t m_commitFrame = 0;
+    uint64_t m_frameIndex = 0;
     QSize m_size;
     uint64_t m_uploadedGeneration = 0;
     size_t m_uploadedDirtyCursor = 0;
@@ -74,6 +114,32 @@ public:
 private:
     CrispAtlasTexture* m_primary = nullptr;
 };
+
+namespace {
+
+/// 渲染线程安全清理任务：仅在 run()（渲染线程）中销毁 QRhiTexture；若未执行即析构则只放弃句柄。
+class CrispAtlasRenderCleanupJob final : public QRunnable {
+public:
+    CrispAtlasRenderCleanupJob(std::unique_ptr<CrispAtlasLinearProxy> linear,
+                               std::unique_ptr<CrispAtlasTexture> nearest)
+        : m_linear(std::move(linear)), m_nearest(std::move(nearest)) {}
+
+    ~CrispAtlasRenderCleanupJob() override {
+        if (m_nearest) m_nearest->abandonRhiResources();
+    }
+
+    void run() override {
+        if (m_nearest) m_nearest->releaseRhiResources();
+        m_linear.reset();
+        m_nearest.reset();
+    }
+
+private:
+    std::unique_ptr<CrispAtlasLinearProxy> m_linear;
+    std::unique_ptr<CrispAtlasTexture> m_nearest;
+};
+
+}  // namespace
 
 CrispGlyphAtlas& CrispGlyphAtlas::instance() {
     static CrispGlyphAtlas s_atlas;
@@ -97,9 +163,11 @@ void CrispGlyphAtlas::disconnectAllWindowsOnQuit() {
         QMutexLocker locker(&m_windowsMutex);
         for (auto& [win, entry] : m_windows) {
             Q_UNUSED(win);
+            if (entry.beforeRenderConn) conns.push_back(entry.beforeRenderConn);
             if (entry.invalidatedConn) conns.push_back(entry.invalidatedConn);
             if (entry.destroyedConn) conns.push_back(entry.destroyedConn);
-            if (entry.nearest) entry.nearest->releaseRhiResources();
+            // 退出阶段运行在主线程且 QRhi 可能已销毁：严禁调用 releaseRhiResources()
+            if (entry.nearest) entry.nearest->abandonRhiResources();
         }
         drained = std::move(m_windows);
     }
@@ -280,17 +348,22 @@ QSGTexture* CrispGlyphAtlas::textureForWindow(QQuickWindow* window,
     }
     if (newlyInserted) {
         // 在锁外连接 Qt 信号，避免与 Qt 内部 SignalSlotLock 形成跨线程锁序反转
+        auto brConn = QObject::connect(
+            window, &QQuickWindow::beforeRendering, window,
+            [this, window]() { advanceWindowFrame(window); }, Qt::DirectConnection);
         auto invConn = QObject::connect(
             window, &QQuickWindow::sceneGraphInvalidated, window,
             [this, window]() { releaseWindow(window, true); }, Qt::DirectConnection);
         auto dstConn = QObject::connect(window, &QObject::destroyed, window,
-                                        [this, window]() { releaseWindow(window, false); });
+                                        [this, window]() { cleanupDestroyedWindow(window); });
         QMutexLocker locker(&m_windowsMutex);
         if (auto it = m_windows.find(window); it != m_windows.end()) {
+            it->second.beforeRenderConn = brConn;
             it->second.invalidatedConn = invConn;
             it->second.destroyedConn = dstConn;
         } else {
             locker.unlock();
+            QObject::disconnect(brConn);
             QObject::disconnect(invConn);
             QObject::disconnect(dstConn);
         }
@@ -298,16 +371,26 @@ QSGTexture* CrispGlyphAtlas::textureForWindow(QQuickWindow* window,
     return result;
 }
 
+void CrispGlyphAtlas::advanceWindowFrame(QQuickWindow* window) {
+    std::vector<std::unique_ptr<QRhiTexture>> expired;
+    {
+        QMutexLocker locker(&m_windowsMutex);
+        const auto it = m_windows.find(window);
+        if (it == m_windows.end() || !it->second.nearest) return;
+        expired = it->second.nearest->advanceFrameAndTakeExpired();
+    }
+    // expired 在锁外于渲染线程自动析构，安全释放满 3 帧的旧 QRhiTexture
+}
+
 void CrispGlyphAtlas::uploadToRhi(
     QRhi* rhi, QRhiResourceUpdateBatch* updates, std::unique_ptr<QRhiTexture>& textureSlot,
     std::vector<std::pair<uint64_t, std::unique_ptr<QRhiTexture>>>& retiredTextures,
-    uint64_t& commitFrame, QSize& uploadedSize, uint64_t& uploadedGeneration,
+    uint64_t currentFrame, QSize& uploadedSize, uint64_t& uploadedGeneration,
     size_t& uploadedDirtyCursor) const {
     if (!rhi || !updates) return;
-    ++commitFrame;
     retiredTextures.erase(
         std::remove_if(retiredTextures.begin(), retiredTextures.end(),
-                       [commitFrame](const auto& p) { return commitFrame >= p.first + 3u; }),
+                       [currentFrame](const auto& p) { return currentFrame >= p.first + 3u; }),
         retiredTextures.end());
 
     // 在 m_atlasMutex 锁内一次性快照连续行带 [minY, maxY)，绝不在持锁状态调用 QRhi API
@@ -361,7 +444,7 @@ void CrispGlyphAtlas::uploadToRhi(
         std::unique_ptr<QRhiTexture> nextTex(
             rhi->newTexture(QRhiTexture::R8, targetSize, 1, QRhiTexture::Flags{}));
         if (!nextTex || !nextTex->create()) return;
-        if (textureSlot) retiredTextures.emplace_back(commitFrame, std::move(textureSlot));
+        if (textureSlot) retiredTextures.emplace_back(currentFrame, std::move(textureSlot));
         textureSlot = std::move(nextTex);
         uploadedSize = targetSize;
         uploadedGeneration = nextGen;
@@ -375,6 +458,22 @@ void CrispGlyphAtlas::uploadToRhi(
     uploadedDirtyCursor = nextCursor;
 }
 
+void CrispGlyphAtlas::cleanupDestroyedWindow(QQuickWindow* window) {
+    WindowEntry entry;
+    {
+        QMutexLocker locker(&m_windowsMutex);
+        const auto it = m_windows.find(window);
+        if (it == m_windows.end()) return;
+        entry = std::move(it->second);
+        m_windows.erase(it);
+    }
+    if (entry.beforeRenderConn) QObject::disconnect(entry.beforeRenderConn);
+    if (entry.invalidatedConn) QObject::disconnect(entry.invalidatedConn);
+    if (entry.destroyedConn) QObject::disconnect(entry.destroyedConn);
+    // window 正在 ~QObject 中，QQuickWindow 与 QRhi 均已销毁：仅释放 CPU 侧条目
+    if (entry.nearest) entry.nearest->abandonRhiResources();
+}
+
 void CrispGlyphAtlas::releaseWindow(QQuickWindow* window, bool onRenderThread) {
     WindowEntry entry;
     {
@@ -384,9 +483,22 @@ void CrispGlyphAtlas::releaseWindow(QQuickWindow* window, bool onRenderThread) {
         entry = std::move(it->second);
         m_windows.erase(it);
     }
+    if (entry.beforeRenderConn) QObject::disconnect(entry.beforeRenderConn);
     if (entry.invalidatedConn) QObject::disconnect(entry.invalidatedConn);
     if (entry.destroyedConn) QObject::disconnect(entry.destroyedConn);
-    if (entry.nearest && onRenderThread) entry.nearest->releaseRhiResources();
+    if (onRenderThread) {
+        if (entry.nearest) entry.nearest->releaseRhiResources();
+        return;
+    }
+    // 非渲染线程路径：若窗口仍在运行 Scene Graph，则投递到渲染线程安全销毁；否则仅放弃 RHI 句柄
+    if (entry.nearest && window && window->isSceneGraphInitialized()) {
+        window->scheduleRenderJob(
+            new CrispAtlasRenderCleanupJob(std::move(entry.linear), std::move(entry.nearest)),
+            QQuickWindow::BeforeSynchronizingStage);
+        if (window->isExposed()) window->update();
+        return;
+    }
+    if (entry.nearest) entry.nearest->abandonRhiResources();
 }
 
 }  // namespace miaopic

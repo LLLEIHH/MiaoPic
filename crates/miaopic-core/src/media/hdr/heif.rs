@@ -6,13 +6,15 @@
 //! - 非 Windows 或系统未安装 HEIF 扩展时返回友好提示，仍可由用户可选 L3 插件接管。
 
 use crate::error::{MiaoError, MiaoResult};
+#[cfg(windows)]
+use crate::media::decode::validate_decode_dims;
 use crate::media::decode::DecodedImage;
 
 #[cfg(windows)]
 use rayon::prelude::*;
 
 #[cfg(windows)]
-use super::avif::{rgba16_to_linear_scrgb, rgba8_to_linear_scrgb};
+use super::avif::{rgba16_to_linear_scrgb, rgba8_to_linear_scrgb, transform_rgba_chunks};
 #[cfg(windows)]
 use super::isobmff;
 #[cfg(windows)]
@@ -24,19 +26,38 @@ use super::{HdrLinearImage, ToneMapOperator};
 #[cfg(windows)]
 use super::{HdrKind, LinearColorSpace};
 
-/// 通过 Windows 系统 WIC 解码 HDR / 广色域 / 深色深 HEIF/HEIC 为线性 scRGB `RGBA16F`；
-/// 普通 8-bit sRGB 返回 `Ok(None)` 走轻量路径避免重复解码。
+#[cfg(windows)]
+fn wic_needs_isobmff_orient(w: u32, h: u32, probe: &isobmff::IsobmffProbe) -> bool {
+    if probe.rotation_quarter_turns == 0 && probe.mirror_axis.is_none() {
+        return false;
+    }
+    let rot_swaps = matches!(probe.rotation_quarter_turns, 1 | 3);
+    if rot_swaps && probe.width > 0 && probe.height > 0 && probe.width != probe.height {
+        return w == probe.width && h == probe.height;
+    }
+    true
+}
+
+/// 通过 Windows 系统 WIC 解码真 HDR（PQ/HLG/Linear）HEIF/HEIC 为线性 scRGB `RGBA16F`；
+/// 无真 HDR 传输曲线的 SDR 基图（含未解 Gain Map）返回 `Ok(None)` 走 SDR + 广色域 ICC 路径，避免 BT.2390 误压高光。
 #[cfg(windows)]
 pub fn decode_heif_hdr(bytes: &[u8]) -> MiaoResult<Option<HdrLinearImage>> {
     let probe = isobmff::probe_isobmff(bytes);
+    if probe.width > 0 && probe.height > 0 {
+        validate_decode_dims(probe.width, probe.height, "HEIF/HEIC")?;
+    }
     let cicp = probe.cicp.unwrap_or_else(|| Cicp::from_raw(1, 13, 1, true));
-    let is_wide_gamut = matches!(cicp.primaries, ColorPrimaries::DisplayP3 | ColorPrimaries::Bt2020);
-    if !cicp.is_hdr() && !probe.has_gain_map && !is_wide_gamut && probe.bit_depth > 0 && probe.bit_depth <= 8 {
+    if !cicp.is_hdr() {
         return Ok(None);
     }
 
     let (width, height, rgba16f, bit_depth) = match super::jxr::wic::decode_wic_rgba16(bytes) {
         Ok((w, h, samples16)) => {
+            let (w, h, samples16) = if wic_needs_isobmff_orient(w, h, &probe) {
+                transform_rgba_chunks(&samples16, w, h, probe.rotation_quarter_turns, probe.mirror_axis)
+            } else {
+                (w, h, samples16)
+            };
             let buf = rgba16_to_linear_scrgb(&samples16, w, h, cicp);
             (w, h, buf, if probe.bit_depth >= 10 { probe.bit_depth } else { 10 })
         }
@@ -46,30 +67,19 @@ pub fn decode_heif_hdr(bytes: &[u8]) -> MiaoResult<Option<HdrLinearImage>> {
                     "HEIF/HEIC 解码失败（请确认 Windows 已安装 HEIF/HEVC 图像扩展，或安装 L3 HEIF 插件）: {err16}"
                 ))
             })?;
+            let (w, h, rgba8) = if wic_needs_isobmff_orient(w, h, &probe) {
+                transform_rgba_chunks(&rgba8, w, h, probe.rotation_quarter_turns, probe.mirror_axis)
+            } else {
+                (w, h, rgba8)
+            };
             let buf = rgba8_to_linear_scrgb(&rgba8, w, h, cicp, probe.icc_profile.as_deref());
             (w, h, buf, if probe.bit_depth > 0 { probe.bit_depth } else { 8 })
         }
     };
 
-    let kind = if cicp.is_hdr() {
-        HdrKind::from_transfer(cicp.transfer)
-    } else if probe.has_gain_map {
-        HdrKind::GainMap
-    } else {
-        HdrKind::None
-    };
-    let max_nits = if kind.is_hdr() {
-        if probe.max_nits > 203.0 { probe.max_nits } else { 1000.0 }
-    } else {
-        203.0
-    };
-    let profile_label = if cicp.is_hdr() || is_wide_gamut {
-        format!("HEIF/HEIC ({})", cicp.profile_label())
-    } else if probe.icc_profile.is_some() {
-        "HEIF/HEIC (ICC)".to_string()
-    } else {
-        "HEIF/HEIC (sRGB)".to_string()
-    };
+    let kind = HdrKind::from_transfer(cicp.transfer);
+    let max_nits = if probe.max_nits > 203.0 { probe.max_nits } else { 1000.0 };
+    let profile_label = format!("HEIF/HEIC ({})", cicp.profile_label());
 
     Ok(Some(HdrLinearImage {
         width,
@@ -97,6 +107,9 @@ pub fn decode_heif_srgb8_with_icc(
     hdr_op: ToneMapOperator,
 ) -> MiaoResult<(DecodedImage, u32, u32, Option<Vec<u8>>)> {
     let probe = isobmff::probe_isobmff(bytes);
+    if probe.width > 0 && probe.height > 0 {
+        validate_decode_dims(probe.width, probe.height, "HEIF/HEIC")?;
+    }
     let cicp = probe.cicp.unwrap_or_else(|| Cicp::from_raw(1, 13, 1, true));
     if cicp.is_hdr() {
         let hdr_img = decode_heif_hdr(bytes)?
@@ -106,11 +119,16 @@ pub fn decode_heif_srgb8_with_icc(
         return Ok((sdr, nw, nh, None));
     }
 
-    let (w, h, mut rgba) = super::jxr::wic::decode_wic_rgba8(bytes).map_err(|err| {
+    let (w, h, rgba) = super::jxr::wic::decode_wic_rgba8(bytes).map_err(|err| {
         MiaoError::UnsupportedFormat(format!(
             "HEIF/HEIC 解码失败（请确认 Windows 已安装 HEIF/HEVC 图像扩展，或安装 L3 HEIF 插件）: {err}"
         ))
     })?;
+    let (w, h, mut rgba) = if wic_needs_isobmff_orient(w, h, &probe) {
+        transform_rgba_chunks(&rgba, w, h, probe.rotation_quarter_turns, probe.mirror_axis)
+    } else {
+        (w, h, rgba)
+    };
     let has_alpha = rgba.chunks_exact(4).any(|p| p[3] < 255);
 
     if probe.icc_profile.is_none() && matches!(cicp.primaries, ColorPrimaries::DisplayP3 | ColorPrimaries::Bt2020) {

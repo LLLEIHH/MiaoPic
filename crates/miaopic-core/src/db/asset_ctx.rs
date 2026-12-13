@@ -12,13 +12,13 @@ use rusqlite::{params, Connection};
 use crate::board::{self, BoardNodeType, BoardNodeUpsert, BoardPatch};
 use crate::db::asset_similar::compute_dhash64;
 use crate::db::util::{self, with_savepoint};
-use crate::db::{fractional, fts, ids, migrate::now_ms};
+use crate::db::{fractional, fts, ids, migrate::now_ms, pool};
 use crate::error::MiaoResult;
 use crate::media::cache::{content_hash_file, CacheKind, CacheStore};
 use crate::media::decode::DecodedImage;
 use crate::media::format::{self, MAGIC_PROBE_LEN};
 use crate::media::hdr;
-use crate::media::palette;
+use crate::media::palette::{self, PaletteColor};
 use crate::media::thumb_engine::{ThumbEngine, ThumbEngineConfig, ThumbRequest};
 use crate::media::thumb_scheduler::ThumbPriority;
 
@@ -60,11 +60,17 @@ fn sanitize_file_name(raw: &str) -> Result<String, &'static str> {
     if trimmed.is_empty() {
         return Err("文件名不能为空");
     }
+    if raw.ends_with(['.', ' ']) || trimmed.ends_with('.') {
+        return Err("文件名不能以点号或空格结尾");
+    }
     if trimmed.contains(['/', '\\', '\0']) || matches!(trimmed, "." | "..") {
         return Err("文件名不得包含路径分隔符或保留名");
     }
-    if trimmed.contains(['<', '>', ':', '"', '|', '?', '*']) {
+    if trimmed.contains(['<', '>', ':', '"', '|', '?', '*']) || trimmed.chars().any(char::is_control) {
         return Err("文件名包含系统非法字符");
+    }
+    if util::is_windows_reserved_name(trimmed) {
+        return Err("文件名不得使用系统保留设备名");
     }
     Ok(trimmed.to_string())
 }
@@ -197,24 +203,56 @@ pub fn rename_assets(
     Ok(RenameReport { renamed: items.len(), errors, items })
 }
 
-/// 强制重新读取磁盘原图，失效旧缓存并通过统一 `ThumbEngine` 单遍重建缩略图、尺寸、主色调与 64-bit dHash。
-pub fn refresh_asset_thumbs(
-    conn: &Connection,
-    cache_root: &Path,
-    asset_ids: &[String],
-) -> MiaoResult<RefreshThumbsReport> {
-    refresh_asset_thumbs_with_engine(conn, cache_root, None, asset_ids)
+struct RefreshTarget {
+    id: String,
+    abs_path: PathBuf,
+    old_hash: String,
 }
 
-/// 强制重建缩略图并复用已有 [`ThumbEngine`]（零重复解码、流式哈希）。
-pub fn refresh_asset_thumbs_with_engine(
-    conn: &Connection,
+struct ComputedRefreshUpdate {
+    id: String,
+    new_hash: String,
+    file_size: i64,
+    mtime_ms: i64,
+    nw: i64,
+    nh: i64,
+    aspect: f64,
+    color_mode: String,
+    bit_depth: i64,
+    icc_profile: Option<String>,
+    hdr_type: &'static str,
+    phash: Option<i64>,
+    colors: Vec<PaletteColor>,
+}
+
+fn load_refresh_targets(conn: &Connection, asset_ids: &[String]) -> MiaoResult<Vec<RefreshTarget>> {
+    let mut targets = Vec::with_capacity(asset_ids.len());
+    let mut stmt = conn.prepare_cached(
+        "SELECT r.root_path, a.rel_path, a.file_hash
+         FROM assets a JOIN library_roots r ON r.id = a.root_id WHERE a.id = ?1",
+    )?;
+    for aid in asset_ids {
+        let Ok((root_path, rel_path, old_hash)): rusqlite::Result<(String, String, String)> =
+            stmt.query_row([aid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        else {
+            continue;
+        };
+        targets.push(RefreshTarget {
+            id: aid.clone(),
+            abs_path: join_root_rel(&root_path, &rel_path),
+            old_hash,
+        });
+    }
+    Ok(targets)
+}
+
+fn compute_refresh_updates(
+    targets: &[RefreshTarget],
     cache_root: &Path,
     existing_engine: Option<&Arc<ThumbEngine>>,
-    asset_ids: &[String],
-) -> MiaoResult<RefreshThumbsReport> {
-    if asset_ids.is_empty() {
-        return Ok(RefreshThumbsReport { refreshed: 0, errors: Vec::new() });
+) -> MiaoResult<(Vec<ComputedRefreshUpdate>, Vec<String>)> {
+    if targets.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let (engine, owned_temp_engine) = match existing_engine {
@@ -225,23 +263,14 @@ pub fn refresh_asset_thumbs_with_engine(
     let cfg = engine.config_snapshot();
     let active_bucket = engine.active_bucket();
     let cancel = AtomicBool::new(false);
-    let now = now_ms();
-    let mut refreshed = 0usize;
+    let fallback_now = now_ms();
+    let mut updates = Vec::with_capacity(targets.len());
     let mut errors = Vec::new();
 
-    for aid in asset_ids {
-        let Ok((root_path, rel_path, old_hash)): rusqlite::Result<(String, String, String)> = conn
-            .prepare_cached(
-                "SELECT r.root_path, a.rel_path, a.file_hash
-                 FROM assets a JOIN library_roots r ON r.id = a.root_id WHERE a.id = ?1",
-            )?
-            .query_row([aid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        else {
-            continue;
-        };
-        let abs = join_root_rel(&root_path, &rel_path);
+    for target in targets {
+        let abs = &target.abs_path;
         // 64 KB 流式哈希 + 魔数探针（零整文件读入，百 MB PSD/PSB 峰值仅 64 KB）
-        let Ok((new_hash, file_size, probe_buf)) = content_hash_file(&abs, MAGIC_PROBE_LEN) else {
+        let Ok((new_hash, file_size, probe_buf)) = content_hash_file(abs, MAGIC_PROBE_LEN) else {
             errors.push(format!("{}: 文件不可读或已离线", abs.display()));
             continue;
         };
@@ -250,14 +279,17 @@ pub fn refresh_asset_thumbs_with_engine(
             continue;
         }
 
-        engine.invalidate_asset(aid);
-        for h in [old_hash.as_str(), new_hash.as_str()].into_iter().filter(|h| !h.is_empty()) {
+        engine.invalidate_asset(&target.id);
+        for h in [target.old_hash.as_str(), new_hash.as_str()]
+            .into_iter()
+            .filter(|h| !h.is_empty())
+        {
             let _ = cache.remove_all_thumbs_for_hash(h);
             let _ = cache.remove(CacheKind::Preview, h);
         }
 
         let req = ThumbRequest {
-            asset_id: aid.clone(),
+            asset_id: target.id.clone(),
             source_path: abs.clone(),
             known_file_hash: None,
             bucket: active_bucket,
@@ -274,27 +306,26 @@ pub fn refresh_asset_thumbs_with_engine(
         };
         let px = &out.pixels;
 
-        let mtime_ms = fs::metadata(&abs)
+        let mtime_ms = fs::metadata(abs)
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(now, |d| d.as_millis() as i64);
+            .map_or(fallback_now, |d| d.as_millis() as i64);
         let (nw, nh) = (px.natural_width as i64, px.natural_height as i64);
         let aspect = if nw > 0 && nh > 0 { nw as f64 / nh as f64 } else { 1.0 };
 
-        // 直接从刚生成的缩略图像素还原直通 RGBA 计算 dHash 与主色调（单遍解码）
-        let phash = unpremultiply_thumb_pixels(px.width, px.height, &px.rgba_premul)
-            .ok()
-            .map(|decoded| {
+        // 直接从刚生成的缩略图像素还原直通 RGBA 计算 dHash 与主色调（单遍解码，零 DB 锁）
+        let (phash, colors) = match unpremultiply_thumb_pixels(px.width, px.height, &px.rgba_premul) {
+            Ok(decoded) => {
                 let colors = palette::extract(&decoded);
-                if !colors.is_empty() {
-                    let _ = palette::store(conn, aid, &colors);
-                }
-                compute_dhash64(&decoded)
-            });
+                let ph = compute_dhash64(&decoded);
+                (Some(ph), colors)
+            }
+            Err(_) => (None, Vec::new()),
+        };
 
         let ext = abs.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        let hdr_meta = format::detect_format(&abs, &probe_buf)
+        let hdr_meta = format::detect_format(abs, &probe_buf)
             .ok()
             .and_then(|fmt| hdr::probe_hdr_metadata(fmt, &ext, &probe_buf));
         let hdr_type = match &hdr_meta {
@@ -306,33 +337,111 @@ pub fn refresh_asset_thumbs_with_engine(
             .map(|hm| hm.profile_label.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        conn.prepare_cached(
-            "UPDATE assets SET file_hash=?1, file_size=?2, mtime_ms=?3, natural_width=?4,
-             natural_height=?5, aspect_ratio=?6, color_mode=?7, bit_depth=?8,
-             icc_profile=COALESCE(?9, icc_profile),
-             hdr_type=?10, phash=?11, is_offline=0, updated_at=?12 WHERE id=?13",
-        )?
-        .execute(params![
+        updates.push(ComputedRefreshUpdate {
+            id: target.id.clone(),
             new_hash,
-            file_size as i64,
+            file_size: file_size as i64,
             mtime_ms,
             nw,
             nh,
             aspect,
-            px.color_mode,
-            i64::from(px.bit_depth),
+            color_mode: px.color_mode.clone(),
+            bit_depth: i64::from(px.bit_depth),
             icc_profile,
             hdr_type,
             phash,
-            now,
-            aid
-        ])?;
-        refreshed += 1;
+            colors,
+        });
     }
 
     if owned_temp_engine {
         engine.shutdown();
     }
+    Ok((updates, errors))
+}
+
+fn apply_refresh_updates(conn: &Connection, updates: &[ComputedRefreshUpdate]) -> MiaoResult<usize> {
+    let now = now_ms();
+    let mut stmt = conn.prepare_cached(
+        "UPDATE assets SET file_hash=?1, file_size=?2, mtime_ms=?3, natural_width=?4,
+         natural_height=?5, aspect_ratio=?6, color_mode=?7, bit_depth=?8,
+         icc_profile=COALESCE(?9, icc_profile),
+         hdr_type=?10, phash=?11, is_offline=0, updated_at=?12 WHERE id=?13",
+    )?;
+    for u in updates {
+        if !u.colors.is_empty() {
+            let _ = palette::store(conn, &u.id, &u.colors);
+        }
+        stmt.execute(params![
+            u.new_hash,
+            u.file_size,
+            u.mtime_ms,
+            u.nw,
+            u.nh,
+            u.aspect,
+            u.color_mode,
+            u.bit_depth,
+            u.icc_profile,
+            u.hdr_type,
+            u.phash,
+            now,
+            u.id
+        ])?;
+    }
+    Ok(updates.len())
+}
+
+/// 强制重新读取磁盘原图，失效旧缓存并通过统一 `ThumbEngine` 单遍重建缩略图、尺寸、主色调与 64-bit dHash。
+pub fn refresh_asset_thumbs(
+    conn: &Connection,
+    cache_root: &Path,
+    asset_ids: &[String],
+) -> MiaoResult<RefreshThumbsReport> {
+    refresh_asset_thumbs_with_engine(conn, cache_root, None, asset_ids)
+}
+
+/// 强制重建缩略图并复用已有 [`ThumbEngine`]（零重复解码、流式哈希、单事务批量写库）。
+pub fn refresh_asset_thumbs_with_engine(
+    conn: &Connection,
+    cache_root: &Path,
+    existing_engine: Option<&Arc<ThumbEngine>>,
+    asset_ids: &[String],
+) -> MiaoResult<RefreshThumbsReport> {
+    if asset_ids.is_empty() {
+        return Ok(RefreshThumbsReport { refreshed: 0, errors: Vec::new() });
+    }
+    let targets = load_refresh_targets(conn, asset_ids)?;
+    let (updates, errors) = compute_refresh_updates(&targets, cache_root, existing_engine)?;
+    let refreshed = if updates.is_empty() {
+        0
+    } else {
+        with_savepoint(conn, "sp_refresh_thumbs", || apply_refresh_updates(conn, &updates))?
+    };
+    Ok(RefreshThumbsReport { refreshed, errors })
+}
+
+/// 连接池版本：短 RO 读取路径 → 零 DB 锁哈希/解码/缩放/取色/dHash → 单次短 RW 事务批量落库。
+pub fn refresh_asset_thumbs_pooled(
+    db_path: &Path,
+    cache_root: &Path,
+    existing_engine: Option<&Arc<ThumbEngine>>,
+    asset_ids: &[String],
+) -> MiaoResult<RefreshThumbsReport> {
+    if asset_ids.is_empty() {
+        return Ok(RefreshThumbsReport { refreshed: 0, errors: Vec::new() });
+    }
+    let targets = pool::with_ro(db_path, |db| load_refresh_targets(db.conn(), asset_ids))?;
+    let (updates, errors) = compute_refresh_updates(&targets, cache_root, existing_engine)?;
+    let refreshed = if updates.is_empty() {
+        0
+    } else {
+        pool::with_rw(db_path, |db| {
+            let tx = db.conn_mut().transaction()?;
+            let n = apply_refresh_updates(&tx, &updates)?;
+            tx.commit()?;
+            Ok(n)
+        })?
+    };
     Ok(RefreshThumbsReport { refreshed, errors })
 }
 
@@ -363,18 +472,20 @@ pub fn append_assets_to_board(
     asset_ids: &[String],
 ) -> MiaoResult<AppendBoardReport> {
     let (meta, nodes) = board::load_board(conn, board_id)?;
-    let existing: HashSet<&str> = nodes.iter().filter_map(|n| n.asset_id.as_deref()).collect();
+    let mut seen: HashSet<&str> = nodes.iter().filter_map(|n| n.asset_id.as_deref()).collect();
     let mut max_right = 80.0_f64;
     let mut top_z = String::new();
-    for n in nodes.iter().filter(|n| n.parent_id.is_none()) {
-        max_right = max_right.max(n.x + n.width + 32.0);
+    for n in &nodes {
+        if n.parent_id.is_none() {
+            max_right = max_right.max(n.x + n.width + 32.0);
+        }
         if n.z_index > top_z {
             top_z = n.z_index.clone();
         }
     }
 
     let mut upserts = Vec::new();
-    for (i, aid) in asset_ids.iter().filter(|a| !existing.contains(a.as_str())).enumerate() {
+    for (i, aid) in asset_ids.iter().filter(|a| seen.insert(a.as_str())).enumerate() {
         let raw_ar: f64 = conn
             .prepare_cached("SELECT aspect_ratio FROM assets WHERE id = ?1")?
             .query_row([aid], |r| r.get(0))

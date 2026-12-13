@@ -61,10 +61,6 @@ pub fn extract_ultrahdr_primary_jpeg(bytes: &[u8]) -> Option<&[u8]> {
     bytes.get(..primary_end)
 }
 
-pub fn decode_ultrahdr_sdr_base(bytes: &[u8]) -> MiaoResult<DecodedImage> {
-    decode_ultrahdr_sdr_base_with_icc(bytes, false).map(|(img, _)| img)
-}
-
 pub fn decode_ultrahdr_sdr_base_with_icc(
     bytes: &[u8],
     extract_icc: bool,
@@ -148,8 +144,10 @@ pub fn decode_ultrahdr_linear_scaled(
         return Ok(None);
     };
     let primary_end = find_jpeg_eoi(bytes, false).unwrap_or(bytes.len());
+    let primary_slice = &bytes[..primary_end];
+    let orient = extract_exif_orientation(ImageFormat::Jpeg, primary_slice);
     let (base_res, gm_res) = rayon::join(
-        || decode_jpeg_to_rgba8_with_icc(&bytes[..primary_end], true),
+        || decode_jpeg_to_rgba8_with_icc(primary_slice, true),
         || decode_gain_map_jpeg(gm_bytes),
     );
     let (mut base, primary_icc) = base_res?;
@@ -211,6 +209,14 @@ pub fn decode_ultrahdr_linear_scaled(
         }
     });
 
+    let (rgba16f, out_w, out_h) = crate::media::decode::orient_interleaved(
+        rgba16f,
+        base.width,
+        base.height,
+        4,
+        orient,
+    );
+
     let max_boost = params.max_boost();
     let profile_label = if need_gamut_mat {
         format!("Ultra HDR Gain Map ({}, {max_boost:.1}x)", primary_primaries.label())
@@ -218,8 +224,8 @@ pub fn decode_ultrahdr_linear_scaled(
         format!("Ultra HDR Gain Map ({max_boost:.1}x)")
     };
     Ok(Some(HdrLinearImage {
-        width: base.width,
-        height: base.height,
+        width: out_w,
+        height: out_h,
         kind: HdrKind::GainMap,
         color_space: super::LinearColorSpace::ScRgb,
         rgba16f,

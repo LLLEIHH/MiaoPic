@@ -99,18 +99,6 @@ pub fn sync_node_fts(
     Ok(())
 }
 
-/// 删除单个节点的 FTS 行（须在 `DELETE FROM board_nodes` **之前**调用）。
-pub fn delete_node_fts(conn: &Connection, node_id: &str) -> MiaoResult<()> {
-    let rowid: Option<i64> = conn
-        .prepare_cached("SELECT rowid FROM board_nodes WHERE id = ?1")?
-        .query_row([node_id], |r| r.get(0))
-        .optional()?;
-    if let Some(id) = rowid {
-        delete_fts_rowid(conn, id)?;
-    }
-    Ok(())
-}
-
 /// 按 `(board_id, node_id)` 精确删除单个节点的 FTS 行，防止跨白板误删。
 pub fn delete_node_fts_in_board(conn: &Connection, board_id: &str, node_id: &str) -> MiaoResult<()> {
     let rowid: Option<i64> = conn
@@ -123,20 +111,39 @@ pub fn delete_node_fts_in_board(conn: &Connection, board_id: &str, node_id: &str
     Ok(())
 }
 
-/// 检查 `board_text_fts` 是否因 `VACUUM` 等导致 `rowid <-> node_id` 失配或孤儿行。
+/// 检查 `board_text_fts` 是否因 `VACUUM` 等导致首尾边界 `rowid <-> (node_id, board_id)` 失配或孤儿行（`O(log N)`）。
 pub fn needs_rebuild(conn: &Connection) -> MiaoResult<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM board_text_fts f
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM board_nodes n
-                 WHERE n.rowid = f.rowid AND n.id = f.node_id AND n.board_id = f.board_id
-             )
-             LIMIT 1
-         )",
-        [],
-        |r| r.get(0),
-    )?)
+    let fts_min: Option<(i64, String, String)> = conn
+        .query_row(
+            "SELECT rowid, node_id, board_id FROM board_text_fts ORDER BY rowid ASC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((min_rowid, min_nid, min_bid)) = fts_min else {
+        return Ok(false);
+    };
+    let check_matches = |rowid: i64, nid: &str, bid: &str| -> MiaoResult<bool> {
+        Ok(conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM board_nodes WHERE rowid = ?1 AND id = ?2 AND board_id = ?3)",
+            )?
+            .query_row(params![rowid, nid, bid], |r| r.get(0))?)
+    };
+    if !check_matches(min_rowid, &min_nid, &min_bid)? {
+        return Ok(true);
+    }
+    let fts_max: Option<(i64, String, String)> = conn
+        .query_row(
+            "SELECT rowid, node_id, board_id FROM board_text_fts ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((max_rowid, max_nid, max_bid)) = fts_max.filter(|(r, _, _)| *r != min_rowid) else {
+        return Ok(false);
+    };
+    Ok(!check_matches(max_rowid, &max_nid, &max_bid)?)
 }
 
 /// 删除整张白板的全部 FTS 行（须在 `DELETE FROM boards` **之前**调用）。

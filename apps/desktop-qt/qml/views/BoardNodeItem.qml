@@ -76,9 +76,18 @@ Item {
 
     // 渐进式三级互斥 LOD：400px 缩略图 -> 2560px 高清预览 -> 动态封顶 3072px 超清（全链路走 Rust FFI 色彩管理，零 Qt QImageReader 依赖）
     readonly property real screenMaxEdgePx: Math.max(nodeRoot.width, nodeRoot.height) * AppShellController.windowDpr
-    readonly property bool inViewport: nodeRoot.boardActive
-        && (nodeRoot.x + nodeRoot.width >= -64) && (nodeRoot.x <= nodeRoot.viewportWidth + 64)
-        && (nodeRoot.y + nodeRoot.height >= -64) && (nodeRoot.y <= nodeRoot.viewportHeight + 64)
+    readonly property bool inViewport: {
+        if (!nodeRoot.boardActive) return false
+        const rad = nodeRoot.nodeRotation * Math.PI / 180.0
+        const absCos = Math.abs(Math.cos(rad))
+        const absSin = Math.abs(Math.sin(rad))
+        const halfAabbW = (nodeRoot.width * absCos + nodeRoot.height * absSin) * 0.5
+        const halfAabbH = (nodeRoot.width * absSin + nodeRoot.height * absCos) * 0.5
+        const cx = nodeRoot.x + nodeRoot.width * 0.5
+        const cy = nodeRoot.y + nodeRoot.height * 0.5
+        return (cx + halfAabbW >= -64) && (cx - halfAabbW <= nodeRoot.viewportWidth + 64)
+            && (cy + halfAabbH >= -64) && (cy - halfAabbH <= nodeRoot.viewportHeight + 64)
+    }
     readonly property bool wantPreviewLod: nodeRoot.isPlainImage && nodeRoot.previewUrl.length > 0
         && nodeRoot.inViewport && nodeRoot.screenMaxEdgePx > 340
     readonly property bool wantUltraLod: nodeRoot.wantPreviewLod
@@ -144,7 +153,6 @@ Item {
             if (nodeRoot.locked) { dragged = false; return }
             lastGlobal = mapToGlobal(m.x, m.y)
             dragged = false
-            BoardController.beginTransform(dragArea.singleNodeOnly ? [nodeRoot.nodeId] : BoardController.selectedNodeIds)
         }
         onPositionChanged: (m) => {
             if (!pressed || LibraryController.readOnly || nodeRoot.locked) return
@@ -152,13 +160,27 @@ Item {
             const z = Math.max(0.1, nodeRoot.canvasZoom)
             const dxW = (cur.x - lastGlobal.x) / z, dyW = (cur.y - lastGlobal.y) / z
             if (Math.abs(dxW) > 0.01 || Math.abs(dyW) > 0.01) {
-                dragged = true
+                const targetIds = dragArea.singleNodeOnly ? [nodeRoot.nodeId] : BoardController.selectedNodeIds
+                if (!dragged) {
+                    dragged = true
+                    BoardController.beginTransform(targetIds)
+                }
                 lastGlobal = cur
-                BoardController.moveNodesInMemory(dragArea.singleNodeOnly ? [nodeRoot.nodeId] : BoardController.selectedNodeIds, dxW, dyW)
+                BoardController.moveNodesInMemory(targetIds, dxW, dyW)
             }
         }
-        onReleased: if (dragged) BoardController.finishTransform(true)
-        onCanceled: if (dragged) BoardController.finishTransform(false)
+        onReleased: {
+            if (dragged) {
+                dragged = false
+                BoardController.finishTransform(true)
+            }
+        }
+        onCanceled: {
+            if (dragged) {
+                dragged = false
+                BoardController.finishTransform(false)
+            }
+        }
         onDoubleClicked: if (dragArea.allowDoubleClickEdit && !nodeRoot.locked) nodeRoot.startEdit()
     }
 
@@ -494,10 +516,21 @@ Item {
 
                         MouseArea {
                             anchors { fill: parent; margins: handleWrap.isCorner ? -3 : 0 }
-                            cursorShape: handleWrap.modelData.cur
+                            cursorShape: {
+                                const rad = nodeRoot.nodeRotation * Math.PI / 180.0
+                                const rotatedQuarter = Math.abs(Math.sin(rad)) > 0.7071
+                                const baseCur = handleWrap.modelData.cur
+                                if (!rotatedQuarter) return baseCur
+                                if (baseCur === Qt.SizeHorCursor) return Qt.SizeVerCursor
+                                if (baseCur === Qt.SizeVerCursor) return Qt.SizeHorCursor
+                                if (baseCur === Qt.SizeFDiagCursor) return Qt.SizeBDiagCursor
+                                if (baseCur === Qt.SizeBDiagCursor) return Qt.SizeFDiagCursor
+                                return baseCur
+                            }
                             property point startGlobal: Qt.point(0, 0)
                             property real startWx: 0; property real startWy: 0; property real startW: 200; property real startH: 200
                             property bool lockAspect: false
+                            property bool resized: false
 
                             onPressed: (m) => {
                                 const z = Math.max(0.1, nodeRoot.canvasZoom)
@@ -507,15 +540,27 @@ Item {
                                 startWy = lockAspect ? (nodeRoot.worldY + nodeRoot.contentY / z) : nodeRoot.worldY
                                 startW = lockAspect ? (nodeRoot.contentW / z) : nodeRoot.worldWidth
                                 startH = lockAspect ? (nodeRoot.contentH / z) : nodeRoot.worldHeight
-                                BoardController.beginTransform([nodeRoot.nodeId])
+                                resized = false
                             }
                             onPositionChanged: (m) => {
                                 if (!pressed) return
                                 const cur = mapToGlobal(m.x, m.y), z = Math.max(0.1, nodeRoot.canvasZoom)
-                                const dx = (cur.x - startGlobal.x) / z, dy = (cur.y - startGlobal.y) / z
+                                const dxW = (cur.x - startGlobal.x) / z, dyW = (cur.y - startGlobal.y) / z
+                                if (Math.abs(dxW) <= 0.01 && Math.abs(dyW) <= 0.01) return
+                                if (!resized) {
+                                    resized = true
+                                    BoardController.beginTransform([nodeRoot.nodeId])
+                                }
+                                // 将世界增量逆旋转 -nodeRotation 到节点局部坐标轴
+                                const rad = nodeRoot.nodeRotation * Math.PI / 180.0
+                                const cosR = Math.cos(rad)
+                                const sinR = Math.sin(rad)
+                                const dx = dxW * cosR + dyW * sinR
+                                const dy = -dxW * sinR + dyW * cosR
+
                                 const minW = nodeRoot.isFrame ? 120 : 40, minH = nodeRoot.isFrame ? 80 : 40
                                 const d = handleWrap.dir
-                                let nx = startWx, ny = startWy, nw = startW, nh = startH
+                                let localX = 0, localY = 0, nw = startW, nh = startH
 
                                 if (lockAspect && startH > 0.001 && startW > 0.001) {
                                     const minScale = Math.max(minW / startW, minH / startH)
@@ -525,18 +570,36 @@ Item {
                                         ? Math.max(minScale, Math.abs(sw - 1) >= Math.abs(sh - 1) ? sw : sh)
                                         : Math.max(minScale, (d === "e" || d === "w") ? sw : sh)
                                     nw = startW * scale; nh = startH * scale
-                                    nx = d.indexOf("w") >= 0 ? (startWx + startW - nw) : ((d === "n" || d === "s") ? (startWx + (startW - nw) * 0.5) : startWx)
-                                    ny = d.indexOf("n") >= 0 ? (startWy + startH - nh) : ((d === "e" || d === "w") ? (startWy + (startH - nh) * 0.5) : startWy)
+                                    localX = d.indexOf("w") >= 0 ? (startW - nw) : ((d === "n" || d === "s") ? ((startW - nw) * 0.5) : 0)
+                                    localY = d.indexOf("n") >= 0 ? (startH - nh) : ((d === "e" || d === "w") ? ((startH - nh) * 0.5) : 0)
                                 } else {
                                     if (d.indexOf("e") >= 0) nw = Math.max(minW, startW + dx)
                                     if (d.indexOf("s") >= 0) nh = Math.max(minH, startH + dy)
-                                    if (d.indexOf("w") >= 0) { nw = Math.max(minW, startW - dx); nx = startWx + (startW - nw) }
-                                    if (d.indexOf("n") >= 0) { nh = Math.max(minH, startH - dy); ny = startWy + (startH - nh) }
+                                    if (d.indexOf("w") >= 0) { nw = Math.max(minW, startW - dx); localX = startW - nw }
+                                    if (d.indexOf("n") >= 0) { nh = Math.max(minH, startH - dy); localY = startH - nh }
                                 }
+
+                                // 旋转锚点补偿：将局部中心偏移再正旋转 +nodeRotation 回世界坐标，确保对角/对边严格锚定不动
+                                const dLocalCx = (localX + nw * 0.5) - startW * 0.5
+                                const dLocalCy = (localY + nh * 0.5) - startH * 0.5
+                                const newCx = (startWx + startW * 0.5) + (dLocalCx * cosR - dLocalCy * sinR)
+                                const newCy = (startWy + startH * 0.5) + (dLocalCx * sinR + dLocalCy * cosR)
+                                const nx = newCx - nw * 0.5
+                                const ny = newCy - nh * 0.5
                                 BoardController.setNodeRectInMemory(nodeRoot.nodeId, nx, ny, nw, nh)
                             }
-                            onReleased: BoardController.finishTransform(false)
-                            onCanceled: BoardController.finishTransform(false)
+                            onReleased: {
+                                if (resized) {
+                                    resized = false
+                                    BoardController.finishTransform(false)
+                                }
+                            }
+                            onCanceled: {
+                                if (resized) {
+                                    resized = false
+                                    BoardController.finishTransform(false)
+                                }
+                            }
                         }
                     }
                 }

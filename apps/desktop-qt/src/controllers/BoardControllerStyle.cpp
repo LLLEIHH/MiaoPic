@@ -114,7 +114,7 @@ bool BoardController::applyTextStylePatchInMemory(const QStringList& nodeIds,
         if (id.isEmpty() || seen.contains(id)) continue;
         seen.insert(id);
         const int idx = findNodeIndex(id);
-        if (idx < 0) continue;
+        if (idx < 0 || isNodeEffectivelyLocked(id)) continue;
         BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
         if (n.nodeType != QStringLiteral("text")) continue;
 
@@ -190,7 +190,8 @@ QHash<QString, BoardNodeItemData> BoardController::snapshotTextNodes(
     QHash<QString, BoardNodeItemData> snap;
     for (const QString& id : nodeIds) {
         const int idx = findNodeIndex(id);
-        if (idx >= 0 && m_nodes[static_cast<size_t>(idx)].nodeType == QStringLiteral("text")) {
+        if (idx >= 0 && m_nodes[static_cast<size_t>(idx)].nodeType == QStringLiteral("text") &&
+            !isNodeEffectivelyLocked(id)) {
             snap.insert(id, m_nodes[static_cast<size_t>(idx)]);
         }
     }
@@ -259,6 +260,17 @@ void BoardController::updateTextStyle(const QStringList& nodeIds, const QVariant
     }
     if (!m_styleBefore.isEmpty()) commitStyleEdit();
     const auto beforeMap = snapshotTextNodes(nodeIds);
+    if (beforeMap.isEmpty()) {
+        for (const QString& id : nodeIds) {
+            const int idx = findNodeIndex(id);
+            if (idx >= 0 && m_nodes[static_cast<size_t>(idx)].nodeType == QStringLiteral("text") &&
+                isNodeEffectivelyLocked(id)) {
+                showToast(QStringLiteral("所选文字节点已锁定，无法修改样式"), QStringLiteral("info"));
+                break;
+            }
+        }
+        return;
+    }
     if (!applyTextStylePatchInMemory(nodeIds, stylePatch)) return;
     commitStyleDiff(beforeMap, true);
 }
@@ -279,6 +291,7 @@ void BoardController::resetTextStyle(const QStringList& nodeIds) {
     BoardUndoEntry u;
     QVector<int> affected;
     QSet<QString> seen;
+    int lockedSkipped = 0;
     for (const QString& id : nodeIds) {
         if (id.isEmpty() || seen.contains(id)) continue;
         seen.insert(id);
@@ -286,6 +299,10 @@ void BoardController::resetTextStyle(const QStringList& nodeIds) {
         if (idx < 0) continue;
         BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
         if (n.nodeType != QStringLiteral("text")) continue;
+        if (isNodeEffectivelyLocked(id)) {
+            ++lockedSkipped;
+            continue;
+        }
 
         QJsonObject obj = JsonUtil::parseObject(n.propsJson);
         for (const QString& key : kStyleKeys) obj.remove(key);
@@ -303,6 +320,8 @@ void BoardController::resetTextStyle(const QStringList& nodeIds) {
         pushUndo(std::move(u));
         patchNodesStyleInPlace(affected);
         flushDirtyPatch();
+    } else if (lockedSkipped > 0) {
+        showToast(QStringLiteral("所选文字节点已锁定，无法重置样式"), QStringLiteral("info"));
     }
 }
 

@@ -18,8 +18,34 @@ Item {
     property int hoverBridgeHeight: 10
     property color tintColor: Theme.glassHud
     property bool enableBackdropBlur: true
+    property int internalEpoch: 0
 
     default property alias content: bodyCol.data
+
+    Component.onCompleted: if (popRoot.open) popRoot.internalEpoch += 1
+    onOpenChanged: {
+        if (popRoot.open) {
+            popRoot.internalEpoch += 1
+            openSettleTimer.restart()
+        } else {
+            openSettleTimer.stop()
+        }
+    }
+    onWidthChanged: if (popRoot.open) popRoot.internalEpoch += 1
+    onHeightChanged: if (popRoot.open) popRoot.internalEpoch += 1
+
+    Timer {
+        id: openSettleTimer
+        interval: Theme.animFast + 20
+        repeat: false
+        onTriggered: if (popRoot.open) popRoot.internalEpoch += 1
+    }
+
+    Connections {
+        target: AppShellController
+        function onThemeChanged(): void { if (popRoot.open) popRoot.internalEpoch += 1 }
+        function onAccentPresetChanged(): void { if (popRoot.open) popRoot.internalEpoch += 1 }
+    }
 
     implicitWidth: popRoot.popoverWidth
     implicitHeight: card.implicitHeight + popRoot.hoverBridgeHeight
@@ -45,7 +71,8 @@ Item {
             anchors.fill: parent
             enableBackdropBlur: popRoot.enableBackdropBlur
             backdropSource: popRoot.backdropSource
-            captureEpoch: popRoot.captureEpoch
+            liveBackdrop: false
+            captureEpoch: popRoot.captureEpoch + popRoot.internalEpoch
             tintColor: popRoot.tintColor
             borderColor: Theme.borderHud
             cornerRadius: popRoot.cornerRadius

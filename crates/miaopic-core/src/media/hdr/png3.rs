@@ -1,16 +1,68 @@
 //! PNG 3rd Edition（`cICP` / `mDCV` / `cLLI` + 16-bit / HDR ICC）纯 Rust 探测与解码。
 
 use std::io::Cursor;
+use std::sync::OnceLock;
 
 use rayon::prelude::*;
 
 use crate::error::{MiaoError, MiaoResult};
+use crate::media::decode::{extract_exif_orientation, orient_interleaved};
+use crate::media::format::ImageFormat;
 
 use super::math::{
     linearize_transfer, mul_mat3, pq_u16_to_scrgb_lut, primaries_to_rec709_matrix, write_f16_rgba,
-    Cicp, TransferFunction, MAT3_IDENTITY,
+    Cicp, ColorPrimaries, TransferFunction, MAT3_IDENTITY,
 };
 use super::{HdrKind, HdrLinearImage, HdrMetadata};
+
+/// 为无 `iCCP` 块但携带广色域 SDR `cICP`（Display P3 / BT.2020 + 非 HDR 传输曲线）的 PNG 3rd Edition 合成 ICC。
+pub(crate) fn cicp_wide_gamut_icc(info: &png::Info<'_>) -> Option<Vec<u8>> {
+    let cp = info.coding_independent_code_points?;
+    let cicp = Cicp::from_raw(
+        cp.color_primaries,
+        cp.transfer_function,
+        cp.matrix_coefficients,
+        cp.is_video_full_range_image,
+    );
+    if cicp.is_hdr() {
+        return None;
+    }
+    match cicp.primaries {
+        ColorPrimaries::DisplayP3 => {
+            static P3_ICC: OnceLock<Vec<u8>> = OnceLock::new();
+            let bytes = P3_ICC.get_or_init(|| {
+                moxcms::ColorProfile::new_display_p3().encode().unwrap_or_default()
+            });
+            (!bytes.is_empty()).then(|| bytes.clone())
+        }
+        ColorPrimaries::Bt2020 => {
+            static BT2020_SRGB_ICC: OnceLock<Vec<u8>> = OnceLock::new();
+            static BT2020_REC_ICC: OnceLock<Vec<u8>> = OnceLock::new();
+            let bytes = if cicp.transfer == TransferFunction::Srgb {
+                BT2020_SRGB_ICC.get_or_init(|| {
+                    let mut prof = moxcms::ColorProfile::new_bt2020();
+                    let srgb = moxcms::ColorProfile::new_srgb();
+                    prof.red_trc = srgb.red_trc.clone();
+                    prof.green_trc = srgb.green_trc.clone();
+                    prof.blue_trc = srgb.blue_trc.clone();
+                    prof.cicp = None;
+                    prof.encode().unwrap_or_default()
+                })
+            } else {
+                BT2020_REC_ICC.get_or_init(|| {
+                    moxcms::ColorProfile::new_bt2020().encode().unwrap_or_default()
+                })
+            };
+            (!bytes.is_empty()).then(|| bytes.clone())
+        }
+        _ => None,
+    }
+}
+
+/// 直接复用已解析的 `png::Info` 判断是否为 HDR PNG 3rd Edition（避免重复 `read_info()`）。
+pub(crate) fn is_hdr_png_info(info: &png::Info<'_>) -> bool {
+    extract_cicp(info).is_some_and(|c| c.is_hdr())
+}
 
 /// 仅解析 PNG 头部与辅助块（不解压 IDAT），快速判断是否为 HDR PNG 3rd Edition。
 pub fn probe_png_hdr(bytes: &[u8]) -> Option<HdrMetadata> {
@@ -91,9 +143,12 @@ pub fn decode_png_hdr(bytes: &[u8]) -> MiaoResult<Option<HdrLinearImage>> {
             }
         });
 
+    let orient = extract_exif_orientation(ImageFormat::Png, bytes);
+    let (rgba16f, out_w, out_h) = orient_interleaved(rgba16f, width, height, 4, orient);
+
     Ok(Some(HdrLinearImage {
-        width,
-        height,
+        width: out_w,
+        height: out_h,
         kind,
         color_space: super::LinearColorSpace::ScRgb,
         rgba16f,

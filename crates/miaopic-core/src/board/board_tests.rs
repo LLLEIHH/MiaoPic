@@ -457,3 +457,107 @@ fn board_patch_geometry_only_skips_fts_rewrite_and_keeps_rowid_aligned() {
         .unwrap();
     assert_eq!(remain, 0);
 }
+
+#[test]
+fn commit_patch_toposorts_deep_nested_frames_and_lifts_orphaned_children_on_frame_delete() {
+    let (mut db, _tmp) = open_db();
+    let meta = create_board(db.conn(), "嵌套画板测试", None, None).unwrap();
+
+    // 1) 逆序传入 3 级嵌套 Frame + 叶子节点，验证 Kahn 拓扑排序严格先父后子落库
+    commit_patch(
+        db.conn_mut(),
+        &meta.id,
+        &BoardPatch {
+            upserts: vec![
+                BoardNodeUpsert {
+                    id: "leaf".into(),
+                    parent_id: Some(Some("f3".into())),
+                    node_type: Some(BoardNodeType::Text),
+                    x: Some(5.0),
+                    y: Some(6.0),
+                    ..Default::default()
+                },
+                BoardNodeUpsert {
+                    id: "f3".into(),
+                    parent_id: Some(Some("f2".into())),
+                    node_type: Some(BoardNodeType::Frame),
+                    x: Some(30.0),
+                    y: Some(40.0),
+                    ..Default::default()
+                },
+                BoardNodeUpsert {
+                    id: "f2".into(),
+                    parent_id: Some(Some("f1".into())),
+                    node_type: Some(BoardNodeType::Frame),
+                    x: Some(20.0),
+                    y: Some(25.0),
+                    ..Default::default()
+                },
+                BoardNodeUpsert {
+                    id: "f1".into(),
+                    parent_id: Some(None),
+                    node_type: Some(BoardNodeType::Frame),
+                    x: Some(100.0),
+                    y: Some(200.0),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 2) 仅删除中间层 f3（不删 leaf 且不在 upserts 中重挂 leaf）：
+    // leaf 原世界坐标为 (100+20+30+5, 200+25+40+6) = (155, 271)，删除 f3 后应提升到该世界坐标而非瞬移到 (5, 6)
+    commit_patch(
+        db.conn_mut(),
+        &meta.id,
+        &BoardPatch {
+            delete_ids: vec!["f3".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let (_, nodes) = load_board(db.conn(), &meta.id).unwrap();
+    let leaf = nodes.iter().find(|n| n.id == "leaf").expect("leaf 必须存活");
+    assert_eq!(leaf.parent_id, None);
+    assert!((leaf.x - 155.0).abs() < 1e-6, "leaf.x 应提升至世界坐标 155，实际: {}", leaf.x);
+    assert!((leaf.y - 271.0).abs() < 1e-6, "leaf.y 应提升至世界坐标 271，实际: {}", leaf.y);
+}
+
+#[test]
+fn export_mboard_deduplicates_missing_assets() {
+    let (mut db, tmp) = open_db();
+    let asset_id = seed_asset(db.conn(), tmp.path(), "gone_img");
+    // 删除磁盘文件模拟离线丢失
+    fs::remove_file(tmp.path().join("gone_img.png")).unwrap();
+
+    let meta = create_board(db.conn(), "缺图去重", None, None).unwrap();
+    commit_patch(
+        db.conn_mut(),
+        &meta.id,
+        &BoardPatch {
+            upserts: vec![
+                BoardNodeUpsert {
+                    id: "n1".into(),
+                    node_type: Some(BoardNodeType::Image),
+                    asset_id: Some(Some(asset_id.clone())),
+                    ..Default::default()
+                },
+                BoardNodeUpsert {
+                    id: "n2".into(),
+                    node_type: Some(BoardNodeType::Image),
+                    asset_id: Some(Some(asset_id)),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let out = tmp.path().join("dedup_missing.mboard");
+    let res = export_mboard(db.conn(), &meta.id, &out, true).unwrap();
+    assert_eq!(res.missing_assets, vec!["gone_img.png".to_string()]);
+}

@@ -65,6 +65,13 @@ void SyncController::initialize(EngineController* engineCtrl, LibraryController*
         connect(m_library, &LibraryController::lockConflictChanged, this, [this]() {
             if (m_library != nullptr && !m_library->lockConflictOpen()) updateAutoSyncTimerState();
         });
+        connect(m_library, &LibraryController::libraryOpenFailed, this,
+                [this](const QString&, bool isLockConflict, const QString&) {
+                    if (!isLockConflict) {
+                        m_pending = {};
+                        updateAutoSyncTimerState();
+                    }
+                });
         if (m_library->libraryOpen()) onLibraryStateUpdated();
     }
 }
@@ -123,6 +130,8 @@ void SyncController::onLibraryStateUpdated() {
     if (curKey != m_lastSyncedDbKey) {
         const QString prevKey = m_lastSyncedDbKey;
         m_lastSyncedDbKey = curKey;
+        m_lastStatusRefreshedDbKey.clear();
+        m_lastStatusRefreshedEpoch = 0;
         ++m_libraryGen;
         ++m_statusSeq;
         setSyncing(false);
@@ -160,7 +169,10 @@ void SyncController::onLibraryStateUpdated() {
     recordRecentLibrary(dbPath, matchesPending ? m_pending.name : m_library->libraryName(),
                         isPendingNas ? m_pending.nasRoot : QString(), isPendingNas);
 
+    const uint64_t curEpoch = m_library->libraryEpoch();
     if (matchesPending) {
+        m_lastStatusRefreshedDbKey = curKey;
+        m_lastStatusRefreshedEpoch = curEpoch;
         const PendingCreate p = std::exchange(m_pending, PendingCreate{});
         if (p.kind == PendingCreate::Managed) {
             ensureManagedRoot(p.name);
@@ -171,7 +183,11 @@ void SyncController::onLibraryStateUpdated() {
         }
         return;
     }
-    refreshSyncStatus();
+    if (m_lastStatusRefreshedDbKey != curKey || m_lastStatusRefreshedEpoch != curEpoch) {
+        m_lastStatusRefreshedDbKey = curKey;
+        m_lastStatusRefreshedEpoch = curEpoch;
+        refreshSyncStatus();
+    }
 }
 
 void SyncController::switchLibrary(const QString& dbPath) {
@@ -181,8 +197,13 @@ void SyncController::switchLibrary(const QString& dbPath) {
 
     if (m_library->libraryOpen() &&
         AppPaths::canonicalPathKey(normalized) == AppPaths::canonicalPathKey(currentDbPath())) {
+        m_pending = {};
         showToast(QStringLiteral("已在当前素材库中"), QStringLiteral("info"));
         return;
+    }
+    if (m_pending.kind != PendingCreate::None &&
+        AppPaths::canonicalPathKey(m_pending.dbPath) != AppPaths::canonicalPathKey(normalized)) {
+        m_pending = {};
     }
     if (m_board != nullptr) m_board->flushDirtyPatchSync();
     ++m_libraryGen;

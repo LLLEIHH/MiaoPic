@@ -14,7 +14,7 @@ crate-type = ["cdylib"]
 miaopic-core = { path = "../miaopic-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 
 [build-dependencies]
 cbindgen = "0.28"

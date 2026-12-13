@@ -30,6 +30,14 @@ void ImportController::initialize(EngineController* engineCtrl, LibraryControlle
         connect(m_libraryCtrl, &LibraryController::libraryAboutToSwitch, this, [this]() {
             cancelPendingIndexedImport();
             m_checkingDups = false;
+            if (m_importing) {
+                cancelImport();
+                m_importing = false;
+                m_taskId.clear();
+                m_importStatus = QStringLiteral("cancelled");
+                m_barVisible = false;
+                emit progressChanged();
+            }
         });
         syncDefaultMode();
     }
@@ -62,7 +70,6 @@ void ImportController::beginImportProgress(const QString& initialLabel) {
     m_duplicateCount = 0;
     m_currentFile = initialLabel;
     m_lastSummary.clear();
-    m_recentErrors.clear();
     emit progressChanged();
 }
 
@@ -79,10 +86,12 @@ void ImportController::failImportTask(const QString& toastPrefix, const FfiCallR
 template <typename SubmitFn, typename OkFn>
 void ImportController::submitImportTask(const QString& initialLabel, const QString& errPrefix,
                                         SubmitFn&& submitFn, OkFn&& onOk) {
+    const uint64_t epoch = m_libraryCtrl != nullptr ? m_libraryCtrl->libraryEpoch() : 0;
     beginImportProgress(initialLabel);
     const FfiCallResult submit = FfiAsync::submit(
         m_engineCtrl->dispatcher(), this, std::forward<SubmitFn>(submitFn),
-        [this, errPrefix, ok = std::forward<OkFn>(onOk)](const FfiCallResult& res) mutable {
+        [this, epoch, errPrefix, ok = std::forward<OkFn>(onOk)](const FfiCallResult& res) mutable {
+            if (m_libraryCtrl != nullptr && m_libraryCtrl->libraryEpoch() != epoch) return;
             if (!res.isOk()) {
                 failImportTask(errPrefix, res);
                 return;
@@ -91,7 +100,10 @@ void ImportController::submitImportTask(const QString& initialLabel, const QStri
             m_taskId.clear();
             ok(JsonUtil::parseObject(res.payloadJsonUtf8));
         },
-        [this](const FfiCallResult& sub) { failImportTask({}, sub); });
+        [this, epoch](const FfiCallResult& sub) {
+            if (m_libraryCtrl != nullptr && m_libraryCtrl->libraryEpoch() != epoch) return;
+            failImportTask({}, sub);
+        });
     if (submit.isOk()) {
         m_taskId =
             JsonUtil::parseObject(submit.payloadJsonUtf8).value(QStringLiteral("taskId")).toString();
@@ -208,8 +220,9 @@ void ImportController::importPaths(const QStringList& paths, const QString& mode
                 }
                 startBatchImport(cleanPaths, effectiveMode, effectiveFolder, false, {});
             },
-            [this, cleanPaths, effectiveMode, effectiveFolder](const FfiCallResult&) {
+            [this, epoch, cleanPaths, effectiveMode, effectiveFolder](const FfiCallResult&) {
                 m_checkingDups = false;
+                if (m_libraryCtrl == nullptr || m_libraryCtrl->libraryEpoch() != epoch) return;
                 startBatchImport(cleanPaths, effectiveMode, effectiveFolder, false, {});
             },
             m_libraryCtrl->currentDbPath().toUtf8().constData(),
@@ -241,6 +254,10 @@ void ImportController::cancelPendingIndexedImport() {
 void ImportController::importFolderAt(const QString& dirOrUrl, const QString& parentFolderId,
                                       const QString& mode) {
     if (!ensureWritableLibrary()) return;
+    if (m_checkingDups) {
+        showToast(QStringLiteral("当前已有导入任务在进行中，请稍候"), QStringLiteral("info"));
+        return;
+    }
     const QString localDir = AppPaths::toNativeLocalPath(dirOrUrl);
     if (localDir.isEmpty()) return;
     const QString cleanParent = parentFolderId.trimmed();
@@ -347,7 +364,6 @@ void ImportController::handleProgressOnGui(const QByteArray& payloadJsonUtf8) {
     m_duplicateCount = obj.value(QStringLiteral("duplicates")).toInt();
     m_currentFile = obj.value(QStringLiteral("currentFile")).toString();
     m_importStatus = obj.value(QStringLiteral("status")).toString(m_importStatus);
-    m_recentErrors = JsonUtil::toStringList(obj.value(QStringLiteral("errors")).toArray());
     emit progressChanged();
 }
 
@@ -361,7 +377,7 @@ bool ImportController::ensureWritableLibrary() {
         showToast(QStringLiteral("当前素材库处于只读模式，禁止导入写入"), QStringLiteral("error"));
         return false;
     }
-    if (m_importing) {
+    if (m_importing || m_checkingDups) {
         showToast(QStringLiteral("当前已有导入任务正在执行"), QStringLiteral("info"));
         return false;
     }

@@ -1,6 +1,5 @@
 //! PSD 通道平面 → sRGB RGBA8（纯 Rust `moxcms`：CMYK 反相、16-bit 大端转换、缩略图前置平面降采样与 Rayon 并行）。
 
-use moxcms::RenderingIntent;
 use rayon::prelude::*;
 
 use crate::color_core::{self, ColorCore};
@@ -64,6 +63,30 @@ pub fn planes_to_srgb_rgba8_scaled(
     embedded_icc: Option<&[u8]>,
     target_edge: u32,
 ) -> Result<(Vec<u8>, usize, usize), ColorError> {
+    let (rgba, w, h, _) = planes_to_srgb_rgba8_scaled_with_icc_flag(
+        planes,
+        width,
+        height,
+        mode,
+        depth,
+        use_alpha,
+        embedded_icc,
+        target_edge,
+    )?;
+    Ok((rgba, w, h))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn planes_to_srgb_rgba8_scaled_with_icc_flag(
+    planes: &[Vec<u8>],
+    width: usize,
+    height: usize,
+    mode: PsdMode,
+    depth: u16,
+    use_alpha: bool,
+    embedded_icc: Option<&[u8]>,
+    target_edge: u32,
+) -> Result<(Vec<u8>, usize, usize, bool), ColorError> {
     let n = width
         .checked_mul(height)
         .ok_or_else(|| ColorError::Transform("像素数溢出".into()))?;
@@ -123,7 +146,7 @@ pub fn planes_to_srgb_rgba8_scaled(
     let a8 = |i: usize| alpha.map_or(255, |ap| ap[i]);
     let a16 = |i: usize| alpha.map_or(255, |ap| ap[i * 2]);
 
-    let rgba = match (mode, depth) {
+    let (rgba, used_embedded_icc) = match (mode, depth) {
         (PsdMode::Rgb, 8) => {
             let (rp, gp, bp) = (&work_planes[0], &work_planes[1], &work_planes[2]);
             let mut buf = fill_rgba_chunks(work_n, |i, out| {
@@ -132,10 +155,10 @@ pub fn planes_to_srgb_rgba8_scaled(
                 out[2] = bp[i];
                 out[3] = a8(i);
             });
-            if let Some(icc) = embedded_icc.filter(|b| !b.is_empty()) {
-                color_core::convert_rgba8_icc_to_srgb8_inplace(&mut buf, icc);
-            }
-            buf
+            let applied = embedded_icc
+                .filter(|b| !b.is_empty())
+                .is_some_and(|icc| color_core::convert_rgba8_icc_to_srgb8_inplace(&mut buf, icc));
+            (buf, applied)
         }
         (PsdMode::Rgb, 16) => {
             let (rp, gp, bp) = (&work_planes[0], &work_planes[1], &work_planes[2]);
@@ -156,8 +179,15 @@ pub fn planes_to_srgb_rgba8_scaled(
             } else {
                 pack(0, &mut rgb16);
             }
-            color_core::convert_rgb16_to_srgb8(&rgb16, work_n, embedded_icc, a16)
-                .map_err(ColorError::Transform)?
+            let applied = embedded_icc
+                .filter(|b| !b.is_empty() && !ColorCore::is_identity_srgb_icc(b))
+                .is_some_and(|icc| {
+                    moxcms::ColorProfile::new_from_slice(icc)
+                        .is_ok_and(|p| p.color_space == moxcms::DataColorSpace::Rgb)
+                });
+            let buf = color_core::convert_rgb16_to_srgb8(&rgb16, work_n, embedded_icc, a16)
+                .map_err(ColorError::Transform)?;
+            (buf, applied)
         }
         (PsdMode::Cmyk, 8) => {
             let (cp, mp, yp, kp) = (
@@ -166,11 +196,12 @@ pub fn planes_to_srgb_rgba8_scaled(
                 &work_planes[2],
                 &work_planes[3],
             );
-            let transform = ColorCore::global()
-                .resolve_cmyk8_to_srgb_transform(embedded_icc)
+            let (transform, applied) = ColorCore::global()
+                .resolve_cmyk8_to_srgb_transform_flagged(embedded_icc)
                 .map_err(ColorError::Transform)?;
             // PSD CMYK 反相存储（255 = 0% 油墨），送入 moxcms 前按位取反（等价 255 - v）
-            transform_cmyk8_planes(work_n, &transform, a8, |i| [!cp[i], !mp[i], !yp[i], !kp[i]])
+            let buf = transform_cmyk8_planes(work_n, &transform, a8, |i| [!cp[i], !mp[i], !yp[i], !kp[i]])?;
+            (buf, applied)
         }
         (PsdMode::Cmyk, 16) => {
             let (cp, mp, yp, kp) = (
@@ -179,11 +210,11 @@ pub fn planes_to_srgb_rgba8_scaled(
                 &work_planes[2],
                 &work_planes[3],
             );
-            let transform = ColorCore::global()
-                .resolve_cmyk16_to_srgb_transform(embedded_icc)
+            let (transform, applied) = ColorCore::global()
+                .resolve_cmyk16_to_srgb_transform_flagged(embedded_icc)
                 .map_err(ColorError::Transform)?;
             // 大端 u16 按位取反（等价 65535 - v）
-            transform_cmyk16_planes(work_n, &transform, a16, |i| {
+            let buf = transform_cmyk16_planes(work_n, &transform, a16, |i| {
                 let o = i * 2;
                 [
                     !u16::from_be_bytes([cp[o], cp[o + 1]]),
@@ -191,23 +222,26 @@ pub fn planes_to_srgb_rgba8_scaled(
                     !u16::from_be_bytes([yp[o], yp[o + 1]]),
                     !u16::from_be_bytes([kp[o], kp[o + 1]]),
                 ]
-            })
+            })?;
+            (buf, applied)
         }
         (PsdMode::Grayscale, 8) => {
             let gp = &work_planes[0];
-            fill_rgba_chunks(work_n, |i, out| {
+            let buf = fill_rgba_chunks(work_n, |i, out| {
                 let g = gp[i];
                 out[..3].fill(g);
                 out[3] = a8(i);
-            })
+            });
+            (buf, false)
         }
         (PsdMode::Grayscale, 16) => {
             let gp = &work_planes[0];
-            fill_rgba_chunks(work_n, |i, out| {
+            let buf = fill_rgba_chunks(work_n, |i, out| {
                 let g = gp[i * 2];
                 out[..3].fill(g);
                 out[3] = a16(i);
-            })
+            });
+            (buf, false)
         }
         (m, d) => {
             return Err(ColorError::Transform(format!(
@@ -216,7 +250,7 @@ pub fn planes_to_srgb_rgba8_scaled(
         }
     };
 
-    Ok((rgba, work_w, work_h))
+    Ok((rgba, work_w, work_h, used_embedded_icc))
 }
 
 fn fit_usize(w: usize, h: usize, max_edge: usize) -> (usize, usize) {
@@ -307,9 +341,9 @@ fn transform_cmyk8_planes(
     transform: &std::sync::Arc<moxcms::Transform8BitExecutor>,
     alpha_at: impl Fn(usize) -> u8 + Sync,
     pack_cmyk: impl Fn(usize) -> [u8; 4] + Sync,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, ColorError> {
     let mut rgba = vec![0u8; n * 4];
-    let run_chunk = |start: usize, dst_rgba: &mut [u8], src_buf: &mut Vec<u8>, rgb_buf: &mut Vec<u8>| {
+    let run_chunk = |start: usize, dst_rgba: &mut [u8], src_buf: &mut Vec<u8>, rgb_buf: &mut Vec<u8>| -> Result<(), ColorError> {
         let count = dst_rgba.len() / 4;
         src_buf.clear();
         src_buf.reserve(count * 4);
@@ -317,29 +351,31 @@ fn transform_cmyk8_planes(
             src_buf.extend_from_slice(&pack_cmyk(start + i));
         }
         rgb_buf.resize(count * 3, 0);
-        if transform.transform(src_buf, rgb_buf).is_ok() {
-            for (i, (px, rgb)) in dst_rgba
-                .chunks_exact_mut(4)
-                .zip(rgb_buf.chunks_exact(3))
-                .enumerate()
-            {
-                px[0] = rgb[0];
-                px[1] = rgb[1];
-                px[2] = rgb[2];
-                px[3] = alpha_at(start + i);
-            }
+        transform
+            .transform(src_buf, rgb_buf)
+            .map_err(|e| ColorError::Transform(format!("PSD CMYK8→sRGB 变换失败: {e:?}")))?;
+        for (i, (px, rgb)) in dst_rgba
+            .chunks_exact_mut(4)
+            .zip(rgb_buf.chunks_exact(3))
+            .enumerate()
+        {
+            px[0] = rgb[0];
+            px[1] = rgb[1];
+            px[2] = rgb[2];
+            px[3] = alpha_at(start + i);
         }
+        Ok(())
     };
     if n >= PAR_PIXEL_THRESHOLD {
-        rgba.par_chunks_mut(CHUNK_PX * 4).enumerate().for_each_init(
+        rgba.par_chunks_mut(CHUNK_PX * 4).enumerate().try_for_each_init(
             || (Vec::with_capacity(CHUNK_PX * 4), Vec::with_capacity(CHUNK_PX * 3)),
             |(s, d), (ci, dst)| run_chunk(ci * CHUNK_PX, dst, s, d),
-        );
+        )?;
     } else {
         let (mut s, mut d) = (Vec::with_capacity(n * 4), Vec::with_capacity(n * 3));
-        run_chunk(0, &mut rgba, &mut s, &mut d);
+        run_chunk(0, &mut rgba, &mut s, &mut d)?;
     }
-    rgba
+    Ok(rgba)
 }
 
 fn transform_cmyk16_planes(
@@ -347,10 +383,10 @@ fn transform_cmyk16_planes(
     transform: &std::sync::Arc<moxcms::Transform16BitExecutor>,
     alpha_at: impl Fn(usize) -> u8 + Sync,
     pack_cmyk: impl Fn(usize) -> [u16; 4] + Sync,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, ColorError> {
     let mut rgba = vec![0u8; n * 4];
     let run_chunk =
-        |start: usize, dst_rgba: &mut [u8], src_buf: &mut Vec<u16>, rgb_buf: &mut Vec<u16>| {
+        |start: usize, dst_rgba: &mut [u8], src_buf: &mut Vec<u16>, rgb_buf: &mut Vec<u16>| -> Result<(), ColorError> {
             let count = dst_rgba.len() / 4;
             src_buf.clear();
             src_buf.reserve(count * 4);
@@ -358,33 +394,31 @@ fn transform_cmyk16_planes(
                 src_buf.extend_from_slice(&pack_cmyk(start + i));
             }
             rgb_buf.resize(count * 3, 0);
-            if transform.transform(src_buf, rgb_buf).is_ok() {
-                for (i, (px, rgb)) in dst_rgba
-                    .chunks_exact_mut(4)
-                    .zip(rgb_buf.chunks_exact(3))
-                    .enumerate()
-                {
-                    px[0] = ((u32::from(rgb[0]) * 255 + 32_768) / 65_535) as u8;
-                    px[1] = ((u32::from(rgb[1]) * 255 + 32_768) / 65_535) as u8;
-                    px[2] = ((u32::from(rgb[2]) * 255 + 32_768) / 65_535) as u8;
-                    px[3] = alpha_at(start + i);
-                }
+            transform
+                .transform(src_buf, rgb_buf)
+                .map_err(|e| ColorError::Transform(format!("PSD CMYK16→sRGB 变换失败: {e:?}")))?;
+            for (i, (px, rgb)) in dst_rgba
+                .chunks_exact_mut(4)
+                .zip(rgb_buf.chunks_exact(3))
+                .enumerate()
+            {
+                px[0] = ((u32::from(rgb[0]) * 255 + 32_768) / 65_535) as u8;
+                px[1] = ((u32::from(rgb[1]) * 255 + 32_768) / 65_535) as u8;
+                px[2] = ((u32::from(rgb[2]) * 255 + 32_768) / 65_535) as u8;
+                px[3] = alpha_at(start + i);
             }
+            Ok(())
         };
     if n >= PAR_PIXEL_THRESHOLD {
-        rgba.par_chunks_mut(CHUNK_PX * 4).enumerate().for_each_init(
+        rgba.par_chunks_mut(CHUNK_PX * 4).enumerate().try_for_each_init(
             || (Vec::with_capacity(CHUNK_PX * 4), Vec::with_capacity(CHUNK_PX * 3)),
             |(s, d), (ci, dst)| run_chunk(ci * CHUNK_PX, dst, s, d),
-        );
+        )?;
     } else {
         let (mut s, mut d) = (Vec::with_capacity(n * 4), Vec::with_capacity(n * 3));
-        run_chunk(0, &mut rgba, &mut s, &mut d);
+        run_chunk(0, &mut rgba, &mut s, &mut d)?;
     }
-    rgba
-}
-
-pub fn default_intent() -> RenderingIntent {
-    RenderingIntent::Perceptual
+    Ok(rgba)
 }
 
 #[cfg(test)]
