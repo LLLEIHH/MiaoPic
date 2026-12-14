@@ -14,7 +14,7 @@
 [CmdletBinding()]
 param(
     [string]$SetupExe = "",
-    [int]$MaxInstallerMb = 45,
+    [int]$MaxInstallerMb = 50,
     [switch]$SkipRegistry
 )
 
@@ -64,6 +64,7 @@ try {
     $installedExe = Join-Path $installDir "MiaoPic.exe"
     $uninstallerExe = Join-Path $installDir "Uninstall MiaoPic.exe"
     $sidecarExe = Join-Path $installDir "miaopic-plugin-sidecar.exe"
+    $mcpExe = Join-Path $installDir "miaopic-mcp.exe"
     $pluginExif = Join-Path $installDir "plugins-official\miaopic.exif-ai-inspector\manifest.json"
     $shapesQmldir = Join-Path $installDir "qml\QtQuick\Shapes\qmldir"
     $shapesPlugin = Join-Path $installDir "qml\QtQuick\Shapes\qmlshapesplugin.dll"
@@ -74,7 +75,7 @@ try {
     $copyingFile = Join-Path $installDir "COPYING"
     $noticesFile = Join-Path $installDir "THIRD_PARTY_NOTICES.md"
 
-    foreach ($f in @($installedExe, $uninstallerExe, $sidecarExe, $pluginExif, $shapesQmldir, $shapesPlugin, $qsvgPlugin, $qt6SvgDll, $qtConf, $licenseFile, $copyingFile, $noticesFile)) {
+    foreach ($f in @($installedExe, $uninstallerExe, $sidecarExe, $mcpExe, $pluginExif, $shapesQmldir, $shapesPlugin, $qsvgPlugin, $qt6SvgDll, $qtConf, $licenseFile, $copyingFile, $noticesFile)) {
         if (-not (Test-Path -LiteralPath $f)) {
             throw "安装目录缺少必需文件：$f"
         }

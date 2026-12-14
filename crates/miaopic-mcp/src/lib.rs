@@ -5,6 +5,7 @@
 pub mod discovery;
 pub mod http_server;
 pub mod protocol;
+pub mod stdio_cli;
 
 pub use discovery::{
     default_discovery_path, read_discovery, remove_discovery, write_discovery, McpRuntimeDiscovery,

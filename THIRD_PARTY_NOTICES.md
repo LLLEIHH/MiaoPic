@@ -15,20 +15,22 @@
 | **CGATS001Compat-v2-micro.icc** | `CC0-1.0` | 唯一随包内置的公有领域自由 CMYK 兜底 ICC（约 8.3 KB）；商业印刷 ICC 仅在运行期只读扫描系统目录或由用户本地导入 |
 | **Noto Sans SC (Variable Font)** | `OFL-1.1` | 内置开源中文字体（随包保留 `assets/fonts/OFL.txt`） |
 | **L2 系统原生硬解（Windows WIC / macOS ImageIO）** | System Library Exception (GPL-3.0 §1) | 仅调用操作系统自带接口（如 `.jxr` / 系统硬解 HEIC），绝不将系统 DLL 打包进安装程序 |
-| **L3 可选常驻动态插件（`codecs-l3/`）** | `GPL-3.0-or-later` / `BSD-*` / `LGPL-2.1-only` / `LGPL-3.0-or-later` | 宿主内存托管 C ABI v1，加载前执行运行期 SPDX 门禁拒绝任何 AGPL/GPL-2.0-only 动态库；`libheif` 作为独立可选专利隔离扩展包解耦提供构建脚本 |
+| **L3 可选常驻动态插件（`codecs-l3/`）** | `GPL-3.0-or-later` / `BSD-*` / `LGPL-2.1-only` / `LGPL-3.0-or-later` | 宿主内存托管 C ABI v2，加载前执行运行期 SPDX 门禁拒绝任何 AGPL/GPL-2.0-only 动态库；`libheif` 作为独立可选专利隔离扩展包解耦提供构建脚本 |
 | **L4 本机 Ghostscript（无预览纯文本 `.eps`）** | 外部独立进程（不随包分发） | 严守 FSF 独立进程边界：不打包 `gswin64c.exe` / `gsdll64.dll`，不链接 `libgs`，仅通过 `stdin/stdout` CLI 管道调用用户本机已安装程序 |
 
-## 3. 活跃 Rust 第三方依赖清单（共 260 项，源自 `v3/Cargo.lock`）
+## 3. 活跃 Rust 第三方依赖清单（共 343 项，源自 `v3/Cargo.lock`）
 
 | Crate | Version | License (SPDX) |
 | :--- | :--- | :--- |
 | `ab_glyph_rasterizer` | `0.1.10` | `Apache-2.0` |
+| `addr2line` | `0.27.1` | `Apache-2.0 OR MIT` |
 | `adler2` | `2.0.1` | `0BSD OR MIT OR Apache-2.0` |
 | `adler32` | `1.2.0` | `Zlib` |
 | `allocator-api2` | `0.2.21` | `MIT OR Apache-2.0` |
 | `alloc-no-stdlib` | `2.0.4` | `BSD-3-Clause` |
 | `alloc-stdlib` | `0.2.4` | `BSD-3-Clause` |
 | `almost-enough` | `0.4.5` | `MIT OR Apache-2.0` |
+| `android_system_properties` | `0.1.7` | `MIT OR Apache-2.0` |
 | `anstream` | `1.0.0` | `MIT OR Apache-2.0` |
 | `anstyle` | `1.0.14` | `MIT OR Apache-2.0` |
 | `anstyle-parse` | `1.0.0` | `MIT OR Apache-2.0` |
@@ -38,9 +40,18 @@
 | `archmage-macros` | `0.9.33` | `MIT OR Apache-2.0` |
 | `arrayref` | `0.3.9` | `BSD-2-Clause` |
 | `arrayvec` | `0.7.8` | `MIT OR Apache-2.0` |
+| `assert_matches` | `1.5.0` | `MIT/Apache-2.0` |
+| `atomig` | `0.4.3` | `MIT/Apache-2.0` |
+| `atomig-macro` | `0.4.0` | `MIT/Apache-2.0` |
 | `autocfg` | `1.5.1` | `Apache-2.0 OR MIT` |
+| `avif-decode` | `3.0.0` | `BSD-3-Clause` |
+| `avif-parse` | `2.1.0` | `MPL-2.0` |
+| `backtrace` | `0.3.77` | `MIT OR Apache-2.0` |
 | `base64` | `0.23.1` | `MIT OR Apache-2.0` |
+| `bit_field` | `0.10.4` | `MIT OR Apache-2.0` |
 | `bitflags` | `2.13.2` | `MIT OR Apache-2.0` |
+| `bitreader` | `0.3.11` | `MIT OR Apache-2.0` |
+| `bitstream-io` | `4.10.0` | `MIT/Apache-2.0` |
 | `blake3` | `1.8.7` | `CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception` |
 | `brotli` | `8.0.4` | `BSD-3-Clause AND MIT` |
 | `brotli-decompressor` | `5.0.3` | `BSD-3-Clause/MIT` |
@@ -48,11 +59,13 @@
 | `bytecount` | `0.6.9` | `Apache-2.0/MIT` |
 | `bytemuck` | `1.25.2` | `Zlib OR Apache-2.0 OR MIT` |
 | `bytemuck_derive` | `1.12.1` | `Zlib OR Apache-2.0 OR MIT` |
+| `byteorder` | `1.5.1` | `Unlicense OR MIT` |
 | `byteorder-lite` | `0.1.0` | `Unlicense OR MIT` |
 | `cbindgen` | `0.28.0` | `MPL-2.0` |
 | `cc` | `1.11.3` | `MIT OR Apache-2.0` |
 | `cfg-if` | `1.0.5` | `MIT OR Apache-2.0` |
 | `chacha20` | `0.10.2` | `MIT OR Apache-2.0` |
+| `chrono` | `0.4.46` | `MIT OR Apache-2.0` |
 | `clap` | `4.6.10` | `MIT OR Apache-2.0` |
 | `clap_builder` | `4.6.10` | `MIT OR Apache-2.0` |
 | `clap_lex` | `1.1.2` | `MIT OR Apache-2.0` |
@@ -60,6 +73,7 @@
 | `color_quant` | `1.1.0` | `MIT` |
 | `colorchoice` | `1.0.5` | `MIT OR Apache-2.0` |
 | `constant_time_eq` | `0.4.2` | `CC0-1.0 OR MIT-0 OR Apache-2.0` |
+| `core-foundation-sys` | `0.8.7` | `MIT OR Apache-2.0` |
 | `cpufeatures` | `0.3.1` | `MIT OR Apache-2.0` |
 | `crc32fast` | `1.5.5` | `MIT OR Apache-2.0` |
 | `crossbeam-deque` | `0.8.8` | `MIT OR Apache-2.0` |
@@ -71,9 +85,12 @@
 | `document-features` | `0.2.12` | `MIT OR Apache-2.0` |
 | `either` | `1.19.0` | `MIT OR Apache-2.0` |
 | `enough` | `0.4.5` | `MIT OR Apache-2.0` |
+| `enumn` | `0.1.14` | `MIT OR Apache-2.0` |
 | `equivalent` | `1.0.3` | `Apache-2.0 OR MIT` |
 | `errno` | `0.3.15` | `MIT OR Apache-2.0` |
 | `euclid` | `0.22.14` | `MIT OR Apache-2.0` |
+| `exr` | `1.74.3` | `BSD-3-Clause` |
+| `fallible_collections` | `0.5.2` | `MIT OR Apache-2.0` |
 | `fallible-iterator` | `0.3.0` | `MIT/Apache-2.0` |
 | `fallible-streaming-iterator` | `0.1.9` | `MIT/Apache-2.0` |
 | `fast_image_resize` | `6.2.0` | `MIT OR Apache-2.0` |
@@ -94,6 +111,7 @@
 | `futures-util` | `0.3.34` | `MIT OR Apache-2.0` |
 | `getrandom` | `0.4.3` | `MIT OR Apache-2.0` |
 | `gif` | `0.14.2` | `MIT OR Apache-2.0` |
+| `gimli` | `0.34.1` | `MIT OR Apache-2.0` |
 | `glifo` | `0.4.0` | `Apache-2.0 OR MIT` |
 | `glob` | `0.3.4` | `MIT OR Apache-2.0` |
 | `guillotiere` | `0.7.0` | `MIT/Apache-2.0` |
@@ -112,9 +130,14 @@
 | `hayro-postscript` | `0.2.0` | `Apache-2.0 OR MIT` |
 | `hayro-syntax` | `0.9.0` | `Apache-2.0 OR MIT` |
 | `heck` | `0.4.1` | `MIT OR Apache-2.0` |
+| `heck` | `0.5.0` | `MIT OR Apache-2.0` |
+| `hex` | `0.4.3` | `MIT OR Apache-2.0` |
+| `iana-time-zone` | `0.1.65` | `MIT OR Apache-2.0` |
+| `iana-time-zone-haiku` | `0.1.2` | `MIT OR Apache-2.0` |
 | `image` | `0.25.10` | `MIT OR Apache-2.0` |
 | `imagesize` | `0.15.0` | `MIT` |
 | `image-webp` | `0.2.4` | `MIT OR Apache-2.0` |
+| `imgref` | `1.12.3` | `CC0-1.0 OR Apache-2.0` |
 | `include-flate` | `0.3.5` | `Apache-2.0` |
 | `include-flate-codegen` | `0.3.5` | `Apache-2.0` |
 | `include-flate-compress` | `0.3.5` | `Apache-2.0` |
@@ -122,15 +145,32 @@
 | `inotify` | `0.11.5` | `ISC` |
 | `inotify-sys` | `0.1.8` | `ISC` |
 | `is_terminal_polyfill` | `1.70.2` | `MIT OR Apache-2.0` |
+| `itertools` | `0.14.0` | `MIT OR Apache-2.0` |
 | `itoa` | `1.0.19` | `MIT OR Apache-2.0` |
 | `jieba-macros` | `0.11.0` | `MIT` |
 | `jieba-rs` | `0.11.0` | `MIT` |
 | `jobserver` | `0.1.35` | `MIT OR Apache-2.0` |
 | `jpeg-encoder` | `0.7.1` | `(MIT OR Apache-2.0) AND IJG` |
 | `js-sys` | `0.3.107` | `MIT OR Apache-2.0` |
+| `jxl-bitstream` | `1.1.0` | `MIT OR Apache-2.0` |
+| `jxl-coding` | `1.0.1` | `MIT OR Apache-2.0` |
+| `jxl-color` | `0.11.0` | `MIT OR Apache-2.0` |
+| `jxl-frame` | `0.13.3` | `MIT OR Apache-2.0` |
+| `jxl-grid` | `0.6.2` | `MIT OR Apache-2.0` |
+| `jxl-image` | `0.13.0` | `MIT OR Apache-2.0` |
+| `jxl-jbr` | `0.2.1` | `MIT OR Apache-2.0` |
+| `jxl-modular` | `0.11.3` | `MIT OR Apache-2.0` |
+| `jxl-oxide` | `0.12.6` | `MIT OR Apache-2.0` |
+| `jxl-oxide-common` | `1.0.0` | `MIT OR Apache-2.0` |
+| `jxl-render` | `0.12.4` | `MIT OR Apache-2.0` |
+| `jxl-threadpool` | `1.0.0` | `MIT OR Apache-2.0` |
+| `jxl-vardct` | `0.11.1` | `MIT OR Apache-2.0` |
 | `kqueue` | `1.2.1` | `MIT` |
 | `kqueue-sys` | `1.1.2` | `MIT` |
 | `kurbo` | `0.13.1` | `Apache-2.0 OR MIT` |
+| `lazy_static` | `1.5.1` | `MIT OR Apache-2.0` |
+| `leb128` | `0.2.7` | `MIT OR Apache-2.0` |
+| `lebe` | `0.5.3` | `BSD-3-Clause` |
 | `libc` | `0.2.191` | `MIT OR Apache-2.0` |
 | `libflate` | `2.3.2` | `MIT` |
 | `libflate_lz77` | `2.3.0` | `MIT` |
@@ -146,22 +186,38 @@
 | `log` | `0.4.35` | `MIT OR Apache-2.0` |
 | `magemath` | `0.1.1` | `MIT OR Apache-2.0` |
 | `magetypes` | `0.9.33` | `MIT OR Apache-2.0` |
+| `md5` | `0.8.1` | `Apache-2.0 OR MIT` |
 | `memchr` | `2.8.3` | `Unlicense OR MIT` |
 | `memmap2` | `0.9.12` | `MIT OR Apache-2.0` |
+| `miaopic-ai` | `3.0.0` | `See upstream crate metadata` |
+| `miaopic-mcp` | `3.0.0` | `See upstream crate metadata` |
 | `miniz_oxide` | `0.8.9` | `MIT OR Zlib OR Apache-2.0` |
 | `miniz_oxide` | `0.9.1` | `MIT OR Zlib OR Apache-2.0` |
 | `mio` | `1.2.5` | `MIT` |
 | `moxcms` | `0.8.1` | `BSD-3-Clause OR Apache-2.0` |
+| `multiversion` | `0.8.1` | `MIT OR Apache-2.0` |
+| `multiversion-macros` | `0.8.1` | `MIT OR Apache-2.0` |
+| `nasm-rs` | `0.3.2` | `MIT OR Apache-2.0` |
 | `no_std_io2` | `0.9.4` | `Apache-2.0 OR MIT` |
 | `notify` | `9.0.0` | `CC0-1.0` |
 | `notify-types` | `2.3.1` | `MIT OR Apache-2.0` |
+| `num` | `0.4.3` | `MIT OR Apache-2.0` |
+| `num_enum` | `0.7.6` | `BSD-3-Clause OR MIT OR Apache-2.0` |
+| `num_enum_derive` | `0.7.6` | `BSD-3-Clause OR MIT OR Apache-2.0` |
+| `num-bigint` | `0.4.8` | `MIT OR Apache-2.0` |
+| `num-complex` | `0.4.6` | `MIT OR Apache-2.0` |
+| `num-integer` | `0.1.47` | `MIT OR Apache-2.0` |
+| `num-iter` | `0.1.46` | `MIT OR Apache-2.0` |
+| `num-rational` | `0.4.2` | `MIT OR Apache-2.0` |
 | `num-traits` | `0.2.19` | `MIT OR Apache-2.0` |
 | `objc2-core-foundation` | `0.3.2` | `Zlib OR Apache-2.0 OR MIT` |
 | `objc2-core-services` | `0.3.2` | `Zlib OR Apache-2.0 OR MIT` |
+| `object` | `0.40.0` | `Apache-2.0 OR MIT` |
 | `once_cell` | `1.21.4` | `MIT OR Apache-2.0` |
 | `once_cell_polyfill` | `1.70.2` | `MIT OR Apache-2.0` |
 | `parking_lot` | `0.12.5` | `MIT OR Apache-2.0` |
 | `parking_lot_core` | `0.9.12` | `MIT OR Apache-2.0` |
+| `paste` | `1.0.15` | `MIT OR Apache-2.0` |
 | `peniko` | `0.6.1` | `Apache-2.0 OR MIT` |
 | `phf` | `0.13.1` | `MIT` |
 | `phf_generator` | `0.13.1` | `MIT` |
@@ -174,6 +230,7 @@
 | `png` | `0.18.1` | `MIT OR Apache-2.0` |
 | `polycool` | `0.4.0` | `MIT OR Apache-2.0` |
 | `proc-macro2` | `1.0.107` | `MIT OR Apache-2.0` |
+| `proc-macro-crate` | `3.5.0` | `MIT OR Apache-2.0` |
 | `proc-macro-error3` | `3.1.1` | `MIT OR Apache-2.0` |
 | `proc-macro-error-attr3` | `3.1.1` | `MIT OR Apache-2.0` |
 | `psd` | `0.3.5` | `MIT/Apache-2.0` |
@@ -182,6 +239,9 @@
 | `quote` | `1.0.47` | `MIT OR Apache-2.0` |
 | `rand` | `0.10.4` | `MIT OR Apache-2.0` |
 | `rand_core` | `0.10.1` | `MIT OR Apache-2.0` |
+| `rav1d` | `1.1.0` | `BSD-2-Clause` |
+| `raw-cpuid` | `11.6.0` | `MIT` |
+| `rawler` | `0.8.0` | `LGPL-2.1` |
 | `rayon` | `1.12.0` | `MIT OR Apache-2.0` |
 | `rayon-core` | `1.13.0` | `MIT OR Apache-2.0` |
 | `read-fonts` | `0.41.0` | `MIT OR Apache-2.0` |
@@ -195,12 +255,15 @@
 | `roxmltree` | `0.21.2` | `MIT OR Apache-2.0` |
 | `rsqlite-vfs` | `0.2.0` | `MIT` |
 | `rusqlite` | `0.43.0` | `MIT` |
+| `rustc_version` | `0.4.1` | `MIT OR Apache-2.0` |
+| `rustc-demangle` | `0.1.28` | `MIT/Apache-2.0` |
 | `rustc-hash` | `2.1.3` | `Apache-2.0 OR MIT` |
 | `rustix` | `1.1.6` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` |
 | `rustversion` | `1.0.23` | `MIT OR Apache-2.0` |
 | `safe_unaligned_simd` | `0.2.5` | `MIT OR Apache-2.0` |
 | `same-file` | `1.0.6` | `Unlicense/MIT` |
 | `scopeguard` | `1.2.0` | `MIT OR Apache-2.0` |
+| `semver` | `1.0.28` | `MIT OR Apache-2.0` |
 | `serde` | `1.0.229` | `MIT OR Apache-2.0` |
 | `serde_core` | `1.0.229` | `MIT OR Apache-2.0` |
 | `serde_derive` | `1.0.229` | `MIT OR Apache-2.0` |
@@ -219,10 +282,13 @@
 | `stable_deref_trait` | `1.2.1` | `MIT OR Apache-2.0` |
 | `strict-num` | `0.1.1` | `MIT` |
 | `strsim` | `0.11.1` | `MIT` |
+| `strum` | `0.26.3` | `MIT` |
+| `strum_macros` | `0.26.4` | `MIT` |
 | `svgtypes` | `0.16.2` | `Apache-2.0 OR MIT` |
 | `syn` | `2.0.119` | `MIT OR Apache-2.0` |
 | `syn` | `3.0.10` | `MIT OR Apache-2.0` |
 | `synstructure` | `0.14.0` | `MIT` |
+| `target-features` | `0.1.6` | `MIT OR Apache-2.0` |
 | `tempfile` | `3.27.0` | `MIT OR Apache-2.0` |
 | `thiserror` | `1.0.69` | `MIT OR Apache-2.0` |
 | `thiserror` | `2.0.21` | `MIT OR Apache-2.0` |
@@ -232,12 +298,18 @@
 | `tiny-skia` | `0.12.0` | `BSD-3-Clause` |
 | `tiny-skia-path` | `0.12.0` | `BSD-3-Clause` |
 | `tinyvec` | `1.13.3` | `Zlib OR Apache-2.0 OR MIT` |
+| `to_method` | `1.1.0` | `CC0-1.0` |
 | `tokio` | `1.54.1` | `MIT` |
 | `tokio-macros` | `2.7.2` | `MIT` |
 | `toml` | `0.8.23` | `MIT OR Apache-2.0` |
 | `toml_datetime` | `0.6.11` | `MIT OR Apache-2.0` |
+| `toml_datetime` | `1.1.3+spec-1.1.0` | `MIT OR Apache-2.0` |
 | `toml_edit` | `0.22.27` | `MIT OR Apache-2.0` |
+| `toml_edit` | `0.25.21+spec-1.1.0` | `MIT OR Apache-2.0` |
+| `toml_parser` | `1.1.7+spec-1.1.0` | `MIT OR Apache-2.0` |
 | `toml_write` | `0.1.2` | `MIT OR Apache-2.0` |
+| `tracing` | `0.1.44` | `MIT` |
+| `tracing-core` | `0.1.36` | `MIT` |
 | `ulid` | `3.0.0` | `MIT` |
 | `ultrahdr-core` | `0.6.0` | `Apache-2.0` |
 | `unicode-bidi` | `0.3.18` | `MIT OR Apache-2.0` |
@@ -246,6 +318,7 @@
 | `unicode-vo` | `0.1.0` | `MIT/Apache-2.0` |
 | `usvg` | `0.50.0` | `Apache-2.0 OR MIT` |
 | `utf8parse` | `0.2.2` | `Apache-2.0 OR MIT` |
+| `uuid` | `1.29.3` | `Apache-2.0 OR MIT` |
 | `vcpkg` | `0.2.15` | `MIT/Apache-2.0` |
 | `vello_common` | `0.3.0` | `Apache-2.0 OR MIT` |
 | `vello_cpu` | `0.3.0` | `Apache-2.0 OR MIT` |
@@ -262,16 +335,25 @@
 | `whereat` | `0.1.5` | `MIT OR Apache-2.0` |
 | `winapi-util` | `0.1.11` | `Unlicense OR MIT` |
 | `winarm-cpufeatures` | `0.1.2` | `MIT OR Apache-2.0` |
+| `windows-core` | `0.62.2` | `MIT OR Apache-2.0` |
+| `windows-implement` | `0.60.2` | `MIT OR Apache-2.0` |
+| `windows-interface` | `0.59.3` | `MIT OR Apache-2.0` |
 | `windows-link` | `0.2.1` | `MIT OR Apache-2.0` |
+| `windows-result` | `0.4.1` | `MIT OR Apache-2.0` |
+| `windows-strings` | `0.5.1` | `MIT OR Apache-2.0` |
 | `windows-sys` | `0.61.2` | `MIT OR Apache-2.0` |
 | `winnow` | `0.7.15` | `MIT` |
+| `winnow` | `1.0.5` | `MIT` |
 | `xmlwriter` | `0.1.0` | `MIT` |
 | `xxhash-rust` | `0.8.21` | `BSL-1.0` |
 | `yoke` | `0.8.4` | `Unicode-3.0` |
 | `yoke-derive` | `0.8.4` | `Unicode-3.0` |
+| `yuv` | `0.8.21` | `BSD-3-Clause OR Apache-2.0` |
 | `zencodec` | `0.1.26` | `Apache-2.0 OR MIT` |
 | `zenpixels` | `0.2.16` | `Apache-2.0 OR MIT` |
+| `zerocopy` | `0.7.35` | `BSD-2-Clause OR Apache-2.0 OR MIT` |
 | `zerocopy` | `0.8.64` | `BSD-2-Clause OR Apache-2.0 OR MIT` |
+| `zerocopy-derive` | `0.7.35` | `BSD-2-Clause OR Apache-2.0 OR MIT` |
 | `zerocopy-derive` | `0.8.64` | `BSD-2-Clause OR Apache-2.0 OR MIT` |
 | `zerofrom` | `0.1.8` | `Unicode-3.0` |
 | `zerofrom-derive` | `0.1.8` | `Unicode-3.0` |
@@ -281,6 +363,7 @@
 | `zstd-safe` | `8.3.0` | `BSD-3-Clause` |
 | `zstd-sys` | `2.1.3+zstd.1.5.7` | `BSD-3-Clause AND BSD-2-Clause` |
 | `zune-core` | `0.5.3` | `MIT OR Apache-2.0 OR Zlib` |
+| `zune-inflate` | `0.2.54` | `MIT OR Apache-2.0 OR Zlib` |
 | `zune-jpeg` | `0.5.15` | `MIT OR Apache-2.0 OR Zlib` |
 
 ## 4. 上游 NOTICE / COPYRIGHT 原文保留（GPL-3.0 §7 / Apache-2.0 §4(d)，共 8 项）

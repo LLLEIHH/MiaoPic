@@ -14,11 +14,12 @@ param(
     [switch]$SkipBuild,
     [string]$QtRoot = "",
     [string]$OutDir = "",
-    [int]$MaxInstallerMb = 45
+    [int]$MaxInstallerMb = 50
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+$global:LASTEXITCODE = 0
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $V3Root = (Resolve-Path (Join-Path $ScriptDir "..")).Path
@@ -212,9 +213,9 @@ if (-not $SkipBuild) {
         $cargoVendorCmd = " --config `"source.crates-io.replace-with='vendored-sources'`" --config `"source.vendored-sources.directory='$vendorNorm'`""
     }
 
-    Invoke-Step "构建 Rust Release (miaopic-ffi + miaopic-plugin-sidecar + 精简 miaopic-installer stub + dev-tools 打包器)" {
+    Invoke-Step "构建 Rust Release (miaopic-ffi + miaopic-plugin-sidecar + miaopic-mcp + 精简 miaopic-installer stub + dev-tools 打包器)" {
         # 通过 vcvars64.bat 初始化 link.exe 与 rc.exe，确保 VS 2026 / 受限环境下均可正常链接并嵌入安装器图标清单
-        $cargoCmd = "set VSLANG=1033 && call `"$($vs.VcVars)`" && cd /d `"$V3Root`" && cargo build --release -p miaopic-ffi -p miaopic-plugin-sidecar -p miaopic-installer$cargoVendorCmd"
+        $cargoCmd = "set VSLANG=1033 && call `"$($vs.VcVars)`" && cd /d `"$V3Root`" && cargo build --release -p miaopic-ffi -p miaopic-plugin-sidecar -p miaopic-mcp -p miaopic-installer$cargoVendorCmd"
         & cmd.exe /c $cargoCmd
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build --release 失败（退出码 $LASTEXITCODE）。"
@@ -245,6 +246,7 @@ if (-not $SkipBuild) {
 $AppExeSrc = Join-Path $V3Root "build\windows-msvc-release\apps\desktop-qt\MiaoPic.exe"
 $FfiDllSrc = Join-Path $V3Root "target\release\miaopic_ffi.dll"
 $SidecarExeSrc = Join-Path $V3Root "target\release\miaopic-plugin-sidecar.exe"
+$McpExeSrc = Join-Path $V3Root "target\release\miaopic-mcp.exe"
 $InstallerStub = Join-Path $OutDir "miaopic-installer-stub.exe"
 if (-not (Test-Path $InstallerStub)) {
     $InstallerStub = Join-Path $V3Root "target\release\miaopic-installer.exe"
@@ -254,7 +256,7 @@ if (-not (Test-Path $InstallerPacker)) {
     $InstallerPacker = $InstallerStub
 }
 
-foreach ($req in @($AppExeSrc, $FfiDllSrc, $SidecarExeSrc, $InstallerStub, $InstallerPacker)) {
+foreach ($req in @($AppExeSrc, $FfiDllSrc, $SidecarExeSrc, $McpExeSrc, $InstallerStub, $InstallerPacker)) {
     if (-not (Test-Path $req)) {
         throw "缺少必需构建产物：$req"
     }
@@ -272,6 +274,7 @@ Invoke-Step "准备部署目录并复制核心程序与外部资源" {
     Copy-Item -Path $AppExeSrc -Destination (Join-Path $StageDir "MiaoPic.exe") -Force
     Copy-Item -Path $FfiDllSrc -Destination (Join-Path $StageDir "miaopic_ffi.dll") -Force
     Copy-Item -Path $SidecarExeSrc -Destination (Join-Path $StageDir "miaopic-plugin-sidecar.exe") -Force
+    Copy-Item -Path $McpExeSrc -Destination (Join-Path $StageDir "miaopic-mcp.exe") -Force
 
     # 自动刷新第三方开源版权与 Apache NOTICE 保留声明（GPL-3.0 第 7 条义务）
     & (Join-Path $ScriptDir "generate-third-party-notices.ps1")

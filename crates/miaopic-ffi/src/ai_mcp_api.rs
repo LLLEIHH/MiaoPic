@@ -189,3 +189,11 @@ pub unsafe extern "C" fn miaopic_ai_undo_batch_async(
         }))
     })
 }
+
+/// 供轻量化 `miaopic-mcp.exe` 启动器动态加载执行的 stdio 桥接入口（复用 `miaopic_ffi.dll` 内核，避免重复打包）。
+/// cbindgen:ignore
+#[no_mangle]
+pub extern "C" fn miaopic_mcp_run_stdio_cli() -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(miaopic_mcp::stdio_cli::run_from_env))
+        .unwrap_or(1)
+}
