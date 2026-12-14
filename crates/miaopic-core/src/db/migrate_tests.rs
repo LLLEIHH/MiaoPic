@@ -20,6 +20,14 @@ const REQUIRED_TABLES: &[&str] = &[
     "plugin_kv",
     "plugin_asset_meta",
     "asset_annotations",
+    "ai_action_batches",
+    "ai_action_ops",
+    "asset_lineage",
+    "ai_library_prefs",
+    "asset_embeddings",
+    "ai_chat_sessions",
+    "ai_chat_messages",
+    "comfy_workflow_templates",
     "sync_state",
     "assets_fts",
     "board_text_fts",
@@ -44,8 +52,8 @@ fn fresh_db_migrates_to_current_version() {
     assert_eq!(report.before, 0);
     assert_eq!(report.after, CURRENT_SCHEMA_VERSION);
     assert!(report.changed());
-    // 新库也要跑完全部版本（v2..v8 在空库上幂等）
-    assert_eq!(report.applied, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    // 新库也要跑完全部版本（v2..v11 在空库上幂等）
+    assert_eq!(report.applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
 }
 
 #[test]
@@ -74,7 +82,7 @@ fn migration_is_idempotent() {
     assert!(second.applied.is_empty());
 
     // 版本记录不得重复插入
-    assert_eq!(applied_versions(db.conn()).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(applied_versions(db.conn()).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
 }
 
 #[test]

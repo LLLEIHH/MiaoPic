@@ -37,10 +37,12 @@ if(WIN32)
     set(MIAOPIC_FFI_DLL "${MIAOPIC_RUST_TARGET_DIR}/miaopic_ffi.dll")
     set(MIAOPIC_FFI_IMPLIB "${MIAOPIC_RUST_TARGET_DIR}/miaopic_ffi.dll.lib")
     set(MIAOPIC_PLUGIN_SIDECAR "${MIAOPIC_RUST_TARGET_DIR}/miaopic-plugin-sidecar.exe")
+    set(MIAOPIC_MCP_BRIDGE "${MIAOPIC_RUST_TARGET_DIR}/miaopic-mcp.exe")
 else()
     set(MIAOPIC_FFI_DLL "${MIAOPIC_RUST_TARGET_DIR}/libmiaopic_ffi${CMAKE_SHARED_LIBRARY_SUFFIX}")
     set(MIAOPIC_FFI_IMPLIB "${MIAOPIC_FFI_DLL}")
     set(MIAOPIC_PLUGIN_SIDECAR "${MIAOPIC_RUST_TARGET_DIR}/miaopic-plugin-sidecar")
+    set(MIAOPIC_MCP_BRIDGE "${MIAOPIC_RUST_TARGET_DIR}/miaopic-mcp")
 endif()
 
 file(MAKE_DIRECTORY "${MIAOPIC_FFI_INCLUDE_DIR}")
@@ -57,10 +59,10 @@ endif()
 
 if(NOT MIAOPIC_SKIP_CARGO_BUILD)
     add_custom_target(miaopic_ffi_build ALL
-        COMMAND "${CARGO_EXECUTABLE}" build -p miaopic-ffi -p miaopic-plugin-sidecar ${MIAOPIC_CARGO_PROFILE_ARGS} ${MIAOPIC_CARGO_EXTRA_ARGS}
+        COMMAND "${CARGO_EXECUTABLE}" build -p miaopic-ffi -p miaopic-plugin-sidecar -p miaopic-mcp ${MIAOPIC_CARGO_PROFILE_ARGS} ${MIAOPIC_CARGO_EXTRA_ARGS}
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-        BYPRODUCTS "${MIAOPIC_FFI_DLL}" "${MIAOPIC_FFI_IMPLIB}" "${MIAOPIC_FFI_HEADER}" "${MIAOPIC_PLUGIN_SIDECAR}"
-        COMMENT "Building Rust FFI library & official plugin sidecar (${MIAOPIC_RUST_PROFILE_DIR})"
+        BYPRODUCTS "${MIAOPIC_FFI_DLL}" "${MIAOPIC_FFI_IMPLIB}" "${MIAOPIC_FFI_HEADER}" "${MIAOPIC_PLUGIN_SIDECAR}" "${MIAOPIC_MCP_BRIDGE}"
+        COMMENT "Building Rust FFI library, official plugin sidecar & MCP bridge (${MIAOPIC_RUST_PROFILE_DIR})"
         USES_TERMINAL
     )
 else()

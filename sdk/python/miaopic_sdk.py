@@ -241,6 +241,44 @@ class HostClient:
             assetId=asset_id or None, sourcePath=source_path or None, backgroundHex=background_hex or None,
         ))
 
+    # --- apiVersion 1.1: AI / Board / Annotation / SmartFolder Host RPC ---
+    def ai_capabilities(self) -> Dict[str, Any]:
+        return self.call("ai.capabilities", {})
+
+    def ai_complete(
+        self, prompt: str, *, slot: str = "vlm", system_prompt: Optional[str] = None,
+        asset_ids: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        return self.call("ai.complete", _opt(
+            {"prompt": prompt, "slot": slot},
+            systemPrompt=system_prompt or None,
+            assetIds=list(asset_ids) if asset_ids else None,
+        ))
+
+    def board_list(self, folder_id: Optional[str] = None) -> Dict[str, Any]:
+        return self.call("board.list", _opt(folderId=folder_id or None))
+
+    def board_get(self, board_id: str) -> Dict[str, Any]:
+        return self.call("board.get", {"boardId": board_id})
+
+    def board_create(self, name: str, *, folder_id: Optional[str] = None, bg_style: str = "dots") -> Dict[str, Any]:
+        return self.call("board.create", _opt({"name": name, "bgStyle": bg_style}, folderId=folder_id or None))
+
+    def board_mutate_nodes(self, board_id: str, upserts: Sequence[Dict[str, Any]], delete_ids: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+        return self.call("board.mutateNodes", _opt({"boardId": board_id, "upserts": list(upserts)}, deleteIds=list(delete_ids) if delete_ids else None))
+
+    def annotation_list(self, asset_id: str) -> Dict[str, Any]:
+        return self.call("annotation.list", {"assetId": asset_id})
+
+    def annotation_add(self, asset_id: str, pins: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+        return self.call("annotation.add", {"assetId": asset_id, "pins": list(pins)})
+
+    def smart_folder_list(self) -> Dict[str, Any]:
+        return self.call("smartFolder.list", {})
+
+    def smart_folder_upsert(self, name: str, query_text: str, folder_id: Optional[str] = None) -> Dict[str, Any]:
+        return self.call("smartFolder.upsert", _opt({"name": name, "queryText": query_text}, id=folder_id or None))
+
 
 @dataclass
 class ActionContext:

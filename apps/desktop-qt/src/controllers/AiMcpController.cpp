@@ -1,0 +1,580 @@
+#include "controllers/AiMcpController.h"
+
+#include <QClipboard>
+#include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
+#include <QGuiApplication>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QUuid>
+
+#include "controllers/AppShellController.h"
+#include "controllers/BoardController.h"
+#include "controllers/EngineController.h"
+#include "controllers/LibraryController.h"
+#include "controllers/OrganizeController.h"
+#include "miaopic_ffi.h"
+
+namespace miaopic {
+
+AiMcpController::AiMcpController(QObject* parent) : QObject(parent) {}
+
+AiMcpController::~AiMcpController() {
+    shutdown();
+}
+
+void AiMcpController::initialize(EngineController* engineCtrl, LibraryController* libraryCtrl,
+                                 OrganizeController* organizeCtrl, BoardController* boardCtrl,
+                                 AppShellController* shellCtrl, const QString& customConfigDir) {
+    m_engine = engineCtrl;
+    m_library = libraryCtrl;
+    m_organize = organizeCtrl;
+    m_board = boardCtrl;
+    m_shell = shellCtrl;
+
+    const QString cfgFile = AppPaths::resolveConfigFile(
+        customConfigDir, QStringLiteral("ai-providers.json"), QStringLiteral("ai-providers.json"));
+    m_configDir = QFileInfo(cfgFile).absolutePath();
+    QDir().mkpath(m_configDir);
+
+#ifdef Q_OS_WIN
+    m_mcpBridgePath = QDir(QCoreApplication::applicationDirPath())
+                          .filePath(QStringLiteral("miaopic-mcp.exe"));
+#else
+    m_mcpBridgePath = QDir(QCoreApplication::applicationDirPath())
+                          .filePath(QStringLiteral("miaopic-mcp"));
+#endif
+
+    if (m_library) {
+        connect(m_library, &LibraryController::libraryStateChanged, this, [this]() {
+            pushUiContextToRust();
+            refreshBatches();
+            refreshChatSessions();
+            refreshSemanticStats();
+            refreshComfyTemplates();
+        });
+        connect(m_library, &LibraryController::filterChanged, this,
+                &AiMcpController::pushUiContextToRust);
+    }
+    if (m_board) {
+        connect(m_board, &BoardController::boardStateChanged, this,
+                &AiMcpController::pushUiContextToRust);
+        connect(m_board, &BoardController::selectionChanged, this,
+                &AiMcpController::pushUiContextToRust);
+    }
+
+    miaopic_ai_register_event_listener(&AiMcpController::onRustEvent, static_cast<void*>(this));
+    loadConfig();
+    pushUiContextToRust();
+}
+
+void AiMcpController::shutdown() {
+    miaopic_ai_register_event_listener(nullptr, nullptr);
+    if (m_confirmOpen) {
+        resolveConfirm(false);
+    }
+    m_mcpRunning = false;
+}
+
+void AiMcpController::loadConfig() {
+    if (!m_engine || !m_engine->engineHandle().isValid()) return;
+    const QByteArray dirUtf8 = m_configDir.toUtf8();
+    FfiAsync::dispatch(
+        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_load_config_async,
+        [this](const FfiCallResult& res) {
+            if (!res.isOk()) {
+                showToast(QStringLiteral("加载 AI/MCP 配置失败：%1").arg(res.message),
+                          QStringLiteral("error"));
+                return;
+            }
+            applyLoadedPayload(JsonUtil::parseObject(res.payloadJsonUtf8));
+            if (m_mcpAutoStart && !m_mcpRunning && !m_autoStartApplied) {
+                m_autoStartApplied = true;
+                startMcpServer();
+            }
+        },
+        dirUtf8.constData());
+}
+
+void AiMcpController::applyLoadedPayload(const QJsonObject& obj) {
+    const QJsonObject cfg = obj.value(QStringLiteral("config")).toObject();
+    if (!cfg.isEmpty()) {
+        m_rawConfig = cfg;
+        m_providers = JsonUtil::toVariantMapList(cfg.value(QStringLiteral("providers")).toArray());
+        m_slotsConfig = cfg.value(QStringLiteral("slots")).toObject().toVariantMap();
+        m_limitsConfig = cfg.value(QStringLiteral("limits")).toObject().toVariantMap();
+
+        const QJsonObject mcpObj = cfg.value(QStringLiteral("mcp")).toObject();
+        m_mcpAutoStart = mcpObj.value(QStringLiteral("autoStart")).toBool(false);
+        const int cfgPort = mcpObj.value(QStringLiteral("port")).toInt(47821);
+        if (!obj.value(QStringLiteral("mcpRunning")).toBool(false)) {
+            m_mcpPort = cfgPort;
+        }
+        m_mcpPermissions = mcpObj.value(QStringLiteral("permissions")).toObject().toVariantMap();
+        m_externalMcpServers =
+            JsonUtil::toVariantMapList(cfg.value(QStringLiteral("externalMcpServers")).toArray());
+    }
+
+    if (obj.contains(QStringLiteral("mcpToken"))) {
+        m_mcpToken = obj.value(QStringLiteral("mcpToken")).toString();
+    }
+    if (obj.contains(QStringLiteral("mcpRunning"))) {
+        m_mcpRunning = obj.value(QStringLiteral("mcpRunning")).toBool(false);
+    }
+    const int livePort = obj.value(QStringLiteral("mcpPort")).toInt(0);
+    if (livePort > 0) {
+        m_mcpPort = livePort;
+    }
+    const QString liveEndpoint = obj.value(QStringLiteral("mcpEndpoint")).toString();
+    if (!liveEndpoint.isEmpty()) {
+        m_mcpEndpoint = liveEndpoint;
+    } else {
+        m_mcpEndpoint = QStringLiteral("http://127.0.0.1:%1/mcp").arg(m_mcpPort);
+    }
+
+    emit configChanged();
+    emit mcpStateChanged();
+}
+
+void AiMcpController::persistCurrentConfig() {
+    if (!m_engine || !m_engine->engineHandle().isValid()) return;
+    const QByteArray dirUtf8 = m_configDir.toUtf8();
+    const QByteArray cfgUtf8 = JsonUtil::toCompact(m_rawConfig);
+    FfiAsync::dispatch(
+        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_save_config_async,
+        [this](const FfiCallResult& res) {
+            if (!res.isOk()) {
+                showToast(QStringLiteral("保存 AI/MCP 配置失败：%1").arg(res.message),
+                          QStringLiteral("error"));
+                return;
+            }
+            applyLoadedPayload(JsonUtil::parseObject(res.payloadJsonUtf8));
+        },
+        dirUtf8.constData(), cfgUtf8.constData());
+}
+
+void AiMcpController::saveProvider(const QString& providerId, const QString& name,
+                                   const QString& protocol, const QString& baseUrl,
+                                   const QString& defaultModel, bool enabled,
+                                   const QString& newApiKey) {
+    QJsonArray arr = m_rawConfig.value(QStringLiteral("providers")).toArray();
+    bool updated = false;
+    for (int i = 0; i < arr.size(); ++i) {
+        QJsonObject item = arr[i].toObject();
+        if (item.value(QStringLiteral("id")).toString() == providerId) {
+            item.insert(QStringLiteral("name"), name.trimmed());
+            item.insert(QStringLiteral("protocol"), protocol.trimmed());
+            item.insert(QStringLiteral("baseUrl"), baseUrl.trimmed());
+            item.insert(QStringLiteral("defaultModel"), defaultModel.trimmed());
+            item.insert(QStringLiteral("enabled"), enabled);
+            arr[i] = item;
+            updated = true;
+            break;
+        }
+    }
+    if (!updated) return;
+    m_rawConfig.insert(QStringLiteral("providers"), arr);
+
+    if (!newApiKey.trimmed().isEmpty() && m_engine && m_engine->engineHandle().isValid()) {
+        const QByteArray dirUtf8 = m_configDir.toUtf8();
+        const QByteArray pidUtf8 = providerId.toUtf8();
+        const QByteArray keyUtf8 = newApiKey.trimmed().toUtf8();
+        FfiAsync::dispatch(
+            m_engine->engineHandle(), m_engine->dispatcher(), this,
+            miaopic_ai_set_provider_key_async,
+            [this](const FfiCallResult& res) {
+                if (!res.isOk()) {
+                    showToast(QStringLiteral("加密保存 API Key 失败：%1").arg(res.message),
+                              QStringLiteral("error"));
+                } else {
+                    showToast(QStringLiteral("已通过系统 DPAPI 加密保存 API Key"),
+                              QStringLiteral("ok"));
+                }
+                persistCurrentConfig();
+            },
+            dirUtf8.constData(), pidUtf8.constData(), keyUtf8.constData());
+    } else {
+        persistCurrentConfig();
+        showToast(QStringLiteral("已保存模型配置"), QStringLiteral("ok"));
+    }
+}
+
+void AiMcpController::addProvider(const QString& name, const QString& protocol,
+                                  const QString& baseUrl, const QString& defaultModel) {
+    QJsonArray arr = m_rawConfig.value(QStringLiteral("providers")).toArray();
+    const QString id = QStringLiteral("custom-%1")
+                           .arg(QUuid::createUuid().toString(QUuid::Id128).left(8));
+    QJsonObject item;
+    item.insert(QStringLiteral("id"), id);
+    item.insert(QStringLiteral("name"),
+                name.trimmed().isEmpty() ? QStringLiteral("自定义接口") : name.trimmed());
+    item.insert(QStringLiteral("protocol"),
+                protocol.trimmed().isEmpty() ? QStringLiteral("openai-compatible")
+                                             : protocol.trimmed());
+    item.insert(QStringLiteral("baseUrl"), baseUrl.trimmed());
+    item.insert(QStringLiteral("defaultModel"), defaultModel.trimmed());
+    item.insert(QStringLiteral("models"), QJsonArray{});
+    item.insert(QStringLiteral("enabled"), true);
+    arr.append(item);
+    m_rawConfig.insert(QStringLiteral("providers"), arr);
+    persistCurrentConfig();
+    showToast(QStringLiteral("已新增模型服务商"), QStringLiteral("ok"));
+}
+
+void AiMcpController::removeProvider(const QString& providerId) {
+    QJsonArray arr = m_rawConfig.value(QStringLiteral("providers")).toArray();
+    QJsonArray next;
+    for (const QJsonValue& v : arr) {
+        if (v.toObject().value(QStringLiteral("id")).toString() != providerId) {
+            next.append(v);
+        }
+    }
+    m_rawConfig.insert(QStringLiteral("providers"), next);
+    clearProviderApiKey(providerId);
+    persistCurrentConfig();
+}
+
+void AiMcpController::clearProviderApiKey(const QString& providerId) {
+    if (!m_engine || !m_engine->engineHandle().isValid()) return;
+    const QByteArray dirUtf8 = m_configDir.toUtf8();
+    const QByteArray pidUtf8 = providerId.toUtf8();
+    FfiAsync::dispatch(
+        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_set_provider_key_async,
+        [this](const FfiCallResult&) { loadConfig(); }, dirUtf8.constData(), pidUtf8.constData(),
+        "");
+}
+
+void AiMcpController::setSlotBinding(const QString& slotKey, const QString& providerId,
+                                     const QString& model, int maxImageEdge) {
+    QJsonObject slotsObj = m_rawConfig.value(QStringLiteral("slots")).toObject();
+    if (providerId.trimmed().isEmpty()) {
+        slotsObj.insert(slotKey, QJsonValue::Null);
+    } else {
+        QJsonObject binding;
+        binding.insert(QStringLiteral("providerId"), providerId.trimmed());
+        binding.insert(QStringLiteral("model"), model.trimmed());
+        binding.insert(QStringLiteral("maxImageEdge"), std::clamp(maxImageEdge, 256, 2048));
+        slotsObj.insert(slotKey, binding);
+    }
+    m_rawConfig.insert(QStringLiteral("slots"), slotsObj);
+    persistCurrentConfig();
+}
+
+void AiMcpController::setBatchConfirmThreshold(int threshold) {
+    QJsonObject limits = m_rawConfig.value(QStringLiteral("limits")).toObject();
+    limits.insert(QStringLiteral("maxBatchItemsWithoutConfirm"), std::clamp(threshold, 1, 500));
+    m_rawConfig.insert(QStringLiteral("limits"), limits);
+    persistCurrentConfig();
+}
+
+void AiMcpController::testProvider(const QString& providerId) {
+    if (!m_engine || !m_engine->engineHandle().isValid() || m_testingProvider) return;
+    m_testingProvider = true;
+    m_lastTestSummary = QStringLiteral("正在测试连接...");
+    emit testStateChanged();
+
+    const QByteArray dirUtf8 = m_configDir.toUtf8();
+    const QByteArray pidUtf8 = providerId.toUtf8();
+    FfiAsync::dispatch(
+        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_test_provider_async,
+        [this](const FfiCallResult& res) {
+            m_testingProvider = false;
+            if (!res.isOk()) {
+                m_lastTestOk = false;
+                m_lastTestSummary = res.message;
+                showToast(QStringLiteral("连通性测试失败：%1").arg(res.message),
+                          QStringLiteral("error"));
+            } else {
+                const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
+                m_lastTestOk = obj.value(QStringLiteral("ok")).toBool(false);
+                m_lastTestSummary = obj.value(QStringLiteral("message")).toString();
+                showToast(m_lastTestSummary,
+                          m_lastTestOk ? QStringLiteral("ok") : QStringLiteral("warn"));
+            }
+            emit testStateChanged();
+        },
+        dirUtf8.constData(), pidUtf8.constData());
+}
+
+void AiMcpController::startMcpServer() {
+    if (!m_engine || !m_engine->engineHandle().isValid()) return;
+    const QByteArray dirUtf8 = m_configDir.toUtf8();
+    const QString dbPathStr =
+        (m_library && m_library->libraryOpen()) ? m_library->currentDbPath() : QString();
+    const QByteArray dbUtf8 = dbPathStr.toUtf8();
+    const bool ro = m_library && m_library->readOnly();
+
+    FfiAsync::dispatch(
+        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_mcp_start_async,
+        [this](const FfiCallResult& res) {
+            if (!res.isOk()) {
+                showToast(QStringLiteral("启动 MCP 服务失败：%1").arg(res.message),
+                          QStringLiteral("error"));
+                return;
+            }
+            const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
+            m_mcpRunning = obj.value(QStringLiteral("running")).toBool(false);
+            m_mcpPort = obj.value(QStringLiteral("port")).toInt(m_mcpPort);
+            m_mcpEndpoint = obj.value(QStringLiteral("endpoint")).toString();
+            const QString tok = obj.value(QStringLiteral("token")).toString();
+            if (!tok.isEmpty()) m_mcpToken = tok;
+            emit mcpStateChanged();
+            pushUiContextToRust();
+            showToast(QStringLiteral("MCP 服务已启动：%1").arg(m_mcpEndpoint),
+                      QStringLiteral("ok"));
+        },
+        dirUtf8.constData(), FfiAsync::cStrOrNull(dbUtf8), ro, &AiMcpController::onRustEvent,
+        static_cast<void*>(this));
+}
+
+void AiMcpController::stopMcpServer() {
+    if (!m_engine || !m_engine->engineHandle().isValid()) return;
+    FfiAsync::dispatch(
+        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_mcp_stop_async,
+        [this](const FfiCallResult& res) {
+            if (res.isOk()) {
+                m_mcpRunning = false;
+                emit mcpStateChanged();
+                showToast(QStringLiteral("MCP 本地服务已停止"), QStringLiteral("info"));
+            }
+        });
+}
+
+void AiMcpController::rotateMcpToken() {
+    if (!m_engine || !m_engine->engineHandle().isValid()) return;
+    const QByteArray dirUtf8 = m_configDir.toUtf8();
+    FfiAsync::dispatch(
+        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_mcp_rotate_token_async,
+        [this](const FfiCallResult& res) {
+            if (!res.isOk()) {
+                showToast(QStringLiteral("轮换 MCP 令牌失败：%1").arg(res.message),
+                          QStringLiteral("error"));
+                return;
+            }
+            const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
+            m_mcpToken = obj.value(QStringLiteral("token")).toString();
+            m_mcpRunning = obj.value(QStringLiteral("running")).toBool(m_mcpRunning);
+            if (obj.value(QStringLiteral("port")).toInt(0) > 0) {
+                m_mcpPort = obj.value(QStringLiteral("port")).toInt();
+                m_mcpEndpoint = obj.value(QStringLiteral("endpoint")).toString();
+            }
+            emit mcpStateChanged();
+            showToast(QStringLiteral("已生成新的 MCP Bearer 令牌，请同步更新外部客户端配置"),
+                      QStringLiteral("ok"));
+        },
+        dirUtf8.constData());
+}
+
+void AiMcpController::updateMcpSettings(int port, bool autoStart, const QVariantMap& permissions) {
+    QJsonObject mcpObj = m_rawConfig.value(QStringLiteral("mcp")).toObject();
+    mcpObj.insert(QStringLiteral("port"), std::clamp(port, 1024, 65535));
+    mcpObj.insert(QStringLiteral("autoStart"), autoStart);
+    mcpObj.insert(QStringLiteral("permissions"), QJsonObject::fromVariantMap(permissions));
+    m_rawConfig.insert(QStringLiteral("mcp"), mcpObj);
+    persistCurrentConfig();
+}
+
+QString AiMcpController::buildHttpMcpSnippet() const {
+    QJsonObject headers;
+    headers.insert(QStringLiteral("Authorization"), QStringLiteral("Bearer %1").arg(m_mcpToken));
+    QJsonObject srv;
+    srv.insert(QStringLiteral("url"),
+               m_mcpEndpoint.isEmpty()
+                   ? QStringLiteral("http://127.0.0.1:%1/mcp").arg(m_mcpPort)
+                   : m_mcpEndpoint);
+    srv.insert(QStringLiteral("headers"), headers);
+    QJsonObject servers;
+    servers.insert(QStringLiteral("miaopic"), srv);
+    QJsonObject root;
+    root.insert(QStringLiteral("mcpServers"), servers);
+    return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Indented));
+}
+
+QString AiMcpController::buildStdioMcpSnippet() const {
+    QJsonArray args;
+    if (m_library && m_library->libraryOpen() && !m_library->currentDbPath().isEmpty()) {
+        args.append(QStringLiteral("--library"));
+        args.append(QFileInfo(m_library->currentDbPath()).absolutePath());
+    }
+    QJsonObject srv;
+    srv.insert(QStringLiteral("command"), QDir::toNativeSeparators(m_mcpBridgePath));
+    srv.insert(QStringLiteral("args"), args);
+    QJsonObject servers;
+    servers.insert(QStringLiteral("miaopic"), srv);
+    QJsonObject root;
+    root.insert(QStringLiteral("mcpServers"), servers);
+    return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Indented));
+}
+
+void AiMcpController::copyHttpMcpConfig() {
+    if (QClipboard* cb = QGuiApplication::clipboard()) {
+        cb->setText(buildHttpMcpSnippet());
+        showToast(QStringLiteral("已复制 Streamable HTTP MCP 配置（适用于 Cursor / Antigravity）"),
+                  QStringLiteral("ok"));
+    }
+}
+
+void AiMcpController::copyStdioMcpConfig() {
+    if (QClipboard* cb = QGuiApplication::clipboard()) {
+        cb->setText(buildStdioMcpSnippet());
+        showToast(QStringLiteral("已复制 Stdio 桥接器 MCP 配置（适用于 Claude Desktop / 离线访问）"),
+                  QStringLiteral("ok"));
+    }
+}
+
+void AiMcpController::syncUiSelection(const QString& activeView,
+                                      const QStringList& selectedAssetIds) {
+    m_activeView = activeView;
+    m_selectedAssetIds = selectedAssetIds;
+    pushUiContextToRust();
+}
+
+void AiMcpController::pushUiContextToRust() {
+    QJsonObject payload;
+    if (m_library && m_library->libraryOpen()) {
+        payload.insert(QStringLiteral("dbPath"), m_library->currentDbPath());
+        payload.insert(QStringLiteral("libraryName"), m_library->libraryName());
+        payload.insert(QStringLiteral("readOnly"), m_library->readOnly());
+        payload.insert(QStringLiteral("activeFolderId"),
+                       JsonUtil::nullableString(m_library->activeFolderId()));
+    } else {
+        payload.insert(QStringLiteral("dbPath"), QJsonValue::Null);
+        payload.insert(QStringLiteral("readOnly"), false);
+    }
+
+    QString view = m_activeView;
+    if (m_board && m_board->boardOpen()) {
+        view = QStringLiteral("board");
+        payload.insert(QStringLiteral("activeBoardId"), m_board->boardId());
+        payload.insert(QStringLiteral("selectedBoardNodeIds"),
+                       QJsonArray::fromStringList(m_board->selectedNodeIds()));
+    } else {
+        payload.insert(QStringLiteral("activeBoardId"), QJsonValue::Null);
+        payload.insert(QStringLiteral("selectedBoardNodeIds"), QJsonArray{});
+    }
+    payload.insert(QStringLiteral("activeView"), view);
+    payload.insert(QStringLiteral("selectedAssetIds"),
+                   QJsonArray::fromStringList(m_selectedAssetIds));
+
+    const QByteArray utf8 = JsonUtil::toCompact(payload);
+    const FfiCallResult res = FfiCallResult::takeRaw(miaopic_mcp_sync_ui_context(utf8.constData()));
+    Q_UNUSED(res);
+}
+
+void AiMcpController::refreshBatches() {
+    if (!m_engine || !m_engine->engineHandle().isValid()) return;
+    if (!m_library || !m_library->libraryOpen() || m_library->currentDbPath().isEmpty()) {
+        m_actionBatches.clear();
+        emit batchesChanged();
+        return;
+    }
+    const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
+    FfiAsync::dispatch(
+        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_list_batches_async,
+        [this](const FfiCallResult& res) {
+            if (!res.isOk()) return;
+            const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
+            m_actionBatches =
+                JsonUtil::toVariantMapList(obj.value(QStringLiteral("batches")).toArray());
+            emit batchesChanged();
+        },
+        dbUtf8.constData(), static_cast<uint32_t>(30));
+}
+
+void AiMcpController::undoBatch(const QString& batchId) {
+    if (!m_engine || !m_engine->engineHandle().isValid() || !m_library || !m_library->libraryOpen()) {
+        return;
+    }
+    const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
+    const QByteArray bidUtf8 = batchId.toUtf8();
+    const bool ro = m_library->readOnly();
+    FfiAsync::dispatch(
+        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_undo_batch_async,
+        [this](const FfiCallResult& res) {
+            if (!res.isOk()) {
+                showToast(QStringLiteral("撤销失败：%1").arg(res.message),
+                          QStringLiteral("error"));
+                return;
+            }
+            const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
+            showToast(
+                obj.value(QStringLiteral("summary")).toString(QStringLiteral("已撤销批次")),
+                QStringLiteral("ok"));
+            refreshBatches();
+        },
+        dbUtf8.constData(), ro, bidUtf8.constData());
+}
+
+void AiMcpController::resolveConfirm(bool approved) {
+    const QString reqId = m_pendingConfirm.value(QStringLiteral("requestId")).toString();
+    if (!reqId.isEmpty()) {
+        const QByteArray utf8 = reqId.toUtf8();
+        miaopic_agent_resolve_confirm(utf8.constData(), approved);
+    }
+    m_confirmOpen = false;
+    m_pendingConfirm.clear();
+    emit confirmChanged();
+}
+
+void AiMcpController::onRustEvent(const char* eventType, const char* payloadJson, void* userData) {
+    auto* self = static_cast<AiMcpController*>(userData);
+    if (!self || !eventType || !payloadJson) return;
+    const QString ev = QString::fromUtf8(eventType);
+    const QByteArray payload(payloadJson);
+    QMetaObject::invokeMethod(
+        self, [self, ev, payload]() { self->handleRustEventOnGuiThread(ev, payload); },
+        Qt::QueuedConnection);
+}
+
+void AiMcpController::handleRustEventOnGuiThread(const QString& eventType,
+                                                 const QByteArray& payloadUtf8) {
+    const QJsonObject obj = JsonUtil::parseObject(payloadUtf8);
+    if (eventType == QStringLiteral("mcp.library_mutated")) {
+        if (m_library && m_library->libraryOpen()) {
+            m_library->refreshSnapshot();
+        }
+        const QString boardId = obj.value(QStringLiteral("boardId")).toString();
+        if (m_board && m_board->boardOpen() && !boardId.isEmpty() && m_board->boardId() == boardId) {
+            m_board->openBoard(boardId);
+        }
+        if (m_organize && !m_organize->activeDetailAssetId().isEmpty()) {
+            const QJsonArray assets = obj.value(QStringLiteral("assetIds")).toArray();
+            for (const QJsonValue& v : assets) {
+                if (v.toString() == m_organize->activeDetailAssetId()) {
+                    m_organize->loadAssetDetail(m_organize->activeDetailAssetId());
+                    break;
+                }
+            }
+        }
+        refreshBatches();
+        return;
+    }
+
+    if (eventType == QStringLiteral("agent.confirm_required")) {
+        m_pendingConfirm = obj.toVariantMap();
+        m_confirmOpen = true;
+        emit confirmChanged();
+        return;
+    }
+
+    if (eventType == QStringLiteral("ai.chat_status")) {
+        m_chatStatusText = obj.value(QStringLiteral("status")).toString();
+        emit chatBusyChanged();
+        return;
+    }
+
+    if (eventType == QStringLiteral("ai.task_progress")) {
+        m_aiTaskLabel = obj.value(QStringLiteral("label")).toString();
+        m_aiTaskDone = obj.value(QStringLiteral("done")).toInt(0);
+        m_aiTaskTotal = obj.value(QStringLiteral("total")).toInt(0);
+        m_aiTaskCurrentItem = obj.value(QStringLiteral("item")).toString();
+        emit aiTaskChanged();
+    }
+}
+
+void AiMcpController::showToast(const QString& message, const QString& tone) {
+    if (m_shell) m_shell->showToast(message, tone);
+}
+
+}  // namespace miaopic

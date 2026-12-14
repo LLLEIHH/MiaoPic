@@ -88,6 +88,8 @@ int main(int argc, char* argv[]) {
         engine.singletonInstance<miaopic::BoardController*>("MiaoPic", "BoardController");
     auto* qmlPluginCtrl =
         engine.singletonInstance<miaopic::PluginController*>("MiaoPic", "PluginController");
+    auto* qmlAiMcpCtrl =
+        engine.singletonInstance<miaopic::AiMcpController*>("MiaoPic", "AiMcpController");
     auto* qmlSyncCtrl =
         engine.singletonInstance<miaopic::SyncController*>("MiaoPic", "SyncController");
     auto* qmlAssetCtxCtrl = engine.singletonInstance<miaopic::AssetContextController*>(
@@ -100,8 +102,9 @@ int main(int argc, char* argv[]) {
         qmlLibraryCtrl != &coordinator.library() || qmlImportCtrl != &coordinator.importCtrl() ||
         qmlOrganizeCtrl != &coordinator.organize() || qmlSearchCtrl != &coordinator.search() ||
         qmlTransferCtrl != &coordinator.transfer() || qmlBoardCtrl != &coordinator.board() ||
-        qmlPluginCtrl != &coordinator.plugin() || qmlSyncCtrl != &coordinator.sync() ||
-        qmlAssetCtxCtrl != &coordinator.assetContext() || qmlStudioCtrl != &coordinator.studio()) {
+        qmlPluginCtrl != &coordinator.plugin() || qmlAiMcpCtrl != &coordinator.aiMcp() ||
+        qmlSyncCtrl != &coordinator.sync() || qmlAssetCtxCtrl != &coordinator.assetContext() ||
+        qmlStudioCtrl != &coordinator.studio()) {
         qCritical() << "[Smoke] QML singleton identity mismatch!";
         return 5;
     }
@@ -303,7 +306,7 @@ int main(int argc, char* argv[]) {
                                                 return;
                                             }
 
-                                            // 阶段 4：验证 PreferencesModal 5 个懒加载 Tab 与 ShortcutRegistry 零报错实例化
+                                            // 阶段 4：验证 PreferencesModal 7 个懒加载 Tab 与 ShortcutRegistry 零报错实例化
                                             smokeWin->setProperty("preferencesModalOpen", true);
                                             QCoreApplication::processEvents();
                                             auto* tabLoader = smokeWin->findChild<QObject*>(
@@ -314,6 +317,8 @@ int main(int argc, char* argv[]) {
                                                 QStringLiteral("browse"),
                                                 QStringLiteral("performance"),
                                                 QStringLiteral("workflow"),
+                                                QStringLiteral("ai"),
+                                                QStringLiteral("mcp"),
                                                 QStringLiteral("shortcuts"),
                                             };
                                             for (const QString& tabId : tabs) {

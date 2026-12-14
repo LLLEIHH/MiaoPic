@@ -1,0 +1,26 @@
+[package]
+name = "miaopic-mcp"
+version = "3.0.0"
+description = "MiaoPic 混合形态 MCP Server（桌面内嵌 Streamable HTTP + 独立 stdio 自动代理/离线桥接器）"
+license = "GPL-3.0"
+edition = "2021"
+rust-version = "1.85"
+
+[lib]
+name = "miaopic_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "miaopic-mcp"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.23"
+miaopic-ai = { path = "../miaopic-ai" }
+miaopic-core = { path = "../miaopic-core" }
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

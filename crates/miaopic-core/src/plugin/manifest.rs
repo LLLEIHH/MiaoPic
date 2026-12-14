@@ -32,6 +32,11 @@ pub const KNOWN_PERMISSIONS: &[&str] = &[
     "fs:write",
     "network",
     "clipboard",
+    "ai:invoke",
+    "ai:generate",
+    "board:read",
+    "board:write",
+    "annotation:write",
 ];
 
 /// 已知动作挂载位置。
@@ -258,8 +263,8 @@ impl PluginManifest {
             self.version
         );
         ensure_valid!(
-            self.api_version == "1.0",
-            "不支持的插件 apiVersion: {:?}（当前宿主支持 \"1.0\"）",
+            self.api_version == "1.0" || self.api_version == "1.1",
+            "不支持的插件 apiVersion: {:?}（当前宿主支持 \"1.0\" / \"1.1\"）",
             self.api_version
         );
         validate_min_app_version(&self.id, &self.min_app_version)?;

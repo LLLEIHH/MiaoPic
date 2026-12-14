@@ -1,0 +1,384 @@
+#include "controllers/AiMcpController.h"
+
+#include <QJsonArray>
+
+#include "controllers/AppShellController.h"
+#include "controllers/EngineController.h"
+#include "controllers/LibraryController.h"
+#include "miaopic_ffi.h"
+
+namespace miaopic {
+
+void AiMcpController::setChatSidebarOpen(bool open) {
+    if (m_chatSidebarOpen == open) return;
+    m_chatSidebarOpen = open;
+    emit chatSidebarOpenChanged();
+    if (open) {
+        refreshChatSessions();
+        refreshSemanticStats();
+    }
+}
+
+void AiMcpController::refreshChatSessions() {
+    if (!m_engine || !m_engine->engineHandle().isValid()) return;
+    if (!m_library || !m_library->libraryOpen() || m_library->currentDbPath().isEmpty()) {
+        m_chatSessions.clear();
+        m_activeSessionId.clear();
+        m_chatMessages.clear();
+        emit chatStateChanged();
+        return;
+    }
+    const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
+    FfiAsync::dispatch(
+        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_chat_list_sessions_async,
+        [this](const FfiCallResult& res) {
+            if (!res.isOk()) return;
+            const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
+            m_chatSessions =
+                JsonUtil::toVariantMapList(obj.value(QStringLiteral("sessions")).toArray());
+            bool activeExists = false;
+            for (const QVariant& v : m_chatSessions) {
+                if (v.toMap().value(QStringLiteral("id")).toString() == m_activeSessionId) {
+                    activeExists = true;
+                    break;
+                }
+            }
+            if (!activeExists) {
+                m_activeSessionId = m_chatSessions.isEmpty()
+                                        ? QString()
+                                        : m_chatSessions.first()
+                                              .toMap()
+                                              .value(QStringLiteral("id"))
+                                              .toString();
+            }
+            emit chatStateChanged();
+            if (!m_activeSessionId.isEmpty()) {
+                loadSessionMessages(m_activeSessionId);
+            } else {
+                m_chatMessages.clear();
+                emit chatStateChanged();
+            }
+        },
+        dbUtf8.constData());
+}
+
+void AiMcpController::createChatSession(const QString& title) {
+    if (!m_engine || !m_engine->engineHandle().isValid() || !m_library || !m_library->libraryOpen()) {
+        return;
+    }
+    const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
+    const QByteArray titleUtf8 = title.trimmed().toUtf8();
+    FfiAsync::dispatch(
+        m_engine->engineHandle(), m_engine->dispatcher(), this,
+        miaopic_ai_chat_create_session_async,
+        [this](const FfiCallResult& res) {
+            if (!res.isOk()) {
+                showToast(QStringLiteral("新建对话失败：%1").arg(res.message),
+                          QStringLiteral("error"));
+                return;
+            }
+            const QJsonObject sess =
+                JsonUtil::parseObject(res.payloadJsonUtf8).value(QStringLiteral("session")).toObject();
+            m_activeSessionId = sess.value(QStringLiteral("id")).toString();
+            m_chatMessages.clear();
+            refreshChatSessions();
+        },
+        dbUtf8.constData(), titleUtf8.constData());
+}
+
+void AiMcpController::selectChatSession(const QString& sessionId) {
+    if (sessionId.isEmpty() || sessionId == m_activeSessionId) return;
+    m_activeSessionId = sessionId;
+    emit chatStateChanged();
+    loadSessionMessages(sessionId);
+}
+
+void AiMcpController::deleteChatSession(const QString& sessionId) {
+    if (!m_engine || !m_engine->engineHandle().isValid() || !m_library || !m_library->libraryOpen()) {
+        return;
+    }
+    const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
+    const QByteArray sidUtf8 = sessionId.toUtf8();
+    FfiAsync::dispatch(
+        m_engine->engineHandle(), m_engine->dispatcher(), this,
+        miaopic_ai_chat_delete_session_async,
+        [this, sessionId](const FfiCallResult& res) {
+            if (res.isOk()) {
+                if (m_activeSessionId == sessionId) {
+                    m_activeSessionId.clear();
+                    m_chatMessages.clear();
+                }
+                refreshChatSessions();
+            }
+        },
+        dbUtf8.constData(), sidUtf8.constData());
+}
+
+void AiMcpController::loadSessionMessages(const QString& sessionId) {
+    if (!m_engine || !m_engine->engineHandle().isValid() || !m_library || !m_library->libraryOpen()) {
+        return;
+    }
+    const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
+    const QByteArray sidUtf8 = sessionId.toUtf8();
+    FfiAsync::dispatch(
+        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_chat_list_messages_async,
+        [this, sessionId](const FfiCallResult& res) {
+            if (!res.isOk() || m_activeSessionId != sessionId) return;
+            const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
+            m_chatMessages =
+                JsonUtil::toVariantMapList(obj.value(QStringLiteral("messages")).toArray());
+            emit chatStateChanged();
+        },
+        dbUtf8.constData(), sidUtf8.constData());
+}
+
+void AiMcpController::sendChatMessage(const QString& text, bool attachImages) {
+    const QString clean = text.trimmed();
+    if (clean.isEmpty() || m_chatBusy) return;
+    if (!m_engine || !m_engine->engineHandle().isValid() || !m_library || !m_library->libraryOpen()) {
+        showToast(QStringLiteral("请先打开一个素材库再与 AI 助手对话"), QStringLiteral("info"));
+        return;
+    }
+
+    if (m_activeSessionId.isEmpty()) {
+        const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
+        const QByteArray titleUtf8 = clean.left(24).toUtf8();
+        FfiAsync::dispatch(
+            m_engine->engineHandle(), m_engine->dispatcher(), this,
+            miaopic_ai_chat_create_session_async,
+            [this, clean, attachImages](const FfiCallResult& res) {
+                if (!res.isOk()) {
+                    showToast(QStringLiteral("创建对话失败：%1").arg(res.message),
+                              QStringLiteral("error"));
+                    return;
+                }
+                const QJsonObject sess = JsonUtil::parseObject(res.payloadJsonUtf8)
+                                             .value(QStringLiteral("session"))
+                                             .toObject();
+                const QString sid = sess.value(QStringLiteral("id")).toString();
+                m_activeSessionId = sid;
+                sendChatToSession(sid, clean, attachImages);
+            },
+            dbUtf8.constData(), titleUtf8.constData());
+        return;
+    }
+
+    sendChatToSession(m_activeSessionId, clean, attachImages);
+}
+
+void AiMcpController::sendChatToSession(const QString& sessionId, const QString& text,
+                                        bool attachImages) {
+    // 先在本地消息流乐观插入用户气泡
+    QVariantMap userBubble;
+    userBubble.insert(QStringLiteral("id"), QStringLiteral("pending_user"));
+    userBubble.insert(QStringLiteral("role"), QStringLiteral("user"));
+    userBubble.insert(QStringLiteral("content"), text);
+    userBubble.insert(QStringLiteral("toolCalls"), QVariantList{});
+    m_chatMessages.append(userBubble);
+    m_chatBusy = true;
+    m_chatStatusText = QStringLiteral("正在连接模型...");
+    emit chatStateChanged();
+    emit chatBusyChanged();
+
+    const QByteArray dirUtf8 = m_configDir.toUtf8();
+    const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
+    const QByteArray sidUtf8 = sessionId.toUtf8();
+    const QByteArray txtUtf8 = text.toUtf8();
+    const bool ro = m_library->readOnly();
+
+    FfiAsync::dispatch(
+        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_chat_send_async,
+        [this, sessionId](const FfiCallResult& res) {
+            m_chatBusy = false;
+            m_chatStatusText.clear();
+            emit chatBusyChanged();
+            if (!res.isOk()) {
+                QVariantMap errBubble;
+                errBubble.insert(QStringLiteral("id"), QStringLiteral("err_reply"));
+                errBubble.insert(QStringLiteral("role"), QStringLiteral("assistant"));
+                errBubble.insert(QStringLiteral("content"),
+                                 QStringLiteral("⚠️ 请求失败：%1").arg(res.message));
+                errBubble.insert(QStringLiteral("toolCalls"), QVariantList{});
+                m_chatMessages.append(errBubble);
+                emit chatStateChanged();
+                return;
+            }
+            refreshChatSessions();
+            loadSessionMessages(sessionId);
+        },
+        dirUtf8.constData(), dbUtf8.constData(), ro, sidUtf8.constData(), txtUtf8.constData(),
+        attachImages);
+}
+
+void AiMcpController::runVisionBatch(const QString& mode, const QStringList& assetIds) {
+    if (m_aiTaskRunning) {
+        showToast(QStringLiteral("已有后台 AI 任务正在执行，请等待完成或先中止"),
+                  QStringLiteral("info"));
+        return;
+    }
+    if (!m_engine || !m_engine->engineHandle().isValid() || !m_library || !m_library->libraryOpen()) {
+        return;
+    }
+    const QStringList targets = assetIds.isEmpty() ? m_selectedAssetIds : assetIds;
+    if (targets.isEmpty()) {
+        showToast(QStringLiteral("请先在画廊中选择至少 1 张素材"), QStringLiteral("info"));
+        return;
+    }
+
+    m_aiTaskRunning = true;
+    m_aiTaskLabel = QStringLiteral("启动 AI 视觉分析...");
+    m_aiTaskDone = 0;
+    m_aiTaskTotal = targets.size();
+    m_aiTaskCurrentItem.clear();
+    emit aiTaskChanged();
+
+    const QByteArray dirUtf8 = m_configDir.toUtf8();
+    const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
+    const QByteArray modeUtf8 = mode.toUtf8();
+    const QByteArray idsUtf8 = JsonUtil::toCompact(QJsonArray::fromStringList(targets));
+    const bool ro = m_library->readOnly();
+
+    FfiAsync::dispatch(
+        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_vision_batch_async,
+        [this](const FfiCallResult& res) {
+            m_aiTaskRunning = false;
+            emit aiTaskChanged();
+            if (!res.isOk()) {
+                showToast(QStringLiteral("AI 视觉任务失败：%1").arg(res.message),
+                          QStringLiteral("error"));
+                return;
+            }
+            const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
+            const int okCnt = obj.value(QStringLiteral("processed")).toInt(0);
+            const int failCnt = obj.value(QStringLiteral("failed")).toInt(0);
+            const bool cancelled = obj.value(QStringLiteral("cancelled")).toBool(false);
+            showToast(QStringLiteral("%1：成功 %2 项%3")
+                          .arg(cancelled ? QStringLiteral("任务已中止") : QStringLiteral("AI 视觉整理完成"))
+                          .arg(okCnt)
+                          .arg(failCnt > 0 ? QStringLiteral("，失败 %1 项").arg(failCnt) : QString()),
+                      failCnt > 0 ? QStringLiteral("warn") : QStringLiteral("ok"));
+            refreshBatches();
+        },
+        dirUtf8.constData(), dbUtf8.constData(), ro, modeUtf8.constData(), idsUtf8.constData());
+}
+
+void AiMcpController::buildSemanticIndex(const QStringList& assetIds) {
+    if (m_aiTaskRunning) {
+        showToast(QStringLiteral("已有后台 AI 任务正在执行"), QStringLiteral("info"));
+        return;
+    }
+    if (!m_engine || !m_engine->engineHandle().isValid() || !m_library || !m_library->libraryOpen()) {
+        return;
+    }
+
+    m_aiTaskRunning = true;
+    m_aiTaskLabel = QStringLiteral("构建语义向量索引");
+    m_aiTaskDone = 0;
+    m_aiTaskTotal = assetIds.size();
+    m_aiTaskCurrentItem.clear();
+    emit aiTaskChanged();
+
+    const QByteArray dirUtf8 = m_configDir.toUtf8();
+    const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
+    const QByteArray idsUtf8 =
+        assetIds.isEmpty() ? QByteArray() : JsonUtil::toCompact(QJsonArray::fromStringList(assetIds));
+    const bool ro = m_library->readOnly();
+
+    FfiAsync::dispatch(
+        m_engine->engineHandle(), m_engine->dispatcher(), this,
+        miaopic_ai_build_semantic_index_async,
+        [this](const FfiCallResult& res) {
+            m_aiTaskRunning = false;
+            emit aiTaskChanged();
+            if (!res.isOk()) {
+                showToast(QStringLiteral("语义索引构建失败：%1").arg(res.message),
+                          QStringLiteral("error"));
+                return;
+            }
+            const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
+            const int indexed = obj.value(QStringLiteral("indexed")).toInt(0);
+            const int failed = obj.value(QStringLiteral("failed")).toInt(0);
+            showToast(QStringLiteral("语义索引已更新：%1 项已向量化%2")
+                          .arg(indexed)
+                          .arg(failed > 0 ? QStringLiteral("，失败 %1 项").arg(failed) : QString()),
+                      failed > 0 ? QStringLiteral("warn") : QStringLiteral("ok"));
+            refreshSemanticStats();
+        },
+        dirUtf8.constData(), dbUtf8.constData(), ro, FfiAsync::cStrOrNull(idsUtf8));
+}
+
+void AiMcpController::refreshSemanticStats() {
+    if (!m_engine || !m_engine->engineHandle().isValid() || !m_library || !m_library->libraryOpen()) {
+        m_semanticStats.clear();
+        emit semanticStatsChanged();
+        return;
+    }
+    const QByteArray dirUtf8 = m_configDir.toUtf8();
+    const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
+    FfiAsync::dispatch(
+        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_semantic_stats_async,
+        [this](const FfiCallResult& res) {
+            if (!res.isOk()) return;
+            m_semanticStats = JsonUtil::parseObject(res.payloadJsonUtf8).toVariantMap();
+            emit semanticStatsChanged();
+        },
+        dirUtf8.constData(), dbUtf8.constData());
+}
+
+void AiMcpController::cancelAiTask() {
+    miaopic_ai_cancel_bg_task();
+    showToast(QStringLiteral("正在中止当前 AI 后台任务..."), QStringLiteral("info"));
+}
+
+void AiMcpController::runNlSearch(const QString& naturalQuery) {
+    if (!m_engine || !m_engine->engineHandle().isValid() || !m_library || !m_library->libraryOpen()) {
+        return;
+    }
+    const QString clean = naturalQuery.trimmed();
+    if (clean.isEmpty()) return;
+
+    m_nlSearching = true;
+    emit nlSearchChanged();
+
+    const QByteArray dirUtf8 = m_configDir.toUtf8();
+    const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
+    const QByteArray qUtf8 = clean.toUtf8();
+    const QByteArray fidUtf8 = m_library->activeFolderId().toUtf8();
+
+    FfiAsync::dispatch(
+        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_nl_search_async,
+        [this](const FfiCallResult& res) {
+            m_nlSearching = false;
+            if (!res.isOk()) {
+                emit nlSearchChanged();
+                showToast(QStringLiteral("AI 自然语言搜索失败：%1").arg(res.message),
+                          QStringLiteral("error"));
+                return;
+            }
+            const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
+            m_lastNlSearch = obj.toVariantMap();
+            emit nlSearchChanged();
+
+            const QString omni = obj.value(QStringLiteral("omniQuery")).toString().trimmed();
+            const QString sem = obj.value(QStringLiteral("semanticQuery")).toString().trimmed();
+            const QString combined = (!omni.isEmpty() && !sem.isEmpty())
+                                         ? QStringLiteral("%1 %2").arg(omni, sem)
+                                         : (!omni.isEmpty() ? omni : sem);
+            if (!combined.isEmpty() && m_library) {
+                m_library->setSearchQuery(combined);
+            }
+            showToast(QStringLiteral("AI 检索：%1（命中 %2 项）")
+                          .arg(obj.value(QStringLiteral("explanation")).toString())
+                          .arg(obj.value(QStringLiteral("total")).toInt(0)),
+                      QStringLiteral("ok"));
+        },
+        dirUtf8.constData(), dbUtf8.constData(), qUtf8.constData(), FfiAsync::cStrOrNull(fidUtf8),
+        static_cast<uint32_t>(100));
+}
+
+void AiMcpController::clearNlSearchBanner() {
+    m_lastNlSearch.clear();
+    emit nlSearchChanged();
+}
+
+}  // namespace miaopic

@@ -4,6 +4,8 @@ members = [
     "crates/miaopic-codec-abi",
     "crates/miaopic-codec-reference",
     "crates/miaopic-core",
+    "crates/miaopic-ai",
+    "crates/miaopic-mcp",
     "crates/miaopic-ffi",
     "crates/miaopic-plugin-sdk",
     "crates/miaopic-plugin-sidecar",

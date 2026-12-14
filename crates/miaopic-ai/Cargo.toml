@@ -1,0 +1,29 @@
+[package]
+name = "miaopic-ai"
+version = "3.0.0"
+description = "MiaoPic 内置 AI 模型配置中心、DPAPI 加密凭证存储与多协议 HTTP 客户端"
+license = "GPL-3.0"
+edition = "2021"
+rust-version = "1.85"
+
+[dependencies]
+base64 = "0.23"
+miaopic-core = { path = "../miaopic-core" }
+blake3 = "1"
+png = "0.18"
+rand = "0.10"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+ulid = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+    "Win32_Security_Cryptography",
+] }
+
+[dev-dependencies]
+tempfile = "3"

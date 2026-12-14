@@ -36,7 +36,7 @@ Item {
         || host.trashConfirmOpen || host.folderDeleteConfirmOpen || host.folderDissolveConfirmOpen
         || folderActionModal.open || folderColorPickerModal.open || indexedFolderActionModal.open
         || LibraryController.lockConflictOpen || commandPalette.open
-        || pluginActionDialog.open || ctxOverlays.anyModalOpen
+        || pluginActionDialog.open || AiMcpController.confirmOpen || ctxOverlays.anyModalOpen
 
     signal clearGallerySelection()
     signal closeLightboxRequested()
@@ -83,6 +83,7 @@ Item {
 
     function dismissTopModal(): bool {
         // PluginActionDialog 必须位于 seqEscape 首位，确保插件弹窗优先关闭
+        if (AiMcpController.confirmOpen) { AiMcpController.resolveConfirm(false); return true }
         if (pluginActionDialog.open) { pluginActionDialog.open = false; return true }
         if (commandPalette.open) { commandPalette.closePalette(); return true }
         if (host.duplicateStudioOpen) { host.duplicateStudioOpen = false; return true }
@@ -367,5 +368,10 @@ Item {
                 onOpenChanged: if (!open) Qt.callLater(() => { if (!pluginActionDialog.item || !pluginActionDialog.item.open) pluginActionDialog.open = false })
             }
         }
+    }
+    ModalLoader {
+        active: AiMcpController.confirmOpen
+        z: 30
+        sourceComponent: Component { AiConfirmModal {} }
     }
 }

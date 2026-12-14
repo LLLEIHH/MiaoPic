@@ -1,0 +1,527 @@
+//! 统一生图/修图闭环：支持 ComfyUI 模板与云端生图 API（OpenAI / Gemini），
+//! 自动安全落盘入库（永不覆盖原图）、记录衍生血缘（`asset_lineage`）并在白板参考图旁自动落位。
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use miaopic_core::agent_tools::{
+    execute_tool, PermissionConfig, ToolContext, UiContextSnapshot,
+};
+use miaopic_core::board;
+use miaopic_core::db::ai_audit::ActionSource;
+use miaopic_core::db::ids::new_id;
+use miaopic_core::db::migrate::now_ms;
+use miaopic_core::db::plugin_store::{self, PluginMetaUpsert};
+use miaopic_core::db::util::write_part_atomic;
+use miaopic_core::db::{asset_detail, comfy_templates, fts, lineage, pool, roots};
+use miaopic_core::error::{MiaoError, MiaoResult};
+use miaopic_core::media::decode;
+use miaopic_core::media::palette;
+
+use crate::comfyui::{inject_workflow_bindings, submit_and_fetch_images, upload_image_multipart};
+use crate::config::{AiConfigStore, AiProtocol};
+use crate::http::{send_request, HttpRequest};
+use crate::vision::resolve_slot;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageGenRequest {
+    /// `"comfyui" | "cloud"`
+    pub provider: String,
+    #[serde(default)]
+    pub workflow_id: Option<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub negative_prompt: Option<String>,
+    #[serde(default)]
+    pub reference_asset_ids: Vec<String>,
+    #[serde(default)]
+    pub params: HashMap<String, Value>,
+    #[serde(default)]
+    pub folder_id: Option<String>,
+    #[serde(default)]
+    pub place_on_board_id: Option<String>,
+    #[serde(default)]
+    pub anchor_node_id: Option<String>,
+    #[serde(default = "default_relation")]
+    pub relation_type: String,
+}
+
+fn default_relation() -> String {
+    "img2img".to_string()
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageGenOutcome {
+    pub provider: String,
+    pub model: String,
+    pub generated_asset_ids: Vec<String>,
+    pub placed_node_ids: Vec<String>,
+    pub board_id: Option<String>,
+    pub batch_id: Option<String>,
+}
+
+/// 执行统一生图/修图闭环：调用 ComfyUI 或云端 API → 安全落盘入库 → 写血缘与元数据 → 可选白板自动落位。
+pub fn run_image_generation<F>(
+    store: &AiConfigStore,
+    db_path: &Path,
+    read_only: bool,
+    req: &ImageGenRequest,
+    cancel_flag: Arc<AtomicBool>,
+    mut on_progress: F,
+) -> MiaoResult<ImageGenOutcome>
+where
+    F: FnMut(&str),
+{
+    if read_only {
+        return Err(MiaoError::InvalidArgs("只读素材库禁止写入 AI 生图产物".into()));
+    }
+    if req.prompt.trim().is_empty() && req.provider != "comfyui" {
+        return Err(MiaoError::InvalidArgs("请输入生图提示词".into()));
+    }
+
+    let (raw_images, engine_label, model_label, wf_id_used) = if req.provider == "comfyui" {
+        run_via_comfyui(store, db_path, req, cancel_flag, &mut on_progress)?
+    } else {
+        run_via_cloud(store, db_path, req, &mut on_progress)?
+    };
+
+    on_progress("正在将生成图安全入库并记录衍生血缘...");
+    let mut generated_ids = Vec::new();
+    for (idx, bytes) in raw_images.into_iter().enumerate() {
+        let aid = import_generated_image_bytes(
+            db_path,
+            &bytes,
+            idx,
+            &engine_label,
+            &model_label,
+            &wf_id_used,
+            req,
+        )?;
+        generated_ids.push(aid);
+    }
+
+    // 若在白板上下文中触发，自动将产物落位至参考图右侧 +32px
+    let mut placed_node_ids = Vec::new();
+    let mut board_batch_id = None;
+    if let Some(bid) = req.place_on_board_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        on_progress("正在将生成图自动落位到白板画布...");
+        let (nids, bid_batch) = place_generated_on_board(
+            db_path,
+            bid,
+            req.anchor_node_id.as_deref(),
+            &generated_ids,
+        )?;
+        placed_node_ids = nids;
+        board_batch_id = bid_batch;
+    }
+
+    Ok(ImageGenOutcome {
+        provider: engine_label,
+        model: model_label,
+        generated_asset_ids: generated_ids,
+        placed_node_ids,
+        board_id: req.place_on_board_id.clone(),
+        batch_id: board_batch_id,
+    })
+}
+
+fn run_via_comfyui<F>(
+    store: &AiConfigStore,
+    db_path: &Path,
+    req: &ImageGenRequest,
+    cancel_flag: Arc<AtomicBool>,
+    on_progress: &mut F,
+) -> MiaoResult<(Vec<Vec<u8>>, String, String, String)>
+where
+    F: FnMut(&str),
+{
+    let (provider, _key, _model, _edge) = resolve_slot(store, "comfyui")?;
+    let wf_id = req
+        .workflow_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if req.reference_asset_ids.is_empty() {
+            "builtin.comfy.txt2img"
+        } else {
+            "builtin.comfy.img2img"
+        });
+    let tpl = pool::with_ro(db_path, |db| comfy_templates::get_template(db.conn(), wf_id))?
+        .ok_or_else(|| MiaoError::AssetNotFound(format!("未找到 ComfyUI 模板: {wf_id}")))?;
+
+    // 上传参考图至 ComfyUI
+    let mut uploaded_map = HashMap::new();
+    for (idx, ref_id) in req.reference_asset_ids.iter().enumerate() {
+        let Some(det) = pool::with_ro(db_path, |db| asset_detail::asset_detail(db.conn(), ref_id))? else {
+            continue;
+        };
+        on_progress(&format!("正在上传参考图 {} 至 ComfyUI...", det.file_name));
+        let (_fmt, decoded) = decode::decode_file(Path::new(&det.abs_path))?;
+        let png_bytes = encode_rgba_to_png(&decoded)?;
+        let remote_name = upload_image_multipart(
+            &provider.base_url,
+            &format!("miaopic_ref_{}.png", det.id),
+            &png_bytes,
+        )?;
+        if idx == 0 {
+            uploaded_map.insert("referenceImage".to_string(), remote_name.clone());
+            uploaded_map.insert("image".to_string(), remote_name.clone());
+        }
+        uploaded_map.insert(format!("referenceImage{}", idx + 1), remote_name);
+    }
+
+    let mut merged_params = req.params.clone();
+    if !req.prompt.trim().is_empty() {
+        merged_params.insert("prompt".to_string(), Value::String(req.prompt.clone()));
+    }
+    if let Some(neg) = req.negative_prompt.as_deref().filter(|s| !s.trim().is_empty()) {
+        merged_params.insert("negativePrompt".to_string(), Value::String(neg.to_string()));
+    }
+
+    let patched = inject_workflow_bindings(&tpl.workflow_json, &tpl.bindings, &merged_params, &uploaded_map)?;
+    let imgs = submit_and_fetch_images(
+        &provider.base_url,
+        &patched,
+        &tpl.output_nodes,
+        cancel_flag,
+        on_progress,
+    )?;
+    Ok((imgs, "comfyui".into(), tpl.name, tpl.id))
+}
+
+fn run_via_cloud<F>(
+    store: &AiConfigStore,
+    db_path: &Path,
+    req: &ImageGenRequest,
+    on_progress: &mut F,
+) -> MiaoResult<(Vec<Vec<u8>>, String, String, String)>
+where
+    F: FnMut(&str),
+{
+    let (provider, api_key, model, max_edge) = resolve_slot(store, "imageGen")
+        .or_else(|_| resolve_slot(store, "vlm"))?;
+    let base = provider.base_url.trim().trim_end_matches('/');
+    on_progress(&format!("正在调用云端生图模型 {model}..."));
+
+    match provider.protocol {
+        AiProtocol::OpenaiCompatible => {
+            let mut headers = vec![("Content-Type".into(), "application/json".into())];
+            if let Some(k) = api_key.as_deref().filter(|s| !s.is_empty()) {
+                headers.push(("Authorization".into(), format!("Bearer {k}")));
+            }
+            let payload = json!({
+                "model": model,
+                "prompt": req.prompt,
+                "n": 1,
+                "size": "1024x1024",
+                "response_format": "b64_json"
+            });
+            let resp = send_request(&HttpRequest {
+                method: "POST".into(),
+                url: format!("{base}/images/generations"),
+                headers,
+                body: Some(serde_json::to_vec(&payload).unwrap_or_default()),
+                timeout_ms: 120_000,
+            })?;
+            if !(200..300).contains(&resp.status) {
+                return Err(MiaoError::IoPermission(format!(
+                    "云端生图失败 HTTP {}: {}",
+                    resp.status,
+                    resp.body_text()
+                )));
+            }
+            let v: Value = serde_json::from_slice(&resp.body)
+                .map_err(|e| MiaoError::InvalidArgs(format!("解析云端生图响应失败: {e}")))?;
+            let mut out = Vec::new();
+            if let Some(arr) = v.get("data").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(b64) = item.get("b64_json").and_then(Value::as_str) {
+                        if let Ok(bytes) = BASE64.decode(b64.as_bytes()) {
+                            out.push(bytes);
+                        }
+                    }
+                }
+            }
+            if out.is_empty() {
+                return Err(MiaoError::InvalidArgs("云端生图响应中未找到 b64_json 图像数据".into()));
+            }
+            Ok((out, provider.id, model, String::new()))
+        }
+        AiProtocol::Gemini => {
+            let mut url = format!("{base}/models/{model}:generateContent");
+            if let Some(k) = api_key.as_deref().filter(|s| !s.is_empty()) {
+                url.push_str(&format!("?key={k}"));
+            }
+            let mut parts = vec![json!({ "text": req.prompt })];
+            for ref_id in req.reference_asset_ids.iter().take(2) {
+                if let Some(det) = pool::with_ro(db_path, |db| asset_detail::asset_detail(db.conn(), ref_id))? {
+                    if let Ok((_, decoded)) = decode::decode_file(Path::new(&det.abs_path)) {
+                        let (tw, th) = miaopic_core::media::resize::fit_dimensions(decoded.width, decoded.height, max_edge);
+                        let small = if tw != decoded.width || th != decoded.height {
+                            miaopic_core::media::resize::resize_to(&decoded, tw, th).unwrap_or(decoded)
+                        } else {
+                            decoded
+                        };
+                        let webp = miaopic_core::media::resize::encode_webp(&small, 86);
+                        parts.push(json!({
+                            "inlineData": { "mimeType": "image/webp", "data": BASE64.encode(webp) }
+                        }));
+                    }
+                }
+            }
+            let payload = json!({
+                "contents": [{ "role": "user", "parts": parts }],
+                "generationConfig": { "responseModalities": ["IMAGE", "TEXT"] }
+            });
+            let resp = send_request(&HttpRequest {
+                method: "POST".into(),
+                url,
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: Some(serde_json::to_vec(&payload).unwrap_or_default()),
+                timeout_ms: 120_000,
+            })?;
+            if !(200..300).contains(&resp.status) {
+                return Err(MiaoError::IoPermission(format!(
+                    "Gemini 生图失败 HTTP {}: {}",
+                    resp.status,
+                    resp.body_text()
+                )));
+            }
+            let v: Value = serde_json::from_slice(&resp.body)
+                .map_err(|e| MiaoError::InvalidArgs(format!("解析 Gemini 生图响应失败: {e}")))?;
+            let mut out = Vec::new();
+            if let Some(parts_arr) = v.pointer("/candidates/0/content/parts").and_then(Value::as_array) {
+                for p in parts_arr {
+                    if let Some(b64) = p.pointer("/inlineData/data").and_then(Value::as_str) {
+                        if let Ok(bytes) = BASE64.decode(b64.as_bytes()) {
+                            out.push(bytes);
+                        }
+                    }
+                }
+            }
+            if out.is_empty() {
+                return Err(MiaoError::InvalidArgs("Gemini 响应中未包含生成的图像数据（请确认所选模型支持图像输出）".into()));
+            }
+            Ok((out, provider.id, model, String::new()))
+        }
+        other => Err(MiaoError::InvalidArgs(format!(
+            "协议 {:?} 不支持云端生图，请配置 OpenAI 兼容、Gemini 或 ComfyUI 槽位",
+            other
+        ))),
+    }
+}
+
+fn import_generated_image_bytes(
+    db_path: &Path,
+    bytes: &[u8],
+    index: usize,
+    engine_label: &str,
+    model_label: &str,
+    workflow_id: &str,
+    req: &ImageGenRequest,
+) -> MiaoResult<String> {
+    let ext = if bytes.starts_with(b"\x89PNG") {
+        "png"
+    } else if bytes.starts_with(b"RIFF") && bytes.len() > 12 && &bytes[8..12] == b"WEBP" {
+        "webp"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "jpg"
+    } else {
+        "png"
+    };
+
+    let (root_id, root_path) = pool::with_ro(db_path, |db| {
+        let all = roots::list(db.conn())?;
+        all.into_iter()
+            .find(|r| !r.is_offline)
+            .map(|r| (r.id, PathBuf::from(r.root_path)))
+            .ok_or_else(|| MiaoError::InvalidArgs("素材库没有可用的在线根目录，无法保存 AI 生成图".into()))
+    })?;
+
+    let asset_id = new_id();
+    let file_name = format!("ai_gen_{}_{}.{}", &asset_id[..10], index + 1, ext);
+    let rel_path = format!("_ai_outputs/{file_name}");
+    let out_dir = root_path.join("_ai_outputs");
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| MiaoError::IoPermission(format!("创建 AI 产物目录失败: {e}")))?;
+    let abs_path = out_dir.join(&file_name);
+    write_part_atomic(&abs_path, bytes)?;
+
+    let hash = blake3::hash(bytes).to_hex().to_string();
+    let (_fmt, decoded) = decode::decode_file(&abs_path)?;
+    let w = i64::from(decoded.width);
+    let h = i64::from(decoded.height);
+    let ratio = if h > 0 { (w as f64) / (h as f64) } else { 1.0 };
+    let colors = palette::extract(&decoded);
+    let now = now_ms();
+
+    pool::with_rw(db_path, |db| {
+        db.conn().execute(
+            "INSERT INTO assets
+                (id, root_id, rel_path, file_name, ext, file_size, file_hash,
+                 natural_width, natural_height, aspect_ratio, color_mode, bit_depth,
+                 rating, note, source_url, is_offline, is_trashed, mtime_ms, imported_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'RGB', 8, 0, ?11, '', 0, 0, ?12, ?12, ?12)",
+            rusqlite::params![
+                asset_id,
+                root_id,
+                rel_path,
+                file_name,
+                ext,
+                bytes.len() as i64,
+                hash,
+                w,
+                h,
+                ratio,
+                format!("[AI 生成] {}", req.prompt.trim()),
+                now
+            ],
+        )?;
+
+        for (rank, c) in colors.iter().enumerate() {
+            let _ = db.conn().execute(
+                "INSERT OR REPLACE INTO asset_colors (asset_id, rank, hex, lab_l, lab_a, lab_b, ratio)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![asset_id, rank as i64, c.hex, c.lab_l, c.lab_a, c.lab_b, c.ratio],
+            );
+        }
+
+        if let Some(fid) = req.folder_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = db.conn().execute(
+                "INSERT OR IGNORE INTO asset_folders (asset_id, folder_id, added_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![asset_id, fid, now],
+            );
+        }
+
+        let _ = fts::refresh_for_assets(db.conn(), std::slice::from_ref(&asset_id));
+
+        // 写入扩展元数据（可在检查器展示并支持 Omni-Bar 检索）
+        let mut entries = vec![
+            PluginMetaUpsert { meta_key: "ai.engine".into(), meta_value: engine_label.into(), num_value: None },
+            PluginMetaUpsert { meta_key: "ai.model".into(), meta_value: model_label.into(), num_value: None },
+        ];
+        if !req.prompt.trim().is_empty() {
+            entries.push(PluginMetaUpsert {
+                meta_key: "ai.prompt".into(),
+                meta_value: req.prompt.trim().into(),
+                num_value: None,
+            });
+        }
+        if let Some(neg) = req.negative_prompt.as_deref().filter(|s| !s.trim().is_empty()) {
+            entries.push(PluginMetaUpsert {
+                meta_key: "ai.negative_prompt".into(),
+                meta_value: neg.trim().into(),
+                num_value: None,
+            });
+        }
+        let _ = plugin_store::meta_set_batch(db.conn_mut(), "miaopic.ai", &asset_id, &entries);
+
+        // 写入衍生血缘关系（N:M 支持多参考图）
+        let params_val = serde_json::to_value(&req.params).unwrap_or_else(|_| json!({}));
+        for parent_id in &req.reference_asset_ids {
+            let _ = lineage::upsert_lineage(
+                db.conn(),
+                &asset_id,
+                parent_id,
+                &req.relation_type,
+                engine_label,
+                model_label,
+                workflow_id,
+                req.prompt.trim(),
+                &params_val,
+            );
+        }
+        Ok(())
+    })?;
+
+    Ok(asset_id)
+}
+
+fn place_generated_on_board(
+    db_path: &Path,
+    board_id: &str,
+    anchor_node_id: Option<&str>,
+    generated_ids: &[String],
+) -> MiaoResult<(Vec<String>, Option<String>)> {
+    if generated_ids.is_empty() {
+        return Ok((Vec::new(), None));
+    }
+    let (_meta, nodes) = pool::with_ro(db_path, |db| board::load_board(db.conn(), board_id))?;
+
+    let anchor = anchor_node_id
+        .and_then(|aid| nodes.iter().find(|n| n.id == aid))
+        .or_else(|| nodes.last());
+
+    let (base_x, mut cursor_y, parent_id, target_w) = match anchor {
+        Some(n) => (n.x + n.width + 32.0, n.y, n.parent_id.clone(), n.width.clamp(220.0, 420.0)),
+        None => (80.0, 80.0, None, 320.0),
+    };
+
+    let mut upserts = Vec::with_capacity(generated_ids.len());
+    for gid in generated_ids {
+        let ratio = pool::with_ro(db_path, |db| asset_detail::asset_detail(db.conn(), gid))?
+            .map(|d| d.aspect_ratio.clamp(0.25, 4.0))
+            .unwrap_or(1.0);
+        let h = (target_w / ratio).clamp(120.0, 560.0);
+        upserts.push(json!({
+            "parentId": parent_id,
+            "nodeType": "image",
+            "assetId": gid,
+            "x": base_x,
+            "y": cursor_y,
+            "width": target_w,
+            "height": h
+        }));
+        cursor_y += h + 24.0;
+    }
+
+    let perms = PermissionConfig { board: true, ..Default::default() };
+    let ui = UiContextSnapshot::default();
+    let ctx = ToolContext {
+        db_path: Some(db_path),
+        read_only: false,
+        source: ActionSource::BuiltinAction,
+        client_name: "AI-Gen",
+        permissions: &perms,
+        ui_context: &ui,
+        confirm_hook: None,
+    };
+    let out = execute_tool(
+        &ctx,
+        "mutate_board_nodes",
+        json!({ "boardId": board_id, "upserts": upserts }),
+    )?;
+    let created: Vec<String> = out
+        .data
+        .get("createdIds")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    let batch_id = out.data.get("batchId").and_then(Value::as_str).map(str::to_string);
+    Ok((created, batch_id))
+}
+
+fn encode_rgba_to_png(img: &miaopic_core::media::DecodedImage) -> MiaoResult<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, img.width, img.height);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc
+        .write_header()
+        .map_err(|e| MiaoError::DecodeFailed(format!("PNG 头写入失败: {e}")))?;
+    writer
+        .write_image_data(&img.rgba)
+        .map_err(|e| MiaoError::DecodeFailed(format!("PNG 像素编码失败: {e}")))?;
+    drop(writer);
+    Ok(out)
+}

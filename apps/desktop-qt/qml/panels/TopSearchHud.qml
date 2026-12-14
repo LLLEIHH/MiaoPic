@@ -227,6 +227,7 @@ Item {
             }
             HudChipButton { iconName: "command"; tip: "快跳与命令面板 (" + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqCommandPalette) + " / " + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqCommandPaletteAlt) + ")"; onTriggered: hudRoot.openCommandPalette() }
             HudChipButton { iconName: "palette"; active: AppShellController.hueExplorerOpen; tip: "展开 / 收起跨目录色相探索条"; onTriggered: AppShellController.toggleHueExplorer() }
+            HudChipButton { iconName: "smart"; active: AiMcpController.chatSidebarOpen; tip: "切换右侧 AI 视觉助手侧边栏（对话整理 / 看图打标 / 白板编排）"; onTriggered: AiMcpController.toggleChatSidebar() }
             HudChipButton { iconName: "inspector"; active: AppShellController.inspectorOpen; tip: "切换右侧属性检查器 (I)"; onTriggered: AppShellController.toggleInspector() }
         }
 

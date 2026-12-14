@@ -1,0 +1,20 @@
+//! # MiaoPic 混合形态 MCP Server（`miaopic-mcp`）
+
+#![deny(clippy::all)]
+
+pub mod discovery;
+pub mod http_server;
+pub mod protocol;
+
+pub use discovery::{
+    default_discovery_path, read_discovery, remove_discovery, write_discovery, McpRuntimeDiscovery,
+};
+pub use http_server::McpHttpServerHandle;
+pub use protocol::{
+    handle_jsonrpc_frame, McpRuntimeState, MutationCallback, MCP_PROTOCOL_VERSION, MCP_SERVER_NAME,
+    MCP_SERVER_VERSION,
+};
+
+#[cfg(test)]
+#[path = "mcp_tests.rs"]
+mod tests;

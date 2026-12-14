@@ -16,6 +16,7 @@ pub mod installer;
 pub mod job_object;
 pub mod manifest;
 pub mod protocol;
+pub mod rpc_ai_board;
 pub mod rpc_dispatch;
 mod rpc_handlers;
 mod rpc_media_export;
@@ -39,6 +40,7 @@ pub use manifest::{
 pub use protocol::{
     ActionRunParams, ActionRunResult, RpcError, RpcNotification, RpcRequest, RpcResponse,
 };
+pub use rpc_ai_board::{register_plugin_ai_bridge, PluginAiBridgeFn};
 pub use runtime::{is_runtime_available, PluginRuntime};
 
 #[cfg(test)]

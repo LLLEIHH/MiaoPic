@@ -5,6 +5,7 @@
 #include <QString>
 #include <QTimer>
 
+#include "controllers/AiMcpController.h"
 #include "controllers/AppShellController.h"
 #include "controllers/AssetContextController.h"
 #include "controllers/BoardController.h"
@@ -74,6 +75,7 @@ public:
     [[nodiscard]] TransferController& transfer() noexcept { return m_transferController; }
     [[nodiscard]] BoardController& board() noexcept { return m_boardController; }
     [[nodiscard]] PluginController& plugin() noexcept { return m_pluginController; }
+    [[nodiscard]] AiMcpController& aiMcp() noexcept { return m_aiMcpController; }
     [[nodiscard]] SyncController& sync() noexcept { return m_syncController; }
     [[nodiscard]] AssetContextController& assetContext() noexcept {
         return m_assetContextController;
@@ -98,6 +100,7 @@ private:
     TransferController m_transferController;
     BoardController m_boardController;
     PluginController m_pluginController;
+    AiMcpController m_aiMcpController;
     SyncController m_syncController;
     AssetContextController m_assetContextController;
     StudioController m_studioController;

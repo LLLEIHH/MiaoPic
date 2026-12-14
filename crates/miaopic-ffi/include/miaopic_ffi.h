@@ -70,6 +70,16 @@ typedef void (*MiaoFfiAsyncCallback)(uint64_t request_id,
                                      void *user_data);
 
 /**
+ * 后台异步事件推送回调（导入 100ms 节流进度、目录监听变更推送等）。
+ *
+ * 回调在工作线程触发，Rust 在回调返回前保有 `event_type` 与 `payload_json` 内存，
+ * C++ 侧必须当场拷贝字符串再通过 `Qt::QueuedConnection` 投递到 GUI 线程。
+ */
+typedef void (*MiaoFfiEventCallback)(const char *event_type,
+                                     const char *payload_json,
+                                     void *user_data);
+
+/**
  * 单帧动图零拷贝解码结果。
  */
 typedef struct MiaoFfiAnimFrameResult {
@@ -155,16 +165,6 @@ typedef struct MiaoFfiLayoutConfig {
 } MiaoFfiLayoutConfig;
 
 /**
- * 后台异步事件推送回调（导入 100ms 节流进度、目录监听变更推送等）。
- *
- * 回调在工作线程触发，Rust 在回调返回前保有 `event_type` 与 `payload_json` 内存，
- * C++ 侧必须当场拷贝字符串再通过 `Qt::QueuedConnection` 投递到 GUI 线程。
- */
-typedef void (*MiaoFfiEventCallback)(const char *event_type,
-                                     const char *payload_json,
-                                     void *user_data);
-
-/**
  * Lightbox GPU 预览解码结果：
  * - `has_gain_map_dual == false`：`rgba16f_*` 承载线性 `RGBA16F`（`color_space`: `0 = scRGB`, `1 = Linear Display P3`）
  * - `has_gain_map_dual == true`：`base_rgba8_*` + `gainmap_rgba8_*` 承载 UltraHDR 零 CPU 合成双纹理
@@ -237,6 +237,211 @@ struct MiaoFfiResult miaopic_engine_ping_async(const struct MiaoEngineHandle *ha
                                                uint32_t wait_ms,
                                                MiaoFfiAsyncCallback callback,
                                                void *user_data);
+
+void miaopic_ai_register_event_listener(MiaoFfiEventCallback event_cb, void *event_user_data);
+
+bool miaopic_ai_cancel_bg_task(void);
+
+struct MiaoFfiResult miaopic_ai_chat_list_sessions_async(const struct MiaoEngineHandle *handle,
+                                                         uint64_t request_id,
+                                                         const char *db_path,
+                                                         MiaoFfiAsyncCallback callback,
+                                                         void *user_data);
+
+struct MiaoFfiResult miaopic_ai_chat_create_session_async(const struct MiaoEngineHandle *handle,
+                                                          uint64_t request_id,
+                                                          const char *db_path,
+                                                          const char *title,
+                                                          MiaoFfiAsyncCallback callback,
+                                                          void *user_data);
+
+struct MiaoFfiResult miaopic_ai_chat_delete_session_async(const struct MiaoEngineHandle *handle,
+                                                          uint64_t request_id,
+                                                          const char *db_path,
+                                                          const char *session_id,
+                                                          MiaoFfiAsyncCallback callback,
+                                                          void *user_data);
+
+struct MiaoFfiResult miaopic_ai_chat_list_messages_async(const struct MiaoEngineHandle *handle,
+                                                         uint64_t request_id,
+                                                         const char *db_path,
+                                                         const char *session_id,
+                                                         MiaoFfiAsyncCallback callback,
+                                                         void *user_data);
+
+struct MiaoFfiResult miaopic_ai_chat_send_async(const struct MiaoEngineHandle *handle,
+                                                uint64_t request_id,
+                                                const char *config_dir,
+                                                const char *db_path,
+                                                bool read_only,
+                                                const char *session_id,
+                                                const char *user_text,
+                                                bool attach_images,
+                                                MiaoFfiAsyncCallback callback,
+                                                void *user_data);
+
+struct MiaoFfiResult miaopic_ai_vision_batch_async(const struct MiaoEngineHandle *handle,
+                                                   uint64_t request_id,
+                                                   const char *config_dir,
+                                                   const char *db_path,
+                                                   bool read_only,
+                                                   const char *mode,
+                                                   const char *asset_ids_json,
+                                                   MiaoFfiAsyncCallback callback,
+                                                   void *user_data);
+
+struct MiaoFfiResult miaopic_ai_build_semantic_index_async(const struct MiaoEngineHandle *handle,
+                                                           uint64_t request_id,
+                                                           const char *config_dir,
+                                                           const char *db_path,
+                                                           bool read_only,
+                                                           const char *asset_ids_json,
+                                                           MiaoFfiAsyncCallback callback,
+                                                           void *user_data);
+
+struct MiaoFfiResult miaopic_ai_semantic_stats_async(const struct MiaoEngineHandle *handle,
+                                                     uint64_t request_id,
+                                                     const char *config_dir,
+                                                     const char *db_path,
+                                                     MiaoFfiAsyncCallback callback,
+                                                     void *user_data);
+
+struct MiaoFfiResult miaopic_ai_nl_search_async(const struct MiaoEngineHandle *handle,
+                                                uint64_t request_id,
+                                                const char *config_dir,
+                                                const char *db_path,
+                                                const char *natural_query,
+                                                const char *folder_id,
+                                                uint32_t limit,
+                                                MiaoFfiAsyncCallback callback,
+                                                void *user_data);
+
+struct MiaoFfiResult miaopic_comfy_list_templates_async(const struct MiaoEngineHandle *handle,
+                                                        uint64_t request_id,
+                                                        const char *db_path,
+                                                        MiaoFfiAsyncCallback callback,
+                                                        void *user_data);
+
+struct MiaoFfiResult miaopic_comfy_upsert_template_async(const struct MiaoEngineHandle *handle,
+                                                         uint64_t request_id,
+                                                         const char *db_path,
+                                                         bool read_only,
+                                                         const char *payload_json,
+                                                         MiaoFfiAsyncCallback callback,
+                                                         void *user_data);
+
+struct MiaoFfiResult miaopic_comfy_delete_template_async(const struct MiaoEngineHandle *handle,
+                                                         uint64_t request_id,
+                                                         const char *db_path,
+                                                         bool read_only,
+                                                         const char *template_id,
+                                                         MiaoFfiAsyncCallback callback,
+                                                         void *user_data);
+
+struct MiaoFfiResult miaopic_ai_generate_image_async(const struct MiaoEngineHandle *handle,
+                                                     uint64_t request_id,
+                                                     const char *config_dir,
+                                                     const char *db_path,
+                                                     bool read_only,
+                                                     const char *request_json,
+                                                     MiaoFfiAsyncCallback callback,
+                                                     void *user_data);
+
+struct MiaoFfiResult miaopic_ai_list_lineage_async(const struct MiaoEngineHandle *handle,
+                                                   uint64_t request_id,
+                                                   const char *db_path,
+                                                   const char *asset_id,
+                                                   MiaoFfiAsyncCallback callback,
+                                                   void *user_data);
+
+struct MiaoFfiResult miaopic_ext_mcp_save_server_async(const struct MiaoEngineHandle *handle,
+                                                       uint64_t request_id,
+                                                       const char *config_dir,
+                                                       const char *payload_json,
+                                                       MiaoFfiAsyncCallback callback,
+                                                       void *user_data);
+
+struct MiaoFfiResult miaopic_ext_mcp_delete_server_async(const struct MiaoEngineHandle *handle,
+                                                         uint64_t request_id,
+                                                         const char *config_dir,
+                                                         const char *server_id,
+                                                         MiaoFfiAsyncCallback callback,
+                                                         void *user_data);
+
+struct MiaoFfiResult miaopic_ext_mcp_test_server_async(const struct MiaoEngineHandle *handle,
+                                                       uint64_t request_id,
+                                                       const char *config_dir,
+                                                       const char *server_id,
+                                                       MiaoFfiAsyncCallback callback,
+                                                       void *user_data);
+
+struct MiaoFfiResult miaopic_ai_load_config_async(const struct MiaoEngineHandle *handle,
+                                                  uint64_t request_id,
+                                                  const char *config_dir,
+                                                  MiaoFfiAsyncCallback callback,
+                                                  void *user_data);
+
+struct MiaoFfiResult miaopic_ai_save_config_async(const struct MiaoEngineHandle *handle,
+                                                  uint64_t request_id,
+                                                  const char *config_dir,
+                                                  const char *config_json,
+                                                  MiaoFfiAsyncCallback callback,
+                                                  void *user_data);
+
+struct MiaoFfiResult miaopic_ai_set_provider_key_async(const struct MiaoEngineHandle *handle,
+                                                       uint64_t request_id,
+                                                       const char *config_dir,
+                                                       const char *provider_id,
+                                                       const char *api_key,
+                                                       MiaoFfiAsyncCallback callback,
+                                                       void *user_data);
+
+struct MiaoFfiResult miaopic_ai_test_provider_async(const struct MiaoEngineHandle *handle,
+                                                    uint64_t request_id,
+                                                    const char *config_dir,
+                                                    const char *provider_id,
+                                                    MiaoFfiAsyncCallback callback,
+                                                    void *user_data);
+
+struct MiaoFfiResult miaopic_mcp_start_async(const struct MiaoEngineHandle *handle,
+                                             uint64_t request_id,
+                                             const char *config_dir,
+                                             const char *db_path,
+                                             bool read_only,
+                                             MiaoFfiEventCallback event_cb,
+                                             void *event_user_data,
+                                             MiaoFfiAsyncCallback callback,
+                                             void *user_data);
+
+struct MiaoFfiResult miaopic_mcp_stop_async(const struct MiaoEngineHandle *handle,
+                                            uint64_t request_id,
+                                            MiaoFfiAsyncCallback callback,
+                                            void *user_data);
+
+struct MiaoFfiResult miaopic_mcp_rotate_token_async(const struct MiaoEngineHandle *handle,
+                                                    uint64_t request_id,
+                                                    const char *config_dir,
+                                                    MiaoFfiAsyncCallback callback,
+                                                    void *user_data);
+
+struct MiaoFfiResult miaopic_mcp_sync_ui_context(const char *context_json);
+
+bool miaopic_agent_resolve_confirm(const char *request_id, bool approved);
+
+struct MiaoFfiResult miaopic_ai_list_batches_async(const struct MiaoEngineHandle *handle,
+                                                   uint64_t request_id,
+                                                   const char *db_path,
+                                                   uint32_t limit,
+                                                   MiaoFfiAsyncCallback callback,
+                                                   void *user_data);
+
+struct MiaoFfiResult miaopic_ai_undo_batch_async(const struct MiaoEngineHandle *handle,
+                                                 uint64_t request_id,
+                                                 const char *db_path,
+                                                 bool read_only,
+                                                 const char *batch_id,
+                                                 MiaoFfiAsyncCallback callback,
+                                                 void *user_data);
 
 /**
  * 零全帧解码探测文件是否为多帧动图（返回 JSON：`{ animated, format, width, height, frameCount, loopCount }`）。

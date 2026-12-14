@@ -21,6 +21,8 @@ MGlassSplitModal {
         color: "PreferencesColorTab.qml",
         performance: "PreferencesPerformanceTab.qml",
         workflow: "PreferencesWorkflowTab.qml",
+        ai: "PreferencesAiTab.qml",
+        mcp: "PreferencesMcpTab.qml",
         shortcuts: "PreferencesShortcutsTab.qml"
     })
 
@@ -30,6 +32,8 @@ MGlassSplitModal {
         { id: "color",       icon: "palette",  label: "色彩管理",     subtitle: "显示器广色域 3D LUT 校准与 CMYK 印刷配置" },
         { id: "performance", icon: "cpu",      label: "性能设置",     subtitle: "缩略图策略、SSD 缓存配额与磨砂渲染选项" },
         { id: "workflow",    icon: "import",   label: "导入与编辑器", subtitle: "拖入默认模式、重复策略与常用外部编辑器" },
+        { id: "ai",          icon: "smart",    label: "AI 模型中心",  subtitle: "DPAPI 加密凭证、OpenAI/Ollama/Gemini 与 ComfyUI 接口配置" },
+        { id: "mcp",         icon: "plugins",  label: "MCP 服务",     subtitle: "本地 Streamable HTTP / Stdio 桥接、分级权限与操作撤回" },
         { id: "shortcuts",   icon: "keyboard", label: "快捷键",       subtitle: "全局与白板键盘快捷键管理" }
     ]
 

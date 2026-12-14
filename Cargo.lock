@@ -1560,6 +1560,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "miaopic-ai"
+version = "3.0.0"
+dependencies = [
+ "base64",
+ "blake3",
+ "miaopic-core",
+ "png",
+ "rand",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "ulid",
+ "windows-sys",
+]
+
+[[package]]
 name = "miaopic-codec-abi"
 version = "1.0.0"
 
@@ -1616,7 +1634,9 @@ name = "miaopic-ffi"
 version = "3.0.0"
 dependencies = [
  "cbindgen",
+ "miaopic-ai",
  "miaopic-core",
+ "miaopic-mcp",
  "serde",
  "serde_json",
  "tempfile",
@@ -1633,6 +1653,19 @@ dependencies = [
  "tiny-skia",
  "walkdir",
  "windows-sys",
+]
+
+[[package]]
+name = "miaopic-mcp"
+version = "3.0.0"
+dependencies = [
+ "base64",
+ "miaopic-ai",
+ "miaopic-core",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

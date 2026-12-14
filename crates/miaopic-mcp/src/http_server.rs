@@ -1,0 +1,337 @@
+//! 桌面端内嵌本地 `127.0.0.1` Streamable HTTP MCP Server（纯标准库 `TcpListener`，零外部网络依赖）。
+//!
+//! 安全护栏：
+//! 1. 仅绑定 `127.0.0.1` 回环地址；
+//! 2. 校验 `Origin` 头防范浏览器 DNS Rebinding；
+//! 3. `/mcp` 强制校验 `Authorization: Bearer <token>`；
+//! 4. 启停自动维护 `mcp-runtime.json` 发现文件供 `miaopic-mcp` stdio 桥接器透明转发。
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use miaopic_core::db::migrate::now_ms;
+use miaopic_core::error::{MiaoError, MiaoResult};
+
+use crate::discovery::{remove_discovery, write_discovery, McpRuntimeDiscovery};
+use crate::protocol::{handle_jsonrpc_frame, jsonrpc_error, McpRuntimeState, MCP_SERVER_VERSION};
+
+const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// 已启动的本地 HTTP MCP Server 句柄（`Drop` 或 `stop()` 自动停服并清理发现文件）。
+pub struct McpHttpServerHandle {
+    addr: SocketAddr,
+    token: String,
+    discovery_path: Option<PathBuf>,
+    stop_flag: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl McpHttpServerHandle {
+    /// 启动本地 `127.0.0.1` Streamable HTTP MCP 服务；若首选端口被占用且 `preferred_port != 0`，自动顺延尝试后续端口。
+    pub fn start(
+        preferred_port: u16,
+        token: String,
+        state: Arc<McpRuntimeState>,
+        discovery_path: Option<PathBuf>,
+    ) -> MiaoResult<Self> {
+        let listener = bind_loopback(preferred_port)?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| MiaoError::IoPermission(format!("获取 MCP 监听地址失败: {e}")))?;
+
+        let active_lib = state.db_path.read().as_ref().map(|p| p.to_string_lossy().into_owned());
+        if let Some(dpath) = &discovery_path {
+            let _ = write_discovery(
+                dpath,
+                &McpRuntimeDiscovery {
+                    pid: std::process::id(),
+                    endpoint: format!("http://127.0.0.1:{}/mcp", addr.port()),
+                    health_url: format!("http://127.0.0.1:{}/health", addr.port()),
+                    token: token.clone(),
+                    active_library_path: active_lib,
+                    started_at: now_ms(),
+                },
+            );
+        }
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_flag);
+        let tok_bg = token.clone();
+
+        let worker = thread::Builder::new()
+            .name("miaopic-mcp-http".into())
+            .spawn(move || {
+                for stream in listener.incoming() {
+                    if stop_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Ok(stream) = stream else {
+                        continue;
+                    };
+                    let state_c = Arc::clone(&state);
+                    let tok_c = tok_bg.clone();
+                    thread::spawn(move || {
+                        let _ = handle_connection(stream, &state_c, &tok_c);
+                    });
+                }
+            })
+            .map_err(|e| MiaoError::IoPermission(format!("启动 MCP 监听线程失败: {e}")))?;
+
+        Ok(Self { addr, token, discovery_path, stop_flag, worker: Some(worker) })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.addr.port()
+    }
+
+    pub fn endpoint(&self) -> String {
+        format!("http://127.0.0.1:{}/mcp", self.addr.port())
+    }
+
+    pub fn health_url(&self) -> String {
+        format!("http://127.0.0.1:{}/health", self.addr.port())
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// 刷新发现文件中的当前库路径。
+    pub fn refresh_discovery(&self, active_library_path: Option<String>) {
+        if let Some(dpath) = &self.discovery_path {
+            let _ = write_discovery(
+                dpath,
+                &McpRuntimeDiscovery {
+                    pid: std::process::id(),
+                    endpoint: self.endpoint(),
+                    health_url: self.health_url(),
+                    token: self.token.clone(),
+                    active_library_path,
+                    started_at: now_ms(),
+                },
+            );
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(120));
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+        if let Some(dpath) = &self.discovery_path {
+            remove_discovery(dpath);
+        }
+    }
+}
+
+impl Drop for McpHttpServerHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn bind_loopback(preferred_port: u16) -> MiaoResult<TcpListener> {
+    if preferred_port == 0 {
+        return TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| MiaoError::IoPermission(format!("绑定本地临时端口失败: {e}")));
+    }
+    for offset in 0..16u16 {
+        let port = preferred_port.saturating_add(offset);
+        if let Ok(l) = TcpListener::bind(("127.0.0.1", port)) {
+            return Ok(l);
+        }
+    }
+    TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| MiaoError::IoPermission(format!("绑定 MCP 本地端口失败: {e}")))
+}
+
+fn handle_connection(mut stream: TcpStream, state: &McpRuntimeState, expected_token: &str) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line)? == 0 {
+        return Ok(());
+    }
+    let parts: Vec<&str> = request_line.trim().split_whitespace().collect();
+    if parts.len() < 2 {
+        return write_http_json(&mut stream, 400, "Bad Request", &json!({ "error": "Bad request line" }));
+    }
+    let method = parts[0];
+    let path = parts[1].split('?').next().unwrap_or("/");
+
+    let mut content_length: usize = 0;
+    let mut auth_header = String::new();
+    let mut origin_header = String::new();
+    let mut client_name = String::from("MCP-HTTP");
+
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            match kl.as_str() {
+                "content-length" => content_length = val.parse::<usize>().unwrap_or(0),
+                "authorization" => auth_header = val.to_string(),
+                "origin" => origin_header = val.to_string(),
+                "user-agent" if !val.is_empty() => client_name = val.chars().take(48).collect(),
+                _ => {}
+            }
+        }
+    }
+
+    // DNS Rebinding 防护：若携带 Origin，仅放行 localhost / 127.0.0.1 / null
+    if !origin_header.is_empty() && !is_loopback_origin(&origin_header) {
+        return write_http_json(
+            &mut stream,
+            403,
+            "Forbidden",
+            &json!({ "error": "Forbidden Origin: only loopback origins are allowed" }),
+        );
+    }
+
+    if method == "OPTIONS" {
+        let resp = "HTTP/1.1 204 No Content\r\n\
+                    Access-Control-Allow-Origin: *\r\n\
+                    Access-Control-Allow-Headers: Authorization, Content-Type, Mcp-Session-Id\r\n\
+                    Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+                    Connection: close\r\n\r\n";
+        return stream.write_all(resp.as_bytes());
+    }
+
+    if method == "GET" && path == "/health" {
+        return write_http_json(
+            &mut stream,
+            200,
+            "OK",
+            &json!({
+                "ok": true,
+                "service": "miaopic-mcp",
+                "version": MCP_SERVER_VERSION,
+                "pid": std::process::id(),
+            }),
+        );
+    }
+
+    if path != "/mcp" {
+        return write_http_json(&mut stream, 404, "Not Found", &json!({ "error": "Not Found" }));
+    }
+
+    // 鉴权：严格校验 Bearer Token
+    let supplied = auth_header.strip_prefix("Bearer ").unwrap_or("");
+    if !constant_time_eq(supplied.as_bytes(), expected_token.as_bytes()) {
+        return write_http_json(
+            &mut stream,
+            401,
+            "Unauthorized",
+            &json!({ "error": "Unauthorized: invalid or missing Bearer token" }),
+        );
+    }
+
+    if method != "POST" {
+        return write_http_json(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            &json!({ "error": "Use POST /mcp with JSON-RPC 2.0 payload" }),
+        );
+    }
+
+    if content_length > MAX_HTTP_BODY_BYTES {
+        return write_http_json(
+            &mut stream,
+            413,
+            "Payload Too Large",
+            &json!({ "error": "Payload exceeds 8MB limit" }),
+        );
+    }
+
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut body)?;
+    }
+
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return write_http_json(
+                &mut stream,
+                400,
+                "Bad Request",
+                &jsonrpc_error(Value::Null, -32700, &format!("Parse error: {e}")),
+            );
+        }
+    };
+
+    // 兼容单帧或批量 JSON-RPC 数组
+    if let Some(arr) = parsed.as_array() {
+        let mut responses = Vec::new();
+        for item in arr {
+            if let Some(resp) = handle_jsonrpc_frame(state, &client_name, item) {
+                responses.push(resp);
+            }
+        }
+        if responses.is_empty() {
+            let resp = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            return stream.write_all(resp.as_bytes());
+        }
+        return write_http_json(&mut stream, 200, "OK", &Value::Array(responses));
+    }
+
+    match handle_jsonrpc_frame(state, &client_name, &parsed) {
+        Some(resp_json) => write_http_json(&mut stream, 200, "OK", &resp_json),
+        None => {
+            let resp = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(resp.as_bytes())
+        }
+    }
+}
+
+fn write_http_json(stream: &mut TcpStream, status: u16, reason: &str, body: &Value) -> std::io::Result<()> {
+    let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: application/json; charset=utf-8\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n\r\n",
+        payload.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(&payload)?;
+    stream.flush()
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let o = origin.trim().to_ascii_lowercase();
+    o == "null"
+        || o.starts_with("http://localhost")
+        || o.starts_with("https://localhost")
+        || o.starts_with("http://127.0.0.1")
+        || o.starts_with("https://127.0.0.1")
+        || o.starts_with("http://[::1]")
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}

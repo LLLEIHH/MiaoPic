@@ -1,0 +1,374 @@
+//! MCP JSON-RPC 2.0 核心协议处理器（Tools / Resources / Prompts，严格复用 `miaopic-core::agent_tools`）。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use parking_lot::RwLock;
+use serde_json::{json, Value};
+
+use miaopic_core::agent_tools::{
+    execute_tool, list_tool_specs, ConfirmCallback, MutationNotice, PermissionConfig, ToolContext,
+    UiContextSnapshot,
+};
+use miaopic_core::db::ai_audit::ActionSource;
+
+pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+pub const MCP_SERVER_NAME: &str = "miaopic-mcp";
+pub const MCP_SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 当 MCP 写操作修改素材库或白板时触发的回调（供桌面端实时刷新 Qt 界面）。
+pub type MutationCallback = Arc<dyn Fn(&MutationNotice) + Send + Sync>;
+
+/// MCP 服务端运行状态（桌面端与 headless 模式共用）。
+pub struct McpRuntimeState {
+    pub db_path: RwLock<Option<PathBuf>>,
+    pub read_only: RwLock<bool>,
+    pub permissions: RwLock<PermissionConfig>,
+    pub ui_context: RwLock<UiContextSnapshot>,
+    pub source: ActionSource,
+    pub confirm_hook: RwLock<Option<ConfirmCallback>>,
+    pub mutation_hook: RwLock<Option<MutationCallback>>,
+}
+
+impl McpRuntimeState {
+    pub fn new(source: ActionSource) -> Self {
+        Self {
+            db_path: RwLock::new(None),
+            read_only: RwLock::new(false),
+            permissions: RwLock::new(PermissionConfig::default()),
+            ui_context: RwLock::new(UiContextSnapshot::default()),
+            source,
+            confirm_hook: RwLock::new(None),
+            mutation_hook: RwLock::new(None),
+        }
+    }
+
+    pub fn set_library(&self, db_path: Option<PathBuf>, read_only: bool) {
+        *self.db_path.write() = db_path;
+        *self.read_only.write() = read_only;
+    }
+
+    pub fn set_permissions(&self, perms: PermissionConfig) {
+        *self.permissions.write() = perms;
+    }
+
+    pub fn set_ui_context(&self, ctx: UiContextSnapshot) {
+        *self.ui_context.write() = ctx;
+    }
+
+    pub fn set_confirm_hook(&self, hook: Option<ConfirmCallback>) {
+        *self.confirm_hook.write() = hook;
+    }
+
+    pub fn set_mutation_hook(&self, hook: Option<MutationCallback>) {
+        *self.mutation_hook.write() = hook;
+    }
+}
+
+/// 处理单条 MCP JSON-RPC 2.0 帧；对于无 `id` 的通知帧返回 `None`。
+pub fn handle_jsonrpc_frame(
+    state: &McpRuntimeState,
+    client_name: &str,
+    frame: &Value,
+) -> Option<Value> {
+    let id = frame.get("id").cloned();
+    let Some(method) = frame.get("method").and_then(Value::as_str) else {
+        return id.map(|req_id| jsonrpc_error(req_id, -32600, "Invalid Request: missing method"));
+    };
+    let params = frame.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    // 通知帧（无 id）按 MCP 规范静默接收，不回包
+    if id.is_none() {
+        return None;
+    }
+    let req_id = id.unwrap();
+
+    match method {
+        "initialize" => {
+            let negotiated = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(MCP_PROTOCOL_VERSION);
+            Some(jsonrpc_ok(
+                req_id,
+                json!({
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": { "listChanged": false },
+                        "resources": { "subscribe": false, "listChanged": false },
+                        "prompts": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": MCP_SERVER_NAME,
+                        "version": MCP_SERVER_VERSION
+                    },
+                    "instructions": "MiaoPic 本地视觉素材库与 Moodboard 白板引擎。请优先调用 get_ui_context / get_library_overview 了解当前选区与库结构；检索优先用 search_assets（L1 轻量元信息），需要看图像细节时再调用 inspect_asset_image 或 render_board_preview（L2）。"
+                }),
+            ))
+        }
+        "ping" => Some(jsonrpc_ok(req_id, json!({}))),
+        "tools/list" => {
+            let perms = state.permissions.read().clone();
+            let tools: Vec<Value> = list_tool_specs()
+                .into_iter()
+                .map(|t| {
+                    let allowed = perms.allows(t.tier);
+                    let desc = if allowed {
+                        t.description.to_string()
+                    } else {
+                        format!("[当前未授权 {:?}] {}", t.tier, t.description)
+                    };
+                    json!({
+                        "name": t.name,
+                        "description": desc,
+                        "inputSchema": t.input_schema,
+                    })
+                })
+                .collect();
+            Some(jsonrpc_ok(req_id, json!({ "tools": tools })))
+        }
+        "tools/call" => Some(handle_tools_call(state, client_name, req_id, &params)),
+        "resources/list" => Some(jsonrpc_ok(
+            req_id,
+            json!({
+                "resources": [
+                    {
+                        "uri": "miaopic://library/overview",
+                        "name": "当前素材库概览",
+                        "description": "素材库统计、文件夹树与高频标签",
+                        "mimeType": "application/json"
+                    },
+                    {
+                        "uri": "miaopic://ui/selection",
+                        "name": "桌面端当前选区与白板上下文",
+                        "description": "当前视图、选中素材 ID、活动目录与活动白板",
+                        "mimeType": "application/json"
+                    }
+                ]
+            }),
+        )),
+        "resources/templates/list" => Some(jsonrpc_ok(
+            req_id,
+            json!({
+                "resourceTemplates": [
+                    {
+                        "uriTemplate": "miaopic://asset/{asset_id}/meta",
+                        "name": "单素材完整元数据与血缘",
+                        "mimeType": "application/json"
+                    },
+                    {
+                        "uriTemplate": "miaopic://board/{board_id}",
+                        "name": "Moodboard 白板节点场景图",
+                        "mimeType": "application/json"
+                    }
+                ]
+            }),
+        )),
+        "resources/read" => Some(handle_resources_read(state, client_name, req_id, &params)),
+        "prompts/list" => Some(jsonrpc_ok(
+            req_id,
+            json!({
+                "prompts": [
+                    {
+                        "name": "build_moodboard_from_brief",
+                        "description": "根据主题 Brief 从素材库挑图、新建白板、分 Frame 自动排版并撰写设计说明卡片",
+                        "arguments": [
+                            { "name": "brief", "description": "项目/视觉提案主题描述", "required": true }
+                        ]
+                    },
+                    {
+                        "name": "audit_library_hygiene",
+                        "description": "体检素材库的同义重复标签、未分类素材、离线卷与整理建议",
+                        "arguments": []
+                    },
+                    {
+                        "name": "board_to_design_spec",
+                        "description": "读取指定白板的参考图、配色与便签，提炼设计规范与配色 Token",
+                        "arguments": [
+                            { "name": "boardId", "description": "目标白板 ID（省略则使用当前桌面打开的白板）", "required": false }
+                        ]
+                    }
+                ]
+            }),
+        )),
+        "prompts/get" => Some(handle_prompts_get(req_id, &params)),
+        other => Some(jsonrpc_error(req_id, -32601, &format!("Method not found: {other}"))),
+    }
+}
+
+fn handle_tools_call(
+    state: &McpRuntimeState,
+    client_name: &str,
+    req_id: Value,
+    params: &Value,
+) -> Value {
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return jsonrpc_error(req_id, -32602, "Invalid params: missing tool name");
+    };
+    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+
+    let db_path = state.db_path.read().clone();
+    let read_only = *state.read_only.read();
+    let permissions = state.permissions.read().clone();
+    let ui_context = state.ui_context.read().clone();
+    let confirm_hook = state.confirm_hook.read().clone();
+    let mutation_hook = state.mutation_hook.read().clone();
+
+    let ctx = ToolContext {
+        db_path: db_path.as_deref(),
+        read_only,
+        source: state.source,
+        client_name,
+        permissions: &permissions,
+        ui_context: &ui_context,
+        confirm_hook,
+    };
+
+    match execute_tool(&ctx, name, args) {
+        Ok(out) => {
+            if let (Some(notice), Some(hook)) = (&out.mutation, &mutation_hook) {
+                hook(notice);
+            }
+            let mut content = vec![json!({
+                "type": "text",
+                "text": serde_json::to_string_pretty(&out.data).unwrap_or_else(|_| "{}".into()),
+            })];
+            if let Some(img) = out.image {
+                content.push(json!({
+                    "type": "image",
+                    "data": BASE64.encode(&img.bytes),
+                    "mimeType": img.mime_type,
+                }));
+            }
+            jsonrpc_ok(req_id, json!({ "content": content, "isError": false }))
+        }
+        Err(err) => jsonrpc_ok(
+            req_id,
+            json!({
+                "content": [{ "type": "text", "text": err.to_string() }],
+                "isError": true
+            }),
+        ),
+    }
+}
+
+fn handle_resources_read(
+    state: &McpRuntimeState,
+    client_name: &str,
+    req_id: Value,
+    params: &Value,
+) -> Value {
+    let Some(uri) = params.get("uri").and_then(Value::as_str) else {
+        return jsonrpc_error(req_id, -32602, "Invalid params: missing uri");
+    };
+
+    let (tool_name, tool_args) = if uri == "miaopic://library/overview" {
+        ("get_library_overview", json!({}))
+    } else if uri == "miaopic://ui/selection" {
+        ("get_ui_context", json!({}))
+    } else if let Some(rest) = uri.strip_prefix("miaopic://asset/") {
+        let aid = rest.trim_end_matches("/meta");
+        ("get_asset_details", json!({ "assetIds": [aid] }))
+    } else if let Some(bid) = uri.strip_prefix("miaopic://board/") {
+        ("get_board_contents", json!({ "boardId": bid }))
+    } else {
+        return jsonrpc_error(req_id, -32602, &format!("未知 Resource URI: {uri}"));
+    };
+
+    let db_path = state.db_path.read().clone();
+    let read_only = *state.read_only.read();
+    let permissions = state.permissions.read().clone();
+    let ui_context = state.ui_context.read().clone();
+    let ctx = ToolContext {
+        db_path: db_path.as_deref(),
+        read_only,
+        source: state.source,
+        client_name,
+        permissions: &permissions,
+        ui_context: &ui_context,
+        confirm_hook: None,
+    };
+
+    match execute_tool(&ctx, tool_name, tool_args) {
+        Ok(out) => jsonrpc_ok(
+            req_id,
+            json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": serde_json::to_string_pretty(&out.data).unwrap_or_else(|_| "{}".into()),
+                }]
+            }),
+        ),
+        Err(e) => jsonrpc_error(req_id, -32000, &e.to_string()),
+    }
+}
+
+fn handle_prompts_get(req_id: Value, params: &Value) -> Value {
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return jsonrpc_error(req_id, -32602, "Invalid params: missing prompt name");
+    };
+    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+
+    let text = match name {
+        "build_moodboard_from_brief" => {
+            let brief = args.get("brief").and_then(Value::as_str).unwrap_or("未指定主题");
+            format!(
+                "请基于以下视觉提案 Brief，利用 MiaoPic MCP 工具搭建一块结构清晰的 Moodboard 白板：\n\
+                 主题：{brief}\n\n\
+                 执行步骤：\n\
+                 1. 先调用 `get_library_overview` 与 `search_assets`（结合关键词与主色 HEX）筛选 8~16 张高匹配度参考图；\n\
+                 2. 必要时调用 `inspect_asset_image` 核对候选图画面内容；\n\
+                 3. 调用 `create_board` 新建白板，再用 `mutate_board_nodes` 按维度创建 3~4 个 Frame 分区，放入参考图与中文设计说明文字节点；\n\
+                 4. 调用 `arrange_board_layout` 自动排版，最后用 `render_board_preview` 自检排版效果并汇报 `batchId`。"
+            )
+        }
+        "audit_library_hygiene" => {
+            "请调用 `get_library_overview`、`list_tags`、`list_folders` 和 `search_assets`（分别查 `onlyOrphans: true` 与 `untagged: true`），\
+             输出一份素材库健康体检报告：列出近义重复标签、长期空目录、未分类与无标签素材占比，并给出分步整理建议（经我确认后再执行写入）。"
+                .to_string()
+        }
+        "board_to_design_spec" => {
+            let bid = args.get("boardId").and_then(Value::as_str).unwrap_or("");
+            if bid.is_empty() {
+                "请先调用 `get_ui_context` 获取当前打开的 `activeBoardId`，再用 `get_board_contents`、`get_asset_details`（提取主色板）与 `render_board_preview` 读取该白板，\
+                 输出一份包含设计方向、主/辅色 CSS Design Tokens、版式规律与组件参考的设计规范文档。"
+                    .to_string()
+            } else {
+                format!(
+                    "请调用 `get_board_contents(boardId=\"{bid}\")`、`get_asset_details` 与 `render_board_preview` 深度解析该白板，\
+                     提炼设计方向、主/辅色 CSS Design Tokens、字号层级与核心参考要点。"
+                )
+            }
+        }
+        other => return jsonrpc_error(req_id, -32602, &format!("未知 Prompt: {other}")),
+    };
+
+    jsonrpc_ok(
+        req_id,
+        json!({
+            "messages": [{
+                "role": "user",
+                "content": { "type": "text", "text": text }
+            }]
+        }),
+    )
+}
+
+pub fn jsonrpc_ok(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+pub fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message },
+    })
+}

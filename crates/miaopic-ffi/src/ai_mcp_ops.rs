@@ -1,0 +1,402 @@
+//! AI 配置中心与混合形态 MCP Server 的 FFI 业务实现、实时事件推送与高危确认门控。
+
+use std::collections::HashMap;
+use std::ffi::{c_char, c_void, CString};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, LazyLock, Mutex, RwLock};
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use miaopic_ai::{test_provider_connection, AiConfigStore, AiGlobalConfig};
+use miaopic_core::agent_tools::{
+    execute_tool, ConfirmRequest, PermissionConfig, ToolContext, UiContextSnapshot,
+};
+use miaopic_core::db::ai_audit::{self, ActionSource};
+use miaopic_core::db::pool;
+use miaopic_core::error::MiaoError;
+use miaopic_mcp::{default_discovery_path, McpHttpServerHandle, McpRuntimeState};
+
+use crate::error::{MiaoFfiErrorCode, MiaoFfiResult};
+use crate::runtime::MiaoFfiEventCallback;
+
+type RawEventFn = extern "C" fn(*const c_char, *const c_char, *mut c_void);
+
+struct EventTarget {
+    func: RawEventFn,
+    user_data: usize,
+}
+
+static MCP_STATE: LazyLock<Arc<McpRuntimeState>> =
+    LazyLock::new(|| Arc::new(McpRuntimeState::new(ActionSource::McpHttp)));
+static MCP_SERVER: LazyLock<Mutex<Option<McpHttpServerHandle>>> = LazyLock::new(|| Mutex::new(None));
+static MCP_EVENT_TARGET: LazyLock<RwLock<Option<EventTarget>>> = LazyLock::new(|| RwLock::new(None));
+static PENDING_CONFIRMS: LazyLock<Mutex<HashMap<String, mpsc::Sender<bool>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static NEXT_CONFIRM_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn emit_qt_event(event_type: &str, payload: &Value) {
+    let target = {
+        let guard = MCP_EVENT_TARGET.read().unwrap_or_else(|p| p.into_inner());
+        guard.as_ref().map(|t| (t.func, t.user_data))
+    };
+    let Some((func, ud)) = target else {
+        return;
+    };
+    let Ok(ev_c) = CString::new(event_type) else { return };
+    let Ok(json_str) = serde_json::to_string(payload) else { return };
+    let Ok(pay_c) = CString::new(json_str) else { return };
+    func(ev_c.as_ptr(), pay_c.as_ptr(), ud as *mut c_void);
+}
+
+pub(crate) fn set_event_listener(event_cb: MiaoFfiEventCallback, event_ud: usize) {
+    if let Some(func) = event_cb {
+        let mut target = MCP_EVENT_TARGET.write().unwrap_or_else(|p| p.into_inner());
+        *target = Some(EventTarget { func, user_data: event_ud });
+    }
+}
+
+pub(crate) fn current_ui_context() -> UiContextSnapshot {
+    MCP_STATE.ui_context.read().clone()
+}
+
+pub(crate) fn make_confirm_hook(source_label: &'static str) -> miaopic_core::agent_tools::ConfirmCallback {
+    Arc::new(move |req: &ConfirmRequest| {
+        let has_ui = MCP_EVENT_TARGET.read().unwrap_or_else(|p| p.into_inner()).is_some();
+        if !has_ui {
+            return Err(MiaoError::InvalidArgs(
+                "ERR_CONFIRMATION_REQUIRED: 桌面端未注册确认监听器".into(),
+            ));
+        }
+        let req_id = format!("cfm_{}", NEXT_CONFIRM_ID.fetch_add(1, Ordering::Relaxed));
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut map = PENDING_CONFIRMS.lock().unwrap_or_else(|p| p.into_inner());
+            map.insert(req_id.clone(), tx);
+        }
+
+        emit_qt_event(
+            "agent.confirm_required",
+            &json!({
+                "requestId": req_id,
+                "source": source_label,
+                "title": req.title,
+                "summary": req.summary,
+                "affectedCount": req.affected_count,
+                "riskLevel": req.risk_level,
+                "previewItems": req.preview_items,
+            }),
+        );
+
+        let decision = rx.recv_timeout(Duration::from_secs(60));
+        {
+            let mut map = PENDING_CONFIRMS.lock().unwrap_or_else(|p| p.into_inner());
+            map.remove(&req_id);
+        }
+        match decision {
+            Ok(approved) => Ok(approved),
+            Err(_) => Err(MiaoError::InvalidArgs("ERR_CONFIRMATION_TIMEOUT: 桌面确认弹窗等待超时（60s）".into())),
+        }
+    })
+}
+
+fn install_hooks() {
+    MCP_STATE.set_mutation_hook(Some(Arc::new(|notice| {
+        emit_qt_event(
+            "mcp.library_mutated",
+            &serde_json::to_value(notice).unwrap_or_else(|_| json!({})),
+        );
+    })));
+    MCP_STATE.set_confirm_hook(Some(make_confirm_hook("mcp")));
+}
+
+pub fn resolve_confirm(request_id: &str, approved: bool) -> bool {
+    let tx = {
+        let mut map = PENDING_CONFIRMS.lock().unwrap_or_else(|p| p.into_inner());
+        map.remove(request_id)
+    };
+    if let Some(sender) = tx {
+        let _ = sender.send(approved);
+        true
+    } else {
+        false
+    }
+}
+
+pub fn shutdown_mcp_server() {
+    {
+        let mut target = MCP_EVENT_TARGET.write().unwrap_or_else(|p| p.into_inner());
+        *target = None;
+    }
+    {
+        let mut pending = PENDING_CONFIRMS.lock().unwrap_or_else(|p| p.into_inner());
+        for (_, tx) in pending.drain() {
+            let _ = tx.send(false);
+        }
+    }
+    let mut guard = MCP_SERVER.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(mut srv) = guard.take() {
+        srv.stop();
+    }
+}
+
+pub fn load_config_sync(config_dir: &Path) -> MiaoFfiResult {
+    crate::ai_m3_ops::install_plugin_ai_bridge(config_dir.to_path_buf());
+    let store = AiConfigStore::in_dir(config_dir);
+    let cfg = match store.load() {
+        Ok(c) => c,
+        Err(e) => return MiaoFfiResult::from_core_error(&e),
+    };
+    let token = match store.ensure_mcp_token() {
+        Ok(t) => t,
+        Err(e) => return MiaoFfiResult::from_core_error(&e),
+    };
+    let (running, port, endpoint) = current_server_info();
+    let payload = json!({
+        "config": cfg,
+        "mcpToken": token,
+        "mcpRunning": running,
+        "mcpPort": port,
+        "mcpEndpoint": endpoint,
+    });
+    ok_json(&payload)
+}
+
+pub fn save_config_sync(config_dir: &Path, config_json: &str) -> MiaoFfiResult {
+    let cfg: AiGlobalConfig = match serde_json::from_str(config_json) {
+        Ok(c) => c,
+        Err(e) => {
+            return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, format!("AI 配置 JSON 解析失败: {e}"));
+        }
+    };
+    let store = AiConfigStore::in_dir(config_dir);
+    if let Err(e) = store.save(&cfg) {
+        return MiaoFfiResult::from_core_error(&e);
+    }
+    // 实时同步权限与批量阈值到运行中的 MCP Server
+    let mut perms = cfg.mcp.permissions.clone();
+    perms.max_batch_items_without_confirm = cfg.limits.max_batch_items_without_confirm.max(1);
+    MCP_STATE.set_permissions(perms);
+
+    load_config_sync(config_dir)
+}
+
+pub fn set_provider_key_sync(config_dir: &Path, provider_id: &str, api_key: &str) -> MiaoFfiResult {
+    let store = AiConfigStore::in_dir(config_dir);
+    if let Err(e) = store.set_provider_api_key(provider_id, api_key) {
+        return MiaoFfiResult::from_core_error(&e);
+    }
+    ok_json(&json!({ "ok": true, "providerId": provider_id, "hasApiKey": !api_key.trim().is_empty() }))
+}
+
+pub fn test_provider_sync(config_dir: &Path, provider_id: &str) -> MiaoFfiResult {
+    let store = AiConfigStore::in_dir(config_dir);
+    match test_provider_connection(&store, provider_id) {
+        Ok(res) => ok_json(&serde_json::to_value(res).unwrap_or_else(|_| json!({}))),
+        Err(e) => MiaoFfiResult::from_core_error(&e),
+    }
+}
+
+pub fn start_mcp_server_sync(
+    config_dir: &Path,
+    db_path: Option<&Path>,
+    read_only: bool,
+    event_cb: MiaoFfiEventCallback,
+    event_ud: usize,
+) -> MiaoFfiResult {
+    let store = AiConfigStore::in_dir(config_dir);
+    let cfg = match store.load() {
+        Ok(c) => c,
+        Err(e) => return MiaoFfiResult::from_core_error(&e),
+    };
+    let token = match store.ensure_mcp_token() {
+        Ok(t) => t,
+        Err(e) => return MiaoFfiResult::from_core_error(&e),
+    };
+
+    if let Some(func) = event_cb {
+        let mut target = MCP_EVENT_TARGET.write().unwrap_or_else(|p| p.into_inner());
+        *target = Some(EventTarget { func, user_data: event_ud });
+    }
+    install_hooks();
+
+    let mut perms = cfg.mcp.permissions.clone();
+    perms.max_batch_items_without_confirm = cfg.limits.max_batch_items_without_confirm.max(1);
+    MCP_STATE.set_permissions(perms);
+    if let Some(dbp) = db_path {
+        MCP_STATE.set_library(Some(dbp.to_path_buf()), read_only);
+    }
+
+    let mut guard = MCP_SERVER.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(existing) = guard.as_ref() {
+        return ok_json(&json!({
+            "running": true,
+            "port": existing.port(),
+            "endpoint": existing.endpoint(),
+            "token": existing.token(),
+        }));
+    }
+
+    match McpHttpServerHandle::start(
+        cfg.mcp.port,
+        token.clone(),
+        Arc::clone(&MCP_STATE),
+        Some(default_discovery_path()),
+    ) {
+        Ok(srv) => {
+            let port = srv.port();
+            let endpoint = srv.endpoint();
+            *guard = Some(srv);
+            ok_json(&json!({
+                "running": true,
+                "port": port,
+                "endpoint": endpoint,
+                "token": token,
+            }))
+        }
+        Err(e) => MiaoFfiResult::from_core_error(&e),
+    }
+}
+
+pub fn stop_mcp_server_sync() -> MiaoFfiResult {
+    let mut guard = MCP_SERVER.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(mut srv) = guard.take() {
+        srv.stop();
+    }
+    ok_json(&json!({ "running": false }))
+}
+
+pub fn rotate_mcp_token_sync(config_dir: &Path) -> MiaoFfiResult {
+    let store = AiConfigStore::in_dir(config_dir);
+    let fresh = match store.rotate_mcp_token() {
+        Ok(t) => t,
+        Err(e) => return MiaoFfiResult::from_core_error(&e),
+    };
+
+    // 若服务正在运行则平滑重启以切换至新令牌
+    let mut guard = MCP_SERVER.lock().unwrap_or_else(|p| p.into_inner());
+    let mut running = false;
+    let mut port = 0u16;
+    let mut endpoint = String::new();
+    if let Some(mut old) = guard.take() {
+        let old_port = old.port();
+        old.stop();
+        if let Ok(new_srv) = McpHttpServerHandle::start(
+            old_port,
+            fresh.clone(),
+            Arc::clone(&MCP_STATE),
+            Some(default_discovery_path()),
+        ) {
+            running = true;
+            port = new_srv.port();
+            endpoint = new_srv.endpoint();
+            *guard = Some(new_srv);
+        }
+    }
+
+    ok_json(&json!({
+        "token": fresh,
+        "running": running,
+        "port": port,
+        "endpoint": endpoint,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UiContextSyncPayload {
+    #[serde(default)]
+    db_path: Option<String>,
+    #[serde(default)]
+    library_name: Option<String>,
+    #[serde(default)]
+    read_only: bool,
+    #[serde(default)]
+    active_view: String,
+    #[serde(default)]
+    selected_asset_ids: Vec<String>,
+    #[serde(default)]
+    active_folder_id: Option<String>,
+    #[serde(default)]
+    active_board_id: Option<String>,
+    #[serde(default)]
+    selected_board_node_ids: Vec<String>,
+}
+
+pub fn sync_ui_context_sync(context_json: &str) -> MiaoFfiResult {
+    let p: UiContextSyncPayload = match serde_json::from_str(context_json) {
+        Ok(v) => v,
+        Err(e) => {
+            return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, format!("UI 上下文 JSON 无效: {e}"));
+        }
+    };
+    let db_path = p.db_path.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from);
+    MCP_STATE.set_library(db_path.clone(), p.read_only);
+    MCP_STATE.set_ui_context(UiContextSnapshot {
+        desktop_online: true,
+        library_path: p.db_path.clone(),
+        library_name: p.library_name,
+        read_only: p.read_only,
+        active_view: p.active_view,
+        selected_asset_ids: p.selected_asset_ids,
+        active_folder_id: p.active_folder_id,
+        active_board_id: p.active_board_id,
+        selected_board_node_ids: p.selected_board_node_ids,
+    });
+    if let Ok(guard) = MCP_SERVER.lock() {
+        if let Some(srv) = guard.as_ref() {
+            srv.refresh_discovery(p.db_path);
+        }
+    }
+    ok_json(&json!({ "ok": true }))
+}
+
+pub fn list_batches_sync(db_path: &Path, limit: usize) -> MiaoFfiResult {
+    match pool::with_ro(db_path, |db| ai_audit::list_batches(db.conn(), limit)) {
+        Ok(batches) => ok_json(&json!({ "batches": batches })),
+        Err(e) => MiaoFfiResult::from_core_error(&e),
+    }
+}
+
+pub fn undo_batch_sync(db_path: &Path, read_only: bool, batch_id: &str) -> MiaoFfiResult {
+    let perms = PermissionConfig { organize: true, board: true, ..Default::default() };
+    let ui = MCP_STATE.ui_context.read().clone();
+    let ctx = ToolContext {
+        db_path: Some(db_path),
+        read_only,
+        source: ActionSource::BuiltinAction,
+        client_name: "MiaoPic-UI",
+        permissions: &perms,
+        ui_context: &ui,
+        confirm_hook: None,
+    };
+    match execute_tool(&ctx, "undo_action_batch", json!({ "batchId": batch_id })) {
+        Ok(out) => {
+            if let Some(notice) = &out.mutation {
+                emit_qt_event(
+                    "mcp.library_mutated",
+                    &serde_json::to_value(notice).unwrap_or_else(|_| json!({})),
+                );
+            }
+            ok_json(&out.data)
+        }
+        Err(e) => MiaoFfiResult::from_core_error(&e),
+    }
+}
+
+fn current_server_info() -> (bool, u16, String) {
+    let guard = MCP_SERVER.lock().unwrap_or_else(|p| p.into_inner());
+    match guard.as_ref() {
+        Some(srv) => (true, srv.port(), srv.endpoint()),
+        None => (false, 0, String::new()),
+    }
+}
+
+fn ok_json(v: &Value) -> MiaoFfiResult {
+    match serde_json::to_string(v) {
+        Ok(s) => MiaoFfiResult::ok_json(s),
+        Err(e) => MiaoFfiResult::err(MiaoFfiErrorCode::Unknown, format!("JSON 序列化失败: {e}")),
+    }
+}

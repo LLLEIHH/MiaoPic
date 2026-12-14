@@ -236,6 +236,105 @@ CREATE TABLE IF NOT EXISTS asset_annotations (
 CREATE INDEX IF NOT EXISTS idx_asset_annotations_asset ON asset_annotations(asset_id, created_at);
 
 -- ----------------------------------------------------------------------------
+-- 9c. AI / MCP Batch Audit Log, Derivative Lineage & Per-Library AI Prefs (v9)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS ai_action_batches (
+    id              TEXT    PRIMARY KEY, -- ULID
+    source          TEXT    NOT NULL CHECK (source IN ('mcp_http', 'mcp_stdio', 'sidebar', 'builtin_action')),
+    client_name     TEXT    NOT NULL DEFAULT '',
+    summary         TEXT    NOT NULL DEFAULT '',
+    status          TEXT    NOT NULL DEFAULT 'applied' CHECK (status IN ('applied', 'undone', 'failed')),
+    affected_count  INTEGER NOT NULL DEFAULT 0,
+    created_at      INTEGER NOT NULL,
+    undone_at       INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS ai_action_ops (
+    id              TEXT    PRIMARY KEY, -- ULID
+    batch_id        TEXT    NOT NULL REFERENCES ai_action_batches(id) ON DELETE CASCADE,
+    seq             INTEGER NOT NULL,
+    op_type         TEXT    NOT NULL,
+    target_id       TEXT    NOT NULL,
+    before_json     TEXT    NOT NULL,
+    after_json      TEXT    NOT NULL,
+    created_at      INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ai_action_batches_time ON ai_action_batches(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ai_action_ops_batch    ON ai_action_ops(batch_id, seq DESC);
+
+CREATE TABLE IF NOT EXISTS asset_lineage (
+    child_asset_id  TEXT    NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    parent_asset_id TEXT    NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    relation_type   TEXT    NOT NULL,
+    provider        TEXT    NOT NULL DEFAULT '',
+    model           TEXT    NOT NULL DEFAULT '',
+    workflow_id     TEXT    NOT NULL DEFAULT '',
+    prompt          TEXT    NOT NULL DEFAULT '',
+    params_json     TEXT    NOT NULL DEFAULT '{}',
+    created_at      INTEGER NOT NULL,
+    PRIMARY KEY (child_asset_id, parent_asset_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_asset_lineage_parent ON asset_lineage(parent_asset_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS ai_library_prefs (
+    key         TEXT    PRIMARY KEY,
+    value_json  TEXT    NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
+
+-- ----------------------------------------------------------------------------
+-- 9d. Semantic Embeddings & Built-in AI Chat Persistence (v10)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS asset_embeddings (
+    asset_id        TEXT    PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+    model_key       TEXT    NOT NULL,
+    dimensions      INTEGER NOT NULL,
+    source_hash     TEXT    NOT NULL,
+    vector_blob     BLOB    NOT NULL,
+    updated_at      INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_asset_emb_model ON asset_embeddings(model_key, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS ai_chat_sessions (
+    id              TEXT    PRIMARY KEY,
+    title           TEXT    NOT NULL,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ai_chat_messages (
+    id               TEXT    PRIMARY KEY,
+    session_id       TEXT    NOT NULL REFERENCES ai_chat_sessions(id) ON DELETE CASCADE,
+    role             TEXT    NOT NULL CHECK (role IN ('user', 'assistant', 'tool')),
+    content          TEXT    NOT NULL DEFAULT '',
+    attachments_json TEXT    NOT NULL DEFAULT '[]',
+    tool_calls_json  TEXT    NOT NULL DEFAULT '[]',
+    batch_id         TEXT    REFERENCES ai_action_batches(id) ON DELETE SET NULL,
+    created_at       INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ai_chat_msgs_session ON ai_chat_messages(session_id, created_at ASC);
+
+-- ----------------------------------------------------------------------------
+-- 9e. ComfyUI Workflow Template Registry (v11)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS comfy_workflow_templates (
+    id                TEXT    PRIMARY KEY,
+    name              TEXT    NOT NULL,
+    category          TEXT    NOT NULL DEFAULT 'general',
+    description       TEXT    NOT NULL DEFAULT '',
+    workflow_json     TEXT    NOT NULL,
+    bindings_json     TEXT    NOT NULL DEFAULT '[]',
+    output_nodes_json TEXT    NOT NULL DEFAULT '[]',
+    is_builtin        INTEGER NOT NULL DEFAULT 0 CHECK (is_builtin IN (0, 1)),
+    created_at        INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL
+);
+
+-- ----------------------------------------------------------------------------
 -- 10. Sync State (Phase 2 OpenDAL + OpLog 同步游标记录，仅本地存储)
 -- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS sync_state (

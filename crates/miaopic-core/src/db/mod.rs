@@ -1,17 +1,22 @@
 //! SQLite 存储层（连接池、迁移、互斥锁、根目录/文件夹/素材/标签/查询/Studio）。
 
+pub mod ai_audit;
+pub mod ai_chat;
 pub mod annotations;
 pub mod asset_ctx;
 pub mod asset_detail;
 pub mod asset_ops;
 pub mod asset_similar;
+pub mod comfy_templates;
 pub mod conn;
+pub mod embeddings;
 pub mod folder_export;
 pub mod folders;
 pub mod fractional;
 pub mod fts;
 pub mod ids;
 pub mod indexed_fs;
+pub mod lineage;
 pub mod lock;
 pub mod migrate;
 pub mod plugin_store;

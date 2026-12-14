@@ -338,8 +338,17 @@ Window {
                     scrollThrottled: canvasArea.hudScrollThrottled
                     windowRoot: shellRoot
                     onOmniSubmitted: (q) => {
-                        if (q.length > 0) { AppShellController.activePage = "gallery"; LibraryController.setSearchQuery(q) }
-                        else LibraryController.clearSearchQuery()
+                        if (q.length > 0 && (q.charAt(0) === "?" || q.charAt(0) === "？")) {
+                            AppShellController.activePage = "gallery"
+                            AiMcpController.runNlSearch(q)
+                        } else if (q.length > 0) {
+                            AiMcpController.clearNlSearchBanner()
+                            AppShellController.activePage = "gallery"
+                            LibraryController.setSearchQuery(q)
+                        } else {
+                            AiMcpController.clearNlSearchBanner()
+                            LibraryController.clearSearchQuery()
+                        }
                     }
                     onOmniSaveSmartFolder: (q) => { topSearchHud.blurOmniBar(); modalsHost.openFolderAction("createSmartFolder", "", "", q) }
                     onResetBreadcrumb: root.resetAllFilters()
@@ -462,6 +471,31 @@ Window {
                     selectedAssetIds: galleryView.selectedAssetIds
                     currentRating: (OrganizeController.activeDetail && OrganizeController.activeDetail.rating !== undefined) ? Number(OrganizeController.activeDetail.rating) : 0
                     onRequestOpenLightbox: root.openLightboxAtSelection()
+                }
+
+                // M2: 右侧悬浮内置 AI 对话侧边栏（按需懒加载，覆盖画廊与白板双视图）
+                Loader {
+                    id: aiChatSidebarLoader
+                    active: AiMcpController.chatSidebarOpen && !lightbox.fullyOpaque
+                    visible: active
+                    anchors {
+                        top: topSearchHud.bottom
+                        right: parent.right
+                        bottom: parent.bottom
+                        topMargin: 10
+                        rightMargin: 12
+                        bottomMargin: 12
+                    }
+                    width: 348
+                    z: 35
+                    sourceComponent: Component {
+                        AiChatSidebar {
+                            anchors.fill: parent
+                            backdropSource: stageBackdrop
+                            selectedAssetIds: galleryView.selectedAssetIds
+                            onRequestOpenAiSettings: modalsHost.openPreferences("ai")
+                        }
+                    }
                 }
             }
         }
@@ -594,6 +628,14 @@ Window {
             onCloseLightboxRequested: lightbox.close()
             onResetAllFiltersRequested: root.resetAllFilters()
             onSelectRailTabRequested: (tabId) => { root.activeRailTab = tabId }
+            onSelectedAssetIdsChanged: AiMcpController.syncUiSelection(
+                lightbox.open ? "lightbox" : (BoardController.boardOpen ? "board" : "gallery"),
+                galleryView.selectedAssetIds
+            )
+            onLightboxOpenChanged: AiMcpController.syncUiSelection(
+                lightbox.open ? "lightbox" : (BoardController.boardOpen ? "board" : "gallery"),
+                galleryView.selectedAssetIds
+            )
         }
 
         // 卡片拖拽至左侧文件夹归类跟随指示浮标

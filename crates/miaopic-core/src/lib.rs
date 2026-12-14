@@ -18,6 +18,7 @@
 
 #![deny(clippy::all)]
 
+pub mod agent_tools;
 pub mod board;
 pub mod color;
 pub mod color_core;

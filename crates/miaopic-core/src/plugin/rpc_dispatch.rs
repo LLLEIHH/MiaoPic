@@ -284,6 +284,11 @@ pub fn dispatch_host_rpc(ctx: &HostRpcContext<'_>, req: &RpcRequest) -> RpcRespo
         "media.probe" => rpc_handlers::handle_media_probe(ctx, req),
         "media.extractColors" => rpc_handlers::handle_media_extract_colors(ctx, req),
         "media.exportImage" => rpc_media_export::handle_media_export_image(ctx, req),
-        other => RpcResponse::err(req.id, RPC_ERR_METHOD_NOT_FOUND, format!("未知宿主 RPC 方法: {other}")),
+        other => {
+            if let Some(resp) = super::rpc_ai_board::dispatch_v1_1_rpc(ctx, req) {
+                return resp;
+            }
+            RpcResponse::err(req.id, RPC_ERR_METHOD_NOT_FOUND, format!("未知宿主 RPC 方法: {other}"))
+        }
     }
 }

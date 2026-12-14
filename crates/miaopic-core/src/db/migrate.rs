@@ -8,7 +8,7 @@ use rusqlite::{params, Connection};
 use crate::error::{MiaoError, MiaoResult};
 
 /// 当前 schema 版本。
-pub const CURRENT_SCHEMA_VERSION: i64 = 8;
+pub const CURRENT_SCHEMA_VERSION: i64 = 11;
 
 /// 初始 schema（仓库根目录 `schema.sql` 唯一事实来源）。
 pub const BASELINE_SQL: &str = include_str!("../../../../schema.sql");
@@ -58,6 +58,96 @@ pub const V8_DROP_REDUNDANT_IMPORTED_IDX_SQL: &str = "
 DROP INDEX IF EXISTS idx_assets_imported;
 ";
 
+/// v9：内置 AI / MCP 批次审计与撤销日志、衍生血缘表与单库 AI 偏好表。
+pub const V9_AI_AUDIT_LINEAGE_PREFS_SQL: &str = "
+CREATE TABLE IF NOT EXISTS ai_action_batches (
+    id              TEXT    PRIMARY KEY,
+    source          TEXT    NOT NULL CHECK (source IN ('mcp_http', 'mcp_stdio', 'sidebar', 'builtin_action')),
+    client_name     TEXT    NOT NULL DEFAULT '',
+    summary         TEXT    NOT NULL DEFAULT '',
+    status          TEXT    NOT NULL DEFAULT 'applied' CHECK (status IN ('applied', 'undone', 'failed')),
+    affected_count  INTEGER NOT NULL DEFAULT 0,
+    created_at      INTEGER NOT NULL,
+    undone_at       INTEGER
+);
+CREATE TABLE IF NOT EXISTS ai_action_ops (
+    id              TEXT    PRIMARY KEY,
+    batch_id        TEXT    NOT NULL REFERENCES ai_action_batches(id) ON DELETE CASCADE,
+    seq             INTEGER NOT NULL,
+    op_type         TEXT    NOT NULL,
+    target_id       TEXT    NOT NULL,
+    before_json     TEXT    NOT NULL,
+    after_json      TEXT    NOT NULL,
+    created_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_action_batches_time ON ai_action_batches(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ai_action_ops_batch    ON ai_action_ops(batch_id, seq DESC);
+CREATE TABLE IF NOT EXISTS asset_lineage (
+    child_asset_id  TEXT    NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    parent_asset_id TEXT    NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    relation_type   TEXT    NOT NULL,
+    provider        TEXT    NOT NULL DEFAULT '',
+    model           TEXT    NOT NULL DEFAULT '',
+    workflow_id     TEXT    NOT NULL DEFAULT '',
+    prompt          TEXT    NOT NULL DEFAULT '',
+    params_json     TEXT    NOT NULL DEFAULT '{}',
+    created_at      INTEGER NOT NULL,
+    PRIMARY KEY (child_asset_id, parent_asset_id)
+);
+CREATE INDEX IF NOT EXISTS idx_asset_lineage_parent ON asset_lineage(parent_asset_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS ai_library_prefs (
+    key         TEXT    PRIMARY KEY,
+    value_json  TEXT    NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
+";
+
+/// v10：语义向量嵌入表 `asset_embeddings` 与内置 AI 对话会话持久化表 `ai_chat_sessions`/`ai_chat_messages`。
+pub const V10_SEMANTIC_EMBEDDINGS_AND_CHAT_SQL: &str = "
+CREATE TABLE IF NOT EXISTS asset_embeddings (
+    asset_id        TEXT    PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+    model_key       TEXT    NOT NULL,
+    dimensions      INTEGER NOT NULL,
+    source_hash     TEXT    NOT NULL,
+    vector_blob     BLOB    NOT NULL,
+    updated_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_asset_emb_model ON asset_embeddings(model_key, updated_at DESC);
+CREATE TABLE IF NOT EXISTS ai_chat_sessions (
+    id              TEXT    PRIMARY KEY,
+    title           TEXT    NOT NULL,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ai_chat_messages (
+    id               TEXT    PRIMARY KEY,
+    session_id       TEXT    NOT NULL REFERENCES ai_chat_sessions(id) ON DELETE CASCADE,
+    role             TEXT    NOT NULL CHECK (role IN ('user', 'assistant', 'tool')),
+    content          TEXT    NOT NULL DEFAULT '',
+    attachments_json TEXT    NOT NULL DEFAULT '[]',
+    tool_calls_json  TEXT    NOT NULL DEFAULT '[]',
+    batch_id         TEXT    REFERENCES ai_action_batches(id) ON DELETE SET NULL,
+    created_at       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_chat_msgs_session ON ai_chat_messages(session_id, created_at ASC);
+";
+
+/// v11：ComfyUI 工作流模板注册表 `comfy_workflow_templates`。
+pub const V11_COMFY_TEMPLATES_SQL: &str = "
+CREATE TABLE IF NOT EXISTS comfy_workflow_templates (
+    id                TEXT    PRIMARY KEY,
+    name              TEXT    NOT NULL,
+    category          TEXT    NOT NULL DEFAULT 'general',
+    description       TEXT    NOT NULL DEFAULT '',
+    workflow_json     TEXT    NOT NULL,
+    bindings_json     TEXT    NOT NULL DEFAULT '[]',
+    output_nodes_json TEXT    NOT NULL DEFAULT '[]',
+    is_builtin        INTEGER NOT NULL DEFAULT 0 CHECK (is_builtin IN (0, 1)),
+    created_at        INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL
+);
+";
+
 /// 迁移脚本条目。
 pub struct Migration {
     pub version: i64,
@@ -75,6 +165,9 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 6, name: "fts_rowid_sync", sql: V6_FTS_ROWID_SYNC_SQL },
     Migration { version: 7, name: "perf_indexes_and_hdr_cleanup", sql: V7_PERF_INDEXES_SQL },
     Migration { version: 8, name: "drop_redundant_assets_imported_idx", sql: V8_DROP_REDUNDANT_IMPORTED_IDX_SQL },
+    Migration { version: 9, name: "ai_audit_lineage_prefs", sql: V9_AI_AUDIT_LINEAGE_PREFS_SQL },
+    Migration { version: 10, name: "semantic_embeddings_and_chat", sql: V10_SEMANTIC_EMBEDDINGS_AND_CHAT_SQL },
+    Migration { version: 11, name: "comfy_workflow_templates", sql: V11_COMFY_TEMPLATES_SQL },
 ];
 
 /// 迁移执行结果。

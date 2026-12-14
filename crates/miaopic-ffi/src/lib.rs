@@ -6,6 +6,12 @@
 #![deny(clippy::all)]
 #![allow(clippy::missing_safety_doc)]
 
+pub mod ai_m2_api;
+pub mod ai_m2_ops;
+pub mod ai_m3_api;
+pub mod ai_m3_ops;
+pub mod ai_mcp_api;
+pub mod ai_mcp_ops;
 pub mod anim_api;
 pub mod asset_ctx_api;
 pub mod asset_ctx_ops;

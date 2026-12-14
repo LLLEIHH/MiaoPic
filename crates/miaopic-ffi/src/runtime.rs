@@ -190,6 +190,7 @@ impl MiaoEngineHandle {
         self.shutting_down.store(true, Ordering::SeqCst);
         let _ = self.import_tasks.cancel_all();
         crate::plugin_ops::cancel_all_plugin_actions();
+        crate::ai_mcp_ops::shutdown_mcp_server();
         self.shutdown_notify.notify_waiters();
         self.stop_all_watchers();
         let rt = self.runtime.lock().unwrap_or_else(|p| p.into_inner()).take();
