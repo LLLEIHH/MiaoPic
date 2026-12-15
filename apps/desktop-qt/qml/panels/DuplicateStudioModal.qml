@@ -9,7 +9,7 @@ import MiaoPic
 MModal {
     id: dupModal
 
-    title: "重复与相似图清理工作室"
+    title: "重复与相似图清理"
     dialogWidth: 780
 
     property string scanMode: "exact" // "exact" | "similar"
@@ -31,8 +31,8 @@ MModal {
         MOptionChipsRow {
             spacing: 8
             model: [
-                { id: "exact", label: "BLAKE3 精确重复" },
-                { id: "similar", label: "pHash 视觉相似" }
+                { id: "exact", label: "完全重复" },
+                { id: "similar", label: "视觉相似" }
             ]
             currentValue: dupModal.scanMode
             onSelected: (v) => { dupModal.scanMode = String(v); dupModal.rescan() }
@@ -83,12 +83,12 @@ MModal {
             MText {
                 Layout.fillWidth: true
                 text: StudioController.duplicateScanning
-                    ? "正在用 Rust 并行扫描全库重复素材..."
+                    ? "正在扫描重复素材..."
                     : (StudioController.duplicateGroupCount > 0
-                        ? ("发现 " + StudioController.duplicateGroupCount + " 组重复 · "
-                            + StudioController.duplicateRedundantCount + " 项冗余副本 · 预计可释放 "
+                        ? ("发现 " + StudioController.duplicateGroupCount + " 组 · "
+                            + StudioController.duplicateRedundantCount + " 项重复 · 可释放 "
                             + StudioController.duplicateReclaimableText)
-                        : "太棒了！当前模式下未发现任何重复素材")
+                        : "未发现重复素材")
                 color: StudioController.duplicateGroupCount > 0 ? Theme.textEmphasis : Theme.statusOk
                 fontSize: Theme.fontSizeXs
                 fontWeight: Theme.weightEmphasis
@@ -96,13 +96,13 @@ MModal {
 
             MButton {
                 visible: StudioController.duplicateRedundantCount > 0 && !LibraryController.readOnly
-                text: "✦ 智能保留最高清 · 清理其余 " + StudioController.duplicateRedundantCount + " 项"
+                text: "保留最高清 · 清理其余 " + StudioController.duplicateRedundantCount + " 项"
                 compact: true; variant: "primary"
                 onClicked: {
                     const ids = StudioController.recommendedRedundantIds()
                     if (ids.length > 0) {
                         OrganizeController.removeAssets(ids, dupModal.removeMode())
-                        AppShellController.showToast("已将 " + ids.length + " 项冗余副本移入回收站", "ok")
+                        AppShellController.showToast("已清理 " + ids.length + " 项重复素材", "ok")
                         Qt.callLater(dupModal.rescan)
                     }
                 }

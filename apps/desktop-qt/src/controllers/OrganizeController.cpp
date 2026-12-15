@@ -156,7 +156,7 @@ void OrganizeController::updateNote(const QString& assetId, const QString& note)
                 m_activeDetail.insert(QStringLiteral("note"), note);
                 emit detailChanged();
             }
-            m_noteSaveState = QStringLiteral("已同步 FTS5");
+            m_noteSaveState = QStringLiteral("已保存");
             emit noteStateChanged();
             if (m_libraryCtrl != nullptr && !m_libraryCtrl->patchAssetNote(assetId, note)) {
                 m_libraryCtrl->notifyDataMutated();

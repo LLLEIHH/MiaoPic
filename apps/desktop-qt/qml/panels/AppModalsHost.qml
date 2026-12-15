@@ -47,7 +47,7 @@ Item {
 
     function openBatchExport(ids: var): void {
         if (!ids || ids.length === 0) {
-            AppShellController.showToast("请先选择至少 1 项素材再执行批量导出", "info")
+            AppShellController.showToast("请先选择要导出的素材", "info")
             return
         }
         host.batchExportAssetIds = ids
@@ -173,13 +173,13 @@ Item {
                 readonly property int sharedCount: Number(host.folderDeletePlan.sharedCount || 0)
 
                 open: true
-                title: "确认删除文件夹及独占素材"
-                warningTitle: "即将删除文件夹「" + fname + "」" + (subCount > 0 ? ("（含 " + subCount + " 个子文件夹）") : "")
+                title: "删除文件夹及素材"
+                warningTitle: "删除「" + fname + "」" + (subCount > 0 ? ("（含 " + subCount + " 个子文件夹）") : "")
                 bullets: [
-                    { text: "• 仅属于此文件夹的 " + exclCount + " 项素材：原文件将移入系统回收站，并从素材库移除。", danger: true },
-                    { text: "• 同时属于其他文件夹的 " + sharedCount + " 项素材：仅从当前删除的文件夹中移除，其他文件夹内的素材保留不动。" }
+                    { text: "• 仅在此文件夹的 " + exclCount + " 项素材：原文件移入系统回收站。", danger: true },
+                    { text: "• 同时在其他文件夹的 " + sharedCount + " 项素材：保留在其他文件夹中。" }
                 ]
-                confirmText: exclCount > 0 ? "确认删除并移入系统回收站" : "确认删除文件夹"
+                confirmText: exclCount > 0 ? "确认删除" : "删除文件夹"
                 onClosed: host.folderDeleteConfirmOpen = false
                 onPrimaryClicked: {
                     const target = fid
@@ -203,18 +203,18 @@ Item {
                 readonly property int uncatCount: Number(host.folderDissolvePlan.uncategorizedAssetCount || 0)
 
                 open: true
-                title: "确认解散文件夹"
-                warningTitle: "即将解散文件夹「" + fname + "」"
+                title: "解散文件夹"
+                warningTitle: "解散「" + fname + "」"
                 bullets: [
                     {
                         text: pname.length > 0
-                            ? ("• " + childCount + " 个直接子文件夹与 " + assetCount + " 项直属素材将上移至上一级文件夹「" + pname + "」。")
-                            : ("• " + childCount + " 个直接子文件夹将上移至根目录；仅属于该文件夹的 " + uncatCount + " 项素材将移至「未分类」。"),
+                            ? ("• " + childCount + " 个子文件夹与 " + assetCount + " 项素材将移至「" + pname + "」。")
+                            : ("• " + childCount + " 个子文件夹将移至根目录，" + uncatCount + " 项素材移至「未分类」。"),
                         danger: true
                     },
-                    { text: "• 解散操作仅移除此文件夹层级，不会删除任何本地原图文件。" }
+                    { text: "• 仅移除文件夹层级，不会删除原图文件。" }
                 ]
-                confirmText: "确认解散文件夹"
+                confirmText: "确认解散"
                 onClosed: host.folderDissolveConfirmOpen = false
                 onPrimaryClicked: {
                     const target = fid

@@ -167,8 +167,8 @@ Item {
             id: leftGroup
             spacing: 4
 
-            MIconButton { iconName: "arrow-left"; iconSize: 16; buttonSize: 30; enabled: LibraryController.canGoBack; tooltipText: "后退 (Alt+← / 鼠标侧键)"; onClicked: LibraryController.goBack() }
-            MIconButton { iconName: "arrow-right"; iconSize: 16; buttonSize: 30; enabled: LibraryController.canGoForward; tooltipText: "前进 (Alt+→ / 鼠标侧键)"; onClicked: LibraryController.goForward() }
+            MIconButton { iconName: "arrow-left"; iconSize: 16; buttonSize: 30; enabled: LibraryController.canGoBack; tooltipText: "后退 (Alt+←)"; onClicked: LibraryController.goBack() }
+            MIconButton { iconName: "arrow-right"; iconSize: 16; buttonSize: 30; enabled: LibraryController.canGoForward; tooltipText: "前进 (Alt+→)"; onClicked: LibraryController.goForward() }
 
             Rectangle {
                 implicitWidth: crumbRow.implicitWidth + 16; implicitHeight: 30; radius: Theme.radiusSm
@@ -222,13 +222,13 @@ Item {
                 iconName: "filter"
                 badgeCount: LibraryController.activeFacetCount
                 active: AppShellController.filterBarOpen || LibraryController.activeFacetCount > 0
-                tip: "多维视觉筛选条 (F)：格式 / 画幅 / 分辨率 / HDR / CMYK"
+                tip: "筛选 (F)"
                 onTriggered: AppShellController.toggleFilterBar()
             }
-            HudChipButton { iconName: "command"; tip: "快跳与命令面板 (" + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqCommandPalette) + " / " + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqCommandPaletteAlt) + ")"; onTriggered: hudRoot.openCommandPalette() }
-            HudChipButton { iconName: "palette"; active: AppShellController.hueExplorerOpen; tip: "展开 / 收起跨目录色相探索条"; onTriggered: AppShellController.toggleHueExplorer() }
-            HudChipButton { iconName: "smart"; active: AiMcpController.chatSidebarOpen; tip: "切换右侧 AI 视觉助手侧边栏（对话整理 / 看图打标 / 白板编排）"; onTriggered: AiMcpController.toggleChatSidebar() }
-            HudChipButton { iconName: "inspector"; active: AppShellController.inspectorOpen; tip: "切换右侧属性检查器 (I)"; onTriggered: AppShellController.toggleInspector() }
+            HudChipButton { iconName: "command"; tip: "命令面板 (" + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqCommandPalette) + ")"; onTriggered: hudRoot.openCommandPalette() }
+            HudChipButton { iconName: "palette"; active: AppShellController.hueExplorerOpen; tip: "按颜色筛选"; onTriggered: AppShellController.toggleHueExplorer() }
+            HudChipButton { iconName: "smart"; active: AiMcpController.chatSidebarOpen; tip: "AI 助手"; onTriggered: AiMcpController.toggleChatSidebar() }
+            HudChipButton { iconName: "inspector"; active: AppShellController.inspectorOpen; tip: "属性检查器 (I)"; onTriggered: AppShellController.toggleInspector() }
         }
 
         Rectangle { implicitWidth: 1; implicitHeight: 18; color: Theme.borderSubtle }

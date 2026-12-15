@@ -125,7 +125,7 @@ private:
     bool m_thumbPregenQuotaReached = false;
     int m_thumbPregenDone = 0;
     int m_thumbPregenTotal = 0;
-    QString m_thumbPregenSummary = QStringLiteral("空闲 · 导入素材后自动在后台低占用生成");
+    QString m_thumbPregenSummary = QStringLiteral("空闲 · 导入后自动在后台生成");
 };
 
 }  // namespace miaopic

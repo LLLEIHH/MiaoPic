@@ -28,10 +28,10 @@ Rectangle {
     readonly property string pName: String(pluginData.name || pid)
     readonly property string pVersion: String(pluginData.version || "1.0.0")
     readonly property string pAuthor: {
-        if (pCard.isL3) return "L3 原生编解码 · " + String(pluginData.spdxLicense || "GPL-3.0")
+        if (pCard.isL3) return "格式编解码 · " + String(pluginData.spdxLicense || "GPL-3.0")
         const raw = pluginData.author ? String(pluginData.author).trim() : ""
-        if (raw.length > 0) return "by " + raw
-        return pCard.pOfficial ? "by MiaoPic Official" : "by 第三方开发者"
+        if (raw.length > 0) return raw
+        return pCard.pOfficial ? "MiaoPic 官方" : "第三方"
     }
     readonly property string pDesc: {
         if (pCard.isL3) {
@@ -76,10 +76,10 @@ Rectangle {
     }
 
     readonly property string statusText: {
-        if (pCard.isL3) return "L3 常驻"
+        if (pCard.isL3) return "已加载"
         if (pCard.isThisRunning) return "运行中"
         if (pCard.hasWarning) return "缺少组件"
-        return pCard.pEnabled ? (Theme.isDark ? "ACTIVE" : "已启用") : "已停用"
+        return pCard.pEnabled ? "已启用" : "已停用"
     }
 
     readonly property string categoryHint: {
@@ -539,7 +539,7 @@ Rectangle {
                     id: uninstRow
                     anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 10; rightMargin: 10 }
                     spacing: 8
-                    MText { Layout.fillWidth: true; text: "确认卸载「" + pCard.pName + "」并清理其在当前素材库中的隔离数据？"; color: Theme.statusError; fontSize: Theme.fontSizeXs; wrap: true }
+                    MText { Layout.fillWidth: true; text: "确认卸载「" + pCard.pName + "」并清理其数据？"; color: Theme.statusError; fontSize: Theme.fontSizeXs; wrap: true }
                     MButton { text: "取消"; compact: true; variant: "ghost"; onClicked: pCard.uninstallConfirmOpen = false }
                     MButton { text: "确认卸载"; compact: true; variant: "danger"; onClicked: { pCard.uninstallConfirmOpen = false; PluginController.uninstallPlugin(pCard.pid, true) } }
                 }

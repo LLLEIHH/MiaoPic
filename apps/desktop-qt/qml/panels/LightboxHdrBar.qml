@@ -129,8 +129,8 @@ Item {
                 MTooltip {
                     visible: badgeHover.hovered
                     text: hdrBar.hdrDisplayActive
-                        ? (hdrBar.displayStatusLabel + "（点击切换模拟 SDR 对比）")
-                        : "当前屏幕未开启系统 HDR，已自动启用 GPU 色调映射"
+                        ? (hdrBar.displayStatusLabel + "（点击切换 SDR 对比）")
+                        : "系统未开启 HDR，已自动色调映射"
                 }
                 HoverHandler { id: badgeHover }
             }
@@ -207,8 +207,8 @@ Item {
                 MTooltip {
                     visible: softProofBtn.hovered
                     text: hdrBar.softProofAvailable
-                        ? ("CMYK 印刷软打样 (" + hdrBar.softProofProfileName + ") · 0ms 3D LUT 实时切换")
-                        : "未检测到双向印刷 CMYK ICC，请到「偏好设置 → 色彩管理」导入本地 .icc/.icm"
+                        ? ("CMYK 软打样 (" + hdrBar.softProofProfileName + ")")
+                        : "未配置 CMYK 软打样，请在「偏好设置 → 色彩管理」导入 ICC"
                 }
             }
 
@@ -220,7 +220,7 @@ Item {
                 onClicked: hdrBar.cycleSoftProofIntentClicked()
                 MTooltip {
                     visible: softProofIntentBtn.hovered
-                    text: "切换软打样渲染意图（感知 / 相对色度）"
+                    text: "切换渲染意图（感知 / 相对色度）"
                 }
             }
 

@@ -53,7 +53,7 @@ Rectangle {
 
             MText {
                 Layout.fillWidth: true
-                text: "检测到 " + LibraryController.offlineRootCount + " 个离线卷（元数据已完整保留，未删除任何记录）"
+                text: LibraryController.offlineRootCount + " 个存储目录离线（数据已保留）"
                 color: Theme.textEmphasis
                 fontSize: Theme.fontSizeMd
                 fontWeight: Theme.weightEmphasis

@@ -21,7 +21,7 @@ MModal {
         renameSmartFolder: "重命名智能文件夹",
         createBoard: "新建白板",
         createBoardWithAssets: "新建白板",
-        renameBoard: "重命名自由白板"
+        renameBoard: "重命名白板"
     })
 
     function openCreateBoardWithAssets(ids: var): void {
@@ -72,13 +72,13 @@ MModal {
             onAccepted: actionModal.submit()
         }
 
-        MText { visible: actionModal.isSmartCreate; text: "检索指令（Omni-Bar 语法，如 A/C=暖黄 W+2000 *+4）"; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
+        MText { visible: actionModal.isSmartCreate; text: "搜索条件（如 A/C=暖黄 W+2000 *+4）"; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
         MTextField {
             id: queryInput
             visible: actionModal.isSmartCreate
             monospace: true
             fontSize: Theme.fontSizeXs
-            placeholder: "输入指令规则..."
+            placeholder: "输入搜索条件..."
             onAccepted: actionModal.submit()
         }
     }

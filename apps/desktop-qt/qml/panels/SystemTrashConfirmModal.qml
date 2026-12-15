@@ -19,12 +19,12 @@ MConfirmModal {
     }
     Component.onDestruction: BoardController.clearReverseRefBoards()
 
-    title: "移入系统回收站（危险操作确认）"
-    summaryText: "即将把选中的 " + (sysTrashModal.pendingAssetIds ? sysTrashModal.pendingAssetIds.length : 0)
-        + " 个原文件移入 Windows 系统回收站，并同时移除图库索引。此操作会影响硬盘中的原始文件，确认继续？"
+    title: "移入系统回收站"
+    summaryText: "将把选中的 " + (sysTrashModal.pendingAssetIds ? sysTrashModal.pendingAssetIds.length : 0)
+        + " 个原文件移入系统回收站，并移出素材库。确认继续？"
     cancelOnLeft: true
     compactButtons: true
-    secondaryText: "仅从图库移除索引（保留原文件）"
+    secondaryText: "仅移出索引（保留文件）"
     confirmText: "移入系统回收站"
     onSecondaryClicked: {
         OrganizeController.removeAssets(sysTrashModal.pendingAssetIds, "index_only")
@@ -43,8 +43,8 @@ MConfirmModal {
         cardBorderColor: Theme.statusBusy
         cardPadding: 7
         bullets: [{
-            text: "⚠ 白板反向引用提示：所选素材正被 " + BoardController.reverseRefBoards.length
-                + " 张自由白板引用（" + sysTrashModal.boardNamesText() + "）。移入回收站后，对应节点将保留原位并降级为占位符。",
+            text: "⚠ 已被 " + BoardController.reverseRefBoards.length
+                + " 个白板引用（" + sysTrashModal.boardNamesText() + "），删除后对应位置将显示为占位图。",
             tone: "busy"
         }]
     }

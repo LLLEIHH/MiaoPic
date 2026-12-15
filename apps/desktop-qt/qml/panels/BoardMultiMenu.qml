@@ -45,7 +45,7 @@ MContextMenu {
             onTriggered: BoardController.normalizeSelected("same_area", 0)
         }
         MContextMenuItem {
-            text: "统一缩放 (1:1 比例)"
+            text: "统一缩放比例"
             onTriggered: BoardController.normalizeSelected("same_scale", 1.0)
         }
     }
@@ -100,8 +100,8 @@ MContextMenu {
         label: "分布"
         barEnabled: multiMenu.canWrite && multiMenu.canDistribute
         buttons: [
-            { op: "distributeH", icon: "distribute-h", tip: "水平等距分布（≥ 3 项）" },
-            { op: "distributeV", icon: "distribute-v", tip: "垂直等距分布（≥ 3 项）" }
+            { op: "distributeH", icon: "distribute-h", tip: "水平等距（≥3项）" },
+            { op: "distributeV", icon: "distribute-v", tip: "垂直等距（≥3项）" }
         ]
         onActionTriggered: (op) => {
             BoardController.alignSelected(op)
@@ -114,7 +114,7 @@ MContextMenu {
     // ═══ 三、分组与层级 ═══
     MContextMenuItem {
         enabled: multiMenu.canWrite
-        text: "框选为小画板（Frame）"
+        text: "编组为小画板"
         shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardWrapFrame)
         onTriggered: BoardController.wrapSelectedInFrame("小画板", 24.0)
     }
@@ -142,11 +142,11 @@ MContextMenu {
     MContextMenuItem {
         visible: multiMenu.isPureImages
         enabled: multiMenu.imageAssetIds.length >= 2
-        text: "并排对比 (" + Math.min(4, multiMenu.imageAssetIds.length) + " 张)"
+        text: "对比图片 (" + Math.min(4, multiMenu.imageAssetIds.length) + " 张)"
         onTriggered: multiMenu.requestCompare(multiMenu.imageAssetIds)
     }
     MContextMenuItem {
-        text: "将所选区域导出为拼图..."
+        text: "导出为拼图..."
         onTriggered: multiMenu.requestExportCollage(multiMenu.selectedIds)
     }
     MContextMenuItem {

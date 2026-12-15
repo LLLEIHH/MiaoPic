@@ -25,13 +25,13 @@ MConfirmModal {
     }
     Component.onDestruction: BoardController.clearReverseRefBoards()
 
-    title: "永久移除回收站素材（二次确认）"
-    summaryText: "即将永久移除 " + (confirmModal.pendingAssetIds ? confirmModal.pendingAssetIds.length : 0) + " 项回收站素材。此操作不可恢复，请选择处理方式："
+    title: "永久移除素材"
+    summaryText: "将永久移除 " + (confirmModal.pendingAssetIds ? confirmModal.pendingAssetIds.length : 0) + " 项素材，操作不可撤销："
     cardColor: Theme.bgElevated
     cardBorderColor: Theme.borderSubtle
     bullets: [
-        { text: "• 仅移出索引 (index_only)：删除数据库元数据与 FTS 索引，磁盘原文件完好保留。" },
-        { text: "• 彻底删除 (permanent)：删除数据库记录并永久删除磁盘原文件（高风险，无法撤销）。", danger: true }
+        { text: "• 仅移出索引：仅从素材库移除，保留磁盘原文件。" },
+        { text: "• 彻底删除：同时永久删除磁盘原文件，无法恢复。", danger: true }
     ]
     cancelOnLeft: true
     compactButtons: true
@@ -47,9 +47,9 @@ MConfirmModal {
         cardBorderColor: Theme.statusBusy
         cardPadding: 7
         bullets: [{
-            text: "⚠ 白板反向引用提示：所选素材正被 " + BoardController.reverseRefBoards.length
-                + " 张自由白板引用（" + confirmModal.boardNamesText()
-                + "）。永久移除后，对应白板节点会保留原位并安全降级为占位符。",
+            text: "⚠ 已被 " + BoardController.reverseRefBoards.length
+                + " 个白板引用（" + confirmModal.boardNamesText()
+                + "），移除后对应位置将显示为占位图。",
             tone: "busy"
         }]
     }

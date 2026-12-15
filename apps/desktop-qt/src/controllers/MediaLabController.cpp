@@ -173,38 +173,37 @@ void MediaLabController::applyThumbCacheStatsPayload(const QJsonObject& obj) {
     if (nextPregenActive) {
         nextPregenSummary =
             nextPregenTotal <= 0
-                ? QStringLiteral("正在扫描待预生成素材...")
+                ? QStringLiteral("正在扫描待生成素材...")
                 : (nextPregenPaused
-                       ? QStringLiteral("浏览优先 · 后台已暂避让行（%1 / %2）")
+                       ? QStringLiteral("滚动浏览中，已暂停生成（%1 / %2）")
                              .arg(nextPregenDone)
                              .arg(nextPregenTotal)
-                       : QStringLiteral("后台静默预生成中 %1 / %2（新增 %3）")
+                       : QStringLiteral("后台生成中 %1 / %2（新增 %3）")
                              .arg(nextPregenDone)
                              .arg(nextPregenTotal)
                              .arg(nextPregenGenerated));
     } else {
         nextPregenSummary =
             nextPregenQuotaReached
-                ? QStringLiteral("已达缓存配额安全水位（85%），已就绪 %1 / %2")
+                ? QStringLiteral("已达缓存上限，已就绪 %1 / %2")
                       .arg(nextPregenDone)
                       .arg(nextPregenTotal)
             : (nextPregenTotal > 0 && nextPregenDone >= nextPregenTotal)
-                ? QStringLiteral("全库 %1 项素材缩略图已就绪").arg(nextPregenTotal)
-                : QStringLiteral("空闲 · 导入素材后自动在后台低占用生成");
+                ? QStringLiteral("全库 %1 项缩略图已就绪").arg(nextPregenTotal)
+                : QStringLiteral("空闲 · 导入后自动在后台生成");
     }
 
     QString nextCacheSummary =
-        QStringLiteral("磁盘 %1 MB（%2 张）· 内存 LRU %3 / %4 MB · %5 核池")
+        QStringLiteral("磁盘 %1 MB（%2 张）· 内存 %3 / %4 MB")
             .arg(nextDiskUsedMb, 0, 'f', 1)
             .arg(nextDiskFileCount)
             .arg(nextMemUsedMb, 0, 'f', 1)
-            .arg(nextMemBudgetMb, 0, 'f', 0)
-            .arg(nextWorkerCount);
+            .arg(nextMemBudgetMb, 0, 'f', 0);
     if (prewarmActive && prewarmTotal > 0) {
         nextCacheSummary += QStringLiteral(" · NAS 预热 %1/%2").arg(prewarmDone).arg(prewarmTotal);
     } else if (nasHydrated > 0 || nasUploaded > 0) {
         nextCacheSummary +=
-            QStringLiteral(" · NAS L2.5 拉取 %1 / 回传 %2").arg(nasHydrated).arg(nasUploaded);
+            QStringLiteral(" · NAS 缓存 ↓%1 / ↑%2").arg(nasHydrated).arg(nasUploaded);
     }
 
     const bool changed =

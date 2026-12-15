@@ -23,7 +23,7 @@ Item {
 
     property string hoveredHex: ""
     readonly property var paletteExportModes: [{ id: "css", lbl: "CSS" }, { id: "json", lbl: "JSON" }, { id: "hex", lbl: "HEX" }]
-    readonly property var hdrLabels: ({ pq: "HDR · PQ (ST 2084)", hlg: "HDR · HLG (BT.2100)", scene_linear: "HDR · 场景线性浮点", gain_map: "HDR · 增益图" })
+    readonly property var hdrLabels: ({ pq: "HDR (PQ)", hlg: "HDR (HLG)", scene_linear: "HDR (线性)", gain_map: "HDR (增益图)" })
 
     readonly property var detail: OrganizeController.activeDetail
     readonly property bool hasDetail: inspectorRoot.selectedCount === 1 && detail && detail.id !== undefined && String(detail.id).length > 0
@@ -135,10 +135,10 @@ Item {
                 MIconButton {
                     iconName: "pin"; buttonSize: 28; iconSize: 16
                     active: AppShellController.inspectorPinned
-                    tooltipText: AppShellController.inspectorPinned ? "取消固定属性检查器" : "固定属性检查器"
+                    tooltipText: AppShellController.inspectorPinned ? "取消固定" : "固定面板"
                     onClicked: AppShellController.toggleInspectorPinned()
                 }
-                MIconButton { iconText: "✕"; tooltipText: "关闭检查器 (I / Esc)"; buttonSize: 28; onClicked: AppShellController.inspectorOpen = false }
+                MIconButton { iconText: "✕"; tooltipText: "关闭 (I)"; buttonSize: 28; onClicked: AppShellController.inspectorOpen = false }
             }
 
             // 缩略图预览框
@@ -158,7 +158,7 @@ Item {
                 MText {
                     anchors.centerIn: parent; width: Math.min(implicitWidth, Math.max(0, parent.width - 16))
                     visible: inspectorRoot.resolvedThumb.length === 0
-                    text: inspectorRoot.selectedCount > 1 ? ("已多选 " + inspectorRoot.selectedCount + " 项，使用底部批处理 HUD") : "点击任意卡片查看详情"
+                    text: inspectorRoot.selectedCount > 1 ? ("已选 " + inspectorRoot.selectedCount + " 项，可在底部栏批量操作") : "点击图片查看详情"
                     color: Theme.textMuted; fontSize: Theme.fontSizeXs; horizontalAlignment: Qt.AlignHCenter; wrap: true
                 }
                 // 悬停轻盈大图预览提示胶囊
@@ -228,7 +228,7 @@ Item {
                         fieldHeight: 28; radius: Theme.radiusXs; bgColor: Theme.bgInput
                         focusBorderColor: Theme.accentRing; textColor: Theme.syntaxText
                         monospace: true; fontSize: Theme.fontSizeXs; readOnly: LibraryController.readOnly
-                        placeholder: "添加来源 URL（回车保存）..."
+                        placeholder: "添加来源链接，回车保存..."
                         Binding {
                             target: urlInput; property: "text"
                             value: inspectorRoot.hasDetail && inspectorRoot.detail.sourceUrl ? String(inspectorRoot.detail.sourceUrl) : ""
@@ -238,7 +238,7 @@ Item {
                     }
                     MIconButton {
                         visible: inspectorRoot.hasDetail && inspectorRoot.detail.sourceUrl && String(inspectorRoot.detail.sourceUrl).length > 0
-                        iconText: "↗"; tooltipText: "在浏览器打开来源链接"; buttonSize: 26
+                        iconText: "↗"; tooltipText: "在浏览器打开"; buttonSize: 26
                         onClicked: Qt.openUrlExternally(String(inspectorRoot.detail.sourceUrl))
                     }
                 }
@@ -269,7 +269,7 @@ Item {
 
                 RowLayout {
                     Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 4
-                    MText { Layout.fillWidth: true; Layout.minimumWidth: 0; text: "主色调色板"; color: Theme.textEmphasis; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; elideRight: true }
+                    MText { Layout.fillWidth: true; Layout.minimumWidth: 0; text: "主色调"; color: Theme.textEmphasis; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; elideRight: true }
                     MText { visible: inspectorRoot.hoveredHex.length > 0; text: inspectorRoot.hoveredHex; color: Theme.accentText; fontSize: Theme.fontSizeXs }
                     // 常驻静态模型避免悬停反复销毁重建
                     Repeater {

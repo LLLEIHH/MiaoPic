@@ -22,7 +22,7 @@ MModal {
     onOpenChanged: if (!open) BoardController.clearReverseRefBoards()
     Component.onDestruction: BoardController.clearReverseRefBoards()
 
-    title: "引用该素材的自由白板"
+    title: "引用此素材的白板"
     dialogWidth: 420
 
     ColumnLayout {
@@ -55,7 +55,7 @@ MModal {
             }
         }
 
-        MText { visible: BoardController.reverseRefBoards.length === 0; Layout.fillWidth: true; text: "当前没有任何自由白板引用此素材。"; color: Theme.textMuted; fontSize: Theme.fontSizeSm }
+        MText { visible: BoardController.reverseRefBoards.length === 0; Layout.fillWidth: true; text: "暂无白板引用此素材。"; color: Theme.textMuted; fontSize: Theme.fontSizeSm }
 
         RowLayout {
             Layout.fillWidth: true

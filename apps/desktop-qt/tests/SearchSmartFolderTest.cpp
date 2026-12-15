@@ -121,7 +121,7 @@ void SearchSmartFolderTest::omniSearchJiebaColorSizeScopeAndSmartFolderPersisten
     org.setRating({warmId}, 5);
     org.addTags({warmId}, {QStringLiteral("精选")});
     org.updateNote(warmId, QStringLiteral("极简海报主视觉方案"));
-    QTRY_VERIFY_WITH_TIMEOUT(org.noteSaveState() == QStringLiteral("已同步 FTS5"), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(org.noteSaveState() == QStringLiteral("已保存"), 5000);
 
     // 建父/子文件夹测试作用域（默认子树 / ./仅当前层 / A/全局库）
     org.createFolder(QString(), QStringLiteral("设计稿"));

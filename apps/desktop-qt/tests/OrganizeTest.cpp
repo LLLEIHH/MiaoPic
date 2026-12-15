@@ -178,7 +178,7 @@ void OrganizeTest::foldersTagsMetaMultiGroupAndRestartPersistence() {
     // 4) 星标 + 备注 + 详情主色调色卡 + 剪贴板复制
     org.setRating({id0}, 5);
     org.updateNote(id0, QStringLiteral("极简高质感主视觉"));
-    QTRY_VERIFY_WITH_TIMEOUT(org.noteSaveState() == QStringLiteral("已同步 FTS5"), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(org.noteSaveState() == QStringLiteral("已保存"), 5000);
 
     org.loadAssetDetail(id0);
     QTRY_VERIFY_WITH_TIMEOUT(

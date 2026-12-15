@@ -118,7 +118,7 @@ QString BoardController::addFrameNode(const QString& title, double worldX, doubl
 
 QString BoardController::addTextNode(const QString& text, double worldX, double worldY,
                                      double width, double height) {
-    const QString body = text.isEmpty() ? QStringLiteral("双击编辑文字注释...") : text;
+    const QString body = text.isEmpty() ? QStringLiteral("双击编辑文字...") : text;
     return addSimpleNode(QStringLiteral("text"), QStringLiteral("text"), body, worldX, worldY,
                          120.0, 60.0, width, height);
 }

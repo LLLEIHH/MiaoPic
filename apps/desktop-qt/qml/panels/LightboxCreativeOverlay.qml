@@ -230,7 +230,7 @@ Item {
 
             RowLayout {
                 Layout.fillWidth: true; spacing: 5
-                MText { Layout.fillWidth: true; text: "添加空间图钉批注"; color: Theme.textEmphasis; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis }
+                MText { Layout.fillWidth: true; text: "添加图钉批注"; color: Theme.textEmphasis; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis }
                 Repeater {
                     model: ["#FF5A1F", "#38BDF8", "#10B981", "#F59E0B", "#A855F7"]
                     delegate: Rectangle {

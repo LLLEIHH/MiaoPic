@@ -36,15 +36,15 @@ ColumnLayout {
 
     // 1. 本地 Streamable HTTP MCP Server 启停与状态
     MSettingsRow {
-        title: "MiaoPic 本地 MCP Server（Streamable HTTP + Stdio 代理）"
+        title: "本地 MCP 服务"
         description: AiMcpController.mcpRunning
-            ? ("运行中 · " + AiMcpController.mcpEndpoint + "（支持 Cursor / Antigravity / Claude 实时读写与白板联动）")
-            : "已停止 · 启动后仅监听 127.0.0.1 并校验 Bearer Token 与 Origin 防护"
+            ? ("运行中 · " + AiMcpController.mcpEndpoint + "（可供外部 AI 工具连接）")
+            : "已停止 · 仅本机可访问"
 
         RowLayout {
             spacing: 6
             MButton {
-                text: AiMcpController.mcpRunning ? "停止服务" : "启动 MCP 服务"
+                text: AiMcpController.mcpRunning ? "停止服务" : "启动服务"
                 variant: AiMcpController.mcpRunning ? "danger" : "primary"
                 compact: true
                 onClicked: {
@@ -66,8 +66,8 @@ ColumnLayout {
 
     // 2. 客户端一键接入配置（Streamable HTTP / Stdio 桥接器）
     MSettingsRow {
-        title: "外部 AI 客户端一键接入"
-        description: "HTTP 模式享受桌面选区实时感知与 Qt 画面即时刷新；Stdio 桥接器在桌面端关闭时自动回退直连 SQLite WAL"
+        title: "连接外部 AI 工具"
+        description: "复制配置到 Cursor、Claude 等工具即可连接本素材库"
 
         RowLayout {
             spacing: 6
@@ -78,12 +78,12 @@ ColumnLayout {
                 onClicked: AiMcpController.copyHttpMcpConfig()
             }
             MButton {
-                text: "复制 Stdio 桥接配置"
+                text: "复制 Stdio 配置"
                 compact: true
                 onClicked: AiMcpController.copyStdioMcpConfig()
             }
             MButton {
-                text: "轮换令牌"
+                text: "重置令牌"
                 compact: true
                 onClicked: AiMcpController.rotateMcpToken()
             }
@@ -125,8 +125,8 @@ ColumnLayout {
 
     // 3. 4 档分级权限开关（默认不开放物理删除与回收站）
     MSettingsRow {
-        title: "MCP 分级权限护栏"
-        description: "只读素材库会自动硬拦截一切写操作；物理删除与移入回收站默认永久禁用"
+        title: "权限控制"
+        description: "只读库禁止写入；默认不允许删除文件"
 
         footer: [
             ColumnLayout {
@@ -137,14 +137,14 @@ ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 6
                     MButton {
-                        text: (mcpTab.permBool("read", true) ? "✓ " : "✕ ") + "1. 只读查询与看图"
+                        text: (mcpTab.permBool("read", true) ? "✓ " : "✕ ") + "1. 查询与看图"
                         compact: true
                         variant: "default"
                         active: mcpTab.permBool("read", true)
                         onClicked: mcpTab.togglePerm("read", !mcpTab.permBool("read", true))
                     }
                     MButton {
-                        text: (mcpTab.permBool("organize", true) ? "✓ " : "✕ ") + "2. 标签/目录/批注写入"
+                        text: (mcpTab.permBool("organize", true) ? "✓ " : "✕ ") + "2. 编辑标签与目录"
                         compact: true
                         variant: "default"
                         active: mcpTab.permBool("organize", true)
@@ -155,14 +155,14 @@ ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 6
                     MButton {
-                        text: (mcpTab.permBool("board", true) ? "✓ " : "✕ ") + "3. Moodboard 白板编排"
+                        text: (mcpTab.permBool("board", true) ? "✓ " : "✕ ") + "3. 编辑白板"
                         compact: true
                         variant: "default"
                         active: mcpTab.permBool("board", true)
                         onClicked: mcpTab.togglePerm("board", !mcpTab.permBool("board", true))
                     }
                     MButton {
-                        text: (mcpTab.permBool("generateExport", false) ? "✓ " : "✕ ") + "4. 生图与磁盘导出（需弹窗确认）"
+                        text: (mcpTab.permBool("generateExport", false) ? "✓ " : "✕ ") + "4. 生图与导出（需确认）"
                         compact: true
                         variant: "default"
                         active: mcpTab.permBool("generateExport", false)
@@ -175,11 +175,11 @@ ColumnLayout {
 
     // 4. AI / MCP 批次操作历史与一键撤销
     MSettingsRow {
-        title: "AI / MCP 最近写入批次（一键事务撤销）"
-        description: "所有外部 Agent 与内置 AI 写库操作均自动留存变更前快照，可随时一键回滚"
+        title: "AI 操作记录"
+        description: "AI 对素材库的修改均可在此撤销"
 
         MButton {
-            text: "刷新记录"
+            text: "刷新"
             compact: true
             onClicked: AiMcpController.refreshBatches()
         }
@@ -191,7 +191,7 @@ ColumnLayout {
 
                 MText {
                     visible: AiMcpController.actionBatches.length === 0
-                    text: LibraryController.libraryOpen ? "当前素材库暂无 AI / MCP 写入记录" : "请先打开素材库以查看操作审计历史"
+                    text: LibraryController.libraryOpen ? "暂无 AI 操作记录" : "请先打开素材库"
                     color: Theme.textMuted
                     fontSize: Theme.fontSizeXs
                 }
@@ -251,11 +251,11 @@ ColumnLayout {
 
     // 5. M3 外部 MCP Client 管理（挂载第三方 MCP Server 至内置 AI 对话侧边栏）
     MSettingsRow {
-        title: "外部 MCP Client（挂载至内置 AI 对话侧边栏）"
-        description: "连接 Figma / Blender / Notion / Obsidian 等外部 MCP Server，内置 AI 侧边栏将自动合并其工具跨软件协作"
+        title: "连接外部 MCP 工具"
+        description: "连接 Figma、Notion 等外部工具，在 AI 侧边栏直接调用"
 
         MButton {
-            text: extMcpAddBox.visible ? "收起" : "+ 添加外部 MCP"
+            text: extMcpAddBox.visible ? "收起" : "+ 添加工具"
             compact: true
             onClicked: extMcpAddBox.visible = !extMcpAddBox.visible
         }
@@ -279,7 +279,7 @@ ColumnLayout {
                         MTextField {
                             id: extNameInput
                             Layout.fillWidth: true
-                            placeholder: "名称（如：Figma MCP / Notion MCP）"
+                            placeholder: "名称（如：Figma / Notion）"
                         }
                         MOptionChipsRow {
                             model: [
@@ -294,14 +294,14 @@ ColumnLayout {
                         id: extEndpointInput
                         visible: extMcpAddBox.extTransport === "http"
                         Layout.fillWidth: true
-                        placeholder: "HTTP 端点 URL（如：http://127.0.0.1:3845/mcp）"
+                        placeholder: "服务地址（如：http://127.0.0.1:3845/mcp）"
                     }
                     MTextField {
                         id: extTokenInput
                         visible: extMcpAddBox.extTransport === "http"
                         Layout.fillWidth: true
                         secret: true
-                        placeholder: "可选 Bearer Token（DPAPI 加密保存）"
+                        placeholder: "访问令牌（可选）"
                     }
                     RowLayout {
                         visible: extMcpAddBox.extTransport === "stdio"
@@ -310,19 +310,19 @@ ColumnLayout {
                         MTextField {
                             id: extCmdInput
                             Layout.preferredWidth: 140
-                            placeholder: "可执行命令（如 npx）"
+                            placeholder: "命令（如 npx）"
                         }
                         MTextField {
                             id: extArgsInput
                             Layout.fillWidth: true
-                            placeholder: "参数列表（空格分隔）"
+                            placeholder: "参数（空格分隔）"
                         }
                     }
                     RowLayout {
                         Layout.fillWidth: true
                         Item { Layout.fillWidth: true }
                         MButton {
-                            text: "保存并挂载"
+                            text: "保存"
                             variant: "primary"
                             compact: true
                             onClicked: {
@@ -344,7 +344,7 @@ ColumnLayout {
 
                 MText {
                     visible: AiMcpController.externalMcpServers.length === 0
-                    text: "暂未挂载外部 MCP Server"
+                    text: "暂未添加外部工具"
                     color: Theme.textMuted
                     fontSize: Theme.fontSizeXs
                 }
@@ -388,7 +388,7 @@ ColumnLayout {
                                 }
                             }
                             MButton {
-                                text: "测试工具"
+                                text: "测试"
                                 compact: true
                                 onClicked: AiMcpController.testExternalMcpServer(String(extSrvRow.modelData.id))
                             }

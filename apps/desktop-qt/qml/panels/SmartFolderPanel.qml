@@ -95,6 +95,6 @@ ColumnLayout {
     MText {
         visible: LibraryController.smartFolders.length === 0
         Layout.fillWidth: true; Layout.leftMargin: 8
-        text: "暂无智能文件夹（可在指令栏一键保存）"; color: Theme.textMuted; fontSize: Theme.fontSizeXs; elideRight: true
+        text: "暂无智能集合（可在搜索栏保存）"; color: Theme.textMuted; fontSize: Theme.fontSizeXs; elideRight: true
     }
 }

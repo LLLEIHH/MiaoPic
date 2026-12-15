@@ -101,7 +101,7 @@ Item {
                 MText {
                     anchors.verticalCenter: parent.verticalCenter
                     visible: batchTagInput.text.length === 0
-                    text: "输入多个标签（逗号分隔）按 Enter 批量添加..."
+                    text: "输入标签（逗号分隔），回车添加..."
                     color: Theme.textMuted; fontSize: Theme.fontSizeXs
                 }
             }
@@ -147,7 +147,7 @@ Item {
                     MText {
                         visible: (barRoot.folderPickerOpen && LibraryController.flatFolders.length === 0)
                               || (barRoot.pluginPickerOpen && PluginController.multiSelectActions.length === 0)
-                        text: barRoot.folderPickerOpen ? "暂无文件夹，请先在左栏新建" : "暂无可用的多选插件动作"
+                        text: barRoot.folderPickerOpen ? "暂无文件夹" : "暂无可用插件动作"
                         color: Theme.textMuted; fontSize: Theme.fontSizeXs
                     }
                 }
@@ -219,11 +219,11 @@ Item {
                 }
                 MButton {
                     visible: barRoot.count >= 2 && barRoot.count <= 4
-                    text: "卷帘对比"; compact: true
+                    text: "对比"; compact: true
                     onClicked: barRoot.requestCompare(barRoot.selectedAssetIds)
                 }
                 MButton {
-                    text: "转码导出"; compact: true
+                    text: "批量导出"; compact: true
                     onClicked: barRoot.requestBatchExport(barRoot.selectedAssetIds)
                 }
                 MButton {
@@ -247,11 +247,11 @@ Item {
                 spacing: 6
 
                 MButton {
-                    text: "一键恢复"; compact: true; variant: "primary"; enabled: !LibraryController.readOnly
+                    text: "恢复"; compact: true; variant: "primary"; enabled: !LibraryController.readOnly
                     onClicked: { OrganizeController.removeAssets(barRoot.selectedAssetIds, "restore"); barRoot.requestClearSelection() }
                 }
                 MButton {
-                    text: "永久移除..."; compact: true; variant: "danger"; enabled: !LibraryController.readOnly
+                    text: "永久删除..."; compact: true; variant: "danger"; enabled: !LibraryController.readOnly
                     onClicked: barRoot.requestOpenTrashConfirm(barRoot.selectedAssetIds)
                 }
             }

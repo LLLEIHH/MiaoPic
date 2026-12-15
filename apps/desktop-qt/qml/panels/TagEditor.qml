@@ -40,7 +40,7 @@ ColumnLayout {
 
     MText {
         Layout.fillWidth: true; Layout.minimumWidth: 0
-        text: "标签（大小写不敏感复用）"
+        text: "标签"
         color: Theme.textEmphasis; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; elideRight: true
     }
 
@@ -89,7 +89,7 @@ ColumnLayout {
         bgColor: Theme.bgInput
         focusBgColor: Theme.bgInputFocus
         textColor: Theme.textBody
-        placeholder: "输入标签后按 Enter 添加..."
+        placeholder: "输入标签，回车添加..."
         onAccepted: editorRoot.commitInput()
     }
 

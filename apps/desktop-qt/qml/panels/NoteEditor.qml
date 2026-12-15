@@ -49,7 +49,7 @@ ColumnLayout {
         MText {
             Layout.fillWidth: true
             Layout.minimumWidth: 0
-            text: "备注（自动同步 FTS5）"
+            text: "备注"
             color: Theme.textEmphasis
             fontSize: Theme.fontSizeXs
             fontWeight: Theme.weightEmphasis
@@ -132,7 +132,7 @@ ColumnLayout {
                 anchors.left: parent.left
                 anchors.right: parent.right
                 visible: noteEdit.text.length === 0
-                text: noteRoot.readOnly ? "只读模式不可编辑备注" : "输入备注，300ms 后自动保存并建索引..."
+                text: noteRoot.readOnly ? "只读模式不可编辑" : "输入备注，自动保存..."
                 color: Theme.textMuted
                 fontSize: Theme.fontSizeXs
                 fontWeight: Theme.weightRegular

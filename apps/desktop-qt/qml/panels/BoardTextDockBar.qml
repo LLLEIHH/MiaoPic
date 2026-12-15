@@ -225,7 +225,7 @@ Item {
                 MText { text: weightBtn.isOpen ? "▴" : "▾"; color: weightBtn.isOpen ? Theme.accentText : Theme.textSecondary; fontSize: 10 }
             }
             MouseArea { id: weightBtnMouse; anchors.fill: parent; enabled: dockRoot.writable; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: dockRoot.togglePopover("weight") }
-            MTooltip { visible: weightBtnMouse.containsMouse && !weightBtn.isOpen; text: "选择预设字重或滑动微调字重" }
+            MTooltip { visible: weightBtnMouse.containsMouse && !weightBtn.isOpen; text: "调整字重" }
 
             BoardTextWeightPopover {
                 id: weightPopover
@@ -359,7 +359,7 @@ Item {
                 MText { text: bgBoxBtn.isOpen ? "▴" : "▾"; color: bgBoxBtn.isOpen ? Theme.accentText : Theme.textSecondary; fontSize: 10 }
             }
             MouseArea { id: bgBoxMouse; anchors.fill: parent; enabled: dockRoot.writable; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: dockRoot.togglePopover("bgBox") }
-            MTooltip { visible: bgBoxMouse.containsMouse && !bgBoxBtn.isOpen; text: "编辑文字底框颜色、透明度与圆角" }
+            MTooltip { visible: bgBoxMouse.containsMouse && !bgBoxBtn.isOpen; text: "文字底框样式" }
 
             BoardTextBoxPopover {
                 id: bgBoxPopover
@@ -381,7 +381,7 @@ Item {
 
         MIconButton {
             iconText: "↺"
-            tooltipText: "恢复默认文字与底框样式"
+            tooltipText: "恢复默认样式"
             buttonSize: 28
             enabled: dockRoot.writable
             onClicked: { dockRoot.closePopovers(); BoardController.resetSelectedTextStyle() }

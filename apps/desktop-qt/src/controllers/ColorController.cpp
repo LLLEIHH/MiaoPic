@@ -243,24 +243,24 @@ std::shared_ptr<const Lut3DBuffer> ColorController::buildCanvasLut3D(bool output
 
 QString ColorController::displayStatusSummary() const {
     if (m_displayHdrActive) {
-        return QStringLiteral("HDR 真彩模式运行中 · 缩略图走系统合成，精看视口直出线性 scRGB");
+        return QStringLiteral("HDR 显示模式已启用");
     }
     if (m_displayOsManaged) {
-        return QStringLiteral("已由 Windows 自动色彩管理 (ACM) 接管 · 缩略图 3D LUT 自动直通防双重衰减");
+        return QStringLiteral("已由 Windows 自动色彩管理接管");
     }
     if (!m_displayIccValid || m_displayIccPath.isEmpty()) {
-        return QStringLiteral("未检测到自定义显示器 ICC · 默认按标准 sRGB 直通输出");
+        return QStringLiteral("未检测到自定义 ICC，按标准 sRGB 输出");
     }
     if (m_displayIccIsSrgb) {
-        return QStringLiteral("标准 sRGB 显示器（%1）· 零计算直通输出").arg(m_displayIccName);
+        return QStringLiteral("标准 sRGB 显示器（%1）").arg(m_displayIccName);
     }
     const QString gamutLabel = m_displayIsWideGamut ? QStringLiteral("广色域显示器")
                                                     : QStringLiteral("已校色显示器");
     if (m_gridLutUserEnabled) {
-        return QStringLiteral("%1（%2）· 已开启画廊 3D LUT 自动防过饱和")
+        return QStringLiteral("%1（%2）· 已开启自动防过饱和")
             .arg(gamutLabel, m_displayIccName);
     }
-    return QStringLiteral("%1（%2）· 软件 3D LUT 校准已手动关闭").arg(gamutLabel, m_displayIccName);
+    return QStringLiteral("%1（%2）· 校准已关闭").arg(gamutLabel, m_displayIccName);
 }
 
 void ColorController::setGridLutUserEnabled(bool enabled) {

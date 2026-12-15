@@ -158,16 +158,16 @@ Item {
                     spacing: 8
 
                     MText {
-                        text: "对比工作室（" + (cmpRoot.assetIds ? cmpRoot.assetIds.length : 0) + " 张）"
+                        text: "图片对比（" + (cmpRoot.assetIds ? cmpRoot.assetIds.length : 0) + " 张）"
                         color: Theme.textPrimary; fontSize: Theme.fontSizeMd; fontWeight: Theme.weightEmphasis
                     }
 
                     MOptionChipsRow {
                         spacing: 6
                         model: [
-                            { id: "side", label: "并排同步" },
-                            { id: "curtain", label: "卷帘擦除" },
-                            { id: "overlay", label: "叠图透视" }
+                            { id: "side", label: "并排" },
+                            { id: "curtain", label: "卷帘" },
+                            { id: "overlay", label: "叠图" }
                         ]
                         currentValue: cmpRoot.compareMode
                         onSelected: (v) => cmpRoot.compareMode = String(v)
@@ -177,7 +177,7 @@ Item {
 
                     MButton {
                         visible: cmpRoot.compareMode === "side"
-                        text: cmpRoot.linkZoom ? "✓ 同步缩放平移" : "独立缩放平移"
+                        text: cmpRoot.linkZoom ? "✓ 同步缩放" : "独立缩放"
                         compact: true; active: cmpRoot.linkZoom
                         onClicked: cmpRoot.linkZoom = !cmpRoot.linkZoom
                     }

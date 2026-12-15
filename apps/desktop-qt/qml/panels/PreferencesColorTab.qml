@@ -14,27 +14,27 @@ ColumnLayout {
 
     function sourceTagLabel(src: string): string {
         if (src === "user") return "本地导入"
-        if (src === "system") return "本机系统"
-        return "内置自由 (CC0)"
+        if (src === "system") return "系统"
+        return "内置"
     }
 
     FileDialog {
         id: cmykIccDialog
-        title: "选择 CMYK 印刷色彩配置文件（.icc / .icm）"
-        nameFilters: ["ICC 色彩配置文件 (*.icc *.icm)", "所有文件 (*)"]
+        title: "选择 CMYK 色彩配置文件 (.icc / .icm)"
+        nameFilters: ["ICC 配置文件 (*.icc *.icm)", "所有文件 (*)"]
         onAccepted: ColorController.importCmykIcc(selectedFile.toString())
     }
 
     // 1. 当前显示器 ICC 与广色域防过饱和 3D LUT 校准
     MSettingsRow {
-        title: "显示器广色域防过饱和（3D LUT）"
+        title: "广色域防过饱和校准"
         description: ColorController.displayStatusSummary
         showFooterDivider: ColorController.displayIccPath.length > 0
 
         MOptionChipsRow {
             itemsEnabled: !ColorController.displayOsManaged && !HdrDisplayMonitor.hdrDisplayActive
             model: [
-                { id: true, label: "自动校准" },
+                { id: true, label: "自动" },
                 { id: false, label: "关闭" }
             ]
             currentValue: ColorController.gridLutUserEnabled
@@ -42,7 +42,7 @@ ColumnLayout {
                 const next = Boolean(v)
                 ColorController.gridLutUserEnabled = next
                 AppShellController.showToast(
-                    next ? "已开启画廊广色域 3D LUT 防过饱和校准" : "已关闭画廊软件 3D LUT 校准",
+                    next ? "已开启广色域校准" : "已关闭广色域校准",
                     "info"
                 )
             }
@@ -54,7 +54,7 @@ ColumnLayout {
             compact: true
             onClicked: {
                 ColorController.refreshDisplayProfile()
-                AppShellController.showToast("已重新探测当前显示器 ICC 与系统色彩托管状态", "info")
+                AppShellController.showToast("已重新检测显示器色彩配置", "info")
             }
         }
 
@@ -79,7 +79,7 @@ ColumnLayout {
                 MText {
                     Layout.fillWidth: true
                     Layout.minimumWidth: 0
-                    text: "当前屏幕配置文件：" + ColorController.displayIccPath
+                    text: "屏幕配置文件：" + ColorController.displayIccPath
                     color: Theme.textMuted
                     fontSize: Theme.fontSizeXs
                     elideRight: true
@@ -90,26 +90,25 @@ ColumnLayout {
 
     // 2. CMYK 印刷兜底配置（未内嵌 ICC 的 PSD / JPEG / TIFF）
     MSettingsRow {
-        title: "默认 CMYK 印刷配置（无内嵌 ICC 时）"
-        description: "当前生效：" + (ColorController.activeCmykName.length > 0 ? ColorController.activeCmykName : "内置 CC0-1.0")
-            + " · " + colorTab.sourceTagLabel(ColorController.activeCmykSource)
+        title: "默认 CMYK 印刷配置"
+        description: "用于无内嵌配置的图片 · 当前：" + (ColorController.activeCmykName.length > 0 ? ColorController.activeCmykName : "内置配置")
         showFooterDivider: true
         controlSpacing: 6
 
         MButton {
-            text: "导入本地 ICC/ICM..."
+            text: "导入 ICC..."
             variant: "primary"
             compact: true
             onClicked: cmykIccDialog.open()
         }
 
         MButton {
-            text: "刷新列表"
+            text: "刷新"
             variant: "ghost"
             compact: true
             onClicked: {
                 ColorController.refreshCmykProfiles()
-                AppShellController.showToast("已重新扫描系统与个人目录中的 CMYK ICC", "info")
+                AppShellController.showToast("已刷新 CMYK 配置列表", "info")
             }
         }
 
@@ -234,8 +233,7 @@ ColumnLayout {
             id: infoText
             anchors { fill: parent; margins: 10 }
             wrap: true
-            text: "色彩引擎：纯 Rust moxcms 四面体插值 · 广色域 OkLCh 保色相软膝压缩 · HDR 1 LSB TPDF 防色带抖动。"
-                + "安装包仅内置 CC0-1.0 微型自由 CMYK 配置；本机系统印刷 ICC 与您导入的配置文件仅本地只读使用。"
+            text: "本机系统与导入的 ICC 配置文件仅在本地只读使用。"
             color: Theme.textMuted
             fontSize: Theme.fontSizeXs
         }

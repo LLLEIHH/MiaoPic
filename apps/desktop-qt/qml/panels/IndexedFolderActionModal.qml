@@ -113,21 +113,21 @@ MModal {
 
         MText {
             Layout.fillWidth: true; Layout.minimumWidth: 0
-            text: actionModal.itemPrefix + "已存在于其他文件夹中。当前为索引素材库，加入「"
-                + actionModal.targetFolderName + "」时，请选择磁盘文件的存放方式："
+            text: actionModal.itemPrefix + "已在其他文件夹中。加入「"
+                + actionModal.targetFolderName + "」时，请选择文件保存方式："
             color: Theme.textSecondary; fontSize: Theme.fontSizeSm; wrap: true
         }
 
         ChoiceOptionCard {
             recommended: true
-            titleText: "只保存一份，其他文件夹引用"
-            descText: "原图保留在当前真实目录，仅在「" + actionModal.targetFolderName + "」中建立引用，不占用额外磁盘空间。"
+            titleText: "只保留一份（推荐）"
+            descText: "文件留在原目录，在「" + actionModal.targetFolderName + "」中仅引用，不占额外空间。"
             onChosen: actionModal.commitAssign("reference")
         }
 
         ChoiceOptionCard {
-            titleText: "每个文件夹都保存一份"
-            descText: "将图片额外复制一份到「" + actionModal.targetFolderName + "」的实际磁盘文件夹中，作为独立文件保存。"
+            titleText: "额外复制一份"
+            descText: "将文件复制到「" + actionModal.targetFolderName + "」目录，作为独立文件保存。"
             onChosen: actionModal.commitAssign("copy")
         }
 
@@ -145,8 +145,8 @@ MModal {
 
         MText {
             Layout.fillWidth: true; Layout.minimumWidth: 0
-            text: actionModal.itemPrefix + "的真实原图当前存放在「" + actionModal.sourceFolderName
-                + "」目录中，且仍被其他文件夹引用。是否将原图移至其他引用文件夹，以免引用失效？"
+            text: actionModal.itemPrefix + "的原文件在「" + actionModal.sourceFolderName
+                + "」中，且正被其他文件夹引用。是否先将文件移至其他文件夹？"
             color: Theme.textSecondary; fontSize: Theme.fontSizeSm; wrap: true
         }
 
@@ -160,7 +160,7 @@ MModal {
                 anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
                 spacing: 6
 
-                MText { text: "选择要迁入的引用文件夹："; color: Theme.textEmphasis; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis }
+                MText { text: "移入目标文件夹："; color: Theme.textEmphasis; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis }
 
                 Flow {
                     Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 6

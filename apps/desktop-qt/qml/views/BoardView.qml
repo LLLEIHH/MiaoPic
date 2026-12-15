@@ -93,7 +93,7 @@ Item {
             if (BoardController.selectedCount >= 2) BoardController.autoArrangeSelected("compact", 12)
         } else if (act === "layerUp") BoardController.bringSelectedForward()
         else if (act === "layerDown") BoardController.sendSelectedBackward()
-        else if (act === "newText") BoardController.addTextNode("双击编辑文字注释...", c.x - 120, c.y - 55, 240, 110)
+        else if (act === "newText") BoardController.addTextNode("双击编辑文字...", c.x - 120, c.y - 55, 240, 110)
         else if (act === "newFrame") BoardController.addFrameNode("小画板", c.x - 280, c.y - 200, 560, 400)
         else if (act === "editText") {
             if (String(sum.mode || "") === "single_text") boardView.startEditNode(String(sum.primaryId || ""))
@@ -247,7 +247,7 @@ Item {
         }
         onAddTextRequested: {
             const c = boardView.centerWorldPoint()
-            BoardController.addTextNode("双击编辑文字注释...", c.x - 120, c.y - 55, 240, 110)
+            BoardController.addTextNode("双击编辑文字...", c.x - 120, c.y - 55, 240, 110)
         }
         onToggleDrawerRequested: {
             boardView.replacingNodeId = ""
@@ -281,7 +281,7 @@ Item {
                 Layout.fillWidth: true
                 MText {
                     Layout.fillWidth: true
-                    text: boardView.replacingNodeId.length > 0 ? "选择素材替换失效占位节点" : "点击素材加入当前白板"
+                    text: boardView.replacingNodeId.length > 0 ? "选择图片替换" : "点击图片加入白板"
                     color: boardView.replacingNodeId.length > 0 ? Theme.accentText : Theme.textEmphasis
                     fontSize: Theme.fontSizeMd
                     fontWeight: Theme.weightEmphasis
@@ -372,7 +372,7 @@ Item {
 
         MText {
             Layout.alignment: Qt.AlignHCenter
-            text: "尚未打开自由白板"
+            text: "尚未打开白板"
             color: Theme.textPrimary
             fontSize: Theme.fontSizeLg
             fontWeight: Theme.weightEmphasis
@@ -416,7 +416,7 @@ Item {
     // .mboard 分享包导出对话框
     FileDialog {
         id: exportDialog
-        title: "导出 .mboard 自由白板分享包（含原图）"
+        title: "导出白板包 (.mboard)"
         fileMode: FileDialog.SaveFile
         nameFilters: ["MiaoPic 白板包 (*.mboard)"]
         onAccepted: BoardController.exportMboard(selectedFile.toString(), true)

@@ -72,16 +72,16 @@ Item {
     FileDialog {
         id: collageDialog
         property var pendingNodeIds: []
-        title: "将白板区域导出为高清拼图 PNG"
+        title: "导出为拼图 PNG"
         fileMode: FileDialog.SaveFile
-        nameFilters: ["PNG 高清拼图 (*.png)"]
+        nameFilters: ["PNG 图片 (*.png)"]
         onAccepted: BoardController.exportNodesAsCollagePng(collageDialog.pendingNodeIds, selectedFile.toString(), 2.0)
     }
 
     FileDialog {
         id: editorPicker
         property string pendingAssetId: ""
-        title: "选择外部应用程序（如 Photoshop.exe）"
+        title: "选择外部应用"
         nameFilters: ["应用程序 (*.exe)", "所有文件 (*)"]
         onAccepted: {
             const p = AssetContextController.normalizePathOrUrl(selectedFile.toString())
@@ -133,7 +133,7 @@ Item {
         }
         MContextMenuItem {
             enabled: ctxRoot.canWrite
-            text: "克隆注释节点"
+            text: "复制副本"
             shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardClone)
             onTriggered: BoardController.cloneSelectedNodes()
         }
@@ -142,7 +142,7 @@ Item {
 
         MContextMenuItem {
             enabled: ctxRoot.canWrite && !ctxRoot.primaryLocked
-            text: ctxRoot.primaryVariant === "plain" ? "切换为便签卡片" : "切换为透明纯文本"
+            text: ctxRoot.primaryVariant === "plain" ? "切换为便签" : "切换为纯文本"
             onTriggered: BoardController.toggleTextVariant(ctxRoot.primaryId)
         }
         BoardMenuSwatchBar {
@@ -251,12 +251,12 @@ Item {
         }
         MContextMenuItem {
             enabled: ctxRoot.canWrite && !ctxRoot.primaryLocked && ctxRoot.frameChildCount > 0
-            text: "自动适应内容尺寸"
+            text: "适应内容尺寸"
             onTriggered: BoardController.fitFrameToContent(ctxRoot.primaryId, 24.0)
         }
         MContextMenuItem {
             enabled: ctxRoot.canWrite
-            text: "解散小画板（Ungroup）"
+            text: "解散小画板"
             shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardUngroupFrame)
             onTriggered: BoardController.ungroupFrame(ctxRoot.primaryId)
         }
@@ -264,7 +264,7 @@ Item {
         MContextSeparator {}
 
         MContextMenuItem {
-            text: "将小画板导出为拼图..."
+            text: "导出为拼图..."
             onTriggered: ctxRoot.openCollageExport([ctxRoot.primaryId])
         }
         BoardLayerOrderRow {
@@ -274,7 +274,7 @@ Item {
         }
         MContextMenuItem {
             enabled: ctxRoot.canWrite
-            text: ctxRoot.primaryLocked ? "解锁小画板（含内部节点）" : "锁定小画板（含内部节点）"
+            text: ctxRoot.primaryLocked ? "解锁小画板" : "锁定小画板"
             shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardToggleLock)
             onTriggered: BoardController.toggleLockSelected()
         }
@@ -284,7 +284,7 @@ Item {
         MContextMenuItem {
             danger: true
             enabled: ctxRoot.canWrite
-            text: "删除小画板及内部节点"
+            text: "删除小画板及内容"
             shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqDelete)
             onTriggered: BoardController.deleteFrameWithChildren(ctxRoot.primaryId)
         }
@@ -306,13 +306,13 @@ Item {
 
         MContextMenuItem {
             enabled: ctxRoot.canWrite
-            text: "新建文字注释"
+            text: "新建文字"
             shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardNewText)
-            onTriggered: BoardController.addTextNode("双击编辑文字注释...", ctxRoot.menuWorldX - 120, ctxRoot.menuWorldY - 55, 240, 110)
+            onTriggered: BoardController.addTextNode("双击编辑文字...", ctxRoot.menuWorldX - 120, ctxRoot.menuWorldY - 55, 240, 110)
         }
         MContextMenuItem {
             enabled: ctxRoot.canWrite
-            text: "新建小画板（Frame）"
+            text: "新建小画板"
             shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardNewFrame)
             onTriggered: BoardController.addFrameNode("小画板", ctxRoot.menuWorldX - 280, ctxRoot.menuWorldY - 200, 560, 400)
         }
@@ -321,21 +321,21 @@ Item {
 
         MContextMenu {
             id: bgSub
-            title: "画布背景样式"
+            title: "画布背景"
             enabled: ctxRoot.canWrite
             autoFitWidth: true
             implicitWidth: 176
 
             MContextMenuItem {
-                text: (BoardController.bgStyle === "plain" ? "✓ " : "") + "纯色 (#121212)"
+                text: (BoardController.bgStyle === "plain" ? "✓ " : "") + "纯色"
                 onTriggered: BoardController.setBgStyle("plain")
             }
             MContextMenuItem {
-                text: (BoardController.bgStyle === "dots" ? "✓ " : "") + "点阵 (Dots)"
+                text: (BoardController.bgStyle === "dots" ? "✓ " : "") + "点阵"
                 onTriggered: BoardController.setBgStyle("dots")
             }
             MContextMenuItem {
-                text: (BoardController.bgStyle === "grid" ? "✓ " : "") + "网格 (Grid)"
+                text: (BoardController.bgStyle === "grid" ? "✓ " : "") + "网格"
                 onTriggered: BoardController.setBgStyle("grid")
             }
         }
@@ -346,7 +346,7 @@ Item {
             onTriggered: ctxRoot.requestFitAllViewport()
         }
         MContextMenuItem {
-            text: "重置缩放为 100%"
+            text: "缩放至 100%"
             shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardZoom100)
             onTriggered: ctxRoot.requestResetZoom100()
         }

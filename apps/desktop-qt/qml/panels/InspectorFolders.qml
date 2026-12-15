@@ -26,7 +26,7 @@ ColumnLayout {
         MText {
             Layout.fillWidth: true
             Layout.minimumWidth: 0
-            text: "所属文件夹（一图多分组）"
+            text: "所属文件夹"
             color: Theme.textEmphasis
             fontSize: Theme.fontSizeXs
             fontWeight: Theme.weightEmphasis
@@ -106,7 +106,7 @@ ColumnLayout {
         Layout.minimumWidth: 0
         Layout.preferredWidth: 0
         visible: !foldersRoot.folders || foldersRoot.folders.length === 0
-        text: "未分配文件夹（拖到左栏文件夹或点“+ 分组”）"
+        text: "暂未分组"
         color: Theme.textMuted
         fontSize: Theme.fontSizeXs
         fontWeight: Theme.weightRegular

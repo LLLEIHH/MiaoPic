@@ -265,7 +265,7 @@ void SyncController::fetchOriginal(const QString& assetId) {
         [this, assetId](const QJsonObject& obj) {
             const bool downloaded = obj.value(QStringLiteral("downloaded")).toBool(false);
             if (downloaded) {
-                showToast(QStringLiteral("已按需拉取原图并通过 BLAKE3 校验"),
+                showToast(QStringLiteral("原图下载完成"),
                           QStringLiteral("success"));
                 if (m_library != nullptr) m_library->refreshSnapshot();
             }

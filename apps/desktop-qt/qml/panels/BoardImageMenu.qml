@@ -52,13 +52,13 @@ MContextMenu {
     MContextMenuItem {
         visible: !imgMenu.isMissing
         enabled: !imgMenu.isOffline
-        text: "打开大图预览"
+        text: "大图预览"
         shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqOpenLightbox)
         onTriggered: imgMenu.requestLightbox(imgMenu.assetId, imgMenu.node)
     }
     MContextMenuItem {
         visible: !imgMenu.isMissing
-        text: "在主库中定位原图"
+        text: "在素材库中定位"
         onTriggered: imgMenu.requestLocateInLibrary(imgMenu.assetId)
     }
     MContextMenu {
@@ -81,11 +81,11 @@ MContextMenu {
         }
         MContextSeparator { visible: AssetContextController.externalEditors.length > 0 }
         MContextMenuItem {
-            text: "系统默认查看器"
+            text: "默认应用"
             onTriggered: TransferController.openWithDefaultApp(imgMenu.assetId)
         }
         MContextMenuItem {
-            text: "在资源管理器中显示"
+            text: "在文件夹中显示"
             onTriggered: TransferController.revealInExplorer(imgMenu.assetId)
         }
         MContextMenuItem {
@@ -93,21 +93,21 @@ MContextMenu {
             onTriggered: AssetContextController.openWithSystemPicker(imgMenu.assetId)
         }
         MContextMenuItem {
-            text: "添加常用编辑器 (.exe)..."
+            text: "添加外部编辑器..."
             onTriggered: imgMenu.requestPickEditor(imgMenu.assetId)
         }
     }
     MContextMenuItem {
         visible: !imgMenu.isMissing
         enabled: !imgMenu.isOffline
-        text: "复制图片（位图）"
+        text: "复制图片"
         shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqCopyBitmap)
         onTriggered: BoardController.copySelectedNodesToClipboard()
     }
     MContextMenuItem {
         visible: !imgMenu.isMissing
         enabled: imgMenu.canWrite
-        text: "在白板内克隆节点"
+        text: "复制副本"
         shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardClone)
         onTriggered: BoardController.cloneSelectedNodes()
     }
@@ -157,16 +157,16 @@ MContextMenu {
         implicitWidth: 224
 
         MContextMenuItem {
-            text: "恢复 1:1 原始像素尺寸"
+            text: "恢复原始尺寸"
             onTriggered: BoardController.resetImageSize1to1(imgMenu.nodeId)
         }
         MContextMenuItem {
             enabled: imgMenu.hasCrop
-            text: "清除裁切框"
+            text: "清除裁剪"
             onTriggered: BoardController.clearImageCrop(imgMenu.nodeId)
         }
         MContextMenuItem {
-            text: "重置旋转、镜像与灰度状态"
+            text: "重置全部变换"
             onTriggered: BoardController.resetImageTransforms(imgMenu.nodeId)
         }
     }

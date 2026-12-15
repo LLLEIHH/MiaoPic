@@ -122,7 +122,7 @@ void AiMcpController::importComfyTemplate(const QString& name, const QString& ca
                           QStringLiteral("error"));
                 return;
             }
-            showToast(QStringLiteral("已导入 ComfyUI 工作流模板并自动绑定关键参数槽位"),
+            showToast(QStringLiteral("已导入 ComfyUI 工作流模板"),
                       QStringLiteral("ok"));
             refreshComfyTemplates();
         },
@@ -211,9 +211,9 @@ void AiMcpController::generateImage(const QString& provider, const QString& work
             const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
             const int cnt = obj.value(QStringLiteral("generatedAssetIds")).toArray().size();
             const int placed = obj.value(QStringLiteral("placedNodeIds")).toArray().size();
-            showToast(QStringLiteral("已生成 %1 张新素材并记录血缘%2")
+            showToast(QStringLiteral("已生成 %1 张图片%2")
                           .arg(cnt)
-                          .arg(placed > 0 ? QStringLiteral("，已自动落位至白板") : QString()),
+                          .arg(placed > 0 ? QStringLiteral("，已放入白板") : QString()),
                       QStringLiteral("ok"));
         },
         dirUtf8.constData(), dbUtf8.constData(), ro, reqUtf8.constData());
@@ -261,7 +261,7 @@ void AiMcpController::saveExternalMcpServer(const QString& id, const QString& na
                 return;
             }
             applyLoadedPayload(JsonUtil::parseObject(res.payloadJsonUtf8));
-            showToast(QStringLiteral("已挂载外部 MCP Server，内置 AI 侧边栏将自动发现其工具"),
+            showToast(QStringLiteral("已添加外部 MCP 工具"),
                       QStringLiteral("ok"));
         },
         dirUtf8.constData(), payUtf8.constData());
@@ -276,7 +276,7 @@ void AiMcpController::deleteExternalMcpServer(const QString& serverId) {
         [this](const FfiCallResult& res) {
             if (res.isOk()) {
                 applyLoadedPayload(JsonUtil::parseObject(res.payloadJsonUtf8));
-                showToast(QStringLiteral("已移除外部 MCP Server"), QStringLiteral("info"));
+                showToast(QStringLiteral("已移除外部 MCP 工具"), QStringLiteral("info"));
             }
         },
         dirUtf8.constData(), sidUtf8.constData());

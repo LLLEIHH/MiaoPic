@@ -214,9 +214,10 @@ void PluginController::cleanupPluginData(const QString& pluginId) {
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_plugin_cleanup_data_async,
         [this, epoch]() { return m_library == nullptr || m_library->libraryEpoch() == epoch; },
         [this](const QJsonObject& root) {
-            showToast(QStringLiteral("已清理插件数据（KV %1 项 / 扩展元数据 %2 项）")
-                          .arg(root.value(QStringLiteral("kvDeleted")).toInt())
-                          .arg(root.value(QStringLiteral("metaDeleted")).toInt()),
+            const int totalDeleted =
+                root.value(QStringLiteral("kvDeleted")).toInt() +
+                root.value(QStringLiteral("metaDeleted")).toInt();
+            showToast(QStringLiteral("已清理 %1 项插件数据").arg(totalDeleted),
                       QStringLiteral("success"));
             if (!m_metaAssetId.isEmpty()) loadAssetMeta(m_metaAssetId);
         },

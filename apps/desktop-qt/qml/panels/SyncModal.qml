@@ -15,7 +15,7 @@ MModal {
     property bool autoSyncInput: false
     property bool dirty: false
 
-    title: "多设备增量同步"
+    title: "多设备同步"
     dialogWidth: 600
 
     function syncFieldsFromController(): void {
@@ -57,7 +57,7 @@ MModal {
 
     FolderDialog {
         id: remoteDirPicker
-        title: "选择远端同步共享目录（本地/SMB/NAS/网盘同步盘）"
+        title: "选择同步目录"
         onAccepted: {
             modalRoot.remotePathInput = SyncController.normalizePathOrUrl(selectedFolder.toString())
             remotePathField.text = modalRoot.remotePathInput
@@ -94,14 +94,14 @@ MModal {
                         fontWeight: Theme.weightEmphasis
                     }
                     MPill {
-                        label: SyncController.isNasShared ? "NAS 共享索引库 · 多人协同"
-                             : (SyncController.isManagedLibrary ? "托管库 · 可同步" : "本地索引库")
+                        label: SyncController.isNasShared ? "NAS 共享库"
+                             : (SyncController.isManagedLibrary ? "托管库" : "本地索引库")
                         active: SyncController.syncSupported
                     }
                     Item { Layout.fillWidth: true }
                     MButton {
                         visible: !SyncController.syncSupported && !LibraryController.readOnly
-                        text: "初始化托管根目录"; compact: true; variant: "primary"
+                        text: "转为可同步库"; compact: true; variant: "primary"
                         onClicked: SyncController.ensureManagedRoot(LibraryController.libraryName)
                     }
                 }
@@ -109,10 +109,10 @@ MModal {
                 MText {
                     Layout.fillWidth: true
                     text: SyncController.isNasShared
-                        ? ("NAS 共享目录：" + SyncController.nasRootPath + "  |  上次同步：" + SyncController.lastSyncedAtText + "  |  协作设备：" + SyncController.trackedDevices)
+                        ? ("共享目录：" + SyncController.nasRootPath + "  ·  上次同步：" + SyncController.lastSyncedAtText + "  ·  设备：" + SyncController.trackedDevices)
                         : (SyncController.isManagedLibrary
-                            ? ("托管目录：" + SyncController.managedRootPath + "  |  上次同步：" + SyncController.lastSyncedAtText + "  |  设备数：" + SyncController.trackedDevices)
-                            : "纯本地索引库不自动跨端同步；如需与同事共用 NAS 文件夹，请在「素材库管理」中点击「连接 NAS 共享库」。")
+                            ? ("库目录：" + SyncController.managedRootPath + "  ·  上次同步：" + SyncController.lastSyncedAtText + "  ·  设备：" + SyncController.trackedDevices)
+                            : "本地索引库不支持同步。多人共用 NAS 请在「素材库管理」连接 NAS 共享库。")
                     color: Theme.textSecondary
                     fontSize: Theme.fontSizeXs
                     wrap: true
@@ -130,15 +130,15 @@ MModal {
                 Layout.fillWidth: true
                 spacing: 6
 
-                MText { Layout.preferredWidth: 88; text: "同步后端："; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
+                MText { Layout.preferredWidth: 88; text: "同步方式："; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
                 MButton {
-                    text: "本地 / SMB / NAS / 挂载盘"; compact: true
+                    text: "本地 / NAS / 挂载盘"; compact: true
                     active: modalRoot.backendInput === "fs"
                     onClicked: { modalRoot.backendInput = "fs"; modalRoot.dirty = true }
                 }
                 MText {
                     Layout.fillWidth: true
-                    text: "WebDAV / S3 可先挂载为本地盘符后使用"
+                    text: "网盘或云存储可挂载为本地盘后使用"
                     color: Theme.textMuted; fontSize: Theme.fontSizeXs; elideRight: true
                 }
             }
@@ -202,13 +202,13 @@ MModal {
 
                 Item { Layout.preferredWidth: 88 }
                 MButton {
-                    text: modalRoot.autoSyncInput ? "✓ 后台自动同步（每 20s）" : "后台自动同步（关闭）"
+                    text: modalRoot.autoSyncInput ? "✓ 自动同步（每 20 秒）" : "自动同步"
                     compact: true; active: modalRoot.autoSyncInput
                     onClicked: { modalRoot.autoSyncInput = !modalRoot.autoSyncInput; modalRoot.dirty = true }
                 }
                 MButton {
                     visible: !SyncController.isNasShared
-                    text: modalRoot.thinClientInput ? "✓ 瘦客户端（按需拉原图）" : "瘦客户端（按需拉原图）"
+                    text: modalRoot.thinClientInput ? "✓ 按需下载原图（省空间）" : "按需下载原图（省空间）"
                     compact: true; active: modalRoot.thinClientInput
                     onClicked: { modalRoot.thinClientInput = !modalRoot.thinClientInput; modalRoot.dirty = true }
                 }
@@ -245,12 +245,12 @@ MModal {
                     text: {
                         const r = SyncController.lastReport
                         if (!r || r.deviceId === undefined) return ""
-                        const thumbPart = "分片拉取 " + r.pulledSegments + " · 缩略图 ↑" + r.thumbsUploaded + " ↓" + r.thumbsDownloaded
+                        const thumbPart = "同步记录 " + r.pulledSegments + " · 缩略图 ↑" + r.thumbsUploaded + " ↓" + r.thumbsDownloaded
                         if (SyncController.isNasShared) {
                             return "新增图 " + (r.diskAdded || 0) + " · 新目录 " + (r.diskFoldersAdded || 0) + " · " + thumbPart
                         }
                         return thumbPart + " · 原图 ↑" + r.blobsUploaded + " ↓" + r.blobsDownloaded
-                            + (r.thinClient ? " · 瘦客户端模式" : " · 全量模式")
+                            + (r.thinClient ? " · 按需模式" : " · 全量模式")
                     }
                     color: Theme.textSecondary
                     fontSize: Theme.fontSizeXs
@@ -265,17 +265,17 @@ MModal {
 
             MText {
                 Layout.fillWidth: true
-                text: "安全同步机制：仅同步增量记录与文件，绝不直接覆盖本地数据库"
+                text: "增量同步，不会直接覆盖本地数据"
                 color: Theme.textMuted
                 fontSize: Theme.fontSizeXs
             }
             MButton {
-                text: "保存配置"; compact: true
+                text: "保存"; compact: true
                 enabled: !LibraryController.readOnly && !SyncController.syncing && SyncController.syncSupported
                 onClicked: modalRoot.submitSync(false)
             }
             MButton {
-                text: SyncController.syncing ? "同步中..." : "立即双向同步"; compact: true; variant: "primary"
+                text: SyncController.syncing ? "同步中..." : "立即同步"; compact: true; variant: "primary"
                 enabled: !LibraryController.readOnly && !SyncController.syncing && SyncController.syncSupported && modalRoot.remotePathInput.trim().length > 0
                 onClicked: modalRoot.submitSync(true)
             }

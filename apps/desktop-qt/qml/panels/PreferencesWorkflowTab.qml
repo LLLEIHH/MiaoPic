@@ -12,7 +12,7 @@ ColumnLayout {
 
     FileDialog {
         id: addEditorPicker
-        title: "选择常用外部编辑器（如 Photoshop.exe）"
+        title: "选择外部编辑器"
         nameFilters: ["应用程序 (*.exe)", "所有文件 (*)"]
         onAccepted: {
             const p = AssetContextController.normalizePathOrUrl(selectedFile.toString())
@@ -25,10 +25,10 @@ ColumnLayout {
 
     // 1. 默认导入模式
     MSettingsRow {
-        title: "默认拖入导入模式"
+        title: "默认导入方式"
         description: ImportController.importMode === "indexed"
-            ? "本地索引：仅记录原路径，零额外磁盘占用"
-            : "托管复制：将原图安全复制入库，支持跨设备增量同步"
+            ? "仅记录原文件路径，不复制文件"
+            : "复制原图入库，支持多设备同步"
         MOptionChipsRow {
             model: [
                 { id: "indexed", label: "本地索引" },
@@ -41,8 +41,8 @@ ColumnLayout {
 
     // 2. 重复文件策略
     MSettingsRow {
-        title: "重复素材处理策略"
-        description: "基于 BLAKE3 内容指纹检测完全相同的文件"
+        title: "重复文件处理"
+        description: "导入时自动检测相同文件"
         MOptionChipsRow {
             model: [
                 { id: "skip", label: "跳过重复" },
@@ -55,11 +55,11 @@ ColumnLayout {
 
     // 3. 常用外部编辑器管理（右键「打开方式」直达）
     MSettingsRow {
-        title: "常用外部编辑器（右键「打开方式」）"
-        description: "配置 Photoshop / Krita / Affinity 等软件，右键一键直达编辑"
+        title: "外部编辑器"
+        description: "用于右键「打开方式」快速编辑"
 
         MButton {
-            text: "+ 添加编辑器..."
+            text: "+ 添加..."
             compact: true
             onClicked: addEditorPicker.open()
         }
@@ -110,7 +110,7 @@ ColumnLayout {
                 visible: AssetContextController.externalEditors.length === 0
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
-                text: "暂未配置外部编辑器，点击右上角按钮选择任意 .exe 程序"
+                text: "暂未添加外部编辑器"
                 color: Theme.textMuted
                 fontSize: Theme.fontSizeXs
                 wrap: true

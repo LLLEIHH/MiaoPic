@@ -379,8 +379,8 @@ void AppShellController::setActiveViewMode(const QString& mode) {
 
 void AppShellController::refreshTextEngineSummary() {
     m_textEngineSummary =
-        (m_usingBundledFont ? QStringLiteral("%1 VF (SIL OFL 1.1 · Mac 线性光 R8 图集)")
-                            : QStringLiteral("%1 (系统回退 · Mac 线性光 R8 图集)"))
+        (m_usingBundledFont ? QStringLiteral("%1")
+                            : QStringLiteral("%1（系统字体）"))
             .arg(m_uiFontFamily);
     emit textEngineSummaryChanged();
 }

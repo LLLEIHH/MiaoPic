@@ -35,7 +35,7 @@ Rectangle {
                             ? ("导入中 " + ImportController.doneCount + " / " + ImportController.totalCount)
                             : "正在准备导入..."
                     }
-                    if (ImportController.importStatus === "cancelled") return "导入已取消（已提交批次已保留）"
+                    if (ImportController.importStatus === "cancelled") return "已取消（已导入项已保留）"
                     if (ImportController.importStatus === "failed") return "导入失败"
                     return "导入完成"
                 }

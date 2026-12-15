@@ -30,7 +30,7 @@ ColumnLayout {
         MText {
             Layout.fillWidth: true
             Layout.minimumWidth: 0
-            text: "插件扩展与元信息"
+            text: "插件与扩展信息"
             color: Theme.textEmphasis
             fontSize: Theme.fontSizeXs
             fontWeight: Theme.weightEmphasis
@@ -195,8 +195,8 @@ ColumnLayout {
         Layout.preferredWidth: 0
         visible: panelRoot.metaItems.length === 0 && panelRoot.assetId.length > 0
         text: panelRoot.actions.length > 0
-            ? "尚未解析扩展参数，点击上方动作即可在隔离进程中提取"
-            : "暂无适用于当前格式的插件扩展数据"
+            ? "点击上方按钮提取扩展信息"
+            : "暂无扩展信息"
         color: Theme.textMuted
         fontSize: Theme.fontSizeXs
         wrap: true

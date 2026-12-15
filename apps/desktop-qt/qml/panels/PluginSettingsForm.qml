@@ -114,7 +114,7 @@ Rectangle {
             spacing: 6
             MText {
                 Layout.fillWidth: true
-                text: formRoot.readOnly ? "只读模式不可保存设置" : "设置将隔离保存至当前素材库"
+                text: formRoot.readOnly ? "只读模式不可保存" : "设置仅保存到当前素材库"
                 color: Theme.textMuted
                 fontSize: Theme.fontSizeXs
             }

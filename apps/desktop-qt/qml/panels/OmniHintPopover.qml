@@ -45,7 +45,7 @@ Item {
             spacing: 4
 
             MText {
-                text: "快速色彩检索（CIELAB 主色调匹配）"
+                text: "按颜色筛选"
                 color: Theme.textMuted
                 fontSize: Theme.fontSizeXs
                 fontWeight: Theme.weightRegular
@@ -149,7 +149,7 @@ Item {
             Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.borderDivider }
 
             MText {
-                text: "插件扩展指令（或使用 META:<key>=<值>）"
+                text: "插件筛选条件"
                 color: Theme.textMuted
                 fontSize: Theme.fontSizeXs
                 fontWeight: Theme.weightRegular
@@ -203,7 +203,7 @@ Item {
 
             MText {
                 Layout.fillWidth: true
-                text: "空格转胶囊 · Backspace 回退编辑 · \"...\" 强制纯文本"
+                text: "空格确认 · Backspace 回退 · \"...\" 精确匹配"
                 color: Theme.textMuted
                 fontSize: Theme.fontSizeXs
                 elideRight: true

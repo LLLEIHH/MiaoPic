@@ -186,8 +186,8 @@ Item {
                 MTooltip {
                     visible: modePillMouse.containsMouse
                     text: AppShellController.showSubfolderContents
-                        ? "当前展示此文件夹及所有子文件夹的素材，点击切换为仅显示当前层"
-                        : "当前仅展示此文件夹直属素材，点击切换为包含子文件夹内容"
+                        ? "当前包含子文件夹内容，点击仅看当前层"
+                        : "当前仅看本层，点击包含子文件夹"
                 }
             }
         }

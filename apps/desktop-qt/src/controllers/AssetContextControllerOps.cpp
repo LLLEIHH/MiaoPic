@@ -190,7 +190,7 @@ void AssetContextController::findSimilarImages(const QString& assetId, int maxDi
             } else {
                 if (m_shell != nullptr) m_shell->setActivePage(QStringLiteral("gallery"));
                 if (m_library != nullptr) m_library->setSimilarFilter(ids, targetName);
-                showToast(QStringLiteral("pHash 相似图命中 %1 项").arg(ids.size()),
+                showToast(QStringLiteral("找到 %1 张相似图").arg(ids.size()),
                           QStringLiteral("ok"));
             }
             emit similarSearchCompleted(static_cast<int>(ids.size()), targetName);
@@ -241,7 +241,7 @@ void AssetContextController::searchSimilarColor(const QString& assetId, const QS
         }
         if (self->m_shell != nullptr) self->m_shell->setActivePage(QStringLiteral("gallery"));
         self->m_library->setSearchQuery(QStringLiteral("A/C=") + hex);
-        self->showToast(QStringLiteral("已按 CIELAB 主色 %1 检索相近色调").arg(hex),
+        self->showToast(QStringLiteral("已按主色调 %1 搜索相近色").arg(hex),
                         QStringLiteral("ok"));
     };
     if (!knownHex.trimmed().isEmpty()) {

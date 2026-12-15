@@ -62,8 +62,8 @@ MModal {
         MText {
             Layout.fillWidth: true
             text: renameModal.isBatch
-                ? "命名模板（支持 {name} 原名、{n} / {nn} / {nnn} 序号，自动保留原后缀）"
-                : ("原文件名：" + renameModal.singleOldName + "（留空扩展名则自动保留原后缀）")
+                ? "模板（{name} 原名，{n}/{nn}/{nnn} 序号，保留后缀）"
+                : ("原名：" + renameModal.singleOldName + "（保留后缀可省略扩展名）")
             color: Theme.textSecondary; fontSize: Theme.fontSizeXs; elideRight: true
         }
 
@@ -90,7 +90,7 @@ MModal {
                 id: prevCol
                 anchors { left: parent.left; right: parent.right; top: parent.top; margins: 6 }
                 spacing: 3
-                MText { text: "实时预览（前 3 项）："; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+                MText { text: "预览（前 3 项）："; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
                 Repeater {
                     model: Math.min(3, renameModal.pendingAssetIds ? renameModal.pendingAssetIds.length : 0)
                     delegate: MText {
@@ -107,7 +107,7 @@ MModal {
             Layout.fillWidth: true; Layout.topMargin: 4; spacing: 8
             Item { Layout.fillWidth: true }
             MButton { text: "取消"; compact: true; variant: "ghost"; onClicked: { renameModal.open = false; renameModal.closed() } }
-            MButton { text: "确定重命名"; compact: true; variant: "primary"; enabled: nameInput.text.trim().length > 0; onClicked: renameModal.submit() }
+            MButton { text: "确定"; compact: true; variant: "primary"; enabled: nameInput.text.trim().length > 0; onClicked: renameModal.submit() }
         }
     }
 }

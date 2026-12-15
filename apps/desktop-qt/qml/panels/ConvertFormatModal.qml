@@ -38,12 +38,12 @@ MModal {
     readonly property string targetFileExt: targetFormat === "ultrahdr" ? "jpg" : targetFormat
     readonly property var formatNames: ({ webp: "WebP", jpg: "JPEG (.jpg)", ultrahdr: "UltraHDR JPEG", png: "PNG", bmp: "BMP", tiff: "TIFF", gif: "GIF", avif: "AVIF", ico: "ICO 图标" })
     readonly property var losslessHints: ({
-        png: "PNG 采用无损编码，将保留原始像素清晰度与透明通道。",
-        tiff: "TIFF 采用无损编码，支持透明通道与归档打印。",
-        bmp: "BMP 为无压缩位图，透明区域将以白色填充。"
+        png: "无损格式，保留透明通道。",
+        tiff: "无损格式，适合印刷与归档。",
+        bmp: "无压缩位图，透明区域填充为白色。"
     })
 
-    title: cvtModal.confirmStep ? "二次确认：覆盖原图文件" : ("转换格式 · " + formatDisplayName(cvtModal.targetFormat))
+    title: cvtModal.confirmStep ? "确认覆盖原图" : ("转换格式 · " + formatDisplayName(cvtModal.targetFormat))
     dialogWidth: 536
 
     function formatDisplayName(fmt: string): string { return cvtModal.formatNames[fmt] || fmt.toUpperCase() }
@@ -248,7 +248,7 @@ MModal {
             MText {
                 visible: !cvtModal.supportsQuality
                 Layout.fillWidth: true
-                text: cvtModal.losslessHints[cvtModal.targetFormat] || "GIF 自动量化为 256 色调色板输出。"
+                text: cvtModal.losslessHints[cvtModal.targetFormat] || "GIF 自动转为 256 色输出。"
                 color: Theme.textSecondary; fontSize: Theme.fontSizeXs; wrap: true
             }
         }
@@ -280,7 +280,7 @@ MModal {
             }
             MButton {
                 compact: true; active: cvtModal.stripMetadata
-                text: cvtModal.stripMetadata ? "✓ 隐私清洗" : "保留元数据"
+                text: cvtModal.stripMetadata ? "✓ 移除元数据" : "保留元数据"
                 onClicked: cvtModal.stripMetadata = !cvtModal.stripMetadata
             }
         }
@@ -293,10 +293,10 @@ MModal {
 
             RowLayout {
                 Layout.fillWidth: true; spacing: 8
-                MText { text: "HDR 转 SDR 色调映射"; color: Theme.textPrimary; fontSize: Theme.fontSizeSm; fontWeight: Theme.weightEmphasis }
-                MButton { compact: true; variant: "ghost"; text: cvtModal.showHdrOptions ? "收起选项" : "展开算子/EV"; onClicked: cvtModal.showHdrOptions = !cvtModal.showHdrOptions }
+                MText { text: "HDR 转 SDR"; color: Theme.textPrimary; fontSize: Theme.fontSizeSm; fontWeight: Theme.weightEmphasis }
+                MButton { compact: true; variant: "ghost"; text: cvtModal.showHdrOptions ? "收起" : "更多选项"; onClicked: cvtModal.showHdrOptions = !cvtModal.showHdrOptions }
                 Item { Layout.fillWidth: true }
-                MButton { compact: true; active: cvtModal.hdrToSdr; text: cvtModal.hdrToSdr ? "自动开启" : "已关闭"; onClicked: cvtModal.hdrToSdr = !cvtModal.hdrToSdr }
+                MButton { compact: true; active: cvtModal.hdrToSdr; text: cvtModal.hdrToSdr ? "开启" : "关闭"; onClicked: cvtModal.hdrToSdr = !cvtModal.hdrToSdr }
             }
 
             ColumnLayout {
@@ -305,17 +305,17 @@ MModal {
 
                 RowLayout {
                     Layout.fillWidth: true; spacing: 6
-                    MText { text: "映射算子"; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
+                    MText { text: "映射方式"; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
                     Item { Layout.fillWidth: true }
                     MOptionChipsRow {
-                        model: [{ id: "auto", label: "自动最优" }, { id: "agx", label: "AgX" }, { id: "bt2390", label: "BT.2390" }, { id: "aces", label: "ACES" }, { id: "reinhard", label: "Reinhard" }]
+                        model: [{ id: "auto", label: "自动" }, { id: "agx", label: "AgX" }, { id: "bt2390", label: "BT.2390" }, { id: "aces", label: "ACES" }, { id: "reinhard", label: "Reinhard" }]
                         currentValue: cvtModal.toneMap
                         onSelected: (v) => cvtModal.toneMap = String(v)
                     }
                 }
 
                 GlassSliderRow {
-                    Layout.fillWidth: true; label: "HDR 曝光补偿 (EV)"
+                    Layout.fillWidth: true; label: "曝光补偿 (EV)"
                     valueText: (cvtModal.exposureEv > 0 ? "+" : "") + cvtModal.exposureEv.toFixed(2) + " EV"
                     minValue: -3.0; maxValue: 3.0; stepSize: 0.25; value: cvtModal.exposureEv
                     onValuePreviewed: (v) => cvtModal.exposureEv = Math.round(v * 4) / 4
@@ -351,7 +351,7 @@ MModal {
 
             MText {
                 visible: cvtModal.saveMode === "same_dir"; Layout.fillWidth: true
-                text: "转换后的文件将保留原文件名保存在原图所在文件夹，若遇同名自动追加序号避免覆盖原图。"
+                text: "保存在原图目录，同名时自动编号，不会覆盖原图。"
                 color: Theme.textMuted; fontSize: Theme.fontSizeXs; wrap: true
             }
 
@@ -367,7 +367,7 @@ MModal {
                         MText {
                             anchors { fill: parent; leftMargin: 8; rightMargin: 8 }
                             text: cvtModal.saveAsDir.length > 0 ? cvtModal.saveAsDir
-                                : (cvtModal.isSingle ? "未选择保存目录（点右侧按钮或直接点下方转换选择）" : "未选择目标文件夹...")
+                                : (cvtModal.isSingle ? "未选择保存位置..." : "未选择目标文件夹...")
                             color: cvtModal.saveAsDir.length > 0 ? Theme.textPrimary : Theme.textMuted
                             fontSize: Theme.fontSizeXs; elideRight: true
                         }
@@ -383,7 +383,7 @@ MModal {
                         id: customNameInput
                         bgColor: Theme.bgInputFocus
                         fontSize: Theme.fontSizeXs
-                        placeholder: cvtModal.originalStem.length > 0 ? ("留空则保留原名：" + cvtModal.originalStem) : "留空则保留原文件名"
+                        placeholder: cvtModal.originalStem.length > 0 ? ("默认：" + cvtModal.originalStem) : "留空保留原文件名"
                         onEdited: (txt) => cvtModal.customFileName = txt
                         Binding {
                             target: customNameInput
@@ -398,7 +398,7 @@ MModal {
 
                 MText {
                     visible: !cvtModal.isSingle; Layout.fillWidth: true
-                    text: "批量另存为将自动为每张图片保留各自的原文件名，若遇同名自动追加序号。"
+                    text: "保留各自原文件名，同名时自动编号。"
                     color: Theme.textMuted; fontSize: Theme.fontSizeXs; wrap: true
                 }
             }
@@ -406,7 +406,7 @@ MModal {
             MWarningCard {
                 visible: cvtModal.saveMode === "overwrite"
                 cardPadding: 6
-                bullets: [{ text: "注意：覆盖原图将直接替换磁盘原文件并同步素材库记录，点击下方按钮将进入二次确认。", danger: true }]
+                bullets: [{ text: "覆盖原图将替换磁盘原文件，下一步需要再次确认。", danger: true }]
             }
         }
 
@@ -419,7 +419,7 @@ MModal {
             MButton {
                 enabled: !AssetContextController.busy
                 variant: cvtModal.saveMode === "overwrite" ? "danger" : "primary"
-                text: cvtModal.saveMode === "overwrite" ? "下一步（二次确认）"
+                text: cvtModal.saveMode === "overwrite" ? "下一步"
                     : (cvtModal.saveMode === "save_as" && cvtModal.saveAsDir.length === 0 ? "选择路径并转换..." : "开始转换")
                 onClicked: cvtModal.handlePrimaryAction()
             }
@@ -432,18 +432,18 @@ MModal {
         Layout.fillWidth: true; spacing: 12
 
         MWarningCard {
-            heading: "确认永久覆盖磁盘上的原图文件？"
-            bodyText: "即将以 " + cvtModal.formatDisplayName(cvtModal.targetFormat)
-                + " 替换以下原始图像（若扩展名变化，旧后缀文件将被删除并同步更新素材库记录），该操作不可撤销。"
-            previewHeader: "受影响素材（共 " + cvtModal.assetCount + " 张）："
+            heading: "确认覆盖原图文件？"
+            bodyText: "将以 " + cvtModal.formatDisplayName(cvtModal.targetFormat)
+                + " 替换以下原图，旧文件会被删除且无法撤销。"
+            previewHeader: "将覆盖（共 " + cvtModal.assetCount + " 张）："
             previewLines: cvtModal.confirmStep ? cvtModal.affectedPreviewLines() : []
         }
 
         RowLayout {
             Layout.fillWidth: true; spacing: 8
             Item { Layout.fillWidth: true }
-            MButton { text: "返回修改"; variant: "ghost"; onClicked: cvtModal.confirmStep = false }
-            MButton { enabled: !AssetContextController.busy; text: "确认覆盖原图并转换"; variant: "danger"; onClicked: cvtModal.submitConversion(true) }
+            MButton { text: "返回"; variant: "ghost"; onClicked: cvtModal.confirmStep = false }
+            MButton { enabled: !AssetContextController.busy; text: "确认覆盖"; variant: "danger"; onClicked: cvtModal.submitConversion(true) }
         }
     }
 }

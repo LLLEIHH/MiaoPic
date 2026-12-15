@@ -23,7 +23,7 @@ RowLayout {
     }
 
     MButton {
-        text: "复制位图"
+        text: "复制"
         compact: true
         enabled: !transferRow.isOffline && !TransferController.busyCopy
         onClicked: TransferController.copyBitmapToClipboard(transferRow.assetId)
@@ -84,7 +84,7 @@ RowLayout {
     MIconButton {
         visible: SyncController.isManagedLibrary && SyncController.remotePath.length > 0
         iconText: "↓"
-        tooltipText: "按需从远端同步拉取原图（BLAKE3 校验）"
+        tooltipText: "从远端下载原图"
         buttonSize: 24
         enabled: transferRow.assetId.length > 0 && !SyncController.syncing
         onClicked: SyncController.fetchOriginal(transferRow.assetId)
@@ -93,7 +93,7 @@ RowLayout {
     MIconButton {
         iconName: "folder"
         iconSize: 14
-        tooltipText: "在资源管理器中定位原图"
+        tooltipText: "在文件夹中显示"
         buttonSize: 24
         enabled: !transferRow.isOffline
         onClicked: TransferController.revealInExplorer(transferRow.assetId)
@@ -101,7 +101,7 @@ RowLayout {
 
     MIconButton {
         iconText: "↗"
-        tooltipText: "使用系统默认程序打开原图"
+        tooltipText: "用默认应用打开"
         buttonSize: 24
         enabled: !transferRow.isOffline
         onClicked: TransferController.openWithDefaultApp(transferRow.assetId)

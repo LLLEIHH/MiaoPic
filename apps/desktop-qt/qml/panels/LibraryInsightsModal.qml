@@ -8,7 +8,7 @@ import MiaoPic
 MModal {
     id: insModal
 
-    title: "素材库存储与健康洞察仪表盘"
+    title: "素材库统计"
     dialogWidth: 680
 
     signal jumpToSection(string section)
@@ -78,9 +78,9 @@ MModal {
         Repeater {
             model: [
                 { k: "素材总数", v: String(insModal.d.totalAssets || 0), sub: String(insModal.d.totalBytesText || "0 B") },
-                { k: "高动态 / 印刷色彩", v: String(insModal.d.hdrCount || 0) + " / " + String(insModal.d.cmykCount || 0), sub: "专业广色域资产" },
-                { k: "五星精选", v: String(insModal.d.fiveStarCount || 0), sub: "已评星 " + String(insModal.d.ratedCount || 0) + " 项" },
-                { k: "白板 / 批注", v: String(insModal.d.totalBoards || 0) + " / " + String(insModal.d.totalAnnotations || 0), sub: "灵感白板与图钉" }
+                { k: "HDR / CMYK", v: String(insModal.d.hdrCount || 0) + " / " + String(insModal.d.cmykCount || 0), sub: "广色域与印刷" },
+                { k: "五星精选", v: String(insModal.d.fiveStarCount || 0), sub: "已评分 " + String(insModal.d.ratedCount || 0) + " 项" },
+                { k: "白板 / 批注", v: String(insModal.d.totalBoards || 0) + " / " + String(insModal.d.totalAnnotations || 0), sub: "白板与图钉" }
             ]
             delegate: Rectangle {
                 id: kpiCard
@@ -111,17 +111,17 @@ MModal {
 
         MButton {
             Layout.fillWidth: true; compact: true
-            text: "未分类 " + String(insModal.d.orphanCount || 0) + " 项 → 去整理"
+            text: "未分类 " + String(insModal.d.orphanCount || 0) + " 项"
             onClicked: { insModal.jumpToSection("orphans"); insModal.closed() }
         }
         MButton {
             Layout.fillWidth: true; compact: true
-            text: "未打标 " + String(insModal.d.untaggedCount || 0) + " 项 → 去打标"
+            text: "未打标 " + String(insModal.d.untaggedCount || 0) + " 项"
             onClicked: { insModal.jumpToSection("untagged"); insModal.closed() }
         }
         MButton {
             Layout.fillWidth: true; compact: true
-            text: "重复副本 " + String(insModal.d.duplicateExtraCount || 0) + " 项 ("
+            text: "重复图 " + String(insModal.d.duplicateExtraCount || 0) + " 项 ("
                 + String(insModal.d.duplicateReclaimableText || "0 B") + ")"
             variant: Number(insModal.d.duplicateExtraCount || 0) > 0 ? "primary" : "default"
             onClicked: { insModal.openDuplicateStudio(); insModal.closed() }

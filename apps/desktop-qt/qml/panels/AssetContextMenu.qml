@@ -101,7 +101,7 @@ Item {
     FileDialog {
         id: editorPicker
         property string pendingAssetId: ""
-        title: "选择外部应用程序（如 Photoshop.exe）"
+        title: "选择外部应用"
         nameFilters: ["应用程序 (*.exe)", "所有文件 (*)"]
         onAccepted: {
             const p = AssetContextController.normalizePathOrUrl(selectedFile.toString())
@@ -126,17 +126,17 @@ Item {
 
         // ═══ 一、打开与外部流转区 ═══
         MContextMenuItem {
-            text: "打开大图预览"; shortcutHint: "Space"; enabled: !ctxRoot.isOffline
+            text: "大图预览"; shortcutHint: "Space"; enabled: !ctxRoot.isOffline
             onTriggered: ctxRoot.requestOpenLightbox(ctxRoot.targetIndex >= 0 ? ctxRoot.targetIndex : 0)
         }
         MContextMenuItem {
             visible: ctxRoot.isMulti; enabled: !ctxRoot.isOffline
-            text: "多图并排对比 (" + Math.min(4, ctxRoot.selCount) + " 张)"
+            text: "对比图片 (" + Math.min(4, ctxRoot.selCount) + " 张)"
             onTriggered: ctxRoot.requestCompare(ctxRoot.targetAssetIds)
         }
         MContextMenuItem {
             visible: ctxRoot.isSingle; enabled: !ctxRoot.isOffline
-            text: "独立窗口置顶预览"
+            text: "置顶悬浮预览"
             onTriggered: ctxRoot.requestPinnedPreview(ctxRoot.primaryId)
         }
         AssetOpenWithSubMenu {
@@ -146,7 +146,7 @@ Item {
         }
         MContextMenuItem {
             visible: ctxRoot.isSingle; enabled: !ctxRoot.isOffline
-            text: "在资源管理器中显示"
+            text: "在文件夹中显示"
             onTriggered: TransferController.revealInExplorer(ctxRoot.primaryId)
         }
 
@@ -250,12 +250,12 @@ Item {
         // ═══ 四、以图搜图与维护区 ═══
         MContextMenuItem {
             visible: ctxRoot.isSingle && !ctxRoot.inTrashView; enabled: !ctxRoot.isOffline
-            text: "查找相似图片 (pHash)"
+            text: "查找相似图"
             onTriggered: AssetContextController.findSimilarImages(ctxRoot.primaryId)
         }
         MContextMenuItem {
             visible: ctxRoot.isSingle && !ctxRoot.inTrashView
-            text: "搜索相近色调 (CIELAB)"
+            text: "搜索相近色调"
             onTriggered: AssetContextController.searchSimilarColor(ctxRoot.primaryId)
         }
         MContextMenu {
@@ -263,7 +263,7 @@ Item {
             title: "更多操作"; menuVisible: !ctxRoot.inTrashView; autoFitWidth: true; implicitWidth: 206
 
             MContextMenuItem {
-                enabled: ctxRoot.canWrite && !ctxRoot.isOffline; text: "刷新缩略图与元数据"
+                enabled: ctxRoot.canWrite && !ctxRoot.isOffline; text: "刷新缩略图与信息"
                 onTriggered: AssetContextController.refreshThumbnails(ctxRoot.targetAssetIds)
             }
             MContextMenuItem {
@@ -271,7 +271,7 @@ Item {
                 onTriggered: ctxRoot.requestBoardRefs(ctxRoot.primaryId)
             }
             MContextMenuItem {
-                enabled: !ctxRoot.isOffline; text: "转为原图导出..."
+                enabled: !ctxRoot.isOffline; text: "导出原图..."
                 onTriggered: ctxRoot.openExportPicker(ctxRoot.targetAssetIds)
             }
         }
@@ -315,8 +315,8 @@ Item {
             FormatMenuItem { text: "TIFF"; shortcutHint: "归档"; fmt: "tiff" }
             FormatMenuItem { text: "GIF"; shortcutHint: "256色"; fmt: "gif" }
             MContextSeparator {}
-            FormatMenuItem { text: "AVIF"; shortcutHint: "L3 插件"; fmt: "avif" }
-            FormatMenuItem { text: "ICO 图标"; shortcutHint: "L3 插件"; fmt: "ico" }
+            FormatMenuItem { text: "AVIF"; shortcutHint: "扩展"; fmt: "avif" }
+            FormatMenuItem { text: "ICO 图标"; shortcutHint: "扩展"; fmt: "ico" }
         }
         MContextMenuItem {
             text: "导出图片..."; shortcutHint: "Ctrl+E"; enabled: !ctxRoot.isOffline
@@ -324,12 +324,12 @@ Item {
         }
         MContextSeparator {}
         MContextMenuItem {
-            visible: ctxRoot.inTrashView; enabled: ctxRoot.canWrite; text: "一键恢复到素材库"
+            visible: ctxRoot.inTrashView; enabled: ctxRoot.canWrite; text: "恢复到素材库"
             onTriggered: { OrganizeController.removeAssets(ctxRoot.targetAssetIds, "restore"); ctxRoot.requestClearSelection() }
         }
         MContextMenuItem {
             visible: !ctxRoot.inTrashView; enabled: ctxRoot.canWrite
-            text: ctxRoot.isIndexedMode ? "从图库移除索引" : "移入应用回收站"; shortcutHint: "Del"
+            text: ctxRoot.isIndexedMode ? "从图库移除索引" : "移入回收站"; shortcutHint: "Del"
             onTriggered: { ctxRoot.triggerRemove(ctxRoot.isIndexedMode ? "index_only" : "trash"); ctxRoot.requestClearSelection() }
         }
         MContextMenuItem {

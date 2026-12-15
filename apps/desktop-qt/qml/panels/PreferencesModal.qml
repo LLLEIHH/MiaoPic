@@ -27,14 +27,14 @@ MGlassSplitModal {
     })
 
     readonly property var navItems: [
-        { id: "appearance",  icon: "sun",      label: "外观与界面",   subtitle: "界面主题、强调色与工作区布局" },
-        { id: "browse",      icon: "masonry",  label: "画廊与灯箱",   subtitle: "排版模式、列数密度、卡片元信息与看图背景" },
-        { id: "color",       icon: "palette",  label: "色彩管理",     subtitle: "显示器广色域 3D LUT 校准与 CMYK 印刷配置" },
-        { id: "performance", icon: "cpu",      label: "性能设置",     subtitle: "缩略图策略、SSD 缓存配额与磨砂渲染选项" },
-        { id: "workflow",    icon: "import",   label: "导入与编辑器", subtitle: "拖入默认模式、重复策略与常用外部编辑器" },
-        { id: "ai",          icon: "smart",    label: "AI 模型中心",  subtitle: "DPAPI 加密凭证、OpenAI/Ollama/Gemini 与 ComfyUI 接口配置" },
-        { id: "mcp",         icon: "plugins",  label: "MCP 服务",     subtitle: "本地 Streamable HTTP / Stdio 桥接、分级权限与操作撤回" },
-        { id: "shortcuts",   icon: "keyboard", label: "快捷键",       subtitle: "全局与白板键盘快捷键管理" }
+        { id: "appearance",  icon: "sun",      label: "外观",       subtitle: "主题、强调色与界面布局" },
+        { id: "browse",      icon: "masonry",  label: "画廊与灯箱", subtitle: "排版、列数、卡片信息与看图背景" },
+        { id: "color",       icon: "palette",  label: "色彩管理",   subtitle: "广色域校准与 CMYK 印刷配置" },
+        { id: "performance", icon: "cpu",      label: "性能与缓存", subtitle: "缩略图生成、缓存上限与磨砂效果" },
+        { id: "workflow",    icon: "import",   label: "导入与编辑器", subtitle: "导入方式、去重与外部编辑器" },
+        { id: "ai",          icon: "smart",    label: "AI 设置",    subtitle: "模型接口、生图工作流与语义搜图" },
+        { id: "mcp",         icon: "plugins",  label: "MCP 服务",   subtitle: "本地服务、权限控制与外部工具连接" },
+        { id: "shortcuts",   icon: "keyboard", label: "快捷键",     subtitle: "自定义键盘快捷键" }
     ]
 
     readonly property var currentNavItem: {
@@ -191,7 +191,7 @@ MGlassSplitModal {
                 MText {
                     Layout.fillWidth: true
                     Layout.minimumWidth: 0
-                    text: "设置修改实时生效并自动保存"
+                    text: "修改后自动保存"
                     color: Theme.textMuted
                     fontSize: Theme.fontSizeXs
                     elideRight: true

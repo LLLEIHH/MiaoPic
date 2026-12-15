@@ -10,35 +10,33 @@ MConfirmModal {
 
     function formatOwnerSummary(): string {
         if (!lockModal.owner || !lockModal.owner.host) {
-            return "无法解析锁文件持有者信息（可能是上次异常退出残留）。"
+            return "未知占用来源（可能是上次异常退出残留）。"
         }
         const ts = lockModal.owner.lockedAt ? new Date(lockModal.owner.lockedAt).toLocaleString() : "未知时间"
-        return "主机：" + lockModal.owner.host + " · PID：" + lockModal.owner.pid
-            + " · 版本：" + (lockModal.owner.appVersion || "unknown") + " · 加锁时间：" + ts
+        return "设备：" + lockModal.owner.host + " · 进程 " + lockModal.owner.pid + " · " + ts
     }
 
     open: LibraryController.lockConflictOpen
-    title: "检测到素材库占用锁（.miaopic-lock）"
+    title: "素材库正被占用"
     dialogWidth: 480
     summaryText: (lockModal.owner && lockModal.owner.host)
-        ? ("素材库已被占用（主机 " + lockModal.owner.host + "，PID " + lockModal.owner.pid
-            + "）。如需多人同时使用 NAS 素材库，建议改用「素材库管理 → + 连接 NAS 共享库」。")
+        ? ("素材库正被「" + lockModal.owner.host + "」占用。多人共用 NAS 建议使用「连接 NAS 共享库」。")
         : (LibraryController.lockConflictMessage.length > 0
             ? LibraryController.lockConflictMessage
-            : "当前素材库可能正被另一实例或另一台设备（网盘/NAS）占用。为防止多端并发写破坏 SQLite WAL，请选择打开方式：")
+            : "素材库可能正被另一窗口或其他设备占用。为避免同时写入损坏数据，请选择打开方式：")
     cardColor: Theme.bgElevated
     cardBorderColor: Theme.borderSubtle
     bullets: [
-        { text: "目标库：" + LibraryController.lockConflictPath },
+        { text: "路径：" + LibraryController.lockConflictPath },
         { text: lockModal.formatOwnerSummary(), tone: "busy" }
     ]
     cancelOnLeft: true
     compactButtons: true
     secondaryText: "强制接管"
     secondaryVariant: "danger"
-    confirmText: "以只读模式打开"
+    confirmText: "只读打开"
     confirmVariant: "primary"
-    footnoteText: "• 只读打开：安全浏览全部素材与文件夹，禁止写入或导入，不修改锁文件。\n• 强制接管：确认无其它实例运行时覆盖旧锁并获取独占写权限。"
+    footnoteText: "• 只读打开：仅浏览，不可修改。\n• 强制接管：确认无其他程序使用时接管写入权限。"
     onClosed: LibraryController.dismissLockConflict()
     onSecondaryClicked: LibraryController.forceTakeoverAfterConflict()
     onPrimaryClicked: LibraryController.openReadOnlyAfterConflict()

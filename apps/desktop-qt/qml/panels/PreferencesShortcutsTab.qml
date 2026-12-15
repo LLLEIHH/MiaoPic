@@ -142,7 +142,7 @@ ColumnLayout {
             radius: 8
             leadingIconName: "search"
             clearable: true
-            placeholder: "搜索快捷键名称、作用域或按键（如 Ctrl+K、白板、旋转）..."
+            placeholder: "搜索快捷键名称或按键..."
             bgColor: "transparent"
             focusBgColor: Theme.isDark ? "#14FFFFFF" : "#33FFFFFF"
             borderColor: Theme.isDark ? "#26FFFFFF" : "#220F172A"
@@ -245,7 +245,7 @@ ColumnLayout {
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
                 readonly property var recDef: ShortcutRegistry.findDefinition(shortcutsTab.recordingId)
-                text: "正在录制「" + (recDef ? String(recDef.title) : "") + "」的新快捷键 — 请直接按下键盘组合键，按 Esc 取消"
+                text: "正在录制「" + (recDef ? String(recDef.title) : "") + "」— 请按下新快捷键，按 Esc 取消"
                 color: Theme.textPrimary
                 fontSize: Theme.fontSizeXs
                 fontWeight: Theme.weightEmphasis
@@ -477,8 +477,8 @@ ColumnLayout {
                             MTooltip {
                                 visible: keycapMouse.containsMouse && !scRow.isRecording
                                 text: scRow.scEditable
-                                    ? ("点击修改快捷键" + (scRow.isCustomized ? ("（默认：" + ShortcutRegistry.formatDisplay(scRow.scDefaultKey) + "）") : ""))
-                                    : "系统保留交互，不可修改"
+                                    ? ("点击修改" + (scRow.isCustomized ? ("（默认：" + ShortcutRegistry.formatDisplay(scRow.scDefaultKey) + "）") : ""))
+                                    : "不可修改"
                             }
                         }
                     }

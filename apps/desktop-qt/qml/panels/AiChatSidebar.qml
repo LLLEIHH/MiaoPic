@@ -35,7 +35,7 @@ Item {
 
             MIcon { name: "smart"; size: 16; color: Theme.accentText }
             MText {
-                text: "AI 视觉助手"
+                text: "AI 助手"
                 color: Theme.textEmphasis
                 fontSize: Theme.fontSizeMd
                 fontWeight: Theme.weightEmphasis
@@ -51,14 +51,14 @@ Item {
                 iconName: "settings"
                 iconSize: 15
                 buttonSize: 26
-                tooltipText: "AI 模型与槽位设置"
+                tooltipText: "AI 设置"
                 onClicked: sidebarRoot.requestOpenAiSettings()
             }
             MIconButton {
                 iconName: "close"
                 iconSize: 14
                 buttonSize: 26
-                tooltipText: "收起 AI 侧边栏"
+                tooltipText: "收起"
                 onClicked: AiMcpController.setChatSidebarOpen(false)
             }
         }
@@ -151,7 +151,7 @@ Item {
 
                 MText {
                     Layout.fillWidth: true
-                    text: "直接对话操作你的素材库与白板"
+                    text: "用对话管理素材与白板"
                     color: Theme.textEmphasis
                     fontSize: Theme.fontSizeSm
                     fontWeight: Theme.weightEmphasis
@@ -159,7 +159,7 @@ Item {
                 }
                 MText {
                     Layout.fillWidth: true
-                    text: "支持选中图片看图分析、批量打标与 OCR、添加空间图钉批注、反推提示词，或让 AI 挑图自动新建并排版白板。"
+                    text: "支持看图分析、批量打标、文字识别、反推提示词与白板排版。"
                     color: Theme.textMuted
                     fontSize: Theme.fontSizeXs
                     wrap: true
@@ -167,7 +167,7 @@ Item {
                 }
                 MText {
                     Layout.fillWidth: true
-                    text: "语义索引进度：" + Number(AiMcpController.semanticStats.indexedAssets || 0)
+                    text: "语义索引：" + Number(AiMcpController.semanticStats.indexedAssets || 0)
                         + " / " + Number(AiMcpController.semanticStats.totalAssets || 0)
                     color: Theme.textSecondary
                     fontSize: Theme.fontSizeXs
@@ -256,7 +256,7 @@ Item {
                             fontSize: 10
                         }
                         MButton {
-                            text: "撤销本次改动"
+                            text: "撤销"
                             compact: true
                             enabled: !LibraryController.readOnly
                             onClicked: AiMcpController.undoBatch(msgBubble.batchId)
@@ -300,13 +300,13 @@ Item {
                 onClicked: AiMcpController.runVisionBatch("reverse_prompt", sidebarRoot.selectedAssetIds)
             }
             MButton {
-                text: "更新语义索引"
+                text: "更新索引"
                 compact: true
                 enabled: !AiMcpController.aiTaskRunning && !LibraryController.readOnly
                 onClicked: AiMcpController.buildSemanticIndex([])
             }
             MButton {
-                text: genPanel.visible ? "收起生图" : "生图 / ComfyUI"
+                text: genPanel.visible ? "收起生图" : "AI 生图"
                 compact: true
                 variant: "default"
                 active: genPanel.visible
@@ -342,15 +342,15 @@ Item {
                     spacing: 6
                     MOptionChipsRow {
                         model: [
-                            { id: "comfyui", label: "ComfyUI 模板" },
-                            { id: "cloud", label: "云端生图 API" }
+                            { id: "comfyui", label: "ComfyUI" },
+                            { id: "cloud", label: "云端生图" }
                         ]
                         currentValue: genPanel.genEngine
                         onSelected: (v) => { genPanel.genEngine = String(v) }
                     }
                     Item { Layout.fillWidth: true }
                     MText {
-                        text: BoardController.boardOpen ? "产物自动落位白板" : "产物入库记录血缘"
+                        text: BoardController.boardOpen ? "生成后放入白板" : "生成后自动入库"
                         color: Theme.textMuted
                         fontSize: 10
                     }
@@ -380,7 +380,7 @@ Item {
                     MTextField {
                         id: genPromptInput
                         Layout.fillWidth: true
-                        placeholder: "输入生图提示词（选中素材自动作为参考图）..."
+                        placeholder: "输入画面描述（选中图将作为参考）..."
                     }
                     MButton {
                         text: AiMcpController.generatingImage ? "生成中..." : "生成"
@@ -410,16 +410,16 @@ Item {
             MText {
                 Layout.fillWidth: true
                 text: BoardController.boardOpen
-                    ? ("上下文：白板「" + BoardController.boardName + "」")
+                    ? ("当前：白板「" + BoardController.boardName + "」")
                     : (sidebarRoot.selectedAssetIds.length > 0
-                        ? ("上下文：已选 " + sidebarRoot.selectedAssetIds.length + " 张素材")
-                        : "上下文：当前素材库")
+                        ? ("当前：已选 " + sidebarRoot.selectedAssetIds.length + " 张")
+                        : "当前：全部素材")
                 color: Theme.textMuted
                 fontSize: Theme.fontSizeXs
                 elideRight: true
             }
             MButton {
-                text: sidebarRoot.attachImages ? "✓ 附带看图" : "仅传元信息"
+                text: sidebarRoot.attachImages ? "✓ 附带图片" : "仅传文字"
                 compact: true
                 variant: "default"
                 active: sidebarRoot.attachImages
@@ -434,7 +434,7 @@ Item {
             MTextField {
                 id: chatInput
                 Layout.fillWidth: true
-                placeholder: "问 AI 找图、整理标签、或自动搭建白板..."
+                placeholder: "让 AI 找图、打标或排版白板..."
                 enabled: !AiMcpController.chatBusy
                 onAccepted: {
                     const q = chatInput.text.trim()

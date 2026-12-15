@@ -185,10 +185,10 @@ void AiMcpController::saveProvider(const QString& providerId, const QString& nam
             miaopic_ai_set_provider_key_async,
             [this](const FfiCallResult& res) {
                 if (!res.isOk()) {
-                    showToast(QStringLiteral("加密保存 API Key 失败：%1").arg(res.message),
+                    showToast(QStringLiteral("保存 API Key 失败：%1").arg(res.message),
                               QStringLiteral("error"));
                 } else {
-                    showToast(QStringLiteral("已通过系统 DPAPI 加密保存 API Key"),
+                    showToast(QStringLiteral("已加密保存 API Key"),
                               QStringLiteral("ok"));
                 }
                 persistCurrentConfig();
@@ -360,7 +360,7 @@ void AiMcpController::rotateMcpToken() {
                 m_mcpEndpoint = obj.value(QStringLiteral("endpoint")).toString();
             }
             emit mcpStateChanged();
-            showToast(QStringLiteral("已生成新的 MCP Bearer 令牌，请同步更新外部客户端配置"),
+            showToast(QStringLiteral("已重置访问令牌，请更新外部工具配置"),
                       QStringLiteral("ok"));
         },
         dirUtf8.constData());
@@ -410,7 +410,7 @@ QString AiMcpController::buildStdioMcpSnippet() const {
 void AiMcpController::copyHttpMcpConfig() {
     if (QClipboard* cb = QGuiApplication::clipboard()) {
         cb->setText(buildHttpMcpSnippet());
-        showToast(QStringLiteral("已复制 Streamable HTTP MCP 配置（适用于 Cursor / Antigravity）"),
+        showToast(QStringLiteral("已复制 HTTP MCP 配置"),
                   QStringLiteral("ok"));
     }
 }
@@ -418,7 +418,7 @@ void AiMcpController::copyHttpMcpConfig() {
 void AiMcpController::copyStdioMcpConfig() {
     if (QClipboard* cb = QGuiApplication::clipboard()) {
         cb->setText(buildStdioMcpSnippet());
-        showToast(QStringLiteral("已复制 Stdio 桥接器 MCP 配置（适用于 Claude Desktop / 离线访问）"),
+        showToast(QStringLiteral("已复制 Stdio MCP 配置"),
                   QStringLiteral("ok"));
     }
 }

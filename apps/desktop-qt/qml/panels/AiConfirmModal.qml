@@ -10,23 +10,23 @@ MConfirmModal {
     readonly property var info: AiMcpController.pendingConfirm
 
     open: AiMcpController.confirmOpen
-    title: String(aiConfirm.info.title || "AI / MCP 操作确认")
+    title: String(aiConfirm.info.title || "AI 操作确认")
     summaryText: String(aiConfirm.info.summary || "")
     warningTitle: String(aiConfirm.info.riskLevel) === "high"
-        ? "高风险操作需要你的明确授权"
-        : "批量操作超出免确认阈值"
+        ? "高风险操作，请确认后继续"
+        : "此次操作影响较多素材，请确认"
     bullets: {
         const list = []
         const src = String(aiConfirm.info.source || "mcp")
-        list.push("请求来源：" + src + " · 预计影响 " + Number(aiConfirm.info.affectedCount || 0) + " 项")
+        list.push("来源：" + src + " · 预计影响 " + Number(aiConfirm.info.affectedCount || 0) + " 项")
         const items = aiConfirm.info.previewItems || []
         for (let i = 0; i < items.length && i < 4; ++i) {
             list.push("目标：" + String(items[i]))
         }
         return list
     }
-    cancelText: "拒绝此次操作"
-    confirmText: "允许执行"
+    cancelText: "拒绝"
+    confirmText: "允许"
     confirmVariant: String(aiConfirm.info.riskLevel) === "high" ? "danger" : "primary"
 
     onClosed: {

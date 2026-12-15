@@ -38,8 +38,8 @@ MGlassSplitModal {
             list.push({
                 id: "batchExport",
                 icon: "export",
-                title: "批量导出已选中的 " + selCount + " 项素材",
-                sub: "并行转码 PNG/JPG/WebP、长边缩放与模板重命名",
+                title: "批量导出已选的 " + selCount + " 项",
+                sub: "转码格式、缩放尺寸与批量命名",
                 badge: "导出"
             })
         }
@@ -47,8 +47,8 @@ MGlassSplitModal {
             list.push({
                 id: "shuffle",
                 icon: "shuffle",
-                title: "随机漫游灵感",
-                sub: "用随机种子打乱当前画廊顺序激发灵感",
+                title: "随机浏览",
+                sub: "打乱当前画廊顺序",
                 badge: "动作"
             })
         }
@@ -56,15 +56,15 @@ MGlassSplitModal {
             list.push({
                 id: "duplicates",
                 icon: "duplicates",
-                title: "重复与相似图清理工作室",
-                sub: "BLAKE3 精确去重 + pHash 视觉相似度聚类",
+                title: "重复与相似图清理",
+                sub: "查找完全重复或画面相似的图片",
                 badge: "工具"
             })
             list.push({
                 id: "insights",
                 icon: "chart",
-                title: "素材库健康与存储洞察",
-                sub: "格式分布 / 分辨率分层 / 存储占比与清理入口",
+                title: "素材库统计",
+                sub: "查看格式、分辨率与存储分布",
                 badge: "工具"
             })
         }
@@ -72,91 +72,91 @@ MGlassSplitModal {
         list.push({
             id: "toggleFilterBar",
             icon: "filter",
-            title: "展开 / 收起多维视觉筛选条 (" + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqToggleFilterBar) + ")",
-            sub: "按格式 / 画幅 / 4K / HDR / CMYK / 星级一键筛选",
+            title: "筛选条 (" + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqToggleFilterBar) + ")",
+            sub: "按格式、画幅、分辨率与星级筛选",
             badge: "筛选"
         })
         list.push({
             id: "toggleHue",
             icon: "palette",
-            title: "展开 / 收起色相探索条",
-            sub: "跨目录主色调精确色相检索",
+            title: "色相筛选条",
+            sub: "按主色调筛选素材",
             badge: "筛选"
         })
         list.push({
             id: "toggleTheme",
             icon: Theme.isDark ? "sun" : "moon",
-            title: "切换亮室浅色 / 暗房深色主题 (" + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqToggleTheme) + ")",
-            sub: "零布局抖动热切换",
+            title: "切换深色 / 浅色主题 (" + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqToggleTheme) + ")",
+            sub: "切换界面外观",
             badge: "主题"
         })
         if (libOpen && !readOnly) {
             list.push({
                 id: "import",
                 icon: "import",
-                title: "导入素材 / 文件夹 / Eagle 库",
-                sub: "支持托管复制与非破坏性本地索引",
+                title: "导入素材",
+                sub: "导入图片、文件夹或 Eagle 库",
                 badge: "导入"
             })
         }
         list.push({
             id: "libraryManager",
             icon: "folder",
-            title: "切换或管理素材库",
-            sub: "打开、新建或切换历史素材库",
+            title: "素材库管理",
+            sub: "打开、新建或切换素材库",
             badge: "素材库"
         })
         if (libOpen && SyncController.syncSupported) {
             list.push({
                 id: "sync",
                 icon: "sync",
-                title: "多设备增量同步",
-                sub: "配置远端共享目录与增量同步策略",
+                title: "多设备同步",
+                sub: "配置同步目录与自动同步",
                 badge: "同步"
             })
         }
         list.push({
             id: "plugins",
             icon: "plugins",
-            title: "打开插件管理",
-            sub: "管理扩展插件与 L3 原生编解码扩展",
+            title: "插件管理",
+            sub: "管理扩展插件与格式编解码",
             badge: "插件"
         })
         list.push({
             id: "preferences",
             icon: "settings",
-            title: "打开偏好设置与快捷键",
-            sub: "外观主题、画廊密度、色彩管理、性能与自定义快捷键",
+            title: "偏好设置",
+            sub: "外观、画廊、色彩、AI 与快捷键",
             badge: "设置"
         })
         list.push({
             id: "resetFilters",
             icon: "refresh",
-            title: "复位全部筛选并回到全部素材",
-            sub: "清空搜索词、视觉分面、标签与星级筛选",
+            title: "重置全部筛选",
+            sub: "清空搜索、标签与筛选条件",
             badge: "重置"
         })
         if (libOpen) {
             list.push({
                 id: "section:orphans",
                 icon: "orphans",
-                title: "查看未分类素材",
-                sub: "尚未归入任何文件夹的素材 · " + LibraryController.countOrphans + " 项",
+                title: "未分类素材",
+                sub: LibraryController.countOrphans + " 项",
                 badge: "视图"
             })
             list.push({
                 id: "section:untagged",
                 icon: "tag",
-                title: "查看未打标素材",
-                sub: "快速整理未加标签的素材 · " + LibraryController.countUntagged + " 项",
+                title: "未打标素材",
+                sub: LibraryController.countUntagged + " 项",
                 badge: "视图"
             })
             if (!isIndexed || LibraryController.countTrashed > 0) {
                 list.push({
                     id: "section:trash",
                     icon: "trash",
-                    title: "打开回收站",
-                    sub: "恢复或永久清理软删除素材 · " + LibraryController.countTrashed + " 项",
+                    title: "回收站",
+                    sub: LibraryController.countTrashed + " 项",
                     badge: "视图"
                 })
             }
@@ -350,7 +350,7 @@ MGlassSplitModal {
                     MText {
                         anchors.verticalCenter: parent.verticalCenter
                         visible: searchField.text.length === 0
-                        text: "快跳任意文件夹、标签、白板，或执行快捷命令..."
+                        text: "搜索文件夹、标签、白板或命令..."
                         color: Theme.textMuted; fontSize: Theme.fontSizeXs
                     }
                 }
@@ -463,7 +463,7 @@ MGlassSplitModal {
                     Layout.alignment: Qt.AlignHCenter
                     Layout.topMargin: 24
                     Layout.bottomMargin: 24
-                    text: "未找到匹配的文件夹、标签或命令"
+                    text: "未找到匹配项"
                     color: Theme.textMuted
                     fontSize: Theme.fontSizeXs
                 }

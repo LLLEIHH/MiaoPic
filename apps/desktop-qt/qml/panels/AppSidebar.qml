@@ -349,29 +349,29 @@ Item {
                     }
                 }
 
-                MText { Layout.fillWidth: true; Layout.topMargin: 8; Layout.leftMargin: 8; Layout.rightMargin: 8; text: "选中素材后可按数字键 1–5 快速评星，按 0 清零。"; color: Theme.textMuted; fontSize: Theme.fontSizeXs; wrap: true }
+                MText { Layout.fillWidth: true; Layout.topMargin: 8; Layout.leftMargin: 8; Layout.rightMargin: 8; text: "选中图片按 1–5 评分，按 0 清除。"; color: Theme.textMuted; fontSize: Theme.fontSizeXs; wrap: true }
                 Item { Layout.fillHeight: true }
             }
 
             // 模式：未分类素材 / 重复与相似图清理 / 回收站
             SidebarFocusPane {
                 visible: sidebarRoot.activeRailTab === "orphans"
-                iconName: "orphans"; title: "未分类素材"; countText: String(LibraryController.countOrphans)
-                description: "此处展示尚未归入任何文件夹的素材。可在右侧属性检查器或右键菜单中快速分组归类。"
+                iconName: "orphans"; title: "未分类"; countText: String(LibraryController.countOrphans)
+                description: "尚未归入文件夹的素材，可拖到左侧文件夹或右键分组。"
                 actionText: "+ 导入素材"; actionEnabled: LibraryController.libraryOpen && !LibraryController.readOnly
                 onActionTriggered: sidebarRoot.openImportModal()
             }
             SidebarFocusPane {
                 visible: sidebarRoot.activeRailTab === "duplicates"
-                iconName: "duplicates"; title: "重复与相似图清理"
-                description: "基于 BLAKE3 文件指纹与 pHash 视觉感知哈希，自动识别完全重复和近似构图，一键保留高分辨率原图。"
-                actionText: "打开去重扫描工作室"
+                iconName: "duplicates"; title: "去重清理"
+                description: "查找完全重复或画面相似的图片，一键保留最高清版本。"
+                actionText: "开始扫描"
                 onActionTriggered: sidebarRoot.openDuplicateStudio()
             }
             SidebarFocusPane {
                 visible: sidebarRoot.activeRailTab === "trash"
                 iconName: "trash"; title: "回收站"; countText: String(LibraryController.countTrashed)
-                description: "移入回收站的素材可右键恢复至素材库，或选中后按 Delete 彻底删除释放磁盘空间。"
+                description: "可右键恢复素材，或按 Delete 永久删除。"
             }
         }
     }

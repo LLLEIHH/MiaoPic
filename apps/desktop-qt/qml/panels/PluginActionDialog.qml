@@ -281,7 +281,7 @@ MModal {
                                 MText {
                                     anchors { fill: parent; leftMargin: 8; rightMargin: 8 }
                                     text: String(fieldItem.curVal || "").length > 0 ? String(fieldItem.curVal)
-                                        : (dlgRoot.assetCount === 1 && fieldItem.fType === "saveFile" ? "请选择另存为文件路径或目标目录..." : "请选择批量输出目标目录...")
+                                        : (dlgRoot.assetCount === 1 && fieldItem.fType === "saveFile" ? "选择保存路径..." : "选择输出目录...")
                                     color: String(fieldItem.curVal || "").length > 0 ? Theme.textPrimary : Theme.textMuted
                                     fontSize: Theme.fontSizeXs; elideRight: true
                                 }
@@ -296,7 +296,7 @@ MModal {
 
         MWarningCard {
             visible: dlgRoot.needsConfirm; cardPadding: 7
-            bullets: [{ text: "提示：已选择「覆盖原图」，点击下方按钮将进入二次确认步骤，不会直接覆盖磁盘原文件。", danger: true }]
+            bullets: [{ text: "已选择「覆盖原图」，下一步需要再次确认。", danger: true }]
         }
 
         MText { visible: dlgRoot.validationError.length > 0; Layout.fillWidth: true; text: dlgRoot.validationError; color: Theme.statusError; fontSize: Theme.fontSizeXs; wrap: true }
@@ -306,7 +306,7 @@ MModal {
             Item { Layout.fillWidth: true }
             MButton { text: "取消"; variant: "ghost"; onClicked: dlgRoot.open = false }
             MButton {
-                text: dlgRoot.needsConfirm ? "下一步（二次确认）" : "开始转换"
+                text: dlgRoot.needsConfirm ? "下一步" : "开始执行"
                 variant: dlgRoot.needsConfirm ? "danger" : "primary"
                 onClicked: dlgRoot.handlePrimaryClick()
             }
@@ -319,18 +319,18 @@ MModal {
         Layout.fillWidth: true; spacing: 12
 
         MWarningCard {
-            heading: dlgRoot.confirmRule && dlgRoot.confirmRule.title ? String(dlgRoot.confirmRule.title) : "确认执行高危操作"
-            bodyText: dlgRoot.confirmRule && dlgRoot.confirmRule.message ? String(dlgRoot.confirmRule.message) : "此操作将直接修改磁盘上的原始文件且不可撤销。"
-            previewHeader: "受影响素材（共 " + dlgRoot.assetCount + " 张）："
+            heading: dlgRoot.confirmRule && dlgRoot.confirmRule.title ? String(dlgRoot.confirmRule.title) : "确认执行"
+            bodyText: dlgRoot.confirmRule && dlgRoot.confirmRule.message ? String(dlgRoot.confirmRule.message) : "此操作将直接修改磁盘原文件且无法撤销。"
+            previewHeader: "将影响（共 " + dlgRoot.assetCount + " 张）："
             previewLines: dlgRoot.confirmStep ? dlgRoot.affectedPreviewLines() : []
         }
 
         RowLayout {
             Layout.fillWidth: true; spacing: 8
             Item { Layout.fillWidth: true }
-            MButton { text: "返回修改"; variant: "ghost"; onClicked: dlgRoot.confirmStep = false }
+            MButton { text: "返回"; variant: "ghost"; onClicked: dlgRoot.confirmStep = false }
             MButton {
-                text: dlgRoot.confirmRule && dlgRoot.confirmRule.confirmButton ? String(dlgRoot.confirmRule.confirmButton) : "确认覆盖原图"
+                text: dlgRoot.confirmRule && dlgRoot.confirmRule.confirmButton ? String(dlgRoot.confirmRule.confirmButton) : "确认覆盖"
                 variant: "danger"
                 onClicked: dlgRoot.submitAction(true)
             }

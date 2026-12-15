@@ -192,7 +192,7 @@ Item {
         lightbox.slideshowActive = !lightbox.slideshowActive
         if (lightbox.slideshowActive) {
             slideshowTimer.restart()
-            AppShellController.showToast("已开启幻灯片自动巡检（" + AppShellController.slideshowIntervalSec + "s/张 · 按 P 暂停）", "info")
+            AppShellController.showToast("已开始幻灯片播放（" + AppShellController.slideshowIntervalSec + " 秒/张，按 P 暂停）", "info")
         } else slideshowTimer.stop()
     }
 
@@ -602,7 +602,7 @@ Item {
             mirrorX: lightbox.mirrorX; mirrorY: lightbox.mirrorY; rotationDeg: lightbox.rotationDeg
         }
 
-        MText { anchors.centerIn: parent; visible: lightbox.isOffline; text: "该素材所在磁盘卷已离线，无法加载高清预览"; color: Theme.statusBusy; fontSize: Theme.fontSizeLg; fontWeight: Theme.weightEmphasis }
+        MText { anchors.centerIn: parent; visible: lightbox.isOffline; text: "所在磁盘已离线，无法预览原图"; color: Theme.statusBusy; fontSize: Theme.fontSizeLg; fontWeight: Theme.weightEmphasis }
 
         GlassSurface {
             visible: lightbox.animActiveShowing && lightbox.barVisible

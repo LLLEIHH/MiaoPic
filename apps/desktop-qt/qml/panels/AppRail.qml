@@ -10,10 +10,10 @@ Rectangle {
 
     property string activeRailTab: "all"
     readonly property var navItems: [
-        { id: "all", icon: "all", tip: "全部素材" }, { id: "folders", icon: "folder", tip: "分类文件夹" },
-        { id: "tags", icon: "tag", tip: "标签" }, { id: "stars", icon: "star", tip: "星标筛选" },
-        { id: "board", icon: "board", tip: "自由画板" }, { id: "orphans", icon: "orphans", tip: "未分类素材" },
-        { id: "duplicates", icon: "duplicates", tip: "重复与相似图清理" }, { id: "trash", icon: "trash", tip: "回收站" }
+        { id: "all", icon: "all", tip: "全部素材" }, { id: "folders", icon: "folder", tip: "文件夹" },
+        { id: "tags", icon: "tag", tip: "标签" }, { id: "stars", icon: "star", tip: "星标" },
+        { id: "board", icon: "board", tip: "白板" }, { id: "orphans", icon: "orphans", tip: "未分类" },
+        { id: "duplicates", icon: "duplicates", tip: "去重清理" }, { id: "trash", icon: "trash", tip: "回收站" }
     ]
     readonly property int activeNavIndex: {
         for (let i = 0; i < railRoot.navItems.length; ++i) {
@@ -127,7 +127,7 @@ Rectangle {
                 Behavior on scale { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
             }
             MouseArea { id: brandMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: railRoot.resetAllFilters() }
-            MTooltip { visible: brandMouse.containsMouse; text: "MiaoPic · 点击复位全部筛选" }
+            MTooltip { visible: brandMouse.containsMouse; text: "重置全部筛选" }
         }
 
         Item { implicitHeight: 2 }
@@ -214,10 +214,10 @@ Rectangle {
         Item { Layout.fillHeight: true }
         Rectangle { Layout.alignment: Qt.AlignHCenter; implicitWidth: 24; implicitHeight: 1; color: Theme.borderSubtle }
 
-        RailToolBtn { iconName: "sidebar"; activeBg: !AppShellController.sidebarCollapsed; activeIcon: !AppShellController.sidebarCollapsed; tip: AppShellController.sidebarCollapsed ? "展开左侧抽屉 (B)" : "折叠左侧抽屉 (B)"; onTriggered: AppShellController.toggleSidebar() }
-        RailToolBtn { iconName: Theme.isDark ? "sun" : "moon"; hoverAccent: true; tip: Theme.isDark ? "切换亮室浅色 (T)" : "切换暗房深色 (T)"; onTriggered: Theme.toggleTheme() }
-        RailToolBtn { iconName: "sync"; activeBg: SyncController.syncSupported && SyncController.remotePath.length > 0; activeIcon: SyncController.syncing; tip: "增量同步配置"; onTriggered: railRoot.openSyncModal() }
-        RailToolBtn { iconName: "plugins"; tip: "插件管理与 L3 扩展"; onTriggered: railRoot.openPluginModal() }
-        RailToolBtn { iconName: "settings"; tip: "设置与快捷键"; onTriggered: railRoot.openPreferencesModal() }
+        RailToolBtn { iconName: "sidebar"; activeBg: !AppShellController.sidebarCollapsed; activeIcon: !AppShellController.sidebarCollapsed; tip: AppShellController.sidebarCollapsed ? "展开侧边栏 (B)" : "收起侧边栏 (B)"; onTriggered: AppShellController.toggleSidebar() }
+        RailToolBtn { iconName: Theme.isDark ? "sun" : "moon"; hoverAccent: true; tip: Theme.isDark ? "切换浅色主题 (T)" : "切换深色主题 (T)"; onTriggered: Theme.toggleTheme() }
+        RailToolBtn { iconName: "sync"; activeBg: SyncController.syncSupported && SyncController.remotePath.length > 0; activeIcon: SyncController.syncing; tip: "多设备同步"; onTriggered: railRoot.openSyncModal() }
+        RailToolBtn { iconName: "plugins"; tip: "插件管理"; onTriggered: railRoot.openPluginModal() }
+        RailToolBtn { iconName: "settings"; tip: "偏好设置"; onTriggered: railRoot.openPreferencesModal() }
     }
 }

@@ -325,7 +325,7 @@ Rectangle {
                 anchors.verticalCenter: parent.verticalCenter
                 visible: input.text.length === 0 && input.preeditText.length === 0
                     && bar.committedTokens.length === 0 && bar.scopeRaw.length === 0
-                text: "搜索素材或指令（如 W+2000 C=暖黄 F=PNG *+4）…"
+                text: "搜索素材或筛选条件（如 W+2000 C=暖黄 F=PNG）…"
                 color: Theme.textMuted
                 fontSize: Theme.fontSizeXs
                 fontWeight: Theme.weightRegular
@@ -406,7 +406,7 @@ Rectangle {
         MIconButton {
             visible: bar.hasQuery && LibraryController.libraryOpen && !LibraryController.readOnly
             iconName: "smart"
-            tooltipText: "将当前指令保存为智能文件夹"
+            tooltipText: "存为智能文件夹"
             buttonSize: 20
             onClicked: bar.requestSaveSmartFolder(bar.fullQueryText())
         }
@@ -414,7 +414,7 @@ Rectangle {
         MIconButton {
             visible: bar.hasQuery
             iconText: "✕"
-            tooltipText: "清空检索指令"
+            tooltipText: "清空搜索"
             buttonSize: 20
             onClicked: bar.clearAll()
         }

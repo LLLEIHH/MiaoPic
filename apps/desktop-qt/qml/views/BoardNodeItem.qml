@@ -353,8 +353,8 @@ Item {
         ColumnLayout {
             visible: nodeRoot.isImage && (nodeRoot.isMissingAsset || nodeRoot.isOffline)
             anchors.centerIn: parent; width: Math.max(20, parent.width - 16); spacing: 4
-            MText { Layout.alignment: Qt.AlignHCenter; text: nodeRoot.isMissingAsset ? "⚠ 原素材已移除" : "⚠ 磁盘卷离线"; color: nodeRoot.isMissingAsset ? Theme.statusError : Theme.statusBusy; fontSize: Math.max(8, Math.min(36, Theme.fontSizeXs * nodeRoot.effectiveTextZoom)); fontWeight: Theme.weightEmphasis }
-            MText { Layout.fillWidth: true; horizontalAlignment: Qt.AlignHCenter; text: nodeRoot.isMissingAsset ? "节点已安全降级为占位符" : nodeRoot.fileName; color: Theme.textMuted; fontSize: Math.max(8, Math.min(28, Theme.fontSizeXs * nodeRoot.effectiveTextZoom)); wrap: true; maxLines: 2 }
+            MText { Layout.alignment: Qt.AlignHCenter; text: nodeRoot.isMissingAsset ? "⚠ 素材已移除" : "⚠ 磁盘已离线"; color: nodeRoot.isMissingAsset ? Theme.statusError : Theme.statusBusy; fontSize: Math.max(8, Math.min(36, Theme.fontSizeXs * nodeRoot.effectiveTextZoom)); fontWeight: Theme.weightEmphasis }
+            MText { Layout.fillWidth: true; horizontalAlignment: Qt.AlignHCenter; text: nodeRoot.isMissingAsset ? "右键可替换为其他图片" : nodeRoot.fileName; color: Theme.textMuted; fontSize: Math.max(8, Math.min(28, Theme.fontSizeXs * nodeRoot.effectiveTextZoom)); wrap: true; maxLines: 2 }
         }
 
         // 3) Text 文字注释节点
@@ -386,7 +386,7 @@ Item {
             height: Math.max(0, (parent.height - y * 2) / nodeRoot.liveTextScale)
             transformOrigin: Item.TopLeft; scale: nodeRoot.liveTextScale; verticalAlignment: Qt.AlignTop
             horizontalAlignment: nodeRoot.textHAlign
-            text: nodeRoot.nodeText.length > 0 ? nodeRoot.nodeText : "双击编辑文字注释..."
+            text: nodeRoot.nodeText.length > 0 ? nodeRoot.nodeText : "双击编辑文字..."
             color: nodeRoot.effectiveTextColor
             fontSize: Math.max(6, Math.min(320, nodeRoot.textFontSize * nodeRoot.effectiveTextZoom))
             fontWeight: nodeRoot.effectiveTextWeight

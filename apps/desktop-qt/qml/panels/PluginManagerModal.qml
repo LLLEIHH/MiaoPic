@@ -217,8 +217,8 @@ MGlassSplitModal {
             items: [
                 { id: "all",     icon: "puzzle",  label: "全部插件",  count: modalRoot.allItems.length },
                 { id: "enabled", icon: "check",   label: "已启用",    count: modalRoot.enabledCount },
-                { id: "sidecar", icon: "package", label: "扩展插件",  count: modalRoot.sidecarPlugins.length },
-                { id: "l3",      icon: "cpu",     label: "L3 编解码", count: modalRoot.l3Codecs.length }
+                { id: "sidecar", icon: "package", label: "功能扩展",  count: modalRoot.sidecarPlugins.length },
+                { id: "l3",      icon: "cpu",     label: "格式编解码", count: modalRoot.l3Codecs.length }
             ]
             onTriggered: (secId) => {
                 modalRoot.activeSection = secId
@@ -242,9 +242,9 @@ MGlassSplitModal {
             selectable: false
             items: [
                 { id: "pkg",     icon: "import",      label: PluginController.importing ? "导入中..." : "导入插件包", disabled: PluginController.importing },
-                { id: "dir",     icon: "folder-open", label: "导入本地目录", disabled: PluginController.importing },
-                { id: "userDir", icon: "external",    label: "用户插件目录", chevron: true },
-                { id: "l3Dir",   icon: "folder",      label: "L3 编解码目录", chevron: true }
+                { id: "dir",     icon: "folder-open", label: "导入插件目录", disabled: PluginController.importing },
+                { id: "userDir", icon: "external",    label: "打开插件目录", chevron: true },
+                { id: "l3Dir",   icon: "folder",      label: "打开编解码目录", chevron: true }
             ]
             onTriggered: (actId) => {
                 if (actId === "pkg") pluginArchivePicker.open()
@@ -272,14 +272,14 @@ MGlassSplitModal {
                 anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 10; rightMargin: 10 }
                 spacing: 2
                 MText {
-                    text: "Sidecar + L3 隔离架构"
+                    text: "拖入即可安装"
                     color: Theme.textEmphasis
                     fontSize: Theme.fontSizeXs
                     fontWeight: Theme.weightEmphasis
                 }
                 MText {
                     Layout.fillWidth: true
-                    text: "支持拖入 .mplugin / .zip 或本地插件目录"
+                    text: "支持 .mplugin / .zip 或插件目录"
                     color: Theme.textMuted
                     fontSize: Theme.fontSizeXs
                     wrap: true
@@ -429,9 +429,9 @@ MGlassSplitModal {
                 model: [
                     { id: "all",        label: "全部" },
                     { id: "official",   label: "官方内置" },
-                    { id: "thirdparty", label: "第三方扩展" },
+                    { id: "thirdparty", label: "第三方" },
                     { id: "meta",       label: "元信息 / AI" },
-                    { id: "l3",         label: "L3 编解码" }
+                    { id: "l3",         label: "格式编解码" }
                 ]
                 delegate: Rectangle {
                     id: catPill
@@ -593,8 +593,8 @@ MGlassSplitModal {
                             text: modalRoot.searchQuery.trim().length > 0
                                 ? "未找到匹配的插件"
                                 : (modalRoot.activeSection === "l3" || modalRoot.activeCategory === "l3"
-                                    ? "暂未检测到 L3 原生常驻编解码插件"
-                                    : "当前分类下暂无插件")
+                                    ? "暂无格式编解码插件"
+                                    : "暂无插件")
                             color: Theme.textEmphasis
                             fontSize: Theme.fontSizeMd
                             fontWeight: Theme.weightEmphasis
@@ -604,8 +604,8 @@ MGlassSplitModal {
                             Layout.fillWidth: true
                             horizontalAlignment: Qt.AlignHCenter
                             text: (modalRoot.activeSection === "l3" || modalRoot.activeCategory === "l3")
-                                ? "可将 GPL-3.0 兼容的 miaopic_codec_*.dll（AVIF / JXL / RAW / PDFium / TGA+DDS）放入 codecs-l3 目录"
-                                : "可从左侧导入 .mplugin / .zip 插件包，或直接拖入含 manifest.json 的本地文件夹"
+                                ? "可将编解码插件 (.dll) 放入 codecs-l3 目录"
+                                : "导入 .mplugin / .zip 或直接拖入插件目录"
                             color: Theme.textMuted
                             fontSize: Theme.fontSizeXs
                             wrap: true
@@ -627,7 +627,7 @@ MGlassSplitModal {
                             }
                             MButton {
                                 visible: modalRoot.activeSection === "l3" || modalRoot.activeCategory === "l3"
-                                text: "打开 L3 目录"
+                                text: "打开编解码目录"
                                 compact: true
                                 variant: "primary"
                                 onClicked: PluginController.openL3CodecsDir()
@@ -775,14 +775,14 @@ MGlassSplitModal {
                 MIcon { Layout.alignment: Qt.AlignHCenter; name: "import"; size: 30; color: Theme.accentText }
                 MText {
                     Layout.alignment: Qt.AlignHCenter
-                    text: "松手预检并导入插件"
+                    text: "松手导入插件"
                     color: Theme.textPrimary
                     fontSize: Theme.fontSizeLg
                     fontWeight: Theme.weightEmphasis
                 }
                 MText {
                     Layout.alignment: Qt.AlignHCenter
-                    text: "支持 .mplugin / .zip 插件包或包含 manifest.json 的目录"
+                    text: "支持 .mplugin / .zip 或插件目录"
                     color: Theme.textSecondary
                     fontSize: Theme.fontSizeXs
                 }

@@ -29,12 +29,12 @@ MModal {
 
     FolderDialog {
         id: openLibPicker
-        title: "选择已有素材库文件夹"
+        title: "选择已有素材库"
         onAccepted: { SyncController.openLibraryFromDir(selectedFolder.toString()); managerModal.closed() }
     }
     FolderDialog {
         id: createLibPicker
-        title: "选择新建托管素材库的存放目录"
+        title: "选择新托管库保存位置"
         onAccepted: {
             SyncController.createManagedLibrary(selectedFolder.toString(), managerModal.newLibName)
             managerModal.newLibName = ""
@@ -44,7 +44,7 @@ MModal {
     }
     FolderDialog {
         id: createIndexedLibPicker
-        title: "选择索引素材库的保存文件夹（文件夹名即为素材库名）"
+        title: "选择索引库文件夹"
         onAccepted: {
             SyncController.createIndexedLibrary(selectedFolder.toString())
             managerModal.creatingNew = false
@@ -53,7 +53,7 @@ MModal {
     }
     FolderDialog {
         id: joinNasLibPicker
-        title: "选择 NAS 共享素材文件夹（多人同时读写，保留真实目录结构）"
+        title: "选择 NAS 共享文件夹"
         onAccepted: {
             SyncController.joinOrCreateNasSharedLibrary(selectedFolder.toString())
             managerModal.creatingNew = false
@@ -144,7 +144,7 @@ MModal {
                         onClicked: { managerModal.openSyncModal(); managerModal.closed() }
                     }
                     MButton {
-                        text: "刷新与离线检测"; compact: true
+                        text: "检测离线"; compact: true
                         onClicked: { LibraryController.refreshOffline(true); LibraryController.refreshSnapshot() }
                     }
                     Item { Layout.fillWidth: true }
@@ -158,7 +158,7 @@ MModal {
             spacing: 6
 
             MText {
-                text: "最近素材库（点击一键切换）"
+                text: "最近素材库"
                 color: Theme.textEmphasis
                 fontSize: Theme.fontSizeXs
                 fontWeight: Theme.weightEmphasis
@@ -300,9 +300,9 @@ MModal {
 
             Repeater {
                 model: [
-                    { id: "nas", text: "连接 NAS 共享库（多人协作）" },
+                    { id: "nas", text: "连接 NAS 共享库" },
                     { id: "open", text: "打开已有库…" },
-                    { id: "indexed", text: "新建索引素材库" },
+                    { id: "indexed", text: "新建索引库" },
                     { id: "managed", text: "" }
                 ]
                 delegate: MButton {
@@ -315,7 +315,7 @@ MModal {
                     Layout.preferredHeight: 36
                     leftPadding: 14
                     rightPadding: 14
-                    text: isManagedBtn ? (managerModal.creatingNew ? "取消新建" : "新建托管素材库") : String(gridActBtn.modelData.text)
+                    text: isManagedBtn ? (managerModal.creatingNew ? "取消新建" : "新建托管库") : String(gridActBtn.modelData.text)
                     variant: (isManagedBtn && managerModal.creatingNew) ? "ghost" : "default"
                     onClicked: {
                         const actId = String(gridActBtn.modelData.id)

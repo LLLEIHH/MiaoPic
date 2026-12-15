@@ -53,9 +53,9 @@ Item {
     signal closeClicked()
 
     readonly property var gridLabels: ["构图", "三分", "黄金", "对角", "4×4"]
-    readonly property var bgLabels: ["暗房黑", "中性灰", "画廊白", "透明格"]
+    readonly property var bgLabels: ["深黑", "中灰", "浅白", "透明"]
     function gridLabel(mode: int): string { return gridLabels[mode] || "构图" }
-    function bgLabel(mode: int): string { return bgLabels[mode] || "暗房黑" }
+    function bgLabel(mode: int): string { return bgLabels[mode] || "深黑" }
 
     implicitWidth: capsule.implicitWidth
     implicitHeight: capsule.implicitHeight
@@ -109,16 +109,16 @@ Item {
                 MIconButton { iconName: "chevron-right"; tooltipText: "下一张 (→)"; buttonSize: 26; enabled: barRoot.currentIndex + 1 < barRoot.totalCount; onClicked: barRoot.nextClicked() }
                 MButton { text: "适应"; compact: true; variant: "ghost"; active: barRoot.isFitMode; onClicked: barRoot.fitClicked() }
                 MButton { text: "100%"; compact: true; variant: "ghost"; active: !barRoot.isFitMode; onClicked: barRoot.actualSizeClicked() }
-                MIconButton { iconName: "lock"; tooltipText: "锁定缩放比例翻图 (L)"; buttonSize: 26; active: barRoot.lockZoom; onClicked: barRoot.toggleLockZoom() }
+                MIconButton { iconName: "lock"; tooltipText: "锁定缩放比例 (L)"; buttonSize: 26; active: barRoot.lockZoom; onClicked: barRoot.toggleLockZoom() }
                 MButton { text: "底:" + barRoot.bgLabel(barRoot.bgMode); compact: true; variant: "ghost"; onClicked: barRoot.cycleBg() }
-                MIconButton { iconName: "flip-h"; tooltipText: "水平镜像翻转 (H)"; buttonSize: 26; active: barRoot.mirrorX; onClicked: barRoot.toggleMirror() }
-                MIconButton { iconName: "rotate-cw"; tooltipText: "顺时针旋转 90° (R)"; buttonSize: 26; onClicked: barRoot.rotateCwClicked() }
+                MIconButton { iconName: "flip-h"; tooltipText: "水平翻转 (H)"; buttonSize: 26; active: barRoot.mirrorX; onClicked: barRoot.toggleMirror() }
+                MIconButton { iconName: "rotate-cw"; tooltipText: "旋转 90° (R)"; buttonSize: 26; onClicked: barRoot.rotateCwClicked() }
                 MButton { text: "灰阶"; compact: true; variant: "ghost"; active: barRoot.grayscaleMode; onClicked: barRoot.toggleGrayscale() }
                 MButton { text: barRoot.gridLabel(barRoot.gridMode); compact: true; variant: "ghost"; active: barRoot.gridMode > 0; onClicked: barRoot.cycleGrid() }
                 MButton { text: "吸管"; compact: true; variant: "ghost"; active: barRoot.eyedropperMode; onClicked: barRoot.toggleEyedropper() }
                 MButton { text: barRoot.pinCount > 0 ? ("图钉 " + barRoot.pinCount) : "图钉"; compact: true; variant: "ghost"; active: barRoot.annotateMode; onClicked: barRoot.toggleAnnotate() }
-                MIconButton { iconName: barRoot.slideshowActive ? "pause" : "play"; tooltipText: "幻灯片自动巡检 (P)"; buttonSize: 26; active: barRoot.slideshowActive; onClicked: barRoot.toggleSlideshow() }
-                MIconButton { iconName: "filmstrip"; tooltipText: "显示 / 隐藏底部胶片条 (F)"; buttonSize: 26; active: barRoot.filmstripOpen; onClicked: barRoot.toggleFilmstrip() }
+                MIconButton { iconName: barRoot.slideshowActive ? "pause" : "play"; tooltipText: "幻灯片播放 (P)"; buttonSize: 26; active: barRoot.slideshowActive; onClicked: barRoot.toggleSlideshow() }
+                MIconButton { iconName: "filmstrip"; tooltipText: "底片条 (F)"; buttonSize: 26; active: barRoot.filmstripOpen; onClicked: barRoot.toggleFilmstrip() }
             }
 
             Rectangle { implicitWidth: 1; implicitHeight: 18; color: Theme.borderSubtle }
@@ -128,7 +128,7 @@ Item {
                 spacing: 4
 
                 MIconButton {
-                    iconName: "copy"; tooltipText: "复制位图到剪贴板 (Ctrl+C)"; buttonSize: 26
+                    iconName: "copy"; tooltipText: "复制图片 (Ctrl+C)"; buttonSize: 26
                     enabled: !barRoot.isOffline && barRoot.assetId.length > 0 && !TransferController.busyCopy
                     onClicked: TransferController.copyBitmapToClipboard(barRoot.assetId)
                 }
@@ -160,17 +160,17 @@ Item {
                                 TransferController.startExternalFileDrag([barRoot.assetId], dragOutPill)
                             }
                         }
-                        onClicked: AppShellController.showToast("按住“↗ 拖出原图”直接拖向 PS / Figma / 浏览器", "info")
+                        onClicked: AppShellController.showToast("按住“↗ 拖出原图”可直接拖到其他软件", "info")
                     }
                 }
 
                 MIconButton {
-                    iconName: "folder"; iconSize: 14; tooltipText: "在资源管理器中定位原图"; buttonSize: 26
+                    iconName: "folder"; iconSize: 14; tooltipText: "在文件夹中显示"; buttonSize: 26
                     enabled: !barRoot.isOffline && barRoot.assetId.length > 0
                     onClicked: TransferController.revealInExplorer(barRoot.assetId)
                 }
                 MIconButton {
-                    iconName: "external"; tooltipText: "使用系统默认程序打开原图"; buttonSize: 26
+                    iconName: "external"; tooltipText: "用默认应用打开"; buttonSize: 26
                     enabled: !barRoot.isOffline && barRoot.assetId.length > 0
                     onClicked: TransferController.openWithDefaultApp(barRoot.assetId)
                 }
@@ -234,12 +234,12 @@ Item {
                 }
 
                 MIconButton {
-                    iconName: "info"; tooltipText: "切换检查器 (I)"; buttonSize: 26
+                    iconName: "info"; tooltipText: "属性检查器 (I)"; buttonSize: 26
                     active: AppShellController.inspectorOpen
                     onClicked: AppShellController.toggleInspector()
                 }
                 MIconButton {
-                    iconName: "close"; tooltipText: "退出大图预览 (Space / Esc)"; buttonSize: 26
+                    iconName: "close"; tooltipText: "关闭预览 (Space / Esc)"; buttonSize: 26
                     onClicked: barRoot.closeClicked()
                 }
             }

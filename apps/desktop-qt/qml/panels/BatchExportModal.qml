@@ -9,7 +9,7 @@ import MiaoPic
 MModal {
     id: expModal
 
-    title: "批量转码与模板导出工作室"
+    title: "批量导出"
     dialogWidth: 540
 
     property var pendingAssetIds: []
@@ -20,7 +20,7 @@ MModal {
     property string renamePattern: "{name}"
 
     function openForAssets(ids: var): void {
-        if (!ids || ids.length === 0) { AppShellController.showToast("请先选择至少 1 项素材再执行批量导出", "info"); return }
+        if (!ids || ids.length === 0) { AppShellController.showToast("请先选择要导出的素材", "info"); return }
         expModal.pendingAssetIds = ids
         expModal.open = true
     }
@@ -34,7 +34,7 @@ MModal {
 
     FolderDialog {
         id: destPicker
-        title: "选择批量导出目标文件夹"
+        title: "选择导出目录"
         onAccepted: expModal.destDir = StudioController.urlToLocalPath(selectedFolder)
     }
 
@@ -44,7 +44,7 @@ MModal {
         MPill { label: "待导出 " + (expModal.pendingAssetIds ? expModal.pendingAssetIds.length : 0) + " 项"; active: true }
         MText {
             Layout.fillWidth: true
-            text: expModal.destDir.length > 0 ? expModal.destDir : "尚未选择目标导出目录..."
+            text: expModal.destDir.length > 0 ? expModal.destDir : "请选择导出目录..."
             color: expModal.destDir.length > 0 ? Theme.textPrimary : Theme.textMuted
             fontSize: Theme.fontSizeXs; elideRight: true
         }
@@ -68,7 +68,7 @@ MModal {
     // 3. 长边缩放（Lanczos3）
     RowLayout {
         Layout.fillWidth: true; spacing: 8
-        MText { text: "长边限制 (Lanczos3)"; color: Theme.textSecondary; fontSize: Theme.fontSizeSm }
+        MText { text: "尺寸限制"; color: Theme.textSecondary; fontSize: Theme.fontSizeSm }
         Item { Layout.fillWidth: true }
         MOptionChipsRow {
             model: [{ px: 0, label: "原尺寸" }, { px: 3840, label: "4K" }, { px: 2048, label: "2K" }, { px: 1920, label: "1920px" }, { px: 1024, label: "1024px" }]
@@ -127,7 +127,7 @@ MModal {
 
         MText {
             Layout.fillWidth: true
-            text: "预览文件名：" + expModal.previewFileName() + "（支持 {name} {w} {h} {index} {ext}）"
+            text: "预览：" + expModal.previewFileName() + "（可用 {name} {w} {h} {index} {ext}）"
             color: Theme.textMuted; fontSize: Theme.fontSizeXs; elideRight: true
         }
     }
@@ -139,7 +139,7 @@ MModal {
         MText { Layout.fillWidth: true; text: StudioController.lastExportSummary; color: Theme.textSecondary; fontSize: Theme.fontSizeXs; elideRight: true }
         MButton { text: "取消"; compact: true; variant: "ghost"; onClicked: expModal.closed() }
         MButton {
-            text: StudioController.exportRunning ? "并行导出中..." : "开始高速导出"
+            text: StudioController.exportRunning ? "导出中..." : "开始导出"
             compact: true; variant: "primary"
             enabled: !StudioController.exportRunning && expModal.destDir.length > 0 && expModal.pendingAssetIds.length > 0
             onClicked: StudioController.runBatchExport(

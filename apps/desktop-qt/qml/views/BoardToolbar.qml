@@ -251,8 +251,8 @@ Item {
                     : [
                         { op: "same_width", label: "统一宽度" },
                         { op: "same_height", label: "统一高度" },
-                        { op: "same_area", label: "统一面积 (PureRef)" },
-                        { op: "same_scale", label: "统一原图比例" }
+                        { op: "same_area", label: "统一面积" },
+                        { op: "same_scale", label: "统一缩放比例" }
                     ]
                 delegate: MButton {
                     id: subBtn

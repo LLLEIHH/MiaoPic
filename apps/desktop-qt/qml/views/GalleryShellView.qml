@@ -133,17 +133,17 @@ Item {
     }
 
     function statusBannerText(): string {
-        if (LibraryController.activeSection === "trash") return "回收站（" + LibraryController.countTrashed + " 项）· 选中卡片即可一键恢复或二次确认永久移除"
-        if (LibraryController.similarActive) return "相似图片（pHash）· 参照「" + LibraryController.similarLabel + "」· 命中 " + LibraryController.currentAssetCount + " 项"
+        if (LibraryController.activeSection === "trash") return "回收站（" + LibraryController.countTrashed + " 项）· 选中后可恢复或永久删除"
+        if (LibraryController.similarActive) return "相似图 · 参照「" + LibraryController.similarLabel + "」· " + LibraryController.currentAssetCount + " 项"
         if (LibraryController.searchActive) {
-            if (LibraryController.searchError.length > 0) return "检索语法错误：" + LibraryController.searchError
+            if (LibraryController.searchError.length > 0) return "搜索语法错误：" + LibraryController.searchError
             const scope = LibraryController.searchScopeLabel.length > 0 ? LibraryController.searchScopeLabel : "当前范围"
-            const prefix = LibraryController.activeSection === "smart" ? "智能集合" : "指令检索"
-            const issueTip = LibraryController.searchIssues.length > 0 ? (" · 已忽略降级词：" + LibraryController.searchIssues.join("；")) : ""
-            return prefix + " · " + scope + " · 命中 " + LibraryController.searchTotal + " 项" + issueTip
+            const prefix = LibraryController.activeSection === "smart" ? "智能集合" : "搜索结果"
+            const issueTip = LibraryController.searchIssues.length > 0 ? (" · 已忽略：" + LibraryController.searchIssues.join("；")) : ""
+            return prefix + " · " + scope + " · " + LibraryController.searchTotal + " 项" + issueTip
         }
-        if (LibraryController.minRating > 0) return "星级精选（≥ " + LibraryController.minRating + "★）· 命中 " + LibraryController.currentAssetCount + " 项"
-        return "已启用 " + LibraryController.activeTagIds.length + " 个标签筛选（模式：" + LibraryController.tagMatchMode.toUpperCase() + " · 命中 " + LibraryController.currentAssetCount + " 项）"
+        if (LibraryController.minRating > 0) return "星标 ≥ " + LibraryController.minRating + "★ · " + LibraryController.currentAssetCount + " 项"
+        return "标签筛选（" + LibraryController.activeTagIds.length + " 个 · " + (LibraryController.tagMatchMode === "and" ? "且" : "或") + "）· " + LibraryController.currentAssetCount + " 项"
     }
 
     Component.onCompleted: galleryRoot.triggerLayout(true)
@@ -354,11 +354,11 @@ Item {
                     : (LibraryController.activeSection === "all" && LibraryController.activeTagIds.length === 0 && LibraryController.minRating === 0 ? "当前素材库为空" : "当前筛选条件下暂无素材"))
             color: Theme.textPrimary; fontSize: Theme.fontSizeLg; fontWeight: Theme.weightEmphasis
         }
-        MText { Layout.alignment: Qt.AlignHCenter; text: "拖拽图片/文件夹到此处、按 Ctrl+V 粘贴剪贴板位图，或导入 Eagle 素材库"; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
+        MText { Layout.alignment: Qt.AlignHCenter; text: "拖入图片或文件夹、按 Ctrl+V 粘贴，或导入 Eagle 库"; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
         RowLayout {
             Layout.alignment: Qt.AlignHCenter; spacing: 8
-            MButton { text: "导入 Eagle 库 / 文件..."; variant: "primary"; onClicked: galleryRoot.openImportModal() }
-            MButton { text: "粘贴剪贴板图片 (Ctrl+V)"; enabled: LibraryController.libraryOpen && !LibraryController.readOnly; onClicked: ImportController.pasteFromClipboard() }
+            MButton { text: "导入素材..."; variant: "primary"; onClicked: galleryRoot.openImportModal() }
+            MButton { text: "粘贴图片 (Ctrl+V)"; enabled: LibraryController.libraryOpen && !LibraryController.readOnly; onClicked: ImportController.pasteFromClipboard() }
         }
     }
 
@@ -435,7 +435,7 @@ Item {
             anchors.centerIn: parent; spacing: 7
             Rectangle { implicitWidth: 7; implicitHeight: 7; radius: 4; color: MediaLabController.thumbPregenPaused ? Theme.statusBusy : Theme.accent }
             MText {
-                text: (MediaLabController.thumbPregenPaused ? "浏览优先 · 预生成暂停 " : "后台预生成缩略图 ")
+                text: (MediaLabController.thumbPregenPaused ? "缩略图生成暂停 " : "正在生成缩略图 ")
                     + MediaLabController.thumbPregenDone + " / " + MediaLabController.thumbPregenTotal
                 color: Theme.textSecondary; fontSize: Theme.fontSizeXs; elideRight: true
             }
@@ -447,7 +447,7 @@ Item {
             Behavior on width { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
         }
         MouseArea { id: pregenPillHover; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: galleryRoot.openPerformanceSettings() }
-        MTooltip { visible: pregenPillHover.containsMouse; text: "低优先级后台静默生成中，点击查看性能设置" }
+        MTooltip { visible: pregenPillHover.containsMouse; text: "后台生成中，点击打开性能设置" }
     }
 
     DropArea {
@@ -463,7 +463,7 @@ Item {
         color: Theme.accentSoft; border { width: 2; color: Theme.accent }
         MText {
             anchors.centerIn: parent
-            text: "松开即可导入到当前素材库（" + (ImportController.importMode === "indexed" ? "本地索引模式" : "托管复制模式") + "）"
+            text: "松开导入（" + (ImportController.importMode === "indexed" ? "本地索引" : "托管复制") + "）"
             color: Theme.textPrimary; fontSize: Theme.fontSizeLg; fontWeight: Theme.weightEmphasis
         }
     }

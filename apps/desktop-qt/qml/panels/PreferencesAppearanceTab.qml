@@ -12,11 +12,10 @@ ColumnLayout {
     // 1. 主题模式
     MSettingsRow {
         title: "界面主题 (" + ShortcutRegistry.seqToggleTheme + ")"
-        description: "亮室浅色与暗房深色双中性灰画布，切换零布局抖动"
         MOptionChipsRow {
             model: [
-                { id: "light", label: "亮室浅色" },
-                { id: "dark", label: "暗房深色" },
+                { id: "light", label: "浅色" },
+                { id: "dark", label: "深色" },
                 { id: "system", label: "跟随系统" }
             ]
             currentValue: Theme.themeMode
@@ -27,7 +26,6 @@ ColumnLayout {
     // 2. 主题强调色（带真实色点预览）
     MSettingsRow {
         title: "主题强调色"
-        description: "用于当前选中态、主操作按钮与星标高亮"
         MOptionChipsRow {
             chipStyle: true
             chipHeight: Theme.controlHeightSm
@@ -44,8 +42,8 @@ ColumnLayout {
 
     // 3. 左侧抽屉宽度
     MSettingsRow {
-        title: "左侧抽屉宽度（当前 " + Math.round(AppShellController.sidebarWidth) + "px）"
-        description: "也可直接拖动侧栏右缘自由调整（168~360px）"
+        title: "侧边栏宽度（" + Math.round(AppShellController.sidebarWidth) + "px）"
+        description: "也可拖动侧边栏右边缘调整"
         MOptionChipsRow {
             model: [184, 220, 260, 320]
             labelSuffix: "px"
@@ -60,11 +58,10 @@ ColumnLayout {
 
     // 4. 属性检查器形态
     MSettingsRow {
-        title: "属性检查器样式 (" + ShortcutRegistry.seqToggleInspector + ")"
-        description: "设置属性检查器右侧展示状态（均保持圆角纯色悬浮、无底层阴影）"
+        title: "属性检查器 (" + ShortcutRegistry.seqToggleInspector + ")"
         MOptionChipsRow {
             model: [
-                { id: false, label: "标准悬浮" },
+                { id: false, label: "悬浮" },
                 { id: true, label: "右侧固定" }
             ]
             currentValue: AppShellController.inspectorPinned

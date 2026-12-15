@@ -262,8 +262,8 @@ void OrganizeController::executeAssignFoldersDirect(const QStringList& assetIds,
             const QString label = (mode == QStringLiteral("remove"))
                                       ? QStringLiteral("已移出分组")
                                       : (mode == QStringLiteral("replace")
-                                             ? QStringLiteral("已更新分组归属")
-                                             : QStringLiteral("已加入分组（一图多分组）"));
+                                             ? QStringLiteral("已移动到文件夹")
+                                             : QStringLiteral("已加入分组"));
             completeMutation(QStringLiteral("assignFolders"), label, true,
                              obj.value(QStringLiteral("affected")).toInt());
         },
@@ -472,7 +472,7 @@ void OrganizeController::renameTag(const QString& tagId, const QString& newName)
         false,
         [this](const QJsonObject&) {
             completeMutation(QStringLiteral("renameTag"),
-                             QStringLiteral("已重命名标签并同步 FTS5"), true);
+                             QStringLiteral("已重命名标签"), true);
         },
         tagId.toUtf8().constData(), trimmed.toUtf8().constData());
 }

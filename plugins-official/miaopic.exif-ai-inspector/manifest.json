@@ -2,7 +2,7 @@
   "id": "miaopic.exif-ai-inspector",
   "name": "EXIF / AI 生成参数解析",
   "version": "2.1.0",
-  "description": "进程隔离解析相机 EXIF 拍摄参数与 AI 绘图 PNG Info（Stable Diffusion WebUI / ComfyUI Workflow），并支持在 Omni-Bar 中按 MODEL / STEPS / ISO 检索",
+  "description": "提取相机 EXIF 参数与 AI 绘图信息（SD WebUI / ComfyUI），支持按 MODEL / STEPS / ISO 搜索",
   "author": "MiaoPic Contributors",
   "license": "GPL-3.0",
   "apiVersion": "1.0",
@@ -41,7 +41,7 @@
       {
         "id": "extract-ai-exif",
         "title": "解析 EXIF / AI 参数",
-        "description": "在隔离进程中提取 JPEG EXIF 与 PNG AI 绘图提示词/采样参数",
+        "description": "提取 JPEG EXIF 参数与 PNG AI 绘图提示词",
         "icon": "sparkles",
         "placements": ["inspector", "multiSelectBar", "contextMenu", "commandPalette", "previewBar"],
         "selection": "any"

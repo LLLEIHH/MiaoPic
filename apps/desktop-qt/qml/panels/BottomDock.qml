@@ -139,7 +139,7 @@ Item {
         RowLayout {
             spacing: 5
 
-            MIconButton { iconText: "−"; tooltipText: "缩小缩略图 / 增加列数 (Ctrl+滚轮下)"; buttonSize: 24; enabled: AppShellController.galleryColumns < 12; onClicked: AppShellController.galleryColumns = AppShellController.galleryColumns + 1 }
+            MIconButton { iconText: "−"; tooltipText: "缩小卡片 (Ctrl+滚轮)"; buttonSize: 24; enabled: AppShellController.galleryColumns < 12; onClicked: AppShellController.galleryColumns = AppShellController.galleryColumns + 1 }
 
             Item {
                 id: colSlider
@@ -178,7 +178,7 @@ Item {
                 }
             }
 
-            MIconButton { iconText: "+"; tooltipText: "放大缩略图 / 减少列数 (Ctrl+滚轮上)"; buttonSize: 24; enabled: AppShellController.galleryColumns > 2; onClicked: AppShellController.galleryColumns = AppShellController.galleryColumns - 1 }
+            MIconButton { iconText: "+"; tooltipText: "放大卡片 (Ctrl+滚轮)"; buttonSize: 24; enabled: AppShellController.galleryColumns > 2; onClicked: AppShellController.galleryColumns = AppShellController.galleryColumns - 1 }
 
             Rectangle {
                 implicitWidth: colLbl.implicitWidth + 12; implicitHeight: 24; radius: Theme.radiusXs; color: Theme.bgChip
@@ -316,7 +316,7 @@ Item {
             MIconButton {
                 iconName: "shuffle"; buttonSize: 28; iconSize: 16
                 active: LibraryController.sortField === "random"
-                tooltipText: "随机漫游重排（激发创作灵感）"
+                tooltipText: "随机排序"
                 onClicked: LibraryController.shuffleGallery()
             }
         }
@@ -340,8 +340,8 @@ Item {
                 }
             }
 
-            MIconButton { iconName: "maximize"; tooltipText: "大图灯箱预览 (Space)"; buttonSize: 28; enabled: dockRoot.selectedAssetIds && dockRoot.selectedAssetIds.length > 0; onClicked: dockRoot.requestOpenLightbox() }
-            MIconButton { iconName: "copy"; tooltipText: "复制位图到剪贴板 (Ctrl+C)"; buttonSize: 28; enabled: dockRoot.selectedAssetIds && dockRoot.selectedAssetIds.length > 0 && !TransferController.busyCopy; onClicked: TransferController.copyBitmapToClipboard(dockRoot.selectedAssetIds[0]) }
+            MIconButton { iconName: "maximize"; tooltipText: "大图预览 (Space)"; buttonSize: 28; enabled: dockRoot.selectedAssetIds && dockRoot.selectedAssetIds.length > 0; onClicked: dockRoot.requestOpenLightbox() }
+            MIconButton { iconName: "copy"; tooltipText: "复制图片 (Ctrl+C)"; buttonSize: 28; enabled: dockRoot.selectedAssetIds && dockRoot.selectedAssetIds.length > 0 && !TransferController.busyCopy; onClicked: TransferController.copyBitmapToClipboard(dockRoot.selectedAssetIds[0]) }
         }
 
         Rectangle { implicitWidth: 1; implicitHeight: 20; color: Theme.borderSubtle }
@@ -354,7 +354,7 @@ Item {
                 iconName: AppShellController.showCardMeta ? "eye" : "eye-off"
                 buttonSize: 30; iconSize: 16
                 active: AppShellController.showCardMeta
-                tooltipText: AppShellController.showCardMeta ? "隐藏卡片标题与尺寸信息" : "显示卡片标题与尺寸信息"
+                tooltipText: AppShellController.showCardMeta ? "隐藏卡片信息" : "显示卡片信息"
                 onClicked: AppShellController.toggleShowCardMeta()
             }
         }

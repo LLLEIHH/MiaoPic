@@ -27,7 +27,7 @@ MContextMenu {
     MContextSeparator { visible: AssetContextController.externalEditors.length > 0 }
 
     MContextMenuItem {
-        text: "系统默认查看器"
+        text: "默认应用"
         onTriggered: TransferController.openWithDefaultApp(openWithMenu.primaryId)
     }
     MContextMenuItem {
@@ -35,7 +35,7 @@ MContextMenu {
         onTriggered: AssetContextController.openWithSystemPicker(openWithMenu.primaryId)
     }
     MContextMenuItem {
-        text: "添加常用编辑器 (.exe)..."
+        text: "添加外部编辑器..."
         onTriggered: openWithMenu.requestPickEditor(openWithMenu.primaryId)
     }
 }
