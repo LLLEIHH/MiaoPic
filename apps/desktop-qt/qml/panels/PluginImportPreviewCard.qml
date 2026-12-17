@@ -54,8 +54,9 @@ Rectangle {
             Layout.fillWidth: true
             spacing: 8
 
-            MIcon { name: "package"; size: 16; color: previewRoot.conflictsOfficial ? Theme.statusError : Theme.accentText }
+            MIcon { Layout.alignment: Qt.AlignVCenter; name: "package"; size: 16; color: previewRoot.conflictsOfficial ? Theme.statusError : Theme.accentText }
             MText {
+                Layout.alignment: Qt.AlignVCenter
                 text: previewRoot.alreadyInstalled ? "准备覆盖更新插件" : "准备导入插件"
                 color: Theme.textPrimary; fontSize: Theme.fontSizeMd; fontWeight: Theme.weightEmphasis
             }

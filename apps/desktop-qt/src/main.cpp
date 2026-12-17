@@ -16,13 +16,14 @@ int main(int argc, char* argv[]) {
     startupTimer.start();
 
 #ifdef Q_OS_WIN
-    // 1. 强制使用 FreeType 后端：支持 Noto Sans SC VF 连续 wght 轴 + 纯净灰度抗锯齿（无 ClearType 彩边）
+    // 1. 强制使用 FreeType 字体后端：执行 Sarasa UI SC 内置 TrueType Hinting（v40 灰度微调），
+    //    同时彻底消除 Windows DirectWrite ClearType RGB 亚像素彩边
     if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) {
         qputenv("QT_QPA_PLATFORM", "windows:fontengine=freetype");
     }
 #endif
 
-    // 2. Windows 多屏异构 DPI 严格 1:1 透传（保持 150% 精确分数缩放，不做整数取整）
+    // 2. Windows 多屏异构 DPI 严格 1:1 透传（保持 125% / 150% 精确缩放，不做整数取整）
     QGuiApplication::setHighDpiScaleFactorRoundingPolicy(
         Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
 
@@ -31,7 +32,7 @@ int main(int argc, char* argv[]) {
     app.setApplicationName(QStringLiteral("MiaoPic"));
     app.setApplicationVersion(QStringLiteral("3.0.0"));
 
-    // 3. 全局关闭距离场（SDF），切回原生光栅化（消除 12-16px 中文发粘发糊）
+    // 3. 全局使用原生光栅化（FreeType 灰度抗锯齿 + TrueType 原生微调），杜绝小号中文 SDF 发糊粘连与彩边
     QQuickWindow::setTextRenderType(QQuickWindow::NativeTextRendering);
 
     const QIcon appIcon = miaopic::AppCoordinator::loadAppIcon();
@@ -42,7 +43,7 @@ int main(int argc, char* argv[]) {
     // 锁定 Basic 样式以支持全自定义 0 饱和度中性灰控件，杜绝原生样式告警
     QQuickStyle::setStyle(QStringLiteral("Basic"));
 
-    // 4. 启动期注册内置思源黑体可变字体（Noto Sans SC VF，SIL OFL 1.1）
+    // 3. 启动期注册内置更纱黑体 UI 简体中文（Sarasa UI SC）
     const miaopic::FontLoadSummary fonts = miaopic::FontLoader::installApplicationFonts(app);
 
     // 供打包验收脚本验证洁净环境下冷启动、QML 模块、内置字体与 Rust FFI 心跳的轻量自检模式；
@@ -69,12 +70,12 @@ int main(int argc, char* argv[]) {
             return 2;
         }
         if (requireBundledFonts && !fonts.usingBundledPrimary) {
-            qCritical() << "[HealthCheck] Bundled Noto Sans SC VF font was not loaded from assets/fonts!";
+            qCritical() << "[HealthCheck] Bundled Sarasa UI SC font was not loaded from assets/fonts!";
             return 6;
         }
         const double coldStartMs = static_cast<double>(startupTimer.nsecsElapsed()) / 1'000'000.0;
         qInfo().noquote()
-            << QStringLiteral("[HealthCheck] coldStart=%1ms, uiFont=%2, bundledNoto=%3 (%4), db=%5")
+            << QStringLiteral("[HealthCheck] coldStart=%1ms, uiFont=%2, bundledFont=%3 (%4), db=%5")
                    .arg(coldStartMs, 0, 'f', 1)
                    .arg(coordinator.appShell().uiFontFamily())
                    .arg(fonts.usingBundledPrimary ? 1 : 0)

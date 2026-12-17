@@ -114,6 +114,7 @@ Item {
                     spacing: 9
 
                     MIcon {
+                        Layout.alignment: Qt.AlignVCenter
                         name: String(navRow.modelData.icon || "")
                         size: 16
                         color: navRow.active
@@ -122,6 +123,7 @@ Item {
                     }
                     MText {
                         Layout.fillWidth: true
+                        Layout.alignment: Qt.AlignVCenter
                         text: String(navRow.modelData.label || "")
                         color: navRow.active
                             ? Theme.textPrimary
@@ -132,6 +134,7 @@ Item {
                     }
                     MText {
                         visible: navRow.badgeCount > 0
+                        Layout.alignment: Qt.AlignVCenter
                         text: String(navRow.badgeCount)
                         color: navRow.active ? Theme.accentText : Theme.textMuted
                         fontSize: Theme.fontSizeXs
@@ -139,6 +142,7 @@ Item {
                     }
                     MIcon {
                         visible: navRow.showChevron
+                        Layout.alignment: Qt.AlignVCenter
                         name: "chevron-right"
                         size: 12
                         color: Theme.textMuted

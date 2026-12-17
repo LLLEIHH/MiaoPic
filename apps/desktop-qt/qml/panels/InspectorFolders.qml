@@ -10,10 +10,59 @@ ColumnLayout {
     property string assetId: ""
     property var folders: []
     property bool readOnly: false
+    property Item inspectorItem: null
 
-    property bool pickerOpen: false
+    function currentFolderIds(): var {
+        const out = []
+        if (foldersRoot.folders && foldersRoot.folders.length > 0) {
+            for (let i = 0; i < foldersRoot.folders.length; ++i) {
+                const item = foldersRoot.folders[i]
+                if (item && item.id) out.push(String(item.id))
+            }
+        }
+        return out
+    }
 
-    onAssetIdChanged: foldersRoot.pickerOpen = false
+    function togglePicker(): void {
+        if (foldersRoot.readOnly || foldersRoot.assetId.length === 0) return
+        if (folderPicker.visible) {
+            folderPicker.close()
+            return
+        }
+        if (Date.now() - folderPicker.lastClosedMs < 200) return
+        folderPicker.openNear(addFolderBtn, foldersRoot.inspectorItem, foldersRoot.currentFolderIds())
+    }
+
+    function applyFolderSelection(selectedIds: var, addedIds: var, removedIds: var): void {
+        if (foldersRoot.readOnly || foldersRoot.assetId.length === 0) return
+        const hasAdd = addedIds && addedIds.length > 0
+        const hasRemove = removedIds && removedIds.length > 0
+        if (!hasAdd && !hasRemove) return
+
+        const assets = [foldersRoot.assetId]
+        if (hasAdd && !hasRemove) {
+            OrganizeController.assignFolders(assets, addedIds, "add")
+            if (addedIds.length === 1) LibraryController.recordRecentFolder(String(addedIds[0]))
+        } else if (hasRemove && !hasAdd) {
+            OrganizeController.assignFolders(assets, removedIds, "remove")
+        } else if (LibraryController.libraryMode === "indexed") {
+            OrganizeController.assignFolders(assets, addedIds, "add")
+            OrganizeController.assignFolders(assets, removedIds, "remove")
+        } else {
+            OrganizeController.assignFolders(assets, selectedIds, "replace")
+        }
+    }
+
+    onAssetIdChanged: folderPicker.close()
+    onVisibleChanged: if (!visible) folderPicker.close()
+    onReadOnlyChanged: if (readOnly) folderPicker.close()
+
+    Connections {
+        target: AppShellController
+        function onInspectorOpenChanged(): void {
+            if (!AppShellController.inspectorOpen) folderPicker.close()
+        }
+    }
 
     Layout.fillWidth: true
     Layout.minimumWidth: 0
@@ -33,12 +82,20 @@ ColumnLayout {
             elideRight: true
         }
 
-        MButton {
+        MIconButton {
+            id: addFolderBtn
+            objectName: "inspectorAddFolderBtn"
             visible: !foldersRoot.readOnly && foldersRoot.assetId.length > 0
-            text: foldersRoot.pickerOpen ? "收起" : "+ 分组"
-            compact: true
-            variant: "ghost"
-            onClicked: foldersRoot.pickerOpen = !foldersRoot.pickerOpen
+            Layout.preferredWidth: 22
+            Layout.preferredHeight: 22
+            Layout.minimumWidth: 22
+            Layout.minimumHeight: 22
+            Layout.alignment: Qt.AlignVCenter
+            iconText: "+"
+            buttonSize: 22
+            active: folderPicker.visible
+            tooltipText: "添加文件夹"
+            onClicked: foldersRoot.togglePicker()
         }
     }
 
@@ -113,26 +170,10 @@ ColumnLayout {
         wrap: true
     }
 
-    Flow {
-        Layout.fillWidth: true
-        Layout.minimumWidth: 0
-        spacing: 4
-        visible: foldersRoot.pickerOpen && !foldersRoot.readOnly
-
-        Repeater {
-            model: (foldersRoot.pickerOpen && !foldersRoot.readOnly) ? LibraryController.flatFolders : []
-            delegate: MButton {
-                id: addFBtn
-                required property var modelData
-                text: "+ " + addFBtn.modelData.name
-                compact: true
-                variant: "ghost"
-                onClicked: {
-                    OrganizeController.assignFolders(
-                        [foldersRoot.assetId], [addFBtn.modelData.id], "add"
-                    )
-                }
-            }
+    FolderPickerPopup {
+        id: folderPicker
+        onSelectionConfirmed: (selectedIds, addedIds, removedIds) => {
+            foldersRoot.applyFolderSelection(selectedIds, addedIds, removedIds)
         }
     }
 }

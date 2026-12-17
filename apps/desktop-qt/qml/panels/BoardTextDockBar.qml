@@ -183,7 +183,8 @@ Item {
                         selectedTextColor: Theme.textSelectionFg
                         font.family: Theme.fontFamilyUI
                         font.pixelSize: Theme.fontSizeXs
-                        font.variableAxes: Theme.fontAxesEmphasis
+                        font.weight: Theme.weightEmphasis
+                        font.hintingPreference: Font.PreferDefaultHinting
                         validator: IntValidator { bottom: 8; top: 200 }
                         clip: true
 

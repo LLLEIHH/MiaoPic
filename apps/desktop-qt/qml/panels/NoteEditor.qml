@@ -112,7 +112,8 @@ ColumnLayout {
             selectedTextColor: Theme.textSelectionFg
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontSizeXs
-            font.variableAxes: Theme.fontAxesRegular
+            font.weight: Theme.weightRegular
+            font.hintingPreference: Font.PreferDefaultHinting
 
             onTextChanged: {
                 if (noteEdit.activeFocus && noteRoot.loadedAssetId.length > 0 && !noteRoot.readOnly) {

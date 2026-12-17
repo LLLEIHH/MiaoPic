@@ -121,11 +121,11 @@ Item {
                         Behavior on color { ColorAnimation { duration: Theme.animMicro } }
                         Behavior on scale { NumberAnimation { duration: 90; easing.type: Easing.OutCubic } }
 
-                        Row {
+                        RowLayout {
                             id: modeChipRow
                             anchors.centerIn: parent; spacing: 5
-                            MIcon { anchors.verticalCenter: parent.verticalCenter; name: String(modeChip.modelData.icon); size: 14; color: modeChip.active ? Theme.accentText : (modeHover.containsMouse ? Theme.textPrimary : Theme.textSecondary) }
-                            MText { anchors.verticalCenter: parent.verticalCenter; text: String(modeChip.modelData.label); color: modeChip.active ? Theme.textPrimary : (modeHover.containsMouse ? Theme.textPrimary : Theme.textSecondary); fontSize: Theme.fontSizeXs; fontWeight: modeChip.active ? Theme.weightEmphasis : Theme.weightRegular }
+                            MIcon { Layout.alignment: Qt.AlignVCenter; name: String(modeChip.modelData.icon); size: 14; color: modeChip.active ? Theme.accentText : (modeHover.containsMouse ? Theme.textPrimary : Theme.textSecondary) }
+                            MText { Layout.alignment: Qt.AlignVCenter; text: String(modeChip.modelData.label); color: modeChip.active ? Theme.textPrimary : (modeHover.containsMouse ? Theme.textPrimary : Theme.textSecondary); fontSize: Theme.fontSizeXs; fontWeight: modeChip.active ? Theme.weightEmphasis : Theme.weightRegular }
                         }
                         MouseArea { id: modeHover; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: AppShellController.activeViewMode = String(modeChip.modelData.id) }
                     }
@@ -263,10 +263,10 @@ Item {
                             RowLayout {
                                 anchors { fill: parent; leftMargin: 8; rightMargin: 8 }
                                 spacing: 6
-                                Item { implicitWidth: 14; implicitHeight: 14; MIcon { anchors.centerIn: parent; visible: sortOptRow.isActive; name: "check"; size: 14; color: Theme.accentText } }
-                                MText { Layout.fillWidth: true; text: String(sortOptRow.modelData.label); color: sortOptRow.isActive ? Theme.accentText : Theme.textPrimary; fontSize: Theme.fontSizeXs; fontWeight: sortOptRow.isActive ? Theme.weightEmphasis : Theme.weightRegular }
-                                MIcon { visible: sortOptRow.isActive && sortOptRow.optId === "random"; name: "shuffle"; size: 12; color: Theme.accentText }
-                                MText { visible: sortOptRow.isActive && sortOptRow.optId !== "random"; text: LibraryController.sortOrder === "asc" ? "↑" : "↓"; color: Theme.accentText; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis }
+                                Item { Layout.alignment: Qt.AlignVCenter; implicitWidth: 14; implicitHeight: 14; MIcon { anchors.centerIn: parent; visible: sortOptRow.isActive; name: "check"; size: 14; color: Theme.accentText } }
+                                MText { Layout.fillWidth: true; Layout.alignment: Qt.AlignVCenter; text: String(sortOptRow.modelData.label); color: sortOptRow.isActive ? Theme.accentText : Theme.textPrimary; fontSize: Theme.fontSizeXs; fontWeight: sortOptRow.isActive ? Theme.weightEmphasis : Theme.weightRegular }
+                                MIcon { Layout.alignment: Qt.AlignVCenter; visible: sortOptRow.isActive && sortOptRow.optId === "random"; name: "shuffle"; size: 12; color: Theme.accentText }
+                                MText { Layout.alignment: Qt.AlignVCenter; visible: sortOptRow.isActive && sortOptRow.optId !== "random"; text: LibraryController.sortOrder === "asc" ? "↑" : "↓"; color: Theme.accentText; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis }
                             }
                             MouseArea {
                                 id: optMouse
@@ -349,8 +349,9 @@ Item {
         // 右段：匹配数/总数统计 + 卡片信息密度开关
         RowLayout {
             spacing: 6
-            MText { text: LibraryController.currentAssetCount + "/" + LibraryController.countAll; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
+            MText { Layout.alignment: Qt.AlignVCenter; text: LibraryController.currentAssetCount + "/" + LibraryController.countAll; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
             MIconButton {
+                Layout.alignment: Qt.AlignVCenter
                 iconName: AppShellController.showCardMeta ? "eye" : "eye-off"
                 buttonSize: 30; iconSize: 16
                 active: AppShellController.showCardMeta

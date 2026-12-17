@@ -1,3 +1,6 @@
+#include <QFont>
+#include <QFontInfo>
+#include <QFontMetricsF>
 #include <QGuiApplication>
 #include <QMouseEvent>
 #include <QQmlComponent>
@@ -7,6 +10,7 @@
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QTextLayout>
 
 #include <memory>
 
@@ -21,8 +25,6 @@
 #include "platform/DisplayTierProbe.h"
 #include "platform/FontLoader.h"
 #include "platform/HdrDisplayMonitor.h"
-#include "rendering/CrispGlyphAtlas.h"
-#include "rendering/CrispTextLayout.h"
 
 class AppShellTest final : public QObject {
     Q_OBJECT
@@ -342,58 +344,47 @@ private slots:
         }
     }
 
-    void crispTextLayoutProducesSnappedGlyphQuadsAndRespectsElideAndWrap() {
+    void sarasaBundledFontLoadsAndResolvesStaticWeights() {
         const auto fontSummary = miaopic::FontLoader::installApplicationFonts(*qApp);
-        QVERIFY2(fontSummary.usingBundledPrimary, "Bundled Noto Sans SC VF must load for text test");
+        QVERIFY2(fontSummary.usingBundledPrimary, "Bundled Sarasa UI SC font must load for text test");
+        QCOMPARE(fontSummary.uiFamily, QStringLiteral("Sarasa UI SC"));
+        QVERIFY2((qApp->font().styleStrategy() & QFont::NoSubpixelAntialias) != 0,
+                 "Default application font must enforce grayscale antialiasing without RGB subpixel fringing");
 
-        QCOMPARE(miaopic::quantizeCrispWeightForDpr(465, 1.5), uint16_t(465));
-        QCOMPARE(miaopic::quantizeCrispWeightForDpr(465, 1.0), uint16_t(485));
-        QVERIFY(miaopic::crispStemBoostForDpr(1.0) > miaopic::crispStemBoostForDpr(1.5));
-        QVERIFY(miaopic::crispStemBoostForDpr(1.5) > miaopic::crispStemBoostForDpr(2.0));
+        QFont regular(fontSummary.uiFamily);
+        regular.setPixelSize(14);
+        regular.setWeight(QFont::Normal);
+        regular.setHintingPreference(QFont::PreferDefaultHinting);
+        QCOMPARE(QFontInfo(regular).family(), QStringLiteral("Sarasa UI SC"));
+        QCOMPARE(QFontInfo(regular).weight(), int(QFont::Normal));
 
-        miaopic::CrispTextLayoutParams params;
-        params.text = QStringLiteral("瀑布流 网格 等高行 · 粘贴剪贴板图片 (Ctrl+V) 3840×2160");
-        params.fontSize = 14.0;
-        params.fontWeight = 465;
-        params.dpr = 1.5;
-        params.underline = true;
+        QFont semiBold(fontSummary.uiFamily);
+        semiBold.setPixelSize(14);
+        semiBold.setWeight(QFont::DemiBold);
+        semiBold.setHintingPreference(QFont::PreferDefaultHinting);
+        QCOMPARE(QFontInfo(semiBold).family(), QStringLiteral("Sarasa UI SC"));
+        QCOMPARE(QFontInfo(semiBold).weight(), int(QFont::DemiBold));
 
-        const auto metrics = miaopic::measureCrispTextMetrics(params);
-        QVERIFY(metrics.implicitWidth > 120.0);
-        QVERIFY(metrics.implicitHeight >= 14.0);
-        QCOMPARE(metrics.lineCount, 1);
+        const QString sample = QStringLiteral("瀑布流 网格 等高行 · 粘贴剪贴板图片 (Ctrl+V) 3840×2160");
+        const QFontMetricsF fm(regular);
+        QVERIFY(fm.horizontalAdvance(sample) > 120.0);
+        QVERIFY(fm.height() >= 14.0);
 
-        params.availWidth = metrics.implicitWidth;
-        params.availHeight = metrics.implicitHeight;
-        const auto built = miaopic::buildCrispTextGeometry(params);
-        QVERIFY(!built.vertices.empty());
-        QCOMPARE(built.vertices.size() % 6, size_t(0));
-        QVERIFY(!built.truncated);
-        QCOMPARE(built.lineCount, 1);
-        QVERIFY(built.atlasGeneration >= 1);
+        const QString elided = fm.elidedText(sample, Qt::ElideRight, 60.0);
+        QVERIFY(elided != sample);
+        QVERIFY(fm.horizontalAdvance(elided) <= 62.0);
 
-        // 严格物理像素对齐检验：同一字号字重在不同容器高度垂直居中后，所有顶点坐标乘 DPR 均为精确整数
-        for (const auto& v : built.vertices) {
-            const double px = static_cast<double>(v.x) * params.dpr;
-            const double py = static_cast<double>(v.y) * params.dpr;
-            QVERIFY2(std::abs(px - std::round(px)) < 1e-2, "X vertex must land on integer physical px");
-            QVERIFY2(std::abs(py - std::round(py)) < 1e-2, "Y vertex must land on integer physical px");
+        QTextLayout layout(sample, semiBold);
+        layout.beginLayout();
+        int lines = 0;
+        while (true) {
+            QTextLine line = layout.createLine();
+            if (!line.isValid()) break;
+            line.setLineWidth(90.0);
+            ++lines;
         }
-
-        // 窄宽自动省略校验
-        params.elideRight = true;
-        params.availWidth = 60.0;
-        const auto elided = miaopic::buildCrispTextGeometry(params);
-        QVERIFY(elided.truncated);
-        QVERIFY(elided.contentWidth <= 62.0);
-
-        // 多行折行与 maxLines 截断校验
-        params.wrap = true;
-        params.maxLines = 2;
-        params.availWidth = 90.0;
-        const auto wrapped = miaopic::buildCrispTextGeometry(params);
-        QVERIFY(wrapped.lineCount >= 1 && wrapped.lineCount <= 2);
-        QVERIFY(!wrapped.vertices.empty());
+        layout.endLayout();
+        QVERIFY(lines >= 2);
     }
 
     void shortcutOverridesFormatAndPersistenceRoundTrip() {

@@ -112,13 +112,13 @@ int main(int argc, char* argv[]) {
     const bool requireBundledFonts =
         app.arguments().contains(QStringLiteral("--require-bundled-fonts"));
     if (requireBundledFonts && !fonts.usingBundledPrimary) {
-        qCritical() << "[Smoke] Bundled Noto Sans SC VF font was not loaded from assets/fonts!";
+        qCritical() << "[Smoke] Bundled Sarasa UI SC font was not loaded from assets/fonts!";
         return 6;
     }
 
     const double coldStartMs = static_cast<double>(startupTimer.nsecsElapsed()) / 1'000'000.0;
     qInfo().noquote()
-        << QStringLiteral("[Smoke] coldStart=%1ms, uiFont=%2, bundledNoto=%3 (%4), sidebarW=%5, db=%6")
+        << QStringLiteral("[Smoke] coldStart=%1ms, uiFont=%2, bundledFont=%3 (%4), sidebarW=%5, db=%6")
                .arg(coldStartMs, 0, 'f', 1)
                .arg(qmlShellCtrl->uiFontFamily())
                .arg(fonts.usingBundledPrimary ? 1 : 0)

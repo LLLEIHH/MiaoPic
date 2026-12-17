@@ -345,21 +345,7 @@ bool AppShellController::isDarkTheme() const noexcept {
 }
 
 void AppShellController::syncPlatformTheme() {
-    const bool dark = isDarkTheme();
-    m_frameless.setDarkMode(dark);
-    if (QGuiApplication::instance() != nullptr) {
-        QFont appFont = QGuiApplication::font();
-        const float targetWght = dark ? 405.0f : 465.0f;
-        const QFont::Tag wghtTag("wght");
-        const bool needHinting = appFont.hintingPreference() != QFont::PreferNoHinting;
-        const bool needGray = (appFont.styleStrategy() & QFont::NoSubpixelAntialias) == 0;
-        if (needHinting || needGray || !qFuzzyCompare(appFont.variableAxisValue(wghtTag), targetWght)) {
-            appFont.setHintingPreference(QFont::PreferNoHinting);
-            appFont.setStyleStrategy(QFont::NoSubpixelAntialias);
-            appFont.setVariableAxis(wghtTag, targetWght);
-            QGuiApplication::setFont(appFont);
-        }
-    }
+    m_frameless.setDarkMode(isDarkTheme());
 }
 
 void AppShellController::setActivePage(const QString& page) {
@@ -378,10 +364,15 @@ void AppShellController::setActiveViewMode(const QString& mode) {
 }
 
 void AppShellController::refreshTextEngineSummary() {
+#ifdef Q_OS_WIN
+    const QString backend = QStringLiteral("DirectWrite");
+#else
+    const QString backend = QStringLiteral("Native");
+#endif
     m_textEngineSummary =
-        (m_usingBundledFont ? QStringLiteral("%1")
-                            : QStringLiteral("%1（系统字体）"))
-            .arg(m_uiFontFamily);
+        (m_usingBundledFont ? QStringLiteral("%1 · %2")
+                            : QStringLiteral("%1（系统字体）· %2"))
+            .arg(m_uiFontFamily, backend);
     emit textEngineSummaryChanged();
 }
 

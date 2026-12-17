@@ -162,7 +162,8 @@ ColumnLayout {
                             selectedTextColor: Theme.textSelectionFg
                             font.family: Theme.monoFamily
                             font.pixelSize: Theme.fontSizeXs
-                            font.variableAxes: Theme.fontAxesRegular
+                            font.weight: Theme.weightRegular
+                            font.hintingPreference: Font.PreferDefaultHinting
                             clip: true
                         }
                     }
@@ -181,7 +182,8 @@ ColumnLayout {
                         selectedTextColor: Theme.textSelectionFg
                         font.family: Theme.monoFamily
                         font.pixelSize: Theme.fontSizeXs
-                        font.variableAxes: Theme.fontAxesRegular
+                        font.weight: Theme.weightRegular
+                        font.hintingPreference: Font.PreferDefaultHinting
                         clip: true
                     }
                 }

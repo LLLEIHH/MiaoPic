@@ -28,6 +28,8 @@ Rectangle {
     property color textColor: Theme.textPrimary
     property color borderColor: Theme.borderSubtle
     property color focusBorderColor: Theme.accent
+    property bool showFocusRing: true
+    property color focusIconColor: Theme.accentText
 
     signal edited(string currentText)
     signal accepted()
@@ -61,7 +63,7 @@ Rectangle {
         color: "transparent"
         border.width: 2
         border.color: Theme.accentRing
-        opacity: input.activeFocus ? 0.65 : 0.0
+        opacity: (fieldRoot.showFocusRing && input.activeFocus) ? 0.65 : 0.0
         Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
     }
 
@@ -74,7 +76,7 @@ Rectangle {
             Layout.alignment: Qt.AlignVCenter
             name: fieldRoot.leadingIconName
             size: 14
-            color: input.activeFocus ? Theme.accentText : Theme.textMuted
+            color: input.activeFocus ? fieldRoot.focusIconColor : Theme.textMuted
         }
 
         Item {
@@ -95,8 +97,8 @@ Rectangle {
                 selectedTextColor: Theme.textSelectionFg
                 font.family: fieldRoot.monospace ? Theme.monoFamily : Theme.fontFamilyUI
                 font.pixelSize: fieldRoot.fontSize
-                font.hintingPreference: Font.PreferNoHinting
-                font.variableAxes: Theme.fontAxesRegular
+                font.weight: Theme.weightRegular
+                font.hintingPreference: Font.PreferDefaultHinting
                 clip: true
 
                 onTextEdited: fieldRoot.edited(text)

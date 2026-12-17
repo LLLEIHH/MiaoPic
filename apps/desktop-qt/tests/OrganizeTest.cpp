@@ -337,6 +337,17 @@ void OrganizeTest::folderTreeIncrementalSignalsBatchFiltersAndInPlacePatching() 
     };
     tree.setTreeFromJson(initialTree);
     QCOMPARE(tree.rowCount(), 2);
+    const QVariantList flat = tree.allFoldersFlat();
+    QCOMPARE(flat.size(), 4);
+    QCOMPARE(flat.at(0).toMap().value(QStringLiteral("id")).toString(), QStringLiteral("f1"));
+    QCOMPARE(flat.at(0).toMap().value(QStringLiteral("parentId")).toString(), QString());
+    QCOMPARE(flat.at(0).toMap().value(QStringLiteral("hasChildren")).toBool(), true);
+    QCOMPARE(flat.at(1).toMap().value(QStringLiteral("id")).toString(), QStringLiteral("f1a"));
+    QCOMPARE(flat.at(1).toMap().value(QStringLiteral("parentId")).toString(), QStringLiteral("f1"));
+    QCOMPARE(flat.at(1).toMap().value(QStringLiteral("hasChildren")).toBool(), false);
+    QCOMPARE(flat.at(3).toMap().value(QStringLiteral("id")).toString(), QStringLiteral("f2"));
+    QCOMPARE(flat.at(3).toMap().value(QStringLiteral("parentId")).toString(), QString());
+    QCOMPARE(flat.at(3).toMap().value(QStringLiteral("hasChildren")).toBool(), false);
 
     QSignalSpy resetSpy(&tree, &QAbstractItemModel::modelReset);
     QSignalSpy insSpy(&tree, &QAbstractItemModel::rowsInserted);

@@ -198,10 +198,11 @@ Item {
                         spacing: 4
                         TextInput {
                             id: inlineTitleInput
-                            Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.preferredWidth: 0
+                            Layout.fillWidth: true; Layout.fillHeight: true; Layout.minimumWidth: 0; Layout.preferredWidth: 0
+                            verticalAlignment: TextInput.AlignVCenter
                             readOnly: !inspectorRoot.hasDetail || LibraryController.readOnly; selectByMouse: true
                             color: Theme.textPrimary; selectionColor: Theme.textSelectionBg; selectedTextColor: Theme.textSelectionFg
-                            font.family: Theme.fontSans; font.pixelSize: Theme.fontSizeMd; font.variableAxes: Theme.fontAxesEmphasis; clip: true
+                            font.family: Theme.fontSans; font.pixelSize: Theme.fontSizeMd; font.weight: Theme.weightEmphasis; font.hintingPreference: Font.PreferDefaultHinting; clip: true
                             Binding {
                                 target: inlineTitleInput; property: "text"
                                 value: inspectorRoot.hasDetail ? String(inspectorRoot.detail.fileName)
@@ -325,7 +326,7 @@ Item {
             }
 
             Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.borderSubtle }
-            InspectorFolders { visible: inspectorRoot.hasDetail; assetId: inspectorRoot.detailId; folders: inspectorRoot.detailFolders; readOnly: LibraryController.readOnly }
+            InspectorFolders { visible: inspectorRoot.hasDetail; assetId: inspectorRoot.detailId; folders: inspectorRoot.detailFolders; readOnly: LibraryController.readOnly; inspectorItem: inspectorRoot }
             TagEditor { visible: inspectorRoot.hasDetail; assetId: inspectorRoot.detailId; tags: inspectorRoot.detailTags; readOnly: LibraryController.readOnly }
             NoteEditor { visible: inspectorRoot.hasDetail; assetId: inspectorRoot.detailId; noteText: inspectorRoot.hasDetail && inspectorRoot.detail.note ? String(inspectorRoot.detail.note) : ""; readOnly: LibraryController.readOnly }
             Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.borderSubtle }
@@ -367,7 +368,7 @@ Item {
                             Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.preferredWidth: 0; Layout.alignment: Qt.AlignTop
                             readOnly: true; selectByMouse: true; wrapMode: TextEdit.WrapAtWordBoundaryOrAnywhere
                             text: String(extRow.modelData.v); color: Theme.textSecondary; selectionColor: Theme.textSelectionBg; selectedTextColor: Theme.textSelectionFg
-                            font.family: Theme.fontMono; font.pixelSize: Theme.fontSizeXs; font.variableAxes: Theme.fontAxesRegular; clip: true
+                            font.family: Theme.fontMono; font.pixelSize: Theme.fontSizeXs; font.weight: Theme.weightRegular; font.hintingPreference: Font.PreferDefaultHinting; clip: true
                         }
                     }
                 }

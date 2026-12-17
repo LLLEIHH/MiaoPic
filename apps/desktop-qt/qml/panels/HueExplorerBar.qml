@@ -58,16 +58,16 @@ Item {
                     Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
                     Behavior on scale { NumberAnimation { duration: 90; easing.type: Easing.OutCubic } }
 
-                    Row {
+                    RowLayout {
                         anchors.centerIn: parent
                         spacing: 4
                         Rectangle {
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: 10; height: 10; radius: 5
+                            Layout.alignment: Qt.AlignVCenter
+                            implicitWidth: 10; implicitHeight: 10; radius: 5
                             color: swItem.chex.length > 0 ? swItem.chex : Theme.accent
                             border.width: 1; border.color: Theme.borderCard
                         }
-                        MText { anchors.verticalCenter: parent.verticalCenter; text: swItem.cname; color: swHover.containsMouse ? Theme.textPrimary : Theme.textBody; fontSize: Theme.fontSizeXs }
+                        MText { Layout.alignment: Qt.AlignVCenter; text: swItem.cname; color: swHover.containsMouse ? Theme.textPrimary : Theme.textBody; fontSize: Theme.fontSizeXs }
                     }
 
                     MouseArea {

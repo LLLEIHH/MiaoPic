@@ -6,7 +6,7 @@
       1. cargo build --release -p miaopic-ffi -p miaopic-plugin-sidecar -p miaopic-installer
       2. cmake --preset windows-msvc-release && cmake --build --preset windows-msvc-release --target MiaoPic
       3. windeployqt 最小 Qt 6 Quick 运行时裁剪 + 按需 QML 模块部署（含 QtQuick.Shapes / Qt6Svg）+ 隔离 qt.conf
-      4. 打包思源黑体可变字体（Noto Sans SC VF，剔除未使用的旧 MiSansVF）、图标与官方插件清单
+      4. 打包更纱黑体 UI 简体中文（Sarasa UI SC Regular + SemiBold）、图标与官方插件清单
       5. 调用 miaopic-installer.exe --pack 生成单文件 MiaoPic-Setup-win-x64.exe
 #>
 [CmdletBinding()]
@@ -309,24 +309,27 @@ Invoke-Step "准备部署目录并复制核心程序与外部资源" {
     }
     Copy-Item -Path $officialPluginsSrc -Destination (Join-Path $StageDir "plugins-official") -Recurse -Force
 
-    # 仅部署 v3 运行期实际使用的思源黑体可变字体（优先 Subset 裁剪版，其次完整 NotoSansSC VF）及 OFL 许可证，
-    # 剔除不再使用的旧版 MiSansVF.ttf 以大幅压缩安装包体积
+    # 仅部署 v3 运行期核心使用的更纱黑体 UI 简体中文（Sarasa UI SC Regular + SemiBold）及 OFL 许可证
     $srcFontsDir = Join-Path $V3Root "assets\fonts"
+    $srcSarasaDir = Join-Path $srcFontsDir "Sarasa UI"
     $dstFonts = Join-Path $StageDir "assets\fonts"
-    New-Item -ItemType Directory -Force -Path $dstFonts | Out-Null
-    $notoFont = Get-ChildItem -Path $srcFontsDir -Filter "*Noto*Subset*.ttf" -File -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($null -eq $notoFont) {
-        $notoFont = Get-ChildItem -Path $srcFontsDir -Filter "*Noto*.ttf" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+    $dstSarasa = Join-Path $dstFonts "Sarasa UI"
+    New-Item -ItemType Directory -Force -Path $dstSarasa | Out-Null
+    $requiredSarasaFonts = @("SarasaUiSC-Regular.ttf", "SarasaUiSC-SemiBold.ttf")
+    $totalFontBytes = 0L
+    foreach ($fontName in $requiredSarasaFonts) {
+        $fontPath = Join-Path $srcSarasaDir $fontName
+        if (-not (Test-Path -LiteralPath $fontPath)) {
+            throw "未在 $srcSarasaDir 中找到必需的内置字体文件：$fontName"
+        }
+        Copy-Item -Path $fontPath -Destination (Join-Path $dstSarasa $fontName) -Force
+        $totalFontBytes += (Get-Item -LiteralPath $fontPath).Length
     }
-    if ($null -eq $notoFont) {
-        throw "未在 $srcFontsDir 中找到 Noto Sans SC 可变字体文件（*Noto*.ttf）！"
-    }
-    Copy-Item -Path $notoFont.FullName -Destination (Join-Path $dstFonts $notoFont.Name) -Force
     $oflFile = Join-Path $srcFontsDir "OFL.txt"
     if (Test-Path $oflFile) {
         Copy-Item -Path $oflFile -Destination (Join-Path $dstFonts "OFL.txt") -Force
     }
-    Write-Host ("  已打包内置字体: {0} ({1:N2} MB)" -f $notoFont.Name, ($notoFont.Length / 1MB))
+    Write-Host ("  已打包内置字体: {0} ({1:N2} MB)" -f ($requiredSarasaFonts -join ", "), ($totalFontBytes / 1MB))
 
     $dstIcons = Join-Path $StageDir "assets\icons"
     New-Item -ItemType Directory -Force -Path $dstIcons | Out-Null

@@ -53,29 +53,23 @@ void BoardTest::bundledFontWeightGlyphConsistency() {
     auto* guiApp = qobject_cast<QGuiApplication*>(QCoreApplication::instance());
     QVERIFY(guiApp != nullptr);
     const miaopic::FontLoadSummary fonts = miaopic::FontLoader::installApplicationFonts(*guiApp);
-    QVERIFY2(fonts.usingBundledPrimary, "Bundled Noto Sans SC VF must load");
-    QCOMPARE(fonts.uiFamily, QStringLiteral("MiaoPic Sans"));
+    QVERIFY2(fonts.usingBundledPrimary, "Bundled Sarasa UI SC must load");
+    QCOMPARE(fonts.uiFamily, QStringLiteral("Sarasa UI SC"));
 
     const QString sample = QStringLiteral("极细纤细细体常规中等半粗粗体特粗黑体0123456789");
-    QList<quint32> baselineGids;
-    for (const int w : {100, 200, 300, 400, 450, 500, 580, 600, 610, 700, 800, 900}) {
+    for (const QFont::Weight w : {QFont::ExtraLight, QFont::Light, QFont::Normal, QFont::DemiBold, QFont::Bold}) {
         QFont f;
         f.setFamily(fonts.uiFamily);
         f.setPixelSize(12);
-        f.setHintingPreference(QFont::PreferVerticalHinting);
-        f.setVariableAxis(QFont::Tag("wght"), static_cast<float>(w));
+        f.setWeight(w);
+        f.setHintingPreference(QFont::PreferDefaultHinting);
         const QRawFont raw = QRawFont::fromFont(f);
         QVERIFY(raw.isValid());
-        QCOMPARE(raw.familyName(), QStringLiteral("MiaoPic Sans"));
+        QCOMPARE(raw.familyName(), QStringLiteral("Sarasa UI SC"));
         const QList<quint32> gids = raw.glyphIndexesForString(sample);
         QCOMPARE(gids.size(), sample.size());
         for (const quint32 gid : gids) {
             QVERIFY(gid != 0);
-        }
-        if (baselineGids.isEmpty()) {
-            baselineGids = gids;
-        } else {
-            QCOMPARE(gids, baselineGids);
         }
     }
 }

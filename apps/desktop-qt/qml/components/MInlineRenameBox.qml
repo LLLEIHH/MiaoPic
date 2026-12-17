@@ -56,7 +56,8 @@ Rectangle {
         selectedTextColor: Theme.textSelectionFg
         font.family: Theme.fontFamily
         font.pixelSize: Theme.fontSizeMd
-        font.variableAxes: Theme.fontAxesRegular
+        font.weight: Theme.weightRegular
+        font.hintingPreference: Font.PreferDefaultHinting
         clip: true
 
         Keys.onReturnPressed: boxRoot.commit()

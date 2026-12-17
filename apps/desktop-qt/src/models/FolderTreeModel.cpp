@@ -117,7 +117,7 @@ QVariantList FolderTreeModel::allFoldersFlat() const {
     if (m_flatFoldersDirty) {
         m_cachedFlatFolders.clear();
         m_cachedFlatFolders.reserve(m_totalFolders);
-        appendFlat(m_roots, 0, m_cachedFlatFolders);
+        appendFlat(m_roots, QString(), 0, m_cachedFlatFolders);
         m_flatFoldersDirty = false;
     }
     return m_cachedFlatFolders;
@@ -174,17 +174,19 @@ int FolderTreeModel::inlineDraftRowIndex() const noexcept {
     return -1;
 }
 
-void FolderTreeModel::appendFlat(const QVector<FolderTreeNode>& nodes, int depth,
-                                 QVariantList& out) {
+void FolderTreeModel::appendFlat(const QVector<FolderTreeNode>& nodes, const QString& parentId,
+                                 int depth, QVariantList& out) {
     for (const FolderTreeNode& n : nodes) {
         out.append(QVariantMap{
             {QStringLiteral("id"), n.id},
+            {QStringLiteral("parentId"), parentId},
             {QStringLiteral("name"), n.name},
             {QStringLiteral("color"), n.color},
             {QStringLiteral("depth"), depth},
             {QStringLiteral("totalCount"), n.totalCount},
+            {QStringLiteral("hasChildren"), !n.children.isEmpty()},
         });
-        appendFlat(n.children, depth + 1, out);
+        appendFlat(n.children, n.id, depth + 1, out);
     }
 }
 

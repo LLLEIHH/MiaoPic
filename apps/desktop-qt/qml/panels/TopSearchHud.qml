@@ -95,16 +95,16 @@ Item {
         Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
         Behavior on scale { NumberAnimation { duration: 95; easing.type: Easing.OutCubic } }
 
-        Row {
+        RowLayout {
             anchors.centerIn: parent; spacing: 4
             MIcon {
-                anchors.verticalCenter: parent.verticalCenter
+                Layout.alignment: Qt.AlignVCenter
                 name: chipBtn.iconName; size: 16
                 color: chipBtn.active ? Theme.accentText : (chipMouse.containsMouse ? (chipBtn.iconName === "command" ? Theme.accentText : Theme.textPrimary) : Theme.textSecondary)
             }
             MText {
                 visible: chipBtn.badgeCount > 0
-                anchors.verticalCenter: parent.verticalCenter
+                Layout.alignment: Qt.AlignVCenter
                 text: String(chipBtn.badgeCount)
                 color: Theme.accentText; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis
             }

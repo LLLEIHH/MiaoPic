@@ -43,6 +43,7 @@ Rectangle {
 
         Rectangle {
             visible: pill.dotColor.a > 0
+            Layout.alignment: Qt.AlignVCenter
             implicitWidth: 7
             implicitHeight: 7
             radius: 4
@@ -51,12 +52,14 @@ Rectangle {
 
         MText {
             visible: pill.prefix.length > 0
+            Layout.alignment: Qt.AlignVCenter
             text: pill.prefix
             color: Theme.textMuted
             fontSize: Theme.fontSizeXs
         }
 
         MText {
+            Layout.alignment: Qt.AlignVCenter
             text: pill.label
             color: pill.active ? Theme.accentText : Theme.textBody
             fontSize: Theme.fontSizeXs
@@ -65,6 +68,7 @@ Rectangle {
 
         MText {
             visible: pill.removable
+            Layout.alignment: Qt.AlignVCenter
             text: "×"
             color: removeMouse.containsMouse ? Theme.textPrimary : Theme.textMuted
             fontSize: Theme.fontSizeXs

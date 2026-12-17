@@ -88,6 +88,7 @@ Item {
         spacing: 8
 
         Rectangle {
+            Layout.alignment: Qt.AlignVCenter
             implicitWidth: 7
             implicitHeight: 7
             radius: 4
@@ -96,6 +97,7 @@ Item {
 
         MText {
             Layout.fillWidth: true
+            Layout.alignment: Qt.AlignVCenter
             text: noticeRoot.message
             color: Theme.textPrimary
             fontSize: Theme.fontSizeSm

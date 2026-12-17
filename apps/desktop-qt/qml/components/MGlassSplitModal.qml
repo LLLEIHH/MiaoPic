@@ -158,6 +158,7 @@ Item {
 
                                 Rectangle {
                                     visible: modal.sidebarIcon.length > 0
+                                    Layout.alignment: Qt.AlignVCenter
                                     implicitWidth: 26
                                     implicitHeight: 26
                                     radius: 7
@@ -174,6 +175,7 @@ Item {
 
                                 MText {
                                     Layout.fillWidth: true
+                                    Layout.alignment: Qt.AlignVCenter
                                     text: modal.sidebarTitle
                                     color: Theme.textPrimary
                                     fontSize: Theme.fontSizeMd

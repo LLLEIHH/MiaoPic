@@ -75,12 +75,6 @@ add_library(miaopic_providers STATIC
     src/rendering/HdrViewportWindow.cpp
     src/rendering/SGBoardGridMaterial.h
     src/rendering/SGBoardGridMaterial.cpp
-    src/rendering/CrispGlyphAtlas.h
-    src/rendering/CrispGlyphAtlas.cpp
-    src/rendering/SGCrispTextMaterial.h
-    src/rendering/SGCrispTextMaterial.cpp
-    src/rendering/CrispTextLayout.h
-    src/rendering/CrispTextLayout.cpp
 )
 
 target_include_directories(miaopic_providers PUBLIC
@@ -190,6 +184,7 @@ set(_qml_panels
     qml/panels/MultiSelectBar.qml
     qml/panels/FloatingInspector.qml
     qml/panels/InspectorFolders.qml
+    qml/panels/FolderPickerPopup.qml
     qml/panels/InspectorTransferBar.qml
     qml/panels/InspectorPluginPanel.qml
     qml/panels/PluginActionDialog.qml
@@ -328,8 +323,6 @@ qt_add_qml_module(miaopic_controllers
         src/items/TiledImageItem.cpp
         src/items/AnimatedImageItem.h
         src/items/AnimatedImageItem.cpp
-        src/items/CrispTextItem.h
-        src/items/CrispTextItem.cpp
     QML_FILES
         qml/Main.qml
         qml/theme/Theme.qml
@@ -349,8 +342,6 @@ qt_add_shaders(miaopic_controllers "miaopic_glyph_shaders"
         shaders/hdr_image.frag
         shaders/board_bg.vert
         shaders/board_bg.frag
-        shaders/crisp_text.vert
-        shaders/crisp_text.frag
 )
 
 # 编译 QML ShaderEffect 专用单通道 SDF 圆角裁切、严格蒙版、图标着色与玻璃高光着色器

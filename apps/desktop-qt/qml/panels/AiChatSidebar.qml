@@ -33,8 +33,9 @@ Item {
             Layout.fillWidth: true
             spacing: 6
 
-            MIcon { name: "smart"; size: 16; color: Theme.accentText }
+            MIcon { Layout.alignment: Qt.AlignVCenter; name: "smart"; size: 16; color: Theme.accentText }
             MText {
+                Layout.alignment: Qt.AlignVCenter
                 text: "AI 助手"
                 color: Theme.textEmphasis
                 fontSize: Theme.fontSizeMd
@@ -43,18 +44,21 @@ Item {
                 elideRight: true
             }
             MButton {
+                Layout.alignment: Qt.AlignVCenter
                 text: "+ 新对话"
                 compact: true
                 onClicked: AiMcpController.createChatSession("新对话")
             }
             MIconButton {
+                Layout.alignment: Qt.AlignVCenter
                 iconName: "settings"
-                iconSize: 15
+                iconSize: 14
                 buttonSize: 26
                 tooltipText: "AI 设置"
                 onClicked: sidebarRoot.requestOpenAiSettings()
             }
             MIconButton {
+                Layout.alignment: Qt.AlignVCenter
                 iconName: "close"
                 iconSize: 14
                 buttonSize: 26
@@ -237,8 +241,9 @@ Item {
                         Layout.fillWidth: true
                         text: String(msgBubble.modelData.content || "")
                         color: Theme.textPrimary
-                        font.family: Theme.fontUi
+                        font.family: Theme.fontFamilyUI
                         font.pixelSize: Theme.fontSizeSm
+                        font.hintingPreference: Font.PreferDefaultHinting
                         wrapMode: TextEdit.Wrap
                         readOnly: true
                         selectByMouse: true

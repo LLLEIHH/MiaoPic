@@ -63,6 +63,7 @@ Item {
 
             Item {
                 id: dotWrap
+                Layout.alignment: Qt.AlignVCenter
                 implicitWidth: 11
                 implicitHeight: 11
 
@@ -93,6 +94,7 @@ Item {
 
             MText {
                 Layout.fillWidth: true
+                Layout.alignment: Qt.AlignVCenter
                 text: toast.message
                 color: Theme.textPrimary
                 fontSize: Theme.fontSizeSm

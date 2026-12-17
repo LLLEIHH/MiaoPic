@@ -318,44 +318,51 @@ MGlassSplitModal {
                 MIcon {
                     Layout.alignment: Qt.AlignVCenter
                     name: "command"
-                    size: 15
+                    size: 16
                     color: Theme.accentText
                 }
 
-                TextInput {
-                    id: searchField
+                Item {
                     Layout.fillWidth: true
-                    Layout.alignment: Qt.AlignVCenter
-                    selectByMouse: true
-                    color: Theme.textPrimary
-                    selectionColor: Theme.textSelectionBg
-                    selectedTextColor: Theme.textSelectionFg
-                    font.family: Theme.fontSans
-                    font.pixelSize: Theme.fontSizeMd
-                    font.variableAxes: Theme.fontAxesRegular
-                    clip: true
-                    Binding {
-                        target: searchField
-                        property: "text"
-                        value: palRoot.query
-                        when: !searchField.activeFocus
-                        restoreMode: Binding.RestoreNone
+                    Layout.fillHeight: true
+
+                    TextInput {
+                        id: searchField
+                        anchors.fill: parent
+                        verticalAlignment: TextInput.AlignVCenter
+                        selectByMouse: true
+                        color: Theme.textPrimary
+                        selectionColor: Theme.textSelectionBg
+                        selectedTextColor: Theme.textSelectionFg
+                        font.family: Theme.fontSans
+                        font.pixelSize: Theme.fontSizeMd
+                        font.weight: Theme.weightRegular
+                        font.hintingPreference: Font.PreferDefaultHinting
+                        clip: true
+                        Binding {
+                            target: searchField
+                            property: "text"
+                            value: palRoot.query
+                            when: !searchField.activeFocus
+                            restoreMode: Binding.RestoreNone
+                        }
+                        onTextEdited: { palRoot.query = text; palRoot.activeIdx = 0 }
+                        Keys.onUpPressed: if (palRoot.items.length > 0) palRoot.activeIdx = (palRoot.activeIdx - 1 + palRoot.items.length) % palRoot.items.length
+                        Keys.onDownPressed: if (palRoot.items.length > 0) palRoot.activeIdx = (palRoot.activeIdx + 1) % palRoot.items.length
+                        Keys.onReturnPressed: if (palRoot.activeIdx >= 0 && palRoot.activeIdx < palRoot.items.length) palRoot.executeItem(palRoot.items[palRoot.activeIdx])
+                        Keys.onEscapePressed: palRoot.closePalette()
                     }
-                    onTextEdited: { palRoot.query = text; palRoot.activeIdx = 0 }
-                    Keys.onUpPressed: if (palRoot.items.length > 0) palRoot.activeIdx = (palRoot.activeIdx - 1 + palRoot.items.length) % palRoot.items.length
-                    Keys.onDownPressed: if (palRoot.items.length > 0) palRoot.activeIdx = (palRoot.activeIdx + 1) % palRoot.items.length
-                    Keys.onReturnPressed: if (palRoot.activeIdx >= 0 && palRoot.activeIdx < palRoot.items.length) palRoot.executeItem(palRoot.items[palRoot.activeIdx])
-                    Keys.onEscapePressed: palRoot.closePalette()
 
                     MText {
-                        anchors.verticalCenter: parent.verticalCenter
+                        anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter }
                         visible: searchField.text.length === 0
                         text: "搜索文件夹、标签、白板或命令..."
                         color: Theme.textMuted; fontSize: Theme.fontSizeXs
+                        elideRight: true
                     }
                 }
 
-                MText { text: "↑↓ · ↵"; color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontFamily: Theme.fontMono }
+                MText { Layout.alignment: Qt.AlignVCenter; text: "↑↓ · ↵"; color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontFamily: Theme.fontMono }
             }
         }
 
@@ -404,8 +411,9 @@ MGlassSplitModal {
                             spacing: 10
 
                             MIcon {
+                                Layout.alignment: Qt.AlignVCenter
                                 name: String(rowItem.modelData.icon || "command")
-                                size: 15
+                                size: 16
                                 color: rowItem.isCurrent ? Theme.accentText : Theme.textSecondary
                             }
 

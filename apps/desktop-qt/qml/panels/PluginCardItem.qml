@@ -355,12 +355,14 @@ Rectangle {
                     Layout.alignment: Qt.AlignRight
                     spacing: 4
                     MText {
+                        Layout.alignment: Qt.AlignVCenter
                         text: Theme.isDark ? ("v" + pCard.pVersion) : pCard.categoryHint
                         color: Theme.textMuted
                         fontSize: Theme.fontSizeXs
                         fontFamily: Theme.isDark ? Theme.fontMono : Theme.fontFamilyUI
                     }
                     MIcon {
+                        Layout.alignment: Qt.AlignVCenter
                         name: "chevron-down"
                         size: 12
                         color: Theme.textMuted

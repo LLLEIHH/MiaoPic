@@ -237,6 +237,7 @@ ColumnLayout {
             spacing: 8
 
             MIcon {
+                Layout.alignment: Qt.AlignVCenter
                 name: "keyboard"
                 size: 14
                 color: Theme.accentText
@@ -244,6 +245,7 @@ ColumnLayout {
             MText {
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
+                Layout.alignment: Qt.AlignVCenter
                 readonly property var recDef: ShortcutRegistry.findDefinition(shortcutsTab.recordingId)
                 text: "正在录制「" + (recDef ? String(recDef.title) : "") + "」— 请按下新快捷键，按 Esc 取消"
                 color: Theme.textPrimary

@@ -7,7 +7,7 @@
     3. 清空 QT_* / 开发环境变量并将 PATH 收敛为纯系统路径，运行已安装的 MiaoPic.exe --health-check --require-bundled-fonts：
        - 验证 Qt 6 Quick + QML（含 QtQuick.Shapes / Qt6Svg）+ RHI 正常加载（依赖隔离 qt.conf，不接触宿主机 Qt SDK）
        - 验证 Rust miaopic_ffi.dll 异步引擎正常心跳
-       - 验证内置思源黑体可变字体自安装目录 assets/fonts/ 加载成功
+       - 验证内置更纱黑体 UI 简体中文（Sarasa UI SC）自安装目录 assets/fonts/Sarasa UI/ 加载成功
     4. 校验 HKCU Uninstall 注册表项字段完整（DisplayVersion=3.0.0）。
     5. 运行 Uninstall MiaoPic.exe --silent-uninstall 卸载并验证注册表项与安装目录零残留。
 #>
@@ -86,12 +86,11 @@ try {
             throw "安装目录发现违禁或未裁剪文件：$($_.FullName)"
         }
     }
-    $installedNotoFonts = @(Get-ChildItem -Path (Join-Path $installDir "assets\fonts") -Filter "*Noto*.ttf" -File -ErrorAction SilentlyContinue)
-    if ($installedNotoFonts.Count -lt 1) {
-        throw "安装目录缺少内置 Noto Sans SC 可变字体（assets\fonts\*Noto*.ttf）！"
-    }
-    if (Test-Path -LiteralPath (Join-Path $installDir "assets\fonts\MiSansVF.ttf")) {
-        throw "安装目录不应包含已废弃的 MiSansVF.ttf！"
+    foreach ($sarasaFile in @("SarasaUiSC-Regular.ttf", "SarasaUiSC-SemiBold.ttf")) {
+        $sarasaPath = Join-Path $installDir "assets\fonts\Sarasa UI\$sarasaFile"
+        if (-not (Test-Path -LiteralPath $sarasaPath)) {
+            throw "安装目录缺少内置 Sarasa UI SC 字体：$sarasaPath"
+        }
     }
 
     Write-Host "==> [3/5] 校验 HKCU 卸载注册表项（免管理员权限）" -ForegroundColor Cyan
@@ -159,13 +158,13 @@ try {
     if ($appProc.ExitCode -ne 0) {
         throw "洁净环境烟测失败（退出码 $($appProc.ExitCode)）！"
     }
-    if ($stderr -notmatch "bundledNoto=1" -and $stdout -notmatch "bundledNoto=1") {
-        throw "洁净环境烟测未确认加载随包思源黑体可变字体（bundledNoto=1）！"
+    if ($stderr -notmatch "bundledFont=1" -and $stdout -notmatch "bundledFont=1") {
+        throw "洁净环境烟测未确认加载随包 Sarasa UI SC 字体（bundledFont=1）！"
     }
     New-Item -ItemType Directory -Force -Path $smokeDbDir | Out-Null
     $userSentinel = Join-Path $smokeDbDir "user-library-sentinel.txt"
     Set-Content -Path $userSentinel -Value "keep-user-data" -Encoding UTF8
-    Write-Host "  洁净环境启动、Rust 引擎心跳、QML 渲染与思源黑体可变字体加载全部通过！"
+    Write-Host "  洁净环境启动、Rust 引擎心跳、QML 渲染与 Sarasa UI SC 字体加载全部通过！"
 
     Write-Host "==> [5/5] 执行卸载并校验零残留（保留用户素材库）" -ForegroundColor Cyan
     $uninstProc = Start-Process -FilePath $uninstallerExe -ArgumentList @("--silent-uninstall", "`"$installDir`"") -Wait -PassThru

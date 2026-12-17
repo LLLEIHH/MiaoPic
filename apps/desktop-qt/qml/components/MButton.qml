@@ -14,6 +14,10 @@ Button {
 
     implicitHeight: control.compact ? Theme.controlHeightSm : Theme.controlHeight
     implicitWidth: Math.max(contentText.implicitWidth + (control.compact ? 16 : 22), 32)
+    topPadding: 0
+    bottomPadding: 0
+    leftPadding: control.compact ? 8 : 11
+    rightPadding: control.compact ? 8 : 11
     hoverEnabled: true
     focusPolicy: Qt.NoFocus
     scale: (control.down && control.enabled) ? 0.975 : 1.0

@@ -78,31 +78,38 @@ Item {
             anchors { fill: parent; leftMargin: 10; rightMargin: 10 }
             spacing: 6
 
-            TextInput {
-                id: batchTagInput
+            Item {
                 visible: barRoot.tagInputOpen
                 Layout.fillWidth: true
-                Layout.alignment: Qt.AlignVCenter
-                selectByMouse: true
-                color: Theme.textBody
-                selectionColor: Theme.textSelectionBg
-                selectedTextColor: Theme.textSelectionFg
-                font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontSizeXs
-                font.variableAxes: Theme.fontAxesRegular
-                clip: true
-                onAccepted: {
-                    const names = text.split(/[,，]/).map((s) => s.trim()).filter((s) => s.length > 0)
-                    if (names.length > 0) OrganizeController.addTags(barRoot.selectedAssetIds, names)
-                    text = ""
-                    barRoot.activeSubbar = ""
+                Layout.fillHeight: true
+
+                TextInput {
+                    id: batchTagInput
+                    anchors.fill: parent
+                    verticalAlignment: TextInput.AlignVCenter
+                    selectByMouse: true
+                    color: Theme.textBody
+                    selectionColor: Theme.textSelectionBg
+                    selectedTextColor: Theme.textSelectionFg
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontSizeXs
+                    font.weight: Theme.weightRegular
+                    font.hintingPreference: Font.PreferDefaultHinting
+                    clip: true
+                    onAccepted: {
+                        const names = text.split(/[,，]/).map((s) => s.trim()).filter((s) => s.length > 0)
+                        if (names.length > 0) OrganizeController.addTags(barRoot.selectedAssetIds, names)
+                        text = ""
+                        barRoot.activeSubbar = ""
+                    }
                 }
 
                 MText {
-                    anchors.verticalCenter: parent.verticalCenter
+                    anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter }
                     visible: batchTagInput.text.length === 0
                     text: "输入标签（逗号分隔），回车添加..."
                     color: Theme.textMuted; fontSize: Theme.fontSizeXs
+                    elideRight: true
                 }
             }
 

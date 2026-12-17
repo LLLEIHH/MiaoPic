@@ -229,6 +229,7 @@ Rectangle {
 
         // 作用域胶囊（A/ 全局库 · ./ 仅当前层 · B/ 白板）
         MPill {
+            Layout.alignment: Qt.AlignVCenter
             visible: bar.scopeRaw.length > 0
             prefix: "域"
             label: bar.scopeRaw === "A/" ? "全局库" : (bar.scopeRaw === "./" ? "仅当前层" : "白板")
@@ -240,6 +241,7 @@ Rectangle {
         // 已提交胶囊（由 Rust 词法器单一真源产出：支持色点预览与琥珀色语法降级提示）
         Row {
             id: tokenRow
+            Layout.alignment: Qt.AlignVCenter
             spacing: 4
             visible: bar.committedTokens.length > 0
 
@@ -308,21 +310,77 @@ Rectangle {
         }
 
         // 活跃 TextInput 永远不被卸载，杜绝中文 IME 与键盘输入焦点丢失
-        TextInput {
-            id: input
+        Item {
             Layout.fillWidth: true
-            Layout.alignment: Qt.AlignVCenter
-            selectByMouse: true
-            color: Theme.textBody
-            selectionColor: Theme.textSelectionBg
-            selectedTextColor: Theme.textSelectionFg
-            font.family: Theme.fontFamily
-            font.pixelSize: Theme.fontSizeMd
-            font.variableAxes: Theme.fontAxesRegular
-            clip: true
+            Layout.fillHeight: true
+
+            TextInput {
+                id: input
+                anchors.fill: parent
+                verticalAlignment: TextInput.AlignVCenter
+                selectByMouse: true
+                color: Theme.textBody
+                selectionColor: Theme.textSelectionBg
+                selectedTextColor: Theme.textSelectionFg
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontSizeMd
+                font.weight: Theme.weightRegular
+                font.hintingPreference: Font.PreferDefaultHinting
+                clip: true
+
+                onTextEdited: {
+                    if (input.preeditText.length > 0) {
+                        return
+                    }
+                    if (input.text.endsWith(" ") && !bar.hasUnclosedQuote(input.text.trim())) {
+                        bar.commitCurrent(false)
+                    } else {
+                        bar.scheduleLiveSearch(false)
+                    }
+                }
+
+                Keys.onSpacePressed: (event) => {
+                    if (input.preeditText.length === 0
+                        && input.text.trim().length > 0
+                        && !bar.hasUnclosedQuote(input.text.trim())) {
+                        bar.commitCurrent(false)
+                        event.accepted = true
+                    }
+                }
+
+                Keys.onPressed: (event) => {
+                    if (event.key === Qt.Key_Backspace && input.text.length === 0 && input.preeditText.length === 0) {
+                        if (bar.committedTokens.length > 0) {
+                            const list = bar.committedTokens.slice()
+                            const last = list.pop()
+                            bar.committedTokens = list
+                            input.text = String(last.raw || "")
+                            input.cursorPosition = input.text.length
+                            bar.scheduleLiveSearch(false)
+                            event.accepted = true
+                        } else if (bar.scopeRaw.length > 0) {
+                            bar.clearScope()
+                            event.accepted = true
+                        }
+                    } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                        if (input.preeditText.length === 0) {
+                            bar.commitCurrent(true)
+                            const q = bar.fullQueryText()
+                            bar.submitted(q)
+                            input.focus = false
+                            AppShellController.requestCanvasFocus()
+                            event.accepted = true
+                        }
+                    } else if (event.key === Qt.Key_Escape) {
+                        input.focus = false
+                        AppShellController.requestCanvasFocus()
+                        event.accepted = true
+                    }
+                }
+            }
 
             MText {
-                anchors.verticalCenter: parent.verticalCenter
+                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter }
                 visible: input.text.length === 0 && input.preeditText.length === 0
                     && bar.committedTokens.length === 0 && bar.scopeRaw.length === 0
                 text: "搜索素材或筛选条件（如 W+2000 C=暖黄 F=PNG）…"
@@ -330,62 +388,12 @@ Rectangle {
                 fontSize: Theme.fontSizeXs
                 fontWeight: Theme.weightRegular
                 elideRight: true
-                width: parent.width
-            }
-
-            onTextEdited: {
-                if (input.preeditText.length > 0) {
-                    return
-                }
-                if (input.text.endsWith(" ") && !bar.hasUnclosedQuote(input.text.trim())) {
-                    bar.commitCurrent(false)
-                } else {
-                    bar.scheduleLiveSearch(false)
-                }
-            }
-
-            Keys.onSpacePressed: (event) => {
-                if (input.preeditText.length === 0
-                    && input.text.trim().length > 0
-                    && !bar.hasUnclosedQuote(input.text.trim())) {
-                    bar.commitCurrent(false)
-                    event.accepted = true
-                }
-            }
-
-            Keys.onPressed: (event) => {
-                if (event.key === Qt.Key_Backspace && input.text.length === 0 && input.preeditText.length === 0) {
-                    if (bar.committedTokens.length > 0) {
-                        const list = bar.committedTokens.slice()
-                        const last = list.pop()
-                        bar.committedTokens = list
-                        input.text = String(last.raw || "")
-                        input.cursorPosition = input.text.length
-                        bar.scheduleLiveSearch(false)
-                        event.accepted = true
-                    } else if (bar.scopeRaw.length > 0) {
-                        bar.clearScope()
-                        event.accepted = true
-                    }
-                } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-                    if (input.preeditText.length === 0) {
-                        bar.commitCurrent(true)
-                        const q = bar.fullQueryText()
-                        bar.submitted(q)
-                        input.focus = false
-                        AppShellController.requestCanvasFocus()
-                        event.accepted = true
-                    }
-                } else if (event.key === Qt.Key_Escape) {
-                    input.focus = false
-                    AppShellController.requestCanvasFocus()
-                    event.accepted = true
-                }
             }
         }
 
         // 快捷键提示胶囊
         Rectangle {
+            Layout.alignment: Qt.AlignVCenter
             visible: !bar.hasQuery && !input.activeFocus
             implicitWidth: kbdLbl.implicitWidth + 8
             implicitHeight: 18
@@ -404,6 +412,7 @@ Rectangle {
         }
 
         MIconButton {
+            Layout.alignment: Qt.AlignVCenter
             visible: bar.hasQuery && LibraryController.libraryOpen && !LibraryController.readOnly
             iconName: "smart"
             tooltipText: "存为智能文件夹"
@@ -412,6 +421,7 @@ Rectangle {
         }
 
         MIconButton {
+            Layout.alignment: Qt.AlignVCenter
             visible: bar.hasQuery
             iconText: "✕"
             tooltipText: "清空搜索"

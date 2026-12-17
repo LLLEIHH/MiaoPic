@@ -147,7 +147,7 @@ QtObject {
         ? ["#24242A", "#2E2E36", "#3A3A44", "#484854", "#585866", "#6A6A7A", "#7E7E90", "#9494A6"]
         : ["#DCDCE2", "#CFCFD8", "#C0C0CC", "#B0B0BE", "#9E9EAE", "#8C8C9E", "#78788A", "#646476"]
 
-    // 5. 字体系统（思源黑体可变字体 Noto Sans SC VF，SIL OFL 1.1）
+    // 5. 字体系统（更纱黑体 UI 简体中文 Sarasa UI SC，静态全提示 TTF + FreeType 灰度抗锯齿）
     readonly property string fontFamilyUI:    AppShellController.uiFontFamily
     readonly property string fontSans:        fontFamilyUI
     readonly property string fontMono:        AppShellController.monoFontFamily
@@ -188,16 +188,11 @@ QtObject {
     readonly property int fontSizeLg:         16   // L1 主标题（弹窗标题、视图顶栏主名称）
     readonly property int fontSizeXl:         20   // 展示级大号核心数值
 
-    // 思源黑体 VF（Noto Sans SC）两级字重与类 macOS 线性光光学补偿体系：
-    // 配合 CrispTextItem Unhinted R8 图集 + 线性光感知 Gamma 校正（γ=1.45）实现深浅主题等视觉灰度：
-    // 基础级（L3 常规内容 / L4 次要信息）：深色 405（线性光下通透不发胖）/ 浅色 465（饱满锐利）
-    // 强调级（L1 主标题 / L2 局部强调）：深色 565 / 浅色 600，配合四级明度与偶数逻辑字号（12/14/16px）
-    readonly property int weightRegular:      isDark ? 405 : 465
-    readonly property int weightEmphasis:     isDark ? 565 : 600
-
-    // Qt 原生 Text / 输入框同步使用的 Noto Sans SC VF 连续 wght 轴
-    readonly property var fontAxesRegular:    ({ "wght": weightRegular })
-    readonly property var fontAxesEmphasis:   ({ "wght": weightEmphasis })
+    // 更纱黑体 UI 简体中文（Sarasa UI SC）两级静态字重体系：
+    // 常规级（L3 常规内容 / L4 次要信息）：Regular (400) — 字腔通透、小字清晰不发虚
+    // 强调级（L1 主标题 / L2 局部强调）：SemiBold (600) — 层级分明且 12/14px 小字绝不粘连糊块
+    readonly property int weightRegular:      Font.Normal
+    readonly property int weightEmphasis:     Font.DemiBold
 
     // 7. 磨砂与微交互节奏参数（浅色适度提高饱和度，避免发灰发脏）
     readonly property real glassBlurMax:      48
