@@ -96,7 +96,8 @@ Item {
         Behavior on scale { NumberAnimation { duration: 95; easing.type: Easing.OutCubic } }
 
         RowLayout {
-            anchors.centerIn: parent; spacing: 4
+            anchors { horizontalCenter: parent.horizontalCenter; top: parent.top; bottom: parent.bottom }
+            spacing: 4
             MIcon {
                 Layout.alignment: Qt.AlignVCenter
                 name: chipBtn.iconName; size: 16

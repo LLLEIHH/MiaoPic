@@ -59,7 +59,7 @@ Item {
                     Behavior on scale { NumberAnimation { duration: 90; easing.type: Easing.OutCubic } }
 
                     RowLayout {
-                        anchors.centerIn: parent
+                        anchors { horizontalCenter: parent.horizontalCenter; top: parent.top; bottom: parent.bottom }
                         spacing: 4
                         Rectangle {
                             Layout.alignment: Qt.AlignVCenter

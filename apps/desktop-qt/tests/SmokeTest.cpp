@@ -19,11 +19,9 @@ int main(int argc, char* argv[]) {
     QElapsedTimer startupTimer;
     startupTimer.start();
 
-#ifdef Q_OS_WIN
-    if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) {
-        qputenv("QT_QPA_PLATFORM", "windows:fontengine=freetype");
+    if (qEnvironmentVariableIsEmpty("QSG_DISTANCEFIELD_ANTIALIASING")) {
+        qputenv("QSG_DISTANCEFIELD_ANTIALIASING", "gray");
     }
-#endif
 
     QGuiApplication::setHighDpiScaleFactorRoundingPolicy(
         Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
@@ -33,7 +31,7 @@ int main(int argc, char* argv[]) {
     app.setApplicationName(QStringLiteral("MiaoPicSmokeTest"));
     app.setApplicationVersion(QStringLiteral("3.0.0"));
 
-    QQuickWindow::setTextRenderType(QQuickWindow::NativeTextRendering);
+    QQuickWindow::setTextRenderType(QQuickWindow::QtTextRendering);
     QQuickStyle::setStyle(QStringLiteral("Basic"));
 
     const QIcon appIcon = miaopic::AppCoordinator::loadAppIcon();

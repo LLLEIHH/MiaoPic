@@ -57,7 +57,7 @@ Rectangle {
         font.family: Theme.fontFamily
         font.pixelSize: Theme.fontSizeMd
         font.weight: Theme.weightRegular
-        font.hintingPreference: Font.PreferDefaultHinting
+        font.hintingPreference: Font.PreferNoHinting
         clip: true
 
         Keys.onReturnPressed: boxRoot.commit()

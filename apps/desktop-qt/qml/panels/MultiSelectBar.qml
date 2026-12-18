@@ -94,7 +94,7 @@ Item {
                     font.family: Theme.fontFamily
                     font.pixelSize: Theme.fontSizeXs
                     font.weight: Theme.weightRegular
-                    font.hintingPreference: Font.PreferDefaultHinting
+                    font.hintingPreference: Font.PreferNoHinting
                     clip: true
                     onAccepted: {
                         const names = text.split(/[,，]/).map((s) => s.trim()).filter((s) => s.length > 0)

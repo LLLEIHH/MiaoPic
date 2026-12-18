@@ -38,7 +38,7 @@ Rectangle {
 
     RowLayout {
         id: pillRow
-        anchors.centerIn: parent
+        anchors { horizontalCenter: parent.horizontalCenter; top: parent.top; bottom: parent.bottom }
         spacing: 5
 
         Rectangle {

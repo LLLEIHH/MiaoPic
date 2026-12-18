@@ -123,7 +123,8 @@ Item {
 
                         RowLayout {
                             id: modeChipRow
-                            anchors.centerIn: parent; spacing: 5
+                            anchors { horizontalCenter: parent.horizontalCenter; top: parent.top; bottom: parent.bottom }
+                            spacing: 5
                             MIcon { Layout.alignment: Qt.AlignVCenter; name: String(modeChip.modelData.icon); size: 14; color: modeChip.active ? Theme.accentText : (modeHover.containsMouse ? Theme.textPrimary : Theme.textSecondary) }
                             MText { Layout.alignment: Qt.AlignVCenter; text: String(modeChip.modelData.label); color: modeChip.active ? Theme.textPrimary : (modeHover.containsMouse ? Theme.textPrimary : Theme.textSecondary); fontSize: Theme.fontSizeXs; fontWeight: modeChip.active ? Theme.weightEmphasis : Theme.weightRegular }
                         }

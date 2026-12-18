@@ -98,7 +98,7 @@ Rectangle {
                 font.family: fieldRoot.monospace ? Theme.monoFamily : Theme.fontFamilyUI
                 font.pixelSize: fieldRoot.fontSize
                 font.weight: Theme.weightRegular
-                font.hintingPreference: Font.PreferDefaultHinting
+                font.hintingPreference: Font.PreferNoHinting
                 clip: true
 
                 onTextEdited: fieldRoot.edited(text)

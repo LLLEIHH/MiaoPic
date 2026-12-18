@@ -243,7 +243,7 @@ Item {
                         color: Theme.textPrimary
                         font.family: Theme.fontFamilyUI
                         font.pixelSize: Theme.fontSizeSm
-                        font.hintingPreference: Font.PreferDefaultHinting
+                        font.hintingPreference: Font.PreferNoHinting
                         wrapMode: TextEdit.Wrap
                         readOnly: true
                         selectByMouse: true

@@ -350,18 +350,19 @@ private slots:
         QCOMPARE(fontSummary.uiFamily, QStringLiteral("Sarasa UI SC"));
         QVERIFY2((qApp->font().styleStrategy() & QFont::NoSubpixelAntialias) != 0,
                  "Default application font must enforce grayscale antialiasing without RGB subpixel fringing");
+        QCOMPARE(qApp->font().hintingPreference(), QFont::PreferNoHinting);
 
         QFont regular(fontSummary.uiFamily);
         regular.setPixelSize(14);
         regular.setWeight(QFont::Normal);
-        regular.setHintingPreference(QFont::PreferDefaultHinting);
+        regular.setHintingPreference(QFont::PreferNoHinting);
         QCOMPARE(QFontInfo(regular).family(), QStringLiteral("Sarasa UI SC"));
         QCOMPARE(QFontInfo(regular).weight(), int(QFont::Normal));
 
         QFont semiBold(fontSummary.uiFamily);
         semiBold.setPixelSize(14);
         semiBold.setWeight(QFont::DemiBold);
-        semiBold.setHintingPreference(QFont::PreferDefaultHinting);
+        semiBold.setHintingPreference(QFont::PreferNoHinting);
         QCOMPARE(QFontInfo(semiBold).family(), QStringLiteral("Sarasa UI SC"));
         QCOMPARE(QFontInfo(semiBold).weight(), int(QFont::DemiBold));
 

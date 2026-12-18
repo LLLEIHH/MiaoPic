@@ -147,7 +147,7 @@ QtObject {
         ? ["#24242A", "#2E2E36", "#3A3A44", "#484854", "#585866", "#6A6A7A", "#7E7E90", "#9494A6"]
         : ["#DCDCE2", "#CFCFD8", "#C0C0CC", "#B0B0BE", "#9E9EAE", "#8C8C9E", "#78788A", "#646476"]
 
-    // 5. 字体系统（更纱黑体 UI 简体中文 Sarasa UI SC，静态全提示 TTF + FreeType 灰度抗锯齿）
+    // 5. 字体系统（更纱黑体 UI 简体中文 Sarasa UI SC，静态 TTF + Qt Quick 灰度距离场抗锯齿）
     readonly property string fontFamilyUI:    AppShellController.uiFontFamily
     readonly property string fontSans:        fontFamilyUI
     readonly property string fontMono:        AppShellController.monoFontFamily

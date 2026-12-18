@@ -272,7 +272,7 @@ Item {
                 anchors { fill: parent; leftMargin: Math.max(4, Math.round(10 * nodeRoot.canvasZoom)); rightMargin: Math.max(4, Math.round(10 * nodeRoot.canvasZoom)) }
                 verticalAlignment: TextInput.AlignVCenter; selectByMouse: true
                 color: Theme.textEmphasis; selectionColor: Theme.textSelectionBg; selectedTextColor: Theme.textSelectionFg
-                font.family: Theme.fontFamily; font.pixelSize: Math.max(6, Math.min(120, Math.round(Theme.fontSizeMd * nodeRoot.canvasZoom))); font.weight: Theme.weightEmphasis; font.hintingPreference: Font.PreferDefaultHinting
+                font.family: Theme.fontFamily; font.pixelSize: Math.max(6, Math.min(120, Math.round(Theme.fontSizeMd * nodeRoot.canvasZoom))); font.weight: Theme.weightEmphasis; font.hintingPreference: Font.PreferNoHinting
                 onAccepted: nodeRoot.commitEdit()
                 onActiveFocusChanged: if (!activeFocus) nodeRoot.commitEdit()
                 Keys.onEscapePressed: nodeRoot.commitEdit()
@@ -403,7 +403,7 @@ Item {
             color: nodeRoot.effectiveTextColor; selectionColor: Theme.textSelectionBg; selectedTextColor: Theme.textSelectionFg
             font.family: Theme.fontFamily; font.pixelSize: Math.max(6, Math.min(320, Math.round(nodeRoot.textFontSize * nodeRoot.canvasZoom)))
             font.weight: nodeRoot.effectiveTextWeight
-            font.hintingPreference: Font.PreferDefaultHinting
+            font.hintingPreference: Font.PreferNoHinting
             font.italic: nodeRoot.italic; font.underline: nodeRoot.underline
             onActiveFocusChanged: if (!activeFocus) nodeRoot.commitEdit()
             Keys.onEscapePressed: nodeRoot.commitEdit()

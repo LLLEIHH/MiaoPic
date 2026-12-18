@@ -15,13 +15,11 @@ int main(int argc, char* argv[]) {
     QElapsedTimer startupTimer;
     startupTimer.start();
 
-#ifdef Q_OS_WIN
-    // 1. 强制使用 FreeType 字体后端：执行 Sarasa UI SC 内置 TrueType Hinting（v40 灰度微调），
-    //    同时彻底消除 Windows DirectWrite ClearType RGB 亚像素彩边
-    if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) {
-        qputenv("QT_QPA_PLATFORM", "windows:fontengine=freetype");
+    // 1. 强制 Qt Quick 距离场文本采用纯灰度抗锯齿（杜绝 ClearType RGB 亚像素彩边），
+    //    配合 QtTextRendering 在 100%/125%/150%/200% 任意分数 DPI 下消除英文/数字锯齿、重影与细笔划残缺
+    if (qEnvironmentVariableIsEmpty("QSG_DISTANCEFIELD_ANTIALIASING")) {
+        qputenv("QSG_DISTANCEFIELD_ANTIALIASING", "gray");
     }
-#endif
 
     // 2. Windows 多屏异构 DPI 严格 1:1 透传（保持 125% / 150% 精确缩放，不做整数取整）
     QGuiApplication::setHighDpiScaleFactorRoundingPolicy(
@@ -32,8 +30,8 @@ int main(int argc, char* argv[]) {
     app.setApplicationName(QStringLiteral("MiaoPic"));
     app.setApplicationVersion(QStringLiteral("3.0.0"));
 
-    // 3. 全局使用原生光栅化（FreeType 灰度抗锯齿 + TrueType 原生微调），杜绝小号中文 SDF 发糊粘连与彩边
-    QQuickWindow::setTextRenderType(QQuickWindow::NativeTextRendering);
+    // 3. 全局使用 Qt GPU 灰度距离场光栅化（亚像素精确采样，彻底避免 125%/150% DPI 下原生位图线性采样重影与网格微调锯齿）
+    QQuickWindow::setTextRenderType(QQuickWindow::QtTextRendering);
 
     const QIcon appIcon = miaopic::AppCoordinator::loadAppIcon();
     if (!appIcon.isNull()) {

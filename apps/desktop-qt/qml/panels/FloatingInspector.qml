@@ -202,7 +202,7 @@ Item {
                             verticalAlignment: TextInput.AlignVCenter
                             readOnly: !inspectorRoot.hasDetail || LibraryController.readOnly; selectByMouse: true
                             color: Theme.textPrimary; selectionColor: Theme.textSelectionBg; selectedTextColor: Theme.textSelectionFg
-                            font.family: Theme.fontSans; font.pixelSize: Theme.fontSizeMd; font.weight: Theme.weightEmphasis; font.hintingPreference: Font.PreferDefaultHinting; clip: true
+                            font.family: Theme.fontSans; font.pixelSize: Theme.fontSizeMd; font.weight: Theme.weightEmphasis; font.hintingPreference: Font.PreferNoHinting; clip: true
                             Binding {
                                 target: inlineTitleInput; property: "text"
                                 value: inspectorRoot.hasDetail ? String(inspectorRoot.detail.fileName)
@@ -368,7 +368,7 @@ Item {
                             Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.preferredWidth: 0; Layout.alignment: Qt.AlignTop
                             readOnly: true; selectByMouse: true; wrapMode: TextEdit.WrapAtWordBoundaryOrAnywhere
                             text: String(extRow.modelData.v); color: Theme.textSecondary; selectionColor: Theme.textSelectionBg; selectedTextColor: Theme.textSelectionFg
-                            font.family: Theme.fontMono; font.pixelSize: Theme.fontSizeXs; font.weight: Theme.weightRegular; font.hintingPreference: Font.PreferDefaultHinting; clip: true
+                            font.family: Theme.fontMono; font.pixelSize: Theme.fontSizeXs; font.weight: Theme.weightRegular; font.hintingPreference: Font.PreferNoHinting; clip: true
                         }
                     }
                 }

@@ -163,7 +163,7 @@ ColumnLayout {
                             font.family: Theme.monoFamily
                             font.pixelSize: Theme.fontSizeXs
                             font.weight: Theme.weightRegular
-                            font.hintingPreference: Font.PreferDefaultHinting
+                            font.hintingPreference: Font.PreferNoHinting
                             clip: true
                         }
                     }
@@ -183,7 +183,7 @@ ColumnLayout {
                         font.family: Theme.monoFamily
                         font.pixelSize: Theme.fontSizeXs
                         font.weight: Theme.weightRegular
-                        font.hintingPreference: Font.PreferDefaultHinting
+                        font.hintingPreference: Font.PreferNoHinting
                         clip: true
                     }
                 }

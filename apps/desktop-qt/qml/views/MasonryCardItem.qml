@@ -2,6 +2,7 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
+import QtQuick.Layouts
 import MiaoPic
 
 Item {
@@ -229,18 +230,19 @@ Item {
                     fontSize: Theme.fontSizeMd; fontWeight: card.isSelected ? Theme.weightEmphasis : Theme.weightRegular; elideRight: true
                 }
 
-                Row {
+                RowLayout {
                     width: parent.width; spacing: 6
                     MText {
-                        width: Math.max(0, parent.width - (dotRow.visible ? (dotRow.implicitWidth + 6) : 0))
-                        anchors.verticalCenter: parent.verticalCenter
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        Layout.alignment: Qt.AlignVCenter
                         text: card.cardSubtitle.length > 0 ? card.cardSubtitle : (Math.round(card.width) + "×" + Math.round(card.height))
                         color: card.cardOffline ? Theme.statusBusy : Theme.textSecondary; fontSize: Theme.fontSizeXs; elideRight: true
                     }
                     // 3 色主色调微圆点（静态 3 槽零 Repeater QObject 抖动）
                     Row {
                         id: dotRow
-                        anchors.verticalCenter: parent.verticalCenter
+                        Layout.alignment: Qt.AlignVCenter
                         visible: card.cardColors && card.cardColors.length > 0; spacing: 3
                         Rectangle { visible: card.cardColors && card.cardColors.length > 0; width: 7; height: 7; radius: 4; color: (card.cardColors && card.cardColors.length > 0) ? card.cardColors[0] : "transparent"; border.width: 1; border.color: Theme.borderCard }
                         Rectangle { visible: card.cardColors && card.cardColors.length > 1; width: 7; height: 7; radius: 4; color: (card.cardColors && card.cardColors.length > 1) ? card.cardColors[1] : "transparent"; border.width: 1; border.color: Theme.borderCard }

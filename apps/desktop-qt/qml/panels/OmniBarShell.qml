@@ -325,7 +325,7 @@ Rectangle {
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.fontSizeMd
                 font.weight: Theme.weightRegular
-                font.hintingPreference: Font.PreferDefaultHinting
+                font.hintingPreference: Font.PreferNoHinting
                 clip: true
 
                 onTextEdited: {
@@ -395,8 +395,8 @@ Rectangle {
         Rectangle {
             Layout.alignment: Qt.AlignVCenter
             visible: !bar.hasQuery && !input.activeFocus
-            implicitWidth: kbdLbl.implicitWidth + 8
-            implicitHeight: 18
+            implicitWidth: Math.ceil(kbdLbl.implicitWidth) + 10
+            implicitHeight: 20
             radius: Theme.radiusXs
             color: Theme.bgChip
             border.width: 1

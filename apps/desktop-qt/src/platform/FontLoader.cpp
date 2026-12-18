@@ -127,7 +127,7 @@ FontLoadSummary FontLoader::installApplicationFonts(QGuiApplication& app,
     defaultFont.setFamilies(uiCandidates);
     defaultFont.setPixelSize(14);
     defaultFont.setWeight(QFont::Normal);
-    defaultFont.setHintingPreference(QFont::PreferDefaultHinting);
+    defaultFont.setHintingPreference(QFont::PreferNoHinting);
     defaultFont.setStyleStrategy(QFont::NoSubpixelAntialias);
     app.setFont(defaultFont);
     return summary;

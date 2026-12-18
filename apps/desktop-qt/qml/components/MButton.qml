@@ -13,7 +13,7 @@ Button {
     property bool active: false
 
     implicitHeight: control.compact ? Theme.controlHeightSm : Theme.controlHeight
-    implicitWidth: Math.max(contentText.implicitWidth + (control.compact ? 16 : 22), 32)
+    implicitWidth: Math.max(Math.ceil(contentText.implicitWidth) + (control.compact ? 16 : 22), 32)
     topPadding: 0
     bottomPadding: 0
     leftPadding: control.compact ? 8 : 11

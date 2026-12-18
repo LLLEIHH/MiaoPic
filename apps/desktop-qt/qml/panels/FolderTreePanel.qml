@@ -63,7 +63,7 @@ ColumnLayout {
                 verticalAlignment: TextInput.AlignVCenter
                 selectByMouse: true
                 color: Theme.textBody; selectionColor: Theme.textSelectionBg; selectedTextColor: Theme.textSelectionFg
-                font.family: Theme.fontFamily; font.pixelSize: Theme.fontSizeMd; font.weight: Theme.weightRegular; font.hintingPreference: Font.PreferDefaultHinting
+                font.family: Theme.fontFamily; font.pixelSize: Theme.fontSizeMd; font.weight: Theme.weightRegular; font.hintingPreference: Font.PreferNoHinting
                 clip: true
 
                 property bool done: false

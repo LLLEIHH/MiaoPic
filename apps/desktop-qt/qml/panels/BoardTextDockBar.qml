@@ -184,7 +184,7 @@ Item {
                         font.family: Theme.fontFamilyUI
                         font.pixelSize: Theme.fontSizeXs
                         font.weight: Theme.weightEmphasis
-                        font.hintingPreference: Font.PreferDefaultHinting
+                        font.hintingPreference: Font.PreferNoHinting
                         validator: IntValidator { bottom: 8; top: 200 }
                         clip: true
 
