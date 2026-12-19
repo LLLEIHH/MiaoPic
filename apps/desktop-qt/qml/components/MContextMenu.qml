@@ -170,7 +170,7 @@ Menu {
         backdropSource: menuRoot.backdropSource !== null ? menuRoot.backdropSource : menuRoot.autoBackdropSource
         captureEpoch: menuRoot.glassEpoch
         liveBackdrop: false
-        tintColor: backdropSource !== null ? Theme.glassHud : Theme.bgPopover
+        tintColor: backdropSource !== null ? Theme.glassPopover : Theme.bgPopover
         borderColor: Theme.borderHud
         cornerRadius: Theme.radiusMd
         enableShadow: true

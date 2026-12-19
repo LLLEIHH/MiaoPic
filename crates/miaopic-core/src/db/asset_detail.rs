@@ -61,6 +61,60 @@ pub struct AssetDetail {
     pub stack: Option<super::stacks::StackInfo>,
 }
 
+/// 白板投放或导入后轻量回传的素材引用元数据（不查色卡/标签/AI 元数据）。
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedAssetMeta {
+    pub id: String,
+    pub file_name: String,
+    pub ext: String,
+    pub abs_path: String,
+    pub file_hash: String,
+    pub natural_width: i64,
+    pub natural_height: i64,
+    pub is_offline: bool,
+}
+
+/// 按传入 `ids` 顺序批量读取轻量素材元数据（忽略不存在的 ID）。
+pub fn resolve_assets_meta(conn: &Connection, ids: &[String]) -> MiaoResult<Vec<ResolvedAssetMeta>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut by_id = std::collections::HashMap::<String, ResolvedAssetMeta>::with_capacity(ids.len());
+    for chunk in ids.chunks(SQL_IN_CHUNK) {
+        let ph = in_placeholders(1, chunk.len());
+        let binds: Vec<&dyn rusqlite::ToSql> =
+            chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT a.id, a.file_name, a.ext, r.root_path, a.rel_path, a.file_hash,
+                    a.natural_width, a.natural_height,
+                    CASE WHEN a.is_offline = 1 OR r.is_offline = 1 THEN 1 ELSE 0 END
+             FROM assets a
+             JOIN library_roots r ON r.id = a.root_id
+             WHERE a.id IN ({ph})"
+        ))?;
+        for row in stmt.query_map(binds.as_slice(), |r| {
+            let id: String = r.get(0)?;
+            let root: String = r.get(3)?;
+            let rel: String = r.get(4)?;
+            Ok(ResolvedAssetMeta {
+                id,
+                file_name: r.get(1)?,
+                ext: r.get(2)?,
+                abs_path: join_root_rel(&root, &rel),
+                file_hash: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                natural_width: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
+                natural_height: r.get::<_, Option<i64>>(7)?.unwrap_or(0),
+                is_offline: r.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0,
+            })
+        })? {
+            let dto = row?;
+            by_id.insert(dto.id.clone(), dto);
+        }
+    }
+    Ok(ids.iter().filter_map(|id| by_id.remove(id)).collect())
+}
+
 /// 读取单个素材详情；不存在时返回 `None`。
 pub fn asset_detail(conn: &Connection, asset_id: &str) -> MiaoResult<Option<AssetDetail>> {
     let Some(mut detail) = conn

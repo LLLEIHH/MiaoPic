@@ -7,7 +7,7 @@ import MiaoPic
 
 ColumnLayout {
     id: perfTab
-    spacing: 8
+    spacing: 0
 
     Component.onCompleted: MediaLabController.refreshThumbCacheStats()
 
@@ -171,18 +171,15 @@ ColumnLayout {
     MSettingsRow {
         title: "磨砂玻璃效果"
         description: "关闭后切换为纯色背景，可降低显卡占用"
-        MOptionChipsRow {
-            model: [
-                { id: true, label: "开启" },
-                { id: false, label: "关闭" }
-            ]
-            currentValue: AppShellController.glassBlurEnabled
-            onSelected: (v) => { AppShellController.glassBlurEnabled = Boolean(v) }
+        MToggleSwitch {
+            checked: AppShellController.glassBlurEnabled
+            onToggled: (next) => { AppShellController.glassBlurEnabled = next }
         }
     }
 
     // 5. 跨设备同步缩略图（默认关闭，仅写入本机 SSD）
     MSettingsRow {
+        showDivider: false
         title: "跨设备同步缩略图"
         description: SyncController.isNasShared
             ? "NAS 共享模式已自动开启，其他设备无需重复生成"

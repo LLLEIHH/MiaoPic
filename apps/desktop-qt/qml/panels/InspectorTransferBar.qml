@@ -18,12 +18,14 @@ RowLayout {
 
     MButton {
         text: "大图"
+        variant: "ghost"
         compact: true
         onClicked: transferRow.requestOpenLightbox()
     }
 
     MButton {
         text: "复制"
+        variant: "ghost"
         compact: true
         enabled: !transferRow.isOffline && !TransferController.busyCopy
         onClicked: TransferController.copyBitmapToClipboard(transferRow.assetId)
@@ -33,15 +35,13 @@ RowLayout {
         id: dragOutBox
         implicitWidth: Math.max(dragOutLbl.implicitWidth + 16, 32)
         implicitHeight: Theme.controlHeightSm
-        radius: Theme.radiusSm
+        radius: Math.round(height * 0.5)
         color: dragOutMouse.pressed ? Theme.bgPressed : (dragOutMouse.containsMouse ? Theme.bgHover : Theme.bgChip)
-        border.width: 1
-        border.color: dragOutMouse.containsMouse ? Theme.borderStrong : Theme.borderSubtle
+        border.width: 0
         opacity: transferRow.isOffline ? 0.45 : 1.0
         scale: (dragOutMouse.pressed && !transferRow.isOffline) ? 0.97 : 1.0
         clip: true
         Behavior on color { ColorAnimation { duration: Theme.animMicro } }
-        Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
         Behavior on scale { NumberAnimation { duration: 95; easing.type: Easing.OutCubic } }
 
         MText {

@@ -16,17 +16,22 @@ Rectangle {
     signal draftValueChanged(string key, var value)
     signal saveRequested()
 
-    implicitHeight: setCol.implicitHeight + 16
-    radius: Theme.radiusSm
-    antialiasing: true
+    implicitHeight: setCol.implicitHeight + 14
+    radius: 0
+    antialiasing: false
     color: "transparent"
-    border.width: 1
-    border.color: Theme.isDark ? "#24FFFFFF" : "#1F0F172A"
+    border.width: 0
+
+    Rectangle {
+        anchors { left: parent.left; right: parent.right; top: parent.top }
+        height: 1
+        color: Theme.borderDivider
+    }
 
     ColumnLayout {
         id: setCol
-        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
-        spacing: 8
+        anchors { left: parent.left; right: parent.right; top: parent.top; topMargin: 14; leftMargin: 2; rightMargin: 2 }
+        spacing: 12
 
         Repeater {
             model: formRoot.settingsSchema
@@ -42,7 +47,7 @@ Rectangle {
 
                 ColumnLayout {
                     Layout.fillWidth: true
-                    spacing: 1
+                    spacing: 3
                     MText {
                         text: String(sRow.modelData.title || sRow.sKey)
                         color: Theme.textBody
@@ -59,12 +64,11 @@ Rectangle {
                     }
                 }
 
-                MButton {
+                MToggleSwitch {
                     visible: sRow.sType === "boolean"
-                    text: Boolean(sRow.sVal) ? "已开启" : "已关闭"
                     compact: true
-                    active: Boolean(sRow.sVal)
-                    onClicked: formRoot.draftValueChanged(sRow.sKey, !Boolean(sRow.sVal))
+                    checked: Boolean(sRow.sVal)
+                    onToggled: (next) => formRoot.draftValueChanged(sRow.sKey, next)
                 }
 
                 MOptionChipsRow {
@@ -82,7 +86,8 @@ Rectangle {
                     Layout.preferredWidth: sRow.sType === "number" ? 96 : 190
                     fieldHeight: 26
                     radius: Theme.radiusXs
-                    bgColor: Theme.bgCanvas
+                    bgColor: Theme.bgInput
+                    focusBgColor: Theme.bgInputFocus
                     focusBorderColor: Theme.accentRing
                     textColor: Theme.textBody
                     monospace: true

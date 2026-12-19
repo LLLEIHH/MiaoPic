@@ -48,7 +48,7 @@ ColumnLayout {
 
     Layout.fillWidth: true
     Layout.minimumWidth: 0
-    spacing: 7
+    spacing: 10
 
     // 素材叠放卡片（当素材属于某叠时置顶展示）
     Rectangle {
@@ -113,12 +113,11 @@ ColumnLayout {
                 id: pChip
                 required property var modelData
                 readonly property bool active: panelRoot.provenance === String(pChip.modelData.id)
-                implicitWidth: pLbl.implicitWidth + 12
+                implicitWidth: pLbl.implicitWidth + 14
                 implicitHeight: 22
-                radius: Theme.radiusXs
+                radius: 11
                 color: active ? Theme.accentSoft : (pMouse.containsMouse ? Theme.bgHover : Theme.bgChip)
-                border.width: 1
-                border.color: active ? Theme.accentRing : Theme.borderSubtle
+                border.width: 0
                 MText {
                     id: pLbl
                     anchors.centerIn: parent
@@ -205,14 +204,14 @@ ColumnLayout {
             }
         }
         Rectangle {
-            Layout.fillWidth: true; implicitHeight: Math.min(96, promptTxt.implicitHeight + 12)
-            radius: Theme.radiusXs; color: Theme.bgSurfaceSubtle; border.width: 1; border.color: Theme.borderSubtle
+            Layout.fillWidth: true; implicitHeight: Math.min(120, promptTxt.implicitHeight + 20)
+            radius: Theme.radiusXs; color: Theme.bgSurfaceSubtle; border.width: 0
             clip: true
             MText {
                 id: promptTxt
-                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 6 }
+                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
                 text: panelRoot.positivePrompt
-                color: Theme.textSecondary; fontSize: Theme.fontSizeXs; wrap: true
+                color: Theme.textBody; fontSize: Theme.fontSizeXs; wrap: true
             }
         }
     }
@@ -230,14 +229,14 @@ ColumnLayout {
             }
         }
         Rectangle {
-            Layout.fillWidth: true; implicitHeight: Math.min(72, ocrTxt.implicitHeight + 10)
-            radius: Theme.radiusXs; color: Theme.bgSurfaceSubtle; border.width: 1; border.color: Theme.borderSubtle
+            Layout.fillWidth: true; implicitHeight: Math.min(96, ocrTxt.implicitHeight + 20)
+            radius: Theme.radiusXs; color: Theme.bgSurfaceSubtle; border.width: 0
             clip: true
             MText {
                 id: ocrTxt
-                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 5 }
+                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
                 text: panelRoot.ocrText
-                color: Theme.textSecondary; fontSize: Theme.fontSizeXs; wrap: true
+                color: Theme.textBody; fontSize: Theme.fontSizeXs; wrap: true
             }
         }
     }

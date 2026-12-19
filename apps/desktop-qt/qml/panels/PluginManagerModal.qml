@@ -256,34 +256,34 @@ MGlassSplitModal {
 
         Item { Layout.fillHeight: true },
 
-        // 左下状态提示卡（通透圆角线框，突出磨砂玻璃背景）
+        // 左下状态提示（极简顶分割线 + 纯文字，消除多余方框）
         Rectangle {
             Layout.fillWidth: true
-            Layout.margins: 10
-            implicitHeight: footCol.implicitHeight + 14
-            radius: 8
-            antialiasing: true
-            color: "transparent"
-            border.width: 1
-            border.color: Theme.isDark ? "#24FFFFFF" : "#220F172A"
+            Layout.leftMargin: 12
+            Layout.rightMargin: 12
+            implicitHeight: 1
+            color: Theme.borderSubtle
+        },
 
-            ColumnLayout {
-                id: footCol
-                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 10; rightMargin: 10 }
-                spacing: 2
-                MText {
-                    text: "拖入即可安装"
-                    color: Theme.textEmphasis
-                    fontSize: Theme.fontSizeXs
-                    fontWeight: Theme.weightEmphasis
-                }
-                MText {
-                    Layout.fillWidth: true
-                    text: "支持 .mplugin / .zip 或插件目录"
-                    color: Theme.textMuted
-                    fontSize: Theme.fontSizeXs
-                    wrap: true
-                }
+        ColumnLayout {
+            Layout.fillWidth: true
+            Layout.leftMargin: 14
+            Layout.rightMargin: 14
+            Layout.topMargin: 10
+            Layout.bottomMargin: 12
+            spacing: 2
+            MText {
+                text: "拖入即可安装"
+                color: Theme.textEmphasis
+                fontSize: Theme.fontSizeXs
+                fontWeight: Theme.weightEmphasis
+            }
+            MText {
+                Layout.fillWidth: true
+                text: "支持 .mplugin / .zip 或插件目录"
+                color: Theme.textMuted
+                fontSize: Theme.fontSizeXs
+                wrap: true
             }
         }
     ]
@@ -330,9 +330,9 @@ MGlassSplitModal {
                         leadingIconName: "search"
                         clearable: true
                         placeholder: "搜索插件名称、作者或扩展名..."
-                        bgColor: "transparent"
-                        focusBgColor: Theme.isDark ? "#14FFFFFF" : "#33FFFFFF"
-                        borderColor: Theme.isDark ? "#29FFFFFF" : "#240F172A"
+                        bgColor: Theme.bgInput
+                        focusBgColor: Theme.bgInputFocus
+                        borderColor: Theme.borderSubtle
                         focusBorderColor: Theme.accent
                         onEdited: (txt) => modalRoot.searchQuery = txt
                         onCleared: modalRoot.searchQuery = ""
@@ -347,15 +347,14 @@ MGlassSplitModal {
                     }
                 }
 
-                // 网格 / 列表双态切换胶囊（通透线框）
+                // 网格 / 列表双态分段切换器（柔和无边框轨道）
                 Rectangle {
                     implicitWidth: 64
                     implicitHeight: 32
                     radius: 8
                     antialiasing: true
-                    color: "transparent"
-                    border.width: 1
-                    border.color: Theme.isDark ? "#29FFFFFF" : "#240F172A"
+                    color: Theme.bgChip
+                    border.width: 0
 
                     RowLayout {
                         anchors { fill: parent; margins: 3 }
@@ -375,14 +374,16 @@ MGlassSplitModal {
                                 Layout.fillHeight: true
                                 radius: 5
                                 color: vmBtn.isCurrent
-                                    ? Theme.accentSoft
+                                    ? (Theme.isDark ? "#28FFFFFF" : "#FFFFFF")
                                     : (vmMouse.containsMouse ? Theme.bgHover : "transparent")
+                                border.width: (vmBtn.isCurrent && !Theme.isDark) ? 1 : 0
+                                border.color: Theme.borderSubtle
 
                                 MIcon {
                                     anchors.centerIn: parent
                                     name: String(vmBtn.modelData.icon)
                                     size: 14
-                                    color: vmBtn.isCurrent ? Theme.accentText : Theme.textSecondary
+                                    color: vmBtn.isCurrent ? Theme.textPrimary : Theme.textSecondary
                                 }
                                 MouseArea {
                                     id: vmMouse
@@ -419,10 +420,10 @@ MGlassSplitModal {
         // 2. 分类胶囊筛选条
         RowLayout {
             Layout.fillWidth: true
-            Layout.leftMargin: 16
-            Layout.rightMargin: 16
-            Layout.topMargin: 12
-            Layout.bottomMargin: 8
+            Layout.leftMargin: 20
+            Layout.rightMargin: 20
+            Layout.topMargin: 14
+            Layout.bottomMargin: 10
             spacing: 8
 
             Repeater {
@@ -443,16 +444,11 @@ MGlassSplitModal {
                     radius: 14
                     color: {
                         if (catPill.active) return Theme.accentSoft
-                        if (catMouse.containsMouse) return Theme.isDark ? "#14FFFFFF" : "#140F172A"
+                        if (catMouse.containsMouse) return Theme.bgHover
                         return "transparent"
                     }
-                    border.width: 1
-                    border.color: {
-                        if (catPill.active) return Theme.accentRing
-                        return Theme.isDark ? "#26FFFFFF" : "#220F172A"
-                    }
+                    border.width: 0
                     Behavior on color { ColorAnimation { duration: Theme.animFast } }
-                    Behavior on border.color { ColorAnimation { duration: Theme.animFast } }
 
                     MText {
                         id: catTxt
@@ -486,10 +482,10 @@ MGlassSplitModal {
             id: cardsFlick
             Layout.fillWidth: true
             Layout.fillHeight: true
-            Layout.leftMargin: 16
-            Layout.rightMargin: 10
+            Layout.leftMargin: 20
+            Layout.rightMargin: 14
             contentWidth: Math.max(0, width - 8)
-            contentHeight: cardsWrap.implicitHeight + 12
+            contentHeight: cardsWrap.implicitHeight + 16
             clip: true
             boundsBehavior: Flickable.StopAtBounds
             ScrollBar.vertical: MScrollBar { id: cardsScrollBar }
@@ -497,7 +493,7 @@ MGlassSplitModal {
             ColumnLayout {
                 id: cardsWrap
                 width: cardsFlick.contentWidth
-                spacing: 10
+                spacing: 12
 
                 PluginImportPreviewCard {
                     visible: modalRoot.hasPendingPreview
@@ -511,7 +507,7 @@ MGlassSplitModal {
                 ColumnLayout {
                     Layout.fillWidth: true
                     visible: modalRoot.viewMode === "list" && modalRoot.pagedItems.length > 0
-                    spacing: 10
+                    spacing: 12
 
                     Repeater {
                         model: modalRoot.viewMode === "list" ? modalRoot.pagedItems : []
@@ -539,8 +535,8 @@ MGlassSplitModal {
                     Layout.fillWidth: true
                     visible: modalRoot.viewMode === "grid" && modalRoot.pagedItems.length > 0
                     columns: 2
-                    columnSpacing: 10
-                    rowSpacing: 10
+                    columnSpacing: 12
+                    rowSpacing: 12
 
                     Repeater {
                         model: modalRoot.viewMode === "grid" ? modalRoot.pagedItems : []
@@ -563,16 +559,11 @@ MGlassSplitModal {
                     }
                 }
 
-                // 空状态引导卡片（圆角线框）
-                Rectangle {
+                // 空状态引导（无框居中排版）
+                Item {
                     Layout.fillWidth: true
                     visible: modalRoot.pagedItems.length === 0 && !modalRoot.hasPendingPreview
-                    implicitHeight: emptyCol.implicitHeight + 48
-                    radius: 12
-                    antialiasing: true
-                    color: "transparent"
-                    border.width: 1
-                    border.color: Theme.isDark ? "#26FFFFFF" : "#220F172A"
+                    implicitHeight: emptyCol.implicitHeight + 64
 
                     ColumnLayout {
                         id: emptyCol
@@ -672,26 +663,13 @@ MGlassSplitModal {
                 anchors.centerIn: parent
                 spacing: 8
 
-                Rectangle {
-                    implicitWidth: 26
-                    implicitHeight: 24
-                    radius: 6
-                    opacity: modalRoot.safePage > 0 ? 1.0 : 0.4
-                    color: prevMouse.containsMouse && modalRoot.safePage > 0
-                        ? (Theme.isDark ? "#18FFFFFF" : "#140F172A")
-                        : "transparent"
-                    border.width: 1
-                    border.color: Theme.isDark ? "#26FFFFFF" : "#220F172A"
-
-                    MIcon { anchors.centerIn: parent; name: "arrow-left"; size: 12; color: Theme.textSecondary }
-                    MouseArea {
-                        id: prevMouse
-                        anchors.fill: parent
-                        enabled: modalRoot.safePage > 0
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: { modalRoot.currentPage = Math.max(0, modalRoot.safePage - 1); cardsFlick.contentY = 0 }
-                    }
+                MIconButton {
+                    iconName: "arrow-left"
+                    buttonSize: 26
+                    iconSize: 14
+                    enabled: modalRoot.safePage > 0
+                    tooltipText: "上一页"
+                    onClicked: { modalRoot.currentPage = Math.max(0, modalRoot.safePage - 1); cardsFlick.contentY = 0 }
                 }
 
                 Row {
@@ -719,26 +697,13 @@ MGlassSplitModal {
                     }
                 }
 
-                Rectangle {
-                    implicitWidth: 26
-                    implicitHeight: 24
-                    radius: 6
-                    opacity: modalRoot.safePage < modalRoot.totalPages - 1 ? 1.0 : 0.4
-                    color: nextMouse.containsMouse && modalRoot.safePage < modalRoot.totalPages - 1
-                        ? (Theme.isDark ? "#18FFFFFF" : "#140F172A")
-                        : "transparent"
-                    border.width: 1
-                    border.color: Theme.isDark ? "#26FFFFFF" : "#220F172A"
-
-                    MIcon { anchors.centerIn: parent; name: "arrow-right"; size: 12; color: Theme.textSecondary }
-                    MouseArea {
-                        id: nextMouse
-                        anchors.fill: parent
-                        enabled: modalRoot.safePage < modalRoot.totalPages - 1
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: { modalRoot.currentPage = Math.min(modalRoot.totalPages - 1, modalRoot.safePage + 1); cardsFlick.contentY = 0 }
-                    }
+                MIconButton {
+                    iconName: "arrow-right"
+                    buttonSize: 26
+                    iconSize: 14
+                    enabled: modalRoot.safePage < modalRoot.totalPages - 1
+                    tooltipText: "下一页"
+                    onClicked: { modalRoot.currentPage = Math.min(modalRoot.totalPages - 1, modalRoot.safePage + 1); cardsFlick.contentY = 0 }
                 }
             }
         }

@@ -101,18 +101,21 @@ MModal {
 
         MButton {
             text: "全选"
+            variant: "ghost"
             compact: true
             visible: diffModal.activeProposal && diffModal.activeProposal.id
             onClicked: diffModal.setAllSelected(true)
         }
         MButton {
             text: "全不选"
+            variant: "ghost"
             compact: true
             visible: diffModal.activeProposal && diffModal.activeProposal.id
             onClicked: diffModal.setAllSelected(false)
         }
         MButton {
             text: "刷新"
+            variant: "ghost"
             compact: true
             onClicked: AiMcpController.refreshProposals("pending")
         }
@@ -164,20 +167,16 @@ MModal {
                     + " · " + String(diffModal.activeProposal.summary || "")
                 color: Theme.textSecondary
                 fontSize: Theme.fontSizeXs
-                wrapMode: Text.WordWrap
+                wrap: true
             }
         }
     }
 
     // 空状态占位
-    Rectangle {
+    Item {
         Layout.fillWidth: true
         Layout.preferredHeight: 140
         visible: !(diffModal.activeProposal && diffModal.activeProposal.id)
-        radius: Theme.radiusSm
-        color: Theme.bgSurfaceSubtle
-        border.width: 1
-        border.color: Theme.borderSubtle
 
         MText {
             anchors.centerIn: parent
@@ -193,7 +192,7 @@ MModal {
         visible: Boolean(diffModal.activeProposal && diffModal.activeProposal.id)
         Layout.fillWidth: true
         Layout.preferredHeight: 360
-        spacing: 8
+        spacing: 10
         clip: true
         boundsBehavior: Flickable.StopAtBounds
         ScrollBar.vertical: MScrollBar {}
@@ -207,7 +206,7 @@ MModal {
             readonly property var warningsList: Array.isArray(opCard.modelData.warnings) ? opCard.modelData.warnings : []
 
             width: Math.max(0, diffList.width - 10)
-            height: opCol.implicitHeight + 16
+            height: opCol.implicitHeight + 24
             radius: Theme.radiusSm
             color: Theme.bgCard
             border.width: 1
@@ -215,8 +214,8 @@ MModal {
 
             ColumnLayout {
                 id: opCol
-                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
-                spacing: 6
+                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
+                spacing: 8
 
                 RowLayout {
                     Layout.fillWidth: true
@@ -253,7 +252,7 @@ MModal {
                     Rectangle {
                         Layout.fillWidth: true
                         Layout.preferredWidth: 1
-                        implicitHeight: beforeTxt.implicitHeight + 12
+                        implicitHeight: beforeTxt.implicitHeight + 20
                         radius: Theme.radiusXs
                         color: Theme.isDark ? "#22EF4444" : "#14DC2626"
                         border.width: 1
@@ -261,18 +260,18 @@ MModal {
 
                         MText {
                             id: beforeTxt
-                            anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 8 }
+                            anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 10 }
                             text: "变更前：" + diffModal.formatValueSummary(opCard.modelData.before)
                             color: Theme.textSecondary
                             fontSize: Theme.fontSizeXs
-                            wrapMode: Text.WordWrap
+                            wrap: true
                         }
                     }
 
                     Rectangle {
                         Layout.fillWidth: true
                         Layout.preferredWidth: 1
-                        implicitHeight: afterTxt.implicitHeight + 12
+                        implicitHeight: afterTxt.implicitHeight + 20
                         radius: Theme.radiusXs
                         color: Theme.isDark ? "#2222C55E" : "#1416A34A"
                         border.width: 1
@@ -280,11 +279,11 @@ MModal {
 
                         MText {
                             id: afterTxt
-                            anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 8 }
+                            anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 10 }
                             text: "变更后：" + diffModal.formatValueSummary(opCard.modelData.after)
                             color: Theme.textEmphasis
                             fontSize: Theme.fontSizeXs
-                            wrapMode: Text.WordWrap
+                            wrap: true
                         }
                     }
                 }
@@ -296,9 +295,9 @@ MModal {
                         required property var modelData
                         Layout.fillWidth: true
                         text: "⚠ " + String(modelData)
-                        color: Theme.statusWarn
+                        color: Theme.statusBusy
                         fontSize: Theme.fontSizeXs
-                        wrapMode: Text.WordWrap
+                        wrap: true
                     }
                 }
             }

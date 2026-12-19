@@ -7,7 +7,7 @@ import MiaoPic
 
 ColumnLayout {
     id: appearanceTab
-    spacing: 8
+    spacing: 0
 
     // 1. 主题模式
     MSettingsRow {
@@ -58,6 +58,7 @@ ColumnLayout {
 
     // 4. 属性检查器形态
     MSettingsRow {
+        showDivider: false
         title: "属性检查器 (" + ShortcutRegistry.seqToggleInspector + ")"
         MOptionChipsRow {
             model: [

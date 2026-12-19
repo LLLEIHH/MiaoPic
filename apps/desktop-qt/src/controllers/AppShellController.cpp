@@ -18,9 +18,44 @@
 #include <algorithm>
 #include <cmath>
 
+#ifdef Q_OS_WIN
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace miaopic {
 
 namespace {
+
+QVector<QRectF> parseInteractiveRectList(const QVariantList& rects) {
+    QVector<QRectF> parsed;
+    parsed.reserve(rects.size());
+    for (const QVariant& v : rects) {
+        const QVariantMap m = v.toMap();
+        const double w = m.value(QStringLiteral("w")).toDouble();
+        const double h = m.value(QStringLiteral("h")).toDouble();
+        if (w > 0.0 && h > 0.0) {
+            parsed.append(QRectF(m.value(QStringLiteral("x")).toDouble(),
+                                 m.value(QStringLiteral("y")).toDouble(), w, h));
+        }
+    }
+    return parsed;
+}
+
+void raiseAndActivateWindow(QQuickWindow* win) {
+    if (win == nullptr) return;
+    if (win->visibility() == QWindow::Minimized || win->windowStates().testFlag(Qt::WindowMinimized)) {
+        win->showNormal();
+    }
+    win->show();
+    win->raise();
+    win->requestActivate();
+}
 
 bool isTextInputItem(const QQuickItem* item) {
     return item != nullptr &&
@@ -45,7 +80,7 @@ QSize defaultPrimaryWindowSize() noexcept {
 }  // namespace
 
 AppShellController::AppShellController(QObject* parent)
-    : QObject(parent), m_frameless(this), m_saveDebounceTimer(this) {
+    : QObject(parent), m_frameless(this), m_boardFrameless(this), m_saveDebounceTimer(this) {
     m_saveDebounceTimer.setSingleShot(true);
     m_saveDebounceTimer.setInterval(450);
     connect(&m_saveDebounceTimer, &QTimer::timeout, this, [this]() {
@@ -59,6 +94,12 @@ AppShellController::AppShellController(QObject* parent)
             &AppShellController::windowStateChanged);
     connect(&m_frameless, &FramelessWindowHelper::nonClientMousePressed, this,
             &AppShellController::blurActiveTextInput);
+    connect(&m_boardFrameless, &FramelessWindowHelper::maximizeHoveredChanged, this,
+            &AppShellController::boardWindowMaxHoveredChanged);
+    connect(&m_boardFrameless, &FramelessWindowHelper::nativeMaximizedChanged, this,
+            &AppShellController::boardWindowStateChanged);
+    connect(&m_boardFrameless, &FramelessWindowHelper::nonClientMousePressed, this,
+            [this]() { blurActiveTextInputIn(m_boardWindow); });
     if (auto* hints = QGuiApplication::styleHints()) {
         connect(hints, &QStyleHints::colorSchemeChanged, this, [this]() {
             if (m_themeMode == QStringLiteral("system")) {
@@ -95,6 +136,7 @@ AppShellController::~AppShellController() {
     if (m_saveDirty) {
         saveState();
     }
+    attachBoardWindow(nullptr);
     if (m_window) {
         m_window->removeEventFilter(this);
     }
@@ -345,7 +387,29 @@ bool AppShellController::isDarkTheme() const noexcept {
 }
 
 void AppShellController::syncPlatformTheme() {
-    m_frameless.setDarkMode(isDarkTheme());
+    const bool dark = isDarkTheme();
+    m_frameless.setDarkMode(dark);
+    m_boardFrameless.setDarkMode(dark);
+}
+
+void AppShellController::applyBoardAlwaysOnTopNative() {
+    if (!m_boardWindow) return;
+#ifdef Q_OS_WIN
+    if (QGuiApplication::platformName().compare(QStringLiteral("windows"), Qt::CaseInsensitive) ==
+        0) {
+        // 严禁运行时修改 QWindow::flags()（会重建 HWND 破坏 FramelessWindowHelper 子类化）
+        if (const auto hwnd = reinterpret_cast<HWND>(m_boardWindow->winId()); hwnd != nullptr) {
+            SetWindowPos(hwnd, m_boardWindowAlwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            return;
+        }
+    }
+#endif
+    const Qt::WindowFlags cur = m_boardWindow->flags();
+    const Qt::WindowFlags next =
+        m_boardWindowAlwaysOnTop ? (cur | Qt::WindowStaysOnTopHint)
+                                 : (cur & ~Qt::WindowStaysOnTopHint);
+    if (cur != next) m_boardWindow->setFlags(next);
 }
 
 void AppShellController::setActivePage(const QString& page) {
@@ -383,8 +447,18 @@ void AppShellController::toggleRating(int stars) {
 }
 
 void AppShellController::showToast(const QString& text, const QString& tone) {
+    const QString target =
+        (m_boardDetached && m_boardWindow && m_boardWindow->isActive()) ? QStringLiteral("board")
+                                                                        : QStringLiteral("main");
+    showToastForTarget(text, tone, target);
+}
+
+void AppShellController::showToastForTarget(const QString& text, const QString& tone,
+                                            const QString& target) {
     m_toastText = text;
     m_toastTone = tone;
+    m_toastTarget = (target == QStringLiteral("board") && m_boardDetached) ? QStringLiteral("board")
+                                                                           : QStringLiteral("main");
     ++m_toastSeq;
     emit toastChanged();
 }
@@ -443,19 +517,217 @@ void AppShellController::toggleMaximizeWindow() {
     }
 }
 
+void AppShellController::raiseMainWindow() {
+    raiseAndActivateWindow(m_window);
+}
+
 void AppShellController::setTitleBarInteractiveRects(const QVariantList& rects) {
-    QVector<QRectF> parsed;
-    parsed.reserve(rects.size());
-    for (const QVariant& v : rects) {
-        const QVariantMap m = v.toMap();
-        const double w = m.value(QStringLiteral("w")).toDouble();
-        const double h = m.value(QStringLiteral("h")).toDouble();
-        if (w > 0.0 && h > 0.0) {
-            parsed.append(QRectF(m.value(QStringLiteral("x")).toDouble(),
-                                 m.value(QStringLiteral("y")).toDouble(), w, h));
+    m_frameless.setInteractiveRects(parseInteractiveRectList(rects));
+}
+
+void AppShellController::setBoardDetached(bool detached) {
+    if (m_boardDetached == detached) return;
+    m_boardDetached = detached;
+    if (!m_boardDetached) attachBoardWindow(nullptr);
+    emit boardWindowChanged();
+}
+
+void AppShellController::attachBoardWindow(QObject* windowObj) {
+    auto* win = qobject_cast<QQuickWindow*>(windowObj);
+    if (m_boardWindow == win) return;
+
+    auto unbindBoardScreenDpr = [this]() {
+        if (m_boardConnectedScreen) {
+            disconnect(m_boardConnectedScreen, &QScreen::logicalDotsPerInchChanged, this,
+                       &AppShellController::boardWindowDprChanged);
+            disconnect(m_boardConnectedScreen, &QScreen::physicalDotsPerInchChanged, this,
+                       &AppShellController::boardWindowDprChanged);
+            m_boardConnectedScreen.clear();
+        }
+    };
+    unbindBoardScreenDpr();
+    if (m_boardWindow) {
+        m_boardWindow->removeEventFilter(this);
+        disconnect(m_boardWindow, nullptr, this, nullptr);
+    }
+    m_boardWindow = win;
+
+    auto bindBoardScreen = [this, unbindBoardScreenDpr](QScreen* scr) {
+        if (m_boardConnectedScreen == scr) return;
+        unbindBoardScreenDpr();
+        m_boardConnectedScreen = scr;
+        if (m_boardConnectedScreen) {
+            connect(m_boardConnectedScreen, &QScreen::logicalDotsPerInchChanged, this,
+                    &AppShellController::boardWindowDprChanged, Qt::UniqueConnection);
+            connect(m_boardConnectedScreen, &QScreen::physicalDotsPerInchChanged, this,
+                    &AppShellController::boardWindowDprChanged, Qt::UniqueConnection);
+        }
+    };
+
+    if (m_boardWindow) {
+        if (const QIcon icon = QGuiApplication::windowIcon(); !icon.isNull()) {
+            m_boardWindow->setIcon(icon);
+        }
+        m_boardWindow->installEventFilter(this);
+        connect(m_boardWindow, &QWindow::windowStateChanged, this,
+                &AppShellController::boardWindowStateChanged);
+        connect(m_boardWindow, &QWindow::screenChanged, this, [this, bindBoardScreen](QScreen* scr) {
+            bindBoardScreen(scr);
+            emit boardWindowDprChanged();
+        });
+        bindBoardScreen(m_boardWindow->screen());
+        m_boardFrameless.setDarkMode(isDarkTheme());
+        m_boardFrameless.attach(m_boardWindow);
+        applyBoardAlwaysOnTopNative();
+    } else {
+        m_boardFrameless.detach();
+    }
+    emit boardWindowStateChanged();
+    emit boardWindowDprChanged();
+}
+
+void AppShellController::setBoardWindowAlwaysOnTop(bool onTop) {
+    if (m_boardWindowAlwaysOnTop == onTop) return;
+    m_boardWindowAlwaysOnTop = onTop;
+    applyBoardAlwaysOnTopNative();
+    emit boardWindowChanged();
+    scheduleSaveState();
+}
+
+void AppShellController::toggleMaximizeBoardWindow() {
+    if (!m_boardWindow || m_boardFrameless.toggleMaximizeNative()) return;
+    if (boardWindowMaximized()) {
+        m_boardWindow->showNormal();
+    } else {
+        m_boardWindow->showMaximized();
+    }
+}
+
+void AppShellController::raiseBoardWindow() {
+    raiseAndActivateWindow(m_boardWindow);
+}
+
+void AppShellController::setBoardTitleBarInteractiveRects(const QVariantList& rects) {
+    m_boardFrameless.setInteractiveRects(parseInteractiveRectList(rects));
+}
+
+bool AppShellController::boardWindowMaximized() const noexcept {
+    if (m_boardFrameless.isAttached()) return m_boardFrameless.isNativeMaximized();
+    return m_boardWindow != nullptr &&
+           (m_boardWindow->windowStates().testFlag(Qt::WindowMaximized) ||
+            m_boardWindow->visibility() == QWindow::Maximized);
+}
+
+double AppShellController::boardWindowDpr() const noexcept {
+    if (m_boardWindow && m_boardWindow->effectiveDevicePixelRatio() > 0.25) {
+        return static_cast<double>(m_boardWindow->effectiveDevicePixelRatio());
+    }
+    return windowDpr();
+}
+
+QVariantMap AppShellController::resolveBoardWindowGeometry() const {
+    const auto screens = QGuiApplication::screens();
+    const QScreen* primary =
+        (m_window && m_window->screen()) ? m_window->screen() : QGuiApplication::primaryScreen();
+    const QRect fallbackAvail =
+        (primary && primary->availableGeometry().isValid()) ? primary->availableGeometry()
+                                                            : QRect(0, 0, 1440, 900);
+
+    auto makeMap = [](int x, int y, int w, int h) {
+        return QVariantMap{
+            {QStringLiteral("x"), x},
+            {QStringLiteral("y"), y},
+            {QStringLiteral("width"), w},
+            {QStringLiteral("height"), h},
+        };
+    };
+
+    const bool hasSavedSize = m_boardWinWidth >= kMinBoardWindowWidth &&
+                              m_boardWinHeight >= kMinBoardWindowHeight;
+    if (hasSavedSize && m_boardWinX != -1 && m_boardWinY != -1) {
+        const QPoint savedCenter(m_boardWinX + m_boardWinWidth / 2,
+                                 m_boardWinY + m_boardWinHeight / 2);
+        const QScreen* matched = nullptr;
+        for (const QScreen* scr : screens) {
+            if (scr && scr->availableGeometry().contains(savedCenter)) {
+                matched = scr;
+                break;
+            }
+        }
+        if (matched == nullptr) {
+            const QRect savedRect(m_boardWinX, m_boardWinY, m_boardWinWidth, m_boardWinHeight);
+            for (const QScreen* scr : screens) {
+                if (scr && scr->availableGeometry().intersects(savedRect)) {
+                    matched = scr;
+                    break;
+                }
+            }
+        }
+        if (matched != nullptr) {
+            const QRect avail = matched->availableGeometry();
+            const int w = std::clamp(m_boardWinWidth, kMinBoardWindowWidth,
+                                     std::max(kMinBoardWindowWidth, avail.width()));
+            const int h = std::clamp(m_boardWinHeight, kMinBoardWindowHeight,
+                                     std::max(kMinBoardWindowHeight, avail.height()));
+            const int x = std::clamp(m_boardWinX, avail.x(),
+                                     std::max(avail.x(), avail.x() + avail.width() - w));
+            const int y = std::clamp(m_boardWinY, avail.y(),
+                                     std::max(avail.y(), avail.y() + avail.height() - h));
+            return makeMap(x, y, w, h);
         }
     }
-    m_frameless.setInteractiveRects(parsed);
+
+    const int maxW = std::max(kMinBoardWindowWidth, fallbackAvail.width() - 48);
+    const int maxH = std::max(kMinBoardWindowHeight, fallbackAvail.height() - 48);
+    const int w = std::clamp(hasSavedSize ? m_boardWinWidth : kDefaultBoardWindowWidth,
+                             kMinBoardWindowWidth, maxW);
+    const int h = std::clamp(hasSavedSize ? m_boardWinHeight : kDefaultBoardWindowHeight,
+                             kMinBoardWindowHeight, maxH);
+    const int offset = m_window ? 42 : 0;
+    const int baseX = m_window ? (m_window->x() + (m_window->width() - w) / 2 + offset)
+                               : (fallbackAvail.x() + (fallbackAvail.width() - w) / 2);
+    const int baseY = m_window ? (m_window->y() + (m_window->height() - h) / 2 + offset)
+                               : (fallbackAvail.y() + (fallbackAvail.height() - h) / 2);
+    const int x = std::clamp(baseX, fallbackAvail.x(),
+                             std::max(fallbackAvail.x(), fallbackAvail.x() + fallbackAvail.width() - w));
+    const int y = std::clamp(baseY, fallbackAvail.y(),
+                             std::max(fallbackAvail.y(), fallbackAvail.y() + fallbackAvail.height() - h));
+    return makeMap(x, y, w, h);
+}
+
+void AppShellController::saveBoardWindowGeometry(int x, int y, int width, int height) {
+    if (width < kMinBoardWindowWidth || height < kMinBoardWindowHeight) return;
+    if (m_boardWinX == x && m_boardWinY == y && m_boardWinWidth == width &&
+        m_boardWinHeight == height) {
+        return;
+    }
+    m_boardWinX = x;
+    m_boardWinY = y;
+    m_boardWinWidth = width;
+    m_boardWinHeight = height;
+    scheduleSaveState();
+}
+
+bool AppShellController::hitTestBoardWindowGlobal(const QPointF& globalPos,
+                                                  QPointF* outLocalPos) const {
+    if (!m_boardDetached || !m_boardWindow || !m_boardWindow->isVisible() ||
+        m_boardWindow->visibility() == QWindow::Minimized) {
+        return false;
+    }
+    const QPoint gp = globalPos.toPoint();
+    if (QGuiApplication::platformName().compare(QStringLiteral("windows"), Qt::CaseInsensitive) ==
+        0) {
+        if (QGuiApplication::topLevelAt(gp) != m_boardWindow.data()) return false;
+    } else if (!m_boardWindow->geometry().contains(gp)) {
+        return false;
+    }
+    const QPointF local = m_boardWindow->mapFromGlobal(globalPos);
+    if (local.x() < 0.0 || local.y() < 0.0 || local.x() > m_boardWindow->width() ||
+        local.y() > m_boardWindow->height()) {
+        return false;
+    }
+    if (outLocalPos != nullptr) *outLocalPos = local;
+    return true;
 }
 
 bool AppShellController::windowMaximized() const noexcept {
@@ -468,22 +740,24 @@ bool AppShellController::windowMaximized() const noexcept {
 }
 
 bool AppShellController::eventFilter(QObject* watched, QEvent* event) {
-    if (watched == m_window && event != nullptr) {
+    if ((watched == m_window || watched == m_boardWindow) && event != nullptr) {
+        auto* targetWin = static_cast<QQuickWindow*>(watched);
         switch (event->type()) {
             case QEvent::MouseButtonPress: {
                 const auto* mouseEvent = static_cast<QMouseEvent*>(event);
-                if (mouseEvent->button() == Qt::BackButton) {
+                if (targetWin == m_window && mouseEvent->button() == Qt::BackButton) {
                     emit navigationBackRequested();
                     return true;
                 }
-                if (mouseEvent->button() == Qt::ForwardButton) {
+                if (targetWin == m_window && mouseEvent->button() == Qt::ForwardButton) {
                     emit navigationForwardRequested();
                     return true;
                 }
-                blurTextInputIfOutside(mouseEvent->scenePosition());
+                blurTextInputIfOutside(targetWin, mouseEvent->scenePosition());
                 break;
             }
             case QEvent::KeyPress: {
+                if (targetWin != m_window) break;
                 const auto* keyEvent = static_cast<QKeyEvent*>(event);
                 if (m_shortcutRecording) {
                     if (keyEvent->isAutoRepeat()) return true;
@@ -503,14 +777,14 @@ bool AppShellController::eventFilter(QObject* watched, QEvent* event) {
                 break;
             }
             case QEvent::KeyRelease: {
-                if (m_shortcutRecording) {
+                if (targetWin == m_window && m_shortcutRecording) {
                     return true;
                 }
                 break;
             }
             case QEvent::FocusOut:
             case QEvent::WindowDeactivate: {
-                if (m_shortcutRecording) {
+                if (targetWin == m_window && m_shortcutRecording) {
                     setShortcutRecording(false);
                     emit shortcutRecordCancelled();
                 }
@@ -524,20 +798,24 @@ bool AppShellController::eventFilter(QObject* watched, QEvent* event) {
 }
 
 void AppShellController::blurActiveTextInput() {
-    if (!m_window) return;
-    if (QQuickItem* focused = m_window->activeFocusItem(); isTextInputItem(focused)) {
+    blurActiveTextInputIn(m_window);
+}
+
+void AppShellController::blurActiveTextInputIn(QQuickWindow* targetWin) {
+    if (targetWin == nullptr) return;
+    if (QQuickItem* focused = targetWin->activeFocusItem(); isTextInputItem(focused)) {
         focused->setFocus(false);
-        emit canvasFocusRequested();
+        if (targetWin == m_window) emit canvasFocusRequested();
     }
 }
 
-void AppShellController::blurTextInputIfOutside(const QPointF& scenePos) {
-    if (!m_window) return;
-    QQuickItem* focused = m_window->activeFocusItem();
+void AppShellController::blurTextInputIfOutside(QQuickWindow* targetWin, const QPointF& scenePos) {
+    if (targetWin == nullptr) return;
+    QQuickItem* focused = targetWin->activeFocusItem();
     const QQuickItem* container = isTextInputItem(focused) ? findFocusContainer(focused) : nullptr;
     if (container != nullptr && !container->contains(container->mapFromScene(scenePos))) {
         focused->setFocus(false);
-        emit canvasFocusRequested();
+        if (targetWin == m_window) emit canvasFocusRequested();
     }
 }
 
@@ -572,6 +850,12 @@ void AppShellController::loadState() {
     m_thumbGenMode = choice("thumbGenMode", {"on_demand"}, "background");
     m_thumbDiskQuotaMb = iVal("thumbDiskQuotaMb", 4096, 512, 65536);
     m_syncThumbsToLibrary = bVal("syncThumbsToLibrary", false);
+    m_boardWindowAlwaysOnTop = bVal("boardWindowAlwaysOnTop", false);
+    m_boardWinX = obj.value(QStringLiteral("boardWindowX")).toInt(-1);
+    m_boardWinY = obj.value(QStringLiteral("boardWindowY")).toInt(-1);
+    m_boardWinWidth = iVal("boardWindowWidth", kDefaultBoardWindowWidth, kMinBoardWindowWidth, 16384);
+    m_boardWinHeight =
+        iVal("boardWindowHeight", kDefaultBoardWindowHeight, kMinBoardWindowHeight, 16384);
     m_shortcutOverrides.clear();
     const QJsonObject scObj = obj.value(QStringLiteral("shortcutOverrides")).toObject();
     for (auto it = scObj.constBegin(); it != scObj.constEnd(); ++it) {
@@ -621,6 +905,11 @@ void AppShellController::saveState() const {
             {QStringLiteral("syncThumbsToLibrary"), m_syncThumbsToLibrary},
             {QStringLiteral("activeViewMode"), m_activeViewMode},
             {QStringLiteral("galleryColumns"), m_galleryColumns},
+            {QStringLiteral("boardWindowAlwaysOnTop"), m_boardWindowAlwaysOnTop},
+            {QStringLiteral("boardWindowX"), m_boardWinX},
+            {QStringLiteral("boardWindowY"), m_boardWinY},
+            {QStringLiteral("boardWindowWidth"), m_boardWinWidth},
+            {QStringLiteral("boardWindowHeight"), m_boardWinHeight},
             {QStringLiteral("shortcutOverrides"), scObj},
         });
 }

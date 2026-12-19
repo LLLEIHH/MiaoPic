@@ -560,6 +560,11 @@ fn commit_prepared_batch(
             match action {
                 CommitAction::Duplicate { existing_asset_id, folder_id } => {
                     outcome.duplicates += 1;
+                    if outcome.resolved_asset_ids.len() < MAX_ASSET_IDS
+                        && !outcome.resolved_asset_ids.iter().any(|id| id == existing_asset_id)
+                    {
+                        outcome.resolved_asset_ids.push(existing_asset_id.clone());
+                    }
                     if let Some(folder) = folder_id {
                         let _ = c
                             .prepare_cached(
@@ -616,6 +621,11 @@ fn commit_prepared_batch(
                             outcome.created += 1;
                             if outcome.asset_ids.len() < MAX_ASSET_IDS {
                                 outcome.asset_ids.push(prep.asset_id.clone());
+                            }
+                            if outcome.resolved_asset_ids.len() < MAX_ASSET_IDS
+                                && !outcome.resolved_asset_ids.iter().any(|id| id == &prep.asset_id)
+                            {
+                                outcome.resolved_asset_ids.push(prep.asset_id.clone());
                             }
                         }
                         Err(e) => {

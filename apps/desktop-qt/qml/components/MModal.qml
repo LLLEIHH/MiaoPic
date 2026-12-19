@@ -42,7 +42,7 @@ Item {
         id: modalCard
         anchors.centerIn: parent
         width: Math.min(modal.dialogWidth, parent.width - 36)
-        height: Math.min(dialogCol.implicitHeight + 32, parent.height - 48)
+        height: Math.min(dialogCol.implicitHeight + 40, parent.height - 48)
         opacity: modal.open ? 1.0 : 0.0
         scale: modal.open ? 1.0 : 0.965
         Behavior on opacity { NumberAnimation { duration: Theme.animModal; easing.type: Easing.OutCubic } }
@@ -71,8 +71,8 @@ Item {
         ColumnLayout {
             id: dialogCol
             anchors.fill: parent
-            anchors.margins: 16
-            spacing: Theme.spacingMd
+            anchors.margins: 20
+            spacing: 14
 
             RowLayout {
                 Layout.fillWidth: true
@@ -111,7 +111,7 @@ Item {
             ColumnLayout {
                 id: bodyContainer
                 Layout.fillWidth: true
-                spacing: Theme.spacingSm
+                spacing: 12
             }
         }
     }

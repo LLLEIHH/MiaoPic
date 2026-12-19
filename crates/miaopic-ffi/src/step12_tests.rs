@@ -371,3 +371,78 @@ fn eagle_import_clipboard_offline_relocate_and_watcher_flow() {
         assert_eq!(cl, MiaoFfiErrorCode::Ok, "{clm}");
     });
 }
+
+#[test]
+fn import_paths_returns_resolved_assets_including_duplicates() {
+    let _g = SERIAL.lock().unwrap();
+    let tmp = TempDir::new().unwrap();
+    let lib_dir = tmp.path().join("lib");
+    let db_path = lib_dir.join("library.db");
+    let src_dir = tmp.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    let img_a = src_dir.join("alpha.png");
+    let img_b = src_dir.join("beta.png");
+    fs::write(&img_a, make_png(24, 16, [10, 120, 220, 255])).unwrap();
+    fs::write(&img_b, make_png(12, 18, [220, 80, 40, 255])).unwrap();
+
+    let db_c = CString::new(db_path.to_string_lossy().as_ref()).unwrap();
+
+    with_engine(|eng| unsafe {
+        let (tx, rx) = mpsc::channel();
+        let waiter = SyncWaiter { tx };
+        let (c0, _, _) = take_res(miaopic_library_open_async(
+            eng, 1, db_c.as_ptr(), false, false, Some(collect_done),
+            (&waiter as *const SyncWaiter) as *mut c_void,
+        ));
+        assert_eq!(c0, MiaoFfiErrorCode::Ok);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().0, MiaoFfiErrorCode::Ok);
+
+        let req1 = serde_json::json!({
+            "paths": [img_a.to_string_lossy()],
+            "mode": "managed",
+            "duplicatePolicy": "skip"
+        });
+        let req1_c = CString::new(req1.to_string()).unwrap();
+        let (s1, sm1, _) = take_res(miaopic_import_paths_async(
+            eng, 2, db_c.as_ptr(), req1_c.as_ptr(), None, std::ptr::null_mut(),
+            Some(collect_done), (&waiter as *const SyncWaiter) as *mut c_void,
+        ));
+        assert_eq!(s1, MiaoFfiErrorCode::Ok, "{sm1}");
+        let (d1, dm1, dj1) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(d1, MiaoFfiErrorCode::Ok, "{dm1}");
+        let v1: Value = serde_json::from_str(&dj1).unwrap();
+        assert_eq!(v1["created"], 1);
+        let id_a = v1["assetIds"][0].as_str().unwrap().to_string();
+        assert_eq!(v1["resolvedAssetIds"][0].as_str().unwrap(), id_a);
+        assert_eq!(v1["resolvedAssets"].as_array().unwrap().len(), 1);
+        assert_eq!(v1["resolvedAssets"][0]["naturalWidth"], 24);
+        assert_eq!(v1["resolvedAssets"][0]["naturalHeight"], 16);
+        assert!(!v1["resolvedAssets"][0]["absPath"].as_str().unwrap().is_empty());
+
+        // 再次导入 alpha.png（重复） + beta.png（新图）
+        let req2 = serde_json::json!({
+            "paths": [img_a.to_string_lossy(), img_b.to_string_lossy()],
+            "mode": "managed",
+            "duplicatePolicy": "skip"
+        });
+        let req2_c = CString::new(req2.to_string()).unwrap();
+        let (s2, sm2, _) = take_res(miaopic_import_paths_async(
+            eng, 3, db_c.as_ptr(), req2_c.as_ptr(), None, std::ptr::null_mut(),
+            Some(collect_done), (&waiter as *const SyncWaiter) as *mut c_void,
+        ));
+        assert_eq!(s2, MiaoFfiErrorCode::Ok, "{sm2}");
+        let (d2, dm2, dj2) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(d2, MiaoFfiErrorCode::Ok, "{dm2}");
+        let v2: Value = serde_json::from_str(&dj2).unwrap();
+        assert_eq!(v2["created"], 1);
+        assert_eq!(v2["duplicates"], 1);
+        assert_eq!(v2["assetIds"].as_array().unwrap().len(), 1);
+        let resolved = v2["resolvedAssets"].as_array().unwrap();
+        assert_eq!(resolved.len(), 2);
+        assert!(resolved.iter().any(|a| a["id"] == id_a && a["naturalWidth"] == 24));
+        assert!(resolved.iter().any(|a| a["naturalWidth"] == 12 && a["naturalHeight"] == 18));
+
+        let (cl, clm, _) = take_res(miaopic_library_close(eng, db_c.as_ptr()));
+        assert_eq!(cl, MiaoFfiErrorCode::Ok, "{clm}");
+    });
+}

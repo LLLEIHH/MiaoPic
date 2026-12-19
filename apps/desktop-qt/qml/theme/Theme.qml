@@ -31,9 +31,10 @@ QtObject {
     readonly property color bgSurfaceSubtle:  isDark ? "#0AFFFFFF" : "#070F1118"
 
     // 2. 高穿透磨砂玻璃着色层（搭配 GlassSurface.qml 的 MultiEffect + SDF 阴影/内高光使用）
-    readonly property color glassDrawer:      isDark ? "#CC121217" : "#D4F4F4F8" // 80% / 83%
-    readonly property color glassHud:         isDark ? "#C717171E" : "#DCFFFFFF" // 78% / 86%
-    readonly property color glassPopover:     isDark ? "#E317171E" : "#EBFFFFFF" // 89% / 92%
+    readonly property color glassDrawer:      isDark ? "#E6121218" : "#EDF3F3F8" // 90% / 93%
+    readonly property color glassHud:         isDark ? "#DB16161D" : "#E8FFFFFF" // 86% / 91%
+    readonly property color glassModal:       isDark ? "#EB141419" : "#F2F6F6FA" // 92% / 95%
+    readonly property color glassPopover:     isDark ? "#ED16161C" : "#F2FFFFFF" // 93% / 95%
     readonly property color glassBadge:       isDark ? "#BD0D0D12" : "#D6FFFFFF" // 74% / 84%
     readonly property color bgBadge:          glassBadge
 
@@ -41,11 +42,12 @@ QtObject {
     readonly property color bgInput:          isDark ? "#4D000000" : "#090F1118"
     readonly property color bgInputHover:     isDark ? "#61000000" : "#0F0F1118"
     readonly property color bgInputFocus:     isDark ? "#87000000" : "#F5FFFFFF"
-    readonly property color bgHover:          isDark ? "#12FFFFFF" : "#0D0F1118"
-    readonly property color bgPressed:        isDark ? "#1CFFFFFF" : "#160F1118"
-    readonly property color bgChip:           isDark ? "#0DFFFFFF" : "#090F1118"
+    readonly property color bgHover:          isDark ? "#1BFFFFFF" : "#120F1118"
+    readonly property color bgPressed:        isDark ? "#24FFFFFF" : "#1A0F1118"
+    readonly property color bgChip:           isDark ? "#13FFFFFF" : "#0B0F1118"
 
     readonly property color borderSubtle:     isDark ? "#14FFFFFF" : "#120F1118" // 8% / 7% 精致发丝边
+    readonly property color borderSection:    isDark ? "#1CFFFFFF" : "#180F1118" // 11% / 9.5% 清晰的分组发丝线
     readonly property color borderHud:        isDark ? "#26FFFFFF" : "#1A0F1118" // 15% / 10% 细腻玻璃描边
     readonly property color borderCard:       isDark ? "#14FFFFFF" : "#100F1118" // 8% / 6.3% 卡片界线
     readonly property color borderStrong:     isDark ? "#2CFFFFFF" : "#260F1118" // 17% / 15% 悬停/强调描边
@@ -63,8 +65,8 @@ QtObject {
     readonly property color textPrimary:      isDark ? "#F4F4F7" : "#141419"       // 100%（L1 主标题 / 高亮态）
     readonly property color textEmphasis:     isDark ? "#F2F4F4F7" : "#F2141419"   // 95%（L2 局部强调）
     readonly property color textBody:         isDark ? "#E6F4F4F7" : "#E6141419"   // 90%（L3 常规内容）
-    readonly property color textSecondary:    isDark ? "#A6F4F4F7" : "#A6141419"   // 65%（L4 次要元数据）
-    readonly property color textMuted:        isDark ? "#94F4F4F7" : "#94141419"   // 58%（L4 快捷键 / 占位符 / 禁用项）
+    readonly property color textSecondary:    isDark ? "#ADF4F4F7" : "#AD141419"   // 68%（L4 次要元数据）
+    readonly property color textMuted:        isDark ? "#90F4F4F7" : "#8F141419"   // 56%（L4 快捷键 / 占位符 / 说明）
 
     readonly property string accentPreset:    AppShellController.accentPreset
     readonly property color accent: {
@@ -126,12 +128,12 @@ QtObject {
     // 现有业务组件语义别名（自动随双主题热切换，保持零硬编码）
     readonly property color bgChrome:         bgHudSolid
     readonly property color bgSurface:        bgHudSolid
-    readonly property color bgPopover:        isDark ? "#EB18181E" : "#F5FFFFFF"
+    readonly property color bgPopover:        isDark ? "#F517171D" : "#FAFFFFFF"
     readonly property color bgElevated:       bgCard
     readonly property color bgActive:         accentSoft
     readonly property color borderDivider:    borderSubtle
     readonly property color selectionFill:    accentSoft
-    readonly property color overlayScrim:     isDark ? "#B8050507" : "#66141418"
+    readonly property color overlayScrim:     isDark ? "#C4050508" : "#7814141A"
     readonly property color previewScrim:     isDark ? "#E80C0C0E" : "#EB141418"
     readonly property color badgeScrim:       glassBadge
     readonly property color closeHover:       "#DC2626"

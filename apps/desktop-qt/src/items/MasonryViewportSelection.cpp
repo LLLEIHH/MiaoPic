@@ -168,7 +168,8 @@ void MasonryViewportItem::mouseMoveEvent(QMouseEvent* event) {
             m_dragMode = DragMode::CardDrag;
             if (!m_selectedIndices.contains(m_pressHitIndex)) selectSingle(m_pressHitIndex);
             const QPointF s = mapToScene(cur);
-            emit cardDragStarted(selectedIndices(), s.x(), s.y());
+            const QPointF g = event->globalPosition();
+            emit cardDragStarted(selectedIndices(), s.x(), s.y(), g.x(), g.y());
             event->accept();
             return;
         }
@@ -204,7 +205,8 @@ void MasonryViewportItem::mouseMoveEvent(QMouseEvent* event) {
 
     if (m_dragMode == DragMode::CardDrag) {
         const QPointF s = mapToScene(cur);
-        emit cardDragMoved(s.x(), s.y());
+        const QPointF g = event->globalPosition();
+        emit cardDragMoved(s.x(), s.y(), g.x(), g.y());
         event->accept();
     }
 }
@@ -243,7 +245,8 @@ void MasonryViewportItem::mouseReleaseEvent(QMouseEvent* event) {
     }
     if (finishedMode == DragMode::CardDrag) {
         const QPointF s = mapToScene(event->position());
-        emit cardDragFinished(s.x(), s.y());
+        const QPointF g = event->globalPosition();
+        emit cardDragFinished(s.x(), s.y(), g.x(), g.y());
         event->accept();
         return;
     }

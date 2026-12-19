@@ -112,9 +112,9 @@ Item {
 
     Flickable {
         id: inspFlick
-        anchors { fill: parent; leftMargin: 14; rightMargin: 10; topMargin: 12; bottomMargin: 12 }
+        anchors { fill: parent; leftMargin: 16; rightMargin: 12; topMargin: 14; bottomMargin: 14 }
         contentWidth: width
-        contentHeight: contentCol.implicitHeight + 12
+        contentHeight: contentCol.implicitHeight + 16
         clip: true
         boundsBehavior: Flickable.StopAtBounds
         ScrollBar.vertical: MScrollBar { id: inspVBar }
@@ -122,7 +122,7 @@ Item {
         ColumnLayout {
             id: contentCol
             width: Math.max(0, inspFlick.width - 10)
-            spacing: 11
+            spacing: 15
 
             // 顶栏
             RowLayout {
@@ -279,11 +279,10 @@ Item {
                             id: cpChip
                             required property var modelData
                             visible: inspectorRoot.detailPalettes.length > 0 && inspectorRoot.hoveredHex.length === 0
-                            implicitWidth: cpLbl.implicitWidth + 10; implicitHeight: 20; radius: 4
-                            color: cpMouse.pressed ? Theme.accentRing : (cpMouse.containsMouse ? Theme.accentSoft : Theme.bgChip)
-                            border.width: 1; border.color: cpMouse.containsMouse ? Theme.accentRing : Theme.borderSubtle
+                            implicitWidth: cpLbl.implicitWidth + 10; implicitHeight: 20; radius: 10
+                            color: cpMouse.pressed ? Theme.accentRing : (cpMouse.containsMouse ? Theme.accentSoft : "transparent")
+                            border.width: 0
                             Behavior on color { ColorAnimation { duration: Theme.animMicro } }
-                            Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
                             MText { id: cpLbl; anchors.centerIn: parent; text: String(cpChip.modelData.lbl); color: cpMouse.containsMouse ? Theme.accentText : Theme.textSecondary; fontSize: Theme.fontSizeXs }
                             MouseArea { id: cpMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: StudioController.copyPaletteAs(inspectorRoot.detailPalettes, String(cpChip.modelData.id)) }
                         }
@@ -343,17 +342,17 @@ Item {
 
             // 2×2 元数据矩阵
             GridLayout {
-                Layout.fillWidth: true; Layout.minimumWidth: 0; columns: 2; columnSpacing: 6; rowSpacing: 6
+                Layout.fillWidth: true; Layout.minimumWidth: 0; columns: 2; columnSpacing: 8; rowSpacing: 8
                 Repeater {
                     model: inspectorRoot.monoMatrixCards()
                     delegate: Rectangle {
                         id: mCell
                         required property var modelData
-                        Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.preferredWidth: 1; implicitHeight: 48
-                        radius: Theme.radiusSm; color: Theme.bgSurfaceSubtle; border.width: 1; border.color: Theme.borderSubtle
+                        Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.preferredWidth: 1; implicitHeight: 54
+                        radius: Theme.radiusSm; color: Theme.bgSurfaceSubtle; border.width: 0
                         Column {
-                            anchors { fill: parent; leftMargin: 10; rightMargin: 10; topMargin: 6 }
-                            spacing: 3
+                            anchors { fill: parent; leftMargin: 10; rightMargin: 10; topMargin: 8 }
+                            spacing: 4
                             MText { width: parent.width; text: String(mCell.modelData.k); color: Theme.textMuted; fontSize: Theme.fontSizeXs; elideRight: true }
                             MText { width: parent.width; text: String(mCell.modelData.v); color: Theme.textEmphasis; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; elideRight: true }
                         }
@@ -364,7 +363,7 @@ Item {
             // 扩展路径 / 色彩配置 / HDR 明细
             ColumnLayout {
                 visible: inspectorRoot.cachedExtraMetaRows.length > 0
-                Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 5
+                Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 8
                 Repeater {
                     model: inspectorRoot.cachedExtraMetaRows
                     delegate: RowLayout {

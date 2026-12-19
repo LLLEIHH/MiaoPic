@@ -67,8 +67,7 @@ MModal {
         implicitHeight: 40
         radius: Theme.radiusSm
         color: Theme.bgSurfaceSubtle
-        border.width: 1
-        border.color: Theme.borderSubtle
+        border.width: 0
 
         RowLayout {
             anchors { fill: parent; leftMargin: 12; rightMargin: 10 }

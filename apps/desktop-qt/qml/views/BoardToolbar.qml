@@ -9,6 +9,7 @@ Item {
 
     property Item backdropSource: null
     property bool drawerOpen: false
+    property bool inDetachedWindow: false
     property real canvasZoom: 1.0
     property int glassEpoch: 0
 
@@ -16,6 +17,7 @@ Item {
     signal addTextRequested()
     signal toggleDrawerRequested()
     signal resetViewportRequested()
+    signal detachWindowRequested()
     signal exportRequested()
 
     property string openMenu: ""  // "" | "align" | "normalize"
@@ -77,6 +79,7 @@ Item {
             MButton {
                 text: "+ 小画板"
                 compact: true
+                variant: "ghost"
                 enabled: !LibraryController.readOnly
                 onClicked: barRoot.addFrameRequested()
             }
@@ -84,6 +87,7 @@ Item {
             MButton {
                 text: "+ 文字"
                 compact: true
+                variant: "ghost"
                 enabled: !LibraryController.readOnly
                 onClicked: barRoot.addTextRequested()
             }
@@ -91,6 +95,7 @@ Item {
             MButton {
                 text: barRoot.drawerOpen ? "收起素材" : "+ 从库加图"
                 compact: true
+                variant: "ghost"
                 active: barRoot.drawerOpen
                 enabled: !LibraryController.readOnly
                 onClicked: barRoot.toggleDrawerRequested()
@@ -178,6 +183,15 @@ Item {
                 compact: true
                 variant: "ghost"
                 onClicked: barRoot.resetViewportRequested()
+            }
+
+            MIconButton {
+                visible: !barRoot.inDetachedWindow
+                iconName: "external"
+                tooltipText: "独立窗口打开"
+                buttonSize: 28
+                iconSize: 15
+                onClicked: barRoot.detachWindowRequested()
             }
 
             MButton {

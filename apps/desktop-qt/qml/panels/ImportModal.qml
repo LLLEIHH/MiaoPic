@@ -61,7 +61,9 @@ MModal {
     MText { text: "当前素材库"; color: Theme.textEmphasis; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis }
 
     MSettingsRow {
-        cardColor: Theme.bgElevated
+        surfaceCard: true
+        showDivider: false
+        cardColor: Theme.bgSurfaceSubtle
         title: LibraryController.libraryName + (LibraryController.readOnly ? "（只读）" : "")
         titleColor: Theme.textPrimary
         titleBold: true

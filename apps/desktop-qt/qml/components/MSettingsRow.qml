@@ -10,9 +10,11 @@ Rectangle {
 
     property string title: ""
     property string description: ""
-    property color titleColor: Theme.textBody
-    property bool titleBold: false
-    property int controlSpacing: 8
+    property color titleColor: Theme.textPrimary
+    property bool titleBold: true
+    property int controlSpacing: 10
+    property bool showDivider: true
+    property bool surfaceCard: false
     property bool showFooterDivider: false
     property color cardColor: Theme.bgSurfaceSubtle
     property color cardBorderColor: Theme.borderSubtle
@@ -22,19 +24,24 @@ Rectangle {
 
     Layout.fillWidth: true
     Layout.minimumWidth: 0
-    implicitHeight: cardCol.implicitHeight + 22
-    radius: Theme.radiusCard
-    antialiasing: true
-    color: rowRoot.cardColor
-    border.width: 1
-    border.color: rowRoot.cardBorderColor
+    implicitHeight: cardCol.implicitHeight + (rowRoot.surfaceCard ? 26 : 28)
+    radius: rowRoot.surfaceCard ? Theme.radiusCard : 0
+    antialiasing: rowRoot.surfaceCard
+    color: rowRoot.surfaceCard ? rowRoot.cardColor : "transparent"
+    border.width: 0
     Behavior on color { ColorAnimation { duration: Theme.animNormal } }
-    Behavior on border.color { ColorAnimation { duration: Theme.animNormal } }
 
     ColumnLayout {
         id: cardCol
-        anchors { left: parent.left; right: parent.right; top: parent.top; leftMargin: 14; rightMargin: 14; topMargin: 11 }
-        spacing: 8
+        anchors {
+            left: parent.left
+            right: parent.right
+            top: parent.top
+            leftMargin: rowRoot.surfaceCard ? 14 : 4
+            rightMargin: rowRoot.surfaceCard ? 14 : 4
+            topMargin: rowRoot.surfaceCard ? 13 : 14
+        }
+        spacing: 12
 
         RowLayout {
             Layout.fillWidth: true
@@ -44,7 +51,8 @@ Rectangle {
             ColumnLayout {
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
-                spacing: 2
+                Layout.rightMargin: 16
+                spacing: 4
 
                 MText {
                     Layout.fillWidth: true
@@ -63,7 +71,8 @@ Rectangle {
                     text: rowRoot.description
                     color: Theme.textMuted
                     fontSize: Theme.fontSizeXs
-                    elideRight: true
+                    wrap: true
+                    maxLines: 3
                 }
             }
 
@@ -85,7 +94,14 @@ Rectangle {
             visible: children.length > 0
             Layout.fillWidth: true
             Layout.minimumWidth: 0
-            spacing: 6
+            spacing: 10
         }
+    }
+
+    Rectangle {
+        visible: !rowRoot.surfaceCard && rowRoot.showDivider
+        anchors { left: parent.left; right: parent.right; bottom: parent.bottom; leftMargin: 4; rightMargin: 4 }
+        height: 1
+        color: Theme.borderSection
     }
 }

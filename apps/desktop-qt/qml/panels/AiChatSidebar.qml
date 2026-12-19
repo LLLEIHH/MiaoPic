@@ -25,8 +25,8 @@ Item {
     }
 
     ColumnLayout {
-        anchors { fill: parent; margins: 12 }
-        spacing: 8
+        anchors { fill: parent; margins: 14 }
+        spacing: 10
 
         // 1. 顶部标题栏 + 会话操作 + 关闭按钮
         RowLayout {
@@ -46,6 +46,7 @@ Item {
             MButton {
                 Layout.alignment: Qt.AlignVCenter
                 text: "+ 新对话"
+                variant: "ghost"
                 compact: true
                 onClicked: AiMcpController.createChatSession("新对话")
             }
@@ -143,7 +144,7 @@ Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
             clip: true
-            spacing: 8
+            spacing: 12
             model: AiMcpController.chatMessages
             onCountChanged: Qt.callLater(() => msgList.positionViewAtEnd())
 
@@ -187,20 +188,17 @@ Item {
                 readonly property string batchId: String(msgBubble.modelData.batchId || "")
 
                 width: msgList.width
-                implicitHeight: bubbleCol.implicitHeight + 18
+                implicitHeight: bubbleCol.implicitHeight + 24
                 radius: Theme.radiusSm
                 color: msgBubble.isUser
                     ? Theme.accentSoft
-                    : (Theme.isDark ? "#1CFFFFFF" : "#120F172A")
-                border.width: 1
-                border.color: msgBubble.isUser
-                    ? Theme.accentRing
-                    : (Theme.isDark ? "#24FFFFFF" : "#1E0F172A")
+                    : Theme.bgSurfaceSubtle
+                border.width: 0
 
                 ColumnLayout {
                     id: bubbleCol
-                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 9 }
-                    spacing: 6
+                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
+                    spacing: 8
 
                     MText {
                         text: msgBubble.isUser ? "你" : "MiaoPic AI"
@@ -230,7 +228,7 @@ Item {
                                     anchors.centerIn: parent
                                     text: (traceChip.modelData.ok ? "✓ " : "✕ ") + String(traceChip.modelData.toolName || "")
                                     fontFamily: Theme.fontMono
-                                    fontSize: 10
+                                    fontSize: Theme.fontSizeXs
                                     color: traceChip.modelData.ok ? Theme.statusOk : Theme.statusError
                                 }
                             }
@@ -242,7 +240,7 @@ Item {
                         text: String(msgBubble.modelData.content || "")
                         color: Theme.textPrimary
                         font.family: Theme.fontFamilyUI
-                        font.pixelSize: Theme.fontSizeSm
+                        font.pixelSize: Theme.fontSizeMd
                         font.hintingPreference: Font.PreferNoHinting
                         wrapMode: TextEdit.Wrap
                         readOnly: true
@@ -258,7 +256,7 @@ Item {
                             text: "批次 " + msgBubble.batchId.slice(0, 10) + "..."
                             color: Theme.textMuted
                             fontFamily: Theme.fontMono
-                            fontSize: 10
+                            fontSize: Theme.fontSizeXs
                         }
                         MButton {
                             text: "撤销"
@@ -289,30 +287,35 @@ Item {
             MButton {
                 text: "打标 + OCR"
                 compact: true
+                pill: true
                 enabled: !AiMcpController.aiTaskRunning && !LibraryController.readOnly
                 onClicked: AiMcpController.runVisionBatch("tag_ocr", sidebarRoot.selectedAssetIds)
             }
             MButton {
                 text: "图钉批注"
                 compact: true
+                pill: true
                 enabled: !AiMcpController.aiTaskRunning && !LibraryController.readOnly
                 onClicked: AiMcpController.runVisionBatch("pins", sidebarRoot.selectedAssetIds)
             }
             MButton {
                 text: "反推提示词"
                 compact: true
+                pill: true
                 enabled: !AiMcpController.aiTaskRunning && !LibraryController.readOnly
                 onClicked: AiMcpController.runVisionBatch("reverse_prompt", sidebarRoot.selectedAssetIds)
             }
             MButton {
                 text: "更新索引"
                 compact: true
+                pill: true
                 enabled: !AiMcpController.aiTaskRunning && !LibraryController.readOnly
                 onClicked: AiMcpController.buildSemanticIndex([])
             }
             MButton {
                 text: genPanel.visible ? "收起生图" : "AI 生图"
                 compact: true
+                pill: true
                 variant: "default"
                 active: genPanel.visible
                 enabled: !LibraryController.readOnly
@@ -330,9 +333,8 @@ Item {
             Layout.fillWidth: true
             implicitHeight: genCol.implicitHeight + 16
             radius: Theme.radiusSm
-            color: Theme.isDark ? "#1EFFFFFF" : "#140F172A"
-            border.width: 1
-            border.color: Theme.borderSubtle
+            color: Theme.bgSurfaceSubtle
+            border.width: 0
 
             property string genEngine: "comfyui"
             property string genWorkflowId: "builtin.comfy.txt2img"
@@ -357,7 +359,7 @@ Item {
                     MText {
                         text: BoardController.boardOpen ? "生成后放入白板" : "生成后自动入库"
                         color: Theme.textMuted
-                        fontSize: 10
+                        fontSize: Theme.fontSizeXs
                     }
                 }
 
@@ -423,12 +425,12 @@ Item {
                 fontSize: Theme.fontSizeXs
                 elideRight: true
             }
-            MButton {
-                text: sidebarRoot.attachImages ? "✓ 附带图片" : "仅传文字"
+            MToggleSwitch {
                 compact: true
-                variant: "default"
-                active: sidebarRoot.attachImages
-                onClicked: sidebarRoot.attachImages = !sidebarRoot.attachImages
+                label: "附带图片"
+                labelPosition: "left"
+                checked: sidebarRoot.attachImages
+                onToggled: (next) => { sidebarRoot.attachImages = next }
             }
         }
 

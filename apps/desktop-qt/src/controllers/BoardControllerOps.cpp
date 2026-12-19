@@ -1,5 +1,6 @@
 #include "controllers/BoardController.h"
 
+#include <QFileInfo>
 #include <QJsonObject>
 #include <QPair>
 #include <QVector>
@@ -10,6 +11,7 @@
 #include "controllers/EngineController.h"
 #include "controllers/LibraryController.h"
 #include "miaopic_ffi.h"
+#include "providers/MediaRegistry.h"
 
 namespace miaopic {
 
@@ -123,26 +125,56 @@ QString BoardController::addTextNode(const QString& text, double worldX, double 
                          120.0, 60.0, width, height);
 }
 
-void BoardController::addImageNodes(const QStringList& assetIds, double worldX, double worldY) {
-    if (!m_boardOpen || assetIds.isEmpty() || !ensureWritable(QStringLiteral("addImages"))) return;
+QVariantMap BoardController::hitTestDropFrameAtWorld(double worldX, double worldY) const {
+    QVariantMap best;
+    for (const BoardNodeItemData& n : m_nodes) {
+        if (n.nodeType != QStringLiteral("frame") || isNodeEffectivelyLocked(n.id)) continue;
+        const QPointF fw = computeWorldPos(n.id);
+        const QRectF r(fw.x(), fw.y(), n.width, n.height);
+        if (r.contains(QPointF(worldX, worldY))) {
+            best = QVariantMap{
+                {QStringLiteral("id"), n.id},
+                {QStringLiteral("title"),
+                 n.cachedTitle.isEmpty() ? QStringLiteral("小画板") : n.cachedTitle},
+                {QStringLiteral("wx"), fw.x()},
+                {QStringLiteral("wy"), fw.y()},
+                {QStringLiteral("width"), n.width},
+                {QStringLiteral("height"), n.height},
+            };
+        }
+    }
+    return best;
+}
+
+void BoardController::addImageNodesInternal(const QVector<BoardImageDropInput>& items,
+                                            double worldX, double worldY, bool centerOnDropPoint,
+                                            bool autoAttachToFrame, bool showFeedbackToast) {
+    if (!m_boardOpen || items.isEmpty() || !ensureWritable(QStringLiteral("addImages"))) return;
+
+    QString targetFrameId;
+    QString targetFrameTitle;
+    QPointF frameWorldPos(0.0, 0.0);
+    if (autoAttachToFrame) {
+        const QVariantMap hitFrame = hitTestDropFrameAtWorld(worldX, worldY);
+        if (!hitFrame.isEmpty()) {
+            targetFrameId = hitFrame.value(QStringLiteral("id")).toString();
+            targetFrameTitle = hitFrame.value(QStringLiteral("title")).toString();
+            frameWorldPos = QPointF(hitFrame.value(QStringLiteral("wx")).toDouble(),
+                                    hitFrame.value(QStringLiteral("wy")).toDouble());
+        }
+    }
+
     BoardUndoEntry u;
     QStringList created;
-    created.reserve(assetIds.size());
+    created.reserve(items.size());
     QString topZ = currentMaxZ();
     int col = 0;
-    for (const QString& aid : assetIds) {
-        const QVariantMap meta =
-            m_libraryCtrl != nullptr ? m_libraryCtrl->assetById(aid) : QVariantMap{};
-        const double nw = meta.value(QStringLiteral("naturalWidth")).toDouble();
-        const double nh = meta.value(QStringLiteral("naturalHeight")).toDouble();
+    for (const BoardImageDropInput& inp : items) {
+        if (inp.assetId.isEmpty()) continue;
+        const double nw = inp.naturalWidth;
+        const double nh = inp.naturalHeight;
         const double aspect = (nw > 0.0 && nh > 0.0) ? (nw / nh) : 1.0;
 
-        BoardNodeItemData n;
-        n.id = makeNodeId();
-        n.nodeType = QStringLiteral("image");
-        n.assetId = aid;
-        n.x = worldX + (col % 4) * 260.0;
-        n.y = worldY + (col / 4) * 240.0;
         double initW = 240.0;
         double initH = initW / aspect;
         if (initH > 520.0) {
@@ -152,18 +184,33 @@ void BoardController::addImageNodes(const QStringList& assetIds, double worldX, 
             initH = 64.0;
             initW = std::min(640.0, initH * aspect);
         }
+
+        const double cellOffsetX = (col % 4) * 260.0;
+        const double cellOffsetY = (col / 4) * 240.0;
+        const double desiredWx = centerOnDropPoint ? (worldX - initW * 0.5 + cellOffsetX)
+                                                   : (worldX + cellOffsetX);
+        const double desiredWy = centerOnDropPoint ? (worldY - initH * 0.5 + cellOffsetY)
+                                                   : (worldY + cellOffsetY);
+
+        BoardNodeItemData n;
+        n.id = makeNodeId();
+        n.parentId = targetFrameId;
+        n.nodeType = QStringLiteral("image");
+        n.assetId = inp.assetId;
+        n.x = targetFrameId.isEmpty() ? desiredWx : (desiredWx - frameWorldPos.x());
+        n.y = targetFrameId.isEmpty() ? desiredWy : (desiredWy - frameWorldPos.y());
         n.width = initW;
         n.height = initH;
         topZ = nextFractionalZAfter(topZ);
         if (topZ.isEmpty()) topZ = nextLocalTopZ();
         n.zIndex = topZ;
-        n.assetFileName = meta.value(QStringLiteral("fileName")).toString();
-        n.assetExt = meta.value(QStringLiteral("ext")).toString();
-        n.assetAbsPath = meta.value(QStringLiteral("absPath")).toString();
-        n.assetFileHash = meta.value(QStringLiteral("fileHash")).toString();
+        n.assetFileName = inp.fileName;
+        n.assetExt = inp.ext;
+        n.assetAbsPath = inp.absPath;
+        n.assetFileHash = inp.fileHash;
         n.naturalWidth = nw;
         n.naturalHeight = nh;
-        n.assetOffline = meta.value(QStringLiteral("isOffline")).toBool();
+        n.assetOffline = inp.isOffline;
 
         m_nodeIndexById.insert(n.id, static_cast<int>(m_nodes.size()));
         m_nodes.push_back(n);
@@ -174,12 +221,103 @@ void BoardController::addImageNodes(const QStringList& assetIds, double worldX, 
         created.append(n.id);
         ++col;
     }
+    if (created.isEmpty()) return;
     pushUndo(std::move(u));
     m_selectedIds = created;
     registerNodeAssets();
     rebuildNodesVariant();
     emit selectionChanged();
     flushDirtyPatch();
+
+    if (showFeedbackToast) {
+        const QString msg = targetFrameId.isEmpty()
+                                ? QStringLiteral("已将 %1 项素材放入白板").arg(created.size())
+                                : QStringLiteral("已将 %1 项素材放入「%2」")
+                                      .arg(created.size())
+                                      .arg(targetFrameTitle);
+        showToast(msg, QStringLiteral("ok"));
+    }
+}
+
+void BoardController::addImageNodes(const QStringList& assetIds, double worldX, double worldY) {
+    if (!m_boardOpen || assetIds.isEmpty() || !ensureWritable(QStringLiteral("addImages"))) return;
+    QVector<BoardImageDropInput> items;
+    items.reserve(assetIds.size());
+    for (const QString& aid : assetIds) {
+        const QVariantMap meta =
+            m_libraryCtrl != nullptr ? m_libraryCtrl->assetById(aid) : QVariantMap{};
+        BoardImageDropInput inp;
+        inp.assetId = aid;
+        inp.fileName = meta.value(QStringLiteral("fileName")).toString();
+        inp.ext = meta.value(QStringLiteral("ext")).toString();
+        inp.absPath = meta.value(QStringLiteral("absPath")).toString();
+        inp.fileHash = meta.value(QStringLiteral("fileHash")).toString();
+        inp.naturalWidth = meta.value(QStringLiteral("naturalWidth")).toDouble();
+        inp.naturalHeight = meta.value(QStringLiteral("naturalHeight")).toDouble();
+        inp.isOffline = meta.value(QStringLiteral("isOffline")).toBool();
+        items.append(std::move(inp));
+    }
+    addImageNodesInternal(items, worldX, worldY, false, false, false);
+}
+
+void BoardController::dropImageNodesAtWorld(const QStringList& assetIds, double worldX,
+                                            double worldY) {
+    if (!m_boardOpen || assetIds.isEmpty() || !ensureWritable(QStringLiteral("dropImages"))) return;
+    QVector<BoardImageDropInput> items;
+    items.reserve(assetIds.size());
+    for (const QString& aid : assetIds) {
+        if (aid.isEmpty()) continue;
+        const QVariantMap meta =
+            m_libraryCtrl != nullptr ? m_libraryCtrl->assetById(aid) : QVariantMap{};
+        BoardImageDropInput inp;
+        inp.assetId = aid;
+        inp.fileName = meta.value(QStringLiteral("fileName")).toString();
+        inp.ext = meta.value(QStringLiteral("ext")).toString();
+        inp.absPath = meta.value(QStringLiteral("absPath")).toString();
+        inp.fileHash = meta.value(QStringLiteral("fileHash")).toString();
+        inp.naturalWidth = meta.value(QStringLiteral("naturalWidth")).toDouble();
+        inp.naturalHeight = meta.value(QStringLiteral("naturalHeight")).toDouble();
+        inp.isOffline = meta.value(QStringLiteral("isOffline")).toBool();
+        if (inp.absPath.isEmpty() && m_mediaRegistry != nullptr) {
+            MediaSourceEntry entry;
+            if (m_mediaRegistry->lookupSource(QStringLiteral("asset/") + aid, &entry)) {
+                inp.absPath = entry.sourcePath;
+                inp.fileHash = entry.fileHash;
+                inp.isOffline = entry.forceOffline;
+                const QFileInfo fi(inp.absPath);
+                if (inp.fileName.isEmpty()) inp.fileName = fi.fileName();
+                if (inp.ext.isEmpty()) inp.ext = fi.suffix();
+            }
+        }
+        items.append(std::move(inp));
+    }
+    addImageNodesInternal(items, worldX, worldY, true, true, true);
+}
+
+void BoardController::dropImportedAssetsAtWorld(const QString& boardId, double worldX,
+                                                double worldY, const QVariantList& resolvedAssets) {
+    if (!m_boardOpen || m_boardId != boardId || resolvedAssets.isEmpty() ||
+        !ensureWritable(QStringLiteral("dropImportedImages"))) {
+        return;
+    }
+    QVector<BoardImageDropInput> items;
+    items.reserve(resolvedAssets.size());
+    for (const QVariant& v : resolvedAssets) {
+        const QVariantMap m = v.toMap();
+        const QString aid = m.value(QStringLiteral("id")).toString();
+        if (aid.isEmpty()) continue;
+        BoardImageDropInput inp;
+        inp.assetId = aid;
+        inp.fileName = m.value(QStringLiteral("fileName")).toString();
+        inp.ext = m.value(QStringLiteral("ext")).toString();
+        inp.absPath = m.value(QStringLiteral("absPath")).toString();
+        inp.fileHash = m.value(QStringLiteral("fileHash")).toString();
+        inp.naturalWidth = m.value(QStringLiteral("naturalWidth")).toDouble();
+        inp.naturalHeight = m.value(QStringLiteral("naturalHeight")).toDouble();
+        inp.isOffline = m.value(QStringLiteral("isOffline")).toBool();
+        items.append(std::move(inp));
+    }
+    addImageNodesInternal(items, worldX, worldY, true, true, true);
 }
 
 void BoardController::updateNodeText(const QString& nodeId, const QString& textOrTitle) {

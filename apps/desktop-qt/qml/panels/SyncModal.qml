@@ -75,8 +75,8 @@ MModal {
             implicitHeight: statusCol.implicitHeight + 24
             radius: Theme.radiusMd
             color: SyncController.syncSupported ? Theme.bgSurfaceSubtle : Theme.statusBusySoft
-            border.width: 1
-            border.color: SyncController.syncSupported ? Theme.borderSubtle : Theme.statusBusyRing
+            border.width: SyncController.syncSupported ? 0 : 1
+            border.color: Theme.statusBusyRing
 
             ColumnLayout {
                 id: statusCol
@@ -201,16 +201,18 @@ MModal {
                 spacing: 6
 
                 Item { Layout.preferredWidth: 88 }
-                MButton {
-                    text: modalRoot.autoSyncInput ? "✓ 自动同步（每 20 秒）" : "自动同步"
-                    compact: true; active: modalRoot.autoSyncInput
-                    onClicked: { modalRoot.autoSyncInput = !modalRoot.autoSyncInput; modalRoot.dirty = true }
+                MToggleSwitch {
+                    compact: true
+                    label: "自动同步（每 20 秒）"
+                    checked: modalRoot.autoSyncInput
+                    onToggled: (next) => { modalRoot.autoSyncInput = next; modalRoot.dirty = true }
                 }
-                MButton {
+                MToggleSwitch {
                     visible: !SyncController.isNasShared
-                    text: modalRoot.thinClientInput ? "✓ 按需下载原图（省空间）" : "按需下载原图（省空间）"
-                    compact: true; active: modalRoot.thinClientInput
-                    onClicked: { modalRoot.thinClientInput = !modalRoot.thinClientInput; modalRoot.dirty = true }
+                    compact: true
+                    label: "按需下载原图（省空间）"
+                    checked: modalRoot.thinClientInput
+                    onToggled: (next) => { modalRoot.thinClientInput = next; modalRoot.dirty = true }
                 }
                 Item { Layout.fillWidth: true }
             }

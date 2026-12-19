@@ -96,6 +96,20 @@ class BoardController : public QObject {
     Q_PROPERTY(QString activeTextBgColor READ activeTextBgColor NOTIFY activeTextStyleChanged)
     Q_PROPERTY(int activeTextBgOpacityPercent READ activeTextBgOpacityPercent NOTIFY activeTextStyleChanged)
     Q_PROPERTY(int activeTextBgRadius READ activeTextBgRadius NOTIFY activeTextStyleChanged)
+    Q_PROPERTY(bool hasSelectedImageDock READ hasSelectedImageDock NOTIFY activeImageStateChanged)
+    Q_PROPERTY(QStringList selectedImageNodeIds READ selectedImageNodeIds NOTIFY activeImageStateChanged)
+    Q_PROPERTY(int selectedImageCount READ selectedImageCount NOTIFY activeImageStateChanged)
+    Q_PROPERTY(QRectF selectedImageWorldRect READ selectedImageWorldRect NOTIFY activeImageStateChanged)
+    Q_PROPERTY(QString activeImageNodeId READ activeImageNodeId NOTIFY activeImageStateChanged)
+    Q_PROPERTY(bool activeImageMissing READ activeImageMissing NOTIFY activeImageStateChanged)
+    Q_PROPERTY(bool activeImageOffline READ activeImageOffline NOTIFY activeImageStateChanged)
+    Q_PROPERTY(bool activeImageLocked READ activeImageLocked NOTIFY activeImageStateChanged)
+    Q_PROPERTY(bool activeImageFlipH READ activeImageFlipH NOTIFY activeImageStateChanged)
+    Q_PROPERTY(bool activeImageFlipV READ activeImageFlipV NOTIFY activeImageStateChanged)
+    Q_PROPERTY(double activeImageRotation READ activeImageRotation NOTIFY activeImageStateChanged)
+    Q_PROPERTY(bool activeImageGrayscale READ activeImageGrayscale NOTIFY activeImageStateChanged)
+    Q_PROPERTY(bool activeImageHasCrop READ activeImageHasCrop NOTIFY activeImageStateChanged)
+    Q_PROPERTY(bool activeImageHasTransform READ activeImageHasTransform NOTIFY activeImageStateChanged)
     Q_PROPERTY(bool canUndo READ canUndo NOTIFY historyChanged)
     Q_PROPERTY(bool canRedo READ canRedo NOTIFY historyChanged)
     Q_PROPERTY(QVariantList reverseRefBoards READ reverseRefBoards NOTIFY reverseRefChanged)
@@ -128,6 +142,11 @@ public:
     Q_INVOKABLE QString addFrameNode(const QString& title, double worldX, double worldY,
                                      double width = 560.0, double height = 400.0);
     Q_INVOKABLE void addImageNodes(const QStringList& assetIds, double worldX, double worldY);
+    Q_INVOKABLE void dropImageNodesAtWorld(const QStringList& assetIds, double worldX,
+                                           double worldY);
+    void dropImportedAssetsAtWorld(const QString& boardId, double worldX, double worldY,
+                                   const QVariantList& resolvedAssets);
+    Q_INVOKABLE QVariantMap hitTestDropFrameAtWorld(double worldX, double worldY) const;
     Q_INVOKABLE QString addTextNode(const QString& text, double worldX, double worldY,
                                     double width = 240.0, double height = 110.0);
     Q_INVOKABLE void updateNodeText(const QString& nodeId, const QString& textOrTitle);
@@ -206,6 +225,9 @@ public:
     Q_INVOKABLE void clearImageCrop(const QString& nodeId);
     Q_INVOKABLE void resetImageSize1to1(const QString& nodeId);
     Q_INVOKABLE void resetImageTransforms(const QString& nodeId);
+    Q_INVOKABLE void clearSelectedImagesCrop();
+    Q_INVOKABLE void resetSelectedImagesSize1to1();
+    Q_INVOKABLE void resetSelectedImagesTransforms();
     Q_INVOKABLE void replaceImageNodeAsset(const QString& nodeId, const QString& newAssetId);
 
     // 分组、小画板、锁定、便签形态与对齐、克隆、剪贴板与拼图导出
@@ -259,6 +281,20 @@ public:
     [[nodiscard]] QString activeTextBgColor() const;
     [[nodiscard]] int activeTextBgOpacityPercent() const;
     [[nodiscard]] int activeTextBgRadius() const;
+    [[nodiscard]] bool hasSelectedImageDock() const;
+    [[nodiscard]] QStringList selectedImageNodeIds() const;
+    [[nodiscard]] int selectedImageCount() const;
+    [[nodiscard]] QRectF selectedImageWorldRect() const;
+    [[nodiscard]] QString activeImageNodeId() const;
+    [[nodiscard]] bool activeImageMissing() const;
+    [[nodiscard]] bool activeImageOffline() const;
+    [[nodiscard]] bool activeImageLocked() const;
+    [[nodiscard]] bool activeImageFlipH() const;
+    [[nodiscard]] bool activeImageFlipV() const;
+    [[nodiscard]] double activeImageRotation() const;
+    [[nodiscard]] bool activeImageGrayscale() const;
+    [[nodiscard]] bool activeImageHasCrop() const;
+    [[nodiscard]] bool activeImageHasTransform() const;
     [[nodiscard]] bool canUndo() const noexcept { return !m_undoStack.empty(); }
     [[nodiscard]] bool canRedo() const noexcept { return !m_redoStack.empty(); }
     [[nodiscard]] bool patchBusy() const noexcept { return m_patchInFlight || m_patchPending; }
@@ -270,6 +306,7 @@ signals:
     void nodesChanged();
     void selectionChanged();
     void activeTextStyleChanged();
+    void activeImageStateChanged();
     void historyChanged();
     void reverseRefChanged();
     void boardCreated(const QString& boardId, const QString& name);
@@ -295,6 +332,19 @@ private:
     [[nodiscard]] QString currentMaxZ() const;
     [[nodiscard]] static QString nextFractionalZAfter(const QString& prevZ);
     QString nextLocalTopZ() const;
+    struct BoardImageDropInput {
+        QString assetId;
+        QString fileName;
+        QString ext;
+        QString absPath;
+        QString fileHash;
+        double naturalWidth = 0.0;
+        double naturalHeight = 0.0;
+        bool isOffline = false;
+    };
+    void addImageNodesInternal(const QVector<BoardImageDropInput>& items, double worldX,
+                               double worldY, bool centerOnDropPoint, bool autoAttachToFrame,
+                               bool showFeedbackToast);
     QString addSimpleNode(const QString& nodeType, const QString& propKey, const QString& propVal,
                           double worldX, double worldY, double minW, double minH, double width,
                           double height);
@@ -329,6 +379,7 @@ private:
     }
     void scheduleDirtyFlush() { m_dirtyFlushTimer.start(); }
     [[nodiscard]] const BoardNodeItemData* activeSelectedTextNode() const;
+    [[nodiscard]] const BoardNodeItemData* activeSelectedImageNode() const;
     [[nodiscard]] QHash<QString, BoardNodeItemData> snapshotTextNodes(
         const QStringList& nodeIds) const;
     void commitStyleDiff(const QHash<QString, BoardNodeItemData>& beforeMap, bool patchInPlace);

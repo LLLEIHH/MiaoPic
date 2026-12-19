@@ -11,18 +11,18 @@ Item {
     property bool open: false
     property Item backdropSource: null
     property bool splitLayout: true
-    property real maxModalWidth: 820
-    property real maxModalHeight: 584
+    property real maxModalWidth: 880
+    property real maxModalHeight: 640
     property real horizontalMargin: 48
     property real verticalMargin: 56
     // < 0 表示垂直居中；>= 0 表示距顶部固定偏移（如命令面板）
     property real topOffset: -1
     // > 0 时使用显式卡片高度（仍受 maxModalHeight 上限约束）
     property real explicitHeight: -1
-    property real sidebarWidth: 196
+    property real sidebarWidth: 204
     property string sidebarIcon: ""
     property string sidebarTitle: ""
-    property color fallbackTintColor: Theme.isDark ? "#F0121216" : "#F5F4F4F7"
+    property color fallbackTintColor: Theme.isDark ? "#F7141419" : "#FAF7F7FA"
     property bool closeOnBackdrop: true
     property bool closeOnEscape: true
     property int glassEpoch: 0
@@ -102,7 +102,7 @@ Item {
             liveBackdrop: false
             captureEpoch: modal.glassEpoch
             tintColor: modal.backdropSource !== null
-                ? (Theme.isDark ? "#B5121217" : "#CCF4F4F8")
+                ? Theme.glassModal
                 : modal.fallbackTintColor
             borderColor: Theme.borderHud
             cornerRadius: Theme.radiusInspector
@@ -139,7 +139,7 @@ Item {
                     topRightRadius: 0
                     bottomRightRadius: 0
                     antialiasing: true
-                    color: Theme.isDark ? "#2B0C0C0E" : "#33E6E6EA"
+                    color: Theme.isDark ? "#520A0A0D" : "#59E6E6EE"
                     Behavior on color { ColorAnimation { duration: Theme.animNormal } }
 
                     ColumnLayout {
@@ -156,21 +156,12 @@ Item {
                                 anchors { fill: parent; leftMargin: 16; rightMargin: 12 }
                                 spacing: 8
 
-                                Rectangle {
+                                MIcon {
                                     visible: modal.sidebarIcon.length > 0
                                     Layout.alignment: Qt.AlignVCenter
-                                    implicitWidth: 26
-                                    implicitHeight: 26
-                                    radius: 7
-                                    color: Theme.accentSoft
-                                    border.width: 1
-                                    border.color: Theme.accentRing
-                                    MIcon {
-                                        anchors.centerIn: parent
-                                        name: modal.sidebarIcon
-                                        size: 14
-                                        color: Theme.accentText
-                                    }
+                                    name: modal.sidebarIcon
+                                    size: 16
+                                    color: Theme.accentText
                                 }
 
                                 MText {

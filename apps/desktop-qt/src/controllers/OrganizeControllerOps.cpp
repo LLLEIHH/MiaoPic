@@ -6,6 +6,7 @@
 #include <QJsonObject>
 #include <QSet>
 
+#include "controllers/AppShellController.h"
 #include "controllers/EngineController.h"
 #include "controllers/LibraryController.h"
 #include "miaopic_ffi.h"
@@ -501,7 +502,18 @@ void OrganizeController::beginCardDrag(const QStringList& assetIds, double scene
     m_cardDragSceneX = sceneX;
     m_cardDragSceneY = sceneY;
     m_hoveredDropFolderId.clear();
+    m_hoveredDropBoardId.clear();
+    m_hoveredDropBoardName.clear();
+    m_cardDragOverBoardWindow = false;
+    m_cardDragBoardWinX = 0.0;
+    m_cardDragBoardWinY = 0.0;
     emit cardDragChanged();
+}
+
+void OrganizeController::beginCardDragAt(const QStringList& assetIds, double sceneX, double sceneY,
+                                         double globalX, double globalY) {
+    beginCardDrag(assetIds, sceneX, sceneY);
+    if (m_cardDragActive) updateCardDragAt(sceneX, sceneY, globalX, globalY);
 }
 
 void OrganizeController::updateCardDrag(double sceneX, double sceneY) {
@@ -511,26 +523,85 @@ void OrganizeController::updateCardDrag(double sceneX, double sceneY) {
     emit cardDragChanged();
 }
 
+void OrganizeController::updateCardDragAt(double sceneX, double sceneY, double globalX,
+                                          double globalY) {
+    if (!m_cardDragActive) return;
+    m_cardDragSceneX = sceneX;
+    m_cardDragSceneY = sceneY;
+    bool hitBoardWin = false;
+    QPointF localPt;
+    const bool inTrash =
+        m_libraryCtrl != nullptr && m_libraryCtrl->activeSection() == QStringLiteral("trash");
+    if (!inTrash && m_shellCtrl != nullptr) {
+        hitBoardWin = m_shellCtrl->hitTestBoardWindowGlobal(QPointF(globalX, globalY), &localPt);
+    }
+    m_cardDragOverBoardWindow = hitBoardWin;
+    if (hitBoardWin) {
+        m_cardDragBoardWinX = localPt.x();
+        m_cardDragBoardWinY = localPt.y();
+        m_hoveredDropFolderId.clear();
+        m_hoveredDropBoardId.clear();
+        m_hoveredDropBoardName.clear();
+    }
+    emit cardDragChanged();
+}
+
 void OrganizeController::setHoveredDropFolder(const QString& folderId) {
-    PropUtil::setAndEmit(m_hoveredDropFolderId, folderId, this,
-                         &OrganizeController::cardDragChanged);
+    if (m_cardDragOverBoardWindow && !folderId.isEmpty()) return;
+    if (m_hoveredDropFolderId == folderId) return;
+    m_hoveredDropFolderId = folderId;
+    if (!folderId.isEmpty()) {
+        m_hoveredDropBoardId.clear();
+        m_hoveredDropBoardName.clear();
+    }
+    emit cardDragChanged();
+}
+
+void OrganizeController::setHoveredDropBoard(const QString& boardId, const QString& boardName) {
+    const bool inTrash =
+        m_libraryCtrl != nullptr && m_libraryCtrl->activeSection() == QStringLiteral("trash");
+    const bool allow = !boardId.isEmpty() && !m_cardDragOverBoardWindow && !inTrash;
+    const QString nextId = allow ? boardId : QString();
+    const QString nextName = allow ? boardName : QString();
+    if (m_hoveredDropBoardId == nextId && m_hoveredDropBoardName == nextName) return;
+    m_hoveredDropBoardId = nextId;
+    m_hoveredDropBoardName = nextName;
+    if (!nextId.isEmpty()) m_hoveredDropFolderId.clear();
+    emit cardDragChanged();
 }
 
 void OrganizeController::finishCardDrag() {
     if (!m_cardDragActive) return;
     const QString targetFolder = m_hoveredDropFolderId;
+    const QString targetBoard = m_hoveredDropBoardId;
+    const bool overBoardWin = m_cardDragOverBoardWindow;
+    const double winX = m_cardDragBoardWinX;
+    const double winY = m_cardDragBoardWinY;
     const QStringList ids = m_cardDragAssetIds;
     cancelCardDrag();
-    if (!targetFolder.isEmpty() && !ids.isEmpty()) {
+    if (ids.isEmpty()) return;
+    if (!targetFolder.isEmpty()) {
         assignFolders(ids, {targetFolder}, QStringLiteral("add"));
+    } else if (!targetBoard.isEmpty()) {
+        emit boardSidebarDropRequested(targetBoard, ids);
+    } else if (overBoardWin) {
+        emit boardCanvasDropRequested(ids, winX, winY);
     }
 }
 
 void OrganizeController::cancelCardDrag() {
-    if (!m_cardDragActive && m_hoveredDropFolderId.isEmpty()) return;
+    if (!m_cardDragActive && m_hoveredDropFolderId.isEmpty() && m_hoveredDropBoardId.isEmpty() &&
+        !m_cardDragOverBoardWindow) {
+        return;
+    }
     m_cardDragActive = false;
     m_cardDragAssetIds.clear();
     m_hoveredDropFolderId.clear();
+    m_hoveredDropBoardId.clear();
+    m_hoveredDropBoardName.clear();
+    m_cardDragOverBoardWindow = false;
+    m_cardDragBoardWinX = 0.0;
+    m_cardDragBoardWinY = 0.0;
     emit cardDragChanged();
 }
 

@@ -86,7 +86,7 @@ MModal {
                 id: kpiCard
                 required property var modelData
                 Layout.fillWidth: true; implicitHeight: 70; radius: Theme.radiusCard
-                color: Theme.bgSurfaceSubtle; border.width: 1; border.color: Theme.borderSubtle
+                color: Theme.bgSurfaceSubtle; border.width: 0
 
                 Rectangle {
                     anchors { left: parent.left; right: parent.right; top: parent.top; leftMargin: Theme.radiusCard; rightMargin: Theme.radiusCard; topMargin: 1 }

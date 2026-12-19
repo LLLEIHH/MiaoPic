@@ -58,15 +58,13 @@ MModal {
             Layout.fillWidth: true
             spacing: 8
 
-            MButton {
-                text: "成员变体"; compact: true
-                active: drawerModal.activeTab === "timeline"
-                onClicked: drawerModal.activeTab = "timeline"
-            }
-            MButton {
-                text: "衍生 DAG (" + drawerModal.lineageEdges.length + ")"; compact: true
-                active: drawerModal.activeTab === "dag"
-                onClicked: drawerModal.activeTab = "dag"
+            MOptionChipsRow {
+                model: [
+                    { id: "timeline", label: "成员变体" },
+                    { id: "dag", label: "衍生 DAG (" + drawerModal.lineageEdges.length + ")" }
+                ]
+                currentValue: drawerModal.activeTab
+                onSelected: (v) => drawerModal.activeTab = String(v)
             }
             Item { Layout.fillWidth: true }
             MButton {

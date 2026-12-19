@@ -265,11 +265,35 @@ void ImportController::importFolderAt(const QString& dirOrUrl, const QString& pa
                      cleanParent);
 }
 
+void ImportController::importUrlsForBoard(const QList<QUrl>& urls, const QString& boardId,
+                                          double worldX, double worldY) {
+    if (boardId.isEmpty() || urls.isEmpty() || !ensureWritableLibrary()) return;
+    QStringList cleanPaths;
+    cleanPaths.reserve(urls.size());
+    for (const QUrl& u : urls) {
+        const QString raw = u.isLocalFile() ? u.toLocalFile() : u.toString();
+        if (const QString local = AppPaths::toNativeLocalPath(raw); !local.isEmpty()) {
+            cleanPaths.append(local);
+        }
+    }
+    if (cleanPaths.isEmpty()) {
+        showToast(QStringLiteral("未检测到有效的本地图片文件"), QStringLiteral("error"));
+        return;
+    }
+    PendingBoardDrop drop;
+    drop.active = true;
+    drop.boardId = boardId;
+    drop.worldX = worldX;
+    drop.worldY = worldY;
+    startBatchImport(cleanPaths, m_importMode, QString(), false, QString(), QString(), drop);
+}
+
 void ImportController::startBatchImport(const QStringList& cleanPaths, const QString& effectiveMode,
                                         const QString& effectiveFolder,
                                         bool preserveFolderStructure,
                                         const QString& expandFolderAfter,
-                                        const QString& duplicatePolicyOverride) {
+                                        const QString& duplicatePolicyOverride,
+                                        const PendingBoardDrop& boardDrop) {
     QJsonObject reqObj{
         {QStringLiteral("paths"), QJsonArray::fromStringList(cleanPaths)},
         {QStringLiteral("mode"), effectiveMode},
@@ -293,11 +317,12 @@ void ImportController::startBatchImport(const QStringList& cleanPaths, const QSt
                 &ImportController::onProgressEventStatic, m_progressEventHandle.asUserData(), cb,
                 tok);
         },
-        [this, epoch, expandFolderAfter, isIndexedImport](const QJsonObject& obj) {
+        [this, epoch, expandFolderAfter, isIndexedImport, boardDrop](const QJsonObject& obj) {
             const bool cancelled = obj.value(QStringLiteral("cancelled")).toBool();
             const int created = obj.value(QStringLiteral("created")).toInt();
             const int failed = obj.value(QStringLiteral("failed")).toInt();
             const int duplicates = obj.value(QStringLiteral("duplicates")).toInt();
+            const int skippedInPlan = obj.value(QStringLiteral("skippedInPlan")).toInt();
             m_importStatus = cancelled ? QStringLiteral("cancelled") : QStringLiteral("completed");
             m_lastSummary =
                 cancelled
@@ -311,8 +336,25 @@ void ImportController::startBatchImport(const QStringList& cleanPaths, const QSt
                           .arg(failed);
             emit progressChanged();
             emit importCompleted(cancelled, created, failed, duplicates);
-            showToast(m_lastSummary, cancelled ? QStringLiteral("info") : QStringLiteral("ok"));
-            if (m_libraryCtrl != nullptr && m_libraryCtrl->libraryEpoch() == epoch) {
+            const bool epochValid =
+                m_libraryCtrl != nullptr && m_libraryCtrl->libraryEpoch() == epoch;
+            const QVariantList resolvedAssets =
+                obj.value(QStringLiteral("resolvedAssets")).toArray().toVariantList();
+            if (boardDrop.active && !cancelled && epochValid) {
+                if (!resolvedAssets.isEmpty()) {
+                    emit boardImportDropReady(boardDrop.boardId, boardDrop.worldX, boardDrop.worldY,
+                                              resolvedAssets);
+                } else {
+                    const QString errMsg =
+                        (skippedInPlan > 0 || failed > 0)
+                            ? QStringLiteral("拖入白板的外部文件均无效或导入失败")
+                            : QStringLiteral("未能解析拖入白板的素材信息");
+                    showToast(errMsg, QStringLiteral("error"));
+                }
+            } else {
+                showToast(m_lastSummary, cancelled ? QStringLiteral("info") : QStringLiteral("ok"));
+            }
+            if (epochValid) {
                 if (!expandFolderAfter.isEmpty()) {
                     m_libraryCtrl->setFolderExpanded(expandFolderAfter, true);
                 }

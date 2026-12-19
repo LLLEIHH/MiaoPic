@@ -210,28 +210,28 @@ Item {
                 Rectangle { implicitWidth: 1; implicitHeight: 18; color: Theme.borderSubtle }
 
                 MButton {
-                    text: "加入分组"; compact: true; active: barRoot.folderPickerOpen
+                    text: "加入分组"; compact: true; variant: "ghost"; active: barRoot.folderPickerOpen
                     enabled: !LibraryController.readOnly
                     onClicked: barRoot.toggleSubbar("folder")
                 }
                 MButton {
-                    text: "批量标签"; compact: true; active: barRoot.tagInputOpen
+                    text: "批量标签"; compact: true; variant: "ghost"; active: barRoot.tagInputOpen
                     enabled: !LibraryController.readOnly
                     onClicked: barRoot.toggleSubbar("tag")
                 }
                 MButton {
-                    text: PluginController.running ? "插件运行中..." : "插件"; compact: true; active: barRoot.pluginPickerOpen
+                    text: PluginController.running ? "插件运行中..." : "插件"; compact: true; variant: "ghost"; active: barRoot.pluginPickerOpen
                     enabled: !PluginController.running && PluginController.multiSelectActions.length > 0
                     onClicked: barRoot.toggleSubbar("plugin")
                 }
                 MButton {
                     visible: barRoot.count >= 2 && barRoot.count <= 4
-                    text: "对比"; compact: true
+                    text: "对比"; compact: true; variant: "ghost"
                     onClicked: barRoot.requestCompare(barRoot.selectedAssetIds)
                 }
                 MButton {
                     visible: barRoot.count >= 2
-                    text: "合成叠放"; compact: true
+                    text: "合成叠放"; compact: true; variant: "ghost"
                     enabled: !LibraryController.readOnly
                     onClicked: {
                         AiMcpController.createStack(barRoot.selectedAssetIds)
@@ -240,7 +240,7 @@ Item {
                 }
                 MButton {
                     visible: barRoot.count >= 1
-                    text: "打包参考包"; compact: true
+                    text: "打包参考包"; compact: true; variant: "ghost"
                     enabled: !LibraryController.readOnly
                     onClicked: {
                         AiMcpController.createReferencePackFromAssets(barRoot.selectedAssetIds)
@@ -248,7 +248,7 @@ Item {
                     }
                 }
                 MButton {
-                    text: "批量导出"; compact: true
+                    text: "批量导出"; compact: true; variant: "ghost"
                     onClicked: barRoot.requestBatchExport(barRoot.selectedAssetIds)
                 }
                 MButton {

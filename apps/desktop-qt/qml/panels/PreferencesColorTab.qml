@@ -8,7 +8,7 @@ import MiaoPic
 
 ColumnLayout {
     id: colorTab
-    spacing: 8
+    spacing: 0
 
     Component.onCompleted: ColorController.refreshCmykProfiles()
 
@@ -31,15 +31,10 @@ ColumnLayout {
         description: ColorController.displayStatusSummary
         showFooterDivider: ColorController.displayIccPath.length > 0
 
-        MOptionChipsRow {
-            itemsEnabled: !ColorController.displayOsManaged && !HdrDisplayMonitor.hdrDisplayActive
-            model: [
-                { id: true, label: "自动" },
-                { id: false, label: "关闭" }
-            ]
-            currentValue: ColorController.gridLutUserEnabled
-            onSelected: (v) => {
-                const next = Boolean(v)
+        MToggleSwitch {
+            enabled: !ColorController.displayOsManaged && !HdrDisplayMonitor.hdrDisplayActive
+            checked: ColorController.gridLutUserEnabled
+            onToggled: (next) => {
                 ColorController.gridLutUserEnabled = next
                 AppShellController.showToast(
                     next ? "已开启广色域校准" : "已关闭广色域校准",
@@ -90,6 +85,7 @@ ColumnLayout {
 
     // 2. CMYK 印刷兜底配置（未内嵌 ICC 的 PSD / JPEG / TIFF）
     MSettingsRow {
+        showDivider: false
         title: "默认 CMYK 印刷配置"
         description: "用于无内嵌配置的图片 · 当前：" + (ColorController.activeCmykName.length > 0 ? ColorController.activeCmykName : "内置配置")
         showFooterDivider: true
@@ -116,7 +112,7 @@ ColumnLayout {
             ColumnLayout {
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
-                spacing: 4
+                spacing: 6
 
                 Repeater {
                     model: ColorController.cmykProfiles
@@ -132,11 +128,10 @@ ColumnLayout {
 
                         Layout.fillWidth: true
                         Layout.minimumWidth: 0
-                        implicitHeight: 34
-                        radius: Theme.radiusXs
+                        implicitHeight: 40
+                        radius: Theme.radiusSm
                         color: profRow.isActive ? Theme.accentSoft : (profMouse.containsMouse ? Theme.bgHover : "transparent")
-                        border.width: 1
-                        border.color: profRow.isActive ? Theme.accentRing : (Theme.isDark ? "#24FFFFFF" : "#1F0F172A")
+                        border.width: 0
                         Behavior on color { ColorAnimation { duration: Theme.animFast } }
 
                         RowLayout {
@@ -162,12 +157,11 @@ ColumnLayout {
 
                             Rectangle {
                                 visible: profRow.canSoftProof
-                                implicitWidth: spTagLbl.implicitWidth + 10
+                                implicitWidth: spTagLbl.implicitWidth + 12
                                 implicitHeight: 20
-                                radius: Theme.radiusXs
+                                radius: 10
                                 color: Theme.accentSoft
-                                border.width: 1
-                                border.color: Theme.accentRing
+                                border.width: 0
 
                                 MText {
                                     id: spTagLbl
@@ -179,12 +173,11 @@ ColumnLayout {
                             }
 
                             Rectangle {
-                                implicitWidth: srcTagLbl.implicitWidth + 10
+                                implicitWidth: srcTagLbl.implicitWidth + 12
                                 implicitHeight: 20
-                                radius: Theme.radiusXs
-                                color: Theme.bgElevated
-                                border.width: 1
-                                border.color: Theme.borderSubtle
+                                radius: 10
+                                color: Theme.bgChip
+                                border.width: 0
 
                                 MText {
                                     id: srcTagLbl
@@ -219,23 +212,15 @@ ColumnLayout {
     }
 
     // 3. 色彩引擎架构与开源合规说明
-    Rectangle {
+    MText {
         Layout.fillWidth: true
         Layout.minimumWidth: 0
-        implicitHeight: infoText.implicitHeight + 20
-        radius: 12
-        antialiasing: true
-        color: "transparent"
-        border.width: 1
-        border.color: Theme.isDark ? "#24FFFFFF" : "#220F172A"
-
-        MText {
-            id: infoText
-            anchors { fill: parent; margins: 10 }
-            wrap: true
-            text: "本机系统与导入的 ICC 配置文件仅在本地只读使用。"
-            color: Theme.textMuted
-            fontSize: Theme.fontSizeXs
-        }
+        Layout.topMargin: 14
+        Layout.leftMargin: 4
+        Layout.rightMargin: 4
+        wrap: true
+        text: "本机系统与导入的 ICC 配置文件仅在本地只读使用。"
+        color: Theme.textMuted
+        fontSize: Theme.fontSizeXs
     }
 }

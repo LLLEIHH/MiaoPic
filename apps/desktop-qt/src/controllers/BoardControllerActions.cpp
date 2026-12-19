@@ -357,6 +357,303 @@ void BoardController::resetImageTransforms(const QString& nodeId) {
     });
 }
 
+QStringList BoardController::selectedImageNodeIds() const {
+    QStringList out;
+    for (const QString& id : m_selectedIds) {
+        const int idx = findNodeIndex(id);
+        if (idx >= 0 && m_nodes[static_cast<size_t>(idx)].nodeType == QStringLiteral("image")) {
+            out.append(id);
+        }
+    }
+    return out;
+}
+
+bool BoardController::hasSelectedImageDock() const {
+    if (!m_boardOpen || m_selectedIds.isEmpty()) return false;
+    int imageCount = 0;
+    int nonImageCount = 0;
+    for (const QString& id : m_selectedIds) {
+        const int idx = findNodeIndex(id);
+        if (idx < 0) continue;
+        if (m_nodes[static_cast<size_t>(idx)].nodeType == QStringLiteral("image")) {
+            ++imageCount;
+        } else {
+            ++nonImageCount;
+        }
+    }
+    return imageCount > 0 && nonImageCount == 0;
+}
+
+int BoardController::selectedImageCount() const {
+    return static_cast<int>(selectedImageNodeIds().size());
+}
+
+const BoardNodeItemData* BoardController::activeSelectedImageNode() const {
+    for (const QString& id : m_selectedIds) {
+        const int idx = findNodeIndex(id);
+        if (idx >= 0 && m_nodes[static_cast<size_t>(idx)].nodeType == QStringLiteral("image")) {
+            return &m_nodes[static_cast<size_t>(idx)];
+        }
+    }
+    return nullptr;
+}
+
+QRectF BoardController::selectedImageWorldRect() const {
+    bool hasAny = false;
+    double minX = 0.0;
+    double minY = 0.0;
+    double maxX = 0.0;
+    double maxY = 0.0;
+    for (const QString& id : m_selectedIds) {
+        const int idx = findNodeIndex(id);
+        if (idx < 0) continue;
+        const BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
+        if (n.nodeType != QStringLiteral("image")) continue;
+        const QPointF wp = computeWorldPos(n.id);
+        const double cx = wp.x() + n.width * 0.5;
+        const double cy = wp.y() + n.height * 0.5;
+
+        double visW = n.width;
+        double visH = n.height;
+        if (!n.cachedHasCrop && !n.assetId.isEmpty() && !n.assetOffline &&
+            n.naturalWidth > 0.0 && n.naturalHeight > 0.0 && n.width > 0.0 && n.height > 0.0) {
+            const double aspect = n.naturalWidth / n.naturalHeight;
+            if (n.width / n.height > aspect) {
+                visH = n.height;
+                visW = visH * aspect;
+            } else {
+                visW = n.width;
+                visH = visW / aspect;
+            }
+        }
+
+        const double rad = n.rotation * kPi / 180.0;
+        const double absCos = std::abs(std::cos(rad));
+        const double absSin = std::abs(std::sin(rad));
+        const double aabbW = visW * absCos + visH * absSin;
+        const double aabbH = visW * absSin + visH * absCos;
+        const double bx1 = cx - aabbW * 0.5;
+        const double by1 = cy - aabbH * 0.5;
+        const double bx2 = cx + aabbW * 0.5;
+        const double by2 = cy + aabbH * 0.5;
+        if (!hasAny) {
+            minX = bx1;
+            minY = by1;
+            maxX = bx2;
+            maxY = by2;
+            hasAny = true;
+        } else {
+            minX = std::min(minX, bx1);
+            minY = std::min(minY, by1);
+            maxX = std::max(maxX, bx2);
+            maxY = std::max(maxY, by2);
+        }
+    }
+    return hasAny ? QRectF(minX, minY, std::max(1.0, maxX - minX), std::max(1.0, maxY - minY))
+                  : QRectF();
+}
+
+QString BoardController::activeImageNodeId() const {
+    const auto* n = activeSelectedImageNode();
+    return n != nullptr ? n->id : QString();
+}
+
+bool BoardController::activeImageMissing() const {
+    bool found = false;
+    for (const QString& id : m_selectedIds) {
+        const int idx = findNodeIndex(id);
+        if (idx < 0) continue;
+        const BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
+        if (n.nodeType != QStringLiteral("image")) continue;
+        found = true;
+        if (!n.assetId.isEmpty()) return false;
+    }
+    return found;
+}
+
+bool BoardController::activeImageOffline() const {
+    bool found = false;
+    for (const QString& id : m_selectedIds) {
+        const int idx = findNodeIndex(id);
+        if (idx < 0) continue;
+        const BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
+        if (n.nodeType != QStringLiteral("image")) continue;
+        found = true;
+        if (!n.assetOffline) return false;
+    }
+    return found;
+}
+
+bool BoardController::activeImageLocked() const {
+    bool found = false;
+    for (const QString& id : m_selectedIds) {
+        const int idx = findNodeIndex(id);
+        if (idx < 0) continue;
+        if (m_nodes[static_cast<size_t>(idx)].nodeType != QStringLiteral("image")) continue;
+        found = true;
+        if (!isNodeEffectivelyLocked(id)) return false;
+    }
+    return found;
+}
+
+bool BoardController::activeImageFlipH() const {
+    const auto* n = activeSelectedImageNode();
+    return n != nullptr && n->cachedFlipH;
+}
+
+bool BoardController::activeImageFlipV() const {
+    const auto* n = activeSelectedImageNode();
+    return n != nullptr && n->cachedFlipV;
+}
+
+double BoardController::activeImageRotation() const {
+    const auto* n = activeSelectedImageNode();
+    return n != nullptr ? n->rotation : 0.0;
+}
+
+bool BoardController::activeImageGrayscale() const {
+    const auto* n = activeSelectedImageNode();
+    return n != nullptr && n->cachedGrayscale;
+}
+
+bool BoardController::activeImageHasCrop() const {
+    for (const QString& id : m_selectedIds) {
+        const int idx = findNodeIndex(id);
+        if (idx < 0) continue;
+        const BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
+        if (n.nodeType == QStringLiteral("image") && n.cachedHasCrop) return true;
+    }
+    return false;
+}
+
+bool BoardController::activeImageHasTransform() const {
+    for (const QString& id : m_selectedIds) {
+        const int idx = findNodeIndex(id);
+        if (idx < 0) continue;
+        const BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
+        if (n.nodeType != QStringLiteral("image")) continue;
+        if (n.cachedFlipH || n.cachedFlipV || n.cachedGrayscale || std::abs(n.rotation) > 1e-4) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void BoardController::clearSelectedImagesCrop() {
+    if (!m_boardOpen || !ensureWritable(QStringLiteral("clearCrop"))) return;
+    const QStringList ids = selectedImageNodeIds();
+    if (ids.isEmpty()) return;
+
+    BoardUndoEntry u;
+    QVector<int> affected;
+    int lockedSkipped = 0;
+    for (const QString& id : ids) {
+        const int idx = findNodeIndex(id);
+        if (idx < 0) continue;
+        if (isNodeEffectivelyLocked(id)) {
+            ++lockedSkipped;
+            continue;
+        }
+        BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
+        if (n.nodeType != QStringLiteral("image") || !n.cachedHasCrop) continue;
+
+        const BoardNodeItemData before = n;
+        QJsonObject obj = JsonUtil::parseObject(n.propsJson);
+        obj.remove(QStringLiteral("crop"));
+        n.propsJson = JsonUtil::toCompactString(obj);
+        n.syncPropsCache();
+
+        if (n.naturalWidth > 0.0 && n.naturalHeight > 0.0) {
+            const double cropAspect = n.naturalWidth / std::max(1.0, n.naturalHeight);
+            const double area = n.width * n.height;
+            const double nextW = std::max(40.0, std::sqrt(area * cropAspect));
+            const double nextH = std::max(40.0, nextW / std::max(0.05, cropAspect));
+            n.x += (n.width - nextW) * 0.5;
+            n.y += (n.height - nextH) * 0.5;
+            n.width = nextW;
+            n.height = nextH;
+        }
+
+        u.beforeNodes.insert(n.id, before);
+        u.afterNodes.insert(n.id, n);
+        markDirtyUpsert(n.id);
+        affected.append(idx);
+    }
+    if (affected.isEmpty()) {
+        if (lockedSkipped > 0) {
+            showToast(QStringLiteral("所选节点已锁定，无法清除裁剪"), QStringLiteral("info"));
+        }
+        return;
+    }
+    pushUndo(std::move(u));
+    patchNodesGeometryInPlace(affected);
+    patchNodesVisualPropsInPlace(affected);
+    flushDirtyPatch();
+}
+
+void BoardController::resetSelectedImagesSize1to1() {
+    if (!m_boardOpen || !ensureWritable(QStringLiteral("resetSize"))) return;
+    const QStringList ids = selectedImageNodeIds();
+    if (ids.isEmpty()) return;
+
+    BoardUndoEntry u;
+    QVector<int> affected;
+    int lockedSkipped = 0;
+    for (const QString& id : ids) {
+        const int idx = findNodeIndex(id);
+        if (idx < 0) continue;
+        if (isNodeEffectivelyLocked(id)) {
+            ++lockedSkipped;
+            continue;
+        }
+        BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
+        if (n.nodeType != QStringLiteral("image") || n.naturalWidth <= 0.0 ||
+            n.naturalHeight <= 0.0) {
+            continue;
+        }
+        const double targetW =
+            std::max(40.0, n.naturalWidth * (n.cachedHasCrop ? n.cachedCropW : 1.0));
+        const double targetH =
+            std::max(40.0, n.naturalHeight * (n.cachedHasCrop ? n.cachedCropH : 1.0));
+        if (std::abs(n.width - targetW) <= 1e-4 && std::abs(n.height - targetH) <= 1e-4) {
+            continue;
+        }
+        const BoardNodeItemData before = n;
+        n.x += (n.width - targetW) * 0.5;
+        n.y += (n.height - targetH) * 0.5;
+        n.width = targetW;
+        n.height = targetH;
+
+        u.beforeNodes.insert(n.id, before);
+        u.afterNodes.insert(n.id, n);
+        markDirtyUpsert(n.id);
+        affected.append(idx);
+    }
+    if (affected.isEmpty()) {
+        if (lockedSkipped > 0) {
+            showToast(QStringLiteral("所选节点已锁定，无法重置尺寸"), QStringLiteral("info"));
+        }
+        return;
+    }
+    pushUndo(std::move(u));
+    patchNodesGeometryInPlace(affected);
+    flushDirtyPatch();
+}
+
+void BoardController::resetSelectedImagesTransforms() {
+    mutateImageNodesProps(selectedImageNodeIds(), [](BoardNodeItemData& n, QJsonObject& obj) {
+        const bool hadAny = std::abs(n.rotation) > 1e-4 || obj.contains(QStringLiteral("flipH")) ||
+                            obj.contains(QStringLiteral("flipV")) ||
+                            obj.contains(QStringLiteral("grayscale"));
+        if (!hadAny) return false;
+        n.rotation = 0.0;
+        obj.remove(QStringLiteral("flipH"));
+        obj.remove(QStringLiteral("flipV"));
+        obj.remove(QStringLiteral("grayscale"));
+        return true;
+    });
+}
+
 void BoardController::replaceImageNodeAsset(const QString& nodeId, const QString& newAssetId) {
     if (!m_boardOpen || nodeId.isEmpty() || newAssetId.isEmpty() ||
         !ensureWritable(QStringLiteral("replaceAsset"))) {

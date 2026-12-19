@@ -68,37 +68,37 @@ MGlassSplitModal {
 
         Item { Layout.fillHeight: true },
 
-        // 左下引擎与版本摘要卡（通透圆角线框，突出磨砂玻璃背景）
+        // 左下引擎与版本摘要（极简顶分割线 + 纯文字，消除多余方框）
         Rectangle {
             Layout.fillWidth: true
-            Layout.margins: 10
-            implicitHeight: footCol.implicitHeight + 14
-            radius: 8
-            antialiasing: true
-            color: "transparent"
-            border.width: 1
-            border.color: Theme.isDark ? "#24FFFFFF" : "#220F172A"
+            Layout.leftMargin: 12
+            Layout.rightMargin: 12
+            implicitHeight: 1
+            color: Theme.borderSubtle
+        },
 
-            ColumnLayout {
-                id: footCol
-                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 10; rightMargin: 10 }
-                spacing: 2
-                MText {
-                    Layout.fillWidth: true
-                    text: "FFI v" + EngineController.ffiVersion
-                    color: Theme.textEmphasis
-                    fontSize: Theme.fontSizeXs
-                    fontWeight: Theme.weightEmphasis
-                    fontFamily: Theme.fontMono
-                    elideRight: true
-                }
-                MText {
-                    Layout.fillWidth: true
-                    text: AppShellController.textEngineSummary
-                    color: Theme.textMuted
-                    fontSize: Theme.fontSizeXs
-                    wrap: true
-                }
+        ColumnLayout {
+            Layout.fillWidth: true
+            Layout.leftMargin: 14
+            Layout.rightMargin: 14
+            Layout.topMargin: 10
+            Layout.bottomMargin: 12
+            spacing: 2
+            MText {
+                Layout.fillWidth: true
+                text: "FFI v" + EngineController.ffiVersion
+                color: Theme.textEmphasis
+                fontSize: Theme.fontSizeXs
+                fontWeight: Theme.weightEmphasis
+                fontFamily: Theme.fontMono
+                elideRight: true
+            }
+            MText {
+                Layout.fillWidth: true
+                text: AppShellController.textEngineSummary
+                color: Theme.textMuted
+                fontSize: Theme.fontSizeXs
+                wrap: true
             }
         }
     ]
@@ -108,25 +108,25 @@ MGlassSplitModal {
         anchors.fill: parent
         spacing: 0
 
-        // 1. 顶部当前分类标题栏（52px 等高对齐）
+        // 1. 顶部当前分类标题栏（58px）
         Item {
             Layout.fillWidth: true
-            implicitHeight: 52
+            implicitHeight: 58
 
             RowLayout {
-                anchors { fill: parent; leftMargin: 18; rightMargin: 14 }
-                spacing: 10
+                anchors { fill: parent; leftMargin: 24; rightMargin: 18 }
+                spacing: 12
 
                 ColumnLayout {
                     Layout.fillWidth: true
                     Layout.minimumWidth: 0
-                    spacing: 1
+                    spacing: 4
 
                     MText {
                         Layout.fillWidth: true
                         text: String(prefModal.currentNavItem.label)
                         color: Theme.textPrimary
-                        fontSize: Theme.fontSizeMd
+                        fontSize: Theme.fontSizeLg
                         fontWeight: Theme.weightEmphasis
                         elideRight: true
                     }
@@ -157,13 +157,13 @@ MGlassSplitModal {
             Layout.fillWidth: true
             Layout.fillHeight: true
             Layout.minimumWidth: 0
-            Layout.leftMargin: 16
-            Layout.rightMargin: 10
-            Layout.topMargin: 12
-            Layout.bottomMargin: 8
+            Layout.leftMargin: 24
+            Layout.rightMargin: 16
+            Layout.topMargin: 10
+            Layout.bottomMargin: 14
             contentWidth: Math.max(0, width - 8)
             readonly property Item loadedTabItem: tabLoader.item as Item
-            contentHeight: (loadedTabItem ? loadedTabItem.implicitHeight : 0) + 8
+            contentHeight: (loadedTabItem ? loadedTabItem.implicitHeight : 0) + 18
             clip: true
             boundsBehavior: Flickable.StopAtBounds
             ScrollBar.vertical: MScrollBar { id: settingsVBar }
@@ -182,10 +182,10 @@ MGlassSplitModal {
 
         Item {
             Layout.fillWidth: true
-            implicitHeight: 44
+            implicitHeight: 48
 
             RowLayout {
-                anchors { fill: parent; leftMargin: 16; rightMargin: 14 }
+                anchors { fill: parent; leftMargin: 24; rightMargin: 18 }
                 spacing: 8
 
                 MText {

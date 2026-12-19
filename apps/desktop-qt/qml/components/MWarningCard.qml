@@ -17,8 +17,8 @@ Rectangle {
     property var previewLines: []
     property color cardColor: Theme.dangerSoft
     property color cardBorderColor: Theme.dangerRing
-    property int cardPadding: 12
-    property int contentSpacing: 6
+    property int cardPadding: 14
+    property int contentSpacing: 8
 
     Layout.fillWidth: true
     Layout.minimumWidth: 0

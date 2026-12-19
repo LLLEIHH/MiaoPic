@@ -57,6 +57,9 @@ public:
                                  const QString& targetFolderId = QString());
     Q_INVOKABLE void importUrls(const QList<QUrl>& urls, const QString& mode = QString(),
                                 const QString& targetFolderId = QString());
+    /// 外部文件直接拖入白板画布：按当前库模式导入（不绑定画廊当前文件夹，不弹出索引重名弹窗），完成后回传全部解析资产元数据。
+    Q_INVOKABLE void importUrlsForBoard(const QList<QUrl>& urls, const QString& boardId,
+                                        double worldX, double worldY);
     /// 按原目录树层级导入整个本地文件夹：`parentFolderId` 为空则导入至根层级，非空则作为该文件夹的子层级。
     Q_INVOKABLE void importFolderAt(const QString& dirOrUrl,
                                     const QString& parentFolderId = QString(),
@@ -86,9 +89,17 @@ signals:
     void optionsChanged();
     void importCompleted(bool cancelled, int created, int failed, int duplicates);
     void importFailed(const QString& code, const QString& message);
+    void boardImportDropReady(const QString& boardId, double worldX, double worldY,
+                              const QVariantList& resolvedAssets);
     void indexedDuplicateImportConfirmRequested(const QVariantMap& plan);
 
 private:
+    struct PendingBoardDrop {
+        bool active = false;
+        QString boardId;
+        double worldX = 0.0;
+        double worldY = 0.0;
+    };
     void beginImportProgress(const QString& initialLabel);
     void failImportTask(const QString& toastPrefix, const FfiCallResult& res);
     template <typename SubmitFn, typename OkFn>
@@ -97,7 +108,8 @@ private:
     void startBatchImport(const QStringList& cleanPaths, const QString& effectiveMode,
                           const QString& effectiveFolder, bool preserveFolderStructure,
                           const QString& expandFolderAfter,
-                          const QString& duplicatePolicyOverride = QString());
+                          const QString& duplicatePolicyOverride = QString(),
+                          const PendingBoardDrop& boardDrop = PendingBoardDrop{});
     static void onProgressEventStatic(const char* eventType, const char* payloadJson,
                                       void* userData) noexcept;
     void handleProgressOnGui(const QByteArray& payloadJsonUtf8);

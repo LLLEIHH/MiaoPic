@@ -8,7 +8,7 @@ import MiaoPic
 
 ColumnLayout {
     id: workflowTab
-    spacing: 8
+    spacing: 0
 
     FileDialog {
         id: addEditorPicker
@@ -55,11 +55,13 @@ ColumnLayout {
 
     // 3. 常用外部编辑器管理（右键「打开方式」直达）
     MSettingsRow {
+        showDivider: false
         title: "外部编辑器"
         description: "用于右键「打开方式」快速编辑"
 
         MButton {
             text: "+ 添加..."
+            variant: "ghost"
             compact: true
             onClicked: addEditorPicker.open()
         }
@@ -72,11 +74,13 @@ ColumnLayout {
                     required property var modelData
                     Layout.fillWidth: true
                     Layout.minimumWidth: 0
-                    implicitHeight: 34
-                    radius: Theme.radiusXs
-                    color: "transparent"
-                    border.width: 1
-                    border.color: Theme.isDark ? "#24FFFFFF" : "#1F0F172A"
+                    implicitHeight: 40
+                    radius: Theme.radiusSm
+                    color: edRowHover.hovered ? Theme.bgHover : "transparent"
+                    border.width: 0
+
+                    Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+                    HoverHandler { id: edRowHover }
 
                     RowLayout {
                         anchors { fill: parent; leftMargin: 10; rightMargin: 6 }

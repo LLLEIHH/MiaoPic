@@ -113,26 +113,16 @@ Rectangle {
 
     Layout.fillWidth: true
     Layout.alignment: Qt.AlignTop
-    implicitHeight: cardCol.implicitHeight + 24
+    implicitHeight: cardCol.implicitHeight + 32
     radius: 12
     antialiasing: true
 
     color: Theme.isDark
-        ? (cardHover.containsMouse ? "#12FFFFFF" : "transparent")
-        : (cardHover.containsMouse ? "#33FFFFFF" : "transparent")
+        ? (cardHover.containsMouse ? "#18FFFFFF" : "#0EFFFFFF")
+        : (cardHover.containsMouse ? "#99FFFFFF" : "#6BFFFFFF")
 
-    border.width: 1
-    border.color: {
-        if (Theme.isDark) {
-            if (pCard.isActiveVisual || pCard.hasWarning) {
-                return Qt.rgba(pCard.cardAccent.r, pCard.cardAccent.g, pCard.cardAccent.b,
-                               (cardHover.containsMouse || pCard.detailsExpanded) ? 0.78 : 0.45)
-            }
-            return cardHover.containsMouse ? "#47FFFFFF" : "#26FFFFFF"
-        }
-        if (pCard.detailsExpanded) return Theme.accentRing
-        return cardHover.containsMouse ? "#3D0F172A" : "#240F172A"
-    }
+    border.width: (pCard.detailsExpanded || pCard.hasWarning) ? 1 : 0
+    border.color: pCard.cardAccentRing
 
     Behavior on color { ColorAnimation { duration: Theme.animFast } }
     Behavior on border.color { ColorAnimation { duration: Theme.animFast } }
@@ -146,9 +136,9 @@ Rectangle {
         visible: Theme.isDark && (pCard.isActiveVisual || pCard.hasWarning)
         gradient: Gradient {
             orientation: Gradient.Horizontal
-            GradientStop { position: 0.0; color: Qt.rgba(pCard.cardAccent.r, pCard.cardAccent.g, pCard.cardAccent.b, 0.10) }
-            GradientStop { position: 0.38; color: Qt.rgba(pCard.cardAccent.r, pCard.cardAccent.g, pCard.cardAccent.b, 0.02) }
-            GradientStop { position: 1.0; color: Qt.rgba(pCard.cardAccent.r, pCard.cardAccent.g, pCard.cardAccent.b, 0.05) }
+            GradientStop { position: 0.0; color: Qt.rgba(pCard.cardAccent.r, pCard.cardAccent.g, pCard.cardAccent.b, 0.08) }
+            GradientStop { position: 0.38; color: Qt.rgba(pCard.cardAccent.r, pCard.cardAccent.g, pCard.cardAccent.b, 0.01) }
+            GradientStop { position: 1.0; color: Qt.rgba(pCard.cardAccent.r, pCard.cardAccent.g, pCard.cardAccent.b, 0.04) }
         }
     }
 
@@ -167,15 +157,15 @@ Rectangle {
 
     ColumnLayout {
         id: cardCol
-        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
-        spacing: 10
+        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 16 }
+        spacing: 12
 
         // 主信息行：左侧圆角图标框 + 中间标题/作者/版本胶囊 + 右侧状态胶囊/动画开关
         RowLayout {
             Layout.fillWidth: true
             spacing: 12
 
-            // 44×44 圆角图标徽章
+            // 44×44 圆角图标徽章（柔和无边框色块）
             Rectangle {
                 Layout.alignment: Qt.AlignVCenter
                 implicitWidth: pCard.compactGrid ? 40 : 44
@@ -183,11 +173,8 @@ Rectangle {
                 radius: 10
                 color: (pCard.isActiveVisual || pCard.hasWarning)
                     ? pCard.cardAccentSoft
-                    : (Theme.isDark ? "#16FFFFFF" : "#100F172A")
-                border.width: 1
-                border.color: (pCard.isActiveVisual || pCard.hasWarning)
-                    ? pCard.cardAccentRing
-                    : (Theme.isDark ? "#24FFFFFF" : "#1F0F172A")
+                    : Theme.bgChip
+                border.width: 0
 
                 MIcon {
                     anchors.centerIn: parent
@@ -201,7 +188,7 @@ Rectangle {
             ColumnLayout {
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
-                spacing: 3
+                spacing: 5
 
                 RowLayout {
                     Layout.fillWidth: true
@@ -230,19 +217,16 @@ Rectangle {
                     Layout.topMargin: 2
                     spacing: 6
 
-                    // 亮色版本胶囊 / 深色运行环境胶囊
+                    // 亮色版本胶囊 / 深色运行环境胶囊（柔和无框胶囊）
                     Rectangle {
                         visible: !Theme.isDark || pCard.compactGrid
                         implicitWidth: verLbl.implicitWidth + 12
                         implicitHeight: 20
-                        radius: 6
+                        radius: 10
                         color: (pCard.pEnabled || pCard.hasWarning)
                             ? pCard.cardAccentSoft
-                            : (Theme.isDark ? "#16FFFFFF" : "#100F172A")
-                        border.width: 1
-                        border.color: (pCard.pEnabled || pCard.hasWarning)
-                            ? pCard.cardAccentRing
-                            : (Theme.isDark ? "#20FFFFFF" : "#1A0F172A")
+                            : Theme.bgChip
+                        border.width: 0
                         MText {
                             id: verLbl
                             anchors.centerIn: parent
@@ -293,7 +277,7 @@ Rectangle {
                     Layout.alignment: Qt.AlignRight
                     spacing: 8
 
-                    // 状态胶囊（ACTIVE / L3 常驻 / 缺少组件）
+                    // 状态胶囊（无边框柔和药丸）
                     Rectangle {
                         visible: Theme.isDark || pCard.isL3
                         implicitWidth: stPillTxt.implicitWidth + 14
@@ -301,11 +285,8 @@ Rectangle {
                         radius: 11
                         color: (pCard.isActiveVisual || pCard.hasWarning)
                             ? pCard.cardAccentSoft
-                            : (Theme.isDark ? "#16FFFFFF" : "#100F172A")
-                        border.width: 1
-                        border.color: (pCard.isActiveVisual || pCard.hasWarning)
-                            ? pCard.cardAccentRing
-                            : (Theme.isDark ? "#24FFFFFF" : "#1F0F172A")
+                            : Theme.bgChip
+                        border.width: 0
                         MText {
                             id: stPillTxt
                             anchors.centerIn: parent
@@ -316,37 +297,11 @@ Rectangle {
                         }
                     }
 
-                    // 动画药丸拨动开关（Sidecar 插件启停，跟随主题强调色）
-                    Rectangle {
-                        id: toggleTrack
+                    // 统一药丸拨动开关（Sidecar 插件启停，跟随主题强调色）
+                    MToggleSwitch {
                         visible: !pCard.isL3
-                        implicitWidth: 40
-                        implicitHeight: 22
-                        radius: 11
-                        color: !pCard.pEnabled
-                            ? (Theme.isDark ? "#2F3545" : "#CBD5E1")
-                            : Theme.accent
-                        Behavior on color { ColorAnimation { duration: Theme.animFast } }
-
-                        Rectangle {
-                            id: toggleKnob
-                            width: 16
-                            height: 16
-                            radius: 8
-                            y: 3
-                            x: pCard.pEnabled ? (parent.width - width - 3) : 3
-                            color: pCard.pEnabled ? Theme.textOnAccent : "#FFFFFF"
-                            Behavior on x { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
-                        }
-
-                        MouseArea {
-                            anchors.fill: parent
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: (mouse) => {
-                                mouse.accepted = true
-                                PluginController.setPluginEnabled(pCard.pid, !pCard.pEnabled)
-                            }
-                        }
+                        checked: pCard.pEnabled
+                        onToggled: (next) => PluginController.setPluginEnabled(pCard.pid, next)
                     }
                 }
 
@@ -377,7 +332,7 @@ Rectangle {
         ColumnLayout {
             Layout.fillWidth: true
             visible: pCard.detailsExpanded
-            spacing: 8
+            spacing: 12
 
             Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.borderDivider }
 
@@ -385,7 +340,7 @@ Rectangle {
                 Layout.fillWidth: true
                 visible: pCard.pDesc.length > 0
                 text: pCard.pDesc
-                color: Theme.textSecondary
+                color: Theme.textBody
                 fontSize: Theme.fontSizeXs
                 wrap: true
             }
@@ -424,12 +379,11 @@ Rectangle {
                         delegate: Rectangle {
                             id: sfPill
                             required property var modelData
-                            implicitWidth: sfTxt.implicitWidth + 10
+                            implicitWidth: sfTxt.implicitWidth + 12
                             implicitHeight: 20
-                            radius: 5
-                            color: "transparent"
-                            border.width: 1
-                            border.color: Theme.isDark ? "#24FFFFFF" : "#1F0F172A"
+                            radius: 10
+                            color: Theme.accentSoft
+                            border.width: 0
                             MText {
                                 id: sfTxt
                                 anchors.centerIn: parent
@@ -456,12 +410,11 @@ Rectangle {
                         delegate: Rectangle {
                             id: permItem
                             required property string modelData
-                            implicitWidth: permTxt.implicitWidth + 10
+                            implicitWidth: permTxt.implicitWidth + 12
                             implicitHeight: 20
-                            radius: 5
-                            color: "transparent"
-                            border.width: 1
-                            border.color: Theme.isDark ? "#24FFFFFF" : "#1F0F172A"
+                            radius: 10
+                            color: Theme.bgChip
+                            border.width: 0
                             MText {
                                 id: permTxt
                                 anchors.centerIn: parent
@@ -513,6 +466,7 @@ Rectangle {
                 }
                 MButton {
                     text: "清理数据"
+                    variant: "ghost"
                     compact: true
                     enabled: !LibraryController.readOnly
                     onClicked: PluginController.cleanupPluginData(pCard.pid)

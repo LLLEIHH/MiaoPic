@@ -18,6 +18,8 @@ Item {
     signal requestRenameTag(string tagId, string currentName)
     signal requestCreateSmartFolder(string initialQuery)
     signal requestCreateBoard()
+    signal requestOpenBoardDetached(string boardId)
+    signal requestOpenBoardEmbedded(string boardId)
     signal folderSelected(string folderId)
 
     property bool dragging: false
@@ -246,6 +248,7 @@ Item {
 
             // 二、自由白板
             Flickable {
+                id: boardFlick
                 visible: sidebarRoot.activeRailTab === "all" || sidebarRoot.activeRailTab === "board"
                 Layout.fillWidth: true
                 Layout.fillHeight: sidebarRoot.activeRailTab === "board"
@@ -257,7 +260,10 @@ Item {
                 BoardSidebarPanel {
                     id: boardPanel
                     width: parent.width - (boardVBar.visible ? 8 : 0)
+                    clipBoundsItem: boardFlick
                     onRequestCreateBoard: sidebarRoot.requestCreateBoard()
+                    onRequestOpenBoardDetached: (bid) => sidebarRoot.requestOpenBoardDetached(bid)
+                    onRequestOpenBoardEmbedded: (bid) => sidebarRoot.requestOpenBoardEmbedded(bid)
                 }
             }
 

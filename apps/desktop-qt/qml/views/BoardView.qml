@@ -11,19 +11,104 @@ Item {
 
     property bool spaceHeld: false
     property bool drawerOpen: false
+    property bool inDetachedWindow: false
+    property real viewDpr: AppShellController.windowDpr
     property string replacingNodeId: ""
     property real topHudOffset: Theme.galleryTopSafe
     property real settledZoom: 1.0
     property bool frameMarqueeActive: false
     property rect frameMarqueeRect: Qt.rect(0, 0, 0, 0)
+
+    // 画布拖入统一状态（1. 主窗画廊跨窗拖拽  2. 右侧抽屉拖出  3. 外部系统文件拖入）
+    property bool drawerDragActive: false
+    property string drawerDragAssetId: ""
+    property string drawerDragThumbUrl: ""
+    property real drawerDragX: 0
+    property real drawerDragY: 0
+    property bool extDragActive: false
+    property real extDragX: 0
+    property real extDragY: 0
+    property int extDragCount: 1
+    property var dropTargetFrame: ({})
+
     readonly property bool cropOverlayActive: cropOverlay.active
     readonly property bool canvasPanning: canvas.panning
     readonly property bool viewportMoving: canvas.panning || zoomSettleTimer.running
+
+    readonly property bool galleryWinDragOver: boardView.inDetachedWindow
+        && OrganizeController.cardDragActive
+        && OrganizeController.cardDragOverBoardWindow
+        && BoardController.boardOpen
+        && !LibraryController.readOnly
+    readonly property bool anyDragActive: (boardView.galleryWinDragOver && boardView.canDropAt(boardView.galleryDropLocalPos.x, boardView.galleryDropLocalPos.y))
+        || (boardView.drawerDragActive && boardView.canDropAt(boardView.drawerDragX, boardView.drawerDragY))
+        || (boardView.extDragActive && BoardController.boardOpen && !LibraryController.readOnly)
+    readonly property point galleryDropLocalPos: {
+        if (!boardView.galleryWinDragOver) return Qt.point(-1, -1)
+        return boardView.mapFromItem(null, OrganizeController.cardDragBoardWinX, OrganizeController.cardDragBoardWinY)
+    }
+    readonly property point activeDropPos: {
+        if (boardView.extDragActive) return Qt.point(boardView.extDragX, boardView.extDragY)
+        if (boardView.drawerDragActive) return Qt.point(boardView.drawerDragX, boardView.drawerDragY)
+        if (boardView.galleryWinDragOver) return boardView.galleryDropLocalPos
+        return Qt.point(-1, -1)
+    }
+    readonly property string activeDropHintText: {
+        const frameTitle = (boardView.dropTargetFrame && boardView.dropTargetFrame.id)
+            ? String(boardView.dropTargetFrame.title || "小画板") : ""
+        if (boardView.extDragActive) {
+            return frameTitle.length > 0
+                ? ("松手导入并放入「" + frameTitle + "」")
+                : ("松手导入并放入白板" + (boardView.extDragCount > 1 ? (" (" + boardView.extDragCount + " 项)") : ""))
+        }
+        const cnt = boardView.drawerDragActive ? 1 : OrganizeController.cardDragCount
+        return frameTitle.length > 0
+            ? ("松手将 " + cnt + " 项放入「" + frameTitle + "」")
+            : ("松手将 " + cnt + " 项放入白板")
+    }
 
     signal requestOpenLightboxAsset(string assetId, var nodeMeta)
     signal requestLocateInLibrary(string assetId)
     signal requestCompareAssets(var assetIds)
     signal requestRelocateOffline()
+    signal requestDetachWindow()
+
+    function canDropAt(lx: real, ly: real): bool {
+        if (!BoardController.boardOpen || LibraryController.readOnly) return false
+        if (lx < 0 || ly < Math.max(0, boardView.topHudOffset - 8) || lx > boardView.width || ly > boardView.height) return false
+        if (boardView.drawerOpen && drawerPanel.visible && lx >= drawerPanel.x - 4) return false
+        return true
+    }
+
+    function screenToWorld(lx: real, ly: real): point {
+        const z = Math.max(0.1, canvas.viewportZoom)
+        return Qt.point((lx - canvas.viewportX) / z, (ly - canvas.viewportY) / z)
+    }
+
+    function refreshDropTargetFrame(): void {
+        if (!boardView.anyDragActive) {
+            boardView.dropTargetFrame = ({})
+            return
+        }
+        const pt = boardView.activeDropPos
+        if (!boardView.canDropAt(pt.x, pt.y)) {
+            boardView.dropTargetFrame = ({})
+            return
+        }
+        const w = boardView.screenToWorld(pt.x, pt.y)
+        boardView.dropTargetFrame = BoardController.hitTestDropFrameAtWorld(w.x, w.y)
+    }
+
+    function handleGalleryDropAtWindowPos(assetIds: var, winX: real, winY: real): void {
+        if (!assetIds || assetIds.length === 0 || !BoardController.boardOpen || LibraryController.readOnly) return
+        const pt = boardView.mapFromItem(null, winX, winY)
+        if (!boardView.canDropAt(pt.x, pt.y)) return
+        const w = boardView.screenToWorld(pt.x, pt.y)
+        BoardController.dropImageNodesAtWorld(assetIds, w.x, w.y)
+    }
+
+    onAnyDragActiveChanged: boardView.refreshDropTargetFrame()
+    onActiveDropPosChanged: if (boardView.anyDragActive) boardView.refreshDropTargetFrame()
 
     function centerWorldPoint(): point {
         const z = Math.max(0.1, canvas.viewportZoom)
@@ -64,6 +149,14 @@ Item {
 
     function cancelCrop(): void {
         cropOverlay.cancelCrop()
+    }
+
+    function dismissFloatingPopovers(): bool {
+        if (textDockBar.openPopover.length > 0) {
+            textDockBar.closePopovers()
+            return true
+        }
+        return false
     }
 
     function openSelectedImageLightbox(): bool {
@@ -152,6 +245,9 @@ Item {
             onMarqueeFinished: (wx, wy, ww, wh, additive) => {
                 BoardController.selectNodesInWorldRect(wx, wy, ww, wh, additive)
             }
+            onPanningChanged: {
+                if (panning) textDockBar.closePopovers()
+            }
             onCanvasClicked: {
                 textDockBar.closePopovers()
                 BoardController.clearSelection()
@@ -177,6 +273,7 @@ Item {
                 model: BoardController.nodesModel
                 delegate: BoardNodeItem {
                     boardActive: boardView.visible
+                    viewDpr: boardView.viewDpr
                     viewportX: canvas.viewportX
                     viewportY: canvas.viewportY
                     viewportWidth: boardView.width
@@ -231,6 +328,20 @@ Item {
         topSafeMargin: boardView.topHudOffset
     }
 
+    // 3c) 选中图片上方悬浮磨砂玻璃快捷操作栏（裁剪 / 视图变换 / 重置变换 / 排列层级 / 锁定 / 移出白板）
+    BoardImageDockBar {
+        id: imageDockBar
+        visible: BoardController.boardOpen && BoardController.hasSelectedImageDock
+            && !cropOverlay.active && !boardView.anyDragActive
+        z: 32
+        backdropSource: boardBackdropLayer
+        viewportX: canvas.viewportX
+        viewportY: canvas.viewportY
+        canvasZoom: canvas.viewportZoom
+        topSafeMargin: boardView.topHudOffset
+        onRequestStartCrop: (nid) => cropOverlay.beginCrop(nid)
+    }
+
     // 4) 顶部悬浮工具栏
     BoardToolbar {
         visible: BoardController.boardOpen
@@ -240,6 +351,7 @@ Item {
         anchors.horizontalCenter: parent.horizontalCenter
         z: 30
         drawerOpen: boardView.drawerOpen
+        inDetachedWindow: boardView.inDetachedWindow
         canvasZoom: canvas.viewportZoom
         onAddFrameRequested: {
             const c = boardView.centerWorldPoint()
@@ -254,11 +366,13 @@ Item {
             boardView.drawerOpen = !boardView.drawerOpen
         }
         onResetViewportRequested: canvas.resetViewport()
+        onDetachWindowRequested: boardView.requestDetachWindow()
         onExportRequested: exportDialog.open()
     }
 
-    // 5) 右侧快速从主库添加素材抽屉（点击卡片即放入当前视口中心）
+    // 5) 右侧快速从主库添加素材抽屉（点击放入中心，拖拽可精准放到画布光标处或小画板内）
     Rectangle {
+        id: drawerPanel
         visible: BoardController.boardOpen && boardView.drawerOpen
         anchors.top: parent.top
         anchors.bottom: parent.bottom
@@ -344,8 +458,51 @@ Item {
                             id: pickMouse
                             anchors.fill: parent
                             hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: {
+                            preventStealing: true
+                            cursorShape: boardView.drawerDragActive ? Qt.ClosedHandCursor : Qt.PointingHandCursor
+                            property bool draggingItem: false
+                            property real pressX: 0
+                            property real pressY: 0
+                            readonly property string itemThumbUrl: {
+                                if (!pickCell.meta || !pickCell.meta.thumbUrl) return ""
+                                const u = String(pickCell.meta.thumbUrl)
+                                return u + (u.indexOf("?") >= 0 ? "&" : "?") + "tier=speed&bucket=384&prio=med"
+                            }
+
+                            onPressed: (m) => {
+                                draggingItem = false
+                                pressX = m.x
+                                pressY = m.y
+                            }
+                            onPositionChanged: (m) => {
+                                if (!pressed || !pickCell.meta || !pickCell.meta.id) return
+                                if (!draggingItem && boardView.replacingNodeId.length === 0
+                                    && Math.hypot(m.x - pressX, m.y - pressY) >= 8) {
+                                    draggingItem = true
+                                    boardView.drawerDragAssetId = String(pickCell.meta.id)
+                                    boardView.drawerDragThumbUrl = itemThumbUrl
+                                    boardView.drawerDragActive = true
+                                }
+                                if (draggingItem) {
+                                    const pt = pickMouse.mapToItem(boardView, m.x, m.y)
+                                    boardView.drawerDragX = pt.x
+                                    boardView.drawerDragY = pt.y
+                                }
+                            }
+                            onReleased: (m) => {
+                                if (draggingItem) {
+                                    const pt = pickMouse.mapToItem(boardView, m.x, m.y)
+                                    const aid = boardView.drawerDragAssetId
+                                    draggingItem = false
+                                    boardView.drawerDragActive = false
+                                    boardView.drawerDragAssetId = ""
+                                    boardView.drawerDragThumbUrl = ""
+                                    if (aid.length > 0 && boardView.canDropAt(pt.x, pt.y)) {
+                                        const w = boardView.screenToWorld(pt.x, pt.y)
+                                        BoardController.dropImageNodesAtWorld([aid], w.x, w.y)
+                                    }
+                                    return
+                                }
                                 if (pickCell.meta && pickCell.meta.id) {
                                     if (boardView.replacingNodeId.length > 0) {
                                         BoardController.replaceImageNodeAsset(boardView.replacingNodeId, String(pickCell.meta.id))
@@ -355,6 +512,14 @@ Item {
                                         const c = boardView.centerWorldPoint()
                                         BoardController.addImageNodes([String(pickCell.meta.id)], c.x - 120, c.y - 90)
                                     }
+                                }
+                            }
+                            onCanceled: {
+                                if (draggingItem) {
+                                    draggingItem = false
+                                    boardView.drawerDragActive = false
+                                    boardView.drawerDragAssetId = ""
+                                    boardView.drawerDragThumbUrl = ""
                                 }
                             }
                         }
@@ -384,6 +549,135 @@ Item {
             variant: "primary"
             enabled: LibraryController.libraryOpen && !LibraryController.readOnly
             onClicked: BoardController.createBoard("新建白板", "dots", true)
+        }
+    }
+
+    // 外部系统文件拖入白板画布 DropArea（按当前库模式导入后自动落到光标世界坐标）
+    DropArea {
+        id: boardExternalDropArea
+        anchors.fill: parent
+        enabled: BoardController.boardOpen && !LibraryController.readOnly
+        z: 34
+
+        onEntered: (drag) => {
+            if (drag.hasUrls && boardView.canDropAt(drag.x, drag.y)) {
+                boardView.extDragActive = true
+                boardView.extDragX = drag.x
+                boardView.extDragY = drag.y
+                boardView.extDragCount = Math.max(1, drag.urls.length)
+                drag.acceptProposedAction()
+            } else {
+                boardView.extDragActive = false
+                drag.accepted = false
+            }
+        }
+        onPositionChanged: (drag) => {
+            if (drag.hasUrls && boardView.canDropAt(drag.x, drag.y)) {
+                boardView.extDragActive = true
+                boardView.extDragX = drag.x
+                boardView.extDragY = drag.y
+                boardView.extDragCount = Math.max(1, drag.urls.length)
+                drag.acceptProposedAction()
+            } else {
+                boardView.extDragActive = false
+                drag.accepted = false
+            }
+        }
+        onExited: boardView.extDragActive = false
+        onDropped: (drop) => {
+            const ok = drop.hasUrls && boardView.canDropAt(drop.x, drop.y)
+            const dropX = drop.x
+            const dropY = drop.y
+            boardView.extDragActive = false
+            if (ok) {
+                const w = boardView.screenToWorld(dropX, dropY)
+                ImportController.importUrlsForBoard(drop.urls, BoardController.boardId, w.x, w.y)
+                drop.acceptProposedAction()
+            }
+        }
+    }
+
+    // 统一投放目标视觉叠加层（画布强调边框 + 命中未锁定小画板高亮 + 光标提示胶囊 + 抽屉拖出缩略图）
+    Item {
+        anchors.fill: parent
+        visible: boardView.anyDragActive || boardView.drawerDragActive
+        z: 35
+
+        Rectangle {
+            visible: boardView.anyDragActive
+            anchors {
+                fill: parent
+                leftMargin: 8
+                bottomMargin: 8
+                topMargin: Math.max(8, boardView.topHudOffset - 4)
+                rightMargin: (boardView.drawerOpen && drawerPanel.visible) ? (drawerPanel.width + 20) : 8
+            }
+            radius: Theme.radiusInspector
+            color: "transparent"
+            border.width: 2
+            border.color: Theme.accent
+            opacity: 0.72
+        }
+
+        // 命中未锁定小画板实时高亮外框
+        Rectangle {
+            readonly property var tf: boardView.dropTargetFrame
+            readonly property bool hasFrame: boardView.anyDragActive && Boolean(tf && tf.id)
+            visible: hasFrame
+            x: hasFrame ? (Number(tf.wx) * canvas.viewportZoom + canvas.viewportX) : 0
+            y: hasFrame ? (Number(tf.wy) * canvas.viewportZoom + canvas.viewportY) : 0
+            width: hasFrame ? Math.max(12, Number(tf.width) * canvas.viewportZoom) : 0
+            height: hasFrame ? Math.max(12, Number(tf.height) * canvas.viewportZoom) : 0
+            radius: Math.max(4, 10 * canvas.viewportZoom)
+            color: Theme.accentSoft
+            border.width: 2
+            border.color: Theme.accent
+        }
+
+        // 右侧抽屉拖拽时跟随光标的轻量缩略预览卡
+        Rectangle {
+            visible: boardView.drawerDragActive
+            x: boardView.drawerDragX - width * 0.5
+            y: boardView.drawerDragY - height * 0.5
+            width: 76
+            height: 60
+            radius: Theme.radiusSm
+            color: Theme.bgElevated
+            border.width: 1.5
+            border.color: Theme.accent
+            opacity: 0.9
+            clip: true
+
+            Image {
+                anchors.fill: parent
+                anchors.margins: 2
+                asynchronous: true
+                cache: false
+                fillMode: Image.PreserveAspectCrop
+                source: boardView.drawerDragThumbUrl
+            }
+        }
+
+        // 光标附近投放提示胶囊
+        Rectangle {
+            visible: boardView.anyDragActive
+            x: Math.max(10, Math.min(boardView.width - width - 10, boardView.activeDropPos.x + 14))
+            y: Math.max(boardView.topHudOffset, Math.min(boardView.height - height - 10, boardView.activeDropPos.y + 14))
+            width: boardDropHintLbl.implicitWidth + 20
+            height: 28
+            radius: Theme.radiusSearch
+            color: Theme.bgPopover
+            border.width: 1
+            border.color: Theme.accent
+
+            MText {
+                id: boardDropHintLbl
+                anchors.centerIn: parent
+                text: boardView.activeDropHintText
+                color: Theme.textEmphasis
+                fontSize: Theme.fontSizeXs
+                fontWeight: Theme.weightEmphasis
+            }
         }
     }
 

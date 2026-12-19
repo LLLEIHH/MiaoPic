@@ -8,7 +8,7 @@ import MiaoPic
 
 ColumnLayout {
     id: mcpTab
-    spacing: 10
+    spacing: 0
 
     function permBool(key: string, fallback: bool): bool {
         const p = AiMcpController.mcpPermissions
@@ -36,6 +36,17 @@ ColumnLayout {
         AiMcpController.refreshSuggestedTags("pending")
     }
 
+    // 分组：MCP 服务与接入
+    MText {
+        Layout.leftMargin: 4
+        Layout.topMargin: 4
+        Layout.bottomMargin: 2
+        text: "MCP 服务与接入"
+        color: Theme.textMuted
+        fontSize: Theme.fontSizeXs
+        fontWeight: Theme.weightEmphasis
+    }
+
     // 1. 本地 MCP 服务启停与状态
     MSettingsRow {
         title: "本地 MCP 服务"
@@ -44,30 +55,31 @@ ColumnLayout {
             : "未开启 · 仅允许本机连接"
 
         RowLayout {
-            spacing: 6
-            MButton {
-                text: AiMcpController.mcpRunning ? "关闭服务" : "开启服务"
-                variant: AiMcpController.mcpRunning ? "danger" : "primary"
+            spacing: 10
+            MToggleSwitch {
                 compact: true
-                onClicked: {
-                    if (AiMcpController.mcpRunning) AiMcpController.stopMcpServer()
-                    else AiMcpController.startMcpServer()
-                }
-            }
-            MButton {
-                text: AiMcpController.mcpAutoStart ? "自启：开" : "自启：关"
-                compact: true
-                onClicked: AiMcpController.updateMcpSettings(
+                label: "启动自启"
+                labelPosition: "left"
+                checked: AiMcpController.mcpAutoStart
+                onToggled: (next) => AiMcpController.updateMcpSettings(
                     AiMcpController.mcpPort,
-                    !AiMcpController.mcpAutoStart,
+                    next,
                     AiMcpController.mcpPermissions
                 )
+            }
+            MToggleSwitch {
+                checked: AiMcpController.mcpRunning
+                onToggled: (next) => {
+                    if (next) AiMcpController.startMcpServer()
+                    else AiMcpController.stopMcpServer()
+                }
             }
         }
     }
 
     // 2. 客户端一键接入配置
     MSettingsRow {
+        showDivider: false
         title: "连接外部 AI 工具"
         description: "复制配置到 Cursor、Claude 等工具，即可读写本素材库"
 
@@ -86,6 +98,7 @@ ColumnLayout {
             }
             MButton {
                 text: "重置密钥"
+                variant: "ghost"
                 compact: true
                 onClicked: AiMcpController.rotateMcpToken()
             }
@@ -94,16 +107,15 @@ ColumnLayout {
         footer: [
             Rectangle {
                 Layout.fillWidth: true
-                implicitHeight: tokCol.implicitHeight + 14
+                implicitHeight: tokCol.implicitHeight + 24
                 radius: Theme.radiusXs
-                color: Theme.isDark ? "#18FFFFFF" : "#100F172A"
-                border.width: 1
-                border.color: Theme.isDark ? "#22FFFFFF" : "#1D0F172A"
+                color: Theme.bgSurfaceSubtle
+                border.width: 0
 
                 ColumnLayout {
                     id: tokCol
-                    anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 10; rightMargin: 10 }
-                    spacing: 3
+                    anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 12; rightMargin: 12 }
+                    spacing: 6
                     MText {
                         Layout.fillWidth: true
                         text: "服务地址：" + AiMcpController.mcpEndpoint
@@ -125,50 +137,67 @@ ColumnLayout {
         ]
     }
 
+    // 分组：权限与安全审核
+    MText {
+        Layout.leftMargin: 4
+        Layout.topMargin: 18
+        Layout.bottomMargin: 2
+        text: "权限与安全审核"
+        color: Theme.textMuted
+        fontSize: Theme.fontSizeXs
+        fontWeight: Theme.weightEmphasis
+    }
+
     // 3. 分级权限开关
     MSettingsRow {
         title: "允许的操作"
         description: "只读库不可写入；默认禁止删除原文件"
 
         footer: [
-            ColumnLayout {
+            GridLayout {
                 Layout.fillWidth: true
-                spacing: 6
+                columns: 2
+                columnSpacing: 28
+                rowSpacing: 12
 
                 RowLayout {
                     Layout.fillWidth: true
-                    spacing: 6
-                    MButton {
-                        text: (mcpTab.permBool("read", true) ? "✓ " : "✕ ") + "查询与看图"
+                    spacing: 8
+                    MText { Layout.fillWidth: true; text: "查询与看图"; color: Theme.textBody; fontSize: Theme.fontSizeXs }
+                    MToggleSwitch {
                         compact: true
-                        variant: "default"
-                        active: mcpTab.permBool("read", true)
-                        onClicked: mcpTab.togglePerm("read", !mcpTab.permBool("read", true))
-                    }
-                    MButton {
-                        text: (mcpTab.permBool("organize", true) ? "✓ " : "✕ ") + "整理标签与文件夹"
-                        compact: true
-                        variant: "default"
-                        active: mcpTab.permBool("organize", true)
-                        onClicked: mcpTab.togglePerm("organize", !mcpTab.permBool("organize", true))
+                        checked: mcpTab.permBool("read", true)
+                        onToggled: (next) => mcpTab.togglePerm("read", next)
                     }
                 }
                 RowLayout {
                     Layout.fillWidth: true
-                    spacing: 6
-                    MButton {
-                        text: (mcpTab.permBool("board", true) ? "✓ " : "✕ ") + "编辑白板"
+                    spacing: 8
+                    MText { Layout.fillWidth: true; text: "整理标签与文件夹"; color: Theme.textBody; fontSize: Theme.fontSizeXs }
+                    MToggleSwitch {
                         compact: true
-                        variant: "default"
-                        active: mcpTab.permBool("board", true)
-                        onClicked: mcpTab.togglePerm("board", !mcpTab.permBool("board", true))
+                        checked: mcpTab.permBool("organize", true)
+                        onToggled: (next) => mcpTab.togglePerm("organize", next)
                     }
-                    MButton {
-                        text: (mcpTab.permBool("generateExport", false) ? "✓ " : "✕ ") + "生图与导出（需确认）"
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    MText { Layout.fillWidth: true; text: "编辑白板"; color: Theme.textBody; fontSize: Theme.fontSizeXs }
+                    MToggleSwitch {
                         compact: true
-                        variant: "default"
-                        active: mcpTab.permBool("generateExport", false)
-                        onClicked: mcpTab.togglePerm("generateExport", !mcpTab.permBool("generateExport", false))
+                        checked: mcpTab.permBool("board", true)
+                        onToggled: (next) => mcpTab.togglePerm("board", next)
+                    }
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    MText { Layout.fillWidth: true; text: "生图与导出（需确认）"; color: Theme.textBody; fontSize: Theme.fontSizeXs }
+                    MToggleSwitch {
+                        compact: true
+                        checked: mcpTab.permBool("generateExport", false)
+                        onToggled: (next) => mcpTab.togglePerm("generateExport", next)
                     }
                 }
             }
@@ -177,6 +206,7 @@ ColumnLayout {
 
     // 3b. AI 修改确认方式与整理工具入口
     MSettingsRow {
+        showDivider: false
         title: "AI 修改确认方式"
         description: AiMcpController.mcpApprovalMode === "trust"
             ? "自动保存：小批量修改直接生效，随时可在下方撤销"
@@ -199,6 +229,7 @@ ColumnLayout {
                 MButton {
                     text: "待确认修改" + (AiMcpController.pendingProposalCount > 0 ? (" (" + AiMcpController.pendingProposalCount + ")") : "")
                     compact: true
+                    pill: true
                     variant: AiMcpController.pendingProposalCount > 0 ? "primary" : "default"
                     enabled: LibraryController.libraryOpen
                     onClicked: AiMcpController.openDiffPreview("")
@@ -206,6 +237,7 @@ ColumnLayout {
                 MButton {
                     text: "AI 建议标签" + (AiMcpController.suggestedTagCount > 0 ? (" (" + AiMcpController.suggestedTagCount + ")") : "")
                     compact: true
+                    pill: true
                     variant: AiMcpController.suggestedTagCount > 0 ? "primary" : "default"
                     enabled: LibraryController.libraryOpen
                     onClicked: AiMcpController.setSuggestedTagsModalOpen(true)
@@ -213,23 +245,37 @@ ColumnLayout {
                 MButton {
                     text: "相似图筛选"
                     compact: true
+                    pill: true
                     enabled: LibraryController.libraryOpen
                     onClicked: AiMcpController.setCullingModalOpen(true)
                 }
                 MButton {
                     text: "参考图打包"
                     compact: true
+                    pill: true
                     enabled: LibraryController.libraryOpen
                     onClicked: AiMcpController.openReferencePackModal("")
                 }
                 MButton {
                     text: "监控自动导入"
                     compact: true
+                    pill: true
                     enabled: LibraryController.libraryOpen
                     onClicked: AiMcpController.setWatchInboxModalOpen(true)
                 }
             }
         ]
+    }
+
+    // 分组：采集与外部扩展
+    MText {
+        Layout.leftMargin: 4
+        Layout.topMargin: 18
+        Layout.bottomMargin: 2
+        text: "采集与外部扩展"
+        color: Theme.textMuted
+        fontSize: Theme.fontSizeXs
+        fontWeight: Theme.weightEmphasis
     }
 
     // 3c. 浏览器采集插件配对
@@ -252,6 +298,7 @@ ColumnLayout {
             }
             MButton {
                 text: "重置密钥"
+                variant: "ghost"
                 compact: true
                 onClicked: AiMcpController.rotateIngestToken()
             }
@@ -260,16 +307,15 @@ ColumnLayout {
         footer: [
             Rectangle {
                 Layout.fillWidth: true
-                implicitHeight: ingCol.implicitHeight + 12
+                implicitHeight: ingCol.implicitHeight + 24
                 radius: Theme.radiusXs
-                color: Theme.isDark ? "#18FFFFFF" : "#100F172A"
-                border.width: 1
-                border.color: Theme.isDark ? "#22FFFFFF" : "#1D0F172A"
+                color: Theme.bgSurfaceSubtle
+                border.width: 0
 
                 ColumnLayout {
                     id: ingCol
-                    anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 10; rightMargin: 10 }
-                    spacing: 2
+                    anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 12; rightMargin: 12 }
+                    spacing: 6
                     MText {
                         Layout.fillWidth: true
                         text: "采集地址：" + AiMcpController.ingestEndpointBase + "/ingest/web-capture"
@@ -300,6 +346,7 @@ ColumnLayout {
 
         MButton {
             text: "刷新"
+            variant: "ghost"
             compact: true
             onClicked: AiMcpController.refreshBatches()
         }
@@ -323,11 +370,13 @@ ColumnLayout {
                         required property var modelData
                         readonly property bool isUndone: String(batchRow.modelData.status) === "undone"
                         Layout.fillWidth: true
-                        implicitHeight: 38
-                        radius: Theme.radiusXs
-                        color: "transparent"
-                        border.width: 1
-                        border.color: Theme.isDark ? "#22FFFFFF" : "#1D0F172A"
+                        implicitHeight: 48
+                        radius: Theme.radiusSm
+                        color: batchHover.hovered ? Theme.bgHover : "transparent"
+                        border.width: 0
+
+                        Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+                        HoverHandler { id: batchHover }
 
                         RowLayout {
                             anchors { fill: parent; leftMargin: 10; rightMargin: 8 }
@@ -336,7 +385,7 @@ ColumnLayout {
                             ColumnLayout {
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 0
-                                spacing: 1
+                                spacing: 4
                                 MText {
                                     Layout.fillWidth: true
                                     text: String(batchRow.modelData.summary || "未命名批次")
@@ -371,11 +420,13 @@ ColumnLayout {
 
     // 5. M3 外部 MCP Client 管理（挂载第三方 MCP Server 至内置 AI 对话侧边栏）
     MSettingsRow {
+        showDivider: false
         title: "连接外部 MCP 工具"
         description: "连接 Figma、Notion 等外部工具，在 AI 侧边栏直接调用"
 
         MButton {
             text: extMcpAddBox.visible ? "收起" : "+ 添加工具"
+            variant: "ghost"
             compact: true
             onClicked: extMcpAddBox.visible = !extMcpAddBox.visible
         }
@@ -475,19 +526,21 @@ ColumnLayout {
                         id: extSrvRow
                         required property var modelData
                         Layout.fillWidth: true
-                        implicitHeight: 38
-                        radius: Theme.radiusXs
-                        color: "transparent"
-                        border.width: 1
-                        border.color: Theme.isDark ? "#22FFFFFF" : "#1D0F172A"
+                        implicitHeight: 48
+                        radius: Theme.radiusSm
+                        color: extSrvHover.hovered ? Theme.bgHover : "transparent"
+                        border.width: 0
+
+                        Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+                        HoverHandler { id: extSrvHover }
 
                         RowLayout {
                             anchors { fill: parent; leftMargin: 10; rightMargin: 8 }
-                            spacing: 6
+                            spacing: 8
                             ColumnLayout {
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 0
-                                spacing: 1
+                                spacing: 4
                                 MText {
                                     Layout.fillWidth: true
                                     text: String(extSrvRow.modelData.name) + " (" + String(extSrvRow.modelData.transport).toUpperCase() + ")"
@@ -503,12 +556,13 @@ ColumnLayout {
                                         : String(extSrvRow.modelData.endpoint)
                                     color: Theme.textMuted
                                     fontFamily: Theme.fontMono
-                                    fontSize: 10
+                                    fontSize: Theme.fontSizeXs
                                     elideRight: true
                                 }
                             }
                             MButton {
                                 text: "测试"
+                                variant: "ghost"
                                 compact: true
                                 onClicked: AiMcpController.testExternalMcpServer(String(extSrvRow.modelData.id))
                             }

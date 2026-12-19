@@ -112,10 +112,9 @@ ColumnLayout {
                 required property var modelData
                 width: Math.min(fChipRow.implicitWidth + 14, Math.max(48, foldersRoot.width))
                 height: 22
-                radius: Theme.radiusXs
-                color: Theme.bgElevated
-                border.width: 1
-                border.color: Theme.borderSubtle
+                radius: 11
+                color: Theme.bgChip
+                border.width: 0
                 clip: true
 
                 RowLayout {

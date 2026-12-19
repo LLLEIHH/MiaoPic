@@ -46,8 +46,13 @@ MModal {
                     MButton {
                         text: "打开白板"; compact: true; variant: "primary"
                         onClicked: {
-                            AppShellController.activePage = "board"
-                            BoardController.openBoard(String(refRow.modelData.id))
+                            const bid = String(refRow.modelData.id)
+                            BoardController.openBoard(bid)
+                            if (AppShellController.boardDetached) {
+                                AppShellController.raiseBoardWindow()
+                            } else {
+                                AppShellController.activePage = "board"
+                            }
                             refsModal.open = false; refsModal.closed()
                         }
                     }

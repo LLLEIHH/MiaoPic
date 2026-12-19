@@ -146,7 +146,22 @@ struct BatchImportResultDto {
     cancelled: bool,
     elapsed_ms: u64,
     asset_ids: Vec<String>,
+    resolved_asset_ids: Vec<String>,
+    resolved_assets: Vec<miaopic_core::db::asset_detail::ResolvedAssetMeta>,
     errors: Vec<String>,
+}
+
+fn query_resolved_import_assets(
+    db_path: &Path,
+    ids: &[String],
+) -> Vec<miaopic_core::db::asset_detail::ResolvedAssetMeta> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    pool::with_ro(db_path, |db| {
+        miaopic_core::db::asset_detail::resolve_assets_meta(db.conn(), ids)
+    })
+    .unwrap_or_default()
 }
 
 /// 异步通用文件/文件夹批量导入（托管/索引双模式 + 100ms 进度 + 取消）。
@@ -296,24 +311,29 @@ fn run_batch_import_job(
     let res = run_import_pooled(db_path, &plan, &opts, Some(cancel_token), sink, task_id);
 
     match res {
-        Ok(o) => json_ok(&BatchImportResultDto {
-            task_id: task_id.to_string(),
-            root_id,
-            mode: mode.as_str().to_string(),
-            total: o.total,
-            created: o.created,
-            failed: o.failed,
-            duplicates: o.duplicates,
-            skipped_in_plan,
-            cancelled: o.cancelled,
-            elapsed_ms: o.elapsed_ms as u64,
-            asset_ids: o.asset_ids,
-            errors: o
-                .errors
-                .into_iter()
-                .map(|e| format!("{}: {}", e.file_name, e.reason))
-                .collect(),
-        }),
+        Ok(o) => {
+            let resolved_assets = query_resolved_import_assets(db_path, &o.resolved_asset_ids);
+            json_ok(&BatchImportResultDto {
+                task_id: task_id.to_string(),
+                root_id,
+                mode: mode.as_str().to_string(),
+                total: o.total,
+                created: o.created,
+                failed: o.failed,
+                duplicates: o.duplicates,
+                skipped_in_plan,
+                cancelled: o.cancelled,
+                elapsed_ms: o.elapsed_ms as u64,
+                asset_ids: o.asset_ids,
+                resolved_asset_ids: o.resolved_asset_ids,
+                resolved_assets,
+                errors: o
+                    .errors
+                    .into_iter()
+                    .map(|e| format!("{}: {}", e.file_name, e.reason))
+                    .collect(),
+            })
+        }
         Err(err) => MiaoFfiResult::from_core_error(&err),
     }
 }

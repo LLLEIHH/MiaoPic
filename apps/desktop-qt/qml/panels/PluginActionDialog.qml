@@ -202,10 +202,11 @@ MModal {
                                 color: Theme.textMuted; fontSize: Theme.fontSizeXs; elideRight: true
                             }
                             Item { Layout.fillWidth: fieldItem.fType !== "select" }
-                            MButton {
-                                visible: fieldItem.fType === "boolean"; compact: true
-                                active: Boolean(fieldItem.curVal); text: Boolean(fieldItem.curVal) ? "已开启" : "已关闭"
-                                onClicked: dlgRoot.setFieldValue(fieldItem.fKey, !Boolean(fieldItem.curVal))
+                            MToggleSwitch {
+                                visible: fieldItem.fType === "boolean"
+                                compact: true
+                                checked: Boolean(fieldItem.curVal)
+                                onToggled: (next) => dlgRoot.setFieldValue(fieldItem.fKey, next)
                             }
                         }
 
@@ -226,7 +227,7 @@ MModal {
                                     readonly property string optVal: String(modelData)
                                     readonly property bool isDangerOpt: Boolean(dlgRoot.confirmRule && String(dlgRoot.confirmRule.field) === fieldItem.fKey && String(dlgRoot.confirmRule.equals) === optVal)
                                     readonly property bool isSelected: String(fieldItem.curVal !== undefined ? fieldItem.curVal : "") === optVal
-                                    compact: true; active: isSelected; variant: (isDangerOpt && isSelected) ? "danger" : "default"
+                                    compact: true; pill: true; active: isSelected; variant: (isDangerOpt && isSelected) ? "danger" : "default"
                                     text: dlgRoot.shortOptionLabel(fieldItem.modelData, optVal)
                                     onClicked: dlgRoot.setFieldValue(fieldItem.fKey, optVal)
                                 }
@@ -257,7 +258,7 @@ MModal {
                                     id: presetBtn
                                     required property var modelData
                                     readonly property real pVal: Number(modelData)
-                                    compact: true; active: Math.abs(Number(fieldItem.curVal || 0) - pVal) < 0.001
+                                    compact: true; pill: true; active: Math.abs(Number(fieldItem.curVal || 0) - pVal) < 0.001
                                     text: (fieldItem.fKey === "maxEdge" && pVal === 0) ? "原尺寸" : (fieldItem.fKey === "exposureEv" && pVal > 0 ? ("+" + pVal) : String(pVal))
                                     onClicked: dlgRoot.setFieldValue(fieldItem.fKey, pVal)
                                 }

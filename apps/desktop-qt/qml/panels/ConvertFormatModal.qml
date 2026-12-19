@@ -238,10 +238,13 @@ MModal {
                     onSelected: (v) => cvtModal.quality = Number(v)
                 }
                 Item { Layout.fillWidth: true }
-                MButton {
-                    visible: cvtModal.isWebp; compact: true; active: cvtModal.lossless
-                    text: cvtModal.lossless ? "✓ 无损压缩" : "无损压缩"
-                    onClicked: cvtModal.lossless = !cvtModal.lossless
+                MToggleSwitch {
+                    visible: cvtModal.isWebp
+                    compact: true
+                    label: "无损压缩"
+                    labelPosition: "left"
+                    checked: cvtModal.lossless
+                    onToggled: (next) => cvtModal.lossless = next
                 }
             }
 
@@ -278,10 +281,12 @@ MModal {
                 currentValue: cvtModal.targetColorSpace
                 onSelected: (v) => cvtModal.targetColorSpace = String(v)
             }
-            MButton {
-                compact: true; active: cvtModal.stripMetadata
-                text: cvtModal.stripMetadata ? "✓ 移除元数据" : "保留元数据"
-                onClicked: cvtModal.stripMetadata = !cvtModal.stripMetadata
+            MToggleSwitch {
+                compact: true
+                label: "移除元数据"
+                labelPosition: "left"
+                checked: cvtModal.stripMetadata
+                onToggled: (next) => cvtModal.stripMetadata = next
             }
         }
 
@@ -296,7 +301,11 @@ MModal {
                 MText { text: "HDR 转 SDR"; color: Theme.textPrimary; fontSize: Theme.fontSizeSm; fontWeight: Theme.weightEmphasis }
                 MButton { compact: true; variant: "ghost"; text: cvtModal.showHdrOptions ? "收起" : "更多选项"; onClicked: cvtModal.showHdrOptions = !cvtModal.showHdrOptions }
                 Item { Layout.fillWidth: true }
-                MButton { compact: true; active: cvtModal.hdrToSdr; text: cvtModal.hdrToSdr ? "开启" : "关闭"; onClicked: cvtModal.hdrToSdr = !cvtModal.hdrToSdr }
+                MToggleSwitch {
+                    compact: true
+                    checked: cvtModal.hdrToSdr
+                    onToggled: (next) => cvtModal.hdrToSdr = next
+                }
             }
 
             ColumnLayout {

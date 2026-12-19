@@ -14,6 +14,7 @@ Text {
     property bool wrap: false
     property bool elideRight: false
     property int maxLines: 0
+    property real lineHeightFactor: (root.wrap || root.wrapMode !== Text.NoWrap) ? 1.48 : 1.0
 
     textFormat: Text.PlainText
     color: Theme.textBody
@@ -21,6 +22,8 @@ Text {
     wrapMode: root.wrap ? Text.Wrap : Text.NoWrap
     elide: root.elideRight ? Text.ElideRight : Text.ElideNone
     maximumLineCount: root.maxLines > 0 ? root.maxLines : (root.wrap ? 2147483647 : 1)
+    lineHeightMode: Text.ProportionalHeight
+    lineHeight: root.lineHeightFactor
     renderType: Text.QtRendering
 
     font.family: root.fontFamily

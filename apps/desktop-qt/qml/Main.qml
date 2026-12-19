@@ -27,7 +27,51 @@ Window {
         if (boardLoader.item) boardLoader.item.handleBoardAction(act)
     }
 
-    onClosing: modalsHost.closeAllPopups()
+    function openBoardEmbedded(bid: string): void {
+        if (!bid || bid.length === 0) return
+        if (AppShellController.boardDetached) {
+            if (boardWindowLoader.item) boardWindowLoader.item.prepareDockToMain()
+            BoardController.flushDirtyPatchSync()
+            AppShellController.boardDetached = false
+        }
+        AppShellController.activePage = "board"
+        BoardController.openBoard(bid)
+    }
+
+    function openBoardDetached(bid: string): void {
+        const targetId = (bid && bid.length > 0) ? bid : BoardController.boardId
+        if (targetId && targetId.length > 0 && BoardController.boardId !== targetId) {
+            BoardController.openBoard(targetId)
+        }
+        AppShellController.boardDetached = true
+        if (AppShellController.activePage === "board") {
+            AppShellController.activePage = "gallery"
+            if (root.activeRailTab === "board") root.activeRailTab = "all"
+        }
+        Qt.callLater(() => AppShellController.raiseBoardWindow())
+    }
+
+    function dockBoardToMain(): void {
+        if (boardWindowLoader.item) {
+            boardWindowLoader.item.prepareDockToMain()
+            boardWindowLoader.item.hide()
+        }
+        BoardController.flushDirtyPatchSync()
+        AppShellController.attachBoardWindow(null)
+        Qt.callLater(() => {
+            AppShellController.boardDetached = false
+            AppShellController.activePage = "board"
+            root.activeRailTab = "board"
+            AppShellController.raiseMainWindow()
+        })
+    }
+
+    onClosing: {
+        BoardController.flushDirtyPatchSync()
+        if (boardWindowLoader.item) boardWindowLoader.item.prepareDockToMain()
+        AppShellController.boardDetached = false
+        modalsHost.closeAllPopups()
+    }
     onActiveChanged: if (!active) root.boardSpaceHeld = false
 
     function resetAllFilters(): void {
@@ -71,6 +115,7 @@ Window {
         if (appSidebar.isInlineRenaming()) { appSidebar.cancelInlineRename(); return }
         if (root.editingText) { topSearchHud.blurOmniBar(); shellRoot.forceActiveFocus(); return }
         if (boardLoader.item && boardLoader.item.cropOverlayActive) { boardLoader.item.cancelCrop(); return }
+        if (boardLoader.item && boardLoader.item.dismissFloatingPopovers()) return
         if (lightbox.open) { lightbox.close(); return }
         if (galleryView.selectedCount > 0) { galleryView.clearSelection(); return }
         if (bottomDock.popoverOpen) { bottomDock.closePopovers(); return }
@@ -209,6 +254,8 @@ Window {
                 onRequestRenameTag: (tid, cur) => modalsHost.openFolderAction("renameTag", tid, cur, "")
                 onRequestCreateSmartFolder: (q) => modalsHost.openFolderAction("createSmartFolder", "", "", q)
                 onRequestCreateBoard: modalsHost.openFolderAction("createBoard", "", "", "")
+                onRequestOpenBoardDetached: (bid) => root.openBoardDetached(bid)
+                onRequestOpenBoardEmbedded: (bid) => root.openBoardEmbedded(bid)
                 onRequestCustomFolderColor: (fid, fname, fcol) => modalsHost.openFolderColorPicker(fid, fname, fcol)
                 onFolderSelected: (fid) => { root.lastFocusScope = "folder" }
             }
@@ -310,12 +357,15 @@ Window {
 
                         Loader {
                             id: boardLoader
-                            active: root.boardLoaderWarm || root.currentPageIndex === 1
+                            active: !AppShellController.boardDetached && (root.boardLoaderWarm || root.currentPageIndex === 1)
                             sourceComponent: Component {
                                 BoardView {
                                     topHudOffset: Theme.galleryTopSafe
+                                    inDetachedWindow: false
+                                    viewDpr: AppShellController.windowDpr
                                     spaceHeld: root.boardSpaceHeld
                                     onCanvasPanningChanged: if (canvasPanning && root.boardSpaceHeld) root.boardSpacePanned = true
+                                    onRequestDetachWindow: root.openBoardDetached(BoardController.boardId)
                                     onRequestOpenLightboxAsset: (aid, meta) => lightbox.openAssetFromBoard(aid, meta)
                                     onRequestLocateInLibrary: (aid) => LibraryController.locateAssetInLibrary(aid)
                                     onRequestCompareAssets: (ids) => modalsHost.openCompare(ids)
@@ -638,9 +688,9 @@ Window {
             )
         }
 
-        // 卡片拖拽至左侧文件夹归类跟随指示浮标
+        // 卡片拖拽至左侧文件夹 / 左侧白板项跟随指示浮标（拖入独立白板窗口时隐藏，由独立窗接管提示）
         Rectangle {
-            visible: OrganizeController.cardDragActive
+            visible: OrganizeController.cardDragActive && !OrganizeController.cardDragOverBoardWindow
             z: 90
             x: Math.max(8, Math.min(shellRoot.width - width - 8, OrganizeController.cardDragSceneX + 14))
             y: Math.max(8, Math.min(shellRoot.height - height - 8, OrganizeController.cardDragSceneY + 14))
@@ -649,14 +699,50 @@ Window {
             radius: Theme.radiusSearch
             color: Theme.bgPopover
             border.width: 1
-            border.color: OrganizeController.hoveredDropFolderId.length > 0 ? Theme.accent : Theme.borderHud
+            border.color: (OrganizeController.hoveredDropFolderId.length > 0 || OrganizeController.hoveredDropBoardId.length > 0) ? Theme.accent : Theme.borderHud
 
             MText {
                 id: dragHintText
                 anchors.centerIn: parent
-                text: "归类 " + OrganizeController.cardDragCount + " 项"
-                    + (OrganizeController.hoveredDropFolderId.length > 0 ? " → 松手加入分组" : " → 拖至左侧文件夹")
+                text: {
+                    const cnt = OrganizeController.cardDragCount
+                    if (OrganizeController.hoveredDropBoardId.length > 0) {
+                        const bn = OrganizeController.hoveredDropBoardName
+                        return "放入白板「" + (bn.length > 0 ? bn : "白板") + "」(" + cnt + " 项)"
+                    }
+                    if (OrganizeController.hoveredDropFolderId.length > 0) {
+                        return "归类 " + cnt + " 项 → 松手加入分组"
+                    }
+                    return "拖拽 " + cnt + " 项 → 文件夹 / 白板"
+                }
                 color: Theme.textEmphasis; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis
+            }
+        }
+
+        // 独立白板窗口（与主窗内嵌 boardLoader 严格互斥）
+        Loader {
+            id: boardWindowLoader
+            active: AppShellController.boardDetached
+            sourceComponent: Component {
+                BoardWindow {
+                    onRequestDockToMain: root.dockBoardToMain()
+                    onRequestOpenLightboxAsset: (aid, meta) => {
+                        AppShellController.raiseMainWindow()
+                        lightbox.openAssetFromBoard(aid, meta)
+                    }
+                    onRequestLocateInLibrary: (aid) => {
+                        AppShellController.raiseMainWindow()
+                        LibraryController.locateAssetInLibrary(aid)
+                    }
+                    onRequestCompareAssets: (ids) => {
+                        AppShellController.raiseMainWindow()
+                        modalsHost.openCompare(ids)
+                    }
+                    onRequestRelocateOffline: {
+                        AppShellController.raiseMainWindow()
+                        modalsHost.openRelocateOffline()
+                    }
+                }
             }
         }
 
@@ -665,9 +751,9 @@ Window {
             anchors { top: parent.top; horizontalCenter: parent.horizontalCenter; topMargin: Theme.galleryTopSafe }
             maxWidth: Math.max(240, parent.width - 32)
             z: 95
-            message: AppShellController.toastText
+            message: AppShellController.toastTarget !== "board" ? AppShellController.toastText : ""
             tone: AppShellController.toastTone
-            triggerSeq: AppShellController.toastSeq
+            triggerSeq: AppShellController.toastTarget !== "board" ? AppShellController.toastSeq : 0
         }
     }
 }

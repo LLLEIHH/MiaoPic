@@ -137,6 +137,7 @@ set(_qml_components
     qml/components/MStarRatingRow.qml
     qml/components/MText.qml
     qml/components/MTextField.qml
+    qml/components/MToggleSwitch.qml
     qml/components/MTooltip.qml
     qml/components/MModal.qml
     qml/components/MWarningCard.qml
@@ -171,6 +172,7 @@ set(_qml_panels
     qml/panels/LibraryManagerModal.qml
     qml/panels/BoardSidebarPanel.qml
     qml/panels/BoardTextDockBar.qml
+    qml/panels/BoardImageDockBar.qml
     qml/panels/BoardTextWeightPopover.qml
     qml/panels/BoardTextBoxPopover.qml
     qml/panels/BoardMenuIconBar.qml
@@ -180,6 +182,7 @@ set(_qml_panels
     qml/panels/BoardImageMenu.qml
     qml/panels/BoardMultiMenu.qml
     qml/panels/BoardContextMenu.qml
+    qml/panels/BoardWindow.qml
     qml/panels/SmartFolderPanel.qml
     qml/panels/FolderTreePanel.qml
     qml/panels/TagFilterPanel.qml

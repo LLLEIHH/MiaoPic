@@ -16,16 +16,14 @@ Rectangle {
     signal clicked()
     signal removed()
 
-    implicitWidth: pillRow.implicitWidth + 14
+    implicitWidth: pillRow.implicitWidth + 16
     implicitHeight: 22
-    radius: Theme.radiusXs
+    radius: Math.round(height * 0.5)
     color: pill.active ? Theme.accentSoft : (pillMouse.pressed ? Theme.bgPressed : (pillMouse.containsMouse ? Theme.bgHover : Theme.bgChip))
-    border.width: 1
-    border.color: pill.active ? Theme.accentRing : (pillMouse.containsMouse ? Theme.borderStrong : Theme.borderSubtle)
+    border.width: 0
     scale: pillMouse.pressed ? 0.97 : 1.0
 
     Behavior on color { ColorAnimation { duration: Theme.animMicro } }
-    Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
     Behavior on scale { NumberAnimation { duration: 95; easing.type: Easing.OutCubic } }
 
     MouseArea {

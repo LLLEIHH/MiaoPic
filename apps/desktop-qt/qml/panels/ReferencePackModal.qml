@@ -108,9 +108,8 @@ MModal {
             Layout.preferredWidth: 228
             Layout.fillHeight: true
             radius: Theme.radiusMd
-            color: Theme.isDark ? "#14FFFFFF" : "#0A0F172A"
-            border.width: 1
-            border.color: Theme.borderSubtle
+            color: Theme.bgSurfaceSubtle
+            border.width: 0
 
             ColumnLayout {
                 anchors { fill: parent; margins: 10 }
@@ -155,10 +154,9 @@ MModal {
                         height: 50
                         radius: Theme.radiusSm
                         color: packRow.selected
-                            ? (Theme.isDark ? "#283B82F6" : "#1E2563EB")
-                            : (Theme.isDark ? "#0DFFFFFF" : "#080F172A")
-                        border.width: 1
-                        border.color: packRow.selected ? Theme.accent : Theme.borderSubtle
+                            ? Theme.accentSoft
+                            : "transparent"
+                        border.width: 0
 
                         MouseArea {
                             anchors.fill: parent
@@ -259,9 +257,8 @@ MModal {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 radius: Theme.radiusSm
-                color: Theme.isDark ? "#10FFFFFF" : "#080F172A"
-                border.width: 1
-                border.color: Theme.borderSubtle
+                color: Theme.bgSurfaceSubtle
+                border.width: 0
 
                 MText {
                     anchors.centerIn: parent
@@ -284,9 +281,8 @@ MModal {
                         width: ListView.view.width
                         height: 44
                         radius: Theme.radiusXs
-                        color: Theme.isDark ? "#12FFFFFF" : "#0A0F172A"
-                        border.width: 1
-                        border.color: Theme.borderSubtle
+                        color: "transparent"
+                        border.width: 0
 
                         RowLayout {
                             anchors { fill: parent; leftMargin: 8; rightMargin: 8 }

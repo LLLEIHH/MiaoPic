@@ -86,13 +86,11 @@ Item {
         implicitWidth: chipBtn.badgeCount > 0 ? 48 : 32
         implicitHeight: 32
         radius: Theme.radiusSm
-        color: chipBtn.active ? Theme.accentSoft : (chipMouse.pressed ? Theme.bgPressed : (chipMouse.containsMouse ? Theme.bgHover : Theme.bgChip))
-        border.width: 1
-        border.color: chipBtn.active ? Theme.accentRing : (chipMouse.containsMouse ? Theme.borderStrong : Theme.borderSubtle)
+        color: chipBtn.active ? Theme.accentSoft : (chipMouse.pressed ? Theme.bgPressed : (chipMouse.containsMouse ? Theme.bgHover : "transparent"))
+        border.width: 0
         scale: chipMouse.pressed ? 0.94 : 1.0
 
         Behavior on color { ColorAnimation { duration: Theme.animMicro } }
-        Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
         Behavior on scale { NumberAnimation { duration: 95; easing.type: Easing.OutCubic } }
 
         RowLayout {
@@ -172,11 +170,10 @@ Item {
             MIconButton { iconName: "arrow-right"; iconSize: 16; buttonSize: 30; enabled: LibraryController.canGoForward; tooltipText: "前进 (Alt+→)"; onClicked: LibraryController.goForward() }
 
             Rectangle {
-                implicitWidth: crumbRow.implicitWidth + 16; implicitHeight: 30; radius: Theme.radiusSm
-                color: hudRoot.isFiltered ? Theme.accentSoft : Theme.bgChip
-                border.width: 1; border.color: hudRoot.isFiltered ? Theme.accentRing : Theme.borderSubtle
+                implicitWidth: crumbRow.implicitWidth + (hudRoot.isFiltered ? 16 : 8); implicitHeight: 30; radius: 15
+                color: hudRoot.isFiltered ? Theme.accentSoft : "transparent"
+                border.width: 0
                 Behavior on color { ColorAnimation { duration: Theme.animMicro } }
-                Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
 
                 RowLayout {
                     id: crumbRow

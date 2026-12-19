@@ -108,6 +108,7 @@ pub struct ImportOutcome {
     pub cancelled: bool,
     pub elapsed_ms: u128,
     pub asset_ids: Vec<String>,
+    pub resolved_asset_ids: Vec<String>,
     pub errors: Vec<ImportError>,
 }
 
@@ -121,6 +122,7 @@ impl ImportOutcome {
             cancelled: false,
             elapsed_ms: 0,
             asset_ids: Vec::new(),
+            resolved_asset_ids: Vec::new(),
             errors: Vec::new(),
         }
     }

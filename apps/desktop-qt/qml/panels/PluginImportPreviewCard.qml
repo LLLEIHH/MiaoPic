@@ -41,7 +41,7 @@ Rectangle {
     implicitHeight: bodyCol.implicitHeight + 20
     radius: 12
     antialiasing: true
-    color: "transparent"
+    color: Theme.isDark ? "#18FFFFFF" : "#80FFFFFF"
     border.width: 1
     border.color: previewRoot.conflictsOfficial ? Theme.statusError : Theme.accentRing
 
@@ -118,9 +118,9 @@ Rectangle {
                         required property string modelData
                         readonly property bool risky: previewRoot.isHighRiskPerm(permBadge.modelData)
 
-                        implicitWidth: pbTxt.implicitWidth + 10; implicitHeight: 20; radius: 4
-                        color: permBadge.risky ? Theme.accentSoft : Theme.bgElevated
-                        border.width: 1; border.color: permBadge.risky ? Theme.accentRing : Theme.borderDivider
+                        implicitWidth: pbTxt.implicitWidth + 12; implicitHeight: 20; radius: 10
+                        color: permBadge.risky ? Theme.accentSoft : Theme.bgChip
+                        border.width: 0
 
                         MText {
                             id: pbTxt; anchors.centerIn: parent; text: permBadge.modelData

@@ -17,8 +17,8 @@ MGlassSplitModal {
 
     splitLayout: false
     z: 92
-    maxModalWidth: 600
-    maxModalHeight: 500
+    maxModalWidth: 640
+    maxModalHeight: 540
     horizontalMargin: 40
     topOffset: Math.max(54, palRoot.height * 0.12)
     explicitHeight: col.implicitHeight + 22
@@ -321,9 +321,9 @@ MGlassSplitModal {
     readonly property var items: palRoot.open ? palRoot.filteredItems() : []
 
     onActiveIdxChanged: {
-        const rowH = 45
+        const rowH = 54
         const topY = palRoot.activeIdx * rowH
-        const botY = topY + 42
+        const botY = topY + 50
         if (topY < resultFlick.contentY) {
             resultFlick.contentY = Math.max(0, topY)
         } else if (botY > resultFlick.contentY + resultFlick.height) {
@@ -342,7 +342,7 @@ MGlassSplitModal {
             implicitHeight: 38
             radius: Theme.radiusSm
             antialiasing: true
-            color: Theme.isDark ? "#14FFFFFF" : "#33FFFFFF"
+            color: Theme.bgInput
             border.width: 1
             border.color: Theme.accentRing
 
@@ -416,7 +416,7 @@ MGlassSplitModal {
             ColumnLayout {
                 id: listCol
                 width: resultFlick.contentWidth
-                spacing: 3
+                spacing: 4
 
                 Repeater {
                     model: palRoot.items
@@ -427,7 +427,7 @@ MGlassSplitModal {
                         readonly property bool isCurrent: index === palRoot.activeIdx
 
                         Layout.fillWidth: true
-                        implicitHeight: 42
+                        implicitHeight: 50
                         radius: Theme.radiusSm
                         antialiasing: true
                         color: rowItem.isCurrent ? Theme.accentSoft : "transparent"
@@ -455,12 +455,12 @@ MGlassSplitModal {
                             ColumnLayout {
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 0
-                                spacing: 1
+                                spacing: 3
                                 MText {
                                     Layout.fillWidth: true
                                     text: String(rowItem.modelData.title)
                                     color: rowItem.isCurrent ? Theme.textPrimary : Theme.textBody
-                                    fontSize: Theme.fontSizeSm
+                                    fontSize: Theme.fontSizeMd
                                     fontWeight: rowItem.isCurrent ? Theme.weightEmphasis : Theme.weightRegular
                                     elideRight: true
                                 }
@@ -476,10 +476,9 @@ MGlassSplitModal {
                             Rectangle {
                                 implicitWidth: badgeLbl.implicitWidth + 12
                                 implicitHeight: 20
-                                radius: Theme.radiusXs
-                                color: rowItem.isCurrent ? Theme.accentSoft : Theme.bgSurfaceSubtle
-                                border.width: 1
-                                border.color: rowItem.isCurrent ? Theme.accentRing : Theme.borderSubtle
+                                radius: 10
+                                color: rowItem.isCurrent ? Theme.accentSoft : Theme.bgChip
+                                border.width: 0
                                 MText {
                                     id: badgeLbl
                                     anchors.centerIn: parent

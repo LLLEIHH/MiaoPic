@@ -97,7 +97,7 @@ ColumnLayout {
         AppShellController.showToast("已将「" + title + "」修改为 " + ShortcutRegistry.formatDisplay(seq), "ok")
     }
 
-    spacing: 10
+    spacing: 12
 
     Component.onDestruction: cancelRecording()
     onVisibleChanged: if (!visible) cancelRecording()
@@ -143,9 +143,9 @@ ColumnLayout {
             leadingIconName: "search"
             clearable: true
             placeholder: "搜索快捷键名称或按键..."
-            bgColor: "transparent"
-            focusBgColor: Theme.isDark ? "#14FFFFFF" : "#33FFFFFF"
-            borderColor: Theme.isDark ? "#26FFFFFF" : "#220F172A"
+            bgColor: Theme.bgInput
+            focusBgColor: Theme.bgInputFocus
+            borderColor: Theme.borderSubtle
             focusBorderColor: Theme.accent
             onEdited: (txt) => {
                 shortcutsTab.cancelRecording()
@@ -168,51 +168,18 @@ ColumnLayout {
         }
     }
 
-    // 作用域快速筛选胶囊（全局 / 画廊 / 灯箱 / 白板）
+    // 作用域快速筛选（统一滑动分段控件）
     RowLayout {
         Layout.fillWidth: true
         Layout.minimumWidth: 0
         spacing: 6
 
-        Repeater {
+        MOptionChipsRow {
             model: shortcutsTab.scopeFilters
-            delegate: Rectangle {
-                id: scopeChip
-                required property var modelData
-                readonly property string fid: String(scopeChip.modelData.id)
-                readonly property bool isCur: shortcutsTab.activeScopeFilter === scopeChip.fid
-
-                implicitWidth: scopeChipLbl.implicitWidth + 18
-                implicitHeight: 24
-                radius: 12
-                color: scopeChip.isCur
-                    ? Theme.accentSoft
-                    : (scopeChipMouse.containsMouse ? (Theme.isDark ? "#14FFFFFF" : "#120F172A") : "transparent")
-                border.width: 1
-                border.color: scopeChip.isCur
-                    ? Theme.accentRing
-                    : (Theme.isDark ? "#24FFFFFF" : "#200F172A")
-                Behavior on color { ColorAnimation { duration: Theme.animFast } }
-                Behavior on border.color { ColorAnimation { duration: Theme.animFast } }
-
-                MText {
-                    id: scopeChipLbl
-                    anchors.centerIn: parent
-                    text: String(scopeChip.modelData.label)
-                    color: scopeChip.isCur ? Theme.accentText : Theme.textSecondary
-                    fontSize: Theme.fontSizeXs
-                    fontWeight: scopeChip.isCur ? Theme.weightEmphasis : Theme.weightRegular
-                }
-                MouseArea {
-                    id: scopeChipMouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: {
-                        shortcutsTab.cancelRecording()
-                        shortcutsTab.activeScopeFilter = scopeChip.fid
-                    }
-                }
+            currentValue: shortcutsTab.activeScopeFilter
+            onSelected: (v) => {
+                shortcutsTab.cancelRecording()
+                shortcutsTab.activeScopeFilter = String(v)
             }
         }
 
@@ -270,12 +237,13 @@ ColumnLayout {
             required property var modelData
             Layout.fillWidth: true
             Layout.minimumWidth: 0
-            spacing: 5
+            spacing: 4
 
             // 分组小标题
             RowLayout {
                 Layout.fillWidth: true
-                Layout.topMargin: 4
+                Layout.topMargin: 16
+                Layout.bottomMargin: 4
                 Layout.leftMargin: 2
                 spacing: 8
 
@@ -317,22 +285,17 @@ ColumnLayout {
 
                     Layout.fillWidth: true
                     Layout.minimumWidth: 0
-                    implicitHeight: rowLayout.implicitHeight + 14
-                    radius: 10
+                    implicitHeight: rowLayout.implicitHeight + 18
+                    radius: Theme.radiusSm
                     antialiasing: true
                     color: {
                         if (scRow.isRecording) return Theme.accentSoft
-                        if (rowHover.containsMouse) return Theme.isDark ? "#0DFFFFFF" : "#18FFFFFF"
+                        if (rowHover.containsMouse) return Theme.bgHover
                         return "transparent"
                     }
-                    border.width: 1
-                    border.color: {
-                        if (scRow.isRecording) return Theme.accent
-                        if (scRow.isCustomized) return Theme.accentRing
-                        return Theme.isDark ? "#22FFFFFF" : "#1F0F172A"
-                    }
+                    border.width: scRow.isRecording ? 1 : 0
+                    border.color: Theme.accent
                     Behavior on color { ColorAnimation { duration: 110 } }
-                    Behavior on border.color { ColorAnimation { duration: 110 } }
 
                     MouseArea {
                         id: rowHover
@@ -344,13 +307,13 @@ ColumnLayout {
                     RowLayout {
                         id: rowLayout
                         anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 12; rightMargin: 10 }
-                        spacing: 10
+                        spacing: 12
 
                         // 左侧：功能名称 + 作用域徽章 + 已修改标签 + 简短说明
                         ColumnLayout {
                             Layout.fillWidth: true
                             Layout.minimumWidth: 0
-                            spacing: 1
+                            spacing: 4
 
                             RowLayout {
                                 Layout.fillWidth: true
@@ -360,7 +323,7 @@ ColumnLayout {
                                 MText {
                                     text: scRow.scTitle
                                     color: scRow.isRecording ? Theme.textPrimary : Theme.textBody
-                                    fontSize: Theme.fontSizeSm
+                                    fontSize: Theme.fontSizeMd
                                     fontWeight: (scRow.isRecording || scRow.isCustomized) ? Theme.weightEmphasis : Theme.weightRegular
                                     elideRight: true
                                 }
@@ -369,11 +332,8 @@ ColumnLayout {
                                     implicitWidth: scopeBadgeLbl.implicitWidth + 10
                                     implicitHeight: 18
                                     radius: 9
-                                    color: "transparent"
-                                    border.width: 1
-                                    border.color: scRow.scScope === "board"
-                                        ? Theme.accentRing
-                                        : (Theme.isDark ? "#22FFFFFF" : "#1E0F172A")
+                                    color: scRow.scScope === "board" ? Theme.accentSoft : Theme.bgChip
+                                    border.width: 0
                                     MText {
                                         id: scopeBadgeLbl
                                         anchors.centerIn: parent
@@ -389,8 +349,7 @@ ColumnLayout {
                                     implicitHeight: 18
                                     radius: 9
                                     color: Theme.accentSoft
-                                    border.width: 1
-                                    border.color: Theme.accentRing
+                                    border.width: 0
                                     MText {
                                         id: modLbl
                                         anchors.centerIn: parent
@@ -436,16 +395,14 @@ ColumnLayout {
                             color: {
                                 if (scRow.isRecording) return Theme.accentSoft
                                 if (!scRow.scEditable) return "transparent"
-                                if (keycapMouse.containsMouse) return Theme.isDark ? "#18FFFFFF" : "#26FFFFFF"
-                                return Theme.isDark ? "#0DFFFFFF" : "#14FFFFFF"
+                                if (keycapMouse.containsMouse) return Theme.bgPressed
+                                return Theme.bgChip
                             }
-                            border.width: 1
+                            border.width: scRow.scEditable ? 1 : 0
                             border.color: {
                                 if (scRow.isRecording) return Theme.accent
-                                if (!scRow.scEditable) return Theme.isDark ? "#1CFFFFFF" : "#180F172A"
-                                if (keycapMouse.containsMouse) return Theme.accentRing
-                                if (scRow.isCustomized) return Theme.accentRing
-                                return Theme.isDark ? "#2EFFFFFF" : "#2B0F172A"
+                                if (keycapMouse.containsMouse || scRow.isCustomized) return Theme.accentRing
+                                return Theme.borderSubtle
                             }
                             Behavior on color { ColorAnimation { duration: 110 } }
                             Behavior on border.color { ColorAnimation { duration: 110 } }
@@ -490,15 +447,10 @@ ColumnLayout {
     }
 
     // 搜索无结果提示
-    Rectangle {
+    Item {
         Layout.fillWidth: true
         visible: shortcutsTab.groupedSections.length === 0
         implicitHeight: 84
-        radius: 10
-        antialiasing: true
-        color: "transparent"
-        border.width: 1
-        border.color: Theme.isDark ? "#22FFFFFF" : "#1F0F172A"
 
         MText {
             anchors.centerIn: parent

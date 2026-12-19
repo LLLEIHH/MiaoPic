@@ -20,7 +20,7 @@ ColumnLayout {
 
     Layout.fillWidth: true
     Layout.minimumWidth: 0
-    spacing: 6
+    spacing: 8
 
     RowLayout {
         Layout.fillWidth: true
@@ -84,19 +84,18 @@ ColumnLayout {
         Layout.fillWidth: true
         Layout.minimumWidth: 0
         visible: panelRoot.metaItems.length > 0
-        implicitHeight: metaCol.implicitHeight + 14
+        implicitHeight: metaCol.implicitHeight + 20
         radius: Theme.radiusSm
-        color: Theme.bgCanvas
-        border.width: 1
-        border.color: Theme.borderDivider
+        color: Theme.bgSurfaceSubtle
+        border.width: 0
 
         ColumnLayout {
             id: metaCol
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.top: parent.top
-            anchors.margins: 7
-            spacing: 6
+            anchors.margins: 10
+            spacing: 8
 
             Repeater {
                 model: panelRoot.metaItems
@@ -113,7 +112,7 @@ ColumnLayout {
                     readonly property bool longField: mKey === "ai.prompt" || mKey === "ai.negative_prompt" || mVal.length > 48
                     Layout.fillWidth: true
                     Layout.minimumWidth: 0
-                    spacing: 2
+                    spacing: 4
 
                     MText {
                         visible: mRow.showPluginHeader && mRow.mPName.length > 0

@@ -112,7 +112,7 @@ Item {
         && root.height > 1
 
     readonly property color effectiveTintColor: (!AppShellController.glassBlurEnabled && root.enableBackdropBlur)
-        ? Qt.rgba(root.tintColor.r, root.tintColor.g, root.tintColor.b, Math.max(root.tintColor.a, 0.94))
+        ? Qt.rgba(root.tintColor.r, root.tintColor.g, root.tintColor.b, Math.max(root.tintColor.a, 0.97))
         : root.tintColor
 
     // 1. 解析式纯外部双层 SDF 阴影（零离屏 FBO、零动态宽度偏移伪影、绝不污染玻璃内部底色）

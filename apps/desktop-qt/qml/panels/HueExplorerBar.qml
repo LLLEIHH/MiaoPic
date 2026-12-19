@@ -48,14 +48,12 @@ Item {
                     Layout.fillWidth: true
                     Layout.maximumWidth: 66
                     implicitHeight: 24
-                    radius: Theme.radiusXs
-                    color: swHover.pressed ? Theme.bgPressed : (swHover.containsMouse ? Theme.bgHover : Theme.bgChip)
-                    border.width: 1
-                    border.color: swHover.containsMouse ? Theme.borderStrong : Theme.borderSubtle
+                    radius: 12
+                    color: swHover.pressed ? Theme.bgPressed : (swHover.containsMouse ? Theme.bgHover : "transparent")
+                    border.width: 0
                     scale: swHover.pressed ? 0.96 : 1.0
 
                     Behavior on color { ColorAnimation { duration: Theme.animMicro } }
-                    Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
                     Behavior on scale { NumberAnimation { duration: 90; easing.type: Easing.OutCubic } }
 
                     RowLayout {

@@ -54,8 +54,8 @@ ColumnLayout {
                 id: tagChip
                 required property var modelData
                 width: Math.min(tagChipRow.implicitWidth + 14, Math.max(48, editorRoot.width))
-                height: 22; radius: Theme.radiusXs; clip: true
-                color: Theme.bgElevated; border.width: 1; border.color: Theme.borderSubtle
+                height: 22; radius: 11; clip: true
+                color: Theme.bgChip; border.width: 0
 
                 RowLayout {
                     id: tagChipRow

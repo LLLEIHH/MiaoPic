@@ -104,9 +104,10 @@ signals:
     void selectedIndexChanged();
     void selectionChanged();
     void marqueeChanged();
-    void cardDragStarted(const QVariantList& indices, double sceneX, double sceneY);
-    void cardDragMoved(double sceneX, double sceneY);
-    void cardDragFinished(double sceneX, double sceneY);
+    void cardDragStarted(const QVariantList& indices, double sceneX, double sceneY, double globalX,
+                         double globalY);
+    void cardDragMoved(double sceneX, double sceneY, double globalX, double globalY);
+    void cardDragFinished(double sceneX, double sceneY, double globalX, double globalY);
     void cardDragCancelled();
     void cardDoubleClicked(int itemIndex);
     void cardContextMenuRequested(int itemIndex, double localX, double localY,

@@ -8,7 +8,7 @@ import MiaoPic
 
 ColumnLayout {
     id: aiTab
-    spacing: 10
+    spacing: 0
 
     property string selectedProviderId: AiMcpController.providers.length > 0
         ? String(AiMcpController.providers[0].id) : ""
@@ -57,10 +57,15 @@ ColumnLayout {
         Layout.fillWidth: true
     }
 
-    Rectangle {
-        Layout.fillWidth: true
-        implicitHeight: 1
-        color: Theme.borderSubtle
+    // 分组：在线与自定义 API
+    MText {
+        Layout.leftMargin: 4
+        Layout.topMargin: 20
+        Layout.bottomMargin: 2
+        text: "在线与自定义 API"
+        color: Theme.textMuted
+        fontSize: Theme.fontSizeXs
+        fontWeight: Theme.weightEmphasis
     }
 
     // 1. 模型服务商选择与新增
@@ -70,6 +75,7 @@ ColumnLayout {
 
         MButton {
             text: "+ 添加"
+            variant: "ghost"
             compact: true
             onClicked: AiMcpController.addProvider("自定义服务", "openai-compatible", "https://api.openai.com/v1", "gpt-4.1-mini")
         }
@@ -87,6 +93,7 @@ ColumnLayout {
                         readonly property bool isSel: String(provChip.modelData.id) === aiTab.selectedProviderId
                         text: String(provChip.modelData.name) + (provChip.modelData.hasApiKey ? " ●" : "")
                         compact: true
+                        pill: true
                         variant: "default"
                         active: provChip.isSel
                         onClicked: {
@@ -99,19 +106,20 @@ ColumnLayout {
         ]
     }
 
-    // 2. 当前选中服务商详情编辑卡
+    // 2. 当前选中服务商详情编辑区（无边框柔和底块，避免框套框）
     Rectangle {
         Layout.fillWidth: true
-        implicitHeight: editCol.implicitHeight + 24
+        Layout.topMargin: 10
+        Layout.bottomMargin: 8
+        implicitHeight: editCol.implicitHeight + 32
         radius: Theme.radiusSm
-        color: Theme.isDark ? "#18FFFFFF" : "#120F172A"
-        border.width: 1
-        border.color: Theme.isDark ? "#26FFFFFF" : "#220F172A"
+        color: Theme.bgSurfaceSubtle
+        border.width: 0
 
         ColumnLayout {
             id: editCol
-            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
-            spacing: 8
+            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 16 }
+            spacing: 10
 
             RowLayout {
                 Layout.fillWidth: true
@@ -273,6 +281,7 @@ ColumnLayout {
                 MButton {
                     text: "用于看图"
                     compact: true
+                    pill: true
                     enabled: aiTab.selectedProviderId.length > 0
                     onClicked: {
                         AiMcpController.setSlotBinding("vlm", aiTab.selectedProviderId, modelInput.text, 1024)
@@ -282,6 +291,7 @@ ColumnLayout {
                 MButton {
                     text: "用于对话"
                     compact: true
+                    pill: true
                     enabled: aiTab.selectedProviderId.length > 0
                     onClicked: {
                         AiMcpController.setSlotBinding("llm", aiTab.selectedProviderId, modelInput.text, 1024)
@@ -291,6 +301,7 @@ ColumnLayout {
                 MButton {
                     text: "用于搜图"
                     compact: true
+                    pill: true
                     enabled: aiTab.selectedProviderId.length > 0
                     onClicked: {
                         AiMcpController.setSlotBinding("embedding", aiTab.selectedProviderId, modelInput.text, 1024)
@@ -300,6 +311,7 @@ ColumnLayout {
                 MButton {
                     text: "用于生图"
                     compact: true
+                    pill: true
                     enabled: aiTab.selectedProviderId.length > 0
                     onClicked: {
                         AiMcpController.setSlotBinding("imageGen", aiTab.selectedProviderId, modelInput.text, 1024)
@@ -309,6 +321,7 @@ ColumnLayout {
                 MButton {
                     text: "用于 ComfyUI"
                     compact: true
+                    pill: true
                     enabled: aiTab.selectedProviderId.length > 0
                     onClicked: {
                         AiMcpController.setSlotBinding("comfyui", aiTab.selectedProviderId, "", 1024)
@@ -321,11 +334,13 @@ ColumnLayout {
 
     // 3b. ComfyUI 工作流模板
     MSettingsRow {
+        showDivider: false
         title: "ComfyUI 工作流"
         description: "导入从 ComfyUI 导出的 API 工作流（JSON）"
 
         MButton {
             text: comfyImportBox.visible ? "收起" : "+ 导入"
+            variant: "ghost"
             compact: true
             onClicked: comfyImportBox.visible = !comfyImportBox.visible
         }
@@ -375,11 +390,13 @@ ColumnLayout {
                         id: tplCard
                         required property var modelData
                         Layout.fillWidth: true
-                        implicitHeight: 36
-                        radius: Theme.radiusXs
-                        color: "transparent"
-                        border.width: 1
-                        border.color: Theme.isDark ? "#22FFFFFF" : "#1D0F172A"
+                        implicitHeight: 40
+                        radius: Theme.radiusSm
+                        color: tplHover.hovered ? Theme.bgHover : "transparent"
+                        border.width: 0
+
+                        Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+                        HoverHandler { id: tplHover }
 
                         RowLayout {
                             anchors { fill: parent; leftMargin: 10; rightMargin: 8 }
@@ -405,6 +422,17 @@ ColumnLayout {
         ]
     }
 
+    // 分组：云端索引与安全
+    MText {
+        Layout.leftMargin: 4
+        Layout.topMargin: 18
+        Layout.bottomMargin: 2
+        text: "云端索引与安全"
+        color: Theme.textMuted
+        fontSize: Theme.fontSizeXs
+        fontWeight: Theme.weightEmphasis
+    }
+
     // 4. 云端语义搜图索引
     MSettingsRow {
         title: "云端以文搜图"
@@ -423,6 +451,7 @@ ColumnLayout {
             }
             MButton {
                 text: "刷新"
+                variant: "ghost"
                 compact: true
                 onClicked: AiMcpController.refreshSemanticStats()
             }
@@ -431,6 +460,7 @@ ColumnLayout {
 
     // 5. 批量安全确认阈值
     MSettingsRow {
+        showDivider: false
         title: "批量修改前确认"
         description: "AI 单次修改超过该数量时，先弹窗确认"
 

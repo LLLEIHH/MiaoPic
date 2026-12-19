@@ -53,6 +53,10 @@ Rectangle {
         railRoot.selectRailTab(itemId)
         if (itemId === "duplicates") { railRoot.openDuplicateStudio(); return }
         if (itemId === "board") {
+            if (AppShellController.boardDetached) {
+                AppShellController.raiseBoardWindow()
+                return
+            }
             AppShellController.activePage = "board"
             if (!BoardController.boardOpen && LibraryController.boards.length > 0) BoardController.openBoard(String(LibraryController.boards[0].id))
             return

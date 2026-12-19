@@ -52,7 +52,7 @@ MModal {
             text: "挂载 ComfyUI / A1111 / Blender 等外部输出目录：落盘后自动进行 300ms 体积稳定检测再安全入库、解析 Prompt/LoRA/C2PA，并可自动批次成叠。"
             fontSize: Theme.fontSizeXs
             color: Theme.textMuted
-            wrapMode: Text.Wrap
+            wrap: true
         }
 
         // 新增规则表单
@@ -60,9 +60,8 @@ MModal {
             Layout.fillWidth: true
             implicitHeight: addCol.implicitHeight + 18
             radius: Theme.radiusMd
-            color: Theme.isDark ? "#14FFFFFF" : "#0A0F172A"
-            border.width: 1
-            border.color: Theme.borderSubtle
+            color: Theme.bgSurfaceSubtle
+            border.width: 0
 
             ColumnLayout {
                 id: addCol
@@ -114,17 +113,17 @@ MModal {
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: 8
-                    MButton {
-                        text: (root.newAutoParse ? "✓ " : "✕ ") + "自动解析 AI/C2PA 参数"
+                    MToggleSwitch {
                         compact: true
-                        active: root.newAutoParse
-                        onClicked: root.newAutoParse = !root.newAutoParse
+                        label: "自动解析 AI/C2PA 参数"
+                        checked: root.newAutoParse
+                        onToggled: (next) => root.newAutoParse = next
                     }
-                    MButton {
-                        text: (root.newAutoStack ? "✓ " : "✕ ") + "同批产图自动成叠"
+                    MToggleSwitch {
                         compact: true
-                        active: root.newAutoStack
-                        onClicked: root.newAutoStack = !root.newAutoStack
+                        label: "同批产图自动成叠"
+                        checked: root.newAutoStack
+                        onToggled: (next) => root.newAutoStack = next
                     }
                     Item { Layout.fillWidth: true }
                     MButton {
@@ -146,13 +145,9 @@ MModal {
         }
 
         // 已配置的监听规则列表
-        Rectangle {
+        Item {
             Layout.fillWidth: true
             Layout.preferredHeight: 260
-            radius: Theme.radiusMd
-            color: Theme.isDark ? "#10FFFFFF" : "#080F172A"
-            border.width: 1
-            border.color: Theme.borderSubtle
 
             MText {
                 anchors.centerIn: parent
@@ -175,25 +170,25 @@ MModal {
                     readonly property bool isActive: Boolean(st && st.active)
                     readonly property string errText: st && st.error ? String(st.error) : ""
                     width: ListView.view.width
-                    height: 62
+                    height: 76
                     radius: Theme.radiusSm
-                    color: Theme.isDark ? "#12FFFFFF" : "#0A0F172A"
-                    border.width: 1
-                    border.color: ruleRow.errText.length > 0 ? Theme.danger : Theme.borderSubtle
+                    color: Theme.bgSurfaceSubtle
+                    border.width: ruleRow.errText.length > 0 ? 1 : 0
+                    border.color: Theme.statusError
 
                     RowLayout {
-                        anchors { fill: parent; leftMargin: 10; rightMargin: 8 }
-                        spacing: 8
+                        anchors { fill: parent; leftMargin: 12; rightMargin: 10 }
+                        spacing: 10
 
                         ColumnLayout {
                             Layout.fillWidth: true
                             Layout.minimumWidth: 0
-                            spacing: 2
+                            spacing: 4
                             RowLayout {
                                 spacing: 6
                                 MText {
                                     text: String(ruleRow.modelData.name || "未命名规则")
-                                    fontSize: Theme.fontSizeXs
+                                    fontSize: Theme.fontSizeSm
                                     fontWeight: Theme.weightEmphasis
                                     color: Theme.textEmphasis
                                 }
@@ -208,7 +203,7 @@ MModal {
                                 Layout.fillWidth: true
                                 text: String(ruleRow.modelData.watchPath || "")
                                 fontFamily: Theme.fontMono
-                                fontSize: 11
+                                fontSize: Theme.fontSizeXs
                                 color: Theme.textMuted
                                 elideRight: true
                             }
@@ -218,7 +213,7 @@ MModal {
                                     + " · " + (ruleRow.modelData.autoStackBatch ? "批次成叠" : "平铺入库")
                                     + ((ruleRow.modelData.autoTags && ruleRow.modelData.autoTags.length > 0)
                                         ? (" · 标签: " + ruleRow.modelData.autoTags.join(", ")) : "")
-                                fontSize: 11
+                                fontSize: Theme.fontSizeXs
                                 color: Theme.textMuted
                                 elideRight: true
                             }

@@ -23,6 +23,8 @@ BoardController::BoardController(QObject* parent)
     connect(&m_dirtyFlushTimer, &QTimer::timeout, this, &BoardController::flushDirtyPatch);
     connect(this, &BoardController::nodesChanged, this, &BoardController::activeTextStyleChanged);
     connect(this, &BoardController::selectionChanged, this, &BoardController::activeTextStyleChanged);
+    connect(this, &BoardController::nodesChanged, this, &BoardController::activeImageStateChanged);
+    connect(this, &BoardController::selectionChanged, this, &BoardController::activeImageStateChanged);
 }
 
 BoardController::~BoardController() {
@@ -326,17 +328,23 @@ void BoardController::rebuildNodesVariant() {
 void BoardController::patchNodesGeometryInPlace(const QVector<int>& rows) {
     if (rows.isEmpty()) return;
     bool affectsSelectedText = false;
+    bool affectsSelectedImage = false;
     for (const int row : rows) {
         if (row < 0 || static_cast<size_t>(row) >= m_nodes.size()) continue;
         const BoardNodeItemData& n = m_nodes[static_cast<size_t>(row)];
         const QPointF wpos = computeWorldPos(n.id);
         m_nodesModel.updateRowGeometry(row, n.x, n.y, wpos.x(), wpos.y(), n.width, n.height);
-        if (n.nodeType == QStringLiteral("text") && m_selectedIds.contains(n.id)) {
-            affectsSelectedText = true;
+        if (m_selectedIds.contains(n.id)) {
+            if (n.nodeType == QStringLiteral("text")) {
+                affectsSelectedText = true;
+            } else if (n.nodeType == QStringLiteral("image")) {
+                affectsSelectedImage = true;
+            }
         }
     }
     m_nodesVariantDirty = true;
     if (affectsSelectedText) emit activeTextStyleChanged();
+    if (affectsSelectedImage) emit activeImageStateChanged();
 }
 
 void BoardController::patchNodesStyleInPlace(const QVector<int>& rows) {
@@ -360,6 +368,7 @@ void BoardController::patchNodesVisualPropsInPlace(const QVector<int>& rows) {
     }
     m_nodesVariantDirty = true;
     emit activeTextStyleChanged();
+    emit activeImageStateChanged();
 }
 
 void BoardController::patchNodeTextInPlace(int row) {
@@ -435,7 +444,12 @@ bool BoardController::ensureWritable(const QString& action) {
 }
 
 void BoardController::showToast(const QString& msg, const QString& tone) {
-    if (m_shellCtrl != nullptr) m_shellCtrl->showToast(msg, tone);
+    if (m_shellCtrl == nullptr) return;
+    if (m_shellCtrl->boardDetached()) {
+        m_shellCtrl->showToastForTarget(msg, tone, QStringLiteral("board"));
+    } else {
+        m_shellCtrl->showToast(msg, tone);
+    }
 }
 
 }  // namespace miaopic

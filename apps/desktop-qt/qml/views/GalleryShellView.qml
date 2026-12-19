@@ -246,9 +246,9 @@ Item {
         Component.onDestruction: AppShellController.galleryFastScrolling = false
         onWidthChanged: if (galleryRoot.visible && viewport.width > 100 && !galleryRoot.inspectorTransitionActive) galleryRoot.triggerLayout(LibraryController.currentAssetCount === 0)
         onSelectionChanged: galleryRoot.syncSelectionState()
-        onCardDragStarted: (indices, sx, sy) => OrganizeController.beginCardDrag(LibraryController.assetIdsForIndices(indices), sx, sy)
-        onCardDragMoved: (sx, sy) => OrganizeController.updateCardDrag(sx, sy)
-        onCardDragFinished: (sx, sy) => { OrganizeController.updateCardDrag(sx, sy); OrganizeController.finishCardDrag() }
+        onCardDragStarted: (indices, sx, sy, gx, gy) => OrganizeController.beginCardDragAt(LibraryController.assetIdsForIndices(indices), sx, sy, gx, gy)
+        onCardDragMoved: (sx, sy, gx, gy) => OrganizeController.updateCardDragAt(sx, sy, gx, gy)
+        onCardDragFinished: (sx, sy, gx, gy) => { OrganizeController.updateCardDragAt(sx, sy, gx, gy); OrganizeController.finishCardDrag() }
         onCardDragCancelled: OrganizeController.cancelCardDrag()
         onCardDoubleClicked: (idx) => galleryRoot.requestOpenLightbox(idx)
         onZoomWheelRequested: (steps) => galleryRoot.applyGalleryZoomSteps(steps)

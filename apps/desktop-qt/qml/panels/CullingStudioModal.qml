@@ -55,11 +55,11 @@ MModal {
             onSelected: (v) => { cullModal.similarityThreshold = Number(v); cullModal.rescan() }
         }
 
-        MButton {
-            text: cullModal.includePhashFallback ? "✓ pHash 兜底" : "✕ 仅视觉向量"
+        MToggleSwitch {
             compact: true
-            active: cullModal.includePhashFallback
-            onClicked: { cullModal.includePhashFallback = !cullModal.includePhashFallback; cullModal.rescan() }
+            label: "pHash 兜底"
+            checked: cullModal.includePhashFallback
+            onToggled: (next) => { cullModal.includePhashFallback = next; cullModal.rescan() }
         }
 
         Item { Layout.fillWidth: true }
@@ -79,8 +79,7 @@ MModal {
         implicitHeight: 42
         radius: Theme.radiusSm
         color: Theme.bgSurfaceSubtle
-        border.width: 1
-        border.color: Theme.borderSubtle
+        border.width: 0
 
         RowLayout {
             anchors { fill: parent; leftMargin: 12; rightMargin: 12 }
@@ -114,8 +113,7 @@ MModal {
         visible: !AiMcpController.cullingScanning && AiMcpController.cullingClusters.length === 0
         radius: Theme.radiusSm
         color: Theme.bgSurfaceSubtle
-        border.width: 1
-        border.color: Theme.borderSubtle
+        border.width: 0
 
         MText {
             anchors.centerIn: parent

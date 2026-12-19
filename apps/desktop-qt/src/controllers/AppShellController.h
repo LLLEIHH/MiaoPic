@@ -69,6 +69,7 @@ class AppShellController : public QObject {
     Q_PROPERTY(QString textEngineSummary READ textEngineSummary NOTIFY textEngineSummaryChanged)
     Q_PROPERTY(QString toastText READ toastText NOTIFY toastChanged)
     Q_PROPERTY(QString toastTone READ toastTone NOTIFY toastChanged)
+    Q_PROPERTY(QString toastTarget READ toastTarget NOTIFY toastChanged)
     Q_PROPERTY(int toastSeq READ toastSeq NOTIFY toastChanged)
     Q_PROPERTY(QString dockNoticeText READ dockNoticeText NOTIFY dockNoticeChanged)
     Q_PROPERTY(int dockNoticeSeq READ dockNoticeSeq NOTIFY dockNoticeChanged)
@@ -76,6 +77,11 @@ class AppShellController : public QObject {
     Q_PROPERTY(QVariantMap shortcutOverrides READ shortcutOverrides NOTIFY shortcutOverridesChanged)
     Q_PROPERTY(int shortcutRevision READ shortcutRevision NOTIFY shortcutOverridesChanged)
     Q_PROPERTY(bool shortcutRecording READ shortcutRecording WRITE setShortcutRecording NOTIFY shortcutRecordingChanged)
+    Q_PROPERTY(bool boardDetached READ boardDetached WRITE setBoardDetached NOTIFY boardWindowChanged)
+    Q_PROPERTY(bool boardWindowAlwaysOnTop READ boardWindowAlwaysOnTop WRITE setBoardWindowAlwaysOnTop NOTIFY boardWindowChanged)
+    Q_PROPERTY(bool boardWindowMaximized READ boardWindowMaximized NOTIFY boardWindowStateChanged)
+    Q_PROPERTY(bool boardWindowMaxHovered READ boardWindowMaxHovered NOTIFY boardWindowMaxHoveredChanged)
+    Q_PROPERTY(double boardWindowDpr READ boardWindowDpr NOTIFY boardWindowDprChanged)
 
 public:
     static constexpr double kMinSidebarWidth = 168.0;
@@ -83,6 +89,10 @@ public:
     static constexpr double kDefaultSidebarWidth = 216.0;
     static constexpr int kMinGalleryColumns = 2;
     static constexpr int kMaxGalleryColumns = 12;
+    static constexpr int kMinBoardWindowWidth = 640;
+    static constexpr int kMinBoardWindowHeight = 440;
+    static constexpr int kDefaultBoardWindowWidth = 1120;
+    static constexpr int kDefaultBoardWindowHeight = 740;
 
     explicit AppShellController(QObject* parent);
     ~AppShellController() override;
@@ -152,6 +162,8 @@ public:
     /// 星标切换语义：再点同一颗星清零（与 v1 / Lightbox 0 键一致）。
     Q_INVOKABLE void toggleRating(int stars);
     Q_INVOKABLE void showToast(const QString& text, const QString& tone = QStringLiteral("info"));
+    Q_INVOKABLE void showToastForTarget(const QString& text, const QString& tone,
+                                        const QString& target);
     Q_INVOKABLE void showDockNotice(const QString& text);
     /// 将键盘焦点交还给主画布根容器，确保退出 Omni-Bar 后全局单键快捷键立即可用。
     Q_INVOKABLE void requestCanvasFocus() { emit canvasFocusRequested(); }
@@ -160,9 +172,28 @@ public:
     Q_INVOKABLE void minimizeWindow() { if (m_window) m_window->showMinimized(); }
     Q_INVOKABLE void toggleMaximizeWindow();
     Q_INVOKABLE void closeWindow() { if (m_window) m_window->close(); }
+    Q_INVOKABLE void raiseMainWindow();
     Q_INVOKABLE void setTitleBarHeight(double h) { m_frameless.setTitleBarHeight(h); }
     Q_INVOKABLE void setMaximizeButtonRect(double x, double y, double w, double h) { m_frameless.setMaximizeButtonRect(QRectF(x, y, w, h)); }
     Q_INVOKABLE void setTitleBarInteractiveRects(const QVariantList& rects);
+
+    // 独立白板窗口管理、Win32 无边框/置顶、跨窗命中与几何持久化
+    void setBoardDetached(bool detached);
+    Q_INVOKABLE void attachBoardWindow(QObject* windowObj);
+    Q_INVOKABLE void setBoardWindowAlwaysOnTop(bool onTop);
+    Q_INVOKABLE void minimizeBoardWindow() { if (m_boardWindow) m_boardWindow->showMinimized(); }
+    Q_INVOKABLE void toggleMaximizeBoardWindow();
+    Q_INVOKABLE void closeBoardWindow() { if (m_boardWindow) m_boardWindow->close(); }
+    Q_INVOKABLE void raiseBoardWindow();
+    Q_INVOKABLE void setBoardTitleBarHeight(double h) { m_boardFrameless.setTitleBarHeight(h); }
+    Q_INVOKABLE void setBoardMaximizeButtonRect(double x, double y, double w, double h) {
+        m_boardFrameless.setMaximizeButtonRect(QRectF(x, y, w, h));
+    }
+    Q_INVOKABLE void setBoardTitleBarInteractiveRects(const QVariantList& rects);
+    Q_INVOKABLE QVariantMap resolveBoardWindowGeometry() const;
+    Q_INVOKABLE void saveBoardWindowGeometry(int x, int y, int width, int height);
+    [[nodiscard]] bool hitTestBoardWindowGlobal(const QPointF& globalPos,
+                                                QPointF* outLocalPos = nullptr) const;
 
     [[nodiscard]] double sidebarWidth() const noexcept { return m_sidebarWidth; }
     [[nodiscard]] bool sidebarCollapsed() const noexcept { return m_sidebarCollapsed; }
@@ -208,6 +239,7 @@ public:
     [[nodiscard]] QString textEngineSummary() const { return m_textEngineSummary; }
     [[nodiscard]] QString toastText() const { return m_toastText; }
     [[nodiscard]] QString toastTone() const { return m_toastTone; }
+    [[nodiscard]] QString toastTarget() const { return m_toastTarget; }
     [[nodiscard]] int toastSeq() const noexcept { return m_toastSeq; }
     [[nodiscard]] QString dockNoticeText() const { return m_dockNoticeText; }
     [[nodiscard]] int dockNoticeSeq() const noexcept { return m_dockNoticeSeq; }
@@ -215,6 +247,13 @@ public:
     [[nodiscard]] QVariantMap shortcutOverrides() const { return m_shortcutOverrides; }
     [[nodiscard]] int shortcutRevision() const noexcept { return m_shortcutRevision; }
     [[nodiscard]] bool shortcutRecording() const noexcept { return m_shortcutRecording; }
+    [[nodiscard]] bool boardDetached() const noexcept { return m_boardDetached; }
+    [[nodiscard]] bool boardWindowAlwaysOnTop() const noexcept { return m_boardWindowAlwaysOnTop; }
+    [[nodiscard]] bool boardWindowMaximized() const noexcept;
+    [[nodiscard]] bool boardWindowMaxHovered() const noexcept {
+        return m_boardFrameless.isMaximizeHovered();
+    }
+    [[nodiscard]] double boardWindowDpr() const noexcept;
 
 signals:
     void sidebarChanged();
@@ -250,6 +289,10 @@ signals:
     void shortcutRecordingChanged();
     void shortcutKeyCaptured(const QString& sequence);
     void shortcutRecordCancelled();
+    void boardWindowChanged();
+    void boardWindowStateChanged();
+    void boardWindowMaxHoveredChanged();
+    void boardWindowDprChanged();
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -262,12 +305,17 @@ private:
     void loadState();
     void scheduleSaveState();
     void syncPlatformTheme();
+    void applyBoardAlwaysOnTopNative();
     void blurActiveTextInput();
-    void blurTextInputIfOutside(const QPointF& scenePos);
+    void blurActiveTextInputIn(QQuickWindow* targetWin);
+    void blurTextInputIfOutside(QQuickWindow* targetWin, const QPointF& scenePos);
 
     FramelessWindowHelper m_frameless;
+    FramelessWindowHelper m_boardFrameless;
     QPointer<QQuickWindow> m_window;
     QPointer<QScreen> m_connectedScreen;
+    QPointer<QQuickWindow> m_boardWindow;
+    QPointer<QScreen> m_boardConnectedScreen;
     QString m_configFilePath;
     bool m_suppressSave = false;
     mutable bool m_saveDirty = false;
@@ -304,12 +352,19 @@ private:
     QString m_textEngineSummary = QStringLiteral("Noto Sans SC (SIL OFL 1.1 · FreeType)");
     QString m_toastText;
     QString m_toastTone = QStringLiteral("info");
+    QString m_toastTarget = QStringLiteral("main");
     int m_toastSeq = 0;
     QString m_dockNoticeText;
     int m_dockNoticeSeq = 0;
     QVariantMap m_shortcutOverrides;
     int m_shortcutRevision = 0;
     bool m_shortcutRecording = false;
+    bool m_boardDetached = false;
+    bool m_boardWindowAlwaysOnTop = false;
+    int m_boardWinX = -1;
+    int m_boardWinY = -1;
+    int m_boardWinWidth = kDefaultBoardWindowWidth;
+    int m_boardWinHeight = kDefaultBoardWindowHeight;
 };
 
 }  // namespace miaopic

@@ -71,8 +71,7 @@ MModal {
             implicitHeight: curCol.implicitHeight + 24
             radius: Theme.radiusMd
             color: Theme.bgSurfaceSubtle
-            border.width: 1
-            border.color: Theme.borderSubtle
+            border.width: 0
 
             ColumnLayout {
                 id: curCol
@@ -140,11 +139,11 @@ MModal {
                         onClicked: SyncController.syncNow()
                     }
                     MButton {
-                        text: "同步配置"; compact: true
+                        text: "同步配置"; variant: "ghost"; compact: true
                         onClicked: { managerModal.openSyncModal(); managerModal.closed() }
                     }
                     MButton {
-                        text: "检测离线"; compact: true
+                        text: "检测离线"; variant: "ghost"; compact: true
                         onClicked: { LibraryController.refreshOffline(true); LibraryController.refreshSnapshot() }
                     }
                     Item { Layout.fillWidth: true }
@@ -175,7 +174,7 @@ MModal {
                 ColumnLayout {
                     id: recentCol
                     width: parent.width
-                    spacing: 5
+                    spacing: 6
 
                     Repeater {
                         model: SyncController.recentLibraries
@@ -186,11 +185,11 @@ MModal {
                             readonly property string rowDb: String(libRow.modelData.dbPath || "")
 
                             Layout.fillWidth: true
-                            implicitHeight: 46
+                            implicitHeight: 54
                             radius: Theme.radiusSm
-                            color: libRow.isCur ? Theme.bgActive : (libRowMouse.containsMouse ? Theme.bgHover : Theme.bgCanvas)
-                            border.width: 1
-                            border.color: libRow.isCur ? Theme.accent : Theme.borderSubtle
+                            color: libRow.isCur ? Theme.bgActive : (libRowMouse.containsMouse ? Theme.bgHover : "transparent")
+                            border.width: libRow.isCur ? 1 : 0
+                            border.color: Theme.accentRing
 
                             RowLayout {
                                 anchors { fill: parent; leftMargin: 10; rightMargin: 8 }
@@ -198,7 +197,7 @@ MModal {
 
                                 ColumnLayout {
                                     Layout.fillWidth: true
-                                    spacing: 2
+                                    spacing: 4
 
                                     RowLayout {
                                         Layout.fillWidth: true

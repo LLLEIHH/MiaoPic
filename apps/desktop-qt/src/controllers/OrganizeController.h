@@ -34,6 +34,11 @@ class OrganizeController : public QObject {
     Q_PROPERTY(double cardDragSceneX READ cardDragSceneX NOTIFY cardDragChanged)
     Q_PROPERTY(double cardDragSceneY READ cardDragSceneY NOTIFY cardDragChanged)
     Q_PROPERTY(QString hoveredDropFolderId READ hoveredDropFolderId NOTIFY cardDragChanged)
+    Q_PROPERTY(QString hoveredDropBoardId READ hoveredDropBoardId NOTIFY cardDragChanged)
+    Q_PROPERTY(QString hoveredDropBoardName READ hoveredDropBoardName NOTIFY cardDragChanged)
+    Q_PROPERTY(bool cardDragOverBoardWindow READ cardDragOverBoardWindow NOTIFY cardDragChanged)
+    Q_PROPERTY(double cardDragBoardWinX READ cardDragBoardWinX NOTIFY cardDragChanged)
+    Q_PROPERTY(double cardDragBoardWinY READ cardDragBoardWinY NOTIFY cardDragChanged)
 
 public:
     explicit OrganizeController(QObject* parent);
@@ -92,10 +97,15 @@ public:
     Q_INVOKABLE void copyTextToClipboard(const QString& text,
                                          const QString& label = QString());
 
-    // 卡片拖拽归类（拖拽至左侧文件夹实现一图多分组）
+    // 卡片拖拽归类（拖拽至左侧文件夹 / 左侧白板项 / 独立白板窗口画布）
     Q_INVOKABLE void beginCardDrag(const QStringList& assetIds, double sceneX, double sceneY);
+    Q_INVOKABLE void beginCardDragAt(const QStringList& assetIds, double sceneX, double sceneY,
+                                     double globalX, double globalY);
     Q_INVOKABLE void updateCardDrag(double sceneX, double sceneY);
+    Q_INVOKABLE void updateCardDragAt(double sceneX, double sceneY, double globalX, double globalY);
     Q_INVOKABLE void setHoveredDropFolder(const QString& folderId);
+    Q_INVOKABLE void setHoveredDropBoard(const QString& boardId,
+                                         const QString& boardName = QString());
     Q_INVOKABLE void finishCardDrag();
     Q_INVOKABLE void cancelCardDrag();
 
@@ -109,11 +119,18 @@ public:
     [[nodiscard]] double cardDragSceneX() const noexcept { return m_cardDragSceneX; }
     [[nodiscard]] double cardDragSceneY() const noexcept { return m_cardDragSceneY; }
     [[nodiscard]] QString hoveredDropFolderId() const { return m_hoveredDropFolderId; }
+    [[nodiscard]] QString hoveredDropBoardId() const { return m_hoveredDropBoardId; }
+    [[nodiscard]] QString hoveredDropBoardName() const { return m_hoveredDropBoardName; }
+    [[nodiscard]] bool cardDragOverBoardWindow() const noexcept { return m_cardDragOverBoardWindow; }
+    [[nodiscard]] double cardDragBoardWinX() const noexcept { return m_cardDragBoardWinX; }
+    [[nodiscard]] double cardDragBoardWinY() const noexcept { return m_cardDragBoardWinY; }
 
 signals:
     void detailChanged();
     void noteStateChanged();
     void cardDragChanged();
+    void boardSidebarDropRequested(const QString& boardId, const QStringList& assetIds);
+    void boardCanvasDropRequested(const QStringList& assetIds, double winX, double winY);
     void mutationCompleted(const QString& action, int affected);
     void mutationFailed(const QString& action, const QString& code, const QString& message);
     void folderDissolveConfirmRequested(const QVariantMap& plan);
@@ -184,6 +201,11 @@ private:
     double m_cardDragSceneX = 0.0;
     double m_cardDragSceneY = 0.0;
     QString m_hoveredDropFolderId;
+    QString m_hoveredDropBoardId;
+    QString m_hoveredDropBoardName;
+    bool m_cardDragOverBoardWindow = false;
+    double m_cardDragBoardWinX = 0.0;
+    double m_cardDragBoardWinY = 0.0;
 };
 
 }  // namespace miaopic

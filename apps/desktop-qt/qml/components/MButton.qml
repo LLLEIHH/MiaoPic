@@ -11,13 +11,14 @@ Button {
     property string variant: "default"
     property bool compact: false
     property bool active: false
+    property bool pill: false
 
     implicitHeight: control.compact ? Theme.controlHeightSm : Theme.controlHeight
-    implicitWidth: Math.max(Math.ceil(contentText.implicitWidth) + (control.compact ? 16 : 22), 32)
+    implicitWidth: Math.max(Math.ceil(contentText.implicitWidth) + (control.compact ? 20 : 28), 34)
     topPadding: 0
     bottomPadding: 0
-    leftPadding: control.compact ? 8 : 11
-    rightPadding: control.compact ? 8 : 11
+    leftPadding: control.compact ? 10 : 14
+    rightPadding: control.compact ? 10 : 14
     hoverEnabled: true
     focusPolicy: Qt.NoFocus
     scale: (control.down && control.enabled) ? 0.975 : 1.0
@@ -44,7 +45,7 @@ Button {
     }
 
     background: Rectangle {
-        radius: Theme.radiusSm
+        radius: control.pill ? Math.round(height * 0.5) : Theme.radiusSm
         opacity: control.enabled ? 1.0 : 0.42
         color: {
             if (control.variant === "primary") {
@@ -60,13 +61,8 @@ Button {
             if (control.active) return Theme.accentSoft
             return control.down ? Theme.bgPressed : (control.hovered ? Theme.bgHover : Theme.bgChip)
         }
-        border.width: control.variant === "ghost" && !control.active ? 0 : 1
-        border.color: {
-            if (control.variant === "primary") return control.down ? Theme.accentPressed : (control.hovered ? Theme.accentHover : Theme.accent)
-            if (control.variant === "danger") return control.hovered ? Theme.statusError : Theme.dangerRing
-            if (control.active) return Theme.accentRing
-            return control.hovered ? Theme.borderStrong : Theme.borderSubtle
-        }
+        border.width: (control.variant === "danger" && control.hovered) ? 1 : 0
+        border.color: Theme.dangerRing
 
         Behavior on color { ColorAnimation { duration: Theme.animMicro } }
         Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
@@ -76,7 +72,7 @@ Button {
             visible: control.variant === "primary" && control.enabled
             anchors { left: parent.left; right: parent.right; top: parent.top; margins: 1 }
             height: 1
-            radius: Theme.radiusSm
+            radius: control.pill ? Math.round(height * 0.5) : Theme.radiusSm
             color: Theme.isDark ? "#2EFFFFFF" : "#38FFFFFF"
         }
     }

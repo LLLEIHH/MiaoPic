@@ -437,6 +437,42 @@ private slots:
             QVERIFY(ctrl2.shortcutOverrides().isEmpty());
         }
     }
+
+    void detachedBoardWindowStateAndGeometryClamping() {
+        QTemporaryDir cfgDir;
+        QVERIFY(cfgDir.isValid());
+
+        {
+            miaopic::AppShellController ctrl(nullptr);
+            ctrl.initialize(cfgDir.path());
+            QVERIFY(!ctrl.boardDetached());
+            QVERIFY(!ctrl.boardWindowAlwaysOnTop());
+
+            ctrl.setBoardDetached(true);
+            QVERIFY(ctrl.boardDetached());
+            ctrl.setBoardWindowAlwaysOnTop(true);
+            QVERIFY(ctrl.boardWindowAlwaysOnTop());
+            ctrl.saveBoardWindowGeometry(120, 80, 960, 680);
+            ctrl.saveState();
+            ctrl.setBoardDetached(false);
+            QVERIFY(!ctrl.boardDetached());
+        }
+
+        {
+            miaopic::AppShellController ctrl2(nullptr);
+            ctrl2.initialize(cfgDir.path());
+            QVERIFY(ctrl2.boardWindowAlwaysOnTop());
+            const QVariantMap geo = ctrl2.resolveBoardWindowGeometry();
+            QVERIFY(geo.value(QStringLiteral("width")).toInt() >= miaopic::AppShellController::kMinBoardWindowWidth);
+            QVERIFY(geo.value(QStringLiteral("height")).toInt() >= miaopic::AppShellController::kMinBoardWindowHeight);
+
+            // 离屏超远坐标应自动钳制回当前屏幕可用区域
+            ctrl2.saveBoardWindowGeometry(99999, 99999, 900, 600);
+            const QVariantMap clamped = ctrl2.resolveBoardWindowGeometry();
+            QVERIFY(clamped.value(QStringLiteral("x")).toInt() < 50000);
+            QVERIFY(clamped.value(QStringLiteral("y")).toInt() < 50000);
+        }
+    }
 };
 
 QTEST_MAIN(AppShellTest)

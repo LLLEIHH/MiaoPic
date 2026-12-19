@@ -9,7 +9,7 @@ import MiaoPic
 
 ColumnLayout {
     id: localSec
-    spacing: 10
+    spacing: 0
 
     readonly property var cfg: AiMcpController.localAiConfig || ({})
     readonly property var customCfg: (cfg && cfg.customModel) ? cfg.customModel : ({})
@@ -103,45 +103,55 @@ ColumnLayout {
         }
     }
 
+    // 分组：本地离线 AI
+    MText {
+        Layout.leftMargin: 4
+        Layout.topMargin: 4
+        Layout.bottomMargin: 2
+        text: "本地离线 AI"
+        color: Theme.textMuted
+        fontSize: Theme.fontSizeXs
+        fontWeight: Theme.weightEmphasis
+    }
+
     // 1. 本地识图开关与显卡状态
     MSettingsRow {
         title: "本地 AI 识图"
         description: "完全离线运行，空闲自动释放显存，不卡 PS / Blender"
 
         RowLayout {
-            spacing: 6
-            MButton {
-                text: localSec.localEnabled ? "已开启" : "已关闭"
-                compact: true
-                active: localSec.localEnabled
-                onClicked: AiMcpController.saveLocalAiConfig({ enabled: !localSec.localEnabled })
-            }
+            spacing: 8
             MButton {
                 text: "释放显存"
+                variant: "ghost"
                 compact: true
                 enabled: Boolean(localSec.worker.running)
                 onClicked: AiMcpController.stopLocalWorker()
             }
             MButton {
                 text: "刷新"
+                variant: "ghost"
                 compact: true
                 onClicked: AiMcpController.refreshLocalAiStatus()
+            }
+            MToggleSwitch {
+                checked: localSec.localEnabled
+                onToggled: (next) => AiMcpController.saveLocalAiConfig({ enabled: next })
             }
         }
 
         footer: [
             Rectangle {
                 Layout.fillWidth: true
-                implicitHeight: hwCol.implicitHeight + 20
+                implicitHeight: hwCol.implicitHeight + 28
                 radius: Theme.radiusSm
-                color: Theme.isDark ? "#18FFFFFF" : "#120F172A"
-                border.width: 1
-                border.color: Theme.isDark ? "#26FFFFFF" : "#220F172A"
+                color: Theme.bgSurfaceSubtle
+                border.width: 0
 
                 ColumnLayout {
                     id: hwCol
-                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
-                    spacing: 6
+                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 14 }
+                    spacing: 9
 
                     RowLayout {
                         Layout.fillWidth: true
@@ -244,7 +254,7 @@ ColumnLayout {
         footer: [
             ColumnLayout {
                 Layout.fillWidth: true
-                spacing: 8
+                spacing: 10
 
                 // 模型包卡片（轻量版 / 高精度版 / 自定义）
                 Repeater {
@@ -259,20 +269,18 @@ ColumnLayout {
                         readonly property bool ortReady: Boolean(modelData.onnxRuntimeReady)
 
                         Layout.fillWidth: true
-                        implicitHeight: packCol.implicitHeight + 18
+                        implicitHeight: packCol.implicitHeight + 28
                         radius: Theme.radiusSm
                         color: Boolean(modelData.active)
-                            ? (Theme.isDark ? "#222563EB" : "#142563EB")
-                            : (Theme.isDark ? "#12FFFFFF" : "#0D0F172A")
-                        border.width: Boolean(modelData.active) ? 1.5 : 1
-                        border.color: Boolean(modelData.active)
-                            ? Theme.accentRing
-                            : (Theme.isDark ? "#24FFFFFF" : "#1F0F172A")
+                            ? Theme.accentSoft
+                            : Theme.bgSurfaceSubtle
+                        border.width: Boolean(modelData.active) ? 1 : 0
+                        border.color: Theme.accentRing
 
                         ColumnLayout {
                             id: packCol
-                            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 9 }
-                            spacing: 5
+                            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 14 }
+                            spacing: 8
 
                             RowLayout {
                                 Layout.fillWidth: true
@@ -281,7 +289,7 @@ ColumnLayout {
                                 MText {
                                     text: String(packCard.modelData.title || "")
                                     color: Theme.textEmphasis
-                                    fontSize: Theme.fontSizeSm
+                                    fontSize: Theme.fontSizeMd
                                     fontWeight: Theme.weightEmphasis
                                 }
                                 MPill {
@@ -329,11 +337,13 @@ ColumnLayout {
                                 MButton {
                                     visible: packCard.isCustom
                                     text: localSec.showCustomEditor ? "收起设置" : "配置模型"
+                                    variant: "ghost"
                                     compact: true
                                     onClicked: localSec.showCustomEditor = !localSec.showCustomEditor
                                 }
                                 MButton {
                                     text: "导入目录"
+                                    variant: "ghost"
                                     compact: true
                                     enabled: !AiMcpController.aiTaskRunning
                                     onClicked: {
@@ -370,16 +380,15 @@ ColumnLayout {
                 Rectangle {
                     visible: localSec.showCustomEditor
                     Layout.fillWidth: true
-                    implicitHeight: customCol.implicitHeight + 20
+                    implicitHeight: customCol.implicitHeight + 28
                     radius: Theme.radiusSm
-                    color: Theme.isDark ? "#16FFFFFF" : "#100F172A"
-                    border.width: 1
-                    border.color: Theme.accentRing
+                    color: Theme.bgSurfaceSubtle
+                    border.width: 0
 
                     ColumnLayout {
                         id: customCol
-                        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
-                        spacing: 7
+                        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 14 }
+                        spacing: 10
 
                         MText {
                             Layout.fillWidth: true
@@ -490,50 +499,40 @@ ColumnLayout {
                 // 自定义下载源区域
                 Rectangle {
                     Layout.fillWidth: true
-                    implicitHeight: srcCol.implicitHeight + 16
+                    implicitHeight: srcCol.implicitHeight + 28
                     radius: Theme.radiusSm
-                    color: Theme.isDark ? "#12FFFFFF" : "#0B0F172A"
-                    border.width: 1
-                    border.color: Theme.isDark ? "#20FFFFFF" : "#1A0F172A"
+                    color: Theme.bgSurfaceSubtle
+                    border.width: 0
 
                     ColumnLayout {
                         id: srcCol
-                        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
-                        spacing: 6
+                        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 14 }
+                        spacing: 10
 
                         RowLayout {
                             Layout.fillWidth: true
-                            spacing: 6
+                            spacing: 8
                             MText {
                                 text: "下载源"
                                 color: Theme.textMuted
                                 fontSize: Theme.fontSizeXs
                             }
-                            MButton {
-                                text: "魔搭（国内推荐）"
-                                compact: true
-                                active: mirrorInput.text.indexOf("modelscope.cn") >= 0
-                                onClicked: {
-                                    mirrorInput.text = "https://modelscope.cn/models"
-                                    AiMcpController.saveLocalAiConfig({ mirrorBaseUrl: "https://modelscope.cn/models" })
+                            MOptionChipsRow {
+                                model: [
+                                    { id: "https://modelscope.cn/models", label: "魔搭（国内推荐）" },
+                                    { id: "https://hf-mirror.com", label: "HF 镜像" },
+                                    { id: "https://huggingface.co", label: "官方源" }
+                                ]
+                                currentValue: {
+                                    if (mirrorInput.text.indexOf("modelscope.cn") >= 0) return "https://modelscope.cn/models"
+                                    if (mirrorInput.text.indexOf("hf-mirror.com") >= 0) return "https://hf-mirror.com"
+                                    if (mirrorInput.text.indexOf("huggingface.co") >= 0) return "https://huggingface.co"
+                                    return ""
                                 }
-                            }
-                            MButton {
-                                text: "HF 镜像"
-                                compact: true
-                                active: mirrorInput.text.indexOf("hf-mirror.com") >= 0
-                                onClicked: {
-                                    mirrorInput.text = "https://hf-mirror.com"
-                                    AiMcpController.saveLocalAiConfig({ mirrorBaseUrl: "https://hf-mirror.com" })
-                                }
-                            }
-                            MButton {
-                                text: "官方源"
-                                compact: true
-                                active: mirrorInput.text.indexOf("huggingface.co") >= 0
-                                onClicked: {
-                                    mirrorInput.text = "https://huggingface.co"
-                                    AiMcpController.saveLocalAiConfig({ mirrorBaseUrl: "https://huggingface.co" })
+                                onSelected: (v) => {
+                                    const url = String(v)
+                                    mirrorInput.text = url
+                                    AiMcpController.saveLocalAiConfig({ mirrorBaseUrl: url })
                                 }
                             }
                             Item { Layout.fillWidth: true }
@@ -627,7 +626,7 @@ ColumnLayout {
         footer: [
             ColumnLayout {
                 Layout.fillWidth: true
-                spacing: 8
+                spacing: 12
 
                 RowLayout {
                     Layout.fillWidth: true
@@ -670,20 +669,35 @@ ColumnLayout {
                     }
                 }
 
-                Flow {
+                RowLayout {
                     Layout.fillWidth: true
-                    spacing: 6
-                    MButton {
-                        text: localSec.yieldFg ? "✓ 使用 PS / Blender 等软件时自动让出显卡" : "○ 使用设计软件时自动让出显卡"
-                        compact: true
-                        active: localSec.yieldFg
-                        onClicked: AiMcpController.saveLocalAiConfig({ yieldOnForegroundApps: !localSec.yieldFg })
+                    spacing: 8
+                    MText {
+                        Layout.fillWidth: true
+                        text: "使用 PS / Blender 等软件时自动让出显卡"
+                        color: Theme.textBody
+                        fontSize: Theme.fontSizeXs
                     }
-                    MButton {
-                        text: localSec.fallbackCpu ? "✓ 让出显卡时改用 CPU 继续" : "○ 让出显卡时暂停等待"
+                    MToggleSwitch {
                         compact: true
-                        active: localSec.fallbackCpu
-                        onClicked: AiMcpController.saveLocalAiConfig({ fallbackToCpuOnYield: !localSec.fallbackCpu })
+                        checked: localSec.yieldFg
+                        onToggled: (next) => AiMcpController.saveLocalAiConfig({ yieldOnForegroundApps: next })
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    MText {
+                        Layout.fillWidth: true
+                        text: "让出显卡时改用 CPU 继续"
+                        color: Theme.textBody
+                        fontSize: Theme.fontSizeXs
+                    }
+                    MToggleSwitch {
+                        compact: true
+                        checked: localSec.fallbackCpu
+                        onToggled: (next) => AiMcpController.saveLocalAiConfig({ fallbackToCpuOnYield: next })
                     }
                 }
             }
@@ -692,6 +706,7 @@ ColumnLayout {
 
     // 4. 离线搜图与识字
     MSettingsRow {
+        showDivider: false
         title: "离线搜图与识字"
         description: "已索引 " + Number(localSec.visualStats.indexedAssets || 0)
             + " / " + Number(localSec.vecStats.totalAssets || 0)

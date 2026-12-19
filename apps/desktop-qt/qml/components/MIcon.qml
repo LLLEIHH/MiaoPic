@@ -123,6 +123,13 @@ Item {
             return "<path d='M12 4V20' " + s + "/>"
                 + "<path d='M8 7L4 12L8 17Z' " + s + "/>"
                 + "<path d='M16 7L20 12L16 17Z' " + s + "/>"
+        case "flip-v":
+            return "<path d='M4 12H20' " + s + "/>"
+                + "<path d='M7 8L12 4L17 8Z' " + s + "/>"
+                + "<path d='M7 16L12 20L17 16Z' " + s + "/>"
+        case "grayscale":
+            return "<circle cx='12' cy='12' r='8.5' " + s + "/>"
+                + "<path d='M12 3.5A8.5 8.5 0 0 1 12 20.5Z' fill='#FFFFFF'/>"
         case "play":
             return "<path d='M7 5L19 12L7 19Z' " + s + "/>"
         case "pause":
@@ -227,6 +234,9 @@ Item {
         case "external":
             return "<path d='M14 4H20V10M20 4L11 13' " + s + "/>"
                 + "<path d='M18 14V18A2 2 0 0 1 16 20H6A2 2 0 0 1 4 18V8A2 2 0 0 1 6 6H10' " + s + "/>"
+        case "dock-in":
+            return "<path d='M10 14H4V8M4 14L13 5' " + s + "/>"
+                + "<path d='M18 14V18A2 2 0 0 1 16 20H6A2 2 0 0 1 4 18V16M16 4H18A2 2 0 0 1 20 6V10' " + s + "/>"
         case "win-min":
             return "<path d='M5 12H19' " + s + "/>"
         case "win-max":
@@ -246,6 +256,10 @@ Item {
         case "layer-bottom":
             return "<path d='M5 19H19' " + s + "/>"
                 + "<path d='M12 5V15M8 11L12 15L16 11' " + s + "/>"
+        case "layers":
+            return "<path d='M12 4L20 8.5L12 13L4 8.5Z' " + s + "/>"
+                + "<path d='M4 12.5L12 17L20 12.5' " + s + "/>"
+                + "<path d='M4 16.5L12 21L20 16.5' " + s + "/>"
         case "align-left":
             return "<path d='M4 4V20' " + s + "/>"
                 + "<rect x='8' y='6' width='12' height='4' rx='1' " + s + "/>"
@@ -279,9 +293,21 @@ Item {
         case "lock":
             return "<rect x='5' y='11' width='14' height='9' rx='2' " + s + "/>"
                 + "<path d='M8 11V8A4 4 0 0 1 16 8V11' " + s + "/>"
+        case "unlock":
+            return "<rect x='5' y='11' width='14' height='9' rx='2' " + s + "/>"
+                + "<path d='M8 11V8A4 4 0 0 1 15.6 6.4' " + s + "/>"
         case "crop":
             return "<path d='M7 4V17H20' " + s + "/>"
                 + "<path d='M4 7H17V20' " + s + "/>"
+        case "crop-off":
+            return "<path d='M4 4L20 20' " + s + "/>"
+                + "<path d='M7 10V17H14' " + s + "/>"
+                + "<path d='M10 7H17V14' " + s + "/>"
+        case "size-1to1":
+            return "<path d='M5 9L7.5 6.5V17.5' " + s + "/>"
+                + "<circle cx='12' cy='9.5' r='1.15' fill='" + col + "'/>"
+                + "<circle cx='12' cy='14.5' r='1.15' fill='" + col + "'/>"
+                + "<path d='M16.5 9L19 6.5V17.5' " + s + "/>"
         case "undo":
             return "<path d='M9 5L5 9L9 13' " + s + "/>"
                 + "<path d='M5 9H15A5 5 0 0 1 15 19H10' " + s + "/>"

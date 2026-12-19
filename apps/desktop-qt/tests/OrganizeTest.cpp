@@ -155,6 +155,20 @@ void OrganizeTest::foldersTagsMetaMultiGroupAndRestartPersistence() {
     QVERIFY(!org.cardDragActive());
     QTRY_VERIFY_WITH_TIMEOUT(mutSpy.count() >= 5, 5000);
 
+    // 侧栏白板拖拽悬停与文件夹互斥 + boardSidebarDropRequested 发射校验
+    QSignalSpy boardDropSpy(&org, &miaopic::OrganizeController::boardSidebarDropRequested);
+    org.beginCardDrag({id0, id1}, 120.0, 120.0);
+    org.setHoveredDropFolder(childFid);
+    org.setHoveredDropBoard(QStringLiteral("brd_test_1"), QStringLiteral("灵感板"));
+    QCOMPARE(org.hoveredDropFolderId(), QString());
+    QCOMPARE(org.hoveredDropBoardId(), QStringLiteral("brd_test_1"));
+    QCOMPARE(org.hoveredDropBoardName(), QStringLiteral("灵感板"));
+    org.finishCardDrag();
+    QCOMPARE(boardDropSpy.count(), 1);
+    QCOMPARE(boardDropSpy.at(0).at(0).toString(), QStringLiteral("brd_test_1"));
+    QCOMPARE(boardDropSpy.at(0).at(1).toStringList(), (QStringList{id0, id1}));
+    QVERIFY(!org.cardDragActive());
+
     // 3) 标签大小写不敏感复用 + 多标签 OR/AND 组合筛选 + 重命名
     org.addTags({id0}, {QStringLiteral("UI"), QStringLiteral("配色")});
     QTRY_COMPARE_WITH_TIMEOUT(lib.countUntagged(), 2, 5000);

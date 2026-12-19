@@ -157,6 +157,27 @@ void AppCoordinator::initialize(QGuiApplication& app, const FontLoadSummary& fon
     connect(&m_mediaLabController, &MediaLabController::thumbCacheCleared, &m_libraryController,
             &LibraryController::reloadAllThumbnails);
 
+    // 跨窗口素材拖放 → 侧栏白板项（去重追加）/ 外部文件拖入白板画布（直接携带完整元信息落地）
+    connect(&m_organizeController, &OrganizeController::boardSidebarDropRequested, this,
+            [this](const QString& boardId, const QStringList& assetIds) {
+                m_assetContextController.sendAssetsToBoard(boardId, assetIds);
+            });
+    connect(&m_importController, &ImportController::boardImportDropReady, this,
+            [this](const QString& boardId, double worldX, double worldY,
+                   const QVariantList& resolvedAssets) {
+                m_boardController.dropImportedAssetsAtWorld(boardId, worldX, worldY,
+                                                            resolvedAssets);
+            });
+    // 切换素材库或删除/关闭当前白板时自动关闭独立白板窗口（切换另一个白板期间 boardOpen 保持为 true，不误关）
+    connect(&m_libraryController, &LibraryController::libraryAboutToSwitch, this, [this]() {
+        if (m_appShellController.boardDetached()) m_appShellController.setBoardDetached(false);
+    });
+    connect(&m_boardController, &BoardController::boardStateChanged, this, [this]() {
+        if (m_appShellController.boardDetached() && !m_boardController.boardOpen()) {
+            m_appShellController.setBoardDetached(false);
+        }
+    });
+
     // 导入进行中先暂避后台预生成避免抢占磁盘 I/O；导入完成 / 外部目录监听新增素材后静默补齐
     connect(&m_importController, &ImportController::progressChanged, this, [this]() {
         if (m_importController.importing() && m_mediaLabController.thumbPregenActive()) {
@@ -330,6 +351,7 @@ void AppCoordinator::teardown() {
 
     // 3. 静默解绑窗口（HdrDisplayMonitor 解绑时不再触发同步 DXGI 探测）
     m_hdrDisplayMonitor.attachWindow(nullptr);
+    m_appShellController.attachBoardWindow(nullptr);
     m_appShellController.attachWindow(nullptr);
 
     // 4. 主动取消全部在途生产者（导入、插件 Sidecar、预览解码/预热、目录监听、缩略图预热/预生成）

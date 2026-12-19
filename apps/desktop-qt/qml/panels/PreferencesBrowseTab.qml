@@ -7,7 +7,18 @@ import MiaoPic
 
 ColumnLayout {
     id: browseTab
-    spacing: 8
+    spacing: 0
+
+    // 分组：画廊显示
+    MText {
+        Layout.leftMargin: 4
+        Layout.topMargin: 4
+        Layout.bottomMargin: 2
+        text: "画廊显示"
+        color: Theme.textMuted
+        fontSize: Theme.fontSizeXs
+        fontWeight: Theme.weightEmphasis
+    }
 
     // 1. 画廊默认排版模式
     MSettingsRow {
@@ -55,18 +66,15 @@ ColumnLayout {
     MSettingsRow {
         title: "卡片底部信息"
         description: "显示文件名、格式与尺寸"
-        MOptionChipsRow {
-            model: [
-                { id: true, label: "显示" },
-                { id: false, label: "隐藏" }
-            ]
-            currentValue: AppShellController.showCardMeta
-            onSelected: (v) => { AppShellController.showCardMeta = Boolean(v) }
+        MToggleSwitch {
+            checked: AppShellController.showCardMeta
+            onToggled: (next) => { AppShellController.showCardMeta = next }
         }
     }
 
     // 4. 显示子文件夹内容开关
     MSettingsRow {
+        showDivider: false
         title: "显示子文件夹内容"
         description: "打开文件夹时同时展示子文件夹内的素材"
         MOptionChipsRow {
@@ -77,6 +85,17 @@ ColumnLayout {
             currentValue: AppShellController.showSubfolderContents
             onSelected: (v) => { AppShellController.showSubfolderContents = Boolean(v) }
         }
+    }
+
+    // 分组：全屏灯箱
+    MText {
+        Layout.leftMargin: 4
+        Layout.topMargin: 18
+        Layout.bottomMargin: 2
+        text: "全屏灯箱"
+        color: Theme.textMuted
+        fontSize: Theme.fontSizeXs
+        fontWeight: Theme.weightEmphasis
     }
 
     // 5. 灯箱默认画布背景
@@ -98,6 +117,7 @@ ColumnLayout {
 
     // 6. 幻灯片巡检间隔
     MSettingsRow {
+        showDivider: false
         title: "幻灯片播放间隔 (" + ShortcutRegistry.seqLightboxSlideshow + ")"
         description: "灯箱自动播放时每张图的停留时长"
         MOptionChipsRow {

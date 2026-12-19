@@ -207,7 +207,46 @@ fn asset_ids_are_capped_but_count_is_exact() {
 
     assert_eq!(out.created, 12);
     assert_eq!(out.asset_ids.len(), 12, "未超过 200 上限时应全量返回");
+    assert_eq!(out.resolved_asset_ids, out.asset_ids);
     assert!(out.asset_ids.iter().all(|id| id.len() == 26), "应是合法 ULID");
+}
+
+#[test]
+fn resolved_asset_ids_include_existing_duplicates_without_polluting_asset_ids() {
+    let f = Fixture::new("resolved-dup");
+    let mut db = f.open_db();
+    let root_id = f.add_root(&db, "managed");
+
+    let p_new = f.write_png("first.png", 16, 10, [20, 80, 140, 255]);
+    let plan1 = f.scan(vec![p_new.to_string_lossy().to_string()]);
+    let opts = ImportOptions {
+        root_path: f.lib_root.clone(),
+        root_id,
+        mode: ImportMode::Managed,
+        duplicate_policy: DuplicatePolicy::Skip,
+        target_folder_id: None,
+        preserve_folder_structure: false,
+        copy_to_target_folder: false,
+    };
+    let out1 = run_import(db.conn_mut(), &plan1, &opts, None, &NoopSink, "r1").unwrap();
+    assert_eq!(out1.created, 1);
+    assert_eq!(out1.asset_ids.len(), 1);
+    let first_id = out1.asset_ids[0].clone();
+    assert_eq!(out1.resolved_asset_ids, vec![first_id.clone()]);
+
+    // 再次导入相同文件 + 一张新图：asset_ids 仅含新图，resolved_asset_ids 同时含重复图与新图
+    let p_second = f.write_png("second.png", 12, 18, [200, 50, 30, 255]);
+    let plan2 = f.scan(vec![
+        p_new.to_string_lossy().to_string(),
+        p_second.to_string_lossy().to_string(),
+    ]);
+    let out2 = run_import(db.conn_mut(), &plan2, &opts, None, &NoopSink, "r2").unwrap();
+    assert_eq!(out2.created, 1);
+    assert_eq!(out2.duplicates, 1);
+    assert_eq!(out2.asset_ids.len(), 1);
+    assert_eq!(out2.resolved_asset_ids.len(), 2);
+    assert!(out2.resolved_asset_ids.contains(&first_id));
+    assert!(out2.resolved_asset_ids.contains(&out2.asset_ids[0]));
 }
 
 #[test]

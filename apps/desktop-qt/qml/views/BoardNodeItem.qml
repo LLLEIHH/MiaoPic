@@ -57,6 +57,7 @@ Item {
     property real settledZoom: 1.0
     property bool spaceHeld: false
     property bool editingText: false
+    property real viewDpr: AppShellController.windowDpr
 
     signal marqueeUpdated(bool active, real sx, real sy, real sw, real sh)
     signal marqueeCommitted(real sx, real sy, real sw, real sh, bool additive, string excludeFrameId)
@@ -75,7 +76,7 @@ Item {
     readonly property real naturalMaxEdge: Math.max(nodeRoot.naturalWidth, nodeRoot.naturalHeight)
 
     // 渐进式三级互斥 LOD：400px 缩略图 -> 2560px 高清预览 -> 动态封顶 3072px 超清（全链路走 Rust FFI 色彩管理，零 Qt QImageReader 依赖）
-    readonly property real screenMaxEdgePx: Math.max(nodeRoot.width, nodeRoot.height) * AppShellController.windowDpr
+    readonly property real screenMaxEdgePx: Math.max(nodeRoot.width, nodeRoot.height) * nodeRoot.viewDpr
     readonly property bool inViewport: {
         if (!nodeRoot.boardActive) return false
         const rad = nodeRoot.nodeRotation * Math.PI / 180.0
@@ -93,7 +94,7 @@ Item {
     readonly property bool wantUltraLod: nodeRoot.wantPreviewLod
         && nodeRoot.naturalMaxEdge > 2560 && nodeRoot.screenMaxEdgePx > 2200
     readonly property int ultraMaxEdge: Math.max(2560, Math.min(3072,
-        Math.ceil(Math.max(nodeRoot.viewportWidth, nodeRoot.viewportHeight) * AppShellController.windowDpr)))
+        Math.ceil(Math.max(nodeRoot.viewportWidth, nodeRoot.viewportHeight) * nodeRoot.viewDpr)))
 
     readonly property real effectiveTextZoom: Math.max(0.25, Math.min(8.0, nodeRoot.settledZoom))
     readonly property real liveTextScale: Math.max(0.25, Math.min(4.0, nodeRoot.canvasZoom / nodeRoot.effectiveTextZoom))

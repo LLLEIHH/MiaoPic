@@ -16,7 +16,7 @@ Item {
     property int contentSpacing: 6
     property real cornerRadius: Theme.radiusSearch
     property int hoverBridgeHeight: 10
-    property color tintColor: Theme.glassHud
+    property color tintColor: Theme.glassPopover
     property bool enableBackdropBlur: true
     property int internalEpoch: 0
 
