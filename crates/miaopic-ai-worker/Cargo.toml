@@ -6,6 +6,10 @@ license = "GPL-3.0"
 edition = "2021"
 rust-version = "1.85"
 
+[lib]
+name = "miaopic_ai_worker"
+path = "src/lib.rs"
+
 [[bin]]
 name = "miaopic-ai-worker"
 path = "src/main.rs"

@@ -63,7 +63,7 @@ pub fn pack_installer(stub_exe: &Path, source_dir: &Path, output_exe: &Path) -> 
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     let crc_writer = CrcCountingWriter { inner: out, hasher: Crc32Hasher::new(), written: 0 };
-    let mut encoder = DeflateEncoder::new(crc_writer, Compression::new(5));
+    let mut encoder = DeflateEncoder::new(crc_writer, Compression::best());
     let (mut raw_total_bytes, mut buf) = (0u64, vec![0u8; 128 * 1024]);
 
     for (rel_str, abs, len) in &entries {

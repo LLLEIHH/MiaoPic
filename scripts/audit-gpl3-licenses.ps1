@@ -115,7 +115,7 @@ if (-not [string]::IsNullOrWhiteSpace($StageDir)) {
         }
         $imgFmtDir = Join-Path $StageDir "imageformats"
         if (Test-Path -LiteralPath $imgFmtDir) {
-            $allowedImgFmts = @("qsvg.dll", "qico.dll")
+            $allowedImgFmts = @("qsvg.dll")
             Get-ChildItem -Path $imgFmtDir -File -Filter "*.dll" | ForEach-Object {
                 if ($allowedImgFmts -notcontains $_.Name.ToLowerInvariant()) {
                     $errors.Add("发版暂存区 imageformats/ 包含未裁剪的冗余 Qt 插件: $($_.Name)")

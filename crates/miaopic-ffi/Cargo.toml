@@ -12,6 +12,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 miaopic-ai = { path = "../miaopic-ai" }
+miaopic-ai-worker = { path = "../miaopic-ai-worker" }
 miaopic-core = { path = "../miaopic-core" }
 miaopic-mcp = { path = "../miaopic-mcp" }
 serde = { version = "1", features = ["derive"] }

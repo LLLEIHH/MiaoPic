@@ -18,7 +18,7 @@
 | **L3 可选常驻动态插件（`codecs-l3/`）** | `GPL-3.0-or-later` / `BSD-*` / `LGPL-2.1-only` / `LGPL-3.0-or-later` | 宿主内存托管 C ABI v2，加载前执行运行期 SPDX 门禁拒绝任何 AGPL/GPL-2.0-only 动态库；`libheif` 作为独立可选专利隔离扩展包解耦提供构建脚本 |
 | **L4 本机 Ghostscript（无预览纯文本 `.eps`）** | 外部独立进程（不随包分发） | 严守 FSF 独立进程边界：不打包 `gswin64c.exe` / `gsdll64.dll`，不链接 `libgs`，仅通过 `stdin/stdout` CLI 管道调用用户本机已安装程序 |
 
-## 3. 活跃 Rust 第三方依赖清单（共 343 项，源自 `v3/Cargo.lock`）
+## 3. 活跃 Rust 第三方依赖清单（共 344 项，源自 `v3/Cargo.lock`）
 
 | Crate | Version | License (SPDX) |
 | :--- | :--- | :--- |
@@ -190,6 +190,7 @@
 | `memchr` | `2.8.3` | `Unlicense OR MIT` |
 | `memmap2` | `0.9.12` | `MIT OR Apache-2.0` |
 | `miaopic-ai` | `3.0.0` | `See upstream crate metadata` |
+| `miaopic-ai-worker` | `3.0.0` | `See upstream crate metadata` |
 | `miaopic-mcp` | `3.0.0` | `See upstream crate metadata` |
 | `miniz_oxide` | `0.8.9` | `MIT OR Zlib OR Apache-2.0` |
 | `miniz_oxide` | `0.9.1` | `MIT OR Zlib OR Apache-2.0` |

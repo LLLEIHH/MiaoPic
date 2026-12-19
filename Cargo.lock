@@ -1647,6 +1647,7 @@ version = "3.0.0"
 dependencies = [
  "cbindgen",
  "miaopic-ai",
+ "miaopic-ai-worker",
  "miaopic-core",
  "miaopic-mcp",
  "serde",

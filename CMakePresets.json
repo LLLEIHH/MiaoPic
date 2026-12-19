@@ -33,7 +33,10 @@
       "displayName": "Windows x64 (MSVC + Ninja, Release)",
       "inherits": "windows-msvc",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release"
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_MSVC_DEBUG_INFORMATION_FORMAT": "",
+        "CMAKE_CXX_FLAGS_RELEASE": "/O2 /Ob2 /Gy /Gw /GF /DNDEBUG",
+        "CMAKE_EXE_LINKER_FLAGS_RELEASE": "/INCREMENTAL:NO /OPT:REF /OPT:ICF"
       }
     }
   ],

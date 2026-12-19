@@ -3,10 +3,10 @@
     MiaoPic v3 Windows x64 一键生产打包脚本。
 .DESCRIPTION
     执行完整发布流水线：
-      1. cargo build --release -p miaopic-ffi -p miaopic-plugin-sidecar -p miaopic-installer
+      1. cargo build --release -p miaopic-ffi -p miaopic-plugin-sidecar -p miaopic-mcp -p miaopic-ai-worker -p miaopic-installer
       2. cmake --preset windows-msvc-release && cmake --build --preset windows-msvc-release --target MiaoPic
       3. windeployqt 最小 Qt 6 Quick 运行时裁剪 + 按需 QML 模块部署（含 QtQuick.Shapes / Qt6Svg）+ 隔离 qt.conf
-      4. 打包更纱黑体 UI 简体中文（Sarasa UI SC Regular + SemiBold）、图标与官方插件清单
+      4. 打包更纱黑体 UI 简体中文（Sarasa UI SC Regular + SemiBold）、官方插件清单与浏览器采集插件（extensions/browser-capture）
       5. 调用 miaopic-installer.exe --pack 生成单文件 MiaoPic-Setup-win-x64.exe
 #>
 [CmdletBinding()]
@@ -14,7 +14,7 @@ param(
     [switch]$SkipBuild,
     [string]$QtRoot = "",
     [string]$OutDir = "",
-    [int]$MaxInstallerMb = 50
+    [int]$MaxInstallerMb = 45
 )
 
 Set-StrictMode -Version Latest
@@ -341,10 +341,6 @@ Invoke-Step "准备部署目录并复制核心程序与外部资源" {
     }
     Write-Host ("  已打包内置字体: {0} ({1:N2} MB)" -f ($requiredSarasaFonts -join ", "), ($totalFontBytes / 1MB))
 
-    $dstIcons = Join-Path $StageDir "assets\icons"
-    New-Item -ItemType Directory -Force -Path $dstIcons | Out-Null
-    Copy-Item -Path (Join-Path $V3Root "assets\icons\miaopic.ico") -Destination $dstIcons -Force
-
     Copy-MsvcRuntimeDlls -DestDir $StageDir
 }
 
@@ -393,7 +389,7 @@ Invoke-Step "运行 windeployqt 并按需裁剪最小 Qt 6 运行时" {
     }
 
     # 裁剪 Release 运行期不需要的调试、网络 TLS、触控台与多余图像解码插件
-    # （全格式解码、白板超清 LOD、吸管与剪贴板均已迁移至 Rust miaopic-core 直出，仅保留 qsvg.dll 供 MIcon.qml 与 qico.dll）
+    # （全格式解码、白板超清 LOD、吸管与剪贴板均已迁移至 Rust miaopic-core 直出，仅保留 qsvg.dll 供 MIcon.qml）
     $pruneDirs = @(
         "qmltooling",
         "tls",
@@ -410,6 +406,7 @@ Invoke-Step "运行 windeployqt 并按需裁剪最小 Qt 6 运行时" {
     $pruneFiles = @(
         "imageformats\qgif.dll",
         "imageformats\qicns.dll",
+        "imageformats\qico.dll",
         "imageformats\qjpeg.dll",
         "imageformats\qtga.dll",
         "imageformats\qtiff.dll",

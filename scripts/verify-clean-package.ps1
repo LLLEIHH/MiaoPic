@@ -14,7 +14,7 @@
 [CmdletBinding()]
 param(
     [string]$SetupExe = "",
-    [int]$MaxInstallerMb = 50,
+    [int]$MaxInstallerMb = 45,
     [switch]$SkipRegistry
 )
 
@@ -82,7 +82,17 @@ try {
             throw "安装目录缺少必需文件：$f"
         }
     }
-    $forbiddenStageFiles = @("WindowsCodecs.dll", "gswin64c.exe", "gsdll64.dll", "miaopic_codec_reference.dll", "qjpeg.dll", "qgif.dll", "qwebp.dll", "qtiff.dll", "qtga.dll", "qwbmp.dll", "qicns.dll")
+    foreach ($thinExe in @($mcpExe, $aiWorkerExe)) {
+        $thinSize = (Get-Item -LiteralPath $thinExe).Length
+        if ($thinSize -ge 1MB) {
+            throw ("薄启动器体积异常（应 < 1 MB，防止重复静态链接 miaopic-core）：{0} = {1:N2} MB" -f $thinExe, ($thinSize / 1MB))
+        }
+    }
+    $redundantIco = Join-Path $installDir "assets\icons\miaopic.ico"
+    if (Test-Path -LiteralPath $redundantIco) {
+        throw "安装目录存在冗余磁盘图标文件（已嵌入 PE/QRC）：$redundantIco"
+    }
+    $forbiddenStageFiles = @("WindowsCodecs.dll", "gswin64c.exe", "gsdll64.dll", "miaopic_codec_reference.dll", "qjpeg.dll", "qgif.dll", "qwebp.dll", "qtiff.dll", "qtga.dll", "qwbmp.dll", "qicns.dll", "qico.dll")
     Get-ChildItem -Path $installDir -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
         if ($forbiddenStageFiles -contains $_.Name -or $_.Name -match '(?i)^(GRACoL|ISOcoated|RSWOP|JapanColor|USWebCoated|CoatedFOGRA).*\.(icc|icm)$') {
             throw "安装目录发现违禁或未裁剪文件：$($_.FullName)"
@@ -128,6 +138,32 @@ try {
         }
         $env:MIAOPIC_LIBRARY_DB = (Join-Path $smokeDbDir "library.db")
         $env:QT_FORCE_STDERR_LOGGING = "1"
+
+        # 校验轻量化 miaopic-ai-worker.exe 在洁净环境下可动态加载 miaopic_ffi.dll 并响应 health / shutdown
+        $workerPsi = New-Object System.Diagnostics.ProcessStartInfo
+        $workerPsi.FileName = $aiWorkerExe
+        $workerPsi.Arguments = "--idle-secs 15"
+        $workerPsi.WorkingDirectory = $installDir
+        $workerPsi.UseShellExecute = $false
+        $workerPsi.CreateNoWindow = $true
+        $workerPsi.RedirectStandardInput = $true
+        $workerPsi.RedirectStandardOutput = $true
+        $workerPsi.RedirectStandardError = $true
+        $workerProc = [System.Diagnostics.Process]::Start($workerPsi)
+        $workerProc.StandardInput.WriteLine('{"id":1,"method":"health","params":{}}')
+        $workerProc.StandardInput.WriteLine('{"id":2,"method":"shutdown","params":{}}')
+        $workerProc.StandardInput.Flush()
+        $workerProc.StandardInput.Close()
+        if (-not $workerProc.WaitForExit(10000)) {
+            try { $workerProc.Kill() } catch {}
+            throw "洁净环境 miaopic-ai-worker.exe 烟测超时（>10s）！"
+        }
+        $workerOut = $workerProc.StandardOutput.ReadToEnd()
+        $workerErr = $workerProc.StandardError.ReadToEnd()
+        if ($workerProc.ExitCode -ne 0 -or $workerOut -notmatch '"ok":true' -or $workerOut -notmatch '"bye":true') {
+            throw "洁净环境 miaopic-ai-worker.exe 烟测失败 (exit=$($workerProc.ExitCode)): stdout=$workerOut stderr=$workerErr"
+        }
+        Write-Host "  miaopic-ai-worker.exe 薄启动器洁净加载 miaopic_ffi.dll 验证通过！"
 
         $appProc = Start-Process `
             -FilePath $installedExe `

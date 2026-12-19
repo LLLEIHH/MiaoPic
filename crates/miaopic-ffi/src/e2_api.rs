@@ -159,3 +159,14 @@ pub unsafe extern "C" fn miaopic_e2_crop_visual_search_async(
         }))
     })
 }
+
+/// 供轻量化 `miaopic-ai-worker.exe` 启动器动态加载执行的本地推理 Sidecar 入口
+/// （复用 `miaopic_ffi.dll` 内核，避免安装包重复静态链接整套 `miaopic-core`）。
+/// cbindgen:ignore
+#[no_mangle]
+pub extern "C" fn miaopic_ai_worker_run_cli() -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        miaopic_ai_worker::worker_cli::run_from_env,
+    ))
+    .unwrap_or(1)
+}
