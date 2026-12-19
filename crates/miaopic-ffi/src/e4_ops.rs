@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::json;
 
 use miaopic_ai::{run_reference_pack_comfyui, AiConfigStore};
 use miaopic_core::db::pool;
@@ -19,7 +19,9 @@ use miaopic_core::watcher::inbox::{
 };
 
 use crate::ai_mcp_ops::emit_qt_event;
+use crate::clipboard_import::effective_read_only;
 use crate::error::{MiaoFfiErrorCode, MiaoFfiResult};
+use crate::ffi_util::json_ok as ok_json;
 
 static WATCH_INBOX_MANAGER: LazyLock<WatchInboxManager> = LazyLock::new(WatchInboxManager::new);
 
@@ -74,7 +76,7 @@ pub fn e4_save_reference_pack_sync(
     read_only: bool,
     payload_json: &str,
 ) -> MiaoFfiResult {
-    if read_only {
+    if effective_read_only(db_path, read_only) {
         return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, "只读素材库禁止编辑参考包");
     }
     let p: SaveRefPackPayload = match serde_json::from_str(payload_json) {
@@ -91,7 +93,7 @@ pub fn e4_save_reference_pack_sync(
         }
     });
     match res {
-        Ok(detail) => ok_json(&serde_json::to_value(detail).unwrap_or_else(|_| json!({}))),
+        Ok(detail) => ok_json(&detail),
         Err(e) => MiaoFfiResult::from_core_error(&e),
     }
 }
@@ -101,7 +103,7 @@ pub fn e4_delete_reference_pack_sync(
     read_only: bool,
     pack_id: &str,
 ) -> MiaoFfiResult {
-    if read_only {
+    if effective_read_only(db_path, read_only) {
         return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, "只读素材库禁止删除参考包");
     }
     match pool::with_rw(db_path, |db| reference_packs::delete_pack(db.conn(), pack_id)) {
@@ -125,7 +127,7 @@ pub fn e4_sync_pack_from_board_sync(
     read_only: bool,
     payload_json: &str,
 ) -> MiaoFfiResult {
-    if read_only {
+    if effective_read_only(db_path, read_only) {
         return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, "只读素材库禁止创建参考包");
     }
     let p: SyncFromBoardPayload = match serde_json::from_str(payload_json) {
@@ -143,7 +145,7 @@ pub fn e4_sync_pack_from_board_sync(
         )
     });
     match res {
-        Ok(detail) => ok_json(&serde_json::to_value(detail).unwrap_or_else(|_| json!({}))),
+        Ok(detail) => ok_json(&detail),
         Err(e) => MiaoFfiResult::from_core_error(&e),
     }
 }
@@ -166,7 +168,7 @@ pub fn e4_export_reference_pack_sync(db_path: &Path, payload_json: &str) -> Miao
     match pool::with_ro(db_path, |db| {
         reference_packs::export_reference_pack(db.conn(), &p.pack_id, &p.req)
     }) {
-        Ok(out) => ok_json(&serde_json::to_value(out).unwrap_or_else(|_| json!({}))),
+        Ok(out) => ok_json(&out),
         Err(e) => MiaoFfiResult::from_core_error(&e),
     }
 }
@@ -189,6 +191,7 @@ pub fn e4_feed_pack_to_comfyui_sync(
     read_only: bool,
     payload_json: &str,
 ) -> MiaoFfiResult {
+    let read_only = effective_read_only(db_path, read_only);
     if read_only {
         return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, "只读素材库禁止写入 ComfyUI 生图产物");
     }
@@ -212,7 +215,7 @@ pub fn e4_feed_pack_to_comfyui_sync(
         |msg| {
             emit_qt_event(
                 "ai.task_progress",
-                &json!({ "label": "参考包投喂 ComfyUI", "done": 0, "total": 1, "currentItem": msg }),
+                &json!({ "label": "参考包投喂 ComfyUI", "done": 0, "total": 1, "item": msg }),
             );
         },
     );
@@ -227,7 +230,7 @@ pub fn e4_feed_pack_to_comfyui_sync(
                     "assetIds": out.generated_asset_ids,
                 }),
             );
-            ok_json(&serde_json::to_value(out).unwrap_or_else(|_| json!({})))
+            ok_json(&out)
         }
         Err(e) => MiaoFfiResult::from_core_error(&e),
     }
@@ -260,6 +263,7 @@ pub fn e4_save_watch_inbox_sync(
     read_only: bool,
     payload_json: &str,
 ) -> MiaoFfiResult {
+    let read_only = effective_read_only(db_path, read_only);
     if read_only {
         return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, "只读素材库禁止配置 Watch Inbox");
     }
@@ -291,6 +295,7 @@ pub fn e4_delete_watch_inbox_sync(
     read_only: bool,
     rule_id: &str,
 ) -> MiaoFfiResult {
+    let read_only = effective_read_only(db_path, read_only);
     if read_only {
         return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, "只读素材库禁止删除监听规则");
     }
@@ -305,6 +310,7 @@ pub fn e4_delete_watch_inbox_sync(
 }
 
 pub fn e4_reload_watch_inboxes_sync(db_path: Option<&Path>, read_only: bool) -> MiaoFfiResult {
+    let read_only = db_path.map_or(read_only, |p| effective_read_only(p, read_only));
     match WATCH_INBOX_MANAGER.reload(db_path, read_only, Some(make_inbox_callback())) {
         Ok(statuses) => ok_json(&json!({ "statuses": statuses })),
         Err(e) => MiaoFfiResult::from_core_error(&e),
@@ -316,6 +322,7 @@ pub fn e4_scan_watch_inbox_sync(
     read_only: bool,
     rule_id: &str,
 ) -> MiaoFfiResult {
+    let read_only = effective_read_only(db_path, read_only);
     match scan_rule_now(db_path, read_only, rule_id, DEFAULT_STABILITY_DELAY.min(Duration::from_millis(300))) {
         Ok(rep) => {
             if !rep.imported_asset_ids.is_empty() {
@@ -331,15 +338,8 @@ pub fn e4_scan_watch_inbox_sync(
                     }),
                 );
             }
-            ok_json(&serde_json::to_value(rep).unwrap_or_else(|_| json!({})))
+            ok_json(&rep)
         }
         Err(e) => MiaoFfiResult::from_core_error(&e),
-    }
-}
-
-fn ok_json(v: &Value) -> MiaoFfiResult {
-    match serde_json::to_string(v) {
-        Ok(s) => MiaoFfiResult::ok_json(s),
-        Err(e) => MiaoFfiResult::err(MiaoFfiErrorCode::Unknown, format!("JSON 序列化失败: {e}")),
     }
 }

@@ -15,6 +15,9 @@ Item {
     property real frameY: 0
     property real frameW: 0
     property real frameH: 0
+    property int rotationDeg: 0
+    property bool mirrorX: false
+    property bool mirrorY: false
 
     // 归一化裁剪框（相对于 imageFrame）
     property real normX: 0.25
@@ -41,14 +44,33 @@ Item {
         AiMcpController.clearCropSearchResults()
     }
 
+    function mapScreenNormToSource(nx: real, ny: real): var {
+        const rot = ((cropRoot.rotationDeg % 360) + 360) % 360
+        const ox = nx - 0.5
+        const oy = ny - 0.5
+        let rx = ox, ry = oy
+        if (rot === 90) { rx = oy; ry = -ox }
+        else if (rot === 180) { rx = -ox; ry = -oy }
+        else if (rot === 270) { rx = -oy; ry = ox }
+        const ux = Math.max(0.0, Math.min(1.0, (cropRoot.mirrorX ? -rx : rx) + 0.5))
+        const uy = Math.max(0.0, Math.min(1.0, (cropRoot.mirrorY ? -ry : ry) + 0.5))
+        return [ux, uy]
+    }
+
     function triggerSearch(): void {
         if (cropRoot.assetId.length === 0 || !cropRoot.hasSelection) return
+        const p0 = cropRoot.mapScreenNormToSource(cropRoot.normX, cropRoot.normY)
+        const p1 = cropRoot.mapScreenNormToSource(cropRoot.normX + cropRoot.normW, cropRoot.normY + cropRoot.normH)
+        const sx = Math.min(p0[0], p1[0])
+        const sy = Math.min(p0[1], p1[1])
+        const sw = Math.max(0.02, Math.abs(p1[0] - p0[0]))
+        const sh = Math.max(0.02, Math.abs(p1[1] - p0[1]))
         AiMcpController.runCropVisualSearch(
             cropRoot.assetId,
-            cropRoot.normX,
-            cropRoot.normY,
-            cropRoot.normW,
-            cropRoot.normH,
+            sx,
+            sy,
+            Math.min(1.0 - sx, sw),
+            Math.min(1.0 - sy, sh),
             ""
         )
     }

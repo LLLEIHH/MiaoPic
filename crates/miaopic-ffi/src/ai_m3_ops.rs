@@ -14,12 +14,14 @@ use miaopic_ai::{
 use miaopic_core::agent_tools::{execute_tool, PermissionConfig, ToolContext, UiContextSnapshot};
 use miaopic_core::db::ai_audit::ActionSource;
 use miaopic_core::db::comfy_templates::{self, ComfyParamBinding};
-use miaopic_core::db::{lineage, pool};
+use miaopic_core::db::pool;
 use miaopic_core::error::MiaoError;
 use miaopic_core::plugin::register_plugin_ai_bridge;
 
 use crate::ai_mcp_ops::emit_qt_event;
+use crate::clipboard_import::effective_read_only;
 use crate::error::{MiaoFfiErrorCode, MiaoFfiResult};
+use crate::ffi_util::json_ok as ok_json;
 
 /// 将宿主配置目录挂载到 Sidecar 插件 `ai.*` 桥接器，使插件免密钥安全调用宿主模型槽位。
 pub fn install_plugin_ai_bridge(config_dir: PathBuf) {
@@ -60,6 +62,7 @@ pub fn install_plugin_ai_bridge(config_dir: PathBuf) {
                         permissions: &perms,
                         ui_context: &ui,
                         confirm_hook: None,
+                        write_guard: None,
                     };
                     for aid_val in arr.iter().take(4) {
                         if let Some(aid) = aid_val.as_str() {
@@ -108,7 +111,7 @@ struct UpsertComfyPayload {
 }
 
 pub fn comfy_upsert_template_sync(db_path: &Path, read_only: bool, payload_json: &str) -> MiaoFfiResult {
-    if read_only {
+    if effective_read_only(db_path, read_only) {
         return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, "只读素材库禁止保存工作流模板");
     }
     let p: UpsertComfyPayload = match serde_json::from_str(payload_json) {
@@ -133,7 +136,7 @@ pub fn comfy_upsert_template_sync(db_path: &Path, read_only: bool, payload_json:
 }
 
 pub fn comfy_delete_template_sync(db_path: &Path, read_only: bool, template_id: &str) -> MiaoFfiResult {
-    if read_only {
+    if effective_read_only(db_path, read_only) {
         return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, "只读素材库禁止删除模板");
     }
     match pool::with_rw(db_path, |db| comfy_templates::delete_template(db.conn(), template_id)) {
@@ -155,6 +158,7 @@ pub fn generate_image_sync(
     let store = AiConfigStore::in_dir(config_dir);
     let cancel = Arc::new(AtomicBool::new(false));
 
+    let read_only = effective_read_only(db_path, read_only);
     match run_image_generation(&store, db_path, read_only, &req, cancel, |msg| {
         emit_qt_event(
             "ai.task_progress",
@@ -173,17 +177,6 @@ pub fn generate_image_sync(
             );
             ok_json(&serde_json::to_value(outcome).unwrap_or_else(|_| json!({})))
         }
-        Err(e) => MiaoFfiResult::from_core_error(&e),
-    }
-}
-
-pub fn list_lineage_sync(db_path: &Path, asset_id: &str) -> MiaoFfiResult {
-    match pool::with_ro(db_path, |db| {
-        let parents = lineage::list_parents(db.conn(), asset_id)?;
-        let children = lineage::list_children(db.conn(), asset_id)?;
-        Ok(json!({ "assetId": asset_id, "parents": parents, "children": children }))
-    }) {
-        Ok(v) => ok_json(&v),
         Err(e) => MiaoFfiResult::from_core_error(&e),
     }
 }
@@ -239,14 +232,7 @@ pub fn ext_mcp_delete_server_sync(config_dir: &Path, server_id: &str) -> MiaoFfi
 pub fn ext_mcp_test_server_sync(config_dir: &Path, server_id: &str) -> MiaoFfiResult {
     let store = AiConfigStore::in_dir(config_dir);
     match test_external_mcp_server(&store, server_id) {
-        Ok(res) => ok_json(&serde_json::to_value(res).unwrap_or_else(|_| json!({}))),
+        Ok(res) => ok_json(&res),
         Err(e) => MiaoFfiResult::from_core_error(&e),
-    }
-}
-
-fn ok_json(v: &Value) -> MiaoFfiResult {
-    match serde_json::to_string(v) {
-        Ok(s) => MiaoFfiResult::ok_json(s),
-        Err(e) => MiaoFfiResult::err(MiaoFfiErrorCode::Unknown, format!("JSON 序列化失败: {e}")),
     }
 }

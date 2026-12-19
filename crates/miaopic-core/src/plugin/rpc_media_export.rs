@@ -97,14 +97,22 @@ pub(super) fn handle_media_export_image(ctx: &HostRpcContext<'_>, req: &RpcReque
                 return Err(RpcResponse::err(req.id, RPC_ERR_INVALID_PARAMS, "禁止向素材库数据库文件写入导出图像"));
             }
             let roots = list_library_root_paths(db_path);
+            let output_in_library = is_path_within_any_root(&output_path, &roots);
             let touches_existing_library_asset =
-                (is_path_within_any_root(&output_path, &roots) && output_path.exists())
+                (output_in_library && output_path.exists())
                     || (p.overwrite_original && is_path_within_any_root(&src_path, &roots));
-            if touches_existing_library_asset {
+            if output_in_library || touches_existing_library_asset {
                 if ctx.read_only {
-                    return Err(RpcResponse::err(req.id, RPC_ERR_READ_ONLY, "当前素材库处于只读模式，禁止修改或覆盖库内原图文件"));
+                    return Err(RpcResponse::err(req.id, RPC_ERR_READ_ONLY, "当前素材库处于只读模式，禁止向库目录写入或修改原图文件"));
                 }
                 require_perm(ctx, req.id, "library:write")?;
+                if !touches_existing_library_asset {
+                    return Err(RpcResponse::err(
+                        req.id,
+                        RPC_ERR_INVALID_PARAMS,
+                        "禁止通过导出在素材库根目录内新建未追踪文件，请导出至库外路径",
+                    ));
+                }
                 if !(p.overwrite_original && p.overwrite_confirmed) {
                     return Err(RpcResponse::err(
                         req.id,

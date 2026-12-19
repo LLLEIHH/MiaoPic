@@ -73,8 +73,6 @@ Item {
         return rows
     }
 
-    function extraMetaRows(): var { return inspectorRoot.cachedExtraMetaRows }
-
     implicitWidth: Theme.inspectorWidth
     width: Theme.inspectorWidth
     visible: inspectorRoot.usingExternalReveal
@@ -89,7 +87,7 @@ Item {
             : (inspectorRoot.open ? 0 : 28)
         Behavior on x { enabled: !inspectorRoot.usingExternalReveal; NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutCubic } }
     }
-    Behavior on opacity { enabled: !inspectorRoot.usingExternalReveal; NumberAnimation { duration: Theme.animFast } }
+    Behavior on opacity { enabled: !inspectorRoot.usingExternalReveal; NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
 
     // 纯色实体圆角悬浮底板（高可读精密底板，配柔和顶部微光边与 1px 玻璃界线）
     Rectangle {
@@ -167,7 +165,7 @@ Item {
                     implicitWidth: previewHintLbl.implicitWidth + 12; implicitHeight: 20; radius: Theme.radiusXs
                     color: Theme.glassBadge; border.width: 1; border.color: Theme.borderHud
                     opacity: (previewMouse.containsMouse && inspectorRoot.resolvedThumb.length > 0) ? 1.0 : 0.0
-                    Behavior on opacity { NumberAnimation { duration: Theme.animMicro } }
+                    Behavior on opacity { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic } }
                     MText { id: previewHintLbl; anchors.centerIn: parent; text: "点击大图预览"; color: Theme.textPrimary; fontSize: Theme.fontSizeXs }
                 }
                 MouseArea {

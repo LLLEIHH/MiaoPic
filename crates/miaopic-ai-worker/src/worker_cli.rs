@@ -8,7 +8,7 @@
 
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -315,19 +315,38 @@ pub fn run_from_env() -> i32 {
     let tier_dir = cfg.models_dir.join(&cfg.tier);
     let mut cache = InferenceCache::new(&tier_dir, &cfg.tier);
     let last_active = Arc::new(AtomicU64::new(now_epoch_secs()));
+    let in_flight = Arc::new(AtomicUsize::new(0));
 
-    // 空闲看门狗线程：连续无请求超过 idle_secs 自动退出，OS 100% 回收显存与内存
+    // 空闲看门狗线程：连续无请求且无在途推理超过 idle_secs 自动退出，OS 100% 回收显存与内存
     let idle_limit = cfg.idle_secs;
     let watchdog_active = Arc::clone(&last_active);
+    let watchdog_inflight = Arc::clone(&in_flight);
     thread::spawn(move || loop {
         thread::sleep(Duration::from_secs(1));
-        let last = watchdog_active.load(Ordering::Relaxed);
+        if watchdog_inflight.load(Ordering::Acquire) > 0 {
+            continue;
+        }
+        let last = watchdog_active.load(Ordering::Acquire);
         let elapsed = now_epoch_secs().saturating_sub(last);
-        if elapsed >= idle_limit {
+        if elapsed >= idle_limit && watchdog_inflight.load(Ordering::Acquire) == 0 {
             eprintln!("[miaopic-ai-worker] 空闲超过 {idle_limit}s，自动退出以 100% 释放显存");
             std::process::exit(0);
         }
     });
+
+    struct InFlightGuard<'a> {
+        counter: &'a AtomicUsize,
+        last_active: &'a AtomicU64,
+        track_activity: bool,
+    }
+    impl Drop for InFlightGuard<'_> {
+        fn drop(&mut self) {
+            if self.track_activity {
+                self.last_active.store(now_epoch_secs(), Ordering::Release);
+            }
+            self.counter.fetch_sub(1, Ordering::Release);
+        }
+    }
 
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -341,7 +360,6 @@ pub fn run_from_env() -> i32 {
         if trimmed.is_empty() {
             continue;
         }
-        last_active.store(now_epoch_secs(), Ordering::Relaxed);
 
         let req: RpcRequest = match serde_json::from_str(trimmed) {
             Ok(r) => r,
@@ -358,8 +376,21 @@ pub fn run_from_env() -> i32 {
             }
         };
 
+        let is_health = req.method.eq_ignore_ascii_case("health");
         let should_exit = req.method.eq_ignore_ascii_case("shutdown");
+        // health 轮询不刷新空闲计时器，避免 UI 状态刷新永久阻止显存释放；
+        // 所有请求期间均抬高 in_flight，严禁看门狗在推理或首次模型加载中途强退
+        if !is_health {
+            last_active.store(now_epoch_secs(), Ordering::Release);
+        }
+        in_flight.fetch_add(1, Ordering::AcqRel);
+        let _guard = InFlightGuard {
+            counter: &in_flight,
+            last_active: &last_active,
+            track_activity: !is_health,
+        };
         let resp = handle_request(&req, &cfg, &probe, &mut cache, started_at, &last_active);
+        drop(_guard);
         let _ = writeln!(out, "{}", serde_json::to_string(&resp).unwrap_or_default());
         let _ = out.flush();
 
@@ -393,7 +424,8 @@ fn handle_request(
 ) -> RpcResponse {
     match req.method.as_str() {
         "health" => {
-            let idle_elapsed = now_epoch_secs().saturating_sub(last_active.load(Ordering::Relaxed));
+            let idle_elapsed = now_epoch_secs().saturating_sub(last_active.load(Ordering::Acquire));
+            let idle_remaining = cfg.idle_secs.saturating_sub(idle_elapsed);
             RpcResponse {
                 id: req.id,
                 ok: true,
@@ -411,6 +443,7 @@ fn handle_request(
                     "ocrModelReady": probe.ocr_model_ready,
                     "uptimeSecs": started_at.elapsed().as_secs(),
                     "idleSecs": idle_elapsed,
+                    "idleRemainingSecs": idle_remaining,
                     "idleLimitSecs": cfg.idle_secs,
                 })),
                 error: None,

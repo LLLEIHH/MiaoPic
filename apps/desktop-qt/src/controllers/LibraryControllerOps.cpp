@@ -387,6 +387,41 @@ QString LibraryController::cardSubtitleForIndex(uint32_t itemIndex) const {
     return extUp;
 }
 
+void LibraryController::fillCardSnapshot(uint32_t itemIndex, MasonryCardSnapshot& out) const {
+    if (itemIndex >= m_assets.size()) {
+        out = {};
+        return;
+    }
+    const AssetCardRecord& rec = m_assets[itemIndex];
+    const QString extUp = rec.ext.toUpper();
+    out.thumbnailUrl = rec.isOffline ? QString()
+                                     : QStringLiteral("image://miaopic-thumb/asset/%1?rev=%2")
+                                           .arg(rec.id)
+                                           .arg(m_mediaRevision);
+    out.title = rec.fileName;
+    if (rec.isOffline) {
+        out.subtitle = QStringLiteral("离线卷 · %1").arg(extUp);
+    } else if (rec.naturalWidth > 0 && rec.naturalHeight > 0) {
+        out.subtitle =
+            QStringLiteral("%1×%2 · %3").arg(rec.naturalWidth).arg(rec.naturalHeight).arg(extUp);
+    } else {
+        out.subtitle = extUp;
+    }
+    out.offline = rec.isOffline;
+    out.assetId = rec.id;
+    out.hdrType = rec.hdrType;
+    out.colorBadge = rec.colorBadge;
+    out.rating = rec.rating;
+    out.ext = extUp;
+    out.colors = rec.topColors;
+    out.thumbRevision = rec.thumbRevision;
+    out.naturalWidth = rec.naturalWidth;
+    out.naturalHeight = rec.naturalHeight;
+    out.stackId = rec.stackId;
+    out.stackCount = rec.stackCount;
+    out.provenance = rec.provenanceType;
+}
+
 void LibraryController::handleThumbUpgraded(const QString& assetKey, int /*bucket*/,
                                             const QString& /*tier*/) {
     static const QString kPrefix = QStringLiteral("asset/");

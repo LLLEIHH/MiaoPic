@@ -18,7 +18,25 @@
 
 namespace miaopic {
 
-AiMcpController::AiMcpController(QObject* parent) : QObject(parent) {}
+AiMcpController::AiMcpController(QObject* parent) : QObject(parent) {
+    m_uiContextSyncTimer.setSingleShot(true);
+    m_uiContextSyncTimer.setInterval(80);
+    connect(&m_uiContextSyncTimer, &QTimer::timeout, this, [this]() { pushUiContextToRust(false); });
+
+    m_lazyLibraryRefreshTimer.setSingleShot(true);
+    m_lazyLibraryRefreshTimer.setInterval(240);
+    connect(&m_lazyLibraryRefreshTimer, &QTimer::timeout, this, [this]() {
+        if (!m_library || !m_library->libraryOpen()) return;
+        refreshBatches();
+        refreshChatSessions();
+        refreshSemanticStats();
+        refreshComfyTemplates();
+        refreshLocalAiStatus();
+        refreshSuggestedTags();
+        refreshReferencePacks();
+        refreshWatchInboxes();
+    });
+}
 
 AiMcpController::~AiMcpController() {
     shutdown();
@@ -48,34 +66,48 @@ void AiMcpController::initialize(EngineController* engineCtrl, LibraryController
 
     if (m_library) {
         connect(m_library, &LibraryController::libraryStateChanged, this, [this]() {
-            pushUiContextToRust();
-            refreshBatches();
-            refreshChatSessions();
-            refreshSemanticStats();
-            refreshComfyTemplates();
-            refreshLocalAiStatus();
+            scheduleUiContextSync(true);
+            const uint64_t epoch = m_library->libraryEpoch();
+            const QString dbPath = m_library->libraryOpen() ? m_library->currentDbPath() : QString();
+            if (epoch == m_lastRefreshedLibEpoch && dbPath == m_lastRefreshedDbPath) {
+                return;
+            }
+            m_lastRefreshedLibEpoch = epoch;
+            m_lastRefreshedDbPath = dbPath;
+            resetLibraryScopedState();
+            if (!m_library->libraryOpen()) {
+                m_lazyLibraryRefreshTimer.stop();
+                refreshBatches();
+                refreshProposals();
+                return;
+            }
+            // 开库时仅立即拉取高优先角标与监听激活，其余次级面板延后 240ms 错峰加载，避免开库 22-FFI 风暴阻塞首屏
             refreshProposals();
-            refreshSuggestedTags();
-            refreshReferencePacks();
-            refreshWatchInboxes();
             reloadWatchInboxes();
+            m_lazyLibraryRefreshTimer.start();
         });
         connect(m_library, &LibraryController::filterChanged, this,
-                &AiMcpController::pushUiContextToRust);
+                [this]() { scheduleUiContextSync(false); });
     }
     if (m_board) {
         connect(m_board, &BoardController::boardStateChanged, this,
-                &AiMcpController::pushUiContextToRust);
+                [this]() { scheduleUiContextSync(false); });
         connect(m_board, &BoardController::selectionChanged, this,
-                &AiMcpController::pushUiContextToRust);
+                [this]() { scheduleUiContextSync(false); });
     }
 
-    miaopic_ai_register_event_listener(&AiMcpController::onRustEvent, static_cast<void*>(this));
+    m_rustEventHandle.bind(this);
+    miaopic_ai_register_event_listener(&AiMcpController::onRustEvent,
+                                       m_rustEventHandle.asUserData());
     loadConfig();
-    pushUiContextToRust();
+    pushUiContextToRust(true);
 }
 
 void AiMcpController::shutdown() {
+    m_uiContextSyncTimer.stop();
+    m_lazyLibraryRefreshTimer.stop();
+    if (m_uiContextSeq) m_uiContextSeq->fetch_add(1, std::memory_order_acq_rel);
+    m_rustEventHandle.invalidate();
     miaopic_ai_register_event_listener(nullptr, nullptr);
     if (m_confirmOpen) {
         resolveConfirm(false);
@@ -339,12 +371,12 @@ void AiMcpController::startMcpServer() {
             if (!tok.isEmpty()) m_mcpToken = tok;
             m_ingestEndpointBase = QStringLiteral("http://127.0.0.1:%1").arg(m_mcpPort);
             emit mcpStateChanged();
-            pushUiContextToRust();
+            scheduleUiContextSync(true);
             showToast(QStringLiteral("MCP 服务已启动：%1").arg(m_mcpEndpoint),
                       QStringLiteral("ok"));
         },
         dirUtf8.constData(), FfiAsync::cStrOrNull(dbUtf8), ro, &AiMcpController::onRustEvent,
-        static_cast<void*>(this));
+        m_rustEventHandle.asUserData());
 }
 
 void AiMcpController::stopMcpServer() {
@@ -444,14 +476,36 @@ void AiMcpController::copyStdioMcpConfig() {
 
 void AiMcpController::syncUiSelection(const QString& activeView,
                                       const QStringList& selectedAssetIds) {
+    if (m_activeView == activeView && m_selectedAssetIds == selectedAssetIds) return;
     m_activeView = activeView;
     m_selectedAssetIds = selectedAssetIds;
-    pushUiContextToRust();
+    scheduleUiContextSync(false);
 }
 
-void AiMcpController::pushUiContextToRust() {
+void AiMcpController::scheduleUiContextSync(bool forceImmediate) {
+    const QString libKey = (m_library && m_library->libraryOpen())
+                               ? (m_library->currentDbPath() + QLatin1Char('|') +
+                                  (m_library->readOnly() ? QLatin1Char('1') : QLatin1Char('0')))
+                               : QString();
+    const bool libChanged = (libKey != m_lastSyncedLibKey);
+    // MCP 未运行时跳过纯选区/视图同步（零 FFI、零 JSON 序列化），仅在库切换或显式强刷时同步
+    if (!forceImmediate && !libChanged && !m_mcpRunning) {
+        return;
+    }
+    if (forceImmediate || libChanged) {
+        m_uiContextSyncTimer.stop();
+        pushUiContextToRust(false);
+    } else {
+        m_uiContextSyncTimer.start();
+    }
+}
+
+void AiMcpController::pushUiContextToRust(bool synchronous) {
     QJsonObject payload;
+    QString libKey;
     if (m_library && m_library->libraryOpen()) {
+        libKey = m_library->currentDbPath() + QLatin1Char('|') +
+                 (m_library->readOnly() ? QLatin1Char('1') : QLatin1Char('0'));
         payload.insert(QStringLiteral("dbPath"), m_library->currentDbPath());
         payload.insert(QStringLiteral("libraryName"), m_library->libraryName());
         payload.insert(QStringLiteral("readOnly"), m_library->readOnly());
@@ -461,6 +515,7 @@ void AiMcpController::pushUiContextToRust() {
         payload.insert(QStringLiteral("dbPath"), QJsonValue::Null);
         payload.insert(QStringLiteral("readOnly"), false);
     }
+    m_lastSyncedLibKey = libKey;
 
     QString view = m_activeView;
     if (m_board && m_board->boardOpen()) {
@@ -477,8 +532,76 @@ void AiMcpController::pushUiContextToRust() {
                    QJsonArray::fromStringList(m_selectedAssetIds));
 
     const QByteArray utf8 = JsonUtil::toCompact(payload);
-    const FfiCallResult res = FfiCallResult::takeRaw(miaopic_mcp_sync_ui_context(utf8.constData()));
-    Q_UNUSED(res);
+    const auto seqPtr = m_uiContextSeq;
+    const uint64_t seq = seqPtr ? (seqPtr->fetch_add(1, std::memory_order_acq_rel) + 1) : 1;
+    if (synchronous) {
+        const FfiCallResult res = FfiCallResult::takeRaw(miaopic_mcp_sync_ui_context(utf8.constData()));
+        Q_UNUSED(res);
+        return;
+    }
+    // 移出 GUI 主线程异步提交，通过 shared_ptr<atomic> 丢弃陈旧快照且避免裸 this 悬垂（B#9）
+    UiAsync::runOnPool(
+        nullptr, this,
+        [seqPtr, utf8, seq]() -> bool {
+            if (seqPtr && seqPtr->load(std::memory_order_acquire) != seq) return false;
+            const FfiCallResult res =
+                FfiCallResult::takeRaw(miaopic_mcp_sync_ui_context(utf8.constData()));
+            Q_UNUSED(res);
+            return true;
+        },
+        [](bool) {});
+}
+
+uint64_t AiMcpController::currentLibraryEpoch() const noexcept {
+    return m_library ? m_library->libraryEpoch() : 0;
+}
+
+void AiMcpController::resetLibraryScopedState() {
+    m_chatBusy = false;
+    m_chatStatusText.clear();
+    m_chatSessions.clear();
+    m_activeSessionId.clear();
+    m_chatMessages.clear();
+    m_nlSearching = false;
+    m_lastNlSearch.clear();
+    m_semanticStats.clear();
+    m_generatingImage = false;
+    m_stackDrawerOpen = false;
+    m_activeStackDetail.clear();
+    m_aiMetaRescanning = false;
+    m_cropSearching = false;
+    m_cropSearchHits.clear();
+    m_cropSearchTotalIndexed = 0;
+    m_vectorStats.clear();
+    m_pendingProposals.clear();
+    m_pendingProposalCount = 0;
+    m_diffPreviewOpen = false;
+    m_activeProposal.clear();
+    m_suggestedTags.clear();
+    m_suggestedTagCount = 0;
+    m_cullingScanning = false;
+    m_cullingClusters.clear();
+    m_cullingReport.clear();
+    m_referencePacks.clear();
+    m_activeReferencePack.clear();
+    m_comfyTemplates.clear();
+    m_watchInboxes.clear();
+    m_watchInboxStatuses.clear();
+    emit chatStateChanged();
+    emit chatBusyChanged();
+    emit semanticStatsChanged();
+    emit nlSearchChanged();
+    emit comfyChanged();
+    emit genStateChanged();
+    emit stackDrawerChanged();
+    emit aiMetaRescanChanged();
+    emit localAiStateChanged();
+    emit cropSearchChanged();
+    emit proposalsChanged();
+    emit suggestedTagsChanged();
+    emit cullingChanged();
+    emit referencePacksChanged();
+    emit watchInboxesChanged();
 }
 
 void AiMcpController::refreshBatches() {
@@ -489,7 +612,7 @@ void AiMcpController::refreshBatches() {
         return;
     }
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_list_batches_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) return;
@@ -508,7 +631,7 @@ void AiMcpController::undoBatch(const QString& batchId) {
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray bidUtf8 = batchId.toUtf8();
     const bool ro = m_library->readOnly();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_undo_batch_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) {
@@ -536,14 +659,18 @@ void AiMcpController::resolveConfirm(bool approved) {
     emit confirmChanged();
 }
 
-void AiMcpController::onRustEvent(const char* eventType, const char* payloadJson, void* userData) {
-    auto* self = static_cast<AiMcpController*>(userData);
-    if (!self || !eventType || !payloadJson) return;
-    const QString ev = QString::fromUtf8(eventType);
-    const QByteArray payload(payloadJson);
-    QMetaObject::invokeMethod(
-        self, [self, ev, payload]() { self->handleRustEventOnGuiThread(ev, payload); },
-        Qt::QueuedConnection);
+void AiMcpController::onRustEvent(const char* eventType, const char* payloadJson,
+                                  void* userData) noexcept {
+    try {
+        if (!userData || !eventType || !payloadJson) return;
+        const QString ev = QString::fromUtf8(eventType);
+        const QByteArray payload(payloadJson);
+        SafeEventHandle::postToGui<AiMcpController>(
+            userData,
+            [ev, payload](AiMcpController* self) { self->handleRustEventOnGuiThread(ev, payload); });
+    } catch (...) {
+        // 严禁 C++ 异常跨越 extern "C" 回调边界传播至 Rust 线程
+    }
 }
 
 void AiMcpController::handleRustEventOnGuiThread(const QString& eventType,
@@ -609,6 +736,9 @@ void AiMcpController::handleRustEventOnGuiThread(const QString& eventType,
         m_aiTaskDone = obj.value(QStringLiteral("done")).toInt(0);
         m_aiTaskTotal = obj.value(QStringLiteral("total")).toInt(0);
         m_aiTaskCurrentItem = obj.value(QStringLiteral("item")).toString();
+        if (m_aiTaskCurrentItem.isEmpty()) {
+            m_aiTaskCurrentItem = obj.value(QStringLiteral("currentItem")).toString();
+        }
         emit aiTaskChanged();
     }
 }

@@ -130,7 +130,7 @@ pub fn meta_set_batch(
     }
 
     let ts = now_ms();
-    let tx = conn.transaction()?;
+    let tx = conn.savepoint()?;
     let mut count = 0u32;
     {
         let mut stmt = tx.prepare(
@@ -195,7 +195,7 @@ pub fn meta_delete_for_asset(
 ) -> MiaoResult<u32> {
     let pid = validate_key(plugin_id, "plugin_id")?;
     let aid = validate_key(asset_id, "asset_id")?;
-    let tx = conn.transaction()?;
+    let tx = conn.savepoint()?;
     let deleted = match meta_keys {
         Some(keys) if !keys.is_empty() => {
             let mut total = 0u32;
@@ -221,7 +221,7 @@ pub fn meta_delete_for_asset(
 /// 插件卸载清理钩子：单事务清除指定插件的全部 KV 与素材扩展元数据。
 pub fn cleanup_plugin_data(conn: &mut Connection, plugin_id: &str) -> MiaoResult<PluginCleanupReport> {
     let pid = validate_key(plugin_id, "plugin_id")?;
-    let tx = conn.transaction()?;
+    let tx = conn.savepoint()?;
     let kv_deleted = tx.execute("DELETE FROM plugin_kv WHERE plugin_id = ?1", params![pid])? as u32;
     let meta_deleted =
         tx.execute("DELETE FROM plugin_asset_meta WHERE plugin_id = ?1", params![pid])? as u32;

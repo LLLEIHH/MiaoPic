@@ -1,11 +1,14 @@
 //! 基于 `moxcms` 的高性能像素色彩变换、OkLCh 保色相色域软膝压缩与 1 LSB TPDF 防断层抖动。
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, OnceLock};
 
 use moxcms::{
     BarycentricWeightScale, ColorProfile, DataColorSpace, InterpolationMethod, Layout, Oklab,
-    RenderingIntent, Rgb, Transform16BitExecutor, Transform8BitExecutor, TransformOptions,
+    RenderingIntent, Rgb, Transform16BitExecutor, Transform8BitExecutor, TransformExecutor,
+    TransformOptions,
 };
+use parking_lot::Mutex;
 use rayon::prelude::*;
 
 use crate::media::hdr::math::linear_to_srgb;
@@ -84,7 +87,77 @@ pub fn is_wide_gamut_rgb_profile(prof: &ColorProfile) -> bool {
     false
 }
 
-/// 原地将非预乘 RGBA8 像素从内嵌 RGB ICC 转换至 `8-bit sRGB`（原生 sRGB 恒等直通，广色域启用 OkLCh 软膝收敛）。
+enum CachedRgbIccTransform {
+    WideOklch(Arc<dyn TransformExecutor<f32> + Send + Sync>),
+    DirectSrgb8(Arc<Transform8BitExecutor>),
+    Invalid,
+}
+
+struct RgbIccTransformCache {
+    order: VecDeque<([u8; 32], Arc<CachedRgbIccTransform>)>,
+}
+
+fn rgb_icc_transform_cache() -> &'static Mutex<RgbIccTransformCache> {
+    static CACHE: OnceLock<Mutex<RgbIccTransformCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(RgbIccTransformCache { order: VecDeque::with_capacity(64) }))
+}
+
+fn resolve_cached_rgb_icc_transform(icc_bytes: &[u8]) -> Arc<CachedRgbIccTransform> {
+    let key = *blake3::hash(icc_bytes).as_bytes();
+    {
+        let mut cache = rgb_icc_transform_cache().lock();
+        if let Some(pos) = cache.order.iter().position(|(k, _)| *k == key) {
+            let entry = cache.order.remove(pos).unwrap();
+            let val = Arc::clone(&entry.1);
+            cache.order.push_back(entry);
+            return val;
+        }
+    }
+    let computed = Arc::new(build_rgb_icc_transform(icc_bytes));
+    let mut cache = rgb_icc_transform_cache().lock();
+    if let Some(pos) = cache.order.iter().position(|(k, _)| *k == key) {
+        let entry = cache.order.remove(pos).unwrap();
+        let val = Arc::clone(&entry.1);
+        cache.order.push_back(entry);
+        return val;
+    }
+    if cache.order.len() >= 64 {
+        cache.order.pop_front();
+    }
+    cache.order.push_back((key, Arc::clone(&computed)));
+    computed
+}
+
+fn build_rgb_icc_transform(icc_bytes: &[u8]) -> CachedRgbIccTransform {
+    let Ok(src_prof) = ColorProfile::new_from_slice(icc_bytes) else {
+        return CachedRgbIccTransform::Invalid;
+    };
+    if src_prof.color_space != DataColorSpace::Rgb {
+        return CachedRgbIccTransform::Invalid;
+    }
+    let core = ColorCore::global();
+    if src_prof.is_matrix_shaper() && is_wide_gamut_rgb_profile(&src_prof) {
+        if let Ok(t) = src_prof.create_transform_f32(
+            Layout::Rgb,
+            core.linear_srgb_profile(),
+            Layout::Rgb,
+            rgb_transform_options(true),
+        ) {
+            return CachedRgbIccTransform::WideOklch(t);
+        }
+    }
+    match src_prof.create_transform_8bit(
+        Layout::Rgba,
+        core.srgb_profile(),
+        Layout::Rgba,
+        rgb_transform_options(false),
+    ) {
+        Ok(t) => CachedRgbIccTransform::DirectSrgb8(t),
+        Err(_) => CachedRgbIccTransform::Invalid,
+    }
+}
+
+/// 原地将非预乘 RGBA8 像素从内嵌 RGB ICC 转换至 `8-bit sRGB`（64 项内容哈希 LRU 缓存 `moxcms` 变换，原生 sRGB 恒等直通，广色域启用 OkLCh 软膝收敛）。
 ///
 /// 返回 `true` 表示确实执行了色彩变换，`false` 表示恒等跳过或非 RGB ICC。
 pub fn convert_rgba8_icc_to_srgb8_inplace(rgba: &mut [u8], icc_bytes: &[u8]) -> bool {
@@ -95,44 +168,18 @@ pub fn convert_rgba8_icc_to_srgb8_inplace(rgba: &mut [u8], icc_bytes: &[u8]) -> 
     {
         return false;
     }
-    let Ok(src_prof) = ColorProfile::new_from_slice(icc_bytes) else {
-        return false;
-    };
-    if src_prof.color_space != DataColorSpace::Rgb {
-        return false;
+    match resolve_cached_rgb_icc_transform(icc_bytes).as_ref() {
+        CachedRgbIccTransform::WideOklch(t) => convert_wide_rgb8_via_oklch_exec_inplace(t.as_ref(), rgba),
+        CachedRgbIccTransform::DirectSrgb8(t) => apply_rgba8_executor_inplace(t, rgba),
+        CachedRgbIccTransform::Invalid => false,
     }
-
-    // 广色域矩阵型 RGB（P3 / Adobe RGB / Rec.2020）经线性 sRGB + OkLCh 彩度软膝压缩避免霓虹色硬裁切
-    if src_prof.is_matrix_shaper()
-        && is_wide_gamut_rgb_profile(&src_prof)
-        && convert_wide_rgb8_via_oklch_inplace(&src_prof, rgba)
-    {
-        return true;
-    }
-
-    let core = ColorCore::global();
-    let Ok(transform) = src_prof.create_transform_8bit(
-        Layout::Rgba,
-        core.srgb_profile(),
-        Layout::Rgba,
-        rgb_transform_options(false),
-    ) else {
-        return false;
-    };
-    apply_rgba8_executor_inplace(&transform, rgba)
 }
 
-/// 将广色域非预乘 RGBA8 通过 `moxcms` 线性 sRGB 扩展域 + OkLCh 保色相彩度软膝收敛为 `sRGB8`。
-fn convert_wide_rgb8_via_oklch_inplace(src_prof: &ColorProfile, rgba: &mut [u8]) -> bool {
-    let linear_srgb = ColorCore::global().linear_srgb_profile();
-    let Ok(transform) = src_prof.create_transform_f32(
-        Layout::Rgb,
-        linear_srgb,
-        Layout::Rgb,
-        rgb_transform_options(true),
-    ) else {
-        return false;
-    };
+/// 将广色域非预乘 RGBA8 通过已缓存的 `moxcms` 线性 sRGB 扩展域变换 + OkLCh 保色相彩度软膝收敛为 `sRGB8`。
+fn convert_wide_rgb8_via_oklch_exec_inplace(
+    transform: &(dyn TransformExecutor<f32> + Send + Sync),
+    rgba: &mut [u8],
+) -> bool {
 
     let n = rgba.len() / 4;
     let process_chunk = |chunk: &mut [u8], src_f32: &mut Vec<f32>, dst_f32: &mut Vec<f32>| -> Result<(), ()> {
@@ -386,28 +433,6 @@ fn try_run_cmyk_transform_16bit(
     Ok(out)
 }
 
-/// 供 PSD / TIFF 复用的并行 CMYK8 → sRGB RGBA8 分块转换器。
-pub fn run_cmyk_transform_8bit(
-    transform: &Arc<Transform8BitExecutor>,
-    cmyk: &[u8],
-    pixel_count: usize,
-    alpha_at: impl Fn(usize) -> u8 + Sync,
-) -> Vec<u8> {
-    try_run_cmyk_transform_8bit(transform, cmyk, pixel_count, alpha_at)
-        .unwrap_or_else(|_| vec![0u8; pixel_count * 4])
-}
-
-/// 供 PSD / TIFF 复用的并行 CMYK16 → sRGB RGBA8 分块转换器。
-pub fn run_cmyk_transform_16bit(
-    transform: &Arc<Transform16BitExecutor>,
-    cmyk16: &[u16],
-    pixel_count: usize,
-    alpha_at: impl Fn(usize) -> u8 + Sync,
-) -> Vec<u8> {
-    try_run_cmyk_transform_16bit(transform, cmyk16, pixel_count, alpha_at)
-        .unwrap_or_else(|_| vec![0u8; pixel_count * 4])
-}
-
 /// 将 16-bit 交错 RGB（本机字节序 `u16`）经内嵌 ICC 转 `sRGB RGBA8`（sRGB 恒等或无 ICC 直接量化）。
 pub fn convert_rgb16_to_srgb8(
     rgb16: &[u16],
@@ -458,14 +483,17 @@ pub fn convert_rgb16_to_srgb8(
             run(0, rgb16, &mut out, &mut tmp)?;
         }
     } else if pixel_count >= PAR_PIXEL_THRESHOLD {
-        out.par_chunks_exact_mut(4)
-            .zip(rgb16.par_chunks_exact(3))
+        out.par_chunks_mut(CHUNK_PX * 4)
+            .zip(rgb16.par_chunks(CHUNK_PX * 3))
             .enumerate()
-            .for_each(|(i, (px, rgb))| {
-                px[0] = ((u32::from(rgb[0]) * 255 + 32_768) / 65_535) as u8;
-                px[1] = ((u32::from(rgb[1]) * 255 + 32_768) / 65_535) as u8;
-                px[2] = ((u32::from(rgb[2]) * 255 + 32_768) / 65_535) as u8;
-                px[3] = alpha_at(i);
+            .for_each(|(ci, (dst_chunk, src_chunk))| {
+                let base_i = ci * CHUNK_PX;
+                for (li, (px, rgb)) in dst_chunk.chunks_exact_mut(4).zip(src_chunk.chunks_exact(3)).enumerate() {
+                    px[0] = ((u32::from(rgb[0]) * 255 + 32_768) / 65_535) as u8;
+                    px[1] = ((u32::from(rgb[1]) * 255 + 32_768) / 65_535) as u8;
+                    px[2] = ((u32::from(rgb[2]) * 255 + 32_768) / 65_535) as u8;
+                    px[3] = alpha_at(base_i + li);
+                }
             });
     } else {
         for (i, (px, rgb)) in out.chunks_exact_mut(4).zip(rgb16.chunks_exact(3)).enumerate() {

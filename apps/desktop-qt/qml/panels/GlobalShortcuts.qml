@@ -49,8 +49,8 @@ Item {
         onActivated: scRoot.openCommandPalette()
     }
     Shortcut { sequence: ShortcutRegistry.seqCommandPaletteAlt; enabled: scRoot.baseOk && !scRoot.lightboxOpen; onActivated: scRoot.openCommandPalette() }
-    Shortcut { sequence: ShortcutRegistry.seqNavBack; enabled: !scRoot.anyModalOpen && !scRoot.lightboxOpen && scRoot.pageIndex === 0; onActivated: LibraryController.goBack() }
-    Shortcut { sequence: ShortcutRegistry.seqNavForward; enabled: !scRoot.anyModalOpen && !scRoot.lightboxOpen && scRoot.pageIndex === 0; onActivated: LibraryController.goForward() }
+    Shortcut { sequence: ShortcutRegistry.seqNavBack; enabled: scRoot.galleryOk; onActivated: LibraryController.goBack() }
+    Shortcut { sequence: ShortcutRegistry.seqNavForward; enabled: scRoot.galleryOk; onActivated: LibraryController.goForward() }
     Shortcut { sequence: ShortcutRegistry.seqToggleTheme; enabled: scRoot.baseOk && !scRoot.boardOk; onActivated: Theme.toggleTheme() }
     Shortcut {
         sequence: ShortcutRegistry.seqSearchFocus
@@ -163,26 +163,12 @@ Item {
     Shortcut { sequence: ShortcutRegistry.seqLightboxSlideshow; enabled: scRoot.lightboxOk; onActivated: scRoot.lightboxCall("toggleSlideshow") }
     Shortcut { sequence: ShortcutRegistry.seqLightboxLockZoom; enabled: scRoot.lightboxOk; onActivated: scRoot.lightboxToggle("lockZoom") }
 
-    // ---- 4. 自由白板（独立 "board" 作用域，全部受 ShortcutRegistry 托管） ----
-    Shortcut { sequence: ShortcutRegistry.seqBoardUndo; enabled: scRoot.boardOk; onActivated: BoardController.undo() }
-    Shortcut { sequence: ShortcutRegistry.seqBoardRedo; enabled: scRoot.boardOk; onActivated: BoardController.redo() }
-    Shortcut { sequence: ShortcutRegistry.seqBoardRedoAlt; enabled: scRoot.boardOk; onActivated: BoardController.redo() }
-    Shortcut { sequence: ShortcutRegistry.seqBoardClone; enabled: scRoot.boardOk && !LibraryController.readOnly; onActivated: scRoot.boardAction("clone") }
-    Shortcut { sequence: ShortcutRegistry.seqBoardWrapFrame; enabled: scRoot.boardOk && !LibraryController.readOnly; onActivated: scRoot.boardAction("wrapFrame") }
-    Shortcut { sequence: ShortcutRegistry.seqBoardUngroupFrame; enabled: scRoot.boardOk && !LibraryController.readOnly; onActivated: scRoot.boardAction("ungroupFrame") }
-    Shortcut { sequence: ShortcutRegistry.seqBoardToggleLock; enabled: scRoot.boardOk && !LibraryController.readOnly; onActivated: scRoot.boardAction("toggleLock") }
-    Shortcut { sequence: ShortcutRegistry.seqBoardLayerUp; enabled: scRoot.boardOk && BoardController.selectedCount > 0 && !LibraryController.readOnly; onActivated: scRoot.boardAction("layerUp") }
-    Shortcut { sequence: ShortcutRegistry.seqBoardLayerDown; enabled: scRoot.boardOk && BoardController.selectedCount > 0 && !LibraryController.readOnly; onActivated: scRoot.boardAction("layerDown") }
-    Shortcut { sequence: ShortcutRegistry.seqBoardEditText; enabled: scRoot.boardOk && BoardController.hasSelectedTextNode && !LibraryController.readOnly; onActivated: scRoot.boardAction("editText") }
-    Shortcut { sequence: ShortcutRegistry.seqBoardNewText; enabled: scRoot.boardOk && !LibraryController.readOnly; onActivated: scRoot.boardAction("newText") }
-    Shortcut { sequence: ShortcutRegistry.seqBoardNewFrame; enabled: scRoot.boardOk && !LibraryController.readOnly; onActivated: scRoot.boardAction("newFrame") }
-    Shortcut { sequence: ShortcutRegistry.seqBoardFlipH; enabled: scRoot.boardOk && BoardController.selectedCount > 0 && !LibraryController.readOnly; onActivated: scRoot.boardAction("flipH") }
-    Shortcut { sequence: ShortcutRegistry.seqBoardFitAll; enabled: scRoot.boardOk; onActivated: scRoot.boardAction("fitAll") }
-    Shortcut { sequence: ShortcutRegistry.seqBoardZoom100; enabled: scRoot.boardOk; onActivated: scRoot.boardAction("zoom100") }
-    Shortcut {
-        sequence: ShortcutRegistry.seqBoardAutoArrangeCompact
-        enabled: scRoot.boardOk && BoardController.selectedCount >= 2 && !LibraryController.readOnly
-        onActivated: scRoot.boardAction("arrangeCompact")
+    // ---- 4. 自由白板（复用 BoardShortcuts 单一真相源，与独立白板窗零漂移） ----
+    BoardShortcuts {
+        boardOk: scRoot.boardOk
+        shortcutContext: Qt.WindowShortcut
+        includeStandaloneEditShortcuts: false
+        onBoardAction: (act) => scRoot.boardAction(act)
     }
 
     // ---- 5. 星级快评与灯箱缩放（画廊 / 灯箱作用域，不牵连白板 0/1） ----

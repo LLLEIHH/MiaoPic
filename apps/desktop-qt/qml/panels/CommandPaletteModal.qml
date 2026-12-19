@@ -301,7 +301,9 @@ MGlassSplitModal {
             palRoot.closePalette()
         } else if (k === "board") {
             palRoot.triggerAction("closeLightbox")
-            AppShellController.activePage = "board"
+            if (!AppShellController.boardDetached) {
+                AppShellController.activePage = "board"
+            }
             BoardController.openBoard(id)
             palRoot.closePalette()
         } else if (k === "tag") {

@@ -56,6 +56,12 @@ Item {
         enableShadow: true
     }
 
+    MouseArea {
+        anchors.fill: parent
+        acceptedButtons: Qt.AllButtons
+        onWheel: (w) => { w.accepted = true }
+    }
+
     RowLayout {
         id: dockRow
         anchors.centerIn: parent
@@ -167,7 +173,7 @@ Item {
                         anchors { fill: parent; margins: -3 }
                         z: -1; radius: width * 0.5; color: Theme.accentSoft
                         opacity: colMouse.pressed ? 1.0 : 0.0
-                        Behavior on opacity { NumberAnimation { duration: Theme.animMicro } }
+                        Behavior on opacity { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic } }
                     }
                 }
                 MouseArea {

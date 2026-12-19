@@ -39,11 +39,12 @@ thread_local! {
     static HELD_BUDGETS: RefCell<Vec<(usize, usize, usize)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// RAII 预算许可：作用域退出或发生 panic 时自动归还字节配额并唤醒等待线程。
+/// RAII 预算许可：作用域退出或发生 panic 时自动归还字节配额并唤醒等待线程（`!Send` 防止跨线程破坏 TLS 记账）。
 pub struct BudgetPermit<'a> {
     budget: &'a PixelByteBudget,
     reserved: usize,
     owner_thread: ThreadId,
+    _not_send: std::marker::PhantomData<*mut ()>,
 }
 
 impl PixelByteBudget {
@@ -114,6 +115,7 @@ impl PixelByteBudget {
             budget: self,
             reserved: added,
             owner_thread: std::thread::current().id(),
+            _not_send: std::marker::PhantomData,
         }
     }
 }

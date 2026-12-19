@@ -322,19 +322,8 @@ fn finalize_delete(
 }
 
 fn refresh_asset_fts(conn: &Connection, asset_id: &str) -> MiaoResult<()> {
-    let Some((file_name, note)): Option<(String, String)> = conn
-        .prepare_cached("SELECT file_name, note FROM assets WHERE id = ?1")?
-        .query_row(params![asset_id], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?
-    else {
-        return Ok(());
-    };
-    let tags_text = crate::db::tags::tags_of_asset(conn, asset_id)?
-        .into_iter()
-        .map(|t| t.name)
-        .collect::<Vec<_>>()
-        .join(" ");
-    crate::db::fts::insert_row(conn, asset_id, &file_name, &note, &tags_text)
+    // 复用 fts::refresh_for_assets，保留 asset_ai_metadata 中的 ocr_text 与 positive_prompt，避免同步合并抹除全文索引
+    crate::db::fts::refresh_for_assets(conn, &[asset_id.to_string()])
 }
 
 struct AssetBaseRef<'a> {
@@ -1038,6 +1027,25 @@ fn migrate_asset_by_path(
         "UPDATE asset_annotations SET asset_id = ?1 WHERE asset_id = ?2",
         "INSERT OR IGNORE INTO plugin_asset_meta (asset_id, plugin_id, meta_key, meta_value, num_value, updated_at) SELECT ?1, plugin_id, meta_key, meta_value, num_value, updated_at FROM plugin_asset_meta WHERE asset_id = ?2",
         "UPDATE board_nodes SET asset_id = ?1 WHERE asset_id = ?2",
+        // 迁移 v9–v15 全部关联子表，防止后续 DELETE FROM assets 触发 ON DELETE CASCADE 抹除 AI 元数据/向量/叠放/血缘/参考包项
+        "INSERT OR IGNORE INTO asset_lineage (child_asset_id, parent_asset_id, relation_type, provider, model, workflow_id, prompt, params_json, created_at)
+         SELECT ?1, parent_asset_id, relation_type, provider, model, workflow_id, prompt, params_json, created_at
+         FROM asset_lineage WHERE child_asset_id = ?2 AND parent_asset_id != ?1",
+        "INSERT OR IGNORE INTO asset_lineage (child_asset_id, parent_asset_id, relation_type, provider, model, workflow_id, prompt, params_json, created_at)
+         SELECT child_asset_id, ?1, relation_type, provider, model, workflow_id, prompt, params_json, created_at
+         FROM asset_lineage WHERE parent_asset_id = ?2 AND child_asset_id != ?1",
+        "INSERT OR IGNORE INTO asset_embeddings (asset_id, model_key, dimensions, source_hash, vector_blob, updated_at)
+         SELECT ?1, model_key, dimensions, source_hash, vector_blob, updated_at FROM asset_embeddings WHERE asset_id = ?2",
+        "INSERT OR IGNORE INTO asset_ai_metadata (asset_id, generator, positive_prompt, negative_prompt, seed, sampler, steps, cfg_scale, base_model, loras_json, raw_workflow_json, provenance_type, c2pa_json, ocr_text, sharpness_score, parsed_hash, updated_at)
+         SELECT ?1, generator, positive_prompt, negative_prompt, seed, sampler, steps, cfg_scale, base_model, loras_json, raw_workflow_json, provenance_type, c2pa_json, ocr_text, sharpness_score, parsed_hash, updated_at
+         FROM asset_ai_metadata WHERE asset_id = ?2",
+        "INSERT OR IGNORE INTO asset_loras (asset_id, lora_name, weight) SELECT ?1, lora_name, weight FROM asset_loras WHERE asset_id = ?2",
+        "UPDATE asset_stacks SET cover_asset_id = ?1 WHERE cover_asset_id = ?2",
+        "INSERT OR IGNORE INTO asset_stack_items (stack_id, asset_id, sort_order, added_at) SELECT stack_id, ?1, sort_order, added_at FROM asset_stack_items WHERE asset_id = ?2",
+        "INSERT OR IGNORE INTO asset_embeddings_v2 (asset_id, track, model_key, dimensions, quant, source_hash, vector_blob, updated_at)
+         SELECT ?1, track, model_key, dimensions, quant, source_hash, vector_blob, updated_at FROM asset_embeddings_v2 WHERE asset_id = ?2",
+        "INSERT OR IGNORE INTO reference_pack_items (pack_id, asset_id, role, weight, sort_order, added_at)
+         SELECT pack_id, ?1, role, weight, sort_order, added_at FROM reference_pack_items WHERE asset_id = ?2",
         "INSERT INTO sync_field_hlc (entity_type, entity_id, field_name, hlc_ts)
          SELECT entity_type, ?1, field_name, hlc_ts FROM sync_field_hlc
          WHERE entity_type IN ('asset', 'plugin_meta') AND entity_id = ?2 AND field_name != '__base'
@@ -1050,6 +1058,7 @@ fn migrate_asset_by_path(
     crate::db::fts::delete_row(conn, old_id)?;
     conn.execute("DELETE FROM assets WHERE id = ?1", params![old_id])?;
     crate::color::index::invalidate_conn(conn);
+    crate::vector::index::invalidate_conn(conn);
     Ok(())
 }
 

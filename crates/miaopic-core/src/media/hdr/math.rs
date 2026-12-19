@@ -280,6 +280,7 @@ pub fn hlg_rgb_to_scrgb(rgb: [f32; 3], primaries: ColorPrimaries) -> [f32; 3] {
     let (r, g, b) = (inv_oetf(rgb[0]), inv_oetf(rgb[1]), inv_oetf(rgb[2]));
     let ys = match primaries {
         ColorPrimaries::Bt2020 => 0.2627 * r + 0.6780 * g + 0.0593 * b,
+        ColorPrimaries::DisplayP3 => 0.228_975 * r + 0.691_739 * g + 0.079_287 * b,
         _ => 0.2126 * r + 0.7152 * g + 0.0722 * b,
     };
     let gain = if ys > 1e-6 { ys.powf(0.2) } else { 0.0 } * (1000.0 / SDR_REF_WHITE_NITS);
@@ -361,14 +362,17 @@ pub fn pack_rgba16f(rgba_f32: &[f32]) -> Vec<u16> {
     out
 }
 
-/// 软色域压缩（与 GPU `hdr_image.frag::softGamutCompress` 像素级一致）。
+pub const LUMA_REC709: [f32; 3] = [0.2126, 0.7152, 0.0722];
+pub const LUMA_DISPLAY_P3: [f32; 3] = [0.228_975, 0.691_739, 0.079_287];
+
+/// 按指定色域亮度权重执行软色域压缩。
 #[inline]
-pub fn soft_gamut_compress(rgb: [f32; 3]) -> [f32; 3] {
+pub fn soft_gamut_compress_luma(rgb: [f32; 3], luma: [f32; 3]) -> [f32; 3] {
     let min_c = rgb[0].min(rgb[1]).min(rgb[2]);
     if min_c >= 0.0 {
         return rgb;
     }
-    let lum = (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]).max(0.0);
+    let lum = (luma[0] * rgb[0] + luma[1] * rgb[1] + luma[2] * rgb[2]).max(0.0);
     let denom = lum - min_c;
     if denom <= 1e-6 {
         return [rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0)];
@@ -380,6 +384,12 @@ pub fn soft_gamut_compress(rgb: [f32; 3]) -> [f32; 3] {
         (lum * inv_t + rgb[1] * t).max(0.0),
         (lum * inv_t + rgb[2] * t).max(0.0),
     ]
+}
+
+/// 软色域压缩（与 GPU `hdr_image.frag::softGamutCompress` 像素级一致，Rec.709 亮度权重）。
+#[inline]
+pub fn soft_gamut_compress(rgb: [f32; 3]) -> [f32; 3] {
+    soft_gamut_compress_luma(rgb, LUMA_REC709)
 }
 
 /// AgX 色调映射（Troy Sobotka inset + 6 阶多项式 + outset，适用场景线性 HDR）。
@@ -439,11 +449,11 @@ impl Bt2390Params {
     }
 }
 
-/// ITU-R BT.2390 EETF 色调映射（与 GPU `hdr_image.frag::toneMapBt2390` 像素级一致）。
+/// 按指定色域亮度权重执行 ITU-R BT.2390 EETF 色调映射（支持 Rec.709 / Display P3）。
 #[inline]
-pub fn tone_map_bt2390_with_params(rgb: [f32; 3], p: &Bt2390Params) -> [f32; 3] {
-    let c = soft_gamut_compress(rgb);
-    let lum = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+pub fn tone_map_bt2390_with_luma(rgb: [f32; 3], p: &Bt2390Params, luma: [f32; 3]) -> [f32; 3] {
+    let c = soft_gamut_compress_luma(rgb, luma);
+    let lum = luma[0] * c[0] + luma[1] * c[1] + luma[2] * c[2];
     if lum <= 1e-6 {
         return [0.0; 3];
     }
@@ -465,6 +475,12 @@ pub fn tone_map_bt2390_with_params(rgb: [f32; 3], p: &Bt2390Params) -> [f32; 3] 
         (c[1] * scale).clamp(0.0, p.headroom),
         (c[2] * scale).clamp(0.0, p.headroom),
     ]
+}
+
+/// ITU-R BT.2390 EETF 色调映射（与 GPU `hdr_image.frag::toneMapBt2390` 像素级一致）。
+#[inline]
+pub fn tone_map_bt2390_with_params(rgb: [f32; 3], p: &Bt2390Params) -> [f32; 3] {
+    tone_map_bt2390_with_luma(rgb, p, LUMA_REC709)
 }
 
 #[inline]

@@ -94,7 +94,7 @@ pub fn rename_board(conn: &Connection, board_id: &str, new_name: &str) -> MiaoRe
 
 /// 删除白板（级联删除 `board_nodes` 并清理 `board_text_fts`）。
 pub fn delete_board(conn: &mut Connection, board_id: &str) -> MiaoResult<()> {
-    let tx = conn.transaction()?;
+    let tx = conn.savepoint()?;
     delete_board_fts(&tx, board_id)?;
     let affected = tx.execute("DELETE FROM boards WHERE id = ?1", [board_id])?;
     if affected == 0 {

@@ -417,6 +417,16 @@ fn migrate_inner(conn: &mut Connection) -> MiaoResult<MigrationReport> {
             "schema 版本不一致：期望 {CURRENT_SCHEMA_VERSION}，实际 {after}"
         )));
     }
+    // 幂等补全高频查询缺失索引（不改变 schema_version 且不干扰已有 partial index 计划）
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_assets_active_rating ON assets(rating DESC) WHERE is_trashed = 0 AND rating > 0;
+         CREATE INDEX IF NOT EXISTS idx_assets_file_hash ON assets(file_hash);
+         CREATE INDEX IF NOT EXISTS idx_assets_root_rel ON assets(root_id, rel_path);
+         CREATE INDEX IF NOT EXISTS idx_asset_folders_folder_asset ON asset_folders(folder_id, asset_id);
+         CREATE INDEX IF NOT EXISTS idx_asset_tags_tag_asset ON asset_tags(tag_id, asset_id);
+         CREATE INDEX IF NOT EXISTS idx_board_nodes_board_z ON board_nodes(board_id, z_index);",
+    )
+    .map_err(|e| MiaoError::DbMigration(format!("补全性能索引失败: {e}")))?;
     Ok(MigrationReport { before, after, applied })
 }
 

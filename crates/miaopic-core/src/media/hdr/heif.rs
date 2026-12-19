@@ -28,14 +28,15 @@ use super::{HdrKind, LinearColorSpace};
 
 #[cfg(windows)]
 fn wic_needs_isobmff_orient(w: u32, h: u32, probe: &isobmff::IsobmffProbe) -> bool {
+    // Windows WIC HEIF 扩展默认已应用 ISOBMFF irot/imir；仅当 90°/270° 旋转且非方形图输出尺寸仍未交换时，
+    // 才可确定 WIC 未执行方向变换，避免对 180°/镜像/方形图二次旋转反转。
     if probe.rotation_quarter_turns == 0 && probe.mirror_axis.is_none() {
         return false;
     }
     let rot_swaps = matches!(probe.rotation_quarter_turns, 1 | 3);
-    if rot_swaps && probe.width > 0 && probe.height > 0 && probe.width != probe.height {
-        return w == probe.width && h == probe.height;
-    }
-    true
+    rot_swaps && probe.width > 0 && probe.height > 0 && probe.width != probe.height
+        && w == probe.width
+        && h == probe.height
 }
 
 /// 通过 Windows 系统 WIC 解码真 HDR（PQ/HLG/Linear）HEIF/HEIC 为线性 scRGB `RGBA16F`；

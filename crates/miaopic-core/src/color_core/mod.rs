@@ -465,8 +465,37 @@ impl ColorCore {
         Ok((t, label))
     }
 
-    /// 严格识别标准非线性 sRGB ICC（用于零计算直通短路，绝不误判含 `"sRGB"` 字样的显示器校准配置如 `"Dell U2723QE sRGB Mode"`）。
+    /// 严格识别标准非线性 sRGB ICC（64 项内容哈希 LRU 缓存，避免每张缩略图重复解析 ICC 与跑 4 点 moxcms 探针；绝不误判含 `"sRGB"` 字样的显示器校准配置）。
     pub fn is_identity_srgb_icc(icc: &[u8]) -> bool {
+        if icc.is_empty() {
+            return false;
+        }
+        static IDENTITY_CACHE: OnceLock<parking_lot::Mutex<std::collections::VecDeque<([u8; 32], bool)>>> =
+            OnceLock::new();
+        let key = *blake3::hash(icc).as_bytes();
+        let cache = IDENTITY_CACHE
+            .get_or_init(|| parking_lot::Mutex::new(std::collections::VecDeque::with_capacity(64)));
+        {
+            let mut guard = cache.lock();
+            if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+                let entry = guard.remove(pos).unwrap();
+                let res = entry.1;
+                guard.push_back(entry);
+                return res;
+            }
+        }
+        let res = Self::compute_is_identity_srgb_icc(icc);
+        let mut guard = cache.lock();
+        if guard.iter().all(|(k, _)| *k != key) {
+            if guard.len() >= 64 {
+                guard.pop_front();
+            }
+            guard.push_back((key, res));
+        }
+        res
+    }
+
+    fn compute_is_identity_srgb_icc(icc: &[u8]) -> bool {
         let Some(desc) = hdr::extract_icc_description_ascii(icc) else { return false };
         if !is_standard_srgb_description(&desc) {
             return false;

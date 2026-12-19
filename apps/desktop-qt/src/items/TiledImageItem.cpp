@@ -286,7 +286,7 @@ void TiledImageItem::scheduleVisibleTiles() {
             visibleKeys.insert(key);
             if (auto it = m_tiles.find(key); it != m_tiles.end()) {
                 m_lruOrder.splice(m_lruOrder.begin(), m_lruOrder, it->second.lruIt);
-            } else if (!m_inFlightTiles.contains(key) && missing.size() < 12) {
+            } else if (!m_inFlightTiles.contains(key) && missing.size() < 32) {
                 missing.emplace_back(tx, ty);
             }
         }
@@ -348,6 +348,14 @@ void TiledImageItem::scheduleVisibleTiles() {
                         self->evictLruIfNeeded(pinned);
                         emit self->stateChanged();
                         self->update();
+                        // 若 4K/超宽视口内仍有未加载的可见瓦片（超出单批上限），自动接力续排
+                        for (uint64_t vk : self->m_visibleTileKeys) {
+                            if (self->m_tiles.find(vk) == self->m_tiles.end() &&
+                                !self->m_inFlightTiles.contains(vk)) {
+                                self->scheduleVisibleTiles();
+                                break;
+                            }
+                        }
                     }, Qt::QueuedConnection);
                 }
             }), 1);
@@ -376,10 +384,14 @@ void TiledImageItem::geometryChange(const QRectF& newGeometry, const QRectF& old
 }
 
 void TiledImageItem::releaseResources() {
-    cancelAllInFlight();
-    clearAllData(true);
-    m_status = QStringLiteral("idle");
-    emit stateChanged();
+    // 窗口最小化或场景图重建时 Qt 自动销毁 QSGNode 与 GPU 纹理；
+    // 保留 CPU 侧概览图与瓦片缓存及 ready 状态，恢复后 updatePaintNode(nullptr) 即可无缝重传
+    if (!m_active) {
+        cancelAllInFlight();
+        clearAllData(true);
+        m_status = QStringLiteral("idle");
+        emit stateChanged();
+    }
 }
 
 QSGNode* TiledImageItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* data) {

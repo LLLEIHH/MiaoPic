@@ -22,6 +22,10 @@ Item {
     property bool throttleActive: false
     property int throttleIntervalMs: 60
 
+    function scheduleBackdropUpdate(): void {
+        if (blurPipelineLoader.item) blurPipelineLoader.item.scheduleCapture()
+    }
+
     function requestStaticCapture(): void {
         if (root.blurActive && !root.liveBackdrop) {
             staticCaptureTimer.restart()
@@ -32,14 +36,14 @@ Item {
         id: staticCaptureTimer
         interval: 0
         repeat: false
-        onTriggered: if (root.blurActive && !root.liveBackdrop) backdropCapture.scheduleUpdate()
+        onTriggered: if (root.blurActive && !root.liveBackdrop) root.scheduleBackdropUpdate()
     }
 
     Timer {
         id: themeSettleCaptureTimer
         interval: Theme.animNormal + 30
         repeat: false
-        onTriggered: if (root.blurActive && !root.liveBackdrop) backdropCapture.scheduleUpdate()
+        onTriggered: if (root.blurActive && !root.liveBackdrop) root.scheduleBackdropUpdate()
     }
 
     Timer {
@@ -47,7 +51,7 @@ Item {
         interval: Math.max(33, root.throttleIntervalMs)
         repeat: true
         running: root.blurActive && root.liveBackdrop && root.throttleActive && !AppShellController.galleryFastScrolling
-        onTriggered: backdropCapture.scheduleUpdate()
+        onTriggered: root.scheduleBackdropUpdate()
     }
 
     Connections {
@@ -66,7 +70,7 @@ Item {
         }
         function onGalleryFastScrollingChanged(): void {
             if (!AppShellController.galleryFastScrolling && root.blurActive) {
-                if (root.liveBackdrop) backdropCapture.scheduleUpdate()
+                if (root.liveBackdrop) root.scheduleBackdropUpdate()
                 else staticCaptureTimer.restart()
             }
         }
@@ -78,7 +82,7 @@ Item {
     onCaptureRectChanged: root.requestStaticCapture()
     onThrottleActiveChanged: {
         if (!root.throttleActive && root.blurActive && root.liveBackdrop && !AppShellController.galleryFastScrolling) {
-            backdropCapture.scheduleUpdate()
+            root.scheduleBackdropUpdate()
         }
     }
 
@@ -140,45 +144,61 @@ Item {
         anchors.fill: parent
         clip: true
 
-        ShaderEffectSource {
-            id: backdropCapture
+        // 懒加载背景模糊管线：禁用模糊、无背景源或不可见时完全不实例化 ShaderEffectSource / MultiEffect / 掩码 FBO（B#12）
+        Loader {
+            id: blurPipelineLoader
             anchors.fill: parent
-            sourceItem: root.blurActive ? root.backdropSource : null
-            // 高速滚动/拖拽滑块期间完全冻结；常规滚轮滚动期切入节流抓拍（~16.7Hz），停滚立即刷新；
-            // 静态弹窗与浮层使用 liveBackdrop: false 单帧抓拍，按 0.5× 边长采样供高斯模糊消费
-            live: root.blurActive && root.liveBackdrop && !AppShellController.galleryFastScrolling && !root.throttleActive
-            hideSource: false
-            sourceRect: root.captureRect
-            textureSize: Qt.size(Math.max(1, Math.round(root.width * 0.5)), Math.max(1, Math.round(root.height * 0.5)))
-            visible: false
-        }
+            active: root.blurActive
+            onLoaded: root.requestStaticCapture()
+            sourceComponent: Component {
+                Item {
+                    anchors.fill: parent
 
-        Rectangle {
-            id: glassMask
-            anchors.fill: parent
-            radius: root.cornerRadius
-            color: "#FFFFFF"
-            antialiasing: true
-            visible: false
-            layer.enabled: root.blurActive
-            // 掩码仅需单通道 Alpha，相比默认 RGBA8 削减 75% FBO 显存与带宽
-            layer.format: ShaderEffectSource.Alpha
-            layer.smooth: true
-        }
+                    function scheduleCapture(): void {
+                        backdropCapture.scheduleUpdate()
+                    }
 
-        MultiEffect {
-            visible: root.blurActive
-            anchors.fill: parent
-            source: root.blurActive ? backdropCapture : null
-            autoPaddingEnabled: false
-            blurEnabled: true
-            blurMax: Theme.glassBlurMax
-            blur: Theme.glassBlurStrength
-            saturation: Theme.glassSaturation
-            maskEnabled: true
-            maskSource: root.blurActive ? glassMask : null
-            maskThresholdMin: 0.5
-            maskSpreadAtMin: 0.5
+                    ShaderEffectSource {
+                        id: backdropCapture
+                        anchors.fill: parent
+                        sourceItem: root.backdropSource
+                        // 高速滚动/拖拽滑块期间完全冻结；常规滚轮滚动期切入节流抓拍（~16.7Hz），停滚立即刷新；
+                        // 静态弹窗与浮层使用 liveBackdrop: false 单帧抓拍，按 0.5× 边长采样供高斯模糊消费
+                        live: root.blurActive && root.liveBackdrop && !AppShellController.galleryFastScrolling && !root.throttleActive
+                        hideSource: false
+                        sourceRect: root.captureRect
+                        textureSize: Qt.size(Math.max(1, Math.round(root.width * 0.5)), Math.max(1, Math.round(root.height * 0.5)))
+                        visible: false
+                    }
+
+                    Rectangle {
+                        id: glassMask
+                        anchors.fill: parent
+                        radius: root.cornerRadius
+                        color: "#FFFFFF"
+                        antialiasing: true
+                        visible: false
+                        layer.enabled: true
+                        // 掩码仅需单通道 Alpha，相比默认 RGBA8 削减 75% FBO 显存与带宽
+                        layer.format: ShaderEffectSource.Alpha
+                        layer.smooth: true
+                    }
+
+                    MultiEffect {
+                        anchors.fill: parent
+                        source: backdropCapture
+                        autoPaddingEnabled: false
+                        blurEnabled: true
+                        blurMax: Theme.glassBlurMax
+                        blur: Theme.glassBlurStrength
+                        saturation: Theme.glassSaturation
+                        maskEnabled: true
+                        maskSource: glassMask
+                        maskThresholdMin: 0.5
+                        maskSpreadAtMin: 0.5
+                    }
+                }
+            }
         }
 
         // 单层纯净玻璃着色底（无双重叠底发白，丝滑双主题过渡）

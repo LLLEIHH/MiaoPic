@@ -10,8 +10,9 @@ use std::path::Path;
 use serde_json::Value;
 
 pub struct LocalTokenizer {
-    vocab: HashMap<String, i64>,
-    scores: HashMap<String, f32>,
+    /// 合并单表存储 `piece -> (token_id, unigram_score)`，消除 256K 词表双 `HashMap` 重复键开销（节省 ~30–50 MB 内存）。
+    vocab: HashMap<String, (i64, f32)>,
+    has_scores: bool,
     byte_tokens: [Option<i64>; 256],
     max_piece_bytes: usize,
     pub pad_id: i64,
@@ -45,7 +46,6 @@ impl LocalTokenizer {
         }
 
         let mut vocab = HashMap::with_capacity(pieces.len());
-        let mut scores = HashMap::with_capacity(pieces.len());
         let mut byte_tokens = [None; 256];
         let mut max_piece_bytes = 1usize;
         let mut pad_id = 0i64;
@@ -66,13 +66,13 @@ impl LocalTokenizer {
             if piece.len() > max_piece_bytes && piece.len() <= 64 {
                 max_piece_bytes = piece.len();
             }
-            scores.insert(piece.clone(), score);
-            vocab.insert(piece, id);
+            let safe_score = if score.is_finite() { score } else { -20.0 };
+            vocab.insert(piece, (id, safe_score));
         }
 
         Ok(Self {
             vocab,
-            scores,
+            has_scores: true,
             byte_tokens,
             max_piece_bytes,
             pad_id,
@@ -91,7 +91,7 @@ impl LocalTokenizer {
             serde_json::from_str(&raw).map_err(|e| format!("解析 tokenizer.json 失败: {e}"))?;
 
         let mut vocab = HashMap::new();
-        let mut scores = HashMap::new();
+        let mut has_scores = false;
         let mut byte_tokens = [None; 256];
         let mut max_piece_bytes = 1usize;
 
@@ -105,37 +105,38 @@ impl LocalTokenizer {
                     if piece.len() > max_piece_bytes && piece.len() <= 64 {
                         max_piece_bytes = piece.len();
                     }
-                    vocab.insert(piece.clone(), id);
+                    vocab.insert(piece.clone(), (id, -5.0));
                 }
             }
         } else if let Some(v_arr) = root.pointer("/model/vocab").and_then(Value::as_array) {
             vocab.reserve(v_arr.len());
+            has_scores = true;
             for (idx, item) in v_arr.iter().enumerate() {
                 if let Some(pair) = item.as_array() {
                     if let Some(piece) = pair.first().and_then(Value::as_str) {
                         let id = idx as i64;
-                        let score = pair.get(1).and_then(Value::as_f64).unwrap_or(-5.0) as f32;
+                        let raw_score = pair.get(1).and_then(Value::as_f64).unwrap_or(-5.0) as f32;
+                        let score = if raw_score.is_finite() { raw_score } else { -20.0 };
                         if let Some(b) = parse_byte_token(piece) {
                             byte_tokens[b as usize] = Some(id);
                         }
                         if piece.len() > max_piece_bytes && piece.len() <= 64 {
                             max_piece_bytes = piece.len();
                         }
-                        scores.insert(piece.to_string(), score);
-                        vocab.insert(piece.to_string(), id);
+                        vocab.insert(piece.to_string(), (id, score));
                     }
                 }
             }
         }
 
-        let mut pad_id = vocab.get("<pad>").copied().unwrap_or(0);
+        let mut pad_id = vocab.get("<pad>").map(|&(id, _)| id).unwrap_or(0);
         let mut eos_id = vocab
             .get("<eos>")
             .or_else(|| vocab.get("</s>"))
             .or_else(|| vocab.get("<|endoftext|>"))
-            .copied()
+            .map(|&(id, _)| id)
             .unwrap_or(1);
-        let mut unk_id = vocab.get("<unk>").copied().unwrap_or(3);
+        let mut unk_id = vocab.get("<unk>").map(|&(id, _)| id).unwrap_or(3);
 
         if let Some(added) = root.get("added_tokens").and_then(Value::as_array) {
             for t in added {
@@ -149,7 +150,7 @@ impl LocalTokenizer {
                         "<unk>" => unk_id = id,
                         _ => {}
                     }
-                    vocab.insert(content.to_string(), id);
+                    vocab.insert(content.to_string(), (id, -5.0));
                 }
             }
         }
@@ -168,7 +169,7 @@ impl LocalTokenizer {
 
         Ok(Self {
             vocab,
-            scores,
+            has_scores,
             byte_tokens,
             max_piece_bytes,
             pad_id,
@@ -194,7 +195,7 @@ impl LocalTokenizer {
             norm
         };
 
-        let mut ids = if !self.scores.is_empty() {
+        let mut ids = if self.has_scores {
             self.encode_viterbi(&prepared)
         } else {
             self.encode_greedy(&prepared)
@@ -233,8 +234,7 @@ impl LocalTokenizer {
             while j <= max_end {
                 if s.is_char_boundary(j) {
                     let sub = &s[i..j];
-                    if let Some(&id) = self.vocab.get(sub) {
-                        let sc = self.scores.get(sub).copied().unwrap_or(-5.0);
+                    if let Some(&(id, sc)) = self.vocab.get(sub) {
                         let cand = best_score[i] + sc;
                         if cand > best_score[j] {
                             best_score[j] = cand;
@@ -297,7 +297,7 @@ impl LocalTokenizer {
             let mut j = max_end;
             while j > i {
                 if s.is_char_boundary(j) {
-                    if let Some(&id) = self.vocab.get(&s[i..j]) {
+                    if let Some(&(id, _)) = self.vocab.get(&s[i..j]) {
                         found = Some((j, id));
                         break;
                     }

@@ -107,6 +107,9 @@ pub fn decode_qoi(bytes: &[u8]) -> MiaoResult<DecodedImage> {
                     }
                     _ => {
                         run = (b1 & 0x3F) as usize;
+                        // 按 QOI 规范，QOI_OP_RUN 仅重复上一像素，不得写回 64 槽哈希索引表
+                        out.copy_from_slice(&px);
+                        continue;
                     }
                 }
             }

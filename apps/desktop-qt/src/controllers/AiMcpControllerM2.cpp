@@ -29,7 +29,7 @@ void AiMcpController::refreshChatSessions() {
         return;
     }
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_chat_list_sessions_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) return;
@@ -68,7 +68,7 @@ void AiMcpController::createChatSession(const QString& title) {
     }
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray titleUtf8 = title.trimmed().toUtf8();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this,
         miaopic_ai_chat_create_session_async,
         [this](const FfiCallResult& res) {
@@ -93,34 +93,13 @@ void AiMcpController::selectChatSession(const QString& sessionId) {
     loadSessionMessages(sessionId);
 }
 
-void AiMcpController::deleteChatSession(const QString& sessionId) {
-    if (!m_engine || !m_engine->engineHandle().isValid() || !m_library || !m_library->libraryOpen()) {
-        return;
-    }
-    const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
-    const QByteArray sidUtf8 = sessionId.toUtf8();
-    FfiAsync::dispatch(
-        m_engine->engineHandle(), m_engine->dispatcher(), this,
-        miaopic_ai_chat_delete_session_async,
-        [this, sessionId](const FfiCallResult& res) {
-            if (res.isOk()) {
-                if (m_activeSessionId == sessionId) {
-                    m_activeSessionId.clear();
-                    m_chatMessages.clear();
-                }
-                refreshChatSessions();
-            }
-        },
-        dbUtf8.constData(), sidUtf8.constData());
-}
-
 void AiMcpController::loadSessionMessages(const QString& sessionId) {
     if (!m_engine || !m_engine->engineHandle().isValid() || !m_library || !m_library->libraryOpen()) {
         return;
     }
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray sidUtf8 = sessionId.toUtf8();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_chat_list_messages_async,
         [this, sessionId](const FfiCallResult& res) {
             if (!res.isOk() || m_activeSessionId != sessionId) return;
@@ -143,7 +122,7 @@ void AiMcpController::sendChatMessage(const QString& text, bool attachImages) {
     if (m_activeSessionId.isEmpty()) {
         const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
         const QByteArray titleUtf8 = clean.left(24).toUtf8();
-        FfiAsync::dispatch(
+        dispatchForLibrary(
             m_engine->engineHandle(), m_engine->dispatcher(), this,
             miaopic_ai_chat_create_session_async,
             [this, clean, attachImages](const FfiCallResult& res) {
@@ -186,7 +165,7 @@ void AiMcpController::sendChatToSession(const QString& sessionId, const QString&
     const QByteArray txtUtf8 = text.toUtf8();
     const bool ro = m_library->readOnly();
 
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_chat_send_async,
         [this, sessionId](const FfiCallResult& res) {
             m_chatBusy = false;
@@ -238,7 +217,7 @@ void AiMcpController::runVisionBatch(const QString& mode, const QStringList& ass
     const QByteArray idsUtf8 = JsonUtil::toCompact(QJsonArray::fromStringList(targets));
     const bool ro = m_library->readOnly();
 
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_vision_batch_async,
         [this](const FfiCallResult& res) {
             m_aiTaskRunning = false;
@@ -284,7 +263,7 @@ void AiMcpController::buildSemanticIndex(const QStringList& assetIds) {
         assetIds.isEmpty() ? QByteArray() : JsonUtil::toCompact(QJsonArray::fromStringList(assetIds));
     const bool ro = m_library->readOnly();
 
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this,
         miaopic_ai_build_semantic_index_async,
         [this](const FfiCallResult& res) {
@@ -315,7 +294,7 @@ void AiMcpController::refreshSemanticStats() {
     }
     const QByteArray dirUtf8 = m_configDir.toUtf8();
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_semantic_stats_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) return;
@@ -345,7 +324,7 @@ void AiMcpController::runNlSearch(const QString& naturalQuery) {
     const QByteArray qUtf8 = clean.toUtf8();
     const QByteArray fidUtf8 = m_library->activeFolderId().toUtf8();
 
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_nl_search_async,
         [this](const FfiCallResult& res) {
             m_nlSearching = false;

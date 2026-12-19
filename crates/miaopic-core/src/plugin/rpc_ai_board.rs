@@ -76,6 +76,7 @@ fn forward_tool(
             permissions: &perms,
             ui_context: &ui,
             confirm_hook: None,
+            write_guard: None,
         };
         let out = execute_tool(&tctx, tool_name, req.params.clone())
             .map_err(|e| miao_err_to_rpc(req.id, e))?;

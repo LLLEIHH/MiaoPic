@@ -1,6 +1,6 @@
 //! 缩略图系统总控引擎 FFI 桥接（多级 LIFO 调度 + 原子取消 + 预乘 Alpha 零拷贝 + 懒升级回调）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_void, CString};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -46,6 +46,7 @@ struct ThumbRegistryState {
     default_config: ThumbEngineConfig,
     upgrade_cb: Option<UpgradeCallbackSlot>,
     epoch: u64,
+    shutdown_roots: HashSet<PathBuf>,
 }
 
 fn registry() -> &'static RwLock<ThumbRegistryState> {
@@ -56,6 +57,7 @@ fn registry() -> &'static RwLock<ThumbRegistryState> {
             default_config: ThumbEngineConfig::default(),
             upgrade_cb: None,
             epoch: 0,
+            shutdown_roots: HashSet::new(),
         })
     })
 }
@@ -94,7 +96,7 @@ fn build_upgrade_listener(slot: UpgradeCallbackSlot) -> miaopic_core::media::thu
 
 fn insert_new_engine(key: PathBuf, init_epoch: u64, engine: Arc<ThumbEngine>) -> Result<Arc<ThumbEngine>, MiaoFfiResult> {
     let mut reg = registry().write().unwrap_or_else(|p| p.into_inner());
-    if reg.epoch != init_epoch {
+    if reg.shutdown_roots.contains(&key) || reg.epoch != init_epoch {
         drop(reg);
         engine.set_upgrade_listener(None);
         engine.shutdown();
@@ -109,12 +111,21 @@ fn insert_new_engine(key: PathBuf, init_epoch: u64, engine: Arc<ThumbEngine>) ->
 
 fn get_or_create_engine(cache_root: &Path) -> Result<Arc<ThumbEngine>, MiaoFfiResult> {
     let key = normalize_cache_key(cache_root);
-    if let Some(existing) = registry().read().unwrap_or_else(|p| p.into_inner()).engines.get(&key) {
-        return Ok(Arc::clone(existing));
+    {
+        let reg = registry().read().unwrap_or_else(|p| p.into_inner());
+        if reg.shutdown_roots.contains(&key) {
+            return Err(MiaoFfiResult::err(MiaoFfiErrorCode::Cancelled, "缩略图引擎已关闭，拒绝重建"));
+        }
+        if let Some(existing) = reg.engines.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
     }
     let _init_guard = engine_init_lock().lock().unwrap_or_else(|p| p.into_inner());
     let (default_cfg, init_epoch) = {
         let reg = registry().read().unwrap_or_else(|p| p.into_inner());
+        if reg.shutdown_roots.contains(&key) {
+            return Err(MiaoFfiResult::err(MiaoFfiErrorCode::Cancelled, "缩略图引擎已关闭，拒绝重建"));
+        }
         if let Some(existing) = reg.engines.get(&key) {
             return Ok(Arc::clone(existing));
         }
@@ -145,6 +156,7 @@ pub unsafe extern "C" fn miaopic_thumb_configure(
         let key = normalize_cache_key(&root);
         let existing = {
             let mut reg = registry().write().unwrap_or_else(|p| p.into_inner());
+            reg.shutdown_roots.remove(&key);
             reg.default_config = cfg.clone();
             reg.engines.get(&key).cloned()
         };
@@ -492,9 +504,15 @@ pub extern "C" fn miaopic_thumb_shutdown_all() -> MiaoFfiResult {
         crate::search_ops::evict_smart_folder_cache(None);
         let engines: Vec<Arc<ThumbEngine>> = {
             let mut reg = registry().write().unwrap_or_else(|p| p.into_inner());
-            reg.epoch = reg.epoch.wrapping_add(1);
-            reg.upgrade_cb = None;
-            reg.engines.drain().map(|(_, e)| e).collect()
+            let state = &mut *reg;
+            state.epoch = state.epoch.wrapping_add(1);
+            state.upgrade_cb = None;
+            let mut drained = Vec::with_capacity(state.engines.len());
+            for (k, e) in state.engines.drain() {
+                state.shutdown_roots.insert(k);
+                drained.push(e);
+            }
+            drained
         };
         for eng in engines {
             eng.set_upgrade_listener(None);

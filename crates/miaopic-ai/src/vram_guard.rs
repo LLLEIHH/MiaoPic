@@ -196,13 +196,22 @@ pub fn probe_hardware(cfg: &LocalAiConfig) -> HardwareProfile {
     let (recommended_tier, recommended_backend, recommendation_reason) =
         recommend_tier_from_specs(&gpu.name, gpu.dedicated_vram_mb, system_ram_mb, is_discrete);
 
-    let denom = if gpu.budget_mb > 0 {
-        gpu.budget_mb
+    // DXGI QueryVideoMemoryInfo 的 current_usage 仅反映当前进程（MiaoPic.exe）自身占用，
+    // 而 budget 会随系统内其他进程（含 miaopic-ai-worker.exe、Photoshop、Blender 等）显存压力动态收缩；
+    // 因此用 dedicated_vram_mb - available_mb 估算整卡真实显存水位，杜绝只测主进程漏判显存紧张。
+    let (effective_usage_mb, denom) = if gpu.dedicated_vram_mb > 0 && gpu.budget_mb > 0 {
+        let available_mb = gpu.budget_mb.saturating_sub(gpu.current_usage_mb);
+        let system_used_mb = gpu
+            .dedicated_vram_mb
+            .saturating_sub(available_mb)
+            .max(gpu.current_usage_mb);
+        (system_used_mb, gpu.dedicated_vram_mb)
     } else {
-        gpu.dedicated_vram_mb
+        let d = if gpu.budget_mb > 0 { gpu.budget_mb } else { gpu.dedicated_vram_mb };
+        (gpu.current_usage_mb, d)
     };
     let vram_usage_percent = if denom > 0 {
-        ((gpu.current_usage_mb as f64 / denom as f64) * 100.0).clamp(0.0, 100.0) as f32
+        ((effective_usage_mb as f64 / denom as f64) * 100.0).clamp(0.0, 100.0) as f32
     } else {
         0.0
     };
@@ -213,7 +222,7 @@ pub fn probe_hardware(cfg: &LocalAiConfig) -> HardwareProfile {
         dedicated_vram_mb: gpu.dedicated_vram_mb,
         shared_vram_mb: gpu.shared_vram_mb,
         vram_budget_mb: gpu.budget_mb,
-        vram_usage_mb: gpu.current_usage_mb,
+        vram_usage_mb: effective_usage_mb,
         vram_usage_percent,
         system_ram_mb,
         recommended_tier,

@@ -316,12 +316,37 @@ inline FfiCallResult submit(BridgeDispatcher& dispatcher, Receiver* receiver, Su
 template <typename Receiver, typename FfiFn, typename ReplyFn, typename... Args>
 inline FfiCallResult dispatch(EngineHandle& engine, BridgeDispatcher& dispatcher,
                               Receiver* receiver, FfiFn ffiFn, ReplyFn&& onReply, Args&&... args) {
+    auto sharedReply = std::make_shared<std::decay_t<ReplyFn>>(std::forward<ReplyFn>(onReply));
     return submit(
         dispatcher, receiver,
         [&](uint64_t reqId, MiaoFfiAsyncCallback cb, void* tok) {
             return ffiFn(engine.raw(), reqId, std::forward<Args>(args)..., cb, tok);
         },
-        std::forward<ReplyFn>(onReply), [](const FfiCallResult&) {});
+        [sharedReply](const FfiCallResult& res) { (*sharedReply)(res); },
+        [sharedReply](const FfiCallResult& subFail) { (*sharedReply)(subFail); });
+}
+
+template <typename Receiver, typename FfiFn, typename GuardFn, typename ReplyFn, typename... Args>
+inline FfiCallResult dispatchGuarded(EngineHandle& engine, BridgeDispatcher& dispatcher,
+                                     Receiver* receiver, FfiFn ffiFn, GuardFn&& guardFn,
+                                     ReplyFn&& onReply, Args&&... args) {
+    struct Shared {
+        std::decay_t<GuardFn> guard;
+        std::decay_t<ReplyFn> reply;
+    };
+    auto shared = std::make_shared<Shared>(
+        Shared{std::forward<GuardFn>(guardFn), std::forward<ReplyFn>(onReply)});
+    return submit(
+        dispatcher, receiver,
+        [&](uint64_t reqId, MiaoFfiAsyncCallback cb, void* tok) {
+            return ffiFn(engine.raw(), reqId, std::forward<Args>(args)..., cb, tok);
+        },
+        [shared](const FfiCallResult& res) {
+            if (shared->guard()) shared->reply(res);
+        },
+        [shared](const FfiCallResult& subFail) {
+            if (shared->guard()) shared->reply(subFail);
+        });
 }
 
 template <typename Receiver, typename FfiFn, typename ReplyFn, typename FailFn, typename... Args>
@@ -341,16 +366,29 @@ template <typename Receiver, typename FfiFn, typename GuardFn, typename OkFn, ty
 inline FfiCallResult dispatchJson(EngineHandle& engine, BridgeDispatcher& dispatcher,
                                   Receiver* receiver, FfiFn ffiFn, GuardFn&& guardFn, OkFn&& onOk,
                                   ErrFn&& onError, Args&&... args) {
-    return dispatch(
+    struct SharedCallbacks {
+        std::decay_t<GuardFn> guard;
+        std::decay_t<OkFn> ok;
+        std::decay_t<ErrFn> err;
+    };
+    auto shared = std::make_shared<SharedCallbacks>(SharedCallbacks{
+        std::forward<GuardFn>(guardFn),
+        std::forward<OkFn>(onOk),
+        std::forward<ErrFn>(onError),
+    });
+    return dispatchOrFail(
         engine, dispatcher, receiver, ffiFn,
-        [guard = std::forward<GuardFn>(guardFn), ok = std::forward<OkFn>(onOk),
-         err = std::forward<ErrFn>(onError)](const FfiCallResult& res) mutable {
-            if (!guard()) return;
+        [shared](const FfiCallResult& res) {
+            if (!shared->guard()) return;
             if (!res.isOk()) {
-                err(res);
+                shared->err(res);
                 return;
             }
-            ok(JsonUtil::parseObject(res.payloadJsonUtf8));
+            shared->ok(JsonUtil::parseObject(res.payloadJsonUtf8));
+        },
+        [shared](const FfiCallResult& submitFail) {
+            if (!shared->guard()) return;
+            shared->err(submitFail);
         },
         std::forward<Args>(args)...);
 }

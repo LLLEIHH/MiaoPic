@@ -198,8 +198,8 @@ void ImportController::importPaths(const QStringList& paths, const QString& mode
             m_engineCtrl->engineHandle(), m_engineCtrl->dispatcher(), this,
             miaopic_import_check_indexed_dups_async,
             [this, epoch, cleanPaths, effectiveMode, effectiveFolder](const FfiCallResult& res) {
-                m_checkingDups = false;
                 if (m_libraryCtrl == nullptr || m_libraryCtrl->libraryEpoch() != epoch) return;
+                m_checkingDups = false;
                 if (res.isOk()) {
                     const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
                     if (obj.value(QStringLiteral("needsConfirm")).toBool(false)) {
@@ -221,8 +221,8 @@ void ImportController::importPaths(const QStringList& paths, const QString& mode
                 startBatchImport(cleanPaths, effectiveMode, effectiveFolder, false, {});
             },
             [this, epoch, cleanPaths, effectiveMode, effectiveFolder](const FfiCallResult&) {
-                m_checkingDups = false;
                 if (m_libraryCtrl == nullptr || m_libraryCtrl->libraryEpoch() != epoch) return;
+                m_checkingDups = false;
                 startBatchImport(cleanPaths, effectiveMode, effectiveFolder, false, {});
             },
             m_libraryCtrl->currentDbPath().toUtf8().constData(),

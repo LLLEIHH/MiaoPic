@@ -72,19 +72,7 @@ struct AssetLoc {
     folders: Vec<CandidateFolder>,
 }
 
-/// 规范化路径用于跨斜杠与大小写（Windows）比较。
-pub fn normalize_path_key(p: &Path) -> String {
-    let s = p.to_string_lossy().replace('\\', "/");
-    let trimmed = s.trim_end_matches('/');
-    #[cfg(windows)]
-    {
-        trimmed.to_ascii_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        trimmed.to_string()
-    }
-}
+pub use super::util::normalize_path_key;
 
 fn file_name_or(path: &Path, fallback: &str) -> String {
     path.file_name()
@@ -901,65 +889,6 @@ pub fn relocate_and_detach_assets_pooled(
         return Err(err);
     }
     Ok(moved_items.len())
-}
-
-/// 预检索引库导入到目标文件夹前，待导入文件里是否存在已在其他文件夹入库的重复图片。
-pub fn check_indexed_import_dups(
-    conn: &Connection,
-    db_path: &Path,
-    paths: &[String],
-    target_folder_id: Option<&str>,
-) -> MiaoResult<IndexedImportDupPlan> {
-    let (Some(idx_root), Some(target_fid)) = (
-        primary_indexed_root(conn, db_path)?,
-        target_folder_id.filter(|s| !s.is_empty()),
-    ) else {
-        return Ok(IndexedImportDupPlan::default());
-    };
-    let target_name = folders::get(conn, target_fid)?
-        .map(|f| f.name)
-        .unwrap_or_else(|| idx_root.name.clone());
-    let Ok(plan) = crate::import::plan_import(paths) else {
-        return Ok(IndexedImportDupPlan::default());
-    };
-
-    let mut dup_count = 0usize;
-    let mut sample_name = String::new();
-    for f in plan.files.iter().take(200) {
-        let Ok((hash, file_size, _)) = crate::media::cache::content_hash_file(&f.path, 0) else {
-            continue;
-        };
-        if file_size == 0 {
-            continue;
-        }
-        let Some(aid): Option<String> = conn
-            .prepare_cached(
-                "SELECT id FROM assets WHERE root_id = ?1 AND file_hash = ?2 AND is_trashed = 0 LIMIT 1",
-            )?
-            .query_row(params![idx_root.id, hash], |r| r.get(0))
-            .ok()
-        else {
-            continue;
-        };
-        let already_in_target: bool = conn
-            .prepare_cached("SELECT COUNT(*) FROM asset_folders WHERE asset_id = ?1 AND folder_id = ?2")?
-            .query_row(params![aid, target_fid], |r| r.get::<_, i64>(0))
-            .unwrap_or(0)
-            > 0;
-        if !already_in_target {
-            dup_count += 1;
-            if sample_name.is_empty() {
-                sample_name = file_name_or(&f.path, "");
-            }
-        }
-    }
-
-    Ok(IndexedImportDupPlan {
-        needs_confirm: dup_count > 0,
-        duplicate_count: dup_count,
-        sample_file_name: sample_name,
-        target_folder_name: target_name,
-    })
 }
 
 /// 连接池版本：短 RO 检查索引根与目标文件夹 → 彻底释放池锁执行目录扫描与 64 KB 流式哈希 → 短 RO 批量核对重复。

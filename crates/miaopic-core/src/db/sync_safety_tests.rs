@@ -4,6 +4,7 @@
 //! - `PRAGMA wal_checkpoint(TRUNCATE)` 刷盘截断 WAL
 
 use std::fs;
+use std::sync::Mutex;
 
 use rusqlite::params;
 use tempfile::TempDir;
@@ -11,6 +12,9 @@ use tempfile::TempDir;
 use super::*;
 use crate::db::lock::LOCK_FILE_NAME;
 use crate::import::{plan_import, run_import, ImportMode, ImportOptions, NoopSink};
+
+/// 串行化修改进程全局库会话状态的单元测试，避免 `cargo test` 并行推进 `SESSION_GEN` 互相误杀。
+static SESSION_TEST_MUTEX: Mutex<()> = Mutex::new(());
 
 /// 最小合法 1×1 PNG（供托管导入实测相对路径）
 fn tiny_png() -> Vec<u8> {
@@ -120,6 +124,7 @@ fn wal_checkpoint_truncate_flushes_wal_to_zero_bytes() {
 
 #[test]
 fn lifecycle_lock_blocks_concurrent_open_supports_readonly_and_takeover() {
+    let _serial = SESSION_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     // 使用独立临时目录并显式清理全局注册表，避免与其他测试并行干扰
     let tmp = TempDir::new().unwrap();
     let db_path = tmp.path().join("miaopic.db");
@@ -230,4 +235,39 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
             fs::copy(entry.path(), target).unwrap();
         }
     }
+}
+
+#[test]
+fn stale_async_open_is_rejected_without_stealing_active_lock() {
+    let _serial = SESSION_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp_a = TempDir::new().unwrap();
+    let tmp_b = TempDir::new().unwrap();
+    let db_a = tmp_a.path().join("library.db");
+    let db_b = tmp_b.path().join("library.db");
+    for p in [&db_a, &db_b] {
+        let mut db = Db::open(p, OpenMode::ReadWrite).unwrap();
+        migrate(db.conn_mut()).unwrap();
+    }
+
+    // 模拟请求 1（打开 A）先登记代次，请求 2（打开 B）随后到达并完成打开
+    let gen_a = begin_session_request();
+    let gen_b = begin_session_request();
+    let open_b = open_library_with_gen(&db_b, false, false, Some(gen_b), false).unwrap();
+    assert!(!open_b.read_only);
+    assert!(tmp_b.path().join(LOCK_FILE_NAME).exists());
+
+    // 陈旧的请求 1 延迟抵达：必须返回 Cancelled，不得抢占 A 的锁，也不得释放 B 的锁
+    let stale_err = open_library_with_gen(&db_a, false, false, Some(gen_a), false).unwrap_err();
+    assert_eq!(stale_err.code(), crate::error::ERR_CANCELLED);
+    assert!(
+        !tmp_a.path().join(LOCK_FILE_NAME).exists(),
+        "陈旧打开不得为旧库创建 .miaopic-lock"
+    );
+    assert!(
+        tmp_b.path().join(LOCK_FILE_NAME).exists(),
+        "陈旧打开不得释放新库正在持有的 .miaopic-lock"
+    );
+
+    close_library(Some(&db_b)).unwrap();
+    assert!(!tmp_b.path().join(LOCK_FILE_NAME).exists());
 }

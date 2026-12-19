@@ -176,8 +176,8 @@ MModal {
                     MTextField {
                         Layout.fillWidth: true
                         placeholder: "筛选已有正式标签并点击映射（自动记入同义词别名表）..."
-                        text: tagsModal.tagSearchFilter
-                        onTextChanged: tagsModal.tagSearchFilter = text
+                        onEdited: (t) => tagsModal.tagSearchFilter = t
+                        Binding on text { value: tagsModal.tagSearchFilter; restoreMode: Binding.RestoreNone }
                     }
 
                     Flow {

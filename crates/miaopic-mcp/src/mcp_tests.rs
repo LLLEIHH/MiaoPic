@@ -145,7 +145,30 @@ fn http_mcp_server_end_to_end_auth_tools_resources_and_live_mutation() {
     assert_eq!(content[1]["type"], "image");
     assert_eq!(content[1]["mimeType"], "image/webp");
 
-    // 5. 创建白板触发实时 mutation_hook
+    // 5. 默认 strict_diff 下无 confirm_hook 时，外部 MCP 写工具（如 create_board）必须被阻断；
+    //    安装确认回调后，审批通过才会落盘并触发 mutation_hook
+    let (st_blocked, blocked_resp) = post_mcp(
+        &server.endpoint(),
+        Some(&token),
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 40,
+            "method": "tools/call",
+            "params": { "name": "create_board", "arguments": { "name": "未审批白板" } }
+        }),
+    );
+    assert_eq!(st_blocked, 200);
+    assert_eq!(blocked_resp["result"]["isError"], true);
+    assert_eq!(mutation_hits.load(Ordering::SeqCst), 0);
+
+    let confirm_hits = Arc::new(AtomicUsize::new(0));
+    let ch_c = Arc::clone(&confirm_hits);
+    state.set_confirm_hook(Some(Arc::new(move |_| {
+        ch_c.fetch_add(1, Ordering::SeqCst);
+        Ok(true)
+    })));
+
     let (st_b, b_resp) = post_mcp(
         &server.endpoint(),
         Some(&token),
@@ -159,7 +182,42 @@ fn http_mcp_server_end_to_end_auth_tools_resources_and_live_mutation() {
     );
     assert_eq!(st_b, 200);
     assert_eq!(b_resp["result"]["isError"], false);
+    assert_eq!(confirm_hits.load(Ordering::SeqCst), 1);
     assert_eq!(mutation_hits.load(Ordering::SeqCst), 1);
+
+    // 5b. 模拟审批期间撤权/切库：即使 confirm_hook 返回 true，write_guard 必须拦下写提交（B#7）
+    let state_for_revoke = Arc::clone(&state);
+    state.set_confirm_hook(Some(Arc::new(move |_| {
+        let mut p = PermissionConfig::default();
+        p.board = false;
+        state_for_revoke.set_permissions(p);
+        Ok(true)
+    })));
+    let (st_revoked, revoked_resp) = post_mcp(
+        &server.endpoint(),
+        Some(&token),
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 41,
+            "method": "tools/call",
+            "params": { "name": "create_board", "arguments": { "name": "撤权后白板" } }
+        }),
+    );
+    assert_eq!(st_revoked, 200);
+    assert_eq!(revoked_resp["result"]["isError"], true);
+    assert_eq!(mutation_hits.load(Ordering::SeqCst), 1);
+
+    // 5c. 严格 Origin 校验：拒绝 Origin: null 与前缀伪装 http://localhost.evil.com（P0#8）
+    for bad_origin in ["null", "http://localhost.evil.com", "https://127.0.0.1.evil.com"] {
+        let (st_bad, _) = post_mcp(
+            &server.endpoint(),
+            Some(&token),
+            Some(bad_origin),
+            &json!({ "jsonrpc": "2.0", "id": 42, "method": "ping" }),
+        );
+        assert_eq!(st_bad, 403, "origin {bad_origin} must be rejected");
+    }
 
     // 6. resources/read 读取实时选区
     let (st_res, res_resp) = post_mcp(

@@ -2,6 +2,7 @@
 
 #include <QObject>
 #include <QString>
+#include <QStringList>
 #include <QtQml/qqmlregistration.h>
 
 #include <cstdint>
@@ -10,6 +11,26 @@
 #include "layout/LayoutIndex.h"
 
 namespace miaopic {
+
+/// 单张卡片批量数据快照（单次虚调用替代 16 次离散虚表分发，降低瀑布流高频滚屏与水合开销）。
+struct MasonryCardSnapshot {
+    QString thumbnailUrl;
+    QString title;
+    QString subtitle;
+    bool offline = false;
+    QString assetId;
+    QString hdrType;
+    QString colorBadge;
+    int rating = 0;
+    QString ext;
+    QStringList colors;
+    int thumbRevision = 1;
+    int naturalWidth = 0;
+    int naturalHeight = 0;
+    QString stackId;
+    int stackCount = 0;
+    QString provenance;
+};
 
 /// 确定性虚拟瀑布流数据源基类（供 `MasonryViewportItem` 统一消费压测源与真实素材库源）。
 class MasonrySourceBase : public QObject {
@@ -23,6 +44,8 @@ public:
 
     [[nodiscard]] virtual std::shared_ptr<const LayoutBuffer> buffer() const = 0;
     [[nodiscard]] virtual std::shared_ptr<const LayoutIndex> index() const = 0;
+    /// 数据集代次：仅当快照替换、素材全量刷新或媒体版本变化时递增，纯几何重排（列宽/栏数/侧栏缩放）保持不变。
+    [[nodiscard]] virtual uint64_t dataEpoch() const noexcept { return 0; }
     [[nodiscard]] virtual QString thumbnailUrlForIndex(uint32_t itemIndex) const = 0;
 
     [[nodiscard]] virtual QString cardTitleForIndex(uint32_t) const { return {}; }
@@ -40,6 +63,26 @@ public:
     [[nodiscard]] virtual QString cardStackIdForIndex(uint32_t) const { return {}; }
     [[nodiscard]] virtual int cardStackCountForIndex(uint32_t) const { return 0; }
     [[nodiscard]] virtual QString cardProvenanceForIndex(uint32_t) const { return {}; }
+
+    /// 一次性填充卡片全量属性快照；子类可覆写为单次数组下标直读。
+    virtual void fillCardSnapshot(uint32_t itemIndex, MasonryCardSnapshot& out) const {
+        out.thumbnailUrl = thumbnailUrlForIndex(itemIndex);
+        out.title = cardTitleForIndex(itemIndex);
+        out.subtitle = cardSubtitleForIndex(itemIndex);
+        out.offline = cardOfflineForIndex(itemIndex);
+        out.assetId = cardAssetIdForIndex(itemIndex);
+        out.hdrType = cardHdrTypeForIndex(itemIndex);
+        out.colorBadge = cardColorBadgeForIndex(itemIndex);
+        out.rating = cardRatingForIndex(itemIndex);
+        out.ext = cardExtForIndex(itemIndex);
+        out.colors = cardColorsForIndex(itemIndex);
+        out.thumbRevision = cardThumbRevisionForIndex(itemIndex);
+        out.naturalWidth = cardNaturalWidthForIndex(itemIndex);
+        out.naturalHeight = cardNaturalHeightForIndex(itemIndex);
+        out.stackId = cardStackIdForIndex(itemIndex);
+        out.stackCount = cardStackCountForIndex(itemIndex);
+        out.provenance = cardProvenanceForIndex(itemIndex);
+    }
 
 signals:
     void layoutUpdated();

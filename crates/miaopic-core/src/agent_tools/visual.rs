@@ -300,29 +300,100 @@ fn default_tone_map() -> String {
     "auto".to_string()
 }
 
-/// L3 工程转码导出：受 `GenerateExport` 权限与二次确认门控，严禁覆盖源文件。
+fn canonicalize_export_target(raw: &Path) -> MiaoResult<PathBuf> {
+    use std::path::Component;
+    if raw.as_os_str().is_empty() {
+        return Err(MiaoError::InvalidArgs("outputPath 不能为空".into()));
+    }
+    if raw.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(MiaoError::InvalidArgs("导出路径禁止包含 `..` 路径穿越段".into()));
+    }
+    let abs = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| MiaoError::IoPermission(format!("获取当前工作目录失败: {e}")))?
+            .join(raw)
+    };
+    if abs.exists() {
+        return std::fs::canonicalize(&abs).map_err(|e| {
+            MiaoError::InvalidArgs(format!("无法规范化导出目标路径 {}: {e}", abs.display()))
+        });
+    }
+    // 对尚不存在的目标文件，定位最深已存在祖先目录做真实符号链接规范化，再拼接剩余普通子段
+    let mut existing = abs.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return Err(MiaoError::InvalidArgs(format!(
+                "导出目标路径的祖先目录无效: {}",
+                abs.display()
+            )));
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            return Err(MiaoError::InvalidArgs(format!(
+                "导出目标路径的祖先目录无效: {}",
+                abs.display()
+            )));
+        };
+        existing = parent;
+    }
+    let mut resolved = std::fs::canonicalize(existing).map_err(|e| {
+        MiaoError::InvalidArgs(format!("无法规范化导出祖先目录 {}: {e}", existing.display()))
+    })?;
+    for seg in tail.into_iter().rev() {
+        resolved.push(seg);
+    }
+    Ok(resolved)
+}
+
+fn path_is_within_dir(target: &Path, dir: &Path) -> bool {
+    let Ok(canon_dir) = std::fs::canonicalize(dir) else {
+        return false;
+    };
+    target == canon_dir || target.starts_with(&canon_dir)
+}
+
+/// L3 工程转码导出：受 `GenerateExport` 权限与二次确认门控，严禁覆盖源文件或写入素材库目录。
 pub fn export_asset(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolOutput> {
     ctx.require_tier(AgentPermissionTier::GenerateExport)?;
     let db_path = ctx.require_db()?;
     let p: ExportAssetArgs = serde_json::from_value(args)
         .map_err(|e| MiaoError::InvalidArgs(format!("export_asset 参数错误: {e}")))?;
-    let out_path = PathBuf::from(p.output_path.trim());
-    if out_path.as_os_str().is_empty() {
-        return Err(MiaoError::InvalidArgs("outputPath 不能为空".into()));
-    }
+    let out_path = canonicalize_export_target(Path::new(p.output_path.trim()))?;
 
-    let detail = pool::with_ro(db_path, |db| asset_detail::asset_detail(db.conn(), &p.asset_id))?
-        .ok_or_else(|| MiaoError::AssetNotFound(format!("素材 {} 不存在", p.asset_id)))?;
+    let (detail, root_paths) = pool::with_ro(db_path, |db| {
+        let det = asset_detail::asset_detail(db.conn(), &p.asset_id)?;
+        let roots = crate::db::roots::list(db.conn())?
+            .into_iter()
+            .map(|r| PathBuf::from(r.root_path))
+            .collect::<Vec<_>>();
+        Ok((det, roots))
+    })?;
+    let detail = detail.ok_or_else(|| MiaoError::AssetNotFound(format!("素材 {} 不存在", p.asset_id)))?;
     let src_path = PathBuf::from(&detail.abs_path);
 
     if paths_refer_to_same_file(&src_path, &out_path) {
         return Err(MiaoError::InvalidArgs("禁止覆盖素材原图，请指定独立的导出路径".into()));
     }
+    if let Some(db_dir) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if path_is_within_dir(&out_path, db_dir) {
+            return Err(MiaoError::InvalidArgs(
+                "禁止导出到素材库数据库目录内，请指定素材库外部的独立导出路径".into(),
+            ));
+        }
+    }
+    if root_paths.iter().any(|rp| !rp.as_os_str().is_empty() && path_is_within_dir(&out_path, rp)) {
+        return Err(MiaoError::InvalidArgs(
+            "禁止直接导出覆盖素材库根目录内文件，请指定素材库外部的独立导出路径".into(),
+        ));
+    }
 
-    // 若目标路径不在白名单导出目录内，必须走桌面端二次确认弹窗
+    // 使用真实规范化路径比对白名单目录，彻底消除 `..`/符号链接词法绕过
     let in_allowlist = ctx.permissions.allowed_export_dirs.iter().any(|dir| {
         let d = Path::new(dir.trim());
-        !d.as_os_str().is_empty() && out_path.starts_with(d)
+        !d.as_os_str().is_empty() && path_is_within_dir(&out_path, d)
     });
     if !in_allowlist {
         ctx.require_confirmation(ConfirmRequest {
@@ -333,6 +404,7 @@ pub fn export_asset(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolOutput
             preview_items: vec![out_path.to_string_lossy().into_owned()],
         })?;
     }
+    ctx.verify_live_auth(Some(AgentPermissionTier::GenerateExport))?;
 
     let res = convert_single_image(
         &ConvertSingleParams {
@@ -353,7 +425,7 @@ pub fn export_asset(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolOutput
             strip_metadata: true,
             rotate_degrees: 0,
         },
-        None,
+        Some(db_path),
         ctx.read_only,
     )?;
 
@@ -454,5 +526,21 @@ fn blit_rgba(canvas: &mut DecodedImage, src: &DecodedImage, x: i32, y: i32) {
             canvas.rgba[doff + 2] = ((u16::from(src.rgba[soff + 2]) * a + u16::from(canvas.rgba[doff + 2]) * inv) / 255) as u8;
             canvas.rgba[doff + 3] = 255;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonicalize_export_target_blocks_parent_dir_traversal() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let traversal = tmp.path().join("sub").join("..").join("escape.png");
+        assert!(canonicalize_export_target(&traversal).is_err());
+
+        let clean = tmp.path().join("safe_out.png");
+        let canon = canonicalize_export_target(&clean).unwrap();
+        assert!(canon.ends_with("safe_out.png"));
     }
 }

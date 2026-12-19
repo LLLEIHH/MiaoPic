@@ -318,15 +318,16 @@ bool TransferController::startExternalFileDrag(const QStringList& assetIds, QObj
                   QStringLiteral("error"));
         return false;
     }
-    QDrag drag(sourceObject != nullptr ? sourceObject : static_cast<QObject*>(this));
+    // Qt 规范要求 QDrag 必须堆分配（嵌套 drag->exec() 期间父对象销毁时避免对栈地址 delete）
+    auto* drag = new QDrag(sourceObject != nullptr ? sourceObject : static_cast<QObject*>(this));
     auto* mime = new QMimeData();
     mime->setUrls(urls);
     mime->setText(QDir::toNativeSeparators(urls.first().toLocalFile()));
-    drag.setMimeData(mime);
-    drag.setPixmap(makeDragBadgePixmap(static_cast<int>(urls.size()),
-                                       QFileInfo(urls.first().toLocalFile()).fileName()));
-    drag.setHotSpot(QPoint(14, 17));
-    drag.exec(Qt::CopyAction);
+    drag->setMimeData(mime);
+    drag->setPixmap(makeDragBadgePixmap(static_cast<int>(urls.size()),
+                                        QFileInfo(urls.first().toLocalFile()).fileName()));
+    drag->setHotSpot(QPoint(14, 17));
+    drag->exec(Qt::CopyAction);
     return true;
 }
 

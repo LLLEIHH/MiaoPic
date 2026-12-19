@@ -16,6 +16,7 @@ use miaopic_core::media::NormalizedCropRect;
 
 use crate::ai_m2_ops::begin_bg_task_cancel;
 use crate::ai_mcp_ops::emit_qt_event;
+use crate::clipboard_import::effective_read_only;
 use crate::error::{MiaoFfiErrorCode, MiaoFfiResult};
 use crate::ffi_util::json_ok;
 
@@ -191,6 +192,7 @@ pub fn e2_build_visual_index_sync(
     let store = AiConfigStore::in_dir(config_dir);
     let cancel = begin_bg_task_cancel();
 
+    let read_only = effective_read_only(db_path, read_only);
     match build_visual_index_batch(
         &store,
         db_path,
@@ -225,6 +227,7 @@ pub fn e2_run_local_ocr_sync(
     let store = AiConfigStore::in_dir(config_dir);
     let cancel = begin_bg_task_cancel();
 
+    let read_only = effective_read_only(db_path, read_only);
     match run_local_ocr_batch(
         &store,
         db_path,

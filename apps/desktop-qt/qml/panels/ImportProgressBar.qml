@@ -86,7 +86,7 @@ Rectangle {
                 }
 
                 Behavior on width {
-                    NumberAnimation { duration: 90 }
+                    NumberAnimation { duration: 90; easing.type: Easing.OutCubic }
                 }
             }
         }

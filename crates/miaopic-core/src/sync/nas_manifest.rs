@@ -85,18 +85,53 @@ pub fn ensure_nas_manifest(nas_dir: &Path, name_hint: Option<&str>) -> MiaoResul
     let body = serde_json::to_string_pretty(&manifest)
         .map_err(|e| MiaoError::Unknown(format!("序列化 NAS 清单失败: {e}")))?;
 
-    match fs::OpenOptions::new().write(true).create_new(true).open(&manifest_path) {
-        Ok(mut f) => {
-            f.write_all(body.as_bytes())?;
-            f.sync_all()?;
+    // 先完整落盘并 fsync 到唯一临时文件，再以 hard_link 原子发布，彻底杜绝 0 字节半写 manifest 死锁
+    let tmp_path = sync_dir.join(format!("{NAS_MANIFEST_NAME}.tmp.{}", crate::db::ids::new_id()));
+    {
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp_path)?;
+        if let Err(e) = f.write_all(body.as_bytes()).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(MiaoError::from(e));
+        }
+    }
+
+    match fs::hard_link(&tmp_path, &manifest_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp_path);
             Ok(manifest)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // 等待可能的并发写入者完成发布（最多 150ms）
+            for _ in 0..5 {
+                if let Some(existing) = read_valid_manifest(&manifest_path) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Ok(existing);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            // 若目标仍为空文件或已损坏（如历史异常中断遗留 0 字节文件），用当前完整临时文件原子覆盖恢复
+            if fs::metadata(&manifest_path).is_ok_and(|m| m.len() == 0)
+                || read_valid_manifest(&manifest_path).is_none()
+            {
+                if fs::rename(&tmp_path, &manifest_path).is_ok() {
+                    return Ok(manifest);
+                }
+            }
+            let _ = fs::remove_file(&tmp_path);
             let raw = fs::read_to_string(&manifest_path)?;
             serde_json::from_str::<NasManifest>(&raw)
                 .map_err(|err| MiaoError::Unknown(format!("读取 NAS 清单失败: {err}")))
         }
-        Err(e) => Err(MiaoError::from(e)),
+        Err(_) => {
+            // 部分 SMB/NFS 文件系统不支持 hard_link，退回 create_new / 原子替换
+            if let Some(existing) = read_valid_manifest(&manifest_path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Ok(existing);
+            }
+            fs::rename(&tmp_path, &manifest_path)?;
+            Ok(manifest)
+        }
     }
 }
 

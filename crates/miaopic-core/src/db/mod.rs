@@ -8,6 +8,7 @@ pub mod asset_ctx;
 pub mod asset_detail;
 pub mod asset_ops;
 pub mod asset_similar;
+pub mod cache;
 pub mod comfy_templates;
 pub mod conn;
 pub mod embeddings;

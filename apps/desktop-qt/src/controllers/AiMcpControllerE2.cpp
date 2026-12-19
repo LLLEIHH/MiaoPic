@@ -250,7 +250,7 @@ void AiMcpController::buildVisualIndex(const QStringList& assetIds) {
         assetIds.isEmpty() ? QByteArray() : JsonUtil::toCompact(QJsonArray::fromStringList(assetIds));
     const bool ro = m_library->readOnly();
 
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e2_build_visual_index_async,
         [this](const FfiCallResult& res) {
             m_aiTaskRunning = false;
@@ -310,7 +310,7 @@ void AiMcpController::runLocalOcr(const QStringList& assetIds) {
         assetIds.isEmpty() ? QByteArray() : JsonUtil::toCompact(QJsonArray::fromStringList(assetIds));
     const bool ro = m_library->readOnly();
 
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e2_run_local_ocr_async,
         [this](const FfiCallResult& res) {
             m_aiTaskRunning = false;
@@ -349,7 +349,7 @@ void AiMcpController::runCropVisualSearch(const QString& assetId, double xNorm, 
     const QByteArray omniUtf8 = omniQuery.trimmed().toUtf8();
     const QByteArray fidUtf8 = m_library->activeFolderId().toUtf8();
 
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this,
         miaopic_e2_crop_visual_search_async,
         [this](const FfiCallResult& res) {

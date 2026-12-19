@@ -49,7 +49,7 @@ void AiMcpController::refreshProposals(const QString& statusFilter) {
     }
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray stUtf8 = statusFilter.trimmed().toUtf8();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e3_list_proposals_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) return;
@@ -89,7 +89,7 @@ void AiMcpController::openDiffPreview(const QString& proposalId) {
     }
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray stUtf8 = QByteArrayLiteral("pending");
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e3_list_proposals_async,
         [this, targetId = proposalId.trimmed()](const FfiCallResult& res) {
             if (!res.isOk()) {
@@ -147,7 +147,7 @@ void AiMcpController::approveProposal(const QString& proposalId,
     const QByteArray body = JsonUtil::toCompact(payload);
     const bool ro = m_library->readOnly();
 
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e3_approve_proposal_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) {
@@ -175,7 +175,7 @@ void AiMcpController::rejectProposal(const QString& proposalId) {
     }
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray pidUtf8 = proposalId.trimmed().toUtf8();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e3_reject_proposal_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) {
@@ -199,7 +199,7 @@ void AiMcpController::refreshSuggestedTags(const QString& statusFilter) {
     }
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray stUtf8 = statusFilter.trimmed().toUtf8();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e3_list_suggested_tags_async,
         [this, st = statusFilter.trimmed()](const FfiCallResult& res) {
             if (!res.isOk()) return;
@@ -241,7 +241,7 @@ void AiMcpController::setAllowAiFreeTags(bool allow) {
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray body = JsonUtil::toCompact(payload);
     const bool ro = m_library->readOnly();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e3_set_taxonomy_policy_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) {
@@ -275,7 +275,7 @@ void AiMcpController::acceptSuggestedTag(const QString& id, const QString& custo
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray body = JsonUtil::toCompact(payload);
     const bool ro = m_library->readOnly();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e3_resolve_suggested_tag_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) {
@@ -305,7 +305,7 @@ void AiMcpController::mapSuggestedTag(const QString& id, const QString& targetTa
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray body = JsonUtil::toCompact(payload);
     const bool ro = m_library->readOnly();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e3_resolve_suggested_tag_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) {
@@ -334,7 +334,7 @@ void AiMcpController::ignoreSuggestedTag(const QString& id) {
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray body = JsonUtil::toCompact(payload);
     const bool ro = m_library->readOnly();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e3_resolve_suggested_tag_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) {
@@ -372,7 +372,7 @@ void AiMcpController::scanCullingClusters(double similarityThreshold, int maxHam
     };
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray body = JsonUtil::toCompact(opts);
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e3_scan_culling_async,
         [this](const FfiCallResult& res) {
             m_cullingScanning = false;
@@ -404,7 +404,7 @@ void AiMcpController::applyCullingStackCover(const QStringList& assetIds,
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray body = JsonUtil::toCompact(payload);
     const bool ro = m_library->readOnly();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e3_apply_culling_action_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) {
@@ -436,7 +436,7 @@ void AiMcpController::applyCullingTagCleanup(const QStringList& nonKeeperIds,
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray body = JsonUtil::toCompact(payload);
     const bool ro = m_library->readOnly();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e3_apply_culling_action_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) {

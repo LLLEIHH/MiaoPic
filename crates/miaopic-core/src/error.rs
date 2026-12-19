@@ -97,7 +97,18 @@ impl From<std::io::Error> for MiaoError {
 
 impl From<rusqlite::Error> for MiaoError {
     fn from(e: rusqlite::Error) -> Self {
-        MiaoError::DbMigration(e.to_string())
+        use rusqlite::ErrorCode as SqlCode;
+        match &e {
+            rusqlite::Error::QueryReturnedNoRows => MiaoError::AssetNotFound(e.to_string()),
+            rusqlite::Error::SqliteFailure(f, _) => match f.code {
+                SqlCode::DatabaseBusy | SqlCode::DatabaseLocked => MiaoError::DbLocked(e.to_string()),
+                SqlCode::CannotOpen | SqlCode::PermissionDenied | SqlCode::ReadOnly => {
+                    MiaoError::IoPermission(e.to_string())
+                }
+                _ => MiaoError::Unknown(e.to_string()),
+            },
+            _ => MiaoError::Unknown(e.to_string()),
+        }
     }
 }
 

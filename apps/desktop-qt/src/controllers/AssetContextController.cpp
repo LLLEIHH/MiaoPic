@@ -89,10 +89,6 @@ void AssetContextController::initialize(EngineController* engineCtrl,
     loadExternalEditors();
 }
 
-QVariantList AssetContextController::detectDefaultEditors() const {
-    return scanDefaultEditorsOnWorker();
-}
-
 void AssetContextController::loadExternalEditors() {
     const uint64_t seq = ++m_editorsSeq;
     QVariantList list;

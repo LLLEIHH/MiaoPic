@@ -996,3 +996,90 @@ fn folder_merge_breaks_multihop_cycles_and_rewrites_descendant_paths() {
     assert_eq!(child_path, "/shared/f_child/");
     assert_eq!(folders::descendants(conn, "f_aaa").unwrap().len(), 2);
 }
+
+#[test]
+fn multi_root_sync_preserves_other_root_pending_changes_and_bootstrap_state() {
+    let tmp = TempDir::new().unwrap();
+    let dir_a = tmp.path().join("root_a");
+    let dir_b = tmp.path().join("root_b");
+    let sync_dir_a = tmp.path().join("sync_a");
+    let cache_dir = tmp.path().join("cache");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::create_dir_all(&sync_dir_a).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    let db_path = tmp.path().join("multi_root.db");
+    let mut db = crate::db::Db::open(&db_path, crate::db::OpenMode::ReadWrite).unwrap();
+    crate::db::migrate(db.conn_mut()).unwrap();
+    ensure_sync_tables(db.conn_mut()).unwrap();
+
+    let root_a = roots::create(
+        db.conn(),
+        NewLibraryRoot {
+            name: "RootA",
+            root_path: &dir_a.to_string_lossy().replace('\\', "/"),
+            volume_id: None,
+            mode: RootMode::Managed,
+        },
+    )
+    .unwrap();
+    let root_b = roots::create(
+        db.conn(),
+        NewLibraryRoot {
+            name: "RootB",
+            root_path: &dir_b.to_string_lossy().replace('\\', "/"),
+            volume_id: None,
+            mode: RootMode::Managed,
+        },
+    )
+    .unwrap();
+
+    db.conn()
+        .execute(
+            "INSERT INTO assets
+               (id, root_id, rel_path, file_name, ext, file_size, file_hash,
+                natural_width, natural_height, aspect_ratio, rating, note, source_url,
+                is_offline, is_trashed, imported_at, mtime_ms, updated_at)
+             VALUES
+               ('asset_a', ?1, 'a.png', 'a.png', 'png', 10, 'ha', 10, 10, 1.0, 3, 'noteA', '', 0, 0, 100, 100, 100),
+               ('asset_b', ?2, 'b.png', 'b.png', 'png', 10, 'hb', 10, 10, 1.0, 5, 'noteB', '', 0, 0, 100, 100, 100)",
+            params![root_a.id, root_b.id],
+        )
+        .unwrap();
+    assert!(!tracker::is_bootstrapped_for_root(db.conn(), &root_a.id).unwrap());
+    assert!(!tracker::is_bootstrapped_for_root(db.conn(), &root_b.id).unwrap());
+    drop(db);
+
+    let backend_a = FsSyncBackend::new(&sync_dir_a).unwrap();
+    run_incremental_sync(
+        &db_path,
+        &cache_dir,
+        &backend_a,
+        "dev_multi",
+        SyncMode::Managed {
+            root_id: root_a.id.clone(),
+            root_path: dir_a.to_string_lossy().replace('\\', "/"),
+            thin_client: true,
+        },
+    )
+    .unwrap();
+
+    let db = crate::db::Db::open(&db_path, crate::db::OpenMode::ReadOnly).unwrap();
+    // 1. 仅根 A 应被标记为已引导，根 B 仍为未引导
+    assert!(tracker::is_bootstrapped_for_root(db.conn(), &root_a.id).unwrap());
+    assert!(!tracker::is_bootstrapped_for_root(db.conn(), &root_b.id).unwrap());
+    // 2. 根 B 在 sync_change_log 中的待推记录必须完整保留，不得被根 A 的同步清空
+    let remaining_b: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM sync_change_log WHERE entity_type = 'asset' AND entity_id = 'asset_b'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        remaining_b >= 1,
+        "同步根 A 时不得删除根 B 的待推变更日志（B#5）"
+    );
+}

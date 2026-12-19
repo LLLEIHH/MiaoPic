@@ -1,11 +1,13 @@
 //! 内置原生图片格式转换与 HDR→SDR 管线（供右键「转换格式」与插件 `media.exportImage` 共用）。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 
+use parking_lot::Mutex;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +16,7 @@ use crate::db::asset_detail;
 use crate::db::indexed_fs::normalize_path_key;
 use crate::db::migrate::now_ms;
 use crate::db::pool;
-use crate::db::util::write_part_atomic;
+use crate::db::util::{replace_file_atomic, write_part_atomic};
 use crate::error::{MiaoError, MiaoResult};
 use crate::media::convert_encode::{
     decode_source_for_export, encode_export_buffer, encode_ultrahdr_export,
@@ -340,6 +342,115 @@ pub fn convert_assets_batch(
     })
 }
 
+/// 覆盖原图模式的素材级写协调锁：串行化同一 `asset_id` 的并发覆盖提交，避免跨批次竞态覆盖。
+fn asset_overwrite_lock(asset_id: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock();
+    if let Some(existing) = guard.get(asset_id).and_then(|w| w.upgrade()) {
+        return existing;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    guard.insert(asset_id.to_string(), Arc::downgrade(&lock));
+    if guard.len() > 256 {
+        guard.retain(|_, w| w.strong_count() > 0);
+    }
+    lock
+}
+
+#[derive(Debug, Clone)]
+struct SourceVersionSnapshot {
+    disk_mtime_ms: Option<i64>,
+    disk_len: Option<u64>,
+    db_file_hash: String,
+    db_updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OverwriteJournal {
+    db_path: String,
+    asset_id: String,
+    output_path: String,
+    backup_path: Option<String>,
+    expected_old_hash: String,
+    new_hash: String,
+}
+
+fn overwrite_journal_path(target: &Path) -> PathBuf {
+    let fname = target.file_name().and_then(|s| s.to_str()).unwrap_or("asset");
+    target.with_file_name(format!(".{fname}.miaopic-overwrite.journal"))
+}
+
+fn unique_stage_path(target: &Path) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let fname = target.file_name().and_then(|s| s.to_str()).unwrap_or("asset");
+    target.with_file_name(format!(".{fname}.miaopic-stage-{pid}-{n}.tmp"))
+}
+
+/// 恢复因进程在“磁盘替换后、数据库提交前”异常中断留下的覆盖原图日志，确保磁盘与索引一致。
+pub fn recover_overwrite_journal(journal_path: &Path) -> MiaoResult<bool> {
+    if !journal_path.is_file() {
+        return Ok(false);
+    }
+    let raw = fs::read(journal_path)?;
+    let j: OverwriteJournal = serde_json::from_slice(&raw)
+        .map_err(|e| MiaoError::InvalidArgs(format!("覆盖恢复日志损坏: {e}")))?;
+    let db_hash: Option<String> = pool::with_ro(Path::new(&j.db_path), |db| {
+        Ok(db
+            .conn()
+            .query_row("SELECT file_hash FROM assets WHERE id = ?1", [&j.asset_id], |r| r.get(0))
+            .ok())
+    })?;
+    let out = Path::new(&j.output_path);
+    if db_hash.as_deref() == Some(j.new_hash.as_str()) {
+        // DB 已提交成功：清理残留备份与日志即可
+        if let Some(bp) = j.backup_path.as_deref() {
+            let _ = fs::remove_file(bp);
+        }
+    } else {
+        // DB 尚未提交：从备份回滚磁盘文件，或移除新创建的未登记输出文件
+        if let Some(bp) = j.backup_path.as_deref().map(Path::new) {
+            if bp.is_file() {
+                if let Ok(orig) = fs::read(bp) {
+                    let _ = write_part_atomic(out, &orig);
+                }
+                let _ = fs::remove_file(bp);
+            }
+        } else if out.is_file() {
+            let _ = fs::remove_file(out);
+        }
+    }
+    let _ = fs::remove_file(journal_path);
+    Ok(true)
+}
+
+fn capture_source_snapshot(
+    src_path: &Path,
+    db_path: &Path,
+    asset_id: &str,
+) -> MiaoResult<SourceVersionSnapshot> {
+    let meta = fs::metadata(src_path).ok();
+    let disk_mtime_ms = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64);
+    let disk_len = meta.as_ref().map(|m| m.len());
+    let (db_file_hash, db_updated_at) = pool::with_ro(db_path, |db| {
+        db.conn()
+            .query_row(
+                "SELECT file_hash, updated_at FROM assets WHERE id = ?1",
+                [asset_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .map_err(|_| MiaoError::AssetNotFound(format!("待覆盖素材 {asset_id} 在数据库中不存在")))
+    })?;
+    Ok(SourceVersionSnapshot { disk_mtime_ms, disk_len, db_file_hash, db_updated_at })
+}
+
 /// 单张图像核心转换函数（原生内置与插件 `media.exportImage` 共享唯一实现）。
 pub fn convert_single_image(
     params: &ConvertSingleParams,
@@ -359,6 +470,18 @@ pub fn convert_single_image(
     if let Some(parent) = params.output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
+
+    let overwrite_aid = params
+        .overwrite_original
+        .then(|| params.asset_id.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .flatten();
+    // 覆盖原图模式在解码前即捕获源文件磁盘指纹与 DB 版本快照，用于提交前冲突校验
+    let pre_snapshot = if let (Some(aid), Some(dbp)) = (overwrite_aid, db_path) {
+        let _ = recover_overwrite_journal(&overwrite_journal_path(&params.output_path));
+        Some(capture_source_snapshot(&params.src_path, dbp, aid)?)
+    } else {
+        None
+    };
 
     let tone_map_op = parse_tone_map(&params.tone_map)?;
     let target_cs = ExportColorSpace::parse(&params.color_space)?;
@@ -450,28 +573,78 @@ pub fn convert_single_image(
 
     let file_hash = blake3::hash(&encoded_bytes).to_hex().to_string();
     let written_bytes = encoded_bytes.len();
-    let overwrite_aid = params
-        .overwrite_original
-        .then(|| params.asset_id.as_deref().map(str::trim).filter(|s| !s.is_empty()))
-        .flatten();
 
     let mut mutated_library = false;
     let same_file = paths_refer_to_same_file(&params.src_path, &params.output_path);
     if let (Some(aid), Some(dbp)) = (overwrite_aid, db_path) {
-        precheck_overwrite_conflict(dbp, aid, &params.output_path)?;
+        let snap = pre_snapshot
+            .as_ref()
+            .ok_or_else(|| MiaoError::InvalidArgs("缺少覆盖前源文件版本快照".into()))?;
+        let asset_mutex = asset_overwrite_lock(aid);
+        let _asset_guard = asset_mutex.lock();
+
+        // 提交前校验：若转码期间原图被外部程序改写或被移除，严禁静默覆盖
+        let cur_meta = fs::metadata(&params.src_path).map_err(|_| {
+            MiaoError::InvalidArgs("转码期间源文件已被移除或无法访问，已中止覆盖".into())
+        })?;
+        let cur_mtime = cur_meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64);
+        if snap.disk_len.is_some_and(|l| l != cur_meta.len())
+            || (snap.disk_mtime_ms.is_some() && cur_mtime != snap.disk_mtime_ms)
+        {
+            return Err(MiaoError::InvalidArgs(
+                "转码期间原图文件已被外部修改，已中止覆盖以防丢失外部编辑".into(),
+            ));
+        }
+
+        precheck_overwrite_conflict(dbp, aid, &params.output_path, snap)?;
+
+        // 可恢复提交序列：1) 写持久化暂存文件 -> 2) 备份原目标 -> 3) 落盘恢复日志 -> 4) 原子替换目标 -> 5) 条件更新 DB -> 6) 清理日志与备份
+        let stage_path = unique_stage_path(&params.output_path);
+        write_part_atomic(&stage_path, &encoded_bytes)?;
+
         let backup_path = if params.output_path.is_file() {
             let bp = unique_rollback_backup_path(&params.output_path);
-            fs::copy(&params.output_path, &bp)?;
+            if let Err(e) = fs::copy(&params.output_path, &bp) {
+                let _ = fs::remove_file(&stage_path);
+                return Err(e.into());
+            }
             Some(bp)
         } else {
             None
         };
-        if let Err(write_err) = write_part_atomic(&params.output_path, &encoded_bytes) {
-            if let Some(bp) = backup_path {
+
+        let journal_path = overwrite_journal_path(&params.output_path);
+        let journal = OverwriteJournal {
+            db_path: dbp.to_string_lossy().into_owned(),
+            asset_id: aid.to_string(),
+            output_path: params.output_path.to_string_lossy().into_owned(),
+            backup_path: backup_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            expected_old_hash: snap.db_file_hash.clone(),
+            new_hash: file_hash.clone(),
+        };
+        if let Ok(jbytes) = serde_json::to_vec(&journal) {
+            if let Err(e) = write_part_atomic(&journal_path, &jbytes) {
+                let _ = fs::remove_file(&stage_path);
+                if let Some(ref bp) = backup_path {
+                    let _ = fs::remove_file(bp);
+                }
+                return Err(e);
+            }
+        }
+
+        if let Err(write_err) = replace_file_atomic(&stage_path, &params.output_path) {
+            let _ = fs::remove_file(&stage_path);
+            let _ = fs::remove_file(&journal_path);
+            if let Some(ref bp) = backup_path {
                 let _ = fs::remove_file(bp);
             }
-            return Err(write_err);
+            return Err(write_err.into());
         }
+
         let mtime_ms = file_mtime_ms(&params.output_path).unwrap_or_else(now_ms);
         if let Err(db_err) = sync_overwritten_asset_db(
             dbp,
@@ -485,29 +658,47 @@ pub fn convert_single_image(
             mtime_ms,
             target_cs,
             target_fmt == "ultrahdr",
+            snap,
         ) {
-            // DB 事务失败时回滚磁盘文件，防止覆盖模式下磁盘与数据库脱节
-            if let Some(bp) = backup_path {
-                if let Ok(orig) = fs::read(&bp) {
+            // DB 事务失败或发生并发版本冲突：回滚磁盘文件并清理恢复日志
+            if let Some(ref bp) = backup_path {
+                if let Ok(orig) = fs::read(bp) {
                     let _ = write_part_atomic(&params.output_path, &orig);
                 }
                 let _ = fs::remove_file(bp);
             } else {
                 let _ = fs::remove_file(&params.output_path);
             }
+            let _ = fs::remove_file(&journal_path);
             return Err(db_err);
         }
-        if let Some(bp) = backup_path {
+        if let Some(ref bp) = backup_path {
             let _ = fs::remove_file(bp);
         }
+        let _ = fs::remove_file(&journal_path);
         mutated_library = true;
     } else {
         write_part_atomic(&params.output_path, &encoded_bytes)?;
     }
 
-    let removed_original_path = (params.overwrite_original && !same_file && params.src_path.is_file())
-        .then(|| fs::remove_file(&params.src_path).ok().map(|()| params.src_path.to_string_lossy().into_owned()))
-        .flatten();
+    let removed_original_path = if params.overwrite_original && !same_file && params.src_path.is_file() {
+        let mut removed = fs::remove_file(&params.src_path).is_ok();
+        if !removed {
+            std::thread::yield_now();
+            removed = fs::remove_file(&params.src_path).is_ok();
+        }
+        if removed {
+            Some(params.src_path.to_string_lossy().into_owned())
+        } else {
+            eprintln!(
+                "[miaopic-convert] 新格式已覆盖落盘，但未能删除旧格式源文件（可能被外部占用）: {}",
+                params.src_path.display()
+            );
+            None
+        }
+    } else {
+        None
+    };
 
     Ok(ConvertSingleResult {
         output_path: params.output_path.to_string_lossy().into_owned(),
@@ -740,17 +931,33 @@ fn compute_rel_path(root_path: &str, abs_path: &Path) -> Option<String> {
     None
 }
 
-fn precheck_overwrite_conflict(db_path: &Path, asset_id: &str, out_path: &Path) -> MiaoResult<()> {
+fn precheck_overwrite_conflict(
+    db_path: &Path,
+    asset_id: &str,
+    out_path: &Path,
+    snap: &SourceVersionSnapshot,
+) -> MiaoResult<()> {
     pool::with_ro(db_path, |db| {
-        let row: Option<(String, String)> = db
+        let row: Option<(String, String, String, i64)> = db
             .conn()
             .query_row(
-                "SELECT a.root_id, r.root_path FROM assets a JOIN library_roots r ON r.id = a.root_id WHERE a.id = ?1",
+                "SELECT a.root_id, r.root_path, a.file_hash, a.updated_at
+                 FROM assets a JOIN library_roots r ON r.id = a.root_id
+                 WHERE a.id = ?1",
                 [asset_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .ok();
-        let Some((root_id, root_path)) = row else { return Ok(()) };
+        let Some((root_id, root_path, cur_hash, cur_updated_at)) = row else {
+            return Err(MiaoError::AssetNotFound(format!(
+                "转码期间素材 {asset_id} 已被移除，已中止覆盖"
+            )));
+        };
+        if cur_hash != snap.db_file_hash || cur_updated_at != snap.db_updated_at {
+            return Err(MiaoError::InvalidArgs(
+                "转码期间素材索引记录已被并发修改，已中止覆盖以防冲突".into(),
+            ));
+        }
         if let Some(new_rel) = compute_rel_path(&root_path, out_path) {
             let conflict: i64 = db
                 .conn()
@@ -783,17 +990,29 @@ fn sync_overwritten_asset_db(
     mtime_ms: i64,
     target_cs: ExportColorSpace,
     is_ultrahdr: bool,
+    snap: &SourceVersionSnapshot,
 ) -> MiaoResult<()> {
     pool::with_rw(db_path, |db| {
-        let row: Option<(String, String, String)> = db
-            .conn()
+        let tx = db.conn_mut().transaction()?;
+        let row: Option<(String, String, String, String, i64)> = tx
             .query_row(
-                "SELECT a.rel_path, r.root_path, a.file_name FROM assets a JOIN library_roots r ON r.id = a.root_id WHERE a.id = ?1",
+                "SELECT a.rel_path, r.root_path, a.file_name, a.file_hash, a.updated_at
+                 FROM assets a JOIN library_roots r ON r.id = a.root_id
+                 WHERE a.id = ?1",
                 [asset_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .ok();
-        let Some((old_rel, root_path, old_file_name)) = row else { return Ok(()) };
+        let Some((old_rel, root_path, old_file_name, cur_hash, cur_updated_at)) = row else {
+            return Err(MiaoError::AssetNotFound(format!(
+                "提交覆盖时素材 {asset_id} 已不存在，正在回滚原文件"
+            )));
+        };
+        if cur_hash != snap.db_file_hash || cur_updated_at != snap.db_updated_at {
+            return Err(MiaoError::InvalidArgs(
+                "提交覆盖时检测到素材记录版本已变化，已中止并回滚原文件".into(),
+            ));
+        }
         let new_rel = compute_rel_path(&root_path, out_path).unwrap_or(old_rel);
         let file_name = format!("{}.{target_fmt}", extract_original_stem(&old_file_name, out_path));
         let aspect_ratio = if height > 0 { width as f64 / height as f64 } else { 1.0 };
@@ -808,18 +1027,25 @@ fn sync_overwritten_asset_db(
         let hdr_type = if is_ultrahdr { "gain_map" } else { "none" };
         let bit_depth: i64 = if is_ultrahdr { 10 } else { 8 };
 
-        db.conn_mut().execute(
+        let affected = tx.execute(
             "UPDATE assets
              SET rel_path = ?1, file_name = ?2, ext = ?3, file_size = ?4, file_hash = ?5,
                  natural_width = ?6, natural_height = ?7, aspect_ratio = ?8,
                  color_mode = ?9, bit_depth = ?10, icc_profile = ?11, hdr_type = ?12,
                  mtime_ms = ?13, updated_at = ?14
-             WHERE id = ?15",
+             WHERE id = ?15 AND file_hash = ?16 AND updated_at = ?17",
             params![
                 new_rel, file_name, target_fmt, file_size, file_hash, width, height, aspect_ratio,
-                color_mode, bit_depth, icc_label, hdr_type, mtime_ms, now_ms(), asset_id
+                color_mode, bit_depth, icc_label, hdr_type, mtime_ms, now_ms(),
+                asset_id, snap.db_file_hash, snap.db_updated_at
             ],
         )?;
+        if affected != 1 {
+            return Err(MiaoError::InvalidArgs(
+                "数据库条件更新未命中预期素材行，已中止并回滚原文件".into(),
+            ));
+        }
+        tx.commit()?;
         Ok(())
     })
 }
@@ -879,5 +1105,96 @@ mod tests {
         let fb = Path::new("fallback.png");
         assert_eq!(extract_original_stem("概念图:01/草稿?.png", fb), "概念图_01_草稿_");
         assert_eq!(extract_original_stem("   ", fb), "fallback");
+    }
+
+    #[test]
+    fn overwrite_journal_recovery_restores_backup_when_db_uncommitted() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("lib.db");
+        let orig = tmp.path().join("hero.png");
+        let backup = tmp.path().join(".miaopic-bak-hero.png");
+        fs::write(&orig, b"partial-new-data").unwrap();
+        fs::write(&backup, b"original-good-data").unwrap();
+
+        let mut db = crate::db::Db::open(&db_path, crate::db::OpenMode::ReadWrite).unwrap();
+        crate::db::migrate(db.conn_mut()).unwrap();
+        let root = crate::db::roots::create(
+            db.conn(),
+            crate::db::roots::NewLibraryRoot {
+                name: "r",
+                root_path: &tmp.path().to_string_lossy().replace('\\', "/"),
+                volume_id: None,
+                mode: crate::db::roots::RootMode::Managed,
+            },
+        )
+        .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO assets (id, root_id, rel_path, file_name, ext, file_size, file_hash,
+                                     natural_width, natural_height, aspect_ratio, mtime_ms, imported_at, updated_at)
+                 VALUES ('a1', ?1, 'hero.png', 'hero.png', 'png', 18, 'old_hash', 2, 2, 1.0, 100, 100, 100)",
+                params![root.id],
+            )
+            .unwrap();
+        drop(db);
+
+        let journal = OverwriteJournal {
+            db_path: db_path.to_string_lossy().into_owned(),
+            asset_id: "a1".into(),
+            output_path: orig.to_string_lossy().into_owned(),
+            backup_path: Some(backup.to_string_lossy().into_owned()),
+            expected_old_hash: "old_hash".into(),
+            new_hash: "new_hash_not_committed".into(),
+        };
+        let jp = overwrite_journal_path(&orig);
+        write_part_atomic(&jp, &serde_json::to_vec(&journal).unwrap()).unwrap();
+
+        assert!(recover_overwrite_journal(&jp).unwrap());
+        assert_eq!(fs::read(&orig).unwrap(), b"original-good-data");
+        assert!(!backup.exists());
+        assert!(!jp.exists());
+    }
+
+    #[test]
+    fn overwrite_aborts_when_db_updated_concurrently_before_commit() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("lib.db");
+        let src = tmp.path().join("photo.webp");
+        let img = crate::media::DecodedImage::new_opaque(2, 2, vec![200u8; 2 * 2 * 4]).unwrap();
+        let webp_bytes = crate::media::resize::encode_webp(&img, 85);
+        fs::write(&src, &webp_bytes).unwrap();
+        let hash = blake3::hash(&webp_bytes).to_hex().to_string();
+
+        let mut db = crate::db::Db::open(&db_path, crate::db::OpenMode::ReadWrite).unwrap();
+        crate::db::migrate(db.conn_mut()).unwrap();
+        let root = crate::db::roots::create(
+            db.conn(),
+            crate::db::roots::NewLibraryRoot {
+                name: "r",
+                root_path: &tmp.path().to_string_lossy().replace('\\', "/"),
+                volume_id: None,
+                mode: crate::db::roots::RootMode::Managed,
+            },
+        )
+        .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO assets (id, root_id, rel_path, file_name, ext, file_size, file_hash,
+                                     natural_width, natural_height, aspect_ratio, mtime_ms, imported_at, updated_at)
+                 VALUES ('a1', ?1, 'photo.webp', 'photo.webp', 'webp', ?2, ?3, 2, 2, 1.0, 100, 100, 100)",
+                params![root.id, webp_bytes.len() as i64, hash],
+            )
+            .unwrap();
+        drop(db);
+
+        let snap = capture_source_snapshot(&src, &db_path, "a1").unwrap();
+        // 模拟另一任务并发更新了资产索引记录
+        pool::with_rw(&db_path, |db| {
+            db.conn().execute("UPDATE assets SET updated_at = 999 WHERE id = 'a1'", [])?;
+            Ok(())
+        })
+        .unwrap();
+        let err = precheck_overwrite_conflict(&db_path, "a1", &src, &snap).unwrap_err();
+        assert!(err.to_string().contains("并发修改"), "unexpected error: {err}");
     }
 }

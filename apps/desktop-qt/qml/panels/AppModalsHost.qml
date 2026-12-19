@@ -46,7 +46,29 @@ Item {
     signal resetAllFiltersRequested()
     signal selectRailTabRequested(string tabId)
 
-    component ModalLoader: Loader { anchors.fill: parent; z: 10 }
+    // 两阶段延迟卸载弹窗 Loader：打开时立即同步挂载，关闭时保持挂载至退场动效结束后再安全卸载
+    component ModalLoader: Loader {
+        id: mLoader
+        anchors.fill: parent
+        z: 10
+        property bool shown: false
+        property bool _mounted: false
+        onShownChanged: {
+            if (shown) {
+                unmountTimer.stop()
+                _mounted = true
+            } else if (_mounted) {
+                unmountTimer.restart()
+            }
+        }
+        Timer {
+            id: unmountTimer
+            interval: Theme.animModal + 40
+            repeat: false
+            onTriggered: if (!mLoader.shown) mLoader._mounted = false
+        }
+        active: mLoader._mounted
+    }
 
     function openBatchExport(ids: var): void {
         if (!ids || ids.length === 0) {
@@ -133,24 +155,26 @@ Item {
         }
     }
 
-    ModalLoader { z: 20; active: LibraryController.lockConflictOpen; sourceComponent: Component { LibraryLockModal {} } }
+    ModalLoader { z: 20; shown: LibraryController.lockConflictOpen; sourceComponent: Component { LibraryLockModal {} } }
     ModalLoader {
-        active: host.libraryManagerModalOpen
+        id: libraryManagerLoader
+        shown: host.libraryManagerModalOpen
         sourceComponent: Component {
             LibraryManagerModal {
                 objectName: "libraryManagerModal"
-                open: true
+                open: libraryManagerLoader.shown
                 onOpenImportModal: host.importModalOpen = true
                 onOpenSyncModal: host.syncModalOpen = true
                 onClosed: host.libraryManagerModalOpen = false
             }
         }
     }
-    ModalLoader { active: host.importModalOpen; sourceComponent: Component { ImportModal { open: true; onClosed: host.importModalOpen = false } } }
+    ModalLoader { id: importModalLoader; shown: host.importModalOpen; sourceComponent: Component { ImportModal { open: importModalLoader.shown; onClosed: host.importModalOpen = false } } }
     ModalLoader {
-        active: host.trashConfirmOpen
+        id: trashConfirmLoader
+        shown: host.trashConfirmOpen
         sourceComponent: Component {
-            TrashConfirmModal { open: true; pendingAssetIds: host.trashConfirmAssetIds; onConfirmed: host.clearGallerySelection(); onClosed: host.trashConfirmOpen = false }
+            TrashConfirmModal { open: trashConfirmLoader.shown; pendingAssetIds: host.trashConfirmAssetIds; onConfirmed: host.clearGallerySelection(); onClosed: host.trashConfirmOpen = false }
         }
     }
     ModalLoader {
@@ -170,8 +194,9 @@ Item {
         }
     }
     ModalLoader {
+        id: folderDeleteLoader
         z: 12
-        active: host.folderDeleteConfirmOpen
+        shown: host.folderDeleteConfirmOpen
         sourceComponent: Component {
             MConfirmModal {
                 objectName: "folderDeleteConfirmModal"
@@ -181,7 +206,7 @@ Item {
                 readonly property int exclCount: Number(host.folderDeletePlan.exclusiveCount || 0)
                 readonly property int sharedCount: Number(host.folderDeletePlan.sharedCount || 0)
 
-                open: true
+                open: folderDeleteLoader.shown
                 title: "删除文件夹及素材"
                 warningTitle: "删除「" + fname + "」" + (subCount > 0 ? ("（含 " + subCount + " 个子文件夹）") : "")
                 bullets: [
@@ -199,8 +224,9 @@ Item {
         }
     }
     ModalLoader {
+        id: folderDissolveLoader
         z: 12
-        active: host.folderDissolveConfirmOpen
+        shown: host.folderDissolveConfirmOpen
         sourceComponent: Component {
             MConfirmModal {
                 objectName: "folderDissolveConfirmModal"
@@ -211,7 +237,7 @@ Item {
                 readonly property int assetCount: Number(host.folderDissolvePlan.directAssetCount || 0)
                 readonly property int uncatCount: Number(host.folderDissolvePlan.uncategorizedAssetCount || 0)
 
-                open: true
+                open: folderDissolveLoader.shown
                 title: "解散文件夹"
                 warningTitle: "解散「" + fname + "」"
                 bullets: [
@@ -269,20 +295,21 @@ Item {
         }
     }
     ModalLoader {
-        active: host.pluginModalOpen
+        id: pluginModalLoader
+        shown: host.pluginModalOpen
         sourceComponent: Component {
             PluginManagerModal {
-                open: true
+                open: pluginModalLoader.shown
                 backdropSource: host.backdropSource
                 selectedAssetIds: host.selectedAssetIds
                 onClosed: host.pluginModalOpen = false
             }
         }
     }
-    ModalLoader { active: host.syncModalOpen; sourceComponent: Component { SyncModal { open: true; onClosed: host.syncModalOpen = false } } }
+    ModalLoader { id: syncModalLoader; shown: host.syncModalOpen; sourceComponent: Component { SyncModal { open: syncModalLoader.shown; onClosed: host.syncModalOpen = false } } }
     ModalLoader {
         id: ctxOverlays
-        z: 0
+        z: 24
         active: false
         readonly property bool anyModalOpen: item ? Boolean(item.anyModalOpen) : false
         readonly property bool compareOpen: item ? Boolean(item.compareOpen) : false
@@ -299,23 +326,25 @@ Item {
         sourceComponent: Component { GalleryOverlaysHost { anchors.fill: parent; onSelectionCleared: host.clearGallerySelection() } }
     }
     ModalLoader {
-        active: host.preferencesModalOpen
+        id: preferencesModalLoader
+        shown: host.preferencesModalOpen
         sourceComponent: Component {
             PreferencesModal {
                 activeTab: host.preferencesModalTab
-                open: true
+                open: preferencesModalLoader.shown
                 backdropSource: host.backdropSource
                 onClosed: host.preferencesModalOpen = false
             }
         }
     }
-    ModalLoader { active: host.duplicateStudioOpen; sourceComponent: Component { DuplicateStudioModal { open: true; onClosed: host.duplicateStudioOpen = false } } }
-    ModalLoader { active: host.batchExportModalOpen; sourceComponent: Component { BatchExportModal { pendingAssetIds: host.batchExportAssetIds; open: true; onClosed: host.batchExportModalOpen = false } } }
+    ModalLoader { id: duplicateStudioLoader; shown: host.duplicateStudioOpen; sourceComponent: Component { DuplicateStudioModal { open: duplicateStudioLoader.shown; onClosed: host.duplicateStudioOpen = false } } }
+    ModalLoader { id: batchExportLoader; shown: host.batchExportModalOpen; sourceComponent: Component { BatchExportModal { pendingAssetIds: host.batchExportAssetIds; open: batchExportLoader.shown; onClosed: host.batchExportModalOpen = false } } }
     ModalLoader {
-        active: host.insightsModalOpen
+        id: insightsModalLoader
+        shown: host.insightsModalOpen
         sourceComponent: Component {
             LibraryInsightsModal {
-                open: true
+                open: insightsModalLoader.shown
                 onClosed: host.insightsModalOpen = false
                 onJumpToSection: (sec) => { AppShellController.activePage = "gallery"; LibraryController.selectSection(sec) }
                 onOpenDuplicateStudio: host.duplicateStudioOpen = true
@@ -384,12 +413,12 @@ Item {
         }
     }
     ModalLoader {
-        active: AiMcpController.confirmOpen
+        shown: AiMcpController.confirmOpen
         z: 30
         sourceComponent: Component { AiConfirmModal {} }
     }
     ModalLoader {
-        active: AiMcpController.stackDrawerOpen
+        shown: AiMcpController.stackDrawerOpen
         z: 28
         sourceComponent: Component {
             StackDrawerModal {
@@ -399,27 +428,27 @@ Item {
         }
     }
     ModalLoader {
-        active: AiMcpController.diffPreviewOpen
+        shown: AiMcpController.diffPreviewOpen
         z: 32
         sourceComponent: Component { AiDiffPreviewModal {} }
     }
     ModalLoader {
-        active: AiMcpController.suggestedTagsModalOpen
+        shown: AiMcpController.suggestedTagsModalOpen
         z: 29
         sourceComponent: Component { AiSuggestedTagsModal {} }
     }
     ModalLoader {
-        active: AiMcpController.cullingModalOpen
+        shown: AiMcpController.cullingModalOpen
         z: 27
         sourceComponent: Component { CullingStudioModal {} }
     }
     ModalLoader {
-        active: AiMcpController.referencePackModalOpen
+        shown: AiMcpController.referencePackModalOpen
         z: 27
         sourceComponent: Component { ReferencePackModal {} }
     }
     ModalLoader {
-        active: AiMcpController.watchInboxModalOpen
+        shown: AiMcpController.watchInboxModalOpen
         z: 27
         sourceComponent: Component { WatchInboxModal {} }
     }

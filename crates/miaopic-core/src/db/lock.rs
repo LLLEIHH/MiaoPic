@@ -234,7 +234,14 @@ impl LibraryLock {
                 .ok()
                 .map(|()| Self { path: path.to_path_buf(), owner: owner.clone(), owned: true })
         } else {
-            let _ = fs::rename(&claim_path, path);
+            // 仅当目标位尚未被新活锁占据时归位（hard_link 绝不覆写已存在文件，消除 Windows rename TOCTOU）
+            if fs::hard_link(&claim_path, path).is_ok() {
+                let _ = fs::remove_file(&claim_path);
+            } else if !path.exists() {
+                let _ = fs::rename(&claim_path, path);
+            } else {
+                let _ = fs::remove_file(&claim_path);
+            }
             None
         }
     }

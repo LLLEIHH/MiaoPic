@@ -356,10 +356,6 @@ pub fn find_gs_executable() -> Option<PathBuf> {
         .clone()
 }
 
-pub fn is_gs_available() -> bool {
-    find_gs_executable().is_some()
-}
-
 /// 经由常驻 L4 Ghostscript CLI 管道渲染纯文本 EPS，返回 PNG 字节流。
 pub fn render_eps_via_gs(eps_bytes: &[u8], target_edge_hint: Option<u32>) -> MiaoResult<Vec<u8>> {
     let gs_bin = find_gs_executable().ok_or_else(|| {

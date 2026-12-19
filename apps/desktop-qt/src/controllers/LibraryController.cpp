@@ -98,6 +98,12 @@ void LibraryController::shutdown(bool silent) {
     }
     m_assets.clear();
     m_assetIndexById.clear();
+    ++m_dataEpoch;
+    m_snapshotTruncated = false;
+    m_snapshotMatchedTotal = 0;
+    const bool wasLoadingMore = m_loadingMoreAssets;
+    m_loadingMoreAssets = false;
+    m_metaPending = false;
     m_tags.clear();
     m_smartFolders.clear();
     m_boards.clear();
@@ -124,6 +130,7 @@ void LibraryController::shutdown(bool silent) {
     if (hadSubfolders) emit subfoldersChanged();
     emit recentFoldersChanged();
     emit snapshotChanged();
+    if (wasLoadingMore) emit loadingMoreChanged();
     emit layoutUpdated();
 }
 
@@ -170,6 +177,9 @@ void LibraryController::openLibrary(const QString& dbPath, bool readOnly, bool f
                 emit libraryOpenFailed(normalized, true, res.message);
                 return;
             }
+            if (res.code == MiaoFfiErrorCode_Cancelled) {
+                return;
+            }
             if (!res.isOk()) {
                 m_lastError = res.message;
                 if (m_libraryOpen && !m_readOnly) {
@@ -208,6 +218,11 @@ void LibraryController::openLibrary(const QString& dbPath, bool readOnly, bool f
             m_readOnly = obj.value(QStringLiteral("readOnly")).toBool(false);
             m_libraryOpen = true;
             m_metaLoaded = false;
+            m_metaPending = false;
+            if (m_loadingMoreAssets) {
+                m_loadingMoreAssets = false;
+                emit loadingMoreChanged();
+            }
             m_layoutUpToDate = false;
             m_didStartupPrewarm = false;
             m_lastError.clear();
@@ -537,7 +552,7 @@ std::shared_ptr<LibraryController::ParsedSnapshotData> LibraryController::parseS
     out->layoutColumns = columns;
     out->layoutViewMode = viewMode;
     out->layoutFooterHeight = footerHeight;
-    if (!out->assets.empty()) {
+    if (!out->assets.empty() && containerWidth > 0.0) {
         computeLayoutPair(containerWidth, columns, viewMode, footerHeight, out->assets.size(),
                           ratios, &out->layoutBuffer, &out->layoutIndex, nullptr);
     }
@@ -548,15 +563,25 @@ void LibraryController::requestSnapshot(bool includeMeta) {
     if (!m_libraryOpen || m_engineCtrl == nullptr || !m_engineCtrl->engineHandle().isValid()) {
         return;
     }
-    const QJsonObject qObj = buildSnapshotQueryObject(includeMeta);
+    // 粘性保留未完成的元数据刷新诉求，防止并发的纯视图请求覆盖掉先前的 includeMeta=true
+    if (includeMeta) m_metaPending = true;
+    const bool effectiveIncludeMeta = includeMeta || m_metaPending;
+    const QJsonObject qObj = buildSnapshotQueryObject(effectiveIncludeMeta);
     const uint64_t snapSeq = ++m_snapshotSeq;
     const uint64_t expectedEpoch = m_libraryEpoch;
+    if (m_loadingMoreAssets) {
+        m_loadingMoreAssets = false;
+        emit loadingMoreChanged();
+    }
 
     FfiAsync::dispatch(
         m_engineCtrl->engineHandle(), m_engineCtrl->dispatcher(), this,
         miaopic_library_snapshot_async,
         [this, snapSeq, expectedEpoch](const FfiCallResult& res) {
             if (snapSeq != m_snapshotSeq || expectedEpoch != m_libraryEpoch || !m_libraryOpen) {
+                return;
+            }
+            if (res.code == MiaoFfiErrorCode_Cancelled) {
                 return;
             }
             if (!res.isOk()) {
@@ -598,6 +623,113 @@ void LibraryController::requestSnapshot(bool includeMeta) {
         m_currentDbPath.toUtf8().constData(), JsonUtil::toCompact(qObj).constData());
 }
 
+void LibraryController::loadMoreAssets() {
+    if (!m_libraryOpen || !m_snapshotTruncated || m_loadingMoreAssets ||
+        !m_similarAssetIds.isEmpty() || m_engineCtrl == nullptr ||
+        !m_engineCtrl->engineHandle().isValid()) {
+        return;
+    }
+    m_loadingMoreAssets = true;
+    emit loadingMoreChanged();
+
+    QJsonObject qObj = buildSnapshotQueryObject(false);
+    qObj.insert(QStringLiteral("offset"), static_cast<qint64>(m_assets.size()));
+    qObj.insert(QStringLiteral("limit"), 10000);
+    const uint64_t expectedSnapSeq = m_snapshotSeq;
+    const uint64_t expectedEpoch = m_libraryEpoch;
+
+    FfiAsync::dispatchOrFail(
+        m_engineCtrl->engineHandle(), m_engineCtrl->dispatcher(), this,
+        miaopic_library_snapshot_async,
+        [this, expectedSnapSeq, expectedEpoch](const FfiCallResult& res) {
+            if (expectedSnapSeq != m_snapshotSeq || expectedEpoch != m_libraryEpoch ||
+                !m_libraryOpen) {
+                return;
+            }
+            if (res.code == MiaoFfiErrorCode_Cancelled || !res.isOk()) {
+                m_loadingMoreAssets = false;
+                emit loadingMoreChanged();
+                if (res.code != MiaoFfiErrorCode_Cancelled) {
+                    m_lastError = res.message;
+                    emit libraryStateChanged();
+                }
+                return;
+            }
+            UiAsync::runOnPool(
+                nullptr, this,
+                [payloadCopy = res.payloadJsonUtf8, dbPathCopy = m_currentDbPath,
+                 mediaRevCopy = m_mediaRevision, prevThumbRevs = collectPrevThumbRevs()]() {
+                    return parseSnapshotInWorker(payloadCopy, dbPathCopy, mediaRevCopy,
+                                                 prevThumbRevs, 0.0, 1, QStringLiteral("masonry"),
+                                                 0.0);
+                },
+                [this, expectedSnapSeq, expectedEpoch](std::shared_ptr<ParsedSnapshotData> parsed) {
+                    if (expectedSnapSeq != m_snapshotSeq || expectedEpoch != m_libraryEpoch ||
+                        !m_libraryOpen) {
+                        return;
+                    }
+                    m_loadingMoreAssets = false;
+                    emit loadingMoreChanged();
+                    if (parsed) applyAppendedPage(std::move(parsed));
+                });
+        },
+        [this, expectedSnapSeq, expectedEpoch](const FfiCallResult& submit) {
+            if (expectedSnapSeq != m_snapshotSeq || expectedEpoch != m_libraryEpoch) return;
+            m_loadingMoreAssets = false;
+            m_lastError = submit.message;
+            emit loadingMoreChanged();
+            emit libraryStateChanged();
+        },
+        m_currentDbPath.toUtf8().constData(), JsonUtil::toCompact(qObj).constData());
+}
+
+void LibraryController::applyAppendedPage(std::shared_ptr<ParsedSnapshotData> parsed) {
+    if (!parsed) return;
+    size_t appended = 0;
+    QVector<QPair<QString, MediaSourceEntry>> newEntries;
+    newEntries.reserve(static_cast<qsizetype>(parsed->assets.size()));
+    m_assets.reserve(m_assets.size() + parsed->assets.size());
+    for (size_t i = 0; i < parsed->assets.size(); ++i) {
+        AssetCardRecord& rec = parsed->assets[i];
+        if (m_assetIndexById.contains(rec.id)) continue;
+        const auto newIdx = static_cast<uint32_t>(m_assets.size());
+        m_assetIndexById.insert(rec.id, newIdx);
+        if (i < static_cast<size_t>(parsed->assetMediaEntries.size())) {
+            newEntries.append(parsed->assetMediaEntries[static_cast<qsizetype>(i)]);
+        }
+        m_assets.push_back(std::move(rec));
+        ++appended;
+    }
+
+    const int reportedTotal = parsed->rootObj.value(QStringLiteral("matchedTotal"))
+                                  .toInt(static_cast<int>(m_assets.size()));
+    m_snapshotMatchedTotal = std::max(reportedTotal, static_cast<int>(m_assets.size()));
+    const bool serverTruncated = parsed->rootObj.value(QStringLiteral("truncated")).toBool(false);
+    // 若服务端无新增有效项，强制停止继续翻页以防死循环
+    m_snapshotTruncated = serverTruncated && appended > 0;
+
+    if (appended > 0) {
+        ++m_dataEpoch;
+        if (m_mediaRegistry != nullptr && !newEntries.isEmpty()) {
+            m_mediaRegistry->upsertSources(newEntries);
+        }
+        m_layoutUpToDate = false;
+        rebuildLayoutFromAssets();
+    }
+    emit snapshotChanged();
+
+    if (!m_pendingLocateAssetId.isEmpty()) {
+        const QString targetId = std::exchange(m_pendingLocateAssetId, QString());
+        const auto it = m_assetIndexById.constFind(targetId);
+        if (it != m_assetIndexById.constEnd() && it.value() < m_assets.size()) {
+            emit assetLocateReady(static_cast<int>(it.value()), targetId);
+        } else if (m_snapshotTruncated && m_assets.size() < 200000) {
+            m_pendingLocateAssetId = targetId;
+            loadMoreAssets();
+        }
+    }
+}
+
 void LibraryController::applyParsedSnapshot(std::shared_ptr<ParsedSnapshotData> parsed) {
     if (!parsed) return;
     const bool metaIncluded = parsed->metaIncluded;
@@ -606,6 +738,7 @@ void LibraryController::applyParsedSnapshot(std::shared_ptr<ParsedSnapshotData> 
 
     if (metaIncluded) {
         m_metaLoaded = true;
+        m_metaPending = false;
         m_libraryName = std::move(parsed->libraryName);
         m_libraryMode = std::move(parsed->libraryMode);
         m_countAll = parsed->countAll;
@@ -626,6 +759,10 @@ void LibraryController::applyParsedSnapshot(std::shared_ptr<ParsedSnapshotData> 
 
     m_assets = std::move(parsed->assets);
     m_assetIndexById = std::move(parsed->assetIndexById);
+    ++m_dataEpoch;
+    m_snapshotTruncated = parsed->rootObj.value(QStringLiteral("truncated")).toBool(false);
+    m_snapshotMatchedTotal =
+        parsed->rootObj.value(QStringLiteral("matchedTotal")).toInt(static_cast<int>(m_assets.size()));
     if (m_mediaRegistry != nullptr) {
         m_mediaRegistry->upsertSources(parsed->assetMediaEntries);
     }
@@ -660,6 +797,9 @@ void LibraryController::applyParsedSnapshot(std::shared_ptr<ParsedSnapshotData> 
         const auto it = m_assetIndexById.constFind(targetId);
         if (it != m_assetIndexById.constEnd() && it.value() < m_assets.size()) {
             emit assetLocateReady(static_cast<int>(it.value()), targetId);
+        } else if (m_snapshotTruncated && m_assets.size() < 200000) {
+            m_pendingLocateAssetId = targetId;
+            loadMoreAssets();
         } else if (m_nav.section != QStringLiteral("all")) {
             m_pendingLocateAssetId = targetId;
             resetAllFilters();
@@ -695,6 +835,7 @@ void LibraryController::triggerStartupThumbPrewarm() {
 
 void LibraryController::reloadAllThumbnails() {
     ++m_mediaRevision;
+    ++m_dataEpoch;
     for (AssetCardRecord& rec : m_assets) rec.thumbRevision = m_mediaRevision;
     emit cardDataChanged();
 }

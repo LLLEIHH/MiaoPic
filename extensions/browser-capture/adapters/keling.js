@@ -7,12 +7,12 @@
       return /(klingai\.com|kelingai\.com)$/i.test(url.hostname);
     },
     extract(imgEl) {
-      const container = imgEl.closest("[class*='detail' i], [class*='modal' i], main") || document.body;
+      const container = (imgEl && imgEl.closest("[class*='detail' i], [class*='modal' i], main")) || document.body;
       const promptNode =
         container.querySelector("[class*='prompt' i], textarea, [class*='desc' i]") || null;
       const rawPrompt = (
         (promptNode && (promptNode.value || promptNode.innerText)) ||
-        imgEl.getAttribute("alt") ||
+        (imgEl && imgEl.getAttribute("alt")) ||
         ""
       ).trim();
 

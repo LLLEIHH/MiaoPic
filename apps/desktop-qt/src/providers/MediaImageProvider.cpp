@@ -305,8 +305,8 @@ MediaImageResponse::MediaImageResponse(MediaRegistry* registry, QThreadPool* poo
 
 bool MediaImageResponse::resolveSourceOrFail(MediaRegistry* registry, const QString& key,
                                              const QString& kind, MediaSourceEntry* outEntry) {
-    if (!registry) {
-        deliver(this, {}, QStringLiteral("ERR_UNKNOWN: MediaRegistry 未初始化"));
+    if (!registry || !m_registryState || !m_registryState->isAlive()) {
+        deliver(this, {}, QStringLiteral("ERR_CANCELLED: 媒体服务未初始化或正在关闭"));
         return false;
     }
     auto failWith = [&](const MediaLoadState& st) {

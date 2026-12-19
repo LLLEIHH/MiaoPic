@@ -185,9 +185,11 @@ impl MiaoEngineHandle {
         Ok(())
     }
 
-    /// 优雅关闭运行时：先取消全部导入与插件任务、停止监听器、广播取消通知，再在超时内等待工作线程退出。
+    /// 优雅关闭运行时（幂等）：先取消全部导入与插件任务、停止监听器、广播取消通知，再在超时内等待工作线程退出。
     pub fn shutdown(&self) {
-        self.shutting_down.store(true, Ordering::SeqCst);
+        if self.shutting_down.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let _ = self.import_tasks.cancel_all();
         crate::plugin_ops::cancel_all_plugin_actions();
         crate::ai_mcp_ops::shutdown_mcp_server();

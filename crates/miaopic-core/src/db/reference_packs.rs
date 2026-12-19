@@ -507,7 +507,7 @@ pub fn export_reference_pack(
     fs::create_dir_all(&out_dir)
         .map_err(|e| MiaoError::IoPermission(format!("创建参考包导出目录失败: {e}")))?;
 
-    let tile_size = req.tile_size.clamp(192, 1024);
+    let mut tile_size = req.tile_size.clamp(192, 1024);
     let fmt = if req.format.trim().eq_ignore_ascii_case("webp") {
         "webp"
     } else {
@@ -531,11 +531,32 @@ pub fn export_reference_pack(
     let pad: u32 = 20;
     let gap: u32 = 16;
     let header_h: u32 = 34;
+
+    // 限制拼图总边长（≤ 16384）与总像素数（≤ 64M，约 256 MB RGBA），防止超大参考包触发 OOM
+    const MAX_SHEET_EDGE: u64 = 16_384;
+    const MAX_SHEET_PIXELS: u64 = 64_000_000;
+    let calc_dims = |ts: u32| -> (u64, u64) {
+        let cw = u64::from(pad) * 2 + u64::from(cols) * u64::from(ts) + u64::from(cols.saturating_sub(1)) * u64::from(gap);
+        let ch = u64::from(pad) * 2 + u64::from(rows) * u64::from(ts + header_h) + u64::from(rows.saturating_sub(1)) * u64::from(gap);
+        (cw, ch)
+    };
+    while tile_size > 128 {
+        let (cw, ch) = calc_dims(tile_size);
+        if cw <= MAX_SHEET_EDGE && ch <= MAX_SHEET_EDGE && cw.saturating_mul(ch) <= MAX_SHEET_PIXELS {
+            break;
+        }
+        tile_size = (tile_size * 3 / 4).max(128);
+    }
+    let (cw64, ch64) = calc_dims(tile_size);
+    if cw64 > MAX_SHEET_EDGE || ch64 > MAX_SHEET_EDGE || cw64.saturating_mul(ch64) > MAX_SHEET_PIXELS {
+        return Err(MiaoError::InvalidArgs(format!(
+            "参考包条目过多（{count} 项，画布 {cw64}×{ch64} 超出 16384 边长或 64MP 内存安全上限），请减少条目后导出"
+        )));
+    }
     let cell_w = tile_size;
     let cell_h = tile_size + header_h;
-
-    let canvas_w = pad * 2 + cols * cell_w + (cols.saturating_sub(1)) * gap;
-    let canvas_h = pad * 2 + rows * cell_h + (rows.saturating_sub(1)) * gap;
+    let canvas_w = cw64 as u32;
+    let canvas_h = ch64 as u32;
     let mut canvas = DecodedImage {
         width: canvas_w,
         height: canvas_h,

@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use serde_json::{json, Value};
+use serde_json::json;
 
 use miaopic_ai::{
     build_semantic_index_batch, resolve_slot, run_chat_turn, run_nl_search, run_vision_batch,
@@ -13,7 +13,9 @@ use miaopic_ai::{
 use miaopic_core::db::{ai_chat, embeddings, pool};
 
 use crate::ai_mcp_ops::{current_ui_context, emit_qt_event, make_confirm_hook};
+use crate::clipboard_import::effective_read_only;
 use crate::error::{MiaoFfiErrorCode, MiaoFfiResult};
+use crate::ffi_util::json_ok as ok_json;
 
 static ACTIVE_AI_CANCEL: LazyLock<Mutex<Option<Arc<AtomicBool>>>> =
     LazyLock::new(|| Mutex::new(None));
@@ -74,6 +76,7 @@ pub fn chat_send_sync(
     user_text: &str,
     attach_images: bool,
 ) -> MiaoFfiResult {
+    let read_only = effective_read_only(db_path, read_only);
     let store = AiConfigStore::in_dir(config_dir);
     let ui_ctx = current_ui_context();
     let confirm_hook = Some(make_confirm_hook("sidebar"));
@@ -99,7 +102,7 @@ pub fn chat_send_sync(
     );
 
     match res {
-        Ok(turn) => ok_json(&serde_json::to_value(turn).unwrap_or_else(|_| json!({}))),
+        Ok(turn) => ok_json(&turn),
         Err(e) => MiaoFfiResult::from_core_error(&e),
     }
 }
@@ -129,6 +132,7 @@ pub fn vision_batch_sync(
         VisionBatchMode::ReversePrompt => "AI 反推提示词",
     };
 
+    let read_only = effective_read_only(db_path, read_only);
     let res = run_vision_batch(&store, db_path, read_only, &asset_ids, mode, cancel, |done, total, item| {
         emit_qt_event(
             "ai.task_progress",
@@ -148,7 +152,7 @@ pub fn vision_batch_sync(
                     }),
                 );
             }
-            ok_json(&serde_json::to_value(report).unwrap_or_else(|_| json!({})))
+            ok_json(&report)
         }
         Err(e) => MiaoFfiResult::from_core_error(&e),
     }
@@ -169,6 +173,7 @@ pub fn build_semantic_index_sync(
     let store = AiConfigStore::in_dir(config_dir);
     let cancel = begin_bg_task_cancel();
 
+    let read_only = effective_read_only(db_path, read_only);
     match build_semantic_index_batch(
         &store,
         db_path,
@@ -182,7 +187,7 @@ pub fn build_semantic_index_sync(
             );
         },
     ) {
-        Ok(report) => ok_json(&serde_json::to_value(report).unwrap_or_else(|_| json!({}))),
+        Ok(report) => ok_json(&report),
         Err(e) => MiaoFfiResult::from_core_error(&e),
     }
 }
@@ -209,14 +214,7 @@ pub fn nl_search_sync(
 ) -> MiaoFfiResult {
     let store = AiConfigStore::in_dir(config_dir);
     match run_nl_search(&store, db_path, natural_query, folder_id, limit) {
-        Ok(res) => ok_json(&serde_json::to_value(res).unwrap_or_else(|_| json!({}))),
+        Ok(res) => ok_json(&res),
         Err(e) => MiaoFfiResult::from_core_error(&e),
-    }
-}
-
-fn ok_json(v: &Value) -> MiaoFfiResult {
-    match serde_json::to_string(v) {
-        Ok(s) => MiaoFfiResult::ok_json(s),
-        Err(e) => MiaoFfiResult::err(MiaoFfiErrorCode::Unknown, format!("JSON 序列化失败: {e}")),
     }
 }

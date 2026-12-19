@@ -93,6 +93,10 @@ class LibraryController : public MasonrySourceBase {
     Q_PROPERTY(QString similarLabel READ similarLabel NOTIFY filterChanged)
     Q_PROPERTY(int countAll READ countAll NOTIFY snapshotChanged)
     Q_PROPERTY(int countOrphans READ countOrphans NOTIFY snapshotChanged)
+    Q_PROPERTY(bool snapshotTruncated READ snapshotTruncated NOTIFY snapshotChanged)
+    Q_PROPERTY(int snapshotMatchedTotal READ snapshotMatchedTotal NOTIFY snapshotChanged)
+    Q_PROPERTY(bool hasMoreAssets READ hasMoreAssets NOTIFY snapshotChanged)
+    Q_PROPERTY(bool loadingMoreAssets READ loadingMoreAssets NOTIFY loadingMoreChanged)
     Q_PROPERTY(int countUntagged READ countUntagged NOTIFY snapshotChanged)
     Q_PROPERTY(int countTrashed READ countTrashed NOTIFY snapshotChanged)
     Q_PROPERTY(int currentAssetCount READ currentAssetCount NOTIFY snapshotChanged)
@@ -201,6 +205,7 @@ public:
     Q_INVOKABLE QVariantMap folderInfoAtVisibleRow(int row) const { return m_folderModel.folderInfoAtVisibleRow(row); }
     Q_INVOKABLE int inlineDraftRowIndex() const { return m_folderModel.inlineDraftRowIndex(); }
     Q_INVOKABLE void refreshSnapshot() { requestSnapshot(true); }
+    Q_INVOKABLE void loadMoreAssets();
     void reloadAllThumbnails();
     Q_INVOKABLE void recomputeLayout(double containerWidth, int columns,
                                      const QString& viewMode = QStringLiteral("masonry"),
@@ -227,6 +232,7 @@ public:
     // MasonrySourceBase 接口
     [[nodiscard]] std::shared_ptr<const LayoutBuffer> buffer() const override { return m_buffer; }
     [[nodiscard]] std::shared_ptr<const LayoutIndex> index() const override { return m_index; }
+    [[nodiscard]] uint64_t dataEpoch() const noexcept override { return m_dataEpoch; }
     [[nodiscard]] QString thumbnailUrlForIndex(uint32_t itemIndex) const override;
     [[nodiscard]] QString cardTitleForIndex(uint32_t i) const override { return i < m_assets.size() ? m_assets[i].fileName : QString(); }
     [[nodiscard]] QString cardSubtitleForIndex(uint32_t itemIndex) const override;
@@ -243,6 +249,7 @@ public:
     [[nodiscard]] QString cardStackIdForIndex(uint32_t i) const override { return i < m_assets.size() ? m_assets[i].stackId : QString(); }
     [[nodiscard]] int cardStackCountForIndex(uint32_t i) const override { return i < m_assets.size() ? m_assets[i].stackCount : 0; }
     [[nodiscard]] QString cardProvenanceForIndex(uint32_t i) const override { return i < m_assets.size() ? m_assets[i].provenanceType : QString(); }
+    void fillCardSnapshot(uint32_t itemIndex, MasonryCardSnapshot& out) const override;
 
     [[nodiscard]] bool libraryOpen() const noexcept { return m_libraryOpen; }
     [[nodiscard]] bool readOnly() const noexcept { return m_readOnly; }
@@ -266,6 +273,12 @@ public:
     [[nodiscard]] int countUntagged() const noexcept { return m_countUntagged; }
     [[nodiscard]] int countTrashed() const noexcept { return m_countTrashed; }
     [[nodiscard]] int currentAssetCount() const noexcept { return static_cast<int>(m_assets.size()); }
+    [[nodiscard]] bool snapshotTruncated() const noexcept { return m_snapshotTruncated; }
+    [[nodiscard]] int snapshotMatchedTotal() const noexcept { return m_snapshotMatchedTotal; }
+    [[nodiscard]] bool hasMoreAssets() const noexcept {
+        return m_snapshotTruncated && m_similarAssetIds.isEmpty();
+    }
+    [[nodiscard]] bool loadingMoreAssets() const noexcept { return m_loadingMoreAssets; }
     [[nodiscard]] int currentSubfolderCount() const noexcept {
         return static_cast<int>(m_currentSubfolders.size());
     }
@@ -324,6 +337,7 @@ signals:
     void filterChanged();
     void historyChanged();
     void snapshotChanged();
+    void loadingMoreChanged();
     void subfoldersChanged();
     void recentFoldersChanged();
     void lockConflictChanged();
@@ -356,6 +370,7 @@ private:
         const QHash<QString, int>& prevThumbRevs, double containerWidth, int columns,
         const QString& viewMode, double footerHeight);
     void applyParsedSnapshot(std::shared_ptr<ParsedSnapshotData> parsed);
+    void applyAppendedPage(std::shared_ptr<ParsedSnapshotData> parsed);
     QJsonObject buildSnapshotQueryObject(bool includeMeta = true) const;
     void applySnapshotSearchMeta(const QJsonObject& obj, bool metaIncluded);
     void leaveNonFilterableSection(bool includeUntagged = false);
@@ -395,10 +410,13 @@ private:
     QString m_lastViewMode = QStringLiteral("masonry");
     double m_lastFooterHeight = 44.0;
     int m_mediaRevision = 1;
+    uint64_t m_dataEpoch = 1;
     uint64_t m_libraryEpoch = 1;
     uint64_t m_openSeq = 0;
     uint64_t m_snapshotSeq = 0;
     bool m_metaLoaded = false;
+    bool m_metaPending = false;
+    bool m_loadingMoreAssets = false;
     bool m_layoutUpToDate = false;
     bool m_didStartupPrewarm = false;
 
@@ -432,6 +450,8 @@ private:
     int m_countOrphans = 0;
     int m_countUntagged = 0;
     int m_countTrashed = 0;
+    bool m_snapshotTruncated = false;
+    int m_snapshotMatchedTotal = 0;
 
     bool m_lockConflictOpen = false;
     QString m_lockConflictPath;

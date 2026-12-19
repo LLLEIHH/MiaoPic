@@ -147,6 +147,7 @@ set(_qml_components
     qml/components/FolderColorMenuRow.qml
     qml/components/MToast.qml
     qml/components/DockNoticeBanner.qml
+    qml/components/WindowCaptionButtons.qml
 )
 foreach(_f IN LISTS _qml_components)
     get_filename_component(_name "${_f}" NAME)
@@ -182,6 +183,7 @@ set(_qml_panels
     qml/panels/BoardImageMenu.qml
     qml/panels/BoardMultiMenu.qml
     qml/panels/BoardContextMenu.qml
+    qml/panels/BoardShortcuts.qml
     qml/panels/BoardWindow.qml
     qml/panels/SmartFolderPanel.qml
     qml/panels/FolderTreePanel.qml

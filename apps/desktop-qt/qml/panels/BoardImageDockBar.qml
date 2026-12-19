@@ -38,15 +38,27 @@ Item {
     readonly property bool canReorder: dockRoot.writable && !dockRoot.isLocked
     readonly property bool canRemove: dockRoot.writable && !dockRoot.isLocked
 
+    // 合并视口与几何变化为单次 120ms 防抖重采，杜绝平移/缩放期间每帧 4~5 次 FBO 重绘
+    Timer {
+        id: glassRecaptureTimer
+        interval: 120
+        repeat: false
+        onTriggered: if (dockRoot.visible) dockRoot.glassEpoch += 1
+    }
+    function scheduleGlassRecapture(): void {
+        if (dockRoot.visible) glassRecaptureTimer.restart()
+    }
+
     Component.onCompleted: if (dockRoot.visible) dockRoot.glassEpoch += 1
-    onVisibleChanged: if (visible) dockRoot.glassEpoch += 1
-    onXChanged: if (visible) dockRoot.glassEpoch += 1
-    onYChanged: if (visible) dockRoot.glassEpoch += 1
-    onWidthChanged: if (visible) dockRoot.glassEpoch += 1
-    onHeightChanged: if (visible) dockRoot.glassEpoch += 1
-    onViewportXChanged: if (visible) dockRoot.glassEpoch += 1
-    onViewportYChanged: if (visible) dockRoot.glassEpoch += 1
-    onCanvasZoomChanged: if (visible) dockRoot.glassEpoch += 1
+    onVisibleChanged: {
+        if (visible) { glassRecaptureTimer.stop(); dockRoot.glassEpoch += 1 }
+        else glassRecaptureTimer.stop()
+    }
+    onXChanged: scheduleGlassRecapture()
+    onYChanged: scheduleGlassRecapture()
+    onViewportXChanged: scheduleGlassRecapture()
+    onViewportYChanged: scheduleGlassRecapture()
+    onCanvasZoomChanged: scheduleGlassRecapture()
 
     Connections {
         target: AppShellController

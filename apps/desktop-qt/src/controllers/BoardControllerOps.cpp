@@ -325,13 +325,17 @@ void BoardController::updateNodeText(const QString& nodeId, const QString& textO
     const int idx = findNodeIndex(nodeId);
     if (idx < 0 || isNodeEffectivelyLocked(nodeId)) return;
 
-    BoardUndoEntry u;
     BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
-    u.beforeNodes.insert(n.id, n);
+    const QString key =
+        n.nodeType == QStringLiteral("frame") ? QStringLiteral("title") : QStringLiteral("text");
     QJsonObject obj = JsonUtil::parseObject(n.propsJson);
-    obj.insert(n.nodeType == QStringLiteral("frame") ? QStringLiteral("title")
-                                                     : QStringLiteral("text"),
-               textOrTitle);
+    if (obj.value(key).toString() == textOrTitle) {
+        return;
+    }
+
+    BoardUndoEntry u;
+    u.beforeNodes.insert(n.id, n);
+    obj.insert(key, textOrTitle);
     n.propsJson = JsonUtil::toCompactString(obj);
     n.syncPropsCache();
     u.afterNodes.insert(n.id, n);
@@ -415,12 +419,23 @@ void BoardController::moveNodesInMemory(const QStringList& nodeIds, double dxWor
     QSet<QString> movedFrames;
     QVector<int> affectedRows;
     affectedRows.reserve(static_cast<qsizetype>(nodeIds.size()));
+    auto hasMovingAncestor = [&](const QString& startParent) -> bool {
+        QSet<QString> visited;
+        for (QString anc = startParent; !anc.isEmpty() && !visited.contains(anc);) {
+            if (moving.contains(anc)) return true;
+            visited.insert(anc);
+            const int pIdx = findNodeIndex(anc);
+            if (pIdx < 0) break;
+            anc = m_nodes[static_cast<size_t>(pIdx)].parentId;
+        }
+        return false;
+    };
     for (size_t i = 0; i < m_nodes.size(); ++i) {
         BoardNodeItemData& n = m_nodes[i];
         if (!moving.contains(n.id)) continue;
         if (isNodeEffectivelyLocked(n.id)) continue;
-        // 若父小画板也在本次移动集中，不重复叠加子节点局部坐标
-        if (!n.parentId.isEmpty() && moving.contains(n.parentId)) continue;
+        // 若任意祖先小画板也在本次移动集中，不重复叠加后代节点局部坐标（防祖孙嵌套双倍位移）
+        if (!n.parentId.isEmpty() && hasMovingAncestor(n.parentId)) continue;
         n.x += dxWorld;
         n.y += dyWorld;
         markDirtyUpsert(n.id);

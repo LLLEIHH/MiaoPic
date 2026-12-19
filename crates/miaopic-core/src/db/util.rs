@@ -12,6 +12,20 @@ use crate::error::{MiaoError, MiaoResult};
 /// SQLite `IN (?, ?, ...)` 单批安全上限（远低于默认 `SQLITE_MAX_VARIABLE_NUMBER = 999`）。
 pub const SQL_IN_CHUNK: usize = 500;
 
+/// 规范化路径用于跨斜杠与大小写（Windows）比较。
+pub fn normalize_path_key(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    let trimmed = s.trim_end_matches('/');
+    #[cfg(windows)]
+    {
+        trimmed.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        trimmed.to_string()
+    }
+}
+
 /// 生成 `?,?,...` 占位符串（当 `start_idx == 0` 用 `?`，否则用 `?start,?start+1,...`）。
 pub fn in_placeholders(start_idx: usize, count: usize) -> String {
     if count == 0 {
@@ -92,15 +106,17 @@ pub fn join_root_rel_path(root_path: &str, rel_path: &str) -> PathBuf {
     }
 }
 
-/// 计算字符串前缀范围查询的排他上界（替代 `LIKE 'prefix%'` 走索引范围扫描）。
+/// 计算字符串前缀范围查询的最小严格排他上界（按 Unicode 标量递增，兼容 UTF-8 尾字节 `0xBF` 如“画板”）。
 pub fn prefix_upper_bound(prefix: &str) -> String {
-    let mut bytes = prefix.as_bytes().to_vec();
-    while let Some(last) = bytes.pop() {
-        if last < 0xFF {
-            bytes.push(last + 1);
-            if let Ok(s) = String::from_utf8(bytes.clone()) {
-                return s;
-            }
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(last) = chars.pop() {
+        let code = last as u32;
+        if let Some(next_ch) = char::from_u32(code + 1).or_else(|| {
+            // 跳过 UTF-16 代理区 U+D800..=U+DFFF
+            (code == 0xD7FF).then_some('\u{E000}')
+        }) {
+            chars.push(next_ch);
+            return chars.into_iter().collect();
         }
     }
     format!("{prefix}\u{10FFFF}")
@@ -209,4 +225,30 @@ pub fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
 #[cfg(not(windows))]
 pub fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
     fs::rename(src, dst)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_upper_bound_handles_utf8_0xbf_tail_cjk_prefixes() {
+        // '板' = U+677F -> UTF-8 [0xE6, 0x9D, 0xBF]（末字节 0xBF）
+        for prefix in ["画板", "画板/", "/画板/子目录", "a", "abc\u{10FFFF}"] {
+            let bound = prefix_upper_bound(prefix);
+            assert!(
+                bound.as_str() > prefix,
+                "bound {bound:?} must be strictly greater than {prefix:?}"
+            );
+            let child = format!("{prefix}任意后缀");
+            assert!(
+                child.as_str() >= prefix && child.as_str() < bound.as_str(),
+                "child {child:?} must fall within [{prefix:?}, {bound:?})"
+            );
+        }
+        // 非匹配前缀（如 '松' = U+677E < '板'，'极' = U+6781 > '板'）不得落入 "画板" 区间
+        let bound = prefix_upper_bound("画板");
+        assert!("画松" < "画板");
+        assert!("画极" >= bound.as_str());
+    }
 }

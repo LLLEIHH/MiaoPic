@@ -37,7 +37,7 @@ void AiMcpController::refreshReferencePacks() {
         return;
     }
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e4_list_reference_packs_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) return;
@@ -83,7 +83,7 @@ void AiMcpController::loadReferencePackDetail(const QString& packId) {
     }
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray pidUtf8 = pid.toUtf8();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e4_get_reference_pack_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) {
@@ -154,7 +154,7 @@ void AiMcpController::saveReferencePack(const QString& packId, const QString& na
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray body = JsonUtil::toCompact(payload);
     const bool ro = m_library->readOnly();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e4_save_reference_pack_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) {
@@ -176,7 +176,7 @@ void AiMcpController::deleteReferencePack(const QString& packId) {
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray pidUtf8 = packId.trimmed().toUtf8();
     const bool ro = m_library->readOnly();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e4_delete_reference_pack_async,
         [this, deletedId = packId.trimmed()](const FfiCallResult& res) {
             if (!res.isOk()) {
@@ -211,7 +211,7 @@ void AiMcpController::syncReferencePackFromBoardFrame(const QString& boardId,
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray body = JsonUtil::toCompact(payload);
     const bool ro = m_library->readOnly();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e4_sync_pack_from_board_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) {
@@ -245,7 +245,7 @@ void AiMcpController::exportReferencePack(const QString& packId, const QString& 
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray body = JsonUtil::toCompact(payload);
 
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e4_export_reference_pack_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) {
@@ -281,7 +281,7 @@ void AiMcpController::feedReferencePackToComfyUi(const QString& packId, const QS
     const QByteArray body = JsonUtil::toCompact(payload);
     const bool ro = m_library->readOnly();
 
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e4_feed_pack_to_comfyui_async,
         [this](const FfiCallResult& res) {
             m_generatingImage = false;
@@ -306,7 +306,7 @@ void AiMcpController::refreshWatchInboxes() {
         return;
     }
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e4_list_watch_inboxes_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) return;
@@ -362,7 +362,7 @@ void AiMcpController::saveWatchInbox(const QString& ruleId, const QString& name,
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray body = JsonUtil::toCompact(payload);
     const bool ro = m_library->readOnly();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e4_save_watch_inbox_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) {
@@ -382,7 +382,7 @@ void AiMcpController::deleteWatchInbox(const QString& ruleId) {
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray ridUtf8 = ruleId.trimmed().toUtf8();
     const bool ro = m_library->readOnly();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e4_delete_watch_inbox_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) {
@@ -401,7 +401,7 @@ void AiMcpController::reloadWatchInboxes() {
         (m_library && m_library->libraryOpen()) ? m_library->currentDbPath() : QString();
     const QByteArray dbUtf8 = dbPathStr.toUtf8();
     const bool ro = m_library && m_library->readOnly();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e4_reload_watch_inboxes_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) return;
@@ -420,7 +420,7 @@ void AiMcpController::scanWatchInboxNow(const QString& ruleId) {
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray ridUtf8 = ruleId.trimmed().toUtf8();
     const bool ro = m_library->readOnly();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e4_scan_watch_inbox_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) {
@@ -443,7 +443,7 @@ void AiMcpController::scanWatchInboxNow(const QString& ruleId) {
 void AiMcpController::rotateIngestToken() {
     if (!m_engine || !m_engine->engineHandle().isValid()) return;
     const QByteArray dirUtf8 = m_configDir.toUtf8();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e4_rotate_ingest_token_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) {

@@ -100,7 +100,7 @@ impl OnnxRuntimeProbe {
             if !cand.is_file() && cand != Path::new("onnxruntime.dll") {
                 continue;
             }
-            if let Ok(lib) = unsafe { Library::new(&cand) } {
+            if let Ok(lib) = load_ort_library(&cand) {
                 let ver = probe_ort_version(&lib);
                 let has_dml = unsafe {
                     lib.get::<*const c_void>(b"OrtSessionOptionsAppendExecutionProvider_DML\0")
@@ -170,9 +170,30 @@ pub struct OrtRuntime {
     dml_append_fn: Option<unsafe extern "system" fn(*mut c_void, c_int) -> *mut c_void>,
 }
 
+fn load_ort_library(dll_path: &Path) -> Result<Library, libloading::Error> {
+    #[cfg(windows)]
+    {
+        // Windows 绝对路径优先启用 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS，
+        // 确保同目录 DirectML.dll 等伴生依赖不会被系统目录旧版本或 PATH 误解析
+        const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+        const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
+        if dll_path.is_absolute() {
+            if let Ok(win_lib) = unsafe {
+                libloading::os::windows::Library::load_with_flags(
+                    dll_path,
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+                )
+            } {
+                return Ok(Library::from(win_lib));
+            }
+        }
+    }
+    unsafe { Library::new(dll_path) }
+}
+
 impl OrtRuntime {
     pub fn load(dll_path: &Path) -> Result<Self, String> {
-        let lib = unsafe { Library::new(dll_path) }
+        let lib = load_ort_library(dll_path)
             .map_err(|e| format!("加载 onnxruntime.dll 失败: {e}"))?;
 
         let api = unsafe {
@@ -319,20 +340,32 @@ impl OrtRuntime {
         release_handle(self.api, SLOT_RELEASE_SESSION_OPTIONS, opts);
         create_res?;
 
-        let input_names = query_io_names(
+        let input_names = match query_io_names(
             self.api,
             session,
             self.allocator,
             SLOT_SESSION_GET_INPUT_COUNT,
             SLOT_SESSION_GET_INPUT_NAME,
-        )?;
-        let output_names = query_io_names(
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                release_handle(self.api, SLOT_RELEASE_SESSION, session);
+                return Err(e);
+            }
+        };
+        let output_names = match query_io_names(
             self.api,
             session,
             self.allocator,
             SLOT_SESSION_GET_OUTPUT_COUNT,
             SLOT_SESSION_GET_OUTPUT_NAME,
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                release_handle(self.api, SLOT_RELEASE_SESSION, session);
+                return Err(e);
+            }
+        };
 
         Ok(OrtSessionHandle {
             api: self.api,
@@ -371,7 +404,7 @@ impl OrtSessionHandle {
         shape: &[i64],
     ) -> Result<Vec<OrtOutputTensor>, String> {
         let input_name = pick_input_name(&self.input_names, preferred_input)?;
-        let mut buf = data.to_vec();
+        // ORT CreateTensorWithDataAsOrtValue 对输入张量严格只读，零拷贝直接借用调用方切片避免每帧 11MB 克隆
         let mut in_val: *mut c_void = ptr::null_mut();
         unsafe {
             let create_tensor: unsafe extern "system" fn(
@@ -387,8 +420,8 @@ impl OrtSessionHandle {
                 self.api,
                 create_tensor(
                     self.mem_info,
-                    buf.as_mut_ptr().cast(),
-                    std::mem::size_of_val(buf.as_slice()),
+                    data.as_ptr() as *mut c_void,
+                    std::mem::size_of_val(data),
                     shape.as_ptr(),
                     shape.len(),
                     ONNX_TENSOR_FLOAT,
@@ -398,7 +431,6 @@ impl OrtSessionHandle {
         }
         let res = self.run_single_input_value(&input_name, in_val);
         release_handle(self.api, SLOT_RELEASE_VALUE, in_val);
-        drop(buf);
         res
     }
 
@@ -569,34 +601,45 @@ fn read_tensor_f32(
 
         let mut total_elems: usize = 1;
         for &d in &dims {
-            if d > 0 {
-                total_elems = total_elems.saturating_mul(d as usize);
+            if d < 0 {
+                return Err(format!("输出张量 {name} 包含非法负维度 {d}"));
             }
+            if d == 0 {
+                total_elems = 0;
+                break;
+            }
+            total_elems = total_elems
+                .checked_mul(d as usize)
+                .ok_or_else(|| format!("输出张量 {name} 元素数溢出"))?;
         }
 
-        let mut data_ptr: *mut c_void = ptr::null_mut();
-        unsafe {
-            let get_data: unsafe extern "system" fn(
-                *mut c_void,
-                *mut *mut c_void,
-            ) -> *mut c_void = std::mem::transmute(*api.add(SLOT_GET_TENSOR_MUTABLE_DATA));
-            check_status(api, get_data(val, &mut data_ptr))?;
-        }
-        if data_ptr.is_null() {
-            return Err(format!("输出张量 {name} 数据指针为空"));
-        }
+        let data = if total_elems == 0 {
+            Vec::new()
+        } else {
+            let mut data_ptr: *mut c_void = ptr::null_mut();
+            unsafe {
+                let get_data: unsafe extern "system" fn(
+                    *mut c_void,
+                    *mut *mut c_void,
+                ) -> *mut c_void = std::mem::transmute(*api.add(SLOT_GET_TENSOR_MUTABLE_DATA));
+                check_status(api, get_data(val, &mut data_ptr))?;
+            }
+            if data_ptr.is_null() {
+                return Err(format!("输出张量 {name} 数据指针为空"));
+            }
 
-        let data = match elem_type {
-            ONNX_TENSOR_FLOAT => {
-                let slice = unsafe { std::slice::from_raw_parts(data_ptr as *const f32, total_elems) };
-                slice.to_vec()
-            }
-            ONNX_TENSOR_FLOAT16 => {
-                let slice = unsafe { std::slice::from_raw_parts(data_ptr as *const u16, total_elems) };
-                slice.iter().map(|&h| f16_bits_to_f32(h)).collect()
-            }
-            other => {
-                return Err(format!("输出张量 {name} 类型不受支持（enum={other}）"));
+            match elem_type {
+                ONNX_TENSOR_FLOAT => {
+                    let slice = unsafe { std::slice::from_raw_parts(data_ptr as *const f32, total_elems) };
+                    slice.to_vec()
+                }
+                ONNX_TENSOR_FLOAT16 => {
+                    let slice = unsafe { std::slice::from_raw_parts(data_ptr as *const u16, total_elems) };
+                    slice.iter().map(|&h| f16_bits_to_f32(h)).collect()
+                }
+                other => {
+                    return Err(format!("输出张量 {name} 类型不受支持（enum={other}）"));
+                }
             }
         };
 

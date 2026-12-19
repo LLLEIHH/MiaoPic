@@ -347,13 +347,6 @@ struct MiaoFfiResult miaopic_ai_generate_image_async(const struct MiaoEngineHand
                                                      MiaoFfiAsyncCallback callback,
                                                      void *user_data);
 
-struct MiaoFfiResult miaopic_ai_list_lineage_async(const struct MiaoEngineHandle *handle,
-                                                   uint64_t request_id,
-                                                   const char *db_path,
-                                                   const char *asset_id,
-                                                   MiaoFfiAsyncCallback callback,
-                                                   void *user_data);
-
 struct MiaoFfiResult miaopic_ext_mcp_save_server_async(const struct MiaoEngineHandle *handle,
                                                        uint64_t request_id,
                                                        const char *config_dir,
@@ -771,12 +764,6 @@ struct MiaoFfiResult miaopic_e3_resolve_suggested_tag_async(const struct MiaoEng
                                                             MiaoFfiAsyncCallback callback,
                                                             void *user_data);
 
-struct MiaoFfiResult miaopic_e3_get_taxonomy_policy_async(const struct MiaoEngineHandle *handle,
-                                                          uint64_t request_id,
-                                                          const char *db_path,
-                                                          MiaoFfiAsyncCallback callback,
-                                                          void *user_data);
-
 struct MiaoFfiResult miaopic_e3_set_taxonomy_policy_async(const struct MiaoEngineHandle *handle,
                                                           uint64_t request_id,
                                                           const char *db_path,
@@ -1129,14 +1116,6 @@ struct MiaoFfiResult miaopic_folder_set_color_async(const struct MiaoEngineHandl
                                                     MiaoFfiAsyncCallback callback,
                                                     void *user_data);
 
-struct MiaoFfiResult miaopic_folder_move_async(const struct MiaoEngineHandle *handle,
-                                               uint64_t request_id,
-                                               const char *db_path,
-                                               const char *folder_id,
-                                               const char *new_parent_id,
-                                               MiaoFfiAsyncCallback callback,
-                                               void *user_data);
-
 struct MiaoFfiResult miaopic_folder_delete_async(const struct MiaoEngineHandle *handle,
                                                  uint64_t request_id,
                                                  const char *db_path,
@@ -1268,14 +1247,6 @@ struct MiaoFfiResult miaopic_smart_folder_rename_async(const struct MiaoEngineHa
                                                        const char *new_name,
                                                        MiaoFfiAsyncCallback callback,
                                                        void *user_data);
-
-struct MiaoFfiResult miaopic_smart_folder_update_query_async(const struct MiaoEngineHandle *handle,
-                                                             uint64_t request_id,
-                                                             const char *db_path,
-                                                             const char *id,
-                                                             const char *query_text,
-                                                             MiaoFfiAsyncCallback callback,
-                                                             void *user_data);
 
 struct MiaoFfiResult miaopic_smart_folder_delete_async(const struct MiaoEngineHandle *handle,
                                                        uint64_t request_id,

@@ -63,15 +63,6 @@ pub fn decode_pdf_or_ai_scaled(
     decode_pdf_or_ai_scaled_arc(Arc::new(bytes.to_vec()), target_edge_hint, is_ai)
 }
 
-/// 零额外整文件拷贝版本的 PDF/AI 解码（直接接管调用方已读 `Vec<u8>` 并包装为 `Arc<Vec<u8>>` 传给 `hayro`）。
-pub fn decode_pdf_or_ai_scaled_owned(
-    bytes: Vec<u8>,
-    target_edge_hint: Option<u32>,
-    is_ai: bool,
-) -> MiaoResult<(DecodedImage, u32, u32)> {
-    decode_pdf_or_ai_scaled_arc(Arc::new(bytes), target_edge_hint, is_ai)
-}
-
 /// 零拷贝共享 `Arc<Vec<u8>>` 版本的 PDF/AI 解码（`hayro::PdfData` 直接共享 `Arc` 而不复制原始 PDF 字节）。
 pub fn decode_pdf_or_ai_scaled_arc(
     bytes: Arc<Vec<u8>>,

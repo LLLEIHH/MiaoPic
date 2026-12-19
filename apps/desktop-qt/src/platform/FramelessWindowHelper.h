@@ -46,7 +46,7 @@ signals:
 
 private:
     void applyWin32FrameStyles();
-    void syncQtCustomMargins();
+    void syncQtCustomMargins(unsigned int overrideDpi = 0);
     void setMaxHovered(bool hovered);
     void syncNativeMaximizedState();
 

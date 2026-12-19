@@ -27,6 +27,34 @@ fn is_external_mcp_source(source: ActionSource) -> bool {
     matches!(source, ActionSource::McpHttp | ActionSource::McpStdio)
 }
 
+/// 在 `strict_diff` 模式下拦截无对应 Diff 提案结构体的外部 MCP 写工具：
+/// 桌面离线直接返回 `ERR_APPROVAL_REQUIRED`，桌面在线则强制经桌面弹窗确认并复核实时权限。
+fn require_strict_approval(
+    ctx: &ToolContext<'_>,
+    tier: AgentPermissionTier,
+    title: &str,
+    summary: String,
+    affected_count: usize,
+    risk_level: &str,
+    preview_items: Vec<String>,
+) -> MiaoResult<()> {
+    if is_external_mcp_source(ctx.source) && ctx.permissions.is_strict_diff() {
+        if !ctx.ui_context.desktop_online {
+            return Err(MiaoError::InvalidArgs(format!(
+                "ERR_APPROVAL_REQUIRED: 当前处于「严格先审后改（Strict Diff）」模式且 MiaoPic 桌面端离线，已拒绝直接落盘（{title}）。请打开 MiaoPic 桌面端审批或在偏好设置中切换审批策略。"
+            )));
+        }
+        ctx.require_confirmation(ConfirmRequest {
+            title: title.to_string(),
+            summary,
+            affected_count,
+            risk_level: risk_level.to_string(),
+            preview_items,
+        })?;
+    }
+    ctx.verify_live_auth(Some(tier))
+}
+
 fn require_or_create_strict_proposal(
     ctx: &ToolContext<'_>,
     db_path: &std::path::Path,
@@ -280,6 +308,15 @@ pub fn set_asset_custom_meta(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<T
     if ns.is_empty() {
         return Err(MiaoError::InvalidArgs("namespace 不能为空".into()));
     }
+    require_strict_approval(
+        ctx,
+        AgentPermissionTier::Organize,
+        "写入素材扩展元数据",
+        format!("来自 {}：为素材 {} 写入 {} 条扩展元数据（{}）", ctx.client_name, p.asset_id, p.entries.len(), ns),
+        p.entries.len().max(1),
+        "medium",
+        vec![p.asset_id.clone()],
+    )?;
 
     let (batch_id, written) = pool::with_rw(db_path, |db| {
         let existing = plugin_store::meta_list_for_asset(db.conn(), &p.asset_id, Some(ns))?;
@@ -508,6 +545,15 @@ pub fn upsert_smart_folder(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<Too
     let db_path = ctx.require_writable_db()?;
     let p: UpsertSmartFolderArgs = serde_json::from_value(args)
         .map_err(|e| MiaoError::InvalidArgs(format!("upsert_smart_folder 参数错误: {e}")))?;
+    require_strict_approval(
+        ctx,
+        AgentPermissionTier::Organize,
+        "创建或更新智能文件夹",
+        format!("来自 {}：保存智能文件夹「{}」", ctx.client_name, p.name),
+        1,
+        "medium",
+        vec![p.name.clone()],
+    )?;
 
     let (batch_id, sf_val) = pool::with_rw(db_path, |db| {
         let (sf, op) = if let Some(id) = p.id.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -588,6 +634,15 @@ pub fn add_asset_annotations(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<T
     if p.pins.is_empty() {
         return Err(MiaoError::InvalidArgs("pins 不能为空".into()));
     }
+    require_strict_approval(
+        ctx,
+        AgentPermissionTier::Organize,
+        "添加图像空间图钉批注",
+        format!("来自 {}：为素材 {} 添加 {} 条批注", ctx.client_name, p.asset_id, p.pins.len()),
+        p.pins.len(),
+        "medium",
+        vec![p.asset_id.clone()],
+    )?;
 
     let (batch_id, created) = pool::with_rw(db_path, |db| {
         let mut created = Vec::with_capacity(p.pins.len());
@@ -650,6 +705,15 @@ pub fn create_board(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolOutput
         Some(s) if !s.trim().is_empty() => Some(BoardBgStyle::parse(s.trim())?),
         _ => None,
     };
+    require_strict_approval(
+        ctx,
+        AgentPermissionTier::Board,
+        "新建白板",
+        format!("来自 {}：新建白板「{}」", ctx.client_name, p.name),
+        1,
+        "medium",
+        vec![p.name.clone()],
+    )?;
 
     let (batch_id, meta) = pool::with_rw(db_path, |db| {
         let meta = board::create_board(db.conn(), &p.name, p.folder_id.as_deref(), bg)?;
@@ -727,6 +791,18 @@ pub fn mutate_board_nodes(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<Tool
     if total_ops == 0 {
         return Err(MiaoError::InvalidArgs("upserts 与 deleteIds 不能同时为空".into()));
     }
+    require_strict_approval(
+        ctx,
+        AgentPermissionTier::Board,
+        "编排白板节点",
+        format!(
+            "来自 {}：对白板 {} 执行 {} 项节点变更（更新/新增 {}、删除 {}）",
+            ctx.client_name, p.board_id, total_ops, p.upserts.len(), p.delete_ids.len()
+        ),
+        total_ops,
+        if p.delete_ids.is_empty() { "medium" } else { "high" },
+        vec![p.board_id.clone()],
+    )?;
 
     let (batch_id, created_ids, updated_count, removed_count) = pool::with_rw(db_path, |db| {
         let (_meta, before_nodes) = board::load_board(db.conn(), &p.board_id)?;
@@ -871,6 +947,15 @@ pub fn arrange_board_layout(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<To
         "column" | "columns" => ArrangeMode::Column,
         other => return Err(MiaoError::InvalidArgs(format!("未知排版模式: {other}"))),
     };
+    require_strict_approval(
+        ctx,
+        AgentPermissionTier::Board,
+        "自动排版白板节点",
+        format!("来自 {}：以 {} 模式重排白板 {}", ctx.client_name, p.mode, p.board_id),
+        p.node_ids.len().max(1),
+        "medium",
+        vec![p.board_id.clone()],
+    )?;
 
     let (batch_id, arranged_count) = pool::with_rw(db_path, |db| {
         let (_meta, before_nodes) = board::load_board(db.conn(), &p.board_id)?;
@@ -972,6 +1057,15 @@ pub fn undo_action_batch(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolO
     let db_path = ctx.require_writable_db()?;
     let p: UndoBatchArgs = serde_json::from_value(args)
         .map_err(|e| MiaoError::InvalidArgs(format!("undo_action_batch 参数错误: {e}")))?;
+    require_strict_approval(
+        ctx,
+        AgentPermissionTier::Organize,
+        "撤销历史操作批次",
+        format!("来自 {}：回滚操作批次 {}", ctx.client_name, p.batch_id),
+        1,
+        "high",
+        vec![p.batch_id.clone()],
+    )?;
 
     let (undone_ops, summary, scopes, board_id, asset_ids) = pool::with_rw(db_path, |db| {
         let Some((batch, ops)) = ai_audit::load_batch_with_ops(db.conn(), &p.batch_id)? else {
@@ -986,7 +1080,10 @@ pub fn undo_action_batch(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolO
         let mut assets_touched = Vec::new();
         let mut undone = 0usize;
 
-        for op in &ops {
+        // 单一 SAVEPOINT 事务 + 按操作逆序回滚（seq DESC），防止半途失败破坏一致性或多次编辑同一目标顺序错乱
+        db.conn().execute_batch("SAVEPOINT undo_action_batch;")?;
+        let run_res: MiaoResult<()> = (|| {
+            for op in ops.iter().rev() {
             match op.op_type.as_str() {
                 "asset_meta_patch" => {
                     let rating = op.before_json.get("rating").and_then(Value::as_i64);
@@ -1150,9 +1247,21 @@ pub fn undo_action_batch(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolO
                 }
                 _ => {}
             }
-        }
+            }
 
-        ai_audit::mark_batch_undone(db.conn(), &p.batch_id)?;
+            ai_audit::mark_batch_undone(db.conn(), &p.batch_id)?;
+            Ok(())
+        })();
+
+        match run_res {
+            Ok(()) => db.conn().execute_batch("RELEASE SAVEPOINT undo_action_batch;")?,
+            Err(e) => {
+                let _ = db
+                    .conn()
+                    .execute_batch("ROLLBACK TO SAVEPOINT undo_action_batch; RELEASE SAVEPOINT undo_action_batch;");
+                return Err(e);
+            }
+        }
         let scopes: Vec<String> = scope_set.into_iter().collect();
         Ok((undone, batch.summary, scopes, board_touched, assets_touched))
     })?;
@@ -1264,6 +1373,15 @@ pub fn manage_asset_stack(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<Tool
     let db_path = ctx.require_writable_db()?;
     let p: ManageStackArgs = serde_json::from_value(args)
         .map_err(|e| MiaoError::InvalidArgs(format!("manage_asset_stack 参数错误: {e}")))?;
+    require_strict_approval(
+        ctx,
+        AgentPermissionTier::Organize,
+        "调整素材叠放分组",
+        format!("来自 {}：执行叠放操作 {}（涉及 {} 项素材）", ctx.client_name, p.action, p.asset_ids.len()),
+        p.asset_ids.len().max(1),
+        if p.action.eq_ignore_ascii_case("dissolve") { "high" } else { "medium" },
+        p.asset_ids.iter().take(5).cloned().collect(),
+    )?;
 
     let (result_json, affected_ids) = pool::with_rw(db_path, |db| {
         let conn = db.conn();
@@ -1331,6 +1449,15 @@ pub fn set_asset_provenance(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<To
     let p: SetProvenanceArgs = serde_json::from_value(args)
         .map_err(|e| MiaoError::InvalidArgs(format!("set_asset_provenance 参数错误: {e}")))?;
     let prov = crate::db::ai_meta::ProvenanceType::parse(&p.provenance_type)?;
+    require_strict_approval(
+        ctx,
+        AgentPermissionTier::Organize,
+        "修改素材溯源标记",
+        format!("来自 {}：将素材 {} 溯源标记改为 {}", ctx.client_name, p.asset_id, prov.as_str()),
+        1,
+        "medium",
+        vec![p.asset_id.clone()],
+    )?;
     pool::with_rw(db_path, |db| {
         crate::db::ai_meta::set_provenance_type(db.conn(), &p.asset_id, prov)
     })?;
@@ -1399,6 +1526,15 @@ pub fn create_reference_pack(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<T
     let db_path = ctx.require_writable_db()?;
     let input: crate::db::reference_packs::ReferencePackUpsert = serde_json::from_value(args)
         .map_err(|e| MiaoError::InvalidArgs(format!("create_reference_pack 参数错误: {e}")))?;
+    require_strict_approval(
+        ctx,
+        AgentPermissionTier::Organize,
+        "创建参考包",
+        format!("来自 {}：创建参考包「{}」（{} 项素材）", ctx.client_name, input.name, input.items.len()),
+        input.items.len().max(1),
+        "medium",
+        vec![input.name.clone()],
+    )?;
 
     let detail = pool::with_rw(db_path, |db| {
         if input.items.is_empty() {

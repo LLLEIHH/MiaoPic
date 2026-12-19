@@ -29,7 +29,7 @@ fn parse_args() -> CliArgs {
             "--library" | "-l" => {
                 if let Some(p) = args.next() {
                     let pb = PathBuf::from(p);
-                    library_path = Some(if pb.is_dir() { pb.join("miaopic.db") } else { pb });
+                    library_path = Some(if pb.is_dir() { pb.join("library.db") } else { pb });
                 }
             }
             "--readonly" | "--read-only" => read_only = true,
@@ -65,11 +65,28 @@ fn try_forward_to_desktop(
     None
 }
 
+fn default_ai_config_dir() -> Option<PathBuf> {
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local_app.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("MiaoPic").join("ai"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join(".miaopic").join("ai"));
+        }
+    }
+    None
+}
+
 pub fn run_from_env() -> i32 {
     let cli = parse_args();
     let discovery_path = default_discovery_path();
 
     let fallback_state = McpRuntimeState::new(ActionSource::McpStdio);
+    fallback_state.set_config_dir(default_ai_config_dir());
     fallback_state.set_library(cli.library_path.clone(), cli.read_only);
     fallback_state.set_permissions(PermissionConfig {
         read: true,

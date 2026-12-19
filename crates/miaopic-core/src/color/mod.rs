@@ -132,11 +132,6 @@ pub fn preset_names() -> Vec<&'static str> {
     PRESET_GROUPS.iter().flat_map(|(zh, _, _)| zh.iter().copied()).collect()
 }
 
-/// 全部英文预设色名。
-pub fn english_preset_names() -> Vec<&'static str> {
-    PRESET_GROUPS.iter().flat_map(|(_, en, _)| en.iter().copied()).collect()
-}
-
 #[cfg(test)]
 #[path = "color_tests.rs"]
 mod tests;

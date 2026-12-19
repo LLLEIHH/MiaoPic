@@ -31,6 +31,14 @@ pub(crate) struct ParsedUrl {
     pub path_and_query: String,
 }
 
+/// 脱敏 URL 中的查询参数（防止 API Key 或令牌泄露到日志/弹窗错误文本）。
+pub fn redact_url_for_log(raw: &str) -> String {
+    match raw.find('?') {
+        Some(idx) => format!("{}?<redacted>", &raw[..idx]),
+        None => raw.to_string(),
+    }
+}
+
 pub(crate) fn parse_url(raw: &str) -> MiaoResult<ParsedUrl> {
     let trimmed = raw.trim();
     let (https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
@@ -38,7 +46,10 @@ pub(crate) fn parse_url(raw: &str) -> MiaoResult<ParsedUrl> {
     } else if let Some(r) = trimmed.strip_prefix("http://") {
         (false, r)
     } else {
-        return Err(MiaoError::InvalidArgs(format!("URL 必须以 http:// 或 https:// 开头: {trimmed}")));
+        return Err(MiaoError::InvalidArgs(format!(
+            "URL 必须以 http:// 或 https:// 开头: {}",
+            redact_url_for_log(trimmed)
+        )));
     };
 
     let (authority, path_and_query) = match rest.find('/') {
@@ -46,15 +57,41 @@ pub(crate) fn parse_url(raw: &str) -> MiaoResult<ParsedUrl> {
         None => (rest, "/".to_string()),
     };
     if authority.is_empty() {
-        return Err(MiaoError::InvalidArgs(format!("URL 缺少主机名: {trimmed}")));
+        return Err(MiaoError::InvalidArgs(format!(
+            "URL 缺少主机名: {}",
+            redact_url_for_log(trimmed)
+        )));
     }
 
-    let (host, port) = if let Some(colon) = authority.rfind(':') {
+    let (host, port) = if authority.starts_with('[') {
+        if let Some(end_bracket) = authority.find(']') {
+            let h = &authority[1..end_bracket];
+            let tail = &authority[end_bracket + 1..];
+            if let Some(p_str) = tail.strip_prefix(':') {
+                let p: u16 = p_str.parse().map_err(|_| {
+                    MiaoError::InvalidArgs(format!("URL 端口非法: {}", redact_url_for_log(trimmed)))
+                })?;
+                (h.to_string(), p)
+            } else if tail.is_empty() {
+                (h.to_string(), if https { 443 } else { 80 })
+            } else {
+                return Err(MiaoError::InvalidArgs(format!(
+                    "URL IPv6 主机格式非法: {}",
+                    redact_url_for_log(trimmed)
+                )));
+            }
+        } else {
+            return Err(MiaoError::InvalidArgs(format!(
+                "URL IPv6 主机缺少闭合括号: {}",
+                redact_url_for_log(trimmed)
+            )));
+        }
+    } else if let Some(colon) = authority.rfind(':') {
         let h = &authority[..colon];
         let p_str = &authority[colon + 1..];
-        let p: u16 = p_str
-            .parse()
-            .map_err(|_| MiaoError::InvalidArgs(format!("URL 端口非法: {trimmed}")))?;
+        let p: u16 = p_str.parse().map_err(|_| {
+            MiaoError::InvalidArgs(format!("URL 端口非法: {}", redact_url_for_log(trimmed)))
+        })?;
         (h.to_string(), p)
     } else {
         (authority.to_string(), if https { 443 } else { 80 })
@@ -65,15 +102,60 @@ pub(crate) fn parse_url(raw: &str) -> MiaoResult<ParsedUrl> {
 
 #[cfg(windows)]
 pub fn send_request(req: &HttpRequest) -> MiaoResult<HttpResponse> {
+    send_request_windows_inner(req, true, 16 * 1024 * 1024).map(|(resp, _)| resp)
+}
+
+/// 带每跳重定向校验的安全 HTTP 请求（禁用 WinHTTP 自动跳转，逐跳执行 `validate_url` 防 SSRF 302 绕过）。
+#[cfg(windows)]
+pub fn send_request_checked_redirects<F>(
+    req: &HttpRequest,
+    max_redirects: usize,
+    max_resp_bytes: usize,
+    mut validate_url: F,
+) -> MiaoResult<HttpResponse>
+where
+    F: FnMut(&str) -> MiaoResult<()>,
+{
+    let mut cur = req.clone();
+    for _hop in 0..=max_redirects {
+        validate_url(&cur.url)?;
+        let (resp, location) = send_request_windows_inner(&cur, false, max_resp_bytes)?;
+        if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+            let Some(loc) = location.filter(|s| !s.trim().is_empty()) else {
+                return Err(MiaoError::IoPermission(format!(
+                    "HTTP {} 重定向缺少 Location 头",
+                    resp.status
+                )));
+            };
+            let next_url = resolve_redirect_url(&cur.url, &loc)?;
+            cur.url = next_url;
+            if resp.status == 303 {
+                cur.method = "GET".into();
+                cur.body = None;
+            }
+            continue;
+        }
+        return Ok(resp);
+    }
+    Err(MiaoError::IoPermission("HTTP 请求重定向次数超过上限".into()))
+}
+
+#[cfg(windows)]
+fn send_request_windows_inner(
+    req: &HttpRequest,
+    follow_redirects: bool,
+    max_resp_bytes: usize,
+) -> MiaoResult<(HttpResponse, Option<String>)> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
     use windows_sys::Win32::Networking::WinHttp::{
         WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
         WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
-        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
-        WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+        WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
     };
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -91,28 +173,30 @@ pub fn send_request(req: &HttpRequest) -> MiaoResult<HttpResponse> {
         }
     }
 
-    let parsed = parse_url(&req.url)?;
-    let ua = to_wide("MiaoPic/3.0");
-    let session = WinHttpHandle(unsafe {
-        WinHttpOpen(
-            ua.as_ptr(),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            ptr::null(),
-            ptr::null(),
-            0,
-        )
-    });
-    if session.0.is_null() {
+    // 进程级共享 WinHTTP Session 连接池（跨请求复用 TCP/TLS Keep-Alive 连接）
+    static SHARED_SESSION: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let session_raw = *SHARED_SESSION.get_or_init(|| {
+        let ua = to_wide("MiaoPic/3.0");
+        let h = unsafe {
+            WinHttpOpen(
+                ua.as_ptr(),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                ptr::null(),
+                ptr::null(),
+                0,
+            )
+        };
+        h as usize
+    }) as *mut std::ffi::c_void;
+    if session_raw.is_null() {
         return Err(MiaoError::IoPermission("WinHTTP 初始化会话失败".into()));
     }
 
-    let t = req.timeout_ms.clamp(1000, 120_000) as i32;
-    unsafe {
-        WinHttpSetTimeouts(session.0, t, t, t, t);
-    }
+    let parsed = parse_url(&req.url)?;
+    let safe_url = redact_url_for_log(&req.url);
 
     let host_w = to_wide(&parsed.host);
-    let conn = WinHttpHandle(unsafe { WinHttpConnect(session.0, host_w.as_ptr(), parsed.port, 0) });
+    let conn = WinHttpHandle(unsafe { WinHttpConnect(session_raw, host_w.as_ptr(), parsed.port, 0) });
     if conn.0.is_null() {
         return Err(MiaoError::IoPermission(format!(
             "连接主机 {}:{} 失败",
@@ -136,6 +220,22 @@ pub fn send_request(req: &HttpRequest) -> MiaoResult<HttpResponse> {
     });
     if hreq.0.is_null() {
         return Err(MiaoError::IoPermission("WinHTTP 创建请求失败".into()));
+    }
+    let t = req.timeout_ms.clamp(1000, 120_000) as i32;
+    unsafe {
+        WinHttpSetTimeouts(hreq.0, t, t, t, t);
+    }
+
+    if !follow_redirects {
+        let mut policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        unsafe {
+            WinHttpSetOption(
+                hreq.0,
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                (&mut policy as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
     }
 
     for (k, v) in &req.headers {
@@ -163,16 +263,14 @@ pub fn send_request(req: &HttpRequest) -> MiaoResult<HttpResponse> {
     };
     if sent == 0 {
         return Err(MiaoError::IoPermission(format!(
-            "HTTP 请求发送失败（请检查端点可达性与网络设置）: {}",
-            req.url
+            "HTTP 请求发送失败（请检查端点可达性与网络设置）: {safe_url}"
         )));
     }
 
     let received = unsafe { WinHttpReceiveResponse(hreq.0, ptr::null_mut()) };
     if received == 0 {
         return Err(MiaoError::IoPermission(format!(
-            "等待 HTTP 响应超时或连接中断: {}",
-            req.url
+            "等待 HTTP 响应超时或连接中断: {safe_url}"
         )));
     }
 
@@ -189,31 +287,74 @@ pub fn send_request(req: &HttpRequest) -> MiaoResult<HttpResponse> {
         );
     }
 
-    const MAX_RESP_BYTES: usize = 16 * 1024 * 1024;
+    let location = if !follow_redirects && matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+        let mut loc_buf = vec![0u16; 2048];
+        let mut loc_bytes = (loc_buf.len() * 2) as u32;
+        let ok = unsafe {
+            WinHttpQueryHeaders(
+                hreq.0,
+                WINHTTP_QUERY_LOCATION,
+                ptr::null(),
+                loc_buf.as_mut_ptr().cast(),
+                &mut loc_bytes,
+                ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            let chars = (loc_bytes as usize / 2).min(loc_buf.len());
+            Some(String::from_utf16_lossy(&loc_buf[..chars]).trim_end_matches('\0').to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let mut resp_body = Vec::new();
     loop {
         let mut avail: u32 = 0;
         let qok = unsafe { WinHttpQueryDataAvailable(hreq.0, &mut avail) };
-        if qok == 0 || avail == 0 {
+        if qok == 0 {
+            // 服务端早拒绝（4xx/5xx 如 401/403）关闭连接时在 Windows 回环可能发 RST；保留状态码给调用方，2xx/3xx 中断则显式报错防静默截断
+            if status_code >= 400 {
+                break;
+            }
+            return Err(MiaoError::IoPermission(format!(
+                "读取 HTTP 响应中断（QueryDataAvailable 失败）: {safe_url}"
+            )));
+        }
+        if avail == 0 {
             break;
         }
         let chunk_len = (avail as usize).min(65536);
         let start = resp_body.len();
-        if start + chunk_len > MAX_RESP_BYTES {
-            return Err(MiaoError::IoPermission("HTTP 响应体积超过 16MB 安全上限".into()));
+        if start + chunk_len > max_resp_bytes {
+            return Err(MiaoError::IoPermission(format!(
+                "HTTP 响应体积超过 {}MB 安全上限",
+                max_resp_bytes / (1024 * 1024)
+            )));
         }
         resp_body.resize(start + chunk_len, 0);
         let mut read: u32 = 0;
         let rok = unsafe {
             WinHttpReadData(hreq.0, resp_body[start..].as_mut_ptr().cast(), chunk_len as u32, &mut read)
         };
+        if rok == 0 {
+            if status_code >= 400 {
+                resp_body.truncate(start);
+                break;
+            }
+            return Err(MiaoError::IoPermission(format!(
+                "读取 HTTP 响应体失败（连接被截断）: {safe_url}"
+            )));
+        }
         resp_body.truncate(start + read as usize);
-        if rok == 0 || read == 0 {
+        if read == 0 {
             break;
         }
     }
 
-    Ok(HttpResponse { status: status_code as u16, body: resp_body })
+    Ok((HttpResponse { status: status_code as u16, body: resp_body }, location))
 }
 
 /// 解析相对或绝对重定向地址。
@@ -545,6 +686,24 @@ where
     let n = resp.body.len() as u64;
     on_progress(n, n);
     Ok(n)
+}
+
+#[cfg(not(windows))]
+pub fn send_request_checked_redirects<F>(
+    req: &HttpRequest,
+    _max_redirects: usize,
+    max_resp_bytes: usize,
+    mut validate_url: F,
+) -> MiaoResult<HttpResponse>
+where
+    F: FnMut(&str) -> MiaoResult<()>,
+{
+    validate_url(&req.url)?;
+    let resp = send_request(req)?;
+    if resp.body.len() > max_resp_bytes {
+        return Err(MiaoError::IoPermission("HTTP 响应体积超过安全上限".into()));
+    }
+    Ok(resp)
 }
 
 #[cfg(not(windows))]

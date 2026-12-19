@@ -40,7 +40,10 @@ MModal {
     FolderDialog {
         id: watchDirDialog
         title: "选择要监听的外部输出目录（如 ComfyUI/output）"
-        onAccepted: root.newPath = selectedFolder.toString()
+        onAccepted: {
+            const p = LibraryController.urlToLocalPath(selectedFolder)
+            if (p.length > 0) root.newPath = p
+        }
     }
 
     ColumnLayout {
@@ -73,15 +76,15 @@ MModal {
                     spacing: 6
                     MTextField {
                         Layout.preferredWidth: 180
-                        text: root.newName
                         placeholder: "规则名称（如 ComfyUI）"
-                        onTextChanged: root.newName = text
+                        onEdited: (t) => root.newName = t
+                        Binding on text { value: root.newName; restoreMode: Binding.RestoreNone }
                     }
                     MTextField {
                         Layout.fillWidth: true
-                        text: root.newPath
                         placeholder: "外部输出目录路径..."
-                        onTextChanged: root.newPath = text
+                        onEdited: (t) => root.newPath = t
+                        Binding on text { value: root.newPath; restoreMode: Binding.RestoreNone }
                     }
                     MButton {
                         text: "浏览..."
@@ -104,9 +107,9 @@ MModal {
                     }
                     MTextField {
                         Layout.fillWidth: true
-                        text: root.newTags
                         placeholder: "默认标签（逗号分隔）"
-                        onTextChanged: root.newTags = text
+                        onEdited: (t) => root.newTags = t
+                        Binding on text { value: root.newTags; restoreMode: Binding.RestoreNone }
                     }
                 }
 

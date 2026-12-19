@@ -375,6 +375,20 @@ pub fn clear_change_log_up_to(conn: &Connection, max_seq: i64) -> MiaoResult<()>
     Ok(())
 }
 
+/// 精确删除本次同步已实际物化并覆盖的 `sync_change_log.seq`，避免多根目录同步误清另一根目录的未推编辑。
+pub fn clear_change_log_seqs(conn: &Connection, seqs: &[i64]) -> MiaoResult<()> {
+    if seqs.is_empty() {
+        return Ok(());
+    }
+    for chunk in seqs.chunks(crate::db::util::SQL_IN_CHUNK) {
+        let ph = crate::db::util::in_placeholders(1, chunk.len());
+        let binds: Vec<&dyn rusqlite::ToSql> =
+            chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        conn.execute(&format!("DELETE FROM sync_change_log WHERE seq IN ({ph})"), binds.as_slice())?;
+    }
+    Ok(())
+}
+
 pub fn is_bootstrapped(conn: &Connection) -> MiaoResult<bool> {
     let val: Option<String> = conn
         .query_row("SELECT value FROM sync_meta WHERE key = 'bootstrapped'", [], |r| r.get(0))
@@ -387,6 +401,35 @@ pub fn mark_bootstrapped(conn: &Connection) -> MiaoResult<()> {
         "INSERT INTO sync_meta (key, value) VALUES ('bootstrapped', '1')
          ON CONFLICT(key) DO UPDATE SET value = '1'",
         [],
+    )?;
+    Ok(())
+}
+
+/// 按根目录作用域查询是否已完成首次全量快照引导（兼容历史单根目录库的全局 `'bootstrapped'` 标记）。
+pub fn is_bootstrapped_for_root(conn: &Connection, root_id: &str) -> MiaoResult<bool> {
+    let scoped_key = format!("bootstrapped:{root_id}");
+    let scoped: Option<String> = conn
+        .query_row("SELECT value FROM sync_meta WHERE key = ?1", params![scoped_key], |r| r.get(0))
+        .optional()?;
+    if let Some(v) = scoped {
+        return Ok(v == "1");
+    }
+    let root_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM library_roots", [], |r| r.get(0))
+        .unwrap_or(0);
+    if root_count <= 1 {
+        return is_bootstrapped(conn);
+    }
+    Ok(false)
+}
+
+/// 按根目录作用域写入首次引导完成标记（多根目录库互不串扰）。
+pub fn mark_bootstrapped_for_root(conn: &Connection, root_id: &str) -> MiaoResult<()> {
+    let scoped_key = format!("bootstrapped:{root_id}");
+    conn.execute(
+        "INSERT INTO sync_meta (key, value) VALUES (?1, '1')
+         ON CONFLICT(key) DO UPDATE SET value = '1'",
+        params![scoped_key],
     )?;
     Ok(())
 }
@@ -605,6 +648,13 @@ struct DirtyEntry {
     changed_at: i64,
 }
 
+/// 按目标根目录物化后的变更操作集合与精确可清理的 `sync_change_log.seq` 列表。
+#[derive(Debug, Clone, Default)]
+pub struct MaterializedDirtyOps {
+    pub ops: Vec<OpEntry>,
+    pub consumed_seqs: Vec<i64>,
+}
+
 /// 仅将 `sync_change_log` 中 `(from_seq_exclusive, to_seq_inclusive]` 物化为规范 `OpEntry`（复杂度 `O(变更数)`）。
 pub fn materialize_dirty_ops(
     conn: &Connection,
@@ -614,8 +664,29 @@ pub fn materialize_dirty_ops(
     clock: &mut HlcClock,
     device_id: &str,
 ) -> MiaoResult<Vec<OpEntry>> {
+    materialize_dirty_ops_scoped(
+        conn,
+        target_root_id,
+        from_seq_exclusive,
+        to_seq_inclusive,
+        clock,
+        device_id,
+    )
+    .map(|m| m.ops)
+}
+
+/// 带精确 `consumed_seqs` 追踪的作用域物化：仅记录属于 `target_root_id`（及库级共享实体）的日志序号，
+/// 绝不误清其他根目录待推送的变更日志。
+pub fn materialize_dirty_ops_scoped(
+    conn: &Connection,
+    target_root_id: &str,
+    from_seq_exclusive: i64,
+    to_seq_inclusive: i64,
+    clock: &mut HlcClock,
+    device_id: &str,
+) -> MiaoResult<MaterializedDirtyOps> {
     if to_seq_inclusive <= from_seq_exclusive {
-        return Ok(Vec::new());
+        return Ok(MaterializedDirtyOps::default());
     }
 
     let raw_entries: Vec<DirtyEntry> = conn
@@ -636,16 +707,17 @@ pub fn materialize_dirty_ops(
         })?
         .collect::<Result<_, _>>()?;
     if raw_entries.is_empty() {
-        return Ok(Vec::new());
+        return Ok(MaterializedDirtyOps::default());
     }
 
-    // 同槽位折叠：同一 (entity_type, entity_id, field_name) 仅保留最后一次动作与时间戳
+    // 同槽位折叠：同一 (entity_type, entity_id, field_name) 仅保留最后一次动作与时间戳，同时记录该槽位覆盖的全部 seq
     let mut coalesced = HashMap::with_capacity(raw_entries.len());
+    let mut slot_seqs: HashMap<(String, String, String), Vec<i64>> =
+        HashMap::with_capacity(raw_entries.len());
     for entry in raw_entries {
-        coalesced.insert(
-            (entry.entity_type.clone(), entry.entity_id.clone(), entry.field_name.clone()),
-            entry,
-        );
+        let key = (entry.entity_type.clone(), entry.entity_id.clone(), entry.field_name.clone());
+        slot_seqs.entry(key.clone()).or_default().push(entry.seq);
+        coalesced.insert(key, entry);
     }
 
     let deleted_ids = |etype: &str, field: Option<&str>| -> HashSet<String> {
@@ -655,31 +727,62 @@ pub fn materialize_dirty_ops(
             .map(|e| e.entity_id.clone())
             .collect()
     };
-    let deleted_assets = deleted_ids("asset", Some("__base"));
+    let deleted_assets_in_root: HashSet<String> = coalesced
+        .values()
+        .filter(|e| {
+            e.entity_type == "asset"
+                && e.field_name == "__base"
+                && e.action == "delete"
+                && (e.aux_text.is_empty() || e.aux_text == target_root_id)
+        })
+        .map(|e| e.entity_id.clone())
+        .collect();
+    let deleted_assets_other_root: HashSet<String> = coalesced
+        .values()
+        .filter(|e| {
+            e.entity_type == "asset"
+                && e.field_name == "__base"
+                && e.action == "delete"
+                && !e.aux_text.is_empty()
+                && e.aux_text != target_root_id
+        })
+        .map(|e| e.entity_id.clone())
+        .collect();
     let deleted_folders = deleted_ids("folder", None);
     let deleted_boards = deleted_ids("board", None);
 
-    let mut asset_in_root_cache: HashMap<String, bool> = HashMap::new();
-    let mut is_asset_in_root = |asset_id: &str| -> MiaoResult<bool> {
-        if let Some(&ok) = asset_in_root_cache.get(asset_id) {
-            return Ok(ok);
+    let mut asset_root_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut asset_root_of = |asset_id: &str| -> MiaoResult<Option<String>> {
+        if let Some(cached) = asset_root_cache.get(asset_id) {
+            return Ok(cached.clone());
         }
-        let ok = conn
-            .query_row("SELECT 1 FROM assets WHERE id = ?1 AND root_id = ?2", params![asset_id, target_root_id], |_| Ok(true))
-            .optional()?
-            .unwrap_or(false);
-        asset_in_root_cache.insert(asset_id.to_string(), ok);
-        Ok(ok)
+        let root: Option<String> = conn
+            .query_row("SELECT root_id FROM assets WHERE id = ?1", params![asset_id], |r| r.get(0))
+            .optional()?;
+        asset_root_cache.insert(asset_id.to_string(), root.clone());
+        Ok(root)
     };
 
     let mut entries: Vec<DirtyEntry> = coalesced.into_values().collect();
     entries.sort_by_key(|e| e.seq);
     let mut staged: Vec<(u8, String, i64, OpKind)> = Vec::with_capacity(entries.len());
+    let mut consumed_seqs: Vec<i64> = Vec::with_capacity(entries.len());
+
+    let consume_slot = |slot_seqs: &HashMap<(String, String, String), Vec<i64>>,
+                        consumed: &mut Vec<i64>,
+                        e: &DirtyEntry| {
+        if let Some(seqs) =
+            slot_seqs.get(&(e.entity_type.clone(), e.entity_id.clone(), e.field_name.clone()))
+        {
+            consumed.extend_from_slice(seqs);
+        }
+    };
 
     for entry in entries {
         let is_del = entry.action == "delete";
         match entry.entity_type.as_str() {
             "folder" => {
+                consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
                 if is_del {
                     staged.push((12, entry.entity_id.clone(), entry.changed_at, OpKind::FolderDelete { id: entry.entity_id }));
                 } else if let Some(op) = conn
@@ -697,12 +800,27 @@ pub fn materialize_dirty_ops(
             "asset" => {
                 if entry.field_name == "__base" && is_del {
                     if entry.aux_text.is_empty() || entry.aux_text == target_root_id {
+                        consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
                         staged.push((13, entry.entity_id.clone(), entry.changed_at, OpKind::AssetDelete { id: entry.entity_id }));
                     }
                     continue;
                 }
-                if deleted_assets.contains(&entry.entity_id) || !is_asset_in_root(&entry.entity_id)? {
+                if deleted_assets_other_root.contains(&entry.entity_id) {
                     continue;
+                }
+                if deleted_assets_in_root.contains(&entry.entity_id) {
+                    consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
+                    continue;
+                }
+                match asset_root_of(&entry.entity_id)? {
+                    Some(ref r) if r == target_root_id => {
+                        consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
+                    }
+                    Some(_) => continue, // 属于其他根目录：严禁消费，保留日志待该根目录同步
+                    None => {
+                        consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
+                        continue;
+                    }
                 }
                 match entry.field_name.as_str() {
                     "__base" => {
@@ -735,8 +853,22 @@ pub fn materialize_dirty_ops(
             }
 
             "asset_tag" => {
-                if deleted_assets.contains(&entry.entity_id) || !is_asset_in_root(&entry.entity_id)? {
+                if deleted_assets_other_root.contains(&entry.entity_id) {
                     continue;
+                }
+                if deleted_assets_in_root.contains(&entry.entity_id) {
+                    consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
+                    continue;
+                }
+                match asset_root_of(&entry.entity_id)? {
+                    Some(ref r) if r == target_root_id => {
+                        consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
+                    }
+                    Some(_) => continue,
+                    None => {
+                        consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
+                        continue;
+                    }
                 }
                 let tag_name = if entry.aux_text.trim().is_empty() { entry.field_name.clone() } else { entry.aux_text };
                 if tag_name.trim().is_empty() {
@@ -754,10 +886,24 @@ pub fn materialize_dirty_ops(
             }
 
             "asset_folder" => {
-                if deleted_assets.contains(&entry.entity_id)
-                    || (!is_del && deleted_folders.contains(&entry.field_name))
-                    || !is_asset_in_root(&entry.entity_id)?
-                {
+                if deleted_assets_other_root.contains(&entry.entity_id) {
+                    continue;
+                }
+                if deleted_assets_in_root.contains(&entry.entity_id) {
+                    consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
+                    continue;
+                }
+                match asset_root_of(&entry.entity_id)? {
+                    Some(ref r) if r == target_root_id => {
+                        consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
+                    }
+                    Some(_) => continue,
+                    None => {
+                        consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
+                        continue;
+                    }
+                }
+                if !is_del && deleted_folders.contains(&entry.field_name) {
                     continue;
                 }
                 let present = !is_del;
@@ -772,29 +918,74 @@ pub fn materialize_dirty_ops(
             }
 
             "annotation" => {
-                if deleted_assets.contains(&entry.aux_text) {
+                if deleted_assets_other_root.contains(&entry.aux_text) {
+                    continue;
+                }
+                if deleted_assets_in_root.contains(&entry.aux_text) {
+                    consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
                     continue;
                 }
                 if is_del {
-                    if !entry.aux_text.is_empty() && !is_asset_in_root(&entry.aux_text)? {
-                        continue;
+                    if !entry.aux_text.is_empty() {
+                        match asset_root_of(&entry.aux_text)? {
+                            Some(ref r) if r == target_root_id => {}
+                            Some(_) => continue,
+                            None => {}
+                        }
                     }
+                    consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
                     staged.push((6, entry.entity_id.clone(), entry.changed_at, OpKind::AnnotationDelete { id: entry.entity_id, asset_id: entry.aux_text }));
-                } else if let Some(op) = conn
-                    .query_row(
-                        &format!("SELECT {ANNOTATION_COLS} FROM asset_annotations an JOIN assets a ON a.id = an.asset_id WHERE an.id = ?1 AND a.root_id = ?2"),
-                        params![entry.entity_id, target_root_id],
-                        map_annotation,
-                    )
-                    .optional()?
-                {
-                    staged.push((6, entry.entity_id, entry.changed_at, op));
+                } else {
+                    if !entry.aux_text.is_empty() {
+                        if let Some(ref r) = asset_root_of(&entry.aux_text)? {
+                            if r != target_root_id {
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(op) = conn
+                        .query_row(
+                            &format!("SELECT {ANNOTATION_COLS} FROM asset_annotations an JOIN assets a ON a.id = an.asset_id WHERE an.id = ?1 AND a.root_id = ?2"),
+                            params![entry.entity_id, target_root_id],
+                            map_annotation,
+                        )
+                        .optional()?
+                    {
+                        consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
+                        staged.push((6, entry.entity_id, entry.changed_at, op));
+                    } else {
+                        let exists_other_root = conn
+                            .query_row(
+                                "SELECT 1 FROM asset_annotations an JOIN assets a ON a.id = an.asset_id WHERE an.id = ?1 AND a.root_id != ?2",
+                                params![entry.entity_id, target_root_id],
+                                |_| Ok(true),
+                            )
+                            .optional()?
+                            .unwrap_or(false);
+                        if !exists_other_root {
+                            consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
+                        }
+                    }
                 }
             }
 
             "plugin_meta" => {
-                if deleted_assets.contains(&entry.entity_id) || !is_asset_in_root(&entry.entity_id)? {
+                if deleted_assets_other_root.contains(&entry.entity_id) {
                     continue;
+                }
+                if deleted_assets_in_root.contains(&entry.entity_id) {
+                    consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
+                    continue;
+                }
+                match asset_root_of(&entry.entity_id)? {
+                    Some(ref r) if r == target_root_id => {
+                        consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
+                    }
+                    Some(_) => continue,
+                    None => {
+                        consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
+                        continue;
+                    }
                 }
                 let Some((plugin_id, meta_key)) = entry.field_name.split_once('\x1f') else {
                     continue;
@@ -821,6 +1012,7 @@ pub fn materialize_dirty_ops(
             }
 
             "board" => {
+                consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
                 if is_del {
                     staged.push((11, entry.entity_id.clone(), entry.changed_at, OpKind::BoardDelete { id: entry.entity_id }));
                 } else if let Some(op) = conn
@@ -832,6 +1024,7 @@ pub fn materialize_dirty_ops(
             }
 
             "board_node" => {
+                consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
                 if deleted_boards.contains(&entry.aux_text) {
                     continue;
                 }
@@ -851,7 +1044,9 @@ pub fn materialize_dirty_ops(
                 }
             }
 
-            _ => {}
+            _ => {
+                consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
+            }
         }
     }
 
@@ -875,5 +1070,8 @@ pub fn materialize_dirty_ops(
         })
         .collect();
     stamped.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    Ok(stamped.into_iter().map(|(_, _, op)| op).collect())
+    Ok(MaterializedDirtyOps {
+        ops: stamped.into_iter().map(|(_, _, op)| op).collect(),
+        consumed_seqs,
+    })
 }

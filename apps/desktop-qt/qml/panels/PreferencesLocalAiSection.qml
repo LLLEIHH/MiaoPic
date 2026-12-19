@@ -76,11 +76,11 @@ ColumnLayout {
     Connections {
         target: AiMcpController
         function onLocalAiStateChanged(): void {
-            if (!mirrorInput.activeFocus && !runtimeUrlInput.activeFocus && !modelsDirInput.activeFocus
-                && !customNameInput.activeFocus && !customVisionInput.activeFocus
-                && !customTextInput.activeFocus && !customTokInput.activeFocus
-                && !customOcrDetInput.activeFocus && !customOcrRecInput.activeFocus
-                && !customOcrDictInput.activeFocus) {
+            if (!mirrorInput.inputFocused && !runtimeUrlInput.inputFocused && !modelsDirInput.inputFocused
+                && !customNameInput.inputFocused && !customVisionInput.inputFocused
+                && !customTextInput.inputFocused && !customTokInput.inputFocused
+                && !customOcrDetInput.inputFocused && !customOcrRecInput.inputFocused
+                && !customOcrDictInput.inputFocused) {
                 localSec.syncInputsFromConfig()
             }
         }
@@ -96,8 +96,8 @@ ColumnLayout {
         id: modelsRootDialog
         title: "选择离线模型保存目录"
         onAccepted: {
-            let p = selectedFolder.toString()
-            if (p.startsWith("file:///")) p = p.slice(8)
+            const p = LibraryController.urlToLocalPath(selectedFolder)
+            if (p.length === 0) return
             modelsDirInput.text = p
             AiMcpController.saveLocalAiConfig({ modelsDir: p })
         }

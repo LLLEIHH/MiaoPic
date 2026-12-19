@@ -40,6 +40,7 @@ class MasonryViewportItem : public QQuickItem {
     Q_PROPERTY(int totalCount READ totalCount NOTIFY layoutMetricsChanged)
     Q_PROPERTY(int selectedIndex READ selectedIndex WRITE setSelectedIndex NOTIFY selectedIndexChanged)
     Q_PROPERTY(int selectedCount READ selectedCount NOTIFY selectionChanged)
+    Q_PROPERTY(int selectionVersion READ selectionVersion NOTIFY selectionChanged)
     Q_PROPERTY(QVariantList selectedIndices READ selectedIndices NOTIFY selectionChanged)
     Q_PROPERTY(bool marqueeActive READ marqueeActive NOTIFY marqueeChanged)
     Q_PROPERTY(QRectF marqueeRect READ marqueeRect NOTIFY marqueeChanged)
@@ -73,6 +74,7 @@ public:
     [[nodiscard]] int selectedIndex() const noexcept { return m_selectedIndex; }
     void setSelectedIndex(int idx);
     [[nodiscard]] int selectedCount() const noexcept { return static_cast<int>(m_selectedIndices.size()); }
+    [[nodiscard]] int selectionVersion() const noexcept { return m_selectionVersion; }
     [[nodiscard]] QVariantList selectedIndices() const;
     [[nodiscard]] bool marqueeActive() const noexcept { return m_marqueeActive; }
     [[nodiscard]] QRectF marqueeRect() const noexcept { return m_marqueeRect; }
@@ -183,11 +185,14 @@ private:
     int m_ctrlWheelAccum = 0;
     int m_hoveredIndex = -1;
     int m_selectedIndex = -1;
+    int m_selectionVersion = 0;
     QSet<int> m_selectedIndices;
     QTimer m_scrollIdleTimer;
     QTimer m_fastScrollSettleTimer;
     QTimer m_poolTrimTimer;
     QElapsedTimer m_lastScrollClock;
+    double m_scrollVelocityEma = 0.0;
+    int m_fastScrollFrames = 0;
     bool m_scrolling = false;
     bool m_fastScrolling = false;
     bool m_scrollbarDragging = false;
@@ -223,6 +228,8 @@ private:
     struct ActiveCardSlot {
         QQuickItem* item = nullptr;
         bool inViewport = false;
+        uint64_t dataEpoch = 0;
+        double footerHeight = -1.0;
     };
 
     QHash<uint32_t, ActiveCardSlot> m_activeCards;

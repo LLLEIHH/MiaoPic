@@ -28,7 +28,7 @@ use miaopic_core::media::palette;
 
 use crate::comfyui::{inject_workflow_bindings, submit_and_fetch_images, upload_image_multipart};
 use crate::config::{AiConfigStore, AiProtocol};
-use crate::http::{send_request, HttpRequest};
+use crate::provider_http::{json_headers, normalized_base_url, post_json};
 use crate::vision::resolve_slot;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -237,15 +237,12 @@ where
 {
     let (provider, api_key, model, max_edge) = resolve_slot(store, "imageGen")
         .or_else(|_| resolve_slot(store, "vlm"))?;
-    let base = provider.base_url.trim().trim_end_matches('/');
+    let base = normalized_base_url(&provider)?;
+    let headers = json_headers(provider.protocol, api_key.as_deref());
     on_progress(&format!("正在调用云端生图模型 {model}..."));
 
     match provider.protocol {
         AiProtocol::OpenaiCompatible => {
-            let mut headers = vec![("Content-Type".into(), "application/json".into())];
-            if let Some(k) = api_key.as_deref().filter(|s| !s.is_empty()) {
-                headers.push(("Authorization".into(), format!("Bearer {k}")));
-            }
             let payload = json!({
                 "model": model,
                 "prompt": req.prompt,
@@ -253,22 +250,13 @@ where
                 "size": "1024x1024",
                 "response_format": "b64_json"
             });
-            let resp = send_request(&HttpRequest {
-                method: "POST".into(),
-                url: format!("{base}/images/generations"),
+            let v = post_json(
+                format!("{base}/images/generations"),
                 headers,
-                body: Some(serde_json::to_vec(&payload).unwrap_or_default()),
-                timeout_ms: 120_000,
-            })?;
-            if !(200..300).contains(&resp.status) {
-                return Err(MiaoError::IoPermission(format!(
-                    "云端生图失败 HTTP {}: {}",
-                    resp.status,
-                    resp.body_text()
-                )));
-            }
-            let v: Value = serde_json::from_slice(&resp.body)
-                .map_err(|e| MiaoError::InvalidArgs(format!("解析云端生图响应失败: {e}")))?;
+                &payload,
+                120_000,
+                "云端生图",
+            )?;
             let mut out = Vec::new();
             if let Some(arr) = v.get("data").and_then(Value::as_array) {
                 for item in arr {
@@ -285,10 +273,6 @@ where
             Ok((out, provider.id, model, String::new()))
         }
         AiProtocol::Gemini => {
-            let mut url = format!("{base}/models/{model}:generateContent");
-            if let Some(k) = api_key.as_deref().filter(|s| !s.is_empty()) {
-                url.push_str(&format!("?key={k}"));
-            }
             let mut parts = vec![json!({ "text": req.prompt })];
             for ref_id in req.reference_asset_ids.iter().take(2) {
                 if let Some(det) = pool::with_ro(db_path, |db| asset_detail::asset_detail(db.conn(), ref_id))? {
@@ -310,22 +294,13 @@ where
                 "contents": [{ "role": "user", "parts": parts }],
                 "generationConfig": { "responseModalities": ["IMAGE", "TEXT"] }
             });
-            let resp = send_request(&HttpRequest {
-                method: "POST".into(),
-                url,
-                headers: vec![("Content-Type".into(), "application/json".into())],
-                body: Some(serde_json::to_vec(&payload).unwrap_or_default()),
-                timeout_ms: 120_000,
-            })?;
-            if !(200..300).contains(&resp.status) {
-                return Err(MiaoError::IoPermission(format!(
-                    "Gemini 生图失败 HTTP {}: {}",
-                    resp.status,
-                    resp.body_text()
-                )));
-            }
-            let v: Value = serde_json::from_slice(&resp.body)
-                .map_err(|e| MiaoError::InvalidArgs(format!("解析 Gemini 生图响应失败: {e}")))?;
+            let v = post_json(
+                format!("{base}/models/{model}:generateContent"),
+                headers,
+                &payload,
+                120_000,
+                "Gemini 生图",
+            )?;
             let mut out = Vec::new();
             if let Some(parts_arr) = v.pointer("/candidates/0/content/parts").and_then(Value::as_array) {
                 for p in parts_arr {
@@ -522,6 +497,7 @@ fn place_generated_on_board(
         permissions: &perms,
         ui_context: &ui,
         confirm_hook: None,
+        write_guard: None,
     };
     let out = execute_tool(
         &ctx,

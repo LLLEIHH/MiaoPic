@@ -11,15 +11,13 @@ use crate::ffi_util::{
 };
 use crate::import_ops;
 use crate::library::{
-    checkpoint_library_sync, close_library_sync, library_snapshot_sync, open_library_sync,
+    checkpoint_library_sync, close_library_sync, library_snapshot_sync, open_library_sync_for_gen,
     refresh_offline_sync, relocate_root_sync,
 };
+use crate::ffi_util::SendPtr;
 use crate::ping::MiaoFfiAsyncCallback;
 use crate::runtime::{MiaoEngineHandle, MiaoFfiEventCallback};
 use crate::watcher_ops;
-
-struct SendPtr(*mut c_void);
-unsafe impl Send for SendPtr {}
 
 /// 将同步库/IO 任务派发到 Tokio 阻塞池，完成后经 `callback` 切回 C++。
 pub(crate) unsafe fn dispatch_blocking_async<F>(
@@ -66,8 +64,10 @@ pub unsafe extern "C" fn miaopic_library_open_async(
 ) -> MiaoFfiResult {
     ffi_try(|| {
         let path = req_path(db_path, "db_path")?;
+        // 派发前同步推进会话代次：任何排队中或先发的旧开库任务均会在 Rust 层被拒绝，避免陈旧切库拿错锁
+        let req_gen = miaopic_core::db::sync_safety::begin_session_request();
         Ok(dispatch_blocking_async(handle, request_id, callback, user_data, move || {
-            open_library_sync(&path, read_only, force_takeover)
+            open_library_sync_for_gen(&path, read_only, force_takeover, Some(req_gen))
         }))
     })
 }

@@ -65,6 +65,7 @@ fn metadata_update_board_mutate_and_batch_undo_roundtrip() {
         permissions: &perms,
         ui_context: &ui,
         confirm_hook: Some(Arc::new(|_| Ok(true))),
+        write_guard: None,
     };
 
     // 1. 读取概览与实时 UI 上下文
@@ -165,6 +166,7 @@ fn read_only_and_permission_guards_reject_writes() {
         permissions: &perms,
         ui_context: &ui,
         confirm_hook: None,
+        write_guard: None,
     };
 
     let err = execute_tool(&ctx, "create_folder", json!({ "name": "禁止创建" })).unwrap_err();
@@ -179,6 +181,7 @@ fn read_only_and_permission_guards_reject_writes() {
         permissions: &perms_all,
         ui_context: &ui,
         confirm_hook: Some(Arc::new(|_| Ok(true))),
+        write_guard: None,
     };
     let ro_err = execute_tool(&ro_ctx, "create_folder", json!({ "name": "只读拦截" })).unwrap_err();
     assert!(ro_err.to_string().contains("ERR_READ_ONLY"));
@@ -205,6 +208,7 @@ fn strict_diff_intercepts_mcp_writes_and_taxonomy_blocks_new_tags() {
         permissions: &perms_strict,
         ui_context: &ui_offline,
         confirm_hook: None,
+        write_guard: None,
     };
     let offline_err = execute_tool(
         &ctx_offline,
@@ -224,6 +228,7 @@ fn strict_diff_intercepts_mcp_writes_and_taxonomy_blocks_new_tags() {
         permissions: &perms_strict,
         ui_context: &ui_online,
         confirm_hook: None,
+        write_guard: None,
     };
     let intercepted = execute_tool(
         &ctx_online,

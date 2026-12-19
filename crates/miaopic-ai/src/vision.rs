@@ -17,7 +17,7 @@ use miaopic_core::db::{asset_detail, pool, query, tags};
 use miaopic_core::error::{MiaoError, MiaoResult};
 
 use crate::config::{AiConfigStore, AiProtocol, AiProviderConfig};
-use crate::http::{send_request, HttpRequest};
+use crate::provider_http::{json_headers, normalized_base_url, post_json, truncate_preview};
 
 /// 批量视觉任务模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,10 +90,17 @@ pub fn resolve_slot(
         };
         (p, m, b.max_image_edge.clamp(256, 2048))
     } else {
+        // embedding / imageGen / comfyui 槽位未显式配置时禁止静默回退到无关的默认聊天 Provider
+        // （否则默认空 Key 的 gpt-4.1-mini 会阻断本地视觉索引等合法回退链路导致全部 401）
+        if matches!(slot, "embedding" | "imageGen" | "image_gen" | "comfyui") {
+            return Err(MiaoError::InvalidArgs(format!(
+                "尚未在能力槽位中配置 {slot} 服务商"
+            )));
+        }
         let p = cfg
             .providers
             .iter()
-            .find(|p| p.enabled && !matches!(p.protocol, AiProtocol::Comfyui | AiProtocol::LocalOnnx))
+            .find(|p| p.enabled && p.protocol != AiProtocol::Comfyui)
             .cloned()
             .ok_or_else(|| {
                 MiaoError::InvalidArgs("尚未配置可用的 AI 模型服务商，请先前往「偏好设置 → AI 模型中心」设置".into())
@@ -121,13 +128,10 @@ pub fn call_vision_text(
     user_prompt: &str,
     images: &[(String, Vec<u8>)],
 ) -> MiaoResult<String> {
-    let base = provider.base_url.trim().trim_end_matches('/');
+    let base = normalized_base_url(provider)?;
+    let headers = json_headers(provider.protocol, api_key);
     match provider.protocol {
         AiProtocol::OpenaiCompatible => {
-            let mut headers = vec![("Content-Type".into(), "application/json".into())];
-            if let Some(k) = api_key.filter(|s| !s.is_empty()) {
-                headers.push(("Authorization".into(), format!("Bearer {k}")));
-            }
             let mut content = vec![json!({ "type": "text", "text": user_prompt })];
             for (mime, bytes) in images {
                 content.push(json!({
@@ -143,32 +147,19 @@ pub fn call_vision_text(
                     { "role": "user", "content": content }
                 ]
             });
-            let resp = send_request(&HttpRequest {
-                method: "POST".into(),
-                url: format!("{base}/chat/completions"),
+            let v = post_json(
+                format!("{base}/chat/completions"),
                 headers,
-                body: Some(serde_json::to_vec(&payload).unwrap_or_default()),
-                timeout_ms: 90_000,
-            })?;
-            if !(200..300).contains(&resp.status) {
-                return Err(MiaoError::IoPermission(format!(
-                    "VLM 请求失败 HTTP {}: {}",
-                    resp.status,
-                    truncate_str(&resp.body_text(), 240)
-                )));
-            }
-            let v: Value = serde_json::from_slice(&resp.body)
-                .map_err(|e| MiaoError::InvalidArgs(format!("解析 VLM JSON 失败: {e}")))?;
+                &payload,
+                90_000,
+                "VLM 请求",
+            )?;
             v.pointer("/choices/0/message/content")
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .ok_or_else(|| MiaoError::InvalidArgs("VLM 响应缺少文本内容".into()))
         }
         AiProtocol::Gemini => {
-            let mut url = format!("{base}/models/{model}:generateContent");
-            if let Some(k) = api_key.filter(|s| !s.is_empty()) {
-                url.push_str(&format!("?key={k}"));
-            }
             let mut parts = vec![json!({ "text": user_prompt })];
             for (mime, bytes) in images {
                 parts.push(json!({
@@ -180,35 +171,19 @@ pub fn call_vision_text(
                 "contents": [{ "role": "user", "parts": parts }],
                 "generationConfig": { "temperature": 0.2 }
             });
-            let resp = send_request(&HttpRequest {
-                method: "POST".into(),
-                url,
-                headers: vec![("Content-Type".into(), "application/json".into())],
-                body: Some(serde_json::to_vec(&payload).unwrap_or_default()),
-                timeout_ms: 90_000,
-            })?;
-            if !(200..300).contains(&resp.status) {
-                return Err(MiaoError::IoPermission(format!(
-                    "Gemini VLM 请求失败 HTTP {}: {}",
-                    resp.status,
-                    truncate_str(&resp.body_text(), 240)
-                )));
-            }
-            let v: Value = serde_json::from_slice(&resp.body)
-                .map_err(|e| MiaoError::InvalidArgs(format!("解析 Gemini 响应失败: {e}")))?;
+            let v = post_json(
+                format!("{base}/models/{model}:generateContent"),
+                headers,
+                &payload,
+                90_000,
+                "Gemini VLM 请求",
+            )?;
             v.pointer("/candidates/0/content/parts/0/text")
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .ok_or_else(|| MiaoError::InvalidArgs("Gemini 响应缺少文本内容".into()))
         }
         AiProtocol::Anthropic => {
-            let mut headers = vec![
-                ("Content-Type".into(), "application/json".into()),
-                ("anthropic-version".into(), "2023-06-01".into()),
-            ];
-            if let Some(k) = api_key.filter(|s| !s.is_empty()) {
-                headers.push(("x-api-key".into(), k.to_string()));
-            }
             let mut content = Vec::new();
             for (mime, bytes) in images {
                 content.push(json!({
@@ -227,22 +202,13 @@ pub fn call_vision_text(
                 "system": system_prompt,
                 "messages": [{ "role": "user", "content": content }]
             });
-            let resp = send_request(&HttpRequest {
-                method: "POST".into(),
-                url: format!("{base}/messages"),
+            let v = post_json(
+                format!("{base}/messages"),
                 headers,
-                body: Some(serde_json::to_vec(&payload).unwrap_or_default()),
-                timeout_ms: 90_000,
-            })?;
-            if !(200..300).contains(&resp.status) {
-                return Err(MiaoError::IoPermission(format!(
-                    "Anthropic VLM 请求失败 HTTP {}: {}",
-                    resp.status,
-                    truncate_str(&resp.body_text(), 240)
-                )));
-            }
-            let v: Value = serde_json::from_slice(&resp.body)
-                .map_err(|e| MiaoError::InvalidArgs(format!("解析 Anthropic 响应失败: {e}")))?;
+                &payload,
+                90_000,
+                "Anthropic VLM 请求",
+            )?;
             v.pointer("/content/0/text")
                 .and_then(Value::as_str)
                 .map(str::to_string)
@@ -306,7 +272,7 @@ pub fn extract_json_value(raw: &str) -> MiaoResult<Value> {
     }
     Err(MiaoError::InvalidArgs(format!(
         "无法从模型回复中解析 JSON：{}",
-        truncate_str(trimmed, 160)
+        truncate_preview(trimmed, 160)
     )))
 }
 
@@ -359,6 +325,7 @@ where
         permissions: &perms,
         ui_context: &ui,
         confirm_hook: None,
+        write_guard: None,
     };
 
     let mut report = VisionBatchReport {
@@ -635,10 +602,6 @@ fn process_reverse_prompt(
         json!({ "assetId": asset_id, "namespace": "miaopic.ai", "entries": entries }),
     )?;
     Ok(out.data.get("batchId").and_then(Value::as_str).map(|s| vec![s.to_string()]).unwrap_or_default())
-}
-
-fn truncate_str(s: &str, max_chars: usize) -> String {
-    s.chars().take(max_chars).collect()
 }
 
 #[cfg(test)]

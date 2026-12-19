@@ -2,15 +2,13 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-use parking_lot::Mutex;
 use rayon::prelude::*;
 use rusqlite::Connection;
 
 use crate::color::Lab;
-use crate::db::indexed_fs::normalize_path_key;
+use crate::db::cache::LibraryIndexCache;
 use crate::error::MiaoResult;
 
 const MAX_CACHED_LIBRARIES: usize = 4;
@@ -61,11 +59,6 @@ pub struct ColorIndex {
 }
 
 impl ColorIndex {
-    /// 仅加载主色（`rank == 0`）紧凑内存索引（比完整加载省约 85% 堆内存与 8× SQL 读盘）。
-    pub fn load_dominant_only(conn: &Connection) -> MiaoResult<Self> {
-        Self::load_inner(conn, false)
-    }
-
     /// 从 SQLite 连接加载完整 `asset_colors` 紧凑内存索引（回收站状态由外层 SQL 动态过滤）。
     pub fn load(conn: &Connection) -> MiaoResult<Self> {
         Self::load_inner(conn, true)
@@ -237,42 +230,7 @@ fn collect_hits(n: usize, eval: impl Fn(usize) -> Option<ColorHit> + Sync + Send
     }
 }
 
-struct CachedLibraryColors {
-    index: Arc<ColorIndex>,
-    loaded_gen: u64,
-    last_used_tick: u64,
-    seen_conns: HashMap<usize, (i64, u64)>,
-}
-
-#[derive(Default)]
-struct ColorCacheState {
-    entries: HashMap<String, CachedLibraryColors>,
-    gens: HashMap<String, u64>,
-    tick: u64,
-}
-
-fn cache_store() -> &'static Mutex<ColorCacheState> {
-    static STORE: OnceLock<Mutex<ColorCacheState>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(ColorCacheState::default()))
-}
-
-static GLOBAL_GEN: AtomicU64 = AtomicU64::new(1);
-
-fn db_file_key(conn: &Connection) -> Option<String> {
-    // 直接通过 `sqlite3_db_filename` C API 获取主库路径，免除每次检索执行未缓存 `PRAGMA database_list`
-    let trimmed = conn.path()?.trim();
-    (!trimmed.is_empty() && trimmed != ":memory:").then(|| normalize_path_key(Path::new(trimmed)))
-}
-
-fn conn_state_token(conn: &Connection) -> (usize, i64, u64) {
-    let ptr = (conn as *const Connection) as usize;
-    let data_ver = conn
-        .prepare_cached("PRAGMA data_version")
-        .ok()
-        .and_then(|mut s| s.query_row([], |r| r.get(0)).ok())
-        .unwrap_or(0);
-    (ptr, data_ver, conn.total_changes())
-}
+static COLOR_CACHE: LibraryIndexCache<ColorIndex> = LibraryIndexCache::new(MAX_CACHED_LIBRARIES);
 
 fn read_table_fingerprint(conn: &Connection) -> MiaoResult<(i64, i64)> {
     Ok(conn.query_row(
@@ -282,52 +240,29 @@ fn read_table_fingerprint(conn: &Connection) -> MiaoResult<(i64, i64)> {
     )?)
 }
 
-fn invalidate_key(key: String) {
-    let next = GLOBAL_GEN.fetch_add(1, Ordering::Relaxed) + 1;
-    let mut state = cache_store().lock();
-    state.gens.insert(key.clone(), next);
-    state.entries.remove(&key);
-}
-
 /// 通知指定库的内存 CIELAB 索引已过期（写入 `asset_colors` 后调用）。
 pub fn invalidate(db_path: &Path) {
-    invalidate_key(normalize_path_key(db_path));
+    COLOR_CACHE.invalidate(db_path);
 }
 
 /// 通知指定连接所属库的内存 CIELAB 索引已过期。
 pub fn invalidate_conn(conn: &Connection) {
-    if let Some(key) = db_file_key(conn) {
-        invalidate_key(key);
-    }
+    COLOR_CACHE.invalidate_conn(conn);
 }
 
 /// 切库或关闭库时立即驱逐并释放该库的内存 CIELAB 索引。
 pub fn evict(db_path: &Path) {
-    let key = normalize_path_key(db_path);
-    let mut state = cache_store().lock();
-    state.entries.remove(&key);
-    state.gens.remove(&key);
+    COLOR_CACHE.evict(db_path);
 }
 
 /// 关闭数据库连接前注销其地址，防止新连接分配在相同地址触发 `seen_conns` 指针 ABA。
 pub fn forget_conn(conn: &Connection) {
-    let ptr = (conn as *const Connection) as usize;
-    let mut state = cache_store().lock();
-    for entry in state.entries.values_mut() {
-        entry.seen_conns.remove(&ptr);
-    }
+    COLOR_CACHE.forget_conn(conn);
 }
 
 /// 清空全部缓存的 CIELAB 索引。
 pub fn evict_all() {
-    let mut state = cache_store().lock();
-    state.entries.clear();
-    state.gens.clear();
-}
-
-/// 获取（或按需构建并缓存）当前数据库连接对应的内存 CIELAB 索引（含全部主次色）。
-pub fn load_for_conn(conn: &Connection) -> MiaoResult<Arc<ColorIndex>> {
-    load_for_conn_scoped(conn, true)
+    COLOR_CACHE.evict_all();
 }
 
 /// 获取（或按需构建并缓存）仅含主色（`rank == 0`）的紧凑内存 CIELAB 索引（比全色板省 85% RAM）。
@@ -336,98 +271,14 @@ pub fn load_dominant_for_conn(conn: &Connection) -> MiaoResult<Arc<ColorIndex>> 
 }
 
 fn load_for_conn_scoped(conn: &Connection, need_secondary: bool) -> MiaoResult<Arc<ColorIndex>> {
-    let Some(key) = db_file_key(conn) else {
-        return Ok(Arc::new(ColorIndex::load_inner(conn, need_secondary)?));
-    };
-
-    let (conn_ptr, data_ver, total_changes) = conn_state_token(conn);
-
-    // 1. 快路径：检查缓存与连接状态令牌，并快照当前 gen 防止并发写入后陈旧加载回灌投毒
-    let (gen_before, fp_candidate) = {
-        let mut guard = cache_store().lock();
-        let state = &mut *guard;
-        let cur_gen = state.gens.get(&key).copied().unwrap_or(0);
-        if let Some(entry) = state
-            .entries
-            .get_mut(&key)
-            .filter(|e| e.loaded_gen == cur_gen && (!need_secondary || e.index.has_all))
-        {
-            match entry.seen_conns.get(&conn_ptr) {
-                Some(&prev) if prev == (data_ver, total_changes) => {
-                    state.tick += 1;
-                    entry.last_used_tick = state.tick;
-                    return Ok(Arc::clone(&entry.index));
-                }
-                None => (cur_gen, Some((Arc::clone(&entry.index), entry.index.fingerprint))),
-                Some(_) => (cur_gen, None),
-            }
-        } else {
-            (cur_gen, None)
-        }
-    };
-
-    if let Some((cached_idx, cached_fp)) = fp_candidate {
-        if read_table_fingerprint(conn)? == cached_fp {
-            let mut guard = cache_store().lock();
-            let state = &mut *guard;
-            let cur_gen = state.gens.get(&key).copied().unwrap_or(0);
-            if cur_gen == gen_before {
-                if let Some(e) = state
-                    .entries
-                    .get_mut(&key)
-                    .filter(|e| e.loaded_gen == cur_gen && (!need_secondary || e.index.has_all))
-                {
-                    state.tick += 1;
-                    e.last_used_tick = state.tick;
-                    e.seen_conns.insert(conn_ptr, (data_ver, total_changes));
-                    return Ok(Arc::clone(&e.index));
-                }
-                return Ok(cached_idx);
-            }
-        }
-    }
-
-    // 2. 缓存未命中或需要从主色视图升级为完整全色板
-    let load_gen = cache_store().lock().gens.get(&key).copied().unwrap_or(0);
-    let fresh = Arc::new(ColorIndex::load_inner(conn, need_secondary)?);
-    let (conn_ptr2, data_ver2, total_changes2) = conn_state_token(conn);
-
-    let mut state = cache_store().lock();
-    let cur_gen = state.gens.get(&key).copied().unwrap_or(0);
-    if cur_gen == load_gen {
-        let existing_stronger = state
-            .entries
-            .get(&key)
-            .is_some_and(|e| e.loaded_gen == cur_gen && e.index.has_all && !fresh.has_all);
-        if !existing_stronger {
-            state.tick += 1;
-            let now_tick = state.tick;
-            state.entries.insert(
-                key.clone(),
-                CachedLibraryColors {
-                    index: Arc::clone(&fresh),
-                    loaded_gen: cur_gen,
-                    last_used_tick: now_tick,
-                    seen_conns: HashMap::from([(conn_ptr2, (data_ver2, total_changes2))]),
-                },
-            );
-        }
-    }
-
-    while state.entries.len() > MAX_CACHED_LIBRARIES {
-        let Some(old_k) = state
-            .entries
-            .iter()
-            .filter(|(k, _)| *k != &key)
-            .min_by_key(|(_, v)| v.last_used_tick)
-            .map(|(k, _)| k.clone())
-        else {
-            break;
-        };
-        state.entries.remove(&old_k);
-    }
-
-    Ok(fresh)
+    COLOR_CACHE.load_for_conn(
+        conn,
+        |idx| !need_secondary || idx.has_all,
+        |existing, fresh| existing.has_all && !fresh.has_all,
+        |idx| idx.fingerprint,
+        read_table_fingerprint,
+        |c| ColorIndex::load_inner(c, need_secondary),
+    )
 }
 
 /// 便捷入口：按检索范围按需加载库内存索引并执行 ΔE 色彩检索。

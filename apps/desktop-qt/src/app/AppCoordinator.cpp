@@ -52,9 +52,10 @@ AppCoordinator::AppCoordinator(QObject* parent)
     m_bgStartupDeferTimer.setSingleShot(true);
     m_bgStartupDeferTimer.setInterval(1200);
 
-    // 窗口失焦 / 最小化 15 秒后主动收缩 Rust 缩略图内存 LRU、QML JS 堆与 Windows 进程堆
+    // 窗口失焦 / 最小化 75 秒后异步软收缩 Rust 缩略图内存 LRU 与 QML 堆（B#12）：
+    // 避开高频 Alt-Tab 看参考图时 15s 即主线程同步清空预览导致的回前台卡顿重载
     m_idleTrimTimer.setSingleShot(true);
-    m_idleTrimTimer.setInterval(15'000);
+    m_idleTrimTimer.setInterval(75'000);
 }
 
 AppCoordinator::~AppCoordinator() {
@@ -216,12 +217,9 @@ QQuickWindow* AppCoordinator::attachQmlEngine(QQmlApplicationEngine& engine, QGu
     QPointer<QQmlEngine> enginePtr(&engine);
     connect(&m_idleTrimTimer, &QTimer::timeout, this, [this, enginePtr]() {
         if (m_tornDown) return;
-        m_mediaLabController.trimMemory(32);
+        // 异步将 Rust LRU 收缩到 96MB（保留当前活跃预览与首屏暖缓存，不阻塞 GUI 主线程）
+        m_mediaLabController.trimMemory(96);
         if (enginePtr) enginePtr->collectGarbage();
-#ifdef Q_OS_WIN
-        _heapmin();
-        HeapCompact(GetProcessHeap(), 0);
-#endif
     });
     connect(&app, &QGuiApplication::applicationStateChanged, this,
             [this](Qt::ApplicationState state) {
@@ -364,12 +362,13 @@ void AppCoordinator::teardown() {
     m_mediaLabController.cancelNasThumbPrewarm();
     m_mediaLabController.cancelBackgroundThumbPregen();
 
-    // 5. 先排空 Rust Tokio 运行时与全部目录监听（确保零后台写线程再触碰 library.db）
-    m_engineController.shutdown();
-
-    // 6. 再关闭缩略图引擎工作池与 Qt 线程池
+    // 5. 先关闭媒体注册表与缩略图工作池，并在销毁 Rust 引擎前排空全局线程池
+    //    （防止 startIndexedWatchers 等后台任务在 MiaoEngineHandle 释放后解引用裸句柄）
     m_mediaLabController.shutdown();
     QThreadPool::globalInstance()->waitForDone(2000);
+
+    // 6. 排空 Rust Tokio 运行时与全部目录监听（确保零后台写线程再触碰 library.db）
+    m_engineController.shutdown();
 
     // 7. 最后静默执行 WAL checkpoint(TRUNCATE) 并释放 .miaopic-lock（不向 UI 发重载信号）
     m_libraryController.shutdown(true);

@@ -71,7 +71,7 @@ std::array<float, 4> clearColorLinearForBg(int bgMode, bool scrgbLinear, float s
 }  // namespace
 
 HdrViewportWindow::HdrViewportWindow(QWindow* parentWindow) : QWindow(parentWindow) {
-    setFlags(Qt::FramelessWindowHint);
+    setFlags(Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus);
 #if defined(Q_OS_WIN)
     setSurfaceType(QSurface::Direct3DSurface);
 #elif defined(Q_OS_MACOS)
@@ -207,20 +207,28 @@ void HdrViewportWindow::setViewportActive(bool active, const QRect& parentRelati
             m_active = false;
             return;
         }
+#ifdef Q_OS_WIN
+        // 使用 SW_SHOWNOACTIVATE 显示子视口，避免抢占父窗口（LightboxOverlay 快捷键）键盘焦点
+        if (auto hwnd = reinterpret_cast<HWND>(winId()); hwnd != nullptr) {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+#endif
         show();
         if (isExposed() && !hasExposedFrameForCurrent()) {
-            renderFrame(/*allowUnexposed=*/false);
+            requestUpdate();
         }
         return;
     }
-    if (isExposed()) renderFrame(/*allowUnexposed=*/false);
+    if (isExposed()) requestUpdate();
 }
 
 void HdrViewportWindow::hideForSwitch() {
     m_active = false;
     m_dragging = false;
     m_vbufDirty = true;
-    clearPixelBuffer();
+    // 瞬态隐藏（如切图/Toast/悬浮条覆盖）保留 GPU 纹理，避免反复销毁重建 30-50MB RGBA16F 显存；
+    // 真正切图时由 setPixelBuffer 覆盖，关闭灯箱时由 setViewportActive(false) 释放
+    m_exposedPresentedGen = 0;
     if (isVisible()) hide();
 }
 
@@ -236,6 +244,7 @@ void HdrViewportWindow::exposeEvent(QExposeEvent* event) {
 void HdrViewportWindow::resizeEvent(QResizeEvent* event) {
     QWindow::resizeEvent(event);
     m_vbufDirty = true;
+    m_scrgbProbeDirty = true;
     requestUpdateIfActive();
 }
 
@@ -261,6 +270,11 @@ bool HdrViewportWindow::nativeEvent(const QByteArray& eventType, void* message, 
         if (msg->message == WM_ERASEBKGND) {
             // 禁止 Win32 GDI 在 ShowWindow / Resize 时擦除背景，避免与 DXGI scRGB 帧切换冲突产生空白闪帧
             if (result) *result = 1;
+            return true;
+        }
+        if (msg->message == WM_MOUSEACTIVATE) {
+            // 禁止点击子 HDR 视口时激活抢焦，保持 LightboxOverlay 键盘快捷键始终可用
+            if (result) *result = MA_NOACTIVATE;
             return true;
         }
     }
@@ -386,14 +400,18 @@ bool HdrViewportWindow::ensureSwapChainValid() {
             return false;
         }
         m_hasSwapChain = true;
+        m_scrgbProbeDirty = false;
         refreshSwapChainHdrInfo();
         return true;
     }
     const QSize surfPx = m_swapChain->surfacePixelSize();
     if (surfPx.isEmpty()) return false;
-    const bool scrgbOk = m_swapChain->isFormatSupported(QRhiSwapChain::HDRExtendedSrgbLinear);
-    const bool formatChanged = (m_scrgbActive != scrgbOk);
-    if (formatChanged || m_swapChain->currentPixelSize() != surfPx) {
+    const bool sizeChanged = (m_swapChain->currentPixelSize() != surfPx);
+    bool formatChanged = false;
+    if (m_scrgbProbeDirty || sizeChanged) {
+        const bool scrgbOk = m_swapChain->isFormatSupported(QRhiSwapChain::HDRExtendedSrgbLinear);
+        formatChanged = (m_scrgbActive != scrgbOk);
+        m_scrgbProbeDirty = false;
         if (formatChanged) {
             m_scrgbActive = scrgbOk;
             m_swapChain->setFormat(scrgbOk ? QRhiSwapChain::HDRExtendedSrgbLinear
@@ -402,6 +420,8 @@ bool HdrViewportWindow::ensureSwapChainValid() {
             m_renderPassDesc.reset(m_swapChain->newCompatibleRenderPassDescriptor());
             m_swapChain->setRenderPassDescriptor(m_renderPassDesc.get());
         }
+    }
+    if (formatChanged || sizeChanged) {
         if (!m_swapChain->createOrResize()) {
             return false;
         }
@@ -495,7 +515,8 @@ bool HdrViewportWindow::renderFrame(bool allowUnexposed) {
     if (!allowUnexposed && !isExposed()) return false;
     if (allowUnexposed && (handle() == nullptr || width() < 16 || height() < 16)) return false;
     if (!ensureSwapChainValid()) {
-        if (!allowUnexposed || m_rhiFailed) {
+        // 最小化或过渡期出现 0×0 表面尺寸时仅暂缓本帧，绝不误判为硬件故障永久关闭 HDR 视口
+        if (m_rhiFailed) {
             m_active = false;
             if (isVisible()) hide();
             emit viewportFallbackRequired();

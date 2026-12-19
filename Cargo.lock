@@ -1573,8 +1573,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
- "ulid",
  "windows-sys",
 ]
 
@@ -1583,6 +1581,7 @@ name = "miaopic-ai-worker"
 version = "3.0.0"
 dependencies = [
  "base64",
+ "fast_image_resize",
  "libloading",
  "miaopic-core",
  "serde",
@@ -1618,6 +1617,7 @@ dependencies = [
  "jpeg-encoder",
  "jxl-oxide",
  "libloading",
+ "libwebp-sys",
  "miaopic-codec-abi",
  "moxcms",
  "notify",
@@ -1679,6 +1679,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "windows-sys",
 ]
 
 [[package]]

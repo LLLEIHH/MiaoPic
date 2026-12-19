@@ -85,24 +85,6 @@ pub unsafe extern "C" fn miaopic_ai_generate_image_async(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn miaopic_ai_list_lineage_async(
-    handle: *const MiaoEngineHandle,
-    request_id: u64,
-    db_path: *const c_char,
-    asset_id: *const c_char,
-    callback: MiaoFfiAsyncCallback,
-    user_data: *mut c_void,
-) -> MiaoFfiResult {
-    ffi_try(|| {
-        let db = req_path(db_path, "db_path")?;
-        let aid = req_cstr(asset_id, "asset_id")?;
-        Ok(dispatch_blocking_async(handle, request_id, callback, user_data, move || {
-            ai_m3_ops::list_lineage_sync(&db, &aid)
-        }))
-    })
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn miaopic_ext_mcp_save_server_async(
     handle: *const MiaoEngineHandle,
     request_id: u64,

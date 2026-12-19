@@ -73,19 +73,28 @@ Item {
         if (!fontSizeInput.activeFocus) fontSizeInput.text = String(dockRoot.curFontSize)
     }
 
+    // 合并视口与几何变化为单次 120ms 防抖重采，杜绝平移/缩放期间每帧多次 FBO 重绘
+    Timer {
+        id: glassRecaptureTimer
+        interval: 120
+        repeat: false
+        onTriggered: if (dockRoot.visible) dockRoot.glassEpoch += 1
+    }
+    function scheduleGlassRecapture(): void {
+        if (dockRoot.visible) glassRecaptureTimer.restart()
+    }
+
     Component.onCompleted: if (dockRoot.visible) dockRoot.glassEpoch += 1
     onCurFontSizeChanged: syncFontSizeInput()
     onVisibleChanged: {
-        if (!visible) dockRoot.closePopovers()
-        else { dockRoot.syncFontSizeInput(); dockRoot.glassEpoch += 1 }
+        if (!visible) { glassRecaptureTimer.stop(); dockRoot.closePopovers() }
+        else { glassRecaptureTimer.stop(); dockRoot.syncFontSizeInput(); dockRoot.glassEpoch += 1 }
     }
-    onXChanged: if (visible) dockRoot.glassEpoch += 1
-    onYChanged: if (visible) dockRoot.glassEpoch += 1
-    onWidthChanged: if (visible) dockRoot.glassEpoch += 1
-    onHeightChanged: if (visible) dockRoot.glassEpoch += 1
-    onViewportXChanged: if (visible) dockRoot.glassEpoch += 1
-    onViewportYChanged: if (visible) dockRoot.glassEpoch += 1
-    onCanvasZoomChanged: if (visible) dockRoot.glassEpoch += 1
+    onXChanged: scheduleGlassRecapture()
+    onYChanged: scheduleGlassRecapture()
+    onViewportXChanged: scheduleGlassRecapture()
+    onViewportYChanged: scheduleGlassRecapture()
+    onCanvasZoomChanged: scheduleGlassRecapture()
 
     Connections {
         target: AppShellController
@@ -188,10 +197,19 @@ Item {
                         validator: IntValidator { bottom: 8; top: 200 }
                         clip: true
 
+                        property bool cancelling: false
                         Binding { target: fontSizeInput; property: "text"; value: String(dockRoot.curFontSize); when: !fontSizeInput.activeFocus; restoreMode: Binding.RestoreNone }
-                        onAccepted: { dockRoot.commitFontSizeInput(); focus = false }
-                        onEditingFinished: dockRoot.commitFontSizeInput()
-                        Keys.onEscapePressed: { text = String(dockRoot.curFontSize); focus = false }
+                        onAccepted: { cancelling = false; dockRoot.commitFontSizeInput(); focus = false }
+                        onEditingFinished: {
+                            if (cancelling) { cancelling = false; return }
+                            dockRoot.commitFontSizeInput()
+                        }
+                        Keys.onEscapePressed: (ev) => {
+                            cancelling = true
+                            text = String(dockRoot.curFontSize)
+                            focus = false
+                            ev.accepted = true
+                        }
                         Keys.onUpPressed: BoardController.setSelectedTextFontSize(dockRoot.curFontSize + 1)
                         Keys.onDownPressed: BoardController.setSelectedTextFontSize(dockRoot.curFontSize - 1)
                     }

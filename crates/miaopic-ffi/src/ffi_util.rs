@@ -15,6 +15,24 @@ use crate::library_api::dispatch_blocking_async;
 use crate::ping::MiaoFfiAsyncCallback;
 use crate::runtime::MiaoEngineHandle;
 
+/// 跨线程传递 C++ 不透明 `user_data` 句柄的轻量封装（统一消除 FFI 各模块重复定义）。
+#[derive(Clone, Copy)]
+pub(crate) struct SendPtr(pub(crate) *mut c_void);
+unsafe impl Send for SendPtr {}
+unsafe impl Sync for SendPtr {}
+
+impl SendPtr {
+    #[inline]
+    pub(crate) fn new(p: *mut c_void) -> Self {
+        Self(p)
+    }
+
+    #[inline]
+    pub(crate) fn as_ptr(&self) -> *mut c_void {
+        self.0
+    }
+}
+
 #[inline]
 pub(crate) fn ffi_try(f: impl FnOnce() -> Result<MiaoFfiResult, MiaoFfiResult>) -> MiaoFfiResult {
     ffi_catch_unwind(|| match f() {

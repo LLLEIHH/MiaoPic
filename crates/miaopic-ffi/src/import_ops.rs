@@ -14,23 +14,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::clipboard_import::resolve_or_create_root;
 use crate::error::{ffi_catch_unwind, MiaoFfiErrorCode, MiaoFfiResult};
+pub(crate) use crate::ffi_util::SendPtr;
 use crate::library::{json_ok, req_cstr};
 use crate::ping::MiaoFfiAsyncCallback;
 use crate::runtime::{MiaoEngineHandle, MiaoFfiEventCallback};
-
-pub(crate) struct SendPtr(*mut c_void);
-unsafe impl Send for SendPtr {}
-unsafe impl Sync for SendPtr {}
-
-impl SendPtr {
-    pub(crate) fn new(p: *mut c_void) -> Self {
-        Self(p)
-    }
-
-    pub(crate) fn as_ptr(&self) -> *mut c_void {
-        self.0
-    }
-}
 
 pub(crate) struct TaskGuard {
     registry: Arc<TaskRegistry>,

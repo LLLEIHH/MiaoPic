@@ -476,8 +476,16 @@ void HdrImageItem::syncNativeHdrViewport() {
 }
 
 void HdrImageItem::releaseResources() {
+    // 窗口最小化或场景图重建时 Qt 会调用 releaseResources()：仅释放原生视口与 GPU 纹理引用，
+    // 保留 CPU 侧像素缓冲与就绪状态，恢复显示后 updatePaintNode(nullptr) 将自动重新上传避免永久黑屏
     destroyNativeViewport();
-    clearBuffers();
+    m_liveSgTexture.reset();
+    m_liveSgGainMapTexture.reset();
+    m_liveSgLutTexture.reset();
+    if (m_nativeHdrWindowActive) {
+        m_nativeHdrWindowActive = false;
+        emit viewportStateChanged();
+    }
 }
 
 void HdrImageItem::itemChange(ItemChange change, const ItemChangeData& value) {

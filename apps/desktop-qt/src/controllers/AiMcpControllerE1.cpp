@@ -18,7 +18,7 @@ void AiMcpController::openStackDrawer(const QString& stackId) {
     }
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray sidUtf8 = stackId.trimmed().toUtf8();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_stack_get_detail_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) {
@@ -39,33 +39,6 @@ void AiMcpController::openStackDrawer(const QString& stackId) {
             emit stackDrawerChanged();
         },
         dbUtf8.constData(), sidUtf8.constData(), "");
-}
-
-void AiMcpController::openStackDrawerForAsset(const QString& assetId) {
-    if (assetId.trimmed().isEmpty() || !m_engine || !m_engine->engineHandle().isValid() ||
-        !m_library || !m_library->libraryOpen()) {
-        return;
-    }
-    const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
-    const QByteArray aidUtf8 = assetId.trimmed().toUtf8();
-    FfiAsync::dispatch(
-        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_stack_get_detail_async,
-        [this](const FfiCallResult& res) {
-            if (!res.isOk()) {
-                showToast(QStringLiteral("读取素材叠失败：") + res.message, QStringLiteral("error"));
-                return;
-            }
-            const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
-            const QJsonValue detailVal = obj.value(QStringLiteral("stackDetail"));
-            if (!detailVal.isObject()) {
-                showToast(QStringLiteral("当前素材尚未归属任何素材叠"), QStringLiteral("info"));
-                return;
-            }
-            m_activeStackDetail = detailVal.toObject().toVariantMap();
-            m_stackDrawerOpen = true;
-            emit stackDrawerChanged();
-        },
-        dbUtf8.constData(), "", aidUtf8.constData());
 }
 
 void AiMcpController::closeStackDrawer() {
@@ -94,7 +67,7 @@ void AiMcpController::createStack(const QStringList& assetIds, const QString& ti
     };
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray body = JsonUtil::toCompact(payload);
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_stack_mutate_async,
         [this, count = assetIds.size()](const FfiCallResult& res) {
             if (!res.isOk()) {
@@ -118,7 +91,7 @@ void AiMcpController::dissolveStack(const QString& stackId) {
     };
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray body = JsonUtil::toCompact(payload);
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_stack_mutate_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) {
@@ -146,7 +119,7 @@ void AiMcpController::setStackCover(const QString& stackId, const QString& cover
     };
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray body = JsonUtil::toCompact(payload);
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_stack_mutate_async,
         [this, sid = stackId.trimmed()](const FfiCallResult& res) {
             if (!res.isOk()) {
@@ -175,7 +148,7 @@ void AiMcpController::removeAssetsFromStacks(const QStringList& assetIds) {
                                    .toMap()
                                    .value(QStringLiteral("id"))
                                    .toString();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_stack_mutate_async,
         [this, curStackId](const FfiCallResult& res) {
             if (!res.isOk()) {
@@ -201,7 +174,7 @@ void AiMcpController::setAssetProvenance(const QString& assetId, const QString& 
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray aidUtf8 = assetId.trimmed().toUtf8();
     const QByteArray provUtf8 = provenanceType.trimmed().toUtf8();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_set_provenance_async,
         [this, aid = assetId.trimmed()](const FfiCallResult& res) {
             if (!res.isOk()) {
@@ -232,7 +205,7 @@ void AiMcpController::rescanAiMetadata(const QStringList& assetIds) {
                                    ? QByteArray()
                                    : JsonUtil::toCompact(QJsonArray::fromStringList(assetIds));
     const QString singleAid = assetIds.size() == 1 ? assetIds.first() : QString();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_meta_rescan_async,
         [this, singleAid](const FfiCallResult& res) {
             m_aiMetaRescanning = false;

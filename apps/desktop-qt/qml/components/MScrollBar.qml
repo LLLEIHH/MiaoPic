@@ -28,7 +28,7 @@ ScrollBar {
         Behavior on implicitHeight { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic } }
         Behavior on radius { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic } }
         Behavior on color { ColorAnimation { duration: Theme.animMicro } }
-        Behavior on opacity { NumberAnimation { duration: Theme.animFast } }
+        Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
     }
 
     background: Rectangle {

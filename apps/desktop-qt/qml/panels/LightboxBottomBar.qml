@@ -66,7 +66,7 @@ Item {
         y: barRoot.visibleBar ? 0 : 12
         Behavior on y { NumberAnimation { duration: 170; easing.type: Easing.OutCubic } }
     }
-    Behavior on opacity { NumberAnimation { duration: 160 } }
+    Behavior on opacity { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
 
     Item {
         id: capsule

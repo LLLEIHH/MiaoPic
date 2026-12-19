@@ -178,6 +178,8 @@ AnimatedImageItem::SharedStream::~SharedStream() {
 AnimatedImageItem::AnimatedImageItem(QQuickItem* parent) : QQuickItem(parent) {
     setFlag(ItemHasContents, true);
     m_frameTimer.setSingleShot(true);
+    // Windows 默认 CoarseTimer 分辨率仅 15.6ms，导致 24/30/50/60fps 动图明显掉速；切换高精度定时器
+    m_frameTimer.setTimerType(Qt::PreciseTimer);
     connect(&m_frameTimer, &QTimer::timeout, this, &AnimatedImageItem::onFrameTimer);
 }
 
@@ -477,14 +479,18 @@ void AnimatedImageItem::commitDisplayFrame(QImage img, int frameIndex, int frame
 }
 
 void AnimatedImageItem::releaseResources() {
-    resetSession();
+    // 场景图重建或最小化时仅异步释放 GPU RHI 纹理，保留解码会话与当前 CPU 帧，
+    // 恢复可见后 updatePaintNode(nullptr) 立即重建纹理并继续播放，避免永久黑屏
     releaseSceneGraphTextureAsync();
-    m_status = QStringLiteral("idle");
-    m_animated = false;
-    m_currentFrame = 0;
-    m_frameCount = 0;
-    emit stateChanged();
-    emit frameChanged();
+    if (!m_active) {
+        resetSession();
+        m_status = QStringLiteral("idle");
+        m_animated = false;
+        m_currentFrame = 0;
+        m_frameCount = 0;
+        emit stateChanged();
+        emit frameChanged();
+    }
 }
 
 QSGNode* AnimatedImageItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* data) {

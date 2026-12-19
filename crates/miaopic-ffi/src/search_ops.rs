@@ -413,6 +413,7 @@ pub(crate) fn smart_folder_rename_sync(db_path: &Path, id: &str, new_name: &str)
     })
 }
 
+#[cfg(test)]
 pub(crate) fn smart_folder_update_query_sync(db_path: &Path, id: &str, query_text: &str) -> MiaoFfiResult {
     rw_json_op(db_path, |db| {
         smart_folders::update_query(db.conn(), id, query_text)?;

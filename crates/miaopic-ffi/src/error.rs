@@ -184,9 +184,7 @@ pub fn into_c_string(s: &str) -> *mut c_char {
 /// # Safety
 /// 每个非空堆指针必须来源于本动态库 `CString::into_raw()`，静态 `code_str` 自动跳过释放。
 pub unsafe fn free_ffi_result(result: MiaoFfiResult) {
-    if !result.code_str.is_null() && result.code_str != result.code.as_static_c_ptr() {
-        drop(CString::from_raw(result.code_str));
-    }
+    // code_str 始终指向静态 &'static CStr 字面量，绝不尝试反推释放（避免跨 CGU 指针判等 UB）
     if !result.message.is_null() {
         drop(CString::from_raw(result.message));
     }

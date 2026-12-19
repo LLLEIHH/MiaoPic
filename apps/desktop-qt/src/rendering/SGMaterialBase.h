@@ -29,12 +29,6 @@ template <typename T>
     return a < b ? -1 : 1;
 }
 
-/// 1e-4 量化整数转换（用于材质排序与 uniform 脏检测的严格弱序，NaN 安全）。
-[[nodiscard]] inline int quantizeUniform1e4(float v) noexcept {
-    if (!std::isfinite(v)) return 0;
-    return static_cast<int>(std::lround(std::clamp(v, -10000.0f, 10000.0f) * 10000.0f));
-}
-
 [[nodiscard]] inline int compareTexture(const QSGTexture* a, const QSGTexture* b) noexcept {
     return compareKey(a ? a->comparisonKey() : qint64(0), b ? b->comparisonKey() : qint64(0));
 }

@@ -23,6 +23,8 @@ Item {
     signal folderSelected(string folderId)
 
     property bool dragging: false
+    property real previewDragWidth: AppShellController.sidebarWidth
+    readonly property bool resizingOrAnimating: sidebarRoot.dragging || sidebarWidthBehaviorAnim.running
     readonly property var quickNavItems: [
         { id: "all", label: "全部素材", icon: "all" },
         { id: "orphans", label: "未分类", icon: "orphans" },
@@ -132,11 +134,14 @@ Item {
     }
 
     implicitWidth: AppShellController.sidebarCollapsed ? 0 : AppShellController.sidebarWidth
-    clip: true
-    Behavior on implicitWidth { enabled: !sidebarRoot.dragging; NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutCubic } }
+    clip: false
+    Behavior on implicitWidth {
+        enabled: !sidebarRoot.dragging
+        NumberAnimation { id: sidebarWidthBehaviorAnim; duration: Theme.animNormal; easing.type: Easing.OutCubic }
+    }
 
     Rectangle {
-        anchors.fill: parent; color: Theme.glassDrawer
+        anchors.fill: parent; clip: true; color: Theme.glassDrawer
         Behavior on color { ColorAnimation { duration: Theme.animNormal } }
 
         Rectangle {
@@ -382,6 +387,17 @@ Item {
         }
     }
 
+    // 侧边抽屉拖拽预览辅助线：拖拽期间仅移动 2px 预览线，松手单次提交真实宽度，杜绝 60Hz 全量瀑布流重排（B#8）
+    Rectangle {
+        visible: sidebarRoot.dragging
+        x: Math.round(sidebarRoot.previewDragWidth) - 1
+        anchors { top: parent.top; bottom: parent.bottom }
+        width: 2
+        z: 40
+        color: Theme.accent
+        opacity: 0.92
+    }
+
     // 侧边抽屉拖拽宽度手柄（168~360px）
     MouseArea {
         id: resizer
@@ -397,11 +413,27 @@ Item {
             width: resizer.pressed ? 2 : 1
             color: Theme.accent
             opacity: resizer.pressed ? 0.9 : (resizer.containsMouse ? 0.55 : 0.0)
-            Behavior on opacity { NumberAnimation { duration: Theme.animMicro } }
+            Behavior on opacity { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic } }
         }
-        onPressed: (m) => { sidebarRoot.dragging = true; startGlobalX = mapToGlobal(m.x, m.y).x; startWidth = AppShellController.sidebarWidth }
-        onPositionChanged: (m) => { if (pressed) AppShellController.sidebarWidth = startWidth + (mapToGlobal(m.x, m.y).x - startGlobalX) }
-        onReleased: { sidebarRoot.dragging = false; AppShellController.saveState() }
-        onCanceled: { sidebarRoot.dragging = false; AppShellController.saveState() }
+        onPressed: (m) => {
+            sidebarRoot.dragging = true
+            startGlobalX = mapToGlobal(m.x, m.y).x
+            startWidth = AppShellController.sidebarWidth
+            sidebarRoot.previewDragWidth = startWidth
+        }
+        onPositionChanged: (m) => {
+            if (pressed) {
+                sidebarRoot.previewDragWidth = Math.max(168, Math.min(360, startWidth + (mapToGlobal(m.x, m.y).x - startGlobalX)))
+            }
+        }
+        onReleased: {
+            const committed = Math.round(sidebarRoot.previewDragWidth)
+            sidebarRoot.dragging = false
+            if (Math.abs(AppShellController.sidebarWidth - committed) >= 1) {
+                AppShellController.sidebarWidth = committed
+            }
+            AppShellController.saveState()
+        }
+        onCanceled: { sidebarRoot.dragging = false }
     }
 }

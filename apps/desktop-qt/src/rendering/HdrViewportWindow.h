@@ -102,6 +102,7 @@ private:
 
     bool m_rhiFailed = false;
     bool m_scrgbActive = false;
+    bool m_scrgbProbeDirty = true;
     bool m_active = false;
     bool m_hasSwapChain = false;
 

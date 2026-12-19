@@ -48,14 +48,14 @@ Item {
         else if (mode === "single_text") targetMenu = textMenu
         else if (mode === "single_frame") targetMenu = frameMenu
 
-        // 视口边界钳制，按目标菜单真实高度估算，防止高菜单（如单图 ~540px）靠近右/底边被裁切
-        let sumH = targetMenu.topPadding + targetMenu.bottomPadding
-        for (let i = 0; i < targetMenu.count; ++i) {
-            const it = targetMenu.itemAt(i)
-            if (it && it.visible) sumH += (it.implicitHeight > 0 ? it.implicitHeight : it.height)
-        }
+        // 视口边界钳制：popup() 前子项 visible 因父菜单未打开恒为 false，改按菜单内容隐式高度与各模式实测下限估算
+        const modeMinH = (mode === "single_image") ? 460
+            : (mode === "multi_image" || mode === "multi_mixed") ? 320
+            : (mode === "single_frame") ? 280
+            : (mode === "single_text") ? 220 : 180
+        const contentH = targetMenu.contentItem ? (targetMenu.contentItem.implicitHeight + targetMenu.topPadding + targetMenu.bottomPadding) : 0
         const estW = Math.max(220, targetMenu.implicitWidth)
-        const estH = Math.max(targetMenu.implicitHeight, sumH, 120)
+        const estH = Math.max(targetMenu.implicitHeight, contentH, modeMinH)
         const maxX = Math.max(8, anchorItem.width - estW - 8)
         const maxY = Math.max(8, anchorItem.height - estH - 8)
         const clampedX = Math.max(8, Math.min(maxX, sx))

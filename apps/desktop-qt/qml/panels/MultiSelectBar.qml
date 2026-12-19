@@ -26,6 +26,10 @@ Item {
 
     readonly property int count: selectedAssetIds ? selectedAssetIds.length : 0
     readonly property bool shouldShow: (barRoot.inTrashView && barRoot.count >= 1) || barRoot.count >= 2
+    property bool _appeared: false
+    readonly property bool visualOpen: barRoot.shouldShow && barRoot._appeared
+
+    Component.onCompleted: Qt.callLater(() => { barRoot._appeared = true })
 
     function toggleSubbar(name: string): void {
         barRoot.activeSubbar = (barRoot.activeSubbar === name) ? "" : name
@@ -36,9 +40,9 @@ Item {
 
     visible: barRoot.shouldShow || barRoot.opacity > 0.01
     enabled: barRoot.shouldShow
-    opacity: barRoot.shouldShow ? 1.0 : 0.0
+    opacity: barRoot.visualOpen ? 1.0 : 0.0
     transform: Translate {
-        y: barRoot.shouldShow ? 0 : 10
+        y: barRoot.visualOpen ? 0 : 10
         Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
     }
     Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
@@ -182,6 +186,12 @@ Item {
             borderColor: Theme.accentRing
             cornerRadius: Theme.radiusInspector
             enableShadow: true
+        }
+
+        MouseArea {
+            anchors.fill: parent
+            acceptedButtons: Qt.AllButtons
+            onWheel: (w) => { w.accepted = true }
         }
 
         RowLayout {

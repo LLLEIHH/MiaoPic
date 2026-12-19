@@ -8,12 +8,16 @@ Item {
     id: modal
 
     property bool open: false
+    property bool _appeared: false
+    readonly property bool visualOpen: modal.open && modal._appeared
     property string title: ""
     property int dialogWidth: 440
     default property alias bodyContent: bodyContainer.data
     property alias headerActions: headerActionSlot.data
 
     signal closed()
+
+    Component.onCompleted: Qt.callLater(() => { modal._appeared = true })
 
     anchors.fill: parent
     visible: modal.open || scrimRect.opacity > 0.01
@@ -25,7 +29,7 @@ Item {
         id: scrimRect
         anchors.fill: parent
         color: Theme.overlayScrim
-        opacity: modal.open ? 1.0 : 0.0
+        opacity: modal.visualOpen ? 1.0 : 0.0
         Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
 
         MouseArea {
@@ -43,8 +47,8 @@ Item {
         anchors.centerIn: parent
         width: Math.min(modal.dialogWidth, parent.width - 36)
         height: Math.min(dialogCol.implicitHeight + 40, parent.height - 48)
-        opacity: modal.open ? 1.0 : 0.0
-        scale: modal.open ? 1.0 : 0.965
+        opacity: modal.visualOpen ? 1.0 : 0.0
+        scale: modal.visualOpen ? 1.0 : 0.965
         Behavior on opacity { NumberAnimation { duration: Theme.animModal; easing.type: Easing.OutCubic } }
         Behavior on scale { NumberAnimation { duration: Theme.animModal; easing.type: Easing.OutCubic } }
 

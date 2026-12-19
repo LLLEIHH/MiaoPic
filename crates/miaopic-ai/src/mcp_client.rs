@@ -4,6 +4,8 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -211,11 +213,19 @@ fn send_mcp_stdio(srv: &ExternalMcpServerConfig, req_frame: &Value) -> MiaoResul
     if cmd.is_empty() {
         return Err(MiaoError::InvalidArgs("外部 Stdio MCP 命令不能为空".into()));
     }
-    let mut child = Command::new(cmd)
+    let mut command = Command::new(cmd);
+    command
         .args(&srv.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command
         .spawn()
         .map_err(|e| MiaoError::IoPermission(format!("启动外部 MCP 进程 {cmd} 失败: {e}")))?;
 
@@ -238,26 +248,44 @@ fn send_mcp_stdio(srv: &ExternalMcpServerConfig, req_frame: &Value) -> MiaoResul
             "clientInfo": { "name": "MiaoPic-Client", "version": "3.0.0" }
         }
     });
+    let initialized_notif = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    });
     let _ = writeln!(stdin, "{init_line}");
+    let _ = writeln!(stdin, "{initialized_notif}");
     let _ = writeln!(stdin, "{req_frame}");
     let _ = stdin.flush();
     drop(stdin);
 
     let want_id = req_frame.get("id").cloned();
-    let reader = BufReader::new(stdout);
-    let mut matched = None;
-    for line in reader.lines().take(32).flatten() {
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        if let Ok(v) = serde_json::from_str::<Value>(t) {
-            if want_id.is_none() || v.get("id") == want_id.as_ref() {
-                matched = Some(v);
-                break;
+    let (tx, rx) = mpsc::channel::<Option<Value>>();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        let mut matched = None;
+        for line in reader.lines().take(64).flatten() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(t) {
+                if want_id.is_none() || v.get("id") == want_id.as_ref() {
+                    matched = Some(v);
+                    break;
+                }
             }
         }
-    }
+        let _ = tx.send(matched);
+    });
+
+    let matched = match rx.recv_timeout(Duration::from_secs(20)) {
+        Ok(v) => v,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(MiaoError::PluginTimeout("外部 Stdio MCP 响应超时（20s）".into()));
+        }
+    };
     let _ = child.kill();
     let _ = child.wait();
 
@@ -265,8 +293,18 @@ fn send_mcp_stdio(srv: &ExternalMcpServerConfig, req_frame: &Value) -> MiaoResul
 }
 
 fn sanitize_ident(s: &str) -> String {
-    s.chars()
+    let cleaned: String = s
+        .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-        .take(24)
-        .collect()
+        .collect();
+    if cleaned.len() <= 24 {
+        return cleaned;
+    }
+    // 超过 24 字符时附加 FNV-1a 短哈希防截断命名冲突
+    let mut h: u32 = 2166136261;
+    for b in s.as_bytes() {
+        h ^= u32::from(*b);
+        h = h.wrapping_mul(16777619);
+    }
+    format!("{}_{:06x}", &cleaned[..17], h & 0x00ff_ffff)
 }

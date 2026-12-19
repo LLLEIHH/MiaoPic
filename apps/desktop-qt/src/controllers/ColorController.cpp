@@ -541,7 +541,6 @@ void ColorController::importCmykIcc(const QString& fileUrl) {
 
 void ColorController::applyCmykPayload(const QJsonObject& obj) {
     m_activeCmykName = obj.value(QStringLiteral("activeName")).toString();
-    m_activeCmykSource = obj.value(QStringLiteral("activeSource")).toString(QStringLiteral("builtin"));
     m_activeCmykPath = obj.value(QStringLiteral("activePath")).toString();
     m_cmykProfiles = JsonUtil::toVariantMapList(obj.value(QStringLiteral("profiles")).toArray());
     emit cmykProfilesChanged();

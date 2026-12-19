@@ -977,7 +977,10 @@ pub fn approve_proposal(
     let mut skipped_ops = 0usize;
     let mut suggested_tags_queued = 0usize;
 
-    for item in &proposal.ops {
+    // 提案全量审批包裹在单一 SAVEPOINT 事务中，任一未捕获错误整体回滚，避免部分写入与批次状态脱节
+    conn.execute_batch("SAVEPOINT approve_proposal;")?;
+    let tx_res: MiaoResult<Option<String>> = (|| {
+        for item in &proposal.ops {
         let is_chosen = match &selected_set {
             Some(set) => set.contains(&item.index),
             None => item.selected,
@@ -1217,26 +1220,41 @@ pub fn approve_proposal(
         }
     }
 
-    let batch_id = if audit_ops.is_empty() {
-        None
-    } else {
-        Some(ai_audit::record_batch(
-            conn,
-            proposal.source,
-            &proposal.client_name,
-            &format!("审批通过：{}", proposal.title),
-            audit_ops.len(),
-            &audit_ops,
-        )?)
-    };
+        let batch_id = if audit_ops.is_empty() {
+            None
+        } else {
+            Some(ai_audit::record_batch(
+                conn,
+                proposal.source,
+                &proposal.client_name,
+                &format!("审批通过：{}", proposal.title),
+                audit_ops.len(),
+                &audit_ops,
+            )?)
+        };
 
-    let now = now_ms();
-    conn.execute(
-        "UPDATE ai_change_proposals
-         SET status = 'approved', batch_id = ?2, resolved_at = ?3
-         WHERE id = ?1",
-        params![proposal_id, batch_id, now],
-    )?;
+        let now = now_ms();
+        conn.execute(
+            "UPDATE ai_change_proposals
+             SET status = 'approved', batch_id = ?2, resolved_at = ?3
+             WHERE id = ?1",
+            params![proposal_id, batch_id, now],
+        )?;
+        Ok(batch_id)
+    })();
+
+    let batch_id = match tx_res {
+        Ok(bid) => {
+            conn.execute_batch("RELEASE SAVEPOINT approve_proposal;")?;
+            bid
+        }
+        Err(e) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT approve_proposal; RELEASE SAVEPOINT approve_proposal;",
+            );
+            return Err(e);
+        }
+    };
 
     // 去重资产 ID
     let mut seen_a = HashSet::new();

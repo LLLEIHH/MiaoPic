@@ -10,6 +10,7 @@ Item {
     id: sidebarRoot
 
     property Item backdropSource: null
+    property bool throttleActive: false
     property var selectedAssetIds: []
     property bool attachImages: true
 
@@ -18,10 +19,18 @@ Item {
     GlassSurface {
         anchors.fill: parent
         backdropSource: sidebarRoot.backdropSource
+        throttleActive: sidebarRoot.throttleActive
         tintColor: Theme.glassDrawer
         borderColor: Theme.borderHud
         cornerRadius: Theme.radiusLg
         enableShadow: true
+    }
+
+    // 拦截点击与滚轮穿透至下层画廊/白板
+    MouseArea {
+        anchors.fill: parent
+        acceptedButtons: Qt.AllButtons
+        onWheel: (w) => { w.accepted = true }
     }
 
     ColumnLayout {

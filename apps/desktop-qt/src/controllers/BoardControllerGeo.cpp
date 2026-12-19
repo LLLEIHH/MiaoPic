@@ -92,17 +92,26 @@ void BoardController::flushDirtyPatch() {
         [this, bid, epoch, pseq, nodeCountMayChange = sent.nodeCount](const FfiCallResult& res) {
             if (pseq != m_patchSeq) return;
             m_patchInFlight = false;
-            m_inFlightDirty.clear();
+            BoardDirtySet settled = std::exchange(m_inFlightDirty, BoardDirtySet{});
             if (!res.isOk()) {
+                // 落盘失败（如 SQLITE_BUSY）绝不静默丢弃脏补丁：合并回 m_dirty 并做有限退避重试
+                if (m_boardOpen && m_boardId == bid && m_boardLibraryEpoch == epoch) {
+                    m_dirty.mergeOlder(settled);
+                    if (m_patchRetryCount < 3) {
+                        ++m_patchRetryCount;
+                        m_dirtyFlushTimer.start(350 * m_patchRetryCount);
+                    }
+                }
                 showToast(QStringLiteral("保存白板变更失败：") + res.message, QStringLiteral("error"));
                 emit patchCommitted(bid, false);
-            } else {
-                if (nodeCountMayChange && m_libraryCtrl != nullptr &&
-                    m_libraryCtrl->libraryEpoch() == epoch) {
-                    m_libraryCtrl->notifyDataMutated();
-                }
-                emit patchCommitted(bid, true);
+                return;
             }
+            m_patchRetryCount = 0;
+            if (nodeCountMayChange && m_libraryCtrl != nullptr &&
+                m_libraryCtrl->libraryEpoch() == epoch) {
+                m_libraryCtrl->notifyDataMutated();
+            }
+            emit patchCommitted(bid, true);
             if (m_boardOpen && m_boardId == bid && m_boardLibraryEpoch == epoch &&
                 (m_patchPending || !m_dirty.isEmpty())) {
                 m_patchPending = false;
@@ -413,25 +422,61 @@ void BoardController::reorderSelectedLayer(const QString& mode) {
             batch ? (mode == QStringLiteral("front") ? QStringLiteral("batch_front")
                                                      : QStringLiteral("batch_back"))
                   : mode;
-        QJsonObject req = buildZOrderPayload(effMode, sel, isFrames);
-        if (!batch) req.insert(QStringLiteral("targetId"), sel.last());
-        const FfiCallResult res =
-            FfiCallResult::takeRaw(miaopic_board_geometry_op(JsonUtil::toCompact(req).constData()));
-        if (!res.isOk()) return;
-        const QJsonArray updates =
-            JsonUtil::parseObject(res.payloadJsonUtf8).value(QStringLiteral("updates")).toArray();
-        for (const QJsonValue& v : updates) {
-            const QJsonObject o = v.toObject();
-            const int idx = findNodeIndex(o.value(QStringLiteral("id")).toString());
-            if (idx < 0) continue;
-            BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
-            if (isNodeEffectivelyLocked(n.id)) continue;
-            const QString nextZ = o.value(QStringLiteral("zIndex")).toString(n.zIndex);
-            if (nextZ == n.zIndex) continue;
-            if (!u.beforeNodes.contains(n.id)) u.beforeNodes.insert(n.id, n);
-            n.zIndex = nextZ;
-            u.afterNodes.insert(n.id, n);
-            markDirtyUpsert(n.id);
+        if (batch) {
+            QJsonObject req = buildZOrderPayload(effMode, sel, isFrames);
+            const FfiCallResult res = FfiCallResult::takeRaw(
+                miaopic_board_geometry_op(JsonUtil::toCompact(req).constData()));
+            if (!res.isOk()) return;
+            const QJsonArray updates =
+                JsonUtil::parseObject(res.payloadJsonUtf8).value(QStringLiteral("updates")).toArray();
+            for (const QJsonValue& v : updates) {
+                const QJsonObject o = v.toObject();
+                const int idx = findNodeIndex(o.value(QStringLiteral("id")).toString());
+                if (idx < 0) continue;
+                BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
+                if (isNodeEffectivelyLocked(n.id)) continue;
+                const QString nextZ = o.value(QStringLiteral("zIndex")).toString(n.zIndex);
+                if (nextZ == n.zIndex) continue;
+                if (!u.beforeNodes.contains(n.id)) u.beforeNodes.insert(n.id, n);
+                n.zIndex = nextZ;
+                u.afterNodes.insert(n.id, n);
+                markDirtyUpsert(n.id);
+            }
+            return;
+        }
+        // 多选上移/下移一层：按当前 zIndex 排序（上移从高到低、下移从低到高），逐项保持相对顺序
+        QStringList orderedSel = sel;
+        if (orderedSel.size() > 1) {
+            const bool descending = (mode == QStringLiteral("up"));
+            std::sort(orderedSel.begin(), orderedSel.end(), [&](const QString& a, const QString& b) {
+                const int ia = findNodeIndex(a);
+                const int ib = findNodeIndex(b);
+                const QString za = ia >= 0 ? m_nodes[static_cast<size_t>(ia)].zIndex : QString();
+                const QString zb = ib >= 0 ? m_nodes[static_cast<size_t>(ib)].zIndex : QString();
+                return descending ? (za > zb) : (za < zb);
+            });
+        }
+        for (const QString& targetId : orderedSel) {
+            QJsonObject req = buildZOrderPayload(effMode, {targetId}, isFrames);
+            req.insert(QStringLiteral("targetId"), targetId);
+            const FfiCallResult res = FfiCallResult::takeRaw(
+                miaopic_board_geometry_op(JsonUtil::toCompact(req).constData()));
+            if (!res.isOk()) continue;
+            const QJsonArray updates =
+                JsonUtil::parseObject(res.payloadJsonUtf8).value(QStringLiteral("updates")).toArray();
+            for (const QJsonValue& v : updates) {
+                const QJsonObject o = v.toObject();
+                const int idx = findNodeIndex(o.value(QStringLiteral("id")).toString());
+                if (idx < 0) continue;
+                BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
+                if (isNodeEffectivelyLocked(n.id)) continue;
+                const QString nextZ = o.value(QStringLiteral("zIndex")).toString(n.zIndex);
+                if (nextZ == n.zIndex) continue;
+                if (!u.beforeNodes.contains(n.id)) u.beforeNodes.insert(n.id, n);
+                n.zIndex = nextZ;
+                u.afterNodes.insert(n.id, n);
+                markDirtyUpsert(n.id);
+            }
         }
     };
 
@@ -504,6 +549,9 @@ void BoardController::applyUndoEntry(const BoardUndoEntry& entry, bool isUndo) {
 }
 
 void BoardController::stepHistory(bool isUndo) {
+    // 撤销/重做前先提交在途的拖拽或样式编辑，避免丢失当前交互或污染撤销栈
+    if (!m_transformBefore.isEmpty()) finishTransform(false);
+    if (!m_styleBefore.isEmpty()) commitStyleEdit();
     auto& src = isUndo ? m_undoStack : m_redoStack;
     auto& dst = isUndo ? m_redoStack : m_undoStack;
     if (src.empty() || !ensureWritable(isUndo ? QStringLiteral("undo") : QStringLiteral("redo"))) {

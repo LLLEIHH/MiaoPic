@@ -39,6 +39,10 @@ void OrganizeController::loadAssetDetail(const QString& assetId) {
 
     const uint64_t seq = ++m_detailSeq;
     const uint64_t epoch = m_libraryCtrl->libraryEpoch();
+    if (m_activeDetailAssetId != assetId) {
+        // 切换素材时立即清空旧素材详情，防止异步回包前旧图主色/标签/EXIF 串台
+        m_activeDetail.clear();
+    }
     m_activeDetailAssetId = assetId;
     m_noteSaveState.clear();
     emit detailChanged();

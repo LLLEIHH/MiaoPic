@@ -130,8 +130,18 @@ fn load_file_lock() -> &'static Mutex<()> {
     LOAD_LOCK.get_or_init(|| Mutex::new(()))
 }
 
+/// 串行化首次默认目录发现，防止并发线程在扫描未完成时提前观察到 `default_scanned = true`。
+fn default_discover_lock() -> &'static Mutex<()> {
+    static DISCOVER_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    DISCOVER_LOCK.get_or_init(|| Mutex::new(()))
+}
+
 /// 确保默认目录（`MIAOPIC_L3_PLUGINS_DIR` 与可执行文件同级 `codecs-l3/`）已完成一次扫描。
 pub fn ensure_default_discovered() {
+    if global_registry().read().default_scanned {
+        return;
+    }
+    let _discover_guard = default_discover_lock().lock();
     if global_registry().read().default_scanned {
         return;
     }
@@ -151,16 +161,10 @@ pub fn ensure_default_discovered() {
             }
         }
     }
-    {
-        let mut st = global_registry().write();
-        if st.default_scanned {
-            return;
-        }
-        st.default_scanned = true;
-    }
     for d in dirs {
         let _ = register_search_dir(&d);
     }
+    global_registry().write().default_scanned = true;
 }
 
 /// 注册并扫描一个 L3 插件目录（仅加载符合 `miaopic_codec_*.dll/.so/.dylib` 命名的库）。
@@ -435,10 +439,20 @@ fn is_l3_codec_library_file(path: &Path) -> bool {
     }
 }
 
-struct HostOutputSinkState {
+struct HostOutputSinkInner {
     out: Vec<u8>,
     max_bytes: usize,
     overflowed: bool,
+}
+
+struct HostOutputSinkState {
+    inner: Mutex<HostOutputSinkInner>,
+}
+
+impl HostOutputSinkState {
+    fn new(max_bytes: usize) -> Self {
+        Self { inner: Mutex::new(HostOutputSinkInner { out: Vec::new(), max_bytes, overflowed: false }) }
+    }
 }
 
 unsafe extern "C" fn host_sink_write(ctx: *mut c_void, data: *const u8, len: usize) -> i32 {
@@ -452,16 +466,18 @@ unsafe extern "C" fn host_sink_write(ctx: *mut c_void, data: *const u8, len: usi
         if data.is_null() {
             return MiaoCodecStatus::InvalidArg as i32;
         }
-        let state = &mut *ctx.cast::<HostOutputSinkState>();
-        let Some(new_len) = state.out.len().checked_add(len) else {
-            state.overflowed = true;
+        // 通过共享引用加 Mutex 锁访问，防止多线程插件并发回调时产生 &mut 别名 UB
+        let state = &*ctx.cast::<HostOutputSinkState>();
+        let mut inner = state.inner.lock();
+        let Some(new_len) = inner.out.len().checked_add(len) else {
+            inner.overflowed = true;
             return MiaoCodecStatus::BufferTooSmall as i32;
         };
-        if new_len > state.max_bytes || state.out.try_reserve(len).is_err() {
-            state.overflowed = true;
+        if new_len > inner.max_bytes || inner.out.try_reserve(len).is_err() {
+            inner.overflowed = true;
             return MiaoCodecStatus::BufferTooSmall as i32;
         }
-        state.out.extend_from_slice(std::slice::from_raw_parts(data, len));
+        inner.out.extend_from_slice(std::slice::from_raw_parts(data, len));
         MiaoCodecStatus::Ok as i32
     }))
     .unwrap_or(MiaoCodecStatus::EncodeError as i32)
@@ -590,28 +606,25 @@ impl LoadedL3Codec {
         };
 
         let _budget = global_transcode_budget().acquire(expected_rgba.min(MAX_DECODE_ALLOC_BYTES));
-        let mut sink_state = HostOutputSinkState {
-            out: Vec::new(),
-            max_bytes: MAX_DECODE_ALLOC_BYTES,
-            overflowed: false,
-        };
+        let sink_state = HostOutputSinkState::new(MAX_DECODE_ALLOC_BYTES);
         let sink = MiaoCodecOutputSink {
-            ctx: ptr::from_mut(&mut sink_state).cast::<c_void>(),
+            ctx: ptr::from_ref(&sink_state).cast::<c_void>().cast_mut(),
             write_fn: host_sink_write,
         };
         let enc_rc = unsafe { encode_fn(req.rgba.as_ptr(), expected_rgba, &params, &sink) };
+        let inner = sink_state.inner.into_inner();
         if MiaoCodecStatus::from_i32(enc_rc) != MiaoCodecStatus::Ok
-            || sink_state.overflowed
-            || sink_state.out.is_empty()
+            || inner.overflowed
+            || inner.out.is_empty()
         {
             return Err(MiaoError::DecodeFailed(format!(
                 "L3 插件 {} 编码失败 (status={enc_rc}, written={}, overflowed={})",
                 self.info.name,
-                sink_state.out.len(),
-                sink_state.overflowed
+                inner.out.len(),
+                inner.overflowed
             )));
         }
-        Ok(sink_state.out)
+        Ok(inner.out)
     }
 
     /// 单次流式无损重打包（ABI v2，如 `libjxl` JPEG⇄JXL）。
@@ -631,30 +644,27 @@ impl LoadedL3Codec {
             .map_err(|_| MiaoError::InvalidArgs("目标格式名非法".into()))?;
 
         let _budget = global_transcode_budget().acquire(src.len().min(MAX_DECODE_ALLOC_BYTES));
-        let mut sink_state = HostOutputSinkState {
-            out: Vec::new(),
-            max_bytes: MAX_DECODE_ALLOC_BYTES,
-            overflowed: false,
-        };
+        let sink_state = HostOutputSinkState::new(MAX_DECODE_ALLOC_BYTES);
         let sink = MiaoCodecOutputSink {
-            ctx: ptr::from_mut(&mut sink_state).cast::<c_void>(),
+            ctx: ptr::from_ref(&sink_state).cast::<c_void>().cast_mut(),
             write_fn: host_sink_write,
         };
         let rc = unsafe {
             transcode_fn(src.as_ptr(), src.len(), src_c.as_ptr(), dst_c.as_ptr(), &sink)
         };
+        let inner = sink_state.inner.into_inner();
         if MiaoCodecStatus::from_i32(rc) != MiaoCodecStatus::Ok
-            || sink_state.overflowed
-            || sink_state.out.is_empty()
+            || inner.overflowed
+            || inner.out.is_empty()
         {
             return Err(MiaoError::DecodeFailed(format!(
                 "L3 插件 {} 无损转码失败 (status={rc}, written={}, overflowed={})",
                 self.info.name,
-                sink_state.out.len(),
-                sink_state.overflowed
+                inner.out.len(),
+                inner.overflowed
             )));
         }
-        Ok(sink_state.out)
+        Ok(inner.out)
     }
 }
 

@@ -268,15 +268,20 @@ Window {
                 clip: true
 
                 readonly property real inspectorFullReservedWidth: Theme.inspectorWidth + 12
+                // 统一过渡期冻结标志：覆盖滚动 + 检查器开合动画 + 侧边栏缩放/收展动画，冻结全部 GlassSurface 与子目录 FBO 重建
                 readonly property bool hudScrollThrottled: (root.currentPageIndex === 0 && galleryView.scrolling)
                     || (root.currentPageIndex === 1 && boardLoader.item !== null && Boolean(boardLoader.item.viewportMoving))
-                // 打开灯箱期间冻结画廊预留宽度，防止底层瀑布流在平滑淡入/淡出动画背后发生列宽重排跳动
-                property real inspectorTargetReservedWidth: AppShellController.inspectorOpen
+                    || inspectorWidthAnim.running
+                    || appSidebar.resizingOrAnimating
+                // 打开灯箱期间冻结画廊预留宽度，防止底层瀑布流在平滑淡入/淡出动画背后发生列宽重排跳动；
+                // 仅当检查器处于「右侧固定（inspectorPinned）」形态时才预留右侧宽度，悬浮形态覆盖于画廊之上零重排
+                property real inspectorTargetReservedWidth: (AppShellController.inspectorOpen && AppShellController.inspectorPinned)
                     ? inspectorFullReservedWidth : 0
                 Binding {
                     target: canvasArea
                     property: "inspectorTargetReservedWidth"
-                    value: AppShellController.inspectorOpen ? canvasArea.inspectorFullReservedWidth : 0
+                    value: (AppShellController.inspectorOpen && AppShellController.inspectorPinned)
+                        ? canvasArea.inspectorFullReservedWidth : 0
                     when: !lightbox.open && !lightbox.closing
                     restoreMode: Binding.RestoreNone
                 }
@@ -341,6 +346,7 @@ Window {
                             id: galleryView
                             objectName: "galleryView"
                             galleryPaused: lightbox.open || modalsHost.compareOpen
+                            transitionFrozen: canvasArea.hudScrollThrottled
                             inspectorTransitionProgress: canvasArea.inspectorTransitionProgress
                             onSelectedCountChanged: if (selectedCount > 0) root.lastFocusScope = "gallery"
                             topSafeInset: Theme.galleryTopSafe
@@ -439,13 +445,29 @@ Window {
                     }
                 }
 
-                // 多选批处理 HUD（按需 Loader 懒加载）
+                // 多选批处理 HUD（按需 Loader 懒加载 + 两阶段退场卸载以完整播放平滑动画）
                 Loader {
                     id: multiSelectBar
-                    readonly property bool shouldShow: (LibraryController.activeSection === "trash" && galleryView.selectedCount >= 1) || galleryView.selectedCount >= 2
-                    active: root.currentPageIndex === 0 && !lightbox.fullyOpaque && shouldShow
+                    readonly property bool shouldShow: root.currentPageIndex === 0 && !lightbox.fullyOpaque
+                        && ((LibraryController.activeSection === "trash" && galleryView.selectedCount >= 1) || galleryView.selectedCount >= 2)
+                    property bool mounted: false
+                    onShouldShowChanged: {
+                        if (shouldShow) {
+                            multiSelectUnmountTimer.stop()
+                            mounted = true
+                        } else if (mounted) {
+                            multiSelectUnmountTimer.restart()
+                        }
+                    }
+                    Timer {
+                        id: multiSelectUnmountTimer
+                        interval: Theme.animFast + 40
+                        repeat: false
+                        onTriggered: if (!multiSelectBar.shouldShow) multiSelectBar.mounted = false
+                    }
+                    active: multiSelectBar.mounted
                     visible: active
-                    enabled: !lightbox.open
+                    enabled: !lightbox.open && multiSelectBar.shouldShow
                     anchors { horizontalCenter: parent.horizontalCenter; horizontalCenterOffset: -canvasArea.inspectorReservedWidth * 0.5; bottom: parent.bottom; bottomMargin: 68 }
                     width: item ? item.implicitWidth : 0
                     height: item ? item.implicitHeight : 0
@@ -523,7 +545,23 @@ Window {
                     onRequestOpenLightbox: root.openLightboxAtSelection()
                 }
 
-                // M2: 右侧悬浮内置 AI 对话侧边栏（按需懒加载，覆盖画廊与白板双视图）
+                // M2: 右侧悬浮内置 AI 对话侧边栏（按需懒加载，与右侧属性检查器互斥避免重叠遮挡）
+                Connections {
+                    target: AiMcpController
+                    function onChatSidebarOpenChanged(): void {
+                        if (AiMcpController.chatSidebarOpen && AppShellController.inspectorOpen) {
+                            AppShellController.inspectorOpen = false
+                        }
+                    }
+                }
+                Connections {
+                    target: AppShellController
+                    function onInspectorOpenChanged(): void {
+                        if (AppShellController.inspectorOpen && AiMcpController.chatSidebarOpen) {
+                            AiMcpController.chatSidebarOpen = false
+                        }
+                    }
+                }
                 Loader {
                     id: aiChatSidebarLoader
                     active: AiMcpController.chatSidebarOpen && !lightbox.fullyOpaque
@@ -542,6 +580,7 @@ Window {
                         AiChatSidebar {
                             anchors.fill: parent
                             backdropSource: stageBackdrop
+                            throttleActive: canvasArea.hudScrollThrottled
                             selectedAssetIds: galleryView.selectedAssetIds
                             onRequestOpenAiSettings: modalsHost.openPreferences("ai")
                         }

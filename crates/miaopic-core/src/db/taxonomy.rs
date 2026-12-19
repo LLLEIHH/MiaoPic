@@ -182,13 +182,24 @@ impl TaxonomyGuard {
             }
         }
 
+        fn collect_folder_nodes(
+            nodes: Vec<query::FolderNode>,
+            ids: &mut HashSet<String>,
+            names: &mut HashMap<String, String>,
+        ) {
+            for f in nodes {
+                ids.insert(f.id.clone());
+                names.insert(f.id, f.name);
+                if !f.children.is_empty() {
+                    collect_folder_nodes(f.children, ids, names);
+                }
+            }
+        }
+
         let tree = query::folder_tree(conn)?;
         let mut folder_ids = HashSet::with_capacity(tree.len());
         let mut folder_names = HashMap::with_capacity(tree.len());
-        for f in tree {
-            folder_ids.insert(f.id.clone());
-            folder_names.insert(f.id, f.name);
-        }
+        collect_folder_nodes(tree, &mut folder_ids, &mut folder_names);
 
         Ok(Self { policy, canonical_tags, alias_map, group_hints, folder_ids, folder_names })
     }
@@ -264,7 +275,7 @@ impl TaxonomyGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{migrate, tags, Db, OpenMode};
+    use crate::db::{folders, migrate, tags, Db, OpenMode};
     use tempfile::TempDir;
 
     #[test]
@@ -297,5 +308,23 @@ mod tests {
         let res_free = guard_free.filter_tags(&["未定义幻觉标签".into(), "cyberpunk".into()]);
         assert_eq!(res_free.allowed, vec!["未定义幻觉标签", "赛博朋克"]);
         assert!(res_free.blocked.is_empty());
+    }
+
+    #[test]
+    fn taxonomy_guard_loads_nested_subfolders_depth_ge_2() {
+        let tmp = TempDir::new().unwrap();
+        let mut db = Db::open(tmp.path().join("tax_folders.db"), OpenMode::ReadWrite).unwrap();
+        migrate(db.conn_mut()).unwrap();
+
+        let f0 = folders::create(db.conn(), None, "L0").unwrap();
+        let f1 = folders::create(db.conn(), Some(&f0.id), "L1").unwrap();
+        let f2 = folders::create(db.conn(), Some(&f1.id), "L2").unwrap();
+        let f3 = folders::create(db.conn(), Some(&f2.id), "L3").unwrap();
+
+        let guard = TaxonomyGuard::load(db.conn()).unwrap();
+        for (id, name) in [(&f0.id, "L0"), (&f1.id, "L1"), (&f2.id, "L2"), (&f3.id, "L3")] {
+            assert!(guard.folder_exists(id), "depth folder {name} ({id}) must be loaded");
+            assert_eq!(guard.folder_name(id), Some(name));
+        }
     }
 }

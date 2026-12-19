@@ -294,7 +294,7 @@ Item {
             height: 1; z: 49
             color: "#FFFFFF"
             opacity: card.isHovered ? 0.18 : 0.07
-            Behavior on opacity { NumberAnimation { duration: Theme.animFast } }
+            Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
         }
 
         // 顶层圆角边框与选中高亮框

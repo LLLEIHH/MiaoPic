@@ -261,7 +261,8 @@ int main(int argc, char* argv[]) {
                                     }
                                     qmlLibraryCtrl->cancelInlineCreateFolder();
 
-                                    // 阶段 3：验证唤出检查器时 TopSearchHud 保持满宽贴右，同时画廊正常让位重排
+                                    // 阶段 3：验证检查器「悬浮 (inspectorPinned=false)」不挤压画廊，
+                                    // 「右侧固定 (inspectorPinned=true)」时 TopSearchHud 保持满宽贴右且画廊让位重排
                                     auto* topHud = smokeWin->findChild<QQuickItem*>(
                                         QStringLiteral("topSearchHud"));
                                     auto* rightTools = smokeWin->findChild<QQuickItem*>(
@@ -273,15 +274,20 @@ int main(int argc, char* argv[]) {
                                         return;
                                     }
                                     qmlShellCtrl->setInspectorOpen(false);
+                                    qmlShellCtrl->setInspectorPinned(false);
                                     QCoreApplication::processEvents();
                                     const qreal hudW0 = topHud->width();
                                     const qreal toolsX0 = rightTools->mapToScene(QPointF(0, 0)).x();
                                     const qreal galW0 = gallery->width();
                                     qmlShellCtrl->setInspectorOpen(true);
+                                    QCoreApplication::processEvents();
+                                    const qreal galWFloat = gallery->width();
+                                    const bool floatUnchanged = qAbs(galWFloat - galW0) < 0.5;
+                                    qmlShellCtrl->setInspectorPinned(true);
                                     QTimer::singleShot(
                                         320, smokeWin,
                                         [smokeWin, topHud, rightTools, gallery, hudW0, toolsX0,
-                                         galW0]() {
+                                         galW0, floatUnchanged]() {
                                             const qreal hudW1 = topHud->width();
                                             const qreal toolsX1 =
                                                 rightTools->mapToScene(QPointF(0, 0)).x();
@@ -292,14 +298,15 @@ int main(int argc, char* argv[]) {
                                             qInfo().noquote()
                                                 << QStringLiteral(
                                                        "[Smoke Inspector] hudW=%1->%2 "
-                                                       "toolsX=%3->%4 galW=%5->%6")
+                                                       "toolsX=%3->%4 galW=%5->%6 floatOk=%7")
                                                        .arg(hudW0, 0, 'f', 1)
                                                        .arg(hudW1, 0, 'f', 1)
                                                        .arg(toolsX0, 0, 'f', 1)
                                                        .arg(toolsX1, 0, 'f', 1)
                                                        .arg(galW0, 0, 'f', 1)
-                                                       .arg(galW1, 0, 'f', 1);
-                                            if (!hudStable || !galleryShrank) {
+                                                       .arg(galW1, 0, 'f', 1)
+                                                       .arg(floatUnchanged ? 1 : 0);
+                                            if (!hudStable || !floatUnchanged || !galleryShrank) {
                                                 QCoreApplication::exit(12);
                                                 return;
                                             }

@@ -9,10 +9,11 @@ use parking_lot::RwLock;
 use serde_json::{json, Value};
 
 use miaopic_core::agent_tools::{
-    execute_tool, list_tool_specs, ConfirmCallback, MutationNotice, PermissionConfig,
-    ProposalNotice, ToolContext, UiContextSnapshot,
+    execute_tool, list_tool_specs, AgentPermissionTier, ConfirmCallback, MutationNotice,
+    PermissionConfig, ProposalNotice, ToolContext, UiContextSnapshot, WriteAuthRecheck,
 };
 use miaopic_core::db::ai_audit::ActionSource;
+use miaopic_core::error::MiaoError;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 pub const MCP_SERVER_NAME: &str = "miaopic-mcp";
@@ -24,12 +25,30 @@ pub type MutationCallback = Arc<dyn Fn(&MutationNotice) + Send + Sync>;
 /// 当 MCP/AI 创建 Diff 预览提案时触发的回调（推送 `agent.proposal_created` 唤醒桌面审批弹窗）。
 pub type ProposalCallback = Arc<dyn Fn(&ProposalNotice) + Send + Sync>;
 
+/// 单锁原子维护的 MCP 活动库与权限代次快照，杜绝 `db_path`/`read_only`/`permissions` 撕裂读与撤权穿透。
+#[derive(Debug, Clone)]
+pub struct McpSessionSnapshot {
+    pub db_path: Option<PathBuf>,
+    pub read_only: bool,
+    pub permissions: PermissionConfig,
+    pub generation: u64,
+}
+
+impl Default for McpSessionSnapshot {
+    fn default() -> Self {
+        Self {
+            db_path: None,
+            read_only: false,
+            permissions: PermissionConfig::default(),
+            generation: 1,
+        }
+    }
+}
+
 /// MCP 服务端运行状态（桌面端与 headless 模式共用）。
 pub struct McpRuntimeState {
-    pub db_path: RwLock<Option<PathBuf>>,
+    session: Arc<RwLock<McpSessionSnapshot>>,
     pub config_dir: RwLock<Option<PathBuf>>,
-    pub read_only: RwLock<bool>,
-    pub permissions: RwLock<PermissionConfig>,
     pub ui_context: RwLock<UiContextSnapshot>,
     pub source: ActionSource,
     pub confirm_hook: RwLock<Option<ConfirmCallback>>,
@@ -42,10 +61,8 @@ pub struct McpRuntimeState {
 impl McpRuntimeState {
     pub fn new(source: ActionSource) -> Self {
         Self {
-            db_path: RwLock::new(None),
+            session: Arc::new(RwLock::new(McpSessionSnapshot::default())),
             config_dir: RwLock::new(None),
-            read_only: RwLock::new(false),
-            permissions: RwLock::new(PermissionConfig::default()),
             ui_context: RwLock::new(UiContextSnapshot::default()),
             source,
             confirm_hook: RwLock::new(None),
@@ -55,17 +72,64 @@ impl McpRuntimeState {
         }
     }
 
+    pub fn snapshot(&self) -> McpSessionSnapshot {
+        self.session.read().clone()
+    }
+
     pub fn set_config_dir(&self, dir: Option<PathBuf>) {
         *self.config_dir.write() = dir;
     }
 
-    pub fn set_library(&self, db_path: Option<PathBuf>, read_only: bool) {
-        *self.db_path.write() = db_path;
-        *self.read_only.write() = read_only;
+    /// 原子切换库路径与只读状态；若有变更则推进代次并返回 `true`。
+    pub fn set_library(&self, db_path: Option<PathBuf>, read_only: bool) -> bool {
+        let mut s = self.session.write();
+        if s.db_path == db_path && s.read_only == read_only {
+            return false;
+        }
+        s.db_path = db_path;
+        s.read_only = read_only;
+        s.generation = s.generation.wrapping_add(1);
+        true
     }
 
-    pub fn set_permissions(&self, perms: PermissionConfig) {
-        *self.permissions.write() = perms;
+    /// 原子更新权限配置；若有变更则推进代次并返回 `true`。
+    pub fn set_permissions(&self, perms: PermissionConfig) -> bool {
+        let mut s = self.session.write();
+        if s.permissions == perms {
+            return false;
+        }
+        s.permissions = perms;
+        s.generation = s.generation.wrapping_add(1);
+        true
+    }
+
+    /// 构造写入前／确认后复核闭包：确认活动会话代次、库路径、只读状态与目标权限未被撤销或切换。
+    pub fn make_write_guard(&self, expected: &McpSessionSnapshot) -> WriteAuthRecheck {
+        let session = Arc::clone(&self.session);
+        let expected_gen = expected.generation;
+        let expected_db = expected.db_path.clone();
+        Arc::new(move |tier: Option<AgentPermissionTier>| {
+            let live = session.read();
+            if live.generation != expected_gen || live.db_path != expected_db {
+                return Err(MiaoError::InvalidArgs(
+                    "ERR_SESSION_CHANGED: 素材库已切换或 MCP 权限已更新，已中止在途写操作".into(),
+                ));
+            }
+            if live.read_only {
+                return Err(MiaoError::InvalidArgs(
+                    "ERR_READ_ONLY: 素材库已切换为只读模式，已中止在途写操作".into(),
+                ));
+            }
+            if let Some(t) = tier {
+                if !live.permissions.allows(t) {
+                    return Err(MiaoError::InvalidArgs(format!(
+                        "ERR_PERMISSION_DENIED: 权限 {:?} 已被撤销，已中止在途写操作",
+                        t
+                    )));
+                }
+            }
+            Ok(())
+        })
     }
 
     pub fn set_ui_context(&self, ctx: UiContextSnapshot) {
@@ -132,7 +196,7 @@ pub fn handle_jsonrpc_frame(
         }
         "ping" => Some(jsonrpc_ok(req_id, json!({}))),
         "tools/list" => {
-            let perms = state.permissions.read().clone();
+            let perms = state.snapshot().permissions;
             let mut tools: Vec<Value> = list_tool_specs()
                 .into_iter()
                 .map(|t| {
@@ -258,9 +322,11 @@ fn handle_tools_call(
     };
     let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
 
-    let db_path = state.db_path.read().clone();
-    let read_only = *state.read_only.read();
-    let permissions = state.permissions.read().clone();
+    let snap = state.snapshot();
+    let db_path = snap.db_path.clone();
+    let read_only = snap.read_only;
+    let permissions = snap.permissions.clone();
+    let write_guard = Some(state.make_write_guard(&snap));
     let ui_context = state.ui_context.read().clone();
     let confirm_hook = state.confirm_hook.read().clone();
     let mutation_hook = state.mutation_hook.read().clone();
@@ -353,6 +419,7 @@ fn handle_tools_call(
         permissions: &permissions,
         ui_context: &ui_context,
         confirm_hook,
+        write_guard,
     };
 
     match execute_tool(&ctx, name, args) {
@@ -411,18 +478,17 @@ fn handle_resources_read(
         return jsonrpc_error(req_id, -32602, &format!("未知 Resource URI: {uri}"));
     };
 
-    let db_path = state.db_path.read().clone();
-    let read_only = *state.read_only.read();
-    let permissions = state.permissions.read().clone();
+    let snap = state.snapshot();
     let ui_context = state.ui_context.read().clone();
     let ctx = ToolContext {
-        db_path: db_path.as_deref(),
-        read_only,
+        db_path: snap.db_path.as_deref(),
+        read_only: snap.read_only,
         source: state.source,
         client_name,
-        permissions: &permissions,
+        permissions: &snap.permissions,
         ui_context: &ui_context,
         confirm_hook: None,
+        write_guard: None,
     };
 
     match execute_tool(&ctx, tool_name, tool_args) {

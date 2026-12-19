@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 base64 = "0.23"
+fast_image_resize = "6"
 libloading = "0.8"
 miaopic-core = { path = "../miaopic-core" }
 serde = { version = "1", features = ["derive"] }

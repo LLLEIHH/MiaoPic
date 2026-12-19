@@ -7,12 +7,12 @@
       return /(^|\.)midjourney\.com$/i.test(url.hostname);
     },
     extract(imgEl) {
-      const container = imgEl.closest("article, [data-testid], main, section") || document.body;
+      const container = (imgEl && imgEl.closest("article, [data-testid], main, section")) || document.body;
       const promptNode =
         container.querySelector("[data-testid='prompt'], [class*='prompt' i], p") || null;
       const rawPrompt = (
         (promptNode && promptNode.innerText) ||
-        imgEl.getAttribute("alt") ||
+        (imgEl && imgEl.getAttribute("alt")) ||
         ""
       ).trim();
 

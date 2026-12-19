@@ -99,7 +99,6 @@ signals:
 private:
     void loadExternalEditors();
     void saveExternalEditors() const;
-    QVariantList detectDefaultEditors() const;
     QString resolveOnlineAssetPath(const QString& assetId);
     bool rejectIfReadOnly(const QString& msg);
     void dispatchRename(const QJsonObject& req, const QString& singleAssetId, bool isBatch);

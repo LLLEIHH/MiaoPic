@@ -14,14 +14,9 @@ use miaopic_core::db::ai_audit::ActionSource;
 use miaopic_core::db::{pool, proposals, taxonomy};
 
 use crate::ai_mcp_ops::emit_qt_event;
+use crate::clipboard_import::{effective_read_only, guard_writable_for};
 use crate::error::{MiaoFfiErrorCode, MiaoFfiResult};
-
-fn ok_json(v: &Value) -> MiaoFfiResult {
-    match serde_json::to_string(v) {
-        Ok(s) => MiaoFfiResult::ok_json(s),
-        Err(e) => MiaoFfiResult::err(MiaoFfiErrorCode::Unknown, format!("JSON 序列化失败: {e}")),
-    }
-}
+use crate::ffi_util::json_ok as ok_json;
 
 pub fn e3_list_proposals_sync(db_path: &Path, status: Option<&str>, limit: usize) -> MiaoFfiResult {
     let res = pool::with_ro(db_path, |db| {
@@ -64,6 +59,7 @@ pub fn e3_approve_proposal_sync(
         return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, "proposalId 不能为空");
     }
 
+    let read_only = effective_read_only(db_path, read_only);
     let res = pool::with_rw(db_path, |db| {
         proposals::approve_proposal(
             db.conn_mut(),
@@ -85,13 +81,16 @@ pub fn e3_approve_proposal_sync(
                     }),
                 );
             }
-            ok_json(&serde_json::to_value(&out).unwrap_or_else(|_| json!({})))
+            ok_json(&out)
         }
         Err(e) => MiaoFfiResult::from_core_error(&e),
     }
 }
 
 pub fn e3_reject_proposal_sync(db_path: &Path, proposal_id: &str) -> MiaoFfiResult {
+    if let Some(ro_err) = guard_writable_for(db_path) {
+        return ro_err;
+    }
     let res = pool::with_rw(db_path, |db| proposals::reject_proposal(db.conn(), proposal_id));
     match res {
         Ok(prop) => ok_json(&json!({ "proposal": prop })),
@@ -137,7 +136,7 @@ pub fn e3_resolve_suggested_tag_sync(
     read_only: bool,
     payload_json: &str,
 ) -> MiaoFfiResult {
-    if read_only {
+    if effective_read_only(db_path, read_only) {
         return MiaoFfiResult::err(
             MiaoFfiErrorCode::InvalidArgs,
             "只读素材库禁止修改建议标签",
@@ -187,15 +186,8 @@ pub fn e3_resolve_suggested_tag_sync(
                     }),
                 );
             }
-            ok_json(&serde_json::to_value(&out).unwrap_or_else(|_| json!({})))
+            ok_json(&out)
         }
-        Err(e) => MiaoFfiResult::from_core_error(&e),
-    }
-}
-
-pub fn e3_get_taxonomy_policy_sync(db_path: &Path) -> MiaoFfiResult {
-    match pool::with_ro(db_path, |db| taxonomy::get_taxonomy_policy(db.conn())) {
-        Ok(policy) => ok_json(&json!({ "policy": policy })),
         Err(e) => MiaoFfiResult::from_core_error(&e),
     }
 }
@@ -211,7 +203,7 @@ pub fn e3_set_taxonomy_policy_sync(
     read_only: bool,
     payload_json: &str,
 ) -> MiaoFfiResult {
-    if read_only {
+    if effective_read_only(db_path, read_only) {
         return MiaoFfiResult::err(
             MiaoFfiErrorCode::InvalidArgs,
             "只读素材库禁止修改受控词表策略",
@@ -252,18 +244,24 @@ pub fn e3_scan_culling_sync(db_path: &Path, options_json: Option<&str>) -> MiaoF
         .map(|p| p.join("cache"))
         .unwrap_or_else(|| PathBuf::from("cache"));
 
-    // 使用 with_rw 以便把新计算的拉普拉斯清晰度分缓存回写至 asset_ai_metadata（只读库降级为 with_ro）
-    let res = pool::with_rw(db_path, |db| {
-        scan_near_duplicate_clusters(db.conn(), &cache_root, &opts)
-    })
-    .or_else(|_| {
+    // 可写库使用 with_rw 以便把新计算的拉普拉斯清晰度分缓存回写至 asset_ai_metadata；只读库直走 with_ro
+    let res = if effective_read_only(db_path, false) {
         pool::with_ro(db_path, |db| {
             scan_near_duplicate_clusters(db.conn(), &cache_root, &opts)
         })
-    });
+    } else {
+        pool::with_rw(db_path, |db| {
+            scan_near_duplicate_clusters(db.conn(), &cache_root, &opts)
+        })
+        .or_else(|_| {
+            pool::with_ro(db_path, |db| {
+                scan_near_duplicate_clusters(db.conn(), &cache_root, &opts)
+            })
+        })
+    };
 
     match res {
-        Ok(report) => ok_json(&serde_json::to_value(&report).unwrap_or_else(|_| json!({}))),
+        Ok(report) => ok_json(&report),
         Err(e) => MiaoFfiResult::from_core_error(&e),
     }
 }
@@ -290,7 +288,7 @@ pub fn e3_apply_culling_action_sync(
     read_only: bool,
     payload_json: &str,
 ) -> MiaoFfiResult {
-    if read_only {
+    if effective_read_only(db_path, read_only) {
         return MiaoFfiResult::err(
             MiaoFfiErrorCode::InvalidArgs,
             "只读素材库禁止执行选优处置动作",

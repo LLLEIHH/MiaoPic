@@ -181,12 +181,20 @@ impl ApngStream {
         let Some(buf_len) = self.reader.output_buffer_size() else {
             return Ok(None);
         };
-        if buf_len > MAX_DECODE_ALLOC_BYTES {
+        // APNG 下一帧的 fcTL 脏矩形可能大于当前帧，output_buffer_size() 在 next_frame() 前仅反映旧帧尺寸；
+        // 按整张画布上限取最大值且只扩不缩，避免后续大帧被静默截断
+        let full_canvas_bytes = (self.width as usize)
+            .saturating_mul(self.height as usize)
+            .saturating_mul(4);
+        let needed = buf_len.max(full_canvas_bytes);
+        if needed > MAX_DECODE_ALLOC_BYTES {
             return Err(MiaoError::DecodeFailed(format!(
-                "APNG 帧缓冲超限：{buf_len} > {MAX_DECODE_ALLOC_BYTES}"
+                "APNG 帧缓冲超限：{needed} > {MAX_DECODE_ALLOC_BYTES}"
             )));
         }
-        self.raw_buf.resize(buf_len, 0);
+        if self.raw_buf.len() < needed {
+            self.raw_buf.resize(needed, 0);
+        }
         let Ok(out_info) = self.reader.next_frame(&mut self.raw_buf) else {
             return Ok(None);
         };

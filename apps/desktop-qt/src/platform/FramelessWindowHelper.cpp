@@ -12,6 +12,7 @@
 #include <windowsx.h>
 #include <commctrl.h>
 #include <dwmapi.h>
+#include <shellapi.h>
 #endif
 
 namespace miaopic {
@@ -119,7 +120,7 @@ void FramelessWindowHelper::applyWin32FrameStyles() {
 #endif
 }
 
-void FramelessWindowHelper::syncQtCustomMargins() {
+void FramelessWindowHelper::syncQtCustomMargins(unsigned int overrideDpi) {
 #ifdef Q_OS_WIN
     if (!m_window || m_hwnd == nullptr || m_updatingMargins) return;
     auto* winIface = m_window->nativeInterface<QNativeInterface::Private::QWindowsWindow>();
@@ -127,7 +128,7 @@ void FramelessWindowHelper::syncQtCustomMargins() {
     const auto hwnd = reinterpret_cast<HWND>(m_hwnd);
     if (IsIconic(hwnd) != FALSE) return;
 
-    const UINT rawDpi = GetDpiForWindow(hwnd);
+    const UINT rawDpi = overrideDpi > 0 ? overrideDpi : GetDpiForWindow(hwnd);
     const UINT dpi = rawDpi > 0 ? rawDpi : 96u;
     const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
     const DWORD exStyle = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
@@ -141,6 +142,29 @@ void FramelessWindowHelper::syncQtCustomMargins() {
         const int frameY = GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) +
                            GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
         target = QMargins(frameX, frameY, frameX, frameY);
+
+        // 若系统开启了自动隐藏任务栏且当前显示器工作区贴边，为任务栏所在边预留 2px 唤出热区
+        APPBARDATA abd{};
+        abd.cbSize = sizeof(abd);
+        if ((SHAppBarMessage(ABM_GETSTATE, &abd) & ABS_AUTOHIDE) != 0) {
+            HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (mon != nullptr && GetMonitorInfoW(mon, &mi) != FALSE &&
+                EqualRect(&mi.rcMonitor, &mi.rcWork) != FALSE) {
+                if (SHAppBarMessage(ABM_GETTASKBARPOS, &abd) != FALSE) {
+                    switch (abd.uEdge) {
+                        case ABE_TOP: target.setTop(target.top() + 2); break;
+                        case ABE_LEFT: target.setLeft(target.left() + 2); break;
+                        case ABE_RIGHT: target.setRight(target.right() + 2); break;
+                        case ABE_BOTTOM:
+                        default: target.setBottom(target.bottom() + 2); break;
+                    }
+                } else {
+                    target.setBottom(target.bottom() + 2);
+                }
+            }
+        }
     }
     const QMargins desired(target.left() + stdFrame.left, target.top() + stdFrame.top,
                            target.right() - stdFrame.right, target.bottom() - stdFrame.bottom);
@@ -234,6 +258,13 @@ bool FramelessWindowHelper::handleWin32Message(void* rawHwnd, unsigned int msg, 
                                     static_cast<double>(clientPt.y) / dpr);
 
             if (m_maximizeBtnRect.isValid() && m_maximizeBtnRect.contains(logicalPt)) {
+                if (!m_maxHovered) {
+                    TRACKMOUSEEVENT tme{};
+                    tme.cbSize = sizeof(tme);
+                    tme.dwFlags = TME_NONCLIENT | TME_LEAVE;
+                    tme.hwndTrack = targetHwnd;
+                    TrackMouseEvent(&tme);
+                }
                 setMaxHovered(true);
                 *result = HTMAXBUTTON;
                 return true;
@@ -309,7 +340,8 @@ bool FramelessWindowHelper::handleWin32Message(void* rawHwnd, unsigned int msg, 
             return false;
 
         case WM_DPICHANGED:
-            syncQtCustomMargins();
+            // WM_DPICHANGED 到达瞬间 GetDpiForWindow 可能仍返回旧 DPI，优先使用 HIWORD(wParam) 新 DPI
+            syncQtCustomMargins(HIWORD(wParam));
             return false;
 
         case WM_NCMOUSELEAVE:

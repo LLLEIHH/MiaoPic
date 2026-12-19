@@ -172,13 +172,16 @@ impl WatchInboxManager {
         Ok(statuses)
     }
 
-    /// 停止所有监听线程并安全 join。
+    /// 停止所有监听线程并安全 join（先释放管理器锁再 join，避免关闭期死锁/阻塞）。
     pub fn stop_all(&self) {
-        let mut st = self.inner.lock();
-        for (_, mut w) in st.watchers.drain() {
+        let drained: Vec<RunningRuleWatcher> = {
+            let mut st = self.inner.lock();
+            st.errors.clear();
+            st.watchers.drain().map(|(_, w)| w).collect()
+        };
+        for mut w in drained {
             w.shutdown();
         }
-        st.errors.clear();
     }
 
     /// 返回当前运行中的监听规则状态摘要。
@@ -383,8 +386,8 @@ fn ingest_copy_or_move(
                 } else {
                     report.imported_asset_ids.push(out.asset_id);
                     if is_move {
-                        // 仅在落盘和 DB 提交均成功且源路径不在库内时移除源文件
-                        let same_tree = path.starts_with(&root_path);
+                        // 仅在落盘和 DB 提交均成功且源路径不在库内时移除源文件（Windows 大小写/斜杠规范化比对）
+                        let same_tree = is_same_or_under_dir(path, &root_path);
                         if !same_tree {
                             let _ = fs::remove_file(path);
                         }
@@ -603,7 +606,12 @@ fn start_rule_watcher(
 }
 
 fn collect_candidate_files(dir: &Path, out: &mut Vec<PathBuf>, max_files: usize) {
-    if out.len() >= max_files {
+    collect_candidate_files_depth(dir, out, max_files, 0);
+}
+
+fn collect_candidate_files_depth(dir: &Path, out: &mut Vec<PathBuf>, max_files: usize, depth: usize) {
+    const MAX_SCAN_DEPTH: usize = 32;
+    if out.len() >= max_files || depth > MAX_SCAN_DEPTH {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
@@ -613,16 +621,32 @@ fn collect_candidate_files(dir: &Path, out: &mut Vec<PathBuf>, max_files: usize)
         if out.len() >= max_files {
             break;
         }
+        // 跳过符号链接与目录联接点，防止循环链接栈溢出
+        if entry.file_type().map(|ft| ft.is_symlink()).unwrap_or(false) {
+            continue;
+        }
         let path = entry.path();
         if path.is_dir() {
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
             if !name.starts_with('.') {
-                collect_candidate_files(&path, out, max_files);
+                collect_candidate_files_depth(&path, out, max_files, depth + 1);
             }
         } else if is_ingestible_image_file(&path) {
             out.push(path);
         }
     }
+}
+
+fn is_same_or_under_dir(path: &Path, root: &Path) -> bool {
+    let norm_p = crate::db::indexed_fs::normalize_path_key(path);
+    let norm_r = crate::db::indexed_fs::normalize_path_key(root);
+    let norm_p = norm_p.trim_end_matches('/');
+    let norm_r = norm_r.trim_end_matches('/');
+    if norm_r.is_empty() {
+        return false;
+    }
+    norm_p == norm_r
+        || (norm_p.starts_with(norm_r) && norm_p.as_bytes().get(norm_r.len()) == Some(&b'/'))
 }
 
 fn normalize_slash(p: &Path) -> String {

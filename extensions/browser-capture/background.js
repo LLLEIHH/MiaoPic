@@ -21,11 +21,19 @@ async function loadSettings() {
   });
 }
 
+const MAX_CAPTURE_BYTES = 20 * 1024 * 1024;
+
 async function fetchImageAsBase64(imageUrl) {
   try {
     const resp = await fetch(imageUrl, { credentials: "include" });
     if (!resp.ok) return null;
+    const contentLen = Number(resp.headers.get("content-length") || 0);
+    if (contentLen > MAX_CAPTURE_BYTES) return null;
     const blob = await resp.blob();
+    if (!blob || blob.size === 0 || blob.size > MAX_CAPTURE_BYTES) return null;
+    if (blob.type && !blob.type.startsWith("image/") && blob.type !== "application/octet-stream") {
+      return null;
+    }
     const buf = await blob.arrayBuffer();
     const bytes = new Uint8Array(buf);
     let binary = "";
@@ -33,7 +41,7 @@ async function fetchImageAsBase64(imageUrl) {
     for (let i = 0; i < bytes.length; i += chunk) {
       binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
     }
-    const mime = blob.type || "image/png";
+    const mime = (blob.type && blob.type.startsWith("image/")) ? blob.type : "image/png";
     return `data:${mime};base64,${btoa(binary)}`;
   } catch {
     return null;
@@ -101,12 +109,21 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     } catch {}
   }
 
-  await sendToMiaoPic({
+  const res = await sendToMiaoPic({
     imageUrl: info.srcUrl,
     sourceUrl: ctx.sourceUrl || info.pageUrl || "",
     note: ctx.note || "",
     aiMetadata: ctx.aiMetadata || null,
   });
+  if (chrome.action && chrome.action.setBadgeText) {
+    const ok = Boolean(res && res.ok);
+    chrome.action.setBadgeBackgroundColor({ color: ok ? "#108056" : "#B43030" });
+    chrome.action.setBadgeText({ text: ok ? "OK" : "ERR" });
+    setTimeout(() => chrome.action.setBadgeText({ text: "" }), 2500);
+  }
+  if (!res || !res.ok) {
+    console.warn("[MiaoPic Capture]", (res && res.error) || "采集失败");
+  }
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {

@@ -417,6 +417,7 @@ private:
     bool m_patchInFlight = false;
     bool m_patchPending = false;
     uint64_t m_patchSeq = 0;
+    int m_patchRetryCount = 0;
     QString m_patchBoardId;
     BoardDirtySet m_dirty;
     BoardDirtySet m_inFlightDirty;

@@ -644,7 +644,7 @@ QVariantMap AppShellController::resolveBoardWindowGeometry() const {
 
     const bool hasSavedSize = m_boardWinWidth >= kMinBoardWindowWidth &&
                               m_boardWinHeight >= kMinBoardWindowHeight;
-    if (hasSavedSize && m_boardWinX != -1 && m_boardWinY != -1) {
+    if (hasSavedSize && m_hasBoardWinPos) {
         const QPoint savedCenter(m_boardWinX + m_boardWinWidth / 2,
                                  m_boardWinY + m_boardWinHeight / 2);
         const QScreen* matched = nullptr;
@@ -697,10 +697,11 @@ QVariantMap AppShellController::resolveBoardWindowGeometry() const {
 
 void AppShellController::saveBoardWindowGeometry(int x, int y, int width, int height) {
     if (width < kMinBoardWindowWidth || height < kMinBoardWindowHeight) return;
-    if (m_boardWinX == x && m_boardWinY == y && m_boardWinWidth == width &&
+    if (m_hasBoardWinPos && m_boardWinX == x && m_boardWinY == y && m_boardWinWidth == width &&
         m_boardWinHeight == height) {
         return;
     }
+    m_hasBoardWinPos = true;
     m_boardWinX = x;
     m_boardWinY = y;
     m_boardWinWidth = width;
@@ -851,8 +852,17 @@ void AppShellController::loadState() {
     m_thumbDiskQuotaMb = iVal("thumbDiskQuotaMb", 4096, 512, 65536);
     m_syncThumbsToLibrary = bVal("syncThumbsToLibrary", false);
     m_boardWindowAlwaysOnTop = bVal("boardWindowAlwaysOnTop", false);
-    m_boardWinX = obj.value(QStringLiteral("boardWindowX")).toInt(-1);
-    m_boardWinY = obj.value(QStringLiteral("boardWindowY")).toInt(-1);
+    const QJsonValue bxVal = obj.value(QStringLiteral("boardWindowX"));
+    const QJsonValue byVal = obj.value(QStringLiteral("boardWindowY"));
+    const QJsonValue hasPosVal = obj.value(QStringLiteral("boardWindowHasPos"));
+    m_boardWinX = bxVal.toInt(0);
+    m_boardWinY = byVal.toInt(0);
+    if (hasPosVal.isBool()) {
+        m_hasBoardWinPos = hasPosVal.toBool();
+    } else {
+        // 兼容旧版配置：仅当同时保存了数值坐标且不为旧哨兵 (-1, -1) 时视为有效位置
+        m_hasBoardWinPos = bxVal.isDouble() && byVal.isDouble() && !(m_boardWinX == -1 && m_boardWinY == -1);
+    }
     m_boardWinWidth = iVal("boardWindowWidth", kDefaultBoardWindowWidth, kMinBoardWindowWidth, 16384);
     m_boardWinHeight =
         iVal("boardWindowHeight", kDefaultBoardWindowHeight, kMinBoardWindowHeight, 16384);
@@ -906,6 +916,7 @@ void AppShellController::saveState() const {
             {QStringLiteral("activeViewMode"), m_activeViewMode},
             {QStringLiteral("galleryColumns"), m_galleryColumns},
             {QStringLiteral("boardWindowAlwaysOnTop"), m_boardWindowAlwaysOnTop},
+            {QStringLiteral("boardWindowHasPos"), m_hasBoardWinPos},
             {QStringLiteral("boardWindowX"), m_boardWinX},
             {QStringLiteral("boardWindowY"), m_boardWinY},
             {QStringLiteral("boardWindowWidth"), m_boardWinWidth},

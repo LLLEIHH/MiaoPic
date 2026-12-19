@@ -41,8 +41,9 @@ public:
             state.rhi() != nullptr && state.rhi()->isFeatureSupported(QRhi::ThreeDimensionalTextures);
         const int effLutEnabled = (mat->lutEnabled() && supports3dLut) ? 1 : 0;
 
-        bool changed = sg::syncMatrixAndOpacity(state, ubo, oldMat == nullptr);
-        if (oldMat == nullptr || std::abs(oldMat->exposureEv() - mat->exposureEv()) > 1e-4f ||
+        const bool forceUpload = (oldMat == nullptr || oldMat == mat);
+        bool changed = sg::syncMatrixAndOpacity(state, ubo, forceUpload);
+        if (forceUpload || std::abs(oldMat->exposureEv() - mat->exposureEv()) > 1e-4f ||
             std::abs(oldMat->maxNits() - mat->maxNits()) > 1e-2f ||
             std::abs(oldMat->hdrHeadroom() - mat->hdrHeadroom()) > 1e-4f ||
             oldMat->toneMapMode() != mat->toneMapMode() || oldMat->hdrKind() != mat->hdrKind() ||
@@ -86,15 +87,25 @@ public:
             }
             if (lutTex != nullptr && lutTex->rhiTexture() != nullptr) {
                 *texture = lutTex;
-            } else if (QSGTexture* fallback = mat->texture(); fallback != nullptr) {
-                fallback->commitTextureOperations(state.rhi(), state.resourceUpdateBatch());
-                if (fallback->rhiTexture() != nullptr) *texture = fallback;
+            } else if (state.rhi() != nullptr &&
+                       state.rhi()->isFeatureSupported(QRhi::ThreeDimensionalTextures)) {
+                // 严禁向 sampler3D 槽位回退绑定 2D 纹理：惰性创建 1×1×1 3D 占位纹理
+                if (!m_fallbackLut3D) {
+                    m_fallbackLut3D = std::make_unique<Lut3DRhiTexture>();
+                }
+                m_fallbackLut3D->commitTextureOperations(state.rhi(), state.resourceUpdateBatch());
+                if (m_fallbackLut3D->rhiTexture() != nullptr) {
+                    *texture = m_fallbackLut3D.get();
+                }
             }
         } else if (binding == 3) {
             sg::commitBoundTexture(state, binding, texture, mat->gainMapTexture(),
                                    /*requireRhiTexture=*/true, /*expectedBinding=*/3);
         }
     }
+
+private:
+    std::unique_ptr<Lut3DRhiTexture> m_fallbackLut3D;
 };
 
 }  // namespace

@@ -188,26 +188,10 @@ pub fn scan_near_duplicate_clusters(
     let max_hamming = opts.max_hamming.min(20);
     let max_clusters = opts.max_clusters.clamp(1, 300);
 
-    let scope_set: Option<HashSet<String>> = if opts.scope_asset_ids.is_empty() {
-        None
-    } else {
-        Some(opts.scope_asset_ids.iter().cloned().collect())
-    };
-
     // 1. 加载候选未入回收站、在线的图像素材元信息及缓存的 sharpness_score
-    let mut stmt = conn.prepare(
-        "SELECT a.id, a.file_name, a.ext, a.file_hash, a.file_size,
-                a.natural_width, a.natural_height, a.rating, a.phash,
-                m.sharpness_score, si.stack_id, r.root_path, a.rel_path
-         FROM assets a
-         JOIN library_roots r ON r.id = a.root_id
-         LEFT JOIN asset_ai_metadata m ON m.asset_id = a.id
-         LEFT JOIN asset_stack_items si ON si.asset_id = a.id
-         WHERE a.is_trashed = 0 AND a.is_offline = 0 AND r.is_offline = 0
-         ORDER BY a.imported_at DESC
-         LIMIT 6000",
-    )?;
-    let rows = stmt.query_map([], |r| {
+    // 若用户显式指定了 scope_asset_ids，必须将范围下推到 SQL 查询，绝不能先全库 LIMIT 6000 丢弃选中的旧图
+    let mut assets: Vec<AssetRowMeta> = Vec::new();
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<AssetRowMeta> {
         let rp: String = r.get(11)?;
         let rel: String = r.get(12)?;
         Ok(AssetRowMeta {
@@ -224,17 +208,50 @@ pub fn scan_near_duplicate_clusters(
             stack_id: r.get(10)?,
             abs_path: join_root_rel(&rp, &rel),
         })
-    })?;
+    };
 
-    let mut assets: Vec<AssetRowMeta> = Vec::new();
-    for r in rows {
-        let item = r?;
-        if let Some(scope) = &scope_set {
-            if !scope.contains(&item.id) {
-                continue;
+    if opts.scope_asset_ids.is_empty() {
+        let mut stmt = conn.prepare(
+            "SELECT a.id, a.file_name, a.ext, a.file_hash, a.file_size,
+                    a.natural_width, a.natural_height, a.rating, a.phash,
+                    m.sharpness_score, si.stack_id, r.root_path, a.rel_path
+             FROM assets a
+             JOIN library_roots r ON r.id = a.root_id
+             LEFT JOIN asset_ai_metadata m ON m.asset_id = a.id
+             LEFT JOIN asset_stack_items si ON si.asset_id = a.id
+             WHERE a.is_trashed = 0 AND a.is_offline = 0 AND r.is_offline = 0
+             ORDER BY a.imported_at DESC
+             LIMIT 6000",
+        )?;
+        for r in stmt.query_map([], map_row)? {
+            assets.push(r?);
+        }
+    } else {
+        let mut seen = HashSet::with_capacity(opts.scope_asset_ids.len());
+        let unique_ids: Vec<&String> = opts
+            .scope_asset_ids
+            .iter()
+            .filter(|id| !id.trim().is_empty() && seen.insert((*id).as_str()))
+            .collect();
+        for chunk in unique_ids.chunks(crate::db::util::SQL_IN_CHUNK) {
+            let ph = crate::db::util::in_placeholders(1, chunk.len());
+            let binds: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|id| *id as &dyn rusqlite::ToSql).collect();
+            let mut stmt = conn.prepare(&format!(
+                "SELECT a.id, a.file_name, a.ext, a.file_hash, a.file_size,
+                        a.natural_width, a.natural_height, a.rating, a.phash,
+                        m.sharpness_score, si.stack_id, r.root_path, a.rel_path
+                 FROM assets a
+                 JOIN library_roots r ON r.id = a.root_id
+                 LEFT JOIN asset_ai_metadata m ON m.asset_id = a.id
+                 LEFT JOIN asset_stack_items si ON si.asset_id = a.id
+                 WHERE a.id IN ({ph}) AND a.is_trashed = 0 AND a.is_offline = 0 AND r.is_offline = 0
+                 ORDER BY a.imported_at DESC"
+            ))?;
+            for r in stmt.query_map(binds.as_slice(), map_row)? {
+                assets.push(r?);
             }
         }
-        assets.push(item);
     }
 
     let n = assets.len();
@@ -306,7 +323,7 @@ pub fn scan_near_duplicate_clusters(
         }
     }
 
-    // 3. pHash 64-bit 汉明距离聚类（作为零模型兜底或补充未建视觉向量的素材）
+    // 3. pHash 64-bit 汉明距离聚类（max_hamming <= 7 且规模 >= 256 走 4-band 16-bit 精确 MIH，其余走 Rayon 并行 POPCNT）
     if opts.include_phash_fallback {
         let hashed_indices: Vec<(usize, u64)> = assets
             .iter()
@@ -314,21 +331,69 @@ pub fn scan_near_duplicate_clusters(
             .filter_map(|(i, a)| a.phash.map(|h| (i, h as u64)))
             .collect();
         if hashed_indices.len() >= 2 {
-            let phash_edges: Vec<(usize, usize, f32)> = (0..hashed_indices.len())
-                .into_par_iter()
-                .flat_map_iter(|i| {
-                    let (aidx_i, h_i) = hashed_indices[i];
-                    let mut local = Vec::new();
-                    for &(aidx_j, h_j) in &hashed_indices[(i + 1)..] {
-                        let dist = (h_i ^ h_j).count_ones();
-                        if dist <= max_hamming {
-                            let sim = 1.0 - (dist as f32 / 64.0);
-                            local.push((aidx_i, aidx_j, sim));
+            let phash_edges: Vec<(usize, usize, f32)> =
+                if max_hamming <= 7 && hashed_indices.len() >= 256 {
+                    // 鸽巢原理：64 位拆 4×16-bit 桶，汉明距离 <= 7 时必有至少 1 个桶内差 <= floor(7/4) = 1 bit
+                    let mut bands: [HashMap<u16, Vec<usize>>; 4] = Default::default();
+                    for (pos, &(_, h)) in hashed_indices.iter().enumerate() {
+                        for b in 0..4usize {
+                            let key = ((h >> (b * 16)) & 0xFFFF) as u16;
+                            bands[b].entry(key).or_default().push(pos);
                         }
                     }
-                    local
-                })
-                .collect();
+                    let allow_1bit = max_hamming >= 4;
+                    (0..hashed_indices.len())
+                        .into_par_iter()
+                        .flat_map_iter(|i| {
+                            let (aidx_i, h_i) = hashed_indices[i];
+                            let mut seen_j = HashSet::new();
+                            let mut local = Vec::new();
+                            let mut check_bucket = |bucket: &[usize]| {
+                                for &j in bucket {
+                                    if j <= i || !seen_j.insert(j) {
+                                        continue;
+                                    }
+                                    let (aidx_j, h_j) = hashed_indices[j];
+                                    let dist = (h_i ^ h_j).count_ones();
+                                    if dist <= max_hamming {
+                                        let sim = 1.0 - (dist as f32 / 64.0);
+                                        local.push((aidx_i, aidx_j, sim));
+                                    }
+                                }
+                            };
+                            for b in 0..4usize {
+                                let base = ((h_i >> (b * 16)) & 0xFFFF) as u16;
+                                if let Some(bucket) = bands[b].get(&base) {
+                                    check_bucket(bucket);
+                                }
+                                if allow_1bit {
+                                    for bit in 0..16u16 {
+                                        if let Some(bucket) = bands[b].get(&(base ^ (1u16 << bit))) {
+                                            check_bucket(bucket);
+                                        }
+                                    }
+                                }
+                            }
+                            local
+                        })
+                        .collect()
+                } else {
+                    (0..hashed_indices.len())
+                        .into_par_iter()
+                        .flat_map_iter(|i| {
+                            let (aidx_i, h_i) = hashed_indices[i];
+                            let mut local = Vec::new();
+                            for &(aidx_j, h_j) in &hashed_indices[(i + 1)..] {
+                                let dist = (h_i ^ h_j).count_ones();
+                                if dist <= max_hamming {
+                                    let sim = 1.0 - (dist as f32 / 64.0);
+                                    local.push((aidx_i, aidx_j, sim));
+                                }
+                            }
+                            local
+                        })
+                        .collect()
+                };
 
             for (a, b, sim) in phash_edges {
                 uf.union(a, b);
@@ -418,17 +483,32 @@ pub fn scan_near_duplicate_clusters(
         assets[*idx].sharpness_score = Some(*sc);
     }
 
-    // 将新算出的 sharpness_score 尽力回写缓存进 asset_ai_metadata（只读库下忽略失败）
+    // 将新算出的 sharpness_score 包裹在单事务 SAVEPOINT 中批量回写，消除逐条 autocommit fsync 阻塞
     if !freshly_scored.is_empty() {
         let now = now_ms();
-        for (idx, sc) in &freshly_scored {
-            let aid = &assets[*idx].id;
-            let _ = conn.execute(
-                "INSERT INTO asset_ai_metadata (asset_id, sharpness_score, updated_at)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(asset_id) DO UPDATE SET sharpness_score = excluded.sharpness_score, updated_at = excluded.updated_at",
-                params![aid, sc, now],
-            );
+        let sp_ok = conn.execute_batch("SAVEPOINT culling_sharpness_batch").is_ok();
+        let mut ok_all = true;
+        if let Ok(mut stmt) = conn.prepare_cached(
+            "INSERT INTO asset_ai_metadata (asset_id, sharpness_score, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(asset_id) DO UPDATE SET sharpness_score = excluded.sharpness_score, updated_at = excluded.updated_at",
+        ) {
+            for (idx, sc) in &freshly_scored {
+                let aid = &assets[*idx].id;
+                if stmt.execute(params![aid, sc, now]).is_err() {
+                    ok_all = false;
+                    break;
+                }
+            }
+        } else {
+            ok_all = false;
+        }
+        if sp_ok {
+            let _ = conn.execute_batch(if ok_all {
+                "RELEASE SAVEPOINT culling_sharpness_batch"
+            } else {
+                "ROLLBACK TO SAVEPOINT culling_sharpness_batch; RELEASE SAVEPOINT culling_sharpness_batch"
+            });
         }
     }
 

@@ -22,10 +22,10 @@ use miaopic_core::search::{self, SearchRequest};
 use miaopic_core::vector::fuse_rrf;
 
 use crate::config::{AiConfigStore, AiProtocol, AiProviderConfig};
-use crate::http::{send_request, HttpRequest};
 use crate::local_worker::{
     embed_image_png_bytes, embed_text_local, ocr_image_path, stop_local_worker_now,
 };
+use crate::provider_http::{json_headers, normalized_base_url, post_json};
 use crate::vision::resolve_slot;
 use crate::vram_guard::{evaluate_guard_policy, probe_hardware};
 
@@ -83,61 +83,36 @@ pub fn embed_text(
     model: &str,
     input_text: &str,
 ) -> MiaoResult<Vec<f32>> {
-    let base = provider.base_url.trim().trim_end_matches('/');
+    let base = normalized_base_url(provider)?;
     let trimmed = input_text.trim();
     if trimmed.is_empty() {
         return Err(MiaoError::InvalidArgs("向量化输入文本不能为空".into()));
     }
 
+    let headers = json_headers(provider.protocol, api_key);
     match provider.protocol {
         AiProtocol::OpenaiCompatible => {
-            let mut headers = vec![("Content-Type".into(), "application/json".into())];
-            if let Some(k) = api_key.filter(|s| !s.is_empty()) {
-                headers.push(("Authorization".into(), format!("Bearer {k}")));
-            }
             let payload = json!({ "model": model, "input": trimmed });
-            let resp = send_request(&HttpRequest {
-                method: "POST".into(),
-                url: format!("{base}/embeddings"),
+            let v = post_json(
+                format!("{base}/embeddings"),
                 headers,
-                body: Some(serde_json::to_vec(&payload).unwrap_or_default()),
-                timeout_ms: 45_000,
-            })?;
-            if !(200..300).contains(&resp.status) {
-                return Err(MiaoError::IoPermission(format!(
-                    "Embedding 请求失败 HTTP {}: {}",
-                    resp.status,
-                    resp.body_text()
-                )));
-            }
-            let v: Value = serde_json::from_slice(&resp.body)
-                .map_err(|e| MiaoError::InvalidArgs(format!("解析 Embedding 响应失败: {e}")))?;
+                &payload,
+                45_000,
+                "Embedding 请求",
+            )?;
             parse_f32_array(v.pointer("/data/0/embedding"))
         }
         AiProtocol::Gemini => {
-            let mut url = format!("{base}/models/{model}:embedContent");
-            if let Some(k) = api_key.filter(|s| !s.is_empty()) {
-                url.push_str(&format!("?key={k}"));
-            }
             let payload = json!({
                 "content": { "parts": [{ "text": trimmed }] }
             });
-            let resp = send_request(&HttpRequest {
-                method: "POST".into(),
-                url,
-                headers: vec![("Content-Type".into(), "application/json".into())],
-                body: Some(serde_json::to_vec(&payload).unwrap_or_default()),
-                timeout_ms: 45_000,
-            })?;
-            if !(200..300).contains(&resp.status) {
-                return Err(MiaoError::IoPermission(format!(
-                    "Gemini Embedding 请求失败 HTTP {}: {}",
-                    resp.status,
-                    resp.body_text()
-                )));
-            }
-            let v: Value = serde_json::from_slice(&resp.body)
-                .map_err(|e| MiaoError::InvalidArgs(format!("解析 Gemini Embedding 响应失败: {e}")))?;
+            let v = post_json(
+                format!("{base}/models/{model}:embedContent"),
+                headers,
+                &payload,
+                45_000,
+                "Gemini Embedding 请求",
+            )?;
             parse_f32_array(v.pointer("/embedding/values"))
         }
         other => Err(MiaoError::InvalidArgs(format!(

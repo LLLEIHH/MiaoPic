@@ -56,7 +56,7 @@ Item {
     Item {
         id: card
         anchors.horizontalCenter: parent.horizontalCenter
-        y: popRoot.open ? 0 : 7
+        y: 0
         opacity: popRoot.open ? 1 : 0
         scale: popRoot.open ? 1.0 : 0.975
         enabled: popRoot.open
@@ -65,7 +65,11 @@ Item {
         width: implicitWidth
         height: implicitHeight
 
-        Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+        // 改用 GPU Translate 变换驱动进出场位移，避免逐帧修改布局 y 触发 GlassSurface 重复重算 captureRect
+        transform: Translate {
+            y: popRoot.open ? 0 : 7
+            Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+        }
         Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
         Behavior on scale { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
 

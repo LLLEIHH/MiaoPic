@@ -93,7 +93,7 @@ pub fn assign_folders(
     }
 
     let now = now_ms();
-    let tx = conn.transaction()?;
+    let tx = conn.savepoint()?;
     let mut affected = 0usize;
 
     if mode == AssignMode::Replace {
@@ -186,9 +186,17 @@ pub fn remove_assets(
     match mode {
         AssetRemoveMode::Trash => {
             result.affected = update_trash_state(conn, asset_ids, true, now)?;
+            if result.affected > 0 {
+                crate::color::index::invalidate_conn(conn);
+                crate::vector::index::invalidate_conn(conn);
+            }
         }
         AssetRemoveMode::Restore => {
             result.affected = update_trash_state(conn, asset_ids, false, now)?;
+            if result.affected > 0 {
+                crate::color::index::invalidate_conn(conn);
+                crate::vector::index::invalidate_conn(conn);
+            }
         }
         AssetRemoveMode::IndexOnly | AssetRemoveMode::Permanent => {
             let tx = conn.transaction()?;
@@ -215,6 +223,7 @@ pub fn remove_assets(
             tx.commit()?;
             if result.affected > 0 {
                 crate::color::index::invalidate_conn(conn);
+                crate::vector::index::invalidate_conn(conn);
             }
 
             // 文件 IO 在事务外执行，不占数据库锁；NotFound 视为已删

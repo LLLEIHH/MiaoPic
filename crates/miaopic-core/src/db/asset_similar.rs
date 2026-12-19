@@ -7,7 +7,6 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::db::asset_ctx::join_root_rel;
 use crate::db::pool;
-use crate::db::util::with_savepoint;
 use crate::error::{MiaoError, MiaoResult};
 use crate::media::cache::CacheStore;
 use crate::media::decode::{self, DecodedImage};
@@ -278,24 +277,6 @@ fn persist_phashes(conn: &Connection, computed: &[(String, i64)]) -> MiaoResult<
         upd.execute(params![h, id])?;
     }
     Ok(())
-}
-
-/// 基于 64-bit 感知哈希反查相似图片（按汉明距离升序返回，并行现算并单次合批回写）。
-pub fn find_similar_assets(
-    conn: &Connection,
-    cache_root: &Path,
-    target_id: &str,
-    max_distance: u32,
-    limit: usize,
-    persist_hashes: bool,
-) -> MiaoResult<SimilarAssetsReport> {
-    let candidates = load_similar_candidates(conn, target_id)?;
-    let (report, newly_computed) =
-        compute_similar_report(candidates, cache_root, target_id, max_distance, limit)?;
-    if persist_hashes && !newly_computed.is_empty() {
-        let _ = with_savepoint(conn, "sp_similar_phash", || persist_phashes(conn, &newly_computed));
-    }
-    Ok(report)
 }
 
 /// 连接池版本：短 RO 读取候选集 → 零 DB 锁 Rayon 并行补算缺失 phash → 单次短 RW 事务合批回写。

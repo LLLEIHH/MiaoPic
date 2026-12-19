@@ -14,16 +14,8 @@ use miaopic_core::watcher::{
 use serde::Serialize;
 
 use crate::error::MiaoFfiResult;
-use crate::ffi_util::{ffi_try, json_ok, req_path};
+use crate::ffi_util::{ffi_try, json_ok, req_path, SendPtr};
 use crate::runtime::{MiaoEngineHandle, MiaoFfiEventCallback};
-
-struct SendPtr(*mut c_void);
-unsafe impl Send for SendPtr {}
-unsafe impl Sync for SendPtr {}
-
-impl SendPtr {
-    fn as_ptr(&self) -> *mut c_void { self.0 }
-}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -144,7 +136,18 @@ fn start_one_watcher(
         watch_dir: watcher.watch_dir().to_string_lossy().to_string(),
     };
     let watchers = engine.watchers();
-    let old = watchers.lock().unwrap_or_else(|p| p.into_inner()).insert(root_id.to_string(), watcher);
+    let old = {
+        let mut guard = watchers.lock().unwrap_or_else(|p| p.into_inner());
+        if engine.shutting_down_flag().load(Ordering::SeqCst) {
+            drop(guard);
+            watcher.stop();
+            return Err(MiaoFfiResult::err(
+                crate::MiaoFfiErrorCode::Cancelled,
+                "引擎正在关闭，已中止启动目录监听",
+            ));
+        }
+        guard.insert(root_id.to_string(), watcher)
+    };
     if let Some(prev) = old {
         prev.stop();
     }

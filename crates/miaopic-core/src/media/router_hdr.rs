@@ -248,7 +248,16 @@ pub(crate) fn srgb_decoded_to_linear(
         dst[3] = alpha_lut[px[3] as usize];
     };
     if n >= 65_536 {
-        rgba16f.par_chunks_exact_mut(4).zip(img.rgba.par_chunks_exact(4)).for_each(map_px);
+        const CHUNK_PX: usize = 4096;
+        rgba16f
+            .par_chunks_mut(CHUNK_PX * 4)
+            .zip(img.rgba.par_chunks(CHUNK_PX * 4))
+            .for_each(|(dst_chunk, src_chunk)| {
+                dst_chunk
+                    .chunks_exact_mut(4)
+                    .zip(src_chunk.chunks_exact(4))
+                    .for_each(map_px);
+            });
     } else {
         rgba16f.chunks_exact_mut(4).zip(img.rgba.chunks_exact(4)).for_each(map_px);
     }

@@ -12,7 +12,7 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use crate::error::MiaoResult;
 
 use super::conn::{Db, OpenMode};
-use super::indexed_fs::normalize_path_key;
+use super::util::normalize_path_key;
 
 /// 池化读写连接页缓存上限（16 MB）。
 pub const POOL_RW_CACHE_KB: i64 = 16_000;
@@ -308,7 +308,6 @@ pub fn db_write_gen(db_path: &Path) -> u64 {
 
 /// 独占维护闸门：驱逐并关闭指定库的全部池化连接后，在无任何并发池化连接可打开的窗口内执行闭包。
 pub fn with_exclusive_maintenance<T>(db_path: &Path, f: impl FnOnce() -> MiaoResult<T>) -> MiaoResult<T> {
-    crate::color::index::evict(db_path);
     let key = normalize_path_key(db_path);
     let gate = maint_lock_for(&key);
     let res = {
@@ -316,6 +315,8 @@ pub fn with_exclusive_maintenance<T>(db_path: &Path, f: impl FnOnce() -> MiaoRes
         if let Some(entry) = pools().lock().remove(&key) {
             entry.close_all();
         }
+        // 在独占维护闸门内同步驱逐全部库级内存索引（色彩 + 向量），防跨库内存泄漏
+        super::cache::evict_all_library_indexes(db_path);
         f()
     };
     prune_unused_gate(&key, gate);
@@ -329,7 +330,7 @@ pub fn evict(db_path: &Path) {
 
 /// 关闭全部已缓存的数据库连接（逐库获取独占维护闸门，并回收已空闲的 `GATES` 条目）。
 pub fn evict_all() {
-    crate::color::index::evict_all();
+    super::cache::evict_all_indexes();
     let mut keys: Vec<String> = pools().lock().keys().cloned().collect();
     keys.sort();
     for key in keys {

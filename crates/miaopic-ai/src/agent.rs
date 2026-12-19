@@ -16,8 +16,8 @@ use miaopic_core::db::{ai_chat, pool};
 use miaopic_core::error::{MiaoError, MiaoResult};
 
 use crate::config::{AiConfigStore, AiProtocol, AiProviderConfig};
-use crate::http::{send_request, HttpRequest};
 use crate::mcp_client::{call_external_tool, discover_enabled_external_tools, ExternalToolDef};
+use crate::provider_http::{json_headers, normalized_base_url, post_json};
 use crate::vision::resolve_slot;
 
 const MAX_TOOL_ROUNDS: usize = 6;
@@ -97,6 +97,7 @@ where
         permissions: &perms,
         ui_context,
         confirm_hook,
+        write_guard: None,
     };
 
     // 1) 持久化用户消息 & 自动为新会话命名
@@ -183,13 +184,30 @@ where
             &mut on_mutation,
         )?,
         _ => {
-            // 其他协议（如 Anthropic）先走无工具直答兜底
+            // 其他协议（如 Anthropic）保留近期历史上下文走无工具直答兜底
+            let prompt_with_history = if history.is_empty() {
+                clean_text.to_string()
+            } else {
+                let mut buf = String::from("以下是最近对话历史：\n");
+                for m in history.iter().rev().take(10).rev() {
+                    if m.role == "user" || m.role == "assistant" {
+                        let who = if m.role == "assistant" { "助手" } else { "用户" };
+                        buf.push_str(who);
+                        buf.push_str("：");
+                        buf.push_str(&m.content);
+                        buf.push('\n');
+                    }
+                }
+                buf.push_str("\n当前用户消息：\n");
+                buf.push_str(clean_text);
+                buf
+            };
             crate::vision::call_vision_text(
                 &provider,
                 api_key.as_deref(),
                 &model,
                 &system_prompt,
-                clean_text,
+                &prompt_with_history,
                 &attached_imgs,
             )?
         }
@@ -238,11 +256,8 @@ where
     FStatus: FnMut(&str),
     FMut: FnMut(&MutationNotice),
 {
-    let base = provider.base_url.trim().trim_end_matches('/');
-    let mut headers = vec![("Content-Type".into(), "application/json".into())];
-    if let Some(k) = api_key.filter(|s| !s.is_empty()) {
-        headers.push(("Authorization".into(), format!("Bearer {k}")));
-    }
+    let base = normalized_base_url(provider)?;
+    let headers = json_headers(provider.protocol, api_key);
 
     let mut tools_json: Vec<Value> = tool_specs
         .iter()
@@ -290,34 +305,28 @@ where
 
     for _round in 0..MAX_TOOL_ROUNDS {
         on_status("正在思考并规划操作...");
-        let payload = json!({
+        let mut payload = json!({
             "model": model,
-            "messages": messages,
-            "tools": tools_json,
-            "tool_choice": "auto"
+            "messages": messages
         });
-        let resp = send_request(&HttpRequest {
-            method: "POST".into(),
-            url: format!("{base}/chat/completions"),
-            headers: headers.clone(),
-            body: Some(serde_json::to_vec(&payload).unwrap_or_default()),
-            timeout_ms: 90_000,
-        })?;
-        if !(200..300).contains(&resp.status) {
-            return Err(MiaoError::IoPermission(format!(
-                "AI 对话请求失败 HTTP {}: {}",
-                resp.status,
-                resp.body_text()
-            )));
+        if !tools_json.is_empty() {
+            payload["tools"] = Value::Array(tools_json.clone());
+            payload["tool_choice"] = Value::String("auto".into());
         }
-        let v: Value = serde_json::from_slice(&resp.body)
-            .map_err(|e| MiaoError::InvalidArgs(format!("解析对话响应失败: {e}")))?;
+        let v = post_json(
+            format!("{base}/chat/completions"),
+            headers.clone(),
+            &payload,
+            90_000,
+            "AI 对话请求",
+        )?;
         let step = parse_openai_step(&v)?;
         if step.tool_calls.is_empty() {
             return Ok(step.text);
         }
 
         messages.push(step.raw_assistant_msg);
+        let mut tool_followup_imgs: Vec<(String, String, Vec<u8>)> = Vec::new();
         for tc in step.tool_calls {
             on_status(&format!("正在执行工具：{}...", tc.name));
             let (ok, content_str, bid) = if let Some(ext) =
@@ -333,6 +342,11 @@ where
                         if let Some(notice) = &out.mutation {
                             on_mutation(notice);
                             batch_ids.push(notice.batch_id.clone());
+                        }
+                        if let Some(img) = out.image {
+                            if !img.bytes.is_empty() {
+                                tool_followup_imgs.push((tc.name.clone(), img.mime_type, img.bytes));
+                            }
                         }
                         let bid = out.mutation.as_ref().map(|m| m.batch_id.clone());
                         let s = serde_json::to_string(&out.data).unwrap_or_else(|_| "{}".into());
@@ -352,6 +366,20 @@ where
                 "tool_call_id": tc.id,
                 "content": content_str
             }));
+        }
+        // 将 inspect_asset_image 等工具返回的视觉帧注入多模态用户轮，避免丢失图像字节
+        if !tool_followup_imgs.is_empty() {
+            let mut img_parts = vec![json!({
+                "type": "text",
+                "text": "以下是上述工具返回的素材预览图像，请结合图像内容继续回答："
+            })];
+            for (_tname, mime, bytes) in tool_followup_imgs {
+                img_parts.push(json!({
+                    "type": "image_url",
+                    "image_url": { "url": format!("data:{mime};base64,{}", BASE64.encode(bytes)) }
+                }));
+            }
+            messages.push(json!({ "role": "user", "content": img_parts }));
         }
     }
 
@@ -380,11 +408,9 @@ where
     FStatus: FnMut(&str),
     FMut: FnMut(&MutationNotice),
 {
-    let base = provider.base_url.trim().trim_end_matches('/');
-    let mut url = format!("{base}/models/{model}:generateContent");
-    if let Some(k) = api_key.filter(|s| !s.is_empty()) {
-        url.push_str(&format!("?key={k}"));
-    }
+    let base = normalized_base_url(provider)?;
+    let url = format!("{base}/models/{model}:generateContent");
+    let headers = json_headers(provider.protocol, api_key);
 
     let mut decls: Vec<Value> = tool_specs
         .iter()
@@ -422,27 +448,14 @@ where
 
     for _round in 0..MAX_TOOL_ROUNDS {
         on_status("Gemini 正在思考并规划操作...");
-        let payload = json!({
+        let mut payload = json!({
             "systemInstruction": { "parts": [{ "text": system_prompt }] },
-            "contents": contents,
-            "tools": [{ "functionDeclarations": decls }]
+            "contents": contents
         });
-        let resp = send_request(&HttpRequest {
-            method: "POST".into(),
-            url: url.clone(),
-            headers: vec![("Content-Type".into(), "application/json".into())],
-            body: Some(serde_json::to_vec(&payload).unwrap_or_default()),
-            timeout_ms: 90_000,
-        })?;
-        if !(200..300).contains(&resp.status) {
-            return Err(MiaoError::IoPermission(format!(
-                "Gemini 对话请求失败 HTTP {}: {}",
-                resp.status,
-                resp.body_text()
-            )));
+        if !decls.is_empty() {
+            payload["tools"] = json!([{ "functionDeclarations": decls }]);
         }
-        let v: Value = serde_json::from_slice(&resp.body)
-            .map_err(|e| MiaoError::InvalidArgs(format!("解析 Gemini 响应失败: {e}")))?;
+        let v = post_json(url.clone(), headers.clone(), &payload, 90_000, "Gemini 对话请求")?;
 
         let parts = v
             .pointer("/candidates/0/content/parts")
@@ -472,6 +485,7 @@ where
 
         contents.push(json!({ "role": "model", "parts": parts }));
         let mut resp_parts = Vec::new();
+        let mut gemini_tool_imgs: Vec<(String, Vec<u8>)> = Vec::new();
         for (name, args) in fcalls {
             on_status(&format!("正在执行工具：{name}..."));
             let (ok, resp_val, bid) = if let Some(ext) =
@@ -487,6 +501,11 @@ where
                         if let Some(notice) = &out.mutation {
                             on_mutation(notice);
                             batch_ids.push(notice.batch_id.clone());
+                        }
+                        if let Some(img) = out.image {
+                            if !img.bytes.is_empty() {
+                                gemini_tool_imgs.push((img.mime_type, img.bytes));
+                            }
                         }
                         let bid = out.mutation.as_ref().map(|m| m.batch_id.clone());
                         (true, out.data, bid)
@@ -505,6 +524,11 @@ where
                     "name": name,
                     "response": { "result": resp_val }
                 }
+            }));
+        }
+        for (mime, bytes) in gemini_tool_imgs {
+            resp_parts.push(json!({
+                "inlineData": { "mimeType": mime, "data": BASE64.encode(bytes) }
             }));
         }
         contents.push(json!({ "role": "user", "parts": resp_parts }));

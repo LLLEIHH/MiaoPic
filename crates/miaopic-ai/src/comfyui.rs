@@ -217,11 +217,38 @@ where
         if (200..300).contains(&hist.status) {
             if let Ok(hv) = serde_json::from_slice::<Value>(&hist.body) {
                 if let Some(entry) = hv.get(&prompt_id) {
+                    if let Some(status_obj) = entry.get("status") {
+                        let status_str = status_obj
+                            .get("status_str")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if status_str.eq_ignore_ascii_case("error")
+                            || status_str.eq_ignore_ascii_case("failed")
+                        {
+                            let detail = status_obj
+                                .get("messages")
+                                .map(|m| m.to_string())
+                                .unwrap_or_default();
+                            return Err(MiaoError::InvalidArgs(format!(
+                                "ComfyUI 工作流执行失败（{status_str}）: {}",
+                                detail.chars().take(320).collect::<String>()
+                            )));
+                        }
+                    }
                     if let Some(outs) = entry.get("outputs") {
                         if outs.as_object().is_some_and(|m| !m.is_empty()) {
                             outputs_obj = Some(outs.clone());
                             break;
                         }
+                    }
+                    if entry
+                        .pointer("/status/completed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        return Err(MiaoError::InvalidArgs(
+                            "ComfyUI 工作流已结束但未生成任何输出图像".into(),
+                        ));
                     }
                 }
             }

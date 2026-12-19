@@ -25,7 +25,7 @@ pub fn commit_patch(conn: &mut Connection, board_id: &str, patch: &BoardPatch) -
     }
 
     let now = now_ms();
-    let tx = conn.transaction()?;
+    let tx = conn.savepoint()?;
 
     if let Some(vp) = patch.viewport {
         if !vp.x.is_finite() || !vp.y.is_finite() || !vp.zoom.is_finite() || vp.zoom <= 0.0 {

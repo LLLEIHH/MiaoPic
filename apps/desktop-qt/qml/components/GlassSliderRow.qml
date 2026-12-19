@@ -150,7 +150,7 @@ Item {
                         radius: width * 0.5
                         color: Theme.accentSoft
                         opacity: (trackMouse.pressed && rowRoot.writable) ? 1.0 : 0.0
-                        Behavior on opacity { NumberAnimation { duration: Theme.animMicro } }
+                        Behavior on opacity { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic } }
                     }
                 }
 

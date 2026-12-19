@@ -9,7 +9,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -27,6 +27,16 @@ use crate::web_capture::{
 
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_INGEST_BODY_BYTES: usize = 24 * 1024 * 1024;
+const MAX_CONCURRENT_CONNS: usize = 32;
+const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
+const MAX_HEADER_COUNT: usize = 64;
+
+struct ConnSlotGuard(Arc<AtomicUsize>);
+impl Drop for ConnSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// 已启动的本地 HTTP MCP Server 句柄（`Drop` 或 `stop()` 自动停服并清理发现文件）。
 pub struct McpHttpServerHandle {
@@ -50,7 +60,7 @@ impl McpHttpServerHandle {
             .local_addr()
             .map_err(|e| MiaoError::IoPermission(format!("获取 MCP 监听地址失败: {e}")))?;
 
-        let active_lib = state.db_path.read().as_ref().map(|p| p.to_string_lossy().into_owned());
+        let active_lib = state.snapshot().db_path.map(|p| p.to_string_lossy().into_owned());
         if let Some(dpath) = &discovery_path {
             let _ = write_discovery(
                 dpath,
@@ -68,6 +78,7 @@ impl McpHttpServerHandle {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop_flag);
         let tok_bg = token.clone();
+        let active_conns = Arc::new(AtomicUsize::new(0));
 
         let worker = thread::Builder::new()
             .name("miaopic-mcp-http".into())
@@ -76,14 +87,29 @@ impl McpHttpServerHandle {
                     if stop_bg.load(Ordering::Relaxed) {
                         break;
                     }
-                    let Ok(stream) = stream else {
+                    let Ok(mut stream) = stream else {
                         continue;
                     };
+                    let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+                    if prev >= MAX_CONCURRENT_CONNS {
+                        active_conns.fetch_sub(1, Ordering::AcqRel);
+                        let _ = write_http_json(
+                            &mut stream,
+                            503,
+                            "Service Unavailable",
+                            &json!({ "error": "Too many concurrent MCP connections" }),
+                        );
+                        continue;
+                    }
+                    let guard = ConnSlotGuard(Arc::clone(&active_conns));
                     let state_c = Arc::clone(&state);
                     let tok_c = tok_bg.clone();
-                    thread::spawn(move || {
-                        let _ = handle_connection(stream, &state_c, &tok_c);
-                    });
+                    let _ = thread::Builder::new()
+                        .name("miaopic-mcp-conn".into())
+                        .spawn(move || {
+                            let _slot = guard;
+                            let _ = handle_connection(stream, &state_c, &tok_c);
+                        });
                 }
             })
             .map_err(|e| MiaoError::IoPermission(format!("启动 MCP 监听线程失败: {e}")))?;
@@ -157,15 +183,100 @@ fn bind_loopback(preferred_port: u16) -> MiaoResult<TcpListener> {
         .map_err(|e| MiaoError::IoPermission(format!("绑定 MCP 本地端口失败: {e}")))
 }
 
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::with_capacity(128);
+    let mut limited = reader.take((max_bytes + 1) as u64);
+    let n = limited.read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "HTTP header line exceeds size limit",
+        ));
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+fn read_http_body<R: BufRead>(
+    reader: &mut R,
+    chunked: bool,
+    content_length: usize,
+    max_bytes: usize,
+) -> std::io::Result<Result<Vec<u8>, &'static str>> {
+    if !chunked {
+        if content_length > max_bytes {
+            return Ok(Err("Payload exceeds limit"));
+        }
+        // 增量读取避免攻击者伪造大 Content-Length 触发一次性预分配
+        let mut body = Vec::with_capacity(content_length.min(64 * 1024));
+        if content_length > 0 {
+            let mut limited = reader.take(content_length as u64);
+            limited.read_to_end(&mut body)?;
+            if body.len() < content_length {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Incomplete HTTP request body",
+                ));
+            }
+        }
+        return Ok(Ok(body));
+    }
+
+    let mut body = Vec::new();
+    loop {
+        let Some(size_line) = read_bounded_line(reader, 128)? else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Unexpected EOF in chunked body",
+            ));
+        };
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Invalid chunk size",
+            ));
+        };
+        if chunk_len == 0 {
+            // 读取尾部 trailer 直到空行
+            while let Some(trailer) = read_bounded_line(reader, MAX_HEADER_LINE_BYTES)? {
+                if trailer == "\r\n" || trailer == "\n" {
+                    break;
+                }
+            }
+            break;
+        }
+        if body.len().saturating_add(chunk_len) > max_bytes {
+            return Ok(Err("Chunked payload exceeds limit"));
+        }
+        let start = body.len();
+        body.resize(start + chunk_len, 0);
+        reader.read_exact(&mut body[start..])?;
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf)?;
+    }
+    Ok(Ok(body))
+}
+
 fn handle_connection(mut stream: TcpStream, state: &McpRuntimeState, expected_token: &str) -> std::io::Result<()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
 
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
-        return Ok(());
-    }
+    let request_line = match read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES) {
+        Ok(Some(l)) => l,
+        Ok(None) => return Ok(()),
+        Err(_) => {
+            return write_http_json(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                &json!({ "error": "Request line too long" }),
+            );
+        }
+    };
     let parts: Vec<&str> = request_line.trim().split_whitespace().collect();
     if parts.len() < 2 {
         return write_http_json(&mut stream, 400, "Bad Request", &json!({ "error": "Bad request line" }));
@@ -174,34 +285,70 @@ fn handle_connection(mut stream: TcpStream, state: &McpRuntimeState, expected_to
     let path = parts[1].split('?').next().unwrap_or("/");
 
     let mut content_length: usize = 0;
+    let mut is_chunked = false;
     let mut auth_header = String::new();
     let mut origin_header = String::new();
+    let mut host_header = String::new();
     let mut client_name = String::from("MCP-HTTP");
 
+    let mut header_count = 0usize;
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 || line == "\r\n" || line == "\n" {
+        let line = match read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(_) => {
+                return write_http_json(
+                    &mut stream,
+                    431,
+                    "Request Header Fields Too Large",
+                    &json!({ "error": "Header line too long" }),
+                );
+            }
+        };
+        if line == "\r\n" || line == "\n" {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_HEADER_COUNT {
+            return write_http_json(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                &json!({ "error": "Too many headers" }),
+            );
         }
         if let Some((k, v)) = line.split_once(':') {
             let kl = k.trim().to_ascii_lowercase();
             let val = v.trim();
             match kl.as_str() {
                 "content-length" => content_length = val.parse::<usize>().unwrap_or(0),
+                "transfer-encoding" if val.to_ascii_lowercase().contains("chunked") => {
+                    is_chunked = true;
+                }
                 "authorization" => auth_header = val.to_string(),
                 "origin" => origin_header = val.to_string(),
+                "host" => host_header = val.to_string(),
                 "user-agent" if !val.is_empty() => client_name = val.chars().take(48).collect(),
                 _ => {}
             }
         }
     }
 
+    // DNS Rebinding 防护：校验 Host 头必须指向本机回环地址（严禁外部域名解析到 127.0.0.1 穿透）
+    if !host_header.is_empty() && !is_loopback_host_header(&host_header) {
+        return write_http_json(
+            &mut stream,
+            403,
+            "Forbidden",
+            &json!({ "error": "Forbidden Host" }),
+        );
+    }
+
     let is_ingest_path = path == "/ingest/ping" || path == "/ingest/web-capture";
 
     // DNS Rebinding / CSRF 防护：
-    // - `/ingest/*` 允许浏览器扩展 Origin (`chrome-extension://` / `edge-extension://` / `moz-extension://`) 与回环地址
-    // - `/mcp` 与其他路径仅放行 localhost / 127.0.0.1 / null
+    // - `/ingest/*` 允许浏览器扩展 Origin (`chrome-extension://` / `edge-extension://` / `moz-extension://`) 与严格回环地址
+    // - `/mcp` 与其他路径仅放行严格回环地址（拒绝 `Origin: null` 与 `http://localhost.evil.com` 等前缀绕过）
     if !origin_header.is_empty() {
         let origin_ok = if is_ingest_path {
             is_allowed_ingest_origin(&origin_header)
@@ -225,10 +372,13 @@ fn handle_connection(mut stream: TcpStream, state: &McpRuntimeState, expected_to
     };
 
     if method == "OPTIONS" {
-        let allow_origin = cors_origin.unwrap_or("*");
+        let cors_line = match cors_origin {
+            Some(o) => format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\n"),
+            None => String::new(),
+        };
         let resp = format!(
             "HTTP/1.1 204 No Content\r\n\
-             Access-Control-Allow-Origin: {allow_origin}\r\n\
+             {cors_line}\
              Access-Control-Allow-Headers: Authorization, Content-Type, Mcp-Session-Id\r\n\
              Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
              Connection: close\r\n\r\n"
@@ -275,19 +425,18 @@ fn handle_connection(mut stream: TcpStream, state: &McpRuntimeState, expected_to
                 cors_origin,
             );
         }
-        if content_length > MAX_INGEST_BODY_BYTES {
-            return write_http_json_cors(
-                &mut stream,
-                413,
-                "Payload Too Large",
-                &json!({ "error": "Web capture payload exceeds 24MB limit" }),
-                cors_origin,
-            );
-        }
-        let mut body = vec![0u8; content_length];
-        if content_length > 0 {
-            reader.read_exact(&mut body)?;
-        }
+        let body = match read_http_body(&mut reader, is_chunked, content_length, MAX_INGEST_BODY_BYTES)? {
+            Ok(b) => b,
+            Err(_) => {
+                return write_http_json_cors(
+                    &mut stream,
+                    413,
+                    "Payload Too Large",
+                    &json!({ "error": "Web capture payload exceeds 24MB limit" }),
+                    cors_origin,
+                );
+            }
+        };
         let payload: WebCapturePayload = match serde_json::from_slice(&body) {
             Ok(p) => p,
             Err(e) => {
@@ -340,19 +489,17 @@ fn handle_connection(mut stream: TcpStream, state: &McpRuntimeState, expected_to
         );
     }
 
-    if content_length > MAX_HTTP_BODY_BYTES {
-        return write_http_json(
-            &mut stream,
-            413,
-            "Payload Too Large",
-            &json!({ "error": "Payload exceeds 8MB limit" }),
-        );
-    }
-
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body)?;
-    }
+    let body = match read_http_body(&mut reader, is_chunked, content_length, MAX_HTTP_BODY_BYTES)? {
+        Ok(b) => b,
+        Err(_) => {
+            return write_http_json(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                &json!({ "error": "Payload exceeds 8MB limit" }),
+            );
+        }
+    };
 
     let parsed: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
@@ -420,14 +567,39 @@ fn write_http_json_cors(
     stream.flush()
 }
 
-fn is_loopback_origin(origin: &str) -> bool {
-    let o = origin.trim().to_ascii_lowercase();
-    o == "null"
-        || o.starts_with("http://localhost")
-        || o.starts_with("https://localhost")
-        || o.starts_with("http://127.0.0.1")
-        || o.starts_with("https://127.0.0.1")
-        || o.starts_with("http://[::1]")
+pub(crate) fn is_loopback_host_header(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() || h.contains('/') || h.contains('@') || h.contains(char::is_whitespace) {
+        return false;
+    }
+    if let Some(rest) = h.strip_prefix("[::1]") {
+        return rest.is_empty()
+            || rest.strip_prefix(':').is_some_and(|p| p.parse::<u16>().is_ok());
+    }
+    let (hostname, port_opt) = match h.split_once(':') {
+        Some((hn, p)) => (hn, Some(p)),
+        None => (h.as_str(), None),
+    };
+    if !matches!(hostname, "localhost" | "127.0.0.1") {
+        return false;
+    }
+    port_opt.map_or(true, |p| p.parse::<u16>().is_ok())
+}
+
+pub(crate) fn is_loopback_origin(origin: &str) -> bool {
+    let o = origin.trim();
+    if o.is_empty() || o.eq_ignore_ascii_case("null") || o.contains('\r') || o.contains('\n') {
+        return false;
+    }
+    let lower = o.to_ascii_lowercase();
+    let authority = if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    is_loopback_host_header(authority)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

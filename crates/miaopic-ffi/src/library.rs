@@ -3,8 +3,6 @@
 use std::path::Path;
 
 use miaopic_core::board;
-use miaopic_core::db::conn::{Db, OpenMode};
-use miaopic_core::db::migrate;
 use miaopic_core::db::pool;
 use miaopic_core::db::query::{self, AssetQuery, SortField, SortOrder, TagMatchMode};
 use miaopic_core::db::roots;
@@ -20,29 +18,30 @@ use crate::library_dto::*;
 use crate::runtime::MiaoEngineHandle;
 use crate::search_ops;
 
-/// 打开素材库：锁校验 → 必要时初始化基线 Schema → 托管根自适配。
+/// 打开素材库：锁校验 → 必要时初始化基线 Schema → 托管根自适配（支持会话代次栅栏）。
+#[cfg(test)]
 pub(crate) fn open_library_sync(
     db_path: &Path,
     read_only: bool,
     force_takeover: bool,
 ) -> MiaoFfiResult {
-    match sync_safety::open_library(db_path, read_only, force_takeover) {
-        Ok(mut outcome) => {
-            if !read_only && !db_path.exists() {
-                match Db::open(db_path, OpenMode::ReadWrite).and_then(|mut db| {
-                    let report = migrate::migrate(db.conn_mut())?;
-                    db.wal_checkpoint_truncate()?;
-                    db.close()?;
-                    Ok(report.applied)
-                }) {
-                    Ok(applied) => outcome.migrated_versions = applied,
-                    Err(err) => {
-                        let _ = sync_safety::close_library(Some(db_path));
-                        return MiaoFfiResult::from_core_error(&err);
-                    }
-                }
-            }
+    open_library_sync_for_gen(db_path, read_only, force_takeover, None)
+}
 
+pub(crate) fn open_library_sync_for_gen(
+    db_path: &Path,
+    read_only: bool,
+    force_takeover: bool,
+    expected_gen: Option<u64>,
+) -> MiaoFfiResult {
+    match sync_safety::open_library_with_gen(
+        db_path,
+        read_only,
+        force_takeover,
+        expected_gen,
+        true,
+    ) {
+        Ok(outcome) => {
             let dto = OpenLibraryDto {
                 db_path: outcome.db_path,
                 read_only: outcome.read_only,
@@ -140,6 +139,8 @@ pub(crate) fn library_snapshot_sync(db_path: &Path, query_json: &str) -> MiaoFfi
             boards: Vec::new(),
             counts: LibraryCountsDto { all: 0, orphans: 0, untagged: 0, trashed: 0 },
             assets: Vec::new(),
+            truncated: false,
+            matched_total: Some(0),
             search_total: None,
             search_scope: None,
             search_scope_label: None,
@@ -189,9 +190,11 @@ pub(crate) fn library_snapshot_sync(db_path: &Path, query_json: &str) -> MiaoFfi
             let search_q = req.search_query.as_deref().map(str::trim).filter(|s| !s.is_empty());
             let cur_folder = req.folder_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
             let limit = req.limit.or(Some(AssetQuery::DEFAULT_LIMIT));
+            let offset = req.offset.unwrap_or(0).max(0);
 
-            // 当前处于普通文件夹视图（非相似图 / 非智能集合 / 非检索 / 非回收站）时返回直接子文件夹预览卡片
-            let subfolders = if req.asset_ids.is_empty()
+            // 当前处于普通文件夹视图首页（offset == 0）时返回直接子文件夹预览卡片
+            let subfolders = if offset == 0
+                && req.asset_ids.is_empty()
                 && smart_id.is_none()
                 && search_q.is_none()
                 && !req.only_trashed
@@ -207,15 +210,27 @@ pub(crate) fn library_snapshot_sync(db_path: &Path, query_json: &str) -> MiaoFfi
                 Vec::new()
             };
 
-            let (mut assets, search_total, search_scope, search_scope_label, search_issues, search_error) =
+            let (
+                mut assets,
+                matched_total,
+                search_total,
+                search_scope,
+                search_scope_label,
+                search_issues,
+                search_error,
+            ) =
                 if !req.asset_ids.is_empty() {
                     let ordered = query::query_assets_by_ids(conn, &req.asset_ids)?;
                     let n = ordered.len() as i64;
-                    (ordered, Some(n), Some("similar".to_string()), Some("pHash 相似图".to_string()), Vec::new(), None)
+                    (ordered, Some(n), Some(n), Some("similar".to_string()), Some("pHash 相似图".to_string()), Vec::new(), None)
                 } else if let Some(sf_id) = smart_id {
-                    search_ops::run_snapshot_smart_folder(db, sf_id, limit, req.offset)?
+                    let (a, st, sc, sl, si, se) =
+                        search_ops::run_snapshot_smart_folder(db, sf_id, limit, req.offset)?;
+                    (a, st, st, sc, sl, si, se)
                 } else if let Some(q_text) = search_q {
-                    search_ops::run_snapshot_search(db, q_text, cur_folder, limit, req.offset)?
+                    let (a, st, sc, sl, si, se) =
+                        search_ops::run_snapshot_search(db, q_text, cur_folder, limit, req.offset)?;
+                    (a, st, st, sc, sl, si, se)
                 } else {
                     let tag_mode = TagMatchMode::parse(&req.tag_mode)?;
                     let folder_opt = req.folder_id.filter(|s| !s.is_empty());
@@ -245,8 +260,18 @@ pub(crate) fn library_snapshot_sync(db_path: &Path, query_json: &str) -> MiaoFfi
                         limit,
                         offset: req.offset,
                     };
-                    (query::query_assets(conn, &q)?, None, None, None, Vec::new(), None)
+                    let fetched = query::query_assets(conn, &q)?;
+                    // 仅当触达分页上限时才补查精确总数，零额外常规查询开销且支持增量分页
+                    let total = if limit.is_some_and(|lim| lim > 0 && fetched.len() as i64 >= lim) {
+                        Some(query::count_assets(conn, &q)?)
+                    } else {
+                        Some(offset + fetched.len() as i64)
+                    };
+                    (fetched, total, None, None, None, Vec::new(), None)
                 };
+
+            let effective_offset = if !req.asset_ids.is_empty() { 0 } else { offset };
+            let truncated = matched_total.is_some_and(|t| t > effective_offset + assets.len() as i64);
 
             // 批量附加当前返回卡片的 Top 3 主色调
             if !assets.is_empty() {
@@ -271,6 +296,8 @@ pub(crate) fn library_snapshot_sync(db_path: &Path, query_json: &str) -> MiaoFfi
                 boards,
                 counts,
                 assets,
+                truncated,
+                matched_total,
                 search_total,
                 search_scope,
                 search_scope_label,
@@ -336,7 +363,7 @@ mod tests {
     use super::*;
     use std::ffi::CStr;
     use crate::miaopic_ffi_result_free;
-    use miaopic_core::db::folders;
+    use miaopic_core::db::{folders, migrate, Db, OpenMode};
     use tempfile::TempDir;
 
     fn extract_json(res: MiaoFfiResult) -> serde_json::Value {

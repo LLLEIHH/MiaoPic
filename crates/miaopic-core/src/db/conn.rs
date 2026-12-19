@@ -109,8 +109,7 @@ impl Db {
         self.conn().execute_batch("VACUUM;").map_err(map_sqlite_err)?;
         super::fts::rebuild_index(self.conn())?;
         crate::board::fts::rebuild_board_fts(self.conn())?;
-        crate::color::index::invalidate_conn(self.conn());
-        crate::vector::index::invalidate_conn(self.conn());
+        super::cache::invalidate_conn_all_library_indexes(self.conn());
         Ok(())
     }
 
@@ -151,8 +150,7 @@ impl Db {
         {
             let _ = conn.execute_batch("PRAGMA optimize;");
         }
-        crate::color::index::forget_conn(conn);
-        crate::vector::index::forget_conn(conn);
+        super::cache::forget_conn_all_library_indexes(conn);
     }
 
     /// 立即关闭连接（消费 self）。

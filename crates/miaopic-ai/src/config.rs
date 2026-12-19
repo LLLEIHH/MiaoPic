@@ -24,7 +24,6 @@ pub enum AiProtocol {
     Gemini,
     Anthropic,
     Comfyui,
-    LocalOnnx,
 }
 
 /// 单个 AI Provider 定义（不含明文密钥）。

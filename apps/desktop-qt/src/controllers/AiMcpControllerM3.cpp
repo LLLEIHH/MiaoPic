@@ -20,7 +20,7 @@ void AiMcpController::refreshComfyTemplates() {
         return;
     }
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_comfy_list_templates_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) return;
@@ -114,7 +114,7 @@ void AiMcpController::importComfyTemplate(const QString& name, const QString& ca
     const QByteArray payUtf8 = JsonUtil::toCompact(payload);
     const bool ro = m_library->readOnly();
 
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_comfy_upsert_template_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) {
@@ -136,7 +136,7 @@ void AiMcpController::deleteComfyTemplate(const QString& templateId) {
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray tidUtf8 = templateId.toUtf8();
     const bool ro = m_library->readOnly();
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_comfy_delete_template_async,
         [this](const FfiCallResult& res) {
             if (res.isOk()) {
@@ -196,7 +196,7 @@ void AiMcpController::generateImage(const QString& provider, const QString& work
     const QByteArray reqUtf8 = JsonUtil::toCompact(req);
     const bool ro = m_library->readOnly();
 
-    FfiAsync::dispatch(
+    dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_generate_image_async,
         [this](const FfiCallResult& res) {
             m_generatingImage = false;

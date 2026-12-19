@@ -7,12 +7,12 @@
       return /(jimeng\.jianying\.com|dreamina\.capcut\.com)$/i.test(url.hostname);
     },
     extract(imgEl) {
-      const container = imgEl.closest("[class*='detail' i], [class*='card' i], main") || document.body;
+      const container = (imgEl && imgEl.closest("[class*='detail' i], [class*='card' i], main")) || document.body;
       const promptNode =
         container.querySelector("[class*='prompt' i], textarea, [data-testid*='prompt' i]") || null;
       const rawPrompt = (
         (promptNode && (promptNode.value || promptNode.innerText)) ||
-        imgEl.getAttribute("alt") ||
+        (imgEl && imgEl.getAttribute("alt")) ||
         ""
       ).trim();
       const modelNode = container.querySelector("[class*='model' i]") || null;

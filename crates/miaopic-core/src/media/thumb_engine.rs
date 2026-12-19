@@ -720,6 +720,12 @@ impl ThumbEngine {
             requested_edge: req.requested_edge,
         };
 
+        // 快滚 cache_only 请求直接走零阻塞缓存查询，严禁加入 inflight_resolves 等待重型全图解码
+        if req.cache_only {
+            let start_gen = self.clear_fence.current();
+            return self.resolve_cache_only(req, bucket, &mem_key, start_gen, cancel);
+        }
+
         // Singleflight 并发合流：同键已有在途任务时直接等待其结果，避免多线程重复解码同一张图
         loop {
             check_cancelled(cancel)?;

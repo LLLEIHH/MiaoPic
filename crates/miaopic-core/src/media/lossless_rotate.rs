@@ -120,9 +120,24 @@ fn patch_tiff_orientation_inplace(tiff: &mut [u8], new_orientation: u16) -> bool
             break;
         }
         if rd16(tiff, base) == Some(0x0112) {
-            let bytes = if little { new_orientation.to_le_bytes() } else { new_orientation.to_be_bytes() };
-            tiff[base + 8..base + 10].copy_from_slice(&bytes);
-            return true;
+            match rd16(tiff, base + 2) {
+                Some(3) => {
+                    let bytes = if little {
+                        new_orientation.to_le_bytes()
+                    } else {
+                        new_orientation.to_be_bytes()
+                    };
+                    tiff[base + 8..base + 10].copy_from_slice(&bytes);
+                    return true;
+                }
+                Some(4) => {
+                    let v = u32::from(new_orientation);
+                    let bytes = if little { v.to_le_bytes() } else { v.to_be_bytes() };
+                    tiff[base + 8..base + 12].copy_from_slice(&bytes);
+                    return true;
+                }
+                _ => return false,
+            }
         }
     }
     false
@@ -185,6 +200,27 @@ fn rewrite_png_orientation(bytes: &[u8], next_orient: u16) -> MiaoResult<Vec<u8>
     }
     let mut out = Vec::with_capacity(bytes.len() + 40);
     out.extend_from_slice(SIG);
+    // 预扫描是否已存在 eXIf（可能位于 IDAT 之后），避免在 IDAT 前插入导致重复 eXIf 块违背 PNG 规范
+    let has_existing_exif = {
+        let mut p = 8usize;
+        let mut found = false;
+        while p + 12 <= bytes.len() {
+            let len = u32::from_be_bytes(bytes[p..p + 4].try_into().unwrap()) as usize;
+            let ctype = &bytes[p + 4..p + 8];
+            let Some(end) = p.checked_add(12).and_then(|n| n.checked_add(len)).filter(|&e| e <= bytes.len()) else {
+                break;
+            };
+            if ctype == b"eXIf" {
+                found = true;
+                break;
+            }
+            p = end;
+            if ctype == b"IEND" {
+                break;
+            }
+        }
+        found
+    };
     let mut pos = 8usize;
     let mut wrote_exif = false;
     while pos + 12 <= bytes.len() {
@@ -203,7 +239,7 @@ fn rewrite_png_orientation(bytes: &[u8], next_orient: u16) -> MiaoResult<Vec<u8>
             push_png_chunk(&mut out, b"eXIf", &exif);
             wrote_exif = true;
         } else {
-            if ctype == b"IDAT" && !wrote_exif {
+            if ctype == b"IDAT" && !has_existing_exif && !wrote_exif {
                 push_png_chunk(&mut out, b"eXIf", &build_minimal_exif_tiff(next_orient));
                 wrote_exif = true;
             }

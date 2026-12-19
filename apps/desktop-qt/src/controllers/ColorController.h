@@ -38,7 +38,6 @@ class ColorController : public QObject {
 
     Q_PROPERTY(QVariantList cmykProfiles READ cmykProfiles NOTIFY cmykProfilesChanged)
     Q_PROPERTY(QString activeCmykName READ activeCmykName NOTIFY cmykProfilesChanged)
-    Q_PROPERTY(QString activeCmykSource READ activeCmykSource NOTIFY cmykProfilesChanged)
 
     Q_PROPERTY(bool softProofEnabled READ softProofEnabled WRITE setSoftProofEnabled NOTIFY softProofChanged)
     Q_PROPERTY(int softProofIntent READ softProofIntent WRITE setSoftProofIntent NOTIFY softProofChanged)
@@ -81,7 +80,6 @@ public:
 
     [[nodiscard]] QVariantList cmykProfiles() const { return m_cmykProfiles; }
     [[nodiscard]] QString activeCmykName() const { return m_activeCmykName; }
-    [[nodiscard]] QString activeCmykSource() const { return m_activeCmykSource; }
 
     [[nodiscard]] bool softProofEnabled() const noexcept { return m_softProofEnabled; }
     void setSoftProofEnabled(bool enabled);
@@ -160,7 +158,6 @@ private:
 
     QVariantList m_cmykProfiles;
     QString m_activeCmykName;
-    QString m_activeCmykSource = QStringLiteral("builtin");
     QString m_activeCmykPath;
     QString m_savedCmykId;
     QString m_savedCmykPath;

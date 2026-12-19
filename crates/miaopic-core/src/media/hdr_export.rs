@@ -22,9 +22,9 @@ use crate::color_core::{oklch_soft_gamut_compress_srgb, tpdf_dither_u8, transfor
 use crate::error::{MiaoError, MiaoResult};
 use crate::media::decode::DecodedImage;
 use crate::media::hdr::math::{
-    linear_to_srgb, mul_mat3, soft_gamut_compress, tone_map_aces, tone_map_agx,
-    tone_map_bt2390_with_params, tone_map_reinhard_fast, Bt2390Params, MAT3_P3_TO_REC709,
-    MAT3_REC709_TO_P3, SDR_REF_WHITE_NITS,
+    linear_to_srgb, mul_mat3, soft_gamut_compress_luma, tone_map_aces, tone_map_agx,
+    tone_map_bt2390_with_luma, tone_map_bt2390_with_params, tone_map_reinhard_fast, Bt2390Params,
+    LUMA_DISPLAY_P3, MAT3_P3_TO_REC709, MAT3_REC709_TO_P3, SDR_REF_WHITE_NITS,
 };
 use crate::media::hdr::{HdrKind, HdrLinearImage, LinearColorSpace, ToneMapOperator};
 
@@ -200,23 +200,28 @@ pub fn hdr_to_sdr_export_pixels(
     }
 
     let mut rgba = vec![0u8; pixel_count * 4];
-    rgba.par_chunks_mut(4).enumerate().for_each(|(i, dst_px)| {
-        let s = i * 4;
-        let a = f16::from_bits(src[s + 3]).to_f32().clamp(0.0, 1.0);
-        let lin_target = match target_cs {
-            ExportColorSpace::Srgb => {
-                let mapped709 = map_pixel_to_linear_rec709(src, i, gain, is_p3, effective_op, &bt2390);
-                oklch_soft_gamut_compress_srgb(mapped709)
-            }
-            ExportColorSpace::DisplayP3 => {
-                map_pixel_to_linear_p3(src, i, gain, is_p3, effective_op, &bt2390)
-            }
-            ExportColorSpace::Cmyk => unreachable!(),
-        };
-        dst_px[0] = tpdf_dither_u8(linear_to_srgb(lin_target[0]), i * 3);
-        dst_px[1] = tpdf_dither_u8(linear_to_srgb(lin_target[1]), i * 3 + 1);
-        dst_px[2] = tpdf_dither_u8(linear_to_srgb(lin_target[2]), i * 3 + 2);
-        dst_px[3] = (a * 255.0).round() as u8;
+    const CHUNK_PX: usize = 4096;
+    rgba.par_chunks_mut(CHUNK_PX * 4).enumerate().for_each(|(ci, dst_chunk)| {
+        let base_i = ci * CHUNK_PX;
+        for (local_i, dst_px) in dst_chunk.chunks_exact_mut(4).enumerate() {
+            let i = base_i + local_i;
+            let s = i * 4;
+            let a = f16::from_bits(src[s + 3]).to_f32().clamp(0.0, 1.0);
+            let lin_target = match target_cs {
+                ExportColorSpace::Srgb => {
+                    let mapped709 = map_pixel_to_linear_rec709(src, i, gain, is_p3, effective_op, &bt2390);
+                    oklch_soft_gamut_compress_srgb(mapped709)
+                }
+                ExportColorSpace::DisplayP3 => {
+                    map_pixel_to_linear_p3(src, i, gain, is_p3, effective_op, &bt2390)
+                }
+                ExportColorSpace::Cmyk => unreachable!(),
+            };
+            dst_px[0] = tpdf_dither_u8(linear_to_srgb(lin_target[0]), i * 3);
+            dst_px[1] = tpdf_dither_u8(linear_to_srgb(lin_target[1]), i * 3 + 1);
+            dst_px[2] = tpdf_dither_u8(linear_to_srgb(lin_target[2]), i * 3 + 2);
+            dst_px[3] = (a * 255.0).round() as u8;
+        }
     });
 
     Ok(ExportPixelBuffer {
@@ -262,8 +267,25 @@ fn map_pixel_to_linear_p3(
         f16::from_bits(src[s + 2]).to_f32() * gain,
     ];
     let p3_raw = if is_p3 { raw } else { mul_mat3(&MAT3_REC709_TO_P3, raw) };
-    let mapped = apply_tone_map(p3_raw, op, bt2390);
-    let comp = soft_gamut_compress(mapped);
+    let mapped = match op {
+        // Display P3 下 BT.2390 使用准确 P3 亮度权重；AgX 矩阵定义在 Rec.709 域，转入映射后再回投影 P3
+        ToneMapOperator::Bt2390 => tone_map_bt2390_with_luma(p3_raw, bt2390, LUMA_DISPLAY_P3),
+        ToneMapOperator::AgX => {
+            let rec709 = if is_p3 { mul_mat3(&MAT3_P3_TO_REC709, raw) } else { raw };
+            mul_mat3(&MAT3_REC709_TO_P3, tone_map_agx(rec709))
+        }
+        ToneMapOperator::Aces => {
+            let c = soft_gamut_compress_luma(p3_raw, LUMA_DISPLAY_P3);
+            let ch = |x: f32| {
+                let v = x * 0.6;
+                ((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14)).clamp(0.0, 1.0)
+            };
+            [ch(c[0]), ch(c[1]), ch(c[2])]
+        }
+        ToneMapOperator::FastReinhard => tone_map_reinhard_fast(p3_raw),
+        ToneMapOperator::LinearClamp | ToneMapOperator::Auto => p3_raw,
+    };
+    let comp = soft_gamut_compress_luma(mapped, LUMA_DISPLAY_P3);
     [comp[0].clamp(0.0, 1.0), comp[1].clamp(0.0, 1.0), comp[2].clamp(0.0, 1.0)]
 }
 

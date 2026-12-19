@@ -30,6 +30,12 @@ struct ClipboardImportResultDto {
     duplicate: bool,
 }
 
+/// 合并客户端声明与后端权威会话锁只读态（任一为真即视为只读，禁止跨锁越权写入）。
+#[inline]
+pub(crate) fn effective_read_only(db_path: &Path, client_read_only: bool) -> bool {
+    client_read_only || sync_safety::is_read_only_for(db_path)
+}
+
 /// 按目标 `db_path` 精确检查是否允许写入（防止切库窗口全局只读布尔错判跨库请求）。
 pub(crate) fn guard_writable_for(db_path: &Path) -> Option<MiaoFfiResult> {
     if sync_safety::is_read_only_for(db_path) {

@@ -59,9 +59,10 @@ exr = "1.74"
 rawler = { version = "0.8", default-features = false }
 # 高质量重采样（Lanczos3），纯 Rust
 fast_image_resize = "6"
-# WebP 编码。注意：libwebp-sys 在 clang-cl 下需 CFLAGS="-msse4.1 -mssse3"，
+# WebP 编码与解码期缩放（libwebp-sys 已在 lockfile 中，零新增下载）。注意：libwebp-sys 在 clang-cl 下需 CFLAGS="-msse4.1 -mssse3"，
 # 详见 docs/BUILD.md 与 docs/step-0.3-deps-validation.md
 webp = "0.3"
+libwebp-sys = "0.9"
 # SVG 栅格化（纯 Rust）
 resvg = "0.50"
 # PDF / AI 快速预览光栅化（纯 Rust，Apache-2.0 OR MIT）

@@ -107,6 +107,22 @@
         assert!(is_strictly_sorted(&keys), "连续后插应保持升序");
     }
 
+    #[test]
+    fn large_sequential_append_never_exhausts_at_5000() {
+        let mut keys = vec![between(None, None).unwrap()];
+        for step in 0..5000 {
+            let k = between(keys.last().map(|s| s.as_str()), None)
+                .unwrap_or_else(|e| panic!("第 {step} 次连续追加失败: {e}"));
+            assert!(k.len() <= INITIAL_LEN + 2, "键长异常膨胀: {k:?}");
+            keys.push(k);
+        }
+        assert!(is_strictly_sorted(&keys), "5000 次连续追加必须严格升序");
+        // 抽样验证相邻追加键之间仍可插入中间元素
+        for idx in [0usize, 60, 61, 62, 500, 4998] {
+            insert_ok(&keys[idx], &keys[idx + 1]);
+        }
+    }
+
     /// 单一缝隙的容量天然有限（经典算法只有 1 次）。
     /// 本测试断言实现了**优于经典算法**的容量，并验证耗尽时正确报错。
     #[test]

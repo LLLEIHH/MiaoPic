@@ -12,6 +12,7 @@ Item {
     property real topSafeInset: Theme.galleryTopSafe
     property real bottomSafeInset: Theme.galleryBottomSafe
     property bool galleryPaused: false
+    property bool transitionFrozen: false
     property bool inspectorTransitionActive: false
     property real inspectorTransitionProgress: 1.0
     property real pendingTransitionTargetWidth: 0
@@ -25,7 +26,8 @@ Item {
 
     property int selectedCardIndex: viewport.selectedIndex
     property int selectedCount: viewport.selectedCount
-    property var selectedIndices: viewport.selectedIndices
+    property int selectionVersion: viewport.selectionVersion
+    readonly property bool marqueeActive: viewport.marqueeActive
     readonly property bool scrolling: viewport.scrolling
     property var selectedAssetIds: []
     property string selectedCardImage: ""
@@ -39,6 +41,7 @@ Item {
     readonly property bool hasInfoBanner: LibraryController.activeSection === "trash"
         || LibraryController.similarActive || LibraryController.searchActive
         || LibraryController.activeTagIds.length > 0 || LibraryController.minRating > 0
+        || LibraryController.snapshotTruncated
     readonly property bool hasStatusBanner: galleryRoot.hasInfoBanner || LibraryController.offlineRootCount > 0
 
     function applyGalleryZoomSteps(steps: int): void {
@@ -77,10 +80,23 @@ Item {
     }
 
     function syncSelectionState(): void {
+        // 框选拖拽期间将选区真相留在 C++，避免每帧复制全量 ID 列表并触发 MCP/侧栏同步（B#9）；
+        // 松手结束框选时（onMarqueeActiveChanged）一次性物化完整 ID 列表与详情
+        if (viewport.marqueeActive) return
+        const idx = viewport.selectedIndex
+        if (viewport.selectedCount <= 0 || idx < 0) {
+            if (galleryRoot.selectedAssetIds.length > 0) galleryRoot.selectedAssetIds = []
+            galleryRoot.selectedCardImage = ""
+            galleryRoot.selectedCardTitle = "未选中素材"
+            galleryRoot.selectedCardDims = "—"
+            galleryRoot.selectedCardFormat = "—"
+            OrganizeController.clearAssetDetail()
+            selectionPredecodeTimer.stop()
+            return
+        }
         const ids = LibraryController.assetIdsForIndices(viewport.selectedIndices)
         galleryRoot.selectedAssetIds = ids
-        const idx = viewport.selectedIndex
-        if (idx < 0 || ids.length === 0) {
+        if (ids.length === 0) {
             galleryRoot.selectedCardImage = ""
             galleryRoot.selectedCardTitle = "未选中素材"
             galleryRoot.selectedCardDims = "—"
@@ -133,17 +149,21 @@ Item {
     }
 
     function statusBannerText(): string {
-        if (LibraryController.activeSection === "trash") return "回收站（" + LibraryController.countTrashed + " 项）· 选中后可恢复或永久删除"
-        if (LibraryController.similarActive) return "相似图 · 参照「" + LibraryController.similarLabel + "」· " + LibraryController.currentAssetCount + " 项"
+        const truncTip = LibraryController.snapshotTruncated
+            ? (" · 已加载前 " + LibraryController.currentAssetCount + " / 共 " + LibraryController.snapshotMatchedTotal + " 项（全选仅覆盖已加载项）")
+            : ""
+        if (LibraryController.activeSection === "trash") return "回收站（" + LibraryController.countTrashed + " 项）· 选中后可恢复或永久删除" + truncTip
+        if (LibraryController.similarActive) return "相似图 · 参照「" + LibraryController.similarLabel + "」· " + LibraryController.currentAssetCount + " 项" + truncTip
         if (LibraryController.searchActive) {
             if (LibraryController.searchError.length > 0) return "搜索语法错误：" + LibraryController.searchError
             const scope = LibraryController.searchScopeLabel.length > 0 ? LibraryController.searchScopeLabel : "当前范围"
             const prefix = LibraryController.activeSection === "smart" ? "智能集合" : "搜索结果"
             const issueTip = LibraryController.searchIssues.length > 0 ? (" · 已忽略：" + LibraryController.searchIssues.join("；")) : ""
-            return prefix + " · " + scope + " · " + LibraryController.searchTotal + " 项" + issueTip
+            return prefix + " · " + scope + " · " + LibraryController.searchTotal + " 项" + issueTip + truncTip
         }
-        if (LibraryController.minRating > 0) return "星标 ≥ " + LibraryController.minRating + "★ · " + LibraryController.currentAssetCount + " 项"
-        return "标签筛选（" + LibraryController.activeTagIds.length + " 个 · " + (LibraryController.tagMatchMode === "and" ? "且" : "或") + "）· " + LibraryController.currentAssetCount + " 项"
+        if (LibraryController.minRating > 0) return "星标 ≥ " + LibraryController.minRating + "★ · " + LibraryController.currentAssetCount + " 项" + truncTip
+        if (LibraryController.activeTagIds.length > 0) return "标签筛选（" + LibraryController.activeTagIds.length + " 个 · " + (LibraryController.tagMatchMode === "and" ? "且" : "或") + "）· " + LibraryController.currentAssetCount + " 项" + truncTip
+        return "当前视图共 " + LibraryController.snapshotMatchedTotal + " 项，仅已加载前 " + LibraryController.currentAssetCount + " 项（全选仅覆盖已加载项，可通过筛选或检索缩小范围）"
     }
 
     Component.onCompleted: galleryRoot.triggerLayout(true)
@@ -205,7 +225,7 @@ Item {
         active: galleryRoot.hasSubfolders && galleryRoot.visible
         Binding on cardWidth {
             value: subfolderSection.cardWidth
-            when: !galleryRoot.inspectorTransitionActive
+            when: !galleryRoot.inspectorTransitionActive && !galleryRoot.transitionFrozen
             restoreMode: Binding.RestoreNone
         }
     }
@@ -243,9 +263,16 @@ Item {
         layoutTransitionProgress: galleryRoot.inspectorTransitionProgress
 
         onFastScrollingChanged: AppShellController.galleryFastScrolling = viewport.fastScrolling
+        onScrollYChanged: {
+            if (LibraryController.hasMoreAssets && !LibraryController.loadingMoreAssets
+                && viewport.maxScrollY > 0 && (viewport.maxScrollY - viewport.scrollY) < 1800) {
+                LibraryController.loadMoreAssets()
+            }
+        }
         Component.onDestruction: AppShellController.galleryFastScrolling = false
         onWidthChanged: if (galleryRoot.visible && viewport.width > 100 && !galleryRoot.inspectorTransitionActive) galleryRoot.triggerLayout(LibraryController.currentAssetCount === 0)
         onSelectionChanged: galleryRoot.syncSelectionState()
+        onMarqueeActiveChanged: if (!viewport.marqueeActive) galleryRoot.syncSelectionState()
         onCardDragStarted: (indices, sx, sy, gx, gy) => OrganizeController.beginCardDragAt(LibraryController.assetIdsForIndices(indices), sx, sy, gx, gy)
         onCardDragMoved: (sx, sy, gx, gy) => OrganizeController.updateCardDragAt(sx, sy, gx, gy)
         onCardDragFinished: (sx, sy, gx, gy) => { OrganizeController.updateCardDragAt(sx, sy, gx, gy); OrganizeController.finishCardDrag() }
@@ -303,6 +330,13 @@ Item {
                     text: galleryRoot.statusBannerText()
                     color: LibraryController.searchError.length > 0 ? Theme.statusError : (LibraryController.searchIssues.length > 0 ? Theme.statusBusy : Theme.textSecondary)
                     fontSize: Theme.fontSizeXs; elideRight: true
+                }
+                MButton {
+                    visible: LibraryController.hasMoreAssets
+                    enabled: !LibraryController.loadingMoreAssets
+                    text: LibraryController.loadingMoreAssets ? "加载中…" : "加载更多"
+                    compact: true; variant: "ghost"
+                    onClicked: LibraryController.loadMoreAssets()
                 }
                 MButton { visible: LibraryController.searchActive && LibraryController.activeSection !== "smart" && LibraryController.searchError.length === 0 && !LibraryController.readOnly; text: "✦ 存为智能集合"; compact: true; variant: "ghost"; onClicked: galleryRoot.requestSaveSmartFolder(LibraryController.activeSearchQuery) }
                 MButton { visible: LibraryController.similarActive; text: "清除相似图"; compact: true; variant: "ghost"; onClicked: LibraryController.clearSimilarFilter() }

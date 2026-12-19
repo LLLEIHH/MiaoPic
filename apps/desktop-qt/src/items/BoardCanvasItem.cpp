@@ -93,12 +93,16 @@ QSGNode* BoardCanvasItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*
 }
 
 void BoardCanvasItem::wheelEvent(QWheelEvent* event) {
-    const double delta = event->angleDelta().y();
+    const double delta = event->angleDelta().y() != 0
+                             ? static_cast<double>(event->angleDelta().y())
+                             : static_cast<double>(event->pixelDelta().y()) * 2.0;
     if (std::abs(delta) < 1e-4) {
         event->ignore();
         return;
     }
-    const double nextZoom = std::clamp(m_vpZoom * (delta > 0.0 ? 1.12 : (1.0 / 1.12)), 0.1, 8.0);
+    // 兼容高精触控板与普通刻度滚轮：按 delta/120 指数比例缩放，消除触控板小步幅瞬缩极值
+    const double factor = std::pow(1.12, std::clamp(delta / 120.0, -4.0, 4.0));
+    const double nextZoom = std::clamp(m_vpZoom * factor, 0.1, 8.0);
     if (std::abs(nextZoom - m_vpZoom) >= 1e-6) {
         const QPointF cur = event->position();
         const double wx = (cur.x() - m_vpX) / m_vpZoom;

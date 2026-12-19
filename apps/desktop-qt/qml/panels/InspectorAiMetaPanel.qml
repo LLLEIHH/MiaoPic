@@ -166,8 +166,8 @@ ColumnLayout {
                 onClicked: LibraryController.setSearchQuery("MODEL=" + panelRoot.baseModel)
             }
             MPill { visible: panelRoot.sampler.length > 0; label: panelRoot.sampler }
-            MPill { visible: panelRoot.hasAiMeta && panelRoot.aiMeta.steps !== undefined && panelRoot.aiMeta.steps !== null; label: "Steps " + String(panelRoot.aiMeta.steps) }
-            MPill { visible: panelRoot.hasAiMeta && panelRoot.aiMeta.cfgScale !== undefined && panelRoot.aiMeta.cfgScale !== null; label: "CFG " + String(panelRoot.aiMeta.cfgScale) }
+            MPill { visible: panelRoot.hasAiMeta && panelRoot.aiMeta && panelRoot.aiMeta.steps !== undefined && panelRoot.aiMeta.steps !== null; label: (panelRoot.aiMeta && panelRoot.aiMeta.steps !== undefined && panelRoot.aiMeta.steps !== null) ? ("Steps " + String(panelRoot.aiMeta.steps)) : "" }
+            MPill { visible: panelRoot.hasAiMeta && panelRoot.aiMeta && panelRoot.aiMeta.cfgScale !== undefined && panelRoot.aiMeta.cfgScale !== null; label: (panelRoot.aiMeta && panelRoot.aiMeta.cfgScale !== undefined && panelRoot.aiMeta.cfgScale !== null) ? ("CFG " + String(panelRoot.aiMeta.cfgScale)) : "" }
             MPill { visible: panelRoot.seed.length > 0; label: "Seed " + panelRoot.seed }
         }
     }

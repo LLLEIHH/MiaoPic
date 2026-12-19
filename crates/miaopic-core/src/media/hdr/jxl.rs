@@ -231,13 +231,20 @@ pub fn decode_jxl_hdr(bytes: &[u8]) -> MiaoResult<Option<HdrLinearImage>> {
     let fb = render.image_all_channels();
     let channels = fb.channels();
     let buf = fb.buf();
-    if channels == 0 || buf.len() < pixel_count * channels {
-        return Err(MiaoError::DecodeFailed("JXL 像素缓冲长度不足".into()));
+    let is_gray = matches!(pix_fmt, PixelFormat::Gray | PixelFormat::Graya);
+    let min_channels = if is_gray { 1 } else { 3 };
+    if channels < min_channels || buf.len() < pixel_count.saturating_mul(channels) {
+        return Err(MiaoError::DecodeFailed(format!(
+            "JXL 像素缓冲长度或通道数不足（channels={channels}, min={min_channels}）"
+        )));
     }
 
-    let has_alpha = pix_fmt.has_alpha();
-    let is_gray = matches!(pix_fmt, PixelFormat::Gray | PixelFormat::Graya);
-    let alpha_idx = if is_gray { 1 } else { 3 };
+    let alpha_idx: Option<usize> = match pix_fmt {
+        PixelFormat::Graya => Some(1),
+        PixelFormat::Rgba => Some(3),
+        PixelFormat::Cmyka => Some(4),
+        _ => None,
+    };
 
     let mut rgba16f = vec![0u16; pixel_count * 4];
     if use_native_pq_hlg {
@@ -259,7 +266,9 @@ pub fn decode_jxl_hdr(bytes: &[u8]) -> MiaoResult<Option<HdrLinearImage>> {
                 } else {
                     [buf[s], buf[s + 1], buf[s + 2]]
                 };
-                let a = if has_alpha && alpha_idx < channels { buf[s + alpha_idx].clamp(0.0, 1.0) } else { 1.0 };
+                let a = alpha_idx
+                    .filter(|&idx| idx < channels)
+                    .map_or(1.0, |idx| buf[s + idx].clamp(0.0, 1.0));
                 let lin = linearize_transfer(rgb, cicp.transfer, cicp.primaries);
                 let mapped = if need_mat { mul_mat3(&mat, lin) } else { lin };
                 write_f16_rgba(dst, mapped, a);
@@ -281,7 +290,9 @@ pub fn decode_jxl_hdr(bytes: &[u8]) -> MiaoResult<Option<HdrLinearImage>> {
                 } else {
                     [buf[s] * scale, buf[s + 1] * scale, buf[s + 2] * scale]
                 };
-                let a = if has_alpha && alpha_idx < channels { buf[s + alpha_idx].clamp(0.0, 1.0) } else { 1.0 };
+                let a = alpha_idx
+                    .filter(|&idx| idx < channels)
+                    .map_or(1.0, |idx| buf[s + idx].clamp(0.0, 1.0));
                 write_f16_rgba(dst, rgb, a);
             }
         });

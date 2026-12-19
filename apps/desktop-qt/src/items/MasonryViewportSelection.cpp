@@ -102,6 +102,7 @@ void MasonryViewportItem::applySelectionSet(const QSet<int>& next, int primaryIn
 
     m_selectedIndices = next;
     m_selectedIndex = primaryIndex;
+    ++m_selectionVersion;
     if (primaryChanged) emit selectedIndexChanged();
     emit selectionChanged();
 }

@@ -35,10 +35,10 @@ Window {
     function syncHitTestRegions(): void {
         if (!boardWin.visible) return
         AppShellController.setBoardTitleBarHeight(titleBar.height)
-        const maxPos = maxBtn.mapToItem(winRoot, 0, 0)
-        AppShellController.setBoardMaximizeButtonRect(maxPos.x, maxPos.y, maxBtn.width, maxBtn.height)
+        const maxPos = captionButtons.maxButton.mapToItem(winRoot, 0, 0)
+        AppShellController.setBoardMaximizeButtonRect(maxPos.x, maxPos.y, captionButtons.maxButton.width, captionButtons.maxButton.height)
 
-        const items = [switcherBtn, rightControls, minBtn, closeBtn]
+        const items = [switcherBtn, rightControls, captionButtons.minButton, captionButtons.closeButton]
         const rects = []
         for (let i = 0; i < items.length; ++i) {
             const it = items[i]
@@ -56,26 +56,6 @@ Window {
         if (detachedBoardView.dismissFloatingPopovers()) return
         if (BoardController.selectedCount > 0) { BoardController.clearSelection(); return }
         if (detachedBoardView.drawerOpen) { detachedBoardView.drawerOpen = false; return }
-    }
-
-    component WinCaptionBtn: Rectangle {
-        id: capBtn
-        property string iconName: ""
-        property bool danger: false
-        property bool externalHover: false
-        signal triggered()
-
-        readonly property bool isHot: capBtn.externalHover || capMouse.containsMouse
-
-        width: 30; height: 28; radius: Theme.radiusSm
-        color: capBtn.isHot ? (capBtn.danger ? Theme.closeHover : (capMouse.pressed ? Theme.bgPressed : Theme.bgHover)) : "transparent"
-        Behavior on color { ColorAnimation { duration: 90 } }
-
-        MIcon {
-            anchors.centerIn: parent; name: capBtn.iconName; size: 13
-            color: capBtn.isHot ? (capBtn.danger ? Theme.textOnAccent : Theme.textPrimary) : Theme.textSecondary
-        }
-        MouseArea { id: capMouse; anchors.fill: parent; hoverEnabled: true; onClicked: capBtn.triggered() }
     }
 
     minimumWidth: 640
@@ -162,32 +142,18 @@ Window {
         }
     }
 
-    // ---- 独立白板窗口作用域快捷键（复用 ShortcutRegistry 单一真相源） ----
-    Shortcut { sequence: ShortcutRegistry.seqBoardUndo; context: Qt.WindowShortcut; enabled: boardWin.boardOk; onActivated: BoardController.undo() }
-    Shortcut { sequence: ShortcutRegistry.seqBoardRedo; context: Qt.WindowShortcut; enabled: boardWin.boardOk; onActivated: BoardController.redo() }
-    Shortcut { sequence: ShortcutRegistry.seqBoardRedoAlt; context: Qt.WindowShortcut; enabled: boardWin.boardOk; onActivated: BoardController.redo() }
-    Shortcut { sequence: ShortcutRegistry.seqCopyBitmap; context: Qt.WindowShortcut; enabled: boardWin.boardOk; onActivated: detachedBoardView.handleBoardAction("copy") }
-    Shortcut { sequence: ShortcutRegistry.seqPasteImport; context: Qt.WindowShortcut; enabled: boardWin.boardOk; onActivated: detachedBoardView.handleBoardAction("paste") }
-    Shortcut { sequence: ShortcutRegistry.seqSelectAll; context: Qt.WindowShortcut; enabled: boardWin.boardOk; onActivated: detachedBoardView.handleBoardAction("selectAll") }
-    Shortcut { sequence: ShortcutRegistry.seqDelete; context: Qt.WindowShortcut; enabled: boardWin.boardOk && !LibraryController.readOnly; onActivated: BoardController.deleteSelectedNodes() }
-    Shortcut { sequence: ShortcutRegistry.seqRename; context: Qt.WindowShortcut; enabled: boardWin.boardOk && !LibraryController.readOnly; onActivated: detachedBoardView.handleBoardAction("editFrame") }
-    Shortcut { sequence: ShortcutRegistry.seqBoardClone; context: Qt.WindowShortcut; enabled: boardWin.boardOk && !LibraryController.readOnly; onActivated: detachedBoardView.handleBoardAction("clone") }
-    Shortcut { sequence: ShortcutRegistry.seqBoardWrapFrame; context: Qt.WindowShortcut; enabled: boardWin.boardOk && !LibraryController.readOnly; onActivated: detachedBoardView.handleBoardAction("wrapFrame") }
-    Shortcut { sequence: ShortcutRegistry.seqBoardUngroupFrame; context: Qt.WindowShortcut; enabled: boardWin.boardOk && !LibraryController.readOnly; onActivated: detachedBoardView.handleBoardAction("ungroupFrame") }
-    Shortcut { sequence: ShortcutRegistry.seqBoardToggleLock; context: Qt.WindowShortcut; enabled: boardWin.boardOk && !LibraryController.readOnly; onActivated: detachedBoardView.handleBoardAction("toggleLock") }
-    Shortcut { sequence: ShortcutRegistry.seqBoardLayerUp; context: Qt.WindowShortcut; enabled: boardWin.boardOk && BoardController.selectedCount > 0 && !LibraryController.readOnly; onActivated: detachedBoardView.handleBoardAction("layerUp") }
-    Shortcut { sequence: ShortcutRegistry.seqBoardLayerDown; context: Qt.WindowShortcut; enabled: boardWin.boardOk && BoardController.selectedCount > 0 && !LibraryController.readOnly; onActivated: detachedBoardView.handleBoardAction("layerDown") }
-    Shortcut { sequence: ShortcutRegistry.seqBoardEditText; context: Qt.WindowShortcut; enabled: boardWin.boardOk && BoardController.hasSelectedTextNode && !LibraryController.readOnly; onActivated: detachedBoardView.handleBoardAction("editText") }
-    Shortcut { sequence: ShortcutRegistry.seqBoardNewText; context: Qt.WindowShortcut; enabled: boardWin.boardOk && !LibraryController.readOnly; onActivated: detachedBoardView.handleBoardAction("newText") }
-    Shortcut { sequence: ShortcutRegistry.seqBoardNewFrame; context: Qt.WindowShortcut; enabled: boardWin.boardOk && !LibraryController.readOnly; onActivated: detachedBoardView.handleBoardAction("newFrame") }
-    Shortcut { sequence: ShortcutRegistry.seqBoardFlipH; context: Qt.WindowShortcut; enabled: boardWin.boardOk && BoardController.selectedCount > 0 && !LibraryController.readOnly; onActivated: detachedBoardView.handleBoardAction("flipH") }
-    Shortcut { sequence: ShortcutRegistry.seqBoardFitAll; context: Qt.WindowShortcut; enabled: boardWin.boardOk; onActivated: detachedBoardView.handleBoardAction("fitAll") }
-    Shortcut { sequence: ShortcutRegistry.seqBoardZoom100; context: Qt.WindowShortcut; enabled: boardWin.boardOk; onActivated: detachedBoardView.handleBoardAction("zoom100") }
-    Shortcut { sequence: ShortcutRegistry.seqBoardAutoArrangeCompact; context: Qt.WindowShortcut; enabled: boardWin.boardOk && BoardController.selectedCount >= 2 && !LibraryController.readOnly; onActivated: detachedBoardView.handleBoardAction("arrangeCompact") }
+    // ---- 独立白板窗口作用域快捷键（复用 BoardShortcuts 单一真相源） ----
+    BoardShortcuts {
+        boardOk: boardWin.boardOk
+        shortcutContext: Qt.WindowShortcut
+        includeStandaloneEditShortcuts: true
+        onBoardAction: (act) => detachedBoardView.handleBoardAction(act)
+    }
     Shortcut { sequence: ShortcutRegistry.seqEscape; context: Qt.WindowShortcut; enabled: !AppShellController.shortcutRecording; onActivated: boardWin.handleBoardEscape() }
 
     Item {
         id: winRoot
+        objectName: "shellBackdropRoot"
         anchors.fill: parent
         focus: true
 
@@ -321,18 +287,18 @@ Window {
 
                 Rectangle { Layout.alignment: Qt.AlignVCenter; implicitWidth: 1; implicitHeight: 16; color: Theme.borderSubtle }
 
-                // Windows 11 无边框矢量窗控三键
-                Row {
+                // Windows 11 无边框矢量窗控三键（共享组件）
+                WindowCaptionButtons {
+                    id: captionButtons
                     Layout.alignment: Qt.AlignVCenter
-                    spacing: 2
-                    WinCaptionBtn { id: minBtn; iconName: "win-min"; onTriggered: AppShellController.minimizeBoardWindow() }
-                    WinCaptionBtn {
-                        id: maxBtn
-                        iconName: AppShellController.boardWindowMaximized ? "win-restore" : "win-max"
-                        externalHover: AppShellController.boardWindowMaxHovered
-                        onTriggered: AppShellController.toggleMaximizeBoardWindow()
-                    }
-                    WinCaptionBtn { id: closeBtn; iconName: "close"; danger: true; onTriggered: AppShellController.closeBoardWindow() }
+                    buttonWidth: 30
+                    buttonHeight: 28
+                    iconSize: 13
+                    maximized: AppShellController.boardWindowMaximized
+                    maxHovered: AppShellController.boardWindowMaxHovered
+                    onMinimizeRequested: AppShellController.minimizeBoardWindow()
+                    onToggleMaximizeRequested: AppShellController.toggleMaximizeBoardWindow()
+                    onCloseRequested: AppShellController.closeBoardWindow()
                 }
             }
         }

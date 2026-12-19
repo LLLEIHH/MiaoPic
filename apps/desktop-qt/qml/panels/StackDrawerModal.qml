@@ -72,8 +72,8 @@ MModal {
                 text: "并排对比"; compact: true
                 onClicked: {
                     const ids = drawerModal.compareTopIds()
-                    AiMcpController.closeStackDrawer()
                     drawerModal.requestCompare(ids)
+                    AiMcpController.closeStackDrawer()
                 }
             }
             MButton {
@@ -151,8 +151,9 @@ MModal {
                             MButton {
                                 text: "定位"; compact: true; variant: "ghost"
                                 onClicked: {
+                                    const targetId = mWrap.itemId
+                                    drawerModal.requestLocateAsset(targetId)
                                     AiMcpController.closeStackDrawer()
-                                    drawerModal.requestLocateAsset(mWrap.itemId)
                                 }
                             }
                             Item { Layout.fillWidth: true }

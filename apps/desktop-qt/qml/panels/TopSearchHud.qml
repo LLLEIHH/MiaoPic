@@ -61,10 +61,10 @@ Item {
     function syncHitTestRegions(): void {
         if (!hudRoot.windowRoot) return
         AppShellController.setTitleBarHeight(hudRoot.y + hudRoot.height + 4)
-        const maxPos = maxBtn.mapToItem(hudRoot.windowRoot, 0, 0)
-        AppShellController.setMaximizeButtonRect(maxPos.x, maxPos.y, maxBtn.width, maxBtn.height)
+        const maxPos = captionButtons.maxButton.mapToItem(hudRoot.windowRoot, 0, 0)
+        AppShellController.setMaximizeButtonRect(maxPos.x, maxPos.y, captionButtons.maxButton.width, captionButtons.maxButton.height)
 
-        const items = [leftGroup, omniBar, rightTools, minBtn, closeBtn]
+        const items = [leftGroup, omniBar, rightTools, captionButtons.minButton, captionButtons.closeButton]
         const rects = [{ x: 0, y: 0, w: Theme.railWidth + (AppShellController.sidebarCollapsed ? 0 : AppShellController.sidebarWidth), h: hudRoot.y + hudRoot.height + 4 }]
         for (let i = 0; i < items.length; ++i) {
             const it = items[i]
@@ -110,25 +110,6 @@ Item {
         }
         MouseArea { id: chipMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: chipBtn.triggered() }
         MTooltip { visible: chipMouse.containsMouse; text: chipBtn.tip }
-    }
-
-    component WinCaptionBtn: Rectangle {
-        id: capBtn
-        property string iconName: ""
-        property bool danger: false
-        property bool externalHover: false
-        signal triggered()
-        readonly property bool isHot: capBtn.externalHover || capMouse.containsMouse
-
-        width: 32; height: 30; radius: Theme.radiusSm
-        color: capBtn.isHot ? (capBtn.danger ? Theme.closeHover : (capMouse.pressed ? Theme.bgPressed : Theme.bgHover)) : "transparent"
-        Behavior on color { ColorAnimation { duration: 90 } }
-
-        MIcon {
-            anchors.centerIn: parent; name: capBtn.iconName; size: 14
-            color: capBtn.isHot ? (capBtn.danger ? Theme.textOnAccent : Theme.textPrimary) : Theme.textSecondary
-        }
-        MouseArea { id: capMouse; anchors.fill: parent; hoverEnabled: true; onClicked: capBtn.triggered() }
     }
 
     implicitHeight: Theme.topHudHeight
@@ -231,12 +212,17 @@ Item {
 
         Rectangle { implicitWidth: 1; implicitHeight: 18; color: Theme.borderSubtle }
 
-        // 无边框 Windows 11 矢量窗控三键
-        Row {
-            spacing: 2
-            WinCaptionBtn { id: minBtn; iconName: "win-min"; onTriggered: AppShellController.minimizeWindow() }
-            WinCaptionBtn { id: maxBtn; iconName: AppShellController.windowMaximized ? "win-restore" : "win-max"; externalHover: AppShellController.maxButtonHovered; onTriggered: AppShellController.toggleMaximizeWindow() }
-            WinCaptionBtn { id: closeBtn; iconName: "close"; danger: true; onTriggered: AppShellController.closeWindow() }
+        // 无边框 Windows 11 矢量窗控三键（共享组件）
+        WindowCaptionButtons {
+            id: captionButtons
+            buttonWidth: 32
+            buttonHeight: 30
+            iconSize: 14
+            maximized: AppShellController.windowMaximized
+            maxHovered: AppShellController.maxButtonHovered
+            onMinimizeRequested: AppShellController.minimizeWindow()
+            onToggleMaximizeRequested: AppShellController.toggleMaximizeWindow()
+            onCloseRequested: AppShellController.closeWindow()
         }
     }
 }

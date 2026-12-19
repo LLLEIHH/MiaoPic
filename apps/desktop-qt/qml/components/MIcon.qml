@@ -13,7 +13,11 @@ Item {
     property string name: ""
     property int size: 16
     property color color: Theme.textSecondary
-    readonly property real effectiveDpr: AppShellController.windowDpr > 0.25 ? AppShellController.windowDpr : 1.5
+    readonly property var hostWindow: iconRoot.Window.window
+    // 优先取当前宿主窗口的真实 DPR，修复多屏混合缩放下独立白板窗/置顶预览窗图标发虚
+    readonly property real effectiveDpr: (hostWindow && hostWindow.devicePixelRatio > 0.25)
+        ? hostWindow.devicePixelRatio
+        : (AppShellController.windowDpr > 0.25 ? AppShellController.windowDpr : 1.5)
     readonly property int physSize: Math.max(8, Math.round(Math.max(8, iconRoot.size) * iconRoot.effectiveDpr))
     readonly property real snappedLogicalSize: iconRoot.physSize / iconRoot.effectiveDpr
 
@@ -25,7 +29,6 @@ Item {
         return (targetDp * 24.0 / sz).toFixed(2)
     }
 
-    readonly property var hostWindow: iconRoot.Window.window
     readonly property real vpHalfW: hostWindow ? (Math.round(hostWindow.width * iconRoot.effectiveDpr) * 0.5) : 0
     readonly property real vpHalfH: hostWindow ? (Math.round(hostWindow.height * iconRoot.effectiveDpr) * 0.5) : 0
     readonly property real stemBoost: iconRoot.effectiveDpr <= 1.05 ? 0.20 : (iconRoot.effectiveDpr < 1.95 ? 0.14 : 0.08)

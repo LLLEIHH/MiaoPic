@@ -11,6 +11,7 @@ use miaopic_core::db::stacks::{self, StackKind};
 use miaopic_core::ingest_meta;
 
 use crate::ai_mcp_ops::emit_qt_event;
+use crate::clipboard_import::effective_read_only;
 use crate::error::{MiaoFfiErrorCode, MiaoFfiResult};
 use crate::ffi_util::json_ok;
 
@@ -21,7 +22,7 @@ pub fn rescan_ai_metadata_sync(
     asset_ids_json: Option<&str>,
     limit: usize,
 ) -> MiaoFfiResult {
-    if read_only {
+    if effective_read_only(db_path, read_only) {
         return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, "只读素材库禁止写入 AI 元数据");
     }
     let ids: Option<Vec<String>> = match asset_ids_json.map(str::trim).filter(|s| !s.is_empty()) {
@@ -59,7 +60,7 @@ pub fn set_provenance_sync(
     asset_id: &str,
     provenance_type: &str,
 ) -> MiaoFfiResult {
-    if read_only {
+    if effective_read_only(db_path, read_only) {
         return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, "只读素材库禁止修改版权来源");
     }
     let prov = match ProvenanceType::parse(provenance_type) {
@@ -113,7 +114,7 @@ struct StackMutatePayload {
 
 /// 执行素材叠变更（`create` / `add` / `remove` / `dissolve` / `set_cover`）。
 pub fn stack_mutate_sync(db_path: &Path, read_only: bool, payload_json: &str) -> MiaoFfiResult {
-    if read_only {
+    if effective_read_only(db_path, read_only) {
         return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, "只读素材库禁止修改素材叠");
     }
     let p: StackMutatePayload = match serde_json::from_str(payload_json) {

@@ -233,7 +233,7 @@ pub fn update_meta(
     }
 
     let now = now_ms();
-    let tx = conn.transaction()?;
+    let tx = conn.savepoint()?;
 
     // 1) rating / note / source_url / updated_at 动态 SET
     let mut sets: Vec<String> = Vec::new();
@@ -279,7 +279,7 @@ pub fn update_meta(
 }
 
 fn apply_tags(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     asset_ids: &[String],
     patch: &AssetMetaPatch,
     now: i64,

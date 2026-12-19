@@ -79,9 +79,39 @@ pub(crate) fn find_jpeg_eoi(bytes: &[u8], strict_markers: bool) -> Option<usize>
         let marker = bytes[pos];
         pos += 1;
         if marker == 0xDA {
-            return (pos..bytes.len().saturating_sub(1))
-                .find(|&i| bytes[i] == 0xFF && bytes[i + 1] == 0xD9)
-                .map(|i| i + 2);
+            // 先跳过 SOS 段头，再严格按 JPEG 字节填充规则扫描熵编码数据，
+            // 正确跨越渐进式 JPEG 中的多个 SOS 扫描段及 RSTn 标记，直达真实 EOI (FF D9)
+            if pos + 2 > bytes.len() {
+                return None;
+            }
+            let sos_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+            if sos_len < 2 || pos + sos_len > bytes.len() {
+                return None;
+            }
+            pos += sos_len;
+            while pos + 1 < bytes.len() {
+                if bytes[pos] != 0xFF {
+                    pos += 1;
+                    continue;
+                }
+                let mut m = pos + 1;
+                while m < bytes.len() && bytes[m] == 0xFF {
+                    m += 1;
+                }
+                if m >= bytes.len() {
+                    return None;
+                }
+                let next = bytes[m];
+                if next == 0x00 || (0xD0..=0xD7).contains(&next) {
+                    // 0xFF 0x00 字节填充或重启标记，仍在当前扫描段内
+                    pos = m + 1;
+                    continue;
+                }
+                // 到达后续真实标记（如 EOI 0xD9 或渐进式下一扫描的 DHT/SOS），交回外层循环解析
+                pos = m - 1;
+                break;
+            }
+            continue;
         }
         if marker == 0xD9 {
             return Some(pos);

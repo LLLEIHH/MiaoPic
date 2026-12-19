@@ -369,6 +369,9 @@ public:
     void cancelAllPreviews() noexcept {
         if (m_state) m_state->cancelAllPreviews();
     }
+    void markDestroyed() noexcept {
+        if (m_state) m_state->markDestroyed();
+    }
 
     [[nodiscard]] static QString normalizeImageId(const QString& rawId);
 

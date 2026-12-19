@@ -131,13 +131,6 @@ pub(crate) fn folder_set_color_sync(db_path: &Path, folder_id: &str, color: Opti
     })
 }
 
-pub(crate) fn folder_move_sync(db_path: &Path, folder_id: &str, new_parent_id: Option<&str>) -> MiaoFfiResult {
-    rw_json_op(db_path, |db| {
-        folders::move_to(db.conn_mut(), folder_id, new_parent_id)?;
-        Ok(json!({ "id": folder_id, "parentId": new_parent_id }))
-    })
-}
-
 pub(crate) fn folder_delete_sync(db_path: &Path, folder_id: &str) -> MiaoFfiResult {
     rw_json_op(db_path, |db| {
         folders::delete(db.conn(), folder_id)?;

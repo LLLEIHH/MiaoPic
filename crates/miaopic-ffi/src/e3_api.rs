@@ -106,22 +106,6 @@ pub unsafe extern "C" fn miaopic_e3_resolve_suggested_tag_async(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn miaopic_e3_get_taxonomy_policy_async(
-    handle: *const MiaoEngineHandle,
-    request_id: u64,
-    db_path: *const c_char,
-    callback: MiaoFfiAsyncCallback,
-    user_data: *mut c_void,
-) -> MiaoFfiResult {
-    ffi_try(|| {
-        let db = req_path(db_path, "db_path")?;
-        Ok(dispatch_blocking_async(handle, request_id, callback, user_data, move || {
-            e3_ops::e3_get_taxonomy_policy_sync(&db)
-        }))
-    })
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn miaopic_e3_set_taxonomy_policy_async(
     handle: *const MiaoEngineHandle,
     request_id: u64,

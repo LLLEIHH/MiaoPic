@@ -107,6 +107,8 @@ void MediaLabController::setFastScrolling(bool fast) {
 
 void MediaLabController::shutdown() {
     m_shuttingDown.store(true, std::memory_order_release);
+    // 立即失活注册表共享内核，阻断退出阶段 QML 析构触发的新缩略图/预览请求复活 ThumbEngine
+    m_registry.markDestroyed();
     m_pregenPollTimer.stop();
     m_rustEventHandle.invalidate();
     (void)FfiCallResult::takeRaw(miaopic_thumb_set_upgrade_callback(nullptr, nullptr));
@@ -152,7 +154,6 @@ void MediaLabController::applyThumbCacheStatsPayload(const QJsonObject& obj) {
     const double nextDiskUsedMb = mb("totalBytes");
     const double nextMemUsedMb = mb("memoryBytes");
     const double nextMemBudgetMb = mb("memoryBudgetBytes");
-    const int nextWorkerCount = iv("workerCount", 2);
     const int nasHydrated = iv("nasHydrated"), nasUploaded = iv("nasUploaded");
     const bool prewarmActive = bv("prewarmActive");
     const int prewarmDone = iv("prewarmDone"), prewarmTotal = iv("prewarmTotal");
@@ -245,12 +246,23 @@ void MediaLabController::clearThumbCache() {
 }
 
 void MediaLabController::trimMemory(int targetMb) {
-    m_registry.clearPreviewCache();
-    if (m_cacheDir.isEmpty()) return;
+    if (targetMb <= 0) {
+        m_registry.clearPreviewCache();
+    }
+    if (m_cacheDir.isEmpty() || m_shuttingDown.load(std::memory_order_acquire)) return;
     const uint64_t targetBytes = static_cast<uint64_t>(std::max(0, targetMb)) * 1024ULL * 1024ULL;
-    (void)FfiCallResult::takeRaw(
-        miaopic_thumb_trim_memory(m_cacheDir.toUtf8().constData(), targetBytes));
-    refreshThumbCacheStats();
+    // 将 Rust 缩略图内存回收移出 GUI 主线程异步执行，杜绝失焦/切窗触发主线程阻塞（B#12）
+    UiAsync::runOnPool(
+        &m_pool, this,
+        [cacheDir = m_cacheDir, targetBytes]() {
+            (void)FfiCallResult::takeRaw(
+                miaopic_thumb_trim_memory(cacheDir.toUtf8().constData(), targetBytes));
+        },
+        [this]() {
+            if (!m_shuttingDown.load(std::memory_order_acquire)) {
+                refreshThumbCacheStats();
+            }
+        });
 }
 
 void MediaLabController::onRustThumbEventStatic(const char* eventType, const char* payloadJson,

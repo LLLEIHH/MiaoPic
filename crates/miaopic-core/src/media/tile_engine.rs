@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use parking_lot::Mutex;
@@ -67,9 +67,14 @@ struct CachedTileSession {
     icc: Option<Vec<u8>>,
 }
 
-fn tile_session_cache() -> &'static Mutex<Option<CachedTileSession>> {
-    static CACHE: OnceLock<Mutex<Option<CachedTileSession>>> = OnceLock::new();
+fn tile_session_cache() -> &'static Mutex<Option<Arc<CachedTileSession>>> {
+    static CACHE: OnceLock<Mutex<Option<Arc<CachedTileSession>>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn tile_session_load_lock() -> &'static Mutex<()> {
+    static LOAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOAD_LOCK.get_or_init(|| Mutex::new(()))
 }
 
 /// 释放虚拟瓦片单槽源图会话缓存（关闭 Lightbox 或切换图片时调用）。
@@ -207,13 +212,15 @@ pub fn decode_tile_file(
     let ts = if tile_size == 0 { DEFAULT_TILE_SIZE } else { tile_size.clamp(256, 4096) };
     let (mtime_ns, file_len) = file_stamp(path)?;
 
-    {
+    // 先无锁克隆 Arc<CachedTileSession> 命中，避免持锁裁剪阻塞并行瓦片请求
+    if let Some(hit) = {
         let guard = tile_session_cache().lock();
-        if let Some(hit) =
-            guard.as_ref().filter(|s| s.path == path && s.mtime_ns == mtime_ns && s.file_len == file_len)
-        {
-            return crop_session_tile(hit, tile_x, tile_y, ts);
-        }
+        guard
+            .as_ref()
+            .filter(|s| s.path == path && s.mtime_ns == mtime_ns && s.file_len == file_len)
+            .cloned()
+    } {
+        return crop_session_tile(&hit, tile_x, tile_y, ts);
     }
 
     let (nw, nh, fmt) = probe_file_dimensions(path)?;
@@ -250,10 +257,25 @@ pub fn decode_tile_file(
         )));
     }
 
-    let session = load_tile_session(path, fmt, mtime_ns, file_len, cancel)?;
-    let tile = crop_session_tile(&session, tile_x, tile_y, ts)?;
-    *tile_session_cache().lock() = Some(session);
-    Ok(tile)
+    // 单飞串行加载会话：防止 8 路并发瓦片同时整图解码 100MP 原图引发内存尖刺
+    let session = {
+        let _load_guard = tile_session_load_lock().lock();
+        if let Some(hit) = {
+            let guard = tile_session_cache().lock();
+            guard
+                .as_ref()
+                .filter(|s| s.path == path && s.mtime_ns == mtime_ns && s.file_len == file_len)
+                .cloned()
+        } {
+            hit
+        } else {
+            check_cancelled_msg(cancel, CANCEL_MSG)?;
+            let loaded = Arc::new(load_tile_session(path, fmt, mtime_ns, file_len, cancel)?);
+            *tile_session_cache().lock() = Some(Arc::clone(&loaded));
+            loaded
+        }
+    };
+    crop_session_tile(&session, tile_x, tile_y, ts)
 }
 
 fn crop_session_tile(s: &CachedTileSession, tile_x: u32, tile_y: u32, ts: u32) -> MiaoResult<DecodedTile> {

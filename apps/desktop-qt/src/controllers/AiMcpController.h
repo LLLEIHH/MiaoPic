@@ -5,8 +5,12 @@
 #include <QQmlEngine>
 #include <QString>
 #include <QStringList>
+#include <QTimer>
 #include <QVariantList>
 #include <QVariantMap>
+
+#include <atomic>
+#include <cstdint>
 
 #include "controllers/ControllerCommon.h"
 
@@ -156,7 +160,6 @@ public:
     Q_INVOKABLE void refreshChatSessions();
     Q_INVOKABLE void createChatSession(const QString& title = QString());
     Q_INVOKABLE void selectChatSession(const QString& sessionId);
-    Q_INVOKABLE void deleteChatSession(const QString& sessionId);
     Q_INVOKABLE void sendChatMessage(const QString& text, bool attachImages = false);
     Q_INVOKABLE void runVisionBatch(const QString& mode, const QStringList& assetIds);
     Q_INVOKABLE void buildSemanticIndex(const QStringList& assetIds = QStringList());
@@ -182,7 +185,6 @@ public:
 
     // E1 方法：素材叠放抽屉、版权溯源设置与 AI/C2PA 后台补扫
     Q_INVOKABLE void openStackDrawer(const QString& stackId);
-    Q_INVOKABLE void openStackDrawerForAsset(const QString& assetId);
     Q_INVOKABLE void closeStackDrawer();
     Q_INVOKABLE void createStack(const QStringList& assetIds, const QString& title = QString());
     Q_INVOKABLE void dissolveStack(const QString& stackId);
@@ -355,18 +357,34 @@ signals:
     void watchInboxesChanged();
 
 private:
-    static void onRustEvent(const char* eventType, const char* payloadJson, void* userData);
+    static void onRustEvent(const char* eventType, const char* payloadJson,
+                            void* userData) noexcept;
     void handleRustEventOnGuiThread(const QString& eventType, const QByteArray& payloadUtf8);
     void applyLoadedPayload(const QJsonObject& obj);
     void persistCurrentConfig();
-    void pushUiContextToRust();
+    void scheduleUiContextSync(bool forceImmediate = false);
+    void pushUiContextToRust(bool synchronous = false);
     void showToast(const QString& message, const QString& tone = QStringLiteral("info"));
+    [[nodiscard]] uint64_t currentLibraryEpoch() const noexcept;
+    void resetLibraryScopedState();
+
+    template <typename FfiFn, typename ReplyFn, typename... Args>
+    FfiCallResult dispatchForLibrary(EngineHandle& engine, BridgeDispatcher& dispatcher,
+                                     AiMcpController* receiver, FfiFn ffiFn, ReplyFn&& onReply,
+                                     Args&&... args) {
+        const uint64_t expectedEpoch = currentLibraryEpoch();
+        return FfiAsync::dispatchGuarded(
+            engine, dispatcher, receiver, ffiFn,
+            [this, expectedEpoch]() { return currentLibraryEpoch() == expectedEpoch; },
+            std::forward<ReplyFn>(onReply), std::forward<Args>(args)...);
+    }
 
     EngineController* m_engine = nullptr;
     LibraryController* m_library = nullptr;
     OrganizeController* m_organize = nullptr;
     BoardController* m_board = nullptr;
     AppShellController* m_shell = nullptr;
+    SafeEventHandle m_rustEventHandle;
 
     QString m_configDir;
     QString m_mcpBridgePath;
@@ -395,6 +413,13 @@ private:
 
     QString m_activeView = QStringLiteral("gallery");
     QStringList m_selectedAssetIds;
+    QTimer m_uiContextSyncTimer;
+    QTimer m_lazyLibraryRefreshTimer;
+    std::shared_ptr<std::atomic<uint64_t>> m_uiContextSeq =
+        std::make_shared<std::atomic<uint64_t>>(0);
+    QString m_lastSyncedLibKey;
+    uint64_t m_lastRefreshedLibEpoch = 0;
+    QString m_lastRefreshedDbPath;
     bool m_autoStartApplied = false;
 
     bool m_chatSidebarOpen = false;

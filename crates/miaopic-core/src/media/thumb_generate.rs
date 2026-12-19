@@ -129,11 +129,31 @@ fn try_reuse_existing_bucket_thumb(
         return Ok(None);
     };
     check_cancelled(cancel)?;
-    let Ok(decoded_webp) = decode::decode_webp_fast(&existing_webp) else {
-        return Ok(None);
+    // 缓存命中优先利用 WebP 头尺寸 + libwebp 解码期直接缩放，消除整解后再二次缩放（B#11）
+    let (disk_w, disk_h, display_img) = if let Some((dw, dh)) = super::router::webp_dimensions(&existing_webp) {
+        let long_edge = dw.max(dh);
+        if requested_edge > 0 && long_edge > requested_edge && (dw > 0 && dh > 0) {
+            let scale = f64::from(requested_edge) / f64::from(long_edge);
+            let tw = ((f64::from(dw) * scale).round() as u32).max(1);
+            let th = ((f64::from(dh) * scale).round() as u32).max(1);
+            let Ok(scaled) = decode::decode_webp_scaled(&existing_webp, tw, th) else {
+                return Ok(None);
+            };
+            (dw, dh, scaled)
+        } else {
+            let Ok(decoded_webp) = decode::decode_webp_fast(&existing_webp) else {
+                return Ok(None);
+            };
+            (dw, dh, decoded_webp)
+        }
+    } else {
+        let Ok(decoded_webp) = decode::decode_webp_fast(&existing_webp) else {
+            return Ok(None);
+        };
+        let (dw, dh) = (decoded_webp.width, decoded_webp.height);
+        let img = downscale_if_requested(decoded_webp, requested_edge, tier)?;
+        (dw, dh, img)
     };
-    let (disk_w, disk_h) = (decoded_webp.width, decoded_webp.height);
-    let display_img = downscale_if_requested(decoded_webp, requested_edge, tier)?;
     let pixels = pack_premultiplied(
         display_img,
         disk_w,
@@ -263,7 +283,19 @@ pub(crate) fn generate_bucket_thumb_core(
         );
     }
 
-    // 3) 其余所有格式：单次 fs::read 读入内存后直接对内存切片做 BLAKE3（零额外读盘，且彻底防止过时 known_hash 污染缓存）
+    // 3) 其余所有格式：先 64KB 头预检防渐进 JPEG 炸弹并向全局内存预算申请配额，再单次 fs::read + BLAKE3（B#11）
+    check_cancelled(cancel)?;
+    let precheck_permit = if let Ok(pre) = super::mem_budget::precheck_image_header_64k(source) {
+        if pre.is_progressive_jpeg_bomb() {
+            return Err(MiaoError::DecodeFailed(format!(
+                "已拦截畸形超大 Progressive JPEG（{}×{}），禁止全量 DCT 系数分配",
+                pre.width, pre.height
+            )));
+        }
+        Some(super::mem_budget::global_transcode_budget().acquire(pre.estimated_decode_bytes))
+    } else {
+        None
+    };
     check_cancelled(cancel)?;
     let bytes = std::fs::read(source)?;
     if bytes.is_empty() {
@@ -382,11 +414,12 @@ pub(crate) fn generate_bucket_thumb_core(
         );
     }
 
-    let svg_hint = fmt.is_vector().then_some(bucket);
-    let (decoded, nat_w, nat_h, deferred_icc) = decode::decode_raw_with_icc(fmt, &bytes, tier, svg_hint)?;
+    let edge_hint = Some(bucket);
+    let (decoded, nat_w, nat_h, deferred_icc) = decode::decode_raw_with_icc(fmt, &bytes, tier, edge_hint)?;
 
     let (color_mode, bit_depth, _, _) = color_meta(fmt, &bytes, hdr_meta.as_ref());
     drop(bytes);
+    drop(precheck_permit);
 
     persist_decoded_to_bucket(
         fmt, decoded, nat_w, nat_h, bit_depth, color_mode, deferred_icc, cache, source_hash, bucket,
@@ -577,10 +610,23 @@ pub(crate) fn decode_cached_webp_to_pixels(
     cancel: &AtomicBool,
 ) -> MiaoResult<Arc<CachedThumbPixels>> {
     check_cancelled(cancel)?;
-    let decoded = decode::decode_webp_fast(webp_bytes)?;
-    let (w, h) = (decoded.width, decoded.height);
-    check_cancelled(cancel)?;
-    let display_img = downscale_if_requested(decoded, requested_edge, tier)?;
+    // 缓存 WebP 命中直接按 requested_edge 在 libwebp 解码期缩放，省去整解 + fast_image_resize 二次缩放（B#11）
+    let (w, h, display_img) = if let Some((dw, dh)) = super::router::webp_dimensions(webp_bytes) {
+        let long_edge = dw.max(dh);
+        if requested_edge > 0 && long_edge > requested_edge && dw > 0 && dh > 0 {
+            let scale = f64::from(requested_edge) / f64::from(long_edge);
+            let tw = ((f64::from(dw) * scale).round() as u32).max(1);
+            let th = ((f64::from(dh) * scale).round() as u32).max(1);
+            (dw, dh, decode::decode_webp_scaled(webp_bytes, tw, th)?)
+        } else {
+            (dw, dh, decode::decode_webp_fast(webp_bytes)?)
+        }
+    } else {
+        let decoded = decode::decode_webp_fast(webp_bytes)?;
+        let (dw, dh) = (decoded.width, decoded.height);
+        check_cancelled(cancel)?;
+        (dw, dh, downscale_if_requested(decoded, requested_edge, tier)?)
+    };
     pack_premultiplied(
         display_img, w, h, 8, "RGB".into(), source_hash, cache_path, bucket, tier, is_cropped, file_mtime_ns,
     )

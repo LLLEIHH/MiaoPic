@@ -279,13 +279,12 @@ fn jxr_orientation_to_exif(jxr_orient: u32) -> u16 {
 
 #[cfg(windows)]
 fn jxr_needs_orient(w: u32, h: u32, info: &JxrHeaderInfo, exif_orient: u16) -> bool {
-    if !matches!(exif_orient, 2..=8) {
+    // Windows WIC 内置 JPEG XR 编解码器默认已自动应用 TRANSFORMATION(0xBC02)；
+    // 仅当 90°/270° 方向且非方形图输出尺寸未交换时才补做软件旋转，杜绝 180°/镜像/方形图二次翻转。
+    if !matches!(exif_orient, 5..=8) {
         return false;
     }
-    if matches!(exif_orient, 5..=8) && info.width != info.height && w == info.height && h == info.width {
-        return false;
-    }
-    true
+    info.width > 0 && info.height > 0 && info.width != info.height && w == info.width && h == info.height
 }
 
 /// 解码 JPEG XR 为线性 scRGB `RGBA16F`（单遍缩放 + 打包，免除额外 `Vec<f32>` 复制）。

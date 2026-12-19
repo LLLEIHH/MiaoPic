@@ -92,7 +92,10 @@ fn below(n: &str) -> MiaoResult<String> {
     Err(exhausted())
 }
 
-/// 严格大于 `p` 的键（从右往左找首个非最大位并上调至中位，全最大时加长一位）。
+/// 严格大于 `p` 的键（从右往左找首个非最大位并按 base-62 步进 +1，全最大时加长一位）。
+///
+/// 相比逐次折半逼近 `max_digit`（~466 次即触达 `MAX_LEN`），步进分配可在定长 4 位下支撑
+/// 逾 700 万次连续末尾追加且不引入 `"0"` 尾部无解间隙。
 fn above(p: &str) -> MiaoResult<String> {
     let bytes = p.as_bytes();
     let max_digit = DIGITS.len() - 1;
@@ -101,12 +104,10 @@ fn above(p: &str) -> MiaoResult<String> {
         if d < max_digit {
             let mut out = String::with_capacity(p.len());
             out.push_str(&p[..i]);
-            out.push(DIGITS[(d + max_digit) / 2] as char);
-            if out.as_str() > p {
-                return Ok(out);
+            out.push(DIGITS[d + 1] as char);
+            for _ in (i + 1)..bytes.len() {
+                out.push(DIGITS[1] as char);
             }
-            out.truncate(i);
-            out.push(DIGITS[max_digit] as char);
             if out.as_str() > p {
                 return Ok(out);
             }
@@ -117,7 +118,7 @@ fn above(p: &str) -> MiaoResult<String> {
     }
     let mut out = String::with_capacity(p.len() + 1);
     out.push_str(p);
-    out.push(mid_char());
+    out.push(DIGITS[1] as char);
     Ok(out)
 }
 

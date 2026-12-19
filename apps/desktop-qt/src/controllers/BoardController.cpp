@@ -143,6 +143,10 @@ void BoardController::openBoard(const QString& boardId) {
                    m_libraryCtrl->libraryEpoch() == epoch;
         },
         [this, epoch, targetDbPath, boardId](const QJsonObject& root) {
+            // 若在异步加载新板期间用户仍编辑了旧板，切板覆盖前先同步刷盘防丢脏补丁
+            if (m_boardOpen && m_boardId != boardId && !m_dirty.isEmpty()) {
+                flushDirtyPatchSync();
+            }
             const QJsonObject b = root.value(QStringLiteral("board")).toObject();
             const QJsonObject vp = b.value(QStringLiteral("viewport")).toObject();
 

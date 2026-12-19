@@ -4,18 +4,16 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use half::f16;
-use parking_lot::Mutex;
 use rayon::prelude::*;
 use rusqlite::Connection;
 
+use crate::db::cache::LibraryIndexCache;
 use crate::db::embeddings::{
     l2_normalize, unpack_blob_to_f16_bits, EmbeddingQuant, EmbeddingTrack, SemanticHit,
 };
-use crate::db::indexed_fs::normalize_path_key;
 use crate::error::MiaoResult;
 
 const MAX_CACHED_LIBRARIES: usize = 4;
@@ -234,10 +232,6 @@ impl VectorIndex {
             .map(|(_, s)| s)
     }
 
-    pub fn total_vectors(&self) -> usize {
-        self.slabs.values().map(VectorSlab::len).sum()
-    }
-
     /// 在指定轨道执行内存 KNN 检索（若 `model_key` 为 `None`，自动选择维度匹配且样本最多的 Slab）。
     pub fn search(
         &self,
@@ -298,41 +292,7 @@ pub fn fuse_rrf(
     out
 }
 
-struct CachedLibraryVectors {
-    index: Arc<VectorIndex>,
-    loaded_gen: u64,
-    last_used_tick: u64,
-    seen_conns: HashMap<usize, (i64, u64)>,
-}
-
-#[derive(Default)]
-struct VectorCacheState {
-    entries: HashMap<String, CachedLibraryVectors>,
-    gens: HashMap<String, u64>,
-    tick: u64,
-}
-
-fn cache_store() -> &'static Mutex<VectorCacheState> {
-    static STORE: OnceLock<Mutex<VectorCacheState>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(VectorCacheState::default()))
-}
-
-static GLOBAL_GEN: AtomicU64 = AtomicU64::new(1);
-
-fn db_file_key(conn: &Connection) -> Option<String> {
-    let trimmed = conn.path()?.trim();
-    (!trimmed.is_empty() && trimmed != ":memory:").then(|| normalize_path_key(Path::new(trimmed)))
-}
-
-fn conn_state_token(conn: &Connection) -> (usize, i64, u64) {
-    let ptr = (conn as *const Connection) as usize;
-    let data_ver = conn
-        .prepare_cached("PRAGMA data_version")
-        .ok()
-        .and_then(|mut s| s.query_row([], |r| r.get(0)).ok())
-        .unwrap_or(0);
-    (ptr, data_ver, conn.total_changes())
-}
+static VECTOR_CACHE: LibraryIndexCache<VectorIndex> = LibraryIndexCache::new(MAX_CACHED_LIBRARIES);
 
 fn read_table_fingerprint(conn: &Connection) -> MiaoResult<(i64, i64)> {
     Ok(conn.query_row(
@@ -342,127 +302,41 @@ fn read_table_fingerprint(conn: &Connection) -> MiaoResult<(i64, i64)> {
     )?)
 }
 
-fn invalidate_key(key: String) {
-    let next = GLOBAL_GEN.fetch_add(1, Ordering::Relaxed) + 1;
-    let mut state = cache_store().lock();
-    state.gens.insert(key.clone(), next);
-    state.entries.remove(&key);
-}
-
 /// 通知指定库的内存向量索引已过期。
 pub fn invalidate(db_path: &Path) {
-    invalidate_key(normalize_path_key(db_path));
+    VECTOR_CACHE.invalidate(db_path);
 }
 
 /// 通知指定连接所属库的内存向量索引已过期。
 pub fn invalidate_conn(conn: &Connection) {
-    if let Some(key) = db_file_key(conn) {
-        invalidate_key(key);
-    }
+    VECTOR_CACHE.invalidate_conn(conn);
 }
 
 /// 切库或关闭库时主动驱逐并释放该库的内存向量索引。
 pub fn evict(db_path: &Path) {
-    let key = normalize_path_key(db_path);
-    let mut state = cache_store().lock();
-    state.entries.remove(&key);
-    state.gens.remove(&key);
+    VECTOR_CACHE.evict(db_path);
 }
 
 /// 关闭连接前注销指针，避免新连接地址复用导致 `seen_conns` ABA。
 pub fn forget_conn(conn: &Connection) {
-    let ptr = (conn as *const Connection) as usize;
-    let mut state = cache_store().lock();
-    for entry in state.entries.values_mut() {
-        entry.seen_conns.remove(&ptr);
-    }
+    VECTOR_CACHE.forget_conn(conn);
 }
 
 /// 清空全部缓存的向量索引。
 pub fn evict_all() {
-    let mut state = cache_store().lock();
-    state.entries.clear();
-    state.gens.clear();
+    VECTOR_CACHE.evict_all();
 }
 
 /// 按需懒加载并缓存指定数据库连接对应的内存 `VectorIndex`。
 pub fn load_for_conn(conn: &Connection) -> MiaoResult<Arc<VectorIndex>> {
-    let Some(key) = db_file_key(conn) else {
-        return Ok(Arc::new(VectorIndex::load(conn)?));
-    };
-
-    let (conn_ptr, data_ver, total_changes) = conn_state_token(conn);
-
-    let (gen_before, fp_candidate) = {
-        let mut guard = cache_store().lock();
-        let state = &mut *guard;
-        let cur_gen = state.gens.get(&key).copied().unwrap_or(0);
-        if let Some(entry) = state.entries.get_mut(&key).filter(|e| e.loaded_gen == cur_gen) {
-            match entry.seen_conns.get(&conn_ptr) {
-                Some(&prev) if prev == (data_ver, total_changes) => {
-                    state.tick += 1;
-                    entry.last_used_tick = state.tick;
-                    return Ok(Arc::clone(&entry.index));
-                }
-                None => (cur_gen, Some((Arc::clone(&entry.index), entry.index.fingerprint))),
-                Some(_) => (cur_gen, None),
-            }
-        } else {
-            (cur_gen, None)
-        }
-    };
-
-    if let Some((cached_idx, cached_fp)) = fp_candidate {
-        if read_table_fingerprint(conn)? == cached_fp {
-            let mut guard = cache_store().lock();
-            let state = &mut *guard;
-            let cur_gen = state.gens.get(&key).copied().unwrap_or(0);
-            if cur_gen == gen_before {
-                if let Some(e) = state.entries.get_mut(&key).filter(|e| e.loaded_gen == cur_gen) {
-                    state.tick += 1;
-                    e.last_used_tick = state.tick;
-                    e.seen_conns.insert(conn_ptr, (data_ver, total_changes));
-                    return Ok(Arc::clone(&e.index));
-                }
-                return Ok(cached_idx);
-            }
-        }
-    }
-
-    let load_gen = cache_store().lock().gens.get(&key).copied().unwrap_or(0);
-    let fresh = Arc::new(VectorIndex::load(conn)?);
-    let (conn_ptr2, data_ver2, total_changes2) = conn_state_token(conn);
-
-    let mut state = cache_store().lock();
-    let cur_gen = state.gens.get(&key).copied().unwrap_or(0);
-    if cur_gen == load_gen {
-        state.tick += 1;
-        let now_tick = state.tick;
-        state.entries.insert(
-            key.clone(),
-            CachedLibraryVectors {
-                index: Arc::clone(&fresh),
-                loaded_gen: cur_gen,
-                last_used_tick: now_tick,
-                seen_conns: HashMap::from([(conn_ptr2, (data_ver2, total_changes2))]),
-            },
-        );
-    }
-
-    while state.entries.len() > MAX_CACHED_LIBRARIES {
-        let Some(old_k) = state
-            .entries
-            .iter()
-            .filter(|(k, _)| *k != &key)
-            .min_by_key(|(_, v)| v.last_used_tick)
-            .map(|(k, _)| k.clone())
-        else {
-            break;
-        };
-        state.entries.remove(&old_k);
-    }
-
-    Ok(fresh)
+    VECTOR_CACHE.load_for_conn(
+        conn,
+        |_| true,
+        |_, _| false,
+        |idx| idx.fingerprint,
+        read_table_fingerprint,
+        VectorIndex::load,
+    )
 }
 
 /// 便捷入口：按需加载库内存 `VectorIndex` 并执行指定轨道的余弦相似度 KNN 检索。

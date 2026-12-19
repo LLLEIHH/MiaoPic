@@ -198,6 +198,8 @@ pub(crate) struct LibrarySnapshotDto {
     pub boards: Vec<BoardSummaryDto>,
     pub counts: LibraryCountsDto,
     pub assets: Vec<AssetCard>,
+    pub truncated: bool,
+    pub matched_total: Option<i64>,
     pub search_total: Option<i64>,
     pub search_scope: Option<String>,
     pub search_scope_label: Option<String>,

@@ -69,5 +69,10 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.rawler]
 opt-level = 3
+# 释放核心计算内核（布局、向量 KNN、主色检索、HDR 色调映射、色彩管线、OCR 预处理）的 LLVM SIMD/AVX2 优化
+[profile.release.package.miaopic-core]
+opt-level = 3
+[profile.release.package.miaopic-ai-worker]
+opt-level = 3
 [profile.release.package.miaopic-installer]
 opt-level = "z"

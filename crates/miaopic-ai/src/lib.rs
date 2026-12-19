@@ -13,12 +13,13 @@ pub mod local_models;
 pub mod local_worker;
 pub mod mcp_client;
 pub mod nl_search;
+pub(crate) mod provider_http;
 pub mod secrets;
 pub mod vision;
 pub mod vram_guard;
 
 pub use agent::{run_chat_turn, AgentTurnResult, ToolTraceItem};
-pub use client::{complete_text, test_provider_connection, test_provider_direct, ProviderTestResult};
+pub use client::{test_provider_connection, test_provider_direct, ProviderTestResult};
 pub use comfyui::{inject_workflow_bindings, submit_and_fetch_images, upload_image_multipart};
 pub use config::{
     default_runtime_download_url, default_yield_whitelist, external_mcp_secret_key,

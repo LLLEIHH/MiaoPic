@@ -200,9 +200,9 @@ MModal {
                 spacing: 8
                 MTextField {
                     Layout.fillWidth: true
-                    text: root.editName
                     placeholder: "参考包名称（如：赛博角色 A 设定集）"
-                    onTextChanged: root.editName = text
+                    onEdited: (t) => root.editName = t
+                    Binding on text { value: root.editName; restoreMode: Binding.RestoreNone }
                 }
                 MButton {
                     text: "保存"
@@ -225,9 +225,9 @@ MModal {
 
             MTextField {
                 Layout.fillWidth: true
-                text: root.editPrompt
                 placeholder: "正向 Prompt 模板（一键投喂 ComfyUI 与 MCP Agent 可直接读取）"
-                onTextChanged: root.editPrompt = text
+                onEdited: (t) => root.editPrompt = t
+                Binding on text { value: root.editPrompt; restoreMode: Binding.RestoreNone }
             }
 
             RowLayout {
@@ -235,15 +235,15 @@ MModal {
                 spacing: 8
                 MTextField {
                     Layout.fillWidth: true
-                    text: root.editNegative
                     placeholder: "反向 Prompt（可选）"
-                    onTextChanged: root.editNegative = text
+                    onEdited: (t) => root.editNegative = t
+                    Binding on text { value: root.editNegative; restoreMode: Binding.RestoreNone }
                 }
                 MTextField {
                     Layout.fillWidth: true
-                    text: root.editNotes
                     placeholder: "风格 / 配色 / 灯光说明便签"
-                    onTextChanged: root.editNotes = text
+                    onEdited: (t) => root.editNotes = t
+                    Binding on text { value: root.editNotes; restoreMode: Binding.RestoreNone }
                 }
             }
 

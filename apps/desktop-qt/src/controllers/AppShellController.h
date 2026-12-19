@@ -361,8 +361,9 @@ private:
     bool m_shortcutRecording = false;
     bool m_boardDetached = false;
     bool m_boardWindowAlwaysOnTop = false;
-    int m_boardWinX = -1;
-    int m_boardWinY = -1;
+    bool m_hasBoardWinPos = false;
+    int m_boardWinX = 0;
+    int m_boardWinY = 0;
     int m_boardWinWidth = kDefaultBoardWindowWidth;
     int m_boardWinHeight = kDefaultBoardWindowHeight;
 };

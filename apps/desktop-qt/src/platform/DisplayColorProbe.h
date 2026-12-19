@@ -20,7 +20,4 @@ struct DisplayColorProbeResult {
 /// 根据原生显示器句柄（Windows 为 `HMONITOR`）单次探测 ICC 路径、ACM/HDR 托管态与 SDR 白电平。
 [[nodiscard]] DisplayColorProbeResult probeDisplayColorForMonitor(void* nativeMonitorHandle);
 
-/// 根据原生窗口句柄（Windows 为 `HWND`）探测所在显示器的 ICC 路径与 ACM/HDR 托管状态。
-[[nodiscard]] DisplayColorProbeResult probeDisplayColorForNativeWindow(void* nativeWindowHandle);
-
 }  // namespace miaopic

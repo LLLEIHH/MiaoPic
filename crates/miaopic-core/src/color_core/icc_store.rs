@@ -98,22 +98,6 @@ pub fn validate_cmyk_profile(bytes: &[u8]) -> Result<String, String> {
     Ok(profile_display_name(&prof, "CMYK Profile"))
 }
 
-/// 校验字节流是否为合法 RGB / 显示器 ICC Profile，成功返回可读描述名。
-pub fn validate_rgb_profile(bytes: &[u8]) -> Result<String, String> {
-    if bytes.is_empty() {
-        return Err("ICC profile 字节为空".into());
-    }
-    let prof = ColorProfile::new_from_slice(bytes)
-        .map_err(|e| format!("解析 ICC profile 失败: {e:?}"))?;
-    if prof.color_space != DataColorSpace::Rgb {
-        return Err(format!(
-            "期望 RGB 显示器色彩空间，实际为 {:?}",
-            prof.color_space
-        ));
-    }
-    Ok(profile_display_name(&prof, "RGB Display Profile"))
-}
-
 /// 从 `moxcms::ColorProfile` 的 `description` 字段提取可读名称。
 pub fn profile_display_name(prof: &ColorProfile, fallback: &str) -> String {
     let raw = match &prof.description {

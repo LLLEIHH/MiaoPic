@@ -1,6 +1,7 @@
 //! 同步兜底与库级生命周期管理：托管库相对路径校验/搬迁自适配、进程级 `.miaopic-lock` 注册表、WAL 截断。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use parking_lot::Mutex;
@@ -45,6 +46,32 @@ struct HeldLibrary {
     db_path: PathBuf,
     read_only: bool,
     lock: LibraryLock,
+}
+
+static SESSION_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn session_lifecycle_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// 推进并返回新的库会话请求代次（供异步开库在派发前登记，陈旧任务将被 Rust 会话层拒绝）。
+pub fn begin_session_request() -> u64 {
+    SESSION_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+}
+
+/// 查询当前最新库会话代次。
+pub fn current_session_gen() -> u64 {
+    SESSION_GEN.load(Ordering::SeqCst)
+}
+
+fn ensure_session_gen(expected_gen: Option<u64>) -> MiaoResult<()> {
+    if let Some(expected) = expected_gen {
+        if SESSION_GEN.load(Ordering::SeqCst) != expected {
+            return Err(MiaoError::Cancelled("切库或关库请求已过时，已中止陈旧打开操作".into()));
+        }
+    }
+    Ok(())
 }
 
 fn registry() -> &'static Mutex<Option<HeldLibrary>> {
@@ -162,6 +189,21 @@ pub fn open_library(
     read_only: bool,
     force_takeover: bool,
 ) -> MiaoResult<LibraryOpenOutcome> {
+    open_library_with_gen(db_path, read_only, force_takeover, None, false)
+}
+
+/// 带请求代次栅栏的串行化开库入口：防止 Tokio 阻塞池乱序执行的陈旧开库任务误抢旧锁或覆盖当前活动会话。
+pub fn open_library_with_gen(
+    db_path: &Path,
+    read_only: bool,
+    force_takeover: bool,
+    expected_gen: Option<u64>,
+    create_if_missing: bool,
+) -> MiaoResult<LibraryOpenOutcome> {
+    ensure_session_gen(expected_gen)?;
+    let _lifecycle = session_lifecycle_lock().lock();
+    ensure_session_gen(expected_gen)?;
+
     let library_dir = db_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -196,6 +238,7 @@ pub fn open_library(
         if db_path.exists() {
             Db::open(db_path, OpenMode::ReadOnly)?.close()?;
         }
+        ensure_session_gen(expected_gen)?;
         swap_held(HeldLibrary {
             db_path: db_path.to_path_buf(),
             read_only: true,
@@ -226,32 +269,54 @@ pub fn open_library(
     let lock = LibraryLock::acquire(&library_dir, force_takeover)?;
     let owner = lock.owner().clone();
 
-    let (migrated_versions, rebound_managed_roots) = if db_path.exists() {
-        let mut db = Db::open(db_path, OpenMode::ReadWrite)?;
-        // 先重绑搬迁后的托管根目录，再执行 migrate() 确保 v5 等读取到新位置文件
-        let mut rebound = rebind_managed_roots_to_dir(db.conn(), &library_dir)?;
-        let report = migrate(db.conn_mut())?;
-        if rebound == 0 && report.changed() {
-            rebound = rebind_managed_roots_to_dir(db.conn(), &library_dir)?;
+    let init_res = (|| -> MiaoResult<(Vec<i64>, usize)> {
+        ensure_session_gen(expected_gen)?;
+        if db_path.exists() {
+            let mut db = Db::open(db_path, OpenMode::ReadWrite)?;
+            // 先重绑搬迁后的托管根目录，再执行 migrate() 确保 v5 等读取到新位置文件
+            let mut rebound = rebind_managed_roots_to_dir(db.conn(), &library_dir)?;
+            let report = migrate(db.conn_mut())?;
+            if rebound == 0 && report.changed() {
+                rebound = rebind_managed_roots_to_dir(db.conn(), &library_dir)?;
+            }
+            // 启动期 O(log N) 自检 FTS5 行数与边界 rowid 对齐（防外部 VACUUM 重排隐式 rowid 后检索归零/错删）
+            let mut repaired = false;
+            if super::fts::needs_rebuild(db.conn()).unwrap_or(false) {
+                let _ = super::fts::rebuild_index(db.conn())?;
+                repaired = true;
+            }
+            if crate::board::fts::needs_rebuild(db.conn()).unwrap_or(false) {
+                let _ = crate::board::fts::rebuild_board_fts(db.conn())?;
+                repaired = true;
+            }
+            if report.changed() || rebound > 0 || repaired {
+                let _ = db.wal_checkpoint_truncate();
+            }
+            db.close()?;
+            Ok((report.applied, rebound))
+        } else if create_if_missing {
+            let mut db = Db::open(db_path, OpenMode::ReadWrite)?;
+            let report = migrate(db.conn_mut())?;
+            db.wal_checkpoint_truncate()?;
+            db.close()?;
+            Ok((report.applied, 0))
+        } else {
+            Ok((Vec::new(), 0))
         }
-        // 启动期 O(log N) 自检 FTS5 行数与边界 rowid 对齐（防外部 VACUUM 重排隐式 rowid 后检索归零/错删）
-        let mut repaired = false;
-        if super::fts::needs_rebuild(db.conn()).unwrap_or(false) {
-            let _ = super::fts::rebuild_index(db.conn())?;
-            repaired = true;
+    })();
+
+    let (migrated_versions, rebound_managed_roots) = match init_res {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = lock.release();
+            return Err(err);
         }
-        if crate::board::fts::needs_rebuild(db.conn()).unwrap_or(false) {
-            let _ = crate::board::fts::rebuild_board_fts(db.conn())?;
-            repaired = true;
-        }
-        if report.changed() || rebound > 0 || repaired {
-            let _ = db.wal_checkpoint_truncate();
-        }
-        db.close()?;
-        (report.applied, rebound)
-    } else {
-        (Vec::new(), 0)
     };
+
+    if let Err(err) = ensure_session_gen(expected_gen) {
+        let _ = lock.release();
+        return Err(err);
+    }
 
     swap_held(HeldLibrary { db_path: db_path.to_path_buf(), read_only: false, lock });
 
@@ -264,8 +329,10 @@ pub fn open_library(
     })
 }
 
-/// 关闭当前库会话：驱逐连接池 → `PRAGMA wal_checkpoint(TRUNCATE)` → 释放 `.miaopic-lock`。
+/// 关闭当前库会话：先推进代次拒绝在途/排队打开 → 串行等待当前会话动作退出 → 驱逐连接池（等待在途 DB 操作）→ `wal_checkpoint(TRUNCATE)` → 释放 `.miaopic-lock`。
 pub fn close_library(db_path: Option<&Path>) -> MiaoResult<WalCheckpointStats> {
+    SESSION_GEN.fetch_add(1, Ordering::SeqCst);
+    let _lifecycle = session_lifecycle_lock().lock();
     let held = registry().lock().take();
     let (target_db, should_checkpoint, lock) = match held {
         Some(h) => (Some(h.db_path), !h.read_only, Some(h.lock)),

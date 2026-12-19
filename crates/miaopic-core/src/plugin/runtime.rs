@@ -244,14 +244,15 @@ where
                 }
                 Some(cand)
             };
-            if let Some(hit) = check(dir.join(name)) {
-                return Some(hit);
-            }
+            // Windows 下优先匹配 .exe/.cmd/.bat，避免同目录无扩展名 POSIX shell 脚本遮蔽真实可执行文件
             #[cfg(windows)]
             for ext in [".exe", ".cmd", ".bat"] {
                 if let Some(hit) = check(dir.join(format!("{name}{ext}"))) {
                     return Some(hit);
                 }
+            }
+            if let Some(hit) = check(dir.join(name)) {
+                return Some(hit);
             }
         }
     }

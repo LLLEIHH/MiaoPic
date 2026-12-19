@@ -391,15 +391,6 @@ fn apply_refresh_updates(conn: &Connection, updates: &[ComputedRefreshUpdate]) -
     Ok(updates.len())
 }
 
-/// 强制重新读取磁盘原图，失效旧缓存并通过统一 `ThumbEngine` 单遍重建缩略图、尺寸、主色调与 64-bit dHash。
-pub fn refresh_asset_thumbs(
-    conn: &Connection,
-    cache_root: &Path,
-    asset_ids: &[String],
-) -> MiaoResult<RefreshThumbsReport> {
-    refresh_asset_thumbs_with_engine(conn, cache_root, None, asset_ids)
-}
-
 /// 强制重建缩略图并复用已有 [`ThumbEngine`]（零重复解码、流式哈希、单事务批量写库）。
 pub fn refresh_asset_thumbs_with_engine(
     conn: &Connection,

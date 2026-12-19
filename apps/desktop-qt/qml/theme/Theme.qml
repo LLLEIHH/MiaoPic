@@ -36,7 +36,6 @@ QtObject {
     readonly property color glassModal:       isDark ? "#EB141419" : "#F2F6F6FA" // 92% / 95%
     readonly property color glassPopover:     isDark ? "#ED16161C" : "#F2FFFFFF" // 93% / 95%
     readonly property color glassBadge:       isDark ? "#BD0D0D12" : "#D6FFFFFF" // 74% / 84%
-    readonly property color bgBadge:          glassBadge
 
     // 3. 输入、交互底色与结构描边
     readonly property color bgInput:          isDark ? "#4D000000" : "#090F1118"
@@ -53,7 +52,6 @@ QtObject {
     readonly property color borderStrong:     isDark ? "#2CFFFFFF" : "#260F1118" // 17% / 15% 悬停/强调描边
     readonly property color highlightTop:     isDark ? "#33FFFFFF" : "#EBFFFFFF" // 顶部柔和圆角镜面内高光
     readonly property color highlightBottom:  isDark ? "#10FFFFFF" : "#33FFFFFF" // 底部极淡玻璃反光
-    readonly property color highlightHud:     highlightTop
     readonly property color shadowContactColor: isDark ? "#3D000000" : "#0D0F1118" // 轻柔贴边接触影
     readonly property color shadowHudColor:   isDark ? "#4D000000" : "#120F1118" // 轻盈透气悬浮环境影
     readonly property color shadowCardColor:  isDark ? "#1F000000" : "#0A0F1118" // 卡片轻柔环境影
@@ -114,7 +112,6 @@ QtObject {
     }
     readonly property color textSelectionFg:  textPrimary
     readonly property color statusOk:         isDark ? "#34D399" : "#10B981"
-    readonly property color statusOkSoft:     isDark ? "#2434D399" : "#1610B981"
     readonly property color statusBusy:       isDark ? "#F59E0B" : "#D97706"
     readonly property color statusBusySoft:   isDark ? "#24F59E0B" : "#16D97706"
     readonly property color statusBusyRing:   isDark ? "#59F59E0B" : "#47D97706"
@@ -127,15 +124,12 @@ QtObject {
 
     // 现有业务组件语义别名（自动随双主题热切换，保持零硬编码）
     readonly property color bgChrome:         bgHudSolid
-    readonly property color bgSurface:        bgHudSolid
     readonly property color bgPopover:        isDark ? "#F517171D" : "#FAFFFFFF"
     readonly property color bgElevated:       bgCard
     readonly property color bgActive:         accentSoft
     readonly property color borderDivider:    borderSubtle
     readonly property color selectionFill:    accentSoft
     readonly property color overlayScrim:     isDark ? "#C4050508" : "#7814141A"
-    readonly property color previewScrim:     isDark ? "#E80C0C0E" : "#EB141418"
-    readonly property color badgeScrim:       glassBadge
     readonly property color closeHover:       "#DC2626"
 
     // 全屏灯箱三档背景（画廊白 / 中性灰 50% / 暗房黑）与透明棋盘格
@@ -170,7 +164,6 @@ QtObject {
     readonly property int railWidth:          52
     readonly property int drawerWidth:        212
     readonly property int topHudHeight:       48
-    readonly property int titleBarHeight:     topHudHeight
     readonly property int dockHeight:         50
     readonly property int inspectorWidth:     312
     readonly property int galleryTopSafe:     72
@@ -178,10 +171,7 @@ QtObject {
 
     readonly property int controlHeight:      30
     readonly property int controlHeightSm:    26
-    readonly property int spacingXs:          4
-    readonly property int spacingSm:          8
     readonly property int spacingMd:          12
-    readonly property int spacingLg:          18
 
     // 桌面偶数逻辑字阶（适配 150% DPI 严格整数物理像素：12→18px / 14→21px / 16→24px / 20→30px）
     readonly property int fontSizeXs:         12   // L4 次要信息 / 紧凑 L2 & L3

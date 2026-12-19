@@ -268,6 +268,23 @@ pub(crate) fn decode_raw_with_icc(
                         target_edge_hint.unwrap_or(super::tile_engine::DEFAULT_OVERVIEW_MAX_EDGE),
                     );
                 }
+                // 超大静态 WebP 缩略图解到 2×bucket 边长即可保留 Lanczos3 锐度并省去 4×–16× 像素内存（B#11）
+                if let Some(edge) = target_edge_hint.filter(|&e| e > 0) {
+                    let decode_cap = edge.saturating_mul(2).max(edge);
+                    let long_edge = ww.max(wh);
+                    if long_edge > decode_cap {
+                        let scale = f64::from(decode_cap) / f64::from(long_edge);
+                        let tw = ((f64::from(ww) * scale).round() as u32).max(1);
+                        let th = ((f64::from(wh) * scale).round() as u32).max(1);
+                        if let Ok(scaled) = decode_webp_scaled(bytes, tw, th) {
+                            let icc = crate::color_core::extract_webp_icc(bytes);
+                            let orient = extract_exif_orientation(fmt, bytes);
+                            let oriented = apply_exif_orientation(scaled, orient);
+                            let (nat_w, nat_h) = if orient >= 5 { (wh, ww) } else { (ww, wh) };
+                            return Ok((oriented, nat_w, nat_h, icc));
+                        }
+                    }
+                }
             }
             let img = decode_webp_fast(bytes)?;
             let icc = crate::color_core::extract_webp_icc(bytes);
@@ -599,6 +616,55 @@ pub fn decode_webp_fast(bytes: &[u8]) -> MiaoResult<DecodedImage> {
         }
     }
     decode_with_image_crate(ImageFormat::WebP, bytes)
+}
+
+/// 静态 WebP 解码期直接缩放（`libwebp` `use_scaling = 1`）：消除缓存命中后的整图解码 + 二次缩放（B#11）。
+pub fn decode_webp_scaled(bytes: &[u8], target_w: u32, target_h: u32) -> MiaoResult<DecodedImage> {
+    let tw = target_w.max(1);
+    let th = target_h.max(1);
+    validate_decode_dims(tw, th, "WebP")?;
+    unsafe {
+        let mut config: libwebp_sys::WebPDecoderConfig = std::mem::zeroed();
+        if !libwebp_sys::WebPInitDecoderConfig(&mut config) {
+            return decode_webp_fast(bytes);
+        }
+        let feat_status = libwebp_sys::WebPGetFeatures(bytes.as_ptr(), bytes.len(), &mut config.input);
+        if feat_status != libwebp_sys::VP8StatusCode::VP8_STATUS_OK || config.input.has_animation != 0 {
+            return decode_webp_fast(bytes);
+        }
+        let orig_w = config.input.width as u32;
+        let orig_h = config.input.height as u32;
+        validate_decode_dims(orig_w, orig_h, "WebP")?;
+        let has_alpha = config.input.has_alpha != 0;
+
+        let (out_w, out_h) = if tw < orig_w || th < orig_h {
+            config.options.use_scaling = 1;
+            config.options.scaled_width = tw as i32;
+            config.options.scaled_height = th as i32;
+            (tw, th)
+        } else {
+            (orig_w, orig_h)
+        };
+
+        let stride = (out_w as usize).checked_mul(4)
+            .ok_or_else(|| MiaoError::DecodeFailed("WebP 行跨度溢出".into()))?;
+        let total = stride.checked_mul(out_h as usize)
+            .ok_or_else(|| MiaoError::DecodeFailed("WebP 像素缓冲溢出".into()))?;
+        let mut rgba = vec![0u8; total];
+
+        config.output.colorspace = libwebp_sys::WEBP_CSP_MODE::MODE_RGBA;
+        config.output.is_external_memory = 1;
+        config.output.u.RGBA.rgba = rgba.as_mut_ptr();
+        config.output.u.RGBA.stride = stride as i32;
+        config.output.u.RGBA.size = total;
+
+        let st = libwebp_sys::WebPDecode(bytes.as_ptr(), bytes.len(), &mut config);
+        libwebp_sys::WebPFreeDecBuffer(&mut config.output);
+        if st == libwebp_sys::VP8StatusCode::VP8_STATUS_OK {
+            return DecodedImage::new_with_alpha(out_w, out_h, rgba, has_alpha);
+        }
+    }
+    decode_webp_fast(bytes)
 }
 
 /// 单遍 PNG 解析与解码快路径（单次 `read_info()` 同时完成尺寸校验、HDR 判别、ICC 提取与 EXIF 方向解析）。

@@ -684,6 +684,13 @@ void BoardController::replaceImageNodeAsset(const QString& nodeId, const QString
     n.naturalHeight = meta.value(QStringLiteral("naturalHeight")).toDouble();
     n.assetOffline = meta.value(QStringLiteral("isOffline")).toBool();
     n.assetTrashed = false;
+    // 替换新素材时清除旧图的 crop 裁剪矩形，避免新图继承错误裁剪框
+    QJsonObject propsObj = JsonUtil::parseObject(n.propsJson);
+    if (propsObj.contains(QStringLiteral("crop"))) {
+        propsObj.remove(QStringLiteral("crop"));
+        n.propsJson = JsonUtil::toCompactString(propsObj);
+        n.syncPropsCache();
+    }
     if (n.naturalWidth > 0.0 && n.naturalHeight > 0.0) {
         n.height = std::max(40.0, n.width / (n.naturalWidth / n.naturalHeight));
     }
@@ -1184,6 +1191,13 @@ void BoardController::cloneSelectedNodes() {
         BoardNodeItemData copy = m_nodes[static_cast<size_t>(idx)];
         const QString oldId = copy.id;
         copy.id = idMap.value(oldId);
+        // 克隆出的新副本默认解除锁定，避免复制模板节点后新副本无法移动或编辑
+        QJsonObject propsObj = JsonUtil::parseObject(copy.propsJson);
+        if (propsObj.value(QStringLiteral("locked")).toBool(false)) {
+            propsObj.remove(QStringLiteral("locked"));
+            copy.propsJson = JsonUtil::toCompactString(propsObj);
+            copy.syncPropsCache();
+        }
         if (!copy.parentId.isEmpty() && idMap.contains(copy.parentId)) {
             copy.parentId = idMap.value(copy.parentId);
         } else {

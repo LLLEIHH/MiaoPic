@@ -91,17 +91,4 @@ DisplayColorProbeResult probeDisplayColorForMonitor(void* nativeMonitorHandle) {
     return out;
 }
 
-DisplayColorProbeResult probeDisplayColorForNativeWindow(void* nativeWindowHandle) {
-#ifdef Q_OS_WIN
-    HWND hwnd = static_cast<HWND>(nativeWindowHandle);
-    HMONITOR hmon =
-        (hwnd != nullptr && IsWindow(hwnd)) ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
-                                            : nullptr;
-    return probeDisplayColorForMonitor(reinterpret_cast<void*>(hmon));
-#else
-    Q_UNUSED(nativeWindowHandle);
-    return {};
-#endif
-}
-
 }  // namespace miaopic

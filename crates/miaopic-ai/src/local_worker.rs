@@ -9,10 +9,10 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
-use std::time::Instant;
+use std::process::{ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -57,20 +57,49 @@ pub struct LocalOcrOutput {
     pub notice: String,
 }
 
-struct RunningWorker {
-    _guard: ProcessIsolationGuard,
-    pid: u32,
-    tier: String,
-    backend: String,
-    idle_secs: u64,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+struct WorkerMeta {
     last_used: Instant,
     last_engine: String,
     last_model_key: String,
 }
 
-static WORKER_SINGLETON: LazyLock<Mutex<Option<RunningWorker>>> =
+struct RunningWorker {
+    guard: Mutex<Option<ProcessIsolationGuard>>,
+    alive: AtomicBool,
+    pid: u32,
+    tier: String,
+    backend: String,
+    idle_secs: u64,
+    /// 仅串行化当前子进程通道上的单次 RPC，绝不阻塞全局 `WORKER_SINGLETON`（确保 stop/status 永不死锁）。
+    io_lock: Mutex<WorkerIo>,
+    meta: Mutex<WorkerMeta>,
+}
+
+struct WorkerIo {
+    stdin: ChildStdin,
+    stdout_rx: mpsc::Receiver<std::io::Result<String>>,
+}
+
+impl RunningWorker {
+    fn terminate_now(&self) {
+        self.alive.store(false, Ordering::Release);
+        if let Some(g) = self.guard.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            g.terminate_now();
+        }
+    }
+}
+
+enum RpcCallError {
+    /// 管道断开、超时或进程失联：需要清理并可透明重建重试一次。
+    Transport(MiaoError),
+    /// 子进程正常返回业务错误：直接回传给调用方，绝不误杀子进程重载权重。
+    Worker(MiaoError),
+}
+
+const RPC_HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
+const RPC_INFER_TIMEOUT: Duration = Duration::from_secs(180);
+
+static WORKER_SINGLETON: LazyLock<Mutex<Option<Arc<RunningWorker>>>> =
     LazyLock::new(|| Mutex::new(None));
 static NEXT_RPC_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -117,7 +146,7 @@ pub fn locate_worker_binary() -> Option<PathBuf> {
     None
 }
 
-/// 查询当前本地推理 Sidecar 运行状态（不会主动拉起进程）。
+/// 查询当前本地推理 Sidecar 运行状态（不会主动拉起进程，也不会因推理中而阻塞死锁）。
 pub fn worker_status(cfg: &LocalAiConfig) -> WorkerRuntimeStatus {
     let bin = locate_worker_binary();
     let binary_found = bin.is_some();
@@ -125,42 +154,83 @@ pub fn worker_status(cfg: &LocalAiConfig) -> WorkerRuntimeStatus {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    let mut slot = WORKER_SINGLETON.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(w) = slot.as_mut() {
-        // 先探测是否已因空闲超时自动退出
-        match send_rpc_on_worker(w, "health", json!({})) {
-            Ok(res) => {
-                let engine = res
-                    .get("engine")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&w.last_engine)
-                    .to_string();
-                let mk = res
-                    .get("modelKey")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&w.last_model_key)
-                    .to_string();
-                w.last_engine = engine.clone();
-                w.last_model_key = mk.clone();
-                return WorkerRuntimeStatus {
-                    running: true,
-                    pid: w.pid,
-                    tier: w.tier.clone(),
-                    backend: w.backend.clone(),
-                    engine,
-                    model_key: mk,
-                    idle_limit_secs: w.idle_secs,
-                    idle_remaining_secs: res
+    let worker_opt = {
+        let slot = WORKER_SINGLETON.lock().unwrap_or_else(|p| p.into_inner());
+        slot.as_ref().cloned()
+    };
+
+    if let Some(w) = worker_opt {
+        if w.alive.load(Ordering::Acquire) {
+            // 若当前子进程正在推理（io_lock 已被占用），直接返回运行中缓存态，避免阻塞 UI 轮询
+            let probe_res = match w.io_lock.try_lock() {
+                Ok(mut io) => Some(send_rpc_locked(&mut io, &w, "health", json!({}), RPC_HEALTH_TIMEOUT)),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+                Err(std::sync::TryLockError::Poisoned(p)) => {
+                    let mut io = p.into_inner();
+                    Some(send_rpc_locked(&mut io, &w, "health", json!({}), RPC_HEALTH_TIMEOUT))
+                }
+            };
+            match probe_res {
+                None => {
+                    let m = w.meta.lock().unwrap_or_else(|p| p.into_inner());
+                    return WorkerRuntimeStatus {
+                        running: true,
+                        pid: w.pid,
+                        tier: w.tier.clone(),
+                        backend: w.backend.clone(),
+                        engine: m.last_engine.clone(),
+                        model_key: m.last_model_key.clone(),
+                        idle_limit_secs: w.idle_secs,
+                        idle_remaining_secs: w.idle_secs,
+                        binary_found,
+                        binary_path,
+                    };
+                }
+                Some(Ok(res)) => {
+                    let mut m = w.meta.lock().unwrap_or_else(|p| p.into_inner());
+                    let engine = res
+                        .get("engine")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&m.last_engine)
+                        .to_string();
+                    let mk = res
+                        .get("modelKey")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&m.last_model_key)
+                        .to_string();
+                    m.last_engine = engine.clone();
+                    m.last_model_key = mk.clone();
+                    let fallback_rem = w.idle_secs.saturating_sub(m.last_used.elapsed().as_secs());
+                    let idle_remaining_secs = res
                         .get("idleRemainingSecs")
                         .and_then(Value::as_u64)
-                        .unwrap_or(w.idle_secs.saturating_sub(w.last_used.elapsed().as_secs())),
-                    binary_found,
-                    binary_path,
-                };
-            }
-            Err(_) => {
-                // 子进程已退出，释放句柄归零状态
-                *slot = None;
+                        .or_else(|| {
+                            res.get("idleSecs")
+                                .and_then(Value::as_u64)
+                                .map(|e| w.idle_secs.saturating_sub(e))
+                        })
+                        .unwrap_or(fallback_rem);
+                    return WorkerRuntimeStatus {
+                        running: true,
+                        pid: w.pid,
+                        tier: w.tier.clone(),
+                        backend: w.backend.clone(),
+                        engine,
+                        model_key: mk,
+                        idle_limit_secs: w.idle_secs,
+                        idle_remaining_secs,
+                        binary_found,
+                        binary_path,
+                    };
+                }
+                Some(Err(_)) => {
+                    // 子进程已退出或失联：安全清理并仅当单例仍指向它时摘除
+                    w.terminate_now();
+                    let mut slot = WORKER_SINGLETON.lock().unwrap_or_else(|p| p.into_inner());
+                    if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &w)) {
+                        *slot = None;
+                    }
+                }
             }
         }
     }
@@ -182,12 +252,17 @@ pub fn worker_status(cfg: &LocalAiConfig) -> WorkerRuntimeStatus {
     }
 }
 
-/// 立即优雅关闭并回收本地推理 Sidecar（100% 释放显存与内存）。
+/// 立即优雅关闭并回收本地推理 Sidecar（100% 释放显存与内存，即使正在长推理也能立即中止不死锁）。
 pub fn stop_local_worker_now() -> bool {
-    let mut slot = WORKER_SINGLETON.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(mut w) = slot.take() {
-        let _ = send_rpc_on_worker(&mut w, "shutdown", json!({}));
-        w._guard.terminate_now();
+    let taken = {
+        let mut slot = WORKER_SINGLETON.lock().unwrap_or_else(|p| p.into_inner());
+        slot.take()
+    };
+    if let Some(w) = taken {
+        if let Ok(mut io) = w.io_lock.try_lock() {
+            let _ = send_rpc_locked(&mut io, &w, "shutdown", json!({}), Duration::from_secs(2));
+        }
+        w.terminate_now();
         true
     } else {
         false
@@ -282,6 +357,58 @@ fn parse_embed_output(res: &Value) -> MiaoResult<LocalEmbedOutput> {
     })
 }
 
+fn ensure_or_replace_worker(
+    models_dir: &Path,
+    tier: &str,
+    backend: &str,
+    idle_secs: u64,
+    force_respawn_of: Option<&Arc<RunningWorker>>,
+) -> MiaoResult<Arc<RunningWorker>> {
+    let old_to_kill = {
+        let mut slot = WORKER_SINGLETON.lock().unwrap_or_else(|p| p.into_inner());
+        let reuse = slot.as_ref().and_then(|w| {
+            let stale_ptr = force_respawn_of.is_some_and(|old| Arc::ptr_eq(w, old));
+            let same_cfg = w.alive.load(Ordering::Acquire)
+                && !stale_ptr
+                && w.tier == tier
+                && w.backend == backend
+                && w.idle_secs == idle_secs;
+            same_cfg.then(|| Arc::clone(w))
+        });
+        if let Some(w) = reuse {
+            return Ok(w);
+        }
+        slot.take()
+    };
+
+    if let Some(old) = old_to_kill {
+        if let Ok(mut io) = old.io_lock.try_lock() {
+            let _ = send_rpc_locked(&mut io, &old, "shutdown", json!({}), Duration::from_secs(2));
+        }
+        old.terminate_now();
+    }
+
+    let fresh = Arc::new(spawn_worker(models_dir, tier, backend, idle_secs)?);
+    let mut slot = WORKER_SINGLETON.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(existing) = slot.as_ref() {
+        if existing.alive.load(Ordering::Acquire)
+            && existing.tier == tier
+            && existing.backend == backend
+            && existing.idle_secs == idle_secs
+        {
+            let ret = Arc::clone(existing);
+            drop(slot);
+            fresh.terminate_now();
+            return Ok(ret);
+        }
+    }
+    if let Some(prev) = slot.replace(Arc::clone(&fresh)) {
+        drop(slot);
+        prev.terminate_now();
+    }
+    Ok(fresh)
+}
+
 fn call_worker_rpc(
     cfg: &LocalAiConfig,
     backend_override: Option<&str>,
@@ -299,31 +426,29 @@ fn call_worker_rpc(
     let idle_secs = u64::from(cfg.idle_unload_secs.clamp(5, 3600));
     let models_dir = resolve_models_dir(cfg);
 
-    let mut slot = WORKER_SINGLETON.lock().unwrap_or_else(|p| p.into_inner());
-    let need_respawn = match slot.as_ref() {
-        None => true,
-        Some(w) => w.tier != tier || w.backend != backend || w.idle_secs != idle_secs,
+    let worker = ensure_or_replace_worker(&models_dir, &tier, &backend, idle_secs, None)?;
+    let first = {
+        let mut io = worker.io_lock.lock().unwrap_or_else(|p| p.into_inner());
+        send_rpc_locked(&mut io, &worker, method, params.clone(), RPC_INFER_TIMEOUT)
     };
-    if need_respawn {
-        if let Some(mut old) = slot.take() {
-            let _ = send_rpc_on_worker(&mut old, "shutdown", json!({}));
-            old._guard.terminate_now();
-        }
-        *slot = Some(spawn_worker(&models_dir, &tier, &backend, idle_secs)?);
-    }
-
-    // 首次发送；若子进程恰逢空闲超时退出导致管道 EOF，自动透明拉起重试一次
-    let first = send_rpc_on_worker(slot.as_mut().unwrap(), method, params.clone());
     match first {
         Ok(val) => Ok(val),
-        Err(_) => {
-            if let Some(old) = slot.take() {
-                old._guard.terminate_now();
+        Err(RpcCallError::Worker(err)) => Err(err),
+        Err(RpcCallError::Transport(_)) => {
+            // 仅传输层 EOF / 超时 / 进程崩溃才清理并透明拉起重试一次
+            worker.terminate_now();
+            let fresh =
+                ensure_or_replace_worker(&models_dir, &tier, &backend, idle_secs, Some(&worker))?;
+            let mut io = fresh.io_lock.lock().unwrap_or_else(|p| p.into_inner());
+            match send_rpc_locked(&mut io, &fresh, method, params, RPC_INFER_TIMEOUT) {
+                Ok(v) => Ok(v),
+                Err(RpcCallError::Worker(e)) => Err(e),
+                Err(RpcCallError::Transport(e)) => {
+                    drop(io);
+                    fresh.terminate_now();
+                    Err(e)
+                }
             }
-            let mut fresh = spawn_worker(&models_dir, &tier, &backend, idle_secs)?;
-            let retried = send_rpc_on_worker(&mut fresh, method, params)?;
-            *slot = Some(fresh);
-            Ok(retried)
         }
     }
 }
@@ -380,23 +505,53 @@ fn spawn_worker(
         (pid, stdin, stdout)
     };
 
-    let mut w = RunningWorker {
-        _guard: guard,
+    // 独立管道读取线程：使宿主能够基于 mpsc::recv_timeout 精确控制超时与取消，避免匿名管道永久阻塞
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name(format!("miaopic-ai-worker-rx-{pid}"))
+        .spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if tx.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
+
+    let w = RunningWorker {
+        guard: Mutex::new(Some(guard)),
+        alive: AtomicBool::new(true),
         pid,
         tier: tier.to_string(),
         backend: backend.to_string(),
         idle_secs,
-        stdin,
-        stdout: BufReader::new(stdout),
-        last_used: Instant::now(),
-        last_engine: String::new(),
-        last_model_key: String::new(),
+        io_lock: Mutex::new(WorkerIo { stdin, stdout_rx: rx }),
+        meta: Mutex::new(WorkerMeta {
+            last_used: Instant::now(),
+            last_engine: String::new(),
+            last_model_key: String::new(),
+        }),
     };
 
-    // 握手确认健康状态
-    if let Ok(h) = send_rpc_on_worker(&mut w, "health", json!({})) {
-        w.last_engine = h.get("engine").and_then(Value::as_str).unwrap_or("").to_string();
-        w.last_model_key = h.get("modelKey").and_then(Value::as_str).unwrap_or("").to_string();
+    // 握手确认健康状态（带超时）
+    let handshake = {
+        let mut io = w.io_lock.lock().unwrap_or_else(|p| p.into_inner());
+        send_rpc_locked(&mut io, &w, "health", json!({}), RPC_HEALTH_TIMEOUT)
+    };
+    if let Ok(h) = handshake {
+        let mut m = w.meta.lock().unwrap_or_else(|p| p.into_inner());
+        m.last_engine = h.get("engine").and_then(Value::as_str).unwrap_or("").to_string();
+        m.last_model_key = h.get("modelKey").and_then(Value::as_str).unwrap_or("").to_string();
     }
     Ok(w)
 }
@@ -416,11 +571,18 @@ fn set_below_normal_priority(pid: u32) {
     }
 }
 
-fn send_rpc_on_worker(
-    worker: &mut RunningWorker,
+fn send_rpc_locked(
+    io: &mut WorkerIo,
+    worker: &RunningWorker,
     method: &str,
     params: Value,
-) -> MiaoResult<Value> {
+    timeout: Duration,
+) -> Result<Value, RpcCallError> {
+    if !worker.alive.load(Ordering::Acquire) {
+        return Err(RpcCallError::Transport(MiaoError::Cancelled(
+            "本地推理子进程已被手动停止".into(),
+        )));
+    }
     let id = NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed);
     let payload = json!({
         "id": id,
@@ -428,34 +590,67 @@ fn send_rpc_on_worker(
         "params": params,
     });
     let line = serde_json::to_string(&payload)
-        .map_err(|e| MiaoError::InvalidArgs(format!("序列化 RPC 请求失败: {e}")))?;
-    writeln!(worker.stdin, "{line}")
-        .map_err(|e| MiaoError::IoPermission(format!("写入本地推理管道失败: {e}")))?;
-    worker
-        .stdin
+        .map_err(|e| RpcCallError::Worker(MiaoError::InvalidArgs(format!("序列化 RPC 请求失败: {e}"))))?;
+    writeln!(io.stdin, "{line}")
+        .map_err(|e| RpcCallError::Transport(MiaoError::IoPermission(format!("写入本地推理管道失败: {e}"))))?;
+    io.stdin
         .flush()
-        .map_err(|e| MiaoError::IoPermission(format!("刷新本地推理管道失败: {e}")))?;
+        .map_err(|e| RpcCallError::Transport(MiaoError::IoPermission(format!("刷新本地推理管道失败: {e}"))))?;
 
-    let mut resp_line = String::new();
-    let n = worker
-        .stdout
-        .read_line(&mut resp_line)
-        .map_err(|e| MiaoError::IoPermission(format!("读取本地推理响应失败: {e}")))?;
-    if n == 0 {
-        return Err(MiaoError::IoPermission("本地推理子进程已退出（管道 EOF）".into()));
-    }
-    worker.last_used = Instant::now();
+    let deadline = Instant::now() + timeout;
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(RpcCallError::Transport(MiaoError::IoPermission(format!(
+                "本地推理 RPC `{method}` 等待超时（{}s），已中止并回收子进程",
+                timeout.as_secs()
+            ))));
+        }
+        let step = rem.min(Duration::from_millis(250));
+        let resp_line = match io.stdout_rx.recv_timeout(step) {
+            Ok(Ok(l)) => l,
+            Ok(Err(e)) => {
+                return Err(RpcCallError::Transport(MiaoError::IoPermission(format!(
+                    "读取本地推理响应失败: {e}"
+                ))));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if !worker.alive.load(Ordering::Acquire) {
+                    return Err(RpcCallError::Transport(MiaoError::Cancelled(
+                        "本地推理任务已取消".into(),
+                    )));
+                }
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(RpcCallError::Transport(MiaoError::IoPermission(
+                    "本地推理子进程已退出（管道 EOF）".into(),
+                )));
+            }
+        };
 
-    let v: Value = serde_json::from_str(resp_line.trim())
-        .map_err(|e| MiaoError::InvalidArgs(format!("解析本地推理 JSON-RPC 响应失败: {e}")))?;
-    if v.get("ok").and_then(Value::as_bool) == Some(true) {
-        Ok(v.get("result").cloned().unwrap_or_else(|| json!({})))
-    } else {
+        let v: Value = serde_json::from_str(resp_line.trim()).map_err(|e| {
+            RpcCallError::Transport(MiaoError::InvalidArgs(format!(
+                "解析本地推理 JSON-RPC 响应失败: {e}"
+            )))
+        })?;
+        // 严格核对 RPC 关联 ID，跳过迟到的旧帧防止串包
+        if let Some(resp_id) = v.get("id").and_then(Value::as_u64) {
+            if resp_id != 0 && resp_id != id {
+                continue;
+            }
+        }
+        if !method.eq_ignore_ascii_case("health") {
+            worker.meta.lock().unwrap_or_else(|p| p.into_inner()).last_used = Instant::now();
+        }
+        if v.get("ok").and_then(Value::as_bool) == Some(true) {
+            return Ok(v.get("result").cloned().unwrap_or_else(|| json!({})));
+        }
         let msg = v
             .get("error")
             .and_then(Value::as_str)
             .unwrap_or("本地推理返回未知错误");
-        Err(MiaoError::IoPermission(msg.to_string()))
+        return Err(RpcCallError::Worker(MiaoError::IoPermission(msg.to_string())));
     }
 }
 

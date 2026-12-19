@@ -593,7 +593,11 @@ Item {
                 visible: lightbox.useHdrGpuPipeline && status === "ready" && !nativeHdrWindowActive
                 onViewportHovered: lightbox.wakeChrome()
                 onViewportDoubleClicked: lightbox.toggleFitAndActual()
-                onViewportWheelZoom: (sx, sy, deltaY) => { lightbox.wakeChrome(); lightbox.zoomAt(sx - lightbox.x, sy - lightbox.y, deltaY > 0 ? 1.18 : (1.0 / 1.18)) }
+                onViewportWheelZoom: (sx, sy, deltaY) => {
+                    lightbox.wakeChrome()
+                    const factor = Math.pow(1.12, Math.max(-4.0, Math.min(4.0, deltaY / 120.0)))
+                    lightbox.zoomAt(sx - lightbox.x, sy - lightbox.y, factor)
+                }
                 onViewportPanDelta: (dx, dy) => { if (lightbox.zoomScale > 1.01) { lightbox.panX += dx; lightbox.panY += dy } }
             }
         }
@@ -610,16 +614,22 @@ Item {
             mirrorX: lightbox.mirrorX; mirrorY: lightbox.mirrorY; rotationDeg: lightbox.rotationDeg
         }
 
-        // E2 框选局部搜图交互覆盖层 + 右侧相似结果抽屉
+        // E2 框选局部搜图交互覆盖层 + 右侧相似结果抽屉（与 LightboxCreativeOverlay 同源同步旋转/镜像坐标）
         LightboxCropSearchOverlay {
+            readonly property bool quarterRotated: (lightbox.rotationDeg % 180) !== 0
+            readonly property real rotW: quarterRotated ? imageFrame.height : imageFrame.width
+            readonly property real rotH: quarterRotated ? imageFrame.width : imageFrame.height
             anchors.fill: parent
             z: 22
             active: lightbox.open && lightbox.revealProgress >= 0.99 && !lightbox.isOffline && lightbox.cropSearchMode
             assetId: lightbox.currentAssetId
-            frameX: imageFrame.x
-            frameY: imageFrame.y
-            frameW: imageFrame.width
-            frameH: imageFrame.height
+            frameX: imageFrame.x + (imageFrame.width - rotW) * 0.5
+            frameY: imageFrame.y + (imageFrame.height - rotH) * 0.5
+            frameW: rotW
+            frameH: rotH
+            rotationDeg: lightbox.rotationDeg
+            mirrorX: lightbox.mirrorX
+            mirrorY: lightbox.mirrorY
             onRequestCloseMode: lightbox.cropSearchMode = false
             onRequestLocateAsset: (aid) => {
                 const idx = LibraryController.indexForAssetId(aid)

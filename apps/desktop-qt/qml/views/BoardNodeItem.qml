@@ -115,11 +115,10 @@ Item {
         ? TextEdit.AlignHCenter : (nodeRoot.textAlign === "right" ? TextEdit.AlignRight : TextEdit.AlignLeft)
 
     // 图片实际渲染矩形（裁剪态铺满节点外框，非裁剪态严格紧贴 PreserveAspectFit 后的图片像素）
+    property size paintedImageSize: Qt.size(0, 0)
     readonly property size contentSize: {
         if (!nodeRoot.isPlainImage || nodeRoot.hasCrop) return Qt.size(nodeRoot.width, nodeRoot.height)
-        if (ultraImg.visible && ultraImg.paintedWidth > 0 && ultraImg.paintedHeight > 0) return Qt.size(ultraImg.paintedWidth, ultraImg.paintedHeight)
-        if (previewImg.visible && previewImg.paintedWidth > 0 && previewImg.paintedHeight > 0) return Qt.size(previewImg.paintedWidth, previewImg.paintedHeight)
-        if (thumbImg.status === Image.Ready && thumbImg.paintedWidth > 0 && thumbImg.paintedHeight > 0) return Qt.size(thumbImg.paintedWidth, thumbImg.paintedHeight)
+        if (nodeRoot.paintedImageSize.width > 0 && nodeRoot.paintedImageSize.height > 0) return nodeRoot.paintedImageSize
         if (nodeRoot.naturalWidth > 0 && nodeRoot.naturalHeight > 0 && nodeRoot.width > 0 && nodeRoot.height > 0) {
             const aspect = nodeRoot.naturalWidth / nodeRoot.naturalHeight
             return (nodeRoot.width / nodeRoot.height > aspect)
@@ -195,20 +194,20 @@ Item {
         if (LibraryController.readOnly || nodeRoot.locked || (!nodeRoot.isFrame && !nodeRoot.isText)) return
         nodeRoot.editingText = true
         if (nodeRoot.isFrame) {
-            frameTitleInput.text = nodeRoot.title.length > 0 ? nodeRoot.title : "小画板"
-            frameTitleInput.forceActiveFocus()
-            frameTitleInput.selectAll()
+            if (frameHeaderLoader.item) frameHeaderLoader.item.beginEdit()
         } else {
-            textNoteEdit.text = nodeRoot.nodeText
-            textNoteEdit.forceActiveFocus()
+            if (textContentLoader.item) textContentLoader.item.beginEdit()
         }
     }
 
     function commitEdit(): void {
         if (!nodeRoot.editingText) return
         nodeRoot.editingText = false
-        if (nodeRoot.isFrame) BoardController.updateNodeText(nodeRoot.nodeId, frameTitleInput.text.trim() || "小画板")
-        else if (nodeRoot.isText) BoardController.updateNodeText(nodeRoot.nodeId, textNoteEdit.text)
+        if (nodeRoot.isFrame) {
+            if (frameHeaderLoader.item) BoardController.updateNodeText(nodeRoot.nodeId, frameHeaderLoader.item.currentDraft())
+        } else if (nodeRoot.isText) {
+            if (textContentLoader.item) BoardController.updateNodeText(nodeRoot.nodeId, textContentLoader.item.currentDraft())
+        }
     }
 
     // 节点底板
@@ -242,105 +241,142 @@ Item {
         }
         clip: true
 
-        // 1) Frame 小画板顶栏
-        Item {
-            id: frameHeader
-            visible: nodeRoot.isFrame
+        // 1) Frame 小画板顶栏（按节点类型惰性挂载，非 Frame 节点零 QML 项与绑定开销）
+        Loader {
+            id: frameHeaderLoader
+            active: nodeRoot.isFrame
             anchors { top: parent.top; left: parent.left; right: parent.right; topMargin: nodeFrameRect.border.width; leftMargin: nodeFrameRect.border.width; rightMargin: nodeFrameRect.border.width }
             height: Math.max(0, Math.min(nodeFrameRect.height - nodeFrameRect.border.width * 2, nodeRoot.frameHeaderHeight - nodeFrameRect.border.width))
-            clip: true
-
-            Rectangle {
-                readonly property real innerR: Math.max(0, nodeFrameRect.radius - nodeFrameRect.border.width)
-                anchors { top: parent.top; left: parent.left; right: parent.right }
-                height: parent.height + innerR; radius: innerR; color: Theme.bgElevated
-            }
-            Rectangle { anchors { left: parent.left; right: parent.right; bottom: parent.bottom } height: 1; color: Theme.borderSubtle }
-
-            MText {
-                visible: nodeRoot.inViewport && !nodeRoot.editingText
-                x: Math.max(4, Math.round(10 * nodeRoot.canvasZoom)); y: 0
-                width: Math.max(0, (parent.width - x * 2) / nodeRoot.liveTextScale)
-                height: parent.height / nodeRoot.liveTextScale
-                transformOrigin: Item.TopLeft; scale: nodeRoot.liveTextScale
-                text: nodeRoot.title.length > 0 ? nodeRoot.title : "小画板"
-                color: Theme.textEmphasis; fontSize: Math.max(6, Math.min(120, Theme.fontSizeMd * nodeRoot.effectiveTextZoom)); fontWeight: Theme.weightEmphasis; elideRight: true
-            }
-
-            TextInput {
-                id: frameTitleInput
-                visible: nodeRoot.isFrame && nodeRoot.editingText
-                anchors { fill: parent; leftMargin: Math.max(4, Math.round(10 * nodeRoot.canvasZoom)); rightMargin: Math.max(4, Math.round(10 * nodeRoot.canvasZoom)) }
-                verticalAlignment: TextInput.AlignVCenter; selectByMouse: true
-                color: Theme.textEmphasis; selectionColor: Theme.textSelectionBg; selectedTextColor: Theme.textSelectionFg
-                font.family: Theme.fontFamily; font.pixelSize: Math.max(6, Math.min(120, Math.round(Theme.fontSizeMd * nodeRoot.canvasZoom))); font.weight: Theme.weightEmphasis; font.hintingPreference: Font.PreferNoHinting
-                onAccepted: nodeRoot.commitEdit()
-                onActiveFocusChanged: if (!activeFocus) nodeRoot.commitEdit()
-                Keys.onEscapePressed: nodeRoot.commitEdit()
-            }
-        }
-
-        // 2) Image 素材节点（三级互斥 LOD + 非破坏性镜像 / 裁切 / 灰度）
-        Item {
-            id: imageMediaViewport
-            visible: nodeRoot.isPlainImage
-            anchors.fill: parent
-            clip: true
-
-            transform: Scale {
-                origin.x: imageMediaViewport.width * 0.5
-                origin.y: imageMediaViewport.height * 0.5
-                xScale: nodeRoot.flipH ? -1.0 : 1.0
-                yScale: nodeRoot.flipV ? -1.0 : 1.0
-            }
-
-            Item {
-                id: imageCropInner
-                readonly property real safeW: Math.max(0.05, nodeRoot.cropW)
-                readonly property real safeH: Math.max(0.05, nodeRoot.cropH)
-                x: nodeRoot.hasCrop ? (-nodeRoot.cropX * imageMediaViewport.width / safeW) : 0
-                y: nodeRoot.hasCrop ? (-nodeRoot.cropY * imageMediaViewport.height / safeH) : 0
-                width: nodeRoot.hasCrop ? (imageMediaViewport.width / safeW) : imageMediaViewport.width
-                height: nodeRoot.hasCrop ? (imageMediaViewport.height / safeH) : imageMediaViewport.height
-
-                Image {
-                    id: thumbImg
-                    readonly property bool superseded: (nodeRoot.wantPreviewLod && previewImg.status === Image.Ready) || (nodeRoot.wantUltraLod && ultraImg.status === Image.Ready)
-                    visible: nodeRoot.isPlainImage && !superseded
-                    anchors.fill: parent; asynchronous: true; cache: false; smooth: true
-                    mipmap: AppShellController.thumbMode === "quality"
-                    fillMode: nodeRoot.hasCrop ? Image.Stretch : Image.PreserveAspectFit
-                    source: (nodeRoot.isPlainImage && nodeRoot.inViewport && !superseded) ? nodeRoot.thumbUrl : ""
-                }
-                Image {
-                    id: previewImg
-                    readonly property bool superseded: nodeRoot.wantUltraLod && ultraImg.status === Image.Ready
-                    visible: nodeRoot.wantPreviewLod && status === Image.Ready && !superseded
-                    anchors.fill: parent; asynchronous: true; cache: false; smooth: true; mipmap: false
-                    fillMode: nodeRoot.hasCrop ? Image.Stretch : Image.PreserveAspectFit
-                    source: (nodeRoot.wantPreviewLod && !superseded) ? nodeRoot.previewUrl : ""
-                }
-                Image {
-                    id: ultraImg
-                    visible: nodeRoot.wantUltraLod && status === Image.Ready
-                    anchors.fill: parent; asynchronous: true; cache: false; smooth: true; mipmap: false
-                    sourceSize: Qt.size(nodeRoot.ultraMaxEdge, nodeRoot.ultraMaxEdge)
-                    fillMode: nodeRoot.hasCrop ? Image.Stretch : Image.PreserveAspectFit
-                    source: nodeRoot.wantUltraLod ? nodeRoot.previewUrl : ""
-                }
-            }
-        }
-
-        // 仅在启用灰度明度视图时按需挂载 MultiEffect，默认零离屏 FBO 开销
-        Loader {
-            active: nodeRoot.isPlainImage && nodeRoot.grayscale && nodeRoot.inViewport
-            anchors.fill: imageMediaViewport
-            z: 2
             sourceComponent: Component {
-                MultiEffect {
+                Item {
+                    id: frameHeader
                     anchors.fill: parent
-                    source: imageMediaViewport
-                    saturation: -1.0
+                    clip: true
+
+                    function beginEdit(): void {
+                        frameTitleInput.text = nodeRoot.title.length > 0 ? nodeRoot.title : "小画板"
+                        frameTitleInput.forceActiveFocus()
+                        frameTitleInput.selectAll()
+                    }
+                    function currentDraft(): string {
+                        return frameTitleInput.text.trim() || "小画板"
+                    }
+
+                    Rectangle {
+                        readonly property real innerR: Math.max(0, nodeFrameRect.radius - nodeFrameRect.border.width)
+                        anchors { top: parent.top; left: parent.left; right: parent.right }
+                        height: parent.height + innerR; radius: innerR; color: Theme.bgElevated
+                    }
+                    Rectangle { anchors { left: parent.left; right: parent.right; bottom: parent.bottom } height: 1; color: Theme.borderSubtle }
+
+                    MText {
+                        visible: nodeRoot.inViewport && !nodeRoot.editingText
+                        x: Math.max(4, Math.round(10 * nodeRoot.canvasZoom)); y: 0
+                        width: Math.max(0, (parent.width - x * 2) / nodeRoot.liveTextScale)
+                        height: parent.height / nodeRoot.liveTextScale
+                        transformOrigin: Item.TopLeft; scale: nodeRoot.liveTextScale
+                        text: nodeRoot.title.length > 0 ? nodeRoot.title : "小画板"
+                        color: Theme.textEmphasis; fontSize: Math.max(6, Math.min(120, Theme.fontSizeMd * nodeRoot.effectiveTextZoom)); fontWeight: Theme.weightEmphasis; elideRight: true
+                    }
+
+                    TextInput {
+                        id: frameTitleInput
+                        visible: nodeRoot.editingText
+                        anchors { fill: parent; leftMargin: Math.max(4, Math.round(10 * nodeRoot.canvasZoom)); rightMargin: Math.max(4, Math.round(10 * nodeRoot.canvasZoom)) }
+                        verticalAlignment: TextInput.AlignVCenter; selectByMouse: true
+                        color: Theme.textEmphasis; selectionColor: Theme.textSelectionBg; selectedTextColor: Theme.textSelectionFg
+                        font.family: Theme.fontFamily; font.pixelSize: Math.max(6, Math.min(120, Math.round(Theme.fontSizeMd * nodeRoot.canvasZoom))); font.weight: Theme.weightEmphasis; font.hintingPreference: Font.PreferNoHinting
+                        onAccepted: nodeRoot.commitEdit()
+                        onActiveFocusChanged: if (!activeFocus) nodeRoot.commitEdit()
+                        Keys.onEscapePressed: nodeRoot.commitEdit()
+                    }
+                }
+            }
+        }
+
+        // 2) Image 素材节点（按节点类型惰性挂载：三级互斥 LOD + 非破坏性镜像 / 裁切 / 灰度）
+        Loader {
+            id: imageMediaLoader
+            active: nodeRoot.isPlainImage
+            anchors.fill: parent
+            onActiveChanged: if (!active) nodeRoot.paintedImageSize = Qt.size(0, 0)
+            sourceComponent: Component {
+                Item {
+                    anchors.fill: parent
+
+                    Item {
+                        id: imageMediaViewport
+                        anchors.fill: parent
+                        clip: true
+
+                        transform: Scale {
+                            origin.x: imageMediaViewport.width * 0.5
+                            origin.y: imageMediaViewport.height * 0.5
+                            xScale: nodeRoot.flipH ? -1.0 : 1.0
+                            yScale: nodeRoot.flipV ? -1.0 : 1.0
+                        }
+
+                        Item {
+                            id: imageCropInner
+                            readonly property real safeW: Math.max(0.05, nodeRoot.cropW)
+                            readonly property real safeH: Math.max(0.05, nodeRoot.cropH)
+                            x: nodeRoot.hasCrop ? (-nodeRoot.cropX * imageMediaViewport.width / safeW) : 0
+                            y: nodeRoot.hasCrop ? (-nodeRoot.cropY * imageMediaViewport.height / safeH) : 0
+                            width: nodeRoot.hasCrop ? (imageMediaViewport.width / safeW) : imageMediaViewport.width
+                            height: nodeRoot.hasCrop ? (imageMediaViewport.height / safeH) : imageMediaViewport.height
+
+                            Image {
+                                id: thumbImg
+                                readonly property bool superseded: (nodeRoot.wantPreviewLod && previewImg.status === Image.Ready) || (nodeRoot.wantUltraLod && ultraImg.status === Image.Ready)
+                                visible: !superseded
+                                anchors.fill: parent; asynchronous: true; cache: false; smooth: true
+                                mipmap: AppShellController.thumbMode === "quality"
+                                fillMode: nodeRoot.hasCrop ? Image.Stretch : Image.PreserveAspectFit
+                                source: (nodeRoot.inViewport && !superseded) ? nodeRoot.thumbUrl : ""
+                            }
+                            Image {
+                                id: previewImg
+                                readonly property bool superseded: nodeRoot.wantUltraLod && ultraImg.status === Image.Ready
+                                visible: nodeRoot.wantPreviewLod && status === Image.Ready && !superseded
+                                anchors.fill: parent; asynchronous: true; cache: false; smooth: true; mipmap: false
+                                fillMode: nodeRoot.hasCrop ? Image.Stretch : Image.PreserveAspectFit
+                                source: (nodeRoot.wantPreviewLod && !superseded) ? nodeRoot.previewUrl : ""
+                            }
+                            Image {
+                                id: ultraImg
+                                visible: nodeRoot.wantUltraLod && status === Image.Ready
+                                anchors.fill: parent; asynchronous: true; cache: false; smooth: true; mipmap: false
+                                sourceSize: Qt.size(nodeRoot.ultraMaxEdge, nodeRoot.ultraMaxEdge)
+                                fillMode: nodeRoot.hasCrop ? Image.Stretch : Image.PreserveAspectFit
+                                source: nodeRoot.wantUltraLod ? nodeRoot.previewUrl : ""
+                            }
+                        }
+                    }
+
+                    Binding {
+                        target: nodeRoot
+                        property: "paintedImageSize"
+                        value: {
+                            if (ultraImg.visible && ultraImg.paintedWidth > 0 && ultraImg.paintedHeight > 0) return Qt.size(ultraImg.paintedWidth, ultraImg.paintedHeight)
+                            if (previewImg.visible && previewImg.paintedWidth > 0 && previewImg.paintedHeight > 0) return Qt.size(previewImg.paintedWidth, previewImg.paintedHeight)
+                            if (thumbImg.status === Image.Ready && thumbImg.paintedWidth > 0 && thumbImg.paintedHeight > 0) return Qt.size(thumbImg.paintedWidth, thumbImg.paintedHeight)
+                            return Qt.size(0, 0)
+                        }
+                    }
+
+                    // 仅在启用灰度明度视图时按需挂载 MultiEffect，默认零离屏 FBO 开销
+                    Loader {
+                        active: nodeRoot.grayscale && nodeRoot.inViewport
+                        anchors.fill: imageMediaViewport
+                        z: 2
+                        sourceComponent: Component {
+                            MultiEffect {
+                                anchors.fill: parent
+                                source: imageMediaViewport
+                                saturation: -1.0
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -351,128 +387,167 @@ Item {
             color: "transparent"; border.width: 2; border.color: Theme.accent; z: 3
         }
 
-        ColumnLayout {
-            visible: nodeRoot.isImage && (nodeRoot.isMissingAsset || nodeRoot.isOffline)
-            anchors.centerIn: parent; width: Math.max(20, parent.width - 16); spacing: 4
-            MText { Layout.alignment: Qt.AlignHCenter; text: nodeRoot.isMissingAsset ? "⚠ 素材已移除" : "⚠ 磁盘已离线"; color: nodeRoot.isMissingAsset ? Theme.statusError : Theme.statusBusy; fontSize: Math.max(8, Math.min(36, Theme.fontSizeXs * nodeRoot.effectiveTextZoom)); fontWeight: Theme.weightEmphasis }
-            MText { Layout.fillWidth: true; horizontalAlignment: Qt.AlignHCenter; text: nodeRoot.isMissingAsset ? "右键可替换为其他图片" : nodeRoot.fileName; color: Theme.textMuted; fontSize: Math.max(8, Math.min(28, Theme.fontSizeXs * nodeRoot.effectiveTextZoom)); wrap: true; maxLines: 2 }
-        }
-
-        // 3) Text 文字注释节点
-        Item {
-            id: textEditDragBar
-            visible: nodeRoot.isText && nodeRoot.editingText
-            anchors { top: parent.top; left: parent.left; right: parent.right; topMargin: nodeFrameRect.border.width; leftMargin: nodeFrameRect.border.width; rightMargin: nodeFrameRect.border.width }
-            height: 22; clip: true
-
-            Rectangle {
-                readonly property real innerR: Math.max(0, nodeFrameRect.radius - nodeFrameRect.border.width)
-                anchors { top: parent.top; left: parent.left; right: parent.right }
-                height: parent.height + innerR; radius: innerR; color: Theme.bgChrome
+        Loader {
+            active: nodeRoot.isImage && (nodeRoot.isMissingAsset || nodeRoot.isOffline)
+            anchors.centerIn: parent
+            width: Math.max(20, parent.width - 16)
+            sourceComponent: Component {
+                ColumnLayout {
+                    width: parent ? parent.width : 0
+                    spacing: 4
+                    MText { Layout.alignment: Qt.AlignHCenter; text: nodeRoot.isMissingAsset ? "⚠ 素材已移除" : "⚠ 磁盘已离线"; color: nodeRoot.isMissingAsset ? Theme.statusError : Theme.statusBusy; fontSize: Math.max(8, Math.min(36, Theme.fontSizeXs * nodeRoot.effectiveTextZoom)); fontWeight: Theme.weightEmphasis }
+                    MText { Layout.fillWidth: true; horizontalAlignment: Qt.AlignHCenter; text: nodeRoot.isMissingAsset ? "右键可替换为其他图片" : nodeRoot.fileName; color: Theme.textMuted; fontSize: Math.max(8, Math.min(28, Theme.fontSizeXs * nodeRoot.effectiveTextZoom)); wrap: true; maxLines: 2 }
+                }
             }
-            RowLayout {
-                anchors { fill: parent; leftMargin: 8; rightMargin: 8 }
-                spacing: 6
-                MText { text: "⋮⋮ 拖动移动"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
-                Item { Layout.fillWidth: true }
-                MText { text: "Esc 完成"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+        }
+
+        // 3) Text 文字注释节点（按节点类型惰性挂载，图片/画板节点零开销）
+        Loader {
+            id: textContentLoader
+            active: nodeRoot.isText
+            anchors.fill: parent
+            sourceComponent: Component {
+                Item {
+                    anchors.fill: parent
+
+                    function beginEdit(): void {
+                        textNoteEdit.text = nodeRoot.nodeText
+                        textNoteEdit.forceActiveFocus()
+                    }
+                    function currentDraft(): string {
+                        return textNoteEdit.text
+                    }
+
+                    Item {
+                        id: textEditDragBar
+                        visible: nodeRoot.editingText
+                        anchors { top: parent.top; left: parent.left; right: parent.right; topMargin: nodeFrameRect.border.width; leftMargin: nodeFrameRect.border.width; rightMargin: nodeFrameRect.border.width }
+                        height: 22; clip: true
+
+                        Rectangle {
+                            readonly property real innerR: Math.max(0, nodeFrameRect.radius - nodeFrameRect.border.width)
+                            anchors { top: parent.top; left: parent.left; right: parent.right }
+                            height: parent.height + innerR; radius: innerR; color: Theme.bgChrome
+                        }
+                        RowLayout {
+                            anchors { fill: parent; leftMargin: 8; rightMargin: 8 }
+                            spacing: 6
+                            MText { text: "⋮⋮ 拖动移动"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+                            Item { Layout.fillWidth: true }
+                            MText { text: "Esc 完成"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+                        }
+                        NodeDragArea { anchors.fill: parent; enabled: !nodeRoot.spaceHeld && !LibraryController.readOnly; singleNodeOnly: true }
+                    }
+
+                    MText {
+                        visible: nodeRoot.inViewport && !nodeRoot.editingText
+                        x: Math.max(4, Math.round(10 * nodeRoot.canvasZoom)); y: x
+                        width: Math.max(0, (parent.width - x * 2) / nodeRoot.liveTextScale)
+                        height: Math.max(0, (parent.height - y * 2) / nodeRoot.liveTextScale)
+                        transformOrigin: Item.TopLeft; scale: nodeRoot.liveTextScale; verticalAlignment: Qt.AlignTop
+                        horizontalAlignment: nodeRoot.textHAlign
+                        text: nodeRoot.nodeText.length > 0 ? nodeRoot.nodeText : "双击编辑文字..."
+                        color: nodeRoot.effectiveTextColor
+                        fontSize: Math.max(6, Math.min(320, nodeRoot.textFontSize * nodeRoot.effectiveTextZoom))
+                        fontWeight: nodeRoot.effectiveTextWeight
+                        font.italic: nodeRoot.italic; font.underline: nodeRoot.underline
+                        wrap: true; maxLines: 0
+                    }
+
+                    TextEdit {
+                        id: textNoteEdit
+                        visible: nodeRoot.editingText
+                        anchors { top: textEditDragBar.bottom; left: parent.left; right: parent.right; bottom: parent.bottom; margins: Math.max(4, Math.round(8 * nodeRoot.canvasZoom)) }
+                        wrapMode: TextEdit.Wrap; selectByMouse: true
+                        horizontalAlignment: nodeRoot.editHAlign
+                        color: nodeRoot.effectiveTextColor; selectionColor: Theme.textSelectionBg; selectedTextColor: Theme.textSelectionFg
+                        font.family: Theme.fontFamily; font.pixelSize: Math.max(6, Math.min(320, Math.round(nodeRoot.textFontSize * nodeRoot.canvasZoom)))
+                        font.weight: nodeRoot.effectiveTextWeight
+                        font.hintingPreference: Font.PreferNoHinting
+                        font.italic: nodeRoot.italic; font.underline: nodeRoot.underline
+                        onActiveFocusChanged: if (!activeFocus) nodeRoot.commitEdit()
+                        Keys.onEscapePressed: nodeRoot.commitEdit()
+                    }
+                }
             }
-            NodeDragArea { anchors.fill: parent; enabled: !nodeRoot.spaceHeld && !LibraryController.readOnly; singleNodeOnly: true }
         }
 
-        MText {
-            visible: nodeRoot.inViewport && nodeRoot.isText && !nodeRoot.editingText
-            x: Math.max(4, Math.round(10 * nodeRoot.canvasZoom)); y: x
-            width: Math.max(0, (parent.width - x * 2) / nodeRoot.liveTextScale)
-            height: Math.max(0, (parent.height - y * 2) / nodeRoot.liveTextScale)
-            transformOrigin: Item.TopLeft; scale: nodeRoot.liveTextScale; verticalAlignment: Qt.AlignTop
-            horizontalAlignment: nodeRoot.textHAlign
-            text: nodeRoot.nodeText.length > 0 ? nodeRoot.nodeText : "双击编辑文字..."
-            color: nodeRoot.effectiveTextColor
-            fontSize: Math.max(6, Math.min(320, nodeRoot.textFontSize * nodeRoot.effectiveTextZoom))
-            fontWeight: nodeRoot.effectiveTextWeight
-            font.italic: nodeRoot.italic; font.underline: nodeRoot.underline
-            wrap: true; maxLines: 0
-        }
-
-        TextEdit {
-            id: textNoteEdit
-            visible: nodeRoot.isText && nodeRoot.editingText
-            anchors { top: textEditDragBar.bottom; left: parent.left; right: parent.right; bottom: parent.bottom; margins: Math.max(4, Math.round(8 * nodeRoot.canvasZoom)) }
-            wrapMode: TextEdit.Wrap; selectByMouse: true
-            horizontalAlignment: nodeRoot.editHAlign
-            color: nodeRoot.effectiveTextColor; selectionColor: Theme.textSelectionBg; selectedTextColor: Theme.textSelectionFg
-            font.family: Theme.fontFamily; font.pixelSize: Math.max(6, Math.min(320, Math.round(nodeRoot.textFontSize * nodeRoot.canvasZoom)))
-            font.weight: nodeRoot.effectiveTextWeight
-            font.hintingPreference: Font.PreferNoHinting
-            font.italic: nodeRoot.italic; font.underline: nodeRoot.underline
-            onActiveFocusChanged: if (!activeFocus) nodeRoot.commitEdit()
-            Keys.onEscapePressed: nodeRoot.commitEdit()
-        }
-
-        // 锁定状态角标
-        Rectangle {
-            visible: nodeRoot.locked && (nodeRoot.isSelected || nodeRoot.isFrame)
+        // 锁定状态角标（仅锁定且可见时按需挂载）
+        Loader {
+            active: nodeRoot.locked && (nodeRoot.isSelected || nodeRoot.isFrame)
             anchors { top: parent.top; right: parent.right; margins: 5 }
             width: 18
             height: 18
-            radius: 4
-            color: Theme.glassBadge
-            border.width: 1
-            border.color: Theme.borderHud
             z: 8
+            sourceComponent: Component {
+                Rectangle {
+                    anchors.fill: parent
+                    radius: 4
+                    color: Theme.glassBadge
+                    border.width: 1
+                    border.color: Theme.borderHud
 
-            MIcon {
-                anchors.centerIn: parent
-                name: "lock"
-                size: 11
-                color: Theme.textEmphasis
+                    MIcon {
+                        anchors.centerIn: parent
+                        name: "lock"
+                        size: 11
+                        color: Theme.textEmphasis
+                    }
+                }
             }
         }
     }
 
-    // 小画板标题栏拖拽（双击重命名）
-    NodeDragArea {
-        id: frameHeaderDragArea
-        visible: nodeRoot.isFrame
-        anchors { top: parent.top; left: parent.left; right: parent.right }
-        height: Math.min(parent.height, nodeRoot.frameHeaderHeight); z: 6
-        enabled: nodeRoot.isFrame && !nodeRoot.spaceHeld && !nodeRoot.editingText
-        allowDoubleClickEdit: true
-    }
+    // 小画板交互层（仅 Frame 节点挂载：标题栏拖拽 + 空白区框选内部节点）
+    Loader {
+        active: nodeRoot.isFrame
+        anchors.fill: parent
+        z: 5
+        sourceComponent: Component {
+            Item {
+                anchors.fill: parent
 
-    // 小画板空白主体：单击选中、按下拖动框选内部节点
-    MouseArea {
-        visible: nodeRoot.isFrame
-        anchors { top: frameHeaderDragArea.bottom; left: parent.left; right: parent.right; bottom: parent.bottom }
-        z: 5; enabled: nodeRoot.isFrame && !nodeRoot.spaceHeld && !nodeRoot.editingText
-        acceptedButtons: Qt.LeftButton; cursorShape: marqueeStarted ? Qt.CrossCursor : Qt.ArrowCursor
+                NodeDragArea {
+                    id: frameHeaderDragArea
+                    anchors { top: parent.top; left: parent.left; right: parent.right }
+                    height: Math.min(parent.height, nodeRoot.frameHeaderHeight); z: 2
+                    enabled: !nodeRoot.spaceHeld && !nodeRoot.editingText
+                    allowDoubleClickEdit: true
+                }
 
-        property point startScene: Qt.point(0, 0)
-        property point curScene: Qt.point(0, 0)
-        property bool marqueeStarted: false
-        property bool marqueeAdditive: false
+                MouseArea {
+                    anchors { top: frameHeaderDragArea.bottom; left: parent.left; right: parent.right; bottom: parent.bottom }
+                    z: 1; enabled: !nodeRoot.spaceHeld && !nodeRoot.editingText
+                    acceptedButtons: Qt.LeftButton; cursorShape: marqueeStarted ? Qt.CrossCursor : Qt.ArrowCursor
 
-        onPressed: (m) => {
-            startScene = mapToItem(nodeRoot.parent, m.x, m.y)
-            curScene = startScene; marqueeStarted = false
-            marqueeAdditive = (m.modifiers & Qt.ControlModifier) !== 0 || (m.modifiers & Qt.ShiftModifier) !== 0
-        }
-        onPositionChanged: (m) => {
-            if (!pressed) return
-            curScene = mapToItem(nodeRoot.parent, m.x, m.y)
-            if (!marqueeStarted && (Math.abs(curScene.x - startScene.x) >= 4 || Math.abs(curScene.y - startScene.y) >= 4)) marqueeStarted = true
-            if (marqueeStarted) nodeRoot.marqueeUpdated(true, Math.min(startScene.x, curScene.x), Math.min(startScene.y, curScene.y), Math.abs(curScene.x - startScene.x), Math.abs(curScene.y - startScene.y))
-        }
-        onReleased: {
-            if (marqueeStarted) {
-                marqueeStarted = false
-                nodeRoot.marqueeCommitted(Math.min(startScene.x, curScene.x), Math.min(startScene.y, curScene.y), Math.abs(curScene.x - startScene.x), Math.abs(curScene.y - startScene.y), marqueeAdditive, nodeRoot.nodeId)
-            } else {
-                BoardController.selectNode(nodeRoot.nodeId, marqueeAdditive)
+                    property point startScene: Qt.point(0, 0)
+                    property point curScene: Qt.point(0, 0)
+                    property bool marqueeStarted: false
+                    property bool marqueeAdditive: false
+
+                    onPressed: (m) => {
+                        startScene = mapToItem(nodeRoot.parent, m.x, m.y)
+                        curScene = startScene; marqueeStarted = false
+                        marqueeAdditive = (m.modifiers & Qt.ControlModifier) !== 0 || (m.modifiers & Qt.ShiftModifier) !== 0
+                    }
+                    onPositionChanged: (m) => {
+                        if (!pressed) return
+                        curScene = mapToItem(nodeRoot.parent, m.x, m.y)
+                        if (!marqueeStarted && (Math.abs(curScene.x - startScene.x) >= 4 || Math.abs(curScene.y - startScene.y) >= 4)) marqueeStarted = true
+                        if (marqueeStarted) nodeRoot.marqueeUpdated(true, Math.min(startScene.x, curScene.x), Math.min(startScene.y, curScene.y), Math.abs(curScene.x - startScene.x), Math.abs(curScene.y - startScene.y))
+                    }
+                    onReleased: {
+                        if (marqueeStarted) {
+                            marqueeStarted = false
+                            nodeRoot.marqueeCommitted(Math.min(startScene.x, curScene.x), Math.min(startScene.y, curScene.y), Math.abs(curScene.x - startScene.x), Math.abs(curScene.y - startScene.y), marqueeAdditive, nodeRoot.nodeId)
+                        } else {
+                            BoardController.selectNode(nodeRoot.nodeId, marqueeAdditive)
+                        }
+                    }
+                    onCanceled: if (marqueeStarted) { marqueeStarted = false; nodeRoot.marqueeUpdated(false, 0, 0, 0, 0) }
+                }
             }
         }
-        onCanceled: if (marqueeStarted) { marqueeStarted = false; nodeRoot.marqueeUpdated(false, 0, 0, 0, 0) }
     }
 
     // 非小画板节点（图片/文字）选择与拖拽交互

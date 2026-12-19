@@ -47,7 +47,108 @@ pub fn write_discovery(path: &Path, info: &McpRuntimeDiscovery) -> MiaoResult<()
     }
     let bytes = serde_json::to_vec_pretty(info)
         .map_err(|e| MiaoError::InvalidArgs(format!("序列化 MCP 发现信息失败: {e}")))?;
-    write_part_atomic(path, &bytes)
+    write_part_atomic(path, &bytes)?;
+    restrict_file_to_current_user(path);
+    Ok(())
+}
+
+/// 将发现文件权限收紧为仅当前登录用户可读写（降低本机多用户环境下 Bearer Token 暴露风险）。
+#[cfg(windows)]
+fn restrict_file_to_current_user(path: &Path) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACL,
+        DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token: HANDLE = ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return;
+        }
+        let mut needed: u32 = 0;
+        let _ = GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            CloseHandle(token);
+            return;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            return;
+        }
+        let user_sid = (*(buf.as_ptr().cast::<TOKEN_USER>())).User.Sid;
+        let mut sid_w_ptr: *mut u16 = ptr::null_mut();
+        if ConvertSidToStringSidW(user_sid, &mut sid_w_ptr) == 0 || sid_w_ptr.is_null() {
+            return;
+        }
+        let mut len = 0usize;
+        while *sid_w_ptr.add(len) != 0 {
+            len += 1;
+        }
+        let sid_str = String::from_utf16_lossy(std::slice::from_raw_parts(sid_w_ptr, len));
+        LocalFree(sid_w_ptr.cast());
+
+        let sddl = format!("D:P(A;;FA;;;{sid_str})");
+        let sddl_w: Vec<u16> = OsStr::new(&sddl).encode_wide().chain(Some(0)).collect();
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            ptr::null_mut(),
+        ) == 0
+            || sd.is_null()
+        {
+            return;
+        }
+        let mut dacl_present: i32 = 0;
+        let mut dacl_defaulted: i32 = 0;
+        let mut dacl: *mut ACL = ptr::null_mut();
+        if GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted) != 0
+            && dacl_present != 0
+            && !dacl.is_null()
+        {
+            let mut path_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let _ = SetNamedSecurityInfoW(
+                path_w.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl,
+                ptr::null_mut(),
+            );
+        }
+        LocalFree(sd);
+    }
+}
+
+#[cfg(not(windows))]
+fn restrict_file_to_current_user(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 pub fn read_discovery(path: &Path) -> Option<McpRuntimeDiscovery> {

@@ -30,19 +30,20 @@ public:
         auto* ubo = sg::uniformBlock<BoardBgUniformBlock>(state);
         if (ubo == nullptr) return false;
 
-        bool changed = sg::syncMatrixAndOpacity(state, ubo, oldMat == nullptr);
-        if (oldMat == nullptr) {
+        const bool forceUpload = (oldMat == nullptr || oldMat == mat);
+        bool changed = sg::syncMatrixAndOpacity(state, ubo, forceUpload);
+        if (forceUpload) {
             ubo->pad[0] = ubo->pad[1] = ubo->pad[2] = 0.0f;
         }
-        if (oldMat == nullptr || oldMat->bgColor() != mat->bgColor()) {
+        if (forceUpload || oldMat->bgColor() != mat->bgColor()) {
             sg::writeColorRgba(ubo->bgColor, mat->bgColor());
             changed = true;
         }
-        if (oldMat == nullptr || oldMat->dotColor() != mat->dotColor()) {
+        if (forceUpload || oldMat->dotColor() != mat->dotColor()) {
             sg::writeColorRgba(ubo->dotColor, mat->dotColor());
             changed = true;
         }
-        if (oldMat == nullptr || std::abs(oldMat->vpX() - mat->vpX()) > 1e-4f ||
+        if (forceUpload || std::abs(oldMat->vpX() - mat->vpX()) > 1e-4f ||
             std::abs(oldMat->vpY() - mat->vpY()) > 1e-4f ||
             std::abs(oldMat->zoom() - mat->zoom()) > 1e-4f || oldMat->bgMode() != mat->bgMode()) {
             ubo->viewport[0] = mat->vpX();

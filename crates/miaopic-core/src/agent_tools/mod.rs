@@ -127,6 +127,10 @@ pub struct ConfirmRequest {
 /// 同步确认回调：返回 `Ok(true)` 表示用户放行，`Ok(false)` 表示用户拒绝。
 pub type ConfirmCallback = Arc<dyn Fn(&ConfirmRequest) -> MiaoResult<bool> + Send + Sync>;
 
+/// 写入前／确认后实时会话复核回调：校验最新权限、只读标志与库会话代次，阻止撤权或切库后的陈旧写操作落盘。
+pub type WriteAuthRecheck =
+    Arc<dyn Fn(Option<AgentPermissionTier>) -> MiaoResult<()> + Send + Sync>;
+
 /// L2 按需看图返回图像帧。
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderedImage {
@@ -183,15 +187,26 @@ pub struct ToolContext<'a> {
     pub permissions: &'a PermissionConfig,
     pub ui_context: &'a UiContextSnapshot,
     pub confirm_hook: Option<ConfirmCallback>,
+    pub write_guard: Option<WriteAuthRecheck>,
 }
 
 impl<'a> ToolContext<'a> {
+    pub fn verify_live_auth(&self, tier: Option<AgentPermissionTier>) -> MiaoResult<()> {
+        if let Some(guard) = &self.write_guard {
+            guard(tier)?;
+        }
+        Ok(())
+    }
+
     pub fn require_tier(&self, tier: AgentPermissionTier) -> MiaoResult<()> {
         if !self.permissions.allows(tier) {
             return Err(MiaoError::InvalidArgs(format!(
                 "ERR_PERMISSION_DENIED: 当前未开启 {:?} 权限，请在 MiaoPic 偏好设置 → MCP/AI 中勾选启用",
                 tier
             )));
+        }
+        if !matches!(tier, AgentPermissionTier::Read) {
+            self.verify_live_auth(Some(tier))?;
         }
         Ok(())
     }
@@ -208,6 +223,7 @@ impl<'a> ToolContext<'a> {
                 "ERR_READ_ONLY: 当前素材库处于只读模式，禁止一切写入操作".into(),
             ));
         }
+        self.verify_live_auth(None)?;
         self.require_db()
     }
 
@@ -219,6 +235,8 @@ impl<'a> ToolContext<'a> {
             )));
         };
         if hook(&req)? {
+            // 用户审批返回后立即复核当前会话代次、只读状态与权限，防止确认窗口期间切库或撤权穿透落盘
+            self.verify_live_auth(None)?;
             Ok(())
         } else {
             Err(MiaoError::InvalidArgs(format!(

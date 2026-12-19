@@ -39,14 +39,6 @@ pub unsafe extern "C" fn miaopic_smart_folder_rename_async(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn miaopic_smart_folder_update_query_async(
-    handle: *const MiaoEngineHandle, request_id: u64, db_path: *const c_char, id: *const c_char,
-    query_text: *const c_char, callback: MiaoFfiAsyncCallback, user_data: *mut c_void,
-) -> MiaoFfiResult {
-    dispatch_db_2str(handle, request_id, db_path, id, "id", query_text, "query_text", callback, user_data, search_ops::smart_folder_update_query_sync)
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn miaopic_smart_folder_delete_async(
     handle: *const MiaoEngineHandle, request_id: u64, db_path: *const c_char, id: *const c_char,
     callback: MiaoFfiAsyncCallback, user_data: *mut c_void,
