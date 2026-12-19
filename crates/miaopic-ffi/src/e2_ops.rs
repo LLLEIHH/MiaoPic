@@ -107,8 +107,11 @@ pub fn e2_manage_model_pack_sync(config_dir: &Path, payload_json: &str) -> MiaoF
     match p.action.trim().to_ascii_lowercase().as_str() {
         "set_tier" | "settier" => {
             let t = p.tier.trim().to_ascii_lowercase();
-            if !matches!(t.as_str(), "auto" | "lite" | "pro") {
-                return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, "档位必须为 auto / lite / pro");
+            if !matches!(t.as_str(), "auto" | "lite" | "pro" | "custom") {
+                return MiaoFfiResult::err(
+                    MiaoFfiErrorCode::InvalidArgs,
+                    "档位必须为 auto / lite / pro / custom",
+                );
             }
             global_cfg.local_ai.active_tier = t;
             if let Err(e) = store.save(&global_cfg) {
@@ -119,12 +122,12 @@ pub fn e2_manage_model_pack_sync(config_dir: &Path, payload_json: &str) -> MiaoF
             e2_status_sync(config_dir, None)
         }
         "download" => {
-            let tier = if p.tier.eq_ignore_ascii_case("pro") { "pro" } else { "lite" };
+            let tier = miaopic_ai::local_models::normalize_tier(&p.tier);
             let cancel = begin_bg_task_cancel();
-            let label = if tier == "pro" {
-                "下载高精度多语档模型包 (Pro)"
-            } else {
-                "下载轻量流畅档模型包 (Lite)"
+            let label = match tier {
+                "pro" => "正在下载高精度版模型",
+                "custom" => "正在准备自定义模型",
+                _ => "正在下载轻量版模型",
             };
             match download_model_pack(&global_cfg.local_ai, tier, &cancel, |done, total, file| {
                 emit_qt_event(
@@ -140,7 +143,7 @@ pub fn e2_manage_model_pack_sync(config_dir: &Path, payload_json: &str) -> MiaoF
             }
         }
         "import_dir" | "importdir" => {
-            let tier = if p.tier.eq_ignore_ascii_case("pro") { "pro" } else { "lite" };
+            let tier = miaopic_ai::local_models::normalize_tier(&p.tier);
             match import_local_model_dir(&global_cfg.local_ai, tier, Path::new(p.src_dir.trim())) {
                 Ok(copied) => {
                     let _ = stop_local_worker_now();
@@ -150,7 +153,7 @@ pub fn e2_manage_model_pack_sync(config_dir: &Path, payload_json: &str) -> MiaoF
             }
         }
         "uninstall" => {
-            let tier = if p.tier.eq_ignore_ascii_case("pro") { "pro" } else { "lite" };
+            let tier = miaopic_ai::local_models::normalize_tier(&p.tier);
             let _ = stop_local_worker_now();
             match uninstall_model_pack(&global_cfg.local_ai, tier) {
                 Ok(()) => e2_status_sync(config_dir, None),

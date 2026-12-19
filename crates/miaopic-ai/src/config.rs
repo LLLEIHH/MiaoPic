@@ -143,14 +143,75 @@ pub struct ExternalMcpServerConfig {
     pub has_auth_token: bool,
 }
 
-/// 本地推理 Sidecar、两档模型包与 GPU/显存礼仪调度配置（E2）。
+/// 用户自定义本地离线模型配置（支持直链 URL、`repo_id:path` 或本机 `.onnx` 文件路径）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomLocalModelConfig {
+    /// 显示名称（默认「自定义模型」）
+    #[serde(default = "default_custom_model_name")]
+    pub name: String,
+    /// 搜图视觉模型（`vision.onnx`）：可填下载链接、`repo_id:path` 或本机文件路径
+    #[serde(default)]
+    pub vision_source: String,
+    /// 文本编码模型（`text.onnx`，可选，用于离线以文搜图）
+    #[serde(default)]
+    pub text_source: String,
+    /// 分词器文件（`tokenizer.model` 或 `tokenizer.json`，可选）
+    #[serde(default)]
+    pub tokenizer_source: String,
+    /// 识字检测模型（`ocr_det.onnx`，可选）
+    #[serde(default)]
+    pub ocr_det_source: String,
+    /// 识字识别模型（`ocr_rec.onnx`，可选）
+    #[serde(default)]
+    pub ocr_rec_source: String,
+    /// 识字字典文件（`dict.txt` 或 `inference.yml`，可选）
+    #[serde(default)]
+    pub ocr_dict_source: String,
+    /// 视觉模型输入尺寸（224 / 256 / 384 / 512，默认 224）
+    #[serde(default = "default_custom_image_size")]
+    pub image_size: u32,
+    /// 图像归一化标准：`"siglip"`（mean=0.5, std=0.5）或 `"clip"`（OpenAI CLIP）
+    #[serde(default = "default_normalize_mode")]
+    pub normalize_mode: String,
+}
+
+fn default_custom_model_name() -> String {
+    "自定义模型".into()
+}
+
+fn default_custom_image_size() -> u32 {
+    224
+}
+
+fn default_normalize_mode() -> String {
+    "siglip".into()
+}
+
+impl Default for CustomLocalModelConfig {
+    fn default() -> Self {
+        Self {
+            name: default_custom_model_name(),
+            vision_source: String::new(),
+            text_source: String::new(),
+            tokenizer_source: String::new(),
+            ocr_det_source: String::new(),
+            ocr_rec_source: String::new(),
+            ocr_dict_source: String::new(),
+            image_size: default_custom_image_size(),
+            normalize_mode: default_normalize_mode(),
+        }
+    }
+}
+
+/// 本地推理 Sidecar、模型包、自定义下载源与显存保护配置（E2）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalAiConfig {
     /// 是否启用本地多模态视觉检索与本地 OCR Sidecar
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// 活动模型档位：`"auto"`（跟随硬件自动推荐）| `"lite"` | `"pro"`
+    /// 活动模型档位：`"auto"`（跟随硬件自动推荐）| `"lite"` | `"pro"` | `"custom"`
     #[serde(default = "default_auto_str")]
     pub active_tier: String,
     /// 推理后端：`"auto"` | `"directml"` | `"cpu"`
@@ -174,9 +235,15 @@ pub struct LocalAiConfig {
     /// 自定义模型存放目录（留空默认 `%LOCALAPPDATA%/MiaoPic/models`）
     #[serde(default)]
     pub models_dir: String,
-    /// 模型包下载镜像前缀（可切换如 `https://hf-mirror.com`）
+    /// 模型下载源地址或模板（默认魔搭 `https://modelscope.cn/models`，支持 `https://hf-mirror.com` / `https://huggingface.co` 或 `{repo}`/`{path}` 模板）
     #[serde(default = "default_mirror_base_url")]
     pub mirror_base_url: String,
+    /// ONNX Runtime（DirectML）运行环境下载地址（留空使用官方 NuGet 包，支持自定义 `.nupkg`/`.zip`/`.dll` 链接）
+    #[serde(default = "default_runtime_download_url")]
+    pub runtime_download_url: String,
+    /// 用户自定义离线模型配置
+    #[serde(default)]
+    pub custom_model: CustomLocalModelConfig,
 }
 
 fn default_auto_str() -> String {
@@ -192,7 +259,11 @@ fn default_vram_limit_percent() -> u8 {
 }
 
 fn default_mirror_base_url() -> String {
-    "https://huggingface.co".into()
+    "https://modelscope.cn/models".into()
+}
+
+pub fn default_runtime_download_url() -> String {
+    "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.24.4/microsoft.ml.onnxruntime.directml.1.24.4.nupkg".into()
 }
 
 pub fn default_yield_whitelist() -> Vec<String> {
@@ -229,6 +300,8 @@ impl Default for LocalAiConfig {
             yield_process_whitelist: default_yield_whitelist(),
             models_dir: String::new(),
             mirror_base_url: default_mirror_base_url(),
+            runtime_download_url: default_runtime_download_url(),
+            custom_model: CustomLocalModelConfig::default(),
         }
     }
 }

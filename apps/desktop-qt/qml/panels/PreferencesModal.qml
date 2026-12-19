@@ -32,8 +32,8 @@ MGlassSplitModal {
         { id: "color",       icon: "palette",  label: "色彩管理",   subtitle: "广色域校准与 CMYK 印刷配置" },
         { id: "performance", icon: "cpu",      label: "性能与缓存", subtitle: "缩略图生成、缓存上限与磨砂效果" },
         { id: "workflow",    icon: "import",   label: "导入与编辑器", subtitle: "导入方式、去重与外部编辑器" },
-        { id: "ai",          icon: "smart",    label: "AI 设置",    subtitle: "模型接口、生图工作流与语义搜图" },
-        { id: "mcp",         icon: "plugins",  label: "MCP 服务",   subtitle: "本地服务、权限控制与外部工具连接" },
+        { id: "ai",          icon: "smart",    label: "AI 设置",    subtitle: "本地识图、在线模型与搜图索引" },
+        { id: "mcp",         icon: "plugins",  label: "MCP 服务",   subtitle: "外部工具连接、权限与浏览器采集" },
         { id: "shortcuts",   icon: "keyboard", label: "快捷键",     subtitle: "自定义键盘快捷键" }
     ]
 

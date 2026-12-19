@@ -21,8 +21,9 @@ pub use agent::{run_chat_turn, AgentTurnResult, ToolTraceItem};
 pub use client::{complete_text, test_provider_connection, test_provider_direct, ProviderTestResult};
 pub use comfyui::{inject_workflow_bindings, submit_and_fetch_images, upload_image_multipart};
 pub use config::{
-    default_yield_whitelist, external_mcp_secret_key, provider_secret_key, AiConfigStore,
-    AiGlobalConfig, AiLimitsConfig, AiProtocol, AiProviderConfig, AiSlotBinding, AiSlotsConfig,
+    default_runtime_download_url, default_yield_whitelist, external_mcp_secret_key,
+    provider_secret_key, AiConfigStore, AiGlobalConfig, AiLimitsConfig, AiProtocol,
+    AiProviderConfig, AiSlotBinding, AiSlotsConfig, CustomLocalModelConfig,
     ExternalMcpServerConfig, LocalAiConfig, McpServerConfig, INGEST_TOKEN_SECRET_KEY,
     MCP_TOKEN_SECRET_KEY,
 };
@@ -31,12 +32,13 @@ pub use embedding::{
     run_local_ocr_batch, search_by_crop, CropSearchHitCard, CropVisualSearchResult,
     LocalOcrBatchReport, SemanticBuildReport,
 };
-pub use http::{send_request, HttpRequest, HttpResponse};
+pub use http::{download_to_file, send_request, HttpRequest, HttpResponse};
 pub use image_gen::{
     run_image_generation, run_reference_pack_comfyui, ImageGenOutcome, ImageGenRequest,
 };
 pub use local_models::{
-    catalog_file_specs, download_model_pack, import_local_model_dir, list_model_packs,
+    catalog_file_specs, custom_file_specs, download_model_pack, ensure_onnx_runtime,
+    import_local_model_dir, list_model_packs, normalize_tier, resolve_download_url,
     resolve_models_dir, uninstall_model_pack, ModelFileSpec, ModelPackStatus,
 };
 pub use local_worker::{

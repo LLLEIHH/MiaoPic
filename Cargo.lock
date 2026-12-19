@@ -1565,6 +1565,7 @@ version = "3.0.0"
 dependencies = [
  "base64",
  "blake3",
+ "flate2",
  "miaopic-core",
  "png",
  "rand",

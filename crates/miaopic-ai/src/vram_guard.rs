@@ -44,11 +44,12 @@ pub struct GuardDecision {
     pub foreground_process: String,
 }
 
-/// 解析最终生效的模型档位（将 `"auto"` 映射为硬件自动推荐的 `"lite"` 或 `"pro"`）。
+/// 解析最终生效的模型档位（将 `"auto"` 映射为硬件自动推荐的 `"lite"` 或 `"pro"`，支持 `"custom"`）。
 pub fn resolve_effective_tier(cfg: &LocalAiConfig, hw: &HardwareProfile) -> String {
     match cfg.active_tier.trim().to_ascii_lowercase().as_str() {
         "pro" => "pro".to_string(),
         "lite" => "lite".to_string(),
+        "custom" => "custom".to_string(),
         _ => hw.recommended_tier.clone(),
     }
 }
@@ -79,7 +80,7 @@ pub fn evaluate_guard_policy(
         return GuardDecision {
             action: "run_cpu".into(),
             state_label: "running_cpu".into(),
-            reason: "已配置或推荐 CPU 推理模式（零显存占用）".into(),
+            reason: "当前使用 CPU 运行，不占显存".into(),
             vram_usage_percent: usage_pct,
             foreground_process: fg,
         };
@@ -90,7 +91,7 @@ pub fn evaluate_guard_policy(
             return GuardDecision {
                 action: "run_cpu".into(),
                 state_label: "running_cpu".into(),
-                reason: format!("显存占用高达 {usage_pct}%，交互检索自动降级 CPU 执行"),
+                reason: format!("显存已占用 {usage_pct}%，搜图已自动改用 CPU"),
                 vram_usage_percent: usage_pct,
                 foreground_process: fg,
             };
@@ -98,7 +99,7 @@ pub fn evaluate_guard_policy(
         return GuardDecision {
             action: "run_gpu".into(),
             state_label: "running_gpu".into(),
-            reason: "主动交互查询高优先级放行".into(),
+            reason: "显卡可用，正在加速搜图".into(),
             vram_usage_percent: usage_pct,
             foreground_process: fg,
         };
@@ -111,15 +112,15 @@ pub fn evaluate_guard_policy(
 
     if vram_exceeded || fg_matched {
         let trigger = if fg_matched {
-            format!("检测到前台专业软件 {} 正在运行", hw.foreground_process)
+            format!("正在使用 {}", hw.foreground_process)
         } else {
-            format!("当前显存占用 {usage_pct}% ≥ 礼仪阈值 {limit}%")
+            format!("显存占用已达 {usage_pct}%（上限 {limit}%）")
         };
         if cfg.fallback_to_cpu_on_yield {
             return GuardDecision {
                 action: "run_cpu".into(),
                 state_label: "running_cpu".into(),
-                reason: format!("{trigger}，后台索引已自动降级低优先级 CPU 续跑"),
+                reason: format!("{trigger}，后台处理已改用 CPU 继续"),
                 vram_usage_percent: usage_pct,
                 foreground_process: fg,
             };
@@ -127,7 +128,7 @@ pub fn evaluate_guard_policy(
         return GuardDecision {
             action: "pause".into(),
             state_label: "throttled_pause".into(),
-            reason: format!("{trigger}，后台索引已自动让步暂停并释放 GPU"),
+            reason: format!("{trigger}，后台处理已自动暂停让出显卡"),
             vram_usage_percent: usage_pct,
             foreground_process: fg,
         };
@@ -136,7 +137,7 @@ pub fn evaluate_guard_policy(
     GuardDecision {
         action: "run_gpu".into(),
         state_label: "running_gpu".into(),
-        reason: format!("GPU 资源充裕（显存占用 {usage_pct}% < {limit}%）"),
+        reason: format!("显卡空闲（显存占用 {usage_pct}%），可正常加速"),
         vram_usage_percent: usage_pct,
         foreground_process: fg,
     }
@@ -155,7 +156,7 @@ pub fn is_process_in_whitelist(process_name: &str, whitelist: &[String]) -> bool
 
 /// 根据显存与内存规格计算自动推荐档位与中文理由。
 pub fn recommend_tier_from_specs(
-    gpu_name: &str,
+    _gpu_name: &str,
     dedicated_vram_mb: u64,
     system_ram_mb: u64,
     is_discrete: bool,
@@ -165,27 +166,21 @@ pub fn recommend_tier_from_specs(
         (
             "pro".into(),
             "directml".into(),
-            format!(
-                "检测到独立显卡 {gpu_name}（{gb:.1} GB 显存），推荐「高精度多语档 Pro」（SigLIP2 + 完整 PP-OCRv4）以获得最佳中英文艺术风格检索精度"
-            ),
+            format!("推荐「高精度版」：当前显卡有 {gb:.1} GB 显存，搜图更准确"),
         )
     } else if dedicated_vram_mb >= 2_000 {
         let gb = (dedicated_vram_mb as f64) / 1024.0;
         (
             "lite".into(),
             "directml".into(),
-            format!(
-                "检测到显卡 {gpu_name}（{gb:.1} GB 显存），推荐「轻量流畅档 Lite」（INT8 量化，峰值显存 < 1GB），流畅不抢占设计软件显存"
-            ),
+            format!("推荐「轻量版」：当前显存 {gb:.1} GB，省资源且不卡设计软件"),
         )
     } else {
         let ram_gb = (system_ram_mb as f64) / 1024.0;
         (
             "lite".into(),
             "cpu".into(),
-            format!(
-                "当前为核显或低显存环境（系统内存 {ram_gb:.1} GB），推荐「轻量流畅档 Lite」+ CPU 模式，低内存高吞吐运行"
-            ),
+            format!("推荐「轻量版」：使用 CPU 离线运行（内存 {ram_gb:.0} GB），流畅不占显存"),
         )
     }
 }
@@ -241,7 +236,7 @@ struct GpuAdapterSample {
 impl Default for GpuAdapterSample {
     fn default() -> Self {
         Self {
-            name: "CPU / 未检测到独立 GPU".into(),
+            name: "未检测到独立显卡（使用 CPU）".into(),
             dedicated_vram_mb: 0,
             shared_vram_mb: 0,
             budget_mb: 0,

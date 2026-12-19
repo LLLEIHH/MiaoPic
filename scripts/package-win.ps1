@@ -213,9 +213,9 @@ if (-not $SkipBuild) {
         $cargoVendorCmd = " --config `"source.crates-io.replace-with='vendored-sources'`" --config `"source.vendored-sources.directory='$vendorNorm'`""
     }
 
-    Invoke-Step "构建 Rust Release (miaopic-ffi + miaopic-plugin-sidecar + miaopic-mcp + 精简 miaopic-installer stub + dev-tools 打包器)" {
+    Invoke-Step "构建 Rust Release (miaopic-ffi + miaopic-plugin-sidecar + miaopic-mcp + miaopic-ai-worker + 精简 miaopic-installer stub + dev-tools 打包器)" {
         # 通过 vcvars64.bat 初始化 link.exe 与 rc.exe，确保 VS 2026 / 受限环境下均可正常链接并嵌入安装器图标清单
-        $cargoCmd = "set VSLANG=1033 && call `"$($vs.VcVars)`" && cd /d `"$V3Root`" && cargo build --release -p miaopic-ffi -p miaopic-plugin-sidecar -p miaopic-mcp -p miaopic-installer$cargoVendorCmd"
+        $cargoCmd = "set VSLANG=1033 && call `"$($vs.VcVars)`" && cd /d `"$V3Root`" && cargo build --release -p miaopic-ffi -p miaopic-plugin-sidecar -p miaopic-mcp -p miaopic-ai-worker -p miaopic-installer$cargoVendorCmd"
         & cmd.exe /c $cargoCmd
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build --release 失败（退出码 $LASTEXITCODE）。"
@@ -247,6 +247,7 @@ $AppExeSrc = Join-Path $V3Root "build\windows-msvc-release\apps\desktop-qt\MiaoP
 $FfiDllSrc = Join-Path $V3Root "target\release\miaopic_ffi.dll"
 $SidecarExeSrc = Join-Path $V3Root "target\release\miaopic-plugin-sidecar.exe"
 $McpExeSrc = Join-Path $V3Root "target\release\miaopic-mcp.exe"
+$AiWorkerExeSrc = Join-Path $V3Root "target\release\miaopic-ai-worker.exe"
 $InstallerStub = Join-Path $OutDir "miaopic-installer-stub.exe"
 if (-not (Test-Path $InstallerStub)) {
     $InstallerStub = Join-Path $V3Root "target\release\miaopic-installer.exe"
@@ -256,7 +257,7 @@ if (-not (Test-Path $InstallerPacker)) {
     $InstallerPacker = $InstallerStub
 }
 
-foreach ($req in @($AppExeSrc, $FfiDllSrc, $SidecarExeSrc, $McpExeSrc, $InstallerStub, $InstallerPacker)) {
+foreach ($req in @($AppExeSrc, $FfiDllSrc, $SidecarExeSrc, $McpExeSrc, $AiWorkerExeSrc, $InstallerStub, $InstallerPacker)) {
     if (-not (Test-Path $req)) {
         throw "缺少必需构建产物：$req"
     }
@@ -275,6 +276,15 @@ Invoke-Step "准备部署目录并复制核心程序与外部资源" {
     Copy-Item -Path $FfiDllSrc -Destination (Join-Path $StageDir "miaopic_ffi.dll") -Force
     Copy-Item -Path $SidecarExeSrc -Destination (Join-Path $StageDir "miaopic-plugin-sidecar.exe") -Force
     Copy-Item -Path $McpExeSrc -Destination (Join-Path $StageDir "miaopic-mcp.exe") -Force
+    Copy-Item -Path $AiWorkerExeSrc -Destination (Join-Path $StageDir "miaopic-ai-worker.exe") -Force
+
+    # 部署浏览器采集插件（Chrome / Edge MV3 源码包，供用户直接加载）
+    $browserExtSrc = Join-Path $V3Root "extensions\browser-capture"
+    if (Test-Path $browserExtSrc) {
+        $dstExtParent = Join-Path $StageDir "extensions"
+        New-Item -ItemType Directory -Force -Path $dstExtParent | Out-Null
+        Copy-Item -Path $browserExtSrc -Destination (Join-Path $dstExtParent "browser-capture") -Recurse -Force
+    }
 
     # 自动刷新第三方开源版权与 Apache NOTICE 保留声明（GPL-3.0 第 7 条义务）
     & (Join-Path $ScriptDir "generate-third-party-notices.ps1")

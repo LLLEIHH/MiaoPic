@@ -1,8 +1,9 @@
-// PreferencesLocalAiSection.qml — E2 独立本地多模态推理 Sidecar、硬件自动档位推荐、两档模型包与显存礼仪控制中心
+// PreferencesLocalAiSection.qml — 偏好设置：本地 AI 识图、离线模型（支持自定义源与自定义模型）与显存保护
 pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Controls.Basic
+import QtQuick.Dialogs
 import QtQuick.Layouts
 import MiaoPic
 
@@ -11,12 +12,12 @@ ColumnLayout {
     spacing: 10
 
     readonly property var cfg: AiMcpController.localAiConfig || ({})
+    readonly property var customCfg: (cfg && cfg.customModel) ? cfg.customModel : ({})
     readonly property var hw: AiMcpController.hardwareProfile || ({})
     readonly property var guard: AiMcpController.vramGuardDecision || ({})
     readonly property var worker: AiMcpController.localWorkerStatus || ({})
     readonly property var vecStats: AiMcpController.vectorStats || ({})
     readonly property var visualStats: (vecStats && vecStats.visual) ? vecStats.visual : ({})
-    readonly property var textStats: (vecStats && vecStats.text) ? vecStats.text : ({})
 
     readonly property bool localEnabled: cfg.enabled !== false
     readonly property string activeTier: cfg.activeTier ? String(cfg.activeTier) : "auto"
@@ -25,17 +26,92 @@ ColumnLayout {
     readonly property bool yieldFg: cfg.yieldOnForegroundApps !== false
     readonly property bool fallbackCpu: cfg.fallbackToCpuOnYield !== false
 
-    Component.onCompleted: AiMcpController.refreshLocalAiStatus()
+    property string importTargetTier: "lite"
+    property bool showAdvancedSource: false
+    property bool showCustomEditor: false
+    property int customImageSize: Number(customCfg.imageSize || 224)
+    property string customNormMode: String(customCfg.normalizeMode || "siglip")
 
-    // 1. 硬件探测与显存礼仪实时看板
+    function saveCustomModelFields(): void {
+        AiMcpController.saveLocalAiConfig({
+            customModel: {
+                name: customNameInput.text.trim() || "自定义模型",
+                visionSource: customVisionInput.text.trim(),
+                textSource: customTextInput.text.trim(),
+                tokenizerSource: customTokInput.text.trim(),
+                ocrDetSource: customOcrDetInput.text.trim(),
+                ocrRecSource: customOcrRecInput.text.trim(),
+                ocrDictSource: customOcrDictInput.text.trim(),
+                imageSize: localSec.customImageSize,
+                normalizeMode: localSec.customNormMode
+            }
+        })
+    }
+
+    function syncInputsFromConfig(): void {
+        const c = localSec.cfg || ({})
+        const cm = (c && c.customModel) ? c.customModel : ({})
+        mirrorInput.text = String(c.mirrorBaseUrl || "https://modelscope.cn/models")
+        runtimeUrlInput.text = String(c.runtimeDownloadUrl || "")
+        modelsDirInput.text = String(c.modelsDir || "")
+        customNameInput.text = String(cm.name || "自定义模型")
+        customVisionInput.text = String(cm.visionSource || "")
+        customTextInput.text = String(cm.textSource || "")
+        customTokInput.text = String(cm.tokenizerSource || "")
+        customOcrDetInput.text = String(cm.ocrDetSource || "")
+        customOcrRecInput.text = String(cm.ocrRecSource || "")
+        customOcrDictInput.text = String(cm.ocrDictSource || "")
+        localSec.customImageSize = Number(cm.imageSize || 224)
+        localSec.customNormMode = String(cm.normalizeMode || "siglip")
+        if (localSec.activeTier === "custom") {
+            localSec.showCustomEditor = true
+        }
+    }
+
+    Component.onCompleted: {
+        AiMcpController.refreshLocalAiStatus()
+        syncInputsFromConfig()
+    }
+
+    Connections {
+        target: AiMcpController
+        function onLocalAiStateChanged(): void {
+            if (!mirrorInput.activeFocus && !runtimeUrlInput.activeFocus && !modelsDirInput.activeFocus
+                && !customNameInput.activeFocus && !customVisionInput.activeFocus
+                && !customTextInput.activeFocus && !customTokInput.activeFocus
+                && !customOcrDetInput.activeFocus && !customOcrRecInput.activeFocus
+                && !customOcrDictInput.activeFocus) {
+                localSec.syncInputsFromConfig()
+            }
+        }
+    }
+
+    FolderDialog {
+        id: importModelDirDialog
+        title: "选择包含本地模型文件的文件夹"
+        onAccepted: AiMcpController.importLocalModelDir(localSec.importTargetTier, selectedFolder.toString())
+    }
+
+    FolderDialog {
+        id: modelsRootDialog
+        title: "选择离线模型保存目录"
+        onAccepted: {
+            let p = selectedFolder.toString()
+            if (p.startsWith("file:///")) p = p.slice(8)
+            modelsDirInput.text = p
+            AiMcpController.saveLocalAiConfig({ modelsDir: p })
+        }
+    }
+
+    // 1. 本地识图开关与显卡状态
     MSettingsRow {
-        title: "本地视觉引擎与显存礼仪（离线 Sidecar）"
-        description: "独立子进程空闲自动退出，100% 归还显卡 VRAM，不与 PS / Blender / ComfyUI 抢显存"
+        title: "本地 AI 识图"
+        description: "完全离线运行，空闲自动释放显存，不卡 PS / Blender"
 
         RowLayout {
             spacing: 6
             MButton {
-                text: localSec.localEnabled ? "已启用" : "已停用"
+                text: localSec.localEnabled ? "已开启" : "已关闭"
                 compact: true
                 active: localSec.localEnabled
                 onClicked: AiMcpController.saveLocalAiConfig({ enabled: !localSec.localEnabled })
@@ -47,7 +123,7 @@ ColumnLayout {
                 onClicked: AiMcpController.stopLocalWorker()
             }
             MButton {
-                text: "刷新探测"
+                text: "刷新"
                 compact: true
                 onClicked: AiMcpController.refreshLocalAiStatus()
             }
@@ -72,12 +148,12 @@ ColumnLayout {
                         spacing: 8
                         MText {
                             Layout.fillWidth: true
-                            text: String(localSec.hw.gpuName || "正在探测硬件...")
+                            text: String(localSec.hw.gpuName || "正在检测显卡...")
                                 + (Number(localSec.hw.dedicatedVramMb || 0) > 0
-                                    ? (" · 显存 " + (Number(localSec.hw.dedicatedVramMb) / 1024.0).toFixed(1) + " GB")
+                                    ? (" · " + (Number(localSec.hw.dedicatedVramMb) / 1024.0).toFixed(1) + " GB 显存")
                                     : "")
                                 + (Number(localSec.hw.systemRamMb || 0) > 0
-                                    ? (" · 内存 " + (Number(localSec.hw.systemRamMb) / 1024.0).toFixed(0) + " GB")
+                                    ? (" · " + (Number(localSec.hw.systemRamMb) / 1024.0).toFixed(0) + " GB 内存")
                                     : "")
                             color: Theme.textEmphasis
                             fontSize: Theme.fontSizeXs
@@ -86,8 +162,8 @@ ColumnLayout {
                         }
                         MPill {
                             label: localSec.worker.running
-                                ? ("推理运行中 · PID " + Number(localSec.worker.pid || 0) + " (" + Number(localSec.worker.idleRemainingSecs || 0) + "s 后释放)")
-                                : "已休眠 · 0 VRAM"
+                                ? ("运行中 · " + Number(localSec.worker.idleRemainingSecs || 0) + " 秒后释放")
+                                : "空闲 · 不占显存"
                             active: Boolean(localSec.worker.running)
                         }
                     }
@@ -99,7 +175,7 @@ ColumnLayout {
                         visible: Number(localSec.hw.dedicatedVramMb || 0) > 0
 
                         MText {
-                            text: "当前显存水位 " + Math.round(Number(localSec.hw.vramUsagePercent || 0)) + "%"
+                            text: "显存占用 " + Math.round(Number(localSec.hw.vramUsagePercent || 0)) + "%"
                             color: Theme.textMuted
                             fontSize: Theme.fontSizeXs
                         }
@@ -117,17 +193,16 @@ ColumnLayout {
                             }
                         }
                         MText {
-                            text: "礼仪上限 " + localSec.vramLimit + "%"
+                            text: "上限 " + localSec.vramLimit + "%"
                             color: Theme.textMuted
                             fontSize: Theme.fontSizeXs
                         }
                     }
 
-                    // 自动推荐横幅
                     MText {
                         Layout.fillWidth: true
                         visible: String(localSec.hw.recommendationReason || "").length > 0
-                        text: "硬件推荐：" + String(localSec.hw.recommendationReason || "")
+                        text: String(localSec.hw.recommendationReason || "")
                         color: Theme.accent
                         fontSize: Theme.fontSizeXs
                         wrap: true
@@ -136,7 +211,7 @@ ColumnLayout {
                     MText {
                         Layout.fillWidth: true
                         visible: String(localSec.guard.reason || "").length > 0
-                        text: "调度状态：" + String(localSec.guard.reason || "")
+                        text: String(localSec.guard.reason || "")
                         color: Theme.textMuted
                         fontSize: Theme.fontSizeXs
                         wrap: true
@@ -146,19 +221,24 @@ ColumnLayout {
         ]
     }
 
-    // 2. 两档按需模型包（Lite 轻量流畅档 / Pro 高精度多语档）
+    // 2. 离线模型与下载源（内置两档 + 自定义模型 + 自定义下载源）
     MSettingsRow {
-        title: "本地多模态模型包（两档按需下载）"
-        description: "主安装包零模型体积负担；切换档位后按 modelKey 隔离向量空间，不混用"
+        title: "离线模型"
+        description: "按需下载，支持离线搜图和识字；也可自定义模型与下载源"
 
         MOptionChipsRow {
             model: [
                 { id: "auto", label: "自动推荐" },
-                { id: "lite", label: "轻量档 Lite" },
-                { id: "pro", label: "高精度档 Pro" }
+                { id: "lite", label: "轻量版" },
+                { id: "pro", label: "高精度版" },
+                { id: "custom", label: "自定义" }
             ]
             currentValue: localSec.activeTier
-            onSelected: (v) => AiMcpController.setLocalModelTier(String(v))
+            onSelected: (v) => {
+                const t = String(v)
+                if (t === "custom") localSec.showCustomEditor = true
+                AiMcpController.setLocalModelTier(t)
+            }
         }
 
         footer: [
@@ -166,14 +246,17 @@ ColumnLayout {
                 Layout.fillWidth: true
                 spacing: 8
 
+                // 模型包卡片（轻量版 / 高精度版 / 自定义）
                 Repeater {
                     model: AiMcpController.modelPacks
                     delegate: Rectangle {
                         id: packCard
                         required property var modelData
                         readonly property string tierId: String(modelData.tier || "lite")
+                        readonly property bool isCustom: tierId === "custom"
                         readonly property string stateStr: String(modelData.installState || "not_installed")
                         readonly property bool isReady: stateStr === "ready"
+                        readonly property bool ortReady: Boolean(modelData.onnxRuntimeReady)
 
                         Layout.fillWidth: true
                         implicitHeight: packCol.implicitHeight + 18
@@ -203,20 +286,20 @@ ColumnLayout {
                                 }
                                 MPill {
                                     visible: Boolean(packCard.modelData.recommended)
-                                    label: "硬件推荐"
+                                    label: "推荐"
                                     active: true
                                 }
                                 MPill {
                                     visible: Boolean(packCard.modelData.active)
-                                    label: "当前生效"
+                                    label: "使用中"
                                     active: false
                                 }
                                 Item { Layout.fillWidth: true }
                                 MText {
                                     text: packCard.isReady
-                                        ? "已就绪"
-                                        : (packCard.stateStr === "partial" ? "部分文件" : "未下载（离线视觉引擎可用）")
-                                    color: packCard.isReady ? Theme.statusOk : Theme.textMuted
+                                        ? (packCard.ortReady ? "已就绪" : "已下载（待装引擎）")
+                                        : (packCard.stateStr === "partial" ? "下载不完整" : (packCard.isCustom ? "未配置" : "未下载"))
+                                    color: (packCard.isReady && packCard.ortReady) ? Theme.statusOk : Theme.textMuted
                                     fontSize: Theme.fontSizeXs
                                 }
                             }
@@ -231,28 +314,48 @@ ColumnLayout {
 
                             RowLayout {
                                 Layout.fillWidth: true
-                                spacing: 8
+                                spacing: 6
                                 MText {
                                     Layout.fillWidth: true
-                                    text: "视觉：" + String(packCard.modelData.visionModelName || "")
-                                        + " · OCR：" + String(packCard.modelData.ocrModelName || "")
-                                        + " · 约 " + Number(packCard.modelData.estimatedDownloadMb || 0) + " MB"
-                                        + " · 峰值显存 ~" + (Number(packCard.modelData.peakVramMb || 0) / 1024.0).toFixed(1) + " GB"
+                                    text: packCard.isCustom
+                                        ? ("已装 " + (Number(packCard.modelData.installedBytes || 0) / (1024 * 1024)).toFixed(0) + " MB")
+                                        : ("约 " + Number(packCard.modelData.estimatedDownloadMb || 0) + " MB · 需显存约 "
+                                            + (Number(packCard.modelData.peakVramMb || 0) / 1024.0).toFixed(1) + " GB")
                                     color: Theme.textSecondary
                                     fontSize: Theme.fontSizeXs
                                     wrap: true
                                 }
 
                                 MButton {
-                                    text: packCard.isReady ? "重新校验" : "按需下载"
-                                    variant: packCard.isReady ? "default" : "primary"
+                                    visible: packCard.isCustom
+                                    text: localSec.showCustomEditor ? "收起设置" : "配置模型"
+                                    compact: true
+                                    onClicked: localSec.showCustomEditor = !localSec.showCustomEditor
+                                }
+                                MButton {
+                                    text: "导入目录"
                                     compact: true
                                     enabled: !AiMcpController.aiTaskRunning
-                                    onClicked: AiMcpController.downloadModelPack(packCard.tierId)
+                                    onClicked: {
+                                        localSec.importTargetTier = packCard.tierId
+                                        importModelDirDialog.open()
+                                    }
+                                }
+                                MButton {
+                                    text: packCard.isReady
+                                        ? (packCard.ortReady ? "检查更新" : "补全引擎")
+                                        : (packCard.isCustom ? "下载/加载" : "下载")
+                                    variant: (packCard.isReady && packCard.ortReady) ? "default" : "primary"
+                                    compact: true
+                                    enabled: !AiMcpController.aiTaskRunning
+                                    onClicked: {
+                                        if (packCard.isCustom) localSec.saveCustomModelFields()
+                                        AiMcpController.downloadModelPack(packCard.tierId)
+                                    }
                                 }
                                 MButton {
                                     visible: packCard.stateStr !== "not_installed"
-                                    text: "卸载"
+                                    text: "删除"
                                     variant: "danger"
                                     compact: true
                                     enabled: !AiMcpController.aiTaskRunning
@@ -263,43 +366,263 @@ ColumnLayout {
                     }
                 }
 
-                // 镜像源快捷配置
-                RowLayout {
+                // 自定义模型配置面板（点击「自定义」或「配置模型」展开）
+                Rectangle {
+                    visible: localSec.showCustomEditor
                     Layout.fillWidth: true
-                    spacing: 6
-                    MText {
-                        text: "下载镜像源"
-                        color: Theme.textMuted
-                        fontSize: Theme.fontSizeXs
-                    }
-                    MTextField {
-                        id: mirrorInput
-                        Layout.fillWidth: true
-                        text: String(localSec.cfg.mirrorBaseUrl || "https://huggingface.co")
-                        placeholder: "https://huggingface.co 或 https://hf-mirror.com"
-                    }
-                    MButton {
-                        text: "国内镜像"
-                        compact: true
-                        onClicked: {
-                            mirrorInput.text = "https://hf-mirror.com"
-                            AiMcpController.saveLocalAiConfig({ mirrorBaseUrl: "https://hf-mirror.com" })
+                    implicitHeight: customCol.implicitHeight + 20
+                    radius: Theme.radiusSm
+                    color: Theme.isDark ? "#16FFFFFF" : "#100F172A"
+                    border.width: 1
+                    border.color: Theme.accentRing
+
+                    ColumnLayout {
+                        id: customCol
+                        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
+                        spacing: 7
+
+                        MText {
+                            Layout.fillWidth: true
+                            text: "自定义模型（可填下载链接、仓库路径「组织/仓库:文件路径」或本机文件路径）"
+                            color: Theme.textMuted
+                            fontSize: Theme.fontSizeXs
+                            wrap: true
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            MText { text: "名称"; Layout.preferredWidth: 68; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+                            MTextField { id: customNameInput; Layout.fillWidth: true; placeholder: "如：我的 SigLIP2 模型" }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            MText { text: "搜图模型"; Layout.preferredWidth: 68; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+                            MTextField { id: customVisionInput; Layout.fillWidth: true; placeholder: "vision.onnx 下载链接 / 仓库路径 / 本机路径" }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            MText { text: "文本模型"; Layout.preferredWidth: 68; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+                            MTextField { id: customTextInput; Layout.fillWidth: true; placeholder: "可选：text.onnx（用于离线以文搜图）" }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            MText { text: "分词文件"; Layout.preferredWidth: 68; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+                            MTextField { id: customTokInput; Layout.fillWidth: true; placeholder: "可选：tokenizer.model 或 tokenizer.json" }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            MText { text: "识字检测"; Layout.preferredWidth: 68; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+                            MTextField { id: customOcrDetInput; Layout.fillWidth: true; placeholder: "可选：ocr_det.onnx 链接或本机路径" }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            MText { text: "识字识别"; Layout.preferredWidth: 68; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+                            MTextField { id: customOcrRecInput; Layout.fillWidth: true; placeholder: "可选：ocr_rec.onnx 链接或本机路径" }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            MText { text: "识字字典"; Layout.preferredWidth: 68; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+                            MTextField { id: customOcrDictInput; Layout.fillWidth: true; placeholder: "可选：inference.yml 或 dict.txt" }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            MText { text: "输入尺寸"; Layout.preferredWidth: 68; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+                            MOptionChipsRow {
+                                model: [
+                                    { id: 224, label: "224" },
+                                    { id: 256, label: "256" },
+                                    { id: 384, label: "384" },
+                                    { id: 512, label: "512" }
+                                ]
+                                currentValue: localSec.customImageSize
+                                onSelected: (v) => { localSec.customImageSize = Number(v) }
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            MText { text: "色彩标准"; Layout.preferredWidth: 68; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+                            MOptionChipsRow {
+                                model: [
+                                    { id: "siglip", label: "SigLIP" },
+                                    { id: "clip", label: "CLIP" }
+                                ]
+                                currentValue: localSec.customNormMode
+                                onSelected: (v) => { localSec.customNormMode = String(v) }
+                            }
+                            Item { Layout.fillWidth: true }
+                            MButton {
+                                text: "保存"
+                                compact: true
+                                onClicked: localSec.saveCustomModelFields()
+                            }
+                            MButton {
+                                text: "保存并下载"
+                                variant: "primary"
+                                compact: true
+                                enabled: !AiMcpController.aiTaskRunning
+                                onClicked: {
+                                    localSec.saveCustomModelFields()
+                                    AiMcpController.setLocalModelTier("custom")
+                                    AiMcpController.downloadModelPack("custom")
+                                }
+                            }
                         }
                     }
-                    MButton {
-                        text: "保存"
-                        compact: true
-                        onClicked: AiMcpController.saveLocalAiConfig({ mirrorBaseUrl: mirrorInput.text.trim() })
+                }
+
+                // 自定义下载源区域
+                Rectangle {
+                    Layout.fillWidth: true
+                    implicitHeight: srcCol.implicitHeight + 16
+                    radius: Theme.radiusSm
+                    color: Theme.isDark ? "#12FFFFFF" : "#0B0F172A"
+                    border.width: 1
+                    border.color: Theme.isDark ? "#20FFFFFF" : "#1A0F172A"
+
+                    ColumnLayout {
+                        id: srcCol
+                        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
+                        spacing: 6
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            MText {
+                                text: "下载源"
+                                color: Theme.textMuted
+                                fontSize: Theme.fontSizeXs
+                            }
+                            MButton {
+                                text: "魔搭（国内推荐）"
+                                compact: true
+                                active: mirrorInput.text.indexOf("modelscope.cn") >= 0
+                                onClicked: {
+                                    mirrorInput.text = "https://modelscope.cn/models"
+                                    AiMcpController.saveLocalAiConfig({ mirrorBaseUrl: "https://modelscope.cn/models" })
+                                }
+                            }
+                            MButton {
+                                text: "HF 镜像"
+                                compact: true
+                                active: mirrorInput.text.indexOf("hf-mirror.com") >= 0
+                                onClicked: {
+                                    mirrorInput.text = "https://hf-mirror.com"
+                                    AiMcpController.saveLocalAiConfig({ mirrorBaseUrl: "https://hf-mirror.com" })
+                                }
+                            }
+                            MButton {
+                                text: "官方源"
+                                compact: true
+                                active: mirrorInput.text.indexOf("huggingface.co") >= 0
+                                onClicked: {
+                                    mirrorInput.text = "https://huggingface.co"
+                                    AiMcpController.saveLocalAiConfig({ mirrorBaseUrl: "https://huggingface.co" })
+                                }
+                            }
+                            Item { Layout.fillWidth: true }
+                            MButton {
+                                text: localSec.showAdvancedSource ? "收起高级" : "高级"
+                                compact: true
+                                variant: "ghost"
+                                onClicked: localSec.showAdvancedSource = !localSec.showAdvancedSource
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            MTextField {
+                                id: mirrorInput
+                                Layout.fillWidth: true
+                                placeholder: "自定义下载源地址，支持 {repo} 和 {path} 模板"
+                            }
+                            MButton {
+                                text: "保存"
+                                compact: true
+                                onClicked: AiMcpController.saveLocalAiConfig({ mirrorBaseUrl: mirrorInput.text.trim() })
+                            }
+                        }
+
+                        // 高级项：推理引擎下载地址 & 本地存放目录
+                        ColumnLayout {
+                            visible: localSec.showAdvancedSource
+                            Layout.fillWidth: true
+                            spacing: 6
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+                                MText {
+                                    text: "引擎源"
+                                    Layout.preferredWidth: 52
+                                    color: Theme.textMuted
+                                    fontSize: Theme.fontSizeXs
+                                }
+                                MTextField {
+                                    id: runtimeUrlInput
+                                    Layout.fillWidth: true
+                                    placeholder: "留空使用微软官方 DirectML 运行时（支持 .nupkg/.zip/.dll）"
+                                }
+                                MButton {
+                                    text: "保存"
+                                    compact: true
+                                    onClicked: AiMcpController.saveLocalAiConfig({ runtimeDownloadUrl: runtimeUrlInput.text.trim() })
+                                }
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+                                MText {
+                                    text: "存放目录"
+                                    Layout.preferredWidth: 52
+                                    color: Theme.textMuted
+                                    fontSize: Theme.fontSizeXs
+                                }
+                                MTextField {
+                                    id: modelsDirInput
+                                    Layout.fillWidth: true
+                                    placeholder: "留空默认存放在系统本地数据目录"
+                                }
+                                MButton {
+                                    text: "选择"
+                                    compact: true
+                                    onClicked: modelsRootDialog.open()
+                                }
+                                MButton {
+                                    text: "保存"
+                                    compact: true
+                                    onClicked: AiMcpController.saveLocalAiConfig({ modelsDir: modelsDirInput.text.trim() })
+                                }
+                            }
+                        }
                     }
                 }
             }
         ]
     }
 
-    // 3. 显存礼仪精细调节
+    // 3. 显存保护
     MSettingsRow {
-        title: "显存礼仪策略"
-        description: "控制空闲自动退显存时长、显存水位上限与专业图形软件前台让步行为"
+        title: "显存保护"
+        description: "空闲自动释放显存，避免和修图、建模软件抢资源"
 
         footer: [
             ColumnLayout {
@@ -310,8 +633,8 @@ ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 8
                     MText {
-                        text: "空闲自动退显存"
-                        Layout.preferredWidth: 112
+                        text: "空闲自动释放"
+                        Layout.preferredWidth: 96
                         color: Theme.textMuted
                         fontSize: Theme.fontSizeXs
                     }
@@ -319,7 +642,7 @@ ColumnLayout {
                         model: [
                             { id: 15, label: "15 秒" },
                             { id: 30, label: "30 秒（推荐）" },
-                            { id: 60, label: "60 秒" },
+                            { id: 60, label: "1 分钟" },
                             { id: 120, label: "2 分钟" }
                         ]
                         currentValue: localSec.idleSecs
@@ -331,8 +654,8 @@ ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 8
                     MText {
-                        text: "后台显存上限"
-                        Layout.preferredWidth: 112
+                        text: "显存占用上限"
+                        Layout.preferredWidth: 96
                         color: Theme.textMuted
                         fontSize: Theme.fontSizeXs
                     }
@@ -351,13 +674,13 @@ ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 6
                     MButton {
-                        text: localSec.yieldFg ? "✓ 前台 PS/Blender/ComfyUI 自动让步" : "○ 前台专业软件自动让步（关）"
+                        text: localSec.yieldFg ? "✓ 使用 PS / Blender 等软件时自动让出显卡" : "○ 使用设计软件时自动让出显卡"
                         compact: true
                         active: localSec.yieldFg
                         onClicked: AiMcpController.saveLocalAiConfig({ yieldOnForegroundApps: !localSec.yieldFg })
                     }
                     MButton {
-                        text: localSec.fallbackCpu ? "✓ 让步时降级低优先级 CPU 续跑" : "○ 让步时暂停等待 GPU 空闲"
+                        text: localSec.fallbackCpu ? "✓ 让出显卡时改用 CPU 继续" : "○ 让出显卡时暂停等待"
                         compact: true
                         active: localSec.fallbackCpu
                         onClicked: AiMcpController.saveLocalAiConfig({ fallbackToCpuOnYield: !localSec.fallbackCpu })
@@ -367,25 +690,24 @@ ColumnLayout {
         ]
     }
 
-    // 4. 双轨向量索引（视觉 f16 SIMD + 文本）与本地离线 OCR 操作区
+    // 4. 离线搜图与识字
     MSettingsRow {
-        title: "本地视觉索引与离线 OCR"
-        description: "视觉轨已索引 " + Number(localSec.visualStats.indexedAssets || 0)
+        title: "离线搜图与识字"
+        description: "已索引 " + Number(localSec.visualStats.indexedAssets || 0)
             + " / " + Number(localSec.vecStats.totalAssets || 0)
-            + " 项（支持灯箱局部框选搜图与离线以文搜图）· 文本轨 "
-            + Number(localSec.textStats.indexedAssets || 0) + " 项"
+            + " 张图片，支持局部框选找相似图和识别图中文字"
 
         RowLayout {
             spacing: 6
             MButton {
-                text: AiMcpController.aiTaskRunning ? "处理中..." : "构建视觉索引"
+                text: AiMcpController.aiTaskRunning ? "处理中..." : "建立搜图索引"
                 variant: "primary"
                 compact: true
                 enabled: LibraryController.libraryOpen && !LibraryController.readOnly && !AiMcpController.aiTaskRunning
                 onClicked: AiMcpController.buildVisualIndex([])
             }
             MButton {
-                text: "批量本地 OCR"
+                text: "识别图中文字"
                 compact: true
                 enabled: LibraryController.libraryOpen && !LibraryController.readOnly && !AiMcpController.aiTaskRunning
                 onClicked: AiMcpController.runLocalOcr([])

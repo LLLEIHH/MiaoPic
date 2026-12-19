@@ -65,13 +65,13 @@ ColumnLayout {
 
     // 1. 模型服务商选择与新增
     MSettingsRow {
-        title: "AI 模型服务商"
-        description: "API Key 仅在本机加密保存，不参与同步"
+        title: "AI 模型服务"
+        description: "配置云端或本地 API，密钥仅在本机加密保存"
 
         MButton {
-            text: "+ 新增"
+            text: "+ 添加"
             compact: true
-            onClicked: AiMcpController.addProvider("自定义 OpenAI 兼容", "openai-compatible", "https://api.openai.com/v1", "gpt-4.1-mini")
+            onClicked: AiMcpController.addProvider("自定义服务", "openai-compatible", "https://api.openai.com/v1", "gpt-4.1-mini")
         }
 
         footer: [
@@ -117,8 +117,8 @@ ColumnLayout {
                 Layout.fillWidth: true
                 spacing: 8
                 MText {
-                    text: "显示名称"
-                    Layout.preferredWidth: 88
+                    text: "名称"
+                    Layout.preferredWidth: 76
                     color: Theme.textMuted
                     fontSize: Theme.fontSizeXs
                 }
@@ -133,14 +133,14 @@ ColumnLayout {
                 Layout.fillWidth: true
                 spacing: 8
                 MText {
-                    text: "协议类型"
-                    Layout.preferredWidth: 88
+                    text: "接口类型"
+                    Layout.preferredWidth: 76
                     color: Theme.textMuted
                     fontSize: Theme.fontSizeXs
                 }
                 MOptionChipsRow {
                     model: [
-                        { id: "openai-compatible", label: "OpenAI 兼容 / Ollama" },
+                        { id: "openai-compatible", label: "OpenAI 兼容" },
                         { id: "gemini", label: "Gemini" },
                         { id: "anthropic", label: "Anthropic" },
                         { id: "comfyui", label: "ComfyUI" }
@@ -154,8 +154,8 @@ ColumnLayout {
                 Layout.fillWidth: true
                 spacing: 8
                 MText {
-                    text: "Base URL"
-                    Layout.preferredWidth: 88
+                    text: "接口地址"
+                    Layout.preferredWidth: 76
                     color: Theme.textMuted
                     fontSize: Theme.fontSizeXs
                 }
@@ -170,8 +170,8 @@ ColumnLayout {
                 Layout.fillWidth: true
                 spacing: 8
                 MText {
-                    text: "默认模型"
-                    Layout.preferredWidth: 88
+                    text: "模型名称"
+                    Layout.preferredWidth: 76
                     color: Theme.textMuted
                     fontSize: Theme.fontSizeXs
                 }
@@ -187,7 +187,7 @@ ColumnLayout {
                 spacing: 8
                 MText {
                     text: "API Key"
-                    Layout.preferredWidth: 88
+                    Layout.preferredWidth: 76
                     color: Theme.textMuted
                     fontSize: Theme.fontSizeXs
                 }
@@ -196,8 +196,8 @@ ColumnLayout {
                     Layout.fillWidth: true
                     secret: true
                     placeholder: (aiTab.currentProvider() && aiTab.currentProvider().hasApiKey)
-                        ? "已保存（留空保持不变）"
-                        : "本地服务可留空"
+                        ? "已保存（留空不变）"
+                        : "本地服务可不填"
                 }
                 MButton {
                     visible: Boolean(aiTab.currentProvider() && aiTab.currentProvider().hasApiKey)
@@ -225,7 +225,7 @@ ColumnLayout {
                     }
                 }
                 MButton {
-                    text: "保存配置"
+                    text: "保存"
                     variant: "primary"
                     compact: true
                     enabled: aiTab.selectedProviderId.length > 0
@@ -258,20 +258,20 @@ ColumnLayout {
         }
     }
 
-    // 3. 任务能力槽位快捷绑定（将当前选中的服务商绑定为 VLM / LLM / Embedding 槽位）
+    // 3. 任务能力槽位快捷绑定
     MSettingsRow {
-        title: "模型用途分配"
-        description: "看图: " + String((AiMcpController.slotsConfig.vlm && AiMcpController.slotsConfig.vlm.model) || "未设置")
-            + " · 对话: " + String((AiMcpController.slotsConfig.llm && AiMcpController.slotsConfig.llm.model) || "未设置")
-            + " · 搜图: " + String((AiMcpController.slotsConfig.embedding && AiMcpController.slotsConfig.embedding.model) || "未设置")
-            + " · 生图: " + String((AiMcpController.slotsConfig.imageGen && AiMcpController.slotsConfig.imageGen.model) || "未设置")
+        title: "默认用途"
+        description: "看图：" + String((AiMcpController.slotsConfig.vlm && AiMcpController.slotsConfig.vlm.model) || "未设置")
+            + " · 对话：" + String((AiMcpController.slotsConfig.llm && AiMcpController.slotsConfig.llm.model) || "未设置")
+            + " · 搜图：" + String((AiMcpController.slotsConfig.embedding && AiMcpController.slotsConfig.embedding.model) || "未设置")
+            + " · 生图：" + String((AiMcpController.slotsConfig.imageGen && AiMcpController.slotsConfig.imageGen.model) || "未设置")
 
         footer: [
             Flow {
                 Layout.fillWidth: true
                 spacing: 6
                 MButton {
-                    text: "设为看图模型"
+                    text: "用于看图"
                     compact: true
                     enabled: aiTab.selectedProviderId.length > 0
                     onClicked: {
@@ -280,7 +280,7 @@ ColumnLayout {
                     }
                 }
                 MButton {
-                    text: "设为对话模型"
+                    text: "用于对话"
                     compact: true
                     enabled: aiTab.selectedProviderId.length > 0
                     onClicked: {
@@ -289,25 +289,25 @@ ColumnLayout {
                     }
                 }
                 MButton {
-                    text: "设为搜图向量"
+                    text: "用于搜图"
                     compact: true
                     enabled: aiTab.selectedProviderId.length > 0
                     onClicked: {
                         AiMcpController.setSlotBinding("embedding", aiTab.selectedProviderId, modelInput.text, 1024)
-                        AppShellController.showToast("已设为搜图向量模型", "ok")
+                        AppShellController.showToast("已设为搜图模型", "ok")
                     }
                 }
                 MButton {
-                    text: "设为云端生图"
+                    text: "用于生图"
                     compact: true
                     enabled: aiTab.selectedProviderId.length > 0
                     onClicked: {
                         AiMcpController.setSlotBinding("imageGen", aiTab.selectedProviderId, modelInput.text, 1024)
-                        AppShellController.showToast("已设为云端生图模型", "ok")
+                        AppShellController.showToast("已设为生图模型", "ok")
                     }
                 }
                 MButton {
-                    text: "设为 ComfyUI"
+                    text: "用于 ComfyUI"
                     compact: true
                     enabled: aiTab.selectedProviderId.length > 0
                     onClicked: {
@@ -319,13 +319,13 @@ ColumnLayout {
         ]
     }
 
-    // 3b. ComfyUI 工作流模板注册表
+    // 3b. ComfyUI 工作流模板
     MSettingsRow {
-        title: "ComfyUI 工作流模板"
-        description: "支持导入 ComfyUI 导出的 API JSON 工作流"
+        title: "ComfyUI 工作流"
+        description: "导入从 ComfyUI 导出的 API 工作流（JSON）"
 
         MButton {
-            text: comfyImportBox.visible ? "收起" : "+ 导入模板"
+            text: comfyImportBox.visible ? "收起" : "+ 导入"
             compact: true
             onClicked: comfyImportBox.visible = !comfyImportBox.visible
         }
@@ -344,18 +344,18 @@ ColumnLayout {
                     MTextField {
                         id: comfyTplName
                         Layout.fillWidth: true
-                        placeholder: "模板名称（如：Flux 重绘 / 一键抠图）"
+                        placeholder: "工作流名称（如：Flux 重绘 / 一键抠图）"
                     }
                     MTextField {
                         id: comfyTplJson
                         Layout.fillWidth: true
-                        placeholder: "粘贴 ComfyUI API JSON 内容..."
+                        placeholder: "粘贴工作流 JSON 内容..."
                     }
                     RowLayout {
                         Layout.fillWidth: true
                         Item { Layout.fillWidth: true }
                         MButton {
-                            text: "导入模板"
+                            text: "保存"
                             variant: "primary"
                             compact: true
                             enabled: comfyTplJson.text.trim().length > 0
@@ -405,12 +405,12 @@ ColumnLayout {
         ]
     }
 
-    // 4. 语义向量索引管理
+    // 4. 云端语义搜图索引
     MSettingsRow {
-        title: "以文搜图索引"
+        title: "云端以文搜图"
         description: "已索引 " + Number(AiMcpController.semanticStats.indexedAssets || 0)
             + " / " + Number(AiMcpController.semanticStats.totalAssets || 0)
-            + " 项 · 搜索栏输入「?描述」即可语义搜图"
+            + " 项，搜索栏输入「?描述」即可找图"
 
         RowLayout {
             spacing: 6
@@ -431,7 +431,7 @@ ColumnLayout {
 
     // 5. 批量安全确认阈值
     MSettingsRow {
-        title: "批量操作确认阈值"
+        title: "批量修改前确认"
         description: "AI 单次修改超过该数量时，先弹窗确认"
 
         MOptionChipsRow {

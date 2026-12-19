@@ -36,17 +36,17 @@ ColumnLayout {
         AiMcpController.refreshSuggestedTags("pending")
     }
 
-    // 1. 本地 Streamable HTTP MCP Server 启停与状态
+    // 1. 本地 MCP 服务启停与状态
     MSettingsRow {
         title: "本地 MCP 服务"
         description: AiMcpController.mcpRunning
-            ? ("运行中 · " + AiMcpController.mcpEndpoint + "（可供外部 AI 工具连接）")
-            : "已停止 · 仅本机可访问"
+            ? ("已开启 · " + AiMcpController.mcpEndpoint + "（外部 AI 工具可连接）")
+            : "未开启 · 仅允许本机连接"
 
         RowLayout {
             spacing: 6
             MButton {
-                text: AiMcpController.mcpRunning ? "停止服务" : "启动服务"
+                text: AiMcpController.mcpRunning ? "关闭服务" : "开启服务"
                 variant: AiMcpController.mcpRunning ? "danger" : "primary"
                 compact: true
                 onClicked: {
@@ -66,10 +66,10 @@ ColumnLayout {
         }
     }
 
-    // 2. 客户端一键接入配置（Streamable HTTP / Stdio 桥接器）
+    // 2. 客户端一键接入配置
     MSettingsRow {
         title: "连接外部 AI 工具"
-        description: "复制配置到 Cursor、Claude 等工具即可连接本素材库"
+        description: "复制配置到 Cursor、Claude 等工具，即可读写本素材库"
 
         RowLayout {
             spacing: 6
@@ -85,7 +85,7 @@ ColumnLayout {
                 onClicked: AiMcpController.copyStdioMcpConfig()
             }
             MButton {
-                text: "重置令牌"
+                text: "重置密钥"
                 compact: true
                 onClicked: AiMcpController.rotateMcpToken()
             }
@@ -106,7 +106,7 @@ ColumnLayout {
                     spacing: 3
                     MText {
                         Layout.fillWidth: true
-                        text: "Endpoint: " + AiMcpController.mcpEndpoint
+                        text: "服务地址：" + AiMcpController.mcpEndpoint
                         fontFamily: Theme.fontMono
                         fontSize: Theme.fontSizeXs
                         color: Theme.textEmphasis
@@ -114,7 +114,7 @@ ColumnLayout {
                     }
                     MText {
                         Layout.fillWidth: true
-                        text: "Stdio Bridge: " + AiMcpController.mcpBridgePath
+                        text: "桥接程序：" + AiMcpController.mcpBridgePath
                         fontFamily: Theme.fontMono
                         fontSize: Theme.fontSizeXs
                         color: Theme.textMuted
@@ -125,10 +125,10 @@ ColumnLayout {
         ]
     }
 
-    // 3. 4 档分级权限开关（默认不开放物理删除与回收站）
+    // 3. 分级权限开关
     MSettingsRow {
-        title: "权限控制"
-        description: "只读库禁止写入；默认不允许删除文件"
+        title: "允许的操作"
+        description: "只读库不可写入；默认禁止删除原文件"
 
         footer: [
             ColumnLayout {
@@ -139,14 +139,14 @@ ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 6
                     MButton {
-                        text: (mcpTab.permBool("read", true) ? "✓ " : "✕ ") + "1. 查询与看图"
+                        text: (mcpTab.permBool("read", true) ? "✓ " : "✕ ") + "查询与看图"
                         compact: true
                         variant: "default"
                         active: mcpTab.permBool("read", true)
                         onClicked: mcpTab.togglePerm("read", !mcpTab.permBool("read", true))
                     }
                     MButton {
-                        text: (mcpTab.permBool("organize", true) ? "✓ " : "✕ ") + "2. 编辑标签与目录"
+                        text: (mcpTab.permBool("organize", true) ? "✓ " : "✕ ") + "整理标签与文件夹"
                         compact: true
                         variant: "default"
                         active: mcpTab.permBool("organize", true)
@@ -157,14 +157,14 @@ ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 6
                     MButton {
-                        text: (mcpTab.permBool("board", true) ? "✓ " : "✕ ") + "3. 编辑白板"
+                        text: (mcpTab.permBool("board", true) ? "✓ " : "✕ ") + "编辑白板"
                         compact: true
                         variant: "default"
                         active: mcpTab.permBool("board", true)
                         onClicked: mcpTab.togglePerm("board", !mcpTab.permBool("board", true))
                     }
                     MButton {
-                        text: (mcpTab.permBool("generateExport", false) ? "✓ " : "✕ ") + "4. 生图与导出（需确认）"
+                        text: (mcpTab.permBool("generateExport", false) ? "✓ " : "✕ ") + "生图与导出（需确认）"
                         compact: true
                         variant: "default"
                         active: mcpTab.permBool("generateExport", false)
@@ -175,55 +175,55 @@ ColumnLayout {
         ]
     }
 
-    // 3b. E3 审批策略与受控治理工作台（严格先审后改 vs 高效信任模式 + 建议标签池 + 废片选优）
+    // 3b. AI 修改确认方式与整理工具入口
     MSettingsRow {
-        title: "MCP 写入审批策略"
+        title: "AI 修改确认方式"
         description: AiMcpController.mcpApprovalMode === "trust"
-            ? "高效信任模式：小批量直写并记录审计批次（可一键撤销），大批量仍弹确认"
-            : "严格先审后改（推荐）：外部 MCP 修改元数据/目录一律生成 Diff 提案，在桌面端逐项勾选确认后落盘"
+            ? "自动保存：小批量修改直接生效，随时可在下方撤销"
+            : "先预览再保存（推荐）：外部 AI 修改标签或目录前，先弹窗确认"
 
         MOptionChipsRow {
             model: [
-                { id: "strict_diff", label: "严格先审后改" },
-                { id: "trust", label: "高效信任模式" }
+                { id: "strict_diff", label: "先预览再保存" },
+                { id: "trust", label: "自动保存" }
             ]
             currentValue: AiMcpController.mcpApprovalMode
             onSelected: (v) => AiMcpController.setMcpApprovalMode(String(v))
         }
 
         footer: [
-            RowLayout {
+            Flow {
                 Layout.fillWidth: true
                 spacing: 6
 
                 MButton {
-                    text: "待审 Diff 提案" + (AiMcpController.pendingProposalCount > 0 ? (" (" + AiMcpController.pendingProposalCount + ")") : "")
+                    text: "待确认修改" + (AiMcpController.pendingProposalCount > 0 ? (" (" + AiMcpController.pendingProposalCount + ")") : "")
                     compact: true
                     variant: AiMcpController.pendingProposalCount > 0 ? "primary" : "default"
                     enabled: LibraryController.libraryOpen
                     onClicked: AiMcpController.openDiffPreview("")
                 }
                 MButton {
-                    text: "建议新标签池" + (AiMcpController.suggestedTagCount > 0 ? (" (" + AiMcpController.suggestedTagCount + ")") : "")
+                    text: "AI 建议标签" + (AiMcpController.suggestedTagCount > 0 ? (" (" + AiMcpController.suggestedTagCount + ")") : "")
                     compact: true
                     variant: AiMcpController.suggestedTagCount > 0 ? "primary" : "default"
                     enabled: LibraryController.libraryOpen
                     onClicked: AiMcpController.setSuggestedTagsModalOpen(true)
                 }
                 MButton {
-                    text: "近似废片选优"
+                    text: "相似图筛选"
                     compact: true
                     enabled: LibraryController.libraryOpen
                     onClicked: AiMcpController.setCullingModalOpen(true)
                 }
                 MButton {
-                    text: "多模态参考包"
+                    text: "参考图打包"
                     compact: true
                     enabled: LibraryController.libraryOpen
                     onClicked: AiMcpController.openReferencePackModal("")
                 }
                 MButton {
-                    text: "Watch Inbox"
+                    text: "监控自动导入"
                     compact: true
                     enabled: LibraryController.libraryOpen
                     onClicked: AiMcpController.setWatchInboxModalOpen(true)
@@ -232,26 +232,26 @@ ColumnLayout {
         ]
     }
 
-    // 3c. E4 浏览器扩展采集配对（独立低权 Ingest Token，与 MCP 高权令牌严格隔离）
+    // 3c. 浏览器采集插件配对
     MSettingsRow {
-        title: "浏览器灵感捕获（Chrome / Edge MV3）"
-        description: "使用独立采集令牌将 Midjourney / 即梦 / 可灵及网页参考图一键存入本库（目录：v3/extensions/browser-capture）"
+        title: "浏览器采集插件"
+        description: "配合 Chrome / Edge 插件，一键保存网页与 AI 绘图工具中的参考图"
 
         RowLayout {
             spacing: 6
             MButton {
-                text: "复制采集地址"
+                text: "复制地址"
                 compact: true
                 onClicked: AiMcpController.copyIngestEndpoint()
             }
             MButton {
-                text: "复制采集令牌"
+                text: "复制密钥"
                 variant: "primary"
                 compact: true
                 onClicked: AiMcpController.copyIngestToken()
             }
             MButton {
-                text: "重置采集令牌"
+                text: "重置密钥"
                 compact: true
                 onClicked: AiMcpController.rotateIngestToken()
             }
@@ -272,7 +272,7 @@ ColumnLayout {
                     spacing: 2
                     MText {
                         Layout.fillWidth: true
-                        text: "Capture API: " + AiMcpController.ingestEndpointBase + "/ingest/web-capture"
+                        text: "采集地址：" + AiMcpController.ingestEndpointBase + "/ingest/web-capture"
                         fontFamily: Theme.fontMono
                         fontSize: Theme.fontSizeXs
                         color: Theme.textEmphasis
@@ -280,7 +280,7 @@ ColumnLayout {
                     }
                     MText {
                         Layout.fillWidth: true
-                        text: "Ingest Token: " + (AiMcpController.ingestToken.length > 14
+                        text: "采集密钥：" + (AiMcpController.ingestToken.length > 14
                             ? (AiMcpController.ingestToken.slice(0, 12) + "••••••••" + AiMcpController.ingestToken.slice(-4))
                             : "尚未生成")
                         fontFamily: Theme.fontMono

@@ -216,6 +216,337 @@ pub fn send_request(req: &HttpRequest) -> MiaoResult<HttpResponse> {
     Ok(HttpResponse { status: status_code as u16, body: resp_body })
 }
 
+/// 解析相对或绝对重定向地址。
+pub(crate) fn resolve_redirect_url(current_url: &str, location: &str) -> MiaoResult<String> {
+    let loc = location.trim();
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        return Ok(loc.to_string());
+    }
+    let parsed = parse_url(current_url)?;
+    let scheme = if parsed.https { "https" } else { "http" };
+    let default_port = if parsed.https { 443 } else { 80 };
+    let port_part = if parsed.port == default_port {
+        String::new()
+    } else {
+        format!(":{}", parsed.port)
+    };
+    if loc.starts_with("//") {
+        return Ok(format!("{scheme}:{loc}"));
+    }
+    if loc.starts_with('/') {
+        return Ok(format!("{scheme}://{}{port_part}{loc}", parsed.host));
+    }
+    let base_dir = parsed
+        .path_and_query
+        .rsplit_once('/')
+        .map(|(dir, _)| dir)
+        .unwrap_or("");
+    Ok(format!("{scheme}://{}{port_part}{base_dir}/{loc}", parsed.host))
+}
+
+/// 流式下载大文件到磁盘（支持 301/302/303/307/308 重定向、64KB 分块落盘、实时字节进度与随时取消）。
+#[cfg(windows)]
+pub fn download_to_file<F>(
+    url: &str,
+    dest_path: &std::path::Path,
+    timeout_ms: u32,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut on_progress: F,
+) -> MiaoResult<u64>
+where
+    F: FnMut(u64, u64),
+{
+    use std::ffi::OsStr;
+    use std::fs::{self, File};
+    use std::io::{BufWriter, Write};
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::Networking::WinHttp::{
+        WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
+        WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
+        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
+        WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+        WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
+        WINHTTP_QUERY_STATUS_CODE,
+    };
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    struct WinHttpHandle(*mut std::ffi::c_void);
+    impl Drop for WinHttpHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    WinHttpCloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    if let Some(parent) = dest_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| MiaoError::IoPermission(format!("创建目录失败: {e}")))?;
+    }
+
+    let mut current_url = url.trim().to_string();
+    let max_redirects = 10usize;
+    let ua = to_wide("MiaoPic/3.0");
+    let session = WinHttpHandle(unsafe {
+        WinHttpOpen(
+            ua.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            ptr::null(),
+            ptr::null(),
+            0,
+        )
+    });
+    if session.0.is_null() {
+        return Err(MiaoError::IoPermission("WinHTTP 初始化下载会话失败".into()));
+    }
+    let t = timeout_ms.clamp(5_000, 600_000) as i32;
+    unsafe {
+        WinHttpSetTimeouts(session.0, t, t, t, t);
+    }
+
+    for hop in 0..=max_redirects {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(MiaoError::Cancelled("已取消下载".into()));
+        }
+        let parsed = parse_url(&current_url)?;
+        let host_w = to_wide(&parsed.host);
+        let conn = WinHttpHandle(unsafe {
+            WinHttpConnect(session.0, host_w.as_ptr(), parsed.port, 0)
+        });
+        if conn.0.is_null() {
+            return Err(MiaoError::IoPermission(format!(
+                "连接下载服务器 {}:{} 失败",
+                parsed.host, parsed.port
+            )));
+        }
+
+        let method_w = to_wide("GET");
+        let path_w = to_wide(&parsed.path_and_query);
+        let flags = if parsed.https { WINHTTP_FLAG_SECURE } else { 0 };
+        let hreq = WinHttpHandle(unsafe {
+            WinHttpOpenRequest(
+                conn.0,
+                method_w.as_ptr(),
+                path_w.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+                flags,
+            )
+        });
+        if hreq.0.is_null() {
+            return Err(MiaoError::IoPermission("创建下载请求失败".into()));
+        }
+
+        // 手动处理重定向以完整兼容 308（hf-mirror）及跨主机 CDN/LFS 跳转
+        let never_redir: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        unsafe {
+            WinHttpSetOption(
+                hreq.0,
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                (&never_redir as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            let hdr = to_wide("Accept: */*\r\n");
+            WinHttpAddRequestHeaders(
+                hreq.0,
+                hdr.as_ptr(),
+                (hdr.len() - 1) as u32,
+                WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+            );
+        }
+
+        let sent = unsafe { WinHttpSendRequest(hreq.0, ptr::null(), 0, ptr::null_mut(), 0, 0, 0) };
+        if sent == 0 {
+            return Err(MiaoError::IoPermission(format!(
+                "无法连接下载地址：{current_url}"
+            )));
+        }
+        let received = unsafe { WinHttpReceiveResponse(hreq.0, ptr::null_mut()) };
+        if received == 0 {
+            return Err(MiaoError::IoPermission(format!(
+                "下载响应超时或中断：{current_url}"
+            )));
+        }
+
+        let mut status_code: u32 = 0;
+        let mut status_size: u32 = std::mem::size_of::<u32>() as u32;
+        unsafe {
+            WinHttpQueryHeaders(
+                hreq.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                ptr::null(),
+                (&mut status_code as *mut u32).cast(),
+                &mut status_size,
+                ptr::null_mut(),
+            );
+        }
+
+        if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+            if hop >= max_redirects {
+                return Err(MiaoError::IoPermission("下载地址重定向次数过多".into()));
+            }
+            let mut loc_buf = vec![0u16; 4096];
+            let mut loc_bytes = (loc_buf.len() * 2) as u32;
+            let ok = unsafe {
+                WinHttpQueryHeaders(
+                    hreq.0,
+                    WINHTTP_QUERY_LOCATION,
+                    ptr::null(),
+                    loc_buf.as_mut_ptr().cast(),
+                    &mut loc_bytes,
+                    ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(MiaoError::IoPermission(format!(
+                    "服务器返回重定向 {status_code} 但缺少目标地址"
+                )));
+            }
+            let wchar_len = (loc_bytes as usize) / 2;
+            let loc = String::from_utf16_lossy(&loc_buf[..wchar_len])
+                .trim_end_matches('\0')
+                .to_string();
+            current_url = resolve_redirect_url(&current_url, &loc)?;
+            continue;
+        }
+
+        if !(200..300).contains(&status_code) {
+            return Err(MiaoError::IoPermission(format!(
+                "下载失败（HTTP {status_code}）：{current_url}"
+            )));
+        }
+
+        let mut content_len_buf = [0u16; 64];
+        let mut cl_bytes = (content_len_buf.len() * 2) as u32;
+        let total_bytes: u64 = unsafe {
+            if WinHttpQueryHeaders(
+                hreq.0,
+                WINHTTP_QUERY_CONTENT_LENGTH,
+                ptr::null(),
+                content_len_buf.as_mut_ptr().cast(),
+                &mut cl_bytes,
+                ptr::null_mut(),
+            ) != 0
+            {
+                let n = (cl_bytes as usize) / 2;
+                String::from_utf16_lossy(&content_len_buf[..n])
+                    .trim_end_matches('\0')
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(0)
+            } else {
+                0
+            }
+        };
+
+        let part_path = dest_path.with_extension(format!(
+            "{}.part",
+            dest_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("bin")
+        ));
+        let file = File::create(&part_path)
+            .map_err(|e| MiaoError::IoPermission(format!("创建临时文件失败: {e}")))?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        let mut buf = vec![0u8; 65_536];
+        let mut written: u64 = 0;
+
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                drop(writer);
+                let _ = fs::remove_file(&part_path);
+                return Err(MiaoError::Cancelled("已取消下载".into()));
+            }
+            let mut avail: u32 = 0;
+            let qok = unsafe { WinHttpQueryDataAvailable(hreq.0, &mut avail) };
+            if qok == 0 {
+                drop(writer);
+                let _ = fs::remove_file(&part_path);
+                return Err(MiaoError::IoPermission("下载连接意外中断".into()));
+            }
+            if avail == 0 {
+                break;
+            }
+            let to_read = (avail as usize).min(buf.len()) as u32;
+            let mut read: u32 = 0;
+            let rok = unsafe {
+                WinHttpReadData(hreq.0, buf.as_mut_ptr().cast(), to_read, &mut read)
+            };
+            if rok == 0 {
+                drop(writer);
+                let _ = fs::remove_file(&part_path);
+                return Err(MiaoError::IoPermission("读取下载数据失败".into()));
+            }
+            if read == 0 {
+                break;
+            }
+            writer
+                .write_all(&buf[..read as usize])
+                .map_err(|e| MiaoError::IoPermission(format!("写入文件失败: {e}")))?;
+            written += read as u64;
+            on_progress(written, total_bytes);
+        }
+
+        writer
+            .flush()
+            .map_err(|e| MiaoError::IoPermission(format!("落盘失败: {e}")))?;
+        drop(writer);
+
+        if written == 0 {
+            let _ = fs::remove_file(&part_path);
+            return Err(MiaoError::IoPermission("下载结果为空文件".into()));
+        }
+        if dest_path.exists() {
+            let _ = fs::remove_file(dest_path);
+        }
+        fs::rename(&part_path, dest_path)
+            .map_err(|e| MiaoError::IoPermission(format!("保存下载文件失败: {e}")))?;
+        return Ok(written);
+    }
+
+    Err(MiaoError::IoPermission("下载失败：超过最大重定向次数".into()))
+}
+
+#[cfg(not(windows))]
+pub fn download_to_file<F>(
+    url: &str,
+    dest_path: &std::path::Path,
+    timeout_ms: u32,
+    _cancel: &std::sync::atomic::AtomicBool,
+    mut on_progress: F,
+) -> MiaoResult<u64>
+where
+    F: FnMut(u64, u64),
+{
+    let resp = send_request(&HttpRequest {
+        method: "GET".into(),
+        url: url.into(),
+        headers: vec![("User-Agent".into(), "MiaoPic/3.0".into())],
+        body: None,
+        timeout_ms,
+    })?;
+    if !(200..300).contains(&resp.status) {
+        return Err(MiaoError::IoPermission(format!(
+            "下载失败（HTTP {}）：{url}",
+            resp.status
+        )));
+    }
+    miaopic_core::db::util::write_part_atomic(dest_path, &resp.body)?;
+    let n = resp.body.len() as u64;
+    on_progress(n, n);
+    Ok(n)
+}
+
 #[cfg(not(windows))]
 pub fn send_request(req: &HttpRequest) -> MiaoResult<HttpResponse> {
     // 非 Windows 平台先支持纯明文 HTTP（本地 Ollama / ComfyUI / MCP），后续可按需接入平台 TLS

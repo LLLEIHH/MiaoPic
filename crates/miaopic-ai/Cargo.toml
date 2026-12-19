@@ -8,6 +8,7 @@ rust-version = "1.85"
 
 [dependencies]
 base64 = "0.23"
+flate2 = "1"
 miaopic-core = { path = "../miaopic-core" }
 blake3 = "1"
 png = "0.18"

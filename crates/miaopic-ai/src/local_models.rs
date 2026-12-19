@@ -1,29 +1,40 @@
-//! 两档本地视觉与 OCR 模型包管理器（Lite 轻量流畅档 / Pro 高精度多语档）。
+//! 本地离线视觉与识字模型包管理器（轻量版 Lite / 高精度版 Pro / 用户自定义 Custom）。
 //!
 //! 职责：
-//! - 维护 `%LOCALAPPDATA%/MiaoPic/models/` 目录下的 `manifest.json`；
-//! - 结合 [`crate::vram_guard::HardwareProfile`] 自动标注硬件推荐档位；
-//! - 支持流式按需下载（带进度回调、可取消、支持镜像源替换、`.part` 原子落盘与 SHA-256 校验）；
-//! - 支持离线本地目录一键导入与一键卸载清理磁盘。
+//! - 维护 `%LOCALAPPDATA%/MiaoPic/models/` 目录下的 `lite/`、`pro/`、`custom/` 与 `runtime/`；
+//! - 轻量版采用 `SigLIP2-Base-Patch16-224` (INT8) + `PP-OCRv5 Mobile`（含字典），原生支持中文；
+//! - 高精度版采用 `SigLIP2-SO400M-Patch14-384` (Q4F16/INT8) + `PP-OCRv5 Server`（含字典）；
+//! - 自动按需下载并解压官方 `Microsoft.ML.OnnxRuntime.DirectML` 运行时（纯 Rust ZIP 解压，零外部工具依赖）；
+//! - 支持自定义下载源（魔搭 ModelScope / HF 镜像 / Hugging Face 官方 / 自定义模板）与自定义模型（直链、仓库路径或本地文件）。
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use flate2::read::DeflateDecoder;
 use serde::{Deserialize, Serialize};
 
 use miaopic_core::db::util::write_part_atomic;
 use miaopic_core::error::{MiaoError, MiaoResult};
 
-use crate::config::LocalAiConfig;
-use crate::http::{send_request, HttpRequest};
+use crate::config::{default_runtime_download_url, CustomLocalModelConfig, LocalAiConfig};
+use crate::http::download_to_file;
 use crate::vram_guard::{resolve_effective_tier, HardwareProfile};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelFileSpec {
     pub file_name: String,
-    pub rel_url: String,
+    /// Hugging Face / ModelScope 仓库 ID（如 `onnx-community/siglip2-base-patch16-224-ONNX`）
+    #[serde(default)]
+    pub repo_id: String,
+    /// 仓库内相对路径（如 `onnx/vision_model_int8.onnx`）
+    #[serde(default)]
+    pub repo_path: String,
+    /// 可选直链或本机路径（自定义模型使用，非空时优先于 `repo_id`/`repo_path`）
+    #[serde(default)]
+    pub direct_source: String,
     pub expected_bytes: u64,
     pub sha256: String,
     pub role: String,
@@ -63,111 +74,316 @@ pub fn resolve_models_dir(cfg: &LocalAiConfig) -> PathBuf {
     PathBuf::from("models")
 }
 
-/// 返回两档模型包定义清单（Lite 轻量流畅档 vs Pro 高精度多语档）。
+/// 根据下载源地址 / 模板拼接最终文件下载 URL。
+///
+/// 支持三种形式：
+/// 1. 自定义模板（包含 `{repo}` 和 `{path}` 占位符），如 `https://my.cdn/{repo}/raw/main/{path}`；
+/// 2. 魔搭 ModelScope 源（`modelscope.cn`），自动使用 `/resolve/master/`；
+/// 3. Hugging Face / `hf-mirror.com` / 其他 HF 兼容源，使用 `/resolve/main/`。
+pub fn resolve_download_url(mirror_base: &str, repo_id: &str, repo_path: &str) -> String {
+    let base = mirror_base.trim().trim_end_matches('/');
+    let repo = repo_id.trim().trim_matches('/');
+    let path = repo_path.trim().trim_start_matches('/');
+
+    if base.contains("{repo}") || base.contains("{path}") {
+        return base.replace("{repo}", repo).replace("{path}", path);
+    }
+
+    let eff_base = if base.is_empty() {
+        "https://modelscope.cn/models"
+    } else {
+        base
+    };
+
+    if eff_base.to_ascii_lowercase().contains("modelscope.cn") {
+        let root = if eff_base.to_ascii_lowercase().ends_with("/models") {
+            eff_base.to_string()
+        } else {
+            format!("{eff_base}/models")
+        };
+        format!("{root}/{repo}/resolve/master/{path}")
+    } else {
+        format!("{eff_base}/{repo}/resolve/main/{path}")
+    }
+}
+
+/// 标准化档位字符串。
+pub fn normalize_tier(tier: &str) -> &'static str {
+    if tier.eq_ignore_ascii_case("pro") {
+        "pro"
+    } else if tier.eq_ignore_ascii_case("custom") {
+        "custom"
+    } else {
+        "lite"
+    }
+}
+
+/// 返回内建两档模型包清单（SigLIP2 + PP-OCRv5，全部 Apache-2.0，均已验证真实文件与体积）。
 pub fn catalog_file_specs(tier: &str) -> Vec<ModelFileSpec> {
     if tier.eq_ignore_ascii_case("pro") {
         vec![
             ModelFileSpec {
                 file_name: "vision.onnx".into(),
-                rel_url: "/onnx-community/siglip2-so400m-patch14-384-ONNX/resolve/main/onnx/vision_model_q4f16.onnx".into(),
-                expected_bytes: 380 * 1024 * 1024,
+                repo_id: "onnx-community/siglip2-so400m-patch14-384-ONNX".into(),
+                repo_path: "onnx/vision_model_q4f16.onnx".into(),
+                direct_source: String::new(),
+                expected_bytes: 235 * 1024 * 1024,
                 sha256: String::new(),
                 role: "vision".into(),
             },
             ModelFileSpec {
                 file_name: "text.onnx".into(),
-                rel_url: "/onnx-community/siglip2-so400m-patch14-384-ONNX/resolve/main/onnx/text_model_q4f16.onnx".into(),
-                expected_bytes: 160 * 1024 * 1024,
+                repo_id: "onnx-community/siglip2-so400m-patch14-384-ONNX".into(),
+                repo_path: "onnx/text_model_int8.onnx".into(),
+                direct_source: String::new(),
+                expected_bytes: 678 * 1024 * 1024,
                 sha256: String::new(),
                 role: "text".into(),
             },
             ModelFileSpec {
-                file_name: "tokenizer.json".into(),
-                rel_url: "/onnx-community/siglip2-so400m-patch14-384-ONNX/resolve/main/tokenizer.json".into(),
+                file_name: "tokenizer.model".into(),
+                repo_id: "onnx-community/siglip2-so400m-patch14-384-ONNX".into(),
+                repo_path: "tokenizer.model".into(),
+                direct_source: String::new(),
                 expected_bytes: 4 * 1024 * 1024,
                 sha256: String::new(),
                 role: "tokenizer".into(),
             },
             ModelFileSpec {
+                file_name: "preprocessor_config.json".into(),
+                repo_id: "onnx-community/siglip2-so400m-patch14-384-ONNX".into(),
+                repo_path: "preprocessor_config.json".into(),
+                direct_source: String::new(),
+                expected_bytes: 512,
+                sha256: String::new(),
+                role: "config".into(),
+            },
+            ModelFileSpec {
                 file_name: "ocr_det.onnx".into(),
-                rel_url: "/monkt/paddleocr-onnx/resolve/main/detection/v4/det.onnx".into(),
-                expected_bytes: 5 * 1024 * 1024,
+                repo_id: "PaddlePaddle/PP-OCRv5_server_det_onnx".into(),
+                repo_path: "inference.onnx".into(),
+                direct_source: String::new(),
+                expected_bytes: 84 * 1024 * 1024,
                 sha256: String::new(),
                 role: "ocr_det".into(),
             },
             ModelFileSpec {
                 file_name: "ocr_rec.onnx".into(),
-                rel_url: "/monkt/paddleocr-onnx/resolve/main/languages/chinese/rec.onnx".into(),
-                expected_bytes: 12 * 1024 * 1024,
+                repo_id: "PaddlePaddle/PP-OCRv5_server_rec_onnx".into(),
+                repo_path: "inference.onnx".into(),
+                direct_source: String::new(),
+                expected_bytes: 81 * 1024 * 1024,
                 sha256: String::new(),
                 role: "ocr_rec".into(),
+            },
+            ModelFileSpec {
+                file_name: "ocr_dict.yml".into(),
+                repo_id: "PaddlePaddle/PP-OCRv5_server_rec_onnx".into(),
+                repo_path: "inference.yml".into(),
+                direct_source: String::new(),
+                expected_bytes: 150 * 1024,
+                sha256: String::new(),
+                role: "ocr_dict".into(),
             },
         ]
     } else {
         vec![
             ModelFileSpec {
                 file_name: "vision.onnx".into(),
-                rel_url: "/onnx-community/siglip-base-patch16-224-ONNX/resolve/main/onnx/vision_model_int8.onnx".into(),
-                expected_bytes: 115 * 1024 * 1024,
+                repo_id: "onnx-community/siglip2-base-patch16-224-ONNX".into(),
+                repo_path: "onnx/vision_model_int8.onnx".into(),
+                direct_source: String::new(),
+                expected_bytes: 90 * 1024 * 1024,
                 sha256: String::new(),
                 role: "vision".into(),
             },
             ModelFileSpec {
                 file_name: "text.onnx".into(),
-                rel_url: "/onnx-community/siglip-base-patch16-224-ONNX/resolve/main/onnx/text_model_int8.onnx".into(),
-                expected_bytes: 95 * 1024 * 1024,
+                repo_id: "onnx-community/siglip2-base-patch16-224-ONNX".into(),
+                repo_path: "onnx/text_model_int8.onnx".into(),
+                direct_source: String::new(),
+                expected_bytes: 270 * 1024 * 1024,
                 sha256: String::new(),
                 role: "text".into(),
             },
             ModelFileSpec {
-                file_name: "tokenizer.json".into(),
-                rel_url: "/onnx-community/siglip-base-patch16-224-ONNX/resolve/main/tokenizer.json".into(),
-                expected_bytes: 2 * 1024 * 1024,
+                file_name: "tokenizer.model".into(),
+                repo_id: "onnx-community/siglip2-base-patch16-224-ONNX".into(),
+                repo_path: "tokenizer.model".into(),
+                direct_source: String::new(),
+                expected_bytes: 4 * 1024 * 1024,
                 sha256: String::new(),
                 role: "tokenizer".into(),
             },
             ModelFileSpec {
+                file_name: "preprocessor_config.json".into(),
+                repo_id: "onnx-community/siglip2-base-patch16-224-ONNX".into(),
+                repo_path: "preprocessor_config.json".into(),
+                direct_source: String::new(),
+                expected_bytes: 512,
+                sha256: String::new(),
+                role: "config".into(),
+            },
+            ModelFileSpec {
                 file_name: "ocr_det.onnx".into(),
-                rel_url: "/monkt/paddleocr-onnx/resolve/main/detection/v4/det.onnx".into(),
+                repo_id: "PaddlePaddle/PP-OCRv5_mobile_det_onnx".into(),
+                repo_path: "inference.onnx".into(),
+                direct_source: String::new(),
                 expected_bytes: 5 * 1024 * 1024,
                 sha256: String::new(),
                 role: "ocr_det".into(),
             },
             ModelFileSpec {
                 file_name: "ocr_rec.onnx".into(),
-                rel_url: "/monkt/paddleocr-onnx/resolve/main/languages/chinese/rec.onnx".into(),
-                expected_bytes: 12 * 1024 * 1024,
+                repo_id: "PaddlePaddle/PP-OCRv5_mobile_rec_onnx".into(),
+                repo_path: "inference.onnx".into(),
+                direct_source: String::new(),
+                expected_bytes: 16 * 1024 * 1024,
                 sha256: String::new(),
                 role: "ocr_rec".into(),
+            },
+            ModelFileSpec {
+                file_name: "ocr_dict.yml".into(),
+                repo_id: "PaddlePaddle/PP-OCRv5_mobile_rec_onnx".into(),
+                repo_path: "inference.yml".into(),
+                direct_source: String::new(),
+                expected_bytes: 150 * 1024,
+                sha256: String::new(),
+                role: "ocr_dict".into(),
             },
         ]
     }
 }
 
-/// 扫描并汇报两档模型包的当前安装状态与硬件推荐状态。
+/// 根据用户自定义模型配置生成文件清单。
+pub fn custom_file_specs(custom: &CustomLocalModelConfig) -> Vec<ModelFileSpec> {
+    let mut specs = Vec::new();
+    let mut push_opt = |file_name: &str, src: &str, role: &str| {
+        let trimmed = src.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        // 支持 `owner/repo:path/to/file` 语法，自动走当前下载源
+        if !trimmed.starts_with("http://")
+            && !trimmed.starts_with("https://")
+            && !Path::new(trimmed).exists()
+        {
+            if let Some((repo, path)) = trimmed.split_once(':') {
+                if repo.contains('/') && !repo.contains('\\') && repo.len() > 2 && !path.is_empty() {
+                    specs.push(ModelFileSpec {
+                        file_name: file_name.into(),
+                        repo_id: repo.trim().into(),
+                        repo_path: path.trim().into(),
+                        direct_source: String::new(),
+                        expected_bytes: 0,
+                        sha256: String::new(),
+                        role: role.into(),
+                    });
+                    return;
+                }
+            }
+        }
+        specs.push(ModelFileSpec {
+            file_name: file_name.into(),
+            repo_id: String::new(),
+            repo_path: String::new(),
+            direct_source: trimmed.into(),
+            expected_bytes: 0,
+            sha256: String::new(),
+            role: role.into(),
+        });
+    };
+
+    push_opt("vision.onnx", &custom.vision_source, "vision");
+    push_opt("text.onnx", &custom.text_source, "text");
+
+    let tok_src = custom.tokenizer_source.trim();
+    if !tok_src.is_empty() {
+        let tok_name = if tok_src.to_ascii_lowercase().ends_with(".json") {
+            "tokenizer.json"
+        } else {
+            "tokenizer.model"
+        };
+        push_opt(tok_name, tok_src, "tokenizer");
+    }
+
+    push_opt("ocr_det.onnx", &custom.ocr_det_source, "ocr_det");
+    push_opt("ocr_rec.onnx", &custom.ocr_rec_source, "ocr_rec");
+
+    let dict_src = custom.ocr_dict_source.trim();
+    if !dict_src.is_empty() {
+        let dict_name = if dict_src.to_ascii_lowercase().ends_with(".txt") {
+            "dict.txt"
+        } else {
+            "ocr_dict.yml"
+        };
+        push_opt(dict_name, dict_src, "ocr_dict");
+    }
+
+    specs
+}
+
+/// 扫描并汇报模型包（Lite / Pro / Custom）的当前安装状态与推荐状态。
 pub fn list_model_packs(cfg: &LocalAiConfig, hw: &HardwareProfile) -> Vec<ModelPackStatus> {
     let root = resolve_models_dir(cfg);
     let effective_tier = resolve_effective_tier(cfg, hw);
     let ort_ready = root.join("runtime").join("onnxruntime.dll").is_file();
 
-    ["lite", "pro"]
+    ["lite", "pro", "custom"]
         .into_iter()
         .map(|tier| {
             let tier_dir = root.join(tier);
-            let files = catalog_file_specs(tier);
+            let files = if tier == "custom" {
+                custom_file_specs(&cfg.custom_model)
+            } else {
+                catalog_file_specs(tier)
+            };
+
             let mut installed_count = 0usize;
             let mut installed_bytes = 0u64;
-            for f in &files {
-                let p = tier_dir.join(&f.file_name);
-                if let Ok(meta) = fs::metadata(&p) {
-                    if meta.is_file() && meta.len() > 0 {
-                        installed_count += 1;
-                        installed_bytes += meta.len();
+            if tier == "custom" && files.is_empty() {
+                // 若用户是通过本地目录导入到 custom/，扫描已有模型文件
+                for name in [
+                    "vision.onnx",
+                    "text.onnx",
+                    "tokenizer.model",
+                    "tokenizer.json",
+                    "ocr_det.onnx",
+                    "ocr_rec.onnx",
+                    "ocr_dict.yml",
+                    "dict.txt",
+                ] {
+                    if let Ok(meta) = fs::metadata(tier_dir.join(name)) {
+                        if meta.is_file() && meta.len() > 0 {
+                            installed_count += 1;
+                            installed_bytes += meta.len();
+                        }
+                    }
+                }
+            } else {
+                for f in &files {
+                    let p = tier_dir.join(&f.file_name);
+                    if let Ok(meta) = fs::metadata(&p) {
+                        if meta.is_file() && meta.len() > 0 {
+                            installed_count += 1;
+                            installed_bytes += meta.len();
+                        }
                     }
                 }
             }
+
             let has_vision = tier_dir.join("vision.onnx").is_file();
-            let install_state = if installed_count == files.len() && has_vision {
+            let has_ocr =
+                tier_dir.join("ocr_det.onnx").is_file() && tier_dir.join("ocr_rec.onnx").is_file();
+            let install_state = if tier == "custom" {
+                if has_vision || has_ocr {
+                    "ready"
+                } else if installed_count > 0 {
+                    "partial"
+                } else {
+                    "not_installed"
+                }
+            } else if installed_count == files.len() && has_vision {
                 "ready"
             } else if installed_count > 0 {
                 "partial"
@@ -178,33 +394,49 @@ pub fn list_model_packs(cfg: &LocalAiConfig, hw: &HardwareProfile) -> Vec<ModelP
             let (title, subtitle, model_key, vision_name, ocr_name, dl_mb, vram_mb) =
                 if tier == "pro" {
                     (
-                        "高精度多语档（Pro）",
-                        "适合 ≥ 8GB 独立显存 · 中英文艺术风格/材质/构图对齐更精准",
-                        "local:siglip2-pro",
-                        "SigLIP2-SO400M Multilingual (Q4F16)",
-                        "PP-OCRv4 完整识别模型",
-                        560u32,
-                        2200u32,
+                        "高精度版".to_string(),
+                        "画风、材质、中文搜图和复杂识字更准，建议 8GB 及以上独显".to_string(),
+                        "local:siglip2-pro".to_string(),
+                        "SigLIP2-SO400M (Q4F16/INT8)".to_string(),
+                        "PP-OCRv5 Server".to_string(),
+                        1085u32,
+                        2400u32,
+                    )
+                } else if tier == "custom" {
+                    let cname = if cfg.custom_model.name.trim().is_empty() {
+                        "自定义模型".to_string()
+                    } else {
+                        cfg.custom_model.name.trim().to_string()
+                    };
+                    (
+                        cname,
+                        "支持填写任意 ONNX 模型链接、仓库路径或导入本机模型文件".to_string(),
+                        "local:custom".to_string(),
+                        "自定义视觉模型".to_string(),
+                        "自定义识字模型".to_string(),
+                        0u32,
+                        1500u32,
                     )
                 } else {
                     (
-                        "轻量流畅档（Lite）",
-                        "适合核显 / ≤ 6GB 显存 / 纯 CPU · 体积小、峰值显存 < 1GB",
-                        "local:siglip-base-lite",
-                        "SigLIP-Base-Patch16 (INT8)",
-                        "PP-OCRv4-mobile",
-                        230u32,
-                        900u32,
+                        "轻量版".to_string(),
+                        "省显存、速度快，原生支持中文搜图与识字，核显和普通电脑都能流畅用"
+                            .to_string(),
+                        "local:siglip2-base-lite".to_string(),
+                        "SigLIP2-Base-224 (INT8)".to_string(),
+                        "PP-OCRv5 Mobile".to_string(),
+                        385u32,
+                        1000u32,
                     )
                 };
 
             ModelPackStatus {
                 tier: tier.into(),
-                title: title.into(),
-                subtitle: subtitle.into(),
-                model_key: model_key.into(),
-                vision_model_name: vision_name.into(),
-                ocr_model_name: ocr_name.into(),
+                title,
+                subtitle,
+                model_key,
+                vision_model_name: vision_name,
+                ocr_model_name: ocr_name,
                 estimated_download_mb: dl_mb,
                 peak_vram_mb: vram_mb,
                 recommended: hw.recommended_tier == tier,
@@ -219,7 +451,69 @@ pub fn list_model_packs(cfg: &LocalAiConfig, hw: &HardwareProfile) -> Vec<ModelP
         .collect()
 }
 
-/// 按需下载指定档位模型包（支持镜像地址、断点跳过已存在文件、SHA-256 校验、进度回调与中途取消）。
+/// 确保 ONNX Runtime（DirectML）动态库已就绪（自动从官方 NuGet 或用户自定义地址流式下载并解压）。
+pub fn ensure_onnx_runtime<F>(
+    cfg: &LocalAiConfig,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> MiaoResult<PathBuf>
+where
+    F: FnMut(&str),
+{
+    let root = resolve_models_dir(cfg);
+    let runtime_dir = root.join("runtime");
+    let dll_path = runtime_dir.join("onnxruntime.dll");
+    if dll_path.is_file() && fs::metadata(&dll_path).map(|m| m.len() > 100_000).unwrap_or(false) {
+        return Ok(dll_path);
+    }
+
+    fs::create_dir_all(&runtime_dir)
+        .map_err(|e| MiaoError::IoPermission(format!("创建运行时目录失败: {e}")))?;
+
+    let raw_url = cfg.runtime_download_url.trim();
+    let url = if raw_url.is_empty() {
+        default_runtime_download_url()
+    } else {
+        raw_url.to_string()
+    };
+
+    // 支持用户填本机 `.dll` 或 `.nupkg`/`.zip` 路径
+    let local_src = Path::new(&url);
+    if !url.starts_with("http://") && !url.starts_with("https://") && local_src.is_file() {
+        if url.to_ascii_lowercase().ends_with(".dll") {
+            fs::copy(local_src, &dll_path)
+                .map_err(|e| MiaoError::IoPermission(format!("复制 onnxruntime.dll 失败: {e}")))?;
+            return Ok(dll_path);
+        }
+        let extracted = extract_ort_dlls_from_zip(local_src, &runtime_dir)?;
+        if extracted == 0 {
+            return Err(MiaoError::InvalidArgs(
+                "指定的压缩包中未找到 win-x64 onnxruntime.dll".into(),
+            ));
+        }
+        return Ok(dll_path);
+    }
+
+    if url.to_ascii_lowercase().ends_with(".dll") {
+        on_progress("正在下载推理引擎 (onnxruntime.dll)");
+        download_to_file(&url, &dll_path, 180_000, cancel, |_, _| {})?;
+        return Ok(dll_path);
+    }
+
+    let pkg_path = runtime_dir.join("onnxruntime_directml.nupkg");
+    on_progress("正在下载推理引擎 (ONNX Runtime DirectML ~12 MB)");
+    download_to_file(&url, &pkg_path, 180_000, cancel, |_, _| {})?;
+    let extracted = extract_ort_dlls_from_zip(&pkg_path, &runtime_dir)?;
+    let _ = fs::remove_file(&pkg_path);
+    if extracted == 0 || !dll_path.is_file() {
+        return Err(MiaoError::IoPermission(
+            "解压 ONNX Runtime 失败：未找到 win-x64 onnxruntime.dll".into(),
+        ));
+    }
+    Ok(dll_path)
+}
+
+/// 按需下载指定档位模型包（自动先确保 ONNX Runtime 就绪；支持自定义下载源、自定义模型直链/本地复制、流式落盘与中途取消）。
 pub fn download_model_pack<F>(
     cfg: &LocalAiConfig,
     tier: &str,
@@ -229,68 +523,159 @@ pub fn download_model_pack<F>(
 where
     F: FnMut(usize, usize, &str),
 {
-    let tier_norm = if tier.eq_ignore_ascii_case("pro") { "pro" } else { "lite" };
+    let tier_norm = normalize_tier(tier);
     let root = resolve_models_dir(cfg);
     let tier_dir = root.join(tier_norm);
     fs::create_dir_all(&tier_dir)
         .map_err(|e| MiaoError::IoPermission(format!("创建模型目录失败: {e}")))?;
 
-    let mirror = cfg.mirror_base_url.trim().trim_end_matches('/');
-    let base_url = if mirror.is_empty() { "https://huggingface.co" } else { mirror };
-    let specs = catalog_file_specs(tier_norm);
-    let total = specs.len();
+    let specs = if tier_norm == "custom" {
+        let s = custom_file_specs(&cfg.custom_model);
+        if s.is_empty() {
+            return Err(MiaoError::InvalidArgs(
+                "请先填写至少一个自定义模型地址或本机路径（如搜图模型或识字模型）".into(),
+            ));
+        }
+        s
+    } else {
+        catalog_file_specs(tier_norm)
+    };
+
+    let total = specs.len() + 1; // +1 for ONNX Runtime step
+    on_progress(0, total, "检查离线推理引擎 (ONNX Runtime)");
+    ensure_onnx_runtime(cfg, cancel, |msg| {
+        on_progress(0, total, msg);
+    })?;
+    on_progress(1, total, "推理引擎已就绪");
 
     for (idx, spec) in specs.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
-            return Err(MiaoError::Cancelled("用户已取消模型包下载".into()));
+            return Err(MiaoError::Cancelled("已取消模型下载".into()));
         }
-        on_progress(idx, total, &spec.file_name);
+        let step_base = idx + 1;
+        on_progress(step_base, total, &spec.file_name);
         let target_path = tier_dir.join(&spec.file_name);
-        if target_path.is_file() && fs::metadata(&target_path).map(|m| m.len() > 0).unwrap_or(false) {
-            on_progress(idx + 1, total, &spec.file_name);
+
+        // 自定义模型直链或本地文件时，每次显式点击允许覆盖；内建档位已完整存在则跳过
+        if tier_norm != "custom"
+            && target_path.is_file()
+            && fs::metadata(&target_path).map(|m| m.len() > 0).unwrap_or(false)
+        {
+            on_progress(step_base + 1, total, &spec.file_name);
             continue;
         }
-        let url = format!("{base_url}{}", spec.rel_url);
-        let resp = send_request(&HttpRequest {
-            method: "GET".into(),
-            url: url.clone(),
-            headers: vec![("User-Agent".into(), "MiaoPic/3.0".into())],
-            body: None,
-            timeout_ms: 120_000,
-        })?;
-        if !(200..300).contains(&resp.status) {
-            return Err(MiaoError::IoPermission(format!(
-                "下载模型文件 {} 失败 (HTTP {})，可切换镜像源或在离线环境手动导入模型目录",
-                spec.file_name, resp.status
-            )));
+
+        if !spec.direct_source.is_empty() {
+            let src = spec.direct_source.trim();
+            if src.starts_with("http://") || src.starts_with("https://") {
+                download_with_progress(src, &target_path, &spec.file_name, step_base, total, cancel, &mut on_progress)?;
+            } else {
+                let local_p = Path::new(src);
+                if !local_p.is_file() {
+                    return Err(MiaoError::InvalidArgs(format!(
+                        "找不到本机模型文件：{src}"
+                    )));
+                }
+                fs::copy(local_p, &target_path).map_err(|e| {
+                    MiaoError::IoPermission(format!("复制本机模型 {} 失败: {e}", spec.file_name))
+                })?;
+            }
+        } else {
+            let url = resolve_download_url(&cfg.mirror_base_url, &spec.repo_id, &spec.repo_path);
+            download_with_progress(&url, &target_path, &spec.file_name, step_base, total, cancel, &mut on_progress)?;
         }
+
         if !spec.sha256.is_empty() {
-            let actual = sha256_hex(&resp.body);
+            let bytes = fs::read(&target_path)
+                .map_err(|e| MiaoError::IoPermission(format!("校验文件读取失败: {e}")))?;
+            let actual = sha256_hex(&bytes);
             if !actual.eq_ignore_ascii_case(&spec.sha256) {
+                let _ = fs::remove_file(&target_path);
                 return Err(MiaoError::InvalidArgs(format!(
-                    "模型文件 {} SHA-256 校验不匹配",
+                    "模型文件 {} 校验不匹配，已清理损坏文件",
                     spec.file_name
                 )));
             }
         }
-        write_part_atomic(&target_path, &resp.body)?;
-        on_progress(idx + 1, total, &spec.file_name);
+        on_progress(step_base + 1, total, &spec.file_name);
     }
 
+    if tier_norm == "custom" {
+        write_custom_model_meta(&tier_dir, &cfg.custom_model)?;
+    }
     write_manifest(&root, tier_norm)?;
     Ok(tier_dir)
 }
 
-/// 从用户本机已有目录离线导入模型文件到指定档位目录（自动识别 `*.onnx` / `tokenizer.json` / `onnxruntime.dll`）。
+fn download_with_progress<F>(
+    url: &str,
+    target_path: &Path,
+    file_name: &str,
+    step_base: usize,
+    total: usize,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> MiaoResult<()>
+where
+    F: FnMut(usize, usize, &str),
+{
+    let mut last_report_mb: u64 = 0;
+    download_to_file(url, target_path, 300_000, cancel, |done, total_b| {
+        let cur_mb = done / (1024 * 1024);
+        if cur_mb >= last_report_mb + 2 || (total_b > 0 && done >= total_b) {
+            last_report_mb = cur_mb;
+            let label = if total_b > 0 {
+                let tot_mb = (total_b as f64) / (1024.0 * 1024.0);
+                let cur_f = (done as f64) / (1024.0 * 1024.0);
+                format!("{file_name} ({cur_f:.1} / {tot_mb:.1} MB)")
+            } else {
+                format!("{file_name} ({cur_mb} MB)")
+            };
+            on_progress(step_base, total, &label);
+        }
+    })
+    .map_err(|e| {
+        MiaoError::IoPermission(format!(
+            "下载 {file_name} 失败（{e}），可在设置中切换下载源或导入本地模型目录"
+        ))
+    })?;
+    Ok(())
+}
+
+/// 写入自定义模型的预处理元信息，供 `miaopic-ai-worker` 读取尺寸与归一化方式。
+pub fn write_custom_model_meta(tier_dir: &Path, custom: &CustomLocalModelConfig) -> MiaoResult<()> {
+    let size = custom.image_size.clamp(64, 1024);
+    let norm = if custom.normalize_mode.eq_ignore_ascii_case("clip") {
+        "clip"
+    } else {
+        "siglip"
+    };
+    let (mean, std) = if norm == "clip" {
+        ([0.48145466f32, 0.4578275, 0.40821073], [0.26862954f32, 0.26130258, 0.27577711])
+    } else {
+        ([0.5f32, 0.5, 0.5], [0.5f32, 0.5, 0.5])
+    };
+    let payload = serde_json::json!({
+        "name": custom.name,
+        "normalize_mode": norm,
+        "image_mean": mean,
+        "image_std": std,
+        "size": { "width": size, "height": size },
+    });
+    let bytes = serde_json::to_vec_pretty(&payload).unwrap_or_default();
+    write_part_atomic(&tier_dir.join("preprocessor_config.json"), &bytes)
+}
+
+/// 从用户本机已有目录离线导入模型文件到指定档位目录（自动识别 `.onnx` / `tokenizer.*` / `dict.txt` / `.yml` / `onnxruntime.dll`）。
 pub fn import_local_model_dir(
     cfg: &LocalAiConfig,
     tier: &str,
     src_dir: &Path,
 ) -> MiaoResult<usize> {
     if !src_dir.is_dir() {
-        return Err(MiaoError::InvalidArgs("指定的模型源目录不存在".into()));
+        return Err(MiaoError::InvalidArgs("指定的模型目录不存在".into()));
     }
-    let tier_norm = if tier.eq_ignore_ascii_case("pro") { "pro" } else { "lite" };
+    let tier_norm = normalize_tier(tier);
     let root = resolve_models_dir(cfg);
     let tier_dir = root.join(tier_norm);
     let runtime_dir = root.join("runtime");
@@ -308,10 +693,32 @@ pub fn import_local_model_dir(
             continue;
         };
         let lower = name.to_ascii_lowercase();
-        let dest = if lower == "onnxruntime.dll" || lower == "directml.dll" {
+        let dest = if lower == "onnxruntime.dll"
+            || lower == "onnxruntime_providers_shared.dll"
+            || lower == "directml.dll"
+        {
             runtime_dir.join(name)
-        } else if lower.ends_with(".onnx") || lower == "tokenizer.json" || lower.ends_with(".txt") {
-            tier_dir.join(name)
+        } else if lower.ends_with(".onnx")
+            || lower == "tokenizer.json"
+            || lower == "tokenizer.model"
+            || lower == "preprocessor_config.json"
+            || lower.ends_with(".txt")
+            || lower.ends_with(".yml")
+            || lower.ends_with(".yaml")
+        {
+            // 智能归位常见文件名
+            let mapped = if lower.contains("vision") && lower.ends_with(".onnx") {
+                "vision.onnx"
+            } else if lower.contains("text") && lower.ends_with(".onnx") {
+                "text.onnx"
+            } else if lower.contains("det") && lower.ends_with(".onnx") {
+                "ocr_det.onnx"
+            } else if lower.contains("rec") && lower.ends_with(".onnx") {
+                "ocr_rec.onnx"
+            } else {
+                name
+            };
+            tier_dir.join(mapped)
         } else {
             continue;
         };
@@ -321,8 +728,11 @@ pub fn import_local_model_dir(
 
     if copied == 0 {
         return Err(MiaoError::InvalidArgs(
-            "源目录中未找到 .onnx / tokenizer.json / onnxruntime.dll 文件".into(),
+            "目录中未找到 .onnx / tokenizer / dict / onnxruntime.dll 文件".into(),
         ));
+    }
+    if tier_norm == "custom" {
+        let _ = write_custom_model_meta(&tier_dir, &cfg.custom_model);
     }
     write_manifest(&root, tier_norm)?;
     Ok(copied)
@@ -330,13 +740,125 @@ pub fn import_local_model_dir(
 
 /// 卸载指定档位模型包并释放磁盘空间。
 pub fn uninstall_model_pack(cfg: &LocalAiConfig, tier: &str) -> MiaoResult<()> {
-    let tier_norm = if tier.eq_ignore_ascii_case("pro") { "pro" } else { "lite" };
+    let tier_norm = normalize_tier(tier);
     let tier_dir = resolve_models_dir(cfg).join(tier_norm);
     if tier_dir.exists() {
         fs::remove_dir_all(&tier_dir)
             .map_err(|e| MiaoError::IoPermission(format!("清理模型目录失败: {e}")))?;
     }
     Ok(())
+}
+
+/// 纯 Rust ZIP 解压器：从 NuGet `.nupkg` / `.zip` 中提取 `win-x64` 的 `onnxruntime*.dll`。
+pub fn extract_ort_dlls_from_zip(zip_path: &Path, out_dir: &Path) -> MiaoResult<usize> {
+    let mut data = Vec::new();
+    File::open(zip_path)
+        .and_then(|mut f| f.read_to_end(&mut data))
+        .map_err(|e| MiaoError::IoPermission(format!("读取运行时压缩包失败: {e}")))?;
+
+    if data.len() < 22 {
+        return Err(MiaoError::InvalidArgs("压缩包格式无效（长度不足）".into()));
+    }
+
+    // 逆向定位 End of Central Directory (0x06054b50)
+    let search_start = data.len().saturating_sub(65_557);
+    let mut eocd_pos = None;
+    for i in (search_start..=data.len() - 22).rev() {
+        if &data[i..i + 4] == b"PK\x05\x06" {
+            eocd_pos = Some(i);
+            break;
+        }
+    }
+    let eocd = eocd_pos.ok_or_else(|| MiaoError::InvalidArgs("无效的 ZIP/NuGet 归档（未找到目录尾）".into()))?;
+    let total_entries = u16::from_le_bytes([data[eocd + 10], data[eocd + 11]]) as usize;
+    let cd_offset = u32::from_le_bytes([
+        data[eocd + 16],
+        data[eocd + 17],
+        data[eocd + 18],
+        data[eocd + 19],
+    ]) as usize;
+
+    fs::create_dir_all(out_dir)?;
+    let mut cursor = cd_offset;
+    let mut extracted = 0usize;
+
+    for _ in 0..total_entries {
+        if cursor + 46 > data.len() || &data[cursor..cursor + 4] != b"PK\x01\x02" {
+            break;
+        }
+        let method = u16::from_le_bytes([data[cursor + 10], data[cursor + 11]]);
+        let comp_size = u32::from_le_bytes([
+            data[cursor + 20],
+            data[cursor + 21],
+            data[cursor + 22],
+            data[cursor + 23],
+        ]) as usize;
+        let name_len = u16::from_le_bytes([data[cursor + 28], data[cursor + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([data[cursor + 30], data[cursor + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([data[cursor + 32], data[cursor + 33]]) as usize;
+        let local_hdr_off = u32::from_le_bytes([
+            data[cursor + 42],
+            data[cursor + 43],
+            data[cursor + 44],
+            data[cursor + 45],
+        ]) as usize;
+
+        if cursor + 46 + name_len > data.len() {
+            break;
+        }
+        let entry_name = String::from_utf8_lossy(&data[cursor + 46..cursor + 46 + name_len])
+            .replace('\\', "/");
+        cursor += 46 + name_len + extra_len + comment_len;
+
+        let lower = entry_name.to_ascii_lowercase();
+        let target_file_name = if lower.ends_with("win-x64/native/onnxruntime.dll")
+            || lower == "onnxruntime.dll"
+        {
+            Some("onnxruntime.dll")
+        } else if lower.ends_with("win-x64/native/onnxruntime_providers_shared.dll")
+            || lower == "onnxruntime_providers_shared.dll"
+        {
+            Some("onnxruntime_providers_shared.dll")
+        } else if lower.ends_with("win-x64/native/directml.dll") || lower == "directml.dll" {
+            Some("DirectML.dll")
+        } else {
+            None
+        };
+
+        let Some(fname) = target_file_name else {
+            continue;
+        };
+
+        if local_hdr_off + 30 > data.len() || &data[local_hdr_off..local_hdr_off + 4] != b"PK\x03\x04"
+        {
+            continue;
+        }
+        let l_name_len =
+            u16::from_le_bytes([data[local_hdr_off + 26], data[local_hdr_off + 27]]) as usize;
+        let l_extra_len =
+            u16::from_le_bytes([data[local_hdr_off + 28], data[local_hdr_off + 29]]) as usize;
+        let data_start = local_hdr_off + 30 + l_name_len + l_extra_len;
+        let data_end = data_start.saturating_add(comp_size);
+        if data_end > data.len() {
+            continue;
+        }
+        let slice = &data[data_start..data_end];
+        let payload = match method {
+            0 => slice.to_vec(),
+            8 => {
+                let mut dec = DeflateDecoder::new(slice);
+                let mut out = Vec::new();
+                dec.read_to_end(&mut out)
+                    .map_err(|e: io::Error| MiaoError::IoPermission(format!("解压 {fname} 失败: {e}")))?;
+                out
+            }
+            _ => continue,
+        };
+        write_part_atomic(&out_dir.join(fname), &payload)?;
+        extracted += 1;
+    }
+
+    Ok(extracted)
 }
 
 fn write_manifest(root: &Path, tier: &str) -> MiaoResult<()> {
@@ -346,7 +868,7 @@ fn write_manifest(root: &Path, tier: &str) -> MiaoResult<()> {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let payload = serde_json::json!({
-        "version": 1,
+        "version": 2,
         "lastUpdatedTier": tier,
         "updatedAt": now,
     });
@@ -435,6 +957,34 @@ mod tests {
     }
 
     #[test]
+    fn resolve_download_url_supports_modelscope_hf_and_custom_template() {
+        assert_eq!(
+            resolve_download_url(
+                "https://modelscope.cn/models",
+                "onnx-community/siglip2-base-patch16-224-ONNX",
+                "onnx/vision_model_int8.onnx"
+            ),
+            "https://modelscope.cn/models/onnx-community/siglip2-base-patch16-224-ONNX/resolve/master/onnx/vision_model_int8.onnx"
+        );
+        assert_eq!(
+            resolve_download_url(
+                "https://hf-mirror.com",
+                "PaddlePaddle/PP-OCRv5_mobile_det_onnx",
+                "inference.onnx"
+            ),
+            "https://hf-mirror.com/PaddlePaddle/PP-OCRv5_mobile_det_onnx/resolve/main/inference.onnx"
+        );
+        assert_eq!(
+            resolve_download_url(
+                "https://cdn.example.com/ai/{repo}/files/{path}",
+                "org/model",
+                "vision.onnx"
+            ),
+            "https://cdn.example.com/ai/org/model/files/vision.onnx"
+        );
+    }
+
+    #[test]
     fn import_and_uninstall_model_pack_updates_status() {
         let tmp = TempDir::new().unwrap();
         let src = tmp.path().join("src");
@@ -450,10 +1000,11 @@ mod tests {
         let hw = crate::vram_guard::probe_hardware(&cfg);
 
         let before = list_model_packs(&cfg, &hw);
+        assert_eq!(before.len(), 3);
         assert_eq!(before[0].install_state, "not_installed");
 
         let copied = import_local_model_dir(&cfg, "lite", &src).unwrap();
-        assert_eq!(copied, 6);
+        assert_eq!(copied, 8);
 
         let after = list_model_packs(&cfg, &hw);
         assert_eq!(after[0].install_state, "ready");
@@ -462,5 +1013,19 @@ mod tests {
         uninstall_model_pack(&cfg, "lite").unwrap();
         let cleaned = list_model_packs(&cfg, &hw);
         assert_eq!(cleaned[0].install_state, "not_installed");
+    }
+
+    #[test]
+    fn custom_model_specs_parse_repo_url_and_local_path() {
+        let mut custom = CustomLocalModelConfig::default();
+        custom.vision_source = "myorg/my-siglip:onnx/vision.onnx".into();
+        custom.text_source = "https://example.com/text.onnx".into();
+        custom.tokenizer_source = "https://example.com/tokenizer.json".into();
+        let specs = custom_file_specs(&custom);
+        assert_eq!(specs.len(), 3);
+        assert_eq!(specs[0].repo_id, "myorg/my-siglip");
+        assert_eq!(specs[0].repo_path, "onnx/vision.onnx");
+        assert_eq!(specs[1].direct_source, "https://example.com/text.onnx");
+        assert_eq!(specs[2].file_name, "tokenizer.json");
     }
 }

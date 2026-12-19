@@ -2,6 +2,7 @@
 
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QUrl>
 
 #include "controllers/AppShellController.h"
 #include "controllers/EngineController.h"
@@ -65,12 +66,12 @@ void AiMcpController::saveLocalAiConfig(const QVariantMap& patch) {
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e2_save_local_config_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) {
-                showToast(QStringLiteral("保存本地推理配置失败：%1").arg(res.message),
+                showToast(QStringLiteral("保存设置失败：%1").arg(res.message),
                           QStringLiteral("error"));
                 return;
             }
             applyE2StatusObject(JsonUtil::parseObject(res.payloadJsonUtf8));
-            showToast(QStringLiteral("本地多模态与显存礼仪设置已保存"), QStringLiteral("ok"));
+            showToast(QStringLiteral("本地 AI 设置已保存"), QStringLiteral("ok"));
             refreshLocalAiStatus();
         },
         dirUtf8.constData(), body.constData());
@@ -94,11 +95,13 @@ void AiMcpController::setLocalModelTier(const QString& tier) {
             }
             applyE2StatusObject(JsonUtil::parseObject(res.payloadJsonUtf8));
             const QString label = t == QStringLiteral("pro")
-                                      ? QStringLiteral("高精度多语档 Pro")
-                                      : (t == QStringLiteral("lite")
-                                             ? QStringLiteral("轻量流畅档 Lite")
-                                             : QStringLiteral("自动硬件推荐"));
-            showToast(QStringLiteral("本地模型档位已切换为：%1").arg(label), QStringLiteral("ok"));
+                                      ? QStringLiteral("高精度版")
+                                      : (t == QStringLiteral("custom")
+                                             ? QStringLiteral("自定义模型")
+                                             : (t == QStringLiteral("lite")
+                                                    ? QStringLiteral("轻量版")
+                                                    : QStringLiteral("自动推荐")));
+            showToast(QStringLiteral("离线模型已切换为：%1").arg(label), QStringLiteral("ok"));
             refreshLocalAiStatus();
         },
         dirUtf8.constData(), body.constData());
@@ -110,15 +113,18 @@ void AiMcpController::downloadModelPack(const QString& tier) {
         return;
     }
     if (!m_engine || !m_engine->engineHandle().isValid() || m_configDir.isEmpty()) return;
-    const QString norm = tier.trimmed().toLower() == QStringLiteral("pro")
-                             ? QStringLiteral("pro")
+    const QString lower = tier.trimmed().toLower();
+    const QString norm = (lower == QStringLiteral("pro") || lower == QStringLiteral("custom"))
+                             ? lower
                              : QStringLiteral("lite");
     m_aiTaskRunning = true;
     m_aiTaskLabel = norm == QStringLiteral("pro")
-                        ? QStringLiteral("下载高精度多语档模型包 (Pro)")
-                        : QStringLiteral("下载轻量流畅档模型包 (Lite)");
+                        ? QStringLiteral("正在下载高精度版模型")
+                        : (norm == QStringLiteral("custom")
+                               ? QStringLiteral("正在准备自定义模型")
+                               : QStringLiteral("正在下载轻量版模型"));
     m_aiTaskDone = 0;
-    m_aiTaskTotal = 5;
+    m_aiTaskTotal = norm == QStringLiteral("custom") ? 4 : 8;
     m_aiTaskCurrentItem.clear();
     emit aiTaskChanged();
 
@@ -130,17 +136,16 @@ void AiMcpController::downloadModelPack(const QString& tier) {
     const QByteArray body = JsonUtil::toCompact(payload);
     FfiAsync::dispatch(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e2_manage_model_pack_async,
-        [this, norm](const FfiCallResult& res) {
+        [this](const FfiCallResult& res) {
             m_aiTaskRunning = false;
             emit aiTaskChanged();
             if (!res.isOk()) {
-                showToast(QStringLiteral("模型包下载失败：%1").arg(res.message),
+                showToast(QStringLiteral("下载失败：%1").arg(res.message),
                           QStringLiteral("error"));
                 refreshLocalAiStatus();
                 return;
             }
-            showToast(QStringLiteral("%1 模型包下载校验完成").arg(norm.toUpper()),
-                      QStringLiteral("ok"));
+            showToast(QStringLiteral("离线模型下载完成"), QStringLiteral("ok"));
             refreshLocalAiStatus();
         },
         dirUtf8.constData(), body.constData());
@@ -151,10 +156,16 @@ void AiMcpController::importLocalModelDir(const QString& tier, const QString& sr
         srcDir.trimmed().isEmpty()) {
         return;
     }
+    QString cleanDir = srcDir.trimmed();
+    if (cleanDir.startsWith(QStringLiteral("file:///"), Qt::CaseInsensitive) ||
+        cleanDir.startsWith(QStringLiteral("file://"), Qt::CaseInsensitive)) {
+        const QUrl u(cleanDir);
+        if (u.isLocalFile()) cleanDir = u.toLocalFile();
+    }
     const QJsonObject payload{
         {QStringLiteral("action"), QStringLiteral("import_dir")},
         {QStringLiteral("tier"), tier.trimmed().toLower()},
-        {QStringLiteral("srcDir"), srcDir.trimmed()},
+        {QStringLiteral("srcDir"), cleanDir},
     };
     const QByteArray dirUtf8 = m_configDir.toUtf8();
     const QByteArray body = JsonUtil::toCompact(payload);
@@ -162,13 +173,13 @@ void AiMcpController::importLocalModelDir(const QString& tier, const QString& sr
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e2_manage_model_pack_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) {
-                showToast(QStringLiteral("导入本地模型目录失败：%1").arg(res.message),
+                showToast(QStringLiteral("导入模型目录失败：%1").arg(res.message),
                           QStringLiteral("error"));
                 return;
             }
             const int cnt =
                 JsonUtil::parseObject(res.payloadJsonUtf8).value(QStringLiteral("copiedFiles")).toInt();
-            showToast(QStringLiteral("已导入 %1 个本地模型/运行时文件").arg(cnt),
+            showToast(QStringLiteral("已导入 %1 个模型文件").arg(cnt),
                       QStringLiteral("ok"));
             refreshLocalAiStatus();
         },
@@ -185,15 +196,14 @@ void AiMcpController::uninstallModelPack(const QString& tier) {
     const QByteArray body = JsonUtil::toCompact(payload);
     FfiAsync::dispatch(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e2_manage_model_pack_async,
-        [this, t = tier.trimmed().toUpper()](const FfiCallResult& res) {
+        [this](const FfiCallResult& res) {
             if (!res.isOk()) {
-                showToast(QStringLiteral("卸载模型包失败：%1").arg(res.message),
+                showToast(QStringLiteral("删除模型失败：%1").arg(res.message),
                           QStringLiteral("error"));
                 return;
             }
             applyE2StatusObject(JsonUtil::parseObject(res.payloadJsonUtf8));
-            showToast(QStringLiteral("已卸载 %1 模型包并释放磁盘空间").arg(t),
-                      QStringLiteral("ok"));
+            showToast(QStringLiteral("已删除离线模型，空间已释放"), QStringLiteral("ok"));
             refreshLocalAiStatus();
         },
         dirUtf8.constData(), body.constData());
@@ -207,8 +217,8 @@ void AiMcpController::stopLocalWorker() {
             if (!res.isOk()) return;
             const bool stopped =
                 JsonUtil::parseObject(res.payloadJsonUtf8).value(QStringLiteral("stopped")).toBool();
-            showToast(stopped ? QStringLiteral("本地推理子进程已退出，显存已 100% 释放")
-                              : QStringLiteral("当前本地推理子进程处于休眠态（0 显存占用）"),
+            showToast(stopped ? QStringLiteral("显存已释放")
+                              : QStringLiteral("当前未占用显存"),
                       QStringLiteral("ok"));
             refreshLocalAiStatus();
         });
@@ -228,7 +238,7 @@ void AiMcpController::buildVisualIndex(const QStringList& assetIds) {
     }
 
     m_aiTaskRunning = true;
-    m_aiTaskLabel = QStringLiteral("构建本地视觉向量索引");
+    m_aiTaskLabel = QStringLiteral("正在建立搜图索引");
     m_aiTaskDone = 0;
     m_aiTaskTotal = assetIds.size();
     m_aiTaskCurrentItem.clear();
@@ -257,12 +267,12 @@ void AiMcpController::buildVisualIndex(const QStringList& assetIds) {
             const bool paused = obj.value(QStringLiteral("pausedByVramGuard")).toBool(false);
             const QString notice = obj.value(QStringLiteral("guardNotice")).toString();
             if (paused) {
-                showToast(QStringLiteral("显存礼仪自动让步：%1（已完成 %2 项）")
+                showToast(QStringLiteral("已自动暂停：%1（已完成 %2 项）")
                               .arg(notice)
                               .arg(indexed),
                           QStringLiteral("warn"));
             } else {
-                showToast(QStringLiteral("本地视觉索引已更新：%1 项已向量化%2")
+                showToast(QStringLiteral("搜图索引已更新：完成 %1 项%2")
                               .arg(indexed)
                               .arg(failed > 0 ? QStringLiteral("，失败 %1 项").arg(failed)
                                               : QString()),
@@ -288,7 +298,7 @@ void AiMcpController::runLocalOcr(const QStringList& assetIds) {
     }
 
     m_aiTaskRunning = true;
-    m_aiTaskLabel = QStringLiteral("本地离线 OCR 识别");
+    m_aiTaskLabel = QStringLiteral("正在识别图中文字");
     m_aiTaskDone = 0;
     m_aiTaskTotal = assetIds.size();
     m_aiTaskCurrentItem.clear();
@@ -316,7 +326,7 @@ void AiMcpController::runLocalOcr(const QStringList& assetIds) {
             if (!notice.isEmpty() && updated == 0) {
                 showToast(notice, QStringLiteral("info"));
             } else {
-                showToast(QStringLiteral("本地 OCR 完成：已写入 %1 项画面文字索引").arg(updated),
+                showToast(QStringLiteral("识字完成：已识别 %1 张图片").arg(updated),
                           QStringLiteral("ok"));
             }
             refreshLocalAiStatus();
@@ -357,10 +367,10 @@ void AiMcpController::runCropVisualSearch(const QString& assetId, double xNorm, 
                 JsonUtil::toVariantMapList(obj.value(QStringLiteral("hits")).toArray());
             emit cropSearchChanged();
             if (m_cropSearchTotalIndexed == 0) {
-                showToast(QStringLiteral("素材库尚未构建视觉向量索引，请先点击「构建本地视觉索引」"),
+                showToast(QStringLiteral("还没有搜图索引，请先在 AI 设置中点击「建立搜图索引」"),
                           QStringLiteral("info"));
             } else {
-                showToast(QStringLiteral("局部视觉匹配完成：命中 %1 项相似素材")
+                showToast(QStringLiteral("找到 %1 张相似素材")
                               .arg(m_cropSearchHits.size()),
                           QStringLiteral("ok"));
             }

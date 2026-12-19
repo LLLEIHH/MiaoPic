@@ -33,8 +33,8 @@ void AiMcpController::setMcpApprovalMode(const QString& mode) {
     nextPerms.insert(QStringLiteral("approvalMode"), norm);
     updateMcpSettings(m_mcpPort, m_mcpAutoStart, nextPerms);
     showToast(norm == QStringLiteral("trust")
-                  ? QStringLiteral("已切换为高效信任模式（小批量直写，支持一键批次撤销）")
-                  : QStringLiteral("已切换为严格先审后改模式（外部 MCP 写入均弹出 Diff 预览）"),
+                  ? QStringLiteral("已切换为「自动保存」（小批量直接生效，随时可撤销）")
+                  : QStringLiteral("已切换为「先预览再保存」（外部 AI 修改前先弹窗确认）"),
               QStringLiteral("ok"));
 }
 
