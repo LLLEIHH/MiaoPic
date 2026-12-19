@@ -91,6 +91,7 @@ struct PreparedWatchInsert {
     fts_note_tok: String,
     fts_tags_tok: String,
     tags: Vec<String>,
+    ai_meta: Option<crate::db::ai_meta::AssetAiMetadata>,
 }
 
 enum PreparedWatchOp {
@@ -435,8 +436,12 @@ fn prepare_eagle_insert(
             .unwrap_or(0)
     };
 
+    let asset_id = crate::db::ids::new_id();
+    let ai_meta = crate::ingest_meta::inspect_file_ai_metadata(&asset_id, &item.file_path, &item.ext, &hash)
+        .filter(|m| m.has_meaningful_data());
+
     Ok(PreparedWatchInsert {
-        asset_id: crate::db::ids::new_id(),
+        asset_id,
         rel_path,
         file_name,
         ext: item.ext,
@@ -458,6 +463,7 @@ fn prepare_eagle_insert(
         fts_note_tok: crate::search::fts::tokenize_for_index(&item.annotation).unwrap_or_default(),
         fts_tags_tok: crate::search::fts::tokenize_for_index(&tags_joined).unwrap_or_default(),
         tags: item.tags,
+        ai_meta,
     })
 }
 
@@ -499,8 +505,12 @@ fn prepare_plain_insert(
         .unwrap_or_else(|| file_name.clone());
     let (aspect, w, h) = normalize_dims(i64::from(meta.width), i64::from(meta.height));
 
+    let asset_id = crate::db::ids::new_id();
+    let ai_meta = crate::ingest_meta::inspect_file_ai_metadata(&asset_id, file_path, ext, &meta.hash)
+        .filter(|m| m.has_meaningful_data());
+
     Ok(Some(PreparedWatchInsert {
-        asset_id: crate::db::ids::new_id(),
+        asset_id,
         rel_path,
         file_name,
         ext: ext.to_string(),
@@ -522,6 +532,7 @@ fn prepare_plain_insert(
         fts_note_tok: String::new(),
         fts_tags_tok: String::new(),
         tags: Vec::new(),
+        ai_meta,
     }))
 }
 
@@ -572,6 +583,10 @@ fn commit_prepared_insert(
                 "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id, added_at) VALUES (?1,?2,?3)",
             )?
             .execute(params![ins.asset_id, tag_id, now])?;
+        }
+        if let Some(ref ai) = ins.ai_meta {
+            let need_fts = !ai.positive_prompt.is_empty() || !ai.ocr_text.is_empty();
+            crate::db::ai_meta::upsert_ai_metadata(conn, ai, need_fts)?;
         }
         Ok(())
     })

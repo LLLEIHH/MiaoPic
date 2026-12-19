@@ -1,0 +1,18 @@
+[package]
+name = "miaopic-ai-worker"
+version = "3.0.0"
+description = "MiaoPic 独立本地多模态推理 Sidecar（空闲自动退出 100% 归还显存，支持 ONNX Runtime DirectML/CPU 动态加载与离线视觉回退）"
+license = "GPL-3.0"
+edition = "2021"
+rust-version = "1.85"
+
+[[bin]]
+name = "miaopic-ai-worker"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.23"
+libloading = "0.8"
+miaopic-core = { path = "../miaopic-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -8,11 +8,27 @@ use crate::error::MiaoResult;
 
 use super::util::{in_placeholders, with_savepoint, SQL_IN_CHUNK};
 
-fn tokenize_fields(file_name: &str, note: &str, tags_text: &str) -> (String, String, String) {
+fn tokenize_fields(
+    file_name: &str,
+    note: &str,
+    tags_text: &str,
+    ocr_text: &str,
+    ai_prompt_text: &str,
+) -> (String, String, String, String, String) {
     (
         crate::search::fts::tokenize_for_index(file_name).unwrap_or_default(),
         crate::search::fts::tokenize_for_index(note).unwrap_or_default(),
         crate::search::fts::tokenize_for_index(tags_text).unwrap_or_default(),
+        if ocr_text.trim().is_empty() {
+            String::new()
+        } else {
+            crate::search::fts::tokenize_for_index(ocr_text).unwrap_or_default()
+        },
+        if ai_prompt_text.trim().is_empty() {
+            String::new()
+        } else {
+            crate::search::fts::tokenize_for_index(ai_prompt_text).unwrap_or_default()
+        },
     )
 }
 
@@ -37,17 +53,41 @@ pub fn insert_row(
     note: &str,
     tags_text: &str,
 ) -> MiaoResult<()> {
+    insert_row_extended(conn, asset_id, file_name, note, tags_text, "", "")
+}
+
+/// 写入（或重建）一条素材的扩展 FTS 行（含 `ocr_text` 与 `ai_prompt_text`）。
+pub fn insert_row_extended(
+    conn: &Connection,
+    asset_id: &str,
+    file_name: &str,
+    note: &str,
+    tags_text: &str,
+    ocr_text: &str,
+    ai_prompt_text: &str,
+) -> MiaoResult<()> {
     if let Some(rowid) = lookup_rowid(conn, asset_id)? {
         delete_by_rowid(conn, rowid)?;
-        insert_new_row(conn, rowid, asset_id, file_name, note, tags_text)
+        insert_new_row_extended(
+            conn,
+            rowid,
+            asset_id,
+            file_name,
+            note,
+            tags_text,
+            ocr_text,
+            ai_prompt_text,
+        )
     } else {
         // 单元测试未先写 assets 表时的兜底分支
         conn.execute("DELETE FROM assets_fts WHERE asset_id = ?1", [asset_id])?;
-        let (fn_tok, note_tok, tags_tok) = tokenize_fields(file_name, note, tags_text);
+        let (fn_tok, note_tok, tags_tok, ocr_tok, prompt_tok) =
+            tokenize_fields(file_name, note, tags_text, ocr_text, ai_prompt_text);
         conn.prepare_cached(
-            "INSERT INTO assets_fts (asset_id, file_name, note, tags_text) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO assets_fts (asset_id, file_name, note, tags_text, ocr_text, ai_prompt_text)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?
-        .execute(params![asset_id, fn_tok, note_tok, tags_tok])?;
+        .execute(params![asset_id, fn_tok, note_tok, tags_tok, ocr_tok, prompt_tok])?;
         Ok(())
     }
 }
@@ -61,8 +101,33 @@ pub fn insert_new_row(
     note: &str,
     tags_text: &str,
 ) -> MiaoResult<()> {
-    let (fn_tok, note_tok, tags_tok) = tokenize_fields(file_name, note, tags_text);
-    insert_new_row_tokenized(conn, asset_rowid, asset_id, &fn_tok, &note_tok, &tags_tok)
+    insert_new_row_extended(conn, asset_rowid, asset_id, file_name, note, tags_text, "", "")
+}
+
+/// 批量导入/全量重建扩展直插入口（含 OCR 文本与 AI 提示词）。
+#[allow(clippy::too_many_arguments)]
+pub fn insert_new_row_extended(
+    conn: &Connection,
+    asset_rowid: i64,
+    asset_id: &str,
+    file_name: &str,
+    note: &str,
+    tags_text: &str,
+    ocr_text: &str,
+    ai_prompt_text: &str,
+) -> MiaoResult<()> {
+    let (fn_tok, note_tok, tags_tok, ocr_tok, prompt_tok) =
+        tokenize_fields(file_name, note, tags_text, ocr_text, ai_prompt_text);
+    insert_new_row_tokenized_extended(
+        conn,
+        asset_rowid,
+        asset_id,
+        &fn_tok,
+        &note_tok,
+        &tags_tok,
+        &ocr_tok,
+        &prompt_tok,
+    )
 }
 
 /// 写入已预分词的 FTS 新行（供并行导入流水线在事务外完成 jieba 分词后高速落库）。
@@ -74,11 +139,26 @@ pub fn insert_new_row_tokenized(
     note_tok: &str,
     tags_tok: &str,
 ) -> MiaoResult<()> {
+    insert_new_row_tokenized_extended(conn, asset_rowid, asset_id, fn_tok, note_tok, tags_tok, "", "")
+}
+
+/// 写入已预分词的扩展 FTS 新行（含 OCR 文本与 AI 提示词）。
+#[allow(clippy::too_many_arguments)]
+pub fn insert_new_row_tokenized_extended(
+    conn: &Connection,
+    asset_rowid: i64,
+    asset_id: &str,
+    fn_tok: &str,
+    note_tok: &str,
+    tags_tok: &str,
+    ocr_tok: &str,
+    prompt_tok: &str,
+) -> MiaoResult<()> {
     conn.prepare_cached(
-        "INSERT INTO assets_fts (rowid, asset_id, file_name, note, tags_text)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO assets_fts (rowid, asset_id, file_name, note, tags_text, ocr_text, ai_prompt_text)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?
-    .execute(params![asset_rowid, asset_id, fn_tok, note_tok, tags_tok])?;
+    .execute(params![asset_rowid, asset_id, fn_tok, note_tok, tags_tok, ocr_tok, prompt_tok])?;
     Ok(())
 }
 
@@ -106,12 +186,24 @@ pub fn delete_rows(conn: &Connection, asset_ids: &[String]) -> MiaoResult<()> {
     Ok(())
 }
 
-/// 按当前数据库中的 `assets` 与 `asset_tags` 刷新指定素材的 FTS 行。
+/// 按当前数据库中的 `assets`、`asset_tags` 与 `asset_ai_metadata` 刷新指定素材的 FTS 行。
 pub fn refresh_for_assets(conn: &Connection, asset_ids: &[String]) -> MiaoResult<()> {
     for asset_id in asset_ids {
-        let Some((rowid, file_name, note)): Option<(i64, String, String)> = conn
-            .prepare_cached("SELECT rowid, file_name, note FROM assets WHERE id = ?1")?
-            .query_row([asset_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        let Some((rowid, file_name, note, ocr_text, ai_prompt)): Option<(
+            i64,
+            String,
+            String,
+            String,
+            String,
+        )> = conn
+            .prepare_cached(
+                "SELECT a.rowid, a.file_name, a.note,
+                        COALESCE(m.ocr_text, ''), COALESCE(m.positive_prompt, '')
+                 FROM assets a
+                 LEFT JOIN asset_ai_metadata m ON m.asset_id = a.id
+                 WHERE a.id = ?1",
+            )?
+            .query_row([asset_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
             .optional()?
         else {
             continue;
@@ -124,30 +216,74 @@ pub fn refresh_for_assets(conn: &Connection, asset_ids: &[String]) -> MiaoResult
             )?
             .query_row([asset_id], |r| r.get(0))?;
         delete_by_rowid(conn, rowid)?;
-        insert_new_row(conn, rowid, asset_id, &file_name, &note, &tags_text)?;
+        insert_new_row_extended(
+            conn,
+            rowid,
+            asset_id,
+            &file_name,
+            &note,
+            &tags_text,
+            &ocr_text,
+            &ai_prompt,
+        )?;
     }
     Ok(())
 }
 
-/// 用 `assets` + `asset_tags` 重建整张 FTS 索引（严格对齐 `assets_fts.rowid = assets.rowid`）。
+/// 用 `assets` + `asset_tags` + `asset_ai_metadata` 重建整张 FTS 索引（严格对齐 `assets_fts.rowid = assets.rowid`）。
 pub fn rebuild_index(conn: &Connection) -> MiaoResult<usize> {
     // 先读全量再清空：避免 SELECT 游标未释放时写同一张表
-    let rows: Vec<(i64, String, String, String, String)> = conn
-        .prepare(
+    let has_ai_meta = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='asset_ai_metadata'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        > 0;
+    let rows: Vec<(i64, String, String, String, String, String, String)> = if has_ai_meta {
+        conn.prepare(
+            "SELECT a.rowid, a.id, a.file_name, a.note,
+                    COALESCE((SELECT GROUP_CONCAT(t.name, ' ')
+                              FROM asset_tags at JOIN tags t ON t.id = at.tag_id
+                              WHERE at.asset_id = a.id), ''),
+                    COALESCE(m.ocr_text, ''),
+                    COALESCE(m.positive_prompt, '')
+             FROM assets a
+             LEFT JOIN asset_ai_metadata m ON m.asset_id = a.id",
+        )?
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    } else {
+        conn.prepare(
             "SELECT a.rowid, a.id, a.file_name, a.note,
                     COALESCE((SELECT GROUP_CONCAT(t.name, ' ')
                               FROM asset_tags at JOIN tags t ON t.id = at.tag_id
                               WHERE at.asset_id = a.id), '')
              FROM assets a",
         )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, String::new(), String::new()))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    };
 
-    // 用 SAVEPOINT 保证原子性且兼容外层已开启的事务（如迁移 v2/v6）
+    // 用 SAVEPOINT 保证原子性且兼容外层已开启的事务（如迁移 v2/v6/v12）
     with_savepoint(conn, "fts_rebuild", || {
         conn.execute("DELETE FROM assets_fts", [])?;
-        for (rowid, id, file_name, note, tags_text) in &rows {
-            insert_new_row(conn, *rowid, id, file_name, note, tags_text)?;
+        for (rowid, id, file_name, note, tags_text, ocr_text, ai_prompt) in &rows {
+            insert_new_row_extended(
+                conn,
+                *rowid,
+                id,
+                file_name,
+                note,
+                tags_text,
+                ocr_text,
+                ai_prompt,
+            )?;
         }
         Ok(rows.len())
     })

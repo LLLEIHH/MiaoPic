@@ -37,6 +37,13 @@ pub struct PermissionConfig {
     pub max_batch_items_without_confirm: usize,
     #[serde(default)]
     pub allowed_export_dirs: Vec<String>,
+    /// MCP / AI 写操作审批策略：`"strict_diff"`（默认，先审后改）| `"trust"`（高效信任模式）
+    #[serde(default = "default_approval_mode")]
+    pub approval_mode: String,
+}
+
+fn default_approval_mode() -> String {
+    "strict_diff".to_string()
 }
 
 impl Default for PermissionConfig {
@@ -48,6 +55,7 @@ impl Default for PermissionConfig {
             generate_export: false,
             max_batch_items_without_confirm: 20,
             allowed_export_dirs: Vec::new(),
+            approval_mode: default_approval_mode(),
         }
     }
 }
@@ -60,6 +68,11 @@ impl PermissionConfig {
             AgentPermissionTier::Board => self.board,
             AgentPermissionTier::GenerateExport => self.generate_export,
         }
+    }
+
+    /// 是否开启了严格「先审后改（Diff Plan）」模式（默认开启）。
+    pub fn is_strict_diff(&self) -> bool {
+        !self.approval_mode.trim().eq_ignore_ascii_case("trust")
     }
 }
 
@@ -86,6 +99,18 @@ pub struct MutationNotice {
     pub scopes: Vec<String>,
     pub board_id: Option<String>,
     pub asset_ids: Vec<String>,
+}
+
+/// Diff 审批提案创建通知（推送 `agent.proposal_created` 唤醒桌面端 `AiDiffPreviewModal.qml`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposalNotice {
+    pub proposal_id: String,
+    pub source: String,
+    pub client_name: String,
+    pub title: String,
+    pub summary: String,
+    pub affected_count: usize,
 }
 
 /// 高危操作二次确认请求（桌面端弹窗审批）。
@@ -118,19 +143,24 @@ pub struct ToolOutput {
     pub data: Value,
     pub image: Option<RenderedImage>,
     pub mutation: Option<MutationNotice>,
+    pub proposal: Option<ProposalNotice>,
 }
 
 impl ToolOutput {
     pub fn json(data: Value) -> Self {
-        Self { data, image: None, mutation: None }
+        Self { data, image: None, mutation: None, proposal: None }
     }
 
     pub fn with_mutation(data: Value, mutation: MutationNotice) -> Self {
-        Self { data, image: None, mutation: Some(mutation) }
+        Self { data, image: None, mutation: Some(mutation), proposal: None }
     }
 
     pub fn with_image(data: Value, image: RenderedImage) -> Self {
-        Self { data, image: Some(image), mutation: None }
+        Self { data, image: Some(image), mutation: None, proposal: None }
+    }
+
+    pub fn with_proposal(data: Value, proposal: ProposalNotice) -> Self {
+        Self { data, image: None, mutation: None, proposal: Some(proposal) }
     }
 }
 
@@ -553,6 +583,174 @@ pub fn list_tool_specs() -> Vec<ToolSpec> {
                 "properties": { "batchId": { "type": "string" } }
             }),
         },
+        ToolSpec {
+            name: "list_stacks",
+            description: "列出素材库内的素材叠（衍生血缘叠 / 抽卡批次叠 / 手动叠）摘要",
+            tier: AgentPermissionTier::Read,
+            input_schema: json!({
+                "type": "object",
+                "properties": { "limit": { "type": "integer", "default": 100 } }
+            }),
+        },
+        ToolSpec {
+            name: "get_stack_detail",
+            description: "查询指定素材叠（或某素材所在叠）的成员列表与栈内衍生血缘 DAG 关系",
+            tier: AgentPermissionTier::Read,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "stackId": { "type": "string" },
+                    "assetId": { "type": "string" }
+                }
+            }),
+        },
+        ToolSpec {
+            name: "manage_asset_stack",
+            description: "创建/追加/移出/解散素材叠，或切换叠放精选封面",
+            tier: AgentPermissionTier::Organize,
+            input_schema: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["create", "add", "remove", "dissolve", "set_cover"] },
+                    "stackId": { "type": "string" },
+                    "assetIds": { "type": "array", "items": { "type": "string" } },
+                    "coverAssetId": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["lineage", "batch", "manual"] },
+                    "title": { "type": "string" }
+                }
+            }),
+        },
+        ToolSpec {
+            name: "set_asset_provenance",
+            description: "设置素材版权/来源溯源标识（original_commercial / ai_generated / reference_only / unknown）",
+            tier: AgentPermissionTier::Organize,
+            input_schema: json!({
+                "type": "object",
+                "required": ["assetId", "provenanceType"],
+                "properties": {
+                    "assetId": { "type": "string" },
+                    "provenanceType": { "type": "string", "enum": ["original_commercial", "ai_generated", "reference_only", "unknown"] }
+                }
+            }),
+        },
+        ToolSpec {
+            name: "propose_batch_organize",
+            description: "提交一组计划整理变更（打标、归类目录、重命名、新建目录、叠放调整），经只读/受控词表/重名冲突预检后生成持久化 Diff 预览提案，唤醒桌面端先审后改",
+            tier: AgentPermissionTier::Organize,
+            input_schema: json!({
+                "type": "object",
+                "required": ["ops"],
+                "properties": {
+                    "title": { "type": "string", "description": "本次批量整理提案标题" },
+                    "summary": { "type": "string", "description": "变更意图说明" },
+                    "ops": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "required": ["opType"],
+                            "properties": {
+                                "opType": {
+                                    "type": "string",
+                                    "enum": ["update_asset_meta", "assign_folders", "rename_asset", "create_folder", "manage_stack"]
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+        },
+        ToolSpec {
+            name: "list_change_proposals",
+            description: "列出当前素材库的待审/历史 AI 变更预览提案（Diff Plan）",
+            tier: AgentPermissionTier::Read,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "status": { "type": "string", "enum": ["pending", "approved", "rejected", "all"], "default": "pending" },
+                    "limit": { "type": "integer", "default": 30 }
+                }
+            }),
+        },
+        ToolSpec {
+            name: "list_suggested_tags",
+            description: "列出被受控词表拦截的候选新标签审核池（ai_suggested_tags）",
+            tier: AgentPermissionTier::Read,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "status": { "type": "string", "enum": ["pending", "accepted", "mapped", "ignored", "all"], "default": "pending" },
+                    "limit": { "type": "integer", "default": 100 }
+                }
+            }),
+        },
+        ToolSpec {
+            name: "find_near_duplicate_clusters",
+            description: "基于视觉向量余弦相似度与 pHash 聚出近似废片抽卡簇，并结合纯本地拉普拉斯清晰度与分辨率标出推荐保留主图",
+            tier: AgentPermissionTier::Read,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "similarityThreshold": { "type": "number", "default": 0.92, "minimum": 0.75, "maximum": 0.995 },
+                    "maxHamming": { "type": "integer", "default": 10, "minimum": 0, "maximum": 20 },
+                    "maxClusters": { "type": "integer", "default": 50, "minimum": 1, "maximum": 200 },
+                    "scopeAssetIds": { "type": "array", "items": { "type": "string" } },
+                    "includePhashFallback": { "type": "boolean", "default": true }
+                }
+            }),
+        },
+        ToolSpec {
+            name: "list_reference_packs",
+            description: "列出素材库中已保存的多模态参考包（ReferencePack）列表，包含角色/风格/光影设定摘要",
+            tier: AgentPermissionTier::Read,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "default": 50, "minimum": 1, "maximum": 500 }
+                }
+            }),
+        },
+        ToolSpec {
+            name: "get_reference_pack",
+            description: "读取指定 ReferencePack 的完整 Prompt 模板、风格便签与有序参考图（含角色 role 与权重 weight）",
+            tier: AgentPermissionTier::Read,
+            input_schema: json!({
+                "type": "object",
+                "required": ["packId"],
+                "properties": {
+                    "packId": { "type": "string", "description": "参考包 ID" }
+                }
+            }),
+        },
+        ToolSpec {
+            name: "create_reference_pack",
+            description: "创建新的多模态参考包 ReferencePack（或从指定 Moodboard 白板 Frame 一键同步创建）",
+            tier: AgentPermissionTier::Organize,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "参考包名称" },
+                    "promptTemplate": { "type": "string", "description": "正向 Prompt 模板" },
+                    "negativePrompt": { "type": "string", "description": "反向 Prompt" },
+                    "styleNotes": { "type": "string", "description": "风格/配色/灯光便签说明" },
+                    "sourceBoardId": { "type": "string", "description": "可选：来源白板 ID（传入后若未提供 items 则自动从该白板/Frame 同步）" },
+                    "sourceFrameId": { "type": "string", "description": "可选：来源 Frame 节点 ID" },
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["assetId"],
+                            "properties": {
+                                "assetId": { "type": "string" },
+                                "role": { "type": "string", "enum": ["character", "style", "lighting", "composition", "reference"], "default": "reference" },
+                                "weight": { "type": "number", "default": 1.0 }
+                            }
+                        }
+                    }
+                }
+            }),
+        },
     ]
 }
 
@@ -582,6 +780,17 @@ pub fn execute_tool(ctx: &ToolContext<'_>, name: &str, args: Value) -> MiaoResul
         "arrange_board_layout" => write_tools::arrange_board_layout(ctx, args),
         "export_asset" => visual::export_asset(ctx, args),
         "undo_action_batch" => write_tools::undo_action_batch(ctx, args),
+        "list_stacks" => read_tools::list_stacks(ctx, args),
+        "get_stack_detail" => read_tools::get_stack_detail(ctx, args),
+        "manage_asset_stack" => write_tools::manage_asset_stack(ctx, args),
+        "set_asset_provenance" => write_tools::set_asset_provenance(ctx, args),
+        "propose_batch_organize" => write_tools::propose_batch_organize(ctx, args),
+        "list_change_proposals" => read_tools::list_change_proposals(ctx, args),
+        "list_suggested_tags" => read_tools::list_suggested_tags(ctx, args),
+        "find_near_duplicate_clusters" => read_tools::find_near_duplicate_clusters(ctx, args),
+        "list_reference_packs" => read_tools::list_reference_packs(ctx, args),
+        "get_reference_pack" => read_tools::get_reference_pack(ctx, args),
+        "create_reference_pack" => write_tools::create_reference_pack(ctx, args),
         other => Err(MiaoError::InvalidArgs(format!("未知工具: {other}"))),
     }
 }

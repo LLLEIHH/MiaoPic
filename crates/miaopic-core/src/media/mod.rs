@@ -18,6 +18,7 @@ pub mod cache;
 pub mod container;
 pub mod convert;
 mod convert_encode;
+pub mod crop;
 pub mod decode;
 mod decode_color;
 pub mod eps;
@@ -67,6 +68,7 @@ pub use convert::{
     convert_assets_batch, convert_single_image, ConvertBatchError, ConvertBatchReport,
     ConvertBatchRequest, ConvertSingleParams, ConvertSingleResult,
 };
+pub use crop::{crop_rgba8, render_bytes_region_png, render_file_region_png, NormalizedCropRect};
 pub use decode::DecodedImage;
 pub use format::ImageFormat;
 pub use hdr::{HdrKind, HdrLinearImage, HdrMetadata, LinearColorSpace, ToneMapOperator};

@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>MiaoPic 灵感捕获助手</title>
+  <style>
+    body {
+      width: 310px;
+      margin: 0;
+      padding: 14px;
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      background: #12151d;
+      color: #e8edf5;
+      font-size: 13px;
+    }
+    h1 {
+      margin: 0 0 10px 0;
+      font-size: 15px;
+      font-weight: 600;
+    }
+    label {
+      display: block;
+      margin: 8px 0 4px 0;
+      color: #9aa7bd;
+      font-size: 12px;
+    }
+    input {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 7px 9px;
+      border-radius: 6px;
+      border: 1px solid #2b3242;
+      background: #1a1f2b;
+      color: #f1f5f9;
+      font-size: 12px;
+    }
+    .row {
+      display: flex;
+      gap: 8px;
+      margin-top: 12px;
+    }
+    button {
+      flex: 1;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: none;
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .primary { background: #3b82f6; color: #fff; }
+    .secondary { background: #262e3f; color: #e2e8f0; }
+    #status {
+      margin-top: 10px;
+      padding: 8px;
+      border-radius: 6px;
+      background: #1a1f2b;
+      color: #9aa7bd;
+      font-size: 12px;
+      line-height: 1.4;
+      word-break: break-all;
+    }
+  </style>
+</head>
+<body>
+  <h1>MiaoPic 灵感捕获配对</h1>
+  <label for="endpointBase">桌面端采集地址</label>
+  <input id="endpointBase" type="text" placeholder="http://127.0.0.1:47821" />
+
+  <label for="ingestToken">采集专用令牌（Ingest Token）</label>
+  <input id="ingestToken" type="password" placeholder="mp_ing_..." />
+
+  <label for="defaultTags">默认附加标签（逗号分隔）</label>
+  <input id="defaultTags" type="text" placeholder="参考, 灵感" />
+
+  <div class="row">
+    <button id="saveBtn" class="primary">保存配对</button>
+    <button id="pingBtn" class="secondary">测试连接</button>
+  </div>
+  <div id="status">等待测试连接...</div>
+  <script src="popup.js"></script>
+</body>
+</html>

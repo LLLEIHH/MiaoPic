@@ -8,7 +8,7 @@ use rusqlite::{params, Connection};
 use crate::error::{MiaoError, MiaoResult};
 
 /// 当前 schema 版本。
-pub const CURRENT_SCHEMA_VERSION: i64 = 11;
+pub const CURRENT_SCHEMA_VERSION: i64 = 15;
 
 /// 初始 schema（仓库根目录 `schema.sql` 唯一事实来源）。
 pub const BASELINE_SQL: &str = include_str!("../../../../schema.sql");
@@ -148,6 +148,148 @@ CREATE TABLE IF NOT EXISTS comfy_workflow_templates (
 );
 ";
 
+/// v12：结构化 AI 元数据与 C2PA 版权溯源（`asset_ai_metadata` / `asset_loras`）及素材叠放表（`asset_stacks` / `asset_stack_items`）。
+pub const V12_AI_META_AND_STACKS_SQL: &str = "
+CREATE TABLE IF NOT EXISTS asset_ai_metadata (
+    asset_id          TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+    generator         TEXT NOT NULL DEFAULT '',
+    positive_prompt   TEXT NOT NULL DEFAULT '',
+    negative_prompt   TEXT NOT NULL DEFAULT '',
+    seed              TEXT NOT NULL DEFAULT '',
+    sampler           TEXT NOT NULL DEFAULT '',
+    steps             INTEGER,
+    cfg_scale         REAL,
+    base_model        TEXT NOT NULL DEFAULT '',
+    loras_json        TEXT NOT NULL DEFAULT '[]',
+    raw_workflow_json TEXT NOT NULL DEFAULT '',
+    provenance_type   TEXT NOT NULL DEFAULT 'unknown'
+                      CHECK (provenance_type IN ('original_commercial', 'ai_generated', 'reference_only', 'unknown')),
+    c2pa_json         TEXT NOT NULL DEFAULT '',
+    ocr_text          TEXT NOT NULL DEFAULT '',
+    sharpness_score   REAL,
+    parsed_hash       TEXT NOT NULL DEFAULT '',
+    updated_at        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_meta_model      ON asset_ai_metadata(base_model) WHERE base_model != '';
+CREATE INDEX IF NOT EXISTS idx_ai_meta_provenance ON asset_ai_metadata(provenance_type);
+CREATE INDEX IF NOT EXISTS idx_ai_meta_generator  ON asset_ai_metadata(generator) WHERE generator != '';
+CREATE TABLE IF NOT EXISTS asset_loras (
+    asset_id    TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    lora_name   TEXT NOT NULL COLLATE NOCASE,
+    weight      REAL NOT NULL DEFAULT 1.0,
+    PRIMARY KEY (asset_id, lora_name)
+);
+CREATE INDEX IF NOT EXISTS idx_asset_loras_name ON asset_loras(lora_name, asset_id);
+CREATE TABLE IF NOT EXISTS asset_stacks (
+    id              TEXT PRIMARY KEY,
+    kind            TEXT NOT NULL DEFAULT 'manual' CHECK (kind IN ('lineage', 'batch', 'manual')),
+    title           TEXT NOT NULL DEFAULT '',
+    cover_asset_id  TEXT REFERENCES assets(id) ON DELETE SET NULL,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_stacks_cover ON asset_stacks(cover_asset_id) WHERE cover_asset_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS asset_stack_items (
+    stack_id    TEXT NOT NULL REFERENCES asset_stacks(id) ON DELETE CASCADE,
+    asset_id    TEXT NOT NULL UNIQUE REFERENCES assets(id) ON DELETE CASCADE,
+    sort_order  TEXT NOT NULL,
+    added_at    INTEGER NOT NULL,
+    PRIMARY KEY (stack_id, asset_id)
+);
+CREATE INDEX IF NOT EXISTS idx_stack_items_stack ON asset_stack_items(stack_id, sort_order);
+";
+
+/// v13：多轨语义与视觉向量表 `asset_embeddings_v2`（支持 `visual`/`text` 双轨与 `f16`/`f32` 量化，平滑迁移旧 `asset_embeddings`）。
+pub const V13_EMBEDDINGS_V2_SQL: &str = "
+CREATE TABLE IF NOT EXISTS asset_embeddings_v2 (
+    asset_id    TEXT    NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    track       TEXT    NOT NULL CHECK (track IN ('visual', 'text')),
+    model_key   TEXT    NOT NULL,
+    dimensions  INTEGER NOT NULL,
+    quant       TEXT    NOT NULL DEFAULT 'f16' CHECK (quant IN ('f16', 'f32')),
+    source_hash TEXT    NOT NULL,
+    vector_blob BLOB    NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    PRIMARY KEY (asset_id, track)
+);
+CREATE INDEX IF NOT EXISTS idx_emb_v2_track_model ON asset_embeddings_v2(track, model_key);
+INSERT OR IGNORE INTO asset_embeddings_v2
+    (asset_id, track, model_key, dimensions, quant, source_hash, vector_blob, updated_at)
+SELECT asset_id, 'text', model_key, dimensions, 'f32', source_hash, vector_blob, updated_at
+FROM asset_embeddings;
+";
+
+/// v14：MCP / AI Diff 变更预览提案表 `ai_change_proposals` 与受控词表建议新标签池 `ai_suggested_tags`（E3）。
+pub const V14_PROPOSALS_AND_SUGGESTED_TAGS_SQL: &str = "
+CREATE TABLE IF NOT EXISTS ai_change_proposals (
+    id            TEXT    PRIMARY KEY,
+    source        TEXT    NOT NULL CHECK (source IN ('mcp_http', 'mcp_stdio', 'sidebar', 'builtin_action')),
+    client_name   TEXT    NOT NULL DEFAULT '',
+    title         TEXT    NOT NULL DEFAULT '',
+    summary       TEXT    NOT NULL DEFAULT '',
+    ops_json      TEXT    NOT NULL,
+    affected_cnt  INTEGER NOT NULL DEFAULT 0,
+    status        TEXT    NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'expired')),
+    batch_id      TEXT    REFERENCES ai_action_batches(id) ON DELETE SET NULL,
+    created_at    INTEGER NOT NULL,
+    resolved_at   INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_proposals_status_time ON ai_change_proposals(status, created_at DESC);
+CREATE TABLE IF NOT EXISTS ai_suggested_tags (
+    id             TEXT    PRIMARY KEY,
+    suggested_name TEXT    NOT NULL COLLATE NOCASE,
+    group_hint     TEXT    NOT NULL DEFAULT '',
+    asset_ids_json TEXT    NOT NULL DEFAULT '[]',
+    hit_count      INTEGER NOT NULL DEFAULT 1,
+    status         TEXT    NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted', 'mapped', 'ignored')),
+    mapped_tag_id  TEXT    REFERENCES tags(id) ON DELETE SET NULL,
+    created_at     INTEGER NOT NULL,
+    updated_at     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_suggested_tags_status ON ai_suggested_tags(status, hit_count DESC, updated_at DESC);
+";
+
+/// v15：多模态参考包（`reference_packs` / `reference_pack_items`）与外部输出目录监听规则（`watch_inboxes`）（E4）。
+pub const V15_REFERENCE_PACKS_AND_WATCH_INBOX_SQL: &str = "
+CREATE TABLE IF NOT EXISTS reference_packs (
+    id              TEXT    PRIMARY KEY,
+    name            TEXT    NOT NULL,
+    prompt_template TEXT    NOT NULL DEFAULT '',
+    negative_prompt TEXT    NOT NULL DEFAULT '',
+    style_notes     TEXT    NOT NULL DEFAULT '',
+    source_board_id TEXT    REFERENCES boards(id) ON DELETE SET NULL,
+    source_frame_id TEXT,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ref_packs_board   ON reference_packs(source_board_id) WHERE source_board_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_ref_packs_updated ON reference_packs(updated_at DESC);
+CREATE TABLE IF NOT EXISTS reference_pack_items (
+    pack_id     TEXT    NOT NULL REFERENCES reference_packs(id) ON DELETE CASCADE,
+    asset_id    TEXT    NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    role        TEXT    NOT NULL DEFAULT 'reference',
+    weight      REAL    NOT NULL DEFAULT 1.0,
+    sort_order  TEXT    NOT NULL,
+    added_at    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (pack_id, asset_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ref_pack_items_pack ON reference_pack_items(pack_id, sort_order);
+CREATE TABLE IF NOT EXISTS watch_inboxes (
+    id               TEXT    PRIMARY KEY,
+    name             TEXT    NOT NULL,
+    watch_path       TEXT    NOT NULL,
+    import_mode      TEXT    NOT NULL DEFAULT 'copy' CHECK (import_mode IN ('copy', 'move', 'index_in_place')),
+    target_folder_id TEXT    REFERENCES folders(id) ON DELETE SET NULL,
+    auto_tags_json   TEXT    NOT NULL DEFAULT '[]',
+    auto_parse_ai    INTEGER NOT NULL DEFAULT 1,
+    auto_stack_batch INTEGER NOT NULL DEFAULT 1,
+    enabled          INTEGER NOT NULL DEFAULT 1,
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_watch_inboxes_enabled ON watch_inboxes(enabled, updated_at DESC);
+";
+
 /// 迁移脚本条目。
 pub struct Migration {
     pub version: i64,
@@ -168,6 +310,10 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 9, name: "ai_audit_lineage_prefs", sql: V9_AI_AUDIT_LINEAGE_PREFS_SQL },
     Migration { version: 10, name: "semantic_embeddings_and_chat", sql: V10_SEMANTIC_EMBEDDINGS_AND_CHAT_SQL },
     Migration { version: 11, name: "comfy_workflow_templates", sql: V11_COMFY_TEMPLATES_SQL },
+    Migration { version: 12, name: "ai_metadata_provenance_and_stacks", sql: V12_AI_META_AND_STACKS_SQL },
+    Migration { version: 13, name: "multi_track_embeddings_v2", sql: V13_EMBEDDINGS_V2_SQL },
+    Migration { version: 14, name: "ai_proposals_and_suggested_tags", sql: V14_PROPOSALS_AND_SUGGESTED_TAGS_SQL },
+    Migration { version: 15, name: "reference_packs_and_watch_inboxes", sql: V15_REFERENCE_PACKS_AND_WATCH_INBOX_SQL },
 ];
 
 /// 迁移执行结果。
@@ -343,6 +489,35 @@ fn apply_data_migration(conn: &Connection, version: i64) -> MiaoResult<()> {
                 );
             }
         }
+        12 => {
+            // 1) 为存量库将 plugin_asset_meta 中已解析的 ai.* 字段回填进 asset_ai_metadata
+            backfill_ai_metadata_from_plugin_meta(conn)?;
+            // 2) 升级存量库 assets_fts 增加 ocr_text / ai_prompt_text 两列并按 rowid 重建
+            let has_ocr_col = conn
+                .prepare("PRAGMA table_info(assets_fts)")?
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .any(|col| col == "ocr_text");
+            if !has_ocr_col {
+                conn.execute_batch(
+                    "DROP TABLE IF EXISTS assets_fts;
+                     CREATE VIRTUAL TABLE assets_fts USING fts5(
+                         asset_id    UNINDEXED,
+                         file_name,
+                         note,
+                         tags_text,
+                         ocr_text,
+                         ai_prompt_text,
+                         tokenize = 'unicode61'
+                     );",
+                )
+                .map_err(|e| MiaoError::DbMigration(format!("v12 重建 assets_fts 失败: {e}")))?;
+                let n = super::fts::rebuild_index(conn)?;
+                if n > 0 {
+                    eprintln!("[migrate] v12: 已升级并重建 {n} 条扩展 FTS 索引（含 OCR 与 AI 提示词）");
+                }
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -352,6 +527,110 @@ fn read_file_prefix(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
     std::fs::File::open(path)?.take(max_bytes as u64).read_to_end(&mut buf)?;
     Ok(buf)
+}
+
+/// 将历史 `plugin_asset_meta` 中的 `ai.*` 字段幂等回填至结构化表 `asset_ai_metadata`。
+fn backfill_ai_metadata_from_plugin_meta(conn: &Connection) -> MiaoResult<()> {
+    let mut stmt = conn.prepare(
+        "SELECT asset_id, meta_key, meta_value, num_value
+         FROM plugin_asset_meta
+         WHERE meta_key IN (
+             'ai.prompt', 'ai.negative_prompt', 'ai.model', 'ai.sampler',
+             'ai.steps', 'ai.cfg', 'ai.seed', 'ai.engine', 'ai.ocr'
+         )
+         ORDER BY asset_id ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<f64>>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+
+    use std::collections::BTreeMap;
+    #[derive(Default)]
+    struct Acc {
+        generator: String,
+        positive_prompt: String,
+        negative_prompt: String,
+        seed: String,
+        sampler: String,
+        steps: Option<i64>,
+        cfg_scale: Option<f64>,
+        base_model: String,
+        ocr_text: String,
+    }
+    let mut by_asset: BTreeMap<String, Acc> = BTreeMap::new();
+    for (aid, key, val, num) in rows {
+        let e = by_asset.entry(aid).or_default();
+        let trimmed = val.trim();
+        match key.as_str() {
+            "ai.engine" => {
+                let lower = trimmed.to_ascii_lowercase();
+                e.generator = if lower.contains("comfy") {
+                    "comfyui".into()
+                } else if lower.contains("a1111") || lower.contains("webui") {
+                    "a1111".into()
+                } else if lower.contains("midjourney") {
+                    "midjourney".into()
+                } else if !trimmed.is_empty() {
+                    "other".into()
+                } else {
+                    String::new()
+                };
+            }
+            "ai.prompt" if e.positive_prompt.is_empty() => e.positive_prompt = trimmed.into(),
+            "ai.negative_prompt" if e.negative_prompt.is_empty() => e.negative_prompt = trimmed.into(),
+            "ai.model" if e.base_model.is_empty() => e.base_model = trimmed.into(),
+            "ai.sampler" if e.sampler.is_empty() => e.sampler = trimmed.into(),
+            "ai.seed" if e.seed.is_empty() => e.seed = trimmed.into(),
+            "ai.steps" if e.steps.is_none() => {
+                e.steps = num.map(|n| n.round() as i64).or_else(|| trimmed.parse().ok());
+            }
+            "ai.cfg" if e.cfg_scale.is_none() => {
+                e.cfg_scale = num.or_else(|| trimmed.parse().ok());
+            }
+            "ai.ocr" if e.ocr_text.is_empty() => e.ocr_text = trimmed.into(),
+            _ => {}
+        }
+    }
+
+    let now = now_ms();
+    let mut ins = conn.prepare(
+        "INSERT OR IGNORE INTO asset_ai_metadata
+         (asset_id, generator, positive_prompt, negative_prompt, seed, sampler, steps, cfg_scale,
+          base_model, loras_json, raw_workflow_json, provenance_type, c2pa_json, ocr_text,
+          sharpness_score, parsed_hash, updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'[]','',?10,'',?11,NULL,'',?12)",
+    )?;
+    for (aid, acc) in by_asset {
+        let has_gen = !acc.generator.is_empty()
+            || !acc.positive_prompt.is_empty()
+            || !acc.base_model.is_empty();
+        let prov = if has_gen { "ai_generated" } else { "unknown" };
+        ins.execute(params![
+            aid,
+            acc.generator,
+            acc.positive_prompt,
+            acc.negative_prompt,
+            acc.seed,
+            acc.sampler,
+            acc.steps,
+            acc.cfg_scale,
+            acc.base_model,
+            prov,
+            acc.ocr_text,
+            now
+        ])?;
+    }
+    Ok(())
 }
 
 /// 校验全库外键完整性，返回首个违规详情。

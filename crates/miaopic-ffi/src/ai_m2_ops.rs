@@ -18,7 +18,7 @@ use crate::error::{MiaoFfiErrorCode, MiaoFfiResult};
 static ACTIVE_AI_CANCEL: LazyLock<Mutex<Option<Arc<AtomicBool>>>> =
     LazyLock::new(|| Mutex::new(None));
 
-fn begin_bg_task_cancel() -> Arc<AtomicBool> {
+pub(crate) fn begin_bg_task_cancel() -> Arc<AtomicBool> {
     let flag = Arc::new(AtomicBool::new(false));
     let mut guard = ACTIVE_AI_CANCEL.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(prev) = guard.as_ref() {

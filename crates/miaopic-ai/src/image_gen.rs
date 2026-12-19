@@ -43,6 +43,9 @@ pub struct ImageGenRequest {
     pub negative_prompt: Option<String>,
     #[serde(default)]
     pub reference_asset_ids: Vec<String>,
+    /// 可选：按参考角色指定的额外槽位映射（例如 `character` / `style` / `lighting` / `composition` -> asset_id）
+    #[serde(default)]
+    pub reference_roles: HashMap<String, String>,
     #[serde(default)]
     pub params: HashMap<String, Value>,
     #[serde(default)]
@@ -178,6 +181,30 @@ where
             uploaded_map.insert("image".to_string(), remote_name.clone());
         }
         uploaded_map.insert(format!("referenceImage{}", idx + 1), remote_name);
+    }
+
+    // 若携带按角色命名的多图槽位（来自 ReferencePack），同步映射到 ComfyUI 模板对应参数键
+    for (role_key, ref_id) in &req.reference_roles {
+        let Some(det) = pool::with_ro(db_path, |db| asset_detail::asset_detail(db.conn(), ref_id))? else {
+            continue;
+        };
+        if let Some(existing_idx) = req.reference_asset_ids.iter().position(|x| x == ref_id) {
+            if let Some(remote) = uploaded_map.get(&format!("referenceImage{}", existing_idx + 1)).cloned() {
+                uploaded_map.insert(role_key.clone(), remote.clone());
+                uploaded_map.insert(format!("{role_key}Image"), remote);
+                continue;
+            }
+        }
+        on_progress(&format!("正在上传角色参考图 ({role_key}) {} 至 ComfyUI...", det.file_name));
+        let (_fmt, decoded) = decode::decode_file(Path::new(&det.abs_path))?;
+        let png_bytes = encode_rgba_to_png(&decoded)?;
+        let remote_name = upload_image_multipart(
+            &provider.base_url,
+            &format!("miaopic_role_{role_key}_{}.png", det.id),
+            &png_bytes,
+        )?;
+        uploaded_map.insert(role_key.clone(), remote_name.clone());
+        uploaded_map.insert(format!("{role_key}Image"), remote_name);
     }
 
     let mut merged_params = req.params.clone();
@@ -524,4 +551,73 @@ fn encode_rgba_to_png(img: &miaopic_core::media::DecodedImage) -> MiaoResult<Vec
         .map_err(|e| MiaoError::DecodeFailed(format!("PNG 像素编码失败: {e}")))?;
     drop(writer);
     Ok(out)
+}
+
+/// 一键将 `ReferencePack` 投喂到 ComfyUI 工作流模板：
+/// 自动映射参考图角色槽位（`character`/`style`/`lighting`/`composition`/`referenceImage1..N`）、
+/// 正反向 Prompt 与风格便签，并走统一生图落盘 + 血缘记录闭环。
+pub fn run_reference_pack_comfyui<F>(
+    store: &AiConfigStore,
+    db_path: &Path,
+    read_only: bool,
+    pack_id: &str,
+    workflow_id: Option<&str>,
+    prompt_override: Option<&str>,
+    folder_id: Option<&str>,
+    cancel_flag: Arc<AtomicBool>,
+    on_progress: F,
+) -> MiaoResult<ImageGenOutcome>
+where
+    F: FnMut(&str),
+{
+    let detail = pool::with_ro(db_path, |db| {
+        miaopic_core::db::reference_packs::get_pack_detail(db.conn(), pack_id)
+    })?
+    .ok_or_else(|| MiaoError::AssetNotFound(format!("参考包 {pack_id} 不存在")))?;
+
+    let mut ref_ids = Vec::with_capacity(detail.items.len());
+    let mut role_map = HashMap::new();
+    let mut params = HashMap::new();
+    for item in &detail.items {
+        if item.is_offline {
+            continue;
+        }
+        ref_ids.push(item.asset_id.clone());
+        role_map.entry(item.role.clone()).or_insert_with(|| item.asset_id.clone());
+        params
+            .entry(format!("{}Weight", item.role))
+            .or_insert_with(|| json!(item.weight));
+    }
+    if !detail.pack.style_notes.trim().is_empty() {
+        params.insert("styleNotes".into(), Value::String(detail.pack.style_notes.clone()));
+    }
+    params.insert("referencePackId".into(), Value::String(detail.pack.id.clone()));
+
+    let effective_prompt = prompt_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if !detail.pack.prompt_template.trim().is_empty() {
+                detail.pack.prompt_template.clone()
+            } else {
+                detail.pack.style_notes.clone()
+            }
+        });
+
+    let req = ImageGenRequest {
+        provider: "comfyui".into(),
+        workflow_id: workflow_id.map(str::to_string),
+        prompt: effective_prompt,
+        negative_prompt: (!detail.pack.negative_prompt.trim().is_empty())
+            .then_some(detail.pack.negative_prompt),
+        reference_asset_ids: ref_ids,
+        reference_roles: role_map,
+        params,
+        folder_id: folder_id.map(str::to_string),
+        place_on_board_id: detail.pack.source_board_id,
+        anchor_node_id: detail.pack.source_frame_id,
+        relation_type: "reference_pack".into(),
+    };
+    run_image_generation(store, db_path, read_only, &req, cancel_flag, on_progress)
 }

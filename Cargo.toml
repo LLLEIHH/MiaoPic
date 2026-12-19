@@ -5,6 +5,7 @@ members = [
     "crates/miaopic-codec-reference",
     "crates/miaopic-core",
     "crates/miaopic-ai",
+    "crates/miaopic-ai-worker",
     "crates/miaopic-mcp",
     "crates/miaopic-ffi",
     "crates/miaopic-plugin-sdk",

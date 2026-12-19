@@ -263,6 +263,12 @@ void LibraryController::setFilterColorMode(const QString& colorMode) {
     commitFilterChange(true);
 }
 
+void LibraryController::setCollapseStacks(bool collapse) {
+    if (m_nav.collapseStacks == collapse) return;
+    m_nav.collapseStacks = collapse;
+    commitFilterChange(false);
+}
+
 void LibraryController::clearVisualFacets() {
     if (activeFacetCount() == 0) return;
     m_nav.filterExtensions.clear();
@@ -316,6 +322,7 @@ QJsonObject LibraryController::buildSnapshotQueryObject(bool includeMeta) const 
         if (!m_nav.filterColorMode.isEmpty()) {
             qObj.insert(QStringLiteral("colorMode"), m_nav.filterColorMode);
         }
+        if (m_nav.collapseStacks) qObj.insert(QStringLiteral("collapseStacks"), true);
     }
     qObj.insert(QStringLiteral("sortField"), m_nav.sortField);
     qObj.insert(QStringLiteral("sortOrder"), m_nav.sortOrder);

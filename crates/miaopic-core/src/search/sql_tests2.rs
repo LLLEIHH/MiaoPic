@@ -413,3 +413,41 @@ fn extreme_relative_date_does_not_overflow_or_panic() {
         let _ = apply(&mut spec, db.conn(), &ast);
     }
 }
+
+#[test]
+fn native_ai_model_lora_provenance_and_ocr_filters_work() {
+    use crate::db::ai_meta::{self, AssetAiMetadata, LoraRef, ProvenanceType};
+
+    let (db, _t) = open_db();
+    let r = add_root(db.conn());
+    let a1 = add_asset(db.conn(), &r, Spec { name: "ai_poster", ..Default::default() });
+    let a2 = add_asset(db.conn(), &r, Spec { name: "raw_photo", ..Default::default() });
+    let _a3 = add_asset(db.conn(), &r, Spec { name: "plain_ref", ..Default::default() });
+
+    ai_meta::upsert_ai_metadata(
+        db.conn(),
+        &AssetAiMetadata {
+            asset_id: a1.clone(),
+            generator: "comfyui".into(),
+            positive_prompt: "futuristic neon street".into(),
+            base_model: "flux1-dev.safetensors".into(),
+            loras: vec![LoraRef { name: "ghibli_style.safetensors".into(), weight: 0.8 }],
+            provenance_type: ProvenanceType::AiGenerated,
+            ocr_text: "限时新品发布".into(),
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap();
+    ai_meta::set_provenance_type(db.conn(), &a2, ProvenanceType::OriginalCommercial).unwrap();
+
+    assert_hits(db.conn(), "MODEL=flux", &["ai_poster.png"]);
+    assert_hits(db.conn(), "MODEL!flux", &["plain_ref.png", "raw_photo.png"]);
+    assert_hits(db.conn(), "LORA=ghibli", &["ai_poster.png"]);
+    assert_hits(db.conn(), "SRC=ai", &["ai_poster.png"]);
+    assert_hits(db.conn(), "SRC=commercial", &["raw_photo.png"]);
+    assert_hits(db.conn(), "SRC=unknown", &["plain_ref.png"]);
+    assert_hits(db.conn(), "SRC!ai", &["plain_ref.png", "raw_photo.png"]);
+    assert_hits(db.conn(), "OCR=新品", &["ai_poster.png"]);
+    assert_hits(db.conn(), "OCR!新品", &["plain_ref.png", "raw_photo.png"]);
+}

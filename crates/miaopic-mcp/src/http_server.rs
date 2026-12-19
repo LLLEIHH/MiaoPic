@@ -21,8 +21,12 @@ use miaopic_core::error::{MiaoError, MiaoResult};
 
 use crate::discovery::{remove_discovery, write_discovery, McpRuntimeDiscovery};
 use crate::protocol::{handle_jsonrpc_frame, jsonrpc_error, McpRuntimeState, MCP_SERVER_VERSION};
+use crate::web_capture::{
+    build_ping_response, handle_web_capture, is_allowed_ingest_origin, WebCapturePayload,
+};
 
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_INGEST_BODY_BYTES: usize = 24 * 1024 * 1024;
 
 /// 已启动的本地 HTTP MCP Server 句柄（`Drop` 或 `stop()` 自动停服并清理发现文件）。
 pub struct McpHttpServerHandle {
@@ -193,22 +197,42 @@ fn handle_connection(mut stream: TcpStream, state: &McpRuntimeState, expected_to
         }
     }
 
-    // DNS Rebinding 防护：若携带 Origin，仅放行 localhost / 127.0.0.1 / null
-    if !origin_header.is_empty() && !is_loopback_origin(&origin_header) {
-        return write_http_json(
-            &mut stream,
-            403,
-            "Forbidden",
-            &json!({ "error": "Forbidden Origin: only loopback origins are allowed" }),
-        );
+    let is_ingest_path = path == "/ingest/ping" || path == "/ingest/web-capture";
+
+    // DNS Rebinding / CSRF 防护：
+    // - `/ingest/*` 允许浏览器扩展 Origin (`chrome-extension://` / `edge-extension://` / `moz-extension://`) 与回环地址
+    // - `/mcp` 与其他路径仅放行 localhost / 127.0.0.1 / null
+    if !origin_header.is_empty() {
+        let origin_ok = if is_ingest_path {
+            is_allowed_ingest_origin(&origin_header)
+        } else {
+            is_loopback_origin(&origin_header)
+        };
+        if !origin_ok {
+            return write_http_json(
+                &mut stream,
+                403,
+                "Forbidden",
+                &json!({ "error": "Forbidden Origin" }),
+            );
+        }
     }
 
+    let cors_origin = if is_ingest_path && !origin_header.is_empty() {
+        Some(origin_header.as_str())
+    } else {
+        None
+    };
+
     if method == "OPTIONS" {
-        let resp = "HTTP/1.1 204 No Content\r\n\
-                    Access-Control-Allow-Origin: *\r\n\
-                    Access-Control-Allow-Headers: Authorization, Content-Type, Mcp-Session-Id\r\n\
-                    Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-                    Connection: close\r\n\r\n";
+        let allow_origin = cors_origin.unwrap_or("*");
+        let resp = format!(
+            "HTTP/1.1 204 No Content\r\n\
+             Access-Control-Allow-Origin: {allow_origin}\r\n\
+             Access-Control-Allow-Headers: Authorization, Content-Type, Mcp-Session-Id\r\n\
+             Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+             Connection: close\r\n\r\n"
+        );
         return stream.write_all(resp.as_bytes());
     }
 
@@ -224,6 +248,72 @@ fn handle_connection(mut stream: TcpStream, state: &McpRuntimeState, expected_to
                 "pid": std::process::id(),
             }),
         );
+    }
+
+    if method == "GET" && path == "/ingest/ping" {
+        return write_http_json_cors(&mut stream, 200, "OK", &build_ping_response(state), cors_origin);
+    }
+
+    if path == "/ingest/web-capture" {
+        if method != "POST" {
+            return write_http_json_cors(
+                &mut stream,
+                405,
+                "Method Not Allowed",
+                &json!({ "error": "Use POST /ingest/web-capture" }),
+                cors_origin,
+            );
+        }
+        let expected_ingest = state.ingest_token.read().clone().unwrap_or_default();
+        let supplied = auth_header.strip_prefix("Bearer ").unwrap_or("");
+        if expected_ingest.is_empty() || !constant_time_eq(supplied.as_bytes(), expected_ingest.as_bytes()) {
+            return write_http_json_cors(
+                &mut stream,
+                401,
+                "Unauthorized",
+                &json!({ "error": "Unauthorized: invalid or missing Ingest Bearer token" }),
+                cors_origin,
+            );
+        }
+        if content_length > MAX_INGEST_BODY_BYTES {
+            return write_http_json_cors(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                &json!({ "error": "Web capture payload exceeds 24MB limit" }),
+                cors_origin,
+            );
+        }
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 {
+            reader.read_exact(&mut body)?;
+        }
+        let payload: WebCapturePayload = match serde_json::from_slice(&body) {
+            Ok(p) => p,
+            Err(e) => {
+                return write_http_json_cors(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": format!("Invalid web-capture JSON: {e}") }),
+                    cors_origin,
+                );
+            }
+        };
+        return match handle_web_capture(state, payload) {
+            Ok(res) => write_http_json_cors(&mut stream, 200, "OK", &res, cors_origin),
+            Err(e) => {
+                let msg = e.to_string();
+                let (code, reason) = if msg.contains("只读") {
+                    (403, "Forbidden")
+                } else if msg.contains("未打开") {
+                    (409, "Conflict")
+                } else {
+                    (400, "Bad Request")
+                };
+                write_http_json_cors(&mut stream, code, reason, &json!({ "error": msg }), cors_origin)
+            }
+        };
     }
 
     if path != "/mcp" {
@@ -301,10 +391,25 @@ fn handle_connection(mut stream: TcpStream, state: &McpRuntimeState, expected_to
 }
 
 fn write_http_json(stream: &mut TcpStream, status: u16, reason: &str, body: &Value) -> std::io::Result<()> {
+    write_http_json_cors(stream, status, reason, body, None)
+}
+
+fn write_http_json_cors(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    body: &Value,
+    cors_origin: Option<&str>,
+) -> std::io::Result<()> {
     let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    let cors_line = match cors_origin {
+        Some(o) => format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\n"),
+        None => String::new(),
+    };
     let head = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: application/json; charset=utf-8\r\n\
+         {cors_line}\
          Content-Length: {}\r\n\
          Cache-Control: no-store\r\n\
          Connection: close\r\n\r\n",

@@ -14,13 +14,13 @@ namespace miaopic {
 
 namespace {
 
-constexpr std::array<const char*, 21> kCardPropNames = {
+constexpr std::array<const char*, 24> kCardPropNames = {
     "cardHydrating",     "cardIndex",         "cardFooterHeight", "isHovered",
     "isSelected",        "cardInViewport",    "cardLodSettled",
     "cardFastScrolling", "cardTitle",         "cardSubtitle",     "cardOffline",
     "cardAssetId",       "cardHdrType",       "cardColorBadge",   "cardRating",       "cardExt",
     "cardColors",        "cardThumbRevision", "cardNaturalWidth", "cardNaturalHeight",
-    "cardImageUrl",
+    "cardStackId",       "cardStackCount",    "cardProvenance",   "cardImageUrl",
 };
 
 }  // namespace
@@ -529,6 +529,9 @@ void MasonryViewportItem::applyCardData(QQuickItem* item, const LayoutCard& card
     set(CardProp::ThumbRevision, c ? c->cardThumbRevisionForIndex(ci) : 1);
     set(CardProp::NaturalWidth, c ? c->cardNaturalWidthForIndex(ci) : 0);
     set(CardProp::NaturalHeight, c ? c->cardNaturalHeightForIndex(ci) : 0);
+    set(CardProp::StackId, c ? c->cardStackIdForIndex(ci) : QString());
+    set(CardProp::StackCount, c ? c->cardStackCountForIndex(ci) : 0);
+    set(CardProp::Provenance, c ? c->cardProvenanceForIndex(ci) : QString());
     set(CardProp::ImageUrl, nextUrl);
 
     if (urlChanged) set(CardProp::Hydrating, false);

@@ -1,5 +1,6 @@
 //! 索引库目录监听（notify + 静默窗口防抖 + 最大刷新上限防饿死 + 停机 join）。
 
+pub mod inbox;
 pub mod scan;
 
 use std::collections::HashMap;

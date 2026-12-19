@@ -65,6 +65,7 @@ fn forward_tool(
             generate_export: false,
             max_batch_items_without_confirm: usize::MAX,
             allowed_export_dirs: Vec::new(),
+            approval_mode: "trust".into(),
         };
         let ui = UiContextSnapshot::default();
         let tctx = ToolContext {

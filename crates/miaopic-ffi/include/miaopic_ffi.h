@@ -639,6 +639,264 @@ struct MiaoFfiLut3DResult miaopic_color_build_canvas_lut_3d(const char *screen_i
                                                             uint8_t proof_intent,
                                                             bool output_linear_scrgb);
 
+struct MiaoFfiResult miaopic_ai_meta_rescan_async(const struct MiaoEngineHandle *handle,
+                                                  uint64_t request_id,
+                                                  const char *db_path,
+                                                  bool read_only,
+                                                  const char *asset_ids_json,
+                                                  uint32_t limit,
+                                                  MiaoFfiAsyncCallback callback,
+                                                  void *user_data);
+
+struct MiaoFfiResult miaopic_ai_set_provenance_async(const struct MiaoEngineHandle *handle,
+                                                     uint64_t request_id,
+                                                     const char *db_path,
+                                                     bool read_only,
+                                                     const char *asset_id,
+                                                     const char *provenance_type,
+                                                     MiaoFfiAsyncCallback callback,
+                                                     void *user_data);
+
+struct MiaoFfiResult miaopic_stack_get_detail_async(const struct MiaoEngineHandle *handle,
+                                                    uint64_t request_id,
+                                                    const char *db_path,
+                                                    const char *stack_id,
+                                                    const char *asset_id,
+                                                    MiaoFfiAsyncCallback callback,
+                                                    void *user_data);
+
+struct MiaoFfiResult miaopic_stack_mutate_async(const struct MiaoEngineHandle *handle,
+                                                uint64_t request_id,
+                                                const char *db_path,
+                                                bool read_only,
+                                                const char *payload_json,
+                                                MiaoFfiAsyncCallback callback,
+                                                void *user_data);
+
+struct MiaoFfiResult miaopic_e2_status_async(const struct MiaoEngineHandle *handle,
+                                             uint64_t request_id,
+                                             const char *config_dir,
+                                             const char *db_path,
+                                             MiaoFfiAsyncCallback callback,
+                                             void *user_data);
+
+struct MiaoFfiResult miaopic_e2_save_local_config_async(const struct MiaoEngineHandle *handle,
+                                                        uint64_t request_id,
+                                                        const char *config_dir,
+                                                        const char *local_ai_json,
+                                                        MiaoFfiAsyncCallback callback,
+                                                        void *user_data);
+
+struct MiaoFfiResult miaopic_e2_manage_model_pack_async(const struct MiaoEngineHandle *handle,
+                                                        uint64_t request_id,
+                                                        const char *config_dir,
+                                                        const char *payload_json,
+                                                        MiaoFfiAsyncCallback callback,
+                                                        void *user_data);
+
+struct MiaoFfiResult miaopic_e2_stop_worker_async(const struct MiaoEngineHandle *handle,
+                                                  uint64_t request_id,
+                                                  MiaoFfiAsyncCallback callback,
+                                                  void *user_data);
+
+struct MiaoFfiResult miaopic_e2_build_visual_index_async(const struct MiaoEngineHandle *handle,
+                                                         uint64_t request_id,
+                                                         const char *config_dir,
+                                                         const char *db_path,
+                                                         bool read_only,
+                                                         const char *asset_ids_json,
+                                                         MiaoFfiAsyncCallback callback,
+                                                         void *user_data);
+
+struct MiaoFfiResult miaopic_e2_run_local_ocr_async(const struct MiaoEngineHandle *handle,
+                                                    uint64_t request_id,
+                                                    const char *config_dir,
+                                                    const char *db_path,
+                                                    bool read_only,
+                                                    const char *asset_ids_json,
+                                                    MiaoFfiAsyncCallback callback,
+                                                    void *user_data);
+
+struct MiaoFfiResult miaopic_e2_crop_visual_search_async(const struct MiaoEngineHandle *handle,
+                                                         uint64_t request_id,
+                                                         const char *config_dir,
+                                                         const char *db_path,
+                                                         const char *asset_id,
+                                                         float x_norm,
+                                                         float y_norm,
+                                                         float w_norm,
+                                                         float h_norm,
+                                                         const char *omni_query,
+                                                         const char *folder_id,
+                                                         uint32_t limit,
+                                                         MiaoFfiAsyncCallback callback,
+                                                         void *user_data);
+
+struct MiaoFfiResult miaopic_e3_list_proposals_async(const struct MiaoEngineHandle *handle,
+                                                     uint64_t request_id,
+                                                     const char *db_path,
+                                                     const char *status_filter,
+                                                     uint32_t limit,
+                                                     MiaoFfiAsyncCallback callback,
+                                                     void *user_data);
+
+struct MiaoFfiResult miaopic_e3_approve_proposal_async(const struct MiaoEngineHandle *handle,
+                                                       uint64_t request_id,
+                                                       const char *db_path,
+                                                       bool read_only,
+                                                       const char *payload_json,
+                                                       MiaoFfiAsyncCallback callback,
+                                                       void *user_data);
+
+struct MiaoFfiResult miaopic_e3_reject_proposal_async(const struct MiaoEngineHandle *handle,
+                                                      uint64_t request_id,
+                                                      const char *db_path,
+                                                      const char *proposal_id,
+                                                      MiaoFfiAsyncCallback callback,
+                                                      void *user_data);
+
+struct MiaoFfiResult miaopic_e3_list_suggested_tags_async(const struct MiaoEngineHandle *handle,
+                                                          uint64_t request_id,
+                                                          const char *db_path,
+                                                          const char *status_filter,
+                                                          uint32_t limit,
+                                                          MiaoFfiAsyncCallback callback,
+                                                          void *user_data);
+
+struct MiaoFfiResult miaopic_e3_resolve_suggested_tag_async(const struct MiaoEngineHandle *handle,
+                                                            uint64_t request_id,
+                                                            const char *db_path,
+                                                            bool read_only,
+                                                            const char *payload_json,
+                                                            MiaoFfiAsyncCallback callback,
+                                                            void *user_data);
+
+struct MiaoFfiResult miaopic_e3_get_taxonomy_policy_async(const struct MiaoEngineHandle *handle,
+                                                          uint64_t request_id,
+                                                          const char *db_path,
+                                                          MiaoFfiAsyncCallback callback,
+                                                          void *user_data);
+
+struct MiaoFfiResult miaopic_e3_set_taxonomy_policy_async(const struct MiaoEngineHandle *handle,
+                                                          uint64_t request_id,
+                                                          const char *db_path,
+                                                          bool read_only,
+                                                          const char *payload_json,
+                                                          MiaoFfiAsyncCallback callback,
+                                                          void *user_data);
+
+struct MiaoFfiResult miaopic_e3_scan_culling_async(const struct MiaoEngineHandle *handle,
+                                                   uint64_t request_id,
+                                                   const char *db_path,
+                                                   const char *options_json,
+                                                   MiaoFfiAsyncCallback callback,
+                                                   void *user_data);
+
+struct MiaoFfiResult miaopic_e3_apply_culling_action_async(const struct MiaoEngineHandle *handle,
+                                                           uint64_t request_id,
+                                                           const char *db_path,
+                                                           bool read_only,
+                                                           const char *payload_json,
+                                                           MiaoFfiAsyncCallback callback,
+                                                           void *user_data);
+
+struct MiaoFfiResult miaopic_e4_list_reference_packs_async(const struct MiaoEngineHandle *handle,
+                                                           uint64_t request_id,
+                                                           const char *db_path,
+                                                           uint32_t limit,
+                                                           MiaoFfiAsyncCallback callback,
+                                                           void *user_data);
+
+struct MiaoFfiResult miaopic_e4_get_reference_pack_async(const struct MiaoEngineHandle *handle,
+                                                         uint64_t request_id,
+                                                         const char *db_path,
+                                                         const char *pack_id,
+                                                         MiaoFfiAsyncCallback callback,
+                                                         void *user_data);
+
+struct MiaoFfiResult miaopic_e4_save_reference_pack_async(const struct MiaoEngineHandle *handle,
+                                                          uint64_t request_id,
+                                                          const char *db_path,
+                                                          bool read_only,
+                                                          const char *payload_json,
+                                                          MiaoFfiAsyncCallback callback,
+                                                          void *user_data);
+
+struct MiaoFfiResult miaopic_e4_delete_reference_pack_async(const struct MiaoEngineHandle *handle,
+                                                            uint64_t request_id,
+                                                            const char *db_path,
+                                                            bool read_only,
+                                                            const char *pack_id,
+                                                            MiaoFfiAsyncCallback callback,
+                                                            void *user_data);
+
+struct MiaoFfiResult miaopic_e4_sync_pack_from_board_async(const struct MiaoEngineHandle *handle,
+                                                           uint64_t request_id,
+                                                           const char *db_path,
+                                                           bool read_only,
+                                                           const char *payload_json,
+                                                           MiaoFfiAsyncCallback callback,
+                                                           void *user_data);
+
+struct MiaoFfiResult miaopic_e4_export_reference_pack_async(const struct MiaoEngineHandle *handle,
+                                                            uint64_t request_id,
+                                                            const char *db_path,
+                                                            const char *payload_json,
+                                                            MiaoFfiAsyncCallback callback,
+                                                            void *user_data);
+
+struct MiaoFfiResult miaopic_e4_feed_pack_to_comfyui_async(const struct MiaoEngineHandle *handle,
+                                                           uint64_t request_id,
+                                                           const char *config_dir,
+                                                           const char *db_path,
+                                                           bool read_only,
+                                                           const char *payload_json,
+                                                           MiaoFfiAsyncCallback callback,
+                                                           void *user_data);
+
+struct MiaoFfiResult miaopic_e4_list_watch_inboxes_async(const struct MiaoEngineHandle *handle,
+                                                         uint64_t request_id,
+                                                         const char *db_path,
+                                                         MiaoFfiAsyncCallback callback,
+                                                         void *user_data);
+
+struct MiaoFfiResult miaopic_e4_save_watch_inbox_async(const struct MiaoEngineHandle *handle,
+                                                       uint64_t request_id,
+                                                       const char *db_path,
+                                                       bool read_only,
+                                                       const char *payload_json,
+                                                       MiaoFfiAsyncCallback callback,
+                                                       void *user_data);
+
+struct MiaoFfiResult miaopic_e4_delete_watch_inbox_async(const struct MiaoEngineHandle *handle,
+                                                         uint64_t request_id,
+                                                         const char *db_path,
+                                                         bool read_only,
+                                                         const char *rule_id,
+                                                         MiaoFfiAsyncCallback callback,
+                                                         void *user_data);
+
+struct MiaoFfiResult miaopic_e4_reload_watch_inboxes_async(const struct MiaoEngineHandle *handle,
+                                                           uint64_t request_id,
+                                                           const char *db_path,
+                                                           bool read_only,
+                                                           MiaoFfiAsyncCallback callback,
+                                                           void *user_data);
+
+struct MiaoFfiResult miaopic_e4_scan_watch_inbox_async(const struct MiaoEngineHandle *handle,
+                                                       uint64_t request_id,
+                                                       const char *db_path,
+                                                       bool read_only,
+                                                       const char *rule_id,
+                                                       MiaoFfiAsyncCallback callback,
+                                                       void *user_data);
+
+struct MiaoFfiResult miaopic_e4_rotate_ingest_token_async(const struct MiaoEngineHandle *handle,
+                                                          uint64_t request_id,
+                                                          const char *config_dir,
+                                                          MiaoFfiAsyncCallback callback,
+                                                          void *user_data);
+
 struct MiaoFfiResult miaopic_indexed_assign_plan_async(const struct MiaoEngineHandle *handle,
                                                        uint64_t request_id,
                                                        const char *db_path,

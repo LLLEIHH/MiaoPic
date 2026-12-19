@@ -81,16 +81,25 @@ pub fn parse_term(text: &str) -> Term {
         };
     }
 
-    // 2) 多字符字段 `HDR=` / `HDR!`（必须优先于单字符 `H`）
-    if text.len() > 3 && text.is_char_boundary(3) && text[..3].eq_ignore_ascii_case("HDR") {
-        let rest = &text[3..];
-        if let Some(op) = rest.chars().next().and_then(Op::from_char) {
-            let value = rest[op.as_char().len_utf8()..].trim();
-            return if value.is_empty() {
-                kw(raw, Some(ParseIssue::MissingValue { field: Field::Hdr }))
-            } else {
-                make_directive(raw, Field::Hdr, op, value)
-            };
+    // 2) 多字符原生字段：`MODEL` / `LORA` / `HDR` / `SRC` / `OCR`（必须优先于单字符 `H` / `S`）
+    for (prefix, field) in [
+        ("MODEL", Field::Model),
+        ("LORA", Field::Lora),
+        ("HDR", Field::Hdr),
+        ("SRC", Field::Provenance),
+        ("OCR", Field::Ocr),
+    ] {
+        let n = prefix.len();
+        if text.len() > n && text.is_char_boundary(n) && text[..n].eq_ignore_ascii_case(prefix) {
+            let rest = &text[n..];
+            if let Some(op) = rest.chars().next().and_then(Op::from_char) {
+                let value = rest[op.as_char().len_utf8()..].trim();
+                return if value.is_empty() {
+                    kw(raw, Some(ParseIssue::MissingValue { field }))
+                } else {
+                    make_directive(raw, field, op, value)
+                };
+            }
         }
     }
 

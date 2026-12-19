@@ -521,6 +521,9 @@ std::shared_ptr<LibraryController::ParsedSnapshotData> LibraryController::parseS
         }
         rec.thumbRevision = prevThumbRevs.value(rec.id, mediaRevision);
         rec.topColors = JsonUtil::toStringList(a.value(QStringLiteral("topColors")).toArray());
+        rec.stackId = s("stackId");
+        rec.stackCount = iv("stackCount");
+        rec.provenanceType = s("provenanceType");
         if (viewMode != QStringLiteral("grid")) ratios.push_back(rec.aspectRatio);
         out->assetMediaEntries.append(
             {QStringLiteral("asset/") + rec.id,

@@ -329,3 +329,126 @@ pub fn get_board_contents(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<Tool
         "nodes": nodes,
     })))
 }
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct ListStacksArgs {
+    limit: Option<usize>,
+}
+
+pub fn list_stacks(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolOutput> {
+    ctx.require_tier(AgentPermissionTier::Read)?;
+    let db_path = ctx.require_db()?;
+    let p: ListStacksArgs = serde_json::from_value(args).unwrap_or_default();
+    let list = pool::with_ro(db_path, |db| crate::db::stacks::list_stacks(db.conn(), p.limit.unwrap_or(100)))?;
+    Ok(ToolOutput::json(json!({ "stacks": list })))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct StackDetailArgs {
+    stack_id: Option<String>,
+    asset_id: Option<String>,
+}
+
+pub fn get_stack_detail(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolOutput> {
+    ctx.require_tier(AgentPermissionTier::Read)?;
+    let db_path = ctx.require_db()?;
+    let p: StackDetailArgs = serde_json::from_value(args)
+        .map_err(|e| MiaoError::InvalidArgs(format!("get_stack_detail 参数错误: {e}")))?;
+    let detail = pool::with_ro(db_path, |db| {
+        if let Some(sid) = p.stack_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            crate::db::stacks::get_stack_detail(db.conn(), sid)
+        } else if let Some(aid) = p.asset_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            crate::db::stacks::get_stack_detail_for_asset(db.conn(), aid)
+        } else {
+            Err(MiaoError::InvalidArgs("需要提供 stackId 或 assetId".into()))
+        }
+    })?;
+    Ok(ToolOutput::json(json!({ "stackDetail": detail })))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct ListProposalsArgs {
+    status: Option<String>,
+    limit: Option<usize>,
+}
+
+pub fn list_change_proposals(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolOutput> {
+    ctx.require_tier(AgentPermissionTier::Read)?;
+    let db_path = ctx.require_db()?;
+    let p: ListProposalsArgs = serde_json::from_value(args).unwrap_or_default();
+    let status = p.status.as_deref().unwrap_or("pending");
+    let list = pool::with_ro(db_path, |db| {
+        crate::db::proposals::list_proposals(db.conn(), Some(status), p.limit.unwrap_or(30))
+    })?;
+    Ok(ToolOutput::json(json!({ "proposals": list, "count": list.len() })))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct ListSuggestedTagsArgs {
+    status: Option<String>,
+    limit: Option<usize>,
+}
+
+pub fn list_suggested_tags(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolOutput> {
+    ctx.require_tier(AgentPermissionTier::Read)?;
+    let db_path = ctx.require_db()?;
+    let p: ListSuggestedTagsArgs = serde_json::from_value(args).unwrap_or_default();
+    let status = p.status.as_deref().unwrap_or("pending");
+    let list = pool::with_ro(db_path, |db| {
+        crate::db::proposals::list_suggested_tags(db.conn(), Some(status), p.limit.unwrap_or(100))
+    })?;
+    Ok(ToolOutput::json(json!({ "suggestedTags": list, "count": list.len() })))
+}
+
+pub fn find_near_duplicate_clusters(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolOutput> {
+    ctx.require_tier(AgentPermissionTier::Read)?;
+    let db_path = ctx.require_db()?;
+    let opts: crate::culling::CullingScanOptions =
+        serde_json::from_value(args).unwrap_or_default();
+    let cache_root = db_path
+        .parent()
+        .map(|p| p.join("cache"))
+        .unwrap_or_else(|| std::path::PathBuf::from("cache"));
+    let report = pool::with_ro(db_path, |db| {
+        crate::culling::scan_near_duplicate_clusters(db.conn(), &cache_root, &opts)
+    })?;
+    Ok(ToolOutput::json(serde_json::to_value(report).unwrap_or_else(|_| json!({}))))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct ListRefPacksArgs {
+    limit: Option<usize>,
+}
+
+pub fn list_reference_packs(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolOutput> {
+    ctx.require_tier(AgentPermissionTier::Read)?;
+    let db_path = ctx.require_db()?;
+    let p: ListRefPacksArgs = serde_json::from_value(args).unwrap_or_default();
+    let packs = pool::with_ro(db_path, |db| {
+        crate::db::reference_packs::list_packs(db.conn(), p.limit.unwrap_or(50))
+    })?;
+    Ok(ToolOutput::json(json!({ "packs": packs, "count": packs.len() })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GetRefPackArgs {
+    pack_id: String,
+}
+
+pub fn get_reference_pack(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolOutput> {
+    ctx.require_tier(AgentPermissionTier::Read)?;
+    let db_path = ctx.require_db()?;
+    let p: GetRefPackArgs = serde_json::from_value(args)
+        .map_err(|e| MiaoError::InvalidArgs(format!("get_reference_pack 参数错误: {e}")))?;
+    let detail = pool::with_ro(db_path, |db| {
+        crate::db::reference_packs::get_pack_detail(db.conn(), &p.pack_id)
+    })?
+    .ok_or_else(|| MiaoError::AssetNotFound(format!("参考包 {} 不存在", p.pack_id)))?;
+    Ok(ToolOutput::json(serde_json::to_value(detail).unwrap_or_else(|_| json!({}))))
+}

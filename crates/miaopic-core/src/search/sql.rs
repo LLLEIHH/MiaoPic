@@ -97,6 +97,10 @@ fn apply_filter(spec: &mut QuerySpec, conn: &Connection, f: &FilterNode) -> Miao
         Field::Tag => apply_tag(spec, conn, op, &f.value),
         Field::Star => apply_star(spec, op, &f.value),
         Field::Hdr => apply_hdr(spec, op, &f.value),
+        Field::Model => apply_ai_model(spec, op, &f.value),
+        Field::Lora => apply_ai_lora(spec, op, &f.value),
+        Field::Provenance => apply_provenance(spec, op, &f.value),
+        Field::Ocr => apply_ocr(spec, op, &f.value),
         Field::Color | Field::Date => Ok(()),
     }
 }
@@ -214,6 +218,141 @@ fn apply_hdr(spec: &mut QuerySpec, op: Op, raw: &str) -> MiaoResult<()> {
     let list = spec.bind_list(kinds.into_iter().map(str::to_string));
     let kw = if op == Op::Eq { "IN" } else { "NOT IN" };
     spec.push_condition(format!("a.hdr_type {kw} ({list})"));
+    Ok(())
+}
+
+fn escape_like(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('%');
+    for ch in raw.chars() {
+        match ch {
+            '%' | '_' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('%');
+    out
+}
+
+/// AI 模型筛选（`MODEL=flux` / `MODEL=sdxl,flux` / `MODEL!sdxl`）：同时命中结构化 `asset_ai_metadata` 与兼容旧插件 `plugin_asset_meta`。
+fn apply_ai_model(spec: &mut QuerySpec, op: Op, raw: &str) -> MiaoResult<()> {
+    if !matches!(op, Op::Eq | Op::Neq) {
+        return Err(MiaoError::QuerySyntax(
+            "MODEL 只支持 = 与 !（如 MODEL=flux、MODEL!sdxl）".into(),
+        ));
+    }
+    let items = split_list(raw, false);
+    if items.is_empty() {
+        return Err(MiaoError::QuerySyntax("MODEL 后缺少模型名称".into()));
+    }
+    let mut ai_ors = Vec::with_capacity(items.len());
+    let mut plug_ors = Vec::with_capacity(items.len());
+    for item in items {
+        let pat = escape_like(&item);
+        let p1 = spec.bind(Box::new(pat.clone()));
+        let p2 = spec.bind(Box::new(pat));
+        ai_ors.push(format!("LOWER(m.base_model) LIKE ?{p1} ESCAPE '\\'"));
+        plug_ors.push(format!("LOWER(pm.meta_value) LIKE ?{p2} ESCAPE '\\'"));
+    }
+    let pred = format!(
+        "(EXISTS (SELECT 1 FROM asset_ai_metadata m WHERE m.asset_id = a.id AND ({})) \
+         OR EXISTS (SELECT 1 FROM plugin_asset_meta pm WHERE pm.asset_id = a.id AND pm.meta_key = 'ai.model' AND ({})))",
+        ai_ors.join(" OR "),
+        plug_ors.join(" OR ")
+    );
+    if op == Op::Eq {
+        spec.push_condition(pred);
+    } else {
+        spec.push_condition(format!("NOT {pred}"));
+    }
+    Ok(())
+}
+
+/// LoRA 筛选（`LORA=pixel` / `LORA=style_a,style_b` / `LORA!nsfw`）。
+fn apply_ai_lora(spec: &mut QuerySpec, op: Op, raw: &str) -> MiaoResult<()> {
+    if !matches!(op, Op::Eq | Op::Neq) {
+        return Err(MiaoError::QuerySyntax(
+            "LORA 只支持 = 与 !（如 LORA=ghibli、LORA!detail）".into(),
+        ));
+    }
+    let items = split_list(raw, false);
+    if items.is_empty() {
+        return Err(MiaoError::QuerySyntax("LORA 后缺少名称".into()));
+    }
+    let mut ors = Vec::with_capacity(items.len());
+    for item in items {
+        let p = spec.bind(Box::new(escape_like(&item)));
+        ors.push(format!("LOWER(l.lora_name) LIKE ?{p} ESCAPE '\\'"));
+    }
+    let kw = if op == Op::Eq { "EXISTS" } else { "NOT EXISTS" };
+    spec.push_condition(format!(
+        "{kw} (SELECT 1 FROM asset_loras l WHERE l.asset_id = a.id AND ({}))",
+        ors.join(" OR ")
+    ));
+    Ok(())
+}
+
+/// 版权/来源溯源筛选（`SRC=ai` / `SRC=commercial` / `SRC=ref` / `SRC=unknown` / `SRC!ai`）。
+fn apply_provenance(spec: &mut QuerySpec, op: Op, raw: &str) -> MiaoResult<()> {
+    if !matches!(op, Op::Eq | Op::Neq) {
+        return Err(MiaoError::QuerySyntax(
+            "SRC 只支持 = 与 !（支持 ai / commercial / ref / unknown）".into(),
+        ));
+    }
+    let items = split_list(raw, false);
+    if items.is_empty() {
+        return Err(MiaoError::QuerySyntax(
+            "SRC 后缺少来源类型（支持 ai / commercial / ref / unknown）".into(),
+        ));
+    }
+    let mut kinds: Vec<&'static str> = Vec::new();
+    for item in &items {
+        let p = crate::db::ai_meta::ProvenanceType::parse(item)
+            .map_err(|e| MiaoError::QuerySyntax(e.to_string()))?;
+        let s = p.as_str();
+        if !kinds.contains(&s) {
+            kinds.push(s);
+        }
+    }
+    let list = spec.bind_list(kinds.into_iter().map(str::to_string));
+    let kw = if op == Op::Eq { "IN" } else { "NOT IN" };
+    spec.push_condition(format!(
+        "COALESCE((SELECT m.provenance_type FROM asset_ai_metadata m WHERE m.asset_id = a.id), 'unknown') {kw} ({list})"
+    ));
+    Ok(())
+}
+
+/// OCR 图内文字筛选（`OCR=新品发布` / `OCR!水印`）。
+fn apply_ocr(spec: &mut QuerySpec, op: Op, raw: &str) -> MiaoResult<()> {
+    if !matches!(op, Op::Eq | Op::Neq) {
+        return Err(MiaoError::QuerySyntax("OCR 只支持 = 与 !（如 OCR=新品）".into()));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(MiaoError::QuerySyntax("OCR 后缺少检索关键词".into()));
+    }
+    let like_pat = escape_like(&trimmed.to_ascii_lowercase());
+    let p_like = spec.bind(Box::new(like_pat));
+    let pred = if let Ok(fts_expr) = super::fts::build_match_expr(&[trimmed.to_string()]) {
+        let col_expr = format!("ocr_text : ({fts_expr})");
+        let p_fts = spec.bind(Box::new(col_expr));
+        format!(
+            "(a.rowid IN (SELECT rowid FROM assets_fts WHERE assets_fts MATCH ?{p_fts}) \
+             OR EXISTS (SELECT 1 FROM asset_ai_metadata m WHERE m.asset_id = a.id AND LOWER(m.ocr_text) LIKE ?{p_like} ESCAPE '\\'))"
+        )
+    } else {
+        format!(
+            "EXISTS (SELECT 1 FROM asset_ai_metadata m WHERE m.asset_id = a.id AND LOWER(m.ocr_text) LIKE ?{p_like} ESCAPE '\\')"
+        )
+    };
+    if op == Op::Eq {
+        spec.push_condition(pred);
+    } else {
+        spec.push_condition(format!("NOT {pred}"));
+    }
     Ok(())
 }
 

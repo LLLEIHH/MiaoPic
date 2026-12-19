@@ -68,6 +68,48 @@ class AiMcpController : public QObject {
     Q_PROPERTY(QVariantList externalMcpServers READ externalMcpServers NOTIFY configChanged)
     Q_PROPERTY(bool generatingImage READ generatingImage NOTIFY genStateChanged)
 
+    // E1: 自动 AI/C2PA 补扫、版权溯源与素材叠放抽屉
+    Q_PROPERTY(bool stackDrawerOpen READ stackDrawerOpen NOTIFY stackDrawerChanged)
+    Q_PROPERTY(QVariantMap activeStackDetail READ activeStackDetail NOTIFY stackDrawerChanged)
+    Q_PROPERTY(bool aiMetaRescanning READ aiMetaRescanning NOTIFY aiMetaRescanChanged)
+
+    // E2: 独立本地视觉推理 Sidecar、硬件自动档位推荐、显存礼仪与框选局部搜图
+    Q_PROPERTY(QVariantMap localAiConfig READ localAiConfig NOTIFY localAiStateChanged)
+    Q_PROPERTY(QVariantMap hardwareProfile READ hardwareProfile NOTIFY localAiStateChanged)
+    Q_PROPERTY(QVariantMap vramGuardDecision READ vramGuardDecision NOTIFY localAiStateChanged)
+    Q_PROPERTY(QVariantMap localWorkerStatus READ localWorkerStatus NOTIFY localAiStateChanged)
+    Q_PROPERTY(QVariantList modelPacks READ modelPacks NOTIFY localAiStateChanged)
+    Q_PROPERTY(QVariantMap vectorStats READ vectorStats NOTIFY localAiStateChanged)
+    Q_PROPERTY(bool cropSearching READ cropSearching NOTIFY cropSearchChanged)
+    Q_PROPERTY(QVariantList cropSearchHits READ cropSearchHits NOTIFY cropSearchChanged)
+    Q_PROPERTY(QString cropSearchEngine READ cropSearchEngine NOTIFY cropSearchChanged)
+    Q_PROPERTY(int cropSearchTotalIndexed READ cropSearchTotalIndexed NOTIFY cropSearchChanged)
+
+    // E3: 受控词表审核池、近似废片选优工作室与 MCP 先审后改 Diff 预览
+    Q_PROPERTY(QString mcpApprovalMode READ mcpApprovalMode NOTIFY configChanged)
+    Q_PROPERTY(QVariantList pendingProposals READ pendingProposals NOTIFY proposalsChanged)
+    Q_PROPERTY(int pendingProposalCount READ pendingProposalCount NOTIFY proposalsChanged)
+    Q_PROPERTY(bool diffPreviewOpen READ diffPreviewOpen WRITE setDiffPreviewOpen NOTIFY proposalsChanged)
+    Q_PROPERTY(QVariantMap activeProposal READ activeProposal NOTIFY proposalsChanged)
+    Q_PROPERTY(QVariantList suggestedTags READ suggestedTags NOTIFY suggestedTagsChanged)
+    Q_PROPERTY(int suggestedTagCount READ suggestedTagCount NOTIFY suggestedTagsChanged)
+    Q_PROPERTY(bool suggestedTagsModalOpen READ suggestedTagsModalOpen WRITE setSuggestedTagsModalOpen NOTIFY suggestedTagsChanged)
+    Q_PROPERTY(bool allowAiFreeTags READ allowAiFreeTags NOTIFY suggestedTagsChanged)
+    Q_PROPERTY(bool cullingModalOpen READ cullingModalOpen WRITE setCullingModalOpen NOTIFY cullingChanged)
+    Q_PROPERTY(bool cullingScanning READ cullingScanning NOTIFY cullingChanged)
+    Q_PROPERTY(QVariantList cullingClusters READ cullingClusters NOTIFY cullingChanged)
+    Q_PROPERTY(QVariantMap cullingReport READ cullingReport NOTIFY cullingChanged)
+
+    // E4: ReferencePack 多模态参考包、Watch Inbox 外部目录监听与浏览器采集配对
+    Q_PROPERTY(QVariantList referencePacks READ referencePacks NOTIFY referencePacksChanged)
+    Q_PROPERTY(QVariantMap activeReferencePack READ activeReferencePack NOTIFY referencePacksChanged)
+    Q_PROPERTY(bool referencePackModalOpen READ referencePackModalOpen WRITE setReferencePackModalOpen NOTIFY referencePacksChanged)
+    Q_PROPERTY(QVariantList watchInboxes READ watchInboxes NOTIFY watchInboxesChanged)
+    Q_PROPERTY(QVariantList watchInboxStatuses READ watchInboxStatuses NOTIFY watchInboxesChanged)
+    Q_PROPERTY(bool watchInboxModalOpen READ watchInboxModalOpen WRITE setWatchInboxModalOpen NOTIFY watchInboxesChanged)
+    Q_PROPERTY(QString ingestToken READ ingestToken NOTIFY mcpStateChanged)
+    Q_PROPERTY(QString ingestEndpointBase READ ingestEndpointBase NOTIFY mcpStateChanged)
+
 public:
     explicit AiMcpController(QObject* parent);
     ~AiMcpController() override;
@@ -138,6 +180,88 @@ public:
     Q_INVOKABLE void deleteExternalMcpServer(const QString& serverId);
     Q_INVOKABLE void testExternalMcpServer(const QString& serverId);
 
+    // E1 方法：素材叠放抽屉、版权溯源设置与 AI/C2PA 后台补扫
+    Q_INVOKABLE void openStackDrawer(const QString& stackId);
+    Q_INVOKABLE void openStackDrawerForAsset(const QString& assetId);
+    Q_INVOKABLE void closeStackDrawer();
+    Q_INVOKABLE void createStack(const QStringList& assetIds, const QString& title = QString());
+    Q_INVOKABLE void dissolveStack(const QString& stackId);
+    Q_INVOKABLE void setStackCover(const QString& stackId, const QString& coverAssetId);
+    Q_INVOKABLE void removeAssetsFromStacks(const QStringList& assetIds);
+    Q_INVOKABLE void setAssetProvenance(const QString& assetId, const QString& provenanceType);
+    Q_INVOKABLE void rescanAiMetadata(const QStringList& assetIds = QStringList());
+
+    // E2 方法：硬件探测与显存礼仪、两档按需模型包、本地视觉向量索引、本地 OCR 与框选局部搜图
+    Q_INVOKABLE void refreshLocalAiStatus();
+    Q_INVOKABLE void saveLocalAiConfig(const QVariantMap& patch);
+    Q_INVOKABLE void setLocalModelTier(const QString& tier);
+    Q_INVOKABLE void downloadModelPack(const QString& tier);
+    Q_INVOKABLE void importLocalModelDir(const QString& tier, const QString& srcDir);
+    Q_INVOKABLE void uninstallModelPack(const QString& tier);
+    Q_INVOKABLE void stopLocalWorker();
+    Q_INVOKABLE void buildVisualIndex(const QStringList& assetIds = QStringList());
+    Q_INVOKABLE void runLocalOcr(const QStringList& assetIds = QStringList());
+    Q_INVOKABLE void runCropVisualSearch(const QString& assetId, double xNorm, double yNorm,
+                                         double wNorm, double hNorm,
+                                         const QString& omniQuery = QString());
+    Q_INVOKABLE void clearCropSearchResults();
+
+    // E3 方法：MCP 审批模式切换、Diff 提案审批、建议新标签池审核与近似废片选优
+    Q_INVOKABLE void setMcpApprovalMode(const QString& mode);
+    Q_INVOKABLE void refreshProposals(const QString& statusFilter = QStringLiteral("pending"));
+    Q_INVOKABLE void openDiffPreview(const QString& proposalId = QString());
+    Q_INVOKABLE void setDiffPreviewOpen(bool open);
+    Q_INVOKABLE void approveProposal(const QString& proposalId, const QVariantList& selectedIndices = QVariantList());
+    Q_INVOKABLE void rejectProposal(const QString& proposalId);
+    Q_INVOKABLE void refreshSuggestedTags(const QString& statusFilter = QStringLiteral("pending"));
+    Q_INVOKABLE void setSuggestedTagsModalOpen(bool open);
+    Q_INVOKABLE void setAllowAiFreeTags(bool allow);
+    Q_INVOKABLE void acceptSuggestedTag(const QString& id, const QString& customName = QString(),
+                                        const QString& groupName = QString());
+    Q_INVOKABLE void mapSuggestedTag(const QString& id, const QString& targetTagId);
+    Q_INVOKABLE void ignoreSuggestedTag(const QString& id);
+    Q_INVOKABLE void setCullingModalOpen(bool open);
+    Q_INVOKABLE void scanCullingClusters(double similarityThreshold = 0.92, int maxHamming = 10,
+                                         bool includePhashFallback = true);
+    Q_INVOKABLE void applyCullingStackCover(const QStringList& assetIds, const QString& coverAssetId,
+                                            const QString& title = QString());
+    Q_INVOKABLE void applyCullingTagCleanup(const QStringList& nonKeeperIds,
+                                            const QString& tagName = QStringLiteral("AI-待清理"),
+                                            const QString& targetFolderId = QString());
+
+    // E4 方法：ReferencePack、Watch Inbox 与浏览器采集令牌
+    Q_INVOKABLE void refreshReferencePacks();
+    Q_INVOKABLE void openReferencePackModal(const QString& packId = QString());
+    Q_INVOKABLE void setReferencePackModalOpen(bool open);
+    Q_INVOKABLE void loadReferencePackDetail(const QString& packId);
+    Q_INVOKABLE void createReferencePackFromAssets(const QStringList& assetIds,
+                                                   const QString& name = QString());
+    Q_INVOKABLE void saveReferencePack(const QString& packId, const QString& name,
+                                       const QString& promptTemplate, const QString& negativePrompt,
+                                       const QString& styleNotes, const QVariantList& items);
+    Q_INVOKABLE void deleteReferencePack(const QString& packId);
+    Q_INVOKABLE void syncReferencePackFromBoardFrame(const QString& boardId,
+                                                     const QString& frameNodeId = QString(),
+                                                     const QString& customName = QString());
+    Q_INVOKABLE void exportReferencePack(const QString& packId, const QString& outputDir,
+                                         const QString& format = QStringLiteral("png"),
+                                         int tileSize = 512);
+    Q_INVOKABLE void feedReferencePackToComfyUi(const QString& packId,
+                                                const QString& workflowId = QString(),
+                                                const QString& promptOverride = QString());
+    Q_INVOKABLE void refreshWatchInboxes();
+    Q_INVOKABLE void setWatchInboxModalOpen(bool open);
+    Q_INVOKABLE void saveWatchInbox(const QString& ruleId, const QString& name,
+                                    const QString& watchPath, const QString& importMode,
+                                    const QString& targetFolderId, const QString& autoTagsCsv,
+                                    bool autoParseAi, bool autoStackBatch, bool enabled);
+    Q_INVOKABLE void deleteWatchInbox(const QString& ruleId);
+    Q_INVOKABLE void reloadWatchInboxes();
+    Q_INVOKABLE void scanWatchInboxNow(const QString& ruleId);
+    Q_INVOKABLE void rotateIngestToken();
+    Q_INVOKABLE void copyIngestToken();
+    Q_INVOKABLE void copyIngestEndpoint();
+
     [[nodiscard]] QVariantList providers() const { return m_providers; }
     [[nodiscard]] QVariantMap slotsConfig() const { return m_slotsConfig; }
     [[nodiscard]] QVariantMap limitsConfig() const { return m_limitsConfig; }
@@ -171,6 +295,40 @@ public:
     [[nodiscard]] QVariantList comfyTemplates() const { return m_comfyTemplates; }
     [[nodiscard]] QVariantList externalMcpServers() const { return m_externalMcpServers; }
     [[nodiscard]] bool generatingImage() const noexcept { return m_generatingImage; }
+    [[nodiscard]] bool stackDrawerOpen() const noexcept { return m_stackDrawerOpen; }
+    [[nodiscard]] QVariantMap activeStackDetail() const { return m_activeStackDetail; }
+    [[nodiscard]] bool aiMetaRescanning() const noexcept { return m_aiMetaRescanning; }
+    [[nodiscard]] QVariantMap localAiConfig() const { return m_localAiConfig; }
+    [[nodiscard]] QVariantMap hardwareProfile() const { return m_hardwareProfile; }
+    [[nodiscard]] QVariantMap vramGuardDecision() const { return m_vramGuardDecision; }
+    [[nodiscard]] QVariantMap localWorkerStatus() const { return m_localWorkerStatus; }
+    [[nodiscard]] QVariantList modelPacks() const { return m_modelPacks; }
+    [[nodiscard]] QVariantMap vectorStats() const { return m_vectorStats; }
+    [[nodiscard]] bool cropSearching() const noexcept { return m_cropSearching; }
+    [[nodiscard]] QVariantList cropSearchHits() const { return m_cropSearchHits; }
+    [[nodiscard]] QString cropSearchEngine() const { return m_cropSearchEngine; }
+    [[nodiscard]] int cropSearchTotalIndexed() const noexcept { return m_cropSearchTotalIndexed; }
+    [[nodiscard]] QString mcpApprovalMode() const;
+    [[nodiscard]] QVariantList pendingProposals() const { return m_pendingProposals; }
+    [[nodiscard]] int pendingProposalCount() const noexcept { return m_pendingProposalCount; }
+    [[nodiscard]] bool diffPreviewOpen() const noexcept { return m_diffPreviewOpen; }
+    [[nodiscard]] QVariantMap activeProposal() const { return m_activeProposal; }
+    [[nodiscard]] QVariantList suggestedTags() const { return m_suggestedTags; }
+    [[nodiscard]] int suggestedTagCount() const noexcept { return m_suggestedTagCount; }
+    [[nodiscard]] bool suggestedTagsModalOpen() const noexcept { return m_suggestedTagsModalOpen; }
+    [[nodiscard]] bool allowAiFreeTags() const noexcept { return m_allowAiFreeTags; }
+    [[nodiscard]] bool cullingModalOpen() const noexcept { return m_cullingModalOpen; }
+    [[nodiscard]] bool cullingScanning() const noexcept { return m_cullingScanning; }
+    [[nodiscard]] QVariantList cullingClusters() const { return m_cullingClusters; }
+    [[nodiscard]] QVariantMap cullingReport() const { return m_cullingReport; }
+    [[nodiscard]] QVariantList referencePacks() const { return m_referencePacks; }
+    [[nodiscard]] QVariantMap activeReferencePack() const { return m_activeReferencePack; }
+    [[nodiscard]] bool referencePackModalOpen() const noexcept { return m_referencePackModalOpen; }
+    [[nodiscard]] QVariantList watchInboxes() const { return m_watchInboxes; }
+    [[nodiscard]] QVariantList watchInboxStatuses() const { return m_watchInboxStatuses; }
+    [[nodiscard]] bool watchInboxModalOpen() const noexcept { return m_watchInboxModalOpen; }
+    [[nodiscard]] QString ingestToken() const { return m_ingestToken; }
+    [[nodiscard]] QString ingestEndpointBase() const { return m_ingestEndpointBase; }
 
 signals:
     void configChanged();
@@ -186,6 +344,15 @@ signals:
     void nlSearchChanged();
     void comfyChanged();
     void genStateChanged();
+    void stackDrawerChanged();
+    void aiMetaRescanChanged();
+    void localAiStateChanged();
+    void cropSearchChanged();
+    void proposalsChanged();
+    void suggestedTagsChanged();
+    void cullingChanged();
+    void referencePacksChanged();
+    void watchInboxesChanged();
 
 private:
     static void onRustEvent(const char* eventType, const char* payloadJson, void* userData);
@@ -250,6 +417,46 @@ private:
     QVariantList m_comfyTemplates;
     QVariantList m_externalMcpServers;
     bool m_generatingImage = false;
+    bool m_stackDrawerOpen = false;
+    QVariantMap m_activeStackDetail;
+    bool m_aiMetaRescanning = false;
+
+    void applyE2StatusObject(const QJsonObject& obj);
+
+    QVariantMap m_localAiConfig;
+    QVariantMap m_hardwareProfile;
+    QVariantMap m_vramGuardDecision;
+    QVariantMap m_localWorkerStatus;
+    QVariantList m_modelPacks;
+    QVariantMap m_vectorStats;
+    bool m_cropSearching = false;
+    QVariantList m_cropSearchHits;
+    QString m_cropSearchEngine;
+    int m_cropSearchTotalIndexed = 0;
+
+    // E3 状态
+    QVariantList m_pendingProposals;
+    int m_pendingProposalCount = 0;
+    bool m_diffPreviewOpen = false;
+    QVariantMap m_activeProposal;
+    QVariantList m_suggestedTags;
+    int m_suggestedTagCount = 0;
+    bool m_suggestedTagsModalOpen = false;
+    bool m_allowAiFreeTags = false;
+    bool m_cullingModalOpen = false;
+    bool m_cullingScanning = false;
+    QVariantList m_cullingClusters;
+    QVariantMap m_cullingReport;
+
+    // E4 状态
+    QVariantList m_referencePacks;
+    QVariantMap m_activeReferencePack;
+    bool m_referencePackModalOpen = false;
+    QVariantList m_watchInboxes;
+    QVariantList m_watchInboxStatuses;
+    bool m_watchInboxModalOpen = false;
+    QString m_ingestToken;
+    QString m_ingestEndpointBase;
 };
 
 }  // namespace miaopic

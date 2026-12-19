@@ -51,6 +51,9 @@ pub struct VisionBatchReport {
     pub cancelled: bool,
     pub batch_ids: Vec<String>,
     pub errors: Vec<String>,
+    /// 受控词表拦截并转入建议标签审核池的新标签数（E3）
+    #[serde(default)]
+    pub suggested_tags_queued: usize,
 }
 
 /// 解析指定能力槽位对应的 Provider、API Key、模型名与最大图像长边。
@@ -345,6 +348,7 @@ where
         generate_export: false,
         max_batch_items_without_confirm: usize::MAX,
         allowed_export_dirs: Vec::new(),
+        approval_mode: "trust".into(),
     };
     let ui = UiContextSnapshot::default();
     let tool_ctx = ToolContext {
@@ -370,6 +374,7 @@ where
         cancelled: false,
         batch_ids: Vec::new(),
         errors: Vec::new(),
+        suggested_tags_queued: 0,
     };
 
     for (idx, aid) in asset_ids.iter().enumerate() {
@@ -406,7 +411,7 @@ where
         };
         let imgs = vec![(rendered.mime_type, rendered.bytes)];
 
-        let res = match mode {
+        let res: MiaoResult<(Vec<String>, usize)> = match mode {
             VisionBatchMode::TagOcr => process_tag_ocr(
                 &tool_ctx,
                 &provider,
@@ -425,7 +430,8 @@ where
                 &model,
                 &detail.id,
                 &imgs,
-            ),
+            )
+            .map(|b| (b, 0)),
             VisionBatchMode::ReversePrompt => process_reverse_prompt(
                 &tool_ctx,
                 &provider,
@@ -433,12 +439,14 @@ where
                 &model,
                 &detail.id,
                 &imgs,
-            ),
+            )
+            .map(|b| (b, 0)),
         };
 
         match res {
-            Ok(bids) => {
+            Ok((bids, queued)) => {
                 report.processed += 1;
+                report.suggested_tags_queued += queued;
                 report.batch_ids.extend(bids);
             }
             Err(e) => {
@@ -463,7 +471,7 @@ fn process_tag_ocr(
     existing_tags: &[String],
     existing_folders: &[String],
     imgs: &[(String, Vec<u8>)],
-) -> MiaoResult<Vec<String>> {
+) -> MiaoResult<(Vec<String>, usize)> {
     let sys = "你是专业视觉素材整理助手。请严格只返回一个合法 JSON 对象，不要包含额外解释。";
     let prompt = format!(
         "请分析这张图片（文件名：{file_name}），优先复用已有标签词表：{:?}；参考已有目录：{:?}。\n\
@@ -520,9 +528,14 @@ fn process_tag_ocr(
             "reason": format!("VLM 视觉打标与 OCR ({file_name})")
         }),
     )?;
-    if let Some(bid) = upd.data.get("batchId").and_then(Value::as_str) {
+    if let Some(bid) = upd.data.get("batchId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
         batch_ids.push(bid.to_string());
     }
+    let suggested_queued = upd
+        .data
+        .get("suggestedTagsQueued")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
 
     let mut meta_entries = Vec::new();
     if !style.is_empty() {
@@ -540,11 +553,11 @@ fn process_tag_ocr(
             "set_asset_custom_meta",
             json!({ "assetId": asset_id, "namespace": "miaopic.ai", "entries": meta_entries }),
         )?;
-        if let Some(bid) = m_out.data.get("batchId").and_then(Value::as_str) {
+        if let Some(bid) = m_out.data.get("batchId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             batch_ids.push(bid.to_string());
         }
     }
-    Ok(batch_ids)
+    Ok((batch_ids, suggested_queued))
 }
 
 fn process_pin_annotations(

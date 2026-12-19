@@ -151,6 +151,8 @@ pub(crate) struct SnapshotQueryReq {
     #[serde(default)]
     pub color_mode: Option<String>,
     #[serde(default)]
+    pub collapse_stacks: bool,
+    #[serde(default)]
     pub sort_field: String,
     #[serde(default)]
     pub sort_order: String,

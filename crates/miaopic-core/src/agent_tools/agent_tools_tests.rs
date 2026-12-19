@@ -44,7 +44,14 @@ fn setup_test_library() -> (TempDir, std::path::PathBuf, String) {
 #[test]
 fn metadata_update_board_mutate_and_batch_undo_roundtrip() {
     let (_tmp, db_path, asset_id) = setup_test_library();
-    let perms = PermissionConfig::default();
+    // 预设已有词表标签，以便验证受控词表放行与批次撤销
+    crate::db::pool::with_rw(&db_path, |db| {
+        crate::db::tags::find_or_create(db.conn(), "赛博朋克")?;
+        crate::db::tags::find_or_create(db.conn(), "蓝调")?;
+        Ok(())
+    })
+    .unwrap();
+    let perms = PermissionConfig { approval_mode: "trust".into(), ..Default::default() };
     let ui = UiContextSnapshot {
         desktop_online: true,
         selected_asset_ids: vec![asset_id.clone()],
@@ -175,4 +182,80 @@ fn read_only_and_permission_guards_reject_writes() {
     };
     let ro_err = execute_tool(&ro_ctx, "create_folder", json!({ "name": "只读拦截" })).unwrap_err();
     assert!(ro_err.to_string().contains("ERR_READ_ONLY"));
+}
+
+#[test]
+fn strict_diff_intercepts_mcp_writes_and_taxonomy_blocks_new_tags() {
+    let (_tmp, db_path, _asset_id) = setup_test_library();
+    crate::db::pool::with_rw(&db_path, |db| {
+        crate::db::tags::find_or_create(db.conn(), "写实摄影")?;
+        Ok(())
+    })
+    .unwrap();
+
+    // 默认开启 strict_diff：桌面端离线时直接返回 ERR_APPROVAL_REQUIRED
+    let perms_strict = PermissionConfig::default();
+    assert!(perms_strict.is_strict_diff());
+    let ui_offline = UiContextSnapshot { desktop_online: false, ..Default::default() };
+    let ctx_offline = ToolContext {
+        db_path: Some(&db_path),
+        read_only: false,
+        source: ActionSource::McpStdio,
+        client_name: "HeadlessAgent",
+        permissions: &perms_strict,
+        ui_context: &ui_offline,
+        confirm_hook: None,
+    };
+    let offline_err = execute_tool(
+        &ctx_offline,
+        "update_assets_metadata",
+        json!({ "assetIds": ["asset1"], "addTags": ["写实摄影"] }),
+    )
+    .unwrap_err();
+    assert!(offline_err.to_string().contains("ERR_APPROVAL_REQUIRED"));
+
+    // 桌面端在线时自动拦截为持久化 Diff 提案并产生 ProposalNotice
+    let ui_online = UiContextSnapshot { desktop_online: true, ..Default::default() };
+    let ctx_online = ToolContext {
+        db_path: Some(&db_path),
+        read_only: false,
+        source: ActionSource::McpHttp,
+        client_name: "Cursor",
+        permissions: &perms_strict,
+        ui_context: &ui_online,
+        confirm_hook: None,
+    };
+    let intercepted = execute_tool(
+        &ctx_online,
+        "update_assets_metadata",
+        json!({
+            "assetIds": ["asset1"],
+            "addTags": ["写实摄影", "未经授权新标"],
+            "rating": 4
+        }),
+    )
+    .unwrap();
+    assert_eq!(intercepted.data["status"], "pending_approval");
+    let prop_id = intercepted.data["proposalId"].as_str().unwrap().to_string();
+    assert!(intercepted.proposal.is_some());
+
+    // 资产原值尚未被改动
+    let det_before = execute_tool(&ctx_online, "get_asset_details", json!({ "assetIds": ["asset1"] })).unwrap();
+    assert_eq!(det_before.data["assets"][0]["detail"]["rating"], 2);
+
+    // list_change_proposals 可查到该待审提案
+    let listed = execute_tool(&ctx_online, "list_change_proposals", json!({ "status": "pending" })).unwrap();
+    assert_eq!(listed.data["count"], 1);
+
+    // 审批提交后：已有标签写入，未命中新标签进入建议标签池而非 tags 表
+    let approve = crate::db::pool::with_rw(&db_path, |db| {
+        crate::db::proposals::approve_proposal(db.conn_mut(), &prop_id, None, false)
+    })
+    .unwrap();
+    assert_eq!(approve.applied_ops, 1);
+    assert_eq!(approve.suggested_tags_queued, 1);
+
+    let suggested = execute_tool(&ctx_online, "list_suggested_tags", json!({ "status": "pending" })).unwrap();
+    assert_eq!(suggested.data["count"], 1);
+    assert_eq!(suggested.data["suggestedTags"][0]["suggestedName"], "未经授权新标");
 }

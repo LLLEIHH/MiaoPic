@@ -9,15 +9,64 @@ use crate::board::{
     self, arrange_nodes, ArrangeMode, BoardBgStyle, BoardNode, BoardNodeType, BoardNodeUpsert,
     BoardPatch, NodeGeo,
 };
-use crate::db::ai_audit::{self, NewActionOp};
+use crate::db::ai_audit::{self, ActionSource, NewActionOp};
 use crate::db::asset_detail::{self, AssetMetaPatch};
 use crate::db::asset_ops::{self, AssignMode};
 use crate::db::ids::new_id;
 use crate::db::plugin_store::{self, PluginMetaUpsert};
-use crate::db::{annotations, folders, pool, smart_folders};
+use crate::db::proposals::{self, ProposalOpInput};
+use crate::db::taxonomy::TaxonomyGuard;
+use crate::db::{annotations, asset_ctx, folders, pool, smart_folders, stacks};
 use crate::error::{MiaoError, MiaoResult};
 
-use super::{AgentPermissionTier, ConfirmRequest, MutationNotice, ToolContext, ToolOutput};
+use super::{
+    AgentPermissionTier, ConfirmRequest, MutationNotice, ProposalNotice, ToolContext, ToolOutput,
+};
+
+fn is_external_mcp_source(source: ActionSource) -> bool {
+    matches!(source, ActionSource::McpHttp | ActionSource::McpStdio)
+}
+
+fn require_or_create_strict_proposal(
+    ctx: &ToolContext<'_>,
+    db_path: &std::path::Path,
+    title: &str,
+    summary: &str,
+    ops: &[ProposalOpInput],
+) -> MiaoResult<Option<ToolOutput>> {
+    if !is_external_mcp_source(ctx.source) || !ctx.permissions.is_strict_diff() {
+        return Ok(None);
+    }
+    if !ctx.ui_context.desktop_online {
+        return Err(MiaoError::InvalidArgs(format!(
+            "ERR_APPROVAL_REQUIRED: 当前处于「严格先审后改（Strict Diff）」模式且 MiaoPic 桌面端离线，已拒绝直接落盘（{}）。请打开 MiaoPic 桌面端审批或在偏好设置中切换审批策略。",
+            title
+        )));
+    }
+    let prop = pool::with_rw(db_path, |db| {
+        proposals::create_proposal(db.conn(), ctx.read_only, ctx.source, ctx.client_name, title, summary, ops)
+    })?;
+    let notice = ProposalNotice {
+        proposal_id: prop.id.clone(),
+        source: prop.source.as_str().to_string(),
+        client_name: prop.client_name.clone(),
+        title: prop.title.clone(),
+        summary: prop.summary.clone(),
+        affected_count: prop.affected_count,
+    };
+    Ok(Some(ToolOutput::with_proposal(
+        json!({
+            "status": "pending_approval",
+            "proposalId": prop.id,
+            "title": prop.title,
+            "summary": prop.summary,
+            "affectedCount": prop.affected_count,
+            "ops": prop.ops,
+            "message": "已创建 Diff 预览提案，请在 MiaoPic 桌面端勾选并确认提交。"
+        }),
+        notice,
+    )))
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -52,6 +101,37 @@ pub fn update_assets_metadata(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<
         return Err(MiaoError::InvalidArgs("assetIds 不能为空".into()));
     }
 
+    // E3：外部 MCP 在严格先审后改模式下自动拦截转为 Diff 提案（离线直接 ERR_APPROVAL_REQUIRED）
+    if is_external_mcp_source(ctx.source) && ctx.permissions.is_strict_diff() {
+        let plan_ops: Vec<ProposalOpInput> = p
+            .asset_ids
+            .iter()
+            .map(|aid| ProposalOpInput::UpdateAssetMeta {
+                asset_id: aid.clone(),
+                add_tags: p.add_tags.clone(),
+                remove_tags: p.remove_tags.clone(),
+                rating: p.rating,
+                note: p.note.clone(),
+                note_mode: p.note_mode.clone(),
+                source_url: p.source_url.clone(),
+            })
+            .collect();
+        let title = p
+            .reason
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("更新 {} 项素材元数据", p.asset_ids.len()));
+        if let Some(out) = require_or_create_strict_proposal(
+            ctx,
+            db_path,
+            &title,
+            &format!("来自 {} 的批量元数据修改请求", ctx.client_name),
+            &plan_ops,
+        )? {
+            return Ok(out);
+        }
+    }
+
     if p.asset_ids.len() > ctx.permissions.max_batch_items_without_confirm {
         ctx.require_confirmation(ConfirmRequest {
             title: "批量修改素材元数据".into(),
@@ -66,15 +146,24 @@ pub fn update_assets_metadata(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<
         })?;
     }
 
-    let (batch_id, updated, touched_ids) = pool::with_rw(db_path, |db| {
+    let (batch_id, updated, touched_ids, blocked_tag_names, suggested_queued) = pool::with_rw(db_path, |db| {
+        let guard = TaxonomyGuard::load(db.conn())?;
+        let filtered = guard.filter_tags(&p.add_tags);
+        let blocked_names: Vec<String> = filtered.blocked.iter().map(|b| b.name.clone()).collect();
+
         let mut ops = Vec::new();
         let mut touched = Vec::new();
         let mut updated_total = 0usize;
+        let mut queued_total = 0usize;
 
         for aid in &p.asset_ids {
             let Some(before) = asset_detail::asset_detail(db.conn(), aid)? else {
                 continue;
             };
+            if !filtered.blocked.is_empty() {
+                queued_total += proposals::record_suggested_tags(db.conn(), aid, &filtered.blocked)?;
+            }
+
             let before_tags: Vec<String> = before.tags.iter().map(|t| t.name.clone()).collect();
             let before_snap = json!({
                 "rating": before.rating,
@@ -95,7 +184,7 @@ pub fn update_assets_metadata(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<
                 rating: p.rating,
                 note: computed_note,
                 source_url: p.source_url.clone(),
-                add_tags: p.add_tags.clone(),
+                add_tags: filtered.allowed.clone(),
                 remove_tags: p.remove_tags.clone(),
             };
             if patch.is_empty() {
@@ -129,19 +218,28 @@ pub fn update_assets_metadata(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("更新 {} 项素材元数据", touched.len()));
-        let batch_id = ai_audit::record_batch(
-            db.conn(),
-            ctx.source,
-            ctx.client_name,
-            &summary,
-            touched.len(),
-            &ops,
-        )?;
-        Ok((batch_id, updated_total, touched))
+        let batch_id = if ops.is_empty() {
+            String::new()
+        } else {
+            ai_audit::record_batch(
+                db.conn(),
+                ctx.source,
+                ctx.client_name,
+                &summary,
+                touched.len(),
+                &ops,
+            )?
+        };
+        Ok((batch_id, updated_total, touched, blocked_names, queued_total))
     })?;
 
     Ok(ToolOutput::with_mutation(
-        json!({ "batchId": batch_id, "updated": updated }),
+        json!({
+            "batchId": batch_id,
+            "updated": updated,
+            "suggestedTagsBlocked": blocked_tag_names,
+            "suggestedTagsQueued": suggested_queued,
+        }),
         MutationNotice {
             batch_id,
             scopes: vec!["assets".into(), "tags".into()],
@@ -252,6 +350,23 @@ pub fn create_folder(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolOutpu
     let p: CreateFolderArgs = serde_json::from_value(args)
         .map_err(|e| MiaoError::InvalidArgs(format!("create_folder 参数错误: {e}")))?;
 
+    if is_external_mcp_source(ctx.source) && ctx.permissions.is_strict_diff() {
+        let plan_ops = vec![ProposalOpInput::CreateFolder {
+            name: p.name.clone(),
+            parent_id: p.parent_id.clone(),
+            color: p.color.clone(),
+        }];
+        if let Some(out) = require_or_create_strict_proposal(
+            ctx,
+            db_path,
+            &format!("新建文件夹「{}」", p.name.trim()),
+            &format!("来自 {} 的新建目录请求", ctx.client_name),
+            &plan_ops,
+        )? {
+            return Ok(out);
+        }
+    }
+
     let (batch_id, folder_val) = pool::with_rw(db_path, |db| {
         let mut f = folders::create(db.conn(), p.parent_id.as_deref(), &p.name)?;
         if let Some(col) = p.color.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -313,6 +428,27 @@ pub fn assign_assets_to_folders(ctx: &ToolContext<'_>, args: Value) -> MiaoResul
         return Err(MiaoError::InvalidArgs("assetIds 不能为空".into()));
     }
     let mode = AssignMode::parse(&p.mode)?;
+
+    if is_external_mcp_source(ctx.source) && ctx.permissions.is_strict_diff() {
+        let plan_ops: Vec<ProposalOpInput> = p
+            .asset_ids
+            .iter()
+            .map(|aid| ProposalOpInput::AssignFolders {
+                asset_id: aid.clone(),
+                folder_ids: p.folder_ids.clone(),
+                mode: p.mode.clone(),
+            })
+            .collect();
+        if let Some(out) = require_or_create_strict_proposal(
+            ctx,
+            db_path,
+            &format!("归类 {} 项素材目录", p.asset_ids.len()),
+            &format!("来自 {} 的目录归类请求 ({})", ctx.client_name, p.mode),
+            &plan_ops,
+        )? {
+            return Ok(out);
+        }
+    }
 
     if p.asset_ids.len() > ctx.permissions.max_batch_items_without_confirm {
         ctx.require_confirmation(ConfirmRequest {
@@ -990,6 +1126,28 @@ pub fn undo_action_batch(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolO
                     board_touched = Some(op.target_id.clone());
                     undone += 1;
                 }
+                "asset_rename" => {
+                    if let Some(old_name) = op.before_json.get("fileName").and_then(Value::as_str) {
+                        if !old_name.trim().is_empty() {
+                            let _ = asset_ctx::rename_assets(
+                                db.conn(),
+                                std::slice::from_ref(&op.target_id),
+                                false,
+                                old_name,
+                                "",
+                                1,
+                            );
+                        }
+                    }
+                    scope_set.insert("assets".to_string());
+                    assets_touched.push(op.target_id.clone());
+                    undone += 1;
+                }
+                "stack_create" => {
+                    let _ = stacks::dissolve_stack(db.conn(), &op.target_id);
+                    scope_set.insert("assets".to_string());
+                    undone += 1;
+                }
                 _ => {}
             }
         }
@@ -1083,4 +1241,192 @@ fn restore_board_nodes_snapshot(
         board_id,
         &BoardPatch { upserts, delete_ids, ..Default::default() },
     )
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ManageStackArgs {
+    action: String,
+    #[serde(default)]
+    stack_id: Option<String>,
+    #[serde(default)]
+    asset_ids: Vec<String>,
+    #[serde(default)]
+    cover_asset_id: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+}
+
+pub fn manage_asset_stack(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolOutput> {
+    ctx.require_tier(AgentPermissionTier::Organize)?;
+    let db_path = ctx.require_writable_db()?;
+    let p: ManageStackArgs = serde_json::from_value(args)
+        .map_err(|e| MiaoError::InvalidArgs(format!("manage_asset_stack 参数错误: {e}")))?;
+
+    let (result_json, affected_ids) = pool::with_rw(db_path, |db| {
+        let conn = db.conn();
+        match p.action.trim().to_ascii_lowercase().as_str() {
+            "create" => {
+                let kind = crate::db::stacks::StackKind::parse(p.kind.as_deref().unwrap_or("manual"))?;
+                let info = crate::db::stacks::create_stack(
+                    conn,
+                    kind,
+                    p.title.as_deref().unwrap_or(""),
+                    &p.asset_ids,
+                    p.cover_asset_id.as_deref(),
+                )?;
+                Ok((json!({ "stack": info }), p.asset_ids.clone()))
+            }
+            "add" => {
+                let sid = p.stack_id.as_deref().filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| MiaoError::InvalidArgs("add 操作缺少 stackId".into()))?;
+                let info = crate::db::stacks::add_assets_to_stack(conn, sid, &p.asset_ids)?;
+                Ok((json!({ "stack": info }), p.asset_ids.clone()))
+            }
+            "remove" => {
+                let removed = crate::db::stacks::remove_assets_from_stacks(conn, &p.asset_ids)?;
+                Ok((json!({ "removed": removed }), p.asset_ids.clone()))
+            }
+            "dissolve" => {
+                let sid = p.stack_id.as_deref().filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| MiaoError::InvalidArgs("dissolve 操作缺少 stackId".into()))?;
+                let dissolved = crate::db::stacks::dissolve_stack(conn, sid)?;
+                Ok((json!({ "dissolved": dissolved }), Vec::new()))
+            }
+            "set_cover" | "setcover" => {
+                let sid = p.stack_id.as_deref().filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| MiaoError::InvalidArgs("set_cover 操作缺少 stackId".into()))?;
+                let cid = p.cover_asset_id.as_deref().filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| MiaoError::InvalidArgs("set_cover 操作缺少 coverAssetId".into()))?;
+                let info = crate::db::stacks::set_stack_cover(conn, sid, cid)?;
+                Ok((json!({ "stack": info }), vec![cid.to_string()]))
+            }
+            other => Err(MiaoError::InvalidArgs(format!("未知叠放操作: {other}"))),
+        }
+    })?;
+
+    Ok(ToolOutput::with_mutation(
+        result_json,
+        MutationNotice {
+            batch_id: String::new(),
+            scopes: vec!["assets".into()],
+            board_id: None,
+            asset_ids: affected_ids,
+        },
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetProvenanceArgs {
+    asset_id: String,
+    provenance_type: String,
+}
+
+pub fn set_asset_provenance(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolOutput> {
+    ctx.require_tier(AgentPermissionTier::Organize)?;
+    let db_path = ctx.require_writable_db()?;
+    let p: SetProvenanceArgs = serde_json::from_value(args)
+        .map_err(|e| MiaoError::InvalidArgs(format!("set_asset_provenance 参数错误: {e}")))?;
+    let prov = crate::db::ai_meta::ProvenanceType::parse(&p.provenance_type)?;
+    pool::with_rw(db_path, |db| {
+        crate::db::ai_meta::set_provenance_type(db.conn(), &p.asset_id, prov)
+    })?;
+    Ok(ToolOutput::with_mutation(
+        json!({ "assetId": p.asset_id, "provenanceType": prov.as_str() }),
+        MutationNotice {
+            batch_id: String::new(),
+            scopes: vec!["assets".into()],
+            board_id: None,
+            asset_ids: vec![p.asset_id],
+        },
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProposeBatchOrganizeArgs {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    summary: String,
+    ops: Vec<ProposalOpInput>,
+}
+
+/// E3 核心工具：生成持久化 Diff 预览提案并唤醒桌面端审批弹窗。
+pub fn propose_batch_organize(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolOutput> {
+    ctx.require_tier(AgentPermissionTier::Organize)?;
+    let db_path = ctx.require_writable_db()?;
+    let p: ProposeBatchOrganizeArgs = serde_json::from_value(args)
+        .map_err(|e| MiaoError::InvalidArgs(format!("propose_batch_organize 参数错误: {e}")))?;
+
+    let prop = pool::with_rw(db_path, |db| {
+        proposals::create_proposal(
+            db.conn(),
+            ctx.read_only,
+            ctx.source,
+            ctx.client_name,
+            &p.title,
+            &p.summary,
+            &p.ops,
+        )
+    })?;
+
+    let notice = ProposalNotice {
+        proposal_id: prop.id.clone(),
+        source: prop.source.as_str().to_string(),
+        client_name: prop.client_name.clone(),
+        title: prop.title.clone(),
+        summary: prop.summary.clone(),
+        affected_count: prop.affected_count,
+    };
+
+    Ok(ToolOutput::with_proposal(
+        json!({
+            "status": "pending_approval",
+            "proposalId": prop.id,
+            "proposal": prop,
+            "desktopOnline": ctx.ui_context.desktop_online,
+        }),
+        notice,
+    ))
+}
+
+pub fn create_reference_pack(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolOutput> {
+    ctx.require_tier(AgentPermissionTier::Organize)?;
+    let db_path = ctx.require_writable_db()?;
+    let input: crate::db::reference_packs::ReferencePackUpsert = serde_json::from_value(args)
+        .map_err(|e| MiaoError::InvalidArgs(format!("create_reference_pack 参数错误: {e}")))?;
+
+    let detail = pool::with_rw(db_path, |db| {
+        if input.items.is_empty() {
+            if let Some(bid) = input
+                .source_board_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let custom = (!input.name.trim().is_empty()).then_some(input.name.as_str());
+                return crate::db::reference_packs::create_or_sync_from_board_frame(
+                    db.conn(),
+                    bid,
+                    input.source_frame_id.as_deref(),
+                    custom,
+                );
+            }
+        }
+        crate::db::reference_packs::create_pack(db.conn(), &input)
+    })?;
+
+    Ok(ToolOutput::with_mutation(
+        serde_json::to_value(&detail).unwrap_or_else(|_| json!({})),
+        MutationNotice {
+            batch_id: String::new(),
+            scopes: vec!["reference_packs".into()],
+            board_id: detail.pack.source_board_id.clone(),
+            asset_ids: detail.items.iter().map(|i| i.asset_id.clone()).collect(),
+        },
+    ))
 }

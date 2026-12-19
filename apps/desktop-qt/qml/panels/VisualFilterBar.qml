@@ -76,15 +76,17 @@ Item {
 
             MOptionChipsRow {
                 chipStyle: true; multiSelect: true
-                model: [{ id: "hdr", label: "真 HDR" }, { id: "cmyk", label: "CMYK" }]
+                model: [{ id: "hdr", label: "真 HDR" }, { id: "cmyk", label: "CMYK" }, { id: "stack", label: "叠放折叠" }]
                 selectedValues: {
                     const out = []
                     if (LibraryController.filterOnlyHdr) out.push("hdr")
                     if (LibraryController.filterColorMode === "CMYK") out.push("cmyk")
+                    if (LibraryController.collapseStacks) out.push("stack")
                     return out
                 }
                 onSelected: (v) => {
                     if (String(v) === "hdr") LibraryController.setFilterOnlyHdr(!LibraryController.filterOnlyHdr)
+                    else if (String(v) === "stack") LibraryController.setCollapseStacks(!LibraryController.collapseStacks)
                     else LibraryController.setFilterColorMode("CMYK")
                 }
             }

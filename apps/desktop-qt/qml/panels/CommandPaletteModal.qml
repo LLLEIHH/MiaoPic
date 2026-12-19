@@ -61,6 +61,41 @@ MGlassSplitModal {
                 badge: "工具"
             })
             list.push({
+                id: "culling",
+                icon: "duplicates",
+                title: "近似废片选优工作室",
+                sub: "视觉向量聚类 + 拉普拉斯清晰度评分，安全收拢或标记 AI-待清理",
+                badge: "AI"
+            })
+            list.push({
+                id: "suggestedTags",
+                icon: "tag",
+                title: "AI 建议新标签审核池",
+                sub: "审核被受控词表拦截的候选新标签（采纳 / 映射 / 忽略）",
+                badge: "AI"
+            })
+            list.push({
+                id: "diffProposals",
+                icon: "check",
+                title: "AI 变更预览（先审后改）",
+                sub: "查看并审批待提交的 MCP / AI 批量整理提案",
+                badge: "AI"
+            })
+            list.push({
+                id: "referencePacks",
+                icon: "folder",
+                title: "多模态参考包（ReferencePack）",
+                sub: "管理角色/风格/光影参考包，导出拼图+JSON 或投喂 ComfyUI",
+                badge: "AI"
+            })
+            list.push({
+                id: "watchInboxes",
+                icon: "import",
+                title: "外部目录自动入库（Watch Inbox）",
+                sub: "监听 ComfyUI / A1111 输出目录，自动入库并解析 AI 参数",
+                badge: "AI"
+            })
+            list.push({
                 id: "insights",
                 icon: "chart",
                 title: "素材库统计",

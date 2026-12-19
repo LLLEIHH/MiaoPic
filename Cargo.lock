@@ -1578,6 +1578,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "miaopic-ai-worker"
+version = "3.0.0"
+dependencies = [
+ "base64",
+ "libloading",
+ "miaopic-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "miaopic-codec-abi"
 version = "1.0.0"
 

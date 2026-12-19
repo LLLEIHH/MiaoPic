@@ -173,6 +173,16 @@ pub(crate) fn build_spec_for_search(conn: &Connection, q: &AssetQuery) -> MiaoRe
         spec.push_condition(format!("UPPER(a.color_mode) = ?{n}"));
     }
 
+    // 6) 素材叠放折叠模式：每个叠仅展示封面项，未入叠素材正常展示
+    if q.collapse_stacks && !q.only_trashed {
+        spec.push_condition(
+            "(NOT EXISTS (SELECT 1 FROM asset_stack_items si WHERE si.asset_id = a.id) \
+             OR EXISTS (SELECT 1 FROM asset_stack_items si \
+                        JOIN asset_stacks st ON st.id = si.stack_id \
+                        WHERE si.asset_id = a.id AND st.cover_asset_id = a.id))",
+        );
+    }
+
     Ok(spec)
 }
 
@@ -303,7 +313,9 @@ pub(crate) fn run_query(
     let binds = spec.bind_refs(&extra);
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(binds.as_slice(), map_card)?;
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    let mut cards = rows.collect::<Result<Vec<_>, _>>()?;
+    super::stacks::enrich_cards_meta(conn, &mut cards)?;
+    Ok(cards)
 }
 
 /// 先执行分页 `LIMIT`/`OFFSET` 查询（避免 `COUNT(*) OVER()` 迫使 SQLite 提前物化全集破坏索引短路）；
@@ -346,7 +358,9 @@ pub fn query_assets_by_ids(conn: &Connection, asset_ids: &[String]) -> MiaoResul
             by_id.insert(card.id.clone(), card);
         }
     }
-    Ok(asset_ids.iter().filter_map(|id| by_id.remove(id)).collect())
+    let mut out: Vec<AssetCard> = asset_ids.iter().filter_map(|id| by_id.remove(id)).collect();
+    super::stacks::enrich_cards_meta(conn, &mut out)?;
+    Ok(out)
 }
 
 /// 统计某条件下的素材总数（与 [`query_assets`] 共用 [`build_spec_for_search`]）。

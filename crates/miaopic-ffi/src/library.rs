@@ -238,6 +238,7 @@ pub(crate) fn library_snapshot_sync(db_path: &Path, query_json: &str) -> MiaoFfi
                         min_width: req.min_width,
                         only_hdr: req.only_hdr,
                         color_mode: req.color_mode.filter(|s| !s.is_empty()),
+                        collapse_stacks: req.collapse_stacks,
                         sort_field: SortField::parse(&req.sort_field),
                         sort_order: SortOrder::parse(&req.sort_order),
                         random_seed: req.random_seed,

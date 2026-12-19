@@ -55,6 +55,10 @@ pub struct AssetDetail {
     pub palettes: Vec<PaletteSwatch>,
     pub folders: Vec<FolderRef>,
     pub tags: Vec<TagRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_meta: Option<super::ai_meta::AssetAiMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<super::stacks::StackInfo>,
 }
 
 /// 读取单个素材详情；不存在时返回 `None`。
@@ -96,6 +100,8 @@ pub fn asset_detail(conn: &Connection, asset_id: &str) -> MiaoResult<Option<Asse
                     palettes: Vec::new(),
                     folders: Vec::new(),
                     tags: Vec::new(),
+                    ai_meta: None,
+                    stack: None,
                 })
             },
         )
@@ -128,6 +134,8 @@ pub fn asset_detail(conn: &Connection, asset_id: &str) -> MiaoResult<Option<Asse
         .collect::<Result<Vec<_>, _>>()?;
 
     detail.tags = super::tags::tags_of_asset(conn, asset_id)?;
+    detail.ai_meta = super::ai_meta::get_ai_metadata(conn, asset_id)?;
+    detail.stack = super::stacks::get_stack_info_for_asset(conn, asset_id)?;
     Ok(Some(detail))
 }
 

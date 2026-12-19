@@ -25,6 +25,9 @@ Item {
     property int cardThumbRevision: 1
     property int cardNaturalWidth: 0
     property int cardNaturalHeight: 0
+    property string cardStackId: ""
+    property int cardStackCount: 0
+    property string cardProvenance: ""
     property bool cardLodSettled: true
     property bool cardInViewport: true
     property bool cardHydrating: false
@@ -178,6 +181,38 @@ Item {
             }
 
             MText { anchors.centerIn: parent; visible: !card.cardOffline && card.cardImageUrl.length === 0; text: "#" + card.cardIndex; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+
+            // 左上角：素材叠放角标（点击展开叠内变体与衍生 DAG）与 AI 来源标识
+            Row {
+                anchors { top: parent.top; left: parent.left; margins: 6 }
+                spacing: 4
+                Rectangle {
+                    visible: card.cardStackCount > 1 && card.cardStackId.length > 0
+                    width: stackBadgeLbl.implicitWidth + 12; height: 20; radius: Theme.radiusXs
+                    color: stackBadgeMouse.containsMouse ? Theme.accent : Theme.glassBadge
+                    border.width: 1; border.color: Theme.accentRing
+                    MText {
+                        id: stackBadgeLbl; anchors.centerIn: parent
+                        text: "❐ " + card.cardStackCount
+                        color: stackBadgeMouse.containsMouse ? "#FFFFFF" : Theme.accentText
+                        fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis
+                    }
+                    MouseArea {
+                        id: stackBadgeMouse; anchors.fill: parent; hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: (mouse) => {
+                            mouse.accepted = true
+                            AiMcpController.openStackDrawer(card.cardStackId)
+                        }
+                    }
+                }
+                Rectangle {
+                    visible: card.cardProvenance === "ai_generated" && !card.cardOffline
+                    width: aiProvLbl.implicitWidth + 10; height: 20; radius: Theme.radiusXs
+                    color: Theme.glassBadge; border.width: 1; border.color: Theme.borderHud
+                    MText { id: aiProvLbl; anchors.centerIn: parent; text: "AI"; color: Theme.textSecondary; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis }
+                }
+            }
 
             // 右上角：星级与 HDR 徽标（更收敛精致的 20px 玻璃角标）
             Row {

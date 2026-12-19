@@ -24,6 +24,7 @@ Item {
     property int gridMode: 0
     property bool eyedropperMode: false
     property bool annotateMode: false
+    property bool cropSearchMode: false
     property int pinCount: 0
     property bool slideshowActive: false
     property bool filmstripOpen: false
@@ -48,6 +49,7 @@ Item {
     signal cycleGrid()
     signal toggleEyedropper()
     signal toggleAnnotate()
+    signal toggleCropSearch()
     signal toggleSlideshow()
     signal toggleFilmstrip()
     signal closeClicked()
@@ -117,6 +119,7 @@ Item {
                 MButton { text: barRoot.gridLabel(barRoot.gridMode); compact: true; variant: "ghost"; active: barRoot.gridMode > 0; onClicked: barRoot.cycleGrid() }
                 MButton { text: "吸管"; compact: true; variant: "ghost"; active: barRoot.eyedropperMode; onClicked: barRoot.toggleEyedropper() }
                 MButton { text: barRoot.pinCount > 0 ? ("图钉 " + barRoot.pinCount) : "图钉"; compact: true; variant: "ghost"; active: barRoot.annotateMode; onClicked: barRoot.toggleAnnotate() }
+                MButton { text: "局部搜图"; compact: true; variant: "ghost"; active: barRoot.cropSearchMode; enabled: !barRoot.isOffline; onClicked: barRoot.toggleCropSearch() }
                 MIconButton { iconName: barRoot.slideshowActive ? "pause" : "play"; tooltipText: "幻灯片播放 (P)"; buttonSize: 26; active: barRoot.slideshowActive; onClicked: barRoot.toggleSlideshow() }
                 MIconButton { iconName: "filmstrip"; tooltipText: "底片条 (F)"; buttonSize: 26; active: barRoot.filmstripOpen; onClicked: barRoot.toggleFilmstrip() }
             }

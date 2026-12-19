@@ -151,6 +151,10 @@ QVariantList SearchController::suggestHints(const QString& pendingToken) const {
         {"*+4", "星标", "评分大于 4 星（如 *=5 / *=3~5）", ""},
         {"C=暖黄", "色彩", "按主色调筛选（色名或 #HEX）", "#F8D25A"},
         {"D-7d", "日期", "最近 7 天导入（如 D-30d）", ""},
+        {"MODEL=", "AI 模型", "按 AI 生成模型筛选（如 MODEL=flux）", ""},
+        {"LORA=", "LoRA", "按 LoRA 名称筛选（如 LORA=ghibli）", ""},
+        {"SRC=ai", "溯源", "按版权来源筛选（ai / commercial / ref / unknown）", ""},
+        {"OCR=", "图内字", "检索海报/UI 截图中的 OCR 文字", ""},
     };
     for (const auto& h : kDefaults) {
         const QString ins = QString::fromUtf8(h.insertText);

@@ -47,6 +47,9 @@ struct AssetCardRecord {
     QString colorBadge;
     QStringList topColors;
     int thumbRevision = 1;
+    QString stackId;
+    int stackCount = 0;
+    QString provenanceType;
 };
 
 struct NavHistoryEntry {
@@ -62,6 +65,7 @@ struct NavHistoryEntry {
     int filterMinWidth = 0;
     bool filterOnlyHdr = false;
     QString filterColorMode;
+    bool collapseStacks = false;
     QString sortField = QStringLiteral("importedAt");
     QString sortOrder = QStringLiteral("desc");
 
@@ -112,6 +116,7 @@ class LibraryController : public MasonrySourceBase {
     Q_PROPERTY(int filterMinWidth READ filterMinWidth NOTIFY filterChanged)
     Q_PROPERTY(bool filterOnlyHdr READ filterOnlyHdr NOTIFY filterChanged)
     Q_PROPERTY(QString filterColorMode READ filterColorMode NOTIFY filterChanged)
+    Q_PROPERTY(bool collapseStacks READ collapseStacks WRITE setCollapseStacks NOTIFY filterChanged)
     Q_PROPERTY(int activeFacetCount READ activeFacetCount NOTIFY filterChanged)
     Q_PROPERTY(bool canGoBack READ canGoBack NOTIFY historyChanged)
     Q_PROPERTY(bool canGoForward READ canGoForward NOTIFY historyChanged)
@@ -180,6 +185,7 @@ public:
     Q_INVOKABLE void setFilterMinWidth(int minWidth);
     Q_INVOKABLE void setFilterOnlyHdr(bool onlyHdr);
     Q_INVOKABLE void setFilterColorMode(const QString& colorMode);
+    Q_INVOKABLE void setCollapseStacks(bool collapse);
     Q_INVOKABLE void clearVisualFacets();
     Q_INVOKABLE void beginFilterBatch() { ++m_filterBatchDepth; }
     Q_INVOKABLE void endFilterBatch();
@@ -234,6 +240,9 @@ public:
     [[nodiscard]] int cardThumbRevisionForIndex(uint32_t i) const override { return i < m_assets.size() ? m_assets[i].thumbRevision : 1; }
     [[nodiscard]] int cardNaturalWidthForIndex(uint32_t i) const override { return i < m_assets.size() ? m_assets[i].naturalWidth : 0; }
     [[nodiscard]] int cardNaturalHeightForIndex(uint32_t i) const override { return i < m_assets.size() ? m_assets[i].naturalHeight : 0; }
+    [[nodiscard]] QString cardStackIdForIndex(uint32_t i) const override { return i < m_assets.size() ? m_assets[i].stackId : QString(); }
+    [[nodiscard]] int cardStackCountForIndex(uint32_t i) const override { return i < m_assets.size() ? m_assets[i].stackCount : 0; }
+    [[nodiscard]] QString cardProvenanceForIndex(uint32_t i) const override { return i < m_assets.size() ? m_assets[i].provenanceType : QString(); }
 
     [[nodiscard]] bool libraryOpen() const noexcept { return m_libraryOpen; }
     [[nodiscard]] bool readOnly() const noexcept { return m_readOnly; }
@@ -284,6 +293,7 @@ public:
     [[nodiscard]] int filterMinWidth() const noexcept { return m_nav.filterMinWidth; }
     [[nodiscard]] bool filterOnlyHdr() const noexcept { return m_nav.filterOnlyHdr; }
     [[nodiscard]] QString filterColorMode() const { return m_nav.filterColorMode; }
+    [[nodiscard]] bool collapseStacks() const noexcept { return m_nav.collapseStacks; }
     [[nodiscard]] int activeFacetCount() const noexcept;
     [[nodiscard]] bool canGoBack() const noexcept { return m_historyIndex > 0; }
     [[nodiscard]] bool canGoForward() const noexcept {

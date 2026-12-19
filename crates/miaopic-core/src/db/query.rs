@@ -46,6 +46,12 @@ pub struct AssetCard {
     pub bit_depth: i64,
     pub icc_profile: Option<String>,
     pub top_colors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_id: Option<String>,
+    #[serde(default)]
+    pub stack_count: i64,
+    #[serde(default)]
+    pub provenance_type: String,
 }
 
 type FolderRow = (String, Option<String>, String, Option<String>, Option<String>);
@@ -217,6 +223,7 @@ pub struct AssetQuery {
     pub min_width: Option<i64>,
     pub only_hdr: bool,
     pub color_mode: Option<String>,
+    pub collapse_stacks: bool,
     pub sort_field: SortField,
     pub sort_order: SortOrder,
     pub random_seed: u64,
@@ -337,6 +344,9 @@ pub fn map_card(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssetCard> {
         bit_depth: r.get::<_, i64>(15).unwrap_or(8),
         icc_profile: r.get::<_, Option<String>>(16).unwrap_or(None),
         top_colors: Vec::new(),
+        stack_id: None,
+        stack_count: 0,
+        provenance_type: String::new(),
     })
 }
 

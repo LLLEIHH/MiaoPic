@@ -32,6 +32,7 @@ Item {
     property int gridMode: 0     // 0: 关 | 1: 三分 | 2: 黄金 | 3: 中心对角 | 4: 4×4
     property bool eyedropperMode: false
     property bool annotateMode: false
+    property bool cropSearchMode: false
     property bool pinsVisible: true
     property bool slideshowActive: false
     property bool filmstripOpen: false
@@ -183,10 +184,17 @@ Item {
     function cycleGrid(): void { lightbox.gridMode = (lightbox.gridMode + 1) % 5 }
     function wakeChrome(): void { lightbox.barVisible = true; barIdleTimer.restart() }
 
-    function toggleEyedropper(): void { lightbox.eyedropperMode = !lightbox.eyedropperMode; if (lightbox.eyedropperMode) lightbox.annotateMode = false }
+    function toggleEyedropper(): void {
+        lightbox.eyedropperMode = !lightbox.eyedropperMode
+        if (lightbox.eyedropperMode) { lightbox.annotateMode = false; lightbox.cropSearchMode = false }
+    }
     function toggleAnnotate(): void {
         lightbox.annotateMode = !lightbox.annotateMode
-        if (lightbox.annotateMode) { lightbox.eyedropperMode = false; lightbox.pinsVisible = true }
+        if (lightbox.annotateMode) { lightbox.eyedropperMode = false; lightbox.cropSearchMode = false; lightbox.pinsVisible = true }
+    }
+    function toggleCropSearch(): void {
+        lightbox.cropSearchMode = !lightbox.cropSearchMode
+        if (lightbox.cropSearchMode) { lightbox.eyedropperMode = false; lightbox.annotateMode = false; lightbox.wakeChrome() }
     }
     function toggleSlideshow(): void {
         lightbox.slideshowActive = !lightbox.slideshowActive
@@ -214,7 +222,7 @@ Item {
         lightbox.standaloneMeta = standalone
         lightbox.resetFit()
         lightbox.mirrorX = false; lightbox.mirrorY = false; lightbox.rotationDeg = 0
-        lightbox.grayscaleMode = false; lightbox.eyedropperMode = false; lightbox.annotateMode = false; lightbox.slideshowActive = false
+        lightbox.grayscaleMode = false; lightbox.eyedropperMode = false; lightbox.annotateMode = false; lightbox.cropSearchMode = false; lightbox.slideshowActive = false
         lightbox.bgMode = ({ dark: 0, mid: 1, light: 2, checker: 3 })[AppShellController.lightboxDefaultBg] ?? (Theme.isDark ? 0 : 2)
         lightbox.hdrExposureEv = 0.0; lightbox.hdrToneMapMode = 0; lightbox.rawLinearDevelop = false
         lightbox.pendingOpenReveal = true
@@ -395,7 +403,7 @@ Item {
     }
     Timer {
         id: barIdleTimer; interval: 1800; repeat: false
-        onTriggered: if (lightbox.open && !bottomBar.hovered && !filmstrip.hovered && !hdrControlBar.hovered && !lightbox.annotateMode && !lightbox.eyedropperMode) lightbox.barVisible = false
+        onTriggered: if (lightbox.open && !bottomBar.hovered && !filmstrip.hovered && !hdrControlBar.hovered && !lightbox.annotateMode && !lightbox.eyedropperMode && !lightbox.cropSearchMode) lightbox.barVisible = false
     }
     Timer {
         id: slideshowTimer; interval: Math.max(1, AppShellController.slideshowIntervalSec) * 1000; repeat: true
@@ -578,7 +586,7 @@ Item {
                 nativeHdrEnabled: lightbox.open && !lightbox.closing && lightbox.revealProgress >= 0.99
                     && lightbox.useHdrGpuPipeline && HdrDisplayMonitor.effectiveHdrOutput
                     && !lightbox.occludedByOverlay && !bottomBar.popupOpen && !lightbox.filmstripOpen
-                    && !lightbox.eyedropperMode && !lightbox.annotateMode && lightbox.gridMode === 0
+                    && !lightbox.eyedropperMode && !lightbox.annotateMode && !lightbox.cropSearchMode && lightbox.gridMode === 0
                     && lightbox.rotationDeg === 0 && lightbox.bgMode !== 3
                 viewportStageRect: Qt.rect(lightbox.x, lightbox.y, Math.max(0, stageArea.width - lightbox.inspectorReserve), Math.max(0, stageArea.height - lightbox.hdrBottomReserve))
                 imageTargetRect: Qt.rect(lightbox.x + lightbox.targetFrameX, lightbox.y + lightbox.targetFrameY, lightbox.targetFrameW, lightbox.targetFrameH)
@@ -600,6 +608,29 @@ Item {
             gridMode: lightbox.gridMode; pinsVisible: lightbox.pinsVisible
             annotateMode: lightbox.annotateMode; eyedropperMode: lightbox.eyedropperMode; readOnly: LibraryController.readOnly
             mirrorX: lightbox.mirrorX; mirrorY: lightbox.mirrorY; rotationDeg: lightbox.rotationDeg
+        }
+
+        // E2 框选局部搜图交互覆盖层 + 右侧相似结果抽屉
+        LightboxCropSearchOverlay {
+            anchors.fill: parent
+            z: 22
+            active: lightbox.open && lightbox.revealProgress >= 0.99 && !lightbox.isOffline && lightbox.cropSearchMode
+            assetId: lightbox.currentAssetId
+            frameX: imageFrame.x
+            frameY: imageFrame.y
+            frameW: imageFrame.width
+            frameH: imageFrame.height
+            onRequestCloseMode: lightbox.cropSearchMode = false
+            onRequestLocateAsset: (aid) => {
+                const idx = LibraryController.indexForAssetId(aid)
+                lightbox.cropSearchMode = false
+                if (idx >= 0) {
+                    lightbox.goTo(idx)
+                } else {
+                    lightbox.requestClose()
+                    LibraryController.locateAssetInLibrary(aid)
+                }
+            }
         }
 
         MText { anchors.centerIn: parent; visible: lightbox.isOffline; text: "所在磁盘已离线，无法预览原图"; color: Theme.statusBusy; fontSize: Theme.fontSizeLg; fontWeight: Theme.weightEmphasis }
@@ -692,6 +723,7 @@ Item {
             zoomPercent: lightbox.displayZoomPercent; isFitMode: lightbox.isFitMode; lockZoom: lightbox.lockZoom
             bgMode: lightbox.bgMode; mirrorX: lightbox.mirrorX; grayscaleMode: lightbox.grayscaleMode
             gridMode: lightbox.gridMode; eyedropperMode: lightbox.eyedropperMode; annotateMode: lightbox.annotateMode
+            cropSearchMode: lightbox.cropSearchMode
             pinCount: StudioController.annotations.length; slideshowActive: lightbox.slideshowActive
             filmstripOpen: lightbox.filmstripOpen; isOffline: lightbox.isOffline
             onPrevClicked: lightbox.prev(); onNextClicked: lightbox.next()
@@ -700,6 +732,7 @@ Item {
             onToggleMirror: lightbox.mirrorX = !lightbox.mirrorX; onRotateCwClicked: lightbox.rotateCw()
             onToggleGrayscale: lightbox.grayscaleMode = !lightbox.grayscaleMode; onCycleGrid: lightbox.cycleGrid()
             onToggleEyedropper: lightbox.toggleEyedropper(); onToggleAnnotate: lightbox.toggleAnnotate()
+            onToggleCropSearch: lightbox.toggleCropSearch()
             onToggleSlideshow: lightbox.toggleSlideshow(); onToggleFilmstrip: lightbox.filmstripOpen = !lightbox.filmstripOpen
             onCloseClicked: lightbox.requestClose()
         }

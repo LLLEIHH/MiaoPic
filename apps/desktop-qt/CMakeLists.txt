@@ -18,7 +18,10 @@ add_custom_target(miaopic_stage_runtime ALL
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${MIAOPIC_MCP_BRIDGE}"
         "${CMAKE_CURRENT_BINARY_DIR}"
-    COMMENT "Staging miaopic_ffi.dll, miaopic-plugin-sidecar and miaopic-mcp into runtime output directory"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${MIAOPIC_AI_WORKER}"
+        "${CMAKE_CURRENT_BINARY_DIR}"
+    COMMENT "Staging miaopic_ffi.dll, miaopic-plugin-sidecar, miaopic-mcp and miaopic-ai-worker into runtime output directory"
 )
 
 # 公共桥接与确定性布局索引静态库（无 GUI 依赖，供主程序与测试复用）
@@ -186,6 +189,7 @@ set(_qml_panels
     qml/panels/InspectorFolders.qml
     qml/panels/FolderPickerPopup.qml
     qml/panels/InspectorTransferBar.qml
+    qml/panels/InspectorAiMetaPanel.qml
     qml/panels/InspectorPluginPanel.qml
     qml/panels/PluginActionDialog.qml
     qml/panels/PluginCardItem.qml
@@ -215,6 +219,7 @@ set(_qml_panels
     qml/panels/GalleryOverlaysHost.qml
     qml/panels/LightboxOverlay.qml
     qml/panels/LightboxCreativeOverlay.qml
+    qml/panels/LightboxCropSearchOverlay.qml
     qml/panels/LightboxBottomBar.qml
     qml/panels/LightboxHdrBar.qml
     qml/panels/LightboxFilmstrip.qml
@@ -226,9 +231,16 @@ set(_qml_panels
     qml/panels/PreferencesWorkflowTab.qml
     qml/panels/PreferencesShortcutsTab.qml
     qml/panels/PreferencesAiTab.qml
+    qml/panels/PreferencesLocalAiSection.qml
     qml/panels/PreferencesMcpTab.qml
     qml/panels/AiConfirmModal.qml
+    qml/panels/AiDiffPreviewModal.qml
+    qml/panels/AiSuggestedTagsModal.qml
+    qml/panels/CullingStudioModal.qml
+    qml/panels/ReferencePackModal.qml
+    qml/panels/WatchInboxModal.qml
     qml/panels/AiChatSidebar.qml
+    qml/panels/StackDrawerModal.qml
 )
 foreach(_f IN LISTS _qml_panels)
     get_filename_component(_name "${_f}" NAME)
@@ -301,6 +313,10 @@ qt_add_qml_module(miaopic_controllers
         src/controllers/AiMcpController.cpp
         src/controllers/AiMcpControllerM2.cpp
         src/controllers/AiMcpControllerM3.cpp
+        src/controllers/AiMcpControllerE1.cpp
+        src/controllers/AiMcpControllerE2.cpp
+        src/controllers/AiMcpControllerE3.cpp
+        src/controllers/AiMcpControllerE4.cpp
         src/controllers/SyncController.h
         src/controllers/SyncController.cpp
         src/controllers/SyncControllerOps.cpp

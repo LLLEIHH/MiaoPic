@@ -335,6 +335,160 @@ CREATE TABLE IF NOT EXISTS comfy_workflow_templates (
 );
 
 -- ----------------------------------------------------------------------------
+-- 9f. Structured AI Metadata, LoRA Index, Provenance/C2PA & Asset Stacks (v12)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS asset_ai_metadata (
+    asset_id          TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+    generator         TEXT NOT NULL DEFAULT '',
+    positive_prompt   TEXT NOT NULL DEFAULT '',
+    negative_prompt   TEXT NOT NULL DEFAULT '',
+    seed              TEXT NOT NULL DEFAULT '',
+    sampler           TEXT NOT NULL DEFAULT '',
+    steps             INTEGER,
+    cfg_scale         REAL,
+    base_model        TEXT NOT NULL DEFAULT '',
+    loras_json        TEXT NOT NULL DEFAULT '[]',
+    raw_workflow_json TEXT NOT NULL DEFAULT '',
+    provenance_type   TEXT NOT NULL DEFAULT 'unknown'
+                      CHECK (provenance_type IN ('original_commercial', 'ai_generated', 'reference_only', 'unknown')),
+    c2pa_json         TEXT NOT NULL DEFAULT '',
+    ocr_text          TEXT NOT NULL DEFAULT '',
+    sharpness_score   REAL,
+    parsed_hash       TEXT NOT NULL DEFAULT '',
+    updated_at        INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ai_meta_model      ON asset_ai_metadata(base_model) WHERE base_model != '';
+CREATE INDEX IF NOT EXISTS idx_ai_meta_provenance ON asset_ai_metadata(provenance_type);
+CREATE INDEX IF NOT EXISTS idx_ai_meta_generator  ON asset_ai_metadata(generator) WHERE generator != '';
+
+CREATE TABLE IF NOT EXISTS asset_loras (
+    asset_id    TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    lora_name   TEXT NOT NULL COLLATE NOCASE,
+    weight      REAL NOT NULL DEFAULT 1.0,
+    PRIMARY KEY (asset_id, lora_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_asset_loras_name ON asset_loras(lora_name, asset_id);
+
+CREATE TABLE IF NOT EXISTS asset_stacks (
+    id              TEXT PRIMARY KEY,
+    kind            TEXT NOT NULL DEFAULT 'manual' CHECK (kind IN ('lineage', 'batch', 'manual')),
+    title           TEXT NOT NULL DEFAULT '',
+    cover_asset_id  TEXT REFERENCES assets(id) ON DELETE SET NULL,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_stacks_cover ON asset_stacks(cover_asset_id) WHERE cover_asset_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS asset_stack_items (
+    stack_id    TEXT NOT NULL REFERENCES asset_stacks(id) ON DELETE CASCADE,
+    asset_id    TEXT NOT NULL UNIQUE REFERENCES assets(id) ON DELETE CASCADE,
+    sort_order  TEXT NOT NULL,
+    added_at    INTEGER NOT NULL,
+    PRIMARY KEY (stack_id, asset_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_stack_items_stack ON asset_stack_items(stack_id, sort_order);
+
+-- ----------------------------------------------------------------------------
+-- 9g. Multi-Track Semantic & Visual Embeddings (v13: visual + text, f16/f32)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS asset_embeddings_v2 (
+    asset_id    TEXT    NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    track       TEXT    NOT NULL CHECK (track IN ('visual', 'text')),
+    model_key   TEXT    NOT NULL,
+    dimensions  INTEGER NOT NULL,
+    quant       TEXT    NOT NULL DEFAULT 'f16' CHECK (quant IN ('f16', 'f32')),
+    source_hash TEXT    NOT NULL,
+    vector_blob BLOB    NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    PRIMARY KEY (asset_id, track)
+);
+
+CREATE INDEX IF NOT EXISTS idx_emb_v2_track_model ON asset_embeddings_v2(track, model_key);
+
+-- ----------------------------------------------------------------------------
+-- 9h. MCP / AI Diff Change Proposals & Constrained Taxonomy Suggested Tags (v14)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS ai_change_proposals (
+    id            TEXT    PRIMARY KEY,
+    source        TEXT    NOT NULL CHECK (source IN ('mcp_http', 'mcp_stdio', 'sidebar', 'builtin_action')),
+    client_name   TEXT    NOT NULL DEFAULT '',
+    title         TEXT    NOT NULL DEFAULT '',
+    summary       TEXT    NOT NULL DEFAULT '',
+    ops_json      TEXT    NOT NULL,
+    affected_cnt  INTEGER NOT NULL DEFAULT 0,
+    status        TEXT    NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'expired')),
+    batch_id      TEXT    REFERENCES ai_action_batches(id) ON DELETE SET NULL,
+    created_at    INTEGER NOT NULL,
+    resolved_at   INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_proposals_status_time ON ai_change_proposals(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS ai_suggested_tags (
+    id             TEXT    PRIMARY KEY,
+    suggested_name TEXT    NOT NULL COLLATE NOCASE,
+    group_hint     TEXT    NOT NULL DEFAULT '',
+    asset_ids_json TEXT    NOT NULL DEFAULT '[]',
+    hit_count      INTEGER NOT NULL DEFAULT 1,
+    status         TEXT    NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted', 'mapped', 'ignored')),
+    mapped_tag_id  TEXT    REFERENCES tags(id) ON DELETE SET NULL,
+    created_at     INTEGER NOT NULL,
+    updated_at     INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_suggested_tags_status ON ai_suggested_tags(status, hit_count DESC, updated_at DESC);
+
+-- ----------------------------------------------------------------------------
+-- 9i. ReferencePack Multi-Modal Reference Bundles & Watch Inbox Rules (v15)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS reference_packs (
+    id              TEXT    PRIMARY KEY,
+    name            TEXT    NOT NULL,
+    prompt_template TEXT    NOT NULL DEFAULT '',
+    negative_prompt TEXT    NOT NULL DEFAULT '',
+    style_notes     TEXT    NOT NULL DEFAULT '',
+    source_board_id TEXT    REFERENCES boards(id) ON DELETE SET NULL,
+    source_frame_id TEXT,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ref_packs_board   ON reference_packs(source_board_id) WHERE source_board_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_ref_packs_updated ON reference_packs(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS reference_pack_items (
+    pack_id     TEXT    NOT NULL REFERENCES reference_packs(id) ON DELETE CASCADE,
+    asset_id    TEXT    NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    role        TEXT    NOT NULL DEFAULT 'reference',
+    weight      REAL    NOT NULL DEFAULT 1.0,
+    sort_order  TEXT    NOT NULL,
+    added_at    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (pack_id, asset_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ref_pack_items_pack ON reference_pack_items(pack_id, sort_order);
+
+CREATE TABLE IF NOT EXISTS watch_inboxes (
+    id               TEXT    PRIMARY KEY,
+    name             TEXT    NOT NULL,
+    watch_path       TEXT    NOT NULL,
+    import_mode      TEXT    NOT NULL DEFAULT 'copy' CHECK (import_mode IN ('copy', 'move', 'index_in_place')),
+    target_folder_id TEXT    REFERENCES folders(id) ON DELETE SET NULL,
+    auto_tags_json   TEXT    NOT NULL DEFAULT '[]',
+    auto_parse_ai    INTEGER NOT NULL DEFAULT 1,
+    auto_stack_batch INTEGER NOT NULL DEFAULT 1,
+    enabled          INTEGER NOT NULL DEFAULT 1,
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_watch_inboxes_enabled ON watch_inboxes(enabled, updated_at DESC);
+
+-- ----------------------------------------------------------------------------
 -- 10. Sync State (Phase 2 OpenDAL + OpLog 同步游标记录，仅本地存储)
 -- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS sync_state (
@@ -351,6 +505,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(
     file_name,
     note,
     tags_text,
+    ocr_text,
+    ai_prompt_text,
     tokenize = 'unicode61'
 );
 

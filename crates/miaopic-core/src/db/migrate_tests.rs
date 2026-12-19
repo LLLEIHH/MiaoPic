@@ -25,9 +25,19 @@ const REQUIRED_TABLES: &[&str] = &[
     "asset_lineage",
     "ai_library_prefs",
     "asset_embeddings",
+    "asset_embeddings_v2",
     "ai_chat_sessions",
     "ai_chat_messages",
     "comfy_workflow_templates",
+    "asset_ai_metadata",
+    "asset_loras",
+    "asset_stacks",
+    "asset_stack_items",
+    "ai_change_proposals",
+    "ai_suggested_tags",
+    "reference_packs",
+    "reference_pack_items",
+    "watch_inboxes",
     "sync_state",
     "assets_fts",
     "board_text_fts",
@@ -52,8 +62,8 @@ fn fresh_db_migrates_to_current_version() {
     assert_eq!(report.before, 0);
     assert_eq!(report.after, CURRENT_SCHEMA_VERSION);
     assert!(report.changed());
-    // 新库也要跑完全部版本（v2..v11 在空库上幂等）
-    assert_eq!(report.applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    // 新库也要跑完全部版本（v2..v15 在空库上幂等）
+    assert_eq!(report.applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
 }
 
 #[test]
@@ -82,7 +92,7 @@ fn migration_is_idempotent() {
     assert!(second.applied.is_empty());
 
     // 版本记录不得重复插入
-    assert_eq!(applied_versions(db.conn()).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    assert_eq!(applied_versions(db.conn()).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
 }
 
 #[test]
@@ -222,4 +232,73 @@ fn verify_foreign_keys_passes_on_clean_db() {
     let mut db = Db::open(tmp.path().join("c.db"), OpenMode::ReadWrite).unwrap();
     migrate(db.conn_mut()).unwrap();
     verify_foreign_keys(db.conn()).unwrap();
+}
+
+#[test]
+fn v14_creates_proposals_and_suggested_tags_tables() {
+    let tmp = TempDir::new().unwrap();
+    let mut db = Db::open(tmp.path().join("v14.db"), OpenMode::ReadWrite).unwrap();
+    let report = migrate(db.conn_mut()).unwrap();
+    assert_eq!(report.after, CURRENT_SCHEMA_VERSION);
+    assert!(report.after >= 14);
+
+    for tbl in ["ai_change_proposals", "ai_suggested_tags"] {
+        let cnt: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                [tbl],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cnt, 1, "缺少 v14 表: {tbl}");
+    }
+    for idx in ["idx_proposals_status_time", "idx_suggested_tags_status"] {
+        let cnt: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                [idx],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cnt, 1, "缺少 v14 索引: {idx}");
+    }
+}
+
+#[test]
+fn v15_creates_reference_packs_and_watch_inboxes_tables() {
+    let tmp = TempDir::new().unwrap();
+    let mut db = Db::open(tmp.path().join("v15.db"), OpenMode::ReadWrite).unwrap();
+    let report = migrate(db.conn_mut()).unwrap();
+    assert_eq!(report.after, CURRENT_SCHEMA_VERSION);
+    assert!(report.after >= 15);
+
+    for tbl in ["reference_packs", "reference_pack_items", "watch_inboxes"] {
+        let cnt: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                [tbl],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cnt, 1, "缺少 v15 表: {tbl}");
+    }
+    for idx in [
+        "idx_ref_packs_board",
+        "idx_ref_packs_updated",
+        "idx_ref_pack_items_pack",
+        "idx_watch_inboxes_enabled",
+    ] {
+        let cnt: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                [idx],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cnt, 1, "缺少 v15 索引: {idx}");
+    }
 }

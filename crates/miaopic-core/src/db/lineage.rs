@@ -64,6 +64,8 @@ pub fn upsert_lineage(
             now_ms()
         ],
     )?;
+    // 明确衍生血缘关系自动归入同一 lineage 素材叠
+    let _ = super::stacks::ensure_lineage_stack(conn, parent_asset_id, child_asset_id);
     Ok(())
 }
 

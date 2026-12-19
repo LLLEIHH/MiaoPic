@@ -37,6 +37,9 @@ public:
     [[nodiscard]] virtual int cardThumbRevisionForIndex(uint32_t) const { return 1; }
     [[nodiscard]] virtual int cardNaturalWidthForIndex(uint32_t) const { return 0; }
     [[nodiscard]] virtual int cardNaturalHeightForIndex(uint32_t) const { return 0; }
+    [[nodiscard]] virtual QString cardStackIdForIndex(uint32_t) const { return {}; }
+    [[nodiscard]] virtual int cardStackCountForIndex(uint32_t) const { return 0; }
+    [[nodiscard]] virtual QString cardProvenanceForIndex(uint32_t) const { return {}; }
 
 signals:
     void layoutUpdated();

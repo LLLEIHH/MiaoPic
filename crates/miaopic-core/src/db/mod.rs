@@ -2,6 +2,7 @@
 
 pub mod ai_audit;
 pub mod ai_chat;
+pub mod ai_meta;
 pub mod annotations;
 pub mod asset_ctx;
 pub mod asset_detail;
@@ -21,15 +22,20 @@ pub mod lock;
 pub mod migrate;
 pub mod plugin_store;
 pub mod pool;
+pub mod proposals;
 pub mod query;
 pub mod query_spec;
+pub mod reference_packs;
 pub mod roots;
 pub mod smart_folders;
+pub mod stacks;
 pub mod studio;
 pub mod subfolder_previews;
 pub mod sync_safety;
 pub mod tags;
+pub mod taxonomy;
 pub mod util;
+pub mod watch_inboxes;
 
 pub use asset_detail::{
     asset_detail, update_meta, AssetDetail, AssetMetaPatch, FolderRef, PaletteSwatch,

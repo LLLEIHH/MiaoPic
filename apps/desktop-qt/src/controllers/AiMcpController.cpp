@@ -53,6 +53,12 @@ void AiMcpController::initialize(EngineController* engineCtrl, LibraryController
             refreshChatSessions();
             refreshSemanticStats();
             refreshComfyTemplates();
+            refreshLocalAiStatus();
+            refreshProposals();
+            refreshSuggestedTags();
+            refreshReferencePacks();
+            refreshWatchInboxes();
+            reloadWatchInboxes();
         });
         connect(m_library, &LibraryController::filterChanged, this,
                 &AiMcpController::pushUiContextToRust);
@@ -114,10 +120,19 @@ void AiMcpController::applyLoadedPayload(const QJsonObject& obj) {
         m_mcpPermissions = mcpObj.value(QStringLiteral("permissions")).toObject().toVariantMap();
         m_externalMcpServers =
             JsonUtil::toVariantMapList(cfg.value(QStringLiteral("externalMcpServers")).toArray());
+        if (cfg.contains(QStringLiteral("localAi"))) {
+            m_localAiConfig = cfg.value(QStringLiteral("localAi")).toObject().toVariantMap();
+        }
     }
 
     if (obj.contains(QStringLiteral("mcpToken"))) {
         m_mcpToken = obj.value(QStringLiteral("mcpToken")).toString();
+    }
+    if (obj.contains(QStringLiteral("ingestToken"))) {
+        m_ingestToken = obj.value(QStringLiteral("ingestToken")).toString();
+    }
+    if (obj.contains(QStringLiteral("ingestEndpointBase"))) {
+        m_ingestEndpointBase = obj.value(QStringLiteral("ingestEndpointBase")).toString();
     }
     if (obj.contains(QStringLiteral("mcpRunning"))) {
         m_mcpRunning = obj.value(QStringLiteral("mcpRunning")).toBool(false);
@@ -131,6 +146,9 @@ void AiMcpController::applyLoadedPayload(const QJsonObject& obj) {
         m_mcpEndpoint = liveEndpoint;
     } else {
         m_mcpEndpoint = QStringLiteral("http://127.0.0.1:%1/mcp").arg(m_mcpPort);
+    }
+    if (m_ingestEndpointBase.isEmpty()) {
+        m_ingestEndpointBase = QStringLiteral("http://127.0.0.1:%1").arg(m_mcpPort);
     }
 
     emit configChanged();
@@ -319,6 +337,7 @@ void AiMcpController::startMcpServer() {
             m_mcpEndpoint = obj.value(QStringLiteral("endpoint")).toString();
             const QString tok = obj.value(QStringLiteral("token")).toString();
             if (!tok.isEmpty()) m_mcpToken = tok;
+            m_ingestEndpointBase = QStringLiteral("http://127.0.0.1:%1").arg(m_mcpPort);
             emit mcpStateChanged();
             pushUiContextToRust();
             showToast(QStringLiteral("MCP 服务已启动：%1").arg(m_mcpEndpoint),
@@ -548,6 +567,19 @@ void AiMcpController::handleRustEventOnGuiThread(const QString& eventType,
             }
         }
         refreshBatches();
+        const QJsonArray scopes = obj.value(QStringLiteral("scopes")).toArray();
+        for (const QJsonValue& sc : scopes) {
+            const QString s = sc.toString();
+            if (s == QStringLiteral("web_capture")) {
+                showToast(QStringLiteral("已通过浏览器扩展捕获新素材并自动入库"), QStringLiteral("ok"));
+            } else if (s == QStringLiteral("watch_inbox")) {
+                const QString rname = obj.value(QStringLiteral("ruleName")).toString(QStringLiteral("Watch Inbox"));
+                const int cnt = static_cast<int>(obj.value(QStringLiteral("assetIds")).toArray().size());
+                showToast(QStringLiteral("%1 自动入库 %2 张新素材").arg(rname).arg(cnt), QStringLiteral("ok"));
+            } else if (s == QStringLiteral("reference_packs")) {
+                refreshReferencePacks();
+            }
+        }
         return;
     }
 
@@ -555,6 +587,14 @@ void AiMcpController::handleRustEventOnGuiThread(const QString& eventType,
         m_pendingConfirm = obj.toVariantMap();
         m_confirmOpen = true;
         emit confirmChanged();
+        return;
+    }
+
+    if (eventType == QStringLiteral("agent.proposal_created")) {
+        const QString pid = obj.value(QStringLiteral("proposalId")).toString();
+        const QString title = obj.value(QStringLiteral("title")).toString(QStringLiteral("AI 批量整理提案"));
+        showToast(QStringLiteral("收到待审提案：%1").arg(title), QStringLiteral("info"));
+        openDiffPreview(pid);
         return;
     }
 

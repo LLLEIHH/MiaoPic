@@ -230,6 +230,24 @@ Item {
                     onClicked: barRoot.requestCompare(barRoot.selectedAssetIds)
                 }
                 MButton {
+                    visible: barRoot.count >= 2
+                    text: "合成叠放"; compact: true
+                    enabled: !LibraryController.readOnly
+                    onClicked: {
+                        AiMcpController.createStack(barRoot.selectedAssetIds)
+                        barRoot.requestClearSelection()
+                    }
+                }
+                MButton {
+                    visible: barRoot.count >= 1
+                    text: "打包参考包"; compact: true
+                    enabled: !LibraryController.readOnly
+                    onClicked: {
+                        AiMcpController.createReferencePackFromAssets(barRoot.selectedAssetIds)
+                        barRoot.requestClearSelection()
+                    }
+                }
+                MButton {
                     text: "批量导出"; compact: true
                     onClicked: barRoot.requestBatchExport(barRoot.selectedAssetIds)
                 }

@@ -36,7 +36,10 @@ Item {
         || host.trashConfirmOpen || host.folderDeleteConfirmOpen || host.folderDissolveConfirmOpen
         || folderActionModal.open || folderColorPickerModal.open || indexedFolderActionModal.open
         || LibraryController.lockConflictOpen || commandPalette.open
-        || pluginActionDialog.open || AiMcpController.confirmOpen || ctxOverlays.anyModalOpen
+        || pluginActionDialog.open || AiMcpController.confirmOpen || AiMcpController.stackDrawerOpen
+        || AiMcpController.diffPreviewOpen || AiMcpController.suggestedTagsModalOpen || AiMcpController.cullingModalOpen
+        || AiMcpController.referencePackModalOpen || AiMcpController.watchInboxModalOpen
+        || ctxOverlays.anyModalOpen
 
     signal clearGallerySelection()
     signal closeLightboxRequested()
@@ -84,6 +87,12 @@ Item {
     function dismissTopModal(): bool {
         // PluginActionDialog 必须位于 seqEscape 首位，确保插件弹窗优先关闭
         if (AiMcpController.confirmOpen) { AiMcpController.resolveConfirm(false); return true }
+        if (AiMcpController.diffPreviewOpen) { AiMcpController.setDiffPreviewOpen(false); return true }
+        if (AiMcpController.suggestedTagsModalOpen) { AiMcpController.setSuggestedTagsModalOpen(false); return true }
+        if (AiMcpController.cullingModalOpen) { AiMcpController.setCullingModalOpen(false); return true }
+        if (AiMcpController.referencePackModalOpen) { AiMcpController.setReferencePackModalOpen(false); return true }
+        if (AiMcpController.watchInboxModalOpen) { AiMcpController.setWatchInboxModalOpen(false); return true }
+        if (AiMcpController.stackDrawerOpen) { AiMcpController.closeStackDrawer(); return true }
         if (pluginActionDialog.open) { pluginActionDialog.open = false; return true }
         if (commandPalette.open) { commandPalette.closePalette(); return true }
         if (host.duplicateStudioOpen) { host.duplicateStudioOpen = false; return true }
@@ -330,6 +339,11 @@ Item {
                     if (act === "closeLightbox") { if (host.lightboxOpen) host.closeLightboxRequested(); return }
                     if (act === "shuffle") { if (host.lightboxOpen) host.closeLightboxRequested(); AppShellController.activePage = "gallery"; LibraryController.shuffleGallery() }
                     else if (act === "duplicates") host.duplicateStudioOpen = true
+                    else if (act === "culling") AiMcpController.setCullingModalOpen(true)
+                    else if (act === "suggestedTags") AiMcpController.setSuggestedTagsModalOpen(true)
+                    else if (act === "diffProposals") AiMcpController.openDiffPreview("")
+                    else if (act === "referencePacks") AiMcpController.openReferencePackModal("")
+                    else if (act === "watchInboxes") AiMcpController.setWatchInboxModalOpen(true)
                     else if (act === "insights") host.insightsModalOpen = true
                     else if (act === "batchExport") host.openBatchExport(host.selectedAssetIds)
                     else if (act === "toggleFilterBar") { if (host.lightboxOpen) host.closeLightboxRequested(); AppShellController.activePage = "gallery"; AppShellController.toggleFilterBar() }
@@ -373,5 +387,40 @@ Item {
         active: AiMcpController.confirmOpen
         z: 30
         sourceComponent: Component { AiConfirmModal {} }
+    }
+    ModalLoader {
+        active: AiMcpController.stackDrawerOpen
+        z: 28
+        sourceComponent: Component {
+            StackDrawerModal {
+                onRequestCompare: (ids) => host.openCompare(ids)
+                onRequestLocateAsset: (aid) => LibraryController.locateAssetInLibrary(aid)
+            }
+        }
+    }
+    ModalLoader {
+        active: AiMcpController.diffPreviewOpen
+        z: 32
+        sourceComponent: Component { AiDiffPreviewModal {} }
+    }
+    ModalLoader {
+        active: AiMcpController.suggestedTagsModalOpen
+        z: 29
+        sourceComponent: Component { AiSuggestedTagsModal {} }
+    }
+    ModalLoader {
+        active: AiMcpController.cullingModalOpen
+        z: 27
+        sourceComponent: Component { CullingStudioModal {} }
+    }
+    ModalLoader {
+        active: AiMcpController.referencePackModalOpen
+        z: 27
+        sourceComponent: Component { ReferencePackModal {} }
+    }
+    ModalLoader {
+        active: AiMcpController.watchInboxModalOpen
+        z: 27
+        sourceComponent: Component { WatchInboxModal {} }
     }
 }

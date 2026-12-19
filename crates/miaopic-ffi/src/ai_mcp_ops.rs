@@ -109,6 +109,12 @@ fn install_hooks() {
             &serde_json::to_value(notice).unwrap_or_else(|_| json!({})),
         );
     })));
+    MCP_STATE.set_proposal_hook(Some(Arc::new(|notice| {
+        emit_qt_event(
+            "agent.proposal_created",
+            &serde_json::to_value(notice).unwrap_or_else(|_| json!({})),
+        );
+    })));
     MCP_STATE.set_confirm_hook(Some(make_confirm_hook("mcp")));
 }
 
@@ -140,6 +146,7 @@ pub fn shutdown_mcp_server() {
     if let Some(mut srv) = guard.take() {
         srv.stop();
     }
+    crate::e4_ops::shutdown_watch_inboxes();
 }
 
 pub fn load_config_sync(config_dir: &Path) -> MiaoFfiResult {
@@ -153,10 +160,18 @@ pub fn load_config_sync(config_dir: &Path) -> MiaoFfiResult {
         Ok(t) => t,
         Err(e) => return MiaoFfiResult::from_core_error(&e),
     };
+    let ingest_token = match store.ensure_ingest_token() {
+        Ok(t) => t,
+        Err(e) => return MiaoFfiResult::from_core_error(&e),
+    };
+    MCP_STATE.set_ingest_token(Some(ingest_token.clone()));
     let (running, port, endpoint) = current_server_info();
+    let effective_port = if port > 0 { port } else { cfg.mcp.port };
     let payload = json!({
         "config": cfg,
         "mcpToken": token,
+        "ingestToken": ingest_token,
+        "ingestEndpointBase": format!("http://127.0.0.1:{effective_port}"),
         "mcpRunning": running,
         "mcpPort": port,
         "mcpEndpoint": endpoint,
@@ -215,6 +230,9 @@ pub fn start_mcp_server_sync(
         Ok(t) => t,
         Err(e) => return MiaoFfiResult::from_core_error(&e),
     };
+    if let Ok(ingest_tok) = store.ensure_ingest_token() {
+        MCP_STATE.set_ingest_token(Some(ingest_tok));
+    }
 
     if let Some(func) = event_cb {
         let mut target = MCP_EVENT_TARGET.write().unwrap_or_else(|p| p.into_inner());
@@ -301,6 +319,25 @@ pub fn rotate_mcp_token_sync(config_dir: &Path) -> MiaoFfiResult {
         "running": running,
         "port": port,
         "endpoint": endpoint,
+    }))
+}
+
+pub fn rotate_ingest_token_sync(config_dir: &Path) -> MiaoFfiResult {
+    let store = AiConfigStore::in_dir(config_dir);
+    let fresh = match store.rotate_ingest_token() {
+        Ok(t) => t,
+        Err(e) => return MiaoFfiResult::from_core_error(&e),
+    };
+    MCP_STATE.set_ingest_token(Some(fresh.clone()));
+    let (_running, port, _ep) = current_server_info();
+    let effective_port = if port > 0 {
+        port
+    } else {
+        store.load().map(|c| c.mcp.port).unwrap_or(47821)
+    };
+    ok_json(&json!({
+        "ingestToken": fresh,
+        "ingestEndpointBase": format!("http://127.0.0.1:{effective_port}"),
     }))
 }
 

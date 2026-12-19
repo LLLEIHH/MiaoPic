@@ -32,6 +32,8 @@ ColumnLayout {
     Component.onCompleted: {
         AiMcpController.loadConfig()
         AiMcpController.refreshBatches()
+        AiMcpController.refreshProposals("pending")
+        AiMcpController.refreshSuggestedTags("pending")
     }
 
     // 1. 本地 Streamable HTTP MCP Server 启停与状态
@@ -167,6 +169,124 @@ ColumnLayout {
                         variant: "default"
                         active: mcpTab.permBool("generateExport", false)
                         onClicked: mcpTab.togglePerm("generateExport", !mcpTab.permBool("generateExport", false))
+                    }
+                }
+            }
+        ]
+    }
+
+    // 3b. E3 审批策略与受控治理工作台（严格先审后改 vs 高效信任模式 + 建议标签池 + 废片选优）
+    MSettingsRow {
+        title: "MCP 写入审批策略"
+        description: AiMcpController.mcpApprovalMode === "trust"
+            ? "高效信任模式：小批量直写并记录审计批次（可一键撤销），大批量仍弹确认"
+            : "严格先审后改（推荐）：外部 MCP 修改元数据/目录一律生成 Diff 提案，在桌面端逐项勾选确认后落盘"
+
+        MOptionChipsRow {
+            model: [
+                { id: "strict_diff", label: "严格先审后改" },
+                { id: "trust", label: "高效信任模式" }
+            ]
+            currentValue: AiMcpController.mcpApprovalMode
+            onSelected: (v) => AiMcpController.setMcpApprovalMode(String(v))
+        }
+
+        footer: [
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 6
+
+                MButton {
+                    text: "待审 Diff 提案" + (AiMcpController.pendingProposalCount > 0 ? (" (" + AiMcpController.pendingProposalCount + ")") : "")
+                    compact: true
+                    variant: AiMcpController.pendingProposalCount > 0 ? "primary" : "default"
+                    enabled: LibraryController.libraryOpen
+                    onClicked: AiMcpController.openDiffPreview("")
+                }
+                MButton {
+                    text: "建议新标签池" + (AiMcpController.suggestedTagCount > 0 ? (" (" + AiMcpController.suggestedTagCount + ")") : "")
+                    compact: true
+                    variant: AiMcpController.suggestedTagCount > 0 ? "primary" : "default"
+                    enabled: LibraryController.libraryOpen
+                    onClicked: AiMcpController.setSuggestedTagsModalOpen(true)
+                }
+                MButton {
+                    text: "近似废片选优"
+                    compact: true
+                    enabled: LibraryController.libraryOpen
+                    onClicked: AiMcpController.setCullingModalOpen(true)
+                }
+                MButton {
+                    text: "多模态参考包"
+                    compact: true
+                    enabled: LibraryController.libraryOpen
+                    onClicked: AiMcpController.openReferencePackModal("")
+                }
+                MButton {
+                    text: "Watch Inbox"
+                    compact: true
+                    enabled: LibraryController.libraryOpen
+                    onClicked: AiMcpController.setWatchInboxModalOpen(true)
+                }
+            }
+        ]
+    }
+
+    // 3c. E4 浏览器扩展采集配对（独立低权 Ingest Token，与 MCP 高权令牌严格隔离）
+    MSettingsRow {
+        title: "浏览器灵感捕获（Chrome / Edge MV3）"
+        description: "使用独立采集令牌将 Midjourney / 即梦 / 可灵及网页参考图一键存入本库（目录：v3/extensions/browser-capture）"
+
+        RowLayout {
+            spacing: 6
+            MButton {
+                text: "复制采集地址"
+                compact: true
+                onClicked: AiMcpController.copyIngestEndpoint()
+            }
+            MButton {
+                text: "复制采集令牌"
+                variant: "primary"
+                compact: true
+                onClicked: AiMcpController.copyIngestToken()
+            }
+            MButton {
+                text: "重置采集令牌"
+                compact: true
+                onClicked: AiMcpController.rotateIngestToken()
+            }
+        }
+
+        footer: [
+            Rectangle {
+                Layout.fillWidth: true
+                implicitHeight: ingCol.implicitHeight + 12
+                radius: Theme.radiusXs
+                color: Theme.isDark ? "#18FFFFFF" : "#100F172A"
+                border.width: 1
+                border.color: Theme.isDark ? "#22FFFFFF" : "#1D0F172A"
+
+                ColumnLayout {
+                    id: ingCol
+                    anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 10; rightMargin: 10 }
+                    spacing: 2
+                    MText {
+                        Layout.fillWidth: true
+                        text: "Capture API: " + AiMcpController.ingestEndpointBase + "/ingest/web-capture"
+                        fontFamily: Theme.fontMono
+                        fontSize: Theme.fontSizeXs
+                        color: Theme.textEmphasis
+                        elideRight: true
+                    }
+                    MText {
+                        Layout.fillWidth: true
+                        text: "Ingest Token: " + (AiMcpController.ingestToken.length > 14
+                            ? (AiMcpController.ingestToken.slice(0, 12) + "••••••••" + AiMcpController.ingestToken.slice(-4))
+                            : "尚未生成")
+                        fontFamily: Theme.fontMono
+                        fontSize: Theme.fontSizeXs
+                        color: Theme.textMuted
+                        elideRight: true
                     }
                 }
             }

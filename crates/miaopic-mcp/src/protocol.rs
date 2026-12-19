@@ -9,8 +9,8 @@ use parking_lot::RwLock;
 use serde_json::{json, Value};
 
 use miaopic_core::agent_tools::{
-    execute_tool, list_tool_specs, ConfirmCallback, MutationNotice, PermissionConfig, ToolContext,
-    UiContextSnapshot,
+    execute_tool, list_tool_specs, ConfirmCallback, MutationNotice, PermissionConfig,
+    ProposalNotice, ToolContext, UiContextSnapshot,
 };
 use miaopic_core::db::ai_audit::ActionSource;
 
@@ -21,28 +21,42 @@ pub const MCP_SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 当 MCP 写操作修改素材库或白板时触发的回调（供桌面端实时刷新 Qt 界面）。
 pub type MutationCallback = Arc<dyn Fn(&MutationNotice) + Send + Sync>;
 
+/// 当 MCP/AI 创建 Diff 预览提案时触发的回调（推送 `agent.proposal_created` 唤醒桌面审批弹窗）。
+pub type ProposalCallback = Arc<dyn Fn(&ProposalNotice) + Send + Sync>;
+
 /// MCP 服务端运行状态（桌面端与 headless 模式共用）。
 pub struct McpRuntimeState {
     pub db_path: RwLock<Option<PathBuf>>,
+    pub config_dir: RwLock<Option<PathBuf>>,
     pub read_only: RwLock<bool>,
     pub permissions: RwLock<PermissionConfig>,
     pub ui_context: RwLock<UiContextSnapshot>,
     pub source: ActionSource,
     pub confirm_hook: RwLock<Option<ConfirmCallback>>,
     pub mutation_hook: RwLock<Option<MutationCallback>>,
+    pub proposal_hook: RwLock<Option<ProposalCallback>>,
+    /// 浏览器采集专用 Ingest Token（独立于 MCP 高权令牌，仅限 `/ingest/web-capture`）。
+    pub ingest_token: RwLock<Option<String>>,
 }
 
 impl McpRuntimeState {
     pub fn new(source: ActionSource) -> Self {
         Self {
             db_path: RwLock::new(None),
+            config_dir: RwLock::new(None),
             read_only: RwLock::new(false),
             permissions: RwLock::new(PermissionConfig::default()),
             ui_context: RwLock::new(UiContextSnapshot::default()),
             source,
             confirm_hook: RwLock::new(None),
             mutation_hook: RwLock::new(None),
+            proposal_hook: RwLock::new(None),
+            ingest_token: RwLock::new(None),
         }
+    }
+
+    pub fn set_config_dir(&self, dir: Option<PathBuf>) {
+        *self.config_dir.write() = dir;
     }
 
     pub fn set_library(&self, db_path: Option<PathBuf>, read_only: bool) {
@@ -64,6 +78,14 @@ impl McpRuntimeState {
 
     pub fn set_mutation_hook(&self, hook: Option<MutationCallback>) {
         *self.mutation_hook.write() = hook;
+    }
+
+    pub fn set_proposal_hook(&self, hook: Option<ProposalCallback>) {
+        *self.proposal_hook.write() = hook;
+    }
+
+    pub fn set_ingest_token(&self, token: Option<String>) {
+        *self.ingest_token.write() = token;
     }
 }
 
@@ -111,7 +133,7 @@ pub fn handle_jsonrpc_frame(
         "ping" => Some(jsonrpc_ok(req_id, json!({}))),
         "tools/list" => {
             let perms = state.permissions.read().clone();
-            let tools: Vec<Value> = list_tool_specs()
+            let mut tools: Vec<Value> = list_tool_specs()
                 .into_iter()
                 .map(|t| {
                     let allowed = perms.allows(t.tier);
@@ -127,6 +149,28 @@ pub fn handle_jsonrpc_frame(
                     })
                 })
                 .collect();
+            tools.push(json!({
+                "name": "get_local_ai_status",
+                "description": "获取本机 GPU/显存礼仪状态、硬件自动推荐模型档位（Lite/Pro）、本地推理 Sidecar 运行状态与双轨向量索引覆盖率。",
+                "inputSchema": { "type": "object", "properties": {} }
+            }));
+            tools.push(json!({
+                "name": "search_visual_crop",
+                "description": "对指定素材按归一化局部裁剪框 (x, y, w, h) 进行本地多模态视觉特征匹配，查找相似构图、材质或光影素材。",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["assetId"],
+                    "properties": {
+                        "assetId": { "type": "string", "description": "源素材 ID" },
+                        "x": { "type": "number", "description": "裁剪框左上角归一化 X (0..1)", "default": 0.0 },
+                        "y": { "type": "number", "description": "裁剪框左上角归一化 Y (0..1)", "default": 0.0 },
+                        "w": { "type": "number", "description": "裁剪框归一化宽度 (0.01..1)", "default": 1.0 },
+                        "h": { "type": "number", "description": "裁剪框归一化高度 (0.01..1)", "default": 1.0 },
+                        "omniQuery": { "type": "string", "description": "可选叠加的 Omni-Bar 结构化过滤指令" },
+                        "limit": { "type": "integer", "description": "返回最大条数 (1..100)", "default": 20 }
+                    }
+                }
+            }));
             Some(jsonrpc_ok(req_id, json!({ "tools": tools })))
         }
         "tools/call" => Some(handle_tools_call(state, client_name, req_id, &params)),
@@ -161,6 +205,11 @@ pub fn handle_jsonrpc_frame(
                     {
                         "uriTemplate": "miaopic://board/{board_id}",
                         "name": "Moodboard 白板节点场景图",
+                        "mimeType": "application/json"
+                    },
+                    {
+                        "uriTemplate": "miaopic://reference-pack/{pack_id}",
+                        "name": "多模态参考包 ReferencePack（含角色、权重与 Prompt 模板）",
                         "mimeType": "application/json"
                     }
                 ]
@@ -215,6 +264,86 @@ fn handle_tools_call(
     let ui_context = state.ui_context.read().clone();
     let confirm_hook = state.confirm_hook.read().clone();
     let mutation_hook = state.mutation_hook.read().clone();
+    let proposal_hook = state.proposal_hook.read().clone();
+
+    // E2 扩展只读工具：本地多模态状态查询 & 局部框选视觉搜图
+    if matches!(name, "get_local_ai_status" | "search_visual_crop") {
+        if !permissions.read {
+            return jsonrpc_ok(
+                req_id,
+                json!({
+                    "content": [{ "type": "text", "text": "当前未授权 Read 权限" }],
+                    "isError": true
+                }),
+            );
+        }
+        let cfg_dir = state
+            .config_dir
+            .read()
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("miaopic-ai-cfg"));
+        let store = miaopic_ai::AiConfigStore::in_dir(&cfg_dir);
+        let res_val = if name == "get_local_ai_status" {
+            let local_cfg = store.load().map(|c| c.local_ai).unwrap_or_default();
+            let hw = miaopic_ai::probe_hardware(&local_cfg);
+            let guard = miaopic_ai::evaluate_guard_policy(&local_cfg, &hw, false);
+            let worker = miaopic_ai::worker_status(&local_cfg);
+            let packs = miaopic_ai::list_model_packs(&local_cfg, &hw);
+            let vector_stats = db_path.as_deref().and_then(|p| {
+                miaopic_core::db::pool::with_ro(p, |db| {
+                    miaopic_core::db::embeddings::multi_track_stats(db.conn(), None, None)
+                })
+                .ok()
+            });
+            Ok(json!({
+                "hardware": hw,
+                "guardDecision": guard,
+                "worker": worker,
+                "modelPacks": packs,
+                "vectorStats": vector_stats,
+            }))
+        } else {
+            let Some(dbp) = db_path.as_deref() else {
+                return jsonrpc_ok(
+                    req_id,
+                    json!({
+                        "content": [{ "type": "text", "text": "当前尚未打开素材库" }],
+                        "isError": true
+                    }),
+                );
+            };
+            let asset_id = args.get("assetId").and_then(Value::as_str).unwrap_or("");
+            let crop = miaopic_core::media::NormalizedCropRect {
+                x: args.get("x").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                y: args.get("y").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                w: args.get("w").and_then(Value::as_f64).unwrap_or(1.0) as f32,
+                h: args.get("h").and_then(Value::as_f64).unwrap_or(1.0) as f32,
+            };
+            let omni = args.get("omniQuery").and_then(Value::as_str);
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+            miaopic_ai::search_by_crop(&store, dbp, asset_id, crop, omni, None, limit)
+                .map(|r| serde_json::to_value(r).unwrap_or_else(|_| json!({})))
+        };
+        return match res_val {
+            Ok(data) => jsonrpc_ok(
+                req_id,
+                json!({
+                    "content": [{
+                        "type": "text",
+                        "text": serde_json::to_string_pretty(&data).unwrap_or_else(|_| "{}".into())
+                    }],
+                    "isError": false
+                }),
+            ),
+            Err(err) => jsonrpc_ok(
+                req_id,
+                json!({
+                    "content": [{ "type": "text", "text": err.to_string() }],
+                    "isError": true
+                }),
+            ),
+        };
+    }
 
     let ctx = ToolContext {
         db_path: db_path.as_deref(),
@@ -230,6 +359,9 @@ fn handle_tools_call(
         Ok(out) => {
             if let (Some(notice), Some(hook)) = (&out.mutation, &mutation_hook) {
                 hook(notice);
+            }
+            if let (Some(prop_notice), Some(hook)) = (&out.proposal, &proposal_hook) {
+                hook(prop_notice);
             }
             let mut content = vec![json!({
                 "type": "text",
@@ -273,6 +405,8 @@ fn handle_resources_read(
         ("get_asset_details", json!({ "assetIds": [aid] }))
     } else if let Some(bid) = uri.strip_prefix("miaopic://board/") {
         ("get_board_contents", json!({ "boardId": bid }))
+    } else if let Some(pid) = uri.strip_prefix("miaopic://reference-pack/") {
+        ("get_reference_pack", json!({ "packId": pid }))
     } else {
         return jsonrpc_error(req_id, -32602, &format!("未知 Resource URI: {uri}"));
     };

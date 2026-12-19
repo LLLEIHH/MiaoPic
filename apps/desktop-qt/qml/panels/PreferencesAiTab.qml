@@ -52,6 +52,17 @@ ColumnLayout {
         }
     }
 
+    // 0. E2 本地多模态视觉推理 Sidecar、硬件自动档位推荐、两档按需模型包与显存礼仪
+    PreferencesLocalAiSection {
+        Layout.fillWidth: true
+    }
+
+    Rectangle {
+        Layout.fillWidth: true
+        implicitHeight: 1
+        color: Theme.borderSubtle
+    }
+
     // 1. 模型服务商选择与新增
     MSettingsRow {
         title: "AI 模型服务商"

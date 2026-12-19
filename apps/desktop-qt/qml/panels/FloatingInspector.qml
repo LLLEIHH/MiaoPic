@@ -330,6 +330,14 @@ Item {
             TagEditor { visible: inspectorRoot.hasDetail; assetId: inspectorRoot.detailId; tags: inspectorRoot.detailTags; readOnly: LibraryController.readOnly }
             NoteEditor { visible: inspectorRoot.hasDetail; assetId: inspectorRoot.detailId; noteText: inspectorRoot.hasDetail && inspectorRoot.detail.note ? String(inspectorRoot.detail.note) : ""; readOnly: LibraryController.readOnly }
             Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.borderSubtle }
+            InspectorAiMetaPanel {
+                visible: inspectorRoot.hasDetail
+                assetId: inspectorRoot.detailId
+                aiMeta: inspectorRoot.hasDetail ? inspectorRoot.detail.aiMeta : null
+                stackInfo: inspectorRoot.hasDetail ? inspectorRoot.detail.stack : null
+                readOnly: LibraryController.readOnly
+            }
+            Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.borderSubtle }
             InspectorPluginPanel { visible: inspectorRoot.hasDetail; assetId: inspectorRoot.detailId; assetExt: inspectorRoot.hasDetail && inspectorRoot.detail.ext ? String(inspectorRoot.detail.ext) : ""; readOnly: LibraryController.readOnly }
             Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.borderSubtle }
 

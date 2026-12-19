@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-/// 指令字段（内置 10 个原生字段）。
+/// 指令字段（内置 14 个原生字段）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Field {
     Width,
@@ -17,6 +17,10 @@ pub enum Field {
     Color,
     Date,
     Hdr,
+    Model,
+    Lora,
+    Provenance,
+    Ocr,
 }
 
 impl Field {
@@ -32,6 +36,10 @@ impl Field {
             Field::Color => (Some('C'), "C", "主色调"),
             Field::Date => (Some('D'), "D", "日期"),
             Field::Hdr => (None, "HDR", "HDR"),
+            Field::Model => (None, "MODEL", "AI 模型"),
+            Field::Lora => (None, "LORA", "LoRA"),
+            Field::Provenance => (None, "SRC", "来源"),
+            Field::Ocr => (None, "OCR", "图内文字"),
         }
     }
 
@@ -51,10 +59,22 @@ impl Field {
         }
     }
 
-    /// 从序列化字符串名还原字段（支持多字符 `HDR` 与单字符字段）。
+    /// 从序列化字符串名还原字段（支持多字符 `HDR`/`MODEL`/`LORA`/`SRC`/`OCR` 与单字符字段）。
     pub fn from_name(s: &str) -> Option<Self> {
         if s.eq_ignore_ascii_case("HDR") {
             return Some(Field::Hdr);
+        }
+        if s.eq_ignore_ascii_case("MODEL") {
+            return Some(Field::Model);
+        }
+        if s.eq_ignore_ascii_case("LORA") {
+            return Some(Field::Lora);
+        }
+        if s.eq_ignore_ascii_case("SRC") {
+            return Some(Field::Provenance);
+        }
+        if s.eq_ignore_ascii_case("OCR") {
+            return Some(Field::Ocr);
         }
         let mut chars = s.chars();
         let first = chars.next()?;

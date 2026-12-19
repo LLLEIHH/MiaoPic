@@ -255,6 +255,11 @@ Item {
             onTriggered: BoardController.fitFrameToContent(ctxRoot.primaryId, 24.0)
         }
         MContextMenuItem {
+            enabled: ctxRoot.canWrite && ctxRoot.frameChildCount > 0
+            text: "同步/打包为参考包"
+            onTriggered: AiMcpController.syncReferencePackFromBoardFrame(BoardController.boardId, ctxRoot.primaryId)
+        }
+        MContextMenuItem {
             enabled: ctxRoot.canWrite
             text: "解散小画板"
             shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardUngroupFrame)

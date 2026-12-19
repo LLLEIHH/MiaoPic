@@ -110,6 +110,7 @@ impl Db {
         super::fts::rebuild_index(self.conn())?;
         crate::board::fts::rebuild_board_fts(self.conn())?;
         crate::color::index::invalidate_conn(self.conn());
+        crate::vector::index::invalidate_conn(self.conn());
         Ok(())
     }
 
@@ -151,6 +152,7 @@ impl Db {
             let _ = conn.execute_batch("PRAGMA optimize;");
         }
         crate::color::index::forget_conn(conn);
+        crate::vector::index::forget_conn(conn);
     }
 
     /// 立即关闭连接（消费 self）。

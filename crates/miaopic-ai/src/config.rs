@@ -13,6 +13,8 @@ use crate::secrets::{generate_secure_token, SecretStore};
 
 pub const AI_CONFIG_FILE_NAME: &str = "ai-providers.json";
 pub const MCP_TOKEN_SECRET_KEY: &str = "mcp:bearer_token";
+/// 浏览器扩展专用采集令牌（与 MCP 高权令牌严格隔离，仅限 `/ingest/web-capture` 入库）。
+pub const INGEST_TOKEN_SECRET_KEY: &str = "ingest:bearer_token";
 
 /// 支持的 AI 协议适配器类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +143,96 @@ pub struct ExternalMcpServerConfig {
     pub has_auth_token: bool,
 }
 
+/// 本地推理 Sidecar、两档模型包与 GPU/显存礼仪调度配置（E2）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalAiConfig {
+    /// 是否启用本地多模态视觉检索与本地 OCR Sidecar
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 活动模型档位：`"auto"`（跟随硬件自动推荐）| `"lite"` | `"pro"`
+    #[serde(default = "default_auto_str")]
+    pub active_tier: String,
+    /// 推理后端：`"auto"` | `"directml"` | `"cpu"`
+    #[serde(default = "default_auto_str")]
+    pub execution_backend: String,
+    /// 推理子进程空闲自动退出秒数（默认 30 秒，退出后 OS 100% 归还 VRAM）
+    #[serde(default = "default_idle_unload_secs")]
+    pub idle_unload_secs: u32,
+    /// 显存占用上限阈值（百分比，默认 75%，超过则后台让步）
+    #[serde(default = "default_vram_limit_percent")]
+    pub vram_limit_percent: u8,
+    /// 前台运行 PS / Blender / AE / ComfyUI 等图形软件时自动让步
+    #[serde(default = "default_true")]
+    pub yield_on_foreground_apps: bool,
+    /// 触发让步时是否自动降级到低优先级 CPU 续跑（关闭则暂停等待资源空闲）
+    #[serde(default = "default_true")]
+    pub fallback_to_cpu_on_yield: bool,
+    /// 前台让步进程白名单（不区分大小写）
+    #[serde(default = "default_yield_whitelist")]
+    pub yield_process_whitelist: Vec<String>,
+    /// 自定义模型存放目录（留空默认 `%LOCALAPPDATA%/MiaoPic/models`）
+    #[serde(default)]
+    pub models_dir: String,
+    /// 模型包下载镜像前缀（可切换如 `https://hf-mirror.com`）
+    #[serde(default = "default_mirror_base_url")]
+    pub mirror_base_url: String,
+}
+
+fn default_auto_str() -> String {
+    "auto".into()
+}
+
+fn default_idle_unload_secs() -> u32 {
+    30
+}
+
+fn default_vram_limit_percent() -> u8 {
+    75
+}
+
+fn default_mirror_base_url() -> String {
+    "https://huggingface.co".into()
+}
+
+pub fn default_yield_whitelist() -> Vec<String> {
+    [
+        "Photoshop.exe",
+        "blender.exe",
+        "AfterFX.exe",
+        "Adobe Premiere Pro.exe",
+        "Premiere.exe",
+        "UnrealEditor.exe",
+        "Cinema 4D.exe",
+        "3dsmax.exe",
+        "maya.exe",
+        "Lightroom.exe",
+        "Resolve.exe",
+        "Substance 3D Painter.exe",
+        "ComfyUI.exe",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect()
+}
+
+impl Default for LocalAiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            active_tier: default_auto_str(),
+            execution_backend: default_auto_str(),
+            idle_unload_secs: default_idle_unload_secs(),
+            vram_limit_percent: default_vram_limit_percent(),
+            yield_on_foreground_apps: true,
+            fallback_to_cpu_on_yield: true,
+            yield_process_whitelist: default_yield_whitelist(),
+            models_dir: String::new(),
+            mirror_base_url: default_mirror_base_url(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiGlobalConfig {
@@ -156,6 +248,8 @@ pub struct AiGlobalConfig {
     pub mcp: McpServerConfig,
     #[serde(default)]
     pub external_mcp_servers: Vec<ExternalMcpServerConfig>,
+    #[serde(default)]
+    pub local_ai: LocalAiConfig,
 }
 
 fn default_schema_ver() -> u32 {
@@ -230,6 +324,7 @@ impl Default for AiGlobalConfig {
             limits: AiLimitsConfig::default(),
             mcp: McpServerConfig::default(),
             external_mcp_servers: Vec::new(),
+            local_ai: LocalAiConfig::default(),
         }
     }
 }
@@ -328,6 +423,26 @@ impl AiConfigStore {
     pub fn rotate_mcp_token(&self) -> MiaoResult<String> {
         let fresh = generate_secure_token("mp_mcp_");
         self.secrets().set(MCP_TOKEN_SECRET_KEY, &fresh)?;
+        Ok(fresh)
+    }
+
+    /// 确保存在浏览器采集专用 Ingest Token（独立于 MCP 令牌，仅限入库权限）。
+    pub fn ensure_ingest_token(&self) -> MiaoResult<String> {
+        let sec = self.secrets();
+        if let Some(tok) = sec.get(INGEST_TOKEN_SECRET_KEY)? {
+            if !tok.trim().is_empty() {
+                return Ok(tok);
+            }
+        }
+        let fresh = generate_secure_token("mp_ing_");
+        sec.set(INGEST_TOKEN_SECRET_KEY, &fresh)?;
+        Ok(fresh)
+    }
+
+    /// 重新轮换浏览器采集专用 Ingest Token。
+    pub fn rotate_ingest_token(&self) -> MiaoResult<String> {
+        let fresh = generate_secure_token("mp_ing_");
+        self.secrets().set(INGEST_TOKEN_SECRET_KEY, &fresh)?;
         Ok(fresh)
     }
 }
