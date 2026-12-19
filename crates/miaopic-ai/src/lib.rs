@@ -38,8 +38,9 @@ pub use image_gen::{
 };
 pub use local_models::{
     catalog_file_specs, custom_file_specs, download_model_pack, ensure_onnx_runtime,
-    import_local_model_dir, list_model_packs, normalize_tier, resolve_download_url,
-    resolve_models_dir, uninstall_model_pack, ModelFileSpec, ModelPackStatus,
+    import_local_model_dir, list_model_packs, normalize_tier, resolve_active_visual_model_key,
+    resolve_download_url, resolve_models_dir, uninstall_model_pack, ModelFileSpec,
+    ModelPackStatus,
 };
 pub use local_worker::{
     embed_image_path, embed_image_png_bytes, embed_text_local, locate_worker_binary,

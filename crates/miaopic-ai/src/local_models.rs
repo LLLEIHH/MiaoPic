@@ -118,6 +118,25 @@ pub fn normalize_tier(tier: &str) -> &'static str {
     }
 }
 
+/// 计算当前生效档位与磁盘权重对应的真实视觉 `modelKey`（与 `miaopic-ai-worker` 严格一致）。
+pub fn resolve_active_visual_model_key(cfg: &LocalAiConfig, hw: &HardwareProfile) -> String {
+    let tier = resolve_effective_tier(cfg, hw);
+    let root = resolve_models_dir(cfg);
+    let tier_dir = root.join(&tier);
+    let has_ort = root.join("runtime").join("onnxruntime.dll").is_file()
+        || tier_dir.join("onnxruntime.dll").is_file();
+    let has_vision = tier_dir.join("vision.onnx").is_file();
+    if has_ort && has_vision {
+        match tier.as_str() {
+            "pro" => "local:siglip2-pro".to_string(),
+            "custom" => "local:custom".to_string(),
+            _ => "local:siglip2-base-lite".to_string(),
+        }
+    } else {
+        "local:builtin-visual-v1".to_string()
+    }
+}
+
 /// 返回内建两档模型包清单（SigLIP2 + PP-OCRv5，全部 Apache-2.0，均已验证真实文件与体积）。
 pub fn catalog_file_specs(tier: &str) -> Vec<ModelFileSpec> {
     if tier.eq_ignore_ascii_case("pro") {

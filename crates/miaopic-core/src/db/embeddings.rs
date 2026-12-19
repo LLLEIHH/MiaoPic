@@ -333,13 +333,25 @@ pub fn embedding_stats(
 }
 
 /// 查询指定轨道中尚未为 `model_key` 建索引或文件内容已变更的素材 ID（支持断点续跑与切换档位增量隔离）。
+/// `limit == 0` 表示不截断、返回全库所有待索引素材。
 pub fn list_stale_or_unindexed_assets_for_track(
     conn: &Connection,
     track: EmbeddingTrack,
     model_key: &str,
     limit: usize,
 ) -> MiaoResult<Vec<String>> {
-    let cap = limit.clamp(1, 5000) as i64;
+    if limit == 0 {
+        let mut stmt = conn.prepare(
+            "SELECT a.id FROM assets a
+             LEFT JOIN asset_embeddings_v2 e ON e.asset_id = a.id AND e.track = ?1
+             WHERE a.is_trashed = 0 AND a.is_offline = 0
+               AND (e.asset_id IS NULL OR e.model_key != ?2 OR e.source_hash != a.file_hash)
+             ORDER BY a.imported_at DESC, a.id ASC",
+        )?;
+        let rows = stmt.query_map(params![track.as_str(), model_key], |r| r.get::<_, String>(0))?;
+        return Ok(rows.collect::<Result<Vec<_>, _>>()?);
+    }
+    let cap = limit.min(1_000_000) as i64;
     let mut stmt = conn.prepare(
         "SELECT a.id FROM assets a
          LEFT JOIN asset_embeddings_v2 e ON e.asset_id = a.id AND e.track = ?1
@@ -461,5 +473,24 @@ mod tests {
         assert_eq!(hits[0].asset_id, "a1");
         assert_eq!(hits[1].asset_id, "a2");
         assert!(hits[0].score > hits[1].score);
+
+        // limit == 0 返回全库待建索引素材，且严格跳过已命中同 model_key + file_hash 的素材
+        let stale_all = list_stale_or_unindexed_assets_for_track(
+            db.conn(),
+            EmbeddingTrack::Visual,
+            "local:siglip-base-lite",
+            0,
+        )
+        .unwrap();
+        assert_eq!(stale_all.len(), 2);
+        assert!(!stale_all.contains(&"a1".to_string()));
+        let stale_one = list_stale_or_unindexed_assets_for_track(
+            db.conn(),
+            EmbeddingTrack::Visual,
+            "local:siglip-base-lite",
+            1,
+        )
+        .unwrap();
+        assert_eq!(stale_one.len(), 1);
     }
 }

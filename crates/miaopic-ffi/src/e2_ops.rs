@@ -33,11 +33,16 @@ pub fn e2_status_sync(config_dir: &Path, db_path: Option<&Path>) -> MiaoFfiResul
     let packs = list_model_packs(local_cfg, &hw);
 
     let vector_stats = if let Some(dbp) = db_path {
+        let preferred_visual = miaopic_ai::resolve_active_visual_model_key(local_cfg, &hw);
         let preferred_text = resolve_slot(&store, "embedding")
             .ok()
             .map(|(p, _, m, _)| format!("{}:{}", p.id, m));
         pool::with_ro(dbp, |db| {
-            embeddings::multi_track_stats(db.conn(), None, preferred_text.as_deref())
+            embeddings::multi_track_stats(
+                db.conn(),
+                Some(preferred_visual.as_str()),
+                preferred_text.as_deref(),
+            )
         })
         .ok()
     } else {

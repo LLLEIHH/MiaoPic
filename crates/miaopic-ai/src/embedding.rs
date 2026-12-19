@@ -27,7 +27,7 @@ use crate::local_worker::{
     embed_image_png_bytes, embed_text_local, ocr_image_path, stop_local_worker_now,
 };
 use crate::vision::resolve_slot;
-use crate::vram_guard::{evaluate_guard_policy, probe_hardware, resolve_effective_tier};
+use crate::vram_guard::{evaluate_guard_policy, probe_hardware};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -243,7 +243,7 @@ where
                 db.conn(),
                 EmbeddingTrack::Text,
                 &model_key,
-                2000,
+                0,
             )
         })?
     };
@@ -338,12 +338,7 @@ where
         });
     }
 
-    let tier = resolve_effective_tier(&cfg, &hw);
-    let expected_mk = if tier == "pro" {
-        "local:builtin-visual-pro"
-    } else {
-        "local:builtin-visual-lite"
-    };
+    let expected_mk = crate::local_models::resolve_active_visual_model_key(&cfg, &hw);
 
     let targets: Vec<String> = if let Some(ids) = target_asset_ids.filter(|s| !s.is_empty()) {
         ids.to_vec()
@@ -352,15 +347,15 @@ where
             embeddings::list_stale_or_unindexed_assets_for_track(
                 db.conn(),
                 EmbeddingTrack::Visual,
-                expected_mk,
-                2000,
+                &expected_mk,
+                0,
             )
         })?
     };
 
     let mut report = SemanticBuildReport {
         track: "visual".into(),
-        model_key: expected_mk.into(),
+        model_key: expected_mk,
         engine: String::new(),
         total_candidates: targets.len(),
         indexed: 0,
@@ -464,8 +459,7 @@ where
                  LEFT JOIN asset_ai_metadata m ON m.asset_id = a.id
                  WHERE a.is_trashed = 0 AND a.is_offline = 0
                    AND (m.asset_id IS NULL OR m.ocr_text = '')
-                 ORDER BY a.imported_at DESC
-                 LIMIT 500",
+                 ORDER BY a.imported_at DESC, a.id ASC",
             )?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             Ok(rows.collect::<Result<Vec<_>, _>>()?)
