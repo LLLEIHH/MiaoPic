@@ -168,7 +168,7 @@ Item {
         if (LibraryController.searchActive) {
             if (LibraryController.searchError.length > 0) return "搜索语法错误：" + LibraryController.searchError
             const scope = LibraryController.searchScopeLabel.length > 0 ? LibraryController.searchScopeLabel : "当前范围"
-            const prefix = LibraryController.activeSection === "smart" ? "智能集合" : "搜索结果"
+            const prefix = LibraryController.activeSection === "smart" ? "智能文件夹" : "搜索结果"
             const issueTip = LibraryController.searchIssues.length > 0 ? (" · 已忽略：" + LibraryController.searchIssues.join("；")) : ""
             return prefix + " · " + scope + " · " + LibraryController.searchTotal + " 项" + issueTip + truncTip
         }
@@ -356,7 +356,7 @@ Item {
                     compact: true; variant: "ghost"
                     onClicked: LibraryController.loadMoreAssets()
                 }
-                MButton { visible: LibraryController.searchActive && LibraryController.activeSection !== "smart" && LibraryController.searchError.length === 0 && !LibraryController.readOnly; text: "✦ 存为智能集合"; compact: true; variant: "ghost"; onClicked: galleryRoot.requestSaveSmartFolder(LibraryController.activeSearchQuery) }
+                MButton { visible: LibraryController.searchActive && LibraryController.activeSection !== "smart" && LibraryController.searchError.length === 0 && !LibraryController.readOnly; text: "✦ 存为智能文件夹"; compact: true; variant: "ghost"; onClicked: galleryRoot.requestSaveSmartFolder(LibraryController.activeSearchQuery) }
                 MButton {
                     visible: LibraryController.similarActive
                     text: LibraryController.similarMode === "visual-text" ? "清除视觉搜图"

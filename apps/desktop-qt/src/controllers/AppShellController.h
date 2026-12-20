@@ -179,6 +179,7 @@ public:
     // Windows 无边框窗口操作与热区同步
     Q_INVOKABLE void minimizeWindow() { if (m_window) m_window->showMinimized(); }
     Q_INVOKABLE void toggleMaximizeWindow();
+    Q_INVOKABLE bool startWindowMove();
     Q_INVOKABLE void closeWindow() { if (m_window) m_window->close(); }
     Q_INVOKABLE void raiseMainWindow();
     Q_INVOKABLE void setTitleBarHeight(double h) { m_frameless.setTitleBarHeight(h); }

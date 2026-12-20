@@ -20,7 +20,7 @@ ColumnLayout {
         Layout.fillWidth: true; Layout.leftMargin: 8; Layout.rightMargin: 6; Layout.preferredHeight: 24
         spacing: 4
 
-        MText { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.alignment: Qt.AlignVCenter; text: "智能集合 (" + LibraryController.smartFolders.length + ")"; color: Theme.textEmphasis; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; elideRight: true }
+        MText { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.alignment: Qt.AlignVCenter; text: "智能文件夹 (" + LibraryController.smartFolders.length + ")"; color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightRegular; elideRight: true }
         MIconButton {
             id: createSmartFolderBtn
             objectName: "createSmartFolderPlusBtn"
@@ -95,6 +95,6 @@ ColumnLayout {
     MText {
         visible: LibraryController.smartFolders.length === 0
         Layout.fillWidth: true; Layout.leftMargin: 8
-        text: "暂无智能集合（可在搜索栏保存）"; color: Theme.textMuted; fontSize: Theme.fontSizeXs; elideRight: true
+        text: "暂无智能文件夹（可在搜索栏保存）"; color: Theme.textMuted; fontSize: Theme.fontSizeXs; elideRight: true
     }
 }

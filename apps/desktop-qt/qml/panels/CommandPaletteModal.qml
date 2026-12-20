@@ -1,4 +1,4 @@
-// CommandPaletteModal.qml — Monolith Glass 全局快跳与命令面板（Ctrl+P / J）：秒跳文件夹/智能集合/标签/白板/工具
+// CommandPaletteModal.qml — Monolith Glass 全局快跳与命令面板（Ctrl+P / J）：秒跳文件夹/智能文件夹/标签/白板/工具
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -273,7 +273,7 @@ MGlassSplitModal {
             })
         }
 
-        // 2~5. 文件夹 / 智能集合 / 白板 / 高频标签
+        // 2~5. 文件夹 / 智能文件夹 / 白板 / 高频标签
         const folders = LibraryController.flatFolders || []
         for (let i = 0; i < folders.length; ++i) {
             const f = folders[i]

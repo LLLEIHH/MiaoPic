@@ -146,7 +146,7 @@ MModal {
             Layout.fillWidth: true
             text: "文件夹 " + String(insModal.d.totalFolders || 0)
                 + " · 标签 " + String(insModal.d.totalTags || 0)
-                + " · 智能集合 " + String(insModal.d.totalSmartFolders || 0)
+                + " · 智能文件夹 " + String(insModal.d.totalSmartFolders || 0)
                 + " · 回收站 " + String(insModal.d.trashedCount || 0)
             color: Theme.textMuted; fontSize: Theme.fontSizeXs
         }

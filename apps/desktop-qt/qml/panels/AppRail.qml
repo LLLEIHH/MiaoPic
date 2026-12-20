@@ -110,6 +110,12 @@ Rectangle {
     color: Theme.bgRail
     Behavior on color { ColorAnimation { duration: Theme.animNormal } }
 
+    MouseArea {
+        anchors.fill: parent
+        acceptedButtons: Qt.LeftButton
+        onPressed: AppShellController.startWindowMove()
+    }
+
     Rectangle {
         anchors { top: parent.top; bottom: parent.bottom; right: parent.right }
         width: 1; color: Theme.borderSubtle

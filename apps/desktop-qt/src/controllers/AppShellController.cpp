@@ -518,6 +518,11 @@ void AppShellController::toggleMaximizeWindow() {
     }
 }
 
+bool AppShellController::startWindowMove() {
+    if (!m_window) return false;
+    return m_frameless.isAttached() ? m_frameless.startSystemMove() : m_window->startSystemMove();
+}
+
 void AppShellController::raiseMainWindow() {
     raiseAndActivateWindow(m_window);
 }

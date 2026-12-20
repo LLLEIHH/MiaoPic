@@ -144,6 +144,12 @@ Item {
         anchors.fill: parent; clip: true; color: Theme.glassDrawer
         Behavior on color { ColorAnimation { duration: Theme.animNormal } }
 
+        MouseArea {
+            anchors.fill: parent
+            acceptedButtons: Qt.LeftButton
+            onPressed: AppShellController.startWindowMove()
+        }
+
         Rectangle {
             anchors { top: parent.top; bottom: parent.bottom; right: parent.right }
             width: 1; color: Theme.borderSubtle
@@ -260,7 +266,15 @@ Item {
                 Layout.preferredHeight: sidebarRoot.activeRailTab === "board" ? -1 : Math.min(82, Math.max(36, boardPanel.implicitHeight + 2))
                 Layout.maximumHeight: sidebarRoot.activeRailTab === "board" ? 16777215 : 88
                 contentHeight: boardPanel.implicitHeight; clip: true; boundsBehavior: Flickable.StopAtBounds
-                ScrollBar.vertical: MScrollBar { id: boardVBar }
+                ScrollBar.vertical: MScrollBar { id: boardVBar; z: 10 }
+
+                MouseArea {
+                    x: 0; y: boardFlick.contentY
+                    width: boardFlick.width - (boardVBar.visible ? 8 : 0)
+                    height: boardFlick.height
+                    acceptedButtons: Qt.LeftButton
+                    onPressed: AppShellController.startWindowMove()
+                }
 
                 BoardSidebarPanel {
                     id: boardPanel
@@ -274,14 +288,23 @@ Item {
 
             Rectangle { visible: sidebarRoot.activeRailTab === "all"; Layout.fillWidth: true; implicitHeight: 1; color: Theme.borderSubtle }
 
-            // 三、智能集合
+            // 三、智能文件夹
             Flickable {
+                id: smartFlick
                 visible: sidebarRoot.activeRailTab === "all"
                 Layout.fillWidth: true
                 Layout.preferredHeight: Math.min(90, Math.max(36, smartPanel.implicitHeight + 2))
                 Layout.maximumHeight: 96
                 contentHeight: smartPanel.implicitHeight; clip: true; boundsBehavior: Flickable.StopAtBounds
-                ScrollBar.vertical: MScrollBar { id: smartVBar }
+                ScrollBar.vertical: MScrollBar { id: smartVBar; z: 10 }
+
+                MouseArea {
+                    x: 0; y: smartFlick.contentY
+                    width: smartFlick.width - (smartVBar.visible ? 8 : 0)
+                    height: smartFlick.height
+                    acceptedButtons: Qt.LeftButton
+                    onPressed: AppShellController.startWindowMove()
+                }
 
                 SmartFolderPanel {
                     id: smartPanel
@@ -319,13 +342,22 @@ Item {
 
             // 五、高频标签
             Flickable {
+                id: tagFlick
                 visible: sidebarRoot.activeRailTab === "all" || sidebarRoot.activeRailTab === "tags"
                 Layout.fillWidth: true
                 Layout.fillHeight: sidebarRoot.activeRailTab === "tags"
                 Layout.preferredHeight: sidebarRoot.activeRailTab === "tags" ? -1 : Math.min(120, Math.max(44, tagFilterPanel.implicitHeight + 4))
                 Layout.maximumHeight: sidebarRoot.activeRailTab === "tags" ? 16777215 : 128
                 contentHeight: tagFilterPanel.implicitHeight; clip: true; boundsBehavior: Flickable.StopAtBounds
-                ScrollBar.vertical: MScrollBar { id: tagVBar }
+                ScrollBar.vertical: MScrollBar { id: tagVBar; z: 10 }
+
+                MouseArea {
+                    x: 0; y: tagFlick.contentY
+                    width: tagFlick.width - (tagVBar.visible ? 8 : 0)
+                    height: tagFlick.height
+                    acceptedButtons: Qt.LeftButton
+                    onPressed: AppShellController.startWindowMove()
+                }
 
                 TagFilterPanel {
                     id: tagFilterPanel

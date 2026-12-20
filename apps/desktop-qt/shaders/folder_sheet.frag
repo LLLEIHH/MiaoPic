@@ -32,10 +32,6 @@ void main() {
     bool dark = darkMode > 0.5;
 
     float fillMask = 1.0 - smoothstep(-0.65, 0.65, dist);
-    float shadowDist = max(roundedBoxSdf(p - vec2(0.0, 1.6), halfCard, rad), 0.0);
-    float shadowSigma = max(padPx * 0.40, 1.4);
-    float shadowAlpha = exp(-(shadowDist * shadowDist) / (2.0 * shadowSigma * shadowSigma)) * (dark ? 0.34 : 0.16);
-    vec4 shadowCol = vec4(0.03, 0.04, 0.06, 1.0) * shadowAlpha;
 
     vec2 innerUv = clamp((p + halfCard) / cardSize, vec2(0.0), vec2(1.0));
     vec2 sampleUv = innerUv;
@@ -63,5 +59,5 @@ void main() {
     vec3 outerTint = dark ? vec3(1.0) : vec3(0.08, 0.09, 0.12);
 
     vec3 finalRgb = mix(mix(rgb, vec3(1.0), rimAlpha), outerTint, outerAlpha);
-    fragColor = (vec4(finalRgb, 1.0) * fillMask + shadowCol * (1.0 - fillMask)) * qt_Opacity;
+    fragColor = vec4(finalRgb, 1.0) * fillMask * qt_Opacity;
 }

@@ -61,7 +61,7 @@ ColumnLayout {
         spacing: 8
 
         MIcon { Layout.preferredWidth: 16; Layout.preferredHeight: 16; Layout.minimumWidth: 16; Layout.alignment: Qt.AlignVCenter; name: "board"; size: 16; color: Theme.textMuted }
-        MText { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.alignment: Qt.AlignVCenter; text: "自由白板 (" + LibraryController.boards.length + ")"; color: Theme.textEmphasis; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; elideRight: true }
+        MText { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.alignment: Qt.AlignVCenter; text: "自由白板 (" + LibraryController.boards.length + ")"; color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightRegular; elideRight: true }
         MIconButton {
             id: createBoardBtn
             objectName: "createBoardPlusBtn"

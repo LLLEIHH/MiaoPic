@@ -27,14 +27,14 @@ MGlassSplitModal {
     })
 
     readonly property var navItems: [
-        { id: "appearance",  icon: "sun",      label: "外观",       subtitle: "主题、强调色与界面布局" },
-        { id: "browse",      icon: "masonry",  label: "画廊与灯箱", subtitle: "排版、列数、文件夹图标与看图背景" },
-        { id: "color",       icon: "palette",  label: "色彩管理",   subtitle: "广色域校准与 CMYK 印刷配置" },
-        { id: "performance", icon: "cpu",      label: "性能与缓存", subtitle: "缩略图生成、缓存上限与磨砂效果" },
-        { id: "workflow",    icon: "import",   label: "导入与编辑器", subtitle: "导入方式、去重与外部编辑器" },
-        { id: "ai",          icon: "smart",    label: "AI 设置",    subtitle: "本地识图、在线模型与搜图索引" },
-        { id: "mcp",         icon: "plugins",  label: "MCP 服务",   subtitle: "外部工具连接、权限与浏览器采集" },
-        { id: "shortcuts",   icon: "keyboard", label: "快捷键",     subtitle: "自定义键盘快捷键" }
+        { id: "appearance",  icon: "sun",      label: "外观" },
+        { id: "browse",      icon: "masonry",  label: "画廊与灯箱" },
+        { id: "color",       icon: "palette",  label: "色彩管理" },
+        { id: "performance", icon: "cpu",      label: "性能与缓存" },
+        { id: "workflow",    icon: "import",   label: "导入与编辑器" },
+        { id: "ai",          icon: "smart",    label: "AI 设置" },
+        { id: "mcp",         icon: "plugins",  label: "MCP 服务" },
+        { id: "shortcuts",   icon: "keyboard", label: "快捷键" }
     ]
 
     readonly property var currentNavItem: {
@@ -108,35 +108,24 @@ MGlassSplitModal {
         anchors.fill: parent
         spacing: 0
 
-        // 1. 顶部当前分类标题栏（58px）
+        // 1. 顶部当前分类标题栏（52px，与左侧栏顶栏底分割线严格对齐）
         Item {
             Layout.fillWidth: true
-            implicitHeight: 58
+            implicitHeight: 52
 
             RowLayout {
                 anchors { fill: parent; leftMargin: 24; rightMargin: 18 }
                 spacing: 12
 
-                ColumnLayout {
+                MText {
                     Layout.fillWidth: true
                     Layout.minimumWidth: 0
-                    spacing: 4
-
-                    MText {
-                        Layout.fillWidth: true
-                        text: String(prefModal.currentNavItem.label)
-                        color: Theme.textPrimary
-                        fontSize: Theme.fontSizeLg
-                        fontWeight: Theme.weightEmphasis
-                        elideRight: true
-                    }
-                    MText {
-                        Layout.fillWidth: true
-                        text: String(prefModal.currentNavItem.subtitle)
-                        color: Theme.textMuted
-                        fontSize: Theme.fontSizeXs
-                        elideRight: true
-                    }
+                    Layout.alignment: Qt.AlignVCenter
+                    text: String(prefModal.currentNavItem.label)
+                    color: Theme.textPrimary
+                    fontSize: Theme.fontSizeLg
+                    fontWeight: Theme.weightEmphasis
+                    elideRight: true
                 }
 
                 MIconButton {

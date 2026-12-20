@@ -34,7 +34,7 @@ Item {
         || LibraryController.activeSection !== "all" || LibraryController.minRating > 0
         || LibraryController.activeTagIds.length > 0 || LibraryController.searchActive || LibraryController.similarActive
 
-    readonly property var sectionLabels: ({ smart: "智能集合", orphans: "未分类", untagged: "未打标", trash: "回收站" })
+    readonly property var sectionLabels: ({ smart: "智能文件夹", orphans: "未分类", untagged: "未打标", trash: "回收站" })
     readonly property string breadcrumbText: {
         if (AppShellController.activePage === "board") {
             const bn = BoardController.boardName === "新建情绪板" ? "新建白板" : BoardController.boardName

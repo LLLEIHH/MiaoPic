@@ -363,7 +363,7 @@ ColumnLayout {
         RowLayout {
             anchors.fill: parent; spacing: 6
             MIcon { Layout.preferredWidth: 16; Layout.preferredHeight: 16; Layout.minimumWidth: 16; Layout.alignment: Qt.AlignVCenter; name: "folder"; size: 16; color: Theme.textMuted }
-            MText { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.alignment: Qt.AlignVCenter; text: "文件夹 (" + LibraryController.totalFolderCount + ")"; color: Theme.textEmphasis; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; elideRight: true }
+            MText { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.alignment: Qt.AlignVCenter; text: "文件夹 (" + LibraryController.totalFolderCount + ")"; color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightRegular; elideRight: true }
             MIconButton {
                 id: createFolderBtn
                 objectName: "createFolderPlusBtn"
@@ -392,7 +392,15 @@ ColumnLayout {
             anchors.fill: parent; z: 1; clip: true; spacing: 0
             boundsBehavior: Flickable.StopAtBounds
             model: LibraryController.folderModel
-            ScrollBar.vertical: MScrollBar { id: folderVBar }
+            ScrollBar.vertical: MScrollBar { id: folderVBar; z: 10 }
+            Component.onCompleted: folderList.contentItem.z = 2
+
+            MouseArea {
+                anchors { fill: parent; rightMargin: folderVBar.visible ? 8 : 0 }
+                z: 1
+                acceptedButtons: Qt.LeftButton
+                onPressed: AppShellController.startWindowMove()
+            }
 
             delegate: Rectangle {
                 id: fRow
@@ -515,7 +523,7 @@ ColumnLayout {
                 }
             }
 
-            MText { anchors.centerIn: parent; visible: folderList.count === 0; text: "暂无文件夹"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+            MText { anchors.centerIn: parent; z: 2; visible: folderList.count === 0; text: "暂无文件夹"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
         }
     }
 }

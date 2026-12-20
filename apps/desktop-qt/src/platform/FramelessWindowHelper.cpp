@@ -2,6 +2,7 @@
 
 #include <QGuiApplication>
 #include <QMargins>
+#include <QQuickItem>
 
 #ifdef Q_OS_WIN
 #include <QtGui/qpa/qplatformwindow_p.h>
@@ -95,6 +96,24 @@ bool FramelessWindowHelper::toggleMaximizeNative() {
 #else
     return false;
 #endif
+}
+
+bool FramelessWindowHelper::startSystemMove() {
+#ifdef Q_OS_WIN
+    if (m_attached && m_hwnd != nullptr && m_window) {
+        const auto hwnd = reinterpret_cast<HWND>(m_hwnd);
+        if (IsZoomed(hwnd) != FALSE) {
+            if (auto* grabber = m_window->mouseGrabberItem()) grabber->ungrabMouse();
+            ReleaseCapture();
+            POINT pt{};
+            GetCursorPos(&pt);
+            PostMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(pt.x, pt.y));
+            return true;
+        }
+        return m_window->startSystemMove();
+    }
+#endif
+    return m_window ? m_window->startSystemMove() : false;
 }
 
 void FramelessWindowHelper::applyWin32FrameStyles() {

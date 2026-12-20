@@ -218,25 +218,6 @@ Item {
                         width: sheetDelegate.innerW
                         height: sheetDelegate.innerH
 
-                        ShaderEffect {
-                            readonly property real pad: Math.max(6, Math.round(10 * card.s))
-                            x: -pad
-                            y: -pad
-                            width: sheetDelegate.innerW + pad * 2
-                            height: sheetDelegate.innerH + pad * 2
-                            z: -1
-
-                            readonly property real boxWidth: sheetDelegate.innerW
-                            readonly property real boxHeight: sheetDelegate.innerH
-                            readonly property real cornerRadius: Math.max(4, Math.round(14 * card.s))
-                            readonly property real ambientOffsetY: Math.max(1, Math.round(2.5 * card.s))
-                            readonly property real ambientBlur: Math.max(5, Math.round(8 * card.s))
-                            readonly property color contactColor: card.dark ? "#38000000" : "#12101420"
-                            readonly property color ambientColor: card.dark ? "#4C000000" : "#16101420"
-
-                            fragmentShader: "qrc:/qt/qml/MiaoPic/shaders/glass_shadow.frag.qsb"
-                        }
-
                         Rectangle {
                             anchors.fill: parent
                             radius: Math.max(4, Math.round(14 * card.s))

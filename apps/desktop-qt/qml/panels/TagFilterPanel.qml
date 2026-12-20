@@ -39,9 +39,9 @@ ColumnLayout {
         MText {
             Layout.fillWidth: true
             text: "高频标签 (" + LibraryController.tags.length + ")"
-            color: Theme.textEmphasis
+            color: Theme.textMuted
             fontSize: Theme.fontSizeXs
-            fontWeight: Theme.weightEmphasis
+            fontWeight: Theme.weightRegular
             elideRight: true
         }
 

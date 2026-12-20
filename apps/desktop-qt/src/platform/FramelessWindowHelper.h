@@ -34,6 +34,8 @@ public:
 
     /// 通过原生 Win32 `WM_SYSCOMMAND` 切换最大化 / 还原状态。
     bool toggleMaximizeNative();
+    /// 触发系统窗口拖动（最大化态在 Windows 下走原生 `WM_NCLBUTTONDOWN + HTCAPTION` 支持拖离还原）。
+    bool startSystemMove();
 
     [[nodiscard]] bool isAttached() const noexcept { return m_attached; }
     [[nodiscard]] bool isMaximizeHovered() const noexcept { return m_maxHovered; }
