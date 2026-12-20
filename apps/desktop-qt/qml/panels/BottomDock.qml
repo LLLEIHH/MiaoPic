@@ -67,8 +67,8 @@ Item {
         anchors.centerIn: parent
         spacing: 8
 
-        // 左段：三态排版引擎切换（瀑布流 / 网格 / 等高行，带平滑滑动胶囊）
-        Rectangle {
+        // 左段：三态排版引擎切换（瀑布流 / 网格 / 等高行，无外框平滑滑动胶囊）
+        Item {
             id: modeSeg
             property bool pillReady: false
             readonly property int activeModeIndex: AppShellController.activeViewMode === "grid" ? 1
@@ -77,32 +77,23 @@ Item {
 
             Component.onCompleted: Qt.callLater(() => { modeSeg.pillReady = true })
 
-            implicitWidth: modeRow.implicitWidth + 6; implicitHeight: 34; radius: Theme.radiusSm
-            color: Theme.bgChip; border.width: 1; border.color: Theme.borderSubtle
+            implicitWidth: modeRow.implicitWidth; implicitHeight: 28
 
             // 共享滑动活跃胶囊
             Rectangle {
                 id: activeModePill
                 visible: modeSeg.activeModeItem !== null && modeSeg.activeModeItem.width > 0
-                x: modeSeg.activeModeItem ? (modeRow.x + modeSeg.activeModeItem.x) : 3
-                y: 3
+                x: modeSeg.activeModeItem ? (modeRow.x + modeSeg.activeModeItem.x) : 0
+                y: 0
                 width: modeSeg.activeModeItem ? modeSeg.activeModeItem.width : 58
                 height: 28
-                radius: Theme.radiusXs
-                color: Theme.bgCard
-                border.width: 1
-                border.color: Theme.borderCard
+                radius: Theme.radiusSm
+                color: Theme.accentSoft
+                border.width: 0
 
                 Behavior on x { enabled: modeSeg.pillReady; NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
                 Behavior on width { enabled: modeSeg.pillReady; NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
                 Behavior on color { ColorAnimation { duration: Theme.animNormal } }
-
-                Rectangle {
-                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 1 }
-                    height: 1; radius: Theme.radiusXs
-                    color: Theme.highlightTop
-                    opacity: Theme.isDark ? 0.35 : 0.7
-                }
             }
 
             RowLayout {
@@ -121,7 +112,7 @@ Item {
                         required property var modelData
                         readonly property bool active: AppShellController.activeViewMode === String(modeChip.modelData.id)
 
-                        implicitWidth: modeChipRow.implicitWidth + 14; implicitHeight: 28; radius: Theme.radiusXs
+                        implicitWidth: modeChipRow.implicitWidth + 14; implicitHeight: 28; radius: Theme.radiusSm
                         color: modeChip.active ? "transparent" : (modeHover.pressed ? Theme.bgPressed : (modeHover.containsMouse ? Theme.bgHover : "transparent"))
                         scale: (modeHover.pressed && !modeChip.active) ? 0.96 : 1.0
                         Behavior on color { ColorAnimation { duration: Theme.animMicro } }
@@ -132,7 +123,7 @@ Item {
                             anchors { horizontalCenter: parent.horizontalCenter; top: parent.top; bottom: parent.bottom }
                             spacing: 5
                             MIcon { Layout.alignment: Qt.AlignVCenter; name: String(modeChip.modelData.icon); size: 14; color: modeChip.active ? Theme.accentText : (modeHover.containsMouse ? Theme.textPrimary : Theme.textSecondary) }
-                            MText { Layout.alignment: Qt.AlignVCenter; text: String(modeChip.modelData.label); color: modeChip.active ? Theme.textPrimary : (modeHover.containsMouse ? Theme.textPrimary : Theme.textSecondary); fontSize: Theme.fontSizeXs; fontWeight: modeChip.active ? Theme.weightEmphasis : Theme.weightRegular }
+                            MText { Layout.alignment: Qt.AlignVCenter; text: String(modeChip.modelData.label); color: modeChip.active ? Theme.accentText : (modeHover.containsMouse ? Theme.textPrimary : Theme.textSecondary); fontSize: Theme.fontSizeXs; fontWeight: modeChip.active ? Theme.weightEmphasis : Theme.weightRegular }
                         }
                         MouseArea { id: modeHover; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: AppShellController.activeViewMode = String(modeChip.modelData.id) }
                     }
