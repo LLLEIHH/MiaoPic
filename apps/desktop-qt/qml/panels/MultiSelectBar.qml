@@ -230,6 +230,12 @@ Item {
                     onClicked: barRoot.toggleSubbar("tag")
                 }
                 MButton {
+                    text: AiMcpController.aiMetaRescanning ? "解析中..." : "解析参数"; compact: true; variant: "ghost"
+                    enabled: !LibraryController.readOnly && !AiMcpController.aiMetaRescanning
+                    onClicked: AiMcpController.rescanAiMetadata(barRoot.selectedAssetIds)
+                }
+                MButton {
+                    visible: PluginController.multiSelectActions.length > 0 || PluginController.running
                     text: PluginController.running ? "插件运行中..." : "插件"; compact: true; variant: "ghost"; active: barRoot.pluginPickerOpen
                     enabled: !PluginController.running && PluginController.multiSelectActions.length > 0
                     onClicked: barRoot.toggleSubbar("plugin")

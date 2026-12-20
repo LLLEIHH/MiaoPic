@@ -128,6 +128,25 @@ pub(crate) fn parse_query_sync(query_text: &str) -> MiaoFfiResult {
                             issue = Some(format!("日期格式无效（如 7d / 20260101）：{}", directive.value));
                         }
                     }
+                    Field::Generator
+                    | Field::Steps
+                    | Field::Cfg
+                    | Field::Sampler
+                    | Field::Seed
+                    | Field::Iso
+                    | Field::Camera
+                    | Field::Lens
+                    | Field::Focal
+                    | Field::Aperture
+                    | Field::Shutter => {
+                        if let Err(e) = search::sql_meta::validate_meta_directive(
+                            directive.field,
+                            directive.op,
+                            &directive.value,
+                        ) {
+                            issue = Some(e.to_string());
+                        }
+                    }
                     _ => {}
                 }
                 ParsedTermDto {

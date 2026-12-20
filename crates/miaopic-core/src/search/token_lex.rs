@@ -81,24 +81,40 @@ pub fn parse_term(text: &str) -> Term {
         };
     }
 
-    // 2) 多字符原生字段：`MODEL` / `LORA` / `HDR` / `SRC` / `OCR`（必须优先于单字符 `H` / `S`）
+    // 2) 多字符原生字段（按长度降序匹配，必须优先于插件扩展字段与单字符 `H`/`S`/`C`）
     for (prefix, field) in [
+        ("APERTURE", Field::Aperture),
+        ("SAMPLER", Field::Sampler),
+        ("SHUTTER", Field::Shutter),
+        ("CAMERA", Field::Camera),
         ("MODEL", Field::Model),
+        ("STEPS", Field::Steps),
+        ("FOCAL", Field::Focal),
         ("LORA", Field::Lora),
+        ("SEED", Field::Seed),
+        ("LENS", Field::Lens),
         ("HDR", Field::Hdr),
         ("SRC", Field::Provenance),
         ("OCR", Field::Ocr),
+        ("GEN", Field::Generator),
+        ("CFG", Field::Cfg),
+        ("ISO", Field::Iso),
     ] {
         let n = prefix.len();
         if text.len() > n && text.is_char_boundary(n) && text[..n].eq_ignore_ascii_case(prefix) {
             let rest = &text[n..];
             if let Some(op) = rest.chars().next().and_then(Op::from_char) {
                 let value = rest[op.as_char().len_utf8()..].trim();
-                return if value.is_empty() {
-                    kw(raw, Some(ParseIssue::MissingValue { field }))
-                } else {
-                    make_directive(raw, field, op, value)
-                };
+                if value.is_empty() {
+                    return kw(raw, Some(ParseIssue::MissingValue { field }));
+                }
+                if supports_range(field) && matches!(op, Op::Eq | Op::Range) && value.contains('~') {
+                    return make_directive(raw, field, Op::Range, value);
+                }
+                if op == Op::Range && !value.contains('~') {
+                    return kw(raw, Some(ParseIssue::RangeNeedsBounds));
+                }
+                return make_directive(raw, field, op, value);
             }
         }
     }
@@ -150,7 +166,18 @@ pub fn parse_term(text: &str) -> Term {
 fn supports_range(field: Field) -> bool {
     matches!(
         field,
-        Field::Width | Field::Height | Field::Ratio | Field::Size | Field::Star | Field::Date
+        Field::Width
+            | Field::Height
+            | Field::Ratio
+            | Field::Size
+            | Field::Star
+            | Field::Date
+            | Field::Steps
+            | Field::Cfg
+            | Field::Iso
+            | Field::Focal
+            | Field::Aperture
+            | Field::Shutter
     )
 }
 

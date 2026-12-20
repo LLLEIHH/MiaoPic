@@ -1,4 +1,4 @@
-// InspectorAiMetaPanel.qml — E1 检查器：结构化 AI 参数、LoRA、C2PA 版权溯源与素材叠入口
+// InspectorAiMetaPanel.qml — 内置检查器：结构化 AI 参数、正/负向提示词、LoRA、C2PA 版权溯源与工作流复制
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -17,14 +17,30 @@ ColumnLayout {
     readonly property string provenance: hasAiMeta && panelRoot.aiMeta.provenanceType ? String(panelRoot.aiMeta.provenanceType) : "unknown"
     readonly property string generator: hasAiMeta && panelRoot.aiMeta.generator ? String(panelRoot.aiMeta.generator) : ""
     readonly property string baseModel: hasAiMeta && panelRoot.aiMeta.baseModel ? String(panelRoot.aiMeta.baseModel) : ""
+    readonly property string modelHash: hasAiMeta && panelRoot.aiMeta.modelHash ? String(panelRoot.aiMeta.modelHash) : ""
     readonly property string positivePrompt: hasAiMeta && panelRoot.aiMeta.positivePrompt ? String(panelRoot.aiMeta.positivePrompt) : ""
     readonly property string negativePrompt: hasAiMeta && panelRoot.aiMeta.negativePrompt ? String(panelRoot.aiMeta.negativePrompt) : ""
     readonly property string sampler: hasAiMeta && panelRoot.aiMeta.sampler ? String(panelRoot.aiMeta.sampler) : ""
+    readonly property string scheduler: hasAiMeta && panelRoot.aiMeta.scheduler ? String(panelRoot.aiMeta.scheduler) : ""
+    readonly property var stepsVal: hasAiMeta && panelRoot.aiMeta ? panelRoot.aiMeta.steps : null
+    readonly property bool hasSteps: stepsVal !== null && stepsVal !== undefined
+    readonly property var cfgVal: hasAiMeta && panelRoot.aiMeta ? panelRoot.aiMeta.cfgScale : null
+    readonly property bool hasCfg: cfgVal !== null && cfgVal !== undefined
+    readonly property var clipSkipVal: hasAiMeta && panelRoot.aiMeta ? panelRoot.aiMeta.clipSkip : null
+    readonly property bool hasClipSkip: clipSkipVal !== null && clipSkipVal !== undefined
+    readonly property string vae: hasAiMeta && panelRoot.aiMeta.vae ? String(panelRoot.aiMeta.vae) : ""
     readonly property string seed: hasAiMeta && panelRoot.aiMeta.seed ? String(panelRoot.aiMeta.seed) : ""
+    readonly property string rawWorkflowJson: hasAiMeta && panelRoot.aiMeta.rawWorkflowJson ? String(panelRoot.aiMeta.rawWorkflowJson) : ""
+    readonly property string extraParamsJson: hasAiMeta && panelRoot.aiMeta.extraParamsJson ? String(panelRoot.aiMeta.extraParamsJson) : ""
     readonly property string ocrText: hasAiMeta && panelRoot.aiMeta.ocrText ? String(panelRoot.aiMeta.ocrText) : ""
     readonly property var loras: (hasAiMeta && panelRoot.aiMeta.loras) ? panelRoot.aiMeta.loras : []
     readonly property string c2paRaw: hasAiMeta && panelRoot.aiMeta.c2paJson ? String(panelRoot.aiMeta.c2paJson) : ""
     readonly property bool hasStack: panelRoot.stackInfo !== null && panelRoot.stackInfo !== undefined && Number(panelRoot.stackInfo.itemCount || 0) > 1
+    readonly property bool hasAiFields: panelRoot.generator.length > 0 || panelRoot.baseModel.length > 0
+        || panelRoot.sampler.length > 0 || panelRoot.scheduler.length > 0 || panelRoot.hasSteps
+        || panelRoot.hasCfg || panelRoot.hasClipSkip || panelRoot.vae.length > 0
+        || panelRoot.seed.length > 0 || panelRoot.positivePrompt.length > 0
+        || panelRoot.negativePrompt.length > 0 || panelRoot.loras.length > 0
 
     readonly property var provenanceOptions: [
         { id: "unknown", label: "未标记" },
@@ -44,6 +60,50 @@ ColumnLayout {
         } catch (e) {
             return "含 C2PA 内容凭证"
         }
+    }
+
+    function extraParamsSummary(): string {
+        const items = []
+        if (panelRoot.modelHash.length > 0) items.push("Hash: " + panelRoot.modelHash)
+        if (panelRoot.extraParamsJson.length > 0) {
+            try {
+                const obj = JSON.parse(panelRoot.extraParamsJson)
+                if (obj.size) items.push("Size: " + String(obj.size))
+                if (obj.denoising) items.push("Denoising: " + String(obj.denoising))
+                if (obj.hiresUpscale) items.push("Hires: " + String(obj.hiresUpscale) + "x")
+                if (obj.hiresUpscaler) items.push("Upscaler: " + String(obj.hiresUpscaler))
+                if (obj.hiresSteps) items.push("Hires steps: " + String(obj.hiresSteps))
+                if (obj.distilledCfg) items.push("Distilled CFG: " + String(obj.distilledCfg))
+                if (obj.ar) items.push("AR: " + String(obj.ar))
+                if (obj.stylize) items.push("Stylize: " + String(obj.stylize))
+                if (obj.chaos) items.push("Chaos: " + String(obj.chaos))
+                if (obj.style) items.push("Style: " + String(obj.style))
+                if (obj.quality) items.push("Quality: " + String(obj.quality))
+                if (obj.version) items.push("Ver: " + String(obj.version))
+            } catch (e) {}
+        }
+        return items.join(" · ")
+    }
+
+    function formatAllAiParams(): string {
+        const lines = []
+        if (panelRoot.positivePrompt.length > 0) lines.push(panelRoot.positivePrompt)
+        if (panelRoot.negativePrompt.length > 0) lines.push("Negative prompt: " + panelRoot.negativePrompt)
+        const kv = []
+        if (panelRoot.hasSteps) kv.push("Steps: " + String(panelRoot.stepsVal))
+        if (panelRoot.sampler.length > 0) kv.push("Sampler: " + panelRoot.sampler)
+        if (panelRoot.scheduler.length > 0) kv.push("Schedule type: " + panelRoot.scheduler)
+        if (panelRoot.hasCfg) kv.push("CFG scale: " + String(panelRoot.cfgVal))
+        if (panelRoot.seed.length > 0) kv.push("Seed: " + panelRoot.seed)
+        if (panelRoot.baseModel.length > 0) kv.push("Model: " + panelRoot.baseModel)
+        if (panelRoot.modelHash.length > 0) kv.push("Model hash: " + panelRoot.modelHash)
+        if (panelRoot.hasClipSkip) kv.push("Clip skip: " + String(panelRoot.clipSkipVal))
+        if (panelRoot.vae.length > 0) kv.push("VAE: " + panelRoot.vae)
+        if (panelRoot.loras.length > 0) {
+            kv.push("LoRA: " + panelRoot.loras.map((l) => String(l.name) + ":" + Number(l.weight || 1).toFixed(2)).join(", "))
+        }
+        if (kv.length > 0) lines.push(kv.join(", "))
+        return lines.join("\n")
     }
 
     Layout.fillWidth: true
@@ -87,7 +147,7 @@ ColumnLayout {
         }
     }
 
-    // 标题行 + 补扫按钮
+    // 标题行 + 内置 EXIF/AI 重新解析按钮
     RowLayout {
         Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 6
         MText {
@@ -152,23 +212,58 @@ ColumnLayout {
         }
     }
 
-    // 生成器 / 模型 / 采样参数摘要
+    // 生成器 / 模型 / 采样器 / 调度器 / 步数 / CFG / Clip Skip / VAE / Seed 胶囊
     ColumnLayout {
-        visible: panelRoot.generator.length > 0 || panelRoot.baseModel.length > 0 || panelRoot.seed.length > 0
+        visible: panelRoot.generator.length > 0 || panelRoot.baseModel.length > 0 || panelRoot.sampler.length > 0
+            || panelRoot.scheduler.length > 0 || panelRoot.hasSteps || panelRoot.hasCfg
+            || panelRoot.hasClipSkip || panelRoot.vae.length > 0 || panelRoot.seed.length > 0
         Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 4
 
         Flow {
             Layout.fillWidth: true; spacing: 4
-            MPill { visible: panelRoot.generator.length > 0; label: panelRoot.generator.toUpperCase(); active: true }
+            MPill {
+                visible: panelRoot.generator.length > 0
+                label: panelRoot.generator.toUpperCase()
+                active: true
+                onClicked: LibraryController.setSearchQuery("GEN=" + panelRoot.generator)
+            }
             MPill {
                 visible: panelRoot.baseModel.length > 0
                 label: panelRoot.baseModel
                 onClicked: LibraryController.setSearchQuery("MODEL=" + panelRoot.baseModel)
             }
-            MPill { visible: panelRoot.sampler.length > 0; label: panelRoot.sampler }
-            MPill { visible: panelRoot.hasAiMeta && panelRoot.aiMeta && panelRoot.aiMeta.steps !== undefined && panelRoot.aiMeta.steps !== null; label: (panelRoot.aiMeta && panelRoot.aiMeta.steps !== undefined && panelRoot.aiMeta.steps !== null) ? ("Steps " + String(panelRoot.aiMeta.steps)) : "" }
-            MPill { visible: panelRoot.hasAiMeta && panelRoot.aiMeta && panelRoot.aiMeta.cfgScale !== undefined && panelRoot.aiMeta.cfgScale !== null; label: (panelRoot.aiMeta && panelRoot.aiMeta.cfgScale !== undefined && panelRoot.aiMeta.cfgScale !== null) ? ("CFG " + String(panelRoot.aiMeta.cfgScale)) : "" }
-            MPill { visible: panelRoot.seed.length > 0; label: "Seed " + panelRoot.seed }
+            MPill {
+                visible: panelRoot.sampler.length > 0
+                label: panelRoot.sampler
+                onClicked: LibraryController.setSearchQuery("SAMPLER=" + panelRoot.sampler)
+            }
+            MPill {
+                visible: panelRoot.scheduler.length > 0
+                label: panelRoot.scheduler
+            }
+            MPill {
+                visible: panelRoot.hasSteps
+                label: panelRoot.hasSteps ? ("Steps " + String(panelRoot.stepsVal)) : ""
+                onClicked: if (panelRoot.hasSteps) LibraryController.setSearchQuery("STEPS=" + String(panelRoot.stepsVal))
+            }
+            MPill {
+                visible: panelRoot.hasCfg
+                label: panelRoot.hasCfg ? ("CFG " + String(panelRoot.cfgVal)) : ""
+                onClicked: if (panelRoot.hasCfg) LibraryController.setSearchQuery("CFG=" + String(panelRoot.cfgVal))
+            }
+            MPill {
+                visible: panelRoot.hasClipSkip
+                label: panelRoot.hasClipSkip ? ("Clip Skip " + String(panelRoot.clipSkipVal)) : ""
+            }
+            MPill {
+                visible: panelRoot.vae.length > 0
+                label: "VAE " + panelRoot.vae
+            }
+            MPill {
+                visible: panelRoot.seed.length > 0
+                label: "Seed " + panelRoot.seed
+                onClicked: OrganizeController.copyTextToClipboard(panelRoot.seed, "Seed")
+            }
         }
     }
 
@@ -213,6 +308,55 @@ ColumnLayout {
                 text: panelRoot.positivePrompt
                 color: Theme.textBody; fontSize: Theme.fontSizeXs; wrap: true
             }
+        }
+    }
+
+    // 负向提示词预览与一键复制
+    ColumnLayout {
+        visible: panelRoot.negativePrompt.length > 0
+        Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 3
+        RowLayout {
+            Layout.fillWidth: true
+            MText { Layout.fillWidth: true; text: "负向提示词"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+            MButton {
+                text: "复制"; compact: true; variant: "ghost"
+                onClicked: OrganizeController.copyTextToClipboard(panelRoot.negativePrompt, "负向提示词")
+            }
+        }
+        Rectangle {
+            Layout.fillWidth: true; implicitHeight: Math.min(96, negPromptTxt.implicitHeight + 20)
+            radius: Theme.radiusXs; color: Theme.bgSurfaceSubtle; border.width: 0
+            clip: true
+            MText {
+                id: negPromptTxt
+                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
+                text: panelRoot.negativePrompt
+                color: Theme.textSecondary; fontSize: Theme.fontSizeXs; wrap: true
+            }
+        }
+    }
+
+    // 扩展参数摘要与快捷操作（复制全部参数 / 复制工作流 JSON）
+    MText {
+        readonly property string extraText: panelRoot.extraParamsSummary()
+        visible: extraText.length > 0
+        Layout.fillWidth: true; Layout.minimumWidth: 0
+        text: extraText
+        color: Theme.textMuted; fontSize: Theme.fontSizeXs; wrap: true
+    }
+
+    Flow {
+        visible: panelRoot.hasAiFields || panelRoot.rawWorkflowJson.length > 0
+        Layout.fillWidth: true; spacing: 6
+        MButton {
+            visible: panelRoot.hasAiFields
+            text: "复制全部参数"; compact: true; variant: "ghost"
+            onClicked: OrganizeController.copyTextToClipboard(panelRoot.formatAllAiParams(), "AI 生成参数")
+        }
+        MButton {
+            visible: panelRoot.rawWorkflowJson.length > 0
+            text: "复制工作流 JSON"; compact: true; variant: "ghost"
+            onClicked: OrganizeController.copyTextToClipboard(panelRoot.rawWorkflowJson, "工作流 JSON")
         }
     }
 

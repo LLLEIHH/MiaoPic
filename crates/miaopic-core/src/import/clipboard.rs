@@ -41,6 +41,7 @@ pub struct WrittenClipboardFile {
     /// 仅当本次调用实际新建了磁盘文件时为 `Some`，供 DB 失败或并发去重时清理。
     pub cleanup_path: Option<PathBuf>,
     pub fts_name_tok: String,
+    pub parsed_meta: Option<crate::ingest_meta::ParsedAssetMetadata>,
 }
 
 /// 剪贴板入库前的短 RO 预检结果（无磁盘写、无图像解码）。
@@ -177,7 +178,8 @@ pub fn write_clipboard_file_to_disk(
     };
 
     let fts_name_tok = crate::search::fts::tokenize_for_index(&stored_name).unwrap_or_default();
-    Ok(WrittenClipboardFile { rel_path, stored_name, abs_path, cleanup_path, fts_name_tok })
+    let parsed_meta = crate::ingest_meta::inspect_bytes_metadata(asset_id, bytes, ext, &prep.hash);
+    Ok(WrittenClipboardFile { rel_path, stored_name, abs_path, cleanup_path, fts_name_tok, parsed_meta })
 }
 
 /// 在短写事务中落库已预处理的剪贴板素材（若命中同哈希未回收重复项则关联文件夹并回报 `duplicate = true`）。
@@ -253,6 +255,9 @@ pub fn commit_prepared_clipboard_asset(
                 best_effort_extras: false,
             },
         )?;
+        if let Some(ref pm) = written.parsed_meta {
+            crate::ingest_meta::persist_parsed_metadata(conn, pm, true)?;
+        }
         Ok(())
     })?;
 

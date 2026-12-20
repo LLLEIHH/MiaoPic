@@ -204,27 +204,38 @@ void AiMcpController::rescanAiMetadata(const QStringList& assetIds) {
     const QByteArray idsJson = assetIds.isEmpty()
                                    ? QByteArray()
                                    : JsonUtil::toCompact(QJsonArray::fromStringList(assetIds));
-    const QString singleAid = assetIds.size() == 1 ? assetIds.first() : QString();
+    const QStringList requestedIds = assetIds;
     dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_meta_rescan_async,
-        [this, singleAid](const FfiCallResult& res) {
+        [this, requestedIds](const FfiCallResult& res) {
             m_aiMetaRescanning = false;
             emit aiMetaRescanChanged();
             if (!res.isOk()) {
-                showToast(QStringLiteral("AI 参数补扫失败：") + res.message, QStringLiteral("error"));
+                showToast(QStringLiteral("EXIF / AI 参数解析失败：") + res.message,
+                          QStringLiteral("error"));
                 return;
             }
             const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
             const int scanned = obj.value(QStringLiteral("scanned")).toInt();
+            const int withExif = obj.value(QStringLiteral("withExifData")).toInt();
             const int withAi = obj.value(QStringLiteral("withAiData")).toInt();
             const int withC2pa = obj.value(QStringLiteral("withC2pa")).toInt();
-            showToast(QStringLiteral("扫描 %1 项：识别 %2 项 AI 参数 / %3 项 C2PA 凭证")
+            showToast(QStringLiteral("扫描 %1 项：识别 %2 项 EXIF / %3 项 AI 参数 / %4 项 C2PA 凭证")
                           .arg(scanned)
+                          .arg(withExif)
                           .arg(withAi)
                           .arg(withC2pa),
-                      withAi > 0 || withC2pa > 0 ? QStringLiteral("ok") : QStringLiteral("info"));
-            if (!singleAid.isEmpty() && m_organize) m_organize->loadAssetDetail(singleAid);
-            if (m_library && (withAi > 0 || withC2pa > 0)) m_library->notifyDataMutated();
+                      (withExif > 0 || withAi > 0 || withC2pa > 0) ? QStringLiteral("ok")
+                                                                   : QStringLiteral("info"));
+            if (m_organize && !m_organize->activeDetailAssetId().isEmpty()) {
+                const QString activeId = m_organize->activeDetailAssetId();
+                if (requestedIds.isEmpty() || requestedIds.contains(activeId)) {
+                    m_organize->loadAssetDetail(activeId);
+                }
+            }
+            if (m_library && (withExif > 0 || withAi > 0 || withC2pa > 0)) {
+                m_library->notifyDataMutated();
+            }
         },
         dbUtf8.constData(), m_library->readOnly(), idsJson.constData(), static_cast<uint32_t>(5000));
 }

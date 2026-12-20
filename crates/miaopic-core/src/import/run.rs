@@ -86,7 +86,7 @@ struct PreparedAsset {
     mtime_ms: i64,
     palette: Vec<crate::media::PaletteColor>,
     fts_file_name_tok: String,
-    ai_meta: Option<crate::db::ai_meta::AssetAiMetadata>,
+    parsed_meta: Option<crate::ingest_meta::ParsedAssetMetadata>,
     effective_folder_id: Option<String>,
     pending_copy_target_dir: Option<PathBuf>,
 }
@@ -372,8 +372,7 @@ fn prepare_one_file(
         ImportMode::Indexed => (indexed_direct_rel.expect("validated above"), file.size as i64, None),
     };
     let ext = stored_ext(meta.format, &file.ext);
-    let ai_meta = crate::ingest_meta::inspect_bytes_ai_metadata(&asset_id, &bytes, &ext, &hash)
-        .filter(|m| m.has_meaningful_data());
+    let parsed_meta = crate::ingest_meta::inspect_bytes_metadata(&asset_id, &bytes, &ext, &hash);
     drop(bytes);
 
     let aspect_ratio = meta.aspect_ratio();
@@ -399,7 +398,7 @@ fn prepare_one_file(
         mtime_ms: file.mtime_ms,
         palette: analyzed.palette,
         fts_file_name_tok,
-        ai_meta,
+        parsed_meta,
         effective_folder_id,
         pending_copy_target_dir,
     })
@@ -610,9 +609,8 @@ fn commit_prepared_batch(
                                 best_effort_extras: false,
                             },
                         )?;
-                        if let Some(ref ai) = prep.ai_meta {
-                            let need_fts = !ai.positive_prompt.is_empty() || !ai.ocr_text.is_empty();
-                            crate::db::ai_meta::upsert_ai_metadata(c, ai, need_fts)?;
+                        if let Some(ref pm) = prep.parsed_meta {
+                            crate::ingest_meta::persist_parsed_metadata(c, pm, true)?;
                         }
                         Ok(())
                     });

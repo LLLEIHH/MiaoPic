@@ -351,16 +351,16 @@ mod tests {
             .unwrap();
         plugin_store::meta_set_batch(
             session.db_mut().conn_mut(),
-            "miaopic.exif-ai-inspector",
+            "third.demo-ext",
             "a1",
             &[
                 PluginMetaUpsert {
-                    meta_key: "ai.model".into(),
-                    meta_value: "sdxl_turbo_1.0".into(),
+                    meta_key: "ext.tier".into(),
+                    meta_value: "premium_v1".into(),
                     num_value: None,
                 },
                 PluginMetaUpsert {
-                    meta_key: "ai.steps".into(),
+                    meta_key: "ext.score".into(),
                     meta_value: "30".into(),
                     num_value: Some(30.0),
                 },
@@ -369,16 +369,16 @@ mod tests {
         .unwrap();
         plugin_store::meta_set_batch(
             session.db_mut().conn_mut(),
-            "miaopic.exif-ai-inspector",
+            "third.demo-ext",
             "a2",
             &[
                 PluginMetaUpsert {
-                    meta_key: "ai.model".into(),
-                    meta_value: "flux_dev".into(),
+                    meta_key: "ext.tier".into(),
+                    meta_value: "basic_v2".into(),
                     num_value: None,
                 },
                 PluginMetaUpsert {
-                    meta_key: "ai.steps".into(),
+                    meta_key: "ext.score".into(),
                     meta_value: "12".into(),
                     num_value: Some(12.0),
                 },
@@ -390,7 +390,7 @@ mod tests {
         let r1 = search::search(
             session.db().conn(),
             &SearchRequest {
-                query_text: "A/META:ai.model=sdxl META:ai.steps+20".into(),
+                query_text: "A/META:ext.tier=premium META:ext.score+20".into(),
                 ..Default::default()
             },
         )
@@ -398,22 +398,22 @@ mod tests {
         assert_eq!(r1.total, 1);
         assert_eq!(r1.cards[0].id, "a1");
 
-        // 2. 注册插件 searchFields（MODEL / STEPS）
+        // 2. 注册第三方插件 searchFields（TIER / SCORE）
         set_registered_search_fields(vec![
             RegisteredSearchField {
-                plugin_id: "miaopic.exif-ai-inspector".into(),
-                field_key: "MODEL".into(),
-                label: "AI 模型".into(),
-                meta_key: "ai.model".into(),
+                plugin_id: "third.demo-ext".into(),
+                field_key: "TIER".into(),
+                label: "扩展档位".into(),
+                meta_key: "ext.tier".into(),
                 value_type: "string".into(),
                 supported_ops: vec!["=".into(), "!".into()],
                 hint: None,
             },
             RegisteredSearchField {
-                plugin_id: "miaopic.exif-ai-inspector".into(),
-                field_key: "STEPS".into(),
-                label: "迭代步数".into(),
-                meta_key: "ai.steps".into(),
+                plugin_id: "third.demo-ext".into(),
+                field_key: "SCORE".into(),
+                label: "扩展评分".into(),
+                meta_key: "ext.score".into(),
                 value_type: "number".into(),
                 supported_ops: vec!["=".into(), "+".into(), "-".into(), "~".into(), "!".into()],
                 hint: None,
@@ -423,7 +423,7 @@ mod tests {
         let r2 = search::search(
             session.db().conn(),
             &SearchRequest {
-                query_text: "A/MODEL=flux STEPS=10~15".into(),
+                query_text: "A/TIER=basic SCORE=10~15".into(),
                 ..Default::default()
             },
         )
@@ -431,11 +431,11 @@ mod tests {
         assert_eq!(r2.total, 1);
         assert_eq!(r2.cards[0].id, "a2");
 
-        // 排除语义（MODEL!sdxl）
+        // 排除语义（TIER!premium）
         let r3 = search::search(
             session.db().conn(),
             &SearchRequest {
-                query_text: "A/MODEL!sdxl".into(),
+                query_text: "A/TIER!premium".into(),
                 ..Default::default()
             },
         )
@@ -443,7 +443,7 @@ mod tests {
         assert_eq!(r3.total, 1);
         assert_eq!(r3.cards[0].id, "a2");
 
-        // 3. 数值等值精确性：插入 steps=300，META:ai.steps=30 绝不得误命中 300
+        // 3. 数值等值精确性：插入 score=300，META:ext.score=30 绝不得误命中 300
         session
             .db()
             .conn()
@@ -455,10 +455,10 @@ mod tests {
             .unwrap();
         plugin_store::meta_set_batch(
             session.db_mut().conn_mut(),
-            "miaopic.exif-ai-inspector",
+            "third.demo-ext",
             "a3",
             &[PluginMetaUpsert {
-                meta_key: "ai.steps".into(),
+                meta_key: "ext.score".into(),
                 meta_value: "300".into(),
                 num_value: Some(300.0),
             }],
@@ -467,19 +467,19 @@ mod tests {
         let r_exact = search::search(
             session.db().conn(),
             &SearchRequest {
-                query_text: "A/META:ai.steps=30".into(),
+                query_text: "A/META:ext.score=30".into(),
                 ..Default::default()
             },
         )
         .unwrap();
-        assert_eq!(r_exact.total, 1, "META:ai.steps=30 只能命中 30，绝不得误命中 300");
+        assert_eq!(r_exact.total, 1, "META:ext.score=30 只能命中 30，绝不得误命中 300");
         assert_eq!(r_exact.cards[0].id, "a1");
 
         // 4. 操作符白名单与非法非有限数字校验
         let err_op = search::search(
             session.db().conn(),
             &SearchRequest {
-                query_text: "A/MODEL+sdxl".into(),
+                query_text: "A/TIER+premium".into(),
                 ..Default::default()
             },
         )
@@ -489,7 +489,7 @@ mod tests {
         let err_nan = search::search(
             session.db().conn(),
             &SearchRequest {
-                query_text: "A/STEPS+NaN".into(),
+                query_text: "A/SCORE+NaN".into(),
                 ..Default::default()
             },
         )

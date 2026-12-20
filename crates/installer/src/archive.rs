@@ -295,6 +295,8 @@ pub fn extract_payload(
 /// 历史版本曾随包安装但现已下线的内置文件路径（用于无旧清单或二次覆盖升级时精准兜底清理）。
 const RETIRED_BUILTIN_FILES: &[&str] = &[
     "plugins-official/miaopic.format-imagemagick/manifest.json",
+    "plugins-official/miaopic.exif-ai-inspector/manifest.json",
+    "miaopic-plugin-sidecar.exe",
     "assets/imagemagick/policy.xml",
 ];
 

@@ -5,6 +5,7 @@ pub mod ext_meta;
 pub mod fts;
 pub mod sql;
 pub mod sql_ext;
+pub mod sql_meta;
 pub mod token;
 pub mod token_lex;
 pub mod value;

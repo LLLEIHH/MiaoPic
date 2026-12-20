@@ -44,6 +44,7 @@ image-webp = "0.2"
 tiff = "0.11"
 half = "2"
 flate2 = "1"
+brotli-decompressor = "5"
 zune-jpeg = "0.5"
 # 纯 Rust JPEG 编码器（(MIT OR Apache-2.0) AND IJG，支持 ICC 嵌入与 CMYK/灰度 Gain Map 编码）
 jpeg-encoder = "0.7"

@@ -223,6 +223,7 @@ struct ComputedRefreshUpdate {
     hdr_type: &'static str,
     phash: Option<i64>,
     colors: Vec<PaletteColor>,
+    parsed_meta: Option<crate::ingest_meta::ParsedAssetMetadata>,
 }
 
 fn load_refresh_targets(conn: &Connection, asset_ids: &[String]) -> MiaoResult<Vec<RefreshTarget>> {
@@ -336,6 +337,7 @@ fn compute_refresh_updates(
         let icc_profile = hdr_meta
             .map(|hm| hm.profile_label.trim().to_string())
             .filter(|s| !s.is_empty());
+        let parsed_meta = crate::ingest_meta::inspect_file_metadata(&target.id, abs, &ext, &new_hash);
 
         updates.push(ComputedRefreshUpdate {
             id: target.id.clone(),
@@ -351,6 +353,7 @@ fn compute_refresh_updates(
             hdr_type,
             phash,
             colors,
+            parsed_meta,
         });
     }
 
@@ -387,6 +390,9 @@ fn apply_refresh_updates(conn: &Connection, updates: &[ComputedRefreshUpdate]) -
             now,
             u.id
         ])?;
+        if let Some(ref pm) = u.parsed_meta {
+            let _ = crate::ingest_meta::persist_parsed_metadata(conn, pm, true);
+        }
     }
     Ok(updates.len())
 }

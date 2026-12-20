@@ -12,6 +12,7 @@ pub mod cache;
 pub mod comfy_templates;
 pub mod conn;
 pub mod embeddings;
+pub mod exif_meta;
 pub mod folder_export;
 pub mod folders;
 pub mod fractional;

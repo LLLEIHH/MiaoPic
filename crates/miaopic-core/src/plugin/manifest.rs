@@ -49,7 +49,10 @@ pub const KNOWN_PLACEMENTS: &[&str] = &[
 ];
 
 /// 保留的内置 Omni-Bar 字段前缀，插件 `searchFields` 不得覆盖。
-const RESERVED_SEARCH_FIELDS: &[&str] = &["W", "H", "R", "S", "F", "T", "C", "D", "HDR", "META"];
+const RESERVED_SEARCH_FIELDS: &[&str] = &[
+    "W", "H", "R", "S", "F", "T", "C", "D", "HDR", "META", "MODEL", "LORA", "SRC", "OCR", "GEN",
+    "STEPS", "CFG", "SAMPLER", "SEED", "ISO", "CAMERA", "LENS", "FOCAL", "APERTURE", "SHUTTER",
+];
 
 macro_rules! ensure_valid {
     ($cond:expr, $($arg:tt)+) => {
@@ -494,7 +497,10 @@ pub fn load_plugin_dir(
 }
 
 /// 已退役的官方内置插件 ID（防止覆盖升级残留的旧目录再次出现在插件列表中）。
-const RETIRED_OFFICIAL_PLUGIN_IDS: &[&str] = &["miaopic.format-imagemagick"];
+const RETIRED_OFFICIAL_PLUGIN_IDS: &[&str] = &[
+    "miaopic.format-imagemagick",
+    "miaopic.exif-ai-inspector",
+];
 
 /// 扫描多个插件根目录（如 `plugins-official/` 与用户插件目录），按 `id` 去重返回已发现插件列表。
 pub fn discover_plugins(

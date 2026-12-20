@@ -71,6 +71,7 @@ struct PreparedEagleItem {
     fts_fn_tok: String,
     fts_note_tok: String,
     fts_tags_tok: String,
+    parsed_meta: Option<crate::ingest_meta::ParsedAssetMetadata>,
 }
 
 enum PreparedEagleStage {
@@ -258,6 +259,9 @@ fn import_library_inner(
                                 at_stmt.execute(params![item.asset_id, tag_id, now])?;
                             }
                         }
+                        if let Some(ref pm) = item.parsed_meta {
+                            crate::ingest_meta::persist_parsed_metadata(&tx, pm, true)?;
+                        }
                         Ok((colors_n, newly_created_tags))
                     });
                     match res {
@@ -324,11 +328,15 @@ fn prepare_eagle_item(
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| item.name.clone());
 
+    let asset_id = crate::db::ids::new_id();
+    let ext_lower = item.ext.to_ascii_lowercase();
+    let parsed_meta = crate::ingest_meta::inspect_file_metadata(&asset_id, &item.file_path, &ext_lower, &hash);
+
     PreparedEagleStage::Ready(Box::new(PreparedEagleItem {
-        asset_id: crate::db::ids::new_id(),
+        asset_id,
         rel_path: rel_path_of(library_dir, &item.file_path),
         file_name,
-        ext: item.ext.to_ascii_lowercase(),
+        ext: ext_lower,
         file_size: if item.file_size > 0 { item.file_size } else { actual_len as i64 },
         hash,
         width,
@@ -344,6 +352,7 @@ fn prepare_eagle_item(
         fts_fn_tok: crate::search::fts::tokenize_for_index(&item.name).unwrap_or_default(),
         fts_note_tok: crate::search::fts::tokenize_for_index(&item.annotation).unwrap_or_default(),
         fts_tags_tok: crate::search::fts::tokenize_for_index(&item.tags.join(" ")).unwrap_or_default(),
+        parsed_meta,
     }))
 }
 

@@ -1,17 +1,25 @@
-//! 图像容器底层块流式提取：PNG (`tEXt`/`zTXt`/`iTXt`/`caBX`)、WebP (`EXIF`/`XMP `)、JPEG (`APP1`/`APP11`/`COM`)。
+//! 图像容器底层块流式提取：
+//! - PNG (`tEXt`/`zTXt`/`iTXt`/`eXIf`/`caBX` + `Raw profile type exif`)
+//! - WebP (`EXIF`/`XMP `/`C2PA`/`jumb`)
+//! - JPEG (`APP1` EXIF/XMP、`APP11` JUMBF C2PA、`COM`)
+//! - TIFF (direct IFD + tag 700 XMP)
 //!
-//! 所有读取均设置严格内存预算，跳过大体积图像像素载荷（如 PNG `IDAT` / WebP `VP8*`），
-//! 单张大图元数据探测通常在 < 0.2ms 内完成。
+//! ISOBMFF（AVIF/HEIF/HEIC）与 JXL 见 `isobmff_meta.rs`，相机 RAW 见 `raw_meta.rs`。
 
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 
 use flate2::read::ZlibDecoder;
 
+use crate::db::exif_meta::AssetExifMetadata;
+
+use super::exif_tiff::{merge_exif_into, parse_tiff_exif, ParsedTiffExif};
+
 const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const MAX_TEXT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TOTAL_TEXT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_C2PA_BYTES: usize = 2 * 1024 * 1024;
+const MAX_TIFF_READ_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_CHUNKS: usize = 100_000;
 
 /// 从容器头/扩展块中提取的原始元数据载体。
@@ -21,9 +29,31 @@ pub struct RawContainerMeta {
     pub xmp_xml: Vec<String>,
     pub exif_texts: Vec<String>,
     pub c2pa_raw: Vec<u8>,
+    pub exif: Option<AssetExifMetadata>,
+    pub has_camera_make: bool,
 }
 
-/// 流式扫描 PNG 全部块（跳过大体积 `IDAT`，捕获 `tEXt`/`zTXt`/`iTXt` 与 C2PA `caBX`）。
+impl RawContainerMeta {
+    /// 合并一段 TIFF/EXIF 解析结果（结构化 EXIF + 内嵌 AI 文本/XMP）。
+    pub fn merge_tiff_exif(&mut self, parsed: ParsedTiffExif) {
+        if parsed.has_camera_make {
+            self.has_camera_make = true;
+        }
+        if parsed.exif.has_meaningful_data() {
+            match &mut self.exif {
+                Some(dst) => merge_exif_into(dst, &parsed.exif),
+                None => self.exif = Some(parsed.exif),
+            }
+        }
+        for (k, v) in parsed.text_chunks {
+            self.text_chunks.entry(k).or_insert(v);
+        }
+        self.xmp_xml.extend(parsed.xmp_xml);
+        self.exif_texts.extend(parsed.exif_texts);
+    }
+}
+
+/// 流式扫描 PNG 全部块（跳过大体积 `IDAT`，捕获 `tEXt`/`zTXt`/`iTXt`/`eXIf`/`caBX` 及 `Raw profile type exif`）。
 pub fn extract_png_meta<R: Read + Seek>(reader: &mut R) -> RawContainerMeta {
     let mut out = RawContainerMeta::default();
     let Ok(total_len) = reader.seek(SeekFrom::End(0)) else {
@@ -73,6 +103,12 @@ pub fn extract_png_meta<R: Read + Seek>(reader: &mut R) -> RawContainerMeta {
                         text_budget += added;
                         if k == "XML:com.adobe.xmp" {
                             out.xmp_xml.push(v);
+                        } else if k.eq_ignore_ascii_case("Raw profile type exif") {
+                            if let Some(exif_bytes) = decode_raw_profile_hex(&v) {
+                                if let Some(parsed) = parse_tiff_exif(&exif_bytes) {
+                                    out.merge_tiff_exif(parsed);
+                                }
+                            }
                         } else {
                             out.text_chunks.insert(k, v);
                         }
@@ -90,7 +126,9 @@ pub fn extract_png_meta<R: Read + Seek>(reader: &mut R) -> RawContainerMeta {
         } else if &ctype == b"eXIf" && (len as usize) <= MAX_TEXT_CHUNK_BYTES {
             let mut data = vec![0u8; len as usize];
             if reader.read_exact(&mut data).is_ok() {
-                out.exif_texts.extend(extract_exif_user_strings(&data));
+                if let Some(parsed) = parse_tiff_exif(&data) {
+                    out.merge_tiff_exif(parsed);
+                }
             }
         }
 
@@ -101,7 +139,7 @@ pub fn extract_png_meta<R: Read + Seek>(reader: &mut R) -> RawContainerMeta {
     out
 }
 
-/// 流式扫描 RIFF WebP 块（跳过 `VP8`/`VP8L`/`ANMF` 图像帧，仅读 `EXIF`/`XMP `/`C2PA`）。
+/// 流式扫描 RIFF WebP 块（跳过 `VP8`/`VP8L`/`ANMF` 图像帧，仅读 `EXIF`/`XMP `/`C2PA`/`jumb`）。
 pub fn extract_webp_meta<R: Read + Seek>(reader: &mut R) -> RawContainerMeta {
     let mut out = RawContainerMeta::default();
     let Ok(total_len) = reader.seek(SeekFrom::End(0)) else {
@@ -144,8 +182,9 @@ pub fn extract_webp_meta<R: Read + Seek>(reader: &mut R) -> RawContainerMeta {
         } else if &fourcc == b"EXIF" && (len as usize) <= MAX_TEXT_CHUNK_BYTES {
             let mut data = vec![0u8; len as usize];
             if reader.read_exact(&mut data).is_ok() {
-                let slice = data.strip_prefix(b"Exif\0\0").unwrap_or(&data);
-                out.exif_texts.extend(extract_exif_user_strings(slice));
+                if let Some(parsed) = parse_tiff_exif(&data) {
+                    out.merge_tiff_exif(parsed);
+                }
             }
         } else if (&fourcc == b"C2PA" || &fourcc == b"jumb")
             && (len as usize) <= MAX_C2PA_BYTES
@@ -185,7 +224,6 @@ pub fn extract_jpeg_meta<R: Read + Seek>(reader: &mut R) -> RawContainerMeta {
         if reader.read_exact(&mut mark).is_err() {
             break;
         }
-        // 跳过连续 0xFF 填充字节
         while mark[0] == 0xFF && mark[1] == 0xFF {
             let mut b = [0u8; 1];
             if reader.read_exact(&mut b).is_err() {
@@ -197,11 +235,9 @@ pub fn extract_jpeg_meta<R: Read + Seek>(reader: &mut R) -> RawContainerMeta {
             break;
         }
         let code = mark[1];
-        // SOS (0xDA) / EOI (0xD9) 后即进入熵编码像素流，无需继续读
         if code == 0xDA || code == 0xD9 {
             break;
         }
-        // RST0..RST7 与 TEM 无长度字段
         if (0xD0..=0xD8).contains(&code) || code == 0x01 {
             continue;
         }
@@ -229,11 +265,12 @@ pub fn extract_jpeg_meta<R: Read + Seek>(reader: &mut R) -> RawContainerMeta {
                         if let Some(xmp) = data.strip_prefix(b"http://ns.adobe.com/xap/1.0/\0") {
                             out.xmp_xml.push(String::from_utf8_lossy(xmp).into_owned());
                         } else if let Some(exif) = data.strip_prefix(b"Exif\0\0") {
-                            out.exif_texts.extend(extract_exif_user_strings(exif));
+                            if let Some(parsed) = parse_tiff_exif(exif) {
+                                out.merge_tiff_exif(parsed);
+                            }
                         }
                     }
                     0xEB => {
-                        // APP11 JUMBF（ISO/IEC 19566-5）：跳 2 字节 CI + 2 字节 En + 4 字节 Z，拼接 C2PA 负载
                         if data.len() > 8 && (&data[0..2] == b"JP" || contains_ascii(&data, b"c2pa")) {
                             let avail = MAX_C2PA_BYTES.saturating_sub(out.c2pa_raw.len());
                             let take = payload_len.min(avail);
@@ -253,6 +290,22 @@ pub fn extract_jpeg_meta<R: Read + Seek>(reader: &mut R) -> RawContainerMeta {
         if reader.seek(SeekFrom::Start(next_pos)).is_err() {
             break;
         }
+    }
+    out
+}
+
+/// 读取 TIFF 文件头部（上限 2 MB）并解析 IFD0 / Exif SubIFD / GPS SubIFD 与 tag 700 XMP。
+pub fn extract_tiff_meta<R: Read + Seek>(reader: &mut R) -> RawContainerMeta {
+    let mut out = RawContainerMeta::default();
+    if reader.seek(SeekFrom::Start(0)).is_err() {
+        return out;
+    }
+    let mut buf = Vec::with_capacity(64 * 1024);
+    if reader.take(MAX_TIFF_READ_BYTES).read_to_end(&mut buf).is_err() {
+        return out;
+    }
+    if let Some(parsed) = parse_tiff_exif(&buf) {
+        out.merge_tiff_exif(parsed);
     }
     out
 }
@@ -298,132 +351,44 @@ fn inflate_utf8(compressed: &[u8]) -> Option<String> {
     Some(out)
 }
 
-/// 从 TIFF/EXIF 二进制块中安全提取 `ImageDescription` (0x010E)、`Make` (0x010F)、`Software` (0x0131)、
-/// `XPComment` (0x9C9C) 与 Exif SubIFD `UserComment` (0x9286) 文本（兼容 A1111/ComfyUI 写进 WebP/JPEG EXIF 的参数）。
+/// 解码 ImageMagick / GIMP 写入 PNG `Raw profile type exif` 的十六进制载荷。
+fn decode_raw_profile_hex(text: &str) -> Option<Vec<u8>> {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    // 跳过首部类型名（如 "exif"）与十进制长度行（如 "1234"）
+    let first = lines.next()?;
+    let hex_body: String = if first.eq_ignore_ascii_case("exif") {
+        let _len_line = lines.next();
+        lines.collect()
+    } else if first.bytes().all(|b| b.is_ascii_digit()) {
+        lines.collect()
+    } else {
+        std::iter::once(first).chain(lines).collect()
+    };
+    let clean: Vec<u8> = hex_body.bytes().filter(|b| b.is_ascii_hexdigit()).collect();
+    if clean.len() < 16 || clean.len() % 2 != 0 || clean.len() > MAX_TEXT_CHUNK_BYTES * 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for pair in clean.chunks_exact(2) {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 兼容旧接口：提取 TIFF/EXIF 内的文本字符串列表。
 pub fn extract_exif_user_strings(tiff: &[u8]) -> Vec<String> {
-    let mut out = Vec::new();
-    if tiff.len() < 8 {
-        return out;
-    }
-    let le = match &tiff[0..2] {
-        b"II" => true,
-        b"MM" => false,
-        _ => return out,
-    };
-    let rd16 = |off: usize| -> Option<u16> {
-        let s = tiff.get(off..off + 2)?;
-        Some(if le { u16::from_le_bytes([s[0], s[1]]) } else { u16::from_be_bytes([s[0], s[1]]) })
-    };
-    let rd32 = |off: usize| -> Option<u32> {
-        let s = tiff.get(off..off + 4)?;
-        Some(if le {
-            u32::from_le_bytes([s[0], s[1], s[2], s[3]])
-        } else {
-            u32::from_be_bytes([s[0], s[1], s[2], s[3]])
-        })
-    };
-    if rd16(2) != Some(42) {
-        return out;
-    }
-    let Some(ifd0) = rd32(4).map(|v| v as usize) else {
-        return out;
-    };
-
-    let mut sub_ifds = Vec::new();
-    let parse_ifd = |ifd_off: usize, sub_out: &mut Vec<usize>, texts: &mut Vec<String>| {
-        let Some(cnt) = rd16(ifd_off).map(|v| v as usize) else {
-            return;
-        };
-        for i in 0..cnt.min(256) {
-            let entry = ifd_off + 2 + i * 12;
-            let (Some(tag), Some(dtype), Some(count), Some(val_off)) =
-                (rd16(entry), rd16(entry + 2), rd32(entry + 4), rd32(entry + 8))
-            else {
-                break;
-            };
-            if tag == 0x8769 {
-                sub_out.push(val_off as usize);
-                continue;
-            }
-            if !matches!(tag, 0x010E | 0x010F | 0x0110 | 0x0131 | 0x9286 | 0x9C9C) {
-                continue;
-            }
-            let unit = match dtype {
-                1 | 2 | 7 => 1usize,
-                _ => continue,
-            };
-            let byte_len = (count as usize).saturating_mul(unit);
-            if byte_len == 0 || byte_len > MAX_TEXT_CHUNK_BYTES {
-                continue;
-            }
-            let slice = if byte_len <= 4 {
-                tiff.get(entry + 8..entry + 8 + byte_len)
-            } else {
-                let off = val_off as usize;
-                tiff.get(off..off.saturating_add(byte_len))
-            };
-            let Some(bytes) = slice else {
-                continue;
-            };
-            let decoded = match tag {
-                0x9286 => decode_exif_user_comment(bytes, le),
-                0x9C9C => decode_utf16_le(bytes),
-                _ => String::from_utf8_lossy(bytes).trim_matches('\0').trim().to_string(),
-            };
-            if !decoded.is_empty() {
-                if tag == 0x010F {
-                    texts.push(format!("EXIF_MAKE:{decoded}"));
-                } else if tag == 0x0131 {
-                    texts.push(format!("EXIF_SOFTWARE:{decoded}"));
-                } else {
-                    texts.push(decoded);
-                }
-            }
-        }
-    };
-
-    parse_ifd(ifd0, &mut sub_ifds, &mut out);
-    for sub in sub_ifds {
-        let mut dummy = Vec::new();
-        parse_ifd(sub, &mut dummy, &mut out);
-    }
-    out
-}
-
-fn decode_exif_user_comment(bytes: &[u8], default_le: bool) -> String {
-    if bytes.len() >= 8 {
-        match &bytes[0..8] {
-            b"UNICODE\0" => {
-                let payload = &bytes[8..];
-                // 优先判断大端/小端 BOM 或零字节分布（A1111 写 WebP/JPEG 常为 UTF-16BE）
-                if payload.starts_with(&[0xFE, 0xFF]) {
-                    return decode_utf16_be(&payload[2..]);
-                }
-                if payload.starts_with(&[0xFF, 0xFE]) {
-                    return decode_utf16_le(&payload[2..]);
-                }
-                let be_zeros = payload.iter().step_by(2).take(32).filter(|&&b| b == 0).count();
-                let le_zeros = payload.iter().skip(1).step_by(2).take(32).filter(|&&b| b == 0).count();
-                let use_be = if be_zeros != le_zeros { be_zeros > le_zeros } else { !default_le };
-                return if use_be { decode_utf16_be(payload) } else { decode_utf16_le(payload) };
-            }
-            b"ASCII\0\0\0" => {
-                return String::from_utf8_lossy(&bytes[8..]).trim_matches('\0').trim().to_string();
-            }
-            _ => {}
-        }
-    }
-    String::from_utf8_lossy(bytes).trim_matches('\0').trim().to_string()
-}
-
-fn decode_utf16_be(bytes: &[u8]) -> String {
-    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
-    String::from_utf16_lossy(&units).trim_matches('\0').trim().to_string()
-}
-
-fn decode_utf16_le(bytes: &[u8]) -> String {
-    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-    String::from_utf16_lossy(&units).trim_matches('\0').trim().to_string()
+    parse_tiff_exif(tiff).map(|p| p.exif_texts).unwrap_or_default()
 }
 
 pub(crate) fn contains_ascii(haystack: &[u8], needle: &[u8]) -> bool {

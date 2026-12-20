@@ -101,6 +101,101 @@ fn apply_filter(spec: &mut QuerySpec, conn: &Connection, f: &FilterNode) -> Miao
         Field::Lora => apply_ai_lora(spec, op, &f.value),
         Field::Provenance => apply_provenance(spec, op, &f.value),
         Field::Ocr => apply_ocr(spec, op, &f.value),
+        Field::Generator => super::sql_meta::apply_meta_text(
+            spec,
+            "asset_ai_metadata",
+            "m",
+            "LOWER(m.generator)",
+            "GEN",
+            op,
+            &f.value,
+        ),
+        Field::Sampler => super::sql_meta::apply_meta_text(
+            spec,
+            "asset_ai_metadata",
+            "m",
+            "LOWER(m.sampler)",
+            "SAMPLER",
+            op,
+            &f.value,
+        ),
+        Field::Seed => super::sql_meta::apply_meta_text(
+            spec,
+            "asset_ai_metadata",
+            "m",
+            "LOWER(m.seed)",
+            "SEED",
+            op,
+            &f.value,
+        ),
+        Field::Steps => super::sql_meta::apply_meta_int(spec, "asset_ai_metadata", "m", "steps", "STEPS", op, &f.value),
+        Field::Cfg => super::sql_meta::apply_meta_float(
+            spec,
+            "asset_ai_metadata",
+            "m",
+            "cfg_scale",
+            "CFG",
+            1e-4,
+            0.0,
+            op,
+            &f.value,
+            |s| super::sql_meta::parse_positive_float(s, "CFG"),
+        ),
+        Field::Camera => super::sql_meta::apply_meta_text(
+            spec,
+            "asset_exif_metadata",
+            "e",
+            "LOWER(e.make || ' ' || e.model)",
+            "CAMERA",
+            op,
+            &f.value,
+        ),
+        Field::Lens => super::sql_meta::apply_meta_text(
+            spec,
+            "asset_exif_metadata",
+            "e",
+            "LOWER(e.lens_make || ' ' || e.lens_model)",
+            "LENS",
+            op,
+            &f.value,
+        ),
+        Field::Iso => super::sql_meta::apply_meta_int(spec, "asset_exif_metadata", "e", "iso", "ISO", op, &f.value),
+        Field::Focal => super::sql_meta::apply_meta_float(
+            spec,
+            "asset_exif_metadata",
+            "e",
+            "focal_length_mm",
+            "FOCAL",
+            0.5,
+            0.0,
+            op,
+            &f.value,
+            super::sql_meta::parse_focal_mm,
+        ),
+        Field::Aperture => super::sql_meta::apply_meta_float(
+            spec,
+            "asset_exif_metadata",
+            "e",
+            "f_number",
+            "APERTURE",
+            0.05,
+            0.0,
+            op,
+            &f.value,
+            super::sql_meta::parse_aperture,
+        ),
+        Field::Shutter => super::sql_meta::apply_meta_float(
+            spec,
+            "asset_exif_metadata",
+            "e",
+            "exposure_time_s",
+            "SHUTTER",
+            1e-6,
+            0.02,
+            op,
+            &f.value,
+            super::sql_meta::parse_shutter_secs,
+        ),
         Field::Color | Field::Date => Ok(()),
     }
 }
@@ -237,7 +332,7 @@ fn escape_like(raw: &str) -> String {
     out
 }
 
-/// AI 模型筛选（`MODEL=flux` / `MODEL=sdxl,flux` / `MODEL!sdxl`）：同时命中结构化 `asset_ai_metadata` 与兼容旧插件 `plugin_asset_meta`。
+/// AI 模型筛选（`MODEL=flux` / `MODEL=sdxl,flux` / `MODEL!sdxl`）：直接查询内置结构化 `asset_ai_metadata`。
 fn apply_ai_model(spec: &mut QuerySpec, op: Op, raw: &str) -> MiaoResult<()> {
     if !matches!(op, Op::Eq | Op::Neq) {
         return Err(MiaoError::QuerySyntax(
@@ -249,25 +344,15 @@ fn apply_ai_model(spec: &mut QuerySpec, op: Op, raw: &str) -> MiaoResult<()> {
         return Err(MiaoError::QuerySyntax("MODEL 后缺少模型名称".into()));
     }
     let mut ai_ors = Vec::with_capacity(items.len());
-    let mut plug_ors = Vec::with_capacity(items.len());
     for item in items {
-        let pat = escape_like(&item);
-        let p1 = spec.bind(Box::new(pat.clone()));
-        let p2 = spec.bind(Box::new(pat));
-        ai_ors.push(format!("LOWER(m.base_model) LIKE ?{p1} ESCAPE '\\'"));
-        plug_ors.push(format!("LOWER(pm.meta_value) LIKE ?{p2} ESCAPE '\\'"));
+        let p = spec.bind(Box::new(escape_like(&item)));
+        ai_ors.push(format!("LOWER(m.base_model) LIKE ?{p} ESCAPE '\\'"));
     }
-    let pred = format!(
-        "(EXISTS (SELECT 1 FROM asset_ai_metadata m WHERE m.asset_id = a.id AND ({})) \
-         OR EXISTS (SELECT 1 FROM plugin_asset_meta pm WHERE pm.asset_id = a.id AND pm.meta_key = 'ai.model' AND ({})))",
-        ai_ors.join(" OR "),
-        plug_ors.join(" OR ")
-    );
-    if op == Op::Eq {
-        spec.push_condition(pred);
-    } else {
-        spec.push_condition(format!("NOT {pred}"));
-    }
+    let kw = if op == Op::Eq { "EXISTS" } else { "NOT EXISTS" };
+    spec.push_condition(format!(
+        "{kw} (SELECT 1 FROM asset_ai_metadata m WHERE m.asset_id = a.id AND ({}))",
+        ai_ors.join(" OR ")
+    ));
     Ok(())
 }
 

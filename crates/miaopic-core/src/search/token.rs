@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-/// 指令字段（内置 14 个原生字段）。
+/// 指令字段（内置 25 个原生字段，含 EXIF 与 AI 参数检索）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Field {
     Width,
@@ -21,6 +21,17 @@ pub enum Field {
     Lora,
     Provenance,
     Ocr,
+    Generator,
+    Steps,
+    Cfg,
+    Sampler,
+    Seed,
+    Iso,
+    Camera,
+    Lens,
+    Focal,
+    Aperture,
+    Shutter,
 }
 
 impl Field {
@@ -40,6 +51,17 @@ impl Field {
             Field::Lora => (None, "LORA", "LoRA"),
             Field::Provenance => (None, "SRC", "来源"),
             Field::Ocr => (None, "OCR", "图内文字"),
+            Field::Generator => (None, "GEN", "AI 工具"),
+            Field::Steps => (None, "STEPS", "步数"),
+            Field::Cfg => (None, "CFG", "CFG"),
+            Field::Sampler => (None, "SAMPLER", "采样器"),
+            Field::Seed => (None, "SEED", "种子"),
+            Field::Iso => (None, "ISO", "ISO"),
+            Field::Camera => (None, "CAMERA", "相机"),
+            Field::Lens => (None, "LENS", "镜头"),
+            Field::Focal => (None, "FOCAL", "焦距"),
+            Field::Aperture => (None, "APERTURE", "光圈"),
+            Field::Shutter => (None, "SHUTTER", "快门"),
         }
     }
 
@@ -59,22 +81,29 @@ impl Field {
         }
     }
 
-    /// 从序列化字符串名还原字段（支持多字符 `HDR`/`MODEL`/`LORA`/`SRC`/`OCR` 与单字符字段）。
+    /// 从序列化字符串名还原字段（支持多字符内置字段与单字符字段）。
     pub fn from_name(s: &str) -> Option<Self> {
-        if s.eq_ignore_ascii_case("HDR") {
-            return Some(Field::Hdr);
-        }
-        if s.eq_ignore_ascii_case("MODEL") {
-            return Some(Field::Model);
-        }
-        if s.eq_ignore_ascii_case("LORA") {
-            return Some(Field::Lora);
-        }
-        if s.eq_ignore_ascii_case("SRC") {
-            return Some(Field::Provenance);
-        }
-        if s.eq_ignore_ascii_case("OCR") {
-            return Some(Field::Ocr);
+        for (name, field) in [
+            ("HDR", Field::Hdr),
+            ("MODEL", Field::Model),
+            ("LORA", Field::Lora),
+            ("SRC", Field::Provenance),
+            ("OCR", Field::Ocr),
+            ("GEN", Field::Generator),
+            ("STEPS", Field::Steps),
+            ("CFG", Field::Cfg),
+            ("SAMPLER", Field::Sampler),
+            ("SEED", Field::Seed),
+            ("ISO", Field::Iso),
+            ("CAMERA", Field::Camera),
+            ("LENS", Field::Lens),
+            ("FOCAL", Field::Focal),
+            ("APERTURE", Field::Aperture),
+            ("SHUTTER", Field::Shutter),
+        ] {
+            if s.eq_ignore_ascii_case(name) {
+                return Some(field);
+            }
         }
         let mut chars = s.chars();
         let first = chars.next()?;

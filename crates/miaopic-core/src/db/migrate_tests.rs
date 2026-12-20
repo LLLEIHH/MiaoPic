@@ -30,6 +30,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "ai_chat_messages",
     "comfy_workflow_templates",
     "asset_ai_metadata",
+    "asset_exif_metadata",
     "asset_loras",
     "asset_stacks",
     "asset_stack_items",
@@ -62,8 +63,8 @@ fn fresh_db_migrates_to_current_version() {
     assert_eq!(report.before, 0);
     assert_eq!(report.after, CURRENT_SCHEMA_VERSION);
     assert!(report.changed());
-    // 新库也要跑完全部版本（v2..v15 在空库上幂等）
-    assert_eq!(report.applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    // 新库也要跑完全部版本（v2..v16 在空库上幂等）
+    assert_eq!(report.applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
 }
 
 #[test]
@@ -92,7 +93,7 @@ fn migration_is_idempotent() {
     assert!(second.applied.is_empty());
 
     // 版本记录不得重复插入
-    assert_eq!(applied_versions(db.conn()).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    assert_eq!(applied_versions(db.conn()).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
 }
 
 #[test]
@@ -301,4 +302,89 @@ fn v15_creates_reference_packs_and_watch_inboxes_tables() {
             .unwrap();
         assert_eq!(cnt, 1, "缺少 v15 索引: {idx}");
     }
+}
+
+#[test]
+fn v16_migrates_legacy_exif_ai_plugin_meta_and_cleans_up() {
+    let tmp = TempDir::new().unwrap();
+    let mut db = Db::open(tmp.path().join("v16.db"), OpenMode::ReadWrite).unwrap();
+    migrate(db.conn_mut()).unwrap();
+
+    // 模拟停留在 v15 的存量库，写入旧官方插件数据后重跑 v16
+    db.conn_mut().pragma_update(None, "foreign_keys", "OFF").unwrap();
+    db.conn_mut()
+        .execute_batch(
+            "DELETE FROM schema_migrations WHERE version = 16;
+             DROP TABLE IF EXISTS asset_exif_metadata;
+             INSERT INTO library_roots (id,name,root_path,mode,is_offline,created_at,updated_at)
+             VALUES ('r1','root','C:/tmp','managed',0,1,1);
+             INSERT INTO assets (id,root_id,rel_path,file_name,ext,file_size,file_hash,natural_width,natural_height,aspect_ratio,color_mode,bit_depth,rating,note,source_url,is_offline,is_trashed,mtime_ms,imported_at,updated_at,hlc_ts)
+             VALUES ('a1','r1','p.jpg','p.jpg','jpg',100,'h1',800,600,1.333,'RGB',8,0,'','',0,0,1,1,1,'');
+             INSERT INTO plugin_asset_meta (asset_id,plugin_id,meta_key,meta_value,num_value,updated_at) VALUES
+               ('a1','miaopic.exif-ai-inspector','exif.make','SONY',NULL,1),
+               ('a1','miaopic.exif-ai-inspector','exif.model','ILCE-7M4',NULL,1),
+               ('a1','miaopic.exif-ai-inspector','exif.iso','800',800.0,1),
+               ('a1','miaopic.exif-ai-inspector','exif.fnumber','f/2.8',2.8,1),
+               ('a1','miaopic.exif-ai-inspector','exif.exposure','1/250s',NULL,1),
+               ('a1','miaopic.exif-ai-inspector','exif.focal_length','50mm',50.0,1),
+               ('a1','miaopic.exif-ai-inspector','ai.model','flux_dev',NULL,1),
+               ('a1','miaopic.exif-ai-inspector','ai.prompt','neon alley',NULL,1),
+               ('a1','third.other','custom.key','keep_me',NULL,1);
+             INSERT INTO plugin_kv (plugin_id,key,value_json,updated_at) VALUES
+               ('miaopic.exif-ai-inspector','last','1',1),
+               ('third.other','k','2',1);",
+        )
+        .unwrap();
+    db.conn_mut().pragma_update(None, "foreign_keys", "ON").unwrap();
+
+    let report = migrate(db.conn_mut()).unwrap();
+    assert_eq!(report.before, 15);
+    assert_eq!(report.after, 16);
+    assert_eq!(report.applied, vec![16]);
+
+    let exif = crate::db::exif_meta::get_exif_metadata(db.conn(), "a1")
+        .unwrap()
+        .expect("旧 exif.* 应回填至 asset_exif_metadata");
+    assert_eq!(exif.make, "SONY");
+    assert_eq!(exif.model, "ILCE-7M4");
+    assert_eq!(exif.iso, Some(800));
+    assert_eq!(exif.f_number, Some(2.8));
+    assert!((exif.exposure_time_s.unwrap() - 0.004).abs() < 1e-6);
+    assert_eq!(exif.exposure_label, "1/250s");
+    assert_eq!(exif.focal_length_mm, Some(50.0));
+    assert_eq!(exif.parser_version, 0);
+
+    let ai = crate::db::ai_meta::get_ai_metadata(db.conn(), "a1")
+        .unwrap()
+        .expect("旧 ai.* 应回填至 asset_ai_metadata");
+    assert_eq!(ai.base_model, "flux_dev");
+    assert_eq!(ai.positive_prompt, "neon alley");
+
+    let old_meta_cnt: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM plugin_asset_meta WHERE plugin_id = 'miaopic.exif-ai-inspector'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let other_meta_cnt: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM plugin_asset_meta WHERE plugin_id = 'third.other'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let old_kv_cnt: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM plugin_kv WHERE plugin_id = 'miaopic.exif-ai-inspector'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(old_meta_cnt, 0);
+    assert_eq!(other_meta_cnt, 1, "不得误删第三方插件数据");
+    assert_eq!(old_kv_cnt, 0);
 }

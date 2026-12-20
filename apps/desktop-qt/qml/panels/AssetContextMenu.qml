@@ -267,6 +267,11 @@ Item {
                 onTriggered: AssetContextController.refreshThumbnails(ctxRoot.targetAssetIds)
             }
             MContextMenuItem {
+                enabled: ctxRoot.canWrite && !ctxRoot.isOffline && !AiMcpController.aiMetaRescanning
+                text: "解析 EXIF / AI 参数"
+                onTriggered: AiMcpController.rescanAiMetadata(ctxRoot.targetAssetIds)
+            }
+            MContextMenuItem {
                 visible: ctxRoot.isSingle; text: "查看引用的白板"
                 onTriggered: ctxRoot.requestBoardRefs(ctxRoot.primaryId)
             }

@@ -375,6 +375,8 @@ Item {
                     else if (act === "watchInboxes") AiMcpController.setWatchInboxModalOpen(true)
                     else if (act === "insights") host.insightsModalOpen = true
                     else if (act === "batchExport") host.openBatchExport(host.selectedAssetIds)
+                    else if (act === "rescanSelectedMeta") AiMcpController.rescanAiMetadata(host.selectedAssetIds)
+                    else if (act === "rescanAllMeta") AiMcpController.rescanAiMetadata([])
                     else if (act === "toggleFilterBar") { if (host.lightboxOpen) host.closeLightboxRequested(); AppShellController.activePage = "gallery"; AppShellController.toggleFilterBar() }
                     else if (act === "toggleHue") { if (host.lightboxOpen) host.closeLightboxRequested(); AppShellController.activePage = "gallery"; AppShellController.toggleHueExplorer() }
                     else if (act === "toggleTheme") Theme.toggleTheme()

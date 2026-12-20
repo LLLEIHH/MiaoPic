@@ -91,7 +91,7 @@ struct PreparedWatchInsert {
     fts_note_tok: String,
     fts_tags_tok: String,
     tags: Vec<String>,
-    ai_meta: Option<crate::db::ai_meta::AssetAiMetadata>,
+    parsed_meta: Option<crate::ingest_meta::ParsedAssetMetadata>,
 }
 
 enum PreparedWatchOp {
@@ -437,8 +437,7 @@ fn prepare_eagle_insert(
     };
 
     let asset_id = crate::db::ids::new_id();
-    let ai_meta = crate::ingest_meta::inspect_file_ai_metadata(&asset_id, &item.file_path, &item.ext, &hash)
-        .filter(|m| m.has_meaningful_data());
+    let parsed_meta = crate::ingest_meta::inspect_file_metadata(&asset_id, &item.file_path, &item.ext, &hash);
 
     Ok(PreparedWatchInsert {
         asset_id,
@@ -463,7 +462,7 @@ fn prepare_eagle_insert(
         fts_note_tok: crate::search::fts::tokenize_for_index(&item.annotation).unwrap_or_default(),
         fts_tags_tok: crate::search::fts::tokenize_for_index(&tags_joined).unwrap_or_default(),
         tags: item.tags,
-        ai_meta,
+        parsed_meta,
     })
 }
 
@@ -506,8 +505,7 @@ fn prepare_plain_insert(
     let (aspect, w, h) = normalize_dims(i64::from(meta.width), i64::from(meta.height));
 
     let asset_id = crate::db::ids::new_id();
-    let ai_meta = crate::ingest_meta::inspect_file_ai_metadata(&asset_id, file_path, ext, &meta.hash)
-        .filter(|m| m.has_meaningful_data());
+    let parsed_meta = crate::ingest_meta::inspect_file_metadata(&asset_id, file_path, ext, &meta.hash);
 
     Ok(Some(PreparedWatchInsert {
         asset_id,
@@ -532,7 +530,7 @@ fn prepare_plain_insert(
         fts_note_tok: String::new(),
         fts_tags_tok: String::new(),
         tags: Vec::new(),
-        ai_meta,
+        parsed_meta,
     }))
 }
 
@@ -584,9 +582,8 @@ fn commit_prepared_insert(
             )?
             .execute(params![ins.asset_id, tag_id, now])?;
         }
-        if let Some(ref ai) = ins.ai_meta {
-            let need_fts = !ai.positive_prompt.is_empty() || !ai.ocr_text.is_empty();
-            crate::db::ai_meta::upsert_ai_metadata(conn, ai, need_fts)?;
+        if let Some(ref pm) = ins.parsed_meta {
+            crate::ingest_meta::persist_parsed_metadata(conn, pm, true)?;
         }
         Ok(())
     })

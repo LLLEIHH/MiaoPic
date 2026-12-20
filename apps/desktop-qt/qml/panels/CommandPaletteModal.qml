@@ -42,6 +42,15 @@ MGlassSplitModal {
                 sub: "转码格式、缩放尺寸与批量命名",
                 badge: "导出"
             })
+            if (!readOnly) {
+                list.push({
+                    id: "rescanSelectedMeta",
+                    icon: "refresh",
+                    title: "解析已选 " + selCount + " 项的 EXIF / AI 参数",
+                    sub: "提取相机拍摄参数、AI 生成提示词、LoRA 与 C2PA 凭证",
+                    badge: "解析"
+                })
+            }
         }
         if (libOpen && LibraryController.countAll > 0) {
             list.push({
@@ -53,6 +62,15 @@ MGlassSplitModal {
             })
         }
         if (libOpen) {
+            if (!readOnly) {
+                list.push({
+                    id: "rescanAllMeta",
+                    icon: "refresh",
+                    title: "全库补扫 EXIF / AI 生成参数",
+                    sub: "扫描未解析、版本过期或已变更的图片与相机 RAW 原片",
+                    badge: "解析"
+                })
+            }
             list.push({
                 id: "duplicates",
                 icon: "duplicates",

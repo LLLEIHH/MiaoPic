@@ -1036,9 +1036,12 @@ fn migrate_asset_by_path(
          FROM asset_lineage WHERE parent_asset_id = ?2 AND child_asset_id != ?1",
         "INSERT OR IGNORE INTO asset_embeddings (asset_id, model_key, dimensions, source_hash, vector_blob, updated_at)
          SELECT ?1, model_key, dimensions, source_hash, vector_blob, updated_at FROM asset_embeddings WHERE asset_id = ?2",
-        "INSERT OR IGNORE INTO asset_ai_metadata (asset_id, generator, positive_prompt, negative_prompt, seed, sampler, steps, cfg_scale, base_model, loras_json, raw_workflow_json, provenance_type, c2pa_json, ocr_text, sharpness_score, parsed_hash, updated_at)
-         SELECT ?1, generator, positive_prompt, negative_prompt, seed, sampler, steps, cfg_scale, base_model, loras_json, raw_workflow_json, provenance_type, c2pa_json, ocr_text, sharpness_score, parsed_hash, updated_at
+        "INSERT OR IGNORE INTO asset_ai_metadata (asset_id, generator, positive_prompt, negative_prompt, seed, sampler, steps, cfg_scale, base_model, loras_json, raw_workflow_json, provenance_type, c2pa_json, ocr_text, sharpness_score, scheduler, clip_skip, vae, model_hash, extra_params_json, parsed_hash, parser_version, updated_at)
+         SELECT ?1, generator, positive_prompt, negative_prompt, seed, sampler, steps, cfg_scale, base_model, loras_json, raw_workflow_json, provenance_type, c2pa_json, ocr_text, sharpness_score, scheduler, clip_skip, vae, model_hash, extra_params_json, parsed_hash, parser_version, updated_at
          FROM asset_ai_metadata WHERE asset_id = ?2",
+        "INSERT OR IGNORE INTO asset_exif_metadata (asset_id, make, model, lens_make, lens_model, software, date_time_original, exposure_time_s, exposure_label, f_number, iso, focal_length_mm, focal_length_35mm, exposure_bias_ev, metering_mode, exposure_program, white_balance, flash, color_space, orientation, artist, copyright, gps_lat, gps_lon, gps_alt, raw_exif_json, parsed_hash, parser_version, updated_at)
+         SELECT ?1, make, model, lens_make, lens_model, software, date_time_original, exposure_time_s, exposure_label, f_number, iso, focal_length_mm, focal_length_35mm, exposure_bias_ev, metering_mode, exposure_program, white_balance, flash, color_space, orientation, artist, copyright, gps_lat, gps_lon, gps_alt, raw_exif_json, parsed_hash, parser_version, updated_at
+         FROM asset_exif_metadata WHERE asset_id = ?2",
         "INSERT OR IGNORE INTO asset_loras (asset_id, lora_name, weight) SELECT ?1, lora_name, weight FROM asset_loras WHERE asset_id = ?2",
         "UPDATE asset_stacks SET cover_asset_id = ?1 WHERE cover_asset_id = ?2",
         "INSERT OR IGNORE INTO asset_stack_items (stack_id, asset_id, sort_order, added_at) SELECT stack_id, ?1, sort_order, added_at FROM asset_stack_items WHERE asset_id = ?2",

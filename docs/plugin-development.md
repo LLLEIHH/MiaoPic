@@ -346,7 +346,7 @@ await plugin.run();
 
 ### 5.3 Rust SDK（`v3/crates/miaopic-plugin-sdk`）
 
-强类型、零额外运行时、毫秒级冷启动，官方内置插件 `miaopic-plugin-sidecar` 即直接基于本 crate 构建。完整模板见 `v3/sdk/examples/rust-starter/`。
+强类型、零额外运行时、毫秒级冷启动，可直接基于本 crate 构建原生 Sidecar 插件。完整模板见 `v3/sdk/examples/rust-starter/`。
 
 `Cargo.toml`：
 ```toml

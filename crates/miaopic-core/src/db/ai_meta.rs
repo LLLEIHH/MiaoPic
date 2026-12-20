@@ -71,7 +71,19 @@ pub struct AssetAiMetadata {
     pub c2pa_json: String,
     pub ocr_text: String,
     pub sharpness_score: Option<f64>,
+    #[serde(default)]
+    pub scheduler: String,
+    #[serde(default)]
+    pub clip_skip: Option<i64>,
+    #[serde(default)]
+    pub vae: String,
+    #[serde(default)]
+    pub model_hash: String,
+    #[serde(default)]
+    pub extra_params_json: String,
     pub parsed_hash: String,
+    #[serde(default)]
+    pub parser_version: i64,
     pub updated_at: i64,
 }
 
@@ -82,6 +94,9 @@ impl AssetAiMetadata {
             || !self.positive_prompt.is_empty()
             || !self.negative_prompt.is_empty()
             || !self.base_model.is_empty()
+            || !self.scheduler.is_empty()
+            || !self.vae.is_empty()
+            || !self.extra_params_json.is_empty()
             || !self.loras.is_empty()
             || !self.raw_workflow_json.is_empty()
             || !self.c2pa_json.is_empty()
@@ -131,8 +146,9 @@ pub fn upsert_ai_metadata(
             "INSERT INTO asset_ai_metadata
              (asset_id, generator, positive_prompt, negative_prompt, seed, sampler, steps,
               cfg_scale, base_model, loras_json, raw_workflow_json, provenance_type,
-              c2pa_json, ocr_text, sharpness_score, parsed_hash, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
+              c2pa_json, ocr_text, sharpness_score, scheduler, clip_skip, vae, model_hash,
+              extra_params_json, parsed_hash, parser_version, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
              ON CONFLICT(asset_id) DO UPDATE SET
                generator         = excluded.generator,
                positive_prompt   = excluded.positive_prompt,
@@ -148,7 +164,13 @@ pub fn upsert_ai_metadata(
                c2pa_json         = excluded.c2pa_json,
                ocr_text          = excluded.ocr_text,
                sharpness_score   = COALESCE(excluded.sharpness_score, asset_ai_metadata.sharpness_score),
+               scheduler         = excluded.scheduler,
+               clip_skip         = excluded.clip_skip,
+               vae               = excluded.vae,
+               model_hash        = excluded.model_hash,
+               extra_params_json = excluded.extra_params_json,
                parsed_hash       = excluded.parsed_hash,
+               parser_version    = excluded.parser_version,
                updated_at        = excluded.updated_at",
         )?
         .execute(params![
@@ -167,7 +189,13 @@ pub fn upsert_ai_metadata(
             meta.c2pa_json,
             effective_ocr,
             meta.sharpness_score,
+            meta.scheduler,
+            meta.clip_skip,
+            meta.vae,
+            meta.model_hash,
+            meta.extra_params_json,
             meta.parsed_hash,
+            meta.parser_version,
             ts,
         ])?;
 
@@ -197,7 +225,8 @@ pub fn get_ai_metadata(conn: &Connection, asset_id: &str) -> MiaoResult<Option<A
     conn.prepare_cached(
         "SELECT asset_id, generator, positive_prompt, negative_prompt, seed, sampler, steps,
                 cfg_scale, base_model, loras_json, raw_workflow_json, provenance_type,
-                c2pa_json, ocr_text, sharpness_score, parsed_hash, updated_at
+                c2pa_json, ocr_text, sharpness_score, scheduler, clip_skip, vae, model_hash,
+                extra_params_json, parsed_hash, parser_version, updated_at
          FROM asset_ai_metadata
          WHERE asset_id = ?1",
     )?
@@ -220,8 +249,14 @@ pub fn get_ai_metadata(conn: &Connection, asset_id: &str) -> MiaoResult<Option<A
             c2pa_json: r.get(12)?,
             ocr_text: r.get(13)?,
             sharpness_score: r.get(14)?,
-            parsed_hash: r.get(15)?,
-            updated_at: r.get(16)?,
+            scheduler: r.get(15)?,
+            clip_skip: r.get(16)?,
+            vae: r.get(17)?,
+            model_hash: r.get(18)?,
+            extra_params_json: r.get(19)?,
+            parsed_hash: r.get(20)?,
+            parser_version: r.get(21)?,
+            updated_at: r.get(22)?,
         })
     })
     .optional()
@@ -264,25 +299,34 @@ pub fn set_ocr_text(conn: &Connection, asset_id: &str, ocr_text: &str) -> MiaoRe
     })
 }
 
-/// 列出尚未完成 AI 元数据解析或文件哈希已变更的素材（用于后台补扫）。
+/// 列出尚未完成 EXIF/AI 元数据解析、解析器版本过旧或文件哈希已变更的素材（用于后台补扫）。
 pub fn list_unparsed_assets(
     conn: &Connection,
     limit: usize,
 ) -> MiaoResult<Vec<(String, String, String, String)>> {
     let cap = limit.clamp(1, 50_000) as i64;
-    let mut stmt = conn.prepare(
+    let parser_ver = crate::ingest_meta::CURRENT_PARSER_VERSION;
+    let ext_list = crate::ingest_meta::SUPPORTED_META_EXTS
+        .iter()
+        .map(|e| format!("'{e}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
         "SELECT a.id, r.root_path, a.rel_path, a.ext, a.file_hash
          FROM assets a
          JOIN library_roots r ON r.id = a.root_id
          LEFT JOIN asset_ai_metadata m ON m.asset_id = a.id
+         LEFT JOIN asset_exif_metadata e ON e.asset_id = a.id
          WHERE a.is_trashed = 0 AND a.is_offline = 0 AND r.is_offline = 0
-           AND a.ext IN ('png', 'webp', 'jpg', 'jpeg', 'jfif')
-           AND (m.asset_id IS NULL OR m.parsed_hash != a.file_hash)
+           AND LOWER(a.ext) IN ({ext_list})
+           AND (m.asset_id IS NULL OR m.parsed_hash != a.file_hash OR m.parser_version < ?2
+                OR e.asset_id IS NULL OR e.parsed_hash != a.file_hash OR e.parser_version < ?2)
          ORDER BY a.imported_at DESC
-         LIMIT ?1",
-    )?;
+         LIMIT ?1"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
-        .query_map([cap], |r| {
+        .query_map(params![cap, parser_ver], |r| {
             let id: String = r.get(0)?;
             let root_path: String = r.get(1)?;
             let rel_path: String = r.get(2)?;

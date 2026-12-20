@@ -29,7 +29,6 @@ $workspaceCrates = @(
     "miaopic-core",
     "miaopic-ffi",
     "miaopic-plugin-sdk",
-    "miaopic-plugin-sidecar",
     "miaopic-installer"
 )
 

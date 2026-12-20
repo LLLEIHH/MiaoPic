@@ -17,6 +17,7 @@ ColumnLayout {
         return PluginController.inspectorActionsFor(panelRoot.assetExt)
     }
     readonly property var metaItems: PluginController.activeAssetMeta
+    readonly property bool hasContent: panelRoot.actions.length > 0 || panelRoot.metaItems.length > 0 || PluginController.running
 
     Layout.fillWidth: true
     Layout.minimumWidth: 0

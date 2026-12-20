@@ -5,7 +5,7 @@ endif()
 
 qt_standard_project_setup(REQUIRES 6.8)
 
-# 统一在构建期将 Rust FFI 动态库与官方插件 Sidecar 同步到输出目录一次，
+# 统一在构建期将 Rust FFI 动态库与伴生工具同步到输出目录一次，
 # 消除主程序与多个测试目标并发 POST_BUILD 拷贝同一文件的竞态。
 add_custom_target(miaopic_stage_runtime ALL
     DEPENDS miaopic_ffi_build
@@ -13,15 +13,12 @@ add_custom_target(miaopic_stage_runtime ALL
         "${MIAOPIC_FFI_DLL}"
         "${CMAKE_CURRENT_BINARY_DIR}"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-        "${MIAOPIC_PLUGIN_SIDECAR}"
-        "${CMAKE_CURRENT_BINARY_DIR}"
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${MIAOPIC_MCP_BRIDGE}"
         "${CMAKE_CURRENT_BINARY_DIR}"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${MIAOPIC_AI_WORKER}"
         "${CMAKE_CURRENT_BINARY_DIR}"
-    COMMENT "Staging miaopic_ffi.dll, miaopic-plugin-sidecar, miaopic-mcp and miaopic-ai-worker into runtime output directory"
+    COMMENT "Staging miaopic_ffi.dll, miaopic-mcp and miaopic-ai-worker into runtime output directory"
 )
 
 # 公共桥接与确定性布局索引静态库（无 GUI 依赖，供主程序与测试复用）
@@ -194,6 +191,7 @@ set(_qml_panels
     qml/panels/InspectorFolders.qml
     qml/panels/FolderPickerPopup.qml
     qml/panels/InspectorTransferBar.qml
+    qml/panels/InspectorExifPanel.qml
     qml/panels/InspectorAiMetaPanel.qml
     qml/panels/InspectorPluginPanel.qml
     qml/panels/PluginActionDialog.qml

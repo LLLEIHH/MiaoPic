@@ -8,7 +8,7 @@ use rusqlite::{params, Connection};
 use crate::error::{MiaoError, MiaoResult};
 
 /// 当前 schema 版本。
-pub const CURRENT_SCHEMA_VERSION: i64 = 15;
+pub const CURRENT_SCHEMA_VERSION: i64 = 16;
 
 /// 初始 schema（仓库根目录 `schema.sql` 唯一事实来源）。
 pub const BASELINE_SQL: &str = include_str!("../../../../schema.sql");
@@ -290,6 +290,48 @@ CREATE TABLE IF NOT EXISTS watch_inboxes (
 CREATE INDEX IF NOT EXISTS idx_watch_inboxes_enabled ON watch_inboxes(enabled, updated_at DESC);
 ";
 
+/// v16：内置相机 EXIF 元数据表 `asset_exif_metadata` 与扩展 AI 参数列（退役 `miaopic.exif-ai-inspector` 官方插件）。
+pub const V16_EXIF_AND_AI_SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS asset_exif_metadata (
+    asset_id            TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+    make                TEXT NOT NULL DEFAULT '',
+    model               TEXT NOT NULL DEFAULT '',
+    lens_make           TEXT NOT NULL DEFAULT '',
+    lens_model          TEXT NOT NULL DEFAULT '',
+    software            TEXT NOT NULL DEFAULT '',
+    date_time_original  TEXT NOT NULL DEFAULT '',
+    exposure_time_s     REAL,
+    exposure_label      TEXT NOT NULL DEFAULT '',
+    f_number            REAL,
+    iso                 INTEGER,
+    focal_length_mm     REAL,
+    focal_length_35mm   INTEGER,
+    exposure_bias_ev    REAL,
+    metering_mode       TEXT NOT NULL DEFAULT '',
+    exposure_program    TEXT NOT NULL DEFAULT '',
+    white_balance       TEXT NOT NULL DEFAULT '',
+    flash               TEXT NOT NULL DEFAULT '',
+    color_space         TEXT NOT NULL DEFAULT '',
+    orientation         INTEGER,
+    artist              TEXT NOT NULL DEFAULT '',
+    copyright           TEXT NOT NULL DEFAULT '',
+    gps_lat             REAL,
+    gps_lon             REAL,
+    gps_alt             REAL,
+    raw_exif_json       TEXT NOT NULL DEFAULT '',
+    parsed_hash         TEXT NOT NULL DEFAULT '',
+    parser_version      INTEGER NOT NULL DEFAULT 0,
+    updated_at          INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_exif_iso       ON asset_exif_metadata(iso) WHERE iso IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_exif_camera    ON asset_exif_metadata(make, model) WHERE model != '' OR make != '';
+CREATE INDEX IF NOT EXISTS idx_exif_lens      ON asset_exif_metadata(lens_model) WHERE lens_model != '';
+CREATE INDEX IF NOT EXISTS idx_exif_f_number  ON asset_exif_metadata(f_number) WHERE f_number IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_exif_focal     ON asset_exif_metadata(focal_length_mm) WHERE focal_length_mm IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_exif_exposure  ON asset_exif_metadata(exposure_time_s) WHERE exposure_time_s IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_exif_date_orig ON asset_exif_metadata(date_time_original) WHERE date_time_original != '';
+";
+
 /// 迁移脚本条目。
 pub struct Migration {
     pub version: i64,
@@ -314,6 +356,7 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 13, name: "multi_track_embeddings_v2", sql: V13_EMBEDDINGS_V2_SQL },
     Migration { version: 14, name: "ai_proposals_and_suggested_tags", sql: V14_PROPOSALS_AND_SUGGESTED_TAGS_SQL },
     Migration { version: 15, name: "reference_packs_and_watch_inboxes", sql: V15_REFERENCE_PACKS_AND_WATCH_INBOX_SQL },
+    Migration { version: 16, name: "builtin_exif_and_extended_ai_meta", sql: V16_EXIF_AND_AI_SCHEMA_SQL },
 ];
 
 /// 迁移执行结果。
@@ -528,6 +571,50 @@ fn apply_data_migration(conn: &Connection, version: i64) -> MiaoResult<()> {
                 }
             }
         }
+        16 => {
+            // 1) 幂等补全 asset_ai_metadata 扩展列与检索索引（兼容从 v12~v15 升级的存量库与新库基线）
+            let existing_cols: std::collections::HashSet<String> = conn
+                .prepare("PRAGMA table_info(asset_ai_metadata)")?
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .collect();
+            for (col, ddl) in [
+                ("scheduler", "ALTER TABLE asset_ai_metadata ADD COLUMN scheduler TEXT NOT NULL DEFAULT ''"),
+                ("clip_skip", "ALTER TABLE asset_ai_metadata ADD COLUMN clip_skip INTEGER"),
+                ("vae", "ALTER TABLE asset_ai_metadata ADD COLUMN vae TEXT NOT NULL DEFAULT ''"),
+                ("model_hash", "ALTER TABLE asset_ai_metadata ADD COLUMN model_hash TEXT NOT NULL DEFAULT ''"),
+                ("extra_params_json", "ALTER TABLE asset_ai_metadata ADD COLUMN extra_params_json TEXT NOT NULL DEFAULT ''"),
+                ("parser_version", "ALTER TABLE asset_ai_metadata ADD COLUMN parser_version INTEGER NOT NULL DEFAULT 0"),
+            ] {
+                if !existing_cols.contains(col) {
+                    conn.execute_batch(ddl).map_err(|e| {
+                        MiaoError::DbMigration(format!("v16 补加 asset_ai_metadata.{col} 失败: {e}"))
+                    })?;
+                }
+            }
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_ai_meta_steps   ON asset_ai_metadata(steps) WHERE steps IS NOT NULL;
+                 CREATE INDEX IF NOT EXISTS idx_ai_meta_cfg     ON asset_ai_metadata(cfg_scale) WHERE cfg_scale IS NOT NULL;
+                 CREATE INDEX IF NOT EXISTS idx_ai_meta_sampler ON asset_ai_metadata(sampler) WHERE sampler != '';",
+            )
+            .map_err(|e| MiaoError::DbMigration(format!("v16 创建 asset_ai_metadata 索引失败: {e}")))?;
+
+            // 2) 回填旧官方插件 miaopic.exif-ai-inspector 写入的 ai.* 与 exif.* 记录
+            backfill_ai_metadata_from_plugin_meta(conn)?;
+            backfill_exif_metadata_from_plugin_meta(conn)?;
+
+            // 3) 清理已退役官方插件残留记录，避免旧记录在 InspectorPluginPanel 中重复显示
+            conn.execute(
+                "DELETE FROM plugin_asset_meta WHERE plugin_id = 'miaopic.exif-ai-inspector'",
+                [],
+            )
+            .map_err(|e| MiaoError::DbMigration(format!("v16 清理旧插件 plugin_asset_meta 失败: {e}")))?;
+            conn.execute(
+                "DELETE FROM plugin_kv WHERE plugin_id = 'miaopic.exif-ai-inspector'",
+                [],
+            )
+            .map_err(|e| MiaoError::DbMigration(format!("v16 清理旧插件 plugin_kv 失败: {e}")))?;
+        }
         _ => {}
     }
     Ok(())
@@ -637,6 +724,138 @@ fn backfill_ai_metadata_from_plugin_meta(conn: &Connection) -> MiaoResult<()> {
             acc.base_model,
             prov,
             acc.ocr_text,
+            now
+        ])?;
+    }
+    Ok(())
+}
+
+fn parse_legacy_exposure_secs(raw: &str) -> Option<f64> {
+    let s = raw.trim().trim_end_matches(['s', 'S']).trim();
+    if let Some((num, den)) = s.split_once('/') {
+        let n = num.trim().parse::<f64>().ok()?;
+        let d = den.trim().parse::<f64>().ok()?;
+        if d > 0.0 && n > 0.0 && n.is_finite() && d.is_finite() {
+            return Some(n / d);
+        }
+        return None;
+    }
+    let v = s.parse::<f64>().ok()?;
+    (v > 0.0 && v.is_finite()).then_some(v)
+}
+
+fn parse_legacy_fnumber(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    let s = s
+        .strip_prefix("f/")
+        .or_else(|| s.strip_prefix("F/"))
+        .or_else(|| s.strip_prefix('f'))
+        .or_else(|| s.strip_prefix('F'))
+        .unwrap_or(s)
+        .trim();
+    let v = s.parse::<f64>().ok()?;
+    (v > 0.0 && v.is_finite()).then_some(v)
+}
+
+fn parse_legacy_focal_mm(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    let lower = s.to_ascii_lowercase();
+    let trimmed = lower.strip_suffix("mm").unwrap_or(&lower).trim();
+    let v = trimmed.parse::<f64>().ok()?;
+    (v > 0.0 && v.is_finite()).then_some(v)
+}
+
+/// 将历史 `plugin_asset_meta` 中的 `exif.*` 字段幂等回填至结构化表 `asset_exif_metadata`。
+fn backfill_exif_metadata_from_plugin_meta(conn: &Connection) -> MiaoResult<()> {
+    let mut stmt = conn.prepare(
+        "SELECT asset_id, meta_key, meta_value, num_value
+         FROM plugin_asset_meta
+         WHERE meta_key IN (
+             'exif.make', 'exif.model', 'exif.software', 'exif.iso',
+             'exif.exposure', 'exif.fnumber', 'exif.focal_length'
+         )
+         ORDER BY asset_id ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<f64>>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+
+    use std::collections::BTreeMap;
+    #[derive(Default)]
+    struct Acc {
+        make: String,
+        model: String,
+        software: String,
+        iso: Option<i64>,
+        exposure_time_s: Option<f64>,
+        exposure_label: String,
+        f_number: Option<f64>,
+        focal_length_mm: Option<f64>,
+    }
+    let mut by_asset: BTreeMap<String, Acc> = BTreeMap::new();
+    for (aid, key, val, num) in rows {
+        let e = by_asset.entry(aid).or_default();
+        let trimmed = val.trim();
+        match key.as_str() {
+            "exif.make" if e.make.is_empty() => e.make = trimmed.into(),
+            "exif.model" if e.model.is_empty() => e.model = trimmed.into(),
+            "exif.software" if e.software.is_empty() => e.software = trimmed.into(),
+            "exif.iso" if e.iso.is_none() => {
+                e.iso = num
+                    .filter(|n| n.is_finite() && *n > 0.0)
+                    .map(|n| n.round() as i64)
+                    .or_else(|| trimmed.parse().ok());
+            }
+            "exif.exposure" if e.exposure_time_s.is_none() => {
+                e.exposure_time_s = num
+                    .filter(|n| n.is_finite() && *n > 0.0)
+                    .or_else(|| parse_legacy_exposure_secs(trimmed));
+                if !trimmed.is_empty() {
+                    e.exposure_label = trimmed.into();
+                }
+            }
+            "exif.fnumber" if e.f_number.is_none() => {
+                e.f_number = num
+                    .filter(|n| n.is_finite() && *n > 0.0)
+                    .or_else(|| parse_legacy_fnumber(trimmed));
+            }
+            "exif.focal_length" if e.focal_length_mm.is_none() => {
+                e.focal_length_mm = num
+                    .filter(|n| n.is_finite() && *n > 0.0)
+                    .or_else(|| parse_legacy_focal_mm(trimmed));
+            }
+            _ => {}
+        }
+    }
+
+    let now = now_ms();
+    let mut ins = conn.prepare(
+        "INSERT OR IGNORE INTO asset_exif_metadata
+         (asset_id, make, model, software, exposure_time_s, exposure_label,
+          f_number, iso, focal_length_mm, parsed_hash, parser_version, updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'',0,?10)",
+    )?;
+    for (aid, acc) in by_asset {
+        ins.execute(params![
+            aid,
+            acc.make,
+            acc.model,
+            acc.software,
+            acc.exposure_time_s,
+            acc.exposure_label,
+            acc.f_number,
+            acc.iso,
+            acc.focal_length_mm,
             now
         ])?;
     }

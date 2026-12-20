@@ -77,16 +77,53 @@ private slots:
         miaopic::BoardController board(nullptr);
         board.initialize(&engine, &library, &registry, &shell);
 
+        // 构造临时第三方右键菜单插件，验证动态挂载与扩展名过滤（不再依赖已退役的官方 EXIF/AI 插件）
+        const QString userPluginsDir = tmp.filePath(QStringLiteral("user-plugins"));
+        const QString demoDir = QDir(userPluginsDir).filePath(QStringLiteral("demo.ctx-menu"));
+        QVERIFY(QDir().mkpath(demoDir));
+        {
+            QFile mf(QDir(demoDir).filePath(QStringLiteral("manifest.json")));
+            QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            mf.write(R"({
+                "id": "demo.ctx-menu",
+                "name": "右键菜单测试插件",
+                "version": "1.0.0",
+                "apiVersion": "1.0",
+                "minAppVersion": ">=3.0.0",
+                "runtime": "python",
+                "main": "plugin.py",
+                "permissions": ["library:read"],
+                "activationEvents": ["onAction:demo-ctx"],
+                "contributes": {
+                    "actions": [{
+                        "id": "demo-ctx",
+                        "title": "测试右键动作",
+                        "placements": ["contextMenu"],
+                        "selection": "any",
+                        "whenExtensions": ["png"]
+                    }]
+                }
+            })");
+            mf.close();
+            QFile py(QDir(demoDir).filePath(QStringLiteral("plugin.py")));
+            QVERIFY(py.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            py.write("pass\n");
+            py.close();
+        }
+
         miaopic::PluginController plugins(nullptr);
-        plugins.initialize(&engine, &library, &organize, &shell);
-        QTRY_VERIFY_WITH_TIMEOUT(plugins.plugins().size() >= 1, 5000);
+        plugins.initialize(&engine, &library, &organize, &shell, cfgDir);
+        plugins.setSearchDirs({}, {userPluginsDir}, {});
+        plugins.refreshPlugins();
+        QTRY_COMPARE_WITH_TIMEOUT(plugins.plugins().size(), 1, 5000);
 
         miaopic::AssetContextController ctx(nullptr);
         ctx.initialize(&engine, &library, &organize, &board, &registry, &pool, &shell, cfgDir);
 
-        // 1. 验证官方 EXIF/AI 插件已挂载 contextMenu 且后缀匹配可用
+        // 1. 验证第三方插件已挂载 contextMenu 且后缀匹配可用
         const QVariantList ctxActs = plugins.contextMenuActionsFor({QStringLiteral("png")}, 1);
         QVERIFY(!ctxActs.isEmpty());
+        QVERIFY(plugins.contextMenuActionsFor({QStringLiteral("jpg")}, 1).isEmpty());
 
         // 2. 验证外部编辑器配置持久化
         const QString fakeEditor = tmp.filePath(QStringLiteral("ps.exe"));

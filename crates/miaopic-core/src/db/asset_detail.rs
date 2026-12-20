@@ -58,6 +58,8 @@ pub struct AssetDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_meta: Option<super::ai_meta::AssetAiMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exif_meta: Option<super::exif_meta::AssetExifMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stack: Option<super::stacks::StackInfo>,
 }
 
@@ -155,6 +157,7 @@ pub fn asset_detail(conn: &Connection, asset_id: &str) -> MiaoResult<Option<Asse
                     folders: Vec::new(),
                     tags: Vec::new(),
                     ai_meta: None,
+                    exif_meta: None,
                     stack: None,
                 })
             },
@@ -189,6 +192,8 @@ pub fn asset_detail(conn: &Connection, asset_id: &str) -> MiaoResult<Option<Asse
 
     detail.tags = super::tags::tags_of_asset(conn, asset_id)?;
     detail.ai_meta = super::ai_meta::get_ai_metadata(conn, asset_id)?;
+    detail.exif_meta = super::exif_meta::get_exif_metadata(conn, asset_id)?
+        .filter(|m| m.has_meaningful_data());
     detail.stack = super::stacks::get_stack_info_for_asset(conn, asset_id)?;
     Ok(Some(detail))
 }

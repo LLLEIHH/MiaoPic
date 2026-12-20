@@ -1605,6 +1605,7 @@ version = "3.0.0"
 dependencies = [
  "avif-decode",
  "blake3",
+ "brotli-decompressor",
  "exr",
  "fast_image_resize",
  "flate2",
@@ -1687,15 +1688,6 @@ name = "miaopic-plugin-sdk"
 version = "3.0.0"
 dependencies = [
  "serde",
- "serde_json",
-]
-
-[[package]]
-name = "miaopic-plugin-sidecar"
-version = "3.0.0"
-dependencies = [
- "flate2",
- "miaopic-plugin-sdk",
  "serde_json",
 ]
 

@@ -354,13 +354,65 @@ CREATE TABLE IF NOT EXISTS asset_ai_metadata (
     c2pa_json         TEXT NOT NULL DEFAULT '',
     ocr_text          TEXT NOT NULL DEFAULT '',
     sharpness_score   REAL,
+    scheduler         TEXT NOT NULL DEFAULT '',
+    clip_skip         INTEGER,
+    vae               TEXT NOT NULL DEFAULT '',
+    model_hash        TEXT NOT NULL DEFAULT '',
+    extra_params_json TEXT NOT NULL DEFAULT '',
     parsed_hash       TEXT NOT NULL DEFAULT '',
+    parser_version    INTEGER NOT NULL DEFAULT 0,
     updated_at        INTEGER NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_ai_meta_model      ON asset_ai_metadata(base_model) WHERE base_model != '';
 CREATE INDEX IF NOT EXISTS idx_ai_meta_provenance ON asset_ai_metadata(provenance_type);
 CREATE INDEX IF NOT EXISTS idx_ai_meta_generator  ON asset_ai_metadata(generator) WHERE generator != '';
+CREATE INDEX IF NOT EXISTS idx_ai_meta_steps      ON asset_ai_metadata(steps) WHERE steps IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_ai_meta_cfg        ON asset_ai_metadata(cfg_scale) WHERE cfg_scale IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_ai_meta_sampler    ON asset_ai_metadata(sampler) WHERE sampler != '';
+
+-- ----------------------------------------------------------------------------
+-- 9i. Built-in Camera EXIF Metadata (v16)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS asset_exif_metadata (
+    asset_id            TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+    make                TEXT NOT NULL DEFAULT '',
+    model               TEXT NOT NULL DEFAULT '',
+    lens_make           TEXT NOT NULL DEFAULT '',
+    lens_model          TEXT NOT NULL DEFAULT '',
+    software            TEXT NOT NULL DEFAULT '',
+    date_time_original  TEXT NOT NULL DEFAULT '',
+    exposure_time_s     REAL,
+    exposure_label      TEXT NOT NULL DEFAULT '',
+    f_number            REAL,
+    iso                 INTEGER,
+    focal_length_mm     REAL,
+    focal_length_35mm   INTEGER,
+    exposure_bias_ev    REAL,
+    metering_mode       TEXT NOT NULL DEFAULT '',
+    exposure_program    TEXT NOT NULL DEFAULT '',
+    white_balance       TEXT NOT NULL DEFAULT '',
+    flash               TEXT NOT NULL DEFAULT '',
+    color_space         TEXT NOT NULL DEFAULT '',
+    orientation         INTEGER,
+    artist              TEXT NOT NULL DEFAULT '',
+    copyright           TEXT NOT NULL DEFAULT '',
+    gps_lat             REAL,
+    gps_lon             REAL,
+    gps_alt             REAL,
+    raw_exif_json       TEXT NOT NULL DEFAULT '',
+    parsed_hash         TEXT NOT NULL DEFAULT '',
+    parser_version      INTEGER NOT NULL DEFAULT 0,
+    updated_at          INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_exif_iso       ON asset_exif_metadata(iso) WHERE iso IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_exif_camera    ON asset_exif_metadata(make, model) WHERE model != '' OR make != '';
+CREATE INDEX IF NOT EXISTS idx_exif_lens      ON asset_exif_metadata(lens_model) WHERE lens_model != '';
+CREATE INDEX IF NOT EXISTS idx_exif_f_number  ON asset_exif_metadata(f_number) WHERE f_number IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_exif_focal     ON asset_exif_metadata(focal_length_mm) WHERE focal_length_mm IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_exif_exposure  ON asset_exif_metadata(exposure_time_s) WHERE exposure_time_s IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_exif_date_orig ON asset_exif_metadata(date_time_original) WHERE date_time_original != '';
 
 CREATE TABLE IF NOT EXISTS asset_loras (
     asset_id    TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,

@@ -115,6 +115,7 @@ fn upgrade_install_prunes_obsolete_and_retired_files_while_preserving_user_data(
     fs::create_dir_all(src_v1.join("plugins-official").join("miaopic.format-imagemagick")).unwrap();
     fs::create_dir_all(src_v1.join("assets").join("imagemagick")).unwrap();
     fs::write(src_v1.join("MiaoPic.exe"), b"v1-app").unwrap();
+    fs::write(src_v1.join("miaopic-plugin-sidecar.exe"), b"v1-sidecar").unwrap();
     fs::write(
         src_v1.join("plugins-official").join("miaopic.exif-ai-inspector").join("manifest.json"),
         b"{\"id\":\"miaopic.exif-ai-inspector\"}",
@@ -129,11 +130,11 @@ fn upgrade_install_prunes_obsolete_and_retired_files_while_preserving_user_data(
     fs::write(src_v1.join("old_helper.dll"), b"old-dll").unwrap();
     fs::write(&stub, vec![0x90u8; 1024]).unwrap();
 
-    fs::create_dir_all(src_v2.join("plugins-official").join("miaopic.exif-ai-inspector")).unwrap();
+    fs::create_dir_all(src_v2.join("plugins-official").join("third.keep")).unwrap();
     fs::write(src_v2.join("MiaoPic.exe"), b"v2-app").unwrap();
     fs::write(
-        src_v2.join("plugins-official").join("miaopic.exif-ai-inspector").join("manifest.json"),
-        b"{\"id\":\"miaopic.exif-ai-inspector\",\"v\":2}",
+        src_v2.join("plugins-official").join("third.keep").join("manifest.json"),
+        b"{\"id\":\"third.keep\",\"v\":2}",
     )
     .unwrap();
 
@@ -151,8 +152,10 @@ fn upgrade_install_prunes_obsolete_and_retired_files_while_preserving_user_data(
     // 覆盖升级安装新版
     extract_payload(&pkg_v2, &t2, &dst, &cancel, |_| {}).unwrap();
     assert_eq!(fs::read(dst.join("MiaoPic.exe")).unwrap(), b"v2-app");
-    assert!(dst.join("plugins-official").join("miaopic.exif-ai-inspector").join("manifest.json").is_file());
+    assert!(dst.join("plugins-official").join("third.keep").join("manifest.json").is_file());
     assert!(!dst.join("old_helper.dll").exists(), "旧清单中已下线的文件必须被清理");
+    assert!(!dst.join("miaopic-plugin-sidecar.exe").exists(), "已退役的官方 sidecar 必须被清理");
+    assert!(!dst.join("plugins-official").join("miaopic.exif-ai-inspector").exists(), "已退役的 EXIF/AI 官方插件目录应清理");
     assert!(!dst.join("plugins-official").join("miaopic.format-imagemagick").exists(), "已移除官方插件目录应清理");
     assert!(!dst.join("assets").join("imagemagick").exists(), "已移除 ImageMagick 策略目录应清理");
     assert!(user_note.is_file(), "覆盖升级不得误删用户个人文件");

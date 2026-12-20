@@ -63,11 +63,9 @@ try {
 
     $installedExe = Join-Path $installDir "MiaoPic.exe"
     $uninstallerExe = Join-Path $installDir "Uninstall MiaoPic.exe"
-    $sidecarExe = Join-Path $installDir "miaopic-plugin-sidecar.exe"
     $mcpExe = Join-Path $installDir "miaopic-mcp.exe"
     $aiWorkerExe = Join-Path $installDir "miaopic-ai-worker.exe"
     $browserExtManifest = Join-Path $installDir "extensions\browser-capture\manifest.json"
-    $pluginExif = Join-Path $installDir "plugins-official\miaopic.exif-ai-inspector\manifest.json"
     $shapesQmldir = Join-Path $installDir "qml\QtQuick\Shapes\qmldir"
     $shapesPlugin = Join-Path $installDir "qml\QtQuick\Shapes\qmlshapesplugin.dll"
     $qsvgPlugin = Join-Path $installDir "imageformats\qsvg.dll"
@@ -77,9 +75,16 @@ try {
     $copyingFile = Join-Path $installDir "COPYING"
     $noticesFile = Join-Path $installDir "THIRD_PARTY_NOTICES.md"
 
-    foreach ($f in @($installedExe, $uninstallerExe, $sidecarExe, $mcpExe, $aiWorkerExe, $browserExtManifest, $pluginExif, $shapesQmldir, $shapesPlugin, $qsvgPlugin, $qt6SvgDll, $qtConf, $licenseFile, $copyingFile, $noticesFile)) {
+    foreach ($f in @($installedExe, $uninstallerExe, $mcpExe, $aiWorkerExe, $browserExtManifest, $shapesQmldir, $shapesPlugin, $qsvgPlugin, $qt6SvgDll, $qtConf, $licenseFile, $copyingFile, $noticesFile)) {
         if (-not (Test-Path -LiteralPath $f)) {
             throw "安装目录缺少必需文件：$f"
+        }
+    }
+    $retiredSidecar = Join-Path $installDir "miaopic-plugin-sidecar.exe"
+    $retiredExifPlugin = Join-Path $installDir "plugins-official\miaopic.exif-ai-inspector\manifest.json"
+    foreach ($rf in @($retiredSidecar, $retiredExifPlugin)) {
+        if (Test-Path -LiteralPath $rf) {
+            throw "安装目录残留已退役旧插件文件：$rf"
         }
     }
     foreach ($thinExe in @($mcpExe, $aiWorkerExe)) {

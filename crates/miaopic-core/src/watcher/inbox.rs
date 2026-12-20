@@ -17,6 +17,7 @@ use notify::{Event, EventKind, RecursiveMode, Watcher as NotifyWatcher};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
 use crate::db::ai_meta;
 use crate::db::asset_detail::{self, AssetMetaPatch};
 use crate::db::pool;
@@ -476,15 +477,13 @@ fn post_process_ingested_assets(
             Ok(out)
         })?;
         for (id, abs_path, ext, hash) in details {
-            if let Some(meta) = ingest_meta::inspect_file_ai_metadata(&id, Path::new(&abs_path), &ext, &hash) {
-                if meta.has_meaningful_data() {
-                    parsed_metas.push(meta);
-                }
+            if let Some(pm) = ingest_meta::inspect_file_metadata(&id, Path::new(&abs_path), &ext, &hash) {
+                parsed_metas.push(pm);
             }
         }
     }
 
-    // 2. 单次短 RW 事务：写入默认标签、AI 元数据、以及（若 >= 2 张且开启）批次 Stack
+    // 2. 单次短 RW 事务：写入默认标签、内置 EXIF/AI 元数据、以及（若 >= 2 张且开启）批次 Stack
     let (ai_cnt, stack_id) = pool::with_rw(db_path, |db| {
         if !rule.auto_tags.is_empty() {
             let patch = AssetMetaPatch {
@@ -495,8 +494,10 @@ fn post_process_ingested_assets(
         }
 
         let mut parsed_ok = 0usize;
-        for meta in &parsed_metas {
-            if ai_meta::upsert_ai_metadata(db.conn(), meta, true).is_ok() {
+        for pm in &parsed_metas {
+            if ingest_meta::persist_parsed_metadata(db.conn(), pm, true).is_ok()
+                && pm.ai.has_meaningful_data()
+            {
                 parsed_ok += 1;
             }
         }
