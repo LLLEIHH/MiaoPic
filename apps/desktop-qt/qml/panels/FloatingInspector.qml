@@ -77,7 +77,8 @@ Item {
     width: Theme.inspectorWidth
     visible: inspectorRoot.usingExternalReveal
         ? (inspectorRoot.open || inspectorRoot.externalReveal > 0.005)
-        : (opacity > 0.01)
+        : (inspectorRoot.open || opacity > 0.01)
+    enabled: inspectorRoot.open
     opacity: inspectorRoot.usingExternalReveal
         ? Math.min(1.0, inspectorRoot.externalReveal * 1.6)
         : (inspectorRoot.open ? 1.0 : 0.0)
@@ -106,6 +107,14 @@ Item {
             color: Theme.highlightTop
             opacity: Theme.isDark ? 0.25 : 0.75
         }
+    }
+
+    // 拦截面板空白区域的点击、悬停与滚轮穿透至下层视图
+    MouseArea {
+        anchors.fill: parent
+        hoverEnabled: true
+        acceptedButtons: Qt.AllButtons
+        onWheel: (w) => { w.accepted = true }
     }
 
     Flickable {
@@ -327,6 +336,12 @@ Item {
             TagEditor { visible: inspectorRoot.hasDetail; assetId: inspectorRoot.detailId; tags: inspectorRoot.detailTags; readOnly: LibraryController.readOnly }
             NoteEditor { visible: inspectorRoot.hasDetail; assetId: inspectorRoot.detailId; noteText: inspectorRoot.hasDetail && inspectorRoot.detail.note ? String(inspectorRoot.detail.note) : ""; readOnly: LibraryController.readOnly }
             Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.borderSubtle }
+            InspectorExifPanel {
+                id: exifPanel
+                visible: inspectorRoot.hasDetail && exifPanel.hasExif
+                exifMeta: inspectorRoot.hasDetail ? inspectorRoot.detail.exifMeta : null
+            }
+            Rectangle { visible: exifPanel.visible; Layout.fillWidth: true; implicitHeight: 1; color: Theme.borderSubtle }
             InspectorAiMetaPanel {
                 visible: inspectorRoot.hasDetail
                 assetId: inspectorRoot.detailId
@@ -334,8 +349,14 @@ Item {
                 stackInfo: inspectorRoot.hasDetail ? inspectorRoot.detail.stack : null
                 readOnly: LibraryController.readOnly
             }
-            Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.borderSubtle }
-            InspectorPluginPanel { visible: inspectorRoot.hasDetail; assetId: inspectorRoot.detailId; assetExt: inspectorRoot.hasDetail && inspectorRoot.detail.ext ? String(inspectorRoot.detail.ext) : ""; readOnly: LibraryController.readOnly }
+            Rectangle { visible: pluginPanel.visible; Layout.fillWidth: true; implicitHeight: 1; color: Theme.borderSubtle }
+            InspectorPluginPanel {
+                id: pluginPanel
+                visible: inspectorRoot.hasDetail && pluginPanel.hasContent
+                assetId: inspectorRoot.detailId
+                assetExt: inspectorRoot.hasDetail && inspectorRoot.detail.ext ? String(inspectorRoot.detail.ext) : ""
+                readOnly: LibraryController.readOnly
+            }
             Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.borderSubtle }
 
             // 2×2 元数据矩阵

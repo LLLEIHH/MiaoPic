@@ -274,14 +274,13 @@ Window {
                     || inspectorWidthAnim.running
                     || appSidebar.resizingOrAnimating
                 // 打开灯箱期间冻结画廊预留宽度，防止底层瀑布流在平滑淡入/淡出动画背后发生列宽重排跳动；
-                // 仅当检查器处于「右侧固定（inspectorPinned）」形态时才预留右侧宽度，悬浮形态覆盖于画廊之上零重排
-                property real inspectorTargetReservedWidth: (AppShellController.inspectorOpen && AppShellController.inspectorPinned)
+                // 无论检查器处于悬浮或右侧固定形态，唤出时始终预留右侧宽度让缩略图平滑收缩退避，避免遮挡内容
+                property real inspectorTargetReservedWidth: AppShellController.inspectorOpen
                     ? inspectorFullReservedWidth : 0
                 Binding {
                     target: canvasArea
                     property: "inspectorTargetReservedWidth"
-                    value: (AppShellController.inspectorOpen && AppShellController.inspectorPinned)
-                        ? canvasArea.inspectorFullReservedWidth : 0
+                    value: AppShellController.inspectorOpen ? canvasArea.inspectorFullReservedWidth : 0
                     when: !lightbox.open && !lightbox.closing
                     restoreMode: Binding.RestoreNone
                 }
@@ -289,8 +288,8 @@ Window {
                 property real inspectorTransitionStart: 0
                 property real inspectorTransitionEnd: 0
                 property bool inspectorAnimCancelled: false
-                // 仅当右侧固定模式且预留宽度已与开关状态对齐时，才由 inspectorReservedWidth 逐帧同步驱动检查器滑入/滑出；
-                // 悬浮模式、灯箱态、以及已打开状态下切换固定/取消固定期间保持 false，让 FloatingInspector 使用独立平滑动画且绝不跳出屏幕
+                // 仅当非灯箱态且预留宽度已与开关状态对齐时，才由 inspectorReservedWidth 逐帧同步驱动检查器滑入/滑出；
+                // 灯箱内切换检查器后再关闭灯箱期间保持 false，让 FloatingInspector 使用独立平滑动画且绝不跳出屏幕
                 property bool inspectorSlideSynced: false
                 readonly property real inspectorTransitionProgress: {
                     const span = inspectorTransitionEnd - inspectorTransitionStart
@@ -299,7 +298,7 @@ Window {
                 }
 
                 function syncInspectorSlideMode(): void {
-                    if (!AppShellController.inspectorPinned || lightbox.open || lightbox.closing) {
+                    if (lightbox.open || lightbox.closing) {
                         canvasArea.inspectorSlideSynced = false
                         return
                     }
@@ -312,17 +311,6 @@ Window {
                 Component.onCompleted: {
                     canvasArea.inspectorReservedWidth = canvasArea.inspectorTargetReservedWidth
                     canvasArea.syncInspectorSlideMode()
-                }
-
-                Connections {
-                    target: AppShellController
-                    function onInspectorPinnedChanged(): void {
-                        if (!AppShellController.inspectorPinned) {
-                            canvasArea.inspectorSlideSynced = false
-                        } else {
-                            canvasArea.syncInspectorSlideMode()
-                        }
-                    }
                 }
 
                 Connections {
@@ -716,7 +704,7 @@ Window {
                 FloatingInspector {
                     objectName: "floatingInspectorPanel"
                     anchors { top: parent.top; bottom: parent.bottom; right: parent.right }
-                    externalReveal: (canvasArea.inspectorSlideSynced && AppShellController.inspectorPinned && !lightbox.open && !lightbox.closing)
+                    externalReveal: (canvasArea.inspectorSlideSynced && !lightbox.open && !lightbox.closing)
                         ? Math.max(0.0, Math.min(1.0, canvasArea.inspectorReservedWidth / Math.max(1, canvasArea.inspectorFullReservedWidth)))
                         : -1
                     externalSlideDistance: canvasArea.inspectorFullReservedWidth

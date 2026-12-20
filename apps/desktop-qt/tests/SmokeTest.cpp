@@ -261,8 +261,9 @@ int main(int argc, char* argv[]) {
                                     }
                                     qmlLibraryCtrl->cancelInlineCreateFolder();
 
-                                    // 阶段 3：验证检查器「悬浮 (inspectorPinned=false)」不挤压画廊，
-                                    // 「右侧固定 (inspectorPinned=true)」时 TopSearchHud 保持满宽贴右且画廊让位重排
+                                    // 阶段 3：验证唤出检查器时（无论默认悬浮或右侧固定）
+                                    // TopSearchHud 保持满宽贴右、缩略图画廊平滑收缩退避且不与面板重叠，
+                                    // 并在开合及切换固定状态时保持面板可见
                                     auto* topHud = smokeWin->findChild<QQuickItem*>(
                                         QStringLiteral("topSearchHud"));
                                     auto* rightTools = smokeWin->findChild<QQuickItem*>(
@@ -273,6 +274,69 @@ int main(int argc, char* argv[]) {
                                         QCoreApplication::exit(11);
                                         return;
                                     }
+                                    auto isInspectorShown = [smokeWin](QQuickItem* panel) -> bool {
+                                        if (panel == nullptr || !panel->isVisible() ||
+                                            panel->opacity() <= 0.95) {
+                                            return false;
+                                        }
+                                        const qreal sx = panel->mapToScene(QPointF(0, 0)).x();
+                                        return sx >= 0.0 &&
+                                               (sx + panel->width()) <= (smokeWin->width() + 0.5);
+                                    };
+                                    auto isInspectorHidden = [](QQuickItem* panel) -> bool {
+                                        return panel != nullptr &&
+                                               (!panel->isVisible() || panel->opacity() < 0.05);
+                                    };
+                                    auto hasNoGalleryOverlap = [gallery](QQuickItem* panel) -> bool {
+                                        if (panel == nullptr) return false;
+                                        const qreal galRight =
+                                            gallery->mapToScene(QPointF(gallery->width(), 0)).x();
+                                        const qreal panelLeft =
+                                            panel->mapToScene(QPointF(0, 0)).x();
+                                        return galRight <= (panelLeft + 0.5);
+                                    };
+                                    auto runPrefsStage = [smokeWin]() {
+                                        // 阶段 4：验证 PreferencesModal 7 个懒加载 Tab 与 ShortcutRegistry 零报错实例化
+                                        smokeWin->setProperty("preferencesModalOpen", true);
+                                        QCoreApplication::processEvents();
+                                        auto* tabLoader = smokeWin->findChild<QObject*>(
+                                            QStringLiteral("preferencesTabLoader"));
+                                        bool prefsOk = (tabLoader != nullptr);
+                                        const QStringList tabs = {
+                                            QStringLiteral("appearance"),
+                                            QStringLiteral("browse"),
+                                            QStringLiteral("performance"),
+                                            QStringLiteral("workflow"),
+                                            QStringLiteral("ai"),
+                                            QStringLiteral("mcp"),
+                                            QStringLiteral("shortcuts"),
+                                        };
+                                        for (const QString& tabId : tabs) {
+                                            if (!prefsOk) break;
+                                            smokeWin->setProperty("preferencesModalTab", tabId);
+                                            QCoreApplication::processEvents();
+                                            QObject* loadedItem =
+                                                tabLoader->property("item").value<QObject*>();
+                                            const int status =
+                                                tabLoader->property("status").toInt();
+                                            // QQuickLoader::Ready == 1
+                                            if (loadedItem == nullptr || status != 1) {
+                                                qWarning().noquote()
+                                                    << QStringLiteral(
+                                                           "[Smoke Prefs] tab=%1 failed status=%2")
+                                                           .arg(tabId)
+                                                           .arg(status);
+                                                prefsOk = false;
+                                            }
+                                        }
+                                        smokeWin->setProperty("preferencesModalOpen", false);
+                                        QCoreApplication::processEvents();
+                                        qInfo().noquote()
+                                            << QStringLiteral("[Smoke Prefs] 5 tabs lazy-loaded=%1")
+                                                   .arg(prefsOk ? 1 : 0);
+                                        QCoreApplication::exit(prefsOk ? 0 : 13);
+                                    };
+
                                     qmlShellCtrl->setInspectorOpen(false);
                                     qmlShellCtrl->setInspectorPinned(false);
                                     QCoreApplication::processEvents();
@@ -280,76 +344,252 @@ int main(int argc, char* argv[]) {
                                     const qreal toolsX0 = rightTools->mapToScene(QPointF(0, 0)).x();
                                     const qreal galW0 = gallery->width();
                                     qmlShellCtrl->setInspectorOpen(true);
-                                    QCoreApplication::processEvents();
-                                    const qreal galWFloat = gallery->width();
-                                    const bool floatUnchanged = qAbs(galWFloat - galW0) < 0.5;
-                                    qmlShellCtrl->setInspectorPinned(true);
                                     QTimer::singleShot(
                                         320, smokeWin,
-                                        [smokeWin, topHud, rightTools, gallery, hudW0, toolsX0,
-                                         galW0, floatUnchanged]() {
+                                        [smokeWin, qmlShellCtrl, topHud, rightTools, gallery, hudW0,
+                                         toolsX0, galW0, isInspectorShown, isInspectorHidden,
+                                         hasNoGalleryOverlap, runPrefsStage]() {
+                                            auto* inspectorPanel = smokeWin->findChild<QQuickItem*>(
+                                                QStringLiteral("floatingInspectorPanel"));
                                             const qreal hudW1 = topHud->width();
                                             const qreal toolsX1 =
                                                 rightTools->mapToScene(QPointF(0, 0)).x();
                                             const qreal galW1 = gallery->width();
                                             const bool hudStable = qAbs(hudW1 - hudW0) < 0.5 &&
                                                                    qAbs(toolsX1 - toolsX0) < 0.5;
-                                            const bool galleryShrank = (galW0 - galW1) > 250.0;
-                                            qInfo().noquote()
-                                                << QStringLiteral(
-                                                       "[Smoke Inspector] hudW=%1->%2 "
-                                                       "toolsX=%3->%4 galW=%5->%6 floatOk=%7")
-                                                       .arg(hudW0, 0, 'f', 1)
-                                                       .arg(hudW1, 0, 'f', 1)
-                                                       .arg(toolsX0, 0, 'f', 1)
-                                                       .arg(toolsX1, 0, 'f', 1)
-                                                       .arg(galW0, 0, 'f', 1)
-                                                       .arg(galW1, 0, 'f', 1)
-                                                       .arg(floatUnchanged ? 1 : 0);
-                                            if (!hudStable || !floatUnchanged || !galleryShrank) {
+                                            const bool defaultOpenShown =
+                                                isInspectorShown(inspectorPanel);
+                                            const bool defaultShrank = (galW0 - galW1) > 250.0;
+                                            const bool defaultNoOverlap =
+                                                hasNoGalleryOverlap(inspectorPanel);
+                                            if (!hudStable || !defaultOpenShown || !defaultShrank ||
+                                                !defaultNoOverlap) {
+                                                qWarning().noquote()
+                                                    << QStringLiteral(
+                                                           "[Smoke Inspector] defaultOpen failed "
+                                                           "hudStable=%1 shown=%2 shrank=%3 "
+                                                           "noOverlap=%4 galW=%5->%6 panel=%7")
+                                                           .arg(hudStable ? 1 : 0)
+                                                           .arg(defaultOpenShown ? 1 : 0)
+                                                           .arg(defaultShrank ? 1 : 0)
+                                                           .arg(defaultNoOverlap ? 1 : 0)
+                                                           .arg(galW0, 0, 'f', 1)
+                                                           .arg(galW1, 0, 'f', 1)
+                                                           .arg(inspectorPanel ? 1 : 0);
                                                 QCoreApplication::exit(12);
                                                 return;
                                             }
 
-                                            // 阶段 4：验证 PreferencesModal 7 个懒加载 Tab 与 ShortcutRegistry 零报错实例化
-                                            smokeWin->setProperty("preferencesModalOpen", true);
-                                            QCoreApplication::processEvents();
-                                            auto* tabLoader = smokeWin->findChild<QObject*>(
-                                                QStringLiteral("preferencesTabLoader"));
-                                            bool prefsOk = (tabLoader != nullptr);
-                                            const QStringList tabs = {
-                                                QStringLiteral("appearance"),
-                                                QStringLiteral("browse"),
-                                                QStringLiteral("performance"),
-                                                QStringLiteral("workflow"),
-                                                QStringLiteral("ai"),
-                                                QStringLiteral("mcp"),
-                                                QStringLiteral("shortcuts"),
-                                            };
-                                            for (const QString& tabId : tabs) {
-                                                if (!prefsOk) break;
-                                                smokeWin->setProperty("preferencesModalTab", tabId);
-                                                QCoreApplication::processEvents();
-                                                QObject* loadedItem =
-                                                    tabLoader->property("item").value<QObject*>();
-                                                const int status =
-                                                    tabLoader->property("status").toInt();
-                                                // QQuickLoader::Ready == 1
-                                                if (loadedItem == nullptr || status != 1) {
-                                                    qWarning().noquote()
-                                                        << QStringLiteral(
-                                                               "[Smoke Prefs] tab=%1 failed status=%2")
-                                                               .arg(tabId)
-                                                               .arg(status);
-                                                    prefsOk = false;
-                                                }
-                                            }
-                                            smokeWin->setProperty("preferencesModalOpen", false);
-                                            QCoreApplication::processEvents();
-                                            qInfo().noquote()
-                                                << QStringLiteral("[Smoke Prefs] 5 tabs lazy-loaded=%1")
-                                                       .arg(prefsOk ? 1 : 0);
-                                            QCoreApplication::exit(prefsOk ? 0 : 13);
+                                            qmlShellCtrl->setInspectorOpen(false);
+                                            QTimer::singleShot(
+                                                320, smokeWin,
+                                                [smokeWin, qmlShellCtrl, gallery, inspectorPanel,
+                                                 hudW0, hudW1, toolsX0, toolsX1, galW0, galW1,
+                                                 defaultOpenShown, defaultShrank, defaultNoOverlap,
+                                                 isInspectorShown, isInspectorHidden,
+                                                 hasNoGalleryOverlap, runPrefsStage]() {
+                                                    const bool closedHidden =
+                                                        isInspectorHidden(inspectorPanel);
+                                                    const bool closedRestored =
+                                                        qAbs(gallery->width() - galW0) < 1.0;
+                                                    if (!closedHidden || !closedRestored) {
+                                                        qWarning().noquote()
+                                                            << QStringLiteral(
+                                                                   "[Smoke Inspector] close failed "
+                                                                   "hidden=%1 restored=%2 vis=%3 "
+                                                                   "op=%4 galW=%5/%6")
+                                                                   .arg(closedHidden ? 1 : 0)
+                                                                   .arg(closedRestored ? 1 : 0)
+                                                                   .arg(inspectorPanel->isVisible()
+                                                                            ? 1
+                                                                            : 0)
+                                                                   .arg(inspectorPanel->opacity(),
+                                                                        0, 'f', 2)
+                                                                   .arg(gallery->width(), 0, 'f', 1)
+                                                                   .arg(galW0, 0, 'f', 1);
+                                                        QCoreApplication::exit(12);
+                                                        return;
+                                                    }
+
+                                                    qmlShellCtrl->setInspectorOpen(true);
+                                                    QTimer::singleShot(
+                                                        320, smokeWin,
+                                                        [smokeWin, qmlShellCtrl, gallery,
+                                                         inspectorPanel, hudW0, hudW1, toolsX0,
+                                                         toolsX1, galW0, galW1, defaultOpenShown,
+                                                         defaultShrank, defaultNoOverlap,
+                                                         closedHidden, closedRestored,
+                                                         isInspectorShown, isInspectorHidden,
+                                                         hasNoGalleryOverlap, runPrefsStage]() {
+                                                            const bool reopenShown =
+                                                                isInspectorShown(inspectorPanel);
+                                                            const bool reopenShrank =
+                                                                (galW0 - gallery->width()) > 250.0;
+                                                            const bool reopenNoOverlap =
+                                                                hasNoGalleryOverlap(inspectorPanel);
+                                                            qmlShellCtrl->setInspectorPinned(true);
+                                                            QCoreApplication::processEvents();
+                                                            const bool pinSwitchStayedShown =
+                                                                isInspectorShown(inspectorPanel);
+                                                            const bool pinSwitchStayedShrank =
+                                                                (galW0 - gallery->width()) > 250.0;
+                                                            const bool pinSwitchNoOverlap =
+                                                                hasNoGalleryOverlap(inspectorPanel);
+                                                            if (!reopenShown || !reopenShrank ||
+                                                                !reopenNoOverlap ||
+                                                                !pinSwitchStayedShown ||
+                                                                !pinSwitchStayedShrank ||
+                                                                !pinSwitchNoOverlap) {
+                                                                qWarning().noquote()
+                                                                    << QStringLiteral(
+                                                                           "[Smoke Inspector] "
+                                                                           "reopen/pinSwitch "
+                                                                           "failed reopen=%1/%2/%3 "
+                                                                           "pinStay=%4/%5/%6")
+                                                                           .arg(reopenShown ? 1 : 0)
+                                                                           .arg(reopenShrank ? 1
+                                                                                             : 0)
+                                                                           .arg(reopenNoOverlap ? 1
+                                                                                                : 0)
+                                                                           .arg(pinSwitchStayedShown
+                                                                                    ? 1
+                                                                                    : 0)
+                                                                           .arg(
+                                                                               pinSwitchStayedShrank
+                                                                                   ? 1
+                                                                                   : 0)
+                                                                           .arg(pinSwitchNoOverlap
+                                                                                    ? 1
+                                                                                    : 0);
+                                                                QCoreApplication::exit(12);
+                                                                return;
+                                                            }
+
+                                                            qmlShellCtrl->setInspectorOpen(false);
+                                                            QTimer::singleShot(
+                                                                320, smokeWin,
+                                                                [smokeWin, qmlShellCtrl, gallery,
+                                                                 inspectorPanel, hudW0, hudW1,
+                                                                 toolsX0, toolsX1, galW0, galW1,
+                                                                 defaultOpenShown, defaultShrank,
+                                                                 defaultNoOverlap, closedHidden,
+                                                                 closedRestored, reopenShown,
+                                                                 reopenShrank, reopenNoOverlap,
+                                                                 pinSwitchStayedShown,
+                                                                 pinSwitchStayedShrank,
+                                                                 pinSwitchNoOverlap,
+                                                                 isInspectorShown,
+                                                                 isInspectorHidden,
+                                                                 hasNoGalleryOverlap,
+                                                                 runPrefsStage]() {
+                                                                    const bool pinnedClosed =
+                                                                        isInspectorHidden(
+                                                                            inspectorPanel);
+                                                                    const bool pinnedRestored =
+                                                                        qAbs(gallery->width() -
+                                                                             galW0) < 1.0;
+                                                                    if (!pinnedClosed ||
+                                                                        !pinnedRestored) {
+                                                                        qWarning().noquote()
+                                                                            << QStringLiteral(
+                                                                                   "[Smoke "
+                                                                                   "Inspector] "
+                                                                                   "pinnedClose "
+                                                                                   "failed "
+                                                                                   "closed=%1 "
+                                                                                   "restored=%2")
+                                                                                   .arg(pinnedClosed
+                                                                                            ? 1
+                                                                                            : 0)
+                                                                                   .arg(
+                                                                                       pinnedRestored
+                                                                                           ? 1
+                                                                                           : 0);
+                                                                        QCoreApplication::exit(12);
+                                                                        return;
+                                                                    }
+
+                                                                    qmlShellCtrl->setInspectorOpen(
+                                                                        true);
+                                                                    QTimer::singleShot(
+                                                                        320, smokeWin,
+                                                                        [gallery, inspectorPanel,
+                                                                         hudW0, hudW1, toolsX0,
+                                                                         toolsX1, galW0, galW1,
+                                                                         defaultOpenShown,
+                                                                         defaultShrank,
+                                                                         defaultNoOverlap,
+                                                                         closedHidden,
+                                                                         closedRestored,
+                                                                         reopenShown, reopenShrank,
+                                                                         reopenNoOverlap,
+                                                                         pinSwitchStayedShown,
+                                                                         pinSwitchStayedShrank,
+                                                                         pinSwitchNoOverlap,
+                                                                         pinnedClosed,
+                                                                         pinnedRestored,
+                                                                         isInspectorShown,
+                                                                         hasNoGalleryOverlap,
+                                                                         runPrefsStage]() {
+                                                                            const bool
+                                                                                pinnedReopenShown =
+                                                                                    isInspectorShown(
+                                                                                        inspectorPanel);
+                                                                            const bool
+                                                                                pinnedReopenShrank =
+                                                                                    (galW0 -
+                                                                                     gallery
+                                                                                         ->width()) >
+                                                                                    250.0;
+                                                                            const bool
+                                                                                pinnedReopenNoOverlap =
+                                                                                    hasNoGalleryOverlap(
+                                                                                        inspectorPanel);
+                                                                            qInfo().noquote()
+                                                                                << QStringLiteral(
+                                                                                       "[Smoke Inspector] "
+                                                                                       "hudW=%1->%2 toolsX=%3->%4 "
+                                                                                       "galW=%5->%6 "
+                                                                                       "default=%7/%8/%9 "
+                                                                                       "close=%10/%11 "
+                                                                                       "reopen=%12/%13/%14 "
+                                                                                       "pinStay=%15/%16/%17 "
+                                                                                       "pinnedClose=%18/%19 "
+                                                                                       "pinnedReopen=%20/%21/%22")
+                                                                                       .arg(hudW0, 0, 'f', 1)
+                                                                                       .arg(hudW1, 0, 'f', 1)
+                                                                                       .arg(toolsX0, 0, 'f', 1)
+                                                                                       .arg(toolsX1, 0, 'f', 1)
+                                                                                       .arg(galW0, 0, 'f', 1)
+                                                                                       .arg(galW1, 0, 'f', 1)
+                                                                                       .arg(defaultOpenShown ? 1 : 0)
+                                                                                       .arg(defaultShrank ? 1 : 0)
+                                                                                       .arg(defaultNoOverlap ? 1 : 0)
+                                                                                       .arg(closedHidden ? 1 : 0)
+                                                                                       .arg(closedRestored ? 1 : 0)
+                                                                                       .arg(reopenShown ? 1 : 0)
+                                                                                       .arg(reopenShrank ? 1 : 0)
+                                                                                       .arg(reopenNoOverlap ? 1 : 0)
+                                                                                       .arg(pinSwitchStayedShown ? 1 : 0)
+                                                                                       .arg(pinSwitchStayedShrank ? 1 : 0)
+                                                                                       .arg(pinSwitchNoOverlap ? 1 : 0)
+                                                                                       .arg(pinnedClosed ? 1 : 0)
+                                                                                       .arg(pinnedRestored ? 1 : 0)
+                                                                                       .arg(pinnedReopenShown ? 1 : 0)
+                                                                                       .arg(pinnedReopenShrank ? 1 : 0)
+                                                                                       .arg(pinnedReopenNoOverlap ? 1 : 0);
+                                                                            if (!pinnedReopenShown ||
+                                                                                !pinnedReopenShrank ||
+                                                                                !pinnedReopenNoOverlap) {
+                                                                                QCoreApplication::exit(
+                                                                                    12);
+                                                                                return;
+                                                                            }
+                                                                            runPrefsStage();
+                                                                        });
+                                                                });
+                                                        });
+                                                });
                                         });
                                 });
                         });
