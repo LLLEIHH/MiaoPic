@@ -38,17 +38,14 @@ Item {
         }
     }
 
-    // 根据画廊可用宽度与列数密度自适应卡片宽度与精确虚拟行高（与 GlassFolderCard.implicitHeight 保持一致）
-    readonly property real gapX: 16
-    readonly property real gapY: 8
-    readonly property int folderCols: Math.max(1, Math.floor((Math.max(220, width) + gapX) / (216 + gapX)))
-    readonly property real cardWidth: {
-        const avail = Math.max(188, width)
-        const raw = (avail - gapX * (folderCols - 1)) / folderCols
-        return Math.max(176, Math.min(240, Math.floor(raw)))
-    }
-    readonly property real cardScale: Math.max(0.45, cardWidth / 340.0)
-    readonly property real cardHeight: Math.round(28 * cardScale) + Math.round(272 * cardScale) + Math.round(10 * cardScale)
+    // 根据用户「文件夹图标大小」设置与画廊可用宽度计算列数与精确虚拟行高（与 GlassFolderCard.implicitHeight 保持一致）
+    readonly property real targetCardWidth: AppShellController.folderIconSize
+    readonly property real gapX: targetCardWidth <= 156 ? 12 : 16
+    readonly property real gapY: targetCardWidth <= 156 ? 12 : 16
+    readonly property real cardWidth: Math.min(Math.max(100, Math.floor(Math.max(100, width))), targetCardWidth)
+    readonly property int folderCols: Math.max(1, Math.floor((Math.max(cardWidth, width) + gapX) / (cardWidth + gapX)))
+    readonly property real cardScale: Math.max(0.25, cardWidth / 340.0)
+    readonly property real cardHeight: Math.round(268 * cardScale) + Math.round(12 * cardScale)
     readonly property real rowStride: cardHeight + gapY
     readonly property int totalRows: sectionRoot.subfolderCount > 0 ? Math.ceil(sectionRoot.subfolderCount / folderCols) : 0
     readonly property real virtualGridHeight: totalRows > 0 ? (totalRows * cardHeight + (totalRows - 1) * gapY) : 0

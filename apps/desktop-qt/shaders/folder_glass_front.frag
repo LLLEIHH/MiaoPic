@@ -18,39 +18,57 @@ layout(binding = 1) uniform sampler2D backdropSource;
 layout(binding = 2) uniform sampler2D maskSource;
 layout(binding = 3) uniform sampler2D overlaySource;
 
-vec4 sampleGlassTint(float y, bool dark, bool blurOn) {
-    vec4 c0 = dark ? (blurOn ? vec4(0.07843, 0.07843, 0.09412, 0.23529)
-                             : vec4(0.09412, 0.09412, 0.11765, 0.76863))
-                   : (blurOn ? vec4(1.0, 1.0, 1.0, 0.21961)
-                             : vec4(1.0, 1.0, 1.0, 0.74118));
-    vec4 c1 = dark ? (blurOn ? vec4(0.06275, 0.06275, 0.07843, 0.65882)
-                             : vec4(0.07059, 0.07059, 0.08627, 0.90196))
-                   : (blurOn ? vec4(1.0, 1.0, 1.0, 0.56471)
-                             : vec4(1.0, 1.0, 1.0, 0.89412));
-    vec4 c2 = dark ? (blurOn ? vec4(0.03529, 0.03529, 0.04706, 0.94118)
-                             : vec4(0.03922, 0.03922, 0.05098, 0.98039))
-                   : (blurOn ? vec4(0.98824, 0.98824, 0.99216, 0.94902)
-                             : vec4(0.98824, 0.98824, 0.99216, 0.98039));
-    return (y <= 0.44) ? mix(c0, c1, clamp(y / 0.44, 0.0, 1.0))
-                       : mix(c1, c2, clamp((y - 0.44) / 0.56, 0.0, 1.0));
+vec4 computeGlassTint(vec2 uv, bool dark, bool blurOn, float hover) {
+    vec3 cTop = dark ? vec3(0.21, 0.215, 0.245) : vec3(1.00, 1.00, 1.00);
+    vec3 cMid = dark ? vec3(0.11, 0.113, 0.136) : vec3(0.975, 0.978, 0.990);
+    vec3 cBot = dark ? vec3(0.066, 0.068, 0.086) : vec3(0.935, 0.940, 0.960);
+
+    vec3 baseRgb = (uv.y <= 0.44)
+        ? mix(cTop, cMid, clamp(uv.y / 0.44, 0.0, 1.0))
+        : mix(cMid, cBot, clamp((uv.y - 0.44) / 0.56, 0.0, 1.0));
+
+    // 侧翼柔暗塑造立体厚度感（浅色保持清透珠光，不发灰）
+    float sideFactor = smoothstep(0.0, 0.18, uv.x) * smoothstep(1.0, 0.82, uv.x);
+    baseRgb *= mix(dark ? 0.70 : 0.915, 1.0, sideFactor);
+
+    // 中上部丝滑磨砂柔光带
+    float sheenY = exp(-pow((uv.y - 0.28) / 0.24, 2.0));
+    float sheenX = smoothstep(0.02, 0.26, uv.x) * smoothstep(0.98, 0.74, uv.x);
+    float sheen = sheenY * sheenX;
+    vec3 sheenTint = dark ? vec3(0.92, 0.94, 1.0) : vec3(1.0);
+    float sheenStrength = dark
+        ? (sheen * (blurOn ? 0.11 : 0.16) + 0.045 * hover)
+        : (sheen * (blurOn ? 0.08 : 0.12) + 0.03 * hover);
+    baseRgb = clamp(baseRgb + sheenTint * sheenStrength, 0.0, 1.0);
+
+    float a0 = dark ? (blurOn ? 0.42 : 0.86) : (blurOn ? 0.44 : 0.84);
+    float a1 = dark ? (blurOn ? 0.68 : 0.94) : (blurOn ? 0.68 : 0.93);
+    float a2 = dark ? (blurOn ? 0.93 : 0.98) : (blurOn ? 0.94 : 0.98);
+    float tintA = (uv.y <= 0.44)
+        ? mix(a0, a1, clamp(uv.y / 0.44, 0.0, 1.0))
+        : mix(a1, a2, clamp((uv.y - 0.44) / 0.56, 0.0, 1.0));
+    tintA = clamp(tintA + (dark ? 0.10 : 0.08) * (1.0 - sideFactor), 0.0, 1.0);
+
+    return vec4(baseRgb, tintA);
 }
 
 void main() {
     vec2 uv = qt_TexCoord0;
     float mask = texture(maskSource, uv).a;
-    vec4 ov = texture(overlaySource, uv);
 
-    if (mask < 0.002 && ov.a < 0.002) {
+    if (mask < 0.002) {
         fragColor = vec4(0.0);
         return;
     }
 
     bool dark = darkMode > 0.5;
     bool blurOn = blurEnabled > 0.5;
-    vec4 tint = sampleGlassTint(uv.y, dark, blurOn);
+    float hover = clamp(hoverAmount, 0.0, 1.0);
+
+    vec4 tint = computeGlassTint(uv, dark, blurOn, hover);
     vec4 glassPremul = vec4(tint.rgb * tint.a, tint.a);
 
-    if (blurOn && mask >= 0.002) {
+    if (blurOn) {
         float ty = max(texelY, 0.0005);
         float minY = ty * 0.5;
         float maxY = 1.0 - minY;
@@ -68,20 +86,40 @@ void main() {
         if (bgA > 0.001) {
             vec3 straightBg = clamp(blurred.rgb / bgA, 0.0, 1.0);
             float luma = dot(straightBg, vec3(0.2126, 0.7152, 0.0722));
-            vec3 satBg = clamp(mix(vec3(luma), straightBg, dark ? 1.18 : 1.28), 0.0, 1.0);
+            vec3 satBg = clamp(mix(vec3(luma), straightBg, dark ? 1.15 : 1.22), 0.0, 1.0);
             glassPremul.rgb = tint.rgb * tint.a + (satBg * bgA) * (1.0 - tint.a);
             glassPremul.a = tint.a + bgA * (1.0 - tint.a);
         }
     }
 
-    if (mask >= 0.002) {
-        vec2 px = floor(uv * max(vec2(itemWidth, itemHeight), vec2(1.0)));
-        float ign = fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715))));
-        float grain = (ign - 0.5) * (dark ? 0.020 : 0.015);
-        glassPremul.rgb = clamp(glassPremul.rgb + vec3(grain * glassPremul.a), vec3(0.0), vec3(glassPremul.a));
-    }
-
+    vec2 px = floor(uv * max(vec2(itemWidth, itemHeight), vec2(1.0)));
+    float ign = fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715))));
+    float grain = (ign - 0.5) * (dark ? 0.014 : 0.010);
+    glassPremul.rgb = clamp(glassPremul.rgb + vec3(grain * glassPremul.a), vec3(0.0), vec3(glassPremul.a));
     glassPremul *= mask;
-    ov = clamp(ov * mix(1.0, 1.35, clamp(hoverAmount, 0.0, 1.0)), vec4(0.0), vec4(1.0));
-    fragColor = (ov + glassPremul * (1.0 - ov.a)) * qt_Opacity;
+
+    // 双通道边缘：G=菲涅尔方向性内倒角高光，R=1px 利落外轮廓发丝边（严格裁切于 mask 内）
+    vec4 ov = texture(overlaySource, uv);
+    float outerRim = ov.r * mask;
+    float innerRim = ov.g * mask;
+    float sideSoft = smoothstep(0.0, 0.14, uv.x) * smoothstep(1.0, 0.86, uv.x);
+    float topSpec = pow(max(1.0 - smoothstep(0.0, 0.44, uv.y), 0.0), 1.65) * mix(0.45, 1.0, sideSoft);
+    float botBounce = smoothstep(0.80, 1.0, uv.y) * sideSoft;
+
+    vec3 innerCol = dark ? vec3(0.97, 0.98, 1.0) : vec3(1.0);
+    float innerAlpha = dark
+        ? clamp(innerRim * (0.05 + topSpec * 0.48 + botBounce * 0.12) * mix(1.0, 1.30, hover), 0.0, 0.85)
+        : clamp(innerRim * (0.18 + topSpec * 0.74 + botBounce * 0.18) * mix(1.0, 1.16, hover), 0.0, 0.94);
+
+    vec3 outerCol = dark ? vec3(0.96, 0.97, 1.0) : vec3(0.06, 0.07, 0.12);
+    float outerAlpha = dark
+        ? clamp(outerRim * (0.16 + topSpec * 0.40 + botBounce * 0.12) * mix(1.0, 1.30, hover), 0.0, 0.88)
+        : clamp(outerRim * (mix(0.12, 0.07, topSpec) + 0.05 * hover), 0.0, 0.24);
+
+    vec4 res = glassPremul;
+    vec4 innerPremul = vec4(innerCol * innerAlpha, innerAlpha);
+    res = innerPremul + res * (1.0 - innerPremul.a);
+    vec4 outerPremul = vec4(outerCol * outerAlpha, outerAlpha);
+    res = outerPremul + res * (1.0 - outerPremul.a);
+    fragColor = res * qt_Opacity;
 }

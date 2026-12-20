@@ -1,4 +1,4 @@
-// GlassFolderCard.qml — 磨砂玻璃拟物文件夹卡片（共享矢量图集 + 单通道高斯磨砂着色器 + 零 MultiEffect / 零 CurveRenderer）
+// GlassFolderCard.qml — 静态黑白双主题磨砂玻璃拟物文件夹卡片（共享矢量图集 + 静态单通道高斯磨砂着色器 + 解析式 SDF 柔影）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -21,24 +21,21 @@ Item {
     signal clicked(string folderId)
     signal contextMenuRequested(string folderId, string folderName, string folderColor, Item anchorItem, real localX, real localY)
 
-    readonly property bool hasCustomColor: card.folderColor.length > 0
-    readonly property color treeDotColor: card.hasCustomColor ? card.folderColor : Theme.textSecondary
-
-    // 基准比例 340 × 272（外加顶部 28*s 悬停扇形纸页预留空间，与虚拟网格精确行高公式一致）
-    readonly property real s: Math.max(0.45, width / 340.0)
-    readonly property real topHeadroom: Math.round(28 * s)
+    // 基准比例 340 × 268（与 FolderCardAtlas / SubfolderGridSection 严格一致）
+    readonly property real s: Math.max(0.25, width / 340.0)
     readonly property real stageW: width
-    readonly property real stageH: Math.round(272 * s)
-    readonly property real frontY: Math.round(74 * s)
-    readonly property real frontH: Math.round(198 * s)
+    readonly property real stageH: Math.round(268 * s)
+    readonly property real backplateY: Math.round(42 * s)
+    readonly property real backplateH: Math.max(2, stageH - backplateY)
+    readonly property real frontY: Math.round(96 * s)
+    readonly property real frontH: Math.max(2, stageH - frontY)
     readonly property int blurTexW: Math.max(24, Math.round(stageW * 0.5))
     readonly property int blurTexH: Math.max(24, Math.round(frontH * 0.5))
 
-    implicitWidth: 216
-    implicitHeight: topHeadroom + stageH + Math.round(10 * s)
+    implicitWidth: AppShellController.folderIconSize
+    implicitHeight: stageH + Math.round(12 * s)
 
     property bool hoverActive: false
-    property bool backdropAnimating: false
     property bool backdropDirty: true
     property bool pendingStaticBlurH: false
 
@@ -55,16 +52,14 @@ Item {
 
     readonly property var effectiveAtlas: card.folderAtlas !== null ? card.folderAtlas : localAtlasLoader.item
     readonly property bool atlasReady: Boolean(card.effectiveAtlas && card.effectiveAtlas.ready)
-    readonly property bool allowMotion: card.hovered || card.backdropAnimating
 
     function stopBackdropTimers(clearHover: bool): void {
         if (clearHover) card.hoverActive = false
-        card.backdropAnimating = false
         card.pendingStaticBlurH = false
-        backdropSettleTimer.stop()
+        resizeCaptureTimer.stop()
     }
 
-    // 悬停叠页动画期间短时开启 live，其余时刻采用 ShaderEffectSource.onScheduledUpdateCompleted 严格链式静态抓拍；滚动期仅标脏零 FBO 重绘
+    // 严格采用 ShaderEffectSource.onScheduledUpdateCompleted 链式静态抓拍；悬停与滚动期均零 FBO 重绘
     function scheduleStaticBackdrop(): void {
         if (!card.blurOn) return
         if (!card.canCaptureNow) {
@@ -77,35 +72,29 @@ Item {
         frontBackdropCapture.scheduleUpdate()
     }
 
-    function wakeBackdropForHover(): void {
-        if (!card.canCaptureNow) return
-        card.backdropDirty = false
-        card.backdropAnimating = true
-        card.pendingStaticBlurH = true
-        backdropSettleTimer.restart()
-        frontBackdropCapture.scheduleUpdate()
-    }
-
     Timer {
-        id: backdropSettleTimer
-        interval: 460; repeat: false
-        onTriggered: { card.backdropAnimating = false; if (card.canCaptureNow) card.scheduleStaticBackdrop() }
+        id: resizeCaptureTimer
+        interval: 32
+        repeat: false
+        onTriggered: if (card.canCaptureNow) card.scheduleStaticBackdrop()
     }
 
     Component.onCompleted: card.scheduleStaticBackdrop()
-    onHoveredChanged: if (!card.scrolling && !AppShellController.galleryFastScrolling) card.wakeBackdropForHover()
     onScrollingChanged: {
         if (card.scrolling) {
-            if (card.backdropAnimating || card.hoverActive) card.backdropDirty = true
             card.stopBackdropTimers(true)
         } else if (card.backdropDirty && card.canCaptureNow) {
             card.scheduleStaticBackdrop()
         }
     }
-    onDarkChanged: card.scheduleStaticBackdrop()
-    onStageWChanged: card.scheduleStaticBackdrop()
+    onDarkChanged: {
+        card.scheduleStaticBackdrop()
+        if (card.blurOn) resizeCaptureTimer.restart()
+    }
+    onStageWChanged: if (card.blurOn) resizeCaptureTimer.restart()
+    onStageHChanged: if (card.blurOn) resizeCaptureTimer.restart()
     onAtlasReadyChanged: if (card.atlasReady) card.scheduleStaticBackdrop()
-    onFolderIdChanged: { card.hoverActive = false; card.backdropAnimating = false; backdropSettleTimer.stop(); card.scheduleStaticBackdrop() }
+    onFolderIdChanged: { card.hoverActive = false; card.scheduleStaticBackdrop() }
     onSamplesChanged: card.scheduleStaticBackdrop()
     onBlurOnChanged: card.blurOn ? card.scheduleStaticBackdrop() : card.stopBackdropTimers(false)
     onVisibleChanged: {
@@ -132,158 +121,237 @@ Item {
         return { thumb: u, hasArt: u.length > 0 }
     }
 
-    function hashFrac(seed: int): real {
-        let h = 2166136261 ^ seed
-        for (let i = 0; i < card.folderId.length; ++i) h = Math.imul(h ^ card.folderId.charCodeAt(i), 16777619)
-        return ((h >>> 0) % 1000) / 1000.0
-    }
-
     readonly property var sheetItems: {
         const n = card.samples ? card.samples.length : 0
-        if (n >= 3) return [card.makeSheet(2), card.makeSheet(1), card.makeSheet(0)]
-        if (n === 2) return [card.makeSheet(-1), card.makeSheet(1), card.makeSheet(0)]
-        if (n === 1) return [card.makeSheet(-1), card.makeSheet(0)]
+        if (n >= 2) return [card.makeSheet(0), card.makeSheet(1)]
+        if (n === 1) return [card.makeSheet(0), card.makeSheet(-1)]
         return [card.makeSheet(-1), card.makeSheet(-1)]
     }
 
-    readonly property string metaSummary: {
-        if (card.childFolderCount > 0 && card.totalCount > 0) return card.childFolderCount + " 个子目录 · " + card.totalCount + " 项"
-        if (card.childFolderCount > 0) return card.childFolderCount + " 个子目录"
-        return card.totalCount > 0 ? (card.totalCount + " 项") : "空文件夹"
+    readonly property string pillSummary: {
+        if (card.totalCount > 0) {
+            if (card.childFolderCount > 0 && card.stageW >= 232) return card.childFolderCount + " 目录 · " + card.totalCount + " 项"
+            return card.totalCount + " 项"
+        }
+        if (card.childFolderCount > 0) return card.childFolderCount + " 目录"
+        return card.stageW < 160 ? "空" : "空文件夹"
     }
 
     Item {
         id: stageRoot
-        width: card.stageW; height: card.topHeadroom + card.stageH
+        width: card.stageW
+        height: card.stageH
 
-        // Layer 0: 轻量零 FBO 底部柔影
-        Rectangle { x: Math.round(14 * card.s); y: card.topHeadroom + card.stageH - Math.round(16 * card.s); width: Math.max(10, card.stageW - Math.round(28 * card.s)); height: Math.round(22 * card.s); radius: Math.round(11 * card.s); z: 0; color: card.dark ? "#52000000" : "#18101218" }
-        Rectangle { x: Math.round(24 * card.s); y: card.topHeadroom + card.stageH - Math.round(12 * card.s); width: Math.max(10, card.stageW - Math.round(48 * card.s)); height: Math.round(14 * card.s); radius: Math.round(7 * card.s); z: 0; color: card.dark ? "#70000000" : "#14101218" }
+        // Layer 0: 零 FBO 解析式 2D SDF 高斯接触影与环境柔影
+        ShaderEffect {
+            id: folderShadowEffect
+            readonly property real pad: Math.max(20, Math.round(34 * card.s))
+            readonly property real boxW: Math.max(10, card.stageW - Math.round(6 * card.s))
+            readonly property real boxH: Math.max(10, card.frontH - Math.round(24 * card.s))
 
-        // Layer 1 + Layer 2: 共享中性背板纹理 + 固定 3 槽堆叠预览页
+            x: Math.round(3 * card.s) - pad
+            y: card.frontY + Math.round(24 * card.s) - pad
+            width: boxW + pad * 2
+            height: boxH + pad * 2
+            z: 0
+
+            readonly property real boxWidth: boxW
+            readonly property real boxHeight: boxH
+            readonly property real cornerRadius: Math.min(26 * card.s, boxW * 0.14, boxH * 0.35)
+            readonly property real ambientOffsetY: Math.max(3, Math.round(7 * card.s))
+            readonly property real ambientBlur: Math.max(9, Math.round(18 * card.s))
+            readonly property color contactColor: card.dark ? "#5E000000" : "#1A101420"
+            readonly property color ambientColor: card.dark ? "#74000000" : "#22101422"
+
+            fragmentShader: "qrc:/qt/qml/MiaoPic/shaders/glass_shadow.frag.qsb"
+        }
+
+        // Layer 1 + Layer 2: 共享双主题背板纹理 + 静态双卡片微倾堆叠
         Item {
             id: behindGlassContainer
-            width: card.stageW; height: card.topHeadroom + card.stageH; z: 2
+            width: card.stageW
+            height: card.stageH
+            z: 2
 
             ShaderEffect {
                 id: backplateEffect
-                x: 0; y: card.topHeadroom; width: card.stageW; height: card.stageH
+                x: 0
+                y: card.backplateY
+                width: card.stageW
+                height: card.backplateH
                 visible: card.atlasReady && width > 2 && height > 2
                 property var source: card.atlasReady ? card.effectiveAtlas.backplateTex : null
             }
 
-            Item {
-                x: -Math.round(28 * card.s); y: 0; width: card.stageW + Math.round(56 * card.s); height: card.topHeadroom + card.stageH
+            Repeater {
+                model: 2
+                delegate: Item {
+                    id: sheetDelegate
+                    required property int index
 
-                Repeater {
-                    model: 3
-                    delegate: Item {
-                        id: sheetDelegate
-                        required property int index
+                    readonly property bool isRight: sheetDelegate.index === 1
+                    readonly property var slotData: sheetDelegate.index < card.sheetItems.length ? card.sheetItems[sheetDelegate.index] : null
 
-                        readonly property int count: card.sheetItems.length
-                        readonly property bool slotActive: sheetDelegate.index < count
-                        readonly property var slotData: slotActive ? card.sheetItems[sheetDelegate.index] : null
+                    property int artRetry: 0
+                    readonly property bool hasArt: Boolean(slotData && slotData.hasArt)
+                    readonly property string baseThumbUrl: (slotData && slotData.thumb) ? String(slotData.thumb) : ""
+                    readonly property real padPx: 7.0
+                    readonly property real innerW: Math.round(146 * card.s)
+                    readonly property real innerH: Math.round(158 * card.s)
 
-                        property int artRetry: 0
-                        readonly property bool hasArt: Boolean(slotData && slotData.hasArt)
-                        readonly property string baseThumbUrl: (slotData && slotData.thumb) ? String(slotData.thumb) : ""
-                        readonly property real slot: count <= 1 ? 0.0 : (sheetDelegate.index / (count - 1)) * 2.0 - 1.0
-                        readonly property int depth: Math.max(0, count - 1 - sheetDelegate.index)
-                        readonly property real jx: (card.hashFrac(sheetDelegate.index * 17 + 3) - 0.5) * 9.0 * card.s
-                        readonly property real jr: (card.hashFrac(sheetDelegate.index * 31 + 11) - 0.5) * 3.0
-                        readonly property real padPx: 4.0
-                        readonly property real innerW: Math.round(268 * card.s)
-                        readonly property real innerH: Math.round(164 * card.s)
+                    width: innerW + padPx * 2
+                    height: innerH + padPx * 2
+                    z: sheetDelegate.index + 1
+                    x: Math.round((isRight ? 156 : 38) * card.s) - padPx
+                    y: Math.round((isRight ? 28 : 18) * card.s) - padPx
 
-                        visible: slotActive
-                        width: innerW + padPx * 2; height: innerH + padPx * 2
-                        z: sheetDelegate.index + 1
-                        x: Math.round(64 * card.s) - padPx + jx + slot * (card.hovered ? (10 * card.s) : (2.5 * card.s))
-                        y: card.topHeadroom + Math.round(78 * card.s) - padPx + (card.hovered ? (-20 * card.s) : (16 * card.s)) - depth * (card.hovered ? (10 * card.s) : (12 * card.s))
+                    transform: Rotation {
+                        origin.x: sheetDelegate.width * 0.5
+                        origin.y: sheetDelegate.height * 0.5
+                        angle: sheetDelegate.isRight ? 9.5 : -11.5
+                    }
 
-                        onBaseThumbUrlChanged: { sheetDelegate.artRetry = 0; sheetRetryTimer.stop() }
+                    onBaseThumbUrlChanged: { sheetDelegate.artRetry = 0; sheetRetryTimer.stop() }
 
-                        Timer {
-                            id: sheetRetryTimer
-                            interval: 260; repeat: false
-                            onTriggered: if (card.galleryActive && sheetDelegate.hasArt && sheetArtImg.status === Image.Error && sheetDelegate.artRetry < 1) sheetDelegate.artRetry = 1
+                    Timer {
+                        id: sheetRetryTimer
+                        interval: 260; repeat: false
+                        onTriggered: if (card.galleryActive && sheetDelegate.hasArt && sheetArtImg.status === Image.Error && sheetDelegate.artRetry < 1) sheetDelegate.artRetry = 1
+                    }
+
+                    // 零 FBO 原生纹理源（mipmap 三线性预滤波防闪烁）
+                    Image {
+                        id: sheetArtImg
+                        width: 1; height: 1; z: -10; opacity: 0.001
+                        asynchronous: true; cache: false; smooth: true; mipmap: true
+                        visible: card.galleryActive && card.visible && sheetDelegate.hasArt && status === Image.Ready
+                        source: (card.galleryActive && card.folderId.length > 0 && sheetDelegate.hasArt)
+                            ? (sheetDelegate.artRetry > 0 ? (sheetDelegate.baseThumbUrl + "&retry=" + sheetDelegate.artRetry) : sheetDelegate.baseThumbUrl)
+                            : ""
+                        onStatusChanged: {
+                            if (status === Image.Ready) { sheetRetryTimer.stop(); card.scheduleStaticBackdrop() }
+                            else if (status === Image.Error && card.galleryActive && sheetDelegate.artRetry < 1) sheetRetryTimer.restart()
                         }
+                    }
 
-                        Behavior on x { enabled: card.allowMotion; NumberAnimation { duration: 360 + sheetDelegate.depth * 30; easing.type: Easing.OutCubic } }
-                        Behavior on y { enabled: card.allowMotion; NumberAnimation { duration: 380 + sheetDelegate.depth * 30; easing.type: Easing.OutCubic } }
-
-                        transform: Rotation {
-                            origin.x: sheetDelegate.width * 0.5
-                            origin.y: sheetDelegate.height - sheetDelegate.padPx
-                            angle: sheetDelegate.jr + sheetDelegate.slot * (card.hovered ? 3.0 : 0.85)
-                            Behavior on angle { enabled: card.allowMotion; NumberAnimation { duration: 380 + sheetDelegate.depth * 30; easing.type: Easing.OutCubic } }
-                        }
-
-                        // 零 FBO 原生纹理源（mipmap 三线性预滤波防闪烁）
-                        Image {
-                            id: sheetArtImg
-                            width: 1; height: 1; z: -10; opacity: 0.001
-                            asynchronous: true; cache: false; smooth: true; mipmap: true
-                            visible: card.galleryActive && card.visible && sheetDelegate.slotActive && sheetDelegate.hasArt && status === Image.Ready
-                            source: (card.galleryActive && card.folderId.length > 0 && sheetDelegate.slotActive && sheetDelegate.hasArt)
-                                ? (sheetDelegate.artRetry > 0 ? (sheetDelegate.baseThumbUrl + "&retry=" + sheetDelegate.artRetry) : sheetDelegate.baseThumbUrl)
-                                : ""
-                            onStatusChanged: {
-                                if (status === Image.Ready) { sheetRetryTimer.stop(); card.scheduleStaticBackdrop() }
-                                else if (status === Image.Error && card.galleryActive && sheetDelegate.artRetry < 1) sheetRetryTimer.restart()
-                            }
-                        }
-
-                        // 纸页衬底与空目录骨架
-                        Rectangle {
-                            visible: !sheetDelegate.hasArt || sheetArtImg.status !== Image.Ready
-                            x: sheetDelegate.padPx; y: sheetDelegate.padPx; width: sheetDelegate.innerW; height: sheetDelegate.innerH
-                            radius: Math.max(4, Math.round(14 * card.s)); border.width: 1; border.color: card.dark ? "#1EFFFFFF" : "#18101218"; antialiasing: true
-                            gradient: Gradient {
-                                GradientStop { position: 0.0; color: card.dark ? "#2E2E33" : "#FFFFFF" }
-                                GradientStop { position: 1.0; color: card.dark ? "#1C1C20" : "#F2F2F0" }
-                            }
-                            Column {
-                                visible: !sheetDelegate.hasArt
-                                anchors { left: parent.left; right: parent.right; top: parent.top; leftMargin: Math.round(14 * card.s); rightMargin: Math.round(14 * card.s); topMargin: Math.round(16 * card.s) }
-                                spacing: Math.max(4, Math.round(8 * card.s))
-                                Rectangle { width: parent.width * 0.62; height: Math.max(4, Math.round(7 * card.s)); radius: height * 0.5; color: card.dark ? "#28FFFFFF" : "#2218181B" }
-                                Rectangle { width: parent.width * 0.88; height: Math.max(3, Math.round(5 * card.s)); radius: height * 0.5; color: card.dark ? "#16FFFFFF" : "#1418181B" }
-                                Rectangle { width: parent.width * 0.72; height: Math.max(3, Math.round(5 * card.s)); radius: height * 0.5; color: card.dark ? "#16FFFFFF" : "#1418181B" }
-                            }
-                        }
+                    // 空目录/加载态白银文档骨架卡片（匹配参考图三行排版）
+                    Item {
+                        visible: !sheetDelegate.hasArt || sheetArtImg.status !== Image.Ready
+                        x: sheetDelegate.padPx
+                        y: sheetDelegate.padPx
+                        width: sheetDelegate.innerW
+                        height: sheetDelegate.innerH
 
                         ShaderEffect {
-                            anchors.fill: parent
-                            visible: sheetDelegate.hasArt && sheetArtImg.status === Image.Ready && width > 2 && height > 2
-                            smooth: true; antialiasing: true
-                            property var source: sheetArtImg
-                            property real itemWidth: width; property real itemHeight: height
-                            property real imgWidth: Math.max(1, sheetArtImg.implicitWidth); property real imgHeight: Math.max(1, sheetArtImg.implicitHeight)
-                            property real radius: Math.max(4, Math.round(14 * card.s))
-                            property real padPx: sheetDelegate.padPx
-                            property real darkMode: card.dark ? 1.0 : 0.0
-                            fragmentShader: "qrc:/qt/qml/MiaoPic/shaders/folder_sheet.frag.qsb"
+                            readonly property real pad: Math.max(6, Math.round(10 * card.s))
+                            x: -pad
+                            y: -pad
+                            width: sheetDelegate.innerW + pad * 2
+                            height: sheetDelegate.innerH + pad * 2
+                            z: -1
+
+                            readonly property real boxWidth: sheetDelegate.innerW
+                            readonly property real boxHeight: sheetDelegate.innerH
+                            readonly property real cornerRadius: Math.max(4, Math.round(14 * card.s))
+                            readonly property real ambientOffsetY: Math.max(1, Math.round(2.5 * card.s))
+                            readonly property real ambientBlur: Math.max(5, Math.round(8 * card.s))
+                            readonly property color contactColor: card.dark ? "#38000000" : "#12101420"
+                            readonly property color ambientColor: card.dark ? "#4C000000" : "#16101420"
+
+                            fragmentShader: "qrc:/qt/qml/MiaoPic/shaders/glass_shadow.frag.qsb"
                         }
+
+                        Rectangle {
+                            anchors.fill: parent
+                            radius: Math.max(4, Math.round(14 * card.s))
+                            border.width: 1
+                            border.color: card.dark ? "#28FFFFFF" : "#1A101420"
+                            antialiasing: true
+                            gradient: Gradient {
+                                GradientStop { position: 0.0; color: card.dark ? "#D2D4DE" : "#FFFFFF" }
+                                GradientStop { position: 1.0; color: card.dark ? "#B5B8C6" : "#F5F6FA" }
+                            }
+
+                            Column {
+                                visible: !sheetDelegate.hasArt
+                                anchors {
+                                    left: parent.left
+                                    right: parent.right
+                                    top: parent.top
+                                    leftMargin: Math.max(6, Math.round(18 * card.s))
+                                    rightMargin: Math.max(6, Math.round(18 * card.s))
+                                    topMargin: Math.max(8, Math.round(26 * card.s))
+                                }
+                                spacing: Math.max(4, Math.round(12 * card.s))
+
+                                Rectangle {
+                                    width: parent.width * 0.58
+                                    height: Math.max(3, Math.round(10 * card.s))
+                                    radius: height * 0.5
+                                    color: card.dark ? "#42242632" : "#26242632"
+                                }
+                                Rectangle {
+                                    width: parent.width * 0.80
+                                    height: Math.max(2, Math.round(7 * card.s))
+                                    radius: height * 0.5
+                                    color: card.dark ? "#2C242632" : "#1A242632"
+                                }
+                                Row {
+                                    width: parent.width
+                                    spacing: Math.max(3, Math.round(8 * card.s))
+                                    Rectangle {
+                                        width: parent.width * 0.44
+                                        height: Math.max(2, Math.round(7 * card.s))
+                                        radius: height * 0.5
+                                        color: card.dark ? "#2C242632" : "#1A242632"
+                                    }
+                                    Rectangle {
+                                        width: parent.width * 0.18
+                                        height: Math.max(2, Math.round(7 * card.s))
+                                        radius: height * 0.5
+                                        color: card.dark ? "#2C242632" : "#1A242632"
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 真实样本缩略图卡片
+                    ShaderEffect {
+                        anchors.fill: parent
+                        visible: sheetDelegate.hasArt && sheetArtImg.status === Image.Ready && width > 2 && height > 2
+                        smooth: true; antialiasing: true
+                        property var source: sheetArtImg
+                        property real itemWidth: width; property real itemHeight: height
+                        property real imgWidth: Math.max(1, sheetArtImg.implicitWidth); property real imgHeight: Math.max(1, sheetArtImg.implicitHeight)
+                        property real radius: Math.max(4, Math.round(14 * card.s))
+                        property real padPx: sheetDelegate.padPx
+                        property real darkMode: card.dark ? 1.0 : 0.0
+                        fragmentShader: "qrc:/qt/qml/MiaoPic/shaders/folder_sheet.frag.qsb"
                     }
                 }
             }
         }
 
-        // Layer 3: 前景细磨砂玻璃袋（0.5× 捕获 + 可分离 17×17 真高斯）
+        // Layer 3: 前景黑白双主题磨砂玻璃袋（0.5× 静态捕获 + 可分离 17×17 真高斯）
         Item {
             id: frontGlassFlap
-            x: 0; y: card.topHeadroom + card.frontY; width: card.stageW; height: card.frontH; z: 6
-            readonly property bool liveCapture: card.canCaptureNow && card.backdropAnimating
+            x: 0
+            y: card.frontY
+            width: card.stageW
+            height: card.frontH
+            z: 6
 
             ShaderEffectSource {
                 id: frontBackdropCapture
                 anchors.fill: parent
                 sourceItem: card.blurOn ? behindGlassContainer : null
-                live: frontGlassFlap.liveCapture; hideSource: false
-                sourceRect: Qt.rect(0, card.topHeadroom + card.frontY, card.stageW, card.frontH)
-                textureSize: Qt.size(card.blurTexW, card.blurTexH); smooth: true; visible: false
+                live: false
+                hideSource: false
+                sourceRect: Qt.rect(0, card.frontY, card.stageW, card.frontH)
+                textureSize: Qt.size(card.blurTexW, card.blurTexH)
+                smooth: true
+                visible: false
                 onScheduledUpdateCompleted: {
                     if (card.pendingStaticBlurH) {
                         card.pendingStaticBlurH = false
@@ -295,7 +363,9 @@ Item {
 
             ShaderEffect {
                 id: frontBlurHPass
-                width: card.blurTexW; height: card.blurTexH; visible: card.blurOn
+                width: card.blurTexW
+                height: card.blurTexH
+                visible: card.blurOn
                 property var source: card.blurOn ? frontBackdropCapture : (card.atlasReady ? card.effectiveAtlas.frontMaskTex : null)
                 property real texelX: 1.0 / card.blurTexW
                 fragmentShader: "qrc:/qt/qml/MiaoPic/shaders/folder_blur_h.frag.qsb"
@@ -305,8 +375,11 @@ Item {
                 id: frontBlurHCache
                 anchors.fill: parent
                 sourceItem: card.blurOn ? frontBlurHPass : null
-                live: frontGlassFlap.liveCapture; hideSource: true
-                textureSize: Qt.size(card.blurTexW, card.blurTexH); smooth: true; visible: false
+                live: false
+                hideSource: true
+                textureSize: Qt.size(card.blurTexW, card.blurTexH)
+                smooth: true
+                visible: false
             }
 
             ShaderEffect {
@@ -319,31 +392,80 @@ Item {
                 property real darkMode: card.dark ? 1.0 : 0.0
                 property real hoverAmount: card.hovered ? 1.0 : 0.0
                 property real texelY: 1.0 / card.blurTexH
-                property real itemWidth: width; property real itemHeight: height
+                property real itemWidth: width
+                property real itemHeight: height
                 fragmentShader: "qrc:/qt/qml/MiaoPic/shaders/folder_glass_front.frag.qsb"
             }
         }
 
-        // Layer 4: 文件夹名称与统计信息
-        Column {
-            readonly property real padL: Math.max(12, Math.round(22 * card.s))
-            x: padL; width: Math.max(20, card.stageW - padL - Math.max(12, Math.round(20 * card.s)))
-            y: card.topHeadroom + card.stageH - implicitHeight - Math.max(10, Math.round(20 * card.s))
-            z: 10; spacing: 3
+        // Layer 4: 文件夹标题与右下角统计胶囊同行严格水平居中对齐
+        Item {
+            id: labelBar
+            readonly property real padH: Math.max(10, Math.round(18 * card.s))
+            readonly property real padB: Math.max(8, Math.round(16 * card.s))
+            readonly property real gap: Math.max(6, Math.round(8 * card.s))
+            readonly property real barH: Math.max(20, Math.round(28 * card.s))
 
-            Row {
-                width: parent.width; spacing: 6
-                Rectangle { anchors.verticalCenter: parent.verticalCenter; width: 7; height: 7; radius: 4; color: card.treeDotColor }
-                MText { width: Math.max(0, parent.width - 13); anchors.verticalCenter: parent.verticalCenter; text: card.folderName; color: card.dark ? "#F5F5F7" : "#141416"; fontSize: Theme.fontSizeMd; fontWeight: Theme.weightEmphasis; elideRight: true }
+            x: padH
+            width: Math.max(20, card.stageW - padH * 2)
+            height: barH
+            y: card.stageH - barH - padB
+            z: 10
+
+            MText {
+                id: nameLabel
+                anchors.left: parent.left
+                anchors.right: pillRect.left
+                anchors.rightMargin: labelBar.gap
+                anchors.verticalCenter: parent.verticalCenter
+                height: labelBar.height
+                verticalAlignment: Text.AlignVCenter
+                text: card.folderName
+                color: card.dark ? "#F4F4F7" : "#141419"
+                fontSize: card.stageW < 156 ? Theme.fontSizeXs : (card.stageW >= 260 ? Theme.fontSizeLg : Theme.fontSizeMd)
+                fontWeight: Theme.weightEmphasis
+                elideRight: true
             }
-            MText { width: parent.width; text: card.metaSummary; color: card.dark ? "#96F5F5F7" : "#8F141416"; fontSize: Theme.fontSizeXs; elideRight: true }
+
+            Rectangle {
+                id: pillRect
+                readonly property real pillPadH: Math.max(10, Math.round(18 * card.s))
+                readonly property real maxPillW: Math.max(28, Math.round(labelBar.width * 0.46))
+
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                height: labelBar.barH
+                width: Math.min(maxPillW, pillText.implicitWidth + pillPadH)
+                radius: height * 0.5
+                color: card.dark ? "#1FFFFFFF" : "#0F101420"
+                border.width: 1
+                border.color: card.dark ? "#24FFFFFF" : "#14101420"
+
+                MText {
+                    id: pillText
+                    anchors.centerIn: parent
+                    width: Math.min(implicitWidth, Math.max(0, pillRect.width - pillRect.pillPadH))
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                    text: card.pillSummary
+                    color: card.dark ? "#DCF4F4F7" : "#C4141419"
+                    fontSize: Theme.fontSizeXs
+                    elideRight: true
+                }
+            }
         }
     }
 
     MouseArea {
         id: hitArea
-        x: 0; y: card.topHeadroom; width: card.stageW; height: card.stageH; z: 20
-        hoverEnabled: true; acceptedButtons: Qt.LeftButton | Qt.RightButton; cursorShape: Qt.PointingHandCursor
+        x: 0
+        y: 0
+        width: card.stageW
+        height: card.stageH
+        z: 20
+        hoverEnabled: true
+        acceptedButtons: Qt.LeftButton | Qt.RightButton
+        cursorShape: Qt.PointingHandCursor
         onEntered: if (!card.scrolling && !AppShellController.galleryFastScrolling) card.hoverActive = true
         onExited: card.hoverActive = false
         onClicked: (m) => m.button === Qt.RightButton

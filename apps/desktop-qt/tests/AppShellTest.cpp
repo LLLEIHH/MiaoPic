@@ -473,6 +473,35 @@ private slots:
             QVERIFY(clamped.value(QStringLiteral("y")).toInt() < 50000);
         }
     }
+
+    void folderIconSizeClampingPersistenceAndReset() {
+        QTemporaryDir cfgDir;
+        QVERIFY(cfgDir.isValid());
+
+        {
+            miaopic::AppShellController ctrl(nullptr);
+            ctrl.initialize(cfgDir.path());
+            QCOMPARE(ctrl.folderIconSize(), miaopic::AppShellController::kDefaultFolderIconSize);
+
+            ctrl.setFolderIconSize(50);
+            QCOMPARE(ctrl.folderIconSize(), miaopic::AppShellController::kMinFolderIconSize);
+            ctrl.setFolderIconSize(999);
+            QCOMPARE(ctrl.folderIconSize(), miaopic::AppShellController::kMaxFolderIconSize);
+
+            ctrl.setFolderIconSize(232);
+            QCOMPARE(ctrl.folderIconSize(), 232);
+            ctrl.saveState();
+        }
+
+        {
+            miaopic::AppShellController ctrl2(nullptr);
+            ctrl2.initialize(cfgDir.path());
+            QCOMPARE(ctrl2.folderIconSize(), 232);
+
+            ctrl2.resetUiDefaults();
+            QCOMPARE(ctrl2.folderIconSize(), miaopic::AppShellController::kDefaultFolderIconSize);
+        }
+    }
 };
 
 QTEST_MAIN(AppShellTest)

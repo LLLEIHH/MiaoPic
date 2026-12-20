@@ -28,7 +28,7 @@ MGlassSplitModal {
 
     readonly property var navItems: [
         { id: "appearance",  icon: "sun",      label: "外观",       subtitle: "主题、强调色与界面布局" },
-        { id: "browse",      icon: "masonry",  label: "画廊与灯箱", subtitle: "排版、列数、卡片信息与看图背景" },
+        { id: "browse",      icon: "masonry",  label: "画廊与灯箱", subtitle: "排版、列数、文件夹图标与看图背景" },
         { id: "color",       icon: "palette",  label: "色彩管理",   subtitle: "广色域校准与 CMYK 印刷配置" },
         { id: "performance", icon: "cpu",      label: "性能与缓存", subtitle: "缩略图生成、缓存上限与磨砂效果" },
         { id: "workflow",    icon: "import",   label: "导入与编辑器", subtitle: "导入方式、去重与外部编辑器" },

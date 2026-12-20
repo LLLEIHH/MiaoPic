@@ -269,6 +269,7 @@ void AppShellController::resetUiDefaults() {
     setGalleryColumns(5);
     setShowCardMeta(true);
     setShowSubfolderContents(true);
+    setFolderIconSize(kDefaultFolderIconSize);
     setLightboxDefaultBg(QStringLiteral("auto"));
     setSlideshowIntervalSec(3);
     setThumbMode(QStringLiteral("quality"));
@@ -840,6 +841,7 @@ void AppShellController::loadState() {
     m_inspectorPinned = bVal("inspectorPinned", false);
     m_showCardMeta = bVal("showCardMeta", true);
     m_showSubfolderContents = bVal("showSubfolderContents", true);
+    m_folderIconSize = iVal("folderIconSize", kDefaultFolderIconSize, kMinFolderIconSize, kMaxFolderIconSize);
     m_themeMode = choice("themeMode", {"dark", "system"}, "light");
     m_activeViewMode = choice("activeViewMode", {"grid", "adaptive"}, "masonry");
     m_galleryColumns = iVal("galleryColumns", 5, kMinGalleryColumns, kMaxGalleryColumns);
@@ -904,6 +906,7 @@ void AppShellController::saveState() const {
             {QStringLiteral("inspectorPinned"), m_inspectorPinned},
             {QStringLiteral("showCardMeta"), m_showCardMeta},
             {QStringLiteral("showSubfolderContents"), m_showSubfolderContents},
+            {QStringLiteral("folderIconSize"), m_folderIconSize},
             {QStringLiteral("themeMode"), m_themeMode},
             {QStringLiteral("accentPreset"), m_accentPreset},
             {QStringLiteral("glassBlurEnabled"), m_glassBlurEnabled},

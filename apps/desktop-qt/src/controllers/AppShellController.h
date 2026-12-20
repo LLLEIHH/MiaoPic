@@ -39,6 +39,7 @@ class AppShellController : public QObject {
     Q_PROPERTY(bool inspectorPinned READ inspectorPinned WRITE setInspectorPinned NOTIFY inspectorPinnedChanged)
     Q_PROPERTY(bool showCardMeta READ showCardMeta WRITE setShowCardMeta NOTIFY showCardMetaChanged)
     Q_PROPERTY(bool showSubfolderContents READ showSubfolderContents WRITE setShowSubfolderContents NOTIFY showSubfolderContentsChanged)
+    Q_PROPERTY(int folderIconSize READ folderIconSize WRITE setFolderIconSize NOTIFY folderIconSizeChanged)
     Q_PROPERTY(bool hueExplorerOpen READ hueExplorerOpen WRITE setHueExplorerOpen NOTIFY hueExplorerOpenChanged)
     Q_PROPERTY(bool filterBarOpen READ filterBarOpen WRITE setFilterBarOpen NOTIFY filterBarOpenChanged)
     Q_PROPERTY(QString accentPreset READ accentPreset WRITE setAccentPreset NOTIFY accentPresetChanged)
@@ -89,6 +90,9 @@ public:
     static constexpr double kDefaultSidebarWidth = 216.0;
     static constexpr int kMinGalleryColumns = 2;
     static constexpr int kMaxGalleryColumns = 12;
+    static constexpr int kMinFolderIconSize = 120;
+    static constexpr int kMaxFolderIconSize = 328;
+    static constexpr int kDefaultFolderIconSize = 184;
     static constexpr int kMinBoardWindowWidth = 640;
     static constexpr int kMinBoardWindowHeight = 440;
     static constexpr int kDefaultBoardWindowWidth = 1120;
@@ -116,6 +120,10 @@ public:
     void setInspectorPinned(bool v) { setPersisted(m_inspectorPinned, v, &AppShellController::inspectorPinnedChanged); }
     void setShowCardMeta(bool v) { setPersisted(m_showCardMeta, v, &AppShellController::showCardMetaChanged); }
     void setShowSubfolderContents(bool v) { setPersisted(m_showSubfolderContents, v, &AppShellController::showSubfolderContentsChanged); }
+    void setFolderIconSize(int px) {
+        setPersisted(m_folderIconSize, std::clamp(px, kMinFolderIconSize, kMaxFolderIconSize),
+                     &AppShellController::folderIconSizeChanged);
+    }
     void setHueExplorerOpen(bool v) { PropUtil::setAndEmit(m_hueExplorerOpen, v, this, &AppShellController::hueExplorerOpenChanged); }
     void setFilterBarOpen(bool v) { PropUtil::setAndEmit(m_filterBarOpen, v, this, &AppShellController::filterBarOpenChanged); }
     void setAccentPreset(const QString& preset);
@@ -202,6 +210,7 @@ public:
     [[nodiscard]] bool inspectorPinned() const noexcept { return m_inspectorPinned; }
     [[nodiscard]] bool showCardMeta() const noexcept { return m_showCardMeta; }
     [[nodiscard]] bool showSubfolderContents() const noexcept { return m_showSubfolderContents; }
+    [[nodiscard]] int folderIconSize() const noexcept { return m_folderIconSize; }
     [[nodiscard]] bool hueExplorerOpen() const noexcept { return m_hueExplorerOpen; }
     [[nodiscard]] bool filterBarOpen() const noexcept { return m_filterBarOpen; }
     [[nodiscard]] QString accentPreset() const { return m_accentPreset; }
@@ -262,6 +271,7 @@ signals:
     void inspectorPinnedChanged();
     void showCardMetaChanged();
     void showSubfolderContentsChanged();
+    void folderIconSizeChanged();
     void hueExplorerOpenChanged();
     void filterBarOpenChanged();
     void accentPresetChanged();
@@ -328,6 +338,7 @@ private:
     bool m_inspectorPinned = false;
     bool m_showCardMeta = true;
     bool m_showSubfolderContents = true;
+    int m_folderIconSize = kDefaultFolderIconSize;
     bool m_hueExplorerOpen = false;
     bool m_filterBarOpen = false;
     QString m_accentPreset = QStringLiteral("orange");

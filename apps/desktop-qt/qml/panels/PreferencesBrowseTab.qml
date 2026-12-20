@@ -74,7 +74,6 @@ ColumnLayout {
 
     // 4. 显示子文件夹内容开关
     MSettingsRow {
-        showDivider: false
         title: "显示子文件夹内容"
         description: "打开文件夹时同时展示子文件夹内的素材"
         MOptionChipsRow {
@@ -84,6 +83,39 @@ ColumnLayout {
             ]
             currentValue: AppShellController.showSubfolderContents
             onSelected: (v) => { AppShellController.showSubfolderContents = Boolean(v) }
+        }
+    }
+
+    // 5. 文件夹图标大小
+    MSettingsRow {
+        showDivider: false
+        title: "文件夹图标大小（" + AppShellController.folderIconSize + "px）"
+        description: "调整画廊顶部子文件夹卡片的显示尺寸"
+        controlSpacing: 6
+
+        MIconButton {
+            iconText: "−"
+            tooltipText: "缩小文件夹图标"
+            buttonSize: 26
+            enabled: AppShellController.folderIconSize > 120
+            onClicked: AppShellController.folderIconSize = AppShellController.folderIconSize - 16
+        }
+        MOptionChipsRow {
+            model: [
+                { id: 136, label: "小" },
+                { id: 184, label: "中" },
+                { id: 232, label: "大" },
+                { id: 280, label: "特大" }
+            ]
+            currentValue: AppShellController.folderIconSize
+            onSelected: (v) => { AppShellController.folderIconSize = Number(v) }
+        }
+        MIconButton {
+            iconText: "+"
+            tooltipText: "放大文件夹图标"
+            buttonSize: 26
+            enabled: AppShellController.folderIconSize < 328
+            onClicked: AppShellController.folderIconSize = AppShellController.folderIconSize + 16
         }
     }
 

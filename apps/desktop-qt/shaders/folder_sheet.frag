@@ -32,8 +32,9 @@ void main() {
     bool dark = darkMode > 0.5;
 
     float fillMask = 1.0 - smoothstep(-0.65, 0.65, dist);
-    float shadowDist = roundedBoxSdf(p - vec2(0.0, 1.2), halfCard, rad);
-    float shadowAlpha = (1.0 - smoothstep(-0.5, max(padPx, 1.5), shadowDist)) * (dark ? 0.36 : 0.14);
+    float shadowDist = max(roundedBoxSdf(p - vec2(0.0, 1.6), halfCard, rad), 0.0);
+    float shadowSigma = max(padPx * 0.40, 1.4);
+    float shadowAlpha = exp(-(shadowDist * shadowDist) / (2.0 * shadowSigma * shadowSigma)) * (dark ? 0.34 : 0.16);
     vec4 shadowCol = vec4(0.03, 0.04, 0.06, 1.0) * shadowAlpha;
 
     vec2 innerUv = clamp((p + halfCard) / cardSize, vec2(0.0), vec2(1.0));
@@ -53,12 +54,12 @@ void main() {
     vec3 paperRgb = dark ? mix(vec3(0.18, 0.18, 0.20), vec3(0.11, 0.11, 0.13), innerUv.y)
                          : mix(vec3(1.0, 1.0, 1.0), vec3(0.95, 0.95, 0.94), innerUv.y);
     vec3 compositedRgb = tex.rgb + paperRgb * (1.0 - clamp(tex.a, 0.0, 1.0));
-    vec3 rgb = compositedRgb * (1.0 - (1.0 - smoothstep(0.0, 0.32, innerUv.y)) * (dark ? 0.20 : 0.12));
+    vec3 rgb = compositedRgb * (1.0 - smoothstep(0.65, 1.0, innerUv.y) * 0.14);
 
     float innerRing = smoothstep(-2.4, -0.8, dist) * (1.0 - smoothstep(-0.8, 0.35, dist));
     float topWeight = 1.0 - smoothstep(0.0, 0.58, innerUv.y);
     float rimAlpha = innerRing * mix(dark ? 0.10 : 0.14, dark ? 0.32 : 0.56, topWeight);
-    float outerAlpha = smoothstep(-0.9, 0.0, dist) * (1.0 - smoothstep(0.0, 0.9, dist)) * 0.10;
+    float outerAlpha = smoothstep(-0.9, 0.0, dist) * (1.0 - smoothstep(0.0, 0.9, dist)) * 0.08;
     vec3 outerTint = dark ? vec3(1.0) : vec3(0.08, 0.09, 0.12);
 
     vec3 finalRgb = mix(mix(rgb, vec3(1.0), rimAlpha), outerTint, outerAlpha);
