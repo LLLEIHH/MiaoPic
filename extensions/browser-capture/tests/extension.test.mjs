@@ -1,0 +1,429 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const require = createRequire(import.meta.url);
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const EXT_ROOT = path.resolve(__dirname, "..");
+
+const webext = require(path.join(EXT_ROOT, "shared/webext.js"));
+const theme = require(path.join(EXT_ROOT, "shared/theme.js"));
+const scanner = require(path.join(EXT_ROOT, "shared/image-scanner.js"));
+
+function listJsFiles(dir, out = []) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === "dist" || entry.name === "node_modules") continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) listJsFiles(full, out);
+    else if (/\.(js|mjs)$/.test(entry.name)) out.push(full);
+  }
+  return out;
+}
+
+test("all extension JS files pass node --check syntax validation", () => {
+  const files = listJsFiles(EXT_ROOT);
+  assert.ok(files.length >= 10, `expected >= 10 js files, found ${files.length}`);
+  for (const f of files) {
+    execFileSync(process.execPath, ["--check", f], { stdio: "pipe" });
+  }
+});
+
+test("chromium and firefox manifests are valid, aligned, and reference existing files", () => {
+  const cm = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, "manifest.json"), "utf8"));
+  const fm = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, "manifest.firefox.json"), "utf8"));
+
+  assert.equal(cm.manifest_version, 3);
+  assert.equal(fm.manifest_version, 3);
+  assert.equal(cm.version, fm.version);
+  assert.equal(cm.background.service_worker, "background.js");
+  assert.deepEqual(fm.background.scripts, ["shared/webext.js", "background.js"]);
+  assert.equal(fm.browser_specific_settings.gecko.id, "miaopic-capture@miaopic.app");
+  assert.ok(cm.content_scripts[0].js.includes("shared/theme.js"));
+  assert.ok(fm.content_scripts[0].js.includes("shared/theme.js"));
+
+  assert.ok(Object.keys(cm.commands).length <= 4);
+  assert.deepEqual(Object.keys(cm.commands), Object.keys(fm.commands));
+  assert.deepEqual(cm.content_scripts[0].js, fm.content_scripts[0].js);
+
+  for (const manifest of [cm, fm]) {
+    for (const iconPath of Object.values(manifest.icons)) {
+      assert.ok(fs.existsSync(path.join(EXT_ROOT, iconPath)), `missing icon ${iconPath}`);
+    }
+    for (const scriptPath of manifest.content_scripts[0].js) {
+      assert.ok(fs.existsSync(path.join(EXT_ROOT, scriptPath)), `missing script ${scriptPath}`);
+    }
+    assert.ok(fs.existsSync(path.join(EXT_ROOT, manifest.action.default_popup)));
+  }
+  assert.ok(!fs.existsSync(path.join(EXT_ROOT, "content.js")), "obsolete root content.js should be removed");
+});
+
+test("parsePairingCode handles pairing URL, JSON, raw token, and invalid input", () => {
+  const fromUrl = webext.parsePairingCode(
+    "miaopic-pair://v1?endpoint=http%3A%2F%2F127.0.0.1%3A47899%2F&token=mp_ing_abc12345"
+  );
+  assert.deepEqual(fromUrl, {
+    endpointBase: "http://127.0.0.1:47899",
+    ingestToken: "mp_ing_abc12345",
+  });
+
+  const fromJson = webext.parsePairingCode(
+    JSON.stringify({ endpointBase: "http://127.0.0.1:47821/ingest/web-capture", ingestToken: "mp_ing_xyz999" })
+  );
+  assert.deepEqual(fromJson, {
+    endpointBase: "http://127.0.0.1:47821",
+    ingestToken: "mp_ing_xyz999",
+  });
+
+  const fromRaw = webext.parsePairingCode("mp_ing_rawToken_1234");
+  assert.deepEqual(fromRaw, { endpointBase: null, ingestToken: "mp_ing_rawToken_1234" });
+
+  assert.equal(webext.parsePairingCode("not-a-valid-code"), null);
+  assert.equal(webext.parsePairingCode(""), null);
+});
+
+test("drag capture three-state switch transitions cleanly", () => {
+  const base = Object.assign({}, webext.DEFAULT_SETTINGS);
+  assert.equal(webext.getDragMode(base, "huaban.com"), "on");
+
+  const siteOff = Object.assign({}, base, webext.applyDragMode(base, "huaban.com", "site_off"));
+  assert.equal(webext.getDragMode(siteOff, "huaban.com"), "site_off");
+  assert.equal(webext.getDragMode(siteOff, "pinterest.com"), "on");
+
+  const globalOff = Object.assign({}, siteOff, webext.applyDragMode(siteOff, "huaban.com", "global_off"));
+  assert.equal(webext.getDragMode(globalOff, "pinterest.com"), "global_off");
+
+  const reEnabled = Object.assign({}, globalOff, webext.applyDragMode(globalOff, "huaban.com", "on"));
+  assert.equal(webext.getDragMode(reEnabled, "huaban.com"), "on");
+});
+
+test("buildFolderTree and filterFolderTree support ancestor retention and exact match detection", () => {
+  const flat = [
+    { id: "r2", parentId: null, name: "UI 参考", sortOrder: "b", assetCount: 2 },
+    { id: "r1", parentId: null, name: "角色设定", sortOrder: "a", assetCount: 1 },
+    { id: "c1", parentId: "r1", name: "CyberPunk", sortOrder: "a", assetCount: 5 },
+    { id: "c2", parentId: "c1", name: "机甲草图", sortOrder: "a", assetCount: 3 },
+  ];
+  const tree = webext.buildFolderTree(flat);
+  assert.equal(tree.length, 2);
+  assert.equal(tree[0].id, "r1");
+  assert.equal(tree[0].children[0].children[0].id, "c2");
+
+  const fuzzy = webext.filterFolderTree(tree, "机甲");
+  assert.equal(fuzzy.hasExactMatch, false);
+  assert.equal(fuzzy.nodes.length, 1);
+  assert.equal(fuzzy.nodes[0].id, "r1");
+  assert.ok(fuzzy.expandedIds.has("r1"));
+  assert.ok(fuzzy.expandedIds.has("c1"));
+
+  const exact = webext.filterFolderTree(tree, "  cyberpunk ");
+  assert.equal(exact.hasExactMatch, true);
+  assert.equal(exact.nodes[0].children[0].id, "c1");
+});
+
+test("sanitizeFolderName strips illegal path chars and falls back to hostname", () => {
+  assert.equal(
+    webext.sanitizeFolderName('  赛博/朋克: 角色*设定? "2026" <v1>|  ', "www.huaban.com"),
+    "赛博 朋克 角色 设定 2026 v1"
+  );
+  assert.equal(webext.sanitizeFolderName("///:::***", "www.pinterest.com"), "pinterest.com");
+  assert.equal(webext.sanitizeFolderName("", ""), "网页画板");
+});
+
+test("scanner upgrades high-res URLs and chooses highest srcset candidate", () => {
+  assert.deepEqual(
+    scanner.upgradeHighResUrl("https://hbimg.huabanimg.com/abcdef123456_fw658webp"),
+    {
+      url: "https://hbimg.huabanimg.com/abcdef123456",
+      fallbackUrl: "https://hbimg.huabanimg.com/abcdef123456_fw658webp",
+    }
+  );
+  assert.deepEqual(
+    scanner.upgradeHighResUrl("https://i.pinimg.com/564x/aa/bb/cc/d.jpg"),
+    {
+      url: "https://i.pinimg.com/originals/aa/bb/cc/d.jpg",
+      fallbackUrl: "https://i.pinimg.com/564x/aa/bb/cc/d.jpg",
+    }
+  );
+  assert.deepEqual(
+    scanner.upgradeHighResUrl("https://pbs.twimg.com/media/XYZ?format=jpg&name=medium"),
+    {
+      url: "https://pbs.twimg.com/media/XYZ?format=jpg&name=orig",
+      fallbackUrl: "https://pbs.twimg.com/media/XYZ?format=jpg&name=medium",
+    }
+  );
+
+  const best = scanner.parseBestSrcset(
+    "https://cdn.example.com/a-320.webp 320w, https://cdn.example.com/a-1920.webp 1920w, https://cdn.example.com/a-800.webp 800w",
+    "https://example.com/"
+  );
+  assert.equal(best.url, "https://cdn.example.com/a-1920.webp");
+});
+
+test("computeFloatingPanelPosition places panel near cursor, flips at edges, and clamps to viewport", () => {
+  // Normal drag right -> opens to the right of cursor
+  const right = webext.computeFloatingPanelPosition({
+    anchorX: 300,
+    anchorY: 320,
+    deltaX: 40,
+    panelWidth: 304,
+    panelHeight: 440,
+    viewportWidth: 1280,
+    viewportHeight: 720,
+  });
+  assert.equal(right.placement, "right");
+  assert.equal(right.left, 318);
+  assert.equal(right.top, 170);
+
+  // Near right edge -> flips to the left
+  const flippedLeft = webext.computeFloatingPanelPosition({
+    anchorX: 1120,
+    anchorY: 650,
+    deltaX: 30,
+    panelWidth: 304,
+    panelHeight: 440,
+    viewportWidth: 1280,
+    viewportHeight: 720,
+  });
+  assert.equal(flippedLeft.placement, "left");
+  assert.equal(flippedLeft.left, 1120 - 18 - 304);
+  assert.equal(flippedLeft.top, 720 - 440 - 12);
+
+  // Dragging left -> prefers left side
+  const dragLeft = webext.computeFloatingPanelPosition({
+    anchorX: 600,
+    anchorY: 100,
+    deltaX: -36,
+    panelWidth: 304,
+    panelHeight: 440,
+    viewportWidth: 1280,
+    viewportHeight: 720,
+  });
+  assert.equal(dragLeft.placement, "left");
+  assert.equal(dragLeft.left, 600 - 18 - 304);
+  assert.equal(dragLeft.top, 12);
+
+  // Dragging left near left edge -> flips to right side
+  const flippedRight = webext.computeFloatingPanelPosition({
+    anchorX: 120,
+    anchorY: 200,
+    deltaX: -40,
+    panelWidth: 304,
+    panelHeight: 440,
+    viewportWidth: 1280,
+    viewportHeight: 720,
+  });
+  assert.equal(flippedRight.placement, "right");
+  assert.equal(flippedRight.left, 138);
+
+  // Narrow viewport clamps width/height cleanly
+  const narrow = webext.computeFloatingPanelPosition({
+    anchorX: 100,
+    anchorY: 100,
+    deltaX: 10,
+    panelWidth: 304,
+    panelHeight: 440,
+    viewportWidth: 260,
+    viewportHeight: 300,
+    margin: 12,
+  });
+  assert.equal(narrow.width, 236);
+  assert.equal(narrow.height, 276);
+  assert.ok(narrow.left >= 12 && narrow.left + narrow.width <= 248);
+  assert.ok(narrow.top >= 12 && narrow.top + narrow.height <= 288);
+
+  // Missing anchor -> centered fallback
+  const centered = webext.computeFloatingPanelPosition({
+    anchorX: NaN,
+    anchorY: NaN,
+    panelWidth: 304,
+    panelHeight: 440,
+    viewportWidth: 1280,
+    viewportHeight: 720,
+  });
+  assert.equal(centered.placement, "center");
+  assert.equal(centered.left, Math.round((1280 - 304) / 2));
+  assert.equal(centered.top, Math.round((720 - 440) / 2));
+
+  // Full-height mode: panel exceeding viewport clamps to exact viewport height at top=0
+  const fullHeight = webext.computeFloatingPanelPosition({
+    anchorX: 300,
+    anchorY: 400,
+    deltaX: 30,
+    panelWidth: 304,
+    panelHeight: 960,
+    viewportWidth: 1280,
+    viewportHeight: 720,
+    allowFullHeight: true,
+  });
+  assert.equal(fullHeight.height, 720);
+  assert.equal(fullHeight.top, 0);
+
+  // Full-height mode preserves 12px margin when panel fits with margin
+  const withMargin = webext.computeFloatingPanelPosition({
+    anchorX: 300,
+    anchorY: 680,
+    deltaX: 30,
+    panelWidth: 304,
+    panelHeight: 540,
+    viewportWidth: 1280,
+    viewportHeight: 720,
+    allowFullHeight: true,
+  });
+  assert.equal(withMargin.height, 540);
+  assert.equal(withMargin.top, 720 - 540 - 12);
+
+  // Full-height mode tapers vertical margin smoothly when vh - 24 < panelHeight < vh
+  const taperedMargin = webext.computeFloatingPanelPosition({
+    anchorX: 300,
+    anchorY: 680,
+    deltaX: 30,
+    panelWidth: 304,
+    panelHeight: 706,
+    viewportWidth: 1280,
+    viewportHeight: 720,
+    allowFullHeight: true,
+  });
+  assert.equal(taperedMargin.height, 706);
+  assert.equal(taperedMargin.top, 7);
+
+  // preserveTop keeps top pinned when growing within remaining space
+  const pinnedGrowFit = webext.computeFloatingPanelPosition({
+    anchorX: 300,
+    anchorY: 320,
+    deltaX: 30,
+    panelWidth: 304,
+    panelHeight: 580,
+    viewportWidth: 1280,
+    viewportHeight: 720,
+    allowFullHeight: true,
+    preserveTop: true,
+    currentTop: 100,
+  });
+  assert.equal(pinnedGrowFit.top, 100);
+
+  // preserveTop pushes top up just enough to avoid overflowing viewport bottom
+  const pinnedGrowPush = webext.computeFloatingPanelPosition({
+    anchorX: 300,
+    anchorY: 320,
+    deltaX: 30,
+    panelWidth: 304,
+    panelHeight: 650,
+    viewportWidth: 1280,
+    viewportHeight: 720,
+    allowFullHeight: true,
+    preserveTop: true,
+    currentTop: 120,
+  });
+  assert.equal(pinnedGrowPush.top, 720 - 650 - 12);
+
+  // preserveTop pushes top up to 0 when growing to full viewport height
+  const pinnedGrowFull = webext.computeFloatingPanelPosition({
+    anchorX: 300,
+    anchorY: 320,
+    deltaX: 30,
+    panelWidth: 304,
+    panelHeight: 760,
+    viewportWidth: 1280,
+    viewportHeight: 720,
+    allowFullHeight: true,
+    preserveTop: true,
+    currentTop: 58,
+  });
+  assert.equal(pinnedGrowFull.height, 720);
+  assert.equal(pinnedGrowFull.top, 0);
+
+  // preserveTop keeps top pinned at 0 when shrinking from full height (no jumping search bar/caret)
+  const pinnedShrink = webext.computeFloatingPanelPosition({
+    anchorX: 300,
+    anchorY: 320,
+    deltaX: 30,
+    panelWidth: 304,
+    panelHeight: 540,
+    viewportWidth: 1280,
+    viewportHeight: 720,
+    allowFullHeight: true,
+    preserveTop: true,
+    currentTop: 0,
+  });
+  assert.equal(pinnedShrink.height, 540);
+  assert.equal(pinnedShrink.top, 0);
+
+  // preserveTop also pins centered fallback when shrinking
+  const pinnedCenterShrink = webext.computeFloatingPanelPosition({
+    anchorX: NaN,
+    anchorY: NaN,
+    panelWidth: 304,
+    panelHeight: 540,
+    viewportWidth: 1280,
+    viewportHeight: 720,
+    allowFullHeight: true,
+    preserveTop: true,
+    currentTop: 0,
+  });
+  assert.equal(pinnedCenterShrink.placement, "center");
+  assert.equal(pinnedCenterShrink.top, 0);
+});
+
+test("shared theme engine mirrors Theme.qml light/dark surfaces and all four accent presets", () => {
+  assert.deepEqual(theme.normalizeTheme(null), {
+    themeMode: "light",
+    isDark: false,
+    accentPreset: "orange",
+  });
+  assert.deepEqual(
+    theme.normalizeTheme({ themeMode: "dark", isDark: false, accentPreset: "cobalt" }),
+    { themeMode: "dark", isDark: true, accentPreset: "cobalt" }
+  );
+  assert.deepEqual(
+    theme.normalizeTheme({ themeMode: "system", isDark: true, accentPreset: "emerald" }),
+    { themeMode: "system", isDark: true, accentPreset: "emerald" }
+  );
+  assert.deepEqual(
+    theme.normalizeTheme({ themeMode: "invalid", isDark: true, accentPreset: "unknown" }),
+    { themeMode: "light", isDark: false, accentPreset: "orange" }
+  );
+
+  const lightOrange = theme.buildThemeVars({ themeMode: "light", isDark: false, accentPreset: "orange" });
+  assert.equal(lightOrange["--mp-bg-canvas"], "#EEEEF2");
+  assert.equal(lightOrange["--mp-accent"], "#E84B12");
+  assert.equal(lightOrange["--mp-text-on-accent"], "#FFFFFF");
+  assert.equal(lightOrange["--mp-color-scheme"], "light");
+
+  const darkCobalt = theme.buildThemeVars({ themeMode: "dark", isDark: true, accentPreset: "cobalt" });
+  assert.equal(darkCobalt["--mp-bg-canvas"], "#0B0B0E");
+  assert.equal(darkCobalt["--mp-accent"], "#3B82F6");
+  assert.equal(darkCobalt["--mp-color-scheme"], "dark");
+
+  const darkEmerald = theme.buildThemeVars({ themeMode: "dark", isDark: true, accentPreset: "emerald" });
+  assert.equal(darkEmerald["--mp-accent"], "#10B981");
+
+  const lightMono = theme.buildThemeVars({ themeMode: "light", isDark: false, accentPreset: "mono" });
+  assert.equal(lightMono["--mp-accent"], "#24242B");
+  assert.equal(lightMono["--mp-text-on-accent"], "#FFFFFF");
+
+  const darkMono = theme.buildThemeVars({ themeMode: "dark", isDark: true, accentPreset: "mono" });
+  assert.equal(darkMono["--mp-accent"], "#E4E4EA");
+  assert.equal(darkMono["--mp-text-on-accent"], "#111114");
+
+  const cssText = theme.buildThemeCssText({ themeMode: "dark", isDark: true, accentPreset: "orange" });
+  assert.ok(cssText.startsWith(":host, :root {"));
+  assert.ok(cssText.includes("--mp-accent: #FF5A1F;"));
+  assert.ok(cssText.includes("color-scheme: dark;"));
+});
+
+test("dist packaging produces chromium and firefox folders and zip archives", () => {
+  const dist = path.join(EXT_ROOT, "dist");
+  const cm = JSON.parse(fs.readFileSync(path.join(dist, "chromium/manifest.json"), "utf8"));
+  const fm = JSON.parse(fs.readFileSync(path.join(dist, "firefox/manifest.json"), "utf8"));
+  assert.ok(cm.background.service_worker);
+  assert.ok(Array.isArray(fm.background.scripts));
+  assert.ok(fs.existsSync(path.join(dist, "chromium/shared/theme.js")));
+  assert.ok(fs.existsSync(path.join(dist, "firefox/shared/theme.js")));
+  assert.ok(fs.statSync(path.join(dist, "miaopic-browser-capture-chromium.zip")).size > 10000);
+  assert.ok(fs.statSync(path.join(dist, "miaopic-browser-capture-firefox.zip")).size > 10000);
+});

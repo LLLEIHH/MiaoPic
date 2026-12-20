@@ -268,6 +268,7 @@ public:
     Q_INVOKABLE void rotateIngestToken();
     Q_INVOKABLE void copyIngestToken();
     Q_INVOKABLE void copyIngestEndpoint();
+    Q_INVOKABLE void copyIngestPairingCode();
 
     [[nodiscard]] QVariantList providers() const { return m_providers; }
     [[nodiscard]] QVariantMap slotsConfig() const { return m_slotsConfig; }
@@ -401,7 +402,7 @@ private:
     QVariantMap m_slotsConfig;
     QVariantMap m_limitsConfig;
     QVariantMap m_mcpPermissions;
-    bool m_mcpAutoStart = false;
+    bool m_mcpAutoStart = true;
     bool m_mcpRunning = false;
     int m_mcpPort = 47821;
     QString m_mcpEndpoint;

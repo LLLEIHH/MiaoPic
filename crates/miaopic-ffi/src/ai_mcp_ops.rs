@@ -364,6 +364,12 @@ struct UiContextSyncPayload {
     active_board_id: Option<String>,
     #[serde(default)]
     selected_board_node_ids: Vec<String>,
+    #[serde(default)]
+    theme_mode: String,
+    #[serde(default)]
+    is_dark_theme: bool,
+    #[serde(default)]
+    accent_preset: String,
 }
 
 pub fn sync_ui_context_sync(context_json: &str) -> MiaoFfiResult {
@@ -389,6 +395,9 @@ pub fn sync_ui_context_sync(context_json: &str) -> MiaoFfiResult {
         active_folder_id: p.active_folder_id,
         active_board_id: p.active_board_id,
         selected_board_node_ids: p.selected_board_node_ids,
+        theme_mode: p.theme_mode,
+        is_dark_theme: p.is_dark_theme,
+        accent_preset: p.accent_preset,
     });
     // 仅在活动库路径或只读状态变化时才刷新发现文件，彻底消除框选期间主线程 sync_data() 磁盘阻塞
     if lib_changed {

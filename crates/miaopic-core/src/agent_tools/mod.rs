@@ -89,6 +89,12 @@ pub struct UiContextSnapshot {
     pub active_folder_id: Option<String>,
     pub active_board_id: Option<String>,
     pub selected_board_node_ids: Vec<String>,
+    #[serde(default)]
+    pub theme_mode: String,
+    #[serde(default)]
+    pub is_dark_theme: bool,
+    #[serde(default)]
+    pub accent_preset: String,
 }
 
 /// 写操作完成后的增量 UI 刷新通知。

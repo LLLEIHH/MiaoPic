@@ -3,10 +3,10 @@
     MiaoPic v3 Windows x64 一键生产打包脚本。
 .DESCRIPTION
     执行完整发布流水线：
-      1. cargo build --release -p miaopic-ffi -p miaopic-plugin-sidecar -p miaopic-mcp -p miaopic-ai-worker -p miaopic-installer
+      1. cargo build --release -p miaopic-ffi -p miaopic-mcp -p miaopic-ai-worker -p miaopic-installer
       2. cmake --preset windows-msvc-release && cmake --build --preset windows-msvc-release --target MiaoPic
       3. windeployqt 最小 Qt 6 Quick 运行时裁剪 + 按需 QML 模块部署（含 QtQuick.Shapes / Qt6Svg）+ 隔离 qt.conf
-      4. 打包更纱黑体 UI 简体中文（Sarasa UI SC Regular + SemiBold）、官方插件清单与浏览器采集插件（extensions/browser-capture）
+      4. 打包更纱黑体 UI 简体中文（Sarasa UI SC Regular + SemiBold）与浏览器采集插件（extensions/browser-capture）
       5. 调用 miaopic-installer.exe --pack 生成单文件 MiaoPic-Setup-win-x64.exe
 #>
 [CmdletBinding()]
@@ -213,9 +213,9 @@ if (-not $SkipBuild) {
         $cargoVendorCmd = " --config `"source.crates-io.replace-with='vendored-sources'`" --config `"source.vendored-sources.directory='$vendorNorm'`""
     }
 
-    Invoke-Step "构建 Rust Release (miaopic-ffi + miaopic-plugin-sidecar + miaopic-mcp + miaopic-ai-worker + 精简 miaopic-installer stub + dev-tools 打包器)" {
+    Invoke-Step "构建 Rust Release (miaopic-ffi + miaopic-mcp + miaopic-ai-worker + 精简 miaopic-installer stub + dev-tools 打包器)" {
         # 通过 vcvars64.bat 初始化 link.exe 与 rc.exe，确保 VS 2026 / 受限环境下均可正常链接并嵌入安装器图标清单
-        $cargoCmd = "set VSLANG=1033 && call `"$($vs.VcVars)`" && cd /d `"$V3Root`" && cargo build --release -p miaopic-ffi -p miaopic-plugin-sidecar -p miaopic-mcp -p miaopic-ai-worker -p miaopic-installer$cargoVendorCmd"
+        $cargoCmd = "set VSLANG=1033 && call `"$($vs.VcVars)`" && cd /d `"$V3Root`" && cargo build --release -p miaopic-ffi -p miaopic-mcp -p miaopic-ai-worker -p miaopic-installer$cargoVendorCmd"
         & cmd.exe /c $cargoCmd
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build --release 失败（退出码 $LASTEXITCODE）。"
@@ -245,7 +245,6 @@ if (-not $SkipBuild) {
 
 $AppExeSrc = Join-Path $V3Root "build\windows-msvc-release\apps\desktop-qt\MiaoPic.exe"
 $FfiDllSrc = Join-Path $V3Root "target\release\miaopic_ffi.dll"
-$SidecarExeSrc = Join-Path $V3Root "target\release\miaopic-plugin-sidecar.exe"
 $McpExeSrc = Join-Path $V3Root "target\release\miaopic-mcp.exe"
 $AiWorkerExeSrc = Join-Path $V3Root "target\release\miaopic-ai-worker.exe"
 $InstallerStub = Join-Path $OutDir "miaopic-installer-stub.exe"
@@ -257,7 +256,7 @@ if (-not (Test-Path $InstallerPacker)) {
     $InstallerPacker = $InstallerStub
 }
 
-foreach ($req in @($AppExeSrc, $FfiDllSrc, $SidecarExeSrc, $McpExeSrc, $AiWorkerExeSrc, $InstallerStub, $InstallerPacker)) {
+foreach ($req in @($AppExeSrc, $FfiDllSrc, $McpExeSrc, $AiWorkerExeSrc, $InstallerStub, $InstallerPacker)) {
     if (-not (Test-Path $req)) {
         throw "缺少必需构建产物：$req"
     }
@@ -274,16 +273,27 @@ Invoke-Step "准备部署目录并复制核心程序与外部资源" {
 
     Copy-Item -Path $AppExeSrc -Destination (Join-Path $StageDir "MiaoPic.exe") -Force
     Copy-Item -Path $FfiDllSrc -Destination (Join-Path $StageDir "miaopic_ffi.dll") -Force
-    Copy-Item -Path $SidecarExeSrc -Destination (Join-Path $StageDir "miaopic-plugin-sidecar.exe") -Force
     Copy-Item -Path $McpExeSrc -Destination (Join-Path $StageDir "miaopic-mcp.exe") -Force
     Copy-Item -Path $AiWorkerExeSrc -Destination (Join-Path $StageDir "miaopic-ai-worker.exe") -Force
 
-    # 部署浏览器采集插件（Chrome / Edge MV3 源码包，供用户直接加载）
+    # 部署浏览器采集插件（Chrome / Edge / Firefox MV3 源码与打包产物，供用户直接加载）
     $browserExtSrc = Join-Path $V3Root "extensions\browser-capture"
     if (Test-Path $browserExtSrc) {
+        $extBuildScript = Join-Path $browserExtSrc "scripts\build.mjs"
+        if ((Test-Path -LiteralPath $extBuildScript) -and (Get-Command node -ErrorAction SilentlyContinue)) {
+            & node $extBuildScript
+            if ($LASTEXITCODE -ne 0) {
+                throw "浏览器采集插件构建脚本失败（退出码 $LASTEXITCODE）。"
+            }
+        }
         $dstExtParent = Join-Path $StageDir "extensions"
+        $dstExtDir = Join-Path $dstExtParent "browser-capture"
         New-Item -ItemType Directory -Force -Path $dstExtParent | Out-Null
-        Copy-Item -Path $browserExtSrc -Destination (Join-Path $dstExtParent "browser-capture") -Recurse -Force
+        Copy-Item -Path $browserExtSrc -Destination $dstExtDir -Recurse -Force
+        $dstExtTests = Join-Path $dstExtDir "tests"
+        if (Test-Path -LiteralPath $dstExtTests) {
+            Remove-Item -Recurse -Force -LiteralPath $dstExtTests
+        }
     }
 
     # 自动刷新第三方开源版权与 Apache NOTICE 保留声明（GPL-3.0 第 7 条义务）
@@ -312,12 +322,11 @@ Invoke-Step "准备部署目录并复制核心程序与外部资源" {
     }
     Copy-Item -Path $noticesSrc -Destination (Join-Path $StageDir "THIRD_PARTY_NOTICES.md") -Force
 
-    # 部署官方 Sidecar 插件清单（EXIF/AI）
+    # 若存在非空官方扩展插件目录则一并部署（EXIF/AI 已内置，不再依赖官方 sidecar 插件）
     $officialPluginsSrc = Join-Path $V3Root "plugins-official"
-    if (-not (Test-Path $officialPluginsSrc)) {
-        throw "缺少官方插件清单目录：$officialPluginsSrc"
+    if ((Test-Path $officialPluginsSrc) -and ((Get-ChildItem -Path $officialPluginsSrc -Force | Measure-Object).Count -gt 0)) {
+        Copy-Item -Path $officialPluginsSrc -Destination (Join-Path $StageDir "plugins-official") -Recurse -Force
     }
-    Copy-Item -Path $officialPluginsSrc -Destination (Join-Path $StageDir "plugins-official") -Recurse -Force
 
     # 仅部署 v3 运行期核心使用的更纱黑体 UI 简体中文（Sarasa UI SC Regular + SemiBold）及 OFL 许可证
     $srcFontsDir = Join-Path $V3Root "assets\fonts"

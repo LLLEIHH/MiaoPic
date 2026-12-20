@@ -1,7 +1,7 @@
-//! 浏览器扩展本机 HTTP 采集处理器（`GET /ingest/ping` + `POST /ingest/web-capture`，E4）。
+//! 浏览器扩展本机 HTTP 采集处理器（`GET /ingest/ping` + `GET/POST /ingest/folders` + `POST /ingest/web-capture`，E4）。
 //!
 //! 安全边界：
-//! 1. 仅使用独立签发的 `ingest_token`（与高权 MCP Token 严格隔离，仅限入库写权限）；
+//! 1. 仅使用独立签发的 `ingest_token`（与高权 MCP Token 严格隔离，仅限入库与目录写权限）；
 //! 2. 若携带 `Origin`，仅放行 `chrome-extension://`、`edge-extension://`、`moz-extension://` 或回环地址；
 //! 3. 只读素材库硬拦截返回 403，绝不覆盖任何已有原图。
 
@@ -17,6 +17,8 @@ use miaopic_ai::http::{send_request_checked_redirects, HttpRequest};
 use miaopic_core::agent_tools::MutationNotice;
 use miaopic_core::db::ai_meta::{self, AssetAiMetadata, LoraRef, ProvenanceType};
 use miaopic_core::db::asset_detail::{self, AssetMetaPatch};
+use miaopic_core::db::folders;
+use miaopic_core::db::indexed_fs;
 use miaopic_core::db::migrate::now_ms;
 use miaopic_core::db::pool;
 use miaopic_core::db::roots::{self, RootMode};
@@ -56,6 +58,16 @@ pub struct WebCaptureAiMeta {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CreateFolderPayload {
+    pub name: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub reuse_if_exists: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WebCapturePayload {
     #[serde(default)]
     pub image_base64: Option<String>,
@@ -67,6 +79,10 @@ pub struct WebCapturePayload {
     pub source_url: Option<String>,
     #[serde(default)]
     pub target_folder_id: Option<String>,
+    #[serde(default)]
+    pub target_folder_ids: Vec<String>,
+    #[serde(default)]
+    pub quiet: bool,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
@@ -93,10 +109,40 @@ pub fn is_allowed_ingest_origin(origin: &str) -> bool {
     crate::http_server::is_loopback_origin(o)
 }
 
+/// 归一化桌面端主题快照为前端安全 JSON（兼容空字符串默认值）。
+fn build_theme_json(ui: &miaopic_core::agent_tools::UiContextSnapshot) -> Value {
+    let raw_mode = ui.theme_mode.trim().to_ascii_lowercase();
+    let mode = match raw_mode.as_str() {
+        "dark" => "dark",
+        "system" => "system",
+        _ => "light",
+    };
+    let raw_accent = ui.accent_preset.trim().to_ascii_lowercase();
+    let accent = match raw_accent.as_str() {
+        "cobalt" => "cobalt",
+        "emerald" => "emerald",
+        "mono" => "mono",
+        _ => "orange",
+    };
+    let is_dark = if mode == "dark" {
+        true
+    } else if raw_mode.is_empty() || mode == "system" {
+        ui.is_dark_theme
+    } else {
+        false
+    };
+    json!({
+        "themeMode": mode,
+        "isDark": is_dark,
+        "accentPreset": accent,
+    })
+}
+
 /// 构造 `GET /ingest/ping` 响应（不暴露敏感路径或令牌）。
 pub fn build_ping_response(state: &McpRuntimeState) -> Value {
     let snap = state.snapshot();
     let ui = state.ui_context.read().clone();
+    let theme = build_theme_json(&ui);
     json!({
         "ok": true,
         "service": "miaopic-ingest",
@@ -105,7 +151,135 @@ pub fn build_ping_response(state: &McpRuntimeState) -> Value {
         "libraryOpen": snap.db_path.is_some(),
         "libraryName": ui.library_name.unwrap_or_default(),
         "readOnly": snap.read_only,
+        "theme": theme,
     })
+}
+
+fn folder_to_json(f: &folders::Folder, asset_count: i64) -> Value {
+    json!({
+        "id": f.id,
+        "parentId": f.parent_id,
+        "name": f.name,
+        "path": f.path,
+        "sortOrder": f.sort_order,
+        "color": f.color,
+        "icon": f.icon,
+        "assetCount": asset_count,
+    })
+}
+
+/// 执行 `GET /ingest/folders`：返回当前素材库完整文件夹树及直属非回收站素材数。
+pub fn handle_list_folders(state: &McpRuntimeState) -> MiaoResult<Value> {
+    let snap = state.snapshot();
+    let Some(db_path) = snap.db_path else {
+        return Err(MiaoError::InvalidArgs("桌面端当前未打开任何素材库".into()));
+    };
+    let ui = state.ui_context.read().clone();
+    let folder_list = pool::with_ro(&db_path, |db| {
+        let mut all = folders::list_all(db.conn())?;
+        all.sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then_with(|| a.created_at.cmp(&b.created_at)));
+        let mut out = Vec::with_capacity(all.len());
+        for f in &all {
+            let count = folders::asset_count(db.conn(), &f.id)?;
+            out.push(folder_to_json(f, count));
+        }
+        Ok(out)
+    })?;
+
+    let theme = build_theme_json(&ui);
+    Ok(json!({
+        "ok": true,
+        "libraryOpen": true,
+        "libraryName": ui.library_name.unwrap_or_default(),
+        "readOnly": snap.read_only,
+        "folders": folder_list,
+        "theme": theme,
+    }))
+}
+
+/// 执行 `POST /ingest/folders`：新建根级/同级/子级文件夹，支持按名称复用已有目录并通知桌面端刷新。
+pub fn handle_create_folder(
+    state: &McpRuntimeState,
+    payload: CreateFolderPayload,
+) -> MiaoResult<Value> {
+    let snap = state.snapshot();
+    if snap.read_only {
+        return Err(MiaoError::InvalidArgs("只读素材库禁止浏览器扩展写入".into()));
+    }
+    let Some(db_path) = snap.db_path else {
+        return Err(MiaoError::InvalidArgs("桌面端当前未打开任何素材库".into()));
+    };
+
+    let clean_name = payload.name.trim();
+    if clean_name.is_empty() {
+        return Err(MiaoError::InvalidArgs("文件夹名称不得为空".into()));
+    }
+    if clean_name.contains('/') || clean_name.contains('\\') {
+        return Err(MiaoError::InvalidArgs("文件夹名称不得包含路径分隔符".into()));
+    }
+    let parent_id = payload
+        .parent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if payload.reuse_if_exists {
+        let target_lower = clean_name.to_lowercase();
+        let existing = pool::with_ro(&db_path, |db| {
+            let mut siblings = folders::list_children(db.conn(), parent_id)?;
+            siblings.sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then_with(|| a.created_at.cmp(&b.created_at)));
+            if let Some(found) = siblings.into_iter().find(|f| f.name.trim().to_lowercase() == target_lower) {
+                let count = folders::asset_count(db.conn(), &found.id)?;
+                return Ok(Some(folder_to_json(&found, count)));
+            }
+            Ok(None)
+        })?;
+        if let Some(folder) = existing {
+            return Ok(json!({
+                "ok": true,
+                "created": false,
+                "folder": folder,
+            }));
+        }
+    }
+
+    let created = pool::with_rw(&db_path, |db| {
+        let f = folders::create(db.conn(), parent_id, clean_name)?;
+        let _ = indexed_fs::sync_folder_create_disk(db.conn(), &db_path, &f.id);
+        Ok(f)
+    })?;
+
+    if let Some(hook) = state.mutation_hook.read().as_ref() {
+        hook(&MutationNotice {
+            batch_id: String::new(),
+            scopes: vec!["folders".into()],
+            board_id: None,
+            asset_ids: vec![],
+        });
+    }
+
+    Ok(json!({
+        "ok": true,
+        "created": true,
+        "folder": folder_to_json(&created, 0),
+    }))
+}
+
+fn collect_target_folder_ids(payload: &WebCapturePayload) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let s = raw.trim();
+        if !s.is_empty() && !out.iter().any(|existing: &String| existing == s) {
+            out.push(s.to_string());
+        }
+    };
+    if let Some(fid) = payload.target_folder_id.as_deref() {
+        push_unique(fid);
+    }
+    for fid in &payload.target_folder_ids {
+        push_unique(fid);
+    }
+    out
 }
 
 /// 执行 `POST /ingest/web-capture`：解码/拉取图片 → 安全入库 → 合并 AI 元数据与来源 → 触发 UI 刷新。
@@ -135,6 +309,7 @@ pub fn handle_web_capture(state: &McpRuntimeState, payload: WebCapturePayload) -
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| derive_file_name(&payload, &bytes));
+    let folder_ids = collect_target_folder_ids(&payload);
 
     let outcome = pool::with_rw(&db_path, |db| {
         import_clipboard_bytes_with_mode(
@@ -143,22 +318,35 @@ pub fn handle_web_capture(state: &McpRuntimeState, payload: WebCapturePayload) -
             &root_path,
             &bytes,
             Some(&file_name),
-            payload.target_folder_id.as_deref(),
+            folder_ids.first().map(String::as_str),
             is_indexed,
         )
     })?;
 
-    // 合并嵌入式图像元数据 + 浏览器站点适配器提取的 Prompt/模型/来源信息
-    let mut merged_ai = pool::with_ro(&db_path, |db| {
+    if folder_ids.len() > 1 {
+        pool::with_rw(&db_path, |db| {
+            for fid in &folder_ids[1..] {
+                folders::assign_assets(db.conn(), fid, std::slice::from_ref(&outcome.asset_id))?;
+            }
+            Ok(())
+        })?;
+    }
+
+    // 合并嵌入式图像元数据（EXIF + AI）+ 浏览器站点适配器提取的 Prompt/模型/来源信息
+    let parsed_full = pool::with_ro(&db_path, |db| {
         let det = asset_detail::asset_detail(db.conn(), &outcome.asset_id)?;
         Ok(det.and_then(|d| {
-            ingest_meta::inspect_bytes_ai_metadata(&d.id, &bytes, &d.ext, &d.file_hash)
+            ingest_meta::inspect_bytes_metadata(&d.id, &bytes, &d.ext, &d.file_hash)
         }))
-    })?
-    .unwrap_or_else(|| AssetAiMetadata {
-        asset_id: outcome.asset_id.clone(),
-        ..Default::default()
-    });
+    })?;
+    let mut merged_ai = parsed_full
+        .as_ref()
+        .map(|p| p.ai.clone())
+        .unwrap_or_else(|| AssetAiMetadata {
+            asset_id: outcome.asset_id.clone(),
+            ..Default::default()
+        });
+    let parsed_exif = parsed_full.map(|p| p.exif);
     merged_ai.asset_id = outcome.asset_id.clone();
 
     if let Some(ext_ai) = &payload.ai_metadata {
@@ -250,13 +438,20 @@ pub fn handle_web_capture(state: &McpRuntimeState, payload: WebCapturePayload) -
         }
 
         ai_meta::upsert_ai_metadata(db.conn(), &merged_ai, true)?;
+        if let Some(ref exif) = parsed_exif {
+            let _ = miaopic_core::db::exif_meta::upsert_exif_metadata(db.conn(), exif);
+        }
         Ok((add_tags, suggested))
     })?;
 
     if let Some(hook) = state.mutation_hook.read().as_ref() {
+        let mut scopes = vec!["assets".into(), "tags".into()];
+        if !payload.quiet {
+            scopes.push("web_capture".into());
+        }
         hook(&MutationNotice {
             batch_id: String::new(),
-            scopes: vec!["assets".into(), "tags".into(), "web_capture".into()],
+            scopes,
             board_id: None,
             asset_ids: vec![outcome.asset_id.clone()],
         });
@@ -466,9 +661,212 @@ mod tests {
     fn ingest_origin_allows_extensions_and_blocks_random_web() {
         assert!(is_allowed_ingest_origin("chrome-extension://abcdefghijklmnop"));
         assert!(is_allowed_ingest_origin("edge-extension://1234567890"));
+        assert!(is_allowed_ingest_origin("moz-extension://12345678-1234-1234-1234-123456789abc"));
         assert!(is_allowed_ingest_origin("http://127.0.0.1:47821"));
         assert!(!is_allowed_ingest_origin("https://evil.example.com"));
         assert!(!is_allowed_ingest_origin("http://midjourney.com"));
+    }
+
+    #[test]
+    fn http_ingest_folders_supports_list_create_reuse_and_auth() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("folders.db");
+        let mut db = Db::open(&db_path, OpenMode::ReadWrite).unwrap();
+        migrate(db.conn_mut()).unwrap();
+        roots::create(
+            db.conn(),
+            NewLibraryRoot {
+                name: "目录库",
+                root_path: &tmp.path().to_string_lossy().replace('\\', "/"),
+                volume_id: None,
+                mode: RootMode::Managed,
+            },
+        )
+        .unwrap();
+        drop(db);
+
+        let notices = Arc::new(parking_lot::Mutex::new(Vec::<Vec<String>>::new()));
+        let notices_cb = Arc::clone(&notices);
+        let state = Arc::new(McpRuntimeState::new(ActionSource::McpHttp));
+        state.set_library(Some(db_path.clone()), false);
+        state.set_ingest_token(Some("mp_ing_folders_tok".into()));
+        state.set_mutation_hook(Some(Arc::new(move |n| {
+            notices_cb.lock().push(n.scopes.clone());
+        })));
+
+        let mut srv = McpHttpServerHandle::start(
+            0,
+            "mp_mcp_high_priv_999".into(),
+            Arc::clone(&state),
+            None,
+        )
+        .unwrap();
+        let port = srv.port();
+
+        // 1. Reject MCP high-privilege token on GET /ingest/folders
+        let bad_get = send_raw_http(
+            port,
+            "GET /ingest/folders HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: moz-extension://ext-1\r\nAuthorization: Bearer mp_mcp_high_priv_999\r\nConnection: close\r\n\r\n",
+        );
+        assert!(bad_get.starts_with("HTTP/1.1 401"), "{bad_get}");
+
+        // 2. Create root folder
+        let create_body = serde_json::to_string(&json!({
+            "name": "灵感画板",
+            "reuseIfExists": true
+        }))
+        .unwrap();
+        let create_resp = send_raw_http(
+            port,
+            &format!(
+                "POST /ingest/folders HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: moz-extension://ext-1\r\nAuthorization: Bearer mp_ing_folders_tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                create_body.len(),
+                create_body
+            ),
+        );
+        assert!(create_resp.starts_with("HTTP/1.1 200 OK"), "{create_resp}");
+        assert!(create_resp.contains("Access-Control-Allow-Origin: moz-extension://ext-1"));
+        let created_json: Value = serde_json::from_str(create_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(created_json["created"], true);
+        let root_id = created_json["folder"]["id"].as_str().unwrap().to_string();
+
+        // 3. Reuse existing folder (case-insensitive)
+        let reuse_body = serde_json::to_string(&json!({
+            "name": " 灵感画板 ",
+            "reuseIfExists": true
+        }))
+        .unwrap();
+        let reuse_resp = send_raw_http(
+            port,
+            &format!(
+                "POST /ingest/folders HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: edge-extension://ext-2\r\nAuthorization: Bearer mp_ing_folders_tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                reuse_body.len(),
+                reuse_body
+            ),
+        );
+        assert!(reuse_resp.starts_with("HTTP/1.1 200 OK"), "{reuse_resp}");
+        let reused_json: Value = serde_json::from_str(reuse_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(reused_json["created"], false);
+        assert_eq!(reused_json["folder"]["id"], root_id);
+
+        // 4. Create duplicate without reuseIfExists creates a new folder
+        let dup_body = serde_json::to_string(&json!({
+            "name": "灵感画板",
+            "reuseIfExists": false
+        }))
+        .unwrap();
+        let dup_resp = send_raw_http(
+            port,
+            &format!(
+                "POST /ingest/folders HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://ext-3\r\nAuthorization: Bearer mp_ing_folders_tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                dup_body.len(),
+                dup_body
+            ),
+        );
+        assert!(dup_resp.starts_with("HTTP/1.1 200 OK"), "{dup_resp}");
+        let dup_json: Value = serde_json::from_str(dup_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(dup_json["created"], true);
+        let second_id = dup_json["folder"]["id"].as_str().unwrap().to_string();
+        assert_ne!(second_id, root_id);
+
+        // 5. Create child folder
+        let child_body = serde_json::to_string(&json!({
+            "name": "角色参考",
+            "parentId": root_id,
+        }))
+        .unwrap();
+        let child_resp = send_raw_http(
+            port,
+            &format!(
+                "POST /ingest/folders HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://ext-3\r\nAuthorization: Bearer mp_ing_folders_tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                child_body.len(),
+                child_body
+            ),
+        );
+        assert!(child_resp.starts_with("HTTP/1.1 200 OK"), "{child_resp}");
+        let child_json: Value = serde_json::from_str(child_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let child_id = child_json["folder"]["id"].as_str().unwrap().to_string();
+        assert_eq!(child_json["folder"]["parentId"], root_id);
+
+        // 6. Invalid folder name returns 400
+        let bad_name_body = serde_json::to_string(&json!({ "name": "a/b" })).unwrap();
+        let bad_name_resp = send_raw_http(
+            port,
+            &format!(
+                "POST /ingest/folders HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer mp_ing_folders_tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                bad_name_body.len(),
+                bad_name_body
+            ),
+        );
+        assert!(bad_name_resp.starts_with("HTTP/1.1 400"), "{bad_name_resp}");
+
+        // 7. Capture image into multiple folders with quiet=true (and verify dedup assigns extra folders)
+        let png = tiny_png();
+        let cap_body = serde_json::to_string(&json!({
+            "imageBase64": format!("data:image/webp;base64,{}", BASE64.encode(&png)),
+            "fileName": "multi_folder.webp",
+            "targetFolderIds": [root_id, child_id],
+            "quiet": true,
+        }))
+        .unwrap();
+        let cap_resp = send_raw_http(
+            port,
+            &format!(
+                "POST /ingest/web-capture HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer mp_ing_folders_tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                cap_body.len(),
+                cap_body
+            ),
+        );
+        assert!(cap_resp.starts_with("HTTP/1.1 200 OK"), "{cap_resp}");
+        let last_scopes = notices.lock().last().cloned().unwrap();
+        assert!(!last_scopes.contains(&"web_capture".to_string()), "quiet capture must omit web_capture scope: {last_scopes:?}");
+
+        // Dedup capture assigning a third folder
+        let cap_dup_body = serde_json::to_string(&json!({
+            "imageBase64": format!("data:image/webp;base64,{}", BASE64.encode(&png)),
+            "fileName": "multi_folder.webp",
+            "targetFolderIds": [root_id, second_id],
+            "quiet": true,
+        }))
+        .unwrap();
+        let cap_dup_resp = send_raw_http(
+            port,
+            &format!(
+                "POST /ingest/web-capture HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer mp_ing_folders_tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                cap_dup_body.len(),
+                cap_dup_body
+            ),
+        );
+        assert!(cap_dup_resp.starts_with("HTTP/1.1 200 OK"), "{cap_dup_resp}");
+        let cap_dup_json: Value = serde_json::from_str(cap_dup_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(cap_dup_json["duplicate"], true);
+
+        // 8. List folders reflects hierarchy and assetCount
+        let list_resp = send_raw_http(
+            port,
+            "GET /ingest/folders HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://ext-3\r\nAuthorization: Bearer mp_ing_folders_tok\r\nConnection: close\r\n\r\n",
+        );
+        assert!(list_resp.starts_with("HTTP/1.1 200 OK"), "{list_resp}");
+        let list_json: Value = serde_json::from_str(list_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let list = list_json["folders"].as_array().unwrap();
+        assert_eq!(list.len(), 3);
+        for item in list {
+            assert_eq!(item["assetCount"], 1, "folder should hold 1 asset: {item}");
+        }
+
+        // 9. Read-only library returns 403
+        state.set_library(Some(db_path.clone()), true);
+        let ro_resp = send_raw_http(
+            port,
+            &format!(
+                "POST /ingest/folders HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer mp_ing_folders_tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                child_body.len(),
+                child_body
+            ),
+        );
+        assert!(ro_resp.starts_with("HTTP/1.1 403"), "{ro_resp}");
+
+        srv.stop();
     }
 
     #[test]
@@ -575,6 +973,65 @@ mod tests {
             has_alpha: false,
         };
         miaopic_core::media::resize::encode_webp(&img, 80)
+    }
+
+    #[test]
+    fn ingest_ping_and_folders_expose_desktop_theme() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("theme.db");
+        let mut db = Db::open(&db_path, OpenMode::ReadWrite).unwrap();
+        migrate(db.conn_mut()).unwrap();
+        drop(db);
+
+        let state = Arc::new(McpRuntimeState::new(ActionSource::McpHttp));
+        state.set_library(Some(db_path), false);
+        state.set_ingest_token(Some("mp_ing_theme_tok".into()));
+
+        // Default theme: light / orange / isDark=false
+        let ping_default = build_ping_response(&state);
+        assert_eq!(
+            ping_default["theme"],
+            json!({ "themeMode": "light", "isDark": false, "accentPreset": "orange" })
+        );
+        let folders_default = handle_list_folders(&state).unwrap();
+        assert_eq!(
+            folders_default["theme"],
+            json!({ "themeMode": "light", "isDark": false, "accentPreset": "orange" })
+        );
+
+        // Updated dark / cobalt theme
+        state.set_ui_context(miaopic_core::agent_tools::UiContextSnapshot {
+            desktop_online: true,
+            theme_mode: "dark".into(),
+            is_dark_theme: true,
+            accent_preset: "cobalt".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            build_ping_response(&state)["theme"],
+            json!({ "themeMode": "dark", "isDark": true, "accentPreset": "cobalt" })
+        );
+        assert_eq!(
+            handle_list_folders(&state).unwrap()["theme"],
+            json!({ "themeMode": "dark", "isDark": true, "accentPreset": "cobalt" })
+        );
+
+        // System / emerald with resolved dark=true
+        state.set_ui_context(miaopic_core::agent_tools::UiContextSnapshot {
+            desktop_online: true,
+            theme_mode: "system".into(),
+            is_dark_theme: true,
+            accent_preset: "emerald".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            build_ping_response(&state)["theme"],
+            json!({ "themeMode": "system", "isDark": true, "accentPreset": "emerald" })
+        );
+        assert_eq!(
+            handle_list_folders(&state).unwrap()["theme"],
+            json!({ "themeMode": "system", "isDark": true, "accentPreset": "emerald" })
+        );
     }
 
     #[test]

@@ -101,7 +101,7 @@ pub struct McpServerConfig {
     pub enabled: bool,
     #[serde(default = "default_mcp_port")]
     pub port: u16,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub auto_start: bool,
     #[serde(default)]
     pub permissions: PermissionConfig,
@@ -116,7 +116,7 @@ impl Default for McpServerConfig {
         Self {
             enabled: false,
             port: default_mcp_port(),
-            auto_start: false,
+            auto_start: true,
             permissions: PermissionConfig::default(),
         }
     }

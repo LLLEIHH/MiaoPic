@@ -95,6 +95,12 @@ void AiMcpController::initialize(EngineController* engineCtrl, LibraryController
         connect(m_board, &BoardController::selectionChanged, this,
                 [this]() { scheduleUiContextSync(false); });
     }
+    if (m_shell) {
+        connect(m_shell, &AppShellController::themeChanged, this,
+                [this]() { scheduleUiContextSync(true); });
+        connect(m_shell, &AppShellController::accentPresetChanged, this,
+                [this]() { scheduleUiContextSync(true); });
+    }
 
     m_rustEventHandle.bind(this);
     miaopic_ai_register_event_listener(&AiMcpController::onRustEvent,
@@ -144,7 +150,7 @@ void AiMcpController::applyLoadedPayload(const QJsonObject& obj) {
         m_limitsConfig = cfg.value(QStringLiteral("limits")).toObject().toVariantMap();
 
         const QJsonObject mcpObj = cfg.value(QStringLiteral("mcp")).toObject();
-        m_mcpAutoStart = mcpObj.value(QStringLiteral("autoStart")).toBool(false);
+        m_mcpAutoStart = mcpObj.value(QStringLiteral("autoStart")).toBool(true);
         const int cfgPort = mcpObj.value(QStringLiteral("port")).toInt(47821);
         if (!obj.value(QStringLiteral("mcpRunning")).toBool(false)) {
             m_mcpPort = cfgPort;
@@ -530,6 +536,11 @@ void AiMcpController::pushUiContextToRust(bool synchronous) {
     payload.insert(QStringLiteral("activeView"), view);
     payload.insert(QStringLiteral("selectedAssetIds"),
                    QJsonArray::fromStringList(m_selectedAssetIds));
+    if (m_shell) {
+        payload.insert(QStringLiteral("themeMode"), m_shell->themeMode());
+        payload.insert(QStringLiteral("isDarkTheme"), m_shell->isDarkTheme());
+        payload.insert(QStringLiteral("accentPreset"), m_shell->accentPreset());
+    }
 
     const QByteArray utf8 = JsonUtil::toCompact(payload);
     const auto seqPtr = m_uiContextSeq;

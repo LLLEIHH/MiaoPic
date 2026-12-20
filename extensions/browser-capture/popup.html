@@ -4,80 +4,340 @@
   <meta charset="UTF-8" />
   <title>MiaoPic 灵感捕获助手</title>
   <style>
+    * { box-sizing: border-box; }
     body {
-      width: 310px;
+      width: 340px;
       margin: 0;
       padding: 14px;
-      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-      background: #12151d;
-      color: #e8edf5;
+      font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--mp-bg-canvas, #10141e);
+      color: var(--mp-text-body, #e8edf5);
       font-size: 13px;
     }
+    .header {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .logo {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      flex-shrink: 0;
+    }
+    .title-wrap {
+      flex: 1;
+      min-width: 0;
+    }
     h1 {
-      margin: 0 0 10px 0;
-      font-size: 15px;
+      margin: 0;
+      font-size: 14.5px;
+      font-weight: 700;
+      color: var(--mp-text-primary, #f8fafc);
+      line-height: 1.2;
+    }
+    .conn-pill {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      color: var(--mp-text-secondary, #94a3b8);
+      margin-top: 2px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--mp-text-muted, #64748b);
+      flex-shrink: 0;
+    }
+    .dot.ok { background: var(--mp-status-ok, #34d399); box-shadow: 0 0 6px var(--mp-status-ok-ring, rgba(52, 211, 153, 0.7)); }
+    .dot.warn { background: var(--mp-status-warn, #fbbf24); }
+    .dot.err { background: var(--mp-status-error, #f87171); }
+    .actions-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .act-btn {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 3px;
+      padding: 10px;
+      border-radius: 10px;
+      border: 1px solid var(--mp-border-subtle, rgba(255, 255, 255, 0.1));
+      background: var(--mp-bg-card, #171d2c);
+      color: var(--mp-text-primary, #f1f5f9);
+      font-family: inherit;
+      cursor: pointer;
+      text-align: left;
+      transition: background 120ms ease, border-color 120ms ease;
+    }
+    .act-btn:hover {
+      background: var(--mp-bg-card-hover, #1f283c);
+      border-color: var(--mp-accent-ring, rgba(96, 165, 250, 0.55));
+    }
+    .act-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .act-title {
+      font-size: 12.5px;
       font-weight: 600;
+      color: var(--mp-text-primary, #f8fafc);
+    }
+    .act-sub {
+      font-size: 10.5px;
+      color: var(--mp-text-muted, #7c8aa3);
+    }
+    .card {
+      padding: 10px;
+      border-radius: 10px;
+      background: var(--mp-bg-card, #151b28);
+      border: 1px solid var(--mp-border-subtle, rgba(255, 255, 255, 0.08));
+      margin-bottom: 10px;
+    }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--mp-text-body, #cbd5e1);
+    }
+    .host-tag {
+      max-width: 150px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 10.5px;
+      font-weight: 400;
+      color: var(--mp-text-muted, #7c8aa3);
+    }
+    .seg {
+      display: flex;
+      padding: 3px;
+      border-radius: 8px;
+      background: var(--mp-bg-seg, #0d111a);
+      border: 1px solid var(--mp-border-subtle, rgba(255, 255, 255, 0.08));
+      gap: 2px;
+    }
+    .seg button {
+      flex: 1;
+      padding: 5px 4px;
+      border-radius: 6px;
+      border: none;
+      background: transparent;
+      color: var(--mp-text-secondary, #94a3b8);
+      font-size: 11.5px;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+    }
+    .seg button.active {
+      background: var(--mp-accent, #2563eb);
+      color: var(--mp-text-on-accent, #fff);
+    }
+    .seg button.active.off {
+      background: var(--mp-seg-off-bg, #475569);
+      color: var(--mp-seg-off-fg, #fff);
+    }
+    details {
+      border-radius: 10px;
+      background: var(--mp-bg-card, #151b28);
+      border: 1px solid var(--mp-border-subtle, rgba(255, 255, 255, 0.08));
+      overflow: hidden;
+    }
+    summary {
+      padding: 9px 11px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--mp-text-body, #cbd5e1);
+      cursor: pointer;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    summary::-webkit-details-marker { display: none; }
+    summary::after { content: "▾"; color: var(--mp-text-muted, #7c8aa3); font-size: 11px; }
+    details[open] summary::after { content: "▴"; }
+    .settings-body {
+      padding: 0 11px 11px;
+      border-top: 1px solid var(--mp-border-subtle, rgba(255, 255, 255, 0.06));
     }
     label {
       display: block;
-      margin: 8px 0 4px 0;
-      color: #9aa7bd;
-      font-size: 12px;
+      margin: 8px 0 4px;
+      color: var(--mp-text-secondary, #94a3b8);
+      font-size: 11.5px;
     }
-    input {
+    input[type="text"],
+    input[type="password"] {
       width: 100%;
-      box-sizing: border-box;
       padding: 7px 9px;
-      border-radius: 6px;
-      border: 1px solid #2b3242;
-      background: #1a1f2b;
-      color: #f1f5f9;
+      border-radius: 7px;
+      border: 1px solid var(--mp-border-input, #283247);
+      background: var(--mp-bg-input, #0e131e);
+      color: var(--mp-text-primary, #f1f5f9);
       font-size: 12px;
+      font-family: inherit;
+      outline: none;
     }
-    .row {
+    input:focus {
+      border-color: var(--mp-accent, #60a5fa);
+      background: var(--mp-bg-input-focus, #0e131e);
+    }
+    .token-row {
+      display: flex;
+      gap: 6px;
+    }
+    .icon-toggle {
+      padding: 0 9px;
+      border-radius: 7px;
+      border: 1px solid var(--mp-border-input, #283247);
+      background: var(--mp-bg-chip, #1c2436);
+      color: var(--mp-text-secondary, #cbd5e1);
+      font-size: 11px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .icon-toggle:hover {
+      background: var(--mp-bg-hover, rgba(255, 255, 255, 0.14));
+    }
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      margin-top: 10px;
+      font-size: 12px;
+      color: var(--mp-text-body, #cbd5e1);
+      cursor: pointer;
+    }
+    .btn-row {
       display: flex;
       gap: 8px;
-      margin-top: 12px;
+      margin-top: 10px;
     }
-    button {
+    .btn {
       flex: 1;
-      padding: 8px 10px;
-      border-radius: 6px;
+      padding: 7px 10px;
+      border-radius: 7px;
       border: none;
-      cursor: pointer;
       font-size: 12px;
       font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
     }
-    .primary { background: #3b82f6; color: #fff; }
-    .secondary { background: #262e3f; color: #e2e8f0; }
-    #status {
-      margin-top: 10px;
-      padding: 8px;
-      border-radius: 6px;
-      background: #1a1f2b;
-      color: #9aa7bd;
-      font-size: 12px;
+    .btn.primary { background: var(--mp-accent, #2563eb); color: var(--mp-text-on-accent, #fff); }
+    .btn.primary:hover { background: var(--mp-accent-hover, #1d4ed8); }
+    .btn.secondary {
+      background: var(--mp-bg-chip, #263044);
+      border: 1px solid var(--mp-border-subtle, transparent);
+      color: var(--mp-text-primary, #e2e8f0);
+    }
+    .btn.secondary:hover { background: var(--mp-bg-hover, rgba(255, 255, 255, 0.14)); }
+    #notice {
+      margin-top: 8px;
+      padding: 7px 9px;
+      border-radius: 7px;
+      background: var(--mp-bg-card, #171d2c);
+      color: var(--mp-text-secondary, #94a3b8);
+      font-size: 11.5px;
       line-height: 1.4;
-      word-break: break-all;
+      display: none;
+      word-break: break-word;
     }
+    #notice.show { display: block; }
+    #notice.ok { color: var(--mp-status-ok-text, #34d399); border: 1px solid var(--mp-status-ok-ring, rgba(52, 211, 153, 0.35)); }
+    #notice.err { color: var(--mp-danger-text, #fca5a5); border: 1px solid var(--mp-danger-ring, rgba(248, 113, 113, 0.35)); }
   </style>
 </head>
 <body>
-  <h1>MiaoPic 灵感捕获配对</h1>
-  <label for="endpointBase">桌面端采集地址</label>
-  <input id="endpointBase" type="text" placeholder="http://127.0.0.1:47821" />
-
-  <label for="ingestToken">采集专用令牌（Ingest Token）</label>
-  <input id="ingestToken" type="password" placeholder="mp_ing_..." />
-
-  <label for="defaultTags">默认附加标签（逗号分隔）</label>
-  <input id="defaultTags" type="text" placeholder="参考, 灵感" />
-
-  <div class="row">
-    <button id="saveBtn" class="primary">保存配对</button>
-    <button id="pingBtn" class="secondary">测试连接</button>
+  <div class="header">
+    <img class="logo" src="icons/icon-48.png" alt="MiaoPic" />
+    <div class="title-wrap">
+      <h1>MiaoPic 灵感捕获助手</h1>
+      <div class="conn-pill">
+        <span id="connDot" class="dot"></span>
+        <span id="connText">正在检测本机 MiaoPic...</span>
+      </div>
+    </div>
   </div>
-  <div id="status">等待测试连接...</div>
+
+  <div class="actions-grid">
+    <button id="btnRegion" class="act-btn" type="button">
+      <span class="act-title">区域截图采集</span>
+      <span class="act-sub">高清无损 · Alt+Shift+A</span>
+    </button>
+    <button id="btnVisible" class="act-btn" type="button">
+      <span class="act-title">可视范围采集</span>
+      <span class="act-sub">仅网页内容 · Alt+Shift+V</span>
+    </button>
+    <button id="btnBoard" class="act-btn" type="button">
+      <span class="act-title">保存画板图片</span>
+      <span class="act-sub">自动建夹 · Alt+Shift+B</span>
+    </button>
+    <button id="btnBatch" class="act-btn" type="button">
+      <span class="act-title">批量保存图片</span>
+      <span class="act-sub">筛选勾选 · Alt+Shift+M</span>
+    </button>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <span>拖动图片采集</span>
+      <span id="hostTag" class="host-tag">当前网站</span>
+    </div>
+    <div class="seg" role="group" aria-label="拖动采集开关">
+      <button id="dragOn" type="button" data-mode="on">开启</button>
+      <button id="dragSiteOff" type="button" data-mode="site_off">本网站关闭</button>
+      <button id="dragGlobalOff" type="button" data-mode="global_off">全局关闭</button>
+    </div>
+  </div>
+
+  <details id="settingsPanel">
+    <summary>连接配对与偏好设置</summary>
+    <div class="settings-body">
+      <label for="pairingCode">快速粘贴配对码（miaopic-pair://...）</label>
+      <input id="pairingCode" type="text" placeholder="在桌面端点击「复制配对码」后粘贴于此" />
+
+      <label for="endpointBase">桌面端采集地址</label>
+      <input id="endpointBase" type="text" placeholder="http://127.0.0.1:47821" />
+
+      <label for="ingestToken">采集密钥（Ingest Token）</label>
+      <div class="token-row">
+        <input id="ingestToken" type="password" placeholder="mp_ing_..." />
+        <button id="toggleTokenBtn" class="icon-toggle" type="button">显示</button>
+      </div>
+
+      <label for="defaultTags">默认附加标签（逗号分隔）</label>
+      <input id="defaultTags" type="text" placeholder="参考, 灵感" />
+
+      <label class="check-row">
+        <input id="hoverBadgeEnabled" type="checkbox" />
+        <span>显示图片悬停「存入 MiaoPic」角标（默认关闭）</span>
+      </label>
+
+      <div class="btn-row">
+        <button id="saveBtn" class="btn primary" type="button">保存配对</button>
+        <button id="pingBtn" class="btn secondary" type="button">测试连接</button>
+      </div>
+    </div>
+  </details>
+
+  <div id="notice"></div>
+
+  <script src="shared/webext.js"></script>
+  <script src="shared/theme.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

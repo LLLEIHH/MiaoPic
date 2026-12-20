@@ -477,4 +477,23 @@ void AiMcpController::copyIngestEndpoint() {
     }
 }
 
+void AiMcpController::copyIngestPairingCode() {
+    if (m_ingestToken.trimmed().isEmpty()) {
+        showToast(QStringLiteral("采集密钥尚未生成，请稍候或点击重置密钥"), QStringLiteral("error"));
+        return;
+    }
+    if (QClipboard* cb = QGuiApplication::clipboard()) {
+        const QString ep = m_ingestEndpointBase.isEmpty()
+                               ? QStringLiteral("http://127.0.0.1:%1").arg(m_mcpPort)
+                               : m_ingestEndpointBase;
+        const QString code =
+            QStringLiteral("miaopic-pair://v1?endpoint=%1&token=%2")
+                .arg(QString::fromLatin1(QUrl::toPercentEncoding(ep)),
+                     QString::fromLatin1(QUrl::toPercentEncoding(m_ingestToken.trimmed())));
+        cb->setText(code);
+        showToast(QStringLiteral("已复制浏览器采集配对码（在扩展中粘贴即可一键配对）"),
+                  QStringLiteral("ok"));
+    }
+}
+
 }  // namespace miaopic

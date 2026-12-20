@@ -1,34 +1,83 @@
 {
   "manifest_version": 3,
   "name": "MiaoPic 灵感捕获助手",
-  "version": "3.0.0",
-  "description": "一键将 Midjourney、即梦、可灵及任意网页图片与 Prompt 参数安全存入本机 MiaoPic 素材库",
+  "version": "3.1.0",
+  "description": "跨浏览器图片采集插件：支持拖动采集、高清区域截图、可视范围采集、画板保存与批量筛选保存，并提取 Midjourney / 即梦 / 可灵 Prompt 元数据",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
   "permissions": [
     "contextMenus",
     "storage",
-    "activeTab"
+    "activeTab",
+    "scripting"
   ],
   "host_permissions": [
     "http://127.0.0.1/*",
-    "http://localhost/*"
+    "http://localhost/*",
+    "http://*/*",
+    "https://*/*"
   ],
   "background": {
     "service_worker": "background.js"
   },
   "action": {
     "default_title": "MiaoPic 灵感捕获助手",
-    "default_popup": "popup.html"
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "commands": {
+    "capture-region": {
+      "suggested_key": {
+        "default": "Alt+Shift+A"
+      },
+      "description": "区域截图采集（高清无损）"
+    },
+    "capture-visible": {
+      "suggested_key": {
+        "default": "Alt+Shift+V"
+      },
+      "description": "浏览器可视范围采集（自动保存）"
+    },
+    "capture-board": {
+      "suggested_key": {
+        "default": "Alt+Shift+B"
+      },
+      "description": "保存当前页面画板图片"
+    },
+    "capture-batch": {
+      "suggested_key": {
+        "default": "Alt+Shift+M"
+      },
+      "description": "批量保存网页图片"
+    }
   },
   "content_scripts": [
     {
       "matches": ["http://*/*", "https://*/*"],
       "js": [
+        "shared/webext.js",
+        "shared/theme.js",
         "adapters/midjourney.js",
         "adapters/jimeng.js",
         "adapters/keling.js",
         "adapters/generic.js",
         "adapters/registry.js",
-        "content.js"
+        "shared/image-scanner.js",
+        "shared/folder-tree-ui.js",
+        "content/toast.js",
+        "content/drag-capture.js",
+        "content/screenshot-overlay.js",
+        "content/batch-modal.js",
+        "content/main.js"
       ],
       "run_at": "document_idle"
     }

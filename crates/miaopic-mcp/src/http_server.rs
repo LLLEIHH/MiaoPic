@@ -22,11 +22,13 @@ use miaopic_core::error::{MiaoError, MiaoResult};
 use crate::discovery::{remove_discovery, write_discovery, McpRuntimeDiscovery};
 use crate::protocol::{handle_jsonrpc_frame, jsonrpc_error, McpRuntimeState, MCP_SERVER_VERSION};
 use crate::web_capture::{
-    build_ping_response, handle_web_capture, is_allowed_ingest_origin, WebCapturePayload,
+    build_ping_response, handle_create_folder, handle_list_folders, handle_web_capture,
+    is_allowed_ingest_origin, CreateFolderPayload, WebCapturePayload,
 };
 
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
-const MAX_INGEST_BODY_BYTES: usize = 24 * 1024 * 1024;
+const MAX_INGEST_BODY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_INGEST_FOLDER_BODY_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 32;
 const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
 const MAX_HEADER_COUNT: usize = 64;
@@ -344,7 +346,8 @@ fn handle_connection(mut stream: TcpStream, state: &McpRuntimeState, expected_to
         );
     }
 
-    let is_ingest_path = path == "/ingest/ping" || path == "/ingest/web-capture";
+    let is_ingest_path =
+        path == "/ingest/ping" || path == "/ingest/web-capture" || path == "/ingest/folders";
 
     // DNS Rebinding / CSRF 防护：
     // - `/ingest/*` 允许浏览器扩展 Origin (`chrome-extension://` / `edge-extension://` / `moz-extension://`) 与严格回环地址
@@ -404,6 +407,67 @@ fn handle_connection(mut stream: TcpStream, state: &McpRuntimeState, expected_to
         return write_http_json_cors(&mut stream, 200, "OK", &build_ping_response(state), cors_origin);
     }
 
+    if path == "/ingest/folders" {
+        if !verify_ingest_bearer(state, &auth_header) {
+            return write_http_json_cors(
+                &mut stream,
+                401,
+                "Unauthorized",
+                &json!({ "error": "Unauthorized: invalid or missing Ingest Bearer token" }),
+                cors_origin,
+            );
+        }
+        return match method {
+            "GET" => match handle_list_folders(state) {
+                Ok(res) => write_http_json_cors(&mut stream, 200, "OK", &res, cors_origin),
+                Err(e) => {
+                    let (code, reason, msg) = map_ingest_error(&e);
+                    write_http_json_cors(&mut stream, code, reason, &json!({ "error": msg }), cors_origin)
+                }
+            },
+            "POST" => {
+                let body = match read_http_body(&mut reader, is_chunked, content_length, MAX_INGEST_FOLDER_BODY_BYTES)? {
+                    Ok(b) => b,
+                    Err(_) => {
+                        return write_http_json_cors(
+                            &mut stream,
+                            413,
+                            "Payload Too Large",
+                            &json!({ "error": "Folder request payload exceeds 64KB limit" }),
+                            cors_origin,
+                        );
+                    }
+                };
+                let payload: CreateFolderPayload = match serde_json::from_slice(&body) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return write_http_json_cors(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            &json!({ "error": format!("Invalid folder JSON: {e}") }),
+                            cors_origin,
+                        );
+                    }
+                };
+                match handle_create_folder(state, payload) {
+                    Ok(res) => write_http_json_cors(&mut stream, 200, "OK", &res, cors_origin),
+                    Err(e) => {
+                        let (code, reason, msg) = map_ingest_error(&e);
+                        write_http_json_cors(&mut stream, code, reason, &json!({ "error": msg }), cors_origin)
+                    }
+                }
+            }
+            _ => write_http_json_cors(
+                &mut stream,
+                405,
+                "Method Not Allowed",
+                &json!({ "error": "Use GET or POST /ingest/folders" }),
+                cors_origin,
+            ),
+        };
+    }
+
     if path == "/ingest/web-capture" {
         if method != "POST" {
             return write_http_json_cors(
@@ -414,9 +478,7 @@ fn handle_connection(mut stream: TcpStream, state: &McpRuntimeState, expected_to
                 cors_origin,
             );
         }
-        let expected_ingest = state.ingest_token.read().clone().unwrap_or_default();
-        let supplied = auth_header.strip_prefix("Bearer ").unwrap_or("");
-        if expected_ingest.is_empty() || !constant_time_eq(supplied.as_bytes(), expected_ingest.as_bytes()) {
+        if !verify_ingest_bearer(state, &auth_header) {
             return write_http_json_cors(
                 &mut stream,
                 401,
@@ -432,7 +494,7 @@ fn handle_connection(mut stream: TcpStream, state: &McpRuntimeState, expected_to
                     &mut stream,
                     413,
                     "Payload Too Large",
-                    &json!({ "error": "Web capture payload exceeds 24MB limit" }),
+                    &json!({ "error": "Web capture payload exceeds 32MB limit" }),
                     cors_origin,
                 );
             }
@@ -452,14 +514,7 @@ fn handle_connection(mut stream: TcpStream, state: &McpRuntimeState, expected_to
         return match handle_web_capture(state, payload) {
             Ok(res) => write_http_json_cors(&mut stream, 200, "OK", &res, cors_origin),
             Err(e) => {
-                let msg = e.to_string();
-                let (code, reason) = if msg.contains("只读") {
-                    (403, "Forbidden")
-                } else if msg.contains("未打开") {
-                    (409, "Conflict")
-                } else {
-                    (400, "Bad Request")
-                };
+                let (code, reason, msg) = map_ingest_error(&e);
                 write_http_json_cors(&mut stream, code, reason, &json!({ "error": msg }), cors_origin)
             }
         };
@@ -600,6 +655,24 @@ pub(crate) fn is_loopback_origin(origin: &str) -> bool {
         return false;
     };
     is_loopback_host_header(authority)
+}
+
+fn verify_ingest_bearer(state: &McpRuntimeState, auth_header: &str) -> bool {
+    let expected_ingest = state.ingest_token.read().clone().unwrap_or_default();
+    let supplied = auth_header.strip_prefix("Bearer ").unwrap_or("");
+    !expected_ingest.is_empty() && constant_time_eq(supplied.as_bytes(), expected_ingest.as_bytes())
+}
+
+fn map_ingest_error(e: &MiaoError) -> (u16, &'static str, String) {
+    let msg = e.to_string();
+    let (code, reason) = if msg.contains("只读") {
+        (403, "Forbidden")
+    } else if msg.contains("未打开") {
+        (409, "Conflict")
+    } else {
+        (400, "Bad Request")
+    };
+    (code, reason, msg)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

@@ -281,10 +281,16 @@ ColumnLayout {
     // 3c. 浏览器采集插件配对
     MSettingsRow {
         title: "浏览器采集插件"
-        description: "配合 Chrome / Edge 插件，一键保存网页与 AI 绘图工具中的参考图"
+        description: "配合 Chrome / Edge / Firefox 插件，支持拖动采集、高清截图、画板与批量采集"
 
         RowLayout {
             spacing: 6
+            MButton {
+                text: "复制配对码"
+                variant: "primary"
+                compact: true
+                onClicked: AiMcpController.copyIngestPairingCode()
+            }
             MButton {
                 text: "复制地址"
                 compact: true
@@ -292,7 +298,6 @@ ColumnLayout {
             }
             MButton {
                 text: "复制密钥"
-                variant: "primary"
                 compact: true
                 onClicked: AiMcpController.copyIngestToken()
             }
