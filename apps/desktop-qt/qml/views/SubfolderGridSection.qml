@@ -45,7 +45,7 @@ Item {
     readonly property real cardWidth: Math.min(Math.max(100, Math.floor(Math.max(100, width))), targetCardWidth)
     readonly property int folderCols: Math.max(1, Math.floor((Math.max(cardWidth, width) + gapX) / (cardWidth + gapX)))
     readonly property real cardScale: Math.max(0.25, cardWidth / 340.0)
-    readonly property real cardHeight: Math.round(268 * cardScale) + Math.round(12 * cardScale)
+    readonly property real cardHeight: Math.round(268 * cardScale)
     readonly property real rowStride: cardHeight + gapY
     readonly property int totalRows: sectionRoot.subfolderCount > 0 ? Math.ceil(sectionRoot.subfolderCount / folderCols) : 0
     readonly property real virtualGridHeight: totalRows > 0 ? (totalRows * cardHeight + (totalRows - 1) * gapY) : 0

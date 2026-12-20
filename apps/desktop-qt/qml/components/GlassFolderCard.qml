@@ -1,4 +1,4 @@
-// GlassFolderCard.qml — 静态黑白双主题磨砂玻璃拟物文件夹卡片（共享矢量图集 + 静态单通道高斯磨砂着色器 + 解析式 SDF 柔影）
+// GlassFolderCard.qml — 静态黑白双主题磨砂玻璃拟物文件夹卡片（共享矢量图集 + 静态单通道高斯磨砂着色器）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -33,7 +33,7 @@ Item {
     readonly property int blurTexH: Math.max(24, Math.round(frontH * 0.5))
 
     implicitWidth: AppShellController.folderIconSize
-    implicitHeight: stageH + Math.round(12 * s)
+    implicitHeight: stageH
 
     property bool hoverActive: false
     property bool backdropDirty: true
@@ -141,30 +141,6 @@ Item {
         id: stageRoot
         width: card.stageW
         height: card.stageH
-
-        // Layer 0: 零 FBO 解析式 2D SDF 高斯接触影与环境柔影
-        ShaderEffect {
-            id: folderShadowEffect
-            readonly property real pad: Math.max(20, Math.round(34 * card.s))
-            readonly property real boxW: Math.max(10, card.stageW - Math.round(6 * card.s))
-            readonly property real boxH: Math.max(10, card.frontH - Math.round(24 * card.s))
-
-            x: Math.round(3 * card.s) - pad
-            y: card.frontY + Math.round(24 * card.s) - pad
-            width: boxW + pad * 2
-            height: boxH + pad * 2
-            z: 0
-
-            readonly property real boxWidth: boxW
-            readonly property real boxHeight: boxH
-            readonly property real cornerRadius: Math.min(26 * card.s, boxW * 0.14, boxH * 0.35)
-            readonly property real ambientOffsetY: Math.max(3, Math.round(7 * card.s))
-            readonly property real ambientBlur: Math.max(9, Math.round(18 * card.s))
-            readonly property color contactColor: card.dark ? "#5E000000" : "#1A101420"
-            readonly property color ambientColor: card.dark ? "#74000000" : "#22101422"
-
-            fragmentShader: "qrc:/qt/qml/MiaoPic/shaders/glass_shadow.frag.qsb"
-        }
 
         // Layer 1 + Layer 2: 共享双主题背板纹理 + 静态双卡片微倾堆叠
         Item {
@@ -423,7 +399,7 @@ Item {
                 text: card.folderName
                 color: card.dark ? "#F4F4F7" : "#141419"
                 fontSize: card.stageW < 156 ? Theme.fontSizeXs : (card.stageW >= 260 ? Theme.fontSizeLg : Theme.fontSizeMd)
-                fontWeight: Theme.weightEmphasis
+                fontWeight: Theme.weightRegular
                 elideRight: true
             }
 
