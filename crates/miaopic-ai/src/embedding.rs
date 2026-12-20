@@ -78,10 +78,12 @@ pub struct CropVisualSearchResult {
 
 #[derive(Debug, Clone)]
 pub struct HybridSearchOutput {
+    pub asset_ids: Vec<String>,
     pub cards: Vec<query::AssetCard>,
     pub used_visual: bool,
     pub used_text_vec: bool,
     pub visual_indexed_count: usize,
+    pub low_confidence: bool,
     pub engine: String,
     pub model_key: String,
     pub notice: String,
@@ -110,36 +112,81 @@ pub struct ImageVisualSearchResult {
 }
 
 const CANDIDATE_PREFILTER_LIMIT: i64 = 100_000;
+const INITIAL_EMBEDDED_CARDS_CAP: usize = 200;
+const FALLBACK_LOW_CONFIDENCE_CAP: usize = 24;
+
+fn filter_text_visual_hits(
+    hits: Vec<embeddings::SemanticHit>,
+    engine: &str,
+    cap: usize,
+) -> (Vec<embeddings::SemanticHit>, bool) {
+    if hits.is_empty() || cap == 0 {
+        return (Vec::new(), false);
+    }
+    let top_score = hits[0].score;
+    let floor = if engine.starts_with("onnx") {
+        (top_score * 0.35).clamp(0.05, 0.14)
+    } else {
+        (top_score * 0.55).max(0.25)
+    };
+    let mut filtered: Vec<embeddings::SemanticHit> = hits
+        .iter()
+        .filter(|h| h.score >= floor)
+        .cloned()
+        .collect();
+    if !filtered.is_empty() {
+        filtered.truncate(cap);
+        return (filtered, false);
+    }
+    let fallback: Vec<embeddings::SemanticHit> = if engine.starts_with("onnx") {
+        let pos: Vec<embeddings::SemanticHit> = hits
+            .iter()
+            .filter(|h| h.score > 0.0)
+            .take(FALLBACK_LOW_CONFIDENCE_CAP.min(cap))
+            .cloned()
+            .collect();
+        if !pos.is_empty() {
+            pos
+        } else {
+            hits.into_iter().take(12.min(cap)).collect()
+        }
+    } else {
+        hits.into_iter()
+            .take(FALLBACK_LOW_CONFIDENCE_CAP.min(cap))
+            .collect()
+    };
+    (fallback, true)
+}
 
 fn filter_image_similar_hits(
     hits: Vec<embeddings::SemanticHit>,
     model_key: &str,
-    onnx_primary_min: f32,
-    onnx_fallback_min: f32,
     cap: usize,
-) -> Vec<embeddings::SemanticHit> {
-    if cap == 0 {
-        return Vec::new();
+) -> (Vec<embeddings::SemanticHit>, bool) {
+    if hits.is_empty() || cap == 0 {
+        return (Vec::new(), false);
     }
+    let top_score = hits[0].score;
     let (primary_min, fallback_min) = if model_key == "local:builtin-visual-v1" {
-        (0.45_f32, 0.25_f32)
+        ((top_score * 0.65).clamp(0.45, 0.65), 0.25_f32)
     } else {
-        (onnx_primary_min, onnx_fallback_min)
+        ((top_score * 0.45).clamp(0.30, 0.45), 0.15_f32)
     };
     let mut filtered: Vec<embeddings::SemanticHit> = hits
         .iter()
         .filter(|h| h.score >= primary_min)
         .cloned()
         .collect();
-    if filtered.is_empty() {
-        filtered = hits
-            .into_iter()
-            .filter(|h| h.score >= fallback_min)
-            .take(12.min(cap))
-            .collect();
+    if !filtered.is_empty() {
+        filtered.truncate(cap);
+        return (filtered, false);
     }
-    filtered.truncate(cap);
-    filtered
+    let fallback: Vec<embeddings::SemanticHit> = hits
+        .into_iter()
+        .filter(|h| h.score >= fallback_min)
+        .take(FALLBACK_LOW_CONFIDENCE_CAP.min(cap))
+        .collect();
+    (fallback, true)
 }
 
 fn compute_omni_candidate_set(
@@ -705,7 +752,7 @@ pub fn find_similar_visual_for_asset(
     asset_id: &str,
     limit: usize,
 ) -> MiaoResult<Option<VisualSimilarReport>> {
-    let cap = limit.clamp(2, 200);
+    let vec_cap = if limit == 0 { usize::MAX } else { limit.max(2) };
     let cfg = store.load()?.local_ai;
     if !cfg.enabled {
         return Ok(None);
@@ -809,6 +856,16 @@ pub fn find_similar_visual_for_asset(
         return Ok(None);
     };
 
+    let knn_limit = if vec_cap == usize::MAX {
+        0
+    } else {
+        vec_cap.saturating_sub(1)
+    };
+    let filter_cap = if vec_cap == usize::MAX {
+        usize::MAX
+    } else {
+        vec_cap.saturating_sub(1)
+    };
     let hits = pool::with_ro(db_path, |db| {
         embeddings::search_knn_cosine_track(
             db.conn(),
@@ -817,10 +874,10 @@ pub fn find_similar_visual_for_asset(
             Some(&used_mk),
             None,
             Some(asset_id),
-            cap.saturating_sub(1),
+            knn_limit,
         )
     })?;
-    let filtered = filter_image_similar_hits(hits, &used_mk, 0.30, 0.15, cap.saturating_sub(1));
+    let (filtered, _low_conf) = filter_image_similar_hits(hits, &used_mk, filter_cap);
     if filtered.is_empty() {
         return Ok(None);
     }
@@ -847,7 +904,7 @@ fn search_by_image_png_inner(
     current_folder_id: Option<&str>,
     limit: usize,
 ) -> MiaoResult<ImageVisualSearchResult> {
-    let cap = limit.clamp(1, 200);
+    let vec_cap = if limit == 0 { usize::MAX } else { limit.max(1) };
     let cfg = store.load()?.local_ai;
     if !cfg.enabled {
         return Err(MiaoError::InvalidArgs(
@@ -917,6 +974,7 @@ fn search_by_image_png_inner(
         });
     }
 
+    let knn_limit = if vec_cap == usize::MAX { 0 } else { vec_cap };
     let raw_hits = pool::with_ro(db_path, |db| {
         embeddings::search_knn_cosine_track(
             db.conn(),
@@ -925,19 +983,20 @@ fn search_by_image_png_inner(
             Some(&emb.model_key),
             candidate_set.as_ref(),
             None,
-            cap,
+            knn_limit,
         )
     })?;
-    let hits = filter_image_similar_hits(raw_hits, &emb.model_key, 0.25, 0.15, cap);
+    let (hits, low_conf) = filter_image_similar_hits(raw_hits, &emb.model_key, vec_cap);
     let score_map: HashMap<String, f32> =
         hits.iter().map(|h| (h.asset_id.clone(), h.score)).collect();
-    let ids: Vec<String> = hits.into_iter().map(|h| h.asset_id).collect();
-    let cards = if ids.is_empty() {
+    let asset_ids: Vec<String> = hits.into_iter().map(|h| h.asset_id).collect();
+    let preview_len = asset_ids.len().min(60);
+    let cards = if preview_len == 0 {
         Vec::new()
     } else {
-        pool::with_ro(db_path, |db| query::query_assets_by_ids(db.conn(), &ids))?
+        let preview_ids = &asset_ids[..preview_len];
+        pool::with_ro(db_path, |db| query::query_assets_by_ids(db.conn(), preview_ids))?
     };
-    let asset_ids: Vec<String> = cards.iter().map(|c| c.id.clone()).collect();
     let out_hits = cards
         .into_iter()
         .map(|card| {
@@ -945,6 +1004,14 @@ fn search_by_image_png_inner(
             CropSearchHitCard { score, card }
         })
         .collect();
+    let notice = if low_conf && !asset_ids.is_empty() {
+        format!(
+            "未找到高度相似的图片，已展示最接近的前 {} 张",
+            asset_ids.len()
+        )
+    } else {
+        String::new()
+    };
 
     Ok(ImageVisualSearchResult {
         source_label: clean_label.to_string(),
@@ -953,7 +1020,7 @@ fn search_by_image_png_inner(
         total_indexed_visual: stats.indexed_assets,
         asset_ids,
         hits: out_hits,
-        notice: String::new(),
+        notice,
     })
 }
 
@@ -1035,7 +1102,8 @@ pub fn hybrid_semantic_search_detailed(
     current_folder_id: Option<&str>,
     limit: usize,
 ) -> MiaoResult<HybridSearchOutput> {
-    let cap = limit.clamp(1, 200);
+    let vec_cap = if limit == 0 { usize::MAX } else { limit.max(1) };
+    let knn_limit = if vec_cap == usize::MAX { 0 } else { vec_cap };
 
     // 1) 若指定 Omni-Bar 结构化条件，先算出结构化候选集
     let (omni_cards, candidate_set) =
@@ -1046,6 +1114,7 @@ pub fn hybrid_semantic_search_detailed(
     let mut used_visual = false;
     let mut used_text_vec = false;
     let mut visual_indexed_count = 0usize;
+    let mut low_confidence = false;
     let mut engine = String::new();
     let mut model_key = String::new();
     let mut notice = String::new();
@@ -1063,7 +1132,7 @@ pub fn hybrid_semantic_search_detailed(
                     Some(&mk),
                     candidate_set.as_ref(),
                     Some(sim_id),
-                    cap,
+                    knn_limit,
                 )
             })?;
             if !hits.is_empty() {
@@ -1084,7 +1153,7 @@ pub fn hybrid_semantic_search_detailed(
                     Some(&mk),
                     candidate_set.as_ref(),
                     Some(sim_id),
-                    cap,
+                    knn_limit,
                 )
             })?;
             if !hits.is_empty() {
@@ -1109,7 +1178,7 @@ pub fn hybrid_semantic_search_detailed(
                             Some(&mk),
                             candidate_set.as_ref(),
                             None,
-                            cap,
+                            knn_limit,
                         )
                     })?;
                     if !hits.is_empty() {
@@ -1147,7 +1216,7 @@ pub fn hybrid_semantic_search_detailed(
                         Some("directml")
                     };
                     if let Ok(emb) = embed_text_local(&global_cfg.local_ai, sq, backend_override) {
-                        let mut hits = pool::with_ro(db_path, |db| {
+                        let raw_hits = pool::with_ro(db_path, |db| {
                             embeddings::search_knn_cosine_track(
                                 db.conn(),
                                 EmbeddingTrack::Visual,
@@ -1155,18 +1224,23 @@ pub fn hybrid_semantic_search_detailed(
                                 Some(&emb.model_key),
                                 candidate_set.as_ref(),
                                 None,
-                                cap,
+                                knn_limit,
                             )
                         })?;
-                        // ONNX 图文对齐降噪：有正相关匹配时剔除负分噪声，避免少数命中时混入无关图
-                        if emb.engine.starts_with("onnx") && hits.iter().any(|h| h.score > 0.01) {
-                            hits.retain(|h| h.score > 0.01);
-                        }
-                        if !hits.is_empty() {
+                        let (filtered, low_conf) =
+                            filter_text_visual_hits(raw_hits, &emb.engine, vec_cap);
+                        if !filtered.is_empty() {
                             used_visual = true;
+                            low_confidence = low_conf;
+                            if low_conf {
+                                notice = format!(
+                                    "未找到高度匹配的画面，已展示最接近的前 {} 张",
+                                    filtered.len()
+                                );
+                            }
                             engine = emb.engine;
                             model_key = emb.model_key;
-                            visual_ids = hits.into_iter().map(|h| h.asset_id).collect();
+                            visual_ids = filtered.into_iter().map(|h| h.asset_id).collect();
                         }
                     }
                 } else {
@@ -1191,7 +1265,7 @@ pub fn hybrid_semantic_search_detailed(
                         &SearchRequest {
                             query_text: sq.to_string(),
                             current_folder_id: current_folder_id.map(str::to_string),
-                            limit: Some(cap as i64),
+                            limit: Some(INITIAL_EMBEDDED_CARDS_CAP as i64),
                             offset: Some(0),
                         },
                     )
@@ -1216,14 +1290,22 @@ pub fn hybrid_semantic_search_detailed(
         } else if !fts_ids.is_empty() {
             lists.push((&fts_ids, 0.35));
         }
-        let fused = fuse_rrf(&lists, 60.0, cap);
+        let fused = fuse_rrf(&lists, 60.0, vec_cap);
         let ids: Vec<String> = fused.into_iter().map(|(id, _)| id).collect();
-        let cards = pool::with_ro(db_path, |db| query::query_assets_by_ids(db.conn(), &ids))?;
+        let embedded_cap = if limit == 0 {
+            INITIAL_EMBEDDED_CARDS_CAP
+        } else {
+            limit.min(INITIAL_EMBEDDED_CARDS_CAP)
+        };
+        let card_ids = &ids[..ids.len().min(embedded_cap)];
+        let cards = pool::with_ro(db_path, |db| query::query_assets_by_ids(db.conn(), card_ids))?;
         return Ok(HybridSearchOutput {
+            asset_ids: ids,
             cards,
             used_visual,
             used_text_vec,
             visual_indexed_count,
+            low_confidence,
             engine,
             model_key,
             notice,
@@ -1237,33 +1319,43 @@ pub fn hybrid_semantic_search_detailed(
         (_, Some(s)) if !s.is_empty() => s.to_string(),
         _ => {
             return Ok(HybridSearchOutput {
+                asset_ids: Vec::new(),
                 cards: Vec::new(),
                 used_visual,
                 used_text_vec,
                 visual_indexed_count,
+                low_confidence,
                 engine,
                 model_key,
                 notice,
             });
         }
     };
+    let fallback_cap = if limit == 0 {
+        INITIAL_EMBEDDED_CARDS_CAP
+    } else {
+        limit.clamp(1, 500)
+    } as i64;
     let cards = pool::with_ro(db_path, |db| {
         let sr = search::search(
             db.conn(),
             &SearchRequest {
                 query_text: fallback_query,
                 current_folder_id: current_folder_id.map(str::to_string),
-                limit: Some(cap as i64),
+                limit: Some(fallback_cap),
                 offset: Some(0),
             },
         )?;
         Ok(sr.cards)
     })?;
+    let asset_ids: Vec<String> = cards.iter().map(|c| c.id.clone()).collect();
     Ok(HybridSearchOutput {
+        asset_ids,
         cards,
         used_visual,
         used_text_vec,
         visual_indexed_count,
+        low_confidence,
         engine,
         model_key,
         notice,
@@ -1440,5 +1532,99 @@ mod tests {
             assert!(out.asset_ids.is_empty());
             assert!(out.notice.contains("尚未建立搜图索引"));
         }
+    }
+
+    #[test]
+    fn adaptive_threshold_filters_noise_and_handles_cold_queries() {
+        let mk_hit = |id: &str, score: f32| embeddings::SemanticHit {
+            asset_id: id.to_string(),
+            score,
+        };
+        let onnx_hits = vec![
+            mk_hit("a1", 0.30),
+            mk_hit("a2", 0.16),
+            mk_hit("a3", 0.08),
+        ];
+        let (kept, low) = filter_text_visual_hits(onnx_hits, "onnx-directml", usize::MAX);
+        assert!(!low);
+        assert_eq!(
+            kept.into_iter().map(|h| h.asset_id).collect::<Vec<_>>(),
+            vec!["a1", "a2"]
+        );
+
+        let cold_hits = vec![mk_hit("c1", 0.03), mk_hit("c2", 0.01), mk_hit("c3", -0.02)];
+        let (fallback, low_cold) = filter_text_visual_hits(cold_hits, "onnx-directml", usize::MAX);
+        assert!(low_cold);
+        assert_eq!(
+            fallback.into_iter().map(|h| h.asset_id).collect::<Vec<_>>(),
+            vec!["c1", "c2"]
+        );
+
+        let img_hits = vec![
+            mk_hit("i1", 0.90),
+            mk_hit("i2", 0.50),
+            mk_hit("i3", 0.32),
+        ];
+        let (img_kept, img_low) = filter_image_similar_hits(img_hits, "local:siglip2-pro", usize::MAX);
+        assert!(!img_low);
+        assert_eq!(
+            img_kept.into_iter().map(|h| h.asset_id).collect::<Vec<_>>(),
+            vec!["i1", "i2"]
+        );
+    }
+
+    #[test]
+    fn find_similar_visual_limit_zero_recalls_over_500_assets() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("lib.db");
+        seed_test_db(&db_path);
+        let store = AiConfigStore::in_dir(&dir.path().join("cfg"));
+        let mut db = Db::open(&db_path, OpenMode::ReadWrite).unwrap();
+        let tx = db.conn_mut().transaction().unwrap();
+        for i in 0..560usize {
+            let id = format!("s_{i:04}");
+            let h = format!("hs_{i:04}");
+            tx.execute(
+                "INSERT INTO assets (id, root_id, rel_path, file_name, ext, file_size, file_hash,
+                                     natural_width, natural_height, aspect_ratio, rating, note,
+                                     source_url, is_offline, is_trashed, mtime_ms, imported_at, updated_at)
+                 VALUES (?1, 'r1', ?2, ?2, 'png', 1024, ?3, 100, 100, 1.0, 0, '', '', 0, 0, 1, 1, 1)",
+                rusqlite::params![id, format!("{id}.png"), h],
+            )
+            .unwrap();
+            let angle = (i as f32) * 0.0005;
+            upsert_embedding_track(
+                &tx,
+                &id,
+                EmbeddingTrack::Visual,
+                "local:builtin-visual-v1",
+                &h,
+                &[angle.cos(), angle.sin(), 0.0, 0.0],
+                EmbeddingQuant::F16,
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        drop(db);
+
+        let rep = find_similar_visual_for_asset(&store, &db_path, false, "s_0000", 0)
+            .unwrap()
+            .expect("should return visual hits");
+        assert_eq!(rep.asset_ids.len(), 560);
+        assert_eq!(rep.asset_ids[0], "s_0000");
+
+        let hyb = hybrid_semantic_search_detailed(
+            &store,
+            &db_path,
+            None,
+            None,
+            Some("s_0000"),
+            None,
+            0,
+        )
+        .unwrap();
+        assert!(hyb.used_visual);
+        assert_eq!(hyb.asset_ids.len(), 559);
+        assert_eq!(hyb.cards.len(), INITIAL_EMBEDDED_CARDS_CAP);
     }
 }

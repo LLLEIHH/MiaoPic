@@ -169,7 +169,7 @@ void AssetContextController::findSimilarImages(const QString& assetId, int maxDi
     const QJsonObject req{
         {QStringLiteral("assetId"), assetId},
         {QStringLiteral("maxDistance"), maxDistance},
-        {QStringLiteral("limit"), 80},
+        {QStringLiteral("limit"), 0},
         {QStringLiteral("configDir"), m_aiConfigDir},
     };
     FfiAsync::dispatchOrFail(
@@ -196,8 +196,14 @@ void AssetContextController::findSimilarImages(const QString& assetId, int maxDi
                         m_library->setSimilarFilter(ids, targetName,
                                                     QStringLiteral("visual-similar"));
                     }
-                    showToast(QStringLiteral("找到 %1 张视觉相似图").arg(ids.size()),
-                              QStringLiteral("ok"));
+                    if (ids.size() > LibraryController::kSimilarInitialPageSize) {
+                        showToast(QStringLiteral("找到 %1 张视觉相似图（先显示前 200 张，可点击「加载更多」每次追加 500 张）")
+                                      .arg(ids.size()),
+                                  QStringLiteral("ok"));
+                    } else {
+                        showToast(QStringLiteral("找到 %1 张视觉相似图").arg(ids.size()),
+                                  QStringLiteral("ok"));
+                    }
                 } else {
                     if (m_library != nullptr) {
                         m_library->setSimilarFilter(ids, targetName, QStringLiteral("similar"));

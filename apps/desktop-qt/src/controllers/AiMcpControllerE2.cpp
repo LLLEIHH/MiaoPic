@@ -488,13 +488,21 @@ void AiMcpController::runImageFileSearch(const QString& filePathOrUrl, const QSt
                 if (m_library) {
                     m_library->setSimilarFilter(ids, label, QStringLiteral("visual-image"));
                 }
-                showToast(QStringLiteral("以图搜图完成：找到 %1 张视觉相似素材").arg(ids.size()),
-                          QStringLiteral("ok"));
+                if (!notice.isEmpty()) {
+                    showToast(notice, QStringLiteral("info"));
+                } else if (ids.size() > LibraryController::kSimilarInitialPageSize) {
+                    showToast(QStringLiteral("以图搜图完成：共找到 %1 张视觉相似素材（先显示前 200 张，可点击「加载更多」每次追加 500 张）")
+                                  .arg(ids.size()),
+                              QStringLiteral("ok"));
+                } else {
+                    showToast(QStringLiteral("以图搜图完成：找到 %1 张视觉相似素材").arg(ids.size()),
+                              QStringLiteral("ok"));
+                }
             }
             refreshLocalAiStatus();
         },
         dirUtf8.constData(), dbUtf8.constData(), pathUtf8.constData(),
-        FfiAsync::cStrOrNull(omniUtf8), FfiAsync::cStrOrNull(fidUtf8), static_cast<uint32_t>(60));
+        FfiAsync::cStrOrNull(omniUtf8), FfiAsync::cStrOrNull(fidUtf8), static_cast<uint32_t>(0));
 }
 
 void AiMcpController::runClipboardImageSearch(const QString& omniQuery) {
@@ -591,9 +599,17 @@ void AiMcpController::runClipboardImageSearch(const QString& omniQuery) {
                         if (m_library) {
                             m_library->setSimilarFilter(ids, label, QStringLiteral("visual-image"));
                         }
-                        showToast(
-                            QStringLiteral("以图搜图完成：找到 %1 张视觉相似素材").arg(ids.size()),
-                            QStringLiteral("ok"));
+                        if (!notice.isEmpty()) {
+                            showToast(notice, QStringLiteral("info"));
+                        } else if (ids.size() > LibraryController::kSimilarInitialPageSize) {
+                            showToast(QStringLiteral("以图搜图完成：共找到 %1 张视觉相似素材（先显示前 200 张，可点击「加载更多」每次追加 500 张）")
+                                          .arg(ids.size()),
+                                      QStringLiteral("ok"));
+                        } else {
+                            showToast(
+                                QStringLiteral("以图搜图完成：找到 %1 张视觉相似素材").arg(ids.size()),
+                                QStringLiteral("ok"));
+                        }
                     }
                     refreshLocalAiStatus();
                 },
@@ -601,7 +617,7 @@ void AiMcpController::runClipboardImageSearch(const QString& omniQuery) {
                 reinterpret_cast<const uint8_t*>(pngBytes.constData()),
                 static_cast<uintptr_t>(pngBytes.size()), labelUtf8.constData(),
                 FfiAsync::cStrOrNull(omniUtf8), FfiAsync::cStrOrNull(fidUtf8),
-                static_cast<uint32_t>(60));
+                static_cast<uint32_t>(0));
         });
 }
 

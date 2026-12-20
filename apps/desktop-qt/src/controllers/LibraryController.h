@@ -92,6 +92,7 @@ class LibraryController : public MasonrySourceBase {
     Q_PROPERTY(bool similarActive READ similarActive NOTIFY filterChanged)
     Q_PROPERTY(QString similarLabel READ similarLabel NOTIFY filterChanged)
     Q_PROPERTY(QString similarMode READ similarMode NOTIFY filterChanged)
+    Q_PROPERTY(int similarRemainingCount READ similarRemainingCount NOTIFY snapshotChanged)
     Q_PROPERTY(int countAll READ countAll NOTIFY snapshotChanged)
     Q_PROPERTY(int countOrphans READ countOrphans NOTIFY snapshotChanged)
     Q_PROPERTY(bool snapshotTruncated READ snapshotTruncated NOTIFY snapshotChanged)
@@ -268,9 +269,18 @@ public:
         return !m_nav.searchQuery.isEmpty() ||
                (m_nav.section == QStringLiteral("smart") && !m_nav.smartFolderId.isEmpty());
     }
+    static constexpr qsizetype kSimilarInitialPageSize = 200;
+    static constexpr qsizetype kSimilarLoadMoreStep = 500;
+
     [[nodiscard]] bool similarActive() const noexcept { return !m_similarAssetIds.isEmpty(); }
     [[nodiscard]] QString similarLabel() const { return m_similarLabel; }
     [[nodiscard]] QString similarMode() const { return m_similarMode; }
+    [[nodiscard]] int similarRemainingCount() const noexcept {
+        return m_similarAssetIds.isEmpty()
+                   ? 0
+                   : std::max<int>(0, static_cast<int>(m_similarAssetIds.size()) -
+                                          static_cast<int>(m_similarVisibleLimit));
+    }
     [[nodiscard]] int countAll() const noexcept { return m_countAll; }
     [[nodiscard]] int countOrphans() const noexcept { return m_countOrphans; }
     [[nodiscard]] int countUntagged() const noexcept { return m_countUntagged; }
@@ -278,9 +288,7 @@ public:
     [[nodiscard]] int currentAssetCount() const noexcept { return static_cast<int>(m_assets.size()); }
     [[nodiscard]] bool snapshotTruncated() const noexcept { return m_snapshotTruncated; }
     [[nodiscard]] int snapshotMatchedTotal() const noexcept { return m_snapshotMatchedTotal; }
-    [[nodiscard]] bool hasMoreAssets() const noexcept {
-        return m_snapshotTruncated && m_similarAssetIds.isEmpty();
-    }
+    [[nodiscard]] bool hasMoreAssets() const noexcept { return m_snapshotTruncated; }
     [[nodiscard]] bool loadingMoreAssets() const noexcept { return m_loadingMoreAssets; }
     [[nodiscard]] int currentSubfolderCount() const noexcept {
         return static_cast<int>(m_currentSubfolders.size());
@@ -433,6 +441,7 @@ private:
     QStringList m_similarAssetIds;
     QString m_similarLabel;
     QString m_similarMode;
+    qsizetype m_similarVisibleLimit = 0;
     uint64_t m_randomSeed = 42;
     std::vector<NavHistoryEntry> m_history;
     int m_historyIndex = -1;

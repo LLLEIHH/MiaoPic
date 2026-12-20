@@ -522,6 +522,7 @@ void LibraryController::locateAssetInLibrary(const QString& assetId) {
             m_similarAssetIds.clear();
             m_similarLabel.clear();
             m_similarMode.clear();
+            m_similarVisibleLimit = 0;
             commitFilterChange(true);
             endFilterBatch();
         },

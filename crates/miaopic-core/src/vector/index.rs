@@ -246,7 +246,7 @@ impl VectorIndex {
             return Vec::new();
         }
         let q_norm = l2_normalize(query_vec);
-        let top_k = limit.clamp(1, 500);
+        let top_k = if limit == 0 { usize::MAX } else { limit };
 
         if let Some(mk) = model_key.map(str::trim).filter(|s| !s.is_empty()) {
             return self

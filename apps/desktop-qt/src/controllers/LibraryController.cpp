@@ -310,6 +310,7 @@ void LibraryController::selectSection(const QString& section, const QString& fol
     m_similarAssetIds.clear();
     m_similarLabel.clear();
     m_similarMode.clear();
+    m_similarVisibleLimit = 0;
     if (normSec == QStringLiteral("trash")) m_nav.searchQuery.clear();
     if (normSec == QStringLiteral("folder") && !normFolder.isEmpty()) {
         recordRecentFolder(normFolder);
@@ -626,18 +627,83 @@ void LibraryController::requestSnapshot(bool includeMeta) {
 
 void LibraryController::loadMoreAssets() {
     if (!m_libraryOpen || !m_snapshotTruncated || m_loadingMoreAssets ||
-        !m_similarAssetIds.isEmpty() || m_engineCtrl == nullptr ||
-        !m_engineCtrl->engineHandle().isValid()) {
+        m_engineCtrl == nullptr || !m_engineCtrl->engineHandle().isValid()) {
         return;
     }
+    const uint64_t expectedSnapSeq = m_snapshotSeq;
+    const uint64_t expectedEpoch = m_libraryEpoch;
+
+    if (!m_similarAssetIds.isEmpty()) {
+        const qsizetype start = m_similarVisibleLimit;
+        if (start >= m_similarAssetIds.size()) {
+            m_snapshotTruncated = false;
+            emit snapshotChanged();
+            return;
+        }
+        const QStringList nextSlice = m_similarAssetIds.mid(start, kSimilarLoadMoreStep);
+        const qsizetype nextLimit =
+            std::min<qsizetype>(m_similarAssetIds.size(), start + nextSlice.size());
+        QJsonObject qObj{
+            {QStringLiteral("includeMeta"), false},
+            {QStringLiteral("assetIds"), QJsonArray::fromStringList(nextSlice)},
+        };
+        m_loadingMoreAssets = true;
+        emit loadingMoreChanged();
+
+        FfiAsync::dispatchOrFail(
+            m_engineCtrl->engineHandle(), m_engineCtrl->dispatcher(), this,
+            miaopic_library_snapshot_async,
+            [this, expectedSnapSeq, expectedEpoch, nextLimit](const FfiCallResult& res) {
+                if (expectedSnapSeq != m_snapshotSeq || expectedEpoch != m_libraryEpoch ||
+                    !m_libraryOpen || m_similarAssetIds.isEmpty()) {
+                    return;
+                }
+                if (res.code == MiaoFfiErrorCode_Cancelled || !res.isOk()) {
+                    m_loadingMoreAssets = false;
+                    emit loadingMoreChanged();
+                    if (res.code != MiaoFfiErrorCode_Cancelled) {
+                        m_lastError = res.message;
+                        emit libraryStateChanged();
+                    }
+                    return;
+                }
+                UiAsync::runOnPool(
+                    nullptr, this,
+                    [payloadCopy = res.payloadJsonUtf8, dbPathCopy = m_currentDbPath,
+                     mediaRevCopy = m_mediaRevision, prevThumbRevs = collectPrevThumbRevs()]() {
+                        return parseSnapshotInWorker(payloadCopy, dbPathCopy, mediaRevCopy,
+                                                     prevThumbRevs, 0.0, 1,
+                                                     QStringLiteral("masonry"), 0.0);
+                    },
+                    [this, expectedSnapSeq, expectedEpoch,
+                     nextLimit](std::shared_ptr<ParsedSnapshotData> parsed) {
+                        if (expectedSnapSeq != m_snapshotSeq || expectedEpoch != m_libraryEpoch ||
+                            !m_libraryOpen || m_similarAssetIds.isEmpty()) {
+                            return;
+                        }
+                        m_loadingMoreAssets = false;
+                        m_similarVisibleLimit = nextLimit;
+                        emit loadingMoreChanged();
+                        if (parsed) applyAppendedPage(std::move(parsed));
+                    });
+            },
+            [this, expectedSnapSeq, expectedEpoch](const FfiCallResult& submit) {
+                if (expectedSnapSeq != m_snapshotSeq || expectedEpoch != m_libraryEpoch) return;
+                m_loadingMoreAssets = false;
+                m_lastError = submit.message;
+                emit loadingMoreChanged();
+                emit libraryStateChanged();
+            },
+            m_currentDbPath.toUtf8().constData(), JsonUtil::toCompact(qObj).constData());
+        return;
+    }
+
     m_loadingMoreAssets = true;
     emit loadingMoreChanged();
 
     QJsonObject qObj = buildSnapshotQueryObject(false);
     qObj.insert(QStringLiteral("offset"), static_cast<qint64>(m_assets.size()));
     qObj.insert(QStringLiteral("limit"), 10000);
-    const uint64_t expectedSnapSeq = m_snapshotSeq;
-    const uint64_t expectedEpoch = m_libraryEpoch;
 
     FfiAsync::dispatchOrFail(
         m_engineCtrl->engineHandle(), m_engineCtrl->dispatcher(), this,
@@ -702,12 +768,17 @@ void LibraryController::applyAppendedPage(std::shared_ptr<ParsedSnapshotData> pa
         ++appended;
     }
 
-    const int reportedTotal = parsed->rootObj.value(QStringLiteral("matchedTotal"))
-                                  .toInt(static_cast<int>(m_assets.size()));
-    m_snapshotMatchedTotal = std::max(reportedTotal, static_cast<int>(m_assets.size()));
-    const bool serverTruncated = parsed->rootObj.value(QStringLiteral("truncated")).toBool(false);
-    // 若服务端无新增有效项，强制停止继续翻页以防死循环
-    m_snapshotTruncated = serverTruncated && appended > 0;
+    if (!m_similarAssetIds.isEmpty()) {
+        m_snapshotMatchedTotal = static_cast<int>(m_similarAssetIds.size());
+        m_snapshotTruncated = (m_similarVisibleLimit < m_similarAssetIds.size());
+    } else {
+        const int reportedTotal = parsed->rootObj.value(QStringLiteral("matchedTotal"))
+                                      .toInt(static_cast<int>(m_assets.size()));
+        m_snapshotMatchedTotal = std::max(reportedTotal, static_cast<int>(m_assets.size()));
+        const bool serverTruncated = parsed->rootObj.value(QStringLiteral("truncated")).toBool(false);
+        // 若服务端无新增有效项，强制停止继续翻页以防死循环
+        m_snapshotTruncated = serverTruncated && appended > 0;
+    }
 
     if (appended > 0) {
         ++m_dataEpoch;
@@ -761,9 +832,14 @@ void LibraryController::applyParsedSnapshot(std::shared_ptr<ParsedSnapshotData> 
     m_assets = std::move(parsed->assets);
     m_assetIndexById = std::move(parsed->assetIndexById);
     ++m_dataEpoch;
-    m_snapshotTruncated = parsed->rootObj.value(QStringLiteral("truncated")).toBool(false);
-    m_snapshotMatchedTotal =
-        parsed->rootObj.value(QStringLiteral("matchedTotal")).toInt(static_cast<int>(m_assets.size()));
+    if (!m_similarAssetIds.isEmpty()) {
+        m_snapshotMatchedTotal = static_cast<int>(m_similarAssetIds.size());
+        m_snapshotTruncated = (m_similarVisibleLimit < m_similarAssetIds.size());
+    } else {
+        m_snapshotTruncated = parsed->rootObj.value(QStringLiteral("truncated")).toBool(false);
+        m_snapshotMatchedTotal =
+            parsed->rootObj.value(QStringLiteral("matchedTotal")).toInt(static_cast<int>(m_assets.size()));
+    }
     if (m_mediaRegistry != nullptr) {
         m_mediaRegistry->upsertSources(parsed->assetMediaEntries);
     }

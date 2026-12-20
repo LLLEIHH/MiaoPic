@@ -154,13 +154,16 @@ Item {
             : ""
         if (LibraryController.activeSection === "trash") return "回收站（" + LibraryController.countTrashed + " 项）· 选中后可恢复或永久删除" + truncTip
         if (LibraryController.similarActive) {
+            const countStr = LibraryController.snapshotTruncated
+                ? ("已显示 " + LibraryController.currentAssetCount + " / 共 " + LibraryController.snapshotMatchedTotal + " 项")
+                : (LibraryController.currentAssetCount + " 项")
             if (LibraryController.similarMode === "visual-text")
-                return "视觉搜图 · " + LibraryController.similarLabel + " · " + LibraryController.currentAssetCount + " 项" + truncTip
+                return "视觉搜图 · " + LibraryController.similarLabel + " · " + countStr
             if (LibraryController.similarMode === "visual-image")
-                return "以图搜图 · " + LibraryController.similarLabel + " · " + LibraryController.currentAssetCount + " 项" + truncTip
+                return "以图搜图 · " + LibraryController.similarLabel + " · " + countStr
             if (LibraryController.similarMode === "visual-similar")
-                return "视觉相似图 · 参照「" + LibraryController.similarLabel + "」· " + LibraryController.currentAssetCount + " 项" + truncTip
-            return "相似图 · 参照「" + LibraryController.similarLabel + "」· " + LibraryController.currentAssetCount + " 项" + truncTip
+                return "视觉相似图 · 参照「" + LibraryController.similarLabel + "」· " + countStr
+            return "相似图 · 参照「" + LibraryController.similarLabel + "」· " + countStr
         }
         if (LibraryController.searchActive) {
             if (LibraryController.searchError.length > 0) return "搜索语法错误：" + LibraryController.searchError
@@ -342,7 +345,14 @@ Item {
                 MButton {
                     visible: LibraryController.hasMoreAssets
                     enabled: !LibraryController.loadingMoreAssets
-                    text: LibraryController.loadingMoreAssets ? "加载中…" : "加载更多"
+                    text: {
+                        if (LibraryController.loadingMoreAssets) return "加载中…"
+                        if (LibraryController.similarActive) {
+                            const rem = LibraryController.similarRemainingCount
+                            return (rem > 0 && rem < 500) ? ("加载剩余 " + rem + " 项") : "加载更多 (+500)"
+                        }
+                        return "加载更多"
+                    }
                     compact: true; variant: "ghost"
                     onClicked: LibraryController.loadMoreAssets()
                 }

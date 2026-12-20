@@ -200,7 +200,7 @@ pub unsafe extern "C" fn miaopic_ai_nl_search_async(
         let nq = req_cstr(natural_query, "natural_query")?;
         let fid = opt_cstr(folder_id, "folder_id")?;
         Ok(dispatch_blocking_async(handle, request_id, callback, user_data, move || {
-            ai_m2_ops::nl_search_sync(&dir, &db, &nq, fid.as_deref(), limit.clamp(1, 200) as usize)
+            ai_m2_ops::nl_search_sync(&dir, &db, &nq, fid.as_deref(), limit as usize)
         }))
     })
 }

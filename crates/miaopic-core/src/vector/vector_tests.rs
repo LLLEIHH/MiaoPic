@@ -79,3 +79,40 @@ fn rrf_fuses_multiple_tracks_deterministically() {
     assert_eq!(fused[0].0, "a2");
     assert_eq!(fused[1].0, "a1");
 }
+
+#[test]
+fn vector_index_limit_zero_returns_all_over_500() {
+    let tmp = TempDir::new().unwrap();
+    let db = seed_db(&tmp);
+    for i in 0..600usize {
+        let id = format!("bulk_{i:04}");
+        let hash = format!("hb_{i:04}");
+        db.conn()
+            .execute(
+                "INSERT INTO assets (id, root_id, rel_path, file_name, ext, file_size, file_hash,
+                                     natural_width, natural_height, aspect_ratio, rating, note,
+                                     source_url, is_offline, is_trashed, mtime_ms, imported_at, updated_at)
+                 VALUES (?1, 'r1', ?1, ?1, 'png', 100, ?2, 100, 100, 1.0, 0, '', '', 0, 0, 1, 1, 1)",
+                params![id, hash],
+            )
+            .unwrap();
+        let angle = (i as f32) * 0.001;
+        let vec = [angle.cos(), angle.sin(), 0.0, 0.0];
+        upsert_embedding_track(
+            db.conn(),
+            &id,
+            EmbeddingTrack::Visual,
+            "local:bulk",
+            &hash,
+            &vec,
+            EmbeddingQuant::F16,
+        )
+        .unwrap();
+    }
+
+    let query = [1.0f32, 0.0, 0.0, 0.0];
+    let all_hits = search_conn(db.conn(), EmbeddingTrack::Visual, &query, Some("local:bulk"), None, None, 0).unwrap();
+    assert_eq!(all_hits.len(), 600);
+    assert_eq!(all_hits[0].asset_id, "bulk_0000");
+    assert!(all_hits[0].score >= all_hits[599].score);
+}

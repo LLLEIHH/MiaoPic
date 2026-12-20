@@ -363,8 +363,16 @@ void AiMcpController::runNlSearch(const QString& naturalQuery) {
                     if (m_library) {
                         m_library->setSimilarFilter(ids, label, QStringLiteral("visual-text"));
                     }
-                    showToast(QStringLiteral("视觉搜图完成：找到 %1 张匹配素材").arg(ids.size()),
-                              QStringLiteral("ok"));
+                    if (!notice.isEmpty()) {
+                        showToast(notice, QStringLiteral("info"));
+                    } else if (ids.size() > LibraryController::kSimilarInitialPageSize) {
+                        showToast(QStringLiteral("视觉搜图完成：共找到 %1 张匹配素材（先显示前 200 张，可点击「加载更多」每次追加 500 张）")
+                                      .arg(ids.size()),
+                                  QStringLiteral("ok"));
+                    } else {
+                        showToast(QStringLiteral("视觉搜图完成：找到 %1 张匹配素材").arg(ids.size()),
+                                  QStringLiteral("ok"));
+                    }
                 } else {
                     if (m_library) m_library->clearSimilarFilter();
                     showToast(!notice.isEmpty()
@@ -389,7 +397,7 @@ void AiMcpController::runNlSearch(const QString& naturalQuery) {
             }
         },
         dirUtf8.constData(), dbUtf8.constData(), qUtf8.constData(), FfiAsync::cStrOrNull(fidUtf8),
-        static_cast<uint32_t>(100));
+        static_cast<uint32_t>(0));
 }
 
 void AiMcpController::clearNlSearchBanner() {

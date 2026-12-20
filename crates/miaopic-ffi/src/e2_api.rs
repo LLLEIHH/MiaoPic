@@ -142,7 +142,7 @@ pub unsafe extern "C" fn miaopic_e2_crop_visual_search_async(
         let aid = req_cstr(asset_id, "asset_id")?;
         let omni = opt_cstr(omni_query, "omni_query")?;
         let fid = opt_cstr(folder_id, "folder_id")?;
-        let cap = if limit == 0 { 24 } else { limit.clamp(1, 100) as usize };
+        let cap = if limit == 0 { 24 } else { limit.clamp(1, 200) as usize };
         Ok(dispatch_blocking_async(handle, request_id, callback, user_data, move || {
             e2_ops::e2_crop_visual_search_sync(
                 &dir,
@@ -179,7 +179,7 @@ pub unsafe extern "C" fn miaopic_e2_image_path_search_async(
         let img_path = req_path(image_path, "image_path")?;
         let omni = opt_cstr(omni_query, "omni_query")?;
         let fid = opt_cstr(folder_id, "folder_id")?;
-        let cap = if limit == 0 { 60 } else { limit.clamp(1, 200) as usize };
+        let cap = limit as usize;
         Ok(dispatch_blocking_async(handle, request_id, callback, user_data, move || {
             e2_ops::e2_image_path_search_sync(
                 &dir,
@@ -223,7 +223,7 @@ pub unsafe extern "C" fn miaopic_e2_image_bytes_search_async(
         let label = opt_cstr(source_label, "source_label")?.unwrap_or_else(|| "剪贴板图片".into());
         let omni = opt_cstr(omni_query, "omni_query")?;
         let fid = opt_cstr(folder_id, "folder_id")?;
-        let cap = if limit == 0 { 60 } else { limit.clamp(1, 200) as usize };
+        let cap = limit as usize;
         Ok(dispatch_blocking_async(handle, request_id, callback, user_data, move || {
             e2_ops::e2_image_bytes_search_sync(
                 &dir,

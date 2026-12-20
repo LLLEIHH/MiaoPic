@@ -35,6 +35,7 @@ void LibraryController::resetFilterState() {
     m_similarAssetIds.clear();
     m_similarLabel.clear();
     m_similarMode.clear();
+    m_similarVisibleLimit = 0;
     clearSearchMeta();
 }
 
@@ -97,6 +98,7 @@ void LibraryController::applyNavState(const NavHistoryEntry& st) {
     m_similarAssetIds.clear();
     m_similarLabel.clear();
     m_similarMode.clear();
+    m_similarVisibleLimit = 0;
     m_restoringHistory = false;
     if (st.section == QStringLiteral("folder") && !st.folderId.isEmpty()) {
         recordRecentFolder(st.folderId);
@@ -116,6 +118,7 @@ void LibraryController::selectSmartFolder(const QString& smartFolderId) {
     m_similarAssetIds.clear();
     m_similarLabel.clear();
     m_similarMode.clear();
+    m_similarVisibleLimit = 0;
     commitFilterChange(true);
 }
 
@@ -141,6 +144,7 @@ void LibraryController::setSearchQuery(const QString& queryText) {
     m_similarAssetIds.clear();
     m_similarLabel.clear();
     m_similarMode.clear();
+    m_similarVisibleLimit = 0;
     commitFilterChange(true);
 }
 
@@ -149,6 +153,7 @@ void LibraryController::setSimilarFilter(const QStringList& assetIds, const QStr
     m_similarAssetIds = assetIds;
     m_similarLabel = label;
     m_similarMode = mode.trimmed().isEmpty() ? QStringLiteral("similar") : mode.trimmed();
+    m_similarVisibleLimit = std::min<qsizetype>(m_similarAssetIds.size(), kSimilarInitialPageSize);
     m_nav.searchQuery.clear();
     m_nav.smartFolderId.clear();
     leaveNonFilterableSection();
@@ -160,6 +165,7 @@ void LibraryController::clearSimilarFilter() {
     m_similarAssetIds.clear();
     m_similarLabel.clear();
     m_similarMode.clear();
+    m_similarVisibleLimit = 0;
     commitFilterChange(false);
 }
 
@@ -227,6 +233,7 @@ void LibraryController::toggleExtensionFilter(const QString& ext) {
     m_similarAssetIds.clear();
     m_similarLabel.clear();
     m_similarMode.clear();
+    m_similarVisibleLimit = 0;
     leaveNonFilterableSection();
     commitFilterChange(true);
 }
@@ -238,6 +245,7 @@ void LibraryController::setFilterOrientation(const QString& orientation) {
     m_similarAssetIds.clear();
     m_similarLabel.clear();
     m_similarMode.clear();
+    m_similarVisibleLimit = 0;
     leaveNonFilterableSection();
     commitFilterChange(true);
 }
@@ -249,6 +257,7 @@ void LibraryController::setFilterMinWidth(int minWidth) {
     m_similarAssetIds.clear();
     m_similarLabel.clear();
     m_similarMode.clear();
+    m_similarVisibleLimit = 0;
     leaveNonFilterableSection();
     commitFilterChange(true);
 }
@@ -260,6 +269,7 @@ void LibraryController::setFilterOnlyHdr(bool onlyHdr) {
     m_similarAssetIds.clear();
     m_similarLabel.clear();
     m_similarMode.clear();
+    m_similarVisibleLimit = 0;
     leaveNonFilterableSection();
     commitFilterChange(true);
 }
@@ -271,6 +281,7 @@ void LibraryController::setFilterColorMode(const QString& colorMode) {
     m_similarAssetIds.clear();
     m_similarLabel.clear();
     m_similarMode.clear();
+    m_similarVisibleLimit = 0;
     leaveNonFilterableSection();
     commitFilterChange(true);
 }
@@ -295,7 +306,10 @@ void LibraryController::clearVisualFacets() {
 QJsonObject LibraryController::buildSnapshotQueryObject(bool includeMeta) const {
     QJsonObject qObj{{QStringLiteral("includeMeta"), includeMeta}};
     if (!m_similarAssetIds.isEmpty()) {
-        qObj.insert(QStringLiteral("assetIds"), QJsonArray::fromStringList(m_similarAssetIds));
+        const qsizetype sliceLen = std::max<qsizetype>(
+            1, std::min<qsizetype>(m_similarAssetIds.size(), m_similarVisibleLimit));
+        qObj.insert(QStringLiteral("assetIds"),
+                    QJsonArray::fromStringList(m_similarAssetIds.mid(0, sliceLen)));
         return qObj;
     }
     if (m_nav.section == QStringLiteral("smart") && !m_nav.smartFolderId.isEmpty()) {
@@ -370,6 +384,7 @@ void LibraryController::toggleTagFilter(const QString& tagId) {
     m_similarAssetIds.clear();
     m_similarLabel.clear();
     m_similarMode.clear();
+    m_similarVisibleLimit = 0;
     commitFilterChange(true);
 }
 
@@ -401,6 +416,7 @@ void LibraryController::setMinRating(int rating) {
     m_similarAssetIds.clear();
     m_similarLabel.clear();
     m_similarMode.clear();
+    m_similarVisibleLimit = 0;
     leaveNonFilterableSection();
     commitFilterChange(true);
 }

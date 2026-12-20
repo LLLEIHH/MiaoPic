@@ -24,6 +24,7 @@ pub struct NlSearchResult {
     pub used_visual: bool,
     pub used_text_vec: bool,
     pub visual_indexed_count: usize,
+    pub low_confidence: bool,
     pub engine: String,
     pub notice: String,
     pub total: usize,
@@ -235,8 +236,7 @@ pub fn run_nl_search(
     } else {
         base_explanation
     };
-    let asset_ids: Vec<String> = out.cards.iter().map(|c| c.id.clone()).collect();
-    let total = out.cards.len();
+    let total = out.asset_ids.len();
 
     Ok(NlSearchResult {
         original_query: clean_q,
@@ -246,10 +246,11 @@ pub fn run_nl_search(
         used_visual: out.used_visual,
         used_text_vec: out.used_text_vec,
         visual_indexed_count: out.visual_indexed_count,
+        low_confidence: out.low_confidence,
         engine: out.engine,
         notice: out.notice,
         total,
-        asset_ids,
+        asset_ids: out.asset_ids,
         cards: out.cards,
     })
 }
