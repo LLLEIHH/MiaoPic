@@ -125,6 +125,7 @@ private:
     AppShellController* m_shell = nullptr;
 
     QString m_configFilePath;
+    QString m_aiConfigDir;
     QVariantList m_externalEditors;
     uint64_t m_editorsSeq = 0;
     QMetaObject::Connection m_pendingBoardSendConn;

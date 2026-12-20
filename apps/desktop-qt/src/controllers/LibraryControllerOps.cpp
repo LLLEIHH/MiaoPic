@@ -521,6 +521,7 @@ void LibraryController::locateAssetInLibrary(const QString& assetId) {
             m_nav.smartFolderId.clear();
             m_similarAssetIds.clear();
             m_similarLabel.clear();
+            m_similarMode.clear();
             commitFilterChange(true);
             endFilterBatch();
         },

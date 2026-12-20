@@ -9,7 +9,8 @@ use serde_json::json;
 use miaopic_ai::{
     build_visual_index_batch, download_model_pack, evaluate_guard_policy, import_local_model_dir,
     list_model_packs, probe_hardware, resolve_slot, run_local_ocr_batch, search_by_crop,
-    stop_local_worker_now, uninstall_model_pack, worker_status, AiConfigStore, LocalAiConfig,
+    search_by_image_bytes, search_by_image_path, stop_local_worker_now, uninstall_model_pack,
+    worker_status, AiConfigStore, LocalAiConfig,
 };
 use miaopic_core::db::{embeddings, pool};
 use miaopic_core::media::NormalizedCropRect;
@@ -276,6 +277,47 @@ pub fn e2_crop_visual_search_sync(
         h: h_norm,
     };
     match search_by_crop(&store, db_path, asset_id, crop, omni_query, folder_id, limit) {
+        Ok(res) => json_ok(&res),
+        Err(e) => MiaoFfiResult::from_core_error(&e),
+    }
+}
+
+/// 外部图片路径整图视觉搜图（支持 PSD/RAW/HDR/WebP/PNG/JPG 等全部解码格式）。
+pub fn e2_image_path_search_sync(
+    config_dir: &Path,
+    db_path: &Path,
+    image_path: &Path,
+    omni_query: Option<&str>,
+    folder_id: Option<&str>,
+    limit: usize,
+) -> MiaoFfiResult {
+    let store = AiConfigStore::in_dir(config_dir);
+    match search_by_image_path(&store, db_path, image_path, omni_query, folder_id, limit) {
+        Ok(res) => json_ok(&res),
+        Err(e) => MiaoFfiResult::from_core_error(&e),
+    }
+}
+
+/// 图片字节流（剪贴板截图/粘贴位图）整图视觉搜图。
+pub fn e2_image_bytes_search_sync(
+    config_dir: &Path,
+    db_path: &Path,
+    image_bytes: &[u8],
+    source_label: &str,
+    omni_query: Option<&str>,
+    folder_id: Option<&str>,
+    limit: usize,
+) -> MiaoFfiResult {
+    let store = AiConfigStore::in_dir(config_dir);
+    match search_by_image_bytes(
+        &store,
+        db_path,
+        image_bytes,
+        source_label,
+        omni_query,
+        folder_id,
+        limit,
+    ) {
         Ok(res) => json_ok(&res),
         Err(e) => MiaoFfiResult::from_core_error(&e),
     }

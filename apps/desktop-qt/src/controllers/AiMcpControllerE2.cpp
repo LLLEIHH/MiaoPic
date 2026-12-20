@@ -1,7 +1,12 @@
 #include "controllers/AiMcpController.h"
 
+#include <QClipboard>
+#include <QFileInfo>
+#include <QGuiApplication>
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QMimeData>
 #include <QUrl>
 
 #include "controllers/AppShellController.h"
@@ -385,6 +390,219 @@ void AiMcpController::clearCropSearchResults() {
     m_cropSearching = false;
     m_cropSearchHits.clear();
     emit cropSearchChanged();
+}
+
+namespace {
+
+bool isSupportedImageSearchExt(const QString& extLower) {
+    static const QStringList kExts = {
+        QStringLiteral("png"),  QStringLiteral("jpg"),  QStringLiteral("jpeg"),
+        QStringLiteral("webp"), QStringLiteral("bmp"),  QStringLiteral("gif"),
+        QStringLiteral("tif"),  QStringLiteral("tiff"), QStringLiteral("psd"),
+        QStringLiteral("psb"),  QStringLiteral("heic"), QStringLiteral("heif"),
+        QStringLiteral("avif"), QStringLiteral("jxl"),  QStringLiteral("dng"),
+        QStringLiteral("cr2"),  QStringLiteral("arw"),  QStringLiteral("nef"),
+        QStringLiteral("hdr"),  QStringLiteral("exr"),  QStringLiteral("tga"),
+        QStringLiteral("ico"),  QStringLiteral("qoi"),
+    };
+    return kExts.contains(extLower);
+}
+
+QString firstLocalImageFileFromClipboard() {
+    const QClipboard* cb = QGuiApplication::clipboard();
+    if (cb == nullptr) return {};
+    const QMimeData* mime = cb->mimeData();
+    if (mime == nullptr || !mime->hasUrls()) return {};
+    for (const QUrl& u : mime->urls()) {
+        if (!u.isLocalFile()) continue;
+        const QString path = u.toLocalFile();
+        const QFileInfo info(path);
+        if (info.isFile() && isSupportedImageSearchExt(info.suffix().toLower())) {
+            return path;
+        }
+    }
+    return {};
+}
+
+}  // namespace
+
+bool AiMcpController::clipboardHasImageOrImageFile() const {
+    const QClipboard* cb = QGuiApplication::clipboard();
+    if (cb == nullptr) return false;
+    if (!firstLocalImageFileFromClipboard().isEmpty()) return true;
+    const QMimeData* mime = cb->mimeData();
+    return mime != nullptr && mime->hasImage();
+}
+
+void AiMcpController::runImageFileSearch(const QString& filePathOrUrl, const QString& omniQuery) {
+    if (!m_engine || !m_engine->engineHandle().isValid() || !m_library || !m_library->libraryOpen()) {
+        return;
+    }
+    const QString localPath = AppPaths::toNativeLocalPath(filePathOrUrl);
+    if (localPath.isEmpty() || !QFileInfo(localPath).isFile()) {
+        showToast(QStringLiteral("请选择有效的本地图片文件"), QStringLiteral("error"));
+        return;
+    }
+
+    m_imageSearching = true;
+    emit imageSearchChanged();
+
+    const QByteArray dirUtf8 = m_configDir.toUtf8();
+    const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
+    const QByteArray pathUtf8 = localPath.toUtf8();
+    const QByteArray omniUtf8 = omniQuery.trimmed().toUtf8();
+    const QByteArray fidUtf8 = (m_library->activeSection() == QStringLiteral("folder"))
+                                   ? m_library->activeFolderId().toUtf8()
+                                   : QByteArray();
+
+    dispatchForLibrary(
+        m_engine->engineHandle(), m_engine->dispatcher(), this,
+        miaopic_e2_image_path_search_async,
+        [this, omniTrim = omniQuery.trimmed()](const FfiCallResult& res) {
+            m_imageSearching = false;
+            emit imageSearchChanged();
+            if (!res.isOk()) {
+                showToast(QStringLiteral("以图搜图失败：%1").arg(res.message),
+                          QStringLiteral("error"));
+                return;
+            }
+            const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
+            const int totalIndexed = obj.value(QStringLiteral("totalIndexedVisual")).toInt(0);
+            const QString notice = obj.value(QStringLiteral("notice")).toString().trimmed();
+            const QString sourceLabel =
+                obj.value(QStringLiteral("sourceLabel")).toString(QStringLiteral("本地图片"));
+            const QStringList ids =
+                JsonUtil::toStringList(obj.value(QStringLiteral("assetIds")).toArray());
+            if (totalIndexed == 0) {
+                showToast(!notice.isEmpty()
+                              ? notice
+                              : QStringLiteral("当前素材库尚未建立搜图索引，请先在「偏好设置 → AI 设置」点击「建立搜图索引」"),
+                          QStringLiteral("info"));
+            } else if (ids.isEmpty()) {
+                showToast(QStringLiteral("未找到与该图片视觉相似的素材"), QStringLiteral("info"));
+            } else {
+                const QString label = !omniTrim.isEmpty()
+                                          ? QStringLiteral("%1（%2）").arg(sourceLabel, omniTrim)
+                                          : sourceLabel;
+                if (m_shell) m_shell->setActivePage(QStringLiteral("gallery"));
+                if (m_library) {
+                    m_library->setSimilarFilter(ids, label, QStringLiteral("visual-image"));
+                }
+                showToast(QStringLiteral("以图搜图完成：找到 %1 张视觉相似素材").arg(ids.size()),
+                          QStringLiteral("ok"));
+            }
+            refreshLocalAiStatus();
+        },
+        dirUtf8.constData(), dbUtf8.constData(), pathUtf8.constData(),
+        FfiAsync::cStrOrNull(omniUtf8), FfiAsync::cStrOrNull(fidUtf8), static_cast<uint32_t>(60));
+}
+
+void AiMcpController::runClipboardImageSearch(const QString& omniQuery) {
+    if (!m_engine || !m_engine->engineHandle().isValid() || !m_library || !m_library->libraryOpen()) {
+        return;
+    }
+    const QString localFile = firstLocalImageFileFromClipboard();
+    if (!localFile.isEmpty()) {
+        runImageFileSearch(localFile, omniQuery);
+        return;
+    }
+
+    const QClipboard* cb = QGuiApplication::clipboard();
+    const QImage img = cb != nullptr ? cb->image() : QImage();
+    if (img.isNull()) {
+        showToast(QStringLiteral("剪贴板中没有图片，请先截图或复制图片文件"), QStringLiteral("info"));
+        return;
+    }
+
+    m_imageSearching = true;
+    emit imageSearchChanged();
+
+    const QString dirCopy = m_configDir;
+    const QString dbCopy = m_library->currentDbPath();
+    const uint64_t epoch = m_library->libraryEpoch();
+    const QString omniTrim = omniQuery.trimmed();
+    const QString fidCopy = (m_library->activeSection() == QStringLiteral("folder"))
+                                ? m_library->activeFolderId()
+                                : QString();
+
+    UiAsync::runOnPool(
+        nullptr, this,
+        [img]() {
+            QImage scaled = img;
+            if (scaled.width() > 512 || scaled.height() > 512) {
+                scaled = scaled.scaled(512, 512, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            }
+            return encodeQImageToPngBytes(scaled);
+        },
+        [this, dirCopy, dbCopy, epoch, omniTrim, fidCopy](QByteArray pngBytes) {
+            if (!m_library || m_library->libraryEpoch() != epoch ||
+                m_library->currentDbPath() != dbCopy) {
+                return;
+            }
+            if (pngBytes.isEmpty()) {
+                m_imageSearching = false;
+                emit imageSearchChanged();
+                showToast(QStringLiteral("剪贴板图片编码失败"), QStringLiteral("error"));
+                return;
+            }
+            if (!m_engine || !m_engine->engineHandle().isValid()) {
+                m_imageSearching = false;
+                emit imageSearchChanged();
+                return;
+            }
+            const QByteArray dirUtf8 = dirCopy.toUtf8();
+            const QByteArray dbUtf8 = dbCopy.toUtf8();
+            const QByteArray labelUtf8 = QByteArray("剪贴板图片");
+            const QByteArray omniUtf8 = omniTrim.toUtf8();
+            const QByteArray fidUtf8 = fidCopy.toUtf8();
+            dispatchForLibrary(
+                m_engine->engineHandle(), m_engine->dispatcher(), this,
+                miaopic_e2_image_bytes_search_async,
+                [this, omniTrim](const FfiCallResult& res) {
+                    m_imageSearching = false;
+                    emit imageSearchChanged();
+                    if (!res.isOk()) {
+                        showToast(QStringLiteral("以图搜图失败：%1").arg(res.message),
+                                  QStringLiteral("error"));
+                        return;
+                    }
+                    const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
+                    const int totalIndexed =
+                        obj.value(QStringLiteral("totalIndexedVisual")).toInt(0);
+                    const QString notice =
+                        obj.value(QStringLiteral("notice")).toString().trimmed();
+                    const QString sourceLabel = obj.value(QStringLiteral("sourceLabel"))
+                                                    .toString(QStringLiteral("剪贴板图片"));
+                    const QStringList ids =
+                        JsonUtil::toStringList(obj.value(QStringLiteral("assetIds")).toArray());
+                    if (totalIndexed == 0) {
+                        showToast(!notice.isEmpty()
+                                      ? notice
+                                      : QStringLiteral("当前素材库尚未建立搜图索引，请先在「偏好设置 → AI 设置」点击「建立搜图索引」"),
+                                  QStringLiteral("info"));
+                    } else if (ids.isEmpty()) {
+                        showToast(QStringLiteral("未找到与该图片视觉相似的素材"),
+                                  QStringLiteral("info"));
+                    } else {
+                        const QString label = !omniTrim.isEmpty()
+                                                  ? QStringLiteral("%1（%2）").arg(sourceLabel, omniTrim)
+                                                  : sourceLabel;
+                        if (m_shell) m_shell->setActivePage(QStringLiteral("gallery"));
+                        if (m_library) {
+                            m_library->setSimilarFilter(ids, label, QStringLiteral("visual-image"));
+                        }
+                        showToast(
+                            QStringLiteral("以图搜图完成：找到 %1 张视觉相似素材").arg(ids.size()),
+                            QStringLiteral("ok"));
+                    }
+                    refreshLocalAiStatus();
+                },
+                dirUtf8.constData(), dbUtf8.constData(),
+                reinterpret_cast<const uint8_t*>(pngBytes.constData()),
+                static_cast<uintptr_t>(pngBytes.size()), labelUtf8.constData(),
+                FfiAsync::cStrOrNull(omniUtf8), FfiAsync::cStrOrNull(fidUtf8),
+                static_cast<uint32_t>(60));
+        });
 }
 
 }  // namespace miaopic

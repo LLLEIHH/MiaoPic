@@ -91,6 +91,7 @@ class LibraryController : public MasonrySourceBase {
     Q_PROPERTY(bool searchActive READ searchActive NOTIFY filterChanged)
     Q_PROPERTY(bool similarActive READ similarActive NOTIFY filterChanged)
     Q_PROPERTY(QString similarLabel READ similarLabel NOTIFY filterChanged)
+    Q_PROPERTY(QString similarMode READ similarMode NOTIFY filterChanged)
     Q_PROPERTY(int countAll READ countAll NOTIFY snapshotChanged)
     Q_PROPERTY(int countOrphans READ countOrphans NOTIFY snapshotChanged)
     Q_PROPERTY(bool snapshotTruncated READ snapshotTruncated NOTIFY snapshotChanged)
@@ -168,7 +169,8 @@ public:
     Q_INVOKABLE QString smartFolderQuery(const QString& smartFolderId) const;
     Q_INVOKABLE void setSearchQuery(const QString& queryText);
     Q_INVOKABLE void clearSearchQuery();
-    void setSimilarFilter(const QStringList& assetIds, const QString& label);
+    void setSimilarFilter(const QStringList& assetIds, const QString& label,
+                          const QString& mode = QStringLiteral("similar"));
     Q_INVOKABLE void clearSimilarFilter();
     void bumpMediaRevisionAndRefresh() { ++m_mediaRevision; notifyDataMutated(); }
     Q_INVOKABLE void toggleFolderExpanded(const QString& folderId) { m_folderModel.toggleExpanded(folderId); }
@@ -268,6 +270,7 @@ public:
     }
     [[nodiscard]] bool similarActive() const noexcept { return !m_similarAssetIds.isEmpty(); }
     [[nodiscard]] QString similarLabel() const { return m_similarLabel; }
+    [[nodiscard]] QString similarMode() const { return m_similarMode; }
     [[nodiscard]] int countAll() const noexcept { return m_countAll; }
     [[nodiscard]] int countOrphans() const noexcept { return m_countOrphans; }
     [[nodiscard]] int countUntagged() const noexcept { return m_countUntagged; }
@@ -429,6 +432,7 @@ private:
     NavHistoryEntry m_nav;
     QStringList m_similarAssetIds;
     QString m_similarLabel;
+    QString m_similarMode;
     uint64_t m_randomSeed = 42;
     std::vector<NavHistoryEntry> m_history;
     int m_historyIndex = -1;

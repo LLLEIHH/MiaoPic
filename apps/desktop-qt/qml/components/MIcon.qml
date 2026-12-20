@@ -187,6 +187,12 @@ Item {
         case "search":
             return "<circle cx='11' cy='11' r='6.5' " + s + "/>"
                 + "<path d='M16 16L20 20' " + s + "/>"
+        case "image-search":
+            return "<rect x='3' y='4' width='14' height='13' rx='2' " + s + "/>"
+                + "<circle cx='7.5' cy='8.5' r='1.1' fill='" + col + "'/>"
+                + "<path d='M3.5 14L7.5 10.5L10.5 13L13 10.8' " + s + "/>"
+                + "<circle cx='16.5' cy='16.5' r='3.5' " + s + "/>"
+                + "<path d='M19.2 19.2L21.5 21.5' " + s + "/>"
         case "filter":
             return "<path d='M4 4H20L14 12V18L10 20V12Z' " + s + "/>"
         case "arrow-left":

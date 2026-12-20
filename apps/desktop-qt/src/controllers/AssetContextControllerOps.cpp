@@ -170,6 +170,7 @@ void AssetContextController::findSimilarImages(const QString& assetId, int maxDi
         {QStringLiteral("assetId"), assetId},
         {QStringLiteral("maxDistance"), maxDistance},
         {QStringLiteral("limit"), 80},
+        {QStringLiteral("configDir"), m_aiConfigDir},
     };
     FfiAsync::dispatchOrFail(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_assets_find_similar_async,
@@ -183,15 +184,28 @@ void AssetContextController::findSimilarImages(const QString& assetId, int maxDi
             }
             const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
             const QString targetName = obj.value(QStringLiteral("targetName")).toString();
+            const QString mode = obj.value(QStringLiteral("mode")).toString();
             const QStringList ids =
                 JsonUtil::toStringList(obj.value(QStringLiteral("assetIds")).toArray());
             if (ids.isEmpty()) {
                 showToast(QStringLiteral("未找到相似构图素材"), QStringLiteral("info"));
             } else {
                 if (m_shell != nullptr) m_shell->setActivePage(QStringLiteral("gallery"));
-                if (m_library != nullptr) m_library->setSimilarFilter(ids, targetName);
-                showToast(QStringLiteral("找到 %1 张相似图").arg(ids.size()),
-                          QStringLiteral("ok"));
+                if (mode == QStringLiteral("visual")) {
+                    if (m_library != nullptr) {
+                        m_library->setSimilarFilter(ids, targetName,
+                                                    QStringLiteral("visual-similar"));
+                    }
+                    showToast(QStringLiteral("找到 %1 张视觉相似图").arg(ids.size()),
+                              QStringLiteral("ok"));
+                } else {
+                    if (m_library != nullptr) {
+                        m_library->setSimilarFilter(ids, targetName, QStringLiteral("similar"));
+                    }
+                    showToast(QStringLiteral("找到 %1 张相似构图（未建视觉索引，已使用快速哈希）")
+                                  .arg(ids.size()),
+                              QStringLiteral("ok"));
+                }
             }
             emit similarSearchCompleted(static_cast<int>(ids.size()), targetName);
         },

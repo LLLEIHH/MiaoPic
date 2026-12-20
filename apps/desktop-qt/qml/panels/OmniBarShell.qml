@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
+import QtQuick.Dialogs
 import QtQuick.Layouts
 import MiaoPic
 
@@ -16,12 +17,36 @@ Rectangle {
 
     readonly property bool inputFocused: input.activeFocus
     readonly property string pendingText: input.text
+    readonly property bool visualQueryMode: bar.isVisualText(input.text)
+    readonly property bool visualBusy: AiMcpController.nlSearching || AiMcpController.imageSearching
     readonly property bool hasQuery: bar.scopeRaw.length > 0
         || bar.committedTokens.length > 0
         || input.text.trim().length > 0
 
     signal submitted(string fullQuery)
     signal requestSaveSmartFolder(string fullQuery)
+
+    function isVisualText(s: string): bool {
+        const t = (s || "").trim()
+        return t.startsWith("?") || t.startsWith("？")
+    }
+
+    function currentOmniFilterText(): string {
+        const parts = []
+        if (bar.scopeRaw.length > 0) parts.push(bar.scopeRaw)
+        for (let i = 0; i < bar.committedTokens.length; ++i) {
+            parts.push(bar.committedTokens[i].raw)
+        }
+        return parts.join(" ")
+    }
+
+    function openImageSearchPicker(): void {
+        imageSearchFileDialog.open()
+    }
+
+    function runClipboardImageSearch(): void {
+        AiMcpController.runClipboardImageSearch(bar.currentOmniFilterText())
+    }
 
     function focusInput(): void {
         input.forceActiveFocus()
@@ -105,13 +130,36 @@ Rectangle {
         bar.scheduleLiveSearch(forceCommit)
     }
 
-    // 供提示浮层点击插入指令或预设色值（如 "C=暖黄" / "A/" / "T="）
+    // 供提示浮层点击插入指令或预设色值（如 "C=暖黄" / "A/" / "T=" / "?"）
     function applyHint(insertText: string): void {
         const val = insertText.trim()
         if (val.length === 0) return
+        if (val === "?" || val === "？") {
+            if (!bar.isVisualText(input.text)) {
+                input.text = "?" + input.text.trimStart()
+            }
+            input.cursorPosition = input.text.length
+            input.forceActiveFocus()
+            return
+        }
         if (val.endsWith("=")) {
             input.text = val
             input.cursorPosition = val.length
+            input.forceActiveFocus()
+            return
+        }
+        if (bar.visualQueryMode) {
+            const parsed = SearchController.parseQuery(val)
+            if (parsed && parsed.scopeRaw && String(parsed.scopeRaw).length > 0) {
+                bar.scopeRaw = String(parsed.scopeRaw)
+                bar.scopeLabel = String(parsed.scopeLabel || "")
+            }
+            const newTerms = (parsed && parsed.terms) ? parsed.terms : []
+            if (newTerms.length > 0) {
+                const list = bar.committedTokens.slice()
+                for (let i = 0; i < newTerms.length; ++i) list.push(newTerms[i])
+                bar.committedTokens = list
+            }
             input.forceActiveFocus()
             return
         }
@@ -162,6 +210,8 @@ Rectangle {
         bar.scopeLabel = ""
         bar.committedTokens = []
         input.text = ""
+        AiMcpController.clearNlSearchBanner()
+        if (LibraryController.similarActive) LibraryController.clearSimilarFilter()
         LibraryController.clearSearchQuery()
     }
 
@@ -184,7 +234,8 @@ Rectangle {
                 }
             } else {
                 bar.lastSmartFolderId = ""
-                if (!LibraryController.searchActive && bar.hasQuery && !input.activeFocus) {
+                if (!LibraryController.searchActive && bar.hasQuery && !input.activeFocus
+                    && !(LibraryController.similarActive && LibraryController.similarMode === "visual-text")) {
                     bar.loadQueryText("")
                 }
             }
@@ -222,9 +273,9 @@ Rectangle {
 
         MIcon {
             Layout.alignment: Qt.AlignVCenter
-            name: "search"
+            name: (bar.visualQueryMode || bar.visualBusy) ? "smart" : "search"
             size: 16
-            color: input.activeFocus ? Theme.accentText : Theme.textMuted
+            color: (bar.visualQueryMode || bar.visualBusy || input.activeFocus) ? Theme.accentText : Theme.textMuted
         }
 
         // 作用域胶囊（A/ 全局库 · ./ 仅当前层 · B/ 白板）
@@ -332,6 +383,10 @@ Rectangle {
                     if (input.preeditText.length > 0) {
                         return
                     }
+                    if (bar.visualQueryMode) {
+                        liveSearchTimer.stop()
+                        return
+                    }
                     if (input.text.endsWith(" ") && !bar.hasUnclosedQuote(input.text.trim())) {
                         bar.commitCurrent(false)
                     } else {
@@ -340,6 +395,9 @@ Rectangle {
                 }
 
                 Keys.onSpacePressed: (event) => {
+                    if (bar.visualQueryMode) {
+                        return
+                    }
                     if (input.preeditText.length === 0
                         && input.text.trim().length > 0
                         && !bar.hasUnclosedQuote(input.text.trim())) {
@@ -349,6 +407,15 @@ Rectangle {
                 }
 
                 Keys.onPressed: (event) => {
+                    if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_V
+                        && LibraryController.libraryOpen
+                        && AiMcpController.clipboardHasImageOrImageFile()) {
+                        event.accepted = true
+                        input.focus = false
+                        AppShellController.requestCanvasFocus()
+                        bar.runClipboardImageSearch()
+                        return
+                    }
                     if (event.key === Qt.Key_Backspace && input.text.length === 0 && input.preeditText.length === 0) {
                         if (bar.committedTokens.length > 0) {
                             const list = bar.committedTokens.slice()
@@ -364,8 +431,12 @@ Rectangle {
                         }
                     } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
                         if (input.preeditText.length === 0) {
-                            bar.commitCurrent(true)
-                            const q = bar.fullQueryText()
+                            if (!bar.visualQueryMode) {
+                                bar.commitCurrent(true)
+                            } else {
+                                liveSearchTimer.stop()
+                            }
+                            const q = bar.fullQueryText().trim()
                             bar.submitted(q)
                             input.focus = false
                             AppShellController.requestCanvasFocus()
@@ -383,7 +454,7 @@ Rectangle {
                 anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter }
                 visible: input.text.length === 0 && input.preeditText.length === 0
                     && bar.committedTokens.length === 0 && bar.scopeRaw.length === 0
-                text: "搜索素材或筛选条件（如 W+2000 C=暖黄 F=PNG）…"
+                text: "搜索素材、筛选（F=PNG C=暖黄），或输入 ?描述画面搜图…"
                 color: Theme.textMuted
                 fontSize: Theme.fontSizeXs
                 fontWeight: Theme.weightRegular
@@ -391,10 +462,31 @@ Rectangle {
             }
         }
 
+        // 视觉搜图提示胶囊
+        Rectangle {
+            Layout.alignment: Qt.AlignVCenter
+            visible: bar.visualQueryMode || bar.visualBusy
+            implicitWidth: Math.ceil(visualModeLbl.implicitWidth) + 10
+            implicitHeight: 20
+            radius: Theme.radiusXs
+            color: Theme.accentSoft
+            border.width: 1
+            border.color: Theme.accentRing
+
+            MText {
+                id: visualModeLbl
+                anchors.centerIn: parent
+                text: bar.visualBusy ? "搜图中…" : "回车搜图"
+                color: Theme.accentText
+                fontSize: Theme.fontSizeXs
+                fontWeight: Theme.weightEmphasis
+            }
+        }
+
         // 快捷键提示胶囊
         Rectangle {
             Layout.alignment: Qt.AlignVCenter
-            visible: !bar.hasQuery && !input.activeFocus
+            visible: !bar.hasQuery && !input.activeFocus && !bar.visualBusy
             implicitWidth: Math.ceil(kbdLbl.implicitWidth) + 10
             implicitHeight: 20
             radius: Theme.radiusXs
@@ -411,9 +503,21 @@ Rectangle {
             }
         }
 
+        // 以图搜图按钮（选择本地图片或粘贴剪贴板图片）
+        MIconButton {
+            id: imageSearchBtn
+            Layout.alignment: Qt.AlignVCenter
+            visible: LibraryController.libraryOpen
+            iconName: "image-search"
+            iconSize: 15
+            buttonSize: 22
+            tooltipText: "以图搜图（选择本地图片或粘贴截图）"
+            onClicked: imageSearchMenu.popup(imageSearchBtn, 0, imageSearchBtn.height + 6)
+        }
+
         MIconButton {
             Layout.alignment: Qt.AlignVCenter
-            visible: bar.hasQuery && LibraryController.libraryOpen && !LibraryController.readOnly
+            visible: bar.hasQuery && !bar.visualQueryMode && LibraryController.libraryOpen && !LibraryController.readOnly
             iconName: "smart"
             tooltipText: "存为智能文件夹"
             buttonSize: 20
@@ -428,5 +532,30 @@ Rectangle {
             buttonSize: 20
             onClicked: bar.clearAll()
         }
+    }
+
+    MContextMenu {
+        id: imageSearchMenu
+        autoFitWidth: true
+
+        MContextMenuItem {
+            text: "选择本地图片搜图…"
+            onTriggered: imageSearchFileDialog.open()
+        }
+        MContextMenuItem {
+            text: "使用剪贴板图片搜图"
+            shortcutHint: "Ctrl+V"
+            onTriggered: bar.runClipboardImageSearch()
+        }
+    }
+
+    FileDialog {
+        id: imageSearchFileDialog
+        title: "选择用于以图搜图的图片"
+        nameFilters: [
+            "图片文件 (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.tif *.tiff *.psd *.psb *.heic *.heif *.avif *.jxl *.dng *.cr2 *.arw *.nef *.hdr *.exr *.tga *.ico *.qoi)",
+            "所有文件 (*)"
+        ]
+        onAccepted: AiMcpController.runImageFileSearch(String(selectedFile), bar.currentOmniFilterText())
     }
 }

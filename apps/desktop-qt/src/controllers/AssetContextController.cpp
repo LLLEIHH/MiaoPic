@@ -82,6 +82,10 @@ void AssetContextController::initialize(EngineController* engineCtrl,
     m_configFilePath = AppPaths::resolveConfigFile(
         customConfigDir, QStringLiteral("config.json"), QStringLiteral("config.json"),
         QStringLiteral(".app-config"), true);
+    m_aiConfigDir =
+        QFileInfo(AppPaths::resolveConfigFile(customConfigDir, QStringLiteral("ai-providers.json"),
+                                              QStringLiteral("ai-providers.json")))
+            .absolutePath();
     if (m_library != nullptr) {
         connect(m_library, &LibraryController::libraryAboutToSwitch, this,
                 &AssetContextController::disconnectPendingBoardSend);

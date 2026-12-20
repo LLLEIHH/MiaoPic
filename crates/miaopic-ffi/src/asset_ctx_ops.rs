@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::clipboard_import::guard_writable_for;
 use crate::error::MiaoFfiResult;
-use crate::ffi_util::{core_result_json, parse_req, rw_json_op};
+use crate::ffi_util::{core_result_json, json_ok, parse_req, rw_json_op};
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -33,6 +33,7 @@ struct FindSimilarReq {
     asset_id: String,
     max_distance: u32,
     limit: usize,
+    config_dir: Option<String>,
 }
 
 pub(crate) fn assets_rename_sync(db_path: &Path, request_json: &str) -> MiaoFfiResult {
@@ -78,6 +79,34 @@ pub(crate) fn assets_find_similar_sync(db_path: &Path, cache_root: &Path, reques
         Err(e) => return e,
     };
     let persist = guard_writable_for(db_path).is_none();
+    if let Some(cfg_dir) = req
+        .config_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let store = miaopic_ai::AiConfigStore::in_dir(Path::new(cfg_dir));
+        let eff_limit = if req.limit == 0 { 60 } else { req.limit };
+        if let Ok(Some(vrep)) = miaopic_ai::find_similar_visual_for_asset(
+            &store,
+            db_path,
+            !persist,
+            &req.asset_id,
+            eff_limit,
+        ) {
+            if !vrep.asset_ids.is_empty() {
+                return json_ok(&json!({
+                    "targetId": vrep.target_id,
+                    "targetName": vrep.target_name,
+                    "count": vrep.asset_ids.len(),
+                    "assetIds": vrep.asset_ids,
+                    "mode": "visual",
+                    "engine": vrep.engine,
+                    "modelKey": vrep.model_key,
+                }));
+            }
+        }
+    }
     let res = asset_similar::find_similar_assets_pooled(
         db_path,
         cache_root,
@@ -92,6 +121,9 @@ pub(crate) fn assets_find_similar_sync(db_path: &Path, cache_root: &Path, reques
             "targetName": rep.target_name,
             "count": rep.asset_ids.len(),
             "assetIds": rep.asset_ids,
+            "mode": "dhash",
+            "engine": "dhash64",
+            "modelKey": "",
         })
     }))
 }

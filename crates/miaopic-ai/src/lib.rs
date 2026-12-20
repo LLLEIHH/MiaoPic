@@ -29,9 +29,11 @@ pub use config::{
     MCP_TOKEN_SECRET_KEY,
 };
 pub use embedding::{
-    build_semantic_index_batch, build_visual_index_batch, embed_text, hybrid_semantic_search,
-    run_local_ocr_batch, search_by_crop, CropSearchHitCard, CropVisualSearchResult,
-    LocalOcrBatchReport, SemanticBuildReport,
+    build_semantic_index_batch, build_visual_index_batch, embed_text,
+    find_similar_visual_for_asset, hybrid_semantic_search, hybrid_semantic_search_detailed,
+    run_local_ocr_batch, search_by_crop, search_by_image_bytes, search_by_image_path,
+    CropSearchHitCard, CropVisualSearchResult, HybridSearchOutput, ImageVisualSearchResult,
+    LocalOcrBatchReport, SemanticBuildReport, VisualSimilarReport,
 };
 pub use http::{download_to_file, send_request, HttpRequest, HttpResponse};
 pub use image_gen::{

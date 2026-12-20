@@ -40,7 +40,12 @@ Item {
             const bn = BoardController.boardName === "新建情绪板" ? "新建白板" : BoardController.boardName
             return bn.length > 0 ? ("白板 · " + bn) : "自由白板"
         }
-        if (LibraryController.similarActive) return "相似图"
+        if (LibraryController.similarActive) {
+            if (LibraryController.similarMode === "visual-text") return "视觉搜图"
+            if (LibraryController.similarMode === "visual-image") return "以图搜图"
+            if (LibraryController.similarMode === "visual-similar") return "视觉相似图"
+            return "相似图"
+        }
         if (LibraryController.searchActive && LibraryController.activeSection !== "smart") return "检索结果"
         if (hudRoot.sectionLabels[LibraryController.activeSection]) return hudRoot.sectionLabels[LibraryController.activeSection]
         if (LibraryController.activeSection === "folder") {
@@ -57,6 +62,8 @@ Item {
     function blurOmniBar(): void { omniBar.blurInput() }
     function applyOmniHint(insertText: string): void { omniBar.applyHint(insertText) }
     function clearOmniBar(): void { omniBar.clearAll() }
+    function openImageSearchPicker(): void { omniBar.openImageSearchPicker() }
+    function runClipboardImageSearch(): void { omniBar.runClipboardImageSearch() }
 
     function syncHitTestRegions(): void {
         if (!hudRoot.windowRoot) return

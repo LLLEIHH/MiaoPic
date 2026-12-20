@@ -17,6 +17,8 @@ Item {
 
     signal hintChosen(string insertText)
     signal saveSmartFolderRequested(string queryText)
+    signal requestImageFileSearch()
+    signal requestClipboardImageSearch()
 
     readonly property var hints: SearchController.suggestHints(popoverRoot.pendingText)
 
@@ -196,21 +198,39 @@ Item {
 
         Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.borderDivider }
 
-        // 底栏提示：空格提交胶囊 · 双引号强制纯文本 · 存为智能文件夹
+        // 底栏提示：空格提交胶囊 · ?回车视觉搜图 · 框内 Ctrl+V 粘贴图片搜图
         RowLayout {
             Layout.fillWidth: true
-            spacing: 8
+            spacing: 6
 
             MText {
                 Layout.fillWidth: true
-                text: "空格确认 · Backspace 回退 · \"...\" 精确匹配"
+                text: "空格确认 · ?回车视觉搜图 · 框内 Ctrl+V 粘贴图片搜图"
                 color: Theme.textMuted
                 fontSize: Theme.fontSizeXs
                 elideRight: true
             }
 
             MButton {
-                visible: popoverRoot.fullQuery.trim().length > 0 && LibraryController.libraryOpen && !LibraryController.readOnly
+                visible: LibraryController.libraryOpen
+                text: "以图搜图…"
+                compact: true
+                variant: "ghost"
+                onClicked: popoverRoot.requestImageFileSearch()
+            }
+
+            MButton {
+                visible: LibraryController.libraryOpen
+                text: "粘贴图片搜图"
+                compact: true
+                variant: "ghost"
+                onClicked: popoverRoot.requestClipboardImageSearch()
+            }
+
+            MButton {
+                visible: popoverRoot.fullQuery.trim().length > 0
+                    && !/(?:^|\s)[?？]/.test(popoverRoot.fullQuery)
+                    && LibraryController.libraryOpen && !LibraryController.readOnly
                 text: "✦ 存为智能文件夹"
                 compact: true
                 variant: "primary"

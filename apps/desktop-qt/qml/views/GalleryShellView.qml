@@ -153,7 +153,15 @@ Item {
             ? (" · 已加载前 " + LibraryController.currentAssetCount + " / 共 " + LibraryController.snapshotMatchedTotal + " 项（全选仅覆盖已加载项）")
             : ""
         if (LibraryController.activeSection === "trash") return "回收站（" + LibraryController.countTrashed + " 项）· 选中后可恢复或永久删除" + truncTip
-        if (LibraryController.similarActive) return "相似图 · 参照「" + LibraryController.similarLabel + "」· " + LibraryController.currentAssetCount + " 项" + truncTip
+        if (LibraryController.similarActive) {
+            if (LibraryController.similarMode === "visual-text")
+                return "视觉搜图 · " + LibraryController.similarLabel + " · " + LibraryController.currentAssetCount + " 项" + truncTip
+            if (LibraryController.similarMode === "visual-image")
+                return "以图搜图 · " + LibraryController.similarLabel + " · " + LibraryController.currentAssetCount + " 项" + truncTip
+            if (LibraryController.similarMode === "visual-similar")
+                return "视觉相似图 · 参照「" + LibraryController.similarLabel + "」· " + LibraryController.currentAssetCount + " 项" + truncTip
+            return "相似图 · 参照「" + LibraryController.similarLabel + "」· " + LibraryController.currentAssetCount + " 项" + truncTip
+        }
         if (LibraryController.searchActive) {
             if (LibraryController.searchError.length > 0) return "搜索语法错误：" + LibraryController.searchError
             const scope = LibraryController.searchScopeLabel.length > 0 ? LibraryController.searchScopeLabel : "当前范围"
@@ -339,7 +347,16 @@ Item {
                     onClicked: LibraryController.loadMoreAssets()
                 }
                 MButton { visible: LibraryController.searchActive && LibraryController.activeSection !== "smart" && LibraryController.searchError.length === 0 && !LibraryController.readOnly; text: "✦ 存为智能集合"; compact: true; variant: "ghost"; onClicked: galleryRoot.requestSaveSmartFolder(LibraryController.activeSearchQuery) }
-                MButton { visible: LibraryController.similarActive; text: "清除相似图"; compact: true; variant: "ghost"; onClicked: LibraryController.clearSimilarFilter() }
+                MButton {
+                    visible: LibraryController.similarActive
+                    text: LibraryController.similarMode === "visual-text" ? "清除视觉搜图"
+                        : (LibraryController.similarMode === "visual-image" ? "清除以图搜图" : "清除相似图")
+                    compact: true; variant: "ghost"
+                    onClicked: {
+                        if (LibraryController.similarMode === "visual-text") galleryRoot.requestClearSearch()
+                        else LibraryController.clearSimilarFilter()
+                    }
+                }
                 MButton { visible: LibraryController.searchActive; text: "清除检索"; compact: true; variant: "ghost"; onClicked: galleryRoot.requestClearSearch() }
                 MButton { visible: !LibraryController.searchActive && LibraryController.minRating > 0; text: "清除星级"; compact: true; variant: "ghost"; onClicked: LibraryController.setMinRating(0) }
                 MButton { visible: !LibraryController.searchActive && LibraryController.activeTagIds.length > 0; text: "清空标签"; compact: true; variant: "ghost"; onClicked: LibraryController.clearTagFilters() }

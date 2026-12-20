@@ -222,7 +222,7 @@ pub(crate) fn library_snapshot_sync(db_path: &Path, query_json: &str) -> MiaoFfi
                 if !req.asset_ids.is_empty() {
                     let ordered = query::query_assets_by_ids(conn, &req.asset_ids)?;
                     let n = ordered.len() as i64;
-                    (ordered, Some(n), Some(n), Some("similar".to_string()), Some("pHash 相似图".to_string()), Vec::new(), None)
+                    (ordered, Some(n), Some(n), Some("similar".to_string()), Some("视觉/相似结果".to_string()), Vec::new(), None)
                 } else if let Some(sf_id) = smart_id {
                     let (a, st, sc, sl, si, se) =
                         search_ops::run_snapshot_smart_folder(db, sf_id, limit, req.offset)?;

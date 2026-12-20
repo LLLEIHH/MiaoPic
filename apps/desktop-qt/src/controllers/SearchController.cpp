@@ -140,6 +140,7 @@ QVariantList SearchController::suggestHints(const QString& pendingToken) const {
         const char* colorHex;
     };
     static constexpr HintDef kDefaults[] = {
+        {"?", "视觉搜图", "用中/英文描述画面搜图（如 ?雨夜霓虹街头，按回车搜索）", ""},
         {"A/", "域", "搜索整个素材库", ""},
         {"./", "域", "仅搜索当前文件夹（不含子文件夹）", ""},
         {"W+2000", "宽", "宽度大于 2000px（可用 W= / W- / 区间）", ""},
@@ -156,9 +157,12 @@ QVariantList SearchController::suggestHints(const QString& pendingToken) const {
         {"SRC=ai", "溯源", "按版权来源筛选（ai / commercial / ref / unknown）", ""},
         {"OCR=", "图内字", "检索海报/UI 截图中的 OCR 文字", ""},
     };
+    const bool isVisualPrefix =
+        trimmed.startsWith(QLatin1Char('?')) || trimmed.startsWith(QChar(0xFF1F));
     for (const auto& h : kDefaults) {
         const QString ins = QString::fromUtf8(h.insertText);
-        if (trimmed.isEmpty() || ins.toUpper().startsWith(upper)) {
+        const bool matchVisual = isVisualPrefix && ins == QStringLiteral("?");
+        if (trimmed.isEmpty() || matchVisual || ins.toUpper().startsWith(upper)) {
             push(ins, QString::fromUtf8(h.badge), QString::fromUtf8(h.desc),
                  QString::fromLatin1(h.colorHex));
             if (out.size() >= 8) break;

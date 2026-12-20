@@ -289,13 +289,53 @@ Window {
                 property real inspectorTransitionStart: 0
                 property real inspectorTransitionEnd: 0
                 property bool inspectorAnimCancelled: false
+                // 仅当右侧固定模式且预留宽度已与开关状态对齐时，才由 inspectorReservedWidth 逐帧同步驱动检查器滑入/滑出；
+                // 悬浮模式、灯箱态、以及已打开状态下切换固定/取消固定期间保持 false，让 FloatingInspector 使用独立平滑动画且绝不跳出屏幕
+                property bool inspectorSlideSynced: false
                 readonly property real inspectorTransitionProgress: {
                     const span = inspectorTransitionEnd - inspectorTransitionStart
                     if (!inspectorWidthAnim.running || Math.abs(span) < 0.5) return 1.0
                     return Math.max(0.0, Math.min(1.0, (inspectorReservedWidth - inspectorTransitionStart) / span))
                 }
 
-                Component.onCompleted: canvasArea.inspectorReservedWidth = canvasArea.inspectorTargetReservedWidth
+                function syncInspectorSlideMode(): void {
+                    if (!AppShellController.inspectorPinned || lightbox.open || lightbox.closing) {
+                        canvasArea.inspectorSlideSynced = false
+                        return
+                    }
+                    const aligned = AppShellController.inspectorOpen
+                        ? Math.abs(canvasArea.inspectorReservedWidth - canvasArea.inspectorFullReservedWidth) < 0.5
+                        : canvasArea.inspectorReservedWidth < 0.5
+                    if (aligned) canvasArea.inspectorSlideSynced = true
+                }
+
+                Component.onCompleted: {
+                    canvasArea.inspectorReservedWidth = canvasArea.inspectorTargetReservedWidth
+                    canvasArea.syncInspectorSlideMode()
+                }
+
+                Connections {
+                    target: AppShellController
+                    function onInspectorPinnedChanged(): void {
+                        if (!AppShellController.inspectorPinned) {
+                            canvasArea.inspectorSlideSynced = false
+                        } else {
+                            canvasArea.syncInspectorSlideMode()
+                        }
+                    }
+                }
+
+                Connections {
+                    target: lightbox
+                    function onOpenChanged(): void {
+                        if (lightbox.open) canvasArea.inspectorSlideSynced = false
+                        else if (!lightbox.closing) canvasArea.syncInspectorSlideMode()
+                    }
+                    function onClosingChanged(): void {
+                        if (lightbox.closing) canvasArea.inspectorSlideSynced = false
+                        else if (!lightbox.open) canvasArea.syncInspectorSlideMode()
+                    }
+                }
 
                 NumberAnimation {
                     id: inspectorWidthAnim
@@ -303,7 +343,10 @@ Window {
                     property: "inspectorReservedWidth"
                     duration: Theme.animNormal
                     easing.type: Easing.OutCubic
-                    onFinished: if (!canvasArea.inspectorAnimCancelled) galleryView.finishInspectorTransition()
+                    onFinished: if (!canvasArea.inspectorAnimCancelled) {
+                        galleryView.finishInspectorTransition()
+                        canvasArea.syncInspectorSlideMode()
+                    }
                 }
 
                 onInspectorTargetReservedWidthChanged: {
@@ -314,6 +357,7 @@ Window {
                         canvasArea.inspectorAnimCancelled = false
                         canvasArea.inspectorReservedWidth = targetW
                         galleryView.finishInspectorTransition()
+                        canvasArea.syncInspectorSlideMode()
                         return
                     }
                     canvasArea.inspectorAnimCancelled = true
@@ -394,7 +438,7 @@ Window {
                     scrollThrottled: canvasArea.hudScrollThrottled
                     windowRoot: shellRoot
                     onOmniSubmitted: (q) => {
-                        if (q.length > 0 && (q.charAt(0) === "?" || q.charAt(0) === "？")) {
+                        if (q.length > 0 && /(?:^|\s)[?？]/.test(q)) {
                             AppShellController.activePage = "gallery"
                             AiMcpController.runNlSearch(q)
                         } else if (q.length > 0) {
@@ -670,9 +714,11 @@ Window {
             active: root.inspectorLoaderWarm || AppShellController.inspectorOpen
             sourceComponent: Component {
                 FloatingInspector {
+                    objectName: "floatingInspectorPanel"
                     anchors { top: parent.top; bottom: parent.bottom; right: parent.right }
-                    externalReveal: lightbox.open ? -1
-                        : Math.max(0.0, Math.min(1.0, canvasArea.inspectorReservedWidth / Math.max(1, canvasArea.inspectorFullReservedWidth)))
+                    externalReveal: (canvasArea.inspectorSlideSynced && AppShellController.inspectorPinned && !lightbox.open && !lightbox.closing)
+                        ? Math.max(0.0, Math.min(1.0, canvasArea.inspectorReservedWidth / Math.max(1, canvasArea.inspectorFullReservedWidth)))
+                        : -1
                     externalSlideDistance: canvasArea.inspectorFullReservedWidth
                     selectedCount: lightbox.open ? 1 : galleryView.selectedCount
                     previewImageUrl: lightbox.open ? lightbox.currentThumbUrl : galleryView.selectedCardImage
@@ -701,6 +747,8 @@ Window {
                     fullQuery: topSearchHud.omniFullQuery
                     onHintChosen: (ins) => topSearchHud.applyOmniHint(ins)
                     onSaveSmartFolderRequested: (q) => { topSearchHud.blurOmniBar(); modalsHost.openFolderAction("createSmartFolder", "", "", q) }
+                    onRequestImageFileSearch: { topSearchHud.blurOmniBar(); topSearchHud.openImageSearchPicker() }
+                    onRequestClipboardImageSearch: { topSearchHud.blurOmniBar(); topSearchHud.runClipboardImageSearch() }
                 }
             }
         }

@@ -572,6 +572,7 @@ void AiMcpController::resetLibraryScopedState() {
     m_cropSearching = false;
     m_cropSearchHits.clear();
     m_cropSearchTotalIndexed = 0;
+    m_imageSearching = false;
     m_vectorStats.clear();
     m_pendingProposals.clear();
     m_pendingProposalCount = 0;
@@ -597,6 +598,7 @@ void AiMcpController::resetLibraryScopedState() {
     emit aiMetaRescanChanged();
     emit localAiStateChanged();
     emit cropSearchChanged();
+    emit imageSearchChanged();
     emit proposalsChanged();
     emit suggestedTagsChanged();
     emit cullingChanged();

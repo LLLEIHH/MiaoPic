@@ -322,7 +322,9 @@ void AiMcpController::runNlSearch(const QString& naturalQuery) {
     const QByteArray dirUtf8 = m_configDir.toUtf8();
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray qUtf8 = clean.toUtf8();
-    const QByteArray fidUtf8 = m_library->activeFolderId().toUtf8();
+    const QByteArray fidUtf8 = (m_library->activeSection() == QStringLiteral("folder"))
+                                   ? m_library->activeFolderId().toUtf8()
+                                   : QByteArray();
 
     dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_nl_search_async,
@@ -338,18 +340,53 @@ void AiMcpController::runNlSearch(const QString& naturalQuery) {
             m_lastNlSearch = obj.toVariantMap();
             emit nlSearchChanged();
 
+            const QStringList ids =
+                JsonUtil::toStringList(obj.value(QStringLiteral("assetIds")).toArray());
+            const bool usedVisual = obj.value(QStringLiteral("usedVisual")).toBool(false);
+            const bool usedTextVec = obj.value(QStringLiteral("usedTextVec")).toBool(false);
+            const QString notice = obj.value(QStringLiteral("notice")).toString().trimmed();
+            const QString origQuery =
+                obj.value(QStringLiteral("originalQuery")).toString().trimmed();
             const QString omni = obj.value(QStringLiteral("omniQuery")).toString().trimmed();
             const QString sem = obj.value(QStringLiteral("semanticQuery")).toString().trimmed();
+            const QString explanation =
+                obj.value(QStringLiteral("explanation")).toString().trimmed();
+            const int total = obj.value(QStringLiteral("total")).toInt(static_cast<int>(ids.size()));
+
+            if (usedVisual || usedTextVec) {
+                if (!ids.isEmpty()) {
+                    const QString baseLabel = !sem.isEmpty() ? sem : origQuery;
+                    const QString label = !omni.isEmpty()
+                                              ? QStringLiteral("%1（%2）").arg(baseLabel, omni)
+                                              : (!origQuery.isEmpty() ? origQuery : baseLabel);
+                    if (m_shell) m_shell->setActivePage(QStringLiteral("gallery"));
+                    if (m_library) {
+                        m_library->setSimilarFilter(ids, label, QStringLiteral("visual-text"));
+                    }
+                    showToast(QStringLiteral("视觉搜图完成：找到 %1 张匹配素材").arg(ids.size()),
+                              QStringLiteral("ok"));
+                } else {
+                    if (m_library) m_library->clearSimilarFilter();
+                    showToast(!notice.isEmpty()
+                                  ? notice
+                                  : QStringLiteral("未找到与「%1」视觉匹配的素材").arg(origQuery),
+                              QStringLiteral("info"));
+                }
+                return;
+            }
+
             const QString combined = (!omni.isEmpty() && !sem.isEmpty())
                                          ? QStringLiteral("%1 %2").arg(omni, sem)
                                          : (!omni.isEmpty() ? omni : sem);
             if (!combined.isEmpty() && m_library) {
                 m_library->setSearchQuery(combined);
             }
-            showToast(QStringLiteral("AI 检索：%1（命中 %2 项）")
-                          .arg(obj.value(QStringLiteral("explanation")).toString())
-                          .arg(obj.value(QStringLiteral("total")).toInt(0)),
-                      QStringLiteral("ok"));
+            if (!notice.isEmpty()) {
+                showToast(notice, QStringLiteral("info"));
+            } else {
+                showToast(QStringLiteral("检索完成：%1（命中 %2 项）").arg(explanation).arg(total),
+                          QStringLiteral("ok"));
+            }
         },
         dirUtf8.constData(), dbUtf8.constData(), qUtf8.constData(), FfiAsync::cStrOrNull(fidUtf8),
         static_cast<uint32_t>(100));

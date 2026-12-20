@@ -88,6 +88,7 @@ class AiMcpController : public QObject {
     Q_PROPERTY(QVariantList cropSearchHits READ cropSearchHits NOTIFY cropSearchChanged)
     Q_PROPERTY(QString cropSearchEngine READ cropSearchEngine NOTIFY cropSearchChanged)
     Q_PROPERTY(int cropSearchTotalIndexed READ cropSearchTotalIndexed NOTIFY cropSearchChanged)
+    Q_PROPERTY(bool imageSearching READ imageSearching NOTIFY imageSearchChanged)
 
     // E3: 受控词表审核池、近似废片选优工作室与 MCP 先审后改 Diff 预览
     Q_PROPERTY(QString mcpApprovalMode READ mcpApprovalMode NOTIFY configChanged)
@@ -207,6 +208,10 @@ public:
                                          double wNorm, double hNorm,
                                          const QString& omniQuery = QString());
     Q_INVOKABLE void clearCropSearchResults();
+    Q_INVOKABLE void runImageFileSearch(const QString& filePathOrUrl,
+                                        const QString& omniQuery = QString());
+    Q_INVOKABLE void runClipboardImageSearch(const QString& omniQuery = QString());
+    Q_INVOKABLE bool clipboardHasImageOrImageFile() const;
 
     // E3 方法：MCP 审批模式切换、Diff 提案审批、建议新标签池审核与近似废片选优
     Q_INVOKABLE void setMcpApprovalMode(const QString& mode);
@@ -310,6 +315,7 @@ public:
     [[nodiscard]] QVariantList cropSearchHits() const { return m_cropSearchHits; }
     [[nodiscard]] QString cropSearchEngine() const { return m_cropSearchEngine; }
     [[nodiscard]] int cropSearchTotalIndexed() const noexcept { return m_cropSearchTotalIndexed; }
+    [[nodiscard]] bool imageSearching() const noexcept { return m_imageSearching; }
     [[nodiscard]] QString mcpApprovalMode() const;
     [[nodiscard]] QVariantList pendingProposals() const { return m_pendingProposals; }
     [[nodiscard]] int pendingProposalCount() const noexcept { return m_pendingProposalCount; }
@@ -350,6 +356,7 @@ signals:
     void aiMetaRescanChanged();
     void localAiStateChanged();
     void cropSearchChanged();
+    void imageSearchChanged();
     void proposalsChanged();
     void suggestedTagsChanged();
     void cullingChanged();
@@ -458,6 +465,7 @@ private:
     QVariantList m_cropSearchHits;
     QString m_cropSearchEngine;
     int m_cropSearchTotalIndexed = 0;
+    bool m_imageSearching = false;
 
     // E3 状态
     QVariantList m_pendingProposals;

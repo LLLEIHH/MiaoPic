@@ -309,6 +309,7 @@ void LibraryController::selectSection(const QString& section, const QString& fol
     m_nav.smartFolderId.clear();
     m_similarAssetIds.clear();
     m_similarLabel.clear();
+    m_similarMode.clear();
     if (normSec == QStringLiteral("trash")) m_nav.searchQuery.clear();
     if (normSec == QStringLiteral("folder") && !normFolder.isEmpty()) {
         recordRecentFolder(normFolder);

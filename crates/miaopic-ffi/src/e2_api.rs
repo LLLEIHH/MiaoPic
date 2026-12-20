@@ -160,6 +160,84 @@ pub unsafe extern "C" fn miaopic_e2_crop_visual_search_async(
     })
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_e2_image_path_search_async(
+    handle: *const MiaoEngineHandle,
+    request_id: u64,
+    config_dir: *const c_char,
+    db_path: *const c_char,
+    image_path: *const c_char,
+    omni_query: *const c_char,
+    folder_id: *const c_char,
+    limit: u32,
+    callback: MiaoFfiAsyncCallback,
+    user_data: *mut c_void,
+) -> MiaoFfiResult {
+    ffi_try(|| {
+        let dir = req_path(config_dir, "config_dir")?;
+        let db = req_path(db_path, "db_path")?;
+        let img_path = req_path(image_path, "image_path")?;
+        let omni = opt_cstr(omni_query, "omni_query")?;
+        let fid = opt_cstr(folder_id, "folder_id")?;
+        let cap = if limit == 0 { 60 } else { limit.clamp(1, 200) as usize };
+        Ok(dispatch_blocking_async(handle, request_id, callback, user_data, move || {
+            e2_ops::e2_image_path_search_sync(
+                &dir,
+                &db,
+                &img_path,
+                omni.as_deref(),
+                fid.as_deref(),
+                cap,
+            )
+        }))
+    })
+}
+
+const MAX_IMAGE_SEARCH_BYTES: usize = 64 * 1024 * 1024;
+
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_e2_image_bytes_search_async(
+    handle: *const MiaoEngineHandle,
+    request_id: u64,
+    config_dir: *const c_char,
+    db_path: *const c_char,
+    image_ptr: *const u8,
+    image_len: usize,
+    source_label: *const c_char,
+    omni_query: *const c_char,
+    folder_id: *const c_char,
+    limit: u32,
+    callback: MiaoFfiAsyncCallback,
+    user_data: *mut c_void,
+) -> MiaoFfiResult {
+    ffi_try(|| {
+        let dir = req_path(config_dir, "config_dir")?;
+        let db = req_path(db_path, "db_path")?;
+        if image_ptr.is_null() || image_len == 0 || image_len > MAX_IMAGE_SEARCH_BYTES {
+            return Err(MiaoFfiResult::err(
+                crate::error::MiaoFfiErrorCode::InvalidArgs,
+                "以图搜图图片字节无效或超过 64MB 限制",
+            ));
+        }
+        let bytes = std::slice::from_raw_parts(image_ptr, image_len).to_vec();
+        let label = opt_cstr(source_label, "source_label")?.unwrap_or_else(|| "剪贴板图片".into());
+        let omni = opt_cstr(omni_query, "omni_query")?;
+        let fid = opt_cstr(folder_id, "folder_id")?;
+        let cap = if limit == 0 { 60 } else { limit.clamp(1, 200) as usize };
+        Ok(dispatch_blocking_async(handle, request_id, callback, user_data, move || {
+            e2_ops::e2_image_bytes_search_sync(
+                &dir,
+                &db,
+                &bytes,
+                &label,
+                omni.as_deref(),
+                fid.as_deref(),
+                cap,
+            )
+        }))
+    })
+}
+
 /// 供轻量化 `miaopic-ai-worker.exe` 启动器动态加载执行的本地推理 Sidecar 入口
 /// （复用 `miaopic_ffi.dll` 内核，避免安装包重复静态链接整套 `miaopic-core`）。
 /// cbindgen:ignore

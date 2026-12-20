@@ -725,6 +725,30 @@ struct MiaoFfiResult miaopic_e2_crop_visual_search_async(const struct MiaoEngine
                                                          MiaoFfiAsyncCallback callback,
                                                          void *user_data);
 
+struct MiaoFfiResult miaopic_e2_image_path_search_async(const struct MiaoEngineHandle *handle,
+                                                        uint64_t request_id,
+                                                        const char *config_dir,
+                                                        const char *db_path,
+                                                        const char *image_path,
+                                                        const char *omni_query,
+                                                        const char *folder_id,
+                                                        uint32_t limit,
+                                                        MiaoFfiAsyncCallback callback,
+                                                        void *user_data);
+
+struct MiaoFfiResult miaopic_e2_image_bytes_search_async(const struct MiaoEngineHandle *handle,
+                                                         uint64_t request_id,
+                                                         const char *config_dir,
+                                                         const char *db_path,
+                                                         const uint8_t *image_ptr,
+                                                         uintptr_t image_len,
+                                                         const char *source_label,
+                                                         const char *omni_query,
+                                                         const char *folder_id,
+                                                         uint32_t limit,
+                                                         MiaoFfiAsyncCallback callback,
+                                                         void *user_data);
+
 struct MiaoFfiResult miaopic_e3_list_proposals_async(const struct MiaoEngineHandle *handle,
                                                      uint64_t request_id,
                                                      const char *db_path,

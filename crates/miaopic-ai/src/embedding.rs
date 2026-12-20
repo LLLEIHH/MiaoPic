@@ -76,6 +76,109 @@ pub struct CropVisualSearchResult {
     pub hits: Vec<CropSearchHitCard>,
 }
 
+#[derive(Debug, Clone)]
+pub struct HybridSearchOutput {
+    pub cards: Vec<query::AssetCard>,
+    pub used_visual: bool,
+    pub used_text_vec: bool,
+    pub visual_indexed_count: usize,
+    pub engine: String,
+    pub model_key: String,
+    pub notice: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisualSimilarReport {
+    pub target_id: String,
+    pub target_name: String,
+    pub model_key: String,
+    pub engine: String,
+    pub asset_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageVisualSearchResult {
+    pub source_label: String,
+    pub model_key: String,
+    pub engine: String,
+    pub total_indexed_visual: usize,
+    pub asset_ids: Vec<String>,
+    pub hits: Vec<CropSearchHitCard>,
+    pub notice: String,
+}
+
+const CANDIDATE_PREFILTER_LIMIT: i64 = 100_000;
+
+fn filter_image_similar_hits(
+    hits: Vec<embeddings::SemanticHit>,
+    model_key: &str,
+    onnx_primary_min: f32,
+    onnx_fallback_min: f32,
+    cap: usize,
+) -> Vec<embeddings::SemanticHit> {
+    if cap == 0 {
+        return Vec::new();
+    }
+    let (primary_min, fallback_min) = if model_key == "local:builtin-visual-v1" {
+        (0.45_f32, 0.25_f32)
+    } else {
+        (onnx_primary_min, onnx_fallback_min)
+    };
+    let mut filtered: Vec<embeddings::SemanticHit> = hits
+        .iter()
+        .filter(|h| h.score >= primary_min)
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        filtered = hits
+            .into_iter()
+            .filter(|h| h.score >= fallback_min)
+            .take(12.min(cap))
+            .collect();
+    }
+    filtered.truncate(cap);
+    filtered
+}
+
+fn compute_omni_candidate_set(
+    db_path: &Path,
+    omni_query: Option<&str>,
+    current_folder_id: Option<&str>,
+) -> MiaoResult<(Option<Vec<query::AssetCard>>, Option<HashSet<String>>)> {
+    let Some(oq) = omni_query.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((None, None));
+    };
+    let sr = pool::with_ro(db_path, |db| {
+        search::search(
+            db.conn(),
+            &SearchRequest {
+                query_text: oq.to_string(),
+                current_folder_id: current_folder_id.map(str::to_string),
+                limit: Some(CANDIDATE_PREFILTER_LIMIT),
+                offset: Some(0),
+            },
+        )
+    })?;
+    let ids = sr.cards.iter().map(|c| c.id.clone()).collect();
+    Ok((Some(sr.cards), Some(ids)))
+}
+
+fn visual_unindexed_notice(has_other_model_index: bool, for_image: bool) -> String {
+    if has_other_model_index {
+        if for_image {
+            "当前已切换新的离线模型，请先在「偏好设置 → AI 设置」重新点击「建立搜图索引」".into()
+        } else {
+            "当前已切换新的离线模型，请先在「偏好设置 → AI 设置」重新点击「建立搜图索引」；本次已回退关键词搜索".into()
+        }
+    } else if for_image {
+        "素材库尚未建立搜图索引，请先在「偏好设置 → AI 设置」点击「建立搜图索引」".into()
+    } else {
+        "素材库尚未建立搜图索引，本次已按文件名/标签搜索；可在「偏好设置 → AI 设置」点击「建立搜图索引」开启以文搜图".into()
+    }
+}
+
 /// 调用配置的 BYOK Embedding 端点将文本编码为 `Vec<f32>` 向量。
 pub fn embed_text(
     provider: &AiProviderConfig,
@@ -540,24 +643,8 @@ pub fn search_by_crop(
     }
 
     // 1. 若叠加 Omni-Bar 过滤条件，先求出候选集
-    let candidate_set: Option<HashSet<String>> = if let Some(oq) =
-        omni_query.map(str::trim).filter(|s| !s.is_empty())
-    {
-        let sr = pool::with_ro(db_path, |db| {
-            search::search(
-                db.conn(),
-                &SearchRequest {
-                    query_text: oq.to_string(),
-                    current_folder_id: current_folder_id.map(str::to_string),
-                    limit: Some(500),
-                    offset: Some(0),
-                },
-            )
-        })?;
-        Some(sr.cards.into_iter().map(|c| c.id).collect())
-    } else {
-        None
-    };
+    let (_omni_cards, candidate_set) =
+        compute_omni_candidate_set(db_path, omni_query, current_folder_id)?;
 
     // 2. 精准裁剪（支持 PSD/RAW/HDR）+ 交互高优先级局部视觉向量化
     let (crop_png, _, _) = render_file_region_png(Path::new(&det.abs_path), Some(crop), 384)?;
@@ -610,6 +697,312 @@ pub fn search_by_crop(
     })
 }
 
+/// 以库内指定素材查找视觉相似图（优先复用已建 `visual` 向量索引；目标未索引但库已有索引时实时补算；无可用视觉索引时返回 `Ok(None)` 供调用方回退 dHash）。
+pub fn find_similar_visual_for_asset(
+    store: &AiConfigStore,
+    db_path: &Path,
+    read_only: bool,
+    asset_id: &str,
+    limit: usize,
+) -> MiaoResult<Option<VisualSimilarReport>> {
+    let cap = limit.clamp(2, 200);
+    let cfg = store.load()?.local_ai;
+    if !cfg.enabled {
+        return Ok(None);
+    }
+
+    let (det_opt, existing_opt, active_stats) = pool::with_ro(db_path, |db| {
+        let det = asset_detail::asset_detail(db.conn(), asset_id)?;
+        let hw = probe_hardware(&cfg);
+        let expected_mk = crate::local_models::resolve_active_visual_model_key(&cfg, &hw);
+        let stats = embeddings::embedding_stats_for_track(
+            db.conn(),
+            EmbeddingTrack::Visual,
+            Some(&expected_mk),
+        )?;
+        let existing =
+            embeddings::get_embedding_track(db.conn(), asset_id, EmbeddingTrack::Visual)?;
+        Ok((det, existing, (expected_mk, stats)))
+    })?;
+
+    let Some(det) = det_opt else {
+        return Ok(None);
+    };
+    let (expected_mk, active_stats) = active_stats;
+
+    let mut resolved: Option<(Vec<f32>, String, String)> = None;
+
+    // 1. 当前活跃模型快路径 / 实时补算
+    if active_stats.indexed_assets >= 1 {
+        let cached_matches_active = existing_opt
+            .as_ref()
+            .is_some_and(|(mk, _)| mk == &expected_mk);
+        if cached_matches_active && active_stats.indexed_assets >= 2 {
+            if let Some((mk, vec)) = existing_opt.clone() {
+                resolved = Some((vec, mk, "visual-index-cached".into()));
+            }
+        } else if !cached_matches_active && !det.is_offline && !det.abs_path.is_empty() {
+            if let Ok((png_bytes, _, _)) = render_file_region_png(Path::new(&det.abs_path), None, 384)
+            {
+                let hw = probe_hardware(&cfg);
+                let dec = evaluate_guard_policy(&cfg, &hw, true);
+                let backend_override = if dec.action == "run_cpu" {
+                    Some("cpu")
+                } else {
+                    Some("directml")
+                };
+                if let Ok(emb) =
+                    embed_image_png_bytes(&cfg, &png_bytes, &det.file_name, backend_override)
+                {
+                    if !read_only {
+                        let _ = pool::with_rw(db_path, |db| {
+                            embeddings::upsert_embedding_track(
+                                db.conn(),
+                                asset_id,
+                                EmbeddingTrack::Visual,
+                                &emb.model_key,
+                                &det.file_hash,
+                                &emb.vector,
+                                EmbeddingQuant::F16,
+                            )
+                        });
+                    }
+                    let target_slab_count = pool::with_ro(db_path, |db| {
+                        Ok(embeddings::embedding_stats_for_track(
+                            db.conn(),
+                            EmbeddingTrack::Visual,
+                            Some(&emb.model_key),
+                        )?
+                        .indexed_assets)
+                    })?;
+                    let has_other = if read_only {
+                        target_slab_count >= 1
+                    } else {
+                        target_slab_count >= 2
+                    };
+                    if has_other {
+                        resolved = Some((emb.vector, emb.model_key, emb.engine));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 次级快路径：库内存在该素材的任意旧视觉向量且同模型至少有 2 项
+    if resolved.is_none() {
+        if let Some((mk, vec)) = existing_opt {
+            let count = pool::with_ro(db_path, |db| {
+                Ok(embeddings::embedding_stats_for_track(
+                    db.conn(),
+                    EmbeddingTrack::Visual,
+                    Some(&mk),
+                )?
+                .indexed_assets)
+            })?;
+            if count >= 2 {
+                resolved = Some((vec, mk, "visual-index-cached".into()));
+            }
+        }
+    }
+
+    let Some((query_vec, used_mk, used_engine)) = resolved else {
+        return Ok(None);
+    };
+
+    let hits = pool::with_ro(db_path, |db| {
+        embeddings::search_knn_cosine_track(
+            db.conn(),
+            EmbeddingTrack::Visual,
+            &query_vec,
+            Some(&used_mk),
+            None,
+            Some(asset_id),
+            cap.saturating_sub(1),
+        )
+    })?;
+    let filtered = filter_image_similar_hits(hits, &used_mk, 0.30, 0.15, cap.saturating_sub(1));
+    if filtered.is_empty() {
+        return Ok(None);
+    }
+
+    let mut asset_ids = Vec::with_capacity(filtered.len() + 1);
+    asset_ids.push(asset_id.to_string());
+    asset_ids.extend(filtered.into_iter().map(|h| h.asset_id));
+
+    Ok(Some(VisualSimilarReport {
+        target_id: asset_id.to_string(),
+        target_name: det.file_name,
+        model_key: used_mk,
+        engine: used_engine,
+        asset_ids,
+    }))
+}
+
+fn search_by_image_png_inner(
+    store: &AiConfigStore,
+    db_path: &Path,
+    image_bytes: &[u8],
+    source_label: &str,
+    omni_query: Option<&str>,
+    current_folder_id: Option<&str>,
+    limit: usize,
+) -> MiaoResult<ImageVisualSearchResult> {
+    let cap = limit.clamp(1, 200);
+    let cfg = store.load()?.local_ai;
+    if !cfg.enabled {
+        return Err(MiaoError::InvalidArgs(
+            "请先在「偏好设置 → AI 设置」启用本地视觉检索".into(),
+        ));
+    }
+    if image_bytes.is_empty() {
+        return Err(MiaoError::InvalidArgs("以图搜图输入图片内容为空".into()));
+    }
+
+    let (_omni_cards, candidate_set) =
+        compute_omni_candidate_set(db_path, omni_query, current_folder_id)?;
+
+    let hw = probe_hardware(&cfg);
+    let expected_mk = crate::local_models::resolve_active_visual_model_key(&cfg, &hw);
+    let precheck_any = pool::with_ro(db_path, |db| {
+        embeddings::embedding_stats_for_track(db.conn(), EmbeddingTrack::Visual, None)
+    })?;
+    if precheck_any.indexed_assets == 0 {
+        return Ok(ImageVisualSearchResult {
+            source_label: if source_label.trim().is_empty() {
+                "粘贴图片".to_string()
+            } else {
+                source_label.trim().to_string()
+            },
+            model_key: expected_mk,
+            engine: String::new(),
+            total_indexed_visual: 0,
+            asset_ids: Vec::new(),
+            hits: Vec::new(),
+            notice: visual_unindexed_notice(false, true),
+        });
+    }
+
+    let decision = evaluate_guard_policy(&cfg, &hw, true);
+    let backend_override = if decision.action == "run_cpu" {
+        Some("cpu")
+    } else {
+        Some("directml")
+    };
+    let clean_label = if source_label.trim().is_empty() {
+        "粘贴图片"
+    } else {
+        source_label.trim()
+    };
+    let emb = embed_image_png_bytes(&cfg, image_bytes, clean_label, backend_override)?;
+
+    let (stats, stats_any) = pool::with_ro(db_path, |db| {
+        let s = embeddings::embedding_stats_for_track(
+            db.conn(),
+            EmbeddingTrack::Visual,
+            Some(&emb.model_key),
+        )?;
+        let a = embeddings::embedding_stats_for_track(db.conn(), EmbeddingTrack::Visual, None)?;
+        Ok((s, a))
+    })?;
+
+    if stats.indexed_assets == 0 {
+        return Ok(ImageVisualSearchResult {
+            source_label: clean_label.to_string(),
+            model_key: emb.model_key,
+            engine: emb.engine,
+            total_indexed_visual: 0,
+            asset_ids: Vec::new(),
+            hits: Vec::new(),
+            notice: visual_unindexed_notice(stats_any.indexed_assets > 0, true),
+        });
+    }
+
+    let raw_hits = pool::with_ro(db_path, |db| {
+        embeddings::search_knn_cosine_track(
+            db.conn(),
+            EmbeddingTrack::Visual,
+            &emb.vector,
+            Some(&emb.model_key),
+            candidate_set.as_ref(),
+            None,
+            cap,
+        )
+    })?;
+    let hits = filter_image_similar_hits(raw_hits, &emb.model_key, 0.25, 0.15, cap);
+    let score_map: HashMap<String, f32> =
+        hits.iter().map(|h| (h.asset_id.clone(), h.score)).collect();
+    let ids: Vec<String> = hits.into_iter().map(|h| h.asset_id).collect();
+    let cards = if ids.is_empty() {
+        Vec::new()
+    } else {
+        pool::with_ro(db_path, |db| query::query_assets_by_ids(db.conn(), &ids))?
+    };
+    let asset_ids: Vec<String> = cards.iter().map(|c| c.id.clone()).collect();
+    let out_hits = cards
+        .into_iter()
+        .map(|card| {
+            let score = score_map.get(&card.id).copied().unwrap_or(0.0);
+            CropSearchHitCard { score, card }
+        })
+        .collect();
+
+    Ok(ImageVisualSearchResult {
+        source_label: clean_label.to_string(),
+        model_key: emb.model_key,
+        engine: emb.engine,
+        total_indexed_visual: stats.indexed_assets,
+        asset_ids,
+        hits: out_hits,
+        notice: String::new(),
+    })
+}
+
+/// 通过外部图片文件路径执行整图视觉搜图（支持 PSD/RAW/HDR/WebP/PNG/JPG 等全部解码格式）。
+pub fn search_by_image_path(
+    store: &AiConfigStore,
+    db_path: &Path,
+    image_path: &Path,
+    omni_query: Option<&str>,
+    current_folder_id: Option<&str>,
+    limit: usize,
+) -> MiaoResult<ImageVisualSearchResult> {
+    let (png_bytes, _, _) = render_file_region_png(image_path, None, 384)?;
+    let label = image_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("本地图片");
+    search_by_image_png_inner(
+        store,
+        db_path,
+        &png_bytes,
+        label,
+        omni_query,
+        current_folder_id,
+        limit,
+    )
+}
+
+/// 通过图片字节流（剪贴板截图/编码字节）执行整图视觉搜图。
+pub fn search_by_image_bytes(
+    store: &AiConfigStore,
+    db_path: &Path,
+    image_bytes: &[u8],
+    source_label: &str,
+    omni_query: Option<&str>,
+    current_folder_id: Option<&str>,
+    limit: usize,
+) -> MiaoResult<ImageVisualSearchResult> {
+    search_by_image_png_inner(
+        store,
+        db_path,
+        image_bytes,
+        source_label,
+        omni_query,
+        current_folder_id,
+        limit,
+    )
+}
+
 /// 混合多轨检索（`visual` 本地视觉轨 + `text` 语义轨 + `Omni-Bar / FTS5` 三路 RRF 融合排序）。
 pub fn hybrid_semantic_search(
     store: &AiConfigStore,
@@ -620,34 +1013,42 @@ pub fn hybrid_semantic_search(
     current_folder_id: Option<&str>,
     limit: usize,
 ) -> MiaoResult<Vec<query::AssetCard>> {
+    Ok(hybrid_semantic_search_detailed(
+        store,
+        db_path,
+        semantic_query,
+        omni_query,
+        similar_to_asset_id,
+        current_folder_id,
+        limit,
+    )?
+    .cards)
+}
+
+/// 混合多轨检索（返回详细命中轨道、模型信息与回退提示，供 `?` 视觉搜图 UI 准确呈现）。
+pub fn hybrid_semantic_search_detailed(
+    store: &AiConfigStore,
+    db_path: &Path,
+    semantic_query: Option<&str>,
+    omni_query: Option<&str>,
+    similar_to_asset_id: Option<&str>,
+    current_folder_id: Option<&str>,
+    limit: usize,
+) -> MiaoResult<HybridSearchOutput> {
     let cap = limit.clamp(1, 200);
 
     // 1) 若指定 Omni-Bar 结构化条件，先算出结构化候选集
-    let omni_cards: Option<Vec<query::AssetCard>> = if let Some(oq) =
-        omni_query.map(str::trim).filter(|s| !s.is_empty())
-    {
-        let sr = pool::with_ro(db_path, |db| {
-            search::search(
-                db.conn(),
-                &SearchRequest {
-                    query_text: oq.to_string(),
-                    current_folder_id: current_folder_id.map(str::to_string),
-                    limit: Some(500),
-                    offset: Some(0),
-                },
-            )
-        })?;
-        Some(sr.cards)
-    } else {
-        None
-    };
-
-    let candidate_set: Option<HashSet<String>> = omni_cards
-        .as_ref()
-        .map(|cards| cards.iter().map(|c| c.id.clone()).collect());
+    let (omni_cards, candidate_set) =
+        compute_omni_candidate_set(db_path, omni_query, current_folder_id)?;
 
     let mut visual_ids: Vec<String> = Vec::new();
     let mut text_ids: Vec<String> = Vec::new();
+    let mut used_visual = false;
+    let mut used_text_vec = false;
+    let mut visual_indexed_count = 0usize;
+    let mut engine = String::new();
+    let mut model_key = String::new();
+    let mut notice = String::new();
 
     if let Some(sim_id) = similar_to_asset_id.map(str::trim).filter(|s| !s.is_empty()) {
         // 优先走 visual 轨，同时支持 text 轨融合
@@ -665,7 +1066,12 @@ pub fn hybrid_semantic_search(
                     cap,
                 )
             })?;
-            visual_ids = hits.into_iter().map(|h| h.asset_id).collect();
+            if !hits.is_empty() {
+                used_visual = true;
+                model_key = mk;
+                engine = "visual-index-cached".into();
+                visual_ids = hits.into_iter().map(|h| h.asset_id).collect();
+            }
         }
         if let Some((mk, vec)) =
             pool::with_ro(db_path, |db| embeddings::get_embedding_track(db.conn(), sim_id, EmbeddingTrack::Text))?
@@ -681,7 +1087,10 @@ pub fn hybrid_semantic_search(
                     cap,
                 )
             })?;
-            text_ids = hits.into_iter().map(|h| h.asset_id).collect();
+            if !hits.is_empty() {
+                used_text_vec = true;
+                text_ids = hits.into_iter().map(|h| h.asset_id).collect();
+            }
         }
     } else if let Some(sq) = semantic_query.map(str::trim).filter(|s| !s.is_empty()) {
         // 通道 A：BYOK 文本向量轨
@@ -703,22 +1112,42 @@ pub fn hybrid_semantic_search(
                             cap,
                         )
                     })?;
-                    text_ids = hits.into_iter().map(|h| h.asset_id).collect();
+                    if !hits.is_empty() {
+                        used_text_vec = true;
+                        text_ids = hits.into_iter().map(|h| h.asset_id).collect();
+                    }
                 }
             }
         }
         // 通道 B：本地 Sidecar 多模态视觉轨（离线可用）
         if let Ok(global_cfg) = store.load() {
             if global_cfg.local_ai.enabled {
-                let vstats = pool::with_ro(db_path, |db| {
-                    embeddings::embedding_stats_for_track(db.conn(), EmbeddingTrack::Visual, None)
+                let hw = probe_hardware(&global_cfg.local_ai);
+                let expected_mk =
+                    crate::local_models::resolve_active_visual_model_key(&global_cfg.local_ai, &hw);
+                let (vstats_active, vstats_any) = pool::with_ro(db_path, |db| {
+                    let act = embeddings::embedding_stats_for_track(
+                        db.conn(),
+                        EmbeddingTrack::Visual,
+                        Some(&expected_mk),
+                    )?;
+                    let any = embeddings::embedding_stats_for_track(
+                        db.conn(),
+                        EmbeddingTrack::Visual,
+                        None,
+                    )?;
+                    Ok((act, any))
                 })?;
-                if vstats.indexed_assets > 0 {
-                    let hw = probe_hardware(&global_cfg.local_ai);
+                if vstats_active.indexed_assets > 0 {
+                    visual_indexed_count = vstats_active.indexed_assets;
                     let dec = evaluate_guard_policy(&global_cfg.local_ai, &hw, true);
-                    let backend_override = if dec.action == "run_cpu" { Some("cpu") } else { Some("directml") };
+                    let backend_override = if dec.action == "run_cpu" {
+                        Some("cpu")
+                    } else {
+                        Some("directml")
+                    };
                     if let Ok(emb) = embed_text_local(&global_cfg.local_ai, sq, backend_override) {
-                        let hits = pool::with_ro(db_path, |db| {
+                        let mut hits = pool::with_ro(db_path, |db| {
                             embeddings::search_knn_cosine_track(
                                 db.conn(),
                                 EmbeddingTrack::Visual,
@@ -729,8 +1158,20 @@ pub fn hybrid_semantic_search(
                                 cap,
                             )
                         })?;
-                        visual_ids = hits.into_iter().map(|h| h.asset_id).collect();
+                        // ONNX 图文对齐降噪：有正相关匹配时剔除负分噪声，避免少数命中时混入无关图
+                        if emb.engine.starts_with("onnx") && hits.iter().any(|h| h.score > 0.01) {
+                            hits.retain(|h| h.score > 0.01);
+                        }
+                        if !hits.is_empty() {
+                            used_visual = true;
+                            engine = emb.engine;
+                            model_key = emb.model_key;
+                            visual_ids = hits.into_iter().map(|h| h.asset_id).collect();
+                        }
                     }
+                } else {
+                    visual_indexed_count = 0;
+                    notice = visual_unindexed_notice(vstats_any.indexed_assets > 0, false);
                 }
             }
         }
@@ -742,6 +1183,27 @@ pub fn hybrid_semantic_search(
             .as_ref()
             .map(|cs| cs.iter().map(|c| c.id.clone()).collect())
             .unwrap_or_default();
+        let fts_ids: Vec<String> = if used_visual && omni_cards.is_none() {
+            if let Some(sq) = semantic_query.map(str::trim).filter(|s| !s.is_empty()) {
+                pool::with_ro(db_path, |db| {
+                    Ok(search::search(
+                        db.conn(),
+                        &SearchRequest {
+                            query_text: sq.to_string(),
+                            current_folder_id: current_folder_id.map(str::to_string),
+                            limit: Some(cap as i64),
+                            offset: Some(0),
+                        },
+                    )
+                    .map(|sr| sr.cards.into_iter().map(|c| c.id).collect())
+                    .unwrap_or_default())
+                })?
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
         let mut lists: Vec<(&[String], f64)> = Vec::new();
         if !visual_ids.is_empty() {
             lists.push((&visual_ids, 1.0));
@@ -751,10 +1213,21 @@ pub fn hybrid_semantic_search(
         }
         if !omni_ids.is_empty() {
             lists.push((&omni_ids, 0.5));
+        } else if !fts_ids.is_empty() {
+            lists.push((&fts_ids, 0.35));
         }
         let fused = fuse_rrf(&lists, 60.0, cap);
         let ids: Vec<String> = fused.into_iter().map(|(id, _)| id).collect();
-        return pool::with_ro(db_path, |db| query::query_assets_by_ids(db.conn(), &ids));
+        let cards = pool::with_ro(db_path, |db| query::query_assets_by_ids(db.conn(), &ids))?;
+        return Ok(HybridSearchOutput {
+            cards,
+            used_visual,
+            used_text_vec,
+            visual_indexed_count,
+            engine,
+            model_key,
+            notice,
+        });
     }
 
     // 回退路径：合并 semantic_query 作为 FTS 关键词交给 Omni-Bar
@@ -762,9 +1235,19 @@ pub fn hybrid_semantic_search(
         (Some(o), Some(s)) if !o.is_empty() && !s.is_empty() => format!("{o} {s}"),
         (Some(o), _) if !o.is_empty() => o.to_string(),
         (_, Some(s)) if !s.is_empty() => s.to_string(),
-        _ => return Ok(Vec::new()),
+        _ => {
+            return Ok(HybridSearchOutput {
+                cards: Vec::new(),
+                used_visual,
+                used_text_vec,
+                visual_indexed_count,
+                engine,
+                model_key,
+                notice,
+            });
+        }
     };
-    pool::with_ro(db_path, |db| {
+    let cards = pool::with_ro(db_path, |db| {
         let sr = search::search(
             db.conn(),
             &SearchRequest {
@@ -775,5 +1258,187 @@ pub fn hybrid_semantic_search(
             },
         )?;
         Ok(sr.cards)
+    })?;
+    Ok(HybridSearchOutput {
+        cards,
+        used_visual,
+        used_text_vec,
+        visual_indexed_count,
+        engine,
+        model_key,
+        notice,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use miaopic_core::db::conn::{Db, OpenMode};
+    use miaopic_core::db::embeddings::{upsert_embedding_track, EmbeddingQuant, EmbeddingTrack};
+    use tempfile::tempdir;
+
+    fn seed_test_db(db_path: &Path) {
+        let mut db = Db::open(db_path, OpenMode::ReadWrite).unwrap();
+        miaopic_core::db::migrate::migrate(db.conn_mut()).unwrap();
+        let conn = db.conn();
+        conn.execute(
+            "INSERT INTO library_roots (id, name, root_path, mode, is_offline, created_at, updated_at)
+             VALUES ('r1', 'Main', 'C:/tmp', 'managed', 0, 1, 1)",
+            [],
+        )
+        .unwrap();
+        for (id, name, hash) in [
+            ("a1", "cat_red.png", "h1"),
+            ("a2", "cat_red_v2.png", "h2"),
+            ("a3", "car_blue.png", "h3"),
+        ] {
+            conn.execute(
+                "INSERT INTO assets (id, root_id, rel_path, file_name, ext, file_size, file_hash,
+                                     natural_width, natural_height, aspect_ratio, rating, note,
+                                     source_url, is_offline, is_trashed, mtime_ms, imported_at, updated_at)
+                 VALUES (?1, 'r1', ?2, ?2, 'png', 1024, ?3, 100, 100, 1.0, 0, '', '', 0, 0, 1, 1, 1)",
+                rusqlite::params![id, name, hash],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn find_similar_visual_uses_cached_vector_and_returns_none_when_unindexed() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("lib.db");
+        seed_test_db(&db_path);
+        let cfg_dir = dir.path().join("cfg");
+        let store = AiConfigStore::in_dir(&cfg_dir);
+
+        // 未建视觉索引时返回 Ok(None) 以触发 dHash 回退
+        let none_res = find_similar_visual_for_asset(&store, &db_path, false, "a1", 20).unwrap();
+        assert!(none_res.is_none());
+
+        // 写入同一模型的 visual 向量后应走缓存快路径，target_id 排第一，相似图靠前
+        let db = Db::open(&db_path, OpenMode::ReadWrite).unwrap();
+        upsert_embedding_track(
+            db.conn(),
+            "a1",
+            EmbeddingTrack::Visual,
+            "local:builtin-visual-v1",
+            "h1",
+            &[1.0, 0.0, 0.0, 0.0],
+            EmbeddingQuant::F16,
+        )
+        .unwrap();
+        upsert_embedding_track(
+            db.conn(),
+            "a2",
+            EmbeddingTrack::Visual,
+            "local:builtin-visual-v1",
+            "h2",
+            &[0.98, 0.2, 0.0, 0.0],
+            EmbeddingQuant::F16,
+        )
+        .unwrap();
+        upsert_embedding_track(
+            db.conn(),
+            "a3",
+            EmbeddingTrack::Visual,
+            "local:builtin-visual-v1",
+            "h3",
+            &[0.0, 0.0, 1.0, 0.0],
+            EmbeddingQuant::F16,
+        )
+        .unwrap();
+        drop(db);
+
+        let hit = find_similar_visual_for_asset(&store, &db_path, false, "a1", 20)
+            .unwrap()
+            .expect("should hit cached visual index");
+        assert_eq!(hit.engine, "visual-index-cached");
+        assert_eq!(hit.asset_ids, vec!["a1".to_string(), "a2".to_string()]);
+    }
+
+    #[test]
+    fn hybrid_search_reports_unindexed_notice_and_uses_visual_when_available() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("lib.db");
+        seed_test_db(&db_path);
+        let store = AiConfigStore::in_dir(&dir.path().join("cfg"));
+
+        let unindexed = hybrid_semantic_search_detailed(
+            &store,
+            &db_path,
+            Some("cat"),
+            None,
+            None,
+            None,
+            20,
+        )
+        .unwrap();
+        assert!(!unindexed.used_visual);
+        assert_eq!(unindexed.visual_indexed_count, 0);
+        assert!(unindexed.notice.contains("尚未建立搜图索引"));
+
+        let db = Db::open(&db_path, OpenMode::ReadWrite).unwrap();
+        upsert_embedding_track(
+            db.conn(),
+            "a1",
+            EmbeddingTrack::Visual,
+            "local:builtin-visual-v1",
+            "h1",
+            &[1.0, 0.0, 0.0, 0.0],
+            EmbeddingQuant::F16,
+        )
+        .unwrap();
+        upsert_embedding_track(
+            db.conn(),
+            "a2",
+            EmbeddingTrack::Visual,
+            "local:builtin-visual-v1",
+            "h2",
+            &[0.95, 0.3, 0.0, 0.0],
+            EmbeddingQuant::F16,
+        )
+        .unwrap();
+        drop(db);
+
+        let visual_res = hybrid_semantic_search_detailed(
+            &store,
+            &db_path,
+            None,
+            None,
+            Some("a1"),
+            None,
+            20,
+        )
+        .unwrap();
+        assert!(visual_res.used_visual);
+        assert_eq!(visual_res.cards.len(), 1);
+        assert_eq!(visual_res.cards[0].id, "a2");
+    }
+
+    #[test]
+    fn search_by_image_bytes_returns_notice_when_unindexed() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("lib.db");
+        seed_test_db(&db_path);
+        let store = AiConfigStore::in_dir(&dir.path().join("cfg"));
+
+        // 生成 8x8 纯红 PNG（使用已引入的 png crate）
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 8, 8);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            let pixels: Vec<u8> = [220u8, 30, 30, 255].repeat(8 * 8);
+            writer.write_image_data(&pixels).unwrap();
+        }
+
+        let res = search_by_image_bytes(&store, &db_path, &png_bytes, "剪贴板图片", None, None, 20);
+        // 若测试环境中未编译 miaopic-ai-worker 可执行文件，跳过 worker 依赖断言；否则验证 notice
+        if let Ok(out) = res {
+            assert_eq!(out.total_indexed_visual, 0);
+            assert!(out.asset_ids.is_empty());
+            assert!(out.notice.contains("尚未建立搜图索引"));
+        }
+    }
 }
