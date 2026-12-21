@@ -1,4 +1,4 @@
-// GlassFolderCard.qml — 静态黑白双主题磨砂玻璃拟物文件夹卡片（共享矢量图集 + 静态单通道高斯磨砂着色器）
+// GlassFolderCard.qml — 静态黑白双主题磨砂玻璃拟物文件夹卡片（共享矢量图集 + 单 Pass 2D 真高斯磨砂着色器）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -37,9 +37,13 @@ Item {
 
     property bool hoverActive: false
     property bool backdropDirty: true
-    property bool pendingStaticBlurH: false
 
     readonly property bool hovered: card.hoverActive && !card.scrolling && !AppShellController.galleryFastScrolling
+    property real hoverProgress: card.hovered ? 1.0 : 0.0
+    Behavior on hoverProgress {
+        NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic }
+    }
+
     readonly property bool dark: Theme.isDark
     readonly property bool blurOn: AppShellController.glassBlurEnabled && card.galleryActive && card.visible && width > 10 && height > 10
     readonly property bool canCaptureNow: card.blurOn && card.visible && !card.scrolling && !AppShellController.galleryFastScrolling
@@ -55,57 +59,62 @@ Item {
 
     function stopBackdropTimers(clearHover: bool): void {
         if (clearHover) card.hoverActive = false
-        card.pendingStaticBlurH = false
-        resizeCaptureTimer.stop()
+        backdropCaptureTimer.stop()
     }
 
-    // 严格采用 ShaderEffectSource.onScheduledUpdateCompleted 链式静态抓拍；悬停与滚动期均零 FBO 重绘
-    function scheduleStaticBackdrop(): void {
+    // 单 FBO 静态抓拍：立即帧避免首帧空白，延迟防抖帧确保异步缩略图纹理上传后再捕获真实预览图
+    function scheduleStaticBackdrop(immediate: bool): void {
         if (!card.blurOn) return
         if (!card.canCaptureNow) {
             card.backdropDirty = true
-            card.pendingStaticBlurH = false
+            backdropCaptureTimer.stop()
             return
         }
         card.backdropDirty = false
-        card.pendingStaticBlurH = true
-        frontBackdropCapture.scheduleUpdate()
+        if (immediate) {
+            frontBackdropCapture.scheduleUpdate()
+        }
+        backdropCaptureTimer.restart()
     }
 
     Timer {
-        id: resizeCaptureTimer
+        id: backdropCaptureTimer
         interval: 32
         repeat: false
-        onTriggered: if (card.canCaptureNow) card.scheduleStaticBackdrop()
+        onTriggered: {
+            if (card.canCaptureNow) {
+                card.backdropDirty = false
+                frontBackdropCapture.scheduleUpdate()
+            } else if (card.blurOn) {
+                card.backdropDirty = true
+            }
+        }
     }
 
-    Component.onCompleted: card.scheduleStaticBackdrop()
+    Component.onCompleted: card.scheduleStaticBackdrop(true)
     onScrollingChanged: {
         if (card.scrolling) {
             card.stopBackdropTimers(true)
         } else if (card.backdropDirty && card.canCaptureNow) {
-            card.scheduleStaticBackdrop()
+            card.scheduleStaticBackdrop(true)
         }
     }
-    onDarkChanged: {
-        card.scheduleStaticBackdrop()
-        if (card.blurOn) resizeCaptureTimer.restart()
-    }
-    onStageWChanged: if (card.blurOn) resizeCaptureTimer.restart()
-    onStageHChanged: if (card.blurOn) resizeCaptureTimer.restart()
-    onAtlasReadyChanged: if (card.atlasReady) card.scheduleStaticBackdrop()
-    onFolderIdChanged: { card.hoverActive = false; card.scheduleStaticBackdrop() }
-    onSamplesChanged: card.scheduleStaticBackdrop()
-    onBlurOnChanged: card.blurOn ? card.scheduleStaticBackdrop() : card.stopBackdropTimers(false)
+    onDarkChanged: card.scheduleStaticBackdrop(false)
+    onStageWChanged: if (card.blurOn) backdropCaptureTimer.restart()
+    onStageHChanged: if (card.blurOn) backdropCaptureTimer.restart()
+    onAtlasReadyChanged: if (card.atlasReady) card.scheduleStaticBackdrop(true)
+    onFolderIdChanged: { card.hoverActive = false; card.scheduleStaticBackdrop(true) }
+    onSamplesChanged: card.scheduleStaticBackdrop(false)
+    onBlurOnChanged: card.blurOn ? card.scheduleStaticBackdrop(true) : card.stopBackdropTimers(false)
     onVisibleChanged: {
-        if (card.visible) { if (card.backdropDirty) card.scheduleStaticBackdrop() }
+        if (card.visible) { if (card.backdropDirty) card.scheduleStaticBackdrop(true) }
         else card.stopBackdropTimers(true)
     }
 
     Connections {
         target: AppShellController
         function onGalleryFastScrollingChanged(): void {
-            if (!AppShellController.galleryFastScrolling && !card.scrolling && card.visible && card.backdropDirty) card.scheduleStaticBackdrop()
+            if (!AppShellController.galleryFastScrolling && !card.scrolling && card.visible && card.backdropDirty) card.scheduleStaticBackdrop(true)
         }
     }
 
@@ -142,7 +151,11 @@ Item {
         width: card.stageW
         height: card.stageH
 
-        // Layer 1 + Layer 2: 共享双主题背板纹理 + 静态双卡片微倾堆叠
+        transform: Translate {
+            y: -2.0 * card.hoverProgress
+        }
+
+        // Layer 1 + Layer 2: 共享双主题背板纹理 + 双卡片微倾堆叠（悬停轻抬轻展）
         Item {
             id: behindGlassContainer
             width: card.stageW
@@ -179,12 +192,12 @@ Item {
                     height: innerH + padPx * 2
                     z: sheetDelegate.index + 1
                     x: Math.round((isRight ? 156 : 38) * card.s) - padPx
-                    y: Math.round((isRight ? 28 : 18) * card.s) - padPx
+                    y: Math.round((isRight ? 28 : 18) * card.s) - padPx - (isRight ? 4.0 : 3.5) * card.s * card.hoverProgress
 
                     transform: Rotation {
                         origin.x: sheetDelegate.width * 0.5
                         origin.y: sheetDelegate.height * 0.5
-                        angle: sheetDelegate.isRight ? 9.5 : -11.5
+                        angle: (sheetDelegate.isRight ? 9.5 : -11.5) + (sheetDelegate.isRight ? 1.5 : -1.5) * card.hoverProgress
                     }
 
                     onBaseThumbUrlChanged: { sheetDelegate.artRetry = 0; sheetRetryTimer.stop() }
@@ -205,12 +218,12 @@ Item {
                             ? (sheetDelegate.artRetry > 0 ? (sheetDelegate.baseThumbUrl + "&retry=" + sheetDelegate.artRetry) : sheetDelegate.baseThumbUrl)
                             : ""
                         onStatusChanged: {
-                            if (status === Image.Ready) { sheetRetryTimer.stop(); card.scheduleStaticBackdrop() }
+                            if (status === Image.Ready) { sheetRetryTimer.stop(); card.scheduleStaticBackdrop(false) }
                             else if (status === Image.Error && card.galleryActive && sheetDelegate.artRetry < 1) sheetRetryTimer.restart()
                         }
                     }
 
-                    // 空目录/加载态白银文档骨架卡片（匹配参考图三行排版）
+                    // 空目录文档骨架卡片 / 缩略图加载态柔和中性占位（避免加载瞬间闪白）
                     Item {
                         visible: !sheetDelegate.hasArt || sheetArtImg.status !== Image.Ready
                         x: sheetDelegate.padPx
@@ -222,11 +235,21 @@ Item {
                             anchors.fill: parent
                             radius: Math.max(4, Math.round(14 * card.s))
                             border.width: 1
-                            border.color: card.dark ? "#28FFFFFF" : "#1A101420"
+                            border.color: card.dark ? "#24FFFFFF" : "#18101420"
                             antialiasing: true
                             gradient: Gradient {
-                                GradientStop { position: 0.0; color: card.dark ? "#D2D4DE" : "#FFFFFF" }
-                                GradientStop { position: 1.0; color: card.dark ? "#B5B8C6" : "#F5F6FA" }
+                                GradientStop {
+                                    position: 0.0
+                                    color: sheetDelegate.hasArt
+                                        ? (card.dark ? "#26262E" : "#E6E8F0")
+                                        : (card.dark ? "#C8CBD6" : "#F6F7FB")
+                                }
+                                GradientStop {
+                                    position: 1.0
+                                    color: sheetDelegate.hasArt
+                                        ? (card.dark ? "#1E1E25" : "#DCDFE9")
+                                        : (card.dark ? "#AEB1C0" : "#EAEBF3")
+                                }
                             }
 
                             Column {
@@ -290,7 +313,7 @@ Item {
             }
         }
 
-        // Layer 3: 前景黑白双主题磨砂玻璃袋（0.5× 静态捕获 + 可分离 17×17 真高斯）
+        // Layer 3: 前景黑白双主题高透磨砂玻璃袋（单张 0.5× 静态 FBO + 单 Pass 4×4 双线性 2D 真高斯）
         Item {
             id: frontGlassFlap
             x: 0
@@ -309,45 +332,18 @@ Item {
                 textureSize: Qt.size(card.blurTexW, card.blurTexH)
                 smooth: true
                 visible: false
-                onScheduledUpdateCompleted: {
-                    if (card.pendingStaticBlurH) {
-                        card.pendingStaticBlurH = false
-                        if (card.canCaptureNow) frontBlurHCache.scheduleUpdate()
-                        else if (card.blurOn) card.backdropDirty = true
-                    }
-                }
-            }
-
-            ShaderEffect {
-                id: frontBlurHPass
-                width: card.blurTexW
-                height: card.blurTexH
-                visible: card.blurOn
-                property var source: card.blurOn ? frontBackdropCapture : (card.atlasReady ? card.effectiveAtlas.frontMaskTex : null)
-                property real texelX: 1.0 / card.blurTexW
-                fragmentShader: "qrc:/qt/qml/MiaoPic/shaders/folder_blur_h.frag.qsb"
-            }
-
-            ShaderEffectSource {
-                id: frontBlurHCache
-                anchors.fill: parent
-                sourceItem: card.blurOn ? frontBlurHPass : null
-                live: false
-                hideSource: true
-                textureSize: Qt.size(card.blurTexW, card.blurTexH)
-                smooth: true
-                visible: false
             }
 
             ShaderEffect {
                 anchors.fill: parent
                 visible: card.atlasReady && width > 2 && height > 2
-                property var backdropSource: card.blurOn ? frontBlurHCache : (card.atlasReady ? card.effectiveAtlas.frontMaskTex : null)
+                property var backdropSource: card.blurOn ? frontBackdropCapture : (card.atlasReady ? card.effectiveAtlas.frontMaskTex : null)
                 property var maskSource: card.atlasReady ? card.effectiveAtlas.frontMaskTex : null
                 property var overlaySource: card.atlasReady ? card.effectiveAtlas.frontOverlayTex : null
                 property real blurEnabled: card.blurOn ? 1.0 : 0.0
                 property real darkMode: card.dark ? 1.0 : 0.0
-                property real hoverAmount: card.hovered ? 1.0 : 0.0
+                property real hoverAmount: card.hoverProgress
+                property real texelX: 1.0 / card.blurTexW
                 property real texelY: 1.0 / card.blurTexH
                 property real itemWidth: width
                 property real itemHeight: height
@@ -394,9 +390,16 @@ Item {
                 height: labelBar.barH
                 width: Math.min(maxPillW, pillText.implicitWidth + pillPadH)
                 radius: height * 0.5
-                color: card.dark ? "#1FFFFFFF" : "#0F101420"
+                color: card.dark
+                    ? (card.hovered ? "#2DFFFFFF" : "#1DFFFFFF")
+                    : (card.hovered ? "#1A101420" : "#0F101420")
                 border.width: 1
-                border.color: card.dark ? "#24FFFFFF" : "#14101420"
+                border.color: card.dark
+                    ? (card.hovered ? "#38FFFFFF" : "#22FFFFFF")
+                    : (card.hovered ? "#24101420" : "#14101420")
+
+                Behavior on color { ColorAnimation { duration: Theme.animFast } }
+                Behavior on border.color { ColorAnimation { duration: Theme.animFast } }
 
                 MText {
                     id: pillText

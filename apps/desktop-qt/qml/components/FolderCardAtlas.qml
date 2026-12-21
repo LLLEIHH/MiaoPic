@@ -252,64 +252,64 @@ Item {
             anchors.fill: parent
             preferredRendererType: Shape.CurveRenderer
 
-            // Path 1 (最先绘制): 顶部宽幅柔和内倒角光晕（G 通道，内缩 2.4px）
+            // Path 1 (最先绘制): 顶部克制柔和内倒角微光（G 通道，内缩 1.9px，避免厚重白边）
             ShapePath {
                 fillColor: "transparent"
-                strokeColor: "#4800FF00"
-                strokeWidth: Math.max(2.0, 3.6 * atlas.s)
+                strokeColor: "#2800FF00"
+                strokeWidth: Math.max(1.4, 2.0 * atlas.s)
                 capStyle: ShapePath.RoundCap
-                startX: 2.4
+                startX: 1.9
                 startY: frontOverlayLayer.leftStepY + frontOverlayLayer.rTop
                 PathArc {
-                    x: frontOverlayLayer.rTop; y: frontOverlayLayer.leftStepY + 2.4
-                    radiusX: Math.max(1, frontOverlayLayer.rTop - 2.4); radiusY: Math.max(1, frontOverlayLayer.rTop - 2.4)
+                    x: frontOverlayLayer.rTop; y: frontOverlayLayer.leftStepY + 1.9
+                    radiusX: Math.max(1, frontOverlayLayer.rTop - 1.9); radiusY: Math.max(1, frontOverlayLayer.rTop - 1.9)
                 }
-                PathLine { x: frontOverlayLayer.curveStartX; y: frontOverlayLayer.leftStepY + 2.4 }
+                PathLine { x: frontOverlayLayer.curveStartX; y: frontOverlayLayer.leftStepY + 1.9 }
                 PathCubic {
-                    control1X: frontOverlayLayer.curveMidX; control1Y: frontOverlayLayer.leftStepY + 2.4
-                    control2X: frontOverlayLayer.curveMidX; control2Y: 2.4
-                    x: frontOverlayLayer.curveEndX; y: 2.4
+                    control1X: frontOverlayLayer.curveMidX; control1Y: frontOverlayLayer.leftStepY + 1.9
+                    control2X: frontOverlayLayer.curveMidX; control2Y: 1.9
+                    x: frontOverlayLayer.curveEndX; y: 1.9
                 }
-                PathLine { x: atlas.stageW - frontOverlayLayer.rTop; y: 2.4 }
+                PathLine { x: atlas.stageW - frontOverlayLayer.rTop; y: 1.9 }
                 PathArc {
-                    x: atlas.stageW - 2.4; y: frontOverlayLayer.rTop
-                    radiusX: Math.max(1, frontOverlayLayer.rTop - 2.4); radiusY: Math.max(1, frontOverlayLayer.rTop - 2.4)
+                    x: atlas.stageW - 1.9; y: frontOverlayLayer.rTop
+                    radiusX: Math.max(1, frontOverlayLayer.rTop - 1.9); radiusY: Math.max(1, frontOverlayLayer.rTop - 1.9)
                 }
             }
 
-            // Path 2 (第二层): 全闭合连续玻璃内倒角高光棱线（G 通道，内缩 1.45px，零生硬断头）
+            // Path 2 (第二层): 全闭合连续玻璃内倒角高光棱线（G 通道，内缩 1.25px，零生硬断头）
             ShapePath {
                 fillColor: "transparent"
                 strokeColor: "#FF00FF00"
-                strokeWidth: Math.max(0.95, 1.15 * atlas.s)
-                startX: 1.45
+                strokeWidth: Math.max(0.85, 1.0 * atlas.s)
+                startX: 1.25
                 startY: frontOverlayLayer.leftStepY + frontOverlayLayer.rTop
                 PathArc {
-                    x: frontOverlayLayer.rTop; y: frontOverlayLayer.leftStepY + 1.45
-                    radiusX: Math.max(1, frontOverlayLayer.rTop - 1.45); radiusY: Math.max(1, frontOverlayLayer.rTop - 1.45)
+                    x: frontOverlayLayer.rTop; y: frontOverlayLayer.leftStepY + 1.25
+                    radiusX: Math.max(1, frontOverlayLayer.rTop - 1.25); radiusY: Math.max(1, frontOverlayLayer.rTop - 1.25)
                 }
-                PathLine { x: frontOverlayLayer.curveStartX; y: frontOverlayLayer.leftStepY + 1.45 }
+                PathLine { x: frontOverlayLayer.curveStartX; y: frontOverlayLayer.leftStepY + 1.25 }
                 PathCubic {
-                    control1X: frontOverlayLayer.curveMidX; control1Y: frontOverlayLayer.leftStepY + 1.45
-                    control2X: frontOverlayLayer.curveMidX; control2Y: 1.45
-                    x: frontOverlayLayer.curveEndX; y: 1.45
+                    control1X: frontOverlayLayer.curveMidX; control1Y: frontOverlayLayer.leftStepY + 1.25
+                    control2X: frontOverlayLayer.curveMidX; control2Y: 1.25
+                    x: frontOverlayLayer.curveEndX; y: 1.25
                 }
-                PathLine { x: atlas.stageW - frontOverlayLayer.rTop; y: 1.45 }
+                PathLine { x: atlas.stageW - frontOverlayLayer.rTop; y: 1.25 }
                 PathArc {
-                    x: atlas.stageW - 1.45; y: frontOverlayLayer.rTop
-                    radiusX: Math.max(1, frontOverlayLayer.rTop - 1.45); radiusY: Math.max(1, frontOverlayLayer.rTop - 1.45)
+                    x: atlas.stageW - 1.25; y: frontOverlayLayer.rTop
+                    radiusX: Math.max(1, frontOverlayLayer.rTop - 1.25); radiusY: Math.max(1, frontOverlayLayer.rTop - 1.25)
                 }
-                PathLine { x: atlas.stageW - 1.45; y: atlas.frontH - frontOverlayLayer.rBot }
+                PathLine { x: atlas.stageW - 1.25; y: atlas.frontH - frontOverlayLayer.rBot }
                 PathArc {
-                    x: atlas.stageW - frontOverlayLayer.rBot; y: atlas.frontH - 1.45
-                    radiusX: Math.max(1, frontOverlayLayer.rBot - 1.45); radiusY: Math.max(1, frontOverlayLayer.rBot - 1.45)
+                    x: atlas.stageW - frontOverlayLayer.rBot; y: atlas.frontH - 1.25
+                    radiusX: Math.max(1, frontOverlayLayer.rBot - 1.25); radiusY: Math.max(1, frontOverlayLayer.rBot - 1.25)
                 }
-                PathLine { x: frontOverlayLayer.rBot; y: atlas.frontH - 1.45 }
+                PathLine { x: frontOverlayLayer.rBot; y: atlas.frontH - 1.25 }
                 PathArc {
-                    x: 1.45; y: atlas.frontH - frontOverlayLayer.rBot
-                    radiusX: Math.max(1, frontOverlayLayer.rBot - 1.45); radiusY: Math.max(1, frontOverlayLayer.rBot - 1.45)
+                    x: 1.25; y: atlas.frontH - frontOverlayLayer.rBot
+                    radiusX: Math.max(1, frontOverlayLayer.rBot - 1.25); radiusY: Math.max(1, frontOverlayLayer.rBot - 1.25)
                 }
-                PathLine { x: 1.45; y: frontOverlayLayer.leftStepY + frontOverlayLayer.rTop }
+                PathLine { x: 1.25; y: frontOverlayLayer.leftStepY + frontOverlayLayer.rTop }
             }
 
             // Path 3 (最顶层绘制，确保不被 G 通道混合衰减): 全闭合 1px 利落外轮廓发丝边（R 通道，内缩 0.5px）

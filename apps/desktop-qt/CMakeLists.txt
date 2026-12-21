@@ -371,7 +371,6 @@ qt_add_shaders(miaopic_controllers "miaopic_effect_shaders"
         shaders/icon_tint.vert
         shaders/icon_tint.frag
         shaders/rounded_clip.frag
-        shaders/folder_blur_h.frag
         shaders/folder_glass_front.frag
         shaders/folder_sheet.frag
         shaders/glass_shadow.frag
