@@ -1,4 +1,4 @@
-// FolderCardAtlas.qml — 文件夹卡片共享矢量图集（全网格仅此一份 CurveRenderer 离屏缓存，仅随卡宽/主题/DPR 重绘，滚动期零重绘）
+// FolderCardAtlas.qml — Atelier 精装画册透视文件夹共享矢量图集（全网格仅一份 CurveRenderer 离屏缓存，滚动期零重绘）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -16,10 +16,12 @@ Item {
     readonly property real s: Math.max(0.25, atlas.cardWidth / 340.0)
     readonly property real stageW: Math.max(2, atlas.cardWidth)
     readonly property real stageH: Math.max(2, Math.round(268 * atlas.s))
-    readonly property real backplateY: Math.round(42 * atlas.s)
-    readonly property real backplateH: Math.max(2, atlas.stageH - atlas.backplateY)
-    readonly property real frontY: Math.round(96 * atlas.s)
-    readonly property real frontH: Math.max(2, atlas.stageH - atlas.frontY)
+    readonly property real bottomPad: Math.round(10 * atlas.s)
+    readonly property real folderBottom: Math.max(4, atlas.stageH - atlas.bottomPad)
+    readonly property real backplateY: Math.round(14 * atlas.s)
+    readonly property real backplateH: Math.max(2, atlas.folderBottom - atlas.backplateY)
+    readonly property real frontY: Math.round(124 * atlas.s)
+    readonly property real frontH: Math.max(2, atlas.folderBottom - atlas.frontY)
     readonly property bool ready: atlas.active && atlas.cardWidth > 10
 
     readonly property size backTexSize: Qt.size(
@@ -41,7 +43,7 @@ Item {
     // 保持自身 visible=true（3 个子离屏层各自 visible=false + layer.enabled），确保 Qt 6 Scene Graph 稳定同步纹理
     visible: true
 
-    // 1) 文件夹左侧高舌双主题背板（浅色银白 / 深色曜炭，略微内缩于前景玻璃袋以衬托预览纸页）
+    // 1) 经典单左舌建筑级中性背板（内缩于前袋两侧以承托外露画片，浅色珍珠铝 / 深色曜石炭）
     Item {
         id: backplateLayer
         width: atlas.stageW
@@ -51,129 +53,126 @@ Item {
         layer.smooth: true
         layer.textureSize: atlas.backTexSize
 
-        readonly property real inset: 10 * atlas.s
+        readonly property real inset: Math.max(3, Math.round(6 * atlas.s))
         readonly property real xL: inset
         readonly property real xR: atlas.stageW - inset
-        readonly property real yTopR: 24 * atlas.s
-        readonly property real r: Math.min(20 * atlas.s, (xR - xL) * 0.22, atlas.backplateH * 0.25)
-        readonly property real cStart: xL + 116 * atlas.s
-        readonly property real cMid: xL + 143 * atlas.s
-        readonly property real cEnd: xL + 170 * atlas.s
+        readonly property real yShoulder: Math.round(24 * atlas.s)
+        readonly property real rTab: Math.min(18 * atlas.s, (xR - xL) * 0.14, atlas.backplateH * 0.15)
+        readonly property real rShoulder: Math.min(16 * atlas.s, (xR - xL) * 0.14, Math.max(2, atlas.backplateH - yShoulder) * 0.18)
+        readonly property real rBot: Math.min(22 * atlas.s, (xR - xL) * 0.16, atlas.backplateH * 0.22)
+        readonly property real cStart: Math.max(xL + rTab + 4, xL + Math.round(96 * atlas.s))
+        readonly property real cEnd: Math.min(xR - rShoulder - 4, xL + Math.round(138 * atlas.s))
+        readonly property real cMid: (cStart + cEnd) * 0.5
 
         Shape {
             anchors.fill: parent
             preferredRendererType: Shape.CurveRenderer
 
-            // 浅银白 / 深曜炭渐变背板底
+            // 零偏色中性背板主体（上部清晰标签面 -> 中下部柔和内腔景深，浅色增强轮廓识别度）
             ShapePath {
                 strokeColor: "transparent"
                 strokeWidth: 0
                 fillGradient: LinearGradient {
                     x1: 0; y1: 0
                     x2: 0; y2: atlas.backplateH
-                    GradientStop { position: 0.0; color: atlas.dark ? "#2D2D36" : "#DDDFE8" }
-                    GradientStop { position: 0.48; color: atlas.dark ? "#1F1F26" : "#CFD2DC" }
-                    GradientStop { position: 1.0; color: atlas.dark ? "#14141A" : "#C3C6D2" }
+                    GradientStop { position: 0.00; color: atlas.dark ? "#2E2E37" : "#E0E1E9" }
+                    GradientStop { position: 0.30; color: atlas.dark ? "#23232B" : "#D4D6E0" }
+                    GradientStop { position: 0.72; color: atlas.dark ? "#1A1A21" : "#C8CAD6" }
+                    GradientStop { position: 1.00; color: atlas.dark ? "#141419" : "#BEC1CE" }
                 }
                 startX: backplateLayer.xL
-                startY: backplateLayer.r
+                startY: backplateLayer.rTab
                 PathArc {
-                    x: backplateLayer.xL + backplateLayer.r; y: 0
-                    radiusX: backplateLayer.r; radiusY: backplateLayer.r
+                    x: backplateLayer.xL + backplateLayer.rTab; y: 0
+                    radiusX: backplateLayer.rTab; radiusY: backplateLayer.rTab
                 }
                 PathLine { x: backplateLayer.cStart; y: 0 }
                 PathCubic {
                     control1X: backplateLayer.cMid; control1Y: 0
-                    control2X: backplateLayer.cMid; control2Y: backplateLayer.yTopR
-                    x: backplateLayer.cEnd; y: backplateLayer.yTopR
+                    control2X: backplateLayer.cMid; control2Y: backplateLayer.yShoulder
+                    x: backplateLayer.cEnd; y: backplateLayer.yShoulder
                 }
-                PathLine { x: backplateLayer.xR - backplateLayer.r; y: backplateLayer.yTopR }
+                PathLine { x: backplateLayer.xR - backplateLayer.rShoulder; y: backplateLayer.yShoulder }
                 PathArc {
-                    x: backplateLayer.xR; y: backplateLayer.yTopR + backplateLayer.r
-                    radiusX: backplateLayer.r; radiusY: backplateLayer.r
+                    x: backplateLayer.xR; y: backplateLayer.yShoulder + backplateLayer.rShoulder
+                    radiusX: backplateLayer.rShoulder; radiusY: backplateLayer.rShoulder
                 }
-                PathLine { x: backplateLayer.xR; y: atlas.backplateH - backplateLayer.r }
+                PathLine { x: backplateLayer.xR; y: atlas.backplateH - backplateLayer.rBot }
                 PathArc {
-                    x: backplateLayer.xR - backplateLayer.r; y: atlas.backplateH
-                    radiusX: backplateLayer.r; radiusY: backplateLayer.r
+                    x: backplateLayer.xR - backplateLayer.rBot; y: atlas.backplateH
+                    radiusX: backplateLayer.rBot; radiusY: backplateLayer.rBot
                 }
-                PathLine { x: backplateLayer.xL + backplateLayer.r; y: atlas.backplateH }
+                PathLine { x: backplateLayer.xL + backplateLayer.rBot; y: atlas.backplateH }
                 PathArc {
-                    x: backplateLayer.xL; y: atlas.backplateH - backplateLayer.r
-                    radiusX: backplateLayer.r; radiusY: backplateLayer.r
+                    x: backplateLayer.xL; y: atlas.backplateH - backplateLayer.rBot
+                    radiusX: backplateLayer.rBot; radiusY: backplateLayer.rBot
                 }
-                PathLine { x: backplateLayer.xL; y: backplateLayer.r }
+                PathLine { x: backplateLayer.xL; y: backplateLayer.rTab }
             }
 
-            // 顶光柔压与 1px 外轮廓发丝边
+            // 顶部细微内倒角高光棱线
             ShapePath {
-                strokeColor: atlas.dark ? "#24FFFFFF" : "#1A101420"
+                fillColor: "transparent"
+                strokeColor: atlas.dark ? "#2EFFFFFF" : "#B4FFFFFF"
                 strokeWidth: 1.0
-                fillGradient: LinearGradient {
-                    x1: 0; y1: 0
-                    x2: 0; y2: atlas.backplateH
-                    GradientStop { position: 0.0; color: atlas.dark ? "#18FFFFFF" : "#42FFFFFF" }
-                    GradientStop { position: 0.28; color: "#00FFFFFF" }
-                    GradientStop { position: 1.0; color: atlas.dark ? "#2C000000" : "#10000000" }
-                }
-                startX: backplateLayer.xL + 0.5
-                startY: backplateLayer.r
+                capStyle: ShapePath.RoundCap
+                startX: backplateLayer.xL + 1.4
+                startY: backplateLayer.rTab
                 PathArc {
-                    x: backplateLayer.xL + backplateLayer.r; y: 0.5
-                    radiusX: Math.max(1, backplateLayer.r - 0.5); radiusY: Math.max(1, backplateLayer.r - 0.5)
+                    x: backplateLayer.xL + backplateLayer.rTab; y: 1.4
+                    radiusX: Math.max(1, backplateLayer.rTab - 1.4); radiusY: Math.max(1, backplateLayer.rTab - 1.4)
+                }
+                PathLine { x: backplateLayer.cStart; y: 1.4 }
+                PathCubic {
+                    control1X: backplateLayer.cMid; control1Y: 1.4
+                    control2X: backplateLayer.cMid; control2Y: backplateLayer.yShoulder + 1.4
+                    x: backplateLayer.cEnd; y: backplateLayer.yShoulder + 1.4
+                }
+                PathLine { x: backplateLayer.xR - backplateLayer.rShoulder; y: backplateLayer.yShoulder + 1.4 }
+                PathArc {
+                    x: backplateLayer.xR - 1.4; y: backplateLayer.yShoulder + backplateLayer.rShoulder
+                    radiusX: Math.max(1, backplateLayer.rShoulder - 1.4); radiusY: Math.max(1, backplateLayer.rShoulder - 1.4)
+                }
+            }
+
+            // 利落 1px 外轮廓建筑发丝边
+            ShapePath {
+                fillColor: "transparent"
+                strokeColor: atlas.dark ? "#22FFFFFF" : "#22121218"
+                strokeWidth: 1.0
+                startX: backplateLayer.xL + 0.5
+                startY: backplateLayer.rTab
+                PathArc {
+                    x: backplateLayer.xL + backplateLayer.rTab; y: 0.5
+                    radiusX: Math.max(1, backplateLayer.rTab - 0.5); radiusY: Math.max(1, backplateLayer.rTab - 0.5)
                 }
                 PathLine { x: backplateLayer.cStart; y: 0.5 }
                 PathCubic {
                     control1X: backplateLayer.cMid; control1Y: 0.5
-                    control2X: backplateLayer.cMid; control2Y: backplateLayer.yTopR + 0.5
-                    x: backplateLayer.cEnd; y: backplateLayer.yTopR + 0.5
+                    control2X: backplateLayer.cMid; control2Y: backplateLayer.yShoulder + 0.5
+                    x: backplateLayer.cEnd; y: backplateLayer.yShoulder + 0.5
                 }
-                PathLine { x: backplateLayer.xR - backplateLayer.r; y: backplateLayer.yTopR + 0.5 }
+                PathLine { x: backplateLayer.xR - backplateLayer.rShoulder; y: backplateLayer.yShoulder + 0.5 }
                 PathArc {
-                    x: backplateLayer.xR - 0.5; y: backplateLayer.yTopR + backplateLayer.r
-                    radiusX: Math.max(1, backplateLayer.r - 0.5); radiusY: Math.max(1, backplateLayer.r - 0.5)
+                    x: backplateLayer.xR - 0.5; y: backplateLayer.yShoulder + backplateLayer.rShoulder
+                    radiusX: Math.max(1, backplateLayer.rShoulder - 0.5); radiusY: Math.max(1, backplateLayer.rShoulder - 0.5)
                 }
-                PathLine { x: backplateLayer.xR - 0.5; y: atlas.backplateH - backplateLayer.r }
+                PathLine { x: backplateLayer.xR - 0.5; y: atlas.backplateH - backplateLayer.rBot }
                 PathArc {
-                    x: backplateLayer.xR - backplateLayer.r; y: atlas.backplateH - 0.5
-                    radiusX: Math.max(1, backplateLayer.r - 0.5); radiusY: Math.max(1, backplateLayer.r - 0.5)
+                    x: backplateLayer.xR - backplateLayer.rBot; y: atlas.backplateH - 0.5
+                    radiusX: Math.max(1, backplateLayer.rBot - 0.5); radiusY: Math.max(1, backplateLayer.rBot - 0.5)
                 }
-                PathLine { x: backplateLayer.xL + backplateLayer.r; y: atlas.backplateH - 0.5 }
+                PathLine { x: backplateLayer.xL + backplateLayer.rBot; y: atlas.backplateH - 0.5 }
                 PathArc {
-                    x: backplateLayer.xL + 0.5; y: atlas.backplateH - backplateLayer.r
-                    radiusX: Math.max(1, backplateLayer.r - 0.5); radiusY: Math.max(1, backplateLayer.r - 0.5)
+                    x: backplateLayer.xL + 0.5; y: atlas.backplateH - backplateLayer.rBot
+                    radiusX: Math.max(1, backplateLayer.rBot - 0.5); radiusY: Math.max(1, backplateLayer.rBot - 0.5)
                 }
-                PathLine { x: backplateLayer.xL + 0.5; y: backplateLayer.r }
-            }
-
-            // 浅色模式背板顶部内高光线（位于 1px 外轮廓发丝边内侧）
-            ShapePath {
-                fillColor: "transparent"
-                strokeColor: atlas.dark ? "transparent" : "#64FFFFFF"
-                strokeWidth: atlas.dark ? 0 : 1.0
-                capStyle: ShapePath.RoundCap
-                startX: backplateLayer.xL + 1.25
-                startY: backplateLayer.r
-                PathArc {
-                    x: backplateLayer.xL + backplateLayer.r; y: 1.25
-                    radiusX: Math.max(1, backplateLayer.r - 1.25); radiusY: Math.max(1, backplateLayer.r - 1.25)
-                }
-                PathLine { x: backplateLayer.cStart; y: 1.25 }
-                PathCubic {
-                    control1X: backplateLayer.cMid; control1Y: 1.25
-                    control2X: backplateLayer.cMid; control2Y: backplateLayer.yTopR + 1.25
-                    x: backplateLayer.cEnd; y: backplateLayer.yTopR + 1.25
-                }
-                PathLine { x: backplateLayer.xR - backplateLayer.r; y: backplateLayer.yTopR + 1.25 }
-                PathArc {
-                    x: backplateLayer.xR - 1.25; y: backplateLayer.yTopR + backplateLayer.r
-                    radiusX: Math.max(1, backplateLayer.r - 1.25); radiusY: Math.max(1, backplateLayer.r - 1.25)
-                }
+                PathLine { x: backplateLayer.xL + 0.5; y: backplateLayer.rTab }
             }
         }
     }
 
-    // 2) 前景磨砂玻璃袋右侧高舌 S 曲线纯白 Alpha 轮廓蒙版（单通道 Alpha 削减 75% FBO 显存与带宽）
+    // 2) 前景缎面磨砂玻璃袋纯白 Alpha 轮廓蒙版（居中精密浅弧指槽，端庄对称、零视觉冲突）
     Item {
         id: frontMaskLayer
         width: atlas.stageW
@@ -184,12 +183,14 @@ Item {
         layer.smooth: true
         layer.textureSize: atlas.frontTexSize
 
-        readonly property real leftStepY: 22 * atlas.s
-        readonly property real rTop: Math.min(24 * atlas.s, atlas.stageW * 0.12, Math.max(2, atlas.frontH - leftStepY) * 0.35)
-        readonly property real rBot: Math.min(28 * atlas.s, atlas.stageW * 0.14, atlas.frontH * 0.35)
-        readonly property real curveStartX: 114 * atlas.s
-        readonly property real curveMidX: 140 * atlas.s
-        readonly property real curveEndX: 166 * atlas.s
+        readonly property real rTop: Math.min(18 * atlas.s, atlas.stageW * 0.10, atlas.frontH * 0.24)
+        readonly property real rBot: Math.min(24 * atlas.s, atlas.stageW * 0.13, atlas.frontH * 0.32)
+        readonly property real midX: atlas.stageW * 0.5
+        readonly property real notchHalfW: Math.min(54 * atlas.s, Math.max(10 * atlas.s, (atlas.stageW - rTop * 2) * 0.30))
+        readonly property real notchL: midX - notchHalfW
+        readonly property real notchR: midX + notchHalfW
+        readonly property real notchDepth: Math.min(9.5 * atlas.s, atlas.frontH * 0.10)
+        readonly property real ctrl: notchHalfW * 0.46
 
         Shape {
             anchors.fill: parent
@@ -200,16 +201,21 @@ Item {
                 strokeColor: "transparent"
                 strokeWidth: 0
                 startX: 0
-                startY: frontMaskLayer.leftStepY + frontMaskLayer.rTop
+                startY: frontMaskLayer.rTop
                 PathArc {
-                    x: frontMaskLayer.rTop; y: frontMaskLayer.leftStepY
+                    x: frontMaskLayer.rTop; y: 0
                     radiusX: frontMaskLayer.rTop; radiusY: frontMaskLayer.rTop
                 }
-                PathLine { x: frontMaskLayer.curveStartX; y: frontMaskLayer.leftStepY }
+                PathLine { x: frontMaskLayer.notchL; y: 0 }
                 PathCubic {
-                    control1X: frontMaskLayer.curveMidX; control1Y: frontMaskLayer.leftStepY
-                    control2X: frontMaskLayer.curveMidX; control2Y: 0
-                    x: frontMaskLayer.curveEndX; y: 0
+                    control1X: frontMaskLayer.notchL + frontMaskLayer.ctrl; control1Y: 0
+                    control2X: frontMaskLayer.midX - frontMaskLayer.ctrl; control2Y: frontMaskLayer.notchDepth
+                    x: frontMaskLayer.midX; y: frontMaskLayer.notchDepth
+                }
+                PathCubic {
+                    control1X: frontMaskLayer.midX + frontMaskLayer.ctrl; control1Y: frontMaskLayer.notchDepth
+                    control2X: frontMaskLayer.notchR - frontMaskLayer.ctrl; control2Y: 0
+                    x: frontMaskLayer.notchR; y: 0
                 }
                 PathLine { x: atlas.stageW - frontMaskLayer.rTop; y: 0 }
                 PathArc {
@@ -226,12 +232,12 @@ Item {
                     x: 0; y: atlas.frontH - frontMaskLayer.rBot
                     radiusX: frontMaskLayer.rBot; radiusY: frontMaskLayer.rBot
                 }
-                PathLine { x: 0; y: frontMaskLayer.leftStepY + frontMaskLayer.rTop }
+                PathLine { x: 0; y: frontMaskLayer.rTop }
             }
         }
     }
 
-    // 3) 前景玻璃袋双通道 RGBA 边缘蒙版（R=外轮廓 1px 发丝边，G=内倒角高光与顶部柔光晕，全网格共享单张离屏图集）
+    // 3) 前景玻璃袋三通道精密边缘图（B=底沿柔反光，G=顶沿与浅弧指槽 1px 切面折射高光，R=全周 1px 利落发丝边）
     Item {
         id: frontOverlayLayer
         width: atlas.stageW
@@ -241,93 +247,88 @@ Item {
         layer.smooth: true
         layer.textureSize: atlas.frontTexSize
 
-        readonly property real leftStepY: frontMaskLayer.leftStepY
         readonly property real rTop: frontMaskLayer.rTop
         readonly property real rBot: frontMaskLayer.rBot
-        readonly property real curveStartX: frontMaskLayer.curveStartX
-        readonly property real curveMidX: frontMaskLayer.curveMidX
-        readonly property real curveEndX: frontMaskLayer.curveEndX
+        readonly property real midX: frontMaskLayer.midX
+        readonly property real notchL: frontMaskLayer.notchL
+        readonly property real notchR: frontMaskLayer.notchR
+        readonly property real notchDepth: frontMaskLayer.notchDepth
+        readonly property real ctrl: frontMaskLayer.ctrl
 
         Shape {
             anchors.fill: parent
             preferredRendererType: Shape.CurveRenderer
 
-            // Path 1 (最先绘制): 顶部克制柔和内倒角微光（G 通道，内缩 1.9px，避免厚重白边）
+            // Path 1 (B 通道): 底沿微弱环境反光（内缩 1.45px）
             ShapePath {
                 fillColor: "transparent"
-                strokeColor: "#2800FF00"
-                strokeWidth: Math.max(1.4, 2.0 * atlas.s)
+                strokeColor: "#FF0000FF"
+                strokeWidth: 1.0
                 capStyle: ShapePath.RoundCap
-                startX: 1.9
-                startY: frontOverlayLayer.leftStepY + frontOverlayLayer.rTop
+                startX: atlas.stageW - 1.45
+                startY: atlas.frontH - frontOverlayLayer.rBot
                 PathArc {
-                    x: frontOverlayLayer.rTop; y: frontOverlayLayer.leftStepY + 1.9
-                    radiusX: Math.max(1, frontOverlayLayer.rTop - 1.9); radiusY: Math.max(1, frontOverlayLayer.rTop - 1.9)
+                    x: atlas.stageW - frontOverlayLayer.rBot; y: atlas.frontH - 1.45
+                    radiusX: Math.max(1, frontOverlayLayer.rBot - 1.45); radiusY: Math.max(1, frontOverlayLayer.rBot - 1.45)
                 }
-                PathLine { x: frontOverlayLayer.curveStartX; y: frontOverlayLayer.leftStepY + 1.9 }
-                PathCubic {
-                    control1X: frontOverlayLayer.curveMidX; control1Y: frontOverlayLayer.leftStepY + 1.9
-                    control2X: frontOverlayLayer.curveMidX; control2Y: 1.9
-                    x: frontOverlayLayer.curveEndX; y: 1.9
-                }
-                PathLine { x: atlas.stageW - frontOverlayLayer.rTop; y: 1.9 }
+                PathLine { x: frontOverlayLayer.rBot; y: atlas.frontH - 1.45 }
                 PathArc {
-                    x: atlas.stageW - 1.9; y: frontOverlayLayer.rTop
-                    radiusX: Math.max(1, frontOverlayLayer.rTop - 1.9); radiusY: Math.max(1, frontOverlayLayer.rTop - 1.9)
+                    x: 1.45; y: atlas.frontH - frontOverlayLayer.rBot
+                    radiusX: Math.max(1, frontOverlayLayer.rBot - 1.45); radiusY: Math.max(1, frontOverlayLayer.rBot - 1.45)
                 }
             }
 
-            // Path 2 (第二层): 全闭合连续玻璃内倒角高光棱线（G 通道，内缩 1.25px，零生硬断头）
+            // Path 2 (G 通道): 顶沿与居中浅弧指槽 1px 精密玻璃切面高光（内缩 1.45px，彻底摒弃厚重双框塑料边）
             ShapePath {
                 fillColor: "transparent"
                 strokeColor: "#FF00FF00"
-                strokeWidth: Math.max(0.85, 1.0 * atlas.s)
-                startX: 1.25
-                startY: frontOverlayLayer.leftStepY + frontOverlayLayer.rTop
+                strokeWidth: Math.max(1.0, 1.15 * atlas.s)
+                capStyle: ShapePath.RoundCap
+                startX: 1.45
+                startY: frontOverlayLayer.rTop
                 PathArc {
-                    x: frontOverlayLayer.rTop; y: frontOverlayLayer.leftStepY + 1.25
-                    radiusX: Math.max(1, frontOverlayLayer.rTop - 1.25); radiusY: Math.max(1, frontOverlayLayer.rTop - 1.25)
+                    x: frontOverlayLayer.rTop; y: 1.45
+                    radiusX: Math.max(1, frontOverlayLayer.rTop - 1.45); radiusY: Math.max(1, frontOverlayLayer.rTop - 1.45)
                 }
-                PathLine { x: frontOverlayLayer.curveStartX; y: frontOverlayLayer.leftStepY + 1.25 }
+                PathLine { x: frontOverlayLayer.notchL; y: 1.45 }
                 PathCubic {
-                    control1X: frontOverlayLayer.curveMidX; control1Y: frontOverlayLayer.leftStepY + 1.25
-                    control2X: frontOverlayLayer.curveMidX; control2Y: 1.25
-                    x: frontOverlayLayer.curveEndX; y: 1.25
+                    control1X: frontOverlayLayer.notchL + frontOverlayLayer.ctrl; control1Y: 1.45
+                    control2X: frontOverlayLayer.midX - frontOverlayLayer.ctrl; control2Y: frontOverlayLayer.notchDepth + 1.45
+                    x: frontOverlayLayer.midX; y: frontOverlayLayer.notchDepth + 1.45
                 }
-                PathLine { x: atlas.stageW - frontOverlayLayer.rTop; y: 1.25 }
+                PathCubic {
+                    control1X: frontOverlayLayer.midX + frontOverlayLayer.ctrl; control1Y: frontOverlayLayer.notchDepth + 1.45
+                    control2X: frontOverlayLayer.notchR - frontOverlayLayer.ctrl; control2Y: 1.45
+                    x: frontOverlayLayer.notchR; y: 1.45
+                }
+                PathLine { x: atlas.stageW - frontOverlayLayer.rTop; y: 1.45 }
                 PathArc {
-                    x: atlas.stageW - 1.25; y: frontOverlayLayer.rTop
-                    radiusX: Math.max(1, frontOverlayLayer.rTop - 1.25); radiusY: Math.max(1, frontOverlayLayer.rTop - 1.25)
+                    x: atlas.stageW - 1.45; y: frontOverlayLayer.rTop
+                    radiusX: Math.max(1, frontOverlayLayer.rTop - 1.45); radiusY: Math.max(1, frontOverlayLayer.rTop - 1.45)
                 }
-                PathLine { x: atlas.stageW - 1.25; y: atlas.frontH - frontOverlayLayer.rBot }
-                PathArc {
-                    x: atlas.stageW - frontOverlayLayer.rBot; y: atlas.frontH - 1.25
-                    radiusX: Math.max(1, frontOverlayLayer.rBot - 1.25); radiusY: Math.max(1, frontOverlayLayer.rBot - 1.25)
-                }
-                PathLine { x: frontOverlayLayer.rBot; y: atlas.frontH - 1.25 }
-                PathArc {
-                    x: 1.25; y: atlas.frontH - frontOverlayLayer.rBot
-                    radiusX: Math.max(1, frontOverlayLayer.rBot - 1.25); radiusY: Math.max(1, frontOverlayLayer.rBot - 1.25)
-                }
-                PathLine { x: 1.25; y: frontOverlayLayer.leftStepY + frontOverlayLayer.rTop }
             }
 
-            // Path 3 (最顶层绘制，确保不被 G 通道混合衰减): 全闭合 1px 利落外轮廓发丝边（R 通道，内缩 0.5px）
+            // Path 3 (R 通道，最顶层绘制避免混合衰减): 全周闭合 1px 建筑发丝外框（内缩 0.5px）
             ShapePath {
                 fillColor: "transparent"
                 strokeColor: "#FFFF0000"
                 strokeWidth: 1.0
                 startX: 0.5
-                startY: frontOverlayLayer.leftStepY + frontOverlayLayer.rTop
+                startY: frontOverlayLayer.rTop
                 PathArc {
-                    x: frontOverlayLayer.rTop; y: frontOverlayLayer.leftStepY + 0.5
+                    x: frontOverlayLayer.rTop; y: 0.5
                     radiusX: Math.max(1, frontOverlayLayer.rTop - 0.5); radiusY: Math.max(1, frontOverlayLayer.rTop - 0.5)
                 }
-                PathLine { x: frontOverlayLayer.curveStartX; y: frontOverlayLayer.leftStepY + 0.5 }
+                PathLine { x: frontOverlayLayer.notchL; y: 0.5 }
                 PathCubic {
-                    control1X: frontOverlayLayer.curveMidX; control1Y: frontOverlayLayer.leftStepY + 0.5
-                    control2X: frontOverlayLayer.curveMidX; control2Y: 0.5
-                    x: frontOverlayLayer.curveEndX; y: 0.5
+                    control1X: frontOverlayLayer.notchL + frontOverlayLayer.ctrl; control1Y: 0.5
+                    control2X: frontOverlayLayer.midX - frontOverlayLayer.ctrl; control2Y: frontOverlayLayer.notchDepth + 0.5
+                    x: frontOverlayLayer.midX; y: frontOverlayLayer.notchDepth + 0.5
+                }
+                PathCubic {
+                    control1X: frontOverlayLayer.midX + frontOverlayLayer.ctrl; control1Y: frontOverlayLayer.notchDepth + 0.5
+                    control2X: frontOverlayLayer.notchR - frontOverlayLayer.ctrl; control2Y: 0.5
+                    x: frontOverlayLayer.notchR; y: 0.5
                 }
                 PathLine { x: atlas.stageW - frontOverlayLayer.rTop; y: 0.5 }
                 PathArc {
@@ -344,7 +345,7 @@ Item {
                     x: 0.5; y: atlas.frontH - frontOverlayLayer.rBot
                     radiusX: Math.max(1, frontOverlayLayer.rBot - 0.5); radiusY: Math.max(1, frontOverlayLayer.rBot - 0.5)
                 }
-                PathLine { x: 0.5; y: frontOverlayLayer.leftStepY + frontOverlayLayer.rTop }
+                PathLine { x: 0.5; y: frontOverlayLayer.rTop }
             }
         }
     }

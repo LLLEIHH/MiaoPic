@@ -31,8 +31,26 @@ void main() {
     float dist = roundedBoxSdf(p, halfCard, rad);
     bool dark = darkMode > 0.5;
 
-    float fillMask = 1.0 - smoothstep(-0.65, 0.65, dist);
+    // 1) 单 Pass 解析柔和投影（使前排中心主图真实投下环境阴影到两侧副图与背板）
+    float dShadow = max(roundedBoxSdf(p - vec2(0.0, 2.2), halfCard, rad), 0.0);
+    float dContact = max(roundedBoxSdf(p - vec2(0.0, 0.8), halfCard, rad), 0.0);
+    float edgeFade = smoothstep(0.0, 2.5, min(size.x * 0.5 - abs(p.x), size.y * 0.5 - abs(p.y)));
+    float ambShadow = exp(-(dShadow * dShadow) / (2.0 * 3.4 * 3.4)) * (dark ? 0.44 : 0.16);
+    float contactShadow = exp(-(dContact * dContact) / (2.0 * 1.25 * 1.25)) * (dark ? 0.34 : 0.11);
+    float shadowA = clamp((ambShadow + contactShadow) * edgeFade, 0.0, 0.65);
 
+    float fillMask = 1.0 - smoothstep(-0.6, 0.6, dist);
+    if (fillMask < 0.001) {
+        if (shadowA < 0.001) {
+            fragColor = vec4(0.0);
+            return;
+        }
+        vec3 shadowRgb = dark ? vec3(0.0) : vec3(0.05, 0.05, 0.08);
+        fragColor = vec4(shadowRgb * shadowA, shadowA) * qt_Opacity;
+        return;
+    }
+
+    // 2) Cover 居中无变形裁剪采样
     vec2 innerUv = clamp((p + halfCard) / cardSize, vec2(0.0), vec2(1.0));
     vec2 sampleUv = innerUv;
     if (imgWidth > 0.5 && imgHeight > 0.5) {
@@ -47,17 +65,28 @@ void main() {
     }
 
     vec4 tex = texture(source, sampleUv);
-    vec3 paperRgb = dark ? mix(vec3(0.18, 0.18, 0.20), vec3(0.11, 0.11, 0.13), innerUv.y)
-                         : mix(vec3(1.0, 1.0, 1.0), vec3(0.95, 0.95, 0.94), innerUv.y);
+    // 透明图底层采用零偏色中性画纸背衬
+    vec3 paperRgb = dark ? mix(vec3(0.16, 0.16, 0.19), vec3(0.11, 0.11, 0.13), innerUv.y)
+                         : mix(vec3(1.0, 1.0, 1.0), vec3(0.955, 0.955, 0.962), innerUv.y);
     vec3 compositedRgb = tex.rgb + paperRgb * (1.0 - clamp(tex.a, 0.0, 1.0));
-    vec3 rgb = compositedRgb * (1.0 - smoothstep(0.65, 1.0, innerUv.y) * 0.14);
 
-    float innerRing = smoothstep(-2.4, -0.8, dist) * (1.0 - smoothstep(-0.8, 0.35, dist));
-    float topWeight = 1.0 - smoothstep(0.0, 0.58, innerUv.y);
-    float rimAlpha = innerRing * mix(dark ? 0.10 : 0.14, dark ? 0.32 : 0.56, topWeight);
-    float outerAlpha = smoothstep(-0.9, 0.0, dist) * (1.0 - smoothstep(0.0, 0.9, dist)) * 0.08;
-    vec3 outerTint = dark ? vec3(1.0) : vec3(0.08, 0.09, 0.12);
+    // 底部进入玻璃袋的轻微环境遮蔽，增强立体纵深
+    vec3 rgb = compositedRgb * (1.0 - smoothstep(0.66, 1.0, innerUv.y) * 0.11);
 
-    vec3 finalRgb = mix(mix(rgb, vec3(1.0), rimAlpha), outerTint, outerAlpha);
-    fragColor = vec4(finalRgb, 1.0) * fillMask * qt_Opacity;
+    // 3) 精密画片微高光内沿与 1px 轮廓保护（确保纯白/纯黑画面在明暗画布下边界依然清晰利落）
+    float innerRing = smoothstep(-2.0, -0.7, dist) * (1.0 - smoothstep(-0.7, 0.3, dist));
+    float topWeight = 1.0 - smoothstep(0.0, 0.52, innerUv.y);
+    float rimAlpha = innerRing * mix(dark ? 0.08 : 0.18, dark ? 0.24 : 0.52, topWeight);
+
+    float outerStroke = smoothstep(-0.85, 0.0, dist) * (1.0 - smoothstep(0.0, 0.85, dist));
+    float outerAlpha = outerStroke * (dark ? 0.14 : 0.12);
+    vec3 outerTint = dark ? vec3(1.0) : vec3(0.07, 0.07, 0.10);
+
+    vec3 cardRgb = mix(mix(rgb, vec3(1.0), rimAlpha), outerTint, outerAlpha);
+
+    // 合并卡片前景与外部解析阴影（预乘 Alpha 输出）
+    vec3 shadowRgb = dark ? vec3(0.0) : vec3(0.05, 0.05, 0.08);
+    vec3 outRgb = cardRgb * fillMask + (shadowRgb * shadowA) * (1.0 - fillMask);
+    float outA = fillMask + shadowA * (1.0 - fillMask);
+    fragColor = vec4(outRgb, outA) * qt_Opacity;
 }

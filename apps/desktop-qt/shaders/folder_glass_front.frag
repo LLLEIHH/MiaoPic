@@ -13,45 +13,51 @@ layout(std140, binding = 0) uniform buf {
     float texelY;
     float itemWidth;
     float itemHeight;
+    float hasFolderTint;
+    vec4 folderTintColor;
 };
 
 layout(binding = 1) uniform sampler2D backdropSource;
 layout(binding = 2) uniform sampler2D maskSource;
 layout(binding = 3) uniform sampler2D overlaySource;
 
-vec4 computeGlassTint(vec2 uv, bool dark, bool blurOn, float hover) {
-    // 浅色采用清冷薄雾银蓝玻璃底而非纯白，避免将遮挡区缩略图洗白；深色保持烟熏曜石玻璃质感
-    vec3 cTop = dark ? vec3(0.155, 0.164, 0.200) : vec3(0.940, 0.952, 0.980);
-    vec3 cMid = dark ? vec3(0.102, 0.108, 0.135) : vec3(0.922, 0.934, 0.964);
-    vec3 cBot = dark ? vec3(0.066, 0.070, 0.090) : vec3(0.932, 0.940, 0.964);
+vec4 computeGlassTint(vec2 uv, bool dark, bool blurOn, float hover, bool tinted, vec3 tintCol) {
+    // 纯净零偏色 Atelier 建筑级缎面磨砂玻璃（摒弃廉价冷蓝泛白感）
+    vec3 cTop = dark ? vec3(0.165, 0.167, 0.182) : vec3(0.990, 0.990, 0.994);
+    vec3 cMid = dark ? vec3(0.126, 0.128, 0.142) : vec3(0.968, 0.969, 0.975);
+    vec3 cBot = dark ? vec3(0.098, 0.100, 0.112) : vec3(0.946, 0.948, 0.956);
 
-    vec3 baseRgb = (uv.y <= 0.50)
-        ? mix(cTop, cMid, clamp(uv.y / 0.50, 0.0, 1.0))
-        : mix(cMid, cBot, clamp((uv.y - 0.50) / 0.50, 0.0, 1.0));
+    vec3 baseRgb = (uv.y <= 0.45)
+        ? mix(cTop, cMid, clamp(uv.y / 0.45, 0.0, 1.0))
+        : mix(cMid, cBot, clamp((uv.y - 0.45) / 0.55, 0.0, 1.0));
 
-    // 侧翼轻微收敛塑造玻璃厚度
-    float sideFactor = smoothstep(0.0, 0.16, uv.x) * smoothstep(1.0, 0.84, uv.x);
-    baseRgb *= mix(dark ? 0.78 : 0.955, 1.0, sideFactor);
+    // 若用户设置了文件夹自定义颜色，仅在前袋上沿融入克制通透的大气色晕，底部保持中性以保障文字对比度
+    if (tinted) {
+        float upperZone = 1.0 - smoothstep(0.0, 0.72, uv.y);
+        float mixAmt = dark ? mix(0.07, 0.18, upperZone) : mix(0.04, 0.12, upperZone);
+        baseRgb = mix(baseRgb, tintCol, mixAmt);
+    }
 
-    // 仅在顶部边缘保留极克制的玻璃折射微光，不往缩略图遮挡区叠加白色泛白层
-    float topSheen = exp(-pow(uv.y / 0.16, 2.0)) * sideFactor;
-    vec3 sheenTint = dark ? vec3(0.86, 0.90, 1.0) : vec3(0.96, 0.98, 1.0);
-    baseRgb = clamp(baseRgb + sheenTint * (topSheen * (dark ? 0.055 : 0.025)), 0.0, 1.0);
+    // 顶部极轻柔天光玻璃漫反射
+    float sideFactor = smoothstep(0.0, 0.14, uv.x) * smoothstep(1.0, 0.86, uv.x);
+    float topSheen = exp(-pow(uv.y / 0.18, 2.0)) * sideFactor;
+    baseRgb = clamp(baseRgb + vec3(dark ? 0.045 : 0.018) * topSheen, 0.0, 1.0);
 
-    // 悬停时浅色微收冷润度、深色微提层次感，彻底摒弃发白高亮
-    baseRgb = clamp(baseRgb + vec3(dark ? 0.016 : -0.014) * hover, 0.0, 1.0);
+    // 悬停时柔和提亮玻璃光泽
+    baseRgb = clamp(baseRgb + vec3(dark ? 0.018 : 0.008) * hover, 0.0, 1.0);
 
-    // 上半部缩略图重叠区高透（浅色 16%→34%、深色 20%→44%），底部文字区平缓过渡到清晰磨砂承托
-    float a0 = dark ? (blurOn ? 0.20 : 0.40) : (blurOn ? 0.16 : 0.34);
-    float a1 = dark ? (blurOn ? 0.44 : 0.62) : (blurOn ? 0.34 : 0.54);
-    float a2 = dark ? (blurOn ? 0.82 : 0.88) : (blurOn ? 0.74 : 0.84);
-    float tintA = (uv.y <= 0.50)
-        ? mix(a0, a1, clamp(uv.y / 0.50, 0.0, 1.0))
-        : mix(a1, a2, clamp((uv.y - 0.50) / 0.50, 0.0, 1.0));
+    // 上部 42% 高透光学磨砂折射出画片色彩光晕，下部 58% 平滑沉淀为纯净缎面，确保明暗双主题字迹锐利不发浑
+    float a0 = dark ? (blurOn ? 0.28 : 0.52) : (blurOn ? 0.22 : 0.54);
+    float a1 = dark ? (blurOn ? 0.70 : 0.82) : (blurOn ? 0.68 : 0.82);
+    float a2 = dark ? (blurOn ? 0.93 : 0.96) : (blurOn ? 0.92 : 0.96);
 
-    // 悬停时上半部玻璃略增通透度，使内藏缩略图更鲜活
-    float upperFade = 1.0 - smoothstep(0.45, 0.92, uv.y);
-    tintA = clamp(tintA + (dark ? 0.05 : 0.035) * (1.0 - sideFactor) - hover * (blurOn ? 0.045 : 0.035) * upperFade, 0.0, 1.0);
+    float tintA = (uv.y <= 0.44)
+        ? mix(a0, a1, smoothstep(0.0, 0.44, uv.y))
+        : mix(a1, a2, smoothstep(0.44, 0.96, uv.y));
+
+    // 悬停时上沿透光率微增，画片微光更鲜活
+    float upperFade = 1.0 - smoothstep(0.28, 0.68, uv.y);
+    tintA = clamp(tintA - hover * (blurOn ? 0.06 : 0.04) * upperFade, 0.0, 1.0);
 
     return vec4(baseRgb, tintA);
 }
@@ -67,14 +73,14 @@ void main() {
 
     bool dark = darkMode > 0.5;
     bool blurOn = blurEnabled > 0.5;
+    bool tinted = hasFolderTint > 0.5;
     float hover = clamp(hoverAmount, 0.0, 1.0);
 
-    vec4 tint = computeGlassTint(uv, dark, blurOn, hover);
+    vec4 tint = computeGlassTint(uv, dark, blurOn, hover, tinted, folderTintColor.rgb);
     vec4 glassPremul = vec4(tint.rgb * tint.a, tint.a);
 
     if (blurOn) {
-        // 单 Pass 4×4 双线性优化 2D 真高斯模糊（sigma ≈ 2.2 texels @ 0.5× = ~14px 逻辑直径）
-        // 直接消费单张静态背景捕获 FBO，消除双 Pass 异步链竞态与 50% 显存占用
+        // 单 Pass 4×4 双线性优化 2D 真高斯模糊（sigma ≈ 2.2 texels @ 0.5× FBO）
         float tx = max(texelX, 0.0005);
         float ty = max(texelY, 0.0005);
         float minX = tx * 0.5;
@@ -99,42 +105,53 @@ void main() {
         if (bgA > 0.001) {
             vec3 straightBg = clamp(blurred.rgb / bgA, 0.0, 1.0);
             float luma = dot(straightBg, vec3(0.2126, 0.7152, 0.0722));
-            // 适度提升透出色彩饱和度，避免磨砂层把缩略图拉灰发白
-            vec3 satBg = clamp(mix(vec3(luma), straightBg, dark ? 1.22 : 1.30), 0.0, 1.0);
+            // 温和保鲜透射色彩饱和度，透出如磨砂光学玻璃般细腻的画片氛围色
+            vec3 satBg = clamp(mix(vec3(luma), straightBg, dark ? 1.24 : 1.34), 0.0, 1.0);
             glassPremul.rgb = tint.rgb * tint.a + (satBg * bgA) * (1.0 - tint.a);
             glassPremul.a = tint.a + bgA * (1.0 - tint.a);
         }
     }
 
-    // 极细微磨砂颗粒（消除渐变带）
+    // 极细腻蚀刻缎面微粒（消除 8-bit 渐变色带并赋予触觉玻璃质感）
     vec2 px = floor(uv * max(vec2(itemWidth, itemHeight), vec2(1.0)));
     float ign = fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715))));
-    float grain = (ign - 0.5) * (dark ? 0.012 : 0.008);
+    float grain = (ign - 0.5) * (dark ? 0.010 : 0.006);
     glassPremul.rgb = clamp(glassPremul.rgb + vec3(grain * glassPremul.a), vec3(0.0), vec3(glassPremul.a));
     glassPremul *= mask;
 
-    // 双通道边缘：G=克制细腻的内倒角折射边，R=1px 利落外轮廓发丝边（悬停加深轮廓清晰度而非泛白）
+    // 三通道精密光学边缘：G=顶沿 1px 切面折射高光，B=底沿柔反光，R=全周 1px 建筑级发丝边
     vec4 ov = texture(overlaySource, uv);
     float outerRim = ov.r * mask;
-    float innerRim = ov.g * mask;
-    float sideSoft = smoothstep(0.0, 0.14, uv.x) * smoothstep(1.0, 0.86, uv.x);
-    float topSpec = pow(max(1.0 - smoothstep(0.0, 0.36, uv.y), 0.0), 1.8) * mix(0.40, 1.0, sideSoft);
-    float botBounce = smoothstep(0.82, 1.0, uv.y) * sideSoft;
+    float topLip = ov.g * mask;
+    float botLip = ov.b * mask;
 
-    vec3 innerCol = dark ? vec3(0.90, 0.93, 1.0) : vec3(1.0);
-    float innerAlpha = dark
-        ? clamp(innerRim * (0.04 + topSpec * 0.34 + botBounce * 0.08), 0.0, 0.48)
-        : clamp(innerRim * (0.08 + topSpec * 0.40 + botBounce * 0.08), 0.0, 0.52);
+    vec3 topCol = tinted
+        ? mix(vec3(1.0), folderTintColor.rgb, dark ? 0.30 : 0.16)
+        : vec3(1.0);
+    float topAlpha = dark
+        ? clamp(topLip * (0.22 + 0.16 * hover), 0.0, 0.44)
+        : clamp(topLip * (0.78 + 0.16 * hover), 0.0, 0.94);
 
-    vec3 outerCol = dark ? vec3(0.84, 0.88, 0.96) : vec3(0.07, 0.09, 0.15);
+    vec3 botCol = vec3(1.0);
+    float botAlpha = dark
+        ? clamp(botLip * 0.06, 0.0, 0.10)
+        : clamp(botLip * 0.32, 0.0, 0.38);
+
+    vec3 outerCol = dark ? vec3(1.0) : vec3(0.07, 0.07, 0.10);
+    if (tinted && hover > 0.01) {
+        outerCol = mix(outerCol, folderTintColor.rgb, 0.35 * hover);
+    }
     float outerAlpha = dark
-        ? clamp(outerRim * (0.16 + topSpec * 0.22 + botBounce * 0.08 + 0.18 * hover), 0.0, 0.54)
-        : clamp(outerRim * (mix(0.15, 0.10, topSpec) + 0.17 * hover), 0.0, 0.36);
+        ? clamp(outerRim * (0.11 + 0.14 * hover), 0.0, 0.34)
+        : clamp(outerRim * (0.13 + 0.11 * hover), 0.0, 0.30);
 
     vec4 res = glassPremul;
-    vec4 innerPremul = vec4(innerCol * innerAlpha, innerAlpha);
-    res = innerPremul + res * (1.0 - innerPremul.a);
+    vec4 botPremul = vec4(botCol * botAlpha, botAlpha);
+    res = botPremul + res * (1.0 - botPremul.a);
+    vec4 topPremul = vec4(topCol * topAlpha, topAlpha);
+    res = topPremul + res * (1.0 - topPremul.a);
     vec4 outerPremul = vec4(outerCol * outerAlpha, outerAlpha);
     res = outerPremul + res * (1.0 - outerPremul.a);
+
     fragColor = res * qt_Opacity;
 }
