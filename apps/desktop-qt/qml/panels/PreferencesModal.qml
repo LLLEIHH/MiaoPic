@@ -108,13 +108,13 @@ MGlassSplitModal {
         anchors.fill: parent
         spacing: 0
 
-        // 1. 顶部当前分类标题栏（52px，与左侧栏顶栏底分割线严格对齐）
+        // 1. 顶部当前分类标题栏（54px，与 MGlassSplitModal 左侧栏顶栏严格对齐）
         Item {
             Layout.fillWidth: true
-            implicitHeight: 52
+            implicitHeight: 54
 
             RowLayout {
-                anchors { fill: parent; leftMargin: 24; rightMargin: 18 }
+                anchors { fill: parent; leftMargin: 24; rightMargin: 16 }
                 spacing: 12
 
                 MText {
@@ -132,7 +132,8 @@ MGlassSplitModal {
                     iconName: "close"
                     tooltipText: "关闭 (Esc)"
                     buttonSize: 30
-                    iconSize: 16
+                    iconSize: 15
+                    circular: true
                     onClicked: prefModal.closed()
                 }
             }
@@ -177,24 +178,19 @@ MGlassSplitModal {
                 anchors { fill: parent; leftMargin: 24; rightMargin: 18 }
                 spacing: 8
 
-                MText {
-                    Layout.fillWidth: true
-                    Layout.minimumWidth: 0
-                    text: "修改后自动保存"
-                    color: Theme.textMuted
-                    fontSize: Theme.fontSizeXs
-                    elideRight: true
-                }
+                Item { Layout.fillWidth: true }
                 MButton {
                     text: "恢复默认"
                     variant: "ghost"
                     compact: true
+                    pill: true
                     onClicked: AppShellController.resetUiDefaults()
                 }
                 MButton {
                     text: "完成"
                     variant: "primary"
                     compact: true
+                    pill: true
                     onClicked: prefModal.closed()
                 }
             }

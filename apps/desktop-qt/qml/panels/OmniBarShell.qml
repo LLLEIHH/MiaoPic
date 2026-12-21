@@ -1,3 +1,4 @@
+// OmniBarShell.qml — Atelier 胶囊命令行搜索栏（支持词法胶囊、色点预览、? 视觉搜图、以图搜图）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -8,7 +9,6 @@ import MiaoPic
 Rectangle {
     id: bar
 
-    // 供 AppShellController 识别：点击本容器外部时自动退出文本编辑态
     property bool omniBarFocusContainer: true
     property string scopeRaw: ""
     property string scopeLabel: ""
@@ -40,21 +40,10 @@ Rectangle {
         return parts.join(" ")
     }
 
-    function openImageSearchPicker(): void {
-        imageSearchFileDialog.open()
-    }
-
-    function runClipboardImageSearch(): void {
-        AiMcpController.runClipboardImageSearch(bar.currentOmniFilterText())
-    }
-
-    function focusInput(): void {
-        input.forceActiveFocus()
-    }
-
-    function blurInput(): void {
-        input.focus = false
-    }
+    function openImageSearchPicker(): void { imageSearchFileDialog.open() }
+    function runClipboardImageSearch(): void { AiMcpController.runClipboardImageSearch(bar.currentOmniFilterText()) }
+    function focusInput(): void { input.forceActiveFocus() }
+    function blurInput(): void { input.focus = false }
 
     function hasUnclosedQuote(s: string): bool {
         let count = 0
@@ -66,16 +55,10 @@ Rectangle {
 
     function fullQueryText(): string {
         const parts = []
-        if (bar.scopeRaw.length > 0) {
-            parts.push(bar.scopeRaw)
-        }
-        for (let i = 0; i < bar.committedTokens.length; ++i) {
-            parts.push(bar.committedTokens[i].raw)
-        }
+        if (bar.scopeRaw.length > 0) parts.push(bar.scopeRaw)
+        for (let i = 0; i < bar.committedTokens.length; ++i) parts.push(bar.committedTokens[i].raw)
         const pending = input.text.trim()
-        if (pending.length > 0) {
-            parts.push(pending)
-        }
+        if (pending.length > 0) parts.push(pending)
         return parts.join(" ")
     }
 
@@ -99,19 +82,11 @@ Rectangle {
         }
     }
 
-    // 幂等提交：始终先清空 input.text，彻底杜绝 Space 键与 textEdited 重复提交；IME 组合态绝不打断
     function commitCurrent(forceCommit: bool): void {
-        if (input.preeditText.length > 0) {
-            return
-        }
+        if (input.preeditText.length > 0) return
         const raw = input.text.trim()
-        if (raw.length === 0) {
-            input.text = ""
-            return
-        }
-        if (!forceCommit && bar.hasUnclosedQuote(raw)) {
-            return
-        }
+        if (raw.length === 0) { input.text = ""; return }
+        if (!forceCommit && bar.hasUnclosedQuote(raw)) return
         input.text = ""
 
         const parsed = SearchController.parseQuery(raw)
@@ -122,22 +97,17 @@ Rectangle {
         const newTerms = (parsed && parsed.terms) ? parsed.terms : []
         if (newTerms.length > 0) {
             const list = bar.committedTokens.slice()
-            for (let i = 0; i < newTerms.length; ++i) {
-                list.push(newTerms[i])
-            }
+            for (let i = 0; i < newTerms.length; ++i) list.push(newTerms[i])
             bar.committedTokens = list
         }
         bar.scheduleLiveSearch(forceCommit)
     }
 
-    // 供提示浮层点击插入指令或预设色值（如 "C=暖黄" / "A/" / "T=" / "?"）
     function applyHint(insertText: string): void {
         const val = insertText.trim()
         if (val.length === 0) return
         if (val === "?" || val === "？") {
-            if (!bar.isVisualText(input.text)) {
-                input.text = "?" + input.text.trimStart()
-            }
+            if (!bar.isVisualText(input.text)) input.text = "?" + input.text.trimStart()
             input.cursorPosition = input.text.length
             input.forceActiveFocus()
             return
@@ -168,7 +138,6 @@ Rectangle {
         input.forceActiveFocus()
     }
 
-    // 从智能文件夹或外部同步回显胶囊（不反向触发重复搜索）
     function loadQueryText(queryText: string): void {
         bar.syncingExternal = true
         liveSearchTimer.stop()
@@ -217,8 +186,7 @@ Rectangle {
 
     Timer {
         id: liveSearchTimer
-        interval: 160
-        repeat: false
+        interval: 160; repeat: false
         onTriggered: bar.dispatchSearch()
     }
 
@@ -242,8 +210,9 @@ Rectangle {
         }
     }
 
-    implicitHeight: 32
-    radius: Theme.radiusSm
+    implicitHeight: 34
+    radius: 17
+    antialiasing: true
     color: input.activeFocus ? Theme.bgInputFocus : (omniHover.hovered ? Theme.bgInputHover : Theme.bgInput)
     border.width: 1
     border.color: input.activeFocus ? Theme.accent : (omniHover.hovered ? Theme.borderStrong : Theme.borderSubtle)
@@ -253,7 +222,7 @@ Rectangle {
 
     HoverHandler { id: omniHover }
 
-    // 聚焦态极细柔和外环（与 MTextField 保持一致）
+    // 聚焦态柔和外环
     Rectangle {
         anchors { fill: parent; margins: -2 }
         z: -1
@@ -261,35 +230,31 @@ Rectangle {
         color: "transparent"
         border.width: 2
         border.color: Theme.accentRing
-        opacity: input.activeFocus ? 0.60 : 0.0
+        opacity: input.activeFocus ? 0.55 : 0.0
         Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
     }
 
     RowLayout {
-        anchors.fill: parent
-        anchors.leftMargin: 10
-        anchors.rightMargin: 8
+        anchors { fill: parent; leftMargin: 12; rightMargin: 8 }
         spacing: 6
 
         MIcon {
             Layout.alignment: Qt.AlignVCenter
             name: (bar.visualQueryMode || bar.visualBusy) ? "smart" : "search"
-            size: 16
+            size: 15
             color: (bar.visualQueryMode || bar.visualBusy || input.activeFocus) ? Theme.accentText : Theme.textMuted
         }
 
-        // 作用域胶囊（A/ 全局库 · ./ 仅当前层 · B/ 白板）
         MPill {
             Layout.alignment: Qt.AlignVCenter
             visible: bar.scopeRaw.length > 0
             prefix: "域"
-            label: bar.scopeRaw === "A/" ? "全局库" : (bar.scopeRaw === "./" ? "仅当前层" : "白板")
+            label: bar.scopeRaw === "A/" ? "全局" : (bar.scopeRaw === "./" ? "本层" : "白板")
             removable: true
             active: true
             onRemoved: bar.clearScope()
         }
 
-        // 已提交胶囊（由 Rust 词法器单一真源产出：支持色点预览与琥珀色语法降级提示）
         Row {
             id: tokenRow
             Layout.alignment: Qt.AlignVCenter
@@ -306,11 +271,9 @@ Rectangle {
                     readonly property string swatchHex: cap.modelData.colorHex ? String(cap.modelData.colorHex) : ""
 
                     implicitWidth: capRow.implicitWidth + 12
-                    implicitHeight: 20
-                    radius: Theme.radiusXs
-                    color: cap.isIssue ? Theme.bgChip : Theme.accentSoft
-                    border.width: 1
-                    border.color: cap.isIssue ? Theme.statusBusy : Theme.accentRing
+                    implicitHeight: 22
+                    radius: 11
+                    color: cap.isIssue ? Theme.statusBusySoft : Theme.accentSoft
 
                     RowLayout {
                         id: capRow
@@ -319,12 +282,9 @@ Rectangle {
 
                         Rectangle {
                             visible: cap.swatchHex.length > 0
-                            implicitWidth: 8
-                            implicitHeight: 8
-                            radius: 4
+                            implicitWidth: 8; implicitHeight: 8; radius: 4
                             color: cap.swatchHex.length > 0 ? cap.swatchHex : "transparent"
-                            border.width: 1
-                            border.color: Theme.borderSubtle
+                            border.width: 1; border.color: Theme.borderSubtle
                         }
 
                         MText {
@@ -332,12 +292,11 @@ Rectangle {
                             text: cap.modelData.prefix ? String(cap.modelData.prefix) : ""
                             color: cap.isIssue ? Theme.statusBusy : Theme.syntaxText
                             fontSize: Theme.fontSizeXs
-                            fontWeight: Theme.weightRegular
                         }
 
                         MText {
                             text: cap.modelData.label ? String(cap.modelData.label) : String(cap.modelData.raw || "")
-                            color: cap.isIssue ? Theme.statusBusy : Theme.textEmphasis
+                            color: cap.isIssue ? Theme.statusBusy : Theme.textPrimary
                             fontSize: Theme.fontSizeXs
                             fontWeight: Theme.weightEmphasis
                         }
@@ -349,9 +308,8 @@ Rectangle {
 
                             MouseArea {
                                 id: rmCap
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
+                                anchors { fill: parent; margins: -3 }
+                                hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                                 onClicked: bar.removeTokenAt(cap.index)
                             }
                         }
@@ -360,7 +318,6 @@ Rectangle {
             }
         }
 
-        // 活跃 TextInput 永远不被卸载，杜绝中文 IME 与键盘输入焦点丢失
         Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
@@ -370,7 +327,7 @@ Rectangle {
                 anchors.fill: parent
                 verticalAlignment: TextInput.AlignVCenter
                 selectByMouse: true
-                color: Theme.textBody
+                color: Theme.textPrimary
                 selectionColor: Theme.textSelectionBg
                 selectedTextColor: Theme.textSelectionFg
                 font.family: Theme.fontFamily
@@ -380,13 +337,8 @@ Rectangle {
                 clip: true
 
                 onTextEdited: {
-                    if (input.preeditText.length > 0) {
-                        return
-                    }
-                    if (bar.visualQueryMode) {
-                        liveSearchTimer.stop()
-                        return
-                    }
+                    if (input.preeditText.length > 0) return
+                    if (bar.visualQueryMode) { liveSearchTimer.stop(); return }
                     if (input.text.endsWith(" ") && !bar.hasUnclosedQuote(input.text.trim())) {
                         bar.commitCurrent(false)
                     } else {
@@ -395,12 +347,8 @@ Rectangle {
                 }
 
                 Keys.onSpacePressed: (event) => {
-                    if (bar.visualQueryMode) {
-                        return
-                    }
-                    if (input.preeditText.length === 0
-                        && input.text.trim().length > 0
-                        && !bar.hasUnclosedQuote(input.text.trim())) {
+                    if (bar.visualQueryMode) return
+                    if (input.preeditText.length === 0 && input.text.trim().length > 0 && !bar.hasUnclosedQuote(input.text.trim())) {
                         bar.commitCurrent(false)
                         event.accepted = true
                     }
@@ -431,11 +379,8 @@ Rectangle {
                         }
                     } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
                         if (input.preeditText.length === 0) {
-                            if (!bar.visualQueryMode) {
-                                bar.commitCurrent(true)
-                            } else {
-                                liveSearchTimer.stop()
-                            }
+                            if (!bar.visualQueryMode) bar.commitCurrent(true)
+                            else liveSearchTimer.stop()
                             const q = bar.fullQueryText().trim()
                             bar.submitted(q)
                             input.focus = false
@@ -454,64 +399,52 @@ Rectangle {
                 anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter }
                 visible: input.text.length === 0 && input.preeditText.length === 0
                     && bar.committedTokens.length === 0 && bar.scopeRaw.length === 0
-                text: "搜索素材、筛选（F=PNG C=暖黄），或输入 ?描述画面搜图…"
+                text: "搜索素材、颜色或 ?描述画面…"
                 color: Theme.textMuted
-                fontSize: Theme.fontSizeXs
-                fontWeight: Theme.weightRegular
+                fontSize: Theme.fontSizeSm
                 elideRight: true
             }
         }
 
-        // 视觉搜图提示胶囊
+        // 视觉搜图状态胶囊
         Rectangle {
             Layout.alignment: Qt.AlignVCenter
             visible: bar.visualQueryMode || bar.visualBusy
-            implicitWidth: Math.ceil(visualModeLbl.implicitWidth) + 10
+            implicitWidth: Math.ceil(visualModeLbl.implicitWidth) + 12
             implicitHeight: 20
-            radius: Theme.radiusXs
+            radius: 10
             color: Theme.accentSoft
-            border.width: 1
-            border.color: Theme.accentRing
 
             MText {
                 id: visualModeLbl
                 anchors.centerIn: parent
-                text: bar.visualBusy ? "搜图中…" : "回车搜图"
+                text: bar.visualBusy ? "搜图中…" : "↵ 搜图"
                 color: Theme.accentText
                 fontSize: Theme.fontSizeXs
                 fontWeight: Theme.weightEmphasis
             }
         }
 
-        // 快捷键提示胶囊
-        Rectangle {
+        // 静默快捷键徽标
+        MText {
             Layout.alignment: Qt.AlignVCenter
             visible: !bar.hasQuery && !input.activeFocus && !bar.visualBusy
-            implicitWidth: Math.ceil(kbdLbl.implicitWidth) + 10
-            implicitHeight: 20
-            radius: Theme.radiusXs
-            color: Theme.bgChip
-            border.width: 1
-            border.color: Theme.borderSubtle
-
-            MText {
-                id: kbdLbl
-                anchors.centerIn: parent
-                text: "Ctrl K"
-                color: Theme.textMuted
-                fontSize: Theme.fontSizeXs
-            }
+            text: "Ctrl K"
+            color: Theme.textMuted
+            fontSize: Theme.fontSizeXs
+            fontFamily: Theme.fontMono
+            opacity: 0.72
         }
 
-        // 以图搜图按钮（选择本地图片或粘贴剪贴板图片）
         MIconButton {
             id: imageSearchBtn
             Layout.alignment: Qt.AlignVCenter
             visible: LibraryController.libraryOpen
             iconName: "image-search"
             iconSize: 15
-            buttonSize: 22
-            tooltipText: "以图搜图（选择本地图片或粘贴截图）"
+            buttonSize: 24
+            circular: true
+            tooltipText: "以图搜图"
             onClicked: imageSearchMenu.popup(imageSearchBtn, 0, imageSearchBtn.height + 6)
         }
 
@@ -519,17 +452,21 @@ Rectangle {
             Layout.alignment: Qt.AlignVCenter
             visible: bar.hasQuery && !bar.visualQueryMode && LibraryController.libraryOpen && !LibraryController.readOnly
             iconName: "smart"
+            iconSize: 14
+            buttonSize: 22
+            circular: true
             tooltipText: "存为智能文件夹"
-            buttonSize: 20
             onClicked: bar.requestSaveSmartFolder(bar.fullQueryText())
         }
 
         MIconButton {
             Layout.alignment: Qt.AlignVCenter
             visible: bar.hasQuery
-            iconText: "✕"
-            tooltipText: "清空搜索"
-            buttonSize: 20
+            iconName: "close"
+            iconSize: 12
+            buttonSize: 22
+            circular: true
+            tooltipText: "清空"
             onClicked: bar.clearAll()
         }
     }
@@ -539,11 +476,13 @@ Rectangle {
         autoFitWidth: true
 
         MContextMenuItem {
-            text: "选择本地图片搜图…"
+            leadingIconName: "image-search"
+            text: "选择图片搜图…"
             onTriggered: imageSearchFileDialog.open()
         }
         MContextMenuItem {
-            text: "使用剪贴板图片搜图"
+            leadingIconName: "copy"
+            text: "剪贴板图片搜图"
             shortcutHint: "Ctrl+V"
             onTriggered: bar.runClipboardImageSearch()
         }

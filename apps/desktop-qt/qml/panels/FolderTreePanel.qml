@@ -362,14 +362,14 @@ ColumnLayout {
 
         RowLayout {
             anchors.fill: parent; spacing: 6
-            MIcon { Layout.preferredWidth: 16; Layout.preferredHeight: 16; Layout.minimumWidth: 16; Layout.alignment: Qt.AlignVCenter; name: "folder"; size: 16; color: Theme.textMuted }
-            MText { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.alignment: Qt.AlignVCenter; text: "文件夹 (" + LibraryController.totalFolderCount + ")"; color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightRegular; elideRight: true }
+            MText { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.alignment: Qt.AlignVCenter; text: "文件夹"; color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; elideRight: true }
+            MText { visible: LibraryController.totalFolderCount > 0; Layout.alignment: Qt.AlignVCenter; text: String(LibraryController.totalFolderCount); color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontFamily: Theme.fontMono }
             MIconButton {
                 id: createFolderBtn
                 objectName: "createFolderPlusBtn"
                 visible: !LibraryController.readOnly; enabled: LibraryController.libraryOpen
                 Layout.preferredWidth: 22; Layout.preferredHeight: 22; Layout.minimumWidth: 22; Layout.minimumHeight: 22; Layout.alignment: Qt.AlignVCenter
-                iconText: "+"; tooltipText: "新建根文件夹"; buttonSize: 22
+                iconText: "+"; tooltipText: "新建根文件夹"; buttonSize: 22; circular: true
                 onClicked: LibraryController.beginInlineCreateFolder("")
             }
         }
@@ -435,6 +435,7 @@ ColumnLayout {
                 color: fRow.dropHovered ? Theme.selectionFill
                     : (fRow.active ? Theme.bgActive : ((rowHover.hovered && !fRow.isEditingRow) ? Theme.bgHover : "transparent"))
                 border.width: fRow.dropHovered ? 1 : 0; border.color: Theme.accent
+                Behavior on color { ColorAnimation { duration: Theme.animMicro } }
 
                 HoverHandler { id: rowHover }
 
@@ -492,16 +493,16 @@ ColumnLayout {
                     }
 
                     MIcon {
-                        Layout.alignment: Qt.AlignVCenter; Layout.preferredWidth: 16; Layout.preferredHeight: 16
-                        name: fRow.expanded ? "folder-open" : "folder"; size: 16
-                        color: fRow.folderColor.length > 0 ? fRow.folderColor : ((fRow.active || fRow.isEditingRow) ? Theme.textPrimary : Theme.textSecondary)
+                        Layout.alignment: Qt.AlignVCenter; Layout.preferredWidth: 15; Layout.preferredHeight: 15
+                        name: fRow.expanded ? "folder-open" : "folder"; size: 15
+                        color: fRow.folderColor.length > 0 ? fRow.folderColor : ((fRow.active || fRow.isEditingRow) ? Theme.accentText : Theme.textSecondary)
                     }
 
                     MText {
                         visible: !fRow.isEditingRow
                         Layout.fillWidth: true; Layout.alignment: Qt.AlignVCenter
                         text: fRow.name
-                        color: (fRow.active || fRow.dropHovered) ? Theme.textPrimary : Theme.textBody
+                        color: (fRow.active || fRow.dropHovered) ? Theme.accentText : Theme.textBody
                         fontSize: Theme.fontSizeMd; fontWeight: (fRow.active || fRow.dropHovered) ? Theme.weightEmphasis : Theme.weightRegular
                         elideRight: true
                     }
@@ -515,10 +516,11 @@ ColumnLayout {
                     }
 
                     MText {
-                        visible: !fRow.isEditingRow; Layout.alignment: Qt.AlignVCenter
+                        visible: !fRow.isEditingRow && (fRow.dropHovered || fRow.totalCount > 0); Layout.alignment: Qt.AlignVCenter
                         text: fRow.dropHovered ? "+ 归类" : String(fRow.totalCount)
-                        color: fRow.dropHovered ? Theme.accent : Theme.textMuted
-                        fontSize: Theme.fontSizeXs; fontWeight: fRow.dropHovered ? Theme.weightEmphasis : Theme.weightRegular
+                        color: fRow.dropHovered ? Theme.accentText : Theme.textMuted
+                        fontSize: Theme.fontSizeXs; fontFamily: fRow.dropHovered ? Theme.fontFamilyUI : Theme.fontMono
+                        fontWeight: fRow.dropHovered ? Theme.weightEmphasis : Theme.weightRegular
                     }
                 }
             }

@@ -1,4 +1,4 @@
-// MSettingsRow.qml — Monolith Glass 通用设置卡片行（标题 + 说明 + 右侧控制槽 + 可选底部扩展槽）
+// MSettingsRow.qml — Atelier 极简设置行（标题优先 + 可选极简说明 + 右侧控制槽）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -24,7 +24,7 @@ Rectangle {
 
     Layout.fillWidth: true
     Layout.minimumWidth: 0
-    implicitHeight: cardCol.implicitHeight + (rowRoot.surfaceCard ? 26 : 28)
+    implicitHeight: cardCol.implicitHeight + (rowRoot.surfaceCard ? 28 : 28)
     radius: rowRoot.surfaceCard ? Theme.radiusCard : 0
     antialiasing: rowRoot.surfaceCard
     color: rowRoot.surfaceCard ? rowRoot.cardColor : "transparent"
@@ -37,9 +37,9 @@ Rectangle {
             left: parent.left
             right: parent.right
             top: parent.top
-            leftMargin: rowRoot.surfaceCard ? 14 : 4
-            rightMargin: rowRoot.surfaceCard ? 14 : 4
-            topMargin: rowRoot.surfaceCard ? 13 : 14
+            leftMargin: rowRoot.surfaceCard ? 16 : 4
+            rightMargin: rowRoot.surfaceCard ? 16 : 4
+            topMargin: 14
         }
         spacing: 12
 
@@ -52,7 +52,7 @@ Rectangle {
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
                 Layout.rightMargin: 16
-                spacing: 4
+                spacing: 3
 
                 MText {
                     Layout.fillWidth: true
@@ -102,6 +102,6 @@ Rectangle {
         visible: !rowRoot.surfaceCard && rowRoot.showDivider
         anchors { left: parent.left; right: parent.right; bottom: parent.bottom; leftMargin: 4; rightMargin: 4 }
         height: 1
-        color: Theme.borderSection
+        color: Theme.borderSubtle
     }
 }

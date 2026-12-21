@@ -123,11 +123,11 @@ ColumnLayout {
         Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 6
         MText {
             Layout.fillWidth: true; Layout.minimumWidth: 0; elideRight: true
-            text: "相机 EXIF 参数"
-            color: Theme.textEmphasis; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis
+            text: "拍摄参数"
+            color: Theme.textSecondary; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis
         }
         MButton {
-            text: "复制"; compact: true; variant: "ghost"
+            text: "复制"; compact: true; pill: true; variant: "ghost"
             onClicked: OrganizeController.copyTextToClipboard(panelRoot.formatSummary(), "EXIF 参数")
         }
     }
@@ -223,7 +223,7 @@ ColumnLayout {
                 font.family: Theme.fontMono; font.pixelSize: Theme.fontSizeXs; font.weight: Theme.weightRegular; font.hintingPreference: Font.PreferNoHinting; clip: true
             }
             MButton {
-                text: "复制"; compact: true; variant: "ghost"
+                text: "复制"; compact: true; pill: true; variant: "ghost"
                 onClicked: OrganizeController.copyTextToClipboard(
                     Number(panelRoot.exifMeta.gpsLat).toFixed(6) + ", " + Number(panelRoot.exifMeta.gpsLon).toFixed(6),
                     "GPS 坐标"

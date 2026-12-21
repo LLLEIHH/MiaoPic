@@ -71,12 +71,12 @@ ColumnLayout {
     // 1. 模型服务商选择与新增
     MSettingsRow {
         title: "AI 模型服务"
-        description: "配置云端或本地 API，密钥仅在本机加密保存"
 
         MButton {
             text: "+ 添加"
             variant: "ghost"
             compact: true
+            pill: true
             onClicked: AiMcpController.addProvider("自定义服务", "openai-compatible", "https://api.openai.com/v1", "gpt-4.1-mini")
         }
 
@@ -106,15 +106,16 @@ ColumnLayout {
         ]
     }
 
-    // 2. 当前选中服务商详情编辑区（无边框柔和底块，避免框套框）
+    // 2. 当前选中服务商详情编辑区
     Rectangle {
         Layout.fillWidth: true
         Layout.topMargin: 10
         Layout.bottomMargin: 8
         implicitHeight: editCol.implicitHeight + 32
-        radius: Theme.radiusSm
+        radius: Theme.radiusCard
         color: Theme.bgSurfaceSubtle
-        border.width: 0
+        border.width: 1
+        border.color: Theme.borderSubtle
 
         ColumnLayout {
             id: editCol

@@ -1,3 +1,4 @@
+// MToast.qml — Atelier 悬浮胶囊通知条（顺滑微抬进场 + 呼吸状态点）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -24,18 +25,18 @@ Item {
     implicitHeight: pillBox.implicitHeight
     visible: opacity > 0.01
     opacity: toast.shown ? 1.0 : 0.0
+    scale: toast.shown ? 1.0 : 0.96
     transform: Translate {
-        y: toast.shown ? 0 : 8
-        Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+        y: toast.shown ? 0 : -10
+        Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
     }
 
-    Behavior on opacity {
-        NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic }
-    }
+    Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+    Behavior on scale { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
 
     Timer {
         id: hideTimer
-        interval: 2400
+        interval: 2500
         repeat: false
         onTriggered: toast.shown = false
     }
@@ -43,29 +44,27 @@ Item {
     GlassSurface {
         id: pillBox
         anchors.fill: parent
-        implicitWidth: toastRow.implicitWidth + 24
-        implicitHeight: 34
+        implicitWidth: toastRow.implicitWidth + 28
+        implicitHeight: 36
         enableBackdropBlur: false
         tintColor: Theme.bgPopover
         borderColor: Theme.borderHud
-        cornerRadius: Theme.radiusSearch
+        cornerRadius: 18
         enableShadow: true
         enableHighlight: true
+        shadowOffsetY: Theme.isDark ? 8.0 : 6.0
+        shadowBlur: Theme.isDark ? 18.0 : 14.0
 
         RowLayout {
             id: toastRow
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            anchors.leftMargin: 12
-            anchors.rightMargin: 12
+            anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 14; rightMargin: 14 }
             spacing: 8
 
             Item {
                 id: dotWrap
                 Layout.alignment: Qt.AlignVCenter
-                implicitWidth: 11
-                implicitHeight: 11
+                implicitWidth: 10
+                implicitHeight: 10
 
                 readonly property color dotToneColor: {
                     if (toast.tone === "ok" || toast.tone === "success") return Theme.statusOk
@@ -76,18 +75,14 @@ Item {
 
                 Rectangle {
                     anchors.centerIn: parent
-                    width: 11
-                    height: 11
-                    radius: 5.5
+                    width: 10; height: 10; radius: 5
                     color: dotWrap.dotToneColor
-                    opacity: 0.24
+                    opacity: 0.26
                 }
 
                 Rectangle {
                     anchors.centerIn: parent
-                    width: 7
-                    height: 7
-                    radius: 3.5
+                    width: 6; height: 6; radius: 3
                     color: dotWrap.dotToneColor
                 }
             }
@@ -98,6 +93,7 @@ Item {
                 text: toast.message
                 color: Theme.textPrimary
                 fontSize: Theme.fontSizeSm
+                fontWeight: Theme.weightEmphasis
                 elideRight: true
             }
         }

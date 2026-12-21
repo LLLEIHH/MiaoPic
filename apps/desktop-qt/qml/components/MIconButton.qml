@@ -1,3 +1,4 @@
+// MIconButton.qml — Atelier 极简图标按钮（克制留白、顺滑按压回弹、无多余框线噪声）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -12,8 +13,9 @@ Button {
     property string tooltipText: ""
     property bool active: false
     property bool danger: false
+    property bool circular: false
     property int buttonSize: Theme.controlHeight
-    property int iconSize: Math.max(12, Math.round(buttonSize * 0.56 / 2) * 2)
+    property int iconSize: Math.max(12, Math.round(buttonSize * 0.54 / 2) * 2)
 
     readonly property string resolvedSvgName: {
         if (control.iconName.length > 0) return control.iconName
@@ -55,15 +57,16 @@ Button {
     padding: 0
     hoverEnabled: true
     focusPolicy: Qt.NoFocus
-    scale: (control.down && control.enabled) ? 0.93 : 1.0
-    Behavior on scale { NumberAnimation { duration: 95; easing.type: Easing.OutCubic } }
+    scale: (control.down && control.enabled) ? 0.91 : 1.0
+    Behavior on scale { NumberAnimation { duration: Theme.animInstant; easing.type: Easing.OutCubic } }
 
     HoverHandler {
         cursorShape: control.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
     }
 
     contentItem: Item {
-        opacity: control.enabled ? 1.0 : 0.35
+        opacity: control.enabled ? 1.0 : 0.34
+        Behavior on opacity { NumberAnimation { duration: Theme.animMicro } }
 
         MIcon {
             anchors.centerIn: parent
@@ -86,18 +89,15 @@ Button {
     }
 
     background: Rectangle {
-        radius: Theme.radiusSm
+        radius: control.circular ? Math.round(height * 0.5) : Theme.radiusSm
+        antialiasing: true
         opacity: control.enabled ? 1.0 : 0.4
         color: {
             if (control.danger && control.hovered) return Theme.closeHover
             if (control.active) return control.down ? Theme.accentRing : Theme.accentSoft
             return control.down ? Theme.bgPressed : (control.hovered ? Theme.bgHover : "transparent")
         }
-        border.width: control.active ? 1 : 0
-        border.color: Theme.accentRing
-
         Behavior on color { ColorAnimation { duration: Theme.animMicro } }
-        Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
     }
 
     MTooltip {

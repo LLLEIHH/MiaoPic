@@ -127,8 +127,8 @@ MModal {
 
         MText {
             Layout.fillWidth: true
-            text: "预览：" + expModal.previewFileName() + "（可用 {name} {w} {h} {index} {ext}）"
-            color: Theme.textMuted; fontSize: Theme.fontSizeXs; elideRight: true
+            text: expModal.previewFileName()
+            color: Theme.textMuted; fontFamily: Theme.fontMono; fontSize: Theme.fontSizeXs; elideRight: true
         }
     }
 
@@ -137,10 +137,10 @@ MModal {
     RowLayout {
         Layout.fillWidth: true; spacing: 8
         MText { Layout.fillWidth: true; text: StudioController.lastExportSummary; color: Theme.textSecondary; fontSize: Theme.fontSizeXs; elideRight: true }
-        MButton { text: "取消"; compact: true; variant: "ghost"; onClicked: expModal.closed() }
+        MButton { text: "取消"; compact: true; pill: true; variant: "ghost"; onClicked: expModal.closed() }
         MButton {
-            text: StudioController.exportRunning ? "导出中..." : "开始导出"
-            compact: true; variant: "primary"
+            text: StudioController.exportRunning ? "导出中…" : "开始导出"
+            compact: true; pill: true; variant: "primary"
             enabled: !StudioController.exportRunning && expModal.destDir.length > 0 && expModal.pendingAssetIds.length > 0
             onClicked: StudioController.runBatchExport(
                 expModal.pendingAssetIds, expModal.destDir, expModal.targetFormat,

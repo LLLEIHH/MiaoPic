@@ -1,4 +1,4 @@
-// MSlidingNavGroup.qml — 单滑块磨砂悬浮胶囊导航/动作列表（消除跨行间隙闪烁，供偏好设置与插件管理器共用）
+// MSlidingNavGroup.qml — Atelier 单滑块流畅导航组（明暗双态统一细腻层级）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -54,21 +54,31 @@ Item {
         onTriggered: groupRoot.hoveredIdx = -1
     }
 
-    // 共享滑动悬浮胶囊（低对比度通透玻璃层，跨行平滑跟随不闪烁）
+    // 共享滑动活跃底块（在激活项之间平滑滑行）
+    Rectangle {
+        visible: groupRoot.selectable && groupRoot.activeIdx >= 0
+        width: parent.width
+        height: groupRoot.rowHeight
+        radius: Theme.radiusSm
+        y: Math.max(0, groupRoot.activeIdx) * (groupRoot.rowHeight + groupRoot.rowSpacing)
+        color: Theme.accentSoft
+        Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
+        Behavior on color { ColorAnimation { duration: Theme.animNormal } }
+    }
+
+    // 共享滑动悬浮胶囊（非激活项平滑跟随）
     Rectangle {
         width: parent.width
         height: groupRoot.rowHeight
-        radius: 8
+        radius: Theme.radiusSm
         y: groupRoot.pillIdx * (groupRoot.rowHeight + groupRoot.rowSpacing)
         opacity: (groupRoot.hoveredIdx >= 0 && (!groupRoot.selectable || groupRoot.hoveredIdx !== groupRoot.activeIdx)) ? 1.0 : 0.0
-        color: Theme.isDark ? "#12FFFFFF" : "#100F172A"
-        border.width: 1
-        border.color: Theme.isDark ? "#17FFFFFF" : "#120F172A"
+        color: Theme.bgHover
         Behavior on y {
             enabled: groupRoot.pillAnimateY
-            NumberAnimation { duration: 115; easing.type: Easing.OutCubic }
+            NumberAnimation { duration: 120; easing.type: Easing.OutCubic }
         }
-        Behavior on opacity { NumberAnimation { duration: 110; easing.type: Easing.OutQuad } }
+        Behavior on opacity { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutQuad } }
     }
 
     ColumnLayout {
@@ -78,7 +88,7 @@ Item {
 
         Repeater {
             model: groupRoot.items
-            delegate: Rectangle {
+            delegate: Item {
                 id: navRow
                 required property var modelData
                 required property int index
@@ -92,25 +102,10 @@ Item {
 
                 Layout.fillWidth: true
                 implicitHeight: groupRoot.rowHeight
-                radius: 8
-                opacity: navRow.disabled ? 0.5 : 1.0
-                color: navRow.active ? Theme.accentSoft : "transparent"
-                border.width: navRow.active ? 1 : 0
-                border.color: Theme.accentRing
-                Behavior on color { ColorAnimation { duration: 140 } }
-
-                // 深色模式下左侧发光指示条（跟随主题强调色）
-                Rectangle {
-                    visible: navRow.active && Theme.isDark
-                    width: 3
-                    height: 18
-                    radius: 1.5
-                    anchors { left: parent.left; leftMargin: 2; verticalCenter: parent.verticalCenter }
-                    color: Theme.accent
-                }
+                opacity: navRow.disabled ? 0.45 : 1.0
 
                 RowLayout {
-                    anchors { fill: parent; leftMargin: 10; rightMargin: 10 }
+                    anchors { fill: parent; leftMargin: 11; rightMargin: 10 }
                     spacing: 9
 
                     MIcon {
@@ -119,15 +114,15 @@ Item {
                         size: 16
                         color: navRow.active
                             ? Theme.accentText
-                            : (!groupRoot.selectable && navRow.isHovered ? Theme.textPrimary : Theme.textSecondary)
+                            : (navRow.isHovered ? Theme.textPrimary : Theme.textSecondary)
                     }
                     MText {
                         Layout.fillWidth: true
                         Layout.alignment: Qt.AlignVCenter
                         text: String(navRow.modelData.label || "")
                         color: navRow.active
-                            ? Theme.textPrimary
-                            : (groupRoot.selectable ? Theme.textBody : (navRow.isHovered ? Theme.textPrimary : Theme.textSecondary))
+                            ? Theme.accentText
+                            : (navRow.isHovered ? Theme.textPrimary : Theme.textBody)
                         fontSize: Theme.fontSizeSm
                         fontWeight: navRow.active ? Theme.weightEmphasis : Theme.weightRegular
                         elideRight: true

@@ -108,24 +108,27 @@ Item {
 
                     MIcon {
                         Layout.alignment: Qt.AlignVCenter
-                        name: sectionRoot.collapsed ? "chevron-right" : "chevron-down"
+                        name: "chevron-down"
                         size: 12
                         color: Theme.textSecondary
-                    }
-
-                    MIcon {
-                        Layout.alignment: Qt.AlignVCenter
-                        name: "folder-open"
-                        size: 14
-                        color: Theme.accentText
+                        rotation: sectionRoot.collapsed ? -90 : 0
+                        Behavior on rotation { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
                     }
 
                     MText {
                         Layout.alignment: Qt.AlignVCenter
-                        text: "子文件夹 (" + (sectionRoot.subfolders ? sectionRoot.subfolders.length : 0) + ")"
+                        text: "子文件夹"
                         color: Theme.textEmphasis
                         fontSize: Theme.fontSizeSm
                         fontWeight: Theme.weightEmphasis
+                    }
+
+                    MText {
+                        Layout.alignment: Qt.AlignVCenter
+                        text: String(sectionRoot.subfolders ? sectionRoot.subfolders.length : 0)
+                        color: Theme.textMuted
+                        fontSize: Theme.fontSizeXs
+                        fontFamily: Theme.fontMono
                     }
                 }
 
@@ -147,16 +150,13 @@ Item {
 
             // 快捷状态胶囊：一键切换「显示子文件夹内容」与设置项完全同步
             Rectangle {
-                implicitWidth: modePillRow.implicitWidth + 14
+                implicitWidth: modePillRow.implicitWidth + 16
                 implicitHeight: 24
-                radius: Theme.radiusXs
+                radius: 12
                 color: AppShellController.showSubfolderContents
                     ? Theme.accentSoft
                     : (modePillMouse.containsMouse ? Theme.bgHover : Theme.bgChip)
-                border.width: 1
-                border.color: AppShellController.showSubfolderContents
-                    ? Theme.accentRing
-                    : Theme.borderSubtle
+                Behavior on color { ColorAnimation { duration: Theme.animMicro } }
 
                 RowLayout {
                     id: modePillRow
@@ -165,10 +165,10 @@ Item {
 
                     MText {
                         Layout.alignment: Qt.AlignVCenter
-                        text: AppShellController.showSubfolderContents ? "含子文件夹内容" : "仅当前层素材"
+                        text: AppShellController.showSubfolderContents ? "含子目录" : "仅本层"
                         color: AppShellController.showSubfolderContents ? Theme.accentText : Theme.textSecondary
                         fontSize: Theme.fontSizeXs
-                        fontWeight: Theme.weightRegular
+                        fontWeight: AppShellController.showSubfolderContents ? Theme.weightEmphasis : Theme.weightRegular
                     }
                 }
 

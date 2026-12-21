@@ -1,3 +1,4 @@
+// SmartFolderPanel.qml — Atelier 可折叠智能文件夹侧栏区块（零冗余空态提示）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -7,6 +8,8 @@ import MiaoPic
 ColumnLayout {
     id: sfPanel
 
+    property bool collapsed: false
+    signal toggleCollapsed()
     signal requestCreateSmartFolder(string initialQuery)
 
     property string editingSmartId: ""
@@ -17,22 +20,51 @@ ColumnLayout {
     spacing: 2
 
     RowLayout {
-        Layout.fillWidth: true; Layout.leftMargin: 8; Layout.rightMargin: 6; Layout.preferredHeight: 24
+        Layout.fillWidth: true; Layout.leftMargin: 6; Layout.rightMargin: 4; Layout.preferredHeight: 24
         spacing: 4
 
-        MText { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.alignment: Qt.AlignVCenter; text: "智能文件夹 (" + LibraryController.smartFolders.length + ")"; color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightRegular; elideRight: true }
+        Item {
+            Layout.fillWidth: true; Layout.fillHeight: true
+            RowLayout {
+                anchors.fill: parent; spacing: 5
+                MIcon {
+                    Layout.alignment: Qt.AlignVCenter
+                    name: "chevron-down"; size: 11; color: Theme.textMuted
+                    rotation: sfPanel.collapsed ? -90 : 0
+                    Behavior on rotation { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+                }
+                MText {
+                    Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.alignment: Qt.AlignVCenter
+                    text: "智能文件夹"
+                    color: sfHeaderMouse.containsMouse ? Theme.textSecondary : Theme.textMuted
+                    fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; elideRight: true
+                }
+                MText {
+                    visible: LibraryController.smartFolders.length > 0
+                    Layout.alignment: Qt.AlignVCenter
+                    text: String(LibraryController.smartFolders.length)
+                    color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontFamily: Theme.fontMono
+                }
+            }
+            MouseArea {
+                id: sfHeaderMouse
+                anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                onClicked: sfPanel.toggleCollapsed()
+            }
+        }
+
         MIconButton {
             id: createSmartFolderBtn
             objectName: "createSmartFolderPlusBtn"
             visible: !LibraryController.readOnly; enabled: LibraryController.libraryOpen
-            Layout.preferredWidth: 22; Layout.preferredHeight: 22; Layout.minimumWidth: 22; Layout.minimumHeight: 22; Layout.alignment: Qt.AlignVCenter
-            iconText: "+"; tooltipText: "新建智能文件夹"; buttonSize: 22
+            Layout.preferredWidth: 22; Layout.preferredHeight: 22; Layout.alignment: Qt.AlignVCenter
+            iconText: "+"; tooltipText: "新建智能文件夹"; buttonSize: 22; circular: true
             onClicked: sfPanel.requestCreateSmartFolder(LibraryController.activeSearchQuery)
         }
     }
 
     Repeater {
-        model: LibraryController.smartFolders
+        model: sfPanel.collapsed ? [] : LibraryController.smartFolders
         delegate: Rectangle {
             id: sfRow
             required property var modelData
@@ -45,6 +77,7 @@ ColumnLayout {
 
             Layout.fillWidth: true; implicitHeight: 30; radius: Theme.radiusSm
             color: sfRow.active ? Theme.bgActive : ((sfHover.hovered && !sfRow.isInlineRenaming) ? Theme.bgHover : "transparent")
+            Behavior on color { ColorAnimation { duration: Theme.animMicro } }
 
             HoverHandler { id: sfHover }
 
@@ -54,13 +87,13 @@ ColumnLayout {
             }
 
             RowLayout {
-                anchors { fill: parent; leftMargin: 8; rightMargin: 6 }
-                spacing: 7
+                anchors { fill: parent; leftMargin: 10; rightMargin: 8 }
+                spacing: 8
 
-                MIcon { Layout.alignment: Qt.AlignVCenter; Layout.preferredWidth: 16; Layout.preferredHeight: 16; name: "smart"; size: 16; color: sfRow.active ? Theme.accent : Theme.textSecondary }
+                MIcon { Layout.alignment: Qt.AlignVCenter; Layout.preferredWidth: 15; Layout.preferredHeight: 15; name: "smart"; size: 15; color: sfRow.active ? Theme.accentText : Theme.textSecondary }
                 MText {
                     visible: !sfRow.isInlineRenaming; Layout.fillWidth: true; Layout.alignment: Qt.AlignVCenter
-                    text: sfRow.sfName; color: sfRow.active ? Theme.textPrimary : Theme.textBody
+                    text: sfRow.sfName; color: sfRow.active ? Theme.accentText : Theme.textBody
                     fontSize: Theme.fontSizeMd; fontWeight: sfRow.active ? Theme.weightEmphasis : Theme.weightRegular; elideRight: true
                 }
 
@@ -80,21 +113,15 @@ ColumnLayout {
                 RowLayout {
                     visible: sfHover.hovered && !sfRow.isInlineRenaming && !LibraryController.readOnly
                     Layout.alignment: Qt.AlignVCenter; spacing: 2
-                    MIconButton { iconText: "✎"; tooltipText: "重命名智能文件夹"; buttonSize: 20; onClicked: sfPanel.editingSmartId = sfRow.sfId }
-                    MIconButton { iconText: "✕"; tooltipText: "删除智能文件夹"; buttonSize: 20; onClicked: SearchController.deleteSmartFolder(sfRow.sfId) }
+                    MIconButton { iconText: "✎"; tooltipText: "重命名"; buttonSize: 20; circular: true; onClicked: sfPanel.editingSmartId = sfRow.sfId }
+                    MIconButton { iconText: "✕"; tooltipText: "删除"; buttonSize: 20; circular: true; onClicked: SearchController.deleteSmartFolder(sfRow.sfId) }
                 }
 
                 MText {
                     visible: !sfRow.isInlineRenaming && (!sfHover.hovered || LibraryController.readOnly)
-                    Layout.alignment: Qt.AlignVCenter; text: String(sfRow.sfCount); color: Theme.textMuted; fontSize: Theme.fontSizeXs
+                    Layout.alignment: Qt.AlignVCenter; text: String(sfRow.sfCount); color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontFamily: Theme.fontMono
                 }
             }
         }
-    }
-
-    MText {
-        visible: LibraryController.smartFolders.length === 0
-        Layout.fillWidth: true; Layout.leftMargin: 8
-        text: "暂无智能文件夹（可在搜索栏保存）"; color: Theme.textMuted; fontSize: Theme.fontSizeXs; elideRight: true
     }
 }

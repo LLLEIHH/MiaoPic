@@ -1,4 +1,4 @@
-// BottomDock.qml — Monolith Glass 底部 46px 常驻悬浮磨砂 Dock（使用 GlassSurface，距底 14px）
+// BottomDock.qml — Atelier 极简悬浮画廊控制胶囊（常态静默紧凑，单选素材时流畅伸展快捷评分/预览/复制）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -17,6 +17,9 @@ Item {
     readonly property bool popoverOpen: sortMenuOpen
     property int sortGlassEpoch: 0
 
+    readonly property bool singleSelected: dockRoot.selectedCount === 1
+        && dockRoot.selectedAssetIds && dockRoot.selectedAssetIds.length === 1
+
     signal requestOpenLightbox()
 
     function openSortMenu(): void {
@@ -33,18 +36,16 @@ Item {
 
     Timer {
         id: sortCloseTimer
-        interval: 160
-        repeat: false
+        interval: 160; repeat: false
         onTriggered: if (!sortBtnHover.hovered && !sortPopoverHover.hovered) dockRoot.sortMenuOpen = false
     }
 
-    readonly property int displayedRating: (dockRoot.selectedAssetIds && dockRoot.selectedAssetIds.length > 0)
-        ? dockRoot.currentRating : AppShellController.activeRating
-
-    implicitWidth: dockRow.implicitWidth + 24
+    implicitWidth: dockRow.implicitWidth + 20
     implicitHeight: Theme.dockHeight
     width: implicitWidth
     height: Theme.dockHeight
+
+    Behavior on width { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutQuart } }
 
     GlassSurface {
         anchors.fill: parent
@@ -54,6 +55,8 @@ Item {
         borderColor: Theme.borderHud
         cornerRadius: Theme.radiusDock
         enableShadow: true
+        shadowOffsetY: Theme.isDark ? 9.0 : 7.0
+        shadowBlur: Theme.isDark ? 20.0 : 16.0
     }
 
     MouseArea {
@@ -67,7 +70,7 @@ Item {
         anchors.centerIn: parent
         spacing: 8
 
-        // 左段：三态排版引擎切换（瀑布流 / 网格 / 等高行，无外框平滑滑动胶囊）
+        // 1. 图标化三态排版切换（瀑布流 / 网格 / 等高行 — 零冗余文字，流畅滑动指示胶囊）
         Item {
             id: modeSeg
             property bool pillReady: false
@@ -79,20 +82,17 @@ Item {
 
             implicitWidth: modeRow.implicitWidth; implicitHeight: 28
 
-            // 共享滑动活跃胶囊
             Rectangle {
                 id: activeModePill
                 visible: modeSeg.activeModeItem !== null && modeSeg.activeModeItem.width > 0
                 x: modeSeg.activeModeItem ? (modeRow.x + modeSeg.activeModeItem.x) : 0
                 y: 0
-                width: modeSeg.activeModeItem ? modeSeg.activeModeItem.width : 58
+                width: modeSeg.activeModeItem ? modeSeg.activeModeItem.width : 30
                 height: 28
-                radius: Theme.radiusSm
+                radius: 14
                 color: Theme.accentSoft
-                border.width: 0
-
-                Behavior on x { enabled: modeSeg.pillReady; NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
-                Behavior on width { enabled: modeSeg.pillReady; NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+                Behavior on x { enabled: modeSeg.pillReady; NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
+                Behavior on width { enabled: modeSeg.pillReady; NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
                 Behavior on color { ColorAnimation { duration: Theme.animNormal } }
             }
 
@@ -103,41 +103,40 @@ Item {
                 Repeater {
                     id: modeRepeater
                     model: [
-                        { id: "masonry", icon: "masonry", label: "瀑布流" },
-                        { id: "grid", icon: "all", label: "网格" },
-                        { id: "adaptive", icon: "justified", label: "等高行" }
+                        { id: "masonry",  icon: "masonry",   tip: "瀑布流" },
+                        { id: "grid",     icon: "all",       tip: "等比网格" },
+                        { id: "adaptive", icon: "justified", tip: "等高行" }
                     ]
                     delegate: Rectangle {
                         id: modeChip
                         required property var modelData
                         readonly property bool active: AppShellController.activeViewMode === String(modeChip.modelData.id)
 
-                        implicitWidth: modeChipRow.implicitWidth + 14; implicitHeight: 28; radius: Theme.radiusSm
+                        implicitWidth: 30; implicitHeight: 28; radius: 14
                         color: modeChip.active ? "transparent" : (modeHover.pressed ? Theme.bgPressed : (modeHover.containsMouse ? Theme.bgHover : "transparent"))
-                        scale: (modeHover.pressed && !modeChip.active) ? 0.96 : 1.0
+                        scale: (modeHover.pressed && !modeChip.active) ? 0.92 : 1.0
                         Behavior on color { ColorAnimation { duration: Theme.animMicro } }
-                        Behavior on scale { NumberAnimation { duration: 90; easing.type: Easing.OutCubic } }
+                        Behavior on scale { NumberAnimation { duration: Theme.animInstant; easing.type: Easing.OutCubic } }
 
-                        RowLayout {
-                            id: modeChipRow
-                            anchors { horizontalCenter: parent.horizontalCenter; top: parent.top; bottom: parent.bottom }
-                            spacing: 5
-                            MIcon { Layout.alignment: Qt.AlignVCenter; name: String(modeChip.modelData.icon); size: 14; color: modeChip.active ? Theme.accentText : (modeHover.containsMouse ? Theme.textPrimary : Theme.textSecondary) }
-                            MText { Layout.alignment: Qt.AlignVCenter; text: String(modeChip.modelData.label); color: modeChip.active ? Theme.accentText : (modeHover.containsMouse ? Theme.textPrimary : Theme.textSecondary); fontSize: Theme.fontSizeXs; fontWeight: modeChip.active ? Theme.weightEmphasis : Theme.weightRegular }
+                        MIcon {
+                            anchors.centerIn: parent
+                            name: String(modeChip.modelData.icon); size: 15
+                            color: modeChip.active ? Theme.accentText : (modeHover.containsMouse ? Theme.textPrimary : Theme.textSecondary)
                         }
                         MouseArea { id: modeHover; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: AppShellController.activeViewMode = String(modeChip.modelData.id) }
+                        MTooltip { visible: modeHover.containsMouse; text: String(modeChip.modelData.tip) }
                     }
                 }
             }
         }
 
-        Rectangle { implicitWidth: 1; implicitHeight: 20; color: Theme.borderSubtle }
+        Rectangle { implicitWidth: 1; implicitHeight: 16; color: Theme.borderSubtle }
 
-        // 缩略图大小缩放滑块（2~12 列，常用 8C–3C 滑轨直调）
+        // 2. 极简缩放滑轨（2~12 列，悬停浮显列数）
         RowLayout {
-            spacing: 5
+            spacing: 4
 
-            MIconButton { iconText: "−"; tooltipText: "缩小卡片 (Ctrl+滚轮)"; buttonSize: 24; enabled: AppShellController.galleryColumns < 12; onClicked: AppShellController.galleryColumns = AppShellController.galleryColumns + 1 }
+            MIconButton { iconText: "−"; tooltipText: "缩小 (Ctrl+滚轮)"; buttonSize: 24; circular: true; enabled: AppShellController.galleryColumns < 12; onClicked: AppShellController.galleryColumns = AppShellController.galleryColumns + 1 }
 
             Item {
                 id: colSlider
@@ -148,24 +147,22 @@ Item {
 
                 Rectangle {
                     anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter }
-                    height: 3; radius: 2; color: Theme.borderStrong
-                    Rectangle { anchors { left: parent.left; top: parent.top; bottom: parent.bottom } width: parent.width * colSlider.norm; radius: 2; color: Theme.accent }
+                    height: 3; radius: 1.5; color: Theme.borderStrong
+                    Rectangle {
+                        anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
+                        width: parent.width * colSlider.norm; radius: 1.5; color: Theme.accent
+                        Behavior on width { enabled: !colMouse.pressed; NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+                    }
                 }
                 Rectangle {
                     id: colThumb
                     x: Math.round((colSlider.width - width) * colSlider.norm); anchors.verticalCenter: parent.verticalCenter
-                    width: colMouse.pressed ? 14 : (colMouse.containsMouse ? 13 : 12)
+                    width: colMouse.pressed ? 14 : (colMouse.containsMouse ? 13 : 11)
                     height: width; radius: width * 0.5
-                    color: Theme.isDark ? "#F4F4F7" : "#FFFFFF"
+                    color: Theme.isDark ? "#F5F5F7" : "#FFFFFF"
                     border.width: 2; border.color: Theme.accent
-                    Behavior on width { NumberAnimation { duration: 100; easing.type: Easing.OutCubic } }
-
-                    Rectangle {
-                        anchors { fill: parent; margins: -3 }
-                        z: -1; radius: width * 0.5; color: Theme.accentSoft
-                        opacity: colMouse.pressed ? 1.0 : 0.0
-                        Behavior on opacity { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic } }
-                    }
+                    Behavior on width { NumberAnimation { duration: Theme.animInstant; easing.type: Easing.OutCubic } }
+                    Behavior on x { enabled: !colMouse.pressed; NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
                 }
                 MouseArea {
                     id: colMouse
@@ -174,36 +171,36 @@ Item {
                     onPressed: (m) => updateFromX(m.x)
                     onPositionChanged: (m) => { if (pressed) updateFromX(m.x) }
                 }
+                MTooltip { visible: colMouse.containsMouse || colMouse.pressed; text: AppShellController.galleryColumns + " 列" }
             }
 
-            MIconButton { iconText: "+"; tooltipText: "放大卡片 (Ctrl+滚轮)"; buttonSize: 24; enabled: AppShellController.galleryColumns > 2; onClicked: AppShellController.galleryColumns = AppShellController.galleryColumns - 1 }
+            MIconButton { iconText: "+"; tooltipText: "放大 (Ctrl+滚轮)"; buttonSize: 24; circular: true; enabled: AppShellController.galleryColumns > 2; onClicked: AppShellController.galleryColumns = AppShellController.galleryColumns - 1 }
 
-            Rectangle {
-                implicitWidth: colLbl.implicitWidth + 12; implicitHeight: 24; radius: Theme.radiusXs; color: Theme.bgChip
-                MText { id: colLbl; anchors.centerIn: parent; text: AppShellController.galleryColumns + "C"; color: Theme.textBody; fontSize: Theme.fontSizeXs }
+            MText {
+                text: String(AppShellController.galleryColumns)
+                color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontFamily: Theme.fontMono
+                Layout.minimumWidth: 14; horizontalAlignment: Text.AlignHCenter
             }
         }
 
-        Rectangle { implicitWidth: 1; implicitHeight: 20; color: Theme.borderSubtle }
+        Rectangle { implicitWidth: 1; implicitHeight: 16; color: Theme.borderSubtle }
 
-        // 排序图标按钮（悬停向上弹出磨砂排序菜单）+ 随机重洗
+        // 3. 排序 + 随机 + 信息密度
         RowLayout {
-            spacing: 4
+            spacing: 2
 
             Rectangle {
                 id: sortBtn
-                implicitWidth: 28; implicitHeight: 28; radius: Theme.radiusSm
+                implicitWidth: 28; implicitHeight: 28; radius: 14
                 readonly property bool customActive: LibraryController.sortField !== "random"
                     && (LibraryController.sortField !== "importedAt" || LibraryController.sortOrder !== "desc")
                 color: (dockRoot.sortMenuOpen || sortBtn.customActive) ? Theme.accentSoft : (sortBtnHover.hovered ? Theme.bgHover : "transparent")
-                border.width: (dockRoot.sortMenuOpen || sortBtn.customActive) ? 1 : 0; border.color: Theme.accentRing
                 Behavior on color { ColorAnimation { duration: Theme.animMicro } }
-                Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
 
                 MIcon {
                     anchors.centerIn: parent
                     name: LibraryController.sortOrder === "asc" ? "sort-asc" : "sort-desc"
-                    size: 16
+                    size: 15
                     color: (dockRoot.sortMenuOpen || sortBtn.customActive) ? Theme.accentText : (sortBtnHover.hovered ? Theme.textPrimary : Theme.textSecondary)
                 }
 
@@ -231,10 +228,10 @@ Item {
                     open: dockRoot.sortMenuOpen
                     backdropSource: dockRoot.backdropSource
                     captureEpoch: dockRoot.sortGlassEpoch
-                    popoverWidth: 156
+                    popoverWidth: 158
                     contentMargins: 6
                     contentSpacing: 2
-                    cornerRadius: Theme.radiusSm
+                    cornerRadius: Theme.radiusMd
                     hoverBridgeHeight: 16
 
                     HoverHandler {
@@ -256,12 +253,12 @@ Item {
 
                             Layout.fillWidth: true; implicitHeight: 28; radius: Theme.radiusXs
                             color: sortOptRow.isActive ? Theme.accentSoft : (optMouse.containsMouse ? Theme.bgHover : "transparent")
-                            Behavior on color { ColorAnimation { duration: Theme.animFast } }
+                            Behavior on color { ColorAnimation { duration: Theme.animMicro } }
 
                             RowLayout {
                                 anchors { fill: parent; leftMargin: 8; rightMargin: 8 }
                                 spacing: 6
-                                Item { Layout.alignment: Qt.AlignVCenter; implicitWidth: 14; implicitHeight: 14; MIcon { anchors.centerIn: parent; visible: sortOptRow.isActive; name: "check"; size: 14; color: Theme.accentText } }
+                                Item { Layout.alignment: Qt.AlignVCenter; implicitWidth: 14; implicitHeight: 14; MIcon { anchors.centerIn: parent; visible: sortOptRow.isActive; name: "check"; size: 13; color: Theme.accentText } }
                                 MText { Layout.fillWidth: true; Layout.alignment: Qt.AlignVCenter; text: String(sortOptRow.modelData.label); color: sortOptRow.isActive ? Theme.accentText : Theme.textPrimary; fontSize: Theme.fontSizeXs; fontWeight: sortOptRow.isActive ? Theme.weightEmphasis : Theme.weightRegular }
                                 MIcon { Layout.alignment: Qt.AlignVCenter; visible: sortOptRow.isActive && sortOptRow.optId === "random"; name: "shuffle"; size: 12; color: Theme.accentText }
                                 MText { Layout.alignment: Qt.AlignVCenter; visible: sortOptRow.isActive && sortOptRow.optId !== "random"; text: LibraryController.sortOrder === "asc" ? "↑" : "↓"; color: Theme.accentText; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis }
@@ -293,8 +290,7 @@ Item {
 
                                 Layout.fillWidth: true; implicitHeight: 26; radius: Theme.radiusXs
                                 color: orderBtn.isActive ? Theme.accentSoft : (ordMouse.containsMouse ? Theme.bgHover : Theme.bgChip)
-                                border.width: orderBtn.isActive ? 1 : 0; border.color: Theme.accentRing
-                                Behavior on color { ColorAnimation { duration: Theme.animFast } }
+                                Behavior on color { ColorAnimation { duration: Theme.animMicro } }
 
                                 MText { anchors.centerIn: parent; text: String(orderBtn.modelData.label); color: orderBtn.isActive ? Theme.accentText : Theme.textSecondary; fontSize: Theme.fontSizeXs; fontWeight: orderBtn.isActive ? Theme.weightEmphasis : Theme.weightRegular }
                                 MouseArea {
@@ -312,49 +308,45 @@ Item {
             }
 
             MIconButton {
-                iconName: "shuffle"; buttonSize: 28; iconSize: 16
+                iconName: "shuffle"; buttonSize: 28; iconSize: 15; circular: true
                 active: LibraryController.sortField === "random"
                 tooltipText: "随机排序"
                 onClicked: LibraryController.shuffleGallery()
             }
+
+            MIconButton {
+                iconName: AppShellController.showCardMeta ? "eye" : "eye-off"
+                buttonSize: 28; iconSize: 15; circular: true
+                active: AppShellController.showCardMeta
+                tooltipText: AppShellController.showCardMeta ? "隐藏底栏信息" : "显示底栏信息"
+                onClicked: AppShellController.toggleShowCardMeta()
+            }
         }
 
-        Rectangle { implicitWidth: 1; implicitHeight: 20; color: Theme.borderSubtle }
-
-        // 星级评定 + 快速流转入口
+        // 4. 情境扩展区：仅单选 1 项素材时流畅展现快速评分 + 大图预览 + 复制
         RowLayout {
-            spacing: 2
+            visible: dockRoot.singleSelected
+            spacing: 4
+
+            Rectangle { Layout.rightMargin: 2; implicitWidth: 1; implicitHeight: 16; color: Theme.borderSubtle }
 
             MStarRatingRow {
-                rating: dockRoot.displayedRating
+                rating: dockRoot.currentRating
                 interactive: !LibraryController.readOnly
-                buttonSize: 24; iconSize: 16
+                buttonSize: 24; iconSize: 15
                 onStarClicked: (stars) => {
-                    if (dockRoot.selectedAssetIds && dockRoot.selectedAssetIds.length > 0) {
-                        OrganizeController.setRating(dockRoot.selectedAssetIds, stars === dockRoot.currentRating ? 0 : stars)
-                    } else {
-                        AppShellController.toggleRating(stars)
-                    }
+                    OrganizeController.setRating(dockRoot.selectedAssetIds, stars === dockRoot.currentRating ? 0 : stars)
                 }
             }
 
-            MIconButton { iconName: "maximize"; tooltipText: "大图预览 (Space)"; buttonSize: 28; enabled: dockRoot.selectedAssetIds && dockRoot.selectedAssetIds.length > 0; onClicked: dockRoot.requestOpenLightbox() }
-            MIconButton { iconName: "copy"; tooltipText: "复制图片 (Ctrl+C)"; buttonSize: 28; enabled: dockRoot.selectedAssetIds && dockRoot.selectedAssetIds.length > 0 && !TransferController.busyCopy; onClicked: TransferController.copyBitmapToClipboard(dockRoot.selectedAssetIds[0]) }
-        }
-
-        Rectangle { implicitWidth: 1; implicitHeight: 20; color: Theme.borderSubtle }
-
-        // 右段：匹配数/总数统计 + 卡片信息密度开关
-        RowLayout {
-            spacing: 6
-            MText { Layout.alignment: Qt.AlignVCenter; text: LibraryController.currentAssetCount + "/" + LibraryController.countAll; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
             MIconButton {
-                Layout.alignment: Qt.AlignVCenter
-                iconName: AppShellController.showCardMeta ? "eye" : "eye-off"
-                buttonSize: 30; iconSize: 16
-                active: AppShellController.showCardMeta
-                tooltipText: AppShellController.showCardMeta ? "隐藏卡片信息" : "显示卡片信息"
-                onClicked: AppShellController.toggleShowCardMeta()
+                iconName: "maximize"; tooltipText: "大图预览 (Space)"; buttonSize: 28; iconSize: 15; circular: true
+                onClicked: dockRoot.requestOpenLightbox()
+            }
+            MIconButton {
+                iconName: "copy"; tooltipText: "复制图片 (Ctrl+C)"; buttonSize: 28; iconSize: 15; circular: true
+                enabled: !TransferController.busyCopy
+                onClicked: TransferController.copyBitmapToClipboard(dockRoot.selectedAssetIds[0])
             }
         }
     }

@@ -1,4 +1,4 @@
-// PreferencesBrowseTab.qml — 偏好设置：画廊与灯箱标签页
+// PreferencesBrowseTab.qml — Atelier 偏好设置：画廊与灯箱（精简冗余描述，以控件自身清晰传达）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -9,20 +9,18 @@ ColumnLayout {
     id: browseTab
     spacing: 0
 
-    // 分组：画廊显示
     MText {
         Layout.leftMargin: 4
-        Layout.topMargin: 4
+        Layout.topMargin: 6
         Layout.bottomMargin: 2
-        text: "画廊显示"
+        text: "画廊"
         color: Theme.textMuted
         fontSize: Theme.fontSizeXs
         fontWeight: Theme.weightEmphasis
     }
 
-    // 1. 画廊默认排版模式
     MSettingsRow {
-        title: "画廊排版"
+        title: "布局"
         MOptionChipsRow {
             model: [
                 { id: "masonry", label: "瀑布流" },
@@ -34,16 +32,16 @@ ColumnLayout {
         }
     }
 
-    // 2. 画廊列数密度
     MSettingsRow {
-        title: "每行列数（" + AppShellController.galleryColumns + " 列）"
-        description: "在画廊中按 Ctrl + 滚轮也可缩放"
+        title: "每行列数"
         controlSpacing: 6
 
         MIconButton {
-            iconText: "−"
+            iconName: "minus"
+            iconSize: 13
             tooltipText: "减少列数"
             buttonSize: 26
+            circular: true
             enabled: AppShellController.galleryColumns > 2
             onClicked: AppShellController.galleryColumns = AppShellController.galleryColumns - 1
         }
@@ -54,31 +52,29 @@ ColumnLayout {
             onSelected: (v) => { AppShellController.galleryColumns = Number(v) }
         }
         MIconButton {
-            iconText: "+"
+            iconName: "plus"
+            iconSize: 13
             tooltipText: "增加列数"
             buttonSize: 26
+            circular: true
             enabled: AppShellController.galleryColumns < 12
             onClicked: AppShellController.galleryColumns = AppShellController.galleryColumns + 1
         }
     }
 
-    // 3. 缩略图底部元数据
     MSettingsRow {
         title: "卡片底部信息"
-        description: "显示文件名、格式与尺寸"
         MToggleSwitch {
             checked: AppShellController.showCardMeta
             onToggled: (next) => { AppShellController.showCardMeta = next }
         }
     }
 
-    // 4. 显示子文件夹内容开关
     MSettingsRow {
-        title: "显示子文件夹内容"
-        description: "打开文件夹时同时展示子文件夹内的素材"
+        title: "子文件夹内容"
         MOptionChipsRow {
             model: [
-                { id: true, label: "包含子文件夹" },
+                { id: true, label: "含子目录" },
                 { id: false, label: "仅当前层" }
             ]
             currentValue: AppShellController.showSubfolderContents
@@ -86,17 +82,17 @@ ColumnLayout {
         }
     }
 
-    // 5. 文件夹图标大小
     MSettingsRow {
         showDivider: false
-        title: "文件夹图标大小（" + AppShellController.folderIconSize + "px）"
-        description: "调整画廊顶部子文件夹卡片的显示尺寸"
+        title: "子文件夹卡片"
         controlSpacing: 6
 
         MIconButton {
-            iconText: "−"
-            tooltipText: "缩小文件夹图标"
+            iconName: "minus"
+            iconSize: 13
+            tooltipText: "缩小"
             buttonSize: 26
+            circular: true
             enabled: AppShellController.folderIconSize > 120
             onClicked: AppShellController.folderIconSize = AppShellController.folderIconSize - 16
         }
@@ -111,29 +107,28 @@ ColumnLayout {
             onSelected: (v) => { AppShellController.folderIconSize = Number(v) }
         }
         MIconButton {
-            iconText: "+"
-            tooltipText: "放大文件夹图标"
+            iconName: "plus"
+            iconSize: 13
+            tooltipText: "放大"
             buttonSize: 26
+            circular: true
             enabled: AppShellController.folderIconSize < 328
             onClicked: AppShellController.folderIconSize = AppShellController.folderIconSize + 16
         }
     }
 
-    // 分组：全屏灯箱
     MText {
         Layout.leftMargin: 4
         Layout.topMargin: 18
         Layout.bottomMargin: 2
-        text: "全屏灯箱"
+        text: "灯箱"
         color: Theme.textMuted
         fontSize: Theme.fontSizeXs
         fontWeight: Theme.weightEmphasis
     }
 
-    // 5. 灯箱默认画布背景
     MSettingsRow {
-        title: "灯箱默认背景"
-        description: "棋盘背景便于查看透明区域"
+        title: "默认背景"
         MOptionChipsRow {
             model: [
                 { id: "auto", label: "跟随" },
@@ -147,11 +142,9 @@ ColumnLayout {
         }
     }
 
-    // 6. 幻灯片巡检间隔
     MSettingsRow {
         showDivider: false
-        title: "幻灯片播放间隔 (" + ShortcutRegistry.seqLightboxSlideshow + ")"
-        description: "灯箱自动播放时每张图的停留时长"
+        title: "幻灯片间隔 (" + ShortcutRegistry.seqLightboxSlideshow + ")"
         MOptionChipsRow {
             model: [2, 3, 5, 8]
             labelSuffix: "s"

@@ -130,24 +130,20 @@ MModal {
                 Layout.fillWidth: true
                 spacing: 6
 
-                MText { Layout.preferredWidth: 88; text: "同步方式："; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
+                MText { Layout.preferredWidth: 82; text: "同步方式"; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
                 MButton {
-                    text: "本地 / NAS / 挂载盘"; compact: true
+                    text: "本地 / NAS / 挂载盘"; compact: true; pill: true
                     active: modalRoot.backendInput === "fs"
                     onClicked: { modalRoot.backendInput = "fs"; modalRoot.dirty = true }
                 }
-                MText {
-                    Layout.fillWidth: true
-                    text: "网盘或云存储可挂载为本地盘后使用"
-                    color: Theme.textMuted; fontSize: Theme.fontSizeXs; elideRight: true
-                }
+                Item { Layout.fillWidth: true }
             }
 
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 6
 
-                MText { Layout.preferredWidth: 88; text: "同步目录："; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
+                MText { Layout.preferredWidth: 82; text: "同步目录"; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
                 MTextField {
                     id: remotePathField
                     fieldHeight: 30
@@ -176,7 +172,7 @@ MModal {
                 Layout.fillWidth: true
                 spacing: 6
 
-                MText { Layout.preferredWidth: 88; text: "本机设备 ID："; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
+                MText { Layout.preferredWidth: 82; text: "设备 ID"; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
                 MTextField {
                     id: deviceIdField
                     Layout.minimumWidth: 160
@@ -265,19 +261,14 @@ MModal {
             Layout.fillWidth: true
             spacing: 8
 
-            MText {
-                Layout.fillWidth: true
-                text: "增量同步，不会直接覆盖本地数据"
-                color: Theme.textMuted
-                fontSize: Theme.fontSizeXs
-            }
+            Item { Layout.fillWidth: true }
             MButton {
-                text: "保存"; compact: true
+                text: "保存"; compact: true; pill: true
                 enabled: !LibraryController.readOnly && !SyncController.syncing && SyncController.syncSupported
                 onClicked: modalRoot.submitSync(false)
             }
             MButton {
-                text: SyncController.syncing ? "同步中..." : "立即同步"; compact: true; variant: "primary"
+                text: SyncController.syncing ? "同步中…" : "立即同步"; compact: true; pill: true; variant: "primary"
                 enabled: !LibraryController.readOnly && !SyncController.syncing && SyncController.syncSupported && modalRoot.remotePathInput.trim().length > 0
                 onClicked: modalRoot.submitSync(true)
             }

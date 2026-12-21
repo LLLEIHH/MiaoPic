@@ -38,24 +38,21 @@ MModal {
             onSelected: (v) => { dupModal.scanMode = String(v); dupModal.rescan() }
         }
 
-        RowLayout {
+        MOptionChipsRow {
             visible: dupModal.scanMode === "similar"
             spacing: 4
-            MText { text: "阈值:"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
-            MOptionChipsRow {
-                spacing: 4
-                model: [4, 8, 12]
-                labelPrefix: "≤"
-                currentValue: dupModal.hammingDist
-                onSelected: (v) => { dupModal.hammingDist = Number(v); dupModal.rescan() }
-            }
+            model: [4, 8, 12]
+            labelPrefix: "≤"
+            currentValue: dupModal.hammingDist
+            onSelected: (v) => { dupModal.hammingDist = Number(v); dupModal.rescan() }
         }
 
         Item { Layout.fillWidth: true }
 
         MButton {
-            text: StudioController.duplicateScanning ? "扫描中..." : "重新扫描"
+            text: StudioController.duplicateScanning ? "扫描中…" : "重新扫描"
             compact: true
+            pill: true
             enabled: !StudioController.duplicateScanning
             onClicked: dupModal.rescan()
         }
@@ -95,8 +92,8 @@ MModal {
 
             MButton {
                 visible: StudioController.duplicateRedundantCount > 0 && !LibraryController.readOnly
-                text: "保留最高清 · 清理其余 " + StudioController.duplicateRedundantCount + " 项"
-                compact: true; variant: "primary"
+                text: "清理其余 " + StudioController.duplicateRedundantCount + " 项"
+                compact: true; pill: true; variant: "primary"
                 onClicked: {
                     const ids = StudioController.recommendedRedundantIds()
                     if (ids.length > 0) {
@@ -229,6 +226,6 @@ MModal {
     RowLayout {
         Layout.fillWidth: true
         Item { Layout.fillWidth: true }
-        MButton { text: "关闭"; compact: true; onClicked: dupModal.closed() }
+        MButton { text: "关闭"; compact: true; pill: true; onClicked: dupModal.closed() }
     }
 }

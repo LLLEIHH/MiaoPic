@@ -1,4 +1,4 @@
-// MasonryCardItem.qml — MiaoPic v3 圆角画框缩略图卡片（单通道 SDF 圆角裁切 + 顶层高亮选框 + 3 色主色调点）
+// MasonryCardItem.qml — Atelier 画廊缩略图卡片（无内割线纯净画框 + 丝滑浮起阴影 + 极简微角标）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -72,12 +72,12 @@ Item {
     onCardHydratingChanged: if (!card.cardHydrating) card.syncLoadLatch()
     onCardFastScrollingChanged: if (!card.cardFastScrolling && card.cacheOnlyLoad && thumbImage.status !== Image.Ready) card.cacheOnlyLoad = false
 
-    // 卡片轻柔环境底影（浅色/深色双主题轻盈悬浮层次，零离屏 FBO 开销）
+    // 轻盈柔和环境底影（悬停时丝滑扩散）
     Rectangle {
         anchors {
             fill: cardSurface
-            topMargin: card.isHovered ? 3 : 1
-            bottomMargin: card.isHovered ? -4 : -1
+            topMargin: card.isHovered ? 4 : 1
+            bottomMargin: card.isHovered ? -5 : -2
             leftMargin: card.isHovered ? -1 : 0
             rightMargin: card.isHovered ? -1 : 0
         }
@@ -85,22 +85,28 @@ Item {
         color: card.isHovered ? Theme.shadowCardHover : Theme.shadowCardColor
         z: -2
         Behavior on color { ColorAnimation { duration: Theme.animFast } }
+        Behavior on anchors.topMargin { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
+        Behavior on anchors.bottomMargin { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
     }
 
-    // 多选强调色柔和外环光晕
+    // 选中强调色外环光晕
     Rectangle {
-        visible: card.isSelected
-        anchors { fill: cardSurface; margins: -2 }
-        radius: Theme.radiusCard + 2; color: "transparent"; border.width: 2; border.color: Theme.accentRing; z: -1
+        opacity: card.isSelected ? 1.0 : 0.0
+        visible: opacity > 0.01
+        anchors { fill: cardSurface; margins: -3 }
+        radius: Theme.radiusCard + 3; color: "transparent"; border.width: 2; border.color: Theme.accentRing; z: -1
+        Behavior on opacity { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic } }
     }
 
     Rectangle {
         id: cardSurface
-        anchors.fill: parent; radius: Theme.radiusCard
+        anchors.fill: parent
+        radius: Theme.radiusCard
+        antialiasing: true
         color: (card.isHovered && !card.isSelected) ? Theme.bgCardHover : Theme.bgCard
         transform: Translate {
-            y: (card.isHovered && !card.isSelected) ? -2 : 0
-            Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+            y: (card.isHovered && !card.isSelected) ? -3 : 0
+            Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
         }
         Behavior on color { ColorAnimation { duration: Theme.animMicro } }
 
@@ -164,95 +170,90 @@ Item {
                 property real bottomRadius: card.cardFooterHeight > 0 ? 0 : Math.max(1, Theme.radiusCard - 1)
                 property real lutEnabled: (card.gridLutEnabled && card.gridLutSource !== null) ? 1.0 : 0.0
                 fragmentShader: "qrc:/qt/qml/MiaoPic/shaders/rounded_clip.frag.qsb"
-                Behavior on opacity { enabled: card.wantLodUpgrade && lodImage.status === Image.Ready; NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+                Behavior on opacity { enabled: card.wantLodUpgrade && lodImage.status === Image.Ready; NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
             }
 
             Column {
                 anchors.centerIn: parent; spacing: 3
                 visible: !card.cardOffline && !card.cacheOnlyLoad && card.shouldLoadThumb && thumbImage.status === Image.Error
                 MText { anchors.horizontalCenter: parent.horizontalCenter; text: "无法解码"; color: Theme.textMuted; fontSize: Theme.fontSizeSm; fontWeight: Theme.weightEmphasis }
-                MText { anchors.horizontalCenter: parent.horizontalCenter; visible: card.cardExt.length > 0; text: card.cardExt.toUpperCase(); color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+                MText { anchors.horizontalCenter: parent.horizontalCenter; visible: card.cardExt.length > 0; text: card.cardExt.toUpperCase(); color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontFamily: Theme.fontMono }
             }
 
             Column {
-                anchors.centerIn: parent; spacing: 4; visible: card.cardOffline
+                anchors.centerIn: parent; spacing: 3; visible: card.cardOffline
                 MText { anchors.horizontalCenter: parent.horizontalCenter; text: "离线卷"; color: Theme.statusBusy; fontSize: Theme.fontSizeMd; fontWeight: Theme.weightEmphasis }
-                MText { anchors.horizontalCenter: parent.horizontalCenter; text: "原文件暂不可达"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
             }
 
-            MText { anchors.centerIn: parent; visible: !card.cardOffline && card.cardImageUrl.length === 0; text: "#" + card.cardIndex; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+            MText { anchors.centerIn: parent; visible: !card.cardOffline && card.cardImageUrl.length === 0; text: "#" + card.cardIndex; color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontFamily: Theme.fontMono }
 
-            // 左上角：素材叠放角标（点击展开叠内变体与衍生 DAG）与 AI 来源标识
+            // 左上角：叠放角标与 AI 标识（极简药丸，不抢画幅焦点）
             Row {
-                anchors { top: parent.top; left: parent.left; margins: 6 }
+                anchors { top: parent.top; left: parent.left; margins: 7 }
                 spacing: 4
                 Rectangle {
                     visible: card.cardStackCount > 1 && card.cardStackId.length > 0
-                    width: stackBadgeLbl.implicitWidth + 12; height: 20; radius: Theme.radiusXs
+                    width: stackBadgeLbl.implicitWidth + 12; height: 20; radius: 10
                     color: stackBadgeMouse.containsMouse ? Theme.accent : Theme.glassBadge
-                    border.width: 1; border.color: Theme.accentRing
+                    Behavior on color { ColorAnimation { duration: Theme.animMicro } }
                     MText {
                         id: stackBadgeLbl; anchors.centerIn: parent
                         text: "❐ " + card.cardStackCount
-                        color: stackBadgeMouse.containsMouse ? "#FFFFFF" : Theme.accentText
-                        fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis
+                        color: stackBadgeMouse.containsMouse ? Theme.textOnAccent : Theme.accentText
+                        fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; fontFamily: Theme.fontMono
                     }
                     MouseArea {
-                        id: stackBadgeMouse; anchors.fill: parent; hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: (mouse) => {
-                            mouse.accepted = true
-                            AiMcpController.openStackDrawer(card.cardStackId)
-                        }
+                        id: stackBadgeMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: (mouse) => { mouse.accepted = true; AiMcpController.openStackDrawer(card.cardStackId) }
                     }
                 }
                 Rectangle {
                     visible: card.cardProvenance === "ai_generated" && !card.cardOffline
-                    width: aiProvLbl.implicitWidth + 10; height: 20; radius: Theme.radiusXs
-                    color: Theme.glassBadge; border.width: 1; border.color: Theme.borderHud
-                    MText { id: aiProvLbl; anchors.centerIn: parent; text: "AI"; color: Theme.textSecondary; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis }
+                    width: aiProvLbl.implicitWidth + 10; height: 18; radius: 9
+                    color: Theme.glassBadge
+                    MText { id: aiProvLbl; anchors.centerIn: parent; text: "AI"; color: Theme.textSecondary; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; fontFamily: Theme.fontMono }
                 }
             }
 
-            // 右上角：星级与 HDR 徽标（更收敛精致的 20px 玻璃角标）
+            // 右上角：克制微角标（星级 / HDR / 色域）
             Row {
-                anchors { top: parent.top; right: parent.right; margins: 6 }
+                anchors { top: parent.top; right: parent.right; margins: 7 }
                 spacing: 4
                 Rectangle {
-                    visible: card.cardRating > 0; width: starBadgeLbl.implicitWidth + 10; height: 20; radius: Theme.radiusXs
-                    color: Theme.glassBadge; border.width: 1; border.color: Theme.borderHud
-                    MText { id: starBadgeLbl; anchors.centerIn: parent; text: "★ " + card.cardRating; color: Theme.starActive; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis }
+                    visible: card.cardRating > 0; width: starBadgeLbl.implicitWidth + 10; height: 18; radius: 9
+                    color: Theme.glassBadge
+                    MText { id: starBadgeLbl; anchors.centerIn: parent; text: "★ " + card.cardRating; color: Theme.starActive; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; fontFamily: Theme.fontMono }
                 }
                 Rectangle {
-                    visible: card.isHdrAsset && !card.cardOffline; width: hdrBadgeLbl.implicitWidth + 10; height: 20; radius: Theme.radiusXs
-                    color: Theme.glassBadge; border.width: 1; border.color: Theme.accentRing
-                    MText { id: hdrBadgeLbl; anchors.centerIn: parent; text: "HDR"; color: Theme.accentText; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis }
+                    visible: card.isHdrAsset && !card.cardOffline; width: hdrBadgeLbl.implicitWidth + 10; height: 18; radius: 9
+                    color: Theme.glassBadge
+                    MText { id: hdrBadgeLbl; anchors.centerIn: parent; text: "HDR"; color: Theme.accentText; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; fontFamily: Theme.fontMono }
                 }
                 Rectangle {
                     visible: !card.isHdrAsset && !card.cardOffline && card.cardColorBadge.length > 0
-                    width: colorBadgeLbl.implicitWidth + 10; height: 20; radius: Theme.radiusXs
-                    color: Theme.glassBadge; border.width: 1; border.color: Theme.borderHud
-                    MText { id: colorBadgeLbl; anchors.centerIn: parent; text: card.cardColorBadge; color: Theme.textBody; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis }
+                    width: colorBadgeLbl.implicitWidth + 10; height: 18; radius: 9
+                    color: Theme.glassBadge
+                    MText { id: colorBadgeLbl; anchors.centerIn: parent; text: card.cardColorBadge; color: Theme.textBody; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; fontFamily: Theme.fontMono }
                 }
             }
 
-            // 左下角分辨率与格式角标（仅隐藏底栏且未选中时悬停显示）
+            // 隐藏底栏时悬停轻柔淡入元信息胶囊
             Rectangle {
-                visible: card.isHovered && !card.isSelected && card.cardFooterHeight === 0 && !card.cardOffline && card.cardSubtitle.length > 0
-                anchors { left: parent.left; bottom: parent.bottom; margins: 6 }
-                width: Math.min(parent.width - 12, metaBadgeText.implicitWidth + 12); height: 20; radius: Theme.radiusXs
-                color: Theme.glassBadge; border.width: 1; border.color: Theme.borderHud
-                MText { id: metaBadgeText; anchors.centerIn: parent; width: parent.width - 10; horizontalAlignment: Qt.AlignHCenter; text: card.cardSubtitle; color: Theme.textBody; fontSize: Theme.fontSizeXs; elideRight: true }
+                opacity: (card.isHovered && !card.isSelected && card.cardFooterHeight === 0 && !card.cardOffline && card.cardSubtitle.length > 0) ? 1.0 : 0.0
+                visible: opacity > 0.01
+                anchors { left: parent.left; bottom: parent.bottom; margins: 7 }
+                width: Math.min(parent.width - 14, metaBadgeText.implicitWidth + 14); height: 20; radius: 10
+                color: Theme.glassBadge
+                Behavior on opacity { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic } }
+                MText { id: metaBadgeText; anchors.centerIn: parent; width: parent.width - 10; horizontalAlignment: Qt.AlignHCenter; text: card.cardSubtitle; color: Theme.textPrimary; fontSize: Theme.fontSizeXs; elideRight: true }
             }
         }
 
-        // 固定高度底栏
+        // 极简画册底栏（无多余横割线，靠留白与字阶自然区隔）
         Item {
             visible: card.cardFooterHeight > 0
             anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
             height: card.cardFooterHeight
-
-            Rectangle { anchors { top: parent.top; left: parent.left; right: parent.right } height: 1; color: Theme.borderSubtle }
 
             Column {
                 anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 10; rightMargin: 10 }
@@ -260,44 +261,43 @@ Item {
 
                 MText {
                     width: parent.width
-                    text: card.cardTitle.length > 0 ? card.cardTitle : ("素材 #" + card.cardIndex)
-                    color: (card.isSelected || card.isHovered) ? Theme.textPrimary : Theme.textBody
-                    fontSize: Theme.fontSizeMd; fontWeight: card.isSelected ? Theme.weightEmphasis : Theme.weightRegular; elideRight: true
+                    text: card.cardTitle.length > 0 ? card.cardTitle : ("#" + card.cardIndex)
+                    color: (card.isSelected || card.isHovered) ? Theme.textPrimary : Theme.textEmphasis
+                    fontSize: Theme.fontSizeMd
+                    fontWeight: card.isSelected ? Theme.weightEmphasis : Theme.weightRegular
+                    elideRight: true
                 }
 
                 RowLayout {
                     width: parent.width; spacing: 6
                     MText {
-                        Layout.fillWidth: true
-                        Layout.minimumWidth: 0
-                        Layout.alignment: Qt.AlignVCenter
+                        Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.alignment: Qt.AlignVCenter
                         text: card.cardSubtitle.length > 0 ? card.cardSubtitle : (Math.round(card.width) + "×" + Math.round(card.height))
-                        color: card.cardOffline ? Theme.statusBusy : Theme.textSecondary; fontSize: Theme.fontSizeXs; elideRight: true
+                        color: card.cardOffline ? Theme.statusBusy : Theme.textMuted
+                        fontSize: Theme.fontSizeXs; elideRight: true
                     }
-                    // 3 色主色调微圆点（静态 3 槽零 Repeater QObject 抖动）
                     Row {
                         id: dotRow
                         Layout.alignment: Qt.AlignVCenter
                         visible: card.cardColors && card.cardColors.length > 0; spacing: 3
-                        Rectangle { visible: card.cardColors && card.cardColors.length > 0; width: 7; height: 7; radius: 4; color: (card.cardColors && card.cardColors.length > 0) ? card.cardColors[0] : "transparent"; border.width: 1; border.color: Theme.borderCard }
-                        Rectangle { visible: card.cardColors && card.cardColors.length > 1; width: 7; height: 7; radius: 4; color: (card.cardColors && card.cardColors.length > 1) ? card.cardColors[1] : "transparent"; border.width: 1; border.color: Theme.borderCard }
-                        Rectangle { visible: card.cardColors && card.cardColors.length > 2; width: 7; height: 7; radius: 4; color: (card.cardColors && card.cardColors.length > 2) ? card.cardColors[2] : "transparent"; border.width: 1; border.color: Theme.borderCard }
+                        Rectangle { visible: card.cardColors && card.cardColors.length > 0; width: 6; height: 6; radius: 3; color: (card.cardColors && card.cardColors.length > 0) ? card.cardColors[0] : "transparent"; border.width: 0.5; border.color: Theme.borderCard }
+                        Rectangle { visible: card.cardColors && card.cardColors.length > 1; width: 6; height: 6; radius: 3; color: (card.cardColors && card.cardColors.length > 1) ? card.cardColors[1] : "transparent"; border.width: 0.5; border.color: Theme.borderCard }
+                        Rectangle { visible: card.cardColors && card.cardColors.length > 2; width: 6; height: 6; radius: 3; color: (card.cardColors && card.cardColors.length > 2) ? card.cardColors[2] : "transparent"; border.width: 0.5; border.color: Theme.borderCard }
                     }
                 }
             }
         }
 
-        // 暗房顶部 1px 微光边缘（零 FBO，赋予卡片精密立体感）
+        // 暗室模式顶部 1px 柔和边缘光
         Rectangle {
             visible: Theme.isDark && !card.isSelected
             anchors { left: parent.left; right: parent.right; top: parent.top; leftMargin: Theme.radiusCard; rightMargin: Theme.radiusCard; topMargin: 1 }
-            height: 1; z: 49
-            color: "#FFFFFF"
-            opacity: card.isHovered ? 0.18 : 0.07
+            height: 1; z: 49; color: "#FFFFFF"
+            opacity: card.isHovered ? 0.16 : 0.06
             Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
         }
 
-        // 顶层圆角边框与选中高亮框
+        // 顶层圆角边框与选中强调框
         Rectangle {
             anchors.fill: parent; z: 50; radius: Theme.radiusCard; color: "transparent"
             border.width: card.isSelected ? 2 : 1

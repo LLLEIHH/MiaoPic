@@ -347,12 +347,12 @@ ColumnLayout {
     // 4. AI / MCP 批次操作历史与一键撤销
     MSettingsRow {
         title: "AI 操作记录"
-        description: "AI 对素材库的修改均可在此撤销"
 
         MButton {
             text: "刷新"
             variant: "ghost"
             compact: true
+            pill: true
             onClicked: AiMcpController.refreshBatches()
         }
 

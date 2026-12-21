@@ -1,3 +1,4 @@
+// MContextMenu.qml — Atelier 磨砂上下文菜单（微缩放弹出动效 + 自动贴合宽度）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -7,11 +8,8 @@ import MiaoPic
 Menu {
     id: menuRoot
 
-    /// 控制当前子菜单在父菜单中的入口行是否显示（切勿直接绑定 Popup.visible！）
     property bool menuVisible: true
-    /// 开启后按可见菜单项实际文本宽度自动贴合（保证左右留白严格一致）
     property bool autoFitWidth: false
-    /// 可选显式指定磨砂玻璃采样背景源；为空时自动查找主窗口 shellBackdropRoot（与 Overlay.overlay 同级，无循环）
     property Item backdropSource: null
     property Item autoBackdropSource: null
     property int glassEpoch: 0
@@ -21,14 +19,17 @@ Menu {
 
     cascade: true
     popupType: Popup.Item
-    implicitWidth: 236
+    implicitWidth: 232
     padding: 5
 
     enter: Transition {
-        NumberAnimation { property: "opacity"; from: 0.0; to: 1.0; duration: Theme.animMicro; easing.type: Easing.OutCubic }
+        ParallelAnimation {
+            NumberAnimation { property: "opacity"; from: 0.0; to: 1.0; duration: Theme.animMicro; easing.type: Easing.OutCubic }
+            NumberAnimation { property: "scale"; from: 0.96; to: 1.0; duration: Theme.animFast; easing.type: Easing.OutQuart }
+        }
     }
     exit: Transition {
-        NumberAnimation { property: "opacity"; from: 1.0; to: 0.0; duration: 85; easing.type: Easing.OutQuad }
+        NumberAnimation { property: "opacity"; from: 1.0; to: 0.0; duration: 95; easing.type: Easing.OutQuad }
     }
 
     Timer {
@@ -175,8 +176,8 @@ Menu {
         cornerRadius: Theme.radiusMd
         enableShadow: true
         enableHighlight: true
-        shadowOffsetY: Theme.isDark ? 6.0 : 4.0
-        shadowBlur: Theme.isDark ? 15.0 : 11.0
+        shadowOffsetY: Theme.isDark ? 7.0 : 5.0
+        shadowBlur: Theme.isDark ? 18.0 : 14.0
     }
 
     delegate: MContextMenuItem {

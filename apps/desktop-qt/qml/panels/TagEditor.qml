@@ -41,11 +41,11 @@ ColumnLayout {
     MText {
         Layout.fillWidth: true; Layout.minimumWidth: 0
         text: "标签"
-        color: Theme.textEmphasis; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; elideRight: true
+        color: Theme.textSecondary; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; elideRight: true
     }
 
     Flow {
-        Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 4
+        Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 5
         visible: editorRoot.tags && editorRoot.tags.length > 0
 
         Repeater {
@@ -53,13 +53,16 @@ ColumnLayout {
             delegate: Rectangle {
                 id: tagChip
                 required property var modelData
-                width: Math.min(tagChipRow.implicitWidth + 14, Math.max(48, editorRoot.width))
-                height: 22; radius: 11; clip: true
-                color: Theme.bgChip; border.width: 0
+                width: Math.min(tagChipRow.implicitWidth + 16, Math.max(48, editorRoot.width))
+                height: 24; radius: 12; clip: true
+                color: tagHover.hovered ? Theme.bgHover : Theme.bgChip
+                Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+
+                HoverHandler { id: tagHover }
 
                 RowLayout {
                     id: tagChipRow
-                    anchors { verticalCenter: parent.verticalCenter; left: parent.left; right: parent.right; leftMargin: 7; rightMargin: 7 }
+                    anchors { verticalCenter: parent.verticalCenter; left: parent.left; right: parent.right; leftMargin: 8; rightMargin: 8 }
                     spacing: 4
 
                     MText {
@@ -71,7 +74,7 @@ ColumnLayout {
                         text: "×"; color: rmArea.containsMouse ? Theme.statusError : Theme.textMuted; fontSize: Theme.fontSizeXs
                         MouseArea {
                             id: rmArea
-                            anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                            anchors.fill: parent; anchors.margins: -3; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                             onClicked: OrganizeController.removeTags([editorRoot.assetId], [tagChip.modelData.name])
                         }
                     }
@@ -80,20 +83,19 @@ ColumnLayout {
         }
     }
 
-    // 原生 TextInput（MTextField 内部使用 TextInput，确保 Windows 中文 IME 组合态完整可用）
     MTextField {
         id: tagInput
         visible: !editorRoot.readOnly && editorRoot.assetId.length > 0
-        fieldHeight: 26
+        fieldHeight: 28
+        radius: Theme.radiusSm
         fontSize: Theme.fontSizeXs
         bgColor: Theme.bgInput
         focusBgColor: Theme.bgInputFocus
         textColor: Theme.textBody
-        placeholder: "输入标签，回车添加..."
+        placeholder: "添加标签…"
         onAccepted: editorRoot.commitInput()
     }
 
-    // 复用提示（点击直接复用已有标签）
     Flow {
         Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 4
         visible: !editorRoot.readOnly && editorRoot.suggestions().length > 0
@@ -103,7 +105,7 @@ ColumnLayout {
             delegate: MButton {
                 id: sugBtn
                 required property string modelData
-                text: "+ " + sugBtn.modelData; compact: true; variant: "ghost"
+                text: "+ " + sugBtn.modelData; compact: true; pill: true; variant: "ghost"
                 onClicked: { OrganizeController.addTags([editorRoot.assetId], [sugBtn.modelData]); tagInput.text = "" }
             }
         }

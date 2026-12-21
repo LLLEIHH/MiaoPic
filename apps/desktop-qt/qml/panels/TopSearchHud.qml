@@ -1,4 +1,4 @@
-// TopSearchHud.qml — Monolith Glass 顶部 44px 悬浮长条磨砂搜索 HUD（含双主题滑块与无边框窗控）
+// TopSearchHud.qml — Atelier 52px 通栏磨砂架构顶栏（左：侧栏/历史/焦点标题 | 中：胶囊检索+快筛 | 右：工具+明暗切换+窗控）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -38,12 +38,12 @@ Item {
     readonly property string breadcrumbText: {
         if (AppShellController.activePage === "board") {
             const bn = BoardController.boardName === "新建情绪板" ? "新建白板" : BoardController.boardName
-            return bn.length > 0 ? ("白板 · " + bn) : "自由白板"
+            return bn.length > 0 ? bn : "自由白板"
         }
         if (LibraryController.similarActive) {
             if (LibraryController.similarMode === "visual-text") return "视觉搜图"
             if (LibraryController.similarMode === "visual-image") return "以图搜图"
-            if (LibraryController.similarMode === "visual-similar") return "视觉相似图"
+            if (LibraryController.similarMode === "visual-similar") return "视觉相似"
             return "相似图"
         }
         if (LibraryController.searchActive && LibraryController.activeSection !== "smart") return "检索结果"
@@ -54,7 +54,8 @@ Item {
             return "文件夹"
         }
         if (LibraryController.minRating >= 5) return "五星精选"
-        if (LibraryController.activeTagIds.length > 0) return "标签 (" + LibraryController.activeTagIds.length + ")"
+        if (LibraryController.minRating > 0) return LibraryController.minRating + "★ 以上"
+        if (LibraryController.activeTagIds.length > 0) return "标签筛选"
         return "全部素材"
     }
 
@@ -67,12 +68,13 @@ Item {
 
     function syncHitTestRegions(): void {
         if (!hudRoot.windowRoot) return
-        AppShellController.setTitleBarHeight(hudRoot.y + hudRoot.height + 4)
+        AppShellController.setTitleBarHeight(hudRoot.y + hudRoot.height + 2)
         const maxPos = captionButtons.maxButton.mapToItem(hudRoot.windowRoot, 0, 0)
         AppShellController.setMaximizeButtonRect(maxPos.x, maxPos.y, captionButtons.maxButton.width, captionButtons.maxButton.height)
 
-        const items = [leftGroup, omniBar, rightTools, captionButtons.minButton, captionButtons.closeButton]
-        const rects = [{ x: 0, y: 0, w: Theme.railWidth + (AppShellController.sidebarCollapsed ? 0 : AppShellController.sidebarWidth), h: hudRoot.y + hudRoot.height + 4 }]
+        const items = [leftGroup, centerGroup, rightTools, captionButtons.minButton, captionButtons.closeButton]
+        const sideW = AppShellController.sidebarCollapsed ? 0 : AppShellController.sidebarWidth
+        const rects = sideW > 0 ? [{ x: 0, y: 0, w: sideW, h: hudRoot.height }] : []
         for (let i = 0; i < items.length; ++i) {
             const it = items[i]
             if (!it || !it.visible) continue
@@ -82,7 +84,7 @@ Item {
         AppShellController.setTitleBarInteractiveRects(rects)
     }
 
-    component HudChipButton: Rectangle {
+    component HudIconChip: Rectangle {
         id: chipBtn
         property string iconName: ""
         property string tip: ""
@@ -92,13 +94,13 @@ Item {
 
         implicitWidth: chipBtn.badgeCount > 0 ? 48 : 32
         implicitHeight: 32
-        radius: Theme.radiusSm
+        radius: 16
+        antialiasing: true
         color: chipBtn.active ? Theme.accentSoft : (chipMouse.pressed ? Theme.bgPressed : (chipMouse.containsMouse ? Theme.bgHover : "transparent"))
-        border.width: 0
-        scale: chipMouse.pressed ? 0.94 : 1.0
+        scale: chipMouse.pressed ? 0.92 : 1.0
 
         Behavior on color { ColorAnimation { duration: Theme.animMicro } }
-        Behavior on scale { NumberAnimation { duration: 95; easing.type: Easing.OutCubic } }
+        Behavior on scale { NumberAnimation { duration: Theme.animInstant; easing.type: Easing.OutCubic } }
 
         RowLayout {
             anchors { horizontalCenter: parent.horizontalCenter; top: parent.top; bottom: parent.bottom }
@@ -106,13 +108,13 @@ Item {
             MIcon {
                 Layout.alignment: Qt.AlignVCenter
                 name: chipBtn.iconName; size: 16
-                color: chipBtn.active ? Theme.accentText : (chipMouse.containsMouse ? (chipBtn.iconName === "command" ? Theme.accentText : Theme.textPrimary) : Theme.textSecondary)
+                color: chipBtn.active ? Theme.accentText : (chipMouse.containsMouse ? Theme.textPrimary : Theme.textSecondary)
             }
             MText {
                 visible: chipBtn.badgeCount > 0
                 Layout.alignment: Qt.AlignVCenter
                 text: String(chipBtn.badgeCount)
-                color: Theme.accentText; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis
+                color: Theme.accentText; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; fontFamily: Theme.fontMono
             }
         }
         MouseArea { id: chipMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: chipBtn.triggered() }
@@ -135,96 +137,213 @@ Item {
 
     Timer { id: syncTimer; interval: 35; repeat: false; onTriggered: hudRoot.syncHitTestRegions() }
 
+    // 通栏半透明磨砂顶栏（画廊图片向上滚入时在背板柔和折射）
     GlassSurface {
         anchors.fill: parent
         backdropSource: hudRoot.backdropSource
         throttleActive: hudRoot.scrollThrottled
-        tintColor: Theme.glassHud
-        borderColor: Theme.borderHud
-        cornerRadius: Theme.radiusSearch
-        enableShadow: true
+        tintColor: Theme.glassHeader
+        borderColor: "transparent"
+        cornerRadius: 0
+        enableShadow: false
+        enableHighlight: false
+    }
+
+    // 底端 1px 建筑发丝分割线（与侧栏顶栏 52px 处严丝合缝连通）
+    Rectangle {
+        anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+        height: 1; color: Theme.borderSubtle
+        Behavior on color { ColorAnimation { duration: Theme.animNormal } }
     }
 
     RowLayout {
         anchors { fill: parent; leftMargin: 10; rightMargin: 8 }
         spacing: 8
 
-        // 左段：导航历史后退/前进 + 当前路径面包屑胶囊
+        // ═══ 左区：侧栏开关 + 前进/后退 + 视觉焦点视图标题 ═══
         RowLayout {
             id: leftGroup
             spacing: 4
 
-            MIconButton { iconName: "arrow-left"; iconSize: 16; buttonSize: 30; enabled: LibraryController.canGoBack; tooltipText: "后退 (Alt+←)"; onClicked: LibraryController.goBack() }
-            MIconButton { iconName: "arrow-right"; iconSize: 16; buttonSize: 30; enabled: LibraryController.canGoForward; tooltipText: "前进 (Alt+→)"; onClicked: LibraryController.goForward() }
+            MIconButton {
+                iconName: "sidebar"; iconSize: 16; buttonSize: 32; circular: true
+                active: !AppShellController.sidebarCollapsed
+                tooltipText: AppShellController.sidebarCollapsed ? "展开侧栏 (B)" : "收起侧栏 (B)"
+                onClicked: AppShellController.toggleSidebar()
+            }
+            MIconButton {
+                iconName: "arrow-left"; iconSize: 15; buttonSize: 28; circular: true
+                enabled: LibraryController.canGoBack; tooltipText: "后退 (Alt+←)"
+                onClicked: LibraryController.goBack()
+            }
+            MIconButton {
+                iconName: "arrow-right"; iconSize: 15; buttonSize: 28; circular: true
+                enabled: LibraryController.canGoForward; tooltipText: "前进 (Alt+→)"
+                onClicked: LibraryController.goForward()
+            }
 
-            Rectangle {
-                implicitWidth: crumbRow.implicitWidth + (hudRoot.isFiltered ? 16 : 8); implicitHeight: 30; radius: 15
-                color: hudRoot.isFiltered ? Theme.accentSoft : "transparent"
-                border.width: 0
-                Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+            // 焦点标题 + 计数 + 筛选重置键
+            RowLayout {
+                Layout.leftMargin: 4
+                spacing: 6
 
-                RowLayout {
-                    id: crumbRow
-                    anchors.centerIn: parent; spacing: 6
-                    MText {
-                        Layout.alignment: Qt.AlignVCenter; Layout.maximumWidth: 132
-                        text: hudRoot.breadcrumbText
-                        color: hudRoot.isFiltered ? Theme.accentText : Theme.textEmphasis
-                        fontSize: Theme.fontSizeMd; fontWeight: Theme.weightEmphasis; elideRight: true
+                MText {
+                    Layout.alignment: Qt.AlignVCenter
+                    Layout.maximumWidth: 168
+                    text: hudRoot.breadcrumbText
+                    color: Theme.textPrimary
+                    fontSize: Theme.fontSizeLg
+                    fontWeight: Theme.weightEmphasis
+                    elideRight: true
+                }
+
+                MText {
+                    visible: AppShellController.activePage === "gallery"
+                    Layout.alignment: Qt.AlignVCenter
+                    text: String(LibraryController.currentAssetCount)
+                    color: Theme.textMuted
+                    fontSize: Theme.fontSizeXs
+                    fontFamily: Theme.fontMono
+                }
+
+                Rectangle {
+                    Layout.alignment: Qt.AlignVCenter
+                    visible: hudRoot.isFiltered
+                    implicitWidth: 20; implicitHeight: 20; radius: 10
+                    color: crumbClearMouse.pressed ? Theme.accentRing : (crumbClearMouse.containsMouse ? Theme.accentSoft : Theme.bgChip)
+                    scale: crumbClearMouse.pressed ? 0.90 : 1.0
+                    Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+                    Behavior on scale { NumberAnimation { duration: Theme.animInstant; easing.type: Easing.OutCubic } }
+
+                    MIcon {
+                        anchors.centerIn: parent
+                        name: "close"; size: 10
+                        color: crumbClearMouse.containsMouse ? Theme.accentText : Theme.textSecondary
                     }
-                    Rectangle {
-                        Layout.alignment: Qt.AlignVCenter; visible: hudRoot.isFiltered
-                        implicitWidth: 16; implicitHeight: 16; radius: 8
-                        color: crumbClearMouse.containsMouse ? Theme.accentRing : "transparent"
-                        Behavior on color { ColorAnimation { duration: Theme.animMicro } }
-                        MIcon {
-                            anchors.centerIn: parent
-                            name: "close"; size: 10; color: crumbClearMouse.containsMouse ? Theme.textPrimary : Theme.accentText
-                        }
-                        MouseArea { id: crumbClearMouse; anchors { fill: parent; margins: -3 } hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: hudRoot.resetBreadcrumb() }
+                    MouseArea {
+                        id: crumbClearMouse
+                        anchors { fill: parent; margins: -3 }
+                        hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: hudRoot.resetBreadcrumb()
                     }
+                    MTooltip { visible: crumbClearMouse.containsMouse; text: "返回全部素材" }
                 }
             }
         }
 
-        // 中段：检索命令行（Omni-Bar）
-        OmniBarShell {
-            id: omniBar
-            Layout.fillWidth: true; Layout.minimumWidth: 220; Layout.maximumWidth: 680; Layout.alignment: Qt.AlignVCenter
-            onSubmitted: (q) => hudRoot.omniSubmitted(q)
-            onRequestSaveSmartFolder: (q) => hudRoot.omniSaveSmartFolder(q)
-        }
-
-        // 弹性拖拽空白区（供 Win32 HTCAPTION 拖动窗口）
+        // 左侧弹性拖拽空白区
         Item { Layout.fillWidth: true; Layout.minimumWidth: 8; implicitHeight: 24 }
 
-        // 右段：多维筛选 + 命令面板 + 色相快筛 + 检查器开关
+        // ═══ 中区：核心搜索胶囊 + 筛选与色相探索 ═══
         RowLayout {
-            id: rightTools
-            objectName: "topSearchRightTools"
-            spacing: 5
+            id: centerGroup
+            Layout.fillWidth: true
+            Layout.maximumWidth: 560
+            spacing: 6
 
-            HudChipButton {
+            OmniBarShell {
+                id: omniBar
+                Layout.fillWidth: true
+                Layout.minimumWidth: 220
+                Layout.alignment: Qt.AlignVCenter
+                onSubmitted: (q) => hudRoot.omniSubmitted(q)
+                onRequestSaveSmartFolder: (q) => hudRoot.omniSaveSmartFolder(q)
+            }
+
+            HudIconChip {
                 iconName: "filter"
                 badgeCount: LibraryController.activeFacetCount
                 active: AppShellController.filterBarOpen || LibraryController.activeFacetCount > 0
                 tip: "筛选 (F)"
                 onTriggered: AppShellController.toggleFilterBar()
             }
-            HudChipButton { iconName: "command"; tip: "命令面板 (" + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqCommandPalette) + ")"; onTriggered: hudRoot.openCommandPalette() }
-            HudChipButton { iconName: "palette"; active: AppShellController.hueExplorerOpen; tip: "按颜色筛选"; onTriggered: AppShellController.toggleHueExplorer() }
-            HudChipButton { iconName: "smart"; active: AiMcpController.chatSidebarOpen; tip: "AI 助手"; onTriggered: AiMcpController.toggleChatSidebar() }
-            HudChipButton { iconName: "inspector"; active: AppShellController.inspectorOpen; tip: "属性检查器 (I)"; onTriggered: AppShellController.toggleInspector() }
+            HudIconChip {
+                iconName: "palette"
+                active: AppShellController.hueExplorerOpen
+                tip: "按颜色筛选"
+                onTriggered: AppShellController.toggleHueExplorer()
+            }
         }
 
-        Rectangle { implicitWidth: 1; implicitHeight: 18; color: Theme.borderSubtle }
+        // 右侧弹性拖拽空白区
+        Item { Layout.fillWidth: true; Layout.minimumWidth: 8; implicitHeight: 24 }
 
-        // 无边框 Windows 11 矢量窗控三键（共享组件）
+        // ═══ 右区：命令面板 / AI / 检查器 + 动效明暗切换 + 窗控三键 ═══
+        RowLayout {
+            id: rightTools
+            objectName: "topSearchRightTools"
+            spacing: 4
+
+            HudIconChip {
+                iconName: "command"
+                tip: "命令面板 (" + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqCommandPalette) + ")"
+                onTriggered: hudRoot.openCommandPalette()
+            }
+            HudIconChip {
+                iconName: "smart"
+                active: AiMcpController.chatSidebarOpen
+                tip: "AI 助手"
+                onTriggered: AiMcpController.toggleChatSidebar()
+            }
+            HudIconChip {
+                iconName: "inspector"
+                active: AppShellController.inspectorOpen
+                tip: "属性检查器 (I)"
+                onTriggered: AppShellController.toggleInspector()
+            }
+
+            Rectangle { Layout.leftMargin: 3; Layout.rightMargin: 3; implicitWidth: 1; implicitHeight: 16; color: Theme.borderSubtle }
+
+            // 精致动效浅色 / 深色主题切换按钮（旋转交叉淡入）
+            Rectangle {
+                id: themeToggleBtn
+                implicitWidth: 32; implicitHeight: 32; radius: 16
+                antialiasing: true
+                color: themeMouse.pressed ? Theme.bgPressed : (themeMouse.containsMouse ? Theme.bgHover : "transparent")
+                scale: themeMouse.pressed ? 0.90 : 1.0
+                Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+                Behavior on scale { NumberAnimation { duration: Theme.animInstant; easing.type: Easing.OutCubic } }
+
+                MIcon {
+                    anchors.centerIn: parent
+                    name: "sun"; size: 16
+                    color: themeMouse.containsMouse ? Theme.accentText : Theme.textSecondary
+                    opacity: Theme.isDark ? 1.0 : 0.0
+                    rotation: Theme.isDark ? 0 : -90
+                    scale: Theme.isDark ? 1.0 : 0.65
+                    Behavior on opacity { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutCubic } }
+                    Behavior on rotation { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutBack } }
+                    Behavior on scale { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutCubic } }
+                }
+
+                MIcon {
+                    anchors.centerIn: parent
+                    name: "moon"; size: 16
+                    color: themeMouse.containsMouse ? Theme.accentText : Theme.textSecondary
+                    opacity: Theme.isDark ? 0.0 : 1.0
+                    rotation: Theme.isDark ? 90 : 0
+                    scale: Theme.isDark ? 0.65 : 1.0
+                    Behavior on opacity { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutCubic } }
+                    Behavior on rotation { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutBack } }
+                    Behavior on scale { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutCubic } }
+                }
+
+                MouseArea {
+                    id: themeMouse
+                    anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                    onClicked: Theme.toggleTheme()
+                }
+                MTooltip { visible: themeMouse.containsMouse; text: Theme.isDark ? "切换浅色 (T)" : "切换深色 (T)" }
+            }
+        }
+
+        Rectangle { implicitWidth: 1; implicitHeight: 16; color: Theme.borderSubtle }
+
         WindowCaptionButtons {
             id: captionButtons
-            buttonWidth: 32
+            buttonWidth: 34
             buttonHeight: 30
-            iconSize: 14
+            iconSize: 13
             maximized: AppShellController.windowMaximized
             maxHovered: AppShellController.maxButtonHovered
             onMinimizeRequested: AppShellController.minimizeWindow()

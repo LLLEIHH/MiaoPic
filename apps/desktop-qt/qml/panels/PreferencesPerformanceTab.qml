@@ -11,12 +11,9 @@ ColumnLayout {
 
     Component.onCompleted: MediaLabController.refreshThumbCacheStats()
 
-    // 1. 缩略图生成策略（后台自动预生成 / 浏览时按需生成 + 实时预生成进度）
+    // 1. 缩略图生成策略
     MSettingsRow {
-        title: "缩略图生成方式"
-        description: AppShellController.thumbGenMode === "background"
-            ? "导入后后台预先生成，滚动更流畅"
-            : "仅在浏览到时生成，更省资源"
+        title: "缩略图生成"
         showFooterDivider: AppShellController.thumbGenMode === "background" || MediaLabController.thumbPregenActive
 
         MOptionChipsRow {
@@ -167,10 +164,9 @@ ColumnLayout {
         }
     }
 
-    // 4. 磨砂玻璃模糊特效开关（GPU 渲染性能选项）
+    // 4. 磨砂玻璃模糊特效开关
     MSettingsRow {
         title: "磨砂玻璃效果"
-        description: "关闭后切换为纯色背景，可降低显卡占用"
         MToggleSwitch {
             checked: AppShellController.glassBlurEnabled
             onToggled: (next) => { AppShellController.glassBlurEnabled = next }

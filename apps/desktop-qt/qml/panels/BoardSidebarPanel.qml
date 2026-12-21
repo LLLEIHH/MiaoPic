@@ -1,3 +1,4 @@
+// BoardSidebarPanel.qml — Atelier 可折叠自由白板侧栏区块（零冗余空态描述）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -7,6 +8,8 @@ import MiaoPic
 ColumnLayout {
     id: boardPanel
 
+    property bool collapsed: false
+    signal toggleCollapsed()
     signal requestCreateBoard()
     signal requestOpenBoardDetached(string boardId)
     signal requestOpenBoardEmbedded(string boardId)
@@ -18,7 +21,7 @@ ColumnLayout {
 
     function syncBoardDragHover(): void {
         if (!OrganizeController.cardDragActive) return
-        if (!boardPanel.visible || OrganizeController.cardDragOverBoardWindow || LibraryController.activeSection === "trash") {
+        if (!boardPanel.visible || boardPanel.collapsed || OrganizeController.cardDragOverBoardWindow || LibraryController.activeSection === "trash") {
             OrganizeController.setHoveredDropBoard("", "")
             return
         }
@@ -57,24 +60,52 @@ ColumnLayout {
     spacing: 2
 
     RowLayout {
-        Layout.fillWidth: true; Layout.leftMargin: 8; Layout.rightMargin: 6; Layout.preferredHeight: 24
-        spacing: 8
+        Layout.fillWidth: true; Layout.leftMargin: 6; Layout.rightMargin: 4; Layout.preferredHeight: 24
+        spacing: 4
 
-        MIcon { Layout.preferredWidth: 16; Layout.preferredHeight: 16; Layout.minimumWidth: 16; Layout.alignment: Qt.AlignVCenter; name: "board"; size: 16; color: Theme.textMuted }
-        MText { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.alignment: Qt.AlignVCenter; text: "自由白板 (" + LibraryController.boards.length + ")"; color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightRegular; elideRight: true }
+        Item {
+            Layout.fillWidth: true; Layout.fillHeight: true
+            RowLayout {
+                anchors.fill: parent; spacing: 5
+                MIcon {
+                    Layout.alignment: Qt.AlignVCenter
+                    name: "chevron-down"; size: 11; color: Theme.textMuted
+                    rotation: boardPanel.collapsed ? -90 : 0
+                    Behavior on rotation { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+                }
+                MText {
+                    Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.alignment: Qt.AlignVCenter
+                    text: "自由白板"
+                    color: headerMouse.containsMouse ? Theme.textSecondary : Theme.textMuted
+                    fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; elideRight: true
+                }
+                MText {
+                    visible: LibraryController.boards.length > 0
+                    Layout.alignment: Qt.AlignVCenter
+                    text: String(LibraryController.boards.length)
+                    color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontFamily: Theme.fontMono
+                }
+            }
+            MouseArea {
+                id: headerMouse
+                anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                onClicked: boardPanel.toggleCollapsed()
+            }
+        }
+
         MIconButton {
             id: createBoardBtn
             objectName: "createBoardPlusBtn"
             visible: !LibraryController.readOnly; enabled: LibraryController.libraryOpen
-            Layout.preferredWidth: 22; Layout.preferredHeight: 22; Layout.minimumWidth: 22; Layout.minimumHeight: 22; Layout.alignment: Qt.AlignVCenter
-            iconText: "+"; tooltipText: "新建白板"; buttonSize: 22
+            Layout.preferredWidth: 22; Layout.preferredHeight: 22; Layout.alignment: Qt.AlignVCenter
+            iconText: "+"; tooltipText: "新建白板"; buttonSize: 22; circular: true
             onClicked: boardPanel.requestCreateBoard()
         }
     }
 
     Repeater {
         id: boardRepeater
-        model: LibraryController.boards
+        model: boardPanel.collapsed ? [] : LibraryController.boards
         delegate: Rectangle {
             id: bRow
             required property var modelData
@@ -91,6 +122,7 @@ ColumnLayout {
             color: bRow.dropHovered ? Theme.accentSoft : (bRow.active ? Theme.bgActive : ((bHover.hovered && !bRow.isInlineRenaming) ? Theme.bgHover : "transparent"))
             border.width: bRow.dropHovered ? 1.5 : 0
             border.color: Theme.accent
+            Behavior on color { ColorAnimation { duration: Theme.animMicro } }
 
             HoverHandler { id: bHover }
 
@@ -114,12 +146,11 @@ ColumnLayout {
                 }
             }
 
-            // 左侧圆角矩形图标与上方「自由白板」的「自」严格左对齐
             RowLayout {
-                anchors { fill: parent; leftMargin: 30; rightMargin: 6 }
-                spacing: 6
+                anchors { fill: parent; leftMargin: 10; rightMargin: 8 }
+                spacing: 8
 
-                MIcon { Layout.alignment: Qt.AlignVCenter; Layout.preferredWidth: 16; Layout.preferredHeight: 16; name: "board-item"; size: 16; color: (bRow.active || bRow.dropHovered) ? Theme.accentText : Theme.textSecondary }
+                MIcon { Layout.alignment: Qt.AlignVCenter; Layout.preferredWidth: 15; Layout.preferredHeight: 15; name: "board-item"; size: 15; color: (bRow.active || bRow.dropHovered) ? Theme.accentText : Theme.textSecondary }
                 MText {
                     visible: !bRow.isInlineRenaming; Layout.fillWidth: true; Layout.alignment: Qt.AlignVCenter
                     text: bRow.displayName; color: (bRow.active || bRow.dropHovered) ? Theme.accentText : Theme.textBody
@@ -143,11 +174,11 @@ ColumnLayout {
                     visible: bHover.hovered && !bRow.isInlineRenaming && !OrganizeController.cardDragActive
                     Layout.alignment: Qt.AlignVCenter; spacing: 2
                     MIconButton {
-                        iconName: "external"; iconSize: 13; tooltipText: "独立窗口打开"; buttonSize: 20
+                        iconName: "external"; iconSize: 13; tooltipText: "独立窗口"; buttonSize: 20; circular: true
                         onClicked: boardPanel.requestOpenBoardDetached(bRow.bid)
                     }
-                    MIconButton { visible: !LibraryController.readOnly; iconText: "✎"; tooltipText: "重命名白板"; buttonSize: 20; onClicked: boardPanel.editingBoardId = bRow.bid }
-                    MIconButton { visible: !LibraryController.readOnly; iconText: "✕"; tooltipText: "删除白板"; buttonSize: 20; onClicked: BoardController.deleteBoard(bRow.bid) }
+                    MIconButton { visible: !LibraryController.readOnly; iconText: "✎"; tooltipText: "重命名"; buttonSize: 20; circular: true; onClicked: boardPanel.editingBoardId = bRow.bid }
+                    MIconButton { visible: !LibraryController.readOnly; iconText: "✕"; tooltipText: "删除"; buttonSize: 20; circular: true; onClicked: BoardController.deleteBoard(bRow.bid) }
                 }
 
                 MIcon {
@@ -157,8 +188,8 @@ ColumnLayout {
                 }
 
                 MText {
-                    visible: !bRow.isInlineRenaming && !bRow.detachedActive && (!bHover.hovered || OrganizeController.cardDragActive)
-                    Layout.alignment: Qt.AlignVCenter; text: String(bRow.ncount); color: Theme.textMuted; fontSize: Theme.fontSizeXs
+                    visible: !bRow.isInlineRenaming && !bRow.detachedActive && (!bHover.hovered || OrganizeController.cardDragActive) && bRow.ncount > 0
+                    Layout.alignment: Qt.AlignVCenter; text: String(bRow.ncount); color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontFamily: Theme.fontMono
                 }
             }
         }
@@ -168,7 +199,7 @@ ColumnLayout {
         id: boardRowMenu
         property string targetBoardId: ""
         property string targetBoardName: ""
-        implicitWidth: 196
+        implicitWidth: 188
 
         MContextMenuItem {
             leadingIconName: "board-item"
@@ -194,11 +225,5 @@ ColumnLayout {
             text: "删除白板"
             onTriggered: if (boardRowMenu.targetBoardId.length > 0) BoardController.deleteBoard(boardRowMenu.targetBoardId)
         }
-    }
-
-    MText {
-        visible: LibraryController.boards.length === 0
-        Layout.fillWidth: true; Layout.leftMargin: 32
-        text: "暂无白板（点 + 新建）"; color: Theme.textMuted; fontSize: Theme.fontSizeXs; elideRight: true
     }
 }

@@ -39,15 +39,15 @@ Item {
     }
 
     implicitWidth: Math.min(1100, mainCapsule.implicitWidth)
-    implicitHeight: mainCapsule.implicitHeight + (openMenu.length > 0 ? 46 : 0)
+    implicitHeight: mainCapsule.implicitHeight + (openMenu.length > 0 ? 44 : 0)
 
-    // 主悬浮磨砂胶囊工具条（与 BottomDock / BoardTextDockBar 保持一致的 Monolith Glass 质感）
+    // 主悬浮磨砂胶囊工具条（42px 全圆角胶囊，与 BottomDock / LightboxBottomBar 统一）
     Item {
         id: mainCapsule
         anchors.top: parent.top
         anchors.horizontalCenter: parent.horizontalCenter
         implicitWidth: barRow.implicitWidth + 22
-        implicitHeight: 42
+        implicitHeight: Theme.dockHeight
         width: implicitWidth
         height: implicitHeight
 
@@ -62,8 +62,8 @@ Item {
             cornerRadius: Theme.radiusDock
             enableShadow: true
             enableHighlight: true
-            shadowOffsetY: Theme.isDark ? 6.0 : 4.0
-            shadowBlur: Theme.isDark ? 15.0 : 12.0
+            shadowOffsetY: Theme.isDark ? 8.0 : 5.0
+            shadowBlur: Theme.isDark ? 18.0 : 14.0
         }
 
         MouseArea {
@@ -74,27 +74,30 @@ Item {
         RowLayout {
             id: barRow
             anchors.centerIn: parent
-            spacing: 6
+            spacing: 4
 
             MButton {
-                text: "+ 小画板"
+                text: "小画板"
                 compact: true
+                pill: true
                 variant: "ghost"
                 enabled: !LibraryController.readOnly
                 onClicked: barRoot.addFrameRequested()
             }
 
             MButton {
-                text: "+ 文字"
+                text: "文字"
                 compact: true
+                pill: true
                 variant: "ghost"
                 enabled: !LibraryController.readOnly
                 onClicked: barRoot.addTextRequested()
             }
 
             MButton {
-                text: barRoot.drawerOpen ? "收起素材" : "+ 从库加图"
+                text: barRoot.drawerOpen ? "收起素材" : "素材库"
                 compact: true
+                pill: true
                 variant: "ghost"
                 active: barRoot.drawerOpen
                 enabled: !LibraryController.readOnly
@@ -103,10 +106,10 @@ Item {
 
             Rectangle { implicitWidth: 1; implicitHeight: 16; color: Theme.borderSubtle }
 
-            // 跨小画板对齐 / PureRef 四种规格化 / Fractional Z-Order
             MButton {
                 text: "对齐 ▾"
                 compact: true
+                pill: true
                 variant: "ghost"
                 active: barRoot.openMenu === "align"
                 enabled: BoardController.selectedCount >= 2 && !LibraryController.readOnly
@@ -116,6 +119,7 @@ Item {
             MButton {
                 text: "规格化 ▾"
                 compact: true
+                pill: true
                 variant: "ghost"
                 active: barRoot.openMenu === "normalize"
                 enabled: BoardController.selectedCount >= 1 && !LibraryController.readOnly
@@ -126,7 +130,8 @@ Item {
                 iconName: "layer-top"
                 tooltipText: "置顶图层（上移一层：" + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardLayerUp) + "）"
                 buttonSize: 28
-                iconSize: 16
+                iconSize: 15
+                circular: true
                 enabled: BoardController.selectedCount >= 1 && !LibraryController.readOnly
                 onClicked: BoardController.bringSelectedToFront()
             }
@@ -135,7 +140,8 @@ Item {
                 iconName: "layer-bottom"
                 tooltipText: "置底图层（下移一层：" + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardLayerDown) + "）"
                 buttonSize: 28
-                iconSize: 16
+                iconSize: 15
+                circular: true
                 enabled: BoardController.selectedCount >= 1 && !LibraryController.readOnly
                 onClicked: BoardController.sendSelectedToBack()
             }
@@ -143,9 +149,10 @@ Item {
             MIconButton {
                 iconName: "trash"
                 danger: true
-                tooltipText: "删除选中节点 (" + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqDelete) + ")"
+                tooltipText: "删除 (" + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqDelete) + ")"
                 buttonSize: 28
-                iconSize: 16
+                iconSize: 15
+                circular: true
                 enabled: BoardController.selectedCount >= 1 && !LibraryController.readOnly
                 onClicked: BoardController.deleteSelectedNodes()
             }
@@ -156,7 +163,8 @@ Item {
                 iconName: "undo"
                 tooltipText: "撤销 (" + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardUndo) + ")"
                 buttonSize: 28
-                iconSize: 16
+                iconSize: 15
+                circular: true
                 enabled: BoardController.canUndo && !LibraryController.readOnly
                 onClicked: BoardController.undo()
             }
@@ -165,14 +173,16 @@ Item {
                 iconName: "redo"
                 tooltipText: "重做 (" + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardRedo) + ")"
                 buttonSize: 28
-                iconSize: 16
+                iconSize: 15
+                circular: true
                 enabled: BoardController.canRedo && !LibraryController.readOnly
                 onClicked: BoardController.redo()
             }
 
             MButton {
-                text: "底:" + barRoot.bgLabel()
+                text: barRoot.bgLabel()
                 compact: true
+                pill: true
                 variant: "ghost"
                 enabled: !LibraryController.readOnly
                 onClicked: BoardController.cycleBgStyle()
@@ -181,6 +191,7 @@ Item {
             MButton {
                 text: Math.round(barRoot.canvasZoom * 100) + "%"
                 compact: true
+                pill: true
                 variant: "ghost"
                 onClicked: barRoot.resetViewportRequested()
             }
@@ -188,33 +199,37 @@ Item {
             MIconButton {
                 visible: !barRoot.inDetachedWindow
                 iconName: "external"
-                tooltipText: "独立窗口打开"
+                tooltipText: "独立窗口"
                 buttonSize: 28
-                iconSize: 15
+                iconSize: 14
+                circular: true
                 onClicked: barRoot.detachWindowRequested()
             }
 
             MButton {
-                text: "导出 .mboard"
+                text: "导出"
                 compact: true
+                pill: true
                 variant: "primary"
                 onClicked: barRoot.exportRequested()
             }
         }
     }
 
-    // 二级子菜单磨砂胶囊（对齐 / PureRef 四种规格化，带轻盈淡入微移）
+    // 二级子菜单磨砂胶囊（对齐 / 规格化，丝滑展开）
     Item {
         id: subCapsule
         readonly property bool menuOpen: barRoot.openMenu.length > 0
         visible: menuOpen || opacity > 0.01
         enabled: menuOpen
         opacity: menuOpen ? 1.0 : 0.0
+        scale: menuOpen ? 1.0 : 0.96
         transform: Translate {
             y: subCapsule.menuOpen ? 0 : -6
-            Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+            Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
         }
         Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+        Behavior on scale { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
 
         anchors.top: mainCapsule.bottom
         anchors.topMargin: 6
@@ -232,11 +247,11 @@ Item {
             captureEpoch: barRoot.glassEpoch
             tintColor: Theme.glassPopover
             borderColor: Theme.borderHud
-            cornerRadius: Theme.radiusMd
+            cornerRadius: 18
             enableShadow: true
             enableHighlight: true
-            shadowOffsetY: Theme.isDark ? 5.0 : 4.0
-            shadowBlur: Theme.isDark ? 14.0 : 11.0
+            shadowOffsetY: Theme.isDark ? 6.0 : 4.0
+            shadowBlur: Theme.isDark ? 16.0 : 12.0
         }
 
         MouseArea {
@@ -248,7 +263,7 @@ Item {
         RowLayout {
             id: subRow
             anchors.centerIn: parent
-            spacing: 4
+            spacing: 3
 
             Repeater {
                 model: barRoot.openMenu === "align"
@@ -266,13 +281,14 @@ Item {
                         { op: "same_width", label: "统一宽度" },
                         { op: "same_height", label: "统一高度" },
                         { op: "same_area", label: "统一面积" },
-                        { op: "same_scale", label: "统一缩放比例" }
+                        { op: "same_scale", label: "统一比例" }
                     ]
                 delegate: MButton {
                     id: subBtn
                     required property var modelData
                     text: String(subBtn.modelData.label)
                     compact: true
+                    pill: true
                     variant: "ghost"
                     onClicked: {
                         if (barRoot.openMenu === "align") {

@@ -18,8 +18,9 @@ RowLayout {
 
     MButton {
         text: "大图"
-        variant: "ghost"
+        variant: "default"
         compact: true
+        pill: true
         onClicked: transferRow.requestOpenLightbox()
     }
 
@@ -27,27 +28,27 @@ RowLayout {
         text: "复制"
         variant: "ghost"
         compact: true
+        pill: true
         enabled: !transferRow.isOffline && !TransferController.busyCopy
         onClicked: TransferController.copyBitmapToClipboard(transferRow.assetId)
     }
 
     Rectangle {
         id: dragOutBox
-        implicitWidth: Math.max(dragOutLbl.implicitWidth + 16, 32)
+        implicitWidth: Math.max(dragOutLbl.implicitWidth + 16, 36)
         implicitHeight: Theme.controlHeightSm
         radius: Math.round(height * 0.5)
         color: dragOutMouse.pressed ? Theme.bgPressed : (dragOutMouse.containsMouse ? Theme.bgHover : Theme.bgChip)
-        border.width: 0
         opacity: transferRow.isOffline ? 0.45 : 1.0
-        scale: (dragOutMouse.pressed && !transferRow.isOffline) ? 0.97 : 1.0
+        scale: (dragOutMouse.pressed && !transferRow.isOffline) ? 0.96 : 1.0
         clip: true
         Behavior on color { ColorAnimation { duration: Theme.animMicro } }
-        Behavior on scale { NumberAnimation { duration: 95; easing.type: Easing.OutCubic } }
+        Behavior on scale { NumberAnimation { duration: Theme.animInstant; easing.type: Easing.OutCubic } }
 
         MText {
             id: dragOutLbl
             anchors.centerIn: parent
-            text: "↗ 拖出原图"
+            text: "↗ 拖出"
             color: dragOutMouse.containsMouse ? Theme.textPrimary : Theme.textBody
             fontSize: Theme.fontSizeXs
             fontWeight: Theme.weightRegular
@@ -74,6 +75,8 @@ RowLayout {
                 }
             }
         }
+
+        MTooltip { visible: dragOutMouse.containsMouse && !transferRow.isOffline; text: "按住拖出原图到外部软件" }
     }
 
     Item {
@@ -84,8 +87,9 @@ RowLayout {
     MIconButton {
         visible: SyncController.isManagedLibrary && SyncController.remotePath.length > 0
         iconText: "↓"
-        tooltipText: "从远端下载原图"
-        buttonSize: 24
+        tooltipText: "下载远端原图"
+        buttonSize: 26
+        circular: true
         enabled: transferRow.assetId.length > 0 && !SyncController.syncing
         onClicked: SyncController.fetchOriginal(transferRow.assetId)
     }
@@ -94,15 +98,18 @@ RowLayout {
         iconName: "folder"
         iconSize: 14
         tooltipText: "在文件夹中显示"
-        buttonSize: 24
+        buttonSize: 26
+        circular: true
         enabled: !transferRow.isOffline
         onClicked: TransferController.revealInExplorer(transferRow.assetId)
     }
 
     MIconButton {
-        iconText: "↗"
-        tooltipText: "用默认应用打开"
-        buttonSize: 24
+        iconName: "external"
+        iconSize: 13
+        tooltipText: "默认应用打开"
+        buttonSize: 26
+        circular: true
         enabled: !transferRow.isOffline
         onClicked: TransferController.openWithDefaultApp(transferRow.assetId)
     }

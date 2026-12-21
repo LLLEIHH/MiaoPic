@@ -152,12 +152,12 @@ ColumnLayout {
         Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 6
         MText {
             Layout.fillWidth: true; Layout.minimumWidth: 0; elideRight: true
-            text: "AI 参数与版权溯源"
-            color: Theme.textEmphasis; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis
+            text: "AI 与溯源"
+            color: Theme.textSecondary; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis
         }
         MButton {
-            text: AiMcpController.aiMetaRescanning ? "解析中..." : "重新解析"
-            compact: true; variant: "ghost"
+            text: AiMcpController.aiMetaRescanning ? "解析中…" : "重新解析"
+            compact: true; pill: true; variant: "ghost"
             enabled: !panelRoot.readOnly && !AiMcpController.aiMetaRescanning && panelRoot.assetId.length > 0
             onClicked: AiMcpController.rescanAiMetadata([panelRoot.assetId])
         }
@@ -166,24 +166,27 @@ ColumnLayout {
     // 版权/来源快捷切换胶囊
     Flow {
         Layout.fillWidth: true
-        spacing: 4
+        spacing: 5
         Repeater {
             model: panelRoot.provenanceOptions
             delegate: Rectangle {
                 id: pChip
                 required property var modelData
                 readonly property bool active: panelRoot.provenance === String(pChip.modelData.id)
-                implicitWidth: pLbl.implicitWidth + 14
-                implicitHeight: 22
-                radius: 11
+                implicitWidth: pLbl.implicitWidth + 16
+                implicitHeight: 24
+                radius: 12
                 color: active ? Theme.accentSoft : (pMouse.containsMouse ? Theme.bgHover : Theme.bgChip)
-                border.width: 0
+                scale: pMouse.pressed ? 0.96 : 1.0
+                Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+                Behavior on scale { NumberAnimation { duration: Theme.animInstant; easing.type: Easing.OutCubic } }
                 MText {
                     id: pLbl
                     anchors.centerIn: parent
                     text: String(pChip.modelData.label)
                     color: pChip.active ? Theme.accentText : Theme.textSecondary
                     fontSize: Theme.fontSizeXs
+                    fontWeight: pChip.active ? Theme.weightEmphasis : Theme.weightRegular
                 }
                 MouseArea {
                     id: pMouse
@@ -300,7 +303,7 @@ ColumnLayout {
         }
         Rectangle {
             Layout.fillWidth: true; implicitHeight: Math.min(120, promptTxt.implicitHeight + 20)
-            radius: Theme.radiusXs; color: Theme.bgSurfaceSubtle; border.width: 0
+            radius: Theme.radiusSm; color: Theme.bgSurfaceSubtle; border.width: 1; border.color: Theme.borderSubtle
             clip: true
             MText {
                 id: promptTxt
@@ -319,13 +322,13 @@ ColumnLayout {
             Layout.fillWidth: true
             MText { Layout.fillWidth: true; text: "负向提示词"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
             MButton {
-                text: "复制"; compact: true; variant: "ghost"
+                text: "复制"; compact: true; pill: true; variant: "ghost"
                 onClicked: OrganizeController.copyTextToClipboard(panelRoot.negativePrompt, "负向提示词")
             }
         }
         Rectangle {
             Layout.fillWidth: true; implicitHeight: Math.min(96, negPromptTxt.implicitHeight + 20)
-            radius: Theme.radiusXs; color: Theme.bgSurfaceSubtle; border.width: 0
+            radius: Theme.radiusSm; color: Theme.bgSurfaceSubtle; border.width: 1; border.color: Theme.borderSubtle
             clip: true
             MText {
                 id: negPromptTxt
@@ -350,12 +353,12 @@ ColumnLayout {
         Layout.fillWidth: true; spacing: 6
         MButton {
             visible: panelRoot.hasAiFields
-            text: "复制全部参数"; compact: true; variant: "ghost"
+            text: "复制全部参数"; compact: true; pill: true; variant: "ghost"
             onClicked: OrganizeController.copyTextToClipboard(panelRoot.formatAllAiParams(), "AI 生成参数")
         }
         MButton {
             visible: panelRoot.rawWorkflowJson.length > 0
-            text: "复制工作流 JSON"; compact: true; variant: "ghost"
+            text: "复制工作流"; compact: true; pill: true; variant: "ghost"
             onClicked: OrganizeController.copyTextToClipboard(panelRoot.rawWorkflowJson, "工作流 JSON")
         }
     }
@@ -366,15 +369,15 @@ ColumnLayout {
         Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 3
         RowLayout {
             Layout.fillWidth: true
-            MText { Layout.fillWidth: true; text: "OCR 图内文字"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+            MText { Layout.fillWidth: true; text: "OCR 文字"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
             MButton {
-                text: "复制"; compact: true; variant: "ghost"
+                text: "复制"; compact: true; pill: true; variant: "ghost"
                 onClicked: OrganizeController.copyTextToClipboard(panelRoot.ocrText, "OCR 文本")
             }
         }
         Rectangle {
             Layout.fillWidth: true; implicitHeight: Math.min(96, ocrTxt.implicitHeight + 20)
-            radius: Theme.radiusXs; color: Theme.bgSurfaceSubtle; border.width: 0
+            radius: Theme.radiusSm; color: Theme.bgSurfaceSubtle; border.width: 1; border.color: Theme.borderSubtle
             clip: true
             MText {
                 id: ocrTxt

@@ -648,39 +648,76 @@ Item {
         GlassSurface {
             visible: lightbox.animActiveShowing && lightbox.barVisible
             anchors { left: parent.left; leftMargin: 18; top: parent.top; topMargin: 16 }
-            z: 20; cornerRadius: Theme.radiusHud; implicitHeight: 34; implicitWidth: animBarRow.implicitWidth + 20
+            z: 20; cornerRadius: 17; implicitHeight: 34; implicitWidth: animBarRow.implicitWidth + 20
+            enableBackdropBlur: false
+            tintColor: Theme.glassHud
+            borderColor: Theme.borderHud
+            enableShadow: true
             RowLayout {
-                id: animBarRow; anchors.centerIn: parent; spacing: 8
+                id: animBarRow; anchors.centerIn: parent; spacing: 6
                 MButton {
                     text: animStageItem.playing ? "暂停" : "播放"
-                    variant: "ghost"; compact: true
+                    variant: "ghost"; compact: true; pill: true
                     onClicked: animStageItem.togglePlay()
                 }
                 MButton {
-                    text: "单帧 +1"
-                    variant: "ghost"; compact: true
+                    text: "+1 帧"
+                    variant: "ghost"; compact: true; pill: true
                     onClicked: animStageItem.stepNext()
                 }
                 MText {
                     text: animStageItem.frameCount > 0
-                        ? ("帧 " + (animStageItem.currentFrame + 1) + " / " + animStageItem.frameCount)
-                        : ("帧 " + (animStageItem.currentFrame + 1))
+                        ? ((animStageItem.currentFrame + 1) + " / " + animStageItem.frameCount)
+                        : ("#" + (animStageItem.currentFrame + 1))
                     fontSize: Theme.fontSizeXs; color: Theme.textSecondary; fontFamily: Theme.fontMono
                 }
             }
         }
 
-        MIconButton {
-            anchors { left: parent.left; leftMargin: 16; verticalCenter: parent.verticalCenter }
+        // 左右圆盘玻璃切换键（自然浮现 + 悬停微放）
+        Rectangle {
+            id: prevNavMedallion
+            anchors { left: parent.left; leftMargin: 20; verticalCenter: parent.verticalCenter }
+            width: 42; height: 42; radius: 21
             visible: lightbox.open && lightbox.barVisible && !hdrStageItem.nativeHdrWindowActive && lightbox.currentIndex > 0
-            opacity: lightbox.chromeRevealOpacity
-            iconText: "‹"; tooltipText: "上一张 (←)"; buttonSize: 38; onClicked: lightbox.prev()
+            opacity: lightbox.chromeRevealOpacity * (prevNavMouse.containsMouse ? 1.0 : 0.78)
+            color: prevNavMouse.pressed ? Theme.bgPressed : Theme.glassHud
+            border.width: 1; border.color: prevNavMouse.containsMouse ? Theme.borderStrong : Theme.borderHud
+            scale: prevNavMouse.pressed ? 0.92 : (prevNavMouse.containsMouse ? 1.06 : 1.0)
+            Behavior on opacity { NumberAnimation { duration: Theme.animMicro } }
+            Behavior on scale { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
+            Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+
+            MIcon { anchors.centerIn: parent; name: "chevron-left"; size: 18; color: Theme.textPrimary }
+            MouseArea {
+                id: prevNavMouse
+                anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                onClicked: lightbox.prev()
+            }
+            MTooltip { visible: prevNavMouse.containsMouse; text: "上一张 (←)" }
         }
-        MIconButton {
-            anchors { right: parent.right; rightMargin: AppShellController.inspectorOpen ? (Theme.inspectorWidth + 16) : 16; verticalCenter: parent.verticalCenter }
+
+        Rectangle {
+            id: nextNavMedallion
+            anchors { right: parent.right; rightMargin: AppShellController.inspectorOpen ? (Theme.inspectorWidth + 20) : 20; verticalCenter: parent.verticalCenter }
+            width: 42; height: 42; radius: 21
             visible: lightbox.open && lightbox.barVisible && !hdrStageItem.nativeHdrWindowActive && lightbox.currentIndex + 1 < lightbox.totalCount
-            opacity: lightbox.chromeRevealOpacity
-            iconText: "›"; tooltipText: "下一张 (→)"; buttonSize: 38; onClicked: lightbox.next()
+            opacity: lightbox.chromeRevealOpacity * (nextNavMouse.containsMouse ? 1.0 : 0.78)
+            color: nextNavMouse.pressed ? Theme.bgPressed : Theme.glassHud
+            border.width: 1; border.color: nextNavMouse.containsMouse ? Theme.borderStrong : Theme.borderHud
+            scale: nextNavMouse.pressed ? 0.92 : (nextNavMouse.containsMouse ? 1.06 : 1.0)
+            Behavior on opacity { NumberAnimation { duration: Theme.animMicro } }
+            Behavior on scale { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
+            Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+            Behavior on anchors.rightMargin { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutQuart } }
+
+            MIcon { anchors.centerIn: parent; name: "chevron-right"; size: 18; color: Theme.textPrimary }
+            MouseArea {
+                id: nextNavMouse
+                anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                onClicked: lightbox.next()
+            }
+            MTooltip { visible: nextNavMouse.containsMouse; text: "下一张 (→)" }
         }
     }
 

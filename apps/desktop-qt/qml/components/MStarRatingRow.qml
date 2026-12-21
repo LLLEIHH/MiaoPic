@@ -1,4 +1,4 @@
-// MStarRatingRow.qml — 通用 5 星评分交互行（支持 SVG 图标与文字星标、批量/单选提示）
+// MStarRatingRow.qml — Atelier 交互式 5 星评分行（悬停级联预览 + 点击微弹反馈）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -15,8 +15,9 @@ RowLayout {
     property bool useGlyphText: false
     property int glyphFontSize: Theme.fontSizeMd
     property string tooltipPrefix: ""
-    property string tooltipSuffix: " 星（再点清零）"
+    property string tooltipSuffix: " 星"
     property bool showTooltip: true
+    property int hoveredStar: 0
 
     signal starClicked(int stars)
 
@@ -28,28 +29,50 @@ RowLayout {
             id: starBtn
             required property int index
             readonly property int starValue: starBtn.index + 1
+            readonly property bool previewLit: starsRoot.interactive && starsRoot.hoveredStar > 0 && starBtn.starValue <= starsRoot.hoveredStar
             readonly property bool lit: starBtn.starValue <= starsRoot.rating
+            readonly property bool filledVisual: starBtn.previewLit || (starsRoot.hoveredStar === 0 && starBtn.lit)
 
             buttonSize: starsRoot.buttonSize
             iconSize: starsRoot.iconSize
+            circular: true
             enabled: starsRoot.interactive
             tooltipText: starsRoot.showTooltip ? (starsRoot.tooltipPrefix + starBtn.starValue + starsRoot.tooltipSuffix) : ""
-            onClicked: starsRoot.starClicked(starBtn.starValue)
+
+            onHoveredChanged: {
+                if (hovered) starsRoot.hoveredStar = starBtn.starValue
+                else if (starsRoot.hoveredStar === starBtn.starValue) starsRoot.hoveredStar = 0
+            }
+            onClicked: {
+                popAnim.restart()
+                starsRoot.starClicked(starBtn.starValue)
+            }
+
+            SequentialAnimation {
+                id: popAnim
+                NumberAnimation { target: starVisual; property: "scale"; to: 1.28; duration: 95; easing.type: Easing.OutCubic }
+                NumberAnimation { target: starVisual; property: "scale"; to: 1.0; duration: 180; easing.type: Easing.OutBack }
+            }
 
             contentItem: Item {
+                id: starVisual
+                transformOrigin: Item.Center
+
                 MIcon {
                     visible: !starsRoot.useGlyphText
                     anchors.centerIn: parent
-                    name: starBtn.lit ? "star-filled" : "star"
+                    name: starBtn.filledVisual ? "star-filled" : "star"
                     size: starsRoot.iconSize
-                    color: starBtn.lit ? Theme.starActive : (starBtn.hovered ? Theme.textPrimary : Theme.textMuted)
+                    color: starBtn.previewLit
+                        ? Theme.accentHover
+                        : (starBtn.lit ? Theme.starActive : Theme.textMuted)
                 }
 
                 MText {
                     visible: starsRoot.useGlyphText
                     anchors.centerIn: parent
-                    text: (starBtn.lit || starsRoot.rating === 0 && starsRoot.tooltipPrefix.length > 0) ? "★" : "☆"
-                    color: (starBtn.lit || starBtn.hovered) ? Theme.starActive : Theme.textMuted
+                    text: (starBtn.filledVisual || (starsRoot.rating === 0 && starsRoot.tooltipPrefix.length > 0)) ? "★" : "☆"
+                    color: starBtn.filledVisual ? Theme.starActive : Theme.textMuted
                     fontSize: starsRoot.glyphFontSize
                 }
             }

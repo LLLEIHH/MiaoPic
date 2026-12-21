@@ -138,11 +138,11 @@ ColumnLayout {
         MTextField {
             id: shortcutSearch
             Layout.fillWidth: true
-            fieldHeight: 30
-            radius: 8
+            fieldHeight: 32
+            radius: 16
             leadingIconName: "search"
             clearable: true
-            placeholder: "搜索快捷键名称或按键..."
+            placeholder: "搜索快捷键…"
             bgColor: Theme.bgInput
             focusBgColor: Theme.bgInputFocus
             borderColor: Theme.borderSubtle
@@ -157,8 +157,9 @@ ColumnLayout {
         MButton {
             text: ShortcutRegistry.customizedCount > 0
                 ? ("恢复默认 (" + ShortcutRegistry.customizedCount + ")")
-                : "恢复全部默认"
+                : "恢复默认"
             compact: true
+            pill: true
             variant: "ghost"
             enabled: ShortcutRegistry.customizedCount > 0
             onClicked: {
@@ -285,7 +286,7 @@ ColumnLayout {
 
                     Layout.fillWidth: true
                     Layout.minimumWidth: 0
-                    implicitHeight: rowLayout.implicitHeight + 18
+                    implicitHeight: 38
                     radius: Theme.radiusSm
                     antialiasing: true
                     color: {
@@ -295,7 +296,7 @@ ColumnLayout {
                     }
                     border.width: scRow.isRecording ? 1 : 0
                     border.color: Theme.accent
-                    Behavior on color { ColorAnimation { duration: 110 } }
+                    Behavior on color { ColorAnimation { duration: Theme.animMicro } }
 
                     MouseArea {
                         id: rowHover
@@ -307,70 +308,53 @@ ColumnLayout {
                     RowLayout {
                         id: rowLayout
                         anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 12; rightMargin: 10 }
-                        spacing: 12
+                        spacing: 10
 
-                        // 左侧：功能名称 + 作用域徽章 + 已修改标签 + 简短说明
-                        ColumnLayout {
+                        // 左侧：功能名称 + 作用域徽章（仅“全部”视图下显示）+ 已修改标记
+                        RowLayout {
                             Layout.fillWidth: true
                             Layout.minimumWidth: 0
-                            spacing: 4
-
-                            RowLayout {
-                                Layout.fillWidth: true
-                                Layout.minimumWidth: 0
-                                spacing: 6
-
-                                MText {
-                                    text: scRow.scTitle
-                                    color: scRow.isRecording ? Theme.textPrimary : Theme.textBody
-                                    fontSize: Theme.fontSizeMd
-                                    fontWeight: (scRow.isRecording || scRow.isCustomized) ? Theme.weightEmphasis : Theme.weightRegular
-                                    elideRight: true
-                                }
-
-                                Rectangle {
-                                    implicitWidth: scopeBadgeLbl.implicitWidth + 10
-                                    implicitHeight: 18
-                                    radius: 9
-                                    color: scRow.scScope === "board" ? Theme.accentSoft : Theme.bgChip
-                                    border.width: 0
-                                    MText {
-                                        id: scopeBadgeLbl
-                                        anchors.centerIn: parent
-                                        text: ShortcutRegistry.scopeLabel(scRow.scScope)
-                                        color: scRow.scScope === "board" ? Theme.accentText : Theme.textMuted
-                                        fontSize: Theme.fontSizeXs
-                                    }
-                                }
-
-                                Rectangle {
-                                    visible: scRow.isCustomized
-                                    implicitWidth: modLbl.implicitWidth + 10
-                                    implicitHeight: 18
-                                    radius: 9
-                                    color: Theme.accentSoft
-                                    border.width: 0
-                                    MText {
-                                        id: modLbl
-                                        anchors.centerIn: parent
-                                        text: "已修改"
-                                        color: Theme.accentText
-                                        fontSize: Theme.fontSizeXs
-                                    }
-                                }
-
-                                Item { Layout.fillWidth: true }
-                            }
+                            spacing: 6
 
                             MText {
-                                visible: scRow.scDesc.length > 0
-                                Layout.fillWidth: true
-                                Layout.minimumWidth: 0
-                                text: scRow.scDesc
-                                color: Theme.textMuted
-                                fontSize: Theme.fontSizeXs
+                                text: scRow.scTitle
+                                color: scRow.isRecording ? Theme.textPrimary : Theme.textBody
+                                fontSize: Theme.fontSizeSm
+                                fontWeight: (scRow.isRecording || scRow.isCustomized) ? Theme.weightEmphasis : Theme.weightRegular
                                 elideRight: true
                             }
+
+                            Rectangle {
+                                visible: shortcutsTab.activeScopeFilter === "all"
+                                implicitWidth: scopeBadgeLbl.implicitWidth + 10
+                                implicitHeight: 18
+                                radius: 9
+                                color: scRow.scScope === "board" ? Theme.accentSoft : Theme.bgChip
+                                MText {
+                                    id: scopeBadgeLbl
+                                    anchors.centerIn: parent
+                                    text: ShortcutRegistry.scopeLabel(scRow.scScope)
+                                    color: scRow.scScope === "board" ? Theme.accentText : Theme.textMuted
+                                    fontSize: Theme.fontSizeXs
+                                }
+                            }
+
+                            Rectangle {
+                                visible: scRow.isCustomized
+                                implicitWidth: modLbl.implicitWidth + 10
+                                implicitHeight: 18
+                                radius: 9
+                                color: Theme.accentSoft
+                                MText {
+                                    id: modLbl
+                                    anchors.centerIn: parent
+                                    text: "已修改"
+                                    color: Theme.accentText
+                                    fontSize: Theme.fontSizeXs
+                                }
+                            }
+
+                            Item { Layout.fillWidth: true }
                         }
 
                         // 右侧：单键恢复默认按钮（仅自定义项显示）
@@ -378,6 +362,7 @@ ColumnLayout {
                             visible: scRow.isCustomized && !scRow.isRecording
                             text: "重置"
                             compact: true
+                            pill: true
                             variant: "ghost"
                             onClicked: {
                                 ShortcutRegistry.resetShortcut(scRow.scId)

@@ -1,3 +1,4 @@
+// MTooltip.qml — Atelier 极简悬浮提示（轻盈缩放淡入）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -7,7 +8,7 @@ import MiaoPic
 ToolTip {
     id: tip
 
-    delay: 380
+    delay: 360
     timeout: 3200
     topPadding: 5
     bottomPadding: 5
@@ -15,7 +16,10 @@ ToolTip {
     rightPadding: 9
 
     enter: Transition {
-        NumberAnimation { property: "opacity"; from: 0.0; to: 1.0; duration: Theme.animMicro; easing.type: Easing.OutCubic }
+        ParallelAnimation {
+            NumberAnimation { property: "opacity"; from: 0.0; to: 1.0; duration: Theme.animMicro; easing.type: Easing.OutCubic }
+            NumberAnimation { property: "scale"; from: 0.94; to: 1.0; duration: Theme.animMicro; easing.type: Easing.OutCubic }
+        }
     }
     exit: Transition {
         NumberAnimation { property: "opacity"; from: 1.0; to: 0.0; duration: 85; easing.type: Easing.OutQuad }
@@ -28,18 +32,17 @@ ToolTip {
     }
 
     background: Rectangle {
-        radius: Theme.radiusXs
+        radius: Theme.radiusSm
+        antialiasing: true
         color: Theme.bgPopover
         border.width: 1
         border.color: Theme.borderHud
 
-        // 轻柔顶部内高光
         Rectangle {
-            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 1 }
+            anchors { left: parent.left; right: parent.right; top: parent.top; leftMargin: 4; rightMargin: 4; topMargin: 1 }
             height: 1
-            radius: Theme.radiusXs
             color: Theme.highlightTop
-            opacity: Theme.isDark ? 0.45 : 0.75
+            opacity: Theme.isDark ? 0.35 : 0.75
         }
     }
 }

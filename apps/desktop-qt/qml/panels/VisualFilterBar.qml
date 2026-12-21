@@ -1,4 +1,4 @@
-// VisualFilterBar.qml — MiaoPic v3 多维视觉分面筛选条（格式 / 画幅形态 / 分辨率 / 评分 / HDR·CMYK）
+// VisualFilterBar.qml — Atelier 多维分面筛选条（零冗余分组文字，以布局分组与丝滑滑出动效传达层级）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -8,11 +8,22 @@ import MiaoPic
 Item {
     id: filterBar
 
+    property bool open: true
+    property bool _appeared: false
+    readonly property bool visualOpen: filterBar.open && filterBar._appeared
     property Item backdropSource: null
     property bool scrollThrottled: false
 
-    implicitHeight: 46
-    height: 46
+    Component.onCompleted: Qt.callLater(() => { filterBar._appeared = true })
+
+    implicitHeight: 42
+    height: 42
+    opacity: filterBar.visualOpen ? 1.0 : 0.0
+    transform: Translate {
+        y: filterBar.visualOpen ? 0 : -10
+        Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
+    }
+    Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
 
     GlassSurface {
         anchors.fill: parent
@@ -20,10 +31,10 @@ Item {
         throttleActive: filterBar.scrollThrottled
         tintColor: Theme.glassPopover
         borderColor: Theme.borderHud
-        cornerRadius: Theme.radiusSearch
+        cornerRadius: Theme.radiusHud
         enableShadow: true
-        shadowOffsetY: Theme.isDark ? 5.0 : 4.0
-        shadowBlur: Theme.isDark ? 14.0 : 11.0
+        shadowOffsetY: Theme.isDark ? 6.0 : 4.0
+        shadowBlur: Theme.isDark ? 14.0 : 12.0
     }
 
     Flickable {
@@ -36,11 +47,10 @@ Item {
         RowLayout {
             id: contentRow
             height: parent.height
-            spacing: 8
+            spacing: 6
 
-            MText { text: "格式"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
             MOptionChipsRow {
-                chipStyle: true; multiSelect: true
+                chipStyle: true; multiSelect: true; chipHeight: 26; chipPaddingX: 7; spacing: 2
                 model: [
                     { id: "png", label: "PNG" }, { id: "jpg", label: "JPG" }, { id: "webp", label: "WEBP" },
                     { id: "psd", label: "PSD" }, { id: "svg", label: "SVG" }, { id: "hdr", label: "HDR" }, { id: "raw", label: "RAW" }
@@ -51,9 +61,8 @@ Item {
 
             Rectangle { implicitWidth: 1; implicitHeight: 16; color: Theme.borderSubtle }
 
-            MText { text: "画幅"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
             MOptionChipsRow {
-                chipStyle: true
+                chipStyle: true; chipHeight: 26; chipPaddingX: 7; spacing: 2
                 model: [
                     { id: "landscape", label: "横版" }, { id: "portrait", label: "竖版" },
                     { id: "square", label: "方形" }, { id: "ultrawide", label: "超宽" }, { id: "tall", label: "长图" }
@@ -64,9 +73,8 @@ Item {
 
             Rectangle { implicitWidth: 1; implicitHeight: 16; color: Theme.borderSubtle }
 
-            MText { text: "分辨率"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
             MOptionChipsRow {
-                chipStyle: true
+                chipStyle: true; chipHeight: 26; chipPaddingX: 7; spacing: 2
                 model: [{ px: 3840, label: "4K+" }, { px: 2048, label: "2K+" }, { px: 1280, label: "HD+" }]
                 currentValue: LibraryController.filterMinWidth
                 onSelected: (v) => LibraryController.setFilterMinWidth(Number(v))
@@ -75,8 +83,8 @@ Item {
             Rectangle { implicitWidth: 1; implicitHeight: 16; color: Theme.borderSubtle }
 
             MOptionChipsRow {
-                chipStyle: true; multiSelect: true
-                model: [{ id: "hdr", label: "真 HDR" }, { id: "cmyk", label: "CMYK" }, { id: "stack", label: "叠放折叠" }]
+                chipStyle: true; multiSelect: true; chipHeight: 26; chipPaddingX: 7; spacing: 2
+                model: [{ id: "hdr", label: "HDR" }, { id: "cmyk", label: "CMYK" }, { id: "stack", label: "叠放" }]
                 selectedValues: {
                     const out = []
                     if (LibraryController.filterOnlyHdr) out.push("hdr")
@@ -94,9 +102,9 @@ Item {
             Rectangle { implicitWidth: 1; implicitHeight: 16; color: Theme.borderSubtle }
 
             MOptionChipsRow {
-                chipStyle: true; chipHeight: 24
-                model: [3, 4, 5]
-                labelPrefix: "≥"; labelSuffix: "★"
+                chipStyle: true; chipHeight: 26; chipPaddingX: 7; spacing: 2
+                model: [1, 2, 3, 4, 5]
+                labelSuffix: "★+"
                 currentValue: LibraryController.minRating
                 onSelected: (v) => { const n = Number(v); LibraryController.setMinRating(LibraryController.minRating === n ? 0 : n) }
             }
@@ -104,7 +112,7 @@ Item {
             MButton {
                 visible: LibraryController.activeFacetCount > 0
                 text: "重置 (" + LibraryController.activeFacetCount + ")"
-                compact: true; variant: "ghost"
+                compact: true; pill: true; variant: "ghost"
                 onClicked: LibraryController.clearVisualFacets()
             }
         }

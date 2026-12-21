@@ -1,4 +1,4 @@
-// CommandPaletteModal.qml — Monolith Glass 全局快跳与命令面板（Ctrl+P / J）：秒跳文件夹/智能文件夹/标签/白板/工具
+// CommandPaletteModal.qml — Atelier 聚光灯级全局快跳与命令面板（Ctrl+P / J）：无冗余副标题，单行精密高扫读效率
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -17,16 +17,16 @@ MGlassSplitModal {
 
     splitLayout: false
     z: 92
-    maxModalWidth: 640
-    maxModalHeight: 540
+    maxModalWidth: 600
+    maxModalHeight: 520
     horizontalMargin: 40
-    topOffset: Math.max(54, palRoot.height * 0.12)
-    explicitHeight: col.implicitHeight + 22
+    topOffset: Math.max(58, palRoot.height * 0.13)
+    explicitHeight: col.implicitHeight + 16
     fallbackTintColor: Theme.bgPopover
 
     onClosed: palRoot.open = false
 
-    // 根据当前素材库与选中上下文动态构建有效命令列表（自动剔除不可用或过时项）
+    // 动态构建当前上下文有效命令（保留完整搜索词 extraSearch，但视觉上移除复述标题的冗余副文案）
     function currentBuiltInActions(): var {
         const list = []
         const selCount = palRoot.selectedAssetIds ? palRoot.selectedAssetIds.length : 0
@@ -35,183 +35,45 @@ MGlassSplitModal {
         const isIndexed = LibraryController.libraryMode === "indexed"
 
         if (selCount > 0) {
-            list.push({
-                id: "batchExport",
-                icon: "export",
-                title: "批量导出已选的 " + selCount + " 项",
-                sub: "转码格式、缩放尺寸与批量命名",
-                badge: "导出"
-            })
+            list.push({ id: "batchExport", icon: "export", title: "批量导出已选", meta: selCount + " 项", badge: "导出", kw: "转码 缩放 重命名" })
             if (!readOnly) {
-                list.push({
-                    id: "rescanSelectedMeta",
-                    icon: "refresh",
-                    title: "解析已选 " + selCount + " 项的 EXIF / AI 参数",
-                    sub: "提取相机拍摄参数、AI 生成提示词、LoRA 与 C2PA 凭证",
-                    badge: "解析"
-                })
+                list.push({ id: "rescanSelectedMeta", icon: "refresh", title: "解析已选 EXIF / AI 参数", meta: selCount + " 项", badge: "解析", kw: "相机 提示词 LoRA C2PA" })
             }
         }
         if (libOpen && LibraryController.countAll > 0) {
-            list.push({
-                id: "shuffle",
-                icon: "shuffle",
-                title: "随机浏览",
-                sub: "打乱当前画廊顺序",
-                badge: "动作"
-            })
+            list.push({ id: "shuffle", icon: "shuffle", title: "随机浏览", meta: "", badge: "视图", kw: "打乱 顺序" })
         }
         if (libOpen) {
             if (!readOnly) {
-                list.push({
-                    id: "rescanAllMeta",
-                    icon: "refresh",
-                    title: "全库补扫 EXIF / AI 生成参数",
-                    sub: "扫描未解析、版本过期或已变更的图片与相机 RAW 原片",
-                    badge: "解析"
-                })
+                list.push({ id: "rescanAllMeta", icon: "refresh", title: "全库补扫 EXIF / AI 参数", meta: "", badge: "解析", kw: "扫描 RAW 相机 提示词" })
             }
-            list.push({
-                id: "duplicates",
-                icon: "duplicates",
-                title: "重复与相似图清理",
-                sub: "查找完全重复或画面相似的图片",
-                badge: "工具"
-            })
-            list.push({
-                id: "culling",
-                icon: "duplicates",
-                title: "近似废片选优工作室",
-                sub: "视觉向量聚类 + 拉普拉斯清晰度评分，安全收拢或标记 AI-待清理",
-                badge: "AI"
-            })
-            list.push({
-                id: "suggestedTags",
-                icon: "tag",
-                title: "AI 建议新标签审核池",
-                sub: "审核被受控词表拦截的候选新标签（采纳 / 映射 / 忽略）",
-                badge: "AI"
-            })
-            list.push({
-                id: "diffProposals",
-                icon: "check",
-                title: "AI 变更预览（先审后改）",
-                sub: "查看并审批待提交的 MCP / AI 批量整理提案",
-                badge: "AI"
-            })
-            list.push({
-                id: "referencePacks",
-                icon: "folder",
-                title: "多模态参考包（ReferencePack）",
-                sub: "管理角色/风格/光影参考包，导出拼图+JSON 或投喂 ComfyUI",
-                badge: "AI"
-            })
-            list.push({
-                id: "watchInboxes",
-                icon: "import",
-                title: "外部目录自动入库（Watch Inbox）",
-                sub: "监听 ComfyUI / A1111 输出目录，自动入库并解析 AI 参数",
-                badge: "AI"
-            })
-            list.push({
-                id: "insights",
-                icon: "chart",
-                title: "素材库统计",
-                sub: "查看格式、分辨率与存储分布",
-                badge: "工具"
-            })
+            list.push({ id: "duplicates", icon: "duplicates", title: "重复与相似图清理", meta: "", badge: "工具", kw: "去重 相似 清理" })
+            list.push({ id: "culling", icon: "duplicates", title: "近似废片选优", meta: "", badge: "AI", kw: "聚类 清晰度 筛选 清理" })
+            list.push({ id: "suggestedTags", icon: "tag", title: "AI 建议标签审核", meta: "", badge: "AI", kw: "受控词表 候选标签" })
+            list.push({ id: "diffProposals", icon: "check", title: "AI 变更预览", meta: "", badge: "AI", kw: "MCP 审批 提案" })
+            list.push({ id: "referencePacks", icon: "folder", title: "多模态参考包", meta: "", badge: "AI", kw: "ReferencePack 风格 角色 拼图 ComfyUI" })
+            list.push({ id: "watchInboxes", icon: "import", title: "外部目录自动入库", meta: "", badge: "AI", kw: "Watch Inbox ComfyUI A1111 监听" })
+            list.push({ id: "insights", icon: "chart", title: "素材库统计", meta: "", badge: "工具", kw: "格式 分辨率 存储 分布" })
         }
 
-        list.push({
-            id: "toggleFilterBar",
-            icon: "filter",
-            title: "筛选条 (" + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqToggleFilterBar) + ")",
-            sub: "按格式、画幅、分辨率与星级筛选",
-            badge: "筛选"
-        })
-        list.push({
-            id: "toggleHue",
-            icon: "palette",
-            title: "色相筛选条",
-            sub: "按主色调筛选素材",
-            badge: "筛选"
-        })
-        list.push({
-            id: "toggleTheme",
-            icon: Theme.isDark ? "sun" : "moon",
-            title: "切换深色 / 浅色主题 (" + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqToggleTheme) + ")",
-            sub: "切换界面外观",
-            badge: "主题"
-        })
+        list.push({ id: "toggleFilterBar", icon: "filter", title: "视觉筛选条", meta: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqToggleFilterBar), badge: "筛选", kw: "格式 画幅 分辨率 星级" })
+        list.push({ id: "toggleHue", icon: "palette", title: "色相探索条", meta: "", badge: "筛选", kw: "颜色 主色调 色系" })
+        list.push({ id: "toggleTheme", icon: Theme.isDark ? "sun" : "moon", title: Theme.isDark ? "切换浅色主题" : "切换深色主题", meta: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqToggleTheme), badge: "外观", kw: "深色 浅色 暗黑 明亮 主题" })
         if (libOpen && !readOnly) {
-            list.push({
-                id: "import",
-                icon: "import",
-                title: "导入素材",
-                sub: "导入图片、文件夹或 Eagle 库",
-                badge: "导入"
-            })
+            list.push({ id: "import", icon: "import", title: "导入素材", meta: "", badge: "导入", kw: "图片 文件夹 Eagle" })
         }
-        list.push({
-            id: "libraryManager",
-            icon: "folder",
-            title: "素材库管理",
-            sub: "打开、新建或切换素材库",
-            badge: "素材库"
-        })
+        list.push({ id: "libraryManager", icon: "folder", title: "素材库管理", meta: "", badge: "素材库", kw: "打开 新建 切换" })
         if (libOpen && SyncController.syncSupported) {
-            list.push({
-                id: "sync",
-                icon: "sync",
-                title: "多设备同步",
-                sub: "配置同步目录与自动同步",
-                badge: "同步"
-            })
+            list.push({ id: "sync", icon: "sync", title: "多设备同步", meta: "", badge: "同步", kw: "NAS 共享 目录" })
         }
-        list.push({
-            id: "plugins",
-            icon: "plugins",
-            title: "插件管理",
-            sub: "管理扩展插件与格式编解码",
-            badge: "插件"
-        })
-        list.push({
-            id: "preferences",
-            icon: "settings",
-            title: "偏好设置",
-            sub: "外观、画廊、色彩、AI 与快捷键",
-            badge: "设置"
-        })
-        list.push({
-            id: "resetFilters",
-            icon: "refresh",
-            title: "重置全部筛选",
-            sub: "清空搜索、标签与筛选条件",
-            badge: "重置"
-        })
+        list.push({ id: "plugins", icon: "plugins", title: "插件管理", meta: "", badge: "插件", kw: "扩展 编解码" })
+        list.push({ id: "preferences", icon: "settings", title: "偏好设置", meta: "", badge: "设置", kw: "外观 画廊 色彩 AI 快捷键" })
+        list.push({ id: "resetFilters", icon: "refresh", title: "重置全部筛选", meta: "", badge: "重置", kw: "清空 搜索 标签" })
         if (libOpen) {
-            list.push({
-                id: "section:orphans",
-                icon: "orphans",
-                title: "未分类素材",
-                sub: LibraryController.countOrphans + " 项",
-                badge: "视图"
-            })
-            list.push({
-                id: "section:untagged",
-                icon: "tag",
-                title: "未打标素材",
-                sub: LibraryController.countUntagged + " 项",
-                badge: "视图"
-            })
+            list.push({ id: "section:orphans", icon: "orphans", title: "未分类", meta: String(LibraryController.countOrphans), badge: "视图", kw: "未分组 孤儿" })
+            list.push({ id: "section:untagged", icon: "tag", title: "未打标", meta: String(LibraryController.countUntagged), badge: "视图", kw: "无标签" })
             if (!isIndexed || LibraryController.countTrashed > 0) {
-                list.push({
-                    id: "section:trash",
-                    icon: "trash",
-                    title: "回收站",
-                    sub: LibraryController.countTrashed + " 项",
-                    badge: "视图"
-                })
+                list.push({ id: "section:trash", icon: "trash", title: "回收站", meta: String(LibraryController.countTrashed), badge: "视图", kw: "删除" })
             }
         }
         return list
@@ -237,10 +99,10 @@ MGlassSplitModal {
         const out = []
         const selCount = palRoot.selectedAssetIds ? palRoot.selectedAssetIds.length : 0
 
-        function pushIfMatch(kind, id, icon, title, subtitle, badge, extra) {
-            const hay = (title + " " + subtitle + " " + badge + " " + (extra && extra.extraSearch ? extra.extraSearch : "")).toLowerCase()
+        function pushIfMatch(kind, id, icon, title, meta, badge, extra) {
+            const hay = (title + " " + meta + " " + badge + " " + (extra && extra.extraSearch ? extra.extraSearch : "")).toLowerCase()
             if (q.length === 0 || hay.indexOf(q) >= 0) {
-                const entry = { kind: kind, id: id, icon: icon, title: title, subtitle: subtitle, badge: badge }
+                const entry = { kind: kind, id: id, icon: icon, title: title, meta: meta, badge: badge }
                 if (extra) {
                     if (extra.pluginId) entry.pluginId = extra.pluginId
                     if (extra.actionId) entry.actionId = extra.actionId
@@ -249,14 +111,12 @@ MGlassSplitModal {
             }
         }
 
-        // 1. 有效内置高频命令
         const actions = palRoot.currentBuiltInActions()
         for (let i = 0; i < actions.length; ++i) {
             const a = actions[i]
-            pushIfMatch("action", a.id, a.icon, a.title, a.sub, a.badge, null)
+            pushIfMatch("action", a.id, a.icon, a.title, a.meta || "", a.badge, { extraSearch: a.kw || "" })
         }
 
-        // 1.5 已启用插件贡献的命令面板动作（按当前选中数过滤不可执行项）
         const pActions = PluginController.commandPaletteActions || []
         for (let i = 0; i < pActions.length; ++i) {
             const pa = pActions[i]
@@ -265,19 +125,15 @@ MGlassSplitModal {
             if (selReq === "single" && selCount > 1) continue
             const pid = String(pa.pluginId || "")
             const aid = String(pa.id || "")
-            const sub = (pa.description && String(pa.description).length > 0)
-                ? (String(pa.pluginName || pid) + " · " + String(pa.description))
-                : ("运行插件动作 · " + String(pa.pluginName || pid))
-            pushIfMatch("pluginAction", pid + "::" + aid, "plugins", String(pa.title || aid), sub, "插件", {
-                pluginId: pid, actionId: aid, extraSearch: pid
+            pushIfMatch("pluginAction", pid + "::" + aid, "plugins", String(pa.title || aid), String(pa.pluginName || pid), "插件", {
+                pluginId: pid, actionId: aid, extraSearch: pid + " " + String(pa.description || "")
             })
         }
 
-        // 2~5. 文件夹 / 智能文件夹 / 白板 / 高频标签
         const folders = LibraryController.flatFolders || []
         for (let i = 0; i < folders.length; ++i) {
             const f = folders[i]
-            pushIfMatch("folder", String(f.id), "folder", String(f.name), "跳转至文件夹 · " + Number(f.totalCount || 0) + " 项", "文件夹", null)
+            pushIfMatch("folder", String(f.id), "folder", String(f.name), String(Number(f.totalCount || 0)), "文件夹", null)
         }
         const smarts = LibraryController.smartFolders || []
         for (let i = 0; i < smarts.length; ++i) {
@@ -287,18 +143,17 @@ MGlassSplitModal {
         const boards = LibraryController.boards || []
         for (let i = 0; i < boards.length; ++i) {
             const b = boards[i]
-            pushIfMatch("board", String(b.id), "board", String(b.name), "打开自由白板 · " + Number(b.nodeCount || 0) + " 节点", "白板", null)
+            pushIfMatch("board", String(b.id), "board", String(b.name), String(Number(b.nodeCount || 0)), "白板", null)
         }
         const tags = LibraryController.tags || []
         for (let i = 0; i < Math.min(tags.length, 40); ++i) {
             const t = tags[i]
-            pushIfMatch("tag", String(t.id), "tag", "#" + String(t.name), "按标签筛选 · " + Number(t.assetCount || 0) + " 项", "标签", null)
+            pushIfMatch("tag", String(t.id), "tag", "#" + String(t.name), String(Number(t.assetCount || 0)), "标签", null)
         }
 
         return out.slice(0, 40)
     }
 
-    // 关键修复：先派发动作/信号，再关闭命令面板，避免 ModalLoader 同步销毁导致 triggerAction 信号断连无响应
     function executeItem(item: var): void {
         if (!item) return
         const k = String(item.kind)
@@ -341,9 +196,9 @@ MGlassSplitModal {
     readonly property var items: palRoot.open ? palRoot.filteredItems() : []
 
     onActiveIdxChanged: {
-        const rowH = 54
+        const rowH = 42
         const topY = palRoot.activeIdx * rowH
-        const botY = topY + 50
+        const botY = topY + 40
         if (topY < resultFlick.contentY) {
             resultFlick.contentY = Math.max(0, topY)
         } else if (botY > resultFlick.contentY + resultFlick.height) {
@@ -353,27 +208,22 @@ MGlassSplitModal {
 
     ColumnLayout {
         id: col
-        anchors { fill: parent; margins: 10 }
-        spacing: 8
+        anchors { fill: parent; topMargin: 4; bottomMargin: 8 }
+        spacing: 0
 
-        // 顶部模糊检索输入框（通透圆角线框）
-        Rectangle {
+        // 顶部 Spotlight 无框搜索区
+        Item {
             Layout.fillWidth: true
-            implicitHeight: 38
-            radius: Theme.radiusSm
-            antialiasing: true
-            color: Theme.bgInput
-            border.width: 1
-            border.color: Theme.accentRing
+            implicitHeight: 48
 
             RowLayout {
-                anchors { fill: parent; leftMargin: 10; rightMargin: 10 }
-                spacing: 8
+                anchors { fill: parent; leftMargin: 16; rightMargin: 16 }
+                spacing: 10
 
                 MIcon {
                     Layout.alignment: Qt.AlignVCenter
-                    name: "command"
-                    size: 16
+                    name: "search"
+                    size: 17
                     color: Theme.accentText
                 }
 
@@ -411,22 +261,34 @@ MGlassSplitModal {
                     MText {
                         anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter }
                         visible: searchField.text.length === 0
-                        text: "搜索文件夹、标签、白板或命令..."
-                        color: Theme.textMuted; fontSize: Theme.fontSizeXs
+                        text: "跳转文件夹、标签、白板或执行命令…"
+                        color: Theme.textMuted
+                        fontSize: Theme.fontSizeMd
                         elideRight: true
                     }
                 }
 
-                MText { Layout.alignment: Qt.AlignVCenter; text: "↑↓ · ↵"; color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontFamily: Theme.fontMono }
+                MText {
+                    Layout.alignment: Qt.AlignVCenter
+                    text: "↑↓ ↵"
+                    color: Theme.textMuted
+                    fontSize: Theme.fontSizeXs
+                    fontFamily: Theme.fontMono
+                }
             }
         }
 
-        // 结果列表
+        Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.borderSubtle }
+
+        // 结果列表（单行精密排列，左侧图标+名称，右侧元数据+分类）
         Flickable {
             id: resultFlick
             Layout.fillWidth: true
             Layout.fillHeight: true
-            Layout.preferredHeight: Math.min(410, listCol.implicitHeight)
+            Layout.topMargin: 6
+            Layout.leftMargin: 8
+            Layout.rightMargin: 8
+            Layout.preferredHeight: Math.min(412, listCol.implicitHeight)
             contentWidth: width - (resultVBar.visible ? 8 : 0)
             contentHeight: listCol.implicitHeight
             clip: true
@@ -436,7 +298,7 @@ MGlassSplitModal {
             ColumnLayout {
                 id: listCol
                 width: resultFlick.contentWidth
-                spacing: 4
+                spacing: 2
 
                 Repeater {
                     model: palRoot.items
@@ -445,21 +307,14 @@ MGlassSplitModal {
                         required property int index
                         required property var modelData
                         readonly property bool isCurrent: index === palRoot.activeIdx
+                        readonly property string metaText: String(rowItem.modelData.meta || "")
 
                         Layout.fillWidth: true
-                        implicitHeight: 50
+                        implicitHeight: 40
                         radius: Theme.radiusSm
                         antialiasing: true
                         color: rowItem.isCurrent ? Theme.accentSoft : "transparent"
-                        border.width: rowItem.isCurrent ? 1 : 0
-                        border.color: Theme.accentRing
-                        Behavior on color { ColorAnimation { duration: Theme.animMicro } }
-
-                        Rectangle {
-                            visible: rowItem.isCurrent
-                            anchors { left: parent.left; leftMargin: 2; verticalCenter: parent.verticalCenter }
-                            width: 3; height: 18; radius: 1.5; color: Theme.accent
-                        }
+                        Behavior on color { ColorAnimation { duration: Theme.animInstant } }
 
                         RowLayout {
                             anchors { fill: parent; leftMargin: 12; rightMargin: 10 }
@@ -468,42 +323,40 @@ MGlassSplitModal {
                             MIcon {
                                 Layout.alignment: Qt.AlignVCenter
                                 name: String(rowItem.modelData.icon || "command")
-                                size: 16
+                                size: 15
                                 color: rowItem.isCurrent ? Theme.accentText : Theme.textSecondary
                             }
 
-                            ColumnLayout {
+                            MText {
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 0
-                                spacing: 3
-                                MText {
-                                    Layout.fillWidth: true
-                                    text: String(rowItem.modelData.title)
-                                    color: rowItem.isCurrent ? Theme.textPrimary : Theme.textBody
-                                    fontSize: Theme.fontSizeMd
-                                    fontWeight: rowItem.isCurrent ? Theme.weightEmphasis : Theme.weightRegular
-                                    elideRight: true
-                                }
-                                MText {
-                                    Layout.fillWidth: true
-                                    text: String(rowItem.modelData.subtitle)
-                                    color: Theme.textMuted
-                                    fontSize: Theme.fontSizeXs
-                                    elideRight: true
-                                }
+                                text: String(rowItem.modelData.title)
+                                color: rowItem.isCurrent ? Theme.textPrimary : Theme.textBody
+                                fontSize: Theme.fontSizeSm
+                                fontWeight: rowItem.isCurrent ? Theme.weightEmphasis : Theme.weightRegular
+                                elideRight: true
+                            }
+
+                            MText {
+                                visible: rowItem.metaText.length > 0
+                                Layout.maximumWidth: 140
+                                text: rowItem.metaText
+                                color: rowItem.isCurrent ? Theme.accentText : Theme.textMuted
+                                fontFamily: Theme.fontMono
+                                fontSize: Theme.fontSizeXs
+                                elideRight: true
                             }
 
                             Rectangle {
                                 implicitWidth: badgeLbl.implicitWidth + 12
                                 implicitHeight: 20
                                 radius: 10
-                                color: rowItem.isCurrent ? Theme.accentSoft : Theme.bgChip
-                                border.width: 0
+                                color: rowItem.isCurrent ? (Theme.isDark ? "#24FFFFFF" : "#12121218") : Theme.bgChip
                                 MText {
                                     id: badgeLbl
                                     anchors.centerIn: parent
                                     text: String(rowItem.modelData.badge)
-                                    color: rowItem.isCurrent ? Theme.accentText : Theme.textMuted
+                                    color: rowItem.isCurrent ? Theme.textPrimary : Theme.textMuted
                                     fontSize: Theme.fontSizeXs
                                 }
                             }
@@ -525,7 +378,7 @@ MGlassSplitModal {
                     Layout.alignment: Qt.AlignHCenter
                     Layout.topMargin: 24
                     Layout.bottomMargin: 24
-                    text: "未找到匹配项"
+                    text: "无匹配结果"
                     color: Theme.textMuted
                     fontSize: Theme.fontSizeXs
                 }

@@ -15,6 +15,7 @@ Item {
     property bool chipStyle: false
     property bool itemsEnabled: true
     property int chipHeight: 26
+    property int chipPaddingX: 9
     property real spacing: 4
     property string labelPrefix: ""
     property string labelSuffix: ""
@@ -113,8 +114,8 @@ Item {
             border.width: Theme.isDark || chipsRoot.activeSegDanger ? 0 : 1
             border.color: Theme.borderSubtle
 
-            Behavior on x { enabled: chipsRoot.pillReady; NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
-            Behavior on width { enabled: chipsRoot.pillReady; NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+            Behavior on x { enabled: chipsRoot.pillReady; NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
+            Behavior on width { enabled: chipsRoot.pillReady; NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
             Behavior on color { ColorAnimation { duration: Theme.animFast } }
 
             Rectangle {
@@ -196,7 +197,7 @@ Item {
                 readonly property bool isAct: chipsRoot.isValueActive(optChip.optVal)
                 readonly property bool itemEnabled: chipsRoot.isEntryEnabled(optChip.modelData)
 
-                implicitWidth: chipInner.implicitWidth + 18
+                implicitWidth: chipInner.implicitWidth + chipsRoot.chipPaddingX * 2
                 implicitHeight: chipsRoot.chipHeight
                 radius: Math.round(height * 0.5)
                 opacity: optChip.itemEnabled ? 1.0 : 0.42

@@ -265,26 +265,16 @@ MGlassSplitModal {
             color: Theme.borderSubtle
         },
 
-        ColumnLayout {
+        MText {
             Layout.fillWidth: true
             Layout.leftMargin: 14
             Layout.rightMargin: 14
             Layout.topMargin: 10
             Layout.bottomMargin: 12
-            spacing: 2
-            MText {
-                text: "拖入即可安装"
-                color: Theme.textEmphasis
-                fontSize: Theme.fontSizeXs
-                fontWeight: Theme.weightEmphasis
-            }
-            MText {
-                Layout.fillWidth: true
-                text: "支持 .mplugin / .zip 或插件目录"
-                color: Theme.textMuted
-                fontSize: Theme.fontSizeXs
-                wrap: true
-            }
+            text: "支持拖入 .mplugin / .zip"
+            color: Theme.textMuted
+            fontSize: Theme.fontSizeXs
+            wrap: true
         }
     ]
 
@@ -293,10 +283,10 @@ MGlassSplitModal {
         anchors.fill: parent
         spacing: 0
 
-        // 1. 顶部搜索框 + 网格/列表切换 + 刷新/关闭
+        // 1. 顶部搜索框 + 网格/列表切换 + 刷新/关闭（54px 与左侧栏顶栏严格对齐）
         Item {
             Layout.fillWidth: true
-            implicitHeight: 52
+            implicitHeight: 54
 
             // 深色模式搜索框聚焦时的柔和主题强调色底光
             Rectangle {
@@ -326,10 +316,10 @@ MGlassSplitModal {
                         id: searchInput
                         anchors.fill: parent
                         fieldHeight: 32
-                        radius: 8
+                        radius: 16
                         leadingIconName: "search"
                         clearable: true
-                        placeholder: "搜索插件名称、作者或扩展名..."
+                        placeholder: "搜索插件…"
                         bgColor: Theme.bgInput
                         focusBgColor: Theme.bgInputFocus
                         borderColor: Theme.borderSubtle
@@ -399,9 +389,10 @@ MGlassSplitModal {
 
                 MIconButton {
                     iconName: "refresh"
-                    tooltipText: "刷新插件列表"
+                    tooltipText: "刷新"
                     buttonSize: 30
-                    iconSize: 16
+                    iconSize: 15
+                    circular: true
                     onClicked: PluginController.refreshPlugins()
                 }
 
@@ -409,7 +400,8 @@ MGlassSplitModal {
                     iconName: "close"
                     tooltipText: "关闭 (Esc)"
                     buttonSize: 30
-                    iconSize: 16
+                    iconSize: 15
+                    circular: true
                     onClicked: modalRoot.closed()
                 }
             }
@@ -645,16 +637,9 @@ MGlassSplitModal {
 
             MText {
                 anchors { left: parent.left; leftMargin: 16; verticalCenter: parent.verticalCenter }
-                text: "共 " + modalRoot.filteredItems.length + " 项"
+                text: modalRoot.filteredItems.length + " 项"
                 color: Theme.textMuted
-                fontSize: Theme.fontSizeXs
-            }
-
-            MText {
-                visible: parent.width >= 540
-                anchors { right: parent.right; rightMargin: 16; verticalCenter: parent.verticalCenter }
-                text: "点击卡片展开详情与操作"
-                color: Theme.textMuted
+                fontFamily: Theme.fontMono
                 fontSize: Theme.fontSizeXs
             }
 

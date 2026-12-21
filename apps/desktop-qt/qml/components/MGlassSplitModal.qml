@@ -1,4 +1,4 @@
-// MGlassSplitModal.qml — Monolith Glass 统一磨砂弹窗基座（遮罩 + 滚轮拦截 + 静态抓拍 GlassSurface + 可选 196px 左右分栏）
+// MGlassSplitModal.qml — Atelier 统一磨砂分栏弹窗基座（流畅升起+缩放进场 + 静态背景模糊 + 建筑感分栏）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -9,6 +9,8 @@ Item {
     id: modal
 
     property bool open: false
+    property bool _appeared: false
+    readonly property bool visualOpen: modal.open && modal._appeared
     property Item backdropSource: null
     property bool splitLayout: true
     property real maxModalWidth: 880
@@ -22,7 +24,7 @@ Item {
     property real sidebarWidth: 204
     property string sidebarIcon: ""
     property string sidebarTitle: ""
-    property color fallbackTintColor: Theme.isDark ? "#F7141419" : "#FAF7F7FA"
+    property color fallbackTintColor: Theme.isDark ? "#F7151519" : "#FCF9F9FB"
     property bool closeOnBackdrop: true
     property bool closeOnEscape: true
     property int glassEpoch: 0
@@ -42,7 +44,10 @@ Item {
     enabled: modal.open
     z: 80
 
-    Component.onCompleted: modal.bumpGlassCapture()
+    Component.onCompleted: {
+        Qt.callLater(() => { modal._appeared = true })
+        modal.bumpGlassCapture()
+    }
     onOpenChanged: modal.bumpGlassCapture()
     onWidthChanged: modal.bumpGlassCapture()
     onHeightChanged: modal.bumpGlassCapture()
@@ -60,12 +65,11 @@ Item {
         }
     }
 
-    // 背景半透明遮罩（点击关闭 + 拦截滚轮防穿透；关闭动效期立即放行底层事件）
     Rectangle {
         id: scrimRect
         anchors.fill: parent
         color: Theme.overlayScrim
-        opacity: modal.open ? 1.0 : 0.0
+        opacity: modal.visualOpen ? 1.0 : 0.0
         Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
 
         MouseArea {
@@ -77,7 +81,6 @@ Item {
         }
     }
 
-    // 居中或顶偏磨砂主卡片
     Item {
         id: shellFrame
         x: Math.round((parent.width - width) * 0.5)
@@ -86,10 +89,14 @@ Item {
         height: modal.explicitHeight > 0
             ? Math.min(modal.maxModalHeight, modal.explicitHeight)
             : Math.min(modal.maxModalHeight, Math.max(200, parent.height - modal.verticalMargin))
-        opacity: modal.open ? 1.0 : 0.0
-        scale: modal.open ? 1.0 : 0.97
-        Behavior on opacity { NumberAnimation { duration: Theme.animModal; easing.type: Easing.OutCubic } }
-        Behavior on scale { NumberAnimation { duration: Theme.animModal; easing.type: Easing.OutCubic } }
+        opacity: modal.visualOpen ? 1.0 : 0.0
+        scale: modal.visualOpen ? 1.0 : 0.97
+        transform: Translate {
+            y: modal.visualOpen ? 0 : (modal.topOffset >= 0 ? -10 : 12)
+            Behavior on y { NumberAnimation { duration: Theme.animModal; easing.type: Easing.OutQuart } }
+        }
+        Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+        Behavior on scale { NumberAnimation { duration: Theme.animModal; easing.type: Easing.OutQuart } }
 
         onWidthChanged: modal.bumpGlassCapture()
         onHeightChanged: modal.bumpGlassCapture()
@@ -108,11 +115,10 @@ Item {
             cornerRadius: Theme.radiusInspector
             enableShadow: true
             enableHighlight: true
-            shadowOffsetY: Theme.isDark ? 9.0 : 7.0
-            shadowBlur: Theme.isDark ? 20.0 : 16.0
+            shadowOffsetY: Theme.isDark ? 12.0 : 9.0
+            shadowBlur: Theme.isDark ? 24.0 : 20.0
         }
 
-        // 拦截点击、悬停与滚轮事件，防止穿透至底层画廊/白板
         MouseArea {
             anchors.fill: parent
             enabled: modal.open
@@ -120,7 +126,6 @@ Item {
             onWheel: (wheel) => { wheel.accepted = true }
         }
 
-        // 内层圆角内容容器（内缩 1px，严格位于 GlassSurface 连续圆角外描边内侧）
         Item {
             anchors.fill: parent
             anchors.margins: 1
@@ -129,7 +134,6 @@ Item {
                 anchors.fill: parent
                 spacing: 0
 
-                // 可选 196px 左侧导航分栏
                 Rectangle {
                     visible: modal.splitLayout
                     Layout.fillHeight: true
@@ -139,22 +143,21 @@ Item {
                     topRightRadius: 0
                     bottomRightRadius: 0
                     antialiasing: true
-                    color: Theme.isDark ? "#520A0A0D" : "#59E6E6EE"
+                    color: Theme.isDark ? "#5909090B" : "#66E6E6EB"
                     Behavior on color { ColorAnimation { duration: Theme.animNormal } }
 
                     ColumnLayout {
                         anchors.fill: parent
                         spacing: 0
 
-                        // 左上标题区（与右侧顶栏 52px 等高对齐）
                         Item {
                             visible: modal.sidebarTitle.length > 0 || modal.sidebarIcon.length > 0
                             Layout.fillWidth: true
-                            implicitHeight: 52
+                            implicitHeight: 54
 
                             RowLayout {
-                                anchors { fill: parent; leftMargin: 16; rightMargin: 12 }
-                                spacing: 8
+                                anchors { fill: parent; leftMargin: 18; rightMargin: 12 }
+                                spacing: 9
 
                                 MIcon {
                                     visible: modal.sidebarIcon.length > 0
@@ -192,7 +195,6 @@ Item {
                     }
                 }
 
-                // 中间 1px 竖分割线
                 Rectangle {
                     visible: modal.splitLayout
                     Layout.fillHeight: true
@@ -200,7 +202,6 @@ Item {
                     color: Theme.borderSubtle
                 }
 
-                // 右侧 / 全宽主内容槽
                 Item {
                     id: mainSlot
                     Layout.fillWidth: true
@@ -209,7 +210,6 @@ Item {
                 }
             }
 
-            // 内框顶层覆盖槽（如拖入导入提示遮罩）
             Item {
                 id: overlaySlot
                 anchors.fill: parent

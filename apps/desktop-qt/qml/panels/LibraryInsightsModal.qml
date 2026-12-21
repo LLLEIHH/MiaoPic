@@ -64,7 +64,7 @@ MModal {
                 MText {
                     Layout.preferredWidth: 42; horizontalAlignment: Qt.AlignRight
                     text: String(distRow.modelData.count)
-                    color: Theme.textSecondary; fontSize: Theme.fontSizeXs
+                    color: Theme.textSecondary; fontFamily: Theme.fontMono; fontSize: Theme.fontSizeXs
                 }
             }
         }
@@ -77,28 +77,23 @@ MModal {
 
         Repeater {
             model: [
-                { k: "素材总数", v: String(insModal.d.totalAssets || 0), sub: String(insModal.d.totalBytesText || "0 B") },
-                { k: "HDR / CMYK", v: String(insModal.d.hdrCount || 0) + " / " + String(insModal.d.cmykCount || 0), sub: "广色域与印刷" },
-                { k: "五星精选", v: String(insModal.d.fiveStarCount || 0), sub: "已评分 " + String(insModal.d.ratedCount || 0) + " 项" },
-                { k: "白板 / 批注", v: String(insModal.d.totalBoards || 0) + " / " + String(insModal.d.totalAnnotations || 0), sub: "白板与图钉" }
+                { k: "素材", v: String(insModal.d.totalAssets || 0), sub: String(insModal.d.totalBytesText || "0 B") },
+                { k: "HDR / CMYK", v: String(insModal.d.hdrCount || 0) + " / " + String(insModal.d.cmykCount || 0), sub: "" },
+                { k: "五星精选", v: String(insModal.d.fiveStarCount || 0), sub: "已评分 " + String(insModal.d.ratedCount || 0) },
+                { k: "白板 / 批注", v: String(insModal.d.totalBoards || 0) + " / " + String(insModal.d.totalAnnotations || 0), sub: "" }
             ]
             delegate: Rectangle {
                 id: kpiCard
                 required property var modelData
-                Layout.fillWidth: true; implicitHeight: 70; radius: Theme.radiusCard
-                color: Theme.bgSurfaceSubtle; border.width: 0
-
-                Rectangle {
-                    anchors { left: parent.left; right: parent.right; top: parent.top; leftMargin: Theme.radiusCard; rightMargin: Theme.radiusCard; topMargin: 1 }
-                    height: 1; color: Theme.highlightTop; opacity: Theme.isDark ? 0.2 : 0.65
-                }
+                Layout.fillWidth: true; implicitHeight: 72; radius: Theme.radiusCard
+                color: Theme.bgSurfaceSubtle; border.width: 1; border.color: Theme.borderSubtle
 
                 Column {
-                    anchors { fill: parent; margins: 10 }
+                    anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 12; rightMargin: 12 }
                     spacing: 3
                     MText { text: String(kpiCard.modelData.k); color: Theme.textMuted; fontSize: Theme.fontSizeXs }
                     MText { text: String(kpiCard.modelData.v); color: Theme.textPrimary; fontSize: Theme.fontSizeLg; fontWeight: Theme.weightEmphasis }
-                    MText { text: String(kpiCard.modelData.sub); color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
+                    MText { visible: String(kpiCard.modelData.sub).length > 0; text: String(kpiCard.modelData.sub); color: Theme.textSecondary; fontFamily: Theme.fontMono; fontSize: Theme.fontSizeXs }
                 }
             }
         }
@@ -150,7 +145,7 @@ MModal {
                 + " · 回收站 " + String(insModal.d.trashedCount || 0)
             color: Theme.textMuted; fontSize: Theme.fontSizeXs
         }
-        MButton { text: "刷新"; compact: true; variant: "ghost"; onClicked: StudioController.loadInsights() }
-        MButton { text: "完成"; compact: true; variant: "primary"; onClicked: insModal.closed() }
+        MButton { text: "刷新"; compact: true; pill: true; variant: "ghost"; onClicked: StudioController.loadInsights() }
+        MButton { text: "完成"; compact: true; pill: true; variant: "primary"; onClicked: insModal.closed() }
     }
 }

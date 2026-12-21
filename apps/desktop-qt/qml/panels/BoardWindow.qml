@@ -179,7 +179,7 @@ Window {
         BoardView {
             id: detachedBoardView
             anchors.fill: parent
-            topHudOffset: 50
+            topHudOffset: 54
             inDetachedWindow: true
             viewDpr: AppShellController.boardWindowDpr
             spaceHeld: boardWin.boardSpaceHeld
@@ -190,17 +190,16 @@ Window {
             onRequestRelocateOffline: boardWin.requestRelocateOffline()
         }
 
-        // 顶部 40px Monolith Glass 紧凑无边框标题栏
+        // 顶部 44px Atelier 通栏无边框标题栏
         Item {
             id: titleBar
             anchors { top: parent.top; left: parent.left; right: parent.right }
-            height: 40
+            height: 44
             z: 40
 
             Rectangle {
                 anchors.fill: parent
-                color: Theme.bgChrome
-                opacity: 0.94
+                color: Theme.glassHeader
                 Behavior on color { ColorAnimation { duration: Theme.animNormal } }
             }
             Rectangle {
@@ -210,24 +209,22 @@ Window {
             }
 
             RowLayout {
-                anchors { fill: parent; leftMargin: 10; rightMargin: 8 }
+                anchors { fill: parent; leftMargin: 12; rightMargin: 0 }
                 spacing: 8
 
-                // 左段：白板图标 + 白板切换下拉
+                // 左段：白板切换器
                 Rectangle {
                     id: switcherBtn
                     Layout.alignment: Qt.AlignVCenter
                     implicitWidth: Math.min(340, switcherRow.implicitWidth + 16)
-                    implicitHeight: 28
-                    radius: Theme.radiusSm
+                    implicitHeight: 30
+                    radius: 15
                     color: (switcherMouse.containsMouse || boardSwitcherMenu.visible) ? Theme.bgHover : "transparent"
-                    border.width: boardSwitcherMenu.visible ? 1 : 0
-                    border.color: Theme.borderHud
                     Behavior on color { ColorAnimation { duration: Theme.animMicro } }
 
                     RowLayout {
                         id: switcherRow
-                        anchors { fill: parent; leftMargin: 8; rightMargin: 8 }
+                        anchors { fill: parent; leftMargin: 10; rightMargin: 10 }
                         spacing: 6
 
                         MIcon { Layout.alignment: Qt.AlignVCenter; name: "board"; size: 15; color: Theme.accentText }
@@ -236,12 +233,19 @@ Window {
                             Layout.maximumWidth: 260
                             Layout.alignment: Qt.AlignVCenter
                             text: boardWin.currentBoardTitle
-                            color: Theme.textEmphasis
+                            color: Theme.textPrimary
                             fontSize: Theme.fontSizeMd
                             fontWeight: Theme.weightEmphasis
                             elideRight: true
                         }
-                        MIcon { Layout.alignment: Qt.AlignVCenter; name: "chevron-down"; size: 12; color: Theme.textSecondary }
+                        MIcon {
+                            Layout.alignment: Qt.AlignVCenter
+                            name: "chevron-down"
+                            size: 12
+                            color: Theme.textSecondary
+                            rotation: boardSwitcherMenu.visible ? 180 : 0
+                            Behavior on rotation { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
+                        }
                     }
 
                     MouseArea {
@@ -255,7 +259,7 @@ Window {
                         }
                     }
 
-                    MTooltip { visible: switcherMouse.containsMouse && !boardSwitcherMenu.visible; text: "切换或新建白板" }
+                    MTooltip { visible: switcherMouse.containsMouse && !boardSwitcherMenu.visible; text: "切换白板" }
                 }
 
                 // 弹性空白拖拽区（Win32 HTCAPTION）
@@ -270,29 +274,31 @@ Window {
                     MIconButton {
                         iconName: "pin"
                         iconSize: 15
-                        buttonSize: 28
+                        buttonSize: 30
+                        circular: true
                         active: AppShellController.boardWindowAlwaysOnTop
-                        tooltipText: AppShellController.boardWindowAlwaysOnTop ? "取消窗口置顶" : "窗口置顶"
+                        tooltipText: AppShellController.boardWindowAlwaysOnTop ? "取消置顶" : "窗口置顶"
                         onClicked: AppShellController.setBoardWindowAlwaysOnTop(!AppShellController.boardWindowAlwaysOnTop)
                     }
 
                     MIconButton {
                         iconName: "dock-in"
                         iconSize: 15
-                        buttonSize: 28
-                        tooltipText: "收回到主窗口"
+                        buttonSize: 30
+                        circular: true
+                        tooltipText: "收回主窗口"
                         onClicked: boardWin.requestDockToMain()
                     }
                 }
 
                 Rectangle { Layout.alignment: Qt.AlignVCenter; implicitWidth: 1; implicitHeight: 16; color: Theme.borderSubtle }
 
-                // Windows 11 无边框矢量窗控三键（共享组件）
+                // Windows 11 无边框矢量窗控三键（贴顶右边缘对齐）
                 WindowCaptionButtons {
                     id: captionButtons
                     Layout.alignment: Qt.AlignVCenter
-                    buttonWidth: 30
-                    buttonHeight: 28
+                    buttonWidth: 42
+                    buttonHeight: 44
                     iconSize: 13
                     maximized: AppShellController.boardWindowMaximized
                     maxHovered: AppShellController.boardWindowMaxHovered

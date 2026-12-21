@@ -1,4 +1,4 @@
-// WindowCaptionButtons.qml — Windows 11 无边框窗口统一矢量窗控三键（供主窗口 TopSearchHud 与独立 BoardWindow 复用）
+// WindowCaptionButtons.qml — Windows 11 无边框窗口建筑感窗控三键
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -7,9 +7,10 @@ import MiaoPic
 Row {
     id: capRow
 
-    property int buttonWidth: 32
-    property int buttonHeight: 30
-    property int iconSize: 14
+    property int buttonWidth: 36
+    property int buttonHeight: 32
+    property int iconSize: 13
+    property int buttonRadius: Theme.radiusSm
     property bool maximized: false
     property bool maxHovered: false
 
@@ -34,17 +35,18 @@ Row {
 
         width: capRow.buttonWidth
         height: capRow.buttonHeight
-        radius: Theme.radiusSm
+        radius: capRow.buttonRadius
+        antialiasing: true
         color: capBtn.isHot
             ? (capBtn.danger ? Theme.closeHover : (capMouse.pressed ? Theme.bgPressed : Theme.bgHover))
             : "transparent"
-        Behavior on color { ColorAnimation { duration: 90 } }
+        Behavior on color { ColorAnimation { duration: Theme.animMicro } }
 
         MIcon {
             anchors.centerIn: parent
             name: capBtn.iconName
             size: capRow.iconSize
-            color: capBtn.isHot ? (capBtn.danger ? Theme.textOnAccent : Theme.textPrimary) : Theme.textSecondary
+            color: capBtn.isHot ? (capBtn.danger ? "#FFFFFF" : Theme.textPrimary) : Theme.textSecondary
         }
         MouseArea {
             id: capMouse

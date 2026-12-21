@@ -129,7 +129,7 @@ ColumnLayout {
                         Layout.fillWidth: true
                         Layout.minimumWidth: 0
                         implicitHeight: 40
-                        radius: Theme.radiusSm
+                        radius: Theme.radiusMd
                         color: profRow.isActive ? Theme.accentSoft : (profMouse.containsMouse ? Theme.bgHover : "transparent")
                         border.width: 0
                         Behavior on color { ColorAnimation { duration: Theme.animFast } }
@@ -209,18 +209,5 @@ ColumnLayout {
                 }
             }
         ]
-    }
-
-    // 3. 色彩引擎架构与开源合规说明
-    MText {
-        Layout.fillWidth: true
-        Layout.minimumWidth: 0
-        Layout.topMargin: 14
-        Layout.leftMargin: 4
-        Layout.rightMargin: 4
-        wrap: true
-        text: "本机系统与导入的 ICC 配置文件仅在本地只读使用。"
-        color: Theme.textMuted
-        fontSize: Theme.fontSizeXs
     }
 }

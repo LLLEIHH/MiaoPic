@@ -1,4 +1,4 @@
-// AiChatSidebar.qml — Monolith Glass 右侧内置 AI 对话侧边栏（复用统一工具层 + 选区/白板上下文 + 一键撤销）
+// AiChatSidebar.qml — Atelier 右侧悬浮 AI 助手面板（流畅滑入滑出 + 布局直观区分对话角色 + 快捷视觉动作）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -9,12 +9,25 @@ import MiaoPic
 Item {
     id: sidebarRoot
 
+    property bool open: true
     property Item backdropSource: null
     property bool throttleActive: false
     property var selectedAssetIds: []
     property bool attachImages: true
+    property bool _appeared: false
+    readonly property bool visualOpen: sidebarRoot.open && sidebarRoot._appeared
 
     signal requestOpenAiSettings()
+
+    Component.onCompleted: Qt.callLater(() => { sidebarRoot._appeared = true })
+
+    opacity: sidebarRoot.visualOpen ? 1.0 : 0.0
+    Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+
+    transform: Translate {
+        x: sidebarRoot.visualOpen ? 0 : 28
+        Behavior on x { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutQuart } }
+    }
 
     GlassSurface {
         anchors.fill: parent
@@ -22,56 +35,79 @@ Item {
         throttleActive: sidebarRoot.throttleActive
         tintColor: Theme.glassDrawer
         borderColor: Theme.borderHud
-        cornerRadius: Theme.radiusLg
+        cornerRadius: Theme.radiusInspector
         enableShadow: true
+        shadowOffsetY: Theme.isDark ? 10 : 6
+        shadowBlur: Theme.isDark ? 24 : 16
     }
 
     // 拦截点击与滚轮穿透至下层画廊/白板
     MouseArea {
         anchors.fill: parent
         acceptedButtons: Qt.AllButtons
+        hoverEnabled: true
         onWheel: (w) => { w.accepted = true }
     }
 
     ColumnLayout {
-        anchors { fill: parent; margins: 14 }
+        anchors { fill: parent; leftMargin: 14; rightMargin: 14; topMargin: 12; bottomMargin: 12 }
         spacing: 10
 
-        // 1. 顶部标题栏 + 会话操作 + 关闭按钮
+        // 1. 顶部标题栏
         RowLayout {
             Layout.fillWidth: true
             spacing: 6
 
-            MIcon { Layout.alignment: Qt.AlignVCenter; name: "smart"; size: 16; color: Theme.accentText }
+            Rectangle {
+                Layout.alignment: Qt.AlignVCenter
+                implicitWidth: 26
+                implicitHeight: 26
+                radius: 13
+                color: Theme.accentSoft
+
+                MIcon {
+                    anchors.centerIn: parent
+                    name: "smart"
+                    size: 14
+                    color: Theme.accentText
+                }
+            }
+
             MText {
                 Layout.alignment: Qt.AlignVCenter
+                Layout.fillWidth: true
                 text: "AI 助手"
-                color: Theme.textEmphasis
+                color: Theme.textPrimary
                 fontSize: Theme.fontSizeMd
                 fontWeight: Theme.weightEmphasis
-                Layout.fillWidth: true
                 elideRight: true
             }
+
             MButton {
                 Layout.alignment: Qt.AlignVCenter
-                text: "+ 新对话"
+                text: "新对话"
                 variant: "ghost"
                 compact: true
+                pill: true
                 onClicked: AiMcpController.createChatSession("新对话")
             }
+
             MIconButton {
                 Layout.alignment: Qt.AlignVCenter
                 iconName: "settings"
                 iconSize: 14
-                buttonSize: 26
+                buttonSize: 28
+                circular: true
                 tooltipText: "AI 设置"
                 onClicked: sidebarRoot.requestOpenAiSettings()
             }
+
             MIconButton {
                 Layout.alignment: Qt.AlignVCenter
                 iconName: "close"
                 iconSize: 14
-                buttonSize: 26
+                buttonSize: 28
+                circular: true
                 tooltipText: "收起"
                 onClicked: AiMcpController.setChatSidebarOpen(false)
             }
@@ -96,7 +132,8 @@ Item {
                         readonly property bool isCur: String(sessBtn.modelData.id) === AiMcpController.activeSessionId
                         text: String(sessBtn.modelData.title || "对话")
                         compact: true
-                        variant: "default"
+                        pill: true
+                        variant: "ghost"
                         active: sessBtn.isCur
                         onClicked: AiMcpController.selectChatSession(String(sessBtn.modelData.id))
                     }
@@ -109,7 +146,7 @@ Item {
             visible: AiMcpController.aiTaskRunning
             Layout.fillWidth: true
             implicitHeight: taskCol.implicitHeight + 14
-            radius: Theme.radiusSm
+            radius: Theme.radiusMd
             color: Theme.accentSoft
             border.width: 1
             border.color: Theme.accentRing
@@ -123,7 +160,7 @@ Item {
                     Layout.fillWidth: true
                     MText {
                         Layout.fillWidth: true
-                        text: AiMcpController.aiTaskLabel + " (" + AiMcpController.aiTaskDone + "/" + Math.max(1, AiMcpController.aiTaskTotal) + ")"
+                        text: AiMcpController.aiTaskLabel + " · " + AiMcpController.aiTaskDone + "/" + Math.max(1, AiMcpController.aiTaskTotal)
                         color: Theme.accentText
                         fontSize: Theme.fontSizeXs
                         fontWeight: Theme.weightEmphasis
@@ -132,6 +169,7 @@ Item {
                     MButton {
                         text: "中止"
                         compact: true
+                        pill: true
                         variant: "danger"
                         onClicked: AiMcpController.cancelAiTask()
                     }
@@ -153,142 +191,196 @@ Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
             clip: true
-            spacing: 12
+            spacing: 10
             model: AiMcpController.chatMessages
             onCountChanged: Qt.callLater(() => msgList.positionViewAtEnd())
+            ScrollBar.vertical: MScrollBar {}
 
-            // 空状态引导卡片
+            // 极简空态（雕塑感图标 + 索引进度徽章，无冗长说明文案）
             ColumnLayout {
                 visible: msgList.count === 0
-                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 8 }
-                spacing: 8
+                anchors.centerIn: parent
+                width: Math.min(parent.width - 24, 240)
+                spacing: 12
+
+                Rectangle {
+                    Layout.alignment: Qt.AlignHCenter
+                    implicitWidth: 52
+                    implicitHeight: 52
+                    radius: 26
+                    color: Theme.bgSurfaceSubtle
+                    border.width: 1
+                    border.color: Theme.borderSubtle
+
+                    MIcon {
+                        anchors.centerIn: parent
+                        name: "smart"
+                        size: 22
+                        color: Theme.accentText
+                    }
+                }
 
                 MText {
                     Layout.fillWidth: true
-                    text: "用对话管理素材与白板"
-                    color: Theme.textEmphasis
-                    fontSize: Theme.fontSizeSm
+                    text: "画室 AI 助手"
+                    color: Theme.textPrimary
+                    fontSize: Theme.fontSizeMd
                     fontWeight: Theme.weightEmphasis
                     horizontalAlignment: Text.AlignHCenter
                 }
-                MText {
-                    Layout.fillWidth: true
-                    text: "支持看图分析、批量打标、文字识别、反推提示词与白板排版。"
-                    color: Theme.textMuted
-                    fontSize: Theme.fontSizeXs
-                    wrap: true
-                    horizontalAlignment: Text.AlignHCenter
-                }
-                MText {
-                    Layout.fillWidth: true
-                    text: "语义索引：" + Number(AiMcpController.semanticStats.indexedAssets || 0)
-                        + " / " + Number(AiMcpController.semanticStats.totalAssets || 0)
-                    color: Theme.textSecondary
-                    fontSize: Theme.fontSizeXs
-                    horizontalAlignment: Text.AlignHCenter
-                }
-            }
 
-            delegate: Rectangle {
-                id: msgBubble
-                required property var modelData
-                readonly property bool isUser: String(msgBubble.modelData.role) === "user"
-                readonly property var traces: msgBubble.modelData.toolCalls || []
-                readonly property string batchId: String(msgBubble.modelData.batchId || "")
+                Rectangle {
+                    Layout.alignment: Qt.AlignHCenter
+                    implicitWidth: indexRow.implicitWidth + 16
+                    implicitHeight: 24
+                    radius: 12
+                    color: Theme.bgChip
 
-                width: msgList.width
-                implicitHeight: bubbleCol.implicitHeight + 24
-                radius: Theme.radiusSm
-                color: msgBubble.isUser
-                    ? Theme.accentSoft
-                    : Theme.bgSurfaceSubtle
-                border.width: 0
-
-                ColumnLayout {
-                    id: bubbleCol
-                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
-                    spacing: 8
-
-                    MText {
-                        text: msgBubble.isUser ? "你" : "MiaoPic AI"
-                        color: msgBubble.isUser ? Theme.accentText : Theme.textMuted
-                        fontSize: Theme.fontSizeXs
-                        fontWeight: Theme.weightEmphasis
-                    }
-
-                    // 工具调用轨迹胶囊
-                    Flow {
-                        visible: msgBubble.traces.length > 0
-                        Layout.fillWidth: true
-                        spacing: 4
-                        Repeater {
-                            model: msgBubble.traces
-                            delegate: Rectangle {
-                                id: traceChip
-                                required property var modelData
-                                implicitWidth: trTxt.implicitWidth + 12
-                                implicitHeight: 20
-                                radius: 10
-                                color: traceChip.modelData.ok
-                                    ? (Theme.isDark ? "#2822C55E" : "#2016A34A")
-                                    : Theme.dangerSoft
-                                MText {
-                                    id: trTxt
-                                    anchors.centerIn: parent
-                                    text: (traceChip.modelData.ok ? "✓ " : "✕ ") + String(traceChip.modelData.toolName || "")
-                                    fontFamily: Theme.fontMono
-                                    fontSize: Theme.fontSizeXs
-                                    color: traceChip.modelData.ok ? Theme.statusOk : Theme.statusError
-                                }
-                            }
-                        }
-                    }
-
-                    TextEdit {
-                        Layout.fillWidth: true
-                        text: String(msgBubble.modelData.content || "")
-                        color: Theme.textPrimary
-                        font.family: Theme.fontFamilyUI
-                        font.pixelSize: Theme.fontSizeMd
-                        font.hintingPreference: Font.PreferNoHinting
-                        wrapMode: TextEdit.Wrap
-                        readOnly: true
-                        selectByMouse: true
-                    }
-
-                    // 本轮产生写库变更时提供原位一键撤销
                     RowLayout {
-                        visible: msgBubble.batchId.length > 0
-                        Layout.fillWidth: true
+                        id: indexRow
+                        anchors.centerIn: parent
+                        spacing: 6
+                        Rectangle {
+                            implicitWidth: 6
+                            implicitHeight: 6
+                            radius: 3
+                            color: Number(AiMcpController.semanticStats.indexedAssets || 0) > 0 ? Theme.statusOk : Theme.textMuted
+                        }
                         MText {
-                            Layout.fillWidth: true
-                            text: "批次 " + msgBubble.batchId.slice(0, 10) + "..."
-                            color: Theme.textMuted
+                            text: "语义索引 " + Number(AiMcpController.semanticStats.indexedAssets || 0)
+                                + " / " + Number(AiMcpController.semanticStats.totalAssets || 0)
+                            color: Theme.textSecondary
                             fontFamily: Theme.fontMono
                             fontSize: Theme.fontSizeXs
                         }
-                        MButton {
-                            text: "撤销"
-                            compact: true
-                            enabled: !LibraryController.readOnly
-                            onClicked: AiMcpController.undoBatch(msgBubble.batchId)
+                    }
+                }
+            }
+
+            delegate: Item {
+                id: msgItem
+                required property var modelData
+                readonly property bool isUser: String(msgItem.modelData.role) === "user"
+                readonly property var traces: msgItem.modelData.toolCalls || []
+                readonly property string batchId: String(msgItem.modelData.batchId || "")
+
+                width: msgList.width
+                implicitHeight: msgBubble.implicitHeight
+
+                // 通过左右布局 + 表面色阶直接区分用户与助手，无需每条重复"你/AI"标签
+                Rectangle {
+                    id: msgBubble
+                    width: msgItem.isUser ? Math.min(parent.width * 0.88, Math.max(88, bubbleCol.implicitWidth + 24)) : parent.width
+                    anchors.right: msgItem.isUser ? parent.right : undefined
+                    anchors.left: msgItem.isUser ? undefined : parent.left
+                    implicitHeight: bubbleCol.implicitHeight + 20
+                    radius: Theme.radiusCard
+                    color: msgItem.isUser ? Theme.accentSoft : Theme.bgSurfaceSubtle
+                    border.width: 1
+                    border.color: msgItem.isUser ? Theme.accentRing : Theme.borderSubtle
+
+                    ColumnLayout {
+                        id: bubbleCol
+                        anchors { left: parent.left; right: parent.right; top: parent.top; leftMargin: 12; rightMargin: 12; topMargin: 10 }
+                        spacing: 7
+
+                        // 工具调用轨迹胶囊
+                        Flow {
+                            visible: msgItem.traces.length > 0
+                            Layout.fillWidth: true
+                            spacing: 4
+                            Repeater {
+                                model: msgItem.traces
+                                delegate: Rectangle {
+                                    id: traceChip
+                                    required property var modelData
+                                    implicitWidth: trTxt.implicitWidth + 12
+                                    implicitHeight: 20
+                                    radius: 10
+                                    color: traceChip.modelData.ok
+                                        ? (Theme.isDark ? "#2822C55E" : "#1C16A34A")
+                                        : Theme.dangerSoft
+                                    MText {
+                                        id: trTxt
+                                        anchors.centerIn: parent
+                                        text: (traceChip.modelData.ok ? "✓ " : "✕ ") + String(traceChip.modelData.toolName || "")
+                                        fontFamily: Theme.fontMono
+                                        fontSize: Theme.fontSizeXs
+                                        color: traceChip.modelData.ok ? Theme.statusOk : Theme.statusError
+                                    }
+                                }
+                            }
+                        }
+
+                        TextEdit {
+                            Layout.fillWidth: true
+                            text: String(msgItem.modelData.content || "")
+                            color: Theme.textPrimary
+                            font.family: Theme.fontFamilyUI
+                            font.pixelSize: Theme.fontSizeSm
+                            font.hintingPreference: Font.PreferNoHinting
+                            wrapMode: TextEdit.Wrap
+                            readOnly: true
+                            selectByMouse: true
+                            selectionColor: Theme.textSelectionBg
+                            selectedTextColor: Theme.textSelectionFg
+                        }
+
+                        // 本轮产生写库变更时提供原位一键撤销
+                        RowLayout {
+                            visible: msgItem.batchId.length > 0
+                            Layout.fillWidth: true
+                            spacing: 6
+                            MText {
+                                Layout.fillWidth: true
+                                text: "#" + msgItem.batchId.slice(0, 8)
+                                color: Theme.textMuted
+                                fontFamily: Theme.fontMono
+                                fontSize: Theme.fontSizeXs
+                            }
+                            MButton {
+                                text: "撤销"
+                                compact: true
+                                pill: true
+                                variant: "ghost"
+                                enabled: !LibraryController.readOnly
+                                onClicked: AiMcpController.undoBatch(msgItem.batchId)
+                            }
                         }
                     }
                 }
             }
         }
 
-        // 5. 思考/工具执行实时状态提示
-        MText {
+        // 5. 思考/工具执行实时脉冲指示
+        RowLayout {
             visible: AiMcpController.chatBusy
             Layout.fillWidth: true
-            text: "● " + (AiMcpController.chatStatusText.length > 0 ? AiMcpController.chatStatusText : "AI 思考中...")
-            color: Theme.accentText
-            fontSize: Theme.fontSizeXs
-            elideRight: true
+            spacing: 7
+
+            Rectangle {
+                implicitWidth: 7
+                implicitHeight: 7
+                radius: 4
+                color: Theme.accent
+                SequentialAnimation on opacity {
+                    running: AiMcpController.chatBusy
+                    loops: Animation.Infinite
+                    NumberAnimation { to: 0.25; duration: 520; easing.type: Easing.InOutSine }
+                    NumberAnimation { to: 1.0; duration: 520; easing.type: Easing.InOutSine }
+                }
+            }
+
+            MText {
+                Layout.fillWidth: true
+                text: AiMcpController.chatStatusText.length > 0 ? AiMcpController.chatStatusText : "思考中…"
+                color: Theme.accentText
+                fontSize: Theme.fontSizeXs
+                elideRight: true
+            }
         }
 
-        // 6. 快捷视觉动作胶囊（一键触发 VLM 打标+OCR / 图钉批注 / 反推 Prompt / 语义索引）
+        // 6. 快捷视觉动作胶囊
         Flow {
             Layout.fillWidth: true
             spacing: 5
@@ -322,36 +414,43 @@ Item {
                 onClicked: AiMcpController.buildSemanticIndex([])
             }
             MButton {
-                text: genPanel.visible ? "收起生图" : "AI 生图"
+                text: "AI 生图"
                 compact: true
                 pill: true
                 variant: "default"
-                active: genPanel.visible
+                active: genPanel.open
                 enabled: !LibraryController.readOnly
                 onClicked: {
-                    genPanel.visible = !genPanel.visible
-                    if (genPanel.visible) AiMcpController.refreshComfyTemplates()
+                    genPanel.open = !genPanel.open
+                    if (genPanel.open) AiMcpController.refreshComfyTemplates()
                 }
             }
         }
 
-        // 6b. M3 快捷生图 / ComfyUI 面板（自动血缘溯源 + 白板自动落位）
+        // 6b. 快捷生图 / ComfyUI 面板（平滑展开收起）
         Rectangle {
             id: genPanel
-            visible: false
-            Layout.fillWidth: true
-            implicitHeight: genCol.implicitHeight + 16
-            radius: Theme.radiusSm
-            color: Theme.bgSurfaceSubtle
-            border.width: 0
-
+            property bool open: false
             property string genEngine: "comfyui"
             property string genWorkflowId: "builtin.comfy.txt2img"
 
+            visible: open || implicitHeight > 1
+            Layout.fillWidth: true
+            implicitHeight: open ? (genCol.implicitHeight + 18) : 0
+            opacity: open ? 1.0 : 0.0
+            radius: Theme.radiusCard
+            color: Theme.bgSurfaceSubtle
+            border.width: 1
+            border.color: Theme.borderSubtle
+            clip: true
+
+            Behavior on implicitHeight { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
+            Behavior on opacity { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic } }
+
             ColumnLayout {
                 id: genCol
-                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 8 }
-                spacing: 6
+                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 9 }
+                spacing: 7
 
                 RowLayout {
                     Layout.fillWidth: true
@@ -359,14 +458,14 @@ Item {
                     MOptionChipsRow {
                         model: [
                             { id: "comfyui", label: "ComfyUI" },
-                            { id: "cloud", label: "云端生图" }
+                            { id: "cloud", label: "云端" }
                         ]
                         currentValue: genPanel.genEngine
                         onSelected: (v) => { genPanel.genEngine = String(v) }
                     }
                     Item { Layout.fillWidth: true }
                     MText {
-                        text: BoardController.boardOpen ? "生成后放入白板" : "生成后自动入库"
+                        text: BoardController.boardOpen ? "落位至白板" : "自动入库"
                         color: Theme.textMuted
                         fontSize: Theme.fontSizeXs
                     }
@@ -383,7 +482,8 @@ Item {
                             required property var modelData
                             text: String(wfChip.modelData.name)
                             compact: true
-                            variant: "default"
+                            pill: true
+                            variant: "ghost"
                             active: String(wfChip.modelData.id) === genPanel.genWorkflowId
                             onClicked: genPanel.genWorkflowId = String(wfChip.modelData.id)
                         }
@@ -396,12 +496,15 @@ Item {
                     MTextField {
                         id: genPromptInput
                         Layout.fillWidth: true
-                        placeholder: "输入画面描述（选中图将作为参考）..."
+                        fieldHeight: 30
+                        radius: 15
+                        placeholder: "描述画面…"
                     }
                     MButton {
-                        text: AiMcpController.generatingImage ? "生成中..." : "生成"
+                        text: AiMcpController.generatingImage ? "生成中" : "生成"
                         variant: "primary"
                         compact: true
+                        pill: true
                         enabled: !AiMcpController.generatingImage && genPromptInput.text.trim().length > 0
                         onClicked: {
                             AiMcpController.generateImage(
@@ -418,22 +521,32 @@ Item {
             }
         }
 
-        // 7. 实时上下文附着条 + 输入区
+        // 7. 上下文状态条 + 输入栏
         RowLayout {
             Layout.fillWidth: true
             spacing: 6
 
-            MText {
-                Layout.fillWidth: true
-                text: BoardController.boardOpen
-                    ? ("当前：白板「" + BoardController.boardName + "」")
-                    : (sidebarRoot.selectedAssetIds.length > 0
-                        ? ("当前：已选 " + sidebarRoot.selectedAssetIds.length + " 张")
-                        : "当前：全部素材")
-                color: Theme.textMuted
-                fontSize: Theme.fontSizeXs
-                elideRight: true
+            Rectangle {
+                implicitWidth: Math.min(ctxLbl.implicitWidth + 14, 180)
+                implicitHeight: 22
+                radius: 11
+                color: Theme.bgChip
+                MText {
+                    id: ctxLbl
+                    anchors { verticalCenter: parent.verticalCenter; left: parent.left; right: parent.right; leftMargin: 7; rightMargin: 7 }
+                    text: BoardController.boardOpen
+                        ? ("白板 · " + BoardController.boardName)
+                        : (sidebarRoot.selectedAssetIds.length > 0
+                            ? ("已选 " + sidebarRoot.selectedAssetIds.length + " 项")
+                            : "全部素材")
+                    color: Theme.textSecondary
+                    fontSize: Theme.fontSizeXs
+                    elideRight: true
+                }
             }
+
+            Item { Layout.fillWidth: true }
+
             MToggleSwitch {
                 compact: true
                 label: "附带图片"
@@ -450,7 +563,9 @@ Item {
             MTextField {
                 id: chatInput
                 Layout.fillWidth: true
-                placeholder: "让 AI 找图、打标或排版白板..."
+                fieldHeight: 34
+                radius: 17
+                placeholder: "输入指令、搜图或排版白板…"
                 enabled: !AiMcpController.chatBusy
                 onAccepted: {
                     const q = chatInput.text.trim()
@@ -461,9 +576,10 @@ Item {
                 }
             }
             MButton {
-                text: AiMcpController.chatBusy ? "..." : "发送"
+                text: AiMcpController.chatBusy ? "…" : "发送"
                 variant: "primary"
                 compact: true
+                pill: true
                 enabled: !AiMcpController.chatBusy && chatInput.text.trim().length > 0
                 onClicked: {
                     const q = chatInput.text.trim()

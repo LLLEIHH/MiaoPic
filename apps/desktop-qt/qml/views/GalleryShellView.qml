@@ -1,4 +1,4 @@
-// GalleryShellView.qml — Monolith Glass 全高穿透滚动缩略图画廊（pt: 68px, pb: 88px）
+// GalleryShellView.qml — Atelier 全高沉浸缩略图画廊（精炼状态胶囊 + 雕塑感空态 + 呼吸滚动条）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -80,8 +80,6 @@ Item {
     }
 
     function syncSelectionState(): void {
-        // 框选拖拽期间将选区真相留在 C++，避免每帧复制全量 ID 列表并触发 MCP/侧栏同步（B#9）；
-        // 松手结束框选时（onMarqueeActiveChanged）一次性物化完整 ID 列表与详情
         if (viewport.marqueeActive) return
         const idx = viewport.selectedIndex
         if (viewport.selectedCount <= 0 || idx < 0) {
@@ -108,9 +106,9 @@ Item {
         const meta = LibraryController.assetAt(idx)
         if (meta && meta.id) {
             galleryRoot.selectedCardImage = meta.thumbUrl || ""
-            galleryRoot.selectedCardTitle = meta.fileName || ("素材 #" + idx)
+            galleryRoot.selectedCardTitle = meta.fileName || ("#" + idx)
             galleryRoot.selectedCardDims = meta.dimensions || "—"
-            galleryRoot.selectedCardFormat = meta.isOffline ? ("离线卷 · " + (meta.ext || "")) : ((meta.ext || "图像") + " 原图")
+            galleryRoot.selectedCardFormat = meta.isOffline ? ("离线卷 · " + (meta.ext || "")) : (meta.ext || "图像")
         }
         if (ids.length === 1) OrganizeController.loadAssetDetail(ids[0])
         else OrganizeController.clearAssetDetail()
@@ -150,31 +148,30 @@ Item {
 
     function statusBannerText(): string {
         const truncTip = LibraryController.snapshotTruncated
-            ? (" · 已加载前 " + LibraryController.currentAssetCount + " / 共 " + LibraryController.snapshotMatchedTotal + " 项（全选仅覆盖已加载项）")
+            ? (" · 已加载 " + LibraryController.currentAssetCount + " / " + LibraryController.snapshotMatchedTotal)
             : ""
-        if (LibraryController.activeSection === "trash") return "回收站（" + LibraryController.countTrashed + " 项）· 选中后可恢复或永久删除" + truncTip
+        if (LibraryController.activeSection === "trash") return "回收站 · " + LibraryController.countTrashed + " 项" + truncTip
         if (LibraryController.similarActive) {
             const countStr = LibraryController.snapshotTruncated
-                ? ("已显示 " + LibraryController.currentAssetCount + " / 共 " + LibraryController.snapshotMatchedTotal + " 项")
+                ? (LibraryController.currentAssetCount + " / " + LibraryController.snapshotMatchedTotal + " 项")
                 : (LibraryController.currentAssetCount + " 项")
             if (LibraryController.similarMode === "visual-text")
                 return "视觉搜图 · " + LibraryController.similarLabel + " · " + countStr
             if (LibraryController.similarMode === "visual-image")
                 return "以图搜图 · " + LibraryController.similarLabel + " · " + countStr
             if (LibraryController.similarMode === "visual-similar")
-                return "视觉相似图 · 参照「" + LibraryController.similarLabel + "」· " + countStr
-            return "相似图 · 参照「" + LibraryController.similarLabel + "」· " + countStr
+                return "视觉相似 · " + LibraryController.similarLabel + " · " + countStr
+            return "相似图 · " + LibraryController.similarLabel + " · " + countStr
         }
         if (LibraryController.searchActive) {
-            if (LibraryController.searchError.length > 0) return "搜索语法错误：" + LibraryController.searchError
-            const scope = LibraryController.searchScopeLabel.length > 0 ? LibraryController.searchScopeLabel : "当前范围"
-            const prefix = LibraryController.activeSection === "smart" ? "智能文件夹" : "搜索结果"
-            const issueTip = LibraryController.searchIssues.length > 0 ? (" · 已忽略：" + LibraryController.searchIssues.join("；")) : ""
-            return prefix + " · " + scope + " · " + LibraryController.searchTotal + " 项" + issueTip + truncTip
+            if (LibraryController.searchError.length > 0) return "语法错误：" + LibraryController.searchError
+            const scope = LibraryController.searchScopeLabel.length > 0 ? (LibraryController.searchScopeLabel + " · ") : ""
+            const issueTip = LibraryController.searchIssues.length > 0 ? (" · 已忽略 " + LibraryController.searchIssues.join("；")) : ""
+            return scope + LibraryController.searchTotal + " 项" + issueTip + truncTip
         }
-        if (LibraryController.minRating > 0) return "星标 ≥ " + LibraryController.minRating + "★ · " + LibraryController.currentAssetCount + " 项" + truncTip
-        if (LibraryController.activeTagIds.length > 0) return "标签筛选（" + LibraryController.activeTagIds.length + " 个 · " + (LibraryController.tagMatchMode === "and" ? "且" : "或") + "）· " + LibraryController.currentAssetCount + " 项" + truncTip
-        return "当前视图共 " + LibraryController.snapshotMatchedTotal + " 项，仅已加载前 " + LibraryController.currentAssetCount + " 项（全选仅覆盖已加载项，可通过筛选或检索缩小范围）"
+        if (LibraryController.minRating > 0) return "≥ " + LibraryController.minRating + "★ · " + LibraryController.currentAssetCount + " 项" + truncTip
+        if (LibraryController.activeTagIds.length > 0) return "标签 (" + LibraryController.activeTagIds.length + " · " + (LibraryController.tagMatchMode === "and" ? "且" : "或") + ") · " + LibraryController.currentAssetCount + " 项" + truncTip
+        return "已加载 " + LibraryController.currentAssetCount + " / " + LibraryController.snapshotMatchedTotal + " 项"
     }
 
     Component.onCompleted: galleryRoot.triggerLayout(true)
@@ -217,7 +214,6 @@ Item {
         }
     }
 
-    // 全画廊共享的单张 1089×33 2D Strip 3D LUT 纹理（~140 KB GPU 显存，广色域 SDR 屏自动防过饱和）
     Image {
         id: galleryGridLutTex
         width: 1089; height: 33; z: -20; opacity: 0.001
@@ -230,7 +226,6 @@ Item {
         Behavior on color { ColorAnimation { duration: Theme.animNormal } }
     }
 
-    // 文件夹卡片共享矢量图集（置于静止根节点，检查器开合动画期冻结重建以杜绝逐帧 FBO 重绘）
     FolderCardAtlas {
         id: folderCardAtlas
         active: galleryRoot.hasSubfolders && galleryRoot.visible
@@ -264,12 +259,12 @@ Item {
     // 全高穿透滚动虚拟瀑布流视口
     MasonryViewportItem {
         id: viewport
-        anchors { top: parent.top; bottom: parent.bottom; left: parent.left; right: parent.right; leftMargin: 12; rightMargin: 14 }
+        anchors { top: parent.top; bottom: parent.bottom; left: parent.left; right: parent.right; leftMargin: 14; rightMargin: 14 }
         visible: LibraryController.currentAssetCount > 0 || galleryRoot.hasSubfolders
         controller: LibraryController
         cardDelegate: galleryCardComp
         overscan: 240
-        topPadding: galleryRoot.baseTopPadding + (galleryRoot.hasSubfolders ? (subfolderSection.estimatedHeight + 12) : 0)
+        topPadding: galleryRoot.baseTopPadding + (galleryRoot.hasSubfolders ? (subfolderSection.estimatedHeight + 14) : 0)
         bottomPadding: galleryRoot.bottomSafeInset
         layoutTransitionProgress: galleryRoot.inspectorTransitionProgress
 
@@ -318,22 +313,23 @@ Item {
         }
     }
 
-    // 顶部离线卷与活跃筛选/回收站状态横幅
+    // 顶部精简状态横幅
     ColumnLayout {
         id: topBanners
         visible: galleryRoot.hasStatusBanner
-        anchors { top: parent.top; left: parent.left; right: parent.right; topMargin: galleryRoot.topSafeInset; leftMargin: 12; rightMargin: 14 }
+        anchors { top: parent.top; left: parent.left; right: parent.right; topMargin: galleryRoot.topSafeInset; leftMargin: 14; rightMargin: 14 }
         spacing: 6; z: 10
 
         OfflineBanner { Layout.fillWidth: true }
 
         Rectangle {
-            Layout.fillWidth: true; implicitHeight: 32; visible: galleryRoot.hasInfoBanner
-            radius: Theme.radiusSm; color: Theme.glassPopover; border.width: 1
-            border.color: LibraryController.searchError.length > 0 ? Theme.statusError : (LibraryController.searchIssues.length > 0 ? Theme.statusBusy : Theme.borderHud)
+            Layout.fillWidth: true; implicitHeight: 34; visible: galleryRoot.hasInfoBanner
+            radius: 17; color: Theme.glassPopover; border.width: 1
+            border.color: LibraryController.searchError.length > 0 ? Theme.statusError : (LibraryController.searchIssues.length > 0 ? Theme.statusBusy : Theme.borderSubtle)
+            Behavior on color { ColorAnimation { duration: Theme.animNormal } }
 
             RowLayout {
-                anchors { fill: parent; leftMargin: 10; rightMargin: 8 }
+                anchors { fill: parent; leftMargin: 14; rightMargin: 8 }
                 spacing: 8
 
                 MText {
@@ -349,47 +345,53 @@ Item {
                         if (LibraryController.loadingMoreAssets) return "加载中…"
                         if (LibraryController.similarActive) {
                             const rem = LibraryController.similarRemainingCount
-                            return (rem > 0 && rem < 500) ? ("加载剩余 " + rem + " 项") : "加载更多 (+500)"
+                            return (rem > 0 && rem < 500) ? ("剩余 " + rem) : "+500"
                         }
                         return "加载更多"
                     }
-                    compact: true; variant: "ghost"
+                    compact: true; pill: true; variant: "ghost"
                     onClicked: LibraryController.loadMoreAssets()
                 }
-                MButton { visible: LibraryController.searchActive && LibraryController.activeSection !== "smart" && LibraryController.searchError.length === 0 && !LibraryController.readOnly; text: "✦ 存为智能文件夹"; compact: true; variant: "ghost"; onClicked: galleryRoot.requestSaveSmartFolder(LibraryController.activeSearchQuery) }
+                MButton { visible: LibraryController.searchActive && LibraryController.activeSection !== "smart" && LibraryController.searchError.length === 0 && !LibraryController.readOnly; text: "存为智能文件夹"; compact: true; pill: true; variant: "ghost"; onClicked: galleryRoot.requestSaveSmartFolder(LibraryController.activeSearchQuery) }
                 MButton {
                     visible: LibraryController.similarActive
-                    text: LibraryController.similarMode === "visual-text" ? "清除视觉搜图"
-                        : (LibraryController.similarMode === "visual-image" ? "清除以图搜图" : "清除相似图")
-                    compact: true; variant: "ghost"
+                    text: "清除"
+                    compact: true; pill: true; variant: "ghost"
                     onClicked: {
                         if (LibraryController.similarMode === "visual-text") galleryRoot.requestClearSearch()
                         else LibraryController.clearSimilarFilter()
                     }
                 }
-                MButton { visible: LibraryController.searchActive; text: "清除检索"; compact: true; variant: "ghost"; onClicked: galleryRoot.requestClearSearch() }
-                MButton { visible: !LibraryController.searchActive && LibraryController.minRating > 0; text: "清除星级"; compact: true; variant: "ghost"; onClicked: LibraryController.setMinRating(0) }
-                MButton { visible: !LibraryController.searchActive && LibraryController.activeTagIds.length > 0; text: "清空标签"; compact: true; variant: "ghost"; onClicked: LibraryController.clearTagFilters() }
+                MButton { visible: LibraryController.searchActive; text: "清除"; compact: true; pill: true; variant: "ghost"; onClicked: galleryRoot.requestClearSearch() }
+                MButton { visible: !LibraryController.searchActive && LibraryController.minRating > 0; text: "清除"; compact: true; pill: true; variant: "ghost"; onClicked: LibraryController.setMinRating(0) }
+                MButton { visible: !LibraryController.searchActive && LibraryController.activeTagIds.length > 0; text: "清除"; compact: true; pill: true; variant: "ghost"; onClicked: LibraryController.clearTagFilters() }
             }
         }
     }
 
-    // 右侧极简 0 漂移拖拽滚动条
+    // 右侧丝滑呼吸滚动条
     Rectangle {
         id: track
         visible: (LibraryController.currentAssetCount > 0 || galleryRoot.hasSubfolders) && viewport.maxScrollY > 1
-        anchors { top: parent.top; bottom: parent.bottom; right: parent.right; topMargin: galleryRoot.topSafeInset; bottomMargin: 20; rightMargin: 2 }
+        anchors { top: parent.top; bottom: parent.bottom; right: parent.right; topMargin: galleryRoot.topSafeInset; bottomMargin: 20; rightMargin: 3 }
         width: 10; radius: 5; color: "transparent"; z: 12
 
         readonly property real totalVirtualH: viewport.maxScrollY + viewport.height
         readonly property real thumbH: totalVirtualH > 0 ? Math.max(36, Math.min(height, height * (viewport.height / totalVirtualH))) : height
         readonly property real maxThumbY: Math.max(1, height - thumbH)
         readonly property real ratio: viewport.maxScrollY > 0 ? (viewport.scrollY / viewport.maxScrollY) : 0
+        readonly property bool hot: dragArea.pressed || dragArea.containsMouse
 
         Rectangle {
-            x: 2; width: 5; height: track.thumbH; y: track.ratio * track.maxThumbY; radius: 3
+            anchors.right: parent.right; anchors.rightMargin: 2
+            width: track.hot ? 6 : 4
+            height: track.thumbH; y: track.ratio * track.maxThumbY
+            radius: width * 0.5
             color: dragArea.pressed ? Theme.accent : (dragArea.containsMouse ? Theme.textSecondary : Theme.textMuted)
-            opacity: (dragArea.pressed || dragArea.containsMouse) ? 0.85 : 0.35
+            opacity: track.hot ? 0.88 : (viewport.scrolling ? 0.55 : 0.25)
+            Behavior on width { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic } }
+            Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+            Behavior on color { ColorAnimation { duration: Theme.animMicro } }
         }
         MouseArea {
             id: dragArea
@@ -402,24 +404,36 @@ Item {
         }
     }
 
-    // 空画廊极简引导态
+    // 雕塑感极简空态（零冗长解释文字，靠图标与主操作直达）
     ColumnLayout {
         anchors.centerIn: parent
         visible: LibraryController.currentAssetCount === 0 && !galleryRoot.hasSubfolders
-        spacing: 12
+        spacing: 14
+
+        Rectangle {
+            Layout.alignment: Qt.AlignHCenter
+            implicitWidth: 52; implicitHeight: 52; radius: 26
+            color: Theme.bgSurfaceSubtle
+            MIcon {
+                anchors.centerIn: parent
+                name: LibraryController.activeSection === "trash" ? "trash" : "all"
+                size: 22; color: Theme.textMuted
+            }
+        }
 
         MText {
             Layout.alignment: Qt.AlignHCenter
             text: !LibraryController.libraryOpen ? "尚未打开素材库"
                 : (LibraryController.activeSection === "trash" ? "回收站为空"
-                    : (LibraryController.activeSection === "all" && LibraryController.activeTagIds.length === 0 && LibraryController.minRating === 0 ? "当前素材库为空" : "当前筛选条件下暂无素材"))
+                    : (LibraryController.activeSection === "all" && LibraryController.activeTagIds.length === 0 && LibraryController.minRating === 0 ? "拖入图片开始整理" : "暂无匹配素材"))
             color: Theme.textPrimary; fontSize: Theme.fontSizeLg; fontWeight: Theme.weightEmphasis
         }
-        MText { Layout.alignment: Qt.AlignHCenter; text: "拖入图片或文件夹、按 Ctrl+V 粘贴，或导入 Eagle 库"; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
+
         RowLayout {
             Layout.alignment: Qt.AlignHCenter; spacing: 8
-            MButton { text: "导入素材..."; variant: "primary"; onClicked: galleryRoot.openImportModal() }
-            MButton { text: "粘贴图片 (Ctrl+V)"; enabled: LibraryController.libraryOpen && !LibraryController.readOnly; onClicked: ImportController.pasteFromClipboard() }
+            visible: LibraryController.activeSection !== "trash"
+            MButton { text: "导入素材"; variant: "primary"; pill: true; onClicked: galleryRoot.openImportModal() }
+            MButton { text: "粘贴 (Ctrl+V)"; pill: true; enabled: LibraryController.libraryOpen && !LibraryController.readOnly; onClicked: ImportController.pasteFromClipboard() }
         }
     }
 
@@ -455,13 +469,13 @@ Item {
         property string targetFolderColor: ""
         readonly property bool canWrite: LibraryController.libraryOpen && !LibraryController.readOnly
 
-        MContextMenuItem { enabled: false; text: "文件夹：「" + subfolderCtxMenu.targetFolderName + "」" }
+        MContextMenuItem { enabled: false; text: subfolderCtxMenu.targetFolderName }
         MContextSeparator {}
-        MContextMenuItem { text: "打开文件夹"; onTriggered: galleryRoot.openSubfolderById(subfolderCtxMenu.targetFolderId) }
+        MContextMenuItem { text: "打开"; onTriggered: galleryRoot.openSubfolderById(subfolderCtxMenu.targetFolderId) }
         MContextMenuItem { enabled: subfolderCtxMenu.canWrite; text: "新建子文件夹"; onTriggered: if (subfolderCtxMenu.targetFolderId.length > 0) galleryRoot.requestContextAction("createSubfolder", subfolderCtxMenu.targetFolderId) }
         MContextMenuItem { enabled: subfolderCtxMenu.canWrite; text: "重命名"; onTriggered: if (subfolderCtxMenu.targetFolderId.length > 0) galleryRoot.requestContextAction("renameSubfolder", { id: subfolderCtxMenu.targetFolderId, name: subfolderCtxMenu.targetFolderName }) }
         MContextMenuItem {
-            enabled: LibraryController.libraryOpen; text: "导出文件夹..."
+            enabled: LibraryController.libraryOpen; text: "导出文件夹…"
             onTriggered: if (subfolderCtxMenu.targetFolderId.length > 0) { subfolderExportDirDialog.targetFolderId = subfolderCtxMenu.targetFolderId; subfolderExportDirDialog.targetFolderName = subfolderCtxMenu.targetFolderName; subfolderExportDirDialog.open() }
         }
         MContextMenuItem { danger: true; enabled: subfolderCtxMenu.canWrite; text: "解散文件夹"; onTriggered: if (subfolderCtxMenu.targetFolderId.length > 0) OrganizeController.requestDissolveFolder(subfolderCtxMenu.targetFolderId) }
@@ -480,13 +494,13 @@ Item {
         MContextMenuItem { danger: true; enabled: subfolderCtxMenu.canWrite; text: "删除文件夹(删除素材)"; onTriggered: if (subfolderCtxMenu.targetFolderId.length > 0) OrganizeController.requestDeleteFolderWithAssets(subfolderCtxMenu.targetFolderId) }
     }
 
-    ImportProgressBar { anchors { left: parent.left; bottom: parent.bottom; leftMargin: 16; bottomMargin: 72 } z: 25 }
+    ImportProgressBar { anchors { left: parent.left; bottom: parent.bottom; leftMargin: 16; bottomMargin: 70 } z: 25 }
 
-    // 低干扰后台缩略图预生成状态胶囊
+    // 后台缩略图预生成轻胶囊
     Rectangle {
         visible: MediaLabController.thumbPregenActive && MediaLabController.thumbPregenTotal > 0 && !ImportController.barVisible
         anchors { left: parent.left; bottom: parent.bottom; leftMargin: 16; bottomMargin: 18 }
-        z: 24; implicitWidth: Math.min(280, pregenPillRow.implicitWidth + 20); implicitHeight: 30; radius: Theme.radiusDock
+        z: 24; implicitWidth: Math.min(260, pregenPillRow.implicitWidth + 22); implicitHeight: 30; radius: 15
         color: pregenPillHover.containsMouse ? Theme.bgElevated : Theme.glassPopover
         border.width: 1; border.color: pregenPillHover.containsMouse ? Theme.accentRing : Theme.borderHud; clip: true
         Behavior on color { ColorAnimation { duration: Theme.animFast } }
@@ -494,11 +508,11 @@ Item {
         RowLayout {
             id: pregenPillRow
             anchors.centerIn: parent; spacing: 7
-            Rectangle { implicitWidth: 7; implicitHeight: 7; radius: 4; color: MediaLabController.thumbPregenPaused ? Theme.statusBusy : Theme.accent }
+            Rectangle { implicitWidth: 6; implicitHeight: 6; radius: 3; color: MediaLabController.thumbPregenPaused ? Theme.statusBusy : Theme.accent }
             MText {
-                text: (MediaLabController.thumbPregenPaused ? "缩略图生成暂停 " : "正在生成缩略图 ")
-                    + MediaLabController.thumbPregenDone + " / " + MediaLabController.thumbPregenTotal
-                color: Theme.textSecondary; fontSize: Theme.fontSizeXs; elideRight: true
+                text: (MediaLabController.thumbPregenPaused ? "已暂停 " : "缩略图 ")
+                    + MediaLabController.thumbPregenDone + "/" + MediaLabController.thumbPregenTotal
+                color: Theme.textSecondary; fontSize: Theme.fontSizeXs; fontFamily: Theme.fontMono; elideRight: true
             }
         }
         Rectangle {
@@ -508,7 +522,7 @@ Item {
             Behavior on width { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
         }
         MouseArea { id: pregenPillHover; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: galleryRoot.openPerformanceSettings() }
-        MTooltip { visible: pregenPillHover.containsMouse; text: "后台生成中，点击打开性能设置" }
+        MTooltip { visible: pregenPillHover.containsMouse; text: "性能与缓存设置" }
     }
 
     DropArea {

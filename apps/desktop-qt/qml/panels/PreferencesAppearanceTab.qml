@@ -1,4 +1,4 @@
-// PreferencesAppearanceTab.qml — 偏好设置：外观与界面标签页
+// PreferencesAppearanceTab.qml — Atelier 外观设置（可视化明暗主题画室预览卡 + 触感强调色色盘）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -7,43 +7,264 @@ import MiaoPic
 
 ColumnLayout {
     id: appearanceTab
-    spacing: 0
+    spacing: 4
 
-    // 1. 主题模式
-    MSettingsRow {
-        title: "界面主题 (" + ShortcutRegistry.seqToggleTheme + ")"
-        MOptionChipsRow {
-            model: [
-                { id: "light", label: "浅色" },
-                { id: "dark", label: "深色" },
-                { id: "system", label: "跟随系统" }
-            ]
-            currentValue: Theme.themeMode
-            onSelected: (v) => Theme.setThemeMode(String(v))
+    readonly property var themeCards: [
+        { id: "light",  label: "明室浅色", mode: "light" },
+        { id: "dark",   label: "暗室深色", mode: "dark" },
+        { id: "system", label: "跟随系统", mode: "system" }
+    ]
+
+    readonly property var accentSwatches: [
+        { id: "orange",  label: "焦橙",   lightHex: "#E04A14", darkHex: "#FF642B" },
+        { id: "cobalt",  label: "冰川蓝", lightHex: "#2563EB", darkHex: "#4C8DFF" },
+        { id: "emerald", label: "翡翠绿", lightHex: "#059669", darkHex: "#22C993" },
+        { id: "mono",    label: "极简",   lightHex: "#18181D", darkHex: "#EAEAEF" }
+    ]
+
+    // 1. 可视化主题选择画廊（所见即所得，无需冗长描述）
+    ColumnLayout {
+        Layout.fillWidth: true
+        Layout.topMargin: 8
+        Layout.bottomMargin: 12
+        spacing: 12
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+            MText {
+                text: "外观主题"
+                color: Theme.textPrimary
+                fontSize: Theme.fontSizeMd
+                fontWeight: Theme.weightEmphasis
+            }
+            Rectangle {
+                implicitWidth: keyLbl.implicitWidth + 12
+                implicitHeight: 20
+                radius: 6
+                color: Theme.bgChip
+                MText {
+                    id: keyLbl
+                    anchors.centerIn: parent
+                    text: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqToggleTheme)
+                    color: Theme.textMuted
+                    fontFamily: Theme.fontMono
+                    fontSize: Theme.fontSizeXs
+                }
+            }
+            Item { Layout.fillWidth: true }
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 12
+
+            Repeater {
+                model: appearanceTab.themeCards
+                delegate: Item {
+                    id: tCard
+                    required property var modelData
+                    readonly property string cardId: String(tCard.modelData.id)
+                    readonly property bool active: Theme.themeMode === cardId
+                    readonly property bool isSplit: cardId === "system"
+                    readonly property bool cardDark: cardId === "dark"
+
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 1
+                    implicitHeight: 112
+
+                    ColumnLayout {
+                        anchors.fill: parent
+                        spacing: 8
+
+                        // 微缩画室预览框
+                        Rectangle {
+                            id: previewBox
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            radius: Theme.radiusCard
+                            color: tCard.cardDark ? "#111113" : "#F5F5F7"
+                            border.width: tCard.active ? 2 : 1
+                            border.color: tCard.active ? Theme.accent : (cardMouse.containsMouse ? Theme.borderStrong : Theme.borderSubtle)
+                            clip: true
+                            scale: cardMouse.pressed ? 0.97 : 1.0
+
+                            Behavior on border.color { ColorAnimation { duration: Theme.animFast } }
+                            Behavior on scale { NumberAnimation { duration: Theme.animInstant; easing.type: Easing.OutCubic } }
+
+                            transform: Translate {
+                                y: cardMouse.containsMouse && !cardMouse.pressed ? -2 : 0
+                                Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
+                            }
+
+                            // 左侧微缩浅/深侧栏
+                            Rectangle {
+                                anchors { left: parent.left; top: parent.top; bottom: parent.bottom; margins: 2 }
+                                width: Math.round(parent.width * 0.28)
+                                radius: Theme.radiusSm
+                                color: tCard.cardDark ? "#0C0C0E" : "#ECECEF"
+
+                                Column {
+                                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 7 }
+                                    spacing: 5
+                                    Rectangle { width: parent.width * 0.72; height: 5; radius: 2.5; color: Theme.accent }
+                                    Rectangle { width: parent.width * 0.9; height: 4; radius: 2; color: tCard.cardDark ? "#28FFFFFF" : "#22121218" }
+                                    Rectangle { width: parent.width * 0.65; height: 4; radius: 2; color: tCard.cardDark ? "#1BFFFFFF" : "#18121218" }
+                                    Rectangle { width: parent.width * 0.8; height: 4; radius: 2; color: tCard.cardDark ? "#1BFFFFFF" : "#18121218" }
+                                }
+                            }
+
+                            // 右侧微缩画廊卡片阵列（浅或深）
+                            Item {
+                                anchors { left: parent.left; right: parent.right; top: parent.top; bottom: parent.bottom; leftMargin: Math.round(parent.width * 0.30) + 4; margins: 6 }
+                                // 微缩顶栏胶囊
+                                Rectangle {
+                                    anchors { top: parent.top; horizontalCenter: parent.horizontalCenter }
+                                    width: parent.width * 0.68; height: 7; radius: 3.5
+                                    color: tCard.cardDark ? "#24FFFFFF" : "#18121218"
+                                }
+                                // 2×2 微缩作品卡
+                                Grid {
+                                    anchors { left: parent.left; right: parent.right; top: parent.top; bottom: parent.bottom; topMargin: 13 }
+                                    columns: 2; spacing: 5
+                                    readonly property real cw: (width - 5) * 0.5
+                                    readonly property real ch: (height - 5) * 0.5
+                                    Rectangle { width: parent.cw; height: parent.ch; radius: 4; color: tCard.cardDark ? "#1F1F24" : "#FFFFFF"; border.width: 1; border.color: tCard.cardDark ? "#18FFFFFF" : "#12121218" }
+                                    Rectangle { width: parent.cw; height: parent.ch; radius: 4; color: tCard.cardDark ? "#24242A" : "#FFFFFF"; border.width: 1; border.color: tCard.cardDark ? "#18FFFFFF" : "#12121218" }
+                                    Rectangle { width: parent.cw; height: parent.ch; radius: 4; color: tCard.cardDark ? "#24242A" : "#FFFFFF"; border.width: 1; border.color: tCard.cardDark ? "#18FFFFFF" : "#12121218" }
+                                    Rectangle { width: parent.cw; height: parent.ch; radius: 4; color: tCard.cardDark ? "#1F1F24" : "#FFFFFF"; border.width: 1; border.color: tCard.cardDark ? "#18FFFFFF" : "#12121218" }
+                                }
+                            }
+
+                            // 跟随系统卡片：右半区叠盖暗室画廊切面，直观呈现日夜双态
+                            Item {
+                                visible: tCard.isSplit
+                                anchors { right: parent.right; top: parent.top; bottom: parent.bottom; margins: 2 }
+                                width: parent.width * 0.5 - 2
+                                clip: true
+
+                                Rectangle {
+                                    anchors.fill: parent
+                                    color: "#111113"
+                                    topLeftRadius: 0
+                                    bottomLeftRadius: 0
+                                    topRightRadius: Theme.radiusCard - 2
+                                    bottomRightRadius: Theme.radiusCard - 2
+                                    antialiasing: true
+                                    Rectangle {
+                                        anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
+                                        width: 1
+                                        color: "#2EFFFFFF"
+                                    }
+                                    Rectangle {
+                                        anchors { top: parent.top; right: parent.right; left: parent.left; topMargin: 4; leftMargin: 6; rightMargin: 10 }
+                                        height: 7; radius: 3.5; color: "#26FFFFFF"
+                                    }
+                                    Column {
+                                        anchors { fill: parent; topMargin: 17; leftMargin: 6; rightMargin: 6; bottomMargin: 4 }
+                                        spacing: 5
+                                        Rectangle { width: parent.width; height: (parent.height - 5) * 0.5; radius: 4; color: "#1E1E24"; border.width: 1; border.color: "#1BFFFFFF" }
+                                        Rectangle { width: parent.width; height: (parent.height - 5) * 0.5; radius: 4; color: "#23232A"; border.width: 1; border.color: "#1BFFFFFF" }
+                                    }
+                                }
+                            }
+
+                            // 激活角标圆点
+                            Rectangle {
+                                anchors { right: parent.right; top: parent.top; margins: 7 }
+                                width: 18; height: 18; radius: 9
+                                color: Theme.accent
+                                opacity: tCard.active ? 1.0 : 0.0
+                                scale: tCard.active ? 1.0 : 0.6
+                                Behavior on opacity { NumberAnimation { duration: Theme.animFast } }
+                                Behavior on scale { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutBack } }
+                                MIcon { anchors.centerIn: parent; name: "check"; size: 11; color: Theme.textOnAccent }
+                            }
+
+                            MouseArea {
+                                id: cardMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: Theme.setThemeMode(tCard.cardId)
+                            }
+                        }
+
+                        MText {
+                            Layout.alignment: Qt.AlignHCenter
+                            text: String(tCard.modelData.label)
+                            color: tCard.active ? Theme.textPrimary : Theme.textSecondary
+                            fontSize: Theme.fontSizeXs
+                            fontWeight: tCard.active ? Theme.weightEmphasis : Theme.weightRegular
+                        }
+                    }
+                }
+            }
         }
     }
 
-    // 2. 主题强调色（带真实色点预览）
+    Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.borderSubtle }
+
+    // 2. 主题强调色（触感圆点色盘）
     MSettingsRow {
-        title: "主题强调色"
-        MOptionChipsRow {
-            chipStyle: true
-            chipHeight: Theme.controlHeightSm
-            model: [
-                { id: "orange", label: "焦橙", swatch: "#FF5A1F" },
-                { id: "cobalt", label: "冰川蓝", swatch: "#3B82F6" },
-                { id: "emerald", label: "翡翠绿", swatch: "#10B981" },
-                { id: "mono", label: "黑白", swatch: Theme.isDark ? "#E4E4EA" : "#24242B" }
-            ]
-            currentValue: AppShellController.accentPreset
-            onSelected: (v) => { AppShellController.accentPreset = String(v) }
+        title: "强调色"
+        controlSpacing: 8
+
+        Repeater {
+            model: appearanceTab.accentSwatches
+            delegate: Rectangle {
+                id: swPill
+                required property var modelData
+                readonly property string swId: String(swPill.modelData.id)
+                readonly property bool active: AppShellController.accentPreset === swId
+                readonly property color swColor: Theme.isDark ? String(swPill.modelData.darkHex) : String(swPill.modelData.lightHex)
+
+                implicitWidth: swRow.implicitWidth + 16
+                implicitHeight: 30
+                radius: 15
+                color: swPill.active ? Theme.accentSoft : (swMouse.containsMouse ? Theme.bgHover : Theme.bgChip)
+                border.width: swPill.active ? 1 : 0
+                border.color: Theme.accentRing
+                scale: swMouse.pressed ? 0.95 : 1.0
+                Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+                Behavior on scale { NumberAnimation { duration: Theme.animInstant; easing.type: Easing.OutCubic } }
+
+                RowLayout {
+                    id: swRow
+                    anchors.centerIn: parent
+                    spacing: 6
+
+                    Rectangle {
+                        Layout.alignment: Qt.AlignVCenter
+                        width: 14; height: 14; radius: 7
+                        color: swPill.swColor
+                        border.width: swPill.active ? 2 : 1
+                        border.color: swPill.active ? Theme.bgCard : Theme.borderSubtle
+                    }
+
+                    MText {
+                        Layout.alignment: Qt.AlignVCenter
+                        text: String(swPill.modelData.label)
+                        color: swPill.active ? Theme.accentText : Theme.textBody
+                        fontSize: Theme.fontSizeXs
+                        fontWeight: swPill.active ? Theme.weightEmphasis : Theme.weightRegular
+                    }
+                }
+
+                MouseArea {
+                    id: swMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: { AppShellController.accentPreset = swPill.swId }
+                }
+            }
         }
     }
 
-    // 3. 左侧抽屉宽度
+    // 3. 侧边栏宽度
     MSettingsRow {
-        title: "侧边栏宽度（" + Math.round(AppShellController.sidebarWidth) + "px）"
-        description: "也可拖动侧边栏右边缘调整"
+        title: "侧边栏宽度"
         MOptionChipsRow {
             model: [184, 220, 260, 320]
             labelSuffix: "px"
@@ -56,14 +277,14 @@ ColumnLayout {
         }
     }
 
-    // 4. 属性检查器形态
+    // 4. 详情面板形态
     MSettingsRow {
         showDivider: false
-        title: "属性检查器 (" + ShortcutRegistry.seqToggleInspector + ")"
+        title: "详情面板 (" + ShortcutRegistry.seqToggleInspector + ")"
         MOptionChipsRow {
             model: [
                 { id: false, label: "悬浮" },
-                { id: true, label: "右侧固定" }
+                { id: true, label: "固定" }
             ]
             currentValue: AppShellController.inspectorPinned
             onSelected: (v) => { AppShellController.inspectorPinned = Boolean(v) }

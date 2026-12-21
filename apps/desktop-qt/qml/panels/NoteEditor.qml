@@ -40,7 +40,7 @@ ColumnLayout {
 
     Layout.fillWidth: true
     Layout.minimumWidth: 0
-    spacing: 4
+    spacing: 5
 
     RowLayout {
         Layout.fillWidth: true
@@ -50,7 +50,7 @@ ColumnLayout {
             Layout.fillWidth: true
             Layout.minimumWidth: 0
             text: "备注"
-            color: Theme.textEmphasis
+            color: Theme.textSecondary
             fontSize: Theme.fontSizeXs
             fontWeight: Theme.weightEmphasis
             elideRight: true
@@ -64,7 +64,6 @@ ColumnLayout {
         }
     }
 
-    // 300ms 防抖自动落盘
     Timer {
         id: debounceTimer
         interval: 300
@@ -75,8 +74,8 @@ ColumnLayout {
     Rectangle {
         Layout.fillWidth: true
         Layout.minimumWidth: 0
-        implicitHeight: Math.max(66, Math.min(130, noteEdit.contentHeight + 16))
-        radius: Theme.radiusSm
+        implicitHeight: Math.max(64, Math.min(132, noteEdit.contentHeight + 18))
+        radius: Theme.radiusMd
         color: noteEdit.activeFocus ? Theme.bgInputFocus : (noteHover.hovered && !noteRoot.readOnly ? Theme.bgInputHover : Theme.bgInput)
         border.width: 1
         border.color: noteEdit.activeFocus ? Theme.accent : (noteHover.hovered && !noteRoot.readOnly ? Theme.borderStrong : Theme.borderSubtle)
@@ -87,22 +86,21 @@ ColumnLayout {
 
         HoverHandler { id: noteHover }
 
-        // 聚焦态柔和外环
         Rectangle {
             anchors { fill: parent; margins: -2 }
             z: -1
-            radius: Theme.radiusSm + 2
+            radius: Theme.radiusMd + 2
             color: "transparent"
             border.width: 2
             border.color: Theme.accentRing
-            opacity: noteEdit.activeFocus ? 0.60 : 0.0
+            opacity: noteEdit.activeFocus ? 0.55 : 0.0
             Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
         }
 
         TextEdit {
             id: noteEdit
             anchors.fill: parent
-            anchors.margins: 8
+            anchors.margins: 9
             clip: true
             readOnly: noteRoot.readOnly || noteRoot.assetId.length === 0
             selectByMouse: true
@@ -133,10 +131,9 @@ ColumnLayout {
                 anchors.left: parent.left
                 anchors.right: parent.right
                 visible: noteEdit.text.length === 0
-                text: noteRoot.readOnly ? "只读模式不可编辑" : "输入备注，自动保存..."
+                text: noteRoot.readOnly ? "只读" : "添加备注…"
                 color: Theme.textMuted
                 fontSize: Theme.fontSizeXs
-                fontWeight: Theme.weightRegular
                 wrap: true
             }
         }

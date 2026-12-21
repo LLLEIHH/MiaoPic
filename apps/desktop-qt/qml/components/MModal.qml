@@ -1,3 +1,4 @@
+// MModal.qml — Atelier 居中模态弹窗（流畅微抬+缩放动效 + 清晰标题分隔层级）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -11,7 +12,7 @@ Item {
     property bool _appeared: false
     readonly property bool visualOpen: modal.open && modal._appeared
     property string title: ""
-    property int dialogWidth: 440
+    property int dialogWidth: 448
     default property alias bodyContent: bodyContainer.data
     property alias headerActions: headerActionSlot.data
 
@@ -24,7 +25,6 @@ Item {
     enabled: modal.open
     z: 80
 
-    // 背景半透明遮罩（点击关闭；关闭动效期立即放行底层事件）
     Rectangle {
         id: scrimRect
         anchors.fill: parent
@@ -41,16 +41,19 @@ Item {
         }
     }
 
-    // 居中模态卡片（与 GlassSurface 统一解析式 SDF 阴影、连续圆角描边与镜面内高光）
     Item {
         id: modalCard
         anchors.centerIn: parent
         width: Math.min(modal.dialogWidth, parent.width - 36)
-        height: Math.min(dialogCol.implicitHeight + 40, parent.height - 48)
+        height: Math.min(dialogCol.implicitHeight + 44, parent.height - 48)
         opacity: modal.visualOpen ? 1.0 : 0.0
         scale: modal.visualOpen ? 1.0 : 0.965
-        Behavior on opacity { NumberAnimation { duration: Theme.animModal; easing.type: Easing.OutCubic } }
-        Behavior on scale { NumberAnimation { duration: Theme.animModal; easing.type: Easing.OutCubic } }
+        transform: Translate {
+            y: modal.visualOpen ? 0 : 12
+            Behavior on y { NumberAnimation { duration: Theme.animModal; easing.type: Easing.OutQuart } }
+        }
+        Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+        Behavior on scale { NumberAnimation { duration: Theme.animModal; easing.type: Easing.OutQuart } }
 
         GlassSurface {
             anchors.fill: parent
@@ -60,11 +63,10 @@ Item {
             cornerRadius: Theme.radiusInspector
             enableShadow: true
             enableHighlight: true
-            shadowOffsetY: Theme.isDark ? 9.0 : 7.0
-            shadowBlur: Theme.isDark ? 20.0 : 16.0
+            shadowOffsetY: Theme.isDark ? 12.0 : 9.0
+            shadowBlur: Theme.isDark ? 24.0 : 20.0
         }
 
-        // 拦截点击、悬停与滚轮事件，防止穿透至底层画廊/白板
         MouseArea {
             anchors.fill: parent
             enabled: modal.open
@@ -75,12 +77,12 @@ Item {
         ColumnLayout {
             id: dialogCol
             anchors.fill: parent
-            anchors.margins: 20
-            spacing: 14
+            anchors.margins: 22
+            spacing: 16
 
             RowLayout {
                 Layout.fillWidth: true
-                spacing: 6
+                spacing: 8
 
                 MText {
                     Layout.fillWidth: true
@@ -98,10 +100,11 @@ Item {
                 }
 
                 MIconButton {
-                    iconText: "✕"
+                    iconName: "close"
+                    circular: true
                     tooltipText: "关闭 (Esc)"
                     buttonSize: 28
-                    iconSize: 16
+                    iconSize: 14
                     onClicked: modal.closed()
                 }
             }

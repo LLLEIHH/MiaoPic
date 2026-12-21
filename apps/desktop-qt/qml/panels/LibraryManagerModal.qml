@@ -112,12 +112,12 @@ MModal {
 
                 MText {
                     Layout.fillWidth: true
-                    text: "素材总数 " + LibraryController.countAll + " 项  ·  "
+                    text: LibraryController.countAll + " 项 · "
                         + LibraryController.watcherSummary
                         + (SyncController.lastSyncedAt > 0
-                            ? "  ·  已同步"
+                            ? " · 已同步"
                             : (LibraryController.lastCheckpointSummary.length > 0
-                                ? ("  ·  " + LibraryController.lastCheckpointSummary) : ""))
+                                ? (" · " + LibraryController.lastCheckpointSummary) : ""))
                     color: Theme.textMuted
                     fontSize: Theme.fontSizeXs
                     elideRight: true
@@ -125,25 +125,25 @@ MModal {
 
                 RowLayout {
                     Layout.fillWidth: true
-                    spacing: 8
+                    spacing: 6
 
                     MButton {
-                        text: "导入素材"; compact: true; variant: "primary"
+                        text: "导入素材"; compact: true; pill: true; variant: "primary"
                         enabled: LibraryController.libraryOpen && !LibraryController.readOnly
                         onClicked: { managerModal.openImportModal(); managerModal.closed() }
                     }
                     MButton {
                         visible: SyncController.syncSupported && !LibraryController.readOnly
-                        text: SyncController.syncing ? "同步中…" : "立即同步"; compact: true
+                        text: SyncController.syncing ? "同步中…" : "立即同步"; compact: true; pill: true
                         enabled: !SyncController.syncing
                         onClicked: SyncController.syncNow()
                     }
                     MButton {
-                        text: "同步配置"; variant: "ghost"; compact: true
+                        text: "同步配置"; variant: "ghost"; compact: true; pill: true
                         onClicked: { managerModal.openSyncModal(); managerModal.closed() }
                     }
                     MButton {
-                        text: "检测离线"; variant: "ghost"; compact: true
+                        text: "检测离线"; variant: "ghost"; compact: true; pill: true
                         onClicked: { LibraryController.refreshOffline(true); LibraryController.refreshSnapshot() }
                     }
                     Item { Layout.fillWidth: true }
@@ -186,10 +186,11 @@ MModal {
 
                             Layout.fillWidth: true
                             implicitHeight: 54
-                            radius: Theme.radiusSm
+                            radius: Theme.radiusMd
                             color: libRow.isCur ? Theme.bgActive : (libRowMouse.containsMouse ? Theme.bgHover : "transparent")
                             border.width: libRow.isCur ? 1 : 0
                             border.color: Theme.accentRing
+                            Behavior on color { ColorAnimation { duration: Theme.animMicro } }
 
                             RowLayout {
                                 anchors { fill: parent; leftMargin: 10; rightMargin: 8 }
@@ -229,8 +230,8 @@ MModal {
 
                                 MIconButton {
                                     visible: !libRow.isCur
-                                    iconText: "✕"; tooltipText: "从最近列表移除"
-                                    buttonSize: 26; iconSize: 14
+                                    iconName: "close"; tooltipText: "从最近列表移除"
+                                    buttonSize: 26; iconSize: 13; circular: true
                                     onClicked: SyncController.removeRecentLibrary(libRow.rowDb)
                                 }
                             }

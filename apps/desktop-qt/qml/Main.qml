@@ -1,4 +1,4 @@
-// Main.qml — Monolith Glass 16:9 宽屏主壳（48px 导轨 + 常驻抽屉 + 全高画廊/白板 + 悬浮磨砂 HUD + 拆离式快捷键与模态宿主）
+// Main.qml — Atelier 极境画室主壳（一体化可折叠建筑侧栏 + 通栏磨砂顶栏 + 全高画廊/白板 + 流畅动效编排）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -10,7 +10,6 @@ Window {
 
     property string activeRailTab: "all"
     property string lastFocusScope: "gallery"
-    // 对外暴露偏好设置窗口开关与当前 Tab 别名（供烟测与外部调用零兼容破坏）
     property alias preferencesModalOpen: modalsHost.preferencesModalOpen
     property alias preferencesModalTab: modalsHost.preferencesModalTab
     property bool boardLoaderWarm: false
@@ -121,6 +120,7 @@ Window {
         if (bottomDock.popoverOpen) { bottomDock.closePopovers(); return }
         if (AppShellController.filterBarOpen) { AppShellController.filterBarOpen = false; return }
         if (AppShellController.hueExplorerOpen) { AppShellController.hueExplorerOpen = false; return }
+        if (AiMcpController.chatSidebarOpen) { AiMcpController.setChatSidebarOpen(false); return }
         if (AppShellController.inspectorOpen) AppShellController.inspectorOpen = false
     }
 
@@ -140,7 +140,6 @@ Window {
         onTriggered: if (root.currentPageIndex !== 1) root.boardLoaderWarm = false
     }
 
-    // 冷启动后静默预热属性检查器，消除首次唤出时的 QML 实例化帧卡顿
     Timer {
         id: inspectorWarmTimer
         interval: 650
@@ -170,7 +169,6 @@ Window {
         }
     }
 
-    // 全局与作用域键盘快捷键宿主
     GlobalShortcuts {
         id: globalShortcuts
         anyModalOpen: root.anyModalOpen
@@ -196,7 +194,6 @@ Window {
         onOpenRenameAssets: (ids) => modalsHost.openRename(ids)
         onInlineRenameActiveFolder: {
             if (AppShellController.sidebarCollapsed) AppShellController.sidebarCollapsed = false
-            if (root.activeRailTab !== "all" && root.activeRailTab !== "folders") root.activeRailTab = "folders"
             appSidebar.beginInlineRenameActiveFolder()
         }
         onQuickRating: (stars) => root.applyQuickRating(stars)
@@ -227,30 +224,22 @@ Window {
             }
         }
 
-        // ---- 16:9 宽屏主骨架：48px 极窄导轨 + 184px 常驻紧凑抽屉 + ~88% 全高主画布 ----
+        // ---- 极境画室双区骨架：一体化可折叠建筑侧栏 + 全高主画布 ----
         RowLayout {
             id: workspaceBackdrop
             anchors.fill: parent
             spacing: 0
 
-            AppRail {
-                Layout.fillHeight: true
-                activeRailTab: root.activeRailTab
-                onSelectRailTab: (tabId) => { root.activeRailTab = tabId }
-                onOpenSyncModal: modalsHost.syncModalOpen = true
-                onOpenPluginModal: modalsHost.pluginModalOpen = true
-                onOpenPreferencesModal: modalsHost.openPreferences("appearance")
-                onOpenDuplicateStudio: modalsHost.duplicateStudioOpen = true
-                onResetAllFilters: root.resetAllFilters()
-            }
-
             AppSidebar {
                 id: appSidebar
                 Layout.fillHeight: true
-                activeRailTab: root.activeRailTab
                 onOpenLibraryManager: modalsHost.libraryManagerModalOpen = true
                 onOpenImportModal: modalsHost.importModalOpen = true
                 onOpenDuplicateStudio: modalsHost.duplicateStudioOpen = true
+                onOpenSyncModal: modalsHost.syncModalOpen = true
+                onOpenPluginModal: modalsHost.pluginModalOpen = true
+                onOpenPreferencesModal: modalsHost.openPreferences("appearance")
+                onResetAllFilters: root.resetAllFilters()
                 onRequestRenameTag: (tid, cur) => modalsHost.openFolderAction("renameTag", tid, cur, "")
                 onRequestCreateSmartFolder: (q) => modalsHost.openFolderAction("createSmartFolder", "", "", q)
                 onRequestCreateBoard: modalsHost.openFolderAction("createBoard", "", "", "")
@@ -260,21 +249,22 @@ Window {
                 onFolderSelected: (fid) => { root.lastFocusScope = "folder" }
             }
 
-            // 全高主画廊工作区（TopSearchHud 始终满宽贴右不左移，下方内容区随检查器开合平滑让位重排）
+            // 全高主工作区（通栏 52px 顶栏始终满宽贴边，下方内容区随检查器开合平滑退避重排）
             Item {
                 id: canvasArea
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 clip: true
 
-                readonly property real inspectorFullReservedWidth: Theme.inspectorWidth + 12
-                // 统一过渡期冻结标志：覆盖滚动 + 检查器开合动画 + 侧边栏缩放/收展动画，冻结全部 GlassSurface 与子目录 FBO 重建
+                readonly property real inspectorFullReservedWidth: Theme.inspectorWidth + 16
+                property real aiDockReservedWidth: aiChatSidebarLoader.shouldShow ? (aiChatSidebarLoader.width + 16) : 0
+                Behavior on aiDockReservedWidth { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutQuart } }
+                readonly property real bottomDockCenterOffset: -Math.max(canvasArea.inspectorReservedWidth, canvasArea.aiDockReservedWidth) * 0.5
                 readonly property bool hudScrollThrottled: (root.currentPageIndex === 0 && galleryView.scrolling)
                     || (root.currentPageIndex === 1 && boardLoader.item !== null && Boolean(boardLoader.item.viewportMoving))
                     || inspectorWidthAnim.running
                     || appSidebar.resizingOrAnimating
-                // 打开灯箱期间冻结画廊预留宽度，防止底层瀑布流在平滑淡入/淡出动画背后发生列宽重排跳动；
-                // 无论检查器处于悬浮或右侧固定形态，唤出时始终预留右侧宽度让缩略图平滑收缩退避，避免遮挡内容
+
                 property real inspectorTargetReservedWidth: AppShellController.inspectorOpen
                     ? inspectorFullReservedWidth : 0
                 Binding {
@@ -288,8 +278,6 @@ Window {
                 property real inspectorTransitionStart: 0
                 property real inspectorTransitionEnd: 0
                 property bool inspectorAnimCancelled: false
-                // 仅当非灯箱态且预留宽度已与开关状态对齐时，才由 inspectorReservedWidth 逐帧同步驱动检查器滑入/滑出；
-                // 灯箱内切换检查器后再关闭灯箱期间保持 false，让 FloatingInspector 使用独立平滑动画且绝不跳出屏幕
                 property bool inspectorSlideSynced: false
                 readonly property real inspectorTransitionProgress: {
                     const span = inspectorTransitionEnd - inspectorTransitionStart
@@ -330,7 +318,7 @@ Window {
                     target: canvasArea
                     property: "inspectorReservedWidth"
                     duration: Theme.animNormal
-                    easing.type: Easing.OutCubic
+                    easing.type: Easing.OutQuart
                     onFinished: if (!canvasArea.inspectorAnimCancelled) {
                         galleryView.finishInspectorTransition()
                         canvasArea.syncInspectorSlideMode()
@@ -353,7 +341,7 @@ Window {
                     canvasArea.inspectorAnimCancelled = false
                     canvasArea.inspectorTransitionStart = canvasArea.inspectorReservedWidth
                     canvasArea.inspectorTransitionEnd = targetW
-                    galleryView.beginInspectorTransition(Math.max(100, canvasArea.width - targetW - 26))
+                    galleryView.beginInspectorTransition(Math.max(100, canvasArea.width - targetW - 28))
                     inspectorWidthAnim.from = canvasArea.inspectorReservedWidth
                     inspectorWidthAnim.to = targetW
                     inspectorWidthAnim.start()
@@ -382,8 +370,8 @@ Window {
                             inspectorTransitionProgress: canvasArea.inspectorTransitionProgress
                             onSelectedCountChanged: if (selectedCount > 0) root.lastFocusScope = "gallery"
                             topSafeInset: Theme.galleryTopSafe
-                                + (AppShellController.filterBarOpen ? 54 : 0)
-                                + (AppShellController.hueExplorerOpen ? 48 : 0)
+                                + (AppShellController.filterBarOpen ? 50 : 0)
+                                + (AppShellController.hueExplorerOpen ? 46 : 0)
                             bottomSafeInset: Theme.galleryBottomSafe
                             onOpenImportModal: modalsHost.importModalOpen = true
                             onOpenPerformanceSettings: modalsHost.openPreferences("performance")
@@ -398,7 +386,7 @@ Window {
                             active: !AppShellController.boardDetached && (root.boardLoaderWarm || root.currentPageIndex === 1)
                             sourceComponent: Component {
                                 BoardView {
-                                    topHudOffset: Theme.galleryTopSafe
+                                    topHudOffset: Theme.topHudHeight + 12
                                     inDetachedWindow: false
                                     viewDpr: AppShellController.windowDpr
                                     spaceHeld: root.boardSpaceHeld
@@ -414,13 +402,13 @@ Window {
                     }
                 }
 
-                // 顶部 44px 悬浮长条磨砂搜索 HUD（始终保持原位与满宽，不随检查器唤出左移）
+                // 通栏 52px 磨砂架构顶栏（始终满宽贴边，窗控三键紧贴右上角）
                 TopSearchHud {
                     id: topSearchHud
                     objectName: "topSearchHud"
                     visible: !lightbox.fullyOpaque && !modalsHost.compareOpen
                     enabled: !lightbox.open
-                    anchors { top: parent.top; left: parent.left; right: parent.right; margins: 12 }
+                    anchors { top: parent.top; left: parent.left; right: parent.right }
                     z: 30
                     backdropSource: stageBackdrop
                     scrollThrottled: canvasArea.hudScrollThrottled
@@ -443,32 +431,67 @@ Window {
                     onOpenCommandPalette: modalsHost.openCommandPalette()
                 }
 
-                // v3 多维视觉分面筛选条（按需 Loader 懒加载）
+                // 多维筛选条（两阶段流畅滑出/收起卸载）
                 Loader {
                     id: visualFilterBar
-                    active: root.currentPageIndex === 0 && !lightbox.fullyOpaque && AppShellController.filterBarOpen
+                    readonly property bool shouldShow: root.currentPageIndex === 0 && !lightbox.fullyOpaque && AppShellController.filterBarOpen
+                    property bool mounted: false
+                    onShouldShowChanged: {
+                        if (shouldShow) { filterUnmountTimer.stop(); mounted = true }
+                        else if (mounted) filterUnmountTimer.restart()
+                    }
+                    Timer {
+                        id: filterUnmountTimer
+                        interval: Theme.animFast + 40; repeat: false
+                        onTriggered: if (!visualFilterBar.shouldShow) visualFilterBar.mounted = false
+                    }
+                    active: visualFilterBar.mounted
                     visible: active
-                    enabled: !lightbox.open
-                    anchors { top: topSearchHud.bottom; left: parent.left; right: parent.right; topMargin: 8; leftMargin: 12; rightMargin: 12 + canvasArea.inspectorReservedWidth }
+                    enabled: !lightbox.open && visualFilterBar.shouldShow
+                    anchors { top: topSearchHud.bottom; left: parent.left; right: parent.right; topMargin: 8; leftMargin: 14; rightMargin: 14 + canvasArea.inspectorReservedWidth }
                     height: item ? item.implicitHeight : 0
                     z: 29
                     sourceComponent: Component {
-                        VisualFilterBar { anchors { left: parent.left; right: parent.right } backdropSource: stageBackdrop; scrollThrottled: canvasArea.hudScrollThrottled }
+                        VisualFilterBar {
+                            anchors { left: parent.left; right: parent.right }
+                            open: visualFilterBar.shouldShow
+                            backdropSource: stageBackdrop
+                            scrollThrottled: canvasArea.hudScrollThrottled
+                        }
                     }
                 }
 
-                // 跨目录色相探索悬浮条（按需 Loader 懒加载）
+                // 色相探索悬浮胶囊条（两阶段流畅滑出/收起卸载）
                 Loader {
                     id: hueBar
-                    active: root.currentPageIndex === 0 && !lightbox.fullyOpaque && AppShellController.hueExplorerOpen
+                    readonly property bool shouldShow: root.currentPageIndex === 0 && !lightbox.fullyOpaque && AppShellController.hueExplorerOpen
+                    property bool mounted: false
+                    onShouldShowChanged: {
+                        if (shouldShow) { hueUnmountTimer.stop(); mounted = true }
+                        else if (mounted) hueUnmountTimer.restart()
+                    }
+                    Timer {
+                        id: hueUnmountTimer
+                        interval: Theme.animFast + 40; repeat: false
+                        onTriggered: if (!hueBar.shouldShow) hueBar.mounted = false
+                    }
+                    active: hueBar.mounted
                     visible: active
-                    enabled: !lightbox.open
-                    anchors { top: visualFilterBar.visible ? visualFilterBar.bottom : topSearchHud.bottom; left: parent.left; right: parent.right; topMargin: 8; leftMargin: 12; rightMargin: 12 + canvasArea.inspectorReservedWidth }
+                    enabled: !lightbox.open && hueBar.shouldShow
+                    anchors {
+                        top: topSearchHud.bottom
+                        topMargin: visualFilterBar.shouldShow ? 58 : 8
+                        horizontalCenter: parent.horizontalCenter
+                        horizontalCenterOffset: canvasArea.bottomDockCenterOffset
+                    }
+                    Behavior on anchors.topMargin { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
+                    width: item ? Math.min(item.implicitWidth, Math.max(260, canvasArea.width - canvasArea.inspectorReservedWidth - 28)) : 0
                     height: item ? item.implicitHeight : 0
                     z: 28
                     sourceComponent: Component {
                         HueExplorerBar {
-                            anchors { left: parent.left; right: parent.right }
+                            anchors.fill: parent
+                            open: hueBar.shouldShow
                             backdropSource: stageBackdrop
                             scrollThrottled: canvasArea.hudScrollThrottled
                             onColorChosen: (tok) => { topSearchHud.applyOmniHint(tok); topSearchHud.blurOmniBar(); shellRoot.forceActiveFocus() }
@@ -477,7 +500,7 @@ Window {
                     }
                 }
 
-                // 多选批处理 HUD（按需 Loader 懒加载 + 两阶段退场卸载以完整播放平滑动画）
+                // 多选批处理 HUD（两阶段退场卸载）
                 Loader {
                     id: multiSelectBar
                     readonly property bool shouldShow: root.currentPageIndex === 0 && !lightbox.fullyOpaque
@@ -500,7 +523,7 @@ Window {
                     active: multiSelectBar.mounted
                     visible: active
                     enabled: !lightbox.open && multiSelectBar.shouldShow
-                    anchors { horizontalCenter: parent.horizontalCenter; horizontalCenterOffset: -canvasArea.inspectorReservedWidth * 0.5; bottom: parent.bottom; bottomMargin: 68 }
+                    anchors { horizontalCenter: parent.horizontalCenter; horizontalCenterOffset: canvasArea.bottomDockCenterOffset; bottom: parent.bottom; bottomMargin: 66 }
                     width: item ? item.implicitWidth : 0
                     height: item ? item.implicitHeight : 0
                     z: 24
@@ -518,7 +541,7 @@ Window {
                     }
                 }
 
-                // 底部 Dock 上方半透明圆角矩形导出成功提示（按需 Loader 懒加载）
+                // 底部 Dock 上方导出成功轻提示
                 Loader {
                     id: dockNoticeBanner
                     property bool mounted: false
@@ -526,14 +549,14 @@ Window {
                     visible: active
                     anchors {
                         horizontalCenter: parent.horizontalCenter
-                        horizontalCenterOffset: -canvasArea.inspectorReservedWidth * 0.5
+                        horizontalCenterOffset: canvasArea.bottomDockCenterOffset
                         bottom: parent.bottom
-                        bottomMargin: multiSelectBar.visible ? (68 + multiSelectBar.height + 10) : (bottomDock.visible ? (14 + bottomDock.height + 12) : 24)
+                        bottomMargin: multiSelectBar.visible ? (66 + multiSelectBar.height + 10) : (bottomDock.visible ? (16 + bottomDock.height + 10) : 24)
                     }
                     width: item ? item.implicitWidth : 0
                     height: item ? item.implicitHeight : 0
                     z: 32
-                    Behavior on anchors.bottomMargin { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+                    Behavior on anchors.bottomMargin { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
 
                     Timer {
                         id: dockNoticeUnloadTimer
@@ -562,12 +585,12 @@ Window {
                     }
                 }
 
-                // 底部 46px 常驻悬浮磨砂 Dock
+                // 底部精炼悬浮控制胶囊 Dock
                 BottomDock {
                     id: bottomDock
                     visible: root.currentPageIndex === 0 && !lightbox.fullyOpaque
                     enabled: !lightbox.open
-                    anchors { horizontalCenter: parent.horizontalCenter; horizontalCenterOffset: -canvasArea.inspectorReservedWidth * 0.5; bottom: parent.bottom; bottomMargin: 14 }
+                    anchors { horizontalCenter: parent.horizontalCenter; horizontalCenterOffset: canvasArea.bottomDockCenterOffset; bottom: parent.bottom; bottomMargin: 16 }
                     z: bottomDock.popoverOpen ? 26 : 20
                     backdropSource: stageBackdrop
                     scrollThrottled: canvasArea.hudScrollThrottled
@@ -577,7 +600,7 @@ Window {
                     onRequestOpenLightbox: root.openLightboxAtSelection()
                 }
 
-                // M2: 右侧悬浮内置 AI 对话侧边栏（按需懒加载，与右侧属性检查器互斥避免重叠遮挡）
+                // 右侧内置 AI 对话抽屉（与属性检查器互斥 + 两阶段流畅滑入滑出）
                 Connections {
                     target: AiMcpController
                     function onChatSidebarOpenChanged(): void {
@@ -596,21 +619,34 @@ Window {
                 }
                 Loader {
                     id: aiChatSidebarLoader
-                    active: AiMcpController.chatSidebarOpen && !lightbox.fullyOpaque
+                    readonly property bool shouldShow: AiMcpController.chatSidebarOpen && !lightbox.fullyOpaque
+                    property bool mounted: false
+                    onShouldShowChanged: {
+                        if (shouldShow) { aiChatUnmountTimer.stop(); mounted = true }
+                        else if (mounted) aiChatUnmountTimer.restart()
+                    }
+                    Timer {
+                        id: aiChatUnmountTimer
+                        interval: Theme.animNormal + 40; repeat: false
+                        onTriggered: if (!aiChatSidebarLoader.shouldShow) aiChatSidebarLoader.mounted = false
+                    }
+                    active: aiChatSidebarLoader.mounted
                     visible: active
+                    enabled: aiChatSidebarLoader.shouldShow
                     anchors {
                         top: topSearchHud.bottom
                         right: parent.right
                         bottom: parent.bottom
-                        topMargin: 10
-                        rightMargin: 12
-                        bottomMargin: 12
+                        topMargin: 8
+                        rightMargin: 8
+                        bottomMargin: 8
                     }
                     width: 348
                     z: 35
                     sourceComponent: Component {
                         AiChatSidebar {
                             anchors.fill: parent
+                            open: aiChatSidebarLoader.shouldShow
                             backdropSource: stageBackdrop
                             throttleActive: canvasArea.hudScrollThrottled
                             selectedAssetIds: galleryView.selectedAssetIds
@@ -621,7 +657,6 @@ Window {
             }
         }
 
-        // 灯箱关闭动画完全结束后延迟卸载（绝不在动画 onFinished 同步销毁自身，杜绝 Qt 动画 UAF 闪退）
         Timer {
             id: lightboxUnloadTimer
             interval: 5000
@@ -629,7 +664,7 @@ Window {
             onTriggered: if (!lightbox.open && !lightbox.closing) lightbox.active = false
         }
 
-        // 全屏沉浸式灯箱预览（卡片平滑缩放弹出 + 延迟安全卸载）
+        // 全屏沉浸式灯箱预览
         Loader {
             id: lightbox
             anchors.fill: parent
@@ -689,14 +724,14 @@ Window {
             }
         }
 
-        // 右侧纯色属性检查器面板（启动后静默预热并常驻，唤出/收起与缩略图缩放逐帧同步）
+        // 右侧属性检查器面板（与缩略图列宽收缩逐帧同步，紧邻顶栏下方优雅悬浮）
         Loader {
             id: floatingInspector
             width: Theme.inspectorWidth
             anchors {
-                top: shellRoot.top; topMargin: Theme.galleryTopSafe
-                bottom: shellRoot.bottom; bottomMargin: 14
-                right: shellRoot.right; rightMargin: 12
+                top: shellRoot.top; topMargin: Theme.topHudHeight + 8
+                bottom: shellRoot.bottom; bottomMargin: 8
+                right: shellRoot.right; rightMargin: 8
             }
             z: 65
             active: root.inspectorLoaderWarm || AppShellController.inspectorOpen
@@ -718,16 +753,29 @@ Window {
             }
         }
 
-        // Omni-Bar 实时键入语法与色彩提示浮层（按需 Loader 懒加载）
+        // Omni-Bar 实时语法与色彩提示浮层
         Loader {
-            active: topSearchHud.omniFocused && !lightbox.open
+            id: omniHintLoader
+            readonly property bool shouldShow: topSearchHud.omniFocused && !lightbox.open
+            property bool mounted: false
+            onShouldShowChanged: {
+                if (shouldShow) { omniHintUnmountTimer.stop(); mounted = true }
+                else if (mounted) omniHintUnmountTimer.restart()
+            }
+            Timer {
+                id: omniHintUnmountTimer
+                interval: Theme.animFast + 30; repeat: false
+                onTriggered: if (!omniHintLoader.shouldShow) omniHintLoader.mounted = false
+            }
+            active: omniHintLoader.mounted
+            visible: active
             z: 75
-            width: Math.max(460, topSearchHud.omniBarWidth)
-            x: Math.max(Theme.railWidth + 12, Math.min(shellRoot.width - width - 12, topSearchHud.omniSceneX + (topSearchHud.omniBarWidth - width) * 0.5))
+            width: Math.max(440, topSearchHud.omniBarWidth + 40)
+            x: Math.max(12, Math.min(shellRoot.width - width - 12, topSearchHud.omniSceneX + (topSearchHud.omniBarWidth - width) * 0.5))
             y: topSearchHud.omniSceneY + 8
             sourceComponent: Component {
                 OmniHintPopover {
-                    visible: true
+                    open: omniHintLoader.shouldShow
                     backdropSource: stageBackdrop
                     scrollThrottled: canvasArea.hudScrollThrottled
                     width: parent.width
@@ -763,15 +811,15 @@ Window {
             )
         }
 
-        // 卡片拖拽至左侧文件夹 / 左侧白板项跟随指示浮标（拖入独立白板窗口时隐藏，由独立窗接管提示）
+        // 卡片拖拽跟随提示胶囊
         Rectangle {
             visible: OrganizeController.cardDragActive && !OrganizeController.cardDragOverBoardWindow
             z: 90
             x: Math.max(8, Math.min(shellRoot.width - width - 8, OrganizeController.cardDragSceneX + 14))
             y: Math.max(8, Math.min(shellRoot.height - height - 8, OrganizeController.cardDragSceneY + 14))
-            width: dragHintText.implicitWidth + 20
-            height: 28
-            radius: Theme.radiusSearch
+            width: dragHintText.implicitWidth + 24
+            height: 30
+            radius: 15
             color: Theme.bgPopover
             border.width: 1
             border.color: (OrganizeController.hoveredDropFolderId.length > 0 || OrganizeController.hoveredDropBoardId.length > 0) ? Theme.accent : Theme.borderHud
@@ -783,10 +831,10 @@ Window {
                     const cnt = OrganizeController.cardDragCount
                     if (OrganizeController.hoveredDropBoardId.length > 0) {
                         const bn = OrganizeController.hoveredDropBoardName
-                        return "放入白板「" + (bn.length > 0 ? bn : "白板") + "」(" + cnt + " 项)"
+                        return "放入「" + (bn.length > 0 ? bn : "白板") + "」· " + cnt
                     }
                     if (OrganizeController.hoveredDropFolderId.length > 0) {
-                        return "归类 " + cnt + " 项 → 松手加入分组"
+                        return "归类 " + cnt + " 项"
                     }
                     return "拖拽 " + cnt + " 项 → 文件夹 / 白板"
                 }
@@ -794,7 +842,7 @@ Window {
             }
         }
 
-        // 独立白板窗口（与主窗内嵌 boardLoader 严格互斥）
+        // 独立白板窗口
         Loader {
             id: boardWindowLoader
             active: AppShellController.boardDetached
@@ -823,7 +871,7 @@ Window {
 
         MToast {
             id: toastBanner
-            anchors { top: parent.top; horizontalCenter: parent.horizontalCenter; topMargin: Theme.galleryTopSafe }
+            anchors { top: parent.top; horizontalCenter: parent.horizontalCenter; topMargin: Theme.topHudHeight + 12 }
             maxWidth: Math.max(240, parent.width - 32)
             z: 95
             message: AppShellController.toastTarget !== "board" ? AppShellController.toastText : ""

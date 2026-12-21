@@ -41,8 +41,7 @@ ColumnLayout {
 
     // 2. 重复文件策略
     MSettingsRow {
-        title: "重复文件处理"
-        description: "导入时自动检测相同文件"
+        title: "重复文件"
         MOptionChipsRow {
             model: [
                 { id: "skip", label: "跳过重复" },
@@ -53,16 +52,16 @@ ColumnLayout {
         }
     }
 
-    // 3. 常用外部编辑器管理（右键「打开方式」直达）
+    // 3. 常用外部编辑器管理
     MSettingsRow {
         showDivider: false
         title: "外部编辑器"
-        description: "用于右键「打开方式」快速编辑"
 
         MButton {
-            text: "+ 添加..."
+            text: "添加…"
             variant: "ghost"
             compact: true
+            pill: true
             onClicked: addEditorPicker.open()
         }
 
@@ -101,9 +100,11 @@ ColumnLayout {
                             elideRight: true
                         }
                         MIconButton {
-                            iconText: "✕"
-                            tooltipText: "从列表移除"
-                            buttonSize: 22
+                            iconName: "close"
+                            iconSize: 12
+                            tooltipText: "移除"
+                            buttonSize: 24
+                            circular: true
                             danger: true
                             onClicked: AssetContextController.removeExternalEditor(String(edRowCard.modelData.path))
                         }

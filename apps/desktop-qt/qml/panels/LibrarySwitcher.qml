@@ -1,50 +1,28 @@
+// LibrarySwitcher.qml — Atelier 极简一体化顶栏素材库切换器（无多余外框，融入侧栏 52px 头栏）
 pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Layouts
 import MiaoPic
 
-/// 极简顶部素材库区块（○ 素材库名   ⇄），点击右侧切换图标或卡片进入素材库管理窗口。
 Rectangle {
     id: switcherRoot
 
     signal openLibraryManager()
 
     Layout.fillWidth: true
-    implicitHeight: 38
+    implicitHeight: 34
     radius: Theme.radiusSm
-    color: cardMouse.pressed ? Theme.bgPressed : (cardMouse.containsMouse ? Theme.bgCardHover : Theme.bgCard)
-    border.width: 1
-    border.color: cardMouse.containsMouse ? Theme.borderStrong : Theme.borderCard
+    color: cardMouse.pressed ? Theme.bgPressed : (cardMouse.containsMouse ? Theme.bgHover : "transparent")
     scale: cardMouse.pressed ? 0.985 : 1.0
 
     Behavior on color { ColorAnimation { duration: Theme.animMicro } }
-    Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
-    Behavior on scale { NumberAnimation { duration: 95; easing.type: Easing.OutCubic } }
+    Behavior on scale { NumberAnimation { duration: Theme.animInstant; easing.type: Easing.OutCubic } }
 
     RowLayout {
-        anchors.fill: parent
-        anchors.leftMargin: 10
-        anchors.rightMargin: 8
-        spacing: 8
+        anchors { fill: parent; leftMargin: 6; rightMargin: 4 }
+        spacing: 7
 
-        // 空心状态圆环（○）
-        Rectangle {
-            Layout.alignment: Qt.AlignVCenter
-            implicitWidth: 11
-            implicitHeight: 11
-            radius: 6
-            color: "transparent"
-            border.width: 1.6
-            border.color: {
-                if (!LibraryController.libraryOpen) return Theme.textMuted
-                if (LibraryController.offlineRootCount > 0) return Theme.statusBusy
-                if (LibraryController.readOnly) return Theme.accent
-                return Theme.textPrimary
-            }
-        }
-
-        // 素材库名（L2 局部强调）
         MText {
             Layout.fillWidth: true
             Layout.alignment: Qt.AlignVCenter
@@ -55,47 +33,45 @@ Rectangle {
             elideRight: true
         }
 
-        // 右侧切换管理图标（⇄ 点击进入素材库管理窗口）
+        // 状态微点（仅离线或只读时醒目提示，常态静默融入）
+        Rectangle {
+            visible: !LibraryController.libraryOpen || LibraryController.offlineRootCount > 0 || LibraryController.readOnly
+            Layout.alignment: Qt.AlignVCenter
+            implicitWidth: 6; implicitHeight: 6; radius: 3
+            color: !LibraryController.libraryOpen ? Theme.textMuted
+                : (LibraryController.offlineRootCount > 0 ? Theme.statusBusy : Theme.accent)
+        }
+
         Rectangle {
             id: switchBtn
             objectName: "openLibraryManagerBtn"
             Layout.alignment: Qt.AlignVCenter
-            implicitWidth: 26
-            implicitHeight: 26
-            radius: Theme.radiusXs
+            implicitWidth: 26; implicitHeight: 26; radius: Theme.radiusXs
             color: switchMouse.pressed ? Theme.accentRing : (switchMouse.containsMouse ? Theme.accentSoft : "transparent")
             scale: switchMouse.pressed ? 0.92 : 1.0
             Behavior on color { ColorAnimation { duration: Theme.animMicro } }
-            Behavior on scale { NumberAnimation { duration: 95; easing.type: Easing.OutCubic } }
+            Behavior on scale { NumberAnimation { duration: Theme.animInstant; easing.type: Easing.OutCubic } }
 
             MIcon {
                 anchors.centerIn: parent
-                name: "swap"
-                size: 16
+                name: "swap"; size: 15
                 color: switchMouse.containsMouse ? Theme.accentText : Theme.textSecondary
             }
 
             MouseArea {
                 id: switchMouse
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
+                anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                 onClicked: switcherRoot.openLibraryManager()
             }
 
-            MTooltip {
-                visible: switchMouse.containsMouse
-                text: "打开素材库管理窗口"
-            }
+            MTooltip { visible: switchMouse.containsMouse; text: "切换或管理素材库" }
         }
     }
 
     MouseArea {
         id: cardMouse
-        anchors.fill: parent
-        anchors.rightMargin: 34
-        hoverEnabled: true
-        cursorShape: Qt.PointingHandCursor
+        anchors { fill: parent; rightMargin: 30 }
+        hoverEnabled: true; cursorShape: Qt.PointingHandCursor
         onClicked: switcherRoot.openLibraryManager()
     }
 }

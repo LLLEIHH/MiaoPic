@@ -1,3 +1,4 @@
+// OmniHintPopover.qml — Atelier 极简搜索联想浮层（无冗余说明，以视觉色板与语法胶囊直达）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -7,10 +8,12 @@ import MiaoPic
 Item {
     id: popoverRoot
 
+    property bool open: true
+    property bool _appeared: false
+    readonly property bool visualOpen: popoverRoot.open && popoverRoot._appeared
     property Item backdropSource: null
     property bool scrollThrottled: false
 
-    // 标记为 Omni-Bar 焦点安全区，避免点击提示项时触发窗口全局失焦收起
     property bool omniBarFocusContainer: true
     property string pendingText: ""
     property string fullQuery: ""
@@ -22,8 +25,18 @@ Item {
 
     readonly property var hints: SearchController.suggestHints(popoverRoot.pendingText)
 
-    implicitHeight: popCol.implicitHeight + 16
+    Component.onCompleted: Qt.callLater(() => { popoverRoot._appeared = true })
+
+    implicitHeight: popCol.implicitHeight + 20
     height: implicitHeight
+    opacity: popoverRoot.visualOpen ? 1.0 : 0.0
+    scale: popoverRoot.visualOpen ? 1.0 : 0.98
+    transform: Translate {
+        y: popoverRoot.visualOpen ? 0 : -6
+        Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
+    }
+    Behavior on opacity { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic } }
+    Behavior on scale { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
 
     GlassSurface {
         anchors.fill: parent
@@ -31,52 +44,42 @@ Item {
         throttleActive: popoverRoot.scrollThrottled
         tintColor: Theme.glassPopover
         borderColor: Theme.borderHud
-        cornerRadius: Theme.radiusSearch
+        cornerRadius: Theme.radiusHud
         enableShadow: true
+        shadowOffsetY: Theme.isDark ? 9.0 : 6.0
+        shadowBlur: Theme.isDark ? 20.0 : 16.0
     }
 
     ColumnLayout {
         id: popCol
-        anchors.fill: parent
-        anchors.margins: 8
+        anchors { fill: parent; margins: 10 }
         spacing: 8
 
-        // 快速色彩筛选条（点击即插入 C=<色名> 胶囊）
-        ColumnLayout {
+        // 快速色相条（无多余标题，直接呈现雕塑感色块）
+        RowLayout {
             Layout.fillWidth: true
-            spacing: 4
+            spacing: 5
 
-            MText {
-                text: "按颜色筛选"
-                color: Theme.textMuted
-                fontSize: Theme.fontSizeXs
-                fontWeight: Theme.weightRegular
-            }
+            Repeater {
+                model: SearchController.colorPresets
+                delegate: Rectangle {
+                    id: swDot
+                    required property var modelData
+                    Layout.fillWidth: true
+                    implicitHeight: 16
+                    radius: 8
+                    color: String(swDot.modelData.hex)
+                    scale: swArea.containsMouse ? 1.08 : 1.0
+                    border.width: swArea.containsMouse ? 1.5 : 1
+                    border.color: swArea.containsMouse ? Theme.textPrimary : Theme.borderSubtle
+                    Behavior on scale { NumberAnimation { duration: Theme.animInstant; easing.type: Easing.OutCubic } }
 
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 5
-
-                Repeater {
-                    model: SearchController.colorPresets
-                    delegate: Rectangle {
-                        id: swDot
-                        required property var modelData
-                        Layout.fillWidth: true
-                        implicitHeight: 16
-                        radius: 3
-                        color: String(swDot.modelData.hex)
-                        border.width: 1
-                        border.color: swArea.containsMouse ? Theme.textPrimary : Theme.borderSubtle
-
-                        MouseArea {
-                            id: swArea
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: popoverRoot.hintChosen("C=" + String(swDot.modelData.name))
-                        }
+                    MouseArea {
+                        id: swArea
+                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: popoverRoot.hintChosen("C=" + String(swDot.modelData.name))
                     }
+                    MTooltip { visible: swArea.containsMouse; text: String(swDot.modelData.name) }
                 }
             }
         }
@@ -96,24 +99,20 @@ Item {
                     readonly property string hex: hRow.modelData.colorHex ? String(hRow.modelData.colorHex) : ""
 
                     Layout.fillWidth: true
-                    implicitHeight: 26
+                    implicitHeight: 28
                     radius: Theme.radiusSm
                     color: hMouse.containsMouse ? Theme.bgHover : "transparent"
+                    Behavior on color { ColorAnimation { duration: Theme.animMicro } }
 
                     RowLayout {
-                        anchors.fill: parent
-                        anchors.leftMargin: 6
-                        anchors.rightMargin: 6
+                        anchors { fill: parent; leftMargin: 8; rightMargin: 8 }
                         spacing: 8
 
                         Rectangle {
                             visible: hRow.hex.length > 0
-                            implicitWidth: 9
-                            implicitHeight: 9
-                            radius: 5
+                            implicitWidth: 9; implicitHeight: 9; radius: 5
                             color: hRow.hex.length > 0 ? hRow.hex : "transparent"
-                            border.width: 1
-                            border.color: Theme.borderSubtle
+                            border.width: 1; border.color: Theme.borderSubtle
                         }
 
                         MPill {
@@ -133,64 +132,45 @@ Item {
 
                     MouseArea {
                         id: hMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
+                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                         onClicked: popoverRoot.hintChosen(String(hRow.modelData.insertText))
                     }
                 }
             }
         }
 
-        // 插件扩展检索字段快捷入口（来自已启用插件的 contributes.searchFields）
-        ColumnLayout {
-            Layout.fillWidth: true
+        // 插件扩展检索字段
+        Flow {
             visible: PluginController.searchFields.length > 0
-            spacing: 4
+            Layout.fillWidth: true
+            spacing: 5
 
-            Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.borderDivider }
+            Repeater {
+                model: PluginController.searchFields
+                delegate: Rectangle {
+                    id: extSfChip
+                    required property var modelData
+                    readonly property string fk: String(extSfChip.modelData.fieldKey || "")
+                    readonly property string defaultOp: (extSfChip.modelData.valueType === "number") ? "+" : "="
 
-            MText {
-                text: "插件筛选条件"
-                color: Theme.textMuted
-                fontSize: Theme.fontSizeXs
-                fontWeight: Theme.weightRegular
-            }
+                    implicitWidth: extSfLbl.implicitWidth + 14
+                    implicitHeight: 22
+                    radius: 11
+                    color: extSfMouse.containsMouse ? Theme.accentSoft : Theme.bgChip
+                    Behavior on color { ColorAnimation { duration: Theme.animMicro } }
 
-            Flow {
-                Layout.fillWidth: true
-                spacing: 5
+                    MText {
+                        id: extSfLbl
+                        anchors.centerIn: parent
+                        text: extSfChip.fk + extSfChip.defaultOp + " · " + String(extSfChip.modelData.label || "")
+                        color: extSfMouse.containsMouse ? Theme.accentText : Theme.syntaxText
+                        fontSize: Theme.fontSizeXs
+                    }
 
-                Repeater {
-                    model: PluginController.searchFields
-                    delegate: Rectangle {
-                        id: extSfChip
-                        required property var modelData
-                        readonly property string fk: String(extSfChip.modelData.fieldKey || "")
-                        readonly property string defaultOp: (extSfChip.modelData.valueType === "number") ? "+" : "="
-
-                        implicitWidth: extSfLbl.implicitWidth + 12
-                        implicitHeight: 22
-                        radius: Theme.radiusXs
-                        color: extSfMouse.containsMouse ? Theme.accentSoft : Theme.bgChip
-                        border.width: 1
-                        border.color: extSfMouse.containsMouse ? Theme.accentRing : Theme.borderSubtle
-
-                        MText {
-                            id: extSfLbl
-                            anchors.centerIn: parent
-                            text: extSfChip.fk + extSfChip.defaultOp + " · " + String(extSfChip.modelData.label || "")
-                            color: extSfMouse.containsMouse ? Theme.accentText : Theme.syntaxText
-                            fontSize: Theme.fontSizeXs
-                        }
-
-                        MouseArea {
-                            id: extSfMouse
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: popoverRoot.hintChosen(extSfChip.fk + extSfChip.defaultOp)
-                        }
+                    MouseArea {
+                        id: extSfMouse
+                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: popoverRoot.hintChosen(extSfChip.fk + extSfChip.defaultOp)
                     }
                 }
             }
@@ -198,42 +178,33 @@ Item {
 
         Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.borderDivider }
 
-        // 底栏提示：空格提交胶囊 · ?回车视觉搜图 · 框内 Ctrl+V 粘贴图片搜图
+        // 底部快捷动作条（直接用胶囊按钮替代长串说明文案）
         RowLayout {
             Layout.fillWidth: true
             spacing: 6
 
-            MText {
-                Layout.fillWidth: true
-                text: "空格确认 · ?回车视觉搜图 · 框内 Ctrl+V 粘贴图片搜图"
-                color: Theme.textMuted
-                fontSize: Theme.fontSizeXs
-                elideRight: true
-            }
-
             MButton {
                 visible: LibraryController.libraryOpen
-                text: "以图搜图…"
-                compact: true
-                variant: "ghost"
+                text: "以图搜图"
+                compact: true; pill: true; variant: "ghost"
                 onClicked: popoverRoot.requestImageFileSearch()
             }
 
             MButton {
                 visible: LibraryController.libraryOpen
-                text: "粘贴图片搜图"
-                compact: true
-                variant: "ghost"
+                text: "剪贴板搜图"
+                compact: true; pill: true; variant: "ghost"
                 onClicked: popoverRoot.requestClipboardImageSearch()
             }
+
+            Item { Layout.fillWidth: true }
 
             MButton {
                 visible: popoverRoot.fullQuery.trim().length > 0
                     && !/(?:^|\s)[?？]/.test(popoverRoot.fullQuery)
                     && LibraryController.libraryOpen && !LibraryController.readOnly
-                text: "✦ 存为智能文件夹"
-                compact: true
-                variant: "primary"
+                text: "存为智能文件夹"
+                compact: true; pill: true; variant: "primary"
                 onClicked: popoverRoot.saveSmartFolderRequested(popoverRoot.fullQuery)
             }
         }
