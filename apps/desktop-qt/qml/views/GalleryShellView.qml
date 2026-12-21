@@ -8,6 +8,7 @@ import MiaoPic
 
 Item {
     id: galleryRoot
+    clip: true
 
     property real topSafeInset: Theme.galleryTopSafe
     property real bottomSafeInset: Theme.galleryBottomSafe
@@ -256,9 +257,10 @@ Item {
         }
     }
 
-    // 全高穿透滚动虚拟瀑布流视口
+    // 全高穿透滚动虚拟瀑布流视口（交由外层 galleryRoot 统一裁切，左右保留 14px 阴影呼吸区避免首末列卡片投影被裁）
     MasonryViewportItem {
         id: viewport
+        clip: false
         anchors { top: parent.top; bottom: parent.bottom; left: parent.left; right: parent.right; leftMargin: 14; rightMargin: 14 }
         visible: LibraryController.currentAssetCount > 0 || galleryRoot.hasSubfolders
         controller: LibraryController

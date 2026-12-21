@@ -234,28 +234,32 @@ Item {
         return card.stageW < 150 ? "空" : "空文件夹"
     }
 
-    // Layer 0: 固定于画布平面的解析接触底影 + 环境柔影（随卡片悬停抬升真实扩散柔和）
+    // Layer 0: 轻盈克制的解析接触底影 + 环境柔影（充裕 pad 与收敛扩散半径确保静止及悬停均零裁切）
     ShaderEffect {
         id: groundShadow
-        readonly property real shadowPad: 16
-        x: -shadowPad
-        y: card.frontY - shadowPad
-        width: card.stageW + shadowPad * 2
-        height: card.frontH + shadowPad * 2
+        readonly property real shadowPad: 24
+        readonly property real insetX: Math.max(1.5, Math.round(3 * card.s))
+        readonly property real insetTop: Math.round(6 * card.s)
+        readonly property real effW: Math.max(4, card.stageW - insetX * 2)
+        readonly property real effH: Math.max(4, card.frontH - insetTop)
+        x: insetX - shadowPad
+        y: card.frontY + insetTop - shadowPad
+        width: effW + shadowPad * 2
+        height: effH + shadowPad * 2
         z: 0
         visible: card.visible && card.stageW > 10 && card.frontH > 4
-        property real boxWidth: card.stageW
-        property real boxHeight: card.frontH
+        property real boxWidth: effW
+        property real boxHeight: effH
         property real pad: shadowPad
-        property real cornerRadius: card.frontBotRadius
-        property real ambientOffsetY: 3.5 + 4.5 * card.hoverProgress
-        property real ambientBlur: 9.0 + 9.0 * card.hoverProgress
+        property real cornerRadius: Math.max(2, card.frontBotRadius - 1)
+        property real ambientOffsetY: 1.8 + 1.4 * card.hoverProgress
+        property real ambientBlur: 5.0 + 3.0 * card.hoverProgress
         property color contactColor: card.dark
-            ? Qt.rgba(0, 0, 0, 0.34 - 0.10 * card.hoverProgress)
-            : Qt.rgba(0.05, 0.05, 0.08, 0.08 - 0.02 * card.hoverProgress)
+            ? Qt.rgba(0, 0, 0, 0.15 - 0.04 * card.hoverProgress)
+            : Qt.rgba(0.05, 0.05, 0.08, 0.038 - 0.008 * card.hoverProgress)
         property color ambientColor: card.dark
-            ? Qt.rgba(0, 0, 0, 0.34 + 0.18 * card.hoverProgress)
-            : Qt.rgba(0.05, 0.05, 0.08, 0.07 + 0.065 * card.hoverProgress)
+            ? Qt.rgba(0, 0, 0, 0.14 + 0.08 * card.hoverProgress)
+            : Qt.rgba(0.05, 0.05, 0.08, 0.032 + 0.024 * card.hoverProgress)
         fragmentShader: "qrc:/qt/qml/MiaoPic/shaders/glass_shadow.frag.qsb"
     }
 
@@ -273,7 +277,7 @@ Item {
                 yScale: card.pressScale
             },
             Translate {
-                y: -3.0 * card.hoverProgress
+                y: -2.5 * card.hoverProgress
             }
         ]
 

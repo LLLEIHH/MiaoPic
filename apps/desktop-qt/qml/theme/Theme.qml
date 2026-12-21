@@ -56,10 +56,10 @@ QtObject {
     readonly property color borderStrong:     isDark ? "#33FFFFFF" : "#29121218"
     readonly property color highlightTop:     isDark ? "#2EFFFFFF" : "#F2FFFFFF"
     readonly property color highlightBottom:  isDark ? "#0EFFFFFF" : "#38FFFFFF"
-    readonly property color shadowContactColor: isDark ? "#4A000000" : "#0C101018"
-    readonly property color shadowHudColor:   isDark ? "#62000000" : "#14101018"
-    readonly property color shadowCardColor:  isDark ? "#24000000" : "#09101018"
-    readonly property color shadowCardHover:  isDark ? "#4D000000" : "#18101018"
+    readonly property color shadowContactColor: isDark ? "#28000000" : "#07101018"
+    readonly property color shadowHudColor:   isDark ? "#38000000" : "#0B101018"
+    readonly property color shadowCardColor:  isDark ? "#14000000" : "#05101018"
+    readonly property color shadowCardHover:  isDark ? "#26000000" : "#0C101018"
 
     // ═══════════════════════ 4. 四级精密排版对比度层级 ═══════════════════════
     readonly property color textPrimary:      isDark ? "#F5F5F7" : "#121216"

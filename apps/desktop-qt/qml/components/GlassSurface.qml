@@ -15,8 +15,8 @@ Item {
     property bool enableShadow: true
     property bool enableHighlight: true
     property bool enableBackdropBlur: true
-    property real shadowOffsetY: Theme.isDark ? 6.0 : 5.0
-    property real shadowBlur: Theme.isDark ? 16.0 : 13.0
+    property real shadowOffsetY: Theme.isDark ? 4.5 : 3.5
+    property real shadowBlur: Theme.isDark ? 12.0 : 10.0
     property bool liveBackdrop: true
     property int captureEpoch: 0
     property bool throttleActive: false
@@ -123,7 +123,7 @@ Item {
     ShaderEffect {
         id: shadowEffect
         visible: root.enableShadow && root.width > 1 && root.height > 1
-        readonly property real pad: 28.0
+        readonly property real pad: Math.max(28.0, Math.ceil(root.shadowOffsetY + root.shadowBlur * 1.45))
         anchors.fill: parent
         anchors.margins: -pad
         z: -1

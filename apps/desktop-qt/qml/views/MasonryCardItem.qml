@@ -72,14 +72,14 @@ Item {
     onCardHydratingChanged: if (!card.cardHydrating) card.syncLoadLatch()
     onCardFastScrollingChanged: if (!card.cardFastScrolling && card.cacheOnlyLoad && thumbImage.status !== Image.Ready) card.cacheOnlyLoad = false
 
-    // 轻盈柔和环境底影（悬停时丝滑扩散）
+    // 轻盈克制环境底影（悬停时柔和微展，不厚重不越界）
     Rectangle {
         anchors {
             fill: cardSurface
-            topMargin: card.isHovered ? 4 : 1
-            bottomMargin: card.isHovered ? -5 : -2
-            leftMargin: card.isHovered ? -1 : 0
-            rightMargin: card.isHovered ? -1 : 0
+            topMargin: card.isHovered ? 2 : 1
+            bottomMargin: card.isHovered ? -3 : -1
+            leftMargin: 0
+            rightMargin: 0
         }
         radius: Theme.radiusCard + 1
         color: card.isHovered ? Theme.shadowCardHover : Theme.shadowCardColor

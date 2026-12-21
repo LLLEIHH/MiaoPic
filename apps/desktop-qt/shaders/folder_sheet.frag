@@ -31,13 +31,13 @@ void main() {
     float dist = roundedBoxSdf(p, halfCard, rad);
     bool dark = darkMode > 0.5;
 
-    // 1) 单 Pass 解析柔和投影（使前排中心主图真实投下环境阴影到两侧副图与背板）
-    float dShadow = max(roundedBoxSdf(p - vec2(0.0, 2.2), halfCard, rad), 0.0);
-    float dContact = max(roundedBoxSdf(p - vec2(0.0, 0.8), halfCard, rad), 0.0);
+    // 1) 单 Pass 轻柔解析投影（使前排中心主图在两侧副图与背板上形成克制自然的层级纵深）
+    float dShadow = max(roundedBoxSdf(p - vec2(0.0, 1.8), halfCard, rad), 0.0);
+    float dContact = max(roundedBoxSdf(p - vec2(0.0, 0.7), halfCard, rad), 0.0);
     float edgeFade = smoothstep(0.0, 2.5, min(size.x * 0.5 - abs(p.x), size.y * 0.5 - abs(p.y)));
-    float ambShadow = exp(-(dShadow * dShadow) / (2.0 * 3.4 * 3.4)) * (dark ? 0.44 : 0.16);
-    float contactShadow = exp(-(dContact * dContact) / (2.0 * 1.25 * 1.25)) * (dark ? 0.34 : 0.11);
-    float shadowA = clamp((ambShadow + contactShadow) * edgeFade, 0.0, 0.65);
+    float ambShadow = exp(-(dShadow * dShadow) / (2.0 * 2.8 * 2.8)) * (dark ? 0.26 : 0.09);
+    float contactShadow = exp(-(dContact * dContact) / (2.0 * 1.15 * 1.15)) * (dark ? 0.18 : 0.06);
+    float shadowA = clamp((ambShadow + contactShadow) * edgeFade, 0.0, 0.42);
 
     float fillMask = 1.0 - smoothstep(-0.6, 0.6, dist);
     if (fillMask < 0.001) {
