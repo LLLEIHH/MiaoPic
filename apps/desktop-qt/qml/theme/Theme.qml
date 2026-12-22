@@ -48,6 +48,11 @@ QtObject {
     readonly property color glassHeader:      isDark
         ? (windowGlassActive ? "#7A111113" : "#E8111113")
         : (windowGlassActive ? "#85F5F5F7" : "#EBF5F5F7")
+    // 通栏顶栏下方存在文件夹图标/缩略图时的自适应高透着色（浅色纯白 22% / 深色暗黑 22%，避免 50%+ 灰蒙层导致发灰）
+    readonly property color glassHeaderContent: isDark
+        ? (windowGlassActive ? "#38111113" : "#99111113")
+        : (windowGlassActive ? "#38FFFFFF" : "#9EFFFFFF")
+    readonly property real glassHeaderContentBackdropOpacity: windowGlassActive ? 0.36 : 1.0
     readonly property color glassDrawer:      isDark
         ? (windowGlassActive ? "#A3131317" : "#F20C0C0E")
         : (windowGlassActive ? "#ADFAFAFC" : "#F5ECECEF")

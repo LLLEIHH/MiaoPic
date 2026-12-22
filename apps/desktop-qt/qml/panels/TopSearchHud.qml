@@ -137,13 +137,16 @@ Item {
 
     Timer { id: syncTimer; interval: 35; repeat: false; onTriggered: hudRoot.syncHitTestRegions() }
 
-    // 通栏半透明高强磨砂顶栏（画廊图片向上滚入时在背板深度柔焦折射）
+    // 通栏半透明高强磨砂顶栏（底下无内容时维持原着色，滚动出现文件夹/缩略图时逐像素提高透明度、消除闷灰）
     GlassSurface {
         objectName: "topSearchGlass"
         anchors.fill: parent
         backdropSource: hudRoot.backdropSource
         throttleActive: hudRoot.scrollThrottled
         tintColor: Theme.glassHeader
+        adaptiveContentTint: true
+        contentTintColor: Theme.glassHeaderContent
+        contentBackdropOpacity: Theme.glassHeaderContentBackdropOpacity
         borderColor: "transparent"
         cornerRadius: 0
         enableShadow: false

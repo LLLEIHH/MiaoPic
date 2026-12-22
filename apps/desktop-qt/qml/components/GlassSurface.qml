@@ -10,6 +10,9 @@ Item {
 
     property Item backdropSource: null
     property color tintColor: Theme.glassHud
+    property bool adaptiveContentTint: false
+    property color contentTintColor: tintColor
+    property real contentBackdropOpacity: 1.0
     property color borderColor: Theme.borderHud
     property real cornerRadius: Theme.radiusDock
     property bool enableShadow: true
@@ -122,6 +125,15 @@ Item {
     readonly property color effectiveTintColor: (!AppShellController.glassBlurEnabled && root.enableBackdropBlur)
         ? Qt.rgba(root.tintColor.r, root.tintColor.g, root.tintColor.b, Math.max(root.tintColor.a, 0.97))
         : root.tintColor
+    readonly property color effectiveContentTintColor: (!AppShellController.glassBlurEnabled && root.enableBackdropBlur)
+        ? root.effectiveTintColor
+        : root.contentTintColor
+    readonly property bool useAdaptiveCompositor: root.adaptiveContentTint && root.blurActive
+
+    property color animatedTintColor: root.effectiveTintColor
+    Behavior on animatedTintColor { ColorAnimation { duration: Theme.animNormal } }
+    property color animatedContentTintColor: root.effectiveContentTintColor
+    Behavior on animatedContentTintColor { ColorAnimation { duration: Theme.animNormal } }
 
     // 1. 解析式纯外部双层 SDF 阴影（零离屏 FBO、零动态宽度偏移伪影、绝不污染玻璃内部底色）
     ShaderEffect {
@@ -192,6 +204,7 @@ Item {
                     }
 
                     MultiEffect {
+                        id: blurEffect
                         anchors.fill: parent
                         source: backdropCapture
                         autoPaddingEnabled: false
@@ -205,18 +218,54 @@ Item {
                         maskThresholdMin: 0.5
                         maskSpreadAtMin: 0.5
                     }
+
+                    // 内容感知自适应合成管线：仅在 adaptiveContentTint 开启时实例化，逐像素按模糊内容覆盖率提升透明度
+                    Loader {
+                        anchors.fill: parent
+                        active: root.adaptiveContentTint
+                        sourceComponent: Component {
+                            Item {
+                                anchors.fill: parent
+
+                                ShaderEffectSource {
+                                    id: adaptiveBlurSource
+                                    anchors.fill: parent
+                                    sourceItem: blurEffect
+                                    hideSource: true
+                                    live: true
+                                    smooth: true
+                                    textureSize: Qt.size(Math.max(1, Math.round(root.width * 0.5)), Math.max(1, Math.round(root.height * 0.5)))
+                                    visible: false
+                                }
+
+                                ShaderEffect {
+                                    anchors.fill: parent
+                                    visible: root.width > 1 && root.height > 1
+
+                                    readonly property var blurSource: adaptiveBlurSource
+                                    readonly property real itemWidth: root.width
+                                    readonly property real itemHeight: root.height
+                                    readonly property real cornerRadius: root.cornerRadius
+                                    readonly property real contentBackdropOpacity: root.contentBackdropOpacity
+                                    readonly property color emptyTintColor: root.animatedTintColor
+                                    readonly property color contentTintColor: root.animatedContentTintColor
+
+                                    fragmentShader: "qrc:/qt/qml/MiaoPic/shaders/glass_adaptive_tint.frag.qsb"
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        // 单层纯净玻璃着色底（无双重叠底发白，丝滑双主题过渡）
+        // 单层纯净玻璃着色底（无双重叠底发白，丝滑双主题过渡；启用自适应合成管线时由着色器单 Pass 完成）
         Rectangle {
+            visible: !root.useAdaptiveCompositor
             anchors.fill: parent
             radius: root.cornerRadius
-            color: root.effectiveTintColor
+            color: root.animatedTintColor
             antialiasing: true
-
-            Behavior on color { ColorAnimation { duration: Theme.animNormal } }
         }
 
         // 连续圆角 1px 细腻外描边 + 顶部弧形镜面内高光（完全贴合圆角路径，无生硬直白条出头）

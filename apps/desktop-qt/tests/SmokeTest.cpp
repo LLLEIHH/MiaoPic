@@ -460,12 +460,24 @@ int main(int argc, char* argv[]) {
                                             }
                                             return ok;
                                         };
+                                        const bool topAdaptiveOk =
+                                            topGlass != nullptr &&
+                                            topGlass->property("adaptiveContentTint").toBool() &&
+                                            topGlass->property("contentTintColor")
+                                                    .value<QColor>()
+                                                    .alphaF() <
+                                                topGlass->property("tintColor")
+                                                    .value<QColor>()
+                                                    .alphaF();
                                         const bool chromeGlassOk =
                                             checkChromeBlur(topGlass, "topSearchGlass") &&
-                                            checkChromeBlur(dockGlass, "bottomDockGlass");
+                                            checkChromeBlur(dockGlass, "bottomDockGlass") &&
+                                            topAdaptiveOk;
                                         qInfo().noquote()
-                                            << QStringLiteral("[Smoke Glass] chromeGlassOk=%1")
-                                                   .arg(chromeGlassOk ? 1 : 0);
+                                            << QStringLiteral(
+                                                   "[Smoke Glass] chromeGlassOk=%1 topAdaptiveOk=%2")
+                                                   .arg(chromeGlassOk ? 1 : 0)
+                                                   .arg(topAdaptiveOk ? 1 : 0);
                                         QCoreApplication::exit(
                                             (menuIconsOk && chromeGlassOk) ? 0 : 14);
                                     };

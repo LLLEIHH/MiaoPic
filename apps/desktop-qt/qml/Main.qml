@@ -357,49 +357,64 @@ Window {
                     Behavior on color { ColorAnimation { duration: Theme.animNormal } }
                 }
 
+                // 外层裁切视口从顶栏底边起绘，避免未模糊的原始文件夹/缩略图在顶栏背后穿透重影或锁死为 100% 不透明，
+                // 内部 stageBackdrop 维持全高供 TopSearchHud 的 GlassSurface 完整抓拍 y=0..52 区域做自适应柔焦合成
                 Item {
-                    id: stageBackdrop
-                    anchors.fill: parent
+                    id: stageClipViewport
+                    anchors {
+                        left: parent.left; right: parent.right; bottom: parent.bottom
+                        top: parent.top
+                        topMargin: topSearchHud.visible ? topSearchHud.height : 0
+                    }
+                    clip: true
 
-                    StackLayout {
-                        id: stageContent
-                        anchors { top: parent.top; bottom: parent.bottom; left: parent.left; right: parent.right; rightMargin: canvasArea.inspectorReservedWidth }
-                        currentIndex: root.currentPageIndex
+                    Item {
+                        id: stageBackdrop
+                        x: 0
+                        y: topSearchHud.visible ? -topSearchHud.height : 0
+                        width: canvasArea.width
+                        height: canvasArea.height
 
-                        GalleryShellView {
-                            id: galleryView
-                            objectName: "galleryView"
-                            galleryPaused: lightbox.open || modalsHost.compareOpen
-                            transitionFrozen: canvasArea.hudScrollThrottled
-                            inspectorTransitionProgress: canvasArea.inspectorTransitionProgress
-                            onSelectedCountChanged: if (selectedCount > 0) root.lastFocusScope = "gallery"
-                            topSafeInset: Theme.galleryTopSafe
-                                + (AppShellController.filterBarOpen ? 50 : 0)
-                                + (AppShellController.hueExplorerOpen ? 46 : 0)
-                            bottomSafeInset: Theme.galleryBottomSafe
-                            onOpenImportModal: modalsHost.importModalOpen = true
-                            onOpenPerformanceSettings: modalsHost.openPreferences("performance")
-                            onRequestSaveSmartFolder: (q) => modalsHost.openFolderAction("createSmartFolder", "", "", q)
-                            onRequestClearSearch: topSearchHud.clearOmniBar()
-                            onRequestOpenLightbox: (idx) => lightbox.openAt(idx)
-                            onRequestContextAction: (act, payload) => root.handleGalleryContextAction(act, payload)
-                        }
+                        StackLayout {
+                            id: stageContent
+                            anchors { top: parent.top; bottom: parent.bottom; left: parent.left; right: parent.right; rightMargin: canvasArea.inspectorReservedWidth }
+                            currentIndex: root.currentPageIndex
 
-                        Loader {
-                            id: boardLoader
-                            active: !AppShellController.boardDetached && (root.boardLoaderWarm || root.currentPageIndex === 1)
-                            sourceComponent: Component {
-                                BoardView {
-                                    topHudOffset: Theme.topHudHeight + 12
-                                    inDetachedWindow: false
-                                    viewDpr: AppShellController.windowDpr
-                                    spaceHeld: root.boardSpaceHeld
-                                    onCanvasPanningChanged: if (canvasPanning && root.boardSpaceHeld) root.boardSpacePanned = true
-                                    onRequestDetachWindow: root.openBoardDetached(BoardController.boardId)
-                                    onRequestOpenLightboxAsset: (aid, meta) => lightbox.openAssetFromBoard(aid, meta)
-                                    onRequestLocateInLibrary: (aid) => LibraryController.locateAssetInLibrary(aid)
-                                    onRequestCompareAssets: (ids) => modalsHost.openCompare(ids)
-                                    onRequestRelocateOffline: modalsHost.openRelocateOffline()
+                            GalleryShellView {
+                                id: galleryView
+                                objectName: "galleryView"
+                                galleryPaused: lightbox.open || modalsHost.compareOpen
+                                transitionFrozen: canvasArea.hudScrollThrottled
+                                inspectorTransitionProgress: canvasArea.inspectorTransitionProgress
+                                onSelectedCountChanged: if (selectedCount > 0) root.lastFocusScope = "gallery"
+                                topSafeInset: Theme.galleryTopSafe
+                                    + (AppShellController.filterBarOpen ? 50 : 0)
+                                    + (AppShellController.hueExplorerOpen ? 46 : 0)
+                                bottomSafeInset: Theme.galleryBottomSafe
+                                onOpenImportModal: modalsHost.importModalOpen = true
+                                onOpenPerformanceSettings: modalsHost.openPreferences("performance")
+                                onRequestSaveSmartFolder: (q) => modalsHost.openFolderAction("createSmartFolder", "", "", q)
+                                onRequestClearSearch: topSearchHud.clearOmniBar()
+                                onRequestOpenLightbox: (idx) => lightbox.openAt(idx)
+                                onRequestContextAction: (act, payload) => root.handleGalleryContextAction(act, payload)
+                            }
+
+                            Loader {
+                                id: boardLoader
+                                active: !AppShellController.boardDetached && (root.boardLoaderWarm || root.currentPageIndex === 1)
+                                sourceComponent: Component {
+                                    BoardView {
+                                        topHudOffset: Theme.topHudHeight + 12
+                                        inDetachedWindow: false
+                                        viewDpr: AppShellController.windowDpr
+                                        spaceHeld: root.boardSpaceHeld
+                                        onCanvasPanningChanged: if (canvasPanning && root.boardSpaceHeld) root.boardSpacePanned = true
+                                        onRequestDetachWindow: root.openBoardDetached(BoardController.boardId)
+                                        onRequestOpenLightboxAsset: (aid, meta) => lightbox.openAssetFromBoard(aid, meta)
+                                        onRequestLocateInLibrary: (aid) => LibraryController.locateAssetInLibrary(aid)
+                                        onRequestCompareAssets: (ids) => modalsHost.openCompare(ids)
+                                        onRequestRelocateOffline: modalsHost.openRelocateOffline()
+                                    }
                                 }
                             }
                         }
