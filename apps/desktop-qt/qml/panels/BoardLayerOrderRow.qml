@@ -13,6 +13,7 @@ BoardMenuIconBar {
     readonly property string upKeyHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardLayerUp)
 
     label: "排列层级"
+    leadingIconName: "layers"
     shortcutHint: layerRow.downKeyHint + " / " + layerRow.upKeyHint
     buttons: [
         { op: "front", icon: "layer-top",    tip: "置顶" },

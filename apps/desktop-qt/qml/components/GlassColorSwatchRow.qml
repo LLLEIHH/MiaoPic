@@ -9,6 +9,8 @@ Item {
     id: swatchRoot
 
     property string label: "颜色"
+    property string leadingIconName: ""
+    property int leadingIconSize: 14
     property string currentColor: ""
     property string defaultSeedHex: "#3B82F6"
     property var swatches: []
@@ -55,7 +57,16 @@ Item {
 
         RowLayout {
             Layout.fillWidth: true
-            spacing: 6
+            spacing: swatchRoot.leadingIconName.length > 0 ? 7 : 6
+
+            MIcon {
+                visible: swatchRoot.leadingIconName.length > 0
+                Layout.preferredWidth: swatchRoot.leadingIconSize
+                Layout.preferredHeight: swatchRoot.leadingIconSize
+                name: swatchRoot.leadingIconName
+                size: swatchRoot.leadingIconSize
+                color: swatchRoot.writable ? Theme.textSecondary : Theme.textMuted
+            }
 
             MText { text: swatchRoot.label; color: swatchRoot.writable ? Theme.textSecondary : Theme.textMuted; fontSize: Theme.fontSizeXs }
             Item { Layout.fillWidth: true }

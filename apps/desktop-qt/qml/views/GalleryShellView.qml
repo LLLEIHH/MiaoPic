@@ -474,14 +474,14 @@ Item {
 
         MContextMenuItem { enabled: false; text: subfolderCtxMenu.targetFolderName }
         MContextSeparator {}
-        MContextMenuItem { text: "打开"; onTriggered: galleryRoot.openSubfolderById(subfolderCtxMenu.targetFolderId) }
-        MContextMenuItem { enabled: subfolderCtxMenu.canWrite; text: "新建子文件夹"; onTriggered: if (subfolderCtxMenu.targetFolderId.length > 0) galleryRoot.requestContextAction("createSubfolder", subfolderCtxMenu.targetFolderId) }
-        MContextMenuItem { enabled: subfolderCtxMenu.canWrite; text: "重命名"; onTriggered: if (subfolderCtxMenu.targetFolderId.length > 0) galleryRoot.requestContextAction("renameSubfolder", { id: subfolderCtxMenu.targetFolderId, name: subfolderCtxMenu.targetFolderName }) }
+        MContextMenuItem { leadingIconName: "folder-open"; text: "打开"; onTriggered: galleryRoot.openSubfolderById(subfolderCtxMenu.targetFolderId) }
+        MContextMenuItem { enabled: subfolderCtxMenu.canWrite; leadingIconName: "folder-plus"; text: "新建子文件夹"; onTriggered: if (subfolderCtxMenu.targetFolderId.length > 0) galleryRoot.requestContextAction("createSubfolder", subfolderCtxMenu.targetFolderId) }
+        MContextMenuItem { enabled: subfolderCtxMenu.canWrite; leadingIconName: "edit"; text: "重命名"; onTriggered: if (subfolderCtxMenu.targetFolderId.length > 0) galleryRoot.requestContextAction("renameSubfolder", { id: subfolderCtxMenu.targetFolderId, name: subfolderCtxMenu.targetFolderName }) }
         MContextMenuItem {
-            enabled: LibraryController.libraryOpen; text: "导出文件夹…"
+            enabled: LibraryController.libraryOpen; leadingIconName: "export"; text: "导出文件夹…"
             onTriggered: if (subfolderCtxMenu.targetFolderId.length > 0) { subfolderExportDirDialog.targetFolderId = subfolderCtxMenu.targetFolderId; subfolderExportDirDialog.targetFolderName = subfolderCtxMenu.targetFolderName; subfolderExportDirDialog.open() }
         }
-        MContextMenuItem { danger: true; enabled: subfolderCtxMenu.canWrite; text: "解散文件夹"; onTriggered: if (subfolderCtxMenu.targetFolderId.length > 0) OrganizeController.requestDissolveFolder(subfolderCtxMenu.targetFolderId) }
+        MContextMenuItem { danger: true; enabled: subfolderCtxMenu.canWrite; leadingIconName: "ungroup"; text: "解散文件夹"; onTriggered: if (subfolderCtxMenu.targetFolderId.length > 0) OrganizeController.requestDissolveFolder(subfolderCtxMenu.targetFolderId) }
         MContextSeparator {}
         FolderColorMenuRow {
             writable: subfolderCtxMenu.canWrite; currentColor: subfolderCtxMenu.targetFolderColor
@@ -493,7 +493,7 @@ Item {
             }
         }
         MContextSeparator {}
-        MContextMenuItem { enabled: subfolderCtxMenu.canWrite; text: "删除文件夹(保留素材)"; onTriggered: if (subfolderCtxMenu.targetFolderId.length > 0) OrganizeController.deleteFolder(subfolderCtxMenu.targetFolderId) }
+        MContextMenuItem { enabled: subfolderCtxMenu.canWrite; leadingIconName: "trash"; text: "删除文件夹(保留素材)"; onTriggered: if (subfolderCtxMenu.targetFolderId.length > 0) OrganizeController.deleteFolder(subfolderCtxMenu.targetFolderId) }
         MContextMenuItem { danger: true; enabled: subfolderCtxMenu.canWrite; text: "删除文件夹(删除素材)"; onTriggered: if (subfolderCtxMenu.targetFolderId.length > 0) OrganizeController.requestDeleteFolderWithAssets(subfolderCtxMenu.targetFolderId) }
     }
 

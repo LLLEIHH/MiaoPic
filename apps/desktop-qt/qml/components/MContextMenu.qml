@@ -10,6 +10,8 @@ Menu {
 
     property bool menuVisible: true
     property bool autoFitWidth: false
+    property string leadingIconName: ""
+    property bool reserveLeadingIconSpace: true
     property Item backdropSource: null
     property Item autoBackdropSource: null
     property int glassEpoch: 0
@@ -182,6 +184,9 @@ Menu {
 
     delegate: MContextMenuItem {
         id: subItemDel
+        readonly property MContextMenu childMenu: subItemDel.subMenu as MContextMenu
+        leadingIconName: subItemDel.childMenu ? subItemDel.childMenu.leadingIconName : ""
+        reserveLeadingIconSpace: menuRoot.reserveLeadingIconSpace
         visible: subItemDel.subMenu !== null ? (subItemDel.subMenu.objectName !== "hiddenSubMenu") : true
         implicitWidth: menuRoot.autoFitWidth
             ? subItemDel.naturalWidth

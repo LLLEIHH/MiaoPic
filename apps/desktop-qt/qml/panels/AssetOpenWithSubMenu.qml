@@ -10,13 +10,17 @@ MContextMenu {
     signal requestPickEditor(string assetId)
 
     title: "打开方式"
+    leadingIconName: "external"
+    autoFitWidth: true
     implicitWidth: 224
 
     Instantiator {
         model: AssetContextController.externalEditors
         delegate: MContextMenuItem {
             id: edItem
+            required property int index
             required property var modelData
+            leadingIconName: edItem.index === 0 ? "external" : ""
             text: String(edItem.modelData.name)
             onTriggered: AssetContextController.openWithEditor(openWithMenu.primaryId, String(edItem.modelData.path))
         }
@@ -27,6 +31,7 @@ MContextMenu {
     MContextSeparator { visible: AssetContextController.externalEditors.length > 0 }
 
     MContextMenuItem {
+        leadingIconName: "external"
         text: "默认应用"
         onTriggered: TransferController.openWithDefaultApp(openWithMenu.primaryId)
     }
@@ -35,6 +40,7 @@ MContextMenu {
         onTriggered: AssetContextController.openWithSystemPicker(openWithMenu.primaryId)
     }
     MContextMenuItem {
+        leadingIconName: "plus"
         text: "添加外部编辑器..."
         onTriggered: openWithMenu.requestPickEditor(openWithMenu.primaryId)
     }

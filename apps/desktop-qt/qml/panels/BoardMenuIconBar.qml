@@ -9,6 +9,9 @@ Item {
     id: barRoot
 
     property string label: ""
+    property string leadingIconName: ""
+    property int leadingIconSize: 14
+    property bool reserveLeadingIconSpace: true
     property string shortcutHint: ""
     property var buttons: [] // [{ op, icon, tip, enabled? }]
     property bool barEnabled: true
@@ -27,7 +30,21 @@ Item {
             leftMargin: 11
             rightMargin: 8
         }
-        spacing: 4
+        spacing: 0
+
+        Item {
+            visible: barRoot.reserveLeadingIconSpace || barRoot.leadingIconName.length > 0
+            Layout.preferredWidth: barRoot.leadingIconSize + 7
+            Layout.preferredHeight: barRoot.leadingIconSize
+
+            MIcon {
+                visible: barRoot.leadingIconName.length > 0
+                anchors { left: parent.left; verticalCenter: parent.verticalCenter }
+                name: barRoot.leadingIconName
+                size: barRoot.leadingIconSize
+                color: barRoot.barEnabled ? Theme.textSecondary : Theme.textMuted
+            }
+        }
 
         MText {
             text: barRoot.label
@@ -38,6 +55,7 @@ Item {
 
         MText {
             visible: barRoot.shortcutHint.length > 0
+            Layout.leftMargin: 5
             text: barRoot.shortcutHint
             color: Theme.textMuted
             fontSize: Theme.fontSizeXs

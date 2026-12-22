@@ -12,8 +12,9 @@ MContextMenu {
     property bool inFolderView: false
 
     title: "分组"
+    leadingIconName: "folder"
     autoFitWidth: true
-    implicitWidth: 168
+    implicitWidth: 184
 
     // 三级文件夹选择器：顶部实时搜索框 + 默认仅展示最近查看过的最多 10 个文件夹
     component FolderAssignSubMenu: MContextMenu {
@@ -171,12 +172,13 @@ MContextMenu {
         }
     }
 
-    FolderAssignSubMenu { title: "添加到文件夹"; assignMode: "add" }
+    FolderAssignSubMenu { title: "添加到文件夹"; leadingIconName: "folder-plus"; assignMode: "add" }
     FolderAssignSubMenu { title: "移动到文件夹"; assignMode: "replace" }
 
     MContextSeparator { visible: folderMenu.inFolderView }
     MContextMenuItem {
         visible: folderMenu.inFolderView
+        leadingIconName: "folder-minus"
         text: "从当前文件夹移除"
         onTriggered: OrganizeController.assignFolders(folderMenu.targetAssetIds, [LibraryController.activeFolderId], "remove")
     }

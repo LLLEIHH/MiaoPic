@@ -9,6 +9,9 @@ Item {
     id: swatchRoot
 
     property string label: "便签底色"
+    property string leadingIconName: "palette"
+    property int leadingIconSize: 14
+    property bool reserveLeadingIconSpace: true
     property string currentColor: ""
     property bool barEnabled: true
     property bool showReset: false
@@ -37,7 +40,21 @@ Item {
             leftMargin: 11
             rightMargin: 10
         }
-        spacing: 4
+        spacing: 0
+
+        Item {
+            visible: swatchRoot.reserveLeadingIconSpace || swatchRoot.leadingIconName.length > 0
+            Layout.preferredWidth: swatchRoot.leadingIconSize + 7
+            Layout.preferredHeight: swatchRoot.leadingIconSize
+
+            MIcon {
+                visible: swatchRoot.leadingIconName.length > 0
+                anchors { left: parent.left; verticalCenter: parent.verticalCenter }
+                name: swatchRoot.leadingIconName
+                size: swatchRoot.leadingIconSize
+                color: swatchRoot.barEnabled ? Theme.textSecondary : Theme.textMuted
+            }
+        }
 
         MText {
             text: swatchRoot.label

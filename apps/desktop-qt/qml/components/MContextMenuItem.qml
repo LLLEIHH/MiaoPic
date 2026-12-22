@@ -9,12 +9,21 @@ MenuItem {
 
     property bool danger: false
     property bool accent: false
+    property bool checkedIndicator: false
     property string shortcutHint: ""
     property string leadingIconName: ""
     property int leadingIconSize: 14
-    readonly property real leadingOffset: itemDel.leadingIconName.length > 0 ? (itemDel.leadingIconSize + 7) : 0
+    property bool reserveLeadingIconSpace: {
+        const parentMenu = itemDel.menu as MContextMenu
+        return parentMenu ? parentMenu.reserveLeadingIconSpace : (itemDel.leadingIconName.length > 0)
+    }
+    readonly property real leadingOffset: (itemDel.reserveLeadingIconSpace || itemDel.leadingIconName.length > 0)
+        ? (itemDel.leadingIconSize + 7)
+        : 0
+    readonly property bool showCheckedMark: itemDel.checkedIndicator && itemDel.subMenu === null
     readonly property real naturalWidth: Math.ceil(
         11 + itemDel.leadingOffset + labelText.implicitWidth
+        + (itemDel.showCheckedMark ? 20 : 0)
         + (hintText.visible ? (16 + hintText.implicitWidth) : 0)
         + (itemDel.subMenu !== null ? 34 : 12)
     )
@@ -91,8 +100,8 @@ MenuItem {
             id: labelText
             anchors.left: parent.left
             anchors.leftMargin: 11 + itemDel.leadingOffset
-            anchors.right: hintText.visible ? hintText.left : parent.right
-            anchors.rightMargin: itemDel.subMenu !== null ? 30 : 11
+            anchors.right: checkMarkLoader.active ? checkMarkLoader.left : (hintText.visible ? hintText.left : parent.right)
+            anchors.rightMargin: itemDel.subMenu !== null ? 30 : (checkMarkLoader.active || hintText.visible ? 8 : 11)
             anchors.verticalCenter: parent.verticalCenter
             text: itemDel.text
             color: {
@@ -104,6 +113,19 @@ MenuItem {
             fontSize: Theme.fontSizeMd
             fontWeight: itemDel.accent ? Theme.weightEmphasis : Theme.weightRegular
             elideRight: true
+        }
+
+        Loader {
+            id: checkMarkLoader
+            active: itemDel.showCheckedMark
+            anchors.right: hintText.visible ? hintText.left : parent.right
+            anchors.rightMargin: hintText.visible ? 8 : 11
+            anchors.verticalCenter: parent.verticalCenter
+            sourceComponent: MIcon {
+                name: "check"
+                size: 12
+                color: itemDel.enabled ? Theme.accentText : Theme.textMuted
+            }
         }
 
         MText {

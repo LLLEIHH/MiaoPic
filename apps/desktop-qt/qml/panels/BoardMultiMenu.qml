@@ -21,18 +21,20 @@ MContextMenu {
     signal requestCompare(var assetIds)
     signal requestExportCollage(var nodeIds)
 
-    implicitWidth: 264
+    implicitWidth: 272
 
     // ═══ 一、规格化与自动排版 ═══
     MContextMenu {
         id: normSub
         title: "规格化"
+        leadingIconName: "maximize"
         menuVisible: multiMenu.isPureImages
         enabled: multiMenu.canWrite
         autoFitWidth: true
         implicitWidth: 196
 
         MContextMenuItem {
+            leadingIconName: "maximize"
             text: "统一宽度"
             onTriggered: BoardController.normalizeSelected("same_width", 0)
         }
@@ -52,11 +54,13 @@ MContextMenu {
     MContextMenu {
         id: arrangeSub
         title: "自动排列"
+        leadingIconName: "masonry"
         enabled: multiMenu.canWrite
         autoFitWidth: true
         implicitWidth: 196
 
         MContextMenuItem {
+            leadingIconName: "masonry"
             text: "紧凑拼贴"
             shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardAutoArrangeCompact)
             onTriggered: BoardController.autoArrangeSelected("compact", 12)
@@ -79,8 +83,9 @@ MContextMenu {
 
     // ═══ 二、跨小画板对齐与分布（行内图标栏） ═══
     BoardMenuIconBar {
-        menuInnerWidth: multiMenu.implicitWidth - 8
+        menuInnerWidth: multiMenu.implicitWidth - 10
         label: "对齐"
+        leadingIconName: "align-left"
         barEnabled: multiMenu.canWrite && multiMenu.selCount >= 2
         buttons: [
             { op: "left", icon: "align-left", tip: "左对齐" },
@@ -96,8 +101,9 @@ MContextMenu {
         }
     }
     BoardMenuIconBar {
-        menuInnerWidth: multiMenu.implicitWidth - 8
+        menuInnerWidth: multiMenu.implicitWidth - 10
         label: "分布"
+        leadingIconName: "distribute-h"
         barEnabled: multiMenu.canWrite && multiMenu.canDistribute
         buttons: [
             { op: "distributeH", icon: "distribute-h", tip: "水平等距（≥3项）" },
@@ -114,6 +120,7 @@ MContextMenu {
     // ═══ 三、分组与层级 ═══
     MContextMenuItem {
         enabled: multiMenu.canWrite
+        leadingIconName: "board"
         text: "编组为小画板"
         shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardWrapFrame)
         onTriggered: BoardController.wrapSelectedInFrame("小画板", 24.0)
@@ -125,12 +132,13 @@ MContextMenu {
         onTriggered: BoardController.detachSelectedFromFrame()
     }
     BoardLayerOrderRow {
-        menuInnerWidth: multiMenu.implicitWidth - 8
+        menuInnerWidth: multiMenu.implicitWidth - 10
         barEnabled: multiMenu.canWrite
         onMenuCloseRequested: multiMenu.close()
     }
     MContextMenuItem {
         enabled: multiMenu.canWrite
+        leadingIconName: multiMenu.anyUnlocked ? "lock" : "unlock"
         text: multiMenu.anyUnlocked ? "批量锁定" : "批量解锁"
         shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqBoardToggleLock)
         onTriggered: BoardController.toggleLockSelected()
@@ -142,16 +150,19 @@ MContextMenu {
     MContextMenuItem {
         visible: multiMenu.isPureImages
         enabled: multiMenu.imageAssetIds.length >= 2
+        leadingIconName: "eye"
         text: "对比图片 (" + Math.min(4, multiMenu.imageAssetIds.length) + " 张)"
         onTriggered: multiMenu.requestCompare(multiMenu.imageAssetIds)
     }
     MContextMenuItem {
+        leadingIconName: "export"
         text: "导出为拼图..."
         onTriggered: multiMenu.requestExportCollage(multiMenu.selectedIds)
     }
     MContextMenuItem {
         danger: true
         enabled: multiMenu.canWrite
+        leadingIconName: "trash"
         text: "全部移出白板"
         shortcutHint: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqDelete)
         onTriggered: BoardController.deleteSelectedNodes()

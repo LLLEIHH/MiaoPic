@@ -281,6 +281,7 @@ ColumnLayout {
         MContextMenuItem {
             objectName: "ctxCreateSiblingFolderItem"
             enabled: folderContextMenu.canWrite
+            leadingIconName: "folder-plus"
             text: folderContextMenu.isOnFolder ? "新建同级文件夹" : "新建文件夹"
             onTriggered: treeRoot.scheduleMenuAction("createFolder", folderContextMenu.isOnFolder ? folderContextMenu.targetParentFolderId : "", folderContextMenu.targetFolderName)
         }
@@ -293,6 +294,7 @@ ColumnLayout {
         MContextMenuItem {
             objectName: "ctxDissolveFolderItem"
             visible: folderContextMenu.isOnFolder; danger: true; enabled: folderContextMenu.canWrite
+            leadingIconName: "ungroup"
             text: "解散文件夹"
             onTriggered: treeRoot.scheduleMenuAction("dissolveFolder", folderContextMenu.targetFolderId, folderContextMenu.targetFolderName)
         }
@@ -300,24 +302,28 @@ ColumnLayout {
         MContextMenuItem {
             objectName: "ctxImportFolderItem"
             visible: !folderContextMenu.isOnFolder; enabled: folderContextMenu.canWrite && !ImportController.importing
+            leadingIconName: "import"
             text: "导入文件夹"
             onTriggered: treeRoot.scheduleMenuAction("importFolder", "", "")
         }
         MContextMenuItem {
             objectName: "ctxImportFilesItem"
             enabled: folderContextMenu.canWrite && !ImportController.importing
+            leadingIconName: folderContextMenu.isOnFolder ? "import" : ""
             text: "导入素材图"
             onTriggered: treeRoot.scheduleMenuAction("importFiles", folderContextMenu.targetFolderId, folderContextMenu.targetFolderName)
         }
         MContextMenuItem {
             objectName: "ctxExportFolderItem"
             visible: folderContextMenu.isOnFolder; enabled: LibraryController.libraryOpen
+            leadingIconName: "export"
             text: "导出文件夹..."
             onTriggered: treeRoot.scheduleMenuAction("exportFolder", folderContextMenu.targetFolderId, folderContextMenu.targetFolderName)
         }
         MContextMenuItem {
             objectName: "ctxRenameFolderItem"
             visible: folderContextMenu.isOnFolder; enabled: folderContextMenu.canWrite
+            leadingIconName: "edit"
             text: "重命名"
             onTriggered: treeRoot.scheduleMenuAction("renameFolder", folderContextMenu.targetFolderId, folderContextMenu.targetFolderName)
         }
@@ -337,6 +343,7 @@ ColumnLayout {
         MContextMenuItem {
             objectName: "ctxDeleteFolderKeepItem"
             visible: folderContextMenu.isOnFolder; enabled: folderContextMenu.canWrite
+            leadingIconName: "trash"
             text: "删除文件夹(保留素材)"
             onTriggered: OrganizeController.deleteFolder(folderContextMenu.targetFolderId)
         }

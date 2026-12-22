@@ -71,6 +71,12 @@ Item {
         case "folder-open":
             return "<path d='M3 6A2 2 0 0 1 5 4H9.5L11.5 7H19A1.5 1.5 0 0 1 20.5 8.5V10H5.5L3 18Z' " + s + "/>"
                 + "<path d='M3 18L5.5 10H21L18.8 18.5A1.8 1.8 0 0 1 17 20H4.8A1.8 1.8 0 0 1 3 18Z' " + s + "/>"
+        case "folder-plus":
+            return "<path d='M3 6A2 2 0 0 1 5 4H9.5L11.5 7H19A2 2 0 0 1 21 9V18A2 2 0 0 1 19 20H5A2 2 0 0 1 3 18Z' " + s + "/>"
+                + "<path d='M12 11V16M9.5 13.5H14.5' " + s + "/>"
+        case "folder-minus":
+            return "<path d='M3 6A2 2 0 0 1 5 4H9.5L11.5 7H19A2 2 0 0 1 21 9V18A2 2 0 0 1 19 20H5A2 2 0 0 1 3 18Z' " + s + "/>"
+                + "<path d='M9.5 13.5H14.5' " + s + "/>"
         case "chevron-left":
             return "<path d='M15 6L9 12L15 18' " + s + "/>"
         case "chevron-right":
@@ -323,6 +329,30 @@ Item {
         case "redo":
             return "<path d='M15 5L19 9L15 13' " + s + "/>"
                 + "<path d='M19 9H9A5 5 0 0 0 9 19H14' " + s + "/>"
+        case "zap":
+            return "<path d='M13 3L4.5 13.5H12L11 21L19.5 10.5H12Z' " + s + "/>"
+        case "more-horizontal":
+            return "<circle cx='6' cy='12' r='1.5' fill='" + col + "'/>"
+                + "<circle cx='12' cy='12' r='1.5' fill='" + col + "'/>"
+                + "<circle cx='18' cy='12' r='1.5' fill='" + col + "'/>"
+        case "clipboard":
+            return "<rect x='8' y='3' width='8' height='4' rx='1' " + s + "/>"
+                + "<path d='M16 5H18A2 2 0 0 1 20 7V19A2 2 0 0 1 18 21H6A2 2 0 0 1 4 19V7A2 2 0 0 1 6 5H8' " + s + "/>"
+        case "type":
+            return "<path d='M5 6V5H19V6' " + s + "/>"
+                + "<path d='M12 5V19' " + s + "/>"
+                + "<path d='M9 19H15' " + s + "/>"
+        case "ungroup":
+            return "<rect x='4' y='4' width='7' height='7' rx='1.5' " + s + "/>"
+                + "<rect x='13' y='13' width='7' height='7' rx='1.5' " + s + "/>"
+                + "<path d='M14 5H18A1 1 0 0 1 19 6V10M10 19H6A1 1 0 0 1 5 18V14' " + s + "/>"
+        case "locate":
+            return "<circle cx='12' cy='12' r='6.5' " + s + "/>"
+                + "<circle cx='12' cy='12' r='1.8' fill='" + col + "'/>"
+                + "<path d='M12 3V5.5M12 18.5V21M3 12H5.5M18.5 12H21' " + s + "/>"
+        case "select-all":
+            return "<path d='M4 8V5A1 1 0 0 1 5 4H8M16 4H19A1 1 0 0 1 20 5V8M20 16V19A1 1 0 0 1 19 20H16M8 20H5A1 1 0 0 1 4 19V16' " + s + "/>"
+                + "<rect x='8' y='8' width='8' height='8' rx='1' " + s + "/>"
         default:
             return ""
         }

@@ -199,7 +199,8 @@ ColumnLayout {
         id: boardRowMenu
         property string targetBoardId: ""
         property string targetBoardName: ""
-        implicitWidth: 188
+        autoFitWidth: true
+        implicitWidth: 196
 
         MContextMenuItem {
             leadingIconName: "board-item"
@@ -207,7 +208,6 @@ ColumnLayout {
             onTriggered: if (boardRowMenu.targetBoardId.length > 0) boardPanel.requestOpenBoardEmbedded(boardRowMenu.targetBoardId)
         }
         MContextMenuItem {
-            leadingIconName: "external"
             text: "独立窗口打开"
             onTriggered: if (boardRowMenu.targetBoardId.length > 0) boardPanel.requestOpenBoardDetached(boardRowMenu.targetBoardId)
         }
