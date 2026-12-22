@@ -31,6 +31,7 @@ public:
     void setMaximizeButtonRect(const QRectF& r) { m_maximizeBtnRect = r; }
     void setInteractiveRects(const QVector<QRectF>& rects) { m_interactiveRects = rects; }
     void setDarkMode(bool dark);
+    void setBackdropBlurEnabled(bool enabled);
 
     /// 通过原生 Win32 `WM_SYSCOMMAND` 切换最大化 / 还原状态。
     bool toggleMaximizeNative();
@@ -40,16 +41,19 @@ public:
     [[nodiscard]] bool isAttached() const noexcept { return m_attached; }
     [[nodiscard]] bool isMaximizeHovered() const noexcept { return m_maxHovered; }
     [[nodiscard]] bool isNativeMaximized() const noexcept;
+    [[nodiscard]] bool isBackdropBlurActive() const noexcept { return m_backdropBlurActive; }
 
 signals:
     void maximizeHoveredChanged(bool hovered);
     void nativeMaximizedChanged(bool maximized);
     void nonClientMousePressed();
+    void backdropBlurActiveChanged(bool active);
 
 private:
     void applyWin32FrameStyles();
     void syncQtCustomMargins(unsigned int overrideDpi = 0);
     void setMaxHovered(bool hovered);
+    void setBackdropBlurActive(bool active);
     void syncNativeMaximizedState();
 
 #ifdef Q_OS_WIN
@@ -68,6 +72,9 @@ private:
     bool m_maxButtonPressed = false;
     bool m_nativeMaximized = false;
     bool m_darkMode = false;
+    bool m_backdropBlurRequested = false;
+    bool m_backdropBlurActive = false;
+    bool m_inSizeMove = false;
     double m_titleBarHeight = 40.0;
     double m_resizeBorder = 5.0;
     QRectF m_maximizeBtnRect;

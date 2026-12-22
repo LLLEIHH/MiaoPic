@@ -63,9 +63,8 @@ Window {
     width: 1120
     height: 740
     visible: true
-    color: Theme.bgCanvas
+    color: Theme.boardWindowGlassActive ? "transparent" : Theme.bgCanvas
     title: "白板 · " + boardWin.currentBoardTitle + " — MiaoPic"
-    Behavior on color { ColorAnimation { duration: Theme.animNormal } }
 
     Component.onCompleted: {
         const g = AppShellController.resolveBoardWindowGeometry()
@@ -197,10 +196,15 @@ Window {
             height: 44
             z: 40
 
-            Rectangle {
+            GlassSurface {
                 anchors.fill: parent
-                color: Theme.glassHeader
-                Behavior on color { ColorAnimation { duration: Theme.animNormal } }
+                backdropSource: detachedBoardView
+                throttleActive: detachedBoardView.viewportMoving
+                tintColor: Theme.glassHeader
+                borderColor: "transparent"
+                cornerRadius: 0
+                enableShadow: false
+                enableHighlight: false
             }
             Rectangle {
                 anchors { left: parent.left; right: parent.right; bottom: parent.bottom }

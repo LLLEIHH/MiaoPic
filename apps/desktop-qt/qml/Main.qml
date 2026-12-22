@@ -129,9 +129,8 @@ Window {
     minimumWidth: 900
     minimumHeight: 540
     visible: true
-    color: Theme.bgCanvas
+    color: Theme.windowGlassActive ? "transparent" : Theme.bgCanvas
     title: "MiaoPic 喵图 v3"
-    Behavior on color { ColorAnimation { duration: Theme.animNormal } }
 
     Timer {
         id: boardUnloadTimer
@@ -347,15 +346,20 @@ Window {
                     inspectorWidthAnim.start()
                 }
 
+                // 主画布玻璃着色层置于 stageBackdrop 背后且在顶栏下方起绘，避免顶栏与底色二次叠加造成顶栏偏深
+                Rectangle {
+                    anchors {
+                        left: parent.left; right: parent.right; bottom: parent.bottom
+                        top: parent.top
+                        topMargin: (Theme.windowGlassActive && topSearchHud.visible) ? topSearchHud.height : 0
+                    }
+                    color: Theme.bgCanvasSurface
+                    Behavior on color { ColorAnimation { duration: Theme.animNormal } }
+                }
+
                 Item {
                     id: stageBackdrop
                     anchors.fill: parent
-
-                    Rectangle {
-                        anchors.fill: parent
-                        color: Theme.bgCanvas
-                        Behavior on color { ColorAnimation { duration: Theme.animNormal } }
-                    }
 
                     StackLayout {
                         id: stageContent
@@ -739,6 +743,8 @@ Window {
                 FloatingInspector {
                     objectName: "floatingInspectorPanel"
                     anchors { top: parent.top; bottom: parent.bottom; right: parent.right }
+                    backdropSource: lightbox.open ? lightbox : stageBackdrop
+                    scrollThrottled: canvasArea.hudScrollThrottled
                     externalReveal: (canvasArea.inspectorSlideSynced && !lightbox.open && !lightbox.closing)
                         ? Math.max(0.0, Math.min(1.0, canvasArea.inspectorReservedWidth / Math.max(1, canvasArea.inspectorFullReservedWidth)))
                         : -1

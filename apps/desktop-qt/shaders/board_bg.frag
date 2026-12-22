@@ -21,20 +21,26 @@ float gridLineMask(vec2 world, float stepW, float zoom, float e0, float e1) {
 void main() {
     float zoom = max(viewport.z, 0.05);
     int mode = int(viewport.w + 0.5);
-    vec3 col = bgColor.rgb;
+    float bgA = clamp(bgColor.a, 0.0, 1.0);
+    vec3 outPremul = bgColor.rgb * bgA;
+    float outA = bgA;
 
     if (mode == 1 || mode == 2) {
         vec2 world = (vLocalPos - viewport.xy) / zoom;
         float stepW = (zoom < 0.45) ? 96.0 : ((zoom < 0.85) ? 48.0 : 24.0);
+        float dotA = 0.0;
         if (mode == 1) {
             float distPx = length((world - round(world / stepW) * stepW) * zoom);
-            col = mix(col, dotColor.rgb, (1.0 - smoothstep(0.95, 1.65, distPx)) * dotColor.a);
+            dotA = (1.0 - smoothstep(0.95, 1.65, distPx)) * dotColor.a;
         } else {
             float minorMask = gridLineMask(world, stepW, zoom, 0.35, 1.05);
             float majorMask = gridLineMask(world, stepW * 4.0, zoom, 0.45, 1.25);
-            col = mix(col, dotColor.rgb, max(minorMask * 0.45, majorMask * 0.95) * dotColor.a);
+            dotA = max(minorMask * 0.45, majorMask * 0.95) * dotColor.a;
         }
+        dotA = clamp(dotA, 0.0, 1.0);
+        outPremul = dotColor.rgb * dotA + outPremul * (1.0 - dotA);
+        outA = dotA + outA * (1.0 - dotA);
     }
 
-    fragColor = vec4(col * qt_Opacity, qt_Opacity);
+    fragColor = vec4(outPremul * qt_Opacity, outA * qt_Opacity);
 }

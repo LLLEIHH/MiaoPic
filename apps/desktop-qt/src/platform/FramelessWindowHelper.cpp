@@ -27,6 +27,98 @@ void applyDwmDarkMode(HWND hwnd, bool dark) {
     constexpr DWORD kDwmUseImmersiveDarkMode = 20;
     DwmSetWindowAttribute(hwnd, kDwmUseImmersiveDarkMode, &darkMode, sizeof(darkMode));
 }
+
+enum AccentState : DWORD {
+    kAccentDisabled = 0,
+    kAccentEnableBlurBehind = 3,
+    kAccentEnableAcrylicBlurBehind = 4,
+};
+
+struct AccentPolicy {
+    AccentState accentState;
+    DWORD accentFlags;
+    DWORD gradientColor;  // 0xAABBGGRR
+    DWORD animationId;
+};
+
+struct WindowCompositionAttribData {
+    DWORD attrib;
+    PVOID pvData;
+    SIZE_T cbData;
+};
+
+using SetWindowCompositionAttributeFn = BOOL(WINAPI*)(HWND, WindowCompositionAttribData*);
+
+SetWindowCompositionAttributeFn resolveSetWindowCompositionAttribute() {
+    static const auto fn = []() -> SetWindowCompositionAttributeFn {
+        if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
+            return reinterpret_cast<SetWindowCompositionAttributeFn>(
+                GetProcAddress(user32, "SetWindowCompositionAttribute"));
+        }
+        return nullptr;
+    }();
+    return fn;
+}
+
+// 启用/关闭整窗实时玻璃模糊背景：
+// - 优先使用 Win32 Acrylic BlurBehind（0x01 极微透明基底，完全由 QML 层精确控制明暗着色与透明度，
+//   且窗口失焦/后台停靠时依然保持真实磨砂模糊，不会退化为纯色块）；
+// - 拖动/缩放窗口期间（inSizeMove=true）瞬时切换为轻量 BlurBehind，松手恢复 Acrylic，消除拖动掉帧；
+// - 若系统不支持 WCA，则安全回退 Win11 DWMWA_SYSTEMBACKDROP_TYPE (Acrylic)。
+bool applyWinBackdropBlur(HWND hwnd, bool enable, bool dark, bool inSizeMove) {
+    constexpr DWORD kWcaAccentPolicy = 19;
+    constexpr DWORD kDwmSystemBackdropType = 38;
+    constexpr DWORD kDwmsbtNone = 1;
+    constexpr DWORD kDwmsbtTransientWindow = 3;
+
+    const auto setWca = resolveSetWindowCompositionAttribute();
+    if (!enable) {
+        if (setWca != nullptr) {
+            AccentPolicy policy{kAccentDisabled, 0, 0, 0};
+            WindowCompositionAttribData data{kWcaAccentPolicy, &policy, sizeof(policy)};
+            setWca(hwnd, &data);
+        }
+        const DWORD none = kDwmsbtNone;
+        DwmSetWindowAttribute(hwnd, kDwmSystemBackdropType, &none, sizeof(none));
+        const MARGINS standardMargins{0, 0, 1, 0};
+        DwmExtendFrameIntoClientArea(hwnd, &standardMargins);
+        return false;
+    }
+
+    if (setWca != nullptr) {
+        // 确保系统 DWM Backdrop 处于关闭态，避免与 WCA Acrylic 叠加冲突
+        const DWORD none = kDwmsbtNone;
+        DwmSetWindowAttribute(hwnd, kDwmSystemBackdropType, &none, sizeof(none));
+        const MARGINS standardMargins{0, 0, 1, 0};
+        DwmExtendFrameIntoClientArea(hwnd, &standardMargins);
+
+        // GradientColor 为 0xAABBGGRR；Alpha=0x01 触发纯净无偏色系统亚克力高斯模糊（~30px σ / ~60px 核）
+        const DWORD baseColor = dark ? 0x01131111u : 0x01F7F5F5u;
+        AccentPolicy policy{
+            inSizeMove ? kAccentEnableBlurBehind : kAccentEnableAcrylicBlurBehind,
+            inSizeMove ? 0u : 2u,
+            inSizeMove ? 0u : baseColor,
+            0u,
+        };
+        WindowCompositionAttribData data{kWcaAccentPolicy, &policy, sizeof(policy)};
+        if (setWca(hwnd, &data) != FALSE) {
+            return true;
+        }
+    }
+
+    // 回退路径：Win11 原生 DWMWA_SYSTEMBACKDROP_TYPE (DWMSBT_TRANSIENTWINDOW)
+    const MARGINS fullGlass{-1, -1, -1, -1};
+    if (SUCCEEDED(DwmExtendFrameIntoClientArea(hwnd, &fullGlass))) {
+        const DWORD backdrop = kDwmsbtTransientWindow;
+        if (SUCCEEDED(DwmSetWindowAttribute(hwnd, kDwmSystemBackdropType, &backdrop,
+                                            sizeof(backdrop)))) {
+            return true;
+        }
+    }
+    const MARGINS fallback{0, 0, 1, 0};
+    DwmExtendFrameIntoClientArea(hwnd, &fallback);
+    return false;
+}
 #endif
 }  // namespace
 
@@ -70,13 +162,35 @@ void FramelessWindowHelper::detach() {
     m_maxButtonPressed = false;
     m_nativeMaximized = false;
     setMaxHovered(false);
+    setBackdropBlurActive(false);
     m_window.clear();
 }
 
 void FramelessWindowHelper::setDarkMode(bool dark) {
     m_darkMode = dark;
 #ifdef Q_OS_WIN
-    if (m_attached && m_hwnd != nullptr) applyDwmDarkMode(reinterpret_cast<HWND>(m_hwnd), m_darkMode);
+    if (m_attached && m_hwnd != nullptr) {
+        const auto hwnd = reinterpret_cast<HWND>(m_hwnd);
+        applyDwmDarkMode(hwnd, m_darkMode);
+        if (m_backdropBlurRequested) {
+            const bool active = applyWinBackdropBlur(hwnd, true, m_darkMode, m_inSizeMove);
+            setBackdropBlurActive(active);
+        }
+    }
+#endif
+}
+
+void FramelessWindowHelper::setBackdropBlurEnabled(bool enabled) {
+    if (m_backdropBlurRequested == enabled) return;
+    m_backdropBlurRequested = enabled;
+#ifdef Q_OS_WIN
+    if (m_attached && m_hwnd != nullptr) {
+        const auto hwnd = reinterpret_cast<HWND>(m_hwnd);
+        const bool active = applyWinBackdropBlur(hwnd, m_backdropBlurRequested, m_darkMode, m_inSizeMove);
+        setBackdropBlurActive(active);
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
 #endif
 }
 
@@ -125,13 +239,15 @@ void FramelessWindowHelper::applyWin32FrameStyles() {
     style |= WS_THICKFRAME | WS_CAPTION | WS_SYSMENU | WS_MAXIMIZEBOX | WS_MINIMIZEBOX;
     SetWindowLongPtrW(hwnd, GWL_STYLE, style);
 
-    const MARGINS margins{0, 0, 1, 0};
-    DwmExtendFrameIntoClientArea(hwnd, &margins);
     applyDwmDarkMode(hwnd, m_darkMode);
 
     const DWORD cornerPref = 2;  // DWMWCP_ROUND
     constexpr DWORD kDwmWindowCornerPreference = 33;
     DwmSetWindowAttribute(hwnd, kDwmWindowCornerPreference, &cornerPref, sizeof(cornerPref));
+
+    const bool backdropActive =
+        applyWinBackdropBlur(hwnd, m_backdropBlurRequested, m_darkMode, m_inSizeMove);
+    setBackdropBlurActive(backdropActive);
 
     syncQtCustomMargins();
     SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
@@ -202,6 +318,13 @@ void FramelessWindowHelper::setMaxHovered(bool hovered) {
     }
 }
 
+void FramelessWindowHelper::setBackdropBlurActive(bool active) {
+    if (m_backdropBlurActive != active) {
+        m_backdropBlurActive = active;
+        emit backdropBlurActiveChanged(active);
+    }
+}
+
 void FramelessWindowHelper::syncNativeMaximizedState() {
 #ifdef Q_OS_WIN
     if (m_hwnd == nullptr) return;
@@ -243,6 +366,29 @@ bool FramelessWindowHelper::handleWin32Message(void* rawHwnd, unsigned int msg, 
     };
 
     switch (msg) {
+        case WM_ERASEBKGND:
+            if (m_backdropBlurActive) {
+                *result = 1;
+                return true;
+            }
+            return false;
+
+        case WM_ENTERSIZEMOVE:
+            if (m_backdropBlurActive && !m_inSizeMove) {
+                m_inSizeMove = true;
+                applyWinBackdropBlur(targetHwnd, true, m_darkMode, true);
+            }
+            return false;
+
+        case WM_EXITSIZEMOVE:
+            if (m_inSizeMove) {
+                m_inSizeMove = false;
+                if (m_backdropBlurRequested) {
+                    applyWinBackdropBlur(targetHwnd, true, m_darkMode, false);
+                }
+            }
+            return false;
+
         case WM_NCCALCSIZE:
             if (wParam == TRUE) syncQtCustomMargins();
             return false;

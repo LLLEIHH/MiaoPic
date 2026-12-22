@@ -32,6 +32,9 @@ int main(int argc, char* argv[]) {
     app.setApplicationVersion(QStringLiteral("3.0.0"));
 
     QQuickWindow::setTextRenderType(QQuickWindow::QtTextRendering);
+#ifdef Q_OS_WIN
+    QQuickWindow::setDefaultAlphaBuffer(true);
+#endif
     QQuickStyle::setStyle(QStringLiteral("Basic"));
 
     const QIcon appIcon = miaopic::AppCoordinator::loadAppIcon();

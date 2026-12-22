@@ -11,6 +11,8 @@ QtObject {
     // 主题模式："light"（明室画廊）| "dark"（暗室画廊）| "system"（跟随系统）
     readonly property string themeMode: AppShellController.themeMode
     readonly property bool isDark: AppShellController.isDarkTheme
+    readonly property bool windowGlassActive: AppShellController.windowGlassActive
+    readonly property bool boardWindowGlassActive: AppShellController.boardWindowGlassActive
 
     function toggleTheme(): void {
         AppShellController.toggleTheme()
@@ -33,12 +35,31 @@ QtObject {
     readonly property color bgHudSolid:       isDark ? "#16161A" : "#FAFAFC"
     readonly property color bgSurfaceSubtle:  isDark ? "#0BFFFFFF" : "#08121218"
 
-    // ═══════════════════════ 2. 高穿透磨砂玻璃着色层 ═══════════════════════
-    readonly property color glassHeader:      isDark ? "#E8111113" : "#EBF5F5F7"
-    readonly property color glassDrawer:      isDark ? "#F20C0C0E" : "#F5ECECEF"
-    readonly property color glassHud:         isDark ? "#E61A1A1F" : "#F0FFFFFF"
-    readonly property color glassModal:       isDark ? "#F2151519" : "#F6F9F9FB"
-    readonly property color glassPopover:     isDark ? "#F519191E" : "#F7FFFFFF"
+    // ═══════════════════════ 2. 整窗系统级玻璃底色 + 高穿透磨砂着色层 ═══════════════════════
+    // 整窗背景在 Windows 系统 Acrylic 高斯模糊（σ≈30px / 核直径≈60px）之上叠加纯净中性着色层：
+    // - 主画布：浅色 70% 不透明 (#B3F5F5F7，30% 透明) / 深色 64% 不透明 (#A3111113，36% 透明)
+    // - 左侧栏 & 顶栏：浅色 76% 不透明 (#C2ECECF0 / #C2F5F5F7，24% 透明) / 深色 72% 不透明 (#B80C0C0F / #B8111113，28% 透明)
+    readonly property color bgCanvasGlass:    isDark ? "#A3111113" : "#B3F5F5F7"
+    readonly property color bgSidebarGlass:   isDark ? "#B80C0C0F" : "#C2ECECF0"
+    readonly property color bgCanvasSurface:  windowGlassActive ? bgCanvasGlass : bgCanvas
+    readonly property color bgSidebarSurface: windowGlassActive ? bgSidebarGlass : bgSidebar
+    readonly property color bgBoardDetachedSurface: boardWindowGlassActive ? bgCanvasGlass : bgCanvas
+
+    readonly property color glassHeader:      isDark
+        ? (windowGlassActive ? "#B8111113" : "#E8111113")
+        : (windowGlassActive ? "#C2F5F5F7" : "#EBF5F5F7")
+    readonly property color glassDrawer:      isDark
+        ? (windowGlassActive ? "#B8131317" : "#F20C0C0E")
+        : (windowGlassActive ? "#C2FAFAFC" : "#F5ECECEF")
+    readonly property color glassHud:         isDark
+        ? (windowGlassActive ? "#B81A1A20" : "#E61A1A1F")
+        : (windowGlassActive ? "#C2FFFFFF" : "#F0FFFFFF")
+    readonly property color glassModal:       isDark
+        ? (windowGlassActive ? "#D6151519" : "#F2151519")
+        : (windowGlassActive ? "#D9F9F9FB" : "#F6F9F9FB")
+    readonly property color glassPopover:     isDark
+        ? (windowGlassActive ? "#DB18181E" : "#F519191E")
+        : (windowGlassActive ? "#DEFFFFFF" : "#F7FFFFFF")
     readonly property color glassBadge:       isDark ? "#C80D0D11" : "#E8FFFFFF"
 
     // ═══════════════════════ 3. 交互状态、输入框与发丝描边 ═══════════════════════
@@ -65,8 +86,8 @@ QtObject {
     readonly property color textPrimary:      isDark ? "#F5F5F7" : "#121216"
     readonly property color textEmphasis:     isDark ? "#EAEAEF" : "#1C1C22"
     readonly property color textBody:         isDark ? "#D4D4DC" : "#2E2E36"
-    readonly property color textSecondary:    isDark ? "#9494A0" : "#63636E"
-    readonly property color textMuted:        isDark ? "#6E6E7A" : "#8A8A96"
+    readonly property color textSecondary:    isDark ? (windowGlassActive ? "#A4A4B0" : "#9494A0") : (windowGlassActive ? "#555562" : "#63636E")
+    readonly property color textMuted:        isDark ? (windowGlassActive ? "#828290" : "#6E6E7A") : (windowGlassActive ? "#747482" : "#8A8A96")
 
     // ═══════════════════════ 5. 主题强调色系统（4 档预设，明暗双态光学平衡） ═══════════════════════
     readonly property string accentPreset:    AppShellController.accentPreset

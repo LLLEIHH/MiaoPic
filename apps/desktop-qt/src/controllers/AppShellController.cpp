@@ -94,12 +94,16 @@ AppShellController::AppShellController(QObject* parent)
             &AppShellController::windowStateChanged);
     connect(&m_frameless, &FramelessWindowHelper::nonClientMousePressed, this,
             &AppShellController::blurActiveTextInput);
+    connect(&m_frameless, &FramelessWindowHelper::backdropBlurActiveChanged, this,
+            &AppShellController::windowGlassActiveChanged);
     connect(&m_boardFrameless, &FramelessWindowHelper::maximizeHoveredChanged, this,
             &AppShellController::boardWindowMaxHoveredChanged);
     connect(&m_boardFrameless, &FramelessWindowHelper::nativeMaximizedChanged, this,
             &AppShellController::boardWindowStateChanged);
     connect(&m_boardFrameless, &FramelessWindowHelper::nonClientMousePressed, this,
             [this]() { blurActiveTextInputIn(m_boardWindow); });
+    connect(&m_boardFrameless, &FramelessWindowHelper::backdropBlurActiveChanged, this,
+            &AppShellController::boardWindowGlassActiveChanged);
     if (auto* hints = QGuiApplication::styleHints()) {
         connect(hints, &QStyleHints::colorSchemeChanged, this, [this]() {
             if (m_themeMode == QStringLiteral("system")) {
@@ -148,6 +152,7 @@ void AppShellController::initialize(const QString& customConfigDir) {
         customConfigDir, QStringLiteral("ui-state.json"), QStringLiteral("v3-ui-state.json"));
     loadState();
     syncPlatformTheme();
+    syncPlatformBackdrop();
 }
 
 void AppShellController::attachWindow(QQuickWindow* window) {
@@ -197,12 +202,14 @@ void AppShellController::attachWindow(QQuickWindow* window) {
         });
         bindScreen(m_window->screen());
         m_frameless.setDarkMode(isDarkTheme());
+        m_frameless.setBackdropBlurEnabled(m_glassBlurEnabled);
         m_frameless.attach(m_window);
     } else {
         m_frameless.detach();
     }
     emit windowStateChanged();
     emit windowDprChanged();
+    emit windowGlassActiveChanged();
 }
 
 void AppShellController::setFontFamilies(const QString& uiFamily, const QString& monoFamily,
@@ -223,6 +230,15 @@ void AppShellController::setAccentPreset(const QString& preset) {
                  PropUtil::normalizeChoice(preset, {"cobalt", "emerald", "mono"},
                                            QStringLiteral("orange")),
                  &AppShellController::accentPresetChanged);
+}
+void AppShellController::setGlassBlurEnabled(bool v) {
+    if (m_glassBlurEnabled == v) return;
+    m_glassBlurEnabled = v;
+    syncPlatformBackdrop();
+    emit glassBlurEnabledChanged();
+    emit windowGlassActiveChanged();
+    emit boardWindowGlassActiveChanged();
+    scheduleSaveState();
 }
 void AppShellController::setLightboxDefaultBg(const QString& bg) {
     setPersisted(m_lightboxDefaultBg,
@@ -391,6 +407,11 @@ void AppShellController::syncPlatformTheme() {
     const bool dark = isDarkTheme();
     m_frameless.setDarkMode(dark);
     m_boardFrameless.setDarkMode(dark);
+}
+
+void AppShellController::syncPlatformBackdrop() {
+    m_frameless.setBackdropBlurEnabled(m_glassBlurEnabled);
+    m_boardFrameless.setBackdropBlurEnabled(m_glassBlurEnabled);
 }
 
 void AppShellController::applyBoardAlwaysOnTopNative() {
@@ -583,6 +604,7 @@ void AppShellController::attachBoardWindow(QObject* windowObj) {
         });
         bindBoardScreen(m_boardWindow->screen());
         m_boardFrameless.setDarkMode(isDarkTheme());
+        m_boardFrameless.setBackdropBlurEnabled(m_glassBlurEnabled);
         m_boardFrameless.attach(m_boardWindow);
         applyBoardAlwaysOnTopNative();
     } else {
@@ -590,6 +612,7 @@ void AppShellController::attachBoardWindow(QObject* windowObj) {
     }
     emit boardWindowStateChanged();
     emit boardWindowDprChanged();
+    emit boardWindowGlassActiveChanged();
 }
 
 void AppShellController::setBoardWindowAlwaysOnTop(bool onTop) {

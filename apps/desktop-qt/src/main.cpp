@@ -32,6 +32,10 @@ int main(int argc, char* argv[]) {
 
     // 3. 全局使用 Qt GPU 灰度距离场光栅化（亚像素精确采样，彻底避免 125%/150% DPI 下原生位图线性采样重影与网格微调锯齿）
     QQuickWindow::setTextRenderType(QQuickWindow::QtTextRendering);
+#ifdef Q_OS_WIN
+    // 启用 DirectComposition 预乘 Alpha 交换链，使 Windows 11 系统级亚克力磨砂背景可穿透主窗口与独立白板窗口
+    QQuickWindow::setDefaultAlphaBuffer(true);
+#endif
 
     const QIcon appIcon = miaopic::AppCoordinator::loadAppIcon();
     if (!appIcon.isNull()) {

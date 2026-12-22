@@ -44,6 +44,8 @@ class AppShellController : public QObject {
     Q_PROPERTY(bool filterBarOpen READ filterBarOpen WRITE setFilterBarOpen NOTIFY filterBarOpenChanged)
     Q_PROPERTY(QString accentPreset READ accentPreset WRITE setAccentPreset NOTIFY accentPresetChanged)
     Q_PROPERTY(bool glassBlurEnabled READ glassBlurEnabled WRITE setGlassBlurEnabled NOTIFY glassBlurEnabledChanged)
+    Q_PROPERTY(bool windowGlassActive READ windowGlassActive NOTIFY windowGlassActiveChanged)
+    Q_PROPERTY(bool boardWindowGlassActive READ boardWindowGlassActive NOTIFY boardWindowGlassActiveChanged)
     Q_PROPERTY(QString lightboxDefaultBg READ lightboxDefaultBg WRITE setLightboxDefaultBg NOTIFY lightboxDefaultBgChanged)
     Q_PROPERTY(int slideshowIntervalSec READ slideshowIntervalSec WRITE setSlideshowIntervalSec NOTIFY slideshowIntervalSecChanged)
     Q_PROPERTY(QString thumbMode READ thumbMode WRITE setThumbMode NOTIFY thumbConfigChanged)
@@ -127,7 +129,7 @@ public:
     void setHueExplorerOpen(bool v) { PropUtil::setAndEmit(m_hueExplorerOpen, v, this, &AppShellController::hueExplorerOpenChanged); }
     void setFilterBarOpen(bool v) { PropUtil::setAndEmit(m_filterBarOpen, v, this, &AppShellController::filterBarOpenChanged); }
     void setAccentPreset(const QString& preset);
-    void setGlassBlurEnabled(bool v) { setPersisted(m_glassBlurEnabled, v, &AppShellController::glassBlurEnabledChanged); }
+    void setGlassBlurEnabled(bool v);
     void setGalleryFastScrolling(bool v) { PropUtil::setAndEmit(m_galleryFastScrolling, v, this, &AppShellController::galleryFastScrollingChanged); }
     void setShortcutRecording(bool v);
     void setLightboxDefaultBg(const QString& bg);
@@ -216,6 +218,12 @@ public:
     [[nodiscard]] bool filterBarOpen() const noexcept { return m_filterBarOpen; }
     [[nodiscard]] QString accentPreset() const { return m_accentPreset; }
     [[nodiscard]] bool glassBlurEnabled() const noexcept { return m_glassBlurEnabled; }
+    [[nodiscard]] bool windowGlassActive() const noexcept {
+        return m_glassBlurEnabled && m_frameless.isBackdropBlurActive();
+    }
+    [[nodiscard]] bool boardWindowGlassActive() const noexcept {
+        return m_glassBlurEnabled && m_boardFrameless.isBackdropBlurActive();
+    }
     [[nodiscard]] QString lightboxDefaultBg() const { return m_lightboxDefaultBg; }
     [[nodiscard]] int slideshowIntervalSec() const noexcept { return m_slideshowIntervalSec; }
     [[nodiscard]] QString thumbMode() const { return m_thumbMode; }
@@ -277,6 +285,8 @@ signals:
     void filterBarOpenChanged();
     void accentPresetChanged();
     void glassBlurEnabledChanged();
+    void windowGlassActiveChanged();
+    void boardWindowGlassActiveChanged();
     void galleryFastScrollingChanged();
     void lightboxDefaultBgChanged();
     void slideshowIntervalSecChanged();
@@ -316,6 +326,7 @@ private:
     void loadState();
     void scheduleSaveState();
     void syncPlatformTheme();
+    void syncPlatformBackdrop();
     void applyBoardAlwaysOnTopNative();
     void blurActiveTextInput();
     void blurActiveTextInputIn(QQuickWindow* targetWin);

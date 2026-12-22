@@ -234,7 +234,9 @@ Item {
             id: canvas
             anchors.fill: parent
             bgStyle: BoardController.bgStyle
-            bgColor: Theme.bgCanvas
+            bgColor: boardView.inDetachedWindow
+                ? Theme.bgBoardDetachedSurface
+                : (Theme.windowGlassActive ? "transparent" : Theme.bgCanvas)
             dotColor: Theme.borderStrong
             spaceHeld: boardView.spaceHeld
 

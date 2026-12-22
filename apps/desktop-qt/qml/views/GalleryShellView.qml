@@ -223,7 +223,8 @@ Item {
     }
 
     Rectangle {
-        anchors.fill: parent; color: Theme.bgCanvas
+        anchors.fill: parent
+        color: Theme.windowGlassActive ? "transparent" : Theme.bgCanvas
         Behavior on color { ColorAnimation { duration: Theme.animNormal } }
     }
 

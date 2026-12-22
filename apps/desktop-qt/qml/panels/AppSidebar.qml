@@ -115,7 +115,7 @@ Item {
     Rectangle {
         anchors.fill: parent
         clip: true
-        color: Theme.bgSidebar
+        color: Theme.bgSidebarSurface
         Behavior on color { ColorAnimation { duration: Theme.animNormal } }
 
         // 侧栏空白处支持直接拖动窗口

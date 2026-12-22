@@ -10,6 +10,8 @@ Item {
     id: inspectorRoot
 
     property bool open: AppShellController.inspectorOpen
+    property Item backdropSource: null
+    property bool scrollThrottled: false
     property real externalReveal: -1
     property real externalSlideDistance: Theme.inspectorWidth + 16
     readonly property bool usingExternalReveal: inspectorRoot.externalReveal >= 0
@@ -90,23 +92,17 @@ Item {
     }
     Behavior on opacity { enabled: !inspectorRoot.usingExternalReveal; NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
 
-    // 实体悬浮底板（中性色准不偏色 + 精致顶缘微光）
-    Rectangle {
+    // 磨砂玻璃悬浮底板（中性色准不偏色 + 连续圆角外描边与顶部弧形微光）
+    GlassSurface {
         anchors.fill: parent
-        radius: Theme.radiusInspector
-        color: Theme.bgHudSolid
-        border.width: 1
-        border.color: Theme.borderHud
-        antialiasing: true
-        Behavior on color { ColorAnimation { duration: Theme.animNormal } }
-        Behavior on border.color { ColorAnimation { duration: Theme.animNormal } }
-
-        Rectangle {
-            anchors { left: parent.left; right: parent.right; top: parent.top; leftMargin: Theme.radiusInspector; rightMargin: Theme.radiusInspector; topMargin: 1 }
-            height: 1
-            color: Theme.highlightTop
-            opacity: Theme.isDark ? 0.24 : 0.80
-        }
+        backdropSource: inspectorRoot.backdropSource
+        throttleActive: inspectorRoot.scrollThrottled
+        tintColor: Theme.glassDrawer
+        borderColor: Theme.borderHud
+        cornerRadius: Theme.radiusInspector
+        enableShadow: true
+        shadowOffsetY: Theme.isDark ? 6.0 : 4.5
+        shadowBlur: Theme.isDark ? 14.0 : 12.0
     }
 
     // 拦截空白区点击、悬停与滚轮穿透
