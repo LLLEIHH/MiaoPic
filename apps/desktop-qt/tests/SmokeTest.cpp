@@ -427,7 +427,47 @@ int main(int argc, char* argv[]) {
                                         qInfo().noquote()
                                             << QStringLiteral("[Smoke Menu] submenuIconsOk=%1")
                                                    .arg(menuIconsOk ? 1 : 0);
-                                        QCoreApplication::exit(menuIconsOk ? 0 : 14);
+
+                                        // 阶段 6：验证通栏顶栏与底部 Dock 的增强磨砂模糊参数
+                                        auto* topGlass = smokeWin->findChild<QQuickItem*>(
+                                            QStringLiteral("topSearchGlass"));
+                                        auto* dockGlass = smokeWin->findChild<QQuickItem*>(
+                                            QStringLiteral("bottomDockGlass"));
+                                        auto checkChromeBlur = [](QQuickItem* g,
+                                                                  const char* name) -> bool {
+                                            if (!g) {
+                                                qWarning() << "[Smoke Glass] missing:" << name;
+                                                return false;
+                                            }
+                                            const int bMax = g->property("blurMax").toInt();
+                                            const qreal bStr = g->property("blurStrength").toReal();
+                                            const qreal bMul =
+                                                g->property("blurMultiplier").toReal();
+                                            const qreal cScale =
+                                                g->property("backdropCaptureScale").toReal();
+                                            const bool ok = (bMax == 64 && bStr >= 0.99 &&
+                                                             bMul >= 0.80 && cScale <= 0.40);
+                                            if (!ok) {
+                                                qWarning().noquote()
+                                                    << QStringLiteral(
+                                                           "[Smoke Glass] %1 blurMax=%2 str=%3 "
+                                                           "mul=%4 scale=%5")
+                                                           .arg(QString::fromLatin1(name))
+                                                           .arg(bMax)
+                                                           .arg(bStr)
+                                                           .arg(bMul)
+                                                           .arg(cScale);
+                                            }
+                                            return ok;
+                                        };
+                                        const bool chromeGlassOk =
+                                            checkChromeBlur(topGlass, "topSearchGlass") &&
+                                            checkChromeBlur(dockGlass, "bottomDockGlass");
+                                        qInfo().noquote()
+                                            << QStringLiteral("[Smoke Glass] chromeGlassOk=%1")
+                                                   .arg(chromeGlassOk ? 1 : 0);
+                                        QCoreApplication::exit(
+                                            (menuIconsOk && chromeGlassOk) ? 0 : 14);
                                     };
 
                                     qmlShellCtrl->setInspectorOpen(false);

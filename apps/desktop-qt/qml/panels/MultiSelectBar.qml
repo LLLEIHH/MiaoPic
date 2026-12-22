@@ -169,6 +169,10 @@ Item {
             enableShadow: true
             shadowOffsetY: Theme.isDark ? 9.0 : 7.0
             shadowBlur: Theme.isDark ? 20.0 : 16.0
+            blurMax: Theme.glassChromeBlurMax
+            blurStrength: Theme.glassChromeBlurStrength
+            blurMultiplier: Theme.glassChromeBlurMultiplier
+            backdropCaptureScale: Theme.glassChromeCaptureScale
         }
 
         MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons; onWheel: (w) => { w.accepted = true } }

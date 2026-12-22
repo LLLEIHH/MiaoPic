@@ -137,8 +137,9 @@ Item {
 
     Timer { id: syncTimer; interval: 35; repeat: false; onTriggered: hudRoot.syncHitTestRegions() }
 
-    // 通栏半透明磨砂顶栏（画廊图片向上滚入时在背板柔和折射）
+    // 通栏半透明高强磨砂顶栏（画廊图片向上滚入时在背板深度柔焦折射）
     GlassSurface {
+        objectName: "topSearchGlass"
         anchors.fill: parent
         backdropSource: hudRoot.backdropSource
         throttleActive: hudRoot.scrollThrottled
@@ -147,6 +148,10 @@ Item {
         cornerRadius: 0
         enableShadow: false
         enableHighlight: false
+        blurMax: Theme.glassChromeBlurMax
+        blurStrength: Theme.glassChromeBlurStrength
+        blurMultiplier: Theme.glassChromeBlurMultiplier
+        backdropCaptureScale: Theme.glassChromeCaptureScale
     }
 
     // 底端 1px 建筑发丝分割线（与侧栏顶栏 52px 处严丝合缝连通）

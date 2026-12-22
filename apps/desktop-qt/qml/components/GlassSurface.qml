@@ -17,6 +17,10 @@ Item {
     property bool enableBackdropBlur: true
     property real shadowOffsetY: Theme.isDark ? 4.5 : 3.5
     property real shadowBlur: Theme.isDark ? 12.0 : 10.0
+    property int blurMax: Theme.glassBlurMax
+    property real blurStrength: Theme.glassBlurStrength
+    property real blurMultiplier: Theme.glassBlurMultiplier
+    property real backdropCaptureScale: Theme.glassCaptureScale
     property bool liveBackdrop: true
     property int captureEpoch: 0
     property bool throttleActive: false
@@ -167,7 +171,10 @@ Item {
                         live: root.blurActive && root.liveBackdrop && !AppShellController.galleryFastScrolling && !root.throttleActive
                         hideSource: false
                         sourceRect: root.captureRect
-                        textureSize: Qt.size(Math.max(1, Math.round(root.width * 0.5)), Math.max(1, Math.round(root.height * 0.5)))
+                        textureSize: {
+                            const s = Math.max(0.15, Math.min(1.0, root.backdropCaptureScale))
+                            return Qt.size(Math.max(1, Math.round(root.width * s)), Math.max(1, Math.round(root.height * s)))
+                        }
                         visible: false
                     }
 
@@ -189,8 +196,9 @@ Item {
                         source: backdropCapture
                         autoPaddingEnabled: false
                         blurEnabled: true
-                        blurMax: Theme.glassBlurMax
-                        blur: Theme.glassBlurStrength
+                        blurMax: root.blurMax
+                        blur: root.blurStrength
+                        blurMultiplier: root.blurMultiplier
                         saturation: Theme.glassSaturation
                         maskEnabled: true
                         maskSource: glassMask

@@ -48,6 +48,7 @@ Item {
     Behavior on width { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutQuart } }
 
     GlassSurface {
+        objectName: "bottomDockGlass"
         anchors.fill: parent
         backdropSource: dockRoot.backdropSource
         throttleActive: dockRoot.scrollThrottled
@@ -57,6 +58,10 @@ Item {
         enableShadow: true
         shadowOffsetY: Theme.isDark ? 9.0 : 7.0
         shadowBlur: Theme.isDark ? 20.0 : 16.0
+        blurMax: Theme.glassChromeBlurMax
+        blurStrength: Theme.glassChromeBlurStrength
+        blurMultiplier: Theme.glassChromeBlurMultiplier
+        backdropCaptureScale: Theme.glassChromeCaptureScale
     }
 
     MouseArea {

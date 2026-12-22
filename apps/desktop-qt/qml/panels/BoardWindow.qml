@@ -205,6 +205,10 @@ Window {
                 cornerRadius: 0
                 enableShadow: false
                 enableHighlight: false
+                blurMax: Theme.glassChromeBlurMax
+                blurStrength: Theme.glassChromeBlurStrength
+                blurMultiplier: Theme.glassChromeBlurMultiplier
+                backdropCaptureScale: Theme.glassChromeCaptureScale
             }
             Rectangle {
                 anchors { left: parent.left; right: parent.right; bottom: parent.bottom }

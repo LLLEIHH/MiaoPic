@@ -208,9 +208,16 @@ QtObject {
     readonly property int spacingMd:          12
 
     // ═══════════════════════ 8. 磨砂光学与自然动效编排参数 ═══════════════════════
-    readonly property real glassBlurMax:      48
-    readonly property real glassBlurStrength: 0.88
-    readonly property real glassSaturation:   isDark ? 0.24 : 0.34
+    readonly property int  glassBlurMax:              48
+    readonly property real glassBlurStrength:         0.88
+    readonly property real glassBlurMultiplier:       0.0
+    readonly property real glassCaptureScale:         0.5
+    // 通栏顶栏与底部悬浮 Dock 专用高强磨砂参数（满级 5 阶高斯金字塔 + 1.85× 卷积核延展 + 0.35× 预降采样柔化）
+    readonly property int  glassChromeBlurMax:        64
+    readonly property real glassChromeBlurStrength:   1.0
+    readonly property real glassChromeBlurMultiplier: 0.85
+    readonly property real glassChromeCaptureScale:   0.35
+    readonly property real glassSaturation:           isDark ? 0.24 : 0.34
 
     readonly property int animInstant:        90
     readonly property int animMicro:          130
