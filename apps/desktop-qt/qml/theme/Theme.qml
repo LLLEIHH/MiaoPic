@@ -37,23 +37,23 @@ QtObject {
 
     // ═══════════════════════ 2. 整窗系统级玻璃底色 + 高穿透磨砂着色层 ═══════════════════════
     // 整窗背景在 Windows 系统 Acrylic 高斯模糊（σ≈30px / 核直径≈60px）之上叠加纯净中性着色层：
-    // - 主画布：浅色 70% 不透明 (#B3F5F5F7，30% 透明) / 深色 64% 不透明 (#A3111113，36% 透明)
-    // - 左侧栏 & 顶栏：浅色 76% 不透明 (#C2ECECF0 / #C2F5F5F7，24% 透明) / 深色 72% 不透明 (#B80C0C0F / #B8111113，28% 透明)
-    readonly property color bgCanvasGlass:    isDark ? "#A3111113" : "#B3F5F5F7"
-    readonly property color bgSidebarGlass:   isDark ? "#B80C0C0F" : "#C2ECECF0"
+    // - 主画布：浅色 46% 不透明 (#75F5F5F7，54% 透明) / 深色 42% 不透明 (#6B111113，58% 透明)
+    // - 左侧栏 & 顶栏：浅色 52% 不透明 (#85ECECF0 / #85F5F5F7，48% 透明) / 深色 48% 不透明 (#7A0C0C0F / #7A111113，52% 透明)
+    readonly property color bgCanvasGlass:    isDark ? "#6B111113" : "#75F5F5F7"
+    readonly property color bgSidebarGlass:   isDark ? "#7A0C0C0F" : "#85ECECF0"
     readonly property color bgCanvasSurface:  windowGlassActive ? bgCanvasGlass : bgCanvas
     readonly property color bgSidebarSurface: windowGlassActive ? bgSidebarGlass : bgSidebar
     readonly property color bgBoardDetachedSurface: boardWindowGlassActive ? bgCanvasGlass : bgCanvas
 
     readonly property color glassHeader:      isDark
-        ? (windowGlassActive ? "#B8111113" : "#E8111113")
-        : (windowGlassActive ? "#C2F5F5F7" : "#EBF5F5F7")
+        ? (windowGlassActive ? "#7A111113" : "#E8111113")
+        : (windowGlassActive ? "#85F5F5F7" : "#EBF5F5F7")
     readonly property color glassDrawer:      isDark
-        ? (windowGlassActive ? "#B8131317" : "#F20C0C0E")
-        : (windowGlassActive ? "#C2FAFAFC" : "#F5ECECEF")
+        ? (windowGlassActive ? "#A3131317" : "#F20C0C0E")
+        : (windowGlassActive ? "#ADFAFAFC" : "#F5ECECEF")
     readonly property color glassHud:         isDark
-        ? (windowGlassActive ? "#B81A1A20" : "#E61A1A1F")
-        : (windowGlassActive ? "#C2FFFFFF" : "#F0FFFFFF")
+        ? (windowGlassActive ? "#A31A1A20" : "#E61A1A1F")
+        : (windowGlassActive ? "#ADFFFFFF" : "#F0FFFFFF")
     readonly property color glassModal:       isDark
         ? (windowGlassActive ? "#D6151519" : "#F2151519")
         : (windowGlassActive ? "#D9F9F9FB" : "#F6F9F9FB")
@@ -85,9 +85,9 @@ QtObject {
     // ═══════════════════════ 4. 四级精密排版对比度层级 ═══════════════════════
     readonly property color textPrimary:      isDark ? "#F5F5F7" : "#121216"
     readonly property color textEmphasis:     isDark ? "#EAEAEF" : "#1C1C22"
-    readonly property color textBody:         isDark ? "#D4D4DC" : "#2E2E36"
-    readonly property color textSecondary:    isDark ? (windowGlassActive ? "#A4A4B0" : "#9494A0") : (windowGlassActive ? "#555562" : "#63636E")
-    readonly property color textMuted:        isDark ? (windowGlassActive ? "#828290" : "#6E6E7A") : (windowGlassActive ? "#747482" : "#8A8A96")
+    readonly property color textBody:         isDark ? (windowGlassActive ? "#E2E2EA" : "#D4D4DC") : (windowGlassActive ? "#1E1E26" : "#2E2E36")
+    readonly property color textSecondary:    isDark ? (windowGlassActive ? "#B8B8C4" : "#9494A0") : (windowGlassActive ? "#3A3A46" : "#63636E")
+    readonly property color textMuted:        isDark ? (windowGlassActive ? "#9494A2" : "#6E6E7A") : (windowGlassActive ? "#545462" : "#8A8A96")
 
     // ═══════════════════════ 5. 主题强调色系统（4 档预设，明暗双态光学平衡） ═══════════════════════
     readonly property string accentPreset:    AppShellController.accentPreset
