@@ -337,7 +337,97 @@ int main(int argc, char* argv[]) {
                                         qInfo().noquote()
                                             << QStringLiteral("[Smoke Prefs] 5 tabs lazy-loaded=%1")
                                                    .arg(prefsOk ? 1 : 0);
-                                        QCoreApplication::exit(prefsOk ? 0 : 13);
+                                        if (!prefsOk) {
+                                            QCoreApplication::exit(13);
+                                            return;
+                                        }
+
+                                        // 阶段 5：验证右键一级子菜单图标与无图标项左对齐槽位在 AOT 编译下生效
+                                        auto* assetMenu = smokeWin->findChild<QObject*>(
+                                            QStringLiteral("assetContextMainMenu"));
+                                        bool menuIconsOk = (assetMenu != nullptr);
+                                        auto findMenuItemByText =
+                                            [](QObject* menuObj, const QString& label) -> QQuickItem* {
+                                            if (!menuObj) return nullptr;
+                                            const int cnt = menuObj->property("count").toInt();
+                                            for (int i = 0; i < cnt; ++i) {
+                                                QQuickItem* it = nullptr;
+                                                QMetaObject::invokeMethod(
+                                                    menuObj, "itemAt",
+                                                    Q_RETURN_ARG(QQuickItem*, it), Q_ARG(int, i));
+                                                if (it && it->property("text").toString() == label) {
+                                                    return it;
+                                                }
+                                            }
+                                            return nullptr;
+                                        };
+                                        auto checkItem = [&](QObject* menuObj, const QString& label,
+                                                             const QString& expectIcon,
+                                                             qreal expectOffset) -> QQuickItem* {
+                                            QQuickItem* it = findMenuItemByText(menuObj, label);
+                                            if (!it) {
+                                                qWarning().noquote()
+                                                    << QStringLiteral("[Smoke Menu] item not found: %1")
+                                                           .arg(label);
+                                                menuIconsOk = false;
+                                                return nullptr;
+                                            }
+                                            const QString gotIcon =
+                                                it->property("effectiveLeadingIconName").toString();
+                                            const qreal gotOffset =
+                                                it->property("leadingOffset").toReal();
+                                            if (gotIcon != expectIcon ||
+                                                qAbs(gotOffset - expectOffset) > 0.5) {
+                                                qWarning().noquote()
+                                                    << QStringLiteral(
+                                                           "[Smoke Menu] '%1' icon='%2'(exp '%3') "
+                                                           "offset=%4(exp %5)")
+                                                           .arg(label, gotIcon, expectIcon)
+                                                           .arg(gotOffset)
+                                                           .arg(expectOffset);
+                                                menuIconsOk = false;
+                                            }
+                                            return it;
+                                        };
+                                        if (assetMenu != nullptr) {
+                                            checkItem(assetMenu, QStringLiteral("打开方式"),
+                                                      QStringLiteral("external"), 21.0);
+                                            checkItem(assetMenu, QStringLiteral("复制其他"),
+                                                      QString(), 21.0);
+                                            checkItem(assetMenu, QStringLiteral("发送到白板"),
+                                                      QStringLiteral("board"), 21.0);
+                                            QQuickItem* folderSubItem =
+                                                checkItem(assetMenu, QStringLiteral("分组"),
+                                                          QStringLiteral("folder"), 21.0);
+                                            checkItem(assetMenu, QStringLiteral("更多操作"),
+                                                      QStringLiteral("more-horizontal"), 21.0);
+                                            QQuickItem* convertSubItem =
+                                                checkItem(assetMenu, QStringLiteral("转换格式"),
+                                                          QStringLiteral("swap"), 21.0);
+                                            if (folderSubItem != nullptr) {
+                                                QObject* folderSub =
+                                                    folderSubItem->property("subMenu")
+                                                        .value<QObject*>();
+                                                checkItem(folderSub, QStringLiteral("添加到文件夹"),
+                                                          QStringLiteral("folder-plus"), 21.0);
+                                                checkItem(folderSub, QStringLiteral("移动到文件夹"),
+                                                          QString(), 21.0);
+                                                checkItem(folderSub,
+                                                          QStringLiteral("从当前文件夹移除"),
+                                                          QStringLiteral("folder-minus"), 21.0);
+                                            }
+                                            if (convertSubItem != nullptr) {
+                                                QObject* convertSub =
+                                                    convertSubItem->property("subMenu")
+                                                        .value<QObject*>();
+                                                checkItem(convertSub, QStringLiteral("WebP"),
+                                                          QString(), 0.0);
+                                            }
+                                        }
+                                        qInfo().noquote()
+                                            << QStringLiteral("[Smoke Menu] submenuIconsOk=%1")
+                                                   .arg(menuIconsOk ? 1 : 0);
+                                        QCoreApplication::exit(menuIconsOk ? 0 : 14);
                                     };
 
                                     qmlShellCtrl->setInspectorOpen(false);

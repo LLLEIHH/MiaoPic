@@ -89,6 +89,7 @@ Item {
 
     component FormatMenuItem: MContextMenuItem {
         property string fmt: ""
+        reserveLeadingIconSpace: false
         onTriggered: ctxRoot.requestConvertFormat(ctxRoot.targetAssetIds, fmt)
     }
 
@@ -115,6 +116,7 @@ Item {
 
     MContextMenu {
         id: mainMenu
+        objectName: "assetContextMainMenu"
         implicitWidth: 264
 
         // 离线态置顶第一项：一键重定位根目录
@@ -337,10 +339,10 @@ Item {
         // ═══ 六、格式转换、导出与安全删除区（强制视觉置底） ═══
         MContextMenu {
             id: convertFormatMenu
-            title: "转换格式"; leadingIconName: "swap"; menuVisible: !ctxRoot.inTrashView; enabled: !ctxRoot.isOffline
+            title: "转换格式"; leadingIconName: "swap"; reserveLeadingIconSpace: false; menuVisible: !ctxRoot.inTrashView; enabled: !ctxRoot.isOffline
             autoFitWidth: true; implicitWidth: 204
 
-            FormatMenuItem { leadingIconName: "swap"; text: "WebP"; shortcutHint: "高压缩"; fmt: "webp" }
+            FormatMenuItem { text: "WebP"; shortcutHint: "高压缩"; fmt: "webp" }
             FormatMenuItem { text: "JPEG (.jpg)"; shortcutHint: "通用"; fmt: "jpg" }
             FormatMenuItem { text: "PNG"; shortcutHint: "无损"; fmt: "png" }
             FormatMenuItem { text: "BMP"; shortcutHint: "位图"; fmt: "bmp" }

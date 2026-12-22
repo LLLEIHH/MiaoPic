@@ -72,11 +72,11 @@ Item {
             return "<path d='M3 6A2 2 0 0 1 5 4H9.5L11.5 7H19A1.5 1.5 0 0 1 20.5 8.5V10H5.5L3 18Z' " + s + "/>"
                 + "<path d='M3 18L5.5 10H21L18.8 18.5A1.8 1.8 0 0 1 17 20H4.8A1.8 1.8 0 0 1 3 18Z' " + s + "/>"
         case "folder-plus":
-            return "<path d='M3 6A2 2 0 0 1 5 4H9.5L11.5 7H19A2 2 0 0 1 21 9V18A2 2 0 0 1 19 20H5A2 2 0 0 1 3 18Z' " + s + "/>"
-                + "<path d='M12 11V16M9.5 13.5H14.5' " + s + "/>"
+            return "<path d='M12 20H5A2 2 0 0 1 3 18V6A2 2 0 0 1 5 4H9.5L11.5 7H19A2 2 0 0 1 21 9V11.5' " + s + "/>"
+                + "<path d='M17.5 14V20M14.5 17H20.5' " + s + "/>"
         case "folder-minus":
-            return "<path d='M3 6A2 2 0 0 1 5 4H9.5L11.5 7H19A2 2 0 0 1 21 9V18A2 2 0 0 1 19 20H5A2 2 0 0 1 3 18Z' " + s + "/>"
-                + "<path d='M9.5 13.5H14.5' " + s + "/>"
+            return "<path d='M12 20H5A2 2 0 0 1 3 18V6A2 2 0 0 1 5 4H9.5L11.5 7H19A2 2 0 0 1 21 9V11.5' " + s + "/>"
+                + "<path d='M15 14.5L20 19.5M20 14.5L15 19.5' " + s + "/>"
         case "chevron-left":
             return "<path d='M15 6L9 12L15 18' " + s + "/>"
         case "chevron-right":

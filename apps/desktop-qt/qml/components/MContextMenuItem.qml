@@ -13,11 +13,11 @@ MenuItem {
     property string shortcutHint: ""
     property string leadingIconName: ""
     property int leadingIconSize: 14
-    property bool reserveLeadingIconSpace: {
-        const parentMenu = itemDel.menu as MContextMenu
-        return parentMenu ? parentMenu.reserveLeadingIconSpace : (itemDel.leadingIconName.length > 0)
-    }
-    readonly property real leadingOffset: (itemDel.reserveLeadingIconSpace || itemDel.leadingIconName.length > 0)
+    property bool reserveLeadingIconSpace: true
+    readonly property string effectiveLeadingIconName: itemDel.leadingIconName.length > 0
+        ? itemDel.leadingIconName
+        : (itemDel.subMenu !== null ? itemDel.subMenu.icon.name : itemDel.icon.name)
+    readonly property real leadingOffset: (itemDel.reserveLeadingIconSpace || itemDel.effectiveLeadingIconName.length > 0)
         ? (itemDel.leadingIconSize + 7)
         : 0
     readonly property bool showCheckedMark: itemDel.checkedIndicator && itemDel.subMenu === null
@@ -80,12 +80,12 @@ MenuItem {
         anchors.fill: parent
 
         Loader {
-            active: itemDel.leadingIconName.length > 0
+            active: itemDel.effectiveLeadingIconName.length > 0
             anchors.left: parent.left
             anchors.leftMargin: 11
             anchors.verticalCenter: parent.verticalCenter
             sourceComponent: MIcon {
-                name: itemDel.leadingIconName
+                name: itemDel.effectiveLeadingIconName
                 size: itemDel.leadingIconSize
                 color: {
                     if (!itemDel.enabled) return Theme.textMuted

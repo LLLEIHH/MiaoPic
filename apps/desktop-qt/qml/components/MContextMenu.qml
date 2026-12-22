@@ -18,6 +18,7 @@ Menu {
     property Menu pendingSubMenu: null
     property MContextMenuItem pendingSubMenuItem: null
     objectName: menuVisible ? "" : "hiddenSubMenu"
+    icon.name: menuRoot.leadingIconName
 
     cascade: true
     popupType: Popup.Item
@@ -184,8 +185,7 @@ Menu {
 
     delegate: MContextMenuItem {
         id: subItemDel
-        readonly property MContextMenu childMenu: subItemDel.subMenu as MContextMenu
-        leadingIconName: subItemDel.childMenu ? subItemDel.childMenu.leadingIconName : ""
+        leadingIconName: subItemDel.subMenu !== null ? subItemDel.subMenu.icon.name : ""
         reserveLeadingIconSpace: menuRoot.reserveLeadingIconSpace
         visible: subItemDel.subMenu !== null ? (subItemDel.subMenu.objectName !== "hiddenSubMenu") : true
         implicitWidth: menuRoot.autoFitWidth
