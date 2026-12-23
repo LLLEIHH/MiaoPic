@@ -13,6 +13,7 @@ Item {
     readonly property bool visualOpen: hueBar.open && hueBar._appeared
     property Item backdropSource: null
     property bool scrollThrottled: false
+    property bool backdropFrozen: false
     property string hoveredName: ""
 
     signal colorChosen(string colorToken)
@@ -36,6 +37,7 @@ Item {
         anchors.fill: parent
         backdropSource: hueBar.backdropSource
         throttleActive: hueBar.scrollThrottled
+        freezeBackdrop: hueBar.backdropFrozen
         tintColor: Theme.glassHud
         borderColor: Theme.borderHud
         cornerRadius: 19

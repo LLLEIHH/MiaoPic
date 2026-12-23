@@ -10,6 +10,7 @@ Item {
 
     property Item backdropSource: null
     property bool scrollThrottled: false
+    property bool backdropFrozen: false
     property var selectedAssetIds: []
     property bool inTrashView: LibraryController.activeSection === "trash"
 
@@ -72,6 +73,7 @@ Item {
             anchors.fill: parent
             backdropSource: barRoot.backdropSource
             throttleActive: barRoot.scrollThrottled
+            freezeBackdrop: barRoot.backdropFrozen
             tintColor: Theme.glassPopover
             borderColor: Theme.borderHud
             cornerRadius: 18
@@ -163,6 +165,7 @@ Item {
             anchors.fill: parent
             backdropSource: barRoot.backdropSource
             throttleActive: barRoot.scrollThrottled
+            freezeBackdrop: barRoot.backdropFrozen
             tintColor: Theme.glassHud
             borderColor: Theme.accentRing
             cornerRadius: 21

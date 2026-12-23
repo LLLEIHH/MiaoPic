@@ -14,13 +14,14 @@ namespace miaopic {
 
 namespace {
 
-constexpr std::array<const char*, 24> kCardPropNames = {
+constexpr std::array<const char*, 25> kCardPropNames = {
     "cardHydrating",     "cardIndex",         "cardFooterHeight", "isHovered",
     "isSelected",        "cardInViewport",    "cardLodSettled",
-    "cardFastScrolling", "cardTitle",         "cardSubtitle",     "cardOffline",
-    "cardAssetId",       "cardHdrType",       "cardColorBadge",   "cardRating",       "cardExt",
-    "cardColors",        "cardThumbRevision", "cardNaturalWidth", "cardNaturalHeight",
-    "cardStackId",       "cardStackCount",    "cardProvenance",   "cardImageUrl",
+    "cardFastScrolling", "cardTransitioning", "cardTitle",        "cardSubtitle",
+    "cardOffline",       "cardAssetId",       "cardHdrType",      "cardColorBadge",
+    "cardRating",        "cardExt",           "cardColors",       "cardThumbRevision",
+    "cardNaturalWidth",  "cardNaturalHeight", "cardStackId",      "cardStackCount",
+    "cardProvenance",    "cardImageUrl",
 };
 
 }  // namespace
@@ -55,7 +56,7 @@ MasonryViewportItem::MasonryViewportItem(QQuickItem* parent) : QQuickItem(parent
     });
 
     initSingleShot(m_poolTrimTimer, 2500);
-    connect(&m_poolTrimTimer, &QTimer::timeout, this, [this]() { trimFreePool(24); });
+    connect(&m_poolTrimTimer, &QTimer::timeout, this, [this]() { trimFreePool(40); });
 }
 
 void MasonryViewportItem::setCardDelegate(QQmlComponent* delegate) {
@@ -375,10 +376,9 @@ void MasonryViewportItem::pullFromController() {
 }
 
 void MasonryViewportItem::setCardGeometry(QQuickItem* item, const LayoutCard& card) const {
-    item->setX(static_cast<double>(card.x));
-    item->setY(static_cast<double>(card.y) + m_topPadding - m_scrollY);
-    item->setWidth(static_cast<double>(card.w));
-    item->setHeight(static_cast<double>(card.h));
+    item->setPosition(QPointF(static_cast<double>(card.x),
+                              static_cast<double>(card.y) + m_topPadding - m_scrollY));
+    item->setSize(QSizeF(static_cast<double>(card.w), static_cast<double>(card.h)));
 }
 
 void MasonryViewportItem::syncVisibleCards(bool forceUpdateGeometry) {
@@ -503,7 +503,7 @@ void MasonryViewportItem::syncVisibleCards(bool forceUpdateGeometry) {
         m_seenScratch[idx] = 0;
     }
 
-    if (m_freePool.size() > 24) m_poolTrimTimer.start();
+    if (m_freePool.size() > 40) m_poolTrimTimer.start();
 }
 
 QQuickItem* MasonryViewportItem::acquireCardItem(const LayoutCard& card) {
@@ -513,7 +513,9 @@ QQuickItem* MasonryViewportItem::acquireCardItem(const LayoutCard& card) {
         item = m_freePool.back();
         m_freePool.pop_back();
     } else {
-        QObject* rawObj = m_cardDelegate->beginCreate(qmlContext(this));
+        QQmlContext* ctx = qmlContext(this);
+        if (!ctx) ctx = m_cardDelegate->creationContext();
+        QObject* rawObj = m_cardDelegate->beginCreate(ctx);
         item = qobject_cast<QQuickItem*>(rawObj);
         if (!item) {
             delete rawObj;
@@ -551,6 +553,7 @@ void MasonryViewportItem::applyCardData(QQuickItem* item, const LayoutCard& card
     set(CardProp::InViewport, inVp);
     set(CardProp::LodSettled, m_lodSettled);
     set(CardProp::FastScrolling, m_fastScrolling);
+    set(CardProp::Transitioning, m_layoutTransitionActive);
     set(CardProp::Title, snap.title);
     set(CardProp::Subtitle, snap.subtitle);
     set(CardProp::Offline, snap.offline);
@@ -602,6 +605,7 @@ void MasonryViewportItem::releaseAllCards() {
     m_layoutTransitionArmed = false;
     m_layoutTransitionActive = false;
     m_transitionStartRects.clear();
+    m_transitionEntries.clear();
     m_transitionFromBuffer.reset();
     for (auto it = m_activeCards.begin(); it != m_activeCards.end(); ++it) delete it.value().item;
     m_activeCards.clear();

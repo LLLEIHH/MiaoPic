@@ -68,8 +68,10 @@ void MasonryViewportItem::cancelLayoutTransition() {
     m_transitionAnchorIndex = -1;
     m_transitionAnchorOffset = 0.0;
     m_transitionStartRects.clear();
+    m_transitionEntries.clear();
     m_transitionFromBuffer.reset();
     if (wasActive) {
+        broadcastActiveCardProp(CardProp::Transitioning, false);
         if (!m_scrolling && !m_lodSettled) {
             m_lodSettled = true;
             broadcastActiveCardProp(CardProp::LodSettled, true);
@@ -128,24 +130,64 @@ void MasonryViewportItem::startTransitionFromNewLayout() {
         broadcastActiveCardProp(CardProp::LodSettled, false);
     }
 
-    // 预挂载目标视口内即将滑入的卡片，同时保留当前已在屏的卡片直至动画结束再回收，
-    // 避免开合过程中底部卡片突然闪烁消失或卡顿。
-    const double effectiveOverscan = m_fastScrolling ? 0.0 : m_overscan;
+    // 仅预挂载目标严格可见视口内即将滑入的卡片（屏幕外 overscan 延迟到动画结束后由 syncVisibleCards 补齐），
+    // 消除首帧在自由池为空时同步实例化十几张屏幕外 QML 卡片引发的明显卡顿。
+    const double startVisTop = m_transitionStartScrollY - m_topPadding;
+    const double startVisBottom = startVisTop + height();
     const double endVisTop = m_transitionEndScrollY - m_topPadding;
     const double endVisBottom = endVisTop + height();
-    if (endVisBottom + effectiveOverscan > 0.0) {
-        m_index->queryVisible(newCards, std::max(0.0, endVisTop - effectiveOverscan),
-                              endVisBottom + effectiveOverscan, m_visibleScratch);
+    const uint64_t curDataEpoch = m_controller ? m_controller->dataEpoch() : 0;
+    const double curFooterH = m_buffer->footerHeight();
+    if (endVisBottom > 0.0) {
+        m_index->queryVisible(newCards, std::max(0.0, endVisTop), endVisBottom, m_visibleScratch);
         for (uint32_t idx : m_visibleScratch) {
             if (m_activeCards.contains(idx)) continue;
             const LayoutCard& card = newCards[idx];
             if (QQuickItem* item = acquireCardItem(card); item) {
                 const bool inVp = (static_cast<double>(card.y + card.h) > endVisTop) &&
                                   (static_cast<double>(card.y) < endVisBottom);
-                m_activeCards.insert(idx, ActiveCardSlot{item, inVp});
+                m_activeCards.insert(idx, ActiveCardSlot{item, inVp, curDataEpoch, curFooterH});
             }
         }
     }
+
+    // 预构建连续扁平过渡条目并跳过起止全程处于屏幕外的缓冲区卡片：
+    // 动画每帧零 QHash 查找、零离屏卡片重排，同时合并 setPosition + setSize 减少 geometryChange 次数。
+    constexpr double kVisMargin = 48.0;
+    m_transitionEntries.clear();
+    m_transitionEntries.reserve(static_cast<size_t>(m_activeCards.size()));
+    for (auto it = m_activeCards.cbegin(); it != m_activeCards.cend(); ++it) {
+        QQuickItem* item = it.value().item;
+        const uint32_t idx = it.key();
+        if (!item || idx >= newCards.size()) continue;
+        const LayoutCard& dst = newCards[idx];
+        QRectF src;
+        if (!lookupTransitionStartRect(idx, &src)) {
+            src = QRectF(static_cast<double>(dst.x), static_cast<double>(dst.y),
+                         static_cast<double>(dst.w), static_cast<double>(dst.h));
+        }
+        const bool startVisible = (src.y() + src.height() > startVisTop - kVisMargin) &&
+                                  (src.y() < startVisBottom + kVisMargin);
+        const bool endVisible =
+            (static_cast<double>(dst.y + dst.h) > endVisTop - kVisMargin) &&
+            (static_cast<double>(dst.y) < endVisBottom + kVisMargin);
+        if (!startVisible && !endVisible) continue;
+
+        TransitionEntry entry;
+        entry.item = item;
+        entry.x0 = src.x();
+        entry.y0 = src.y();
+        entry.w0 = src.width();
+        entry.h0 = src.height();
+        entry.dx = static_cast<double>(dst.x) - entry.x0;
+        entry.dy = static_cast<double>(dst.y) - entry.y0;
+        entry.dw = static_cast<double>(dst.w) - entry.w0;
+        entry.dh = static_cast<double>(dst.h) - entry.h0;
+        entry.sizeChanged = (std::abs(entry.dw) > 0.01) || (std::abs(entry.dh) > 0.01);
+        m_transitionEntries.push_back(entry);
+    }
+
+    broadcastActiveCardProp(CardProp::Transitioning, true);
 
     applyTransitionGeometry(0.0);
     emit layoutMetricsChanged();
@@ -173,26 +215,13 @@ void MasonryViewportItem::applyTransitionGeometry(double t) {
         }
     }
 
-    const auto newCards = m_buffer->cards();
-    const double invT = 1.0 - t;
-    for (auto it = m_activeCards.cbegin(); it != m_activeCards.cend(); ++it) {
-        QQuickItem* item = it.value().item;
-        const uint32_t idx = it.key();
-        if (!item || idx >= newCards.size()) continue;
-        const LayoutCard& dst = newCards[idx];
-        QRectF src;
-        if (!lookupTransitionStartRect(idx, &src)) {
-            src = QRectF(static_cast<double>(dst.x), static_cast<double>(dst.y),
-                         static_cast<double>(dst.w), static_cast<double>(dst.h));
+    const double yOffset = m_topPadding - m_scrollY;
+    for (const TransitionEntry& e : m_transitionEntries) {
+        if (!e.item) continue;
+        e.item->setPosition(QPointF(e.x0 + e.dx * t, e.y0 + e.dy * t + yOffset));
+        if (e.sizeChanged) {
+            e.item->setSize(QSizeF(e.w0 + e.dw * t, e.h0 + e.dh * t));
         }
-        const double x = src.x() * invT + static_cast<double>(dst.x) * t;
-        const double y = src.y() * invT + static_cast<double>(dst.y) * t;
-        const double w = src.width() * invT + static_cast<double>(dst.w) * t;
-        const double h = src.height() * invT + static_cast<double>(dst.h) * t;
-        item->setX(x);
-        item->setY(y + m_topPadding - m_scrollY);
-        item->setWidth(w);
-        item->setHeight(h);
     }
 }
 
@@ -200,6 +229,7 @@ void MasonryViewportItem::finishLayoutTransition() {
     m_layoutTransitionArmed = false;
     if (!m_layoutTransitionActive) {
         m_transitionStartRects.clear();
+        m_transitionEntries.clear();
         m_transitionFromBuffer.reset();
         return;
     }
@@ -220,6 +250,7 @@ void MasonryViewportItem::finishLayoutTransition() {
     m_transitionAnchorIndex = -1;
     m_transitionAnchorOffset = 0.0;
     m_transitionStartRects.clear();
+    m_transitionEntries.clear();
     m_transitionFromBuffer.reset();
 
     if (m_buffer) {
@@ -232,6 +263,7 @@ void MasonryViewportItem::finishLayoutTransition() {
     }
 
     syncVisibleCards(false);
+    broadcastActiveCardProp(CardProp::Transitioning, false);
     if (!m_scrolling && !m_lodSettled) {
         m_lodSettled = true;
         broadcastActiveCardProp(CardProp::LodSettled, true);

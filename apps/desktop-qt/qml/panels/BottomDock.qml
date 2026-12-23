@@ -10,6 +10,7 @@ Item {
 
     property Item backdropSource: null
     property bool scrollThrottled: false
+    property bool backdropFrozen: false
     property int selectedCount: 0
     property var selectedAssetIds: []
     property int currentRating: 0
@@ -52,6 +53,7 @@ Item {
         anchors.fill: parent
         backdropSource: dockRoot.backdropSource
         throttleActive: dockRoot.scrollThrottled
+        freezeBackdrop: dockRoot.backdropFrozen
         tintColor: Theme.glassHud
         borderColor: Theme.borderHud
         cornerRadius: Theme.radiusDock

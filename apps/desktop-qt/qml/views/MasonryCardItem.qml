@@ -2,7 +2,6 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
-import QtQuick.Layouts
 import MiaoPic
 
 Item {
@@ -32,6 +31,7 @@ Item {
     property bool cardInViewport: true
     property bool cardHydrating: false
     property bool cardFastScrolling: false
+    property bool cardTransitioning: false
     property bool galleryActive: true
     property bool galleryPaused: false
     property var gridLutSource: null
@@ -41,10 +41,16 @@ Item {
 
     readonly property bool shouldLoadThumb: card.galleryActive && card.visible && !card.cardHydrating && !card.cardOffline && card.cardImageUrl.length > 0
     readonly property bool isHdrAsset: card.cardHdrType.length > 0 && card.cardHdrType !== "none"
-    readonly property real physicalWidth: Math.max(1, mediaArea.width > 0 ? mediaArea.width : (card.width - 2)) * AppShellController.windowDpr
-    readonly property real physicalHeight: Math.max(1, mediaArea.height > 0 ? mediaArea.height : Math.max(1, card.height - card.cardFooterHeight - 2)) * AppShellController.windowDpr
+    readonly property real physicalWidth: card.cardLodSettled
+        ? (Math.max(1, mediaArea.width > 0 ? mediaArea.width : (card.width - 2)) * AppShellController.windowDpr)
+        : 0
+    readonly property real physicalHeight: card.cardLodSettled
+        ? (Math.max(1, mediaArea.height > 0 ? mediaArea.height : Math.max(1, card.height - card.cardFooterHeight - 2)) * AppShellController.windowDpr)
+        : 0
     readonly property int effectiveBucket: AppShellController.recommendedThumbBucket
-    readonly property int lodTargetEdge: Math.max(512, Math.min(1536, Math.ceil(Math.max(card.physicalWidth, card.physicalHeight) / 128) * 128))
+    readonly property int lodTargetEdge: card.cardLodSettled
+        ? Math.max(512, Math.min(1536, Math.ceil(Math.max(card.physicalWidth, card.physicalHeight) / 128) * 128))
+        : 512
     readonly property bool wantLodUpgrade: card.shouldLoadThumb && !card.galleryPaused && !card.cardFastScrolling
         && AppShellController.thumbMode === "quality" && card.cardInViewport && card.cardLodSettled
         && thumbImage.status === Image.Ready && thumbImage.implicitWidth > 0 && thumbImage.implicitHeight > 0
@@ -259,26 +265,54 @@ Item {
                 anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 10; rightMargin: 10 }
                 spacing: 3
 
-                MText {
+                Item {
                     width: parent.width
-                    text: card.cardTitle.length > 0 ? card.cardTitle : ("#" + card.cardIndex)
-                    color: (card.isSelected || card.isHovered) ? Theme.textPrimary : Theme.textEmphasis
-                    fontSize: Theme.fontSizeMd
-                    fontWeight: card.isSelected ? Theme.weightEmphasis : Theme.weightRegular
-                    elideRight: true
+                    height: titleText.implicitHeight
+                    clip: card.cardTransitioning
+
+                    MText {
+                        id: titleText
+                        anchors { left: parent.left; verticalCenter: parent.verticalCenter }
+                        width: card.cardTransitioning ? implicitWidth : parent.width
+                        text: card.cardTitle.length > 0 ? card.cardTitle : ("#" + card.cardIndex)
+                        color: (card.isSelected || card.isHovered) ? Theme.textPrimary : Theme.textEmphasis
+                        fontSize: Theme.fontSizeMd
+                        fontWeight: card.isSelected ? Theme.weightEmphasis : Theme.weightRegular
+                        elideRight: !card.cardTransitioning
+                    }
                 }
 
-                RowLayout {
-                    width: parent.width; spacing: 6
-                    MText {
-                        Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.alignment: Qt.AlignVCenter
-                        text: card.cardSubtitle.length > 0 ? card.cardSubtitle : (Math.round(card.width) + "×" + Math.round(card.height))
-                        color: card.cardOffline ? Theme.statusBusy : Theme.textMuted
-                        fontSize: Theme.fontSizeXs; elideRight: true
+                Item {
+                    width: parent.width
+                    height: Math.max(subtitleText.implicitHeight, dotRow.implicitHeight)
+
+                    Item {
+                        anchors {
+                            left: parent.left
+                            right: dotRow.visible ? dotRow.left : parent.right
+                            rightMargin: dotRow.visible ? 6 : 0
+                            top: parent.top
+                            bottom: parent.bottom
+                        }
+                        clip: card.cardTransitioning
+
+                        MText {
+                            id: subtitleText
+                            anchors { left: parent.left; verticalCenter: parent.verticalCenter }
+                            width: card.cardTransitioning ? implicitWidth : parent.width
+                            text: card.cardSubtitle.length > 0
+                                ? card.cardSubtitle
+                                : ((card.cardNaturalWidth > 0 && card.cardNaturalHeight > 0)
+                                    ? (card.cardNaturalWidth + "×" + card.cardNaturalHeight) : "")
+                            color: card.cardOffline ? Theme.statusBusy : Theme.textMuted
+                            fontSize: Theme.fontSizeXs
+                            elideRight: !card.cardTransitioning
+                        }
                     }
+
                     Row {
                         id: dotRow
-                        Layout.alignment: Qt.AlignVCenter
+                        anchors { right: parent.right; verticalCenter: parent.verticalCenter }
                         visible: card.cardColors && card.cardColors.length > 0; spacing: 3
                         Rectangle { visible: card.cardColors && card.cardColors.length > 0; width: 6; height: 6; radius: 3; color: (card.cardColors && card.cardColors.length > 0) ? card.cardColors[0] : "transparent"; border.width: 0.5; border.color: Theme.borderCard }
                         Rectangle { visible: card.cardColors && card.cardColors.length > 1; width: 6; height: 6; radius: 3; color: (card.cardColors && card.cardColors.length > 1) ? card.cardColors[1] : "transparent"; border.width: 0.5; border.color: Theme.borderCard }

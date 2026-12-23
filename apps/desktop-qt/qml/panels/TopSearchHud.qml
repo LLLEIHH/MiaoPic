@@ -11,6 +11,7 @@ Item {
     property Item backdropSource: null
     property Item windowRoot: null
     property bool scrollThrottled: false
+    property bool backdropFrozen: false
 
     signal omniSubmitted(string query)
     signal omniSaveSmartFolder(string query)
@@ -143,6 +144,7 @@ Item {
         anchors.fill: parent
         backdropSource: hudRoot.backdropSource
         throttleActive: hudRoot.scrollThrottled
+        freezeBackdrop: hudRoot.backdropFrozen
         tintColor: Theme.glassHeader
         adaptiveContentTint: true
         contentTintColor: Theme.glassHeaderContent

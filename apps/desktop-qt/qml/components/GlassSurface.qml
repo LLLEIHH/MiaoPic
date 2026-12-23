@@ -27,6 +27,7 @@ Item {
     property bool liveBackdrop: true
     property int captureEpoch: 0
     property bool throttleActive: false
+    property bool freezeBackdrop: false
     property int throttleIntervalMs: 60
 
     function scheduleBackdropUpdate(): void {
@@ -57,7 +58,7 @@ Item {
         id: scrollThrottleTimer
         interval: Math.max(33, root.throttleIntervalMs)
         repeat: true
-        running: root.blurActive && root.liveBackdrop && root.throttleActive && !AppShellController.galleryFastScrolling
+        running: root.blurActive && root.liveBackdrop && root.throttleActive && !root.freezeBackdrop && !AppShellController.galleryFastScrolling
         onTriggered: root.scheduleBackdropUpdate()
     }
 
@@ -83,13 +84,29 @@ Item {
         }
     }
 
-    Component.onCompleted: root.requestStaticCapture()
+    Component.onCompleted: {
+        if (root.width > 1 && root.height > 1) {
+            root.latchedWidth = root.width
+            root.latchedHeight = root.height
+            if (root.backdropSource) {
+                const origin = root.mapToItem(root.backdropSource, 0, 0)
+                root.latchedCaptureRect = Qt.rect(origin.x, origin.y, root.width, root.height)
+            }
+        }
+        root.requestStaticCapture()
+    }
     onBlurActiveChanged: root.requestStaticCapture()
     onCaptureEpochChanged: root.requestStaticCapture()
     onCaptureRectChanged: root.requestStaticCapture()
     onThrottleActiveChanged: {
-        if (!root.throttleActive && root.blurActive && root.liveBackdrop && !AppShellController.galleryFastScrolling) {
+        if (!root.throttleActive && !root.freezeBackdrop && root.blurActive && root.liveBackdrop && !AppShellController.galleryFastScrolling) {
             root.scheduleBackdropUpdate()
+        }
+    }
+    onFreezeBackdropChanged: {
+        if (!root.freezeBackdrop && root.blurActive && !AppShellController.galleryFastScrolling) {
+            if (root.liveBackdrop) Qt.callLater(() => root.scheduleBackdropUpdate())
+            else root.requestStaticCapture()
         }
     }
 
@@ -99,8 +116,37 @@ Item {
     readonly property Item anc3: anc2 ? anc2.parent : null
     readonly property Item anc4: anc3 ? anc3.parent : null
 
-    // 动态计算自身在 backdropSource 坐标系中的精确采样区域（支持任意层级嵌套）
+    property rect latchedCaptureRect: Qt.rect(0, 0, 1, 1)
+    property real latchedWidth: 1
+    property real latchedHeight: 1
+
+    Binding {
+        target: root
+        property: "latchedCaptureRect"
+        value: root.captureRect
+        when: !root.freezeBackdrop
+        restoreMode: Binding.RestoreNone
+    }
+    Binding {
+        target: root
+        property: "latchedWidth"
+        value: root.width
+        when: !root.freezeBackdrop
+        restoreMode: Binding.RestoreNone
+    }
+    Binding {
+        target: root
+        property: "latchedHeight"
+        value: root.height
+        when: !root.freezeBackdrop
+        restoreMode: Binding.RestoreNone
+    }
+
+    // 动态计算自身在 backdropSource 坐标系中的精确采样区域（支持任意层级嵌套；过渡冻结期间短路断开每帧重算）
     readonly property rect captureRect: {
+        if (root.freezeBackdrop) {
+            return Qt.rect(0, 0, 1, 1)
+        }
         const _trigger = root.x + root.y + root.width + root.height + root.captureEpoch + (root.visible ? 1 : 0)
             + (root.anc1 ? (root.anc1.x + root.anc1.y + root.anc1.width + root.anc1.height) : 0)
             + (root.anc2 ? (root.anc2.x + root.anc2.y + root.anc2.width + root.anc2.height) : 0)
@@ -178,14 +224,16 @@ Item {
                         id: backdropCapture
                         anchors.fill: parent
                         sourceItem: root.backdropSource
-                        // 高速滚动/拖拽滑块期间完全冻结；常规滚轮滚动期切入节流抓拍（~16.7Hz），停滚立即刷新；
+                        // 高速滚动/拖拽滑块或布局退避动画期间完全冻结；常规滚轮滚动期切入节流抓拍（~16.7Hz），停滚立即刷新；
                         // 静态弹窗与浮层使用 liveBackdrop: false 单帧抓拍，按 0.5× 边长采样供高斯模糊消费
-                        live: root.blurActive && root.liveBackdrop && !AppShellController.galleryFastScrolling && !root.throttleActive
+                        live: root.blurActive && root.liveBackdrop && !root.freezeBackdrop && !AppShellController.galleryFastScrolling && !root.throttleActive
                         hideSource: false
-                        sourceRect: root.captureRect
+                        sourceRect: root.latchedCaptureRect
                         textureSize: {
                             const s = Math.max(0.15, Math.min(1.0, root.backdropCaptureScale))
-                            return Qt.size(Math.max(1, Math.round(root.width * s)), Math.max(1, Math.round(root.height * s)))
+                            const w = root.latchedWidth > 1 ? root.latchedWidth : root.width
+                            const h = root.latchedHeight > 1 ? root.latchedHeight : root.height
+                            return Qt.size(Math.max(1, Math.round(w * s)), Math.max(1, Math.round(h * s)))
                         }
                         visible: false
                     }
@@ -232,9 +280,13 @@ Item {
                                     anchors.fill: parent
                                     sourceItem: blurEffect
                                     hideSource: true
-                                    live: true
+                                    live: !root.freezeBackdrop && !AppShellController.galleryFastScrolling
                                     smooth: true
-                                    textureSize: Qt.size(Math.max(1, Math.round(root.width * 0.5)), Math.max(1, Math.round(root.height * 0.5)))
+                                    textureSize: {
+                                        const w = root.latchedWidth > 1 ? root.latchedWidth : root.width
+                                        const h = root.latchedHeight > 1 ? root.latchedHeight : root.height
+                                        return Qt.size(Math.max(1, Math.round(w * 0.5)), Math.max(1, Math.round(h * 0.5)))
+                                    }
                                     visible: false
                                 }
 

@@ -259,10 +259,12 @@ Window {
                 property real aiDockReservedWidth: aiChatSidebarLoader.shouldShow ? (aiChatSidebarLoader.width + 16) : 0
                 Behavior on aiDockReservedWidth { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutQuart } }
                 readonly property real bottomDockCenterOffset: -Math.max(canvasArea.inspectorReservedWidth, canvasArea.aiDockReservedWidth) * 0.5
-                readonly property bool hudScrollThrottled: (root.currentPageIndex === 0 && galleryView.scrolling)
-                    || (root.currentPageIndex === 1 && boardLoader.item !== null && Boolean(boardLoader.item.viewportMoving))
+                readonly property bool hudBackdropFrozen: inspectorTransitionPreparing
                     || inspectorWidthAnim.running
                     || appSidebar.resizingOrAnimating
+                readonly property bool hudScrollThrottled: (root.currentPageIndex === 0 && galleryView.scrolling)
+                    || (root.currentPageIndex === 1 && boardLoader.item !== null && Boolean(boardLoader.item.viewportMoving))
+                    || canvasArea.hudBackdropFrozen
 
                 property real inspectorTargetReservedWidth: AppShellController.inspectorOpen
                     ? inspectorFullReservedWidth : 0
@@ -276,11 +278,12 @@ Window {
                 property real inspectorReservedWidth: 0
                 property real inspectorTransitionStart: 0
                 property real inspectorTransitionEnd: 0
+                property bool inspectorTransitionPreparing: false
                 property bool inspectorAnimCancelled: false
                 property bool inspectorSlideSynced: false
                 readonly property real inspectorTransitionProgress: {
                     const span = inspectorTransitionEnd - inspectorTransitionStart
-                    if (!inspectorWidthAnim.running || Math.abs(span) < 0.5) return 1.0
+                    if ((!inspectorWidthAnim.running && !inspectorTransitionPreparing) || Math.abs(span) < 0.5) return 1.0
                     return Math.max(0.0, Math.min(1.0, (inspectorReservedWidth - inspectorTransitionStart) / span))
                 }
 
@@ -312,6 +315,29 @@ Window {
                     }
                 }
 
+                // 准备帧与动画起跑解耦：先完成目标布局计算、可视区新卡片挂载与首帧 SceneGraph 同步，
+                // 下一帧再启动 OutQuart 缓动，避免首帧同步耗时被动画时钟吞掉导致开局跳帧卡顿
+                Timer {
+                    id: inspectorAnimKickTimer
+                    interval: 16
+                    repeat: false
+                    onTriggered: {
+                        if (!canvasArea.inspectorTransitionPreparing) return
+                        const targetW = canvasArea.inspectorTransitionEnd
+                        if (Math.abs(canvasArea.inspectorReservedWidth - targetW) < 0.5) {
+                            canvasArea.inspectorTransitionPreparing = false
+                            canvasArea.inspectorReservedWidth = targetW
+                            galleryView.finishInspectorTransition()
+                            canvasArea.syncInspectorSlideMode()
+                            return
+                        }
+                        inspectorWidthAnim.from = canvasArea.inspectorReservedWidth
+                        inspectorWidthAnim.to = targetW
+                        inspectorWidthAnim.start()
+                        canvasArea.inspectorTransitionPreparing = false
+                    }
+                }
+
                 NumberAnimation {
                     id: inspectorWidthAnim
                     target: canvasArea
@@ -326,7 +352,9 @@ Window {
 
                 onInspectorTargetReservedWidthChanged: {
                     const targetW = canvasArea.inspectorTargetReservedWidth
+                    inspectorAnimKickTimer.stop()
                     if (Math.abs(canvasArea.inspectorReservedWidth - targetW) < 0.5) {
+                        canvasArea.inspectorTransitionPreparing = false
                         canvasArea.inspectorAnimCancelled = true
                         inspectorWidthAnim.stop()
                         canvasArea.inspectorAnimCancelled = false
@@ -338,12 +366,11 @@ Window {
                     canvasArea.inspectorAnimCancelled = true
                     inspectorWidthAnim.stop()
                     canvasArea.inspectorAnimCancelled = false
+                    canvasArea.inspectorTransitionPreparing = true
                     canvasArea.inspectorTransitionStart = canvasArea.inspectorReservedWidth
                     canvasArea.inspectorTransitionEnd = targetW
                     galleryView.beginInspectorTransition(Math.max(100, canvasArea.width - targetW - 28))
-                    inspectorWidthAnim.from = canvasArea.inspectorReservedWidth
-                    inspectorWidthAnim.to = targetW
-                    inspectorWidthAnim.start()
+                    inspectorAnimKickTimer.restart()
                 }
 
                 // 主画布玻璃着色层置于 stageBackdrop 背后且在顶栏下方起绘，避免顶栏与底色二次叠加造成顶栏偏深
@@ -431,6 +458,7 @@ Window {
                     z: 30
                     backdropSource: stageBackdrop
                     scrollThrottled: canvasArea.hudScrollThrottled
+                    backdropFrozen: canvasArea.hudBackdropFrozen
                     windowRoot: shellRoot
                     onOmniSubmitted: (q) => {
                         if (q.length > 0 && /(?:^|\s)[?？]/.test(q)) {
@@ -476,6 +504,7 @@ Window {
                             open: visualFilterBar.shouldShow
                             backdropSource: stageBackdrop
                             scrollThrottled: canvasArea.hudScrollThrottled
+                            backdropFrozen: canvasArea.hudBackdropFrozen
                         }
                     }
                 }
@@ -513,6 +542,7 @@ Window {
                             open: hueBar.shouldShow
                             backdropSource: stageBackdrop
                             scrollThrottled: canvasArea.hudScrollThrottled
+                            backdropFrozen: canvasArea.hudBackdropFrozen
                             onColorChosen: (tok) => { topSearchHud.applyOmniHint(tok); topSearchHud.blurOmniBar(); shellRoot.forceActiveFocus() }
                             onClearRequested: topSearchHud.clearOmniBar()
                         }
@@ -550,6 +580,7 @@ Window {
                         MultiSelectBar {
                             backdropSource: stageBackdrop
                             scrollThrottled: canvasArea.hudScrollThrottled
+                            backdropFrozen: canvasArea.hudBackdropFrozen
                             selectedAssetIds: galleryView.selectedAssetIds
                             onRequestClearSelection: galleryView.clearSelection()
                             onRequestSelectAll: galleryView.selectAll()
@@ -613,6 +644,7 @@ Window {
                     z: bottomDock.popoverOpen ? 26 : 20
                     backdropSource: stageBackdrop
                     scrollThrottled: canvasArea.hudScrollThrottled
+                    backdropFrozen: canvasArea.hudBackdropFrozen
                     selectedCount: galleryView.selectedCount
                     selectedAssetIds: galleryView.selectedAssetIds
                     currentRating: (OrganizeController.activeDetail && OrganizeController.activeDetail.rating !== undefined) ? Number(OrganizeController.activeDetail.rating) : 0
@@ -759,8 +791,9 @@ Window {
                 FloatingInspector {
                     objectName: "floatingInspectorPanel"
                     anchors { top: parent.top; bottom: parent.bottom; right: parent.right }
-                    backdropSource: lightbox.open ? lightbox : stageBackdrop
+                    backdropSource: lightbox.open ? lightbox : null
                     scrollThrottled: canvasArea.hudScrollThrottled
+                    backdropFrozen: canvasArea.hudBackdropFrozen
                     externalReveal: (canvasArea.inspectorSlideSynced && !lightbox.open && !lightbox.closing)
                         ? Math.max(0.0, Math.min(1.0, canvasArea.inspectorReservedWidth / Math.max(1, canvasArea.inspectorFullReservedWidth)))
                         : -1

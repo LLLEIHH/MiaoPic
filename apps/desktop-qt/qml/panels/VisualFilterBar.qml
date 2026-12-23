@@ -13,6 +13,7 @@ Item {
     readonly property bool visualOpen: filterBar.open && filterBar._appeared
     property Item backdropSource: null
     property bool scrollThrottled: false
+    property bool backdropFrozen: false
 
     Component.onCompleted: Qt.callLater(() => { filterBar._appeared = true })
 
@@ -29,6 +30,7 @@ Item {
         anchors.fill: parent
         backdropSource: filterBar.backdropSource
         throttleActive: filterBar.scrollThrottled
+        freezeBackdrop: filterBar.backdropFrozen
         tintColor: Theme.glassPopover
         borderColor: Theme.borderHud
         cornerRadius: Theme.radiusHud

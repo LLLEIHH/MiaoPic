@@ -268,12 +268,20 @@ Item {
         controller: LibraryController
         cardDelegate: galleryCardComp
         overscan: 240
-        topPadding: galleryRoot.baseTopPadding + (galleryRoot.hasSubfolders ? (subfolderSection.estimatedHeight + 14) : 0)
+        topPadding: 0
+        Binding {
+            target: viewport
+            property: "topPadding"
+            value: galleryRoot.baseTopPadding + (galleryRoot.hasSubfolders ? (subfolderSection.estimatedHeight + 14) : 0)
+            when: !galleryRoot.inspectorTransitionActive
+            restoreMode: Binding.RestoreNone
+        }
         bottomPadding: galleryRoot.bottomSafeInset
         layoutTransitionProgress: galleryRoot.inspectorTransitionProgress
 
         onFastScrollingChanged: AppShellController.galleryFastScrolling = viewport.fastScrolling
         onScrollYChanged: {
+            if (galleryRoot.inspectorTransitionActive) return
             if (LibraryController.hasMoreAssets && !LibraryController.loadingMoreAssets
                 && viewport.maxScrollY > 0 && (viewport.maxScrollY - viewport.scrollY) < 1800) {
                 LibraryController.loadMoreAssets()
@@ -300,7 +308,8 @@ Item {
             visible: galleryRoot.hasSubfolders && (galleryRoot.baseTopPadding - viewport.scrollY + subfolderSection.estimatedHeight) > -240
             x: 0; y: galleryRoot.baseTopPadding - viewport.scrollY; width: viewport.width; z: 500
             viewportScrollY: viewport.scrollY; viewportHeight: viewport.height; sectionBaseY: galleryRoot.baseTopPadding
-            scrolling: viewport.scrolling; galleryActive: galleryRoot.visible; folderAtlas: folderCardAtlas
+            scrolling: viewport.scrolling; transitionFrozen: galleryRoot.inspectorTransitionActive || galleryRoot.transitionFrozen
+            galleryActive: galleryRoot.visible; folderAtlas: folderCardAtlas
             subfolders: LibraryController.currentSubfolders; assetCount: LibraryController.currentAssetCount
             onOpenSubfolder: (fid) => galleryRoot.openSubfolderById(fid)
             onSubfolderContextMenuRequested: (fid, fname, fcolor, anchorItem, lx, ly) => {

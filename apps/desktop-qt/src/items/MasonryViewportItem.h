@@ -136,7 +136,7 @@ private:
     enum class DragMode { None, Marquee, CardDrag };
     enum class CardProp : uint8_t {
         Hydrating, Index, FooterHeight, IsHovered, IsSelected,
-        InViewport, LodSettled, FastScrolling, Title, Subtitle, Offline, AssetId,
+        InViewport, LodSettled, FastScrolling, Transitioning, Title, Subtitle, Offline, AssetId,
         HdrType, ColorBadge, Rating, Ext, Colors, ThumbRevision, NaturalWidth, NaturalHeight,
         StackId, StackCount, Provenance, ImageUrl, Count,
     };
@@ -201,11 +201,25 @@ private:
     bool m_forceSyncPending = false;
     bool m_inSync = false;
 
+    struct TransitionEntry {
+        QQuickItem* item = nullptr;
+        double x0 = 0.0;
+        double y0 = 0.0;
+        double w0 = 0.0;
+        double h0 = 0.0;
+        double dx = 0.0;
+        double dy = 0.0;
+        double dw = 0.0;
+        double dh = 0.0;
+        bool sizeChanged = false;
+    };
+
     bool m_layoutTransitionArmed = false;
     bool m_layoutTransitionActive = false;
     double m_layoutTransitionProgress = 1.0;
     std::shared_ptr<const LayoutBuffer> m_transitionFromBuffer;
     QHash<uint32_t, QRectF> m_transitionStartRects;
+    std::vector<TransitionEntry> m_transitionEntries;
     bool m_transitionScrollAnimating = false;
     int m_transitionAnchorIndex = -1;
     double m_transitionAnchorOffset = 0.0;

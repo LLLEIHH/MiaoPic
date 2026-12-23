@@ -5,6 +5,8 @@
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QImage>
+#include <QQmlComponent>
+#include <QQmlEngine>
 #include <QQuickWindow>
 #include <QSignalSpy>
 #include <QTemporaryDir>
@@ -93,6 +95,7 @@ private slots:
     void viewportScrollToIndexCentersTargetCardWithZeroDrift();
     void viewportRightClickEmitsContextMenuAndPreservesMultiSelect();
     void viewportCtrlWheelZoomsWithoutScrolling();
+    void viewportLayoutTransitionInterpolatesAndDeferOverscan();
 };
 
 void LightboxTransferTest::copyBitmapPngAndPsdFallbackPlusDragUrlsAndPreload() {
@@ -382,6 +385,115 @@ void LightboxTransferTest::viewportCtrlWheelZoomsWithoutScrolling() {
     QCoreApplication::sendEvent(&viewport, &normalWheel);
     QCOMPARE(zoomSpy.count(), 2);
     QVERIFY(viewport.scrollY() > 200.0);
+}
+
+void LightboxTransferTest::viewportLayoutTransitionInterpolatesAndDeferOverscan() {
+    MockMasonrySource lab;
+    lab.recompute(1000.0, 120, 4);
+    QVERIFY(lab.buffer() != nullptr);
+
+    QQmlEngine qmlEngine;
+    QQmlComponent delegateComp(&qmlEngine);
+    delegateComp.setData(
+        "import QtQuick\n"
+        "Item {\n"
+        "    property int cardIndex: -1\n"
+        "    property real cardFooterHeight: 44\n"
+        "    property bool isHovered: false\n"
+        "    property bool isSelected: false\n"
+        "    property bool cardInViewport: false\n"
+        "    property bool cardLodSettled: true\n"
+        "    property bool cardFastScrolling: false\n"
+        "    property bool cardTransitioning: false\n"
+        "    property bool cardHydrating: false\n"
+        "    property string cardTitle: ''\n"
+        "    property string cardSubtitle: ''\n"
+        "    property bool cardOffline: false\n"
+        "    property string cardAssetId: ''\n"
+        "    property string cardHdrType: ''\n"
+        "    property string cardColorBadge: ''\n"
+        "    property int cardRating: 0\n"
+        "    property string cardExt: ''\n"
+        "    property var cardColors: []\n"
+        "    property int cardThumbRevision: 1\n"
+        "    property int cardNaturalWidth: 0\n"
+        "    property int cardNaturalHeight: 0\n"
+        "    property string cardStackId: ''\n"
+        "    property int cardStackCount: 0\n"
+        "    property string cardProvenance: ''\n"
+        "    property string cardImageUrl: ''\n"
+        "}\n",
+        QUrl());
+    QVERIFY2(delegateComp.isReady(), qPrintable(delegateComp.errorString()));
+
+    QQuickWindow win;
+    win.resize(1000, 500);
+    win.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&win));
+
+    miaopic::MasonryViewportItem viewport(win.contentItem());
+    QQmlEngine::setContextForObject(&viewport, qmlEngine.rootContext());
+    viewport.setSize(QSizeF(1000.0, 500.0));
+    viewport.setOverscan(240.0);
+    viewport.setCardDelegate(&delegateComp);
+    viewport.setController(&lab);
+    QCoreApplication::processEvents();
+
+    auto findCardItem = [&viewport](int idx) -> QQuickItem* {
+        for (QQuickItem* child : viewport.childItems()) {
+            if (child && child->isVisible() && child->property("cardIndex").toInt() == idx) {
+                return child;
+            }
+        }
+        return nullptr;
+    };
+
+    QQuickItem* card0 = findCardItem(0);
+    QVERIFY(card0 != nullptr);
+    const QRectF startRect0(card0->x(), card0->y(), card0->width(), card0->height());
+    QCOMPARE(card0->property("cardTransitioning").toBool(), false);
+
+    // 模拟唤出详情面板：开始过渡并缩窄到 668px
+    viewport.beginLayoutTransition();
+    lab.recompute(668.0, 120, 4);
+    QVERIFY(viewport.layoutTransitionActive());
+    QCOMPARE(card0->property("cardTransitioning").toBool(), true);
+
+    const QVariantMap dstMap0 = viewport.cardRect(0);
+    const QRectF dstRect0(dstMap0.value(QStringLiteral("x")).toDouble(),
+                          dstMap0.value(QStringLiteral("y")).toDouble(),
+                          dstMap0.value(QStringLiteral("w")).toDouble(),
+                          dstMap0.value(QStringLiteral("h")).toDouble());
+    QVERIFY(dstRect0.width() < startRect0.width() - 40.0);
+
+    // 首帧仅预挂载目标严格可见视口内的卡片，延迟屏幕外 overscan 卡片到动画结束后再挂载
+    int visibleDuringTransition = 0;
+    for (QQuickItem* child : viewport.childItems()) {
+        if (child && child->isVisible()) ++visibleDuringTransition;
+    }
+
+    // 推至中点 t=0.5，验证卡片几何精准插值
+    viewport.setLayoutTransitionProgress(0.5);
+    const double midW = (startRect0.width() + dstRect0.width()) * 0.5;
+    const double midX = (startRect0.x() + dstRect0.x()) * 0.5;
+    QVERIFY(std::abs(card0->width() - midW) < 0.5);
+    QVERIFY(std::abs(card0->x() - midX) < 0.5);
+
+    // 完成过渡：恢复 cardTransitioning=false，精确收敛到目标几何，并补齐 overscan 卡片
+    viewport.finishLayoutTransition();
+    QVERIFY(!viewport.layoutTransitionActive());
+    QCOMPARE(card0->property("cardTransitioning").toBool(), false);
+    QVERIFY(std::abs(card0->width() - dstRect0.width()) < 0.5);
+    QVERIFY(std::abs(card0->height() - dstRect0.height()) < 0.5);
+
+    int visibleAfterFinish = 0;
+    for (QQuickItem* child : viewport.childItems()) {
+        if (child && child->isVisible()) ++visibleAfterFinish;
+    }
+    QVERIFY2(visibleAfterFinish >= visibleDuringTransition,
+             qPrintable(QStringLiteral("Expected overscan cards mounted after finish: during=%1 after=%2")
+                            .arg(visibleDuringTransition)
+                            .arg(visibleAfterFinish)));
 }
 
 QTEST_MAIN(LightboxTransferTest)

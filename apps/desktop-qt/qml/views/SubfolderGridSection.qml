@@ -15,6 +15,7 @@ Item {
     property real viewportHeight: 900
     property real sectionBaseY: 0
     property bool scrolling: false
+    property bool transitionFrozen: false
     property bool galleryActive: true
     property var folderAtlas: null
 
@@ -38,12 +39,23 @@ Item {
         }
     }
 
+    // 退避/侧栏过渡期间冻结计算宽度，避免子文件夹网格中途列数跳变、高度抖动与卡片反复重建
+    property real layoutWidth: 0
+    Binding {
+        target: sectionRoot
+        property: "layoutWidth"
+        value: sectionRoot.width
+        when: !sectionRoot.transitionFrozen
+        restoreMode: Binding.RestoreNone
+    }
+
     // 根据用户「文件夹图标大小」设置与画廊可用宽度计算列数与精确虚拟行高（与 GlassFolderCard.implicitHeight 保持一致）
     readonly property real targetCardWidth: AppShellController.folderIconSize
     readonly property real gapX: targetCardWidth <= 156 ? 12 : 16
     readonly property real gapY: targetCardWidth <= 156 ? 12 : 16
-    readonly property real cardWidth: Math.min(Math.max(100, Math.floor(Math.max(100, width))), targetCardWidth)
-    readonly property int folderCols: Math.max(1, Math.floor((Math.max(cardWidth, width) + gapX) / (cardWidth + gapX)))
+    readonly property real effectiveWidth: sectionRoot.layoutWidth > 100 ? sectionRoot.layoutWidth : sectionRoot.width
+    readonly property real cardWidth: Math.min(Math.max(100, Math.floor(Math.max(100, effectiveWidth))), targetCardWidth)
+    readonly property int folderCols: Math.max(1, Math.floor((Math.max(cardWidth, effectiveWidth) + gapX) / (cardWidth + gapX)))
     readonly property real cardScale: Math.max(0.25, cardWidth / 340.0)
     readonly property real cardHeight: Math.round(268 * cardScale)
     readonly property real rowStride: cardHeight + gapY
@@ -224,7 +236,7 @@ Item {
                     y: rowIdx * sectionRoot.rowStride
                     width: sectionRoot.cardWidth
                     folderAtlas: sectionRoot.folderAtlas
-                    scrolling: sectionRoot.scrolling
+                    scrolling: sectionRoot.scrolling || sectionRoot.transitionFrozen
                     galleryActive: sectionRoot.galleryActive
                     folderId: (itemData && itemData.id) ? String(itemData.id) : ""
                     folderName: (itemData && itemData.name) ? String(itemData.name) : "文件夹"

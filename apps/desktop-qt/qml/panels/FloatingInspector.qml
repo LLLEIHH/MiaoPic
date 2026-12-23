@@ -12,6 +12,7 @@ Item {
     property bool open: AppShellController.inspectorOpen
     property Item backdropSource: null
     property bool scrollThrottled: false
+    property bool backdropFrozen: false
     property real externalReveal: -1
     property real externalSlideDistance: Theme.inspectorWidth + 16
     readonly property bool usingExternalReveal: inspectorRoot.externalReveal >= 0
@@ -92,11 +93,13 @@ Item {
     }
     Behavior on opacity { enabled: !inspectorRoot.usingExternalReveal; NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
 
-    // 磨砂玻璃悬浮底板（中性色准不偏色 + 连续圆角外描边与顶部弧形微光）
+    // 磨砂玻璃悬浮底板（画廊退避模式下与缩略图零重叠，复用系统原生 Acrylic 玻璃免除整屏空白 FBO 抓拍；灯箱叠层模式下按需启用实时穿透模糊）
     GlassSurface {
         anchors.fill: parent
         backdropSource: inspectorRoot.backdropSource
+        enableBackdropBlur: inspectorRoot.backdropSource !== null
         throttleActive: inspectorRoot.scrollThrottled
+        freezeBackdrop: inspectorRoot.backdropFrozen
         tintColor: Theme.glassDrawer
         borderColor: Theme.borderHud
         cornerRadius: Theme.radiusInspector
