@@ -1,10 +1,12 @@
 #include "controllers/OrganizeController.h"
 
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QSet>
+#include <QStandardPaths>
 
 #include "controllers/AppShellController.h"
 #include "controllers/EngineController.h"
@@ -126,6 +128,207 @@ void OrganizeController::exportFolder(const QString& folderId, const QString& ta
                                        foldersCount, filesCount);
         },
         folderId.toUtf8().constData(), localDir.toUtf8().constData());
+}
+
+void OrganizeController::setExporting(bool busy) {
+    if (m_exporting == busy) return;
+    m_exporting = busy;
+    emit exportingChanged();
+}
+
+QUrl OrganizeController::suggestedPackSaveUrl(const QString& baseName) const {
+    QString stem = AppPaths::sanitizeFileComponent(baseName.trimmed());
+    if (stem.isEmpty()) {
+        const QString libName =
+            m_libraryCtrl != nullptr ? m_libraryCtrl->libraryName().trimmed() : QString();
+        stem = AppPaths::sanitizeFileComponent(libName);
+    }
+    if (stem.isEmpty()) stem = QStringLiteral("MiaoPic素材包");
+    QString baseDir = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+    if (baseDir.isEmpty()) baseDir = QDir::homePath();
+    return QUrl::fromLocalFile(QDir(baseDir).filePath(stem + QStringLiteral(".miaopack")));
+}
+
+void OrganizeController::exportLibraryToFolder(const QString& targetDirOrUrl) {
+    if (m_engineCtrl == nullptr || !m_engineCtrl->ready() || m_libraryCtrl == nullptr ||
+        !m_libraryCtrl->libraryOpen()) {
+        return;
+    }
+    if (m_exporting) {
+        showToast(QStringLiteral("当前已有导出任务在进行中，请稍候"), QStringLiteral("info"));
+        return;
+    }
+    const QString localDir = AppPaths::toNativeLocalPath(targetDirOrUrl);
+    if (localDir.isEmpty()) {
+        showToast(QStringLiteral("请选择有效的导出目标目录"), QStringLiteral("error"));
+        return;
+    }
+    const QString libName = m_libraryCtrl->libraryName().trimmed();
+    const uint64_t epoch = currentEpoch();
+    setExporting(true);
+    showToast(QStringLiteral("正在按文件夹层级导出整个素材库..."), QStringLiteral("info"));
+    const QByteArray nameUtf8 = libName.toUtf8();
+    const QByteArray dirUtf8 = localDir.toUtf8();
+    FfiAsync::dispatchOrFail(
+        engineHandle(), dispatcher(), this, miaopic_library_export_folder_async,
+        [this, epoch](const FfiCallResult& res) {
+            setExporting(false);
+            if (!isEpochCurrent(epoch)) return;
+            if (!res.isOk()) {
+                failMutation(QStringLiteral("exportLibraryToFolder"),
+                             QStringLiteral("导出素材库失败："), res);
+                return;
+            }
+            const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
+            const int foldersCount = obj.value(QStringLiteral("exportedFolders")).toInt();
+            const int filesCount = obj.value(QStringLiteral("exportedFiles")).toInt();
+            const int missingCount = obj.value(QStringLiteral("missingFiles")).toInt();
+            const int failedCount = obj.value(QStringLiteral("failedFiles")).toInt();
+            QString summary = QStringLiteral("已导出素材库「%1」：%2 个文件夹，%3 项素材")
+                                  .arg(obj.value(QStringLiteral("folderName")).toString())
+                                  .arg(foldersCount)
+                                  .arg(filesCount);
+            if (missingCount > 0 || failedCount > 0) {
+                QStringList extras;
+                if (missingCount > 0) extras.append(QStringLiteral("缺失/离线 %1").arg(missingCount));
+                if (failedCount > 0) extras.append(QStringLiteral("失败 %1").arg(failedCount));
+                summary += QStringLiteral("（%1）").arg(extras.join(QStringLiteral("，")));
+            }
+            showToast(summary, failedCount > 0 ? QStringLiteral("error") : QStringLiteral("ok"));
+            emit libraryExportCompleted(obj.value(QStringLiteral("exportRootPath")).toString(),
+                                        QStringLiteral("folder"), foldersCount, filesCount);
+        },
+        [this](const FfiCallResult& sub) {
+            setExporting(false);
+            failMutation(QStringLiteral("exportLibraryToFolder"),
+                         QStringLiteral("导出素材库失败："), sub);
+        },
+        currentDbUtf8().constData(), FfiAsync::cStrOrNull(nameUtf8), dirUtf8.constData());
+}
+
+void OrganizeController::exportLibraryToPack(const QString& targetFileOrUrl) {
+    if (m_engineCtrl == nullptr || !m_engineCtrl->ready() || m_libraryCtrl == nullptr ||
+        !m_libraryCtrl->libraryOpen()) {
+        return;
+    }
+    if (m_exporting) {
+        showToast(QStringLiteral("当前已有导出任务在进行中，请稍候"), QStringLiteral("info"));
+        return;
+    }
+    QString localFile = AppPaths::toNativeLocalPath(targetFileOrUrl);
+    if (localFile.isEmpty()) {
+        showToast(QStringLiteral("请选择有效的素材包保存路径"), QStringLiteral("error"));
+        return;
+    }
+    if (!localFile.endsWith(QStringLiteral(".miaopack"), Qt::CaseInsensitive)) {
+        localFile += QStringLiteral(".miaopack");
+    }
+    const QString libName = m_libraryCtrl->libraryName().trimmed();
+    const uint64_t epoch = currentEpoch();
+    setExporting(true);
+    showToast(QStringLiteral("正在打包导出素材库 (.miaopack)..."), QStringLiteral("info"));
+    const QByteArray nameUtf8 = libName.toUtf8();
+    const QByteArray pathUtf8 = localFile.toUtf8();
+    FfiAsync::dispatchOrFail(
+        engineHandle(), dispatcher(), this, miaopic_pack_export_async,
+        [this, epoch](const FfiCallResult& res) {
+            setExporting(false);
+            if (!isEpochCurrent(epoch)) return;
+            if (!res.isOk()) {
+                failMutation(QStringLiteral("exportLibraryToPack"),
+                             QStringLiteral("导出素材包失败："), res);
+                return;
+            }
+            const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
+            const int foldersCount = obj.value(QStringLiteral("exportedFolders")).toInt();
+            const int assetsCount = obj.value(QStringLiteral("exportedAssets")).toInt();
+            const int missingCount = obj.value(QStringLiteral("missingFiles")).toInt();
+            const int failedCount = obj.value(QStringLiteral("failedFiles")).toInt();
+            const QString packPath = obj.value(QStringLiteral("packPath")).toString();
+            QString summary = QStringLiteral("已导出素材包「%1」：%2 项素材，%3 个文件夹")
+                                  .arg(QFileInfo(packPath).fileName())
+                                  .arg(assetsCount)
+                                  .arg(foldersCount);
+            if (missingCount > 0 || failedCount > 0) {
+                QStringList extras;
+                if (missingCount > 0) extras.append(QStringLiteral("缺失/离线 %1").arg(missingCount));
+                if (failedCount > 0) extras.append(QStringLiteral("失败 %1").arg(failedCount));
+                summary += QStringLiteral("（%1）").arg(extras.join(QStringLiteral("，")));
+            }
+            showToast(summary, failedCount > 0 ? QStringLiteral("error") : QStringLiteral("ok"));
+            emit libraryExportCompleted(packPath, QStringLiteral("pack"), foldersCount,
+                                        assetsCount);
+            emit packExportCompleted(packPath, foldersCount, assetsCount);
+        },
+        [this](const FfiCallResult& sub) {
+            setExporting(false);
+            failMutation(QStringLiteral("exportLibraryToPack"),
+                         QStringLiteral("导出素材包失败："), sub);
+        },
+        currentDbUtf8().constData(), static_cast<const char*>(nullptr),
+        FfiAsync::cStrOrNull(nameUtf8), pathUtf8.constData());
+}
+
+void OrganizeController::exportFolderToPack(const QString& folderId, const QString& targetFileOrUrl,
+                                            const QString& folderName) {
+    if (folderId.isEmpty() || m_engineCtrl == nullptr || !m_engineCtrl->ready() ||
+        m_libraryCtrl == nullptr || !m_libraryCtrl->libraryOpen()) {
+        return;
+    }
+    if (m_exporting) {
+        showToast(QStringLiteral("当前已有导出任务在进行中，请稍候"), QStringLiteral("info"));
+        return;
+    }
+    QString localFile = AppPaths::toNativeLocalPath(targetFileOrUrl);
+    if (localFile.isEmpty()) {
+        showToast(QStringLiteral("请选择有效的素材包保存路径"), QStringLiteral("error"));
+        return;
+    }
+    if (!localFile.endsWith(QStringLiteral(".miaopack"), Qt::CaseInsensitive)) {
+        localFile += QStringLiteral(".miaopack");
+    }
+    const uint64_t epoch = currentEpoch();
+    setExporting(true);
+    showToast(QStringLiteral("正在将文件夹及子文件夹打包为 .miaopack..."), QStringLiteral("info"));
+    const QByteArray fidUtf8 = folderId.toUtf8();
+    const QByteArray nameUtf8 = folderName.trimmed().toUtf8();
+    const QByteArray pathUtf8 = localFile.toUtf8();
+    FfiAsync::dispatchOrFail(
+        engineHandle(), dispatcher(), this, miaopic_pack_export_async,
+        [this, epoch](const FfiCallResult& res) {
+            setExporting(false);
+            if (!isEpochCurrent(epoch)) return;
+            if (!res.isOk()) {
+                failMutation(QStringLiteral("exportFolderToPack"),
+                             QStringLiteral("导出素材包失败："), res);
+                return;
+            }
+            const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
+            const int foldersCount = obj.value(QStringLiteral("exportedFolders")).toInt();
+            const int assetsCount = obj.value(QStringLiteral("exportedAssets")).toInt();
+            const int missingCount = obj.value(QStringLiteral("missingFiles")).toInt();
+            const int failedCount = obj.value(QStringLiteral("failedFiles")).toInt();
+            const QString packPath = obj.value(QStringLiteral("packPath")).toString();
+            QString summary = QStringLiteral("已导出素材包「%1」：%2 项素材，%3 个文件夹")
+                                  .arg(QFileInfo(packPath).fileName())
+                                  .arg(assetsCount)
+                                  .arg(foldersCount);
+            if (missingCount > 0 || failedCount > 0) {
+                QStringList extras;
+                if (missingCount > 0) extras.append(QStringLiteral("缺失/离线 %1").arg(missingCount));
+                if (failedCount > 0) extras.append(QStringLiteral("失败 %1").arg(failedCount));
+                summary += QStringLiteral("（%1）").arg(extras.join(QStringLiteral("，")));
+            }
+            showToast(summary, failedCount > 0 ? QStringLiteral("error") : QStringLiteral("ok"));
+            emit packExportCompleted(packPath, foldersCount, assetsCount);
+        },
+        [this](const FfiCallResult& sub) {
+            setExporting(false);
+            failMutation(QStringLiteral("exportFolderToPack"),
+                         QStringLiteral("导出素材包失败："), sub);
+        },
+        currentDbUtf8().constData(), fidUtf8.constData(), FfiAsync::cStrOrNull(nameUtf8),
+        pathUtf8.constData());
 }
 
 void OrganizeController::dissolveFolder(const QString& folderId) {

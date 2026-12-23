@@ -502,6 +502,27 @@ Item {
         onAccepted: if (targetFolderId.length > 0) OrganizeController.exportFolder(targetFolderId, selectedFolder.toString())
     }
 
+    FileDialog {
+        id: subfolderExportPackDialog
+        property string targetFolderId: ""
+        property string targetFolderName: ""
+        title: targetFolderName.length > 0 ? ("导出「" + targetFolderName + "」为素材包 (.miaopack)") : "导出文件夹为素材包 (.miaopack)"
+        fileMode: FileDialog.SaveFile
+        defaultSuffix: "miaopack"
+        nameFilters: ["MiaoPic 素材包 (*.miaopack)", "所有文件 (*)"]
+        onAccepted: if (targetFolderId.length > 0) OrganizeController.exportFolderToPack(targetFolderId, selectedFile.toString(), targetFolderName)
+    }
+
+    FileDialog {
+        id: subfolderImportPackDialog
+        property string targetParentId: ""
+        property string targetParentName: ""
+        title: targetParentName.length > 0 ? ("导入素材包到「" + targetParentName + "」") : "导入素材包"
+        fileMode: FileDialog.OpenFile
+        nameFilters: ["MiaoPic 素材包 (*.miaopack)", "所有文件 (*)"]
+        onAccepted: ImportController.importMiaoPack(selectedFile.toString(), targetParentId)
+    }
+
     MContextMenu {
         id: subfolderCtxMenu
         autoFitWidth: true
@@ -517,8 +538,22 @@ Item {
         MContextMenuItem { enabled: subfolderCtxMenu.canWrite; leadingIconName: "folder-plus"; text: "新建子文件夹"; onTriggered: if (subfolderCtxMenu.targetFolderId.length > 0) galleryRoot.requestContextAction("createSubfolder", subfolderCtxMenu.targetFolderId) }
         MContextMenuItem { enabled: subfolderCtxMenu.canWrite; leadingIconName: "edit"; text: "重命名"; onTriggered: if (subfolderCtxMenu.targetFolderId.length > 0) galleryRoot.requestContextAction("renameSubfolder", { id: subfolderCtxMenu.targetFolderId, name: subfolderCtxMenu.targetFolderName }) }
         MContextMenuItem {
+            enabled: subfolderCtxMenu.canWrite && !ImportController.importing; leadingIconName: "package"; text: "导入素材包 (子文件夹)…"
+            onTriggered: if (subfolderCtxMenu.targetFolderId.length > 0) { subfolderImportPackDialog.targetParentId = subfolderCtxMenu.targetFolderId; subfolderImportPackDialog.targetParentName = subfolderCtxMenu.targetFolderName; subfolderImportPackDialog.open() }
+        }
+        MContextMenuItem {
             enabled: LibraryController.libraryOpen; leadingIconName: "export"; text: "导出文件夹…"
             onTriggered: if (subfolderCtxMenu.targetFolderId.length > 0) { subfolderExportDirDialog.targetFolderId = subfolderCtxMenu.targetFolderId; subfolderExportDirDialog.targetFolderName = subfolderCtxMenu.targetFolderName; subfolderExportDirDialog.open() }
+        }
+        MContextMenuItem {
+            enabled: LibraryController.libraryOpen && !OrganizeController.exporting; leadingIconName: "package"; text: "导出为素材包…"
+            onTriggered: if (subfolderCtxMenu.targetFolderId.length > 0) {
+                subfolderExportPackDialog.targetFolderId = subfolderCtxMenu.targetFolderId
+                subfolderExportPackDialog.targetFolderName = subfolderCtxMenu.targetFolderName
+                const suggested = OrganizeController.suggestedPackSaveUrl(subfolderCtxMenu.targetFolderName)
+                if (suggested.toString().length > 0) subfolderExportPackDialog.selectedFile = suggested
+                subfolderExportPackDialog.open()
+            }
         }
         MContextMenuItem { danger: true; enabled: subfolderCtxMenu.canWrite; leadingIconName: "ungroup"; text: "解散文件夹"; onTriggered: if (subfolderCtxMenu.targetFolderId.length > 0) OrganizeController.requestDissolveFolder(subfolderCtxMenu.targetFolderId) }
         MContextSeparator {}

@@ -47,6 +47,14 @@ MModal {
         onAccepted: { ImportController.importUrls(importFilesDialog.selectedFiles); importModal.closed() }
     }
 
+    FileDialog {
+        id: importPackDialog
+        title: "选择 MiaoPic 素材包 (.miaopack)"
+        fileMode: FileDialog.OpenFile
+        nameFilters: ["MiaoPic 素材包 (*.miaopack)", "所有文件 (*)"]
+        onAccepted: { ImportController.importMiaoPack(importPackDialog.selectedFile.toString(), ""); importModal.closed() }
+    }
+
     FolderDialog {
         id: switchLibDialog
         title: "选择或新建 MiaoPic 素材库目录"
@@ -112,6 +120,7 @@ MModal {
         Layout.fillWidth: true; spacing: 8
         MButton { Layout.fillWidth: true; text: "选择文件…"; compact: true; pill: true; enabled: !LibraryController.readOnly && !ImportController.importing; onClicked: importFilesDialog.open() }
         MButton { Layout.fillWidth: true; text: "选择文件夹…"; compact: true; pill: true; enabled: !LibraryController.readOnly && !ImportController.importing; onClicked: importDirDialog.open() }
+        MButton { Layout.fillWidth: true; text: "导入素材包…"; compact: true; pill: true; enabled: !LibraryController.readOnly && !ImportController.importing; onClicked: importPackDialog.open() }
         MButton {
             Layout.fillWidth: true; text: "粘贴 (Ctrl+V)"; compact: true; pill: true
             enabled: !LibraryController.readOnly && !ImportController.importing

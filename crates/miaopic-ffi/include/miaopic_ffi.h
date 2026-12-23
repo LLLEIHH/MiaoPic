@@ -1198,6 +1198,43 @@ struct MiaoFfiResult miaopic_tag_delete_async(const struct MiaoEngineHandle *han
                                               MiaoFfiAsyncCallback callback,
                                               void *user_data);
 
+/**
+ * 将整个素材库按文件夹树层级导出到 `target_dir/<库名>` 下。
+ */
+struct MiaoFfiResult miaopic_library_export_folder_async(const struct MiaoEngineHandle *handle,
+                                                         uint64_t request_id,
+                                                         const char *db_path,
+                                                         const char *library_name,
+                                                         const char *target_dir,
+                                                         MiaoFfiAsyncCallback callback,
+                                                         void *user_data);
+
+/**
+ * 导出 `.miaopack` 素材包：`folder_id` 为空/NULL 时导出整个素材库；非空时导出该文件夹及全部子文件夹。
+ */
+struct MiaoFfiResult miaopic_pack_export_async(const struct MiaoEngineHandle *handle,
+                                               uint64_t request_id,
+                                               const char *db_path,
+                                               const char *folder_id,
+                                               const char *pack_name,
+                                               const char *target_pack_path,
+                                               MiaoFfiAsyncCallback callback,
+                                               void *user_data);
+
+/**
+ * 异步导入 `.miaopack` 素材包（支持 100ms 节流进度与取消）：
+ * `parent_folder_id` 为空/NULL 时在根目录创建素材包同名文件夹，非空时作为子文件夹创建。
+ */
+struct MiaoFfiResult miaopic_pack_import_async(const struct MiaoEngineHandle *handle,
+                                               uint64_t request_id,
+                                               const char *db_path,
+                                               const char *pack_path,
+                                               const char *parent_folder_id,
+                                               MiaoFfiEventCallback event_cb,
+                                               void *event_user_data,
+                                               MiaoFfiAsyncCallback done_cb,
+                                               void *done_user_data);
+
 struct MiaoFfiResult miaopic_plugin_list_async(const struct MiaoEngineHandle *handle,
                                                uint64_t request_id,
                                                const char *request_json,

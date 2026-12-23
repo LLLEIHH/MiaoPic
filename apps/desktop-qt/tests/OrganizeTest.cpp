@@ -58,6 +58,7 @@ private slots:
     void foldersTagsMetaMultiGroupAndRestartPersistence();
     void trashRestoreAndPermanentRemoveConsistency();
     void folderTreeIncrementalSignalsBatchFiltersAndInPlacePatching();
+    void libraryFolderExportAndMiaoPackRoundtrip();
 };
 
 void OrganizeTest::foldersTagsMetaMultiGroupAndRestartPersistence() {
@@ -456,6 +457,120 @@ void OrganizeTest::folderTreeIncrementalSignalsBatchFiltersAndInPlacePatching() 
     QTRY_COMPARE_WITH_TIMEOUT(mutSpy.count(), 2, 5000);
     QCOMPARE(lib.assetAt(0).value(QStringLiteral("note")).toString(), QStringLiteral("原地补丁备注"));
     QCOMPARE(snapSpy.count(), 0);
+
+    lib.shutdown();
+    engine.shutdown();
+}
+
+void OrganizeTest::libraryFolderExportAndMiaoPackRoundtrip() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString srcDb = tmp.filePath(QStringLiteral("src-lib/library.db"));
+    const QString dstDb = tmp.filePath(QStringLiteral("dst-lib/library.db"));
+    const QString imgDir = tmp.filePath(QStringLiteral("src-imgs"));
+    QDir().mkpath(imgDir);
+
+    QVERIFY(writeColoredPng(imgDir + QStringLiteral("/hero.png"), 96, 72, QColor(220, 60, 50), QColor(240, 200, 80)));
+    QVERIFY(writeColoredPng(imgDir + QStringLiteral("/sub.png"), 72, 96, QColor(40, 180, 120), QColor(30, 90, 200)));
+    QVERIFY(writeColoredPng(imgDir + QStringLiteral("/orphan.png"), 64, 64, QColor(140, 90, 210), QColor(220, 220, 230)));
+
+    miaopic::AppShellController shell(nullptr);
+    shell.initialize(tmp.filePath(QStringLiteral("cfg")));
+    miaopic::EngineController engine(nullptr);
+    QVERIFY(engine.initialize());
+    miaopic::MediaRegistry registry;
+    registry.setCacheRoot(tmp.filePath(QStringLiteral("cache")));
+    miaopic::LibraryController lib(nullptr);
+    lib.initialize(&engine, &registry, &shell);
+    miaopic::ImportController imp(nullptr);
+    imp.initialize(&engine, &lib, &shell);
+    miaopic::OrganizeController org(nullptr);
+    org.initialize(&engine, &lib, &shell);
+
+    lib.openLibrary(srcDb);
+    QTRY_VERIFY_WITH_TIMEOUT(lib.libraryOpen(), 5000);
+
+    // 导入 3 张素材并搭建嵌套文件夹（角色 -> 立绘）+ 1 张未分类素材
+    QSignalSpy impSpy(&imp, &miaopic::ImportController::importCompleted);
+    imp.importPaths({imgDir}, QStringLiteral("managed"));
+    QTRY_COMPARE_WITH_TIMEOUT(impSpy.count(), 1, 10000);
+    QTRY_COMPARE_WITH_TIMEOUT(lib.countAll(), 3, 5000);
+
+    QString heroId, subId;
+    for (int i = 0; i < lib.currentAssetCount(); ++i) {
+        const QString fn = lib.cardTitleForIndex(i);
+        if (fn == QStringLiteral("hero.png")) heroId = lib.cardAssetIdForIndex(i);
+        else if (fn == QStringLiteral("sub.png")) subId = lib.cardAssetIdForIndex(i);
+    }
+    QVERIFY(!heroId.isEmpty() && !subId.isEmpty());
+
+    QSignalSpy mutSpy(&org, &miaopic::OrganizeController::mutationCompleted);
+    org.createFolder(QString(), QStringLiteral("角色参考"));
+    QTRY_VERIFY_WITH_TIMEOUT(!findFolderId(lib.flatFolders(), QStringLiteral("角色参考")).isEmpty(), 5000);
+    const QString charFid = findFolderId(lib.flatFolders(), QStringLiteral("角色参考"));
+
+    org.createFolder(charFid, QStringLiteral("立绘"));
+    QTRY_VERIFY_WITH_TIMEOUT(!findFolderId(lib.flatFolders(), QStringLiteral("立绘")).isEmpty(), 5000);
+    const QString subFid = findFolderId(lib.flatFolders(), QStringLiteral("立绘"));
+
+    org.assignFolders({heroId}, {charFid}, QStringLiteral("add"));
+    org.assignFolders({subId}, {subFid}, QStringLiteral("add"));
+    org.setRating({heroId}, 5);
+    org.updateNote(heroId, QStringLiteral("素材包测试备注"));
+    org.addTags({heroId}, {QStringLiteral("精选")});
+    QTRY_VERIFY_WITH_TIMEOUT(mutSpy.count() >= 7, 5000);
+
+    // 1) 整库导出为层级文件夹
+    const QString folderExportOut = tmp.filePath(QStringLiteral("exp-folder-tree"));
+    QSignalSpy libExpSpy(&org, &miaopic::OrganizeController::libraryExportCompleted);
+    org.exportLibraryToFolder(folderExportOut);
+    QTRY_COMPARE_WITH_TIMEOUT(libExpSpy.count(), 1, 10000);
+    QCOMPARE(libExpSpy.at(0).at(1).toString(), QStringLiteral("folder"));
+    QCOMPARE(libExpSpy.at(0).at(2).toInt(), 2);
+    QCOMPARE(libExpSpy.at(0).at(3).toInt(), 3);
+    const QString expRoot = libExpSpy.at(0).at(0).toString();
+    QVERIFY(QFileInfo::exists(expRoot + QStringLiteral("/orphan.png")));
+    QVERIFY(QFileInfo::exists(expRoot + QStringLiteral("/角色参考/hero.png")));
+    QVERIFY(QFileInfo::exists(expRoot + QStringLiteral("/角色参考/立绘/sub.png")));
+
+    // 2) 整库导出为 .miaopack
+    const QString libPackPath = tmp.filePath(QStringLiteral("packs/全库备份.miaopack"));
+    org.exportLibraryToPack(libPackPath);
+    QTRY_COMPARE_WITH_TIMEOUT(libExpSpy.count(), 2, 10000);
+    QCOMPARE(libExpSpy.at(1).at(1).toString(), QStringLiteral("pack"));
+    QCOMPARE(libExpSpy.at(1).at(3).toInt(), 3);
+    QVERIFY(QFileInfo::exists(libPackPath));
+
+    // 3) 单文件夹（含子文件夹）导出为 .miaopack
+    const QString folderPackPath = tmp.filePath(QStringLiteral("packs/角色设定集.miaopack"));
+    QSignalSpy packExpSpy(&org, &miaopic::OrganizeController::packExportCompleted);
+    org.exportFolderToPack(charFid, folderPackPath, QStringLiteral("角色参考"));
+    QTRY_COMPARE_WITH_TIMEOUT(packExpSpy.count(), 1, 10000);
+    QCOMPARE(packExpSpy.at(0).at(1).toInt(), 2);
+    QCOMPARE(packExpSpy.at(0).at(2).toInt(), 2);
+    QVERIFY(QFileInfo::exists(folderPackPath));
+
+    // 4) 切换到全新目标库，验证根目录导入整库素材包 & 文件夹右键导入子素材包
+    lib.openLibrary(dstDb);
+    QTRY_VERIFY_WITH_TIMEOUT(lib.libraryOpen() && lib.countAll() == 0, 5000);
+
+    QSignalSpy packImpSpy(&imp, &miaopic::ImportController::packImportCompleted);
+    imp.importMiaoPack(libPackPath, QString());
+    QTRY_COMPARE_WITH_TIMEOUT(packImpSpy.count(), 1, 10000);
+    QCOMPARE(packImpSpy.at(0).at(1).toString(), QStringLiteral("全库备份"));
+    QCOMPARE(packImpSpy.at(0).at(2).toInt(), 3);  // 全库备份 + 角色参考 + 立绘
+    QCOMPARE(packImpSpy.at(0).at(3).toInt(), 3);
+    QTRY_COMPARE_WITH_TIMEOUT(lib.countAll(), 3, 5000);
+
+    const QString importedRootFid = packImpSpy.at(0).at(0).toString();
+    QVERIFY(!importedRootFid.isEmpty());
+
+    // 作为子文件夹导入「角色设定集.miaopack」到「全库备份」下
+    imp.importMiaoPack(folderPackPath, importedRootFid);
+    QTRY_COMPARE_WITH_TIMEOUT(packImpSpy.count(), 2, 10000);
+    QCOMPARE(packImpSpy.at(1).at(1).toString(), QStringLiteral("角色设定集"));
+    QCOMPARE(packImpSpy.at(1).at(2).toInt(), 2);  // 角色设定集 + 立绘（不双重嵌套）
+    QCOMPARE(packImpSpy.at(1).at(4).toInt(), 2);  // 与库内已有素材自动去重关联
 
     lib.shutdown();
     engine.shutdown();

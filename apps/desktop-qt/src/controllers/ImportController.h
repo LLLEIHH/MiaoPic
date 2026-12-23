@@ -64,6 +64,9 @@ public:
     Q_INVOKABLE void importFolderAt(const QString& dirOrUrl,
                                     const QString& parentFolderId = QString(),
                                     const QString& mode = QString());
+    /// 导入 `.miaopack` 素材包：按素材包名在根目录（`parentFolderId` 为空）或指定文件夹下创建新文件夹并还原素材与子文件夹。
+    Q_INVOKABLE void importMiaoPack(const QString& packFileOrUrl,
+                                    const QString& parentFolderId = QString());
     Q_INVOKABLE void pasteFromClipboard(const QString& targetFolderId = QString());
     Q_INVOKABLE void confirmPendingIndexedImport(const QString& strategy);
     Q_INVOKABLE void cancelPendingIndexedImport();
@@ -88,6 +91,8 @@ signals:
     void progressChanged();
     void optionsChanged();
     void importCompleted(bool cancelled, int created, int failed, int duplicates);
+    void packImportCompleted(const QString& rootFolderId, const QString& rootFolderName,
+                             int foldersCreated, int assetsCreated, int duplicatesLinked);
     void importFailed(const QString& code, const QString& message);
     void boardImportDropReady(const QString& boardId, double worldX, double worldY,
                               const QVariantList& resolvedAssets);

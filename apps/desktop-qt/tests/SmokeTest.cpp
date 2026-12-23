@@ -735,7 +735,8 @@ int main(int argc, char* argv[]) {
                                                 qmlShellCtrl->setBoardDetached(true);
                                                 QTimer::singleShot(
                                                     300, smokeWin,
-                                                    [smokeWin, qmlShellCtrl, qmlBoardCtrl]() {
+                                                    [smokeWin, qmlShellCtrl, qmlBoardCtrl, listBox,
+                                                     ctxMenu, sendClick]() {
                                                         QQuickWindow* boardWin = nullptr;
                                                         for (QWindow* w :
                                                              QGuiApplication::topLevelWindows()) {
@@ -957,8 +958,207 @@ int main(int argc, char* argv[]) {
                                                             midNotTruncated && shortNotTruncated &&
                                                             longExpandedOk && toolbarLiveOk &&
                                                             subLiveOk && titleGlassOk;
-                                                        QCoreApplication::exit(
-                                                            boardStageOk ? 0 : 16);
+                                                        if (!boardStageOk) {
+                                                            QCoreApplication::exit(16);
+                                                            return;
+                                                        }
+
+                                                        // 阶段 9：验证素材库管理弹窗紧凑标题留白、导出素材库菜单、最近素材库分隔容器，以及文件夹/根目录右键素材包菜单
+                                                        auto* openMgrBtn =
+                                                            smokeWin->findChild<QQuickItem*>(
+                                                                QStringLiteral(
+                                                                    "openLibraryManagerBtn"));
+                                                        bool mgrOpened = false;
+                                                        if (openMgrBtn != nullptr) {
+                                                            const QPointF pt =
+                                                                openMgrBtn->mapToScene(QPointF(
+                                                                    openMgrBtn->width() * 0.5,
+                                                                    openMgrBtn->height() * 0.5));
+                                                            sendClick(pt, Qt::LeftButton);
+                                                            mgrOpened = true;
+                                                        }
+                                                        QTimer::singleShot(
+                                                            160, smokeWin,
+                                                            [smokeWin, mgrOpened, listBox, ctxMenu,
+                                                             sendClick]() {
+                                                                auto* mgrModal =
+                                                                    smokeWin->findChild<QQuickItem*>(
+                                                                        QStringLiteral(
+                                                                            "libraryManagerModal"));
+                                                                auto* hdrRow =
+                                                                    mgrModal != nullptr
+                                                                        ? mgrModal
+                                                                              ->findChild<QQuickItem*>(
+                                                                                  QStringLiteral(
+                                                                                      "modalHeaderRow"))
+                                                                        : nullptr;
+                                                                auto* hdrDiv =
+                                                                    mgrModal != nullptr
+                                                                        ? mgrModal
+                                                                              ->findChild<QQuickItem*>(
+                                                                                  QStringLiteral(
+                                                                                      "modalHeaderDivider"))
+                                                                        : nullptr;
+                                                                auto* expBtn =
+                                                                    mgrModal != nullptr
+                                                                        ? mgrModal
+                                                                              ->findChild<QQuickItem*>(
+                                                                                  QStringLiteral(
+                                                                                      "exportLibraryBtn"))
+                                                                        : nullptr;
+                                                                auto* recentCard =
+                                                                    mgrModal != nullptr
+                                                                        ? mgrModal
+                                                                              ->findChild<QQuickItem*>(
+                                                                                  QStringLiteral(
+                                                                                      "recentLibrariesCard"))
+                                                                        : nullptr;
+
+                                                                const qreal hdrH =
+                                                                    hdrRow != nullptr
+                                                                        ? hdrRow->height()
+                                                                        : 999.0;
+                                                                const qreal divY =
+                                                                    hdrDiv != nullptr
+                                                                        ? hdrDiv->y()
+                                                                        : 999.0;
+                                                                const bool headerCompactOk =
+                                                                    hdrRow != nullptr &&
+                                                                    hdrDiv != nullptr &&
+                                                                    hdrH <= 28.0 && divY <= 48.0;
+
+                                                                bool exportMenuOk = false;
+                                                                if (expBtn != nullptr) {
+                                                                    const QPointF expPt =
+                                                                        expBtn->mapToScene(QPointF(
+                                                                            expBtn->width() * 0.5,
+                                                                            expBtn->height() *
+                                                                                0.5));
+                                                                    sendClick(expPt,
+                                                                              Qt::LeftButton);
+                                                                    auto* expFolderItem =
+                                                                        smokeWin->findChild<
+                                                                            QQuickItem*>(
+                                                                            QStringLiteral(
+                                                                                "exportLibraryAsFolderItem"));
+                                                                    auto* expPackItem =
+                                                                        smokeWin->findChild<
+                                                                            QQuickItem*>(
+                                                                            QStringLiteral(
+                                                                                "exportLibraryAsPackItem"));
+                                                                    exportMenuOk =
+                                                                        expFolderItem != nullptr &&
+                                                                        expPackItem != nullptr &&
+                                                                        expFolderItem
+                                                                            ->isVisible() &&
+                                                                        expPackItem->isVisible();
+                                                                    if (auto* expMenu =
+                                                                            smokeWin
+                                                                                ->findChild<QObject*>(
+                                                                                    QStringLiteral(
+                                                                                        "exportLibraryMenu"))) {
+                                                                        QMetaObject::invokeMethod(
+                                                                            expMenu, "close");
+                                                                    }
+                                                                }
+                                                                const bool recentCardOk =
+                                                                    recentCard != nullptr &&
+                                                                    recentCard->height() >= 48.0;
+
+                                                                // 关闭弹窗并验证左侧文件夹根目录与子文件夹右键素材包菜单
+                                                                if (mgrModal != nullptr) {
+                                                                    QMetaObject::invokeMethod(
+                                                                        mgrModal, "closed");
+                                                                    QCoreApplication::processEvents();
+                                                                }
+
+                                                                bool folderMenuPackOk = false;
+                                                                if (listBox != nullptr &&
+                                                                    ctxMenu != nullptr) {
+                                                                    // 根目录空白右键：导入素材包可见，导出为素材包不可见
+                                                                    const QPointF emptyPt =
+                                                                        listBox->mapToScene(QPointF(
+                                                                            listBox->width() * 0.5,
+                                                                            listBox->height() *
+                                                                                0.7));
+                                                                    sendClick(emptyPt,
+                                                                              Qt::RightButton);
+                                                                    auto* ctxImportPack =
+                                                                        smokeWin->findChild<
+                                                                            QQuickItem*>(
+                                                                            QStringLiteral(
+                                                                                "ctxImportPackItem"));
+                                                                    auto* ctxExportPack =
+                                                                        smokeWin->findChild<
+                                                                            QQuickItem*>(
+                                                                            QStringLiteral(
+                                                                                "ctxExportFolderPackItem"));
+                                                                    const bool rootImpVis =
+                                                                        ctxImportPack != nullptr &&
+                                                                        ctxImportPack->isVisible();
+                                                                    const bool rootExpVis =
+                                                                        ctxExportPack != nullptr &&
+                                                                        ctxExportPack->isVisible();
+                                                                    QMetaObject::invokeMethod(
+                                                                        ctxMenu, "close");
+                                                                    QCoreApplication::processEvents();
+
+                                                                    // 文件夹行右键：导入素材包(子文件夹)与导出为素材包均可见
+                                                                    const QPointF rowPt =
+                                                                        listBox->mapToScene(
+                                                                            QPointF(80.0, 15.0));
+                                                                    sendClick(rowPt,
+                                                                              Qt::RightButton);
+                                                                    const bool fldImpVis =
+                                                                        ctxImportPack != nullptr &&
+                                                                        ctxImportPack->isVisible();
+                                                                    const bool fldExpVis =
+                                                                        ctxExportPack != nullptr &&
+                                                                        ctxExportPack->isVisible();
+                                                                    const bool fldSubLabel =
+                                                                        ctxImportPack != nullptr &&
+                                                                        ctxImportPack
+                                                                            ->property("text")
+                                                                            .toString()
+                                                                            .contains(
+                                                                                QStringLiteral(
+                                                                                    "子文件夹"));
+                                                                    folderMenuPackOk = rootImpVis &&
+                                                                                       !rootExpVis &&
+                                                                                       fldImpVis &&
+                                                                                       fldExpVis &&
+                                                                                       fldSubLabel;
+                                                                    QMetaObject::invokeMethod(
+                                                                        ctxMenu, "close");
+                                                                }
+
+                                                                qInfo().noquote()
+                                                                    << QStringLiteral(
+                                                                           "[Smoke LibraryManager] "
+                                                                           "opened=%1 "
+                                                                           "hdrCompact=%2(h=%3,divY=%4) "
+                                                                           "exportMenu=%5 "
+                                                                           "recentCard=%6 "
+                                                                           "folderPackCtx=%7")
+                                                                           .arg(mgrOpened ? 1 : 0)
+                                                                           .arg(headerCompactOk ? 1
+                                                                                                : 0)
+                                                                           .arg(hdrH, 0, 'f', 1)
+                                                                           .arg(divY, 0, 'f', 1)
+                                                                           .arg(exportMenuOk ? 1
+                                                                                             : 0)
+                                                                           .arg(recentCardOk ? 1
+                                                                                             : 0)
+                                                                           .arg(folderMenuPackOk
+                                                                                    ? 1
+                                                                                    : 0);
+                                                                const bool stage9Ok =
+                                                                    mgrOpened && headerCompactOk &&
+                                                                    exportMenuOk && recentCardOk &&
+                                                                    folderMenuPackOk;
+                                                                QCoreApplication::exit(
+                                                                    stage9Ok ? 0 : 17);
+                                                            });
                                                     });
                                             });
                                     };

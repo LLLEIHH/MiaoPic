@@ -18,6 +18,11 @@ MModal {
 
     title: "素材库管理"
     dialogWidth: 580
+    topPadding: 12
+    bottomPadding: 16
+    sidePadding: 20
+    headerDividerGap: 9
+    bodyTopGap: 12
 
     onOpenChanged: {
         if (open) {
@@ -58,6 +63,52 @@ MModal {
             SyncController.joinOrCreateNasSharedLibrary(selectedFolder.toString())
             managerModal.creatingNew = false
             managerModal.closed()
+        }
+    }
+    FolderDialog {
+        id: exportLibFolderPicker
+        objectName: "exportLibFolderPicker"
+        title: "选择素材库导出目标文件夹"
+        onAccepted: {
+            OrganizeController.exportLibraryToFolder(selectedFolder.toString())
+            managerModal.closed()
+        }
+    }
+    FileDialog {
+        id: exportLibPackPicker
+        objectName: "exportLibPackPicker"
+        title: "导出素材库为素材包 (.miaopack)"
+        fileMode: FileDialog.SaveFile
+        defaultSuffix: "miaopack"
+        nameFilters: ["MiaoPic 素材包 (*.miaopack)", "所有文件 (*)"]
+        onAccepted: {
+            OrganizeController.exportLibraryToPack(selectedFile.toString())
+            managerModal.closed()
+        }
+    }
+
+    MContextMenu {
+        id: exportLibMenu
+        objectName: "exportLibraryMenu"
+        autoFitWidth: true
+
+        MContextMenuItem {
+            objectName: "exportLibraryAsFolderItem"
+            enabled: LibraryController.libraryOpen && !OrganizeController.exporting
+            leadingIconName: "folder-open"
+            text: "导出为文件夹（按目录层级）…"
+            onTriggered: exportLibFolderPicker.open()
+        }
+        MContextMenuItem {
+            objectName: "exportLibraryAsPackItem"
+            enabled: LibraryController.libraryOpen && !OrganizeController.exporting
+            leadingIconName: "package"
+            text: "导出为素材包 (.miaopack)…"
+            onTriggered: {
+                const suggested = OrganizeController.suggestedPackSaveUrl(LibraryController.libraryName)
+                if (suggested.toString().length > 0) exportLibPackPicker.selectedFile = suggested
+                exportLibPackPicker.open()
+            }
         }
     }
 
@@ -133,6 +184,14 @@ MModal {
                         onClicked: { managerModal.openImportModal(); managerModal.closed() }
                     }
                     MButton {
+                        id: exportLibBtn
+                        objectName: "exportLibraryBtn"
+                        text: OrganizeController.exporting ? "导出中…" : "导出素材库"
+                        compact: true; pill: true
+                        enabled: LibraryController.libraryOpen && !OrganizeController.exporting
+                        onClicked: exportLibMenu.popup(exportLibBtn, 0, exportLibBtn.height + 4)
+                    }
+                    MButton {
                         visible: SyncController.syncSupported && !LibraryController.readOnly
                         text: SyncController.syncing ? "同步中…" : "立即同步"; compact: true; pill: true
                         enabled: !SyncController.syncing
@@ -151,110 +210,208 @@ MModal {
             }
         }
 
-        // 2. 最近素材库列表
+        // 2. 最近素材库列表（成组容器 + 清晰发丝分隔线 + 状态徽章）
         ColumnLayout {
             Layout.fillWidth: true
             spacing: 6
 
-            MText {
-                text: "最近素材库"
-                color: Theme.textEmphasis
-                fontSize: Theme.fontSizeXs
-                fontWeight: Theme.weightEmphasis
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 6
+
+                MText {
+                    text: "最近素材库"
+                    color: Theme.textEmphasis
+                    fontSize: Theme.fontSizeXs
+                    fontWeight: Theme.weightEmphasis
+                }
+                Item { Layout.fillWidth: true }
+                MText {
+                    visible: SyncController.recentLibraries && SyncController.recentLibraries.length > 0
+                    text: (SyncController.recentLibraries ? SyncController.recentLibraries.length : 0) + " 个库"
+                    color: Theme.textMuted
+                    fontSize: Theme.fontSizeXs
+                    fontFamily: Theme.fontMono
+                }
             }
 
-            Flickable {
+            Rectangle {
+                id: recentLibrariesCard
+                objectName: "recentLibrariesCard"
                 Layout.fillWidth: true
-                Layout.preferredHeight: Math.min(220, Math.max(46, recentCol.implicitHeight))
-                contentHeight: recentCol.implicitHeight
+                Layout.preferredHeight: Math.min(220, Math.max(48, recentCol.implicitHeight)) + 2
+                radius: Theme.radiusMd
+                color: Theme.bgSurfaceSubtle
+                border.width: 1
+                border.color: Theme.borderSubtle
                 clip: true
-                boundsBehavior: Flickable.StopAtBounds
-                ScrollBar.vertical: MScrollBar {}
 
-                ColumnLayout {
-                    id: recentCol
-                    width: parent.width
-                    spacing: 6
+                Flickable {
+                    anchors { fill: parent; margins: 1 }
+                    contentHeight: recentCol.implicitHeight
+                    clip: true
+                    boundsBehavior: Flickable.StopAtBounds
+                    ScrollBar.vertical: MScrollBar { id: recentVBar }
 
-                    Repeater {
-                        model: SyncController.recentLibraries
-                        delegate: Rectangle {
-                            id: libRow
-                            required property var modelData
-                            readonly property bool isCur: libRow.modelData.isCurrent === true
-                            readonly property string rowDb: String(libRow.modelData.dbPath || "")
+                    ColumnLayout {
+                        id: recentCol
+                        width: parent.width - (recentVBar.visible ? 8 : 0)
+                        spacing: 0
 
-                            Layout.fillWidth: true
-                            implicitHeight: 54
-                            radius: Theme.radiusMd
-                            color: libRow.isCur ? Theme.bgActive : (libRowMouse.containsMouse ? Theme.bgHover : "transparent")
-                            border.width: libRow.isCur ? 1 : 0
-                            border.color: Theme.accentRing
-                            Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+                        Repeater {
+                            model: SyncController.recentLibraries
+                            delegate: Rectangle {
+                                id: libRow
+                                objectName: "recentLibraryRow"
+                                required property var modelData
+                                required property int index
+                                readonly property bool isCur: libRow.modelData.isCurrent === true
+                                readonly property bool isMissing: libRow.modelData.exists === false
+                                readonly property bool isNas: libRow.modelData.isNasShared === true
+                                readonly property string rowDb: String(libRow.modelData.dbPath || "")
+                                readonly property string rowDir: String(libRow.modelData.dirPath || "")
 
-                            RowLayout {
-                                anchors { fill: parent; leftMargin: 10; rightMargin: 8 }
-                                spacing: 8
+                                Layout.fillWidth: true
+                                implicitHeight: 54
+                                color: libRow.isCur
+                                    ? Theme.accentSoft
+                                    : (libRowMouse.containsMouse ? Theme.bgHover : "transparent")
+                                Behavior on color { ColorAnimation { duration: Theme.animMicro } }
 
-                                ColumnLayout {
-                                    Layout.fillWidth: true
-                                    spacing: 4
+                                // 行间 1px 内缩发丝分隔线
+                                Rectangle {
+                                    objectName: "recentLibraryDivider"
+                                    visible: libRow.index > 0
+                                    anchors { left: parent.left; right: parent.right; top: parent.top; leftMargin: 12; rightMargin: 12 }
+                                    height: 1
+                                    color: Theme.borderDivider
+                                }
 
-                                    RowLayout {
+                                // 当前素材库左侧强调指示条
+                                Rectangle {
+                                    visible: libRow.isCur
+                                    anchors { left: parent.left; verticalCenter: parent.verticalCenter; leftMargin: 4 }
+                                    width: 3
+                                    height: 26
+                                    radius: 1.5
+                                    color: Theme.accent
+                                }
+
+                                RowLayout {
+                                    anchors { fill: parent; leftMargin: 12; rightMargin: 8 }
+                                    spacing: 10
+
+                                    Rectangle {
+                                        Layout.alignment: Qt.AlignVCenter
+                                        implicitWidth: 28
+                                        implicitHeight: 28
+                                        radius: Theme.radiusSm
+                                        color: libRow.isCur ? Theme.accentRing : Theme.bgElevated
+                                        border.width: libRow.isCur ? 0 : 1
+                                        border.color: Theme.borderSubtle
+
+                                        MIcon {
+                                            anchors.centerIn: parent
+                                            name: libRow.isNas ? "sync" : "folder-open"
+                                            size: 14
+                                            color: libRow.isCur ? Theme.accentText
+                                                : (libRow.isMissing ? Theme.statusBusy : Theme.textSecondary)
+                                        }
+                                    }
+
+                                    ColumnLayout {
                                         Layout.fillWidth: true
-                                        spacing: 6
+                                        Layout.alignment: Qt.AlignVCenter
+                                        spacing: 3
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 6
+
+                                            MText {
+                                                Layout.fillWidth: true
+                                                text: String(libRow.modelData.name || "未命名库")
+                                                color: libRow.isCur ? Theme.textPrimary
+                                                    : (libRow.isMissing ? Theme.textMuted : Theme.textBody)
+                                                fontSize: Theme.fontSizeMd
+                                                fontWeight: libRow.isCur ? Theme.weightEmphasis : Theme.weightRegular
+                                                elideRight: true
+                                            }
+                                            MPill {
+                                                visible: libRow.isCur
+                                                label: "当前"
+                                                active: true
+                                            }
+                                            MPill {
+                                                visible: libRow.isNas
+                                                label: "NAS"
+                                                active: libRow.isCur
+                                            }
+                                            MPill {
+                                                visible: libRow.isMissing && !libRow.isCur
+                                                label: "不可达"
+                                                active: false
+                                            }
+                                        }
 
                                         MText {
                                             Layout.fillWidth: true
-                                            text: String(libRow.modelData.name || "未命名库") + (libRow.isCur ? "（当前）" : "")
-                                            color: libRow.isCur ? Theme.textPrimary : Theme.textBody
-                                            fontSize: Theme.fontSizeMd
-                                            fontWeight: libRow.isCur ? Theme.weightEmphasis : Theme.weightRegular
+                                            text: libRow.rowDir
+                                            color: Theme.textMuted
+                                            fontSize: Theme.fontSizeXs
                                             elideRight: true
-                                        }
-                                        MPill {
-                                            visible: libRow.modelData.isNasShared === true
-                                            label: "NAS"
-                                            active: libRow.isCur
                                         }
                                     }
 
                                     MText {
-                                        Layout.fillWidth: true
-                                        text: String(libRow.modelData.dirPath || "")
-                                        color: Theme.textMuted
+                                        visible: !libRow.isCur && libRowMouse.containsMouse && !libRow.isMissing
+                                        Layout.alignment: Qt.AlignVCenter
+                                        text: "切换"
+                                        color: Theme.accentText
                                         fontSize: Theme.fontSizeXs
-                                        elideRight: true
+                                        fontWeight: Theme.weightEmphasis
+                                    }
+
+                                    MIconButton {
+                                        visible: !libRow.isCur
+                                        Layout.alignment: Qt.AlignVCenter
+                                        iconName: "close"; tooltipText: "从最近列表移除"
+                                        buttonSize: 26; iconSize: 13; circular: true
+                                        onClicked: SyncController.removeRecentLibrary(libRow.rowDb)
                                     }
                                 }
 
-                                MIconButton {
-                                    visible: !libRow.isCur
-                                    iconName: "close"; tooltipText: "从最近列表移除"
-                                    buttonSize: 26; iconSize: 13; circular: true
-                                    onClicked: SyncController.removeRecentLibrary(libRow.rowDb)
+                                MouseArea {
+                                    id: libRowMouse
+                                    anchors { fill: parent; rightMargin: libRow.isCur ? 0 : 34 }
+                                    hoverEnabled: true
+                                    cursorShape: libRow.isCur ? Qt.ArrowCursor : Qt.PointingHandCursor
+                                    onClicked: {
+                                        if (libRow.isCur) return
+                                        SyncController.switchLibrary(libRow.rowDb)
+                                        managerModal.closed()
+                                    }
                                 }
-                            }
 
-                            MouseArea {
-                                id: libRowMouse
-                                anchors { fill: parent; rightMargin: libRow.isCur ? 0 : 32 }
-                                hoverEnabled: true
-                                cursorShape: libRow.isCur ? Qt.ArrowCursor : Qt.PointingHandCursor
-                                onClicked: {
-                                    if (libRow.isCur) return
-                                    SyncController.switchLibrary(libRow.rowDb)
-                                    managerModal.closed()
+                                MTooltip {
+                                    visible: libRowMouse.containsMouse && libRow.rowDir.length > 0
+                                    text: libRow.rowDir
                                 }
                             }
                         }
-                    }
 
-                    MText {
-                        visible: !SyncController.recentLibraries || SyncController.recentLibraries.length === 0
-                        text: "暂无历史素材库记录"
-                        color: Theme.textMuted
-                        fontSize: Theme.fontSizeXs
+                        Item {
+                            visible: !SyncController.recentLibraries || SyncController.recentLibraries.length === 0
+                            Layout.fillWidth: true
+                            implicitHeight: 46
+
+                            MText {
+                                anchors.centerIn: parent
+                                text: "暂无历史素材库记录"
+                                color: Theme.textMuted
+                                fontSize: Theme.fontSizeXs
+                            }
+                        }
                     }
                 }
             }

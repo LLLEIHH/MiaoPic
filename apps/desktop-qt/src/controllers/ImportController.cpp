@@ -265,6 +265,72 @@ void ImportController::importFolderAt(const QString& dirOrUrl, const QString& pa
                      cleanParent);
 }
 
+void ImportController::importMiaoPack(const QString& packFileOrUrl, const QString& parentFolderId) {
+    if (!ensureWritableLibrary()) return;
+    if (m_importing || m_checkingDups) {
+        showToast(QStringLiteral("当前已有导入任务在进行中，请稍候"), QStringLiteral("info"));
+        return;
+    }
+    const QString localPack = AppPaths::toNativeLocalPath(packFileOrUrl);
+    if (localPack.isEmpty()) {
+        showToast(QStringLiteral("请选择有效的 .miaopack 素材包文件"), QStringLiteral("error"));
+        return;
+    }
+    const uint64_t epoch = m_libraryCtrl->libraryEpoch();
+    const QString cleanParent = parentFolderId.trimmed();
+    const QByteArray dbUtf8 = m_libraryCtrl->currentDbPath().toUtf8();
+    const QByteArray packUtf8 = localPack.toUtf8();
+    const QByteArray parentUtf8 = cleanParent.toUtf8();
+    submitImportTask(
+        QStringLiteral("正在解析并导入素材包..."), QStringLiteral("导入素材包失败："),
+        [&](uint64_t reqId, MiaoFfiAsyncCallback cb, void* tok) {
+            return miaopic_pack_import_async(
+                m_engineCtrl->engineHandle().raw(), reqId, dbUtf8.constData(), packUtf8.constData(),
+                FfiAsync::cStrOrNull(parentUtf8), &ImportController::onProgressEventStatic,
+                m_progressEventHandle.asUserData(), cb, tok);
+        },
+        [this, epoch, cleanParent](const QJsonObject& obj) {
+            const bool cancelled = obj.value(QStringLiteral("cancelled")).toBool();
+            const QString rootFolderId = obj.value(QStringLiteral("rootFolderId")).toString();
+            const QString rootFolderName = obj.value(QStringLiteral("rootFolderName")).toString();
+            const int foldersCreated = obj.value(QStringLiteral("foldersCreated")).toInt();
+            const int assetsCreated = obj.value(QStringLiteral("assetsCreated")).toInt();
+            const int dupsLinked = obj.value(QStringLiteral("duplicatesLinked")).toInt();
+            const int failed = obj.value(QStringLiteral("assetsFailed")).toInt();
+            m_importStatus = cancelled ? QStringLiteral("cancelled") : QStringLiteral("completed");
+            if (cancelled) {
+                m_lastSummary = QStringLiteral("已取消导入素材包「%1」（已入库 %2，关联已有 %3）")
+                                    .arg(rootFolderName)
+                                    .arg(assetsCreated)
+                                    .arg(dupsLinked);
+            } else {
+                QString summary = QStringLiteral("已导入素材包「%1」：新增 %2 项，%3 个文件夹")
+                                      .arg(rootFolderName)
+                                      .arg(assetsCreated)
+                                      .arg(foldersCreated);
+                QStringList extras;
+                if (dupsLinked > 0) extras.append(QStringLiteral("关联已有 %1").arg(dupsLinked));
+                if (failed > 0) extras.append(QStringLiteral("失败 %1").arg(failed));
+                if (!extras.isEmpty()) summary += QStringLiteral("（%1）").arg(extras.join(QStringLiteral("，")));
+                m_lastSummary = summary;
+            }
+            emit progressChanged();
+            emit importCompleted(cancelled, assetsCreated, failed, dupsLinked);
+            emit packImportCompleted(rootFolderId, rootFolderName, foldersCreated, assetsCreated,
+                                     dupsLinked);
+            showToast(m_lastSummary,
+                      cancelled ? QStringLiteral("info")
+                                : (failed > 0 ? QStringLiteral("error") : QStringLiteral("ok")));
+            if (m_libraryCtrl != nullptr && m_libraryCtrl->libraryEpoch() == epoch) {
+                if (!cleanParent.isEmpty()) m_libraryCtrl->setFolderExpanded(cleanParent, true);
+                if (!rootFolderId.isEmpty() && foldersCreated > 1) {
+                    m_libraryCtrl->setFolderExpanded(rootFolderId, true);
+                }
+                m_libraryCtrl->notifyDataMutated();
+            }
+        });
+}
+
 void ImportController::importUrlsForBoard(const QList<QUrl>& urls, const QString& boardId,
                                           double worldX, double worldY) {
     if (boardId.isEmpty() || urls.isEmpty() || !ensureWritableLibrary()) return;

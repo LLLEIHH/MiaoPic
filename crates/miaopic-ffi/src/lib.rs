@@ -41,6 +41,7 @@ pub mod media;
 pub mod media_hdr;
 pub mod organize_api;
 pub mod organize_ops;
+pub mod pack_api;
 pub mod ping;
 pub mod plugin_api;
 pub mod plugin_mgmt_ops;

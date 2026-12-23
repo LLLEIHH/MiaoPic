@@ -223,6 +223,18 @@ ColumnLayout {
             else if (act === "deleteFolderWithAssets") OrganizeController.requestDeleteFolderWithAssets(fid)
             else if (act === "renameFolder") treeRoot.beginInlineRename(fid)
             else if (act === "exportFolder") { folderExportDirDialog.targetFolderId = fid; folderExportDirDialog.targetFolderName = fname; folderExportDirDialog.open() }
+            else if (act === "exportFolderPack") {
+                folderExportPackDialog.targetFolderId = fid
+                folderExportPackDialog.targetFolderName = fname
+                const suggested = OrganizeController.suggestedPackSaveUrl(fname)
+                if (suggested.toString().length > 0) folderExportPackDialog.selectedFile = suggested
+                folderExportPackDialog.open()
+            }
+            else if (act === "importPack") {
+                folderImportPackDialog.targetParentId = fid
+                folderImportPackDialog.targetParentName = fname
+                folderImportPackDialog.open()
+            }
             else if (act === "importFolder") { folderImportDirDialog.targetParentId = fid; folderImportDirDialog.targetParentName = fname; folderImportDirDialog.open() }
             else if (act === "importFiles") { folderImportFilesDialog.targetFolderId = fid; folderImportFilesDialog.targetFolderName = fname; folderImportFilesDialog.open() }
         }
@@ -235,6 +247,29 @@ ColumnLayout {
         property string targetFolderName: ""
         title: targetFolderName.length > 0 ? ("选择「" + targetFolderName + "」的导出目标目录") : "选择文件夹导出目标目录"
         onAccepted: if (targetFolderId.length > 0) OrganizeController.exportFolder(targetFolderId, selectedFolder.toString())
+    }
+
+    FileDialog {
+        id: folderExportPackDialog
+        objectName: "folderExportPackDialog"
+        property string targetFolderId: ""
+        property string targetFolderName: ""
+        title: targetFolderName.length > 0 ? ("导出「" + targetFolderName + "」为素材包 (.miaopack)") : "导出文件夹为素材包 (.miaopack)"
+        fileMode: FileDialog.SaveFile
+        defaultSuffix: "miaopack"
+        nameFilters: ["MiaoPic 素材包 (*.miaopack)", "所有文件 (*)"]
+        onAccepted: if (targetFolderId.length > 0) OrganizeController.exportFolderToPack(targetFolderId, selectedFile.toString(), targetFolderName)
+    }
+
+    FileDialog {
+        id: folderImportPackDialog
+        objectName: "folderImportPackDialog"
+        property string targetParentId: ""
+        property string targetParentName: ""
+        title: targetParentName.length > 0 ? ("导入素材包到「" + targetParentName + "」") : "导入素材包到根目录"
+        fileMode: FileDialog.OpenFile
+        nameFilters: ["MiaoPic 素材包 (*.miaopack)", "所有文件 (*)"]
+        onAccepted: ImportController.importMiaoPack(selectedFile.toString(), targetParentId)
     }
 
     FolderDialog {
@@ -314,11 +349,25 @@ ColumnLayout {
             onTriggered: treeRoot.scheduleMenuAction("importFiles", folderContextMenu.targetFolderId, folderContextMenu.targetFolderName)
         }
         MContextMenuItem {
+            objectName: "ctxImportPackItem"
+            enabled: folderContextMenu.canWrite && !ImportController.importing
+            leadingIconName: "package"
+            text: folderContextMenu.isOnFolder ? "导入素材包 (子文件夹)..." : "导入素材包..."
+            onTriggered: treeRoot.scheduleMenuAction("importPack", folderContextMenu.targetFolderId, folderContextMenu.targetFolderName)
+        }
+        MContextMenuItem {
             objectName: "ctxExportFolderItem"
             visible: folderContextMenu.isOnFolder; enabled: LibraryController.libraryOpen
             leadingIconName: "export"
             text: "导出文件夹..."
             onTriggered: treeRoot.scheduleMenuAction("exportFolder", folderContextMenu.targetFolderId, folderContextMenu.targetFolderName)
+        }
+        MContextMenuItem {
+            objectName: "ctxExportFolderPackItem"
+            visible: folderContextMenu.isOnFolder; enabled: LibraryController.libraryOpen && !OrganizeController.exporting
+            leadingIconName: "package"
+            text: "导出为素材包..."
+            onTriggered: treeRoot.scheduleMenuAction("exportFolderPack", folderContextMenu.targetFolderId, folderContextMenu.targetFolderName)
         }
         MContextMenuItem {
             objectName: "ctxRenameFolderItem"

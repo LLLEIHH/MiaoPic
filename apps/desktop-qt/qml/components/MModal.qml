@@ -13,6 +13,11 @@ Item {
     readonly property bool visualOpen: modal.open && modal._appeared
     property string title: ""
     property int dialogWidth: 448
+    property int topPadding: 14
+    property int bottomPadding: 18
+    property int sidePadding: 20
+    property int headerDividerGap: 10
+    property int bodyTopGap: 12
     default property alias bodyContent: bodyContainer.data
     property alias headerActions: headerActionSlot.data
 
@@ -45,7 +50,7 @@ Item {
         id: modalCard
         anchors.centerIn: parent
         width: Math.min(modal.dialogWidth, parent.width - 36)
-        height: Math.min(dialogCol.implicitHeight + 44, parent.height - 48)
+        height: Math.min(dialogCol.implicitHeight + modal.topPadding + modal.bottomPadding, parent.height - 48)
         opacity: modal.visualOpen ? 1.0 : 0.0
         scale: modal.visualOpen ? 1.0 : 0.965
         transform: Translate {
@@ -76,16 +81,28 @@ Item {
 
         ColumnLayout {
             id: dialogCol
-            anchors.fill: parent
-            anchors.margins: 22
-            spacing: 16
+            anchors {
+                fill: parent
+                topMargin: modal.topPadding
+                bottomMargin: modal.bottomPadding
+                leftMargin: modal.sidePadding
+                rightMargin: modal.sidePadding
+            }
+            spacing: 0
 
             RowLayout {
+                id: headerRow
+                objectName: "modalHeaderRow"
                 Layout.fillWidth: true
+                Layout.fillHeight: false
+                Layout.preferredHeight: 26
+                Layout.maximumHeight: 26
                 spacing: 8
 
                 MText {
+                    objectName: "modalTitleText"
                     Layout.fillWidth: true
+                    Layout.alignment: Qt.AlignVCenter
                     text: modal.title
                     color: Theme.textPrimary
                     fontSize: Theme.fontSizeLg
@@ -95,22 +112,27 @@ Item {
 
                 RowLayout {
                     id: headerActionSlot
+                    Layout.alignment: Qt.AlignVCenter
                     spacing: 4
                     visible: children.length > 0
                 }
 
                 MIconButton {
+                    Layout.alignment: Qt.AlignVCenter
                     iconName: "close"
                     circular: true
                     tooltipText: "关闭 (Esc)"
-                    buttonSize: 28
-                    iconSize: 14
+                    buttonSize: 26
+                    iconSize: 13
                     onClicked: modal.closed()
                 }
             }
 
             Rectangle {
+                objectName: "modalHeaderDivider"
                 Layout.fillWidth: true
+                Layout.topMargin: modal.headerDividerGap
+                Layout.bottomMargin: modal.bodyTopGap
                 implicitHeight: 1
                 color: Theme.borderDivider
             }
@@ -118,6 +140,7 @@ Item {
             ColumnLayout {
                 id: bodyContainer
                 Layout.fillWidth: true
+                Layout.fillHeight: true
                 spacing: 12
             }
         }

@@ -4,6 +4,7 @@
 #include <QQmlEngine>
 #include <QString>
 #include <QStringList>
+#include <QUrl>
 #include <QVariantMap>
 
 #include <cstdint>
@@ -39,6 +40,7 @@ class OrganizeController : public QObject {
     Q_PROPERTY(bool cardDragOverBoardWindow READ cardDragOverBoardWindow NOTIFY cardDragChanged)
     Q_PROPERTY(double cardDragBoardWinX READ cardDragBoardWinX NOTIFY cardDragChanged)
     Q_PROPERTY(double cardDragBoardWinY READ cardDragBoardWinY NOTIFY cardDragChanged)
+    Q_PROPERTY(bool exporting READ exporting NOTIFY exportingChanged)
 
 public:
     explicit OrganizeController(QObject* parent);
@@ -70,6 +72,11 @@ public:
     Q_INVOKABLE void requestDissolveFolder(const QString& folderId);
     Q_INVOKABLE void dissolveFolder(const QString& folderId);
     Q_INVOKABLE void exportFolder(const QString& folderId, const QString& targetDirOrUrl);
+    Q_INVOKABLE QUrl suggestedPackSaveUrl(const QString& baseName) const;
+    Q_INVOKABLE void exportLibraryToFolder(const QString& targetDirOrUrl);
+    Q_INVOKABLE void exportLibraryToPack(const QString& targetFileOrUrl);
+    Q_INVOKABLE void exportFolderToPack(const QString& folderId, const QString& targetFileOrUrl,
+                                        const QString& folderName = QString());
     Q_INVOKABLE void requestDeleteFolderWithAssets(const QString& folderId);
     Q_INVOKABLE void confirmDeleteFolderWithAssets(const QString& folderId);
     Q_INVOKABLE void assignFolders(const QStringList& assetIds, const QStringList& folderIds,
@@ -124,6 +131,7 @@ public:
     [[nodiscard]] bool cardDragOverBoardWindow() const noexcept { return m_cardDragOverBoardWindow; }
     [[nodiscard]] double cardDragBoardWinX() const noexcept { return m_cardDragBoardWinX; }
     [[nodiscard]] double cardDragBoardWinY() const noexcept { return m_cardDragBoardWinY; }
+    [[nodiscard]] bool exporting() const noexcept { return m_exporting; }
 
 signals:
     void detailChanged();
@@ -136,6 +144,10 @@ signals:
     void folderDissolveConfirmRequested(const QVariantMap& plan);
     void folderExportCompleted(const QString& exportRootPath, int exportedFolders,
                                int exportedFiles);
+    void libraryExportCompleted(const QString& exportPath, const QString& mode,
+                                int exportedFolders, int exportedFiles);
+    void packExportCompleted(const QString& packPath, int exportedFolders, int exportedFiles);
+    void exportingChanged();
     void folderDeleteAssetsConfirmRequested(const QVariantMap& plan);
     void indexedMultiFolderConfirmRequested(const QVariantMap& plan);
     void indexedRealDeleteConfirmRequested(const QVariantMap& plan);
@@ -182,6 +194,7 @@ private:
     bool ensureWritable(const QString& action);
     void refreshAfterMutation(bool reloadDetail);
     void showToast(const QString& msg, const QString& tone = QStringLiteral("info"));
+    void setExporting(bool busy);
     static QString formatTimestamp(qint64 ms);
 
     EngineController* m_engineCtrl = nullptr;
@@ -206,6 +219,7 @@ private:
     bool m_cardDragOverBoardWindow = false;
     double m_cardDragBoardWinX = 0.0;
     double m_cardDragBoardWinY = 0.0;
+    bool m_exporting = false;
 };
 
 }  // namespace miaopic
