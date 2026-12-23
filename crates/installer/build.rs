@@ -6,6 +6,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=resources/installer.rc");
     println!("cargo:rerun-if-changed=resources/installer.manifest");
+    println!("cargo:rerun-if-changed=resources/brand-logo-192.rgba.zlib");
     println!("cargo:rerun-if-changed=../../assets/icons/miaopic.ico");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {

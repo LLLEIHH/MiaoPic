@@ -1,110 +1,66 @@
-//! MiaoPic 猫耳取景框 + 电光蓝光学光圈品牌矢量标志绘制（与 `apps/desktop/build/icon.svg` 同源）。
+//! MiaoPic 品牌图标绘制（与 `v3/assets/icons/miao.png` / `miaopic.ico` 同源）。
 
+use std::io::Read;
+use std::sync::OnceLock;
+
+use flate2::read::ZlibDecoder;
 use tiny_skia::{
-    Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, PathBuilder, Pixmap,
-    Point, SpreadMode, Stroke, Transform,
+    BlendMode, Color, FilterQuality, GradientStop, IntSize, PathBuilder, Pixmap, PixmapPaint,
+    Transform,
 };
 
-use crate::draw_primitives::{
-    fill_linear_grad, fill_radial_grad, rgb, rgba, rounded_rect_path, solid_paint,
-};
+use crate::draw_primitives::{fill_radial_grad, rgba};
+
+const LOGO_DIM: u32 = 192;
+const LOGO_ZLIB: &[u8] = include_bytes!("../resources/brand-logo-192.rgba.zlib");
+
+fn brand_logo_pixmap() -> Option<&'static Pixmap> {
+    static CACHE: OnceLock<Option<Pixmap>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let mut decoder = ZlibDecoder::new(LOGO_ZLIB);
+            let mut raw = Vec::with_capacity((LOGO_DIM * LOGO_DIM * 4) as usize);
+            decoder.read_to_end(&mut raw).ok()?;
+            let sz = IntSize::from_wh(LOGO_DIM, LOGO_DIM)?;
+            Pixmap::from_vec(raw, sz)
+        })
+        .as_ref()
+}
 
 pub fn draw_brand_logo(pm: &mut Pixmap, x: f32, y: f32, size: f32, scale: f32, pulse: f32) {
-    let s = size / 512.0;
-    let tf = Transform::from_translate(x, y).pre_scale(s, s).post_scale(scale, scale);
-
-    // 1. 圆角底座与光学内光晕
-    if let Some(base) = rounded_rect_path([24.0, 24.0, 464.0, 464.0], 112.0) {
-        fill_linear_grad(
-            pm,
-            &base,
-            (24.0, 24.0),
-            (488.0, 488.0),
-            vec![
-                GradientStop::new(0.0, rgb(36, 36, 36)),
-                GradientStop::new(0.55, rgb(22, 22, 22)),
-                GradientStop::new(1.0, rgb(14, 14, 14)),
-            ],
-            tf,
-        );
-        let glow_alpha = (0.30 + 0.10 * pulse).clamp(0.2, 0.45);
+    // 1. 图标背后柔和光晕，贴合暗黑安装界面左侧栏层次
+    let cx = x + size * 0.5;
+    let cy = y + size * 0.5;
+    let glow_r = size * 0.72;
+    if let Some(circle) = PathBuilder::from_circle(cx, cy, glow_r) {
+        let glow_alpha = (0.24 + 0.10 * pulse).clamp(0.18, 0.38);
         fill_radial_grad(
             pm,
-            &base,
-            (256.0, 240.0),
-            230.0,
+            &circle,
+            (cx, cy),
+            glow_r,
             vec![
-                GradientStop::new(0.0, Color::from_rgba(0.23, 0.51, 0.96, glow_alpha).unwrap()),
+                GradientStop::new(0.0, Color::from_rgba(0.38, 0.30, 0.88, glow_alpha).unwrap()),
+                GradientStop::new(0.6, Color::from_rgba(0.20, 0.52, 0.82, glow_alpha * 0.35).unwrap()),
                 GradientStop::new(1.0, rgba(0, 0, 0, 0)),
             ],
-            tf,
-        );
-        pm.stroke_path(
-            &base,
-            &solid_paint(rgba(255, 255, 255, 42)),
-            &Stroke { width: 6.0, ..Stroke::default() },
-            tf,
-            None,
+            Transform::from_scale(scale, scale),
         );
     }
 
-    // 2. 猫耳取景框轮廓
-    let mut pb = PathBuilder::new();
-    pb.move_to(134.0, 218.0);
-    pb.line_to(134.0, 140.0);
-    pb.cubic_to(134.0, 128.0, 148.0, 122.0, 157.0, 130.0);
-    pb.line_to(208.0, 174.0);
-    pb.line_to(304.0, 174.0);
-    pb.line_to(355.0, 130.0);
-    pb.cubic_to(364.0, 122.0, 378.0, 128.0, 378.0, 140.0);
-    pb.line_to(378.0, 334.0);
-    pb.cubic_to(378.0, 362.0, 356.0, 384.0, 328.0, 384.0);
-    pb.line_to(184.0, 384.0);
-    pb.cubic_to(156.0, 384.0, 134.0, 362.0, 134.0, 334.0);
-    pb.close();
-    if let Some(frame) = pb.finish() {
-        pm.fill_path(&frame, &solid_paint(rgb(26, 26, 26)), FillRule::Winding, tf, None);
-        let mut st_p = Paint { anti_alias: true, ..Paint::default() };
-        if let Some(sh) = LinearGradient::new(
-            Point::from_xy(134.0, 130.0),
-            Point::from_xy(378.0, 384.0),
-            vec![GradientStop::new(0.0, rgb(245, 245, 245)), GradientStop::new(1.0, rgb(180, 180, 180))],
-            SpreadMode::Pad,
-            Transform::identity(),
-        ) {
-            st_p.shader = sh;
-        }
-        let st = Stroke {
-            width: 22.0,
-            line_join: LineJoin::Round,
-            line_cap: LineCap::Round,
-            ..Stroke::default()
+    // 2. 高分预乘 RGBA 品牌图标（Bicubic 缩放适配 100%~200% DPI）
+    if let Some(logo) = brand_logo_pixmap() {
+        let inset = size * 0.03;
+        let draw_size = size - inset * 2.0;
+        let img_scale = draw_size / (LOGO_DIM as f32);
+        let tf = Transform::from_scale(img_scale, img_scale)
+            .post_translate(x + inset, y + inset)
+            .post_scale(scale, scale);
+        let paint = PixmapPaint {
+            opacity: 1.0,
+            blend_mode: BlendMode::SourceOver,
+            quality: FilterQuality::Bicubic,
         };
-        pm.stroke_path(&frame, &st_p, &st, tf, None);
-    }
-
-    // 3. 电光蓝光圈与高光
-    if let Some(lens) = PathBuilder::from_circle(256.0, 280.0, 66.0) {
-        fill_linear_grad(
-            pm,
-            &lens,
-            (200.0, 224.0),
-            (312.0, 336.0),
-            vec![
-                GradientStop::new(0.0, rgb(147, 197, 253)),
-                GradientStop::new(0.5, rgb(59, 130, 246)),
-                GradientStop::new(1.0, rgb(29, 78, 216)),
-            ],
-            tf,
-        );
-    }
-    for (cx, cy, r, col) in [
-        (256.0, 280.0, 30.0, rgb(18, 18, 18)),
-        (236.0, 260.0, 13.0, rgba(255, 255, 255, 238)),
-        (278.0, 298.0, 6.5, rgba(147, 197, 253, 220)),
-    ] {
-        if let Some(c) = PathBuilder::from_circle(cx, cy, r) {
-            pm.fill_path(&c, &solid_paint(col), FillRule::Winding, tf, None);
-        }
+        pm.draw_pixmap(0, 0, logo.as_ref(), &paint, tf, None);
     }
 }

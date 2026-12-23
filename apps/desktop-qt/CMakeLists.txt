@@ -379,7 +379,7 @@ qt_add_shaders(miaopic_controllers "miaopic_effect_shaders"
         shaders/checker_bg.frag
 )
 
-# 嵌入多分辨率应用图标（neon-ai-cat），供左上角标题栏、任务栏与 Alt+Tab 高分无损显示
+# 嵌入多分辨率应用图标（miao.png），供左上角标题栏、任务栏与 Alt+Tab 高分无损显示
 qt_add_resources(miaopic_controllers "miaopic_app_icons"
     PREFIX "/qt/qml/MiaoPic"
     BASE "${CMAKE_CURRENT_SOURCE_DIR}/resources"
