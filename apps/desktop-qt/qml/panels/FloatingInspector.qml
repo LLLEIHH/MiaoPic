@@ -1,4 +1,4 @@
-// FloatingInspector.qml — Atelier 极境画室右侧悬浮详情面板（视觉主次清晰：大图预览 > 标题星标与快捷流转 > 主色调 > 组织与参数）
+// FloatingInspector.qml — Atelier 极境画室右侧悬浮详情面板（视觉主次清晰：大图预览 > 标题星标与快捷操作 > 主色调 > 组织与参数）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -31,6 +31,7 @@ Item {
     readonly property var detail: OrganizeController.activeDetail
     readonly property bool hasDetail: inspectorRoot.selectedCount === 1 && detail && detail.id !== undefined && String(detail.id).length > 0
     readonly property string detailId: hasDetail ? String(detail.id) : ""
+    readonly property bool detailOffline: hasDetail && detail.isOffline === true
     readonly property int detailRating: hasDetail && detail.rating !== undefined ? Number(detail.rating) : 0
     readonly property var detailPalettes: (hasDetail && detail.palettes) ? detail.palettes : []
     readonly property var detailFolders: (hasDetail && detail.folders) ? detail.folders : []
@@ -206,8 +207,9 @@ Item {
                 }
             }
 
-            // 标题 + 星标 + 快捷流转 + 来源链接
+            // 标题 + 星标与快捷操作 + 来源链接
             ColumnLayout {
+                objectName: "inspectorPrimaryActionsSection"
                 Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 8
 
                 Rectangle {
@@ -256,27 +258,51 @@ Item {
                 }
 
                 RowLayout {
+                    objectName: "inspectorRatingActionsRow"
                     Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 4
                     MStarRatingRow {
+                        objectName: "inspectorStarRatingRow"
                         rating: inspectorRoot.detailRating
                         interactive: inspectorRoot.hasDetail && !LibraryController.readOnly
                         buttonSize: 26; iconSize: 16; spacing: 2
                         onStarClicked: (stars) => OrganizeController.setRating([inspectorRoot.detailId], stars === inspectorRoot.detailRating ? 0 : stars)
                     }
-                    Item { Layout.fillWidth: true }
+                    Item { Layout.fillWidth: true; Layout.minimumWidth: 0 }
                     Rectangle {
-                        visible: inspectorRoot.hasDetail && inspectorRoot.detail.isOffline === true
+                        visible: inspectorRoot.detailOffline
                         implicitWidth: offlineLbl.implicitWidth + 12; implicitHeight: 20; radius: 10
                         color: Theme.statusBusySoft; border.width: 1; border.color: Theme.statusBusyRing
                         MText { id: offlineLbl; anchors.centerIn: parent; text: "离线卷"; color: Theme.statusBusy; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis }
                     }
-                }
-
-                InspectorTransferBar {
-                    visible: inspectorRoot.hasDetail
-                    assetId: inspectorRoot.detailId
-                    isOffline: inspectorRoot.hasDetail && inspectorRoot.detail.isOffline === true
-                    onRequestOpenLightbox: inspectorRoot.requestOpenLightbox()
+                    RowLayout {
+                        visible: inspectorRoot.hasDetail
+                        spacing: 2
+                        MIconButton {
+                            objectName: "inspectorFetchOriginalBtn"
+                            visible: SyncController.isManagedLibrary && SyncController.remotePath.length > 0
+                            iconName: "download"; iconSize: 14
+                            tooltipText: "下载远端原图"
+                            buttonSize: 26; circular: true
+                            enabled: inspectorRoot.detailId.length > 0 && !SyncController.syncing
+                            onClicked: SyncController.fetchOriginal(inspectorRoot.detailId)
+                        }
+                        MIconButton {
+                            objectName: "inspectorRevealInExplorerBtn"
+                            iconName: "folder"; iconSize: 14
+                            tooltipText: "在文件夹中显示"
+                            buttonSize: 26; circular: true
+                            enabled: !inspectorRoot.detailOffline
+                            onClicked: TransferController.revealInExplorer(inspectorRoot.detailId)
+                        }
+                        MIconButton {
+                            objectName: "inspectorOpenDefaultAppBtn"
+                            iconName: "external"; iconSize: 13
+                            tooltipText: "默认应用打开"
+                            buttonSize: 26; circular: true
+                            enabled: !inspectorRoot.detailOffline
+                            onClicked: TransferController.openWithDefaultApp(inspectorRoot.detailId)
+                        }
+                    }
                 }
 
                 RowLayout {
@@ -297,8 +323,9 @@ Item {
                         onAccepted: { OrganizeController.updateSourceUrl(inspectorRoot.detailId, urlInput.text); urlInput.inputItem.focus = false }
                     }
                     MIconButton {
+                        objectName: "inspectorOpenSourceUrlBtn"
                         visible: inspectorRoot.hasDetail && inspectorRoot.detail.sourceUrl && String(inspectorRoot.detail.sourceUrl).length > 0
-                        iconName: "external"; iconSize: 13; tooltipText: "打开链接"; buttonSize: 26; circular: true
+                        iconName: "globe"; iconSize: 14; tooltipText: "打开链接"; buttonSize: 26; circular: true
                         onClicked: Qt.openUrlExternally(String(inspectorRoot.detail.sourceUrl))
                     }
                 }

@@ -190,7 +190,6 @@ set(_qml_panels
     qml/panels/FloatingInspector.qml
     qml/panels/InspectorFolders.qml
     qml/panels/FolderPickerPopup.qml
-    qml/panels/InspectorTransferBar.qml
     qml/panels/InspectorExifPanel.qml
     qml/panels/InspectorAiMetaPanel.qml
     qml/panels/InspectorPluginPanel.qml

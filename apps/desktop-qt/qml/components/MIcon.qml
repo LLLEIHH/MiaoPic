@@ -249,6 +249,10 @@ Item {
         case "external":
             return "<path d='M14 4H20V10M20 4L11 13' " + s + "/>"
                 + "<path d='M18 14V18A2 2 0 0 1 16 20H6A2 2 0 0 1 4 18V8A2 2 0 0 1 6 6H10' " + s + "/>"
+        case "globe":
+            return "<circle cx='12' cy='12' r='9' " + s + "/>"
+                + "<ellipse cx='12' cy='12' rx='3.8' ry='9' " + s + "/>"
+                + "<path d='M3 12H21' " + s + "/>"
         case "dock-in":
             return "<path d='M10 14H4V8M4 14L13 5' " + s + "/>"
                 + "<path d='M18 14V18A2 2 0 0 1 16 20H6A2 2 0 0 1 4 18V16M16 4H18A2 2 0 0 1 20 6V10' " + s + "/>"

@@ -575,10 +575,143 @@ int main(int argc, char* argv[]) {
                                                 QMetaObject::invokeMethod(lightboxLoader, "close");
                                                 QCoreApplication::processEvents();
 
+                                                // 3) 验证详情面板已移除“大图/复制/拖出”按钮，“在文件夹中显示”与“默认应用打开”位于星级同行，且与“打开链接”图标不同
+                                                auto* inspPanel = smokeWin->findChild<QQuickItem*>(
+                                                    QStringLiteral("floatingInspectorPanel"));
+                                                bool inspActionsOk = (inspPanel != nullptr);
+                                                if (inspPanel) {
+                                                    auto* primarySection =
+                                                        inspPanel->findChild<QQuickItem*>(
+                                                            QStringLiteral(
+                                                                "inspectorPrimaryActionsSection"));
+                                                    auto* ratingRow =
+                                                        inspPanel->findChild<QQuickItem*>(
+                                                            QStringLiteral(
+                                                                "inspectorRatingActionsRow"));
+                                                    auto* starsRow =
+                                                        inspPanel->findChild<QQuickItem*>(
+                                                            QStringLiteral(
+                                                                "inspectorStarRatingRow"));
+                                                    auto* revealBtn =
+                                                        inspPanel->findChild<QQuickItem*>(
+                                                            QStringLiteral(
+                                                                "inspectorRevealInExplorerBtn"));
+                                                    auto* openAppBtn =
+                                                        inspPanel->findChild<QQuickItem*>(
+                                                            QStringLiteral(
+                                                                "inspectorOpenDefaultAppBtn"));
+                                                    auto* openUrlBtn =
+                                                        inspPanel->findChild<QQuickItem*>(
+                                                            QStringLiteral(
+                                                                "inspectorOpenSourceUrlBtn"));
+                                                    auto isDescendant =
+                                                        [](QQuickItem* ancestor,
+                                                           QQuickItem* item) -> bool {
+                                                        for (QQuickItem* p = item; p;
+                                                             p = p->parentItem()) {
+                                                            if (p == ancestor) return true;
+                                                        }
+                                                        return false;
+                                                    };
+                                                    const bool hierarchyOk =
+                                                        primarySection && ratingRow && starsRow &&
+                                                        revealBtn && openAppBtn && openUrlBtn &&
+                                                        isDescendant(ratingRow, starsRow) &&
+                                                        isDescendant(ratingRow, revealBtn) &&
+                                                        isDescendant(ratingRow, openAppBtn);
+                                                    const QString revealIcon =
+                                                        revealBtn
+                                                            ? revealBtn->property("iconName")
+                                                                  .toString()
+                                                            : QString();
+                                                    const QString openAppIcon =
+                                                        openAppBtn
+                                                            ? openAppBtn->property("iconName")
+                                                                  .toString()
+                                                            : QString();
+                                                    const QString openUrlIcon =
+                                                        openUrlBtn
+                                                            ? openUrlBtn->property("iconName")
+                                                                  .toString()
+                                                            : QString();
+                                                    const bool iconsDistinct =
+                                                        revealIcon == QStringLiteral("folder") &&
+                                                        !openAppIcon.isEmpty() &&
+                                                        !openUrlIcon.isEmpty() &&
+                                                        openAppIcon != openUrlIcon;
+                                                    bool legacyTransferRemoved =
+                                                        (primarySection != nullptr);
+                                                    if (primarySection) {
+                                                        const auto headerItems =
+                                                            primarySection
+                                                                ->findChildren<QQuickItem*>();
+                                                        for (QQuickItem* child : headerItems) {
+                                                            const QString txt =
+                                                                child->property("text").toString();
+                                                            if (txt == QStringLiteral("大图") ||
+                                                                txt == QStringLiteral("复制") ||
+                                                                txt == QStringLiteral("↗ 拖出")) {
+                                                                legacyTransferRemoved = false;
+                                                            }
+                                                        }
+                                                    }
+                                                    const auto allItems =
+                                                        inspPanel->findChildren<QQuickItem*>();
+                                                    for (QQuickItem* child : allItems) {
+                                                        if (child->property("text").toString() ==
+                                                            QStringLiteral("↗ 拖出")) {
+                                                            legacyTransferRemoved = false;
+                                                        }
+                                                    }
+                                                    const bool hasDetail =
+                                                        inspPanel->property("hasDetail").toBool();
+                                                    bool sameRowAligned = false;
+                                                    if (hierarchyOk && hasDetail &&
+                                                        starsRow->height() > 0 &&
+                                                        revealBtn->height() > 0 &&
+                                                        openAppBtn->height() > 0) {
+                                                        const qreal starCy =
+                                                            starsRow
+                                                                ->mapToScene(QPointF(
+                                                                    0.0, starsRow->height() * 0.5))
+                                                                .y();
+                                                        const qreal revCy =
+                                                            revealBtn
+                                                                ->mapToScene(QPointF(
+                                                                    0.0,
+                                                                    revealBtn->height() * 0.5))
+                                                                .y();
+                                                        const qreal appCy =
+                                                            openAppBtn
+                                                                ->mapToScene(QPointF(
+                                                                    0.0,
+                                                                    openAppBtn->height() * 0.5))
+                                                                .y();
+                                                        sameRowAligned =
+                                                            qAbs(revCy - starCy) < 2.0 &&
+                                                            qAbs(appCy - starCy) < 2.0;
+                                                    }
+                                                    inspActionsOk = hierarchyOk && iconsDistinct &&
+                                                                    legacyTransferRemoved &&
+                                                                    sameRowAligned;
+                                                    qInfo().noquote()
+                                                        << QStringLiteral(
+                                                               "[Smoke InspectorActions] "
+                                                               "hierarchy=%1 icons=%2(%3/%4) "
+                                                               "removed=%5 aligned=%6 detail=%7")
+                                                               .arg(hierarchyOk ? 1 : 0)
+                                                               .arg(iconsDistinct ? 1 : 0)
+                                                               .arg(openAppIcon, openUrlIcon)
+                                                               .arg(legacyTransferRemoved ? 1 : 0)
+                                                               .arg(sameRowAligned ? 1 : 0)
+                                                               .arg(hasDetail ? 1 : 0);
+                                                }
+
                                                 const bool lightboxGuardOk = galleryMenuOpened &&
                                                                              lbOpened &&
                                                                              assetMenuBlocked &&
-                                                                             folderMenuBlocked;
+                                                                             folderMenuBlocked &&
+                                                                             inspActionsOk;
                                                 qInfo().noquote()
                                                     << QStringLiteral(
                                                            "[Smoke Lightbox] galleryMenu=%1 "
