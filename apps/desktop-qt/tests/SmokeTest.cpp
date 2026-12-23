@@ -143,7 +143,8 @@ int main(int argc, char* argv[]) {
 
     QObject::connect(
         qmlEngineCtrl, &miaopic::EngineController::pingSucceeded, &app,
-        [smokeWin, qmlShellCtrl, qmlLibraryCtrl, qmlImportCtrl, qmlOrganizeCtrl, smokePngPath]() {
+        [smokeWin, qmlShellCtrl, qmlLibraryCtrl, qmlImportCtrl, qmlOrganizeCtrl, qmlBoardCtrl,
+         smokePngPath]() {
             auto sendClickToWin = [](QQuickWindow* targetWin, const QPointF& scenePt,
                                      Qt::MouseButton btn) {
                 const QPointF globalPt = targetWin->mapToGlobal(scenePt);
@@ -226,8 +227,8 @@ int main(int argc, char* argv[]) {
             qmlOrganizeCtrl->createFolder(QString(), QStringLiteral("烟测根文件夹"));
             QTimer::singleShot(
                 250, smokeWin,
-                [smokeWin, qmlShellCtrl, qmlLibraryCtrl, qmlImportCtrl, smokePngPath, listBox,
-                 ctxMenu, sendClick, sendClickToWin]() {
+                [smokeWin, qmlShellCtrl, qmlLibraryCtrl, qmlImportCtrl, qmlBoardCtrl, smokePngPath,
+                 listBox, ctxMenu, sendClick, sendClickToWin]() {
                     const QPointF rowPt = listBox->mapToScene(QPointF(40.0, 13.0));
                     sendClick(rowPt, Qt::RightButton);
                     const bool menuOpen = ctxMenu->property("opened").toBool() ||
@@ -254,8 +255,9 @@ int main(int argc, char* argv[]) {
                     }
                     QTimer::singleShot(
                         40, smokeWin,
-                        [smokeWin, qmlShellCtrl, qmlLibraryCtrl, qmlImportCtrl, smokePngPath,
-                         listBox, ctxMenu, createItem, sendClick, sendClickToWin]() {
+                        [smokeWin, qmlShellCtrl, qmlLibraryCtrl, qmlImportCtrl, qmlBoardCtrl,
+                         smokePngPath, listBox, ctxMenu, createItem, sendClick,
+                         sendClickToWin]() {
                             QQuickWindow* itemWin =
                                 createItem->window() ? createItem->window() : smokeWin;
                             const QPointF itemPt = createItem->mapToScene(
@@ -264,7 +266,7 @@ int main(int argc, char* argv[]) {
                             QTimer::singleShot(
                                 160, smokeWin,
                                 [smokeWin, qmlShellCtrl, qmlLibraryCtrl, qmlImportCtrl,
-                                 smokePngPath, listBox, ctxMenu, sendClick]() {
+                                 qmlBoardCtrl, smokePngPath, listBox, ctxMenu, sendClick]() {
                                     const bool stillActive =
                                         qmlLibraryCtrl->inlineFolderCreateActive();
                                     const int draftIdx = qmlLibraryCtrl->inlineDraftRowIndex();
@@ -314,9 +316,9 @@ int main(int argc, char* argv[]) {
                                             panel->mapToScene(QPointF(0, 0)).x();
                                         return galRight <= (panelLeft + 0.5);
                                     };
-                                    auto runPrefsStage = [smokeWin, qmlLibraryCtrl, qmlImportCtrl,
-                                                          smokePngPath, listBox, ctxMenu,
-                                                          sendClick]() {
+                                    auto runPrefsStage = [smokeWin, qmlShellCtrl, qmlLibraryCtrl,
+                                                          qmlImportCtrl, qmlBoardCtrl, smokePngPath,
+                                                          listBox, ctxMenu, sendClick]() {
                                         // 阶段 4：验证 PreferencesModal 7 个懒加载 Tab 与 ShortcutRegistry 零报错实例化
                                         smokeWin->setProperty("preferencesModalOpen", true);
                                         QCoreApplication::processEvents();
@@ -506,8 +508,8 @@ int main(int argc, char* argv[]) {
                                                                    QStringLiteral("indexed"));
                                         QTimer::singleShot(
                                             400, smokeWin,
-                                            [smokeWin, qmlLibraryCtrl, assetMenu, listBox, ctxMenu,
-                                             sendClick]() {
+                                            [smokeWin, qmlShellCtrl, qmlLibraryCtrl, qmlBoardCtrl,
+                                             assetMenu, listBox, ctxMenu, sendClick]() {
                                                 auto* viewport = smokeWin->findChild<QQuickItem*>(
                                                     QStringLiteral("galleryViewport"));
                                                 auto* lightboxLoader =
@@ -721,7 +723,243 @@ int main(int argc, char* argv[]) {
                                                            .arg(lbOpened ? 1 : 0)
                                                            .arg(assetMenuBlocked ? 1 : 0)
                                                            .arg(folderMenuBlocked ? 1 : 0);
-                                                QCoreApplication::exit(lightboxGuardOk ? 0 : 15);
+                                                if (!lightboxGuardOk) {
+                                                    QCoreApplication::exit(15);
+                                                    return;
+                                                }
+
+                                                // 阶段 8：验证独立白板窗口左上角标题完整展示不截短，且顶部功能条与标题栏磨砂为实时随背景刷新
+                                                qmlBoardCtrl->createBoard(
+                                                    QStringLiteral("角色原画与光影参考研究白板"),
+                                                    QStringLiteral("dots"), true);
+                                                qmlShellCtrl->setBoardDetached(true);
+                                                QTimer::singleShot(
+                                                    300, smokeWin,
+                                                    [smokeWin, qmlShellCtrl, qmlBoardCtrl]() {
+                                                        QQuickWindow* boardWin = nullptr;
+                                                        for (QWindow* w :
+                                                             QGuiApplication::topLevelWindows()) {
+                                                            if (w != smokeWin) {
+                                                                if (auto* qw =
+                                                                        qobject_cast<QQuickWindow*>(
+                                                                            w)) {
+                                                                    if (qw->findChild<QQuickItem*>(
+                                                                            QStringLiteral(
+                                                                                "boardWindowSwitcherBtn")) !=
+                                                                        nullptr) {
+                                                                        boardWin = qw;
+                                                                        break;
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        if (!boardWin) {
+                                                            qWarning() << "[Smoke BoardWindow] "
+                                                                          "detached window not "
+                                                                          "found";
+                                                            QCoreApplication::exit(16);
+                                                            return;
+                                                        }
+                                                        QCoreApplication::processEvents();
+                                                        auto* switcherBtn =
+                                                            boardWin->findChild<QQuickItem*>(
+                                                                QStringLiteral(
+                                                                    "boardWindowSwitcherBtn"));
+                                                        auto* titleText =
+                                                            boardWin->findChild<QQuickItem*>(
+                                                                QStringLiteral(
+                                                                    "boardWindowTitleText"));
+                                                        auto* toolbar =
+                                                            boardWin->findChild<QQuickItem*>(
+                                                                QStringLiteral("boardToolbar"));
+                                                        auto* toolbarGlass =
+                                                            boardWin->findChild<QQuickItem*>(
+                                                                QStringLiteral(
+                                                                    "boardToolbarGlass"));
+                                                        auto* subGlass =
+                                                            boardWin->findChild<QQuickItem*>(
+                                                                QStringLiteral(
+                                                                    "boardToolbarSubGlass"));
+                                                        auto* titleGlass =
+                                                            boardWin->findChild<QQuickItem*>(
+                                                                QStringLiteral(
+                                                                    "boardWindowTitleGlass"));
+
+                                                        auto waitForBoardName =
+                                                            [qmlBoardCtrl](const QString& target) {
+                                                                QElapsedTimer wait;
+                                                                wait.start();
+                                                                while (wait.elapsed() < 1000 &&
+                                                                       qmlBoardCtrl->boardName() !=
+                                                                           target) {
+                                                                    QCoreApplication::processEvents(
+                                                                        QEventLoop::AllEvents, 15);
+                                                                }
+                                                                QElapsedTimer settle;
+                                                                settle.start();
+                                                                while (settle.elapsed() < 40) {
+                                                                    QCoreApplication::processEvents(
+                                                                        QEventLoop::AllEvents, 10);
+                                                                }
+                                                            };
+
+                                                        const QString midTitle = QStringLiteral(
+                                                            "角色原画与光影参考研究白板");
+                                                        waitForBoardName(midTitle);
+                                                        const qreal midTxtW =
+                                                            titleText ? titleText->width() : 0.0;
+                                                        const qreal midSwW =
+                                                            switcherBtn ? switcherBtn->width()
+                                                                        : 0.0;
+                                                        const bool midTrunc =
+                                                            titleText
+                                                                ? titleText->property("truncated")
+                                                                      .toBool()
+                                                                : true;
+                                                        const bool midNotTruncated =
+                                                            titleText != nullptr && !midTrunc &&
+                                                            midTxtW >= 140.0 &&
+                                                            switcherBtn != nullptr &&
+                                                            midSwW >= 195.0;
+
+                                                        // 切换至默认四字名“新建白板”，确保不再被错误截成两字“新建…”
+                                                        const QString bid = qmlBoardCtrl->boardId();
+                                                        const QString shortTitle =
+                                                            QStringLiteral("新建白板");
+                                                        qmlBoardCtrl->renameBoard(bid, shortTitle);
+                                                        waitForBoardName(shortTitle);
+                                                        const qreal shortTxtW =
+                                                            titleText ? titleText->width() : 0.0;
+                                                        const bool shortTrunc =
+                                                            titleText
+                                                                ? titleText->property("truncated")
+                                                                      .toBool()
+                                                                : true;
+                                                        const bool shortNotTruncated =
+                                                            titleText != nullptr && !shortTrunc &&
+                                                            shortTxtW >= 48.0 && shortTxtW <= 110.0;
+
+                                                        // 切换至超长标题，验证宽度可延展至接近 maxSwitcherWidth 且不会突破上限
+                                                        const QString longTitle = QStringLiteral(
+                                                            "超长白板标题用于验证独立窗口顶部标题栏充分展开显示而不会过早省略截断测试文本");
+                                                        qmlBoardCtrl->renameBoard(bid, longTitle);
+                                                        waitForBoardName(longTitle);
+                                                        const qreal maxSwW =
+                                                            switcherBtn
+                                                                ? switcherBtn
+                                                                      ->property("maxSwitcherWidth")
+                                                                      .toReal()
+                                                                : 0.0;
+                                                        const qreal longSwW =
+                                                            switcherBtn ? switcherBtn->width()
+                                                                        : 0.0;
+                                                        const qreal longTxtW =
+                                                            titleText ? titleText->width() : 0.0;
+                                                        const bool longExpandedOk =
+                                                            titleText != nullptr &&
+                                                            switcherBtn != nullptr &&
+                                                            longTxtW >=
+                                                                qMin<qreal>(340.0, maxSwW - 65.0) &&
+                                                            longSwW <= maxSwW + 1.0;
+
+                                                        auto* mainCapture =
+                                                            toolbarGlass
+                                                                ? toolbarGlass->findChild<QObject*>(
+                                                                      QStringLiteral(
+                                                                          "backdropCaptureSource"))
+                                                                : nullptr;
+                                                        const bool toolbarLiveOk =
+                                                            toolbarGlass != nullptr &&
+                                                            toolbarGlass->property("liveBackdrop")
+                                                                .toBool() &&
+                                                            toolbarGlass->property("blurActive")
+                                                                .toBool() &&
+                                                            toolbarGlass->property("backdropSource")
+                                                                    .value<QObject*>() != nullptr &&
+                                                            toolbarGlass->property("blurMax")
+                                                                    .toInt() == 64 &&
+                                                            toolbarGlass->property("blurStrength")
+                                                                    .toReal() >= 0.99 &&
+                                                            toolbarGlass->property("blurMultiplier")
+                                                                    .toReal() >= 0.80 &&
+                                                            toolbarGlass
+                                                                    ->property(
+                                                                        "backdropCaptureScale")
+                                                                    .toReal() <= 0.40 &&
+                                                            toolbarGlass
+                                                                    ->property("latchedCaptureRect")
+                                                                    .toRectF()
+                                                                    .width() > 200.0 &&
+                                                            mainCapture != nullptr &&
+                                                            mainCapture->property("live").toBool();
+
+                                                        bool subLiveOk = false;
+                                                        if (toolbar && subGlass) {
+                                                            toolbar->setProperty(
+                                                                "openMenu",
+                                                                QStringLiteral("align"));
+                                                            QCoreApplication::processEvents();
+                                                            auto* subCapture =
+                                                                subGlass->findChild<QObject*>(
+                                                                    QStringLiteral(
+                                                                        "backdropCaptureSource"));
+                                                            subLiveOk =
+                                                                subGlass->property("liveBackdrop")
+                                                                    .toBool() &&
+                                                                subGlass->property("backdropSource")
+                                                                        .value<QObject*>() !=
+                                                                    nullptr &&
+                                                                subCapture != nullptr &&
+                                                                subCapture->property("live")
+                                                                    .toBool();
+                                                            toolbar->setProperty("openMenu",
+                                                                                 QString());
+                                                        }
+
+                                                        const bool titleGlassOk =
+                                                            titleGlass != nullptr &&
+                                                            toolbarGlass != nullptr &&
+                                                            titleGlass->property("liveBackdrop")
+                                                                .toBool() &&
+                                                            titleGlass->property("backdropSource")
+                                                                    .value<QObject*>() ==
+                                                                toolbarGlass
+                                                                    ->property("backdropSource")
+                                                                    .value<QObject*>();
+
+                                                        qInfo().noquote()
+                                                            << QStringLiteral(
+                                                                   "[Smoke BoardWindow] "
+                                                                   "winW=%1 titleMid=%2(w=%3/%4) "
+                                                                   "titleShort=%5(w=%6) "
+                                                                   "titleLong=%7(txt=%8 sw=%9 max=%10) "
+                                                                   "toolbarLive=%11 subLive=%12 "
+                                                                   "titleGlass=%13")
+                                                                   .arg(boardWin->width())
+                                                                   .arg(midNotTruncated ? 1 : 0)
+                                                                   .arg(midTxtW, 0, 'f', 1)
+                                                                   .arg(midSwW, 0, 'f', 1)
+                                                                   .arg(shortNotTruncated ? 1 : 0)
+                                                                   .arg(shortTxtW, 0, 'f', 1)
+                                                                   .arg(longExpandedOk ? 1 : 0)
+                                                                   .arg(longTxtW, 0, 'f', 1)
+                                                                   .arg(longSwW, 0, 'f', 1)
+                                                                   .arg(maxSwW, 0, 'f', 1)
+                                                                   .arg(toolbarLiveOk ? 1 : 0)
+                                                                   .arg(subLiveOk ? 1 : 0)
+                                                                   .arg(titleGlassOk ? 1 : 0);
+
+                                                        qmlShellCtrl->setBoardDetached(false);
+                                                        qmlBoardCtrl->closeBoard();
+                                                        QCoreApplication::processEvents();
+
+                                                        const bool boardStageOk =
+                                                            midNotTruncated && shortNotTruncated &&
+                                                            longExpandedOk && toolbarLiveOk &&
+                                                            subLiveOk && titleGlassOk;
+                                                        QCoreApplication::exit(
+                                                            boardStageOk ? 0 : 16);
+                                                    });
                                             });
                                     };
 

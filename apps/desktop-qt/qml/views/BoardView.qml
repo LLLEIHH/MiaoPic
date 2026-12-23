@@ -34,6 +34,7 @@ Item {
     readonly property bool cropOverlayActive: cropOverlay.active
     readonly property bool canvasPanning: canvas.panning
     readonly property bool viewportMoving: canvas.panning || zoomSettleTimer.running
+    readonly property alias backdropLayer: boardBackdropLayer
 
     readonly property bool galleryWinDragOver: boardView.inDetachedWindow
         && OrganizeController.cardDragActive
@@ -346,6 +347,7 @@ Item {
 
     // 4) 顶部悬浮工具栏
     BoardToolbar {
+        objectName: "boardToolbar"
         visible: BoardController.boardOpen
         backdropSource: boardBackdropLayer
         anchors.top: parent.top

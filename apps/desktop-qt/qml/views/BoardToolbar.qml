@@ -52,10 +52,11 @@ Item {
         height: implicitHeight
 
         GlassSurface {
+            objectName: "boardToolbarGlass"
             anchors.fill: parent
             backdropSource: barRoot.backdropSource
             enableBackdropBlur: barRoot.backdropSource !== null
-            liveBackdrop: false
+            liveBackdrop: true
             captureEpoch: barRoot.glassEpoch
             tintColor: Theme.glassHud
             borderColor: Theme.borderHud
@@ -64,6 +65,10 @@ Item {
             enableHighlight: true
             shadowOffsetY: Theme.isDark ? 8.0 : 5.0
             shadowBlur: Theme.isDark ? 18.0 : 14.0
+            blurMax: Theme.glassChromeBlurMax
+            blurStrength: Theme.glassChromeBlurStrength
+            blurMultiplier: Theme.glassChromeBlurMultiplier
+            backdropCaptureScale: Theme.glassChromeCaptureScale
         }
 
         MouseArea {
@@ -220,11 +225,13 @@ Item {
     Item {
         id: subCapsule
         readonly property bool menuOpen: barRoot.openMenu.length > 0
+        readonly property bool transformSettled: menuOpen && scale >= 0.999 && Math.abs(subTranslate.y) < 0.5
         visible: menuOpen || opacity > 0.01
         enabled: menuOpen
         opacity: menuOpen ? 1.0 : 0.0
         scale: menuOpen ? 1.0 : 0.96
         transform: Translate {
+            id: subTranslate
             y: subCapsule.menuOpen ? 0 : -6
             Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
         }
@@ -240,11 +247,12 @@ Item {
         height: implicitHeight
 
         GlassSurface {
+            objectName: "boardToolbarSubGlass"
             anchors.fill: parent
             backdropSource: barRoot.backdropSource
             enableBackdropBlur: barRoot.backdropSource !== null
-            liveBackdrop: false
-            captureEpoch: barRoot.glassEpoch
+            liveBackdrop: true
+            captureEpoch: barRoot.glassEpoch + (subCapsule.transformSettled ? 1 : 0)
             tintColor: Theme.glassPopover
             borderColor: Theme.borderHud
             cornerRadius: 18

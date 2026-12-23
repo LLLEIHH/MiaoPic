@@ -197,9 +197,10 @@ Window {
             z: 40
 
             GlassSurface {
+                objectName: "boardWindowTitleGlass"
                 anchors.fill: parent
-                backdropSource: detachedBoardView
-                throttleActive: detachedBoardView.viewportMoving
+                backdropSource: detachedBoardView.backdropLayer
+                liveBackdrop: true
                 tintColor: Theme.glassHeader
                 borderColor: "transparent"
                 cornerRadius: 0
@@ -220,25 +221,46 @@ Window {
                 anchors { fill: parent; leftMargin: 12; rightMargin: 0 }
                 spacing: 8
 
-                // 左段：白板切换器
+                // 左段：白板切换器（用 TextMetrics 测量完整未省略宽度，消除省略反馈压缩并按窗口宽度自适应展开）
                 Rectangle {
                     id: switcherBtn
+                    objectName: "boardWindowSwitcherBtn"
+                    readonly property real maxSwitcherWidth: Math.max(220, Math.min(520, titleBar.width - 310))
+                    readonly property real desiredTitleWidth: Math.ceil(Math.max(switcherTitleMetrics.advanceWidth, switcherTitleMetrics.boundingRect.width)) + 4
                     Layout.alignment: Qt.AlignVCenter
-                    implicitWidth: Math.min(340, switcherRow.implicitWidth + 16)
+                    Layout.preferredWidth: switcherBtn.implicitWidth
+                    Layout.maximumWidth: switcherBtn.maxSwitcherWidth
+                    implicitWidth: Math.min(switcherBtn.maxSwitcherWidth, switcherBtn.desiredTitleWidth + 59)
                     implicitHeight: 30
                     radius: 15
                     color: (switcherMouse.containsMouse || boardSwitcherMenu.visible) ? Theme.bgHover : "transparent"
                     Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+                    onWidthChanged: syncHitTimer.restart()
+
+                    TextMetrics {
+                        id: switcherTitleMetrics
+                        font: switcherTitleText.font
+                        text: boardWin.currentBoardTitle
+                    }
 
                     RowLayout {
                         id: switcherRow
                         anchors { fill: parent; leftMargin: 10; rightMargin: 10 }
                         spacing: 6
 
-                        MIcon { Layout.alignment: Qt.AlignVCenter; name: "board"; size: 15; color: Theme.accentText }
+                        MIcon {
+                            Layout.alignment: Qt.AlignVCenter
+                            Layout.preferredWidth: 15
+                            Layout.preferredHeight: 15
+                            name: "board"
+                            size: 15
+                            color: Theme.accentText
+                        }
                         MText {
+                            id: switcherTitleText
+                            objectName: "boardWindowTitleText"
                             Layout.fillWidth: true
-                            Layout.maximumWidth: 260
+                            Layout.minimumWidth: 40
                             Layout.alignment: Qt.AlignVCenter
                             text: boardWin.currentBoardTitle
                             color: Theme.textPrimary
@@ -248,6 +270,8 @@ Window {
                         }
                         MIcon {
                             Layout.alignment: Qt.AlignVCenter
+                            Layout.preferredWidth: 12
+                            Layout.preferredHeight: 12
                             name: "chevron-down"
                             size: 12
                             color: Theme.textSecondary
@@ -267,7 +291,10 @@ Window {
                         }
                     }
 
-                    MTooltip { visible: switcherMouse.containsMouse && !boardSwitcherMenu.visible; text: "切换白板" }
+                    MTooltip {
+                        visible: switcherMouse.containsMouse && !boardSwitcherMenu.visible
+                        text: switcherTitleText.truncated ? (boardWin.currentBoardTitle + "（切换白板）") : "切换白板"
+                    }
                 }
 
                 // 弹性空白拖拽区（Win32 HTCAPTION）
@@ -320,7 +347,8 @@ Window {
         // 白板切换下拉菜单
         MContextMenu {
             id: boardSwitcherMenu
-            implicitWidth: 240
+            autoFitWidth: true
+            implicitWidth: 260
             onVisibleChanged: boardWin.boardMenuOpen = visible
 
             Instantiator {

@@ -222,6 +222,7 @@ Item {
 
                     ShaderEffectSource {
                         id: backdropCapture
+                        objectName: "backdropCaptureSource"
                         anchors.fill: parent
                         sourceItem: root.backdropSource
                         // 高速滚动/拖拽滑块或布局退避动画期间完全冻结；常规滚轮滚动期切入节流抓拍（~16.7Hz），停滚立即刷新；
