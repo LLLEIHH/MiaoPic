@@ -686,6 +686,7 @@ Window {
         // 全屏沉浸式灯箱预览
         Loader {
             id: lightbox
+            objectName: "lightboxLoader"
             anchors.fill: parent
             z: 55
             active: false

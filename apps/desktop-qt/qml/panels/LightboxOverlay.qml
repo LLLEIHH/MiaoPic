@@ -432,17 +432,29 @@ Item {
         anchors.fill: parent; clip: true
 
         MouseArea {
-            anchors.fill: parent; enabled: lightbox.open; hoverEnabled: true; acceptedButtons: Qt.LeftButton
-            cursorShape: lightbox.zoomScale > 1.01 ? (pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor) : Qt.ArrowCursor
+            anchors.fill: parent
+            enabled: lightbox.activeDisplay
+            hoverEnabled: true
+            acceptedButtons: Qt.AllButtons
+            cursorShape: (lightbox.open && lightbox.zoomScale > 1.01)
+                ? ((pressedButtons & Qt.LeftButton) ? Qt.ClosedHandCursor : Qt.OpenHandCursor)
+                : Qt.ArrowCursor
             property real dragStartX: 0; property real dragStartY: 0; property real startPanX: 0; property real startPanY: 0
 
             onPositionChanged: (m) => {
+                if (!lightbox.open) return
                 lightbox.wakeChrome()
-                if (pressed && lightbox.zoomScale > 1.01) { lightbox.panX = startPanX + (m.x - dragStartX); lightbox.panY = startPanY + (m.y - dragStartY) }
+                if ((m.buttons & Qt.LeftButton) && lightbox.zoomScale > 1.01) {
+                    lightbox.panX = startPanX + (m.x - dragStartX)
+                    lightbox.panY = startPanY + (m.y - dragStartY)
+                }
             }
-            onPressed: (m) => { dragStartX = m.x; dragStartY = m.y; startPanX = lightbox.panX; startPanY = lightbox.panY }
-            onDoubleClicked: lightbox.toggleFitAndActual()
-            onWheel: (w) => { lightbox.wakeChrome(); lightbox.zoomAt(w.x, w.y, w.angleDelta.y > 0 ? 1.18 : (1.0 / 1.18)) }
+            onPressed: (m) => {
+                if (!lightbox.open || m.button !== Qt.LeftButton) return
+                dragStartX = m.x; dragStartY = m.y; startPanX = lightbox.panX; startPanY = lightbox.panY
+            }
+            onDoubleClicked: (m) => { if (lightbox.open && m.button === Qt.LeftButton) lightbox.toggleFitAndActual() }
+            onWheel: (w) => { if (!lightbox.open) return; lightbox.wakeChrome(); lightbox.zoomAt(w.x, w.y, w.angleDelta.y > 0 ? 1.18 : (1.0 / 1.18)) }
         }
 
         Item {

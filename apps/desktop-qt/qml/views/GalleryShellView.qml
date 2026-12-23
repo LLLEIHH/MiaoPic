@@ -261,6 +261,7 @@ Item {
     // 全高穿透滚动虚拟瀑布流视口（交由外层 galleryRoot 统一裁切，左右保留 14px 阴影呼吸区避免首末列卡片投影被裁）
     MasonryViewportItem {
         id: viewport
+        objectName: "galleryViewport"
         clip: false
         anchors { top: parent.top; bottom: parent.bottom; left: parent.left; right: parent.right; leftMargin: 14; rightMargin: 14 }
         visible: LibraryController.currentAssetCount > 0 || galleryRoot.hasSubfolders
@@ -289,6 +290,7 @@ Item {
         onCardDoubleClicked: (idx) => galleryRoot.requestOpenLightbox(idx)
         onZoomWheelRequested: (steps) => galleryRoot.applyGalleryZoomSteps(steps)
         onCardContextMenuRequested: (hitIdx, lx, ly, sx, sy) => {
+            if (galleryRoot.galleryPaused) return
             galleryRoot.syncSelectionState()
             assetCtxMenu.openForSelection(viewport, lx, ly, hitIdx, galleryRoot.selectedAssetIds)
         }
@@ -302,6 +304,7 @@ Item {
             subfolders: LibraryController.currentSubfolders; assetCount: LibraryController.currentAssetCount
             onOpenSubfolder: (fid) => galleryRoot.openSubfolderById(fid)
             onSubfolderContextMenuRequested: (fid, fname, fcolor, anchorItem, lx, ly) => {
+                if (galleryRoot.galleryPaused) return
                 subfolderCtxMenu.targetFolderId = fid
                 subfolderCtxMenu.targetFolderName = fname
                 subfolderCtxMenu.targetFolderColor = fcolor || ""

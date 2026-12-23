@@ -3,6 +3,7 @@
 #include <QElapsedTimer>
 #include <QGuiApplication>
 #include <QIcon>
+#include <QImage>
 #include <QMouseEvent>
 #include <QPointingDevice>
 #include <QQmlApplicationEngine>
@@ -128,9 +129,21 @@ int main(int argc, char* argv[]) {
                .arg(qmlShellCtrl->sidebarWidth(), 0, 'f', 0)
                .arg(qmlLibraryCtrl->currentDbPath());
 
+    const QString smokeImgDir = tempRoot.filePath(QStringLiteral("smoke-assets"));
+    QDir().mkpath(smokeImgDir);
+    const QString smokePngPath = smokeImgDir + QStringLiteral("/lightbox_guard.png");
+    {
+        QImage sample(120, 90, QImage::Format_RGBA8888);
+        sample.fill(QColor(68, 136, 224));
+        if (!sample.save(smokePngPath, "PNG")) {
+            qCritical() << "[Smoke] Failed to write sample PNG for lightbox regression test";
+            return 1;
+        }
+    }
+
     QObject::connect(
         qmlEngineCtrl, &miaopic::EngineController::pingSucceeded, &app,
-        [smokeWin, qmlShellCtrl, qmlLibraryCtrl, qmlOrganizeCtrl]() {
+        [smokeWin, qmlShellCtrl, qmlLibraryCtrl, qmlImportCtrl, qmlOrganizeCtrl, smokePngPath]() {
             auto sendClickToWin = [](QQuickWindow* targetWin, const QPointF& scenePt,
                                      Qt::MouseButton btn) {
                 const QPointF globalPt = targetWin->mapToGlobal(scenePt);
@@ -213,8 +226,8 @@ int main(int argc, char* argv[]) {
             qmlOrganizeCtrl->createFolder(QString(), QStringLiteral("烟测根文件夹"));
             QTimer::singleShot(
                 250, smokeWin,
-                [smokeWin, qmlShellCtrl, qmlLibraryCtrl, listBox, ctxMenu, sendClick,
-                 sendClickToWin]() {
+                [smokeWin, qmlShellCtrl, qmlLibraryCtrl, qmlImportCtrl, smokePngPath, listBox,
+                 ctxMenu, sendClick, sendClickToWin]() {
                     const QPointF rowPt = listBox->mapToScene(QPointF(40.0, 13.0));
                     sendClick(rowPt, Qt::RightButton);
                     const bool menuOpen = ctxMenu->property("opened").toBool() ||
@@ -241,14 +254,17 @@ int main(int argc, char* argv[]) {
                     }
                     QTimer::singleShot(
                         40, smokeWin,
-                        [smokeWin, qmlShellCtrl, qmlLibraryCtrl, createItem, sendClickToWin]() {
+                        [smokeWin, qmlShellCtrl, qmlLibraryCtrl, qmlImportCtrl, smokePngPath,
+                         listBox, ctxMenu, createItem, sendClick, sendClickToWin]() {
                             QQuickWindow* itemWin =
                                 createItem->window() ? createItem->window() : smokeWin;
                             const QPointF itemPt = createItem->mapToScene(
                                 QPointF(createItem->width() * 0.5, createItem->height() * 0.5));
                             sendClickToWin(itemWin, itemPt, Qt::LeftButton);
                             QTimer::singleShot(
-                                160, smokeWin, [smokeWin, qmlShellCtrl, qmlLibraryCtrl]() {
+                                160, smokeWin,
+                                [smokeWin, qmlShellCtrl, qmlLibraryCtrl, qmlImportCtrl,
+                                 smokePngPath, listBox, ctxMenu, sendClick]() {
                                     const bool stillActive =
                                         qmlLibraryCtrl->inlineFolderCreateActive();
                                     const int draftIdx = qmlLibraryCtrl->inlineDraftRowIndex();
@@ -298,7 +314,9 @@ int main(int argc, char* argv[]) {
                                             panel->mapToScene(QPointF(0, 0)).x();
                                         return galRight <= (panelLeft + 0.5);
                                     };
-                                    auto runPrefsStage = [smokeWin]() {
+                                    auto runPrefsStage = [smokeWin, qmlLibraryCtrl, qmlImportCtrl,
+                                                          smokePngPath, listBox, ctxMenu,
+                                                          sendClick]() {
                                         // 阶段 4：验证 PreferencesModal 7 个懒加载 Tab 与 ShortcutRegistry 零报错实例化
                                         smokeWin->setProperty("preferencesModalOpen", true);
                                         QCoreApplication::processEvents();
@@ -478,8 +496,100 @@ int main(int argc, char* argv[]) {
                                                    "[Smoke Glass] chromeGlassOk=%1 topAdaptiveOk=%2")
                                                    .arg(chromeGlassOk ? 1 : 0)
                                                    .arg(topAdaptiveOk ? 1 : 0);
-                                        QCoreApplication::exit(
-                                            (menuIconsOk && chromeGlassOk) ? 0 : 14);
+                                        if (!menuIconsOk || !chromeGlassOk) {
+                                            QCoreApplication::exit(14);
+                                            return;
+                                        }
+
+                                        // 阶段 7：验证打开大图预览时，右键点击画布不会穿透唤出底层缩略图或侧栏右键菜单
+                                        qmlImportCtrl->importPaths({smokePngPath},
+                                                                   QStringLiteral("indexed"));
+                                        QTimer::singleShot(
+                                            400, smokeWin,
+                                            [smokeWin, qmlLibraryCtrl, assetMenu, listBox, ctxMenu,
+                                             sendClick]() {
+                                                auto* viewport = smokeWin->findChild<QQuickItem*>(
+                                                    QStringLiteral("galleryViewport"));
+                                                auto* lightboxLoader =
+                                                    smokeWin->findChild<QObject*>(
+                                                        QStringLiteral("lightboxLoader"));
+                                                if (!viewport || !lightboxLoader || !assetMenu ||
+                                                    qmlLibraryCtrl->currentAssetCount() < 1) {
+                                                    qWarning().noquote()
+                                                        << QStringLiteral(
+                                                               "[Smoke Lightbox] setup failed "
+                                                               "viewport=%1 lb=%2 menu=%3 cnt=%4")
+                                                               .arg(viewport ? 1 : 0)
+                                                               .arg(lightboxLoader ? 1 : 0)
+                                                               .arg(assetMenu ? 1 : 0)
+                                                               .arg(qmlLibraryCtrl
+                                                                        ->currentAssetCount());
+                                                    QCoreApplication::exit(15);
+                                                    return;
+                                                }
+                                                QVariantMap rect;
+                                                QMetaObject::invokeMethod(
+                                                    viewport, "cardRect",
+                                                    Q_RETURN_ARG(QVariantMap, rect), Q_ARG(int, 0));
+                                                const qreal topPad =
+                                                    viewport->property("topPadding").toReal();
+                                                const qreal scrollY =
+                                                    viewport->property("scrollY").toReal();
+                                                const QPointF cardLocal(
+                                                    rect.value(QStringLiteral("x")).toReal() +
+                                                        rect.value(QStringLiteral("w")).toReal() *
+                                                            0.5,
+                                                    rect.value(QStringLiteral("y")).toReal() +
+                                                        topPad - scrollY +
+                                                        rect.value(QStringLiteral("h")).toReal() *
+                                                            0.5);
+                                                const QPointF cardScene =
+                                                    viewport->mapToScene(cardLocal);
+                                                auto isMenuOpen = [](QObject* m) -> bool {
+                                                    return m != nullptr &&
+                                                           (m->property("opened").toBool() ||
+                                                            m->property("visible").toBool());
+                                                };
+
+                                                // 1) 未打开大图时右键缩略图应正常弹出右键菜单
+                                                sendClick(cardScene, Qt::RightButton);
+                                                const bool galleryMenuOpened =
+                                                    isMenuOpen(assetMenu);
+                                                QMetaObject::invokeMethod(assetMenu, "close");
+                                                QCoreApplication::processEvents();
+
+                                                // 2) 打开大图后在相同缩略图与侧栏位置右键，底层菜单绝不能弹出
+                                                QMetaObject::invokeMethod(lightboxLoader, "openAt",
+                                                                          Q_ARG(int, 0));
+                                                QCoreApplication::processEvents();
+                                                const bool lbOpened =
+                                                    lightboxLoader->property("open").toBool();
+                                                sendClick(cardScene, Qt::RightButton);
+                                                const bool assetMenuBlocked =
+                                                    !isMenuOpen(assetMenu);
+                                                const QPointF sidebarRowPt =
+                                                    listBox->mapToScene(QPointF(40.0, 13.0));
+                                                sendClick(sidebarRowPt, Qt::RightButton);
+                                                const bool folderMenuBlocked = !isMenuOpen(ctxMenu);
+
+                                                QMetaObject::invokeMethod(lightboxLoader, "close");
+                                                QCoreApplication::processEvents();
+
+                                                const bool lightboxGuardOk = galleryMenuOpened &&
+                                                                             lbOpened &&
+                                                                             assetMenuBlocked &&
+                                                                             folderMenuBlocked;
+                                                qInfo().noquote()
+                                                    << QStringLiteral(
+                                                           "[Smoke Lightbox] galleryMenu=%1 "
+                                                           "lbOpen=%2 assetBlocked=%3 "
+                                                           "folderBlocked=%4")
+                                                           .arg(galleryMenuOpened ? 1 : 0)
+                                                           .arg(lbOpened ? 1 : 0)
+                                                           .arg(assetMenuBlocked ? 1 : 0)
+                                                           .arg(folderMenuBlocked ? 1 : 0);
+                                                QCoreApplication::exit(lightboxGuardOk ? 0 : 15);
+                                            });
                                     };
 
                                     qmlShellCtrl->setInspectorOpen(false);
@@ -743,7 +853,7 @@ int main(int argc, char* argv[]) {
 
     QObject::connect(qmlEngineCtrl, &miaopic::EngineController::pingFailed, &app,
                      []() { QCoreApplication::exit(3); });
-    QTimer::singleShot(8000, &app, []() { QCoreApplication::exit(4); });
+    QTimer::singleShot(10000, &app, []() { QCoreApplication::exit(4); });
     QTimer::singleShot(0, qmlEngineCtrl, [qmlEngineCtrl]() {
         qmlEngineCtrl->ping(QStringLiteral("smoke-test"), 50);
     });
