@@ -600,59 +600,58 @@ fn expand_channels_to_rgba(data: &[u8], channels: usize, pixel_count: usize) -> 
     rgba
 }
 
-/// 静态 WebP 走 `libwebp` SIMD 解码；动图或异常回退 `image` crate（解码前先验尺寸上限防 OOM）。
-pub fn decode_webp_fast(bytes: &[u8]) -> MiaoResult<DecodedImage> {
-    if let Some((w, h)) = super::router::webp_dimensions(bytes) {
-        validate_decode_dims(w, h, "WebP")?;
-    }
-    if let Some(wimg) = webp::Decoder::new(bytes).decode() {
-        let (w, h, raw) = (wimg.width(), wimg.height(), &*wimg);
-        let px = (w as usize).saturating_mul(h as usize);
-        if raw.len() == px.saturating_mul(4) {
-            return DecodedImage::new_with_alpha(w, h, raw.to_vec(), true);
-        }
-        if raw.len() == px.saturating_mul(3) {
-            return DecodedImage::new_opaque(w, h, expand_channels_to_rgba(raw, 3, px));
-        }
-    }
-    decode_with_image_crate(ImageFormat::WebP, bytes)
-}
-
-/// 静态 WebP 解码期直接缩放（`libwebp` `use_scaling = 1`）：消除缓存命中后的整图解码 + 二次缩放（B#11）。
-pub fn decode_webp_scaled(bytes: &[u8], target_w: u32, target_h: u32) -> MiaoResult<DecodedImage> {
-    let tw = target_w.max(1);
-    let th = target_h.max(1);
-    validate_decode_dims(tw, th, "WebP")?;
+/// 静态 WebP 单次直出外部缓冲（支持 `MODE_RGBA` / SIMD 预乘 `MODE_rgbA` 及 `use_scaling` 解码期缩放，零 RGB24→RGBA32 二次拷贝）。
+fn decode_webp_libwebp_direct(
+    bytes: &[u8],
+    scale_dims: Option<(u32, u32)>,
+    premultiplied: bool,
+) -> MiaoResult<Option<(u32, u32, DecodedImage)>> {
     unsafe {
         let mut config: libwebp_sys::WebPDecoderConfig = std::mem::zeroed();
         if !libwebp_sys::WebPInitDecoderConfig(&mut config) {
-            return decode_webp_fast(bytes);
+            return Ok(None);
         }
-        let feat_status = libwebp_sys::WebPGetFeatures(bytes.as_ptr(), bytes.len(), &mut config.input);
-        if feat_status != libwebp_sys::VP8StatusCode::VP8_STATUS_OK || config.input.has_animation != 0 {
-            return decode_webp_fast(bytes);
+        let feat_status =
+            libwebp_sys::WebPGetFeatures(bytes.as_ptr(), bytes.len(), &mut config.input);
+        if feat_status != libwebp_sys::VP8StatusCode::VP8_STATUS_OK
+            || config.input.has_animation != 0
+        {
+            return Ok(None);
         }
         let orig_w = config.input.width as u32;
         let orig_h = config.input.height as u32;
         validate_decode_dims(orig_w, orig_h, "WebP")?;
         let has_alpha = config.input.has_alpha != 0;
 
-        let (out_w, out_h) = if tw < orig_w || th < orig_h {
-            config.options.use_scaling = 1;
-            config.options.scaled_width = tw as i32;
-            config.options.scaled_height = th as i32;
-            (tw, th)
+        let (out_w, out_h) = if let Some((req_w, req_h)) = scale_dims {
+            let tw = req_w.max(1);
+            let th = req_h.max(1);
+            validate_decode_dims(tw, th, "WebP")?;
+            if tw < orig_w || th < orig_h {
+                config.options.use_scaling = 1;
+                config.options.scaled_width = tw as i32;
+                config.options.scaled_height = th as i32;
+                (tw, th)
+            } else {
+                (orig_w, orig_h)
+            }
         } else {
             (orig_w, orig_h)
         };
 
-        let stride = (out_w as usize).checked_mul(4)
+        let stride = (out_w as usize)
+            .checked_mul(4)
             .ok_or_else(|| MiaoError::DecodeFailed("WebP 行跨度溢出".into()))?;
-        let total = stride.checked_mul(out_h as usize)
+        let total = stride
+            .checked_mul(out_h as usize)
             .ok_or_else(|| MiaoError::DecodeFailed("WebP 像素缓冲溢出".into()))?;
         let mut rgba = vec![0u8; total];
 
-        config.output.colorspace = libwebp_sys::WEBP_CSP_MODE::MODE_RGBA;
+        config.output.colorspace = if premultiplied && has_alpha {
+            libwebp_sys::WEBP_CSP_MODE::MODE_rgbA
+        } else {
+            libwebp_sys::WEBP_CSP_MODE::MODE_RGBA
+        };
         config.output.is_external_memory = 1;
         config.output.u.RGBA.rgba = rgba.as_mut_ptr();
         config.output.u.RGBA.stride = stride as i32;
@@ -661,10 +660,42 @@ pub fn decode_webp_scaled(bytes: &[u8], target_w: u32, target_h: u32) -> MiaoRes
         let st = libwebp_sys::WebPDecode(bytes.as_ptr(), bytes.len(), &mut config);
         libwebp_sys::WebPFreeDecBuffer(&mut config.output);
         if st == libwebp_sys::VP8StatusCode::VP8_STATUS_OK {
-            return DecodedImage::new_with_alpha(out_w, out_h, rgba, has_alpha);
+            return Ok(Some((
+                orig_w,
+                orig_h,
+                DecodedImage::new_with_alpha(out_w, out_h, rgba, has_alpha)?,
+            )));
         }
     }
+    Ok(None)
+}
+
+/// 静态 WebP 走 `libwebp` SIMD 零拷贝直出 RGBA8888；动图或异常回退 `image` crate（解码前先验尺寸上限防 OOM）。
+pub fn decode_webp_fast(bytes: &[u8]) -> MiaoResult<DecodedImage> {
+    if let Some((w, h)) = super::router::webp_dimensions(bytes) {
+        validate_decode_dims(w, h, "WebP")?;
+    }
+    if let Some((_, _, img)) = decode_webp_libwebp_direct(bytes, None, false)? {
+        return Ok(img);
+    }
+    decode_with_image_crate(ImageFormat::WebP, bytes)
+}
+
+/// 静态 WebP 解码期直接缩放（`libwebp` `use_scaling = 1`）：消除缓存命中后的整图解码 + 二次缩放（B#11）。
+pub fn decode_webp_scaled(bytes: &[u8], target_w: u32, target_h: u32) -> MiaoResult<DecodedImage> {
+    if let Some((_, _, img)) = decode_webp_libwebp_direct(bytes, Some((target_w, target_h)), false)?
+    {
+        return Ok(img);
+    }
     decode_webp_fast(bytes)
+}
+
+/// 缓存 WebP 缩略图专用：单遍 `libwebp` SIMD 解码 + 可选解码期缩放 + 直出预乘 Alpha RGBA8888（免除后置预乘扫描与多余拷贝）。
+pub fn decode_webp_premul_scaled(
+    bytes: &[u8],
+    scale_dims: Option<(u32, u32)>,
+) -> MiaoResult<Option<(u32, u32, DecodedImage)>> {
+    decode_webp_libwebp_direct(bytes, scale_dims, true)
 }
 
 /// 单遍 PNG 解析与解码快路径（单次 `read_info()` 同时完成尺寸校验、HDR 判别、ICC 提取与 EXIF 方向解析）。

@@ -231,8 +231,19 @@ impl ThumbScheduler {
     where
         F: FnOnce(u64, &AtomicBool) + Send + 'static,
     {
+        self.submit_with_cancel(priority, Arc::new(AtomicBool::new(false)), f)
+    }
+
+    pub fn submit_with_cancel<F>(
+        &self,
+        priority: ThumbPriority,
+        cancel: Arc<AtomicBool>,
+        f: F,
+    ) -> u64
+    where
+        F: FnOnce(u64, &AtomicBool) + Send + 'static,
+    {
         let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
-        let cancel = Arc::new(AtomicBool::new(false));
         let job = QueuedJob {
             id,
             cancel: Arc::clone(&cancel),

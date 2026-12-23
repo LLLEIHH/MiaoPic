@@ -48,7 +48,7 @@ MasonryViewportItem::MasonryViewportItem(QQuickItem* parent) : QQuickItem(parent
         }
     });
 
-    initSingleShot(m_fastScrollSettleTimer, 95);
+    initSingleShot(m_fastScrollSettleTimer, 50);
     connect(&m_fastScrollSettleTimer, &QTimer::timeout, this, [this]() {
         m_scrollVelocityEma = 0.0;
         m_fastScrollFrames = 0;
@@ -56,7 +56,7 @@ MasonryViewportItem::MasonryViewportItem(QQuickItem* parent) : QQuickItem(parent
     });
 
     initSingleShot(m_poolTrimTimer, 2500);
-    connect(&m_poolTrimTimer, &QTimer::timeout, this, [this]() { trimFreePool(40); });
+    connect(&m_poolTrimTimer, &QTimer::timeout, this, [this]() { trimFreePool(56); });
 }
 
 void MasonryViewportItem::setCardDelegate(QQmlComponent* delegate) {
@@ -160,7 +160,10 @@ int MasonryViewportItem::hitTestAt(const QPointF& pos) const {
 void MasonryViewportItem::setScrollY(double y) {
     const double clamped = std::clamp(y, 0.0, maxScrollY());
     if (clamped == m_scrollY) return;
-    const double delta = std::abs(clamped - m_scrollY);
+    const double signedDelta = clamped - m_scrollY;
+    const double delta = std::abs(signedDelta);
+    if (signedDelta > 0.5) m_scrollDirection = 1;
+    else if (signedDelta < -0.5) m_scrollDirection = -1;
     const double dtMs =
         m_lastScrollClock.isValid()
             ? std::max(1.0, static_cast<double>(m_lastScrollClock.nsecsElapsed()) / 1'000'000.0)
@@ -196,9 +199,9 @@ void MasonryViewportItem::setScrollY(double y) {
     }
     if (m_scrollbarDragging || delta >= 640.0 || m_fastScrollFrames >= 2) {
         setFastScrolling(true);
-        if (!m_scrollbarDragging) m_fastScrollSettleTimer.start(95);
+        if (!m_scrollbarDragging) m_fastScrollSettleTimer.start(50);
     } else if (m_fastScrolling && !m_scrollbarDragging && !m_fastScrollSettleTimer.isActive()) {
-        m_fastScrollSettleTimer.start(95);
+        m_fastScrollSettleTimer.start(50);
     }
     m_scrollIdleTimer.start();
     emit scrollYChanged();
@@ -212,7 +215,7 @@ void MasonryViewportItem::setScrollbarDragging(bool dragging) {
         m_fastScrollSettleTimer.stop();
         setFastScrolling(true);
     } else if (m_fastScrolling) {
-        m_fastScrollSettleTimer.start(25);
+        m_fastScrollSettleTimer.start(16);
     }
 }
 
@@ -249,6 +252,13 @@ void MasonryViewportItem::setOverscan(double px) {
     m_overscan = clamped;
     emit overscanChanged();
     syncVisibleCards(false);
+}
+
+void MasonryViewportItem::setDisplayThumbEdge(int edge) {
+    const int clamped = (edge <= 0) ? 0 : std::clamp(edge, 256, 1024);
+    if (clamped == m_displayThumbEdge) return;
+    m_displayThumbEdge = clamped;
+    emit displayThumbEdgeChanged();
 }
 
 void MasonryViewportItem::setPadding(double& field, double px) {
@@ -339,9 +349,26 @@ void MasonryViewportItem::hoverLeaveEvent(QHoverEvent* event) {
     setHoverState(-1);
 }
 
+void MasonryViewportItem::resetScrollOnNextLayout() {
+    m_pendingResetScroll = true;
+}
+
 void MasonryViewportItem::pullFromController() {
     resetDragInteraction();
     setHoverState(-1);
+
+    if (std::exchange(m_pendingResetScroll, false)) {
+        m_fastScrollSettleTimer.stop();
+        m_scrollVelocityEma = 0.0;
+        m_fastScrollFrames = 0;
+        m_scrollDirection = 1;
+        m_lastPrefetchScrollY = -1e9;
+        if (m_fastScrolling) setFastScrolling(false);
+        if (m_scrollY != 0.0) {
+            m_scrollY = 0.0;
+            emit scrollYChanged();
+        }
+    }
 
     m_buffer = m_controller ? m_controller->buffer() : nullptr;
     m_index = m_controller ? m_controller->index() : nullptr;
@@ -404,12 +431,13 @@ void MasonryViewportItem::syncVisibleCards(bool forceUpdateGeometry) {
     const auto buf = m_buffer;
     const auto idxPtr = m_index;
 
-    constexpr size_t kMaxFreePool = 64;
+    constexpr size_t kMaxFreePool = 80;
     auto recycleItem = [this](QQuickItem* item) {
         if (!item) return;
         ensureCardPropCache(item);
         writeCardProp(item, CardProp::Hydrating, true);
         writeCardProp(item, CardProp::InViewport, false);
+        writeCardProp(item, CardProp::AssetId, QString());
         writeCardProp(item, CardProp::ImageUrl, QString());
         item->setVisible(false);
         if (m_freePool.size() < kMaxFreePool) {
@@ -434,8 +462,8 @@ void MasonryViewportItem::syncVisibleCards(bool forceUpdateGeometry) {
     const auto cards = buf->cards();
     if (m_seenScratch.size() != cards.size()) m_seenScratch.assign(cards.size(), 0);
 
-    // 快滚期间仅收敛冗余解码，保留至少 120px 缓冲区卡片避免 95ms 后反复销毁重建代理对象
-    const double effectiveOverscan = m_fastScrolling ? std::min(m_overscan, 120.0) : m_overscan;
+    // 快滚期间保留 200px 缓冲区配合方向性 Rust 内存 LRU 预取，减少反复销毁重建与露白
+    const double effectiveOverscan = m_fastScrolling ? std::min(m_overscan, 200.0) : m_overscan;
     const double visTop = m_scrollY - m_topPadding;
     const double visBottom = visTop + height();
     const double yBottom = visBottom + effectiveOverscan;
@@ -446,64 +474,166 @@ void MasonryViewportItem::syncVisibleCards(bool forceUpdateGeometry) {
 
     idxPtr->queryVisible(cards, std::max(0.0, visTop - effectiveOverscan), yBottom, m_visibleScratch);
 
-    for (uint32_t idx : m_visibleScratch) m_seenScratch[idx] = 1;
-
-    m_toRecycleScratch.clear();
-    for (auto it = m_activeCards.cbegin(); it != m_activeCards.cend(); ++it) {
-        if (it.key() >= m_seenScratch.size() || m_seenScratch[it.key()] == 0) {
-            m_toRecycleScratch.push_back(it.key());
-        }
-    }
-    for (uint32_t idx : m_toRecycleScratch) recycleItem(m_activeCards.take(idx).item);
-
-    // 使用 ActiveCardSlot.dataEpoch + inViewport 缓存解耦纯几何重排与全量 24 属性重写（B#8）
     const uint64_t curDataEpoch = m_controller ? m_controller->dataEpoch() : 0;
     const double curFooterH = buf->footerHeight();
-    for (uint32_t idx : m_visibleScratch) {
-        const LayoutCard& card = cards[idx];
-        const bool inVp = (static_cast<double>(card.y + card.h) > visTop) &&
-                          (static_cast<double>(card.y) < visBottom);
-        if (auto it = m_activeCards.find(idx); it != m_activeCards.end()) {
-            QQuickItem* item = it.value().item;
-            if (forceUpdateGeometry) {
-                setCardGeometry(item, card);
-                if (curDataEpoch == 0 || it.value().dataEpoch != curDataEpoch) {
-                    applyCardData(item, card);
-                    it.value().dataEpoch = curDataEpoch;
-                    it.value().footerHeight = curFooterH;
-                    it.value().inViewport = inVp;
-                } else {
-                    if (it.value().inViewport != inVp) {
-                        it.value().inViewport = inVp;
-                        ensureCardPropCache(item);
-                        writeCardProp(item, CardProp::InViewport, inVp);
-                    }
-                    if (!qFuzzyCompare(it.value().footerHeight, curFooterH)) {
-                        it.value().footerHeight = curFooterH;
-                        ensureCardPropCache(item);
-                        writeCardProp(item, CardProp::FooterHeight, curFooterH);
-                    }
-                }
+    const bool datasetChanged = forceUpdateGeometry && curDataEpoch != 0 &&
+                                curDataEpoch != m_syncedDataEpoch && !m_activeCards.isEmpty() &&
+                                m_controller != nullptr;
+
+    if (datasetChanged) {
+        // 切文件夹/筛选/排序时按 assetId 复用在屏卡片及已上传 GPU 纹理，共同素材零重载零闪烁
+        QHash<QString, ActiveCardSlot> prevByAsset;
+        prevByAsset.reserve(m_activeCards.size());
+        for (auto it = m_activeCards.begin(); it != m_activeCards.end(); ++it) {
+            ActiveCardSlot slot = it.value();
+            if (slot.item && !slot.assetId.isEmpty() && !prevByAsset.contains(slot.assetId)) {
+                prevByAsset.insert(slot.assetId, std::move(slot));
             } else {
-                item->setY(static_cast<double>(card.y) + m_topPadding - m_scrollY);
-                if (it.value().inViewport != inVp) {
-                    it.value().inViewport = inVp;
-                    writeCardProp(item, CardProp::InViewport, inVp);
-                }
-            }
-        } else if (QQuickItem* item = acquireCardItem(card); item) {
-            const ActiveCardSlot slot{item, inVp, curDataEpoch, curFooterH};
-            if (auto oldIt = m_activeCards.find(idx); oldIt != m_activeCards.end()) {
-                recycleItem(oldIt.value().item);
-                oldIt.value() = slot;
-            } else {
-                m_activeCards.insert(idx, slot);
+                recycleItem(slot.item);
             }
         }
-        m_seenScratch[idx] = 0;
+        m_activeCards.clear();
+
+        QHash<uint32_t, ActiveCardSlot> matched;
+        matched.reserve(static_cast<qsizetype>(m_visibleScratch.size()));
+        for (uint32_t idx : m_visibleScratch) {
+            const QString aid = m_controller->cardAssetIdForIndex(idx);
+            if (!aid.isEmpty()) {
+                if (auto prevIt = prevByAsset.find(aid); prevIt != prevByAsset.end()) {
+                    matched.insert(idx, std::move(prevIt.value()));
+                    prevByAsset.erase(prevIt);
+                }
+            }
+        }
+        for (auto it = prevByAsset.begin(); it != prevByAsset.end(); ++it) {
+            recycleItem(it.value().item);
+        }
+
+        for (uint32_t idx : m_visibleScratch) {
+            const LayoutCard& card = cards[idx];
+            const bool inVp = (static_cast<double>(card.y + card.h) > visTop) &&
+                              (static_cast<double>(card.y) < visBottom);
+            if (auto mIt = matched.find(idx); mIt != matched.end()) {
+                ActiveCardSlot slot = std::move(mIt.value());
+                setCardGeometry(slot.item, card);
+                applyCardData(slot.item, card);
+                slot.inViewport = inVp;
+                slot.dataEpoch = curDataEpoch;
+                slot.footerHeight = curFooterH;
+                m_activeCards.insert(idx, std::move(slot));
+            } else if (QQuickItem* item = acquireCardItem(card); item) {
+                const QString aid = m_controller->cardAssetIdForIndex(idx);
+                m_activeCards.insert(idx, ActiveCardSlot{item, inVp, curDataEpoch, curFooterH, aid});
+            }
+        }
+    } else {
+        for (uint32_t idx : m_visibleScratch) m_seenScratch[idx] = 1;
+
+        m_toRecycleScratch.clear();
+        for (auto it = m_activeCards.cbegin(); it != m_activeCards.cend(); ++it) {
+            if (it.key() >= m_seenScratch.size() || m_seenScratch[it.key()] == 0) {
+                m_toRecycleScratch.push_back(it.key());
+            }
+        }
+        for (uint32_t idx : m_toRecycleScratch) recycleItem(m_activeCards.take(idx).item);
+
+        // 使用 ActiveCardSlot.dataEpoch + inViewport 缓存解耦纯几何重排与全量 25 属性重写（B#8）
+        for (uint32_t idx : m_visibleScratch) {
+            const LayoutCard& card = cards[idx];
+            const bool inVp = (static_cast<double>(card.y + card.h) > visTop) &&
+                              (static_cast<double>(card.y) < visBottom);
+            if (auto it = m_activeCards.find(idx); it != m_activeCards.end()) {
+                QQuickItem* item = it.value().item;
+                if (forceUpdateGeometry) {
+                    setCardGeometry(item, card);
+                    if (curDataEpoch == 0 || it.value().dataEpoch != curDataEpoch) {
+                        applyCardData(item, card);
+                        it.value().dataEpoch = curDataEpoch;
+                        it.value().footerHeight = curFooterH;
+                        it.value().inViewport = inVp;
+                        it.value().assetId =
+                            m_controller ? m_controller->cardAssetIdForIndex(idx) : QString();
+                    } else {
+                        if (it.value().inViewport != inVp) {
+                            it.value().inViewport = inVp;
+                            ensureCardPropCache(item);
+                            writeCardProp(item, CardProp::InViewport, inVp);
+                        }
+                        if (!qFuzzyCompare(it.value().footerHeight, curFooterH)) {
+                            it.value().footerHeight = curFooterH;
+                            ensureCardPropCache(item);
+                            writeCardProp(item, CardProp::FooterHeight, curFooterH);
+                        }
+                    }
+                } else {
+                    item->setY(static_cast<double>(card.y) + m_topPadding - m_scrollY);
+                    if (it.value().inViewport != inVp) {
+                        it.value().inViewport = inVp;
+                        writeCardProp(item, CardProp::InViewport, inVp);
+                    }
+                }
+            } else if (QQuickItem* item = acquireCardItem(card); item) {
+                const QString aid = m_controller ? m_controller->cardAssetIdForIndex(idx) : QString();
+                const ActiveCardSlot slot{item, inVp, curDataEpoch, curFooterH, aid};
+                if (auto oldIt = m_activeCards.find(idx); oldIt != m_activeCards.end()) {
+                    recycleItem(oldIt.value().item);
+                    oldIt.value() = slot;
+                } else {
+                    m_activeCards.insert(idx, slot);
+                }
+            }
+            m_seenScratch[idx] = 0;
+        }
     }
 
-    if (m_freePool.size() > 40) m_poolTrimTimer.start();
+    if (curDataEpoch != 0) m_syncedDataEpoch = curDataEpoch;
+    maybeTriggerThumbPrefetch(forceUpdateGeometry || datasetChanged);
+
+    if (m_freePool.size() > 56) m_poolTrimTimer.start();
+}
+
+void MasonryViewportItem::maybeTriggerThumbPrefetch(bool force) {
+    if (!m_controller || !m_buffer || !m_index || height() <= 0.0 || m_layoutTransitionActive) {
+        return;
+    }
+    const auto cards = m_buffer->cards();
+    if (cards.empty()) return;
+
+    const uint64_t curEpoch = m_controller->dataEpoch();
+    const double stepThreshold = std::max(260.0, height() * 0.45);
+    const bool movedEnough = std::abs(m_scrollY - m_lastPrefetchScrollY) >= stepThreshold;
+    const bool dirFlipped = (m_scrollDirection != m_lastPrefetchDir);
+    const bool epochChanged = (curEpoch != m_lastPrefetchEpoch);
+    if (!force && !movedEnough && !dirFlipped && !epochChanged) return;
+
+    m_lastPrefetchScrollY = m_scrollY;
+    m_lastPrefetchDir = m_scrollDirection;
+    m_lastPrefetchEpoch = curEpoch;
+
+    const double visTop = m_scrollY - m_topPadding;
+    const double visBottom = visTop + height();
+    const double lookahead =
+        m_fastScrolling ? std::max(1400.0, height() * 2.5) : std::max(900.0, height() * 1.6);
+
+    double qTop = 0.0;
+    double qBottom = 0.0;
+    bool reverseOrder = false;
+    if (m_scrollDirection >= 0 || force) {
+        qTop = std::max(0.0, visBottom - 80.0);
+        qBottom = visBottom + lookahead;
+    } else {
+        qTop = std::max(0.0, visTop - lookahead);
+        qBottom = std::max(0.0, visTop + 80.0);
+        reverseOrder = true;
+    }
+    if (qBottom <= qTop) return;
+
+    m_index->queryVisible(cards, qTop, qBottom, m_prefetchScratch);
+    if (m_prefetchScratch.empty()) return;
+    if (reverseOrder) {
+        std::reverse(m_prefetchScratch.begin(), m_prefetchScratch.end());
+    }
+    m_controller->prewarmThumbnailIndices(m_prefetchScratch, m_displayThumbEdge, false);
 }
 
 QQuickItem* MasonryViewportItem::acquireCardItem(const LayoutCard& card) {

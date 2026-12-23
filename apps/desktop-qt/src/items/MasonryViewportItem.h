@@ -33,6 +33,7 @@ class MasonryViewportItem : public QQuickItem {
     Q_PROPERTY(miaopic::MasonrySourceBase* controller READ controller WRITE setController NOTIFY controllerChanged)
     Q_PROPERTY(double scrollY READ scrollY WRITE setScrollY NOTIFY scrollYChanged)
     Q_PROPERTY(double overscan READ overscan WRITE setOverscan NOTIFY overscanChanged)
+    Q_PROPERTY(int displayThumbEdge READ displayThumbEdge WRITE setDisplayThumbEdge NOTIFY displayThumbEdgeChanged)
     Q_PROPERTY(double topPadding READ topPadding WRITE setTopPadding NOTIFY paddingChanged)
     Q_PROPERTY(double bottomPadding READ bottomPadding WRITE setBottomPadding NOTIFY paddingChanged)
     Q_PROPERTY(double logicalHeight READ logicalHeight NOTIFY layoutMetricsChanged)
@@ -61,6 +62,8 @@ public:
     void setScrollY(double y);
     [[nodiscard]] double overscan() const noexcept { return m_overscan; }
     void setOverscan(double px);
+    [[nodiscard]] int displayThumbEdge() const noexcept { return m_displayThumbEdge; }
+    void setDisplayThumbEdge(int edge);
     [[nodiscard]] double topPadding() const noexcept { return m_topPadding; }
     void setTopPadding(double px) { setPadding(m_topPadding, px); }
     [[nodiscard]] double bottomPadding() const noexcept { return m_bottomPadding; }
@@ -89,6 +92,7 @@ public:
 
     Q_INVOKABLE void scrollToRatio(double ratio) { setScrollY(std::clamp(ratio, 0.0, 1.0) * maxScrollY()); }
     Q_INVOKABLE void scrollToIndex(int itemIndex);
+    Q_INVOKABLE void resetScrollOnNextLayout();
     Q_INVOKABLE void setScrollbarDragging(bool dragging);
     Q_INVOKABLE void clearSelection() { applySelectionSet({}, -1); }
     Q_INVOKABLE void selectAll();
@@ -101,6 +105,7 @@ signals:
     void controllerChanged();
     void scrollYChanged();
     void overscanChanged();
+    void displayThumbEdgeChanged();
     void paddingChanged();
     void layoutMetricsChanged();
     void selectedIndexChanged();
@@ -154,6 +159,7 @@ private:
     void pullFromController();
     void scheduleSyncVisibleCards(bool forceUpdateGeometry);
     void syncVisibleCards(bool forceUpdateGeometry);
+    void maybeTriggerThumbPrefetch(bool force);
     void cancelLayoutTransition();
     void startTransitionFromNewLayout();
     void applyTransitionGeometry(double progress);
@@ -179,9 +185,15 @@ private:
     std::shared_ptr<const LayoutIndex> m_index;
 
     double m_scrollY = 0.0;
-    double m_overscan = 240.0;
+    double m_overscan = 360.0;
+    int m_displayThumbEdge = 0;
     double m_topPadding = 0.0;
     double m_bottomPadding = 0.0;
+    int m_scrollDirection = 1;
+    double m_lastPrefetchScrollY = -1e9;
+    int m_lastPrefetchDir = 0;
+    uint64_t m_lastPrefetchEpoch = 0;
+    uint64_t m_syncedDataEpoch = 0;
     int m_ctrlWheelAccum = 0;
     int m_hoveredIndex = -1;
     int m_selectedIndex = -1;
@@ -200,6 +212,7 @@ private:
     bool m_syncPending = false;
     bool m_forceSyncPending = false;
     bool m_inSync = false;
+    bool m_pendingResetScroll = false;
 
     struct TransitionEntry {
         QQuickItem* item = nullptr;
@@ -244,6 +257,7 @@ private:
         bool inViewport = false;
         uint64_t dataEpoch = 0;
         double footerHeight = -1.0;
+        QString assetId;
     };
 
     QHash<uint32_t, ActiveCardSlot> m_activeCards;
@@ -251,6 +265,7 @@ private:
     const QMetaObject* m_cardPropMeta = nullptr;
     std::array<QMetaProperty, kCardPropCount> m_cardProps{};
     std::vector<uint32_t> m_visibleScratch;
+    std::vector<uint32_t> m_prefetchScratch;
     std::vector<uint32_t> m_toRecycleScratch;
     std::vector<uint32_t> m_marqueeScratch;
     std::vector<uint8_t> m_seenScratch;

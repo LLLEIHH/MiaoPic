@@ -34,10 +34,12 @@ Item {
     property bool cardTransitioning: false
     property bool galleryActive: true
     property bool galleryPaused: false
+    property int displayThumbEdge: 0
     property var gridLutSource: null
     property bool gridLutEnabled: false
     property string latchedPrio: "high"
     property bool cacheOnlyLoad: false
+    property string loadedBaseUrl: ""
 
     readonly property bool shouldLoadThumb: card.galleryActive && card.visible && !card.cardHydrating && !card.cardOffline && card.cardImageUrl.length > 0
     readonly property bool isHdrAsset: card.cardHdrType.length > 0 && card.cardHdrType !== "none"
@@ -58,6 +60,8 @@ Item {
             || (card.cardNaturalHeight > thumbImage.implicitHeight && card.physicalHeight > (thumbImage.implicitHeight * 1.25)))
 
     function syncLoadLatch(): void {
+        if (card.cardHydrating) return
+        if (thumbImage.status === Image.Ready && card.loadedBaseUrl.length > 0 && card.loadedBaseUrl === card.cardImageUrl) return
         card.latchedPrio = card.cardInViewport ? "high" : "med"
         card.cacheOnlyLoad = card.cardFastScrolling
     }
@@ -68,13 +72,20 @@ Item {
         let url = card.cardImageUrl + sep + "tier=" + AppShellController.thumbMode + "&bucket=" + card.effectiveBucket
             + "&v=" + card.cardThumbRevision + "&prio=" + (lodEdge > 0 ? "high" : card.latchedPrio)
         if (lodEdge > 0) url += "&lod=" + lodEdge
-        else if (card.cacheOnlyLoad) url += "&cacheOnly=1"
+        else {
+            if (card.displayThumbEdge > 0 && card.displayThumbEdge < card.effectiveBucket) {
+                url += "&edge=" + card.displayThumbEdge
+            }
+            if (card.cacheOnlyLoad) url += "&cacheOnly=1"
+        }
         return url
     }
 
     Component.onCompleted: card.syncLoadLatch()
-    onCardIndexChanged: card.syncLoadLatch()
-    onCardImageUrlChanged: card.syncLoadLatch()
+    onCardImageUrlChanged: {
+        if (card.cardImageUrl.length === 0) card.loadedBaseUrl = ""
+        if (!card.cardHydrating) card.syncLoadLatch()
+    }
     onCardHydratingChanged: if (!card.cardHydrating) card.syncLoadLatch()
     onCardFastScrollingChanged: if (!card.cardFastScrolling && card.cacheOnlyLoad && thumbImage.status !== Image.Ready) card.cacheOnlyLoad = false
 
@@ -128,6 +139,7 @@ Item {
                 asynchronous: true; cache: false; smooth: true; mipmap: AppShellController.thumbMode === "quality"
                 visible: card.shouldLoadThumb && status === Image.Ready
                 source: card.shouldLoadThumb ? card.buildThumbUrl(0) : ""
+                onStatusChanged: if (status === Image.Ready) card.loadedBaseUrl = card.cardImageUrl
             }
             Image {
                 id: lodImage

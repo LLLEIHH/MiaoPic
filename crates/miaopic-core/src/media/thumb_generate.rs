@@ -129,44 +129,20 @@ fn try_reuse_existing_bucket_thumb(
         return Ok(None);
     };
     check_cancelled(cancel)?;
-    // 缓存命中优先利用 WebP 头尺寸 + libwebp 解码期直接缩放，消除整解后再二次缩放（B#11）
-    let (disk_w, disk_h, display_img) = if let Some((dw, dh)) = super::router::webp_dimensions(&existing_webp) {
-        let long_edge = dw.max(dh);
-        if requested_edge > 0 && long_edge > requested_edge && (dw > 0 && dh > 0) {
-            let scale = f64::from(requested_edge) / f64::from(long_edge);
-            let tw = ((f64::from(dw) * scale).round() as u32).max(1);
-            let th = ((f64::from(dh) * scale).round() as u32).max(1);
-            let Ok(scaled) = decode::decode_webp_scaled(&existing_webp, tw, th) else {
-                return Ok(None);
-            };
-            (dw, dh, scaled)
-        } else {
-            let Ok(decoded_webp) = decode::decode_webp_fast(&existing_webp) else {
-                return Ok(None);
-            };
-            (dw, dh, decoded_webp)
-        }
-    } else {
-        let Ok(decoded_webp) = decode::decode_webp_fast(&existing_webp) else {
-            return Ok(None);
-        };
-        let (dw, dh) = (decoded_webp.width, decoded_webp.height);
-        let img = downscale_if_requested(decoded_webp, requested_edge, tier)?;
-        (dw, dh, img)
-    };
-    let pixels = pack_premultiplied(
-        display_img,
-        disk_w,
-        disk_h,
-        8,
-        "RGB".into(),
-        source_hash.to_string(),
+    let Ok(pixels) = decode_cached_webp_to_pixels(
+        &existing_webp,
         cache_path,
+        source_hash.to_string(),
         bucket,
         tier,
         false,
+        requested_edge,
         file_mtime_ns,
-    )?;
+        cancel,
+    ) else {
+        return Ok(None);
+    };
+    let (disk_w, disk_h) = (pixels.natural_width, pixels.natural_height);
     Ok(Some(DiskThumbOutcome {
         pixels: Some(pixels),
         persisted_bytes: Some(existing_webp.len() as u64),
@@ -596,7 +572,36 @@ pub(crate) fn generate_lod_pixels(
     )
 }
 
-/// 将已缓存的 WebP 字节解码并可选缩放到 `requested_edge`，转换为预乘 Alpha 缓存结构。
+/// 按宽高比安全计算 `requested_edge` 对应的缩放目标尺寸（极端长/宽图按短边 `0.75×requested_edge` 保护清晰度）。
+pub(crate) fn compute_requested_scale_dims(
+    src_w: u32,
+    src_h: u32,
+    requested_edge: u32,
+) -> Option<(u32, u32)> {
+    if requested_edge == 0 || src_w == 0 || src_h == 0 {
+        return None;
+    }
+    let ratio = f64::from(src_w) / f64::from(src_h);
+    if !(0.4..=2.5).contains(&ratio) {
+        let short_edge = src_w.min(src_h);
+        let desired_short = ((f64::from(requested_edge) * 0.75).round() as u32).max(1);
+        if short_edge <= desired_short {
+            return None;
+        }
+        let scale = f64::from(desired_short) / f64::from(short_edge);
+        Some((
+            (f64::from(src_w) * scale).round().max(1.0) as u32,
+            (f64::from(src_h) * scale).round().max(1.0) as u32,
+        ))
+    } else {
+        if src_w.max(src_h) <= requested_edge {
+            return None;
+        }
+        Some(resize::fit_dimensions(src_w, src_h, requested_edge))
+    }
+}
+
+/// 将已缓存的 WebP 字节解码并可选缩放到 `requested_edge`，转换为预乘 Alpha 缓存结构（单遍 `libwebp` SIMD 直出预乘）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_cached_webp_to_pixels(
     webp_bytes: &[u8],
@@ -610,49 +615,85 @@ pub(crate) fn decode_cached_webp_to_pixels(
     cancel: &AtomicBool,
 ) -> MiaoResult<Arc<CachedThumbPixels>> {
     check_cancelled(cancel)?;
-    // 缓存 WebP 命中直接按 requested_edge 在 libwebp 解码期缩放，省去整解 + fast_image_resize 二次缩放（B#11）
-    let (w, h, display_img) = if let Some((dw, dh)) = super::router::webp_dimensions(webp_bytes) {
-        let long_edge = dw.max(dh);
-        if requested_edge > 0 && long_edge > requested_edge && dw > 0 && dh > 0 {
-            let scale = f64::from(requested_edge) / f64::from(long_edge);
-            let tw = ((f64::from(dw) * scale).round() as u32).max(1);
-            let th = ((f64::from(dh) * scale).round() as u32).max(1);
-            (dw, dh, decode::decode_webp_scaled(webp_bytes, tw, th)?)
-        } else {
-            (dw, dh, decode::decode_webp_fast(webp_bytes)?)
-        }
-    } else {
-        let decoded = decode::decode_webp_fast(webp_bytes)?;
-        let (dw, dh) = (decoded.width, decoded.height);
-        check_cancelled(cancel)?;
-        (dw, dh, downscale_if_requested(decoded, requested_edge, tier)?)
-    };
+    let scale_dims = super::router::webp_dimensions(webp_bytes)
+        .and_then(|(dw, dh)| compute_requested_scale_dims(dw, dh, requested_edge));
+    if let Some((dw, dh, display_img)) = decode::decode_webp_premul_scaled(webp_bytes, scale_dims)?
+    {
+        return Ok(wrap_already_premultiplied(
+            display_img,
+            dw,
+            dh,
+            8,
+            "RGB".into(),
+            source_hash,
+            cache_path,
+            bucket,
+            tier,
+            is_cropped,
+            file_mtime_ns,
+        ));
+    }
+
+    let decoded = decode::decode_webp_fast(webp_bytes)?;
+    let (dw, dh) = (decoded.width, decoded.height);
+    check_cancelled(cancel)?;
+    let display_img = downscale_if_requested(decoded, requested_edge, tier)?;
     pack_premultiplied(
-        display_img, w, h, 8, "RGB".into(), source_hash, cache_path, bucket, tier, is_cropped, file_mtime_ns,
+        display_img,
+        dw,
+        dh,
+        8,
+        "RGB".into(),
+        source_hash,
+        cache_path,
+        bucket,
+        tier,
+        is_cropped,
+        file_mtime_ns,
     )
 }
 
-fn downscale_if_requested(img: DecodedImage, requested_edge: u32, tier: ThumbTier) -> MiaoResult<DecodedImage> {
-    if requested_edge == 0 || img.width == 0 || img.height == 0 {
+fn downscale_if_requested(
+    img: DecodedImage,
+    requested_edge: u32,
+    tier: ThumbTier,
+) -> MiaoResult<DecodedImage> {
+    let Some((tw, th)) = compute_requested_scale_dims(img.width, img.height, requested_edge) else {
         return Ok(img);
-    }
-    let ratio = f64::from(img.width) / f64::from(img.height);
-    let (tw, th) = if !(0.4..=2.5).contains(&ratio) {
-        let short_edge = img.width.min(img.height);
-        let desired_short = ((f64::from(requested_edge) * 0.75).round() as u32).max(1);
-        if short_edge <= desired_short {
-            return Ok(img);
-        }
-        let scale = f64::from(desired_short) / f64::from(short_edge);
-        ((f64::from(img.width) * scale).round().max(1.0) as u32, (f64::from(img.height) * scale).round().max(1.0) as u32)
-    } else {
-        if img.width.max(img.height) <= requested_edge {
-            return Ok(img);
-        }
-        resize::fit_dimensions(img.width, img.height, requested_edge)
     };
     let plan = ThumbGeometryPlan { target_w: tw, target_h: th, crop_src: None, is_cropped: false };
     resize::resize_for_thumb_owned(img, &plan, tier)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wrap_already_premultiplied(
+    img: DecodedImage,
+    natural_width: u32,
+    natural_height: u32,
+    bit_depth: u8,
+    color_mode: String,
+    source_hash: String,
+    cache_path: PathBuf,
+    bucket: u32,
+    tier: ThumbTier,
+    is_cropped: bool,
+    file_mtime_ns: i64,
+) -> Arc<CachedThumbPixels> {
+    Arc::new(CachedThumbPixels {
+        width: img.width,
+        height: img.height,
+        natural_width,
+        natural_height,
+        bit_depth,
+        color_mode,
+        source_hash,
+        cache_path,
+        bucket,
+        tier,
+        is_cropped,
+        file_mtime_ns,
+        rgba_premul: Arc::from(img.rgba.into_boxed_slice()),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -670,9 +711,8 @@ fn pack_premultiplied(
     file_mtime_ns: i64,
 ) -> MiaoResult<Arc<CachedThumbPixels>> {
     resize::premultiply_image_inplace(&mut img)?;
-    Ok(Arc::new(CachedThumbPixels {
-        width: img.width,
-        height: img.height,
+    Ok(wrap_already_premultiplied(
+        img,
         natural_width,
         natural_height,
         bit_depth,
@@ -683,6 +723,5 @@ fn pack_premultiplied(
         tier,
         is_cropped,
         file_mtime_ns,
-        rgba_premul: Arc::from(img.rgba.into_boxed_slice()),
-    }))
+    ))
 }

@@ -76,7 +76,7 @@ Item {
     function openSubfolderById(fid: string): void {
         if (!fid || fid.length === 0) return
         viewport.clearSelection()
-        viewport.scrollY = 0
+        viewport.resetScrollOnNextLayout()
         LibraryController.openSubfolder(fid)
     }
 
@@ -175,7 +175,32 @@ Item {
         return "已加载 " + LibraryController.currentAssetCount + " / " + LibraryController.snapshotMatchedTotal + " 项"
     }
 
-    Component.onCompleted: galleryRoot.triggerLayout(true)
+    // 离散量化列宽显示边长（与退避动画解耦冻结，保证 1:1 物理锐利同时让 RAM LRU 容量与 WebP 解码速度提升 2-4x）
+    property int galleryThumbEdge: 0
+    Binding {
+        target: galleryRoot
+        property: "galleryThumbEdge"
+        when: !galleryRoot.inspectorTransitionActive && !galleryRoot.transitionFrozen && viewport.width > 100
+        restoreMode: Binding.RestoreNone
+        value: {
+            const cols = Math.max(1, AppShellController.galleryColumns)
+            const gap = cols >= 7 ? 10 : 14
+            const colW = Math.max(64, (viewport.width - (cols - 1) * gap) / cols)
+            const physLong = colW * AppShellController.windowDpr * 1.4
+            const bucket = AppShellController.recommendedThumbBucket
+            let edge = 1024
+            if (physLong <= 384) edge = 384
+            else if (physLong <= 512) edge = 512
+            else if (physLong <= 768) edge = 768
+            return edge >= bucket ? 0 : edge
+        }
+    }
+    onGalleryThumbEdgeChanged: LibraryController.displayThumbEdge = galleryRoot.galleryThumbEdge
+
+    Component.onCompleted: {
+        LibraryController.displayThumbEdge = galleryRoot.galleryThumbEdge
+        galleryRoot.triggerLayout(true)
+    }
     onVisibleChanged: galleryRoot.visible ? galleryRoot.triggerLayout(true) : relayoutTimer.stop()
     onGalleryPausedChanged: if (galleryPaused) selectionPredecodeTimer.stop()
 
@@ -188,7 +213,7 @@ Item {
 
     Connections {
         target: LibraryController
-        function onFilterChanged(): void { viewport.clearSelection(); viewport.scrollY = 0 }
+        function onFilterChanged(): void { viewport.clearSelection(); viewport.resetScrollOnNextLayout() }
         function onSnapshotChanged(): void {
             if (viewport.selectedIndex >= LibraryController.currentAssetCount) viewport.clearSelection()
             galleryRoot.triggerLayout(true)
@@ -210,6 +235,7 @@ Item {
         MasonryCardItem {
             galleryActive: galleryRoot.visible
             galleryPaused: galleryRoot.galleryPaused
+            displayThumbEdge: galleryRoot.galleryThumbEdge
             gridLutSource: galleryGridLutTex
             gridLutEnabled: ColorController.gridLutActive
         }
@@ -267,7 +293,8 @@ Item {
         visible: LibraryController.currentAssetCount > 0 || galleryRoot.hasSubfolders
         controller: LibraryController
         cardDelegate: galleryCardComp
-        overscan: 240
+        overscan: 360
+        displayThumbEdge: galleryRoot.galleryThumbEdge
         topPadding: 0
         Binding {
             target: viewport

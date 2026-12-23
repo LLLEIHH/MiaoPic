@@ -146,7 +146,8 @@ void MasonryViewportItem::startTransitionFromNewLayout() {
             if (QQuickItem* item = acquireCardItem(card); item) {
                 const bool inVp = (static_cast<double>(card.y + card.h) > endVisTop) &&
                                   (static_cast<double>(card.y) < endVisBottom);
-                m_activeCards.insert(idx, ActiveCardSlot{item, inVp, curDataEpoch, curFooterH});
+                const QString aid = m_controller ? m_controller->cardAssetIdForIndex(idx) : QString();
+                m_activeCards.insert(idx, ActiveCardSlot{item, inVp, curDataEpoch, curFooterH, aid});
             }
         }
     }

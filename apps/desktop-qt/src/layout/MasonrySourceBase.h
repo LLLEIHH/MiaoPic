@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "layout/LayoutIndex.h"
 
@@ -83,6 +84,10 @@ public:
         out.stackCount = cardStackCountForIndex(itemIndex);
         out.provenance = cardProvenanceForIndex(itemIndex);
     }
+
+    /// 方向性滚动前瞻 / 视口切换批量预热本机 SSD 已缓存缩略图进入 Rust 内存 LRU（非阻塞、绝不触发原图解码）。
+    virtual void prewarmThumbnailIndices(const std::vector<uint32_t>& /*indices*/,
+                                         int /*requestedEdge*/, bool /*highPriority*/) {}
 
 signals:
     void layoutUpdated();

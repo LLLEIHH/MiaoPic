@@ -178,6 +178,9 @@ ParsedThumbQuery parseThumbQuery(const QString& rawId, const QSize& requestedSiz
         if (const int lod = posInt(QStringLiteral("lod")); lod > 0) {
             q.lodMaxEdge = static_cast<uint32_t>(std::clamp(lod, 512, 2560));
         }
+        if (const int edge = posInt(QStringLiteral("edge")); edge > 0 && q.requestedEdge == 0) {
+            q.requestedEdge = static_cast<uint32_t>(std::clamp(edge, 128, 2048));
+        }
         if (uq.hasQueryItem(QStringLiteral("prio"))) {
             const QString p = lowerVal(QStringLiteral("prio"));
             q.priority = (p == QStringLiteral("med") || p == QStringLiteral("medium") ||

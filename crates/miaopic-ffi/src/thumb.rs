@@ -435,10 +435,19 @@ pub unsafe extern "C" fn miaopic_thumb_prewarm_cached_batch(
         #[serde(default = "default_two")]
         display_tier: u8,
         #[serde(default)]
+        requested_edge: u32,
+        #[serde(default)]
+        priority: u8,
+        #[serde(default)]
+        replace_group: u8,
+        #[serde(default = "default_max_items")]
+        max_items: usize,
+        #[serde(default)]
         items: Vec<PrewarmItem>,
     }
     fn default_one() -> u8 { 1 }
     fn default_two() -> u8 { 2 }
+    fn default_max_items() -> usize { 24 }
 
     ffi_try(|| {
         let engine = get_or_create_engine(&req_path(cache_root, "cache_root")?)?;
@@ -448,11 +457,15 @@ pub unsafe extern "C" fn miaopic_thumb_prewarm_cached_batch(
             .into_iter()
             .map(|it| (it.asset_id, it.file_hash.map(|h| h.trim().to_string()).filter(|h| !h.is_empty())))
             .collect();
-        let submitted = engine.prewarm_cached_batch(
+        let submitted = engine.prewarm_cached_window(
             pairs,
             parsed.bucket,
             ThumbTier::from_u8(parsed.tier),
             DisplayTier::from_u8(parsed.display_tier),
+            parsed.requested_edge,
+            ThumbPriority::from_u8(parsed.priority),
+            parsed.replace_group,
+            parsed.max_items,
         );
         Ok(json_ok(&serde_json::json!({ "submitted": submitted })))
     })

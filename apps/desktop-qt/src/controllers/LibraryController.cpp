@@ -112,6 +112,8 @@ void LibraryController::shutdown(bool silent) {
     m_metaLoaded = false;
     m_layoutUpToDate = false;
     m_didStartupPrewarm = false;
+    m_scopePrewarmHints.clear();
+    m_scopePrewarmOrder.clear();
     resetFilterState();
     m_buffer.reset();
     m_index.reset();
@@ -225,6 +227,8 @@ void LibraryController::openLibrary(const QString& dbPath, bool readOnly, bool f
             }
             m_layoutUpToDate = false;
             m_didStartupPrewarm = false;
+            m_scopePrewarmHints.clear();
+            m_scopePrewarmOrder.clear();
             m_lastError.clear();
             resetFilterState();
             m_history.clear();
@@ -408,7 +412,7 @@ bool LibraryController::computeLayoutPair(double containerWidth, int columns,
 std::shared_ptr<LibraryController::ParsedSnapshotData> LibraryController::parseSnapshotInWorker(
     const QByteArray& payloadUtf8, const QString& currentDbPath, int mediaRevision,
     const QHash<QString, int>& prevThumbRevs, double containerWidth, int columns,
-    const QString& viewMode, double footerHeight) {
+    const QString& viewMode, double footerHeight, const PrewarmPolicySnapshot& prewarmPolicy) {
     const QJsonDocument doc = QJsonDocument::fromJson(payloadUtf8);
     if (!doc.isObject()) return nullptr;
     const QJsonObject obj = doc.object();
@@ -558,12 +562,156 @@ std::shared_ptr<LibraryController::ParsedSnapshotData> LibraryController::parseS
         computeLayoutPair(containerWidth, columns, viewMode, footerHeight, out->assets.size(),
                           ratios, &out->layoutBuffer, &out->layoutIndex, nullptr);
     }
+
+    // 在工作线程解析完快照后立刻投递首屏 + 子文件夹封面 SSD 缓存预热，与 GUI 挂载卡片并行隐藏解码延迟
+    if (!prewarmPolicy.cacheRoot.isEmpty()) {
+        if (!out->assets.empty()) {
+            QVector<ScopePrewarmItem> firstScreen;
+            firstScreen.reserve(36);
+            for (const AssetCardRecord& rec : out->assets) {
+                if (firstScreen.size() >= 36) break;
+                if (rec.isOffline || rec.id.isEmpty()) continue;
+                firstScreen.append({QStringLiteral("asset/") + rec.id, rec.fileHash});
+            }
+            if (!firstScreen.isEmpty()) {
+                dispatchThumbPrewarm(prewarmPolicy.cacheRoot, prewarmPolicy.bucket,
+                                     prewarmPolicy.tier, prewarmPolicy.displayTier,
+                                     prewarmPolicy.displayEdge, 0, 1, firstScreen, 36);
+            }
+        }
+        if (!out->folderPreviewEntries.isEmpty()) {
+            QVector<ScopePrewarmItem> subCovers;
+            subCovers.reserve(18);
+            QSet<QString> seenCoverIds;
+            for (const auto& pair : out->folderPreviewEntries) {
+                if (subCovers.size() >= 18) break;
+                if (pair.second.forceOffline) continue;
+                static const QString kFpPrefix = QStringLiteral("folder-preview/");
+                const QString aid = pair.first.startsWith(kFpPrefix)
+                                        ? (QStringLiteral("asset/") + pair.first.mid(kFpPrefix.size()))
+                                        : pair.first;
+                if (aid.isEmpty() || seenCoverIds.contains(aid)) continue;
+                seenCoverIds.insert(aid);
+                subCovers.append({aid, pair.second.fileHash});
+            }
+            if (!subCovers.isEmpty()) {
+                dispatchThumbPrewarm(prewarmPolicy.cacheRoot, 384, 0, prewarmPolicy.displayTier, 0,
+                                     1, 3, subCovers, 18);
+            }
+        }
+    }
     return out;
+}
+
+LibraryController::PrewarmPolicySnapshot LibraryController::capturePrewarmPolicy() const {
+    PrewarmPolicySnapshot snap;
+    if (m_mediaRegistry != nullptr) {
+        snap.cacheRoot = m_mediaRegistry->cacheRoot();
+        snap.bucket = m_mediaRegistry->recommendedBucket();
+        snap.tier = m_mediaRegistry->thumbTier();
+        snap.displayTier = m_mediaRegistry->displayTier();
+    }
+    snap.displayEdge = m_displayThumbEdge;
+    return snap;
+}
+
+QString LibraryController::currentScopeCacheKey() const {
+    if (!m_similarAssetIds.isEmpty() || !m_nav.searchQuery.isEmpty() || !m_nav.tagIds.isEmpty() ||
+        activeFacetCount() > 0) {
+        return {};
+    }
+    return m_nav.section + QLatin1Char('|') + m_nav.folderId + QLatin1Char('|') +
+           m_nav.smartFolderId + QLatin1Char('|') + m_nav.sortField + QLatin1Char('|') +
+           m_nav.sortOrder + QLatin1Char('|') + (m_nav.collapseStacks ? QLatin1Char('1') : QLatin1Char('0'));
+}
+
+void LibraryController::dispatchThumbPrewarm(const QString& cacheRoot, uint32_t bucket,
+                                             uint8_t tier, uint8_t displayTier, int requestedEdge,
+                                             int priority, int replaceGroup,
+                                             const QVector<ScopePrewarmItem>& items,
+                                             int maxItems) {
+    if (cacheRoot.isEmpty() || items.isEmpty()) return;
+    QJsonArray arr;
+    const int limit = std::clamp(maxItems, 1, 64);
+    for (const ScopePrewarmItem& it : items) {
+        if (arr.size() >= limit) break;
+        if (it.assetId.isEmpty()) continue;
+        QJsonObject obj{{QStringLiteral("assetId"), it.assetId}};
+        if (!it.fileHash.isEmpty()) obj.insert(QStringLiteral("fileHash"), it.fileHash);
+        arr.append(obj);
+    }
+    if (arr.isEmpty()) return;
+    const int effEdge = (requestedEdge > 0 && static_cast<uint32_t>(requestedEdge) < bucket)
+                            ? requestedEdge
+                            : 0;
+    const QJsonObject req{
+        {QStringLiteral("bucket"), static_cast<int>(bucket)},
+        {QStringLiteral("tier"), static_cast<int>(tier)},
+        {QStringLiteral("displayTier"), static_cast<int>(displayTier)},
+        {QStringLiteral("requestedEdge"), effEdge},
+        {QStringLiteral("priority"), std::clamp(priority, 0, 2)},
+        {QStringLiteral("replaceGroup"), std::clamp(replaceGroup, 0, 255)},
+        {QStringLiteral("maxItems"), limit},
+        {QStringLiteral("items"), arr},
+    };
+    (void)FfiCallResult::takeRaw(miaopic_thumb_prewarm_cached_batch(
+        cacheRoot.toUtf8().constData(), JsonUtil::toCompact(req).constData()));
+}
+
+void LibraryController::rememberScopePrewarmHints(const QString& scopeKey) {
+    if (scopeKey.isEmpty() || m_assets.empty()) return;
+    QVector<ScopePrewarmItem> hints;
+    hints.reserve(36);
+    for (const AssetCardRecord& rec : m_assets) {
+        if (hints.size() >= 36) break;
+        if (rec.isOffline || rec.id.isEmpty()) continue;
+        hints.append({QStringLiteral("asset/") + rec.id, rec.fileHash});
+    }
+    if (hints.isEmpty()) return;
+    m_scopePrewarmHints.insert(scopeKey, std::move(hints));
+    m_scopePrewarmOrder.removeAll(scopeKey);
+    m_scopePrewarmOrder.append(scopeKey);
+    constexpr qsizetype kMaxCachedScopes = 24;
+    while (m_scopePrewarmOrder.size() > kMaxCachedScopes) {
+        m_scopePrewarmHints.remove(m_scopePrewarmOrder.takeFirst());
+    }
+}
+
+void LibraryController::prewarmThumbnailIndices(const std::vector<uint32_t>& indices,
+                                                int requestedEdge, bool highPriority) {
+    if (!m_libraryOpen || m_mediaRegistry == nullptr || m_assets.empty() || indices.empty()) {
+        return;
+    }
+    const PrewarmPolicySnapshot policy = capturePrewarmPolicy();
+    if (policy.cacheRoot.isEmpty()) return;
+    const int effEdge = requestedEdge > 0 ? requestedEdge : policy.displayEdge;
+    QVector<ScopePrewarmItem> batch;
+    batch.reserve(static_cast<qsizetype>(std::min<size_t>(indices.size(), 48)));
+    for (uint32_t idx : indices) {
+        if (batch.size() >= 48) break;
+        if (idx >= m_assets.size()) continue;
+        const AssetCardRecord& rec = m_assets[idx];
+        if (rec.isOffline || rec.id.isEmpty()) continue;
+        batch.append({QStringLiteral("asset/") + rec.id, rec.fileHash});
+    }
+    if (batch.isEmpty()) return;
+    dispatchThumbPrewarm(policy.cacheRoot, policy.bucket, policy.tier, policy.displayTier, effEdge,
+                         highPriority ? 0 : 1, highPriority ? 1 : 2, batch, 48);
 }
 
 void LibraryController::requestSnapshot(bool includeMeta) {
     if (!m_libraryOpen || m_engineCtrl == nullptr || !m_engineCtrl->engineHandle().isValid()) {
         return;
+    }
+    // 若曾访问过目标文件夹/视图，在发起 SQLite 快照的 t=0ms 立即并行预热该目录首屏 SSD 缓存进内存 LRU
+    const QString targetScopeKey = currentScopeCacheKey();
+    if (!targetScopeKey.isEmpty()) {
+        if (const auto hintIt = m_scopePrewarmHints.constFind(targetScopeKey);
+            hintIt != m_scopePrewarmHints.constEnd() && !hintIt->isEmpty()) {
+            const PrewarmPolicySnapshot policy = capturePrewarmPolicy();
+            dispatchThumbPrewarm(policy.cacheRoot, policy.bucket, policy.tier, policy.displayTier,
+                                 policy.displayEdge, 0, 1, *hintIt, 36);
+        }
     }
     // 粘性保留未完成的元数据刷新诉求，防止并发的纯视图请求覆盖掉先前的 includeMeta=true
     if (includeMeta) m_metaPending = true;
@@ -592,13 +740,14 @@ void LibraryController::requestSnapshot(bool includeMeta) {
                 return;
             }
 
+            const PrewarmPolicySnapshot prewarmPolicy = capturePrewarmPolicy();
             // 中小快照（< 32KB）直接同步解析；大快照移至后台线程池解析 JSON + 构建布局线段树，避免 50k+ 图掉帧
             constexpr qsizetype kAsyncParseThresholdBytes = 32 * 1024;
             if (res.payloadJsonUtf8.size() < kAsyncParseThresholdBytes) {
                 if (auto parsed = parseSnapshotInWorker(
                         res.payloadJsonUtf8, m_currentDbPath, m_mediaRevision,
                         collectPrevThumbRevs(), m_lastContainerWidth, m_lastColumns, m_lastViewMode,
-                        m_lastFooterHeight)) {
+                        m_lastFooterHeight, prewarmPolicy)) {
                     applyParsedSnapshot(std::move(parsed));
                 }
                 return;
@@ -609,10 +758,10 @@ void LibraryController::requestSnapshot(bool includeMeta) {
                 [payloadCopy = res.payloadJsonUtf8, dbPathCopy = m_currentDbPath,
                  mediaRevCopy = m_mediaRevision, prevThumbRevs = collectPrevThumbRevs(),
                  widthCopy = m_lastContainerWidth, colsCopy = m_lastColumns,
-                 viewModeCopy = m_lastViewMode, footerCopy = m_lastFooterHeight]() {
+                 viewModeCopy = m_lastViewMode, footerCopy = m_lastFooterHeight, prewarmPolicy]() {
                     return parseSnapshotInWorker(payloadCopy, dbPathCopy, mediaRevCopy,
                                                  prevThumbRevs, widthCopy, colsCopy, viewModeCopy,
-                                                 footerCopy);
+                                                 footerCopy, prewarmPolicy);
                 },
                 [this, snapSeq, expectedEpoch](std::shared_ptr<ParsedSnapshotData> parsed) {
                     if (snapSeq != m_snapshotSeq || expectedEpoch != m_libraryEpoch ||
@@ -673,7 +822,7 @@ void LibraryController::loadMoreAssets() {
                      mediaRevCopy = m_mediaRevision, prevThumbRevs = collectPrevThumbRevs()]() {
                         return parseSnapshotInWorker(payloadCopy, dbPathCopy, mediaRevCopy,
                                                      prevThumbRevs, 0.0, 1,
-                                                     QStringLiteral("masonry"), 0.0);
+                                                     QStringLiteral("masonry"), 0.0, {});
                     },
                     [this, expectedSnapSeq, expectedEpoch,
                      nextLimit](std::shared_ptr<ParsedSnapshotData> parsed) {
@@ -728,7 +877,7 @@ void LibraryController::loadMoreAssets() {
                  mediaRevCopy = m_mediaRevision, prevThumbRevs = collectPrevThumbRevs()]() {
                     return parseSnapshotInWorker(payloadCopy, dbPathCopy, mediaRevCopy,
                                                  prevThumbRevs, 0.0, 1, QStringLiteral("masonry"),
-                                                 0.0);
+                                                 0.0, {});
                 },
                 [this, expectedSnapSeq, expectedEpoch](std::shared_ptr<ParsedSnapshotData> parsed) {
                     if (expectedSnapSeq != m_snapshotSeq || expectedEpoch != m_libraryEpoch ||
@@ -843,7 +992,11 @@ void LibraryController::applyParsedSnapshot(std::shared_ptr<ParsedSnapshotData> 
     if (m_mediaRegistry != nullptr) {
         m_mediaRegistry->upsertSources(parsed->assetMediaEntries);
     }
+    rememberScopePrewarmHints(currentScopeCacheKey());
     triggerStartupThumbPrewarm();
+
+    // 先更新子文件夹分区高度，再通知瀑布流挂载首屏卡片，避免 topPadding 滞后引发二次重挂载与误拉缩略图
+    if (subsChanged) emit subfoldersChanged();
 
     const bool layoutMatches = qFuzzyCompare(parsed->layoutContainerWidth, m_lastContainerWidth) &&
                                parsed->layoutColumns == m_lastColumns &&
@@ -865,7 +1018,6 @@ void LibraryController::applyParsedSnapshot(std::shared_ptr<ParsedSnapshotData> 
     }
 
     if (m_libraryName != prevName || m_libraryMode != prevMode) emit libraryStateChanged();
-    if (subsChanged) emit subfoldersChanged();
     if (metaIncluded) emit recentFoldersChanged();
     emit snapshotChanged();
 
@@ -886,28 +1038,19 @@ void LibraryController::applyParsedSnapshot(std::shared_ptr<ParsedSnapshotData> 
 
 void LibraryController::triggerStartupThumbPrewarm() {
     if (m_didStartupPrewarm || m_mediaRegistry == nullptr || m_assets.empty()) return;
-    const QString cacheRoot = m_mediaRegistry->cacheRoot();
-    if (cacheRoot.isEmpty()) return;
+    const PrewarmPolicySnapshot policy = capturePrewarmPolicy();
+    if (policy.cacheRoot.isEmpty()) return;
     m_didStartupPrewarm = true;
 
-    QJsonArray items;
+    QVector<ScopePrewarmItem> items;
+    items.reserve(36);
     for (const AssetCardRecord& rec : m_assets) {
-        if (items.size() >= 24) break;
+        if (items.size() >= 36) break;
         if (rec.isOffline || rec.id.isEmpty()) continue;
-        QJsonObject item{{QStringLiteral("assetId"), QStringLiteral("asset/") + rec.id}};
-        if (!rec.fileHash.isEmpty()) item.insert(QStringLiteral("fileHash"), rec.fileHash);
-        items.append(item);
+        items.append({QStringLiteral("asset/") + rec.id, rec.fileHash});
     }
-    if (items.isEmpty()) return;
-
-    const QJsonObject req{
-        {QStringLiteral("bucket"), static_cast<int>(m_mediaRegistry->recommendedBucket())},
-        {QStringLiteral("tier"), static_cast<int>(m_mediaRegistry->thumbTier())},
-        {QStringLiteral("displayTier"), static_cast<int>(m_mediaRegistry->displayTier())},
-        {QStringLiteral("items"), items},
-    };
-    (void)FfiCallResult::takeRaw(miaopic_thumb_prewarm_cached_batch(
-        cacheRoot.toUtf8().constData(), JsonUtil::toCompact(req).constData()));
+    dispatchThumbPrewarm(policy.cacheRoot, policy.bucket, policy.tier, policy.displayTier,
+                         policy.displayEdge, 0, 1, items, 36);
 }
 
 void LibraryController::reloadAllThumbnails() {

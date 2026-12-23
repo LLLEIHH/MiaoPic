@@ -176,6 +176,10 @@ impl DecodeGate {
         }
     }
 
+    fn is_saturated_foreground(&self) -> bool {
+        self.state.lock().active >= self.max_permits
+    }
+
     fn acquire_background(&self, cancel: &AtomicBool) -> MiaoResult<DecodePermit<'_>> {
         let mut st = self.state.lock();
         loop {
@@ -455,12 +459,26 @@ impl<F: FnOnce(u64, MiaoResult<ThumbResolveOutput>)> Drop for PanicSafeCallback<
     }
 }
 
+struct HandoffCleanupGuard<'a> {
+    map: &'a Mutex<HashMap<u64, (u64, Arc<AtomicBool>)>>,
+    primary_id: u64,
+}
+impl Drop for HandoffCleanupGuard<'_> {
+    fn drop(&mut self) {
+        self.map.lock().remove(&self.primary_id);
+    }
+}
+
 /// 高性能异步缩略图引擎。
 pub struct ThumbEngine {
     cache: CacheStore,
     index: Arc<ThumbCacheIndex>,
     lru: ThumbMemoryLru,
     scheduler: ThumbScheduler,
+    /// 重型原图解码/懒升级隔离双通道：防止慢原图占满 `DecodeGate` 阻塞快速 SSD 缓存命中工作线程。
+    heavy_scheduler: ThumbScheduler,
+    handoff_cancels: Mutex<HashMap<u64, (u64, Arc<AtomicBool>)>>,
+    prewarm_groups: Mutex<HashMap<u8, Vec<u64>>>,
     config: RwLock<ThumbEngineConfig>,
     system_ram_bytes: u64,
     decode_gate: DecodeGate,
@@ -503,6 +521,9 @@ impl ThumbEngine {
             index,
             lru: ThumbMemoryLru::new(budget),
             scheduler: ThumbScheduler::new(recommended_worker_threads()),
+            heavy_scheduler: ThumbScheduler::new(2),
+            handoff_cancels: Mutex::new(HashMap::with_capacity(32)),
+            prewarm_groups: Mutex::new(HashMap::with_capacity(4)),
             config: RwLock::new(config),
             system_ram_bytes: ram,
             decode_gate: DecodeGate::new(2),
@@ -530,6 +551,7 @@ impl ThumbEngine {
     pub fn set_fast_scrolling(&self, active: bool) {
         self.fast_scrolling.store(active, Ordering::Relaxed);
         self.scheduler.set_low_paused(active);
+        self.heavy_scheduler.set_low_paused(active);
     }
 
     pub(crate) fn cache(&self) -> &CacheStore { &self.cache }
@@ -547,7 +569,9 @@ impl ThumbEngine {
     }
 
     pub(crate) fn should_yield_background(&self) -> bool {
-        self.fast_scrolling.load(Ordering::Relaxed) || self.scheduler.has_foreground_work()
+        self.fast_scrolling.load(Ordering::Relaxed)
+            || self.scheduler.has_foreground_work()
+            || self.heavy_scheduler.has_foreground_work()
     }
 
     pub(crate) fn is_asset_inflight(&self, asset_id: &str) -> bool {
@@ -596,7 +620,7 @@ impl ThumbEngine {
     }
 
     /// 0ms 纯内存同步探测 Rust 内存 LRU（借用 `&str` 零堆分配快路径，严禁阻塞 Qt GUI 主线程）。
-    /// 切到性能档时可直接零拷贝复用内存中已有的同桶高质量档缓冲，避免冗余重复解码。
+    /// 支持同素材更高规格/无降采样条目兼容复用（例如画廊热缓存 0ms 供文件夹卡片、详情面板与列数缩放命中）。
     pub fn try_memory_hit_borrowed(
         &self,
         asset_id: &str,
@@ -606,22 +630,13 @@ impl ThumbEngine {
         requested_edge: u32,
     ) -> Option<ThumbResolveOutput> {
         let q_bucket = quantize_disk_bucket(bucket);
-        let pixels = self
-            .lru
-            .get_borrowed(asset_id, q_bucket, tier, lod_max_edge, requested_edge)
-            .or_else(|| {
-                if tier == ThumbTier::Speed && lod_max_edge == 0 {
-                    self.lru.get_borrowed(
-                        asset_id,
-                        q_bucket,
-                        ThumbTier::Quality,
-                        lod_max_edge,
-                        requested_edge,
-                    )
-                } else {
-                    None
-                }
-            })?;
+        let pixels = self.lru.get_borrowed_compatible(
+            asset_id,
+            q_bucket,
+            tier,
+            lod_max_edge,
+            requested_edge,
+        )?;
         Some(ThumbResolveOutput { pixels, from_cache: true, upgrade_pending: false })
     }
 
@@ -645,17 +660,72 @@ impl ThumbEngine {
     }
 
     /// 向多级 LIFO 调度器投递异步解码请求并在回调中回传精确 `task_id`（panic 安全，零竞态）。
+    /// 快速路径在主调度器直接完成 L1/L2 缓存命中；若未命中缓存且重型解码闸门已满且仍有前景任务排队，
+    /// 立即平滑移交至隔离重型队列，避免慢原图解码阻塞 SSD WebP 缓存命中。
     pub fn submit_async_with_id<F>(self: &Arc<Self>, req: ThumbRequest, on_done: F) -> u64
     where
         F: FnOnce(u64, MiaoResult<ThumbResolveOutput>) + Send + 'static,
     {
         let engine = Arc::clone(self);
         let priority = req.priority;
-        self.scheduler.submit(priority, move |task_id, cancel| {
+        let shared_cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_job = Arc::clone(&shared_cancel);
+        self.scheduler.submit_with_cancel(priority, shared_cancel, move |task_id, cancel| {
             let guard = PanicSafeCallback { task_id, cb: Some(on_done) };
-            let res = engine.resolve_blocking(&req, cancel);
-            guard.invoke(res);
+            if cancel.load(Ordering::Relaxed) {
+                guard.invoke(Err(MiaoError::Cancelled("缩略图解码任务已取消".into())));
+                return;
+            }
+            // 快滚只读缓存、已有内存命中，或重型解码闸门尚有余量时直接就地完成（零额外调度跳数）
+            if req.cache_only
+                || engine.try_memory_hit(&req).is_some()
+                || (req.lod_max_edge == 0 && engine.has_local_disk_cache_hint(&req))
+                || !engine.decode_gate.is_saturated_foreground()
+                || !engine.scheduler.has_foreground_work()
+            {
+                let res = engine.resolve_blocking(&req, cancel);
+                guard.invoke(res);
+                return;
+            }
+
+            // 重型原图解码闸门已满且快速缓存队列仍有前景等待任务：平滑移交重型隔离队列释放快速工作线程
+            let eng2 = Arc::clone(&engine);
+            let cancel2 = Arc::clone(&cancel_for_job);
+            let heavy_id = engine.heavy_scheduler.submit_with_cancel(
+                priority,
+                Arc::clone(&cancel_for_job),
+                move |_htid, hcancel| {
+                    let _cleanup = HandoffCleanupGuard {
+                        map: &eng2.handoff_cancels,
+                        primary_id: task_id,
+                    };
+                    let res = eng2.resolve_blocking(&req, hcancel);
+                    guard.invoke(res);
+                },
+            );
+            if cancel2.load(Ordering::Relaxed) {
+                engine.heavy_scheduler.cancel(heavy_id);
+            } else {
+                engine.handoff_cancels.lock().insert(task_id, (heavy_id, cancel2));
+            }
         })
+    }
+
+    fn has_local_disk_cache_hint(&self, req: &ThumbRequest) -> bool {
+        if let Some(rec) = self.index.get(&req.asset_id) {
+            if !rec.source_hash.is_empty()
+                && self.cache.contains_bucket_thumb(rec.bucket_size, &rec.source_hash)
+            {
+                return true;
+            }
+        }
+        if let Some(kh) = valid_known_hash(req.known_file_hash.as_deref()) {
+            let bucket = quantize_disk_bucket(req.bucket);
+            if self.cache.contains_bucket_thumb(bucket, kh) {
+                return true;
+            }
+        }
+        false
     }
 
     /// 启动首屏零额外内存预热：仅把本机 SSD 已有 WebP 的前至多 24 张缩略图并发解码进既有 `ThumbMemoryLru`。
@@ -666,15 +736,59 @@ impl ThumbEngine {
         tier: ThumbTier,
         display_tier: DisplayTier,
     ) -> usize {
-        const MAX_STARTUP_PREWARM: usize = 24;
+        self.prewarm_cached_window(
+            items,
+            bucket,
+            tier,
+            display_tier,
+            0,
+            ThumbPriority::High,
+            0,
+            24,
+        )
+    }
+
+    /// 通用缓存窗口预热（供切文件夹首屏预热、子文件夹封面预热与方向性滚动前瞻预取共用）：
+    /// - 仅读本机 SSD 已有 WebP 填入既有 `ThumbMemoryLru`，绝不触发原图解码或提高内存上限；
+    /// - 指定 `replace_group > 0` 时自动取消同组旧批次尚未执行的过期预热任务，防止快速切目录/快滚堆积。
+    #[allow(clippy::too_many_arguments)]
+    pub fn prewarm_cached_window(
+        self: &Arc<Self>,
+        items: Vec<(String, Option<String>)>,
+        bucket: u32,
+        tier: ThumbTier,
+        display_tier: DisplayTier,
+        requested_edge: u32,
+        priority: ThumbPriority,
+        replace_group: u8,
+        max_items: usize,
+    ) -> usize {
+        let cap = max_items.clamp(1, 64);
         let bucket = quantize_disk_bucket(bucket);
+        if replace_group > 0 {
+            let stale_ids = {
+                let mut groups = self.prewarm_groups.lock();
+                groups.remove(&replace_group).unwrap_or_default()
+            };
+            for tid in stale_ids {
+                self.cancel(tid);
+            }
+        }
+
         let capped: Vec<_> = items
             .into_iter()
             .filter(|(id, _)| !id.trim().is_empty())
-            .take(MAX_STARTUP_PREWARM)
+            .take(cap)
             .collect();
-        let mut submitted = 0usize;
-        for (asset_id, known_file_hash) in capped.into_iter().rev() {
+        // High 队列为 LIFO 栈，倒序压入保证索引靠前项优先出栈；Medium/Low 为 FIFO，正序压入让临近视口项最先出队
+        let ordered: Vec<_> = if matches!(priority, ThumbPriority::High) {
+            capped.into_iter().rev().collect()
+        } else {
+            capped
+        };
+
+        let mut submitted_ids = Vec::with_capacity(ordered.len());
+        for (asset_id, known_file_hash) in ordered {
             let req = ThumbRequest {
                 asset_id,
                 source_path: PathBuf::new(),
@@ -682,26 +796,37 @@ impl ThumbEngine {
                 bucket,
                 tier,
                 display_tier,
-                priority: ThumbPriority::High,
+                priority,
                 lod_max_edge: 0,
-                requested_edge: 0,
+                requested_edge,
                 cache_only: true,
             };
             if self.try_memory_hit(&req).is_some() {
                 continue;
             }
             let engine = Arc::clone(self);
-            self.scheduler.submit(ThumbPriority::High, move |_tid, cancel| {
+            let tid = self.scheduler.submit(priority, move |_tid, cancel| {
                 let _ = engine.resolve_blocking(&req, cancel);
             });
-            submitted += 1;
+            submitted_ids.push(tid);
         }
-        submitted
+        let count = submitted_ids.len();
+        if replace_group > 0 && !submitted_ids.is_empty() {
+            self.prewarm_groups.lock().insert(replace_group, submitted_ids);
+        }
+        count
     }
 
-    /// 立即置位指定任务的原子取消令牌（在出队 / 解码前 / 缩放前 3 个检查点生效）。
+    /// 立即置位指定任务的原子取消令牌（在出队 / 解码前 / 缩放前 3 个检查点生效，并同步取消已移交重型队列的任务）。
     pub fn cancel(&self, task_id: u64) -> bool {
-        self.scheduler.cancel(task_id)
+        let primary = self.scheduler.cancel(task_id);
+        let handed = self.handoff_cancels.lock().remove(&task_id);
+        if let Some((heavy_id, cancel_flag)) = handed {
+            cancel_flag.store(true, Ordering::Release);
+            let h = self.heavy_scheduler.cancel(heavy_id);
+            return primary || h;
+        }
+        primary
     }
 
     /// 在当前工作线程同步执行完整缩略图解析管线（Singleflight 同键去重 + 原图解码并发闸门 + 3 处取消检查点）。
@@ -1283,7 +1408,7 @@ impl ThumbEngine {
         let (tier, display_tier, requested_edge) = (req.tier, req.display_tier, req.requested_edge);
         let start_gen = self.clear_fence.current();
 
-        self.scheduler.submit(ThumbPriority::Low, move |_tid, cancel| {
+        self.heavy_scheduler.submit(ThumbPriority::Low, move |_tid, cancel| {
             let _guard = HashSetGuard { set: &engine.inflight_upgrades, key: Some(dedup_key) };
             let paused = || {
                 cancel.load(Ordering::Relaxed)
@@ -1433,11 +1558,17 @@ impl ThumbEngine {
 
     pub fn stats(&self) -> ThumbEngineStats {
         let cfg = self.config.read();
+        let mut sched = self.scheduler.stats();
+        let heavy = self.heavy_scheduler.stats();
+        sched.pending_high = sched.pending_high.saturating_add(heavy.pending_high);
+        sched.pending_medium = sched.pending_medium.saturating_add(heavy.pending_medium);
+        sched.pending_low = sched.pending_low.saturating_add(heavy.pending_low);
+        sched.active_low = sched.active_low.saturating_add(heavy.active_low);
         ThumbEngineStats {
             disk: self.index.disk_stats(),
             disk_quota_mb: cfg.disk_quota_mb,
             memory: self.lru.stats(),
-            scheduler: self.scheduler.stats(),
+            scheduler: sched,
             shared: self.shared_counters.snapshot(),
             pregen: self.bg_pregen_counters.snapshot(),
             tier: cfg.tier,
@@ -1449,12 +1580,15 @@ impl ThumbEngine {
     pub fn shutdown(&self) {
         self.cancel_nas_prewarm();
         self.cancel_bg_pregen();
+        self.prewarm_groups.lock().clear();
         let retired = std::mem::take(&mut *self.retired_prewarms.lock());
         for h in retired {
             let _ = h.join();
         }
         self.upload_worker.shutdown();
         self.scheduler.shutdown();
+        self.heavy_scheduler.shutdown();
+        self.handoff_cancels.lock().clear();
         self.index.flush_touches();
     }
 }

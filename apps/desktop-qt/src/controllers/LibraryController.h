@@ -104,6 +104,7 @@ class LibraryController : public MasonrySourceBase {
     Q_PROPERTY(int currentAssetCount READ currentAssetCount NOTIFY snapshotChanged)
     Q_PROPERTY(int currentSubfolderCount READ currentSubfolderCount NOTIFY subfoldersChanged)
     Q_PROPERTY(QVariantList currentSubfolders READ currentSubfolders NOTIFY subfoldersChanged)
+    Q_PROPERTY(int displayThumbEdge READ displayThumbEdge WRITE setDisplayThumbEdge NOTIFY displayThumbEdgeChanged)
     Q_PROPERTY(int totalFolderCount READ totalFolderCount NOTIFY snapshotChanged)
     Q_PROPERTY(QObject* folderModel READ folderModel CONSTANT)
     Q_PROPERTY(bool inlineFolderCreateActive READ inlineFolderCreateActive NOTIFY inlineFolderCreateChanged)
@@ -253,6 +254,15 @@ public:
     [[nodiscard]] int cardStackCountForIndex(uint32_t i) const override { return i < m_assets.size() ? m_assets[i].stackCount : 0; }
     [[nodiscard]] QString cardProvenanceForIndex(uint32_t i) const override { return i < m_assets.size() ? m_assets[i].provenanceType : QString(); }
     void fillCardSnapshot(uint32_t itemIndex, MasonryCardSnapshot& out) const override;
+    void prewarmThumbnailIndices(const std::vector<uint32_t>& indices, int requestedEdge,
+                                 bool highPriority) override;
+
+    [[nodiscard]] int displayThumbEdge() const noexcept { return m_displayThumbEdge; }
+    void setDisplayThumbEdge(int edge) {
+        const int clamped = (edge <= 0) ? 0 : std::clamp(edge, 256, 1024);
+        PropUtil::setAndEmit(m_displayThumbEdge, clamped, this,
+                             &LibraryController::displayThumbEdgeChanged);
+    }
 
     [[nodiscard]] bool libraryOpen() const noexcept { return m_libraryOpen; }
     [[nodiscard]] bool readOnly() const noexcept { return m_readOnly; }
@@ -350,6 +360,7 @@ signals:
     void snapshotChanged();
     void loadingMoreChanged();
     void subfoldersChanged();
+    void displayThumbEdgeChanged();
     void recentFoldersChanged();
     void lockConflictChanged();
     void offlineStateChanged();
@@ -370,6 +381,24 @@ private:
     void requestSnapshot(bool includeMeta);
     void refreshViewOnly() { requestSnapshot(!m_metaLoaded); }
     struct ParsedSnapshotData;
+    struct ScopePrewarmItem {
+        QString assetId;
+        QString fileHash;
+    };
+    struct PrewarmPolicySnapshot {
+        QString cacheRoot;
+        uint32_t bucket = 768;
+        uint8_t tier = 1;
+        uint8_t displayTier = 2;
+        int displayEdge = 0;
+    };
+    [[nodiscard]] PrewarmPolicySnapshot capturePrewarmPolicy() const;
+    [[nodiscard]] QString currentScopeCacheKey() const;
+    static void dispatchThumbPrewarm(const QString& cacheRoot, uint32_t bucket, uint8_t tier,
+                                     uint8_t displayTier, int requestedEdge, int priority,
+                                     int replaceGroup, const QVector<ScopePrewarmItem>& items,
+                                     int maxItems);
+    void rememberScopePrewarmHints(const QString& scopeKey);
     [[nodiscard]] QHash<QString, int> collectPrevThumbRevs() const;
     static bool computeLayoutPair(double containerWidth, int columns, const QString& viewMode,
                                   double footerHeight, size_t itemCount,
@@ -379,7 +408,7 @@ private:
     static std::shared_ptr<ParsedSnapshotData> parseSnapshotInWorker(
         const QByteArray& payloadUtf8, const QString& currentDbPath, int mediaRevision,
         const QHash<QString, int>& prevThumbRevs, double containerWidth, int columns,
-        const QString& viewMode, double footerHeight);
+        const QString& viewMode, double footerHeight, const PrewarmPolicySnapshot& prewarmPolicy);
     void applyParsedSnapshot(std::shared_ptr<ParsedSnapshotData> parsed);
     void applyAppendedPage(std::shared_ptr<ParsedSnapshotData> parsed);
     QJsonObject buildSnapshotQueryObject(bool includeMeta = true) const;
@@ -430,6 +459,9 @@ private:
     bool m_loadingMoreAssets = false;
     bool m_layoutUpToDate = false;
     bool m_didStartupPrewarm = false;
+    int m_displayThumbEdge = 0;
+    QHash<QString, QVector<ScopePrewarmItem>> m_scopePrewarmHints;
+    QStringList m_scopePrewarmOrder;
 
     bool m_libraryOpen = false;
     bool m_readOnly = false;

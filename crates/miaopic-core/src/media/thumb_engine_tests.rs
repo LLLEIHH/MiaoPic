@@ -1423,3 +1423,107 @@ fn decode_gate_reserves_foreground_permit_against_background_saturation() {
     drop(bg1);
     bg2_handle.join().unwrap();
 }
+
+#[test]
+fn cached_webp_decode_preserves_extreme_portrait_and_compatible_lru_reuse() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cache_dir = tmp.path().join("cache");
+    let tall_path = tmp.path().join("tall_cached.png");
+    let tall_bytes = testdata::solid_png(600, 2400, [50, 160, 230, 255]);
+    let tall_hash = crate::media::cache::content_hash(&tall_bytes);
+    std::fs::write(&tall_path, &tall_bytes).unwrap();
+
+    // 1) 首次解码生成 768 像素桶 SSD WebP 缓存
+    {
+        let warm = ThumbEngine::new(
+            &cache_dir,
+            ThumbEngineConfig {
+                tier: ThumbTier::Quality,
+                display_tier: DisplayTier::L,
+                disk_quota_mb: 256,
+                sync_thumbs_dir: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cancel = AtomicBool::new(false);
+        let r = warm
+            .resolve_blocking(
+                &ThumbRequest {
+                    asset_id: "asset/tall_c".into(),
+                    source_path: tall_path.clone(),
+                    known_file_hash: Some(tall_hash.clone()),
+                    bucket: 768,
+                    tier: ThumbTier::Quality,
+                    display_tier: DisplayTier::L,
+                    priority: ThumbPriority::High,
+                    lod_max_edge: 0,
+                    requested_edge: 0,
+                    cache_only: false,
+                },
+                &cancel,
+            )
+            .unwrap();
+        assert!(r.pixels.width >= 500);
+        warm.shutdown();
+    }
+
+    // 2) 冷启动引擎：使用 prewarm_cached_window(requested_edge=512, Medium, replace_group=2) 预热缓存
+    let cold = ThumbEngine::new(
+        &cache_dir,
+        ThumbEngineConfig {
+            tier: ThumbTier::Quality,
+            display_tier: DisplayTier::L,
+            disk_quota_mb: 256,
+            sync_thumbs_dir: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let submitted = cold.prewarm_cached_window(
+        vec![("asset/tall_c".into(), Some(tall_hash.clone()))],
+        768,
+        ThumbTier::Quality,
+        DisplayTier::L,
+        512,
+        ThumbPriority::Medium,
+        2,
+        48,
+    );
+    assert_eq!(submitted, 1);
+
+    for _ in 0..150 {
+        if cold
+            .try_memory_hit_borrowed("asset/tall_c", 768, ThumbTier::Quality, 0, 512)
+            .is_some()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // 缓存 WebP 命中 + requested_edge=512 必须同样按短边 0.75*512=384 保护极端长图清晰度
+    let hit_512 = cold
+        .try_memory_hit_borrowed("asset/tall_c", 768, ThumbTier::Quality, 0, 512)
+        .expect("预热后应 0ms 命中 requested_edge=512 内存 LRU");
+    assert!(
+        hit_512.pixels.width >= 360,
+        "缓存 WebP 缩放不得压扁长图短边：实际 {}x{}",
+        hit_512.pixels.width,
+        hit_512.pixels.height
+    );
+
+    // 兼容复用：文件夹封面/详情面板请求 (384, Speed, edge=0) 应直接 0ms 复用内存中 (768, Quality, edge=512)
+    let folder_hit = cold
+        .try_memory_hit_borrowed("asset/tall_c", 384, ThumbTier::Speed, 0, 0)
+        .expect("384 Speed 应直接兼容命中内存中 768 Quality edge=512 条目");
+    assert_eq!(folder_hit.pixels.width, hit_512.pixels.width);
+
+    // 升格请求：当内存中仅有 edge=512 时，请求全桶 (768, Quality, edge=0) 不得被低边长误短路
+    assert!(
+        cold.try_memory_hit_borrowed("asset/tall_c", 768, ThumbTier::Quality, 0, 0).is_none(),
+        "edge=512 不得误短路全尺寸 edge=0 请求"
+    );
+
+    cold.shutdown();
+}

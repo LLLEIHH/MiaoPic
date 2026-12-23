@@ -209,6 +209,57 @@ private slots:
             QVERIFY(missResp->textureFactory() == nullptr);
         }
 
+        // 5) 离散显示边长 edge=512 缩放 + 极端长图缓存 WebP 短边保护 + prewarm 窗口 + 兼容 LRU 复用
+        {
+            const QString tallPath = cacheDir.filePath(QStringLiteral("tall_banner.png"));
+            QImage tallImg(600, 2400, QImage::Format_RGBA8888);
+            tallImg.fill(QColor(48, 162, 232));
+            QVERIFY(tallImg.save(tallPath, "PNG"));
+            registry.registerSource(QStringLiteral("asset/tall_edge"), tallPath, false);
+
+            // 首次生成 768 像素桶 SSD WebP
+            std::unique_ptr<QQuickImageResponse> firstResp(thumbProvider.requestImageResponse(
+                QStringLiteral("tall_edge?tier=quality&bucket=768&v=1&prio=high"), QSize()));
+            QSignalSpy firstSpy(firstResp.get(), &QQuickImageResponse::finished);
+            QVERIFY(firstSpy.wait(8000));
+            QVERIFY2(firstResp->errorString().isEmpty(), qPrintable(firstResp->errorString()));
+
+            // 清空内存 LRU 后通过 prewarm_cached_batch(requestedEdge=512, Medium, replaceGroup=2) 预热 SSD 缓存
+            miaopic_ffi_result_free(miaopic_thumb_trim_memory(cacheDir.path().toUtf8().constData(), 0));
+            const QByteArray prewarmJson = QByteArrayLiteral(
+                R"({"bucket":768,"tier":1,"displayTier":2,"requestedEdge":512,"priority":1,"replaceGroup":2,"maxItems":48,"items":[{"assetId":"asset/tall_edge"}]})");
+            miaopic_ffi_result_free(miaopic_thumb_prewarm_cached_batch(
+                cacheDir.path().toUtf8().constData(), prewarmJson.constData()));
+
+            // 请求 edge=512：缓存 WebP 缩放必须保护极端长图短边清晰度（>= 360px）且返回预乘 Alpha
+            std::unique_ptr<QQuickImageResponse> edgeResp(thumbProvider.requestImageResponse(
+                QStringLiteral("tall_edge?tier=quality&bucket=768&v=1&prio=high&edge=512&cacheOnly=1"),
+                QSize()));
+            QSignalSpy edgeSpy(edgeResp.get(), &QQuickImageResponse::finished);
+            QVERIFY(edgeSpy.wait(5000));
+            QVERIFY2(edgeResp->errorString().isEmpty(), qPrintable(edgeResp->errorString()));
+            std::unique_ptr<QQuickTextureFactory> edgeFactory(edgeResp->textureFactory());
+            QVERIFY(edgeFactory != nullptr);
+            const QImage edgeImg = edgeFactory->image();
+            QCOMPARE(edgeImg.format(), QImage::Format_RGBA8888_Premultiplied);
+            QVERIFY2(edgeImg.width() >= 360,
+                     qPrintable(QStringLiteral("Expected tall portrait short edge >= 360, got %1x%2")
+                                    .arg(edgeImg.width())
+                                    .arg(edgeImg.height())));
+
+            // 文件夹封面/详情面板请求 (384, speed, memOnly=1) 应直接 0ms 兼容命中内存中 (768, quality, edge=512)
+            registry.registerSource(QStringLiteral("folder-preview/tall_edge"), tallPath, false);
+            std::unique_ptr<QQuickImageResponse> compatResp(thumbProvider.requestImageResponse(
+                QStringLiteral("folder-preview/tall_edge?tier=speed&bucket=384&memOnly=1"),
+                QSize()));
+            QSignalSpy compatSpy(compatResp.get(), &QQuickImageResponse::finished);
+            QVERIFY(compatSpy.wait(3000));
+            QVERIFY2(compatResp->errorString().isEmpty(), qPrintable(compatResp->errorString()));
+            std::unique_ptr<QQuickTextureFactory> compatFactory(compatResp->textureFactory());
+            QVERIFY(compatFactory != nullptr);
+            QCOMPARE(compatFactory->image().width(), edgeImg.width());
+        }
+
         pool.waitForDone(3000);
         miaopic_thumb_shutdown_all();
     }

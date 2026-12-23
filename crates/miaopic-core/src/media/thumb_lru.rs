@@ -154,6 +154,55 @@ impl ThumbMemoryLru {
         Some(cloned)
     }
 
+    /// 兼容复用查询：先查精确键；当 `lod_edge == 0` 时，允许复用同素材内存中规格不低于请求的高清条目
+    /// （例如画廊 768/512px 热缓存可直接 0ms 供文件夹卡片 384px、详情面板或缩小列宽后零解码命中）。
+    pub fn get_borrowed_compatible(
+        &self,
+        asset_id: &str,
+        bucket: u32,
+        tier: ThumbTier,
+        lod_edge: u32,
+        requested_edge: u32,
+    ) -> Option<Arc<CachedThumbPixels>> {
+        #[inline]
+        fn effective_edge(b: u32, req_edge: u32) -> u32 {
+            if req_edge == 0 { b } else { req_edge.min(b) }
+        }
+
+        let exact = ThumbSubKey { bucket, tier, lod_edge, requested_edge };
+        let need_edge = effective_edge(bucket, requested_edge);
+        let mut st = self.state.lock();
+        let (key_arc, matched_sub, old_stamp, cloned) = {
+            let (k_ref, slots) = st.map.get_key_value(asset_id)?;
+            let found = slots.iter().find(|(s, _)| *s == exact).or_else(|| {
+                if lod_edge != 0 {
+                    return None;
+                }
+                slots
+                    .iter()
+                    .filter(|(s, _)| {
+                        s.lod_edge == 0
+                            && s.bucket >= bucket
+                            && s.tier >= tier
+                            && effective_edge(s.bucket, s.requested_edge) >= need_edge
+                    })
+                    .min_by_key(|(s, _)| {
+                        (effective_edge(s.bucket, s.requested_edge), s.bucket, s.tier.as_u8())
+                    })
+            })?;
+            (Arc::clone(k_ref), found.0, found.1.stamp, Arc::clone(&found.1.value))
+        };
+        st.order.remove(&old_stamp);
+        let new_stamp = st.next_stamp();
+        if let Some(slots) = st.map.get_mut(asset_id) {
+            if let Some((_, entry)) = slots.iter_mut().find(|(s, _)| *s == matched_sub) {
+                entry.stamp = new_stamp;
+            }
+        }
+        st.order.insert(new_stamp, (key_arc, matched_sub));
+        Some(cloned)
+    }
+
     pub fn get(&self, key: &ThumbMemKey) -> Option<Arc<CachedThumbPixels>> {
         self.get_borrowed(&key.asset_id, key.bucket, key.tier, key.lod_edge, key.requested_edge)
     }

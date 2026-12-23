@@ -32,7 +32,7 @@ class MockMasonrySource final : public miaopic::MasonrySourceBase {
 public:
     explicit MockMasonrySource(QObject* parent = nullptr) : MasonrySourceBase(parent) {}
 
-    void recompute(double containerWidth, int count, int columns) {
+    void recompute(double containerWidth, int count, int columns, bool bumpEpoch = false) {
         const MiaoFfiLayoutConfig cfg{containerWidth, static_cast<uint32_t>(columns), 12.0, 44.0,
                                       0.0};
         QString err;
@@ -45,7 +45,13 @@ public:
         idx->build(buf->cards());
         m_buffer = std::move(buf);
         m_index = std::move(idx);
+        if (bumpEpoch) ++m_epoch;
         emit layoutUpdated();
+    }
+
+    void setAssetIds(const QStringList& ids) {
+        m_assetIds = ids;
+        ++m_epoch;
     }
 
     [[nodiscard]] std::shared_ptr<const miaopic::LayoutBuffer> buffer() const override {
@@ -54,11 +60,34 @@ public:
     [[nodiscard]] std::shared_ptr<const miaopic::LayoutIndex> index() const override {
         return m_index;
     }
-    [[nodiscard]] QString thumbnailUrlForIndex(uint32_t) const override { return {}; }
+    [[nodiscard]] uint64_t dataEpoch() const noexcept override { return m_epoch; }
+    [[nodiscard]] QString cardAssetIdForIndex(uint32_t itemIndex) const override {
+        return static_cast<qsizetype>(itemIndex) < m_assetIds.size()
+                   ? m_assetIds[static_cast<qsizetype>(itemIndex)]
+                   : QString();
+    }
+    [[nodiscard]] QString thumbnailUrlForIndex(uint32_t itemIndex) const override {
+        const QString aid = cardAssetIdForIndex(itemIndex);
+        return aid.isEmpty() ? QString() : (QStringLiteral("image://miaopic-thumb/asset/") + aid);
+    }
+    void prewarmThumbnailIndices(const std::vector<uint32_t>& indices, int requestedEdge,
+                                 bool highPriority) override {
+        m_lastPrefetchIndices = indices;
+        m_lastPrefetchEdge = requestedEdge;
+        m_lastPrefetchHigh = highPriority;
+        ++m_prefetchCalls;
+    }
+
+    std::vector<uint32_t> m_lastPrefetchIndices;
+    int m_lastPrefetchEdge = 0;
+    bool m_lastPrefetchHigh = false;
+    int m_prefetchCalls = 0;
 
 private:
     std::shared_ptr<miaopic::LayoutBuffer> m_buffer;
     std::shared_ptr<miaopic::LayoutIndex> m_index;
+    QStringList m_assetIds;
+    uint64_t m_epoch = 1;
 };
 
 bool writePng(const QString& path, int w, int h, const QColor& c) {
@@ -96,6 +125,7 @@ private slots:
     void viewportRightClickEmitsContextMenuAndPreservesMultiSelect();
     void viewportCtrlWheelZoomsWithoutScrolling();
     void viewportLayoutTransitionInterpolatesAndDeferOverscan();
+    void viewportReusesCardsByAssetIdAndPrefetchesScrollDirection();
 };
 
 void LightboxTransferTest::copyBitmapPngAndPsdFallbackPlusDragUrlsAndPreload() {
@@ -494,6 +524,138 @@ void LightboxTransferTest::viewportLayoutTransitionInterpolatesAndDeferOverscan(
              qPrintable(QStringLiteral("Expected overscan cards mounted after finish: during=%1 after=%2")
                             .arg(visibleDuringTransition)
                             .arg(visibleAfterFinish)));
+}
+
+void LightboxTransferTest::viewportReusesCardsByAssetIdAndPrefetchesScrollDirection() {
+    MockMasonrySource lab;
+    QStringList folderA;
+    for (int i = 0; i < 120; ++i) folderA.append(QStringLiteral("a_%1").arg(i));
+    lab.setAssetIds(folderA);
+    lab.recompute(1000.0, 120, 4);
+    QVERIFY(lab.buffer() != nullptr);
+
+    QQmlEngine qmlEngine;
+    QQmlComponent delegateComp(&qmlEngine);
+    delegateComp.setData(
+        "import QtQuick\n"
+        "Item {\n"
+        "    property int cardIndex: -1\n"
+        "    property real cardFooterHeight: 44\n"
+        "    property bool isHovered: false\n"
+        "    property bool isSelected: false\n"
+        "    property bool cardInViewport: false\n"
+        "    property bool cardLodSettled: true\n"
+        "    property bool cardFastScrolling: false\n"
+        "    property bool cardTransitioning: false\n"
+        "    property bool cardHydrating: false\n"
+        "    property string cardTitle: ''\n"
+        "    property string cardSubtitle: ''\n"
+        "    property bool cardOffline: false\n"
+        "    property string cardAssetId: ''\n"
+        "    property string cardHdrType: ''\n"
+        "    property string cardColorBadge: ''\n"
+        "    property int cardRating: 0\n"
+        "    property string cardExt: ''\n"
+        "    property var cardColors: []\n"
+        "    property int cardThumbRevision: 1\n"
+        "    property int cardNaturalWidth: 0\n"
+        "    property int cardNaturalHeight: 0\n"
+        "    property string cardStackId: ''\n"
+        "    property int cardStackCount: 0\n"
+        "    property string cardProvenance: ''\n"
+        "    property string cardImageUrl: ''\n"
+        "    property int urlClears: 0\n"
+        "    onCardImageUrlChanged: if (cardImageUrl.length === 0) urlClears += 1\n"
+        "}\n",
+        QUrl());
+    QVERIFY2(delegateComp.isReady(), qPrintable(delegateComp.errorString()));
+
+    QQuickWindow win;
+    win.resize(1000, 500);
+    win.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&win));
+
+    miaopic::MasonryViewportItem viewport(win.contentItem());
+    QQmlEngine::setContextForObject(&viewport, qmlEngine.rootContext());
+    viewport.setSize(QSizeF(1000.0, 500.0));
+    viewport.setOverscan(360.0);
+    viewport.setDisplayThumbEdge(512);
+    viewport.setCardDelegate(&delegateComp);
+    viewport.setController(&lab);
+    QCoreApplication::processEvents();
+
+    auto findByAssetId = [&viewport](const QString& aid) -> QQuickItem* {
+        for (QQuickItem* child : viewport.childItems()) {
+            if (child && child->isVisible() && child->property("cardAssetId").toString() == aid) {
+                return child;
+            }
+        }
+        return nullptr;
+    };
+
+    // 1) 首屏挂载后应自动按 displayThumbEdge=512 触发下方前瞻预热
+    QVERIFY(lab.m_prefetchCalls >= 1);
+    QCOMPARE(lab.m_lastPrefetchEdge, 512);
+    QVERIFY(!lab.m_lastPrefetchIndices.empty());
+
+    QQuickItem* itemA2Before = findByAssetId(QStringLiteral("a_2"));
+    QVERIFY(itemA2Before != nullptr);
+    const int clearsBefore = itemA2Before->property("urlClears").toInt();
+
+    // 2) 模拟在文件夹 A 向下滚动并触发方向性前瞻预热
+    const int callsBeforeScroll = lab.m_prefetchCalls;
+    viewport.setScrollY(1200.0);
+    QTest::qWait(30);
+    QVERIFY(lab.m_prefetchCalls > callsBeforeScroll);
+    QVERIFY(!lab.m_lastPrefetchIndices.empty());
+    const uint32_t maxDownIdx = *std::max_element(lab.m_lastPrefetchIndices.begin(),
+                                                  lab.m_lastPrefetchIndices.end());
+    QVERIFY(maxDownIdx > 10u);
+
+    // 3) 模拟从滚动态切到文件夹 B：先回到顶部态的 resetScrollOnNextLayout 绝不误触发 fastScrolling，
+    //    且切目录后新旧共享素材 "a_2"（从索引 2 挪到索引 0）复用同一 QQuickItem 且不清空 URL
+    viewport.setScrollY(0.0);
+    QTest::qWait(80);
+    viewport.setScrollY(1500.0);
+    QTest::qWait(80);
+    viewport.resetScrollOnNextLayout();
+
+    QStringList folderB;
+    folderB.append(QStringLiteral("a_2"));
+    for (int i = 0; i < 40; ++i) folderB.append(QStringLiteral("b_%1").arg(i));
+    // 先把 a_2 保持在屏（回到 0 仅测未误触发 fastScrolling + 共享复用）
+    viewport.setScrollY(0.0);
+    QTest::qWait(80);
+    QQuickItem* itemA2Active = findByAssetId(QStringLiteral("a_2"));
+    QVERIFY(itemA2Active != nullptr);
+    const int activeClearsBefore = itemA2Active->property("urlClears").toInt();
+
+    viewport.resetScrollOnNextLayout();
+    lab.setAssetIds(folderB);
+    lab.recompute(1000.0, folderB.size(), 4);
+    QCoreApplication::processEvents();
+
+    QCOMPARE(viewport.scrollY(), 0.0);
+    QCOMPARE(viewport.fastScrolling(), false);
+    QQuickItem* itemA2After = findByAssetId(QStringLiteral("a_2"));
+    QCOMPARE(itemA2After, itemA2Active);
+    QCOMPARE(itemA2After->property("cardIndex").toInt(), 0);
+    QCOMPARE(itemA2After->property("urlClears").toInt(), activeClearsBefore);
+    Q_UNUSED(clearsBefore);
+
+    // 4) 从深滚位置（scrollY=1500）切换文件夹：resetScrollOnNextLayout 必须归零 scrollY 且绝不误触发 fastScrolling
+    viewport.setScrollY(1500.0);
+    QTest::qWait(80);
+    QCOMPARE(viewport.fastScrolling(), false);
+    QVERIFY(viewport.scrollY() > 1000.0);
+    viewport.resetScrollOnNextLayout();
+    QStringList folderC;
+    for (int i = 0; i < 60; ++i) folderC.append(QStringLiteral("c_%1").arg(i));
+    lab.setAssetIds(folderC);
+    lab.recompute(1000.0, folderC.size(), 4);
+    QCoreApplication::processEvents();
+    QCOMPARE(viewport.scrollY(), 0.0);
+    QCOMPARE(viewport.fastScrolling(), false);
 }
 
 QTEST_MAIN(LightboxTransferTest)
