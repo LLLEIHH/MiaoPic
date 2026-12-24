@@ -759,7 +759,7 @@ Window {
             function close(): void {
                 if (!item || !item.open) return
                 const landed = Number(item.currentIndex)
-                if (landed >= 0 && landed !== galleryView.selectedCardIndex) galleryView.scrollToAndSelectIndex(landed)
+                if (landed >= 0 && landed !== galleryView.selectedCardIndex) galleryView.scrollToAndSelectIndexSilent(landed)
                 const targetRect = (landed >= 0 && root.currentPageIndex === 0) ? galleryView.cardMediaRectIn(landed, shellRoot) : null
                 item.close(targetRect)
             }

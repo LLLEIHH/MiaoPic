@@ -1,5 +1,6 @@
 //! Lightbox 线性 scRGB `RGBA16F` 与 UltraHDR 双模预览编排。
 
+use std::io::Cursor;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -12,7 +13,9 @@ use super::format::{self, ImageFormat};
 use super::hdr::math::{srgb_u8_to_f16_bits_lut, u8_to_f16_bits_lut};
 use super::hdr::ultrahdr::GainMapDualImage;
 use super::hdr::{self, HdrKind, HdrLinearImage};
+use super::mem_budget::{global_preview_budget, precheck_image_header_64k};
 use super::resize::{self, DEFAULT_PREVIEW_MAX_EDGE};
+use super::tile_codecs::{decode_png_scaled_streaming, PngStreamOutcome};
 
 #[inline]
 pub(crate) fn check_cancelled_msg(cancel: Option<&AtomicBool>, msg: &str) -> MiaoResult<()> {
@@ -61,6 +64,10 @@ pub fn decode_hdr_preview_frame_cancellable(
     let ext = format::lower_ext(source);
     let fmt_res = format::detect_format(source, &probe);
     if let Ok(ImageFormat::Jpeg) = fmt_res {
+        let est_bytes = precheck_image_header_64k(source)
+            .map(|p| p.estimated_decode_bytes)
+            .unwrap_or(48 * 1024 * 1024);
+        let _budget = global_preview_budget().acquire_cancellable(est_bytes, cancel, cancel_msg)?;
         let bytes = std::fs::read(source)?;
         if bytes.is_empty() {
             return Err(MiaoError::DecodeFailed(format!("源文件为空：{}", source.display())));
@@ -127,15 +134,32 @@ fn decode_hdr_preview_with_probe(
         Ok(f) => f,
         Err(detect_err) => {
             if super::l3_host::has_decode_codec(ext) {
+                let _budget = global_preview_budget().acquire_cancellable(
+                    64 * 1024 * 1024,
+                    cancel,
+                    cancel_msg,
+                )?;
                 let bytes = std::fs::read(source)?;
                 check_cancelled_msg(cancel, cancel_msg)?;
                 if let Some(Ok(hdr_img)) = super::l3_dispatch::try_decode_hdr_linear(ext, &bytes, target_edge, 0) {
-                    return hdr_img.resize_max_edge(target_edge);
+                    drop(bytes);
+                    return hdr_img.into_resized_max_edge(target_edge);
                 }
             }
             return Err(detect_err);
         }
     };
+
+    let est_bytes = precheck_image_header_64k(source)
+        .map(|p| {
+            if matches!(fmt, ImageFormat::Avif | ImageFormat::Heif | ImageFormat::Jxl | ImageFormat::Exr) {
+                p.estimated_decode_bytes.max(160 * 1024 * 1024)
+            } else {
+                p.estimated_decode_bytes
+            }
+        })
+        .unwrap_or(64 * 1024 * 1024);
+    let _budget = global_preview_budget().acquire_cancellable(est_bytes, cancel, cancel_msg)?;
 
     // PSD 真流式解码：CMYK / 16-bit / 广色域 ICC 走轨 B Linear Display P3 FP16，普通 8-bit sRGB 走轻路径
     if fmt == ImageFormat::PsdRgb8 {
@@ -177,27 +201,32 @@ fn decode_hdr_preview_from_bytes(
                 target_edge,
                 miaopic_codec_abi::caps::RAW_LINEAR_16BIT,
             ) {
+                drop(bytes);
                 check_cancelled_msg(cancel, cancel_msg)?;
-                return hdr_img.resize_max_edge(target_edge);
+                return hdr_img.into_resized_max_edge(target_edge);
             }
             let hdr_img = hdr::raw::decode_camera_raw_linear(ext, &bytes)?;
+            drop(bytes);
             check_cancelled_msg(cancel, cancel_msg)?;
-            return hdr_img.resize_max_edge(target_edge);
+            return hdr_img.into_resized_max_edge(target_edge);
         }
         if let Ok(decoded) = decode::decode(fmt, &bytes) {
+            drop(bytes);
             let label = format!("RAW 机内预览 ({})", ext.to_ascii_uppercase());
             return finish_srgb_to_linear(decoded, target_edge, HdrKind::None, 8, &label, cancel);
         }
         let hdr_img = hdr::raw::decode_camera_raw_linear(ext, &bytes)?;
+        drop(bytes);
         check_cancelled_msg(cancel, cancel_msg)?;
-        return hdr_img.resize_max_edge(target_edge);
+        return hdr_img.into_resized_max_edge(target_edge);
     }
 
     // DDS / TGA：若用户显式加载了 L3 插件则优先委托 L3，否则走内置 Tier 1（含 DX10 RGBA16F HDR）
     if matches!(fmt, ImageFormat::Dds | ImageFormat::Tga) {
         if let Some(Ok(hdr_img)) = super::l3_dispatch::try_decode_hdr_linear(ext, &bytes, target_edge, 0) {
+            drop(bytes);
             check_cancelled_msg(cancel, cancel_msg)?;
-            return hdr_img.resize_max_edge(target_edge);
+            return hdr_img.into_resized_max_edge(target_edge);
         }
     }
 
@@ -207,18 +236,39 @@ fn decode_hdr_preview_from_bytes(
         }
     }
 
-    match hdr::decode_hdr_linear_tier1(fmt, &bytes) {
-        Ok(Some(hdr_img)) => {
-            check_cancelled_msg(cancel, cancel_msg)?;
-            return hdr_img.resize_max_edge(target_edge);
-        }
-        Ok(None) => {}
-        Err(tier1_err) => {
-            if let Some(Ok(hdr_img)) = super::l3_dispatch::try_decode_hdr_linear(ext, &bytes, target_edge, 0) {
-                check_cancelled_msg(cancel, cancel_msg)?;
-                return hdr_img.resize_max_edge(target_edge);
+    if fmt == ImageFormat::Avif {
+        match hdr::avif::decode_avif_hdr_scaled(&bytes, target_edge) {
+            Ok(Some(hdr_img)) => return Ok(hdr_img),
+            Ok(None) => {}
+            Err(tier1_err) => {
+                if let Some(Ok(hdr_img)) =
+                    super::l3_dispatch::try_decode_hdr_linear(ext, &bytes, target_edge, 0)
+                {
+                    drop(bytes);
+                    check_cancelled_msg(cancel, cancel_msg)?;
+                    return hdr_img.into_resized_max_edge(target_edge);
+                }
+                return Err(tier1_err);
             }
-            return Err(tier1_err);
+        }
+    } else {
+        match hdr::decode_hdr_linear_tier1(fmt, &bytes) {
+            Ok(Some(hdr_img)) => {
+                drop(bytes);
+                check_cancelled_msg(cancel, cancel_msg)?;
+                return hdr_img.into_resized_max_edge(target_edge);
+            }
+            Ok(None) => {}
+            Err(tier1_err) => {
+                if let Some(Ok(hdr_img)) =
+                    super::l3_dispatch::try_decode_hdr_linear(ext, &bytes, target_edge, 0)
+                {
+                    drop(bytes);
+                    check_cancelled_msg(cancel, cancel_msg)?;
+                    return hdr_img.into_resized_max_edge(target_edge);
+                }
+                return Err(tier1_err);
+            }
         }
     }
 
@@ -227,7 +277,25 @@ fn decode_hdr_preview_from_bytes(
         return Ok(p3_img);
     }
 
+    // 软打样等场景落入此路径的大尺寸 8-bit sRGB PNG 走条带流式降采样
+    if fmt == ImageFormat::Png {
+        if let PngStreamOutcome::Decoded { mut image, icc, .. } = decode_png_scaled_streaming(
+            Cursor::new(&bytes),
+            target_edge,
+            4_000_000,
+            cancel,
+            cancel_msg,
+        )? {
+            drop(bytes);
+            if let Some(icc_bytes) = icc {
+                decode::apply_rgb_icc_to_srgb_rgba8(&mut image.rgba, &icc_bytes);
+            }
+            return finish_srgb_to_linear(image, target_edge, HdrKind::None, 8, "sRGB", cancel);
+        }
+    }
+
     let decoded = decode::decode(fmt, &bytes)?;
+    drop(bytes);
     finish_srgb_to_linear(decoded, target_edge, HdrKind::None, 8, "sRGB", cancel)
 }
 

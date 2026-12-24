@@ -88,17 +88,19 @@ pub fn decode_ultrahdr_dual_scaled(
     let (mut base, primary_icc) = base_res?;
     let gain = gm_res?;
 
+    base = resize::fit_and_resize(base, max_edge)?;
     base = apply_exif_orientation(base, orient);
-    if max_edge > 0 && (base.width > max_edge || base.height > max_edge) {
-        let (tw, th) = resize::fit_dimensions(base.width, base.height, max_edge);
-        base = resize::resize_to(&base, tw, th)?;
-    }
 
     let gm_rgba = expand_gainmap_to_rgba8(&gain);
-    let gm_img = apply_exif_orientation(
-        DecodedImage::new_opaque(gain.width, gain.height, gm_rgba)?,
-        orient,
-    );
+    let (gm_w, gm_h) = (gain.width, gain.height);
+    drop(gain);
+    let mut gm_img = DecodedImage::new_opaque(gm_w, gm_h, gm_rgba)?;
+    if max_edge > 0 {
+        // Gain Map 分辨率无需超出已缩放的 Base 预览图（消除 4K/8K 原尺寸 Gain Map 冗余显存与缓存占用）
+        let gm_cap = base.width.max(base.height);
+        gm_img = resize::fit_and_resize(gm_img, gm_cap)?;
+    }
+    gm_img = apply_exif_orientation(gm_img, orient);
 
     let primaries = primary_icc
         .as_deref()
@@ -153,10 +155,7 @@ pub fn decode_ultrahdr_linear_scaled(
     let (mut base, primary_icc) = base_res?;
     let gain = gm_res?;
 
-    if max_edge > 0 && (base.width > max_edge || base.height > max_edge) {
-        let (tw, th) = resize::fit_dimensions(base.width, base.height, max_edge);
-        base = resize::resize_to(&base, tw, th)?;
-    }
+    base = resize::fit_and_resize(base, max_edge)?;
 
     let (w, h, gw, gh) = (
         base.width as usize,

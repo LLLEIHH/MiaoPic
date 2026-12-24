@@ -700,6 +700,45 @@ private slots:
         QCOMPARE(img.rgba_ptr[3], static_cast<uint8_t>(255));
         miaopic_ffi_image_result_free(img);
     }
+
+    void combinedPreviewCacheEnforcesCrossPipelineCeiling() {
+        miaopic::MediaRegistry reg;
+        // 1) 插入 2 张 28MB SDR 预览（合计 ~56MB，均命中 64MB 单池预算）
+        QImage sdr1(2560, 2730, QImage::Format_RGBA8888_Premultiplied);
+        sdr1.fill(Qt::red);
+        QImage sdr2(2560, 2730, QImage::Format_RGBA8888_Premultiplied);
+        sdr2.fill(Qt::blue);
+        reg.storePreviewImage(QStringLiteral("asset/s1"), sdr1);
+        reg.storePreviewImage(QStringLiteral("asset/s2"), sdr2);
+        QVERIFY(reg.hasPreviewImage(QStringLiteral("asset/s1")));
+        QVERIFY(reg.hasPreviewImage(QStringLiteral("asset/s2")));
+        QVERIFY(reg.previewCacheBytes() > 50LL * 1024 * 1024);
+
+        // 2) 通过真实 FFI 解码 2560×1800 线性 RGBA16F（~36.8MB）并存入两份 HDR 键（~73.7MB）：
+        //    总组合占用必须严格约束在 96MB 以内，自动淘汰旧 SDR 条目避免 64+96=160MB 叠加常驻
+        QTemporaryDir tmpDir;
+        QVERIFY(tmpDir.isValid());
+        const QString bigPng = tmpDir.filePath(QStringLiteral("hdr_cap_test.png"));
+        QImage srcImg(2560, 1800, QImage::Format_RGBA8888);
+        srcImg.fill(QColor(80, 140, 200));
+        QVERIFY(srcImg.save(bigPng, "PNG"));
+
+        miaopic::HdrPreviewEntry e1;
+        QString err;
+        QVERIFY2(miaopic::decodeHdrEntrySync(bigPng, 2560, false, 0, e1, err), qPrintable(err));
+        reg.storeHdrPreview(QStringLiteral("hdr/1"), e1);
+        reg.storeHdrPreview(QStringLiteral("hdr/2"), e1);
+
+        QVERIFY(reg.hdrPreviewCacheBytes() > 60LL * 1024 * 1024);
+        QVERIFY2(reg.previewCacheBytes() + reg.hdrPreviewCacheBytes() <= 96LL * 1024 * 1024,
+                 "SDR + HDR 预览缓存组合占用必须严格 <= 96MB");
+        QVERIFY(!reg.hasPreviewImage(QStringLiteral("asset/s1")));
+        QVERIFY(!reg.hasPreviewImage(QStringLiteral("asset/s2")));
+
+        reg.clearPreviewCache();
+        QCOMPARE(reg.previewCacheBytes(), 0LL);
+        QCOMPARE(reg.hdrPreviewCacheBytes(), 0LL);
+    }
 };
 
 QTEST_MAIN(MediaProviderTest)

@@ -21,7 +21,6 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <malloc.h>
 #include <windows.h>
 #endif
 

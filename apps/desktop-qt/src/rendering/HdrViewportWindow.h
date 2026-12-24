@@ -39,6 +39,7 @@ public:
                            std::shared_ptr<const Rgba8Buffer> gainMapRgba8, QSize gainMapSize,
                            const GainMapShaderParams& params, uint64_t generation);
     void setLutBuffer(std::shared_ptr<const Lut3DBuffer> lut, uint64_t generation, bool enabled);
+    void clearCpuPixelBuffers();
     void clearPixelBuffer();
     void setImageRect(const QRectF& logicalRect, bool mirrorX, bool mirrorY);
     void setRenderParams(float exposureEv, float maxNits, float hdrHeadroom, int toneMapMode,

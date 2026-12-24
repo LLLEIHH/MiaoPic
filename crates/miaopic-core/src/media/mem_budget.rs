@@ -5,8 +5,10 @@ use std::fs::File;
 use std::io::Read;
 use std::ops::ControlFlow;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::thread::ThreadId;
+use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
 
@@ -18,6 +20,8 @@ use crate::media::format::{self, ImageFormat};
 
 /// 后台批量转码全局在途像素内存预算上限（512 MiB）。
 pub const DEFAULT_TRANSCODE_BUDGET_BYTES: usize = 512 * 1024 * 1024;
+/// Lightbox 交互式预览/HDR/瓦片在途解码峰值预算上限（256 MiB，避免多路预热叠加撑爆内存）。
+pub const DEFAULT_PREVIEW_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 /// 文件头预检最大读取字节数（64 KB）。
 pub const HEADER_PRECHECK_BYTES: usize = 64 * 1024;
 
@@ -70,6 +74,20 @@ impl PixelByteBudget {
 
     /// 申请 `requested_bytes` 像素预算；单张超上限时独占全量配额，同线程重入不阻塞且精确记账。
     pub fn acquire(&self, requested_bytes: usize) -> BudgetPermit<'_> {
+        self.acquire_cancellable(requested_bytes, None, "")
+            .expect("unconditional acquire cannot be cancelled")
+    }
+
+    /// 可中断版本预算申请：等待期间每 10ms 检查一次 `cancel` 标志，快速切图时零等待中止。
+    pub fn acquire_cancellable(
+        &self,
+        requested_bytes: usize,
+        cancel: Option<&AtomicBool>,
+        cancel_msg: &str,
+    ) -> MiaoResult<BudgetPermit<'_>> {
+        if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Err(MiaoError::Cancelled(cancel_msg.into()));
+        }
         let reserve = requested_bytes.clamp(1, self.capacity);
         let addr = (self as *const PixelByteBudget) as usize;
         let (is_reentrant, already_held) = HELD_BUDGETS.with(|cell| {
@@ -92,7 +110,17 @@ impl PixelByteBudget {
         } else {
             let mut st = self.state.lock();
             while st.in_flight.saturating_add(reserve) > self.capacity {
-                self.cv.wait(&mut st);
+                if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    return Err(MiaoError::Cancelled(cancel_msg.into()));
+                }
+                if cancel.is_some() {
+                    self.cv.wait_for(&mut st, Duration::from_millis(10));
+                } else {
+                    self.cv.wait(&mut st);
+                }
+            }
+            if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                return Err(MiaoError::Cancelled(cancel_msg.into()));
             }
             st.in_flight += reserve;
             if st.in_flight > st.peak_in_flight {
@@ -111,12 +139,12 @@ impl PixelByteBudget {
             }
         });
 
-        BudgetPermit {
+        Ok(BudgetPermit {
             budget: self,
             reserved: added,
             owner_thread: std::thread::current().id(),
             _not_send: std::marker::PhantomData,
-        }
+        })
     }
 }
 
@@ -147,6 +175,12 @@ impl Drop for BudgetPermit<'_> {
 pub fn global_transcode_budget() -> &'static PixelByteBudget {
     static BUDGET: OnceLock<PixelByteBudget> = OnceLock::new();
     BUDGET.get_or_init(|| PixelByteBudget::new(DEFAULT_TRANSCODE_BUDGET_BYTES))
+}
+
+/// 全局 Lightbox 预览 / HDR / 瓦片在途解码峰值预算单例（256 MiB 上限，独立于后台转码池防止互锁饥饿）。
+pub fn global_preview_budget() -> &'static PixelByteBudget {
+    static BUDGET: OnceLock<PixelByteBudget> = OnceLock::new();
+    BUDGET.get_or_init(|| PixelByteBudget::new(DEFAULT_PREVIEW_BUDGET_BYTES))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,6 +268,14 @@ pub fn precheck_image_header_bytes(fmt: ImageFormat, header: &[u8]) -> HeaderPre
             width = i32::from_le_bytes(header[18..22].try_into().unwrap()).unsigned_abs();
             height = i32::from_le_bytes(header[22..26].try_into().unwrap()).unsigned_abs();
         }
+        ImageFormat::Avif | ImageFormat::Heif => {
+            let probe = crate::media::hdr::isobmff::probe_isobmff(header);
+            if probe.width > 0 && probe.height > 0 {
+                width = probe.width;
+                height = probe.height;
+                bit_depth = probe.bit_depth.max(8);
+            }
+        }
         _ => {}
     }
 
@@ -280,4 +322,29 @@ fn scan_jpeg_sof_64k(bytes: &[u8]) -> Option<(u32, u32, u8, bool)> {
         ControlFlow::Continue(())
     });
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn acquire_cancellable_aborts_when_waiting_for_full_budget() {
+        let budget = Arc::new(PixelByteBudget::new(64 * 1024 * 1024));
+        let _held = budget.acquire(64 * 1024 * 1024);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let b2 = Arc::clone(&budget);
+        let c2 = Arc::clone(&cancel);
+        let handle = std::thread::spawn(move || {
+            b2.acquire_cancellable(32 * 1024 * 1024, Some(&c2), "cancelled").map(|_| ())
+        });
+
+        std::thread::sleep(Duration::from_millis(25));
+        cancel.store(true, Ordering::Relaxed);
+        let res = handle.join().unwrap();
+        assert!(matches!(res, Err(MiaoError::Cancelled(_))));
+        assert_eq!(budget.in_flight_bytes(), 64 * 1024 * 1024);
+    }
 }

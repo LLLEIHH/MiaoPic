@@ -147,7 +147,7 @@ private:
     void applyReadyEntry(HdrPreviewEntry entry);
     void scheduleDecode();
     void refreshCanvasLut();
-    void clearBuffers();
+    void clearBuffers(bool releaseViewportGpu = true);
     void releaseSceneGraphTextureAsync();
     void syncNativeHdrViewport();
     void destroyNativeViewport(bool emitSignal = true);

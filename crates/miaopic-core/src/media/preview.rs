@@ -16,12 +16,16 @@ use super::cache::{content_hash, content_hash_file, CacheKind, CacheStore};
 use super::decode::{self, DecodedImage};
 use super::format::{self, ImageFormat};
 use super::hdr;
+use super::mem_budget::{global_preview_budget, precheck_image_header_64k};
 use super::resize::{self, DEFAULT_PREVIEW_MAX_EDGE};
 use super::router::{color_meta, Router};
 use super::router_hdr::check_cancelled_msg;
 use super::thumb_policy::{ThumbTier, WebpThumbConfig};
+use super::tile_codecs::{decode_png_scaled_streaming_file, PngStreamOutcome};
 
 const CANCEL_MSG: &str = "高清预览解码已取消";
+/// 大图 PNG 启用条带流式 Lanczos3 降采样的最小像素门槛（4 MP，兼顾小图速度与大图极低内存）。
+const PNG_STREAM_MIN_PIXELS: u64 = 4_000_000;
 
 #[derive(Debug, Clone)]
 pub struct PreviewDirectOutcome {
@@ -36,13 +40,36 @@ pub struct PreviewDirectOutcome {
     pub cache_path: PathBuf,
 }
 
-/// 零拷贝共享像素版本的高清预览直出结果（通过 `Arc<Vec<u8>>` 与后台 WebP 落盘线程零拷贝共享像素缓冲）。
+/// 零拷贝共享像素版本的高清预览直出结果（通过 `Arc<[u8]>` 与后台 WebP 落盘线程零拷贝共享像素缓冲）。
 #[derive(Debug, Clone)]
 pub struct PreviewDirectSharedOutcome {
     pub width: u32,
     pub height: u32,
-    pub rgba: Arc<Vec<u8>>,
+    pub rgba: Arc<[u8]>,
     pub has_alpha: bool,
+    pub natural_width: u32,
+    pub natural_height: u32,
+    pub color_mode: String,
+    pub bit_depth: u8,
+    pub from_cache: bool,
+    pub premultiplied: bool,
+    pub source_hash: String,
+    pub cache_path: PathBuf,
+}
+
+/// FFI 零拷贝像素载荷：无后台异步落盘时保留可写 `Vec<u8>`，存在异步落盘共享时零拷贝移交只读 `Arc<[u8]>`。
+#[derive(Debug)]
+pub enum PreviewPixelPayload {
+    Owned(Vec<u8>),
+    Shared(Arc<[u8]>),
+}
+
+/// FFI 高清预览直出结果（消除慢格式后台缓存 26MB 克隆拷贝）。
+#[derive(Debug)]
+pub struct PreviewDirectFfiOutcome {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: PreviewPixelPayload,
     pub natural_width: u32,
     pub natural_height: u32,
     pub color_mode: String,
@@ -60,7 +87,7 @@ struct AsyncPreviewCacheJob {
     hash: String,
     width: u32,
     height: u32,
-    rgba: Arc<Vec<u8>>,
+    rgba: Arc<[u8]>,
     unpremultiply: bool,
 }
 
@@ -187,7 +214,7 @@ impl Router {
             .map(DirectResult::into_owned)
     }
 
-    /// 零拷贝 `Arc<Vec<u8>>` 共享版本的高清预览直出（不透明图与后台 WebP 落盘线程彻底零拷贝共享 26MB 像素缓冲）。
+    /// 零拷贝 `Arc<[u8]>` 共享版本的高清预览直出（不透明图与后台 WebP 落盘线程彻底零拷贝共享 26MB 像素缓冲）。
     pub fn decode_preview_direct_shared(
         &self,
         source: &Path,
@@ -197,6 +224,18 @@ impl Router {
     ) -> MiaoResult<PreviewDirectSharedOutcome> {
         self.decode_preview_direct_impl(source, known_file_hash, requested_max_edge, cancel, true)
             .map(DirectResult::into_shared)
+    }
+
+    /// 供 FFI 层使用的零拷贝预览直出：快格式直接移交可写 `Vec<u8>`，慢格式异步落盘时零拷贝共享 `Arc<[u8]>`。
+    pub fn decode_preview_direct_ffi(
+        &self,
+        source: &Path,
+        known_file_hash: Option<&str>,
+        requested_max_edge: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> MiaoResult<PreviewDirectFfiOutcome> {
+        self.decode_preview_direct_impl(source, known_file_hash, requested_max_edge, cancel, true)
+            .map(DirectResult::into_ffi)
     }
 
     fn decode_preview_direct_impl(
@@ -264,6 +303,36 @@ impl Router {
             }
         };
 
+        // 2a) 大尺寸非交错 SDR PNG：直接从文件条带流式 Lanczos3 降采样（零全文件 fs::read、零 450MB 全图缓冲、支持即时取消）
+        if fmt == ImageFormat::Png {
+            if let PngStreamOutcome::Decoded {
+                image,
+                natural_width,
+                natural_height,
+                icc,
+            } = decode_png_scaled_streaming_file(
+                source,
+                target_edge,
+                PNG_STREAM_MIN_PIXELS,
+                cancel,
+                CANCEL_MSG,
+            )? {
+                return self.finalize_direct(
+                    image,
+                    natural_width,
+                    natural_height,
+                    "RGB".to_string(),
+                    8,
+                    icc,
+                    target_edge,
+                    false,
+                    known_hash.unwrap_or("").to_string(),
+                    shared_arc,
+                    cancel,
+                );
+            }
+        }
+
         // 2b) PSD 真流式解码路径
         if fmt == ImageFormat::PsdRgb8 {
             let (source_hash, _, _) = content_hash_file(source, 0)?;
@@ -271,6 +340,10 @@ impl Router {
             if let Some(hit) = self.try_read_cached_preview(&source_hash, source, false, target_edge, cancel)? {
                 return Ok(DirectResult::from_owned(hit, shared_arc));
             }
+            let est_bytes = precheck_image_header_64k(source)
+                .map(|p| p.estimated_decode_bytes)
+                .unwrap_or(64 * 1024 * 1024);
+            let _budget = global_preview_budget().acquire_cancellable(est_bytes, cancel, CANCEL_MSG)?;
             let psd_out = super::psd::decode_file(source)?;
             return self.finalize_direct(
                 psd_out.image,
@@ -299,6 +372,12 @@ impl Router {
                 img, nat_w, nat_h, "RGB".to_string(), 8, None, target_edge, true, source_hash, shared_arc, cancel,
             );
         }
+
+        // 预检文件头估算解码峰值并向交互预览预算申请配额（并发大图自动限流，快速切图 10ms 内中断）
+        let est_bytes = precheck_image_header_64k(source)
+            .map(|p| p.estimated_decode_bytes)
+            .unwrap_or(32 * 1024 * 1024);
+        let _budget = global_preview_budget().acquire_cancellable(est_bytes, cancel, CANCEL_MSG)?;
 
         let bytes = std::fs::read(source)?;
         if bytes.is_empty() {
@@ -402,20 +481,18 @@ impl Router {
             && async_cache_queue().has_slot()
             && !self.cache().contains(CacheKind::Preview, &source_hash);
 
-        if shared_arc {
+        if shared_arc && want_async_write {
             let (w, h, has_alpha) = (decoded.width, decoded.height, decoded.has_alpha);
             resize::premultiply_rgba_inplace(&mut decoded.rgba, w, h)?;
-            let shared_rgba = Arc::new(decoded.rgba);
-            if want_async_write {
-                let _ = async_cache_queue().try_push(AsyncPreviewCacheJob {
-                    cache: self.cache().clone(),
-                    hash: source_hash.clone(),
-                    width: w,
-                    height: h,
-                    rgba: Arc::clone(&shared_rgba),
-                    unpremultiply: has_alpha,
-                });
-            }
+            let shared_rgba: Arc<[u8]> = Arc::from(decoded.rgba.into_boxed_slice());
+            let _ = async_cache_queue().try_push(AsyncPreviewCacheJob {
+                cache: self.cache().clone(),
+                hash: source_hash.clone(),
+                width: w,
+                height: h,
+                rgba: Arc::clone(&shared_rgba),
+                unpremultiply: has_alpha,
+            });
             return Ok(DirectResult::Shared(PreviewDirectSharedOutcome {
                 width: w,
                 height: h,
@@ -433,7 +510,7 @@ impl Router {
         }
 
         if want_async_write {
-            let rgba_copy = Arc::new(decoded.rgba.clone());
+            let rgba_copy: Arc<[u8]> = Arc::from(decoded.rgba.clone().into_boxed_slice());
             let _ = async_cache_queue().try_push(AsyncPreviewCacheJob {
                 cache: self.cache().clone(),
                 hash: source_hash.clone(),
@@ -537,25 +614,8 @@ enum DirectResult {
 }
 
 impl DirectResult {
-    fn from_owned(out: PreviewDirectOutcome, shared_arc: bool) -> Self {
-        if shared_arc {
-            Self::Shared(PreviewDirectSharedOutcome {
-                width: out.decoded.width,
-                height: out.decoded.height,
-                rgba: Arc::new(out.decoded.rgba),
-                has_alpha: out.decoded.has_alpha,
-                natural_width: out.natural_width,
-                natural_height: out.natural_height,
-                color_mode: out.color_mode,
-                bit_depth: out.bit_depth,
-                from_cache: out.from_cache,
-                premultiplied: out.premultiplied,
-                source_hash: out.source_hash,
-                cache_path: out.cache_path,
-            })
-        } else {
-            Self::Owned(out)
-        }
+    fn from_owned(out: PreviewDirectOutcome, _shared_arc: bool) -> Self {
+        Self::Owned(out)
     }
 
     fn into_owned(self) -> PreviewDirectOutcome {
@@ -565,7 +625,7 @@ impl DirectResult {
                 decoded: DecodedImage {
                     width: s.width,
                     height: s.height,
-                    rgba: Arc::try_unwrap(s.rgba).unwrap_or_else(|a| (*a).clone()),
+                    rgba: s.rgba.to_vec(),
                     has_alpha: s.has_alpha,
                 },
                 natural_width: s.natural_width,
@@ -586,7 +646,7 @@ impl DirectResult {
             Self::Owned(o) => PreviewDirectSharedOutcome {
                 width: o.decoded.width,
                 height: o.decoded.height,
-                rgba: Arc::new(o.decoded.rgba),
+                rgba: Arc::from(o.decoded.rgba.into_boxed_slice()),
                 has_alpha: o.decoded.has_alpha,
                 natural_width: o.natural_width,
                 natural_height: o.natural_height,
@@ -596,6 +656,37 @@ impl DirectResult {
                 premultiplied: o.premultiplied,
                 source_hash: o.source_hash,
                 cache_path: o.cache_path,
+            },
+        }
+    }
+
+    fn into_ffi(self) -> PreviewDirectFfiOutcome {
+        match self {
+            Self::Owned(o) => PreviewDirectFfiOutcome {
+                width: o.decoded.width,
+                height: o.decoded.height,
+                pixels: PreviewPixelPayload::Owned(o.decoded.rgba),
+                natural_width: o.natural_width,
+                natural_height: o.natural_height,
+                color_mode: o.color_mode,
+                bit_depth: o.bit_depth,
+                from_cache: o.from_cache,
+                premultiplied: o.premultiplied,
+                source_hash: o.source_hash,
+                cache_path: o.cache_path,
+            },
+            Self::Shared(s) => PreviewDirectFfiOutcome {
+                width: s.width,
+                height: s.height,
+                pixels: PreviewPixelPayload::Shared(s.rgba),
+                natural_width: s.natural_width,
+                natural_height: s.natural_height,
+                color_mode: s.color_mode,
+                bit_depth: s.bit_depth,
+                from_cache: s.from_cache,
+                premultiplied: s.premultiplied,
+                source_hash: s.source_hash,
+                cache_path: s.cache_path,
             },
         }
     }
@@ -746,5 +837,77 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(router.cache().contains(CacheKind::Preview, &out.source_hash));
+    }
+
+    #[test]
+    fn streaming_png_downscale_matches_color_alpha_and_blake3_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("gradient_alpha.png");
+        let (w, h) = (320u32, 240u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let o = ((y * w + x) * 4) as usize;
+                // 左半纯透明红脏数据 + 右半不透明蓝，验证预乘缩放无暗/红边渗色
+                if x < w / 2 {
+                    rgba[o] = 255;
+                    rgba[o + 1] = 0;
+                    rgba[o + 2] = 0;
+                    rgba[o + 3] = 0;
+                } else {
+                    rgba[o] = 40;
+                    rgba[o + 1] = 160;
+                    rgba[o + 2] = 220;
+                    rgba[o + 3] = 255;
+                }
+            }
+        }
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&rgba).unwrap();
+        }
+        std::fs::write(&src, &png_bytes).unwrap();
+        let expected_hash = content_hash(&png_bytes);
+
+        let (img, nw, nh, icc, got_hash) =
+            super::super::tile_codecs::decode_png_scaled_streaming_file_with_hash(
+                &src,
+                160,
+                1_000,
+                None,
+                CANCEL_MSG,
+            )
+            .expect("流式 PNG 降采样应成功")
+            .expect("应走流式降采样快路径");
+
+        assert_eq!((nw, nh), (w, h));
+        assert_eq!((img.width, img.height), (160, 120));
+        assert!(icc.is_none());
+        assert_eq!(got_hash, expected_hash, "流式 BLAKE3 哈希必须与整文件哈希严格一致");
+
+        // 左侧透明区域应严格保持全透明
+        let left_o = (60 * 160 + 20) * 4;
+        assert_eq!(img.rgba[left_o + 3], 0);
+        // 右侧纯色区域色彩精准
+        let right_o = (60 * 160 + 130) * 4;
+        assert!((i16::from(img.rgba[right_o]) - 40).abs() <= 2);
+        assert!((i16::from(img.rgba[right_o + 1]) - 160).abs() <= 2);
+        assert!((i16::from(img.rgba[right_o + 2]) - 220).abs() <= 2);
+        assert_eq!(img.rgba[right_o + 3], 255);
+        // 交界处半透明像素绝不能渗入左侧透明区的脏红 (R > 80)
+        for dx in 76..84 {
+            let edge_o = (60 * 160 + dx) * 4;
+            if img.rgba[edge_o + 3] > 0 {
+                assert!(
+                    img.rgba[edge_o] <= 60,
+                    "交界像素 dx={dx} 不应渗入透明区脏红：rgba={:?}",
+                    &img.rgba[edge_o..edge_o + 4]
+                );
+            }
+        }
     }
 }

@@ -6,6 +6,7 @@
 #include <QSet>
 #include <QSize>
 #include <QString>
+#include <QTimer>
 #include <QtQml/qqmlregistration.h>
 
 #include <atomic>
@@ -15,6 +16,8 @@
 #include <unordered_map>
 
 namespace miaopic {
+
+struct TiledGpuState;
 
 /// Lightbox 超大图（单边 `> 8192 px` 或 `> 64MP`）视口虚拟瓦片渲染图元。
 ///
@@ -83,10 +86,12 @@ private:
     };
 
     void startOverviewLoad();
+    void scheduleVisibleTilesDeferred();
     void scheduleVisibleTiles();
     void evictAllHighResTiles();
     void cancelAllInFlight();
     void clearAllData(bool clearRustSession);
+    void releaseSceneGraphTextureAsync();
     void evictLruIfNeeded(const QSet<uint64_t>& pinnedKeys);
 
     QString m_sourcePath;
@@ -110,9 +115,12 @@ private:
     std::unordered_map<uint64_t, TileEntry> m_tiles;
     QSet<uint64_t> m_visibleTileKeys;
     size_t m_vramBytes = 0;
-    QSet<uint64_t> m_inFlightTiles;
+    std::unordered_map<uint64_t, uint64_t> m_inFlightTiles;
     QSet<uint64_t> m_activeTaskIds;
+    bool m_schedulePending = false;
     std::shared_ptr<std::atomic_bool> m_cancelToken;
+    std::weak_ptr<TiledGpuState> m_liveGpuState;
+    QTimer m_sessionIdleTimer;
 };
 
 }  // namespace miaopic

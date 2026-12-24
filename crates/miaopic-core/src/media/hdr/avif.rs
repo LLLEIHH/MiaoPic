@@ -10,6 +10,7 @@ use rayon::prelude::*;
 
 use crate::error::{MiaoError, MiaoResult};
 use crate::media::decode::{validate_decode_dims, DecodedImage};
+use crate::media::resize::fit_dimensions;
 
 use super::isobmff::{self, IsobmffProbe};
 use super::math::{
@@ -17,7 +18,9 @@ use super::math::{
     soft_gamut_compress, srgb_u8_to_f16_bits_lut, u8_to_f16_bits_lut, write_f16_rgba, Cicp,
     ColorPrimaries, TransferFunction, MAT3_IDENTITY,
 };
-use super::{HdrKind, HdrLinearImage, LinearColorSpace, ToneMapOperator};
+use super::{
+    resize_linear_f32_strips_to_rgba16f, HdrKind, HdrLinearImage, LinearColorSpace, ToneMapOperator,
+};
 
 enum DecodedAvifPixels {
     Rgba8 {
@@ -39,6 +42,12 @@ enum DecodedAvifPixels {
 /// 纯 Rust 解码 AVIF 为线性 scRGB `RGBA16F`（仅对真 PQ/HLG/Linear HDR 执行线性管线；
 /// 无真 HDR 传输曲线的 SDR 基图或未解增益图返回 `Ok(None)` 走 SDR + 广色域 ICC 路径，避免 BT.2390 误压高光）。
 pub fn decode_avif_hdr(bytes: &[u8]) -> MiaoResult<Option<HdrLinearImage>> {
+    decode_avif_hdr_scaled(bytes, 0)
+}
+
+/// 带目标边长直出缩放的 AVIF HDR 解码：当原图大于 `max_edge` 时跳过全尺寸 `RGBA16` 与全尺寸 `RGBA16F`
+/// 中间拷贝，直接从 `rav1d` 输出线性化至 `F32x4` 并 SIMD Lanczos3 缩放后打包目标 `RGBA16F`，峰值内存骤降 ~130MB。
+pub fn decode_avif_hdr_scaled(bytes: &[u8], max_edge: u32) -> MiaoResult<Option<HdrLinearImage>> {
     let probe = isobmff::probe_isobmff(bytes);
     if probe.width > 0 && probe.height > 0 {
         validate_decode_dims(probe.width, probe.height, "AVIF")?;
@@ -47,8 +56,27 @@ pub fn decode_avif_hdr(bytes: &[u8]) -> MiaoResult<Option<HdrLinearImage>> {
     if !cicp.is_hdr() {
         return Ok(None);
     }
-    let raw = decode_avif_pixels(bytes, /*prefer_16bit=*/ true)?;
 
+    let kind = HdrKind::from_transfer(cicp.transfer);
+    let max_nits = if probe.max_nits > 203.0 { probe.max_nits } else { 1000.0 };
+    let profile_label = format!("AVIF ({})", cicp.profile_label());
+
+    if let Ok(image) = AvifDecoder::from_avif(bytes).and_then(|d| d.to_image()) {
+        let (w, h, rgba16f, detected_bit_depth) =
+            convert_rav1d_hdr_directly(image, &probe, cicp, max_edge)?;
+        return Ok(Some(HdrLinearImage {
+            width: w,
+            height: h,
+            kind,
+            color_space: LinearColorSpace::ScRgb,
+            rgba16f,
+            bit_depth: detected_bit_depth,
+            max_nits,
+            profile_label,
+        }));
+    }
+
+    let raw = decode_avif_pixels(bytes, /*prefer_16bit=*/ true)?;
     let (width, height, rgba16f, detected_bit_depth) = match raw {
         DecodedAvifPixels::Rgba16 { width, height, pixels, oriented, .. } => {
             let (w, h, px) = maybe_transform_rgba16(pixels, width, height, &probe, oriented);
@@ -62,11 +90,7 @@ pub fn decode_avif_hdr(bytes: &[u8]) -> MiaoResult<Option<HdrLinearImage>> {
         }
     };
 
-    let kind = HdrKind::from_transfer(cicp.transfer);
-    let max_nits = if probe.max_nits > 203.0 { probe.max_nits } else { 1000.0 };
-    let profile_label = format!("AVIF ({})", cicp.profile_label());
-
-    Ok(Some(HdrLinearImage {
+    let img = HdrLinearImage {
         width,
         height,
         kind,
@@ -75,7 +99,210 @@ pub fn decode_avif_hdr(bytes: &[u8]) -> MiaoResult<Option<HdrLinearImage>> {
         bit_depth: detected_bit_depth,
         max_nits,
         profile_label,
-    }))
+    };
+    if max_edge > 0 {
+        img.into_resized_max_edge(max_edge).map(Some)
+    } else {
+        Ok(Some(img))
+    }
+}
+
+/// 直接消费 `rav1d` 连续缓冲完成线性 scRGB 转换与可选降采样（零中间 `Vec<u16>` RGBA / 全尺寸 `RGBA16F` 拷贝）。
+fn convert_rav1d_hdr_directly(
+    image: AvifImage,
+    probe: &IsobmffProbe,
+    cicp: Cicp,
+    max_edge: u32,
+) -> MiaoResult<(u32, u32, Vec<u16>, u8)> {
+    let mat = primaries_to_rec709_matrix(cicp.primaries);
+    let need_mat = mat != MAT3_IDENTITY;
+    let pq_lut = (cicp.transfer == TransferFunction::Pq).then(pq_u16_to_scrgb_lut);
+    let map_u16_rgb = |r: u16, g: u16, b: u16| -> [f32; 3] {
+        let lin = if let Some(lut) = pq_lut {
+            [lut[r as usize], lut[g as usize], lut[b as usize]]
+        } else {
+            let norm = [f32::from(r) / 65535.0, f32::from(g) / 65535.0, f32::from(b) / 65535.0];
+            linearize_transfer(norm, cicp.transfer, cicp.primaries)
+        };
+        if need_mat { mul_mat3(&mat, lin) } else { lin }
+    };
+    let map_u8_rgb = |r: u8, g: u8, b: u8| -> [f32; 3] {
+        let lin = if let Some(lut) = pq_lut {
+            [
+                lut[(u16::from(r) * 257) as usize],
+                lut[(u16::from(g) * 257) as usize],
+                lut[(u16::from(b) * 257) as usize],
+            ]
+        } else {
+            let norm = [f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0];
+            linearize_transfer(norm, cicp.transfer, cicp.primaries)
+        };
+        if need_mat { mul_mat3(&mat, lin) } else { lin }
+    };
+
+    const CHUNK_PX: usize = 4096;
+
+    macro_rules! finish_direct {
+        ($w:expr, $h:expr, $has_alpha:expr, $bit_depth:expr, $len:expr, $fill_f32:expr, $fill_f16:expr) => {{
+            let (tw, th) = fit_dimensions($w, $h, max_edge);
+            let needs_resize = max_edge > 0 && (tw != $w || th != $h);
+            if needs_resize {
+                let w_u = $w as usize;
+                let resized = resize_linear_f32_strips_to_rgba16f(
+                    $w,
+                    $h,
+                    tw,
+                    th,
+                    $has_alpha,
+                    |sy: usize, dst_row: &mut [f32]| {
+                        let row_base = sy * w_u;
+                        for (x, dpx) in dst_row.chunks_exact_mut(4).enumerate() {
+                            $fill_f32(row_base + x, dpx);
+                        }
+                    },
+                )?;
+                (tw, th, resized, $bit_depth)
+            } else {
+                let mut f16_buf = vec![0u16; $len * 4];
+                f16_buf.par_chunks_mut(CHUNK_PX * 4).enumerate().for_each(|(ci, dst)| {
+                    let base = ci * CHUNK_PX;
+                    for (li, dpx) in dst.chunks_exact_mut(4).enumerate() {
+                        $fill_f16(base + li, dpx);
+                    }
+                });
+                ($w, $h, f16_buf, $bit_depth)
+            }
+        }};
+    }
+
+    let bd16 = if probe.bit_depth >= 10 { probe.bit_depth } else { 10 };
+    let bd8 = if probe.bit_depth > 0 { probe.bit_depth } else { 8 };
+
+    // 各分支结束立刻释放 `rav1d` 原图缓冲 `buf`，避免旋转镜像阶段与原图共存
+    let (out_w, out_h, out_f16, detected_bd) = match image {
+        AvifImage::Rgb16(img) => {
+            let (buf, w_sz, h_sz) = img.into_contiguous_buf();
+            let (w, h) = validate_usize_dims(w_sz, h_sz)?;
+            let n = (w as usize) * (h as usize);
+            let slice = &buf[..n];
+            finish_direct!(
+                w, h, false, bd16, n,
+                |i: usize, d: &mut [f32]| {
+                    let p = slice[i];
+                    let m = map_u16_rgb(p.r, p.g, p.b);
+                    d[0] = m[0]; d[1] = m[1]; d[2] = m[2]; d[3] = 1.0;
+                },
+                |i: usize, d: &mut [u16]| {
+                    let p = slice[i];
+                    write_f16_rgba(d, map_u16_rgb(p.r, p.g, p.b), 1.0);
+                }
+            )
+        }
+        AvifImage::Rgba16(img) => {
+            let (buf, w_sz, h_sz) = img.into_contiguous_buf();
+            let (w, h) = validate_usize_dims(w_sz, h_sz)?;
+            let n = (w as usize) * (h as usize);
+            let slice = &buf[..n];
+            let has_alpha = slice.iter().any(|p| p.a < u16::MAX);
+            finish_direct!(
+                w, h, has_alpha, bd16, n,
+                |i: usize, d: &mut [f32]| {
+                    let p = slice[i];
+                    let m = map_u16_rgb(p.r, p.g, p.b);
+                    let a = f32::from(p.a) / 65535.0;
+                    if has_alpha {
+                        d[0] = m[0] * a; d[1] = m[1] * a; d[2] = m[2] * a; d[3] = a;
+                    } else {
+                        d[0] = m[0]; d[1] = m[1]; d[2] = m[2]; d[3] = 1.0;
+                    }
+                },
+                |i: usize, d: &mut [u16]| {
+                    let p = slice[i];
+                    write_f16_rgba(d, map_u16_rgb(p.r, p.g, p.b), f32::from(p.a) / 65535.0);
+                }
+            )
+        }
+        AvifImage::Gray16(img) => {
+            let (buf, w_sz, h_sz) = img.into_contiguous_buf();
+            let (w, h) = validate_usize_dims(w_sz, h_sz)?;
+            let n = (w as usize) * (h as usize);
+            let slice = &buf[..n];
+            finish_direct!(
+                w, h, false, bd16, n,
+                |i: usize, d: &mut [f32]| {
+                    let g = *slice[i];
+                    let m = map_u16_rgb(g, g, g);
+                    d[0] = m[0]; d[1] = m[1]; d[2] = m[2]; d[3] = 1.0;
+                },
+                |i: usize, d: &mut [u16]| {
+                    let g = *slice[i];
+                    write_f16_rgba(d, map_u16_rgb(g, g, g), 1.0);
+                }
+            )
+        }
+        AvifImage::Rgb8(img) => {
+            let (buf, w_sz, h_sz) = img.into_contiguous_buf();
+            let (w, h) = validate_usize_dims(w_sz, h_sz)?;
+            let n = (w as usize) * (h as usize);
+            let slice = &buf[..n];
+            finish_direct!(
+                w, h, false, bd8, n,
+                |i: usize, d: &mut [f32]| {
+                    let p = slice[i];
+                    let m = map_u8_rgb(p.r, p.g, p.b);
+                    d[0] = m[0]; d[1] = m[1]; d[2] = m[2]; d[3] = 1.0;
+                },
+                |i: usize, d: &mut [u16]| {
+                    let p = slice[i];
+                    write_f16_rgba(d, map_u8_rgb(p.r, p.g, p.b), 1.0);
+                }
+            )
+        }
+        AvifImage::Rgba8(img) => {
+            let (buf, w_sz, h_sz) = img.into_contiguous_buf();
+            let (w, h) = validate_usize_dims(w_sz, h_sz)?;
+            let n = (w as usize) * (h as usize);
+            let slice = &buf[..n];
+            let has_alpha = slice.iter().any(|p| p.a < 255);
+            finish_direct!(
+                w, h, has_alpha, bd8, n,
+                |i: usize, d: &mut [f32]| {
+                    let p = slice[i];
+                    let m = map_u8_rgb(p.r, p.g, p.b);
+                    let a = f32::from(p.a) / 255.0;
+                    if has_alpha {
+                        d[0] = m[0] * a; d[1] = m[1] * a; d[2] = m[2] * a; d[3] = a;
+                    } else {
+                        d[0] = m[0]; d[1] = m[1]; d[2] = m[2]; d[3] = 1.0;
+                    }
+                },
+                |i: usize, d: &mut [u16]| {
+                    let p = slice[i];
+                    write_f16_rgba(d, map_u8_rgb(p.r, p.g, p.b), f32::from(p.a) / 255.0);
+                }
+            )
+        }
+        AvifImage::Gray8(img) => {
+            let (buf, w_sz, h_sz) = img.into_contiguous_buf();
+            let (w, h) = validate_usize_dims(w_sz, h_sz)?;
+            let n = (w as usize) * (h as usize);
+            let slice = &buf[..n];
+            finish_direct!(
+                w, h, false, bd8, n,
+                |i: usize, d: &mut [f32]| {
+                    let g = *slice[i];
+                    let m = map_u8_rgb(g, g, g);
+                    d[0] = m[0]; d[1] = m[1]; d[2] = m[2]; d[3] = 1.0;
+                },
+                |i: usize, d: &mut [u16]| {
+                    let g = *slice[i];
+                    write_f16_rgba(d, map_u8_rgb(g, g, g), 1.0);
+                }
+            )
+        }
+    };
+    let (fw, fh, final_f16) = maybe_transform_rgba16(out_f16, out_w, out_h, probe, false);
+    Ok((fw, fh, final_f16, detected_bd))
 }
 
 /// 纯 Rust 解码 AVIF 为 8-bit sRGB `DecodedImage`（含自然尺寸与延迟 ICC；HDR 自动色调映射）。

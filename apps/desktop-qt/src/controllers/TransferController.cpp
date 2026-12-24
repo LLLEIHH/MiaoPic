@@ -27,6 +27,7 @@
 #endif
 
 #include "controllers/AppShellController.h"
+#include "controllers/ColorController.h"
 #include "controllers/LibraryController.h"
 #include "providers/MediaImageProvider.h"
 #include "providers/MediaRegistry.h"
@@ -118,7 +119,7 @@ TransferController::TransferController(QObject* parent)
 
 void TransferController::scheduleLightboxCacheTrim() {
     cancelPendingPreloads();
-    m_lightboxTrimTimer.start();
+    m_lightboxTrimTimer.start(5000);
 }
 
 TransferController::~TransferController() {
@@ -364,7 +365,21 @@ bool TransferController::revealInExplorer(const QString& assetId) {
 }
 
 void TransferController::preloadPreviewNeighbors(const QStringList& assetIds) {
-    m_lightboxTrimTimer.stop();
+    enqueuePreloads(assetIds, true);
+}
+
+void TransferController::preloadGallerySelection(const QString& assetId) {
+    if (assetId.isEmpty()) return;
+    enqueuePreloads({assetId}, false);
+}
+
+void TransferController::enqueuePreloads(const QStringList& assetIds, bool keepLightboxCacheAlive) {
+    if (keepLightboxCacheAlive) {
+        m_lightboxTrimTimer.stop();
+    } else if (!m_lightboxTrimTimer.isActive()) {
+        // 画廊仅单击选中但未打开灯箱：15 秒后自动清空预览 LRU，避免 64–96MB 预览缓存常驻泄漏
+        m_lightboxTrimTimer.start(15'000);
+    }
     if (m_registry == nullptr || m_registry->cacheRoot().isEmpty()) return;
     const uint64_t nextGen = m_preloadGen->fetch_add(1, std::memory_order_relaxed) + 1;
     cancelPendingPreloads();
@@ -373,6 +388,9 @@ void TransferController::preloadPreviewNeighbors(const QStringList& assetIds) {
     const QString cacheRoot = m_registry->cacheRoot();
     QPointer<TransferController> self(this);
     auto genRef = m_preloadGen;
+    const bool softProofEnabled =
+        (ColorController::singletonSlot() != nullptr &&
+         ColorController::singletonSlot()->softProofEnabled());
 
     auto notifyDone = [self, genRef, nextGen](const QString& assetId, bool ok) {
         if (!genRef || genRef->load(std::memory_order_relaxed) != nextGen) return;
@@ -383,10 +401,37 @@ void TransferController::preloadPreviewNeighbors(const QStringList& assetIds) {
         QString absPath;
         QString extLower;
         if (!resolveOnlinePath(id, &absPath, &extLower, nullptr, nullptr, false)) continue;
-        bool useHdr = isRawExtension(extLower);
-        if (!useHdr && m_libraryCtrl != nullptr) {
-            useHdr = m_libraryCtrl->assetById(id).value(QStringLiteral("isHdr")).toBool();
+
+        bool isOversized = false;
+        bool useHdr = isRawExtension(extLower) || softProofEnabled;
+        if (m_libraryCtrl != nullptr) {
+            const QVariantMap meta = m_libraryCtrl->assetById(id);
+            const int natW = meta.value(QStringLiteral("naturalWidth")).toInt();
+            const int natH = meta.value(QStringLiteral("naturalHeight")).toInt();
+            if (natW > 8192 || natH > 8192 ||
+                static_cast<int64_t>(natW) * static_cast<int64_t>(natH) > 64'000'000LL) {
+                isOversized = true;
+            }
+            if (!useHdr && !meta.isEmpty()) {
+                const QString hdrType = meta.value(QStringLiteral("hdrType")).toString();
+                const QString colorMode =
+                    meta.value(QStringLiteral("colorMode")).toString().toUpper();
+                const int bitDepth = meta.value(QStringLiteral("bitDepth"), 8).toInt();
+                const QString iccLower =
+                    meta.value(QStringLiteral("iccProfile")).toString().toLower();
+                const QString colorBadge = meta.value(QStringLiteral("colorBadge")).toString();
+                const bool isHdr = meta.value(QStringLiteral("isHdr")).toBool() ||
+                                   (!hdrType.isEmpty() && hdrType != QStringLiteral("none"));
+                const bool hasWideIcc = !iccLower.isEmpty() &&
+                                        !iccLower.contains(QStringLiteral("srgb")) &&
+                                        iccLower != QStringLiteral("grayscale");
+                useHdr = isHdr || !colorBadge.isEmpty() || colorMode == QStringLiteral("CMYK") ||
+                         bitDepth > 8 || hasWideIcc;
+            }
         }
+
+        // 超大图（>8192px 或 >64MP）在灯箱走 TiledImageItem 虚拟瓦片管线，严禁误预解码进 SDR/HDR 预览池
+        if (isOversized) continue;
 
         if (useHdr) {
             const QString hdrKey = MediaRegistry::hdrCacheKey(absPath, 2560, false);

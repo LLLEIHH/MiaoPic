@@ -19,6 +19,7 @@ use crate::error::{MiaoError, MiaoResult};
 
 use super::decode::{self, DecodedImage};
 use super::format::{self, ImageFormat};
+use super::mem_budget::global_preview_budget;
 use super::psd;
 use super::resize;
 use super::router_hdr::check_cancelled_msg;
@@ -187,9 +188,28 @@ pub fn decode_overview_file(
         let p = psd::decode_file_for_thumb(path, target)?;
         (p.image, p.info.width, p.info.height, None)
     } else {
+        let est_bytes = (nw as usize)
+            .saturating_mul(nh as usize)
+            .saturating_mul(4)
+            .max(16 * 1024 * 1024);
+        let _budget = global_preview_budget().acquire_cancellable(est_bytes, cancel, CANCEL_MSG)?;
         let bytes = fs::read(path)?;
         check_cancelled_msg(cancel, CANCEL_MSG)?;
-        decode_oversized_overview_bytes(fmt, &bytes, target)?
+        let (raw, rnw, rnh, ch, ricc) = match fmt {
+            ImageFormat::Jpeg => decode_jpeg_large_raw(&bytes, cancel)?,
+            ImageFormat::Tiff => decode_tiff_large_raw(&bytes, cancel)?,
+            ImageFormat::WebP => decode_webp_large_raw(&bytes, cancel)?,
+            _ => {
+                return Err(MiaoError::DecodeFailed(format!(
+                    "格式 .{} 暂不支持超限虚拟瓦片降采样",
+                    fmt.ext()
+                )));
+            }
+        };
+        drop(bytes);
+        let down = box_downsample_interleaved(&raw, rnw, rnh, ch, target)?;
+        drop(raw);
+        (down, rnw, rnh, ricc)
     };
 
     check_cancelled_msg(cancel, CANCEL_MSG)?;
@@ -270,6 +290,7 @@ pub fn decode_tile_file(
             hit
         } else {
             check_cancelled_msg(cancel, CANCEL_MSG)?;
+            let _budget = global_preview_budget().acquire_cancellable(est_min, cancel, CANCEL_MSG)?;
             let loaded = Arc::new(load_tile_session(path, fmt, mtime_ns, file_len, cancel)?);
             *tile_session_cache().lock() = Some(Arc::clone(&loaded));
             loaded

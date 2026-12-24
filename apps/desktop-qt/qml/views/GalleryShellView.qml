@@ -36,6 +36,7 @@ Item {
     property string selectedCardDims: "—"
     property string selectedCardFormat: "—"
     property int ctrlWheelFallbackAccum: 0
+    property bool suppressNextSelectionPredecode: false
 
     readonly property bool hasSubfolders: LibraryController.currentSubfolderCount > 0
     readonly property real baseTopPadding: galleryRoot.topSafeInset + (topBanners.visible ? (topBanners.implicitHeight + 8) : 0)
@@ -57,6 +58,12 @@ Item {
     function clearSelection(): void { viewport.clearSelection() }
     function selectAll(): void { viewport.selectAll() }
     function scrollToAndSelectIndex(idx: int): void { viewport.scrollToIndex(idx) }
+    function scrollToAndSelectIndexSilent(idx: int): void {
+        galleryRoot.suppressNextSelectionPredecode = true
+        selectionPredecodeTimer.stop()
+        viewport.scrollToIndex(idx)
+        galleryRoot.suppressNextSelectionPredecode = false
+    }
     function openExportDialog(ids: var): void { assetCtxMenu.openExportPicker(ids) }
 
     function cardMediaRectIn(idx: int, targetItem: Item): var {
@@ -113,8 +120,13 @@ Item {
         }
         if (ids.length === 1) OrganizeController.loadAssetDetail(ids[0])
         else OrganizeController.clearAssetDetail()
-        selectionPredecodeTimer.targetAssetId = ids[0]
-        selectionPredecodeTimer.restart()
+        if (galleryRoot.suppressNextSelectionPredecode) {
+            galleryRoot.suppressNextSelectionPredecode = false
+            selectionPredecodeTimer.stop()
+        } else {
+            selectionPredecodeTimer.targetAssetId = ids[0]
+            selectionPredecodeTimer.restart()
+        }
     }
 
     function triggerLayout(immediate: bool): void {
@@ -227,7 +239,7 @@ Item {
         id: selectionPredecodeTimer
         property string targetAssetId: ""
         interval: 45; repeat: false
-        onTriggered: if (targetAssetId.length > 0) TransferController.preloadPreviewNeighbors([targetAssetId])
+        onTriggered: if (targetAssetId.length > 0 && !galleryRoot.galleryPaused) TransferController.preloadGallerySelection(targetAssetId)
     }
 
     Component {

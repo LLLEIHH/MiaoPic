@@ -1,8 +1,13 @@
 //! 超大图流式/大尺寸解码辅助（逐行流式 PNG 鸟瞰/切片、大图 JPEG/TIFF/WebP 原样读取与盒式降采样）。
 
-use std::io::{BufRead, Seek};
+use std::f64::consts::PI;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Seek};
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
+use fast_image_resize::images::Image as FirImage;
+use fast_image_resize::{MulDiv, PixelType};
 use rayon::prelude::*;
 use tiff::decoder::DecodingResult;
 use tiff::ColorType as TiffColorType;
@@ -20,13 +25,475 @@ use super::decode_color::{
     split_interleaved_alpha,
 };
 use super::format::ImageFormat;
-use super::resize::fit_dimensions;
+use super::resize::{fit_dimensions, reset_tls_resizer_buffers, resize_rgba_strip_horizontal};
 use super::router_hdr::check_cancelled_msg;
 use super::tile_engine::{
     validate_tile_source_dims, MAX_TILE_SOURCE_DIM, SESSION_CACHE_MAX_BYTES,
 };
 
 const CANCEL_MSG: &str = "虚拟瓦片解码已取消";
+
+/// 流式 PNG 高质量 Lanczos3 降采样结果（非交错且尺寸超过阈值时直接产出目标分辨率，避免数百 MB 全图缓冲）。
+pub(crate) enum PngStreamOutcome {
+    Decoded {
+        image: DecodedImage,
+        natural_width: u32,
+        natural_height: u32,
+        icc: Option<Vec<u8>>,
+    },
+    FallbackFullDecode,
+}
+
+/// 边读盘边计算 BLAKE3 内容哈希的流式包装器（零全文件 `fs::read` 内存拷贝）。
+struct HashingBufReader<R: Read + Seek> {
+    inner: BufReader<R>,
+    hasher: blake3::Hasher,
+    bytes_read: u64,
+    buf_pos: usize,
+    buf_len: usize,
+    buf: Vec<u8>,
+    saw_seek: bool,
+}
+
+impl<R: Read + Seek> HashingBufReader<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            inner: BufReader::with_capacity(64 * 1024, reader),
+            hasher: blake3::Hasher::new(),
+            bytes_read: 0,
+            buf_pos: 0,
+            buf_len: 0,
+            buf: vec![0u8; 64 * 1024],
+            saw_seek: false,
+        }
+    }
+
+    fn finish_hash(mut self) -> io::Result<Option<(String, u64)>> {
+        if self.saw_seek {
+            return Ok(None);
+        }
+        let mut sink = [0u8; 32 * 1024];
+        loop {
+            let n = self.read(&mut sink)?;
+            if n == 0 {
+                break;
+            }
+        }
+        Ok(Some((self.hasher.finalize().to_hex().to_string(), self.bytes_read)))
+    }
+}
+
+impl<R: Read + Seek> Read for HashingBufReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let avail = self.fill_buf()?;
+        let n = avail.len().min(out.len());
+        out[..n].copy_from_slice(&avail[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl<R: Read + Seek> BufRead for HashingBufReader<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.buf_pos >= self.buf_len {
+            let n = self.inner.read(&mut self.buf)?;
+            if n > 0 && !self.saw_seek {
+                self.hasher.update(&self.buf[..n]);
+                self.bytes_read = self.bytes_read.saturating_add(n as u64);
+            }
+            self.buf_pos = 0;
+            self.buf_len = n;
+        }
+        Ok(&self.buf[self.buf_pos..self.buf_len])
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.buf_pos = (self.buf_pos + amt).min(self.buf_len);
+    }
+}
+
+impl<R: Read + Seek> Seek for HashingBufReader<R> {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        let unread = (self.buf_len - self.buf_pos) as i64;
+        if let io::SeekFrom::Current(0) = pos {
+            let cur = self.inner.stream_position()?;
+            return Ok(cur.saturating_sub(unread as u64));
+        }
+        self.saw_seek = true;
+        if unread > 0 {
+            self.inner.seek(io::SeekFrom::Current(-unread))?;
+        }
+        self.buf_pos = 0;
+        self.buf_len = 0;
+        self.inner.seek(pos)
+    }
+}
+
+#[inline]
+fn lanczos3_weight(x: f64) -> f64 {
+    let ax = x.abs();
+    if ax < 1e-9 {
+        1.0
+    } else if ax >= 3.0 {
+        0.0
+    } else {
+        let px = PI * ax;
+        (px.sin() / px) * ((px / 3.0).sin() / (px / 3.0))
+    }
+}
+
+pub(crate) struct VerticalLanczosTable {
+    pub(crate) y_start: Vec<usize>,
+    pub(crate) y_end: Vec<usize>,
+    pub(crate) weight_offsets: Vec<usize>,
+    pub(crate) weights: Vec<f32>,
+    pub(crate) ring_len: usize,
+}
+
+impl VerticalLanczosTable {
+    pub(crate) fn build(src_h: usize, dst_h: usize) -> Self {
+        let mut y_start = Vec::with_capacity(dst_h);
+        let mut y_end = Vec::with_capacity(dst_h);
+        let mut weight_offsets = Vec::with_capacity(dst_h);
+        let mut weights = Vec::new();
+
+        if src_h == dst_h {
+            for dy in 0..dst_h {
+                y_start.push(dy);
+                y_end.push(dy);
+                weight_offsets.push(dy);
+                weights.push(1.0f32);
+            }
+            return Self { y_start, y_end, weight_offsets, weights, ring_len: 1 };
+        }
+
+        let scale = (dst_h as f64) / (src_h as f64);
+        let filter_scale = scale.min(1.0);
+        let support = 3.0 / filter_scale;
+        let max_y = src_h.saturating_sub(1);
+
+        for dy in 0..dst_h {
+            let center = (dy as f64 + 0.5) / scale - 0.5;
+            let sy0 = (center - support).floor().max(0.0) as usize;
+            let sy1 = ((center + support).ceil().max(0.0) as usize).min(max_y).max(sy0);
+            let off = weights.len();
+            let mut sum = 0.0f64;
+            for sy in sy0..=sy1 {
+                let w = lanczos3_weight((sy as f64 - center) * filter_scale);
+                weights.push(w as f32);
+                sum += w;
+            }
+            if sum.abs() > 1e-12 {
+                let inv = (1.0 / sum) as f32;
+                for w in &mut weights[off..] {
+                    *w *= inv;
+                }
+            } else if let Some(first) = weights.get_mut(off) {
+                *first = 1.0;
+            }
+            y_start.push(sy0);
+            y_end.push(sy1);
+            weight_offsets.push(off);
+        }
+
+        // 计算任意源行 y 同时活跃的最大目标行数（严格保证 `dy % ring_len` 零冲突）
+        let mut max_active = 1usize;
+        let (mut lo, mut hi) = (0usize, 0usize);
+        for sy in 0..src_h {
+            while hi < dst_h && y_start[hi] <= sy {
+                hi += 1;
+            }
+            while lo < hi && y_end[lo] < sy {
+                lo += 1;
+            }
+            max_active = max_active.max(hi - lo);
+        }
+
+        Self { y_start, y_end, weight_offsets, weights, ring_len: max_active.max(1) }
+    }
+}
+
+fn unpack_png_full_row_rgba(ct: png::ColorType, src: &[u8], w: usize, dst: &mut [u8]) {
+    match ct {
+        png::ColorType::Rgba => {
+            let n = dst.len().min(src.len());
+            dst[..n].copy_from_slice(&src[..n]);
+        }
+        png::ColorType::Rgb => {
+            for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(3)).take(w) {
+                d[0] = s[0];
+                d[1] = s[1];
+                d[2] = s[2];
+                d[3] = 255;
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(2)).take(w) {
+                d[0] = s[0];
+                d[1] = s[0];
+                d[2] = s[0];
+                d[3] = s[1];
+            }
+        }
+        _ => {
+            for (d, &g) in dst.chunks_exact_mut(4).zip(src.iter()).take(w) {
+                d[0] = g;
+                d[1] = g;
+                d[2] = g;
+                d[3] = 255;
+            }
+        }
+    }
+}
+
+fn finalize_vertical_row(acc_row: &[f32], has_alpha: bool, dst_row: &mut [u8]) {
+    if has_alpha {
+        for (dst, src) in dst_row.chunks_exact_mut(4).zip(acc_row.chunks_exact(4)) {
+            let a = src[3].clamp(0.0, 255.0);
+            if a <= 0.5 {
+                dst.fill(0);
+            } else if a >= 254.5 {
+                dst[0] = src[0].round().clamp(0.0, 255.0) as u8;
+                dst[1] = src[1].round().clamp(0.0, 255.0) as u8;
+                dst[2] = src[2].round().clamp(0.0, 255.0) as u8;
+                dst[3] = 255;
+            } else {
+                let inv = 255.0 / a;
+                dst[0] = (src[0] * inv).round().clamp(0.0, 255.0) as u8;
+                dst[1] = (src[1] * inv).round().clamp(0.0, 255.0) as u8;
+                dst[2] = (src[2] * inv).round().clamp(0.0, 255.0) as u8;
+                dst[3] = a.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    } else {
+        for (dst, src) in dst_row.chunks_exact_mut(4).zip(acc_row.chunks_exact(4)) {
+            dst[0] = src[0].round().clamp(0.0, 255.0) as u8;
+            dst[1] = src[1].round().clamp(0.0, 255.0) as u8;
+            dst[2] = src[2].round().clamp(0.0, 255.0) as u8;
+            dst[3] = 255;
+        }
+    }
+}
+
+/// 大尺寸非交错 SDR PNG 条带流式 Lanczos3 降采样（64KB 读盘 + <=2MB 条带缓冲 + 滚动行环，
+/// 消除 8K PNG 450MB 全图峰值分配并支持每条带即时取消）。
+pub(crate) fn decode_png_scaled_streaming<R: BufRead + Seek>(
+    reader_in: R,
+    target_edge: u32,
+    min_pixels_threshold: u64,
+    cancel: Option<&AtomicBool>,
+    cancel_msg: &str,
+) -> MiaoResult<PngStreamOutcome> {
+    if target_edge == 0 {
+        return Ok(PngStreamOutcome::FallbackFullDecode);
+    }
+    check_cancelled_msg(cancel, cancel_msg)?;
+
+    let mut decoder = png::Decoder::new_with_limits(
+        reader_in,
+        png::Limits { bytes: 64 * 1024 * 1024 },
+    );
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = match decoder.read_info() {
+        Ok(r) => r,
+        Err(_) => return Ok(PngStreamOutcome::FallbackFullDecode),
+    };
+
+    if super::hdr::png3::is_hdr_png_info(reader.info()) || reader.info().interlaced {
+        return Ok(PngStreamOutcome::FallbackFullDecode);
+    }
+
+    let (w, h) = (reader.info().width, reader.info().height);
+    if w == 0 || h == 0 {
+        return Ok(PngStreamOutcome::FallbackFullDecode);
+    }
+    let px = validate_tile_source_dims(w, h, "PNG 流式降采样")?;
+    if px < min_pixels_threshold || w.max(h) <= target_edge {
+        return Ok(PngStreamOutcome::FallbackFullDecode);
+    }
+
+    let (ct, bd) = reader.output_color_type();
+    if bd != png::BitDepth::Eight {
+        return Ok(PngStreamOutcome::FallbackFullDecode);
+    }
+    let has_alpha = matches!(ct, png::ColorType::Rgba | png::ColorType::GrayscaleAlpha);
+    let icc = png_icc_or_cicp(reader.info());
+    let orient = png_exif_orientation(reader.info());
+
+    let (tw, th) = fit_dimensions(w, h, target_edge);
+    if tw == w && th == h {
+        return Ok(PngStreamOutcome::FallbackFullDecode);
+    }
+
+    let (w_u, h_u, tw_u, th_u) = (w as usize, h as usize, tw as usize, th as usize);
+    let row_bytes_src = w_u.saturating_mul(4);
+    let strip_rows = (2 * 1024 * 1024 / row_bytes_src.max(1)).clamp(8, 64).min(h_u);
+    let mut src_strip = vec![0u8; row_bytes_src * strip_rows];
+    let mut h_strip = if tw_u != w_u {
+        vec![0u8; tw_u * 4 * strip_rows]
+    } else {
+        Vec::new()
+    };
+
+    let vtable = VerticalLanczosTable::build(h_u, th_u);
+    let row_floats = tw_u * 4;
+    let mut ring = vec![0.0f32; vtable.ring_len * row_floats];
+    let mut out_rgba = vec![0u8; tw_u * th_u * 4];
+    let mul_div = MulDiv::new();
+
+    let mut seen_transparency = false;
+    let mut y = 0usize;
+    let mut active_lo = 0usize;
+    let mut active_hi = 0usize;
+
+    while y < h_u {
+        check_cancelled_msg(cancel, cancel_msg)?;
+        let strip_y0 = y;
+        let mut count = 0usize;
+        while count < strip_rows && y < h_u {
+            let Some(row) = reader
+                .next_row()
+                .map_err(|e| MiaoError::DecodeFailed(format!("PNG 流式解码失败: {e}")))?
+            else {
+                break;
+            };
+            let dst = &mut src_strip[count * row_bytes_src..(count + 1) * row_bytes_src];
+            unpack_png_full_row_rgba(ct, row.data(), w_u, dst);
+            count += 1;
+            y += 1;
+        }
+        if count == 0 {
+            break;
+        }
+
+        let used_src_bytes = count * row_bytes_src;
+        if has_alpha && src_strip[..used_src_bytes].chunks_exact(4).any(|p| p[3] < 255) {
+            seen_transparency = true;
+            let mut fir = FirImage::from_slice_u8(
+                w,
+                count as u32,
+                &mut src_strip[..used_src_bytes],
+                PixelType::U8x4,
+            )
+            .map_err(|e| MiaoError::DecodeFailed(format!("PNG 条带预乘视图失败: {e}")))?;
+            mul_div
+                .multiply_alpha_inplace(&mut fir)
+                .map_err(|e| MiaoError::DecodeFailed(format!("PNG 条带预乘 Alpha 失败: {e}")))?;
+        }
+
+        let horiz_rows: &[u8] = if tw_u != w_u {
+            let used_dst_bytes = count * tw_u * 4;
+            resize_rgba_strip_horizontal(
+                &src_strip[..used_src_bytes],
+                w,
+                count as u32,
+                &mut h_strip[..used_dst_bytes],
+                tw,
+            )?;
+            &h_strip[..used_dst_bytes]
+        } else {
+            &src_strip[..used_src_bytes]
+        };
+
+        for r in 0..count {
+            let sy = strip_y0 + r;
+            let src_row = &horiz_rows[r * row_floats..(r + 1) * row_floats];
+            while active_hi < th_u && vtable.y_start[active_hi] <= sy {
+                active_hi += 1;
+            }
+            for dy in active_lo..active_hi {
+                let w_idx = vtable.weight_offsets[dy] + (sy - vtable.y_start[dy]);
+                let weight = vtable.weights[w_idx];
+                let slot = (dy % vtable.ring_len) * row_floats;
+                let acc_row = &mut ring[slot..slot + row_floats];
+                for (d, &s) in acc_row.iter_mut().zip(src_row.iter()) {
+                    *d += f32::from(s) * weight;
+                }
+                if sy == vtable.y_end[dy] {
+                    finalize_vertical_row(
+                        acc_row,
+                        has_alpha && seen_transparency,
+                        &mut out_rgba[dy * row_floats..(dy + 1) * row_floats],
+                    );
+                    acc_row.fill(0.0);
+                }
+            }
+            while active_lo < active_hi && vtable.y_end[active_lo] <= sy {
+                active_lo += 1;
+            }
+        }
+    }
+
+    // 处理截断 PNG 尾部尚未冲刷的目标行
+    for dy in active_lo..active_hi {
+        let slot = (dy % vtable.ring_len) * row_floats;
+        let acc_row = &mut ring[slot..slot + row_floats];
+        finalize_vertical_row(
+            acc_row,
+            has_alpha && seen_transparency,
+            &mut out_rgba[dy * row_floats..(dy + 1) * row_floats],
+        );
+        acc_row.fill(0.0);
+    }
+
+    if w > 2048 {
+        reset_tls_resizer_buffers();
+    }
+
+    let img = apply_exif_orientation(
+        DecodedImage::new_with_alpha(tw, th, out_rgba, has_alpha && seen_transparency)?,
+        orient,
+    );
+    let (nw, nh) = if matches!(orient, 5..=8) { (h, w) } else { (w, h) };
+    Ok(PngStreamOutcome::Decoded { image: img, natural_width: nw, natural_height: nh, icc })
+}
+
+/// 直接从文件流式降采样大 PNG（零全文件 `fs::read` 内存拷贝）。
+pub(crate) fn decode_png_scaled_streaming_file(
+    source: &Path,
+    target_edge: u32,
+    min_pixels_threshold: u64,
+    cancel: Option<&AtomicBool>,
+    cancel_msg: &str,
+) -> MiaoResult<PngStreamOutcome> {
+    let f = File::open(source)?;
+    decode_png_scaled_streaming(
+        BufReader::with_capacity(64 * 1024, f),
+        target_edge,
+        min_pixels_threshold,
+        cancel,
+        cancel_msg,
+    )
+}
+
+/// 边读盘边流式计算 BLAKE3 哈希并降采样大 PNG（供缩略图引擎零全文件 `fs::read` 使用）。
+pub(crate) fn decode_png_scaled_streaming_file_with_hash(
+    source: &Path,
+    target_edge: u32,
+    min_pixels_threshold: u64,
+    cancel: Option<&AtomicBool>,
+    cancel_msg: &str,
+) -> MiaoResult<Option<(DecodedImage, u32, u32, Option<Vec<u8>>, String)>> {
+    let f = File::open(source)?;
+    let mut hashing = HashingBufReader::new(f);
+    match decode_png_scaled_streaming(
+        &mut hashing,
+        target_edge,
+        min_pixels_threshold,
+        cancel,
+        cancel_msg,
+    )? {
+        PngStreamOutcome::Decoded { image, natural_width, natural_height, icc } => {
+            check_cancelled_msg(cancel, cancel_msg)?;
+            let hash = match hashing.finish_hash()? {
+                Some((h, _)) => h,
+                None => super::cache::content_hash_file(source, 0)?.0,
+            };
+            Ok(Some((image, natural_width, natural_height, icc, hash)))
+        }
+        PngStreamOutcome::FallbackFullDecode => Ok(None),
+    }
+}
 
 /// 大图原始交错像素会话载荷：`(pixels, width, height, channels, icc)`。
 pub(crate) type LargeRawImage = (Vec<u8>, u32, u32, usize, Option<Vec<u8>>);

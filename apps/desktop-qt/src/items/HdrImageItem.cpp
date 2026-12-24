@@ -169,7 +169,9 @@ void HdrImageItem::prepareForSwitch() {
         m_nativeHdrWindowActive = false;
         emit viewportStateChanged();
     }
-    clearBuffers();
+    // 仍在 HDR 活跃会话内切图时保留 HdrViewportWindow 现有 GPU 纹理以便同规格就地复用，避免反复销毁/重建显存
+    clearBuffers(/*releaseViewportGpu=*/!m_active);
+    releaseSceneGraphTextureAsync();
     if (m_status != QStringLiteral("idle")) {
         m_status = QStringLiteral("idle");
         emit loadStateChanged();
@@ -219,7 +221,7 @@ void HdrImageItem::refreshCanvasLut() {
 void HdrImageItem::scheduleDecode() {
     ++m_requestSeq;
     cancelActiveHdrWaiter();
-    clearBuffers();
+    clearBuffers(/*releaseViewportGpu=*/!m_active);
 
     auto notifySyncUpdate = [this]() {
         emit loadStateChanged();
@@ -228,6 +230,7 @@ void HdrImageItem::scheduleDecode() {
     };
 
     if (!m_active || m_sourcePath.trimmed().isEmpty()) {
+        clearBuffers(/*releaseViewportGpu=*/true);
         m_status = QStringLiteral("idle");
         notifySyncUpdate();
         return;
@@ -315,14 +318,20 @@ void HdrImageItem::scheduleDecode() {
         2);
 }
 
-void HdrImageItem::clearBuffers() {
+void HdrImageItem::clearBuffers(bool releaseViewportGpu) {
     m_rgba16fBytes.reset();
     m_baseRgba8Bytes.reset();
     m_gainMapRgba8Bytes.reset();
     m_isGainMapDual = false;
     m_imageSize = QSize();
     m_gainMapSize = QSize();
-    if (m_hdrViewport) m_hdrViewport->clearPixelBuffer();
+    if (m_hdrViewport) {
+        if (releaseViewportGpu) {
+            m_hdrViewport->clearPixelBuffer();
+        } else {
+            m_hdrViewport->clearCpuPixelBuffers();
+        }
+    }
 }
 
 void HdrImageItem::releaseSceneGraphTextureAsync() {
@@ -436,6 +445,8 @@ void HdrImageItem::syncNativeHdrViewport() {
                                        m_hdrViewport->hasExposedFrameForCurrent();
                 if (nowActive && !m_nativeHdrWindowActive) {
                     m_nativeHdrWindowActive = true;
+                    // 原生 HDR 子视口已接管呈现：立即释放主窗口场景图侧冗余 GPU 纹理（节省 30-60MB 显存）
+                    releaseSceneGraphTextureAsync();
                     emit viewportStateChanged();
                     update();
                 }
@@ -470,6 +481,7 @@ void HdrImageItem::syncNativeHdrViewport() {
                            m_hdrViewport->hasExposedFrameForCurrent();
     if (m_nativeHdrWindowActive != nowActive) {
         m_nativeHdrWindowActive = nowActive;
+        if (nowActive) releaseSceneGraphTextureAsync();
         emit viewportStateChanged();
         update();
     }

@@ -57,8 +57,11 @@ public:
     /// 在系统文件资源管理器中定位并选中原图（Windows: `explorer.exe /select,`）。
     Q_INVOKABLE bool revealInExplorer(const QString& assetId);
 
-    /// 预热选中或 Lightbox `N±1` 邻近素材的高清预览缓存（磁盘 WebP + 内存 `QImage` LRU，自动取消过期预热）。
+    /// 预热 Lightbox `N±1` 邻近素材的高清预览缓存（磁盘 WebP + 内存 `QImage`/HDR LRU，自动取消过期预热）。
     Q_INVOKABLE void preloadPreviewNeighbors(const QStringList& assetIds);
+
+    /// 画廊单选卡片时的轻量预览预热：不取消 Lightbox 关闭回收定时器，若未打开灯箱则 15 秒后自动回收预览缓存。
+    Q_INVOKABLE void preloadGallerySelection(const QString& assetId);
 
     /// 查询指定素材的高清预览是否已驻留内存 LRU 缓存（供 Lightbox 空格/翻页 0ms 秒开直出）。
     Q_INVOKABLE bool hasCachedPreview(const QString& assetId) const;
@@ -80,6 +83,7 @@ signals:
     void preloadCompleted(const QString& assetId, bool ok);
 
 private:
+    void enqueuePreloads(const QStringList& assetIds, bool keepLightboxCacheAlive);
     bool resolveOnlinePath(const QString& assetId, QString* outPath, QString* outExt,
                            QString* outName, QString* outErr,
                            bool checkDiskExists = true) const;

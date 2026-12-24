@@ -136,17 +136,21 @@ void HdrViewportWindow::setLutBuffer(std::shared_ptr<const Lut3DBuffer> lut, uin
     requestUpdateIfActive();
 }
 
-void HdrViewportWindow::clearPixelBuffer() {
+void HdrViewportWindow::clearCpuPixelBuffers() {
     m_pixelBytes.reset();
     m_baseRgba8.reset();
     m_gainMapRgba8.reset();
     m_isGainMapDual = false;
-    m_uploadedIsRgba8 = false;
     m_imageSize = {};
     m_gainMapSize = {};
     m_pixelGen = 0;
     m_uploadedGen = 0;
     m_exposedPresentedGen = 0;
+}
+
+void HdrViewportWindow::clearPixelBuffer() {
+    clearCpuPixelBuffers();
+    m_uploadedIsRgba8 = false;
     m_uploadedSize = {};
     m_uploadedGainMapSize = {};
     m_texture.reset();

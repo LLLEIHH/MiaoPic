@@ -6,7 +6,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use miaopic_core::media::preview::PreviewDirectOutcome;
+use miaopic_core::media::preview::{PreviewDirectFfiOutcome, PreviewPixelPayload};
 use miaopic_core::media::Router;
 
 use crate::error::{free_ffi_result, into_c_string, MiaoFfiErrorCode, MiaoFfiResult};
@@ -215,7 +215,7 @@ pub unsafe extern "C" fn miaopic_media_resolve_preview_fast(
         }
         let _cancel_guard = PreviewCancelGuard::register(task_id);
         let cancel_ref = _cancel_guard.as_ref().map(|g| g.flag());
-        match Router::new(cache_dir).decode_preview_direct(&src, known_hash.as_deref(), requested_max_edge, cancel_ref) {
+        match Router::new(cache_dir).decode_preview_direct_ffi(&src, known_hash.as_deref(), requested_max_edge, cancel_ref) {
             Ok(out) => pack_direct_preview_result(out),
             Err(err) => MiaoFfiImageResult::from_error(MiaoFfiResult::from_core_error(&err)),
         }
@@ -230,9 +230,20 @@ pub unsafe extern "C" fn miaopic_media_resolve_preview_fast(
     })
 }
 
-fn pack_direct_preview_result(out: PreviewDirectOutcome) -> MiaoFfiImageResult {
-    let (width, height) = (out.decoded.width, out.decoded.height);
-    let (rgba_ptr, rgba_len, rgba_cap) = into_raw_vec_u8(out.decoded.rgba);
+fn pack_direct_preview_result(out: PreviewDirectFfiOutcome) -> MiaoFfiImageResult {
+    let (width, height) = (out.width, out.height);
+    let (rgba_ptr, rgba_len, rgba_cap, rgba_arc_ctx) = match out.pixels {
+        PreviewPixelPayload::Owned(buf) => {
+            let (p, l, c) = into_raw_vec_u8(buf);
+            (p, l, c, ptr::null_mut())
+        }
+        PreviewPixelPayload::Shared(arc) => {
+            let ptr = arc.as_ptr() as *mut u8;
+            let len = arc.len();
+            let ctx = Box::into_raw(Box::new(arc)).cast::<c_void>();
+            (ptr, len, len, ctx)
+        }
+    };
     MiaoFfiImageResult {
         status: MiaoFfiResult::ok(),
         width,
@@ -252,7 +263,7 @@ fn pack_direct_preview_result(out: PreviewDirectOutcome) -> MiaoFfiImageResult {
         rgba_ptr,
         rgba_len,
         rgba_cap,
-        rgba_arc_ctx: ptr::null_mut(),
+        rgba_arc_ctx,
     }
 }
 

@@ -259,6 +259,68 @@ pub(crate) fn generate_bucket_thumb_core(
         );
     }
 
+    // 2b) 大尺寸非交错常规宽高比 SDR PNG：流式边哈希边 Lanczos3 条带降采样，彻底消除 8K PNG 450MB 缩略图峰值
+    if let Ok(ImageFormat::Png) = fmt_res {
+        if let Ok(pre) = super::mem_budget::precheck_image_header_64k(source) {
+            let ratio = if pre.height > 0 {
+                f64::from(pre.width) / f64::from(pre.height)
+            } else {
+                1.0
+            };
+            let decode_edge = if tier.is_quality() {
+                bucket.saturating_mul(2)
+            } else {
+                bucket
+            };
+            let px = u64::from(pre.width).saturating_mul(u64::from(pre.height));
+            if px >= 4_000_000 && pre.width.max(pre.height) > decode_edge && (0.4..=2.5).contains(&ratio) {
+                if let Some((decoded, nat_w, nat_h, deferred_icc, source_hash)) =
+                    super::tile_codecs::decode_png_scaled_streaming_file_with_hash(
+                        source,
+                        decode_edge,
+                        4_000_000,
+                        Some(cancel),
+                        "缩略图解码任务已取消",
+                    )?
+                {
+                    if !overwrite_existing && known_hash != Some(source_hash.as_str()) {
+                        if let Some(hit) = try_reuse_existing_bucket_thumb(
+                            cache,
+                            bucket,
+                            tier,
+                            requested_edge,
+                            file_mtime_ns,
+                            need_pixels,
+                            &source_hash,
+                            cancel,
+                        )? {
+                            return Ok(hit);
+                        }
+                    }
+                    return persist_decoded_to_bucket(
+                        ImageFormat::Png,
+                        decoded,
+                        nat_w,
+                        nat_h,
+                        8,
+                        "RGB".to_string(),
+                        deferred_icc,
+                        cache,
+                        source_hash,
+                        bucket,
+                        tier,
+                        requested_edge,
+                        file_mtime_ns,
+                        overwrite_existing,
+                        need_pixels,
+                        clear_fence,
+                        cancel,
+                    );
+                }
+            }
+        }
+    }
+
     // 3) 其余所有格式：先 64KB 头预检防渐进 JPEG 炸弹并向全局内存预算申请配额，再单次 fs::read + BLAKE3（B#11）
     check_cancelled(cancel)?;
     let precheck_permit = if let Ok(pre) = super::mem_budget::precheck_image_header_64k(source) {
@@ -538,7 +600,52 @@ pub(crate) fn generate_lod_pixels(
                 return Err(MiaoError::UnsupportedFormat(format!("格式 .{ext} 需要安装对应 L3 原生编解码插件才能预览")));
             }
         }
+        Some(ImageFormat::Png) => {
+            check_cancelled(cancel)?;
+            let decode_edge = safe_lod.saturating_mul(2);
+            if let Some((dec, nw, nh, icc, computed_hash)) =
+                super::tile_codecs::decode_png_scaled_streaming_file_with_hash(
+                    source,
+                    decode_edge,
+                    4_000_000,
+                    Some(cancel),
+                    "缩略图解码任务已取消",
+                )?
+            {
+                let source_hash = known_hash.map(str::to_owned).unwrap_or(computed_hash);
+                (source_hash, dec, nw, nh, "RGB".to_string(), 8, icc)
+            } else {
+                let est = super::mem_budget::precheck_image_header_64k(source)
+                    .map(|p| p.estimated_decode_bytes)
+                    .unwrap_or(32 * 1024 * 1024);
+                let _permit = super::mem_budget::global_transcode_budget().acquire_cancellable(
+                    est,
+                    Some(cancel),
+                    "缩略图解码任务已取消",
+                )?;
+                let bytes = std::fs::read(source)?;
+                if bytes.is_empty() {
+                    return Err(MiaoError::DecodeFailed("源文件为空".into()));
+                }
+                let source_hash = known_hash.map(str::to_owned).unwrap_or_else(|| content_hash(&bytes));
+                let hdr_meta = hdr::probe_hdr_metadata(ImageFormat::Png, &ext, &bytes);
+                check_cancelled(cancel)?;
+                let (dec, nw, nh, icc) =
+                    decode::decode_raw_with_icc(ImageFormat::Png, &bytes, ThumbTier::Quality, Some(safe_lod))?;
+                let (cm, bd, _, _) = color_meta(ImageFormat::Png, &bytes, hdr_meta.as_ref());
+                drop(bytes);
+                (source_hash, dec, nw, nh, cm, bd, icc)
+            }
+        }
         Some(fmt) => {
+            let est = super::mem_budget::precheck_image_header_64k(source)
+                .map(|p| p.estimated_decode_bytes)
+                .unwrap_or(32 * 1024 * 1024);
+            let _permit = super::mem_budget::global_transcode_budget().acquire_cancellable(
+                est,
+                Some(cancel),
+                "缩略图解码任务已取消",
+            )?;
             let bytes = std::fs::read(source)?;
             if bytes.is_empty() {
                 return Err(MiaoError::DecodeFailed("源文件为空".into()));
@@ -549,6 +656,7 @@ pub(crate) fn generate_lod_pixels(
             let svg_hint = fmt.is_vector().then_some(safe_lod);
             let (dec, nw, nh, icc) = decode::decode_raw_with_icc(fmt, &bytes, ThumbTier::Quality, svg_hint)?;
             let (cm, bd, _, _) = color_meta(fmt, &bytes, hdr_meta.as_ref());
+            drop(bytes);
             (source_hash, dec, nw, nh, cm, bd, icc)
         }
     };

@@ -276,6 +276,7 @@ pub(super) fn decode_png_track_b(
         _ => return Ok(None),
     };
 
+    drop(raw);
     check_cancelled_msg(cancel, CANCEL_MSG)?;
     let (rgba_f32, ow, oh) =
         orient_interleaved(rgba_f32, w, h, 4, extract_exif_orientation(ImageFormat::Png, bytes));
@@ -300,6 +301,7 @@ pub(super) fn decode_webp_track_b(
     let (t, name) = ColorCore::global()
         .build_rgb_to_linear_p3_f32(icc.as_deref())
         .map_err(MiaoError::DecodeFailed)?;
+    let (w, h, has_alpha) = (img.width, img.height, img.has_alpha);
     let rgba_f32 = transform_3ch_to_linear_p3(
         &*t,
         n,
@@ -310,12 +312,13 @@ pub(super) fn decode_webp_track_b(
         ],
         |i| f32::from(img.rgba[i * 4 + 3]) / 255.0,
     )?;
+    drop(img);
     let (rgba_f32, ow, oh) = orient_interleaved(
         rgba_f32,
-        img.width,
-        img.height,
+        w,
+        h,
         4,
         extract_exif_orientation(ImageFormat::WebP, bytes),
     );
-    finish_linear_p3(rgba_f32, ow, oh, img.has_alpha, 8, name, target_edge).map(Some)
+    finish_linear_p3(rgba_f32, ow, oh, has_alpha, 8, name, target_edge).map(Some)
 }

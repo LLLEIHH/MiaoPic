@@ -47,6 +47,18 @@ public:
     }
 
     [[nodiscard]] bool contains(const Key& key) const { return m_map.contains(key); }
+    [[nodiscard]] int64_t totalBytes() const noexcept { return m_bytes; }
+
+    bool evictOldest() {
+        while (!m_order.isEmpty()) {
+            if (const auto it = m_map.find(m_order.takeFirst()); it != m_map.end()) {
+                m_bytes = std::max<int64_t>(0, m_bytes - m_bytesOf(it.value()));
+                m_map.erase(it);
+                return true;
+            }
+        }
+        return false;
+    }
 
     void erase(const Key& key) {
         if (const auto it = m_map.find(key); it != m_map.end()) {

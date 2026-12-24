@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use crate::{
     miaopic_ffi_hdr_image_result_free, miaopic_ffi_image_result_free, miaopic_ffi_rgba16f_vec_free,
-    miaopic_ffi_rgba_vec_free, miaopic_media_resolve_hdr_preview, miaopic_media_resolve_preview_fast,
-    MiaoFfiErrorCode,
+    miaopic_ffi_rgba_arc_free, miaopic_ffi_rgba_vec_free, miaopic_media_resolve_hdr_preview,
+    miaopic_media_resolve_preview_fast, MiaoFfiErrorCode,
 };
 
 fn fixtures_dir() -> PathBuf {
@@ -64,17 +64,23 @@ fn resolve_thumb_and_preview_all_fixtures_and_cache_hit() {
             assert!(!r1.rgba_ptr.is_null());
             miaopic_ffi_image_result_free(r1);
 
-            // 2) 二次高清预览：模拟 C++ 零拷贝接管像素指针后独立释放
+            // 2) 二次高清预览：模拟 C++ 零拷贝接管像素缓冲（支持 Owned Vec 与 Shared Arc 两种所有权）后独立释放
             let mut r2 = miaopic_media_resolve_preview_fast(0, src_c.as_ptr(), cache_c.as_ptr(), std::ptr::null(), 0);
             assert_eq!(r2.status.code, MiaoFfiErrorCode::Ok);
             let detached_ptr = r2.rgba_ptr;
             let detached_len = r2.rgba_len;
             let detached_cap = r2.rgba_cap;
+            let detached_arc = r2.rgba_arc_ctx;
             r2.rgba_ptr = std::ptr::null_mut();
             r2.rgba_len = 0;
             r2.rgba_cap = 0;
+            r2.rgba_arc_ctx = std::ptr::null_mut();
             miaopic_ffi_image_result_free(r2);
-            miaopic_ffi_rgba_vec_free(detached_ptr, detached_len, detached_cap);
+            if !detached_arc.is_null() {
+                miaopic_ffi_rgba_arc_free(detached_arc);
+            } else {
+                miaopic_ffi_rgba_vec_free(detached_ptr, detached_len, detached_cap);
+            }
         }
     }
 }

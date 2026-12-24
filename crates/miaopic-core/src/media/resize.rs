@@ -43,13 +43,43 @@ pub fn fit_dimensions(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
     (w.min(max_edge), h.min(max_edge))
 }
 
-/// 若图像长边超过 `max_edge`（且 `max_edge > 0`），按等比 Lanczos3 缩至目标尺寸，否则零拷贝原样返回。
-pub(crate) fn fit_and_resize(img: DecodedImage, max_edge: u32) -> MiaoResult<DecodedImage> {
+/// 若图像长边超过 `max_edge`（且 `max_edge > 0`），按等比 Lanczos3 缩至目标尺寸，否则零拷贝原样返回（含透明通道原地预乘免全图克隆）。
+pub(crate) fn fit_and_resize(mut img: DecodedImage, max_edge: u32) -> MiaoResult<DecodedImage> {
     if max_edge == 0 || (img.width <= max_edge && img.height <= max_edge) {
         return Ok(img);
     }
     let (tw, th) = fit_dimensions(img.width, img.height, max_edge);
-    resize_to(&img, tw, th)
+    resize_srgb_owned_with_filter(&mut img, None, tw, th, FilterType::Lanczos3)
+}
+
+/// 对流式解码条带执行水平方向 SIMD Lanczos3 缩放（仅用于已按需预乘的 RGBA8 条带）。
+pub(crate) fn resize_rgba_strip_horizontal(
+    src_rgba: &[u8],
+    src_w: u32,
+    strip_h: u32,
+    dst_rgba: &mut [u8],
+    dst_w: u32,
+) -> MiaoResult<()> {
+    let src_view = FirImageRef::new(src_w, strip_h, src_rgba, PixelType::U8x4)
+        .map_err(|e| MiaoError::DecodeFailed(format!("构建条带源视图失败: {e}")))?;
+    let mut dst_view = FirImage::from_slice_u8(dst_w, strip_h, dst_rgba, PixelType::U8x4)
+        .map_err(|e| MiaoError::DecodeFailed(format!("构建条带目标视图失败: {e}")))?;
+    let options = ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3))
+        .use_alpha(false);
+    TLS_RESIZER.with(|cell| {
+        let mut resizer = cell.borrow_mut();
+        resizer
+            .resize(&src_view, &mut dst_view, &options)
+            .map_err(|e| MiaoError::DecodeFailed(format!("条带水平缩放失败: {e}")))
+    })
+}
+
+/// 释放当前线程 `TLS_RESIZER` 内部临时工作缓冲（处理完超大图像后调用，避免线程长期占留峰值缓冲）。
+pub(crate) fn reset_tls_resizer_buffers() {
+    TLS_RESIZER.with(|cell| {
+        cell.borrow_mut().reset_internal_buffers();
+    });
 }
 
 pub fn resize_to(src: &DecodedImage, target_w: u32, target_h: u32) -> MiaoResult<DecodedImage> {

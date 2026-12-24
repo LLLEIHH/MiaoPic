@@ -195,8 +195,18 @@ public:
         return m_states.value(kind + QLatin1Char(':') + key);
     }
 
+    static constexpr int64_t kCombinedPreviewMaxBytes = 96LL * 1024 * 1024;
+
     void storePreviewImage(const QString& k, const QImage& img) {
-        if (!k.isEmpty() && !img.isNull()) withPreviewLock([&] { m_previewCache.insert(k, img); });
+        if (!k.isEmpty() && !img.isNull()) {
+            withPreviewLock([&] {
+                m_previewCache.insert(k, img);
+                while (m_previewCache.totalBytes() + m_hdrPreviewCache.totalBytes() >
+                           kCombinedPreviewMaxBytes &&
+                       m_hdrPreviewCache.evictOldest()) {
+                }
+            });
+        }
     }
     [[nodiscard]] bool lookupPreviewImage(const QString& k, QImage* out) const {
         return !k.isEmpty() && withPreviewLock([&] { return m_previewCache.lookup(k, out); });
@@ -204,17 +214,31 @@ public:
     [[nodiscard]] bool hasPreviewImage(const QString& k) const {
         return !k.isEmpty() && withPreviewLock([&] { return m_previewCache.contains(k); });
     }
+    [[nodiscard]] int64_t previewCacheBytes() const {
+        return withPreviewLock([&] { return m_previewCache.totalBytes(); });
+    }
     void invalidatePreviewForAsset(const QString& k, const QString& p) { evictPreviewAndBumpEpoch({k}, {p}); }
     void clearPreviewCache() { withPreviewLock([&] { m_previewCache.clear(); m_hdrPreviewCache.clear(); }); }
 
     void storeHdrPreview(const QString& k, const HdrPreviewEntry& e) {
-        if (!k.isEmpty() && e.hasValidPixels()) withPreviewLock([&] { m_hdrPreviewCache.insert(k, e); });
+        if (!k.isEmpty() && e.hasValidPixels()) {
+            withPreviewLock([&] {
+                m_hdrPreviewCache.insert(k, e);
+                while (m_previewCache.totalBytes() + m_hdrPreviewCache.totalBytes() >
+                           kCombinedPreviewMaxBytes &&
+                       m_previewCache.evictOldest()) {
+                }
+            });
+        }
     }
     [[nodiscard]] bool lookupHdrPreview(const QString& k, HdrPreviewEntry* out) const {
         return !k.isEmpty() && withPreviewLock([&] { return m_hdrPreviewCache.lookup(k, out); });
     }
     [[nodiscard]] bool hasHdrPreview(const QString& k) const {
         return !k.isEmpty() && withPreviewLock([&] { return m_hdrPreviewCache.contains(k); });
+    }
+    [[nodiscard]] int64_t hdrPreviewCacheBytes() const {
+        return withPreviewLock([&] { return m_hdrPreviewCache.totalBytes(); });
     }
 
     void setDecodePool(QThreadPool* pool) noexcept { m_decodePool.store(pool, std::memory_order_release); }
@@ -333,6 +357,7 @@ public:
     void storePreviewImage(const QString& key, const QImage& img) { m_state->storePreviewImage(key, img); }
     [[nodiscard]] bool lookupPreviewImage(const QString& key, QImage* out) const { return m_state->lookupPreviewImage(key, out); }
     [[nodiscard]] bool hasPreviewImage(const QString& key) const { return m_state->hasPreviewImage(key); }
+    [[nodiscard]] int64_t previewCacheBytes() const { return m_state->previewCacheBytes(); }
     void invalidatePreviewForAsset(const QString& key, const QString& absPath) { m_state->invalidatePreviewForAsset(key, absPath); }
     void clearPreviewCache() { m_state->clearPreviewCache(); }
 
@@ -340,6 +365,7 @@ public:
     void storeHdrPreview(const QString& key, const HdrPreviewEntry& e) { m_state->storeHdrPreview(key, e); }
     [[nodiscard]] bool lookupHdrPreview(const QString& key, HdrPreviewEntry* out) const { return m_state->lookupHdrPreview(key, out); }
     [[nodiscard]] bool hasHdrPreview(const QString& key) const { return m_state->hasHdrPreview(key); }
+    [[nodiscard]] int64_t hdrPreviewCacheBytes() const { return m_state->hdrPreviewCacheBytes(); }
 
     void setDecodePool(QThreadPool* pool) noexcept { m_state->setDecodePool(pool); }
     [[nodiscard]] QThreadPool* decodePool() const noexcept { return m_state->decodePool(); }

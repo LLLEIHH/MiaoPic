@@ -19,6 +19,24 @@
 #include "providers/MediaRegistry.h"
 
 namespace miaopic {
+class TiledRootNode;
+
+struct TiledGpuState {
+    struct TileGpuSlot {
+        std::unique_ptr<QSGSimpleTextureNode> node;
+        std::unique_ptr<QSGTexture> tex;
+        uint64_t gen = 0;
+    };
+
+    TiledRootNode* ownerNode = nullptr;
+    std::unique_ptr<QSGSimpleTextureNode> overviewNode;
+    std::unique_ptr<QSGTexture> overviewTex;
+    uint64_t overviewGen = 0;
+    std::unordered_map<uint64_t, TileGpuSlot> tileSlots;
+
+    void releaseAllOnRenderThread();
+};
+
 namespace {
 
 QThreadPool* resolveDecodePool() {
@@ -43,74 +61,84 @@ std::unique_ptr<QSGSimpleTextureNode> makeLinearTexNode() {
     return node;
 }
 
+}  // namespace
+
 class TiledRootNode final : public QSGNode {
 public:
-    struct TileGpuSlot {
-        std::unique_ptr<QSGSimpleTextureNode> node;
-        std::unique_ptr<QSGTexture> tex;
-        uint64_t gen = 0;
-    };
+    TiledRootNode() : state(std::make_shared<TiledGpuState>()) { state->ownerNode = this; }
 
     ~TiledRootNode() override {
-        for (auto& kv : tileSlots) {
-            if (kv.second.node) {
-                kv.second.node->setTexture(nullptr);
-                removeChildNode(kv.second.node.get());
-            }
+        if (state) {
+            state->releaseAllOnRenderThread();
+            state->ownerNode = nullptr;
         }
-        tileSlots.clear();
-        if (overviewNode) {
-            overviewNode->setTexture(nullptr);
-            removeChildNode(overviewNode.get());
-            overviewNode.reset();
-        }
-        overviewTex.reset();
     }
 
     bool syncOverview(QQuickWindow* win, const QImage& img, uint64_t gen, const QRectF& rect,
                       bool grayscale) {
-        if (img.isNull() || !win) return false;
-        if (!overviewTex || overviewGen != gen) {
+        if (img.isNull() || !win || !state) return false;
+        if (!state->overviewTex || state->overviewGen != gen) {
             const QImage grayImg = grayscale ? toGrayscaleRgba8(img) : QImage();
             const QImage& uploadImg = grayscale ? grayImg : img;
             std::unique_ptr<QSGTexture> nextTex(win->createTextureFromImage(uploadImg));
             if (!nextTex) {
-                if (overviewNode) {
-                    overviewNode->setTexture(nullptr);
-                    removeChildNode(overviewNode.get());
-                    overviewNode.reset();
+                if (state->overviewNode) {
+                    removeChildNode(state->overviewNode.get());
+                    state->overviewNode.reset();
                 }
-                overviewTex.reset();
-                overviewGen = 0;
+                state->overviewTex.reset();
+                state->overviewGen = 0;
                 return false;
             }
-            if (!overviewNode) {
-                overviewNode = makeLinearTexNode();
-                prependChildNode(overviewNode.get());
+            if (!state->overviewNode) {
+                state->overviewNode = makeLinearTexNode();
+                prependChildNode(state->overviewNode.get());
             }
-            overviewNode->setTexture(nextTex.get());
-            overviewTex = std::move(nextTex);
-            overviewGen = gen;
+            state->overviewNode->setTexture(nextTex.get());
+            state->overviewTex = std::move(nextTex);
+            state->overviewGen = gen;
         }
-        if (!overviewTex) return false;
-        if (!overviewNode) {
-            overviewNode = makeLinearTexNode();
-            prependChildNode(overviewNode.get());
+        if (!state->overviewTex) return false;
+        if (!state->overviewNode) {
+            state->overviewNode = makeLinearTexNode();
+            prependChildNode(state->overviewNode.get());
         }
-        overviewNode->setTexture(overviewTex.get());
-        overviewNode->setRect(rect);
+        state->overviewNode->setTexture(state->overviewTex.get());
+        state->overviewNode->setRect(rect);
         return true;
     }
 
-    std::unique_ptr<QSGSimpleTextureNode> overviewNode;
-    std::unique_ptr<QSGTexture> overviewTex;
-    uint64_t overviewGen = 0;
-    std::unordered_map<uint64_t, TileGpuSlot> tileSlots;
+    std::shared_ptr<TiledGpuState> state;
 };
 
-}  // namespace
+void TiledGpuState::releaseAllOnRenderThread() {
+    for (auto& kv : tileSlots) {
+        if (kv.second.node) {
+            if (ownerNode) ownerNode->removeChildNode(kv.second.node.get());
+            kv.second.node.reset();
+        }
+        kv.second.tex.reset();
+    }
+    tileSlots.clear();
+    if (overviewNode) {
+        if (ownerNode) ownerNode->removeChildNode(overviewNode.get());
+        overviewNode.reset();
+    }
+    overviewTex.reset();
+    overviewGen = 0;
+}
 
-TiledImageItem::TiledImageItem(QQuickItem* parent) : QQuickItem(parent) { setFlag(ItemHasContents, true); }
+TiledImageItem::TiledImageItem(QQuickItem* parent)
+    : QQuickItem(parent), m_sessionIdleTimer(this) {
+    setFlag(ItemHasContents, true);
+    m_sessionIdleTimer.setSingleShot(true);
+    m_sessionIdleTimer.setInterval(10'000);
+    connect(&m_sessionIdleTimer, &QTimer::timeout, this, [this]() {
+        if (m_tiles.empty() && m_inFlightTiles.empty()) {
+            miaopic_media_clear_tile_cache();
+        }
+    });
+}
 TiledImageItem::~TiledImageItem() { cancelAllInFlight(); clearAllData(true); }
 
 void TiledImageItem::setSourcePath(const QString& path) {
@@ -129,20 +157,20 @@ void TiledImageItem::setNaturalWidth(int w) {
     const int clamped = std::max(0, w);
     if (m_naturalWidth == clamped) return;
     m_naturalWidth = clamped; emit sourceChanged();
-    if (m_active) scheduleVisibleTiles();
+    if (m_active) scheduleVisibleTilesDeferred();
 }
 
 void TiledImageItem::setNaturalHeight(int h) {
     const int clamped = std::max(0, h);
     if (m_naturalHeight == clamped) return;
     m_naturalHeight = clamped; emit sourceChanged();
-    if (m_active) scheduleVisibleTiles();
+    if (m_active) scheduleVisibleTilesDeferred();
 }
 
 void TiledImageItem::setVisibleRect(const QRectF& rect) {
     if (m_visibleRect == rect) return;
     m_visibleRect = rect; emit viewportChanged();
-    if (m_active && m_status == QStringLiteral("ready")) scheduleVisibleTiles();
+    if (m_active && m_status == QStringLiteral("ready")) scheduleVisibleTilesDeferred();
 }
 
 void TiledImageItem::setGrayscale(bool grayscale) {
@@ -151,21 +179,39 @@ void TiledImageItem::setGrayscale(bool grayscale) {
     ++m_overviewGen;
     emit renderParamsChanged();
     evictAllHighResTiles();
-    if (m_active && m_status == QStringLiteral("ready")) scheduleVisibleTiles();
+    if (m_active && m_status == QStringLiteral("ready")) scheduleVisibleTilesDeferred();
     update();
 }
 
 void TiledImageItem::prepareForSwitch() {
-    cancelAllInFlight(); clearAllData(true);
+    cancelAllInFlight();
+    clearAllData(true);
+    releaseSceneGraphTextureAsync();
     if (m_status != QStringLiteral("idle")) {
-        m_status = QStringLiteral("idle"); emit stateChanged();
+        m_status = QStringLiteral("idle");
+        emit stateChanged();
     }
     update();
+}
+
+void TiledImageItem::releaseSceneGraphTextureAsync() {
+    auto weakState = m_liveGpuState;
+    if (weakState.expired()) return;
+    if (QQuickWindow* win = window()) {
+        win->scheduleRenderJob(
+            QRunnable::create([weakState]() {
+                if (auto st = weakState.lock()) st->releaseAllOnRenderThread();
+            }),
+            QQuickWindow::BeforeSynchronizingStage);
+        win->update();
+    }
 }
 
 void TiledImageItem::cancelAllInFlight() {
     ++m_sessionSeq;
     ++m_tileBatchSeq;
+    m_schedulePending = false;
+    m_sessionIdleTimer.stop();
     if (m_cancelToken) { m_cancelToken->store(true, std::memory_order_relaxed); m_cancelToken.reset(); }
     for (uint64_t tid : m_activeTaskIds) if (tid > 0) miaopic_preview_cancel(tid);
     m_activeTaskIds.clear();
@@ -173,6 +219,7 @@ void TiledImageItem::cancelAllInFlight() {
 }
 
 void TiledImageItem::clearAllData(bool clearRustSession) {
+    m_sessionIdleTimer.stop();
     m_overviewImage = QImage();
     // 单调递增鸟瞰图代数，杜绝隐藏态旧 TiledRootNode 复用上一张大图的 GPU 纹理
     ++m_overviewGen;
@@ -192,6 +239,8 @@ void TiledImageItem::evictAllHighResTiles() {
         m_tiles.clear();
         m_lruOrder.clear();
         m_vramBytes = 0;
+        // 缩回鸟瞰比例后保留 10s Rust 会话缓存供秒速重放大，超时无再放大则自动释放 256MB 整图会话
+        m_sessionIdleTimer.start();
         emit stateChanged();
         update();
     }
@@ -241,7 +290,7 @@ void TiledImageItem::startOverviewLoad() {
                         self->m_status = QStringLiteral("ready");
                         emit self->stateChanged();
                         self->update();
-                        self->scheduleVisibleTiles();
+                        self->scheduleVisibleTilesDeferred();
                     } else {
                         self->m_status = QStringLiteral("error");
                         emit self->stateChanged();
@@ -249,6 +298,20 @@ void TiledImageItem::startOverviewLoad() {
                 }, Qt::QueuedConnection);
             }
         }), 2);
+}
+
+void TiledImageItem::scheduleVisibleTilesDeferred() {
+    if (m_schedulePending) return;
+    m_schedulePending = true;
+    QPointer<TiledImageItem> self(this);
+    QMetaObject::invokeMethod(
+        this,
+        [self]() {
+            if (!self) return;
+            self->m_schedulePending = false;
+            self->scheduleVisibleTiles();
+        },
+        Qt::QueuedConnection);
 }
 
 void TiledImageItem::scheduleVisibleTiles() {
@@ -262,6 +325,13 @@ void TiledImageItem::scheduleVisibleTiles() {
     if (width() * dpr <= static_cast<double>(m_overviewImage.width()) * 1.15 &&
         height() * dpr <= static_cast<double>(m_overviewImage.height()) * 1.15) {
         evictAllHighResTiles();
+        return;
+    }
+    m_sessionIdleTimer.stop();
+
+    // 放大态若 QML visibleRect 尚未绑定就绪，切勿回退至整张大图范围（否则瞬时调度数十张离屏瓦片撑爆显存）
+    if (m_visibleRect.isEmpty() &&
+        (width() > static_cast<double>(m_tileSize) || height() > static_cast<double>(m_tileSize))) {
         return;
     }
 
@@ -286,9 +356,20 @@ void TiledImageItem::scheduleVisibleTiles() {
             visibleKeys.insert(key);
             if (auto it = m_tiles.find(key); it != m_tiles.end()) {
                 m_lruOrder.splice(m_lruOrder.begin(), m_lruOrder, it->second.lruIt);
-            } else if (!m_inFlightTiles.contains(key) && missing.size() < 32) {
+            } else if (m_inFlightTiles.find(key) == m_inFlightTiles.end() && missing.size() < 32) {
                 missing.emplace_back(tx, ty);
             }
+        }
+    }
+
+    // 取消已滑出当前可视区的在途瓦片任务，避免快速缩放/拖拽堆积离屏解码与显存上传
+    for (auto it = m_inFlightTiles.begin(); it != m_inFlightTiles.end();) {
+        if (!visibleKeys.contains(it->first)) {
+            if (it->second > 0) miaopic_preview_cancel(it->second);
+            m_activeTaskIds.remove(it->second);
+            it = m_inFlightTiles.erase(it);
+        } else {
+            ++it;
         }
     }
 
@@ -308,7 +389,7 @@ void TiledImageItem::scheduleVisibleTiles() {
     for (const auto& [tx, ty] : missing) {
         const uint64_t key = packTileKey(tx, ty);
         const uint64_t taskId = MediaRegistry::nextPreviewTaskId();
-        m_inFlightTiles.insert(key);
+        m_inFlightTiles[key] = taskId;
         m_activeTaskIds.insert(taskId);
 
         pool->start(
@@ -324,11 +405,14 @@ void TiledImageItem::scheduleVisibleTiles() {
                     QMetaObject::invokeMethod(app, [self, seq, tileSeq, taskId, tx, ty, key, img = std::move(img)]() mutable {
                         if (!self) return;
                         self->m_activeTaskIds.remove(taskId);
+                        if (auto it = self->m_inFlightTiles.find(key);
+                            it != self->m_inFlightTiles.end() && it->second == taskId) {
+                            self->m_inFlightTiles.erase(it);
+                        }
                         if (seq != self->m_sessionSeq || tileSeq != self->m_tileBatchSeq || !self->m_active) {
                             return;
                         }
-                        self->m_inFlightTiles.remove(key);
-                        if (img.isNull()) return;
+                        if (img.isNull() || !self->m_visibleTileKeys.contains(key)) return;
                         const QSize pxSize = img.size();
                         const size_t bytes = static_cast<size_t>(img.sizeInBytes());
                         if (auto prev = self->m_tiles.find(key); prev != self->m_tiles.end()) {
@@ -351,8 +435,8 @@ void TiledImageItem::scheduleVisibleTiles() {
                         // 若 4K/超宽视口内仍有未加载的可见瓦片（超出单批上限），自动接力续排
                         for (uint64_t vk : self->m_visibleTileKeys) {
                             if (self->m_tiles.find(vk) == self->m_tiles.end() &&
-                                !self->m_inFlightTiles.contains(vk)) {
-                                self->scheduleVisibleTiles();
+                                self->m_inFlightTiles.find(vk) == self->m_inFlightTiles.end()) {
+                                self->scheduleVisibleTilesDeferred();
                                 break;
                             }
                         }
@@ -379,13 +463,14 @@ void TiledImageItem::evictLruIfNeeded(const QSet<uint64_t>& pinnedKeys) {
 void TiledImageItem::geometryChange(const QRectF& newGeometry, const QRectF& oldGeometry) {
     QQuickItem::geometryChange(newGeometry, oldGeometry);
     if (newGeometry.size() != oldGeometry.size() && m_active && m_status == QStringLiteral("ready")) {
-        scheduleVisibleTiles(); update();
+        scheduleVisibleTilesDeferred(); update();
     }
 }
 
 void TiledImageItem::releaseResources() {
     // 窗口最小化或场景图重建时 Qt 自动销毁 QSGNode 与 GPU 纹理；
     // 保留 CPU 侧概览图与瓦片缓存及 ready 状态，恢复后 updatePaintNode(nullptr) 即可无缝重传
+    m_liveGpuState.reset();
     if (!m_active) {
         cancelAllInFlight();
         clearAllData(true);
@@ -404,16 +489,19 @@ QSGNode* TiledImageItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* 
     }
 
     auto* root = oldNode ? static_cast<TiledRootNode*>(oldNode) : new TiledRootNode();
+    m_liveGpuState = root->state;
+    auto& gpu = *root->state;
     const bool overviewOk = root->syncOverview(win, m_overviewImage, m_overviewGen,
                                                QRectF(0.0, 0.0, width(), height()), m_grayscale);
 
-    for (auto it = root->tileSlots.begin(); it != root->tileSlots.end();) {
+    for (auto it = gpu.tileSlots.begin(); it != gpu.tileSlots.end();) {
         if (m_tiles.find(it->first) == m_tiles.end()) {
             if (it->second.node) {
-                it->second.node->setTexture(nullptr);
                 root->removeChildNode(it->second.node.get());
+                it->second.node.reset();
             }
-            it = root->tileSlots.erase(it);
+            it->second.tex.reset();
+            it = gpu.tileSlots.erase(it);
         } else {
             ++it;
         }
@@ -423,7 +511,7 @@ QSGNode* TiledImageItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* 
     const double sy = height() / static_cast<double>(m_naturalHeight);
     std::vector<uint64_t> missingCpuKeys;
     for (auto& [key, entry] : m_tiles) {
-        auto& slot = root->tileSlots[key];
+        auto& slot = gpu.tileSlots[key];
         if (!slot.tex || slot.gen != entry.generation) {
             if (entry.pendingImage.isNull()) {
                 // Scene Graph 重建导致 GPU 纹理丢失且 CPU 副本已释放：摘除旧条目并在主线程重调度可视瓦片
@@ -435,7 +523,6 @@ QSGNode* TiledImageItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* 
             std::unique_ptr<QSGTexture> nextTex(win->createTextureFromImage(uploadTile));
             if (!nextTex) {
                 if (slot.node) {
-                    slot.node->setTexture(nullptr);
                     root->removeChildNode(slot.node.get());
                     slot.node.reset();
                 }
@@ -472,12 +559,13 @@ QSGNode* TiledImageItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* 
                 m_lruOrder.erase(found->second.lruIt);
                 m_tiles.erase(found);
             }
-            if (auto slotIt = root->tileSlots.find(key); slotIt != root->tileSlots.end()) {
+            if (auto slotIt = gpu.tileSlots.find(key); slotIt != gpu.tileSlots.end()) {
                 if (slotIt->second.node) {
-                    slotIt->second.node->setTexture(nullptr);
                     root->removeChildNode(slotIt->second.node.get());
+                    slotIt->second.node.reset();
                 }
-                root->tileSlots.erase(slotIt);
+                slotIt->second.tex.reset();
+                gpu.tileSlots.erase(slotIt);
             }
         }
         QPointer<TiledImageItem> self(this);
@@ -486,7 +574,7 @@ QSGNode* TiledImageItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* 
             [self]() {
                 if (!self) return;
                 emit self->stateChanged();
-                self->scheduleVisibleTiles();
+                self->scheduleVisibleTilesDeferred();
             },
             Qt::QueuedConnection);
     }

@@ -8,8 +8,6 @@ use std::io::BufReader;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-use fast_image_resize::images::{Image, ImageRef};
-use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use moxcms::TransformExecutor;
 use rayon::prelude::*;
 
@@ -20,7 +18,7 @@ use super::decode::{validate_decode_dims, MAX_DECODE_ALLOC_BYTES};
 pub(super) use super::decode::orient_interleaved;
 use super::format::ImageFormat;
 use super::hdr::math::pack_rgba16f;
-use super::hdr::{HdrKind, HdrLinearImage, LinearColorSpace};
+use super::hdr::{resize_linear_f32_to_rgba16f, HdrKind, HdrLinearImage, LinearColorSpace};
 use super::psd::{self, PsdMode};
 use super::resize::fit_dimensions;
 use super::router_hdr::check_cancelled_msg;
@@ -259,7 +257,8 @@ pub(super) fn transform_4ch_to_linear_p3(
     Ok(out)
 }
 
-/// 轨 B 线性光缩放与 `RGBA16F` 打包（带透明通道时严格执行 预乘 → SIMD `F32x4` 线性光缩放 → 反预乘）。
+/// 轨 B 线性光缩放与 `RGBA16F` 打包（带透明通道时严格执行 预乘 → SIMD `F32x4` 线性光缩放 → 单遍反预乘直出 `RGBA16F`，
+/// 缩放完成后立刻释放全尺寸 `rgba_f32` 且消除中间 `out_f32` 拷贝）。
 pub(super) fn finish_linear_p3(
     mut rgba_f32: Vec<f32>,
     w: u32,
@@ -270,8 +269,8 @@ pub(super) fn finish_linear_p3(
     target_edge: u32,
 ) -> MiaoResult<HdrLinearImage> {
     let (tw, th) = fit_dimensions(w, h, target_edge);
-    let final_f32 = if tw == w && th == h {
-        rgba_f32
+    let rgba16f = if tw == w && th == h {
+        pack_rgba16f(&rgba_f32)
     } else {
         if has_alpha {
             for px in rgba_f32.chunks_exact_mut(4) {
@@ -281,45 +280,9 @@ pub(super) fn finish_linear_p3(
                 px[2] *= a;
             }
         }
-        // SAFETY: `rgba_f32` 为 `Vec<f32>`，4 字节对齐，长度恰好为 `w * h * 4 * sizeof(f32)`，与 `PixelType::F32x4` 严格匹配。
-        let src_bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(rgba_f32.as_ptr().cast::<u8>(), rgba_f32.len() * 4)
-        };
-        let src_img = ImageRef::new(w, h, src_bytes, PixelType::F32x4)
-            .map_err(|e| MiaoError::DecodeFailed(format!("轨 B 线性源图封装失败: {e}")))?;
-        let mut dst_img = Image::new(tw, th, PixelType::F32x4);
-        let mut resizer = Resizer::new();
-        let opts = ResizeOptions::new()
-            .resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3))
-            .use_alpha(false);
-        resizer
-            .resize(&src_img, &mut dst_img, &opts)
-            .map_err(|e| MiaoError::DecodeFailed(format!("轨 B 线性缩放失败: {e}")))?;
-        let dst_bytes = dst_img.into_vec();
-        let mut out_f32: Vec<f32> = dst_bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
-        if has_alpha {
-            for px in out_f32.chunks_exact_mut(4) {
-                let a = px[3].clamp(0.0, 1.0);
-                if a > 1e-5 {
-                    let inv = 1.0 / a;
-                    px[0] *= inv;
-                    px[1] *= inv;
-                    px[2] *= inv;
-                } else {
-                    px[0] = 0.0;
-                    px[1] = 0.0;
-                    px[2] = 0.0;
-                }
-                px[3] = a;
-            }
-        }
-        out_f32
+        resize_linear_f32_to_rgba16f(rgba_f32, w, h, tw, th, has_alpha)?
     };
 
-    let rgba16f = pack_rgba16f(&final_f32);
     Ok(HdrLinearImage {
         width: tw,
         height: th,

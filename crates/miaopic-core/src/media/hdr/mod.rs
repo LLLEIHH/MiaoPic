@@ -17,8 +17,6 @@ mod ultrahdr_meta;
 
 pub(crate) use ultrahdr_meta::find_jpeg_eoi;
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use half::f16;
@@ -29,6 +27,7 @@ use crate::error::{MiaoError, MiaoResult};
 use super::decode::DecodedImage;
 use super::format::ImageFormat;
 use super::resize::fit_dimensions;
+use super::tile_codecs::VerticalLanczosTable;
 
 use self::math::{
     linear_to_srgb, mul_mat3, sanitize_f32_for_f16, soft_gamut_compress, tone_map_aces,
@@ -198,9 +197,36 @@ impl HdrLinearImage {
         DecodedImage::new(self.width, self.height, rgba)
     }
 
-    /// 线性空间预乘 SIMD `fast_image_resize` `F32x4` Lanczos3 高质量缩小至长边不超过 `max_edge`
-    /// （消除 4-tap 双线性混叠与透明边缘暗晕，同时保留 HDR 浮点范围与广色域负值）。
+    /// 线性空间预乘条带流式 SIMD `fast_image_resize` `F32x4` Lanczos3 高质量缩小至长边不超过 `max_edge`
+    /// （消除 4-tap 双线性混叠与透明边缘暗晕，同时仅使用 `<= 4 MiB` 条带缓冲，避免 4K/8K 全尺寸 `F32x4` 峰值）。
     pub fn resize_max_edge(&self, max_edge: u32) -> MiaoResult<Self> {
+        let Some((tw, th, dst)) = self.resize_rgba16f_strips(max_edge)? else {
+            return Ok(self.clone());
+        };
+        Ok(Self {
+            width: tw,
+            height: th,
+            kind: self.kind,
+            color_space: self.color_space,
+            rgba16f: dst,
+            bit_depth: self.bit_depth,
+            max_nits: self.max_nits,
+            profile_label: self.profile_label.clone(),
+        })
+    }
+
+    /// 接管所有权的线性空间条带降采样：无需缩放时零拷贝原样返回，缩放时零全尺寸 `F32x4` 分配。
+    pub fn into_resized_max_edge(mut self, max_edge: u32) -> MiaoResult<Self> {
+        let Some((tw, th, dst)) = self.resize_rgba16f_strips(max_edge)? else {
+            return Ok(self);
+        };
+        self.width = tw;
+        self.height = th;
+        self.rgba16f = dst;
+        Ok(self)
+    }
+
+    fn resize_rgba16f_strips(&self, max_edge: u32) -> MiaoResult<Option<(u32, u32, Vec<u16>)>> {
         const PAR_PIXEL_THRESHOLD: usize = 65_536;
         if self.width == 0 || self.height == 0 {
             return Err(MiaoError::InvalidArgs("HDR 图像尺寸不得为 0".into()));
@@ -220,115 +246,219 @@ impl HdrLinearImage {
         }
         let (tw, th) = fit_dimensions(self.width, self.height, max_edge);
         if tw == self.width && th == self.height {
-            return Ok(self.clone());
+            return Ok(None);
         }
-        let (dw, dh) = (tw as usize, th as usize);
-        let dst_px = dw * dh;
         let src = &self.rgba16f[..expected_len];
-
-        // 1) 解包 FP16 -> F32x4 并显式执行 Alpha 预乘（与 track_b.rs 保持一致，避免透明边暗晕）
-        let mut rgba_f32 = vec![0.0f32; expected_len];
-        let any_transparent = AtomicBool::new(false);
-        let unpack_premul = |(d, s): (&mut [f32], &[u16])| {
-            let a = sanitize_f32_for_f16(f16::from_bits(s[3]).to_f32()).clamp(0.0, 1.0);
-            let r = sanitize_f32_for_f16(f16::from_bits(s[0]).to_f32());
-            let g = sanitize_f32_for_f16(f16::from_bits(s[1]).to_f32());
-            let b = sanitize_f32_for_f16(f16::from_bits(s[2]).to_f32());
-            if a < 0.9999 {
-                any_transparent.store(true, Ordering::Relaxed);
-                d[0] = r * a;
-                d[1] = g * a;
-                d[2] = b * a;
-                d[3] = a;
-            } else {
-                d[0] = r;
-                d[1] = g;
-                d[2] = b;
-                d[3] = 1.0;
-            }
+        let one_f16 = f16::from_f32(1.0).to_bits();
+        let is_transparent = |s: &[u16]| {
+            s[3] != one_f16
+                && sanitize_f32_for_f16(f16::from_bits(s[3]).to_f32()).clamp(0.0, 1.0) < 0.9999
         };
-        if src_px >= PAR_PIXEL_THRESHOLD {
-            rgba_f32
-                .par_chunks_exact_mut(4)
-                .zip(src.par_chunks_exact(4))
-                .for_each(unpack_premul);
+        let has_alpha = if src_px >= PAR_PIXEL_THRESHOLD {
+            src.par_chunks_exact(4).any(is_transparent)
         } else {
-            rgba_f32
-                .chunks_exact_mut(4)
-                .zip(src.chunks_exact(4))
-                .for_each(unpack_premul);
+            src.chunks_exact(4).any(is_transparent)
+        };
+        let row_len = sw * 4;
+        let dst = resize_linear_f32_strips_to_rgba16f(
+            self.width,
+            self.height,
+            tw,
+            th,
+            has_alpha,
+            |sy, dst_row| {
+                let src_row = &src[sy * row_len..(sy + 1) * row_len];
+                if has_alpha {
+                    for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                        let a = sanitize_f32_for_f16(f16::from_bits(s[3]).to_f32()).clamp(0.0, 1.0);
+                        let r = sanitize_f32_for_f16(f16::from_bits(s[0]).to_f32());
+                        let g = sanitize_f32_for_f16(f16::from_bits(s[1]).to_f32());
+                        let b = sanitize_f32_for_f16(f16::from_bits(s[2]).to_f32());
+                        if a < 0.9999 {
+                            d[0] = r * a;
+                            d[1] = g * a;
+                            d[2] = b * a;
+                            d[3] = a;
+                        } else {
+                            d[0] = r;
+                            d[1] = g;
+                            d[2] = b;
+                            d[3] = 1.0;
+                        }
+                    }
+                } else {
+                    for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                        d[0] = sanitize_f32_for_f16(f16::from_bits(s[0]).to_f32());
+                        d[1] = sanitize_f32_for_f16(f16::from_bits(s[1]).to_f32());
+                        d[2] = sanitize_f32_for_f16(f16::from_bits(s[2]).to_f32());
+                        d[3] = 1.0;
+                    }
+                }
+            },
+        )?;
+        Ok(Some((tw, th, dst)))
+    }
+}
+
+#[inline]
+fn finalize_hdr_vertical_row(acc_row: &[f32], has_alpha: bool, one_f16: u16, dst_row: &mut [u16]) {
+    if has_alpha {
+        for (out_px, src) in dst_row.chunks_exact_mut(4).zip(acc_row.chunks_exact(4)) {
+            let a = src[3].clamp(0.0, 1.0);
+            if a > 1e-5 {
+                let inv = 1.0 / a;
+                out_px[0] = f16::from_f32(sanitize_f32_for_f16(src[0] * inv)).to_bits();
+                out_px[1] = f16::from_f32(sanitize_f32_for_f16(src[1] * inv)).to_bits();
+                out_px[2] = f16::from_f32(sanitize_f32_for_f16(src[2] * inv)).to_bits();
+            } else {
+                out_px[0] = 0;
+                out_px[1] = 0;
+                out_px[2] = 0;
+            }
+            out_px[3] = f16::from_f32(a).to_bits();
+        }
+    } else {
+        for (out_px, src) in dst_row.chunks_exact_mut(4).zip(acc_row.chunks_exact(4)) {
+            out_px[0] = f16::from_f32(sanitize_f32_for_f16(src[0])).to_bits();
+            out_px[1] = f16::from_f32(sanitize_f32_for_f16(src[1])).to_bits();
+            out_px[2] = f16::from_f32(sanitize_f32_for_f16(src[2])).to_bits();
+            out_px[3] = one_f16;
+        }
+    }
+}
+
+/// 条带流式线性 `F32x4` SIMD Lanczos3 降采样并直出 `RGBA16F`：
+/// 仅维护 `<= 4 MiB` 源/水平条带与紧凑垂直滚动行环，消除全尺寸 `F32x4`（4K 133MB / 8K 512MB）与 `dst_img` 峰值内存。
+pub(crate) fn resize_linear_f32_strips_to_rgba16f<F>(
+    sw: u32,
+    sh: u32,
+    tw: u32,
+    th: u32,
+    has_alpha: bool,
+    fill_row: F,
+) -> MiaoResult<Vec<u16>>
+where
+    F: Fn(usize, &mut [f32]) + Sync,
+{
+    let (sw_u, sh_u, tw_u, th_u) = (sw as usize, sh as usize, tw as usize, th as usize);
+    if sw_u == 0 || sh_u == 0 || tw_u == 0 || th_u == 0 {
+        return Err(MiaoError::InvalidArgs("HDR 缩放尺寸不得为 0".into()));
+    }
+    let row_f32_src = sw_u
+        .checked_mul(4)
+        .ok_or_else(|| MiaoError::InvalidArgs("HDR 源行宽溢出".into()))?;
+    let row_bytes_src = row_f32_src.saturating_mul(4);
+    let strip_rows = (4 * 1024 * 1024 / row_bytes_src.max(1)).clamp(8, 64).min(sh_u);
+
+    let mut src_strip = vec![0.0f32; strip_rows * row_f32_src];
+    let row_floats = tw_u * 4;
+    let mut h_strip = if tw_u != sw_u {
+        vec![0.0f32; strip_rows * row_floats]
+    } else {
+        Vec::new()
+    };
+
+    let vtable = VerticalLanczosTable::build(sh_u, th_u);
+    let mut ring = vec![0.0f32; vtable.ring_len * row_floats];
+    let mut out_rgba16f = vec![0u16; th_u * row_floats];
+    let one_f16 = f16::from_f32(1.0).to_bits();
+
+    let mut resizer = Resizer::new();
+    let opts = ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3))
+        .use_alpha(false);
+
+    let mut active_lo = 0usize;
+    let mut active_hi = 0usize;
+    let mut y = 0usize;
+    while y < sh_u {
+        let count = (sh_u - y).min(strip_rows);
+        let used_src_f32 = count * row_f32_src;
+        if count * sw_u >= 16_384 {
+            src_strip[..used_src_f32]
+                .par_chunks_exact_mut(row_f32_src)
+                .enumerate()
+                .for_each(|(r, dst_row)| fill_row(y + r, dst_row));
+        } else {
+            for (r, dst_row) in src_strip[..used_src_f32]
+                .chunks_exact_mut(row_f32_src)
+                .enumerate()
+            {
+                fill_row(y + r, dst_row);
+            }
         }
 
-        // 2) SIMD `F32x4` Lanczos3 重采样（已显式预乘，设置 `.use_alpha(false)`）
-        let mut dst_img = Image::new(tw, th, PixelType::F32x4);
-        {
-            // SAFETY: `rgba_f32` 为 `Vec<f32>`，4 字节对齐，字节长恰好为 `w * h * 16`，匹配 `PixelType::F32x4`；
-            // 块结束即释放 `src_img` 与 `src_bytes`，早于 `drop(rgba_f32)`。
+        let horiz_rows: &[f32] = if tw_u != sw_u {
+            let used_dst_f32 = count * row_floats;
+            // SAFETY: `src_strip` 与 `h_strip` 均为独立已初始化 `Vec<f32>`，4 字节对齐且字节长度严格匹配 `PixelType::F32x4`。
             let src_bytes: &[u8] = unsafe {
-                std::slice::from_raw_parts(rgba_f32.as_ptr().cast::<u8>(), rgba_f32.len() * 4)
+                std::slice::from_raw_parts(src_strip.as_ptr().cast::<u8>(), used_src_f32 * 4)
             };
-            let src_img = ImageRef::new(self.width, self.height, src_bytes, PixelType::F32x4)
-                .map_err(|e| MiaoError::DecodeFailed(format!("HDR 线性源图封装失败: {e}")))?;
-            let mut resizer = Resizer::new();
-            let opts = ResizeOptions::new()
-                .resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3))
-                .use_alpha(false);
+            let dst_bytes: &mut [u8] = unsafe {
+                std::slice::from_raw_parts_mut(h_strip.as_mut_ptr().cast::<u8>(), used_dst_f32 * 4)
+            };
+            let src_img = ImageRef::new(sw, count as u32, src_bytes, PixelType::F32x4)
+                .map_err(|e| MiaoError::DecodeFailed(format!("HDR 条带源图封装失败: {e}")))?;
+            let mut dst_img = Image::from_slice_u8(tw, count as u32, dst_bytes, PixelType::F32x4)
+                .map_err(|e| MiaoError::DecodeFailed(format!("HDR 条带目标图封装失败: {e}")))?;
             resizer
                 .resize(&src_img, &mut dst_img, &opts)
-                .map_err(|e| MiaoError::DecodeFailed(format!("HDR 线性 SIMD 缩放失败: {e}")))?;
-        }
-        drop(rgba_f32);
-
-        // 3) 单遍反预乘并重新打包为 `RGBA16F`（零中间 `Vec<f32>` 分配）
-        let dst_bytes = dst_img.into_vec();
-        let has_alpha = any_transparent.load(Ordering::Relaxed);
-        let one_f16 = f16::from_f32(1.0).to_bits();
-        let mut dst = vec![0u16; dst_px * 4];
-        let repack = |(out_px, in_bytes): (&mut [u16], &[u8])| {
-            let mut r = f32::from_ne_bytes([in_bytes[0], in_bytes[1], in_bytes[2], in_bytes[3]]);
-            let mut g = f32::from_ne_bytes([in_bytes[4], in_bytes[5], in_bytes[6], in_bytes[7]]);
-            let mut b = f32::from_ne_bytes([in_bytes[8], in_bytes[9], in_bytes[10], in_bytes[11]]);
-            if has_alpha {
-                let a = f32::from_ne_bytes([in_bytes[12], in_bytes[13], in_bytes[14], in_bytes[15]]).clamp(0.0, 1.0);
-                if a > 1e-5 {
-                    let inv = 1.0 / a;
-                    r *= inv;
-                    g *= inv;
-                    b *= inv;
-                } else {
-                    r = 0.0;
-                    g = 0.0;
-                    b = 0.0;
-                }
-                out_px[3] = f16::from_f32(a).to_bits();
-            } else {
-                out_px[3] = one_f16;
-            }
-            out_px[0] = f16::from_f32(sanitize_f32_for_f16(r)).to_bits();
-            out_px[1] = f16::from_f32(sanitize_f32_for_f16(g)).to_bits();
-            out_px[2] = f16::from_f32(sanitize_f32_for_f16(b)).to_bits();
-        };
-        if dst_px >= PAR_PIXEL_THRESHOLD {
-            dst.par_chunks_exact_mut(4)
-                .zip(dst_bytes.par_chunks_exact(16))
-                .for_each(repack);
+                .map_err(|e| MiaoError::DecodeFailed(format!("HDR 条带水平 SIMD 缩放失败: {e}")))?;
+            &h_strip[..used_dst_f32]
         } else {
-            dst.chunks_exact_mut(4)
-                .zip(dst_bytes.chunks_exact(16))
-                .for_each(repack);
-        }
+            &src_strip[..used_src_f32]
+        };
 
-        Ok(Self {
-            width: tw,
-            height: th,
-            kind: self.kind,
-            color_space: self.color_space,
-            rgba16f: dst,
-            bit_depth: self.bit_depth,
-            max_nits: self.max_nits,
-            profile_label: self.profile_label.clone(),
-        })
+        for r in 0..count {
+            let sy = y + r;
+            let src_row = &horiz_rows[r * row_floats..(r + 1) * row_floats];
+            while active_hi < th_u && vtable.y_start[active_hi] <= sy {
+                active_hi += 1;
+            }
+            for dy in active_lo..active_hi {
+                let w_idx = vtable.weight_offsets[dy] + (sy - vtable.y_start[dy]);
+                let weight = vtable.weights[w_idx];
+                let slot = (dy % vtable.ring_len) * row_floats;
+                let acc_row = &mut ring[slot..slot + row_floats];
+                for (d, &s) in acc_row.iter_mut().zip(src_row.iter()) {
+                    *d += s * weight;
+                }
+                if sy == vtable.y_end[dy] {
+                    finalize_hdr_vertical_row(
+                        acc_row,
+                        has_alpha,
+                        one_f16,
+                        &mut out_rgba16f[dy * row_floats..(dy + 1) * row_floats],
+                    );
+                    acc_row.fill(0.0);
+                }
+            }
+            while active_lo < active_hi && vtable.y_end[active_lo] <= sy {
+                active_lo += 1;
+            }
+        }
+        y += count;
     }
+
+    Ok(out_rgba16f)
+}
+
+/// 将已按需预乘 Alpha 的线性 `F32x4` 图像经条带流式 SIMD Lanczos3 缩放后直接单遍反预乘并打包为 `RGBA16F`
+/// （全程零中间 `dst_img` / `out_f32` 全尺寸拷贝）。
+pub(crate) fn resize_linear_f32_to_rgba16f(
+    rgba_f32: Vec<f32>,
+    sw: u32,
+    sh: u32,
+    tw: u32,
+    th: u32,
+    has_alpha: bool,
+) -> MiaoResult<Vec<u16>> {
+    let row_len = (sw as usize) * 4;
+    let dst = resize_linear_f32_strips_to_rgba16f(sw, sh, tw, th, has_alpha, |sy, dst_row| {
+        dst_row.copy_from_slice(&rgba_f32[sy * row_len..(sy + 1) * row_len]);
+    })?;
+    drop(rgba_f32);
+    Ok(dst)
 }
 
 /// 预计算双线性采样坐标 `(idx0 * stride, idx1 * stride, frac)`，消除内循环重复除法与 `floor`。
