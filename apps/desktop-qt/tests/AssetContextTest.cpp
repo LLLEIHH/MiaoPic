@@ -541,6 +541,75 @@ private slots:
         library.shutdown();
         engine.shutdown();
     }
+
+    void pinterestSearchCreatesSessionAndEmitsLoopbackUrl() {
+        struct SkipBrowserEnvGuard {
+            SkipBrowserEnvGuard() { qputenv("MIAOPIC_TEST_SKIP_BROWSER_OPEN", "1"); }
+            ~SkipBrowserEnvGuard() { qunsetenv("MIAOPIC_TEST_SKIP_BROWSER_OPEN"); }
+        } envGuard;
+
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString cfgDir = tmp.filePath(QStringLiteral("cfg_pin"));
+        const QString srcDir = tmp.filePath(QStringLiteral("src_pin"));
+        QVERIFY(QDir().mkpath(srcDir));
+        const QString imgPath = QDir(srcDir).filePath(QStringLiteral("pin_query_sample.png"));
+        QVERIFY(writeColoredPng(imgPath, QColor(42, 118, 210)));
+
+        const QString dbPath = tmp.filePath(QStringLiteral("pin_lib/library.db"));
+        qputenv("MIAOPIC_LIBRARY_DB", dbPath.toUtf8());
+
+        miaopic::AppShellController shell(nullptr);
+        shell.initialize(cfgDir);
+        miaopic::EngineController engine(nullptr);
+        QVERIFY(engine.initialize());
+
+        miaopic::MediaRegistry registry(nullptr);
+        registry.setCacheRoot(tmp.filePath(QStringLiteral("cache")));
+        QThreadPool pool;
+        pool.setMaxThreadCount(2);
+
+        miaopic::LibraryController library(nullptr);
+        library.initialize(&engine, &registry, &shell, cfgDir, false);
+        library.openLibrary(dbPath, false, false);
+        QTRY_VERIFY_WITH_TIMEOUT(library.libraryOpen(), 5000);
+
+        miaopic::ImportController importer(nullptr);
+        importer.initialize(&engine, &library, &shell);
+        miaopic::OrganizeController organize(nullptr);
+        organize.initialize(&engine, &library, &shell);
+        miaopic::BoardController board(nullptr);
+        board.initialize(&engine, &library, &registry, &shell);
+        miaopic::AssetContextController ctx(nullptr);
+        ctx.initialize(&engine, &library, &organize, &board, &registry, &pool, &shell, cfgDir);
+
+        QSignalSpy impSpy(&importer, &miaopic::ImportController::importCompleted);
+        importer.importPaths({imgPath}, QStringLiteral("managed"));
+        QTRY_COMPARE_WITH_TIMEOUT(impSpy.count(), 1, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(library.currentAssetCount(), 1, 5000);
+        const QString assetId = library.cardAssetIdForIndex(0);
+        QVERIFY(!assetId.isEmpty());
+
+        QSignalSpy pinSpy(&ctx, &miaopic::AssetContextController::pinterestSearchOpened);
+        ctx.searchOnPinterest(assetId);
+        QTRY_COMPARE_WITH_TIMEOUT(pinSpy.count(), 1, 10000);
+        QCOMPARE(pinSpy.at(0).at(0).toString(), assetId);
+        const QString openedUrl = pinSpy.at(0).at(1).toString();
+        QVERIFY2(openedUrl.startsWith(QStringLiteral("http://127.0.0.1:")),
+                 qPrintable(openedUrl));
+        QVERIFY2(openedUrl.contains(QStringLiteral("/pinterest-search/ps_")),
+                 qPrintable(openedUrl));
+
+        // 不存在/离线素材不发起有效会话
+        ctx.searchOnPinterest(QStringLiteral("missing_asset_id"));
+        QTest::qWait(150);
+        QCOMPARE(pinSpy.count(), 1);
+
+        pool.waitForDone();
+        library.shutdown();
+        engine.shutdown();
+    }
 };
 
 QTEST_MAIN(AssetContextTest)

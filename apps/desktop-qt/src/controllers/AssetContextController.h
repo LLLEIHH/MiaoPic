@@ -60,6 +60,7 @@ public:
                                  int startIndex = 1);
     Q_INVOKABLE void refreshThumbnails(const QStringList& assetIds);
     Q_INVOKABLE void findSimilarImages(const QString& assetId, int maxDistance = 16);
+    Q_INVOKABLE void searchOnPinterest(const QString& assetId);
     Q_INVOKABLE void searchSimilarColor(const QString& assetId, const QString& knownHex = QString());
     Q_INVOKABLE void copyPrimaryColorHex(const QString& assetId, const QString& knownHex = QString());
 
@@ -92,6 +93,7 @@ signals:
     void renameCompleted(int renamed, const QString& errorText);
     void refreshCompleted(int refreshed);
     void similarSearchCompleted(int count, const QString& targetName);
+    void pinterestSearchOpened(const QString& assetId, const QString& url);
     void exportCompleted(int exported, int failed, const QString& destDir);
     void formatConvertCompleted(int converted, int failed, const QString& summary);
     void boardSentCompleted(const QString& boardId, const QString& boardName, int added);

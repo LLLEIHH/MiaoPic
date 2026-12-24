@@ -36,6 +36,12 @@ struct FindSimilarReq {
     config_dir: Option<String>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct PinterestSearchReq {
+    asset_id: String,
+}
+
 pub(crate) fn assets_rename_sync(db_path: &Path, request_json: &str) -> MiaoFfiResult {
     let req: RenameAssetsReq = match parse_req(request_json, "rename 参数") {
         Ok(v) => v,
@@ -150,4 +156,19 @@ pub(crate) fn assets_convert_format_sync(db_path: &Path, cache_root: &Path, requ
             crate::thumb::invalidate_assets_for_cache(cache_root, &req.asset_ids);
         }
     }))
+}
+
+pub(crate) fn assets_pinterest_search_sync(
+    db_path: &Path,
+    cache_root: &Path,
+    request_json: &str,
+) -> MiaoFfiResult {
+    let req: PinterestSearchReq = match parse_req(request_json, "pinterest_search 参数") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    core_result_json(
+        crate::ai_mcp_ops::start_pinterest_search_session(db_path, cache_root, &req.asset_id)
+            .map(|s| json!(s)),
+    )
 }

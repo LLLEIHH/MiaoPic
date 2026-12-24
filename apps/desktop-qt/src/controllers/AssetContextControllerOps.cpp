@@ -1,5 +1,6 @@
 #include "controllers/AssetContextController.h"
 
+#include <QDesktopServices>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -8,6 +9,7 @@
 #include <QJsonObject>
 #include <QPointer>
 #include <QSet>
+#include <QUrl>
 
 #include <algorithm>
 #include <memory>
@@ -217,6 +219,55 @@ void AssetContextController::findSimilarImages(const QString& assetId, int maxDi
         },
         [this](const FfiCallResult&) { setBusy(false); }, dbPath.toUtf8().constData(),
         cacheRoot.toUtf8().constData(), JsonUtil::toCompact(req).constData());
+}
+
+void AssetContextController::searchOnPinterest(const QString& assetId) {
+    if (m_engine == nullptr || !m_engine->ready() || assetId.isEmpty()) return;
+    if (resolveOnlineAssetPath(assetId).isEmpty()) return;
+    const QString dbPath = currentDbPath();
+    const QString cacheRoot = currentCacheRoot();
+    if (dbPath.isEmpty() || cacheRoot.isEmpty()) {
+        showToast(QStringLiteral("当前未打开有效素材库"), QStringLiteral("error"));
+        return;
+    }
+
+    const uint64_t epoch = m_library != nullptr ? m_library->libraryEpoch() : 0;
+    setBusy(true);
+    const QJsonObject req{{QStringLiteral("assetId"), assetId}};
+    FfiAsync::dispatchOrFail(
+        m_engine->engineHandle(), m_engine->dispatcher(), this,
+        miaopic_assets_pinterest_search_async,
+        [this, epoch, assetId](const FfiCallResult& res) {
+            setBusy(false);
+            if (m_library != nullptr && m_library->libraryEpoch() != epoch) return;
+            if (!res.isOk()) {
+                showToast(res.message, QStringLiteral("error"));
+                return;
+            }
+            const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
+            const QString url = obj.value(QStringLiteral("url")).toString().trimmed();
+            if (!url.startsWith(QStringLiteral("http://127.0.0.1:"))) {
+                showToast(QStringLiteral("生成 Pinterest 搜索页面地址失败"), QStringLiteral("error"));
+                return;
+            }
+            const bool opened = qEnvironmentVariableIsSet("MIAOPIC_TEST_SKIP_BROWSER_OPEN")
+                                    ? true
+                                    : QDesktopServices::openUrl(QUrl(url));
+            if (opened) {
+                showToast(QStringLiteral("已在浏览器打开 Pinterest 相似图搜索"),
+                          QStringLiteral("ok"));
+                emit pinterestSearchOpened(assetId, url);
+            } else {
+                showToast(QStringLiteral("无法启动系统默认浏览器，请检查浏览器关联设置"),
+                          QStringLiteral("error"));
+            }
+        },
+        [this](const FfiCallResult& sub) {
+            setBusy(false);
+            showToast(sub.message, QStringLiteral("error"));
+        },
+        dbPath.toUtf8().constData(), cacheRoot.toUtf8().constData(),
+        JsonUtil::toCompact(req).constData());
 }
 
 void AssetContextController::fetchPrimaryHexThen(const QString& assetId,

@@ -525,6 +525,14 @@ struct MiaoFfiResult miaopic_assets_convert_format_async(const struct MiaoEngine
                                                          MiaoFfiAsyncCallback callback,
                                                          void *user_data);
 
+struct MiaoFfiResult miaopic_assets_pinterest_search_async(const struct MiaoEngineHandle *handle,
+                                                           uint64_t request_id,
+                                                           const char *db_path,
+                                                           const char *cache_root,
+                                                           const char *request_json,
+                                                           MiaoFfiAsyncCallback callback,
+                                                           void *user_data);
+
 struct MiaoFfiResult miaopic_board_create_async(const struct MiaoEngineHandle *handle,
                                                 uint64_t request_id,
                                                 const char *db_path,

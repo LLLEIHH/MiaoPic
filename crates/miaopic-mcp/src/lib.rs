@@ -4,6 +4,7 @@
 
 pub mod discovery;
 pub mod http_server;
+pub mod pinterest_search;
 pub mod protocol;
 pub mod stdio_cli;
 pub mod web_capture;
@@ -12,6 +13,7 @@ pub use discovery::{
     default_discovery_path, read_discovery, remove_discovery, write_discovery, McpRuntimeDiscovery,
 };
 pub use http_server::McpHttpServerHandle;
+pub use pinterest_search::{CreatedPinterestSession, PinterestSearchServerHandle};
 pub use protocol::{
     handle_jsonrpc_frame, McpRuntimeState, MutationCallback, MCP_PROTOCOL_VERSION, MCP_SERVER_NAME,
     MCP_SERVER_VERSION,

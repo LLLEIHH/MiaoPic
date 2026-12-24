@@ -279,6 +279,12 @@ Item {
             onTriggered: AssetContextController.findSimilarImages(ctxRoot.primaryId)
         }
         MContextMenuItem {
+            visible: ctxRoot.isSingle && !ctxRoot.inTrashView; enabled: !ctxRoot.isOffline
+            leadingIconName: "pinterest"
+            text: "Pinterest 搜索相似图"
+            onTriggered: AssetContextController.searchOnPinterest(ctxRoot.primaryId)
+        }
+        MContextMenuItem {
             visible: ctxRoot.isSingle && !ctxRoot.inTrashView
             text: "搜索相近色调"
             onTriggered: AssetContextController.searchSimilarColor(ctxRoot.primaryId)

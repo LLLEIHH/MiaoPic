@@ -185,7 +185,7 @@ fn bind_loopback(preferred_port: u16) -> MiaoResult<TcpListener> {
         .map_err(|e| MiaoError::IoPermission(format!("绑定 MCP 本地端口失败: {e}")))
 }
 
-fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::Result<Option<String>> {
+pub(crate) fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::Result<Option<String>> {
     let mut buf = Vec::with_capacity(128);
     let mut limited = reader.take((max_bytes + 1) as u64);
     let n = limited.read_until(b'\n', &mut buf)?;
@@ -201,7 +201,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::R
     Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
 
-fn read_http_body<R: BufRead>(
+pub(crate) fn read_http_body<R: BufRead>(
     reader: &mut R,
     chunked: bool,
     content_length: usize,
@@ -675,7 +675,7 @@ fn map_ingest_error(e: &MiaoError) -> (u16, &'static str, String) {
     (code, reason, msg)
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

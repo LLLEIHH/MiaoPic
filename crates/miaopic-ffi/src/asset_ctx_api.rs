@@ -47,3 +47,11 @@ pub unsafe extern "C" fn miaopic_assets_convert_format_async(
 ) -> MiaoFfiResult {
     dispatch_db_cache_req(handle, request_id, db_path, cache_root, request_json, false, callback, user_data, asset_ctx_ops::assets_convert_format_sync)
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_assets_pinterest_search_async(
+    handle: *const MiaoEngineHandle, request_id: u64, db_path: *const c_char, cache_root: *const c_char,
+    request_json: *const c_char, callback: MiaoFfiAsyncCallback, user_data: *mut c_void,
+) -> MiaoFfiResult {
+    dispatch_db_cache_req(handle, request_id, db_path, cache_root, request_json, false, callback, user_data, asset_ctx_ops::assets_pinterest_search_sync)
+}

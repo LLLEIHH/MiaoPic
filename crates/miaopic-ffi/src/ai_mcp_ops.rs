@@ -17,7 +17,10 @@ use miaopic_core::agent_tools::{
 use miaopic_core::db::ai_audit::{self, ActionSource};
 use miaopic_core::db::pool;
 use miaopic_core::error::MiaoError;
-use miaopic_mcp::{default_discovery_path, McpHttpServerHandle, McpRuntimeState};
+use miaopic_mcp::{
+    default_discovery_path, CreatedPinterestSession, McpHttpServerHandle, McpRuntimeState,
+    PinterestSearchServerHandle,
+};
 
 use crate::clipboard_import::effective_read_only;
 use crate::error::{MiaoFfiErrorCode, MiaoFfiResult};
@@ -34,6 +37,8 @@ struct EventTarget {
 static MCP_STATE: LazyLock<Arc<McpRuntimeState>> =
     LazyLock::new(|| Arc::new(McpRuntimeState::new(ActionSource::McpHttp)));
 static MCP_SERVER: LazyLock<Mutex<Option<McpHttpServerHandle>>> = LazyLock::new(|| Mutex::new(None));
+static PINTEREST_SERVER: LazyLock<Mutex<Option<Arc<PinterestSearchServerHandle>>>> =
+    LazyLock::new(|| Mutex::new(None));
 static MCP_EVENT_TARGET: LazyLock<RwLock<Option<EventTarget>>> = LazyLock::new(|| RwLock::new(None));
 static PENDING_CONFIRMS: LazyLock<Mutex<HashMap<String, mpsc::Sender<bool>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -148,7 +153,37 @@ pub fn shutdown_mcp_server() {
     if let Some(mut srv) = guard.take() {
         srv.stop();
     }
+    if let Ok(mut pguard) = PINTEREST_SERVER.lock() {
+        if let Some(psrv) = pguard.take() {
+            psrv.stop();
+        }
+    }
     crate::e4_ops::shutdown_watch_inboxes();
+}
+
+/// 惰性启动本机 Pinterest 相似图搜索服务并为指定素材注册一次性浏览器会话。
+pub(crate) fn start_pinterest_search_session(
+    db_path: &Path,
+    cache_root: &Path,
+    asset_id: &str,
+) -> miaopic_core::error::MiaoResult<CreatedPinterestSession> {
+    if MCP_STATE.snapshot().db_path.is_none() {
+        MCP_STATE.set_library(Some(db_path.to_path_buf()), effective_read_only(db_path, false));
+    }
+    if MCP_STATE.mutation_hook.read().is_none() {
+        install_hooks();
+    }
+    let srv = {
+        let mut guard = PINTEREST_SERVER.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = guard.as_ref() {
+            Arc::clone(existing)
+        } else {
+            let started = Arc::new(PinterestSearchServerHandle::start(Arc::clone(&MCP_STATE))?);
+            *guard = Some(Arc::clone(&started));
+            started
+        }
+    };
+    srv.create_session_for_asset(db_path, cache_root, asset_id)
 }
 
 pub fn load_config_sync(config_dir: &Path) -> MiaoFfiResult {
