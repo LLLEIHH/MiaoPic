@@ -866,9 +866,9 @@ Window {
             )
         }
 
-        // 卡片拖拽跟随提示胶囊
+        // 卡片拖拽跟随提示胶囊（原生 OS QDrag 进行中由高 DPI 缩略图随行预览替代，避免双重浮层）
         Rectangle {
-            visible: OrganizeController.cardDragActive && !OrganizeController.cardDragOverBoardWindow
+            visible: OrganizeController.cardDragActive && !OrganizeController.cardDragOverBoardWindow && !TransferController.externalDragActive
             z: 90
             x: Math.max(8, Math.min(shellRoot.width - width - 8, OrganizeController.cardDragSceneX + 14))
             y: Math.max(8, Math.min(shellRoot.height - height - 8, OrganizeController.cardDragSceneY + 14))

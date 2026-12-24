@@ -8,13 +8,24 @@
 #include <QDrag>
 #include <QFile>
 #include <QFileInfo>
+#include <QFont>
 #include <QGuiApplication>
 #include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QMimeData>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPixmap>
 #include <QProcess>
+#include <QQuickItem>
+#include <QQuickWindow>
+#include <QScreen>
+#include <QVariantList>
 #include <QVariantMap>
+
+#include <algorithm>
+#include <cmath>
 
 #ifdef Q_OS_WIN
 #ifndef WIN32_LEAN_AND_MEAN
@@ -29,6 +40,8 @@
 #include "controllers/AppShellController.h"
 #include "controllers/ColorController.h"
 #include "controllers/LibraryController.h"
+#include "controllers/OrganizeController.h"
+#include "miaopic_ffi.h"
 #include "providers/MediaImageProvider.h"
 #include "providers/MediaRegistry.h"
 
@@ -87,22 +100,217 @@ QString uniqueTargetPath(const QDir& sessionDir, const QString& fileName) {
     return direct;
 }
 
-QPixmap makeDragBadgePixmap(int count, const QString& firstName) {
-    constexpr int w = 180;
-    constexpr int h = 34;
-    QPixmap pm(w, h);
+QPixmap makeDragBadgePixmap(int count, const QString& firstName, double dpr, QPoint* outHotSpot) {
+    const double effDpr = std::clamp(dpr, 1.0, 4.0);
+    constexpr int w = 196;
+    constexpr int h = 36;
+    QPixmap pm(qRound(w * effDpr), qRound(h * effDpr));
+    pm.setDevicePixelRatio(effDpr);
     pm.fill(Qt::transparent);
     QPainter p(&pm);
     p.setRenderHint(QPainter::Antialiasing, true);
-    p.setBrush(QColor(0x20, 0x20, 0x20, 235));
-    p.setPen(QColor(0x3B, 0x82, 0xF6));
-    p.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), 8.0, 8.0);
-    p.setPen(QColor(0xED, 0xED, 0xED));
-    const QString label = count > 1 ? QStringLiteral("拖出 %1 项原图").arg(count)
-                                    : (QStringLiteral("↗ ") + firstName.left(18));
-    p.drawText(QRect(10, 0, w - 20, h), Qt::AlignVCenter | Qt::AlignLeft, label);
+    p.setBrush(QColor(0x20, 0x20, 0x24, 238));
+    p.setPen(QPen(QColor(0x3B, 0x82, 0xF6), 1.0));
+    p.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), 10.0, 10.0);
+    p.setPen(QColor(0xF3, 0xF4, 0xF6));
+    QFont f = p.font();
+    f.setPixelSize(12);
+    f.setWeight(QFont::Medium);
+    p.setFont(f);
+    const QString label = count > 1
+                              ? QStringLiteral("复制 %1 张原图").arg(count)
+                              : (firstName.isEmpty() ? QStringLiteral("复制原图")
+                                                     : (QStringLiteral("复制 ") + firstName));
+    const QString elided = p.fontMetrics().elidedText(label, Qt::ElideRight, w - 22);
+    p.drawText(QRect(11, 0, w - 22, h), Qt::AlignVCenter | Qt::AlignLeft, elided);
+    if (outHotSpot != nullptr) *outHotSpot = QPoint(14, h / 2);
     return pm;
 }
+
+QPixmap makeDragPreviewPixmap(const QImage& thumb, int count, const QString& firstName, double dpr,
+                              QPoint* outHotSpot) {
+    if (thumb.isNull()) return makeDragBadgePixmap(count, firstName, dpr, outHotSpot);
+
+    const double effDpr = std::clamp(dpr, 1.0, 4.0);
+    constexpr int canvasW = 92;
+    constexpr int canvasH = 92;
+    constexpr int cardSize = 72;
+    constexpr int cardX = 8;
+    constexpr int cardY = 12;
+    constexpr double cardRadius = 10.0;
+
+    QPixmap pm(qRound(canvasW * effDpr), qRound(canvasH * effDpr));
+    pm.setDevicePixelRatio(effDpr);
+    pm.fill(Qt::transparent);
+
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+
+    // 多选叠卡底片层，直观反馈一次拖出多张原图
+    if (count > 1) {
+        p.save();
+        p.translate(cardX + cardSize * 0.5 + 4.0, cardY + cardSize * 0.5 - 3.0);
+        p.rotate(4.5);
+        const QRectF backRect(-cardSize * 0.5, -cardSize * 0.5, cardSize, cardSize);
+        p.setBrush(QColor(0x28, 0x2A, 0x30, 210));
+        p.setPen(QPen(QColor(255, 255, 255, 75), 1.0));
+        p.drawRoundedRect(backRect, cardRadius, cardRadius);
+        p.restore();
+    }
+
+    // 柔和环境底影
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(0, 0, 0, 44));
+    p.drawRoundedRect(QRectF(cardX + 1.0, cardY + 4.0, cardSize, cardSize), cardRadius + 1.0,
+                      cardRadius + 1.0);
+    p.setBrush(QColor(0, 0, 0, 28));
+    p.drawRoundedRect(QRectF(cardX, cardY + 2.0, cardSize, cardSize), cardRadius + 0.5,
+                      cardRadius + 0.5);
+
+    const QRectF cardRect(cardX, cardY, cardSize, cardSize);
+    QPainterPath clipPath;
+    clipPath.addRoundedRect(cardRect, cardRadius, cardRadius);
+
+    p.save();
+    p.setClipPath(clipPath);
+    p.fillRect(cardRect, QColor(0x1E, 0x1F, 0x24));
+
+    const double srcW = std::max(1, thumb.width());
+    const double srcH = std::max(1, thumb.height());
+    const double scale = std::max(cardSize / srcW, cardSize / srcH);
+    const double drawW = srcW * scale;
+    const double drawH = srcH * scale;
+    const QRectF targetRect(cardX + (cardSize - drawW) * 0.5, cardY + (cardSize - drawH) * 0.5,
+                            drawW, drawH);
+    p.drawImage(targetRect, thumb);
+    p.restore();
+
+    // 外描边与内高光
+    p.setBrush(Qt::NoBrush);
+    p.setPen(QPen(QColor(255, 255, 255, 195), 1.25));
+    p.drawRoundedRect(cardRect.adjusted(0.6, 0.6, -0.6, -0.6), cardRadius - 0.5, cardRadius - 0.5);
+
+    // 多选计数徽章
+    if (count > 1) {
+        const QString badgeText = count > 99 ? QStringLiteral("99+") : QString::number(count);
+        QFont f = p.font();
+        f.setPixelSize(11);
+        f.setWeight(QFont::DemiBold);
+        p.setFont(f);
+        const int textW = p.fontMetrics().horizontalAdvance(badgeText);
+        const int badgeH = 20;
+        const int badgeW = std::max(20, textW + 12);
+        const QRectF badgeRect(std::min<double>(canvasW - badgeW - 2.0, cardX + cardSize - badgeW * 0.65),
+                               std::max<double>(2.0, cardY - 6.0), badgeW, badgeH);
+        p.setBrush(QColor(0x3B, 0x82, 0xF6));
+        p.setPen(QPen(QColor(255, 255, 255, 235), 1.5));
+        p.drawRoundedRect(badgeRect, badgeH * 0.5, badgeH * 0.5);
+        p.setPen(Qt::white);
+        p.drawText(badgeRect, Qt::AlignCenter, badgeText);
+    }
+
+    if (outHotSpot != nullptr) *outHotSpot = QPoint(14, 16);
+    return pm;
+}
+
+class AssetDragMimeData final : public QMimeData {
+public:
+    AssetDragMimeData(const TransferController* owner, QStringList assetIds,
+                      bool includeInternalFormat, bool advertiseUrls,
+                      std::shared_ptr<std::atomic_bool> outUrlsBuilt,
+                      std::shared_ptr<std::atomic_bool> outUrlsEmpty)
+        : m_owner(owner),
+          m_assetIds(std::move(assetIds)),
+          m_advertiseUrls(advertiseUrls),
+          m_urlsBuiltFlag(std::move(outUrlsBuilt)),
+          m_urlsEmptyFlag(std::move(outUrlsEmpty)) {
+        if (includeInternalFormat) {
+            QJsonArray arr;
+            for (const QString& id : m_assetIds) arr.append(id);
+            setData(TransferController::kInternalAssetDragMime,
+                    QJsonDocument(arr).toJson(QJsonDocument::Compact));
+        }
+#ifdef Q_OS_WIN
+        if (m_advertiseUrls) {
+            // 显式声明 Win32 CFSTR_PREFERREDDROPEFFECT = DROPEFFECT_COPY (1)，确保资源管理器/微信/QQ 等严格执行复制而非移动
+            constexpr uint32_t kWinDropEffectCopy = 1U;
+            static_assert(sizeof(kWinDropEffectCopy) == 4);
+            setData(TransferController::kWinPreferredDropEffectMime,
+                    QByteArray(reinterpret_cast<const char*>(&kWinDropEffectCopy),
+                               sizeof(kWinDropEffectCopy)));
+        }
+#endif
+    }
+
+    [[nodiscard]] QStringList formats() const override {
+        QStringList list = QMimeData::formats();
+        if (hasUriList() && !list.contains(QStringLiteral("text/uri-list"))) {
+            list.append(QStringLiteral("text/uri-list"));
+        }
+        return list;
+    }
+
+    [[nodiscard]] bool hasFormat(const QString& mimeType) const override {
+        if (mimeType == QLatin1String("text/uri-list")) return hasUriList();
+        return QMimeData::hasFormat(mimeType);
+    }
+
+protected:
+    [[nodiscard]] QVariant retrieveData(const QString& mimeType, QMetaType type) const override {
+        // 阻断 Qt 基类将 text/uri-list 隐式降级为 text/plain：避免微信/QQ/浏览器富文本输入框误将 file:/// 路径当文字粘贴
+        if (mimeType == QLatin1String("text/plain") ||
+            mimeType.startsWith(QLatin1String("text/plain;"))) {
+            return {};
+        }
+        if (mimeType == QLatin1String("text/uri-list")) {
+            if (!m_advertiseUrls) return {};
+            ensureUrlsResolved();
+            if (m_cachedUrls.isEmpty()) return {};
+            if (type.id() == QMetaType::QByteArray || type.id() == QMetaType::QString) {
+                QByteArray encoded;
+                for (const QUrl& u : m_cachedUrls) {
+                    encoded += u.toEncoded();
+                    encoded += "\r\n";
+                }
+                return type.id() == QMetaType::QString ? QVariant(QString::fromUtf8(encoded))
+                                                       : QVariant(encoded);
+            }
+            if (type == QMetaType::fromType<QList<QUrl>>()) {
+                return QVariant::fromValue(m_cachedUrls);
+            }
+            QVariantList varList;
+            varList.reserve(m_cachedUrls.size());
+            for (const QUrl& u : m_cachedUrls) varList.append(QVariant::fromValue(u));
+            return varList;
+        }
+        return QMimeData::retrieveData(mimeType, type);
+    }
+
+private:
+    [[nodiscard]] bool hasUriList() const {
+        if (!m_advertiseUrls) return false;
+        return !m_urlsResolved || !m_cachedUrls.isEmpty();
+    }
+
+    void ensureUrlsResolved() const {
+        if (m_urlsResolved) return;
+        m_urlsResolved = true;
+        if (m_owner != nullptr) {
+            m_cachedUrls = m_owner->buildDragUrls(m_assetIds);
+        }
+        if (m_urlsBuiltFlag) m_urlsBuiltFlag->store(true, std::memory_order_relaxed);
+        if (m_urlsEmptyFlag) m_urlsEmptyFlag->store(m_cachedUrls.isEmpty(), std::memory_order_relaxed);
+    }
+
+    QPointer<const TransferController> m_owner;
+    QStringList m_assetIds;
+    bool m_advertiseUrls = false;
+    std::shared_ptr<std::atomic_bool> m_urlsBuiltFlag;
+    std::shared_ptr<std::atomic_bool> m_urlsEmptyFlag;
+    mutable bool m_urlsResolved = false;
+    mutable QList<QUrl> m_cachedUrls;
+};
 
 }  // namespace
 
@@ -144,11 +352,13 @@ void TransferController::cancelPendingPreloads() {
 }
 
 void TransferController::initialize(LibraryController* libraryCtrl, MediaRegistry* registry,
-                                    QThreadPool* decodePool, AppShellController* shellCtrl) {
+                                    QThreadPool* decodePool, AppShellController* shellCtrl,
+                                    OrganizeController* organizeCtrl) {
     m_libraryCtrl = libraryCtrl;
     m_registry = registry;
     m_pool = decodePool;
     m_shellCtrl = shellCtrl;
+    m_organizeCtrl = organizeCtrl;
 }
 
 bool TransferController::resolveOnlinePath(const QString& assetId, QString* outPath,
@@ -312,23 +522,167 @@ QList<QUrl> TransferController::buildDragUrls(const QStringList& assetIds) const
     return urls;
 }
 
+bool TransferController::hasAnyOnlineAsset(const QStringList& assetIds,
+                                           bool checkDiskExists) const {
+    for (const QString& id : assetIds) {
+        if (resolveOnlinePath(id, nullptr, nullptr, nullptr, nullptr, checkDiskExists)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::unique_ptr<QMimeData> TransferController::createDragMimeData(
+    const QStringList& assetIds, bool includeInternalFormat,
+    std::shared_ptr<std::atomic_bool> outUrlsBuilt,
+    std::shared_ptr<std::atomic_bool> outUrlsEmpty) const {
+    const bool advertiseUrls = hasAnyOnlineAsset(assetIds, false);
+    return std::make_unique<AssetDragMimeData>(this, assetIds, includeInternalFormat, advertiseUrls,
+                                               std::move(outUrlsBuilt), std::move(outUrlsEmpty));
+}
+
+QImage TransferController::lookupCachedDragThumb(const QString& assetId) const {
+    if (m_registry == nullptr || assetId.isEmpty()) return {};
+    const QString key = QStringLiteral("asset/") + assetId;
+
+    // 1) 优先零磁盘 I/O 命中 Rust 缩略图内存 LRU（画廊刚可见的卡片几乎 100% 命中）
+    MediaSourceEntry srcEntry;
+    const QString cacheRoot = m_registry->cacheRoot();
+    if (!cacheRoot.isEmpty() && m_registry->lookupSource(key, &srcEntry) && !srcEntry.forceOffline) {
+        const QByteArray aidUtf8 = key.toUtf8();
+        const QByteArray srcUtf8 = srcEntry.sourcePath.toUtf8();
+        const QByteArray cacheUtf8 = cacheRoot.toUtf8();
+        const QByteArray hashUtf8 = srcEntry.fileHash.trimmed().toUtf8();
+        const uint32_t bucket = m_registry->recommendedBucket();
+        const uint8_t tier = m_registry->thumbTier();
+        const uint8_t displayTier = m_registry->displayTier();
+        const uint32_t dispEdge =
+            m_libraryCtrl != nullptr
+                ? static_cast<uint32_t>(std::max(0, m_libraryCtrl->displayThumbEdge()))
+                : 0U;
+
+        auto tryHit = [&](uint32_t reqEdge) -> QImage {
+            const MiaoFfiThumbRequest req{aidUtf8.constData(),
+                                          srcUtf8.constData(),
+                                          cacheUtf8.constData(),
+                                          hashUtf8.isEmpty() ? nullptr : hashUtf8.constData(),
+                                          bucket,
+                                          tier,
+                                          displayTier,
+                                          0,
+                                          0,
+                                          reqEdge,
+                                          true};
+            MiaoFfiImageResult hit = miaopic_thumb_try_mem_hit(req);
+            QImage img;
+            if (hit.status.code == MiaoFfiErrorCode_Ok && hit.rgba_ptr != nullptr &&
+                hit.width > 0 && hit.height > 0) {
+                img = wrapRustRgba8Image(hit.rgba_ptr, hit.rgba_len, hit.rgba_cap,
+                                         hit.rgba_arc_ctx, hit.width, hit.height,
+                                         hit.premultiplied);
+            }
+            miaopic_ffi_image_result_free(hit);
+            return img;
+        };
+
+        if (dispEdge > 0) {
+            if (QImage img = tryHit(dispEdge); !img.isNull()) return img;
+        }
+        if (QImage img = tryHit(0); !img.isNull()) return img;
+    }
+
+    // 2) 兜底查内存高清预览 LRU（如从灯箱“↗ 拖出”启动时）
+    QImage preview;
+    if (m_registry->lookupPreviewImage(key, &preview) && !preview.isNull()) return preview;
+    return {};
+}
+
+void TransferController::markInternalDropHandled() {
+    m_internalDropHandled = true;
+}
+
 bool TransferController::startExternalFileDrag(const QStringList& assetIds, QObject* sourceObject) {
-    const QList<QUrl> urls = buildDragUrls(assetIds);
-    if (urls.isEmpty()) {
+    return executeAssetDrag(assetIds, sourceObject, false);
+}
+
+bool TransferController::startGalleryCardDrag(const QStringList& assetIds, QObject* sourceObject) {
+    return executeAssetDrag(assetIds, sourceObject, true);
+}
+
+bool TransferController::executeAssetDrag(const QStringList& assetIds, QObject* sourceObject,
+                                          bool allowInternalTargets) {
+    if (assetIds.isEmpty() || m_externalDragActive) return false;
+
+    const bool writable = (m_libraryCtrl != nullptr && !m_libraryCtrl->readOnly());
+    const bool hasOnline = hasAnyOnlineAsset(assetIds, !allowInternalTargets);
+    if (!hasOnline && (!allowInternalTargets || !writable)) {
         showToast(QStringLiteral("所选素材均处于离线或不可访问状态，无法拖出原图"),
                   QStringLiteral("error"));
         return false;
     }
+
+    double dpr = 1.0;
+    if (auto* item = qobject_cast<QQuickItem*>(sourceObject);
+        item != nullptr && item->window() != nullptr &&
+        item->window()->effectiveDevicePixelRatio() > 0.25) {
+        dpr = static_cast<double>(item->window()->effectiveDevicePixelRatio());
+    } else if (m_shellCtrl != nullptr && m_shellCtrl->windowDpr() > 0.25) {
+        dpr = m_shellCtrl->windowDpr();
+    } else if (const QScreen* scr = QGuiApplication::primaryScreen(); scr != nullptr) {
+        dpr = static_cast<double>(scr->devicePixelRatio());
+    }
+
+    QString firstName;
+    resolveOnlinePath(assetIds.first(), nullptr, nullptr, &firstName, nullptr, false);
+    if (firstName.isEmpty() && m_libraryCtrl != nullptr) {
+        firstName =
+            m_libraryCtrl->assetById(assetIds.first()).value(QStringLiteral("fileName")).toString();
+    }
+    const QImage thumb = lookupCachedDragThumb(assetIds.first());
+    QPoint hotSpot(14, 16);
+    const QPixmap dragPm =
+        makeDragPreviewPixmap(thumb, static_cast<int>(assetIds.size()), firstName, dpr, &hotSpot);
+
+    auto urlsBuilt = std::make_shared<std::atomic_bool>(false);
+    auto urlsEmpty = std::make_shared<std::atomic_bool>(false);
+    std::unique_ptr<QMimeData> mime = createDragMimeData(assetIds, true, urlsBuilt, urlsEmpty);
+
     // Qt 规范要求 QDrag 必须堆分配（嵌套 drag->exec() 期间父对象销毁时避免对栈地址 delete）
     auto* drag = new QDrag(sourceObject != nullptr ? sourceObject : static_cast<QObject*>(this));
-    auto* mime = new QMimeData();
-    mime->setUrls(urls);
-    mime->setText(QDir::toNativeSeparators(urls.first().toLocalFile()));
-    drag->setMimeData(mime);
-    drag->setPixmap(makeDragBadgePixmap(static_cast<int>(urls.size()),
-                                        QFileInfo(urls.first().toLocalFile()).fileName()));
-    drag->setHotSpot(QPoint(14, 17));
-    drag->exec(Qt::CopyAction);
+    drag->setMimeData(mime.release());
+    drag->setPixmap(dragPm);
+    drag->setHotSpot(hotSpot);
+
+    m_externalDragActive = true;
+    m_internalDropHandled = false;
+    m_activeDragAssetIds = assetIds;
+    emit externalDragChanged();
+
+    const bool startedOrganizeDrag =
+        allowInternalTargets && writable && m_organizeCtrl != nullptr;
+    if (startedOrganizeDrag) {
+        m_organizeCtrl->beginCardDrag(assetIds, 0.0, 0.0);
+    }
+
+    QPointer<TransferController> self(this);
+    // 严格仅允许 Qt::CopyAction（禁止 MoveAction），保证拖到资源管理器/微信/QQ/浏览器时始终是复制原图
+    drag->exec(Qt::CopyAction, Qt::CopyAction);
+
+    if (!self) return true;
+    const bool handledInternally = m_internalDropHandled;
+    m_externalDragActive = false;
+    m_internalDropHandled = false;
+    m_activeDragAssetIds.clear();
+    emit externalDragChanged();
+    if (startedOrganizeDrag && m_organizeCtrl != nullptr) {
+        m_organizeCtrl->cancelCardDrag();
+    }
+
+    if (!handledInternally && urlsBuilt->load(std::memory_order_relaxed) &&
+        urlsEmpty->load(std::memory_order_relaxed)) {
+        showToast(QStringLiteral("原图文件不存在或所在磁盘卷已离线，无法拖出复制"),
+                  QStringLiteral("error"));
+    }
     return true;
 }
 

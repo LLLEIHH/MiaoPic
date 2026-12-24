@@ -808,4 +808,15 @@ void OrganizeController::cancelCardDrag() {
     emit cardDragChanged();
 }
 
+void OrganizeController::dropAssetsOnSidebarBoard(const QString& boardId,
+                                                  const QStringList& assetIds) {
+    if (boardId.isEmpty() || assetIds.isEmpty() || !ensureWritable(QStringLiteral("dropBoard"))) {
+        return;
+    }
+    if (m_libraryCtrl != nullptr && m_libraryCtrl->activeSection() == QStringLiteral("trash")) {
+        return;
+    }
+    emit boardSidebarDropRequested(boardId, assetIds);
+}
+
 }  // namespace miaopic

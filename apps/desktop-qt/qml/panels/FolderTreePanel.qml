@@ -149,7 +149,7 @@ ColumnLayout {
     function cancelInlineRename(): void { treeRoot.editingFolderId = "" }
 
     function syncDragHover(): void {
-        if (!OrganizeController.cardDragActive) return
+        if (!OrganizeController.cardDragActive || TransferController.externalDragActive) return
         if (!folderList.visible || !treeRoot.visible || folderList.width <= 0 || folderList.height <= 0) {
             OrganizeController.setHoveredDropFolder("")
             return
@@ -494,6 +494,36 @@ ColumnLayout {
                 Behavior on color { ColorAnimation { duration: Theme.animMicro } }
 
                 HoverHandler { id: rowHover }
+
+                DropArea {
+                    anchors.fill: parent
+                    enabled: !fRow.isInlineDraft && !LibraryController.readOnly
+                    keys: ["application/x-miaopic-asset-ids"]
+                    onEntered: (drag) => {
+                        if (!TransferController.externalDragActive) { drag.accepted = false; return }
+                        const listPt = fRow.mapToItem(folderList, drag.x, drag.y)
+                        if (listPt.x < 0 || listPt.y < 0 || listPt.x > folderList.width || listPt.y > folderList.height) {
+                            drag.accepted = false
+                            return
+                        }
+                        OrganizeController.setHoveredDropFolder(fRow.folderId)
+                        drag.accept(Qt.CopyAction)
+                    }
+                    onExited: {
+                        if (OrganizeController.hoveredDropFolderId === fRow.folderId)
+                            OrganizeController.setHoveredDropFolder("")
+                    }
+                    onDropped: (drop) => {
+                        if (!TransferController.externalDragActive) { drop.accepted = false; return }
+                        const ids = TransferController.activeDragAssetIds
+                        OrganizeController.setHoveredDropFolder("")
+                        if (ids && ids.length > 0) {
+                            TransferController.markInternalDropHandled()
+                            OrganizeController.assignFolders(ids, [fRow.folderId], "add")
+                        }
+                        drop.accept(Qt.CopyAction)
+                    }
+                }
 
                 // 层级引导连线
                 Repeater {

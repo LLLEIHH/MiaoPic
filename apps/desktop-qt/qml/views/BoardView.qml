@@ -29,6 +29,10 @@ Item {
     property real extDragX: 0
     property real extDragY: 0
     property int extDragCount: 1
+    property bool internalDragActive: false
+    property real internalDragX: 0
+    property real internalDragY: 0
+    property int internalDragCount: 1
     property var dropTargetFrame: ({})
 
     readonly property bool cropOverlayActive: cropOverlay.active
@@ -43,12 +47,13 @@ Item {
         && !LibraryController.readOnly
     readonly property bool anyDragActive: (boardView.galleryWinDragOver && boardView.canDropAt(boardView.galleryDropLocalPos.x, boardView.galleryDropLocalPos.y))
         || (boardView.drawerDragActive && boardView.canDropAt(boardView.drawerDragX, boardView.drawerDragY))
-        || (boardView.extDragActive && BoardController.boardOpen && !LibraryController.readOnly)
+        || ((boardView.extDragActive || boardView.internalDragActive) && BoardController.boardOpen && !LibraryController.readOnly)
     readonly property point galleryDropLocalPos: {
         if (!boardView.galleryWinDragOver) return Qt.point(-1, -1)
         return boardView.mapFromItem(null, OrganizeController.cardDragBoardWinX, OrganizeController.cardDragBoardWinY)
     }
     readonly property point activeDropPos: {
+        if (boardView.internalDragActive) return Qt.point(boardView.internalDragX, boardView.internalDragY)
         if (boardView.extDragActive) return Qt.point(boardView.extDragX, boardView.extDragY)
         if (boardView.drawerDragActive) return Qt.point(boardView.drawerDragX, boardView.drawerDragY)
         if (boardView.galleryWinDragOver) return boardView.galleryDropLocalPos
@@ -62,7 +67,8 @@ Item {
                 ? ("松手导入并放入「" + frameTitle + "」")
                 : ("松手导入并放入白板" + (boardView.extDragCount > 1 ? (" (" + boardView.extDragCount + " 项)") : ""))
         }
-        const cnt = boardView.drawerDragActive ? 1 : OrganizeController.cardDragCount
+        const cnt = boardView.drawerDragActive ? 1
+            : (boardView.internalDragActive ? boardView.internalDragCount : OrganizeController.cardDragCount)
         return frameTitle.length > 0
             ? ("松手将 " + cnt + " 项放入「" + frameTitle + "」")
             : ("松手将 " + cnt + " 项放入白板")
@@ -556,18 +562,43 @@ Item {
         }
     }
 
-    // 外部系统文件拖入白板画布 DropArea（按当前库模式导入后自动落到光标世界坐标）
+    // 外部系统文件与跨窗画廊素材统一拖入白板画布 DropArea
     DropArea {
         id: boardExternalDropArea
-        anchors.fill: parent
+        anchors {
+            fill: parent
+            topMargin: Math.max(0, boardView.topHudOffset - 8)
+            rightMargin: (boardView.drawerOpen && drawerPanel.visible) ? (drawerPanel.width + 4) : 0
+        }
         enabled: BoardController.boardOpen && !LibraryController.readOnly
         z: 34
 
-        onEntered: (drag) => {
-            if (drag.hasUrls && boardView.canDropAt(drag.x, drag.y)) {
+        function isInternalAssetDrag(d: var): bool {
+            return TransferController.externalDragActive
+                && d.formats.indexOf("application/x-miaopic-asset-ids") >= 0
+        }
+
+        function handleDragMove(drag: var): void {
+            const pt = boardExternalDropArea.mapToItem(boardView, drag.x, drag.y)
+            if (isInternalAssetDrag(drag)) {
+                boardView.extDragActive = false
+                if (LibraryController.activeSection !== "trash" && boardView.canDropAt(pt.x, pt.y)) {
+                    boardView.internalDragActive = true
+                    boardView.internalDragX = pt.x
+                    boardView.internalDragY = pt.y
+                    boardView.internalDragCount = Math.max(1, TransferController.activeDragCount)
+                    drag.accept(Qt.CopyAction)
+                } else {
+                    boardView.internalDragActive = false
+                    drag.accepted = false
+                }
+                return
+            }
+            boardView.internalDragActive = false
+            if (drag.hasUrls && boardView.canDropAt(pt.x, pt.y)) {
                 boardView.extDragActive = true
-                boardView.extDragX = drag.x
-                boardView.extDragY = drag.y
+                boardView.extDragX = pt.x
+                boardView.extDragY = pt.y
                 boardView.extDragCount = Math.max(1, drag.urls.length)
                 drag.acceptProposedAction()
             } else {
@@ -575,26 +606,35 @@ Item {
                 drag.accepted = false
             }
         }
-        onPositionChanged: (drag) => {
-            if (drag.hasUrls && boardView.canDropAt(drag.x, drag.y)) {
-                boardView.extDragActive = true
-                boardView.extDragX = drag.x
-                boardView.extDragY = drag.y
-                boardView.extDragCount = Math.max(1, drag.urls.length)
-                drag.acceptProposedAction()
-            } else {
-                boardView.extDragActive = false
-                drag.accepted = false
-            }
-        }
-        onExited: boardView.extDragActive = false
-        onDropped: (drop) => {
-            const ok = drop.hasUrls && boardView.canDropAt(drop.x, drop.y)
-            const dropX = drop.x
-            const dropY = drop.y
+
+        onEntered: (drag) => handleDragMove(drag)
+        onPositionChanged: (drag) => handleDragMove(drag)
+        onExited: {
             boardView.extDragActive = false
+            boardView.internalDragActive = false
+        }
+        onDropped: (drop) => {
+            const pt = boardExternalDropArea.mapToItem(boardView, drop.x, drop.y)
+            const internal = isInternalAssetDrag(drop)
+            boardView.extDragActive = false
+            boardView.internalDragActive = false
+            if (internal) {
+                if (LibraryController.activeSection !== "trash" && boardView.canDropAt(pt.x, pt.y)) {
+                    const ids = TransferController.activeDragAssetIds
+                    if (ids && ids.length > 0) {
+                        const w = boardView.screenToWorld(pt.x, pt.y)
+                        TransferController.markInternalDropHandled()
+                        BoardController.dropImageNodesAtWorld(ids, w.x, w.y)
+                        drop.accept(Qt.CopyAction)
+                        return
+                    }
+                }
+                drop.accepted = false
+                return
+            }
+            const ok = drop.hasUrls && boardView.canDropAt(pt.x, pt.y)
             if (ok) {
-                const w = boardView.screenToWorld(dropX, dropY)
+                const w = boardView.screenToWorld(pt.x, pt.y)
                 ImportController.importUrlsForBoard(drop.urls, BoardController.boardId, w.x, w.y)
                 drop.acceptProposedAction()
             }
@@ -666,7 +706,7 @@ Item {
         Rectangle {
             visible: boardView.anyDragActive
             x: Math.max(10, Math.min(boardView.width - width - 10, boardView.activeDropPos.x + 14))
-            y: Math.max(boardView.topHudOffset, Math.min(boardView.height - height - 10, boardView.activeDropPos.y + 14))
+            y: Math.max(boardView.topHudOffset, Math.min(boardView.height - height - 10, boardView.activeDropPos.y + (boardView.internalDragActive ? 78 : 14)))
             width: boardDropHintLbl.implicitWidth + 20
             height: 28
             radius: Theme.radiusSearch

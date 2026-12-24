@@ -115,6 +115,8 @@ public:
                                          const QString& boardName = QString());
     Q_INVOKABLE void finishCardDrag();
     Q_INVOKABLE void cancelCardDrag();
+    Q_INVOKABLE void dropAssetsOnSidebarBoard(const QString& boardId,
+                                              const QStringList& assetIds);
 
     [[nodiscard]] QVariantMap activeDetail() const { return m_activeDetail; }
     [[nodiscard]] QString activeDetailAssetId() const { return m_activeDetailAssetId; }

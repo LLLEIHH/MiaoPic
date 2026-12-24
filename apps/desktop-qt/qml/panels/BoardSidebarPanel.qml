@@ -20,7 +20,7 @@ ColumnLayout {
     function cancelInlineRename(): void { boardPanel.editingBoardId = "" }
 
     function syncBoardDragHover(): void {
-        if (!OrganizeController.cardDragActive) return
+        if (!OrganizeController.cardDragActive || TransferController.externalDragActive) return
         if (!boardPanel.visible || boardPanel.collapsed || OrganizeController.cardDragOverBoardWindow || LibraryController.activeSection === "trash") {
             OrganizeController.setHoveredDropBoard("", "")
             return
@@ -125,6 +125,39 @@ ColumnLayout {
             Behavior on color { ColorAnimation { duration: Theme.animMicro } }
 
             HoverHandler { id: bHover }
+
+            DropArea {
+                anchors.fill: parent
+                enabled: !LibraryController.readOnly && LibraryController.activeSection !== "trash"
+                keys: ["application/x-miaopic-asset-ids"]
+                onEntered: (drag) => {
+                    if (!TransferController.externalDragActive) { drag.accepted = false; return }
+                    if (boardPanel.clipBoundsItem !== null) {
+                        const clipPt = bRow.mapToItem(boardPanel.clipBoundsItem, drag.x, drag.y)
+                        if (clipPt.x < 0 || clipPt.x > boardPanel.clipBoundsItem.width
+                            || clipPt.y < 0 || clipPt.y > boardPanel.clipBoundsItem.height) {
+                            drag.accepted = false
+                            return
+                        }
+                    }
+                    OrganizeController.setHoveredDropBoard(bRow.bid, bRow.displayName)
+                    drag.accept(Qt.CopyAction)
+                }
+                onExited: {
+                    if (OrganizeController.hoveredDropBoardId === bRow.bid)
+                        OrganizeController.setHoveredDropBoard("", "")
+                }
+                onDropped: (drop) => {
+                    if (!TransferController.externalDragActive) { drop.accepted = false; return }
+                    const ids = TransferController.activeDragAssetIds
+                    OrganizeController.setHoveredDropBoard("", "")
+                    if (ids && ids.length > 0) {
+                        TransferController.markInternalDropHandled()
+                        OrganizeController.dropAssetsOnSidebarBoard(bRow.bid, ids)
+                    }
+                    drop.accept(Qt.CopyAction)
+                }
+            }
 
             MouseArea {
                 visible: !bRow.isInlineRenaming; anchors.fill: parent; cursorShape: Qt.PointingHandCursor

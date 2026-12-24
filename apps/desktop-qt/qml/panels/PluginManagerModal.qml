@@ -702,7 +702,21 @@ MGlassSplitModal {
             id: pluginDropArea
             anchors.fill: parent
             keys: ["text/uri-list"]
+            onEntered: (drag) => {
+                if (TransferController.externalDragActive
+                    || drag.formats.indexOf("application/x-miaopic-asset-ids") >= 0) {
+                    drag.accepted = false
+                    return
+                }
+                if (drag.hasUrls) drag.acceptProposedAction()
+                else drag.accepted = false
+            }
             onDropped: (drop) => {
+                if (TransferController.externalDragActive
+                    || drop.formats.indexOf("application/x-miaopic-asset-ids") >= 0) {
+                    drop.accepted = false
+                    return
+                }
                 if (drop.hasUrls && drop.urls.length > 0) {
                     const p = PluginController.urlToLocalPath(drop.urls[0])
                     if (p.length > 0) PluginController.inspectPluginSource(p)

@@ -115,7 +115,8 @@ void AppCoordinator::initialize(QGuiApplication& app, const FontLoadSummary& fon
                                     &m_appShellController);
     m_searchController.initialize(&m_engineController, &m_libraryController, &m_appShellController);
     m_transferController.initialize(&m_libraryController, m_mediaLabController.registry(),
-                                    m_mediaLabController.decodePool(), &m_appShellController);
+                                    m_mediaLabController.decodePool(), &m_appShellController,
+                                    &m_organizeController);
     m_boardController.initialize(&m_engineController, &m_libraryController,
                                  m_mediaLabController.registry(), &m_appShellController);
     m_pluginController.initialize(&m_engineController, &m_libraryController, &m_organizeController,

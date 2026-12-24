@@ -35,6 +35,16 @@ void MasonryViewportItem::resetDragInteraction() {
     if (wasCardDragging) emit cardDragCancelled();
 }
 
+void MasonryViewportItem::adoptNativeCardDrag() {
+    // 原生 OS QDrag 会接管鼠标捕获并触发 mouseUngrabEvent()：
+    // 提前退出内部 CardDrag 状态并清除悬停，避免误发 cardDragCancelled() 或残留卡片悬停态。
+    m_pressing = false;
+    m_pressHitIndex = -1;
+    m_dragMode = DragMode::None;
+    m_preDragSelection.clear();
+    setHoverState(-1);
+}
+
 void MasonryViewportItem::setSelectedIndex(int idx) {
     if (idx < 0) {
         clearSelection();
@@ -170,7 +180,9 @@ void MasonryViewportItem::mouseMoveEvent(QMouseEvent* event) {
             if (!m_selectedIndices.contains(m_pressHitIndex)) selectSingle(m_pressHitIndex);
             const QPointF s = mapToScene(cur);
             const QPointF g = event->globalPosition();
+            QPointer<MasonryViewportItem> self(this);
             emit cardDragStarted(selectedIndices(), s.x(), s.y(), g.x(), g.y());
+            if (!self) return;
             event->accept();
             return;
         }

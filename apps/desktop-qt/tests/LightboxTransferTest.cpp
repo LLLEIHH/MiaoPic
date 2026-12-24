@@ -5,6 +5,9 @@
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QMimeData>
 #include <QQmlComponent>
 #include <QQmlEngine>
 #include <QQuickWindow>
@@ -20,6 +23,7 @@
 #include "controllers/EngineController.h"
 #include "controllers/ImportController.h"
 #include "controllers/LibraryController.h"
+#include "controllers/OrganizeController.h"
 #include "controllers/TransferController.h"
 #include "items/MasonryViewportItem.h"
 #include "layout/LayoutIndex.h"
@@ -126,6 +130,9 @@ private slots:
     void viewportCtrlWheelZoomsWithoutScrolling();
     void viewportLayoutTransitionInterpolatesAndDeferOverscan();
     void viewportReusesCardsByAssetIdAndPrefetchesScrollDirection();
+    void galleryDragMimeDataEnforcesCopyOnlyAndLazyUrls();
+    void viewportAdoptNativeCardDragClearsPressWithoutCancel();
+    void organizeSidebarBoardDropDirectHelper();
 };
 
 void LightboxTransferTest::copyBitmapPngAndPsdFallbackPlusDragUrlsAndPreload() {
@@ -656,6 +663,199 @@ void LightboxTransferTest::viewportReusesCardsByAssetIdAndPrefetchesScrollDirect
     QCoreApplication::processEvents();
     QCOMPARE(viewport.scrollY(), 0.0);
     QCOMPARE(viewport.fastScrolling(), false);
+}
+
+void LightboxTransferTest::galleryDragMimeDataEnforcesCopyOnlyAndLazyUrls() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dbPath = tmp.filePath(QStringLiteral("drag-mime-lib/library.db"));
+    const QString imgDir = tmp.filePath(QStringLiteral("src"));
+    QDir().mkpath(imgDir);
+
+    const QString origName = QStringLiteral("参考图 01.png");
+    const QString pngPath = imgDir + QLatin1Char('/') + origName;
+    QVERIFY(writePng(pngPath, 120, 80, QColor(72, 168, 250)));
+    const qint64 origSize = QFileInfo(pngPath).size();
+
+    miaopic::AppShellController shell(nullptr);
+    shell.initialize(tmp.filePath(QStringLiteral("cfg")));
+    miaopic::EngineController engine(nullptr);
+    QVERIFY(engine.initialize());
+    miaopic::MediaRegistry registry;
+    registry.setCacheRoot(tmp.filePath(QStringLiteral("cache")));
+    QThreadPool pool;
+    pool.setMaxThreadCount(2);
+
+    miaopic::LibraryController lib(nullptr);
+    lib.initialize(&engine, &registry, &shell, tmp.filePath(QStringLiteral("cfg")), false);
+    lib.openLibrary(dbPath, false, false);
+    QTRY_VERIFY_WITH_TIMEOUT(lib.libraryOpen(), 5000);
+
+    miaopic::ImportController imp(nullptr);
+    imp.initialize(&engine, &lib, &shell);
+
+    QSignalSpy impSpy(&imp, &miaopic::ImportController::importCompleted);
+    imp.importPaths({pngPath}, QStringLiteral("managed"));
+    QTRY_VERIFY_WITH_TIMEOUT(impSpy.count() == 1, 10000);
+    QTRY_COMPARE_WITH_TIMEOUT(lib.countAll(), 1, 5000);
+
+    const QString assetId = lib.assetAt(0).value(QStringLiteral("id")).toString();
+    QVERIFY(!assetId.isEmpty());
+    const QString offlineId = QStringLiteral("offline-asset-test");
+    registry.registerSource(QStringLiteral("asset/") + offlineId,
+                            tmp.filePath(QStringLiteral("missing/offline.png")), true);
+
+    miaopic::TransferController transfer(nullptr);
+    transfer.initialize(&lib, &registry, &pool, &shell);
+
+    // 1) 混合（在线 + 离线）拖出 MIME：绝不含纯文本路径、显式声明复制语义、惰性延迟构建 URL
+    auto urlsBuilt = std::make_shared<std::atomic_bool>(false);
+    auto urlsEmpty = std::make_shared<std::atomic_bool>(false);
+    std::unique_ptr<QMimeData> mime =
+        transfer.createDragMimeData({assetId, offlineId}, true, urlsBuilt, urlsEmpty);
+    QVERIFY(mime != nullptr);
+    QVERIFY(!mime->hasFormat(QStringLiteral("text/plain")));
+    QVERIFY(!mime->formats().contains(QStringLiteral("text/plain")));
+    QVERIFY(mime->hasFormat(miaopic::TransferController::kInternalAssetDragMime));
+    QVERIFY(mime->hasUrls());
+    QVERIFY(mime->formats().contains(QStringLiteral("text/uri-list")));
+    QVERIFY(mime->formats().contains(miaopic::TransferController::kInternalAssetDragMime));
+    // 仅查 formats / hasUrls / 内部 ID 时绝不触发磁盘 stat 或硬链接创建
+    QCOMPARE(urlsBuilt->load(), false);
+
+    const QJsonDocument internalDoc =
+        QJsonDocument::fromJson(mime->data(miaopic::TransferController::kInternalAssetDragMime));
+    QVERIFY(internalDoc.isArray());
+    QCOMPARE(internalDoc.array().size(), 2);
+    QCOMPARE(internalDoc.array().at(0).toString(), assetId);
+    QCOMPARE(internalDoc.array().at(1).toString(), offlineId);
+    QCOMPARE(urlsBuilt->load(), false);
+
+#ifdef Q_OS_WIN
+    QVERIFY(mime->hasFormat(miaopic::TransferController::kWinPreferredDropEffectMime));
+    const QByteArray dropEffectBytes =
+        mime->data(miaopic::TransferController::kWinPreferredDropEffectMime);
+    QCOMPARE(dropEffectBytes.size(), 4);
+    uint32_t dropEffect = 0;
+    memcpy(&dropEffect, dropEffectBytes.constData(), sizeof(dropEffect));
+    QCOMPARE(dropEffect, 1U);  // DROPEFFECT_COPY
+#endif
+
+    // 2) 首次访问 urls() 惰性解析真实本地文件（保留中文原名，且原文件完整留存）
+    const QList<QUrl> urls = mime->urls();
+    QCOMPARE(urlsBuilt->load(), true);
+    QCOMPARE(urlsEmpty->load(), false);
+    QCOMPARE(urls.size(), 1);
+    const QFileInfo draggedFi(urls.first().toLocalFile());
+    QVERIFY(draggedFi.exists());
+    QCOMPARE(draggedFi.fileName(), origName);
+    QCOMPARE(draggedFi.size(), origSize);
+    QVERIFY(QFileInfo::exists(lib.assetById(assetId).value(QStringLiteral("absPath")).toString()));
+
+    // RFC 2483 text/uri-list 字节编码同样有效
+    const QByteArray rawUriList = mime->data(QStringLiteral("text/uri-list"));
+    QVERIFY(rawUriList.startsWith("file:///"));
+    QVERIFY(rawUriList.endsWith("\r\n"));
+
+    // 3) 纯离线素材：仍保留应用内整理 MIME（可拖入侧栏文件夹），但不向外部暴露 text/uri-list
+    std::unique_ptr<QMimeData> offlineMime = transfer.createDragMimeData({offlineId}, true);
+    QVERIFY(offlineMime != nullptr);
+    QVERIFY(offlineMime->hasFormat(miaopic::TransferController::kInternalAssetDragMime));
+    QVERIFY(!offlineMime->hasUrls());
+    QVERIFY(!offlineMime->hasFormat(QStringLiteral("text/plain")));
+    QVERIFY(!offlineMime->hasText());
+
+    pool.waitForDone();
+    lib.shutdown();
+    engine.shutdown();
+}
+
+void LightboxTransferTest::viewportAdoptNativeCardDragClearsPressWithoutCancel() {
+    MockMasonrySource lab;
+    lab.recompute(960.0, 20, 4);
+
+    QQuickWindow win;
+    win.resize(960, 720);
+    miaopic::MasonryViewportItem viewport(win.contentItem());
+    viewport.setSize(QSizeF(960.0, 720.0));
+    viewport.setController(&lab);
+
+    const QVariantMap r0 = viewport.cardRect(0);
+    const QVariantMap r1 = viewport.cardRect(1);
+    QVERIFY(!r0.isEmpty() && !r1.isEmpty());
+    const QPointF p0(r0.value(QStringLiteral("x")).toDouble() + 20.0,
+                     r0.value(QStringLiteral("y")).toDouble() + 20.0);
+    const QPointF p1(r1.value(QStringLiteral("x")).toDouble() + 20.0,
+                     r1.value(QStringLiteral("y")).toDouble() + 20.0);
+
+    QSignalSpy startSpy(&viewport, &miaopic::MasonryViewportItem::cardDragStarted);
+    QSignalSpy cancelSpy(&viewport, &miaopic::MasonryViewportItem::cardDragCancelled);
+    QSignalSpy finishSpy(&viewport, &miaopic::MasonryViewportItem::cardDragFinished);
+
+    // 模拟 GalleryShellView：收到 cardDragStarted 后立即 adoptNativeCardDrag()
+    QObject::connect(&viewport, &miaopic::MasonryViewportItem::cardDragStarted, &viewport,
+                     [&viewport](const QVariantList&, double, double, double, double) {
+                         viewport.adoptNativeCardDrag();
+                     });
+
+    QMouseEvent press(QEvent::MouseButtonPress, p0, p0, Qt::LeftButton, Qt::LeftButton,
+                      Qt::NoModifier);
+    QCoreApplication::sendEvent(&viewport, &press);
+    const QPointF dragged(p0.x() + 18.0, p0.y() + 14.0);
+    QMouseEvent move(QEvent::MouseMove, dragged, dragged, Qt::NoButton, Qt::LeftButton,
+                     Qt::NoModifier);
+    QCoreApplication::sendEvent(&viewport, &move);
+
+    QCOMPARE(startSpy.count(), 1);
+    QCOMPARE(viewport.selectedIndex(), 0);
+
+    // 原生 QDrag 抢占鼠标捕获后触发 mouseUngrabEvent，绝不应误发 cardDragCancelled / cardDragFinished
+    QEvent ungrab(QEvent::UngrabMouse);
+    QCoreApplication::sendEvent(&viewport, &ungrab);
+    QMouseEvent release(QEvent::MouseButtonRelease, dragged, dragged, Qt::LeftButton,
+                        Qt::NoButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(&viewport, &release);
+    QCOMPARE(cancelSpy.count(), 0);
+    QCOMPARE(finishSpy.count(), 0);
+
+    // 原生拖拽结束后，后续正常单击另一张卡片应立刻恢复选择
+    QMouseEvent press1(QEvent::MouseButtonPress, p1, p1, Qt::LeftButton, Qt::LeftButton,
+                       Qt::NoModifier);
+    QCoreApplication::sendEvent(&viewport, &press1);
+    QMouseEvent release1(QEvent::MouseButtonRelease, p1, p1, Qt::LeftButton, Qt::NoButton,
+                         Qt::NoModifier);
+    QCoreApplication::sendEvent(&viewport, &release1);
+    QCOMPARE(viewport.selectedIndex(), 1);
+}
+
+void LightboxTransferTest::organizeSidebarBoardDropDirectHelper() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dbPath = tmp.filePath(QStringLiteral("board-drop-lib/library.db"));
+
+    miaopic::AppShellController shell(nullptr);
+    shell.initialize(tmp.filePath(QStringLiteral("cfg")));
+    miaopic::EngineController engine(nullptr);
+    QVERIFY(engine.initialize());
+    miaopic::MediaRegistry registry;
+    miaopic::LibraryController lib(nullptr);
+    lib.initialize(&engine, &registry, &shell, tmp.filePath(QStringLiteral("cfg")), false);
+    lib.openLibrary(dbPath, false, false);
+    QTRY_VERIFY_WITH_TIMEOUT(lib.libraryOpen(), 5000);
+
+    miaopic::OrganizeController org(nullptr);
+    org.initialize(&engine, &lib, &shell);
+
+    QSignalSpy boardDropSpy(&org, &miaopic::OrganizeController::boardSidebarDropRequested);
+    org.dropAssetsOnSidebarBoard(QStringLiteral("brd_direct_1"),
+                                 {QStringLiteral("asset_a"), QStringLiteral("asset_b")});
+    QCOMPARE(boardDropSpy.count(), 1);
+    QCOMPARE(boardDropSpy.at(0).at(0).toString(), QStringLiteral("brd_direct_1"));
+    QCOMPARE(boardDropSpy.at(0).at(1).toStringList(),
+             (QStringList{QStringLiteral("asset_a"), QStringLiteral("asset_b")}));
+
+    lib.shutdown();
+    engine.shutdown();
 }
 
 QTEST_MAIN(LightboxTransferTest)

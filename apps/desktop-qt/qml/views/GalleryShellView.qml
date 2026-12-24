@@ -330,7 +330,11 @@ Item {
         onWidthChanged: if (galleryRoot.visible && viewport.width > 100 && !galleryRoot.inspectorTransitionActive) galleryRoot.triggerLayout(LibraryController.currentAssetCount === 0)
         onSelectionChanged: galleryRoot.syncSelectionState()
         onMarqueeActiveChanged: if (!viewport.marqueeActive) galleryRoot.syncSelectionState()
-        onCardDragStarted: (indices, sx, sy, gx, gy) => OrganizeController.beginCardDragAt(LibraryController.assetIdsForIndices(indices), sx, sy, gx, gy)
+        onCardDragStarted: (indices, sx, sy, gx, gy) => {
+            const ids = LibraryController.assetIdsForIndices(indices)
+            viewport.adoptNativeCardDrag()
+            if (ids.length > 0) TransferController.startGalleryCardDrag(ids, viewport)
+        }
         onCardDragMoved: (sx, sy, gx, gy) => OrganizeController.updateCardDragAt(sx, sy, gx, gy)
         onCardDragFinished: (sx, sy, gx, gy) => { OrganizeController.updateCardDragAt(sx, sy, gx, gy); OrganizeController.finishCardDrag() }
         onCardDragCancelled: OrganizeController.cancelCardDrag()
@@ -617,8 +621,21 @@ Item {
     DropArea {
         id: dropArea
         anchors.fill: parent; z: 40
-        onEntered: (drag) => { if (drag.hasUrls) drag.acceptProposedAction(); else drag.accepted = false }
-        onDropped: (drop) => { if (drop.hasUrls) { ImportController.importUrls(drop.urls); drop.acceptProposedAction() } }
+        onEntered: (drag) => {
+            if (TransferController.externalDragActive || drag.formats.indexOf("application/x-miaopic-asset-ids") >= 0) {
+                drag.accepted = false
+                return
+            }
+            if (drag.hasUrls) drag.acceptProposedAction()
+            else drag.accepted = false
+        }
+        onDropped: (drop) => {
+            if (TransferController.externalDragActive || drop.formats.indexOf("application/x-miaopic-asset-ids") >= 0) {
+                drop.accepted = false
+                return
+            }
+            if (drop.hasUrls) { ImportController.importUrls(drop.urls); drop.acceptProposedAction() }
+        }
     }
 
     Rectangle {
