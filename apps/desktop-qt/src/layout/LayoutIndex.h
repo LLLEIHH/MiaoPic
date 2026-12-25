@@ -50,11 +50,8 @@ public:
 
     [[nodiscard]] std::span<const LayoutCard> cards() const noexcept { return m_cards; }
     [[nodiscard]] uint32_t totalCount() const noexcept { return m_totalCount; }
-    [[nodiscard]] uint32_t columnCount() const noexcept { return m_columnCount; }
     [[nodiscard]] double logicalHeight() const noexcept { return m_logicalHeight; }
-    [[nodiscard]] double columnWidth() const noexcept { return m_columnWidth; }
     [[nodiscard]] double footerHeight() const noexcept { return m_footerHeight; }
-    [[nodiscard]] double subFoldersOffsetY() const noexcept { return m_subFoldersOffsetY; }
 
 private:
     static std::shared_ptr<LayoutBuffer> fromView(MiaoFfiLayoutView view, QString* outError);
@@ -62,11 +59,8 @@ private:
     MiaoLayoutHandle* m_handle = nullptr;
     std::span<const LayoutCard> m_cards;
     uint32_t m_totalCount = 0;
-    uint32_t m_columnCount = 0;
     double m_logicalHeight = 0.0;
-    double m_columnWidth = 0.0;
     double m_footerHeight = 0.0;
-    double m_subFoldersOffsetY = 0.0;
 };
 
 /// 确定性瀑布流严格 O(log N + k) 视口裁剪与空间命中索引。

@@ -11,10 +11,7 @@ pub const MAX_PSD_CHANNELS: u16 = 56;
 pub const MAX_PIXELS: u64 = 256_000_000;
 pub const RES_ICC_PROFILE: u16 = 1039;
 pub const RES_VERSION_INFO: u16 = 1057;
-pub const RES_EXIF_1: u16 = 1058;
-pub const RES_EXIF_3: u16 = 1059;
 const MAX_ICC_BYTES: u32 = 16 * 1024 * 1024;
-const MAX_EXIF_BYTES: u32 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PsdColorMode {
@@ -152,7 +149,6 @@ pub struct PsdMeta {
     /// 来自 Image Resource ID `1057` (`VersionInfo`)；`Some(false)` 表示未开启「最大兼容性」。
     pub has_real_merged_data: Option<bool>,
     pub embedded_icc: Option<Vec<u8>>,
-    pub embedded_exif: Option<Vec<u8>>,
     pub image_data_offset: u64,
     pub compression: u16,
 }
@@ -225,7 +221,6 @@ fn read_section_end<R: Read + Seek>(r: &mut R, name: &str, wide_64: bool) -> Mia
 
 struct ScannedResources {
     icc: Option<Vec<u8>>,
-    exif: Option<Vec<u8>>,
     has_real_merged_data: Option<bool>,
 }
 
@@ -279,7 +274,7 @@ pub fn scan<R: Read + Seek>(r: &mut R) -> MiaoResult<PsdMeta> {
     let color_mode_len = read_u32_be(r)?;
     skip(r, u64::from(color_mode_len))?;
 
-    // 3. Image Resources（提取 ID 1039 ICC、ID 1057 最大兼容性标记、ID 1058/1059 EXIF）
+    // 3. Image Resources（提取 ID 1039 ICC、ID 1057 最大兼容性标记）
     let (_, resources_end) = read_section_end(r, "Image Resources", false)?;
     let res = scan_resources(r, resources_end)?;
     seek_to(r, resources_end)?;
@@ -318,7 +313,6 @@ pub fn scan<R: Read + Seek>(r: &mut R) -> MiaoResult<PsdMeta> {
         layer_count,
         has_real_merged_data: res.has_real_merged_data,
         embedded_icc: res.icc,
-        embedded_exif: res.exif,
         image_data_offset: image_data_offset + 2,
         compression,
     })
@@ -337,7 +331,7 @@ fn read_exact_bounded<R: Read>(r: &mut R, len: usize) -> std::io::Result<Vec<u8>
 }
 
 fn scan_resources<R: Read + Seek>(r: &mut R, end_pos: u64) -> MiaoResult<ScannedResources> {
-    let mut out = ScannedResources { icc: None, exif: None, has_real_merged_data: None };
+    let mut out = ScannedResources { icc: None, has_real_merged_data: None };
     while stream_pos(r)? + 11 <= end_pos {
         let mut sig = [0u8; 4];
         if r.read_exact(&mut sig).is_err() || (&sig != b"8BIM" && &sig != b"MeSa") {
@@ -371,11 +365,6 @@ fn scan_resources<R: Read + Seek>(r: &mut R, end_pos: u64) -> MiaoResult<Scanned
             RES_VERSION_INFO if out.has_real_merged_data.is_none() && data_size >= 5 => {
                 let ver = read_bytes::<5, _>(r, "VersionInfo")?;
                 out.has_real_merged_data = Some(ver[4] != 0);
-            }
-            RES_EXIF_1 | RES_EXIF_3 if out.exif.is_none() && data_size > 0 && data_size <= MAX_EXIF_BYTES => {
-                if let Ok(buf) = read_exact_bounded(r, data_size as usize) {
-                    out.exif = Some(buf);
-                }
             }
             _ => {}
         }

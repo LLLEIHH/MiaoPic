@@ -43,7 +43,6 @@ class PluginController : public QObject {
     Q_PROPERTY(QString runningPluginId READ runningPluginId NOTIFY runningChanged)
     Q_PROPERTY(bool importing READ importing NOTIFY importingChanged)
     Q_PROPERTY(QString lastSummary READ lastSummary NOTIFY lastSummaryChanged)
-    Q_PROPERTY(QString officialPluginsDir READ officialPluginsDir CONSTANT)
 
 public:
     explicit PluginController(QObject* parent);
@@ -118,7 +117,6 @@ signals:
     void pluginInspectCompleted(bool ok, const QVariantMap& preview, const QString& error);
     void pluginImportCompleted(bool ok, const QVariantMap& report, const QString& error);
     void pluginUninstallCompleted(const QString& pluginId, bool ok, const QString& message);
-    void pluginSettingsSaved(const QString& pluginId, bool ok);
 
 private:
     void resolveDefaultDirs();

@@ -12,7 +12,7 @@ use crate::db::ai_audit::{self, ActionSource, NewActionOp};
 use crate::db::asset_ctx::join_root_rel;
 use crate::db::asset_detail::{self, AssetMetaPatch};
 use crate::db::asset_ops::{self, AssignMode};
-use crate::db::asset_similar::decode_for_hash;
+use crate::db::asset_similar::{decode_for_hash, find_phash_neighbor_pairs};
 use crate::db::embeddings::EmbeddingTrack;
 use crate::db::migrate::now_ms;
 use crate::db::stacks::{self, StackKind};
@@ -323,79 +323,21 @@ pub fn scan_near_duplicate_clusters(
         }
     }
 
-    // 3. pHash 64-bit 汉明距离聚类（max_hamming <= 7 且规模 >= 256 走 4-band 16-bit 精确 MIH，其余走 Rayon 并行 POPCNT）
+    // 3. pHash 64-bit 汉明距离聚类（复用共享 4×16-bit CSR MIH / 并行 POPCNT 内核）
     if opts.include_phash_fallback {
-        let hashed_indices: Vec<(usize, u64)> = assets
-            .iter()
-            .enumerate()
-            .filter_map(|(i, a)| a.phash.map(|h| (i, h as u64)))
-            .collect();
-        if hashed_indices.len() >= 2 {
-            let phash_edges: Vec<(usize, usize, f32)> =
-                if max_hamming <= 7 && hashed_indices.len() >= 256 {
-                    // 鸽巢原理：64 位拆 4×16-bit 桶，汉明距离 <= 7 时必有至少 1 个桶内差 <= floor(7/4) = 1 bit
-                    let mut bands: [HashMap<u16, Vec<usize>>; 4] = Default::default();
-                    for (pos, &(_, h)) in hashed_indices.iter().enumerate() {
-                        for (b, band) in bands.iter_mut().enumerate() {
-                            let key = ((h >> (b * 16)) & 0xFFFF) as u16;
-                            band.entry(key).or_default().push(pos);
-                        }
-                    }
-                    let allow_1bit = max_hamming >= 4;
-                    (0..hashed_indices.len())
-                        .into_par_iter()
-                        .flat_map_iter(|i| {
-                            let (aidx_i, h_i) = hashed_indices[i];
-                            let mut seen_j = HashSet::new();
-                            let mut local = Vec::new();
-                            let mut check_bucket = |bucket: &[usize]| {
-                                for &j in bucket {
-                                    if j <= i || !seen_j.insert(j) {
-                                        continue;
-                                    }
-                                    let (aidx_j, h_j) = hashed_indices[j];
-                                    let dist = (h_i ^ h_j).count_ones();
-                                    if dist <= max_hamming {
-                                        let sim = 1.0 - (dist as f32 / 64.0);
-                                        local.push((aidx_i, aidx_j, sim));
-                                    }
-                                }
-                            };
-                            for (b, band) in bands.iter().enumerate() {
-                                let base = ((h_i >> (b * 16)) & 0xFFFF) as u16;
-                                if let Some(bucket) = band.get(&base) {
-                                    check_bucket(bucket);
-                                }
-                                if allow_1bit {
-                                    for bit in 0..16u16 {
-                                        if let Some(bucket) = band.get(&(base ^ (1u16 << bit))) {
-                                            check_bucket(bucket);
-                                        }
-                                    }
-                                }
-                            }
-                            local
-                        })
-                        .collect()
-                } else {
-                    (0..hashed_indices.len())
-                        .into_par_iter()
-                        .flat_map_iter(|i| {
-                            let (aidx_i, h_i) = hashed_indices[i];
-                            let mut local = Vec::new();
-                            for &(aidx_j, h_j) in &hashed_indices[(i + 1)..] {
-                                let dist = (h_i ^ h_j).count_ones();
-                                if dist <= max_hamming {
-                                    let sim = 1.0 - (dist as f32 / 64.0);
-                                    local.push((aidx_i, aidx_j, sim));
-                                }
-                            }
-                            local
-                        })
-                        .collect()
-                };
-
-            for (a, b, sim) in phash_edges {
+        let mut hashed_asset_indices = Vec::new();
+        let mut hashes = Vec::new();
+        for (i, a) in assets.iter().enumerate() {
+            if let Some(h) = a.phash {
+                hashed_asset_indices.push(i);
+                hashes.push(h as u64);
+            }
+        }
+        if hashes.len() >= 2 {
+            for (i, j, dist) in find_phash_neighbor_pairs(&hashes, max_hamming) {
+                let a = hashed_asset_indices[i as usize];
+                let b = hashed_asset_indices[j as usize];
+                let sim = 1.0 - (dist as f32 / 64.0);
                 uf.union(a, b);
                 edges.push((a, b, sim, false));
             }

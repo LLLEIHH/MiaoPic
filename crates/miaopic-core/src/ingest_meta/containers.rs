@@ -386,11 +386,6 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// 兼容旧接口：提取 TIFF/EXIF 内的文本字符串列表。
-pub fn extract_exif_user_strings(tiff: &[u8]) -> Vec<String> {
-    parse_tiff_exif(tiff).map(|p| p.exif_texts).unwrap_or_default()
-}
-
 pub(crate) fn contains_ascii(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() || haystack.len() < needle.len() {
         return false;

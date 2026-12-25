@@ -22,7 +22,7 @@ use rayon::prelude::*;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use crate::db::ai_meta::{self, AssetAiMetadata};
+use crate::db::ai_meta;
 use crate::db::exif_meta;
 use crate::db::pool;
 use crate::error::MiaoResult;
@@ -111,26 +111,6 @@ pub fn inspect_bytes_metadata(
         _ => return None,
     };
     Some(parsers::parse_raw_container_full_meta(asset_id, file_hash, &raw))
-}
-
-/// 兼容包装：探测单个本地文件的 AI 生成参数。
-pub fn inspect_file_ai_metadata(
-    asset_id: &str,
-    path: &Path,
-    ext: &str,
-    file_hash: &str,
-) -> Option<AssetAiMetadata> {
-    inspect_file_metadata(asset_id, path, ext, file_hash).map(|p| p.ai)
-}
-
-/// 兼容包装：从字节流解析 AI 生成参数。
-pub fn inspect_bytes_ai_metadata(
-    asset_id: &str,
-    bytes: &[u8],
-    ext: &str,
-    file_hash: &str,
-) -> Option<AssetAiMetadata> {
-    inspect_bytes_metadata(asset_id, bytes, ext, file_hash).map(|p| p.ai)
 }
 
 /// 将解析结果写入 `asset_ai_metadata` 与 `asset_exif_metadata`（始终记录 `parsed_hash` + `parser_version` 防止重复补扫）。

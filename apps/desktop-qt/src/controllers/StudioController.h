@@ -106,7 +106,6 @@ signals:
     void insightsChanged();
     void annotationsChanged();
     void exportStateChanged();
-    void batchExportFinished(bool ok, const QString& summary);
     void sampleImageReady(const QString& absPath);
 
 private:

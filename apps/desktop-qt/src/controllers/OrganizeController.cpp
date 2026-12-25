@@ -243,23 +243,18 @@ void OrganizeController::completeMutation(const QString& action, const QString& 
     emit mutationCompleted(action, affected);
 }
 
-void OrganizeController::failMutation(const QString& action, const QString& errPrefix,
+void OrganizeController::failMutation(const QString&, const QString& errPrefix,
                                       const FfiCallResult& res) {
-    emit mutationFailed(action, res.codeStr, res.message);
     showToast(errPrefix + res.message, QStringLiteral("error"));
 }
 
-bool OrganizeController::ensureWritable(const QString& action) {
+bool OrganizeController::ensureWritable(const QString&) {
     if (m_engineCtrl == nullptr || !m_engineCtrl->engineHandle().isValid() ||
         m_libraryCtrl == nullptr || !m_libraryCtrl->libraryOpen()) {
-        emit mutationFailed(action, QStringLiteral("ERR_INVALID_ARGS"),
-                            QStringLiteral("请先打开素材库"));
         return false;
     }
     if (m_libraryCtrl->readOnly()) {
-        const QString msg = QStringLiteral("当前素材库处于只读模式，禁止修改");
-        showToast(msg, QStringLiteral("error"));
-        emit mutationFailed(action, QStringLiteral("ERR_DB_LOCKED"), msg);
+        showToast(QStringLiteral("当前素材库处于只读模式，禁止修改"), QStringLiteral("error"));
         return false;
     }
     return true;

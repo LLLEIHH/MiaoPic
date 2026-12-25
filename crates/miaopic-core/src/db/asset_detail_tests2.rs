@@ -174,9 +174,9 @@ fn update_meta_on_unknown_id_returns_zero() {
 
 #[test]
 fn placeholders_builder_is_correct() {
-    assert_eq!(build_in_placeholders(1, 2), "?2");
-    assert_eq!(build_in_placeholders(3, 2), "?2,?3,?4");
-    assert_eq!(build_in_placeholders(0, 1), "");
+    assert_eq!(in_placeholders(2, 1), "?2");
+    assert_eq!(in_placeholders(2, 3), "?2,?3,?4");
+    assert_eq!(in_placeholders(1, 0), "");
 }
 
 #[test]

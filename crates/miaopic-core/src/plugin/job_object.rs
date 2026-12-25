@@ -173,13 +173,6 @@ impl ProcessIsolationGuard {
         }
     }
 
-    pub fn has_job_object(&self) -> bool {
-        #[cfg(windows)]
-        { self.job.lock().is_some() }
-        #[cfg(not(windows))]
-        { false }
-    }
-
     /// 主动强杀整棵子进程树（先关闭 Job Object 释放孙进程继承的管道句柄，杜绝 `stderr.join()` 死锁）。
     pub fn terminate_now(&self) {
         #[cfg(windows)]

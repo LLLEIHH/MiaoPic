@@ -346,14 +346,6 @@ pub fn find_gs_executable() -> Option<PathBuf> {
         .clone()
 }
 
-/// 经由常驻 L4 Ghostscript CLI 管道渲染纯文本 EPS，返回 PNG 字节流。
-pub fn render_eps_via_gs(eps_bytes: &[u8], target_edge_hint: Option<u32>) -> MiaoResult<Vec<u8>> {
-    let gs_bin = find_gs_executable().ok_or_else(|| {
-        MiaoError::UnsupportedFormat("未检测到本机 Ghostscript (gs) 可执行文件".into())
-    })?;
-    render_eps_via_gs_bin(&gs_bin, eps_bytes, target_edge_hint)
-}
-
 /// 复用已探测的 Ghostscript 路径执行 EPS 渲染（免除调用方重复探测）。
 pub fn render_eps_via_gs_bin(
     gs_bin: &Path,

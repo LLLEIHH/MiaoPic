@@ -317,11 +317,26 @@ fn export_mboard_writes_valid_zip_with_manifest_and_optional_originals() {
     // 校验标准 IEEE CRC32（"123456789" 的已知标准值 0xCBF43926）
     assert_eq!(export::crc32_ieee(b"123456789"), 0xCBF4_3926);
 
+    // 用 ZipReader 完整验证归档结构、CRC-32 与条目内容一致性
+    let mut zr = crate::pack::zip_io::ZipReader::open(&out_with).unwrap();
+    assert!(zr.contains("board.json"));
+    assert!(zr.contains(&expected_asset));
+    let manifest_raw = zr.read_entry_bytes("board.json", 1024 * 1024).unwrap();
+    let manifest_json: serde_json::Value = serde_json::from_slice(&manifest_raw).unwrap();
+    assert_eq!(manifest_json["board"]["name"], "导出测试");
+    assert_eq!(manifest_json["nodes"][0]["bundled_path"], expected_asset);
+    let mut extracted_img = Vec::new();
+    zr.extract_entry_to_writer(&expected_asset, &mut extracted_img).unwrap();
+    assert_eq!(extracted_img, fs::read(tmp.path().join("poster.png")).unwrap());
+
     // 不含原图导出
     let out_light = tmp.path().join("light.mboard");
     let res_light = export_mboard(db.conn(), &meta.id, &out_light, false).unwrap();
     assert_eq!(res_light.bundled_assets, 0);
     assert!(res_light.total_bytes < res.total_bytes);
+    let zr_light = crate::pack::zip_io::ZipReader::open(&out_light).unwrap();
+    assert!(zr_light.contains("board.json"));
+    assert!(!zr_light.contains(&expected_asset));
 }
 
 #[test]

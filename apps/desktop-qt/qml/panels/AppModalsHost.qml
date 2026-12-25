@@ -44,7 +44,6 @@ Item {
     signal clearGallerySelection()
     signal closeLightboxRequested()
     signal resetAllFiltersRequested()
-    signal selectRailTabRequested(string tabId)
 
     // 两阶段延迟卸载弹窗 Loader：打开时立即同步挂载，关闭时保持挂载至退场动效结束后再安全卸载
     component ModalLoader: Loader {
@@ -430,7 +429,6 @@ Item {
                         const sec = act.substring(8)
                         if (host.lightboxOpen) host.closeLightboxRequested()
                         AppShellController.activePage = "gallery"
-                        host.selectRailTabRequested((sec === "orphans" || sec === "trash") ? sec : "all")
                         LibraryController.selectSection(sec)
                     }
                 }

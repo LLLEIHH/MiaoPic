@@ -159,16 +159,9 @@ void AiMcpController::downloadModelPack(const QString& tier) {
 }
 
 void AiMcpController::importLocalModelDir(const QString& tier, const QString& srcDir) {
-    if (!m_engine || !m_engine->engineHandle().isValid() || m_configDir.isEmpty() ||
-        srcDir.trimmed().isEmpty()) {
-        return;
-    }
-    QString cleanDir = srcDir.trimmed();
-    if (cleanDir.startsWith(QStringLiteral("file:///"), Qt::CaseInsensitive) ||
-        cleanDir.startsWith(QStringLiteral("file://"), Qt::CaseInsensitive)) {
-        const QUrl u(cleanDir);
-        if (u.isLocalFile()) cleanDir = u.toLocalFile();
-    }
+    if (!m_engine || !m_engine->engineHandle().isValid() || m_configDir.isEmpty()) return;
+    const QString cleanDir = AppPaths::toCleanLocalPath(srcDir);
+    if (cleanDir.isEmpty()) return;
     const QJsonObject payload{
         {QStringLiteral("action"), QStringLiteral("import_dir")},
         {QStringLiteral("tier"), tier.trimmed().toLower()},
@@ -443,6 +436,52 @@ bool AiMcpController::clipboardHasImageOrImageFile() const {
     return mime != nullptr && mime->hasImage();
 }
 
+void AiMcpController::handleVisualImageSearchResult(uint64_t seq, const QString& omniTrim,
+                                                    const QString& defaultSourceLabel,
+                                                    const FfiCallResult& res) {
+    if (seq != m_imageSearchSeq) return;
+    m_imageSearching = false;
+    emit imageSearchChanged();
+    if (!res.isOk()) {
+        showToast(QStringLiteral("以图搜图失败：%1").arg(res.message), QStringLiteral("error"));
+        return;
+    }
+    const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
+    const int totalIndexed = obj.value(QStringLiteral("totalIndexedVisual")).toInt(0);
+    const QString notice = obj.value(QStringLiteral("notice")).toString().trimmed();
+    const QString sourceLabel =
+        obj.value(QStringLiteral("sourceLabel")).toString(defaultSourceLabel);
+    const QStringList ids =
+        JsonUtil::toStringList(obj.value(QStringLiteral("assetIds")).toArray());
+    if (totalIndexed == 0) {
+        showToast(!notice.isEmpty()
+                      ? notice
+                      : QStringLiteral("当前素材库尚未建立搜图索引，请先在「偏好设置 → AI 设置」点击「建立搜图索引」"),
+                  QStringLiteral("info"));
+    } else if (ids.isEmpty()) {
+        showToast(QStringLiteral("未找到与该图片视觉相似的素材"), QStringLiteral("info"));
+    } else {
+        const QString label = !omniTrim.isEmpty()
+                                  ? QStringLiteral("%1（%2）").arg(sourceLabel, omniTrim)
+                                  : sourceLabel;
+        if (m_shell) m_shell->setActivePage(QStringLiteral("gallery"));
+        if (m_library) {
+            m_library->setSimilarFilter(ids, label, QStringLiteral("visual-image"));
+        }
+        if (!notice.isEmpty()) {
+            showToast(notice, QStringLiteral("info"));
+        } else if (ids.size() > LibraryController::kSimilarInitialPageSize) {
+            showToast(QStringLiteral("以图搜图完成：共找到 %1 张视觉相似素材（先显示前 200 张，可点击「加载更多」每次追加 500 张）")
+                          .arg(ids.size()),
+                      QStringLiteral("ok"));
+        } else {
+            showToast(QStringLiteral("以图搜图完成：找到 %1 张视觉相似素材").arg(ids.size()),
+                      QStringLiteral("ok"));
+        }
+    }
+    refreshLocalAiStatus();
+}
+
 void AiMcpController::runImageFileSearch(const QString& filePathOrUrl, const QString& omniQuery) {
     if (!m_engine || !m_engine->engineHandle().isValid() || !m_library || !m_library->libraryOpen()) {
         return;
@@ -469,48 +508,7 @@ void AiMcpController::runImageFileSearch(const QString& filePathOrUrl, const QSt
         m_engine->engineHandle(), m_engine->dispatcher(), this,
         miaopic_e2_image_path_search_async,
         [this, seq, omniTrim = omniQuery.trimmed()](const FfiCallResult& res) {
-            if (seq != m_imageSearchSeq) return;
-            m_imageSearching = false;
-            emit imageSearchChanged();
-            if (!res.isOk()) {
-                showToast(QStringLiteral("以图搜图失败：%1").arg(res.message),
-                          QStringLiteral("error"));
-                return;
-            }
-            const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
-            const int totalIndexed = obj.value(QStringLiteral("totalIndexedVisual")).toInt(0);
-            const QString notice = obj.value(QStringLiteral("notice")).toString().trimmed();
-            const QString sourceLabel =
-                obj.value(QStringLiteral("sourceLabel")).toString(QStringLiteral("本地图片"));
-            const QStringList ids =
-                JsonUtil::toStringList(obj.value(QStringLiteral("assetIds")).toArray());
-            if (totalIndexed == 0) {
-                showToast(!notice.isEmpty()
-                              ? notice
-                              : QStringLiteral("当前素材库尚未建立搜图索引，请先在「偏好设置 → AI 设置」点击「建立搜图索引」"),
-                          QStringLiteral("info"));
-            } else if (ids.isEmpty()) {
-                showToast(QStringLiteral("未找到与该图片视觉相似的素材"), QStringLiteral("info"));
-            } else {
-                const QString label = !omniTrim.isEmpty()
-                                          ? QStringLiteral("%1（%2）").arg(sourceLabel, omniTrim)
-                                          : sourceLabel;
-                if (m_shell) m_shell->setActivePage(QStringLiteral("gallery"));
-                if (m_library) {
-                    m_library->setSimilarFilter(ids, label, QStringLiteral("visual-image"));
-                }
-                if (!notice.isEmpty()) {
-                    showToast(notice, QStringLiteral("info"));
-                } else if (ids.size() > LibraryController::kSimilarInitialPageSize) {
-                    showToast(QStringLiteral("以图搜图完成：共找到 %1 张视觉相似素材（先显示前 200 张，可点击「加载更多」每次追加 500 张）")
-                                  .arg(ids.size()),
-                              QStringLiteral("ok"));
-                } else {
-                    showToast(QStringLiteral("以图搜图完成：找到 %1 张视觉相似素材").arg(ids.size()),
-                              QStringLiteral("ok"));
-                }
-            }
-            refreshLocalAiStatus();
+            handleVisualImageSearchResult(seq, omniTrim, QStringLiteral("本地图片"), res);
         },
         dirUtf8.constData(), dbUtf8.constData(), pathUtf8.constData(),
         FfiAsync::cStrOrNull(omniUtf8), FfiAsync::cStrOrNull(fidUtf8), static_cast<uint32_t>(0));
@@ -579,52 +577,7 @@ void AiMcpController::runClipboardImageSearch(const QString& omniQuery) {
                 m_engine->engineHandle(), m_engine->dispatcher(), this,
                 miaopic_e2_image_bytes_search_async,
                 [this, seq, omniTrim](const FfiCallResult& res) {
-                    if (seq != m_imageSearchSeq) return;
-                    m_imageSearching = false;
-                    emit imageSearchChanged();
-                    if (!res.isOk()) {
-                        showToast(QStringLiteral("以图搜图失败：%1").arg(res.message),
-                                  QStringLiteral("error"));
-                        return;
-                    }
-                    const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
-                    const int totalIndexed =
-                        obj.value(QStringLiteral("totalIndexedVisual")).toInt(0);
-                    const QString notice =
-                        obj.value(QStringLiteral("notice")).toString().trimmed();
-                    const QString sourceLabel = obj.value(QStringLiteral("sourceLabel"))
-                                                    .toString(QStringLiteral("剪贴板图片"));
-                    const QStringList ids =
-                        JsonUtil::toStringList(obj.value(QStringLiteral("assetIds")).toArray());
-                    if (totalIndexed == 0) {
-                        showToast(!notice.isEmpty()
-                                      ? notice
-                                      : QStringLiteral("当前素材库尚未建立搜图索引，请先在「偏好设置 → AI 设置」点击「建立搜图索引」"),
-                                  QStringLiteral("info"));
-                    } else if (ids.isEmpty()) {
-                        showToast(QStringLiteral("未找到与该图片视觉相似的素材"),
-                                  QStringLiteral("info"));
-                    } else {
-                        const QString label = !omniTrim.isEmpty()
-                                                  ? QStringLiteral("%1（%2）").arg(sourceLabel, omniTrim)
-                                                  : sourceLabel;
-                        if (m_shell) m_shell->setActivePage(QStringLiteral("gallery"));
-                        if (m_library) {
-                            m_library->setSimilarFilter(ids, label, QStringLiteral("visual-image"));
-                        }
-                        if (!notice.isEmpty()) {
-                            showToast(notice, QStringLiteral("info"));
-                        } else if (ids.size() > LibraryController::kSimilarInitialPageSize) {
-                            showToast(QStringLiteral("以图搜图完成：共找到 %1 张视觉相似素材（先显示前 200 张，可点击「加载更多」每次追加 500 张）")
-                                          .arg(ids.size()),
-                                      QStringLiteral("ok"));
-                        } else {
-                            showToast(
-                                QStringLiteral("以图搜图完成：找到 %1 张视觉相似素材").arg(ids.size()),
-                                QStringLiteral("ok"));
-                        }
-                    }
-                    refreshLocalAiStatus();
+                    handleVisualImageSearchResult(seq, omniTrim, QStringLiteral("剪贴板图片"), res);
                 },
                 dirUtf8.constData(), dbUtf8.constData(),
                 reinterpret_cast<const uint8_t*>(pngBytes.constData()),

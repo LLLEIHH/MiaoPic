@@ -557,13 +557,6 @@ pub fn max_change_seq(conn: &Connection) -> MiaoResult<i64> {
     Ok(conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM sync_change_log", [], |r| r.get(0))?)
 }
 
-pub fn clear_change_log_up_to(conn: &Connection, max_seq: i64) -> MiaoResult<()> {
-    if max_seq > 0 {
-        conn.execute("DELETE FROM sync_change_log WHERE seq <= ?1", params![max_seq])?;
-    }
-    Ok(())
-}
-
 /// 精确删除本次同步已实际物化并覆盖的 `sync_change_log.seq`，避免多根目录同步误清另一根目录的未推编辑。
 pub fn clear_change_log_seqs(conn: &Connection, seqs: &[i64]) -> MiaoResult<()> {
     if seqs.is_empty() {
@@ -1092,26 +1085,6 @@ struct DirtyEntry {
 pub struct MaterializedDirtyOps {
     pub ops: Vec<OpEntry>,
     pub consumed_seqs: Vec<i64>,
-}
-
-/// 仅将 `sync_change_log` 中 `(from_seq_exclusive, to_seq_inclusive]` 物化为规范 `OpEntry`（复杂度 `O(变更数)`）。
-pub fn materialize_dirty_ops(
-    conn: &Connection,
-    target_root_id: &str,
-    from_seq_exclusive: i64,
-    to_seq_inclusive: i64,
-    clock: &mut HlcClock,
-    device_id: &str,
-) -> MiaoResult<Vec<OpEntry>> {
-    materialize_dirty_ops_scoped(
-        conn,
-        target_root_id,
-        from_seq_exclusive,
-        to_seq_inclusive,
-        clock,
-        device_id,
-    )
-    .map(|m| m.ops)
 }
 
 /// 带精确 `consumed_seqs` 追踪的作用域物化：仅记录属于 `target_root_id`（及库级共享实体）的日志序号，

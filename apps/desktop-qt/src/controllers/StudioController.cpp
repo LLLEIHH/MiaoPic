@@ -370,7 +370,6 @@ void StudioController::runBatchExport(const QStringList& assetIds, const QString
                 m_lastExportSummary = QStringLiteral("导出失败：") + res.message;
                 emit exportStateChanged();
                 showToast(m_lastExportSummary, QStringLiteral("error"));
-                emit batchExportFinished(false, m_lastExportSummary);
                 return;
             }
             const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
@@ -386,7 +385,6 @@ void StudioController::runBatchExport(const QStringList& assetIds, const QString
             } else {
                 showToast(m_lastExportSummary, QStringLiteral("error"));
             }
-            emit batchExportFinished(failed == 0, m_lastExportSummary);
         },
         [this, epoch](const FfiCallResult& submit) {
             if (m_libraryCtrl == nullptr || m_libraryCtrl->libraryEpoch() != epoch) return;

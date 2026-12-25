@@ -402,7 +402,6 @@ void AiMcpController::runNlSearch(const QString& naturalQuery) {
                 return;
             }
             const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
-            m_lastNlSearch = obj.toVariantMap();
             emit nlSearchChanged();
 
             const QStringList ids =
@@ -465,10 +464,10 @@ void AiMcpController::runNlSearch(const QString& naturalQuery) {
         static_cast<uint32_t>(0));
 }
 
-void AiMcpController::clearNlSearchBanner() {
+void AiMcpController::cancelNlSearch() {
     ++m_nlSearchSeq;
+    if (!m_nlSearching) return;
     m_nlSearching = false;
-    m_lastNlSearch.clear();
     emit nlSearchChanged();
 }
 

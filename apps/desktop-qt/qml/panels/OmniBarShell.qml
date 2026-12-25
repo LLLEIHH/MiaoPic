@@ -179,7 +179,7 @@ Rectangle {
         bar.scopeLabel = ""
         bar.committedTokens = []
         input.text = ""
-        AiMcpController.clearNlSearchBanner()
+        AiMcpController.cancelNlSearch()
         if (LibraryController.similarActive) LibraryController.clearSimilarFilter()
         LibraryController.clearSearchQuery()
     }

@@ -8,7 +8,6 @@ import MiaoPic
 Window {
     id: root
 
-    property string activeRailTab: "all"
     property string lastFocusScope: "gallery"
     property alias preferencesModalOpen: modalsHost.preferencesModalOpen
     property alias preferencesModalTab: modalsHost.preferencesModalTab
@@ -45,7 +44,6 @@ Window {
         AppShellController.boardDetached = true
         if (AppShellController.activePage === "board") {
             AppShellController.activePage = "gallery"
-            if (root.activeRailTab === "board") root.activeRailTab = "all"
         }
         Qt.callLater(() => AppShellController.raiseBoardWindow())
     }
@@ -60,7 +58,6 @@ Window {
         Qt.callLater(() => {
             AppShellController.boardDetached = false
             AppShellController.activePage = "board"
-            root.activeRailTab = "board"
             AppShellController.raiseMainWindow()
         })
     }
@@ -74,7 +71,6 @@ Window {
     onActiveChanged: if (!active) root.boardSpaceHeld = false
 
     function resetAllFilters(): void {
-        root.activeRailTab = "all"
         AppShellController.activePage = "gallery"
         AppShellController.hueExplorerOpen = false
         AppShellController.filterBarOpen = false
@@ -470,11 +466,11 @@ Window {
                             AppShellController.activePage = "gallery"
                             AiMcpController.runNlSearch(q)
                         } else if (q.length > 0) {
-                            AiMcpController.clearNlSearchBanner()
+                            AiMcpController.cancelNlSearch()
                             AppShellController.activePage = "gallery"
                             LibraryController.setSearchQuery(q)
                         } else {
-                            AiMcpController.clearNlSearchBanner()
+                            AiMcpController.cancelNlSearch()
                             LibraryController.clearSearchQuery()
                         }
                     }
@@ -867,7 +863,6 @@ Window {
             onClearGallerySelection: galleryView.clearSelection()
             onCloseLightboxRequested: lightbox.close()
             onResetAllFiltersRequested: root.resetAllFilters()
-            onSelectRailTabRequested: (tabId) => { root.activeRailTab = tabId }
             onSelectedAssetIdsChanged: AiMcpController.syncUiSelection(
                 lightbox.open ? "lightbox" : (BoardController.boardOpen ? "board" : "gallery"),
                 galleryView.selectedAssetIds

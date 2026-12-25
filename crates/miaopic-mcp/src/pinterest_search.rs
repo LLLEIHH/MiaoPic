@@ -834,12 +834,7 @@ fn handle_connection(
                 h,
                 req.bookmark.as_deref(),
             ) {
-                Ok(res) => write_json_resp(
-                    &mut stream,
-                    200,
-                    "OK",
-                    &serde_json::to_value(res).unwrap_or_else(|_| json!({ "ok": false })),
-                ),
+                Ok(res) => write_json_resp(&mut stream, 200, "OK", &res),
                 Err(e) => write_json_resp(
                     &mut stream,
                     502,
@@ -966,11 +961,11 @@ fn write_binary_resp(stream: &mut TcpStream, content_type: &str, bytes: &[u8]) -
     stream.flush()
 }
 
-fn write_json_resp(
+fn write_json_resp<T: Serialize + ?Sized>(
     stream: &mut TcpStream,
     status: u16,
     reason: &str,
-    body: &Value,
+    body: &T,
 ) -> std::io::Result<()> {
     let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
     let head = format!(

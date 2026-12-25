@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use serde::Serialize;
 
 use crate::error::{ffi_catch_unwind, MiaoFfiErrorCode, MiaoFfiResult};
+use crate::ffi_util::SendPtr;
 use crate::runtime::MiaoEngineHandle;
 
 /// 异步任务完成回调类型（将在 Tokio 工作线程上触发）。
@@ -14,12 +15,6 @@ use crate::runtime::MiaoEngineHandle;
 /// 内嵌 `Option` 使 `cbindgen` 直接输出标准可空 C 函数指针。
 pub type MiaoFfiAsyncCallback =
     Option<extern "C" fn(request_id: u64, result: MiaoFfiResult, user_data: *mut c_void)>;
-
-/// 用于跨越 `tokio::spawn` 边界传递 C++ 上下文指针的安全包装。
-///
-/// 安全性由 `MiaoEngineHandle::shutdown` 保证：在 `user_data` 释放前必须先销毁引擎句柄。
-struct SendUserData(*mut c_void);
-unsafe impl Send for SendUserData {}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -68,7 +63,7 @@ pub(crate) unsafe fn dispatch_ping_async(
         }
     };
 
-    let ud = SendUserData(user_data);
+    let ud = SendPtr::new(user_data);
 
     match engine.spawn_cancellable(move |shutting_down, notify| async move {
         let user_ptr = ud;
@@ -104,7 +99,7 @@ pub(crate) unsafe fn dispatch_ping_async(
         });
 
         if !shutting_down.load(Ordering::SeqCst) {
-            cb(request_id, ffi_result, user_ptr.0);
+            cb(request_id, ffi_result, user_ptr.as_ptr());
         } else {
             crate::error::free_ffi_result(ffi_result);
         }

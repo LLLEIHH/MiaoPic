@@ -34,6 +34,7 @@ add_library(miaopic_bridge STATIC
     src/bridge/EngineHandle.cpp
     src/bridge/BridgeDispatcher.h
     src/bridge/BridgeDispatcher.cpp
+    src/bridge/SafeCallbackRegistry.h
     src/layout/LayoutIndex.h
     src/layout/LayoutIndex.cpp
     src/models/BoardNodesModel.h
@@ -61,6 +62,7 @@ endif()
 
 # 零协议栈异步图像提供器 + 平台窗口/字体 + RHI 渲染支持库
 add_library(miaopic_providers STATIC
+    src/providers/MediaCachePrimitives.h
     src/providers/MediaRegistry.h
     src/providers/MediaRegistry.cpp
     src/providers/MediaImageProvider.h
@@ -76,6 +78,8 @@ add_library(miaopic_providers STATIC
     src/platform/FramelessWindowHelper.h
     src/platform/FramelessWindowHelper.cpp
     src/rendering/HdrRhiHelpers.h
+    src/rendering/HdrUniformMath.h
+    src/rendering/SGMaterialBase.h
     src/rendering/SGHdrImageMaterial.h
     src/rendering/SGHdrImageMaterial.cpp
     src/rendering/HdrViewportWindow.h
@@ -168,7 +172,6 @@ endforeach()
 set(_qml_panels
     qml/panels/GlobalShortcuts.qml
     qml/panels/AppModalsHost.qml
-    qml/panels/AppRail.qml
     qml/panels/TopSearchHud.qml
     qml/panels/VisualFilterBar.qml
     qml/panels/HueExplorerBar.qml
@@ -291,6 +294,7 @@ qt_add_qml_module(miaopic_controllers
         src/layout/MasonrySourceBase.h
         src/platform/HdrDisplayMonitor.h
         src/platform/HdrDisplayMonitor.cpp
+        src/controllers/ControllerCommon.h
         src/controllers/AppShellController.h
         src/controllers/AppShellController.cpp
         src/controllers/ColorController.h
@@ -365,7 +369,7 @@ qt_add_qml_module(miaopic_controllers
 )
 
 # 编译 GLSL 440 着色器为跨平台 .qsb（开启 BATCHABLE 供 Qt 6 Scene Graph 合批渲染）
-qt_add_shaders(miaopic_controllers "miaopic_glyph_shaders"
+qt_add_shaders(miaopic_controllers "miaopic_sg_shaders"
     BATCHABLE
     PREFIX "/qt/qml/MiaoPic"
     BASE "${CMAKE_CURRENT_SOURCE_DIR}"

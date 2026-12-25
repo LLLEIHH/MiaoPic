@@ -21,7 +21,7 @@ use crate::media::resize::{encode_webp, fit_dimensions, resize_to, DEFAULT_WEBP_
 use super::fractional;
 use super::ids::new_id;
 use super::migrate::now_ms;
-use super::util::{join_root_rel, with_savepoint, write_part_atomic};
+use super::util::{join_root_rel, sanitize_fs_component, with_savepoint, write_part_atomic};
 
 /// 允许的参考角色类型（统一规范化存储）。
 pub const VALID_ROLES: &[&str] = &["character", "style", "lighting", "composition", "reference"];
@@ -599,7 +599,9 @@ pub fn export_reference_pack(
         }
     }
 
-    let safe_slug = sanitize_file_stem(&detail.pack.name);
+    let raw_slug = sanitize_fs_component(detail.pack.name.trim_matches(['.', ' ', '_']), "reference_pack");
+    let truncated_slug: String = raw_slug.chars().take(64).collect();
+    let safe_slug = sanitize_fs_component(truncated_slug.trim_matches(['.', ' ', '_']), "reference_pack");
     let collage_name = format!("{safe_slug}_collage.{fmt}");
     let manifest_name = format!("{safe_slug}_reference-pack.json");
     let collage_path = out_dir.join(&collage_name);
@@ -704,23 +706,6 @@ fn role_short_code(role: &str) -> &'static str {
         "lighting" => "LIGHT",
         "composition" => "COMP",
         _ => "REF",
-    }
-}
-
-fn sanitize_file_stem(name: &str) -> String {
-    let mut out = String::new();
-    for ch in name.trim().chars() {
-        if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || ch.is_control() {
-            out.push('_');
-        } else {
-            out.push(ch);
-        }
-    }
-    let trimmed = out.trim_matches(|c| c == '.' || c == ' ' || c == '_');
-    if trimmed.is_empty() {
-        "reference_pack".into()
-    } else {
-        trimmed.chars().take(64).collect()
     }
 }
 

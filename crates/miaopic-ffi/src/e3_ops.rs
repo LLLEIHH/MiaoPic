@@ -346,7 +346,7 @@ pub fn e3_apply_culling_action_sync(
                     "assetIds": p.asset_ids,
                 }),
             );
-            ok_json(&serde_json::to_value(&out).unwrap_or_else(|_| json!({})))
+            ok_json(&out)
         }
         Err(e) => MiaoFfiResult::from_core_error(&e),
     }

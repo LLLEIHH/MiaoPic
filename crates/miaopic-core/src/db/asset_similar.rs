@@ -141,6 +141,129 @@ pub(crate) fn decode_for_hash(
         .flatten()
 }
 
+/// 生成 16-bit 块内所有汉明重量 `<= max_r`（`0..=3`）的异或掩码表。
+fn build_u16_hamming_masks(max_r: usize) -> Vec<u16> {
+    fn gen(start: usize, rem: usize, cur: u16, out: &mut Vec<u16>) {
+        if rem == 0 {
+            out.push(cur);
+            return;
+        }
+        for bit in start..16 {
+            gen(bit + 1, rem - 1, cur | (1u16 << bit), out);
+        }
+    }
+    let mut masks = Vec::new();
+    for w in 0..=max_r.min(3) {
+        gen(0, w, 0, &mut masks);
+    }
+    masks
+}
+
+/// 压缩稀疏行（CSR）16-bit 桶索引：65,536 槽零哈希碰撞、纯 L2 缓存连续寻址。
+struct ChunkCsr {
+    offsets: Vec<u32>,
+    entries: Vec<u32>,
+}
+
+impl ChunkCsr {
+    fn build(hashes: &[u64], shift: u32) -> Self {
+        const BUCKETS: usize = 65_536;
+        let mut counts = vec![0u32; BUCKETS];
+        for &h in hashes {
+            counts[((h >> shift) & 0xFFFF) as usize] += 1;
+        }
+        let mut offsets = vec![0u32; BUCKETS + 1];
+        for (b, &c) in counts.iter().enumerate() {
+            offsets[b + 1] = offsets[b] + c;
+        }
+        let mut cursor = offsets[..BUCKETS].to_vec();
+        let mut entries = vec![0u32; hashes.len()];
+        for (idx, &h) in hashes.iter().enumerate() {
+            let b = ((h >> shift) & 0xFFFF) as usize;
+            entries[cursor[b] as usize] = idx as u32;
+            cursor[b] += 1;
+        }
+        Self { offsets, entries }
+    }
+
+    #[inline]
+    fn bucket(&self, key: u16) -> &[u32] {
+        let k = usize::from(key);
+        &self.entries[self.offsets[k] as usize..self.offsets[k + 1] as usize]
+    }
+}
+
+fn flat_map_pairs<F: Fn(usize) -> Vec<(u32, u32, u32)> + Sync + Send>(
+    n: usize,
+    scan: F,
+) -> Vec<(u32, u32, u32)> {
+    if n >= 512 {
+        (0..n).into_par_iter().flat_map(scan).collect()
+    } else {
+        (0..n).flat_map(scan).collect()
+    }
+}
+
+/// 共享 4×16-bit CSR Multi-Index Hashing 精确近邻发现：返回全部满足 `i < j` 且 `hamming(hashes[i], hashes[j]) <= dist_limit`
+/// 的去重三元组 `(i, j, dist)`（供 `db::studio` 与 `culling::cluster` 共用）。
+///
+/// - 当 `dist_limit <= 15` 且样本量达到自适应阈值时，由鸽笼原理 4 表精确探查零漏报；
+/// - 其余情况走 L1 连续数组 POPCNT（规模 >= 512 自动启用 Rayon 并行）。
+pub(crate) fn find_phash_neighbor_pairs(hashes: &[u64], dist_limit: u32) -> Vec<(u32, u32, u32)> {
+    let n = hashes.len();
+    if n < 2 {
+        return Vec::new();
+    }
+
+    let mih_r = (dist_limit / 4) as usize;
+    let mih_min_n = match mih_r {
+        0 | 1 => 2_500,
+        2 => 6_000,
+        _ => 12_000,
+    };
+    if dist_limit <= 15 && n >= mih_min_n {
+        let tables = [0, 16, 32, 48].map(|s| ChunkCsr::build(hashes, s));
+        let masks = build_u16_hamming_masks(mih_r);
+
+        flat_map_pairs(n, |i| {
+            let hi = hashes[i];
+            let mut local = Vec::new();
+            for (t, csr) in tables.iter().enumerate() {
+                let base = ((hi >> (t * 16)) & 0xFFFF) as u16;
+                for &m in &masks {
+                    for &j_u32 in csr.bucket(base ^ m) {
+                        let j = j_u32 as usize;
+                        if j > i && (hi ^ hashes[j]).count_ones() <= dist_limit {
+                            local.push(j_u32);
+                        }
+                    }
+                }
+            }
+            if local.len() > 1 {
+                local.sort_unstable();
+                local.dedup();
+            }
+            local
+                .into_iter()
+                .map(|j| (i as u32, j, (hi ^ hashes[j as usize]).count_ones()))
+                .collect()
+        })
+    } else {
+        flat_map_pairs(n, |i| {
+            let hi = hashes[i];
+            hashes
+                .iter()
+                .enumerate()
+                .skip(i + 1)
+                .filter_map(|(j, &hj)| {
+                    let dist = (hi ^ hj).count_ones();
+                    (dist <= dist_limit).then_some((i as u32, j as u32, dist))
+                })
+                .collect()
+        })
+    }
+}
+
 const MAX_MATCH_BUFFER: usize = 16_384;
 
 struct SimilarCandidates {

@@ -157,7 +157,6 @@ void PluginController::savePluginSettings(const QString& pluginId, const QVarian
     if (m_library != nullptr && m_library->readOnly()) {
         showToast(QStringLiteral("当前素材库处于只读模式，禁止保存插件设置"),
                   QStringLiteral("error"));
-        emit pluginSettingsSaved(pluginId, false);
         return;
     }
     const QString dbPath = currentDbPath();
@@ -177,15 +176,13 @@ void PluginController::savePluginSettings(const QString& pluginId, const QVarian
             if (m_library != nullptr && m_library->libraryEpoch() != epoch) return;
             if (!res.isOk()) {
                 showToast(res.message, QStringLiteral("error"));
-                emit pluginSettingsSaved(pluginId, false);
                 return;
             }
             showToast(QStringLiteral("已保存插件设置：%1").arg(pluginId),
                       QStringLiteral("success"));
             refreshPluginsInternal(false);
-            emit pluginSettingsSaved(pluginId, true);
         },
-        [this, pluginId](const FfiCallResult&) { emit pluginSettingsSaved(pluginId, false); },
+        [](const FfiCallResult&) {},
         dbPath.toUtf8().constData(), JsonUtil::toCompact(req).constData());
 }
 

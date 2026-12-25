@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
-use serde::Deserialize;
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use miaopic_ai::{test_provider_connection, AiConfigStore, AiGlobalConfig};
 use miaopic_core::agent_tools::{
@@ -44,7 +44,7 @@ static PENDING_CONFIRMS: LazyLock<Mutex<HashMap<String, mpsc::Sender<bool>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_CONFIRM_ID: AtomicU64 = AtomicU64::new(1);
 
-pub(crate) fn emit_qt_event(event_type: &str, payload: &Value) {
+pub(crate) fn emit_qt_event<T: Serialize + ?Sized>(event_type: &str, payload: &T) {
     let target = {
         let guard = MCP_EVENT_TARGET.read().unwrap_or_else(|p| p.into_inner());
         guard.as_ref().map(|t| (t.func, t.user_data))
@@ -109,16 +109,10 @@ pub(crate) fn make_confirm_hook(source_label: &'static str) -> miaopic_core::age
 
 fn install_hooks() {
     MCP_STATE.set_mutation_hook(Some(Arc::new(|notice| {
-        emit_qt_event(
-            "mcp.library_mutated",
-            &serde_json::to_value(notice).unwrap_or_else(|_| json!({})),
-        );
+        emit_qt_event("mcp.library_mutated", notice);
     })));
     MCP_STATE.set_proposal_hook(Some(Arc::new(|notice| {
-        emit_qt_event(
-            "agent.proposal_created",
-            &serde_json::to_value(notice).unwrap_or_else(|_| json!({})),
-        );
+        emit_qt_event("agent.proposal_created", notice);
     })));
     MCP_STATE.set_confirm_hook(Some(make_confirm_hook("mcp")));
 }
@@ -249,7 +243,7 @@ pub fn set_provider_key_sync(config_dir: &Path, provider_id: &str, api_key: &str
 pub fn test_provider_sync(config_dir: &Path, provider_id: &str) -> MiaoFfiResult {
     let store = AiConfigStore::in_dir(config_dir);
     match test_provider_connection(&store, provider_id) {
-        Ok(res) => ok_json(&serde_json::to_value(res).unwrap_or_else(|_| json!({}))),
+        Ok(res) => ok_json(&res),
         Err(e) => MiaoFfiResult::from_core_error(&e),
     }
 }
@@ -471,10 +465,7 @@ pub fn undo_batch_sync(db_path: &Path, read_only: bool, batch_id: &str) -> MiaoF
     match execute_tool(&ctx, "undo_action_batch", json!({ "batchId": batch_id })) {
         Ok(out) => {
             if let Some(notice) = &out.mutation {
-                emit_qt_event(
-                    "mcp.library_mutated",
-                    &serde_json::to_value(notice).unwrap_or_else(|_| json!({})),
-                );
+                emit_qt_event("mcp.library_mutated", notice);
             }
             ok_json(&out.data)
         }

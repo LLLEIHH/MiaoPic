@@ -135,13 +135,7 @@ QString SyncController::lastSyncedAtText() const {
 }
 
 QString SyncController::nasTrashSizeText() const {
-    const double bytes = static_cast<double>(std::max<qint64>(0, m_nasTrashTotalBytes));
-    if (bytes < 1024.0) return QStringLiteral("%1 B").arg(m_nasTrashTotalBytes);
-    if (bytes < 1024.0 * 1024.0) return QStringLiteral("%1 KB").arg(bytes / 1024.0, 0, 'f', 1);
-    if (bytes < 1024.0 * 1024.0 * 1024.0) {
-        return QStringLiteral("%1 MB").arg(bytes / (1024.0 * 1024.0), 0, 'f', 1);
-    }
-    return QStringLiteral("%1 GB").arg(bytes / (1024.0 * 1024.0 * 1024.0), 0, 'f', 2);
+    return AppPaths::formatBytes(m_nasTrashTotalBytes);
 }
 
 void SyncController::setSyncing(bool value) {

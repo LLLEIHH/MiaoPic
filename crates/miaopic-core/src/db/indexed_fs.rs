@@ -782,17 +782,6 @@ fn remove_dir_if_empty_suppressed(dir: &Path) -> bool {
     fs::remove_dir(dir).is_ok()
 }
 
-fn escape_like_pattern(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        if matches!(ch, '\\' | '%' | '_') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
-}
-
 fn is_sqlite_like_case_safe(s: &str) -> bool {
     s.chars().all(|c| !c.is_alphabetic() || c.is_ascii())
 }
@@ -854,7 +843,7 @@ pub fn dissolve_folder_synced(
             }
         };
         if !old_rel_dir.is_empty() && is_sqlite_like_case_safe(&old_rel_dir) {
-            let like_pat = format!("{}/%", escape_like_pattern(&old_rel_dir));
+            let like_pat = format!("{}/%", super::util::escape_like(&old_rel_dir));
             let mut stmt = conn.prepare(
                 "SELECT id, file_name, rel_path FROM assets
                  WHERE root_id = ?1 AND is_offline = 0 AND rel_path LIKE ?2 ESCAPE '\\'",
@@ -1092,7 +1081,7 @@ pub fn delete_folder_with_assets_synced(
             }))
         };
         if !top_rel_dir.is_empty() && is_sqlite_like_case_safe(&top_rel_dir) {
-            let like_pat = format!("{}/%", escape_like_pattern(&top_rel_dir));
+            let like_pat = format!("{}/%", super::util::escape_like(&top_rel_dir));
             let mut stmt = conn.prepare(
                 "SELECT DISTINCT a.id, a.file_name, r.root_path, a.rel_path,
                         (SELECT f2.id FROM asset_folders af2

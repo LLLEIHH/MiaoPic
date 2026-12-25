@@ -93,9 +93,6 @@ pub struct JxrHeaderInfo {
     pub pixel_format: JxrPixelFormat,
     pub orientation: u32,
     pub image_offset: u32,
-    pub image_byte_count: u32,
-    pub alpha_offset: Option<u32>,
-    pub alpha_byte_count: Option<u32>,
     pub has_wmphoto_codestream: bool,
     pub icc_hdr_kind: HdrKind,
     pub icc_cicp: Option<Cicp>,
@@ -150,9 +147,9 @@ pub fn parse_jxr_header(bytes: &[u8]) -> MiaoResult<JxrHeaderInfo> {
         return Err(MiaoError::DecodeFailed("JPEG XR IFD 表项截断".into()));
     }
 
-    let (mut width, mut height, mut orientation, mut image_offset, mut image_byte_count) = (0, 0, 0, 0, 0);
-    let (mut pixel_format, mut alpha_offset, mut alpha_byte_count, mut icc_hdr_kind, mut icc_cicp) =
-        (JxrPixelFormat::Unknown, None, None, HdrKind::None, None);
+    let (mut width, mut height, mut orientation, mut image_offset) = (0, 0, 0, 0);
+    let (mut pixel_format, mut icc_hdr_kind, mut icc_cicp) =
+        (JxrPixelFormat::Unknown, HdrKind::None, None);
 
     for i in 0..entry_count {
         let base = entries_start + i * 12;
@@ -175,9 +172,6 @@ pub fn parse_jxr_header(bytes: &[u8]) -> MiaoResult<JxrHeaderInfo> {
             0xBC80 => width = scalar,
             0xBC81 => height = scalar,
             0xBCC0 => image_offset = scalar,
-            0xBCC1 => image_byte_count = scalar,
-            0xBCC2 => alpha_offset = Some(scalar),
-            0xBCC3 => alpha_byte_count = Some(scalar),
             0x8773 if count > 0 => {
                 let off = val as usize;
                 let end = off.saturating_add(count as usize).min(bytes.len());
@@ -215,9 +209,6 @@ pub fn parse_jxr_header(bytes: &[u8]) -> MiaoResult<JxrHeaderInfo> {
         pixel_format,
         orientation,
         image_offset,
-        image_byte_count,
-        alpha_offset,
-        alpha_byte_count,
         has_wmphoto_codestream: has_wmphoto,
         icc_hdr_kind,
         icc_cicp,

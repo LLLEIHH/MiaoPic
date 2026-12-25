@@ -30,7 +30,7 @@ pub use config::{
 };
 pub use embedding::{
     build_semantic_index_batch, build_visual_index_batch, embed_text,
-    find_similar_visual_for_asset, hybrid_semantic_search, hybrid_semantic_search_detailed,
+    find_similar_visual_for_asset, hybrid_semantic_search_detailed,
     run_local_ocr_batch, search_by_crop, search_by_image_bytes, search_by_image_path,
     CropSearchHitCard, CropVisualSearchResult, HybridSearchOutput, ImageVisualSearchResult,
     LocalOcrBatchReport, SemanticBuildReport, VisualSimilarReport,

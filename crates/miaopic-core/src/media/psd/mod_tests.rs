@@ -17,7 +17,6 @@ fn rgb8_uses_crate_fast_path() {
         layer_count: 0,
         has_real_merged_data: None,
         embedded_icc: None,
-        embedded_exif: None,
         image_data_offset: 0,
         compression: 0,
     };
@@ -38,7 +37,6 @@ fn cmyk_always_uses_native_path() {
             layer_count: 0,
             has_real_merged_data: None,
             embedded_icc: None,
-            embedded_exif: None,
             image_data_offset: 0,
             compression: 0,
         };
@@ -60,7 +58,6 @@ fn sixteen_bit_always_uses_native_path() {
             layer_count: 0,
             has_real_merged_data: None,
             embedded_icc: None,
-            embedded_exif: None,
             image_data_offset: 0,
             compression: 0,
         };

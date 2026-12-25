@@ -119,7 +119,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SnapshotQueryReq {
     #[serde(default)]
@@ -172,7 +172,42 @@ pub(crate) struct SnapshotQueryReq {
 
 impl Default for SnapshotQueryReq {
     fn default() -> Self {
-        serde_json::from_str("{}").expect("SnapshotQueryReq default json")
+        Self {
+            folder_id: None,
+            include_subfolders: default_true(),
+            include_meta: default_true(),
+            only_orphans: false,
+            tag_ids: Vec::new(),
+            tag_mode: String::new(),
+            untagged: false,
+            only_trashed: false,
+            min_rating: 0,
+            extensions: Vec::new(),
+            orientation: None,
+            min_width: None,
+            only_hdr: false,
+            color_mode: None,
+            collapse_stacks: false,
+            sort_field: String::new(),
+            sort_order: String::new(),
+            random_seed: 0,
+            search_query: None,
+            smart_folder_id: None,
+            asset_ids: Vec::new(),
+            limit: None,
+            offset: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_query_req_default_matches_empty_json() {
+        let from_json: SnapshotQueryReq = serde_json::from_str("{}").unwrap();
+        assert_eq!(SnapshotQueryReq::default(), from_json);
     }
 }
 

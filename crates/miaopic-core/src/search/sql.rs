@@ -316,22 +316,6 @@ fn apply_hdr(spec: &mut QuerySpec, op: Op, raw: &str) -> MiaoResult<()> {
     Ok(())
 }
 
-fn escape_like(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 2);
-    out.push('%');
-    for ch in raw.chars() {
-        match ch {
-            '%' | '_' | '\\' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
-        }
-    }
-    out.push('%');
-    out
-}
-
 /// AI 模型筛选（`MODEL=flux` / `MODEL=sdxl,flux` / `MODEL!sdxl`）：直接查询内置结构化 `asset_ai_metadata`。
 fn apply_ai_model(spec: &mut QuerySpec, op: Op, raw: &str) -> MiaoResult<()> {
     if !matches!(op, Op::Eq | Op::Neq) {
@@ -345,7 +329,7 @@ fn apply_ai_model(spec: &mut QuerySpec, op: Op, raw: &str) -> MiaoResult<()> {
     }
     let mut ai_ors = Vec::with_capacity(items.len());
     for item in items {
-        let p = spec.bind(Box::new(escape_like(&item)));
+        let p = spec.bind(Box::new(crate::db::util::escape_like_contains(&item)));
         ai_ors.push(format!("LOWER(m.base_model) LIKE ?{p} ESCAPE '\\'"));
     }
     if op == Op::Eq {
@@ -375,7 +359,7 @@ fn apply_ai_lora(spec: &mut QuerySpec, op: Op, raw: &str) -> MiaoResult<()> {
     }
     let mut ors = Vec::with_capacity(items.len());
     for item in items {
-        let p = spec.bind(Box::new(escape_like(&item)));
+        let p = spec.bind(Box::new(crate::db::util::escape_like_contains(&item)));
         ors.push(format!("LOWER(l.lora_name) LIKE ?{p} ESCAPE '\\'"));
     }
     if op == Op::Eq {
@@ -431,7 +415,7 @@ fn apply_ocr(spec: &mut QuerySpec, op: Op, raw: &str) -> MiaoResult<()> {
     if trimmed.is_empty() {
         return Err(MiaoError::QuerySyntax("OCR 后缺少检索关键词".into()));
     }
-    let like_pat = escape_like(&trimmed.to_ascii_lowercase());
+    let like_pat = crate::db::util::escape_like_contains(&trimmed.to_ascii_lowercase());
     let p_like = spec.bind(Box::new(like_pat));
     let pred = if let Ok(fts_expr) = super::fts::build_match_expr(&[trimmed.to_string()]) {
         let col_expr = format!("ocr_text : ({fts_expr})");

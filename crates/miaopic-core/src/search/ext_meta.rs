@@ -301,8 +301,8 @@ pub(crate) fn apply_ext_filter(spec: &mut QuerySpec, ef: &ExtFilterNode) -> Miao
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| {
-                let esc = s.to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
-                format!("LOWER(pm.meta_value) LIKE ?{} ESCAPE '\\'", spec.bind(Box::new(format!("%{esc}%"))))
+                let pat = crate::db::util::escape_like_contains(&s.to_lowercase());
+                format!("LOWER(pm.meta_value) LIKE ?{} ESCAPE '\\'", spec.bind(Box::new(pat)))
             })
             .collect();
         if likes.is_empty() {

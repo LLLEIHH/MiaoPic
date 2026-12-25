@@ -218,10 +218,6 @@ impl AssetMetaPatch {
     }
 }
 
-fn build_in_placeholders(count: usize, start: usize) -> String {
-    in_placeholders(start, count)
-}
-
 /// 批量写入元信息；`asset_ids` 或 `patch` 为空时直接返回 0。
 pub fn update_meta(
     conn: &mut Connection,
@@ -262,7 +258,7 @@ pub fn update_meta(
     let set_clause = sets.join(", ");
     let mut updated = 0usize;
     for chunk in asset_ids.chunks(SQL_IN_CHUNK) {
-        let ph = build_in_placeholders(chunk.len(), id_start);
+        let ph = in_placeholders(id_start, chunk.len());
         let mut params_ref: Vec<&dyn rusqlite::ToSql> =
             Vec::with_capacity(bind.len() + chunk.len());
         params_ref.extend(bind.iter().map(|b| b.as_ref()));

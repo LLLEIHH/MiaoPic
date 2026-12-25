@@ -39,7 +39,6 @@ class SyncController : public QObject {
     Q_PROPERTY(QString lastSyncedAtText READ lastSyncedAtText NOTIFY syncStateChanged)
     Q_PROPERTY(int trackedDevices READ trackedDevices NOTIFY syncStateChanged)
     Q_PROPERTY(int nasTrashFileCount READ nasTrashFileCount NOTIFY nasTrashChanged)
-    Q_PROPERTY(qint64 nasTrashTotalBytes READ nasTrashTotalBytes NOTIFY nasTrashChanged)
     Q_PROPERTY(QString nasTrashSizeText READ nasTrashSizeText NOTIFY nasTrashChanged)
     Q_PROPERTY(bool nasTrashBusy READ nasTrashBusy NOTIFY nasTrashChanged)
 
@@ -80,7 +79,7 @@ public:
 
     // 增量同步配置与执行
     Q_INVOKABLE void refreshSyncStatus();
-    Q_INVOKABLE void ensureManagedRoot(const QString& nameHint = QString());
+    void ensureManagedRoot(const QString& nameHint = QString());
     void ensureIndexedRoot(const QString& nameHint = QString());
     void initNasSharedRoot(const QString& nasDir, const QString& nameHint = QString());
     Q_INVOKABLE void saveSyncConfig(const QString& backendType, const QString& remotePath,
@@ -97,7 +96,6 @@ public:
                                nasDiskScanIntervalSec);
     }
     Q_INVOKABLE void syncNow() { syncNowInternal(false, true); }
-    Q_INVOKABLE void syncMetadataOnly() { syncNowInternal(true, false); }
     Q_INVOKABLE void fetchOriginal(const QString& assetId);
     Q_INVOKABLE void refreshNasTrashStatus();
     Q_INVOKABLE void emptyNasTrash();

@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use rusqlite::{params, Connection, Row};
 use serde::{Deserialize, Serialize};
 
-use crate::db::asset_similar::{compute_dhash64, decode_for_hash};
+use crate::db::asset_similar::{compute_dhash64, decode_for_hash, find_phash_neighbor_pairs};
 use crate::db::pool;
 use crate::db::util::{
     in_placeholders, join_root_rel, join_root_rel_path, sanitize_fs_component, with_savepoint,
@@ -126,69 +126,9 @@ fn finalize_group(group_id: String, kind: &str, mut items: Vec<DuplicateItem>) -
     DuplicateGroup { group_id, kind: kind.to_string(), reclaimable_bytes: reclaim, items }
 }
 
-/// 生成 16-bit 块内所有汉明重量 `<= max_r`（`0..=3`）的异或掩码表。
-fn build_u16_hamming_masks(max_r: usize) -> Vec<u16> {
-    fn gen(start: usize, rem: usize, cur: u16, out: &mut Vec<u16>) {
-        if rem == 0 {
-            out.push(cur);
-            return;
-        }
-        for bit in start..16 {
-            gen(bit + 1, rem - 1, cur | (1u16 << bit), out);
-        }
-    }
-    let mut masks = Vec::new();
-    for w in 0..=max_r.min(3) {
-        gen(0, w, 0, &mut masks);
-    }
-    masks
-}
-
-/// 压缩稀疏行（CSR）16-bit 桶索引：65,536 槽零哈希碰撞、纯 L2 缓存连续寻址。
-struct ChunkCsr {
-    offsets: Vec<u32>,
-    entries: Vec<u32>,
-}
-
-impl ChunkCsr {
-    fn build(hashes: &[u64], shift: u32) -> Self {
-        const BUCKETS: usize = 65_536;
-        let mut counts = vec![0u32; BUCKETS];
-        for &h in hashes {
-            counts[((h >> shift) & 0xFFFF) as usize] += 1;
-        }
-        let mut offsets = vec![0u32; BUCKETS + 1];
-        for (b, &c) in counts.iter().enumerate() {
-            offsets[b + 1] = offsets[b] + c;
-        }
-        let mut cursor = offsets[..BUCKETS].to_vec();
-        let mut entries = vec![0u32; hashes.len()];
-        for (idx, &h) in hashes.iter().enumerate() {
-            let b = ((h >> shift) & 0xFFFF) as usize;
-            entries[cursor[b] as usize] = idx as u32;
-            cursor[b] += 1;
-        }
-        Self { offsets, entries }
-    }
-
-    #[inline]
-    fn bucket(&self, key: u16) -> &[u32] {
-        let k = usize::from(key);
-        &self.entries[self.offsets[k] as usize..self.offsets[k + 1] as usize]
-    }
-}
-
-fn flat_map_edges<F: Fn(usize) -> Vec<(u32, u32)> + Sync + Send>(n: usize, scan: F) -> Vec<(u32, u32)> {
-    if n >= 512 {
-        (0..n).into_par_iter().flat_map(scan).collect()
-    } else {
-        (0..n).flat_map(scan).collect()
-    }
-}
-
 /// 4×16-bit Multi-Index Hashing 精确近邻发现 + 簇直径受限聚类（防单链雪球效应）。
 ///
-/// - 当 `dist_limit <= 15` 时，由鸽笼原理 4 表探查 100% 精确无漏报；
+/// - 复用 `asset_similar::find_phash_neighbor_pairs` 执行精确 MIH / POPCNT 找边；
 /// - 聚类强制成员距中心 `<= dist_limit` 且簇内任意两点间汉明距离 `<= max_diameter`。
 pub(crate) fn cluster_similar_hashes(hashes: &[u64], dist_limit: u32) -> Vec<Vec<usize>> {
     let n = hashes.len();
@@ -196,56 +136,13 @@ pub(crate) fn cluster_similar_hashes(hashes: &[u64], dist_limit: u32) -> Vec<Vec
         return Vec::new();
     }
 
-    // 按 16-bit 分片半径动态选择 MIH 切入阈值（避免小样本高掩码数下随机查表慢于 L1 线性 POPCNT）
-    let mih_r = (dist_limit / 4) as usize;
-    let mih_min_n = match mih_r {
-        0 | 1 => 2_500,
-        2 => 6_000,
-        _ => 12_000,
-    };
-    let edges: Vec<(u32, u32)> = if dist_limit <= 15 && n >= mih_min_n {
-        let tables = [0, 16, 32, 48].map(|s| ChunkCsr::build(hashes, s));
-        let masks = build_u16_hamming_masks(mih_r);
-
-        flat_map_edges(n, |i| {
-            let hi = hashes[i];
-            let mut local = Vec::new();
-            for (t, csr) in tables.iter().enumerate() {
-                let base = ((hi >> (t * 16)) & 0xFFFF) as u16;
-                for &m in &masks {
-                    for &j_u32 in csr.bucket(base ^ m) {
-                        let j = j_u32 as usize;
-                        if j > i && (hi ^ hashes[j]).count_ones() <= dist_limit {
-                            local.push(j_u32);
-                        }
-                    }
-                }
-            }
-            if local.len() > 1 {
-                local.sort_unstable();
-                local.dedup();
-            }
-            local.into_iter().map(|j| (i as u32, j)).collect()
-        })
-    } else {
-        flat_map_edges(n, |i| {
-            let hi = hashes[i];
-            hashes
-                .iter()
-                .enumerate()
-                .skip(i + 1)
-                .filter(|&(_, &hj)| (hi ^ hj).count_ones() <= dist_limit)
-                .map(|(j, _)| (i as u32, j as u32))
-                .collect()
-        })
-    };
-
+    let edges = find_phash_neighbor_pairs(hashes, dist_limit);
     if edges.is_empty() {
         return Vec::new();
     }
 
     let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n];
-    for (u, v) in edges {
+    for (u, v, _) in edges {
         adj[u as usize].push(v);
         adj[v as usize].push(u);
     }

@@ -107,9 +107,6 @@ public:
 
     // 卡片拖拽归类（拖拽至左侧文件夹 / 左侧白板项 / 独立白板窗口画布）
     Q_INVOKABLE void beginCardDrag(const QStringList& assetIds, double sceneX, double sceneY);
-    Q_INVOKABLE void beginCardDragAt(const QStringList& assetIds, double sceneX, double sceneY,
-                                     double globalX, double globalY);
-    Q_INVOKABLE void updateCardDrag(double sceneX, double sceneY);
     Q_INVOKABLE void updateCardDragAt(double sceneX, double sceneY, double globalX, double globalY);
     Q_INVOKABLE void setHoveredDropFolder(const QString& folderId);
     Q_INVOKABLE void setHoveredDropBoard(const QString& boardId,
@@ -144,10 +141,7 @@ signals:
     void boardCanvasDropRequested(const QStringList& assetIds, double winX, double winY);
     void mutationCompleted(const QString& action, int affected);
     void assetsRemoved(const QStringList& assetIds, const QString& mode);
-    void mutationFailed(const QString& action, const QString& code, const QString& message);
     void folderDissolveConfirmRequested(const QVariantMap& plan);
-    void folderExportCompleted(const QString& exportRootPath, int exportedFolders,
-                               int exportedFiles);
     void libraryExportCompleted(const QString& exportPath, const QString& mode,
                                 int exportedFolders, int exportedFiles);
     void packExportCompleted(const QString& packPath, int exportedFolders, int exportedFiles);

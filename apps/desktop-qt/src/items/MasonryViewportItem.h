@@ -97,7 +97,7 @@ public:
     Q_INVOKABLE void clearSelection() { applySelectionSet({}, -1); }
     Q_INVOKABLE void selectAll();
     Q_INVOKABLE void selectIndices(const QVariantList& indices);
-    Q_INVOKABLE void toggleCardSelection(int itemIndex);
+    void toggleCardSelection(int itemIndex);
     Q_INVOKABLE QVariantMap cardRect(int itemIndex) const;
     Q_INVOKABLE void adoptNativeCardDrag();
 

@@ -30,7 +30,6 @@ void applyDwmDarkMode(HWND hwnd, bool dark) {
 
 enum AccentState : DWORD {
     kAccentDisabled = 0,
-    kAccentEnableBlurBehind = 3,
     kAccentEnableAcrylicBlurBehind = 4,
 };
 

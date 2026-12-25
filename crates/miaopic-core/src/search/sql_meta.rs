@@ -13,22 +13,6 @@ use super::sql::parse_ordered_range;
 use super::sql_ext::split_list;
 use super::token::{Field, Op};
 
-pub(crate) fn escape_like(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 2);
-    out.push('%');
-    for ch in raw.chars() {
-        match ch {
-            '%' | '_' | '\\' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
-        }
-    }
-    out.push('%');
-    out
-}
-
 pub fn parse_positive_int(raw: &str, label: &str) -> MiaoResult<i64> {
     let v = raw
         .trim()
@@ -145,7 +129,7 @@ pub(crate) fn apply_meta_text(
     }
     let mut ors = Vec::with_capacity(items.len());
     for item in items {
-        let p = spec.bind(Box::new(escape_like(&item)));
+        let p = spec.bind(Box::new(crate::db::util::escape_like_contains(&item)));
         ors.push(format!("{expr} LIKE ?{p} ESCAPE '\\'"));
     }
     if op == Op::Eq {

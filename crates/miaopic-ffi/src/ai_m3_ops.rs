@@ -175,7 +175,7 @@ pub fn generate_image_sync(
                     "assetIds": outcome.generated_asset_ids,
                 }),
             );
-            ok_json(&serde_json::to_value(outcome).unwrap_or_else(|_| json!({})))
+            ok_json(&outcome)
         }
         Err(e) => MiaoFfiResult::from_core_error(&e),
     }

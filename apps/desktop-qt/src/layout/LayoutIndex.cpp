@@ -67,11 +67,8 @@ std::shared_ptr<LayoutBuffer> LayoutBuffer::fromView(MiaoFfiLayoutView view, QSt
     }
     auto buf = std::make_shared<LayoutBuffer>();
     buf->m_handle = view.handle;
-    buf->m_columnCount = view.column_count;
     buf->m_logicalHeight = view.logical_height;
-    buf->m_columnWidth = view.column_width;
     buf->m_footerHeight = view.footer_height;
-    buf->m_subFoldersOffsetY = view.sub_folders_offset_y;
 
     if (view.data_ptr != nullptr && view.total_count > 0 &&
         view.byte_len == static_cast<size_t>(view.total_count) * sizeof(LayoutCard)) {

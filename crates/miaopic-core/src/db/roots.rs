@@ -344,11 +344,6 @@ fn is_root_reachable(root: &LibraryRoot, nas_expected: Option<(&str, &str)>) -> 
     true
 }
 
-/// 纯文件系统可达性探测（不持有任何数据库连接或事务），返回扫描结果与发生变化的 `(root_id, is_offline)` 列表。
-pub fn probe_roots_reachability(all: Vec<LibraryRoot>) -> (OfflineScan, Vec<(String, bool)>) {
-    probe_roots_reachability_with_nas(all, None)
-}
-
 /// 带 NAS 清单哨兵校验的可达性探测：防空挂载点误判为在线。
 pub fn probe_roots_reachability_with_nas(
     all: Vec<LibraryRoot>,

@@ -143,8 +143,6 @@ void OrganizeController::exportFolder(const QString& folderId, const QString& ta
                 summary += QStringLiteral("（%1）").arg(extras.join(QStringLiteral("，")));
             }
             showToast(summary, failedCount > 0 ? QStringLiteral("error") : QStringLiteral("ok"));
-            emit folderExportCompleted(obj.value(QStringLiteral("exportRootPath")).toString(),
-                                       foldersCount, filesCount);
         },
         folderId.toUtf8().constData(), localDir.toUtf8().constData());
 }
@@ -841,19 +839,6 @@ void OrganizeController::beginCardDrag(const QStringList& assetIds, double scene
     m_cardDragOverBoardWindow = false;
     m_cardDragBoardWinX = 0.0;
     m_cardDragBoardWinY = 0.0;
-    emit cardDragChanged();
-}
-
-void OrganizeController::beginCardDragAt(const QStringList& assetIds, double sceneX, double sceneY,
-                                         double globalX, double globalY) {
-    beginCardDrag(assetIds, sceneX, sceneY);
-    if (m_cardDragActive) updateCardDragAt(sceneX, sceneY, globalX, globalY);
-}
-
-void OrganizeController::updateCardDrag(double sceneX, double sceneY) {
-    if (!m_cardDragActive) return;
-    m_cardDragSceneX = sceneX;
-    m_cardDragSceneY = sceneY;
     emit cardDragChanged();
 }
 

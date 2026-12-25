@@ -734,17 +734,6 @@ fn ensure_watch_folder_chain(
     Ok(cur)
 }
 
-fn escape_like_prefix(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        if matches!(ch, '\\' | '%' | '_') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
-}
-
 /// 优先走 `UNIQUE(root_id, rel_path)` 精确点查与范围扫描；未命中时回退 Windows 大小写不敏感匹配。
 fn mark_path_offline_indexed(
     conn: &Connection,
@@ -788,7 +777,7 @@ fn mark_path_offline_indexed(
     if exact_ci > 0 {
         return Ok(exact_ci);
     }
-    let like_pat = format!("{}/%", escape_like_prefix(clean));
+    let like_pat = format!("{}/%", crate::db::util::escape_like(clean));
     let subtree_ci = conn
         .prepare_cached(
             "UPDATE assets SET is_offline = 1, updated_at = ?3

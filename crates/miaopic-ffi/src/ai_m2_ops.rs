@@ -127,10 +127,7 @@ pub fn chat_send_sync(
             emit_qt_event("ai.chat_status", &json!({ "status": status }));
         },
         |notice| {
-            emit_qt_event(
-                "mcp.library_mutated",
-                &serde_json::to_value(notice).unwrap_or_else(|_| json!({})),
-            );
+            emit_qt_event("mcp.library_mutated", notice);
         },
     );
 
@@ -235,7 +232,7 @@ pub fn semantic_stats_sync(config_dir: &Path, db_path: &Path) -> MiaoFfiResult {
     match pool::with_ro(db_path, |db| {
         embeddings::embedding_stats(db.conn(), preferred_mk.as_deref())
     }) {
-        Ok(st) => ok_json(&serde_json::to_value(st).unwrap_or_else(|_| json!({}))),
+        Ok(st) => ok_json(&st),
         Err(e) => MiaoFfiResult::from_core_error(&e),
     }
 }

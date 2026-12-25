@@ -46,7 +46,6 @@ public:
 
 signals:
     void smartFolderCreated(const QString& id, const QString& name);
-    void smartFolderMutated(const QString& action);
     void smartFolderFailed(const QString& action, const QString& code, const QString& message);
 
 private:

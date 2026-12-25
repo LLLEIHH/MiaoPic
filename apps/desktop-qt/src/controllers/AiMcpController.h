@@ -41,7 +41,6 @@ class AiMcpController : public QObject {
     Q_PROPERTY(bool mcpAutoStart READ mcpAutoStart NOTIFY configChanged)
     Q_PROPERTY(int mcpPort READ mcpPort NOTIFY mcpStateChanged)
     Q_PROPERTY(QString mcpEndpoint READ mcpEndpoint NOTIFY mcpStateChanged)
-    Q_PROPERTY(QString mcpToken READ mcpToken NOTIFY mcpStateChanged)
     Q_PROPERTY(QVariantMap mcpPermissions READ mcpPermissions NOTIFY configChanged)
     Q_PROPERTY(QString mcpBridgePath READ mcpBridgePath CONSTANT)
     Q_PROPERTY(bool testingProvider READ testingProvider NOTIFY testStateChanged)
@@ -65,7 +64,6 @@ class AiMcpController : public QObject {
     Q_PROPERTY(QString aiTaskCurrentItem READ aiTaskCurrentItem NOTIFY aiTaskChanged)
     Q_PROPERTY(QVariantMap semanticStats READ semanticStats NOTIFY semanticStatsChanged)
     Q_PROPERTY(bool nlSearching READ nlSearching NOTIFY nlSearchChanged)
-    Q_PROPERTY(QVariantMap lastNlSearch READ lastNlSearch NOTIFY nlSearchChanged)
 
     // M3: ComfyUI 工作流模板、统一生图/修图与外部 MCP Client
     Q_PROPERTY(QVariantList comfyTemplates READ comfyTemplates NOTIFY comfyChanged)
@@ -145,8 +143,8 @@ public:
     Q_INVOKABLE void stopMcpServer();
     Q_INVOKABLE void rotateMcpToken();
     Q_INVOKABLE void updateMcpSettings(int port, bool autoStart, const QVariantMap& permissions);
-    Q_INVOKABLE QString buildHttpMcpSnippet() const;
-    Q_INVOKABLE QString buildStdioMcpSnippet() const;
+    QString buildHttpMcpSnippet() const;
+    QString buildStdioMcpSnippet() const;
     Q_INVOKABLE void copyHttpMcpConfig();
     Q_INVOKABLE void copyStdioMcpConfig();
 
@@ -158,7 +156,7 @@ public:
     // M2 方法
     Q_INVOKABLE void setChatSidebarOpen(bool open);
     Q_INVOKABLE void toggleChatSidebar() { setChatSidebarOpen(!m_chatSidebarOpen); }
-    Q_INVOKABLE void refreshChatSessions();
+    void refreshChatSessions();
     Q_INVOKABLE void createChatSession(const QString& title = QString());
     Q_INVOKABLE void deleteChatSession(const QString& sessionId);
     Q_INVOKABLE void selectChatSession(const QString& sessionId);
@@ -168,7 +166,7 @@ public:
     Q_INVOKABLE void refreshSemanticStats();
     Q_INVOKABLE void cancelAiTask();
     Q_INVOKABLE void runNlSearch(const QString& naturalQuery);
-    Q_INVOKABLE void clearNlSearchBanner();
+    Q_INVOKABLE void cancelNlSearch();
 
     // M3 方法
     Q_INVOKABLE void refreshComfyTemplates();
@@ -300,7 +298,6 @@ public:
     [[nodiscard]] QString aiTaskCurrentItem() const { return m_aiTaskCurrentItem; }
     [[nodiscard]] QVariantMap semanticStats() const { return m_semanticStats; }
     [[nodiscard]] bool nlSearching() const noexcept { return m_nlSearching; }
-    [[nodiscard]] QVariantMap lastNlSearch() const { return m_lastNlSearch; }
     [[nodiscard]] QVariantList comfyTemplates() const { return m_comfyTemplates; }
     [[nodiscard]] QVariantList externalMcpServers() const { return m_externalMcpServers; }
     [[nodiscard]] bool generatingImage() const noexcept { return m_generatingImage; }
@@ -454,7 +451,6 @@ private:
 
     QVariantMap m_semanticStats;
     bool m_nlSearching = false;
-    QVariantMap m_lastNlSearch;
 
     QVariantList m_comfyTemplates;
     QVariantList m_externalMcpServers;
@@ -464,6 +460,9 @@ private:
     bool m_aiMetaRescanning = false;
 
     void applyE2StatusObject(const QJsonObject& obj);
+    void handleVisualImageSearchResult(uint64_t seq, const QString& omniTrim,
+                                       const QString& defaultSourceLabel,
+                                       const FfiCallResult& res);
 
     QVariantMap m_localAiConfig;
     QVariantMap m_hardwareProfile;

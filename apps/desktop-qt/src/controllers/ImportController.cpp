@@ -129,10 +129,6 @@ void ImportController::submitImportTask(const QString& initialLabel, const QStri
 void ImportController::importEagleLibrary(const QString& eagleDirOrUrl, const QString& displayName,
                                           bool includeDeleted) {
     if (!ensureWritableLibrary()) return;
-    if (m_importing || m_checkingDups) {
-        showToast(QStringLiteral("当前已有导入任务在进行中，请稍候"), QStringLiteral("info"));
-        return;
-    }
     const QString dirPath = AppPaths::toNativeLocalPath(eagleDirOrUrl);
     if (dirPath.isEmpty()) {
         showToast(QStringLiteral("请选择有效的 Eagle .library 目录"), QStringLiteral("error"));
@@ -180,10 +176,6 @@ void ImportController::importEagleLibrary(const QString& eagleDirOrUrl, const QS
 void ImportController::importPaths(const QStringList& paths, const QString& mode,
                                    const QString& targetFolderId) {
     if (!ensureWritableLibrary()) return;
-    if (m_importing || m_checkingDups) {
-        showToast(QStringLiteral("当前已有导入任务在进行中，请稍候"), QStringLiteral("info"));
-        return;
-    }
     QStringList cleanPaths;
     cleanPaths.reserve(paths.size());
     for (const QString& p : paths) {
@@ -278,10 +270,6 @@ void ImportController::cancelPendingIndexedImport() {
 
 void ImportController::rescanIndexedLibrary(bool silent) {
     if (!ensureWritableLibrary()) return;
-    if (m_importing || m_checkingDups) {
-        if (!silent) showToast(QStringLiteral("当前已有导入或扫描任务在进行中，请稍候"), QStringLiteral("info"));
-        return;
-    }
     const QString kind = m_libraryCtrl->libraryKind();
     if (kind != QStringLiteral("indexed") && kind != QStringLiteral("nas_shared")) {
         if (!silent) showToast(QStringLiteral("当前素材库不是索引库，无需扫描磁盘"), QStringLiteral("info"));
@@ -397,10 +385,6 @@ void ImportController::restoreIgnoredPaths(const QStringList& relKeys) {
 void ImportController::importFolderAt(const QString& dirOrUrl, const QString& parentFolderId,
                                       const QString& mode) {
     if (!ensureWritableLibrary()) return;
-    if (m_checkingDups) {
-        showToast(QStringLiteral("当前已有导入任务在进行中，请稍候"), QStringLiteral("info"));
-        return;
-    }
     const QString localDir = AppPaths::toNativeLocalPath(dirOrUrl);
     if (localDir.isEmpty()) return;
     const QString cleanParent = parentFolderId.trimmed();
@@ -457,10 +441,6 @@ void ImportController::importFolderAt(const QString& dirOrUrl, const QString& pa
 
 void ImportController::importMiaoPack(const QString& packFileOrUrl, const QString& parentFolderId) {
     if (!ensureWritableLibrary()) return;
-    if (m_importing || m_checkingDups) {
-        showToast(QStringLiteral("当前已有导入任务在进行中，请稍候"), QStringLiteral("info"));
-        return;
-    }
     const QString localPack = AppPaths::toNativeLocalPath(packFileOrUrl);
     if (localPack.isEmpty()) {
         showToast(QStringLiteral("请选择有效的 .miaopack 素材包文件"), QStringLiteral("error"));

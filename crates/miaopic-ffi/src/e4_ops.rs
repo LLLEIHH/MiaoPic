@@ -55,7 +55,7 @@ pub fn e4_list_reference_packs_sync(db_path: &Path, limit: usize) -> MiaoFfiResu
 
 pub fn e4_get_reference_pack_sync(db_path: &Path, pack_id: &str) -> MiaoFfiResult {
     match pool::with_ro(db_path, |db| reference_packs::get_pack_detail(db.conn(), pack_id)) {
-        Ok(Some(detail)) => ok_json(&serde_json::to_value(detail).unwrap_or_else(|_| json!({}))),
+        Ok(Some(detail)) => ok_json(&detail),
         Ok(None) => MiaoFfiResult::err(MiaoFfiErrorCode::AssetNotFound, format!("参考包 {pack_id} 不存在")),
         Err(e) => MiaoFfiResult::from_core_error(&e),
     }

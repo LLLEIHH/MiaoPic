@@ -28,7 +28,6 @@ QtObject {
     readonly property color bgStage:          isDark ? "#08080A" : "#E4E4E8"
     readonly property color bgCanvas:         isDark ? "#111113" : "#F5F5F7"
     readonly property color bgSidebar:        isDark ? "#0C0C0E" : "#ECECEF"
-    readonly property color bgRail:           bgSidebar
     readonly property color bgCard:           isDark ? "#18181B" : "#FFFFFF"
     readonly property color bgCardHover:      isDark ? "#1F1F23" : "#FFFFFF"
     readonly property color bgCardMedia:      isDark ? "#141417" : "#EAEAEF"
@@ -76,7 +75,6 @@ QtObject {
     readonly property color bgChip:           isDark ? "#12FFFFFF" : "#0B121218"
 
     readonly property color borderSubtle:     isDark ? "#12FFFFFF" : "#11121218"
-    readonly property color borderSection:    isDark ? "#1AFFFFFF" : "#17121218"
     readonly property color borderHud:        isDark ? "#24FFFFFF" : "#1B121218"
     readonly property color borderCard:       isDark ? "#13FFFFFF" : "#0F121218"
     readonly property color borderStrong:     isDark ? "#33FFFFFF" : "#29121218"
@@ -97,7 +95,6 @@ QtObject {
     // ═══════════════════════ 5. 主题强调色系统（4 档预设，明暗双态光学平衡） ═══════════════════════
     readonly property string accentPreset:    AppShellController.accentPreset
     readonly property string iconStyle:       AppShellController.iconStyle
-    readonly property bool solidColorIcons:   iconStyle === "solid-color"
     readonly property color accent: {
         if (accentPreset === "cobalt")  return isDark ? "#4C8DFF" : "#2563EB"
         if (accentPreset === "emerald") return isDark ? "#22C993" : "#059669"
@@ -185,7 +182,6 @@ QtObject {
     readonly property int fontSizeSm:         12
     readonly property int fontSizeMd:         14
     readonly property int fontSizeLg:         16
-    readonly property int fontSizeXl:         20
 
     readonly property int weightRegular:      Font.Normal
     readonly property int weightEmphasis:     Font.DemiBold
@@ -199,10 +195,8 @@ QtObject {
     readonly property int radiusInspector:    16
     readonly property int radiusDock:         21
     readonly property int radiusMd:           radiusCard
-    readonly property int radiusLg:           radiusHud
 
     // 单侧栏一体化架构（取消 52px 冗余双导轨，将空间完整归还画廊）
-    readonly property int railWidth:          0
     readonly property int drawerWidth:        228
     readonly property int topHudHeight:       52
     readonly property int dockHeight:         42
@@ -231,5 +225,4 @@ QtObject {
     readonly property int animFast:           185
     readonly property int animNormal:         240
     readonly property int animModal:          210
-    readonly property int animSlow:           320
 }

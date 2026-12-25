@@ -1152,28 +1152,6 @@ pub fn search_by_image_bytes(
     )
 }
 
-/// 混合多轨检索（`visual` 本地视觉轨 + `text` 语义轨 + `Omni-Bar / FTS5` 三路 RRF 融合排序）。
-pub fn hybrid_semantic_search(
-    store: &AiConfigStore,
-    db_path: &Path,
-    semantic_query: Option<&str>,
-    omni_query: Option<&str>,
-    similar_to_asset_id: Option<&str>,
-    current_folder_id: Option<&str>,
-    limit: usize,
-) -> MiaoResult<Vec<query::AssetCard>> {
-    Ok(hybrid_semantic_search_detailed(
-        store,
-        db_path,
-        semantic_query,
-        omni_query,
-        similar_to_asset_id,
-        current_folder_id,
-        limit,
-    )?
-    .cards)
-}
-
 /// 混合多轨检索（返回详细命中轨道、模型信息与回退提示，供 `?` 视觉搜图 UI 准确呈现）。
 pub fn hybrid_semantic_search_detailed(
     store: &AiConfigStore,

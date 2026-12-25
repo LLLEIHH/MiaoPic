@@ -611,7 +611,6 @@ void AiMcpController::resetLibraryScopedState() {
     m_activeSessionId.clear();
     m_chatMessages.clear();
     m_nlSearching = false;
-    m_lastNlSearch.clear();
     m_semanticStats.clear();
     m_generatingImage = false;
     m_stackDrawerOpen = false;

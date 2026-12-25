@@ -14,20 +14,6 @@
 
 namespace miaopic {
 
-namespace {
-
-QString cleanLocalPath(const QString& raw) {
-    const QString t = raw.trimmed();
-    if (t.startsWith(QStringLiteral("file:///"), Qt::CaseInsensitive) ||
-        t.startsWith(QStringLiteral("file://"), Qt::CaseInsensitive)) {
-        const QUrl u(t);
-        if (u.isLocalFile()) return u.toLocalFile();
-    }
-    return t;
-}
-
-}  // namespace
-
 void AiMcpController::refreshReferencePacks() {
     if (!m_engine || !m_engine->engineHandle().isValid()) return;
     if (!m_library || !m_library->libraryOpen() || m_library->currentDbPath().isEmpty()) {
@@ -232,7 +218,7 @@ void AiMcpController::exportReferencePack(const QString& packId, const QString& 
     if (!m_engine || !m_engine->engineHandle().isValid() || !m_library || !m_library->libraryOpen()) {
         return;
     }
-    const QString dir = cleanLocalPath(outputDir);
+    const QString dir = AppPaths::toCleanLocalPath(outputDir);
     if (dir.isEmpty()) {
         showToast(QStringLiteral("请选择导出目录"), QStringLiteral("info"));
         return;
@@ -348,7 +334,7 @@ void AiMcpController::saveWatchInbox(const QString& ruleId, const QString& name,
         payload.insert(QStringLiteral("ruleId"), ruleId.trimmed());
     }
     payload.insert(QStringLiteral("name"), name.trimmed());
-    payload.insert(QStringLiteral("watchPath"), cleanLocalPath(watchPath));
+    payload.insert(QStringLiteral("watchPath"), AppPaths::toCleanLocalPath(watchPath));
     payload.insert(QStringLiteral("importMode"),
                    importMode.trimmed().isEmpty() ? QStringLiteral("copy") : importMode.trimmed());
     if (!targetFolderId.trimmed().isEmpty()) {

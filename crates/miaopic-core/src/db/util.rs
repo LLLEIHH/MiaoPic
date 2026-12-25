@@ -26,6 +26,32 @@ pub fn normalize_path_key(p: &Path) -> String {
     }
 }
 
+/// 转义 SQLite `LIKE ... ESCAPE '\'` 模式字面量中的 `%`、`_`、`\` 通配与转义字符（不附加首尾 `%`）。
+pub fn escape_like(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// 生成 SQLite `LIKE ? ESCAPE '\'` 子串包含模式（`%escaped%`）。
+pub fn escape_like_contains(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('%');
+    for ch in raw.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
+
 /// 生成 `?,?,...` 占位符串（当 `start_idx == 0` 用 `?`，否则用 `?start,?start+1,...`）。
 pub fn in_placeholders(start_idx: usize, count: usize) -> String {
     if count == 0 {

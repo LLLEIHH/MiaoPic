@@ -208,7 +208,6 @@ void SearchController::createSmartFolder(const QString& name, const QString& que
             showToast(QStringLiteral("已保存智能文件夹「%1」").arg(n), QStringLiteral("ok"));
             if (m_libraryCtrl != nullptr) m_libraryCtrl->notifyDataMutated();
             emit smartFolderCreated(id, n);
-            emit smartFolderMutated(QStringLiteral("create"));
         },
         n.toUtf8().constData(), q.toUtf8().constData());
 }
@@ -222,7 +221,6 @@ void SearchController::renameSmartFolder(const QString& id, const QString& newNa
         [this, nn](const QJsonObject&) {
             showToast(QStringLiteral("已重命名为「%1」").arg(nn), QStringLiteral("ok"));
             if (m_libraryCtrl != nullptr) m_libraryCtrl->notifyDataMutated();
-            emit smartFolderMutated(QStringLiteral("rename"));
         },
         id.toUtf8().constData(), nn.toUtf8().constData());
 }
@@ -238,7 +236,6 @@ void SearchController::deleteSmartFolder(const QString& id) {
                 if (m_libraryCtrl->activeSmartFolderId() == id) m_libraryCtrl->clearSearchQuery();
                 m_libraryCtrl->notifyDataMutated();
             }
-            emit smartFolderMutated(QStringLiteral("delete"));
         },
         id.toUtf8().constData());
 }

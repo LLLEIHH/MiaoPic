@@ -15,16 +15,6 @@
 
 #include <algorithm>
 
-#ifdef Q_OS_WIN
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
-
 namespace miaopic {
 
 AppCoordinator::AppCoordinator(QObject* parent)
