@@ -60,7 +60,7 @@
                        ▼                              ▼
         [miaopic-core 引擎底座]                [miaopic-ai 协议与调度层]
         • SQLite WAL + FTS5 + sqlite-vec      • OpenAI 兼容 / Ollama / LM Studio
-        • CIELAB / pHash / Moodboard          • Gemini / Anthropic 原生适配
+        • CIELAB / pHash / Moodboard          • Gemini 原生适配
         • PSD/RAW/HDR 解码与色调映射          • ComfyUI HTTP + WebSocket 客户端
         • Sidecar 插件宿主 (`ai.*` RPC)       • 可选本地 ONNX 运行包管理 (M2+)
 ```
@@ -72,7 +72,7 @@
 | Crate | 定位 | 核心职责 |
 |---|---|---|
 | `miaopic-core`（扩展） | 业务与数据内核 | 新增 `agent_tools/`（统一工具执行器、权限校验、批次撤销、三级视觉预览/裁切）、`db/ai_audit.rs`、`db/lineage.rs`、`db/vec_index.rs`（M2）；扩展 `plugin/rpc_dispatch.rs`（M3） |
-| `miaopic-ai`（新增 `rlib`） | AI 协议与凭证层 | 全局加密凭证存储（DPAPI）、模型配置与槽位路由、OpenAI 兼容 / Gemini / Anthropic / ComfyUI HTTP+WS 客户端、结构化输出解析、工具调用 Loop（供内置对话侧边栏使用）、可选本地 ONNX 包管理 |
+| `miaopic-ai`（新增 `rlib`） | AI 协议与凭证层 | 全局加密凭证存储（DPAPI）、模型配置与槽位路由、OpenAI 兼容 / Gemini / ComfyUI HTTP+WS 客户端、结构化输出解析、工具调用 Loop（供内置对话侧边栏使用）、可选本地 ONNX 包管理 |
 | `miaopic-mcp`（新增 `lib` + `bin`） | MCP 协议层与桥接器 | `lib`：可嵌入桌面端 `MiaoEngineHandle` Tokio 运行时的 Streamable HTTP MCP Server + 工具 Schema 映射；`bin`（`miaopic-mcp.exe`）：stdio MCP 桥接进程（自动探测桌面端发现文件并转发，离线时直连 SQLite WAL） |
 | `miaopic-ffi`（扩展） | C ABI 边界 | 新增 `ai_api.rs`、`mcp_api.rs`、`agent_api.rs`；复用 `MiaoEngineHandle` 的 Tokio 运行时与 `MiaoFfiEventCallback` 向 Qt 推送流式回复、高危确认弹窗、MCP 写库后的 UI 增量刷新事件 |
 | `apps/desktop-qt`（扩展） | Qt 6 表现层 | 新增 `AiController`、`McpController`、`PreferencesAiTab.qml`、`PreferencesMcpTab.qml`、`AiChatSidebar.qml`（M2）、`AiConfirmModal.qml`、`ComfyWorkflowModal.qml`（M3） |
@@ -123,7 +123,6 @@
 |---|---|---|
 | `openai-compatible` | OpenAI / DeepSeek / 硅基流动 / OpenRouter / 阿里云百炼 / **Ollama** / **LM Studio** / vLLM | Chat (Text & Vision)、Tool Calling、Embeddings、Image Gen/Edit |
 | `gemini` | Google Gemini API（Native REST） | Chat (Text & Vision + Grounding 坐标)、Tool Calling、Embeddings、Imagen / Nano Banana 生图修图 |
-| `anthropic` | Anthropic Claude API（Native Messages） | Chat (Text & Vision)、Tool Calling |
 | `comfyui` | 本地或局域网 ComfyUI 服务（HTTP + WebSocket） | 工作流提交 (`/prompt`)、上传参考图 (`/upload/image`)、WS 进度监听、拉取输出图 (`/view`) |
 | `local-onnx`（M2+ 可选包） | 按需下载的本地模型包（SigLIP / CLIP / WD14 Tagger） | 离线零 Token 语义向量提取与高速批量打标 |
 

@@ -1,6 +1,6 @@
 //! AI Provider 统一 HTTP 协议封装（鉴权头构造、Base URL 校验、JSON POST 派发与错误体截断）。
 //!
-//! 将 OpenAI 兼容 / Gemini / Anthropic / ComfyUI 在 `client`、`vision`、`agent`、`embedding`、
+//! 将 OpenAI 兼容 / Gemini / ComfyUI 在 `client`、`vision`、`agent`、`embedding`、
 //! `image_gen` 中重复出现的请求头构造、状态码校验与响应解析收敛为单一真相源。
 
 use serde_json::Value;
@@ -37,12 +37,6 @@ pub(crate) fn auth_headers(
         AiProtocol::Gemini => {
             if let Some(k) = key {
                 headers.push(("x-goog-api-key".into(), k.to_string()));
-            }
-        }
-        AiProtocol::Anthropic => {
-            headers.push(("anthropic-version".into(), "2023-06-01".into()));
-            if let Some(k) = key {
-                headers.push(("x-api-key".into(), k.to_string()));
             }
         }
         AiProtocol::Comfyui => {}
@@ -103,10 +97,6 @@ mod tests {
 
         let gemini = json_headers(AiProtocol::Gemini, Some("gk-2"));
         assert!(gemini.contains(&("x-goog-api-key".into(), "gk-2".into())));
-
-        let anthropic = json_headers(AiProtocol::Anthropic, Some("ak-3"));
-        assert!(anthropic.contains(&("anthropic-version".into(), "2023-06-01".into())));
-        assert!(anthropic.contains(&("x-api-key".into(), "ak-3".into())));
 
         let comfy = auth_headers(AiProtocol::Comfyui, Some("ignored"), &[("Accept", "application/json")]);
         assert_eq!(comfy, vec![("Accept".into(), "application/json".into())]);

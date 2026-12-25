@@ -31,8 +31,6 @@ ColumnLayout {
         switch (proto) {
         case "gemini":
             return { url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-helium" }
-        case "anthropic":
-            return { url: "https://api.anthropic.com/v1", model: "claude-sonnet-5-6" }
         case "comfyui":
             return { url: "http://127.0.0.1:8188", model: "" }
         default:
@@ -193,7 +191,6 @@ ColumnLayout {
                     model: [
                         { id: "openai-compatible", label: "OpenAI 兼容" },
                         { id: "gemini", label: "Gemini" },
-                        { id: "anthropic", label: "Anthropic" },
                         { id: "comfyui", label: "ComfyUI" }
                     ]
                     currentValue: aiTab.protoValue

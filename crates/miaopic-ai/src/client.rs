@@ -1,4 +1,4 @@
-//! 多协议 AI 客户端：连通性测试、模型发现与多模态推理（OpenAI 兼容 / Ollama / Gemini / Anthropic / ComfyUI）。
+//! 多协议 AI 客户端：连通性测试、模型发现与多模态推理（OpenAI 兼容 / Ollama / Gemini / ComfyUI）。
 
 use std::time::Instant;
 
@@ -65,7 +65,7 @@ pub fn test_provider_direct(
     let mut models = Vec::new();
     if ok {
         if let Ok(v) = serde_json::from_slice::<Value>(&resp.body) {
-            // OpenAI / Anthropic: { "data": [{ "id": "..." }] }
+            // OpenAI: { "data": [{ "id": "..." }] }
             if let Some(arr) = v.get("data").and_then(Value::as_array) {
                 for item in arr.iter().take(64) {
                     if let Some(id) = item.get("id").and_then(Value::as_str) {

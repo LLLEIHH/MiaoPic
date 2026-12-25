@@ -119,7 +119,7 @@ pub fn resolve_slot(
     Ok((provider, key, model, max_edge))
 }
 
-/// 发起带多图输入的多模态文本推理（兼容 OpenAI / Ollama / Gemini / Anthropic）。
+/// 发起带多图输入的多模态文本推理（兼容 OpenAI / Ollama / Gemini）。
 pub fn call_vision_text(
     provider: &AiProviderConfig,
     api_key: Option<&str>,
@@ -181,41 +181,9 @@ pub fn call_vision_text(
             extract_gemini_text_parts(&v)
                 .ok_or_else(|| MiaoError::InvalidArgs("Gemini 响应缺少文本内容".into()))
         }
-        AiProtocol::Anthropic => {
-            let mut content = Vec::new();
-            for (mime, bytes) in images {
-                content.push(json!({
-                    "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": mime,
-                        "data": BASE64.encode(bytes)
-                    }
-                }));
-            }
-            content.push(json!({ "type": "text", "text": user_prompt }));
-            let payload = json!({
-                "model": model,
-                "max_tokens": 1536,
-                "system": system_prompt,
-                "messages": [{ "role": "user", "content": content }]
-            });
-            let v = post_json(
-                format!("{base}/messages"),
-                headers,
-                &payload,
-                90_000,
-                "Anthropic VLM 请求",
-            )?;
-            v.pointer("/content/0/text")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .ok_or_else(|| MiaoError::InvalidArgs("Anthropic 响应缺少文本内容".into()))
-        }
-        other => Err(MiaoError::InvalidArgs(format!(
-            "协议 {:?} 不支持多模态视觉理解",
-            other
-        ))),
+        AiProtocol::Comfyui => Err(MiaoError::InvalidArgs(
+            "协议 ComfyUI 不支持多模态视觉理解".into(),
+        )),
     }
 }
 

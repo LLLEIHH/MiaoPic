@@ -231,33 +231,10 @@ where
             &mut on_status,
             &mut on_mutation,
         )?,
-        _ => {
-            // 其他协议（如 Anthropic）保留近期历史上下文走无工具直答兜底
-            let prompt_with_history = if history.is_empty() {
-                clean_text.to_string()
-            } else {
-                let mut buf = String::from("以下是最近对话历史：\n");
-                for m in history.iter().rev().take(10).rev() {
-                    if m.role == "user" || m.role == "assistant" {
-                        let who = if m.role == "assistant" { "助手" } else { "用户" };
-                        buf.push_str(who);
-                        buf.push('：');
-                        buf.push_str(&m.content);
-                        buf.push('\n');
-                    }
-                }
-                buf.push_str("\n当前用户消息：\n");
-                buf.push_str(clean_text);
-                buf
-            };
-            crate::vision::call_vision_text(
-                &provider,
-                api_key.as_deref(),
-                &model,
-                &system_prompt,
-                &prompt_with_history,
-                &attached_imgs,
-            )?
+        AiProtocol::Comfyui => {
+            return Err(MiaoError::InvalidArgs(
+                "ComfyUI 协议不支持对话交互，请为对话槽位选择 OpenAI 兼容或 Gemini 服务商".into(),
+            ));
         }
     };
 

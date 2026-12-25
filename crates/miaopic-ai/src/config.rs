@@ -22,7 +22,6 @@ pub const INGEST_TOKEN_SECRET_KEY: &str = "ingest:bearer_token";
 pub enum AiProtocol {
     OpenaiCompatible,
     Gemini,
-    Anthropic,
     Comfyui,
 }
 
@@ -503,8 +502,26 @@ impl AiConfigStore {
         let mut cfg = if existed {
             let raw = fs::read(&path)
                 .map_err(|e| MiaoError::IoPermission(format!("读取 AI 配置文件失败: {e}")))?;
-            serde_json::from_slice::<AiGlobalConfig>(&raw)
-                .map_err(|e| MiaoError::InvalidArgs(format!("解析 AI 配置文件失败: {e}")))?
+            match serde_json::from_slice::<AiGlobalConfig>(&raw) {
+                Ok(cfg) => cfg,
+                Err(first_err) => {
+                    // 兼容旧配置中已移除的协议条目，过滤不支持协议的服务商以免阻断加载
+                    let mut val: serde_json::Value = serde_json::from_slice(&raw)
+                        .map_err(|_| MiaoError::InvalidArgs(format!("解析 AI 配置文件失败: {first_err}")))?;
+                    if let Some(arr) =
+                        val.get_mut("providers").and_then(serde_json::Value::as_array_mut)
+                    {
+                        arr.retain(|item| {
+                            item.get("protocol")
+                                .cloned()
+                                .and_then(|p| serde_json::from_value::<AiProtocol>(p).ok())
+                                .is_some()
+                        });
+                    }
+                    serde_json::from_value::<AiGlobalConfig>(val)
+                        .map_err(|e| MiaoError::InvalidArgs(format!("解析 AI 配置文件失败: {e}")))?
+                }
+            }
         } else {
             AiGlobalConfig::default()
         };
@@ -666,5 +683,36 @@ mod tests {
         assert_eq!(gemini.default_model, "gemini-2.5-flash");
         assert_eq!(loaded.slots.llm.as_ref().unwrap().model, "gpt-5.6-luna");
         assert_eq!(loaded.slots.vlm.as_ref().unwrap().model, "gemini-2.5-flash");
+    }
+
+    #[test]
+    fn load_filters_removed_protocol_providers_without_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AiConfigStore::in_dir(dir.path());
+        let legacy_json = serde_json::json!({
+            "version": 2,
+            "providers": [
+                {
+                    "id": "openai-compatible",
+                    "name": "OpenAI 兼容接口",
+                    "protocol": "openai-compatible",
+                    "baseUrl": "https://api.openai.com/v1",
+                    "defaultModel": "gpt-5.6-luna",
+                    "enabled": true
+                },
+                {
+                    "id": "custom-legacy",
+                    "name": "Legacy",
+                    "protocol": "removed-proto",
+                    "baseUrl": "https://example.com/v1",
+                    "defaultModel": "legacy-1",
+                    "enabled": true
+                }
+            ]
+        });
+        fs::write(store.config_path(), serde_json::to_vec_pretty(&legacy_json).unwrap()).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.providers.len(), 1);
+        assert_eq!(loaded.providers[0].id, "openai-compatible");
     }
 }
