@@ -294,28 +294,62 @@ pub struct LibraryInfo {
     pub name: String,
     pub root_path: String,
     pub mode: String,
+    pub library_kind: String,
     pub asset_count: i64,
 }
 
-/// 取第一个根目录信息。
+/// 取当前库主根目录信息（结合 `LibraryKind` 单一事实源解析主根）。
 pub fn library_info(conn: &Connection) -> MiaoResult<Option<LibraryInfo>> {
-    Ok(conn
-        .query_row(
-            "SELECT r.id, r.name, r.root_path, r.mode,
-                    (SELECT COUNT(*) FROM assets a WHERE a.root_id = r.id AND a.is_trashed = 0)
-             FROM library_roots r ORDER BY r.created_at ASC LIMIT 1",
-            [],
-            |r| {
-                Ok(LibraryInfo {
-                    root_id: r.get(0)?,
-                    name: r.get(1)?,
-                    root_path: r.get(2)?,
-                    mode: r.get(3)?,
-                    asset_count: r.get(4)?,
-                })
-            },
-        )
-        .ok())
+    let kind = super::indexed_fs::detect_library_kind(conn)?;
+    let primary_root_id: Option<String> = match kind {
+        super::indexed_fs::LibraryKind::NasShared => {
+            super::indexed_fs::nas_shared_root(conn)?.map(|(r, _)| r.id)
+        }
+        super::indexed_fs::LibraryKind::LocalIndexed => {
+            super::plugin_store::kv_get(
+                conn,
+                super::indexed_fs::LIB_KV_PLUGIN_ID,
+                super::indexed_fs::LIB_KV_PRIMARY_INDEXED_ROOT,
+            )?
+            .and_then(|raw| {
+                let s = serde_json::from_str::<String>(&raw).unwrap_or(raw);
+                let t = s.trim().to_string();
+                (!t.is_empty()).then_some(t)
+            })
+        }
+        super::indexed_fs::LibraryKind::Managed => conn
+            .query_row(
+                "SELECT id FROM library_roots WHERE mode = 'managed' ORDER BY created_at ASC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .ok(),
+    };
+
+    let sql_by_id = "SELECT r.id, r.name, r.root_path, r.mode,
+                            (SELECT COUNT(*) FROM assets a WHERE a.root_id = r.id AND a.is_trashed = 0)
+                     FROM library_roots r WHERE r.id = ?1 LIMIT 1";
+    let sql_first = "SELECT r.id, r.name, r.root_path, r.mode,
+                            (SELECT COUNT(*) FROM assets a WHERE a.root_id = r.id AND a.is_trashed = 0)
+                     FROM library_roots r ORDER BY r.created_at ASC LIMIT 1";
+    let kind_str = kind.as_str().to_string();
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<LibraryInfo> {
+        Ok(LibraryInfo {
+            root_id: r.get(0)?,
+            name: r.get(1)?,
+            root_path: r.get(2)?,
+            mode: r.get(3)?,
+            library_kind: kind_str.clone(),
+            asset_count: r.get(4)?,
+        })
+    };
+
+    if let Some(rid) = primary_root_id {
+        if let Ok(info) = conn.query_row(sql_by_id, [rid], map_row) {
+            return Ok(Some(info));
+        }
+    }
+    Ok(conn.query_row(sql_first, [], map_row).ok())
 }
 
 /// 物化路径的前缀排他上界（用于 `path >= p AND path < upper` 范围索引扫描）。

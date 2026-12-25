@@ -84,6 +84,7 @@ class LibraryController : public MasonrySourceBase {
     Q_PROPERTY(QString currentDbPath READ currentDbPath NOTIFY libraryStateChanged)
     Q_PROPERTY(QString libraryName READ libraryName NOTIFY libraryStateChanged)
     Q_PROPERTY(QString libraryMode READ libraryMode NOTIFY libraryStateChanged)
+    Q_PROPERTY(QString libraryKind READ libraryKind NOTIFY libraryStateChanged)
     Q_PROPERTY(QString activeSection READ activeSection NOTIFY filterChanged)
     Q_PROPERTY(QString activeFolderId READ activeFolderId NOTIFY filterChanged)
     Q_PROPERTY(QString activeSmartFolderId READ activeSmartFolderId NOTIFY filterChanged)
@@ -271,6 +272,7 @@ public:
     [[nodiscard]] QString currentDbPath() const { return m_currentDbPath; }
     [[nodiscard]] QString libraryName() const { return m_libraryName; }
     [[nodiscard]] QString libraryMode() const { return m_libraryMode; }
+    [[nodiscard]] QString libraryKind() const { return m_libraryKind; }
     [[nodiscard]] QString activeSection() const { return m_nav.section; }
     [[nodiscard]] QString activeFolderId() const { return m_nav.folderId; }
     [[nodiscard]] QString activeSmartFolderId() const { return m_nav.smartFolderId; }
@@ -354,6 +356,7 @@ signals:
     void libraryAboutToSwitch();
     void libraryOpenFailed(const QString& dbPath, bool isLockConflict, const QString& message);
     void libraryStateChanged();
+    void rootRelocated(const QString& rootId, const QString& newPath, bool reachable);
     void busyChanged();
     void filterChanged();
     void historyChanged();
@@ -469,6 +472,7 @@ private:
     QString m_currentDbPath;
     QString m_libraryName = QStringLiteral("未打开素材库");
     QString m_libraryMode = QStringLiteral("managed");
+    QString m_libraryKind = QStringLiteral("managed");
     NavHistoryEntry m_nav;
     QStringList m_similarAssetIds;
     QString m_similarLabel;

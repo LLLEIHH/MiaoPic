@@ -271,3 +271,51 @@ fn stale_async_open_is_rejected_without_stealing_active_lock() {
     close_library(Some(&db_b)).unwrap();
     assert!(!tmp_b.path().join(LOCK_FILE_NAME).exists());
 }
+
+#[test]
+fn local_indexed_library_auto_rebinds_root_after_directory_move() {
+    let _serial = SESSION_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+
+    fs::write(dir_a.path().join("sample.png"), tiny_png()).unwrap();
+    let db_a = dir_a.path().join("library.db");
+    {
+        let mut db = Db::open(&db_a, OpenMode::ReadWrite).unwrap();
+        migrate(db.conn_mut()).unwrap();
+        let root = crate::db::roots::create(
+            db.conn(),
+            crate::db::roots::NewLibraryRoot {
+                name: "我的索引库",
+                root_path: &dir_a.path().to_string_lossy().replace('\\', "/"),
+                volume_id: None,
+                mode: crate::db::roots::RootMode::Indexed,
+            },
+        )
+        .unwrap();
+        crate::db::indexed_fs::persist_library_kind(
+            db.conn(),
+            crate::db::indexed_fs::LibraryKind::LocalIndexed,
+            Some(&root.id),
+        )
+        .unwrap();
+        db.wal_checkpoint_truncate().unwrap();
+        db.close().unwrap();
+    }
+
+    // 整体拷贝索引目录（含 library.db）到新路径并打开
+    copy_dir_recursive(dir_a.path(), dir_b.path());
+    let db_b = dir_b.path().join("library.db");
+    let outcome = open_library(&db_b, false, false).unwrap();
+    assert_eq!(outcome.rebound_managed_roots, 1, "本地索引库整体搬迁后必须自动重绑主根");
+
+    let db2 = Db::open(&db_b, OpenMode::ReadOnly).unwrap();
+    let info = crate::db::query::library_info(db2.conn()).unwrap().unwrap();
+    assert_eq!(info.library_kind, "indexed");
+    assert_eq!(
+        normalize_path_key(Path::new(&info.root_path)),
+        normalize_path_key(dir_b.path())
+    );
+    db2.close().unwrap();
+    close_library(Some(&db_b)).unwrap();
+}

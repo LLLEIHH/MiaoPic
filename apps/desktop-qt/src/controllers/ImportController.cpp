@@ -22,9 +22,11 @@ void ImportController::initialize(EngineController* engineCtrl, LibraryControlle
     if (m_libraryCtrl != nullptr) {
         auto syncDefaultMode = [this]() {
             if (!m_libraryCtrl->libraryOpen()) return;
-            setImportMode(m_libraryCtrl->libraryMode() == QStringLiteral("indexed")
-                              ? QStringLiteral("indexed")
-                              : QStringLiteral("managed"));
+            const QString kind = m_libraryCtrl->libraryKind();
+            if (kind.isEmpty()) return;
+            const bool isIndexedLike =
+                (kind == QStringLiteral("indexed") || kind == QStringLiteral("nas_shared"));
+            setImportMode(isIndexedLike ? QStringLiteral("indexed") : QStringLiteral("managed"));
         };
         connect(m_libraryCtrl, &LibraryController::libraryStateChanged, this, syncDefaultMode);
         connect(m_libraryCtrl, &LibraryController::libraryAboutToSwitch, this, [this]() {
@@ -44,8 +46,17 @@ void ImportController::initialize(EngineController* engineCtrl, LibraryControlle
 }
 
 void ImportController::setImportMode(const QString& mode) {
-    const QString norm =
+    QString norm =
         (mode == QStringLiteral("indexed")) ? QStringLiteral("indexed") : QStringLiteral("managed");
+    // 单库模式纯净度：已确定模式的素材库锁定导入模式，防止混建异构根目录；空库允许首次导入决定
+    if (m_libraryCtrl != nullptr && m_libraryCtrl->libraryOpen()) {
+        const QString kind = m_libraryCtrl->libraryKind();
+        if (!kind.isEmpty()) {
+            const bool isIndexedLike =
+                (kind == QStringLiteral("indexed") || kind == QStringLiteral("nas_shared"));
+            norm = isIndexedLike ? QStringLiteral("indexed") : QStringLiteral("managed");
+        }
+    }
     PropUtil::setAndEmit(m_importMode, norm, this, &ImportController::optionsChanged);
 }
 
@@ -178,7 +189,12 @@ void ImportController::importPaths(const QStringList& paths, const QString& mode
     }
     if (cleanPaths.isEmpty()) return;
 
-    const QString effectiveMode = mode.isEmpty() ? m_importMode : mode;
+    const QString kind = m_libraryCtrl->libraryKind();
+    const bool isIndexedLike =
+        (kind == QStringLiteral("indexed") || kind == QStringLiteral("nas_shared"));
+    const QString effectiveMode =
+        !kind.isEmpty() ? (isIndexedLike ? QStringLiteral("indexed") : QStringLiteral("managed"))
+                        : (mode.isEmpty() ? m_importMode : mode);
     const QString effectiveFolder =
         !targetFolderId.isEmpty()
             ? targetFolderId
@@ -186,8 +202,7 @@ void ImportController::importPaths(const QStringList& paths, const QString& mode
                    ? m_libraryCtrl->activeFolderId()
                    : QString());
 
-    if (m_libraryCtrl->libraryMode() == QStringLiteral("indexed") &&
-        effectiveMode == QStringLiteral("indexed") && !effectiveFolder.isEmpty()) {
+    if (isIndexedLike && effectiveMode == QStringLiteral("indexed") && !effectiveFolder.isEmpty()) {
         const QJsonObject checkReq{
             {QStringLiteral("paths"), QJsonArray::fromStringList(cleanPaths)},
             {QStringLiteral("targetFolderId"), effectiveFolder},
@@ -261,8 +276,13 @@ void ImportController::importFolderAt(const QString& dirOrUrl, const QString& pa
     const QString localDir = AppPaths::toNativeLocalPath(dirOrUrl);
     if (localDir.isEmpty()) return;
     const QString cleanParent = parentFolderId.trimmed();
-    startBatchImport({localDir}, mode.isEmpty() ? m_importMode : mode, cleanParent, true,
-                     cleanParent);
+    const QString kind = m_libraryCtrl->libraryKind();
+    const bool isIndexedLike =
+        (kind == QStringLiteral("indexed") || kind == QStringLiteral("nas_shared"));
+    const QString lockedMode =
+        !kind.isEmpty() ? (isIndexedLike ? QStringLiteral("indexed") : QStringLiteral("managed"))
+                        : (mode.isEmpty() ? m_importMode : mode);
+    startBatchImport({localDir}, lockedMode, cleanParent, true, cleanParent);
 }
 
 void ImportController::importMiaoPack(const QString& packFileOrUrl, const QString& parentFolderId) {

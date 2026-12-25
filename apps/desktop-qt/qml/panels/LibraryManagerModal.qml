@@ -155,9 +155,9 @@ MModal {
 
                     MPill {
                         label: LibraryController.readOnly ? "只读"
-                             : (SyncController.isNasShared ? "NAS 共享库"
-                             : (SyncController.isManagedLibrary ? "托管库" : "索引库"))
-                        active: LibraryController.readOnly || SyncController.isNasShared
+                             : (LibraryController.libraryKind === "nas_shared" || SyncController.isNasShared ? "NAS 共享库"
+                             : (LibraryController.libraryKind === "indexed" ? "本地索引库" : "托管库"))
+                        active: LibraryController.readOnly || LibraryController.libraryKind === "nas_shared" || SyncController.isNasShared
                     }
                 }
 
@@ -268,6 +268,7 @@ MModal {
                                 readonly property bool isCur: libRow.modelData.isCurrent === true
                                 readonly property bool isMissing: libRow.modelData.exists === false
                                 readonly property bool isNas: libRow.modelData.isNasShared === true
+                                readonly property bool isNasOffline: isNas && libRow.modelData.nasOnline === false
                                 readonly property string rowDb: String(libRow.modelData.dbPath || "")
                                 readonly property string rowDir: String(libRow.modelData.dirPath || "")
 
@@ -315,7 +316,7 @@ MModal {
                                             name: libRow.isNas ? "sync" : "folder-open"
                                             size: 14
                                             color: libRow.isCur ? Theme.accentText
-                                                : (libRow.isMissing ? Theme.statusBusy : Theme.textSecondary)
+                                                : ((libRow.isMissing || libRow.isNasOffline) ? Theme.statusBusy : Theme.textSecondary)
                                         }
                                     }
 
@@ -344,8 +345,8 @@ MModal {
                                             }
                                             MPill {
                                                 visible: libRow.isNas
-                                                label: "NAS"
-                                                active: libRow.isCur
+                                                label: libRow.isNasOffline ? "NAS 离线" : "NAS"
+                                                active: libRow.isCur && !libRow.isNasOffline
                                             }
                                             MPill {
                                                 visible: libRow.isMissing && !libRow.isCur

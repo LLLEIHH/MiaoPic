@@ -199,41 +199,54 @@ pub fn remove_assets(
             }
         }
         AssetRemoveMode::IndexOnly | AssetRemoveMode::Permanent => {
-            let tx = conn.transaction()?;
+            let mut failed_ids = std::collections::HashSet::new();
 
-            // 事务内收集在线待删路径，避免事务外读取旧 rel_path 或误删离线卷残留
-            let paths = if mode == AssetRemoveMode::Permanent {
-                collect_online_abs_paths(&tx, asset_ids)?
-            } else {
-                Vec::new()
-            };
-
-            // 必须在删 assets 之前按 rowid 精准清理虚拟表 assets_fts（O(log N)）
-            for chunk in asset_ids.chunks(SQL_IN_CHUNK) {
-                super::fts::delete_rows(&tx, chunk)?;
-                let ph = in_placeholders(1, chunk.len());
-                let binds: Vec<&dyn rusqlite::ToSql> =
-                    chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
-                result.affected += tx.execute(
-                    &format!("DELETE FROM assets WHERE id IN ({ph})"),
-                    binds.as_slice(),
-                )?;
-            }
-
-            tx.commit()?;
-            if result.affected > 0 {
-                crate::color::index::invalidate_conn(conn);
-                crate::vector::index::invalidate_conn(conn);
-            }
-
-            // 文件 IO 在事务外执行，不占数据库锁；NotFound 视为已删
             if mode == AssetRemoveMode::Permanent {
-                for p in paths {
-                    if let Err(e) = std::fs::remove_file(&p) {
+                // 先在 DB 锁外完成物理文件删除/NAS 隔离区迁移：文件操作失败的资产绝不提前删库，避免 DB/磁盘撕裂
+                let nas_root = super::indexed_fs::nas_shared_root(conn)?.map(|(r, _)| r);
+                let online_targets = collect_online_targets(conn, asset_ids)?;
+                for (aid, root_id, abs_path) in online_targets {
+                    let is_nas_asset = nas_root.as_ref().is_some_and(|r| r.id == root_id);
+                    if is_nas_asset {
+                        let nas_dir = std::path::Path::new(&nas_root.as_ref().unwrap().root_path);
+                        if let Err(e) = crate::sync::nas_trash::move_file_to_nas_trash(
+                            nas_dir, &aid, &abs_path,
+                        ) {
+                            result.file_errors.push(e.to_string());
+                            failed_ids.insert(aid);
+                        }
+                    } else if let Err(e) = std::fs::remove_file(&abs_path) {
                         if e.kind() != std::io::ErrorKind::NotFound {
-                            result.file_errors.push(format!("{}: {e}", p.display()));
+                            result.file_errors.push(format!("{}: {e}", abs_path.display()));
+                            failed_ids.insert(aid);
                         }
                     }
+                }
+            }
+
+            let deletable_ids: Vec<String> = asset_ids
+                .iter()
+                .filter(|id| !failed_ids.contains(id.as_str()))
+                .cloned()
+                .collect();
+
+            if !deletable_ids.is_empty() {
+                let tx = conn.transaction()?;
+                // 必须在删 assets 之前按 rowid 精准清理虚拟表 assets_fts（O(log N)）
+                for chunk in deletable_ids.chunks(SQL_IN_CHUNK) {
+                    super::fts::delete_rows(&tx, chunk)?;
+                    let ph = in_placeholders(1, chunk.len());
+                    let binds: Vec<&dyn rusqlite::ToSql> =
+                        chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+                    result.affected += tx.execute(
+                        &format!("DELETE FROM assets WHERE id IN ({ph})"),
+                        binds.as_slice(),
+                    )?;
+                }
+                tx.commit()?;
+                if result.affected > 0 {
+                    crate::color::index::invalidate_conn(conn);
+                    crate::vector::index::invalidate_conn(conn);
                 }
             }
         }
@@ -242,20 +255,24 @@ pub fn remove_assets(
     Ok(result)
 }
 
-fn collect_online_abs_paths(conn: &Connection, asset_ids: &[String]) -> MiaoResult<Vec<PathBuf>> {
+fn collect_online_targets(
+    conn: &Connection,
+    asset_ids: &[String],
+) -> MiaoResult<Vec<(String, String, PathBuf)>> {
     let mut out = Vec::new();
     for chunk in asset_ids.chunks(SQL_IN_CHUNK) {
         let ph = in_placeholders(1, chunk.len());
         let binds: Vec<&dyn rusqlite::ToSql> =
             chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
         let mut stmt = conn.prepare(&format!(
-            "SELECT r.root_path, a.rel_path
+            "SELECT a.id, a.root_id, r.root_path, a.rel_path
              FROM assets a JOIN library_roots r ON r.id = a.root_id
              WHERE a.id IN ({ph}) AND a.is_offline = 0 AND r.is_offline = 0"
         ))?;
         for row in stmt.query_map(binds.as_slice(), |r| {
-            let (root, rel): (String, String) = (r.get(0)?, r.get(1)?);
-            Ok(PathBuf::from(join_root_rel(&root, &rel)))
+            let (aid, rid, root, rel): (String, String, String, String) =
+                (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+            Ok((aid, rid, PathBuf::from(join_root_rel(&root, &rel))))
         })? {
             out.push(row?);
         }

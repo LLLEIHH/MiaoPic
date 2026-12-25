@@ -29,6 +29,7 @@ class SyncController : public QObject {
     QML_SINGLETON
 
     Q_PROPERTY(QVariantList recentLibraries READ recentLibraries NOTIFY recentLibrariesChanged)
+    Q_PROPERTY(QString libraryKind READ libraryKind NOTIFY syncStateChanged)
     Q_PROPERTY(bool isManagedLibrary READ isManagedLibrary NOTIFY syncStateChanged)
     Q_PROPERTY(bool isNasShared READ isNasShared NOTIFY syncStateChanged)
     Q_PROPERTY(bool syncSupported READ syncSupported NOTIFY syncStateChanged)
@@ -37,6 +38,10 @@ class SyncController : public QObject {
     Q_PROPERTY(qint64 lastSyncedAt READ lastSyncedAt NOTIFY syncStateChanged)
     Q_PROPERTY(QString lastSyncedAtText READ lastSyncedAtText NOTIFY syncStateChanged)
     Q_PROPERTY(int trackedDevices READ trackedDevices NOTIFY syncStateChanged)
+    Q_PROPERTY(int nasTrashFileCount READ nasTrashFileCount NOTIFY nasTrashChanged)
+    Q_PROPERTY(qint64 nasTrashTotalBytes READ nasTrashTotalBytes NOTIFY nasTrashChanged)
+    Q_PROPERTY(QString nasTrashSizeText READ nasTrashSizeText NOTIFY nasTrashChanged)
+    Q_PROPERTY(bool nasTrashBusy READ nasTrashBusy NOTIFY nasTrashChanged)
 
     Q_PROPERTY(QString backendType READ backendType NOTIFY syncStateChanged)
     Q_PROPERTY(QString remotePath READ remotePath NOTIFY syncStateChanged)
@@ -88,11 +93,14 @@ public:
     }
     Q_INVOKABLE void syncNow() { syncNowInternal(false); }
     Q_INVOKABLE void fetchOriginal(const QString& assetId);
+    Q_INVOKABLE void refreshNasTrashStatus();
+    Q_INVOKABLE void emptyNasTrash();
     Q_INVOKABLE QString normalizePathOrUrl(const QString& input) const {
         return AppPaths::toCleanLocalPath(input);
     }
 
     [[nodiscard]] QVariantList recentLibraries() const { return m_recentLibraries; }
+    [[nodiscard]] QString libraryKind() const { return m_libraryKind; }
     [[nodiscard]] bool isManagedLibrary() const noexcept { return m_isManagedLibrary; }
     [[nodiscard]] bool isNasShared() const noexcept { return m_isNasShared; }
     [[nodiscard]] bool syncSupported() const noexcept { return m_isManagedLibrary || m_isNasShared; }
@@ -101,6 +109,10 @@ public:
     [[nodiscard]] qint64 lastSyncedAt() const noexcept { return m_lastSyncedAt; }
     [[nodiscard]] QString lastSyncedAtText() const;
     [[nodiscard]] int trackedDevices() const noexcept { return m_trackedDevices; }
+    [[nodiscard]] int nasTrashFileCount() const noexcept { return m_nasTrashFileCount; }
+    [[nodiscard]] qint64 nasTrashTotalBytes() const noexcept { return m_nasTrashTotalBytes; }
+    [[nodiscard]] QString nasTrashSizeText() const;
+    [[nodiscard]] bool nasTrashBusy() const noexcept { return m_nasTrashBusy; }
 
     [[nodiscard]] QString backendType() const { return m_backendType; }
     [[nodiscard]] QString remotePath() const { return m_remotePath; }
@@ -118,6 +130,7 @@ signals:
     void syncStateChanged();
     void syncingChanged();
     void lastReportChanged();
+    void nasTrashChanged();
     void syncCompleted(bool ok, const QString& summary);
     void originalFetched(const QString& assetId, bool ok, bool downloaded, const QString& absPath);
 
@@ -133,13 +146,15 @@ private:
     void failSync(const FfiCallResult& res, bool toast = true);
     bool rejectIfReadOnly(const QString& msg, bool silent = false);
     [[nodiscard]] bool canAutoSyncNow() const;
-    void finishJoinNasSharedLibrary(const QString& nasDir);
+    void finishJoinNasSharedLibrary(const QString& nasDir, const QString& manifestLibId,
+                                    const QString& manifestName);
     void onLibraryStateUpdated();
     void onLibraryDataMutated();
     void updateAutoSyncTimerState();
     void syncNowInternal(bool silent);
     void recordRecentLibrary(const QString& dbPath, const QString& nameHint = QString(),
-                             const QString& displayDirOverride = QString(), bool nasShared = false);
+                             const QString& displayDirOverride = QString(), bool nasShared = false,
+                             const QString& nasLibraryId = QString());
     void loadRecentLibraries();
     void saveRecentLibraries() const;
     void refreshRecentEntriesMeta();
@@ -164,12 +179,17 @@ private:
     uint64_t m_nasProbeSeq = 0;
     PendingCreate m_pending;
 
+    QString m_libraryKind = QStringLiteral("managed");
     bool m_isManagedLibrary = false;
     bool m_isNasShared = false;
     QString m_managedRootPath;
     QString m_nasRootPath;
+    QString m_nasLibraryId;
     qint64 m_lastSyncedAt = 0;
     int m_trackedDevices = 0;
+    int m_nasTrashFileCount = 0;
+    qint64 m_nasTrashTotalBytes = 0;
+    bool m_nasTrashBusy = false;
 
     QString m_backendType = QStringLiteral("fs");
     QString m_remotePath;

@@ -32,7 +32,6 @@ MGlassSplitModal {
         const selCount = palRoot.selectedAssetIds ? palRoot.selectedAssetIds.length : 0
         const libOpen = LibraryController.libraryOpen
         const readOnly = LibraryController.readOnly
-        const isIndexed = LibraryController.libraryMode === "indexed"
 
         if (selCount > 0) {
             list.push({ id: "batchExport", icon: "export", title: "批量导出已选", meta: selCount + " 项", badge: "导出", kw: "转码 缩放 重命名" })
@@ -72,9 +71,7 @@ MGlassSplitModal {
         if (libOpen) {
             list.push({ id: "section:orphans", icon: "orphans", title: "未分类", meta: String(LibraryController.countOrphans), badge: "视图", kw: "未分组 孤儿" })
             list.push({ id: "section:untagged", icon: "tag", title: "未打标", meta: String(LibraryController.countUntagged), badge: "视图", kw: "无标签" })
-            if (!isIndexed || LibraryController.countTrashed > 0) {
-                list.push({ id: "section:trash", icon: "trash", title: "回收站", meta: String(LibraryController.countTrashed), badge: "视图", kw: "删除" })
-            }
+            list.push({ id: "section:trash", icon: "trash", title: "回收站", meta: String(LibraryController.countTrashed), badge: "视图", kw: "删除" })
         }
         return list
     }

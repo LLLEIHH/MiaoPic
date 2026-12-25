@@ -167,6 +167,119 @@ pub fn rebind_managed_roots_to_dir(conn: &Connection, library_dir: &Path) -> Mia
     })
 }
 
+/// 当本地索引库（`library.db` 随索引目录携带）被整体拷贝、移动或更换盘符后，开库自动重绑主索引根。
+///
+/// 严格跳过 NAS 共享库（其 `library.db` 位于本机工作目录，绝不与 NAS 根同路径）。
+pub fn rebind_local_indexed_root_to_dir(conn: &Connection, library_dir: &Path) -> MiaoResult<usize> {
+    let has_table = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'library_roots' LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+    if !has_table {
+        return Ok(0);
+    }
+    let has_kv = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'plugin_kv' LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+    if has_kv && super::indexed_fs::nas_shared_root(conn)?.is_some() {
+        return Ok(0);
+    }
+
+    let dir_key = normalize_path_key(library_dir);
+    let normalized = library_dir.to_string_lossy().replace('\\', "/");
+
+    // 1) 显式标记为 LocalIndexed 且绑定了 primary_indexed_root_id 的库：始终与 library.db 所在目录对齐
+    let explicit_target = if has_kv {
+        let kind_kv = super::plugin_store::kv_get(
+            conn,
+            super::indexed_fs::LIB_KV_PLUGIN_ID,
+            super::indexed_fs::LIB_KV_LIBRARY_KIND,
+        )?
+        .and_then(|raw| serde_json::from_str::<String>(&raw).ok().or(Some(raw)))
+        .and_then(|s| super::indexed_fs::LibraryKind::parse(&s));
+        let primary_id = super::plugin_store::kv_get(
+            conn,
+            super::indexed_fs::LIB_KV_PLUGIN_ID,
+            super::indexed_fs::LIB_KV_PRIMARY_INDEXED_ROOT,
+        )?
+        .and_then(|raw| serde_json::from_str::<String>(&raw).ok().or(Some(raw)))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+        if kind_kv == Some(super::indexed_fs::LibraryKind::LocalIndexed) {
+            primary_id
+                .as_deref()
+                .and_then(|rid| super::roots::get(conn, rid).ok().flatten())
+                .filter(|r| r.mode == super::roots::RootMode::Indexed)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // 2) 历史旧索引库（尚未写入 library_kind）：仅在旧路径已失效且非托管布局、且目录与库资产吻合时自动重绑
+    let target_root = match explicit_target {
+        Some(r) => Some(r),
+        None => {
+            let is_managed_layout = library_dir.join(crate::import::copy::IMAGES_DIR).is_dir()
+                || library_dir.join("assets").join(crate::import::copy::IMAGES_DIR).is_dir();
+            if is_managed_layout {
+                None
+            } else {
+                super::roots::list(conn)?
+                    .into_iter()
+                    .next()
+                    .filter(|r| {
+                        r.mode == super::roots::RootMode::Indexed
+                            && normalize_path_key(Path::new(&r.root_path)) != dir_key
+                            && !Path::new(&r.root_path).is_dir()
+                    })
+                    .filter(|r| {
+                        let sample_rels: Vec<String> = conn
+                            .prepare("SELECT rel_path FROM assets WHERE root_id = ?1 LIMIT 5")
+                            .ok()
+                            .and_then(|mut st| {
+                                st.query_map([&r.id], |row| row.get::<_, String>(0))
+                                    .ok()
+                                    .map(|rows| rows.flatten().collect())
+                            })
+                            .unwrap_or_default();
+                        sample_rels.is_empty()
+                            || sample_rels.iter().any(|rel| super::util::join_root_rel_path(&normalized, rel).exists())
+                    })
+            }
+        }
+    };
+
+    let Some(root) = target_root else {
+        return Ok(0);
+    };
+    if normalize_path_key(Path::new(&root.root_path)) == dir_key {
+        return Ok(0);
+    }
+
+    let now = now_ms();
+    with_savepoint(conn, "rebind_local_indexed_root", || {
+        let affected = conn.execute(
+            "UPDATE library_roots SET root_path = ?1, is_offline = 0, updated_at = ?2 WHERE id = ?3",
+            params![normalized, now, root.id],
+        )?;
+        conn.execute(
+            "UPDATE assets SET is_offline = 0, updated_at = ?1 WHERE root_id = ?2 AND is_offline != 0",
+            params![now, root.id],
+        )?;
+        Ok(affected)
+    })
+}
+
 /// 对指定 `.db` 执行 `PRAGMA wal_checkpoint(TRUNCATE)`，并回报剩余 `-wal` 字节数。
 pub fn checkpoint_truncate(db_path: &Path) -> MiaoResult<WalCheckpointStats> {
     // 每库独占维护闸门下释放全部池化连接并执行截断，杜绝新读连接绕过导致 busy=1
@@ -273,12 +386,16 @@ pub fn open_library_with_gen(
         ensure_session_gen(expected_gen)?;
         if db_path.exists() {
             let mut db = Db::open(db_path, OpenMode::ReadWrite)?;
-            // 先重绑搬迁后的托管根目录，再执行 migrate() 确保 v5 等读取到新位置文件
+            // 先重绑搬迁后的托管/本地索引根目录，再执行 migrate() 确保 v5 等读取到新位置文件
             let mut rebound = rebind_managed_roots_to_dir(db.conn(), &library_dir)?;
+            rebound += rebind_local_indexed_root_to_dir(db.conn(), &library_dir)?;
             let report = migrate(db.conn_mut())?;
             if rebound == 0 && report.changed() {
-                rebound = rebind_managed_roots_to_dir(db.conn(), &library_dir)?;
+                rebound += rebind_managed_roots_to_dir(db.conn(), &library_dir)?;
+                rebound += rebind_local_indexed_root_to_dir(db.conn(), &library_dir)?;
             }
+            let backfilled =
+                super::indexed_fs::backfill_library_kind_if_missing(db.conn(), db_path)?.is_some();
             // 启动期 O(log N) 自检 FTS5 行数与边界 rowid 对齐（防外部 VACUUM 重排隐式 rowid 后检索归零/错删）
             let mut repaired = false;
             if super::fts::needs_rebuild(db.conn()).unwrap_or(false) {
@@ -289,7 +406,7 @@ pub fn open_library_with_gen(
                 let _ = crate::board::fts::rebuild_board_fts(db.conn())?;
                 repaired = true;
             }
-            if report.changed() || rebound > 0 || repaired {
+            if report.changed() || rebound > 0 || backfilled || repaired {
                 let _ = db.wal_checkpoint_truncate();
             }
             db.close()?;

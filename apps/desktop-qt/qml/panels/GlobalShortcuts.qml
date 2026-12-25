@@ -111,7 +111,7 @@ Item {
                 scRoot.openTrashConfirm(ids)
             } else {
                 const ctxFid = LibraryController.activeSection === "folder" ? LibraryController.activeFolderId : ""
-                OrganizeController.requestRemoveAssets(ids, LibraryController.libraryMode === "indexed" ? "index_only" : "trash", ctxFid)
+                OrganizeController.requestRemoveAssets(ids, "trash", ctxFid)
                 scRoot.clearGallerySelection()
             }
         }

@@ -35,6 +35,8 @@ Item {
         : (selCount > 0 ? String(targetAssetIds[0]) : "")
     readonly property bool isOffline: Boolean(primaryMeta && primaryMeta.isOffline === true)
     readonly property bool isIndexedMode: LibraryController.libraryMode === "indexed"
+    readonly property bool isLocalIndexedOnly: LibraryController.libraryKind === "indexed"
+    readonly property bool isNasShared: LibraryController.libraryKind === "nas_shared"
     readonly property bool inFolderView: LibraryController.activeSection === "folder" && LibraryController.activeFolderId.length > 0
     readonly property bool inTrashView: LibraryController.activeSection === "trash"
     readonly property bool canWrite: !LibraryController.readOnly
@@ -371,13 +373,18 @@ Item {
         MContextMenuItem {
             visible: !ctxRoot.inTrashView; enabled: ctxRoot.canWrite
             leadingIconName: "trash"
-            text: ctxRoot.isIndexedMode ? "从图库移除索引" : "移入回收站"; shortcutHint: "Del"
-            onTriggered: { ctxRoot.triggerRemove(ctxRoot.isIndexedMode ? "index_only" : "trash"); ctxRoot.requestClearSelection() }
+            text: "移入回收站"; shortcutHint: "Del"
+            onTriggered: { ctxRoot.triggerRemove("trash"); ctxRoot.requestClearSelection() }
+        }
+        MContextMenuItem {
+            visible: !ctxRoot.inTrashView && ctxRoot.isLocalIndexedOnly; enabled: ctxRoot.canWrite
+            text: "仅从图库移除索引"
+            onTriggered: { ctxRoot.triggerRemove("index_only"); ctxRoot.requestClearSelection() }
         }
         MContextMenuItem {
             danger: true; enabled: ctxRoot.canWrite && !ctxRoot.isOffline
             leadingIconName: ctxRoot.inTrashView ? "trash" : ""
-            text: "移入系统回收站"; shortcutHint: "Shift+Del"
+            text: ctxRoot.isNasShared ? "移入系统回收站 / NAS 隔离区" : "移入系统回收站"; shortcutHint: "Shift+Del"
             onTriggered: {
                 if (ctxRoot.isIndexedMode) ctxRoot.triggerRemove("system_trash")
                 else ctxRoot.requestSystemTrashConfirm(ctxRoot.targetAssetIds)

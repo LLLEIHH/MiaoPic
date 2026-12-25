@@ -714,25 +714,25 @@ fn delete_wins_tombstone_is_commutative_regardless_of_delivery_order() {
         kind: OpKind::AssetDelete { id: "a_dw".into() },
     };
 
-    let hlc_del = HlcTimestamp::new(2000, 0, "dev_b").to_canonical();
-    let hlc_later_up = HlcTimestamp::new(3000, 0, "dev_a").to_canonical();
+    let hlc_stale_up = HlcTimestamp::new(2000, 0, "dev_a").to_canonical();
+    let hlc_del = HlcTimestamp::new(3000, 0, "dev_b").to_canonical();
+    let hlc_resurrect = HlcTimestamp::new(4000, 0, "dev_a").to_canonical();
 
     let now_ms = 5_000u64;
-    // 顺序 1：先 Upsert@3000 再 Delete@2000
+    // 1) 较新 Delete@3000 压过旧 Upsert@2000，任意投递顺序均收敛为已删除
     let tmp1 = TempDir::new().unwrap();
     let (s1, r1) = setup_managed_db(tmp1.path(), "dw1");
     ensure_sync_tables(s1.db().conn()).unwrap();
     let mut c1 = HlcClock::new("dev_local");
-    apply_remote_batch(s1.db().conn(), &r1, vec![make_upsert(&hlc_later_up)], &mut c1, now_ms).unwrap();
+    apply_remote_batch(s1.db().conn(), &r1, vec![make_upsert(&hlc_stale_up)], &mut c1, now_ms).unwrap();
     apply_remote_batch(s1.db().conn(), &r1, vec![make_delete(&hlc_del)], &mut c1, now_ms).unwrap();
 
-    // 顺序 2：先 Delete@2000 再 Upsert@3000
     let tmp2 = TempDir::new().unwrap();
     let (s2, r2) = setup_managed_db(tmp2.path(), "dw2");
     ensure_sync_tables(s2.db().conn()).unwrap();
     let mut c2 = HlcClock::new("dev_local");
     apply_remote_batch(s2.db().conn(), &r2, vec![make_delete(&hlc_del)], &mut c2, now_ms).unwrap();
-    apply_remote_batch(s2.db().conn(), &r2, vec![make_upsert(&hlc_later_up)], &mut c2, now_ms).unwrap();
+    apply_remote_batch(s2.db().conn(), &r2, vec![make_upsert(&hlc_stale_up)], &mut c2, now_ms).unwrap();
 
     for s in [&s1, &s2] {
         let cnt: i64 = s
@@ -740,7 +740,25 @@ fn delete_wins_tombstone_is_commutative_regardless_of_delivery_order() {
             .conn()
             .query_row("SELECT COUNT(*) FROM assets WHERE id = 'a_dw'", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(cnt, 0, "Delete-Wins 墓碑在任意投递顺序下都必须收敛为已删除");
+        assert_eq!(cnt, 0, "较新删除墓碑在任意投递顺序下都必须收敛为已删除");
+    }
+
+    // 2) 因果墓碑复活：严格更新的 Upsert@4000 在任意顺序下均压过 Delete@3000 并收敛为在线
+    apply_remote_batch(s1.db().conn(), &r1, vec![make_upsert(&hlc_resurrect)], &mut c1, now_ms).unwrap();
+    let tmp3 = TempDir::new().unwrap();
+    let (s3, r3) = setup_managed_db(tmp3.path(), "dw3");
+    ensure_sync_tables(s3.db().conn()).unwrap();
+    let mut c3 = HlcClock::new("dev_local");
+    apply_remote_batch(s3.db().conn(), &r3, vec![make_upsert(&hlc_resurrect)], &mut c3, now_ms).unwrap();
+    apply_remote_batch(s3.db().conn(), &r3, vec![make_delete(&hlc_del)], &mut c3, now_ms).unwrap();
+
+    for s in [&s1, &s3] {
+        let cnt: i64 = s
+            .db()
+            .conn()
+            .query_row("SELECT COUNT(*) FROM assets WHERE id = 'a_dw'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 1, "更新 HLC 的重建 Upsert 在任意投递顺序下均必须合法复活");
     }
 }
 
@@ -1082,4 +1100,110 @@ fn multi_root_sync_preserves_other_root_pending_changes_and_bootstrap_state() {
         remaining_b >= 1,
         "同步根 A 时不得删除根 B 的待推变更日志（B#5）"
     );
+}
+
+#[test]
+fn asset_upsert_existing_id_resolves_path_swap_without_unique_constraint_deadlock() {
+    let tmp = TempDir::new().unwrap();
+    let (session, root_id) = setup_managed_db(tmp.path(), "PathSwap");
+    let conn = session.db().conn();
+    ensure_sync_tables(conn).unwrap();
+
+    let now = system_now_ms();
+    let make = |id: &str, rel: &str, hash_ch: &str, hlc_ms: u64, seq: u32| OpEntry {
+        op_id: format!("op_{id}_{hlc_ms}_{seq}"),
+        hlc: HlcTimestamp::new(hlc_ms, seq, "dev_a").to_canonical(),
+        device_id: "dev_a".into(),
+        kind: OpKind::AssetUpsert {
+            id: id.into(),
+            rel_path: rel.into(),
+            file_name: rel.into(),
+            ext: "png".into(),
+            file_size: 128,
+            file_hash: hash_ch.repeat(64),
+            natural_width: 64,
+            natural_height: 64,
+            aspect_ratio: 1.0,
+            color_mode: "RGB".into(),
+            bit_depth: 8,
+            icc_profile: None,
+            hdr_type: "none".into(),
+            imported_at: 100,
+            mtime_ms: 100,
+        },
+    };
+
+    let mut clock = HlcClock::new("dev_local");
+    // 初始两张不同图：a1 -> x.png，a2 -> y.png
+    apply_remote_batch(
+        conn,
+        &root_id,
+        vec![make("a1", "x.png", "1", now, 1), make("a2", "y.png", "2", now, 2)],
+        &mut clock,
+        now,
+    )
+    .unwrap();
+
+    // 远端互换两图文件名：a1 -> y.png，a2 -> x.png（绝不得触发 UNIQUE(root_id, rel_path) 崩溃）
+    let applied = apply_remote_batch(
+        conn,
+        &root_id,
+        vec![
+            make("a1", "y.png", "1", now + 10, 1),
+            make("a2", "x.png", "2", now + 10, 2),
+        ],
+        &mut clock,
+        now + 10,
+    )
+    .unwrap();
+    assert_eq!(applied, 2);
+
+    let r1: String = conn.query_row("SELECT rel_path FROM assets WHERE id = 'a1'", [], |r| r.get(0)).unwrap();
+    let r2: String = conn.query_row("SELECT rel_path FROM assets WHERE id = 'a2'", [], |r| r.get(0)).unwrap();
+    assert_eq!(r1, "y.png");
+    assert_eq!(r2, "x.png");
+}
+
+#[test]
+fn folder_upsert_concurrent_same_name_siblings_merge_without_duplicates() {
+    let make_folder = |id: &str, hlc_ms: u64, dev: &str| OpEntry {
+        op_id: format!("op_f_{id}"),
+        hlc: HlcTimestamp::new(hlc_ms, 0, dev).to_canonical(),
+        device_id: dev.into(),
+        kind: OpKind::FolderUpsert {
+            id: id.into(),
+            parent_id: None,
+            name: "角色原画".into(),
+            path: format!("/{id}/"),
+            sort_order: "V".into(),
+            color: None,
+            icon: None,
+        },
+    };
+
+    let now = system_now_ms();
+    let op_a = make_folder("f_aaa", now, "dev_a");
+    let op_z = make_folder("f_zzz", now, "dev_b");
+
+    // 任意顺序合并后双端都必须只剩 1 个「角色原画」文件夹且统一收敛到 f_aaa
+    for ops in [vec![op_a.clone(), op_z.clone()], vec![op_z, op_a]] {
+        let tmp = TempDir::new().unwrap();
+        let (session, root_id) = setup_managed_db(tmp.path(), "FolderMerge");
+        let conn = session.db().conn();
+        ensure_sync_tables(conn).unwrap();
+        let mut clock = HlcClock::new("dev_local");
+        apply_remote_batch(conn, &root_id, ops, &mut clock, now).unwrap();
+
+        let all = folders::list_all(conn).unwrap();
+        assert_eq!(all.len(), 1, "同级同名并发目录必须合并，不得出现双份文件夹");
+        assert_eq!(all[0].id, "f_aaa");
+        let alias: String = conn
+            .query_row(
+                "SELECT canonical_id FROM sync_id_aliases WHERE entity_type = 'folder' AND loser_id = 'f_zzz'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(alias, "f_aaa");
+    }
 }

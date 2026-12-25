@@ -519,10 +519,41 @@ pub fn plan_delete_with_assets(conn: &Connection, id: &str) -> MiaoResult<Folder
 }
 
 /// 执行「删除文件夹（删除素材）」事务：在事务内实时重算独占素材并删除，返回在线独占路径列表。
+///
+/// 若当前为 NAS 共享库，先将位于 NAS 共享根下的独占原图原子移入 `.miaopic-sync/.trash/`，
+/// 移入成功后再提交删库事务，避免 SMB `moveToTrash` 失败造成 DB/磁盘撕裂。
 pub fn delete_with_exclusive_assets(
     conn: &mut Connection,
     id: &str,
 ) -> MiaoResult<DeleteFolderWithAssetsResult> {
+    let nas_root = super::indexed_fs::nas_shared_root(conn)?.map(|(r, _)| r);
+    let pre_plan = plan_delete_with_assets(conn, id)?;
+    let mut nas_trashed_ids = std::collections::HashSet::new();
+
+    if let Some(ref nr) = nas_root {
+        let nas_dir = std::path::Path::new(&nr.root_path);
+        for excl in &pre_plan.exclusive_assets {
+            let row_root: Option<(String, i64, i64)> = conn
+                .query_row(
+                    "SELECT a.root_id, a.is_offline, r.is_offline
+                     FROM assets a JOIN library_roots r ON r.id = a.root_id WHERE a.id = ?1",
+                    [&excl.id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if let Some((rid, a_off, r_off)) = row_root {
+                if rid == nr.id && a_off == 0 && r_off == 0 {
+                    crate::sync::nas_trash::move_file_to_nas_trash(
+                        nas_dir,
+                        &excl.id,
+                        std::path::Path::new(&excl.abs_path),
+                    )?;
+                    nas_trashed_ids.insert(excl.id.clone());
+                }
+            }
+        }
+    }
+
     let tx = conn.transaction()?;
     let plan = plan_delete_with_assets(&tx, id)?;
 
@@ -535,15 +566,18 @@ pub fn delete_with_exclusive_assets(
             let binds: Vec<&dyn rusqlite::ToSql> =
                 chunk.iter().map(|eid| eid as &dyn rusqlite::ToSql).collect();
             let mut stmt = tx.prepare(&format!(
-                "SELECT r.root_path, a.rel_path
+                "SELECT a.id, r.root_path, a.rel_path
                  FROM assets a JOIN library_roots r ON r.id = a.root_id
                  WHERE a.id IN ({ph}) AND a.is_offline = 0 AND r.is_offline = 0"
             ))?;
             for row in stmt.query_map(binds.as_slice(), |r| {
-                let (rp, rel): (String, String) = (r.get(0)?, r.get(1)?);
-                Ok(join_root_rel(&rp, &rel))
+                let (aid, rp, rel): (String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+                Ok((aid, join_root_rel(&rp, &rel)))
             })? {
-                deleted_exclusive_paths.push(row?);
+                let (aid, path_str) = row?;
+                if !nas_trashed_ids.contains(&aid) {
+                    deleted_exclusive_paths.push(path_str);
+                }
             }
         }
 

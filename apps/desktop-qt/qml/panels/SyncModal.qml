@@ -33,6 +33,7 @@ MModal {
         if (!open) return
         dirty = false
         SyncController.refreshSyncStatus()
+        if (SyncController.isNasShared) SyncController.refreshNasTrashStatus()
         syncFieldsFromController()
     }
 
@@ -99,11 +100,6 @@ MModal {
                         active: SyncController.syncSupported
                     }
                     Item { Layout.fillWidth: true }
-                    MButton {
-                        visible: !SyncController.syncSupported && !LibraryController.readOnly
-                        text: "转为可同步库"; compact: true; variant: "primary"
-                        onClicked: SyncController.ensureManagedRoot(LibraryController.libraryName)
-                    }
                 }
 
                 MText {
@@ -112,7 +108,7 @@ MModal {
                         ? ("共享目录：" + SyncController.nasRootPath + "  ·  上次同步：" + SyncController.lastSyncedAtText + "  ·  设备：" + SyncController.trackedDevices)
                         : (SyncController.isManagedLibrary
                             ? ("库目录：" + SyncController.managedRootPath + "  ·  上次同步：" + SyncController.lastSyncedAtText + "  ·  设备：" + SyncController.trackedDevices)
-                            : "本地索引库不支持同步。多人共用 NAS 请在「素材库管理」连接 NAS 共享库。")
+                            : "本地索引库专注单机零拷贝管理，不支持原地转为托管同步库。如需跨设备或团队协作，请在「素材库管理」中新建托管库并导出迁移，或直接连接 NAS 共享库。")
                     color: Theme.textSecondary
                     fontSize: Theme.fontSizeXs
                     wrap: true
@@ -211,6 +207,41 @@ MModal {
                     onToggled: (next) => { modalRoot.thinClientInput = next; modalRoot.dirty = true }
                 }
                 Item { Layout.fillWidth: true }
+            }
+        }
+
+        // NAS 回收隔离区状态与清理入口
+        Rectangle {
+            Layout.fillWidth: true
+            visible: SyncController.isNasShared
+            implicitHeight: nasTrashRow.implicitHeight + 16
+            radius: Theme.radiusSm
+            color: Theme.bgSurfaceSubtle
+            border.width: 1
+            border.color: Theme.borderSubtle
+
+            RowLayout {
+                id: nasTrashRow
+                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 10; rightMargin: 10 }
+                spacing: 8
+
+                MText {
+                    Layout.fillWidth: true
+                    text: "NAS 回收隔离区（.miaopic-sync/.trash）："
+                        + (SyncController.nasTrashFileCount > 0
+                            ? (SyncController.nasTrashFileCount + " 个文件 · " + SyncController.nasTrashSizeText)
+                            : "当前为空")
+                    color: Theme.textSecondary
+                    fontSize: Theme.fontSizeXs
+                    elideRight: true
+                }
+                MButton {
+                    text: SyncController.nasTrashBusy ? "清空中…" : "清空隔离区"
+                    compact: true
+                    variant: "danger"
+                    enabled: !LibraryController.readOnly && !SyncController.nasTrashBusy && SyncController.nasTrashFileCount > 0
+                    onClicked: SyncController.emptyNasTrash()
+                }
             }
         }
 

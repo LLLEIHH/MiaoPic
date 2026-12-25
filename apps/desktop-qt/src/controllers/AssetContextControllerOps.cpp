@@ -412,6 +412,7 @@ struct TrashTarget {
 
 struct TrashResult {
     QStringList removableIds;
+    QStringList nasFallbackIds;
     int trashed = 0;
     int missingRemoved = 0;
     int errs = 0;
@@ -487,10 +488,12 @@ void AssetContextController::moveAssetsToSystemTrash(const QStringList& assetIds
             releaseBusy();
             return;
         }
+        const bool isNasShared =
+            (m_library->libraryKind() == QStringLiteral("nas_shared"));
         QVector<TrashTarget> items = *targets;
         UiAsync::runOnPool(
             m_pool, this,
-            [items = std::move(items)]() {
+            [items = std::move(items), isNasShared]() {
                 TrashResult r;
                 r.removableIds.reserve(items.size());
                 for (const TrashTarget& t : items) {
@@ -502,6 +505,9 @@ void AssetContextController::moveAssetsToSystemTrash(const QStringList& assetIds
                         if (QFile::moveToTrash(t.absPath)) {
                             ++r.trashed;
                             r.removableIds.append(t.assetId);
+                        } else if (isNasShared) {
+                            // SMB/NAS 挂载卷不支持系统回收站时，交由 Rust 原子移入 .miaopic-sync/.trash/
+                            r.nasFallbackIds.append(t.assetId);
                         } else {
                             ++r.errs;
                         }
@@ -519,6 +525,14 @@ void AssetContextController::moveAssetsToSystemTrash(const QStringList& assetIds
                 if (m_library == nullptr || m_library->libraryEpoch() != epoch) return;
                 if (!r.removableIds.isEmpty() && m_organize != nullptr) {
                     m_organize->removeAssets(r.removableIds, QStringLiteral("index_only"));
+                }
+                if (!r.nasFallbackIds.isEmpty() && m_organize != nullptr) {
+                    m_organize->removeAssets(r.nasFallbackIds, QStringLiteral("permanent"));
+                }
+                if (r.trashed == 0 && r.missingRemoved == 0 && r.errs == 0 &&
+                    !r.nasFallbackIds.isEmpty()) {
+                    // 全部走 NAS 隔离回收区，由 removeAssets 完成后弹出精确结果提示
+                    return;
                 }
                 QString msg;
                 if (r.errs == 0 && r.missingRemoved == 0) {

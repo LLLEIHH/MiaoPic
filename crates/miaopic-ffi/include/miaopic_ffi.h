@@ -1417,6 +1417,18 @@ struct MiaoFfiResult miaopic_sync_fetch_original_async(const struct MiaoEngineHa
                                                        MiaoFfiAsyncCallback callback,
                                                        void *user_data);
 
+struct MiaoFfiResult miaopic_nas_trash_status_async(const struct MiaoEngineHandle *handle,
+                                                    uint64_t request_id,
+                                                    const char *db_path,
+                                                    MiaoFfiAsyncCallback callback,
+                                                    void *user_data);
+
+struct MiaoFfiResult miaopic_nas_trash_empty_async(const struct MiaoEngineHandle *handle,
+                                                   uint64_t request_id,
+                                                   const char *db_path,
+                                                   MiaoFfiAsyncCallback callback,
+                                                   void *user_data);
+
 struct MiaoFfiResult miaopic_thumb_configure(const char *cache_root,
                                              uint8_t tier,
                                              uint8_t display_tier,

@@ -153,6 +153,11 @@ void AppCoordinator::initialize(QGuiApplication& app, const FontLoadSummary& fon
             });
     connect(&m_libraryController, &LibraryController::libraryStateChanged, this,
             &AppCoordinator::syncThumbConfig);
+    connect(&m_libraryController, &LibraryController::rootRelocated, this,
+            [this](const QString&, const QString&, bool) {
+                m_syncController.refreshSyncStatus();
+                syncThumbConfig();
+            });
     connect(&m_syncController, &SyncController::syncStateChanged, this,
             &AppCoordinator::syncThumbConfig);
     connect(&m_mediaLabController, &MediaLabController::thumbCacheCleared, &m_libraryController,

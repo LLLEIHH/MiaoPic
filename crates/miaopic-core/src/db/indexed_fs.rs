@@ -19,10 +19,47 @@ use super::util::{
 
 /// 库级扩展元数据 `plugin_kv` 命名空间。
 pub const LIB_KV_PLUGIN_ID: &str = "miaopic.library";
-/// 显式绑定的主索引根目录 ID（用于本机 DB + NAS 共享索引目录分离模式）。
+/// 显式持久化的库模式单一事实源（`managed` / `indexed` / `nas_shared`）。
+pub const LIB_KV_LIBRARY_KIND: &str = "library_kind";
+/// 显式绑定的主索引根目录 ID（用于本地索引库与 NAS 共享索引目录模式）。
 pub const LIB_KV_PRIMARY_INDEXED_ROOT: &str = "primary_indexed_root_id";
 /// NAS 共享索引库的跨设备稳定库 ID（来自 `<NAS目录>/.miaopic-sync/manifest.json`）。
 pub const LIB_KV_NAS_LIBRARY_ID: &str = "nas_library_id";
+
+/// 素材库模式单一事实源：每个素材库严格唯一归属以下三种之一。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum LibraryKind {
+    #[serde(rename = "managed")]
+    Managed,
+    #[serde(rename = "indexed")]
+    LocalIndexed,
+    #[serde(rename = "nas_shared")]
+    NasShared,
+}
+
+impl LibraryKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LibraryKind::Managed => "managed",
+            LibraryKind::LocalIndexed => "indexed",
+            LibraryKind::NasShared => "nas_shared",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "managed" => Some(LibraryKind::Managed),
+            "indexed" | "local_indexed" => Some(LibraryKind::LocalIndexed),
+            "nas_shared" | "nasshared" | "nas" => Some(LibraryKind::NasShared),
+            _ => None,
+        }
+    }
+
+    /// 是否属于索引目录语义（本地索引库或 NAS 共享库，磁盘文件夹与库内文件夹双向映射）。
+    pub fn is_indexed_like(self) -> bool {
+        matches!(self, LibraryKind::LocalIndexed | LibraryKind::NasShared)
+    }
+}
 
 /// 索引库多文件夹归类检测结果。
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -110,6 +147,106 @@ fn read_kv_string(conn: &Connection, plugin_id: &str, key: &str) -> MiaoResult<O
     let parsed = serde_json::from_str::<String>(&raw).unwrap_or(raw);
     let trimmed = parsed.trim();
     Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+}
+
+/// 检测当前素材库的唯一模式（优先 NAS 绑定与显式 `library_kind`，兼容历史旧库推断）。
+pub fn detect_library_kind(conn: &Connection) -> MiaoResult<LibraryKind> {
+    if nas_shared_root(conn)?.is_some() {
+        return Ok(LibraryKind::NasShared);
+    }
+    if let Some(raw) = read_kv_string(conn, LIB_KV_PLUGIN_ID, LIB_KV_LIBRARY_KIND)? {
+        if let Some(kind) = LibraryKind::parse(&raw) {
+            return Ok(kind);
+        }
+    }
+    if let Some(root_id) = read_kv_string(conn, LIB_KV_PLUGIN_ID, LIB_KV_PRIMARY_INDEXED_ROOT)? {
+        if roots::get(conn, &root_id)?.is_some_and(|r| r.mode == RootMode::Indexed) {
+            return Ok(LibraryKind::LocalIndexed);
+        }
+    }
+    let all = roots::list(conn)?;
+    match all.first() {
+        Some(first) if first.mode == RootMode::Indexed => Ok(LibraryKind::LocalIndexed),
+        _ => Ok(LibraryKind::Managed),
+    }
+}
+
+/// 持久化写入素材库模式单一事实源（可选同时写入主索引根目录 ID）。
+pub fn persist_library_kind(
+    conn: &Connection,
+    kind: LibraryKind,
+    primary_indexed_root_id: Option<&str>,
+) -> MiaoResult<()> {
+    plugin_store::kv_set(
+        conn,
+        LIB_KV_PLUGIN_ID,
+        LIB_KV_LIBRARY_KIND,
+        &serde_json::json!(kind.as_str()).to_string(),
+    )?;
+    if let Some(rid) = primary_indexed_root_id.filter(|s| !s.trim().is_empty()) {
+        plugin_store::kv_set(
+            conn,
+            LIB_KV_PLUGIN_ID,
+            LIB_KV_PRIMARY_INDEXED_ROOT,
+            &serde_json::json!(rid).to_string(),
+        )?;
+    }
+    Ok(())
+}
+
+/// 历史旧库首次读写打开时一次性回填 `library_kind`（以及本地索引库缺失的 `primary_indexed_root_id`）。
+///
+/// 若 `library_roots` 尚为空（刚创建尚未初始化根的新库），则跳过写入，避免抢先锁死模式。
+pub fn backfill_library_kind_if_missing(
+    conn: &Connection,
+    db_path: &Path,
+) -> MiaoResult<Option<LibraryKind>> {
+    let has_kv = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'plugin_kv' LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+    if !has_kv {
+        return Ok(None);
+    }
+    let all = roots::list(conn)?;
+    if all.is_empty() {
+        return Ok(None);
+    }
+
+    let existing_kind = read_kv_string(conn, LIB_KV_PLUGIN_ID, LIB_KV_LIBRARY_KIND)?
+        .and_then(|s| LibraryKind::parse(&s));
+    let detected = detect_library_kind(conn)?;
+    let has_primary_idx =
+        read_kv_string(conn, LIB_KV_PLUGIN_ID, LIB_KV_PRIMARY_INDEXED_ROOT)?.is_some();
+
+    let mut primary_to_write: Option<String> = None;
+    if detected == LibraryKind::LocalIndexed && !has_primary_idx {
+        let db_dir_key = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(normalize_path_key);
+        let candidate = all
+            .iter()
+            .find(|r| {
+                r.mode == RootMode::Indexed
+                    && db_dir_key
+                        .as_deref()
+                        .is_some_and(|k| normalize_path_key(Path::new(&r.root_path)) == k)
+            })
+            .or_else(|| all.iter().find(|r| r.mode == RootMode::Indexed));
+        if let Some(r) = candidate {
+            primary_to_write = Some(r.id.clone());
+        }
+    }
+
+    if existing_kind != Some(detected) || primary_to_write.is_some() {
+        persist_library_kind(conn, detected, primary_to_write.as_deref())?;
+        return Ok(Some(detected));
+    }
+    Ok(None)
 }
 
 /// 判断当前库是否为“索引素材库”（显式 NAS 共享索引库，或主根为 `RootMode::Indexed` 且根路径即 `db_path` 所在目录）。

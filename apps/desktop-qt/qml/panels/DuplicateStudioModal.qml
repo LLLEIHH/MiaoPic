@@ -16,7 +16,7 @@ MModal {
     property int hammingDist: 8
 
     function rescan(): void { StudioController.scanDuplicates(dupModal.scanMode, dupModal.hammingDist) }
-    function removeMode(): string { return LibraryController.libraryMode === "indexed" ? "index_only" : "trash" }
+    function removeMode(): string { return "trash" }
     function openStudio(): void { dupModal.open = true; rescan() }
 
     Component.onCompleted: if (dupModal.open) rescan()

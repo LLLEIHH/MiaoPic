@@ -319,21 +319,23 @@ pub(crate) fn refresh_offline_sync(db_path: &Path) -> MiaoFfiResult {
         return json_ok(&OfflineScanDto::default());
     }
     if sync_safety::is_read_only_for(db_path) {
-        let all = match pool::with_ro(db_path, |db| roots::list(db.conn())) {
+        let (all, nas_info) = match pool::with_ro(db_path, |db| {
+            let nas = miaopic_core::db::indexed_fs::nas_shared_root(db.conn())?
+                .map(|(r, lid)| (r.id, lid));
+            Ok((roots::list(db.conn())?, nas))
+        }) {
             Ok(v) => v,
             Err(err) => return MiaoFfiResult::from_core_error(&err),
         };
-        let mut dto = OfflineScanDto::default();
-        for mut r in all {
-            if roots::path_reachable(&r.root_path) {
-                dto.online += 1;
-            } else {
-                r.is_offline = true;
-                dto.offline += 1;
-                dto.offline_roots.push(RootDto::from(&r));
-            }
-        }
-        return json_ok(&dto);
+        let nas_ref = nas_info.as_ref().map(|(rid, lid)| (rid.as_str(), lid.as_str()));
+        let (scan, _) = roots::probe_roots_reachability_with_nas(all, nas_ref);
+        return json_ok(&OfflineScanDto {
+            online: scan.online,
+            offline: scan.offline,
+            newly_offline: 0,
+            recovered: 0,
+            offline_roots: scan.offline_roots.iter().map(RootDto::from).collect(),
+        });
     }
     core_result_json(roots::refresh_offline_pooled(db_path).map(|scan| OfflineScanDto {
         online: scan.online,

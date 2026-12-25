@@ -224,11 +224,11 @@ Item {
                 }
                 MButton { text: "导出"; compact: true; pill: true; variant: "ghost"; onClicked: barRoot.requestBatchExport(barRoot.selectedAssetIds) }
                 MButton {
-                    text: LibraryController.libraryMode === "indexed" ? "移除" : "回收站"
+                    text: "回收站"
                     compact: true; pill: true; variant: "danger"; enabled: !LibraryController.readOnly
                     onClicked: {
                         const ctxFid = LibraryController.activeSection === "folder" ? LibraryController.activeFolderId : ""
-                        OrganizeController.requestRemoveAssets(barRoot.selectedAssetIds, LibraryController.libraryMode === "indexed" ? "index_only" : "trash", ctxFid)
+                        OrganizeController.requestRemoveAssets(barRoot.selectedAssetIds, "trash", ctxFid)
                         barRoot.requestClearSelection()
                     }
                 }

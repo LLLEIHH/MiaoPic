@@ -347,9 +347,23 @@ fn ingest_copy_or_move(
     report: &mut InboxIngestReport,
 ) -> MiaoResult<()> {
     let primary_root = pool::with_ro(db_path, |db| {
+        if let Some((nas_root, _)) = crate::db::indexed_fs::nas_shared_root(db.conn())? {
+            if !nas_root.is_offline {
+                return Ok(nas_root);
+            }
+            return Err(MiaoError::VolumeOffline("NAS 共享根目录当前离线".into()));
+        }
+        if let Some(idx_root) = crate::db::indexed_fs::primary_indexed_root(db.conn(), db_path)? {
+            if !idx_root.is_offline {
+                return Ok(idx_root);
+            }
+            return Err(MiaoError::VolumeOffline("主索引根目录当前离线".into()));
+        }
         let all = roots::list(db.conn())?;
-        all.into_iter()
-            .find(|r| !r.is_offline)
+        all.iter()
+            .find(|r| r.mode == RootMode::Managed && !r.is_offline)
+            .cloned()
+            .or_else(|| all.into_iter().find(|r| !r.is_offline))
             .ok_or_else(|| MiaoError::VolumeOffline("素材库没有可用的在线根目录".into()))
     })?;
     let root_path = PathBuf::from(&primary_root.root_path);
@@ -409,6 +423,13 @@ fn ingest_indexed_in_place(
     files: &[PathBuf],
     report: &mut InboxIngestReport,
 ) -> MiaoResult<()> {
+    let kind = pool::with_ro(db_path, |db| crate::db::indexed_fs::detect_library_kind(db.conn()))?;
+    if kind != crate::db::indexed_fs::LibraryKind::LocalIndexed {
+        return Err(MiaoError::InvalidArgs(
+            "仅本地索引库支持 Watch Inbox 就地索引；托管库与 NAS 共享库请改为「拷贝入库」或「移动入库」"
+                .into(),
+        ));
+    }
     let watch_root = PathBuf::from(&rule.watch_path);
     let norm_watch = normalize_slash(&watch_root);
 

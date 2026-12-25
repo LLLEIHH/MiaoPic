@@ -109,7 +109,17 @@ MModal {
         Layout.fillWidth: true; spacing: 8
         MText { text: "导入方式"; color: Theme.textSecondary; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis }
         Item { Layout.fillWidth: true }
+        MPill {
+            visible: LibraryController.libraryKind.length > 0
+            active: true
+            label: LibraryController.libraryKind === "nas_shared"
+                ? "NAS 共享模式（写入共享目录并同步）"
+                : (LibraryController.libraryKind === "indexed"
+                    ? "索引库模式（原位索引 / 归入目标目录）"
+                    : "托管复制（复制到本素材库目录）")
+        }
         MOptionChipsRow {
+            visible: LibraryController.libraryKind.length === 0
             model: [{ id: "managed", label: "托管复制" }, { id: "indexed", label: "本地索引" }]
             currentValue: ImportController.importMode
             onSelected: (v) => { ImportController.importMode = String(v) }

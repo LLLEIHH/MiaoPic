@@ -489,3 +489,275 @@ fn board_delete_and_extended_metadata_sync_without_resurrection() {
     alice_session.close().unwrap();
     bob_session.close().unwrap();
 }
+
+#[test]
+fn nas_delete_then_recreate_same_path_resurrects_and_syncs_edits() {
+    let nas_dir = TempDir::new().unwrap();
+    let alice_local = TempDir::new().unwrap();
+    let alice_cache = TempDir::new().unwrap();
+    let bob_local = TempDir::new().unwrap();
+    let bob_cache = TempDir::new().unwrap();
+
+    let img_path = nas_dir.path().join("recreate.png");
+    fs::write(&img_path, tiny_png_bytes(200, 50, 50)).unwrap();
+
+    let mut alice = LibrarySession::open(OpenOptions::new(alice_local.path())).unwrap();
+    let bob = LibrarySession::open(OpenOptions::new(bob_local.path())).unwrap();
+    let alice_db = alice.db_path().to_path_buf();
+    let bob_db = bob.db_path().to_path_buf();
+
+    let init_a = init_nas_shared_library(&alice_db, nas_dir.path(), Some("复活测试")).unwrap();
+    let _init_b = init_nas_shared_library(&bob_db, nas_dir.path(), None).unwrap();
+    let backend = FsSyncBackend::new(&init_a.sync_dir_path).unwrap();
+
+    sync_nas_indexed_now(&alice_db, alice_cache.path(), &backend, "dev-alice").unwrap();
+    sync_nas_indexed_now(&bob_db, bob_cache.path(), &backend, "dev-bob").unwrap();
+
+    let asset_id: String = alice
+        .db()
+        .conn()
+        .query_row("SELECT id FROM assets WHERE file_name = 'recreate.png'", [], |r| r.get(0))
+        .unwrap();
+
+    // Alice 彻底删除（移入 NAS 回收隔离区并删 DB 记录）→ 同步到 Bob
+    crate::db::asset_ops::remove_assets(
+        alice.db_mut().conn_mut(),
+        std::slice::from_ref(&asset_id),
+        crate::db::asset_ops::AssetRemoveMode::Permanent,
+    )
+    .unwrap();
+    sync_nas_indexed_now(&alice_db, alice_cache.path(), &backend, "dev-alice").unwrap();
+    sync_nas_indexed_now(&bob_db, bob_cache.path(), &backend, "dev-bob").unwrap();
+    assert!(!img_path.exists());
+
+    // 随后磁盘同路径放入新图片（拥有相同确定性 ID），Alice 扫盘并打 5 星 → 同步给 Bob
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    fs::write(&img_path, tiny_png_bytes(30, 210, 80)).unwrap();
+    sync_nas_indexed_now(&alice_db, alice_cache.path(), &backend, "dev-alice").unwrap();
+    alice
+        .db()
+        .conn()
+        .execute("UPDATE assets SET rating = 5, note = '新版重绘' WHERE id = ?1", params![asset_id])
+        .unwrap();
+    sync_nas_indexed_now(&alice_db, alice_cache.path(), &backend, "dev-alice").unwrap();
+    sync_nas_indexed_now(&bob_db, bob_cache.path(), &backend, "dev-bob").unwrap();
+
+    let (bob_rating, bob_note): (i64, String) = bob
+        .db()
+        .conn()
+        .query_row(
+            "SELECT rating, note FROM assets WHERE id = ?1",
+            params![asset_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("同路径重建的新文件必须在 Bob 端合法复活，绝不得被永久墓碑吞掉");
+    assert_eq!(bob_rating, 5);
+    assert_eq!(bob_note, "新版重绘");
+
+    alice.close().unwrap();
+    bob.close().unwrap();
+}
+
+#[test]
+fn nas_renamed_folder_then_new_same_name_dir_does_not_collide() {
+    let nas_dir = TempDir::new().unwrap();
+    let local = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+
+    let role_dir = nas_dir.path().join("角色");
+    fs::create_dir_all(&role_dir).unwrap();
+    fs::write(role_dir.join("a.png"), tiny_png_bytes(10, 20, 30)).unwrap();
+
+    let session = LibrarySession::open(OpenOptions::new(local.path())).unwrap();
+    let db_path = session.db_path().to_path_buf();
+    let init = init_nas_shared_library(&db_path, nas_dir.path(), Some("改名碰撞")).unwrap();
+    let backend = FsSyncBackend::new(&init.sync_dir_path).unwrap();
+
+    sync_nas_indexed_now(&db_path, cache.path(), &backend, "dev-a").unwrap();
+    let orig_fid: String = session
+        .db()
+        .conn()
+        .query_row("SELECT id FROM folders WHERE name = '角色'", [], |r| r.get(0))
+        .unwrap();
+
+    // 文件夹改名为「人物」，然后磁盘新建同名「角色」并放新图
+    folders::rename(session.db().conn(), &orig_fid, "人物").unwrap();
+    let people_dir = nas_dir.path().join("人物");
+    fs::rename(&role_dir, &people_dir).unwrap();
+    fs::create_dir_all(&role_dir).unwrap();
+    fs::write(role_dir.join("new_role.png"), tiny_png_bytes(90, 120, 240)).unwrap();
+
+    sync_nas_indexed_now(&db_path, cache.path(), &backend, "dev-a").unwrap();
+
+    let all = folders::list_all(session.db().conn()).unwrap();
+    assert_eq!(all.len(), 2, "改名后的「人物」与新建的「角色」必须是两个独立文件夹");
+    let new_role_fid: String = session
+        .db()
+        .conn()
+        .query_row("SELECT id FROM folders WHERE name = '角色'", [], |r| r.get(0))
+        .unwrap();
+    assert_ne!(new_role_fid, orig_fid);
+
+    let assigned_fid: String = session
+        .db()
+        .conn()
+        .query_row(
+            "SELECT af.folder_id FROM asset_folders af JOIN assets a ON a.id = af.asset_id WHERE a.file_name = 'new_role.png'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(assigned_fid, new_role_fid, "新「角色」目录的图片不得错归进「人物」");
+
+    session.close().unwrap();
+}
+
+#[test]
+fn nas_relocate_verifies_manifest_updates_remote_path_and_empty_mount_offline_preserves_missing_asset() {
+    let nas_old = TempDir::new().unwrap();
+    let nas_new = TempDir::new().unwrap();
+    let wrong_dir = TempDir::new().unwrap();
+    let empty_mount = TempDir::new().unwrap();
+    let local = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+
+    fs::write(nas_old.path().join("keep.png"), tiny_png_bytes(100, 150, 200)).unwrap();
+    fs::write(nas_old.path().join("gone.png"), tiny_png_bytes(200, 100, 50)).unwrap();
+
+    let mut session = LibrarySession::open(OpenOptions::new(local.path())).unwrap();
+    let db_path = session.db_path().to_path_buf();
+    let init = init_nas_shared_library(&db_path, nas_old.path(), Some("重定位闭环")).unwrap();
+    let backend = FsSyncBackend::new(&init.sync_dir_path).unwrap();
+    sync_nas_indexed_now(&db_path, cache.path(), &backend, "dev-a").unwrap();
+
+    // 1. 删除 gone.png 后扫盘，将其单独标记为 is_offline = 1
+    fs::remove_file(nas_old.path().join("gone.png")).unwrap();
+    sync_nas_indexed_now(&db_path, cache.path(), &backend, "dev-a").unwrap();
+
+    // 2. 模拟 NAS 变成空挂载点：refresh_offline 必须识别为离线，恢复后 gone.png 仍保持离线
+    let empty_str = empty_mount.path().to_string_lossy().replace('\\', "/");
+    session
+        .db()
+        .conn()
+        .execute("UPDATE library_roots SET root_path = ?2 WHERE id = ?1", params![init.root_id, empty_str])
+        .unwrap();
+    let scan_off = crate::db::roots::refresh_offline(session.db_mut().conn_mut()).unwrap();
+    assert_eq!(scan_off.offline, 1, "空挂载点缺少 manifest.json 必须判为离线");
+
+    // 恢复原路径再探测：keep.png 恢复在线，gone.png 不得被误清离线标记
+    session
+        .db()
+        .conn()
+        .execute("UPDATE library_roots SET root_path = ?2 WHERE id = ?1", params![init.root_id, init.nas_root_path])
+        .unwrap();
+    let scan_rec = crate::db::roots::refresh_offline(session.db_mut().conn_mut()).unwrap();
+    assert_eq!(scan_rec.recovered, 1);
+    let (keep_off, gone_off): (i64, i64) = (
+        session.db().conn().query_row("SELECT is_offline FROM assets WHERE file_name = 'keep.png'", [], |r| r.get(0)).unwrap(),
+        session.db().conn().query_row("SELECT is_offline FROM assets WHERE file_name = 'gone.png'", [], |r| r.get(0)).unwrap(),
+    );
+    assert_eq!(keep_off, 0);
+    assert_eq!(gone_off, 1, "单文件缺失的离线标记不得在卷恢复时被误清");
+
+    // 3. 重定位到不含匹配 manifest 的目录必须被拒绝
+    assert!(crate::db::roots::relocate(
+        session.db_mut().conn_mut(),
+        &init.root_id,
+        &wrong_dir.path().to_string_lossy(),
+    )
+    .is_err());
+
+    // 4. 复制整个 NAS 目录（含 .miaopic-sync/manifest.json）到新盘符路径，重定位必须成功并同步改写 remotePath
+    let sync_dst = nas_new.path().join(NAS_SYNC_DIR_NAME);
+    fs::create_dir_all(&sync_dst).unwrap();
+    fs::copy(
+        nas_old.path().join(NAS_SYNC_DIR_NAME).join(NAS_MANIFEST_NAME),
+        sync_dst.join(NAS_MANIFEST_NAME),
+    )
+    .unwrap();
+    fs::copy(nas_old.path().join("keep.png"), nas_new.path().join("keep.png")).unwrap();
+
+    let new_str = nas_new.path().to_string_lossy().replace('\\', "/");
+    crate::db::roots::relocate(session.db_mut().conn_mut(), &init.root_id, &new_str).unwrap();
+    let raw_cfg = plugin_store::kv_get(session.db().conn(), "miaopic.sync", "config")
+        .unwrap()
+        .unwrap();
+    let cfg_json: serde_json::Value = serde_json::from_str(&raw_cfg).unwrap();
+    assert_eq!(
+        cfg_json["remotePath"].as_str().unwrap(),
+        format!("{new_str}/{NAS_SYNC_DIR_NAME}")
+    );
+
+    // 5. 同 libraryId 再次以新挂载路径调用 init_nas_shared_library 必须复用既有根而不新建重复根
+    session.close().unwrap();
+    let reinit = init_nas_shared_library(&db_path, nas_old.path(), None).unwrap();
+    assert_eq!(reinit.root_id, init.root_id);
+}
+
+#[test]
+fn nas_permanent_delete_uses_hidden_trash_and_empty_clears_it() {
+    let nas_dir = TempDir::new().unwrap();
+    let local = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+
+    let file = nas_dir.path().join("to_trash.png");
+    fs::write(&file, tiny_png_bytes(12, 34, 56)).unwrap();
+
+    let mut session = LibrarySession::open(OpenOptions::new(local.path())).unwrap();
+    let db_path = session.db_path().to_path_buf();
+    let init = init_nas_shared_library(&db_path, nas_dir.path(), Some("隔离区测试")).unwrap();
+    let backend = FsSyncBackend::new(&init.sync_dir_path).unwrap();
+    sync_nas_indexed_now(&db_path, cache.path(), &backend, "dev-a").unwrap();
+
+    let aid: String = session
+        .db()
+        .conn()
+        .query_row("SELECT id FROM assets WHERE file_name = 'to_trash.png'", [], |r| r.get(0))
+        .unwrap();
+    let res = crate::db::asset_ops::remove_assets(
+        session.db_mut().conn_mut(),
+        std::slice::from_ref(&aid),
+        crate::db::asset_ops::AssetRemoveMode::Permanent,
+    )
+    .unwrap();
+    assert_eq!(res.affected, 1);
+    assert!(res.file_errors.is_empty());
+    assert!(!file.exists(), "原位置文件应已移走");
+
+    let summary = crate::sync::nas_trash::inspect_nas_trash(nas_dir.path()).unwrap();
+    assert_eq!(summary.file_count, 1, "应原子移入 .miaopic-sync/.trash/");
+    assert!(summary.total_bytes > 0);
+
+    let emptied = crate::sync::nas_trash::empty_nas_trash(nas_dir.path()).unwrap();
+    assert_eq!(emptied.removed_files, 1);
+    assert!(emptied.errors.is_empty());
+    assert_eq!(crate::sync::nas_trash::inspect_nas_trash(nas_dir.path()).unwrap().file_count, 0);
+
+    // Watch Inbox 在 NAS 共享库中必须拒绝 index_in_place
+    let inbox_dir = TempDir::new().unwrap();
+    fs::write(inbox_dir.path().join("x.png"), tiny_png_bytes(1, 2, 3)).unwrap();
+    let rule = crate::db::watch_inboxes::create_rule(
+        session.db().conn(),
+        &crate::db::watch_inboxes::WatchInboxUpsert {
+            name: "非法就地索引".into(),
+            watch_path: inbox_dir.path().to_string_lossy().into_owned(),
+            import_mode: "index_in_place".into(),
+            target_folder_id: None,
+            auto_tags: vec![],
+            auto_parse_ai: false,
+            auto_stack_batch: false,
+            enabled: true,
+        },
+    )
+    .unwrap();
+    session.close().unwrap();
+
+    let err = crate::watcher::inbox::scan_rule_now(
+        &db_path,
+        false,
+        &rule.id,
+        std::time::Duration::from_millis(5),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), crate::error::ERR_INVALID_ARGS);
+}

@@ -44,8 +44,13 @@ void SyncController::dispatchSyncJson(FfiFn ffiFn, OkFn&& onOk, ErrFn&& onErr, A
 void SyncController::applyStatusObject(const QJsonObject& obj) {
     m_isManagedLibrary = obj.value(QStringLiteral("isManagedLibrary")).toBool(false);
     m_isNasShared = obj.value(QStringLiteral("isNasShared")).toBool(false);
+    m_libraryKind = obj.value(QStringLiteral("libraryKind"))
+                        .toString(m_isNasShared ? QStringLiteral("nas_shared")
+                                                : (m_isManagedLibrary ? QStringLiteral("managed")
+                                                                      : QStringLiteral("indexed")));
     m_managedRootPath = obj.value(QStringLiteral("managedRootPath")).toString();
     m_nasRootPath = obj.value(QStringLiteral("nasRootPath")).toString();
+    m_nasLibraryId = obj.value(QStringLiteral("nasLibraryId")).toString();
     m_lastSyncedAt = static_cast<qint64>(obj.value(QStringLiteral("lastSyncedAt")).toDouble(0));
     m_trackedDevices = obj.value(QStringLiteral("trackedDevices")).toInt(0);
 
@@ -60,7 +65,7 @@ void SyncController::applyStatusObject(const QJsonObject& obj) {
     if (m_isNasShared && !m_nasRootPath.isEmpty() && !currentDbPath().isEmpty()) {
         recordRecentLibrary(currentDbPath(),
                             m_library != nullptr ? m_library->libraryName() : QString(),
-                            m_nasRootPath, true);
+                            m_nasRootPath, true, m_nasLibraryId);
     }
     updateAutoSyncTimerState();
     emit syncStateChanged();
@@ -129,7 +134,7 @@ void SyncController::initNasSharedRoot(const QString& nasDir, const QString& nam
                 applyStatusObject(obj.value(QStringLiteral("status")).toObject());
             }
             recordRecentLibrary(dbPath, libName, obj.value(QStringLiteral("nasRootPath")).toString(),
-                                true);
+                                true, obj.value(QStringLiteral("libraryId")).toString());
             if (m_library != nullptr) {
                 m_library->refreshSnapshot();
                 m_library->refreshOffline();
@@ -277,6 +282,58 @@ void SyncController::fetchOriginal(const QString& assetId) {
             emit originalFetched(assetId, false, false, QString());
         },
         assetId.toUtf8().constData(), nullptr);
+}
+
+void SyncController::refreshNasTrashStatus() {
+    if (!m_isNasShared || m_engine == nullptr || !m_engine->ready()) {
+        if (m_nasTrashFileCount != 0 || m_nasTrashTotalBytes != 0) {
+            m_nasTrashFileCount = 0;
+            m_nasTrashTotalBytes = 0;
+            emit nasTrashChanged();
+        }
+        return;
+    }
+    dispatchSyncJson(
+        miaopic_nas_trash_status_async,
+        [this](const QJsonObject& obj) {
+            m_nasTrashFileCount = obj.value(QStringLiteral("fileCount")).toInt(0);
+            m_nasTrashTotalBytes =
+                static_cast<qint64>(obj.value(QStringLiteral("totalBytes")).toDouble(0));
+            emit nasTrashChanged();
+        },
+        [](const FfiCallResult&) {});
+}
+
+void SyncController::emptyNasTrash() {
+    if (!m_isNasShared || m_nasTrashBusy) return;
+    if (rejectIfReadOnly(QStringLiteral("当前素材库处于只读模式，禁止清空 NAS 回收隔离区"))) return;
+    m_nasTrashBusy = true;
+    emit nasTrashChanged();
+    dispatchSyncJson(
+        miaopic_nas_trash_empty_async,
+        [this](const QJsonObject& obj) {
+            m_nasTrashBusy = false;
+            const int removed = obj.value(QStringLiteral("removedFiles")).toInt(0);
+            const QJsonArray errs = obj.value(QStringLiteral("errors")).toArray();
+            refreshNasTrashStatus();
+            if (errs.isEmpty()) {
+                showToast(removed > 0
+                              ? QStringLiteral("已清空 NAS 回收隔离区（释放 %1 个文件）").arg(removed)
+                              : QStringLiteral("NAS 回收隔离区已为空"),
+                          QStringLiteral("ok"));
+            } else {
+                showToast(QStringLiteral("已清理 %1 个文件，%2 个文件因占用或权限未删除")
+                              .arg(removed)
+                              .arg(errs.size()),
+                          QStringLiteral("warning"));
+            }
+        },
+        [this](const FfiCallResult& res) {
+            m_nasTrashBusy = false;
+            emit nasTrashChanged();
+            showToast(QStringLiteral("清空 NAS 回收隔离区失败：") + res.message,
+                      QStringLiteral("error"));
+        });
 }
 
 }  // namespace miaopic

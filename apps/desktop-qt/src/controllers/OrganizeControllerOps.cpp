@@ -409,14 +409,22 @@ void OrganizeController::confirmDeleteFolderWithAssets(const QString& folderId) 
                     deletedSubtreeIds.contains(m_libraryCtrl->activeFolderId())) {
                     m_libraryCtrl->selectSection(QStringLiteral("all"));
                 }
+                const bool isNas =
+                    (m_libraryCtrl != nullptr &&
+                     m_libraryCtrl->libraryKind() == QStringLiteral("nas_shared"));
+                const QString trashTarget =
+                    isNas ? QStringLiteral("NAS 回收隔离区") : QStringLiteral("系统回收站");
                 const int shown = trashedFiles > 0 ? trashedFiles : deletedExcl;
                 QString msg =
                     (deletedExcl > 0 && preservedShared > 0)
-                        ? QStringLiteral("已删除文件夹：%1 项独占素材移入系统回收站，%2 项多分组素材已保留")
+                        ? QStringLiteral("已删除文件夹：%1 项独占素材移入%2，%3 项多分组素材已保留")
                               .arg(shown)
+                              .arg(trashTarget)
                               .arg(preservedShared)
                     : (deletedExcl > 0)
-                        ? QStringLiteral("已删除文件夹并将 %1 项独占素材移入系统回收站").arg(shown)
+                        ? QStringLiteral("已删除文件夹并将 %1 项独占素材移入%2")
+                              .arg(shown)
+                              .arg(trashTarget)
                     : (preservedShared > 0)
                         ? QStringLiteral("已删除文件夹，%1 项同时属于其他文件夹的素材已保留")
                               .arg(preservedShared)
@@ -651,19 +659,29 @@ void OrganizeController::removeAssets(const QStringList& assetIds, const QString
         false,
         [this, normMode, assetIds](const QJsonObject& obj) {
             const int affected = obj.value(QStringLiteral("affected")).toInt();
+            const int fileErrs = obj.value(QStringLiteral("fileErrors")).toArray().size();
+            const bool isNas =
+                (m_libraryCtrl != nullptr &&
+                 m_libraryCtrl->libraryKind() == QStringLiteral("nas_shared"));
             if (assetIds.contains(m_activeDetailAssetId) && normMode != QStringLiteral("restore")) {
                 clearAssetDetail();
             }
             const bool isTrash = (normMode == QStringLiteral("trash"));
-            const QString msg =
+            QString msg =
                 isTrash ? QStringLiteral("已移入回收站（%1 项，原文件保留）").arg(affected)
                 : (normMode == QStringLiteral("restore"))
                     ? QStringLiteral("已从回收站恢复 %1 项").arg(affected)
                 : (normMode == QStringLiteral("index_only"))
                     ? QStringLiteral("已从索引永久移除 %1 项（原文件保留）").arg(affected)
+                : isNas
+                    ? QStringLiteral("已将 %1 项原文件移入 NAS 回收隔离区").arg(affected)
                     : QStringLiteral("已彻底删除 %1 项素材及原文件").arg(affected);
+            if (fileErrs > 0) {
+                msg += QStringLiteral("（%1 个文件删除失败，已保留原记录）").arg(fileErrs);
+            }
             completeMutation(QStringLiteral("removeAssets:") + normMode, msg, false, affected,
-                             isTrash ? QStringLiteral("info") : QStringLiteral("ok"));
+                             fileErrs > 0 ? QStringLiteral("error")
+                                          : (isTrash ? QStringLiteral("info") : QStringLiteral("ok")));
         },
         JsonUtil::toCompact(req).constData());
 }

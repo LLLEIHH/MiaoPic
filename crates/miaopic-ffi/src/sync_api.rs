@@ -78,3 +78,19 @@ pub unsafe extern "C" fn miaopic_sync_fetch_original_async(
         Ok(dispatch_blocking_async(handle, request_id, callback, user_data, move || sync_ops::sync_fetch_original_sync(&db, &aid, &req)))
     })
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_nas_trash_status_async(
+    handle: *const MiaoEngineHandle, request_id: u64, db_path: *const c_char,
+    callback: MiaoFfiAsyncCallback, user_data: *mut c_void,
+) -> MiaoFfiResult {
+    dispatch_db(handle, request_id, db_path, callback, user_data, sync_ops::nas_trash_status_sync)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_nas_trash_empty_async(
+    handle: *const MiaoEngineHandle, request_id: u64, db_path: *const c_char,
+    callback: MiaoFfiAsyncCallback, user_data: *mut c_void,
+) -> MiaoFfiResult {
+    dispatch_db(handle, request_id, db_path, callback, user_data, sync_ops::nas_trash_empty_sync)
+}

@@ -9,6 +9,7 @@ pub mod merge;
 pub mod nas_indexed;
 pub mod nas_manifest;
 pub mod nas_scan;
+pub mod nas_trash;
 pub mod oplog;
 pub mod tracker;
 
@@ -28,11 +29,13 @@ use crate::sync::engine::{run_incremental_sync, SyncMode};
 #[derive(Debug, Clone, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncStatusSnapshot {
+    pub library_kind: String,
     pub is_managed_library: bool,
     pub is_nas_shared: bool,
     pub managed_root_id: Option<String>,
     pub managed_root_path: Option<String>,
     pub nas_root_path: Option<String>,
+    pub nas_library_id: Option<String>,
     pub last_synced_at: i64,
     pub tracked_devices: u32,
 }
@@ -73,6 +76,7 @@ pub fn inspect_sync_status(db_path: &Path) -> MiaoResult<SyncStatusSnapshot> {
         return Ok(SyncStatusSnapshot::default());
     }
     pool::with_ro(db_path, |db| {
+        let kind = crate::db::indexed_fs::detect_library_kind(db.conn())?;
         let managed = roots::list(db.conn())?.into_iter().find(|r| r.mode == RootMode::Managed);
         let nas_shared = crate::db::indexed_fs::nas_shared_root(db.conn())?;
         let (last_synced_at, tracked_devices): (i64, u32) = db
@@ -84,12 +88,17 @@ pub fn inspect_sync_status(db_path: &Path) -> MiaoResult<SyncStatusSnapshot> {
             )
             .unwrap_or((0, 0));
 
+        let is_nas = kind == crate::db::indexed_fs::LibraryKind::NasShared && nas_shared.is_some();
+        let is_managed = kind == crate::db::indexed_fs::LibraryKind::Managed && managed.is_some();
+
         Ok(SyncStatusSnapshot {
-            is_managed_library: managed.is_some(),
-            is_nas_shared: nas_shared.is_some(),
+            library_kind: kind.as_str().to_string(),
+            is_managed_library: is_managed,
+            is_nas_shared: is_nas,
             managed_root_id: managed.as_ref().map(|r| r.id.clone()),
             managed_root_path: managed.as_ref().map(|r| r.root_path.clone()),
-            nas_root_path: nas_shared.map(|(r, _)| r.root_path),
+            nas_root_path: nas_shared.as_ref().map(|(r, _)| r.root_path.clone()),
+            nas_library_id: nas_shared.map(|(_, id)| id),
             last_synced_at,
             tracked_devices,
         })

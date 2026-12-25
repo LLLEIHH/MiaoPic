@@ -130,6 +130,10 @@ pub fn record_local_op_watermarks(conn: &Connection, ops: &[OpEntry]) -> MiaoRes
         if let Some((etype, eid, field, is_del)) = op_hlc_slot(&op.kind) {
             if is_del {
                 record_tombstone(conn, etype, &eid, &op.hlc)?;
+            } else if matches!(field.as_str(), "__base" | "__row")
+                && !is_superseded_by_tombstone(conn, etype, &eid, &op.hlc)?
+            {
+                clear_tombstone(conn, etype, &eid)?;
             }
             let _ = claim_field(conn, etype, &eid, &field, &op.hlc)?;
         }
@@ -137,12 +141,30 @@ pub fn record_local_op_watermarks(conn: &Connection, ops: &[OpEntry]) -> MiaoRes
     Ok(())
 }
 
-fn is_tombstoned(conn: &Connection, entity_type: &str, entity_id: &str) -> MiaoResult<bool> {
-    let found: i64 = conn
-        .prepare_cached("SELECT COUNT(*) FROM sync_tombstones WHERE entity_type = ?1 AND entity_id = ?2")?
+fn tombstone_hlc(conn: &Connection, entity_type: &str, entity_id: &str) -> MiaoResult<Option<String>> {
+    Ok(conn
+        .prepare_cached("SELECT deleted_hlc FROM sync_tombstones WHERE entity_type = ?1 AND entity_id = ?2")?
         .query_row(params![entity_type, entity_id], |r| r.get(0))
-        .unwrap_or(0);
-    Ok(found > 0)
+        .optional()?)
+}
+
+/// 因果墓碑判定：仅当存在墓碑且 `incoming_hlc <= deleted_hlc` 时拦截过时操作；
+/// 更新 HLC 的重建（如 NAS 删除后同路径新建文件/目录）允许合法复活。
+fn is_superseded_by_tombstone(
+    conn: &Connection,
+    entity_type: &str,
+    entity_id: &str,
+    incoming_hlc: &str,
+) -> MiaoResult<bool> {
+    Ok(tombstone_hlc(conn, entity_type, entity_id)?.is_some_and(|del_hlc| {
+        HlcTimestamp::compare_canonical(incoming_hlc, &del_hlc) != Ordering::Greater
+    }))
+}
+
+fn clear_tombstone(conn: &Connection, entity_type: &str, entity_id: &str) -> MiaoResult<()> {
+    conn.prepare_cached("DELETE FROM sync_tombstones WHERE entity_type = ?1 AND entity_id = ?2")?
+        .execute(params![entity_type, entity_id])?;
+    Ok(())
 }
 
 fn record_tombstone(conn: &Connection, entity_type: &str, entity_id: &str, hlc: &str) -> MiaoResult<()> {
@@ -279,13 +301,15 @@ fn require_parent(
     }
 }
 
-/// 解析可选外键引用：存在则保留；已删/墓碑则安全降级为 `None`；未到达则返回 `Err(Deferred)`。
+/// 解析可选外键引用：存在则保留；已删/因果墓碑则安全降级为 `None`；未到达则返回 `Err(Deferred)`。
+#[allow(clippy::too_many_arguments)]
 fn resolve_optional_fk(
     conn: &Connection,
     table: EntityTable,
     etype: &str,
     field: &str,
     raw: Option<&str>,
+    incoming_hlc: &str,
     resolve_alias: bool,
     forbid_id: Option<&str>,
 ) -> MiaoResult<Result<Option<String>, ApplyOutcome>> {
@@ -298,7 +322,9 @@ fn resolve_optional_fk(
     }
     if row_exists(conn, table, &pid)? {
         Ok(Ok(Some(pid)))
-    } else if is_tombstoned(conn, etype, &pid)? || has_entity_hlc(conn, etype, &pid, field)? {
+    } else if is_superseded_by_tombstone(conn, etype, &pid, incoming_hlc)?
+        || has_entity_hlc(conn, etype, &pid, field)?
+    {
         Ok(Ok(None))
     } else {
         Ok(Err(ApplyOutcome::Deferred))
@@ -537,7 +563,9 @@ pub fn apply_op_outcome(
         } => {
             super::validate_safe_rel_path(rel_path)?;
             let target_id = resolve_canonical_id(conn, "asset", id)?;
-            if is_tombstoned(conn, "asset", &target_id)? || is_tombstoned(conn, "asset", id)? {
+            if is_superseded_by_tombstone(conn, "asset", &target_id, &op.hlc)?
+                || is_superseded_by_tombstone(conn, "asset", id, &op.hlc)?
+            {
                 return Ok(ApplyOutcome::Skipped);
             }
             if !can_claim_field(conn, "asset", &target_id, "__base", &op.hlc)? {
@@ -552,7 +580,34 @@ pub fn apply_op_outcome(
             };
 
             if row_exists(conn, EntityTable::Assets, &target_id)? {
+                // 防止远端改名/搬迁/路径互换时撞上其他行的 UNIQUE(root_id, rel_path) 导致批次同步永久卡死
+                let conflict: Option<(String, String)> = conn
+                    .query_row(
+                        "SELECT id, file_hash FROM assets WHERE root_id = ?1 AND rel_path = ?2 AND id != ?3",
+                        params![managed_root_id, rel_path, &target_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((other_id, other_hash)) = conflict {
+                    let other_unsynced = !has_entity_hlc(conn, "asset", &other_id, "__base")?;
+                    let same_content_newer = other_hash == *file_hash
+                        && can_claim_field(conn, "asset", &other_id, "__base", &op.hlc)?;
+                    if other_unsynced || same_content_newer {
+                        merge_asset_relations_into_existing(conn, &other_id, &target_id)?;
+                        record_id_alias(conn, "asset", &other_id, &target_id)?;
+                    } else {
+                        // 不同内容文件（如双文件互换路径）：先让出目标路径，等待对方后续 Upsert/Delete 收敛
+                        conn.execute(
+                            "UPDATE assets SET rel_path = ?2, updated_at = ?3 WHERE id = ?1",
+                            params![&other_id, format!("__sync_parked__{other_id}"), ts],
+                        )?;
+                    }
+                }
                 update_asset_base(conn, &target_id, &base, ts, &op.hlc)?;
+                clear_tombstone(conn, "asset", &target_id)?;
+                if id != &target_id {
+                    clear_tombstone(conn, "asset", id)?;
+                }
                 write_claim_field(conn, "asset", &target_id, "__base", &op.hlc)?;
                 refresh_asset_fts(conn, &target_id)?;
                 return Ok(ApplyOutcome::Applied);
@@ -577,6 +632,7 @@ pub fn apply_op_outcome(
                     };
                     migrate_asset_by_path(conn, managed_root_id, &old_id, &target_id, &base, ts, winning_hlc)?;
                     record_id_alias(conn, "asset", &old_id, &target_id)?;
+                    clear_tombstone(conn, "asset", &target_id)?;
                     write_claim_field(conn, "asset", &target_id, "__base", winning_hlc)?;
                     refresh_asset_fts(conn, &target_id)?;
                 } else {
@@ -585,6 +641,7 @@ pub fn apply_op_outcome(
                         return Ok(ApplyOutcome::Skipped);
                     }
                     update_asset_base(conn, &old_id, &base, ts, &op.hlc)?;
+                    clear_tombstone(conn, "asset", &old_id)?;
                     write_claim_field(conn, "asset", &old_id, "__base", &op.hlc)?;
                     refresh_asset_fts(conn, &old_id)?;
                 }
@@ -604,6 +661,10 @@ pub fn apply_op_outcome(
                 natural_width, natural_height, aspect_ratio, color_mode, bit_depth,
                 icc_profile, hdr_type, imported_at, mtime_ms, ts, op.hlc,
             ])?;
+            clear_tombstone(conn, "asset", &target_id)?;
+            if id != &target_id {
+                clear_tombstone(conn, "asset", id)?;
+            }
             write_claim_field(conn, "asset", &target_id, "__base", &op.hlc)?;
             refresh_asset_fts(conn, &target_id)?;
             Ok(ApplyOutcome::Applied)
@@ -611,7 +672,9 @@ pub fn apply_op_outcome(
 
         OpKind::AssetDelete { id } => {
             let target_id = resolve_canonical_id(conn, "asset", id)?;
-            if is_tombstoned(conn, "asset", &target_id)? {
+            if is_superseded_by_tombstone(conn, "asset", &target_id, &op.hlc)?
+                || !can_claim_field(conn, "asset", &target_id, "__base", &op.hlc)?
+            {
                 return Ok(ApplyOutcome::Skipped);
             }
             let _ = crate::db::fts::delete_row(conn, &target_id);
@@ -623,7 +686,7 @@ pub fn apply_op_outcome(
         OpKind::AssetSetField { asset_id, change } => {
             let target_id = resolve_canonical_id(conn, "asset", asset_id)?;
             let field_key = asset_field_key(change);
-            if is_tombstoned(conn, "asset", &target_id)?
+            if is_superseded_by_tombstone(conn, "asset", &target_id, &op.hlc)?
                 || !can_claim_field(conn, "asset", &target_id, field_key, &op.hlc)?
             {
                 return Ok(ApplyOutcome::Skipped);
@@ -662,7 +725,7 @@ pub fn apply_op_outcome(
             let norm = tag_name.trim().to_lowercase();
             let field_key = format!("tag:{norm}");
             if norm.is_empty()
-                || is_tombstoned(conn, "asset", &target_id)?
+                || is_superseded_by_tombstone(conn, "asset", &target_id, &op.hlc)?
                 || !can_claim_field(conn, "asset", &target_id, &field_key, &op.hlc)?
             {
                 return Ok(ApplyOutcome::Skipped);
@@ -685,14 +748,14 @@ pub fn apply_op_outcome(
 
         OpKind::FolderUpsert { id, parent_id, name, path, sort_order, color, icon } => {
             let target_id = resolve_canonical_id(conn, "folder", id)?;
-            if is_tombstoned(conn, "folder", &target_id)?
-                || is_tombstoned(conn, "folder", id)?
+            if is_superseded_by_tombstone(conn, "folder", &target_id, &op.hlc)?
+                || is_superseded_by_tombstone(conn, "folder", id, &op.hlc)?
                 || !can_claim_field(conn, "folder", &target_id, "__row", &op.hlc)?
             {
                 return Ok(ApplyOutcome::Skipped);
             }
             let mut effective_parent = match resolve_optional_fk(
-                conn, EntityTable::Folders, "folder", "__row", parent_id.as_deref(), true, Some(&target_id),
+                conn, EntityTable::Folders, "folder", "__row", parent_id.as_deref(), &op.hlc, true, Some(&target_id),
             )? {
                 Ok(p) => p,
                 Err(out) => return Ok(out),
@@ -710,13 +773,28 @@ pub fn apply_op_outcome(
                 path,
             )?;
 
+            // 先按物化 path 查重，再对尚未落库的新文件夹按同级逻辑同名 (parent_id, lower(name)) 去重合流
+            let target_exists = row_exists(conn, EntityTable::Folders, &target_id)?;
             let dup_by_path: Option<(String, String)> = conn
                 .query_row(
                     "SELECT id, path FROM folders WHERE path = ?1 AND id != ?2",
                     params![&effective_path, &target_id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
-                .optional()?;
+                .optional()?
+                .or_else(|| {
+                    if target_exists {
+                        return None;
+                    }
+                    conn.query_row(
+                        "SELECT id, path FROM folders WHERE parent_id IS ?1 AND lower(name) = lower(?2) AND id != ?3 LIMIT 1",
+                        params![effective_parent.as_deref(), name, &target_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                });
             if let Some((old_id, old_path)) = dup_by_path {
                 if should_migrate_dup(conn, "folder", "__row", &old_id, &target_id)? {
                     if let Some(ref pid) = effective_parent {
@@ -751,6 +829,7 @@ pub fn apply_op_outcome(
                     conn.execute("DELETE FROM folders WHERE id = ?1", params![&old_id])?;
                     rewrite_descendant_folder_paths(conn, &target_id, Some(&old_path), &effective_path, ts)?;
                     record_id_alias(conn, "folder", &old_id, &target_id)?;
+                    clear_tombstone(conn, "folder", &target_id)?;
                     write_claim_field(conn, "folder", &target_id, "__row", &op.hlc)?;
                 } else {
                     record_id_alias(conn, "folder", &target_id, &old_id)?;
@@ -777,6 +856,7 @@ pub fn apply_op_outcome(
                     if new_old_path != old_path {
                         rewrite_descendant_folder_paths(conn, &old_id, Some(&old_path), &new_old_path, ts)?;
                     }
+                    clear_tombstone(conn, "folder", &old_id)?;
                     write_claim_field(conn, "folder", &old_id, "__row", &op.hlc)?;
                 }
                 return Ok(ApplyOutcome::Applied);
@@ -789,13 +869,19 @@ pub fn apply_op_outcome(
             if prev_path.as_deref() != Some(effective_path.as_str()) {
                 rewrite_descendant_folder_paths(conn, &target_id, prev_path.as_deref(), &effective_path, ts)?;
             }
+            clear_tombstone(conn, "folder", &target_id)?;
+            if id != &target_id {
+                clear_tombstone(conn, "folder", id)?;
+            }
             write_claim_field(conn, "folder", &target_id, "__row", &op.hlc)?;
             Ok(ApplyOutcome::Applied)
         }
 
         OpKind::FolderDelete { id } => {
             let target_id = resolve_canonical_id(conn, "folder", id)?;
-            if is_tombstoned(conn, "folder", &target_id)? {
+            if is_superseded_by_tombstone(conn, "folder", &target_id, &op.hlc)?
+                || !can_claim_field(conn, "folder", &target_id, "__row", &op.hlc)?
+            {
                 return Ok(ApplyOutcome::Skipped);
             }
             conn.execute("DELETE FROM folders WHERE id = ?1", params![&target_id])?;
@@ -806,8 +892,8 @@ pub fn apply_op_outcome(
             let target_asset = resolve_canonical_id(conn, "asset", asset_id)?;
             let target_folder = resolve_canonical_id(conn, "folder", folder_id)?;
             let field_key = format!("folder:{target_folder}");
-            if is_tombstoned(conn, "asset", &target_asset)?
-                || is_tombstoned(conn, "folder", &target_folder)?
+            if is_superseded_by_tombstone(conn, "asset", &target_asset, &op.hlc)?
+                || is_superseded_by_tombstone(conn, "folder", &target_folder, &op.hlc)?
                 || !can_claim_field(conn, "asset", &target_asset, &field_key, &op.hlc)?
             {
                 return Ok(ApplyOutcome::Skipped);
@@ -832,11 +918,13 @@ pub fn apply_op_outcome(
         }
 
         OpKind::BoardUpsert { id, name, folder_id, viewport_x, viewport_y, viewport_zoom, bg_style } => {
-            if is_tombstoned(conn, "board", id)? || !can_claim_field(conn, "board", id, "__row", &op.hlc)? {
+            if is_superseded_by_tombstone(conn, "board", id, &op.hlc)?
+                || !can_claim_field(conn, "board", id, "__row", &op.hlc)?
+            {
                 return Ok(ApplyOutcome::Skipped);
             }
             let effective_folder = match resolve_optional_fk(
-                conn, EntityTable::Folders, "folder", "__row", folder_id.as_deref(), true, None,
+                conn, EntityTable::Folders, "folder", "__row", folder_id.as_deref(), &op.hlc, true, None,
             )? {
                 Ok(f) => f,
                 Err(out) => return Ok(out),
@@ -851,12 +939,15 @@ pub fn apply_op_outcome(
                    updated_at = excluded.updated_at, hlc_ts = excluded.hlc_ts",
             )?
             .execute(params![id, name, effective_folder.as_deref(), viewport_x, viewport_y, viewport_zoom, bg_style, ts, op.hlc])?;
+            clear_tombstone(conn, "board", id)?;
             write_claim_field(conn, "board", id, "__row", &op.hlc)?;
             Ok(ApplyOutcome::Applied)
         }
 
         OpKind::BoardDelete { id } => {
-            if is_tombstoned(conn, "board", id)? {
+            if is_superseded_by_tombstone(conn, "board", id, &op.hlc)?
+                || !can_claim_field(conn, "board", id, "__row", &op.hlc)?
+            {
                 return Ok(ApplyOutcome::Skipped);
             }
             let _ = crate::board::fts::delete_board_fts(conn, id);
@@ -867,8 +958,8 @@ pub fn apply_op_outcome(
         OpKind::BoardNodeUpsert {
             id, board_id, parent_id, node_type, asset_id, x, y, width, height, rotation, z_index, props_json,
         } => {
-            if is_tombstoned(conn, "board_node", id)?
-                || is_tombstoned(conn, "board", board_id)?
+            if is_superseded_by_tombstone(conn, "board_node", id, &op.hlc)?
+                || is_superseded_by_tombstone(conn, "board", board_id, &op.hlc)?
                 || !can_claim_field(conn, "board_node", id, "__row", &op.hlc)?
             {
                 return Ok(ApplyOutcome::Skipped);
@@ -877,14 +968,14 @@ pub fn apply_op_outcome(
                 return Ok(out);
             }
             let effective_parent = match resolve_optional_fk(
-                conn, EntityTable::BoardNodes, "board_node", "__row", parent_id.as_deref(), false, None,
+                conn, EntityTable::BoardNodes, "board_node", "__row", parent_id.as_deref(), &op.hlc, false, None,
             )? {
                 Ok(Some(pid)) => crate::board::patch::validate_parent(conn, board_id, id, &pid).ok().map(|()| pid),
                 Ok(None) => None,
                 Err(out) => return Ok(out),
             };
             let effective_asset = match resolve_optional_fk(
-                conn, EntityTable::Assets, "asset", "__base", asset_id.as_deref(), true, None,
+                conn, EntityTable::Assets, "asset", "__base", asset_id.as_deref(), &op.hlc, true, None,
             )? {
                 Ok(a) => a,
                 Err(out) => return Ok(out),
@@ -904,13 +995,16 @@ pub fn apply_op_outcome(
                 id, board_id, effective_parent.as_deref(), node_type, effective_asset.as_deref(),
                 x, y, width, height, rotation, z_index, props_json, ts, op.hlc,
             ])?;
+            clear_tombstone(conn, "board_node", id)?;
             write_claim_field(conn, "board_node", id, "__row", &op.hlc)?;
             crate::board::fts::sync_node_fts(conn, board_id, id, parsed_type, props_json)?;
             Ok(ApplyOutcome::Applied)
         }
 
         OpKind::BoardNodeDelete { board_id, node_id } => {
-            if is_tombstoned(conn, "board_node", node_id)? {
+            if is_superseded_by_tombstone(conn, "board_node", node_id, &op.hlc)?
+                || !can_claim_field(conn, "board_node", node_id, "__row", &op.hlc)?
+            {
                 return Ok(ApplyOutcome::Skipped);
             }
             crate::board::fts::delete_node_fts_in_board(conn, board_id, node_id)?;
@@ -920,8 +1014,8 @@ pub fn apply_op_outcome(
 
         OpKind::AnnotationUpsert { id, asset_id, x_norm, y_norm, content, color } => {
             let target_asset = resolve_canonical_id(conn, "asset", asset_id)?;
-            if is_tombstoned(conn, "annotation", id)?
-                || is_tombstoned(conn, "asset", &target_asset)?
+            if is_superseded_by_tombstone(conn, "annotation", id, &op.hlc)?
+                || is_superseded_by_tombstone(conn, "asset", &target_asset, &op.hlc)?
                 || !can_claim_field(conn, "annotation", id, "__row", &op.hlc)?
             {
                 return Ok(ApplyOutcome::Skipped);
@@ -939,12 +1033,15 @@ pub fn apply_op_outcome(
                    content = excluded.content, color = excluded.color, updated_at = excluded.updated_at",
             )?
             .execute(params![id, &target_asset, x, y, content, color, ts])?;
+            clear_tombstone(conn, "annotation", id)?;
             write_claim_field(conn, "annotation", id, "__row", &op.hlc)?;
             Ok(ApplyOutcome::Applied)
         }
 
         OpKind::AnnotationDelete { id, .. } => {
-            if is_tombstoned(conn, "annotation", id)? {
+            if is_superseded_by_tombstone(conn, "annotation", id, &op.hlc)?
+                || !can_claim_field(conn, "annotation", id, "__row", &op.hlc)?
+            {
                 return Ok(ApplyOutcome::Skipped);
             }
             conn.execute("DELETE FROM asset_annotations WHERE id = ?1", params![id])?;
@@ -954,7 +1051,7 @@ pub fn apply_op_outcome(
         OpKind::PluginMetaSet { asset_id, plugin_id, meta_key, present, meta_value, num_value } => {
             let target_asset = resolve_canonical_id(conn, "asset", asset_id)?;
             let field_key = format!("{plugin_id}\x1f{meta_key}");
-            if is_tombstoned(conn, "asset", &target_asset)?
+            if is_superseded_by_tombstone(conn, "asset", &target_asset, &op.hlc)?
                 || !can_claim_field(conn, "plugin_meta", &target_asset, &field_key, &op.hlc)?
             {
                 return Ok(ApplyOutcome::Skipped);
@@ -981,6 +1078,61 @@ pub fn apply_op_outcome(
         }
     }
 }
+
+/// 将冲突行 `old_id` 的全部关联子表合并到已存在的 `target_id` 后安全删除 `old_id`。
+fn merge_asset_relations_into_existing(
+    conn: &Connection,
+    old_id: &str,
+    target_id: &str,
+) -> MiaoResult<()> {
+    conn.execute(
+        "UPDATE assets SET rel_path = ?2 WHERE id = ?1",
+        params![old_id, format!("__merge_tmp__{old_id}")],
+    )?;
+    for sql in ASSET_RELATION_MIGRATION_SQLS {
+        conn.execute(sql, params![target_id, old_id])?;
+    }
+    crate::db::fts::delete_row(conn, old_id)?;
+    conn.execute("DELETE FROM assets WHERE id = ?1", params![old_id])?;
+    crate::color::index::invalidate_conn(conn);
+    crate::vector::index::invalidate_conn(conn);
+    Ok(())
+}
+
+const ASSET_RELATION_MIGRATION_SQLS: &[&str] = &[
+    "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id, added_at) SELECT ?1, tag_id, added_at FROM asset_tags WHERE asset_id = ?2",
+    "INSERT OR IGNORE INTO asset_folders (asset_id, folder_id, added_at) SELECT ?1, folder_id, added_at FROM asset_folders WHERE asset_id = ?2",
+    "INSERT OR IGNORE INTO asset_colors (asset_id, rank, hex, lab_l, lab_a, lab_b, ratio) SELECT ?1, rank, hex, lab_l, lab_a, lab_b, ratio FROM asset_colors WHERE asset_id = ?2",
+    "UPDATE asset_annotations SET asset_id = ?1 WHERE asset_id = ?2",
+    "INSERT OR IGNORE INTO plugin_asset_meta (asset_id, plugin_id, meta_key, meta_value, num_value, updated_at) SELECT ?1, plugin_id, meta_key, meta_value, num_value, updated_at FROM plugin_asset_meta WHERE asset_id = ?2",
+    "UPDATE board_nodes SET asset_id = ?1 WHERE asset_id = ?2",
+    "INSERT OR IGNORE INTO asset_lineage (child_asset_id, parent_asset_id, relation_type, provider, model, workflow_id, prompt, params_json, created_at)
+     SELECT ?1, parent_asset_id, relation_type, provider, model, workflow_id, prompt, params_json, created_at
+     FROM asset_lineage WHERE child_asset_id = ?2 AND parent_asset_id != ?1",
+    "INSERT OR IGNORE INTO asset_lineage (child_asset_id, parent_asset_id, relation_type, provider, model, workflow_id, prompt, params_json, created_at)
+     SELECT child_asset_id, ?1, relation_type, provider, model, workflow_id, prompt, params_json, created_at
+     FROM asset_lineage WHERE parent_asset_id = ?2 AND child_asset_id != ?1",
+    "INSERT OR IGNORE INTO asset_embeddings (asset_id, model_key, dimensions, source_hash, vector_blob, updated_at)
+     SELECT ?1, model_key, dimensions, source_hash, vector_blob, updated_at FROM asset_embeddings WHERE asset_id = ?2",
+    "INSERT OR IGNORE INTO asset_ai_metadata (asset_id, generator, positive_prompt, negative_prompt, seed, sampler, steps, cfg_scale, base_model, loras_json, raw_workflow_json, provenance_type, c2pa_json, ocr_text, sharpness_score, scheduler, clip_skip, vae, model_hash, extra_params_json, parsed_hash, parser_version, updated_at)
+     SELECT ?1, generator, positive_prompt, negative_prompt, seed, sampler, steps, cfg_scale, base_model, loras_json, raw_workflow_json, provenance_type, c2pa_json, ocr_text, sharpness_score, scheduler, clip_skip, vae, model_hash, extra_params_json, parsed_hash, parser_version, updated_at
+     FROM asset_ai_metadata WHERE asset_id = ?2",
+    "INSERT OR IGNORE INTO asset_exif_metadata (asset_id, make, model, lens_make, lens_model, software, date_time_original, exposure_time_s, exposure_label, f_number, iso, focal_length_mm, focal_length_35mm, exposure_bias_ev, metering_mode, exposure_program, white_balance, flash, color_space, orientation, artist, copyright, gps_lat, gps_lon, gps_alt, raw_exif_json, parsed_hash, parser_version, updated_at)
+     SELECT ?1, make, model, lens_make, lens_model, software, date_time_original, exposure_time_s, exposure_label, f_number, iso, focal_length_mm, focal_length_35mm, exposure_bias_ev, metering_mode, exposure_program, white_balance, flash, color_space, orientation, artist, copyright, gps_lat, gps_lon, gps_alt, raw_exif_json, parsed_hash, parser_version, updated_at
+     FROM asset_exif_metadata WHERE asset_id = ?2",
+    "INSERT OR IGNORE INTO asset_loras (asset_id, lora_name, weight) SELECT ?1, lora_name, weight FROM asset_loras WHERE asset_id = ?2",
+    "UPDATE asset_stacks SET cover_asset_id = ?1 WHERE cover_asset_id = ?2",
+    "INSERT OR IGNORE INTO asset_stack_items (stack_id, asset_id, sort_order, added_at) SELECT stack_id, ?1, sort_order, added_at FROM asset_stack_items WHERE asset_id = ?2",
+    "INSERT OR IGNORE INTO asset_embeddings_v2 (asset_id, track, model_key, dimensions, quant, source_hash, vector_blob, updated_at)
+     SELECT ?1, track, model_key, dimensions, quant, source_hash, vector_blob, updated_at FROM asset_embeddings_v2 WHERE asset_id = ?2",
+    "INSERT OR IGNORE INTO reference_pack_items (pack_id, asset_id, role, weight, sort_order, added_at)
+     SELECT pack_id, ?1, role, weight, sort_order, added_at FROM reference_pack_items WHERE asset_id = ?2",
+    "INSERT INTO sync_field_hlc (entity_type, entity_id, field_name, hlc_ts)
+     SELECT entity_type, ?1, field_name, hlc_ts FROM sync_field_hlc
+     WHERE entity_type IN ('asset', 'plugin_meta') AND entity_id = ?2 AND field_name != '__base'
+     ON CONFLICT(entity_type, entity_id, field_name) DO UPDATE SET
+       hlc_ts = CASE WHEN excluded.hlc_ts > sync_field_hlc.hlc_ts THEN excluded.hlc_ts ELSE sync_field_hlc.hlc_ts END",
+];
 
 /// 同路径冲突无损迁移：保留 `old_id` 全部业务字段、子表与字段级 HLC 水位至 `new_id`，再清理 `old_id`。
 fn migrate_asset_by_path(
@@ -1020,41 +1172,7 @@ fn migrate_asset_by_path(
         ],
     )?;
 
-    for sql in [
-        "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id, added_at) SELECT ?1, tag_id, added_at FROM asset_tags WHERE asset_id = ?2",
-        "INSERT OR IGNORE INTO asset_folders (asset_id, folder_id, added_at) SELECT ?1, folder_id, added_at FROM asset_folders WHERE asset_id = ?2",
-        "INSERT OR IGNORE INTO asset_colors (asset_id, rank, hex, lab_l, lab_a, lab_b, ratio) SELECT ?1, rank, hex, lab_l, lab_a, lab_b, ratio FROM asset_colors WHERE asset_id = ?2",
-        "UPDATE asset_annotations SET asset_id = ?1 WHERE asset_id = ?2",
-        "INSERT OR IGNORE INTO plugin_asset_meta (asset_id, plugin_id, meta_key, meta_value, num_value, updated_at) SELECT ?1, plugin_id, meta_key, meta_value, num_value, updated_at FROM plugin_asset_meta WHERE asset_id = ?2",
-        "UPDATE board_nodes SET asset_id = ?1 WHERE asset_id = ?2",
-        // 迁移 v9–v15 全部关联子表，防止后续 DELETE FROM assets 触发 ON DELETE CASCADE 抹除 AI 元数据/向量/叠放/血缘/参考包项
-        "INSERT OR IGNORE INTO asset_lineage (child_asset_id, parent_asset_id, relation_type, provider, model, workflow_id, prompt, params_json, created_at)
-         SELECT ?1, parent_asset_id, relation_type, provider, model, workflow_id, prompt, params_json, created_at
-         FROM asset_lineage WHERE child_asset_id = ?2 AND parent_asset_id != ?1",
-        "INSERT OR IGNORE INTO asset_lineage (child_asset_id, parent_asset_id, relation_type, provider, model, workflow_id, prompt, params_json, created_at)
-         SELECT child_asset_id, ?1, relation_type, provider, model, workflow_id, prompt, params_json, created_at
-         FROM asset_lineage WHERE parent_asset_id = ?2 AND child_asset_id != ?1",
-        "INSERT OR IGNORE INTO asset_embeddings (asset_id, model_key, dimensions, source_hash, vector_blob, updated_at)
-         SELECT ?1, model_key, dimensions, source_hash, vector_blob, updated_at FROM asset_embeddings WHERE asset_id = ?2",
-        "INSERT OR IGNORE INTO asset_ai_metadata (asset_id, generator, positive_prompt, negative_prompt, seed, sampler, steps, cfg_scale, base_model, loras_json, raw_workflow_json, provenance_type, c2pa_json, ocr_text, sharpness_score, scheduler, clip_skip, vae, model_hash, extra_params_json, parsed_hash, parser_version, updated_at)
-         SELECT ?1, generator, positive_prompt, negative_prompt, seed, sampler, steps, cfg_scale, base_model, loras_json, raw_workflow_json, provenance_type, c2pa_json, ocr_text, sharpness_score, scheduler, clip_skip, vae, model_hash, extra_params_json, parsed_hash, parser_version, updated_at
-         FROM asset_ai_metadata WHERE asset_id = ?2",
-        "INSERT OR IGNORE INTO asset_exif_metadata (asset_id, make, model, lens_make, lens_model, software, date_time_original, exposure_time_s, exposure_label, f_number, iso, focal_length_mm, focal_length_35mm, exposure_bias_ev, metering_mode, exposure_program, white_balance, flash, color_space, orientation, artist, copyright, gps_lat, gps_lon, gps_alt, raw_exif_json, parsed_hash, parser_version, updated_at)
-         SELECT ?1, make, model, lens_make, lens_model, software, date_time_original, exposure_time_s, exposure_label, f_number, iso, focal_length_mm, focal_length_35mm, exposure_bias_ev, metering_mode, exposure_program, white_balance, flash, color_space, orientation, artist, copyright, gps_lat, gps_lon, gps_alt, raw_exif_json, parsed_hash, parser_version, updated_at
-         FROM asset_exif_metadata WHERE asset_id = ?2",
-        "INSERT OR IGNORE INTO asset_loras (asset_id, lora_name, weight) SELECT ?1, lora_name, weight FROM asset_loras WHERE asset_id = ?2",
-        "UPDATE asset_stacks SET cover_asset_id = ?1 WHERE cover_asset_id = ?2",
-        "INSERT OR IGNORE INTO asset_stack_items (stack_id, asset_id, sort_order, added_at) SELECT stack_id, ?1, sort_order, added_at FROM asset_stack_items WHERE asset_id = ?2",
-        "INSERT OR IGNORE INTO asset_embeddings_v2 (asset_id, track, model_key, dimensions, quant, source_hash, vector_blob, updated_at)
-         SELECT ?1, track, model_key, dimensions, quant, source_hash, vector_blob, updated_at FROM asset_embeddings_v2 WHERE asset_id = ?2",
-        "INSERT OR IGNORE INTO reference_pack_items (pack_id, asset_id, role, weight, sort_order, added_at)
-         SELECT pack_id, ?1, role, weight, sort_order, added_at FROM reference_pack_items WHERE asset_id = ?2",
-        "INSERT INTO sync_field_hlc (entity_type, entity_id, field_name, hlc_ts)
-         SELECT entity_type, ?1, field_name, hlc_ts FROM sync_field_hlc
-         WHERE entity_type IN ('asset', 'plugin_meta') AND entity_id = ?2 AND field_name != '__base'
-         ON CONFLICT(entity_type, entity_id, field_name) DO UPDATE SET
-           hlc_ts = CASE WHEN excluded.hlc_ts > sync_field_hlc.hlc_ts THEN excluded.hlc_ts ELSE sync_field_hlc.hlc_ts END",
-    ] {
+    for sql in ASSET_RELATION_MIGRATION_SQLS {
         conn.execute(sql, params![new_id, old_id])?;
     }
 

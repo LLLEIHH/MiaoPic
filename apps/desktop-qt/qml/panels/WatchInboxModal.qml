@@ -35,6 +35,15 @@ MModal {
         return "拷贝入库"
     }
 
+    readonly property bool allowIndexInPlace: LibraryController.libraryKind === "indexed"
+
+    onOpenChanged: {
+        if (open && !allowIndexInPlace && newMode === "index_in_place") newMode = "copy"
+    }
+    onAllowIndexInPlaceChanged: {
+        if (!allowIndexInPlace && newMode === "index_in_place") newMode = "copy"
+    }
+
     Component.onCompleted: AiMcpController.refreshWatchInboxes()
 
     FolderDialog {
@@ -97,11 +106,16 @@ MModal {
                     Layout.fillWidth: true
                     spacing: 8
                     MOptionChipsRow {
-                        model: [
-                            { id: "copy", label: "拷贝入库" },
-                            { id: "move", label: "移动入库" },
-                            { id: "index_in_place", label: "就地索引" }
-                        ]
+                        model: root.allowIndexInPlace
+                            ? [
+                                { id: "copy", label: "拷贝入库" },
+                                { id: "move", label: "移动入库" },
+                                { id: "index_in_place", label: "就地索引" }
+                              ]
+                            : [
+                                { id: "copy", label: "拷贝入库" },
+                                { id: "move", label: "移动入库" }
+                              ]
                         currentValue: root.newMode
                         onSelected: (v) => root.newMode = String(v)
                     }

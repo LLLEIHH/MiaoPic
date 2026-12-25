@@ -353,6 +353,7 @@ struct LibraryController::ParsedSnapshotData {
     bool metaIncluded = true;
     QString libraryName;
     QString libraryMode;
+    QString libraryKind;
     int countAll = 0;
     int countOrphans = 0;
     int countUntagged = 0;
@@ -428,10 +429,14 @@ std::shared_ptr<LibraryController::ParsedSnapshotData> LibraryController::parseS
                 infoObj.value(QStringLiteral("name")).toString(QStringLiteral("MiaoPic 素材库"));
             out->libraryMode =
                 infoObj.value(QStringLiteral("mode")).toString(QStringLiteral("managed"));
+            out->libraryKind =
+                infoObj.value(QStringLiteral("libraryKind")).toString(out->libraryMode);
         } else {
             const QString dirName = QFileInfo(currentDbPath).dir().dirName();
             out->libraryName = dirName.isEmpty() ? QStringLiteral("新建素材库") : dirName;
             out->libraryMode = QStringLiteral("managed");
+            // 尚无 library_roots 的全新空库保持 libraryKind 为空，待首次建根或导入锁定模式
+            out->libraryKind.clear();
         }
         const QJsonObject countsObj = obj.value(QStringLiteral("counts")).toObject();
         out->countAll = countsObj.value(QStringLiteral("all")).toInt();
@@ -957,12 +962,14 @@ void LibraryController::applyParsedSnapshot(std::shared_ptr<ParsedSnapshotData> 
     const bool metaIncluded = parsed->metaIncluded;
     const QString prevName = m_libraryName;
     const QString prevMode = m_libraryMode;
+    const QString prevKind = m_libraryKind;
 
     if (metaIncluded) {
         m_metaLoaded = true;
         m_metaPending = false;
         m_libraryName = std::move(parsed->libraryName);
         m_libraryMode = std::move(parsed->libraryMode);
+        m_libraryKind = std::move(parsed->libraryKind);
         m_countAll = parsed->countAll;
         m_countOrphans = parsed->countOrphans;
         m_countUntagged = parsed->countUntagged;
@@ -1018,7 +1025,9 @@ void LibraryController::applyParsedSnapshot(std::shared_ptr<ParsedSnapshotData> 
         rebuildLayoutFromAssets();
     }
 
-    if (m_libraryName != prevName || m_libraryMode != prevMode) emit libraryStateChanged();
+    if (m_libraryName != prevName || m_libraryMode != prevMode || m_libraryKind != prevKind) {
+        emit libraryStateChanged();
+    }
     if (metaIncluded) emit recentFoldersChanged();
     emit snapshotChanged();
 

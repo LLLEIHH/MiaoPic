@@ -8,11 +8,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::db::indexed_fs::{
-    normalize_path_key, LIB_KV_NAS_LIBRARY_ID, LIB_KV_PLUGIN_ID, LIB_KV_PRIMARY_INDEXED_ROOT,
+    nas_shared_root, normalize_path_key, persist_library_kind, LibraryKind, LIB_KV_NAS_LIBRARY_ID,
+    LIB_KV_PLUGIN_ID,
 };
 use crate::db::plugin_store;
 use crate::db::pool;
 use crate::db::roots::{self, NewLibraryRoot, RootMode};
+use crate::db::util::replace_file_atomic;
 use crate::error::{MiaoError, MiaoResult};
 use crate::sync::merge;
 
@@ -114,7 +116,7 @@ pub fn ensure_nas_manifest(nas_dir: &Path, name_hint: Option<&str>) -> MiaoResul
             if fs::metadata(&manifest_path).is_ok_and(|m| m.len() == 0)
                 || read_valid_manifest(&manifest_path).is_none()
             {
-                if fs::rename(&tmp_path, &manifest_path).is_ok() {
+                if replace_file_atomic(&tmp_path, &manifest_path).is_ok() {
                     return Ok(manifest);
                 }
             }
@@ -124,18 +126,48 @@ pub fn ensure_nas_manifest(nas_dir: &Path, name_hint: Option<&str>) -> MiaoResul
                 .map_err(|err| MiaoError::Unknown(format!("读取 NAS 清单失败: {err}")))
         }
         Err(_) => {
-            // 部分 SMB/NFS 文件系统不支持 hard_link，退回 create_new / 原子替换
+            // 部分 SMB/NFS 文件系统不支持 hard_link：改用 create_new 排他建文件 + 冲突重读兜底
             if let Some(existing) = read_valid_manifest(&manifest_path) {
                 let _ = fs::remove_file(&tmp_path);
                 return Ok(existing);
             }
-            fs::rename(&tmp_path, &manifest_path)?;
-            Ok(manifest)
+            match fs::OpenOptions::new().write(true).create_new(true).open(&manifest_path) {
+                Ok(mut f) => {
+                    let wr = f.write_all(body.as_bytes()).and_then(|()| f.sync_all());
+                    drop(f);
+                    let _ = fs::remove_file(&tmp_path);
+                    wr?;
+                    Ok(manifest)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    for _ in 0..5 {
+                        if let Some(existing) = read_valid_manifest(&manifest_path) {
+                            let _ = fs::remove_file(&tmp_path);
+                            return Ok(existing);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(30));
+                    }
+                    if replace_file_atomic(&tmp_path, &manifest_path).is_ok() {
+                        return Ok(manifest);
+                    }
+                    let _ = fs::remove_file(&tmp_path);
+                    read_valid_manifest(&manifest_path).ok_or_else(|| {
+                        MiaoError::Unknown("并发初始化 NAS 清单后读取失败".into())
+                    })
+                }
+                Err(_) => {
+                    if let Err(e) = replace_file_atomic(&tmp_path, &manifest_path) {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(MiaoError::from(e));
+                    }
+                    Ok(manifest)
+                }
+            }
         }
     }
 }
 
-/// 初始化或加入一个 NAS 共享索引素材库。
+/// 初始化或加入一个 NAS 共享索引素材库（同一 `libraryId` 换盘符/UNC 路径重连时原地重定位而非新建重复根）。
 pub fn init_nas_shared_library(
     db_path: &Path,
     nas_dir: &Path,
@@ -147,24 +179,49 @@ pub fn init_nas_shared_library(
 
     let root = pool::with_rw(db_path, |db| {
         merge::ensure_sync_tables(db.conn())?;
-        let root = match roots::list(db.conn())?.into_iter().find(|r| {
-            r.mode == RootMode::Indexed
-                && normalize_path_key(Path::new(&r.root_path)) == normalize_path_key(nas_dir)
-        }) {
-            Some(existing) => existing,
-            None => roots::create(
-                db.conn(),
-                NewLibraryRoot {
-                    name: &manifest.name,
-                    root_path: &nas_root_str,
-                    volume_id: None,
-                    mode: RootMode::Indexed,
-                },
-            )?,
+        let root = if let Some((existing, existing_lib_id)) = nas_shared_root(db.conn())? {
+            if existing_lib_id == manifest.library_id {
+                if normalize_path_key(Path::new(&existing.root_path)) != normalize_path_key(nas_dir)
+                    || existing.is_offline
+                {
+                    let now = crate::db::migrate::now_ms();
+                    db.conn().execute(
+                        "UPDATE library_roots SET root_path = ?2, is_offline = 0, updated_at = ?3 WHERE id = ?1",
+                        rusqlite::params![existing.id, nas_root_str, now],
+                    )?;
+                }
+                roots::get(db.conn(), &existing.id)?.unwrap_or(existing)
+            } else {
+                return Err(MiaoError::InvalidArgs(
+                    "当前本地工作库已绑定另一个不同的 NAS 共享库，请通过「连接 NAS 共享库」重新接入"
+                        .into(),
+                ));
+            }
+        } else {
+            match roots::list(db.conn())?.into_iter().find(|r| {
+                r.mode == RootMode::Indexed
+                    && normalize_path_key(Path::new(&r.root_path)) == normalize_path_key(nas_dir)
+            }) {
+                Some(existing) => existing,
+                None => roots::create(
+                    db.conn(),
+                    NewLibraryRoot {
+                        name: &manifest.name,
+                        root_path: &nas_root_str,
+                        volume_id: None,
+                        mode: RootMode::Indexed,
+                    },
+                )?,
+            }
         };
 
-        plugin_store::kv_set(db.conn(), LIB_KV_PLUGIN_ID, LIB_KV_PRIMARY_INDEXED_ROOT, &json!(root.id).to_string())?;
-        plugin_store::kv_set(db.conn(), LIB_KV_PLUGIN_ID, LIB_KV_NAS_LIBRARY_ID, &json!(manifest.library_id).to_string())?;
+        persist_library_kind(db.conn(), LibraryKind::NasShared, Some(&root.id))?;
+        plugin_store::kv_set(
+            db.conn(),
+            LIB_KV_PLUGIN_ID,
+            LIB_KV_NAS_LIBRARY_ID,
+            &json!(manifest.library_id).to_string(),
+        )?;
 
         let device_id = plugin_store::kv_get(db.conn(), SYNC_KV_PLUGIN_ID, SYNC_KV_CONFIG_KEY)?
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
@@ -200,7 +257,13 @@ pub fn default_device_id() -> String {
     let clean: String = host
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .take(24)
+        .take(20)
         .collect();
-    if clean.is_empty() { "miaopic-dev".into() } else { format!("dev-{}", clean.to_ascii_lowercase()) }
+    let uid = crate::db::ids::new_id().to_ascii_lowercase();
+    let suffix = &uid[uid.len().saturating_sub(6)..];
+    if clean.is_empty() {
+        format!("miaopic-dev-{suffix}")
+    } else {
+        format!("dev-{}-{suffix}", clean.to_ascii_lowercase())
+    }
 }

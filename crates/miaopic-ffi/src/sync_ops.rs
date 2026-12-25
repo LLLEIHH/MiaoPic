@@ -3,10 +3,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use miaopic_core::db::indexed_fs::{self, LibraryKind};
 use miaopic_core::db::roots::{self, NewLibraryRoot, RootMode};
 use miaopic_core::db::{plugin_store, pool};
 use miaopic_core::sync::backend::FsSyncBackend;
-use miaopic_core::sync::{self, default_device_id, SyncStatusSnapshot};
+use miaopic_core::sync::{self, default_device_id, nas_trash, SyncStatusSnapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -94,11 +95,24 @@ fn status_dto(db_path: &Path, cfg: SyncConfigDto) -> Result<SyncStatusDto, MiaoF
 }
 
 fn ensure_managed_root_inner(db_path: &Path, name_hint: Option<&str>) -> Result<String, MiaoFfiResult> {
-    if let Some(p) = pool::with_ro(db_path, |db| {
-        Ok(roots::list(db.conn())?.into_iter().find(|r| r.mode == RootMode::Managed).map(|r| r.root_path))
+    let check = pool::with_ro(db_path, |db| {
+        let all = roots::list(db.conn())?;
+        let kind = indexed_fs::detect_library_kind(db.conn())?;
+        let existing_managed = all.iter().find(|r| r.mode == RootMode::Managed).map(|r| r.root_path.clone());
+        Ok((all.is_empty(), kind, existing_managed))
     })
-    .map_err(|e| MiaoFfiResult::from_core_error(&e))?
-    {
+    .map_err(|e| MiaoFfiResult::from_core_error(&e))?;
+
+    if !check.0 && check.1.is_indexed_like() {
+        return Err(MiaoFfiResult::err(
+            MiaoFfiErrorCode::InvalidArgs,
+            "本地索引库或 NAS 共享库不支持原地转为托管库；请在「素材库管理」中新建托管库并导出迁移，或直接连接 NAS 共享库",
+        ));
+    }
+    if let Some(p) = check.2 {
+        let _ = pool::with_rw(db_path, |db| {
+            indexed_fs::persist_library_kind(db.conn(), LibraryKind::Managed, None)
+        });
         return Ok(p);
     }
     let lib_dir = db_path
@@ -114,9 +128,11 @@ fn ensure_managed_root_inner(db_path: &Path, name_hint: Option<&str>) -> Result<
     let root_path_str = lib_dir.to_string_lossy().replace('\\', "/");
     pool::with_rw(db_path, |db| {
         if let Some(existing) = roots::list(db.conn())?.into_iter().find(|r| r.mode == RootMode::Managed) {
+            indexed_fs::persist_library_kind(db.conn(), LibraryKind::Managed, None)?;
             return Ok(existing.root_path);
         }
         roots::create(db.conn(), NewLibraryRoot { name: root_name, root_path: &root_path_str, volume_id: None, mode: RootMode::Managed })?;
+        indexed_fs::persist_library_kind(db.conn(), LibraryKind::Managed, None)?;
         Ok(root_path_str.clone())
     })
     .map_err(|e| MiaoFfiResult::from_core_error(&e))
@@ -137,9 +153,11 @@ fn ensure_indexed_root_inner(db_path: &Path, name_hint: Option<&str>) -> Result<
         if let Some(existing) = roots::list(db.conn())?.into_iter().find(|r| {
             r.mode == RootMode::Indexed && r.root_path.replace('\\', "/").eq_ignore_ascii_case(&root_path_str)
         }) {
+            indexed_fs::persist_library_kind(db.conn(), LibraryKind::LocalIndexed, Some(&existing.id))?;
             return Ok((existing.root_path, existing.name));
         }
         let created = roots::create(db.conn(), NewLibraryRoot { name: &root_name, root_path: &root_path_str, volume_id: None, mode: RootMode::Indexed })?;
+        indexed_fs::persist_library_kind(db.conn(), LibraryKind::LocalIndexed, Some(&created.id))?;
         Ok((created.root_path, created.name))
     })
     .map_err(|e| MiaoFfiResult::from_core_error(&e))
@@ -252,4 +270,25 @@ pub(crate) fn sync_fetch_original_sync(db_path: &Path, asset_id: &str, request_j
         Err(e) => return e,
     };
     core_result_json(sync::fetch_original_on_demand(db_path, &backend, asset_id))
+}
+
+pub(crate) fn nas_trash_status_sync(db_path: &Path) -> MiaoFfiResult {
+    let nas_root = match pool::with_ro(db_path, |db| indexed_fs::nas_shared_root(db.conn())) {
+        Ok(Some((root, _))) => root,
+        Ok(None) => return json_ok(&nas_trash::NasTrashSummary::default()),
+        Err(e) => return MiaoFfiResult::from_core_error(&e),
+    };
+    core_result_json(nas_trash::inspect_nas_trash(Path::new(&nas_root.root_path)))
+}
+
+pub(crate) fn nas_trash_empty_sync(db_path: &Path) -> MiaoFfiResult {
+    if let Some(ro) = guard_writable_for(db_path) { return ro; }
+    let nas_root = match pool::with_ro(db_path, |db| indexed_fs::nas_shared_root(db.conn())) {
+        Ok(Some((root, _))) => root,
+        Ok(None) => {
+            return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, "当前素材库不是 NAS 共享库");
+        }
+        Err(e) => return MiaoFfiResult::from_core_error(&e),
+    };
+    core_result_json(nas_trash::empty_nas_trash(Path::new(&nas_root.root_path)))
 }

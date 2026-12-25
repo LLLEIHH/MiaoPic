@@ -72,6 +72,7 @@ struct ExistingAssetEntry {
     id: String,
     file_size: i64,
     mtime_ms: i64,
+    file_hash: String,
     is_offline: bool,
     is_trashed: bool,
 }
@@ -98,6 +99,7 @@ enum PreparedNasAction {
         meta: MediaMetadata,
         palette: Vec<PaletteColor>,
         mtime_ms: i64,
+        resurrect_trashed: bool,
     },
     Insert {
         rel_key: String,
@@ -180,9 +182,43 @@ fn scan_nas_disk_inner(
 
         if let Some(existing) = existing_assets.get(&rel_key) {
             if existing.is_trashed {
+                // 回收站内原图未变化时保持回收站态；若磁盘同路径已被新内容替换（哈希变化），则自动复活为在线新资产
+                if existing.file_size != f.file_size as i64 || existing.mtime_ms != f.mtime_ms {
+                    if let Some((actual_size, hash, meta, palette)) =
+                        read_and_probe(&f.abs_path, f.file_size, &f.ext)
+                    {
+                        if hash != existing.file_hash {
+                            actions.push(PreparedNasAction::Update {
+                                id: existing.id.clone(),
+                                actual_size,
+                                hash,
+                                meta,
+                                palette,
+                                mtime_ms: f.mtime_ms,
+                                resurrect_trashed: true,
+                            });
+                        }
+                    }
+                }
                 continue;
             }
             if existing.is_offline {
+                if existing.file_size != f.file_size as i64 || existing.mtime_ms != f.mtime_ms {
+                    if let Some((actual_size, hash, meta, palette)) =
+                        read_and_probe(&f.abs_path, f.file_size, &f.ext)
+                    {
+                        actions.push(PreparedNasAction::Update {
+                            id: existing.id.clone(),
+                            actual_size,
+                            hash,
+                            meta,
+                            palette,
+                            mtime_ms: f.mtime_ms,
+                            resurrect_trashed: false,
+                        });
+                        continue;
+                    }
+                }
                 actions.push(PreparedNasAction::Restore {
                     id: existing.id.clone(),
                     file_size: f.file_size as i64,
@@ -199,6 +235,7 @@ fn scan_nas_disk_inner(
                         meta,
                         palette,
                         mtime_ms: f.mtime_ms,
+                        resurrect_trashed: false,
                     });
                 }
             }
@@ -268,32 +305,68 @@ fn scan_nas_disk_inner(
                         .execute(params![id, file_size, mtime_ms, now])?;
                         stats.assets_restored += 1;
                     }
-                    PreparedNasAction::Update { id, actual_size, hash, meta, palette, mtime_ms } => {
-                        tx.prepare_cached(
-                            "UPDATE assets
-                             SET file_size = ?2, file_hash = ?3, natural_width = ?4, natural_height = ?5,
-                                 aspect_ratio = ?6, color_mode = ?7, bit_depth = ?8,
-                                 icc_profile = ?9, hdr_type = ?10, mtime_ms = ?11, updated_at = ?12
-                             WHERE id = ?1",
-                        )?
-                        .execute(params![
-                            id,
-                            actual_size,
-                            hash,
-                            i64::from(meta.width),
-                            i64::from(meta.height),
-                            meta.aspect_ratio(),
-                            meta.color_mode,
-                            i64::from(meta.bit_depth),
-                            meta.icc_profile,
-                            meta.hdr_type,
-                            mtime_ms,
-                            now,
-                        ])?;
+                    PreparedNasAction::Update {
+                        id,
+                        actual_size,
+                        hash,
+                        meta,
+                        palette,
+                        mtime_ms,
+                        resurrect_trashed,
+                    } => {
+                        if *resurrect_trashed {
+                            tx.prepare_cached(
+                                "UPDATE assets
+                                 SET file_size = ?2, file_hash = ?3, natural_width = ?4, natural_height = ?5,
+                                     aspect_ratio = ?6, color_mode = ?7, bit_depth = ?8,
+                                     icc_profile = ?9, hdr_type = ?10, mtime_ms = ?11,
+                                     is_offline = 0, is_trashed = 0, trashed_at = NULL, updated_at = ?12
+                                 WHERE id = ?1",
+                            )?
+                            .execute(params![
+                                id,
+                                actual_size,
+                                hash,
+                                i64::from(meta.width),
+                                i64::from(meta.height),
+                                meta.aspect_ratio(),
+                                meta.color_mode,
+                                i64::from(meta.bit_depth),
+                                meta.icc_profile,
+                                meta.hdr_type,
+                                mtime_ms,
+                                now,
+                            ])?;
+                            let _ = crate::db::fts::refresh_for_assets(&tx, std::slice::from_ref(id));
+                            stats.assets_restored += 1;
+                        } else {
+                            tx.prepare_cached(
+                                "UPDATE assets
+                                 SET file_size = ?2, file_hash = ?3, natural_width = ?4, natural_height = ?5,
+                                     aspect_ratio = ?6, color_mode = ?7, bit_depth = ?8,
+                                     icc_profile = ?9, hdr_type = ?10, mtime_ms = ?11,
+                                     is_offline = 0, updated_at = ?12
+                                 WHERE id = ?1",
+                            )?
+                            .execute(params![
+                                id,
+                                actual_size,
+                                hash,
+                                i64::from(meta.width),
+                                i64::from(meta.height),
+                                meta.aspect_ratio(),
+                                meta.color_mode,
+                                i64::from(meta.bit_depth),
+                                meta.icc_profile,
+                                meta.hdr_type,
+                                mtime_ms,
+                                now,
+                            ])?;
+                            stats.assets_updated += 1;
+                        }
                         if !palette.is_empty() {
                             let _ = crate::media::palette::store(&tx, id, palette);
                         }
-                        stats.assets_updated += 1;
                     }
                     PreparedNasAction::Insert {
                         rel_key,
@@ -348,6 +421,7 @@ fn scan_nas_disk_inner(
                                     id: asset_id.clone(),
                                     file_size: *actual_size,
                                     mtime_ms: *mtime_ms,
+                                    file_hash: hash.clone(),
                                     is_offline: false,
                                     is_trashed: false,
                                 },
@@ -497,7 +571,7 @@ fn load_existing_assets_map(
     root_id: &str,
 ) -> MiaoResult<HashMap<String, ExistingAssetEntry>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT id, rel_path, file_size, mtime_ms, is_offline, is_trashed FROM assets WHERE root_id = ?1",
+        "SELECT id, rel_path, file_size, mtime_ms, file_hash, is_offline, is_trashed FROM assets WHERE root_id = ?1",
     )?;
     let rows = stmt
         .query_map(params![root_id], |r| {
@@ -508,8 +582,9 @@ fn load_existing_assets_map(
                     id: r.get(0)?,
                     file_size: r.get(2)?,
                     mtime_ms: r.get(3)?,
-                    is_offline: r.get::<_, i64>(4)? != 0,
-                    is_trashed: r.get::<_, i64>(5)? != 0,
+                    file_hash: r.get(4)?,
+                    is_offline: r.get::<_, i64>(5)? != 0,
+                    is_trashed: r.get::<_, i64>(6)? != 0,
                 },
             ))
         })?
@@ -545,7 +620,25 @@ fn ensure_nas_folders_in_tx(
                 cur_parent_mat_path = mat;
                 continue;
             }
-            let fid = deterministic_id(nas_library_id, "nasf", &cur_rel_key);
+            // 防碰撞：若原确定性 ID 已被改名或移位的其他目录占用，则按确定性碰撞序号派生新 ID，避免把新目录文件错归旧目录
+            let mut fid = deterministic_id(nas_library_id, "nasf", &cur_rel_key);
+            let target_norm = normalize_rel_key(seg);
+            for salt in 1..=64u32 {
+                let clash: Option<(Option<String>, String)> = tx
+                    .prepare_cached("SELECT parent_id, name FROM folders WHERE id = ?1")?
+                    .query_row(params![&fid], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()?;
+                match clash {
+                    None => break,
+                    Some((p, n)) if p == cur_parent && normalize_rel_key(&n) == target_norm => {
+                        break;
+                    }
+                    Some(_) => {
+                        let salted = format!("{cur_rel_key}#c{salt}");
+                        fid = deterministic_id(nas_library_id, "nasf", &salted);
+                    }
+                }
+            }
             let mat_path = format!("{cur_parent_mat_path}{fid}/");
             let last_sort: Option<String> = tx
                 .query_row("SELECT MAX(sort_order) FROM folders WHERE parent_id IS ?1", params![cur_parent], |r| r.get(0))

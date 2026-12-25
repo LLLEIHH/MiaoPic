@@ -3,8 +3,10 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QStandardPaths>
 
@@ -114,6 +116,16 @@ QString SyncController::lastSyncedAtText() const {
                      .toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
 }
 
+QString SyncController::nasTrashSizeText() const {
+    const double bytes = static_cast<double>(std::max<qint64>(0, m_nasTrashTotalBytes));
+    if (bytes < 1024.0) return QStringLiteral("%1 B").arg(m_nasTrashTotalBytes);
+    if (bytes < 1024.0 * 1024.0) return QStringLiteral("%1 KB").arg(bytes / 1024.0, 0, 'f', 1);
+    if (bytes < 1024.0 * 1024.0 * 1024.0) {
+        return QStringLiteral("%1 MB").arg(bytes / (1024.0 * 1024.0), 0, 'f', 1);
+    }
+    return QStringLiteral("%1 GB").arg(bytes / (1024.0 * 1024.0 * 1024.0), 0, 'f', 2);
+}
+
 void SyncController::setSyncing(bool value) {
     PropUtil::setAndEmit(m_syncing, value, this, &SyncController::syncingChanged);
 }
@@ -142,17 +154,23 @@ void SyncController::onLibraryStateUpdated() {
         }
         const bool hadSyncMeta = m_isManagedLibrary || m_isNasShared || !m_nasRootPath.isEmpty() ||
                                  !m_remotePath.isEmpty();
+        m_libraryKind = QStringLiteral("managed");
         m_isManagedLibrary = false;
         m_isNasShared = false;
         m_managedRootPath.clear();
         m_nasRootPath.clear();
+        m_nasLibraryId.clear();
         m_lastSyncedAt = 0;
         m_trackedDevices = 0;
+        m_nasTrashFileCount = 0;
+        m_nasTrashTotalBytes = 0;
+        m_nasTrashBusy = false;
         m_remotePath.clear();
         m_deviceId.clear();
         m_thinClient = false;
         m_autoSync = false;
         m_lastError.clear();
+        emit nasTrashChanged();
         if (hadSyncMeta) emit syncStateChanged();
     }
 
@@ -265,27 +283,49 @@ void SyncController::joinOrCreateNasSharedLibrary(const QString& nasDirOrUrl) {
         showToast(QStringLiteral("请先选择 NAS 共享素材文件夹"), QStringLiteral("warning"));
         return;
     }
-    // UNC / SMB 目录可达性探测严禁阻塞 GUI 主线程
+    struct NasProbeOutcome {
+        bool ok = false;
+        QString manifestLibId;
+        QString manifestName;
+    };
+    // UNC / SMB 目录可达性与 manifest.json 探测严禁阻塞 GUI 主线程
     const uint64_t probeSeq = ++m_nasProbeSeq;
     UiAsync::runOnPool(
         nullptr, this,
-        [nasDir]() {
+        [nasDir]() -> NasProbeOutcome {
+            NasProbeOutcome out;
             const QFileInfo fi(nasDir);
-            return fi.exists() && fi.isDir();
+            out.ok = fi.exists() && fi.isDir();
+            if (!out.ok) return out;
+            const QString manifestPath =
+                QDir(nasDir).filePath(QStringLiteral(".miaopic-sync/manifest.json"));
+            QFile mf(manifestPath);
+            if (mf.open(QIODevice::ReadOnly)) {
+                const QJsonObject obj = QJsonDocument::fromJson(mf.readAll()).object();
+                const QString lid = obj.value(QStringLiteral("libraryId")).toString().trimmed();
+                if (!lid.isEmpty()) {
+                    out.manifestLibId = lid;
+                    out.manifestName = obj.value(QStringLiteral("name")).toString().trimmed();
+                }
+            }
+            return out;
         },
-        [this, probeSeq, nasDir](bool ok) {
+        [this, probeSeq, nasDir](NasProbeOutcome res) {
             if (probeSeq != m_nasProbeSeq) return;
-            if (!ok) {
+            if (!res.ok) {
                 showToast(QStringLiteral("所选 NAS 目录不存在或当前无法访问"),
                           QStringLiteral("error"));
                 return;
             }
-            finishJoinNasSharedLibrary(nasDir);
+            finishJoinNasSharedLibrary(nasDir, res.manifestLibId, res.manifestName);
         });
 }
 
-void SyncController::finishJoinNasSharedLibrary(const QString& nasDir) {
-    QString folderName = QDir(nasDir).dirName().trimmed();
+void SyncController::finishJoinNasSharedLibrary(const QString& nasDir,
+                                                const QString& manifestLibId,
+                                                const QString& manifestName) {
+    QString folderName = manifestName.trimmed();
+    if (folderName.isEmpty()) folderName = QDir(nasDir).dirName().trimmed();
     if (folderName.isEmpty() || folderName == QStringLiteral(".")) {
         folderName = QStringLiteral("NAS 共享库");
     }
@@ -295,23 +335,57 @@ void SyncController::finishJoinNasSharedLibrary(const QString& nasDir) {
                           : QFileInfo(m_recentFilePath).absolutePath();
     if (baseDir.isEmpty()) baseDir = QDir::tempPath();
 
-    QString slug;
-    for (const QChar ch : folderName) {
-        if (ch.isLetterOrNumber() || ch == QLatin1Char('-') || ch == QLatin1Char('_')) {
-            slug.append(ch);
+    // 优先按 manifest.libraryId 复用本机既有工作库（支持 NAS 换盘符 / 改 UNC 路径零数据丢失重连）
+    QString localDbPath;
+    if (!manifestLibId.isEmpty()) {
+        for (const QVariant& item : m_recentLibraries) {
+            const QVariantMap m = item.toMap();
+            if (m.value(QStringLiteral("nasLibraryId")).toString() == manifestLibId) {
+                const QString cand = m.value(QStringLiteral("dbPath")).toString();
+                if (!cand.isEmpty() && QFileInfo::exists(cand)) {
+                    localDbPath = cand;
+                    break;
+                }
+            }
         }
-        if (slug.size() >= 20) break;
+        if (localDbPath.isEmpty()) {
+            const QString idTag = QStringLiteral("-") + manifestLibId.left(10);
+            const QDir sharedRoot(QDir(baseDir).filePath(QStringLiteral("shared-libraries")));
+            for (const QFileInfo& sub :
+                 sharedRoot.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+                if (sub.fileName().endsWith(idTag, Qt::CaseInsensitive)) {
+                    const QString cand = QDir(sub.absoluteFilePath()).filePath(QStringLiteral("library.db"));
+                    if (QFileInfo::exists(cand)) {
+                        localDbPath = cand;
+                        break;
+                    }
+                }
+            }
+        }
     }
-    if (slug.isEmpty()) slug = QStringLiteral("nas");
-    const QByteArray digest =
-        QCryptographicHash::hash(AppPaths::canonicalPathKey(nasDir).toUtf8(),
-                                 QCryptographicHash::Sha256)
-            .toHex()
-            .left(10);
-    const QString localWorkDir = QDir(baseDir).filePath(
-        QStringLiteral("shared-libraries/%1-%2").arg(slug, QString::fromLatin1(digest)));
-    QDir().mkpath(localWorkDir);
-    const QString localDbPath = QDir(localWorkDir).filePath(QStringLiteral("library.db"));
+
+    if (localDbPath.isEmpty()) {
+        QString slug;
+        for (const QChar ch : folderName) {
+            if (ch.isLetterOrNumber() || ch == QLatin1Char('-') || ch == QLatin1Char('_')) {
+                slug.append(ch);
+            }
+            if (slug.size() >= 20) break;
+        }
+        if (slug.isEmpty()) slug = QStringLiteral("nas");
+        const QString suffix = !manifestLibId.isEmpty()
+                                   ? manifestLibId.left(10)
+                                   : QString::fromLatin1(
+                                         QCryptographicHash::hash(
+                                             AppPaths::canonicalPathKey(nasDir).toUtf8(),
+                                             QCryptographicHash::Sha256)
+                                             .toHex()
+                                             .left(10));
+        const QString localWorkDir = QDir(baseDir).filePath(
+            QStringLiteral("shared-libraries/%1-%2").arg(slug, suffix));
+        QDir().mkpath(localWorkDir);
+        localDbPath = QDir(localWorkDir).filePath(QStringLiteral("library.db"));
+    }
 
     m_pending = {};
     if (m_library != nullptr && m_library->libraryOpen() &&
@@ -343,7 +417,8 @@ void SyncController::removeRecentLibrary(const QString& dbPath) {
 }
 
 void SyncController::recordRecentLibrary(const QString& dbPath, const QString& nameHint,
-                                         const QString& displayDirOverride, bool nasShared) {
+                                         const QString& displayDirOverride, bool nasShared,
+                                         const QString& nasLibraryId) {
     const QString normalized = normalizePathOrUrl(dbPath);
     const QString key = AppPaths::canonicalPathKey(normalized);
     if (key.isEmpty()) return;
@@ -351,12 +426,14 @@ void SyncController::recordRecentLibrary(const QString& dbPath, const QString& n
     QString existingDirPath;
     bool existingNasShared = false;
     QString existingName;
+    QString existingNasLibId;
     for (const QVariant& item : m_recentLibraries) {
         const QVariantMap m = item.toMap();
         if (AppPaths::canonicalPathKey(m.value(QStringLiteral("dbPath")).toString()) == key) {
             existingDirPath = m.value(QStringLiteral("dirPath")).toString();
             existingNasShared = m.value(QStringLiteral("isNasShared")).toBool();
             existingName = m.value(QStringLiteral("name")).toString();
+            existingNasLibId = m.value(QStringLiteral("nasLibraryId")).toString();
             break;
         }
     }
@@ -366,6 +443,8 @@ void SyncController::recordRecentLibrary(const QString& dbPath, const QString& n
         displayName = existingName.isEmpty() ? deriveLibraryName(normalized) : existingName;
     }
     const bool finalNas = nasShared || existingNasShared;
+    const QString finalNasLibId =
+        !nasLibraryId.trimmed().isEmpty() ? nasLibraryId.trimmed() : existingNasLibId;
     const QString finalDir = !displayDirOverride.trimmed().isEmpty()
                                  ? normalizePathOrUrl(displayDirOverride)
                                  : (finalNas && !existingDirPath.isEmpty()
@@ -378,7 +457,8 @@ void SyncController::recordRecentLibrary(const QString& dbPath, const QString& n
         if (AppPaths::canonicalPathKey(head.value(QStringLiteral("dbPath")).toString()) == key &&
             head.value(QStringLiteral("name")).toString() == displayName &&
             head.value(QStringLiteral("dirPath")).toString() == finalDir &&
-            head.value(QStringLiteral("isNasShared")).toBool() == finalNas) {
+            head.value(QStringLiteral("isNasShared")).toBool() == finalNas &&
+            head.value(QStringLiteral("nasLibraryId")).toString() == finalNasLibId) {
             return;
         }
     }
@@ -388,6 +468,7 @@ void SyncController::recordRecentLibrary(const QString& dbPath, const QString& n
         {QStringLiteral("dirPath"), finalDir},
         {QStringLiteral("name"), displayName},
         {QStringLiteral("isNasShared"), finalNas},
+        {QStringLiteral("nasLibraryId"), finalNasLibId},
         {QStringLiteral("lastOpenedAt"), QDateTime::currentMSecsSinceEpoch()},
     }};
     for (const QVariant& item : m_recentLibraries) {
@@ -405,47 +486,76 @@ void SyncController::recordRecentLibrary(const QString& dbPath, const QString& n
 }
 
 void SyncController::refreshRecentEntriesMeta() {
+    struct ProbeItem {
+        QString key;
+        QString dbPath;
+        QString dirPath;
+        bool isNas = false;
+    };
+    struct ProbeState {
+        bool dbExists = true;
+        bool nasOnline = true;
+    };
+
     const QString activeKey = AppPaths::canonicalPathKey(currentDbPath());
-    QStringList pathsToProbe;
-    pathsToProbe.reserve(m_recentLibraries.size());
+    QVector<ProbeItem> itemsToProbe;
+    itemsToProbe.reserve(m_recentLibraries.size());
     for (int i = 0; i < m_recentLibraries.size(); ++i) {
         QVariantMap m = m_recentLibraries[i].toMap();
         const QString dbPath = m.value(QStringLiteral("dbPath")).toString();
-        const bool isCurrent =
-            !activeKey.isEmpty() && AppPaths::canonicalPathKey(dbPath) == activeKey;
+        const QString dirPath = m.value(QStringLiteral("dirPath")).toString();
+        const bool isNas = m.value(QStringLiteral("isNasShared")).toBool();
+        const QString key = AppPaths::canonicalPathKey(dbPath);
+        const bool isCurrent = !activeKey.isEmpty() && key == activeKey;
         m.insert(QStringLiteral("isCurrent"), isCurrent);
         if (!m.contains(QStringLiteral("exists")) || isCurrent) {
             m.insert(QStringLiteral("exists"), true);
         }
+        if (!m.contains(QStringLiteral("nasOnline"))) {
+            m.insert(QStringLiteral("nasOnline"), true);
+        }
         m_recentLibraries[i] = m;
-        pathsToProbe.append(dbPath);
+        itemsToProbe.append(ProbeItem{key, dbPath, dirPath, isNas});
     }
-    if (pathsToProbe.isEmpty()) return;
+    if (itemsToProbe.isEmpty()) return;
 
     const uint64_t probeSeq = ++m_recentProbeSeq;
     UiAsync::runOnPool(
         nullptr, this,
-        [pathsToProbe]() {
-            QHash<QString, bool> existsMap;
-            existsMap.reserve(pathsToProbe.size());
-            for (const QString& p : pathsToProbe) {
-                existsMap.insert(AppPaths::canonicalPathKey(p), QFileInfo::exists(p));
+        [itemsToProbe]() {
+            QHash<QString, ProbeState> stateMap;
+            stateMap.reserve(itemsToProbe.size());
+            for (const ProbeItem& item : itemsToProbe) {
+                ProbeState st;
+                st.dbExists = QFileInfo::exists(item.dbPath);
+                if (item.isNas) {
+                    const QFileInfo dirFi(item.dirPath);
+                    st.nasOnline =
+                        dirFi.isDir() &&
+                        QFileInfo::exists(
+                            QDir(item.dirPath).filePath(QStringLiteral(".miaopic-sync/manifest.json")));
+                }
+                stateMap.insert(item.key, st);
             }
-            return existsMap;
+            return stateMap;
         },
-        [this, probeSeq](QHash<QString, bool> existsMap) {
+        [this, probeSeq](QHash<QString, ProbeState> stateMap) {
             if (probeSeq != m_recentProbeSeq) return;
             bool anyChanged = false;
             for (int i = 0; i < m_recentLibraries.size(); ++i) {
                 QVariantMap m = m_recentLibraries[i].toMap();
                 const QString key =
                     AppPaths::canonicalPathKey(m.value(QStringLiteral("dbPath")).toString());
-                if (const auto it = existsMap.constFind(key);
-                    it != existsMap.constEnd() &&
-                    m.value(QStringLiteral("exists"), true).toBool() != it.value()) {
-                    m.insert(QStringLiteral("exists"), it.value());
+                if (const auto it = stateMap.constFind(key); it != stateMap.constEnd()) {
+                    if (m.value(QStringLiteral("exists"), true).toBool() != it->dbExists) {
+                        m.insert(QStringLiteral("exists"), it->dbExists);
+                        anyChanged = true;
+                    }
+                    if (m.value(QStringLiteral("nasOnline"), true).toBool() != it->nasOnline) {
+                        m.insert(QStringLiteral("nasOnline"), it->nasOnline);
+                        anyChanged = true;
+                    }
                     m_recentLibraries[i] = m;
-                    anyChanged = true;
                 }
             }
             if (anyChanged) emit recentLibrariesChanged();
@@ -472,6 +582,7 @@ void SyncController::loadRecentLibraries() {
             {QStringLiteral("dirPath"),
              savedDir.isEmpty() ? QFileInfo(dbPath).absolutePath() : savedDir},
             {QStringLiteral("isNasShared"), obj.value(QStringLiteral("isNasShared")).toBool(false)},
+            {QStringLiteral("nasLibraryId"), obj.value(QStringLiteral("nasLibraryId")).toString()},
             {QStringLiteral("name"),
              obj.value(QStringLiteral("name")).toString(deriveLibraryName(dbPath))},
             {QStringLiteral("lastOpenedAt"),
@@ -491,6 +602,7 @@ void SyncController::saveRecentLibraries() const {
             {QStringLiteral("dbPath"), m.value(QStringLiteral("dbPath")).toString()},
             {QStringLiteral("dirPath"), m.value(QStringLiteral("dirPath")).toString()},
             {QStringLiteral("isNasShared"), m.value(QStringLiteral("isNasShared")).toBool()},
+            {QStringLiteral("nasLibraryId"), m.value(QStringLiteral("nasLibraryId")).toString()},
             {QStringLiteral("name"), m.value(QStringLiteral("name")).toString()},
             {QStringLiteral("lastOpenedAt"),
              static_cast<double>(m.value(QStringLiteral("lastOpenedAt")).toLongLong())},

@@ -133,7 +133,7 @@ void LibraryController::relocateRoot(const QString& rootId, const QString& newPa
         m_engineCtrl->engineHandle(), m_engineCtrl->dispatcher(), this,
         miaopic_roots_relocate_async,
         [this, expectedOpenSeq]() { return expectedOpenSeq == m_openSeq && m_libraryOpen; },
-        [this](const QJsonObject& obj) {
+        [this, rootId, local](const QJsonObject& obj) {
             const bool reachable = obj.value(QStringLiteral("reachable")).toBool();
             const int affected = obj.value(QStringLiteral("affectedAssets")).toInt();
             if (m_shellCtrl != nullptr) {
@@ -144,6 +144,7 @@ void LibraryController::relocateRoot(const QString& rootId, const QString& newPa
             }
             notifyDataMutated();
             refreshOffline();
+            emit rootRelocated(rootId, local, reachable);
         },
         [this](const FfiCallResult& res) {
             if (m_shellCtrl != nullptr) {

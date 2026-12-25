@@ -51,11 +51,20 @@ pub(crate) unsafe fn watcher_start_all_indexed_impl(
         if !db.exists() {
             return Ok(json_ok(&serde_json::json!({ "started": [], "skippedOffline": [] })));
         }
-        let all_roots = pool::with_ro(&db, |d| roots::list(d.conn()))
-            .map_err(|err| MiaoFfiResult::from_core_error(&err))?;
+        let (all_roots, nas_root_id) = pool::with_ro(&db, |d| {
+            let nas_id = miaopic_core::db::indexed_fs::nas_shared_root(d.conn())?.map(|(r, _)| r.id);
+            Ok((roots::list(d.conn())?, nas_id))
+        })
+        .map_err(|err| MiaoFfiResult::from_core_error(&err))?;
         let mut started = Vec::new();
         let mut skipped_offline = Vec::new();
+        let mut skipped_nas = Vec::new();
         for r in all_roots.into_iter().filter(|r| r.mode == RootMode::Indexed) {
+            // NAS 共享根统一由增量扫盘 + OpLog 协同驱动，严禁启动本地 notify 监听器写入随机 ULID
+            if nas_root_id.as_deref() == Some(r.id.as_str()) {
+                skipped_nas.push(r.id);
+                continue;
+            }
             if r.is_offline || !roots::path_reachable(&r.root_path) {
                 skipped_offline.push(r.id);
                 continue;
@@ -64,7 +73,11 @@ pub(crate) unsafe fn watcher_start_all_indexed_impl(
                 started.push(slot);
             }
         }
-        Ok(json_ok(&serde_json::json!({ "started": started, "skippedOffline": skipped_offline })))
+        Ok(json_ok(&serde_json::json!({
+            "started": started,
+            "skippedOffline": skipped_offline,
+            "skippedNas": skipped_nas,
+        })))
     })
 }
 
@@ -152,4 +165,48 @@ fn start_one_watcher(
         prev.stop();
     }
     Ok(slot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{miaopic_engine_create, miaopic_engine_destroy, miaopic_ffi_result_free, MiaoFfiErrorCode};
+    use miaopic_core::db::{LibrarySession, OpenOptions};
+    use miaopic_core::sync::nas_manifest::init_nas_shared_library;
+    use std::ffi::CStr;
+    use tempfile::TempDir;
+
+    #[test]
+    fn watcher_start_all_indexed_skips_nas_shared_root() {
+        let nas_dir = TempDir::new().unwrap();
+        let local_dir = TempDir::new().unwrap();
+        let session = LibrarySession::open(OpenOptions::new(local_dir.path())).unwrap();
+        let db_path = session.db_path().to_path_buf();
+        let init = init_nas_shared_library(&db_path, nas_dir.path(), Some("NAS隔离")).unwrap();
+        session.close().unwrap();
+
+        unsafe {
+            let mut handle: *mut MiaoEngineHandle = std::ptr::null_mut();
+            let init_res = miaopic_engine_create(&mut handle);
+            assert_eq!(init_res.code, MiaoFfiErrorCode::Ok);
+            miaopic_ffi_result_free(init_res);
+
+            let db_c = CString::new(db_path.to_string_lossy().as_ref()).unwrap();
+            let res = watcher_start_all_indexed_impl(handle, db_c.as_ptr(), 200, None, std::ptr::null_mut());
+            assert_eq!(res.code, MiaoFfiErrorCode::Ok);
+            let json: serde_json::Value = serde_json::from_str(
+                CStr::from_ptr(res.payload_json).to_str().unwrap(),
+            )
+            .unwrap();
+            miaopic_ffi_result_free(res);
+
+            assert!(json["started"].as_array().unwrap().is_empty(), "NAS 共享根绝不得启动本地 notify 监听");
+            let skipped_nas = json["skippedNas"].as_array().unwrap();
+            assert_eq!(skipped_nas.len(), 1);
+            assert_eq!(skipped_nas[0].as_str().unwrap(), init.root_id);
+
+            let _ = watcher_stop_all_impl(handle);
+            miaopic_engine_destroy(handle);
+        }
+    }
 }
