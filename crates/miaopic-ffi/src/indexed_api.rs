@@ -234,6 +234,7 @@ fn run_indexed_rescan_job(
         cancel: Some(cancel_token),
         progress: Some(&progress_cb),
         dir_mtime_cache: None,
+        force_full_stat: false,
     };
 
     match disk_scan::scan_disk_pooled(db_path, &root.id, Path::new(&root.root_path), &mut opts) {

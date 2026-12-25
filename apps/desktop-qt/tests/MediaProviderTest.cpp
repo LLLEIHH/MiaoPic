@@ -11,8 +11,11 @@
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QThread>
 #include <QThreadPool>
+#include <QTimer>
 
+#include <atomic>
 #include <memory>
 
 #include "miaopic_ffi.h"
@@ -755,6 +758,128 @@ private slots:
         reg.clearPreviewCache();
         QCOMPARE(reg.previewCacheBytes(), 0LL);
         QCOMPARE(reg.hdrPreviewCacheBytes(), 0LL);
+    }
+
+    void responseDeliversOnOwnerWorkerThreadAndSurvivesConcurrentDestruction() {
+        const QString fixturesDir = findFixturesDir();
+        QVERIFY2(!fixturesDir.isEmpty(), "未能定位 v3/test-fixtures 目录");
+
+        QTemporaryDir cacheDir;
+        QVERIFY(cacheDir.isValid());
+
+        miaopic::MediaRegistry registry;
+        registry.setCacheRoot(cacheDir.path());
+        const QStringList files = {
+            QStringLiteral("test.png"),
+            QStringLiteral("test.jpg"),
+            QStringLiteral("test.svg"),
+        };
+        for (const QString& f : files) {
+            registry.registerSource(QStringLiteral("worker/") + f, QDir(fixturesDir).filePath(f),
+                                    false);
+        }
+
+        QThreadPool pool;
+        pool.setMaxThreadCount(4);
+        miaopic::ThumbImageProvider thumbProvider(&registry, &pool);
+        miaopic::PreviewImageProvider previewProvider(&registry, &pool);
+
+        // 模拟 Qt Quick QQuickPixmapReader 独立工作线程持有 MediaImageResponse 的真实线程亲和模型
+        QThread ownerThread;
+        ownerThread.start();
+        QObject* workerAnchor = new QObject();
+        workerAnchor->moveToThread(&ownerThread);
+        struct OwnerThreadGuard {
+            QThread& thread;
+            QObject* anchor;
+            QThreadPool& pool;
+            ~OwnerThreadGuard() {
+                if (thread.isRunning()) {
+                    if (anchor) {
+                        QMetaObject::invokeMethod(
+                            anchor, [a = anchor]() { delete a; }, Qt::BlockingQueuedConnection);
+                    }
+                    thread.quit();
+                    thread.wait(5000);
+                }
+                pool.waitForDone(5000);
+            }
+        } threadGuard{ownerThread, workerAnchor, pool};
+
+        // 1) 验证冷缩略图、热内存命中缩略图与高清预览均直接在 ownerThread 上触发 finished()，
+        //    绝不绕道 GUI 主线程产生跨线程 QPointer TOCTOU UAF
+        auto runSingleOnOwner = [&](miaopic::MediaImageProvider& provider, const QString& id) {
+            struct SingleResult {
+                std::atomic<bool> done{false};
+                std::atomic<bool> onOwnerThread{false};
+                std::atomic<bool> imageValid{false};
+                QString errCopy;
+            };
+            auto res = std::make_shared<SingleResult>();
+            QMetaObject::invokeMethod(
+                workerAnchor,
+                [&provider, &ownerThread, id, res]() {
+                    auto* resp = provider.requestImageResponse(id, QSize());
+                    QObject::connect(
+                        resp, &QQuickImageResponse::finished, resp,
+                        [resp, &ownerThread, res]() {
+                            res->onOwnerThread.store(QThread::currentThread() == &ownerThread,
+                                                     std::memory_order_release);
+                            res->errCopy = resp->errorString();
+                            if (res->errCopy.isEmpty()) {
+                                std::unique_ptr<QQuickTextureFactory> fac(resp->textureFactory());
+                                res->imageValid.store(fac && !fac->image().isNull(),
+                                                      std::memory_order_release);
+                            }
+                            resp->deleteLater();
+                            res->done.store(true, std::memory_order_release);
+                        },
+                        Qt::DirectConnection);
+                },
+                Qt::QueuedConnection);
+            QVERIFY2(QTest::qWaitFor([res]() { return res->done.load(std::memory_order_acquire); },
+                                     8000),
+                     qPrintable(id));
+            QVERIFY2(res->onOwnerThread.load(std::memory_order_acquire),
+                     "finished() 必须在响应对象所属工作线程（而非 GUI 主线程）触发");
+            QVERIFY2(res->errCopy.isEmpty(), qPrintable(res->errCopy));
+            QVERIFY2(res->imageValid.load(std::memory_order_acquire), qPrintable(id));
+        };
+
+        runSingleOnOwner(thumbProvider, QStringLiteral("worker/test.png?rev=1"));
+        runSingleOnOwner(thumbProvider, QStringLiteral("worker/test.png?rev=2"));  // RAM 热命中
+        runSingleOnOwner(previewProvider, QStringLiteral("worker/test.jpg"));
+
+        // 2) 并发竞态压测：在 ownerThread 上高频创建并立即/延迟销毁响应对象，
+        //    同时 Rust 缩略图线程池与解码池并发调用 deliver()，验证零 UAF / 零崩溃
+        auto destroyedCount = std::make_shared<std::atomic<int>>(0);
+        constexpr int kIterations = 24;
+        for (int i = 0; i < kIterations; ++i) {
+            const QString key = QStringLiteral("worker/") + files.at(i % files.size());
+            const bool isThumb = (i % 2 == 0);
+            const int delayMs = i % 3;  // 0ms 同步销毁 / 1ms / 2ms 竞态窗口
+            QMetaObject::invokeMethod(
+                workerAnchor,
+                [&, destroyedCount, key, isThumb, delayMs, i]() {
+                    auto* resp = isThumb
+                                     ? thumbProvider.requestImageResponse(
+                                           key + QStringLiteral("?rev=%1").arg(i + 10), QSize())
+                                     : previewProvider.requestImageResponse(key, QSize(512, 512));
+                    if (delayMs == 0) {
+                        delete resp;
+                        destroyedCount->fetch_add(1, std::memory_order_release);
+                    } else {
+                        QTimer::singleShot(delayMs, workerAnchor, [resp, destroyedCount]() {
+                            delete resp;
+                            destroyedCount->fetch_add(1, std::memory_order_release);
+                        });
+                    }
+                },
+                Qt::QueuedConnection);
+        }
+
+        QVERIFY(QTest::qWaitFor(
+            [&]() { return destroyedCount->load(std::memory_order_acquire) == kIterations; }, 8000));
     }
 };
 

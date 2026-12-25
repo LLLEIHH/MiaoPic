@@ -64,6 +64,7 @@ private slots:
     void eagleImportFolderTreeThumbAndOfflineRelocate();
     void batchImportCancelPreservesCommittedRows();
     void clipboardBitmapPasteImportsManagedAsset();
+    void watcherAsyncStartAndImmediateShutdownSafe();
 };
 
 void LibraryImportTest::lockConflictReadOnlyAndTakeover() {
@@ -289,6 +290,51 @@ void LibraryImportTest::clipboardBitmapPasteImportsManagedAsset() {
 
     lib.shutdown();
     engine.shutdown();
+}
+
+void LibraryImportTest::watcherAsyncStartAndImmediateShutdownSafe() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dbPath = tmp.filePath(QStringLiteral("watch-lib/library.db"));
+    const QString eagleDir = tmp.filePath(QStringLiteral("WatchSample.library"));
+    buildFakeEagleLibrary(eagleDir, 2);
+
+    miaopic::AppShellController shell(nullptr);
+    shell.initialize(tmp.filePath(QStringLiteral("cfg")));
+    miaopic::EngineController engine(nullptr);
+    QVERIFY(engine.initialize());
+    miaopic::MediaRegistry registry;
+    registry.setCacheRoot(tmp.filePath(QStringLiteral("cache")));
+    miaopic::LibraryController lib(nullptr);
+    lib.initialize(&engine, &registry, &shell, tmp.filePath(QStringLiteral("cfg")), false);
+    lib.openLibrary(dbPath, false, false);
+    QTRY_VERIFY_WITH_TIMEOUT(lib.libraryOpen(), 5000);
+
+    miaopic::ImportController imp(nullptr);
+    imp.initialize(&engine, &lib, &shell);
+
+    QSignalSpy doneSpy(&imp, &miaopic::ImportController::importCompleted);
+    imp.importEagleLibrary(eagleDir);
+    QTRY_VERIFY_WITH_TIMEOUT(doneSpy.count() == 1, 10000);
+    QCOMPARE(doneSpy.at(0).at(1).toInt(), 2);
+
+    // 1) 异步启动索引目录监听后应正常上报监听槽数
+    QTRY_VERIFY_WITH_TIMEOUT(lib.watcherCount() >= 1, 5000);
+
+    // 2) 启动中途立即调用 stopAllWatchers：滞后回调必须安全停止监听且不重新拉起
+    lib.stopAllWatchers();
+    QCOMPARE(lib.watcherCount(), 0);
+    lib.startIndexedWatchers();
+    lib.stopAllWatchers();
+    QTest::qWait(200);
+    QCOMPARE(lib.watcherCount(), 0);
+
+    // 3) 模拟 AppCoordinator::teardown 顺序：异步监听启动在途时立即销毁 Rust 引擎并静默关库，绝不 UAF 且干净释放锁
+    lib.startIndexedWatchers();
+    engine.shutdown();
+    lib.shutdown(true);
+    QCoreApplication::processEvents();
+    QVERIFY(!QFile::exists(tmp.filePath(QStringLiteral("watch-lib/.miaopic-lock"))));
 }
 
 QTEST_MAIN(LibraryImportTest)

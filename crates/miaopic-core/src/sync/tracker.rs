@@ -852,21 +852,58 @@ pub fn collect_bootstrap_ops(
     clock: &mut HlcClock,
     device_id: &str,
 ) -> MiaoResult<Vec<OpEntry>> {
+    collect_snapshot_ops_inner(conn, target_root_id, None, clock, device_id)
+}
+
+/// 为检查点快照（v2）导出当前活跃状态：复用 `sync_field_hlc` 中的真实字段 HLC（绝不伪造 `now` 覆盖并发编辑），
+/// 并保留存在真实 HLC 记录的已清空/默认并发字段（如 `rating = 0`、`note = ""`、`is_trashed = false`）。
+pub(crate) fn collect_checkpoint_ops(
+    conn: &Connection,
+    target_root_id: &str,
+    known_hlcs: &crate::sync::merge::FieldHlcMap,
+    clock: &mut HlcClock,
+    device_id: &str,
+) -> MiaoResult<Vec<OpEntry>> {
+    collect_snapshot_ops_inner(conn, target_root_id, Some(known_hlcs), clock, device_id)
+}
+
+fn collect_snapshot_ops_inner(
+    conn: &Connection,
+    target_root_id: &str,
+    known_hlcs: Option<&crate::sync::merge::FieldHlcMap>,
+    clock: &mut HlcClock,
+    device_id: &str,
+) -> MiaoResult<Vec<OpEntry>> {
     let now = system_now_ms();
     let mut ops = Vec::new();
     let mut push = |kind: OpKind| {
+        let resolved = known_hlcs.and_then(|map| {
+            let (etype, eid, field, _) = crate::sync::merge::op_hlc_slot(&kind)?;
+            let raw = map.get(&(etype.to_string(), eid, field))?;
+            let parsed = raw.parse::<crate::sync::hlc::HlcTimestamp>().ok()?;
+            Some((parsed.to_canonical(), parsed.device_id))
+        });
+        let (hlc, op_dev) = match resolved {
+            Some((real_hlc, dev)) => (real_hlc, dev),
+            None => (clock.tick(now).to_canonical(), device_id.to_string()),
+        };
         ops.push(OpEntry {
             op_id: crate::db::ids::new_id(),
-            hlc: clock.tick(now).to_canonical(),
-            device_id: device_id.to_string(),
+            hlc,
+            device_id: op_dev,
             kind,
         });
+    };
+    let has_known = |etype: &str, eid: &str, field: &str| {
+        known_hlcs.is_some_and(|m| {
+            m.contains_key(&(etype.to_string(), eid.to_string(), field.to_string()))
+        })
     };
 
     // 1. 文件夹（按 path 升序确保父先于子）
     emit_query_ops(conn, &format!("{FOLDER_SELECT} ORDER BY path ASC"), [], map_folder, &mut push)?;
 
-    // 2. 素材基础字段 + 非默认并发字段
+    // 2. 素材基础字段 + 非默认并发字段（检查点模式下同步导出存在真实 HLC 的已清空默认字段）
     {
         let mut stmt = conn.prepare(&format!(
             "SELECT {ASSET_BASE_COLS}, rating, note, source_url, is_trashed, trashed_at \
@@ -885,16 +922,16 @@ pub fn collect_bootstrap_ops(
         })? {
             let (id, base, rating, note, source_url, is_trashed, trashed_at) = row?;
             push(base);
-            if rating > 0 {
+            if rating > 0 || has_known("asset", &id, "rating") {
                 push(OpKind::AssetSetField { asset_id: id.clone(), change: AssetFieldValue::Rating(rating) });
             }
-            if !note.is_empty() {
+            if !note.is_empty() || has_known("asset", &id, "note") {
                 push(OpKind::AssetSetField { asset_id: id.clone(), change: AssetFieldValue::Note(note) });
             }
-            if !source_url.is_empty() {
+            if !source_url.is_empty() || has_known("asset", &id, "source_url") {
                 push(OpKind::AssetSetField { asset_id: id.clone(), change: AssetFieldValue::SourceUrl(source_url) });
             }
-            if is_trashed {
+            if is_trashed || has_known("asset", &id, "is_trashed") {
                 push(OpKind::AssetSetField { asset_id: id, change: AssetFieldValue::Trashed { is_trashed, trashed_at } });
             }
         }
@@ -946,13 +983,28 @@ pub fn collect_bootstrap_ops(
     )?;
 
     // 4. A 类扩展：标签颜色/分组、EXIF、AI 元数据（含 LoRA）、叠放组及条目
-    emit_query_ops(
-        conn,
-        "SELECT name, color, group_name FROM tags WHERE trim(name) != '' AND (color IS NOT NULL OR group_name != '') ORDER BY name ASC",
-        [],
-        |r| Ok(OpKind::TagMetaSet { tag_name: r.get(0)?, color: r.get(1)?, group_name: r.get(2)? }),
-        &mut push,
-    )?;
+    if known_hlcs.is_some() {
+        let mut stmt = conn.prepare(
+            "SELECT name, color, group_name FROM tags WHERE trim(name) != '' ORDER BY name ASC",
+        )?;
+        for row in stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?))
+        })? {
+            let (tag_name, color, group_name) = row?;
+            let norm = tag_name.trim().to_lowercase();
+            if color.is_some() || !group_name.is_empty() || has_known("tag_meta", &norm, "__meta") {
+                push(OpKind::TagMetaSet { tag_name, color, group_name });
+            }
+        }
+    } else {
+        emit_query_ops(
+            conn,
+            "SELECT name, color, group_name FROM tags WHERE trim(name) != '' AND (color IS NOT NULL OR group_name != '') ORDER BY name ASC",
+            [],
+            |r| Ok(OpKind::TagMetaSet { tag_name: r.get(0)?, color: r.get(1)?, group_name: r.get(2)? }),
+            &mut push,
+        )?;
+    }
     {
         let mut stmt = conn.prepare(&format!(
             "SELECT {EXIF_COLS} FROM asset_exif_metadata e JOIN assets a ON a.id = e.asset_id \

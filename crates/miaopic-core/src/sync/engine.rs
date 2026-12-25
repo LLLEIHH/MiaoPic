@@ -29,14 +29,24 @@ use crate::sync::{SyncRunReport, SyncScanPolicy};
 const MAX_SYNC_THUMB_PROBES: u32 = 64;
 const MAX_SYNC_THUMB_UPLOADS_PER_CYCLE: usize = 256;
 const CHECKPOINT_KEY: &str = "snapshots/checkpoint.json";
+const CHECKPOINT_VERSION: u32 = 2;
 const SNAPSHOT_COMPACT_MIN_SEGS: usize = 32;
 const SNAPSHOT_COMPACT_DELTA_SEGS: usize = 16;
+/// 连续使用 `dir_mtime_cache` 快路径的最大扫盘次数；达到后强制执行一次全量文件 `stat`，
+/// 防止 NTFS/SMB 原地改写文件（不更新父目录 `mtime`）被永久漏检。
+const NAS_FAST_SCANS_BEFORE_FULL_STAT: u32 = 8;
 
 static SYNC_IN_FLIGHT: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
+#[derive(Default)]
+struct NasDirMtimeState {
+    mtimes: HashMap<String, i64>,
+    fast_scans_since_full: u32,
+}
+
 /// NAS 共享目录级 `mtime` 快速跳过缓存（按 `root_id|normalized_root_path` 隔离，重定位自动失效）。
-static NAS_DIR_MTIME_CACHE: LazyLock<Mutex<HashMap<String, HashMap<String, i64>>>> =
+static NAS_DIR_MTIME_CACHE: LazyLock<Mutex<HashMap<String, NasDirMtimeState>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,6 +55,12 @@ struct SnapshotCheckpoint {
     created_at: i64,
     covered_segments: Vec<String>,
     ops: Vec<OpEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    field_hlcs: Vec<merge::CheckpointFieldHlc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tombstones: Vec<merge::CheckpointTombstone>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    id_aliases: Vec<merge::CheckpointIdAlias>,
 }
 
 fn oplog_device_from_key(key: &str) -> Option<&str> {
@@ -159,7 +175,8 @@ fn record_pushed_thumbs(tx: &Connection, thumbs: &[(String, u32)]) -> MiaoResult
     Ok(())
 }
 
-/// 将当前状态压缩写入远端 `snapshots/checkpoint.json`，供新设备冷启加入大库时一次加载。
+/// 将当前状态压缩写入远端 `snapshots/checkpoint.json`（v2 携带真实字段 HLC、墓碑与 ID 别名水位），
+/// 供新设备冷启加入大库时一次加载且严格保持 CRDT/LWW 收敛语义。
 pub fn compact_snapshot_checkpoint(
     db_path: &Path,
     backend: &dyn SyncBackend,
@@ -169,7 +186,15 @@ pub fn compact_snapshot_checkpoint(
     let checkpoint = pool::with_ro(db_path, |db| {
         let mut clock = HlcClock::new(device_id);
         merge::seed_hlc_clock(db.conn(), &mut clock);
-        let ops = tracker::collect_bootstrap_ops(db.conn(), root_id, &mut clock, device_id)?;
+        let watermarks = merge::load_checkpoint_watermarks(db.conn())?;
+        let field_hlc_map = watermarks.field_hlc_map();
+        let ops = tracker::collect_checkpoint_ops(
+            db.conn(),
+            root_id,
+            &field_hlc_map,
+            &mut clock,
+            device_id,
+        )?;
         let mut stmt = db
             .conn()
             .prepare("SELECT segment_key FROM sync_applied_logs ORDER BY segment_key ASC")?;
@@ -177,10 +202,13 @@ pub fn compact_snapshot_checkpoint(
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<Result<_, _>>()?;
         Ok(SnapshotCheckpoint {
-            version: 1,
+            version: CHECKPOINT_VERSION,
             created_at: system_now_ms() as i64,
             covered_segments,
             ops,
+            field_hlcs: watermarks.field_hlcs,
+            tombstones: watermarks.tombstones,
+            id_aliases: watermarks.id_aliases,
         })
     })?;
     let seg_count = checkpoint.covered_segments.len();
@@ -282,9 +310,10 @@ pub(crate) fn run_incremental_sync(
         Ok((seq, ops, seqs, keys, cursors, bootstrapped))
     })?;
 
-    // 2a. 无锁 Pull：新设备冷启优先消费 snapshots/checkpoint.json，再按设备游标增量拉取未应用 OpLog 分片
+    // 2a. 无锁 Pull：新设备冷启优先消费 snapshots/checkpoint.json（兼容 v1 / v2），再按设备游标增量拉取未应用 OpLog 分片
     let mut checkpoint_ops: Vec<OpEntry> = Vec::new();
     let mut checkpoint_covered: Vec<String> = Vec::new();
+    let mut checkpoint_watermarks: Option<merge::CheckpointWatermarks> = None;
     if !was_bootstrapped && applied_keys.is_empty() {
         if let Ok(Some(raw)) = backend.get(CHECKPOINT_KEY) {
             if let Ok(cp) = serde_json::from_slice::<SnapshotCheckpoint>(&raw) {
@@ -300,6 +329,17 @@ pub(crate) fn run_incremental_sync(
                 }
                 checkpoint_covered = cp.covered_segments;
                 checkpoint_ops = cp.ops;
+                if cp.version >= 2
+                    || !cp.field_hlcs.is_empty()
+                    || !cp.tombstones.is_empty()
+                    || !cp.id_aliases.is_empty()
+                {
+                    checkpoint_watermarks = Some(merge::CheckpointWatermarks {
+                        field_hlcs: cp.field_hlcs,
+                        tombstones: cp.tombstones,
+                        id_aliases: cp.id_aliases,
+                    });
+                }
             }
         }
     }
@@ -344,17 +384,45 @@ pub(crate) fn run_incremental_sync(
             .query_row("SELECT EXISTS(SELECT 1 FROM sync_deferred_ops)", [], |r| r.get::<_, i64>(0))
             .unwrap_or(0)
             != 0;
-        if !checkpoint_ops.is_empty() || !pending_segments.is_empty() || has_deferred {
+        let has_checkpoint = !checkpoint_ops.is_empty()
+            || !checkpoint_covered.is_empty()
+            || checkpoint_watermarks.is_some();
+        if has_checkpoint || !pending_segments.is_empty() || has_deferred {
             let now_ms = system_now_ms();
             let tx = db.conn_mut().transaction()?;
-            let mut flat = checkpoint_ops;
             let mut seg_keys = checkpoint_covered;
+            let mut pending_flat = Vec::new();
             for (k, entries) in pending_segments {
                 seg_keys.push(k);
-                flat.extend(entries);
+                pending_flat.extend(entries);
             }
-            report.applied_ops += tracker::with_sync_suppressed(&tx, || {
-                merge::apply_remote_batch(&tx, &root_id, flat, &mut clock, now_ms)
+            report.applied_ops += tracker::with_sync_suppressed(&tx, || -> MiaoResult<u32> {
+                let mut applied = 0u32;
+                if let Some(ref wm) = checkpoint_watermarks {
+                    merge::apply_checkpoint_id_aliases(&tx, &wm.id_aliases)?;
+                }
+                if !checkpoint_ops.is_empty() {
+                    applied += merge::apply_remote_batch(
+                        &tx,
+                        &root_id,
+                        checkpoint_ops,
+                        &mut clock,
+                        now_ms,
+                    )?;
+                }
+                if let Some(ref wm) = checkpoint_watermarks {
+                    merge::apply_checkpoint_watermarks(&tx, wm, &mut clock, now_ms)?;
+                }
+                if !pending_flat.is_empty() || has_deferred {
+                    applied += merge::apply_remote_batch(
+                        &tx,
+                        &root_id,
+                        pending_flat,
+                        &mut clock,
+                        now_ms,
+                    )?;
+                }
+                Ok(applied)
             })?;
             for k in &seg_keys {
                 tx.execute(
@@ -385,26 +453,38 @@ pub(crate) fn run_incremental_sync(
         Ok(())
     })?;
 
-    // 2c. NAS 模式：仅当策略为 `WithDiskScan` 时执行无锁两阶段增量扫盘（复用目录 mtime 缓存）
+    // 2c. NAS 模式：仅当策略为 `WithDiskScan` 时执行无锁两阶段增量扫盘（复用目录 mtime 缓存，并周期性全量 stat 兜底）
     if matches!(scan_policy, SyncScanPolicy::WithDiskScan) {
         if let SyncMode::NasIndexed { ref root_path, ref nas_library_id, .. } = mode {
             let cache_key = format!(
                 "{root_id}|{}",
                 crate::db::indexed_fs::normalize_path_key(Path::new(root_path))
             );
-            let mut dir_mtimes = NAS_DIR_MTIME_CACHE
+            let mut mtime_state = NAS_DIR_MTIME_CACHE
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&cache_key)
                 .unwrap_or_default();
+            let was_empty = mtime_state.mtimes.is_empty();
+            let force_full_stat = !was_empty
+                && mtime_state.fast_scans_since_full >= NAS_FAST_SCANS_BEFORE_FULL_STAT;
             let mut scan_opts = DiskScanOptions::nas_shared(nas_library_id.clone());
-            scan_opts.dir_mtime_cache = Some(&mut dir_mtimes);
+            scan_opts.dir_mtime_cache = Some(&mut mtime_state.mtimes);
+            scan_opts.force_full_stat = force_full_stat;
             let scan_res =
                 disk_scan::scan_disk_pooled(db_path, &root_id, Path::new(root_path), &mut scan_opts);
+            if scan_res.as_ref().is_ok_and(|s| !s.cancelled) {
+                if was_empty || force_full_stat {
+                    mtime_state.fast_scans_since_full = 0;
+                } else {
+                    mtime_state.fast_scans_since_full =
+                        mtime_state.fast_scans_since_full.saturating_add(1);
+                }
+            }
             NAS_DIR_MTIME_CACHE
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(cache_key, dir_mtimes);
+                .insert(cache_key, mtime_state);
             let s = scan_res?;
             report.disk_scanned = true;
             report.disk_folders_added = s.folders_added;

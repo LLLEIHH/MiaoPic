@@ -100,6 +100,7 @@ pub use thumb::{
     miaopic_thumb_trim_memory, miaopic_thumb_try_mem_hit, MiaoFfiThumbCallback,
     MiaoFfiThumbRequest,
 };
+pub use watcher_ops::miaopic_watcher_start_all_indexed_async;
 
 const FFI_VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 

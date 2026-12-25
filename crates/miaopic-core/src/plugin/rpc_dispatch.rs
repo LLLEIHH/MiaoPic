@@ -33,6 +33,8 @@ pub struct HostRpcContext<'a> {
     pub read_only: bool,
     /// 标记是否来自官方内置插件目录
     pub official: bool,
+    /// 宿主已核验用户完成了本次动作的二次覆盖确认（禁止轻信插件进程自报的 `overwriteConfirmed`）
+    pub overwrite_confirmed: bool,
     pub mutated_library: Cell<bool>,
     pub mutated_meta: Cell<bool>,
 }
@@ -52,6 +54,7 @@ impl<'a> HostRpcContext<'a> {
             db_path,
             read_only,
             official: false,
+            overwrite_confirmed: false,
             mutated_library: Cell::new(false),
             mutated_meta: Cell::new(false),
         }
@@ -59,6 +62,11 @@ impl<'a> HostRpcContext<'a> {
 
     pub fn with_official(mut self, official: bool) -> Self {
         self.official = official;
+        self
+    }
+
+    pub fn with_overwrite_confirmed(mut self, confirmed: bool) -> Self {
+        self.overwrite_confirmed = confirmed;
         self
     }
 }

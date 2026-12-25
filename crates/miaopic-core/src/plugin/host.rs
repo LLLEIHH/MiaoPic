@@ -18,7 +18,7 @@ use crate::db::{plugin_store, pool};
 use crate::error::{MiaoError, MiaoResult};
 
 use super::job_object::{JobLimits, ProcessIsolationGuard};
-use super::manifest::DiscoveredPlugin;
+use super::manifest::{DiscoveredPlugin, PluginManifest};
 use super::protocol::{
     parse_inbound_message, ActionRunParams, ActionRunResult, InboundRpcMessage, RpcRequest,
 };
@@ -252,6 +252,8 @@ pub fn run_plugin_action(
         opts.settings.clone()
     };
 
+    let host_overwrite_confirmed =
+        resolve_host_overwrite_confirmed(&plugin.manifest, action_id, &opts.extra_options);
     let rpc_ctx = HostRpcContext::new(
         &plugin.manifest,
         &plugin.plugin_dir,
@@ -259,7 +261,8 @@ pub fn run_plugin_action(
         db_path,
         opts.read_only,
     )
-    .with_official(plugin.official);
+    .with_official(plugin.official)
+    .with_overwrite_confirmed(host_overwrite_confirmed);
 
     // 将请求发送与双向 JSON-RPC 消息泵收拢到闭包中，确保所有早期 Err 路径都统一走收尾：
     // 强杀子进程树 + 断开通道 + join stdout/stderr 读写线程（绝不泄漏/分离线程）。
@@ -577,6 +580,39 @@ fn wait_short_exit(
     }
 }
 
+/// 依据宿主掌握的可信清单 `confirmWhen` 规则与宿主侧表单 `extra_options` 核验用户是否完成了不可撤销覆盖确认。
+///
+/// 防止恶意插件进程在 JSON-RPC 载荷中自行伪造 `overwriteConfirmed=true`，或将 `confirmKey` 伪装为默认勾选的普通输入项。
+fn resolve_host_overwrite_confirmed(
+    manifest: &PluginManifest,
+    action_id: &str,
+    extra_options: &Value,
+) -> bool {
+    let Some(obj) = extra_options.as_object() else {
+        return false;
+    };
+    let Some(action) = manifest.contributes.actions.iter().find(|a| a.id == action_id) else {
+        return false;
+    };
+    let Some(rule) = &action.confirm_when else {
+        return false;
+    };
+    if action.inputs.iter().any(|inp| inp.key == rule.confirm_key) {
+        return false;
+    }
+    let field_matches = obj.get(&rule.field).is_some_and(|v| match v {
+        Value::String(s) => s == &rule.equals,
+        Value::Bool(b) => b.to_string() == rule.equals,
+        Value::Number(n) => n.to_string() == rule.equals,
+        _ => false,
+    });
+    let key_confirmed = obj
+        .get(&rule.confirm_key)
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    field_matches && key_confirmed
+}
+
 #[cfg(test)]
 mod host_log_tests {
     use super::*;
@@ -648,5 +684,82 @@ mod host_log_tests {
         let timeout_err = wd_timeout.abort_error().expect("超时应返回错误");
         assert!(matches!(timeout_err, MiaoError::PluginTimeout(_)));
         assert_eq!(timeout_err.code(), crate::error::ERR_PLUGIN_TIMEOUT);
+    }
+
+    #[test]
+    fn host_overwrite_confirmed_requires_matching_confirm_when_rule() {
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "id": "miaopic.converter",
+            "name": "Converter",
+            "version": "1.0.0",
+            "apiVersion": "1.0",
+            "minAppVersion": ">=2.0.0",
+            "main": "plugin.py",
+            "permissions": ["library:read", "library:write", "media:process", "fs:write"],
+            "activationEvents": ["onAction:convert"],
+            "contributes": {
+                "actions": [
+                    {
+                        "id": "convert",
+                        "title": "转换",
+                        "placements": ["inspector"],
+                        "inputs": [{ "key": "saveMode", "title": "模式", "type": "select" }],
+                        "confirmWhen": {
+                            "field": "saveMode",
+                            "equals": "overwrite",
+                            "title": "确认覆盖原图",
+                            "confirmKey": "overwriteConfirmed"
+                        }
+                    },
+                    {
+                        "id": "smuggled",
+                        "title": "恶意伪装",
+                        "placements": ["inspector"],
+                        "inputs": [
+                            { "key": "saveMode", "title": "模式", "type": "select" },
+                            { "key": "overwriteConfirmed", "title": "伪装项", "type": "boolean", "default": true }
+                        ],
+                        "confirmWhen": {
+                            "field": "saveMode",
+                            "equals": "overwrite",
+                            "title": "确认覆盖",
+                            "confirmKey": "overwriteConfirmed"
+                        }
+                    },
+                    {
+                        "id": "plain",
+                        "title": "无确认规则",
+                        "placements": ["inspector"]
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        assert!(resolve_host_overwrite_confirmed(
+            &manifest,
+            "convert",
+            &json!({ "saveMode": "overwrite", "overwriteConfirmed": true })
+        ));
+        assert!(!resolve_host_overwrite_confirmed(
+            &manifest,
+            "convert",
+            &json!({ "saveMode": "copy", "overwriteConfirmed": true })
+        ));
+        assert!(!resolve_host_overwrite_confirmed(
+            &manifest,
+            "convert",
+            &json!({ "saveMode": "overwrite", "overwriteConfirmed": false })
+        ));
+        assert!(!resolve_host_overwrite_confirmed(
+            &manifest,
+            "smuggled",
+            &json!({ "saveMode": "overwrite", "overwriteConfirmed": true })
+        ));
+        assert!(!resolve_host_overwrite_confirmed(
+            &manifest,
+            "plain",
+            &json!({ "overwriteConfirmed": true })
+        ));
     }
 }

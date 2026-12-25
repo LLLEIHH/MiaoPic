@@ -74,6 +74,14 @@ pub fn normalize_rel_key(rel: &str) -> String {
     rel.replace('\\', "/").trim_start_matches('/').to_lowercase()
 }
 
+/// 提取规范化相对路径键的直属父目录键（根目录直属文件返回空串 `""`）。
+fn direct_parent_dir_key(rel_key: &str) -> &str {
+    match rel_key.rsplit_once('/') {
+        Some((parent, _)) => parent,
+        None => "",
+    }
+}
+
 /// 基于 `(nas_library_id, kind, canonical_key)` 生成跨平台一致的确定性 ID。
 pub fn deterministic_id(nas_library_id: &str, kind: &str, key: &str) -> String {
     let canonical = key.replace('\\', "/").to_lowercase();
@@ -197,6 +205,9 @@ pub struct DiskScanOptions<'a> {
     pub progress: Option<&'a dyn Fn(&DiskScanProgress)>,
     /// 可选目录 `mtime` 快照缓存（供阶段 3.2 低频 NAS 扫盘跳过未变动子目录的文件 `stat`）。
     pub dir_mtime_cache: Option<&'a mut HashMap<String, i64>>,
+    /// 强制跳过 `dir_mtime_cache` 读快路径执行一次全量文件 `stat`（仍会写回最新目录 `mtime`），
+    /// 用于定期兜底捕获 NTFS/SMB 上原地改写文件但不更新父目录 `mtime` 的变更。
+    pub force_full_stat: bool,
 }
 
 impl<'a> DiskScanOptions<'a> {
@@ -206,6 +217,7 @@ impl<'a> DiskScanOptions<'a> {
             cancel: None,
             progress: None,
             dir_mtime_cache: None,
+            force_full_stat: false,
         }
     }
 
@@ -215,6 +227,7 @@ impl<'a> DiskScanOptions<'a> {
             cancel: None,
             progress: None,
             dir_mtime_cache: None,
+            force_full_stat: false,
         }
     }
 }
@@ -281,28 +294,33 @@ fn scan_disk_inner(
     })?;
 
     // 阶段 2a：零锁递归遍历目录树（支持取消令牌与可选目录 mtime 快路径）
-    let mut discovered_dirs = Vec::new();
-    let mut discovered_files = Vec::new();
-    let mut failed_dir_prefixes = Vec::new();
-    let mut skipped_unchanged_prefixes = Vec::new();
-    let mut root_read_failed = false;
-
-    // 预先按目录归组已有资产，供目录 mtime 未变快路径直接保活
-    let mut next_dir_mtimes = HashMap::new();
-    walk_dir_tree(
-        root_path,
-        root_path,
-        &mut Vec::new(),
-        0,
-        opts.cancel.as_ref(),
-        opts.dir_mtime_cache.as_deref(),
-        &mut next_dir_mtimes,
-        &mut discovered_dirs,
-        &mut discovered_files,
-        &mut failed_dir_prefixes,
-        &mut skipped_unchanged_prefixes,
-        &mut root_read_failed,
-    );
+    let mut walk = WalkState {
+        root: root_path,
+        cancel: opts.cancel.as_ref(),
+        prev_dir_mtimes: if opts.force_full_stat {
+            None
+        } else {
+            opts.dir_mtime_cache.as_deref()
+        },
+        next_dir_mtimes: HashMap::new(),
+        discovered_dirs: Vec::new(),
+        discovered_files: Vec::new(),
+        failed_dir_prefixes: Vec::new(),
+        skipped_unchanged_direct_dirs: HashSet::new(),
+        skipped_unchanged_prefixes: Vec::new(),
+        root_read_failed: false,
+    };
+    walk_dir_tree(&mut walk, root_path, &mut Vec::new(), 0);
+    let WalkState {
+        next_dir_mtimes,
+        mut discovered_dirs,
+        discovered_files,
+        failed_dir_prefixes,
+        skipped_unchanged_direct_dirs,
+        skipped_unchanged_prefixes,
+        root_read_failed,
+        ..
+    } = walk;
     if root_read_failed {
         stats.elapsed_ms = started.elapsed().as_millis() as u64;
         return Ok(stats);
@@ -312,6 +330,12 @@ fn scan_disk_inner(
         stats.elapsed_ms = started.elapsed().as_millis() as u64;
         return Ok(stats);
     }
+
+    let is_skipped_unchanged = |rel_key: &str| {
+        let parent = direct_parent_dir_key(rel_key);
+        (!parent.is_empty() && skipped_unchanged_direct_dirs.contains(parent))
+            || skipped_unchanged_prefixes.iter().any(|p| rel_key.starts_with(p.as_str()))
+    };
 
     // 构建本次扫盘看到的路径集合，并找出失踪/离线资产作为移动/改名无损匹配的候选池
     let mut seen_rel_keys = HashSet::with_capacity(discovered_files.len());
@@ -326,7 +350,7 @@ fn scan_disk_inner(
             continue;
         }
         if failed_dir_prefixes.iter().any(|p| rel_key.starts_with(p.as_str()))
-            || skipped_unchanged_prefixes.iter().any(|p| rel_key.starts_with(p.as_str()))
+            || is_skipped_unchanged(rel_key.as_str())
         {
             continue;
         }
@@ -731,7 +755,7 @@ fn scan_disk_inner(
                     && !seen_rel_keys.contains(*rel_key)
                     && !claimed_relocated_keys.contains(*rel_key)
                     && !failed_dir_prefixes.iter().any(|p| rel_key.starts_with(p.as_str()))
-                    && !skipped_unchanged_prefixes.iter().any(|p| rel_key.starts_with(p.as_str()))
+                    && !is_skipped_unchanged(rel_key.as_str())
             })
             .map(|(_, e)| e.id.clone())
             .collect();
@@ -752,9 +776,14 @@ fn scan_disk_inner(
             })?;
         }
 
-        // 清理磁盘已不存在且无在线/引用素材且无挂靠画板的空文件夹（由深到浅）
-        if failed_dir_prefixes.is_empty() && skipped_unchanged_prefixes.is_empty() {
-            stats.folders_removed = cleanup_deleted_empty_folders(db, root_path)?;
+        // 清理磁盘已不存在且无在线/引用素材且无挂靠画板的空文件夹（由深到浅）：
+        // `walk_dir_tree` 始终枚举全部子目录（仅跳过未变目录的直属文件 stat），与 `skipped_unchanged_prefixes` 解耦。
+        if failed_dir_prefixes.is_empty() {
+            let seen_dir_keys: HashSet<String> = discovered_dirs
+                .iter()
+                .map(|segs| normalize_rel_key(&segs.join("/")))
+                .collect();
+            stats.folders_removed = cleanup_deleted_empty_folders(db, root_path, &seen_dir_keys)?;
         }
 
         // 更新目录 mtime 缓存供下次低频扫盘跳过未变动子树
@@ -775,7 +804,11 @@ fn scan_disk_inner(
 }
 
 /// 清理磁盘目录已不存在、且没有任何非回收站素材引用/子目录/挂靠画板的空文件夹。
-fn cleanup_deleted_empty_folders(db: &mut impl DbAccess, root_path: &Path) -> MiaoResult<u32> {
+fn cleanup_deleted_empty_folders(
+    db: &mut impl DbAccess,
+    root_path: &Path,
+    seen_dir_keys: &HashSet<String>,
+) -> MiaoResult<u32> {
     let candidates: Vec<(String, PathBuf)> = db.with_ro(|conn| {
         let mut stmt = conn.prepare_cached("SELECT id, parent_id, name, path FROM folders")?;
         let mut rows: Vec<(String, Option<String>, String, String)> = stmt
@@ -792,10 +825,20 @@ fn cleanup_deleted_empty_folders(db: &mut impl DbAccess, root_path: &Path) -> Mi
         Ok(out)
     })?;
 
-    // 在锁外检查目录是否存在于磁盘
+    // 在锁外检查目录是否存在于磁盘（本轮遍历已发现的目录直接跳过额外 stat）
     let missing_ids: Vec<String> = candidates
         .into_iter()
-        .filter(|(_, p)| !p.is_dir())
+        .filter(|(_, p)| {
+            let rel_key = p
+                .strip_prefix(root_path)
+                .ok()
+                .map(|r| normalize_rel_key(&r.to_string_lossy()))
+                .unwrap_or_default();
+            if !rel_key.is_empty() && seen_dir_keys.contains(&rel_key) {
+                return false;
+            }
+            !p.is_dir()
+        })
         .map(|(id, _)| id)
         .collect();
     if missing_ids.is_empty() {
@@ -1127,22 +1170,23 @@ fn ensure_folders_in_tx(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_dir_tree(
-    root: &Path,
-    dir: &Path,
-    segs: &mut Vec<String>,
-    depth: usize,
-    cancel: Option<&CancelToken>,
-    prev_dir_mtimes: Option<&HashMap<String, i64>>,
-    next_dir_mtimes: &mut HashMap<String, i64>,
-    out_dirs: &mut Vec<Vec<String>>,
-    out_files: &mut Vec<DiscoveredFile>,
-    failed_dir_prefixes: &mut Vec<String>,
-    skipped_unchanged_prefixes: &mut Vec<String>,
-    root_read_failed: &mut bool,
-) {
-    if depth > MAX_SCAN_DEPTH || is_cancelled(cancel) {
+struct WalkState<'a> {
+    root: &'a Path,
+    cancel: Option<&'a CancelToken>,
+    prev_dir_mtimes: Option<&'a HashMap<String, i64>>,
+    next_dir_mtimes: HashMap<String, i64>,
+    discovered_dirs: Vec<Vec<String>>,
+    discovered_files: Vec<DiscoveredFile>,
+    failed_dir_prefixes: Vec<String>,
+    /// 所有 `mtime` 未变且跳过了直属文件 `stat` 的目录键（不论是否包含子目录，按精确直属父目录匹配保活）。
+    skipped_unchanged_direct_dirs: HashSet<String>,
+    /// 叶子目录（`!has_child_dir`）且 `mtime` 未变的前缀列表。
+    skipped_unchanged_prefixes: Vec<String>,
+    root_read_failed: bool,
+}
+
+fn walk_dir_tree(state: &mut WalkState<'_>, dir: &Path, segs: &mut Vec<String>, depth: usize) {
+    if depth > MAX_SCAN_DEPTH || is_cancelled(state.cancel) {
         return;
     }
 
@@ -1153,20 +1197,22 @@ fn walk_dir_tree(
     };
     let dir_mtime = fs::metadata(dir).ok().map(|m| file_mtime_ms(&m)).unwrap_or(0);
     if dir_mtime > 0 {
-        next_dir_mtimes.insert(dir_rel_key.clone(), dir_mtime);
+        state.next_dir_mtimes.insert(dir_rel_key.clone(), dir_mtime);
     }
 
-    // 叶子目录 mtime 缓存快路径（仅在调用方启用 dir_mtime_cache 且本目录非根目录时允许检查）：
-    // 注意：由于目录内子目录增删不一定改变祖先目录 mtime，仍需枚举本层条目，仅对未变目录跳过其直属文件的 metadata stat。
-    let dir_unchanged = prev_dir_mtimes
+    // 目录 mtime 缓存快路径（仅在调用方启用 dir_mtime_cache 且本目录非根目录时允许检查）：
+    // 注意：由于目录内子目录增删不一定改变祖先目录 mtime，仍需枚举本层条目并递归全部子目录，
+    // 仅对未变目录跳过其直属文件的 metadata stat，并无条件登记到 `skipped_unchanged_direct_dirs`。
+    let dir_unchanged = state
+        .prev_dir_mtimes
         .and_then(|m| m.get(&dir_rel_key).copied())
         .is_some_and(|prev| prev > 0 && prev == dir_mtime);
 
     let Ok(entries) = fs::read_dir(dir) else {
         if segs.is_empty() {
-            *root_read_failed = true;
+            state.root_read_failed = true;
         } else {
-            failed_dir_prefixes.push(format!("{dir_rel_key}/"));
+            state.failed_dir_prefixes.push(format!("{dir_rel_key}/"));
         }
         return;
     };
@@ -1176,7 +1222,7 @@ fn walk_dir_tree(
 
     let mut has_child_dir = false;
     for entry in items {
-        if is_cancelled(cancel) {
+        if is_cancelled(state.cancel) {
             return;
         }
         let name = entry.file_name().to_string_lossy().to_string();
@@ -1191,21 +1237,8 @@ fn walk_dir_tree(
             }
             has_child_dir = true;
             segs.push(name);
-            out_dirs.push(segs.clone());
-            walk_dir_tree(
-                root,
-                &path,
-                segs,
-                depth + 1,
-                cancel,
-                prev_dir_mtimes,
-                next_dir_mtimes,
-                out_dirs,
-                out_files,
-                failed_dir_prefixes,
-                skipped_unchanged_prefixes,
-                root_read_failed,
-            );
+            state.discovered_dirs.push(segs.clone());
+            walk_dir_tree(state, &path, segs, depth + 1);
             segs.pop();
         } else if ft.is_file() && !should_skip_file_name(&name) {
             if dir_unchanged && !dir_rel_key.is_empty() {
@@ -1223,10 +1256,10 @@ fn walk_dir_tree(
                 continue;
             }
             let rel = path
-                .strip_prefix(root)
+                .strip_prefix(state.root)
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .unwrap_or(name);
-            out_files.push(DiscoveredFile {
+            state.discovered_files.push(DiscoveredFile {
                 abs_path: path,
                 rel_path: rel,
                 dir_segs: segs.clone(),
@@ -1237,7 +1270,10 @@ fn walk_dir_tree(
         }
     }
 
-    if dir_unchanged && !dir_rel_key.is_empty() && !has_child_dir {
-        skipped_unchanged_prefixes.push(format!("{dir_rel_key}/"));
+    if dir_unchanged && !dir_rel_key.is_empty() {
+        state.skipped_unchanged_direct_dirs.insert(dir_rel_key.clone());
+        if !has_child_dir {
+            state.skipped_unchanged_prefixes.push(format!("{dir_rel_key}/"));
+        }
     }
 }

@@ -1,8 +1,8 @@
 #pragma once
 
 #include <QByteArray>
+#include <QEvent>
 #include <QImage>
-#include <QPointer>
 #include <QQuickAsyncImageProvider>
 #include <QQuickImageResponse>
 #include <QSize>
@@ -29,16 +29,20 @@ class MediaImageResponse final : public QQuickImageResponse {
 public:
     MediaImageResponse(MediaRegistry* registry, QThreadPool* pool, MediaResolveMode mode,
                        QString rawId, QSize requestedSize);
-    ~MediaImageResponse() override { cancel(); }
+    ~MediaImageResponse() override;
 
     [[nodiscard]] QQuickTextureFactory* textureFactory() const override;
     [[nodiscard]] QString errorString() const override { return m_errorString; }
     void cancel() override;
 
+protected:
+    bool event(QEvent* ev) override;
+
 private:
+    struct DeliveryGate;
     friend struct RustThumbCallbackCtx;
 
-    static void deliver(QPointer<MediaImageResponse> resp, QImage image, QString error);
+    static void deliver(const std::shared_ptr<DeliveryGate>& gate, QImage image, QString error);
     bool resolveSourceOrFail(MediaRegistry* registry, const QString& key, const QString& kind,
                              MediaSourceEntry* outEntry);
     void startThumbRequest(MediaRegistry* registry, const QString& rawId, QSize requestedSize);
@@ -49,6 +53,7 @@ private:
     QImage m_image;
     QString m_errorString;
     std::shared_ptr<std::atomic_bool> m_cancelled;
+    std::shared_ptr<DeliveryGate> m_deliveryGate;
     std::atomic<uint64_t> m_rustTaskId{0};
     QByteArray m_rustCacheRootUtf8;
     std::shared_ptr<MediaRegistryState> m_registryState;

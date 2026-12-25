@@ -186,31 +186,24 @@ void LibraryController::startIndexedWatchers() {
         m_watchEventHandle.bind(this);
         m_watchBoundEpoch = expectedEpoch;
     }
-    // 异步在后台线程池启动目录监听：离线 SMB/NAS 目录探测绝不阻塞 GUI 主线程
-    const MiaoEngineHandle* rawEngine = m_engineCtrl->engineHandle().raw();
+    // 异步委托 Rust 引擎自有 Tokio 阻塞池启动目录监听：
+    // 1) 离线 SMB/NAS 探测绝不阻塞 GUI 主线程；
+    // 2) 由 Rust 端同步持有 Arc<MiaoEngineHandle> 并检查 shutting_down_flag，杜绝退出阶段 UAF。
     const QByteArray dbUtf8 = m_currentDbPath.toUtf8();
     void* userData = m_watchEventHandle.asUserData();
-    auto watchEpoch = m_watchEpoch;
 
-    UiAsync::runOnPool(
-        nullptr, this,
-        [rawEngine, dbUtf8, userData, watchEpoch, expectedEpoch]() -> int {
-            if (!watchEpoch || watchEpoch->load(std::memory_order_acquire) != expectedEpoch) {
-                return -1;
-            }
-            const FfiCallResult res = FfiCallResult::takeRaw(miaopic_watcher_start_all_indexed(
-                rawEngine, dbUtf8.constData(), 500, &LibraryController::onWatchEventStatic,
-                userData));
-            if (!res.isOk()) return -1;
-            return static_cast<int>(JsonUtil::parseObject(res.payloadJsonUtf8)
-                                        .value(QStringLiteral("started"))
-                                        .toArray()
-                                        .size());
-        },
-        [this, expectedEpoch](int startedCount) {
-            if (startedCount < 0) return;
+    FfiAsync::dispatchOrFail(
+        m_engineCtrl->engineHandle(), m_engineCtrl->dispatcher(), this,
+        miaopic_watcher_start_all_indexed_async,
+        [this, expectedEpoch, userData](const FfiCallResult& res) {
+            if (!res.isOk()) return;
+            const int startedCount = static_cast<int>(JsonUtil::parseObject(res.payloadJsonUtf8)
+                                                          .value(QStringLiteral("started"))
+                                                          .toArray()
+                                                          .size());
             if (!m_libraryOpen || m_readOnly || m_libraryEpoch != expectedEpoch ||
-                m_watchBoundEpoch != expectedEpoch) {
+                m_watchBoundEpoch != expectedEpoch ||
+                m_watchEventHandle.asUserData() != userData) {
                 // 启动期间已切库或停监听：立即停止滞后启动的旧库监听器，若新库已就绪则重新拉起新库监听
                 if (startedCount > 0 && m_engineCtrl != nullptr &&
                     m_engineCtrl->engineHandle().isValid()) {
@@ -219,7 +212,11 @@ void LibraryController::startIndexedWatchers() {
                     m_watcherCount = 0;
                     m_watcherSummary = QStringLiteral("未监听");
                     emit watcherStateChanged();
-                    if (m_libraryOpen && !m_readOnly) startIndexedWatchers();
+                    if (m_libraryOpen && !m_readOnly &&
+                        (m_libraryEpoch != expectedEpoch ||
+                         (m_watchBoundEpoch == m_libraryEpoch && m_watchEventHandle.isBound()))) {
+                        startIndexedWatchers();
+                    }
                 }
                 return;
             }
@@ -228,7 +225,9 @@ void LibraryController::startIndexedWatchers() {
                                    ? QStringLiteral("监听中（%1 槽）").arg(startedCount)
                                    : QStringLiteral("无索引监听");
             emit watcherStateChanged();
-        });
+        },
+        [](const FfiCallResult&) {}, dbUtf8.constData(), static_cast<uint32_t>(500),
+        &LibraryController::onWatchEventStatic, userData);
 }
 
 void LibraryController::stopAllWatchers() {

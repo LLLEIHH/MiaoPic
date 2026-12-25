@@ -52,6 +52,8 @@ struct TokenEntry {
     cancel: Arc<AtomicBool>,
     priority: ThumbPriority,
     queued: bool,
+    /// 该任务是否仍计入 `live_high`/`live_medium`/`live_low`；与外部 `cancel` 原子解耦，杜绝漏减或重复减。
+    live_counted: bool,
 }
 
 struct QueueInner {
@@ -85,16 +87,37 @@ impl QueueInner {
         }
     }
 
+    fn uncount_live(&mut self, task_id: u64) {
+        let Some(entry) = self.tokens.get_mut(&task_id) else {
+            return;
+        };
+        if entry.live_counted {
+            entry.live_counted = false;
+            let prio = entry.priority;
+            self.dec_live(prio);
+        }
+    }
+
+    fn remove_token(&mut self, task_id: u64) {
+        let Some(entry) = self.tokens.remove(&task_id) else {
+            return;
+        };
+        if entry.live_counted {
+            self.dec_live(entry.priority);
+        }
+    }
+
     /// 回收队列中已取消或超限淘汰的任务，返回待在锁外轻量通知取消回调的列表（保证 C++ 侧回调上下文零泄漏）。
     fn prune_queue_for(&mut self, priority: ThumbPriority, drained: &mut Vec<QueuedJob>) {
         let take_cancelled = |j: &QueuedJob| j.cancel.load(Ordering::Relaxed);
         match priority {
             ThumbPriority::High => {
                 if self.high.len() >= MAX_HIGH_QUEUE {
-                    let mut kept = Vec::with_capacity(self.high.len());
-                    for j in self.high.drain(..) {
+                    let old_high = std::mem::take(&mut self.high);
+                    let mut kept = Vec::with_capacity(old_high.len());
+                    for j in old_high {
                         if take_cancelled(&j) {
-                            self.tokens.remove(&j.id);
+                            self.remove_token(j.id);
                             drained.push(j);
                         } else {
                             kept.push(j);
@@ -104,10 +127,8 @@ impl QueueInner {
                     if kept.len() >= MAX_HIGH_QUEUE {
                         let excess = kept.len() - MAX_HIGH_QUEUE + 1;
                         for evicted in kept.drain(..excess) {
-                            if !evicted.cancel.swap(true, Ordering::AcqRel) {
-                                self.dec_live(ThumbPriority::High);
-                            }
-                            self.tokens.remove(&evicted.id);
+                            evicted.cancel.store(true, Ordering::Release);
+                            self.remove_token(evicted.id);
                             drained.push(evicted);
                         }
                     }
@@ -119,7 +140,7 @@ impl QueueInner {
                     let mut kept = VecDeque::with_capacity(self.medium.len());
                     while let Some(j) = self.medium.pop_front() {
                         if take_cancelled(&j) {
-                            self.tokens.remove(&j.id);
+                            self.remove_token(j.id);
                             drained.push(j);
                         } else {
                             kept.push_back(j);
@@ -127,10 +148,8 @@ impl QueueInner {
                     }
                     while kept.len() >= MAX_MEDIUM_QUEUE {
                         if let Some(evicted) = kept.pop_front() {
-                            if !evicted.cancel.swap(true, Ordering::AcqRel) {
-                                self.dec_live(ThumbPriority::Medium);
-                            }
-                            self.tokens.remove(&evicted.id);
+                            evicted.cancel.store(true, Ordering::Release);
+                            self.remove_token(evicted.id);
                             drained.push(evicted);
                         }
                     }
@@ -142,7 +161,7 @@ impl QueueInner {
                     let mut kept = VecDeque::with_capacity(self.low.len());
                     while let Some(j) = self.low.pop_front() {
                         if take_cancelled(&j) {
-                            self.tokens.remove(&j.id);
+                            self.remove_token(j.id);
                             drained.push(j);
                         } else {
                             kept.push_back(j);
@@ -150,10 +169,8 @@ impl QueueInner {
                     }
                     while kept.len() >= MAX_LOW_QUEUE {
                         if let Some(evicted) = kept.pop_front() {
-                            if !evicted.cancel.swap(true, Ordering::AcqRel) {
-                                self.dec_live(ThumbPriority::Low);
-                            }
-                            self.tokens.remove(&evicted.id);
+                            evicted.cancel.store(true, Ordering::Release);
+                            self.remove_token(evicted.id);
                             drained.push(evicted);
                         }
                     }
@@ -260,7 +277,10 @@ impl ThumbScheduler {
                 return id;
             }
             inner.prune_queue_for(priority, &mut drained);
-            inner.tokens.insert(id, TokenEntry { cancel, priority, queued: true });
+            inner.tokens.insert(
+                id,
+                TokenEntry { cancel, priority, queued: true, live_counted: true },
+            );
             inner.inc_live(priority);
             match priority {
                 ThumbPriority::High => inner.high.push(job),
@@ -280,13 +300,14 @@ impl ThumbScheduler {
             return false;
         }
         let mut inner = self.shared.inner.lock();
-        let Some(entry) = inner.tokens.get(&task_id) else {
+        let Some(entry) = inner.tokens.get_mut(&task_id) else {
             return false;
         };
-        let was_live = !entry.cancel.swap(true, Ordering::AcqRel);
+        entry.cancel.store(true, Ordering::Release);
         let prio = entry.priority;
-        let still_queued = entry.queued;
-        if was_live && still_queued {
+        let should_dec = entry.queued && entry.live_counted;
+        if should_dec {
+            entry.live_counted = false;
             inner.dec_live(prio);
             // 若前景队列已清空且后台 Low 队列正在等待，唤醒工作线程继续推进 Low 队列
             if inner.live_high == 0 && inner.live_medium == 0 && !inner.low.is_empty() {
@@ -329,8 +350,9 @@ impl ThumbScheduler {
                 return;
             }
             inner.shutdown = true;
-            for entry in inner.tokens.values() {
+            for entry in inner.tokens.values_mut() {
                 entry.cancel.store(true, Ordering::Relaxed);
+                entry.live_counted = false;
             }
             inner.live_high = 0;
             inner.live_medium = 0;
@@ -390,7 +412,7 @@ fn worker_loop(shared: Arc<SharedScheduler>) {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(id, &cancel)));
 
         let mut inner = shared.inner.lock();
-        inner.tokens.remove(&id);
+        inner.remove_token(id);
         if is_low {
             inner.active_low = inner.active_low.saturating_sub(1);
             if !inner.low.is_empty() {
@@ -414,40 +436,40 @@ fn worker_loop(shared: Arc<SharedScheduler>) {
 
 fn pop_next_job(inner: &mut QueueInner, cancelled_batch: &mut Vec<QueuedJob>) -> Option<QueuedJob> {
     while let Some(j) = inner.high.pop() {
-        if j.cancel.load(Ordering::Relaxed) {
-            inner.tokens.remove(&j.id);
+        if j.cancel.load(Ordering::Acquire) {
+            inner.remove_token(j.id);
             cancelled_batch.push(j);
             continue;
         }
         if let Some(t) = inner.tokens.get_mut(&j.id) {
             t.queued = false;
         }
-        inner.dec_live(ThumbPriority::High);
+        inner.uncount_live(j.id);
         return Some(j);
     }
     while let Some(j) = inner.medium.pop_front() {
-        if j.cancel.load(Ordering::Relaxed) {
-            inner.tokens.remove(&j.id);
+        if j.cancel.load(Ordering::Acquire) {
+            inner.remove_token(j.id);
             cancelled_batch.push(j);
             continue;
         }
         if let Some(t) = inner.tokens.get_mut(&j.id) {
             t.queued = false;
         }
-        inner.dec_live(ThumbPriority::Medium);
+        inner.uncount_live(j.id);
         return Some(j);
     }
     if (!inner.pause_low || inner.shutdown) && inner.active_low < inner.max_low_concurrency {
         while let Some(j) = inner.low.pop_front() {
-            if j.cancel.load(Ordering::Relaxed) {
-                inner.tokens.remove(&j.id);
+            if j.cancel.load(Ordering::Acquire) {
+                inner.remove_token(j.id);
                 cancelled_batch.push(j);
                 continue;
             }
             if let Some(t) = inner.tokens.get_mut(&j.id) {
                 t.queued = false;
             }
-            inner.dec_live(ThumbPriority::Low);
+            inner.uncount_live(j.id);
             inner.active_low += 1;
             return Some(j);
         }
@@ -500,5 +522,50 @@ mod tests {
         }
         sched.shutdown();
         assert_eq!(cancelled_hits.load(Ordering::SeqCst), 20);
+    }
+
+    #[test]
+    fn external_atomic_cancel_before_scheduler_cancel_or_pop_never_leaks_live_count() {
+        let sched = ThumbScheduler::new(2);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        for _ in 0..2 {
+            let g = Arc::clone(&gate);
+            sched.submit(ThumbPriority::High, move |_, _| {
+                let mut open = g.0.lock();
+                while !*open {
+                    g.1.wait(&mut open);
+                }
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // 1) 外部先置位原子后再调用 cancel(id)：live_high 必须立即精确减 1
+        let c1 = Arc::new(AtomicBool::new(false));
+        let id1 = sched.submit_with_cancel(ThumbPriority::High, Arc::clone(&c1), |_, _| {});
+        // 2) 外部先置位原子但不调用 cancel(id)，交由 pop_next_job 回收：出队后 live_high 必须清零
+        let c2 = Arc::new(AtomicBool::new(false));
+        let _id2 = sched.submit_with_cancel(ThumbPriority::High, Arc::clone(&c2), |_, _| {});
+
+        assert_eq!(sched.stats().pending_high, 2);
+        c1.store(true, Ordering::Release);
+        assert!(sched.cancel(id1));
+        assert_eq!(sched.stats().pending_high, 1, "外部提前置位后 cancel 仍应递减 live_high");
+        // 重复 cancel 不得二次递减
+        assert!(sched.cancel(id1));
+        assert_eq!(sched.stats().pending_high, 1);
+
+        c2.store(true, Ordering::Release);
+        {
+            let mut open = gate.0.lock();
+            *open = true;
+            gate.1.notify_all();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while sched.has_foreground_work() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(sched.stats().pending_high, 0);
+        assert!(!sched.has_foreground_work());
+        sched.shutdown();
     }
 }

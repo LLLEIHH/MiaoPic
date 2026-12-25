@@ -1,6 +1,8 @@
 //! Win32 无边框 DWM 圆角阴影窗口 + 60fps 动效定时器 + 后台安装/卸载线程调度。
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
@@ -26,8 +28,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, ShowWindow,
     TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCAPTION, ICON_BIG, ICON_SMALL,
     IDC_ARROW, IDC_HAND, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_MINIMIZE, SW_SHOW, WM_CLOSE,
-    WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN,
-    WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_TIMER, WNDCLASSW, WS_MINIMIZEBOX, WS_POPUP, WS_VISIBLE,
+    WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY,
+    WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_TIMER, WNDCLASSW, WS_MINIMIZEBOX,
+    WS_POPUP,
 };
 
 use crate::archive::ArchiveTrailer;
@@ -84,15 +87,6 @@ impl WindowApp {
         }
     }
 
-    fn destroy_window_safely(&mut self, hwnd: HWND) {
-        if self.destroyed {
-            return;
-        }
-        self.destroyed = true;
-        self.cancel.store(true, Ordering::Relaxed);
-        unsafe { DestroyWindow(hwnd); }
-    }
-
     fn redraw(&mut self) {
         let frame = render_frame(&mut self.pixmap, &self.state, self.scale);
         self.canvas.compose(&self.pixmap, &frame.texts, self.scale);
@@ -107,83 +101,6 @@ impl WindowApp {
     fn hit_at(&self, px_phys: i32, py_phys: i32) -> Option<ControlId> {
         let (lx, ly) = (px_phys as f32 / self.scale, py_phys as f32 / self.scale);
         self.hits.iter().rev().find(|h| h.contains(lx, ly)).map(|h| h.id)
-    }
-
-    /// 预检写权限并在需要时触发 UAC 提权重启；返回 `true` 表示已接管流程（重启或报错）。
-    fn try_elevate_if_needed(&mut self, hwnd: HWND, args: &str) -> bool {
-        let Err(err) = probe_dir_writable(&self.state.install_dir) else {
-            return false;
-        };
-        if err.kind() != std::io::ErrorKind::PermissionDenied || is_process_elevated() {
-            return false;
-        }
-        match relaunch_elevated(hwnd as isize, &self.exe_path, args) {
-            Ok(()) => self.destroy_window_safely(hwnd),
-            Err(msg) => {
-                self.state.error_message = msg;
-                self.state.page = Page::Error;
-            }
-        }
-        true
-    }
-
-    fn start_install(&mut self, hwnd: HWND) {
-        let Some(trailer) = self.trailer else {
-            self.state.error_message = "当前安装程序缺少内置安装包数据，请重新获取完整安装包。".into();
-            self.state.page = Page::Error;
-            return;
-        };
-        let clean_dir = self.state.install_dir.to_string_lossy().replace('"', "");
-        let args = format!(
-            "--autoinstall --dir \"{}\" --desktop {} --startmenu {}",
-            clean_dir.trim_end_matches('\\'),
-            u8::from(self.state.create_desktop),
-            u8::from(self.state.create_start_menu),
-        );
-        if self.try_elevate_if_needed(hwnd, &args) {
-            return;
-        }
-
-        self.join_worker();
-        self.state.page = Page::Installing;
-        self.state.step = InstallStep::Verify;
-        self.state.target_progress = 0.02;
-        self.state.display_progress = 0.02;
-        self.state.extracted_bytes = 0;
-        self.state.total_bytes = trailer.raw_total_bytes;
-        self.state.total_files = trailer.file_count;
-        self.state.current_file = "正在校验安装包 CRC32 完整性...".into();
-
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.cancel = cancel.clone();
-        let (rx, handle) = spawn_install_worker(
-            self.exe_path.clone(),
-            trailer,
-            self.state.install_dir.clone(),
-            self.state.create_desktop,
-            self.state.create_start_menu,
-            cancel,
-        );
-        self.rx = Some(rx);
-        self.worker_handle = Some(handle);
-        self.sync_animation_timer(hwnd);
-    }
-
-    fn start_uninstall(&mut self, hwnd: HWND) {
-        if self.try_elevate_if_needed(hwnd, "--uninstall --autouninstall") {
-            return;
-        }
-        self.join_worker();
-        self.state.page = Page::Uninstalling;
-        self.state.target_progress = 0.25;
-        self.state.display_progress = 0.15;
-        self.state.current_file = "正在按安装清单精准清理程序文件...".into();
-        self.schedule_cleanup_on_exit = None;
-        let dir = self.state.install_dir.clone();
-        let (rx, handle) = spawn_uninstall_worker(dir);
-        self.rx = Some(rx);
-        self.worker_handle = Some(handle);
-        self.sync_animation_timer(hwnd);
     }
 
     fn poll_worker(&mut self, hwnd: HWND) {
@@ -236,55 +153,193 @@ impl WindowApp {
             self.sync_animation_timer(hwnd);
         }
     }
+}
 
-    fn on_click(&mut self, hwnd: HWND, id: ControlId) {
-        match id {
-            ControlId::Minimize => unsafe { ShowWindow(hwnd, SW_MINIMIZE); },
-            ControlId::Close => self.destroy_window_safely(hwnd),
-            ControlId::BrowseDir => {
-                if let Some(dir) = pick_install_folder(hwnd as isize) {
-                    self.state.free_space_bytes = free_space_bytes(&dir);
-                    self.state.install_dir = dir;
+/// 销毁窗口前必须释放所有 `RefCell` 借用，因为 `DestroyWindow` 会同步重入 `wnd_proc(WM_DESTROY / WM_NCDESTROY)`。
+fn destroy_window_safely(app_rc: &Rc<RefCell<WindowApp>>, hwnd: HWND) {
+    let should_destroy = {
+        let mut app = app_rc.borrow_mut();
+        if app.destroyed {
+            false
+        } else {
+            app.destroyed = true;
+            app.cancel.store(true, Ordering::Relaxed);
+            true
+        }
+    };
+    if should_destroy {
+        unsafe { DestroyWindow(hwnd); }
+    }
+}
+
+/// 预检写权限并在需要时触发 UAC 提权重启；返回 `true` 表示已接管流程（重启或报错）。
+/// 全程不跨 `ShellExecuteW` / `DestroyWindow` 持有 `RefCell` 借用，避免重入 `wnd_proc` 产生借用冲突或别名 UB。
+fn try_elevate_if_needed(app_rc: &Rc<RefCell<WindowApp>>, hwnd: HWND, args: &str) -> bool {
+    let (install_dir, exe_path) = {
+        let app = app_rc.borrow();
+        (app.state.install_dir.clone(), app.exe_path.clone())
+    };
+    let Err(err) = probe_dir_writable(&install_dir) else {
+        return false;
+    };
+    if err.kind() != std::io::ErrorKind::PermissionDenied || is_process_elevated() {
+        return false;
+    }
+    match relaunch_elevated(hwnd as isize, &exe_path, args) {
+        Ok(()) => destroy_window_safely(app_rc, hwnd),
+        Err(msg) => {
+            let mut app = app_rc.borrow_mut();
+            app.state.error_message = msg;
+            app.state.page = Page::Error;
+        }
+    }
+    true
+}
+
+fn start_install(app_rc: &Rc<RefCell<WindowApp>>, hwnd: HWND) {
+    let prep = {
+        let mut app = app_rc.borrow_mut();
+        let Some(trailer) = app.trailer else {
+            app.state.error_message = "当前安装程序缺少内置安装包数据，请重新获取完整安装包。".into();
+            app.state.page = Page::Error;
+            return;
+        };
+        let clean_dir = app.state.install_dir.to_string_lossy().replace('"', "");
+        let args = format!(
+            "--autoinstall --dir \"{}\" --desktop {} --startmenu {}",
+            clean_dir.trim_end_matches('\\'),
+            u8::from(app.state.create_desktop),
+            u8::from(app.state.create_start_menu),
+        );
+        (trailer, args)
+    };
+    let (trailer, args) = prep;
+    if try_elevate_if_needed(app_rc, hwnd, &args) {
+        return;
+    }
+
+    let mut app = app_rc.borrow_mut();
+    if app.destroyed {
+        return;
+    }
+    app.join_worker();
+    app.state.page = Page::Installing;
+    app.state.step = InstallStep::Verify;
+    app.state.target_progress = 0.02;
+    app.state.display_progress = 0.02;
+    app.state.extracted_bytes = 0;
+    app.state.total_bytes = trailer.raw_total_bytes;
+    app.state.total_files = trailer.file_count;
+    app.state.current_file = "正在校验安装包 CRC32 完整性...".into();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    app.cancel = cancel.clone();
+    let (rx, handle) = spawn_install_worker(
+        app.exe_path.clone(),
+        trailer,
+        app.state.install_dir.clone(),
+        app.state.create_desktop,
+        app.state.create_start_menu,
+        cancel,
+    );
+    app.rx = Some(rx);
+    app.worker_handle = Some(handle);
+    app.sync_animation_timer(hwnd);
+}
+
+fn start_uninstall(app_rc: &Rc<RefCell<WindowApp>>, hwnd: HWND) {
+    if try_elevate_if_needed(app_rc, hwnd, "--uninstall --autouninstall") {
+        return;
+    }
+    let mut app = app_rc.borrow_mut();
+    if app.destroyed {
+        return;
+    }
+    app.join_worker();
+    app.state.page = Page::Uninstalling;
+    app.state.target_progress = 0.25;
+    app.state.display_progress = 0.15;
+    app.state.current_file = "正在按安装清单精准清理程序文件...".into();
+    app.schedule_cleanup_on_exit = None;
+    let dir = app.state.install_dir.clone();
+    let (rx, handle) = spawn_uninstall_worker(dir);
+    app.rx = Some(rx);
+    app.worker_handle = Some(handle);
+    app.sync_animation_timer(hwnd);
+}
+
+fn handle_click(app_rc: &Rc<RefCell<WindowApp>>, hwnd: HWND, id: ControlId) {
+    match id {
+        ControlId::Minimize => unsafe { ShowWindow(hwnd, SW_MINIMIZE); },
+        ControlId::Close => destroy_window_safely(app_rc, hwnd),
+        ControlId::BrowseDir => {
+            if let Some(dir) = pick_install_folder(hwnd as isize) {
+                let free = free_space_bytes(&dir);
+                let mut app = app_rc.borrow_mut();
+                if !app.destroyed {
+                    app.state.free_space_bytes = free;
+                    app.state.install_dir = dir;
                 }
             }
-            ControlId::ToggleDesktop => self.state.create_desktop = !self.state.create_desktop,
-            ControlId::ToggleStartMenu => self.state.create_start_menu = !self.state.create_start_menu,
-            ControlId::PrimaryAction => match self.state.page {
-                Page::Welcome => self.start_install(hwnd),
+        }
+        ControlId::ToggleDesktop => {
+            let mut app = app_rc.borrow_mut();
+            app.state.create_desktop = !app.state.create_desktop;
+        }
+        ControlId::ToggleStartMenu => {
+            let mut app = app_rc.borrow_mut();
+            app.state.create_start_menu = !app.state.create_start_menu;
+        }
+        ControlId::PrimaryAction => {
+            let page = app_rc.borrow().state.page;
+            match page {
+                Page::Welcome => start_install(app_rc, hwnd),
                 Page::Complete => {
-                    let _ = launch_installed_app(&self.state.install_dir);
-                    self.destroy_window_safely(hwnd);
+                    let dir = app_rc.borrow().state.install_dir.clone();
+                    let _ = launch_installed_app(&dir);
+                    destroy_window_safely(app_rc, hwnd);
                 }
                 Page::Error => {
-                    self.state.page = if self.state.is_uninstall {
+                    let mut app = app_rc.borrow_mut();
+                    app.state.page = if app.state.is_uninstall {
                         Page::UninstallConfirm
                     } else {
                         Page::Welcome
                     };
                 }
-                Page::UninstallConfirm => self.start_uninstall(hwnd),
-                Page::Uninstalled => self.destroy_window_safely(hwnd),
+                Page::UninstallConfirm => start_uninstall(app_rc, hwnd),
+                Page::Uninstalled => destroy_window_safely(app_rc, hwnd),
                 _ => {}
-            },
-            ControlId::SecondaryAction => {
-                if matches!(self.state.page, Page::Complete | Page::Error | Page::UninstallConfirm) {
-                    self.destroy_window_safely(hwnd);
-                }
+            }
+        }
+        ControlId::SecondaryAction => {
+            let page = app_rc.borrow().state.page;
+            if matches!(page, Page::Complete | Page::Error | Page::UninstallConfirm) {
+                destroy_window_safely(app_rc, hwnd);
             }
         }
     }
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowApp;
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<WindowApp>;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
-    let app = &mut *ptr;
+    if msg == WM_NCDESTROY {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        let _ = Rc::from_raw(ptr);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    // 临时增加 Rc 强引用计数，确保即便本消息同步触发 DestroyWindow/WM_NCDESTROY 也不会悬垂释放
+    Rc::increment_strong_count(ptr);
+    let app_rc = Rc::from_raw(ptr);
 
     match msg {
         WM_ERASEBKGND => 1,
         WM_TIMER => {
+            let mut app = app_rc.borrow_mut();
             if !app.destroyed {
                 let now = Instant::now();
                 let dt = (now - app.last_tick).as_secs_f32().clamp(0.001, 0.1);
@@ -302,12 +357,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
-            app.canvas.present(hdc);
+            app_rc.borrow().canvas.present(hdc);
             EndPaint(hwnd, &ps);
             0
         }
         WM_MOUSEMOVE => {
             let (x, y) = lparam_xy(lparam);
+            let mut app = app_rc.borrow_mut();
             let next = app.hit_at(x, y);
             if next != app.state.hover {
                 app.state.hover = next;
@@ -316,16 +372,25 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             0
         }
         WM_SETCURSOR => {
-            let cursor_id = if app.state.hover.is_some() { IDC_HAND } else { IDC_ARROW };
+            let has_hover = app_rc.borrow().state.hover.is_some();
+            let cursor_id = if has_hover { IDC_HAND } else { IDC_ARROW };
             SetCursor(LoadCursorW(std::ptr::null_mut(), cursor_id));
             1
         }
         WM_LBUTTONDOWN => {
             let (x, y) = lparam_xy(lparam);
-            if let Some(id) = app.hit_at(x, y) {
-                app.state.pressed = Some(id);
-                app.redraw_now(hwnd);
-            } else if (y as f32 / app.scale) < 52.0 || (x as f32 / app.scale) < 248.0 {
+            let should_drag = {
+                let mut app = app_rc.borrow_mut();
+                if let Some(id) = app.hit_at(x, y) {
+                    app.state.pressed = Some(id);
+                    app.redraw_now(hwnd);
+                    false
+                } else {
+                    (y as f32 / app.scale) < 52.0 || (x as f32 / app.scale) < 248.0
+                }
+            };
+            // 已释放 RefCell 借用后再发同步拖拽消息，允许 Windows 内部模态循环安全重入 wnd_proc
+            if should_drag {
                 ReleaseCapture();
                 SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as WPARAM, 0);
             }
@@ -333,27 +398,36 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_LBUTTONUP => {
             let (x, y) = lparam_xy(lparam);
-            if let Some(id) = app.state.pressed.take() {
-                if app.hit_at(x, y) == Some(id) {
-                    app.on_click(hwnd, id);
-                }
+            let clicked = {
+                let mut app = app_rc.borrow_mut();
+                app.state
+                    .pressed
+                    .take()
+                    .filter(|&id| app.hit_at(x, y) == Some(id))
+            };
+            if let Some(id) = clicked {
+                handle_click(&app_rc, hwnd, id);
             }
+            let mut app = app_rc.borrow_mut();
             if !app.destroyed {
                 app.redraw_now(hwnd);
             }
             0
         }
         WM_CLOSE => {
-            app.destroy_window_safely(hwnd);
+            destroy_window_safely(&app_rc, hwnd);
             0
         }
         WM_DESTROY => {
-            app.destroyed = true;
-            app.sync_animation_timer(hwnd);
-            // 等待后台解压/卸载线程完全退出，防止进程退出强杀写盘中的文件或遗留半截状态
-            app.join_worker();
-            if let Some(dir) = app.schedule_cleanup_on_exit.take() {
-                schedule_cleanup_dir(&dir);
+            {
+                let mut app = app_rc.borrow_mut();
+                app.destroyed = true;
+                app.sync_animation_timer(hwnd);
+                // 等待后台解压/卸载线程完全退出，防止进程退出强杀写盘中的文件或遗留半截状态
+                app.join_worker();
+                if let Some(dir) = app.schedule_cleanup_on_exit.take() {
+                    schedule_cleanup_dir(&dir);
+                }
             }
             PostQuitMessage(0);
             0
@@ -379,7 +453,7 @@ pub fn run_gui(
         let phys_w = (WINDOW_W as f32 * scale).round() as u32;
         let phys_h = (WINDOW_H as f32 * scale).round() as u32;
 
-        let mut app = Box::new(WindowApp {
+        let app = Rc::new(RefCell::new(WindowApp {
             state,
             scale,
             pixmap: Pixmap::new(phys_w, phys_h).ok_or("创建绘图缓冲区失败")?,
@@ -394,8 +468,8 @@ pub fn run_gui(
             cancel: Arc::new(AtomicBool::new(false)),
             destroyed: false,
             schedule_cleanup_on_exit: None,
-        });
-        app.redraw();
+        }));
+        app.borrow_mut().redraw();
 
         let hinst = GetModuleHandleW(std::ptr::null());
         let (class_name, title) = (to_wide_null("MiaoPicCustomInstallerClass"), to_wide_null("MiaoPic 安装程序"));
@@ -412,8 +486,9 @@ pub fn run_gui(
 
         let pos_x = ((GetSystemMetrics(SM_CXSCREEN) - phys_w as i32) / 2).max(0);
         let pos_y = ((GetSystemMetrics(SM_CYSCREEN) - phys_h as i32) / 2).max(0);
+        // 延迟至挂载 GWLP_USERDATA 后再通过 ShowWindow 显示，避免首帧消息早于状态绑定
         let hwnd = CreateWindowExW(
-            0, class_name.as_ptr(), title.as_ptr(), WS_POPUP | WS_MINIMIZEBOX | WS_VISIBLE,
+            0, class_name.as_ptr(), title.as_ptr(), WS_POPUP | WS_MINIMIZEBOX,
             pos_x, pos_y, phys_w as i32, phys_h as i32,
             std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null(),
         );
@@ -430,29 +505,31 @@ pub fn run_gui(
             SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, icon as LPARAM);
         }
 
-        let app_ptr = Box::into_raw(app);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
+        let app_raw = Rc::into_raw(Rc::clone(&app));
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_raw as isize);
         if auto_start {
-            let app_ref = &mut *app_ptr;
-            match app_ref.state.page {
-                Page::Welcome => app_ref.start_install(hwnd),
-                Page::UninstallConfirm => app_ref.start_uninstall(hwnd),
+            let page = app.borrow().state.page;
+            match page {
+                Page::Welcome => start_install(&app, hwnd),
+                Page::UninstallConfirm => start_uninstall(&app, hwnd),
                 _ => {}
             }
+            let mut app_ref = app.borrow_mut();
             if !app_ref.destroyed {
                 app_ref.redraw();
             }
         }
-        if !(*app_ptr).destroyed {
+        let still_alive = !app.borrow().destroyed;
+        if still_alive {
             ShowWindow(hwnd, SW_SHOW);
-            (*app_ptr).sync_animation_timer(hwnd);
+            app.borrow_mut().sync_animation_timer(hwnd);
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
-        Box::from_raw(app_ptr).join_worker();
+        app.borrow_mut().join_worker();
     }
     Ok(())
 }

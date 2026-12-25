@@ -80,6 +80,9 @@ pub struct EvictReport {
 /// 本地 SSD `thumb_cache.db` 线程安全句柄（WAL 并发只读池 + 单写连接，零增加常驻内存）。
 pub struct ThumbCacheIndex {
     db_path: PathBuf,
+    /// 串行化物理文件 `(bucket_size, source_hash)` 的写入/复用索引与 GC unlink，彻底消除 TOCTOU 误删竞态。
+    /// 严格锁序：始终先持 `hash_gc_lock`，再持 `conn`（严禁反向获取）。
+    hash_gc_lock: Mutex<()>,
     conn: Mutex<Connection>,
     read_pool: Mutex<Vec<Connection>>,
     pending_touches: Mutex<HashMap<String, i64>>,
@@ -128,6 +131,7 @@ impl ThumbCacheIndex {
 
         Ok(Self {
             db_path,
+            hash_gc_lock: Mutex::new(()),
             conn: Mutex::new(conn),
             read_pool: Mutex::new(Vec::with_capacity(MAX_READER_CONNS)),
             pending_touches: Mutex::new(HashMap::with_capacity(TOUCH_FLUSH_THRESHOLD)),
@@ -172,17 +176,72 @@ impl ThumbCacheIndex {
         query_record(&self.conn.lock(), asset_id)
     }
 
+    /// 在内容寻址 GC 互斥锁保护下执行短时磁盘复用读取/探头，防止并发淘汰在读取中途删除物理文件。
+    /// 调用方严禁在闭包内回调本 `ThumbCacheIndex` 的写方法（避免重入死锁）。
+    pub(crate) fn with_hash_gc<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _gc = self.hash_gc_lock.lock();
+        f()
+    }
+
     /// 写入或更新一条缩略图元数据记录，并维护 O(1) 原子统计。
     pub fn upsert(&self, rec: &ThumbCacheRecord) -> MiaoResult<()> {
-        self.upsert_inner(rec, None)
+        self.upsert_inner(rec, None, None, false).map(|_| ())
     }
 
     /// 写入或更新一条记录，并在升桶/换哈希后自动清理不再被任何资产引用的旧磁盘文件（防孤儿文件累积）。
     pub fn upsert_with_gc(&self, cache: &CacheStore, rec: &ThumbCacheRecord) -> MiaoResult<()> {
-        self.upsert_inner(rec, Some(cache))
+        self.upsert_inner(rec, Some(cache), None, false).map(|_| ())
     }
 
-    fn upsert_inner(&self, rec: &ThumbCacheRecord, gc_cache: Option<&CacheStore>) -> MiaoResult<()> {
+    /// 写入或更新记录并在 GC 锁保护下确保目标物理 WebP 存在（若落盘与入库间恰遭并发淘汰则原地补写），并回收旧孤儿文件。
+    pub fn upsert_with_gc_and_bytes(
+        &self,
+        cache: &CacheStore,
+        rec: &ThumbCacheRecord,
+        webp_bytes: Option<&[u8]>,
+    ) -> MiaoResult<()> {
+        self.upsert_inner(rec, Some(cache), webp_bytes, false).map(|_| ())
+    }
+
+    /// 仅当目标物理 WebP 文件在 GC 锁保护下仍存在于磁盘时才写入索引行（供无内存字节复用的预生成避免悬空引用）。
+    pub fn upsert_with_gc_if_present(
+        &self,
+        cache: &CacheStore,
+        rec: &ThumbCacheRecord,
+    ) -> MiaoResult<bool> {
+        self.upsert_inner(rec, Some(cache), None, true)
+    }
+
+    /// 在 GC 互斥锁下原子完成“确保物理文件写入 + 写入 SQLite 引用 + 回收旧孤儿”，彻底消除写盘与并发淘汰竞态。
+    pub fn write_and_upsert(
+        &self,
+        cache: &CacheStore,
+        rec: &ThumbCacheRecord,
+        webp_bytes: &[u8],
+    ) -> MiaoResult<()> {
+        self.upsert_inner(rec, Some(cache), Some(webp_bytes), false).map(|_| ())
+    }
+
+    fn upsert_inner(
+        &self,
+        rec: &ThumbCacheRecord,
+        gc_cache: Option<&CacheStore>,
+        ensure_webp: Option<&[u8]>,
+        require_existing_file: bool,
+    ) -> MiaoResult<bool> {
+        // 严格锁序：始终先持 hash_gc_lock，再持 self.conn；使并发淘汰与新引用入库严格串行。
+        let _gc_guard = self.hash_gc_lock.lock();
+        if let Some(cache) = gc_cache.filter(|c| {
+            !rec.source_hash.is_empty()
+                && !c.contains_bucket_thumb(rec.bucket_size, &rec.source_hash)
+        }) {
+            if let Some(bytes) = ensure_webp {
+                let _ = cache.write_bucket_thumb(rec.bucket_size, &rec.source_hash, bytes, false);
+            } else if require_existing_file {
+                return Ok(false);
+            }
+        }
+
         let mut unlink_target: Option<(u32, String)> = None;
         {
             let conn = self.conn.lock();
@@ -293,9 +352,38 @@ impl ThumbCacheIndex {
 
         self.pending_touches.lock().remove(&rec.asset_id);
         if let (Some(cache), Some((old_bucket, old_hash))) = (gc_cache, unlink_target) {
-            let _ = cache.remove_bucket_thumb(old_bucket, &old_hash);
+            // 仍在 _gc_guard 保护下复核引用计数为 0 后再执行物理 unlink，杜绝并发误删
+            let still_zero = count_hash_refs(&self.conn.lock(), old_bucket, &old_hash) == 0;
+            if still_zero {
+                let _ = cache.remove_bucket_thumb(old_bucket, &old_hash);
+            }
         }
-        Ok(())
+        Ok(true)
+    }
+
+    /// 在 `hash_gc_lock` 保护下复核每个候选 `(bucket, hash)` 仍无任何 DB 引用后再删除物理文件，
+    /// 彻底消除 `evict_to_quota` 释放 `conn` 后与并发 `upsert` 之间的 TOCTOU 误删。
+    fn unlink_if_unreferenced(&self, cache: &CacheStore, targets: &[(u32, String)]) {
+        if targets.is_empty() {
+            return;
+        }
+        let _gc_guard = self.hash_gc_lock.lock();
+        let still_orphaned: Vec<(u32, &str)> = {
+            let conn = self.conn.lock();
+            let mut out: Vec<(u32, &str)> = Vec::with_capacity(targets.len());
+            for (bucket, hash) in targets {
+                if !hash.is_empty()
+                    && !out.iter().any(|(b, h)| *b == *bucket && *h == hash.as_str())
+                    && count_hash_refs(&conn, *bucket, hash) == 0
+                {
+                    out.push((*bucket, hash.as_str()));
+                }
+            }
+            out
+        };
+        for (bucket, hash) in still_orphaned {
+            let _ = cache.remove_bucket_thumb(bucket, hash);
+        }
     }
 
     /// 缓冲刷新最近访问时间戳（满批统一落盘，避免每次磁盘命中写放大与 SQLite 锁竞争）。
@@ -364,6 +452,7 @@ impl ThumbCacheIndex {
 
     /// 清空全部元数据记录（用户手动清空缩略图缓存时调用）。
     pub fn clear_all(&self) -> MiaoResult<()> {
+        let _gc_guard = self.hash_gc_lock.lock();
         self.pending_touches.lock().clear();
         self.conn.lock().execute("DELETE FROM thumb_cache", [])?;
         self.cached_file_count.store(0, Ordering::Relaxed);
@@ -514,10 +603,8 @@ impl ThumbCacheIndex {
                 (files_to_unlink, batch_deleted_rows, batch_freed_files, batch_freed_bytes)
             };
 
-            // 已释放 self.conn 互斥锁后再执行物理文件 unlink，避免磁盘 I/O 阻塞 SQLite 写入
-            for (bucket, hash) in &files_to_unlink {
-                let _ = cache.remove_bucket_thumb(*bucket, hash);
-            }
+            // 在 hash_gc_lock 保护下复核引用计数为 0 后再执行物理 unlink，杜绝与并发 upsert 的 TOCTOU 误删
+            self.unlink_if_unreferenced(cache, &files_to_unlink);
             evicted_files += batch_freed_files;
             freed_bytes = freed_bytes.saturating_add(batch_freed_bytes);
 
@@ -664,5 +751,110 @@ fn atomic_sub(val: &AtomicU64, delta: u64) {
         .is_err()
     {
         cur = val.load(Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    fn make_record(asset_id: &str, bucket: u32, hash: &str, bytes: u64, ts: i64) -> ThumbCacheRecord {
+        ThumbCacheRecord {
+            asset_id: asset_id.to_string(),
+            file_mtime_ns: 1,
+            bucket_size: bucket,
+            tier: ThumbTier::Speed,
+            thumb_width: 256,
+            thumb_height: 256,
+            is_cropped: false,
+            byte_size: bytes,
+            last_accessed_at: ts,
+            source_hash: hash.to_string(),
+            color_pipe_ver: COLOR_PIPE_VERSION,
+        }
+    }
+
+    #[test]
+    fn concurrent_evict_and_upsert_same_hash_never_leaves_missing_disk_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cache = Arc::new(CacheStore::new(tmp.path()));
+        let index = Arc::new(ThumbCacheIndex::open(tmp.path()).unwrap());
+
+        let shared_hash = "deadbeef01234567";
+        let alt_hash = "cafebabe89abcdef";
+        let payload = vec![0x52u8; 4096];
+
+        // 预写入热点共享哈希与大量触发配额淘汰的旧条目
+        cache.write_bucket_thumb(512, shared_hash, &payload, true).unwrap();
+        cache.write_bucket_thumb(512, alt_hash, &payload, true).unwrap();
+        index.upsert(&make_record("seed_shared", 512, shared_hash, 4096, 1)).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let idx_evict = Arc::clone(&index);
+        let cache_evict = Arc::clone(&cache);
+        let stop_evict = Arc::clone(&stop);
+
+        // 淘汰线程持续按小配额（16 KiB，目标 90% = 14.4 KiB，约保留 3 个最新 4 KiB 文件）循环淘汰
+        let evictor = std::thread::spawn(move || {
+            let mut rounds = 0usize;
+            while !stop_evict.load(Ordering::Relaxed) || rounds < 20 {
+                let _ = idx_evict.evict_to_quota(&cache_evict, 16 * 1024, 512, ThumbTier::Speed);
+                rounds += 1;
+            }
+        });
+
+        // 切换线程反复在 shared_hash 与 alt_hash 之间做 upsert_with_gc 触发旧文件 GC
+        let idx_flip = Arc::clone(&index);
+        let cache_flip = Arc::clone(&cache);
+        let payload_flip = payload.clone();
+        let flipper = std::thread::spawn(move || {
+            for i in 0..120i64 {
+                let h = if i % 2 == 0 { shared_hash } else { alt_hash };
+                let rec = make_record("flip_asset", 512, h, 4096, 10_000 + i);
+                idx_flip.write_and_upsert(&cache_flip, &rec, &payload_flip).unwrap();
+            }
+        });
+
+        // 写入线程持续向同一 (512, shared_hash) 写入新资产行与背景填充行
+        for i in 0..160i64 {
+            let filler_hash = format!("fill{i:012x}");
+            let filler_rec = make_record(&format!("filler_{i}"), 512, &filler_hash, 4096, 100 + i);
+            index.write_and_upsert(&cache, &filler_rec, &payload).unwrap();
+
+            let shared_rec =
+                make_record(&format!("live_shared_{i}"), 512, shared_hash, 4096, 50_000 + i);
+            index.write_and_upsert(&cache, &shared_rec, &payload).unwrap();
+        }
+
+        flipper.join().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        evictor.join().unwrap();
+
+        // 核心不变量：所有仍在 thumb_cache 表中存活的记录，其对应的内容寻址 WebP 文件必须仍存在于磁盘
+        let surviving: Vec<(String, u32, String)> = {
+            let conn = index.conn.lock();
+            let mut stmt = conn
+                .prepare("SELECT asset_id, bucket_size, source_hash FROM thumb_cache WHERE source_hash != ''")
+                .unwrap();
+            stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?.max(0) as u32,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect()
+        };
+        assert!(!surviving.is_empty(), "应存在存活缩略图记录");
+        for (asset_id, bucket, hash) in surviving {
+            assert!(
+                cache.contains_bucket_thumb(bucket, &hash),
+                "存活记录 asset_id={asset_id} 指向的 ({bucket}, {hash}) 磁盘文件被并发淘汰误删"
+            );
+        }
     }
 }

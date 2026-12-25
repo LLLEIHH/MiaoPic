@@ -459,8 +459,15 @@ impl<F: FnOnce(u64, MiaoResult<ThumbResolveOutput>)> Drop for PanicSafeCallback<
     }
 }
 
+enum HandoffState {
+    /// 主工作线程已决定移交重型队列但尚未获得 `heavy_id`；期间到来的 `cancel()` 置位标记并通知 `heavy_cancel`。
+    Pending { heavy_cancel: Arc<AtomicBool>, cancelled: bool },
+    /// 已成功提交到 `heavy_scheduler`，持独立取消原子与 `heavy_id`。
+    Submitted { heavy_id: u64, heavy_cancel: Arc<AtomicBool> },
+}
+
 struct HandoffCleanupGuard<'a> {
-    map: &'a Mutex<HashMap<u64, (u64, Arc<AtomicBool>)>>,
+    map: &'a Mutex<HashMap<u64, HandoffState>>,
     primary_id: u64,
 }
 impl Drop for HandoffCleanupGuard<'_> {
@@ -477,7 +484,7 @@ pub struct ThumbEngine {
     scheduler: ThumbScheduler,
     /// 重型原图解码/懒升级隔离双通道：防止慢原图占满 `DecodeGate` 阻塞快速 SSD 缓存命中工作线程。
     heavy_scheduler: ThumbScheduler,
-    handoff_cancels: Mutex<HashMap<u64, (u64, Arc<AtomicBool>)>>,
+    handoff_cancels: Mutex<HashMap<u64, HandoffState>>,
     prewarm_groups: Mutex<HashMap<u8, Vec<u64>>>,
     config: RwLock<ThumbEngineConfig>,
     system_ram_bytes: u64,
@@ -676,11 +683,9 @@ impl ThumbEngine {
     {
         let engine = Arc::clone(self);
         let priority = req.priority;
-        let shared_cancel = Arc::new(AtomicBool::new(false));
-        let cancel_for_job = Arc::clone(&shared_cancel);
-        self.scheduler.submit_with_cancel(priority, shared_cancel, move |task_id, cancel| {
+        self.scheduler.submit(priority, move |task_id, cancel| {
             let guard = PanicSafeCallback { task_id, cb: Some(on_done) };
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::Acquire) {
                 guard.invoke(Err(MiaoError::Cancelled("缩略图解码任务已取消".into())));
                 return;
             }
@@ -696,25 +701,68 @@ impl ThumbEngine {
                 return;
             }
 
-            // 重型原图解码闸门已满且快速缓存队列仍有前景等待任务：平滑移交重型隔离队列释放快速工作线程
+            // 重型原图解码闸门已满且快速缓存队列仍有前景等待任务：平滑移交重型隔离队列释放快速工作线程。
+            // 为重型队列分配独立取消原子，并先占位 Pending 再提交，彻底消除主/重双队列共享原子漏减与映射泄漏竞态。
+            let heavy_cancel = Arc::new(AtomicBool::new(false));
+            {
+                let mut map = engine.handoff_cancels.lock();
+                if cancel.load(Ordering::Acquire) {
+                    drop(map);
+                    guard.invoke(Err(MiaoError::Cancelled("缩略图解码任务已取消".into())));
+                    return;
+                }
+                map.insert(
+                    task_id,
+                    HandoffState::Pending {
+                        heavy_cancel: Arc::clone(&heavy_cancel),
+                        cancelled: false,
+                    },
+                );
+            }
+
             let eng2 = Arc::clone(&engine);
-            let cancel2 = Arc::clone(&cancel_for_job);
             let heavy_id = engine.heavy_scheduler.submit_with_cancel(
                 priority,
-                Arc::clone(&cancel_for_job),
+                Arc::clone(&heavy_cancel),
                 move |_htid, hcancel| {
                     let _cleanup = HandoffCleanupGuard {
                         map: &eng2.handoff_cancels,
                         primary_id: task_id,
                     };
+                    if hcancel.load(Ordering::Acquire) {
+                        guard.invoke(Err(MiaoError::Cancelled("缩略图解码任务已取消".into())));
+                        return;
+                    }
                     let res = eng2.resolve_blocking(&req, hcancel);
                     guard.invoke(res);
                 },
             );
-            if cancel2.load(Ordering::Relaxed) {
+
+            let need_cancel_heavy = {
+                let mut map = engine.handoff_cancels.lock();
+                match map.entry(task_id) {
+                    std::collections::hash_map::Entry::Occupied(mut occ) => match occ.get() {
+                        HandoffState::Pending { cancelled, .. } => {
+                            if *cancelled || cancel.load(Ordering::Acquire) {
+                                occ.remove();
+                                true
+                            } else {
+                                occ.insert(HandoffState::Submitted {
+                                    heavy_id,
+                                    heavy_cancel: Arc::clone(&heavy_cancel),
+                                });
+                                false
+                            }
+                        }
+                        HandoffState::Submitted { .. } => false,
+                    },
+                    // 重型线程已在 submit 返回前完成并通过 HandoffCleanupGuard 移除条目，不再回插防泄漏
+                    std::collections::hash_map::Entry::Vacant(_) => cancel.load(Ordering::Acquire),
+                }
+            };
+            if need_cancel_heavy {
                 engine.heavy_scheduler.cancel(heavy_id);
-            } else {
-                engine.handoff_cancels.lock().insert(task_id, (heavy_id, cancel2));
+                heavy_cancel.store(true, Ordering::Release);
             }
         })
     }
@@ -828,10 +876,28 @@ impl ThumbEngine {
     /// 立即置位指定任务的原子取消令牌（在出队 / 解码前 / 缩放前 3 个检查点生效，并同步取消已移交重型队列的任务）。
     pub fn cancel(&self, task_id: u64) -> bool {
         let primary = self.scheduler.cancel(task_id);
-        let handed = self.handoff_cancels.lock().remove(&task_id);
-        if let Some((heavy_id, cancel_flag)) = handed {
-            cancel_flag.store(true, Ordering::Release);
+        let handed = {
+            let mut map = self.handoff_cancels.lock();
+            match map.entry(task_id) {
+                std::collections::hash_map::Entry::Occupied(mut occ) => match occ.get_mut() {
+                    HandoffState::Pending { heavy_cancel, cancelled } => {
+                        *cancelled = true;
+                        heavy_cancel.store(true, Ordering::Release);
+                        return true;
+                    }
+                    HandoffState::Submitted { .. } => match occ.remove() {
+                        HandoffState::Submitted { heavy_id, heavy_cancel } => {
+                            Some((heavy_id, heavy_cancel))
+                        }
+                        HandoffState::Pending { .. } => None,
+                    },
+                },
+                std::collections::hash_map::Entry::Vacant(_) => None,
+            }
+        };
+        if let Some((heavy_id, heavy_cancel)) = handed {
             let h = self.heavy_scheduler.cancel(heavy_id);
+            heavy_cancel.store(true, Ordering::Release);
             return primary || h;
         }
         primary
@@ -1068,6 +1134,7 @@ impl ThumbEngine {
                 &req.source_path,
                 fresh_known_hash,
                 &self.cache,
+                Some(&self.index),
                 bucket,
                 req.tier,
                 req.display_tier,
@@ -1239,7 +1306,7 @@ impl ThumbEngine {
             let committed = self
                 .clear_fence
                 .run_if_current(start_gen, || {
-                    let _ = self.index.upsert_with_gc(
+                    let _ = self.index.upsert_with_gc_and_bytes(
                         &self.cache,
                         &ThumbCacheRecord {
                             asset_id: asset_id.to_string(),
@@ -1254,6 +1321,7 @@ impl ThumbEngine {
                             source_hash: gen.pixels.source_hash.clone(),
                             color_pipe_ver: COLOR_PIPE_VERSION,
                         },
+                        gen.webp_bytes.as_deref(),
                     );
                 })
                 .is_some();
@@ -1328,7 +1396,7 @@ impl ThumbEngine {
 
         if source_online {
             let _ = self.clear_fence.run_if_current(start_gen, || {
-                let _ = self.index.upsert_with_gc(
+                let _ = self.index.upsert_with_gc_and_bytes(
                     &self.cache,
                     &ThumbCacheRecord {
                         asset_id: req.asset_id.clone(),
@@ -1343,6 +1411,7 @@ impl ThumbEngine {
                         source_hash: known_hash.to_string(),
                         color_pipe_ver: COLOR_PIPE_VERSION,
                     },
+                    Some(webp_bytes.as_slice()),
                 );
             });
         }
@@ -1492,6 +1561,7 @@ impl ThumbEngine {
                         &source_path,
                         None,
                         &engine.cache,
+                        Some(&engine.index),
                         target_bucket,
                         tier,
                         display_tier,

@@ -12,6 +12,7 @@ use super::format::{self, ImageFormat};
 use super::hdr::{self, ToneMapOperator};
 use super::resize;
 use super::router::color_meta;
+use super::thumb_db::ThumbCacheIndex;
 use super::thumb_engine::{is_unc_path, ClearFence};
 use super::thumb_lru::CachedThumbPixels;
 use super::thumb_policy::{
@@ -54,6 +55,7 @@ pub(crate) fn generate_thumb_pixels(
     source: &Path,
     known_file_hash: Option<&str>,
     cache: &CacheStore,
+    index: Option<&ThumbCacheIndex>,
     bucket: u32,
     tier: ThumbTier,
     display_tier: DisplayTier,
@@ -67,6 +69,7 @@ pub(crate) fn generate_thumb_pixels(
         source,
         known_file_hash,
         cache,
+        index,
         bucket,
         tier,
         display_tier,
@@ -99,6 +102,7 @@ fn sanitize_known_hash(h: Option<&str>) -> Option<&str> {
 #[allow(clippy::too_many_arguments)]
 fn try_reuse_existing_bucket_thumb(
     cache: &CacheStore,
+    index: Option<&ThumbCacheIndex>,
     bucket: u32,
     tier: ThumbTier,
     requested_edge: u32,
@@ -111,7 +115,11 @@ fn try_reuse_existing_bucket_thumb(
         return Ok(None);
     };
     if !need_pixels {
-        let Some((tw, th, byte_len)) = read_webp_header_dims_and_len(&cache_path) else {
+        let header = match index {
+            Some(idx) => idx.with_hash_gc(|| read_webp_header_dims_and_len(&cache_path)),
+            None => read_webp_header_dims_and_len(&cache_path),
+        };
+        let Some((tw, th, byte_len)) = header else {
             return Ok(None);
         };
         return Ok(Some(DiskThumbOutcome {
@@ -125,7 +133,11 @@ fn try_reuse_existing_bucket_thumb(
             reused_existing: true,
         }));
     }
-    let Some(existing_webp) = cache.read_bucket_thumb(bucket, source_hash) else {
+    let existing_webp = match index {
+        Some(idx) => idx.with_hash_gc(|| cache.read_bucket_thumb(bucket, source_hash)),
+        None => cache.read_bucket_thumb(bucket, source_hash),
+    };
+    let Some(existing_webp) = existing_webp else {
         return Ok(None);
     };
     check_cancelled(cancel)?;
@@ -161,6 +173,7 @@ pub(crate) fn generate_bucket_thumb_core(
     source: &Path,
     known_file_hash: Option<&str>,
     cache: &CacheStore,
+    index: Option<&ThumbCacheIndex>,
     bucket: u32,
     tier: ThumbTier,
     display_tier: DisplayTier,
@@ -179,6 +192,7 @@ pub(crate) fn generate_bucket_thumb_core(
         if let Some(kh) = known_hash {
             if let Some(hit) = try_reuse_existing_bucket_thumb(
                 cache,
+                index,
                 bucket,
                 tier,
                 requested_edge,
@@ -217,6 +231,7 @@ pub(crate) fn generate_bucket_thumb_core(
         if !overwrite_existing && known_hash.is_none() {
             if let Some(hit) = try_reuse_existing_bucket_thumb(
                 cache,
+                index,
                 bucket,
                 tier,
                 requested_edge,
@@ -284,6 +299,7 @@ pub(crate) fn generate_bucket_thumb_core(
                         if !overwrite_existing && known_hash != Some(source_hash.as_str()) {
                             if let Some(hit) = try_reuse_existing_bucket_thumb(
                                 cache,
+                                index,
                                 bucket,
                                 tier,
                                 requested_edge,
@@ -345,6 +361,7 @@ pub(crate) fn generate_bucket_thumb_core(
     if !overwrite_existing && known_hash != Some(source_hash.as_str()) {
         if let Some(hit) = try_reuse_existing_bucket_thumb(
             cache,
+            index,
             bucket,
             tier,
             requested_edge,

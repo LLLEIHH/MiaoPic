@@ -318,6 +318,7 @@ fn generate_one_to_disk(
         source_path,
         fresh_known_hash,
         engine.cache(),
+        Some(engine.index().as_ref()),
         bucket,
         tier,
         display_tier,
@@ -332,25 +333,31 @@ fn generate_one_to_disk(
     };
     let Some(byte_size) = out.persisted_bytes else { return false };
 
+    let rec = ThumbCacheRecord {
+        asset_id: asset_key.to_string(),
+        file_mtime_ns,
+        bucket_size: bucket,
+        tier,
+        thumb_width: out.disk_width,
+        thumb_height: out.disk_height,
+        is_cropped: out.is_cropped,
+        byte_size,
+        last_accessed_at: now_ms(),
+        source_hash: out.source_hash.clone(),
+        color_pipe_ver: COLOR_PIPE_VERSION,
+    };
     let persisted = engine
         .clear_fence()
         .run_if_current(start_gen, || {
-            let _ = engine.index().upsert_with_gc(
-                engine.cache(),
-                &ThumbCacheRecord {
-                    asset_id: asset_key.to_string(),
-                    file_mtime_ns,
-                    bucket_size: bucket,
-                    tier,
-                    thumb_width: out.disk_width,
-                    thumb_height: out.disk_height,
-                    is_cropped: out.is_cropped,
-                    byte_size,
-                    last_accessed_at: now_ms(),
-                    source_hash: out.source_hash.clone(),
-                    color_pipe_ver: COLOR_PIPE_VERSION,
-                },
-            );
+            if out.reused_existing && out.webp_bytes.is_none() {
+                let _ = engine.index().upsert_with_gc_if_present(engine.cache(), &rec);
+            } else {
+                let _ = engine.index().upsert_with_gc_and_bytes(
+                    engine.cache(),
+                    &rec,
+                    out.webp_bytes.as_deref(),
+                );
+            }
         })
         .is_some();
     if persisted && !out.reused_existing {

@@ -1606,3 +1606,131 @@ fn passthrough_skip_respects_bucket_ceiling_for_speed_tier() {
     assert_eq!(engine.stats().disk.file_count, 1, "超出请求 bucket 的图必须正常生成磁盘 WebP");
     engine.shutdown();
 }
+
+#[test]
+fn cancelled_heavy_handoff_clears_pending_high_yield_and_handoff_map() {
+    let (tmp, engine) = make_engine();
+    let src = tmp.path().join("handoff.png");
+    std::fs::write(&src, testdata::solid_png(1600, 900, [80, 140, 200, 255])).unwrap();
+
+    // 1) 占满前景原图解码闸门（2/2），满足 is_saturated_foreground() == true
+    let no_cancel = AtomicBool::new(false);
+    let permit1 = engine.decode_gate.acquire_foreground(&no_cancel).unwrap();
+    let permit2 = engine.decode_gate.acquire_foreground(&no_cancel).unwrap();
+
+    // 2) 占满 heavy_scheduler 全部工作线程，使移交后的重型任务保持在排队态
+    let heavy_gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let heavy_workers = engine.heavy_scheduler.stats().worker_count;
+    for _ in 0..heavy_workers {
+        let g = Arc::clone(&heavy_gate);
+        engine.heavy_scheduler.submit(ThumbPriority::High, move |_, _| {
+            let mut open = g.0.lock();
+            while !*open {
+                g.1.wait(&mut open);
+            }
+        });
+    }
+
+    // 3) 占满主 scheduler 全部工作线程（保留受控释放计数），并在栈底垫一个待执行的 High 任务以维持 has_foreground_work() == true
+    let sched_gate = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let main_workers = engine.scheduler.stats().worker_count;
+    for _ in 0..main_workers {
+        let g = Arc::clone(&sched_gate);
+        engine.scheduler.submit(ThumbPriority::High, move |_, _| {
+            let mut permits = g.0.lock();
+            while *permits == 0 {
+                g.1.wait(&mut permits);
+            }
+            *permits -= 1;
+        });
+    }
+    std::thread::sleep(Duration::from_millis(25));
+
+    let filler_id = engine.scheduler.submit(ThumbPriority::High, |_, _| {});
+
+    // 4) 投递目标 High 缩略图任务（LIFO 栈顶），释放 1 个主工作线程使其弹出并确定性移交到 heavy_scheduler
+    let (tx, rx) = mpsc::channel();
+    let req = ThumbRequest {
+        asset_id: "asset/handoff_cancel".into(),
+        source_path: src,
+        known_file_hash: None,
+        bucket: 512,
+        tier: ThumbTier::Speed,
+        display_tier: DisplayTier::L,
+        priority: ThumbPriority::High,
+        lod_max_edge: 0,
+        requested_edge: 0,
+        cache_only: false,
+    };
+    let task_id = engine.submit_async_with_id(req, move |_tid, res| {
+        let _ = tx.send(res);
+    });
+
+    {
+        let mut permits = sched_gate.0.lock();
+        *permits += 1;
+        sched_gate.1.notify_one();
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        let handed = engine.handoff_cancels.lock().contains_key(&task_id);
+        let heavy_pending = engine.heavy_scheduler.stats().pending_high;
+        if handed && heavy_pending >= 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        engine.handoff_cancels.lock().contains_key(&task_id),
+        "任务应已移交并登记到 handoff_cancels"
+    );
+    assert_eq!(engine.heavy_scheduler.stats().pending_high, 1);
+    assert!(engine.should_yield_background());
+
+    // 5) 通过 ThumbEngine::cancel 取消已移交任务，随后放行两个队列与闸门
+    assert!(engine.cancel(task_id));
+    engine.scheduler.cancel(filler_id);
+    {
+        let mut permits = sched_gate.0.lock();
+        *permits += main_workers;
+        sched_gate.1.notify_all();
+    }
+    {
+        let mut open = heavy_gate.0.lock();
+        *open = true;
+        heavy_gate.1.notify_all();
+    }
+    drop(permit1);
+    drop(permit2);
+
+    let res = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("取消后的移交任务必须触发回调");
+    assert!(matches!(res, Err(MiaoError::Cancelled(_))), "应返回 Cancelled，实际: {res:?}");
+
+    // 等待两个调度器完全排空
+    let drain_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < drain_deadline
+        && (engine.heavy_scheduler.stats().pending_high != 0
+            || engine.should_yield_background()
+            || !engine.handoff_cancels.lock().is_empty())
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    assert_eq!(
+        engine.heavy_scheduler.stats().pending_high,
+        0,
+        "取消移交任务后 heavy_scheduler.pending_high 不得永久泄漏"
+    );
+    assert!(
+        !engine.should_yield_background(),
+        "排空后 should_yield_background 必须回落为 false，避免永久饿死 thumb_pregen"
+    );
+    assert!(
+        engine.handoff_cancels.lock().is_empty(),
+        "handoff_cancels 映射不得泄漏"
+    );
+    engine.shutdown();
+}

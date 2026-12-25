@@ -1,9 +1,10 @@
 //! 字段级 LWW 合并引擎：独立 HLC 槽位 + Delete-Wins 墓碑 + 确定性同路径 ID 决胜 + 多轮 FK 延迟收敛。
 
 use std::cmp::Ordering;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 
 use crate::board::BoardNodeType;
 use crate::error::MiaoResult;
@@ -104,8 +105,57 @@ fn asset_field_key(change: &AssetFieldValue) -> &'static str {
     }
 }
 
+/// 供检查点快照（v2）复用的字段级 HLC 映射：`(entity_type, entity_id, field_name) -> hlc_ts`。
+pub(crate) type FieldHlcMap = HashMap<(String, String, String), String>;
+
+/// 检查点快照（v2）持久化的单条字段级 HLC 水位记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CheckpointFieldHlc {
+    pub entity_type: String,
+    pub entity_id: String,
+    pub field_name: String,
+    pub hlc_ts: String,
+}
+
+/// 检查点快照（v2）持久化的因果删除墓碑记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CheckpointTombstone {
+    pub entity_type: String,
+    pub entity_id: String,
+    pub deleted_hlc: String,
+}
+
+/// 检查点快照（v2）持久化的同路径 ID 决胜别名映射记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CheckpointIdAlias {
+    pub entity_type: String,
+    pub loser_id: String,
+    pub canonical_id: String,
+}
+
+/// 检查点快照（v2）携带的完整同步水位集合。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CheckpointWatermarks {
+    pub field_hlcs: Vec<CheckpointFieldHlc>,
+    pub tombstones: Vec<CheckpointTombstone>,
+    pub id_aliases: Vec<CheckpointIdAlias>,
+}
+
+impl CheckpointWatermarks {
+    pub(crate) fn field_hlc_map(&self) -> FieldHlcMap {
+        let mut map = HashMap::with_capacity(self.field_hlcs.len());
+        for row in &self.field_hlcs {
+            map.insert(
+                (row.entity_type.clone(), row.entity_id.clone(), row.field_name.clone()),
+                row.hlc_ts.clone(),
+            );
+        }
+        map
+    }
+}
+
 /// 统一计算 `OpKind` 对应的 LWW 水位槽位 `(entity_type, entity_id, field_name, is_delete)`。
-fn op_hlc_slot(kind: &OpKind) -> Option<(&'static str, String, String, bool)> {
+pub(crate) fn op_hlc_slot(kind: &OpKind) -> Option<(&'static str, String, String, bool)> {
     Some(match kind {
         OpKind::AssetUpsert { id, .. } => ("asset", id.clone(), "__base".into(), false),
         OpKind::AssetDelete { id } => ("asset", id.clone(), "__base".into(), true),
@@ -1542,6 +1592,181 @@ fn enqueue_with_drift_check(
     } else if now_ms > 0 && parsed.physical_ms <= now_ms.saturating_add(MAX_DEFER_FUTURE_MS) {
         future.push((op, retries));
     }
+}
+
+fn table_exists(conn: &Connection, name: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+        params![name],
+        |_| Ok(true),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .unwrap_or(false)
+}
+
+/// 读取当前库中的字段级 HLC、因果墓碑与 ID 别名表，供 v2 检查点快照完整持久化。
+pub(crate) fn load_checkpoint_watermarks(conn: &Connection) -> MiaoResult<CheckpointWatermarks> {
+    let mut out = CheckpointWatermarks::default();
+    if table_exists(conn, "sync_field_hlc") {
+        let mut stmt = conn.prepare(
+            "SELECT entity_type, entity_id, field_name, hlc_ts
+             FROM sync_field_hlc
+             ORDER BY entity_type ASC, entity_id ASC, field_name ASC",
+        )?;
+        for row in stmt.query_map([], |r| {
+            Ok(CheckpointFieldHlc {
+                entity_type: r.get(0)?,
+                entity_id: r.get(1)?,
+                field_name: r.get(2)?,
+                hlc_ts: r.get(3)?,
+            })
+        })? {
+            out.field_hlcs.push(row?);
+        }
+    }
+    if table_exists(conn, "sync_tombstones") {
+        let mut stmt = conn.prepare(
+            "SELECT entity_type, entity_id, deleted_hlc
+             FROM sync_tombstones
+             ORDER BY entity_type ASC, entity_id ASC",
+        )?;
+        for row in stmt.query_map([], |r| {
+            Ok(CheckpointTombstone {
+                entity_type: r.get(0)?,
+                entity_id: r.get(1)?,
+                deleted_hlc: r.get(2)?,
+            })
+        })? {
+            out.tombstones.push(row?);
+        }
+    }
+    if table_exists(conn, "sync_id_aliases") {
+        let mut stmt = conn.prepare(
+            "SELECT entity_type, loser_id, canonical_id
+             FROM sync_id_aliases
+             ORDER BY entity_type ASC, loser_id ASC",
+        )?;
+        for row in stmt.query_map([], |r| {
+            Ok(CheckpointIdAlias {
+                entity_type: r.get(0)?,
+                loser_id: r.get(1)?,
+                canonical_id: r.get(2)?,
+            })
+        })? {
+            out.id_aliases.push(row?);
+        }
+    }
+    Ok(out)
+}
+
+/// 合并检查点快照（v2）中的 ID 别名映射（应在 `checkpoint.ops` 与未覆盖远端分片合并前执行）。
+pub(crate) fn apply_checkpoint_id_aliases(
+    conn: &Connection,
+    aliases: &[CheckpointIdAlias],
+) -> MiaoResult<()> {
+    for alias in aliases {
+        if !alias.entity_type.is_empty()
+            && !alias.loser_id.is_empty()
+            && !alias.canonical_id.is_empty()
+            && alias.loser_id != alias.canonical_id
+        {
+            record_id_alias(conn, &alias.entity_type, &alias.loser_id, &alias.canonical_id)?;
+        }
+    }
+    Ok(())
+}
+
+fn primary_field_for_entity(entity_type: &str) -> &'static str {
+    if entity_type == "asset" {
+        "__base"
+    } else {
+        "__row"
+    }
+}
+
+fn live_entity_exists(conn: &Connection, entity_type: &str, entity_id: &str) -> MiaoResult<bool> {
+    let table = match entity_type {
+        "asset" => EntityTable::Assets,
+        "folder" => EntityTable::Folders,
+        "board" => EntityTable::Boards,
+        "board_node" => EntityTable::BoardNodes,
+        "stack" => EntityTable::Stacks,
+        "ref_pack" => EntityTable::ReferencePacks,
+        "annotation" => {
+            return Ok(conn
+                .prepare_cached("SELECT 1 FROM asset_annotations WHERE id = ?1")?
+                .query_row(params![entity_id], |r| r.get::<_, i64>(0))
+                .optional()?
+                .is_some());
+        }
+        "smart_folder" => {
+            return Ok(conn
+                .prepare_cached("SELECT 1 FROM smart_folders WHERE id = ?1")?
+                .query_row(params![entity_id], |r| r.get::<_, i64>(0))
+                .optional()?
+                .is_some());
+        }
+        _ => return Ok(false),
+    };
+    row_exists(conn, table, entity_id)
+}
+
+/// 将检查点快照（v2）中的字段级 HLC 水位与因果墓碑按单调最大规则写入本地。
+/// 必须在 `checkpoint.ops` 应用之后、未覆盖远端分片（`pending_segments`）合并之前调用。
+pub(crate) fn apply_checkpoint_watermarks(
+    conn: &Connection,
+    wm: &CheckpointWatermarks,
+    clock: &mut HlcClock,
+    now_ms: u64,
+) -> MiaoResult<()> {
+    for row in &wm.field_hlcs {
+        let Ok(parsed) = row.hlc_ts.parse::<HlcTimestamp>() else {
+            continue;
+        };
+        let canon = parsed.to_canonical();
+        if parsed.is_within_drift(now_ms) {
+            clock.receive(&parsed, now_ms);
+        }
+        let cur = current_field_hlc(conn, &row.entity_type, &row.entity_id, &row.field_name)?;
+        if cur.is_none_or(|c| HlcTimestamp::compare_canonical(&canon, &c) == Ordering::Greater) {
+            write_claim_field(conn, &row.entity_type, &row.entity_id, &row.field_name, &canon)?;
+        }
+    }
+
+    for tb in &wm.tombstones {
+        let Ok(parsed) = tb.deleted_hlc.parse::<HlcTimestamp>() else {
+            continue;
+        };
+        let canon = parsed.to_canonical();
+        if parsed.is_within_drift(now_ms) {
+            clock.receive(&parsed, now_ms);
+        }
+        let primary_field = primary_field_for_entity(&tb.entity_type);
+        let newer_live = live_entity_exists(conn, &tb.entity_type, &tb.entity_id)?
+            && current_field_hlc(conn, &tb.entity_type, &tb.entity_id, primary_field)?
+                .is_some_and(|c| HlcTimestamp::compare_canonical(&c, &canon) == Ordering::Greater);
+        if newer_live {
+            continue;
+        }
+        let cur_del = tombstone_hlc(conn, &tb.entity_type, &tb.entity_id)?;
+        if cur_del.is_none_or(|c| HlcTimestamp::compare_canonical(&canon, &c) == Ordering::Greater) {
+            conn.prepare_cached(
+                "INSERT INTO sync_tombstones (entity_type, entity_id, deleted_hlc) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(entity_type, entity_id) DO UPDATE SET deleted_hlc = excluded.deleted_hlc",
+            )?
+            .execute(params![&tb.entity_type, &tb.entity_id, &canon])?;
+        }
+        let cur_primary = current_field_hlc(conn, &tb.entity_type, &tb.entity_id, primary_field)?;
+        if cur_primary
+            .is_none_or(|c| HlcTimestamp::compare_canonical(&canon, &c) == Ordering::Greater)
+        {
+            write_claim_field(conn, &tb.entity_type, &tb.entity_id, primary_field, &canon)?;
+        }
+    }
+
+    Ok(())
 }
 
 /// 批量按 HLC 全序合并远端 OpLog（前向漂移过滤 + 64 轮 FK 不动点收敛 + 延迟队列落盘）。

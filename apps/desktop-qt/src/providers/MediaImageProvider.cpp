@@ -3,7 +3,7 @@
 #include <QColorSpace>
 #include <QCoreApplication>
 #include <QElapsedTimer>
-#include <QMetaObject>
+#include <QEvent>
 #include <QQuickWindow>
 #include <QRunnable>
 #include <QSGTexture>
@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <mutex>
 
 #include "miaopic_ffi.h"
 #include "platform/DisplayTierProbe.h"
@@ -240,10 +241,30 @@ private:
     QImage m_image;
 };
 
+QEvent::Type mediaDeliverEventType() noexcept {
+    static const int kType = QEvent::registerEventType();
+    return static_cast<QEvent::Type>(kType);
+}
+
+class MediaDeliverEvent final : public QEvent {
+public:
+    MediaDeliverEvent(QImage img, QString err)
+        : QEvent(mediaDeliverEventType()), image(std::move(img)), error(std::move(err)) {}
+
+    QImage image;
+    QString error;
+};
+
 }  // namespace
 
+struct MediaImageResponse::DeliveryGate {
+    std::mutex mu;
+    MediaImageResponse* resp = nullptr;
+    bool delivered = false;
+};
+
 struct RustThumbCallbackCtx {
-    QPointer<MediaImageResponse> response;
+    std::shared_ptr<MediaImageResponse::DeliveryGate> gate;
     std::shared_ptr<MediaRegistryState> registryState;
     std::shared_ptr<std::atomic_bool> cancelled;
     QString key;
@@ -278,29 +299,34 @@ struct RustThumbCallbackCtx {
             if (trackState) {
                 ctx->registryState->updateState(ctx->key, QStringLiteral("thumb"), st);
             }
-            MediaImageResponse::deliver(ctx->response, std::move(image), std::move(err));
+            MediaImageResponse::deliver(ctx->gate, std::move(image), std::move(err));
         } catch (...) {
             // 严禁 C++ 异常跨越 extern "C" 边界传播至 Rust 缩略图工作线程
         }
     }
 };
 
-void MediaImageResponse::deliver(QPointer<MediaImageResponse> resp, QImage image, QString error) {
-    // 投递至长生命周期 GUI 实例，仅在主线程回调内解引用 QPointer（消除跨线程 TOCTOU UAF）
-    QObject* dispatcher = QCoreApplication::instance();
-    if (!dispatcher) return;
-    QMetaObject::invokeMethod(
-        dispatcher,
-        [resp, img = std::move(image), err = std::move(error)]() mutable {
-            if (resp) resp->complete(std::move(img), std::move(err));
-        },
-        Qt::QueuedConnection);
+void MediaImageResponse::deliver(const std::shared_ptr<DeliveryGate>& gate, QImage image,
+                                 QString error) {
+    // 通过互斥门控直接向响应对象所属线程（QQuickPixmapReader 工作线程或测试主线程）投递自定义事件：
+    // 消除跨线程 QPointer TOCTOU UAF，并避免每张缩略图经由 GUI 主线程事件循环中转
+    if (!gate || QCoreApplication::instance() == nullptr) return;
+    std::lock_guard<std::mutex> lock(gate->mu);
+    if (gate->resp == nullptr || gate->delivered) return;
+    gate->delivered = true;
+    QCoreApplication::postEvent(gate->resp,
+                                new MediaDeliverEvent(std::move(image), std::move(error)));
 }
 
 MediaImageResponse::MediaImageResponse(MediaRegistry* registry, QThreadPool* pool,
                                        MediaResolveMode mode, QString rawId, QSize requestedSize)
     : m_cancelled(std::make_shared<std::atomic_bool>(false)),
+      m_deliveryGate(std::make_shared<DeliveryGate>()),
       m_registryState(registry ? registry->sharedState() : nullptr) {
+    {
+        std::lock_guard<std::mutex> lock(m_deliveryGate->mu);
+        m_deliveryGate->resp = this;
+    }
     if (mode == MediaResolveMode::Thumb) {
         startThumbRequest(registry, rawId, requestedSize);
     } else {
@@ -308,15 +334,33 @@ MediaImageResponse::MediaImageResponse(MediaRegistry* registry, QThreadPool* poo
     }
 }
 
+MediaImageResponse::~MediaImageResponse() {
+    // 先在互斥锁内将投递门控置空（早于 cancel() 与 ~QObject()），确保任意后台线程均不会再向析构中对象投递事件
+    if (m_deliveryGate) {
+        std::lock_guard<std::mutex> lock(m_deliveryGate->mu);
+        m_deliveryGate->resp = nullptr;
+    }
+    cancel();
+}
+
+bool MediaImageResponse::event(QEvent* ev) {
+    if (ev != nullptr && ev->type() == mediaDeliverEventType()) {
+        auto* deliverEv = static_cast<MediaDeliverEvent*>(ev);
+        complete(std::move(deliverEv->image), std::move(deliverEv->error));
+        return true;
+    }
+    return QQuickImageResponse::event(ev);
+}
+
 bool MediaImageResponse::resolveSourceOrFail(MediaRegistry* registry, const QString& key,
                                              const QString& kind, MediaSourceEntry* outEntry) {
     if (!registry || !m_registryState || !m_registryState->isAlive()) {
-        deliver(this, {}, QStringLiteral("ERR_CANCELLED: 媒体服务未初始化或正在关闭"));
+        deliver(m_deliveryGate, {}, QStringLiteral("ERR_CANCELLED: 媒体服务未初始化或正在关闭"));
         return false;
     }
     auto failWith = [&](const MediaLoadState& st) {
         if (registry->isStateTrackingEnabled()) registry->updateState(key, kind, st);
-        deliver(this, {}, st.errorCode + QStringLiteral(": ") + st.errorMessage);
+        deliver(m_deliveryGate, {}, st.errorCode + QStringLiteral(": ") + st.errorMessage);
         return false;
     };
     if (!registry->lookupSource(key, outEntry)) {
@@ -344,20 +388,20 @@ void MediaImageResponse::startPreviewRequest(MediaRegistry* registry, QThreadPoo
     if (effectiveEdge == 2560) {
         QImage cached;
         if (registry->lookupPreviewImage(key, &cached)) {
-            deliver(this, std::move(cached), {});
+            deliver(m_deliveryGate, std::move(cached), {});
             return;
         }
     }
 
     const uint64_t sourceEpoch = m_registryState ? m_registryState->sourceEpoch() : 0;
     m_previewFlightKey = makeSdrPreviewFlightKey(key, effectiveEdge);
-    QPointer<MediaImageResponse> self(this);
+    auto gate = m_deliveryGate;
     uint64_t taskId = 0;
     std::shared_ptr<std::atomic_bool> taskCancelled;
     if (!registry->joinOrStartSdrPreview(
             m_previewFlightKey,
-            {m_cancelled, [self](QImage img, const MediaLoadState&, QString err) {
-                 deliver(self, std::move(img), std::move(err));
+            {m_cancelled, [gate](QImage img, const MediaLoadState&, QString err) {
+                 deliver(gate, std::move(img), std::move(err));
              }},
             &taskId, &taskCancelled)) {
         return;
@@ -456,20 +500,20 @@ void MediaImageResponse::startThumbRequest(MediaRegistry* registry, const QStrin
             QImage image = takeZeroCopyImage(memHit, elapsedMs, trackState ? &ready : nullptr);
             memGuard.releaseNow();
             if (trackState) registry->updateState(key, kind, ready);
-            deliver(this, std::move(image), {});
+            deliver(m_deliveryGate, std::move(image), {});
             return;
         }
     }
 
     if (q.memOnly) {
-        deliver(this, {}, QStringLiteral("ERR_DEFERRED_SCROLL: 高速滚动暂缓磁盘解码"));
+        deliver(m_deliveryGate, {}, QStringLiteral("ERR_DEFERRED_SCROLL: 高速滚动暂缓磁盘解码"));
         return;
     }
     if (!q.cacheOnly && trackState) {
         registry->updateState(key, kind, makeStatusState(QStringLiteral("loading")));
     }
 
-    auto* ctx = new RustThumbCallbackCtx{this, m_registryState, m_cancelled, key, {}};
+    auto* ctx = new RustThumbCallbackCtx{m_deliveryGate, m_registryState, m_cancelled, key, {}};
     if (trackState) ctx->timer.start();
     m_rustTaskId.store(miaopic_thumb_submit_async(ffiReq, &RustThumbCallbackCtx::onComplete, ctx),
                        std::memory_order_release);

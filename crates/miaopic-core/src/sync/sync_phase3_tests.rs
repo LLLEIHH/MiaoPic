@@ -458,3 +458,291 @@ fn category_a_and_b_sync_full_roundtrip_and_category_c_zero_leak() {
     let pack_left: i64 = conn_a.query_row("SELECT COUNT(*) FROM reference_packs WHERE id = ?1", [&pack_id], |r| r.get(0)).unwrap();
     assert_eq!((sf_left, stk_left, pack_left), (0, 0, 0), "删除后的智能文件夹、叠放与参考包绝不得复活");
 }
+
+#[test]
+fn disk_scan_dir_mtime_cache_preserves_non_leaf_direct_files_and_cleans_empty_folders() {
+    let tmp = TempDir::new().unwrap();
+    let nas_dir = tmp.path().join("nas_nonleaf");
+    let local_dir = tmp.path().join("local_db");
+    fs::create_dir_all(&nas_dir).unwrap();
+    fs::create_dir_all(&local_dir).unwrap();
+
+    // 构造 2 级混合目录树：parent 同时包含直属文件 a.png 和子目录 child/b.png，另含同级空目录 empty_sibling
+    write_png(&nas_dir.join("parent/a.png"), 32, 32, [220, 40, 40, 255]);
+    write_png(&nas_dir.join("parent/child/b.png"), 32, 32, [40, 120, 220, 255]);
+    fs::create_dir_all(nas_dir.join("empty_sibling")).unwrap();
+
+    let sess = LibrarySession::open(OpenOptions::new(&local_dir)).unwrap();
+    let db_path = sess.db_path().to_path_buf();
+    let init = init_nas_shared_library(&db_path, &nas_dir, Some("非叶目录回归库")).unwrap();
+    sess.close().unwrap();
+
+    let mut dir_mtime_cache = std::collections::HashMap::new();
+
+    // 第 1 轮扫盘：写入两张资产与 3 个目录并填充 dir_mtime_cache
+    let mut opts1 = crate::sync::disk_scan::DiskScanOptions::nas_shared(init.library_id.as_str());
+    opts1.dir_mtime_cache = Some(&mut dir_mtime_cache);
+    let s1 = crate::sync::disk_scan::scan_disk_pooled(&db_path, &init.root_id, &nas_dir, &mut opts1).unwrap();
+    assert_eq!(s1.assets_added, 2);
+    assert_eq!(s1.assets_marked_offline, 0);
+    assert!(dir_mtime_cache.contains_key("parent"));
+    assert!(dir_mtime_cache.contains_key("parent/child"));
+
+    // 外部删除同级空目录，但保持 parent 与 parent/child 原地不变（mtime 未变）
+    fs::remove_dir(nas_dir.join("empty_sibling")).unwrap();
+
+    // 第 2 轮扫盘复用 dir_mtime_cache：
+    // 1) 非叶目录 parent 的直属文件 a.png 绝不可被误标 is_offline = 1；
+    // 2) 外部已删空目录 empty_sibling 仍须被正常清理。
+    let mut opts2 = crate::sync::disk_scan::DiskScanOptions::nas_shared(init.library_id.as_str());
+    opts2.dir_mtime_cache = Some(&mut dir_mtime_cache);
+    let s2 = crate::sync::disk_scan::scan_disk_pooled(&db_path, &init.root_id, &nas_dir, &mut opts2).unwrap();
+    assert_eq!(s2.assets_marked_offline, 0, "非叶目录直属文件绝不可在二次扫盘被误标离线");
+    assert_eq!(s2.folders_removed, 1, "存在未变叶子目录时仍应清理外部已删空文件夹");
+
+    {
+        let sess_chk = LibrarySession::open(OpenOptions::new(&local_dir)).unwrap();
+        let conn = sess_chk.db().conn();
+        let offline_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM assets WHERE is_offline != 0", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(offline_cnt, 0, "parent/a.png 与 parent/child/b.png 均须保持在线");
+        let empty_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM folders WHERE name = 'empty_sibling'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(empty_cnt, 0, "empty_sibling 应已从 folders 表清理");
+    }
+
+    // 原地覆写 parent/a.png 为不同尺寸后启用 force_full_stat，必须立刻捕获变更
+    write_png(&nas_dir.join("parent/a.png"), 80, 40, [30, 210, 80, 255]);
+    let mut opts3 = crate::sync::disk_scan::DiskScanOptions::nas_shared(init.library_id.as_str());
+    opts3.dir_mtime_cache = Some(&mut dir_mtime_cache);
+    opts3.force_full_stat = true;
+    let s3 = crate::sync::disk_scan::scan_disk_pooled(&db_path, &init.root_id, &nas_dir, &mut opts3).unwrap();
+    assert_eq!(s3.assets_updated, 1, "force_full_stat 必须捕获原地改写的文件");
+    let sess_end = LibrarySession::open(OpenOptions::new(&local_dir)).unwrap();
+    let new_w: i64 = sess_end
+        .db()
+        .conn()
+        .query_row("SELECT natural_width FROM assets WHERE rel_path = 'parent/a.png'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(new_w, 80);
+}
+
+#[test]
+fn snapshot_checkpoint_v2_preserves_real_hlc_lww_and_tombstones_across_three_devices() {
+    use crate::sync::hlc::{system_now_ms, HlcTimestamp};
+    use crate::sync::oplog::{encode_jsonl, oplog_segment_key, AssetFieldValue, OpEntry, OpKind};
+
+    let tmp = TempDir::new().unwrap();
+    let nas_dir = tmp.path().join("nas_cp_v2");
+    let dev_a_dir = tmp.path().join("dev_a");
+    let dev_c_dir = tmp.path().join("dev_c");
+    let dev_d_dir = tmp.path().join("dev_d_v1_compat");
+    let cache_dir = tmp.path().join("cache");
+    for d in [&nas_dir, &dev_a_dir, &dev_c_dir, &dev_d_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    write_png(&nas_dir.join("album/x.png"), 32, 32, [200, 40, 40, 255]);
+    write_png(&nas_dir.join("album/y.png"), 32, 32, [40, 180, 220, 255]);
+
+    let sess_a = LibrarySession::open(OpenOptions::new(&dev_a_dir)).unwrap();
+    let db_a = sess_a.db_path().to_path_buf();
+    let init_a = init_nas_shared_library(&db_a, &nas_dir, Some("快照LWW库")).unwrap();
+    sess_a.close().unwrap();
+
+    let backend = FsSyncBackend::new(nas_dir.join(".miaopic-sync")).unwrap();
+    sync_now_with_policy(&db_a, &cache_dir, &backend, "dev-a", false, SyncScanPolicy::WithDiskScan).unwrap();
+
+    // 设备 A：获取 X/Y ID，对 Y 写入 rating=4 / note="from-A" / 先设后清空 source_url，再删除 X
+    let (id_x, id_y) = {
+        let sess = LibrarySession::open(OpenOptions::new(&dev_a_dir)).unwrap();
+        let conn = sess.db().conn();
+        let id_x: String = conn
+            .query_row("SELECT id FROM assets WHERE rel_path = 'album/x.png'", [], |r| r.get(0))
+            .unwrap();
+        let id_y: String = conn
+            .query_row("SELECT id FROM assets WHERE rel_path = 'album/y.png'", [], |r| r.get(0))
+            .unwrap();
+        conn.execute(
+            "UPDATE assets SET rating = 4, note = 'from-A', source_url = 'https://a.initial' WHERE id = ?1",
+            [&id_y],
+        )
+        .unwrap();
+        (id_x, id_y)
+    };
+    sync_now_with_policy(&db_a, &cache_dir, &backend, "dev-a", false, SyncScanPolicy::MetadataOnly).unwrap();
+
+    // 隔开物理毫秒，清空 source_url 并删除 X，让这些操作拥有严格递增的真实 HLC
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    {
+        let sess = LibrarySession::open(OpenOptions::new(&dev_a_dir)).unwrap();
+        let conn = sess.db().conn();
+        conn.execute("UPDATE assets SET source_url = '' WHERE id = ?1", [&id_y]).unwrap();
+        conn.execute("DELETE FROM assets WHERE id = ?1", [&id_x]).unwrap();
+    }
+    let _ = fs::remove_file(nas_dir.join("album/x.png"));
+    sync_now_with_policy(&db_a, &cache_dir, &backend, "dev-a", false, SyncScanPolicy::MetadataOnly).unwrap();
+
+    // 读取设备 A 真实的字段水位与墓碑 HLC
+    let (hlc_y_rating, hlc_y_note, hlc_y_url_clear, hlc_x_del): (HlcTimestamp, HlcTimestamp, HlcTimestamp, HlcTimestamp) = {
+        let sess = LibrarySession::open(OpenOptions::new(&dev_a_dir)).unwrap();
+        let conn = sess.db().conn();
+        let get_hlc = |etype: &str, eid: &str, field: &str| -> HlcTimestamp {
+            let s: String = conn
+                .query_row(
+                    "SELECT hlc_ts FROM sync_field_hlc WHERE entity_type = ?1 AND entity_id = ?2 AND field_name = ?3",
+                    params![etype, eid, field],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            s.parse().unwrap()
+        };
+        let del_s: String = conn
+            .query_row(
+                "SELECT deleted_hlc FROM sync_tombstones WHERE entity_type = 'asset' AND entity_id = ?1",
+                [&id_x],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (
+            get_hlc("asset", &id_y, "rating"),
+            get_hlc("asset", &id_y, "note"),
+            get_hlc("asset", &id_y, "source_url"),
+            del_s.parse().unwrap(),
+        )
+    };
+
+    // 留出时间窗口后由设备 A 压缩检查点，使 t_a_rating < t_b_rating_newer < t_compact
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    let compacted_ops = compact_snapshot_checkpoint(&db_a, &backend, &init_a.root_id, "dev-a").unwrap();
+    assert!(compacted_ops >= 2);
+
+    let cp_raw = backend.get("snapshots/checkpoint.json").unwrap().unwrap();
+    let cp_json: serde_json::Value = serde_json::from_slice(&cp_raw).unwrap();
+    assert_eq!(cp_json["version"].as_u64(), Some(2), "新生成的检查点必须是 version 2");
+    assert!(
+        cp_json["tombstones"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|t| t["entity_id"].as_str() == Some(id_x.as_str()))),
+        "v2 检查点必须携带已删资产 X 的因果墓碑"
+    );
+
+    // 模拟设备 B 推送在检查点覆盖集合之外的并发分片：
+    // 1) X 的陈旧 Upsert（hlc < hlc_x_del）-> 必须被墓碑拦截，绝不复活；
+    // 2) Y.rating = 5（hlc_y_rating < hlc < t_compact）-> 真实 LWW 必须胜过 A 的 rating=4；
+    // 3) Y.note = "stale-B"（hlc < hlc_y_note）-> 必须败给 A 的 note="from-A"；
+    // 4) Y.source_url = "https://stale-b"（hlc < hlc_y_url_clear）-> 必须败给 A 已清空的 source_url=""。
+    let hlc_x_stale = HlcTimestamp::new(hlc_x_del.physical_ms.saturating_sub(1), 0, "dev-b").to_canonical();
+    let hlc_y_rating_newer = HlcTimestamp::new(hlc_y_rating.physical_ms + 5, 0, "dev-b").to_canonical();
+    let hlc_y_note_stale = HlcTimestamp::new(hlc_y_note.physical_ms.saturating_sub(1), 0, "dev-b").to_canonical();
+    let hlc_y_url_stale = HlcTimestamp::new(hlc_y_url_clear.physical_ms.saturating_sub(1), 0, "dev-b").to_canonical();
+
+    let b_ops = vec![
+        OpEntry {
+            op_id: "op_b_x_stale".into(),
+            hlc: hlc_x_stale,
+            device_id: "dev-b".into(),
+            kind: OpKind::AssetUpsert {
+                id: id_x.clone(),
+                rel_path: "album/x.png".into(),
+                file_name: "x.png".into(),
+                ext: "png".into(),
+                file_size: 128,
+                file_hash: "a".repeat(64),
+                phash: None,
+                natural_width: 32,
+                natural_height: 32,
+                aspect_ratio: 1.0,
+                color_mode: "RGB".into(),
+                bit_depth: 8,
+                icc_profile: None,
+                hdr_type: "none".into(),
+                imported_at: 1000,
+                mtime_ms: 1000,
+            },
+        },
+        OpEntry {
+            op_id: "op_b_y_rating_newer".into(),
+            hlc: hlc_y_rating_newer,
+            device_id: "dev-b".into(),
+            kind: OpKind::AssetSetField {
+                asset_id: id_y.clone(),
+                change: AssetFieldValue::Rating(5),
+            },
+        },
+        OpEntry {
+            op_id: "op_b_y_note_stale".into(),
+            hlc: hlc_y_note_stale,
+            device_id: "dev-b".into(),
+            kind: OpKind::AssetSetField {
+                asset_id: id_y.clone(),
+                change: AssetFieldValue::Note("stale-B".into()),
+            },
+        },
+        OpEntry {
+            op_id: "op_b_y_url_stale".into(),
+            hlc: hlc_y_url_stale,
+            device_id: "dev-b".into(),
+            kind: OpKind::AssetSetField {
+                asset_id: id_y.clone(),
+                change: AssetFieldValue::SourceUrl("https://stale-b".into()),
+            },
+        },
+    ];
+    let b_seg_key = oplog_segment_key("dev-b", system_now_ms(), 1);
+    backend.put_atomic(&b_seg_key, &encode_jsonl(&b_ops).unwrap()).unwrap();
+
+    // 设备 C 冷启：消费 v2 检查点 + 设备 B 的并发分片
+    let sess_c = LibrarySession::open(OpenOptions::new(&dev_c_dir)).unwrap();
+    let db_c = sess_c.db_path().to_path_buf();
+    let _ = init_nas_shared_library(&db_c, &nas_dir, Some("快照LWW库")).unwrap();
+    sess_c.close().unwrap();
+
+    let rep_c = sync_now_with_policy(
+        &db_c, &cache_dir, &backend, "dev-c", false, SyncScanPolicy::MetadataOnly,
+    )
+    .unwrap();
+    assert_eq!(rep_c.pulled_segments, 1, "应仅拉取未被检查点覆盖的 dev-b 分片");
+
+    {
+        let sess_c2 = LibrarySession::open(OpenOptions::new(&dev_c_dir)).unwrap();
+        let conn_c = sess_c2.db().conn();
+        let x_cnt: i64 = conn_c
+            .query_row("SELECT COUNT(*) FROM assets WHERE id = ?1", [&id_x], |r| r.get(0))
+            .unwrap();
+        assert_eq!(x_cnt, 0, "已删资产 X 绝不得因 B 的陈旧 Upsert 复活");
+
+        let (rating_c, note_c, url_c): (i64, String, String) = conn_c
+            .query_row(
+                "SELECT rating, note, source_url FROM assets WHERE id = ?1",
+                [&id_y],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(rating_c, 5, "B 更新的真实 HLC rating=5 必须胜过 A 的 rating=4（即使早于检查点压缩时刻）");
+        assert_eq!(note_c, "from-A", "A 更新的 note='from-A' 必须胜过 B 的陈旧编辑");
+        assert_eq!(url_c, "", "A 已清空的 source_url='' 必须保留真实 HLC 水位并抵御 B 的陈旧写入");
+    }
+
+    // 兼容验证：纯 v1 格式（不含 field_hlcs / tombstones / id_aliases 字段）的检查点仍可无损解码与冷启
+    let v1_json = serde_json::json!({
+        "version": 1,
+        "created_at": cp_json["created_at"],
+        "covered_segments": cp_json["covered_segments"],
+        "ops": cp_json["ops"],
+    });
+    backend
+        .put_atomic("snapshots/checkpoint.json", &serde_json::to_vec(&v1_json).unwrap())
+        .unwrap();
+    let sess_d = LibrarySession::open(OpenOptions::new(&dev_d_dir)).unwrap();
+    let db_d = sess_d.db_path().to_path_buf();
+    let _ = init_nas_shared_library(&db_d, &nas_dir, Some("快照LWW库")).unwrap();
+    sess_d.close().unwrap();
+
+    let rep_d = sync_now_with_policy(
+        &db_d, &cache_dir, &backend, "dev-d", false, SyncScanPolicy::MetadataOnly,
+    )
+    .unwrap();
+    assert!(rep_d.applied_ops >= 2, "v1 旧格式检查点必须保持完全向后兼容");
+}

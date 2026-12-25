@@ -3,6 +3,7 @@
 #include "providers/ColorLutImageProvider.h"
 
 #include <QCoreApplication>
+#include <QDebug>
 #include <QDir>
 #include <QFileInfo>
 #include <QGuiApplication>
@@ -230,6 +231,7 @@ QQuickWindow* AppCoordinator::attachQmlEngine(QQmlApplicationEngine& engine, QGu
     });
     connect(&app, &QGuiApplication::applicationStateChanged, this,
             [this](Qt::ApplicationState state) {
+                if (m_tornDown) return;
                 if (state == Qt::ApplicationActive) {
                     m_idleTrimTimer.stop();
                 } else {
@@ -376,9 +378,11 @@ void AppCoordinator::teardown() {
     m_mediaLabController.cancelBackgroundThumbPregen();
 
     // 5. 先关闭媒体注册表与缩略图工作池，并在销毁 Rust 引擎前排空全局线程池
-    //    （防止 startIndexedWatchers 等后台任务在 MiaoEngineHandle 释放后解引用裸句柄）
+    //    （startIndexedWatchers 已迁移至引擎自有 Tokio 异步任务；此处排空剩余非引擎全局池任务并告警超时）
     m_mediaLabController.shutdown();
-    QThreadPool::globalInstance()->waitForDone(2000);
+    if (!QThreadPool::globalInstance()->waitForDone(2000)) {
+        qWarning() << "[AppCoordinator] Global QThreadPool did not drain within 2000ms during teardown";
+    }
 
     // 6. 排空 Rust Tokio 运行时与全部目录监听（确保零后台写线程再触碰 library.db）
     m_engineController.shutdown();

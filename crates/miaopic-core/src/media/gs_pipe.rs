@@ -20,6 +20,9 @@ use crate::error::{MiaoError, MiaoResult};
 const MAX_GS_WORKERS: usize = 2;
 const IDLE_TTL: Duration = Duration::from_secs(10);
 const JOB_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_STDOUT_LINE_BYTES: usize = 64 * 1024;
+const STDOUT_CHANNEL_CAP: usize = 32;
+const SENTINEL_PREFIX: &str = "MIAOPIC_GS_DONE_";
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -89,12 +92,13 @@ struct GsWorker {
 
 impl GsWorker {
     fn spawn(gs_bin: &Path) -> MiaoResult<Self> {
-        let work_dir = std::env::temp_dir().join(format!(
+        let raw_work_dir = std::env::temp_dir().join(format!(
             "miaopic-gs-{}-{}",
             std::process::id(),
             JOB_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(&work_dir)?;
+        std::fs::create_dir_all(&raw_work_dir)?;
+        let work_dir = to_gs_safe_dir(&raw_work_dir);
         let dir_str = normalize_ps_dir(&work_dir);
 
         let mut cmd = Command::new(gs_bin);
@@ -134,17 +138,11 @@ impl GsWorker {
             .take()
             .ok_or_else(|| MiaoError::DecodeFailed("无法接管 Ghostscript stdout 管道".into()))?;
 
-        let (tx, rx) = mpsc::channel::<String>();
+        let (tx, rx) = mpsc::sync_channel::<String>(STDOUT_CHANNEL_CAP);
         let _ = std::thread::Builder::new()
             .name("miaopic-gs-stdout".into())
             .spawn(move || {
-                let mut reader = BufReader::new(stdout);
-                let mut line = String::new();
-                while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                    if tx.send(std::mem::take(&mut line)).is_err() {
-                        break;
-                    }
-                }
+                pump_gs_stdout(BufReader::new(stdout), tx);
             });
 
         Ok(Self {
@@ -167,17 +165,9 @@ impl GsWorker {
 
         let in_ps = escape_ps_string(&normalize_ps_path(&in_path));
         let out_ps = escape_ps_string(&normalize_ps_path(&out_path));
-        let sentinel = format!("MIAOPIC_GS_DONE_{job_id}");
+        let sentinel = format!("{SENTINEL_PREFIX}{job_id}");
 
-        let script = format!(
-            "save\n\
-             << /OutputFile ({out_ps}) /HWResolution [{dpi} {dpi}] >> setpagedevice\n\
-             {{ ({in_ps}) run showpage }} stopped\n\
-             {{ ({sentinel} ERR\\n) print flush }}\n\
-             {{ ({sentinel} OK\\n) print flush }}\n\
-             ifelse\n\
-             restore\n"
-        );
+        let script = build_ps_job_script(&in_ps, &out_ps, dpi, &sentinel);
         self.stdin
             .write_all(script.as_bytes())
             .and_then(|()| self.stdin.flush())
@@ -410,6 +400,106 @@ pub fn render_eps_via_gs_bin(
     }
 }
 
+fn build_ps_job_script(in_ps: &str, out_ps: &str, dpi: u32, sentinel: &str) -> String {
+    // 1) 将 save 对象绑定在 userdict /__mp_save 中而非操作数栈，避免 EPS 调用 clear 清空栈导致 restore stackunderflow；
+    // 2) 通过 cleardictstack clear 清理 EPS 残留字典/栈并在操作数栈仅保留 1 个布尔状态（操作数栈不受 restore 回滚）；
+    // 3) 先执行 restore 并重置 << /OutputFile () >> setpagedevice 关闭输出文件句柄，最后再打印并 flush 哨兵，
+    //    彻底消除 Windows 下 Rust 读取/删除 PNG 与 Ghostscript 未关句柄的竞态。
+    format!(
+        "/__mp_save save def\n\
+         << /OutputFile ({out_ps}) /HWResolution [{dpi} {dpi}] >> setpagedevice\n\
+         {{ ({in_ps}) run showpage }} stopped\n\
+         {{ cleardictstack clear false }}\n\
+         {{ cleardictstack clear true }}\n\
+         ifelse\n\
+         userdict /__mp_save get restore\n\
+         {{ mark << /OutputFile () >> setpagedevice pop }} stopped {{ cleartomark }} if\n\
+         {{ (\\n{sentinel} OK\\n) print flush }}\n\
+         {{ (\\n{sentinel} ERR\\n) print flush }}\n\
+         ifelse\n"
+    )
+}
+
+#[inline]
+fn is_sentinel_line(line: &str) -> bool {
+    line.trim_start().starts_with(SENTINEL_PREFIX)
+}
+
+/// 有界 Ghostscript stdout 读取泵：
+/// - 单行上限 64 KB，超长无换行输出原地丢弃而不增长内存（防恶意/死循环 EPS OOM）；
+/// - 仅向有界 `sync_channel` 转发哨兵行，普通噪声直接丢弃，避免管道阻塞或内存堆积。
+fn pump_gs_stdout<R: BufRead>(mut reader: R, tx: mpsc::SyncSender<String>) {
+    let mut line_buf: Vec<u8> = Vec::with_capacity(256);
+    let mut truncated = false;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok([]) => {
+                if !truncated && !line_buf.is_empty() {
+                    let line = String::from_utf8_lossy(&line_buf).into_owned();
+                    if is_sentinel_line(&line) {
+                        let _ = tx.send(line);
+                    }
+                }
+                return;
+            }
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        };
+        let (consume_len, found_nl) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (chunk.len(), false),
+        };
+        if !truncated {
+            let payload = if found_nl { &chunk[..consume_len - 1] } else { chunk };
+            let remaining = MAX_STDOUT_LINE_BYTES.saturating_sub(line_buf.len());
+            if payload.len() <= remaining {
+                line_buf.extend_from_slice(payload);
+            } else {
+                line_buf.clear();
+                truncated = true;
+            }
+        }
+        reader.consume(consume_len);
+        if found_nl {
+            if !truncated && !line_buf.is_empty() {
+                let line = String::from_utf8_lossy(&line_buf).into_owned();
+                if is_sentinel_line(&line) && tx.send(line).is_err() {
+                    return;
+                }
+            }
+            line_buf.clear();
+            truncated = false;
+        }
+    }
+}
+
+/// Windows 下优先将临时工作目录转为 8.3 ASCII 短路径，避免中文/非 ASCII 用户名在 Ghostscript ANSI 路径处理下打开失败；
+/// 若卷禁用 8.3 短名或目标尚不存在，安全回退原路径。
+#[cfg(windows)]
+fn to_gs_safe_dir(path: &Path) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let needed = unsafe { GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if needed == 0 {
+        return path.to_path_buf();
+    }
+    let mut buf = vec![0u16; needed as usize];
+    let written = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), needed) };
+    if written == 0 || (written as usize) >= buf.len() {
+        return path.to_path_buf();
+    }
+    PathBuf::from(OsString::from_wide(&buf[..written as usize]))
+}
+
+#[cfg(not(windows))]
+fn to_gs_safe_dir(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
 fn normalize_ps_path(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
@@ -430,4 +520,77 @@ fn escape_ps_string(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn ps_job_script_binds_save_in_dict_and_restores_before_sentinel() {
+        let sentinel = "MIAOPIC_GS_DONE_42";
+        let script = build_ps_job_script("C:/tmp/in_42.eps", "C:/tmp/out_42.png", 144, sentinel);
+
+        assert!(
+            script.contains("/__mp_save save def"),
+            "必须将 save 绑定在字典键而非操作数栈: {script}"
+        );
+        let clear_pos = script.find("cleardictstack clear").expect("应清理 EPS 残留栈与字典");
+        let restore_pos = script
+            .find("userdict /__mp_save get restore")
+            .expect("必须从 userdict 取出 __mp_save 执行 restore");
+        let close_out_pos = script
+            .find("<< /OutputFile () >> setpagedevice")
+            .expect("必须显式清空 OutputFile 关闭句柄");
+        let ok_tag = format!("{sentinel} OK");
+        let err_tag = format!("{sentinel} ERR");
+        let ok_pos = script.find(ok_tag.as_str()).expect("缺少 OK 哨兵");
+        let err_pos = script.find(err_tag.as_str()).expect("缺少 ERR 哨兵");
+
+        assert!(clear_pos < restore_pos, "cleardictstack clear 应在 restore 之前");
+        assert!(restore_pos < close_out_pos, "restore 应在重置 OutputFile 之前");
+        assert!(close_out_pos < ok_pos, "关闭 OutputFile 必须在打印 OK 哨兵之前");
+        assert!(close_out_pos < err_pos, "关闭 OutputFile 必须在打印 ERR 哨兵之前");
+    }
+
+    #[test]
+    fn bounded_stdout_reader_drops_noise_and_oversized_lines_without_oom() {
+        let mut raw = Vec::new();
+        for i in 0..500 {
+            raw.extend_from_slice(format!("warning noise line {i}\n").as_bytes());
+        }
+        // 单行 256 KB (> 64 KB 上限) 噪声：必须安全截断丢弃而不阻断后续哨兵
+        raw.resize(raw.len() + 256 * 1024, b'X');
+        raw.push(b'\n');
+        // EPS 无换行尾随输出 + 哨兵前的 \n 分隔
+        raw.extend_from_slice(b"partial-eps-stdout-without-newline\nMIAOPIC_GS_DONE_7 OK\n");
+        raw.extend_from_slice(b"trailing noise\n");
+
+        let (tx, rx) = mpsc::sync_channel::<String>(STDOUT_CHANNEL_CAP);
+        pump_gs_stdout(BufReader::new(Cursor::new(raw)), tx);
+
+        let line = rx.recv().expect("应收到唯一哨兵行");
+        assert_eq!(line.trim(), "MIAOPIC_GS_DONE_7 OK");
+        assert!(rx.try_recv().is_err(), "普通噪声与超长行不得进入通道");
+    }
+
+    #[test]
+    fn windows_short_path_helper_handles_non_ascii_and_missing_paths() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let nested = tmp.path().join("中文用户目录_テスト_gs");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let safe = to_gs_safe_dir(&nested);
+        assert!(safe.is_dir(), "转换后的工作目录必须有效可读: {}", safe.display());
+
+        // 通过返回路径写入文件必须能从原非 ASCII 路径读回（无论卷是否开启 8.3 短名）
+        std::fs::write(safe.join("probe.eps"), b"%!PS-Adobe-3.0").unwrap();
+        let read_back = std::fs::read(nested.join("probe.eps")).unwrap();
+        assert_eq!(read_back, b"%!PS-Adobe-3.0");
+
+        // 不存在的路径必须安全回退原路径而非 panic 或返回空路径
+        let missing = tmp.path().join("does_not_exist_中文");
+        assert_eq!(to_gs_safe_dir(&missing), missing);
+    }
 }

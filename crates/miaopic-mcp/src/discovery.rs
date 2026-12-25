@@ -77,11 +77,12 @@ fn restrict_file_to_current_user(path: &Path) {
         }
         let mut needed: u32 = 0;
         let _ = GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
-        if needed == 0 {
+        if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
             CloseHandle(token);
             return;
         }
-        let mut buf = vec![0u8; needed as usize];
+        let word_len = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut buf = vec![0u64; word_len];
         let ok = GetTokenInformation(
             token,
             TokenUser,
@@ -93,7 +94,7 @@ fn restrict_file_to_current_user(path: &Path) {
         if ok == 0 {
             return;
         }
-        let user_sid = (*(buf.as_ptr().cast::<TOKEN_USER>())).User.Sid;
+        let user_sid = ptr::read_unaligned(buf.as_ptr().cast::<TOKEN_USER>()).User.Sid;
         let mut sid_w_ptr: *mut u16 = ptr::null_mut();
         if ConvertSidToStringSidW(user_sid, &mut sid_w_ptr) == 0 || sid_w_ptr.is_null() {
             return;

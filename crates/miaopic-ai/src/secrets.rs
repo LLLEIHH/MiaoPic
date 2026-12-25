@@ -138,9 +138,15 @@ fn protect_bytes(plain: &[u8]) -> MiaoResult<Vec<u8>> {
     if ok == 0 {
         return Err(MiaoError::IoPermission("Windows DPAPI 加密凭证失败".into()));
     }
-    let out = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec() };
-    unsafe {
-        LocalFree(out_blob.pbData as _);
+    let out = if out_blob.pbData.is_null() || out_blob.cbData == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec() }
+    };
+    if !out_blob.pbData.is_null() {
+        unsafe {
+            LocalFree(out_blob.pbData as _);
+        }
     }
     Ok(out)
 }
@@ -174,9 +180,15 @@ fn unprotect_bytes(cipher: &[u8]) -> MiaoResult<Vec<u8>> {
     if ok == 0 {
         return Err(MiaoError::IoPermission("Windows DPAPI 解密凭证失败（可能来自其他 Windows 用户）".into()));
     }
-    let out = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec() };
-    unsafe {
-        LocalFree(out_blob.pbData as _);
+    let out = if out_blob.pbData.is_null() || out_blob.cbData == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec() }
+    };
+    if !out_blob.pbData.is_null() {
+        unsafe {
+            LocalFree(out_blob.pbData as _);
+        }
     }
     Ok(out)
 }
@@ -216,5 +228,12 @@ mod tests {
         let tok = generate_secure_token("mp_mcp_");
         assert!(tok.starts_with("mp_mcp_"));
         assert_eq!(tok.len(), "mp_mcp_".len() + 48);
+    }
+
+    #[test]
+    fn dpapi_empty_bytes_roundtrip_is_safe() {
+        let cipher = protect_bytes(&[]).unwrap();
+        let plain = unprotect_bytes(&cipher).unwrap();
+        assert!(plain.is_empty());
     }
 }

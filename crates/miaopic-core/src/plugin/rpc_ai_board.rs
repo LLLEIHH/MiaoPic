@@ -90,6 +90,15 @@ fn forward_tool(
 fn handle_ai_rpc(ctx: &HostRpcContext<'_>, req: &RpcRequest) -> RpcResponse {
     run_rpc(req.id, || {
         require_perm(ctx, req.id, "ai:invoke")?;
+        if req.method == "ai.complete"
+            && req
+                .params
+                .get("assetIds")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty())
+        {
+            require_perm(ctx, req.id, "library:read")?;
+        }
         let bridge = PLUGIN_AI_BRIDGE
             .read()
             .unwrap_or_else(|p| p.into_inner())

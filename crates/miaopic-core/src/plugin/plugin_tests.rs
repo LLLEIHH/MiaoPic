@@ -432,10 +432,13 @@ fn export_image_formats_hdr_to_sdr_and_overwrite_confirmation() {
     assert!(src_png.is_file());
     assert!(!lib_dir.join("sample.webp").exists());
 
-    // 6. 二次确认后覆盖原图（.png -> .webp）：落盘新文件、移除旧文件并同步 DB
+    // 6. 宿主侧完成二次确认后覆盖原图（.png -> .webp）：落盘新文件、移除旧文件并同步 DB
+    let ctx_confirmed =
+        HostRpcContext::new(&manifest, tmp.path(), None, Some(&db_path), false)
+            .with_overwrite_confirmed(true);
     let overwritten_path = lib_dir.join("sample.webp");
     let ok_overwrite = dispatch_host_rpc(
-        &ctx,
+        &ctx_confirmed,
         &RpcRequest::new(
             103,
             "media.exportImage",
@@ -454,7 +457,7 @@ fn export_image_formats_hdr_to_sdr_and_overwrite_confirmation() {
     assert_eq!(ow_body["overwritten"], true);
     assert!(overwritten_path.is_file());
     assert!(!src_png.is_file(), "格式变化覆盖原图后旧后缀原文件应已清理");
-    assert!(ctx.mutated_library.get());
+    assert!(ctx_confirmed.mutated_library.get());
 
     // 校验 SQLite assets 行已同步为 webp
     let verify = LibrarySession::open(OpenOptions::new(&lib_dir)).unwrap();
@@ -766,5 +769,174 @@ fn export_image_blocks_in_place_overwrite_and_library_root_bypass() {
     );
     assert_eq!(r3.error.as_ref().map(|e| e.code), Some(RPC_ERR_INVALID_PARAMS));
     assert_eq!(fs::read(&orig_img).unwrap(), orig_bytes, "原图不得被篡改");
+}
+
+#[test]
+fn plugin_ai_complete_requires_library_read_when_asset_ids_present() {
+    let tmp = TempDir::new().unwrap();
+    let ai_only: PluginManifest =
+        serde_json::from_str(&sample_manifest_json(r#"["ai:invoke"]"#, "plugin.py")).unwrap();
+    let ai_and_read: PluginManifest = serde_json::from_str(&sample_manifest_json(
+        r#"["ai:invoke", "library:read"]"#,
+        "plugin.py",
+    ))
+    .unwrap();
+
+    let ctx_ai_only = HostRpcContext::new(&ai_only, tmp.path(), None, None, false);
+    let denied = dispatch_host_rpc(
+        &ctx_ai_only,
+        &RpcRequest::new(
+            201,
+            "ai.complete",
+            json!({ "prompt": "describe", "assetIds": ["asset_secret"] }),
+        ),
+    );
+    assert_eq!(
+        denied.error.as_ref().map(|e| e.code),
+        Some(RPC_ERR_PERMISSION_DENIED),
+        "仅持 ai:invoke 而无 library:read 的插件不得通过 assetIds 读取库内素材"
+    );
+
+    // 不带 assetIds 的纯文本 ai.complete 在仅有 ai:invoke 时应通过权限校验（后续由 bridge 决定结果）
+    let text_only = dispatch_host_rpc(
+        &ctx_ai_only,
+        &RpcRequest::new(202, "ai.complete", json!({ "prompt": "hello" })),
+    );
+    assert_ne!(
+        text_only.error.as_ref().map(|e| e.code),
+        Some(RPC_ERR_PERMISSION_DENIED)
+    );
+
+    // 同时拥有 ai:invoke + library:read 时通过权限校验
+    let ctx_both = HostRpcContext::new(&ai_and_read, tmp.path(), None, None, false);
+    let allowed_perm = dispatch_host_rpc(
+        &ctx_both,
+        &RpcRequest::new(
+            203,
+            "ai.complete",
+            json!({ "prompt": "describe", "assetIds": ["asset_ok"] }),
+        ),
+    );
+    assert_ne!(
+        allowed_perm.error.as_ref().map(|e| e.code),
+        Some(RPC_ERR_PERMISSION_DENIED)
+    );
+}
+
+#[test]
+fn plugin_export_image_blocks_traversal_lock_and_forged_overwrite_confirmed() {
+    let tmp = TempDir::new().unwrap();
+    let lib_root = tmp.path().join("secure-lib");
+    fs::create_dir_all(&lib_root).unwrap();
+    let session = LibrarySession::open(OpenOptions::new(&lib_root)).unwrap();
+    let db_path = session.db_path().to_path_buf();
+
+    let orig_img = lib_root.join("sample.png");
+    let mut png_bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png_bytes, 2, 2);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&[40u8, 120, 200, 255].repeat(4)).unwrap();
+    }
+    fs::write(&orig_img, &png_bytes).unwrap();
+    let conn = session.db().conn();
+    conn.execute(
+        "INSERT INTO library_roots (id, name, root_path, mode, is_offline, created_at, updated_at)
+         VALUES ('r1', '主库', ?1, 'managed', 0, 1, 1)",
+        [lib_root.to_string_lossy().as_ref()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO assets (id, root_id, file_name, rel_path, ext, file_size, file_hash, natural_width, natural_height, aspect_ratio, hdr_type, mtime_ms, imported_at, updated_at)
+         VALUES ('a1', 'r1', 'sample.png', 'sample.png', 'png', 100, 'h1', 2, 2, 1.0, 'none', 1, 1, 1)",
+        [],
+    )
+    .unwrap();
+    session.close().unwrap();
+
+    let full_manifest: PluginManifest = serde_json::from_str(&sample_manifest_json(
+        r#"["library:read", "library:write", "media:process", "fs:read", "fs:write"]"#,
+        "plugin.py",
+    ))
+    .unwrap();
+    // 宿主侧未核验二次确认（overwrite_confirmed 默认 false）
+    let ctx_unconfirmed =
+        HostRpcContext::new(&full_manifest, tmp.path(), None, Some(&db_path), false);
+
+    // 1. 插件自行伪造 overwriteConfirmed=true 必须被宿主拦截
+    let forged = dispatch_host_rpc(
+        &ctx_unconfirmed,
+        &RpcRequest::new(
+            301,
+            "media.exportImage",
+            json!({
+                "assetId": "a1",
+                "outputPath": lib_root.join("sample.webp").to_string_lossy(),
+                "format": "webp",
+                "overwriteOriginal": true,
+                "overwriteConfirmed": true,
+            }),
+        ),
+    );
+    assert_eq!(forged.error.as_ref().map(|e| e.code), Some(RPC_ERR_INVALID_PARAMS));
+    assert!(orig_img.is_file());
+    assert!(!lib_root.join("sample.webp").exists());
+
+    // 2. 含 `..` 且指向库内尚不存在嵌套子目录的路径穿越必须被拦截
+    let traversal_path = lib_root
+        .join("..")
+        .join("secure-lib")
+        .join("new_sub")
+        .join("evil.png");
+    let r_trav = dispatch_host_rpc(
+        &ctx_unconfirmed,
+        &RpcRequest::new(
+            302,
+            "media.exportImage",
+            json!({
+                "assetId": "a1",
+                "outputPath": traversal_path.to_string_lossy(),
+                "format": "png",
+            }),
+        ),
+    );
+    assert_eq!(r_trav.error.as_ref().map(|e| e.code), Some(RPC_ERR_INVALID_PARAMS));
+    assert!(!lib_root.join("new_sub").exists());
+
+    // 3. 无 `..` 但落入库根目录尚不存在深层子目录的未追踪导出同样必须被拦截
+    let nested_untracked = lib_root.join("deep").join("sub").join("ghost.png");
+    let r_nested = dispatch_host_rpc(
+        &ctx_unconfirmed,
+        &RpcRequest::new(
+            303,
+            "media.exportImage",
+            json!({
+                "assetId": "a1",
+                "outputPath": nested_untracked.to_string_lossy(),
+                "format": "png",
+            }),
+        ),
+    );
+    assert_eq!(r_nested.error.as_ref().map(|e| e.code), Some(RPC_ERR_INVALID_PARAMS));
+    assert!(!lib_root.join("deep").exists());
+
+    // 4. 禁止写入与 library.db 同级的 .miaopic-lock 锁文件
+    let lock_target = db_path.parent().unwrap().join(".miaopic-lock");
+    let r_lock = dispatch_host_rpc(
+        &ctx_unconfirmed,
+        &RpcRequest::new(
+            304,
+            "media.exportImage",
+            json!({
+                "assetId": "a1",
+                "outputPath": lock_target.to_string_lossy(),
+                "format": "png",
+            }),
+        ),
+    );
+    assert_eq!(r_lock.error.as_ref().map(|e| e.code), Some(RPC_ERR_INVALID_PARAMS));
+    assert!(!lock_target.exists(), "不得创建或篡改同级 .miaopic-lock");
 }
 

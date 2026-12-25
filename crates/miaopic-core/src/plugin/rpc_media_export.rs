@@ -60,14 +60,10 @@ pub(super) fn handle_media_export_image(ctx: &HostRpcContext<'_>, req: &RpcReque
         require_perm(ctx, req.id, "fs:write")?;
         let p: ExportImageParams = parse_params(req)?;
 
+        // 覆盖原图确认必须同时经宿主侧核验（ctx.overwrite_confirmed），禁止插件进程自报伪造
+        let host_overwrite_confirmed = ctx.overwrite_confirmed && p.overwrite_confirmed;
+
         if p.overwrite_original {
-            if !p.overwrite_confirmed {
-                return Err(RpcResponse::err(
-                    req.id,
-                    RPC_ERR_INVALID_PARAMS,
-                    "覆盖原图属于不可撤销操作，必须先完成用户二次确认（overwriteConfirmed=true）",
-                ));
-            }
             if ctx.read_only {
                 return Err(RpcResponse::err(req.id, RPC_ERR_READ_ONLY, "当前素材库处于只读模式，禁止覆盖原图"));
             }
@@ -77,24 +73,25 @@ pub(super) fn handle_media_export_image(ctx: &HostRpcContext<'_>, req: &RpcReque
         }
 
         let src_path = resolve_media_source(ctx, req.id, p.asset_id.as_deref(), p.source_path.as_deref())?;
-        let output_path = PathBuf::from(p.output_path.trim());
-        if output_path.as_os_str().is_empty() {
-            return Err(RpcResponse::err(req.id, RPC_ERR_INVALID_PARAMS, "outputPath 不能为空"));
-        }
+        let output_path = resolve_export_path(Path::new(p.output_path.trim()))
+            .map_err(|msg| RpcResponse::err(req.id, RPC_ERR_INVALID_PARAMS, msg))?;
 
         // 禁止绕过 overwriteOriginal/overwriteConfirmed 直接原地覆写源文件
-        if !p.overwrite_original && paths_refer_to_same_file(&src_path, &output_path) {
+        if !p.overwrite_original
+            && (paths_refer_to_same_file(&src_path, &output_path)
+                || normalize_path_for_prefix(&src_path) == normalize_path_for_prefix(&output_path))
+        {
             return Err(RpcResponse::err(
                 req.id,
                 RPC_ERR_INVALID_PARAMS,
-                "非覆盖模式下输出路径不得指向源文件，如需覆盖请传 overwriteOriginal=true 且 overwriteConfirmed=true",
+                "非覆盖模式下输出路径不得指向源文件，如需覆盖请传 overwriteOriginal=true 且经宿主完成用户二次确认",
             ));
         }
 
-        // 数据库与素材库根目录写保护：禁止覆写 library.db(-wal/-shm)，且任何修改库内原图均受只读与 library:write 门控
+        // 数据库与素材库根目录写保护：禁止覆写 library.db(-wal/-shm) 与同级 .miaopic-lock，且任何修改库内原图均受只读与 library:write 门控
         if let Some(db_path) = ctx.db_path {
             if is_db_or_sidecar_file(&output_path, db_path) {
-                return Err(RpcResponse::err(req.id, RPC_ERR_INVALID_PARAMS, "禁止向素材库数据库文件写入导出图像"));
+                return Err(RpcResponse::err(req.id, RPC_ERR_INVALID_PARAMS, "禁止向素材库数据库或锁文件写入导出图像"));
             }
             let roots = list_library_root_paths(db_path);
             let output_in_library = is_path_within_any_root(&output_path, &roots);
@@ -113,14 +110,22 @@ pub(super) fn handle_media_export_image(ctx: &HostRpcContext<'_>, req: &RpcReque
                         "禁止通过导出在素材库根目录内新建未追踪文件，请导出至库外路径",
                     ));
                 }
-                if !(p.overwrite_original && p.overwrite_confirmed) {
+                if !(p.overwrite_original && host_overwrite_confirmed) {
                     return Err(RpcResponse::err(
                         req.id,
                         RPC_ERR_INVALID_PARAMS,
-                        "覆盖素材库内已有文件必须声明 overwriteOriginal=true 且完成用户二次确认（overwriteConfirmed=true）",
+                        "覆盖素材库内已有文件必须声明 overwriteOriginal=true 且经宿主完成用户二次确认",
                     ));
                 }
             }
+        }
+
+        if p.overwrite_original && !host_overwrite_confirmed {
+            return Err(RpcResponse::err(
+                req.id,
+                RPC_ERR_INVALID_PARAMS,
+                "覆盖原图属于不可撤销操作，必须先经宿主完成用户二次确认（overwriteConfirmed=true）",
+            ));
         }
 
         let req_single = ConvertSingleParams {
@@ -136,7 +141,7 @@ pub(super) fn handle_media_export_image(ctx: &HostRpcContext<'_>, req: &RpcReque
             exposure_ev: p.exposure_ev,
             background_hex: p.background_hex,
             overwrite_original: p.overwrite_original,
-            overwrite_confirmed: p.overwrite_confirmed,
+            overwrite_confirmed: host_overwrite_confirmed,
             color_space: p.color_space,
             strip_metadata: p.strip_metadata,
             rotate_degrees: p.rotate_degrees,
@@ -150,11 +155,83 @@ pub(super) fn handle_media_export_image(ctx: &HostRpcContext<'_>, req: &RpcReque
     })
 }
 
+fn resolve_export_path(raw: &Path) -> Result<PathBuf, String> {
+    use std::path::Component;
+    if raw.as_os_str().is_empty() {
+        return Err("outputPath 不能为空".into());
+    }
+    if raw.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("outputPath 禁止包含 `..` 路径穿越段".into());
+    }
+    let abs = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("获取当前工作目录失败: {e}"))?
+            .join(raw)
+    };
+    let resolved = if abs.exists() {
+        std::fs::canonicalize(&abs).map_err(|e| format!("规范化输出路径失败: {e}"))?
+    } else {
+        // 对尚不存在的目标文件或嵌套子目录，向上定位最深已存在祖先执行真实符号链接规范化
+        let mut existing = abs.as_path();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        while !existing.exists() {
+            let Some(name) = existing.file_name() else {
+                return Err(format!("outputPath 祖先目录无效: {}", abs.display()));
+            };
+            tail.push(name.to_os_string());
+            let Some(parent) = existing.parent() else {
+                return Err(format!("outputPath 祖先目录无效: {}", abs.display()));
+            };
+            existing = parent;
+        }
+        let mut base = std::fs::canonicalize(existing)
+            .map_err(|e| format!("规范化输出祖先目录失败: {e}"))?;
+        for seg in tail.into_iter().rev() {
+            base.push(seg);
+        }
+        base
+    };
+    Ok(strip_win_verbatim_prefix(resolved))
+}
+
+#[cfg(windows)]
+fn strip_win_verbatim_prefix(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\").filter(|r| r.len() < 248) {
+        return PathBuf::from(rest);
+    }
+    p
+}
+
+#[cfg(not(windows))]
+fn strip_win_verbatim_prefix(p: PathBuf) -> PathBuf {
+    p
+}
+
 fn is_db_or_sidecar_file(target: &Path, db_path: &Path) -> bool {
+    let target_norm = normalize_path_for_prefix(target);
     let base = db_path.to_string_lossy();
-    ["", "-wal", "-shm"]
-        .iter()
-        .any(|suf| paths_refer_to_same_file(target, Path::new(&format!("{base}{suf}"))))
+    if ["", "-wal", "-shm"].iter().any(|suf| {
+        let cand = PathBuf::from(format!("{base}{suf}"));
+        paths_refer_to_same_file(target, &cand)
+            || (!target_norm.is_empty() && target_norm == normalize_path_for_prefix(&cand))
+    }) {
+        return true;
+    }
+    if let Some(parent) = db_path.parent() {
+        let lock_path = parent.join(".miaopic-lock");
+        if paths_refer_to_same_file(target, &lock_path)
+            || (!target_norm.is_empty() && target_norm == normalize_path_for_prefix(&lock_path))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn list_library_root_paths(db_path: &Path) -> Vec<PathBuf> {
@@ -166,13 +243,41 @@ fn list_library_root_paths(db_path: &Path) -> Vec<PathBuf> {
     .unwrap_or_default()
 }
 
+fn canonicalize_deepest_ancestor(p: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return c;
+    }
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(p))
+            .unwrap_or_else(|_| p.to_path_buf())
+    };
+    if let Ok(c) = std::fs::canonicalize(&abs) {
+        return c;
+    }
+    let mut existing = abs.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return abs;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            return abs;
+        };
+        existing = parent;
+    }
+    let mut resolved = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    for seg in tail.into_iter().rev() {
+        resolved.push(seg);
+    }
+    resolved
+}
+
 fn normalize_path_for_prefix(p: &Path) -> String {
-    let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| {
-        p.parent()
-            .zip(p.file_name())
-            .and_then(|(par, name)| std::fs::canonicalize(par).ok().map(|cp| cp.join(name)))
-            .unwrap_or_else(|| p.to_path_buf())
-    });
+    let resolved = canonicalize_deepest_ancestor(p);
     let s = resolved.to_string_lossy().replace('\\', "/");
     let trimmed = s.strip_prefix("//?/").unwrap_or(&s).trim_end_matches('/');
     if cfg!(windows) { trimmed.to_ascii_lowercase() } else { trimmed.to_string() }
