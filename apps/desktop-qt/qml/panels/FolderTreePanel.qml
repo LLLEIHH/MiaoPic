@@ -376,6 +376,14 @@ ColumnLayout {
             text: "重命名"
             onTriggered: treeRoot.scheduleMenuAction("renameFolder", folderContextMenu.targetFolderId, folderContextMenu.targetFolderName)
         }
+        MContextMenuItem {
+            objectName: "ctxMoveFolderToRootItem"
+            visible: folderContextMenu.isOnFolder && folderContextMenu.targetParentFolderId.length > 0
+            enabled: folderContextMenu.canWrite
+            leadingIconName: "folder-open"
+            text: "移至根层级"
+            onTriggered: OrganizeController.moveFolder(folderContextMenu.targetFolderId, "")
+        }
         MContextSeparator { visible: folderContextMenu.isOnFolder }
         FolderColorMenuRow {
             visible: folderContextMenu.isOnFolder

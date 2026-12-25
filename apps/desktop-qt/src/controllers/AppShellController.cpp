@@ -265,6 +265,11 @@ void AppShellController::setThumbGenMode(const QString& mode) {
                      : QStringLiteral("background"),
                  &AppShellController::thumbConfigChanged);
 }
+void AppShellController::setIndexedDropPolicy(const QString& policy) {
+    setPersisted(m_indexedDropPolicy,
+                 PropUtil::normalizeChoice(policy, {"move", "reference"}, QStringLiteral("ask")),
+                 &AppShellController::indexedDropPolicyChanged);
+}
 
 void AppShellController::refreshDisplayProfile() {
     const DisplayTierProfile next = probeCurrentDisplayTier();
@@ -299,6 +304,7 @@ void AppShellController::resetUiDefaults() {
     setThumbGenMode(QStringLiteral("background"));
     setThumbDiskQuotaMb(4096);
     setSyncThumbsToLibrary(false);
+    setIndexedDropPolicy(QStringLiteral("ask"));
     if (!m_shortcutOverrides.isEmpty()) {
         m_shortcutOverrides.clear();
         ++m_shortcutRevision;
@@ -891,6 +897,7 @@ void AppShellController::loadState() {
     m_thumbGenMode = choice("thumbGenMode", {"on_demand"}, "background");
     m_thumbDiskQuotaMb = iVal("thumbDiskQuotaMb", 4096, 512, 65536);
     m_syncThumbsToLibrary = bVal("syncThumbsToLibrary", false);
+    m_indexedDropPolicy = choice("indexedDropPolicy", {"move", "reference"}, "ask");
     m_boardWindowAlwaysOnTop = bVal("boardWindowAlwaysOnTop", false);
     const QJsonValue bxVal = obj.value(QStringLiteral("boardWindowX"));
     const QJsonValue byVal = obj.value(QStringLiteral("boardWindowY"));
@@ -955,6 +962,7 @@ void AppShellController::saveState() const {
             {QStringLiteral("thumbGenMode"), m_thumbGenMode},
             {QStringLiteral("thumbDiskQuotaMb"), m_thumbDiskQuotaMb},
             {QStringLiteral("syncThumbsToLibrary"), m_syncThumbsToLibrary},
+            {QStringLiteral("indexedDropPolicy"), m_indexedDropPolicy},
             {QStringLiteral("activeViewMode"), m_activeViewMode},
             {QStringLiteral("galleryColumns"), m_galleryColumns},
             {QStringLiteral("boardWindowAlwaysOnTop"), m_boardWindowAlwaysOnTop},

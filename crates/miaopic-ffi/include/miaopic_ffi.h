@@ -944,6 +944,30 @@ struct MiaoFfiResult miaopic_indexed_relocate_and_detach_async(const struct Miao
                                                                MiaoFfiAsyncCallback callback,
                                                                void *user_data);
 
+/**
+ * 异步全量/增量扫描索引库或 NAS 共享库磁盘目录（支持 100ms 进度流与 `miaopic_import_cancel` 取消）。
+ */
+struct MiaoFfiResult miaopic_indexed_rescan_async(const struct MiaoEngineHandle *handle,
+                                                  uint64_t request_id,
+                                                  const char *db_path,
+                                                  MiaoFfiEventCallback event_cb,
+                                                  void *event_user_data,
+                                                  MiaoFfiAsyncCallback done_cb,
+                                                  void *done_user_data);
+
+struct MiaoFfiResult miaopic_indexed_ignored_list_async(const struct MiaoEngineHandle *handle,
+                                                        uint64_t request_id,
+                                                        const char *db_path,
+                                                        MiaoFfiAsyncCallback callback,
+                                                        void *user_data);
+
+struct MiaoFfiResult miaopic_indexed_ignored_restore_async(const struct MiaoEngineHandle *handle,
+                                                           uint64_t request_id,
+                                                           const char *db_path,
+                                                           const char *request_json,
+                                                           MiaoFfiAsyncCallback callback,
+                                                           void *user_data);
+
 struct MiaoFfiResult miaopic_import_check_indexed_dups_async(const struct MiaoEngineHandle *handle,
                                                              uint64_t request_id,
                                                              const char *db_path,
@@ -1139,6 +1163,14 @@ struct MiaoFfiResult miaopic_folder_rename_async(const struct MiaoEngineHandle *
                                                  const char *new_name,
                                                  MiaoFfiAsyncCallback callback,
                                                  void *user_data);
+
+struct MiaoFfiResult miaopic_folder_move_async(const struct MiaoEngineHandle *handle,
+                                               uint64_t request_id,
+                                               const char *db_path,
+                                               const char *folder_id,
+                                               const char *new_parent_id,
+                                               MiaoFfiAsyncCallback callback,
+                                               void *user_data);
 
 struct MiaoFfiResult miaopic_folder_set_color_async(const struct MiaoEngineHandle *handle,
                                                     uint64_t request_id,

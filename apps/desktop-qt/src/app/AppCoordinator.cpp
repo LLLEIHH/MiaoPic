@@ -160,6 +160,8 @@ void AppCoordinator::initialize(QGuiApplication& app, const FontLoadSummary& fon
             });
     connect(&m_syncController, &SyncController::syncStateChanged, this,
             &AppCoordinator::syncThumbConfig);
+    connect(&m_syncController, &SyncController::indexedRootInitialized, this,
+            [this](const QString&) { m_importController.rescanIndexedLibrary(false); });
     connect(&m_mediaLabController, &MediaLabController::thumbCacheCleared, &m_libraryController,
             &LibraryController::reloadAllThumbnails);
 

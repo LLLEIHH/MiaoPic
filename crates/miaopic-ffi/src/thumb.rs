@@ -313,6 +313,28 @@ pub(crate) fn invalidate_assets_for_cache(cache_root: &Path, asset_ids: &[String
     }
 }
 
+/// 在所有已激活的 `ThumbEngine` 实例中失效指定资产的 L1 缩略图缓存（供后台监听/扫盘变更调用）。
+pub(crate) fn invalidate_assets_all_engines(asset_ids: &[String]) {
+    if asset_ids.is_empty() {
+        return;
+    }
+    let engines: Vec<Arc<ThumbEngine>> = registry()
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .engines
+        .values()
+        .cloned()
+        .collect();
+    for eng in engines {
+        for aid in asset_ids {
+            eng.invalidate_asset(aid);
+            if !aid.starts_with("asset/") {
+                eng.invalidate_asset(&format!("asset/{aid}"));
+            }
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn miaopic_thumb_stats(cache_root: *const c_char) -> MiaoFfiResult {
     ffi_try(|| {

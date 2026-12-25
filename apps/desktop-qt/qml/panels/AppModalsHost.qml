@@ -205,14 +205,30 @@ Item {
                 readonly property int subCount: Number(host.folderDeletePlan.subfolderCount || 0)
                 readonly property int exclCount: Number(host.folderDeletePlan.exclusiveCount || 0)
                 readonly property int sharedCount: Number(host.folderDeletePlan.sharedCount || 0)
+                readonly property int relocateCount: Number(host.folderDeletePlan.sharedRelocateCount || 0)
+                readonly property string relocateTarget: host.folderDeletePlan.defaultRelocateTarget ? String(host.folderDeletePlan.defaultRelocateTarget) : ""
+                readonly property bool isNas: LibraryController.libraryKind === "nas_shared" || SyncController.isNasShared
 
                 open: folderDeleteLoader.shown
                 title: "删除文件夹及素材"
                 warningTitle: "删除「" + fname + "」" + (subCount > 0 ? ("（含 " + subCount + " 个子文件夹）") : "")
-                bullets: [
-                    { text: "• 仅在此文件夹的 " + exclCount + " 项素材：原文件移入系统回收站。", danger: true },
-                    { text: "• 同时在其他文件夹的 " + sharedCount + " 项素材：保留在其他文件夹中。" }
-                ]
+                bullets: {
+                    const list = [
+                        {
+                            text: "• 仅在此文件夹的 " + exclCount + " 项素材：原文件移入" + (isNas ? " NAS 回收隔离区" : "系统回收站") + "。",
+                            danger: true
+                        },
+                        { text: "• 同时在其他文件夹的 " + sharedCount + " 项素材：保留在其他文件夹中。" }
+                    ]
+                    if (relocateCount > 0) {
+                        list.push({
+                            text: "• 其中 " + relocateCount + " 项物理驻留于本目录的共享原图将先迁往「"
+                                + (relocateTarget.length > 0 ? relocateTarget : "其他引用文件夹")
+                                + "」，非受管私有文件将保留不删。"
+                        })
+                    }
+                    return list
+                }
                 confirmText: exclCount > 0 ? "确认删除" : "删除文件夹"
                 onClosed: host.folderDeleteConfirmOpen = false
                 onPrimaryClicked: {
@@ -247,7 +263,11 @@ Item {
                             : ("• " + childCount + " 个子文件夹将移至根目录，" + uncatCount + " 项素材移至「未分类」。"),
                         danger: true
                     },
-                    { text: "• 仅移除文件夹层级，不会删除原图文件。" }
+                    {
+                        text: (LibraryController.libraryKind === "indexed" || LibraryController.libraryKind === "nas_shared")
+                            ? "• 同步将子目录与受管原图移至上级磁盘目录，仅在原目录彻底为空时删除（保留非受管私有文件）。"
+                            : "• 仅移除文件夹层级，不会删除原图文件。"
+                    }
                 ]
                 confirmText: "确认解散"
                 onClosed: host.folderDissolveConfirmOpen = false
@@ -381,6 +401,7 @@ Item {
                     else if (act === "toggleHue") { if (host.lightboxOpen) host.closeLightboxRequested(); AppShellController.activePage = "gallery"; AppShellController.toggleHueExplorer() }
                     else if (act === "toggleTheme") Theme.toggleTheme()
                     else if (act === "import") host.importModalOpen = true
+                    else if (act === "rescanIndexedDisk") ImportController.rescanIndexedLibrary(false)
                     else if (act === "libraryManager") host.libraryManagerModalOpen = true
                     else if (act === "sync") host.syncModalOpen = true
                     else if (act === "plugins") host.pluginModalOpen = true

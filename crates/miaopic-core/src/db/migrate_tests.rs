@@ -63,8 +63,8 @@ fn fresh_db_migrates_to_current_version() {
     assert_eq!(report.before, 0);
     assert_eq!(report.after, CURRENT_SCHEMA_VERSION);
     assert!(report.changed());
-    // 新库也要跑完全部版本（v2..v16 在空库上幂等）
-    assert_eq!(report.applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+    // 新库也要跑完全部版本（v2..v17 在空库上幂等）
+    assert_eq!(report.applied, (1..=CURRENT_SCHEMA_VERSION).collect::<Vec<_>>());
 }
 
 #[test]
@@ -93,7 +93,7 @@ fn migration_is_idempotent() {
     assert!(second.applied.is_empty());
 
     // 版本记录不得重复插入
-    assert_eq!(applied_versions(db.conn()).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+    assert_eq!(applied_versions(db.conn()).unwrap(), (1..=CURRENT_SCHEMA_VERSION).collect::<Vec<_>>());
 }
 
 #[test]
@@ -314,7 +314,7 @@ fn v16_migrates_legacy_exif_ai_plugin_meta_and_cleans_up() {
     db.conn_mut().pragma_update(None, "foreign_keys", "OFF").unwrap();
     db.conn_mut()
         .execute_batch(
-            "DELETE FROM schema_migrations WHERE version = 16;
+            "DELETE FROM schema_migrations WHERE version >= 16;
              DROP TABLE IF EXISTS asset_exif_metadata;
              INSERT INTO library_roots (id,name,root_path,mode,is_offline,created_at,updated_at)
              VALUES ('r1','root','C:/tmp','managed',0,1,1);
@@ -339,8 +339,8 @@ fn v16_migrates_legacy_exif_ai_plugin_meta_and_cleans_up() {
 
     let report = migrate(db.conn_mut()).unwrap();
     assert_eq!(report.before, 15);
-    assert_eq!(report.after, 16);
-    assert_eq!(report.applied, vec![16]);
+    assert_eq!(report.after, CURRENT_SCHEMA_VERSION);
+    assert!(report.applied.contains(&16));
 
     let exif = crate::db::exif_meta::get_exif_metadata(db.conn(), "a1")
         .unwrap()

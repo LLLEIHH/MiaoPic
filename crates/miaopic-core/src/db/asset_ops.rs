@@ -206,6 +206,7 @@ pub fn remove_assets(
                 let nas_root = super::indexed_fs::nas_shared_root(conn)?.map(|(r, _)| r);
                 let online_targets = collect_online_targets(conn, asset_ids)?;
                 for (aid, root_id, abs_path) in online_targets {
+                    crate::watcher::suppress_path(&abs_path);
                     let is_nas_asset = nas_root.as_ref().is_some_and(|r| r.id == root_id);
                     if is_nas_asset {
                         let nas_dir = std::path::Path::new(&nas_root.as_ref().unwrap().root_path);
@@ -231,7 +232,35 @@ pub fn remove_assets(
                 .collect();
 
             if !deletable_ids.is_empty() {
+                let record_ignore = mode == AssetRemoveMode::IndexOnly
+                    && super::indexed_fs::detect_library_kind(conn)?
+                        == super::indexed_fs::LibraryKind::LocalIndexed;
                 let tx = conn.transaction()?;
+                // 本地索引库执行「仅移除索引」时写入忽略名单，避免扫盘与监听重复收录
+                if record_ignore {
+                    let mut to_ignore: Vec<(String, String)> = Vec::new();
+                    for chunk in deletable_ids.chunks(SQL_IN_CHUNK) {
+                        let ph = in_placeholders(1, chunk.len());
+                        let binds: Vec<&dyn rusqlite::ToSql> =
+                            chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+                        let mut stmt = tx.prepare(&format!(
+                            "SELECT root_id, rel_path FROM assets WHERE id IN ({ph})"
+                        ))?;
+                        for row in stmt.query_map(binds.as_slice(), |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })? {
+                            to_ignore.push(row?);
+                        }
+                    }
+                    let mut by_root: std::collections::HashMap<String, Vec<String>> =
+                        std::collections::HashMap::new();
+                    for (rid, rel) in to_ignore {
+                        by_root.entry(rid).or_default().push(rel);
+                    }
+                    for (rid, rels) in by_root {
+                        super::indexed_fs::ignore_rel_paths(&tx, &rid, &rels)?;
+                    }
+                }
                 // 必须在删 assets 之前按 rowid 精准清理虚拟表 assets_fts（O(log N)）
                 for chunk in deletable_ids.chunks(SQL_IN_CHUNK) {
                     super::fts::delete_rows(&tx, chunk)?;

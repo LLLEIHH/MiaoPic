@@ -10,6 +10,17 @@ ColumnLayout {
     id: workflowTab
     spacing: 0
 
+    Component.onCompleted: {
+        if (LibraryController.libraryOpen && LibraryController.libraryKind === "indexed") {
+            ImportController.refreshIgnoredPaths()
+        }
+    }
+    onVisibleChanged: {
+        if (visible && LibraryController.libraryOpen && LibraryController.libraryKind === "indexed") {
+            ImportController.refreshIgnoredPaths()
+        }
+    }
+
     FileDialog {
         id: addEditorPicker
         title: "选择外部编辑器"
@@ -50,6 +61,91 @@ ColumnLayout {
             currentValue: ImportController.duplicatePolicy
             onSelected: (v) => { ImportController.duplicatePolicy = String(v) }
         }
+    }
+
+    // 2.5 索引库 / NAS 拖拽归入文件夹默认策略
+    MSettingsRow {
+        title: "索引库拖入文件夹"
+        description: AppShellController.indexedDropPolicy === "move"
+            ? "拖拽素材到文件夹时，直接将硬盘原文件移动到目标目录"
+            : (AppShellController.indexedDropPolicy === "reference"
+                ? "保持原文件不动，在目标文件夹中仅创建引用"
+                : "每次弹窗选择：移动原文件 / 仅引用 / 复制副本")
+        MOptionChipsRow {
+            model: [
+                { id: "ask", label: "每次询问" },
+                { id: "move", label: "默认移动" },
+                { id: "reference", label: "默认仅引用" }
+            ]
+            currentValue: AppShellController.indexedDropPolicy
+            onSelected: (v) => { AppShellController.indexedDropPolicy = String(v) }
+        }
+    }
+
+    // 2.6 本地索引库忽略名单（仅本地索引库展示）
+    MSettingsRow {
+        visible: LibraryController.libraryOpen && LibraryController.libraryKind === "indexed"
+        title: "索引库忽略名单"
+        description: ImportController.ignoredPaths.length > 0
+            ? ("已忽略 " + ImportController.ignoredPaths.length + " 个「仅移除索引」的文件，扫盘与目录监听将跳过它们")
+            : "执行「仅从图库移除索引」的文件会记录在此，避免被重扫重新收录"
+
+        RowLayout {
+            spacing: 6
+            MButton {
+                text: "刷新"
+                variant: "ghost"
+                compact: true
+                pill: true
+                onClicked: ImportController.refreshIgnoredPaths()
+            }
+            MButton {
+                visible: ImportController.ignoredPaths.length > 0 && !LibraryController.readOnly
+                text: "全部恢复"
+                variant: "ghost"
+                compact: true
+                pill: true
+                onClicked: ImportController.restoreIgnoredPaths([])
+            }
+        }
+
+        footer: [
+            Repeater {
+                model: ImportController.ignoredPaths
+                delegate: Rectangle {
+                    id: ignRow
+                    required property var modelData
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    implicitHeight: 34
+                    radius: Theme.radiusSm
+                    color: ignHover.hovered ? Theme.bgHover : "transparent"
+
+                    HoverHandler { id: ignHover }
+
+                    RowLayout {
+                        anchors { fill: parent; leftMargin: 10; rightMargin: 6 }
+                        spacing: 8
+                        MText {
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            text: String(ignRow.modelData.relKey || "")
+                            color: Theme.textSecondary
+                            fontSize: Theme.fontSizeXs
+                            fontFamily: Theme.fontMono
+                            elideRight: true
+                        }
+                        MButton {
+                            visible: !LibraryController.readOnly
+                            text: "恢复"
+                            variant: "ghost"
+                            compact: true
+                            onClicked: ImportController.restoreIgnoredPaths([String(ignRow.modelData.relKey || "")])
+                        }
+                    }
+                }
+            }
+        ]
     }
 
     // 3. 常用外部编辑器管理

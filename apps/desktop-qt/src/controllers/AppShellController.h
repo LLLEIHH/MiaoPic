@@ -57,6 +57,7 @@ class AppShellController : public QObject {
     Q_PROPERTY(int recommendedThumbBucket READ recommendedThumbBucket NOTIFY thumbConfigChanged)
     Q_PROPERTY(int thumbDiskQuotaMb READ thumbDiskQuotaMb WRITE setThumbDiskQuotaMb NOTIFY thumbConfigChanged)
     Q_PROPERTY(bool syncThumbsToLibrary READ syncThumbsToLibrary WRITE setSyncThumbsToLibrary NOTIFY thumbConfigChanged)
+    Q_PROPERTY(QString indexedDropPolicy READ indexedDropPolicy WRITE setIndexedDropPolicy NOTIFY indexedDropPolicyChanged)
     Q_PROPERTY(QString themeMode READ themeMode WRITE setThemeMode NOTIFY themeChanged)
     Q_PROPERTY(bool isDarkTheme READ isDarkTheme NOTIFY themeChanged)
     Q_PROPERTY(QString activePage READ activePage WRITE setActivePage NOTIFY activePageChanged)
@@ -140,6 +141,7 @@ public:
     void setThumbGenMode(const QString& mode);
     void setThumbDiskQuotaMb(int mb) { setPersisted(m_thumbDiskQuotaMb, std::clamp(mb, 512, 65536), &AppShellController::thumbConfigChanged); }
     void setSyncThumbsToLibrary(bool v) { setPersisted(m_syncThumbsToLibrary, v, &AppShellController::thumbConfigChanged); }
+    void setIndexedDropPolicy(const QString& policy);
     void refreshDisplayProfile();
     void setThemeMode(const QString& mode);
     void setActivePage(const QString& page);
@@ -241,6 +243,7 @@ public:
     }
     [[nodiscard]] int thumbDiskQuotaMb() const noexcept { return m_thumbDiskQuotaMb; }
     [[nodiscard]] bool syncThumbsToLibrary() const noexcept { return m_syncThumbsToLibrary; }
+    [[nodiscard]] QString indexedDropPolicy() const { return m_indexedDropPolicy; }
     [[nodiscard]] QString themeMode() const { return m_themeMode; }
     [[nodiscard]] bool isDarkTheme() const noexcept;
     [[nodiscard]] QString activePage() const { return m_activePage; }
@@ -295,6 +298,7 @@ signals:
     void lightboxDefaultBgChanged();
     void slideshowIntervalSecChanged();
     void thumbConfigChanged();
+    void indexedDropPolicyChanged();
     void displayProfileChanged();
     void navigationBackRequested();
     void navigationForwardRequested();
@@ -368,6 +372,7 @@ private:
     DisplayTierProfile m_displayProfile;
     int m_thumbDiskQuotaMb = 4096;
     bool m_syncThumbsToLibrary = false;
+    QString m_indexedDropPolicy = QStringLiteral("ask");
     QString m_themeMode = QStringLiteral("light");
     QString m_activePage = QStringLiteral("gallery");
     QString m_activeViewMode = QStringLiteral("masonry");

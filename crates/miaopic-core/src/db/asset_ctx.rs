@@ -172,6 +172,8 @@ pub fn rename_assets(
                 errors.push(format!("{clean_name}: 目标文件已存在"));
                 continue;
             }
+            crate::watcher::suppress_path(&old_abs);
+            crate::watcher::suppress_path(&new_abs);
             if let Err(e) = fs::rename(&old_abs, &new_abs) {
                 errors.push(format!("{old_name} 磁盘重命名失败: {e}"));
                 continue;

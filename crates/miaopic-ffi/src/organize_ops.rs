@@ -117,10 +117,19 @@ pub(crate) fn folder_create_sync(db_path: &Path, parent_id: Option<&str>, name: 
 
 pub(crate) fn folder_rename_sync(db_path: &Path, folder_id: &str, new_name: &str) -> MiaoFfiResult {
     rw_json_op(db_path, |db| {
-        let old_rel = indexed_fs::folder_rel_dir(db.conn(), Some(folder_id)).unwrap_or_default();
-        folders::rename(db.conn(), folder_id, new_name)?;
-        let _ = indexed_fs::sync_folder_rename_disk(db.conn(), db_path, folder_id, &old_rel);
+        indexed_fs::rename_folder_synced(db.conn_mut(), db_path, folder_id, new_name)?;
         Ok(json!({ "id": folder_id, "name": new_name }))
+    })
+}
+
+pub(crate) fn folder_move_sync(
+    db_path: &Path,
+    folder_id: &str,
+    new_parent_id: Option<&str>,
+) -> MiaoFfiResult {
+    rw_json_op(db_path, |db| {
+        indexed_fs::move_folder_synced(db.conn_mut(), db_path, folder_id, new_parent_id)?;
+        Ok(json!({ "id": folder_id, "parentId": new_parent_id }))
     })
 }
 
@@ -147,12 +156,12 @@ pub(crate) fn folder_export_sync(db_path: &Path, folder_id: &str, target_dir: &P
 }
 
 pub(crate) fn folder_dissolve_sync(db_path: &Path, folder_id: &str) -> MiaoFfiResult {
-    rw_json_op(db_path, |db| folders::dissolve(db.conn_mut(), folder_id))
+    rw_json_op(db_path, |db| indexed_fs::dissolve_folder_synced(db.conn_mut(), db_path, folder_id))
 }
 
 pub(crate) fn folder_delete_plan_sync(db_path: &Path, folder_id: &str) -> MiaoFfiResult {
     ro_json_op(db_path, |db| {
-        let p = folders::plan_delete_with_assets(db.conn(), folder_id)?;
+        let p = indexed_fs::plan_folder_delete_synced(db.conn(), db_path, folder_id)?;
         let exclusive_list: Vec<_> = p
             .exclusive_assets
             .into_iter()
@@ -164,6 +173,8 @@ pub(crate) fn folder_delete_plan_sync(db_path: &Path, folder_id: &str) -> MiaoFf
             "subfolderCount": p.subfolder_count,
             "exclusiveCount": exclusive_list.len(),
             "sharedCount": p.shared_asset_count,
+            "sharedRelocateCount": p.shared_relocate_count,
+            "defaultRelocateTarget": p.default_relocate_target,
             "exclusiveAssets": exclusive_list,
         }))
     })
@@ -171,7 +182,7 @@ pub(crate) fn folder_delete_plan_sync(db_path: &Path, folder_id: &str) -> MiaoFf
 
 pub(crate) fn folder_delete_with_assets_sync(db_path: &Path, folder_id: &str) -> MiaoFfiResult {
     rw_json_op(db_path, |db| {
-        let out = folders::delete_with_exclusive_assets(db.conn_mut(), folder_id)?;
+        let out = indexed_fs::delete_folder_with_assets_synced(db.conn_mut(), db_path, folder_id)?;
         let _ = tags::prune_orphan_tags(db.conn());
         Ok(out)
     })

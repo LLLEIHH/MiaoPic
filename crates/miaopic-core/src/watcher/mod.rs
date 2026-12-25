@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -15,10 +15,90 @@ use notify::{Event, EventKind, RecursiveMode, Watcher as NotifyWatcher};
 
 use crate::error::{MiaoError, MiaoResult};
 
-pub use scan::{apply_changes, apply_changes_pooled, ChangeKind, FsChange};
+pub use scan::{apply_changes, apply_changes_pooled, ApplyOutcome, ChangeKind, FsChange};
 
 const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(500);
 const POLL_TICK: Duration = Duration::from_millis(50);
+/// 内部文件操作默认回声抑制窗口（覆盖 500ms 防抖与系统异步通知延迟）。
+pub const DEFAULT_SUPPRESS_TTL: Duration = Duration::from_millis(2000);
+
+#[derive(Default)]
+struct SuppressRegistry {
+    exact: HashMap<String, Instant>,
+    prefixes: HashMap<String, Instant>,
+}
+
+fn suppress_registry() -> &'static Mutex<SuppressRegistry> {
+    static REG: OnceLock<Mutex<SuppressRegistry>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(SuppressRegistry::default()))
+}
+
+fn prune_expired(reg: &mut SuppressRegistry, now: Instant) {
+    reg.exact.retain(|_, exp| *exp > now);
+    reg.prefixes.retain(|_, exp| *exp > now);
+}
+
+/// 登记单路径短时回声抑制，防止 MiaoPic 内部写/改名/删文件触发误报 WatchEvent。
+pub fn suppress_path(path: &Path) {
+    suppress_path_for(path, DEFAULT_SUPPRESS_TTL);
+}
+
+/// 以自定义 TTL 登记单路径回声抑制。
+pub fn suppress_path_for(path: &Path, ttl: Duration) {
+    let key = crate::db::indexed_fs::normalize_path_key(path);
+    if key.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    let deadline = now + ttl;
+    let mut reg = suppress_registry().lock().unwrap_or_else(|p| p.into_inner());
+    prune_expired(&mut reg, now);
+    let entry = reg.exact.entry(key).or_insert(deadline);
+    if *entry < deadline {
+        *entry = deadline;
+    }
+}
+
+/// 登记目录树短时回声抑制（匹配目录自身及其所有子孙路径）。
+pub fn suppress_tree(dir: &Path) {
+    suppress_tree_for(dir, DEFAULT_SUPPRESS_TTL);
+}
+
+/// 以自定义 TTL 登记目录树回声抑制。
+pub fn suppress_tree_for(dir: &Path, ttl: Duration) {
+    let key = crate::db::indexed_fs::normalize_path_key(dir);
+    if key.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    let deadline = now + ttl;
+    let mut reg = suppress_registry().lock().unwrap_or_else(|p| p.into_inner());
+    prune_expired(&mut reg, now);
+    let entry = reg.prefixes.entry(key).or_insert(deadline);
+    if *entry < deadline {
+        *entry = deadline;
+    }
+}
+
+/// 检查路径当前是否处于内部操作抑制窗内。
+pub fn is_path_suppressed(path: &Path) -> bool {
+    let key = crate::db::indexed_fs::normalize_path_key(path);
+    if key.is_empty() {
+        return false;
+    }
+    let now = Instant::now();
+    let mut reg = suppress_registry().lock().unwrap_or_else(|p| p.into_inner());
+    prune_expired(&mut reg, now);
+    if reg.exact.contains_key(&key) {
+        return true;
+    }
+    reg.prefixes.keys().any(|prefix| {
+        key == *prefix
+            || (key.len() > prefix.len()
+                && key.starts_with(prefix.as_str())
+                && key.as_bytes()[prefix.len()] == b'/')
+    })
+}
 
 /// 监听器配置。
 #[derive(Debug, Clone)]
@@ -129,6 +209,7 @@ impl Watcher {
             stop_flag.clone(),
             config.debounce,
             config.root_id.clone(),
+            config.root_path.clone(),
             on_change,
         );
 
@@ -176,6 +257,7 @@ fn spawn_aggregator(
     stop: Arc<AtomicBool>,
     debounce: Duration,
     root_id: String,
+    root_path: PathBuf,
     on_change: ChangeCallback,
 ) -> JoinHandle<()> {
     let max_flush = debounce
@@ -201,7 +283,7 @@ fn spawn_aggregator(
                 let evs = std::mem::take(pending);
                 *first = None;
                 *last = None;
-                if let Some(out) = summarize(&evs, &root_id) {
+                if let Some(out) = summarize_under(&evs, &root_id, Some(&root_path)) {
                     on_change(&out);
                 }
             };
@@ -219,7 +301,7 @@ fn spawn_aggregator(
                     _ => POLL_TICK,
                 };
                 match rx.recv_timeout(wait) {
-                    Ok(Ok(ev)) if is_relevant(&ev) => {
+                    Ok(Ok(ev)) if is_relevant_under(&ev, Some(&root_path)) => {
                         let now = Instant::now();
                         first_at.get_or_insert(now);
                         last_at = Some(now);
@@ -240,47 +322,103 @@ fn spawn_aggregator(
         .expect("创建监听线程失败")
 }
 
-/// 过滤 MiaoPic 内部元数据/锁/WAL/临时落盘路径，防止递归监听自身写库造成事件风暴。
+fn is_meta_segment(seg: &str, check_leading_dot: bool) -> bool {
+    let lower = seg.to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if check_leading_dot && lower.starts_with('.') {
+        return true;
+    }
+    lower.starts_with(".miaopic-")
+        || lower.starts_with("~$")
+        || lower.ends_with(".db-wal")
+        || lower.ends_with(".db-shm")
+        || lower.ends_with(".db-journal")
+        || lower.ends_with(".part")
+        || lower.ends_with(".tmp")
+        || matches!(
+            lower.as_str(),
+            "library.db"
+                | "miaopic.db"
+                | "thumbs.db"
+                | "desktop.ini"
+                | "$recycle.bin"
+                | "system volume information"
+                | "__macosx"
+                | "@eadir"
+                | "#recycle"
+                | ".ds_store"
+                | ".git"
+                | ".svn"
+                | ".hg"
+        )
+}
+
+/// 过滤 MiaoPic 内部元数据/锁/WAL/系统隐藏目录，防止递归监听自身写库或垃圾目录造成事件风暴。
+#[cfg(test)]
 fn is_internal_meta_path(p: &Path) -> bool {
+    is_internal_meta_path_under(p, None)
+}
+
+fn is_internal_meta_path_under(p: &Path, root_path: Option<&Path>) -> bool {
+    if let Some(root) = root_path {
+        let rel = crate::db::indexed_fs::rel_path_from_root(root, p);
+        if rel != p.to_string_lossy().replace('\\', "/") {
+            return rel.split('/').any(|seg| is_meta_segment(seg, true));
+        }
+    }
     p.components().any(|comp| {
         if let std::path::Component::Normal(s) = comp {
-            let lower = s.to_string_lossy().to_ascii_lowercase();
-            lower.starts_with(".miaopic-")
-                || lower.ends_with(".db-wal")
-                || lower.ends_with(".db-shm")
-                || lower.ends_with(".db-journal")
-                || lower.ends_with(".part")
-                || lower == "library.db"
-                || lower == "miaopic.db"
+            is_meta_segment(&s.to_string_lossy(), false)
         } else {
             false
         }
     })
 }
 
+#[cfg(test)]
 fn is_relevant(ev: &Event) -> bool {
+    is_relevant_under(ev, None)
+}
+
+fn is_relevant_under(ev: &Event, root_path: Option<&Path>) -> bool {
     let kind_ok = matches!(
         ev.kind,
         EventKind::Create(_)
             | EventKind::Remove(_)
-            | EventKind::Modify(notify::event::ModifyKind::Name(_))
+            | EventKind::Modify(
+                notify::event::ModifyKind::Name(_)
+                    | notify::event::ModifyKind::Data(_)
+                    | notify::event::ModifyKind::Any
+            )
             | EventKind::Access(notify::event::AccessKind::Close(_))
     );
-    kind_ok && ev.paths.iter().any(|p| !is_internal_meta_path(p))
+    kind_ok
+        && ev
+            .paths
+            .iter()
+            .any(|p| !is_internal_meta_path_under(p, root_path) && !is_path_suppressed(p))
 }
 
 /// 合并防抖窗口内事件；同路径同时 Create + Remove（原子保存）以磁盘 `exists()` 裁决。
+#[cfg(test)]
 fn summarize(events: &[Event], root_id: &str) -> Option<WatchEvent> {
+    summarize_under(events, root_id, None)
+}
+
+fn summarize_under(events: &[Event], root_id: &str, root_path: Option<&Path>) -> Option<WatchEvent> {
     #[derive(Default, Clone, Copy)]
     struct Flags {
         created: bool,
+        modified: bool,
         removed: bool,
     }
 
     let mut by_path: HashMap<&Path, Flags> = HashMap::new();
     for ev in events {
         for p in &ev.paths {
-            if is_internal_meta_path(p) {
+            if is_internal_meta_path_under(p, root_path) || is_path_suppressed(p) {
                 continue;
             }
             let e = by_path.entry(p.as_path()).or_default();
@@ -288,11 +426,18 @@ fn summarize(events: &[Event], root_id: &str) -> Option<WatchEvent> {
                 EventKind::Create(_) => e.created = true,
                 EventKind::Remove(_) => e.removed = true,
                 EventKind::Modify(notify::event::ModifyKind::Name(_)) => {
-                    if p.exists() { e.created = true; } else { e.removed = true; }
+                    if p.exists() {
+                        e.created = true;
+                    } else {
+                        e.removed = true;
+                    }
                 }
+                EventKind::Modify(
+                    notify::event::ModifyKind::Data(_) | notify::event::ModifyKind::Any,
+                ) if p.exists() => e.modified = true,
                 EventKind::Access(notify::event::AccessKind::Close(
                     notify::event::AccessMode::Write | notify::event::AccessMode::Any,
-                )) if p.exists() => e.created = true,
+                )) if p.exists() => e.modified = true,
                 _ => {}
             }
         }
@@ -303,15 +448,26 @@ fn summarize(events: &[Event], root_id: &str) -> Option<WatchEvent> {
     let (mut added, mut removed) = (0usize, 0usize);
 
     for (p, flags) in &by_path {
-        let kind = match (flags.created, flags.removed) {
-            (true, true) => if p.exists() { ChangeKind::Added } else { ChangeKind::Removed },
-            (true, false) => ChangeKind::Added,
-            (false, true) => ChangeKind::Removed,
-            (false, false) => continue,
+        let kind = match (flags.created, flags.modified, flags.removed) {
+            (_, _, true) if !p.exists() => ChangeKind::Removed,
+            (true, _, _) => ChangeKind::Added,
+            (false, true, _) => ChangeKind::Modified,
+            (false, false, true) => ChangeKind::Removed,
+            (false, false, false) => continue,
         };
         let prefix = match kind {
-            ChangeKind::Added => { added += 1; '+' }
-            ChangeKind::Removed => { removed += 1; '-' }
+            ChangeKind::Added => {
+                added += 1;
+                '+'
+            }
+            ChangeKind::Modified => {
+                added += 1;
+                '~'
+            }
+            ChangeKind::Removed => {
+                removed += 1;
+                '-'
+            }
         };
         changes.push(FsChange { kind, path: p.to_path_buf() });
         if sample.len() < 10 {

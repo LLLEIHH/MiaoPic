@@ -264,6 +264,46 @@ fn run_import_inner(
                     occupied_rels.insert(prep.rel_path.clone());
                 }
 
+                // Indexed + copy_to_target_folder：同目录 Keep 冲突或跨目录导入走 unique_dest_path，杜绝 UNIQUE(root_id, rel_path) 崩溃
+                if opts.mode == ImportMode::Indexed
+                    && opts.copy_to_target_folder
+                    && prep.pending_copy_target_dir.is_none()
+                    && !prep.rel_path.is_empty()
+                    && occupied_rels.contains(&prep.rel_path)
+                {
+                    if opts.duplicate_policy == DuplicatePolicy::Keep {
+                        if let Some(parent_dir) = prep.source_path.parent() {
+                            prep.pending_copy_target_dir = Some(parent_dir.to_path_buf());
+                        }
+                    } else if let Some(existing_id) = existing_hashes.get(&prep.hash).cloned() {
+                        commit_queue.push(CommitAction::Duplicate {
+                            existing_asset_id: existing_id,
+                            folder_id: prep.effective_folder_id.clone(),
+                        });
+                        continue;
+                    } else {
+                        // 已存在相同 (root_id, rel_path) 行且策略为 Skip：查出该行作为重复关联目标
+                        let found_by_rel: Option<String> = db
+                            .with_ro(|conn| {
+                                Ok(conn
+                                    .query_row(
+                                        "SELECT id FROM assets WHERE root_id = ?1 AND rel_path = ?2 LIMIT 1",
+                                        params![opts.root_id, prep.rel_path],
+                                        |r| r.get::<_, String>(0),
+                                    )
+                                    .ok())
+                            })
+                            .unwrap_or(None);
+                        if let Some(existing_id) = found_by_rel {
+                            commit_queue.push(CommitAction::Duplicate {
+                                existing_asset_id: existing_id,
+                                folder_id: prep.effective_folder_id.clone(),
+                            });
+                            continue;
+                        }
+                    }
+                }
+
                 // Indexed + copy_to_target_folder：锁外顺序复制，防同批同名竞争
                 if let Some(target_dir) = prep.pending_copy_target_dir.take() {
                     match crate::db::indexed_fs::copy_file_to_dir(&prep.source_path, &target_dir, &prep.file_name) {
@@ -285,6 +325,9 @@ fn run_import_inner(
                             continue;
                         }
                     }
+                }
+                if opts.mode == ImportMode::Indexed && !prep.rel_path.is_empty() {
+                    occupied_rels.insert(prep.rel_path.clone());
                 }
 
                 commit_queue.push(CommitAction::Insert(Box::new(prep)));
@@ -359,12 +402,20 @@ fn prepare_one_file(
         }
         ImportMode::Indexed if opts.copy_to_target_folder => {
             let tdir = target_dir.ok_or_else(|| MiaoError::Unknown("缺少索引库目标目录".into()))?;
+            let in_root_rel = strict_rel_path_within_root(&opts.root_path, &file.path).ok();
             let in_target = file.path.parent().is_some_and(|p| {
                 crate::db::indexed_fs::normalize_path_key(p)
                     == crate::db::indexed_fs::normalize_path_key(tdir)
             });
             if in_target {
-                (crate::db::indexed_fs::rel_path_from_root(&opts.root_path, &file.path), file.size as i64, None)
+                (
+                    crate::db::indexed_fs::rel_path_from_root(&opts.root_path, &file.path),
+                    file.size as i64,
+                    None,
+                )
+            } else if let Some(rel) = in_root_rel.filter(|_| opts.duplicate_policy != DuplicatePolicy::Keep) {
+                // 源文件已位于本索引库根目录内（如导入库内子目录）：原位建索引，绝不额外复制重复文件
+                (rel, file.size as i64, None)
             } else {
                 (String::new(), bytes_len, Some(tdir.to_path_buf()))
             }
@@ -423,13 +474,43 @@ fn resolve_chunk_folders(
     opts: &ImportOptions,
     folder_cache: &mut HashMap<(Option<String>, String), String>,
 ) -> MiaoResult<Vec<Option<String>>> {
-    if !opts.preserve_folder_structure {
+    // 索引库导入已位于库根目录内的子目录文件时，优先按其真实相对子目录建立文件夹归属
+    let mut in_root_segs: Vec<Option<Vec<String>>> = Vec::with_capacity(chunk.len());
+    let mut any_in_root_segs = false;
+    for f in chunk {
+        if opts.mode == ImportMode::Indexed
+            && opts.copy_to_target_folder
+            && opts.duplicate_policy != DuplicatePolicy::Keep
+            && opts.target_folder_id.is_none()
+        {
+            if let Ok(rel) = strict_rel_path_within_root(&opts.root_path, &f.path) {
+                if let Some((dir_part, _)) = rel.rsplit_once('/') {
+                    let segs: Vec<String> = dir_part
+                        .split('/')
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    if !segs.is_empty() {
+                        any_in_root_segs = true;
+                        in_root_segs.push(Some(segs));
+                        continue;
+                    }
+                }
+            }
+        }
+        in_root_segs.push(None);
+    }
+
+    if !opts.preserve_folder_structure && !any_in_root_segs {
         return Ok(vec![opts.target_folder_id.clone(); chunk.len()]);
     }
     let cached: Option<Vec<Option<String>>> = chunk
         .iter()
-        .map(|f| {
-            if f.folder_segments.is_empty() {
+        .enumerate()
+        .map(|(i, f)| {
+            if let Some(segs) = &in_root_segs[i] {
+                lookup_cached_chain(None, segs, folder_cache)
+            } else if !opts.preserve_folder_structure || f.folder_segments.is_empty() {
                 Some(opts.target_folder_id.clone())
             } else {
                 lookup_cached_chain(opts.target_folder_id.as_deref(), &f.folder_segments, folder_cache)
@@ -444,8 +525,11 @@ fn resolve_chunk_folders(
         with_immediate_tx(conn, |c| {
             chunk
                 .iter()
-                .map(|f| {
-                    if f.folder_segments.is_empty() {
+                .enumerate()
+                .map(|(i, f)| {
+                    if let Some(segs) = &in_root_segs[i] {
+                        ensure_folder_chain(c, None, segs, folder_cache)
+                    } else if !opts.preserve_folder_structure || f.folder_segments.is_empty() {
                         Ok(opts.target_folder_id.clone())
                     } else {
                         ensure_folder_chain(c, opts.target_folder_id.as_deref(), &f.folder_segments, folder_cache)
@@ -496,7 +580,8 @@ fn query_chunk_conflicts(
     items: &[PreparedAsset],
 ) -> MiaoResult<(HashMap<String, String>, HashSet<String>)> {
     let need_hashes = opts.duplicate_policy == DuplicatePolicy::Skip;
-    let need_rels = opts.mode == ImportMode::Managed;
+    let need_rels = opts.mode == ImportMode::Managed
+        || (opts.mode == ImportMode::Indexed && opts.copy_to_target_folder);
     if !need_hashes && !need_rels {
         return Ok((HashMap::new(), HashSet::new()));
     }

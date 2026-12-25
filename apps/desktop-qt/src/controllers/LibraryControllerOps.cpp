@@ -352,20 +352,23 @@ void LibraryController::handleWatchEventOnGui(const QByteArray& payloadJsonUtf8,
     }
     const QJsonObject obj = JsonUtil::parseObject(payloadJsonUtf8);
     const int created = obj.value(QStringLiteral("created")).toInt();
+    const int updated = obj.value(QStringLiteral("updated")).toInt();
     const int restored = obj.value(QStringLiteral("restored")).toInt();
     const int markedOffline = obj.value(QStringLiteral("markedOffline")).toInt();
 
     emit watchBatchReceived(obj.value(QStringLiteral("rootId")).toString(), created, restored,
                             markedOffline);
     if (obj.value(QStringLiteral("applied")).toBool()) {
+        if (updated > 0) reloadAllThumbnails();
         resetIdleCheckpointTimer();
         m_watchRefreshDebounce.start();
         if (m_shellCtrl != nullptr) {
-            m_shellCtrl->showToast(QStringLiteral("外部目录同步：+%1 / 恢复 %2 / 离线 %3")
-                                       .arg(created)
-                                       .arg(restored)
-                                       .arg(markedOffline),
-                                   QStringLiteral("info"));
+            QString msg = QStringLiteral("外部目录同步：+%1 / 恢复 %2 / 离线 %3")
+                              .arg(created)
+                              .arg(restored)
+                              .arg(markedOffline);
+            if (updated > 0) msg += QStringLiteral(" / 更新 %1").arg(updated);
+            m_shellCtrl->showToast(msg, QStringLiteral("info"));
         }
     }
 }

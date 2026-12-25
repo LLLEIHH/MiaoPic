@@ -192,6 +192,13 @@ MModal {
                         onClicked: exportLibMenu.popup(exportLibBtn, 0, exportLibBtn.height + 4)
                     }
                     MButton {
+                        visible: LibraryController.libraryKind === "indexed" && !LibraryController.readOnly
+                        text: ImportController.importing ? "扫描中…" : "扫描磁盘更新"
+                        compact: true; pill: true
+                        enabled: LibraryController.libraryOpen && !ImportController.importing
+                        onClicked: { ImportController.rescanIndexedLibrary(false); managerModal.closed() }
+                    }
+                    MButton {
                         visible: SyncController.syncSupported && !LibraryController.readOnly
                         text: SyncController.syncing ? "同步中…" : "立即同步"; compact: true; pill: true
                         enabled: !SyncController.syncing

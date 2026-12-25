@@ -8,7 +8,7 @@ use rusqlite::{params, Connection};
 use crate::error::{MiaoError, MiaoResult};
 
 /// 当前 schema 版本。
-pub const CURRENT_SCHEMA_VERSION: i64 = 16;
+pub const CURRENT_SCHEMA_VERSION: i64 = 17;
 
 /// 初始 schema（仓库根目录 `schema.sql` 唯一事实来源）。
 pub const BASELINE_SQL: &str = include_str!("../../../../schema.sql");
@@ -332,6 +332,17 @@ CREATE INDEX IF NOT EXISTS idx_exif_exposure  ON asset_exif_metadata(exposure_ti
 CREATE INDEX IF NOT EXISTS idx_exif_date_orig ON asset_exif_metadata(date_time_original) WHERE date_time_original != '';
 ";
 
+/// v17：本地索引库忽略路径名单（执行「仅从图库移除索引」后避免被扫盘与监听重新收录）。
+pub const V17_INDEXED_IGNORED_PATHS_SQL: &str = "
+CREATE TABLE IF NOT EXISTS indexed_ignored_paths (
+    root_id     TEXT    NOT NULL REFERENCES library_roots(id) ON DELETE CASCADE,
+    rel_key     TEXT    NOT NULL,
+    ignored_at  INTEGER NOT NULL,
+    PRIMARY KEY (root_id, rel_key)
+);
+CREATE INDEX IF NOT EXISTS idx_ignored_paths_root_time ON indexed_ignored_paths(root_id, ignored_at DESC);
+";
+
 /// 迁移脚本条目。
 pub struct Migration {
     pub version: i64,
@@ -357,6 +368,7 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 14, name: "ai_proposals_and_suggested_tags", sql: V14_PROPOSALS_AND_SUGGESTED_TAGS_SQL },
     Migration { version: 15, name: "reference_packs_and_watch_inboxes", sql: V15_REFERENCE_PACKS_AND_WATCH_INBOX_SQL },
     Migration { version: 16, name: "builtin_exif_and_extended_ai_meta", sql: V16_EXIF_AND_AI_SCHEMA_SQL },
+    Migration { version: 17, name: "indexed_ignored_paths", sql: V17_INDEXED_IGNORED_PATHS_SQL },
 ];
 
 /// 迁移执行结果。

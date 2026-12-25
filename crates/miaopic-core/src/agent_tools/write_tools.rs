@@ -406,6 +406,7 @@ pub fn create_folder(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolOutpu
 
     let (batch_id, folder_val) = pool::with_rw(db_path, |db| {
         let mut f = folders::create(db.conn(), p.parent_id.as_deref(), &p.name)?;
+        let _ = crate::db::indexed_fs::sync_folder_create_disk(db.conn(), db_path, &f.id);
         if let Some(col) = p.color.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             f.color = folders::set_color(db.conn(), &f.id, Some(col))?;
         }

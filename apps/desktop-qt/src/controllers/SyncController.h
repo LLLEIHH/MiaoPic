@@ -132,6 +132,7 @@ signals:
     void lastReportChanged();
     void nasTrashChanged();
     void syncCompleted(bool ok, const QString& summary);
+    void indexedRootInitialized(const QString& dbPath);
     void originalFetched(const QString& assetId, bool ok, bool downloaded, const QString& absPath);
 
 private:

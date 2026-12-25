@@ -42,6 +42,25 @@ void OrganizeController::renameFolder(const QString& folderId, const QString& ne
         folderId.toUtf8().constData(), trimmed.toUtf8().constData());
 }
 
+void OrganizeController::moveFolder(const QString& folderId, const QString& newParentId) {
+    if (folderId.isEmpty() || !ensureWritable(QStringLiteral("moveFolder"))) return;
+    const QByteArray parentUtf8 = newParentId.trimmed().toUtf8();
+    dispatchOrg(
+        miaopic_folder_move_async, QStringLiteral("moveFolder"),
+        QStringLiteral("移动文件夹失败："), false,
+        [this, newParentId](const QJsonObject&) {
+            if (!newParentId.trimmed().isEmpty() && m_libraryCtrl != nullptr) {
+                m_libraryCtrl->setFolderExpanded(newParentId.trimmed(), true);
+            }
+            completeMutation(QStringLiteral("moveFolder"),
+                             newParentId.trimmed().isEmpty()
+                                 ? QStringLiteral("已将文件夹移至根层级")
+                                 : QStringLiteral("已移动文件夹"),
+                             true);
+        },
+        folderId.toUtf8().constData(), FfiAsync::cStrOrNull(parentUtf8));
+}
+
 void OrganizeController::setFolderColor(const QString& folderId, const QString& color) {
     if (folderId.isEmpty() || !ensureWritable(QStringLiteral("setFolderColor"))) return;
     const QString trimmed = color.trimmed();
@@ -339,11 +358,13 @@ void OrganizeController::dissolveFolder(const QString& folderId) {
         [this, folderId](const QJsonObject& obj) {
             const QString parentId = obj.value(QStringLiteral("parentId")).toString();
             const int uncategorized = obj.value(QStringLiteral("uncategorizedAssets")).toInt();
+            const int preservedUnmanaged =
+                obj.value(QStringLiteral("preservedUnmanagedFiles")).toInt();
             if (m_libraryCtrl != nullptr && m_libraryCtrl->activeFolderId() == folderId) {
                 m_libraryCtrl->selectSection(
                     parentId.isEmpty() ? QStringLiteral("all") : QStringLiteral("folder"), parentId);
             }
-            const QString toast =
+            QString toast =
                 !parentId.isEmpty()
                     ? QStringLiteral("已解散文件夹：上移 %1 个子文件夹、%2 项素材至上一级")
                           .arg(obj.value(QStringLiteral("movedChildren")).toInt())
@@ -351,6 +372,9 @@ void OrganizeController::dissolveFolder(const QString& folderId) {
                     : (uncategorized > 0
                            ? QStringLiteral("已解散文件夹：%1 项素材已移至「未分类」").arg(uncategorized)
                            : QStringLiteral("已解散文件夹"));
+            if (preservedUnmanaged > 0) {
+                toast += QStringLiteral("（原目录保留 %1 个非受管文件）").arg(preservedUnmanaged);
+            }
             completeMutation(QStringLiteral("dissolveFolder"), toast, true);
         },
         folderId.toUtf8().constData());
@@ -370,6 +394,10 @@ void OrganizeController::requestDeleteFolderWithAssets(const QString& folderId) 
                 {QStringLiteral("exclusiveCount"),
                  obj.value(QStringLiteral("exclusiveCount")).toInt()},
                 {QStringLiteral("sharedCount"), obj.value(QStringLiteral("sharedCount")).toInt()},
+                {QStringLiteral("sharedRelocateCount"),
+                 obj.value(QStringLiteral("sharedRelocateCount")).toInt()},
+                {QStringLiteral("defaultRelocateTarget"),
+                 obj.value(QStringLiteral("defaultRelocateTarget")).toString()},
             });
         },
         folderId.toUtf8().constData());
@@ -396,14 +424,23 @@ void OrganizeController::confirmDeleteFolderWithAssets(const QString& folderId) 
             const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
             const int deletedExcl = obj.value(QStringLiteral("deletedExclusive")).toInt();
             const int preservedShared = obj.value(QStringLiteral("preservedShared")).toInt();
+            const int relocatedShared = obj.value(QStringLiteral("relocatedSharedAssets")).toInt();
+            const int rustPreservedUnmanaged =
+                obj.value(QStringLiteral("preservedUnmanagedFiles")).toInt();
             QStringList pathsToTrash;
             for (const QString& p :
                  JsonUtil::toStringList(obj.value(QStringLiteral("deletedExclusivePaths")).toArray())) {
                 if (!p.isEmpty()) pathsToTrash.append(p);
             }
+            QStringList cleanupDirs;
+            for (const QString& d :
+                 JsonUtil::toStringList(obj.value(QStringLiteral("cleanupDirs")).toArray())) {
+                if (!d.isEmpty()) cleanupDirs.append(d);
+            }
 
-            auto finalizeUi = [this, epoch, deletedSubtreeIds, deletedExcl, preservedShared](
-                                  int trashedFiles, int trashErrors) {
+            auto finalizeUi = [this, epoch, deletedSubtreeIds, deletedExcl, preservedShared,
+                               relocatedShared](int trashedFiles, int trashErrors,
+                                                int preservedUnmanaged) {
                 if (!isEpochCurrent(epoch)) return;
                 if (m_libraryCtrl->activeSection() == QStringLiteral("folder") &&
                     deletedSubtreeIds.contains(m_libraryCtrl->activeFolderId())) {
@@ -429,6 +466,13 @@ void OrganizeController::confirmDeleteFolderWithAssets(const QString& folderId) 
                         ? QStringLiteral("已删除文件夹，%1 项同时属于其他文件夹的素材已保留")
                               .arg(preservedShared)
                         : QStringLiteral("已删除文件夹");
+                if (relocatedShared > 0) {
+                    msg += QStringLiteral("（已迁移 %1 项共享原图至其他引用目录）")
+                               .arg(relocatedShared);
+                }
+                if (preservedUnmanaged > 0) {
+                    msg += QStringLiteral("（原目录保留 %1 个非受管文件）").arg(preservedUnmanaged);
+                }
                 if (trashErrors > 0) {
                     msg += QStringLiteral("（%1 个原文件移入回收站失败）").arg(trashErrors);
                 }
@@ -437,22 +481,36 @@ void OrganizeController::confirmDeleteFolderWithAssets(const QString& folderId) 
             };
 
             if (pathsToTrash.isEmpty()) {
-                finalizeUi(0, 0);
+                finalizeUi(0, 0, rustPreservedUnmanaged);
                 return;
             }
             UiAsync::runOnPool(
                 nullptr, this,
-                [paths = std::move(pathsToTrash)]() {
-                    int trashed = 0, errors = 0;
+                [paths = std::move(pathsToTrash), dirs = std::move(cleanupDirs)]() {
+                    int trashed = 0, errors = 0, remainingUnmanaged = 0;
                     for (const QString& absPath : paths) {
                         if (!absPath.isEmpty() && QFileInfo::exists(absPath)) {
                             ++(QFile::moveToTrash(absPath) ? trashed : errors);
                         }
                     }
-                    return std::pair<int, int>{trashed, errors};
+                    // 原图全部移入回收站后，自底向上安全移除已空目录（绝不删除残留非受管私有文件）
+                    for (const QString& dirPath : dirs) {
+                        QDir d(dirPath);
+                        if (d.exists()) (void)d.rmdir(dirPath);
+                    }
+                    if (!dirs.isEmpty()) {
+                        QDir topDir(dirs.last());
+                        if (topDir.exists()) {
+                            remainingUnmanaged = static_cast<int>(
+                                topDir.entryList(QDir::AllEntries | QDir::NoDotAndDotDot |
+                                                 QDir::Hidden | QDir::System)
+                                    .size());
+                        }
+                    }
+                    return std::tuple<int, int, int>{trashed, errors, remainingUnmanaged};
                 },
-                [finalizeUi = std::move(finalizeUi)](std::pair<int, int> c) mutable {
-                    finalizeUi(c.first, c.second);
+                [finalizeUi = std::move(finalizeUi)](std::tuple<int, int, int> c) mutable {
+                    finalizeUi(std::get<0>(c), std::get<1>(c), std::get<2>(c));
                 });
         },
         currentDbUtf8().constData(), folderId.toUtf8().constData());
@@ -490,6 +548,9 @@ void OrganizeController::runIndexedDeletePlan(const QString& action, const QStri
                                               std::function<void()> onProceed) {
     QJsonObject req{{QStringLiteral("assetIds"), QJsonArray::fromStringList(assetIds)}};
     if (!contextFolderId.isEmpty()) req.insert(QStringLiteral("contextFolderId"), contextFolderId);
+    if (!folderIds.isEmpty()) {
+        req.insert(QStringLiteral("contextFolderIds"), QJsonArray::fromStringList(folderIds));
+    }
     dispatchOrg(
         miaopic_indexed_delete_plan_async, action, errPrefix, true,
         [this, assetIds, folderIds, contextFolderId, actionType,
@@ -523,8 +584,10 @@ void OrganizeController::assignFolders(const QStringList& assetIds, const QStrin
                                        const QString& mode) {
     if (assetIds.isEmpty() || !ensureWritable(QStringLiteral("assignFolders"))) return;
     const QString normMode = mode.isEmpty() ? QStringLiteral("add") : mode;
+    const QString kind = m_libraryCtrl != nullptr ? m_libraryCtrl->libraryKind() : QString();
     const bool isIndexed =
-        (m_libraryCtrl != nullptr && m_libraryCtrl->libraryMode() == QStringLiteral("indexed"));
+        (kind == QStringLiteral("indexed") || kind == QStringLiteral("nas_shared") ||
+         (m_libraryCtrl != nullptr && m_libraryCtrl->libraryMode() == QStringLiteral("indexed")));
 
     if (isIndexed && normMode == QStringLiteral("add") && !folderIds.isEmpty()) {
         const QJsonObject req{
@@ -539,14 +602,30 @@ void OrganizeController::assignFolders(const QStringList& assetIds, const QStrin
                     executeAssignFoldersDirect(assetIds, folderIds, normMode);
                     return;
                 }
+                const bool canMove = obj.value(QStringLiteral("canMove")).toBool(folderIds.size() == 1);
+                const QString policy =
+                    m_shellCtrl != nullptr ? m_shellCtrl->indexedDropPolicy() : QStringLiteral("ask");
+                if (policy == QStringLiteral("move") && canMove && folderIds.size() == 1) {
+                    confirmIndexedAssign(assetIds, folderIds, QStringLiteral("move"));
+                    return;
+                }
+                if (policy == QStringLiteral("reference")) {
+                    executeAssignFoldersDirect(assetIds, folderIds, normMode);
+                    return;
+                }
                 const QStringList targetNames = JsonUtil::toStringList(
                     obj.value(QStringLiteral("targetFolderNames")).toArray());
                 emit indexedMultiFolderConfirmRequested(QVariantMap{
                     {QStringLiteral("kind"), QStringLiteral("assign")},
                     {QStringLiteral("assetIds"), assetIds},
                     {QStringLiteral("folderIds"), folderIds},
+                    {QStringLiteral("canMove"), canMove},
                     {QStringLiteral("conflictCount"),
                      obj.value(QStringLiteral("conflictCount")).toInt()},
+                    {QStringLiteral("uncategorizedCount"),
+                     obj.value(QStringLiteral("uncategorizedCount")).toInt()},
+                    {QStringLiteral("multiFolderCount"),
+                     obj.value(QStringLiteral("multiFolderCount")).toInt()},
                     {QStringLiteral("sampleFileName"),
                      obj.value(QStringLiteral("sampleFileName")).toString()},
                     {QStringLiteral("targetFolderName"), targetNames.join(QStringLiteral("、"))},
@@ -556,10 +635,26 @@ void OrganizeController::assignFolders(const QStringList& assetIds, const QStrin
         return;
     }
 
-    if (isIndexed && normMode == QStringLiteral("remove") && folderIds.size() == 1) {
+    if (isIndexed && normMode == QStringLiteral("replace") && folderIds.size() == 1) {
+        const QJsonObject req{
+            {QStringLiteral("assetIds"), QJsonArray::fromStringList(assetIds)},
+            {QStringLiteral("targetFolderId"), folderIds.first()},
+        };
+        dispatchOrg(
+            miaopic_indexed_relocate_and_detach_async, QStringLiteral("assignFolders"),
+            QStringLiteral("移动素材到目标文件夹失败："), false,
+            [this, assetIds, folderIds](const QJsonObject&) {
+                executeAssignFoldersDirect(assetIds, folderIds, QStringLiteral("replace"));
+            },
+            JsonUtil::toCompact(req).constData());
+        return;
+    }
+
+    if (isIndexed && normMode == QStringLiteral("remove") && !folderIds.isEmpty()) {
         runIndexedDeletePlan(
             QStringLiteral("assignFolders"),
-            QStringLiteral("检查索引移出安全性失败，已取消操作："), assetIds, folderIds.first(),
+            QStringLiteral("检查索引移出安全性失败，已取消操作："), assetIds,
+            folderIds.size() == 1 ? folderIds.first() : QString(),
             QStringLiteral("remove_from_folder"), folderIds, [this, assetIds, folderIds]() {
                 executeAssignFoldersDirect(assetIds, folderIds, QStringLiteral("remove"));
             });
@@ -573,6 +668,23 @@ void OrganizeController::confirmIndexedAssign(const QStringList& assetIds,
                                               const QString& strategy) {
     if (assetIds.isEmpty() || folderIds.isEmpty() ||
         !ensureWritable(QStringLiteral("assignFolders"))) {
+        return;
+    }
+    if (strategy == QStringLiteral("move") && folderIds.size() == 1) {
+        const QJsonObject req{
+            {QStringLiteral("assetIds"), QJsonArray::fromStringList(assetIds)},
+            {QStringLiteral("targetFolderId"), folderIds.first()},
+        };
+        dispatchOrg(
+            miaopic_indexed_relocate_and_detach_async, QStringLiteral("indexedMove"),
+            QStringLiteral("移动到目标文件夹失败："), false,
+            [this](const QJsonObject& obj) {
+                const int moved = obj.value(QStringLiteral("moved")).toInt();
+                completeMutation(QStringLiteral("indexedMove"),
+                                 QStringLiteral("已将 %1 项素材移动至目标文件夹").arg(moved), true,
+                                 moved);
+            },
+            JsonUtil::toCompact(req).constData());
         return;
     }
     if (strategy != QStringLiteral("copy")) {

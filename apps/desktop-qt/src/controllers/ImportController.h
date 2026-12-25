@@ -37,6 +37,7 @@ class ImportController : public QObject {
     Q_PROPERTY(double progressRatio READ progressRatio NOTIFY progressChanged)
     Q_PROPERTY(QString currentFile READ currentFile NOTIFY progressChanged)
     Q_PROPERTY(QString lastSummary READ lastSummary NOTIFY progressChanged)
+    Q_PROPERTY(QVariantList ignoredPaths READ ignoredPaths NOTIFY ignoredPathsChanged)
 
 public:
     explicit ImportController(QObject* parent);
@@ -70,6 +71,9 @@ public:
     Q_INVOKABLE void pasteFromClipboard(const QString& targetFolderId = QString());
     Q_INVOKABLE void confirmPendingIndexedImport(const QString& strategy);
     Q_INVOKABLE void cancelPendingIndexedImport();
+    Q_INVOKABLE void rescanIndexedLibrary(bool silent = false);
+    Q_INVOKABLE void refreshIgnoredPaths();
+    Q_INVOKABLE void restoreIgnoredPaths(const QStringList& relKeys = QStringList());
     Q_INVOKABLE void cancelImport();
     Q_INVOKABLE void dismissBar();
 
@@ -86,10 +90,12 @@ public:
     [[nodiscard]] double progressRatio() const noexcept;
     [[nodiscard]] QString currentFile() const { return m_currentFile; }
     [[nodiscard]] QString lastSummary() const { return m_lastSummary; }
+    [[nodiscard]] QVariantList ignoredPaths() const { return m_ignoredPaths; }
 
 signals:
     void progressChanged();
     void optionsChanged();
+    void ignoredPathsChanged();
     void importCompleted(bool cancelled, int created, int failed, int duplicates);
     void packImportCompleted(const QString& rootFolderId, const QString& rootFolderName,
                              int foldersCreated, int assetsCreated, int duplicatesLinked);
@@ -142,6 +148,9 @@ private:
     QStringList m_pendingIndexedPaths;
     QString m_pendingIndexedMode;
     QString m_pendingIndexedFolder;
+    bool m_pendingIndexedPreserveStructure = false;
+    QString m_pendingIndexedExpandFolder;
+    QVariantList m_ignoredPaths;
     SafeEventHandle m_progressEventHandle;
 };
 

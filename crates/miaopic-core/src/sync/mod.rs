@@ -3,6 +3,7 @@
 
 pub mod backend;
 pub mod cas;
+pub mod disk_scan;
 pub mod engine;
 pub mod hlc;
 pub mod merge;

@@ -541,6 +541,18 @@ CREATE TABLE IF NOT EXISTS watch_inboxes (
 CREATE INDEX IF NOT EXISTS idx_watch_inboxes_enabled ON watch_inboxes(enabled, updated_at DESC);
 
 -- ----------------------------------------------------------------------------
+-- 9j. Indexed Library Ignored Paths (v17: 本地索引库「仅移除索引」忽略名单)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS indexed_ignored_paths (
+    root_id    TEXT    NOT NULL REFERENCES library_roots(id) ON DELETE CASCADE,
+    rel_key    TEXT    NOT NULL,
+    ignored_at INTEGER NOT NULL,
+    PRIMARY KEY (root_id, rel_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_indexed_ignored_root ON indexed_ignored_paths(root_id, ignored_at DESC);
+
+-- ----------------------------------------------------------------------------
 -- 10. Sync State (Phase 2 OpenDAL + OpLog 同步游标记录，仅本地存储)
 -- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS sync_state (

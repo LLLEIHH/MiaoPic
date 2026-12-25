@@ -60,6 +60,9 @@ MGlassSplitModal {
         list.push({ id: "toggleTheme", icon: Theme.isDark ? "sun" : "moon", title: Theme.isDark ? "切换浅色主题" : "切换深色主题", meta: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqToggleTheme), badge: "外观", kw: "深色 浅色 暗黑 明亮 主题" })
         if (libOpen && !readOnly) {
             list.push({ id: "import", icon: "import", title: "导入素材", meta: "", badge: "导入", kw: "图片 文件夹 Eagle" })
+            if (LibraryController.libraryKind === "indexed") {
+                list.push({ id: "rescanIndexedDisk", icon: "refresh", title: "扫描磁盘更新", meta: "", badge: "索引库", kw: "重扫 同步 外部 移动 新增 离线" })
+            }
         }
         list.push({ id: "libraryManager", icon: "folder", title: "素材库管理", meta: "", badge: "素材库", kw: "打开 新建 切换" })
         if (libOpen && SyncController.syncSupported) {

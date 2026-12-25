@@ -50,6 +50,8 @@ pub struct DissolveFolderResult {
     pub moved_children: usize,
     pub moved_assets: usize,
     pub uncategorized_assets: usize,
+    #[serde(default)]
+    pub preserved_unmanaged_files: usize,
 }
 
 /// 独占素材定位信息（用于移入系统回收站）。
@@ -67,6 +69,8 @@ pub struct FolderDeleteAssetsPlan {
     pub subfolder_count: usize,
     pub exclusive_assets: Vec<ExclusiveAssetEntry>,
     pub shared_asset_count: usize,
+    pub shared_relocate_count: usize,
+    pub default_relocate_target: String,
 }
 
 /// 「删除文件夹（删除素材）」执行结果。
@@ -81,6 +85,12 @@ pub struct DeleteFolderWithAssetsResult {
     pub preserved_shared_assets: usize,
     /// 本事务内实际删除且在线的独占素材绝对路径（杜绝陈旧预检缓存误删共享原图）。
     pub deleted_exclusive_paths: Vec<String>,
+    #[serde(default)]
+    pub relocated_shared_assets: usize,
+    #[serde(default)]
+    pub preserved_unmanaged_files: usize,
+    #[serde(default)]
+    pub cleanup_dirs: Vec<String>,
 }
 
 const SELECT_COLS: &str = "id,parent_id,name,path,sort_order,color,icon,created_at,updated_at";
@@ -235,7 +245,19 @@ pub fn rename(conn: &Connection, id: &str, new_name: &str) -> MiaoResult<()> {
 
 /// 移动文件夹到新父节点：对整棵子树批量改写 `path` 前缀，不改动 `asset_folders` / `assets`。
 pub fn move_to(conn: &mut Connection, id: &str, new_parent_id: Option<&str>) -> MiaoResult<()> {
-    let folder = require_folder(conn, id)?;
+    let tx = conn.transaction()?;
+    move_to_in_tx(&tx, id, new_parent_id)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// 在调用方既有事务中执行文件夹移动。
+pub(crate) fn move_to_in_tx(
+    tx: &Connection,
+    id: &str,
+    new_parent_id: Option<&str>,
+) -> MiaoResult<()> {
+    let folder = require_folder(tx, id)?;
     if new_parent_id == Some(id) {
         return Err(MiaoError::InvalidArgs("不能把文件夹移动到自身".into()));
     }
@@ -243,7 +265,7 @@ pub fn move_to(conn: &mut Connection, id: &str, new_parent_id: Option<&str>) -> 
     let new_parent_path = match new_parent_id {
         None => "/".to_string(),
         Some(pid) => {
-            let parent = get(conn, pid)?
+            let parent = get(tx, pid)?
                 .ok_or_else(|| MiaoError::AssetNotFound(format!("目标父文件夹 {pid} 不存在")))?;
             if parent.path.starts_with(&folder.path) {
                 return Err(MiaoError::InvalidArgs("不能把文件夹移动到自己的子孙目录中".into()));
@@ -258,13 +280,11 @@ pub fn move_to(conn: &mut Connection, id: &str, new_parent_id: Option<&str>) -> 
     }
 
     let now = now_ms();
-    let tx = conn.transaction()?;
     tx.execute(
         "UPDATE folders SET parent_id = ?2, path = ?3, updated_at = ?4 WHERE id = ?1",
         params![id, new_parent_id, new_prefix, now],
     )?;
-    rewrite_subtree_paths(&tx, id, &folder.path, &new_prefix, now)?;
-    tx.commit()?;
+    rewrite_subtree_paths(tx, id, &folder.path, &new_prefix, now)?;
     Ok(())
 }
 
@@ -389,14 +409,20 @@ pub fn plan_dissolve(conn: &Connection, id: &str) -> MiaoResult<FolderDissolvePl
 
 /// 解散文件夹：直接子文件夹与直接素材移入父级（根级解散时孤立素材进入未分类），随后删除该文件夹。
 pub fn dissolve(conn: &mut Connection, id: &str) -> MiaoResult<DissolveFolderResult> {
-    let now = now_ms();
     let tx = conn.transaction()?;
+    let res = dissolve_in_tx(&tx, id)?;
+    tx.commit()?;
+    Ok(res)
+}
 
-    let folder = require_folder(&tx, id)?;
+/// 在调用方既有事务中执行文件夹解散。
+pub(crate) fn dissolve_in_tx(tx: &Connection, id: &str) -> MiaoResult<DissolveFolderResult> {
+    let now = now_ms();
+    let folder = require_folder(tx, id)?;
     let parent_id = folder.parent_id.clone();
     let parent_path = match parent_id.as_deref() {
         None => "/".to_string(),
-        Some(pid) => get(&tx, pid)?.map(|p| p.path).unwrap_or_else(|| "/".into()),
+        Some(pid) => get(tx, pid)?.map(|p| p.path).unwrap_or_else(|| "/".into()),
     };
 
     let direct_asset_ids: Vec<String> = tx
@@ -408,7 +434,7 @@ pub fn dissolve(conn: &mut Connection, id: &str) -> MiaoResult<DissolveFolderRes
         "UPDATE folders SET parent_id = ?2, updated_at = ?3 WHERE parent_id = ?1",
         params![id, parent_id, now],
     )?;
-    rewrite_subtree_paths(&tx, id, &folder.path, &parent_path, now)?;
+    rewrite_subtree_paths(tx, id, &folder.path, &parent_path, now)?;
 
     // 同步将挂在本文件夹下的画板迁移至父级，避免删除目录后画板孤立
     tx.execute(
@@ -447,13 +473,13 @@ pub fn dissolve(conn: &mut Connection, id: &str) -> MiaoResult<DissolveFolderRes
         }
     }
 
-    tx.commit()?;
     Ok(DissolveFolderResult {
         folder_id: id.to_string(),
         parent_id,
         moved_children,
         moved_assets,
         uncategorized_assets,
+        preserved_unmanaged_files: 0,
     })
 }
 
@@ -515,6 +541,8 @@ pub fn plan_delete_with_assets(conn: &Connection, id: &str) -> MiaoResult<Folder
         subfolder_count,
         exclusive_assets,
         shared_asset_count: shared_asset_count.max(0) as usize,
+        shared_relocate_count: 0,
+        default_relocate_target: String::new(),
     })
 }
 
@@ -543,11 +571,9 @@ pub fn delete_with_exclusive_assets(
                 .optional()?;
             if let Some((rid, a_off, r_off)) = row_root {
                 if rid == nr.id && a_off == 0 && r_off == 0 {
-                    crate::sync::nas_trash::move_file_to_nas_trash(
-                        nas_dir,
-                        &excl.id,
-                        std::path::Path::new(&excl.abs_path),
-                    )?;
+                    let abs = std::path::Path::new(&excl.abs_path);
+                    crate::watcher::suppress_path(abs);
+                    crate::sync::nas_trash::move_file_to_nas_trash(nas_dir, &excl.id, abs)?;
                     nas_trashed_ids.insert(excl.id.clone());
                 }
             }
@@ -599,6 +625,9 @@ pub fn delete_with_exclusive_assets(
         deleted_exclusive_assets: deleted_exclusive,
         preserved_shared_assets: plan.shared_asset_count,
         deleted_exclusive_paths,
+        relocated_shared_assets: 0,
+        preserved_unmanaged_files: 0,
+        cleanup_dirs: Vec::new(),
     })
 }
 

@@ -13,6 +13,11 @@ MModal {
 
     readonly property string planKind: plan && plan.kind ? String(plan.kind) : ""
     readonly property bool isDeleteKind: planKind === "delete"
+    readonly property bool isImportDupKind: planKind === "import_dup"
+    readonly property bool canMoveOption: !isImportDupKind && Boolean(plan && plan.canMove)
+    readonly property int uncategorizedCount: plan && plan.uncategorizedCount ? Number(plan.uncategorizedCount) : 0
+    readonly property int multiFolderCount: plan && plan.multiFolderCount ? Number(plan.multiFolderCount) : 0
+    readonly property bool pureUncategorized: uncategorizedCount > 0 && multiFolderCount === 0
     readonly property string actionType: plan && plan.actionType ? String(plan.actionType) : ""
     readonly property int itemCount: isDeleteKind
         ? (plan && plan.affectedCount ? Number(plan.affectedCount) : 1)
@@ -36,7 +41,9 @@ MModal {
     signal selectionCleared()
     signal proceedSystemTrash(var assetIds)
 
-    title: isDeleteKind ? "原图正被其他文件夹引用" : "添加到多个文件夹"
+    title: isDeleteKind ? "原图正被其他文件夹引用"
+         : (isImportDupKind ? "导入的素材已在库中"
+         : (pureUncategorized ? "归入文件夹" : "添加到目标文件夹"))
     dialogWidth: 480
 
     function openWithPlan(nextPlan: var): void {
@@ -106,28 +113,42 @@ MModal {
         }
     }
 
-    // ═════════ 模式 A：添加到多个文件夹（副本 vs 引用） ═════════
+    // ═════════ 模式 A：归入目标文件夹（3 选 1：移动 / 仅引用 / 复制副本） ═════════
     ColumnLayout {
         visible: !actionModal.isDeleteKind
         Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 10
 
         MText {
             Layout.fillWidth: true; Layout.minimumWidth: 0
-            text: actionModal.itemPrefix + "已在其他文件夹中。加入「"
-                + actionModal.targetFolderName + "」时，请选择文件保存方式："
+            text: actionModal.isImportDupKind
+                ? (actionModal.itemPrefix + "已在索引库其他目录中。导入「"
+                    + actionModal.targetFolderName + "」时，请选择文件保存方式：")
+                : (actionModal.pureUncategorized
+                    ? (actionModal.itemPrefix + "当前位于「未分类」。归入「"
+                        + actionModal.targetFolderName + "」时，请选择磁盘文件处理方式：")
+                    : (actionModal.itemPrefix + "已在其他文件夹中。归入「"
+                        + actionModal.targetFolderName + "」时，请选择文件保存方式："))
             color: Theme.textSecondary; fontSize: Theme.fontSizeSm; wrap: true
         }
 
         ChoiceOptionCard {
+            visible: actionModal.canMoveOption
             recommended: true
-            titleText: "只保留一份（推荐）"
-            descText: "文件留在原目录，在「" + actionModal.targetFolderName + "」中仅引用，不占额外空间。"
+            titleText: "移动到目标文件夹"
+            descText: "将硬盘上的原文件直接移入「" + actionModal.targetFolderName + "」目录并切换归属（可在偏好设置中设为默认）。"
+            onChosen: actionModal.commitAssign("move")
+        }
+
+        ChoiceOptionCard {
+            recommended: !actionModal.canMoveOption
+            titleText: "只保留一份（仅引用）"
+            descText: "文件留在原目录，在「" + actionModal.targetFolderName + "」中仅建立引用，不占额外空间。"
             onChosen: actionModal.commitAssign("reference")
         }
 
         ChoiceOptionCard {
             titleText: "额外复制一份"
-            descText: "将文件复制到「" + actionModal.targetFolderName + "」目录，作为独立文件保存。"
+            descText: "将文件复制到「" + actionModal.targetFolderName + "」目录，作为独立副本保存。"
             onChosen: actionModal.commitAssign("copy")
         }
 

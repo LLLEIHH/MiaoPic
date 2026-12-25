@@ -32,6 +32,10 @@ void ImportController::initialize(EngineController* engineCtrl, LibraryControlle
         connect(m_libraryCtrl, &LibraryController::libraryAboutToSwitch, this, [this]() {
             cancelPendingIndexedImport();
             m_checkingDups = false;
+            if (!m_ignoredPaths.isEmpty()) {
+                m_ignoredPaths.clear();
+                emit ignoredPathsChanged();
+            }
             if (m_importing) {
                 cancelImport();
                 m_importing = false;
@@ -221,6 +225,8 @@ void ImportController::importPaths(const QStringList& paths, const QString& mode
                         m_pendingIndexedPaths = cleanPaths;
                         m_pendingIndexedMode = effectiveMode;
                         m_pendingIndexedFolder = effectiveFolder;
+                        m_pendingIndexedPreserveStructure = false;
+                        m_pendingIndexedExpandFolder.clear();
                         emit indexedDuplicateImportConfirmRequested(QVariantMap{
                             {QStringLiteral("kind"), QStringLiteral("import_dup")},
                             {QStringLiteral("conflictCount"),
@@ -253,9 +259,11 @@ void ImportController::confirmPendingIndexedImport(const QString& strategy) {
     const QStringList paths = m_pendingIndexedPaths;
     const QString mode = m_pendingIndexedMode;
     const QString folder = m_pendingIndexedFolder;
+    const bool preserveStructure = m_pendingIndexedPreserveStructure;
+    const QString expandAfter = m_pendingIndexedExpandFolder;
     cancelPendingIndexedImport();
     if (!ensureWritableLibrary()) return;
-    startBatchImport(paths, mode, folder, false, {},
+    startBatchImport(paths, mode, folder, preserveStructure, expandAfter,
                      strategy == QStringLiteral("copy") ? QStringLiteral("keep")
                                                         : QStringLiteral("skip"));
 }
@@ -264,6 +272,126 @@ void ImportController::cancelPendingIndexedImport() {
     m_pendingIndexedPaths.clear();
     m_pendingIndexedMode.clear();
     m_pendingIndexedFolder.clear();
+    m_pendingIndexedPreserveStructure = false;
+    m_pendingIndexedExpandFolder.clear();
+}
+
+void ImportController::rescanIndexedLibrary(bool silent) {
+    if (!ensureWritableLibrary()) return;
+    if (m_importing || m_checkingDups) {
+        if (!silent) showToast(QStringLiteral("当前已有导入或扫描任务在进行中，请稍候"), QStringLiteral("info"));
+        return;
+    }
+    const QString kind = m_libraryCtrl->libraryKind();
+    if (kind != QStringLiteral("indexed") && kind != QStringLiteral("nas_shared")) {
+        if (!silent) showToast(QStringLiteral("当前素材库不是索引库，无需扫描磁盘"), QStringLiteral("info"));
+        return;
+    }
+    const uint64_t epoch = m_libraryCtrl->libraryEpoch();
+    const QByteArray dbUtf8 = m_libraryCtrl->currentDbPath().toUtf8();
+    submitImportTask(
+        QStringLiteral("正在扫描索引库磁盘变更..."), QStringLiteral("磁盘扫描失败："),
+        [&](uint64_t reqId, MiaoFfiAsyncCallback cb, void* tok) {
+            return miaopic_indexed_rescan_async(
+                m_engineCtrl->engineHandle().raw(), reqId, dbUtf8.constData(),
+                &ImportController::onProgressEventStatic, m_progressEventHandle.asUserData(), cb,
+                tok);
+        },
+        [this, epoch, silent](const QJsonObject& obj) {
+            const bool cancelled = obj.value(QStringLiteral("cancelled")).toBool();
+            const int added = obj.value(QStringLiteral("assetsAdded")).toInt();
+            const int updated = obj.value(QStringLiteral("assetsUpdated")).toInt();
+            const int restored = obj.value(QStringLiteral("assetsRestored")).toInt();
+            const int relocated = obj.value(QStringLiteral("assetsRelocated")).toInt();
+            const int offline = obj.value(QStringLiteral("assetsMarkedOffline")).toInt();
+            const int foldersAdded = obj.value(QStringLiteral("foldersAdded")).toInt();
+            const int foldersRemoved = obj.value(QStringLiteral("foldersRemoved")).toInt();
+            const QStringList updatedIds =
+                JsonUtil::toStringList(obj.value(QStringLiteral("updatedAssetIds")).toArray());
+            const bool hasChanges = (added + updated + restored + relocated + offline +
+                                     foldersAdded + foldersRemoved) > 0;
+
+            m_importStatus = cancelled ? QStringLiteral("cancelled") : QStringLiteral("completed");
+            if (cancelled) {
+                m_lastSummary = QStringLiteral("已取消磁盘扫描（已处理新增 %1 / 迁移 %2）")
+                                    .arg(added)
+                                    .arg(relocated);
+            } else if (!hasChanges) {
+                m_lastSummary = QStringLiteral("磁盘扫描完成：目录与图库完全一致");
+            } else {
+                QStringList parts;
+                if (added > 0) parts.append(QStringLiteral("新增 %1").arg(added));
+                if (relocated > 0) parts.append(QStringLiteral("无损迁移 %1").arg(relocated));
+                if (updated > 0) parts.append(QStringLiteral("更新 %1").arg(updated));
+                if (restored > 0) parts.append(QStringLiteral("恢复 %1").arg(restored));
+                if (offline > 0) parts.append(QStringLiteral("离线 %1").arg(offline));
+                if (foldersAdded > 0) parts.append(QStringLiteral("新目录 %1").arg(foldersAdded));
+                if (foldersRemoved > 0) parts.append(QStringLiteral("清理空目录 %1").arg(foldersRemoved));
+                m_lastSummary = QStringLiteral("磁盘扫描完成：") + parts.join(QStringLiteral("，"));
+            }
+            if (silent && !hasChanges) m_barVisible = false;
+            emit progressChanged();
+            emit importCompleted(cancelled, added, 0, 0);
+            if (!silent || hasChanges || cancelled) {
+                showToast(m_lastSummary, cancelled ? QStringLiteral("info") : QStringLiteral("ok"));
+            }
+            if (m_libraryCtrl != nullptr && m_libraryCtrl->libraryEpoch() == epoch && hasChanges) {
+                if (!updatedIds.isEmpty()) m_libraryCtrl->reloadAllThumbnails();
+                m_libraryCtrl->notifyDataMutated();
+                m_libraryCtrl->refreshOffline();
+            }
+        });
+}
+
+void ImportController::refreshIgnoredPaths() {
+    if (m_engineCtrl == nullptr || !m_engineCtrl->ready() || m_libraryCtrl == nullptr ||
+        !m_libraryCtrl->libraryOpen()) {
+        if (!m_ignoredPaths.isEmpty()) {
+            m_ignoredPaths.clear();
+            emit ignoredPathsChanged();
+        }
+        return;
+    }
+    const uint64_t epoch = m_libraryCtrl->libraryEpoch();
+    FfiAsync::dispatchOrFail(
+        m_engineCtrl->engineHandle(), m_engineCtrl->dispatcher(), this,
+        miaopic_indexed_ignored_list_async,
+        [this, epoch](const FfiCallResult& res) {
+            if (m_libraryCtrl == nullptr || m_libraryCtrl->libraryEpoch() != epoch) return;
+            if (!res.isOk()) return;
+            const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
+            m_ignoredPaths = JsonUtil::toVariantMapList(obj.value(QStringLiteral("items")).toArray());
+            emit ignoredPathsChanged();
+        },
+        [](const FfiCallResult&) {}, m_libraryCtrl->currentDbPath().toUtf8().constData());
+}
+
+void ImportController::restoreIgnoredPaths(const QStringList& relKeys) {
+    if (!ensureWritableLibrary()) return;
+    const uint64_t epoch = m_libraryCtrl->libraryEpoch();
+    const QJsonObject req{{QStringLiteral("relKeys"), QJsonArray::fromStringList(relKeys)}};
+    FfiAsync::dispatchOrFail(
+        m_engineCtrl->engineHandle(), m_engineCtrl->dispatcher(), this,
+        miaopic_indexed_ignored_restore_async,
+        [this, epoch](const FfiCallResult& res) {
+            if (m_libraryCtrl == nullptr || m_libraryCtrl->libraryEpoch() != epoch) return;
+            if (!res.isOk()) {
+                showToast(QStringLiteral("恢复忽略路径失败：") + res.message, QStringLiteral("error"));
+                return;
+            }
+            const int restored =
+                JsonUtil::parseObject(res.payloadJsonUtf8).value(QStringLiteral("restored")).toInt();
+            refreshIgnoredPaths();
+            if (restored > 0) {
+                showToast(QStringLiteral("已移出忽略名单 %1 项，正在重新扫描…").arg(restored),
+                          QStringLiteral("ok"));
+                rescanIndexedLibrary(false);
+            }
+        },
+        [this](const FfiCallResult& sub) {
+            showToast(QStringLiteral("恢复忽略路径失败：") + sub.message, QStringLiteral("error"));
+        },
+        m_libraryCtrl->currentDbPath().toUtf8().constData(), JsonUtil::toCompact(req).constData());
 }
 
 void ImportController::importFolderAt(const QString& dirOrUrl, const QString& parentFolderId,
@@ -282,6 +410,48 @@ void ImportController::importFolderAt(const QString& dirOrUrl, const QString& pa
     const QString lockedMode =
         !kind.isEmpty() ? (isIndexedLike ? QStringLiteral("indexed") : QStringLiteral("managed"))
                         : (mode.isEmpty() ? m_importMode : mode);
+    if (isIndexedLike && lockedMode == QStringLiteral("indexed")) {
+        QJsonObject checkReq{{QStringLiteral("paths"), QJsonArray{localDir}}};
+        if (!cleanParent.isEmpty()) checkReq.insert(QStringLiteral("targetFolderId"), cleanParent);
+        const uint64_t epoch = m_libraryCtrl->libraryEpoch();
+        m_checkingDups = true;
+        FfiAsync::dispatchOrFail(
+            m_engineCtrl->engineHandle(), m_engineCtrl->dispatcher(), this,
+            miaopic_import_check_indexed_dups_async,
+            [this, epoch, localDir, lockedMode, cleanParent](const FfiCallResult& res) {
+                if (m_libraryCtrl == nullptr || m_libraryCtrl->libraryEpoch() != epoch) return;
+                m_checkingDups = false;
+                if (res.isOk()) {
+                    const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
+                    if (obj.value(QStringLiteral("needsConfirm")).toBool(false)) {
+                        m_pendingIndexedPaths = {localDir};
+                        m_pendingIndexedMode = lockedMode;
+                        m_pendingIndexedFolder = cleanParent;
+                        m_pendingIndexedPreserveStructure = true;
+                        m_pendingIndexedExpandFolder = cleanParent;
+                        emit indexedDuplicateImportConfirmRequested(QVariantMap{
+                            {QStringLiteral("kind"), QStringLiteral("import_dup")},
+                            {QStringLiteral("conflictCount"),
+                             obj.value(QStringLiteral("duplicateCount")).toInt()},
+                            {QStringLiteral("sampleFileName"),
+                             obj.value(QStringLiteral("sampleFileName")).toString()},
+                            {QStringLiteral("targetFolderName"),
+                             obj.value(QStringLiteral("targetFolderName")).toString()},
+                        });
+                        return;
+                    }
+                }
+                startBatchImport({localDir}, lockedMode, cleanParent, true, cleanParent);
+            },
+            [this, epoch, localDir, lockedMode, cleanParent](const FfiCallResult&) {
+                if (m_libraryCtrl == nullptr || m_libraryCtrl->libraryEpoch() != epoch) return;
+                m_checkingDups = false;
+                startBatchImport({localDir}, lockedMode, cleanParent, true, cleanParent);
+            },
+            m_libraryCtrl->currentDbPath().toUtf8().constData(),
+            JsonUtil::toCompact(checkReq).constData());
+        return;
+    }
     startBatchImport({localDir}, lockedMode, cleanParent, true, cleanParent);
 }
 

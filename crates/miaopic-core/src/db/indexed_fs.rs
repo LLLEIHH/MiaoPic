@@ -67,9 +67,21 @@ impl LibraryKind {
 pub struct IndexedAssignPlan {
     pub is_indexed_library: bool,
     pub needs_confirm: bool,
+    pub can_move: bool,
     pub conflict_count: usize,
+    pub uncategorized_count: usize,
+    pub multi_folder_count: usize,
     pub sample_file_name: String,
     pub target_folder_names: Vec<String>,
+}
+
+/// 本地索引库忽略名单条目。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IgnoredPathEntry {
+    pub root_id: String,
+    pub rel_key: String,
+    pub ignored_at: i64,
 }
 
 /// 引用文件夹候选目标。
@@ -284,6 +296,114 @@ pub fn nas_shared_root(conn: &Connection) -> MiaoResult<Option<(LibraryRoot, Str
         .map(|r| (r, nas_lib_id)))
 }
 
+fn has_ignored_paths_table(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'indexed_ignored_paths' LIMIT 1",
+        [],
+        |_| Ok(true),
+    )
+    .unwrap_or(false)
+}
+
+/// 将相对路径批量写入本地索引库忽略名单（幂等）。
+pub fn ignore_rel_paths(
+    conn: &Connection,
+    root_id: &str,
+    rel_paths: &[String],
+) -> MiaoResult<usize> {
+    if rel_paths.is_empty() || !has_ignored_paths_table(conn) {
+        return Ok(0);
+    }
+    let now = now_ms();
+    let mut stmt = conn.prepare_cached(
+        "INSERT OR REPLACE INTO indexed_ignored_paths (root_id, rel_key, ignored_at)
+         VALUES (?1, ?2, ?3)",
+    )?;
+    let mut inserted = 0usize;
+    for rel in rel_paths {
+        let key = crate::sync::disk_scan::normalize_rel_key(rel);
+        if key.is_empty() {
+            continue;
+        }
+        inserted += stmt.execute(params![root_id, key, now])?;
+    }
+    Ok(inserted)
+}
+
+/// 列出当前索引库主根下的全部忽略路径（按忽略时间倒序）。
+pub fn list_ignored_paths(conn: &Connection, db_path: &Path) -> MiaoResult<Vec<IgnoredPathEntry>> {
+    if !has_ignored_paths_table(conn) {
+        return Ok(Vec::new());
+    }
+    let Some(root) = primary_indexed_root(conn, db_path)? else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = conn.prepare(
+        "SELECT root_id, rel_key, ignored_at
+         FROM indexed_ignored_paths
+         WHERE root_id = ?1
+         ORDER BY ignored_at DESC, rel_key ASC",
+    )?;
+    let rows = stmt
+        .query_map([&root.id], |r| {
+            Ok(IgnoredPathEntry {
+                root_id: r.get(0)?,
+                rel_key: r.get(1)?,
+                ignored_at: r.get(2)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// 从忽略名单移除指定路径（空数组表示清空该主根下全部忽略项），使后续扫盘/监听重新收录。
+pub fn restore_ignored_paths(
+    conn: &Connection,
+    db_path: &Path,
+    rel_keys: &[String],
+) -> MiaoResult<usize> {
+    if !has_ignored_paths_table(conn) {
+        return Ok(0);
+    }
+    let Some(root) = primary_indexed_root(conn, db_path)? else {
+        return Ok(0);
+    };
+    if rel_keys.is_empty() {
+        return Ok(conn.execute(
+            "DELETE FROM indexed_ignored_paths WHERE root_id = ?1",
+            [&root.id],
+        )?);
+    }
+    let mut removed = 0usize;
+    let mut stmt = conn.prepare_cached(
+        "DELETE FROM indexed_ignored_paths WHERE root_id = ?1 AND rel_key = ?2",
+    )?;
+    for raw in rel_keys {
+        let key = crate::sync::disk_scan::normalize_rel_key(raw);
+        if !key.is_empty() {
+            removed += stmt.execute(params![root.id, key])?;
+        }
+    }
+    Ok(removed)
+}
+
+/// 检查某相对路径是否已被当前索引根忽略。
+pub fn is_rel_path_ignored(conn: &Connection, root_id: &str, rel_path: &str) -> MiaoResult<bool> {
+    if !has_ignored_paths_table(conn) {
+        return Ok(false);
+    }
+    let key = crate::sync::disk_scan::normalize_rel_key(rel_path);
+    if key.is_empty() {
+        return Ok(false);
+    }
+    let found: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM indexed_ignored_paths WHERE root_id = ?1 AND rel_key = ?2",
+        params![root_id, key],
+        |r| r.get(0),
+    )?;
+    Ok(found > 0)
+}
+
 /// 清洗单个目录/文件名片段中的非法字符。
 pub fn sanitize_name_component(raw: &str, fallback: &str) -> String {
     sanitize_fs_component(raw, fallback)
@@ -346,9 +466,11 @@ pub fn unique_dest_path(target_dir: &Path, preferred_name: &str) -> PathBuf {
 
 /// 将文件复制到目标目录（保持原名，防重名覆盖），返回新文件路径。
 pub fn copy_file_to_dir(src: &Path, target_dir: &Path, preferred_name: &str) -> MiaoResult<PathBuf> {
+    crate::watcher::suppress_path(target_dir);
     fs::create_dir_all(target_dir)
         .map_err(|e| MiaoError::IoPermission(format!("创建目标目录失败: {e}")))?;
     let dest = unique_dest_path(target_dir, preferred_name);
+    crate::watcher::suppress_path(&dest);
     fs::copy(src, &dest)
         .map_err(|e| MiaoError::IoPermission(format!("复制文件到目标文件夹失败: {e}")))?;
     Ok(dest)
@@ -356,12 +478,15 @@ pub fn copy_file_to_dir(src: &Path, target_dir: &Path, preferred_name: &str) -> 
 
 /// 将文件移动到目标目录（优先 rename，跨卷回退 copy + remove）。
 pub fn move_file_to_dir(src: &Path, target_dir: &Path, preferred_name: &str) -> MiaoResult<PathBuf> {
+    crate::watcher::suppress_path(target_dir);
     fs::create_dir_all(target_dir)
         .map_err(|e| MiaoError::IoPermission(format!("创建目标目录失败: {e}")))?;
     if same_parent_dir(src, target_dir) {
         return Ok(src.to_path_buf());
     }
     let dest = unique_dest_path(target_dir, preferred_name);
+    crate::watcher::suppress_path(src);
+    crate::watcher::suppress_path(&dest);
     if fs::rename(src, &dest).is_ok() {
         return Ok(dest);
     }
@@ -386,12 +511,136 @@ pub fn rel_path_from_root(root: &Path, target: &Path) -> String {
 /// 在索引素材库新建文件夹后同步创建对应的真实磁盘目录。
 pub fn sync_folder_create_disk(conn: &Connection, db_path: &Path, folder_id: &str) -> MiaoResult<()> {
     if let Some(root) = primary_indexed_root(conn, db_path)? {
-        let _ = fs::create_dir_all(folder_disk_dir(conn, Path::new(&root.root_path), Some(folder_id))?);
+        let dir = folder_disk_dir(conn, Path::new(&root.root_path), Some(folder_id))?;
+        crate::watcher::suppress_path(&dir);
+        let _ = fs::create_dir_all(&dir);
     }
     Ok(())
 }
 
-/// 在索引素材库重命名文件夹后尝试同步重命名真实磁盘目录并更新其下素材 `rel_path`。
+/// 按路径片段大小写不敏感匹配并替换前缀（UTF-8 安全，兼容 Windows 大小写不敏感路径）。
+fn replace_rel_dir_prefix_ci(rel_path: &str, old_dir: &str, new_dir: &str) -> Option<String> {
+    let norm = rel_path.replace('\\', "/");
+    let old_segs: Vec<&str> = old_dir.split('/').filter(|s| !s.is_empty()).collect();
+    if old_segs.is_empty() {
+        return None;
+    }
+    let rel_segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if rel_segs.len() <= old_segs.len() {
+        return None;
+    }
+    let matches = old_segs
+        .iter()
+        .zip(rel_segs.iter())
+        .all(|(a, b)| a.to_lowercase() == b.to_lowercase());
+    if !matches {
+        return None;
+    }
+    let rest = rel_segs[old_segs.len()..].join("/");
+    let clean_new = new_dir.trim_matches('/');
+    if clean_new.is_empty() {
+        Some(rest)
+    } else {
+        Some(format!("{clean_new}/{rest}"))
+    }
+}
+
+/// 批量改写指定根下受目录迁移影响的 `assets.rel_path` 与 `indexed_ignored_paths.rel_key`。
+fn rewrite_subtree_rel_paths_in_tx(
+    tx: &Connection,
+    root_id: &str,
+    old_rel_dir: &str,
+    new_rel_dir: &str,
+    ts: i64,
+) -> MiaoResult<usize> {
+    let to_update: Vec<(String, String)> = tx
+        .prepare_cached("SELECT id, rel_path FROM assets WHERE root_id = ?1")?
+        .query_map([root_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .flatten()
+        .filter_map(|(aid, rel)| {
+            replace_rel_dir_prefix_ci(&rel, old_rel_dir, new_rel_dir).map(|u| (aid, u))
+        })
+        .collect();
+    if !to_update.is_empty() {
+        let mut upd = tx.prepare_cached(
+            "UPDATE assets SET rel_path = ?2, updated_at = ?3 WHERE id = ?1",
+        )?;
+        for (aid, updated) in &to_update {
+            upd.execute(params![aid, updated, ts])?;
+        }
+    }
+    if has_ignored_paths_table(tx) {
+        let ignored_updates: Vec<(String, String)> = tx
+            .prepare_cached("SELECT rel_key FROM indexed_ignored_paths WHERE root_id = ?1")?
+            .query_map([root_id], |r| r.get::<_, String>(0))?
+            .flatten()
+            .filter_map(|old_key| {
+                replace_rel_dir_prefix_ci(&old_key, old_rel_dir, new_rel_dir).map(|new_rel| {
+                    (old_key, crate::sync::disk_scan::normalize_rel_key(&new_rel))
+                })
+            })
+            .collect();
+        if !ignored_updates.is_empty() {
+            let mut del = tx.prepare_cached(
+                "DELETE FROM indexed_ignored_paths WHERE root_id = ?1 AND rel_key = ?2",
+            )?;
+            let mut ins = tx.prepare_cached(
+                "INSERT OR REPLACE INTO indexed_ignored_paths (root_id, rel_key, ignored_at)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for (old_k, new_k) in ignored_updates {
+                del.execute(params![root_id, old_k])?;
+                ins.execute(params![root_id, new_k, ts])?;
+            }
+        }
+    }
+    Ok(to_update.len())
+}
+
+fn rename_disk_dir_checked(root_path: &Path, old_rel_dir: &str, new_rel_dir: &str) -> MiaoResult<bool> {
+    if old_rel_dir.is_empty() || new_rel_dir.is_empty() || old_rel_dir == new_rel_dir {
+        return Ok(false);
+    }
+    let (old_disk, new_disk) = (root_path.join(old_rel_dir), root_path.join(new_rel_dir));
+    if !old_disk.exists() {
+        return Ok(false);
+    }
+    let case_only = old_rel_dir.eq_ignore_ascii_case(new_rel_dir);
+    if !case_only && new_disk.exists() {
+        return Err(MiaoError::IoPermission(format!(
+            "目标位置已存在同名磁盘目录「{}」，请先重命名或清理冲突目录",
+            new_disk.display()
+        )));
+    }
+    if let Some(parent) = new_disk.parent() {
+        crate::watcher::suppress_path(parent);
+        fs::create_dir_all(parent)
+            .map_err(|e| MiaoError::IoPermission(format!("创建目标上级目录失败: {e}")))?;
+    }
+    crate::watcher::suppress_tree(&old_disk);
+    crate::watcher::suppress_tree(&new_disk);
+
+    if case_only {
+        let tmp = root_path.join(format!("{old_rel_dir}.__case_{}", super::ids::new_id()));
+        crate::watcher::suppress_tree(&tmp);
+        fs::rename(&old_disk, &tmp).map_err(|e| {
+            MiaoError::IoPermission(format!("磁盘目录重命名失败（可能被其他程序占用）: {e}"))
+        })?;
+        if let Err(e) = fs::rename(&tmp, &new_disk) {
+            let _ = fs::rename(&tmp, &old_disk);
+            return Err(MiaoError::IoPermission(format!(
+                "磁盘目录重命名失败（可能被其他程序占用）: {e}"
+            )));
+        }
+    } else {
+        fs::rename(&old_disk, &new_disk).map_err(|e| {
+            MiaoError::IoPermission(format!("磁盘目录重命名/移动失败（可能被其他程序占用）: {e}"))
+        })?;
+    }
+    Ok(true)
+}
+
+/// 在索引素材库重命名文件夹后尝试同步重命名真实磁盘目录并更新其下素材 `rel_path`（兼容既有调用点）。
 pub fn sync_folder_rename_disk(
     conn: &Connection,
     db_path: &Path,
@@ -402,50 +651,483 @@ pub fn sync_folder_rename_disk(
         return Ok(());
     };
     let new_rel_dir = folder_rel_dir(conn, Some(folder_id))?;
-    if old_rel_dir.is_empty() || new_rel_dir.is_empty() || old_rel_dir == new_rel_dir {
+    if !rename_disk_dir_checked(Path::new(&root.root_path), old_rel_dir, &new_rel_dir)? {
         return Ok(());
     }
-    let root_path = Path::new(&root.root_path);
-    let (old_disk, new_disk) = (root_path.join(old_rel_dir), root_path.join(&new_rel_dir));
-    let renamed_ok = if old_rel_dir.eq_ignore_ascii_case(&new_rel_dir) && old_disk.exists() {
-        // Windows 大小写不敏感文件系统：两步经临时兄弟目录重命名
-        let tmp = root_path.join(format!("{old_rel_dir}.__case_{}", super::ids::new_id()));
-        fs::rename(&old_disk, &tmp).is_ok()
-            && (fs::rename(&tmp, &new_disk).is_ok() || {
-                let _ = fs::rename(&tmp, &old_disk);
-                false
-            })
-    } else {
-        old_disk.exists() && !new_disk.exists() && fs::rename(&old_disk, &new_disk).is_ok()
+    let ts = now_ms();
+    with_savepoint(conn, "sp_indexed_rename_assets", || {
+        rewrite_subtree_rel_paths_in_tx(conn, &root.id, old_rel_dir, &new_rel_dir, ts)?;
+        Ok(())
+    })
+}
+
+/// 强一致文件夹重命名：索引库模式下磁盘先改名（失败直接报错不改库），DB 事务失败自动回滚磁盘。
+pub fn rename_folder_synced(
+    conn: &mut Connection,
+    db_path: &Path,
+    folder_id: &str,
+    new_name: &str,
+) -> MiaoResult<()> {
+    let trimmed = new_name.trim();
+    if trimmed.is_empty() {
+        return Err(MiaoError::InvalidArgs("文件夹名称不得为空".into()));
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        return Err(MiaoError::InvalidArgs("文件夹名称不得包含路径分隔符".into()));
+    }
+    let Some(root) = primary_indexed_root(conn, db_path)? else {
+        return folders::rename(conn, folder_id, trimmed);
     };
-    if !renamed_ok {
+    let folder = folders::get(conn, folder_id)?
+        .ok_or_else(|| MiaoError::AssetNotFound(format!("文件夹 {folder_id} 不存在")))?;
+    let old_rel_dir = folder_rel_dir(conn, Some(folder_id))?;
+    let parent_rel = folder_rel_dir(conn, folder.parent_id.as_deref())?;
+    let new_seg = sanitize_name_component(trimmed, &folder.id);
+    let new_rel_dir = if parent_rel.is_empty() {
+        new_seg
+    } else {
+        format!("{parent_rel}/{new_seg}")
+    };
+
+    let root_path = PathBuf::from(&root.root_path);
+    let disk_moved = rename_disk_dir_checked(&root_path, &old_rel_dir, &new_rel_dir)?;
+    let ts = now_ms();
+    run_tx_or_compensate(
+        conn,
+        |tx| {
+            folders::rename(tx, folder_id, trimmed)?;
+            if disk_moved {
+                rewrite_subtree_rel_paths_in_tx(tx, &root.id, &old_rel_dir, &new_rel_dir, ts)?;
+            }
+            Ok(())
+        },
+        || {
+            if disk_moved {
+                let _ = rename_disk_dir_checked(&root_path, &new_rel_dir, &old_rel_dir);
+            }
+        },
+    )
+}
+
+/// 强一致文件夹移动：索引库模式下同步移动磁盘目录并更新子树资产 `rel_path`（失败回滚）。
+pub fn move_folder_synced(
+    conn: &mut Connection,
+    db_path: &Path,
+    folder_id: &str,
+    new_parent_id: Option<&str>,
+) -> MiaoResult<()> {
+    let clean_parent = new_parent_id.map(str::trim).filter(|s| !s.is_empty());
+    let Some(root) = primary_indexed_root(conn, db_path)? else {
+        return folders::move_to(conn, folder_id, clean_parent);
+    };
+    let folder = folders::get(conn, folder_id)?
+        .ok_or_else(|| MiaoError::AssetNotFound(format!("文件夹 {folder_id} 不存在")))?;
+    if clean_parent == Some(folder_id) {
+        return Err(MiaoError::InvalidArgs("不能把文件夹移动到自身".into()));
+    }
+    if let Some(pid) = clean_parent {
+        let parent = folders::get(conn, pid)?
+            .ok_or_else(|| MiaoError::AssetNotFound(format!("目标父文件夹 {pid} 不存在")))?;
+        if parent.path.starts_with(&folder.path) {
+            return Err(MiaoError::InvalidArgs("不能把文件夹移动到自己的子孙目录中".into()));
+        }
+    }
+    if folder.parent_id.as_deref() == clean_parent {
         return Ok(());
     }
 
-    let (old_prefix, new_prefix) = (format!("{old_rel_dir}/"), format!("{new_rel_dir}/"));
-    let to_update: Vec<(String, String)> = conn
-        .prepare_cached("SELECT id, rel_path FROM assets WHERE root_id = ?1")?
-        .query_map([&root.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-        .flatten()
-        .filter_map(|(aid, rel)| {
-            rel.replace('\\', "/")
-                .strip_prefix(&old_prefix)
-                .map(|rest| (aid, format!("{new_prefix}{rest}")))
-        })
-        .collect();
-    if !to_update.is_empty() {
-        let ts = now_ms();
-        with_savepoint(conn, "sp_indexed_rename_assets", || {
-            let mut upd = conn.prepare_cached(
-                "UPDATE assets SET rel_path = ?2, updated_at = ?3 WHERE id = ?1",
-            )?;
-            for (aid, updated) in &to_update {
-                upd.execute(params![aid, updated, ts])?;
+    let old_rel_dir = folder_rel_dir(conn, Some(folder_id))?;
+    let new_parent_rel = folder_rel_dir(conn, clean_parent)?;
+    let self_seg = sanitize_name_component(&folder.name, &folder.id);
+    let new_rel_dir = if new_parent_rel.is_empty() {
+        self_seg
+    } else {
+        format!("{new_parent_rel}/{self_seg}")
+    };
+
+    let root_path = PathBuf::from(&root.root_path);
+    let disk_moved = rename_disk_dir_checked(&root_path, &old_rel_dir, &new_rel_dir)?;
+    let ts = now_ms();
+    run_tx_or_compensate(
+        conn,
+        |tx| {
+            folders::move_to_in_tx(tx, folder_id, clean_parent)?;
+            if disk_moved {
+                rewrite_subtree_rel_paths_in_tx(tx, &root.id, &old_rel_dir, &new_rel_dir, ts)?;
             }
             Ok(())
-        })?;
+        },
+        || {
+            if disk_moved {
+                let _ = rename_disk_dir_checked(&root_path, &new_rel_dir, &old_rel_dir);
+            }
+        },
+    )
+}
+
+fn dir_entry_count(dir: &Path) -> usize {
+    fs::read_dir(dir)
+        .map(|rd| rd.flatten().count())
+        .unwrap_or(0)
+}
+
+fn remove_dir_if_empty_suppressed(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return true;
     }
-    Ok(())
+    if dir_entry_count(dir) != 0 {
+        return false;
+    }
+    crate::watcher::suppress_path(dir);
+    fs::remove_dir(dir).is_ok()
+}
+
+/// 索引库强一致解散文件夹：子目录与物理驻留的受管素材上移至父目录，仅当原目录彻底为空时删除（保留非受管私有文件）。
+pub fn dissolve_folder_synced(
+    conn: &mut Connection,
+    db_path: &Path,
+    folder_id: &str,
+) -> MiaoResult<folders::DissolveFolderResult> {
+    let Some(root) = primary_indexed_root(conn, db_path)? else {
+        return folders::dissolve(conn, folder_id);
+    };
+    let folder = folders::get(conn, folder_id)?
+        .ok_or_else(|| MiaoError::AssetNotFound(format!("文件夹 {folder_id} 不存在")))?;
+    let root_path = PathBuf::from(&root.root_path);
+    let old_rel_dir = folder_rel_dir(conn, Some(folder_id))?;
+    let parent_rel_dir = folder_rel_dir(conn, folder.parent_id.as_deref())?;
+    let old_disk = folder_disk_dir(conn, &root_path, Some(folder_id))?;
+    let parent_disk = folder_disk_dir(conn, &root_path, folder.parent_id.as_deref())?;
+
+    // 1) 预检直接子目录上移冲突，确保不覆写父级既有同名目录
+    let children = folders::list_children(conn, Some(folder_id))?;
+    let mut child_dir_moves: Vec<(String, String, PathBuf, PathBuf)> = Vec::new();
+    for child in &children {
+        let child_seg = sanitize_name_component(&child.name, &child.id);
+        let child_old_rel = if old_rel_dir.is_empty() {
+            child_seg.clone()
+        } else {
+            format!("{old_rel_dir}/{child_seg}")
+        };
+        let child_new_rel = if parent_rel_dir.is_empty() {
+            child_seg
+        } else {
+            format!("{parent_rel_dir}/{child_seg}")
+        };
+        let src = root_path.join(&child_old_rel);
+        let dst = root_path.join(&child_new_rel);
+        if src.exists() && normalize_path_key(&src) != normalize_path_key(&dst) {
+            if dst.exists() && dir_entry_count(&dst) > 0 {
+                return Err(MiaoError::IoPermission(format!(
+                    "上级目录已存在非空同名目录「{}」，请先重命名后再解散",
+                    child.name
+                )));
+            }
+            child_dir_moves.push((child_old_rel, child_new_rel, src, dst));
+        }
+    }
+
+    // 2) 查找物理文件直接位于待解散目录中的受管素材
+    let resident_assets: Vec<(String, String, PathBuf)> = conn
+        .prepare(
+            "SELECT id, file_name, rel_path FROM assets WHERE root_id = ?1 AND is_offline = 0",
+        )?
+        .query_map([&root.id], |r| {
+            let rel: String = r.get(2)?;
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                join_root_rel_path(&root.root_path, &rel),
+            ))
+        })?
+        .flatten()
+        .filter(|(_, _, abs)| abs.is_file() && same_parent_dir(abs, &old_disk))
+        .collect();
+
+    // 3) 先执行子目录上移与受管文件上移（任一步失败立即回滚已移动项）
+    let mut moved_dirs_done: Vec<(String, String, PathBuf, PathBuf)> = Vec::new();
+    for (old_r, new_r, src, dst) in child_dir_moves {
+        if dst.exists() && dir_entry_count(&dst) == 0 {
+            let _ = remove_dir_if_empty_suppressed(&dst);
+        }
+        crate::watcher::suppress_tree(&src);
+        crate::watcher::suppress_tree(&dst);
+        if let Err(e) = fs::rename(&src, &dst) {
+            for (_, _, s, d) in moved_dirs_done.into_iter().rev() {
+                let _ = fs::rename(&d, &s);
+            }
+            return Err(MiaoError::IoPermission(format!(
+                "上移子目录 {} 失败: {e}",
+                src.display()
+            )));
+        }
+        moved_dirs_done.push((old_r, new_r, src, dst));
+    }
+
+    struct MovedFile {
+        aid: String,
+        old_abs: PathBuf,
+        new_abs: PathBuf,
+        new_rel: String,
+        new_name: String,
+    }
+    let mut moved_files_done: Vec<MovedFile> = Vec::new();
+    for (aid, fname, old_abs) in resident_assets {
+        match move_file_to_dir(&old_abs, &parent_disk, &fname) {
+            Ok(new_abs) => {
+                let new_rel = rel_path_from_root(&root_path, &new_abs);
+                let new_name = file_name_or(&new_abs, &fname);
+                moved_files_done.push(MovedFile { aid, old_abs, new_abs, new_rel, new_name });
+            }
+            Err(e) => {
+                for mf in moved_files_done.into_iter().rev() {
+                    if mf.new_abs != mf.old_abs && mf.new_abs.exists() && !mf.old_abs.exists() {
+                        let _ = fs::rename(&mf.new_abs, &mf.old_abs);
+                    }
+                }
+                for (_, _, s, d) in moved_dirs_done.into_iter().rev() {
+                    let _ = fs::rename(&d, &s);
+                }
+                return Err(e);
+            }
+        }
+    }
+
+    // 4) 单事务提交 DB 解散 + 路径改写，失败则回滚全部磁盘操作
+    let ts = now_ms();
+    let mut out_opt: Option<folders::DissolveFolderResult> = None;
+    run_tx_or_compensate(
+        conn,
+        |tx| {
+            let res = folders::dissolve_in_tx(tx, folder_id)?;
+            for (old_r, new_r, _, _) in &moved_dirs_done {
+                rewrite_subtree_rel_paths_in_tx(tx, &root.id, old_r, new_r, ts)?;
+            }
+            if !moved_files_done.is_empty() {
+                let mut upd = tx.prepare_cached(
+                    "UPDATE assets SET rel_path = ?2, file_name = ?3, updated_at = ?4 WHERE id = ?1",
+                )?;
+                let mut changed_ids = Vec::with_capacity(moved_files_done.len());
+                for mf in &moved_files_done {
+                    upd.execute(params![mf.aid, mf.new_rel, mf.new_name, ts])?;
+                    changed_ids.push(mf.aid.clone());
+                }
+                fts::refresh_for_assets(tx, &changed_ids)?;
+            }
+            out_opt = Some(res);
+            Ok(())
+        },
+        || {
+            for mf in moved_files_done.iter().rev() {
+                if mf.new_abs != mf.old_abs && mf.new_abs.exists() && !mf.old_abs.exists() {
+                    let _ = fs::rename(&mf.new_abs, &mf.old_abs);
+                }
+            }
+            for (_, _, s, d) in moved_dirs_done.iter().rev() {
+                let _ = fs::rename(d, s);
+            }
+        },
+    )?;
+
+    let mut res = out_opt.expect("dissolve result set");
+    // 5) 仅当原磁盘目录彻底为空时删除，绝不破坏用户残留的非受管私有文件
+    if old_disk.is_dir() && normalize_path_key(&old_disk) != normalize_path_key(&root_path) {
+        if !remove_dir_if_empty_suppressed(&old_disk) {
+            res.preserved_unmanaged_files = dir_entry_count(&old_disk);
+        }
+    }
+    Ok(res)
+}
+
+/// 索引库感知的「删除文件夹（删除素材）」预检：额外统计物理驻留在此目录树但被其他文件夹引用的共享素材。
+pub fn plan_folder_delete_synced(
+    conn: &Connection,
+    db_path: &Path,
+    folder_id: &str,
+) -> MiaoResult<folders::FolderDeleteAssetsPlan> {
+    let mut plan = folders::plan_delete_with_assets(conn, folder_id)?;
+    let Some(root) = primary_indexed_root(conn, db_path)? else {
+        return Ok(plan);
+    };
+    let folder = folders::get(conn, folder_id)?
+        .ok_or_else(|| MiaoError::AssetNotFound(format!("文件夹 {folder_id} 不存在")))?;
+    let (lower, upper) = folders::path_range(&folder.path);
+    let top_disk = folder_disk_dir(conn, Path::new(&root.root_path), Some(folder_id))?;
+    let top_key = normalize_path_key(&top_disk);
+    let top_prefix = format!("{top_key}/");
+
+    let shared_rows: Vec<(String, String, String)> = conn
+        .prepare(
+            "SELECT DISTINCT a.id, r.root_path, a.rel_path
+             FROM asset_folders af
+             JOIN folders f ON f.id = af.folder_id
+             JOIN assets a ON a.id = af.asset_id
+             JOIN library_roots r ON r.id = a.root_id
+             WHERE f.path >= ?1 AND f.path < ?2 AND a.is_trashed = 0 AND a.is_offline = 0
+               AND EXISTS (
+                   SELECT 1 FROM asset_folders af2
+                   JOIN folders f2 ON f2.id = af2.folder_id
+                   WHERE af2.asset_id = af.asset_id
+                     AND NOT (f2.path >= ?1 AND f2.path < ?2)
+               )",
+        )?
+        .query_map(params![lower, upper], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    for (aid, rp, rel) in shared_rows {
+        let abs = join_root_rel_path(&rp, &rel);
+        let key = normalize_path_key(&abs);
+        if !key.starts_with(&top_prefix) {
+            continue;
+        }
+        plan.shared_relocate_count += 1;
+        if plan.default_relocate_target.is_empty() {
+            if let Ok(target_name) = conn.query_row(
+                "SELECT f2.name FROM asset_folders af2
+                 JOIN folders f2 ON f2.id = af2.folder_id
+                 WHERE af2.asset_id = ?1 AND NOT (f2.path >= ?2 AND f2.path < ?3)
+                 ORDER BY af2.added_at ASC LIMIT 1",
+                params![aid, lower, upper],
+                |r| r.get::<_, String>(0),
+            ) {
+                plan.default_relocate_target = target_name;
+            }
+        }
+    }
+    Ok(plan)
+}
+
+/// 索引库感知的「删除文件夹（删除素材）」执行：
+/// 1. 先将物理驻留在本目录树内但被其他文件夹引用的共享素材迁移至其外部引用文件夹；
+/// 2. 执行独占素材与文件夹删库（NAS 独占原图原子移入 `.miaopic-sync/.trash/`）；
+/// 3. 自底向上安全删除空磁盘目录（绝不误删非受管私有文件），并将仍待清理的空目录返回给 Qt 在 `moveToTrash` 后补删。
+pub fn delete_folder_with_assets_synced(
+    conn: &mut Connection,
+    db_path: &Path,
+    folder_id: &str,
+) -> MiaoResult<folders::DeleteFolderWithAssetsResult> {
+    let Some(root) = primary_indexed_root(conn, db_path)? else {
+        return folders::delete_with_exclusive_assets(conn, folder_id);
+    };
+    let folder = folders::get(conn, folder_id)?
+        .ok_or_else(|| MiaoError::AssetNotFound(format!("文件夹 {folder_id} 不存在")))?;
+    let root_path = PathBuf::from(&root.root_path);
+    let (lower, upper) = folders::path_range(&folder.path);
+
+    // 收集子树所有磁盘目录（按路径深度降序，便于自底向上清理空目录）
+    let mut subtree_dirs: Vec<PathBuf> = folders::descendants(conn, folder_id)?
+        .into_iter()
+        .filter_map(|f| folder_disk_dir(conn, &root_path, Some(&f.id)).ok())
+        .collect();
+    subtree_dirs.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
+
+    let top_disk = folder_disk_dir(conn, &root_path, Some(folder_id))?;
+    let top_key = normalize_path_key(&top_disk);
+    let top_prefix = format!("{top_key}/");
+
+    // 1) 找出物理驻留在待删子树内、且同时被外部文件夹引用的共享素材，先行物理迁移
+    let shared_candidates: Vec<(String, String, PathBuf, String)> = conn
+        .prepare(
+            "SELECT DISTINCT a.id, a.file_name, r.root_path, a.rel_path,
+                    (SELECT f2.id FROM asset_folders af2
+                     JOIN folders f2 ON f2.id = af2.folder_id
+                     WHERE af2.asset_id = a.id AND NOT (f2.path >= ?1 AND f2.path < ?2)
+                     ORDER BY af2.added_at ASC LIMIT 1) AS ext_fid
+             FROM asset_folders af
+             JOIN folders f ON f.id = af.folder_id
+             JOIN assets a ON a.id = af.asset_id
+             JOIN library_roots r ON r.id = a.root_id
+             WHERE f.path >= ?1 AND f.path < ?2 AND a.is_trashed = 0 AND a.is_offline = 0",
+        )?
+        .query_map(params![lower, upper], |r| {
+            let ext_fid: Option<String> = r.get(4)?;
+            let (rp, rel): (String, String) = (r.get(2)?, r.get(3)?);
+            Ok(ext_fid.map(|fid| {
+                (
+                    r.get::<_, String>(0).unwrap_or_default(),
+                    r.get::<_, String>(1).unwrap_or_default(),
+                    join_root_rel_path(&rp, &rel),
+                    fid,
+                )
+            }))
+        })?
+        .flatten()
+        .flatten()
+        .filter(|(_, _, abs, _)| abs.is_file() && normalize_path_key(abs).starts_with(&top_prefix))
+        .collect();
+
+    struct RelocatedShared {
+        aid: String,
+        old_abs: PathBuf,
+        new_abs: PathBuf,
+        new_rel: String,
+        new_name: String,
+    }
+    let mut relocated: Vec<RelocatedShared> = Vec::new();
+    for (aid, fname, old_abs, dest_fid) in shared_candidates {
+        let dest_dir = folder_disk_dir(conn, &root_path, Some(&dest_fid))?;
+        match move_file_to_dir(&old_abs, &dest_dir, &fname) {
+            Ok(new_abs) => {
+                let new_rel = rel_path_from_root(&root_path, &new_abs);
+                let new_name = file_name_or(&new_abs, &fname);
+                relocated.push(RelocatedShared { aid, old_abs, new_abs, new_rel, new_name });
+            }
+            Err(e) => {
+                for r in relocated.into_iter().rev() {
+                    if r.new_abs != r.old_abs && r.new_abs.exists() && !r.old_abs.exists() {
+                        let _ = fs::rename(&r.new_abs, &r.old_abs);
+                    }
+                }
+                return Err(e);
+            }
+        }
+    }
+    if !relocated.is_empty() {
+        let ts = now_ms();
+        run_tx_or_compensate(
+            conn,
+            |tx| {
+                let mut upd = tx.prepare_cached(
+                    "UPDATE assets SET rel_path = ?2, file_name = ?3, updated_at = ?4 WHERE id = ?1",
+                )?;
+                let mut ids = Vec::with_capacity(relocated.len());
+                for r in &relocated {
+                    upd.execute(params![r.aid, r.new_rel, r.new_name, ts])?;
+                    ids.push(r.aid.clone());
+                }
+                fts::refresh_for_assets(tx, &ids)
+            },
+            || {
+                for r in relocated.iter().rev() {
+                    if r.new_abs != r.old_abs && r.new_abs.exists() && !r.old_abs.exists() {
+                        let _ = fs::rename(&r.new_abs, &r.old_abs);
+                    }
+                }
+            },
+        )?;
+    }
+
+    // 2) 长时抑制待删子树，覆盖后续 Qt `QFile::moveToTrash` 与空目录清理，避免回声事件
+    crate::watcher::suppress_tree_for(&top_disk, std::time::Duration::from_secs(5));
+
+    let mut out = folders::delete_with_exclusive_assets(conn, folder_id)?;
+    out.relocated_shared_assets = relocated.len();
+
+    // 3) 自底向上清理已空目录；若 Qt 仍需对本地独占文件执行 moveToTrash，则把目录列表交由 Qt 清理完原图后补删
+    let mut remaining_dirs = Vec::new();
+    for dir in subtree_dirs {
+        if normalize_path_key(&dir) == normalize_path_key(&root_path) {
+            continue;
+        }
+        if dir.is_dir() && !remove_dir_if_empty_suppressed(&dir) {
+            remaining_dirs.push(dir.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    if out.deleted_exclusive_paths.is_empty() && top_disk.is_dir() {
+        out.preserved_unmanaged_files = dir_entry_count(&top_disk);
+    }
+    out.cleanup_dirs = remaining_dirs;
+    Ok(out)
 }
 
 /// 一次性将全库文件夹树解析为 `folder_id -> 规范化真实磁盘目录键` 缓存表，消除 `plan_indexed_*` 内递归 N+1 SQL。
@@ -530,39 +1212,64 @@ fn physical_folder<'a>(
         .find(|f| folder_dir_keys.get(&f.id).is_some_and(|k| k == &parent_key))
 }
 
-/// 预检索引素材库「添加到文件夹」是否会形成一图多文件夹（需要弹窗询问）。
+/// 预检索引素材库「添加到文件夹」是否需要询问（覆盖从「未分类」或单/多文件夹归入的 3 选 1 策略）。
 pub fn plan_indexed_assign(
     conn: &Connection,
     db_path: &Path,
     asset_ids: &[String],
     target_folder_ids: &[String],
 ) -> MiaoResult<IndexedAssignPlan> {
-    if primary_indexed_root(conn, db_path)?.is_none() {
+    let Some(root) = primary_indexed_root(conn, db_path)? else {
         return Ok(IndexedAssignPlan::default());
-    }
-    let mut plan = IndexedAssignPlan { is_indexed_library: true, ..Default::default() };
+    };
+    let mut plan = IndexedAssignPlan {
+        is_indexed_library: true,
+        can_move: target_folder_ids.len() == 1,
+        ..Default::default()
+    };
     if asset_ids.is_empty() || target_folder_ids.is_empty() {
         return Ok(plan);
     }
 
+    let root_path = Path::new(&root.root_path);
     let target_set: HashSet<&str> = target_folder_ids.iter().map(String::as_str).collect();
+    let mut single_target_dir_key: Option<String> = None;
     for fid in target_folder_ids {
         if let Some(f) = folders::get(conn, fid)? {
             plan.target_folder_names.push(f.name);
+        }
+    }
+    if target_folder_ids.len() == 1 {
+        if let Ok(dir) = folder_disk_dir(conn, root_path, Some(&target_folder_ids[0])) {
+            single_target_dir_key = Some(normalize_path_key(&dir));
         }
     }
 
     let loaded = batch_load_asset_locations_and_folders(conn, asset_ids)?;
     for aid in asset_ids {
         let Some(loc) = loaded.get(aid) else { continue };
-        let has_new_target = target_folder_ids.iter().any(|tf| !loc.folders.iter().any(|f| &f.id == tf));
+        let has_new_target =
+            target_folder_ids.iter().any(|tf| !loc.folders.iter().any(|f| &f.id == tf));
         if !has_new_target {
             continue;
         }
-        // 已归属其他文件夹，或者目标本身包含 >= 2 个文件夹，则将形成一图多文件夹
+        let already_in_target_dir = single_target_dir_key.as_deref().is_some_and(|tk| {
+            loc.abs_path
+                .parent()
+                .is_some_and(|p| normalize_path_key(p) == tk)
+        });
+        if already_in_target_dir && target_folder_ids.len() == 1 {
+            continue;
+        }
         let has_other = loc.folders.iter().any(|f| !target_set.contains(f.id.as_str()));
-        if has_other || target_folder_ids.len() > 1 {
+        let is_uncategorized = loc.folders.is_empty();
+        if has_other || target_folder_ids.len() > 1 || is_uncategorized {
             plan.conflict_count += 1;
+            if is_uncategorized {
+                plan.uncategorized_count += 1;
+            } else {
+                plan.multi_folder_count += 1;
+            }
             if plan.sample_file_name.is_empty() {
                 plan.sample_file_name = loc.file_name.clone();
             }
@@ -818,6 +1525,21 @@ pub fn plan_indexed_delete(
     asset_ids: &[String],
     context_folder_id: Option<&str>,
 ) -> MiaoResult<IndexedDeletePlan> {
+    let ctx_slice: Vec<String> = context_folder_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| vec![s.to_string()])
+        .unwrap_or_default();
+    plan_indexed_delete_multi(conn, db_path, asset_ids, &ctx_slice)
+}
+
+/// 多文件夹上下文版删除/移出预检（支持 `remove` 同时传入多个 `folderIds`，杜绝单文件夹绕过漏洞）。
+pub fn plan_indexed_delete_multi(
+    conn: &Connection,
+    db_path: &Path,
+    asset_ids: &[String],
+    context_folder_ids: &[String],
+) -> MiaoResult<IndexedDeletePlan> {
     let Some(root) = primary_indexed_root(conn, db_path)? else {
         return Ok(IndexedDeletePlan::default());
     };
@@ -826,7 +1548,12 @@ pub fn plan_indexed_delete(
         return Ok(plan);
     }
 
-    let ctx_fid = context_folder_id.filter(|s| !s.is_empty());
+    let ctx_set: HashSet<&str> = context_folder_ids
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
     let folder_dir_keys = build_folder_dir_key_map(conn, Path::new(&root.root_path))?;
     let loaded = batch_load_asset_locations_and_folders(conn, asset_ids)?;
     let mut seen_candidates = HashSet::new();
@@ -838,12 +1565,15 @@ pub fn plan_indexed_delete(
         let Some(real_folder) = physical_folder(&loc.abs_path, &loc.folders, &folder_dir_keys) else {
             continue;
         };
-        // 仅当删除的是真实路径所在的文件夹时才需询问迁移；普通引用文件夹直接解除引用即可
-        if ctx_fid.is_some_and(|cf| cf != real_folder.id) {
+        // 仅当删除/移出目标命中真实路径所在文件夹时才需询问迁移；普通引用文件夹直接解除引用即可
+        if !ctx_set.is_empty() && !ctx_set.contains(real_folder.id.as_str()) {
             continue;
         }
-        let others: Vec<&CandidateFolder> =
-            loc.folders.iter().filter(|f| f.id != real_folder.id).collect();
+        let others: Vec<&CandidateFolder> = loc
+            .folders
+            .iter()
+            .filter(|f| f.id != real_folder.id && !ctx_set.contains(f.id.as_str()))
+            .collect();
         if others.is_empty() {
             continue;
         }
@@ -1028,34 +1758,70 @@ pub fn relocate_and_detach_assets_pooled(
     Ok(moved_items.len())
 }
 
-/// 连接池版本：短 RO 检查索引根与目标文件夹 → 彻底释放池锁执行目录扫描与 64 KB 流式哈希 → 短 RO 批量核对重复。
+/// 连接池版本：短 RO 拉取已有 `file_size` 候选集 → 锁外仅对体积命中的文件流式哈希（无 200 条截断）→ 短 RO 批量核对重复。
 pub fn check_indexed_import_dups_pooled(
     db_path: &Path,
     paths: &[String],
     target_folder_id: Option<&str>,
 ) -> MiaoResult<IndexedImportDupPlan> {
-    let Some(target_fid) = target_folder_id.filter(|s| !s.is_empty()) else {
-        return Ok(IndexedImportDupPlan::default());
-    };
-    let Some((root_id, target_name)) = super::pool::with_ro(db_path, |db| {
-        let Some(idx_root) = primary_indexed_root(db.conn(), db_path)? else {
-            return Ok(None);
-        };
-        let target_name = folders::get(db.conn(), target_fid)?
-            .map(|f| f.name)
-            .unwrap_or_else(|| idx_root.name.clone());
-        Ok(Some((idx_root.id, target_name)))
-    })?
+    let target_fid = target_folder_id.map(str::trim).filter(|s| !s.is_empty());
+    let Some((root_id, root_path, target_dir, target_name, known_sizes)) =
+        super::pool::with_ro(db_path, |db| {
+            let conn = db.conn();
+            let Some(idx_root) = primary_indexed_root(conn, db_path)? else {
+                return Ok(None);
+            };
+            let rp = PathBuf::from(&idx_root.root_path);
+            let tdir = folder_disk_dir(conn, &rp, target_fid)?;
+            let target_name = target_fid
+                .and_then(|fid| folders::get(conn, fid).ok().flatten())
+                .map(|f| f.name)
+                .unwrap_or_else(|| idx_root.name.clone());
+            let mut sizes = HashSet::new();
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT file_size FROM assets
+                 WHERE root_id = ?1 AND is_trashed = 0 AND file_size > 0",
+            )?;
+            for row in stmt.query_map([&idx_root.id], |r| r.get::<_, i64>(0))? {
+                if let Ok(sz) = row {
+                    if sz > 0 {
+                        sizes.insert(sz as u64);
+                    }
+                }
+            }
+            Ok(Some((idx_root.id, rp, tdir, target_name, sizes)))
+        })?
     else {
         return Ok(IndexedImportDupPlan::default());
     };
 
-    // 锁外遍历待导入目录并以 64 KB 缓冲流式计算 BLAKE3（零整文件读入、零 DB 锁占用）
+    if known_sizes.is_empty() {
+        return Ok(IndexedImportDupPlan {
+            needs_confirm: false,
+            duplicate_count: 0,
+            sample_file_name: String::new(),
+            target_folder_name: target_name,
+        });
+    }
+
+    // 锁外遍历全部待导入文件：先用 O(1) 体积预筛，仅对体积命中的候选计算 64 KB 流式 BLAKE3
     let Ok(plan) = crate::import::plan_import(paths) else {
         return Ok(IndexedImportDupPlan::default());
     };
+    let root_key = normalize_path_key(&root_path);
+    let root_prefix = format!("{root_key}/");
     let mut hashed_files: Vec<(String, String)> = Vec::new();
-    for f in plan.files.iter().take(200) {
+    for f in &plan.files {
+        if f.size == 0 || !known_sizes.contains(&f.size) {
+            continue;
+        }
+        // 已位于本索引库根目录内的文件且未指定外部复制到其他目标目录时走原位索引，不视作跨目录重复
+        let f_key = normalize_path_key(&f.path);
+        if f_key.starts_with(&root_prefix)
+            && (target_fid.is_none() || same_parent_dir(&f.path, &target_dir))
+        {
+            continue;
+        }
         let Ok((hash, file_size, _)) = crate::media::cache::content_hash_file(&f.path, 0) else {
             continue;
         };
@@ -1086,13 +1852,17 @@ pub fn check_indexed_import_dups_pooled(
             else {
                 continue;
             };
-            let already_in_target: bool = conn
-                .prepare_cached(
-                    "SELECT COUNT(*) FROM asset_folders WHERE asset_id = ?1 AND folder_id = ?2",
-                )?
-                .query_row(params![aid, target_fid], |r| r.get::<_, i64>(0))
-                .unwrap_or(0)
-                > 0;
+            let already_in_target: bool = match target_fid {
+                Some(tf) => {
+                    conn.prepare_cached(
+                        "SELECT COUNT(*) FROM asset_folders WHERE asset_id = ?1 AND folder_id = ?2",
+                    )?
+                    .query_row(params![aid, tf], |r| r.get::<_, i64>(0))
+                    .unwrap_or(0)
+                        > 0
+                }
+                None => false,
+            };
             if !already_in_target {
                 dup_count += 1;
                 if sample_name.is_empty() {
@@ -1237,3 +2007,7 @@ mod tests {
         session.close().unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "indexed_phase2_tests.rs"]
+mod phase2_tests;

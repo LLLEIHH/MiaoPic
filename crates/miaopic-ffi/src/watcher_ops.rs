@@ -31,9 +31,11 @@ struct WatchChangedEventDto {
     added: usize,
     removed: usize,
     created: usize,
+    updated: usize,
     restored: usize,
     marked_offline: usize,
     applied: bool,
+    updated_asset_ids: Vec<String>,
     sample: Vec<String>,
 }
 
@@ -113,11 +115,20 @@ fn start_one_watcher(
             if shutting_down.load(Ordering::SeqCst) {
                 return;
             }
-            let (mut created, mut restored, mut marked_offline, mut applied) = (0, 0, 0, false);
+            let (mut created, mut updated, mut restored, mut marked_offline, mut applied) =
+                (0, 0, 0, 0, false);
+            let mut updated_asset_ids = Vec::new();
             if !sync_safety::is_read_only_for(&db_owned) && db_owned.exists() {
                 if let Ok(out) = apply_changes_pooled(&db_owned, &root_id_owned, &root_path_owned, &ev.changes) {
-                    (created, restored, marked_offline, applied) =
-                        (out.created, out.restored, out.marked_offline, out.changed());
+                    if !out.updated_asset_ids.is_empty() {
+                        crate::thumb::invalidate_assets_all_engines(&out.updated_asset_ids);
+                    }
+                    applied = out.changed();
+                    created = out.created;
+                    updated = out.updated;
+                    restored = out.restored;
+                    marked_offline = out.marked_offline;
+                    updated_asset_ids = out.updated_asset_ids;
                 }
             }
             if shutting_down.load(Ordering::SeqCst) {
@@ -129,9 +140,11 @@ fn start_one_watcher(
                     added: ev.added,
                     removed: ev.removed,
                     created,
+                    updated,
                     restored,
                     marked_offline,
                     applied,
+                    updated_asset_ids,
                     sample: ev.sample.clone(),
                 };
                 if let Ok(json) = serde_json::to_string(&dto) {

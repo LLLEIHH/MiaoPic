@@ -113,9 +113,10 @@ void SyncController::ensureIndexedRoot(const QString& nameHint) {
                 m_library->refreshSnapshot();
                 m_library->refreshOffline();
             }
-            showToast(libName.isEmpty() ? QStringLiteral("索引素材库已就绪")
-                                        : QStringLiteral("已创建索引素材库「%1」").arg(libName),
+            showToast(libName.isEmpty() ? QStringLiteral("索引素材库已就绪，正在扫描磁盘目录…")
+                                        : QStringLiteral("已创建索引素材库「%1」，正在扫描磁盘目录…").arg(libName),
                       QStringLiteral("ok"));
+            emit indexedRootInitialized(currentDbPath());
         },
         [this](const FfiCallResult& res) { failSync(res); },
         FfiAsync::cStrOrNull(nameHint.trimmed().toUtf8()));
