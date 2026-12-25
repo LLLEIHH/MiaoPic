@@ -75,7 +75,7 @@ MModal {
                 RowLayout {
                     anchors { fill: parent; leftMargin: 9; rightMargin: 9 }
                     spacing: 7
-                    MIcon { Layout.alignment: Qt.AlignVCenter; name: "folder-open"; size: 16; color: hsvPicker.pickedColor }
+                    MIcon { Layout.alignment: Qt.AlignVCenter; name: "folder-open"; size: 16; solidTint: hsvPicker.pickedHex; color: hsvPicker.pickedColor }
                     MText {
                         Layout.fillWidth: true; Layout.alignment: Qt.AlignVCenter
                         text: pickerModal.targetFolderName.length > 0 ? pickerModal.targetFolderName : "文件夹预览"

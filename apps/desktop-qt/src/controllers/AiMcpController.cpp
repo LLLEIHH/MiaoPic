@@ -100,6 +100,8 @@ void AiMcpController::initialize(EngineController* engineCtrl, LibraryController
                 [this]() { scheduleUiContextSync(true); });
         connect(m_shell, &AppShellController::accentPresetChanged, this,
                 [this]() { scheduleUiContextSync(true); });
+        connect(m_shell, &AppShellController::iconStyleChanged, this,
+                [this]() { scheduleUiContextSync(true); });
     }
 
     m_rustEventHandle.bind(this);
@@ -540,6 +542,7 @@ void AiMcpController::pushUiContextToRust(bool synchronous) {
         payload.insert(QStringLiteral("themeMode"), m_shell->themeMode());
         payload.insert(QStringLiteral("isDarkTheme"), m_shell->isDarkTheme());
         payload.insert(QStringLiteral("accentPreset"), m_shell->accentPreset());
+        payload.insert(QStringLiteral("iconStyle"), m_shell->iconStyle());
     }
 
     const QByteArray utf8 = JsonUtil::toCompact(payload);

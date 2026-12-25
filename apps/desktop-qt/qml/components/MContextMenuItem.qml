@@ -87,6 +87,7 @@ MenuItem {
             sourceComponent: MIcon {
                 name: itemDel.effectiveLeadingIconName
                 size: itemDel.leadingIconSize
+                opacity: itemDel.enabled ? 1.0 : 0.42
                 color: {
                     if (!itemDel.enabled) return Theme.textMuted
                     if (itemDel.danger) return Theme.statusError

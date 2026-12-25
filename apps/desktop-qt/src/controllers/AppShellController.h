@@ -43,6 +43,7 @@ class AppShellController : public QObject {
     Q_PROPERTY(bool hueExplorerOpen READ hueExplorerOpen WRITE setHueExplorerOpen NOTIFY hueExplorerOpenChanged)
     Q_PROPERTY(bool filterBarOpen READ filterBarOpen WRITE setFilterBarOpen NOTIFY filterBarOpenChanged)
     Q_PROPERTY(QString accentPreset READ accentPreset WRITE setAccentPreset NOTIFY accentPresetChanged)
+    Q_PROPERTY(QString iconStyle READ iconStyle WRITE setIconStyle NOTIFY iconStyleChanged)
     Q_PROPERTY(bool glassBlurEnabled READ glassBlurEnabled WRITE setGlassBlurEnabled NOTIFY glassBlurEnabledChanged)
     Q_PROPERTY(bool windowGlassActive READ windowGlassActive NOTIFY windowGlassActiveChanged)
     Q_PROPERTY(bool boardWindowGlassActive READ boardWindowGlassActive NOTIFY boardWindowGlassActiveChanged)
@@ -129,6 +130,7 @@ public:
     void setHueExplorerOpen(bool v) { PropUtil::setAndEmit(m_hueExplorerOpen, v, this, &AppShellController::hueExplorerOpenChanged); }
     void setFilterBarOpen(bool v) { PropUtil::setAndEmit(m_filterBarOpen, v, this, &AppShellController::filterBarOpenChanged); }
     void setAccentPreset(const QString& preset);
+    void setIconStyle(const QString& style);
     void setGlassBlurEnabled(bool v);
     void setGalleryFastScrolling(bool v) { PropUtil::setAndEmit(m_galleryFastScrolling, v, this, &AppShellController::galleryFastScrollingChanged); }
     void setShortcutRecording(bool v);
@@ -217,6 +219,7 @@ public:
     [[nodiscard]] bool hueExplorerOpen() const noexcept { return m_hueExplorerOpen; }
     [[nodiscard]] bool filterBarOpen() const noexcept { return m_filterBarOpen; }
     [[nodiscard]] QString accentPreset() const { return m_accentPreset; }
+    [[nodiscard]] QString iconStyle() const { return m_iconStyle; }
     [[nodiscard]] bool glassBlurEnabled() const noexcept { return m_glassBlurEnabled; }
     [[nodiscard]] bool windowGlassActive() const noexcept {
         return m_glassBlurEnabled && m_frameless.isBackdropBlurActive();
@@ -284,6 +287,7 @@ signals:
     void hueExplorerOpenChanged();
     void filterBarOpenChanged();
     void accentPresetChanged();
+    void iconStyleChanged();
     void glassBlurEnabledChanged();
     void windowGlassActiveChanged();
     void boardWindowGlassActiveChanged();
@@ -354,6 +358,7 @@ private:
     bool m_hueExplorerOpen = false;
     bool m_filterBarOpen = false;
     QString m_accentPreset = QStringLiteral("orange");
+    QString m_iconStyle = QStringLiteral("outline");
     bool m_glassBlurEnabled = true;
     bool m_galleryFastScrolling = false;
     QString m_lightboxDefaultBg = QStringLiteral("auto");

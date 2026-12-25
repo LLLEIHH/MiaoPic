@@ -7,11 +7,15 @@
 #include <QMouseEvent>
 #include <QPointingDevice>
 #include <QQmlApplicationEngine>
+#include <QQmlComponent>
 #include <QQuickItem>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QSet>
 #include <QTemporaryDir>
 #include <QTimer>
+
+#include <memory>
 
 #include "app/AppCoordinator.h"
 #include "platform/FontLoader.h"
@@ -107,7 +111,23 @@ int main(int argc, char* argv[]) {
         qmlPluginCtrl != &coordinator.plugin() || qmlAiMcpCtrl != &coordinator.aiMcp() ||
         qmlSyncCtrl != &coordinator.sync() || qmlAssetCtxCtrl != &coordinator.assetContext() ||
         qmlStudioCtrl != &coordinator.studio()) {
-        qCritical() << "[Smoke] QML singleton identity mismatch!";
+        qCritical() << "[Smoke] QML singleton identity mismatch!"
+                    << "shell=" << (qmlShellCtrl == &coordinator.appShell())
+                    << "eng=" << (qmlEngineCtrl == &coordinator.engine())
+                    << "engReady=" << (qmlEngineCtrl ? qmlEngineCtrl->ready() : false)
+                    << "engErr=" << (qmlEngineCtrl ? qmlEngineCtrl->lastErrorMessage() : QString())
+                    << "media=" << (qmlMediaCtrl == &coordinator.mediaLab())
+                    << "lib=" << (qmlLibraryCtrl == &coordinator.library())
+                    << "imp=" << (qmlImportCtrl == &coordinator.importCtrl())
+                    << "org=" << (qmlOrganizeCtrl == &coordinator.organize())
+                    << "srch=" << (qmlSearchCtrl == &coordinator.search())
+                    << "xfer=" << (qmlTransferCtrl == &coordinator.transfer())
+                    << "brd=" << (qmlBoardCtrl == &coordinator.board())
+                    << "plg=" << (qmlPluginCtrl == &coordinator.plugin())
+                    << "ai=" << (qmlAiMcpCtrl == &coordinator.aiMcp())
+                    << "sync=" << (qmlSyncCtrl == &coordinator.sync())
+                    << "ctx=" << (qmlAssetCtxCtrl == &coordinator.assetContext())
+                    << "stu=" << (qmlStudioCtrl == &coordinator.studio());
         return 5;
     }
 
@@ -350,6 +370,196 @@ int main(int argc, char* argv[]) {
                                                            .arg(tabId)
                                                            .arg(status);
                                                 prefsOk = false;
+                                            }
+                                            if (tabId == QStringLiteral("appearance") &&
+                                                loadedItem != nullptr) {
+                                                auto* iconSwitch = loadedItem->findChild<QQuickItem*>(
+                                                    QStringLiteral("iconStyleSwitch"));
+                                                if (iconSwitch == nullptr) {
+                                                    qWarning() << "[Smoke Prefs] iconStyleSwitch "
+                                                                  "missing in appearance tab";
+                                                    prefsOk = false;
+                                                }
+                                            }
+                                        }
+                                        // 校验全量 104 个实心彩色图标目录、实时风格切换与 Qt SVG 渲染就绪状态
+                                        if (prefsOk) {
+                                            QQmlComponent probeComp(qmlEngine(smokeWin));
+                                            probeComp.setData(
+                                                "import QtQuick\n"
+                                                "import MiaoPic\n"
+                                                "Item {\n"
+                                                "  id: probe\n"
+                                                "  width: 64; height: 32\n"
+                                                "  property int checkedCount: 0\n"
+                                                "  property int failedCount: 0\n"
+                                                "  property string firstFailure: ''\n"
+                                                "  property bool liveMultiColorReady: false\n"
+                                                "  property var lightSvgs: []\n"
+                                                "  property var darkSvgs: []\n"
+                                                "  property var iconNames: []\n"
+                                                "  MIcon { id: outlineIcon; objectName: 'probeOutlineIcon'; size: 24; styleOverride: 'outline'; name: 'all' }\n"
+                                                "  MIcon { id: solidIcon; objectName: 'probeSolidIcon'; x: 32; size: 24; styleOverride: 'solid-color'; name: 'all' }\n"
+                                                "  function verifyCatalog() {\n"
+                                                "    const names = SolidIconCatalog.allIconNames()\n"
+                                                "    iconNames = names\n"
+                                                "    checkedCount = names.length\n"
+                                                "    const lList = []\n"
+                                                "    const dList = []\n"
+                                                "    for (let i = 0; i < names.length; ++i) {\n"
+                                                "      const n = String(names[i])\n"
+                                                "      const outBody = outlineIcon.svgBody(n, '1.90')\n"
+                                                "      const lightBody = SolidIconCatalog.svgBody(n, false, '')\n"
+                                                "      const darkBody = SolidIconCatalog.svgBody(n, true, '')\n"
+                                                "      if (outBody.length === 0 || lightBody.length === 0 || darkBody.length === 0) {\n"
+                                                "        failedCount += 1\n"
+                                                "        if (firstFailure.length === 0) firstFailure = 'empty:' + n\n"
+                                                "        continue\n"
+                                                "      }\n"
+                                                "      lList.push(\"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>\" + lightBody + '</svg>')\n"
+                                                "      dList.push(\"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>\" + darkBody + '</svg>')\n"
+                                                "    }\n"
+                                                "    lightSvgs = lList\n"
+                                                "    darkSvgs = dList\n"
+                                                "    const tinted = SolidIconCatalog.svgBody('folder', false, '#8B5CF6')\n"
+                                                "    if (tinted.indexOf('#8B5CF6') < 0) {\n"
+                                                "      failedCount += 1\n"
+                                                "      if (firstFailure.length === 0) firstFailure = 'folder-tint'\n"
+                                                "    }\n"
+                                                "    liveMultiColorReady = solidIcon.renderingSolidColor\n"
+                                                "  }\n"
+                                                "}\n",
+                                                QUrl());
+                                            if (probeComp.isError()) {
+                                                qWarning().noquote()
+                                                    << "[Smoke Icons] probe compile error:"
+                                                    << probeComp.errorString();
+                                                prefsOk = false;
+                                            } else {
+                                                std::unique_ptr<QObject> probeObj(probeComp.create());
+                                                auto* probeItem = qobject_cast<QQuickItem*>(probeObj.get());
+                                                if (!probeItem) {
+                                                    prefsOk = false;
+                                                } else {
+                                                    probeItem->setParentItem(smokeWin->contentItem());
+                                                    QCoreApplication::processEvents();
+                                                    QMetaObject::invokeMethod(probeObj.get(),
+                                                                              "verifyCatalog");
+                                                    QCoreApplication::processEvents();
+                                                    auto* outlineIcon = probeItem->findChild<QQuickItem*>(
+                                                        QStringLiteral("probeOutlineIcon"));
+                                                    auto* solidIcon = probeItem->findChild<QQuickItem*>(
+                                                        QStringLiteral("probeSolidIcon"));
+                                                    auto* outlineImg = outlineIcon
+                                                        ? outlineIcon->findChild<QQuickItem*>(
+                                                              QStringLiteral("iconMaskImage"))
+                                                        : nullptr;
+                                                    auto* solidImg = solidIcon
+                                                        ? solidIcon->findChild<QQuickItem*>(
+                                                              QStringLiteral("iconMaskImage"))
+                                                        : nullptr;
+                                                    // Image.Ready == 1
+                                                    int outlineStatus = outlineImg ? outlineImg->property("status").toInt() : -1;
+                                                    int solidStatus = solidImg ? solidImg->property("status").toInt() : -1;
+                                                    for (int waitIter = 0; waitIter < 20 && (outlineStatus == 2 || solidStatus == 2); ++waitIter) {
+                                                        QCoreApplication::processEvents();
+                                                        outlineStatus = outlineImg ? outlineImg->property("status").toInt() : -1;
+                                                        solidStatus = solidImg ? solidImg->property("status").toInt() : -1;
+                                                    }
+                                                    const int checked =
+                                                        probeObj->property("checkedCount").toInt();
+                                                    int failed =
+                                                        probeObj->property("failedCount").toInt();
+                                                    QString firstFail =
+                                                        probeObj->property("firstFailure").toString();
+                                                    const bool solidReady =
+                                                        probeObj->property("liveMultiColorReady")
+                                                            .toBool();
+                                                    const QVariantList names =
+                                                        probeObj->property("iconNames").toList();
+                                                    const QVariantList lightSvgs =
+                                                        probeObj->property("lightSvgs").toList();
+                                                    const QVariantList darkSvgs =
+                                                        probeObj->property("darkSvgs").toList();
+                                                    int svgRenderOk = 0;
+                                                    int allChromaticColors = 0;
+                                                    for (int i = 0; i < lightSvgs.size() && i < darkSvgs.size(); ++i) {
+                                                        const QString iconName =
+                                                            i < names.size() ? names[i].toString() : QString::number(i);
+                                                        QImage lightImg;
+                                                        QImage darkImg;
+                                                        const bool okL = lightImg.loadFromData(
+                                                            lightSvgs[i].toString().toUtf8(), "SVG");
+                                                        const bool okD = darkImg.loadFromData(
+                                                            darkSvgs[i].toString().toUtf8(), "SVG");
+                                                        if (!okL || !okD || lightImg.isNull() || darkImg.isNull()) {
+                                                            ++failed;
+                                                            if (firstFail.isEmpty()) {
+                                                                firstFail = QStringLiteral("raster:") + iconName;
+                                                            }
+                                                            continue;
+                                                        }
+                                                        int opaquePx = 0;
+                                                        QSet<QRgb> chromaticBuckets;
+                                                        for (int y = 0; y < lightImg.height(); ++y) {
+                                                            for (int x = 0; x < lightImg.width(); ++x) {
+                                                                const QColor px = lightImg.pixelColor(x, y);
+                                                                if (px.alpha() > 40) {
+                                                                    ++opaquePx;
+                                                                    if (px.alpha() > 200 && px.saturation() > 60) {
+                                                                        chromaticBuckets.insert(qRgb(
+                                                                            px.red() / 32,
+                                                                            px.green() / 32,
+                                                                            px.blue() / 32));
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        if (opaquePx < 10) {
+                                                            ++failed;
+                                                            if (firstFail.isEmpty()) {
+                                                                firstFail = QStringLiteral("blank:") + iconName;
+                                                            }
+                                                            continue;
+                                                        }
+                                                        if (iconName == QStringLiteral("all")) {
+                                                            allChromaticColors = chromaticBuckets.size();
+                                                        }
+                                                        ++svgRenderOk;
+                                                    }
+                                                    qmlShellCtrl->setIconStyle(
+                                                        QStringLiteral("solid-color"));
+                                                    QCoreApplication::processEvents();
+                                                    const bool switchedOn =
+                                                        (qmlShellCtrl->iconStyle() ==
+                                                         QStringLiteral("solid-color"));
+                                                    qmlShellCtrl->setIconStyle(
+                                                        QStringLiteral("outline"));
+                                                    QCoreApplication::processEvents();
+                                                    const bool switchedOff =
+                                                        (qmlShellCtrl->iconStyle() ==
+                                                         QStringLiteral("outline"));
+                                                    qInfo().noquote()
+                                                        << QStringLiteral(
+                                                               "[Smoke Icons] total=%1 rendered=%2 failed=%3 "
+                                                               "firstFail='%4' solidReady=%5 imgStatus=%6/%7 "
+                                                               "chromaticColors=%8 toggle=%9/%10")
+                                                               .arg(checked)
+                                                               .arg(svgRenderOk)
+                                                               .arg(failed)
+                                                               .arg(firstFail)
+                                                               .arg(solidReady ? 1 : 0)
+                                                               .arg(outlineStatus)
+                                                               .arg(solidStatus)
+                                                               .arg(allChromaticColors)
+                                                               .arg(switchedOn ? 1 : 0)
+                                                               .arg(switchedOff ? 1 : 0);
+                                                    if (checked < 104 || svgRenderOk < 104 || failed > 0 ||
+                                                        !solidReady || outlineStatus != 1 || solidStatus != 1 ||
+                                                        allChromaticColors < 3 || !switchedOn || !switchedOff) {
+                                                        prefsOk = false;
+                                                    }
+                                                }
                                             }
                                         }
                                         smokeWin->setProperty("preferencesModalOpen", false);

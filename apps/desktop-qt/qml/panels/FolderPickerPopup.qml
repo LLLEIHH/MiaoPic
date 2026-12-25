@@ -452,6 +452,7 @@ Popup {
                                 name: "check"
                                 size: 12
                                 color: Theme.textOnAccent
+                                forceMonochrome: true
                             }
                         }
 
@@ -462,6 +463,7 @@ Popup {
                             Layout.preferredHeight: 16
                             name: (fRow.hasChildren && fRow.expanded) ? "folder-open" : "folder"
                             size: 16
+                            solidTint: fRow.folderColor
                             color: fRow.folderColor.length > 0
                                 ? fRow.folderColor
                                 : (fRow.checked ? Theme.accentText : Theme.textSecondary)

@@ -231,6 +231,12 @@ void AppShellController::setAccentPreset(const QString& preset) {
                                            QStringLiteral("orange")),
                  &AppShellController::accentPresetChanged);
 }
+void AppShellController::setIconStyle(const QString& style) {
+    setPersisted(m_iconStyle,
+                 PropUtil::normalizeChoice(style.trimmed().toLower(), {"solid-color"},
+                                           QStringLiteral("outline")),
+                 &AppShellController::iconStyleChanged);
+}
 void AppShellController::setGlassBlurEnabled(bool v) {
     if (m_glassBlurEnabled == v) return;
     m_glassBlurEnabled = v;
@@ -277,6 +283,7 @@ void AppShellController::resetUiDefaults() {
     m_suppressSave = true;
     setThemeMode(QStringLiteral("light"));
     setAccentPreset(QStringLiteral("orange"));
+    setIconStyle(QStringLiteral("outline"));
     setGlassBlurEnabled(true);
     setSidebarCollapsed(false);
     setSidebarWidth(kDefaultSidebarWidth);
@@ -874,6 +881,9 @@ void AppShellController::loadState() {
     m_activeViewMode = choice("activeViewMode", {"grid", "adaptive"}, "masonry");
     m_galleryColumns = iVal("galleryColumns", 5, kMinGalleryColumns, kMaxGalleryColumns);
     m_accentPreset = choice("accentPreset", {"cobalt", "emerald", "mono"}, "orange");
+    m_iconStyle = PropUtil::normalizeChoice(
+        obj.value(QStringLiteral("iconStyle")).toString().trimmed().toLower(), {"solid-color"},
+        QStringLiteral("outline"));
     m_glassBlurEnabled = bVal("glassBlurEnabled", true);
     m_lightboxDefaultBg = choice("lightboxDefaultBg", {"dark", "mid", "light", "checker"}, "auto");
     m_slideshowIntervalSec = iVal("slideshowIntervalSec", 3, 2, 30);
@@ -937,6 +947,7 @@ void AppShellController::saveState() const {
             {QStringLiteral("folderIconSize"), m_folderIconSize},
             {QStringLiteral("themeMode"), m_themeMode},
             {QStringLiteral("accentPreset"), m_accentPreset},
+            {QStringLiteral("iconStyle"), m_iconStyle},
             {QStringLiteral("glassBlurEnabled"), m_glassBlurEnabled},
             {QStringLiteral("lightboxDefaultBg"), m_lightboxDefaultBg},
             {QStringLiteral("slideshowIntervalSec"), m_slideshowIntervalSec},

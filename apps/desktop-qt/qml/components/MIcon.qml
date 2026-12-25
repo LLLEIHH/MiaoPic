@@ -13,6 +13,15 @@ Item {
     property string name: ""
     property int size: 16
     property color color: Theme.textSecondary
+    property bool forceMonochrome: false
+    property string styleOverride: ""
+    property string solidTint: ""
+    readonly property string effectiveStyle: iconRoot.styleOverride.length > 0 ? iconRoot.styleOverride : Theme.iconStyle
+    readonly property bool useSolidColor: !iconRoot.forceMonochrome && iconRoot.effectiveStyle === "solid-color"
+    readonly property string solidSvgBody: iconRoot.useSolidColor
+        ? SolidIconCatalog.svgBody(iconRoot.name, Theme.isDark, iconRoot.solidTint)
+        : ""
+    readonly property bool renderingSolidColor: iconRoot.useSolidColor && iconRoot.solidSvgBody.length > 0
     readonly property var hostWindow: iconRoot.Window.window
     // 优先取当前宿主窗口的真实 DPR，修复多屏混合缩放下独立白板窗/置顶预览窗图标发虚
     readonly property real effectiveDpr: (hostWindow && hostWindow.devicePixelRatio > 0.25)
@@ -368,6 +377,7 @@ Item {
     // 静态纯白 SVG 模板纹理（按图标名+笔划+物理像素尺寸全局复用 1 份缓存，0-FBO 像素对齐着色器实时上色）
     Image {
         id: maskImg
+        objectName: "iconMaskImage"
         x: 0
         y: 0
         width: 1
@@ -381,7 +391,9 @@ Item {
         sourceSize.width: iconRoot.physSize
         sourceSize.height: iconRoot.physSize
         source: {
-            const body = iconRoot.svgBody(iconRoot.name, iconRoot.opticalStrokeWidth)
+            const body = iconRoot.renderingSolidColor
+                ? iconRoot.solidSvgBody
+                : iconRoot.svgBody(iconRoot.name, iconRoot.opticalStrokeWidth)
             if (body.length === 0) return ""
             return "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>" + body + "</svg>"
         }
@@ -398,6 +410,8 @@ Item {
         property vector4d snapViewport: Qt.vector4d(iconRoot.vpHalfW, iconRoot.vpHalfH, 1.0, iconRoot.effectiveDpr)
         property vector4d crispParams: Qt.vector4d(1.38, iconRoot.stemBoost, 0.0, 0.0)
         vertexShader: "qrc:/qt/qml/MiaoPic/shaders/icon_tint.vert.qsb"
-        fragmentShader: "qrc:/qt/qml/MiaoPic/shaders/icon_tint.frag.qsb"
+        fragmentShader: iconRoot.renderingSolidColor
+            ? "qrc:/qt/qml/MiaoPic/shaders/icon_color.frag.qsb"
+            : "qrc:/qt/qml/MiaoPic/shaders/icon_tint.frag.qsb"
     }
 }

@@ -110,6 +110,10 @@ set_source_files_properties(qml/theme/ShortcutRegistry.qml PROPERTIES
     QT_RESOURCE_ALIAS ShortcutRegistry.qml
     QT_QML_SINGLETON_TYPE TRUE
 )
+set_source_files_properties(qml/theme/SolidIconCatalog.qml PROPERTIES
+    QT_RESOURCE_ALIAS SolidIconCatalog.qml
+    QT_QML_SINGLETON_TYPE TRUE
+)
 
 # 基础极简组件库（Monolith Glass）
 set(_qml_components
@@ -345,6 +349,7 @@ qt_add_qml_module(miaopic_controllers
         qml/Main.qml
         qml/theme/Theme.qml
         qml/theme/ShortcutRegistry.qml
+        qml/theme/SolidIconCatalog.qml
         ${_qml_components}
         ${_qml_panels}
         ${_qml_views}
@@ -369,6 +374,7 @@ qt_add_shaders(miaopic_controllers "miaopic_effect_shaders"
     FILES
         shaders/icon_tint.vert
         shaders/icon_tint.frag
+        shaders/icon_color.frag
         shaders/rounded_clip.frag
         shaders/folder_backplate.frag
         shaders/folder_glass_front.frag

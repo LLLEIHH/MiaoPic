@@ -22,6 +22,13 @@ ColumnLayout {
         { id: "mono",    label: "极简",   lightHex: "#18181D", darkHex: "#EAEAEF" }
     ]
 
+    readonly property var iconStyleCards: [
+        { id: "outline",     label: "描边纯色", hint: "极简线性 · 主题自适应" },
+        { id: "solid-color", label: "实心彩色", hint: "多色实心 · 语义分区" }
+    ]
+
+    readonly property var iconPreviewNames: ["all", "folder", "star", "board", "palette", "smart"]
+
     // 1. 可视化主题选择画廊（所见即所得，无需冗长描述）
     ColumnLayout {
         Layout.fillWidth: true
@@ -178,7 +185,7 @@ ColumnLayout {
                                 scale: tCard.active ? 1.0 : 0.6
                                 Behavior on opacity { NumberAnimation { duration: Theme.animFast } }
                                 Behavior on scale { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutBack } }
-                                MIcon { anchors.centerIn: parent; name: "check"; size: 11; color: Theme.textOnAccent }
+                                MIcon { anchors.centerIn: parent; name: "check"; size: 11; color: Theme.textOnAccent; forceMonochrome: true }
                             }
 
                             MouseArea {
@@ -262,7 +269,122 @@ ColumnLayout {
         }
     }
 
-    // 3. 侧边栏宽度
+    // 3. 图标风格（描边纯色 / 实心彩色即时切换 + 实景对比预览）
+    MSettingsRow {
+        title: "图标风格"
+        description: "实验性测试方向 · 可随时在描边纯色与实心彩色之间切换回退"
+
+        MOptionChipsRow {
+            objectName: "iconStyleSwitch"
+            model: [
+                { id: "outline",     label: "描边纯色" },
+                { id: "solid-color", label: "实心彩色" }
+            ]
+            currentValue: AppShellController.iconStyle
+            onSelected: (v) => { AppShellController.iconStyle = String(v) }
+        }
+
+        footer: RowLayout {
+            Layout.fillWidth: true
+            spacing: 10
+
+            Repeater {
+                model: appearanceTab.iconStyleCards
+                delegate: Rectangle {
+                    id: styleCard
+                    required property var modelData
+                    readonly property string styleId: String(styleCard.modelData.id)
+                    readonly property bool active: AppShellController.iconStyle === styleId
+
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 1
+                    implicitHeight: 74
+                    radius: Theme.radiusCard
+                    color: styleCard.active ? Theme.accentSoft : (styleMouse.containsMouse ? Theme.bgHover : Theme.bgChip)
+                    border.width: styleCard.active ? 1.5 : 1
+                    border.color: styleCard.active ? Theme.accent : (styleMouse.containsMouse ? Theme.borderStrong : Theme.borderSubtle)
+                    scale: styleMouse.pressed ? 0.98 : 1.0
+                    Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+                    Behavior on border.color { ColorAnimation { duration: Theme.animFast } }
+                    Behavior on scale { NumberAnimation { duration: Theme.animInstant; easing.type: Easing.OutCubic } }
+
+                    ColumnLayout {
+                        anchors { fill: parent; leftMargin: 12; rightMargin: 12; topMargin: 10; bottomMargin: 10 }
+                        spacing: 8
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+
+                            MText {
+                                text: String(styleCard.modelData.label)
+                                color: styleCard.active ? Theme.accentText : Theme.textPrimary
+                                fontSize: Theme.fontSizeXs
+                                fontWeight: Theme.weightEmphasis
+                            }
+                            MText {
+                                Layout.fillWidth: true
+                                text: String(styleCard.modelData.hint)
+                                color: Theme.textMuted
+                                fontSize: Theme.fontSizeXs
+                                elideRight: true
+                            }
+                            Rectangle {
+                                width: 16; height: 16; radius: 8
+                                color: Theme.accent
+                                opacity: styleCard.active ? 1.0 : 0.0
+                                scale: styleCard.active ? 1.0 : 0.6
+                                Behavior on opacity { NumberAnimation { duration: Theme.animFast } }
+                                Behavior on scale { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutBack } }
+                                MIcon { anchors.centerIn: parent; name: "check"; size: 10; color: Theme.textOnAccent; forceMonochrome: true }
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 0
+
+                            Repeater {
+                                model: appearanceTab.iconPreviewNames
+                                delegate: Item {
+                                    id: prevSlot
+                                    required property string modelData
+                                    Layout.fillWidth: true
+                                    implicitHeight: 24
+
+                                    Rectangle {
+                                        anchors.centerIn: parent
+                                        width: 24; height: 24; radius: 7
+                                        color: Theme.isDark ? "#18FFFFFF" : "#A6FFFFFF"
+                                        border.width: 1
+                                        border.color: Theme.borderSubtle
+
+                                        MIcon {
+                                            anchors.centerIn: parent
+                                            name: prevSlot.modelData
+                                            size: 15
+                                            styleOverride: styleCard.styleId
+                                            color: Theme.textPrimary
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    MouseArea {
+                        id: styleMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: { AppShellController.iconStyle = styleCard.styleId }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. 侧边栏宽度
     MSettingsRow {
         title: "侧边栏宽度"
         MOptionChipsRow {

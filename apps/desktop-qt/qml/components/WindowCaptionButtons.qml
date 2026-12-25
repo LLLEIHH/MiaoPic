@@ -47,6 +47,7 @@ Row {
             name: capBtn.iconName
             size: capRow.iconSize
             color: capBtn.isHot ? (capBtn.danger ? "#FFFFFF" : Theme.textPrimary) : Theme.textSecondary
+            forceMonochrome: capBtn.isHot && capBtn.danger
         }
         MouseArea {
             id: capMouse

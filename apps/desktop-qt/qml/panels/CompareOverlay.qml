@@ -384,7 +384,7 @@ Item {
                     Rectangle {
                         anchors.centerIn: parent; width: 26; height: 26; radius: 13
                         color: Theme.accent; border.width: 2; border.color: "#FFFFFF"
-                        MIcon { anchors.centerIn: parent; name: "swap"; size: 14; color: "#FFFFFF" }
+                        MIcon { anchors.centerIn: parent; name: "swap"; size: 14; color: "#FFFFFF"; forceMonochrome: true }
                     }
                     MouseArea {
                         anchors.fill: parent

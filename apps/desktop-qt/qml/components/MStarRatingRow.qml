@@ -63,6 +63,7 @@ RowLayout {
                     anchors.centerIn: parent
                     name: starBtn.filledVisual ? "star-filled" : "star"
                     size: starsRoot.iconSize
+                    forceMonochrome: !starBtn.filledVisual
                     color: starBtn.previewLit
                         ? Theme.accentHover
                         : (starBtn.lit ? Theme.starActive : Theme.textMuted)

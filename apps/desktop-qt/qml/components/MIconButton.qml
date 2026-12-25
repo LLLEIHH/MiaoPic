@@ -74,6 +74,7 @@ Button {
             name: control.resolvedSvgName
             size: control.iconSize
             color: control.resolvedColor
+            forceMonochrome: control.danger && control.hovered
         }
 
         MText {

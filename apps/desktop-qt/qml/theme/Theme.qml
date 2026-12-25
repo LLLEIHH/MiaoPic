@@ -96,6 +96,8 @@ QtObject {
 
     // ═══════════════════════ 5. 主题强调色系统（4 档预设，明暗双态光学平衡） ═══════════════════════
     readonly property string accentPreset:    AppShellController.accentPreset
+    readonly property string iconStyle:       AppShellController.iconStyle
+    readonly property bool solidColorIcons:   iconStyle === "solid-color"
     readonly property color accent: {
         if (accentPreset === "cobalt")  return isDark ? "#4C8DFF" : "#2563EB"
         if (accentPreset === "emerald") return isDark ? "#22C993" : "#059669"

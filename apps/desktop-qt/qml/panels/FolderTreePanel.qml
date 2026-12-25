@@ -581,6 +581,7 @@ ColumnLayout {
                     MIcon {
                         Layout.alignment: Qt.AlignVCenter; Layout.preferredWidth: 15; Layout.preferredHeight: 15
                         name: fRow.expanded ? "folder-open" : "folder"; size: 15
+                        solidTint: fRow.folderColor
                         color: fRow.folderColor.length > 0 ? fRow.folderColor : ((fRow.active || fRow.isEditingRow) ? Theme.accentText : Theme.textSecondary)
                     }
 

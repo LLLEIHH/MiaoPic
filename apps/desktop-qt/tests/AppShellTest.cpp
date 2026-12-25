@@ -502,6 +502,39 @@ private slots:
             QCOMPARE(ctrl2.folderIconSize(), miaopic::AppShellController::kDefaultFolderIconSize);
         }
     }
+
+    void iconStylePersistenceNormalizationAndReset() {
+        QTemporaryDir cfgDir;
+        QVERIFY(cfgDir.isValid());
+
+        {
+            miaopic::AppShellController ctrl(nullptr);
+            ctrl.initialize(cfgDir.path());
+            QCOMPARE(ctrl.iconStyle(), QStringLiteral("outline"));
+
+            QSignalSpy spy(&ctrl, &miaopic::AppShellController::iconStyleChanged);
+            ctrl.setIconStyle(QStringLiteral("unknown-style"));
+            QCOMPARE(ctrl.iconStyle(), QStringLiteral("outline"));
+            QCOMPARE(spy.count(), 0);
+
+            ctrl.setIconStyle(QStringLiteral("SOLID-COLOR"));
+            QCOMPARE(ctrl.iconStyle(), QStringLiteral("solid-color"));
+            QCOMPARE(spy.count(), 1);
+
+            ctrl.setIconStyle(QStringLiteral("solid-color"));
+            QCOMPARE(spy.count(), 1);
+            ctrl.saveState();
+        }
+
+        {
+            miaopic::AppShellController ctrl2(nullptr);
+            ctrl2.initialize(cfgDir.path());
+            QCOMPARE(ctrl2.iconStyle(), QStringLiteral("solid-color"));
+
+            ctrl2.resetUiDefaults();
+            QCOMPARE(ctrl2.iconStyle(), QStringLiteral("outline"));
+        }
+    }
 };
 
 QTEST_MAIN(AppShellTest)
