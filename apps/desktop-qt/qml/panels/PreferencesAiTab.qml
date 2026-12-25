@@ -12,6 +12,12 @@ ColumnLayout {
 
     property string selectedProviderId: AiMcpController.providers.length > 0
         ? String(AiMcpController.providers[0].id) : ""
+    readonly property bool isBuiltinProvider: aiTab.selectedProviderId === "openai-compatible"
+        || aiTab.selectedProviderId === "ollama-local"
+        || aiTab.selectedProviderId === "gemini-native"
+        || aiTab.selectedProviderId === "comfyui-local"
+    property bool _selectAddedProvider: false
+    property int _prevProviderCount: 0
 
     function currentProvider(): var {
         for (let i = 0; i < AiMcpController.providers.length; ++i) {
@@ -19,6 +25,33 @@ ColumnLayout {
                 return AiMcpController.providers[i]
         }
         return AiMcpController.providers.length > 0 ? AiMcpController.providers[0] : null
+    }
+
+    function defaultEndpointForProtocol(proto: string): var {
+        switch (proto) {
+        case "gemini":
+            return { url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-2.5-flash" }
+        case "anthropic":
+            return { url: "https://api.anthropic.com/v1", model: "claude-sonnet-4-5" }
+        case "comfyui":
+            return { url: "http://127.0.0.1:8188", model: "" }
+        default:
+            return { url: "https://api.openai.com/v1", model: "gpt-4.1-mini" }
+        }
+    }
+
+    function applyCustomProtocol(nextProto: string): void {
+        const prevDefaults = aiTab.defaultEndpointForProtocol(aiTab.protoValue)
+        const nextDefaults = aiTab.defaultEndpointForProtocol(nextProto)
+        aiTab.protoValue = nextProto
+        const curUrl = urlInput.text.trim()
+        if (curUrl.length === 0 || curUrl === prevDefaults.url) {
+            urlInput.text = nextDefaults.url
+        }
+        const curModel = modelInput.text.trim()
+        if (curModel.length === 0 || curModel === prevDefaults.model) {
+            modelInput.text = nextDefaults.model
+        }
     }
 
     function syncEditorFromProvider(): void {
@@ -45,7 +78,10 @@ ColumnLayout {
     Connections {
         target: AiMcpController
         function onConfigChanged(): void {
-            if (aiTab.selectedProviderId.length === 0 && AiMcpController.providers.length > 0) {
+            if (aiTab._selectAddedProvider && AiMcpController.providers.length > aiTab._prevProviderCount) {
+                aiTab._selectAddedProvider = false
+                aiTab.selectedProviderId = String(AiMcpController.providers[AiMcpController.providers.length - 1].id)
+            } else if (aiTab.selectedProviderId.length === 0 && AiMcpController.providers.length > 0) {
                 aiTab.selectedProviderId = String(AiMcpController.providers[0].id)
             }
             aiTab.syncEditorFromProvider()
@@ -77,7 +113,11 @@ ColumnLayout {
             variant: "ghost"
             compact: true
             pill: true
-            onClicked: AiMcpController.addProvider("自定义服务", "openai-compatible", "https://api.openai.com/v1", "gpt-4.1-mini")
+            onClicked: {
+                aiTab._prevProviderCount = AiMcpController.providers.length
+                aiTab._selectAddedProvider = true
+                AiMcpController.addProvider("自定义服务", "openai-compatible", "https://api.openai.com/v1", "gpt-4.1-mini")
+            }
         }
 
         footer: [
@@ -97,6 +137,7 @@ ColumnLayout {
                         variant: "default"
                         active: provChip.isSel
                         onClicked: {
+                            aiTab._selectAddedProvider = false
                             aiTab.selectedProviderId = String(provChip.modelData.id)
                             aiTab.syncEditorFromProvider()
                         }
@@ -139,6 +180,7 @@ ColumnLayout {
             }
 
             RowLayout {
+                visible: aiTab.selectedProviderId.length > 0 && !aiTab.isBuiltinProvider
                 Layout.fillWidth: true
                 spacing: 8
                 MText {
@@ -155,8 +197,9 @@ ColumnLayout {
                         { id: "comfyui", label: "ComfyUI" }
                     ]
                     currentValue: aiTab.protoValue
-                    onSelected: (v) => { aiTab.protoValue = String(v) }
+                    onSelected: (v) => aiTab.applyCustomProtocol(String(v))
                 }
+                Item { Layout.fillWidth: true }
             }
 
             RowLayout {
