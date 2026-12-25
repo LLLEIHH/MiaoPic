@@ -39,8 +39,8 @@ Item {
     readonly property string resolvedThumbRaw: hasDetail && detail.thumbUrl ? String(detail.thumbUrl) : (inspectorRoot.selectedCount === 1 ? inspectorRoot.previewImageUrl : "")
     readonly property string resolvedThumb: {
         if (resolvedThumbRaw.length === 0) return ""
-        if (resolvedThumbRaw.indexOf("image://miaopic-thumb/") === 0 && resolvedThumbRaw.indexOf("bucket=") < 0) {
-            return resolvedThumbRaw + (resolvedThumbRaw.indexOf("?") >= 0 ? "&" : "?") + "tier=speed&bucket=384"
+        if (resolvedThumbRaw.indexOf("image://miaopic-thumb/") === 0 && resolvedThumbRaw.indexOf("edge=") < 0) {
+            return resolvedThumbRaw + (resolvedThumbRaw.indexOf("?") >= 0 ? "&" : "?") + "edge=512&prio=med"
         }
         return resolvedThumbRaw
     }
@@ -163,7 +163,7 @@ Item {
                 Image {
                     anchors { fill: parent; margins: 6 }
                     asynchronous: true; cache: false; fillMode: Image.PreserveAspectFit; smooth: true; mipmap: false
-                    sourceSize: Qt.size(384, 384)
+                    sourceSize: Qt.size(512, 512)
                     visible: inspectorRoot.visible && inspectorRoot.resolvedThumb.length > 0
                     source: inspectorRoot.visible ? inspectorRoot.resolvedThumb : ""
                     scale: previewMouse.containsMouse ? 1.02 : 1.0

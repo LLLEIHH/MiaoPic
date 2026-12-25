@@ -12,11 +12,11 @@ use super::format::{self, ImageFormat};
 use super::hdr::{self, ToneMapOperator};
 use super::resize;
 use super::router::color_meta;
-use super::thumb_engine::ClearFence;
+use super::thumb_engine::{is_unc_path, ClearFence};
 use super::thumb_lru::CachedThumbPixels;
 use super::thumb_policy::{
-    is_basic_raster, plan_thumb_geometry, should_skip_disk_thumb, DisplayTier, ThumbGeometryPlan,
-    ThumbTier,
+    compute_area_balanced_dims, is_basic_raster, plan_thumb_geometry, should_skip_disk_thumb,
+    DisplayTier, ThumbGeometryPlan, ThumbTier,
 };
 
 pub(crate) struct GeneratedThumb {
@@ -259,63 +259,62 @@ pub(crate) fn generate_bucket_thumb_core(
         );
     }
 
-    // 2b) 大尺寸非交错常规宽高比 SDR PNG：流式边哈希边 Lanczos3 条带降采样，彻底消除 8K PNG 450MB 缩略图峰值
+    // 2b) 大尺寸非交错未裁切 SDR PNG：流式边哈希边 Lanczos3 条带降采样，彻底消除 8K PNG 450MB 缩略图峰值
     if let Ok(ImageFormat::Png) = fmt_res {
         if let Ok(pre) = super::mem_budget::precheck_image_header_64k(source) {
-            let ratio = if pre.height > 0 {
-                f64::from(pre.width) / f64::from(pre.height)
-            } else {
-                1.0
-            };
-            let decode_edge = if tier.is_quality() {
-                bucket.saturating_mul(2)
-            } else {
-                bucket
-            };
-            let px = u64::from(pre.width).saturating_mul(u64::from(pre.height));
-            if px >= 4_000_000 && pre.width.max(pre.height) > decode_edge && (0.4..=2.5).contains(&ratio) {
-                if let Some((decoded, nat_w, nat_h, deferred_icc, source_hash)) =
-                    super::tile_codecs::decode_png_scaled_streaming_file_with_hash(
-                        source,
-                        decode_edge,
-                        4_000_000,
-                        Some(cancel),
-                        "缩略图解码任务已取消",
-                    )?
-                {
-                    if !overwrite_existing && known_hash != Some(source_hash.as_str()) {
-                        if let Some(hit) = try_reuse_existing_bucket_thumb(
+            if pre.width > 0 && pre.height > 0 {
+                let pre_plan = plan_thumb_geometry(pre.width, pre.height, bucket, tier);
+                let planned_long = pre_plan.target_w.max(pre_plan.target_h);
+                let decode_edge = if tier.is_quality() {
+                    planned_long.saturating_mul(2)
+                } else {
+                    planned_long
+                };
+                let px = u64::from(pre.width).saturating_mul(u64::from(pre.height));
+                if !pre_plan.is_cropped && px >= 4_000_000 && pre.width.max(pre.height) > decode_edge {
+                    if let Some((decoded, nat_w, nat_h, deferred_icc, source_hash)) =
+                        super::tile_codecs::decode_png_scaled_streaming_file_with_hash(
+                            source,
+                            decode_edge,
+                            4_000_000,
+                            Some(cancel),
+                            "缩略图解码任务已取消",
+                        )?
+                    {
+                        if !overwrite_existing && known_hash != Some(source_hash.as_str()) {
+                            if let Some(hit) = try_reuse_existing_bucket_thumb(
+                                cache,
+                                bucket,
+                                tier,
+                                requested_edge,
+                                file_mtime_ns,
+                                need_pixels,
+                                &source_hash,
+                                cancel,
+                            )? {
+                                return Ok(hit);
+                            }
+                        }
+                        return persist_decoded_to_bucket(
+                            ImageFormat::Png,
+                            decoded,
+                            nat_w,
+                            nat_h,
+                            8,
+                            "RGB".to_string(),
+                            deferred_icc,
                             cache,
+                            source_hash,
                             bucket,
                             tier,
                             requested_edge,
                             file_mtime_ns,
+                            overwrite_existing,
                             need_pixels,
-                            &source_hash,
+                            clear_fence,
                             cancel,
-                        )? {
-                            return Ok(hit);
-                        }
+                        );
                     }
-                    return persist_decoded_to_bucket(
-                        ImageFormat::Png,
-                        decoded,
-                        nat_w,
-                        nat_h,
-                        8,
-                        "RGB".to_string(),
-                        deferred_icc,
-                        cache,
-                        source_hash,
-                        bucket,
-                        tier,
-                        requested_edge,
-                        file_mtime_ns,
-                        overwrite_existing,
-                        need_pixels,
-                        clear_fence,
-                        cancel,
-                    );
                 }
             }
         }
@@ -386,10 +385,12 @@ pub(crate) fn generate_bucket_thumb_core(
     let hdr_meta = hdr::probe_hdr_metadata(fmt, &ext, &bytes);
     let is_hdr = hdr_meta.as_ref().is_some_and(|m| m.kind.is_hdr());
 
-    // 4) 小尺寸基础位图直通跳过磁盘 WebP（§2.1）
-    if is_basic_raster(fmt) && !is_hdr {
+    // 4) 本地极小尺寸基础位图直通跳过磁盘 WebP（严格受目标 bucket、显示档位与 <128KB 共同约束，防 UNC/大原图挤爆 LRU）
+    if !is_unc_path(source) && is_basic_raster(fmt) && !is_hdr {
         if let Some((pw, ph)) = decode::probe_fast_dimensions(fmt, &bytes) {
-            if should_skip_disk_thumb(fmt, pw, ph, file_size, false, display_tier) {
+            if pw.max(ph) <= bucket
+                && should_skip_disk_thumb(fmt, pw, ph, file_size, false, display_tier)
+            {
                 if !need_pixels {
                     return Ok(DiskThumbOutcome {
                         pixels: None,
@@ -680,7 +681,7 @@ pub(crate) fn generate_lod_pixels(
     )
 }
 
-/// 按宽高比安全计算 `requested_edge` 对应的缩放目标尺寸（极端长/宽图按短边 `0.75×requested_edge` 保护清晰度）。
+/// 按等像素面积 + 连续短边保护计算 `requested_edge` 对应的缩放目标尺寸（不放大且消除 0.4/2.5 断层）。
 pub(crate) fn compute_requested_scale_dims(
     src_w: u32,
     src_h: u32,
@@ -689,24 +690,11 @@ pub(crate) fn compute_requested_scale_dims(
     if requested_edge == 0 || src_w == 0 || src_h == 0 {
         return None;
     }
-    let ratio = f64::from(src_w) / f64::from(src_h);
-    if !(0.4..=2.5).contains(&ratio) {
-        let short_edge = src_w.min(src_h);
-        let desired_short = ((f64::from(requested_edge) * 0.75).round() as u32).max(1);
-        if short_edge <= desired_short {
-            return None;
-        }
-        let scale = f64::from(desired_short) / f64::from(short_edge);
-        Some((
-            (f64::from(src_w) * scale).round().max(1.0) as u32,
-            (f64::from(src_h) * scale).round().max(1.0) as u32,
-        ))
-    } else {
-        if src_w.max(src_h) <= requested_edge {
-            return None;
-        }
-        Some(resize::fit_dimensions(src_w, src_h, requested_edge))
+    let (tw, th) = compute_area_balanced_dims(src_w, src_h, requested_edge);
+    if tw >= src_w && th >= src_h {
+        return None;
     }
+    Some((tw, th))
 }
 
 /// 将已缓存的 WebP 字节解码并可选缩放到 `requested_edge`，转换为预乘 Alpha 缓存结构（单遍 `libwebp` SIMD 直出预乘）。

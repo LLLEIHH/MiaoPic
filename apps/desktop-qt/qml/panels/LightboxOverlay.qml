@@ -58,6 +58,17 @@ Item {
     }
     readonly property string currentAssetId: currentMeta && currentMeta.id ? String(currentMeta.id) : ""
     readonly property string currentThumbUrl: currentMeta && currentMeta.thumbUrl ? String(currentMeta.thumbUrl) : ""
+    readonly property string currentThumbPlaceholderUrl: {
+        const u = lightbox.currentThumbUrl
+        if (u.length === 0) return ""
+        if (u.indexOf("image://miaopic-thumb/") === 0 && u.indexOf("edge=") < 0) {
+            const edge = LibraryController.displayThumbEdge
+            if (edge > 0 && edge < AppShellController.recommendedThumbBucket) {
+                return u + (u.indexOf("?") >= 0 ? "&" : "?") + "edge=" + edge
+            }
+        }
+        return u
+    }
     readonly property string currentPreviewUrl: currentMeta && currentMeta.previewUrl ? String(currentMeta.previewUrl) : ""
     readonly property string currentAbsPath: currentMeta && currentMeta.absPath ? String(currentMeta.absPath) : ""
     readonly property string currentExt: currentMeta && currentMeta.ext ? String(currentMeta.ext).toUpperCase() : ""
@@ -477,7 +488,7 @@ Item {
             Image {
                 id: thumbImg
                 property string loadedSource: ""
-                readonly property bool readyForCurrent: lightbox.currentThumbUrl.length > 0
+                readonly property bool readyForCurrent: lightbox.currentThumbPlaceholderUrl.length > 0
                     && thumbImg.status === Image.Ready
                     && thumbImg.source.toString().length > 0
                     && thumbImg.loadedSource === thumbImg.source.toString()
@@ -489,7 +500,7 @@ Item {
                     && !lightbox.animActiveShowing
                     && !(lightbox.usePreviewImgPipeline && previewImg.readyForCurrent)
                     && !lightbox.grayscaleMode
-                source: lightbox.activeDisplay ? lightbox.currentThumbUrl : ""
+                source: lightbox.activeDisplay ? lightbox.currentThumbPlaceholderUrl : ""
                 onSourceChanged: if (source.toString() !== loadedSource) loadedSource = ""
                 onStatusChanged: loadedSource = (status === Image.Ready) ? source.toString() : ""
             }

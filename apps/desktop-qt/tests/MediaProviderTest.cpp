@@ -247,17 +247,34 @@ private slots:
                                     .arg(edgeImg.width())
                                     .arg(edgeImg.height())));
 
-            // 文件夹封面/详情面板请求 (384, speed, memOnly=1) 应直接 0ms 兼容命中内存中 (768, quality, edge=512)
+            // 文件夹封面/详情面板请求 (edge=384, memOnly=1) 沿用活跃桶并在内存中 0ms 兼容命中 (768, quality, edge=512)
             registry.registerSource(QStringLiteral("folder-preview/tall_edge"), tallPath, false);
             std::unique_ptr<QQuickImageResponse> compatResp(thumbProvider.requestImageResponse(
-                QStringLiteral("folder-preview/tall_edge?tier=speed&bucket=384&memOnly=1"),
-                QSize()));
+                QStringLiteral("folder-preview/tall_edge?edge=384&memOnly=1"), QSize()));
             QSignalSpy compatSpy(compatResp.get(), &QQuickImageResponse::finished);
             QVERIFY(compatSpy.wait(3000));
             QVERIFY2(compatResp->errorString().isEmpty(), qPrintable(compatResp->errorString()));
             std::unique_ptr<QQuickTextureFactory> compatFactory(compatResp->textureFactory());
             QVERIFY(compatFactory != nullptr);
             QCOMPARE(compatFactory->image().width(), edgeImg.width());
+
+            // 6) 次级视图冷加载仅传 edge=384（不传 bucket=384）：磁盘应直接按活跃 768/quality 落盘，零 384 桶污染
+            const QString secPath = cacheDir.filePath(QStringLiteral("secondary_cover.png"));
+            QImage secImg(1600, 1200, QImage::Format_RGBA8888);
+            secImg.fill(QColor(180, 110, 60));
+            QVERIFY(secImg.save(secPath, "PNG"));
+            registry.registerSource(QStringLiteral("asset/sec_cover"), secPath, false);
+            std::unique_ptr<QQuickImageResponse> secResp(thumbProvider.requestImageResponse(
+                QStringLiteral("sec_cover?edge=384&prio=med"), QSize(384, 384)));
+            QSignalSpy secSpy(secResp.get(), &QQuickImageResponse::finished);
+            QVERIFY(secSpy.wait(8000));
+            QVERIFY2(secResp->errorString().isEmpty(), qPrintable(secResp->errorString()));
+            std::unique_ptr<QQuickTextureFactory> secFactory(secResp->textureFactory());
+            QVERIFY(secFactory != nullptr);
+            QVERIFY(secFactory->image().width() <= 400);
+            const auto secSt = registry.stateFor(QStringLiteral("sec_cover"), QStringLiteral("thumb"));
+            QCOMPARE(secSt.thumbBucket, 768);
+            QCOMPARE(secSt.thumbTier, QStringLiteral("quality"));
         }
 
         pool.waitForDone(3000);

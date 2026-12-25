@@ -35,14 +35,13 @@ DisplayTierProfile computeDisplayTierProfile(int maxPhysicalWidth, double maxDpr
             break;
         }
     }
-    const int quality = (chosen->code == 2 && safeDpr >= 1.75) ? 1024 : chosen->quality;
     return DisplayTierProfile{
         QString::fromLatin1(chosen->name),
         chosen->code,
         safePhysW,
         safeDpr,
         chosen->speed,
-        quality,
+        chosen->quality,
         QString::fromUtf8(chosen->label).arg(safePhysW).arg(scalePct),
     };
 }

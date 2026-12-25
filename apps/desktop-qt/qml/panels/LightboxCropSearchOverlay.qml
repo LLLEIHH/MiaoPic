@@ -327,7 +327,7 @@ Item {
                                     cache: false
                                     fillMode: Image.PreserveAspectCrop
                                     source: hitWrap.hitId.length > 0
-                                        ? ("image://miaopic-thumb/asset/" + hitWrap.hitId + "?tier=speed&bucket=384")
+                                        ? ("image://miaopic-thumb/asset/" + hitWrap.hitId + "?edge=384&prio=med")
                                         : ""
                                 }
 

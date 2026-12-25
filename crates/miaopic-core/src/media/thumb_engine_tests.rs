@@ -35,7 +35,8 @@ fn bucket_layout_passthrough_skip_and_premultiplied_output() {
     let out = engine.resolve_blocking(&req, &cancel).unwrap();
     assert!(!out.from_cache);
     assert!(!out.upgrade_pending);
-    assert_eq!((out.pixels.width, out.pixels.height), (512, 288));
+    let expected = crate::media::plan_thumb_geometry(1600, 900, 512, ThumbTier::Speed);
+    assert_eq!((out.pixels.width, out.pixels.height), (expected.target_w, expected.target_h));
     assert!(
         out.pixels.cache_path.to_string_lossy().contains("512"),
         "路径应落入 512 像素桶: {}",
@@ -102,8 +103,10 @@ fn lazy_upgrade_returns_old_thumb_immediately_and_notifies_when_upgraded() {
         cache_only: false,
     };
     let cancel = AtomicBool::new(false);
+    let expected_speed = crate::media::plan_thumb_geometry(1600, 1200, 384, ThumbTier::Speed);
+    let expected_quality = crate::media::plan_thumb_geometry(1600, 1200, 768, ThumbTier::Quality);
     let r1 = engine.resolve_blocking(&speed_req, &cancel).unwrap();
-    assert_eq!(r1.pixels.width, 384);
+    assert_eq!(r1.pixels.width, expected_speed.target_w);
     assert!(!r1.upgrade_pending);
 
     // 2) 切到质量档 768（不清空缓存！）-> 立刻返回 384 占位图 + 后台触发懒升级
@@ -127,7 +130,7 @@ fn lazy_upgrade_returns_old_thumb_immediately_and_notifies_when_upgraded() {
     let r2 = engine.resolve_blocking(&quality_req, &cancel).unwrap();
     assert!(r2.from_cache, "切换档位应立即复用旧缩略图占位");
     assert!(r2.upgrade_pending, "应投递后台懒升级任务");
-    assert_eq!(r2.pixels.width, 384);
+    assert_eq!(r2.pixels.width, expected_speed.target_w);
 
     // 3) 等待低优后台懒升级完成并收到精准单卡片通知
     let ev = rx
@@ -136,13 +139,13 @@ fn lazy_upgrade_returns_old_thumb_immediately_and_notifies_when_upgraded() {
     assert_eq!(ev.asset_id, "asset/lazy1");
     assert_eq!(ev.bucket, 768);
     assert_eq!(ev.tier, ThumbTier::Quality);
-    assert_eq!(ev.thumb_width, 768);
+    assert_eq!(ev.thumb_width, expected_quality.target_w);
 
     // 4) 单卡片刷新版本后直接 0ms 命中新质量档内存 LRU
     let r3 = engine
         .try_memory_hit(&quality_req)
         .expect("升级后应直接命中新质量档内存缓存");
-    assert_eq!(r3.pixels.width, 768);
+    assert_eq!(r3.pixels.width, expected_quality.target_w);
     assert_eq!(r3.pixels.tier, ThumbTier::Quality);
 }
 
@@ -311,7 +314,8 @@ fn nas_l25_hydrates_without_decoding_original_and_writes_back_async() {
             &cancel,
         )
         .unwrap();
-    assert_eq!((alice_out.pixels.width, alice_out.pixels.height), (768, 480));
+    let expected_nas = crate::media::plan_thumb_geometry(1600, 1000, 768, ThumbTier::Quality);
+    assert_eq!((alice_out.pixels.width, alice_out.pixels.height), (expected_nas.target_w, expected_nas.target_h));
 
     // 等待异步低优回传落盘到 NAS L2.5
     let nas_cache = CacheStore::new(&nas_sync_dir);
@@ -361,7 +365,7 @@ fn nas_l25_hydrates_without_decoding_original_and_writes_back_async() {
         .unwrap();
     assert!(bob_out.from_cache, "Bob 应直接命中 NAS L2.5 共享缩略图");
     assert!(!bob_out.upgrade_pending);
-    assert_eq!((bob_out.pixels.width, bob_out.pixels.height), (768, 480));
+    assert_eq!((bob_out.pixels.width, bob_out.pixels.height), (expected_nas.target_w, expected_nas.target_h));
     assert!(bob_engine.cache.contains_bucket_thumb(768, &known_hash));
     assert_eq!(bob_engine.stats().shared.nas_hydrated, 1);
     assert_eq!(bob_engine.stats().disk.file_count, 1);
@@ -455,7 +459,8 @@ fn nas_l25_low_bucket_placeholder_triggers_lazy_upgrade_and_writes_high_bucket_b
         .unwrap();
     assert!(r1.from_cache);
     assert!(r1.upgrade_pending);
-    assert_eq!(r1.pixels.width, 384);
+    let expected_s = crate::media::plan_thumb_geometry(1600, 1200, 384, ThumbTier::Speed);
+    assert_eq!(r1.pixels.width, expected_s.target_w);
 
     let ev = rx
         .recv_timeout(Duration::from_secs(5))
@@ -587,9 +592,9 @@ fn extreme_portrait_requested_edge_preserves_short_edge_crispness() {
         )
         .unwrap();
 
-    // 极端长图 (600x2400) 传入 requested_edge=384 时不得按长边压扁成 96x384，短边必须保持清晰 (>=280px)
+    // 极端长图 (600x2400) 传入 requested_edge=384 时不得按长边压扁成 96x384，短边必须保持清晰 (0.72×384=276 >= 270px)
     assert!(
-        r.pixels.width >= 280,
+        r.pixels.width >= 270,
         "长图短边被过度压扁：得到 {}x{}",
         r.pixels.width,
         r.pixels.height
@@ -878,7 +883,8 @@ fn bg_pregen_generates_disk_thumbs_without_polluting_lru_and_cache_only_hits() {
         .resolve_blocking(&miss_req, &cancel)
         .expect("预生成后 cache_only 应直接命中 SSD WebP");
     assert!(hit.from_cache);
-    assert_eq!(hit.pixels.width, 512);
+    let expected_pregen = crate::media::plan_thumb_geometry(1600, 1200, 512, ThumbTier::Quality);
+    assert_eq!(hit.pixels.width, expected_pregen.target_w);
 
     // 4) 再次触发后台预生成应 100% 跳过已就绪素材（generated == 0）
     engine.start_bg_pregen(db_path, 512);
@@ -1526,4 +1532,77 @@ fn cached_webp_decode_preserves_extreme_portrait_and_compatible_lru_reuse() {
     );
 
     cold.shutdown();
+}
+
+#[test]
+fn lod_reuses_cached_ssd_quality_webp_without_redecoding_original() {
+    let (tmp, engine) = make_engine();
+    let src = tmp.path().join("portrait_lod.png");
+    // 1080×1920 (9:16) 在 768 质量桶下等面积+短边保护生成 553×983 WebP
+    std::fs::write(&src, testdata::solid_png(1080, 1920, [90, 150, 210, 255])).unwrap();
+    let cancel = AtomicBool::new(false);
+
+    // 1) 首次按 edge=512 加载画廊缩略图：落盘 768 桶 553×983，内存写入 edge=512 降采样图
+    let base_req = ThumbRequest {
+        asset_id: "asset/lod_reuse".into(),
+        source_path: src.clone(),
+        known_file_hash: None,
+        bucket: 768,
+        tier: ThumbTier::Quality,
+        display_tier: DisplayTier::L,
+        priority: ThumbPriority::High,
+        lod_max_edge: 0,
+        requested_edge: 512,
+        cache_only: false,
+    };
+    let base_out = engine.resolve_blocking(&base_req, &cancel).unwrap();
+    assert_eq!((base_out.pixels.width, base_out.pixels.height), (369, 656));
+
+    // 清空内存 LRU 后，请求 lod_max_edge=768（SSD 上已存在 553×983 未裁切 Quality WebP >= 768）：
+    // 必须直接复用 SSD WebP（from_cache == true），避免回源重解原图！
+    engine.trim_memory(0);
+    let lod_req = ThumbRequest {
+        lod_max_edge: 768,
+        requested_edge: 0,
+        ..base_req.clone()
+    };
+    let lod_out = engine.resolve_blocking(&lod_req, &cancel).unwrap();
+    assert!(lod_out.from_cache, "SSD 已有 >= lod_max_edge 的未裁切 Quality WebP 时应直接命中缓存");
+    assert_eq!((lod_out.pixels.width, lod_out.pixels.height), (553, 983));
+
+    // 2) 当 LOD 目标超出 SSD WebP 长边（如 lod_max_edge=1280 > 983）时，仍正常回源原图降采样
+    let lod_hi_req = ThumbRequest {
+        lod_max_edge: 1280,
+        requested_edge: 0,
+        ..base_req
+    };
+    let lod_hi_out = engine.resolve_blocking(&lod_hi_req, &cancel).unwrap();
+    assert!(!lod_hi_out.from_cache);
+    assert_eq!((lod_hi_out.pixels.width, lod_hi_out.pixels.height), (720, 1280));
+    engine.shutdown();
+}
+
+#[test]
+fn passthrough_skip_respects_bucket_ceiling_for_speed_tier() {
+    let (tmp, engine) = make_engine();
+    let src = tmp.path().join("mid_500.png");
+    // 500×500 (<128KB) 在 L 档虽 <= skip_threshold(512)，但若请求 bucket=384，不得跳过落盘以防超尺寸塞入 LRU
+    std::fs::write(&src, testdata::solid_png(500, 500, [100, 110, 120, 255])).unwrap();
+    let cancel = AtomicBool::new(false);
+    let req = ThumbRequest {
+        asset_id: "asset/mid_500".into(),
+        source_path: src,
+        known_file_hash: None,
+        bucket: 384,
+        tier: ThumbTier::Speed,
+        display_tier: DisplayTier::L,
+        priority: ThumbPriority::High,
+        lod_max_edge: 0,
+        requested_edge: 0,
+        cache_only: false,
+    };
+    let out = engine.resolve_blocking(&req, &cancel).unwrap();
+    assert_eq!(out.pixels.width, 338);
+    assert_eq!(engine.stats().disk.file_count, 1, "超出请求 bucket 的图必须正常生成磁盘 WebP");
+    engine.shutdown();
 }

@@ -228,7 +228,7 @@ MModal {
                                         source: {
                                             if (!cullModal.open) return ""
                                             const aid = String(tile.modelData.assetId || "")
-                                            return aid.length > 0 ? ("image://miaopic-thumb/asset/" + aid + "?tier=speed&bucket=384") : ""
+                                            return aid.length > 0 ? ("image://miaopic-thumb/asset/" + aid + "?edge=384&prio=med") : ""
                                         }
                                     }
 

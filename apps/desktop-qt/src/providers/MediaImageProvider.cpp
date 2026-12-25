@@ -191,7 +191,9 @@ ParsedThumbQuery parseThumbQuery(const QString& rawId, const QSize& requestedSiz
         q.memOnly = flagOn(QStringLiteral("memOnly"));
         q.cacheOnly = flagOn(QStringLiteral("cacheOnly"));
     }
-    if (!hasExplicitBucket && q.requestedEdge > 0) {
+    // 仅在无注册表上下文且未显式指定 bucket 时由 requestedEdge 推导磁盘桶；
+    // 否则保持活跃 recommendedBucket，使 edge/sourceSize 仅做解码期显示缩放、避免次级小图污染低桶缓存。
+    if (!hasExplicitBucket && registry == nullptr && q.requestedEdge > 0) {
         q.bucket = static_cast<uint32_t>(quantizeStandardBucket(static_cast<int>(q.requestedEdge)));
     }
     return q;

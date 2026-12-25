@@ -14,45 +14,55 @@ fn display_tier_maps_physical_widths_to_four_buckets() {
     assert_eq!(DisplayTier::M.base_bucket(ThumbTier::Quality, 1.25), 768);
     assert_eq!(DisplayTier::L.base_bucket(ThumbTier::Speed, 1.5), 512);
     assert_eq!(DisplayTier::L.base_bucket(ThumbTier::Quality, 1.5), 768);
-    assert_eq!(DisplayTier::L.base_bucket(ThumbTier::Quality, 2.0), 1024);
+    // 4K 档统一使用 768，消除 DPR>=1.75 升 1024 导致的物理逻辑倒挂与内存 LRU 抖动
+    assert_eq!(DisplayTier::L.base_bucket(ThumbTier::Quality, 2.0), 768);
     assert_eq!(DisplayTier::XL.base_bucket(ThumbTier::Speed, 2.0), 768);
     assert_eq!(DisplayTier::XL.base_bucket(ThumbTier::Quality, 2.0), 1024);
 }
 
 #[test]
 fn passthrough_skip_only_applies_to_small_basic_sdr_rasters() {
-    // 小 JPG < 512KB 且长边 <= 1024 (L 档) -> 跳过磁盘缩略图
+    // 小 JPG < 128KB 且长边 <= 512 (L 档) -> 跳过磁盘缩略图
     assert!(should_skip_disk_thumb(
         ImageFormat::Jpeg,
-        800,
-        600,
-        120 * 1024,
+        480,
+        360,
+        80 * 1024,
         false,
         DisplayTier::L
     ));
-    // 同尺寸但体积 >= 512KB -> 不跳过
+    // 同尺寸但体积 >= 128KB -> 不跳过，确保落盘支持快滚与切目录预热
     assert!(!should_skip_disk_thumb(
         ImageFormat::Png,
-        800,
-        600,
-        512 * 1024,
+        480,
+        360,
+        128 * 1024,
         false,
         DisplayTier::L
     ));
-    // 长边超过 S 档阈值 512 -> 不跳过
+    // 800×600 超出 L 档阈值 512 -> 不跳过（防止 4K Speed 模式把大图直接塞进 64–96MB 内存 LRU）
     assert!(!should_skip_disk_thumb(
         ImageFormat::Jpeg,
+        800,
         600,
-        400,
-        80 * 1024,
+        90 * 1024,
+        false,
+        DisplayTier::L
+    ));
+    // 长边超过 S 档阈值 384 -> 不跳过
+    assert!(!should_skip_disk_thumb(
+        ImageFormat::Jpeg,
+        420,
+        320,
+        60 * 1024,
         false,
         DisplayTier::S
     ));
     // HDR 基础格式 -> 强制生成 WebP
     assert!(!should_skip_disk_thumb(
         ImageFormat::Png,
-        400,
-        400,
+        300,
+        300,
         50 * 1024,
         true,
         DisplayTier::XL
@@ -75,11 +85,23 @@ fn passthrough_skip_only_applies_to_small_basic_sdr_rasters() {
 }
 
 #[test]
-fn normal_aspect_scales_by_long_edge_without_upscaling() {
-    let p = plan_thumb_geometry(2000, 1000, 768, ThumbTier::Quality);
-    assert_eq!((p.target_w, p.target_h), (768, 384));
-    assert!(!p.is_cropped);
-    assert!(p.crop_src.is_none());
+fn normal_aspect_uses_area_balanced_scaling_without_upscaling_or_cliff() {
+    // 1:1 方图按 0.88×bucket 控制像素面积（768 -> 676×676，省 ~22.5% 内存/磁盘）
+    let sq = plan_thumb_geometry(2000, 2000, 768, ThumbTier::Quality);
+    assert_eq!((sq.target_w, sq.target_h), (676, 676));
+    assert!(!sq.is_cropped);
+
+    // 2:1 / 9:16 等非方图平滑衔接 0.72×bucket 短边保护（消除 R=0.4/2.5 跳变断层）
+    let wide = plan_thumb_geometry(2000, 1000, 768, ThumbTier::Quality);
+    assert_eq!((wide.target_w, wide.target_h), (1106, 553));
+    assert!(!wide.is_cropped);
+    assert!(wide.crop_src.is_none());
+
+    // 校验 R=0.41 与 R=0.39 两侧完全连续（无历史近 2× 宽度的悬崖跳变）
+    let r_above = plan_thumb_geometry(1000, 2439, 768, ThumbTier::Quality);
+    let r_below = plan_thumb_geometry(1000, 2564, 768, ThumbTier::Quality);
+    assert_eq!(r_above.target_w, r_below.target_w);
+    assert!(r_above.target_w >= 550);
 
     let small = plan_thumb_geometry(200, 150, 512, ThumbTier::Speed);
     assert_eq!((small.target_w, small.target_h), (200, 150));
@@ -88,32 +110,32 @@ fn normal_aspect_scales_by_long_edge_without_upscaling() {
 
 #[test]
 fn extreme_tall_poster_scales_short_edge_and_top_crops_over_cap() {
-    // 1000×8000 (R = 0.125 < 0.4), bucket=512 -> short=384, scaled_h=3072
+    // 1000×8000 (R = 0.125), bucket=512 -> short=round(512*0.72)=369, scaled_h=2952
     // 性能档上限 1600 -> 顶部裁切；质量档上限 3072 -> 不裁切保留完整清晰度
     let speed = plan_thumb_geometry(1000, 8000, 512, ThumbTier::Speed);
-    assert_eq!((speed.target_w, speed.target_h), (384, 1600));
+    assert_eq!((speed.target_w, speed.target_h), (369, 1600));
     assert!(speed.is_cropped);
     let crop = speed.crop_src.expect("性能档超长图应顶部裁切");
     assert_eq!((crop.x, crop.y, crop.w), (0, 0, 1000));
     assert!(crop.h < 8000 && crop.h > 4000);
 
     let quality = plan_thumb_geometry(1000, 8000, 512, ThumbTier::Quality);
-    assert_eq!((quality.target_w, quality.target_h), (384, 3072));
+    assert_eq!((quality.target_w, quality.target_h), (369, 2952));
     assert!(!quality.is_cropped);
     assert!(quality.crop_src.is_none());
 
-    // 1000×12000 在质量档 bucket=768 (short=576 -> scaled_h=6912 > 3072) -> 顶部裁切
+    // 1000×12000 在质量档 bucket=768 (short=553 -> scaled_h=6636 > 3072) -> 顶部裁切
     let ultra_tall = plan_thumb_geometry(1000, 12000, 768, ThumbTier::Quality);
-    assert_eq!((ultra_tall.target_w, ultra_tall.target_h), (576, 3072));
+    assert_eq!((ultra_tall.target_w, ultra_tall.target_h), (553, 3072));
     assert!(ultra_tall.is_cropped);
     assert_eq!(ultra_tall.crop_src.unwrap().y, 0);
 }
 
 #[test]
 fn extreme_wide_panorama_center_crops_over_cap() {
-    // 10000×1000 (R = 10 > 2.5), bucket=512 (short=384 -> scaled_w=3840)
+    // 10000×1000 (R = 10), bucket=512 (short=369 -> scaled_w=3690)
     let speed = plan_thumb_geometry(10000, 1000, 512, ThumbTier::Speed);
-    assert_eq!((speed.target_w, speed.target_h), (1600, 384));
+    assert_eq!((speed.target_w, speed.target_h), (1600, 369));
     assert!(speed.is_cropped);
     let crop = speed.crop_src.expect("宽全景图应居中裁切");
     assert_eq!(crop.y, 0);
@@ -141,6 +163,19 @@ fn webp_config_and_memory_budgets_match_spec() {
     assert_eq!(ThumbTier::Speed.memory_budget_bytes(32 * GIB), 96 * MIB);
     assert_eq!(ThumbTier::Quality.memory_budget_bytes(8 * GIB), 128 * MIB);
     assert_eq!(ThumbTier::Quality.memory_budget_bytes(32 * GIB), 160 * MIB);
+    // XL 档 1024 质量桶放宽至 192–256 MiB，避免高分屏滚屏 LRU 抖动
+    assert_eq!(
+        ThumbTier::Quality.memory_budget_bytes_for_display(DisplayTier::XL, 8 * GIB),
+        192 * MIB
+    );
+    assert_eq!(
+        ThumbTier::Quality.memory_budget_bytes_for_display(DisplayTier::XL, 16 * GIB),
+        256 * MIB
+    );
+    assert_eq!(
+        ThumbTier::Speed.memory_budget_bytes_for_display(DisplayTier::XL, 32 * GIB),
+        96 * MIB
+    );
     let workers = recommended_worker_threads();
     assert!((2..=4).contains(&workers), "前台交互工作线程数应受控于 min(物理核数, 4)，实测 {workers}");
 }

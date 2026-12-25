@@ -177,7 +177,7 @@ MModal {
                                         source: {
                                             if (!dupModal.open) return ""
                                             const raw = String(itemTile.modelData.thumbUrl || "")
-                                            return raw.length > 0 ? (raw + (raw.indexOf("?") >= 0 ? "&" : "?") + "tier=speed&bucket=384") : ""
+                                            return raw.length > 0 ? (raw + (raw.indexOf("?") >= 0 ? "&" : "?") + "edge=384&prio=med") : ""
                                         }
                                     }
                                     Rectangle {

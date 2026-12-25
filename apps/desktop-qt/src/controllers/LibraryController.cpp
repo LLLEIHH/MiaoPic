@@ -595,8 +595,9 @@ std::shared_ptr<LibraryController::ParsedSnapshotData> LibraryController::parseS
                 subCovers.append({aid, pair.second.fileHash});
             }
             if (!subCovers.isEmpty()) {
-                dispatchThumbPrewarm(prewarmPolicy.cacheRoot, 384, 0, prewarmPolicy.displayTier, 0,
-                                     1, 3, subCovers, 18);
+                dispatchThumbPrewarm(prewarmPolicy.cacheRoot, prewarmPolicy.bucket,
+                                     prewarmPolicy.tier, prewarmPolicy.displayTier, 384, 1, 3,
+                                     subCovers, 18);
             }
         }
     }

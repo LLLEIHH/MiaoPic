@@ -460,7 +460,7 @@ Item {
                             source: {
                                 if (!boardView.drawerOpen || !pickCell.meta || !pickCell.meta.thumbUrl) return ""
                                 const u = String(pickCell.meta.thumbUrl)
-                                return u + (u.indexOf("?") >= 0 ? "&" : "?") + "tier=speed&bucket=384&prio=med"
+                                return u + (u.indexOf("?") >= 0 ? "&" : "?") + "edge=384&prio=med"
                             }
                         }
 
@@ -476,7 +476,7 @@ Item {
                             readonly property string itemThumbUrl: {
                                 if (!pickCell.meta || !pickCell.meta.thumbUrl) return ""
                                 const u = String(pickCell.meta.thumbUrl)
-                                return u + (u.indexOf("?") >= 0 ? "&" : "?") + "tier=speed&bucket=384&prio=med"
+                                return u + (u.indexOf("?") >= 0 ? "&" : "?") + "edge=384&prio=med"
                             }
 
                             onPressed: (m) => {

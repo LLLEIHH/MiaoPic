@@ -176,7 +176,16 @@ impl ThumbMemoryLru {
             let (k_ref, slots) = st.map.get_key_value(asset_id)?;
             let found = slots.iter().find(|(s, _)| *s == exact).or_else(|| {
                 if lod_edge != 0 {
-                    return None;
+                    // 静止 LOD 请求若可由内存中未裁切的高清 Quality 常规缩略图直接满足，0ms 复用避免回源重解原图
+                    return slots
+                        .iter()
+                        .filter(|(s, e)| {
+                            s.lod_edge == 0
+                                && s.tier.is_quality()
+                                && !e.value.is_cropped
+                                && e.value.width.max(e.value.height) >= lod_edge
+                        })
+                        .min_by_key(|(_, e)| e.value.width.max(e.value.height));
                 }
                 slots
                     .iter()

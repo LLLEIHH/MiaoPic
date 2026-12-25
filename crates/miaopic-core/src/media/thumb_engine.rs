@@ -514,7 +514,7 @@ impl ThumbEngine {
         let cache = CacheStore::new(&root);
         let index = Arc::new(ThumbCacheIndex::open(&root)?);
         let ram = detect_system_memory_bytes();
-        let budget = config.tier.memory_budget_bytes(ram);
+        let budget = config.tier.memory_budget_bytes_for_display(config.display_tier, ram);
 
         Ok(Arc::new(Self {
             cache,
@@ -595,7 +595,7 @@ impl ThumbEngine {
 
     /// 热更新档位 / 显示档位 / 磁盘配额 / 同步目录（严禁清空既有磁盘与内存缓存，§3.2；非阻塞取消旧预热）。
     pub fn reconfigure(&self, next: ThumbEngineConfig) {
-        let budget = next.tier.memory_budget_bytes(self.system_ram_bytes);
+        let budget = next.tier.memory_budget_bytes_for_display(next.display_tier, self.system_ram_bytes);
         let (sync_changed, bucket_changed) = {
             let mut guard = self.config.write();
             let sync_changed = guard.sync_thumbs_dir != next.sync_thumbs_dir;
@@ -920,8 +920,45 @@ impl ThumbEngine {
             }
         }
 
-        // 路径 A：质量档静止高清 LOD 降采样（不落盘、仅入内存 LRU）
+        // 路径 A：质量档静止高清 LOD 降采样（先检查本地 SSD 已有未裁切 Quality WebP 是否已满足 lod_max_edge，避免无谓回源重解原图）
         if req.lod_max_edge > 0 {
+            if !stale_local_record {
+                if let Some(rec) = self.index.get(&req.asset_id) {
+                    let (mtime_ok, effective_mtime) = if skip_eager_stat {
+                        (true, rec.file_mtime_ns)
+                    } else {
+                        match lazy_mtime.peek_ok() {
+                            Some(cur) => (mtime_matches(rec.file_mtime_ns, cur), cur),
+                            None => (true, rec.file_mtime_ns),
+                        }
+                    };
+                    if mtime_ok
+                        && rec.tier.is_quality()
+                        && !rec.is_cropped
+                        && rec.color_pipe_ver >= COLOR_PIPE_VERSION
+                        && rec.thumb_width.max(rec.thumb_height) >= req.lod_max_edge
+                    {
+                        if let Some(pixels) =
+                            self.try_decode_index_record(&rec, 0, effective_mtime, cancel)
+                        {
+                            if pixels.width.max(pixels.height) >= req.lod_max_edge {
+                                let now = now_ms();
+                                let _ = self.clear_fence.run_if_current(start_gen, || {
+                                    self.index.touch_accessed(&req.asset_id, now);
+                                    self.lru.insert(mem_key.clone(), Arc::clone(&pixels));
+                                });
+                                return Ok(ThumbResolveOutput {
+                                    pixels,
+                                    from_cache: true,
+                                    upgrade_pending: false,
+                                });
+                            }
+                        }
+                    } else if !skip_eager_stat && lazy_mtime.peek_ok().is_some() && !mtime_ok {
+                        stale_local_record = true;
+                    }
+                }
+            }
             let file_mtime_ns = lazy_mtime.require_or_classify()?;
             let _permit = self.decode_gate.acquire_foreground(cancel)?;
             let pixels = generate_lod_pixels(
@@ -1634,7 +1671,7 @@ impl<'a> LazyMtime<'a> {
 }
 
 /// 判断路径是否为 UNC / SMB 网络路径（Windows `\\server\share` 或 `\\?\UNC\...`）。
-fn is_unc_path(path: &Path) -> bool {
+pub(crate) fn is_unc_path(path: &Path) -> bool {
     if let Some(Component::Prefix(prefix)) = path.components().next() {
         return matches!(
             prefix.kind(),

@@ -75,8 +75,9 @@ Item {
     readonly property real worldHeight: Math.max(40, nodeRoot.nodeHeight)
     readonly property real naturalMaxEdge: Math.max(nodeRoot.naturalWidth, nodeRoot.naturalHeight)
 
-    // 渐进式三级互斥 LOD：400px 缩略图 -> 2560px 高清预览 -> 动态封顶 3072px 超清（全链路走 Rust FFI 色彩管理，零 Qt QImageReader 依赖）
+    // 渐进式三级互斥 LOD：缩略图（跟随当前活跃桶）-> 2560px 高清预览 -> 动态封顶 3072px 超清（全链路走 Rust FFI 色彩管理，零 Qt QImageReader 依赖）
     readonly property real screenMaxEdgePx: Math.max(nodeRoot.width, nodeRoot.height) * nodeRoot.viewDpr
+    readonly property int thumbLodThresholdPx: Math.round(AppShellController.recommendedThumbBucket * 0.88)
     readonly property bool inViewport: {
         if (!nodeRoot.boardActive) return false
         const rad = nodeRoot.nodeRotation * Math.PI / 180.0
@@ -90,7 +91,7 @@ Item {
             && (cy + halfAabbH >= -64) && (cy - halfAabbH <= nodeRoot.viewportHeight + 64)
     }
     readonly property bool wantPreviewLod: nodeRoot.isPlainImage && nodeRoot.previewUrl.length > 0
-        && nodeRoot.inViewport && nodeRoot.screenMaxEdgePx > 340
+        && nodeRoot.inViewport && nodeRoot.screenMaxEdgePx > nodeRoot.thumbLodThresholdPx
     readonly property bool wantUltraLod: nodeRoot.wantPreviewLod
         && nodeRoot.naturalMaxEdge > 2560 && nodeRoot.screenMaxEdgePx > 2200
     readonly property int ultraMaxEdge: Math.max(2560, Math.min(3072,

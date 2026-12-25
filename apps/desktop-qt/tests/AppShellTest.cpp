@@ -299,6 +299,12 @@ private slots:
         QCOMPARE(l.speedBucket, 512);
         QCOMPARE(l.qualityBucket, 768);
 
+        // 4K @ 200% 与 4K @ 150% 物理宽相同，统一使用 768 桶避免 DPR 倒挂与 LRU 抖动
+        const auto l200 = miaopic::computeDisplayTierProfile(3840, 2.0);
+        QCOMPARE(l200.tierName, QStringLiteral("L"));
+        QCOMPARE(l200.speedBucket, 512);
+        QCOMPARE(l200.qualityBucket, 768);
+
         const auto xl = miaopic::computeDisplayTierProfile(5120, 2.0);
         QCOMPARE(xl.tierName, QStringLiteral("XL"));
         QCOMPARE(xl.tierCode, uint8_t(3));

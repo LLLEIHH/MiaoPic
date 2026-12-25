@@ -124,7 +124,7 @@ MModal {
                                 anchors.fill: parent
                                 asynchronous: true; cache: false; fillMode: Image.PreserveAspectFit
                                 source: drawerModal.open && mWrap.itemId.length > 0
-                                    ? ("image://miaopic-thumb/asset/" + mWrap.itemId + "?tier=speed&bucket=384") : ""
+                                    ? ("image://miaopic-thumb/asset/" + mWrap.itemId + "?edge=384&prio=med") : ""
                             }
                             Rectangle {
                                 visible: mWrap.isCover

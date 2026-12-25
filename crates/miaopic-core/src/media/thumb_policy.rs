@@ -3,12 +3,15 @@
 use std::sync::OnceLock;
 
 use super::format::ImageFormat;
-use super::resize::fit_dimensions;
 
 pub const STANDARD_BUCKETS: [u32; 4] = [384, 512, 768, 1024];
-pub const PASSTHROUGH_MAX_FILE_BYTES: u64 = 512 * 1024;
+pub const PASSTHROUGH_MAX_FILE_BYTES: u64 = 128 * 1024;
 pub const SPEED_EXTREME_MAX_LONG_EDGE: u32 = 1600;
 pub const QUALITY_EXTREME_MAX_LONG_EDGE: u32 = 3072;
+/// 等像素面积等效边长系数（1:1 方图约 0.88×bucket，省 22.5% 内存/体积，同时保持 4:3/3:4 ≈ 1.01×bucket）。
+pub const AREA_BUDGET_EDGE_RATIO: f64 = 0.88;
+/// 长/宽图连续短边保护下限系数（与等面积曲线在 r≈1.49 平滑衔接，彻底消除 0.4/2.5 断层）。
+pub const SHORT_EDGE_FLOOR_RATIO: f64 = 0.72;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[repr(u8)]
@@ -57,10 +60,24 @@ impl ThumbTier {
     }
 
     pub fn memory_budget_bytes(self, total_system_ram_bytes: u64) -> usize {
+        self.memory_budget_bytes_for_display(DisplayTier::L, total_system_ram_bytes)
+    }
+
+    /// 结合显示器档位计算内存 LRU 上限：XL 质量档（1024 桶，单张 RGBA8 约 3–4 MiB）放宽至 192–256 MiB 防滚屏抖动。
+    pub fn memory_budget_bytes_for_display(
+        self,
+        display_tier: DisplayTier,
+        total_system_ram_bytes: u64,
+    ) -> usize {
         const MIB: u64 = 1024 * 1024;
-        match self {
-            Self::Speed => (total_system_ram_bytes / 128).clamp(64 * MIB, 96 * MIB) as usize,
-            Self::Quality => (total_system_ram_bytes / 64).clamp(128 * MIB, 160 * MIB) as usize,
+        match (self, display_tier) {
+            (Self::Speed, _) => (total_system_ram_bytes / 128).clamp(64 * MIB, 96 * MIB) as usize,
+            (Self::Quality, DisplayTier::XL) => {
+                (total_system_ram_bytes / 48).clamp(192 * MIB, 256 * MIB) as usize
+            }
+            (Self::Quality, _) => {
+                (total_system_ram_bytes / 64).clamp(128 * MIB, 160 * MIB) as usize
+            }
         }
     }
 }
@@ -123,22 +140,20 @@ impl DisplayTier {
         }
     }
 
-    pub fn base_bucket(self, tier: ThumbTier, max_dpr: f32) -> u32 {
+    pub fn base_bucket(self, tier: ThumbTier, _max_dpr: f32) -> u32 {
         match (self, tier) {
             (Self::S, ThumbTier::Speed) => 384,
             (Self::S, ThumbTier::Quality) | (Self::M | Self::L, ThumbTier::Speed) => 512,
-            (Self::M, ThumbTier::Quality) | (Self::XL, ThumbTier::Speed) => 768,
-            (Self::L, ThumbTier::Quality) => if max_dpr >= 1.75 { 1024 } else { 768 },
+            (Self::M | Self::L, ThumbTier::Quality) | (Self::XL, ThumbTier::Speed) => 768,
             (Self::XL, ThumbTier::Quality) => 1024,
         }
     }
 
     pub fn skip_threshold(self) -> u32 {
         match self {
-            Self::S => 512,
-            Self::M => 768,
-            Self::L => 1024,
-            Self::XL => 1280,
+            Self::S => 384,
+            Self::M | Self::L => 512,
+            Self::XL => 768,
         }
     }
 }
@@ -183,30 +198,46 @@ pub struct ThumbGeometryPlan {
     pub is_cropped: bool,
 }
 
-/// 按宽高比计算常规等比缩放或极端长/宽图防糊裁切方案。
+/// 按等像素面积 + 连续短边保护计算目标尺寸（不放大原图，供落盘规划与缓存解码期 `edge` 缩放共用）。
+pub(crate) fn compute_area_balanced_dims(src_w: u32, src_h: u32, target_edge: u32) -> (u32, u32) {
+    if src_w == 0 || src_h == 0 {
+        return (1, 1);
+    }
+    if target_edge == 0 {
+        return (src_w, src_h);
+    }
+    let (short_src, long_src) = (src_w.min(src_h), src_w.max(src_h));
+    let aspect = f64::from(long_src) / f64::from(short_src);
+    let area_short = (f64::from(target_edge) * AREA_BUDGET_EDGE_RATIO) / aspect.sqrt();
+    let floor_short = f64::from(target_edge) * SHORT_EDGE_FLOOR_RATIO;
+    let ideal_short = area_short.max(floor_short).round().max(1.0) as u32;
+    let target_short = short_src.min(ideal_short).max(1);
+    let scale = f64::from(target_short) / f64::from(short_src);
+    let scaled_long = ((f64::from(long_src) * scale).round().max(1.0) as u32).min(long_src);
+    if src_h >= src_w {
+        (target_short, scaled_long)
+    } else {
+        (scaled_long, target_short)
+    }
+}
+
+/// 按等像素面积 + 连续短边保护计算缩放或极端长/宽图防糊裁切方案（消除 0.4/2.5 跳变断层）。
 pub fn plan_thumb_geometry(src_w: u32, src_h: u32, bucket: u32, tier: ThumbTier) -> ThumbGeometryPlan {
     if src_w == 0 || src_h == 0 {
         return ThumbGeometryPlan { target_w: 1, target_h: 1, crop_src: None, is_cropped: false };
     }
     let safe_bucket = quantize_disk_bucket(bucket);
-    let ratio = f64::from(src_w) / f64::from(src_h);
-    if (0.4..=2.5).contains(&ratio) {
-        let (target_w, target_h) = fit_dimensions(src_w, src_h, safe_bucket);
-        return ThumbGeometryPlan { target_w, target_h, crop_src: None, is_cropped: false };
-    }
-
-    let (short_edge, long_edge) = (src_w.min(src_h), src_w.max(src_h));
-    let target_short = short_edge.min(((f64::from(safe_bucket) * 0.75).round() as u32).max(1)).max(1);
-    let scale = f64::from(target_short) / f64::from(short_edge);
-    let scaled_long = (f64::from(long_edge) * scale).round().max(1.0) as u32;
+    let (short_src, long_src) = (src_w.min(src_h), src_w.max(src_h));
+    let (tw, th) = compute_area_balanced_dims(src_w, src_h, safe_bucket);
+    let (target_short, scaled_long) = (tw.min(th), tw.max(th));
     let hard_cap = tier.extreme_long_edge_cap();
 
     if scaled_long <= hard_cap {
-        let (target_w, target_h) = if src_h >= src_w { (target_short, scaled_long) } else { (scaled_long, target_short) };
-        return ThumbGeometryPlan { target_w, target_h, crop_src: None, is_cropped: false };
+        return ThumbGeometryPlan { target_w: tw, target_h: th, crop_src: None, is_cropped: false };
     }
 
-    let crop_long = ((f64::from(hard_cap) / scale).round() as u32).clamp(1, long_edge);
+    let scale = f64::from(target_short) / f64::from(short_src);
+    let crop_long = ((f64::from(hard_cap) / scale).round() as u32).clamp(1, long_src);
     if src_h >= src_w {
         ThumbGeometryPlan {
             target_w: target_short,

@@ -186,7 +186,7 @@ Item {
             if (!item || item.isOffline) continue
             const base = item.thumbUrl ? String(item.thumbUrl) : ""
             if (base.length === 0) continue
-            const fullUrl = base + (base.indexOf("?") >= 0 ? "&" : "?") + "tier=speed&bucket=384&prio=med"
+            const fullUrl = base + (base.indexOf("?") >= 0 ? "&" : "?") + "edge=384&prio=med"
             if (card.failedThumbs[fullUrl]) continue
             out.push(fullUrl)
         }

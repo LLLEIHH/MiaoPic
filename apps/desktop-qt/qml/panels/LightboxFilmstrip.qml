@@ -94,7 +94,7 @@ Item {
                 source: {
                     if (!stripRoot.mounted || !cell.meta || !cell.meta.thumbUrl) return ""
                     const u = String(cell.meta.thumbUrl)
-                    return u + (u.indexOf("?") >= 0 ? "&" : "?") + "tier=speed&bucket=384&prio=med"
+                    return u + (u.indexOf("?") >= 0 ? "&" : "?") + "edge=128&prio=med"
                 }
             }
 

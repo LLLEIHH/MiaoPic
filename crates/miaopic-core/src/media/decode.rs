@@ -268,20 +268,28 @@ pub(crate) fn decode_raw_with_icc(
                         target_edge_hint.unwrap_or(super::tile_engine::DEFAULT_OVERVIEW_MAX_EDGE),
                     );
                 }
-                // 超大静态 WebP 缩略图解到 2×bucket 边长即可保留 Lanczos3 锐度并省去 4×–16× 像素内存（B#11）
+                // 超大静态 WebP 缩略图解到 2×目标边长即可保留 Lanczos3 锐度并省去 4×–16× 像素内存（对齐等面积规划，不压扁裁切长图）
                 if let Some(edge) = target_edge_hint.filter(|&e| e > 0) {
-                    let decode_cap = edge.saturating_mul(2).max(edge);
-                    let long_edge = ww.max(wh);
-                    if long_edge > decode_cap {
-                        let scale = f64::from(decode_cap) / f64::from(long_edge);
-                        let tw = ((f64::from(ww) * scale).round() as u32).max(1);
-                        let th = ((f64::from(wh) * scale).round() as u32).max(1);
-                        if let Ok(scaled) = decode_webp_scaled(bytes, tw, th) {
-                            let icc = crate::color_core::extract_webp_icc(bytes);
-                            let orient = extract_exif_orientation(fmt, bytes);
-                            let oriented = apply_exif_orientation(scaled, orient);
-                            let (nat_w, nat_h) = if orient >= 5 { (wh, ww) } else { (ww, wh) };
-                            return Ok((oriented, nat_w, nat_h, icc));
+                    let plan_opt = (edge <= 1024)
+                        .then(|| super::thumb_policy::plan_thumb_geometry(ww, wh, edge, tier));
+                    let skip_prescale = plan_opt.is_some_and(|p| p.is_cropped);
+                    if !skip_prescale {
+                        let planned_edge = plan_opt
+                            .map(|p| p.target_w.max(p.target_h))
+                            .unwrap_or(edge);
+                        let decode_cap = planned_edge.saturating_mul(2).max(edge);
+                        let long_edge = ww.max(wh);
+                        if long_edge > decode_cap {
+                            let scale = f64::from(decode_cap) / f64::from(long_edge);
+                            let tw = ((f64::from(ww) * scale).round() as u32).max(1);
+                            let th = ((f64::from(wh) * scale).round() as u32).max(1);
+                            if let Ok(scaled) = decode_webp_scaled(bytes, tw, th) {
+                                let icc = crate::color_core::extract_webp_icc(bytes);
+                                let orient = extract_exif_orientation(fmt, bytes);
+                                let oriented = apply_exif_orientation(scaled, orient);
+                                let (nat_w, nat_h) = if orient >= 5 { (wh, ww) } else { (ww, wh) };
+                                return Ok((oriented, nat_w, nat_h, icc));
+                            }
                         }
                     }
                 }
