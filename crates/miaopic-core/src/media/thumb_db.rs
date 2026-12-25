@@ -623,6 +623,34 @@ fn ensure_schema_columns(conn: &Connection) -> MiaoResult<()> {
     Ok(())
 }
 
+/// 以只读方式查询本地 `{cache_root}/thumb_cache.db` 中已落盘缩略图的 `(source_hash, max_bucket_size)` 列表。
+/// 供 NAS 同步补传缩略图与 `sync_pushed_thumbs` 做差集，彻底消除前 64 条未生成资产导致的长尾饥饿。
+pub fn list_cached_hash_buckets(cache_root: &Path) -> Vec<(String, u32)> {
+    let db_path = cache_root.join("thumb_cache.db");
+    if !db_path.is_file() {
+        return Vec::new();
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(conn) = Connection::open_with_flags(&db_path, flags) else {
+        return Vec::new();
+    };
+    let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 1000;");
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT source_hash, MAX(bucket_size)
+         FROM thumb_cache
+         WHERE source_hash != '' AND bucket_size > 0
+         GROUP BY source_hash",
+    ) else {
+        return Vec::new();
+    };
+    stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u32))
+    })
+    .ok()
+    .map(|rows| rows.flatten().collect())
+    .unwrap_or_default()
+}
+
 #[inline]
 fn atomic_sub(val: &AtomicU64, delta: u64) {
     let mut cur = val.load(Ordering::Relaxed);

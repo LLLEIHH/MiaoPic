@@ -48,6 +48,7 @@ class SyncController : public QObject {
     Q_PROPERTY(QString deviceId READ deviceId NOTIFY syncStateChanged)
     Q_PROPERTY(bool thinClient READ thinClient NOTIFY syncStateChanged)
     Q_PROPERTY(bool autoSync READ autoSync NOTIFY syncStateChanged)
+    Q_PROPERTY(int nasDiskScanIntervalSec READ nasDiskScanIntervalSec NOTIFY syncStateChanged)
 
     Q_PROPERTY(bool syncing READ syncing NOTIFY syncingChanged)
     Q_PROPERTY(QVariantMap lastReport READ lastReport NOTIFY lastReportChanged)
@@ -66,6 +67,7 @@ public:
     void stopTimers() {
         m_autoSyncTimer.stop();
         m_mutationSyncDebounce.stop();
+        m_nasDiskScanTimer.stop();
     }
 
     // 多库切换与创建
@@ -83,15 +85,19 @@ public:
     void initNasSharedRoot(const QString& nasDir, const QString& nameHint = QString());
     Q_INVOKABLE void saveSyncConfig(const QString& backendType, const QString& remotePath,
                                     const QString& deviceId, bool thinClient, bool autoSync,
-                                    bool ensureManagedRoot = false) {
+                                    bool ensureManagedRoot = false,
+                                    int nasDiskScanIntervalSec = 0) {
         saveSyncConfigInternal(backendType, remotePath, deviceId, thinClient, autoSync,
-                               ensureManagedRoot, false);
+                               ensureManagedRoot, false, nasDiskScanIntervalSec);
     }
     Q_INVOKABLE void saveAndSync(const QString& backendType, const QString& remotePath,
-                                 const QString& deviceId, bool thinClient, bool autoSync) {
-        saveSyncConfigInternal(backendType, remotePath, deviceId, thinClient, autoSync, false, true);
+                                 const QString& deviceId, bool thinClient, bool autoSync,
+                                 int nasDiskScanIntervalSec = 0) {
+        saveSyncConfigInternal(backendType, remotePath, deviceId, thinClient, autoSync, false, true,
+                               nasDiskScanIntervalSec);
     }
-    Q_INVOKABLE void syncNow() { syncNowInternal(false); }
+    Q_INVOKABLE void syncNow() { syncNowInternal(false, true); }
+    Q_INVOKABLE void syncMetadataOnly() { syncNowInternal(true, false); }
     Q_INVOKABLE void fetchOriginal(const QString& assetId);
     Q_INVOKABLE void refreshNasTrashStatus();
     Q_INVOKABLE void emptyNasTrash();
@@ -119,6 +125,7 @@ public:
     [[nodiscard]] QString deviceId() const { return m_deviceId; }
     [[nodiscard]] bool thinClient() const noexcept { return m_thinClient; }
     [[nodiscard]] bool autoSync() const noexcept { return m_autoSync; }
+    [[nodiscard]] int nasDiskScanIntervalSec() const noexcept { return m_nasDiskScanIntervalSec; }
 
     [[nodiscard]] bool syncing() const noexcept { return m_syncing; }
     [[nodiscard]] QVariantMap lastReport() const { return m_lastReport; }
@@ -152,7 +159,7 @@ private:
     void onLibraryStateUpdated();
     void onLibraryDataMutated();
     void updateAutoSyncTimerState();
-    void syncNowInternal(bool silent);
+    void syncNowInternal(bool silent, bool scanDisk = true);
     void recordRecentLibrary(const QString& dbPath, const QString& nameHint = QString(),
                              const QString& displayDirOverride = QString(), bool nasShared = false,
                              const QString& nasLibraryId = QString());
@@ -161,7 +168,8 @@ private:
     void refreshRecentEntriesMeta();
     void saveSyncConfigInternal(const QString& backendType, const QString& remotePath,
                                 const QString& deviceId, bool thinClient, bool autoSync,
-                                bool ensureManaged, bool triggerSyncAfter);
+                                bool ensureManaged, bool triggerSyncAfter,
+                                int nasDiskScanIntervalSec = 0);
     void applyStatusObject(const QJsonObject& obj);
     void setSyncing(bool value);
     void showToast(const QString& text, const QString& tone = QStringLiteral("info"));
@@ -197,6 +205,7 @@ private:
     QString m_deviceId;
     bool m_thinClient = false;
     bool m_autoSync = false;
+    int m_nasDiskScanIntervalSec = 240;
 
     bool m_syncing = false;
     QVariantMap m_lastReport;
@@ -206,9 +215,11 @@ private:
     QString m_lastStatusRefreshedDbKey;
     uint64_t m_lastStatusRefreshedEpoch = 0;
     uint64_t m_libraryGen = 0;
+    uint64_t m_nasOpenScanDoneGen = 0;
     uint64_t m_statusSeq = 0;
     QTimer m_autoSyncTimer;
     QTimer m_mutationSyncDebounce;
+    QTimer m_nasDiskScanTimer;
 };
 
 }  // namespace miaopic

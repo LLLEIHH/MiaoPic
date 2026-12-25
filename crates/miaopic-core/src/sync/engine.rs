@@ -6,29 +6,52 @@
 //! 5. 无锁 Push + 短 RW 锁仅清理 `seq <= captured_seq`；
 //! 6. 无锁 CAS 缩略图/原图同步（遵守 `thin_client` 与 `sync_pushed_*` 缓存）。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 
 use crate::db::pool;
 use crate::error::{MiaoError, MiaoResult};
-use crate::media::CacheStore;
+use crate::media::{thumb_db, CacheStore};
 use crate::sync::backend::SyncBackend;
 use crate::sync::cas;
+use crate::sync::disk_scan::{self, DiskScanOptions};
 use crate::sync::hlc::{system_now_ms, HlcClock, HlcTimestamp};
 use crate::sync::merge;
-use crate::sync::nas_scan;
 use crate::sync::oplog::{decode_jsonl, encode_jsonl, oplog_segment_key, OpEntry, OpKind};
 use crate::sync::tracker;
-use crate::sync::SyncRunReport;
+use crate::sync::{SyncRunReport, SyncScanPolicy};
 
 const MAX_SYNC_THUMB_PROBES: u32 = 64;
+const MAX_SYNC_THUMB_UPLOADS_PER_CYCLE: usize = 256;
+const CHECKPOINT_KEY: &str = "snapshots/checkpoint.json";
+const SNAPSHOT_COMPACT_MIN_SEGS: usize = 32;
+const SNAPSHOT_COMPACT_DELTA_SEGS: usize = 16;
 
 static SYNC_IN_FLIGHT: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// NAS 共享目录级 `mtime` 快速跳过缓存（按 `root_id|normalized_root_path` 隔离，重定位自动失效）。
+static NAS_DIR_MTIME_CACHE: LazyLock<Mutex<HashMap<String, HashMap<String, i64>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SnapshotCheckpoint {
+    version: u32,
+    created_at: i64,
+    covered_segments: Vec<String>,
+    ops: Vec<OpEntry>,
+}
+
+fn oplog_device_from_key(key: &str) -> Option<&str> {
+    let rest = key.strip_prefix("oplogs/")?;
+    let (dev, file) = rest.split_once('/')?;
+    (!dev.is_empty() && file.ends_with(".jsonl")).then_some(dev)
+}
 
 struct SyncRunGuard(String);
 
@@ -86,6 +109,13 @@ fn is_delete_op(kind: &OpKind) -> bool {
             | OpKind::AssetTagSet { present: false, .. }
             | OpKind::AssetFolderSet { present: false, .. }
             | OpKind::PluginMetaSet { present: false, .. }
+            | OpKind::AssetExifSet { present: false, .. }
+            | OpKind::AssetAiMetaSet { present: false, .. }
+            | OpKind::StackDelete { .. }
+            | OpKind::StackItemSet { present: false, .. }
+            | OpKind::SmartFolderDelete { .. }
+            | OpKind::ReferencePackDelete { .. }
+            | OpKind::ReferencePackItemSet { present: false, .. }
     )
 }
 
@@ -129,6 +159,45 @@ fn record_pushed_thumbs(tx: &Connection, thumbs: &[(String, u32)]) -> MiaoResult
     Ok(())
 }
 
+/// 将当前状态压缩写入远端 `snapshots/checkpoint.json`，供新设备冷启加入大库时一次加载。
+pub fn compact_snapshot_checkpoint(
+    db_path: &Path,
+    backend: &dyn SyncBackend,
+    root_id: &str,
+    device_id: &str,
+) -> MiaoResult<usize> {
+    let checkpoint = pool::with_ro(db_path, |db| {
+        let mut clock = HlcClock::new(device_id);
+        merge::seed_hlc_clock(db.conn(), &mut clock);
+        let ops = tracker::collect_bootstrap_ops(db.conn(), root_id, &mut clock, device_id)?;
+        let mut stmt = db
+            .conn()
+            .prepare("SELECT segment_key FROM sync_applied_logs ORDER BY segment_key ASC")?;
+        let covered_segments: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(SnapshotCheckpoint {
+            version: 1,
+            created_at: system_now_ms() as i64,
+            covered_segments,
+            ops,
+        })
+    })?;
+    let seg_count = checkpoint.covered_segments.len();
+    let bytes = serde_json::to_vec(&checkpoint)
+        .map_err(|e| MiaoError::Unknown(format!("序列化检查点快照失败: {e}")))?;
+    backend.put_atomic(CHECKPOINT_KEY, &bytes)?;
+    let _ = pool::with_rw(db_path, |db| {
+        db.conn().execute(
+            "INSERT INTO sync_meta (key, value) VALUES ('last_snapshot_seg_count', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![seg_count.to_string()],
+        )?;
+        Ok(())
+    });
+    Ok(checkpoint.ops.len())
+}
+
 /// 执行一次完整的统一双向增量同步。
 pub(crate) fn run_incremental_sync(
     db_path: &Path,
@@ -136,6 +205,7 @@ pub(crate) fn run_incremental_sync(
     backend: &dyn SyncBackend,
     device_id: &str,
     mode: SyncMode,
+    scan_policy: SyncScanPolicy,
 ) -> MiaoResult<SyncRunReport> {
     let dev = device_id.trim();
     if dev.is_empty() {
@@ -152,31 +222,25 @@ pub(crate) fn run_incremental_sync(
     let root_id = mode.root_id().to_string();
 
     // 1. 短 RW 锁：准备同步表、采集 Pull 前本机增量并预写水位
-    let (mut captured_seq, mut local_ops, mut consumed_seqs, applied_keys) =
-        pool::with_rw(db_path, |db| {
-            merge::ensure_sync_tables(db.conn())?;
-            merge::seed_hlc_clock(db.conn(), &mut clock);
+    let (
+        mut captured_seq,
+        mut local_ops,
+        mut consumed_seqs,
+        mut applied_keys,
+        mut device_cursors,
+        was_bootstrapped,
+    ) = pool::with_rw(db_path, |db| {
+        merge::ensure_sync_tables(db.conn())?;
+        merge::seed_hlc_clock(db.conn(), &mut clock);
 
-            let seq = tracker::max_change_seq(db.conn())?;
-            let (ops, seqs) = if !tracker::is_bootstrapped_for_root(db.conn(), &root_id)? {
-                let mut init =
-                    tracker::collect_bootstrap_ops(db.conn(), &root_id, &mut clock, dev)?;
-                let mut c_seqs = Vec::new();
-                if seq > 0 {
-                    let extra = tracker::materialize_dirty_ops_scoped(
-                        db.conn(),
-                        &root_id,
-                        0,
-                        seq,
-                        &mut clock,
-                        dev,
-                    )?;
-                    c_seqs = extra.consumed_seqs;
-                    init.extend(extra.ops.into_iter().filter(|op| is_delete_op(&op.kind)));
-                }
-                (init, c_seqs)
-            } else {
-                let mat = tracker::materialize_dirty_ops_scoped(
+        let bootstrapped = tracker::is_bootstrapped_for_root(db.conn(), &root_id)?;
+        let seq = tracker::max_change_seq(db.conn())?;
+        let (ops, seqs) = if !bootstrapped {
+            let mut init =
+                tracker::collect_bootstrap_ops(db.conn(), &root_id, &mut clock, dev)?;
+            let mut c_seqs = Vec::new();
+            if seq > 0 {
+                let extra = tracker::materialize_dirty_ops_scoped(
                     db.conn(),
                     &root_id,
                     0,
@@ -184,37 +248,87 @@ pub(crate) fn run_incremental_sync(
                     &mut clock,
                     dev,
                 )?;
-                (mat.ops, mat.consumed_seqs)
-            };
-
-            if !ops.is_empty() {
-                let tx = db.conn_mut().transaction()?;
-                merge::record_local_op_watermarks(&tx, &ops)?;
-                tx.commit()?;
+                c_seqs = extra.consumed_seqs;
+                init.extend(extra.ops.into_iter().filter(|op| is_delete_op(&op.kind)));
             }
+            (init, c_seqs)
+        } else {
+            let mat = tracker::materialize_dirty_ops_scoped(
+                db.conn(),
+                &root_id,
+                0,
+                seq,
+                &mut clock,
+                dev,
+            )?;
+            (mat.ops, mat.consumed_seqs)
+        };
 
-            let mut stmt = db.conn().prepare("SELECT segment_key FROM sync_applied_logs")?;
-            let keys: HashSet<String> = stmt
-                .query_map([], |r| r.get::<_, String>(0))?
-                .collect::<Result<_, _>>()?;
-            Ok((seq, ops, seqs, keys))
-        })?;
-
-    // 2a. 无锁 Pull 远端未应用 OpLog 分片
-    let mut pending_segments: Vec<(String, Vec<OpEntry>)> = Vec::new();
-    for key in backend.list_prefix("oplogs")? {
-        if !key.ends_with(".jsonl") || applied_keys.contains(&key) {
-            continue;
+        if !ops.is_empty() {
+            let tx = db.conn_mut().transaction()?;
+            merge::record_local_op_watermarks(&tx, &ops)?;
+            tx.commit()?;
         }
-        if let Some(bytes) = backend.get(&key)? {
-            let entries = decode_jsonl(&bytes)?;
-            report.pulled_segments += 1;
-            report.pulled_ops += entries.len() as u32;
-            pending_segments.push((key, entries));
+
+        let mut stmt = db.conn().prepare("SELECT segment_key FROM sync_applied_logs")?;
+        let keys: HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<_, _>>()?;
+        let mut cstmt =
+            db.conn().prepare("SELECT device_id, last_segment_key FROM sync_device_cursors")?;
+        let cursors: HashMap<String, String> = cstmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<_, _>>()?;
+        Ok((seq, ops, seqs, keys, cursors, bootstrapped))
+    })?;
+
+    // 2a. 无锁 Pull：新设备冷启优先消费 snapshots/checkpoint.json，再按设备游标增量拉取未应用 OpLog 分片
+    let mut checkpoint_ops: Vec<OpEntry> = Vec::new();
+    let mut checkpoint_covered: Vec<String> = Vec::new();
+    if !was_bootstrapped && applied_keys.is_empty() {
+        if let Ok(Some(raw)) = backend.get(CHECKPOINT_KEY) {
+            if let Ok(cp) = serde_json::from_slice::<SnapshotCheckpoint>(&raw) {
+                report.pulled_ops += cp.ops.len() as u32;
+                for seg in &cp.covered_segments {
+                    applied_keys.insert(seg.clone());
+                    if let Some(d) = oplog_device_from_key(seg) {
+                        let slot = device_cursors.entry(d.to_string()).or_default();
+                        if seg.as_str() > slot.as_str() {
+                            *slot = seg.clone();
+                        }
+                    }
+                }
+                checkpoint_covered = cp.covered_segments;
+                checkpoint_ops = cp.ops;
+            }
         }
     }
 
-    // 2b. 短 RW 锁：吸收 Pull 期间并发编辑 → 屏蔽触发器合并远端 OpLog
+    let mut pending_segments: Vec<(String, Vec<OpEntry>)> = Vec::new();
+    let mut by_device: HashMap<String, Vec<String>> = HashMap::new();
+    for key in backend.list_prefix("oplogs")? {
+        if let Some(d) = oplog_device_from_key(&key) {
+            by_device.entry(d.to_string()).or_default().push(key);
+        }
+    }
+    let mut newly_advanced_cursors: HashMap<String, String> = HashMap::new();
+    for (seg_dev, mut keys) in by_device {
+        keys.sort();
+        for key in keys {
+            if applied_keys.contains(&key) {
+                continue;
+            }
+            if let Some(bytes) = backend.get(&key)? {
+                let entries = decode_jsonl(&bytes)?;
+                report.pulled_segments += 1;
+                report.pulled_ops += entries.len() as u32;
+                newly_advanced_cursors.insert(seg_dev.clone(), key.clone());
+                pending_segments.push((key, entries));
+            }
+        }
+    }
+
+    // 2b. 短 RW 锁：吸收 Pull 期间并发编辑 → 屏蔽触发器合并检查点 + 远端 OpLog
     pool::with_rw(db_path, |db| {
         absorb_dirty_since(
             db.conn_mut(),
@@ -230,11 +344,11 @@ pub(crate) fn run_incremental_sync(
             .query_row("SELECT EXISTS(SELECT 1 FROM sync_deferred_ops)", [], |r| r.get::<_, i64>(0))
             .unwrap_or(0)
             != 0;
-        if !pending_segments.is_empty() || has_deferred {
+        if !checkpoint_ops.is_empty() || !pending_segments.is_empty() || has_deferred {
             let now_ms = system_now_ms();
             let tx = db.conn_mut().transaction()?;
-            let mut flat = Vec::new();
-            let mut seg_keys = Vec::with_capacity(pending_segments.len());
+            let mut flat = checkpoint_ops;
+            let mut seg_keys = checkpoint_covered;
             for (k, entries) in pending_segments {
                 seg_keys.push(k);
                 flat.extend(entries);
@@ -247,19 +361,61 @@ pub(crate) fn run_incremental_sync(
                     "INSERT OR IGNORE INTO sync_applied_logs (segment_key, applied_at) VALUES (?1, ?2)",
                     params![k, now_ms as i64],
                 )?;
+                if let Some(d) = oplog_device_from_key(k) {
+                    let cur = newly_advanced_cursors.entry(d.to_string()).or_default();
+                    if k.as_str() > cur.as_str() {
+                        *cur = k.clone();
+                    }
+                }
+            }
+            for (d, last_k) in &newly_advanced_cursors {
+                if !last_k.is_empty() {
+                    tx.execute(
+                        "INSERT INTO sync_device_cursors (device_id, last_segment_key) VALUES (?1, ?2)
+                         ON CONFLICT(device_id) DO UPDATE SET
+                           last_segment_key = CASE WHEN excluded.last_segment_key > sync_device_cursors.last_segment_key
+                                                   THEN excluded.last_segment_key
+                                                   ELSE sync_device_cursors.last_segment_key END",
+                        params![d, last_k],
+                    )?;
+                }
             }
             tx.commit()?;
         }
         Ok(())
     })?;
 
-    // 2c. NAS 模式：无锁两阶段增量扫盘
-    if let SyncMode::NasIndexed { ref root_path, ref nas_library_id, .. } = mode {
-        let s = nas_scan::scan_nas_disk_pooled(db_path, &root_id, Path::new(root_path), nas_library_id)?;
-        report.disk_folders_added = s.folders_added;
-        report.disk_added = s.assets_added;
-        report.disk_restored = s.assets_restored;
-        report.disk_offline = s.assets_marked_offline;
+    // 2c. NAS 模式：仅当策略为 `WithDiskScan` 时执行无锁两阶段增量扫盘（复用目录 mtime 缓存）
+    if matches!(scan_policy, SyncScanPolicy::WithDiskScan) {
+        if let SyncMode::NasIndexed { ref root_path, ref nas_library_id, .. } = mode {
+            let cache_key = format!(
+                "{root_id}|{}",
+                crate::db::indexed_fs::normalize_path_key(Path::new(root_path))
+            );
+            let mut dir_mtimes = NAS_DIR_MTIME_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&cache_key)
+                .unwrap_or_default();
+            let mut scan_opts = DiskScanOptions::nas_shared(nas_library_id.clone());
+            scan_opts.dir_mtime_cache = Some(&mut dir_mtimes);
+            let scan_res =
+                disk_scan::scan_disk_pooled(db_path, &root_id, Path::new(root_path), &mut scan_opts);
+            NAS_DIR_MTIME_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(cache_key, dir_mtimes);
+            let s = scan_res?;
+            report.disk_scanned = true;
+            report.disk_folders_added = s.folders_added;
+            report.disk_folders_removed = s.folders_removed;
+            report.disk_added = s.assets_added;
+            report.disk_updated = s.assets_updated;
+            report.disk_restored = s.assets_restored;
+            report.disk_relocated = s.assets_relocated;
+            report.disk_offline = s.assets_marked_offline;
+            report.updated_asset_ids = s.updated_asset_ids;
+        }
     }
 
     // 2d. 短 RW 锁：吸收扫盘/并发编辑新增增量并准备 Push 载荷
@@ -318,7 +474,32 @@ pub(crate) fn run_incremental_sync(
         Ok(())
     })?;
 
-    // 4. 无锁 CAS 传输
+    // 4. 定期压缩检查点快照（加速新成员冷启加入大库）
+    let should_compact = pool::with_ro(db_path, |db| {
+        let total_segs: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM sync_applied_logs", [], |r| r.get(0))
+            .unwrap_or(0);
+        let last_compacted: usize = db
+            .conn()
+            .query_row(
+                "SELECT value FROM sync_meta WHERE key = 'last_snapshot_seg_count'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let total = total_segs.max(0) as usize;
+        Ok(total >= SNAPSHOT_COMPACT_MIN_SEGS
+            && total.saturating_sub(last_compacted) >= SNAPSHOT_COMPACT_DELTA_SEGS)
+    })
+    .unwrap_or(false);
+    if should_compact {
+        let _ = compact_snapshot_checkpoint(db_path, backend, &root_id, dev);
+    }
+
+    // 5. 无锁 CAS 传输
     match mode {
         SyncMode::Managed { root_id, root_path, thin_client } => {
             sync_managed_cas(db_path, cache_root, backend, &root_id, Path::new(&root_path), thin_client, &mut report)?;
@@ -441,7 +622,8 @@ fn sync_managed_cas(
     Ok(())
 }
 
-/// NAS 共享索引模式：增量补齐未上云的本地桶缩略图（绝不复制原图）。
+/// NAS 共享索引模式：直接从本机 `thumb_cache.db` 读取已落盘 `(source_hash, bucket)` 与 `sync_pushed_thumbs` 做差集补传，
+/// 彻底消除按 `imported_at DESC LIMIT 64` 盲扫未生成缩略图导致的长尾饥饿（绝不复制原图）。
 fn sync_nas_thumbs(
     db_path: &Path,
     cache_root: &Path,
@@ -450,38 +632,81 @@ fn sync_nas_thumbs(
     report: &mut SyncRunReport,
 ) -> MiaoResult<()> {
     let cache = CacheStore::new(cache_root);
-    let unpushed_hashes: Vec<String> = pool::with_ro(db_path, |db| {
-        let mut stmt = db.conn().prepare(
-            "SELECT DISTINCT a.file_hash
-             FROM assets a
-             LEFT JOIN sync_pushed_thumbs s ON s.file_hash = a.file_hash
-             WHERE a.root_id = ?1 AND a.is_trashed = 0 AND a.is_offline = 0
-               AND a.file_hash != '' AND s.file_hash IS NULL
-             ORDER BY a.imported_at DESC
-             LIMIT ?2",
+    let local_cached = thumb_db::list_cached_hash_buckets(cache_root);
+
+    let (active_hashes, pushed_map) = pool::with_ro(db_path, |db| {
+        let mut astmt = db.conn().prepare(
+            "SELECT DISTINCT file_hash FROM assets
+             WHERE root_id = ?1 AND is_trashed = 0 AND is_offline = 0 AND file_hash != ''",
         )?;
-        let rows = stmt
-            .query_map(params![nas_root_id, i64::from(MAX_SYNC_THUMB_PROBES)], |r| r.get(0))?
+        let active: HashSet<String> = astmt
+            .query_map(params![nas_root_id], |r| r.get::<_, String>(0))?
             .collect::<Result<_, _>>()?;
-        Ok(rows)
+        let mut pstmt = db.conn().prepare("SELECT file_hash, bucket FROM sync_pushed_thumbs")?;
+        let pushed: HashMap<String, u32> = pstmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u32)))?
+            .collect::<Result<_, _>>()?;
+        Ok((active, pushed))
     })?;
-    if unpushed_hashes.is_empty() {
+    if active_hashes.is_empty() {
+        return Ok(());
+    }
+
+    // 优先使用本机 thumb_cache.db 精确差集；若尚未建立 thumb_cache.db（如纯文件缓存场景）则回退探测未推送项
+    let mut upload_candidates: Vec<(String, u32, std::path::PathBuf)> = Vec::new();
+    if !local_cached.is_empty() {
+        for (hash, bucket) in local_cached {
+            if !active_hashes.contains(&hash) {
+                continue;
+            }
+            if pushed_map.get(&hash).copied().unwrap_or(0) >= bucket {
+                continue;
+            }
+            if let Ok(path) = cache.bucket_thumb_path(bucket, &hash) {
+                if path.is_file() {
+                    upload_candidates.push((hash, bucket, path));
+                    if upload_candidates.len() >= MAX_SYNC_THUMB_UPLOADS_PER_CYCLE {
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        let mut probed = 0u32;
+        for hash in &active_hashes {
+            if pushed_map.contains_key(hash) {
+                continue;
+            }
+            probed += 1;
+            let local_best = crate::media::STANDARD_BUCKETS
+                .iter()
+                .rev()
+                .find_map(|&b| {
+                    cache
+                        .contains_bucket_thumb(b, hash)
+                        .then(|| cache.bucket_thumb_path(b, hash).ok().map(|p| (b, p)))
+                        .flatten()
+                });
+            if let Some((bucket, path)) = local_best {
+                upload_candidates.push((hash.clone(), bucket, path));
+            }
+            if probed >= MAX_SYNC_THUMB_PROBES || upload_candidates.len() >= MAX_SYNC_THUMB_UPLOADS_PER_CYCLE {
+                break;
+            }
+        }
+    }
+
+    if upload_candidates.is_empty() {
         return Ok(());
     }
 
     let mut newly_recorded = Vec::new();
-    for hash in unpushed_hashes {
-        let local_best = crate::media::STANDARD_BUCKETS
-            .iter()
-            .rev()
-            .find_map(|&b| cache.contains_bucket_thumb(b, &hash).then(|| cache.bucket_thumb_path(b, &hash).ok().map(|p| (b, p))).flatten());
-        if let Some((bucket, path)) = local_best {
-            if let Ok(uploaded) = cas::upload_bucket_thumb_if_missing(backend, bucket, &hash, &path) {
-                if uploaded {
-                    report.thumbs_uploaded += 1;
-                }
-                newly_recorded.push((hash, bucket));
+    for (hash, bucket, path) in upload_candidates {
+        if let Ok(uploaded) = cas::upload_bucket_thumb_if_missing(backend, bucket, &hash, &path) {
+            if uploaded {
+                report.thumbs_uploaded += 1;
             }
+            newly_recorded.push((hash, bucket));
         }
     }
 

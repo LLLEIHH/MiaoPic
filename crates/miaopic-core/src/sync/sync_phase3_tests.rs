@@ -1,0 +1,458 @@
+//! 阶段 3 回归集成测试：
+//! 1. `ThumbEngine` 在 `skip_eager_stat = true` 下 `known_file_hash` 变更即时失效刷新；
+//! 2. `sync_nas_thumbs` 超过 64 条未生成缩略图素材时不饿死已有本地缩略图补传；
+//! 3. `SyncScanPolicy::MetadataOnly` vs `WithDiskScan` 拆频 + `snapshots/checkpoint.json` 冷启压缩；
+//! 4. A 类（phash/EXIF/AI+LoRA+FTS/叠放/标签颜色）与 B 类（智能文件夹/参考包）全员同步、删除不复活及 C 类零泄漏。
+
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+
+use rusqlite::params;
+use tempfile::TempDir;
+
+use crate::db::{LibrarySession, OpenOptions};
+use crate::media::thumb_db::COLOR_PIPE_VERSION;
+use crate::media::{
+    CacheStore, DisplayTier, ThumbCacheIndex, ThumbCacheRecord, ThumbEngine, ThumbEngineConfig,
+    ThumbPriority, ThumbRequest, ThumbTier,
+};
+use crate::sync::backend::{FsSyncBackend, SyncBackend};
+use crate::sync::engine::compact_snapshot_checkpoint;
+use crate::sync::nas_indexed::init_nas_shared_library;
+use crate::sync::{sync_now_with_policy, SyncScanPolicy};
+
+fn write_png(path: &Path, w: u32, h: u32, rgba: [u8; 4]) {
+    if let Some(p) = path.parent() {
+        fs::create_dir_all(p).unwrap();
+    }
+    let img = image::RgbaImage::from_pixel(w, h, image::Rgba(rgba));
+    img.save(path).unwrap();
+}
+
+#[test]
+fn thumb_engine_invalidates_l1_and_l2_on_known_file_hash_change_even_when_skip_eager_stat() {
+    let tmp = TempDir::new().unwrap();
+    let cache_root = tmp.path().join("cache");
+    let sync_dir = tmp.path().join("nas_sync");
+    fs::create_dir_all(&sync_dir).unwrap();
+    let img_path = tmp.path().join("photo.png");
+
+    // 1) 版本 v1：红图 64x64
+    write_png(&img_path, 64, 64, [240, 20, 20, 255]);
+    let (hash_v1, _, _) = crate::media::cache::content_hash_file(&img_path, 0).unwrap();
+
+    let mut cfg = ThumbEngineConfig::default();
+    cfg.sync_thumbs_dir = Some(sync_dir); // 触发 skip_eager_stat = true
+    let engine = ThumbEngine::new(&cache_root, cfg).unwrap();
+
+    let make_req = |hash: &str| ThumbRequest {
+        asset_id: "asset/hash_test_1".into(),
+        source_path: img_path.clone(),
+        known_file_hash: Some(hash.to_string()),
+        bucket: 384,
+        tier: ThumbTier::Quality,
+        display_tier: DisplayTier::M,
+        priority: ThumbPriority::High,
+        lod_max_edge: 0,
+        requested_edge: 0,
+        cache_only: false,
+    };
+
+    let cancel = AtomicBool::new(false);
+    let out1 = engine.resolve_blocking(&make_req(&hash_v1), &cancel).unwrap();
+    assert_eq!(out1.pixels.source_hash, hash_v1);
+    // L1 命中同哈希
+    let out1_hit = engine.resolve_blocking(&make_req(&hash_v1), &cancel).unwrap();
+    assert!(out1_hit.from_cache);
+    assert_eq!(out1_hit.pixels.source_hash, hash_v1);
+
+    // 2) 远端替换为版本 v2：蓝图 80x40（内容与哈希均变化）
+    write_png(&img_path, 80, 40, [20, 60, 240, 255]);
+    let (hash_v2, _, _) = crate::media::cache::content_hash_file(&img_path, 0).unwrap();
+    assert_ne!(hash_v1, hash_v2);
+
+    // 即使 skip_eager_stat = true，携带新 known_file_hash 必须立刻击穿陈旧 L1/L2 并返回新像素
+    let out2 = engine.resolve_blocking(&make_req(&hash_v2), &cancel).unwrap();
+    assert_eq!(out2.pixels.source_hash, hash_v2, "必须返回新哈希对应的缩略图");
+    assert!(out2.pixels.width > out2.pixels.height, "新图宽高比应为横向 80x40");
+}
+
+#[test]
+fn sync_nas_thumbs_does_not_starve_when_over_64_assets_lack_local_thumbs() {
+    let tmp = TempDir::new().unwrap();
+    let nas_dir = tmp.path().join("nas_share");
+    let local_dir = tmp.path().join("local_db");
+    let cache_root = tmp.path().join("local_cache");
+    fs::create_dir_all(&nas_dir).unwrap();
+    fs::create_dir_all(&local_dir).unwrap();
+
+    let session = LibrarySession::open(OpenOptions::new(&local_dir)).unwrap();
+    let db_path = session.db_path().to_path_buf();
+    let init = init_nas_shared_library(&db_path, &nas_dir, Some("团队NAS")).unwrap();
+
+    // 插入 80 条活跃资产：前 77 条（imported_at 更新）没有任何本地缩略图；最后 3 条（最老）有本地缩略图
+    let cache = CacheStore::new(&cache_root);
+    let idx = ThumbCacheIndex::open(&cache_root).unwrap();
+    let mut expected_hashes = Vec::new();
+    {
+        let conn = session.db().conn();
+        for i in 0..80i64 {
+            let aid = format!("ast_{i:03}");
+            let hash = format!("{i:064x}");
+            conn.execute(
+                "INSERT INTO assets
+                 (id, root_id, rel_path, file_name, ext, file_size, file_hash,
+                  natural_width, natural_height, aspect_ratio, color_mode, bit_depth,
+                  rating, note, source_url, is_offline, is_trashed, imported_at, mtime_ms, updated_at, hlc_ts)
+                 VALUES (?1,?2,?3,?4,'png',100,?5,32,32,1.0,'RGB',8,0,'','',0,0,?6,?6,?6,'')",
+                params![aid, init.root_id, format!("p_{i:03}.png"), format!("p_{i:03}.png"), hash, 1000 + i],
+            )
+            .unwrap();
+            if i < 3 {
+                // 为最旧的 3 条写入真实桶缩略图 + thumb_cache.db 索引记录
+                let webp_path = cache.bucket_thumb_path(384, &hash).unwrap();
+                fs::create_dir_all(webp_path.parent().unwrap()).unwrap();
+                fs::write(&webp_path, b"RIFFfakewebpdata").unwrap();
+                idx.upsert(&ThumbCacheRecord {
+                    asset_id: format!("asset/{aid}"),
+                    file_mtime_ns: 1,
+                    bucket_size: 384,
+                    tier: ThumbTier::Quality,
+                    thumb_width: 32,
+                    thumb_height: 32,
+                    is_cropped: false,
+                    byte_size: 16,
+                    last_accessed_at: 1000,
+                    source_hash: hash.clone(),
+                    color_pipe_ver: COLOR_PIPE_VERSION,
+                })
+                .unwrap();
+                expected_hashes.push(hash);
+            }
+        }
+    }
+    session.close().unwrap();
+
+    let backend = FsSyncBackend::new(nas_dir.join(".miaopic-sync")).unwrap();
+    let rep = sync_now_with_policy(
+        &db_path,
+        &cache_root,
+        &backend,
+        "dev-starve-test",
+        false,
+        SyncScanPolicy::MetadataOnly,
+    )
+    .unwrap();
+    assert_eq!(rep.thumbs_uploaded, 3, "即使有 77 条更新的未生成缩略图素材，最旧 3 条已缓存缩略图仍须立即上传");
+    for h in expected_hashes {
+        let remote_key = crate::sync::cas::bucket_thumb_key(384, &h).unwrap();
+        assert!(backend.exists(&remote_key).unwrap(), "远端应存在已上传缩略图 {remote_key}");
+    }
+}
+
+#[test]
+fn split_sync_policy_and_snapshot_checkpoint_cold_start() {
+    let tmp = TempDir::new().unwrap();
+    let nas_dir = tmp.path().join("nas_split");
+    let dev_a_dir = tmp.path().join("dev_a");
+    let dev_b_dir = tmp.path().join("dev_b");
+    let dev_c_dir = tmp.path().join("dev_c");
+    let cache_dir = tmp.path().join("cache");
+    for d in [&nas_dir, &dev_a_dir, &dev_b_dir, &dev_c_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    write_png(&nas_dir.join("角色/initial.png"), 32, 32, [100, 150, 200, 255]);
+
+    let sess_a = LibrarySession::open(OpenOptions::new(&dev_a_dir)).unwrap();
+    let db_a = sess_a.db_path().to_path_buf();
+    let init_a = init_nas_shared_library(&db_a, &nas_dir, Some("拆频库")).unwrap();
+    sess_a.close().unwrap();
+
+    let backend = FsSyncBackend::new(nas_dir.join(".miaopic-sync")).unwrap();
+    // 首次 WithDiskScan 发现 initial.png
+    let rep_a1 = sync_now_with_policy(
+        &db_a, &cache_dir, &backend, "dev-a", false, SyncScanPolicy::WithDiskScan,
+    )
+    .unwrap();
+    assert!(rep_a1.disk_scanned);
+    assert_eq!(rep_a1.disk_added, 1);
+
+    // 磁盘新增文件后执行 MetadataOnly：不得触发扫盘
+    write_png(&nas_dir.join("角色/second.png"), 32, 32, [200, 100, 50, 255]);
+    let rep_a2 = sync_now_with_policy(
+        &db_a, &cache_dir, &backend, "dev-a", false, SyncScanPolicy::MetadataOnly,
+    )
+    .unwrap();
+    assert!(!rep_a2.disk_scanned);
+    assert_eq!(rep_a2.disk_added, 0, "MetadataOnly 绝不应触发 SMB 扫盘");
+
+    // 显式 WithDiskScan 立即扫到 second.png
+    let rep_a3 = sync_now_with_policy(
+        &db_a, &cache_dir, &backend, "dev-a", false, SyncScanPolicy::WithDiskScan,
+    )
+    .unwrap();
+    assert!(rep_a3.disk_scanned);
+    assert_eq!(rep_a3.disk_added, 1);
+
+    // 生成检查点快照后，冷启新设备 C 直接消费快照而不逐片重读历史 OpLog
+    let compacted_ops = compact_snapshot_checkpoint(&db_a, &backend, &init_a.root_id, "dev-a").unwrap();
+    assert!(compacted_ops >= 2);
+    assert!(backend.exists("snapshots/checkpoint.json").unwrap());
+
+    let sess_c = LibrarySession::open(OpenOptions::new(&dev_c_dir)).unwrap();
+    let db_c = sess_c.db_path().to_path_buf();
+    let _ = init_nas_shared_library(&db_c, &nas_dir, Some("拆频库")).unwrap();
+    sess_c.close().unwrap();
+
+    let rep_c = sync_now_with_policy(
+        &db_c, &cache_dir, &backend, "dev-c", false, SyncScanPolicy::MetadataOnly,
+    )
+    .unwrap();
+    assert_eq!(rep_c.pulled_segments, 0, "冷启应跳过已被检查点覆盖的历史 OpLog 分片");
+    assert!(rep_c.applied_ops >= 2, "冷启应从 checkpoint 恢复全部资产与目录");
+    let sess_c2 = LibrarySession::open(OpenOptions::new(&dev_c_dir)).unwrap();
+    let cnt_c: i64 = sess_c2
+        .db()
+        .conn()
+        .query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(cnt_c, 2);
+}
+
+#[test]
+fn category_a_and_b_sync_full_roundtrip_and_category_c_zero_leak() {
+    let tmp = TempDir::new().unwrap();
+    let nas_dir = tmp.path().join("nas_ab");
+    let dev_a_dir = tmp.path().join("dev_a");
+    let dev_b_dir = tmp.path().join("dev_b");
+    let cache_dir = tmp.path().join("cache");
+    for d in [&nas_dir, &dev_a_dir, &dev_b_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    write_png(&nas_dir.join("样张/concept.png"), 40, 40, [20, 180, 220, 255]);
+
+    let sess_a = LibrarySession::open(OpenOptions::new(&dev_a_dir)).unwrap();
+    let db_a = sess_a.db_path().to_path_buf();
+    let _ = init_nas_shared_library(&db_a, &nas_dir, Some("全员协同")).unwrap();
+    sess_a.close().unwrap();
+
+    let sess_b = LibrarySession::open(OpenOptions::new(&dev_b_dir)).unwrap();
+    let db_b = sess_b.db_path().to_path_buf();
+    let _ = init_nas_shared_library(&db_b, &nas_dir, Some("全员协同")).unwrap();
+    sess_b.close().unwrap();
+
+    let backend = FsSyncBackend::new(nas_dir.join(".miaopic-sync")).unwrap();
+    // 初次扫盘入库
+    sync_now_with_policy(&db_a, &cache_dir, &backend, "dev-a", false, SyncScanPolicy::WithDiskScan).unwrap();
+
+    // 设备 A 写入全部 A 类、B 类与 C 类数据
+    let (aid, sf_id, stack_id, pack_id) = {
+        let sess = LibrarySession::open(OpenOptions::new(&dev_a_dir)).unwrap();
+        let conn = sess.db().conn();
+        let aid: String = conn.query_row("SELECT id FROM assets LIMIT 1", [], |r| r.get(0)).unwrap();
+        let now = crate::db::migrate::now_ms();
+
+        // A1: phash
+        conn.execute("UPDATE assets SET phash = 9876543210 WHERE id = ?1", [&aid]).unwrap();
+        // A2: 标签颜色与分组
+        let tid = crate::db::tags::find_or_create(conn, "赛博核心").unwrap();
+        conn.execute(
+            "UPDATE tags SET color = '#FF5500', group_name = '风格组' WHERE id = ?1",
+            [&tid],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id, added_at) VALUES (?1, ?2, ?3)",
+            params![aid, tid, now],
+        )
+        .unwrap();
+        // A3: EXIF 元数据（扫盘可能已写入空解析占位行，使用 INSERT OR REPLACE 覆盖）
+        conn.execute(
+            "INSERT OR REPLACE INTO asset_exif_metadata (asset_id, make, model, lens_model, iso, f_number, focal_length_mm, updated_at)
+             VALUES (?1, 'SONY', 'ILCE-7M4', 'FE 35mm F1.4 GM', 400, 1.4, 35.0, ?2)",
+            params![aid, now],
+        )
+        .unwrap();
+        // A4: AI 元数据（含 Prompt / OCR）+ LoRA
+        conn.execute(
+            "INSERT OR REPLACE INTO asset_ai_metadata
+             (asset_id, generator, positive_prompt, negative_prompt, base_model, provenance_type, ocr_text, steps, cfg_scale, updated_at)
+             VALUES (?1, 'comfyui', 'neon cyberpunk mecha', 'blurry', 'flux-dev', 'ai_generated', '机甲设计说明书', 28, 7.0, ?2)",
+            params![aid, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO asset_loras (asset_id, lora_name, weight) VALUES (?1, 'mecha_detail_v2', 0.85)",
+            [&aid],
+        )
+        .unwrap();
+        // A5: 叠放组 + 条目
+        let stack_id = "stk_team_01".to_string();
+        conn.execute(
+            "INSERT INTO asset_stacks (id, kind, title, cover_asset_id, created_at, updated_at)
+             VALUES (?1, 'manual', '主角三视图', ?2, ?3, ?3)",
+            params![stack_id, aid, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO asset_stack_items (stack_id, asset_id, sort_order, added_at) VALUES (?1, ?2, 'a0', ?3)",
+            params![stack_id, aid, now],
+        )
+        .unwrap();
+
+        // B1: 智能文件夹
+        let sf = crate::db::smart_folders::create(conn, "高分PNG", "F=PNG").unwrap();
+        // B2: 多模态参考包 + 条目
+        let pack_id = "pack_team_01".to_string();
+        conn.execute(
+            "INSERT INTO reference_packs (id, name, prompt_template, negative_prompt, style_notes, created_at, updated_at)
+             VALUES (?1, '赛博立绘参考包', 'cyberpunk hero', 'lowres', '强对比霓虹', ?2, ?2)",
+            params![pack_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO reference_pack_items (pack_id, asset_id, role, weight, sort_order, added_at)
+             VALUES (?1, ?2, 'style', 1.2, 'a0', ?3)",
+            params![pack_id, aid, now],
+        )
+        .unwrap();
+
+        // C 类（必须保持本机私有，严禁泄漏）：AI 对话、本地向量、单库 AI 偏好
+        conn.execute(
+            "INSERT INTO ai_chat_sessions (id, title, created_at, updated_at) VALUES ('chat_priv_1', '私人对话', ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ai_chat_messages (id, session_id, role, content, created_at) VALUES ('msg_priv_1', 'chat_priv_1', 'user', '私有提问', ?1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO asset_embeddings (asset_id, model_key, dimensions, source_hash, vector_blob, updated_at)
+             VALUES (?1, 'clip', 4, 'h1', X'0000803F', ?2)",
+            params![aid, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO asset_embeddings_v2 (asset_id, track, model_key, dimensions, quant, source_hash, vector_blob, updated_at)
+             VALUES (?1, 'visual', 'siglip', 4, 'f16', 'h1', X'003C', ?2)",
+            params![aid, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ai_library_prefs (key, value_json, updated_at) VALUES ('private_key', '\"secret\"', ?1)",
+            [now],
+        )
+        .unwrap();
+        (aid, sf.id, stack_id, pack_id)
+    };
+
+    // A 推送 -> B 拉取（仅 MetadataOnly 即可完整接收全部 A/B 类数据）
+    sync_now_with_policy(&db_a, &cache_dir, &backend, "dev-a", false, SyncScanPolicy::MetadataOnly).unwrap();
+    sync_now_with_policy(&db_b, &cache_dir, &backend, "dev-b", false, SyncScanPolicy::MetadataOnly).unwrap();
+
+    // 验证设备 B 完整收到所有 A 类 & B 类数据，且 C 类零泄漏
+    {
+        let sess = LibrarySession::open(OpenOptions::new(&dev_b_dir)).unwrap();
+        let conn = sess.db().conn();
+
+        let phash: Option<i64> =
+            conn.query_row("SELECT phash FROM assets WHERE id = ?1", [&aid], |r| r.get(0)).unwrap();
+        assert_eq!(phash, Some(9876543210), "A1: phash 必须全员同步");
+
+        let (tcol, tgrp): (Option<String>, String) = conn
+            .query_row("SELECT color, group_name FROM tags WHERE name = '赛博核心'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(tcol.as_deref(), Some("#FF5500"), "A2: 标签颜色必须全员同步");
+        assert_eq!(tgrp, "风格组", "A2: 标签分组必须全员同步");
+
+        let (cam, iso): (String, Option<i64>) = conn
+            .query_row("SELECT model, iso FROM asset_exif_metadata WHERE asset_id = ?1", [&aid], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((cam.as_str(), iso), ("ILCE-7M4", Some(400)), "A3: EXIF 必须全员同步");
+
+        let (prompt, ocr): (String, String) = conn
+            .query_row(
+                "SELECT positive_prompt, ocr_text FROM asset_ai_metadata WHERE asset_id = ?1",
+                [&aid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(prompt, "neon cyberpunk mecha");
+        assert_eq!(ocr, "机甲设计说明书");
+        let lora_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM asset_loras WHERE asset_id = ?1 AND lora_name = 'mecha_detail_v2'",
+                [&aid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(lora_cnt, 1, "A4: LoRA 列表必须全员同步");
+
+        // A4 FTS 检索验证：成员 B 合并后立即可搜到 OCR 与 Prompt
+        let ocr_expr = crate::search::fts::build_match_expr(&["机甲设计".to_string()]).unwrap();
+        let ocr_hit: i64 = conn
+            .query_row("SELECT COUNT(*) FROM assets_fts WHERE assets_fts MATCH ?1", [&ocr_expr], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ocr_hit, 1, "同步合并 OCR 后必须立刻刷新 assets_fts");
+
+        let stack_title: String = conn
+            .query_row("SELECT title FROM asset_stacks WHERE id = ?1", [&stack_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stack_title, "主角三视图", "A5: 叠放组必须全员同步");
+        let stack_item_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM asset_stack_items WHERE stack_id = ?1 AND asset_id = ?2", params![stack_id, aid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stack_item_cnt, 1);
+
+        let sf_name: String = conn
+            .query_row("SELECT name FROM smart_folders WHERE id = ?1", [&sf_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sf_name, "高分PNG", "B1: 智能文件夹必须全员共享");
+
+        let pack_name: String = conn
+            .query_row("SELECT name FROM reference_packs WHERE id = ?1", [&pack_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pack_name, "赛博立绘参考包", "B2: 参考包必须全员共享");
+        let pack_item_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM reference_pack_items WHERE pack_id = ?1 AND asset_id = ?2", params![pack_id, aid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pack_item_cnt, 1);
+
+        // C 类零泄漏强断言
+        for table in [
+            "ai_chat_sessions",
+            "ai_chat_messages",
+            "asset_embeddings",
+            "asset_embeddings_v2",
+            "ai_library_prefs",
+        ] {
+            let cnt: i64 =
+                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(cnt, 0, "C 类表 {table} 必须保持本机私有，严禁跨设备泄漏");
+        }
+
+        // 在设备 B 上删除智能文件夹、叠放与参考包，验证双端删除不复活
+        conn.execute("DELETE FROM smart_folders WHERE id = ?1", [&sf_id]).unwrap();
+        conn.execute("DELETE FROM asset_stacks WHERE id = ?1", [&stack_id]).unwrap();
+        conn.execute("DELETE FROM reference_packs WHERE id = ?1", [&pack_id]).unwrap();
+    }
+
+    sync_now_with_policy(&db_b, &cache_dir, &backend, "dev-b", false, SyncScanPolicy::MetadataOnly).unwrap();
+    sync_now_with_policy(&db_a, &cache_dir, &backend, "dev-a", false, SyncScanPolicy::MetadataOnly).unwrap();
+    // 再来回同步一轮确保删除不会复活
+    sync_now_with_policy(&db_b, &cache_dir, &backend, "dev-b", false, SyncScanPolicy::MetadataOnly).unwrap();
+
+    let sess_a_end = LibrarySession::open(OpenOptions::new(&dev_a_dir)).unwrap();
+    let conn_a = sess_a_end.db().conn();
+    let sf_left: i64 = conn_a.query_row("SELECT COUNT(*) FROM smart_folders WHERE id = ?1", [&sf_id], |r| r.get(0)).unwrap();
+    let stk_left: i64 = conn_a.query_row("SELECT COUNT(*) FROM asset_stacks WHERE id = ?1", [&stack_id], |r| r.get(0)).unwrap();
+    let pack_left: i64 = conn_a.query_row("SELECT COUNT(*) FROM reference_packs WHERE id = ?1", [&pack_id], |r| r.get(0)).unwrap();
+    assert_eq!((sf_left, stk_left, pack_left), (0, 0, 0), "删除后的智能文件夹、叠放与参考包绝不得复活");
+}

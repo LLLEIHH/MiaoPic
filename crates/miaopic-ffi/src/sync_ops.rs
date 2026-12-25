@@ -31,9 +31,13 @@ pub(crate) struct SyncConfigDto {
     pub thin_client: bool,
     #[serde(default)]
     pub auto_sync: bool,
+    #[serde(default = "default_nas_disk_scan_interval_sec")]
+    pub nas_disk_scan_interval_sec: u32,
 }
 
 fn default_backend_type() -> String { "fs".to_string() }
+fn default_nas_disk_scan_interval_sec() -> u32 { 240 }
+fn default_scan_disk() -> bool { true }
 
 impl Default for SyncConfigDto {
     fn default() -> Self {
@@ -43,6 +47,7 @@ impl Default for SyncConfigDto {
             device_id: default_device_id(),
             thin_client: false,
             auto_sync: false,
+            nas_disk_scan_interval_sec: default_nas_disk_scan_interval_sec(),
         }
     }
 }
@@ -55,6 +60,7 @@ struct ConfigureSyncReq {
     device_id: String,
     thin_client: bool,
     auto_sync: bool,
+    nas_disk_scan_interval_sec: Option<u32>,
     ensure_managed_root: bool,
 }
 
@@ -65,6 +71,8 @@ struct SyncNowReq {
     remote_path: Option<String>,
     device_id: Option<String>,
     thin_client: Option<bool>,
+    #[serde(default = "default_scan_disk")]
+    scan_disk: bool,
 }
 
 #[derive(Serialize)]
@@ -222,12 +230,18 @@ pub(crate) fn sync_configure_sync(db_path: &Path, request_json: &str) -> MiaoFfi
     if req.ensure_managed_root {
         if let Err(err) = ensure_managed_root_inner(db_path, None) { return err; }
     }
+    let prev = load_config_from_db(db_path);
+    let interval_sec = req
+        .nas_disk_scan_interval_sec
+        .unwrap_or(prev.nas_disk_scan_interval_sec)
+        .clamp(60, 3600);
     let cfg = SyncConfigDto {
         backend_type: if req.backend_type.trim().is_empty() { default_backend_type() } else { req.backend_type.trim().to_ascii_lowercase() },
         remote_path: req.remote_path.trim().to_string(),
         device_id: if req.device_id.trim().is_empty() { default_device_id() } else { req.device_id.trim().to_string() },
         thin_client: req.thin_client,
         auto_sync: req.auto_sync,
+        nas_disk_scan_interval_sec: interval_sec,
     };
     let cfg_json = match serde_json::to_string(&cfg) {
         Ok(s) => s,
@@ -247,12 +261,37 @@ pub(crate) fn sync_now_sync(db_path: &Path, cache_root: &Path, request_json: &st
     let remote_path = req.remote_path.unwrap_or(saved.remote_path);
     let device_id = req.device_id.filter(|s| !s.trim().is_empty()).unwrap_or(saved.device_id);
     let thin_client = req.thin_client.unwrap_or(saved.thin_client);
+    let scan_policy = if req.scan_disk {
+        sync::SyncScanPolicy::WithDiskScan
+    } else {
+        sync::SyncScanPolicy::MetadataOnly
+    };
     let backend = match open_backend(&backend_type, &remote_path) { Ok(b) => b, Err(e) => return e };
-    let report = match sync::sync_now(db_path, cache_root, &backend, &device_id, thin_client) {
+    let report = match sync::sync_now_with_policy(
+        db_path,
+        cache_root,
+        &backend,
+        &device_id,
+        thin_client,
+        scan_policy,
+    ) {
         Ok(r) => r,
         Err(err) => return MiaoFfiResult::from_core_error(&err),
     };
-    let st = match status_dto(db_path, SyncConfigDto { backend_type, remote_path, device_id, thin_client, auto_sync: saved.auto_sync }) {
+    if !report.updated_asset_ids.is_empty() {
+        crate::thumb::invalidate_assets_all_engines(&report.updated_asset_ids);
+    }
+    let st = match status_dto(
+        db_path,
+        SyncConfigDto {
+            backend_type,
+            remote_path,
+            device_id,
+            thin_client,
+            auto_sync: saved.auto_sync,
+            nas_disk_scan_interval_sec: saved.nas_disk_scan_interval_sec,
+        },
+    ) {
         Ok(s) => s,
         Err(e) => return e,
     };

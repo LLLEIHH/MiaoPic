@@ -8,7 +8,7 @@ use crate::db::pool;
 use crate::error::{MiaoError, MiaoResult};
 use crate::sync::backend::SyncBackend;
 use crate::sync::engine::{run_incremental_sync, SyncMode};
-use crate::sync::SyncRunReport;
+use crate::sync::{SyncRunReport, SyncScanPolicy};
 
 pub use crate::sync::nas_manifest::{
     ensure_nas_manifest, init_nas_shared_library, verify_nas_manifest, NasManifest,
@@ -44,6 +44,7 @@ pub fn sync_nas_indexed_now(
             root_path: nas_root.root_path,
             nas_library_id,
         },
+        SyncScanPolicy::WithDiskScan,
     )
 }
 

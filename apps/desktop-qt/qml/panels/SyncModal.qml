@@ -13,6 +13,7 @@ MModal {
     property string deviceIdInput: ""
     property bool thinClientInput: false
     property bool autoSyncInput: false
+    property int nasScanIntervalInput: 240
     property bool dirty: false
 
     title: "多设备同步"
@@ -26,6 +27,7 @@ MModal {
         if (deviceIdField.text !== deviceIdInput) deviceIdField.text = deviceIdInput
         thinClientInput = SyncController.thinClient
         autoSyncInput = SyncController.autoSync
+        nasScanIntervalInput = SyncController.nasDiskScanIntervalSec > 0 ? SyncController.nasDiskScanIntervalSec : 240
         dirty = false
     }
 
@@ -33,16 +35,19 @@ MModal {
         if (!open) return
         dirty = false
         SyncController.refreshSyncStatus()
-        if (SyncController.isNasShared) SyncController.refreshNasTrashStatus()
+        if (SyncController.isNasShared) {
+            SyncController.refreshNasTrashStatus()
+            MediaLabController.refreshThumbCacheStats()
+        }
         syncFieldsFromController()
     }
 
     function submitSync(runSync: bool): void {
         modalRoot.dirty = false
         if (runSync) {
-            SyncController.saveAndSync(backendInput, remotePathInput, deviceIdInput, thinClientInput, autoSyncInput)
+            SyncController.saveAndSync(backendInput, remotePathInput, deviceIdInput, thinClientInput, autoSyncInput, nasScanIntervalInput)
         } else {
-            SyncController.saveSyncConfig(backendInput, remotePathInput, deviceIdInput, thinClientInput, autoSyncInput, false)
+            SyncController.saveSyncConfig(backendInput, remotePathInput, deviceIdInput, thinClientInput, autoSyncInput, false, nasScanIntervalInput)
         }
     }
 
@@ -195,7 +200,7 @@ MModal {
                 Item { Layout.preferredWidth: 88 }
                 MToggleSwitch {
                     compact: true
-                    label: "自动同步（每 20 秒）"
+                    label: SyncController.isNasShared ? "自动同步元数据（每 20 秒，不扫 SMB）" : "自动同步（每 20 秒）"
                     checked: modalRoot.autoSyncInput
                     onToggled: (next) => { modalRoot.autoSyncInput = next; modalRoot.dirty = true }
                 }
@@ -207,6 +212,88 @@ MModal {
                     onToggled: (next) => { modalRoot.thinClientInput = next; modalRoot.dirty = true }
                 }
                 Item { Layout.fillWidth: true }
+            }
+
+            RowLayout {
+                visible: SyncController.isNasShared
+                Layout.fillWidth: true
+                spacing: 6
+
+                MText { Layout.preferredWidth: 82; text: "NAS 扫盘"; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
+                MOptionChipsRow {
+                    model: [
+                        { id: 120, label: "2 分钟" },
+                        { id: 240, label: "4 分钟" },
+                        { id: 300, label: "5 分钟" },
+                        { id: 600, label: "10 分钟" }
+                    ]
+                    currentValue: modalRoot.nasScanIntervalInput
+                    onSelected: (v) => { modalRoot.nasScanIntervalInput = Number(v); modalRoot.dirty = true }
+                }
+                Item { Layout.fillWidth: true }
+            }
+        }
+
+        // NAS 团队共享缩略图手动预生成（默认仅按需+L2.5水化，供主力机按需批量回传至 .miaopic-sync/thumbs）
+        Rectangle {
+            Layout.fillWidth: true
+            visible: SyncController.isNasShared
+            implicitHeight: teamPregenCol.implicitHeight + 16
+            radius: Theme.radiusSm
+            color: Theme.bgSurfaceSubtle
+            border.width: 1
+            border.color: Theme.borderSubtle
+
+            ColumnLayout {
+                id: teamPregenCol
+                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 10; rightMargin: 10 }
+                spacing: 6
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+
+                    MText {
+                        Layout.fillWidth: true
+                        text: MediaLabController.thumbPregenActive
+                            ? ("正在为团队预生成共享缩略图：" + MediaLabController.thumbPregenSummary)
+                            : "团队共享缩略图：默认按需生成并回传，避免多人同时拉原图占满 SMB 带宽"
+                        color: Theme.textSecondary
+                        fontSize: Theme.fontSizeXs
+                        elideRight: true
+                    }
+                    MButton {
+                        text: MediaLabController.thumbPregenActive ? "停止预生成" : "为团队预生成共享缩略图"
+                        compact: true
+                        enabled: !LibraryController.readOnly && LibraryController.libraryOpen
+                        onClicked: {
+                            if (MediaLabController.thumbPregenActive) {
+                                MediaLabController.stopBackgroundThumbPregenNow()
+                                AppShellController.showToast("已停止团队共享缩略图预生成", "info")
+                            } else {
+                                MediaLabController.triggerBackgroundThumbPregenNow()
+                                AppShellController.showToast("已开始为团队预生成共享缩略图并回传至 NAS", "info")
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    visible: MediaLabController.thumbPregenActive && MediaLabController.thumbPregenTotal > 0
+                    Layout.fillWidth: true
+                    implicitHeight: 3
+                    radius: 2
+                    color: Theme.bgElevated
+                    clip: true
+
+                    Rectangle {
+                        anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
+                        width: parent.width * MediaLabController.thumbPregenRatio
+                        radius: 2
+                        color: Theme.accent
+                        Behavior on width { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+                    }
+                }
             }
         }
 

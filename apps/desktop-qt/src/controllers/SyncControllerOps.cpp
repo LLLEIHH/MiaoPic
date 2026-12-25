@@ -60,6 +60,8 @@ void SyncController::applyStatusObject(const QJsonObject& obj) {
         m_deviceId = cfg.value(QStringLiteral("deviceId")).toString();
         m_thinClient = cfg.value(QStringLiteral("thinClient")).toBool(false);
         m_autoSync = cfg.value(QStringLiteral("autoSync")).toBool(false);
+        m_nasDiskScanIntervalSec =
+            std::clamp(cfg.value(QStringLiteral("nasDiskScanIntervalSec")).toInt(240), 60, 3600);
     }
     m_lastError.clear();
     if (m_isNasShared && !m_nasRootPath.isEmpty() && !currentDbPath().isEmpty()) {
@@ -69,6 +71,11 @@ void SyncController::applyStatusObject(const QJsonObject& obj) {
     }
     updateAutoSyncTimerState();
     emit syncStateChanged();
+    // NAS 共享库打开后首次自动执行一次带磁盘扫描的对账，后续周期同步仅跑高频 MetadataOnly
+    if (m_isNasShared && canAutoSyncNow() && !m_syncing && m_nasOpenScanDoneGen != m_libraryGen) {
+        m_nasOpenScanDoneGen = m_libraryGen;
+        syncNowInternal(true, true);
+    }
 }
 
 void SyncController::refreshSyncStatus() {
@@ -142,7 +149,8 @@ void SyncController::initNasSharedRoot(const QString& nasDir, const QString& nam
             }
             showToast(QStringLiteral("已连接 NAS 共享库「%1」，正在扫描并同步…").arg(libName),
                       QStringLiteral("ok"));
-            syncNowInternal(false);
+            m_nasOpenScanDoneGen = m_libraryGen;
+            syncNowInternal(false, true);
         },
         [this](const FfiCallResult& res) { failSync(res); }, cleanNas.toUtf8().constData(),
         FfiAsync::cStrOrNull(nameHint.trimmed().toUtf8()));
@@ -150,13 +158,14 @@ void SyncController::initNasSharedRoot(const QString& nasDir, const QString& nam
 
 void SyncController::saveSyncConfigInternal(const QString& backendType, const QString& remotePath,
                                             const QString& deviceId, bool thinClient, bool autoSync,
-                                            bool ensureManaged, bool triggerSyncAfter) {
+                                            bool ensureManaged, bool triggerSyncAfter,
+                                            int nasDiskScanIntervalSec) {
     if (triggerSyncAfter && m_syncing) return;
     if (rejectIfReadOnly(QStringLiteral("当前素材库处于只读模式，禁止修改同步配置"))) {
         if (triggerSyncAfter) emit syncCompleted(false, m_lastError);
         return;
     }
-    const QJsonObject req{
+    QJsonObject req{
         {QStringLiteral("backendType"), backendType.trimmed()},
         {QStringLiteral("remotePath"), normalizePathOrUrl(remotePath)},
         {QStringLiteral("deviceId"), deviceId.trimmed()},
@@ -164,6 +173,10 @@ void SyncController::saveSyncConfigInternal(const QString& backendType, const QS
         {QStringLiteral("autoSync"), autoSync},
         {QStringLiteral("ensureManagedRoot"), ensureManaged},
     };
+    if (nasDiskScanIntervalSec > 0) {
+        req.insert(QStringLiteral("nasDiskScanIntervalSec"),
+                   std::clamp(nasDiskScanIntervalSec, 60, 3600));
+    }
     dispatchSyncJson(
         miaopic_sync_configure_async,
         [this, triggerSyncAfter](const QJsonObject& obj) {
@@ -181,7 +194,7 @@ void SyncController::saveSyncConfigInternal(const QString& backendType, const QS
         JsonUtil::toCompact(req).constData());
 }
 
-void SyncController::syncNowInternal(bool silent) {
+void SyncController::syncNowInternal(bool silent, bool scanDisk) {
     if (m_engine == nullptr || !m_engine->ready() || m_syncing) return;
     if (rejectIfReadOnly(QStringLiteral("当前素材库处于只读模式，禁止执行同步"), silent)) {
         if (!silent) emit syncCompleted(false, m_lastError);
@@ -196,6 +209,7 @@ void SyncController::syncNowInternal(bool silent) {
     setSyncing(true);
     const uint64_t expectedGen = m_libraryGen;
     const QString expectedDbKey = AppPaths::canonicalPathKey(dbPath);
+    const QByteArray reqJson = JsonUtil::toCompact(QJsonObject{{QStringLiteral("scanDisk"), scanDisk}});
     FfiAsync::dispatchOrFail(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_sync_now_async,
         [this, silent, expectedGen, expectedDbKey](const FfiCallResult& res) {
@@ -218,17 +232,24 @@ void SyncController::syncNowInternal(bool silent) {
             m_lastReport = rep.toVariantMap();
             auto iv = [&rep](const char* k) { return rep.value(QLatin1String(k)).toInt(); };
             const int pushed = iv("pushedOps"), applied = iv("appliedOps");
-            const int diskAdded = iv("diskAdded"), diskFolders = iv("diskFoldersAdded");
+            const int diskAdded = iv("diskAdded"), diskUpdated = iv("diskUpdated");
+            const int diskRelocated = iv("diskRelocated"), diskFolders = iv("diskFoldersAdded");
+            const bool diskScanned = rep.value(QStringLiteral("diskScanned")).toBool(false);
             const int ms = iv("elapsedMs");
 
             m_lastSyncSummary =
                 m_isNasShared
-                    ? QStringLiteral("NAS 同步完成：发现 %1 图 / %2 目录，推送 %3 条 / 合并 %4 条（%5 ms）")
-                          .arg(diskAdded)
-                          .arg(diskFolders)
-                          .arg(pushed)
-                          .arg(applied)
-                          .arg(ms)
+                    ? (diskScanned
+                           ? QStringLiteral("NAS 同步完成：发现 %1 图 / %2 目录，推送 %3 条 / 合并 %4 条（%5 ms）")
+                                 .arg(diskAdded)
+                                 .arg(diskFolders)
+                                 .arg(pushed)
+                                 .arg(applied)
+                                 .arg(ms)
+                           : QStringLiteral("NAS 元数据同步完成：推送 %1 条 / 合并 %2 条（%3 ms）")
+                                 .arg(pushed)
+                                 .arg(applied)
+                                 .arg(ms))
                     : QStringLiteral("同步完成：推送 %1 条 / 合并 %2 条，原图 ↑%3 ↓%4（%5 ms）")
                           .arg(pushed)
                           .arg(applied)
@@ -237,17 +258,22 @@ void SyncController::syncNowInternal(bool silent) {
                           .arg(ms);
             emit lastReportChanged();
 
-            const bool hasDelta = applied > 0 || diskAdded > 0 || iv("diskRestored") > 0 ||
-                                  iv("diskOffline") > 0 || diskFolders > 0;
+            const bool hasDelta = applied > 0 || diskAdded > 0 || diskUpdated > 0 ||
+                                  diskRelocated > 0 || iv("diskRestored") > 0 ||
+                                  iv("diskOffline") > 0 || diskFolders > 0 ||
+                                  iv("diskFoldersRemoved") > 0;
             if (!silent) {
                 showToast(m_lastSyncSummary, QStringLiteral("success"));
             } else if (hasDelta) {
                 showToast(QStringLiteral("已自动同步 NAS 更新（新图 %1 · 变更 %2）")
                               .arg(diskAdded)
-                              .arg(applied + diskFolders),
+                              .arg(applied + diskFolders + diskUpdated + diskRelocated),
                           QStringLiteral("info"));
             }
             if (m_library != nullptr && (!silent || hasDelta)) {
+                if (diskUpdated > 0 || !rep.value(QStringLiteral("updatedAssetIds")).toArray().isEmpty()) {
+                    m_library->reloadAllThumbnails();
+                }
                 m_library->refreshSnapshot();
                 m_library->refreshOffline();
             }
@@ -257,7 +283,7 @@ void SyncController::syncNowInternal(bool silent) {
             setSyncing(false);
             if (!silent) showToast(sub.message, QStringLiteral("error"));
         },
-        dbPath.toUtf8().constData(), currentCacheRoot().toUtf8().constData(), nullptr);
+        dbPath.toUtf8().constData(), currentCacheRoot().toUtf8().constData(), reqJson.constData());
 }
 
 void SyncController::fetchOriginal(const QString& assetId) {

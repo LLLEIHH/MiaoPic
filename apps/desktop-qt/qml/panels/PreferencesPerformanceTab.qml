@@ -14,6 +14,9 @@ ColumnLayout {
     // 1. 缩略图生成策略
     MSettingsRow {
         title: "缩略图生成"
+        description: SyncController.isNasShared
+            ? "NAS 共享模式默认仅水化共享缩略图并按需生成，避免拉原图占满内网带宽（可在「多设备同步」手动为团队预生成）"
+            : ""
         showFooterDivider: AppShellController.thumbGenMode === "background" || MediaLabController.thumbPregenActive
 
         MOptionChipsRow {

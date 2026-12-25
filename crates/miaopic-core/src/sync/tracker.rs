@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension, Params, Row};
 
 use crate::error::MiaoResult;
 use crate::sync::hlc::{system_now_ms, HlcClock};
-use crate::sync::oplog::{AssetFieldValue, OpEntry, OpKind};
+use crate::sync::oplog::{AssetFieldValue, OpEntry, OpKind, SyncedAiMeta, SyncedExifMeta, SyncedLora};
 
 const SUPPRESS_WHEN: &str = "(SELECT active FROM sync_suppress WHERE id = 1) = 0";
 const NOW_MS_EXPR: &str = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
@@ -216,6 +216,61 @@ fn build_sync_triggers_sql() -> String {
             extra_del_body: None,
             update_cols: &[("meta_value", DiffCmp::Eq), ("num_value", DiffCmp::IsNot)],
         },
+        CrudTriggerSpec {
+            prefix: "trg_sync_stacks",
+            table: "asset_stacks",
+            entity: "stack",
+            id_col: "id",
+            field_new: "'__row'",
+            field_old: "'__row'",
+            aux_new: "''",
+            aux_old: "''",
+            before_delete: true,
+            extra_del_body: None,
+            update_cols: &[
+                ("kind", DiffCmp::Eq),
+                ("title", DiffCmp::Eq),
+                ("cover_asset_id", DiffCmp::OptStr),
+            ],
+        },
+        CrudTriggerSpec {
+            prefix: "trg_sync_smart_folders",
+            table: "smart_folders",
+            entity: "smart_folder",
+            id_col: "id",
+            field_new: "'__row'",
+            field_old: "'__row'",
+            aux_new: "''",
+            aux_old: "''",
+            before_delete: true,
+            extra_del_body: None,
+            update_cols: &[
+                ("name", DiffCmp::Eq),
+                ("query_text", DiffCmp::Eq),
+                ("ast_json", DiffCmp::Eq),
+                ("sort_order", DiffCmp::Eq),
+            ],
+        },
+        CrudTriggerSpec {
+            prefix: "trg_sync_ref_packs",
+            table: "reference_packs",
+            entity: "ref_pack",
+            id_col: "id",
+            field_new: "'__row'",
+            field_old: "'__row'",
+            aux_new: "''",
+            aux_old: "''",
+            before_delete: true,
+            extra_del_body: None,
+            update_cols: &[
+                ("name", DiffCmp::Eq),
+                ("prompt_template", DiffCmp::Eq),
+                ("negative_prompt", DiffCmp::Eq),
+                ("style_notes", DiffCmp::Eq),
+                ("source_board_id", DiffCmp::OptStr),
+                ("source_frame_id", DiffCmp::OptStr),
+            ],
+        },
     ];
 
     for s in &specs {
@@ -265,6 +320,14 @@ fn build_sync_triggers_sql() -> String {
         "trg_sync_assets_au_base",
         &format!("AFTER UPDATE OF {} ON assets", col_list(&asset_base_cols)),
         Some(&diff_clause(&asset_base_cols)),
+        &log_values("asset", "NEW.id", "'__base'", "upsert", "NEW.root_id"),
+    );
+    // 独立 phash 触发器（确保已建旧触发器的存量库升级后也能自动捕获 phash 计算结果）
+    push_trigger(
+        &mut sql,
+        "trg_sync_assets_au_phash",
+        "AFTER UPDATE OF phash ON assets",
+        Some("OLD.phash IS NOT NEW.phash"),
         &log_values("asset", "NEW.id", "'__base'", "upsert", "NEW.root_id"),
     );
     type FieldTriggerSpec<'a> = (&'a str, &'a str, &'a [(&'a str, DiffCmp)]);
@@ -338,6 +401,132 @@ fn build_sync_triggers_sql() -> String {
         "AFTER DELETE ON asset_folders",
         None,
         &log_values("asset_folder", "OLD.asset_id", "OLD.folder_id", "delete", "''"),
+    );
+
+    // 4. A 类扩展：标签颜色/分组、EXIF 元数据、AI 元数据（含 LoRA）、叠放项
+    push_trigger(
+        &mut sql,
+        "trg_sync_tag_meta_ai",
+        "AFTER INSERT ON tags",
+        Some("trim(NEW.name) != '' AND (NEW.color IS NOT NULL OR NEW.group_name != '')"),
+        &log_values("tag_meta", "lower(trim(NEW.name))", "'__meta'", "upsert", "NEW.name"),
+    );
+    push_trigger(
+        &mut sql,
+        "trg_sync_tag_meta_au",
+        "AFTER UPDATE OF color, group_name ON tags",
+        Some("trim(NEW.name) != '' AND (COALESCE(OLD.color, '') != COALESCE(NEW.color, '') OR OLD.group_name != NEW.group_name)"),
+        &log_values("tag_meta", "lower(trim(NEW.name))", "'__meta'", "upsert", "NEW.name"),
+    );
+
+    push_trigger(
+        &mut sql,
+        "trg_sync_asset_exif_ai",
+        "AFTER INSERT ON asset_exif_metadata",
+        None,
+        &log_values("asset_exif", "NEW.asset_id", "'__row'", "upsert", "''"),
+    );
+    push_trigger(
+        &mut sql,
+        "trg_sync_asset_exif_au",
+        "AFTER UPDATE ON asset_exif_metadata",
+        None,
+        &log_values("asset_exif", "NEW.asset_id", "'__row'", "upsert", "''"),
+    );
+    push_trigger(
+        &mut sql,
+        "trg_sync_asset_exif_ad",
+        "AFTER DELETE ON asset_exif_metadata",
+        None,
+        &log_values("asset_exif", "OLD.asset_id", "'__row'", "delete", "''"),
+    );
+
+    push_trigger(
+        &mut sql,
+        "trg_sync_asset_ai_ai",
+        "AFTER INSERT ON asset_ai_metadata",
+        None,
+        &log_values("asset_ai", "NEW.asset_id", "'__row'", "upsert", "''"),
+    );
+    push_trigger(
+        &mut sql,
+        "trg_sync_asset_ai_au",
+        "AFTER UPDATE ON asset_ai_metadata",
+        None,
+        &log_values("asset_ai", "NEW.asset_id", "'__row'", "upsert", "''"),
+    );
+    push_trigger(
+        &mut sql,
+        "trg_sync_asset_ai_ad",
+        "AFTER DELETE ON asset_ai_metadata",
+        None,
+        &log_values("asset_ai", "OLD.asset_id", "'__row'", "delete", "''"),
+    );
+    push_trigger(
+        &mut sql,
+        "trg_sync_asset_loras_ai",
+        "AFTER INSERT ON asset_loras",
+        None,
+        &log_values("asset_ai", "NEW.asset_id", "'__row'", "upsert", "''"),
+    );
+    push_trigger(
+        &mut sql,
+        "trg_sync_asset_loras_au",
+        "AFTER UPDATE ON asset_loras",
+        None,
+        &log_values("asset_ai", "NEW.asset_id", "'__row'", "upsert", "''"),
+    );
+    push_trigger(
+        &mut sql,
+        "trg_sync_asset_loras_ad",
+        "AFTER DELETE ON asset_loras",
+        None,
+        &log_values("asset_ai", "OLD.asset_id", "'__row'", "upsert", "''"),
+    );
+
+    push_trigger(
+        &mut sql,
+        "trg_sync_stack_items_ai",
+        "AFTER INSERT ON asset_stack_items",
+        None,
+        &log_values("stack_item", "NEW.stack_id", "NEW.asset_id", "upsert", "''"),
+    );
+    push_trigger(
+        &mut sql,
+        "trg_sync_stack_items_au",
+        "AFTER UPDATE OF sort_order ON asset_stack_items",
+        Some("OLD.sort_order != NEW.sort_order"),
+        &log_values("stack_item", "NEW.stack_id", "NEW.asset_id", "upsert", "''"),
+    );
+    push_trigger(
+        &mut sql,
+        "trg_sync_stack_items_ad",
+        "AFTER DELETE ON asset_stack_items",
+        None,
+        &log_values("stack_item", "OLD.stack_id", "OLD.asset_id", "delete", "''"),
+    );
+
+    // 5. B 类扩展：参考包条目（严禁为 C 类表 ai_chat_* / asset_embeddings* / ai_library_prefs 建触发器）
+    push_trigger(
+        &mut sql,
+        "trg_sync_ref_pack_items_ai",
+        "AFTER INSERT ON reference_pack_items",
+        None,
+        &log_values("ref_pack_item", "NEW.pack_id", "NEW.asset_id", "upsert", "''"),
+    );
+    push_trigger(
+        &mut sql,
+        "trg_sync_ref_pack_items_au",
+        "AFTER UPDATE OF role, weight, sort_order ON reference_pack_items",
+        Some("OLD.role != NEW.role OR OLD.weight != NEW.weight OR OLD.sort_order != NEW.sort_order"),
+        &log_values("ref_pack_item", "NEW.pack_id", "NEW.asset_id", "upsert", "''"),
+    );
+    push_trigger(
+        &mut sql,
+        "trg_sync_ref_pack_items_ad",
+        "AFTER DELETE ON reference_pack_items",
+        None,
+        &log_values("ref_pack_item", "OLD.pack_id", "OLD.asset_id", "delete", "''"),
     );
     sql
 }
@@ -440,13 +629,28 @@ pub fn mark_bootstrapped_for_root(conn: &Connection, root_id: &str) -> MiaoResul
 
 const FOLDER_SELECT: &str = "SELECT id, parent_id, name, path, sort_order, color, icon FROM folders";
 const ASSET_BASE_COLS: &str =
-    "id, rel_path, file_name, ext, file_size, file_hash, natural_width, natural_height, \
+    "id, rel_path, file_name, ext, file_size, file_hash, phash, natural_width, natural_height, \
      aspect_ratio, color_mode, bit_depth, icc_profile, hdr_type, imported_at, mtime_ms";
 const ANNOTATION_COLS: &str = "an.id, an.asset_id, an.x_norm, an.y_norm, an.content, an.color";
 const BOARD_SELECT: &str =
     "SELECT id, name, folder_id, viewport_x, viewport_y, viewport_zoom, bg_style FROM boards";
 const BOARD_NODE_SELECT: &str =
     "SELECT id, board_id, parent_id, type, asset_id, x, y, width, height, rotation, z_index, props_json FROM board_nodes";
+const EXIF_COLS: &str =
+    "e.asset_id, e.make, e.model, e.lens_make, e.lens_model, e.software, e.date_time_original, \
+     e.exposure_time_s, e.exposure_label, e.f_number, e.iso, e.focal_length_mm, e.focal_length_35mm, \
+     e.exposure_bias_ev, e.metering_mode, e.exposure_program, e.white_balance, e.flash, \
+     e.color_space, e.orientation, e.artist, e.copyright, e.gps_lat, e.gps_lon, e.gps_alt, \
+     e.raw_exif_json, e.parsed_hash, e.parser_version";
+const AI_META_COLS: &str =
+    "m.asset_id, m.generator, m.positive_prompt, m.negative_prompt, m.seed, m.sampler, m.steps, \
+     m.cfg_scale, m.base_model, m.loras_json, m.raw_workflow_json, m.provenance_type, m.c2pa_json, \
+     m.ocr_text, m.sharpness_score, m.scheduler, m.clip_skip, m.vae, m.model_hash, \
+     m.extra_params_json, m.parsed_hash, m.parser_version";
+const STACK_SELECT: &str = "SELECT id, kind, title, cover_asset_id FROM asset_stacks";
+const SMART_FOLDER_SELECT: &str = "SELECT id, name, query_text, ast_json, sort_order FROM smart_folders";
+const REF_PACK_SELECT: &str =
+    "SELECT id, name, prompt_template, negative_prompt, style_notes, source_board_id, source_frame_id FROM reference_packs";
 
 fn map_folder(r: &Row<'_>) -> rusqlite::Result<OpKind> {
     Ok(OpKind::FolderUpsert {
@@ -468,15 +672,122 @@ fn map_asset_base(r: &Row<'_>) -> rusqlite::Result<OpKind> {
         ext: r.get(3)?,
         file_size: r.get(4)?,
         file_hash: r.get(5)?,
-        natural_width: r.get(6)?,
-        natural_height: r.get(7)?,
-        aspect_ratio: r.get(8)?,
-        color_mode: r.get(9)?,
-        bit_depth: r.get(10)?,
-        icc_profile: r.get(11)?,
-        hdr_type: r.get(12)?,
-        imported_at: r.get(13)?,
-        mtime_ms: r.get(14)?,
+        phash: r.get(6)?,
+        natural_width: r.get(7)?,
+        natural_height: r.get(8)?,
+        aspect_ratio: r.get(9)?,
+        color_mode: r.get(10)?,
+        bit_depth: r.get(11)?,
+        icc_profile: r.get(12)?,
+        hdr_type: r.get(13)?,
+        imported_at: r.get(14)?,
+        mtime_ms: r.get(15)?,
+    })
+}
+
+fn map_exif_row(r: &Row<'_>) -> rusqlite::Result<(String, SyncedExifMeta)> {
+    Ok((
+        r.get(0)?,
+        SyncedExifMeta {
+            make: r.get(1)?,
+            model: r.get(2)?,
+            lens_make: r.get(3)?,
+            lens_model: r.get(4)?,
+            software: r.get(5)?,
+            date_time_original: r.get(6)?,
+            exposure_time_s: r.get(7)?,
+            exposure_label: r.get(8)?,
+            f_number: r.get(9)?,
+            iso: r.get(10)?,
+            focal_length_mm: r.get(11)?,
+            focal_length_35mm: r.get(12)?,
+            exposure_bias_ev: r.get(13)?,
+            metering_mode: r.get(14)?,
+            exposure_program: r.get(15)?,
+            white_balance: r.get(16)?,
+            flash: r.get(17)?,
+            color_space: r.get(18)?,
+            orientation: r.get(19)?,
+            artist: r.get(20)?,
+            copyright: r.get(21)?,
+            gps_lat: r.get(22)?,
+            gps_lon: r.get(23)?,
+            gps_alt: r.get(24)?,
+            raw_exif_json: r.get(25)?,
+            parsed_hash: r.get(26)?,
+            parser_version: r.get(27)?,
+        },
+    ))
+}
+
+fn load_asset_loras(conn: &Connection, asset_id: &str) -> MiaoResult<Vec<SyncedLora>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT lora_name, weight FROM asset_loras WHERE asset_id = ?1 ORDER BY lora_name ASC",
+    )?;
+    let rows = stmt.query_map([asset_id], |r| {
+        Ok(SyncedLora { lora_name: r.get(0)?, weight: r.get(1)? })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+fn map_ai_meta_row(r: &Row<'_>) -> rusqlite::Result<(String, SyncedAiMeta)> {
+    Ok((
+        r.get(0)?,
+        SyncedAiMeta {
+            generator: r.get(1)?,
+            positive_prompt: r.get(2)?,
+            negative_prompt: r.get(3)?,
+            seed: r.get(4)?,
+            sampler: r.get(5)?,
+            steps: r.get(6)?,
+            cfg_scale: r.get(7)?,
+            base_model: r.get(8)?,
+            loras_json: r.get(9)?,
+            raw_workflow_json: r.get(10)?,
+            provenance_type: r.get(11)?,
+            c2pa_json: r.get(12)?,
+            ocr_text: r.get(13)?,
+            sharpness_score: r.get(14)?,
+            scheduler: r.get(15)?,
+            clip_skip: r.get(16)?,
+            vae: r.get(17)?,
+            model_hash: r.get(18)?,
+            extra_params_json: r.get(19)?,
+            parsed_hash: r.get(20)?,
+            parser_version: r.get(21)?,
+            loras: Vec::new(),
+        },
+    ))
+}
+
+fn map_stack(r: &Row<'_>) -> rusqlite::Result<OpKind> {
+    Ok(OpKind::StackUpsert {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        title: r.get(2)?,
+        cover_asset_id: r.get(3)?,
+    })
+}
+
+fn map_smart_folder(r: &Row<'_>) -> rusqlite::Result<OpKind> {
+    Ok(OpKind::SmartFolderUpsert {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        query_text: r.get(2)?,
+        ast_json: r.get(3)?,
+        sort_order: r.get(4)?,
+    })
+}
+
+fn map_ref_pack(r: &Row<'_>) -> rusqlite::Result<OpKind> {
+    Ok(OpKind::ReferencePackUpsert {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        prompt_template: r.get(2)?,
+        negative_prompt: r.get(3)?,
+        style_notes: r.get(4)?,
+        source_board_id: r.get(5)?,
+        source_frame_id: r.get(6)?,
     })
 }
 
@@ -565,11 +876,11 @@ pub fn collect_bootstrap_ops(
             Ok((
                 r.get::<_, String>(0)?,
                 map_asset_base(r)?,
-                r.get::<_, i64>(15)?,
-                r.get::<_, String>(16)?,
+                r.get::<_, i64>(16)?,
                 r.get::<_, String>(17)?,
-                r.get::<_, i64>(18)? != 0,
-                r.get::<_, Option<i64>>(19)?,
+                r.get::<_, String>(18)?,
+                r.get::<_, i64>(19)? != 0,
+                r.get::<_, Option<i64>>(20)?,
             ))
         })? {
             let (id, base, rating, note, source_url, is_trashed, trashed_at) = row?;
@@ -631,6 +942,64 @@ pub fn collect_bootstrap_ops(
         &format!("{BOARD_NODE_SELECT} ORDER BY CASE WHEN parent_id IS NULL THEN 0 ELSE 1 END, z_index ASC"),
         [],
         map_board_node,
+        &mut push,
+    )?;
+
+    // 4. A 类扩展：标签颜色/分组、EXIF、AI 元数据（含 LoRA）、叠放组及条目
+    emit_query_ops(
+        conn,
+        "SELECT name, color, group_name FROM tags WHERE trim(name) != '' AND (color IS NOT NULL OR group_name != '') ORDER BY name ASC",
+        [],
+        |r| Ok(OpKind::TagMetaSet { tag_name: r.get(0)?, color: r.get(1)?, group_name: r.get(2)? }),
+        &mut push,
+    )?;
+    {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {EXIF_COLS} FROM asset_exif_metadata e JOIN assets a ON a.id = e.asset_id \
+             WHERE a.root_id = ?1 ORDER BY e.asset_id ASC"
+        ))?;
+        for row in stmt.query_map(params![target_root_id], map_exif_row)? {
+            let (aid, data) = row?;
+            push(OpKind::AssetExifSet { asset_id: aid, present: true, data: Some(Box::new(data)) });
+        }
+    }
+    {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {AI_META_COLS} FROM asset_ai_metadata m JOIN assets a ON a.id = m.asset_id \
+             WHERE a.root_id = ?1 ORDER BY m.asset_id ASC"
+        ))?;
+        let ai_rows: Vec<(String, SyncedAiMeta)> =
+            stmt.query_map(params![target_root_id], map_ai_meta_row)?.collect::<Result<_, _>>()?;
+        for (aid, mut data) in ai_rows {
+            data.loras = load_asset_loras(conn, &aid)?;
+            push(OpKind::AssetAiMetaSet { asset_id: aid, present: true, data: Some(Box::new(data)) });
+        }
+    }
+    emit_query_ops(conn, &format!("{STACK_SELECT} ORDER BY id ASC"), [], map_stack, &mut push)?;
+    emit_query_ops(
+        conn,
+        "SELECT si.stack_id, si.asset_id, si.sort_order FROM asset_stack_items si \
+         JOIN assets a ON a.id = si.asset_id WHERE a.root_id = ?1 ORDER BY si.stack_id ASC, si.sort_order ASC",
+        params![target_root_id],
+        |r| Ok(OpKind::StackItemSet {
+            stack_id: r.get(0)?, asset_id: r.get(1)?, present: true, sort_order: r.get(2)?,
+        }),
+        &mut push,
+    )?;
+
+    // 5. B 类扩展：团队共享智能文件夹与参考包（不含 C 类本机私有表）
+    emit_query_ops(conn, &format!("{SMART_FOLDER_SELECT} ORDER BY sort_order ASC, id ASC"), [], map_smart_folder, &mut push)?;
+    emit_query_ops(conn, &format!("{REF_PACK_SELECT} ORDER BY id ASC"), [], map_ref_pack, &mut push)?;
+    emit_query_ops(
+        conn,
+        "SELECT rpi.pack_id, rpi.asset_id, rpi.role, rpi.weight, rpi.sort_order \
+         FROM reference_pack_items rpi JOIN assets a ON a.id = rpi.asset_id \
+         WHERE a.root_id = ?1 ORDER BY rpi.pack_id ASC, rpi.sort_order ASC",
+        params![target_root_id],
+        |r| Ok(OpKind::ReferencePackItemSet {
+            pack_id: r.get(0)?, asset_id: r.get(1)?, present: true,
+            role: r.get(2)?, weight: r.get(3)?, sort_order: r.get(4)?,
+        }),
         &mut push,
     )?;
 
@@ -750,6 +1119,8 @@ pub fn materialize_dirty_ops_scoped(
         .collect();
     let deleted_folders = deleted_ids("folder", None);
     let deleted_boards = deleted_ids("board", None);
+    let deleted_stacks = deleted_ids("stack", None);
+    let deleted_ref_packs = deleted_ids("ref_pack", None);
 
     let mut asset_root_cache: HashMap<String, Option<String>> = HashMap::new();
     let mut asset_root_of = |asset_id: &str| -> MiaoResult<Option<String>> {
@@ -1041,6 +1412,195 @@ pub fn materialize_dirty_ops_scoped(
                         _ => unreachable!(),
                     };
                     staged.push((9, tie, entry.changed_at, op));
+                }
+            }
+
+            "tag_meta" => {
+                consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
+                if let Some((tname, color, group_name)) = conn
+                    .query_row(
+                        "SELECT name, color, group_name FROM tags WHERE lower(trim(name)) = ?1 LIMIT 1",
+                        params![entry.entity_id],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?)),
+                    )
+                    .optional()?
+                {
+                    staged.push((4, entry.entity_id, entry.changed_at, OpKind::TagMetaSet {
+                        tag_name: tname, color, group_name,
+                    }));
+                }
+            }
+
+            "asset_exif" => {
+                if deleted_assets_other_root.contains(&entry.entity_id) {
+                    continue;
+                }
+                if deleted_assets_in_root.contains(&entry.entity_id) {
+                    consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
+                    continue;
+                }
+                match asset_root_of(&entry.entity_id)? {
+                    Some(ref r) if r == target_root_id => consume_slot(&slot_seqs, &mut consumed_seqs, &entry),
+                    Some(_) => continue,
+                    None => { consume_slot(&slot_seqs, &mut consumed_seqs, &entry); continue; }
+                }
+                if is_del {
+                    staged.push((7, entry.entity_id.clone(), entry.changed_at, OpKind::AssetExifSet {
+                        asset_id: entry.entity_id, present: false, data: None,
+                    }));
+                } else if let Some((aid, data)) = conn
+                    .query_row(
+                        &format!("SELECT {EXIF_COLS} FROM asset_exif_metadata e WHERE e.asset_id = ?1"),
+                        params![entry.entity_id],
+                        map_exif_row,
+                    )
+                    .optional()?
+                {
+                    staged.push((7, aid.clone(), entry.changed_at, OpKind::AssetExifSet {
+                        asset_id: aid, present: true, data: Some(Box::new(data)),
+                    }));
+                }
+            }
+
+            "asset_ai" => {
+                if deleted_assets_other_root.contains(&entry.entity_id) {
+                    continue;
+                }
+                if deleted_assets_in_root.contains(&entry.entity_id) {
+                    consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
+                    continue;
+                }
+                match asset_root_of(&entry.entity_id)? {
+                    Some(ref r) if r == target_root_id => consume_slot(&slot_seqs, &mut consumed_seqs, &entry),
+                    Some(_) => continue,
+                    None => { consume_slot(&slot_seqs, &mut consumed_seqs, &entry); continue; }
+                }
+                if is_del {
+                    staged.push((7, entry.entity_id.clone(), entry.changed_at, OpKind::AssetAiMetaSet {
+                        asset_id: entry.entity_id, present: false, data: None,
+                    }));
+                } else if let Some((aid, mut data)) = conn
+                    .query_row(
+                        &format!("SELECT {AI_META_COLS} FROM asset_ai_metadata m WHERE m.asset_id = ?1"),
+                        params![entry.entity_id],
+                        map_ai_meta_row,
+                    )
+                    .optional()?
+                {
+                    data.loras = load_asset_loras(conn, &aid)?;
+                    staged.push((7, aid.clone(), entry.changed_at, OpKind::AssetAiMetaSet {
+                        asset_id: aid, present: true, data: Some(Box::new(data)),
+                    }));
+                }
+            }
+
+            "stack" => {
+                consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
+                if is_del {
+                    staged.push((11, entry.entity_id.clone(), entry.changed_at, OpKind::StackDelete { id: entry.entity_id }));
+                } else if let Some(op) = conn
+                    .query_row(&format!("{STACK_SELECT} WHERE id = ?1"), params![entry.entity_id], map_stack)
+                    .optional()?
+                {
+                    staged.push((8, entry.entity_id, entry.changed_at, op));
+                }
+            }
+
+            "stack_item" => {
+                let asset_id = &entry.field_name;
+                if deleted_assets_other_root.contains(asset_id) {
+                    continue;
+                }
+                if deleted_assets_in_root.contains(asset_id) || (!is_del && deleted_stacks.contains(&entry.entity_id)) {
+                    consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
+                    continue;
+                }
+                match asset_root_of(asset_id)? {
+                    Some(ref r) if r == target_root_id => consume_slot(&slot_seqs, &mut consumed_seqs, &entry),
+                    Some(_) => continue,
+                    None => {
+                        consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
+                        if !is_del { continue; }
+                    }
+                }
+                let tie = format!("{}:{}", entry.entity_id, entry.field_name);
+                if is_del {
+                    staged.push((10, tie, entry.changed_at, OpKind::StackItemSet {
+                        stack_id: entry.entity_id, asset_id: entry.field_name, present: false, sort_order: String::new(),
+                    }));
+                } else if let Some(sort_order) = conn
+                    .query_row(
+                        "SELECT sort_order FROM asset_stack_items WHERE stack_id = ?1 AND asset_id = ?2",
+                        params![entry.entity_id, entry.field_name],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                {
+                    staged.push((9, tie, entry.changed_at, OpKind::StackItemSet {
+                        stack_id: entry.entity_id, asset_id: entry.field_name, present: true, sort_order,
+                    }));
+                }
+            }
+
+            "smart_folder" => {
+                consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
+                if is_del {
+                    staged.push((11, entry.entity_id.clone(), entry.changed_at, OpKind::SmartFolderDelete { id: entry.entity_id }));
+                } else if let Some(op) = conn
+                    .query_row(&format!("{SMART_FOLDER_SELECT} WHERE id = ?1"), params![entry.entity_id], map_smart_folder)
+                    .optional()?
+                {
+                    staged.push((8, entry.entity_id, entry.changed_at, op));
+                }
+            }
+
+            "ref_pack" => {
+                consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
+                if is_del {
+                    staged.push((11, entry.entity_id.clone(), entry.changed_at, OpKind::ReferencePackDelete { id: entry.entity_id }));
+                } else if let Some(op) = conn
+                    .query_row(&format!("{REF_PACK_SELECT} WHERE id = ?1"), params![entry.entity_id], map_ref_pack)
+                    .optional()?
+                {
+                    staged.push((8, entry.entity_id, entry.changed_at, op));
+                }
+            }
+
+            "ref_pack_item" => {
+                let asset_id = &entry.field_name;
+                if deleted_assets_other_root.contains(asset_id) {
+                    continue;
+                }
+                if deleted_assets_in_root.contains(asset_id) || (!is_del && deleted_ref_packs.contains(&entry.entity_id)) {
+                    consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
+                    continue;
+                }
+                match asset_root_of(asset_id)? {
+                    Some(ref r) if r == target_root_id => consume_slot(&slot_seqs, &mut consumed_seqs, &entry),
+                    Some(_) => continue,
+                    None => {
+                        consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
+                        if !is_del { continue; }
+                    }
+                }
+                let tie = format!("{}:{}", entry.entity_id, entry.field_name);
+                if is_del {
+                    staged.push((10, tie, entry.changed_at, OpKind::ReferencePackItemSet {
+                        pack_id: entry.entity_id, asset_id: entry.field_name, present: false,
+                        role: String::new(), weight: 1.0, sort_order: String::new(),
+                    }));
+                } else if let Some((role, weight, sort_order)) = conn
+                    .query_row(
+                        "SELECT role, weight, sort_order FROM reference_pack_items WHERE pack_id = ?1 AND asset_id = ?2",
+                        params![entry.entity_id, entry.field_name],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, String>(2)?)),
+                    )
+                    .optional()?
+                {
+                    staged.push((9, tie, entry.changed_at, OpKind::ReferencePackItemSet {
+                        pack_id: entry.entity_id, asset_id: entry.field_name, present: true,
+                        role, weight, sort_order,
+                    }));
                 }
             }
 

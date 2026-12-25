@@ -33,17 +33,28 @@ QString deriveLibraryName(const QString& dbPath) {
 }  // namespace
 
 SyncController::SyncController(QObject* parent)
-    : QObject(parent), m_autoSyncTimer(this), m_mutationSyncDebounce(this) {
-    auto triggerAutoSync = [this]() {
-        if (canAutoSyncNow() && !m_syncing) syncNowInternal(true);
+    : QObject(parent),
+      m_autoSyncTimer(this),
+      m_mutationSyncDebounce(this),
+      m_nasDiskScanTimer(this) {
+    // 20s 周期与 2.5s 编辑防抖在 NAS 共享库下仅同步 OpLog 元数据（不扫 SMB 磁盘），毫秒级完成
+    auto triggerFastSync = [this]() {
+        if (canAutoSyncNow() && !m_syncing) syncNowInternal(true, !m_isNasShared);
     };
     m_autoSyncTimer.setSingleShot(false);
     m_autoSyncTimer.setInterval(20'000);
-    connect(&m_autoSyncTimer, &QTimer::timeout, this, triggerAutoSync);
+    connect(&m_autoSyncTimer, &QTimer::timeout, this, triggerFastSync);
 
     m_mutationSyncDebounce.setSingleShot(true);
     m_mutationSyncDebounce.setInterval(2500);
-    connect(&m_mutationSyncDebounce, &QTimer::timeout, this, triggerAutoSync);
+    connect(&m_mutationSyncDebounce, &QTimer::timeout, this, triggerFastSync);
+
+    // NAS 低频 SMB 磁盘增量扫描定时器（默认 4 分钟，可在同步弹窗配置）
+    m_nasDiskScanTimer.setSingleShot(false);
+    m_nasDiskScanTimer.setInterval(m_nasDiskScanIntervalSec * 1000);
+    connect(&m_nasDiskScanTimer, &QTimer::timeout, this, [this]() {
+        if (m_isNasShared && canAutoSyncNow() && !m_syncing) syncNowInternal(true, true);
+    });
 }
 
 void SyncController::initialize(EngineController* engineCtrl, LibraryController* libraryCtrl,
@@ -90,6 +101,13 @@ void SyncController::onLibraryDataMutated() {
 void SyncController::updateAutoSyncTimerState() {
     if (canAutoSyncNow()) {
         if (!m_autoSyncTimer.isActive()) m_autoSyncTimer.start();
+        if (m_isNasShared) {
+            const int desiredMs = std::clamp(m_nasDiskScanIntervalSec, 60, 3600) * 1000;
+            if (m_nasDiskScanTimer.interval() != desiredMs) m_nasDiskScanTimer.setInterval(desiredMs);
+            if (!m_nasDiskScanTimer.isActive()) m_nasDiskScanTimer.start();
+        } else {
+            m_nasDiskScanTimer.stop();
+        }
     } else {
         stopTimers();
     }

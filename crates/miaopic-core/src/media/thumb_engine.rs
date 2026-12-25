@@ -641,14 +641,22 @@ impl ThumbEngine {
     }
 
     /// 0ms 纯内存同步探测 Rust 内存 LRU（零文件系统 stat()，严禁阻塞 Qt GUI 主线程）。
+    /// 若请求携带有效 `known_file_hash` 且与缓存像素的 `source_hash` 不一致，立即判定为陈旧并失效。
     pub fn try_memory_hit(&self, req: &ThumbRequest) -> Option<ThumbResolveOutput> {
-        self.try_memory_hit_borrowed(
+        let hit = self.try_memory_hit_borrowed(
             &req.asset_id,
             req.bucket,
             req.tier,
             req.lod_max_edge,
             req.requested_edge,
-        )
+        )?;
+        if let Some(known_hash) = valid_known_hash(req.known_file_hash.as_deref()) {
+            if !hit.pixels.source_hash.is_empty() && hit.pixels.source_hash != known_hash {
+                self.lru.invalidate_asset(&req.asset_id);
+                return None;
+            }
+        }
+        Some(hit)
     }
 
     /// 向多级 LIFO 调度器投递异步解码请求，返回可传给 [`Self::cancel`] 的任务 ID。
@@ -901,11 +909,13 @@ impl ThumbEngine {
             self.observed_active_bucket.fetch_max(bucket, Ordering::Relaxed);
         }
 
-        // NAS 共享库或 UNC 网络路径下，L1/L2/L2.5 命中免除远程 SMB stat()
+        // NAS 共享库或 UNC 网络路径下，L1/L2/L2.5 命中免除远程 SMB stat()；
+        // 但若请求携带有效 `known_file_hash` 且与本地 L1/L2 缓存的 `source_hash` 不一致，必须立即判定陈旧。
         let skip_eager_stat = sync_dir.is_some() || is_unc_path(&req.source_path);
+        let req_known_hash = valid_known_hash(req.known_file_hash.as_deref());
         let mut lazy_mtime = LazyMtime::new(&req.source_path);
 
-        // 1) L1 内存 LRU
+        // 1) L1 内存 LRU（`try_memory_hit` 内部已校验 `known_file_hash` 一致性）
         let mut stale_local_record = false;
         if let Some(hit) = self.try_memory_hit(req) {
             if skip_eager_stat || hit.pixels.file_mtime_ns == 0 {
@@ -924,6 +934,8 @@ impl ThumbEngine {
         if req.lod_max_edge > 0 {
             if !stale_local_record {
                 if let Some(rec) = self.index.get(&req.asset_id) {
+                    let hash_ok = req_known_hash
+                        .is_none_or(|kh| rec.source_hash.is_empty() || rec.source_hash == kh);
                     let (mtime_ok, effective_mtime) = if skip_eager_stat {
                         (true, rec.file_mtime_ns)
                     } else {
@@ -932,7 +944,8 @@ impl ThumbEngine {
                             None => (true, rec.file_mtime_ns),
                         }
                     };
-                    if mtime_ok
+                    if hash_ok
+                        && mtime_ok
                         && rec.tier.is_quality()
                         && !rec.is_cropped
                         && rec.color_pipe_ver >= COLOR_PIPE_VERSION
@@ -963,7 +976,7 @@ impl ThumbEngine {
             let _permit = self.decode_gate.acquire_foreground(cancel)?;
             let pixels = generate_lod_pixels(
                 &req.source_path,
-                (!stale_local_record).then(|| valid_known_hash(req.known_file_hash.as_deref())).flatten(),
+                (!stale_local_record).then_some(req_known_hash).flatten(),
                 req.lod_max_edge,
                 bucket,
                 file_mtime_ns,
@@ -978,6 +991,7 @@ impl ThumbEngine {
         // 路径 B：L2 SQLite `thumb_cache` 元数据
         let now = now_ms();
         if let Some(rec) = self.index.get(&req.asset_id) {
+            let hash_ok = req_known_hash.is_none_or(|kh| rec.source_hash == kh);
             let (mtime_ok, effective_mtime, source_online) = if skip_eager_stat {
                 (true, rec.file_mtime_ns, true)
             } else {
@@ -986,7 +1000,7 @@ impl ThumbEngine {
                     None => (true, rec.file_mtime_ns, false),
                 }
             };
-            if mtime_ok && !rec.source_hash.is_empty() {
+            if hash_ok && mtime_ok && !rec.source_hash.is_empty() {
                 if let Some(pixels) =
                     self.try_decode_index_record(&rec, req.requested_edge, effective_mtime, cancel)
                 {
@@ -1006,7 +1020,7 @@ impl ThumbEngine {
                         start_gen,
                     ));
                 }
-            } else if !skip_eager_stat && source_online {
+            } else if !skip_eager_stat && source_online && !mtime_ok {
                 // 确认源文件 mtime 已外部变更：严禁再回退到旧 known_file_hash 污染缓存
                 stale_local_record = true;
             }
@@ -1095,14 +1109,21 @@ impl ThumbEngine {
         if let Some(hit) = self.try_memory_hit(req) {
             return Ok(hit);
         }
+        let req_known_hash = valid_known_hash(req.known_file_hash.as_deref());
         if let Some(rec) = self.index.get(&req.asset_id) {
-            if let Some(pixels) =
-                self.try_decode_index_record(&rec, req.requested_edge, rec.file_mtime_ns, cancel)
-            {
-                let exact = rec.bucket_size >= bucket
-                    && rec.tier >= req.tier
-                    && rec.color_pipe_ver >= COLOR_PIPE_VERSION;
-                return Ok(self.finish_cache_hit(pixels, mem_key, exact, !exact, start_gen));
+            let hash_ok = req_known_hash.is_none_or(|kh| rec.source_hash == kh);
+            if hash_ok {
+                if let Some(pixels) = self.try_decode_index_record(
+                    &rec,
+                    req.requested_edge,
+                    rec.file_mtime_ns,
+                    cancel,
+                ) {
+                    let exact = rec.bucket_size >= bucket
+                        && rec.tier >= req.tier
+                        && rec.color_pipe_ver >= COLOR_PIPE_VERSION;
+                    return Ok(self.finish_cache_hit(pixels, mem_key, exact, !exact, start_gen));
+                }
             }
         }
         if let Some(known_hash) = valid_known_hash(req.known_file_hash.as_deref()) {

@@ -29,6 +29,8 @@ enum EntityTable {
     Folders,
     Boards,
     BoardNodes,
+    Stacks,
+    ReferencePacks,
 }
 
 /// 确保本地同步辅助表与变更跟踪触发器存在（幂等，仅存本地）。
@@ -63,6 +65,10 @@ pub fn ensure_sync_tables(conn: &Connection) -> MiaoResult<()> {
             loser_id     TEXT NOT NULL,
             canonical_id TEXT NOT NULL,
             PRIMARY KEY (entity_type, loser_id)
+        );
+        CREATE TABLE IF NOT EXISTS sync_device_cursors (
+            device_id        TEXT PRIMARY KEY,
+            last_segment_key TEXT NOT NULL
         );",
     )?;
     tracker::ensure_tracker_tables(conn)
@@ -121,6 +127,21 @@ fn op_hlc_slot(kind: &OpKind) -> Option<(&'static str, String, String, bool)> {
         OpKind::PluginMetaSet { asset_id, plugin_id, meta_key, .. } => {
             ("plugin_meta", asset_id.clone(), format!("{plugin_id}\x1f{meta_key}"), false)
         }
+        OpKind::TagMetaSet { tag_name, .. } => {
+            let norm = tag_name.trim().to_lowercase();
+            if norm.is_empty() { return None; }
+            ("tag_meta", norm, "__meta".into(), false)
+        }
+        OpKind::AssetExifSet { asset_id, .. } => ("asset_exif", asset_id.clone(), "__row".into(), false),
+        OpKind::AssetAiMetaSet { asset_id, .. } => ("asset_ai", asset_id.clone(), "__row".into(), false),
+        OpKind::StackUpsert { id, .. } => ("stack", id.clone(), "__row".into(), false),
+        OpKind::StackDelete { id } => ("stack", id.clone(), "__row".into(), true),
+        OpKind::StackItemSet { stack_id, asset_id, .. } => ("stack_item", stack_id.clone(), asset_id.clone(), false),
+        OpKind::SmartFolderUpsert { id, .. } => ("smart_folder", id.clone(), "__row".into(), false),
+        OpKind::SmartFolderDelete { id } => ("smart_folder", id.clone(), "__row".into(), true),
+        OpKind::ReferencePackUpsert { id, .. } => ("ref_pack", id.clone(), "__row".into(), false),
+        OpKind::ReferencePackDelete { id } => ("ref_pack", id.clone(), "__row".into(), true),
+        OpKind::ReferencePackItemSet { pack_id, asset_id, .. } => ("ref_pack_item", pack_id.clone(), asset_id.clone(), false),
     })
 }
 
@@ -280,6 +301,8 @@ fn row_exists(conn: &Connection, table: EntityTable, id: &str) -> MiaoResult<boo
         EntityTable::Folders => "SELECT 1 FROM folders WHERE id = ?1",
         EntityTable::Boards => "SELECT 1 FROM boards WHERE id = ?1",
         EntityTable::BoardNodes => "SELECT 1 FROM board_nodes WHERE id = ?1",
+        EntityTable::Stacks => "SELECT 1 FROM asset_stacks WHERE id = ?1",
+        EntityTable::ReferencePacks => "SELECT 1 FROM reference_packs WHERE id = ?1",
     };
     Ok(conn.prepare_cached(sql)?.query_row(params![id], |r| r.get::<_, i64>(0)).optional()?.is_some())
 }
@@ -358,6 +381,7 @@ struct AssetBaseRef<'a> {
     ext: &'a str,
     file_size: i64,
     file_hash: &'a str,
+    phash: Option<i64>,
     natural_width: i64,
     natural_height: i64,
     aspect_ratio: f64,
@@ -373,15 +397,16 @@ fn update_asset_base(conn: &Connection, id: &str, a: &AssetBaseRef<'_>, ts: i64,
     conn.prepare_cached(
         "UPDATE assets
          SET rel_path = ?2, file_name = ?3, ext = ?4, file_size = ?5, file_hash = ?6,
-             natural_width = ?7, natural_height = ?8, aspect_ratio = ?9,
-             color_mode = ?10, bit_depth = ?11,
-             icc_profile = COALESCE(?12, icc_profile),
-             hdr_type = CASE WHEN ?13 != 'none' THEN ?13 ELSE hdr_type END,
-             mtime_ms = ?14, is_offline = 0, updated_at = ?15, hlc_ts = ?16
+             phash = COALESCE(?7, phash),
+             natural_width = ?8, natural_height = ?9, aspect_ratio = ?10,
+             color_mode = ?11, bit_depth = ?12,
+             icc_profile = COALESCE(?13, icc_profile),
+             hdr_type = CASE WHEN ?14 != 'none' THEN ?14 ELSE hdr_type END,
+             mtime_ms = ?15, is_offline = 0, updated_at = ?16, hlc_ts = ?17
          WHERE id = ?1",
     )?
     .execute(params![
-        id, a.rel_path, a.file_name, a.ext, a.file_size, a.file_hash,
+        id, a.rel_path, a.file_name, a.ext, a.file_size, a.file_hash, a.phash,
         a.natural_width, a.natural_height, a.aspect_ratio, a.color_mode, a.bit_depth,
         a.icc_profile, a.hdr_type, a.mtime_ms, ts, hlc,
     ])?;
@@ -557,7 +582,7 @@ pub fn apply_op_outcome(
     let ts = system_now_ms() as i64;
     match &op.kind {
         OpKind::AssetUpsert {
-            id, rel_path, file_name, ext, file_size, file_hash,
+            id, rel_path, file_name, ext, file_size, file_hash, phash,
             natural_width, natural_height, aspect_ratio, color_mode, bit_depth,
             icc_profile, hdr_type, imported_at, mtime_ms,
         } => {
@@ -572,7 +597,7 @@ pub fn apply_op_outcome(
                 return Ok(ApplyOutcome::Skipped);
             }
             let base = AssetBaseRef {
-                rel_path, file_name, ext, file_size: *file_size, file_hash,
+                rel_path, file_name, ext, file_size: *file_size, file_hash, phash: *phash,
                 natural_width: *natural_width, natural_height: *natural_height,
                 aspect_ratio: *aspect_ratio, color_mode, bit_depth: *bit_depth,
                 icc_profile: icc_profile.as_deref(), hdr_type,
@@ -650,14 +675,14 @@ pub fn apply_op_outcome(
 
             conn.prepare_cached(
                 "INSERT INTO assets
-                   (id, root_id, rel_path, file_name, ext, file_size, file_hash,
+                   (id, root_id, rel_path, file_name, ext, file_size, file_hash, phash,
                     natural_width, natural_height, aspect_ratio, color_mode, bit_depth,
                     icc_profile, hdr_type,
                     rating, note, source_url, is_offline, is_trashed, imported_at, mtime_ms, updated_at, hlc_ts)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,0,'','',0,0,?15,?16,?17,?18)",
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,0,'','',0,0,?16,?17,?18,?19)",
             )?
             .execute(params![
-                &target_id, managed_root_id, rel_path, file_name, ext, file_size, file_hash,
+                &target_id, managed_root_id, rel_path, file_name, ext, file_size, file_hash, phash,
                 natural_width, natural_height, aspect_ratio, color_mode, bit_depth,
                 icc_profile, hdr_type, imported_at, mtime_ms, ts, op.hlc,
             ])?;
@@ -1076,6 +1101,322 @@ pub fn apply_op_outcome(
             write_claim_field(conn, "plugin_meta", &target_asset, &field_key, &op.hlc)?;
             Ok(ApplyOutcome::Applied)
         }
+
+        OpKind::TagMetaSet { tag_name, color, group_name } => {
+            let norm = tag_name.trim().to_lowercase();
+            if norm.is_empty() || !can_claim_field(conn, "tag_meta", &norm, "__meta", &op.hlc)? {
+                return Ok(ApplyOutcome::Skipped);
+            }
+            let tag_id = crate::db::tags::find_or_create(conn, tag_name)?;
+            conn.prepare_cached(
+                "UPDATE tags SET color = ?2, group_name = ?3, updated_at = ?4 WHERE id = ?1",
+            )?
+            .execute(params![tag_id, color.as_deref(), group_name, ts])?;
+            write_claim_field(conn, "tag_meta", &norm, "__meta", &op.hlc)?;
+            Ok(ApplyOutcome::Applied)
+        }
+
+        OpKind::AssetExifSet { asset_id, present, data } => {
+            let target_asset = resolve_canonical_id(conn, "asset", asset_id)?;
+            if is_superseded_by_tombstone(conn, "asset", &target_asset, &op.hlc)?
+                || !can_claim_field(conn, "asset_exif", &target_asset, "__row", &op.hlc)?
+            {
+                return Ok(ApplyOutcome::Skipped);
+            }
+            if *present {
+                if let Some(out) = require_parent(conn, EntityTable::Assets, "asset", "__base", &target_asset)? {
+                    return Ok(out);
+                }
+                let Some(d) = data.as_deref() else {
+                    return Ok(ApplyOutcome::Skipped);
+                };
+                conn.prepare_cached(
+                    "INSERT INTO asset_exif_metadata (
+                        asset_id, make, model, lens_make, lens_model, software, date_time_original,
+                        exposure_time_s, exposure_label, f_number, iso, focal_length_mm, focal_length_35mm,
+                        exposure_bias_ev, metering_mode, exposure_program, white_balance, flash,
+                        color_space, orientation, artist, copyright, gps_lat, gps_lon, gps_alt,
+                        raw_exif_json, parsed_hash, parser_version, updated_at
+                     ) VALUES (
+                        ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29
+                     ) ON CONFLICT(asset_id) DO UPDATE SET
+                        make = excluded.make, model = excluded.model, lens_make = excluded.lens_make,
+                        lens_model = excluded.lens_model, software = excluded.software,
+                        date_time_original = excluded.date_time_original,
+                        exposure_time_s = excluded.exposure_time_s, exposure_label = excluded.exposure_label,
+                        f_number = excluded.f_number, iso = excluded.iso,
+                        focal_length_mm = excluded.focal_length_mm, focal_length_35mm = excluded.focal_length_35mm,
+                        exposure_bias_ev = excluded.exposure_bias_ev, metering_mode = excluded.metering_mode,
+                        exposure_program = excluded.exposure_program, white_balance = excluded.white_balance,
+                        flash = excluded.flash, color_space = excluded.color_space,
+                        orientation = excluded.orientation, artist = excluded.artist,
+                        copyright = excluded.copyright, gps_lat = excluded.gps_lat,
+                        gps_lon = excluded.gps_lon, gps_alt = excluded.gps_alt,
+                        raw_exif_json = excluded.raw_exif_json, parsed_hash = excluded.parsed_hash,
+                        parser_version = excluded.parser_version, updated_at = excluded.updated_at",
+                )?
+                .execute(params![
+                    &target_asset, d.make, d.model, d.lens_make, d.lens_model, d.software, d.date_time_original,
+                    d.exposure_time_s, d.exposure_label, d.f_number, d.iso, d.focal_length_mm, d.focal_length_35mm,
+                    d.exposure_bias_ev, d.metering_mode, d.exposure_program, d.white_balance, d.flash,
+                    d.color_space, d.orientation, d.artist, d.copyright, d.gps_lat, d.gps_lon, d.gps_alt,
+                    d.raw_exif_json, d.parsed_hash, d.parser_version, ts,
+                ])?;
+            } else {
+                conn.prepare_cached("DELETE FROM asset_exif_metadata WHERE asset_id = ?1")?
+                    .execute(params![&target_asset])?;
+            }
+            write_claim_field(conn, "asset_exif", &target_asset, "__row", &op.hlc)?;
+            Ok(ApplyOutcome::Applied)
+        }
+
+        OpKind::AssetAiMetaSet { asset_id, present, data } => {
+            let target_asset = resolve_canonical_id(conn, "asset", asset_id)?;
+            if is_superseded_by_tombstone(conn, "asset", &target_asset, &op.hlc)?
+                || !can_claim_field(conn, "asset_ai", &target_asset, "__row", &op.hlc)?
+            {
+                return Ok(ApplyOutcome::Skipped);
+            }
+            if *present {
+                if let Some(out) = require_parent(conn, EntityTable::Assets, "asset", "__base", &target_asset)? {
+                    return Ok(out);
+                }
+                let Some(d) = data.as_deref() else {
+                    return Ok(ApplyOutcome::Skipped);
+                };
+                let prov = match d.provenance_type.as_str() {
+                    "original_commercial" | "ai_generated" | "reference_only" | "unknown" => {
+                        d.provenance_type.as_str()
+                    }
+                    _ => "unknown",
+                };
+                conn.prepare_cached(
+                    "INSERT INTO asset_ai_metadata (
+                        asset_id, generator, positive_prompt, negative_prompt, seed, sampler, steps,
+                        cfg_scale, base_model, loras_json, raw_workflow_json, provenance_type, c2pa_json,
+                        ocr_text, sharpness_score, scheduler, clip_skip, vae, model_hash,
+                        extra_params_json, parsed_hash, parser_version, updated_at
+                     ) VALUES (
+                        ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23
+                     ) ON CONFLICT(asset_id) DO UPDATE SET
+                        generator = excluded.generator, positive_prompt = excluded.positive_prompt,
+                        negative_prompt = excluded.negative_prompt, seed = excluded.seed,
+                        sampler = excluded.sampler, steps = excluded.steps, cfg_scale = excluded.cfg_scale,
+                        base_model = excluded.base_model, loras_json = excluded.loras_json,
+                        raw_workflow_json = excluded.raw_workflow_json, provenance_type = excluded.provenance_type,
+                        c2pa_json = excluded.c2pa_json, ocr_text = excluded.ocr_text,
+                        sharpness_score = excluded.sharpness_score, scheduler = excluded.scheduler,
+                        clip_skip = excluded.clip_skip, vae = excluded.vae, model_hash = excluded.model_hash,
+                        extra_params_json = excluded.extra_params_json, parsed_hash = excluded.parsed_hash,
+                        parser_version = excluded.parser_version, updated_at = excluded.updated_at",
+                )?
+                .execute(params![
+                    &target_asset, d.generator, d.positive_prompt, d.negative_prompt, d.seed, d.sampler,
+                    d.steps, d.cfg_scale, d.base_model, d.loras_json, d.raw_workflow_json, prov, d.c2pa_json,
+                    d.ocr_text, d.sharpness_score, d.scheduler, d.clip_skip, d.vae, d.model_hash,
+                    d.extra_params_json, d.parsed_hash, d.parser_version, ts,
+                ])?;
+                conn.prepare_cached("DELETE FROM asset_loras WHERE asset_id = ?1")?
+                    .execute(params![&target_asset])?;
+                let mut lstmt = conn.prepare_cached(
+                    "INSERT OR REPLACE INTO asset_loras (asset_id, lora_name, weight) VALUES (?1, ?2, ?3)",
+                )?;
+                for lora in &d.loras {
+                    if !lora.lora_name.trim().is_empty() {
+                        lstmt.execute(params![&target_asset, lora.lora_name.trim(), lora.weight])?;
+                    }
+                }
+            } else {
+                conn.prepare_cached("DELETE FROM asset_ai_metadata WHERE asset_id = ?1")?
+                    .execute(params![&target_asset])?;
+                conn.prepare_cached("DELETE FROM asset_loras WHERE asset_id = ?1")?
+                    .execute(params![&target_asset])?;
+            }
+            write_claim_field(conn, "asset_ai", &target_asset, "__row", &op.hlc)?;
+            // 同步合并 OCR 与 AI 提示词后立即刷新 FTS5，确保团队成员立即可检索
+            refresh_asset_fts(conn, &target_asset)?;
+            Ok(ApplyOutcome::Applied)
+        }
+
+        OpKind::StackUpsert { id, kind, title, cover_asset_id } => {
+            if is_superseded_by_tombstone(conn, "stack", id, &op.hlc)?
+                || !can_claim_field(conn, "stack", id, "__row", &op.hlc)?
+            {
+                return Ok(ApplyOutcome::Skipped);
+            }
+            let effective_cover = match resolve_optional_fk(
+                conn, EntityTable::Assets, "asset", "__base", cover_asset_id.as_deref(), &op.hlc, true, None,
+            )? {
+                Ok(c) => c,
+                Err(out) => return Ok(out),
+            };
+            let norm_kind = match kind.as_str() {
+                "lineage" | "batch" | "manual" => kind.as_str(),
+                _ => "manual",
+            };
+            conn.prepare_cached(
+                "INSERT INTO asset_stacks (id, kind, title, cover_asset_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+                 ON CONFLICT(id) DO UPDATE SET
+                   kind = excluded.kind, title = excluded.title,
+                   cover_asset_id = excluded.cover_asset_id, updated_at = excluded.updated_at",
+            )?
+            .execute(params![id, norm_kind, title, effective_cover.as_deref(), ts])?;
+            clear_tombstone(conn, "stack", id)?;
+            write_claim_field(conn, "stack", id, "__row", &op.hlc)?;
+            Ok(ApplyOutcome::Applied)
+        }
+
+        OpKind::StackDelete { id } => {
+            if is_superseded_by_tombstone(conn, "stack", id, &op.hlc)?
+                || !can_claim_field(conn, "stack", id, "__row", &op.hlc)?
+            {
+                return Ok(ApplyOutcome::Skipped);
+            }
+            conn.execute("DELETE FROM asset_stacks WHERE id = ?1", params![id])?;
+            finalize_delete(conn, "stack", id, id, "__row", &op.hlc)
+        }
+
+        OpKind::StackItemSet { stack_id, asset_id, present, sort_order } => {
+            let target_asset = resolve_canonical_id(conn, "asset", asset_id)?;
+            if is_superseded_by_tombstone(conn, "stack", stack_id, &op.hlc)?
+                || is_superseded_by_tombstone(conn, "asset", &target_asset, &op.hlc)?
+                || !can_claim_field(conn, "stack_item", stack_id, &target_asset, &op.hlc)?
+            {
+                return Ok(ApplyOutcome::Skipped);
+            }
+            if *present {
+                let s_miss = require_parent(conn, EntityTable::Stacks, "stack", "__row", stack_id)?;
+                let a_miss = require_parent(conn, EntityTable::Assets, "asset", "__base", &target_asset)?;
+                if s_miss == Some(ApplyOutcome::Skipped) || a_miss == Some(ApplyOutcome::Skipped) {
+                    return Ok(ApplyOutcome::Skipped);
+                }
+                if s_miss.is_some() || a_miss.is_some() {
+                    return Ok(ApplyOutcome::Deferred);
+                }
+                conn.prepare_cached(
+                    "INSERT INTO asset_stack_items (stack_id, asset_id, sort_order, added_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(asset_id) DO UPDATE SET
+                       stack_id = excluded.stack_id, sort_order = excluded.sort_order",
+                )?
+                .execute(params![stack_id, &target_asset, sort_order, ts])?;
+            } else {
+                conn.prepare_cached(
+                    "DELETE FROM asset_stack_items WHERE stack_id = ?1 AND asset_id = ?2",
+                )?
+                .execute(params![stack_id, &target_asset])?;
+            }
+            write_claim_field(conn, "stack_item", stack_id, &target_asset, &op.hlc)?;
+            Ok(ApplyOutcome::Applied)
+        }
+
+        OpKind::SmartFolderUpsert { id, name, query_text, ast_json, sort_order } => {
+            if is_superseded_by_tombstone(conn, "smart_folder", id, &op.hlc)?
+                || !can_claim_field(conn, "smart_folder", id, "__row", &op.hlc)?
+            {
+                return Ok(ApplyOutcome::Skipped);
+            }
+            conn.prepare_cached(
+                "INSERT INTO smart_folders (id, name, query_text, ast_json, sort_order, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+                 ON CONFLICT(id) DO UPDATE SET
+                   name = excluded.name, query_text = excluded.query_text,
+                   ast_json = excluded.ast_json, sort_order = excluded.sort_order,
+                   updated_at = excluded.updated_at",
+            )?
+            .execute(params![id, name, query_text, ast_json, sort_order, ts])?;
+            clear_tombstone(conn, "smart_folder", id)?;
+            write_claim_field(conn, "smart_folder", id, "__row", &op.hlc)?;
+            Ok(ApplyOutcome::Applied)
+        }
+
+        OpKind::SmartFolderDelete { id } => {
+            if is_superseded_by_tombstone(conn, "smart_folder", id, &op.hlc)?
+                || !can_claim_field(conn, "smart_folder", id, "__row", &op.hlc)?
+            {
+                return Ok(ApplyOutcome::Skipped);
+            }
+            conn.execute("DELETE FROM smart_folders WHERE id = ?1", params![id])?;
+            finalize_delete(conn, "smart_folder", id, id, "__row", &op.hlc)
+        }
+
+        OpKind::ReferencePackUpsert {
+            id, name, prompt_template, negative_prompt, style_notes, source_board_id, source_frame_id,
+        } => {
+            if is_superseded_by_tombstone(conn, "ref_pack", id, &op.hlc)?
+                || !can_claim_field(conn, "ref_pack", id, "__row", &op.hlc)?
+            {
+                return Ok(ApplyOutcome::Skipped);
+            }
+            let effective_board = match resolve_optional_fk(
+                conn, EntityTable::Boards, "board", "__row", source_board_id.as_deref(), &op.hlc, false, None,
+            )? {
+                Ok(b) => b,
+                Err(out) => return Ok(out),
+            };
+            conn.prepare_cached(
+                "INSERT INTO reference_packs
+                   (id, name, prompt_template, negative_prompt, style_notes, source_board_id, source_frame_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
+                 ON CONFLICT(id) DO UPDATE SET
+                   name = excluded.name, prompt_template = excluded.prompt_template,
+                   negative_prompt = excluded.negative_prompt, style_notes = excluded.style_notes,
+                   source_board_id = excluded.source_board_id, source_frame_id = excluded.source_frame_id,
+                   updated_at = excluded.updated_at",
+            )?
+            .execute(params![
+                id, name, prompt_template, negative_prompt, style_notes,
+                effective_board.as_deref(), source_frame_id.as_deref(), ts,
+            ])?;
+            clear_tombstone(conn, "ref_pack", id)?;
+            write_claim_field(conn, "ref_pack", id, "__row", &op.hlc)?;
+            Ok(ApplyOutcome::Applied)
+        }
+
+        OpKind::ReferencePackDelete { id } => {
+            if is_superseded_by_tombstone(conn, "ref_pack", id, &op.hlc)?
+                || !can_claim_field(conn, "ref_pack", id, "__row", &op.hlc)?
+            {
+                return Ok(ApplyOutcome::Skipped);
+            }
+            conn.execute("DELETE FROM reference_packs WHERE id = ?1", params![id])?;
+            finalize_delete(conn, "ref_pack", id, id, "__row", &op.hlc)
+        }
+
+        OpKind::ReferencePackItemSet { pack_id, asset_id, present, role, weight, sort_order } => {
+            let target_asset = resolve_canonical_id(conn, "asset", asset_id)?;
+            if is_superseded_by_tombstone(conn, "ref_pack", pack_id, &op.hlc)?
+                || is_superseded_by_tombstone(conn, "asset", &target_asset, &op.hlc)?
+                || !can_claim_field(conn, "ref_pack_item", pack_id, &target_asset, &op.hlc)?
+            {
+                return Ok(ApplyOutcome::Skipped);
+            }
+            if *present {
+                let p_miss = require_parent(conn, EntityTable::ReferencePacks, "ref_pack", "__row", pack_id)?;
+                let a_miss = require_parent(conn, EntityTable::Assets, "asset", "__base", &target_asset)?;
+                if p_miss == Some(ApplyOutcome::Skipped) || a_miss == Some(ApplyOutcome::Skipped) {
+                    return Ok(ApplyOutcome::Skipped);
+                }
+                if p_miss.is_some() || a_miss.is_some() {
+                    return Ok(ApplyOutcome::Deferred);
+                }
+                conn.prepare_cached(
+                    "INSERT INTO reference_pack_items (pack_id, asset_id, role, weight, sort_order, added_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(pack_id, asset_id) DO UPDATE SET
+                       role = excluded.role, weight = excluded.weight, sort_order = excluded.sort_order",
+                )?
+                .execute(params![pack_id, &target_asset, role, weight, sort_order, ts])?;
+            } else {
+                conn.prepare_cached(
+                    "DELETE FROM reference_pack_items WHERE pack_id = ?1 AND asset_id = ?2",
+                )?
+                .execute(params![pack_id, &target_asset])?;
+            }
+            write_claim_field(conn, "ref_pack_item", pack_id, &target_asset, &op.hlc)?;
+            Ok(ApplyOutcome::Applied)
+        }
     }
 }
 
@@ -1151,6 +1492,7 @@ fn migrate_asset_by_path(
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
     )?;
 
+    let effective_phash = a.phash.or(old_phash);
     let effective_icc = a.icc_profile.or(old_icc.as_deref());
     let effective_hdr = if a.hdr_type != "none" { a.hdr_type } else { old_hdr.as_str() };
 
@@ -1164,7 +1506,7 @@ fn migrate_asset_by_path(
             imported_at, mtime_ms, updated_at, hlc_ts)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,0,?19,?20,?21,?22,?23,?24)",
         params![
-            new_id, managed_root_id, a.rel_path, a.file_name, a.ext, a.file_size, a.file_hash, old_phash,
+            new_id, managed_root_id, a.rel_path, a.file_name, a.ext, a.file_size, a.file_hash, effective_phash,
             a.natural_width, a.natural_height, a.aspect_ratio, a.color_mode, a.bit_depth,
             effective_icc, effective_hdr,
             old_rating, old_note, old_url, old_trashed, old_trashed_at,

@@ -316,7 +316,10 @@ void AppCoordinator::syncThumbConfig() {
     }
 
     const bool isBgMode = (m_appShellController.thumbGenMode() == QStringLiteral("background"));
-    if (!m_disableBackgroundPregen && libOpen && isBgMode) {
+    // NAS 共享模式默认仅执行 L2.5 共享缩略图水化 + 浏览按需生成，避免全员自动拉原图占满 SMB 带宽；
+    // 主力机可在「多设备同步」弹窗手动触发「为团队预生成共享缩略图」。
+    const bool allowAutoBgPregen = !m_disableBackgroundPregen && libOpen && isBgMode && !nasShared;
+    if (allowAutoBgPregen) {
         const QString nextBgKey = QStringLiteral("%1|%2|%3|%4")
                                       .arg(dbPath, m_appShellController.thumbMode())
                                       .arg(recBucket)
@@ -325,14 +328,16 @@ void AppCoordinator::syncThumbConfig() {
             m_lastBgPregenKey = nextBgKey;
             m_mediaLabController.startBackgroundThumbPregen(dbPath, recBucket);
         }
-    } else if (!m_lastBgPregenKey.isEmpty() || !isBgMode) {
+    } else if (!m_lastBgPregenKey.isEmpty() || !isBgMode || nasShared) {
+        const bool hadAutoBg = !m_lastBgPregenKey.isEmpty();
         m_lastBgPregenKey.clear();
-        m_mediaLabController.cancelBackgroundThumbPregen();
+        if (hadAutoBg || !isBgMode) m_mediaLabController.cancelBackgroundThumbPregen();
     }
 }
 
 void AppCoordinator::triggerBgPregenIfEnabled() {
     if (m_tornDown || m_disableBackgroundPregen || !m_libraryController.libraryOpen() ||
+        m_syncController.isNasShared() ||
         m_appShellController.thumbGenMode() != QStringLiteral("background")) {
         return;
     }
