@@ -188,8 +188,10 @@ fn http_mcp_server_end_to_end_auth_tools_resources_and_live_mutation() {
     // 5b. 模拟审批期间撤权/切库：即使 confirm_hook 返回 true，write_guard 必须拦下写提交（B#7）
     let state_for_revoke = Arc::clone(&state);
     state.set_confirm_hook(Some(Arc::new(move |_| {
-        let mut p = PermissionConfig::default();
-        p.board = false;
+        let p = PermissionConfig {
+            board: false,
+            ..PermissionConfig::default()
+        };
         state_for_revoke.set_permissions(p);
         Ok(true)
     })));

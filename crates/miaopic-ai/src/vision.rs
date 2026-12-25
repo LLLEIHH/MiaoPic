@@ -300,7 +300,7 @@ where
     // 读取库内现有高频标签与目录名，引导 AI 对齐已有分类词表
     let (existing_tags, existing_folders) = pool::with_ro(db_path, |db| {
         let mut t = tags::list_tags(db.conn())?;
-        t.sort_by(|a, b| b.asset_count.cmp(&a.asset_count));
+        t.sort_by_key(|b| std::cmp::Reverse(b.asset_count));
         let tag_names: Vec<String> = t.into_iter().take(40).map(|x| x.name).collect();
         let f_tree = query::folder_tree(db.conn())?;
         let folder_names: Vec<String> = f_tree.into_iter().take(25).map(|f| f.name).collect();

@@ -277,7 +277,7 @@ impl LocalTokenizer {
         let mut ids = Vec::with_capacity(chunks.len());
         for (start, end, id, fallback) in chunks {
             if fallback {
-                for &b in s[start..end].as_bytes() {
+                for &b in &s.as_bytes()[start..end] {
                     ids.push(self.byte_tokens[b as usize].unwrap_or(self.unk_id));
                 }
             } else {
@@ -310,7 +310,7 @@ impl LocalTokenizer {
             } else {
                 let ch = s[i..].chars().next().unwrap();
                 let next_i = i + ch.len_utf8();
-                for &b in s[i..next_i].as_bytes() {
+                for &b in &s.as_bytes()[i..next_i] {
                     ids.push(self.byte_tokens[b as usize].unwrap_or(self.unk_id));
                 }
                 i = next_i;

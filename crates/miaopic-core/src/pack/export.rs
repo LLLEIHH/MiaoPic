@@ -384,7 +384,7 @@ fn build_pack_plan(
     }
 
     let mut tags: Vec<PackTagEntry> = tag_defs.into_values().collect();
-    tags.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    tags.sort_by_key(|t| t.name.to_lowercase());
 
     let assets: Vec<PlannedAsset> = asset_order
         .into_iter()

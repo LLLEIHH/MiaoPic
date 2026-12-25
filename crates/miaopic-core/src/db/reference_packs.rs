@@ -526,7 +526,7 @@ pub fn export_reference_pack(
     } else {
         (count as f64).sqrt().ceil() as u32
     };
-    let rows = ((count as u32) + cols - 1) / cols;
+    let rows = (count as u32).div_ceil(cols);
 
     let pad: u32 = 20;
     let gap: u32 = 16;
@@ -791,7 +791,7 @@ fn draw_ascii_5x7(canvas: &mut DecodedImage, x: i32, y: i32, scale: i32, text: &
                 if (bits & (1 << (4 - col))) != 0 {
                     fill_rect(
                         canvas,
-                        cx + (col as i32) * scale,
+                        cx + col * scale,
                         y + (row as i32) * scale,
                         scale,
                         scale,

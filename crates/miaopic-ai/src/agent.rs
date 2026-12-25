@@ -193,7 +193,7 @@ where
                     if m.role == "user" || m.role == "assistant" {
                         let who = if m.role == "assistant" { "助手" } else { "用户" };
                         buf.push_str(who);
-                        buf.push_str("：");
+                        buf.push('：');
                         buf.push_str(&m.content);
                         buf.push('\n');
                     }

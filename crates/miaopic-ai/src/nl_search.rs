@@ -144,7 +144,7 @@ pub fn run_nl_search(
         if let Ok((provider, api_key, model, _edge)) = resolve_slot(store, "llm") {
             let top_tags: Vec<String> = pool::with_ro(db_path, |db| {
                 let mut t = tags::list_tags(db.conn())?;
-                t.sort_by(|a, b| b.asset_count.cmp(&a.asset_count));
+                t.sort_by_key(|b| std::cmp::Reverse(b.asset_count));
                 Ok(t.into_iter().take(30).map(|x| x.name).collect())
             })?;
 

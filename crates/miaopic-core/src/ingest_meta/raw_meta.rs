@@ -78,10 +78,11 @@ fn srational_to_f64(r: SRational) -> Option<f64> {
 
 fn apply_rawler_metadata(rm: &RawMetadata, out: &mut RawContainerMeta) {
     let e = &rm.exif;
-    let mut meta = AssetExifMetadata::default();
-
-    meta.make = rm.make.trim().to_string();
-    meta.model = rm.model.trim().to_string();
+    let mut meta = AssetExifMetadata {
+        make: rm.make.trim().to_string(),
+        model: rm.model.trim().to_string(),
+        ..Default::default()
+    };
     if let Some(lens) = &rm.lens {
         meta.lens_make = lens.lens_make.trim().to_string();
         meta.lens_model = lens.lens_model.trim().to_string();

@@ -31,6 +31,7 @@ fn make_tiny_png(rgb: [u8; 3]) -> Vec<u8> {
     bytes
 }
 
+#[allow(clippy::too_many_arguments)]
 fn insert_asset_full(
     conn: &rusqlite::Connection,
     id: &str,

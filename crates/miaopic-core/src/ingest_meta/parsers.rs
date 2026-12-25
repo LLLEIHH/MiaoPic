@@ -760,7 +760,7 @@ fn extract_mj_flag(prompt: &str, flag: &str) -> Option<String> {
         let after = abs + needle.len();
         let right_ok = after < bytes.len() && bytes[after].is_ascii_whitespace();
         if left_ok && right_ok {
-            let val = prompt[after..].trim_start().split_whitespace().next()?;
+            let val = prompt[after..].split_whitespace().next()?;
             return (!val.is_empty() && !val.starts_with("--")).then(|| val.to_string());
         }
         off = after;

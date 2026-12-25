@@ -466,6 +466,9 @@ pub(crate) fn decode_png_scaled_streaming_file(
     )
 }
 
+/// 大 PNG 边读盘边哈希并流式降采样的结果载荷：`(image, natural_width, natural_height, icc, hash)`。
+pub(crate) type PngStreamHashedResult = (DecodedImage, u32, u32, Option<Vec<u8>>, String);
+
 /// 边读盘边流式计算 BLAKE3 哈希并降采样大 PNG（供缩略图引擎零全文件 `fs::read` 使用）。
 pub(crate) fn decode_png_scaled_streaming_file_with_hash(
     source: &Path,
@@ -473,7 +476,7 @@ pub(crate) fn decode_png_scaled_streaming_file_with_hash(
     min_pixels_threshold: u64,
     cancel: Option<&AtomicBool>,
     cancel_msg: &str,
-) -> MiaoResult<Option<(DecodedImage, u32, u32, Option<Vec<u8>>, String)>> {
+) -> MiaoResult<Option<PngStreamHashedResult>> {
     let f = File::open(source)?;
     let mut hashing = HashingBufReader::new(f);
     match decode_png_scaled_streaming(

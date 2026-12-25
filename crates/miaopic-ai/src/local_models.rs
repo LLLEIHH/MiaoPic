@@ -670,7 +670,7 @@ pub fn write_custom_model_meta(tier_dir: &Path, custom: &CustomLocalModelConfig)
         "siglip"
     };
     let (mean, std) = if norm == "clip" {
-        ([0.48145466f32, 0.4578275, 0.40821073], [0.26862954f32, 0.26130258, 0.27577711])
+        ([0.48145466f32, 0.4578275, 0.40821073], [0.26862954f32, 0.2613026, 0.2757771])
     } else {
         ([0.5f32, 0.5, 0.5], [0.5f32, 0.5, 0.5])
     };
@@ -1014,8 +1014,10 @@ mod tests {
         }
         fs::write(src.join("onnxruntime.dll"), b"dll").unwrap();
 
-        let mut cfg = LocalAiConfig::default();
-        cfg.models_dir = models.to_string_lossy().into_owned();
+        let cfg = LocalAiConfig {
+            models_dir: models.to_string_lossy().into_owned(),
+            ..LocalAiConfig::default()
+        };
         let hw = crate::vram_guard::probe_hardware(&cfg);
 
         let before = list_model_packs(&cfg, &hw);
@@ -1036,10 +1038,12 @@ mod tests {
 
     #[test]
     fn custom_model_specs_parse_repo_url_and_local_path() {
-        let mut custom = CustomLocalModelConfig::default();
-        custom.vision_source = "myorg/my-siglip:onnx/vision.onnx".into();
-        custom.text_source = "https://example.com/text.onnx".into();
-        custom.tokenizer_source = "https://example.com/tokenizer.json".into();
+        let custom = CustomLocalModelConfig {
+            vision_source: "myorg/my-siglip:onnx/vision.onnx".into(),
+            text_source: "https://example.com/text.onnx".into(),
+            tokenizer_source: "https://example.com/tokenizer.json".into(),
+            ..CustomLocalModelConfig::default()
+        };
         let specs = custom_file_specs(&custom);
         assert_eq!(specs.len(), 3);
         assert_eq!(specs[0].repo_id, "myorg/my-siglip");

@@ -969,7 +969,7 @@ mod tests {
         let img = miaopic_core::media::DecodedImage {
             width: 4,
             height: 4,
-            rgba: vec![90, 150, 220, 255].repeat(16),
+            rgba: [90, 150, 220, 255].repeat(16),
             has_alpha: false,
         };
         miaopic_core::media::resize::encode_webp(&img, 80)

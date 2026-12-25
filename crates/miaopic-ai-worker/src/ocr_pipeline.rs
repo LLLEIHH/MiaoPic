@@ -166,8 +166,8 @@ fn prepare_det_tensor(img: &DecodedImage, max_side: u32) -> (Vec<f32>, usize, us
     } else {
         1.0
     };
-    let dst_w = (((orig_w * scale).round() as usize).max(32) + 31) / 32 * 32;
-    let dst_h = (((orig_h * scale).round() as usize).max(32) + 31) / 32 * 32;
+    let dst_w = ((orig_w * scale).round() as usize).max(32).div_ceil(32) * 32;
+    let dst_h = ((orig_h * scale).round() as usize).max(32).div_ceil(32) * 32;
 
     let resized = resize_rgba_bilinear(img, 0, 0, img.width, img.height, dst_w, dst_h);
     let plane = dst_w * dst_h;

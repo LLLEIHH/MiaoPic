@@ -75,6 +75,7 @@ pub fn get_template(conn: &Connection, id: &str) -> MiaoResult<Option<ComfyWorkf
 }
 
 /// 新增或更新 ComfyUI 工作流模板。
+#[allow(clippy::too_many_arguments)]
 pub fn upsert_template(
     conn: &Connection,
     id: Option<&str>,

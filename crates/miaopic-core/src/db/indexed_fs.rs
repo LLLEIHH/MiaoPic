@@ -931,10 +931,11 @@ pub fn dissolve_folder_synced(
 
     let mut res = out_opt.expect("dissolve result set");
     // 5) 仅当原磁盘目录彻底为空时删除，绝不破坏用户残留的非受管私有文件
-    if old_disk.is_dir() && normalize_path_key(&old_disk) != normalize_path_key(&root_path) {
-        if !remove_dir_if_empty_suppressed(&old_disk) {
-            res.preserved_unmanaged_files = dir_entry_count(&old_disk);
-        }
+    if old_disk.is_dir()
+        && normalize_path_key(&old_disk) != normalize_path_key(&root_path)
+        && !remove_dir_if_empty_suppressed(&old_disk)
+    {
+        res.preserved_unmanaged_files = dir_entry_count(&old_disk);
     }
     Ok(res)
 }
@@ -1019,7 +1020,7 @@ pub fn delete_folder_with_assets_synced(
         .into_iter()
         .filter_map(|f| folder_disk_dir(conn, &root_path, Some(&f.id)).ok())
         .collect();
-    subtree_dirs.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
+    subtree_dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
 
     let top_disk = folder_disk_dir(conn, &root_path, Some(folder_id))?;
     let top_key = normalize_path_key(&top_disk);
@@ -1782,11 +1783,9 @@ pub fn check_indexed_import_dups_pooled(
                 "SELECT DISTINCT file_size FROM assets
                  WHERE root_id = ?1 AND is_trashed = 0 AND file_size > 0",
             )?;
-            for row in stmt.query_map([&idx_root.id], |r| r.get::<_, i64>(0))? {
-                if let Ok(sz) = row {
-                    if sz > 0 {
-                        sizes.insert(sz as u64);
-                    }
+            for sz in stmt.query_map([&idx_root.id], |r| r.get::<_, i64>(0))?.flatten() {
+                if sz > 0 {
+                    sizes.insert(sz as u64);
                 }
             }
             Ok(Some((idx_root.id, rp, tdir, target_name, sizes)))

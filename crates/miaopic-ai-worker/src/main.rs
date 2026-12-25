@@ -52,7 +52,7 @@ fn main() {
         std::process::exit(2);
     }
 
-    let sym = unsafe { GetProcAddress(module, b"miaopic_ai_worker_run_cli\0".as_ptr()) };
+    let sym = unsafe { GetProcAddress(module, c"miaopic_ai_worker_run_cli".as_ptr().cast()) };
     if sym.is_null() {
         eprintln!(
             "miaopic-ai-worker: miaopic_ai_worker_run_cli export not found in miaopic_ffi.dll"

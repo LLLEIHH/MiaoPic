@@ -466,7 +466,7 @@ fn collect_edges_among(conn: &Connection, member_ids: &[String]) -> MiaoResult<V
             }
         }
     }
-    edges.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    edges.sort_by_key(|e| e.created_at);
     Ok(edges)
 }
 

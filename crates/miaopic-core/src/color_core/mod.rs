@@ -470,8 +470,9 @@ impl ColorCore {
         if icc.is_empty() {
             return false;
         }
-        static IDENTITY_CACHE: OnceLock<parking_lot::Mutex<std::collections::VecDeque<([u8; 32], bool)>>> =
-            OnceLock::new();
+        type IdentitySrgbCache =
+            parking_lot::Mutex<std::collections::VecDeque<([u8; 32], bool)>>;
+        static IDENTITY_CACHE: OnceLock<IdentitySrgbCache> = OnceLock::new();
         let key = *blake3::hash(icc).as_bytes();
         let cache = IDENTITY_CACHE
             .get_or_init(|| parking_lot::Mutex::new(std::collections::VecDeque::with_capacity(64)));

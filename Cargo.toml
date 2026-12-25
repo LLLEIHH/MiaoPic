@@ -68,8 +68,53 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.rawler]
 opt-level = 3
-# 释放核心计算内核（布局、向量 KNN、主色检索、HDR 色调映射、色彩管线、OCR 预处理）的 LLVM SIMD/AVX2 优化
+# 矢量光栅化、PDF/SVG/JXL 内部内核、压缩/校验与像素缩放/哈希热路径 crate
+[profile.release.package.vello_cpu]
+opt-level = 3
+[profile.release.package.vello_common]
+opt-level = 3
+[profile.release.package.hayro-interpret]
+opt-level = 3
+[profile.release.package.hayro-jbig2]
+opt-level = 3
+[profile.release.package.hayro-jpeg2000]
+opt-level = 3
+[profile.release.package.tiny-skia]
+opt-level = 3
+[profile.release.package.tiny-skia-path]
+opt-level = 3
+[profile.release.package.jxl-vardct]
+opt-level = 3
+[profile.release.package.jxl-modular]
+opt-level = 3
+[profile.release.package.jxl-frame]
+opt-level = 3
+[profile.release.package.jxl-coding]
+opt-level = 3
+[profile.release.package.jxl-color]
+opt-level = 3
+[profile.release.package.flate2]
+opt-level = 3
+[profile.release.package.zlib-rs]
+opt-level = 3
+[profile.release.package.miniz_oxide]
+opt-level = 3
+[profile.release.package.zune-inflate]
+opt-level = 3
+[profile.release.package.libflate]
+opt-level = 3
+[profile.release.package.crc32fast]
+opt-level = 3
+[profile.release.package.image]
+opt-level = 3
+[profile.release.package.pic-scale]
+opt-level = 3
+[profile.release.package.blake3]
+opt-level = 3
+# 释放核心计算内核（布局、向量 KNN、主色检索、HDR 色调映射、色彩管线、OCR 预处理、AI 本地推理）的 LLVM SIMD/AVX2 优化
 [profile.release.package.miaopic-core]
+opt-level = 3
+[profile.release.package.miaopic-ai]
 opt-level = 3
 [profile.release.package.miaopic-ai-worker]
 opt-level = 3

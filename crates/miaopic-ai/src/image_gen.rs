@@ -532,6 +532,7 @@ fn encode_rgba_to_png(img: &miaopic_core::media::DecodedImage) -> MiaoResult<Vec
 /// 一键将 `ReferencePack` 投喂到 ComfyUI 工作流模板：
 /// 自动映射参考图角色槽位（`character`/`style`/`lighting`/`composition`/`referenceImage1..N`）、
 /// 正反向 Prompt 与风格便签，并走统一生图落盘 + 血缘记录闭环。
+#[allow(clippy::too_many_arguments)]
 pub fn run_reference_pack_comfyui<F>(
     store: &AiConfigStore,
     db_path: &Path,

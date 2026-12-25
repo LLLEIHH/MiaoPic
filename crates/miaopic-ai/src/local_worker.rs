@@ -688,9 +688,11 @@ mod tests {
         write_solid_png(&red_p, 235, 55, 30);
         write_solid_png(&blue_p, 25, 110, 240);
 
-        let mut cfg = LocalAiConfig::default();
-        cfg.models_dir = tmp.path().join("models").to_string_lossy().into_owned();
-        cfg.idle_unload_secs = 20;
+        let cfg = LocalAiConfig {
+            models_dir: tmp.path().join("models").to_string_lossy().into_owned(),
+            idle_unload_secs: 20,
+            ..LocalAiConfig::default()
+        };
 
         let emb_red = embed_image_path(&cfg, &red_p, Some("cpu")).unwrap();
         let emb_blue = embed_image_path(&cfg, &blue_p, Some("cpu")).unwrap();

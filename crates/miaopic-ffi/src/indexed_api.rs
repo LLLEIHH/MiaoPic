@@ -217,7 +217,7 @@ fn run_indexed_rescan_job(
     });
 
     let tid_owned = task_id.to_string();
-    let mut progress_cb = |p: &disk_scan::DiskScanProgress| {
+    let progress_cb = |p: &disk_scan::DiskScanProgress| {
         sink.emit(&ImportProgress {
             task_id: tid_owned.clone(),
             total: p.total,
@@ -232,7 +232,7 @@ fn run_indexed_rescan_job(
     let mut opts = DiskScanOptions {
         mode,
         cancel: Some(cancel_token),
-        progress: Some(&mut progress_cb),
+        progress: Some(&progress_cb),
         dir_mtime_cache: None,
     };
 

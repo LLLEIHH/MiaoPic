@@ -394,7 +394,7 @@ fn probe_dxgi_primary_adapter() -> GpuAdapterSample {
         if hmod.is_null() {
             return GpuAdapterSample::default();
         }
-        let proc = GetProcAddress(hmod, b"CreateDXGIFactory1\0".as_ptr());
+        let proc = GetProcAddress(hmod, c"CreateDXGIFactory1".as_ptr().cast());
         let Some(proc_fn) = proc else {
             FreeLibrary(hmod);
             return GpuAdapterSample::default();
@@ -516,8 +516,10 @@ mod tests {
 
     #[test]
     fn vram_guard_yields_when_photoshop_foreground_or_vram_high() {
-        let mut cfg = LocalAiConfig::default();
-        cfg.fallback_to_cpu_on_yield = false;
+        let mut cfg = LocalAiConfig {
+            fallback_to_cpu_on_yield: false,
+            ..LocalAiConfig::default()
+        };
         let hw = HardwareProfile {
             gpu_name: "RTX 4080".into(),
             is_discrete_gpu: true,

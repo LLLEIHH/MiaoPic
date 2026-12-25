@@ -782,7 +782,7 @@ fn cleanup_deleted_empty_folders(db: &mut impl DbAccess, root_path: &Path) -> Mi
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<Result<_, _>>()?;
         // 深度降序（子文件夹优先于父文件夹）
-        rows.sort_by(|a, b| b.3.matches('/').count().cmp(&a.3.matches('/').count()));
+        rows.sort_by_key(|r| std::cmp::Reverse(r.3.matches('/').count()));
         let mut out = Vec::new();
         for (fid, _, _, _) in rows {
             if let Ok(disk_dir) = crate::db::indexed_fs::folder_disk_dir(conn, root_path, Some(&fid)) {

@@ -21,29 +21,43 @@ endif()
 # ---- Rust FFI (miaopic-ffi cdylib) 编排 ----
 find_program(CARGO_EXECUTABLE cargo REQUIRED)
 
-if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
-    set(MIAOPIC_RUST_PROFILE_DIR "release")
-    set(MIAOPIC_CARGO_PROFILE_ARGS "--release")
-else()
-    set(MIAOPIC_RUST_PROFILE_DIR "debug")
-    set(MIAOPIC_CARGO_PROFILE_ARGS "")
-endif()
-
+get_property(MIAOPIC_IS_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
 set(MIAOPIC_FFI_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/crates/miaopic-ffi/include")
 set(MIAOPIC_FFI_HEADER "${MIAOPIC_FFI_INCLUDE_DIR}/miaopic_ffi.h")
-set(MIAOPIC_RUST_TARGET_DIR "${CMAKE_CURRENT_SOURCE_DIR}/target/${MIAOPIC_RUST_PROFILE_DIR}")
 
 if(WIN32)
-    set(MIAOPIC_FFI_DLL "${MIAOPIC_RUST_TARGET_DIR}/miaopic_ffi.dll")
-    set(MIAOPIC_FFI_IMPLIB "${MIAOPIC_RUST_TARGET_DIR}/miaopic_ffi.dll.lib")
-    set(MIAOPIC_MCP_BRIDGE "${MIAOPIC_RUST_TARGET_DIR}/miaopic-mcp.exe")
-    set(MIAOPIC_AI_WORKER "${MIAOPIC_RUST_TARGET_DIR}/miaopic-ai-worker.exe")
+    set(_miaopic_ffi_dll_name "miaopic_ffi.dll")
+    set(_miaopic_ffi_implib_name "miaopic_ffi.dll.lib")
+    set(_miaopic_mcp_name "miaopic-mcp.exe")
+    set(_miaopic_ai_worker_name "miaopic-ai-worker.exe")
 else()
-    set(MIAOPIC_FFI_DLL "${MIAOPIC_RUST_TARGET_DIR}/libmiaopic_ffi${CMAKE_SHARED_LIBRARY_SUFFIX}")
-    set(MIAOPIC_FFI_IMPLIB "${MIAOPIC_FFI_DLL}")
-    set(MIAOPIC_MCP_BRIDGE "${MIAOPIC_RUST_TARGET_DIR}/miaopic-mcp")
-    set(MIAOPIC_AI_WORKER "${MIAOPIC_RUST_TARGET_DIR}/miaopic-ai-worker")
+    set(_miaopic_ffi_dll_name "libmiaopic_ffi${CMAKE_SHARED_LIBRARY_SUFFIX}")
+    set(_miaopic_ffi_implib_name "${_miaopic_ffi_dll_name}")
+    set(_miaopic_mcp_name "miaopic-mcp")
+    set(_miaopic_ai_worker_name "miaopic-ai-worker")
 endif()
+
+if(MIAOPIC_IS_MULTI_CONFIG)
+    set(_miaopic_is_rust_release "$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>")
+    set(MIAOPIC_RUST_PROFILE_DIR "$<IF:${_miaopic_is_rust_release},release,debug>")
+    set(MIAOPIC_CARGO_PROFILE_ARGS "$<${_miaopic_is_rust_release}:--release>")
+    set(_miaopic_rust_profile_label "multi-config")
+else()
+    if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
+        set(MIAOPIC_RUST_PROFILE_DIR "release")
+        set(MIAOPIC_CARGO_PROFILE_ARGS "--release")
+    else()
+        set(MIAOPIC_RUST_PROFILE_DIR "debug")
+        set(MIAOPIC_CARGO_PROFILE_ARGS "")
+    endif()
+    set(_miaopic_rust_profile_label "${MIAOPIC_RUST_PROFILE_DIR}")
+endif()
+
+set(MIAOPIC_RUST_TARGET_DIR "${CMAKE_CURRENT_SOURCE_DIR}/target/${MIAOPIC_RUST_PROFILE_DIR}")
+set(MIAOPIC_FFI_DLL "${MIAOPIC_RUST_TARGET_DIR}/${_miaopic_ffi_dll_name}")
+set(MIAOPIC_FFI_IMPLIB "${MIAOPIC_RUST_TARGET_DIR}/${_miaopic_ffi_implib_name}")
+set(MIAOPIC_MCP_BRIDGE "${MIAOPIC_RUST_TARGET_DIR}/${_miaopic_mcp_name}")
+set(MIAOPIC_AI_WORKER "${MIAOPIC_RUST_TARGET_DIR}/${_miaopic_ai_worker_name}")
 
 file(MAKE_DIRECTORY "${MIAOPIC_FFI_INCLUDE_DIR}")
 
@@ -62,7 +76,8 @@ if(NOT MIAOPIC_SKIP_CARGO_BUILD)
         COMMAND "${CARGO_EXECUTABLE}" build -p miaopic-ffi -p miaopic-mcp -p miaopic-ai-worker ${MIAOPIC_CARGO_PROFILE_ARGS} ${MIAOPIC_CARGO_EXTRA_ARGS}
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         BYPRODUCTS "${MIAOPIC_FFI_DLL}" "${MIAOPIC_FFI_IMPLIB}" "${MIAOPIC_FFI_HEADER}" "${MIAOPIC_MCP_BRIDGE}" "${MIAOPIC_AI_WORKER}"
-        COMMENT "Building Rust FFI library, MCP bridge & local AI worker (${MIAOPIC_RUST_PROFILE_DIR})"
+        COMMENT "Building Rust FFI library, MCP bridge & local AI worker (${_miaopic_rust_profile_label})"
+        COMMAND_EXPAND_LISTS
         USES_TERMINAL
     )
 else()
@@ -70,11 +85,30 @@ else()
 endif()
 
 add_library(miaopic_ffi SHARED IMPORTED GLOBAL)
-set_target_properties(miaopic_ffi PROPERTIES
-    IMPORTED_LOCATION "${MIAOPIC_FFI_DLL}"
-    IMPORTED_IMPLIB "${MIAOPIC_FFI_IMPLIB}"
-    INTERFACE_INCLUDE_DIRECTORIES "${MIAOPIC_FFI_INCLUDE_DIR}"
-)
+if(MIAOPIC_IS_MULTI_CONFIG)
+    set(_miaopic_rust_debug_dir "${CMAKE_CURRENT_SOURCE_DIR}/target/debug")
+    set(_miaopic_rust_release_dir "${CMAKE_CURRENT_SOURCE_DIR}/target/release")
+    set_target_properties(miaopic_ffi PROPERTIES
+        IMPORTED_CONFIGURATIONS "DEBUG;RELEASE;RELWITHDEBINFO;MINSIZEREL"
+        IMPORTED_LOCATION "${_miaopic_rust_debug_dir}/${_miaopic_ffi_dll_name}"
+        IMPORTED_IMPLIB "${_miaopic_rust_debug_dir}/${_miaopic_ffi_implib_name}"
+        IMPORTED_LOCATION_DEBUG "${_miaopic_rust_debug_dir}/${_miaopic_ffi_dll_name}"
+        IMPORTED_IMPLIB_DEBUG "${_miaopic_rust_debug_dir}/${_miaopic_ffi_implib_name}"
+        IMPORTED_LOCATION_MINSIZEREL "${_miaopic_rust_debug_dir}/${_miaopic_ffi_dll_name}"
+        IMPORTED_IMPLIB_MINSIZEREL "${_miaopic_rust_debug_dir}/${_miaopic_ffi_implib_name}"
+        IMPORTED_LOCATION_RELEASE "${_miaopic_rust_release_dir}/${_miaopic_ffi_dll_name}"
+        IMPORTED_IMPLIB_RELEASE "${_miaopic_rust_release_dir}/${_miaopic_ffi_implib_name}"
+        IMPORTED_LOCATION_RELWITHDEBINFO "${_miaopic_rust_release_dir}/${_miaopic_ffi_dll_name}"
+        IMPORTED_IMPLIB_RELWITHDEBINFO "${_miaopic_rust_release_dir}/${_miaopic_ffi_implib_name}"
+        INTERFACE_INCLUDE_DIRECTORIES "${MIAOPIC_FFI_INCLUDE_DIR}"
+    )
+else()
+    set_target_properties(miaopic_ffi PROPERTIES
+        IMPORTED_LOCATION "${MIAOPIC_FFI_DLL}"
+        IMPORTED_IMPLIB "${MIAOPIC_FFI_IMPLIB}"
+        INTERFACE_INCLUDE_DIRECTORIES "${MIAOPIC_FFI_INCLUDE_DIR}"
+    )
+endif()
 add_dependencies(miaopic_ffi miaopic_ffi_build)
 
 if(MIAOPIC_BUILD_TESTS)

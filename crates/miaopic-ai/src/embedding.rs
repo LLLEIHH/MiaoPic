@@ -189,11 +189,13 @@ fn filter_image_similar_hits(
     (fallback, true)
 }
 
+type OmniCandidateSet = (Option<Vec<query::AssetCard>>, Option<HashSet<String>>);
+
 fn compute_omni_candidate_set(
     db_path: &Path,
     omni_query: Option<&str>,
     current_folder_id: Option<&str>,
-) -> MiaoResult<(Option<Vec<query::AssetCard>>, Option<HashSet<String>>)> {
+) -> MiaoResult<OmniCandidateSet> {
     let Some(oq) = omni_query.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok((None, None));
     };

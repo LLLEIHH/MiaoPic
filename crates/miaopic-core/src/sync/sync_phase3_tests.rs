@@ -42,8 +42,10 @@ fn thumb_engine_invalidates_l1_and_l2_on_known_file_hash_change_even_when_skip_e
     write_png(&img_path, 64, 64, [240, 20, 20, 255]);
     let (hash_v1, _, _) = crate::media::cache::content_hash_file(&img_path, 0).unwrap();
 
-    let mut cfg = ThumbEngineConfig::default();
-    cfg.sync_thumbs_dir = Some(sync_dir); // 触发 skip_eager_stat = true
+    let cfg = ThumbEngineConfig {
+        sync_thumbs_dir: Some(sync_dir), // 触发 skip_eager_stat = true
+        ..ThumbEngineConfig::default()
+    };
     let engine = ThumbEngine::new(&cache_root, cfg).unwrap();
 
     let make_req = |hash: &str| ThumbRequest {

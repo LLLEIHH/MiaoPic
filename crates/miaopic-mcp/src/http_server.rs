@@ -279,7 +279,7 @@ fn handle_connection(mut stream: TcpStream, state: &McpRuntimeState, expected_to
             );
         }
     };
-    let parts: Vec<&str> = request_line.trim().split_whitespace().collect();
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
         return write_http_json(&mut stream, 400, "Bad Request", &json!({ "error": "Bad request line" }));
     }
@@ -638,7 +638,7 @@ pub(crate) fn is_loopback_host_header(host: &str) -> bool {
     if !matches!(hostname, "localhost" | "127.0.0.1") {
         return false;
     }
-    port_opt.map_or(true, |p| p.parse::<u16>().is_ok())
+    port_opt.is_none_or(|p| p.parse::<u16>().is_ok())
 }
 
 pub(crate) fn is_loopback_origin(origin: &str) -> bool {

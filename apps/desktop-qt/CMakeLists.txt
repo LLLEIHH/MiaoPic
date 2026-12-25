@@ -7,17 +7,24 @@ qt_standard_project_setup(REQUIRES 6.8)
 
 # 统一在构建期将 Rust FFI 动态库与伴生工具同步到输出目录一次，
 # 消除主程序与多个测试目标并发 POST_BUILD 拷贝同一文件的竞态。
+if(MIAOPIC_IS_MULTI_CONFIG)
+    set(_miaopic_stage_dir "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>")
+else()
+    set(_miaopic_stage_dir "${CMAKE_CURRENT_BINARY_DIR}")
+endif()
+
 add_custom_target(miaopic_stage_runtime ALL
     DEPENDS miaopic_ffi_build
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_miaopic_stage_dir}"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${MIAOPIC_FFI_DLL}"
-        "${CMAKE_CURRENT_BINARY_DIR}"
+        "${_miaopic_stage_dir}"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${MIAOPIC_MCP_BRIDGE}"
-        "${CMAKE_CURRENT_BINARY_DIR}"
+        "${_miaopic_stage_dir}"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${MIAOPIC_AI_WORKER}"
-        "${CMAKE_CURRENT_BINARY_DIR}"
+        "${_miaopic_stage_dir}"
     COMMENT "Staging miaopic_ffi.dll, miaopic-mcp and miaopic-ai-worker into runtime output directory"
 )
 

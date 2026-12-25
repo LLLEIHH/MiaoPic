@@ -113,12 +113,11 @@ pub fn ensure_nas_manifest(nas_dir: &Path, name_hint: Option<&str>) -> MiaoResul
                 std::thread::sleep(std::time::Duration::from_millis(30));
             }
             // 若目标仍为空文件或已损坏（如历史异常中断遗留 0 字节文件），用当前完整临时文件原子覆盖恢复
-            if fs::metadata(&manifest_path).is_ok_and(|m| m.len() == 0)
-                || read_valid_manifest(&manifest_path).is_none()
+            if (fs::metadata(&manifest_path).is_ok_and(|m| m.len() == 0)
+                || read_valid_manifest(&manifest_path).is_none())
+                && replace_file_atomic(&tmp_path, &manifest_path).is_ok()
             {
-                if replace_file_atomic(&tmp_path, &manifest_path).is_ok() {
-                    return Ok(manifest);
-                }
+                return Ok(manifest);
             }
             let _ = fs::remove_file(&tmp_path);
             let raw = fs::read_to_string(&manifest_path)?;

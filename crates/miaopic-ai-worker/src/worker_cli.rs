@@ -590,8 +590,8 @@ fn flatten_or_mean_pool(t: &OrtOutputTensor) -> Option<Vec<f32>> {
                 if off + dim > t.data.len() {
                     break;
                 }
-                for k in 0..dim {
-                    acc[k] += t.data[off + k];
+                for (acc_val, &val) in acc.iter_mut().zip(&t.data[off..off + dim]) {
+                    *acc_val += val;
                 }
                 used += 1;
             }

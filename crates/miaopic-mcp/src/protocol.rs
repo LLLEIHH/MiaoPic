@@ -166,10 +166,7 @@ pub fn handle_jsonrpc_frame(
     let params = frame.get("params").cloned().unwrap_or_else(|| json!({}));
 
     // 通知帧（无 id）按 MCP 规范静默接收，不回包
-    if id.is_none() {
-        return None;
-    }
-    let req_id = id.unwrap();
+    let req_id = id?;
 
     match method {
         "initialize" => {

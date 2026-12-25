@@ -46,7 +46,7 @@ fn main() {
         std::process::exit(2);
     }
 
-    let sym = unsafe { GetProcAddress(module, b"miaopic_mcp_run_stdio_cli\0".as_ptr()) };
+    let sym = unsafe { GetProcAddress(module, c"miaopic_mcp_run_stdio_cli".as_ptr().cast()) };
     if sym.is_null() {
         eprintln!("miaopic-mcp: miaopic_mcp_run_stdio_cli export not found in miaopic_ffi.dll");
         std::process::exit(3);

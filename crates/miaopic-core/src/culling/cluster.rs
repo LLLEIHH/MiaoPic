@@ -336,9 +336,9 @@ pub fn scan_near_duplicate_clusters(
                     // 鸽巢原理：64 位拆 4×16-bit 桶，汉明距离 <= 7 时必有至少 1 个桶内差 <= floor(7/4) = 1 bit
                     let mut bands: [HashMap<u16, Vec<usize>>; 4] = Default::default();
                     for (pos, &(_, h)) in hashed_indices.iter().enumerate() {
-                        for b in 0..4usize {
+                        for (b, band) in bands.iter_mut().enumerate() {
                             let key = ((h >> (b * 16)) & 0xFFFF) as u16;
-                            bands[b].entry(key).or_default().push(pos);
+                            band.entry(key).or_default().push(pos);
                         }
                     }
                     let allow_1bit = max_hamming >= 4;
@@ -361,14 +361,14 @@ pub fn scan_near_duplicate_clusters(
                                     }
                                 }
                             };
-                            for b in 0..4usize {
+                            for (b, band) in bands.iter().enumerate() {
                                 let base = ((h_i >> (b * 16)) & 0xFFFF) as u16;
-                                if let Some(bucket) = bands[b].get(&base) {
+                                if let Some(bucket) = band.get(&base) {
                                     check_bucket(bucket);
                                 }
                                 if allow_1bit {
                                     for bit in 0..16u16 {
-                                        if let Some(bucket) = bands[b].get(&(base ^ (1u16 << bit))) {
+                                        if let Some(bucket) = band.get(&(base ^ (1u16 << bit))) {
                                             check_bucket(bucket);
                                         }
                                     }

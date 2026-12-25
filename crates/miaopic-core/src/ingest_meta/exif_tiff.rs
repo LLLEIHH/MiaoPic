@@ -107,7 +107,7 @@ pub fn parse_tiff_exif(raw: &[u8]) -> Option<ParsedTiffExif> {
                         }
                     }
                 }
-                0x010E | 0x010F | 0x0110 => {
+                0x010E..=0x0110 => {
                     if let Some(text) = read_ascii(&reader, entry, dtype, count, val_off) {
                         if let Some(rest) = strip_prefix_ci(&text, "Prompt:") {
                             let val = rest.trim();
