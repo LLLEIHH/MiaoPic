@@ -60,12 +60,25 @@ SetWindowCompositionAttributeFn resolveSetWindowCompositionAttribute() {
     return fn;
 }
 
+void clearGdiClientSurface(HWND hwnd) {
+    if (hwnd == nullptr) return;
+    if (HDC hdc = GetDC(hwnd)) {
+        RECT rc{};
+        if (GetClientRect(hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+            PatBlt(hdc, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, BLACKNESS);
+        }
+        ReleaseDC(hwnd, hdc);
+    }
+}
+
 // 启用/关闭整窗实时玻璃模糊背景：
+// - 全客户区扩展 DWM 玻璃（MARGINS{-1,-1,-1,-1}）并清零 GDI 重定向表面（0x00000000），
+//   彻底避免 Qt DirectComposition 半透明交换链下方残留不透明白色 GDI 位图或在缩放时出现白灰撕裂块；
 // - 优先使用 Win32 Acrylic BlurBehind（0x01 极微透明基底，完全由 QML 层精确控制明暗着色与透明度，
 //   且窗口失焦/后台停靠时依然保持真实磨砂模糊，不会退化为纯色块）；
-// - 拖动/缩放窗口期间（inSizeMove=true）瞬时切换为轻量 BlurBehind，松手恢复 Acrylic，消除拖动掉帧；
+// - 不再在 WM_ENTERSIZEMOVE 期间降级为 Windows 11 已废弃且易花屏的 kAccentEnableBlurBehind；
 // - 若系统不支持 WCA，则安全回退 Win11 DWMWA_SYSTEMBACKDROP_TYPE (Acrylic)。
-bool applyWinBackdropBlur(HWND hwnd, bool enable, bool dark, bool inSizeMove) {
+bool applyWinBackdropBlur(HWND hwnd, bool enable, bool dark) {
     constexpr DWORD kWcaAccentPolicy = 19;
     constexpr DWORD kDwmSystemBackdropType = 38;
     constexpr DWORD kDwmsbtNone = 1;
@@ -85,23 +98,26 @@ bool applyWinBackdropBlur(HWND hwnd, bool enable, bool dark, bool inSizeMove) {
         return false;
     }
 
+    const MARGINS standardMargins{0, 0, 1, 0};
     if (setWca != nullptr) {
-        // 确保系统 DWM Backdrop 处于关闭态，避免与 WCA Acrylic 叠加冲突
+        // 确保系统 DWM Backdrop 处于关闭态，避免与 WCA Acrylic 叠加冲突；
+        // WCA 路径保持 {0, 0, 1, 0} 边距以保留 Win11 原生圆角/投影且不触发 DWM 绘制原生 _ □ × 残影，
+        // 配合 clearGdiClientSurface / PatBlt(BLACKNESS) + WVR_REDRAW 彻底清零 GDI 重定向表面。
         const DWORD none = kDwmsbtNone;
         DwmSetWindowAttribute(hwnd, kDwmSystemBackdropType, &none, sizeof(none));
-        const MARGINS standardMargins{0, 0, 1, 0};
         DwmExtendFrameIntoClientArea(hwnd, &standardMargins);
 
         // GradientColor 为 0xAABBGGRR；Alpha=0x01 触发纯净无偏色系统亚克力高斯模糊（~30px σ / ~60px 核）
         const DWORD baseColor = dark ? 0x01131111u : 0x01F7F5F5u;
         AccentPolicy policy{
-            inSizeMove ? kAccentEnableBlurBehind : kAccentEnableAcrylicBlurBehind,
-            inSizeMove ? 0u : 2u,
-            inSizeMove ? 0u : baseColor,
+            kAccentEnableAcrylicBlurBehind,
+            2u,
+            baseColor,
             0u,
         };
         WindowCompositionAttribData data{kWcaAccentPolicy, &policy, sizeof(policy)};
         if (setWca(hwnd, &data) != FALSE) {
+            clearGdiClientSurface(hwnd);
             return true;
         }
     }
@@ -112,11 +128,11 @@ bool applyWinBackdropBlur(HWND hwnd, bool enable, bool dark, bool inSizeMove) {
         const DWORD backdrop = kDwmsbtTransientWindow;
         if (SUCCEEDED(DwmSetWindowAttribute(hwnd, kDwmSystemBackdropType, &backdrop,
                                             sizeof(backdrop)))) {
+            clearGdiClientSurface(hwnd);
             return true;
         }
     }
-    const MARGINS fallback{0, 0, 1, 0};
-    DwmExtendFrameIntoClientArea(hwnd, &fallback);
+    DwmExtendFrameIntoClientArea(hwnd, &standardMargins);
     return false;
 }
 #endif
@@ -173,7 +189,7 @@ void FramelessWindowHelper::setDarkMode(bool dark) {
         const auto hwnd = reinterpret_cast<HWND>(m_hwnd);
         applyDwmDarkMode(hwnd, m_darkMode);
         if (m_backdropBlurRequested) {
-            const bool active = applyWinBackdropBlur(hwnd, true, m_darkMode, m_inSizeMove);
+            const bool active = applyWinBackdropBlur(hwnd, true, m_darkMode);
             setBackdropBlurActive(active);
         }
     }
@@ -186,7 +202,7 @@ void FramelessWindowHelper::setBackdropBlurEnabled(bool enabled) {
 #ifdef Q_OS_WIN
     if (m_attached && m_hwnd != nullptr) {
         const auto hwnd = reinterpret_cast<HWND>(m_hwnd);
-        const bool active = applyWinBackdropBlur(hwnd, m_backdropBlurRequested, m_darkMode, m_inSizeMove);
+        const bool active = applyWinBackdropBlur(hwnd, m_backdropBlurRequested, m_darkMode);
         setBackdropBlurActive(active);
         SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
                      SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -246,7 +262,7 @@ void FramelessWindowHelper::applyWin32FrameStyles() {
     DwmSetWindowAttribute(hwnd, kDwmWindowCornerPreference, &cornerPref, sizeof(cornerPref));
 
     const bool backdropActive =
-        applyWinBackdropBlur(hwnd, m_backdropBlurRequested, m_darkMode, m_inSizeMove);
+        applyWinBackdropBlur(hwnd, m_backdropBlurRequested, m_darkMode);
     setBackdropBlurActive(backdropActive);
 
     syncQtCustomMargins();
@@ -368,29 +384,34 @@ bool FramelessWindowHelper::handleWin32Message(void* rawHwnd, unsigned int msg, 
     switch (msg) {
         case WM_ERASEBKGND:
             if (m_backdropBlurActive) {
+                if (auto* hdc = reinterpret_cast<HDC>(wParam)) {
+                    RECT rc{};
+                    if (GetClientRect(targetHwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+                        PatBlt(hdc, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, BLACKNESS);
+                    }
+                }
                 *result = 1;
                 return true;
             }
             return false;
 
-        case WM_ENTERSIZEMOVE:
-            if (m_backdropBlurActive && !m_inSizeMove) {
-                m_inSizeMove = true;
-                applyWinBackdropBlur(targetHwnd, true, m_darkMode, true);
-            }
-            return false;
-
-        case WM_EXITSIZEMOVE:
-            if (m_inSizeMove) {
-                m_inSizeMove = false;
-                if (m_backdropBlurRequested) {
-                    applyWinBackdropBlur(targetHwnd, true, m_darkMode, false);
+        case WM_SHOWWINDOW:
+            if (wParam == TRUE) {
+                syncQtCustomMargins();
+                if (m_backdropBlurActive) {
+                    clearGdiClientSurface(targetHwnd);
                 }
             }
             return false;
 
         case WM_NCCALCSIZE:
-            if (wParam == TRUE) syncQtCustomMargins();
+            if (wParam == TRUE) {
+                syncQtCustomMargins();
+                const LRESULT defRes = DefSubclassProc(targetHwnd, msg, wParam, lParam);
+                // 返回 WVR_REDRAW 禁止 Windows 在缩放/拖动边缘时拷贝旧尺寸的陈旧 GDI 重定向位图，消除白灰断层块
+                *result = m_backdropBlurActive ? (defRes | WVR_REDRAW) : defRes;
+                return true;
+            }
             return false;
 
         case WM_NCHITTEST: {
@@ -501,6 +522,9 @@ bool FramelessWindowHelper::handleWin32Message(void* rawHwnd, unsigned int msg, 
             if (wParam != SIZE_MINIMIZED) {
                 syncNativeMaximizedState();
                 syncQtCustomMargins();
+                if (m_backdropBlurActive) {
+                    clearGdiClientSurface(targetHwnd);
+                }
             }
             return false;
 

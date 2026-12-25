@@ -128,7 +128,7 @@ Window {
     height: AppShellController.defaultWindowHeight
     minimumWidth: 900
     minimumHeight: 540
-    visible: true
+    visible: false
     color: Theme.windowGlassActive ? "transparent" : Theme.bgCanvas
     title: "MiaoPic 喵图 v3"
 

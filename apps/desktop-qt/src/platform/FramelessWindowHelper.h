@@ -74,7 +74,6 @@ private:
     bool m_darkMode = false;
     bool m_backdropBlurRequested = false;
     bool m_backdropBlurActive = false;
-    bool m_inSizeMove = false;
     double m_titleBarHeight = 40.0;
     double m_resizeBorder = 5.0;
     QRectF m_maximizeBtnRect;

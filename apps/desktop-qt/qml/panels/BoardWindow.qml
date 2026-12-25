@@ -62,7 +62,7 @@ Window {
     minimumHeight: 440
     width: 1120
     height: 740
-    visible: true
+    visible: false
     color: Theme.boardWindowGlassActive ? "transparent" : Theme.bgCanvas
     title: "白板 · " + boardWin.currentBoardTitle + " — MiaoPic"
 
@@ -75,10 +75,9 @@ Window {
             boardWin.y = Number(g.y)
         }
         boardWin.geometryReady = true
-        Qt.callLater(() => {
-            AppShellController.attachBoardWindow(boardWin)
-            syncHitTimer.restart()
-        })
+        AppShellController.attachBoardWindow(boardWin)
+        boardWin.visible = true
+        Qt.callLater(() => syncHitTimer.restart())
     }
 
     Component.onDestruction: {

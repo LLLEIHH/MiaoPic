@@ -168,7 +168,7 @@ Item {
 
     RowLayout {
         anchors { fill: parent; leftMargin: 10; rightMargin: 8 }
-        spacing: 8
+        spacing: hudRoot.width < 760 ? 4 : 8
 
         // ═══ 左区：侧栏开关 + 前进/后退 + 视觉焦点视图标题 ═══
         RowLayout {
@@ -199,7 +199,7 @@ Item {
 
                 MText {
                     Layout.alignment: Qt.AlignVCenter
-                    Layout.maximumWidth: 168
+                    Layout.maximumWidth: hudRoot.width < 760 ? 64 : 168
                     text: hudRoot.breadcrumbText
                     color: Theme.textPrimary
                     fontSize: Theme.fontSizeLg
@@ -242,19 +242,19 @@ Item {
         }
 
         // 左侧弹性拖拽空白区
-        Item { Layout.fillWidth: true; Layout.minimumWidth: 8; implicitHeight: 24 }
+        Item { Layout.fillWidth: true; Layout.minimumWidth: 0; implicitHeight: 24 }
 
         // ═══ 中区：核心搜索胶囊 + 筛选与色相探索 ═══
         RowLayout {
             id: centerGroup
             Layout.fillWidth: true
             Layout.maximumWidth: 560
-            spacing: 6
+            spacing: hudRoot.width < 760 ? 4 : 6
 
             OmniBarShell {
                 id: omniBar
                 Layout.fillWidth: true
-                Layout.minimumWidth: 220
+                Layout.minimumWidth: 100
                 Layout.alignment: Qt.AlignVCenter
                 onSubmitted: (q) => hudRoot.omniSubmitted(q)
                 onRequestSaveSmartFolder: (q) => hudRoot.omniSaveSmartFolder(q)
@@ -276,7 +276,7 @@ Item {
         }
 
         // 右侧弹性拖拽空白区
-        Item { Layout.fillWidth: true; Layout.minimumWidth: 8; implicitHeight: 24 }
+        Item { Layout.fillWidth: true; Layout.minimumWidth: 0; implicitHeight: 24 }
 
         // ═══ 右区：命令面板 / AI / 检查器 + 动效明暗切换 + 窗控三键 ═══
         RowLayout {

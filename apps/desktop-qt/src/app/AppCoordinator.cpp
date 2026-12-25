@@ -253,6 +253,7 @@ QQuickWindow* AppCoordinator::attachQmlEngine(QQmlApplicationEngine& engine, QGu
         }
         m_appShellController.attachWindow(mainWindow);
         m_hdrDisplayMonitor.attachWindow(mainWindow);
+        mainWindow->show();
     }
     return mainWindow;
 }
