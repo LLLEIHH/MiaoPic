@@ -51,7 +51,8 @@ namespace miaopic {
     X(NaturalHeightRole, naturalHeight, "naturalHeight", "naturalHeight") \
     X(FileNameRole, fileName, "fileName", "fileName")                    \
     X(IsOfflineRole, isOffline, "isOffline", "isOffline")                \
-    X(MissingAssetRole, missingAsset, "missingAsset", "missingAsset")
+    X(MissingAssetRole, missingAsset, "missingAsset", "missingAsset")    \
+    X(IsSelectedRole, isSelected, "isSelected", "isSelected")
 
 void BoardNodeItemData::syncPropsCache() {
     const QJsonDocument doc = QJsonDocument::fromJson(propsJson.toUtf8());
@@ -135,14 +136,36 @@ QVariant BoardNodesModel::data(const QModelIndex& index, int role) const {
 }
 
 QHash<int, QByteArray> BoardNodesModel::roleNames() const {
-    return {
+    static const QHash<int, QByteArray> kRoles = {
 #define NAME_ROLE(Role, Field, RoleName, MapKey) {Role, QByteArrayLiteral(RoleName)},
         BOARD_NODE_ROLES(NAME_ROLE)
 #undef NAME_ROLE
     };
+    return kRoles;
+}
+
+void BoardNodesModel::setSelectedNodeIds(const QSet<QString>& selectedIds) {
+    if (m_selectedIds == selectedIds) return;
+    m_selectedIds = selectedIds;
+    for (qsizetype i = 0; i < m_rows.size(); ++i) {
+        const bool nextSel = m_selectedIds.contains(m_rows.at(i).id);
+        if (m_rows.at(i).isSelected != nextSel) {
+            m_rows[i].isSelected = nextSel;
+            const QModelIndex idx = index(static_cast<int>(i), 0);
+            emit dataChanged(idx, idx, {IsSelectedRole});
+        }
+    }
 }
 
 void BoardNodesModel::syncFrom(QVector<BoardNodeModelRow> nextRows) {
+    if (nextRows.isEmpty()) {
+        m_selectedIds.clear();
+    } else {
+        for (BoardNodeModelRow& row : nextRows) {
+            row.isSelected = m_selectedIds.contains(row.id);
+        }
+    }
+
     auto emitRowDiff = [this](qsizetype rowIdx, const BoardNodeModelRow& newRow) {
         const BoardNodeModelRow& oldRow = m_rows.at(rowIdx);
         if (oldRow == newRow) return;
@@ -171,7 +194,89 @@ void BoardNodesModel::syncFrom(QVector<BoardNodeModelRow> nextRows) {
         return;
     }
 
-    // 2) 纯增量插入（旧行序列是新行序列的保序子序列）：保留全部已有节点 Delegate 与 GPU 纹理不销毁重建
+    // 2) 同节点集 Z-order 重排（置顶/置底/上移/下移/多选批量重排）：走增量 beginMoveRows 零 delegate 销毁闪烁
+    if (oldN > 0 && oldN == newN) {
+        QSet<QString> oldIdSet;
+        oldIdSet.reserve(oldN);
+        bool uniqueOld = true;
+        for (const BoardNodeModelRow& r : m_rows) {
+            if (oldIdSet.contains(r.id)) {
+                uniqueOld = false;
+                break;
+            }
+            oldIdSet.insert(r.id);
+        }
+        bool sameIdSet = uniqueOld;
+        if (sameIdSet) {
+            QSet<QString> seenNew;
+            seenNew.reserve(newN);
+            for (const BoardNodeModelRow& r : nextRows) {
+                if (!oldIdSet.contains(r.id) || seenNew.contains(r.id)) {
+                    sameIdSet = false;
+                    break;
+                }
+                seenNew.insert(r.id);
+            }
+        }
+        if (sameIdSet) {
+            qsizetype lo = 0;
+            while (lo < newN && m_rows.at(lo).id == nextRows.at(lo).id) ++lo;
+            qsizetype hi = newN - 1;
+            while (hi > lo && m_rows.at(hi).id == nextRows.at(hi).id) --hi;
+
+            auto idsMatchRange = [this, &nextRows](qsizetype oldStart, qsizetype newStart,
+                                                   qsizetype len) {
+                for (qsizetype k = 0; k < len; ++k) {
+                    if (m_rows.at(oldStart + k).id != nextRows.at(newStart + k).id) return false;
+                }
+                return true;
+            };
+
+            if (lo < hi && m_rows.at(lo).id == nextRows.at(hi).id &&
+                idsMatchRange(lo + 1, lo, hi - lo)) {
+                // 单节点向后移动（置顶 / 上移一层）
+                beginMoveRows(QModelIndex(), static_cast<int>(lo), static_cast<int>(lo),
+                              QModelIndex(), static_cast<int>(hi + 1));
+                std::rotate(m_rows.begin() + lo, m_rows.begin() + lo + 1, m_rows.begin() + hi + 1);
+                endMoveRows();
+            } else if (lo < hi && m_rows.at(hi).id == nextRows.at(lo).id &&
+                       idsMatchRange(lo, lo + 1, hi - lo)) {
+                // 单节点向前移动（置底 / 下移一层）
+                beginMoveRows(QModelIndex(), static_cast<int>(hi), static_cast<int>(hi),
+                              QModelIndex(), static_cast<int>(lo));
+                std::rotate(m_rows.begin() + lo, m_rows.begin() + hi, m_rows.begin() + hi + 1);
+                endMoveRows();
+            } else {
+                // 多节点 Z-order 批量重排：按连续块向前归位（destinationChild 恒 < sourceFirst）
+                qsizetype target = lo;
+                while (target <= hi) {
+                    if (m_rows.at(target).id == nextRows.at(target).id) {
+                        ++target;
+                        continue;
+                    }
+                    qsizetype cur = target + 1;
+                    while (cur <= hi && m_rows.at(cur).id != nextRows.at(target).id) ++cur;
+                    if (cur > hi) break;
+                    qsizetype runLen = 1;
+                    while (cur + runLen <= hi && target + runLen <= hi &&
+                           m_rows.at(cur + runLen).id == nextRows.at(target + runLen).id) {
+                        ++runLen;
+                    }
+                    beginMoveRows(QModelIndex(), static_cast<int>(cur),
+                                  static_cast<int>(cur + runLen - 1), QModelIndex(),
+                                  static_cast<int>(target));
+                    std::rotate(m_rows.begin() + target, m_rows.begin() + cur,
+                                m_rows.begin() + cur + runLen);
+                    endMoveRows();
+                    target += runLen;
+                }
+            }
+            for (qsizetype i = 0; i < newN; ++i) emitRowDiff(i, nextRows.at(i));
+            return;
+        }
+    }
+
+    // 3) 纯增量插入（旧行序列是新行序列的保序子序列）：O(N) 拼接并保留全部已有节点 Delegate 与 GPU 纹理
     if (oldN > 0 && newN > oldN) {
         qsizetype oi = 0;
         for (qsizetype ni = 0; ni < newN && oi < oldN; ++ni) {
@@ -189,9 +294,22 @@ void BoardNodesModel::syncFrom(QVector<BoardNodeModelRow> nextRows) {
                            (cur >= m_rows.size() || m_rows.at(cur).id != nextRows.at(endRun).id)) {
                         ++endRun;
                     }
+                    const qsizetype runLen = endRun - cur;
                     beginInsertRows(QModelIndex(), static_cast<int>(cur),
                                     static_cast<int>(endRun - 1));
-                    for (qsizetype k = cur; k < endRun; ++k) m_rows.insert(k, nextRows.at(k));
+                    if (cur == m_rows.size()) {
+                        m_rows.reserve(m_rows.size() + runLen);
+                        for (qsizetype k = cur; k < endRun; ++k) m_rows.append(nextRows.at(k));
+                    } else {
+                        QVector<BoardNodeModelRow> updated;
+                        updated.reserve(m_rows.size() + runLen);
+                        for (qsizetype k = 0; k < cur; ++k) updated.append(std::move(m_rows[k]));
+                        for (qsizetype k = cur; k < endRun; ++k) updated.append(nextRows.at(k));
+                        for (qsizetype k = cur; k < m_rows.size(); ++k) {
+                            updated.append(std::move(m_rows[k]));
+                        }
+                        m_rows = std::move(updated);
+                    }
                     endInsertRows();
                     cur = endRun;
                 }
@@ -200,7 +318,7 @@ void BoardNodesModel::syncFrom(QVector<BoardNodeModelRow> nextRows) {
         }
     }
 
-    // 3) 纯增量删除（新行序列是旧行序列的保序子序列）：精准移除被删行，其余节点零闪烁重建
+    // 4) 纯增量删除（新行序列是旧行序列的保序子序列）：精准移除被删行，其余节点零闪烁重建
     if (newN > 0 && newN < oldN) {
         qsizetype ni = 0;
         for (qsizetype oi = 0; oi < oldN && ni < newN; ++oi) {
@@ -228,7 +346,7 @@ void BoardNodesModel::syncFrom(QVector<BoardNodeModelRow> nextRows) {
         }
     }
 
-    // 4) 切换白板或跨节点重排 Z-order：安全回退全量重置
+    // 5) 切换白板或跨节点混合增删重排：安全回退全量重置
     beginResetModel();
     m_rows = std::move(nextRows);
     endResetModel();

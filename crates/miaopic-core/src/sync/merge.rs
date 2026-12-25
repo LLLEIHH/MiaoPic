@@ -96,6 +96,28 @@ pub fn next_segment_seq(conn: &Connection, device_id: &str, now_ms: u64) -> u32 
     (count.max(0) as u32).saturating_add(1)
 }
 
+/// 计算单调不回退的分片物理毫秒时间戳（不低于 `sync_device_cursors` 中本设备既有游标时间戳），
+/// 确保即使本机 NTP 时钟回拨，新推送分片仍严格大于历史游标而不会被游标快路径漏拉。
+pub(crate) fn monotonic_segment_ts_ms(conn: &Connection, device_id: &str, now_ms: u64) -> u64 {
+    let prev_key: Option<String> = conn
+        .query_row(
+            "SELECT last_segment_key FROM sync_device_cursors WHERE device_id = ?1",
+            params![device_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let prev_ts = prev_key
+        .as_deref()
+        .and_then(|k| k.strip_prefix("oplogs/"))
+        .and_then(|rest| rest.split_once('/'))
+        .and_then(|(_, file)| file.split_once('_'))
+        .and_then(|(ts, _)| ts.parse::<u64>().ok())
+        .unwrap_or(0);
+    now_ms.max(prev_ts)
+}
+
 fn asset_field_key(change: &AssetFieldValue) -> &'static str {
     match change {
         AssetFieldValue::Rating(_) => "rating",
@@ -425,6 +447,19 @@ fn refresh_asset_fts(conn: &Connection, asset_id: &str) -> MiaoResult<()> {
     crate::db::fts::refresh_for_assets(conn, &[asset_id.to_string()])
 }
 
+fn mark_asset_fts_dirty(
+    conn: &Connection,
+    asset_id: &str,
+    deferred_fts: Option<&mut HashSet<String>>,
+) -> MiaoResult<()> {
+    if let Some(dirty) = deferred_fts {
+        dirty.insert(asset_id.to_string());
+        Ok(())
+    } else {
+        refresh_asset_fts(conn, asset_id)
+    }
+}
+
 struct AssetBaseRef<'a> {
     rel_path: &'a str,
     file_name: &'a str,
@@ -629,6 +664,15 @@ pub fn apply_op_outcome(
     managed_root_id: &str,
     op: &OpEntry,
 ) -> MiaoResult<ApplyOutcome> {
+    apply_op_outcome_inner(conn, managed_root_id, op, None)
+}
+
+fn apply_op_outcome_inner(
+    conn: &Connection,
+    managed_root_id: &str,
+    op: &OpEntry,
+    mut deferred_fts: Option<&mut HashSet<String>>,
+) -> MiaoResult<ApplyOutcome> {
     let ts = system_now_ms() as i64;
     match &op.kind {
         OpKind::AssetUpsert {
@@ -684,7 +728,7 @@ pub fn apply_op_outcome(
                     clear_tombstone(conn, "asset", id)?;
                 }
                 write_claim_field(conn, "asset", &target_id, "__base", &op.hlc)?;
-                refresh_asset_fts(conn, &target_id)?;
+                mark_asset_fts_dirty(conn, &target_id, deferred_fts)?;
                 return Ok(ApplyOutcome::Applied);
             }
 
@@ -709,7 +753,10 @@ pub fn apply_op_outcome(
                     record_id_alias(conn, "asset", &old_id, &target_id)?;
                     clear_tombstone(conn, "asset", &target_id)?;
                     write_claim_field(conn, "asset", &target_id, "__base", winning_hlc)?;
-                    refresh_asset_fts(conn, &target_id)?;
+                    if let Some(dirty) = deferred_fts.as_deref_mut() {
+                        dirty.remove(&old_id);
+                    }
+                    mark_asset_fts_dirty(conn, &target_id, deferred_fts)?;
                 } else {
                     record_id_alias(conn, "asset", &target_id, &old_id)?;
                     if !can_claim_field(conn, "asset", &old_id, "__base", &op.hlc)? {
@@ -718,7 +765,7 @@ pub fn apply_op_outcome(
                     update_asset_base(conn, &old_id, &base, ts, &op.hlc)?;
                     clear_tombstone(conn, "asset", &old_id)?;
                     write_claim_field(conn, "asset", &old_id, "__base", &op.hlc)?;
-                    refresh_asset_fts(conn, &old_id)?;
+                    mark_asset_fts_dirty(conn, &old_id, deferred_fts)?;
                 }
                 return Ok(ApplyOutcome::Applied);
             }
@@ -741,7 +788,7 @@ pub fn apply_op_outcome(
                 clear_tombstone(conn, "asset", id)?;
             }
             write_claim_field(conn, "asset", &target_id, "__base", &op.hlc)?;
-            refresh_asset_fts(conn, &target_id)?;
+            mark_asset_fts_dirty(conn, &target_id, deferred_fts)?;
             Ok(ApplyOutcome::Applied)
         }
 
@@ -752,9 +799,13 @@ pub fn apply_op_outcome(
             {
                 return Ok(ApplyOutcome::Skipped);
             }
+            if let Some(dirty) = deferred_fts.as_deref_mut() {
+                dirty.remove(&target_id);
+            }
             let _ = crate::db::fts::delete_row(conn, &target_id);
             conn.execute("DELETE FROM assets WHERE id = ?1", params![&target_id])?;
             crate::color::index::invalidate_conn(conn);
+            crate::vector::index::invalidate_conn(conn);
             finalize_delete(conn, "asset", id, &target_id, "__base", &op.hlc)
         }
 
@@ -777,7 +828,7 @@ pub fn apply_op_outcome(
                 AssetFieldValue::Note(note) => {
                     conn.prepare_cached("UPDATE assets SET note = ?2, updated_at = ?3, hlc_ts = ?4 WHERE id = ?1")?
                         .execute(params![&target_id, note, ts, op.hlc])?;
-                    refresh_asset_fts(conn, &target_id)?;
+                    mark_asset_fts_dirty(conn, &target_id, deferred_fts)?;
                 }
                 AssetFieldValue::SourceUrl(url) => {
                     conn.prepare_cached("UPDATE assets SET source_url = ?2, updated_at = ?3, hlc_ts = ?4 WHERE id = ?1")?
@@ -817,7 +868,7 @@ pub fn apply_op_outcome(
                     .execute(params![&target_id, tag_id])?;
             }
             write_claim_field(conn, "asset", &target_id, &field_key, &op.hlc)?;
-            refresh_asset_fts(conn, &target_id)?;
+            mark_asset_fts_dirty(conn, &target_id, deferred_fts)?;
             Ok(ApplyOutcome::Applied)
         }
 
@@ -1283,8 +1334,8 @@ pub fn apply_op_outcome(
                     .execute(params![&target_asset])?;
             }
             write_claim_field(conn, "asset_ai", &target_asset, "__row", &op.hlc)?;
-            // 同步合并 OCR 与 AI 提示词后立即刷新 FTS5，确保团队成员立即可检索
-            refresh_asset_fts(conn, &target_asset)?;
+            // 同步合并 OCR 与 AI 提示词后标记 FTS5 脏集（批内统一去重刷新）
+            mark_asset_fts_dirty(conn, &target_asset, deferred_fts)?;
             Ok(ApplyOutcome::Applied)
         }
 
@@ -1796,6 +1847,7 @@ pub fn apply_remote_batch(
     ready_queue.sort_by(|a, b| HlcTimestamp::compare_canonical(&a.0.hlc, &b.0.hlc));
 
     let mut total_applied = 0u32;
+    let mut dirty_fts_ids = HashSet::new();
     let mut pending = ready_queue;
     for _ in 0..MAX_CONVERGENCE_PASSES {
         if pending.is_empty() {
@@ -1804,7 +1856,7 @@ pub fn apply_remote_batch(
         let mut next_pending = Vec::new();
         let mut applied_this_pass = 0u32;
         for (op, retries) in pending {
-            match apply_op_outcome(conn, target_root_id, &op)? {
+            match apply_op_outcome_inner(conn, target_root_id, &op, Some(&mut dirty_fts_ids))? {
                 ApplyOutcome::Applied => {
                     applied_this_pass += 1;
                     total_applied += 1;
@@ -1817,6 +1869,11 @@ pub fn apply_remote_batch(
         if applied_this_pass == 0 {
             break;
         }
+    }
+
+    if !dirty_fts_ids.is_empty() {
+        let ids: Vec<String> = dirty_fts_ids.into_iter().collect();
+        crate::db::fts::refresh_for_assets(conn, &ids)?;
     }
 
     if !pending.is_empty() || !future_deferred.is_empty() {

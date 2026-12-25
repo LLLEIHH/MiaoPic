@@ -137,6 +137,17 @@ Item {
     }
 
     // 2. 像素吸管 / 批注落点交互捕获层
+    Timer {
+        id: eyedropperThrottleTimer
+        interval: 33
+        repeat: false
+        onTriggered: {
+            creativeRoot._lastSampleMs = Date.now()
+            creativeRoot.sampleAtCursor()
+        }
+    }
+    property real _lastSampleMs: 0
+
     MouseArea {
         anchors.fill: parent
         visible: creativeRoot.eyedropperMode || creativeRoot.annotateMode
@@ -144,9 +155,20 @@ Item {
 
         onPositionChanged: (m) => {
             creativeRoot.cursorX = m.x; creativeRoot.cursorY = m.y; creativeRoot.cursorInside = true
-            creativeRoot.sampleAtCursor()
+            if (!creativeRoot.eyedropperMode) return
+            const now = Date.now()
+            if (now - creativeRoot._lastSampleMs >= 33) {
+                eyedropperThrottleTimer.stop()
+                creativeRoot._lastSampleMs = now
+                creativeRoot.sampleAtCursor()
+            } else if (!eyedropperThrottleTimer.running) {
+                eyedropperThrottleTimer.start()
+            }
         }
-        onExited: creativeRoot.cursorInside = false
+        onExited: {
+            eyedropperThrottleTimer.stop()
+            creativeRoot.cursorInside = false
+        }
         onClicked: (m) => {
             if (width <= 1 || height <= 1) return
             const pt = creativeRoot.viewToImageNorm(m.x / width, m.y / height)

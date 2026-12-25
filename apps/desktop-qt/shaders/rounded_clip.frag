@@ -28,8 +28,8 @@ vec3 sampleStrip3dLut(vec3 rgb) {
     float u0 = (b0 * 33.0 + c.r * 32.0 + 0.5) / 1089.0;
     float u1 = (b1 * 33.0 + c.r * 32.0 + 0.5) / 1089.0;
     float v = (c.g * 32.0 + 0.5) / 33.0;
-    vec3 s0 = texture(lutTex, vec2(u0, v)).rgb;
-    vec3 s1 = texture(lutTex, vec2(u1, v)).rgb;
+    vec3 s0 = textureLod(lutTex, vec2(u0, v), 0.0).rgb;
+    vec3 s1 = textureLod(lutTex, vec2(u1, v), 0.0).rgb;
     return mix(s0, s1, bFrac);
 }
 
@@ -47,6 +47,10 @@ void main() {
         uv.y = (uv.y - 0.5) * (imgAspect / containerAspect) + 0.5;
     }
 
+    // 必须在非一致早退分支之前于一致控制流中计算导数，保障 mipmap: true 下圆角/留白边缘 Mip LOD 精确无瑕疵
+    vec2 uvDx = dFdx(uv);
+    vec2 uvDy = dFdy(uv);
+
     float inBounds = step(0.0, uv.x) * step(uv.x, 1.0) * step(0.0, uv.y) * step(uv.y, 1.0);
     vec2 p = (qt_TexCoord0 - 0.5) * size;
     vec2 halfSize = size * 0.5;
@@ -54,8 +58,12 @@ void main() {
     vec2 q = abs(p) - halfSize + rad;
     float dist = min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rad;
     float mask = (1.0 - smoothstep(-0.75, 0.75, dist)) * inBounds;
+    if (mask < 0.001) {
+        fragColor = vec4(0.0);
+        return;
+    }
 
-    vec4 texel = texture(source, clamp(uv, vec2(0.0), vec2(1.0)));
+    vec4 texel = textureGrad(source, clamp(uv, vec2(0.0), vec2(1.0)), uvDx, uvDy);
     if (lutEnabled > 0.5 && texel.a > 0.0001) {
         vec3 straight = texel.rgb / texel.a;
         texel.rgb = sampleStrip3dLut(straight) * texel.a;

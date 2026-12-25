@@ -2,10 +2,12 @@
 //!
 //! 外部工具按 `ext__<server_id>__<tool_name>` 命名空间自动注入内置 AI 侧边栏的 Function Calling 工具池。
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{mpsc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -14,6 +16,38 @@ use miaopic_core::error::{MiaoError, MiaoResult};
 
 use crate::config::{external_mcp_secret_key, AiConfigStore, ExternalMcpServerConfig};
 use crate::http::{send_request, HttpRequest};
+
+const EXTERNAL_TOOLS_CACHE_TTL: Duration = Duration::from_secs(60);
+
+struct CachedExternalTools {
+    fingerprint: String,
+    fetched_at: Instant,
+    tools: Vec<ExternalToolDef>,
+}
+
+static EXTERNAL_TOOLS_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedExternalTools>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn enabled_servers_fingerprint(servers: &[ExternalMcpServerConfig]) -> String {
+    let mut parts: Vec<String> = servers
+        .iter()
+        .filter(|s| s.enabled)
+        .map(|s| {
+            format!(
+                "{}|{}|{}|{}|{}|{:?}|{}",
+                s.id, s.name, s.transport, s.endpoint, s.command, s.args, s.has_auth_token
+            )
+        })
+        .collect();
+    parts.sort();
+    parts.join("\n")
+}
+
+/// 清除指定配置目录对应的外部 MCP 工具发现缓存（配置变更或手动测试连通后调用）。
+pub fn invalidate_external_tools_cache(store: &AiConfigStore) {
+    let mut cache = EXTERNAL_TOOLS_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    cache.remove(&store.config_path());
+}
 
 /// 发现到的外部 MCP 工具定义。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,20 +115,53 @@ pub fn list_external_server_tools(
     Ok(out)
 }
 
-/// 汇总所有已启用的外部 MCP Server 的工具清单（单个服务不可达时跳过，不阻塞内置对话）。
+/// 汇总所有已启用的外部 MCP Server 的工具清单（按配置指纹 + 60s TTL 缓存，避免每条聊天消息重拉所有子进程/HTTP 探活）。
 pub fn discover_enabled_external_tools(store: &AiConfigStore) -> Vec<ExternalToolDef> {
     let Ok(cfg) = store.load() else {
         return Vec::new();
     };
-    let mut all = Vec::new();
-    for srv in &cfg.external_mcp_servers {
-        if !srv.enabled {
-            continue;
+    let enabled_servers: Vec<&ExternalMcpServerConfig> = cfg
+        .external_mcp_servers
+        .iter()
+        .filter(|s| s.enabled)
+        .collect();
+    let cache_key = store.config_path();
+    if enabled_servers.is_empty() {
+        EXTERNAL_TOOLS_CACHE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&cache_key);
+        return Vec::new();
+    }
+
+    let fingerprint = enabled_servers_fingerprint(&cfg.external_mcp_servers);
+    {
+        let cache = EXTERNAL_TOOLS_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = cache
+            .get(&cache_key)
+            .filter(|e| e.fingerprint == fingerprint && e.fetched_at.elapsed() < EXTERNAL_TOOLS_CACHE_TTL)
+        {
+            return entry.tools.clone();
         }
+    }
+
+    let mut all = Vec::new();
+    for srv in enabled_servers {
         if let Ok(tools) = list_external_server_tools(store, srv) {
             all.extend(tools);
         }
     }
+    EXTERNAL_TOOLS_CACHE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(
+            cache_key,
+            CachedExternalTools {
+                fingerprint,
+                fetched_at: Instant::now(),
+                tools: all.clone(),
+            },
+        );
     all
 }
 
@@ -135,6 +202,7 @@ pub fn test_external_mcp_server(
     store: &AiConfigStore,
     server_id: &str,
 ) -> MiaoResult<ExternalMcpTestResult> {
+    invalidate_external_tools_cache(store);
     let cfg = store.load()?;
     let srv = cfg
         .external_mcp_servers
@@ -307,4 +375,33 @@ fn sanitize_ident(s: &str) -> String {
         h = h.wrapping_mul(16777619);
     }
     format!("{}_{:06x}", &cleaned[..17], h & 0x00ff_ffff)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_mcp_fingerprint_changes_on_config_mutation() {
+        let s1 = ExternalMcpServerConfig {
+            id: "srv1".into(),
+            name: "Demo".into(),
+            enabled: true,
+            transport: "http".into(),
+            endpoint: "http://127.0.0.1:9001/mcp".into(),
+            command: String::new(),
+            args: Vec::new(),
+            has_auth_token: false,
+        };
+        let mut s2 = s1.clone();
+        s2.endpoint = "http://127.0.0.1:9002/mcp".into();
+
+        let fp1 = enabled_servers_fingerprint(std::slice::from_ref(&s1));
+        let fp2 = enabled_servers_fingerprint(std::slice::from_ref(&s2));
+        assert_ne!(fp1, fp2);
+
+        let mut s_disabled = s1.clone();
+        s_disabled.enabled = false;
+        assert!(enabled_servers_fingerprint(std::slice::from_ref(&s_disabled)).is_empty());
+    }
 }

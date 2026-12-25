@@ -116,32 +116,9 @@ pub fn upsert_ai_metadata(
     let ts = if meta.updated_at > 0 { meta.updated_at } else { now_ms() };
 
     with_savepoint(conn, "upsert_ai_meta", || {
-        // 若已有人工设定的 provenance_type 且本次解析结果为 unknown，保留人工设定
-        let existing_prov: Option<String> = conn
-            .prepare_cached("SELECT provenance_type FROM asset_ai_metadata WHERE asset_id = ?1")?
-            .query_row([&meta.asset_id], |r| r.get(0))
-            .optional()?;
-        let effective_prov = if meta.provenance_type == ProvenanceType::Unknown {
-            existing_prov
-                .as_deref()
-                .and_then(|s| ProvenanceType::parse(s).ok())
-                .unwrap_or(ProvenanceType::Unknown)
-        } else {
-            meta.provenance_type
-        };
+        let norm_ocr = if meta.ocr_text.trim().is_empty() { "" } else { meta.ocr_text.as_str() };
 
-        // 若已有非空 ocr_text 且本次入库解析未带 OCR，保留已有 OCR 文本
-        let existing_ocr: String = conn
-            .prepare_cached("SELECT ocr_text FROM asset_ai_metadata WHERE asset_id = ?1")?
-            .query_row([&meta.asset_id], |r| r.get(0))
-            .optional()?
-            .unwrap_or_default();
-        let effective_ocr = if meta.ocr_text.trim().is_empty() {
-            existing_ocr
-        } else {
-            meta.ocr_text.clone()
-        };
-
+        // 单条 UPSERT 原地保留已有人工 provenance_type 与已有非空 ocr_text，免去两次前置 SELECT
         conn.prepare_cached(
             "INSERT INTO asset_ai_metadata
              (asset_id, generator, positive_prompt, negative_prompt, seed, sampler, steps,
@@ -160,9 +137,17 @@ pub fn upsert_ai_metadata(
                base_model        = excluded.base_model,
                loras_json        = excluded.loras_json,
                raw_workflow_json = excluded.raw_workflow_json,
-               provenance_type   = excluded.provenance_type,
+               provenance_type   = CASE
+                 WHEN excluded.provenance_type = 'unknown' AND asset_ai_metadata.provenance_type != ''
+                 THEN asset_ai_metadata.provenance_type
+                 ELSE excluded.provenance_type
+               END,
                c2pa_json         = excluded.c2pa_json,
-               ocr_text          = excluded.ocr_text,
+               ocr_text          = CASE
+                 WHEN excluded.ocr_text = ''
+                 THEN asset_ai_metadata.ocr_text
+                 ELSE excluded.ocr_text
+               END,
                sharpness_score   = COALESCE(excluded.sharpness_score, asset_ai_metadata.sharpness_score),
                scheduler         = excluded.scheduler,
                clip_skip         = excluded.clip_skip,
@@ -185,9 +170,9 @@ pub fn upsert_ai_metadata(
             meta.base_model,
             loras_json,
             meta.raw_workflow_json,
-            effective_prov.as_str(),
+            meta.provenance_type.as_str(),
             meta.c2pa_json,
-            effective_ocr,
+            norm_ocr,
             meta.sharpness_score,
             meta.scheduler,
             meta.clip_skip,
@@ -308,7 +293,10 @@ pub fn list_unparsed_assets(
     let parser_ver = crate::ingest_meta::CURRENT_PARSER_VERSION;
     let ext_list = crate::ingest_meta::SUPPORTED_META_EXTS
         .iter()
-        .map(|e| format!("'{e}'"))
+        .flat_map(|e| {
+            let up = e.to_ascii_uppercase();
+            [format!("'{e}'"), format!("'{up}'")]
+        })
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
@@ -318,7 +306,7 @@ pub fn list_unparsed_assets(
          LEFT JOIN asset_ai_metadata m ON m.asset_id = a.id
          LEFT JOIN asset_exif_metadata e ON e.asset_id = a.id
          WHERE a.is_trashed = 0 AND a.is_offline = 0 AND r.is_offline = 0
-           AND LOWER(a.ext) IN ({ext_list})
+           AND a.ext IN ({ext_list})
            AND (m.asset_id IS NULL OR m.parsed_hash != a.file_hash OR m.parser_version < ?2
                 OR e.asset_id IS NULL OR e.parsed_hash != a.file_hash OR e.parser_version < ?2)
          ORDER BY a.imported_at DESC

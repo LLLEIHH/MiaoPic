@@ -148,11 +148,17 @@ pub(crate) fn apply_meta_text(
         let p = spec.bind(Box::new(escape_like(&item)));
         ors.push(format!("{expr} LIKE ?{p} ESCAPE '\\'"));
     }
-    let kw = if op == Op::Eq { "EXISTS" } else { "NOT EXISTS" };
-    spec.push_condition(format!(
-        "{kw} (SELECT 1 FROM {table} {alias} WHERE {alias}.asset_id = a.id AND ({}))",
-        ors.join(" OR ")
-    ));
+    if op == Op::Eq {
+        spec.push_condition(format!(
+            "a.id IN (SELECT {alias}.asset_id FROM {table} {alias} WHERE {})",
+            ors.join(" OR ")
+        ));
+    } else {
+        spec.push_condition(format!(
+            "NOT EXISTS (SELECT 1 FROM {table} {alias} WHERE {alias}.asset_id = a.id AND ({}))",
+            ors.join(" OR ")
+        ));
+    }
     Ok(())
 }
 
@@ -165,15 +171,11 @@ pub(crate) fn apply_meta_int(
     op: Op,
     raw: &str,
 ) -> MiaoResult<()> {
-    if op == Op::Neq {
+    let pred = if op == Op::Neq {
         let v = parse_positive_int(raw, label)?;
         let p = spec.bind(Box::new(v));
-        spec.push_condition(format!(
-            "EXISTS (SELECT 1 FROM {table} {alias} WHERE {alias}.asset_id = a.id AND {alias}.{col} IS NOT NULL AND {alias}.{col} != ?{p})"
-        ));
-        return Ok(());
-    }
-    let pred = if op == Op::Range {
+        format!("{alias}.{col} != ?{p}")
+    } else if op == Op::Range {
         let (lo, hi) = parse_ordered_range(raw, &format!("{label} 区间格式无效"), |s| {
             parse_positive_int(s, label)
         })?;
@@ -192,7 +194,7 @@ pub(crate) fn apply_meta_int(
         format!("{alias}.{col} {sql_op} ?{p}")
     };
     spec.push_condition(format!(
-        "EXISTS (SELECT 1 FROM {table} {alias} WHERE {alias}.asset_id = a.id AND {pred})"
+        "a.id IN (SELECT {alias}.asset_id FROM {table} {alias} WHERE {alias}.{col} IS NOT NULL AND {pred})"
     ));
     Ok(())
 }
@@ -220,14 +222,14 @@ pub(crate) fn apply_meta_float(
         let tol = eq_tol.max(v.abs() * rel_tol);
         match op {
             Op::Eq => {
-                let p1 = spec.bind(Box::new(v));
-                let p2 = spec.bind(Box::new(tol));
-                format!("ABS({alias}.{col} - ?{p1}) <= ?{p2}")
+                let p1 = spec.bind(Box::new(v - tol));
+                let p2 = spec.bind(Box::new(v + tol));
+                format!("{alias}.{col} BETWEEN ?{p1} AND ?{p2}")
             }
             Op::Neq => {
-                let p1 = spec.bind(Box::new(v));
-                let p2 = spec.bind(Box::new(tol));
-                format!("ABS({alias}.{col} - ?{p1}) > ?{p2}")
+                let p1 = spec.bind(Box::new(v - tol));
+                let p2 = spec.bind(Box::new(v + tol));
+                format!("({alias}.{col} < ?{p1} OR {alias}.{col} > ?{p2})")
             }
             Op::Gt => {
                 let p = spec.bind(Box::new(v));
@@ -241,7 +243,7 @@ pub(crate) fn apply_meta_float(
         }
     };
     spec.push_condition(format!(
-        "EXISTS (SELECT 1 FROM {table} {alias} WHERE {alias}.asset_id = a.id AND {alias}.{col} IS NOT NULL AND {pred})"
+        "a.id IN (SELECT {alias}.asset_id FROM {table} {alias} WHERE {alias}.{col} IS NOT NULL AND {pred})"
     ));
     Ok(())
 }
@@ -335,6 +337,32 @@ mod tests {
         assert_eq!(query_ids(conn, "A/SHUTTER=1/1000~1/250"), vec!["a2"]);
         assert_eq!(query_ids(conn, "A/SHUTTER-1/250"), vec!["a2"]);
         assert!(query_ids(conn, "A/ISO+1600").is_empty());
+        // Neq 排除 NULL / 无元数据行语义保持一致
+        assert!(query_ids(conn, "A/ISO!800").is_empty());
+        assert_eq!(query_ids(conn, "A/ISO!400"), vec!["a2"]);
+        assert!(query_ids(conn, "A/CFG!3.5").is_empty());
+        assert_eq!(query_ids(conn, "A/CFG!7.0"), vec!["a1"]);
+        assert_eq!(query_ids(conn, "A/CAMERA!canon"), vec!["a1", "a2"]);
+        assert_eq!(query_ids(conn, "A/CAMERA!ILCE-7M4"), vec!["a1"]);
+
+        // 确认数值指令命中二级部分索引而非全表扫描
+        for (query_sql, expected_idx) in [
+            ("SELECT id FROM assets a WHERE a.id IN (SELECT ex.asset_id FROM asset_exif_metadata ex WHERE ex.iso IS NOT NULL AND ex.iso >= 800)", "idx_exif_iso"),
+            ("SELECT id FROM assets a WHERE a.id IN (SELECT ex.asset_id FROM asset_exif_metadata ex WHERE ex.f_number IS NOT NULL AND ex.f_number BETWEEN 2.75 AND 2.85)", "idx_exif_f_number"),
+            ("SELECT id FROM assets a WHERE a.id IN (SELECT m.asset_id FROM asset_ai_metadata m WHERE m.steps IS NOT NULL AND m.steps >= 20)", "idx_ai_meta_steps"),
+            ("SELECT id FROM assets a WHERE a.id IN (SELECT m.asset_id FROM asset_ai_metadata m WHERE m.cfg_scale IS NOT NULL AND m.cfg_scale BETWEEN 3.45 AND 3.55)", "idx_ai_meta_cfg"),
+        ] {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {query_sql}")).unwrap();
+            let details: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .flatten()
+                .collect();
+            assert!(
+                details.iter().any(|d| d.contains(expected_idx)),
+                "期望命中索引 {expected_idx}，实际计划: {details:?}"
+            );
+        }
 
         // 非法操作与非有限数值应报错
         let err_op = search::search(conn, &SearchRequest { query_text: "A/CAMERA+sony".into(), ..Default::default() }).unwrap_err();

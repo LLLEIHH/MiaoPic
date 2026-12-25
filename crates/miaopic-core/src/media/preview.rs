@@ -252,9 +252,16 @@ impl Router {
         let known_hash = known_file_hash.map(str::trim).filter(|h| h.len() >= 4);
 
         // 1) 慢格式已知哈希且磁盘缓存新鲜：零原图读取 + 零 BLAKE3
+        let mut reusable_known_hash = known_hash;
         if let Some(hash) = known_hash.filter(|_| is_likely_slow_ext(&ext)) {
             if let Some(hit) = self.try_read_cached_preview(hash, source, true, target_edge, cancel)? {
                 return Ok(DirectResult::from_owned(hit, shared_arc));
+            }
+            // 若旧预览存在但源文件 mtime 更新过，说明 known_hash 可能陈旧，后续须重算真实 BLAKE3
+            if let Ok(cp) = self.cache().path_for(CacheKind::Preview, hash) {
+                if file_mtime(&cp).zip(file_mtime(source)).is_some_and(|(cm, sm)| sm > cm) {
+                    reusable_known_hash = None;
+                }
             }
         }
 
@@ -271,9 +278,13 @@ impl Router {
                 if super::l3_host::has_decode_codec(&ext) {
                     let bytes = std::fs::read(source)?;
                     if !bytes.is_empty() {
-                        let source_hash = content_hash(&bytes);
-                        if let Some(hit) = self.try_read_cached_preview(&source_hash, source, false, target_edge, cancel)? {
-                            return Ok(DirectResult::from_owned(hit, shared_arc));
+                        let source_hash = reusable_known_hash
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| content_hash(&bytes));
+                        if reusable_known_hash.is_none() {
+                            if let Some(hit) = self.try_read_cached_preview(&source_hash, source, false, target_edge, cancel)? {
+                                return Ok(DirectResult::from_owned(hit, shared_arc));
+                            }
                         }
                         if let Some((decoded, nat_w, nat_h, icc)) =
                             super::l3_dispatch::try_decode_unknown_ext_via_l3(
@@ -333,18 +344,23 @@ impl Router {
             }
         }
 
-        // 2b) PSD 真流式解码路径
+        // 2b) PSD 真流式解码路径（直接按 target_edge 在通道平面域预降采样，避免 8K–16K PSD 全尺寸 CMYK/ICC 变换）
         if fmt == ImageFormat::PsdRgb8 {
-            let (source_hash, _, _) = content_hash_file(source, 0)?;
+            let source_hash = match reusable_known_hash {
+                Some(kh) => kh.to_string(),
+                None => content_hash_file(source, 0)?.0,
+            };
             check_cancelled_msg(cancel, CANCEL_MSG)?;
-            if let Some(hit) = self.try_read_cached_preview(&source_hash, source, false, target_edge, cancel)? {
-                return Ok(DirectResult::from_owned(hit, shared_arc));
+            if reusable_known_hash.is_none() {
+                if let Some(hit) = self.try_read_cached_preview(&source_hash, source, false, target_edge, cancel)? {
+                    return Ok(DirectResult::from_owned(hit, shared_arc));
+                }
             }
             let est_bytes = precheck_image_header_64k(source)
                 .map(|p| p.estimated_decode_bytes)
                 .unwrap_or(64 * 1024 * 1024);
             let _budget = global_preview_budget().acquire_cancellable(est_bytes, cancel, CANCEL_MSG)?;
-            let psd_out = super::psd::decode_file(source)?;
+            let psd_out = super::psd::decode_file_for_thumb(source, target_edge)?;
             return self.finalize_direct(
                 psd_out.image,
                 psd_out.info.width,
@@ -362,10 +378,15 @@ impl Router {
 
         // 2c) 商业设计工程容器（Sketch / Figma / Affinity / Blender / C4D / KRA / ORA）真流式直提内嵌预览
         if fmt == ImageFormat::DesignContainer {
-            let (source_hash, _, _) = content_hash_file(source, 0)?;
+            let source_hash = match reusable_known_hash {
+                Some(kh) => kh.to_string(),
+                None => content_hash_file(source, 0)?.0,
+            };
             check_cancelled_msg(cancel, CANCEL_MSG)?;
-            if let Some(hit) = self.try_read_cached_preview(&source_hash, source, false, target_edge, cancel)? {
-                return Ok(DirectResult::from_owned(hit, shared_arc));
+            if reusable_known_hash.is_none() {
+                if let Some(hit) = self.try_read_cached_preview(&source_hash, source, false, target_edge, cancel)? {
+                    return Ok(DirectResult::from_owned(hit, shared_arc));
+                }
             }
             let (img, nat_w, nat_h) = super::container::decode_design_container_file(source)?;
             return self.finalize_direct(
@@ -406,10 +427,14 @@ impl Router {
         }
 
         // 4) 其他慢格式：先按内容哈希查磁盘预览缓存，未命中再解码并异步落盘
-        let source_hash = content_hash(&bytes);
+        let source_hash = reusable_known_hash
+            .map(str::to_owned)
+            .unwrap_or_else(|| content_hash(&bytes));
         check_cancelled_msg(cancel, CANCEL_MSG)?;
-        if let Some(hit) = self.try_read_cached_preview(&source_hash, source, false, target_edge, cancel)? {
-            return Ok(DirectResult::from_owned(hit, shared_arc));
+        if reusable_known_hash.is_none() {
+            if let Some(hit) = self.try_read_cached_preview(&source_hash, source, false, target_edge, cancel)? {
+                return Ok(DirectResult::from_owned(hit, shared_arc));
+            }
         }
 
         if matches!(fmt, ImageFormat::Pdf | ImageFormat::Ai) {
@@ -560,8 +585,10 @@ impl Router {
         if webp_bytes.is_empty() {
             return Ok(None);
         }
-        let nat_dims = probe_source_natural_dims(source);
-        if let Some((cw, ch)) = super::router::webp_dimensions(&webp_bytes) {
+        let header_dims = super::router::webp_dimensions(&webp_bytes);
+        let need_heavy_pdf_probe = header_dims.is_none_or(|(cw, ch)| target_edge > cw.max(ch));
+        let nat_dims = probe_source_natural_dims(source, need_heavy_pdf_probe);
+        if let Some((cw, ch)) = header_dims {
             let cached_edge = cw.max(ch);
             if target_edge > cached_edge {
                 let source_is_larger = match nat_dims {
@@ -692,8 +719,9 @@ impl DirectResult {
     }
 }
 
-/// 零解码探测源文件真实自然宽高（避免预览缓存命中时将降采样缩略图尺寸误报为 `natural_width/height`）。
-fn probe_source_natural_dims(source: &Path) -> Option<(u32, u32)> {
+/// 零解码探测源文件真实自然宽高（避免预览缓存命中时将降采样缩略图尺寸误报为 `natural_width/height`；
+/// 温缓存常规 2560px 命中 PDF/AI 时跳过最高 16 MB 全文件读取与 `hayro` 解析）。
+fn probe_source_natural_dims(source: &Path, allow_heavy_pdf_probe: bool) -> Option<(u32, u32)> {
     let probe = decode::read_probe(source).ok()?;
     if probe.is_empty() {
         return None;
@@ -724,6 +752,9 @@ fn probe_source_natural_dims(source: &Path) -> Option<(u32, u32)> {
             decode::probe_fast_dimensions(fmt, &head)
         }
         ImageFormat::Pdf | ImageFormat::Ai => {
+            if !allow_heavy_pdf_probe {
+                return None;
+            }
             let len = std::fs::metadata(source).ok()?.len();
             if len > 16 * 1024 * 1024 {
                 return None;

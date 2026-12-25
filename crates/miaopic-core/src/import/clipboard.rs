@@ -10,7 +10,7 @@ use crate::media::cache::content_hash;
 use crate::media::router::ImportMediaAnalysis;
 use crate::media::Router;
 
-use super::bundle::{insert_asset_bundle, AssetBundle, FtsPayload};
+use super::bundle::{insert_asset_bundle, tokenize_optional_fts, AssetBundle, FtsPayload};
 use super::copy::{copy_into_library, copy_into_library_unique, managed_path};
 use super::run::{ensure_images_dir, rel_path_of};
 
@@ -220,6 +220,13 @@ pub fn commit_prepared_clipboard_asset(
 
     let meta = &prep.analysis.meta;
     let ext = meta.format.ext();
+    let (fts_ocr_tok, fts_prompt_tok) = match written.parsed_meta.as_ref() {
+        Some(pm) => (
+            tokenize_optional_fts(&pm.ai.ocr_text),
+            tokenize_optional_fts(&pm.ai.positive_prompt),
+        ),
+        None => (String::new(), String::new()),
+    };
     with_savepoint(conn, "sp_clipboard_import", || {
         insert_asset_bundle(
             conn,
@@ -250,13 +257,15 @@ pub fn commit_prepared_clipboard_asset(
                     file_name: &written.fts_name_tok,
                     note: "",
                     tags: "",
+                    ocr: &fts_ocr_tok,
+                    ai_prompt: &fts_prompt_tok,
                 },
                 ignore_conflict: false,
                 best_effort_extras: false,
             },
         )?;
         if let Some(ref pm) = written.parsed_meta {
-            crate::ingest_meta::persist_parsed_metadata(conn, pm, true)?;
+            crate::ingest_meta::persist_parsed_metadata(conn, pm, false)?;
         }
         Ok(())
     })?;

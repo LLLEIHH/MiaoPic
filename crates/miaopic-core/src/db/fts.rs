@@ -2,6 +2,8 @@
 //!
 //! `assets_fts.rowid` 严格绑定到对应 `assets.rowid`，使单行更新与删除走主键 B-Tree (`O(log N)`)。
 
+use std::collections::{HashMap, HashSet};
+
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::error::MiaoResult;
@@ -186,11 +188,25 @@ pub fn delete_rows(conn: &Connection, asset_ids: &[String]) -> MiaoResult<()> {
     Ok(())
 }
 
-/// 按当前数据库中的 `assets`、`asset_tags` 与 `asset_ai_metadata` 刷新指定素材的 FTS 行。
+/// 按当前数据库中的 `assets`、`asset_tags` 与 `asset_ai_metadata` 刷新指定素材的 FTS 行（自动去重并分块批查）。
 pub fn refresh_for_assets(conn: &Connection, asset_ids: &[String]) -> MiaoResult<()> {
-    for asset_id in asset_ids {
-        let Some((rowid, file_name, note, ocr_text, ai_prompt)): Option<(
+    if asset_ids.is_empty() {
+        return Ok(());
+    }
+
+    let mut seen = HashSet::with_capacity(asset_ids.len());
+    let unique_ids: Vec<&str> = asset_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| seen.insert(*id))
+        .collect();
+
+    // 单资产快路径：单条缓存查询直出
+    if unique_ids.len() == 1 {
+        let asset_id = unique_ids[0];
+        let Some((rowid, file_name, note, tags_text, ocr_text, ai_prompt)): Option<(
             i64,
+            String,
             String,
             String,
             String,
@@ -198,25 +214,23 @@ pub fn refresh_for_assets(conn: &Connection, asset_ids: &[String]) -> MiaoResult
         )> = conn
             .prepare_cached(
                 "SELECT a.rowid, a.file_name, a.note,
+                        COALESCE((SELECT GROUP_CONCAT(t.name, ' ')
+                                  FROM asset_tags at JOIN tags t ON t.id = at.tag_id
+                                  WHERE at.asset_id = a.id), ''),
                         COALESCE(m.ocr_text, ''), COALESCE(m.positive_prompt, '')
                  FROM assets a
                  LEFT JOIN asset_ai_metadata m ON m.asset_id = a.id
                  WHERE a.id = ?1",
             )?
-            .query_row([asset_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .query_row([asset_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })
             .optional()?
         else {
-            continue;
+            return Ok(());
         };
-        let tags_text: String = conn
-            .prepare_cached(
-                "SELECT COALESCE(GROUP_CONCAT(t.name, ' '), '')
-                 FROM asset_tags at JOIN tags t ON t.id = at.tag_id
-                 WHERE at.asset_id = ?1",
-            )?
-            .query_row([asset_id], |r| r.get(0))?;
         delete_by_rowid(conn, rowid)?;
-        insert_new_row_extended(
+        return insert_new_row_extended(
             conn,
             rowid,
             asset_id,
@@ -225,55 +239,62 @@ pub fn refresh_for_assets(conn: &Connection, asset_ids: &[String]) -> MiaoResult
             &tags_text,
             &ocr_text,
             &ai_prompt,
-        )?;
+        );
     }
-    Ok(())
-}
 
-/// 用 `assets` + `asset_tags` + `asset_ai_metadata` 重建整张 FTS 索引（严格对齐 `assets_fts.rowid = assets.rowid`）。
-pub fn rebuild_index(conn: &Connection) -> MiaoResult<usize> {
-    // 先读全量再清空：避免 SELECT 游标未释放时写同一张表
-    let has_ai_meta = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='asset_ai_metadata'",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-        > 0;
-    let rows: Vec<(i64, String, String, String, String, String, String)> = if has_ai_meta {
-        conn.prepare(
-            "SELECT a.rowid, a.id, a.file_name, a.note,
-                    COALESCE((SELECT GROUP_CONCAT(t.name, ' ')
-                              FROM asset_tags at JOIN tags t ON t.id = at.tag_id
-                              WHERE at.asset_id = a.id), ''),
-                    COALESCE(m.ocr_text, ''),
-                    COALESCE(m.positive_prompt, '')
-             FROM assets a
-             LEFT JOIN asset_ai_metadata m ON m.asset_id = a.id",
-        )?
-        .query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?
-    } else {
-        conn.prepare(
-            "SELECT a.rowid, a.id, a.file_name, a.note,
-                    COALESCE((SELECT GROUP_CONCAT(t.name, ' ')
-                              FROM asset_tags at JOIN tags t ON t.id = at.tag_id
-                              WHERE at.asset_id = a.id), '')
-             FROM assets a",
-        )?
-        .query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, String::new(), String::new()))
-        })?
-        .collect::<Result<Vec<_>, _>>()?
-    };
+    // 多资产分块批查：每块仅 2 次 IN 查询 + 批量 DELETE，消除逐行 4 次 SQL 往返
+    for chunk in unique_ids.chunks(SQL_IN_CHUNK) {
+        let ph = in_placeholders(1, chunk.len());
+        let binds: Vec<&dyn rusqlite::ToSql> =
+            chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
 
-    // 用 SAVEPOINT 保证原子性且兼容外层已开启的事务（如迁移 v2/v6/v12）
-    with_savepoint(conn, "fts_rebuild", || {
-        conn.execute("DELETE FROM assets_fts", [])?;
-        for (rowid, id, file_name, note, tags_text, ocr_text, ai_prompt) in &rows {
+        let mut tags_map: HashMap<String, String> = HashMap::new();
+        {
+            let mut tstmt = conn.prepare(&format!(
+                "SELECT at.asset_id, GROUP_CONCAT(t.name, ' ')
+                 FROM asset_tags at
+                 JOIN tags t ON t.id = at.tag_id
+                 WHERE at.asset_id IN ({ph})
+                 GROUP BY at.asset_id"
+            ))?;
+            for row in tstmt.query_map(binds.as_slice(), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default()))
+            })? {
+                let (aid, ttext) = row?;
+                tags_map.insert(aid, ttext);
+            }
+        }
+
+        let mut rows: Vec<(i64, String, String, String, String, String)> =
+            Vec::with_capacity(chunk.len());
+        {
+            let mut astmt = conn.prepare(&format!(
+                "SELECT a.rowid, a.id, a.file_name, a.note,
+                        COALESCE(m.ocr_text, ''), COALESCE(m.positive_prompt, '')
+                 FROM assets a
+                 LEFT JOIN asset_ai_metadata m ON m.asset_id = a.id
+                 WHERE a.id IN ({ph})"
+            ))?;
+            for row in astmt.query_map(binds.as_slice(), |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })? {
+                rows.push(row?);
+            }
+        }
+
+        if rows.is_empty() {
+            continue;
+        }
+        let del_ph = in_placeholders(1, rows.len());
+        let del_binds: Vec<&dyn rusqlite::ToSql> =
+            rows.iter().map(|(rid, ..)| rid as &dyn rusqlite::ToSql).collect();
+        conn.execute(
+            &format!("DELETE FROM assets_fts WHERE rowid IN ({del_ph})"),
+            del_binds.as_slice(),
+        )?;
+
+        for (rowid, id, file_name, note, ocr_text, ai_prompt) in &rows {
+            let tags_text = tags_map.get(id).map(String::as_str).unwrap_or("");
             insert_new_row_extended(
                 conn,
                 *rowid,
@@ -285,7 +306,140 @@ pub fn rebuild_index(conn: &Connection) -> MiaoResult<usize> {
                 ai_prompt,
             )?;
         }
-        Ok(rows.len())
+    }
+    Ok(())
+}
+
+const FTS_REBUILD_CHUNK_SIZE: i64 = 500;
+
+/// 用 `assets` + `asset_tags` + `asset_ai_metadata` 重建整张 FTS 索引（严格对齐 `assets_fts.rowid = assets.rowid`）。
+/// 按 `rowid` 游标分块（每批 500 行）流式读取并写入，避免十万级素材库全量文本一次性常驻内存。
+pub fn rebuild_index(conn: &Connection) -> MiaoResult<usize> {
+    let has_ai_meta = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='asset_ai_metadata'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        > 0;
+
+    // 用 SAVEPOINT 保证原子性且兼容外层已开启的事务（如迁移 v2/v6/v12）
+    with_savepoint(conn, "fts_rebuild", || {
+        conn.execute("DELETE FROM assets_fts", [])?;
+        let mut total = 0usize;
+        let mut last_rowid: Option<i64> = None;
+
+        loop {
+            let batch: Vec<(i64, String, String, String, String, String, String)> =
+                match (has_ai_meta, last_rowid) {
+                    (true, None) => conn
+                        .prepare_cached(
+                            "SELECT a.rowid, a.id, a.file_name, a.note,
+                                    COALESCE((SELECT GROUP_CONCAT(t.name, ' ')
+                                              FROM asset_tags at JOIN tags t ON t.id = at.tag_id
+                                              WHERE at.asset_id = a.id), ''),
+                                    COALESCE(m.ocr_text, ''),
+                                    COALESCE(m.positive_prompt, '')
+                             FROM assets a
+                             LEFT JOIN asset_ai_metadata m ON m.asset_id = a.id
+                             ORDER BY a.rowid ASC
+                             LIMIT ?1",
+                        )?
+                        .query_map([FTS_REBUILD_CHUNK_SIZE], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?,
+                    (true, Some(cursor)) => conn
+                        .prepare_cached(
+                            "SELECT a.rowid, a.id, a.file_name, a.note,
+                                    COALESCE((SELECT GROUP_CONCAT(t.name, ' ')
+                                              FROM asset_tags at JOIN tags t ON t.id = at.tag_id
+                                              WHERE at.asset_id = a.id), ''),
+                                    COALESCE(m.ocr_text, ''),
+                                    COALESCE(m.positive_prompt, '')
+                             FROM assets a
+                             LEFT JOIN asset_ai_metadata m ON m.asset_id = a.id
+                             WHERE a.rowid > ?1
+                             ORDER BY a.rowid ASC
+                             LIMIT ?2",
+                        )?
+                        .query_map(params![cursor, FTS_REBUILD_CHUNK_SIZE], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?,
+                    (false, None) => conn
+                        .prepare_cached(
+                            "SELECT a.rowid, a.id, a.file_name, a.note,
+                                    COALESCE((SELECT GROUP_CONCAT(t.name, ' ')
+                                              FROM asset_tags at JOIN tags t ON t.id = at.tag_id
+                                              WHERE at.asset_id = a.id), '')
+                             FROM assets a
+                             ORDER BY a.rowid ASC
+                             LIMIT ?1",
+                        )?
+                        .query_map([FTS_REBUILD_CHUNK_SIZE], |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                String::new(),
+                                String::new(),
+                            ))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?,
+                    (false, Some(cursor)) => conn
+                        .prepare_cached(
+                            "SELECT a.rowid, a.id, a.file_name, a.note,
+                                    COALESCE((SELECT GROUP_CONCAT(t.name, ' ')
+                                              FROM asset_tags at JOIN tags t ON t.id = at.tag_id
+                                              WHERE at.asset_id = a.id), '')
+                             FROM assets a
+                             WHERE a.rowid > ?1
+                             ORDER BY a.rowid ASC
+                             LIMIT ?2",
+                        )?
+                        .query_map(params![cursor, FTS_REBUILD_CHUNK_SIZE], |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                String::new(),
+                                String::new(),
+                            ))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?,
+                };
+
+            if batch.is_empty() {
+                break;
+            }
+            let batch_len = batch.len();
+            if let Some((max_rid, ..)) = batch.last() {
+                last_rowid = Some(*max_rid);
+            }
+            for (rowid, id, file_name, note, tags_text, ocr_text, ai_prompt) in &batch {
+                insert_new_row_extended(
+                    conn,
+                    *rowid,
+                    id,
+                    file_name,
+                    note,
+                    tags_text,
+                    ocr_text,
+                    ai_prompt,
+                )?;
+            }
+            total += batch_len;
+            if (batch_len as i64) < FTS_REBUILD_CHUNK_SIZE {
+                break;
+            }
+        }
+        Ok(total)
     })
 }
 

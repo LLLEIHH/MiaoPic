@@ -16,6 +16,9 @@ void AiMcpController::setChatSidebarOpen(bool open) {
     if (open) {
         refreshChatSessions();
         refreshSemanticStats();
+    } else if (!m_chatBusy && !m_chatMessages.isEmpty()) {
+        m_chatMessages.clear();
+        emit chatStateChanged();
     }
 }
 
@@ -52,9 +55,9 @@ void AiMcpController::refreshChatSessions() {
                                               .toString();
             }
             emit chatStateChanged();
-            if (!m_activeSessionId.isEmpty()) {
+            if (!m_activeSessionId.isEmpty() && m_chatSidebarOpen) {
                 loadSessionMessages(m_activeSessionId);
-            } else {
+            } else if (!m_chatMessages.isEmpty()) {
                 m_chatMessages.clear();
                 emit chatStateChanged();
             }
@@ -102,7 +105,7 @@ void AiMcpController::loadSessionMessages(const QString& sessionId) {
     dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_chat_list_messages_async,
         [this, sessionId](const FfiCallResult& res) {
-            if (!res.isOk() || m_activeSessionId != sessionId) return;
+            if (!res.isOk() || m_activeSessionId != sessionId || !m_chatSidebarOpen) return;
             const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
             m_chatMessages =
                 JsonUtil::toVariantMapList(obj.value(QStringLiteral("messages")).toArray());
@@ -171,19 +174,27 @@ void AiMcpController::sendChatToSession(const QString& sessionId, const QString&
             m_chatBusy = false;
             m_chatStatusText.clear();
             emit chatBusyChanged();
+            if (!m_chatSidebarOpen) {
+                if (!m_chatMessages.isEmpty()) {
+                    m_chatMessages.clear();
+                    emit chatStateChanged();
+                }
+                return;
+            }
             if (!res.isOk()) {
-                QVariantMap errBubble;
-                errBubble.insert(QStringLiteral("id"), QStringLiteral("err_reply"));
-                errBubble.insert(QStringLiteral("role"), QStringLiteral("assistant"));
-                errBubble.insert(QStringLiteral("content"),
-                                 QStringLiteral("⚠️ 请求失败：%1").arg(res.message));
-                errBubble.insert(QStringLiteral("toolCalls"), QVariantList{});
-                m_chatMessages.append(errBubble);
-                emit chatStateChanged();
+                if (m_activeSessionId == sessionId) {
+                    QVariantMap errBubble;
+                    errBubble.insert(QStringLiteral("id"), QStringLiteral("err_reply"));
+                    errBubble.insert(QStringLiteral("role"), QStringLiteral("assistant"));
+                    errBubble.insert(QStringLiteral("content"),
+                                     QStringLiteral("⚠️ 请求失败：%1").arg(res.message));
+                    errBubble.insert(QStringLiteral("toolCalls"), QVariantList{});
+                    m_chatMessages.append(errBubble);
+                    emit chatStateChanged();
+                }
                 return;
             }
             refreshChatSessions();
-            loadSessionMessages(sessionId);
         },
         dirUtf8.constData(), dbUtf8.constData(), ro, sidUtf8.constData(), txtUtf8.constData(),
         attachImages);

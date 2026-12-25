@@ -6,7 +6,7 @@
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use moxcms::TransformExecutor;
 use rayon::prelude::*;
@@ -17,8 +17,10 @@ use crate::error::{MiaoError, MiaoResult};
 use super::decode::{validate_decode_dims, MAX_DECODE_ALLOC_BYTES};
 pub(super) use super::decode::orient_interleaved;
 use super::format::ImageFormat;
-use super::hdr::math::pack_rgba16f;
-use super::hdr::{resize_linear_f32_to_rgba16f, HdrKind, HdrLinearImage, LinearColorSpace};
+use super::hdr::math::write_f16_rgba;
+use super::hdr::{
+    resize_linear_f32_strips_to_rgba16f, HdrKind, HdrLinearImage, LinearColorSpace,
+};
 use super::psd::{self, PsdMode};
 use super::resize::fit_dimensions;
 use super::router_hdr::check_cancelled_msg;
@@ -73,11 +75,13 @@ fn decode_psd_track_b(
     }
     check_cancelled_msg(cancel, CANCEL_MSG)?;
 
-    let n = validate_decode_dims(meta.width, meta.height, "PSD 轨 B")?;
-    let rgba_f32_bytes = n
-        .checked_mul(std::mem::size_of::<f32>() * 4)
-        .ok_or_else(|| MiaoError::DecodeFailed("PSD 轨 B 浮点缓冲溢出".into()))?;
-    if rgba_f32_bytes > MAX_DECODE_ALLOC_BYTES {
+    let _n = validate_decode_dims(meta.width, meta.height, "PSD 轨 B")?;
+    let (tw, th) = fit_dimensions(meta.width, meta.height, target_edge);
+    let out_f16_bytes = (tw as usize)
+        .checked_mul(th as usize)
+        .and_then(|px| px.checked_mul(std::mem::size_of::<u16>() * 4))
+        .ok_or_else(|| MiaoError::DecodeFailed("PSD 轨 B 输出缓冲溢出".into()))?;
+    if out_f16_bytes > MAX_DECODE_ALLOC_BYTES {
         return Ok(None);
     }
     let Some(planes) = psd::read_planes_streaming(&mut reader, &meta, MAX_DECODE_ALLOC_BYTES)? else {
@@ -87,12 +91,16 @@ fn decode_psd_track_b(
 
     let core = ColorCore::global();
     let rd16 = |p: &[u8], i: usize| u16::from_be_bytes([p[i * 2], p[i * 2 + 1]]);
-    let (rgba_f32, label) = match (meta.mode, meta.depth) {
+    let (rgba16f, label) = match (meta.mode, meta.depth) {
         (PsdMode::Cmyk, 8) => {
             let t = core.resolve_cmyk_to_linear_p3_f32(meta.embedded_icc.as_deref()).map_err(MiaoError::DecodeFailed)?;
-            let rgba = transform_4ch_to_linear_p3(
+            let buf = transform_4ch_to_linear_p3_rgba16f(
                 &*t,
-                n,
+                meta.width,
+                meta.height,
+                tw,
+                th,
+                meta.has_alpha,
                 |i| [
                     f32::from(!planes[0][i]) / 255.0,
                     f32::from(!planes[1][i]) / 255.0,
@@ -101,13 +109,17 @@ fn decode_psd_track_b(
                 ],
                 |i| if meta.has_alpha { f32::from(planes[4][i]) / 255.0 } else { 1.0 },
             )?;
-            (rgba, cmyk_profile_label(meta.embedded_icc.as_deref(), 8))
+            (buf, cmyk_profile_label(meta.embedded_icc.as_deref(), 8))
         }
         (PsdMode::Cmyk, 16) => {
             let t = core.resolve_cmyk_to_linear_p3_f32(meta.embedded_icc.as_deref()).map_err(MiaoError::DecodeFailed)?;
-            let rgba = transform_4ch_to_linear_p3(
+            let buf = transform_4ch_to_linear_p3_rgba16f(
                 &*t,
-                n,
+                meta.width,
+                meta.height,
+                tw,
+                th,
+                meta.has_alpha,
                 |i| [
                     f32::from(!rd16(&planes[0], i)) / 65535.0,
                     f32::from(!rd16(&planes[1], i)) / 65535.0,
@@ -116,13 +128,17 @@ fn decode_psd_track_b(
                 ],
                 |i| if meta.has_alpha { f32::from(rd16(&planes[4], i)) / 65535.0 } else { 1.0 },
             )?;
-            (rgba, cmyk_profile_label(meta.embedded_icc.as_deref(), 16))
+            (buf, cmyk_profile_label(meta.embedded_icc.as_deref(), 16))
         }
         (PsdMode::Rgb, 16) => {
             let (t, name) = core.build_rgb_to_linear_p3_f32(meta.embedded_icc.as_deref()).map_err(MiaoError::DecodeFailed)?;
-            let rgba = transform_3ch_to_linear_p3(
+            let buf = transform_3ch_to_linear_p3_rgba16f(
                 &*t,
-                n,
+                meta.width,
+                meta.height,
+                tw,
+                th,
+                meta.has_alpha,
                 |i| [
                     f32::from(rd16(&planes[0], i)) / 65535.0,
                     f32::from(rd16(&planes[1], i)) / 65535.0,
@@ -130,13 +146,17 @@ fn decode_psd_track_b(
                 ],
                 |i| if meta.has_alpha { f32::from(rd16(&planes[3], i)) / 65535.0 } else { 1.0 },
             )?;
-            (rgba, format!("{name} (16-bit)"))
+            (buf, format!("{name} (16-bit)"))
         }
         (PsdMode::Rgb, 8) => {
             let (t, name) = core.build_rgb_to_linear_p3_f32(meta.embedded_icc.as_deref()).map_err(MiaoError::DecodeFailed)?;
-            let rgba = transform_3ch_to_linear_p3(
+            let buf = transform_3ch_to_linear_p3_rgba16f(
                 &*t,
-                n,
+                meta.width,
+                meta.height,
+                tw,
+                th,
+                meta.has_alpha,
                 |i| [
                     f32::from(planes[0][i]) / 255.0,
                     f32::from(planes[1][i]) / 255.0,
@@ -144,14 +164,20 @@ fn decode_psd_track_b(
                 ],
                 |i| if meta.has_alpha { f32::from(planes[3][i]) / 255.0 } else { 1.0 },
             )?;
-            (rgba, name)
+            (buf, name)
         }
         _ => return Ok(None),
     };
+    drop(planes);
 
     check_cancelled_msg(cancel, CANCEL_MSG)?;
-    finish_linear_p3(rgba_f32, meta.width, meta.height, meta.has_alpha, meta.depth as u8, label, target_edge)
-        .map(Some)
+    Ok(Some(finish_linear_p3_rgba16f(
+        rgba16f,
+        tw,
+        th,
+        meta.depth as u8,
+        label,
+    )))
 }
 
 pub(super) fn cmyk_profile_label(embedded: Option<&[u8]>, bit_depth: u8) -> String {
@@ -165,22 +191,68 @@ pub(super) fn cmyk_profile_label(embedded: Option<&[u8]>, bit_depth: u8) -> Stri
     }
 }
 
-pub(super) fn transform_3ch_to_linear_p3(
+/// 条带流式 `3ch RGB → Linear Display P3 RGBA16F`：
+/// - 需要缩放时直接通过 `resize_linear_f32_strips_to_rgba16f` 按 `<= 4 MiB` 条带边转换边预乘 Lanczos3 缩放直出 `RGBA16F`；
+/// - 无需缩放时按块直出 `RGBA16F`，彻底消除 512 MiB–1 GiB 全尺寸 `Vec<f32>` 峰值分配。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn transform_3ch_to_linear_p3_rgba16f(
     transform: &(dyn TransformExecutor<f32> + Send + Sync),
-    n: usize,
+    w: u32,
+    h: u32,
+    tw: u32,
+    th: u32,
+    has_alpha: bool,
     read_rgb: impl Fn(usize) -> [f32; 3] + Sync,
     read_alpha: impl Fn(usize) -> f32 + Sync,
-) -> MiaoResult<Vec<f32>> {
-    let f32_bytes = n
-        .checked_mul(std::mem::size_of::<f32>() * 4)
-        .ok_or_else(|| MiaoError::DecodeFailed("轨 B RGB 浮点缓冲长度溢出".into()))?;
-    if f32_bytes > MAX_DECODE_ALLOC_BYTES {
+) -> MiaoResult<Vec<u16>> {
+    let (w_u, h_u) = (w as usize, h as usize);
+    let n = w_u
+        .checked_mul(h_u)
+        .ok_or_else(|| MiaoError::DecodeFailed("轨 B RGB 像素计数溢出".into()))?;
+    if tw != w || th != h {
+        let had_err = AtomicBool::new(false);
+        let out = resize_linear_f32_strips_to_rgba16f(w, h, tw, th, has_alpha, |y, dst_row| {
+            let row_start = y * w_u;
+            let mut src_buf = Vec::with_capacity(w_u * 3);
+            for x in 0..w_u {
+                src_buf.extend_from_slice(&read_rgb(row_start + x));
+            }
+            let mut rgb_buf = vec![0.0f32; w_u * 3];
+            if transform.transform(&src_buf, &mut rgb_buf).is_err() {
+                had_err.store(true, Ordering::Relaxed);
+                return;
+            }
+            for (x, (px, rgb)) in dst_row.chunks_exact_mut(4).zip(rgb_buf.chunks_exact(3)).enumerate() {
+                if has_alpha {
+                    let a = read_alpha(row_start + x).clamp(0.0, 1.0);
+                    px[0] = rgb[0] * a;
+                    px[1] = rgb[1] * a;
+                    px[2] = rgb[2] * a;
+                    px[3] = a;
+                } else {
+                    px[0] = rgb[0];
+                    px[1] = rgb[1];
+                    px[2] = rgb[2];
+                    px[3] = 1.0;
+                }
+            }
+        })?;
+        if had_err.load(Ordering::Relaxed) {
+            return Err(MiaoError::DecodeFailed("轨 B RGB→Linear P3 条带变换失败".into()));
+        }
+        return Ok(out);
+    }
+
+    let out_bytes = n
+        .checked_mul(std::mem::size_of::<u16>() * 4)
+        .ok_or_else(|| MiaoError::DecodeFailed("轨 B RGB RGBA16F 缓冲长度溢出".into()))?;
+    if out_bytes > MAX_DECODE_ALLOC_BYTES {
         return Err(MiaoError::DecodeFailed(format!(
-            "轨 B RGB 浮点缓冲超限：{f32_bytes} > {MAX_DECODE_ALLOC_BYTES}"
+            "轨 B RGB RGBA16F 缓冲超限：{out_bytes} > {MAX_DECODE_ALLOC_BYTES}"
         )));
     }
-    let mut out = vec![0.0f32; n * 4];
-    let run = |start: usize, dst: &mut [f32], src_buf: &mut Vec<f32>, rgb_buf: &mut Vec<f32>| -> MiaoResult<()> {
+    let mut out = vec![0u16; n * 4];
+    let run = |start: usize, dst: &mut [u16], src_buf: &mut Vec<f32>, rgb_buf: &mut Vec<f32>| -> MiaoResult<()> {
         let cnt = dst.len() / 4;
         src_buf.clear();
         src_buf.reserve(cnt * 3);
@@ -192,10 +264,8 @@ pub(super) fn transform_3ch_to_linear_p3(
             .transform(src_buf, rgb_buf)
             .map_err(|e| MiaoError::DecodeFailed(format!("轨 B RGB→Linear P3 变换失败: {e:?}")))?;
         for (i, (px, rgb)) in dst.chunks_exact_mut(4).zip(rgb_buf.chunks_exact(3)).enumerate() {
-            px[0] = rgb[0];
-            px[1] = rgb[1];
-            px[2] = rgb[2];
-            px[3] = read_alpha(start + i);
+            let a = if has_alpha { read_alpha(start + i) } else { 1.0 };
+            write_f16_rgba(px, [rgb[0], rgb[1], rgb[2]], a);
         }
         Ok(())
     };
@@ -211,22 +281,66 @@ pub(super) fn transform_3ch_to_linear_p3(
     Ok(out)
 }
 
-pub(super) fn transform_4ch_to_linear_p3(
+/// 条带流式 `4ch CMYK → Linear Display P3 RGBA16F`（消除全尺寸 `Vec<f32>` 峰值分配）。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn transform_4ch_to_linear_p3_rgba16f(
     transform: &(dyn TransformExecutor<f32> + Send + Sync),
-    n: usize,
+    w: u32,
+    h: u32,
+    tw: u32,
+    th: u32,
+    has_alpha: bool,
     read_cmyk: impl Fn(usize) -> [f32; 4] + Sync,
     read_alpha: impl Fn(usize) -> f32 + Sync,
-) -> MiaoResult<Vec<f32>> {
-    let f32_bytes = n
-        .checked_mul(std::mem::size_of::<f32>() * 4)
-        .ok_or_else(|| MiaoError::DecodeFailed("轨 B CMYK 浮点缓冲长度溢出".into()))?;
-    if f32_bytes > MAX_DECODE_ALLOC_BYTES {
+) -> MiaoResult<Vec<u16>> {
+    let (w_u, h_u) = (w as usize, h as usize);
+    let n = w_u
+        .checked_mul(h_u)
+        .ok_or_else(|| MiaoError::DecodeFailed("轨 B CMYK 像素计数溢出".into()))?;
+    if tw != w || th != h {
+        let had_err = AtomicBool::new(false);
+        let out = resize_linear_f32_strips_to_rgba16f(w, h, tw, th, has_alpha, |y, dst_row| {
+            let row_start = y * w_u;
+            let mut src_buf = Vec::with_capacity(w_u * 4);
+            for x in 0..w_u {
+                src_buf.extend_from_slice(&read_cmyk(row_start + x));
+            }
+            let mut rgb_buf = vec![0.0f32; w_u * 3];
+            if transform.transform(&src_buf, &mut rgb_buf).is_err() {
+                had_err.store(true, Ordering::Relaxed);
+                return;
+            }
+            for (x, (px, rgb)) in dst_row.chunks_exact_mut(4).zip(rgb_buf.chunks_exact(3)).enumerate() {
+                if has_alpha {
+                    let a = read_alpha(row_start + x).clamp(0.0, 1.0);
+                    px[0] = rgb[0] * a;
+                    px[1] = rgb[1] * a;
+                    px[2] = rgb[2] * a;
+                    px[3] = a;
+                } else {
+                    px[0] = rgb[0];
+                    px[1] = rgb[1];
+                    px[2] = rgb[2];
+                    px[3] = 1.0;
+                }
+            }
+        })?;
+        if had_err.load(Ordering::Relaxed) {
+            return Err(MiaoError::DecodeFailed("轨 B CMYK→Linear P3 条带变换失败".into()));
+        }
+        return Ok(out);
+    }
+
+    let out_bytes = n
+        .checked_mul(std::mem::size_of::<u16>() * 4)
+        .ok_or_else(|| MiaoError::DecodeFailed("轨 B CMYK RGBA16F 缓冲长度溢出".into()))?;
+    if out_bytes > MAX_DECODE_ALLOC_BYTES {
         return Err(MiaoError::DecodeFailed(format!(
-            "轨 B CMYK 浮点缓冲超限：{f32_bytes} > {MAX_DECODE_ALLOC_BYTES}"
+            "轨 B CMYK RGBA16F 缓冲超限：{out_bytes} > {MAX_DECODE_ALLOC_BYTES}"
         )));
     }
-    let mut out = vec![0.0f32; n * 4];
-    let run = |start: usize, dst: &mut [f32], src_buf: &mut Vec<f32>, rgb_buf: &mut Vec<f32>| -> MiaoResult<()> {
+    let mut out = vec![0u16; n * 4];
+    let run = |start: usize, dst: &mut [u16], src_buf: &mut Vec<f32>, rgb_buf: &mut Vec<f32>| -> MiaoResult<()> {
         let cnt = dst.len() / 4;
         src_buf.clear();
         src_buf.reserve(cnt * 4);
@@ -238,10 +352,8 @@ pub(super) fn transform_4ch_to_linear_p3(
             .transform(src_buf, rgb_buf)
             .map_err(|e| MiaoError::DecodeFailed(format!("轨 B CMYK→Linear P3 变换失败: {e:?}")))?;
         for (i, (px, rgb)) in dst.chunks_exact_mut(4).zip(rgb_buf.chunks_exact(3)).enumerate() {
-            px[0] = rgb[0];
-            px[1] = rgb[1];
-            px[2] = rgb[2];
-            px[3] = read_alpha(start + i);
+            let a = if has_alpha { read_alpha(start + i) } else { 1.0 };
+            write_f16_rgba(px, [rgb[0], rgb[1], rgb[2]], a);
         }
         Ok(())
     };
@@ -257,40 +369,21 @@ pub(super) fn transform_4ch_to_linear_p3(
     Ok(out)
 }
 
-/// 轨 B 线性光缩放与 `RGBA16F` 打包（带透明通道时严格执行 预乘 → SIMD `F32x4` 线性光缩放 → 单遍反预乘直出 `RGBA16F`，
-/// 缩放完成后立刻释放全尺寸 `rgba_f32` 且消除中间 `out_f32` 拷贝）。
-pub(super) fn finish_linear_p3(
-    mut rgba_f32: Vec<f32>,
-    w: u32,
-    h: u32,
-    has_alpha: bool,
+pub(super) fn finish_linear_p3_rgba16f(
+    rgba16f: Vec<u16>,
+    width: u32,
+    height: u32,
     bit_depth: u8,
     profile_label: String,
-    target_edge: u32,
-) -> MiaoResult<HdrLinearImage> {
-    let (tw, th) = fit_dimensions(w, h, target_edge);
-    let rgba16f = if tw == w && th == h {
-        pack_rgba16f(&rgba_f32)
-    } else {
-        if has_alpha {
-            for px in rgba_f32.chunks_exact_mut(4) {
-                let a = px[3].clamp(0.0, 1.0);
-                px[0] *= a;
-                px[1] *= a;
-                px[2] *= a;
-            }
-        }
-        resize_linear_f32_to_rgba16f(rgba_f32, w, h, tw, th, has_alpha)?
-    };
-
-    Ok(HdrLinearImage {
-        width: tw,
-        height: th,
+) -> HdrLinearImage {
+    HdrLinearImage {
+        width,
+        height,
         kind: HdrKind::None,
         color_space: LinearColorSpace::LinearDisplayP3,
         rgba16f,
         bit_depth,
         max_nits: 203.0,
         profile_label,
-    })
+    }
 }

@@ -19,6 +19,7 @@
 #include "miaopic_ffi.h"
 #include "providers/MediaImageProvider.h"
 #include "providers/MediaRegistry.h"
+#include "rendering/SGGrayscaleTextureMaterial.h"
 
 namespace miaopic {
 
@@ -150,19 +151,46 @@ QImage takeAnimFrameZeroCopy(MiaoFfiAnimFrameResult& res) {
                               res.premultiplied);
 }
 
-class AnimTextureNode final : public QSGSimpleTextureNode {
+class AnimRhiQuadNode final : public SGGrayscaleQuadNode {
 public:
-    AnimTextureNode() {
-        setOwnsTexture(false);
-        setFiltering(QSGTexture::Linear);
-    }
-    ~AnimTextureNode() override {
-        setTexture(nullptr);
+    AnimRhiQuadNode() { setFlag(QSGNode::OwnedByParent, false); }
+    ~AnimRhiQuadNode() override {
         if (rhiTex) rhiTex->releaseRhiResources();
     }
     std::shared_ptr<ReusableAnimRhiTexture> rhiTex;
+    uint64_t gen = 0;
+};
+
+class AnimFallbackTextureNode final : public QSGSimpleTextureNode {
+public:
+    AnimFallbackTextureNode() {
+        setFlag(QSGNode::OwnedByParent, false);
+        setOwnsTexture(false);
+        setFiltering(QSGTexture::Linear);
+    }
+    ~AnimFallbackTextureNode() override { setTexture(nullptr); }
     std::unique_ptr<QSGTexture> fallbackTex;
     uint64_t gen = 0;
+    bool grayscale = false;
+};
+
+class AnimRootNode final : public QSGNode {
+public:
+    ~AnimRootNode() override { clearChildren(); }
+
+    void clearChildren() {
+        if (rhiNode) {
+            removeChildNode(rhiNode.get());
+            rhiNode.reset();
+        }
+        if (fallbackNode) {
+            removeChildNode(fallbackNode.get());
+            fallbackNode.reset();
+        }
+    }
+
+    std::unique_ptr<AnimRhiQuadNode> rhiNode;
+    std::unique_ptr<AnimFallbackTextureNode> fallbackNode;
 };
 
 }  // namespace
@@ -236,7 +264,6 @@ void AnimatedImageItem::setMaxEdge(int edge) {
 void AnimatedImageItem::setGrayscale(bool grayscale) {
     if (m_grayscale == grayscale) return;
     m_grayscale = grayscale;
-    ++m_textureGen;
     emit renderParamsChanged();
     update();
 }
@@ -500,9 +527,18 @@ QSGNode* AnimatedImageItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeDat
         delete oldNode;
         return nullptr;
     }
-    auto* node = oldNode ? static_cast<AnimTextureNode*>(oldNode) : new AnimTextureNode();
+    auto* root = oldNode ? static_cast<AnimRootNode*>(oldNode) : new AnimRootNode();
+    const QRectF bounds(0.0, 0.0, width(), height());
     if (win->rhi() != nullptr) {
-        node->fallbackTex.reset();
+        if (root->fallbackNode) {
+            root->removeChildNode(root->fallbackNode.get());
+            root->fallbackNode.reset();
+        }
+        if (!root->rhiNode) {
+            root->rhiNode = std::make_unique<AnimRhiQuadNode>();
+            root->appendChildNode(root->rhiNode.get());
+        }
+        auto* node = root->rhiNode.get();
         const bool createdTex = !node->rhiTex;
         if (createdTex) {
             node->rhiTex = std::make_shared<ReusableAnimRhiTexture>();
@@ -510,11 +546,9 @@ QSGNode* AnimatedImageItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeDat
         m_liveRhiTex = node->rhiTex;
         const bool frameUpdated = createdTex || (node->gen != m_textureGen);
         if (frameUpdated) {
-            const QImage grayImg = m_grayscale ? toGrayscaleRgba8(m_currentImage) : QImage();
-            const QImage& uploadImg = m_grayscale ? grayImg : m_currentImage;
             const QSize prevSize = node->rhiTex->textureSize();
-            const bool willResize = !prevSize.isEmpty() && prevSize != uploadImg.size();
-            node->rhiTex->setFrameImage(uploadImg, m_textureGen);
+            const bool willResize = !prevSize.isEmpty() && prevSize != m_currentImage.size();
+            node->rhiTex->setFrameImage(m_currentImage, m_textureGen);
             node->gen = m_textureGen;
             if (willResize) {
                 std::weak_ptr<ReusableAnimRhiTexture> weakTex = node->rhiTex;
@@ -525,39 +559,42 @@ QSGNode* AnimatedImageItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeDat
                     QQuickWindow::AfterRenderingStage);
             }
         }
-        node->setTexture(node->rhiTex.get());
-        if (frameUpdated) {
-            // QSGSimpleTextureNode::setTexture 对同指针会早退，显式标脏以触发原地 uploadTexture
-            node->markDirty(QSGNode::DirtyMaterial);
-        }
+        node->setQuadRect(bounds);
+        // 新帧到达时对同纹理指针强制标脏 DirtyMaterial 以触发原地 uploadTexture；
+        // 仅切换灰度时零纹理上传、零 CPU 拷贝，仅更新片元着色器 uniform
+        node->syncMaterial(node->rhiTex.get(), m_grayscale, frameUpdated);
     } else {
-        // 软件/无 RHI 渲染后端回退路径
-        if (node->rhiTex) {
-            node->rhiTex->releaseRhiResources();
-            node->rhiTex.reset();
+        // 软件/无 RHI 渲染后端保留 CPU 灰度回退路径
+        if (root->rhiNode) {
+            root->removeChildNode(root->rhiNode.get());
+            root->rhiNode.reset();
         }
-        if (!node->fallbackTex || node->gen != m_textureGen) {
+        if (!root->fallbackNode) {
+            root->fallbackNode = std::make_unique<AnimFallbackTextureNode>();
+            root->appendChildNode(root->fallbackNode.get());
+        }
+        auto* node = root->fallbackNode.get();
+        if (!node->fallbackTex || node->gen != m_textureGen || node->grayscale != m_grayscale) {
             const QImage grayImg = m_grayscale ? toGrayscaleRgba8(m_currentImage) : QImage();
             const QImage& uploadImg = m_grayscale ? grayImg : m_currentImage;
             std::unique_ptr<QSGTexture> nextTex(win->createTextureFromImage(uploadImg));
             if (!nextTex) {
-                node->setTexture(nullptr);
-                delete node;
+                delete root;
                 return nullptr;
             }
             node->setTexture(nextTex.get());
             node->fallbackTex = std::move(nextTex);
             node->gen = m_textureGen;
+            node->grayscale = m_grayscale;
         }
         if (!node->fallbackTex) {
-            node->setTexture(nullptr);
-            delete node;
+            delete root;
             return nullptr;
         }
         node->setTexture(node->fallbackTex.get());
+        node->setRect(bounds);
     }
-    node->setRect(QRectF(0.0, 0.0, width(), height()));
-    return node;
+    return root;
 }
 
 }  // namespace miaopic

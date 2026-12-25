@@ -22,6 +22,7 @@ BoardController::BoardController(QObject* parent)
     m_dirtyFlushTimer.setInterval(300);
     connect(&m_dirtyFlushTimer, &QTimer::timeout, this, &BoardController::flushDirtyPatch);
     connect(this, &BoardController::nodesChanged, this, &BoardController::activeTextStyleChanged);
+    connect(this, &BoardController::selectionChanged, this, &BoardController::syncSelectionToModel);
     connect(this, &BoardController::selectionChanged, this, &BoardController::activeTextStyleChanged);
     connect(this, &BoardController::nodesChanged, this, &BoardController::activeImageStateChanged);
     connect(this, &BoardController::selectionChanged, this, &BoardController::activeImageStateChanged);
@@ -210,11 +211,18 @@ void BoardController::openBoard(const QString& boardId) {
 
 void BoardController::resetSessionTracking() {
     m_selectedIds.clear();
+    m_selectedIdSet.clear();
+    m_nodesModel.setSelectedNodeIds(m_selectedIdSet);
     m_dirty.clear();
     m_transformBefore.clear();
     m_styleBefore.clear();
     m_undoStack.clear();
     m_redoStack.clear();
+}
+
+void BoardController::syncSelectionToModel() {
+    m_selectedIdSet = QSet<QString>(m_selectedIds.cbegin(), m_selectedIds.cend());
+    m_nodesModel.setSelectedNodeIds(m_selectedIdSet);
 }
 
 void BoardController::closeBoard() {
@@ -308,6 +316,7 @@ BoardNodeModelRow BoardController::makeModelRow(const BoardNodeItemData& n) cons
         n.assetFileName,
         n.assetOffline,
         isMissing,
+        m_selectedIdSet.contains(n.id),
     };
 }
 
@@ -320,6 +329,8 @@ void BoardController::rebuildNodesVariant() {
                   return a.zIndex != b.zIndex ? a.zIndex < b.zIndex : a.id < b.id;
               });
     rebuildNodeIndex();
+    m_selectedIdSet = QSet<QString>(m_selectedIds.cbegin(), m_selectedIds.cend());
+    m_nodesModel.setSelectedNodeIds(m_selectedIdSet);
 
     QVector<BoardNodeModelRow> rows;
     rows.reserve(static_cast<qsizetype>(m_nodes.size()));
@@ -338,7 +349,7 @@ void BoardController::patchNodesGeometryInPlace(const QVector<int>& rows) {
         const BoardNodeItemData& n = m_nodes[static_cast<size_t>(row)];
         const QPointF wpos = computeWorldPos(n.id);
         m_nodesModel.updateRowGeometry(row, n.x, n.y, wpos.x(), wpos.y(), n.width, n.height);
-        if (m_selectedIds.contains(n.id)) {
+        if (m_selectedIdSet.contains(n.id)) {
             if (n.nodeType == QStringLiteral("text")) {
                 affectsSelectedText = true;
             } else if (n.nodeType == QStringLiteral("image")) {
@@ -398,15 +409,37 @@ void BoardController::registerNodeAssets() {
 QPointF BoardController::computeWorldPos(const QString& nodeId) const {
     double wx = 0.0;
     double wy = 0.0;
-    QSet<QString> visited;
-    for (QString cur = nodeId; !cur.isEmpty() && !visited.contains(cur);) {
-        visited.insert(cur);
-        const int idx = findNodeIndex(cur);
-        if (idx < 0) break;
+    constexpr int kStackLimit = 16;
+    int visitedStack[kStackLimit];
+    int visitedCount = 0;
+    QSet<int> visitedOverflow;
+
+    int idx = findNodeIndex(nodeId);
+    while (idx >= 0) {
+        bool seen = false;
+        if (visitedCount < kStackLimit) {
+            for (int i = 0; i < visitedCount; ++i) {
+                if (visitedStack[i] == idx) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) visitedStack[visitedCount++] = idx;
+        } else {
+            if (visitedOverflow.isEmpty()) {
+                for (int i = 0; i < visitedCount; ++i) visitedOverflow.insert(visitedStack[i]);
+            }
+            if (visitedOverflow.contains(idx)) {
+                seen = true;
+            } else {
+                visitedOverflow.insert(idx);
+            }
+        }
+        if (seen) break;
         const BoardNodeItemData& n = m_nodes[static_cast<size_t>(idx)];
         wx += n.x;
         wy += n.y;
-        cur = n.parentId;
+        idx = n.parentId.isEmpty() ? -1 : findNodeIndex(n.parentId);
     }
     return QPointF(wx, wy);
 }

@@ -746,3 +746,88 @@ fn snapshot_checkpoint_v2_preserves_real_hlc_lww_and_tombstones_across_three_dev
     .unwrap();
     assert!(rep_d.applied_ops >= 2, "v1 旧格式检查点必须保持完全向后兼容");
 }
+
+#[test]
+fn sync_device_cursors_filters_pulled_segments_and_falls_back_for_new_device() {
+    use crate::sync::hlc::{system_now_ms, HlcTimestamp};
+    use crate::sync::oplog::{encode_jsonl, oplog_segment_key, AssetFieldValue, OpEntry, OpKind};
+
+    let tmp = TempDir::new().unwrap();
+    let nas_dir = tmp.path().join("nas_cursor");
+    let dev_a_dir = tmp.path().join("dev_a");
+    let dev_b_dir = tmp.path().join("dev_b");
+    let cache_dir = tmp.path().join("cache");
+    for d in [&nas_dir, &dev_a_dir, &dev_b_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    write_png(&nas_dir.join("cat/a.png"), 32, 32, [120, 180, 90, 255]);
+
+    let sess_a = LibrarySession::open(OpenOptions::new(&dev_a_dir)).unwrap();
+    let db_a = sess_a.db_path().to_path_buf();
+    let _ = init_nas_shared_library(&db_a, &nas_dir, Some("游标测试库")).unwrap();
+    sess_a.close().unwrap();
+
+    let sess_b = LibrarySession::open(OpenOptions::new(&dev_b_dir)).unwrap();
+    let db_b = sess_b.db_path().to_path_buf();
+    let _ = init_nas_shared_library(&db_b, &nas_dir, Some("游标测试库")).unwrap();
+    sess_b.close().unwrap();
+
+    let backend = FsSyncBackend::new(nas_dir.join(".miaopic-sync")).unwrap();
+    // A 扫盘并推送 -> 自身 sync_device_cursors 必须记录 dev-a 游标
+    sync_now_with_policy(&db_a, &cache_dir, &backend, "dev-a", false, SyncScanPolicy::WithDiskScan).unwrap();
+    // B 拉取 -> B 的 sync_device_cursors 必须记录 dev-a 游标
+    let rep_b1 = sync_now_with_policy(&db_b, &cache_dir, &backend, "dev-b", false, SyncScanPolicy::MetadataOnly).unwrap();
+    assert_eq!(rep_b1.pulled_segments, 1);
+
+    let (aid, cur_a_on_b): (String, String) = {
+        let sess = LibrarySession::open(OpenOptions::new(&dev_b_dir)).unwrap();
+        let conn = sess.db().conn();
+        let aid: String = conn.query_row("SELECT id FROM assets LIMIT 1", [], |r| r.get(0)).unwrap();
+        let cur: String = conn
+            .query_row(
+                "SELECT last_segment_key FROM sync_device_cursors WHERE device_id = 'dev-a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (aid, cur)
+    };
+    assert!(cur_a_on_b.starts_with("oplogs/dev-a/"));
+
+    // 1) 在远端写入早于已知游标的 dev-a 分片：游标过滤必须跳过而不重拉
+    let old_seg = oplog_segment_key("dev-a", 1_000, 1);
+    let old_op = OpEntry {
+        op_id: "op_old_below_cursor".into(),
+        hlc: HlcTimestamp::new(system_now_ms(), 1, "dev-a").to_canonical(),
+        device_id: "dev-a".into(),
+        kind: OpKind::AssetSetField { asset_id: aid.clone(), change: AssetFieldValue::Rating(1) },
+    };
+    backend.put_atomic(&old_seg, &encode_jsonl(&[old_op]).unwrap()).unwrap();
+
+    // 2) 在远端写入全新设备 dev-c（无游标记录）的分片：必须安全回退并正常拉取
+    let c_seg = oplog_segment_key("dev-c", system_now_ms(), 1);
+    let c_op = OpEntry {
+        op_id: "op_new_device_c".into(),
+        hlc: HlcTimestamp::new(system_now_ms() + 1, 1, "dev-c").to_canonical(),
+        device_id: "dev-c".into(),
+        kind: OpKind::AssetSetField { asset_id: aid.clone(), change: AssetFieldValue::Rating(5) },
+    };
+    backend.put_atomic(&c_seg, &encode_jsonl(&[c_op]).unwrap()).unwrap();
+
+    let rep_b2 = sync_now_with_policy(&db_b, &cache_dir, &backend, "dev-b", false, SyncScanPolicy::MetadataOnly).unwrap();
+    assert_eq!(rep_b2.pulled_segments, 1, "应跳过 <= cursor 的 dev-a 历史分片并拉取无游标新设备 dev-c 分片");
+
+    let sess_b_end = LibrarySession::open(OpenOptions::new(&dev_b_dir)).unwrap();
+    let rating: i64 = sess_b_end
+        .db()
+        .conn()
+        .query_row("SELECT rating FROM assets WHERE id = ?1", [&aid], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rating, 5);
+    sess_b_end.close().unwrap();
+
+    // 验证 pool::evict 清理同步运行时缓存且不破坏后续同步
+    crate::db::pool::evict(&db_b);
+    let rep_b3 = sync_now_with_policy(&db_b, &cache_dir, &backend, "dev-b", false, SyncScanPolicy::MetadataOnly).unwrap();
+    assert_eq!(rep_b3.pulled_segments, 0);
+}

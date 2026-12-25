@@ -356,6 +356,7 @@ Item {
         objectName: "boardToolbar"
         visible: BoardController.boardOpen
         backdropSource: boardBackdropLayer
+        throttleActive: boardView.viewportMoving
         anchors.top: parent.top
         anchors.topMargin: boardView.topHudOffset
         anchors.horizontalCenter: parent.horizontalCenter

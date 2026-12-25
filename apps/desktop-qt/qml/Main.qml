@@ -411,6 +411,7 @@ Window {
                                 id: galleryView
                                 objectName: "galleryView"
                                 galleryPaused: lightbox.open || modalsHost.compareOpen
+                                detailLoadActive: AppShellController.inspectorOpen || lightbox.open
                                 transitionFrozen: canvasArea.hudScrollThrottled
                                 inspectorTransitionProgress: canvasArea.inspectorTransitionProgress
                                 onSelectedCountChanged: if (selectedCount > 0) root.lastFocusScope = "gallery"
@@ -647,7 +648,12 @@ Window {
                     backdropFrozen: canvasArea.hudBackdropFrozen
                     selectedCount: galleryView.selectedCount
                     selectedAssetIds: galleryView.selectedAssetIds
-                    currentRating: (OrganizeController.activeDetail && OrganizeController.activeDetail.rating !== undefined) ? Number(OrganizeController.activeDetail.rating) : 0
+                    currentRating: (OrganizeController.activeDetail && OrganizeController.activeDetail.id
+                        && galleryView.selectedAssetIds.length === 1
+                        && String(OrganizeController.activeDetail.id) === String(galleryView.selectedAssetIds[0])
+                        && OrganizeController.activeDetail.rating !== undefined)
+                        ? Number(OrganizeController.activeDetail.rating)
+                        : galleryView.selectedCardRating
                     onRequestOpenLightbox: root.openLightboxAtSelection()
                 }
 
@@ -700,6 +706,7 @@ Window {
                             open: aiChatSidebarLoader.shouldShow
                             backdropSource: stageBackdrop
                             throttleActive: canvasArea.hudScrollThrottled
+                            backdropFrozen: canvasArea.hudBackdropFrozen
                             selectedAssetIds: galleryView.selectedAssetIds
                             onRequestOpenAiSettings: modalsHost.openPreferences("ai")
                         }
@@ -833,6 +840,7 @@ Window {
                     open: omniHintLoader.shouldShow
                     backdropSource: stageBackdrop
                     scrollThrottled: canvasArea.hudScrollThrottled
+                    backdropFrozen: canvasArea.hudBackdropFrozen
                     width: parent.width
                     pendingText: topSearchHud.omniPendingText
                     fullQuery: topSearchHud.omniFullQuery

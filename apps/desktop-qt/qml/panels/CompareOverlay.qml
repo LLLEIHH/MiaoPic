@@ -252,6 +252,10 @@ Item {
                         readonly property real effZoom: cmpRoot.linkZoom ? cmpRoot.syncZoom : pane.localZoom
                         readonly property real effPanX: cmpRoot.linkZoom ? cmpRoot.syncPanX : pane.localPanX
                         readonly property real effPanY: cmpRoot.linkZoom ? cmpRoot.syncPanY : pane.localPanY
+                        // 粗粒度单调升档：3~4 栏未缩放默认 1280px（约降 75% 显存），2 栏或缩放 >1.05x 单调锁定 2560px（命中 96MB 预览缓存零闪烁）
+                        property bool upgradedToFull: cmpRoot.assetIds.length <= 2
+                        readonly property int targetSourceEdge: (pane.upgradedToFull || pane.effZoom > 1.05) ? 2560 : 1280
+                        onEffZoomChanged: if (pane.effZoom > 1.05 && !pane.upgradedToFull) pane.upgradedToFull = true
 
                         Layout.fillWidth: true; Layout.fillHeight: true
                         radius: Theme.radiusSm; color: Theme.bgChrome
@@ -270,6 +274,7 @@ Item {
                                     width: parent.width * pane.effZoom
                                     height: parent.height * pane.effZoom
                                     asynchronous: true; cache: false; smooth: true
+                                    sourceSize: Qt.size(pane.targetSourceEdge, pane.targetSourceEdge)
                                     fillMode: Image.PreserveAspectFit
                                     source: (pane.meta && pane.meta.previewUrl) ? String(pane.meta.previewUrl) : ""
                                 }

@@ -276,9 +276,20 @@ void MediaRegistryState::updateState(const QString& key, const QString& kind,
     }
     {
         QWriteLocker locker(&m_stateLock);
+        constexpr qsizetype kMaxStateEntries = 512;
         const QString sk = kind + QLatin1Char(':') + key;
-        if (m_states.size() >= 512 && !m_states.contains(sk)) m_states.clear();
-        m_states.insert(sk, state);
+        if (auto it = m_states.find(sk); it != m_states.end()) {
+            it.value().first = state;
+            m_stateLru.splice(m_stateLru.begin(), m_stateLru, it.value().second);
+        } else {
+            while (m_states.size() >= kMaxStateEntries && !m_stateLru.empty()) {
+                const QString oldest = m_stateLru.back();
+                m_stateLru.pop_back();
+                m_states.remove(oldest);
+            }
+            m_stateLru.push_front(sk);
+            m_states.insert(sk, {state, m_stateLru.begin()});
+        }
     }
     if (listeners > 0) {
         dispatchToOwner([key, kind](MediaRegistry* o) { emit o->mediaStateChanged(key, kind); });
@@ -289,6 +300,7 @@ void MediaRegistryState::resetAllStates() {
     {
         QWriteLocker locker(&m_stateLock);
         m_states.clear();
+        m_stateLru.clear();
     }
     if (m_stateListenerCount.load(std::memory_order_relaxed) > 0) {
         dispatchToOwner([](MediaRegistry* o) { emit o->mediaStateChanged({}, {}); });

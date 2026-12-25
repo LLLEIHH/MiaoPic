@@ -11,8 +11,8 @@ use rusqlite::{params, Connection};
 use crate::db::util::with_savepoint;
 use crate::error::MiaoResult;
 use crate::import::bundle::{
-    eagle_palettes_to_colors, insert_asset_bundle, normalize_dims, AssetBundle, DbAccess,
-    DirectConn, FtsPayload, PooledDb,
+    eagle_palettes_to_colors, insert_asset_bundle, normalize_dims, tokenize_optional_fts,
+    AssetBundle, DbAccess, DirectConn, FtsPayload, PooledDb,
 };
 use crate::import::rel_path_of;
 use crate::import::types::{CancelToken, ImportProgress, ImportStatus, NoopSink, ProgressSink};
@@ -71,6 +71,8 @@ struct PreparedEagleItem {
     fts_fn_tok: String,
     fts_note_tok: String,
     fts_tags_tok: String,
+    fts_ocr_tok: String,
+    fts_prompt_tok: String,
     parsed_meta: Option<crate::ingest_meta::ParsedAssetMetadata>,
 }
 
@@ -236,6 +238,8 @@ fn import_library_inner(
                                     file_name: &item.fts_fn_tok,
                                     note: &item.fts_note_tok,
                                     tags: &item.fts_tags_tok,
+                                    ocr: &item.fts_ocr_tok,
+                                    ai_prompt: &item.fts_prompt_tok,
                                 },
                                 ignore_conflict: false,
                                 best_effort_extras: false,
@@ -260,7 +264,7 @@ fn import_library_inner(
                             }
                         }
                         if let Some(ref pm) = item.parsed_meta {
-                            crate::ingest_meta::persist_parsed_metadata(&tx, pm, true)?;
+                            crate::ingest_meta::persist_parsed_metadata(&tx, pm, false)?;
                         }
                         Ok((colors_n, newly_created_tags))
                     });
@@ -352,6 +356,14 @@ fn prepare_eagle_item(
         fts_fn_tok: crate::search::fts::tokenize_for_index(&item.name).unwrap_or_default(),
         fts_note_tok: crate::search::fts::tokenize_for_index(&item.annotation).unwrap_or_default(),
         fts_tags_tok: crate::search::fts::tokenize_for_index(&item.tags.join(" ")).unwrap_or_default(),
+        fts_ocr_tok: parsed_meta
+            .as_ref()
+            .map(|pm| tokenize_optional_fts(&pm.ai.ocr_text))
+            .unwrap_or_default(),
+        fts_prompt_tok: parsed_meta
+            .as_ref()
+            .map(|pm| tokenize_optional_fts(&pm.ai.positive_prompt))
+            .unwrap_or_default(),
         parsed_meta,
     }))
 }

@@ -35,6 +35,8 @@ const SNAPSHOT_COMPACT_DELTA_SEGS: usize = 16;
 /// 连续使用 `dir_mtime_cache` 快路径的最大扫盘次数；达到后强制执行一次全量文件 `stat`，
 /// 防止 NTFS/SMB 原地改写文件（不更新父目录 `mtime`）被永久漏检。
 const NAS_FAST_SCANS_BEFORE_FULL_STAT: u32 = 8;
+/// 托管库空闲同步跳过全库 CAS 文件 `stat` 的最大连续轮数，之后自动复查外部文件完整性。
+const MANAGED_CAS_IDLE_SKIPS_BEFORE_RECHECK: u32 = 8;
 
 static SYNC_IN_FLIGHT: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
@@ -45,9 +47,46 @@ struct NasDirMtimeState {
     fast_scans_since_full: u32,
 }
 
-/// NAS 共享目录级 `mtime` 快速跳过缓存（按 `root_id|normalized_root_path` 隔离，重定位自动失效）。
-static NAS_DIR_MTIME_CACHE: LazyLock<Mutex<HashMap<String, NasDirMtimeState>>> =
+#[derive(Default)]
+struct ManagedCasVerifiedState {
+    assets_fingerprint: (i64, i64),
+    all_blobs_synced: bool,
+    all_thumbs_synced: bool,
+    idle_skips_since_full: u32,
+}
+
+/// NAS 共享目录级 `mtime` 快速跳过缓存（键为 `(normalized_db_path, root_id|normalized_root_path)`，随 `pool::evict` 自动清理）。
+static NAS_DIR_MTIME_CACHE: LazyLock<Mutex<HashMap<(String, String), NasDirMtimeState>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 托管库 CAS 校验态缓存（键为 `(normalized_db_path, root_id|normalized_dir|thin_client)`，随 `pool::evict` 自动清理）。
+static MANAGED_CAS_CACHE: LazyLock<Mutex<HashMap<(String, String), ManagedCasVerifiedState>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 驱逐指定素材库关联的同步运行时内存缓存（由 `db::pool::with_exclusive_maintenance` / `evict` 调用）。
+pub(crate) fn evict_runtime_caches_for_db(db_path: &Path) {
+    let db_key = crate::db::indexed_fs::normalize_path_key(db_path);
+    NAS_DIR_MTIME_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|k, _| k.0 != db_key);
+    MANAGED_CAS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|k, _| k.0 != db_key);
+}
+
+/// 驱逐所有库的同步运行时内存缓存（由 `db::pool::evict_all` 调用）。
+pub(crate) fn evict_all_runtime_caches() {
+    NAS_DIR_MTIME_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    MANAGED_CAS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SnapshotCheckpoint {
@@ -353,11 +392,17 @@ pub(crate) fn run_incremental_sync(
     }
     let mut newly_advanced_cursors: HashMap<String, String> = HashMap::new();
     for (seg_dev, mut keys) in by_device {
+        let cursor = device_cursors
+            .get(&seg_dev)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty());
+        // 游标命中时直接跳过 <= cursor 的历史分片（免去排序与重检）；游标缺失时安全回退至 applied_keys 全量去重
+        keys.retain(|k| cursor.is_none_or(|cur| k.as_str() > cur) && !applied_keys.contains(k));
+        if keys.is_empty() {
+            continue;
+        }
         keys.sort();
         for key in keys {
-            if applied_keys.contains(&key) {
-                continue;
-            }
             if let Some(bytes) = backend.get(&key)? {
                 let entries = decode_jsonl(&bytes)?;
                 report.pulled_segments += 1;
@@ -456,9 +501,13 @@ pub(crate) fn run_incremental_sync(
     // 2c. NAS 模式：仅当策略为 `WithDiskScan` 时执行无锁两阶段增量扫盘（复用目录 mtime 缓存，并周期性全量 stat 兜底）
     if matches!(scan_policy, SyncScanPolicy::WithDiskScan) {
         if let SyncMode::NasIndexed { ref root_path, ref nas_library_id, .. } = mode {
-            let cache_key = format!(
-                "{root_id}|{}",
-                crate::db::indexed_fs::normalize_path_key(Path::new(root_path))
+            let db_key = crate::db::indexed_fs::normalize_path_key(db_path);
+            let cache_key = (
+                db_key,
+                format!(
+                    "{root_id}|{}",
+                    crate::db::indexed_fs::normalize_path_key(Path::new(root_path))
+                ),
             );
             let mut mtime_state = NAS_DIR_MTIME_CACHE
                 .lock()
@@ -498,7 +547,7 @@ pub(crate) fn run_incremental_sync(
         }
     }
 
-    // 2d. 短 RW 锁：吸收扫盘/并发编辑新增增量并准备 Push 载荷
+    // 2d. 短 RW 锁：吸收扫盘/并发编辑新增增量并准备 Push 载荷（保证单调分片时间戳不落后于本设备游标）
     let push_payload = pool::with_rw(db_path, |db| {
         absorb_dirty_since(
             db.conn_mut(),
@@ -513,7 +562,7 @@ pub(crate) fn run_incremental_sync(
         if local_ops.is_empty() {
             return Ok(None);
         }
-        let now_ms = system_now_ms();
+        let now_ms = merge::monotonic_segment_ts_ms(db.conn(), dev, system_now_ms());
         let seq = merge::next_segment_seq(db.conn(), dev, now_ms);
         let seg_key = oplog_segment_key(dev, now_ms, seq);
         Ok(Some((seg_key, now_ms, encode_jsonl(&local_ops)?, local_ops.len() as u32)))
@@ -536,6 +585,14 @@ pub(crate) fn run_incremental_sync(
             tx.execute(
                 "INSERT OR IGNORE INTO sync_applied_logs (segment_key, applied_at) VALUES (?1, ?2)",
                 params![seg_key, state_now],
+            )?;
+            tx.execute(
+                "INSERT INTO sync_device_cursors (device_id, last_segment_key) VALUES (?1, ?2)
+                 ON CONFLICT(device_id) DO UPDATE SET
+                   last_segment_key = CASE WHEN excluded.last_segment_key > sync_device_cursors.last_segment_key
+                                           THEN excluded.last_segment_key
+                                           ELSE sync_device_cursors.last_segment_key END",
+                params![dev, seg_key],
             )?;
             tx.execute(
                 "INSERT INTO sync_state (device_id, last_oplog_key, last_synced_at) VALUES (?1, ?2, ?3)
@@ -593,7 +650,7 @@ pub(crate) fn run_incremental_sync(
     Ok(report)
 }
 
-/// 托管库模式：流式同步缩略图与原图（遵守 `thin_client` 边界与已推送缓存）。
+/// 托管库模式：流式同步缩略图与原图（遵守 `thin_client` 边界、空闲同步快路径与已推送缓存）。
 fn sync_managed_cas(
     db_path: &Path,
     cache_root: &Path,
@@ -603,7 +660,41 @@ fn sync_managed_cas(
     thin_client: bool,
     report: &mut SyncRunReport,
 ) -> MiaoResult<()> {
+    let db_key = crate::db::indexed_fs::normalize_path_key(db_path);
+    let cas_key = (
+        db_key,
+        format!(
+            "{managed_root_id}|{}|{thin_client}",
+            crate::db::indexed_fs::normalize_path_key(managed_dir)
+        ),
+    );
+    let cur_fingerprint: (i64, i64) = pool::with_ro(db_path, |db| {
+        Ok(db.conn().prepare_cached(
+            "SELECT COUNT(*), COALESCE(MAX(updated_at), 0)
+             FROM assets WHERE root_id = ?1 AND is_trashed = 0 AND file_hash != ''",
+        )?.query_row(params![managed_root_id], |r| Ok((r.get(0)?, r.get(1)?)))?)
+    })?;
+
+    // 空闲同步快路径：无本轮上下行元数据变更、资产指纹未变、全库已校验对齐且未达定期复查周期时，跳过全库文件 stat
+    if report.pushed_ops == 0 && report.applied_ops == 0 {
+        let mut guard = MANAGED_CAS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(st) = guard.get_mut(&cas_key) {
+            if st.assets_fingerprint == cur_fingerprint
+                && st.all_blobs_synced
+                && st.all_thumbs_synced
+                && st.idle_skips_since_full < MANAGED_CAS_IDLE_SKIPS_BEFORE_RECHECK
+            {
+                st.idle_skips_since_full = st.idle_skips_since_full.saturating_add(1);
+                return Ok(());
+            }
+        }
+    }
+
     let cache = CacheStore::new(cache_root);
+    let local_thumb_hashes: HashSet<String> = thumb_db::list_cached_hash_buckets(cache_root)
+        .into_iter()
+        .map(|(h, _)| h)
+        .collect();
     let (assets, known_pushed_blobs, known_pushed_thumbs) = pool::with_ro(db_path, |db| {
         let mut stmt = db.conn().prepare_cached(
             "SELECT file_hash, ext, rel_path, file_size FROM assets WHERE root_id = ?1 AND is_trashed = 0 AND file_hash != ''",
@@ -626,28 +717,46 @@ fn sync_managed_cas(
 
     let mut newly_blobs = Vec::new();
     let mut newly_thumbs = Vec::new();
+    let mut all_thumbs_synced = true;
+    let mut all_blobs_synced = true;
     for (hash, ext, rel_path, expected_size) in assets {
-        // 仅 stat 探测本地缩略图（零字节读盘）
-        if let Some((local_bucket, local_thumb)) = cache.find_any_thumb_path(&hash) {
+        // 已推送且在本地 thumb_cache.db 命中时零 syscall 跳过；否则仅 stat 探测本地缩略图或拉取
+        let thumb_synced = if known_pushed_thumbs.contains(&hash) && local_thumb_hashes.contains(&hash) {
+            true
+        } else if let Some((local_bucket, local_thumb)) = cache.find_any_thumb_path(&hash) {
             if !known_pushed_thumbs.contains(&hash) {
                 if cas::upload_thumb_if_missing(backend, &hash, &local_thumb)? {
                     report.thumbs_uploaded += 1;
                 }
                 newly_thumbs.push((hash.clone(), local_bucket));
             }
+            true
         } else if let Ok(target_thumb) = cache.path_for(crate::media::CacheKind::Thumb, &hash) {
             if cas::download_thumb_if_missing(backend, &hash, &target_thumb)? {
                 report.thumbs_downloaded += 1;
                 if !known_pushed_thumbs.contains(&hash) {
                     newly_thumbs.push((hash.clone(), 384));
                 }
+                true
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if !thumb_synced {
+            all_thumbs_synced = false;
         }
 
         let (Ok(local_orig), Ok(bkey)) = (super::safe_join_root(managed_dir, &rel_path), cas::blob_key(&hash, &ext)) else {
+            all_blobs_synced = false;
             continue;
         };
         let is_known_blob = known_pushed_blobs.contains(&bkey);
+        // 瘦客户端对已入 CAS 的对象绝不批量回拉原图，无需对磁盘做无意义的 metadata stat
+        if thin_client && is_known_blob {
+            continue;
+        }
         if let Some(fs_meta) = std::fs::metadata(&local_orig).ok().filter(|m| m.is_file()) {
             if is_known_blob {
                 // 已入 CAS 且记录于 sync_pushed_blobs 的不可变对象：仅校验 stat 尺寸，避免每轮同步全库重哈希
@@ -682,6 +791,8 @@ fn sync_managed_cas(
             if !is_known_blob {
                 newly_blobs.push(bkey);
             }
+        } else if !thin_client || !is_known_blob {
+            all_blobs_synced = false;
         }
     }
 
@@ -699,6 +810,19 @@ fn sync_managed_cas(
             Ok(())
         })?;
     }
+
+    MANAGED_CAS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            cas_key,
+            ManagedCasVerifiedState {
+                assets_fingerprint: cur_fingerprint,
+                all_blobs_synced,
+                all_thumbs_synced,
+                idle_skips_since_full: 0,
+            },
+        );
     Ok(())
 }
 

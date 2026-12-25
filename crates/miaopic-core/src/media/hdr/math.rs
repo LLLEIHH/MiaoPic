@@ -245,10 +245,41 @@ pub fn srgb_to_linear(v: f32) -> f32 {
     if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
 }
 
+/// sRGB 精确线性→非线性 EOTF（用于构建 4096 项查找表与精度基准回归）。
 #[inline]
-pub fn linear_to_srgb(v: f32) -> f32 {
+pub fn linear_to_srgb_exact(v: f32) -> f32 {
     let c = v.clamp(0.0, 1.0);
     if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+}
+
+fn linear_to_srgb_lut() -> &'static [f32; 4097] {
+    static LUT: OnceLock<Box<[f32; 4097]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let v: Vec<f32> = (0..=4096)
+            .map(|i| linear_to_srgb_exact(i as f32 / 4096.0))
+            .collect();
+        v.into_boxed_slice().try_into().expect("4097 entries")
+    })
+}
+
+/// 高性能 sRGB 线性→非线性 EOTF：暗部 `<= 0.0031308` 精确线性直算，其余走 4096 项分段线性 LUT（最大误差 `< 2e-5`，全 256 级 8-bit 零偏差）。
+#[inline]
+pub fn linear_to_srgb(v: f32) -> f32 {
+    if v <= 0.0 {
+        return 0.0;
+    }
+    if v >= 1.0 {
+        return 1.0;
+    }
+    if v <= 0.003_130_8 {
+        return v * 12.92;
+    }
+    let lut = linear_to_srgb_lut();
+    let scaled = v * 4096.0;
+    let idx = (scaled as usize).min(4095);
+    let frac = scaled - idx as f32;
+    let a = lut[idx];
+    a + (lut[idx + 1] - a) * frac
 }
 
 /// SMPTE ST 2084 PQ EOTF：归一化信号 `V ∈ [0, 1]` → 线性 scRGB（`1.0` = 203 nits）。
@@ -507,4 +538,37 @@ pub fn tone_map_reinhard_fast(rgb: [f32; 3]) -> [f32; 3] {
         v / (1.0 + v)
     };
     [ch(rgb[0]), ch(rgb[1]), ch(rgb[2])]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linear_to_srgb_lut_matches_exact_within_1e4_and_exact_8bit_parity() {
+        let mut max_err = 0.0f32;
+        for i in 0..=100_000 {
+            let x = i as f32 / 100_000.0;
+            let approx = linear_to_srgb(x);
+            let exact = linear_to_srgb_exact(x);
+            let err = (approx - exact).abs();
+            if err > max_err {
+                max_err = err;
+            }
+        }
+        assert!(
+            max_err <= 1e-4,
+            "4096 项 linear_to_srgb LUT 最大误差超出 1e-4: {max_err}"
+        );
+        // 边界精确性与全 256 级 sRGB 往返 8-bit 零偏差
+        assert_eq!(linear_to_srgb(-0.5), 0.0);
+        assert_eq!(linear_to_srgb(0.0), 0.0);
+        assert_eq!(linear_to_srgb(1.0), 1.0);
+        assert_eq!(linear_to_srgb(2.0), 1.0);
+        for u in 0u8..=255 {
+            let lin = srgb_to_linear(f32::from(u) / 255.0);
+            let got = (linear_to_srgb(lin) * 255.0).round().clamp(0.0, 255.0) as u8;
+            assert_eq!(got, u, "sRGB 8-bit 级别 {u} 往返偏差");
+        }
+    }
 }

@@ -19,7 +19,8 @@ use crate::db::roots::{self, NewLibraryRoot, RootMode};
 use crate::db::util::{in_placeholders, replace_file_atomic, with_savepoint, SQL_IN_CHUNK};
 use crate::error::{MiaoError, MiaoResult};
 use crate::import::bundle::{
-    insert_asset_bundle, normalize_dims, AssetBundle, DbAccess, DirectConn, FtsPayload, PooledDb,
+    insert_asset_bundle, normalize_dims, tokenize_optional_fts, AssetBundle, DbAccess, DirectConn,
+    FtsPayload, PooledDb,
 };
 use crate::import::copy::{managed_path, managed_path_with_suffix, sanitize_ext};
 use crate::import::rel_path_of;
@@ -102,6 +103,8 @@ struct PreparedPackAsset {
     fts_fn_tok: String,
     fts_note_tok: String,
     fts_tags_tok: String,
+    fts_ocr_tok: String,
+    fts_prompt_tok: String,
     parsed_meta: Option<crate::ingest_meta::ParsedAssetMetadata>,
 }
 
@@ -850,6 +853,13 @@ fn extract_and_prepare_asset(
     let fts_fn_tok = crate::search::fts::tokenize_for_index(&final_name).unwrap_or_default();
     let fts_note_tok = crate::search::fts::tokenize_for_index(&entry.note).unwrap_or_default();
     let fts_tags_tok = crate::search::fts::tokenize_for_index(&tags.join(" ")).unwrap_or_default();
+    let (fts_ocr_tok, fts_prompt_tok) = match parsed_meta.as_ref() {
+        Some(pm) => (
+            tokenize_optional_fts(&pm.ai.ocr_text),
+            tokenize_optional_fts(&pm.ai.positive_prompt),
+        ),
+        None => (String::new(), String::new()),
+    };
 
     Ok(PreparedPackAsset {
         asset_id,
@@ -879,6 +889,8 @@ fn extract_and_prepare_asset(
         fts_fn_tok,
         fts_note_tok,
         fts_tags_tok,
+        fts_ocr_tok,
+        fts_prompt_tok,
         parsed_meta,
     })
 }
@@ -968,6 +980,8 @@ fn commit_pack_batch(
                                 file_name: &item.fts_fn_tok,
                                 note: &item.fts_note_tok,
                                 tags: &item.fts_tags_tok,
+                                ocr: &item.fts_ocr_tok,
+                                ai_prompt: &item.fts_prompt_tok,
                             },
                             ignore_conflict: false,
                             best_effort_extras: false,
@@ -1027,7 +1041,7 @@ fn commit_pack_batch(
                     }
 
                     if let Some(ref pm) = item.parsed_meta {
-                        crate::ingest_meta::persist_parsed_metadata(&tx, pm, true)?;
+                        crate::ingest_meta::persist_parsed_metadata(&tx, pm, false)?;
                     }
                     Ok((colors_n, tags_n, anns_n, newly_tags))
                 });

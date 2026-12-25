@@ -398,13 +398,28 @@ pub fn list_stacks(conn: &Connection, limit: usize) -> MiaoResult<Vec<StackInfo>
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-/// 批量为卡片页填充 `stack_id`、`stack_count` 与 `provenance_type`（零 N+1 查询）。
+/// 批量为卡片页填充 `stack_id`、`stack_count` 与 `provenance_type`（零 N+1 查询，空表 O(1) 跳过）。
 pub(crate) fn enrich_cards_meta(conn: &Connection, cards: &mut [AssetCard]) -> MiaoResult<()> {
     if cards.is_empty() {
         return Ok(());
     }
+    let has_stacks = conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM asset_stack_items LIMIT 1)")?
+        .query_row([], |r| r.get::<_, i64>(0))
+        .unwrap_or(0)
+        != 0;
+    let has_ai_meta = conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM asset_ai_metadata LIMIT 1)")?
+        .query_row([], |r| r.get::<_, i64>(0))
+        .unwrap_or(0)
+        != 0;
+    if !has_stacks && !has_ai_meta {
+        return Ok(());
+    }
+
     let ids: Vec<&str> = cards.iter().map(|c| c.id.as_str()).collect();
-    let mut stack_map: HashMap<String, (String, i64)> = HashMap::new();
+    let mut asset_to_stack: HashMap<String, String> = HashMap::new();
+    let mut stack_counts: HashMap<String, i64> = HashMap::new();
     let mut prov_map: HashMap<String, String> = HashMap::new();
 
     for chunk in ids.chunks(SQL_IN_CHUNK) {
@@ -412,36 +427,62 @@ pub(crate) fn enrich_cards_meta(conn: &Connection, cards: &mut [AssetCard]) -> M
         let binds: Vec<&dyn rusqlite::ToSql> =
             chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
 
-        let mut st_stmt = conn.prepare(&format!(
-            "SELECT si.asset_id, si.stack_id,
-                    (SELECT COUNT(*) FROM asset_stack_items si2
-                     JOIN assets a2 ON a2.id = si2.asset_id
-                     WHERE si2.stack_id = si.stack_id AND a2.is_trashed = 0)
-             FROM asset_stack_items si
-             WHERE si.asset_id IN ({ph})"
-        ))?;
-        for row in st_stmt.query_map(binds.as_slice(), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
-        })? {
-            let (aid, sid, cnt) = row?;
-            stack_map.insert(aid, (sid, cnt));
+        if has_stacks {
+            let mut st_stmt = conn.prepare(&format!(
+                "SELECT asset_id, stack_id FROM asset_stack_items WHERE asset_id IN ({ph})"
+            ))?;
+            for row in st_stmt.query_map(binds.as_slice(), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })? {
+                let (aid, sid) = row?;
+                asset_to_stack.insert(aid, sid);
+            }
         }
 
-        let mut pr_stmt = conn.prepare(&format!(
-            "SELECT asset_id, provenance_type FROM asset_ai_metadata WHERE asset_id IN ({ph})"
-        ))?;
-        for row in pr_stmt.query_map(binds.as_slice(), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })? {
-            let (aid, prov) = row?;
-            prov_map.insert(aid, prov);
+        if has_ai_meta {
+            let mut pr_stmt = conn.prepare(&format!(
+                "SELECT asset_id, provenance_type FROM asset_ai_metadata WHERE asset_id IN ({ph})"
+            ))?;
+            for row in pr_stmt.query_map(binds.as_slice(), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })? {
+                let (aid, prov) = row?;
+                prov_map.insert(aid, prov);
+            }
+        }
+    }
+
+    if !asset_to_stack.is_empty() {
+        let unique_stacks: Vec<&str> = asset_to_stack
+            .values()
+            .map(String::as_str)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        for chunk in unique_stacks.chunks(SQL_IN_CHUNK) {
+            let ph = in_placeholders(1, chunk.len());
+            let binds: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|sid| sid as &dyn rusqlite::ToSql).collect();
+            let mut cnt_stmt = conn.prepare(&format!(
+                "SELECT si.stack_id, COUNT(*)
+                 FROM asset_stack_items si
+                 JOIN assets a ON a.id = si.asset_id
+                 WHERE si.stack_id IN ({ph}) AND a.is_trashed = 0
+                 GROUP BY si.stack_id"
+            ))?;
+            for row in cnt_stmt.query_map(binds.as_slice(), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })? {
+                let (sid, cnt) = row?;
+                stack_counts.insert(sid, cnt);
+            }
         }
     }
 
     for card in cards.iter_mut() {
-        if let Some((sid, cnt)) = stack_map.get(&card.id) {
+        if let Some(sid) = asset_to_stack.get(&card.id) {
             card.stack_id = Some(sid.clone());
-            card.stack_count = *cnt;
+            card.stack_count = stack_counts.get(sid).copied().unwrap_or(0);
         }
         if let Some(prov) = prov_map.get(&card.id) {
             card.provenance_type = prov.clone();

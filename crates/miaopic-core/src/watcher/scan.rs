@@ -9,8 +9,8 @@ use crate::db::indexed_fs::{normalize_path_key, rel_path_from_root};
 use crate::db::util::{prefix_upper_bound, with_savepoint};
 use crate::error::{MiaoError, MiaoResult};
 use crate::import::bundle::{
-    eagle_palettes_to_colors, file_mtime_ms, insert_asset_bundle, normalize_dims, AssetBundle,
-    DbAccess, DirectConn, FtsPayload, PooledDb,
+    eagle_palettes_to_colors, file_mtime_ms, insert_asset_bundle, normalize_dims,
+    tokenize_optional_fts, AssetBundle, DbAccess, DirectConn, FtsPayload, PooledDb,
 };
 use crate::media::PaletteColor;
 use crate::sync::disk_scan::{normalize_rel_key, should_skip_dir_name, should_skip_file_name};
@@ -110,6 +110,8 @@ struct PreparedWatchInsert {
     fts_file_name_tok: String,
     fts_note_tok: String,
     fts_tags_tok: String,
+    fts_ocr_tok: String,
+    fts_prompt_tok: String,
     tags: Vec<String>,
     parsed_meta: Option<crate::ingest_meta::ParsedAssetMetadata>,
 }
@@ -782,6 +784,14 @@ fn prepare_eagle_insert(
         fts_file_name_tok: crate::search::fts::tokenize_for_index(&item.name).unwrap_or_default(),
         fts_note_tok: crate::search::fts::tokenize_for_index(&item.annotation).unwrap_or_default(),
         fts_tags_tok: crate::search::fts::tokenize_for_index(&tags_joined).unwrap_or_default(),
+        fts_ocr_tok: parsed_meta
+            .as_ref()
+            .map(|pm| tokenize_optional_fts(&pm.ai.ocr_text))
+            .unwrap_or_default(),
+        fts_prompt_tok: parsed_meta
+            .as_ref()
+            .map(|pm| tokenize_optional_fts(&pm.ai.positive_prompt))
+            .unwrap_or_default(),
         tags: item.tags,
         parsed_meta,
     })
@@ -858,6 +868,14 @@ fn prepare_plain_insert(
         fts_file_name_tok: crate::search::fts::tokenize_for_index(&stem).unwrap_or_default(),
         fts_note_tok: String::new(),
         fts_tags_tok: String::new(),
+        fts_ocr_tok: parsed_meta
+            .as_ref()
+            .map(|pm| tokenize_optional_fts(&pm.ai.ocr_text))
+            .unwrap_or_default(),
+        fts_prompt_tok: parsed_meta
+            .as_ref()
+            .map(|pm| tokenize_optional_fts(&pm.ai.positive_prompt))
+            .unwrap_or_default(),
         tags: Vec::new(),
         parsed_meta,
     }))
@@ -1006,7 +1024,7 @@ fn commit_prepared_update(
             .execute(params![upd.asset_id, fid, now])?;
         }
         if let Some(ref pm) = upd.parsed_meta {
-            crate::ingest_meta::persist_parsed_metadata(conn, pm, true)?;
+            crate::ingest_meta::persist_parsed_metadata(conn, pm, false)?;
         }
         crate::db::fts::refresh_for_assets(conn, std::slice::from_ref(&upd.asset_id))?;
         Ok(())
@@ -1051,6 +1069,8 @@ fn commit_prepared_insert(
                     file_name: &ins.fts_file_name_tok,
                     note: &ins.fts_note_tok,
                     tags: &ins.fts_tags_tok,
+                    ocr: &ins.fts_ocr_tok,
+                    ai_prompt: &ins.fts_prompt_tok,
                 },
                 ignore_conflict: false,
                 best_effort_extras: false,
@@ -1064,7 +1084,7 @@ fn commit_prepared_insert(
             .execute(params![ins.asset_id, tag_id, now])?;
         }
         if let Some(ref pm) = ins.parsed_meta {
-            crate::ingest_meta::persist_parsed_metadata(conn, pm, true)?;
+            crate::ingest_meta::persist_parsed_metadata(conn, pm, false)?;
         }
         Ok(())
     })

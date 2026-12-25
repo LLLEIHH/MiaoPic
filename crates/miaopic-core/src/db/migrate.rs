@@ -8,7 +8,7 @@ use rusqlite::{params, Connection};
 use crate::error::{MiaoError, MiaoResult};
 
 /// 当前 schema 版本。
-pub const CURRENT_SCHEMA_VERSION: i64 = 17;
+pub const CURRENT_SCHEMA_VERSION: i64 = 18;
 
 /// 初始 schema（仓库根目录 `schema.sql` 唯一事实来源）。
 pub const BASELINE_SQL: &str = include_str!("../../../../schema.sql");
@@ -340,7 +340,19 @@ CREATE TABLE IF NOT EXISTS indexed_ignored_paths (
     ignored_at  INTEGER NOT NULL,
     PRIMARY KEY (root_id, rel_key)
 );
-CREATE INDEX IF NOT EXISTS idx_ignored_paths_root_time ON indexed_ignored_paths(root_id, ignored_at DESC);
+CREATE INDEX IF NOT EXISTS idx_indexed_ignored_root ON indexed_ignored_paths(root_id, ignored_at DESC);
+";
+
+/// v18：移除历史重复/冗余 B-Tree 索引（消除写入放大与页缓存浪费，对齐新库与升级库索引集合）。
+pub const V18_DROP_DUPLICATE_INDEXES_SQL: &str = "
+DROP INDEX IF EXISTS idx_assets_file_hash;
+DROP INDEX IF EXISTS idx_assets_root_rel;
+DROP INDEX IF EXISTS idx_asset_folders_folder_asset;
+DROP INDEX IF EXISTS idx_asset_tags_tag_asset;
+DROP INDEX IF EXISTS idx_ignored_paths_root_time;
+DROP INDEX IF EXISTS idx_assets_active_rating;
+CREATE INDEX IF NOT EXISTS idx_indexed_ignored_root ON indexed_ignored_paths(root_id, ignored_at DESC);
+CREATE INDEX IF NOT EXISTS idx_board_nodes_board_z ON board_nodes(board_id, z_index);
 ";
 
 /// 迁移脚本条目。
@@ -369,6 +381,7 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 15, name: "reference_packs_and_watch_inboxes", sql: V15_REFERENCE_PACKS_AND_WATCH_INBOX_SQL },
     Migration { version: 16, name: "builtin_exif_and_extended_ai_meta", sql: V16_EXIF_AND_AI_SCHEMA_SQL },
     Migration { version: 17, name: "indexed_ignored_paths", sql: V17_INDEXED_IGNORED_PATHS_SQL },
+    Migration { version: 18, name: "drop_duplicate_indexes", sql: V18_DROP_DUPLICATE_INDEXES_SQL },
 ];
 
 /// 迁移执行结果。
@@ -427,6 +440,12 @@ pub fn applied_versions(conn: &Connection) -> MiaoResult<Vec<i64>> {
 
 /// 执行所有尚未应用的迁移（单版本事务，迁移期间关闭 FK、结束后恢复并校验完整性）。
 pub fn migrate(conn: &mut Connection) -> MiaoResult<MigrationReport> {
+    // 快路径：已是最新 schema 版本时直接返回，跳过外键切换、DDL 写锁与全库 PRAGMA foreign_key_check
+    let before = current_version(conn)?;
+    if before == CURRENT_SCHEMA_VERSION {
+        return Ok(MigrationReport { before, after: before, applied: Vec::new() });
+    }
+
     let fk_before: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
     conn.pragma_update(None, "foreign_keys", "OFF")?;
 
@@ -434,7 +453,7 @@ pub fn migrate(conn: &mut Connection) -> MiaoResult<MigrationReport> {
     conn.pragma_update(None, "foreign_keys", if fk_before == 1 { "ON" } else { "OFF" })?;
 
     let report = result?;
-    if fk_before == 1 {
+    if fk_before == 1 && report.changed() {
         verify_foreign_keys(conn)?;
     }
     Ok(report)
@@ -472,16 +491,6 @@ fn migrate_inner(conn: &mut Connection) -> MiaoResult<MigrationReport> {
             "schema 版本不一致：期望 {CURRENT_SCHEMA_VERSION}，实际 {after}"
         )));
     }
-    // 幂等补全高频查询缺失索引（不改变 schema_version 且不干扰已有 partial index 计划）
-    conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_assets_active_rating ON assets(rating DESC) WHERE is_trashed = 0 AND rating > 0;
-         CREATE INDEX IF NOT EXISTS idx_assets_file_hash ON assets(file_hash);
-         CREATE INDEX IF NOT EXISTS idx_assets_root_rel ON assets(root_id, rel_path);
-         CREATE INDEX IF NOT EXISTS idx_asset_folders_folder_asset ON asset_folders(folder_id, asset_id);
-         CREATE INDEX IF NOT EXISTS idx_asset_tags_tag_asset ON asset_tags(tag_id, asset_id);
-         CREATE INDEX IF NOT EXISTS idx_board_nodes_board_z ON board_nodes(board_id, z_index);",
-    )
-    .map_err(|e| MiaoError::DbMigration(format!("补全性能索引失败: {e}")))?;
     Ok(MigrationReport { before, after, applied })
 }
 

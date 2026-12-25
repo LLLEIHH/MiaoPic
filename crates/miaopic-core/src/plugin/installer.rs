@@ -59,7 +59,8 @@ pub struct PluginInstallReport {
 }
 
 enum SourceKind {
-    Archive { path: PathBuf, strip_prefix: String },
+    /// 保留已预检的 `SafeZipArchive` 内存视图，避免 `install_plugin` 二次整包读盘（最高节省 128 MB IO/RAM 并消除 TOCTOU）
+    Archive { archive: SafeZipArchive, strip_prefix: String },
     Directory(PathBuf),
 }
 
@@ -167,8 +168,8 @@ pub fn install_plugin(
     let mut staging_guard = TempDirGuard(Some(staging_dir.clone()));
 
     let file_count = match &resolved.kind {
-        SourceKind::Archive { path, strip_prefix } => {
-            SafeZipArchive::open(path)?.extract_to(&staging_dir, strip_prefix)?.0
+        SourceKind::Archive { archive, strip_prefix } => {
+            archive.extract_to(&staging_dir, strip_prefix)?.0
         }
         SourceKind::Directory(dir) => {
             let (mut files, mut bytes) = (0usize, 0u64);
@@ -303,7 +304,7 @@ fn inspect_archive_source(path: &Path) -> MiaoResult<ResolvedSource> {
 
     Ok(ResolvedSource {
         kind: SourceKind::Archive {
-            path: path.to_path_buf(),
+            archive,
             strip_prefix,
         },
         manifest,

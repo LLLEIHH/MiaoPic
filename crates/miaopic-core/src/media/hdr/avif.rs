@@ -61,22 +61,26 @@ pub fn decode_avif_hdr_scaled(bytes: &[u8], max_edge: u32) -> MiaoResult<Option<
     let max_nits = if probe.max_nits > 203.0 { probe.max_nits } else { 1000.0 };
     let profile_label = format!("AVIF ({})", cicp.profile_label());
 
-    if let Ok(image) = AvifDecoder::from_avif(bytes).and_then(|d| d.to_image()) {
-        let (w, h, rgba16f, detected_bit_depth) =
-            convert_rav1d_hdr_directly(image, &probe, cicp, max_edge)?;
-        return Ok(Some(HdrLinearImage {
-            width: w,
-            height: h,
-            kind,
-            color_space: LinearColorSpace::ScRgb,
-            rgba16f,
-            bit_depth: detected_bit_depth,
-            max_nits,
-            profile_label,
-        }));
-    }
+    let rav1d_err = match AvifDecoder::from_avif(bytes).and_then(|d| d.to_image()) {
+        Ok(image) => {
+            let (w, h, rgba16f, detected_bit_depth) =
+                convert_rav1d_hdr_directly(image, &probe, cicp, max_edge)?;
+            return Ok(Some(HdrLinearImage {
+                width: w,
+                height: h,
+                kind,
+                color_space: LinearColorSpace::ScRgb,
+                rgba16f,
+                bit_depth: detected_bit_depth,
+                max_nits,
+                profile_label,
+            }));
+        }
+        Err(e) => MiaoError::DecodeFailed(format!("AVIF AV1 解码失败: {e}")),
+    };
 
-    let raw = decode_avif_pixels(bytes, /*prefer_16bit=*/ true)?;
+    // rav1d 已失败（如网格多瓦片 AVIF），直接走 WIC 回退，避免重复触发第二次 rav1d 解码
+    let raw = decode_avif_via_wic(bytes, /*prefer_16bit=*/ true, rav1d_err)?;
     let (width, height, rgba16f, detected_bit_depth) = match raw {
         DecodedAvifPixels::Rgba16 { width, height, pixels, oriented, .. } => {
             let (w, h, px) = maybe_transform_rgba16(pixels, width, height, &probe, oriented);
@@ -391,37 +395,43 @@ pub fn decode_avif_srgb8_with_icc(
 fn decode_avif_pixels(bytes: &[u8], prefer_16bit: bool) -> MiaoResult<DecodedAvifPixels> {
     match decode_via_rav1d(bytes) {
         Ok(px) => Ok(px),
-        Err(rav1d_err) => {
-            #[cfg(windows)]
-            {
-                if prefer_16bit {
-                    if let Ok((w, h, samples)) = super::jxr::wic::decode_wic_rgba16(bytes) {
-                        let has_alpha = samples.chunks_exact(4).any(|p| p[3] < u16::MAX);
-                        return Ok(DecodedAvifPixels::Rgba16 {
-                            width: w,
-                            height: h,
-                            pixels: samples,
-                            has_alpha,
-                            oriented: true,
-                        });
-                    }
-                }
-                if let Ok((w, h, rgba)) = super::jxr::wic::decode_wic_rgba8(bytes) {
-                    let has_alpha = rgba.chunks_exact(4).any(|p| p[3] < 255);
-                    return Ok(DecodedAvifPixels::Rgba8 {
-                        width: w,
-                        height: h,
-                        pixels: rgba,
-                        has_alpha,
-                        oriented: true,
-                    });
-                }
+        Err(rav1d_err) => decode_avif_via_wic(bytes, prefer_16bit, rav1d_err),
+    }
+}
+
+fn decode_avif_via_wic(
+    bytes: &[u8],
+    prefer_16bit: bool,
+    rav1d_err: MiaoError,
+) -> MiaoResult<DecodedAvifPixels> {
+    #[cfg(windows)]
+    {
+        if prefer_16bit {
+            if let Ok((w, h, samples)) = super::jxr::wic::decode_wic_rgba16(bytes) {
+                let has_alpha = samples.chunks_exact(4).any(|p| p[3] < u16::MAX);
+                return Ok(DecodedAvifPixels::Rgba16 {
+                    width: w,
+                    height: h,
+                    pixels: samples,
+                    has_alpha,
+                    oriented: true,
+                });
             }
-            #[cfg(not(windows))]
-            let _ = prefer_16bit;
-            Err(rav1d_err)
+        }
+        if let Ok((w, h, rgba)) = super::jxr::wic::decode_wic_rgba8(bytes) {
+            let has_alpha = rgba.chunks_exact(4).any(|p| p[3] < 255);
+            return Ok(DecodedAvifPixels::Rgba8 {
+                width: w,
+                height: h,
+                pixels: rgba,
+                has_alpha,
+                oriented: true,
+            });
         }
     }
+    #[cfg(not(windows))]
+    let _ = (bytes, prefer_16bit);
+    Err(rav1d_err)
 }
 
 fn decode_via_rav1d(bytes: &[u8]) -> MiaoResult<DecodedAvifPixels> {

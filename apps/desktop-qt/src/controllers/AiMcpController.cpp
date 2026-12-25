@@ -27,14 +27,12 @@ AiMcpController::AiMcpController(QObject* parent) : QObject(parent) {
     m_lazyLibraryRefreshTimer.setInterval(240);
     connect(&m_lazyLibraryRefreshTimer, &QTimer::timeout, this, [this]() {
         if (!m_library || !m_library->libraryOpen()) return;
-        refreshBatches();
-        refreshChatSessions();
-        refreshSemanticStats();
-        refreshComfyTemplates();
+        // 仅拉取主界面/检索依赖的轻量本地 AI 状态；对话历史、Comfy 模板、参考包、监控规则与审计批次按需于面板打开时加载
         refreshLocalAiStatus();
-        refreshSuggestedTags();
-        refreshReferencePacks();
-        refreshWatchInboxes();
+        if (m_chatSidebarOpen) {
+            refreshChatSessions();
+            refreshSemanticStats();
+        }
     });
 }
 

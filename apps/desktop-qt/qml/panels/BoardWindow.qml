@@ -200,6 +200,7 @@ Window {
                 anchors.fill: parent
                 backdropSource: detachedBoardView.backdropLayer
                 liveBackdrop: true
+                throttleActive: detachedBoardView.viewportMoving
                 tintColor: Theme.glassHeader
                 borderColor: "transparent"
                 cornerRadius: 0

@@ -121,7 +121,7 @@ impl InferenceCache {
         if !self.runtime_init_attempted {
             self.runtime_init_attempted = true;
             if let Some(dll) = &probe.dll_path {
-                match OrtRuntime::load(dll) {
+                match OrtRuntime::load_with_library(dll, probe.probed_library()) {
                     Ok(rt) => self.runtime = Some(rt),
                     Err(e) => eprintln!("[miaopic-ai-worker] 初始化 ONNX Runtime 失败: {e}"),
                 }
@@ -540,13 +540,23 @@ fn load_decoded_image(params: &Value) -> Result<DecodedImage, String> {
 }
 
 fn prepare_vision_nchw(img: &DecodedImage, spec: &VisionPreprocessSpec) -> Vec<f32> {
-    let resized = resize_rgba_bilinear(img, 0, 0, img.width, img.height, spec.width, spec.height);
     let plane = spec.width * spec.height;
+    let exact_match = img.width as usize == spec.width
+        && img.height as usize == spec.height
+        && img.rgba.len() >= plane * 4;
+    let owned_resized;
+    let rgba: &[u8] = if exact_match {
+        &img.rgba
+    } else {
+        owned_resized =
+            resize_rgba_bilinear(img, 0, 0, img.width, img.height, spec.width, spec.height);
+        &owned_resized
+    };
     let mut tensor = vec![0.0f32; 3 * plane];
     for i in 0..plane {
-        let r = resized[i * 4] as f32 / 255.0;
-        let g = resized[i * 4 + 1] as f32 / 255.0;
-        let b = resized[i * 4 + 2] as f32 / 255.0;
+        let r = rgba[i * 4] as f32 / 255.0;
+        let g = rgba[i * 4 + 1] as f32 / 255.0;
+        let b = rgba[i * 4 + 2] as f32 / 255.0;
         tensor[i] = (r - spec.mean[0]) / spec.std[0];
         tensor[plane + i] = (g - spec.mean[1]) / spec.std[1];
         tensor[2 * plane + i] = (b - spec.mean[2]) / spec.std[2];

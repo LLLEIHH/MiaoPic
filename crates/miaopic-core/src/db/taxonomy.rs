@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use crate::error::MiaoResult;
 
-use super::{ai_audit, query, tags};
+use super::ai_audit;
 
 pub const PREF_ALLOW_AI_FREE_TAGS: &str = "allow_ai_free_tags";
 pub const PREF_TAG_TAXONOMY_JSON: &str = "tag_taxonomy_json";
@@ -141,19 +141,23 @@ pub fn upsert_tag_alias(conn: &Connection, alias: &str, canonical_name: &str) ->
 }
 
 impl TaxonomyGuard {
-    /// 从当前数据库连接加载完整词表、目录树与单库策略。
+    /// 从当前数据库连接加载完整词表、目录树与单库策略（轻量直读 `tags` / `folders`，避免全库 COUNT 统计）。
     pub fn load(conn: &Connection) -> MiaoResult<Self> {
         let policy = get_taxonomy_policy(conn)?;
-        let existing_tags = tags::list_tags(conn)?;
-        let mut canonical_tags = HashMap::with_capacity(existing_tags.len());
+        let mut canonical_tags = HashMap::new();
         let mut group_hints = HashMap::new();
-
-        for t in existing_tags {
-            let lower = t.name.trim().to_lowercase();
-            if !lower.is_empty() {
-                canonical_tags.insert(lower.clone(), t.name.trim().to_string());
-                if !t.group_name.trim().is_empty() {
-                    group_hints.insert(lower, t.group_name.trim().to_string());
+        {
+            let mut stmt = conn.prepare_cached("SELECT name, group_name FROM tags")?;
+            for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                let (name, group_name) = row?;
+                let trimmed = name.trim();
+                let lower = trimmed.to_lowercase();
+                if !lower.is_empty() {
+                    canonical_tags.insert(lower.clone(), trimmed.to_string());
+                    let grp = group_name.trim();
+                    if !grp.is_empty() {
+                        group_hints.insert(lower, grp.to_string());
+                    }
                 }
             }
         }
@@ -182,24 +186,16 @@ impl TaxonomyGuard {
             }
         }
 
-        fn collect_folder_nodes(
-            nodes: Vec<query::FolderNode>,
-            ids: &mut HashSet<String>,
-            names: &mut HashMap<String, String>,
-        ) {
-            for f in nodes {
-                ids.insert(f.id.clone());
-                names.insert(f.id, f.name);
-                if !f.children.is_empty() {
-                    collect_folder_nodes(f.children, ids, names);
-                }
+        let mut folder_ids = HashSet::new();
+        let mut folder_names = HashMap::new();
+        {
+            let mut stmt = conn.prepare_cached("SELECT id, name FROM folders")?;
+            for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                let (id, name) = row?;
+                folder_ids.insert(id.clone());
+                folder_names.insert(id, name);
             }
         }
-
-        let tree = query::folder_tree(conn)?;
-        let mut folder_ids = HashSet::with_capacity(tree.len());
-        let mut folder_names = HashMap::with_capacity(tree.len());
-        collect_folder_nodes(tree, &mut folder_ids, &mut folder_names);
 
         Ok(Self { policy, canonical_tags, alias_map, group_hints, folder_ids, folder_names })
     }

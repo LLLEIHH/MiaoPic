@@ -14,7 +14,10 @@ use crate::error::{MiaoError, MiaoResult};
 use crate::media::cache::content_hash;
 use crate::media::Router;
 
-use super::bundle::{insert_asset_bundle, stored_ext, AssetBundle, DbAccess, DirectConn, FtsPayload, PooledDb};
+use super::bundle::{
+    insert_asset_bundle, stored_ext, tokenize_optional_fts, AssetBundle, DbAccess, DirectConn,
+    FtsPayload, PooledDb,
+};
 use super::copy::{copy_into_library, copy_into_library_unique, managed_path, IMAGES_DIR};
 use super::plan::{ImportMode, ImportPlan, PlannedFile};
 use super::types::{
@@ -86,6 +89,8 @@ struct PreparedAsset {
     mtime_ms: i64,
     palette: Vec<crate::media::PaletteColor>,
     fts_file_name_tok: String,
+    fts_ocr_tok: String,
+    fts_prompt_tok: String,
     parsed_meta: Option<crate::ingest_meta::ParsedAssetMetadata>,
     effective_folder_id: Option<String>,
     pending_copy_target_dir: Option<PathBuf>,
@@ -428,6 +433,13 @@ fn prepare_one_file(
 
     let aspect_ratio = meta.aspect_ratio();
     let fts_file_name_tok = crate::search::fts::tokenize_for_index(&orig_file_name).unwrap_or_default();
+    let (fts_ocr_tok, fts_prompt_tok) = match parsed_meta.as_ref() {
+        Some(pm) => (
+            tokenize_optional_fts(&pm.ai.ocr_text),
+            tokenize_optional_fts(&pm.ai.positive_prompt),
+        ),
+        None => (String::new(), String::new()),
+    };
 
     Ok(PreparedAsset {
         source_path: file.path.clone(),
@@ -449,6 +461,8 @@ fn prepare_one_file(
         mtime_ms: file.mtime_ms,
         palette: analyzed.palette,
         fts_file_name_tok,
+        fts_ocr_tok,
+        fts_prompt_tok,
         parsed_meta,
         effective_folder_id,
         pending_copy_target_dir,
@@ -689,13 +703,15 @@ fn commit_prepared_batch(
                                     file_name: &prep.fts_file_name_tok,
                                     note: "",
                                     tags: "",
+                                    ocr: &prep.fts_ocr_tok,
+                                    ai_prompt: &prep.fts_prompt_tok,
                                 },
                                 ignore_conflict: false,
                                 best_effort_extras: false,
                             },
                         )?;
                         if let Some(ref pm) = prep.parsed_meta {
-                            crate::ingest_meta::persist_parsed_metadata(c, pm, true)?;
+                            crate::ingest_meta::persist_parsed_metadata(c, pm, false)?;
                         }
                         Ok(())
                     });

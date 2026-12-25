@@ -8,6 +8,7 @@
 
   let hostEl = null;
   let shadow = null;
+  let bgEl = null;
   let loadedImg = null;
   let currentMeta = { sourceUrl: "", title: "" };
   let sel = null; // { x, y, w, h } CSS px relative to viewport
@@ -149,6 +150,12 @@
       unbindTheme();
       unbindTheme = null;
     }
+    if (bgEl) {
+      bgEl.onload = null;
+      bgEl.onerror = null;
+      bgEl.src = "";
+      bgEl = null;
+    }
     if (hostEl) {
       hostEl.remove();
       hostEl = null;
@@ -264,6 +271,7 @@
     const bg = document.createElement("img");
     bg.className = "mp-ss-bg";
     bg.alt = "";
+    bgEl = bg;
 
     const shade = document.createElement("div");
     shade.className = "mp-ss-shade";
@@ -429,7 +437,7 @@
       syncVisual();
     });
 
-    container.addEventListener("pointerup", () => {
+    const endDrag = () => {
       if (!dragOp) return;
       dragOp = null;
       if (!sel || sel.w < 8 || sel.h < 8) {
@@ -437,18 +445,21 @@
         hint.style.display = "block";
       }
       syncVisual();
-    });
-
-    const img = new Image();
-    img.onload = () => {
-      loadedImg = img;
-      bg.src = screenshotDataUrl;
     };
-    img.onerror = () => {
+    container.addEventListener("pointerup", endDrag);
+    container.addEventListener("pointercancel", endDrag);
+
+    // 直接复用背景展示 <img> 作为裁剪源，避免额外 new Image() 解码双份 4K 无损位图（节省 ~32-64MB 峰值内存）
+    bg.onload = () => {
+      if (bgEl !== bg) return;
+      loadedImg = bg;
+    };
+    bg.onerror = () => {
+      if (bgEl !== bg) return;
       closeOverlay();
       showToast("加载截图帧失败，请重试", "error");
     };
-    img.src = screenshotDataUrl;
+    bg.src = screenshotDataUrl;
   }
 
   root.__MIAOPIC_SCREENSHOT_OVERLAY__ = {

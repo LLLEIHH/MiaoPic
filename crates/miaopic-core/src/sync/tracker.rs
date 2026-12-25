@@ -1022,8 +1022,26 @@ fn collect_snapshot_ops_inner(
         ))?;
         let ai_rows: Vec<(String, SyncedAiMeta)> =
             stmt.query_map(params![target_root_id], map_ai_meta_row)?.collect::<Result<_, _>>()?;
+        let mut loras_by_asset: HashMap<String, Vec<SyncedLora>> = HashMap::new();
+        if !ai_rows.is_empty() {
+            let mut lstmt = conn.prepare(
+                "SELECT l.asset_id, l.lora_name, l.weight
+                 FROM asset_loras l
+                 JOIN assets a ON a.id = l.asset_id
+                 WHERE a.root_id = ?1
+                 ORDER BY l.asset_id ASC, l.lora_name ASC",
+            )?;
+            for row in lstmt.query_map(params![target_root_id], |r| {
+                Ok((r.get::<_, String>(0)?, SyncedLora { lora_name: r.get(1)?, weight: r.get(2)? }))
+            })? {
+                let (aid, lora) = row?;
+                loras_by_asset.entry(aid).or_default().push(lora);
+            }
+        }
         for (aid, mut data) in ai_rows {
-            data.loras = load_asset_loras(conn, &aid)?;
+            if let Some(loras) = loras_by_asset.remove(&aid) {
+                data.loras = loras;
+            }
             push(OpKind::AssetAiMetaSet { asset_id: aid, present: true, data: Some(Box::new(data)) });
         }
     }

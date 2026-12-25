@@ -29,8 +29,16 @@ void main() {
     float r = clamp(cornerRadius, 0.0, min(halfBox.x, halfBox.y));
 
     float outside = smoothstep(-0.6, 0.5, sdRoundedBox(p, halfBox, r));
+    if (outside < 0.001) {
+        fragColor = vec4(0.0);
+        return;
+    }
     vec2 edgeDist = (totalSize * 0.5) - abs(p);
     float edgeFade = smoothstep(0.0, 4.0, min(edgeDist.x, edgeDist.y));
+    if (edgeFade < 0.001) {
+        fragColor = vec4(0.0);
+        return;
+    }
 
     float dContact = max(sdRoundedBox(p - vec2(0.0, 1.0), halfBox, r), 0.0);
     float cFalloff = exp(-(dContact * dContact) / (2.0 * 2.0 * 2.0));

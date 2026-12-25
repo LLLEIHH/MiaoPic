@@ -208,7 +208,19 @@ pub fn decode_overview_file(
         };
         drop(bytes);
         let down = box_downsample_interleaved(&raw, rnw, rnh, ch, target)?;
-        drop(raw);
+        // 预算内的非流式大图顺手装入单槽会话缓存，后续视口瓦片裁剪 < 1 ms 命中，彻底避免二次全图解码
+        if raw.len() <= SESSION_CACHE_MAX_BYTES {
+            *tile_session_cache().lock() = Some(Arc::new(CachedTileSession {
+                path: path.to_path_buf(),
+                mtime_ns,
+                file_len,
+                width: rnw,
+                height: rnh,
+                channels: ch,
+                pixels: raw,
+                icc: ricc.clone(),
+            }));
+        }
         (down, rnw, rnh, ricc)
     };
 

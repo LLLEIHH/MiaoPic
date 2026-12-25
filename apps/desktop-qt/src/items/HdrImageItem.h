@@ -186,6 +186,7 @@ private:
     uint64_t m_requestSeq = 0;
     uint64_t m_textureGeneration = 0;
     uint64_t m_lutGeneration = 0;
+    bool m_lutDirty = true;
     bool m_sdrLutActive = false;
     bool m_hdrLutActive = false;
     std::shared_ptr<const Lut3DBuffer> m_sdrLutBuffer;

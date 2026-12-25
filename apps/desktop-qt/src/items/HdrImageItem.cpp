@@ -90,7 +90,6 @@ HdrImageItem::HdrImageItem(QQuickItem* parent) : QQuickItem(parent) {
         connect(colorCtrl, &ColorController::canvasLutChanged, this, &HdrImageItem::refreshCanvasLut,
                 Qt::UniqueConnection);
     }
-    refreshCanvasLut();
 }
 
 HdrImageItem::~HdrImageItem() {
@@ -134,6 +133,7 @@ void HdrImageItem::setActive(bool active) {
         ++m_requestSeq;
         cancelActiveHdrWaiter();
         if (m_hdrViewport) {
+            m_hdrViewport->setLutBuffer(nullptr, 0, false);
             if (m_hdrViewport->isRhiFailed()) {
                 destroyNativeViewport();
             } else {
@@ -146,11 +146,17 @@ void HdrImageItem::setActive(bool active) {
             emit viewportStateChanged();
         }
         clearBuffers();
+        m_sdrLutBuffer.reset();
+        m_hdrLutBuffer.reset();
+        m_sdrLutActive = false;
+        m_hdrLutActive = false;
+        m_lutDirty = true;
         releaseSceneGraphTextureAsync();
         m_status = QStringLiteral("idle");
         emit loadStateChanged();
         update();
     } else {
+        if (m_lutDirty) refreshCanvasLut();
         scheduleDecode();
     }
 }
@@ -198,6 +204,14 @@ void HdrImageItem::applyReadyEntry(HdrPreviewEntry entry) {
 }
 
 void HdrImageItem::refreshCanvasLut() {
+    if (!m_active) {
+        m_lutDirty = true;
+        m_sdrLutActive = m_hdrLutActive = false;
+        m_sdrLutBuffer.reset();
+        m_hdrLutBuffer.reset();
+        return;
+    }
+    m_lutDirty = false;
     auto* colorCtrl = ColorController::singletonSlot();
     if (!colorCtrl) {
         m_sdrLutActive = m_hdrLutActive = false;
@@ -212,10 +226,8 @@ void HdrImageItem::refreshCanvasLut() {
     m_sdrLutActive = nextSdrActive && static_cast<bool>(m_sdrLutBuffer);
     m_hdrLutActive = nextHdrActive && static_cast<bool>(m_hdrLutBuffer);
     ++m_lutGeneration;
-    if (m_active) {
-        syncNativeHdrViewport();
-        update();
-    }
+    syncNativeHdrViewport();
+    update();
 }
 
 void HdrImageItem::scheduleDecode() {

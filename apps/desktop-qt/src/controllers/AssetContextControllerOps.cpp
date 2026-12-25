@@ -576,9 +576,9 @@ void AssetContextController::moveAssetsToSystemTrash(const QStringList& assetIds
                 releaseBusy();
                 return;
             }
-            if (res.isOk()) {
+            auto applySnapshotAssets = [targets, indexById](const QByteArray& payloadUtf8) {
                 const QJsonArray assetsArr =
-                    JsonUtil::parseObject(res.payloadJsonUtf8).value(QStringLiteral("assets")).toArray();
+                    JsonUtil::parseObject(payloadUtf8).value(QStringLiteral("assets")).toArray();
                 for (const QJsonValue& v : assetsArr) {
                     if (!v.isObject()) continue;
                     const QJsonObject a = v.toObject();
@@ -593,57 +593,133 @@ void AssetContextController::moveAssetsToSystemTrash(const QStringList& assetIds
                         t.resolved = true;
                     }
                 }
-            }
-            QStringList stillUnresolved;
-            for (const QString& aid : unresolvedIds) {
-                const auto it = indexById.constFind(aid);
-                if (it != indexById.constEnd() && !(*targets)[it.value()].resolved) {
-                    stillUnresolved.append(aid);
+            };
+            if (res.isOk()) applySnapshotAssets(res.payloadJsonUtf8);
+
+            auto collectRemaining = [targets, indexById, unresolvedIds]() {
+                QStringList rem;
+                for (const QString& aid : unresolvedIds) {
+                    const auto it = indexById.constFind(aid);
+                    if (it != indexById.constEnd() && !(*targets)[it.value()].resolved) {
+                        rem.append(aid);
+                    }
                 }
-            }
+                return rem;
+            };
+
+            auto runBoundedDetailFallback = [this, epoch, dbPath, targets, indexById,
+                                             runTrashOnPool,
+                                             releaseBusy](QStringList fallbackIds) {
+                if (fallbackIds.isEmpty() || m_engine == nullptr || !m_engine->ready()) {
+                    runTrashOnPool();
+                    return;
+                }
+                struct FallbackQueue {
+                    QStringList ids;
+                    qsizetype nextIdx = 0;
+                    int inFlight = 0;
+                    bool finished = false;
+                };
+                auto queue = std::make_shared<FallbackQueue>(
+                    FallbackQueue{std::move(fallbackIds), 0, 0, false});
+                const QByteArray dbUtf8 = dbPath.toUtf8();
+                constexpr int kMaxConcurrentDetails = 4;
+
+                auto pump = std::make_shared<std::function<void()>>();
+                auto finishQueue = [queue, pump](bool runTrash, const auto& trashFn,
+                                                 const auto& releaseFn) {
+                    queue->finished = true;
+                    *pump = nullptr;
+                    if (runTrash) trashFn();
+                    else releaseFn();
+                };
+                *pump = [this, epoch, dbUtf8, targets, indexById, queue, pump, finishQueue,
+                         runTrashOnPool, releaseBusy]() {
+                    if (queue->finished) return;
+                    if (m_library == nullptr || m_library->libraryEpoch() != epoch) {
+                        finishQueue(false, runTrashOnPool, releaseBusy);
+                        return;
+                    }
+                    if (m_engine == nullptr || !m_engine->ready()) {
+                        finishQueue(true, runTrashOnPool, releaseBusy);
+                        return;
+                    }
+                    while (queue->inFlight < kMaxConcurrentDetails &&
+                           queue->nextIdx < queue->ids.size()) {
+                        const QString aid = queue->ids.at(queue->nextIdx++);
+                        ++queue->inFlight;
+                        auto onOneDone = [this, epoch, aid, targets, indexById, queue, pump,
+                                          finishQueue, runTrashOnPool,
+                                          releaseBusy](const FfiCallResult& dres) {
+                            --queue->inFlight;
+                            if (queue->finished) return;
+                            if (m_library != nullptr && m_library->libraryEpoch() == epoch &&
+                                dres.isOk()) {
+                                const QJsonObject obj = JsonUtil::parseObject(dres.payloadJsonUtf8);
+                                const auto it = indexById.constFind(aid);
+                                const QString p = obj.value(QStringLiteral("absPath")).toString();
+                                if (it != indexById.constEnd() && !p.isEmpty()) {
+                                    TrashTarget& t = (*targets)[it.value()];
+                                    t.absPath = p;
+                                    t.isOffline = obj.value(QStringLiteral("isOffline")).toBool();
+                                    t.resolved = true;
+                                }
+                            }
+                            if (m_library == nullptr || m_library->libraryEpoch() != epoch) {
+                                finishQueue(false, runTrashOnPool, releaseBusy);
+                                return;
+                            }
+                            if (queue->nextIdx >= queue->ids.size() && queue->inFlight == 0) {
+                                finishQueue(true, runTrashOnPool, releaseBusy);
+                            } else if (*pump) {
+                                (*pump)();
+                            }
+                        };
+                        FfiAsync::dispatchOrFail(
+                            m_engine->engineHandle(), m_engine->dispatcher(), this,
+                            miaopic_asset_detail_async, onOneDone, onOneDone, dbUtf8.constData(),
+                            aid.toUtf8().constData());
+                    }
+                    if (queue->inFlight == 0 && queue->nextIdx >= queue->ids.size() &&
+                        !queue->finished) {
+                        finishQueue(true, runTrashOnPool, releaseBusy);
+                    }
+                };
+                (*pump)();
+            };
+
+            const QStringList stillUnresolved = collectRemaining();
             if (stillUnresolved.isEmpty() || m_engine == nullptr || !m_engine->ready()) {
                 runTrashOnPool();
                 return;
             }
-            auto remaining = std::make_shared<int>(static_cast<int>(stillUnresolved.size()));
-            const QByteArray dbUtf8 = dbPath.toUtf8();
-            for (const QString& aid : stillUnresolved) {
-                FfiAsync::dispatchOrFail(
-                    m_engine->engineHandle(), m_engine->dispatcher(), this,
-                    miaopic_asset_detail_async,
-                    [this, epoch, aid, targets, indexById, remaining, runTrashOnPool,
-                     releaseBusy](const FfiCallResult& dres) {
-                        if (m_library != nullptr && m_library->libraryEpoch() == epoch &&
-                            dres.isOk()) {
-                            const QJsonObject obj = JsonUtil::parseObject(dres.payloadJsonUtf8);
-                            const auto it = indexById.constFind(aid);
-                            const QString p = obj.value(QStringLiteral("absPath")).toString();
-                            if (it != indexById.constEnd() && !p.isEmpty()) {
-                                TrashTarget& t = (*targets)[it.value()];
-                                t.absPath = p;
-                                t.isOffline = obj.value(QStringLiteral("isOffline")).toBool();
-                                t.resolved = true;
-                            }
-                        }
-                        if (--(*remaining) == 0) {
-                            if (m_library == nullptr || m_library->libraryEpoch() != epoch) {
-                                releaseBusy();
-                            } else {
-                                runTrashOnPool();
-                            }
-                        }
-                    },
-                    [this, epoch, remaining, runTrashOnPool, releaseBusy](const FfiCallResult&) {
-                        if (--(*remaining) == 0) {
-                            if (m_library == nullptr || m_library->libraryEpoch() != epoch) {
-                                releaseBusy();
-                            } else {
-                                runTrashOnPool();
-                            }
-                        }
-                    },
-                    dbUtf8.constData(), aid.toUtf8().constData());
-            }
+            // 二次批量查询回收站分组（默认 snapshot 过滤 is_trashed = 0，回收站内批量删入系统回收站可单次批量解析）
+            const QJsonObject trashSnapReq{
+                {QStringLiteral("includeMeta"), false},
+                {QStringLiteral("section"), QStringLiteral("trash")},
+                {QStringLiteral("assetIds"), QJsonArray::fromStringList(stillUnresolved)},
+            };
+            FfiAsync::dispatchOrFail(
+                m_engine->engineHandle(), m_engine->dispatcher(), this,
+                miaopic_library_snapshot_async,
+                [this, epoch, applySnapshotAssets, collectRemaining, runBoundedDetailFallback,
+                 releaseBusy](const FfiCallResult& tres) {
+                    if (m_library == nullptr || m_library->libraryEpoch() != epoch) {
+                        releaseBusy();
+                        return;
+                    }
+                    if (tres.isOk()) applySnapshotAssets(tres.payloadJsonUtf8);
+                    runBoundedDetailFallback(collectRemaining());
+                },
+                [this, epoch, stillUnresolved, runBoundedDetailFallback,
+                 releaseBusy](const FfiCallResult&) {
+                    if (m_library == nullptr || m_library->libraryEpoch() != epoch) {
+                        releaseBusy();
+                        return;
+                    }
+                    runBoundedDetailFallback(stillUnresolved);
+                },
+                dbPath.toUtf8().constData(), JsonUtil::toCompact(trashSnapReq).constData());
         },
         [runTrashOnPool](const FfiCallResult&) { runTrashOnPool(); }, dbPath.toUtf8().constData(),
         JsonUtil::toCompact(snapReq).constData());

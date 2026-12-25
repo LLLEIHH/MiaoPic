@@ -8,6 +8,7 @@ Item {
     id: barRoot
 
     property Item backdropSource: null
+    property bool throttleActive: false
     property bool drawerOpen: false
     property bool inDetachedWindow: false
     property real canvasZoom: 1.0
@@ -57,6 +58,7 @@ Item {
             backdropSource: barRoot.backdropSource
             enableBackdropBlur: barRoot.backdropSource !== null
             liveBackdrop: true
+            throttleActive: barRoot.throttleActive
             captureEpoch: barRoot.glassEpoch
             tintColor: Theme.glassHud
             borderColor: Theme.borderHud
@@ -252,6 +254,7 @@ Item {
             backdropSource: barRoot.backdropSource
             enableBackdropBlur: barRoot.backdropSource !== null
             liveBackdrop: true
+            throttleActive: barRoot.throttleActive
             captureEpoch: barRoot.glassEpoch + (subCapsule.transformSettled ? 1 : 0)
             tintColor: Theme.glassPopover
             borderColor: Theme.borderHud

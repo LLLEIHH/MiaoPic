@@ -12,6 +12,7 @@ Item {
     property bool open: true
     property Item backdropSource: null
     property bool throttleActive: false
+    property bool backdropFrozen: false
     property var selectedAssetIds: []
     property bool attachImages: true
     property bool _appeared: false
@@ -33,6 +34,7 @@ Item {
         anchors.fill: parent
         backdropSource: sidebarRoot.backdropSource
         throttleActive: sidebarRoot.throttleActive
+        freezeBackdrop: sidebarRoot.backdropFrozen
         tintColor: Theme.glassDrawer
         borderColor: Theme.borderHud
         cornerRadius: Theme.radiusInspector

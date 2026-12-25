@@ -5,6 +5,7 @@ pub mod lut3d;
 pub mod probe;
 pub mod transform;
 
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -13,7 +14,7 @@ use moxcms::{
     ColorProfile, DataColorSpace, Layout, ToneReprCurve, Transform16BitExecutor,
     Transform8BitExecutor, TransformExecutor,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use crate::media::hdr;
 
@@ -117,6 +118,44 @@ pub struct ColorCore {
     cmyk: RwLock<ActiveCmykState>,
 }
 
+type DynF32Transform = Arc<dyn TransformExecutor<f32> + Send + Sync>;
+
+struct SmallLru<V> {
+    cap: usize,
+    entries: Mutex<VecDeque<([u8; 32], V)>>,
+}
+
+impl<V: Clone> SmallLru<V> {
+    fn new(cap: usize) -> Self {
+        Self { cap, entries: Mutex::new(VecDeque::with_capacity(cap)) }
+    }
+
+    fn get_or_insert_with(&self, key: [u8; 32], build: impl FnOnce() -> V) -> V {
+        {
+            let mut guard = self.entries.lock();
+            if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+                let entry = guard.remove(pos).unwrap();
+                let val = entry.1.clone();
+                guard.push_back(entry);
+                return val;
+            }
+        }
+        let val = build();
+        let mut guard = self.entries.lock();
+        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+            let entry = guard.remove(pos).unwrap();
+            let existing = entry.1.clone();
+            guard.push_back(entry);
+            return existing;
+        }
+        if guard.len() >= self.cap {
+            guard.pop_front();
+        }
+        guard.push_back((key, val.clone()));
+        val
+    }
+}
+
 impl ColorCore {
     pub fn global() -> &'static Self {
         static CORE: OnceLock<ColorCore> = OnceLock::new();
@@ -126,7 +165,8 @@ impl ColorCore {
     fn new() -> Self {
         let srgb_profile = ColorProfile::new_srgb();
         let mut linear_srgb_profile = ColorProfile::new_srgb();
-        let linear_trc = ToneReprCurve::Parametric(vec![1.0]);
+        // ICC 标准空 LUT 恒等线性曲线（moxcms 走零 powf 的 ToneCurveEvaluatorLinear，正负扩展域均无损直通）
+        let linear_trc = ToneReprCurve::Lut(vec![]);
         linear_srgb_profile.red_trc = Some(linear_trc.clone());
         linear_srgb_profile.green_trc = Some(linear_trc.clone());
         linear_srgb_profile.blue_trc = Some(linear_trc.clone());
@@ -379,12 +419,23 @@ impl ColorCore {
         &self,
         embedded_icc: Option<&[u8]>,
     ) -> Result<(Arc<Transform8BitExecutor>, bool), String> {
-        if let Some(prof) = embedded_icc
-            .filter(|b| !b.is_empty())
-            .and_then(|b| ColorProfile::new_from_slice(b).ok())
-            .filter(|p| p.color_space == DataColorSpace::Cmyk)
-        {
-            if let Ok(t) = prof.create_transform_8bit(Layout::Rgba, &self.srgb_profile, Layout::Rgb, transform::cmyk_transform_options()) {
+        type Cmyk8Cache = SmallLru<Option<Arc<Transform8BitExecutor>>>;
+        static CACHE: OnceLock<Cmyk8Cache> = OnceLock::new();
+        if let Some(icc) = embedded_icc.filter(|b| !b.is_empty()) {
+            let key = *blake3::hash(icc).as_bytes();
+            let cached = CACHE.get_or_init(|| SmallLru::new(32)).get_or_insert_with(key, || {
+                let prof = ColorProfile::new_from_slice(icc)
+                    .ok()
+                    .filter(|p| p.color_space == DataColorSpace::Cmyk)?;
+                prof.create_transform_8bit(
+                    Layout::Rgba,
+                    &self.srgb_profile,
+                    Layout::Rgb,
+                    transform::cmyk_transform_options(),
+                )
+                .ok()
+            });
+            if let Some(t) = cached {
                 return Ok((t, true));
             }
         }
@@ -402,59 +453,102 @@ impl ColorCore {
         &self,
         embedded_icc: Option<&[u8]>,
     ) -> Result<(Arc<Transform16BitExecutor>, bool), String> {
-        if let Some(prof) = embedded_icc
-            .filter(|b| !b.is_empty())
-            .and_then(|b| ColorProfile::new_from_slice(b).ok())
-            .filter(|p| p.color_space == DataColorSpace::Cmyk)
-        {
-            if let Ok(t) = prof.create_transform_16bit(Layout::Rgba, &self.srgb_profile, Layout::Rgb, transform::cmyk_transform_options()) {
+        type Cmyk16Cache = SmallLru<Option<Arc<Transform16BitExecutor>>>;
+        static CACHE: OnceLock<Cmyk16Cache> = OnceLock::new();
+        if let Some(icc) = embedded_icc.filter(|b| !b.is_empty()) {
+            let key = *blake3::hash(icc).as_bytes();
+            let cached = CACHE.get_or_init(|| SmallLru::new(32)).get_or_insert_with(key, || {
+                let prof = ColorProfile::new_from_slice(icc)
+                    .ok()
+                    .filter(|p| p.color_space == DataColorSpace::Cmyk)?;
+                prof.create_transform_16bit(
+                    Layout::Rgba,
+                    &self.srgb_profile,
+                    Layout::Rgb,
+                    transform::cmyk_transform_options(),
+                )
+                .ok()
+            });
+            if let Some(t) = cached {
                 return Ok((t, true));
             }
         }
         Ok((Arc::clone(&self.cmyk.read().t16_srgb), false))
     }
 
-    /// 轨 B 专用：创建 `CMYK f32 [0..1] → Linear Display P3 f32` 变换（优先内嵌 ICC，否则回退活动 CMYK 配置）。
+    /// 轨 B 专用：创建并 LRU 缓存 `CMYK f32 [0..1] → Linear Display P3 f32` 变换（优先内嵌 ICC，否则回退活动 CMYK 配置）。
     pub fn resolve_cmyk_to_linear_p3_f32(
         &self,
         embedded_icc: Option<&[u8]>,
     ) -> Result<Arc<dyn TransformExecutor<f32> + Send + Sync>, String> {
+        type CmykP3Cache = SmallLru<Option<DynF32Transform>>;
+        static CACHE: OnceLock<CmykP3Cache> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| SmallLru::new(32));
         let mut opts = transform::cmyk_transform_options();
         opts.allow_extended_range_rgb_xyz = true;
-        if let Some(prof) = embedded_icc
-            .filter(|b| !b.is_empty())
-            .and_then(|b| ColorProfile::new_from_slice(b).ok())
-            .filter(|p| p.color_space == DataColorSpace::Cmyk)
-        {
-            if let Ok(t) = prof.create_transform_f32(
-                Layout::Rgba,
-                &self.linear_p3_profile,
-                Layout::Rgb,
-                opts,
-            ) {
+
+        if let Some(icc) = embedded_icc.filter(|b| !b.is_empty()) {
+            let key = *blake3::hash(icc).as_bytes();
+            let cached = cache.get_or_insert_with(key, || {
+                let prof = ColorProfile::new_from_slice(icc)
+                    .ok()
+                    .filter(|p| p.color_space == DataColorSpace::Cmyk)?;
+                prof.create_transform_f32(Layout::Rgba, &self.linear_p3_profile, Layout::Rgb, opts)
+                    .ok()
+            });
+            if let Some(t) = cached {
                 return Ok(t);
             }
         }
-        let prof = self.cmyk.read().profile.clone();
-        prof.create_transform_f32(Layout::Rgba, &self.linear_p3_profile, Layout::Rgb, opts)
-            .map_err(|e| format!("创建 CMYK→LinearP3 变换失败: {e:?}"))
+
+        let active_bytes = self.active_cmyk_bytes();
+        let active_key = *blake3::hash(&active_bytes).as_bytes();
+        if let Some(t) = cache.get_or_insert_with(active_key, || {
+            let prof = self.cmyk.read().profile.clone();
+            prof.create_transform_f32(Layout::Rgba, &self.linear_p3_profile, Layout::Rgb, opts)
+                .ok()
+        }) {
+            return Ok(t);
+        }
+        Err("创建 CMYK→LinearP3 变换失败".into())
     }
 
-    /// 轨 B 专用：创建 `RGB f32 [0..1] → Linear Display P3 f32` 变换（支持内嵌宽色域 ICC 或 sRGB 16-bit 线性化）。
+    /// 轨 B 专用：创建并 LRU 缓存 `RGB f32 [0..1] → Linear Display P3 f32` 变换（支持内嵌宽色域 ICC 或 sRGB 16-bit 线性化）。
     pub fn build_rgb_to_linear_p3_f32(
         &self,
         embedded_icc: Option<&[u8]>,
     ) -> Result<(Arc<dyn TransformExecutor<f32> + Send + Sync>, String), String> {
-        let owned = embedded_icc
-            .filter(|b| !b.is_empty())
-            .and_then(|b| ColorProfile::new_from_slice(b).ok())
-            .filter(|p| p.color_space == DataColorSpace::Rgb);
-        let label = owned
-            .as_ref()
-            .map(|p| icc_store::profile_display_name(p, "Wide RGB"))
-            .unwrap_or_else(|| "sRGB".to_string());
-        let src = owned.as_ref().unwrap_or(&self.srgb_profile);
-        let t = src
+        type RgbP3Cache = SmallLru<Option<(DynF32Transform, String)>>;
+        static CACHE: OnceLock<RgbP3Cache> = OnceLock::new();
+        static DEFAULT_SRGB_P3: OnceLock<DynF32Transform> = OnceLock::new();
+
+        if let Some(icc) = embedded_icc.filter(|b| !b.is_empty()) {
+            let key = *blake3::hash(icc).as_bytes();
+            let cached = CACHE.get_or_init(|| SmallLru::new(32)).get_or_insert_with(key, || {
+                let prof = ColorProfile::new_from_slice(icc)
+                    .ok()
+                    .filter(|p| p.color_space == DataColorSpace::Rgb)?;
+                let label = icc_store::profile_display_name(&prof, "Wide RGB");
+                let t = prof
+                    .create_transform_f32(
+                        Layout::Rgb,
+                        &self.linear_p3_profile,
+                        Layout::Rgb,
+                        transform::rgb_transform_options(true),
+                    )
+                    .ok()?;
+                Some((t, label))
+            });
+            if let Some((t, label)) = cached {
+                return Ok((t, label));
+            }
+        }
+
+        if let Some(t) = DEFAULT_SRGB_P3.get() {
+            return Ok((Arc::clone(t), "sRGB".to_string()));
+        }
+        let t = self
+            .srgb_profile
             .create_transform_f32(
                 Layout::Rgb,
                 &self.linear_p3_profile,
@@ -462,7 +556,8 @@ impl ColorCore {
                 transform::rgb_transform_options(true),
             )
             .map_err(|e| format!("创建 RGB→LinearP3 变换失败: {e:?}"))?;
-        Ok((t, label))
+        let _ = DEFAULT_SRGB_P3.set(Arc::clone(&t));
+        Ok((t, "sRGB".to_string()))
     }
 
     /// 严格识别标准非线性 sRGB ICC（64 项内容哈希 LRU 缓存，避免每张缩略图重复解析 ICC 与跑 4 点 moxcms 探针；绝不误判含 `"sRGB"` 字样的显示器校准配置）。

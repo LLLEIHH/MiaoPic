@@ -118,7 +118,10 @@ void LibraryController::shutdown(bool silent) {
     m_buffer.reset();
     m_index.reset();
     m_folderModel.clear();
+    m_folderNameById.clear();
     m_offlineRoots.clear();
+    m_lastOnlineRootCount = -1;
+    m_lastOfflineRootCount = -1;
     m_watcherCount = 0;
     m_watcherSummary = QStringLiteral("未监听");
     m_libraryOpen = false;
@@ -227,6 +230,8 @@ void LibraryController::openLibrary(const QString& dbPath, bool readOnly, bool f
             }
             m_layoutUpToDate = false;
             m_didStartupPrewarm = false;
+            m_lastOnlineRootCount = -1;
+            m_lastOfflineRootCount = -1;
             m_scopePrewarmHints.clear();
             m_scopePrewarmOrder.clear();
             m_lastError.clear();
@@ -359,6 +364,7 @@ struct LibraryController::ParsedSnapshotData {
     int countUntagged = 0;
     int countTrashed = 0;
     QJsonArray folderTreeArr;
+    QHash<QString, QString> folderNameById;
     QVariantList tags;
     QVariantList subfolders;
     QVector<QPair<QString, MediaSourceEntry>> folderPreviewEntries;
@@ -371,6 +377,7 @@ struct LibraryController::ParsedSnapshotData {
     int layoutColumns = 0;
     QString layoutViewMode;
     double layoutFooterHeight = 0.0;
+    bool prewarmedInWorker = false;
 };
 
 QHash<QString, int> LibraryController::collectPrevThumbRevs() const {
@@ -444,6 +451,19 @@ std::shared_ptr<LibraryController::ParsedSnapshotData> LibraryController::parseS
         out->countUntagged = countsObj.value(QStringLiteral("untagged")).toInt();
         out->countTrashed = countsObj.value(QStringLiteral("trashed")).toInt();
         out->folderTreeArr = obj.value(QStringLiteral("folderTree")).toArray();
+        auto collectFolderNames = [&](auto&& self, const QJsonArray& arr) -> void {
+            for (const QJsonValue& v : arr) {
+                if (!v.isObject()) continue;
+                const QJsonObject fObj = v.toObject();
+                const QString fid = fObj.value(QStringLiteral("id")).toString();
+                if (!fid.isEmpty()) {
+                    out->folderNameById.insert(fid, fObj.value(QStringLiteral("name")).toString());
+                }
+                const QJsonArray children = fObj.value(QStringLiteral("children")).toArray();
+                if (!children.isEmpty()) self(self, children);
+            }
+        };
+        collectFolderNames(collectFolderNames, out->folderTreeArr);
         out->tags = JsonUtil::toVariantMapList(obj.value(QStringLiteral("tags")).toArray());
     }
 
@@ -582,6 +602,7 @@ std::shared_ptr<LibraryController::ParsedSnapshotData> LibraryController::parseS
                 dispatchThumbPrewarm(prewarmPolicy.cacheRoot, prewarmPolicy.bucket,
                                      prewarmPolicy.tier, prewarmPolicy.displayTier,
                                      prewarmPolicy.displayEdge, 0, 1, firstScreen, 36);
+                out->prewarmedInWorker = true;
             }
         }
         if (!out->folderPreviewEntries.isEmpty()) {
@@ -975,6 +996,7 @@ void LibraryController::applyParsedSnapshot(std::shared_ptr<ParsedSnapshotData> 
         m_countUntagged = parsed->countUntagged;
         m_countTrashed = parsed->countTrashed;
         m_folderModel.setTreeFromJson(parsed->folderTreeArr);
+        m_folderNameById = std::move(parsed->folderNameById);
         m_tags = std::move(parsed->tags);
     }
 
@@ -1001,7 +1023,11 @@ void LibraryController::applyParsedSnapshot(std::shared_ptr<ParsedSnapshotData> 
         m_mediaRegistry->upsertSources(parsed->assetMediaEntries);
     }
     rememberScopePrewarmHints(currentScopeCacheKey());
-    triggerStartupThumbPrewarm();
+    if (parsed->prewarmedInWorker) {
+        m_didStartupPrewarm = true;
+    } else {
+        triggerStartupThumbPrewarm();
+    }
 
     // 先更新子文件夹分区高度，再通知瀑布流挂载首屏卡片，避免 topPadding 滞后引发二次重挂载与误拉缩略图
     if (subsChanged) emit subfoldersChanged();

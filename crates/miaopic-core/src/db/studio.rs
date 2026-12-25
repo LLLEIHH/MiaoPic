@@ -607,9 +607,28 @@ pub fn library_insights(conn: &Connection) -> MiaoResult<LibraryInsights> {
     // 洞察查询包裹在单次 DEFERRED 快照事务中：消除跨查询撕裂读并避免重复获取读锁
     let _read_tx = DeferredReadTx::begin(conn)?;
 
-    let (total_assets, total_bytes, rated_count, five_star_count, hdr_count, cmyk_count, offline_count): (
-        i64, i64, i64, i64, i64, i64, i64,
-    ) = conn
+    struct CoreAgg {
+        total_assets: i64,
+        total_bytes: i64,
+        rated_count: i64,
+        five_star_count: i64,
+        hdr_count: i64,
+        cmyk_count: i64,
+        offline_count: i64,
+        untagged_count: i64,
+        orphan_count: i64,
+        res_4k_cnt: i64,
+        res_4k_bytes: i64,
+        res_2k_cnt: i64,
+        res_2k_bytes: i64,
+        res_hd_cnt: i64,
+        res_hd_bytes: i64,
+        res_lt_cnt: i64,
+        res_lt_bytes: i64,
+    }
+
+    // 单遍扫描 assets 同步汇总基础统计、4 档分辨率分桶、无标签与未归类计数（消去 3 次独立全表扫描）
+    let agg = conn
         .prepare_cached(
             "SELECT
                 COUNT(*),
@@ -618,11 +637,41 @@ pub fn library_insights(conn: &Connection) -> MiaoResult<LibraryInsights> {
                 COALESCE(SUM(CASE WHEN a.rating >= 5 THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN a.hdr_type != 'none' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN UPPER(a.color_mode) = 'CMYK' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN a.is_offline = 1 OR r.is_offline = 1 THEN 1 ELSE 0 END), 0)
+                COALESCE(SUM(CASE WHEN a.is_offline = 1 OR r.is_offline = 1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN NOT EXISTS (SELECT 1 FROM asset_tags at WHERE at.asset_id = a.id) THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN NOT EXISTS (SELECT 1 FROM asset_folders af WHERE af.asset_id = a.id) THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN MAX(a.natural_width, a.natural_height) >= 3840 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN MAX(a.natural_width, a.natural_height) >= 3840 THEN a.file_size ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN MAX(a.natural_width, a.natural_height) >= 2048 AND MAX(a.natural_width, a.natural_height) < 3840 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN MAX(a.natural_width, a.natural_height) >= 2048 AND MAX(a.natural_width, a.natural_height) < 3840 THEN a.file_size ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN MAX(a.natural_width, a.natural_height) >= 1280 AND MAX(a.natural_width, a.natural_height) < 2048 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN MAX(a.natural_width, a.natural_height) >= 1280 AND MAX(a.natural_width, a.natural_height) < 2048 THEN a.file_size ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN MAX(a.natural_width, a.natural_height) < 1280 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN MAX(a.natural_width, a.natural_height) < 1280 THEN a.file_size ELSE 0 END), 0)
              FROM assets a JOIN library_roots r ON r.id = a.root_id
              WHERE a.is_trashed = 0",
         )?
-        .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?;
+        .query_row([], |r| {
+            Ok(CoreAgg {
+                total_assets: r.get(0)?,
+                total_bytes: r.get(1)?,
+                rated_count: r.get(2)?,
+                five_star_count: r.get(3)?,
+                hdr_count: r.get(4)?,
+                cmyk_count: r.get(5)?,
+                offline_count: r.get(6)?,
+                untagged_count: r.get(7)?,
+                orphan_count: r.get(8)?,
+                res_4k_cnt: r.get(9)?,
+                res_4k_bytes: r.get(10)?,
+                res_2k_cnt: r.get(11)?,
+                res_2k_bytes: r.get(12)?,
+                res_hd_cnt: r.get(13)?,
+                res_hd_bytes: r.get(14)?,
+                res_lt_cnt: r.get(15)?,
+                res_lt_bytes: r.get(16)?,
+            })
+        })?;
 
     let count_of = |sql: &str| -> MiaoResult<i64> {
         Ok(conn.prepare_cached(sql)?.query_row([], |r| r.get(0))?)
@@ -648,28 +697,12 @@ pub fn library_insights(conn: &Connection) -> MiaoResult<LibraryInsights> {
         true,
     )?;
 
-    let mut res_map: HashMap<String, BucketCount> = query_buckets(
-        conn,
-        "SELECT CASE
-             WHEN MAX(natural_width, natural_height) >= 3840 THEN '4K+'
-             WHEN MAX(natural_width, natural_height) >= 2048 THEN '2K - 4K'
-             WHEN MAX(natural_width, natural_height) >= 1280 THEN 'HD - 2K'
-             ELSE '< HD'
-         END AS tier, COUNT(*), COALESCE(SUM(file_size), 0)
-         FROM assets WHERE is_trashed = 0 GROUP BY tier",
-        true,
-    )?
-    .into_iter()
-    .map(|b| (b.label.clone(), b))
-    .collect();
-    let resolutions = ["4K+", "2K - 4K", "HD - 2K", "< HD"]
-        .into_iter()
-        .map(|k| {
-            res_map
-                .remove(k)
-                .unwrap_or(BucketCount { label: k.to_string(), count: 0, bytes: 0 })
-        })
-        .collect();
+    let resolutions = vec![
+        BucketCount { label: "4K+".to_string(), count: agg.res_4k_cnt, bytes: agg.res_4k_bytes },
+        BucketCount { label: "2K - 4K".to_string(), count: agg.res_2k_cnt, bytes: agg.res_2k_bytes },
+        BucketCount { label: "HD - 2K".to_string(), count: agg.res_hd_cnt, bytes: agg.res_hd_bytes },
+        BucketCount { label: "< HD".to_string(), count: agg.res_lt_cnt, bytes: agg.res_lt_bytes },
+    ];
 
     let top_tags = query_buckets(
         conn,
@@ -682,27 +715,21 @@ pub fn library_insights(conn: &Connection) -> MiaoResult<LibraryInsights> {
     )?;
 
     Ok(LibraryInsights {
-        total_assets,
-        total_bytes,
+        total_assets: agg.total_assets,
+        total_bytes: agg.total_bytes,
         total_folders: count_of("SELECT COUNT(*) FROM folders")?,
         total_tags: count_of("SELECT COUNT(*) FROM tags")?,
         total_boards: count_of("SELECT COUNT(*) FROM boards")?,
         total_smart_folders: count_of("SELECT COUNT(*) FROM smart_folders")?,
         total_annotations: count_of("SELECT COUNT(*) FROM asset_annotations").unwrap_or(0),
-        untagged_count: count_of(
-            "SELECT COUNT(*) FROM assets a WHERE a.is_trashed = 0
-             AND NOT EXISTS (SELECT 1 FROM asset_tags at WHERE at.asset_id = a.id)",
-        )?,
-        orphan_count: count_of(
-            "SELECT COUNT(*) FROM assets a WHERE a.is_trashed = 0
-             AND NOT EXISTS (SELECT 1 FROM asset_folders af WHERE af.asset_id = a.id)",
-        )?,
+        untagged_count: agg.untagged_count,
+        orphan_count: agg.orphan_count,
         trashed_count: count_of("SELECT COUNT(*) FROM assets WHERE is_trashed = 1")?,
-        offline_count,
-        rated_count,
-        five_star_count,
-        hdr_count,
-        cmyk_count,
+        offline_count: agg.offline_count,
+        rated_count: agg.rated_count,
+        five_star_count: agg.five_star_count,
+        hdr_count: agg.hdr_count,
+        cmyk_count: agg.cmyk_count,
         duplicate_extra_count,
         duplicate_reclaimable_bytes,
         formats,

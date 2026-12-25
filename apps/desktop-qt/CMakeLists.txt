@@ -82,6 +82,8 @@ add_library(miaopic_providers STATIC
     src/rendering/HdrViewportWindow.cpp
     src/rendering/SGBoardGridMaterial.h
     src/rendering/SGBoardGridMaterial.cpp
+    src/rendering/SGGrayscaleTextureMaterial.h
+    src/rendering/SGGrayscaleTextureMaterial.cpp
 )
 
 target_include_directories(miaopic_providers PUBLIC
@@ -372,6 +374,8 @@ qt_add_shaders(miaopic_controllers "miaopic_glyph_shaders"
         shaders/hdr_image.frag
         shaders/board_bg.vert
         shaders/board_bg.frag
+        shaders/tex_grayscale.vert
+        shaders/tex_grayscale.frag
 )
 
 # 编译 QML ShaderEffect 专用单通道 SDF 圆角裁切、严格蒙版、图标着色与玻璃高光着色器

@@ -278,7 +278,8 @@ fn decode_gain_map_jpeg(bytes: &[u8]) -> MiaoResult<GainMapBuffer> {
     let px = validate_decode_dims(w, h, "Ultra HDR Gain Map")?;
 
     let (out_cs, channels) = if info.components == 1 { (ColorSpace::Luma, 1) } else { (ColorSpace::RGB, 3) };
-    let data = JpegDecoder::new_with_options(std::io::Cursor::new(bytes), jpeg_opts(Some(out_cs)))
+    probe.set_options(jpeg_opts(Some(out_cs)));
+    let data = probe
         .decode()
         .map_err(|e| MiaoError::DecodeFailed(format!("Ultra HDR Gain Map 解码失败: {e:?}")))?;
     let expected = px

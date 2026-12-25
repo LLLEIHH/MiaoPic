@@ -415,49 +415,60 @@ void BoardController::beginTransform(const QStringList& nodeIds) {
 void BoardController::moveNodesInMemory(const QStringList& nodeIds, double dxWorld,
                                         double dyWorld) {
     if (nodeIds.isEmpty() || !canEditInMemory()) return;
-    const QSet<QString> moving(nodeIds.begin(), nodeIds.end());
-    QSet<QString> movedFrames;
+    const size_t nCount = m_nodes.size();
+    if (nCount == 0) return;
+
+    std::vector<uint8_t> isMoving(nCount, 0);
+    for (const QString& id : nodeIds) {
+        if (const int idx = findNodeIndex(id); idx >= 0) {
+            isMoving[static_cast<size_t>(idx)] = 1;
+        }
+    }
+    std::vector<uint8_t> movedFrame(nCount, 0);
+    std::vector<uint8_t> isAffected(nCount, 0);
     QVector<int> affectedRows;
     affectedRows.reserve(static_cast<qsizetype>(nodeIds.size()));
-    auto hasMovingAncestor = [&](const QString& startParent) -> bool {
-        QSet<QString> visited;
-        for (QString anc = startParent; !anc.isEmpty() && !visited.contains(anc);) {
-            if (moving.contains(anc)) return true;
-            visited.insert(anc);
-            const int pIdx = findNodeIndex(anc);
-            if (pIdx < 0) break;
-            anc = m_nodes[static_cast<size_t>(pIdx)].parentId;
+
+    // 基于节点下标 + 递增版本号的零堆分配防环祖先检测（彻底消除 60fps 拖拽期每节点 QSet 与 O(N*M) contains）
+    std::vector<uint32_t> visitStamp(nCount, 0);
+    uint32_t curStamp = 0;
+    auto hasAncestorFlag = [&](const QString& startParent,
+                               const std::vector<uint8_t>& flagVec) -> bool {
+        ++curStamp;
+        int pIdx = findNodeIndex(startParent);
+        while (pIdx >= 0 && visitStamp[static_cast<size_t>(pIdx)] != curStamp) {
+            if (flagVec[static_cast<size_t>(pIdx)]) return true;
+            visitStamp[static_cast<size_t>(pIdx)] = curStamp;
+            const QString& nextParent = m_nodes[static_cast<size_t>(pIdx)].parentId;
+            pIdx = nextParent.isEmpty() ? -1 : findNodeIndex(nextParent);
         }
         return false;
     };
-    for (size_t i = 0; i < m_nodes.size(); ++i) {
+
+    bool anyFrameMoved = false;
+    for (size_t i = 0; i < nCount; ++i) {
+        if (!isMoving[i]) continue;
         BoardNodeItemData& n = m_nodes[i];
-        if (!moving.contains(n.id)) continue;
         if (isNodeEffectivelyLocked(n.id)) continue;
         // 若任意祖先小画板也在本次移动集中，不重复叠加后代节点局部坐标（防祖孙嵌套双倍位移）
-        if (!n.parentId.isEmpty() && hasMovingAncestor(n.parentId)) continue;
+        if (!n.parentId.isEmpty() && hasAncestorFlag(n.parentId, isMoving)) continue;
         n.x += dxWorld;
         n.y += dyWorld;
         markDirtyUpsert(n.id);
+        isAffected[i] = 1;
         affectedRows.append(static_cast<int>(i));
-        if (n.nodeType == QStringLiteral("frame")) movedFrames.insert(n.id);
+        if (n.nodeType == QStringLiteral("frame")) {
+            movedFrame[i] = 1;
+            anyFrameMoved = true;
+        }
     }
     // 父小画板移动时，其所有后代节点的世界坐标 (wx, wy) 同步原地更新
-    if (!movedFrames.isEmpty()) {
-        for (size_t i = 0; i < m_nodes.size(); ++i) {
-            const BoardNodeItemData& n = m_nodes[i];
-            if (n.parentId.isEmpty()) continue;
-            QSet<QString> visited;
-            for (QString anc = n.parentId; !anc.isEmpty() && !visited.contains(anc);) {
-                if (movedFrames.contains(anc)) {
-                    const int row = static_cast<int>(i);
-                    if (!affectedRows.contains(row)) affectedRows.append(row);
-                    break;
-                }
-                visited.insert(anc);
-                const int pIdx = findNodeIndex(anc);
-                if (pIdx < 0) break;
-                anc = m_nodes[static_cast<size_t>(pIdx)].parentId;
+    if (anyFrameMoved) {
+        for (size_t i = 0; i < nCount; ++i) {
+            if (isAffected[i] || m_nodes[i].parentId.isEmpty()) continue;
+            if (hasAncestorFlag(m_nodes[i].parentId, movedFrame)) {
+                isAffected[i] = 1;
+                affectedRows.append(static_cast<int>(i));
             }
         }
     }

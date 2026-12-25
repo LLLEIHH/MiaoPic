@@ -6,7 +6,7 @@
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use parking_lot::Mutex;
@@ -25,6 +25,7 @@ use super::decode_color::{
     TiffRawPixels,
 };
 use super::format::{self, ImageFormat};
+use super::mem_budget::{global_preview_budget, precheck_image_header_64k};
 use super::psd::{self, PsdMode};
 use super::track_b::orient_interleaved;
 
@@ -48,6 +49,12 @@ pub struct SourcePixelSample {
     pub height: u32,
 }
 
+/// 按源色深紧凑保存 CMYK 油墨缓冲（8-bit 占一半常驻内存，16-bit 保留完整精度）。
+enum CmykBuf {
+    U8(Vec<u8>),
+    U16(Vec<u16>),
+}
+
 struct CachedSampleSource {
     path: PathBuf,
     mtime_ns: i128,
@@ -58,8 +65,8 @@ struct CachedSampleSource {
     bit_depth: u8,
     /// `width * height * 4` sRGB RGBA8（非预乘）
     srgb_rgba: Vec<u8>,
-    /// 可选 `width * height * 4` 正向油墨 CMYK（`0 = 0%`, `65535 = 100%`）
-    cmyk_u16: Option<Vec<u16>>,
+    /// 可选 `width * height * 4` 正向油墨 CMYK（8-bit `0..=255` 或 16-bit `0..=65535`）
+    cmyk: Option<CmykBuf>,
 }
 
 impl CachedSampleSource {
@@ -73,7 +80,7 @@ impl CachedSampleSource {
         color_mode: impl Into<String>,
         bit_depth: u8,
         srgb_rgba: Vec<u8>,
-        cmyk_u16: Option<Vec<u16>>,
+        cmyk: Option<CmykBuf>,
     ) -> Self {
         Self {
             path: path.to_path_buf(),
@@ -84,14 +91,19 @@ impl CachedSampleSource {
             color_mode: color_mode.into(),
             bit_depth,
             srgb_rgba,
-            cmyk_u16,
+            cmyk,
         }
     }
 }
 
-fn sample_cache() -> &'static Mutex<Option<CachedSampleSource>> {
-    static CACHE: OnceLock<Mutex<Option<CachedSampleSource>>> = OnceLock::new();
+fn sample_cache() -> &'static Mutex<Option<Arc<CachedSampleSource>>> {
+    static CACHE: OnceLock<Mutex<Option<Arc<CachedSampleSource>>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn sample_load_lock() -> &'static Mutex<()> {
+    static LOAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOAD_LOCK.get_or_init(|| Mutex::new(()))
 }
 
 /// 立即清空吸管单槽源文件像素缓存（关闭 Lightbox 或切库时调用）。
@@ -113,19 +125,34 @@ pub fn sample_source_pixel(path: &Path, norm_x: f64, norm_y: f64) -> MiaoResult<
         .map(|d| d.as_nanos() as i128)
         .unwrap_or(0);
 
-    {
+    if let Some(hit) = {
         let guard = sample_cache().lock();
-        if let Some(hit) = guard.as_ref() {
-            if hit.path == path && hit.mtime_ns == mtime_ns && hit.file_len == file_len {
-                return Ok(read_sample_from_cached(hit, norm_x, norm_y));
-            }
-        }
+        guard
+            .as_ref()
+            .filter(|h| h.path == path && h.mtime_ns == mtime_ns && h.file_len == file_len)
+            .cloned()
+    } {
+        return Ok(read_sample_from_cached(&hit, norm_x, norm_y));
     }
 
-    let loaded = load_sample_source(path, mtime_ns, file_len)?;
-    let out = read_sample_from_cached(&loaded, norm_x, norm_y);
-    *sample_cache().lock() = Some(loaded);
-    Ok(out)
+    // 单飞串行加载：避免 60fps 并发鼠标滑过触发多路重复整图解码巨型 PSD/TIFF
+    let loaded = {
+        let _load_guard = sample_load_lock().lock();
+        if let Some(hit) = {
+            let guard = sample_cache().lock();
+            guard
+                .as_ref()
+                .filter(|h| h.path == path && h.mtime_ns == mtime_ns && h.file_len == file_len)
+                .cloned()
+        } {
+            hit
+        } else {
+            let fresh = Arc::new(load_sample_source(path, mtime_ns, file_len)?);
+            *sample_cache().lock() = Some(Arc::clone(&fresh));
+            fresh
+        }
+    };
+    Ok(read_sample_from_cached(&loaded, norm_x, norm_y))
 }
 
 fn read_sample_from_cached(src: &CachedSampleSource, norm_x: f64, norm_y: f64) -> SourcePixelSample {
@@ -141,15 +168,17 @@ fn read_sample_from_cached(src: &CachedSampleSource, norm_x: f64, norm_y: f64) -
     } else {
         (0, 0, 0)
     };
-    let (has_cmyk, c, m, y, k) = src
-        .cmyk_u16
-        .as_deref()
-        .filter(|cmyk| o + 4 <= cmyk.len())
-        .map(|cmyk| {
+    let (has_cmyk, c, m, y, k) = match src.cmyk.as_ref() {
+        Some(CmykBuf::U8(buf)) if o + 4 <= buf.len() => {
+            let pct = |v: u8| ((f32::from(v) * 100.0 / 255.0) * 10.0).round() / 10.0;
+            (true, pct(buf[o]), pct(buf[o + 1]), pct(buf[o + 2]), pct(buf[o + 3]))
+        }
+        Some(CmykBuf::U16(buf)) if o + 4 <= buf.len() => {
             let pct = |v: u16| ((f32::from(v) * 100.0 / 65535.0) * 10.0).round() / 10.0;
-            (true, pct(cmyk[o]), pct(cmyk[o + 1]), pct(cmyk[o + 2]), pct(cmyk[o + 3]))
-        })
-        .unwrap_or((false, 0.0, 0.0, 0.0, 0.0));
+            (true, pct(buf[o]), pct(buf[o + 1]), pct(buf[o + 2]), pct(buf[o + 3]))
+        }
+        _ => (false, 0.0, 0.0, 0.0, 0.0),
+    };
     SourcePixelSample {
         has_cmyk, c, m, y, k, r, g, b,
         hex: format!("#{r:02X}{g:02X}{b:02X}"),
@@ -160,6 +189,20 @@ fn read_sample_from_cached(src: &CachedSampleSource, norm_x: f64, norm_y: f64) -
 }
 
 fn load_sample_source(path: &Path, mtime_ns: i128, file_len: u64) -> MiaoResult<CachedSampleSource> {
+    let est_bytes = match precheck_image_header_64k(path) {
+        Ok(pre) => {
+            if pre.is_progressive_jpeg_bomb() {
+                return Err(MiaoError::DecodeFailed(format!(
+                    "已拦截畸形超大 Progressive JPEG（{}×{}），拒绝吸管全量解码",
+                    pre.width, pre.height
+                )));
+            }
+            pre.estimated_decode_bytes
+        }
+        Err(_) => 32 * 1024 * 1024,
+    };
+    let _budget = global_preview_budget().acquire(est_bytes);
+
     let probe = decode::read_probe(path)?;
     let fmt = format::detect_format(path, &probe)?;
     match fmt {
@@ -189,6 +232,7 @@ fn load_psd_sample(path: &Path, mtime_ns: i128, file_len: u64) -> MiaoResult<Cac
     let file = File::open(path)?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let meta = psd::header::scan(&mut reader)?;
+    let n = validate_decode_dims(meta.width, meta.height, "PSD 吸管")?;
 
     if meta.mode == PsdMode::Cmyk
         && matches!(meta.depth, 8 | 16)
@@ -196,27 +240,27 @@ fn load_psd_sample(path: &Path, mtime_ns: i128, file_len: u64) -> MiaoResult<Cac
         && !meta.is_unmerged_placeholder()
     {
         if let Some(planes) = psd::read_planes_streaming(&mut reader, &meta, MAX_DECODE_ALLOC_BYTES)? {
-            let n = (meta.width as usize) * (meta.height as usize);
-            let mut cmyk_u16 = vec![0u16; n * 4];
-            let srgb_rgba = if meta.depth == 8 {
+            let (cmyk_buf, srgb_rgba) = if meta.depth == 8 {
                 let mut cmyk8 = vec![0u8; n * 4];
-                for (i, (dst8, dst16)) in cmyk8
-                    .chunks_exact_mut(4)
-                    .zip(cmyk_u16.chunks_exact_mut(4))
-                    .enumerate()
-                {
-                    let vals = [!planes[0][i], !planes[1][i], !planes[2][i], !planes[3][i]];
-                    dst8.copy_from_slice(&vals);
-                    for (o, &v) in dst16.iter_mut().zip(&vals) {
-                        *o = u16::from(v) * 257;
-                    }
+                for (i, dst8) in cmyk8.chunks_exact_mut(4).enumerate() {
+                    dst8[0] = !planes[0][i];
+                    dst8[1] = !planes[1][i];
+                    dst8[2] = !planes[2][i];
+                    dst8[3] = !planes[3][i];
                 }
-                let alpha = meta.has_alpha.then(|| planes[4].as_slice());
-                color_core::convert_cmyk8_to_srgb8(&cmyk8, alpha, meta.embedded_icc.as_deref())
-                    .map_err(MiaoError::DecodeFailed)?
+                let alpha = meta.has_alpha.then(|| planes[4].clone());
+                drop(planes);
+                let srgb = color_core::convert_cmyk8_to_srgb8(
+                    &cmyk8,
+                    alpha.as_deref(),
+                    meta.embedded_icc.as_deref(),
+                )
+                .map_err(MiaoError::DecodeFailed)?;
+                (CmykBuf::U8(cmyk8), srgb)
             } else {
                 let rd16 = |p: &[u8], i: usize| u16::from_be_bytes([p[i * 2], p[i * 2 + 1]]);
-                for (i, dst) in cmyk_u16.chunks_exact_mut(4).enumerate() {
+                let mut cmyk16 = vec![0u16; n * 4];
+                for (i, dst) in cmyk16.chunks_exact_mut(4).enumerate() {
                     dst[0] = !rd16(&planes[0], i);
                     dst[1] = !rd16(&planes[1], i);
                     dst[2] = !rd16(&planes[2], i);
@@ -225,16 +269,18 @@ fn load_psd_sample(path: &Path, mtime_ns: i128, file_len: u64) -> MiaoResult<Cac
                 let alpha: Option<Vec<u8>> = meta
                     .has_alpha
                     .then(|| (0..n).map(|i| (rd16(&planes[4], i) >> 8) as u8).collect());
-                color_core::convert_cmyk16_to_srgb8(
-                    &cmyk_u16,
+                drop(planes);
+                let srgb = color_core::convert_cmyk16_to_srgb8(
+                    &cmyk16,
                     alpha.as_deref(),
                     meta.embedded_icc.as_deref(),
                 )
-                .map_err(MiaoError::DecodeFailed)?
+                .map_err(MiaoError::DecodeFailed)?;
+                (CmykBuf::U16(cmyk16), srgb)
             };
             return Ok(CachedSampleSource::new(
                 path, mtime_ns, file_len, meta.width, meta.height,
-                "CMYK", meta.depth as u8, srgb_rgba, Some(cmyk_u16),
+                "CMYK", meta.depth as u8, srgb_rgba, Some(cmyk_buf),
             ));
         }
     }
@@ -266,13 +312,14 @@ fn try_load_cmyk_tiff_sample(
     };
 
     let icc_ref = raw.icc.as_deref();
-    let (cmyk_u16, srgb_rgba, has_alpha, bit_depth) = match raw.pixels {
+    let orient = extract_exif_orientation(ImageFormat::Tiff, bytes);
+    let (cmyk_buf, srgb_rgba, has_alpha, bit_depth, ow, oh) = match raw.pixels {
         TiffRawPixels::Cmyk8 { cmyk, alpha } => {
             let has_a = alpha.is_some();
-            let cmyk16: Vec<u16> = cmyk.iter().map(|&v| u16::from(v) * 257).collect();
             let srgb = color_core::convert_cmyk8_to_srgb8(&cmyk, alpha.as_deref(), icc_ref)
                 .map_err(MiaoError::DecodeFailed)?;
-            (cmyk16, srgb, has_a, 8u8)
+            let (cmyk, ow, oh) = orient_interleaved(cmyk, w, h, 4, orient);
+            (CmykBuf::U8(cmyk), srgb, has_a, 8u8, ow, oh)
         }
         TiffRawPixels::Cmyk16 { cmyk, alpha } => {
             let has_a = alpha.is_some();
@@ -280,16 +327,18 @@ fn try_load_cmyk_tiff_sample(
                 alpha.map(|a| a.into_iter().map(|v| (v >> 8) as u8).collect());
             let srgb = color_core::convert_cmyk16_to_srgb8(&cmyk, alpha8.as_deref(), icc_ref)
                 .map_err(MiaoError::DecodeFailed)?;
-            (cmyk, srgb, has_a, 16u8)
+            let (cmyk, ow, oh) = orient_interleaved(cmyk, w, h, 4, orient);
+            (CmykBuf::U16(cmyk), srgb, has_a, 16u8, ow, oh)
         }
         _ => return Ok(None),
     };
 
-    let orient = extract_exif_orientation(ImageFormat::Tiff, bytes);
-    let (cmyk_u16, ow, oh) = orient_interleaved(cmyk_u16, w, h, 4, orient);
-    let img = decode::apply_exif_orientation(decode::DecodedImage::new_with_alpha(w, h, srgb_rgba, has_alpha)?, orient);
+    let img = decode::apply_exif_orientation(
+        decode::DecodedImage::new_with_alpha(w, h, srgb_rgba, has_alpha)?,
+        orient,
+    );
     Ok(Some(CachedSampleSource::new(
-        path, mtime_ns, file_len, ow, oh, "CMYK", bit_depth, img.rgba, Some(cmyk_u16),
+        path, mtime_ns, file_len, ow, oh, "CMYK", bit_depth, img.rgba, Some(cmyk_buf),
     )))
 }
 
@@ -311,14 +360,13 @@ fn try_load_cmyk_jpeg_sample(
     let (raw, w, h, zune_icc) = decode_jpeg_cmyk_raw(bytes, is_ycck, None, MAX_DECODE_DIM)?;
     validate_decode_dims(w, h, "CMYK JPEG 吸管")?;
     let icc = zune_icc.or_else(|| color_core::extract_jpeg_icc_and_exif_adobe_rgb(bytes).0);
-    let cmyk_u16: Vec<u16> = raw.iter().map(|&b| u16::from(b) * 257).collect();
     let srgb = color_core::convert_cmyk8_to_srgb8(&raw, None, icc.as_deref())
         .map_err(MiaoError::DecodeFailed)?;
     let orient = extract_exif_orientation(ImageFormat::Jpeg, bytes);
-    let (cmyk_u16, ow, oh) = orient_interleaved(cmyk_u16, w, h, 4, orient);
+    let (cmyk8, ow, oh) = orient_interleaved(raw, w, h, 4, orient);
     let img = decode::apply_exif_orientation(decode::DecodedImage::new_opaque(w, h, srgb)?, orient);
     Ok(Some(CachedSampleSource::new(
-        path, mtime_ns, file_len, ow, oh, "CMYK", 8, img.rgba, Some(cmyk_u16),
+        path, mtime_ns, file_len, ow, oh, "CMYK", 8, img.rgba, Some(CmykBuf::U8(cmyk8)),
     )))
 }
 

@@ -315,8 +315,9 @@ pub fn with_exclusive_maintenance<T>(db_path: &Path, f: impl FnOnce() -> MiaoRes
         if let Some(entry) = pools().lock().remove(&key) {
             entry.close_all();
         }
-        // 在独占维护闸门内同步驱逐全部库级内存索引（色彩 + 向量），防跨库内存泄漏
+        // 在独占维护闸门内同步驱逐全部库级内存索引（色彩 + 向量）与同步运行时缓存，防跨库内存泄漏
         super::cache::evict_all_library_indexes(db_path);
+        crate::sync::engine::evict_runtime_caches_for_db(db_path);
         f()
     };
     prune_unused_gate(&key, gate);
@@ -330,7 +331,6 @@ pub fn evict(db_path: &Path) {
 
 /// 关闭全部已缓存的数据库连接（逐库获取独占维护闸门，并回收已空闲的 `GATES` 条目）。
 pub fn evict_all() {
-    super::cache::evict_all_indexes();
     let mut keys: Vec<String> = pools().lock().keys().cloned().collect();
     keys.sort();
     for key in keys {
@@ -343,6 +343,8 @@ pub fn evict_all() {
         }
         prune_unused_gate(&key, gate);
     }
+    super::cache::evict_all_indexes();
+    crate::sync::engine::evict_all_runtime_caches();
     let mut gmap = gates().lock();
     let pmap = pools().lock();
     gmap.retain(|k, g| pmap.contains_key(k) || Arc::strong_count(g) > 1);

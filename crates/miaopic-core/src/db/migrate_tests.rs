@@ -388,3 +388,126 @@ fn v16_migrates_legacy_exif_ai_plugin_meta_and_cleans_up() {
     assert_eq!(other_meta_cnt, 1, "不得误删第三方插件数据");
     assert_eq!(old_kv_cnt, 0);
 }
+
+fn collect_explicit_index_names(conn: &Connection) -> std::collections::BTreeSet<String> {
+    let mut stmt = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY name ASC")
+        .unwrap();
+    stmt.query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn collect_all_index_signatures(conn: &Connection) -> Vec<(String, String, Vec<String>, String)> {
+    let mut tbl_stmt = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC")
+        .unwrap();
+    let tables: Vec<String> = tbl_stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+
+    let mut out = Vec::new();
+    for tbl in tables {
+        let mut idx_stmt = conn.prepare(&format!("PRAGMA index_list(\"{tbl}\")")).unwrap();
+        let idx_names: Vec<String> = idx_stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for idx_name in idx_names {
+            let mut info_stmt = conn.prepare(&format!("PRAGMA index_info(\"{idx_name}\")")).unwrap();
+            let cols: Vec<String> = info_stmt
+                .query_map([], |r| r.get::<_, Option<String>>(2))
+                .unwrap()
+                .map(|c| c.unwrap().unwrap_or_default())
+                .collect();
+            let sql_opt: Option<String> = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    [&idx_name],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten();
+            let where_clause = sql_opt
+                .as_deref()
+                .and_then(|s| {
+                    let up = s.to_ascii_uppercase();
+                    up.find(" WHERE ").map(|pos| {
+                        s[pos + 7..]
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .to_ascii_lowercase()
+                    })
+                })
+                .unwrap_or_default();
+            out.push((tbl.clone(), idx_name, cols, where_clause));
+        }
+    }
+    out
+}
+
+#[test]
+fn v18_drops_duplicate_indexes_and_matches_fresh_schema() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1) 全新初始化数据库
+    let mut fresh = Db::open(tmp.path().join("fresh.db"), OpenMode::ReadWrite).unwrap();
+    let rep_fresh = migrate(fresh.conn_mut()).unwrap();
+    assert_eq!(rep_fresh.after, CURRENT_SCHEMA_VERSION);
+    let fresh_names = collect_explicit_index_names(fresh.conn());
+
+    // 2) 模拟停留在 v17 且带有旧重复索引的存量升级库
+    let mut upgraded = Db::open(tmp.path().join("upgraded.db"), OpenMode::ReadWrite).unwrap();
+    migrate(upgraded.conn_mut()).unwrap();
+    upgraded
+        .conn_mut()
+        .execute_batch(
+            "DELETE FROM schema_migrations WHERE version >= 18;
+             DROP INDEX IF EXISTS idx_indexed_ignored_root;
+             CREATE INDEX IF NOT EXISTS idx_assets_file_hash ON assets(file_hash);
+             CREATE INDEX IF NOT EXISTS idx_assets_root_rel ON assets(root_id, rel_path);
+             CREATE INDEX IF NOT EXISTS idx_asset_folders_folder_asset ON asset_folders(folder_id, asset_id);
+             CREATE INDEX IF NOT EXISTS idx_asset_tags_tag_asset ON asset_tags(tag_id, asset_id);
+             CREATE INDEX IF NOT EXISTS idx_ignored_paths_root_time ON indexed_ignored_paths(root_id, ignored_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_assets_active_rating ON assets(rating DESC) WHERE is_trashed = 0 AND rating > 0;",
+        )
+        .unwrap();
+
+    let rep_up = migrate(upgraded.conn_mut()).unwrap();
+    assert_eq!(rep_up.before, 17);
+    assert_eq!(rep_up.after, 18);
+    assert_eq!(rep_up.applied, vec![18]);
+
+    let upgraded_names = collect_explicit_index_names(upgraded.conn());
+    assert_eq!(
+        fresh_names, upgraded_names,
+        "全新初始化库与 v17 升级库必须拥有完全一致的索引集合"
+    );
+
+    for dropped in [
+        "idx_assets_file_hash",
+        "idx_assets_root_rel",
+        "idx_asset_folders_folder_asset",
+        "idx_asset_tags_tag_asset",
+        "idx_ignored_paths_root_time",
+        "idx_assets_active_rating",
+    ] {
+        assert!(!upgraded_names.contains(dropped), "重复索引 {dropped} 应已被 v18 移除");
+    }
+
+    // 3) 校验全库零重复列集索引（含 sqlite_autoindex_* 与显式索引）
+    let mut seen = std::collections::HashMap::<(String, Vec<String>, String), String>::new();
+    for (tbl, idx_name, cols, where_clause) in collect_all_index_signatures(fresh.conn()) {
+        let key = (tbl.clone(), cols.clone(), where_clause.clone());
+        if let Some(prev) = seen.insert(key, idx_name.clone()) {
+            panic!(
+                "表 {tbl} 存在重复索引：{prev} 与 {idx_name}（列={cols:?}, where={where_clause:?}）"
+            );
+        }
+    }
+}

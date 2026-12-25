@@ -10,11 +10,13 @@ use crate::board::{self, to_world, BoardNodeType, NodeGeo};
 use crate::color::parse_hex;
 use crate::db::{asset_detail, pool};
 use crate::error::{MiaoError, MiaoResult};
+use crate::media::cache::CacheStore;
 use crate::media::convert::{
     convert_single_image, paths_refer_to_same_file, ConvertSingleParams,
 };
 use crate::media::decode::{decode_file, DecodedImage};
 use crate::media::resize::{encode_webp, fit_dimensions, resize_to};
+use crate::media::Router;
 
 use super::{AgentPermissionTier, ConfirmRequest, RenderedImage, ToolContext, ToolOutput};
 
@@ -206,6 +208,12 @@ pub fn render_board_preview(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<To
     let canvas_w = ((world_w * scale).round() as u32).clamp(128, max_edge);
     let canvas_h = ((world_h * scale).round() as u32).clamp(128, max_edge);
 
+    let cache_root = db_path
+        .parent()
+        .map(|p| p.join("cache"))
+        .unwrap_or_else(|| PathBuf::from("cache"));
+    let thumb_cache = CacheStore::new(&cache_root);
+
     let mut canvas = solid_canvas(canvas_w, canvas_h, [22, 24, 30, 255]);
 
     // 先画 Frame 底框，再按 z_index 顺序画 Image 与 Text 卡片
@@ -230,7 +238,18 @@ pub fn render_board_preview(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<To
                     let mut blitted = false;
                     if let Some(aref) = &n.asset {
                         if !aref.is_offline && !aref.is_trashed {
-                            if let Ok((_, decoded)) = decode_file(Path::new(&aref.abs_path)) {
+                            let want_edge = (pw.max(ph) as u32).max(128);
+                            // 优先复用本机 L2 WebP 缩略图（避免为小卡片全分辨率解码 8K/PSD/RAW 原图）
+                            let decoded_opt = (!aref.file_hash.is_empty())
+                                .then(|| thumb_cache.find_best_thumb(&aref.file_hash, want_edge))
+                                .flatten()
+                                .and_then(|(_, path, bytes)| {
+                                    Router::decode_bytes(&path, &bytes).ok().map(|(_, d)| d)
+                                })
+                                .or_else(|| {
+                                    decode_file(Path::new(&aref.abs_path)).ok().map(|(_, d)| d)
+                                });
+                            if let Some(decoded) = decoded_opt {
                                 if let Ok(resized) = resize_to(&decoded, pw as u32, ph as u32) {
                                     blit_rgba(&mut canvas, &resized, px, py);
                                     blitted = true;
@@ -542,5 +561,103 @@ mod tests {
         let clean = tmp.path().join("safe_out.png");
         let canon = canonicalize_export_target(&clean).unwrap();
         assert!(canon.ends_with("safe_out.png"));
+    }
+
+    #[test]
+    fn render_board_preview_reuses_l2_thumb_cache_without_original_decode() {
+        use crate::agent_tools::{PermissionConfig, UiContextSnapshot};
+        use crate::board::{BoardNodeUpsert, BoardPatch};
+        use crate::db::ai_audit::ActionSource;
+        use crate::db::{LibrarySession, OpenOptions};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let lib_dir = tmp.path().join("lib");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        let mut session = LibrarySession::open(OpenOptions::new(&lib_dir)).unwrap();
+        let db_path = session.db_path().to_path_buf();
+        let file_hash = "0123456789abcdef0123456789abcdef";
+
+        {
+            let conn = session.db().conn();
+            conn.execute(
+                "INSERT INTO library_roots (id, name, root_path, mode, is_offline, created_at, updated_at)
+                 VALUES ('r1', '主库', ?1, 'managed', 0, 1, 1)",
+                [lib_dir.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+            // 故意让原图 missing.psd 不存在，验证仅靠 L2 WebP 缩略图缓存也能成功渲染非错误占位像素
+            conn.execute(
+                "INSERT INTO assets (id, root_id, file_name, rel_path, ext, file_size, file_hash, natural_width, natural_height, aspect_ratio, hdr_type, mtime_ms, imported_at, updated_at)
+                 VALUES ('a1', 'r1', 'missing.psd', 'missing.psd', 'psd', 1024, ?1, 200, 200, 1.0, 'none', 1, 1, 1)",
+                [file_hash],
+            )
+            .unwrap();
+        }
+        let board_meta =
+            board::create_board(session.db().conn(), "ThumbBoard", None, None).unwrap();
+        board::commit_patch(
+            session.db_mut().conn_mut(),
+            &board_meta.id,
+            &BoardPatch {
+                upserts: vec![BoardNodeUpsert {
+                    id: "n1".into(),
+                    parent_id: None,
+                    node_type: Some(BoardNodeType::Image),
+                    asset_id: Some(Some("a1".into())),
+                    x: Some(0.0),
+                    y: Some(0.0),
+                    width: Some(120.0),
+                    height: Some(120.0),
+                    rotation: Some(0.0),
+                    z_index: Some("a0".into()),
+                    props_json: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        session.close().unwrap();
+
+        // 写入纯绿色 L2 缩略图至 cache/thumbs/256/01/<hash>.webp
+        let cache_store = CacheStore::new(db_path.parent().unwrap().join("cache"));
+        let green_img = DecodedImage {
+            width: 32,
+            height: 32,
+            rgba: [20u8, 220, 40, 255].repeat(32 * 32),
+            has_alpha: false,
+        };
+        let webp_bytes = encode_webp(&green_img, 90);
+        let thumb_path = cache_store.bucket_thumb_path(256, file_hash).unwrap();
+        std::fs::create_dir_all(thumb_path.parent().unwrap()).unwrap();
+        std::fs::write(&thumb_path, &webp_bytes).unwrap();
+
+        let perms = PermissionConfig::default();
+        let ui = UiContextSnapshot::default();
+        let tctx = ToolContext {
+            db_path: Some(&db_path),
+            read_only: true,
+            source: ActionSource::BuiltinAction,
+            client_name: "Test",
+            permissions: &perms,
+            ui_context: &ui,
+            confirm_hook: None,
+            write_guard: None,
+        };
+        let out = render_board_preview(
+            &tctx,
+            json!({ "boardId": board_meta.id, "maxEdge": 256 }),
+        )
+        .unwrap();
+        let rendered = out.image.expect("应返回白板预览图");
+        let (_, preview) = Router::decode_bytes(Path::new("preview.webp"), &rendered.bytes).unwrap();
+        // 中心像素应反映绿色 L2 缩略图，而非未命中错误占位色 [56, 62, 78]
+        let cx = (preview.width / 2) as usize;
+        let cy = (preview.height / 2) as usize;
+        let off = (cy * preview.width as usize + cx) * 4;
+        assert!(
+            preview.rgba[off + 1] > 160 && preview.rgba[off] < 90,
+            "中心像素应由 L2 绿色缩略图绘制，实际 RGBA={:?}",
+            &preview.rgba[off..off + 4]
+        );
     }
 }

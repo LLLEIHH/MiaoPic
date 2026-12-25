@@ -51,13 +51,15 @@ QHash<int, QByteArray> FolderTreeModel::roleNames() const {
 
 void FolderTreeModel::setTreeFromJson(const QJsonArray& array) {
     int count = 0;
+    QSet<QString> liveIds;
     QVector<FolderTreeNode> parsed;
     parsed.reserve(array.size());
     for (const QJsonValue& val : array) {
-        if (val.isObject()) parsed.append(parseNode(val.toObject(), &count));
+        if (val.isObject()) parsed.append(parseNode(val.toObject(), &count, &liveIds));
     }
     m_roots = std::move(parsed);
     m_totalFolders = count;
+    if (!m_expandedIds.isEmpty()) m_expandedIds.intersect(liveIds);
     m_flatFoldersDirty = true;
     m_cachedFlatFolders.clear();
     rebuildVisibleRows();
@@ -200,10 +202,12 @@ bool FolderTreeModel::expandPathTo(const QVector<FolderTreeNode>& nodes, const Q
     return false;
 }
 
-FolderTreeNode FolderTreeModel::parseNode(const QJsonObject& obj, int* counter) {
+FolderTreeNode FolderTreeModel::parseNode(const QJsonObject& obj, int* counter,
+                                          QSet<QString>* liveIds) {
     ++(*counter);
     FolderTreeNode node;
     node.id = obj.value(QStringLiteral("id")).toString();
+    if (liveIds != nullptr && !node.id.isEmpty()) liveIds->insert(node.id);
     node.name = obj.value(QStringLiteral("name")).toString();
     node.color = obj.value(QStringLiteral("color")).toString();
     node.assetCount = obj.value(QStringLiteral("assetCount")).toInt();
@@ -212,7 +216,9 @@ FolderTreeNode FolderTreeModel::parseNode(const QJsonObject& obj, int* counter) 
     const QJsonArray children = obj.value(QStringLiteral("children")).toArray();
     node.children.reserve(children.size());
     for (const QJsonValue& childVal : children) {
-        if (childVal.isObject()) node.children.append(parseNode(childVal.toObject(), counter));
+        if (childVal.isObject()) {
+            node.children.append(parseNode(childVal.toObject(), counter, liveIds));
+        }
     }
     return node;
 }

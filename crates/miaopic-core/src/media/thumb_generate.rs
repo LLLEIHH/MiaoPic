@@ -1,5 +1,7 @@
 //! 缩略图与质量档静止 LOD 的统一解码、降采样、WebP 编码与预乘 Alpha 构造（供前景引擎与后台预生成共用）。
 
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -275,6 +277,7 @@ pub(crate) fn generate_bucket_thumb_core(
     }
 
     // 2b) 大尺寸非交错未裁切 SDR PNG：流式边哈希边 Lanczos3 条带降采样，彻底消除 8K PNG 450MB 缩略图峰值
+    let mut cached_png_precheck = None;
     if let Ok(ImageFormat::Png) = fmt_res {
         if let Ok(pre) = super::mem_budget::precheck_image_header_64k(source) {
             if pre.width > 0 && pre.height > 0 {
@@ -333,12 +336,26 @@ pub(crate) fn generate_bucket_thumb_core(
                     }
                 }
             }
+            cached_png_precheck = Some(pre);
         }
     }
 
-    // 3) 其余所有格式：先 64KB 头预检防渐进 JPEG 炸弹并向全局内存预算申请配额，再单次 fs::read + BLAKE3（B#11）
+    // 3) 其余所有格式：单次 File::open 先读前 64KB 执行头预检与内存预算申请，再沿同一句柄读完剩余字节（省去冗余 open 与重复 BLAKE3）
     check_cancelled(cancel)?;
-    let precheck_permit = if let Ok(pre) = super::mem_budget::precheck_image_header_64k(source) {
+    let mut file = File::open(source)?;
+    let file_len_hint = file.metadata().ok().map(|m| m.len() as usize).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(file_len_hint.min(64 * 1024));
+    (&mut file).take(64 * 1024).read_to_end(&mut bytes)?;
+    if bytes.is_empty() {
+        return Err(MiaoError::DecodeFailed(format!("源文件为空：{}", source.display())));
+    }
+    let pre_opt = cached_png_precheck.or_else(|| {
+        fmt_res
+            .as_ref()
+            .ok()
+            .map(|&f| super::mem_budget::precheck_image_header_bytes(f, &bytes))
+    });
+    let precheck_permit = if let Some(pre) = pre_opt {
         if pre.is_progressive_jpeg_bomb() {
             return Err(MiaoError::DecodeFailed(format!(
                 "已拦截畸形超大 Progressive JPEG（{}×{}），禁止全量 DCT 系数分配",
@@ -350,12 +367,16 @@ pub(crate) fn generate_bucket_thumb_core(
         None
     };
     check_cancelled(cancel)?;
-    let bytes = std::fs::read(source)?;
-    if bytes.is_empty() {
-        return Err(MiaoError::DecodeFailed(format!("源文件为空：{}", source.display())));
+    if file_len_hint > bytes.len() {
+        bytes.reserve(file_len_hint - bytes.len());
     }
+    file.read_to_end(&mut bytes)?;
     let file_size = bytes.len() as u64;
-    let source_hash = content_hash(&bytes);
+    let source_hash = if !overwrite_existing {
+        known_hash.map(str::to_owned).unwrap_or_else(|| content_hash(&bytes))
+    } else {
+        content_hash(&bytes)
+    };
     check_cancelled(cancel)?;
 
     if !overwrite_existing && known_hash != Some(source_hash.as_str()) {

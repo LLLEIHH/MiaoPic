@@ -37,6 +37,19 @@ pub fn render_file_region_png(
     crop: Option<NormalizedCropRect>,
     max_edge: u32,
 ) -> MiaoResult<(Vec<u8>, u32, u32)> {
+    let est_bytes = match super::mem_budget::precheck_image_header_64k(source) {
+        Ok(pre) => {
+            if pre.is_progressive_jpeg_bomb() {
+                return Err(MiaoError::DecodeFailed(format!(
+                    "已拦截畸形超大 Progressive JPEG（{}×{}），拒绝裁剪解码",
+                    pre.width, pre.height
+                )));
+            }
+            pre.estimated_decode_bytes
+        }
+        Err(_) => 32 * 1024 * 1024,
+    };
+    let _budget = super::mem_budget::global_transcode_budget().acquire(est_bytes);
     let bytes = std::fs::read(source)?;
     render_bytes_region_png(source, &bytes, crop, max_edge)
 }

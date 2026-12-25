@@ -181,7 +181,8 @@ Item {
         id: indexedFolderActionModal
         z: 12
         property bool open: false
-        active: open
+        shown: open
+        onOpenChanged: if (!open && item && item.open) item.cancelAndClose()
         function openWithPlan(plan: var): void { open = true; if (item) item.openWithPlan(plan); if (!item || !item.open) open = false }
         function cancelAndClose(): void { if (item) item.cancelAndClose(); open = false }
         sourceComponent: Component {
@@ -189,7 +190,7 @@ Item {
                 onSelectionCleared: host.clearGallerySelection()
                 onProceedSystemTrash: (ids) => ctxOverlays.openSystemTrashConfirm(ids)
                 onClosed: indexedFolderActionModal.open = false
-                onOpenChanged: if (!open) Qt.callLater(() => { if (!indexedFolderActionModal.item || !indexedFolderActionModal.item.open) indexedFolderActionModal.open = false })
+                onOpenChanged: if (!open) indexedFolderActionModal.open = false
             }
         }
     }
@@ -284,7 +285,8 @@ Item {
         objectName: "folderActionModal"
         z: 12
         property bool open: false
-        active: open
+        shown: open
+        onOpenChanged: if (!open && item && item.open) item.open = false
         function openAction(mode: string, id: string, initialText: string, queryText: string): void {
             open = true; if (item) item.openAction(mode, id, initialText, queryText); if (!item || !item.open) open = false
         }
@@ -294,7 +296,7 @@ Item {
         sourceComponent: Component {
             FolderActionModal {
                 onClosed: folderActionModal.open = false
-                onOpenChanged: if (!open) Qt.callLater(() => { if (!folderActionModal.item || !folderActionModal.item.open) folderActionModal.open = false })
+                onOpenChanged: if (!open) folderActionModal.open = false
             }
         }
     }
@@ -303,14 +305,15 @@ Item {
         objectName: "folderColorPickerModal"
         z: 12
         property bool open: false
-        active: open
+        shown: open
+        onOpenChanged: if (!open && item && item.open) item.open = false
         function openForFolder(folderId: string, folderName: string, currentColor: string): void {
             open = true; if (item) item.openForFolder(folderId, folderName, currentColor); if (!item || !item.open) open = false
         }
         sourceComponent: Component {
             FolderColorPickerModal {
                 onClosed: folderColorPickerModal.open = false
-                onOpenChanged: if (!open) Qt.callLater(() => { if (!folderColorPickerModal.item || !folderColorPickerModal.item.open) folderColorPickerModal.open = false })
+                onOpenChanged: if (!open) folderColorPickerModal.open = false
             }
         }
     }
@@ -327,22 +330,36 @@ Item {
         }
     }
     ModalLoader { id: syncModalLoader; shown: host.syncModalOpen; sourceComponent: Component { SyncModal { open: syncModalLoader.shown; onClosed: host.syncModalOpen = false } } }
-    ModalLoader {
+    Loader {
         id: ctxOverlays
+        anchors.fill: parent
         z: 24
         active: false
         readonly property bool anyModalOpen: item ? Boolean(item.anyModalOpen) : false
         readonly property bool compareOpen: item ? Boolean(item.compareOpen) : false
-        function ensureLoaded(): void { if (!active) active = true }
+        readonly property bool pinnedPreviewOpen: item ? Boolean(item.pinnedPreviewOpen) : false
+        readonly property bool hasLiveOverlay: item ? Boolean(item.hasLiveOverlay) : false
+        onHasLiveOverlayChanged: {
+            if (hasLiveOverlay) ctxUnloadTimer.stop()
+            else if (active) ctxUnloadTimer.restart()
+        }
+        Timer {
+            id: ctxUnloadTimer
+            interval: Math.max(Theme.animModal, 180) + 60
+            repeat: false
+            onTriggered: if (ctxOverlays.active && !ctxOverlays.hasLiveOverlay) ctxOverlays.active = false
+        }
+        function ensureLoaded(): void { ctxUnloadTimer.stop(); if (!active) active = true }
+        function scheduleUnloadIfIdle(): void { if (active && !hasLiveOverlay) ctxUnloadTimer.restart() }
         function dismissTop(): bool { return item ? Boolean(item.dismissTop()) : false }
-        function closeAllPopups(): void { if (item) item.closeAllPopups() }
-        function openRename(ids: var): void { ensureLoaded(); if (item) item.openRename(ids) }
-        function openConvertFormat(ids: var, fmt: string): void { ensureLoaded(); if (item) item.openConvertFormat(ids, fmt) }
-        function openCompare(ids: var): void { ensureLoaded(); if (item) item.openCompare(ids) }
-        function openPinnedPreview(assetId: string): void { ensureLoaded(); if (item) item.openPinnedPreview(assetId) }
-        function openBoardRefs(assetId: string): void { ensureLoaded(); if (item) item.openBoardRefs(assetId) }
-        function openSystemTrashConfirm(ids: var): void { ensureLoaded(); if (item) item.openSystemTrashConfirm(ids) }
-        function openRelocateOffline(): void { ensureLoaded(); if (item) item.openRelocateOffline() }
+        function closeAllPopups(): void { if (item) item.closeAllPopups(); scheduleUnloadIfIdle() }
+        function openRename(ids: var): void { ensureLoaded(); if (item) item.openRename(ids); scheduleUnloadIfIdle() }
+        function openConvertFormat(ids: var, fmt: string): void { ensureLoaded(); if (item) item.openConvertFormat(ids, fmt); scheduleUnloadIfIdle() }
+        function openCompare(ids: var): void { ensureLoaded(); if (item) item.openCompare(ids); scheduleUnloadIfIdle() }
+        function openPinnedPreview(assetId: string): void { ensureLoaded(); if (item) item.openPinnedPreview(assetId); scheduleUnloadIfIdle() }
+        function openBoardRefs(assetId: string): void { ensureLoaded(); if (item) item.openBoardRefs(assetId); scheduleUnloadIfIdle() }
+        function openSystemTrashConfirm(ids: var): void { ensureLoaded(); if (item) item.openSystemTrashConfirm(ids); scheduleUnloadIfIdle() }
+        function openRelocateOffline(): void { ensureLoaded(); if (item) item.openRelocateOffline(); scheduleUnloadIfIdle() }
         sourceComponent: Component { GalleryOverlaysHost { anchors.fill: parent; onSelectionCleared: host.clearGallerySelection() } }
     }
     ModalLoader {
@@ -375,8 +392,9 @@ Item {
         id: commandPalette
         z: 15
         property bool open: false
-        active: open
-        function openPalette(): void { open = true; if (item) item.openPalette() }
+        shown: open
+        onOpenChanged: if (!open && item && item.open) item.closePalette()
+        function openPalette(): void { open = true; if (item) item.openPalette(); if (!item || !item.open) open = false }
         function closePalette(): void { if (item) item.closePalette(); open = false }
         sourceComponent: Component {
             CommandPaletteModal {
@@ -384,6 +402,7 @@ Item {
                 backdropSource: host.backdropSource
                 selectedAssetIds: host.selectedAssetIds
                 onClosed: commandPalette.open = false
+                onOpenChanged: if (!open) commandPalette.open = false
                 onTriggerAction: (act) => {
                     if (act === "closeLightbox") { if (host.lightboxOpen) host.closeLightboxRequested(); return }
                     if (act === "shuffle") { if (host.lightboxOpen) host.closeLightboxRequested(); AppShellController.activePage = "gallery"; LibraryController.shuffleGallery() }
@@ -422,7 +441,8 @@ Item {
         id: pluginActionDialog
         z: 25
         property bool open: false
-        active: open
+        shown: open
+        onOpenChanged: if (!open && item && item.open) item.open = false
         function openForRequest(pluginId: string, actionId: string, actionMeta: var, assetIds: var, placement: string, pluginSettings: var): void {
             open = true
             if (item) item.openForRequest(pluginId, actionId, actionMeta, assetIds, placement, pluginSettings)
@@ -431,7 +451,7 @@ Item {
         sourceComponent: Component {
             PluginActionDialog {
                 onClosed: pluginActionDialog.open = false
-                onOpenChanged: if (!open) Qt.callLater(() => { if (!pluginActionDialog.item || !pluginActionDialog.item.open) pluginActionDialog.open = false })
+                onOpenChanged: if (!open) pluginActionDialog.open = false
             }
         }
     }

@@ -107,8 +107,11 @@ pub fn run_ppocr_v5(
         return Ok((String::new(), Vec::new()));
     }
 
+    // 整张图复用单个 SIMD Resizer 实例，避免每条文本框重复初始化 CPU 指令集调度器
+    let mut resizer = fast_image_resize::Resizer::new();
+
     // 1. 文本行检测
-    let (det_tensor, det_w, det_h) = prepare_det_tensor(img, 960);
+    let (det_tensor, det_w, det_h) = prepare_det_tensor(&mut resizer, img, 960);
     let det_outs = det_session.run_f32(None, &det_tensor, &[1, 3, det_h as i64, det_w as i64])?;
     let prob_tensor = det_outs
         .first()
@@ -122,32 +125,111 @@ pub fn run_ppocr_v5(
         boxes
     };
 
-    // 2. 逐行裁剪与 CTC 识别（最多 80 行防止超大图耗时过长）
-    let mut blocks = Vec::new();
-    for rect in candidates.into_iter().take(80) {
-        let (rec_tensor, rec_w) = prepare_rec_tensor(img, rect);
-        let rec_outs = rec_session.run_f32(None, &rec_tensor, &[1, 3, 48, rec_w as i64])?;
-        let Some(logits) = rec_outs.first() else {
-            continue;
-        };
-        if logits.shape.len() < 3 {
-            continue;
-        }
-        let timesteps = logits.shape[1].max(0) as usize;
-        let num_classes = logits.shape[2].max(0) as usize;
-        if timesteps == 0 || num_classes == 0 {
-            continue;
-        }
-        let (text, conf) = ctc_greedy_decode(&logits.data, timesteps, num_classes, &dict.chars);
-        let cleaned = text.trim().to_string();
-        if !cleaned.is_empty() && conf >= 0.45 {
-            blocks.push(OcrTextBlock {
-                text: cleaned,
-                confidence: conf,
-                box_rect: rect,
-            });
+    // 2. 按宽度分桶批量 CTC 识别（最多 80 行；若 ONNX 模型批维固定为 1 则自动透明回退逐行推理）
+    const MAX_OCR_REC_BATCH: usize = 8;
+    let limited: Vec<(usize, [u32; 4])> = candidates.into_iter().take(80).enumerate().collect();
+    let mut buckets: std::collections::BTreeMap<usize, Vec<(usize, [u32; 4], usize)>> =
+        std::collections::BTreeMap::new();
+    for (orig_idx, rect) in limited {
+        let dst_w = rec_target_width(rect);
+        let bucket_w = rec_bucket_width(dst_w);
+        buckets
+            .entry(bucket_w)
+            .or_default()
+            .push((orig_idx, rect, dst_w));
+    }
+
+    let mut decoded_blocks: Vec<(usize, OcrTextBlock)> = Vec::new();
+    let mut batch_supported = true;
+
+    for (bucket_w, items) in buckets {
+        for chunk in items.chunks(MAX_OCR_REC_BATCH) {
+            if batch_supported && chunk.len() > 1 {
+                let batch_size = chunk.len();
+                let batch_tensor = pack_rec_batch_tensor(&mut resizer, img, chunk, bucket_w);
+                match rec_session.run_f32(
+                    None,
+                    &batch_tensor,
+                    &[batch_size as i64, 3, 48, bucket_w as i64],
+                ) {
+                    Ok(rec_outs) => {
+                        if let Some(logits) = rec_outs
+                            .first()
+                            .filter(|l| l.shape.len() >= 3 && l.shape[0] == batch_size as i64)
+                        {
+                            let timesteps = logits.shape[1].max(0) as usize;
+                            let num_classes = logits.shape[2].max(0) as usize;
+                            let per_sample = timesteps.saturating_mul(num_classes);
+                            if per_sample > 0 && logits.data.len() >= batch_size * per_sample {
+                                for (b_idx, &(orig_idx, rect, _)) in chunk.iter().enumerate() {
+                                    let sample_logits =
+                                        &logits.data[b_idx * per_sample..(b_idx + 1) * per_sample];
+                                    let (text, conf) = ctc_greedy_decode(
+                                        sample_logits,
+                                        timesteps,
+                                        num_classes,
+                                        &dict.chars,
+                                    );
+                                    let cleaned = text.trim().to_string();
+                                    if !cleaned.is_empty() && conf >= 0.45 {
+                                        decoded_blocks.push((
+                                            orig_idx,
+                                            OcrTextBlock {
+                                                text: cleaned,
+                                                confidence: conf,
+                                                box_rect: rect,
+                                            },
+                                        ));
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        // 输出批维与请求不匹配，降级为单条模式重跑本批次
+                        batch_supported = false;
+                    }
+                    Err(_) => {
+                        // 模型不支持动态 batch > 1，降级为单条模式
+                        batch_supported = false;
+                    }
+                }
+            }
+
+            // 单条路径（仅 1 个框，或模型不支持 batch > 1 时的安全兜底）
+            for &(orig_idx, rect, _) in chunk {
+                let (rec_tensor, rec_w) = prepare_rec_tensor(&mut resizer, img, rect);
+                let rec_outs =
+                    rec_session.run_f32(None, &rec_tensor, &[1, 3, 48, rec_w as i64])?;
+                let Some(logits) = rec_outs.first() else {
+                    continue;
+                };
+                if logits.shape.len() < 3 {
+                    continue;
+                }
+                let timesteps = logits.shape[1].max(0) as usize;
+                let num_classes = logits.shape[2].max(0) as usize;
+                if timesteps == 0 || num_classes == 0 {
+                    continue;
+                }
+                let (text, conf) =
+                    ctc_greedy_decode(&logits.data, timesteps, num_classes, &dict.chars);
+                let cleaned = text.trim().to_string();
+                if !cleaned.is_empty() && conf >= 0.45 {
+                    decoded_blocks.push((
+                        orig_idx,
+                        OcrTextBlock {
+                            text: cleaned,
+                            confidence: conf,
+                            box_rect: rect,
+                        },
+                    ));
+                }
+            }
         }
     }
+
+    decoded_blocks.sort_by_key(|(idx, _)| *idx);
+    let blocks: Vec<OcrTextBlock> = decoded_blocks.into_iter().map(|(_, b)| b).collect();
 
     let full_text = blocks
         .iter()
@@ -158,7 +240,11 @@ pub fn run_ppocr_v5(
 }
 
 /// DBNet 检测前处理：等比缩放（最长边 <= max_side，宽高向上对齐 32 的倍数），BGR + ImageNet 均值方差归一化。
-fn prepare_det_tensor(img: &DecodedImage, max_side: u32) -> (Vec<f32>, usize, usize) {
+fn prepare_det_tensor(
+    resizer: &mut fast_image_resize::Resizer,
+    img: &DecodedImage,
+    max_side: u32,
+) -> (Vec<f32>, usize, usize) {
     let orig_w = img.width.max(1) as f32;
     let orig_h = img.height.max(1) as f32;
     let scale = if orig_w.max(orig_h) > max_side as f32 {
@@ -169,7 +255,7 @@ fn prepare_det_tensor(img: &DecodedImage, max_side: u32) -> (Vec<f32>, usize, us
     let dst_w = ((orig_w * scale).round() as usize).max(32).div_ceil(32) * 32;
     let dst_h = ((orig_h * scale).round() as usize).max(32).div_ceil(32) * 32;
 
-    let resized = resize_rgba_bilinear(img, 0, 0, img.width, img.height, dst_w, dst_h);
+    let resized = resize_rgba_bilinear_with(resizer, img, 0, 0, img.width, img.height, dst_w, dst_h);
     let plane = dst_w * dst_h;
     let mut tensor = vec![0.0f32; 3 * plane];
     // PaddleOCR DBNet: BGR order, mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]
@@ -315,14 +401,27 @@ pub(crate) fn sort_boxes_reading_order(mut boxes: Vec<[u32; 4]>) -> Vec<[u32; 4]
     ordered
 }
 
+fn rec_target_width(rect: [u32; 4]) -> usize {
+    let [_, _, rw, rh] = rect;
+    let aspect = (rw.max(1) as f32) / (rh.max(1) as f32);
+    ((48.0 * aspect).ceil() as usize).clamp(32, 640)
+}
+
+fn rec_bucket_width(dst_w: usize) -> usize {
+    dst_w.div_ceil(64).saturating_mul(64).clamp(64, 640)
+}
+
 /// PP-OCRv5 识别前处理：固定高度 48，等比宽度上限 640，BGR `(v/255 - 0.5)/0.5`。
-fn prepare_rec_tensor(img: &DecodedImage, rect: [u32; 4]) -> (Vec<f32>, usize) {
+fn prepare_rec_tensor(
+    resizer: &mut fast_image_resize::Resizer,
+    img: &DecodedImage,
+    rect: [u32; 4],
+) -> (Vec<f32>, usize) {
     let [rx, ry, rw, rh] = rect;
     let dst_h = 48usize;
-    let aspect = (rw.max(1) as f32) / (rh.max(1) as f32);
-    let dst_w = ((dst_h as f32 * aspect).ceil() as usize).clamp(32, 640);
+    let dst_w = rec_target_width(rect);
 
-    let resized = resize_rgba_bilinear(img, rx, ry, rw, rh, dst_w, dst_h);
+    let resized = resize_rgba_bilinear_with(resizer, img, rx, ry, rw, rh, dst_w, dst_h);
     let plane = dst_w * dst_h;
     let mut tensor = vec![0.0f32; 3 * plane];
     for i in 0..plane {
@@ -334,6 +433,39 @@ fn prepare_rec_tensor(img: &DecodedImage, rect: [u32; 4]) -> (Vec<f32>, usize) {
         tensor[2 * plane + i] = (r - 0.5) / 0.5;
     }
     (tensor, dst_w)
+}
+
+/// 将同宽桶内的多条文本行打包为 `[B, 3, 48, bucket_w]` NCHW 批次张量（右侧零填充对应归一化中性灰）。
+fn pack_rec_batch_tensor(
+    resizer: &mut fast_image_resize::Resizer,
+    img: &DecodedImage,
+    items: &[(usize, [u32; 4], usize)],
+    bucket_w: usize,
+) -> Vec<f32> {
+    let dst_h = 48usize;
+    let plane = bucket_w * dst_h;
+    let sample_stride = 3 * plane;
+    let mut batch = vec![0.0f32; items.len() * sample_stride];
+    for (b_idx, &(_, [rx, ry, rw, rh], dst_w)) in items.iter().enumerate() {
+        let w = dst_w.min(bucket_w);
+        let resized = resize_rgba_bilinear_with(resizer, img, rx, ry, rw, rh, w, dst_h);
+        let sample = &mut batch[b_idx * sample_stride..(b_idx + 1) * sample_stride];
+        for y in 0..dst_h {
+            let src_row = y * w;
+            let dst_row = y * bucket_w;
+            for x in 0..w {
+                let s = (src_row + x) * 4;
+                let d = dst_row + x;
+                let r = resized[s] as f32 / 255.0;
+                let g = resized[s + 1] as f32 / 255.0;
+                let b = resized[s + 2] as f32 / 255.0;
+                sample[d] = (b - 0.5) / 0.5;
+                sample[plane + d] = (g - 0.5) / 0.5;
+                sample[2 * plane + d] = (r - 0.5) / 0.5;
+            }
+        }
+    }
+    batch
 }
 
 /// CTC 贪心解码：跳过 blank (0)、合并连续重复字符并映射字典，同时返回平均置信度。
@@ -397,6 +529,21 @@ pub fn resize_rgba_bilinear(
     dst_w: usize,
     dst_h: usize,
 ) -> Vec<u8> {
+    let mut resizer = fast_image_resize::Resizer::new();
+    resize_rgba_bilinear_with(&mut resizer, img, src_x, src_y, src_w, src_h, dst_w, dst_h)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resize_rgba_bilinear_with(
+    resizer: &mut fast_image_resize::Resizer,
+    img: &DecodedImage,
+    src_x: u32,
+    src_y: u32,
+    src_w: u32,
+    src_h: u32,
+    dst_w: usize,
+    dst_h: usize,
+) -> Vec<u8> {
     let total_bytes = dst_w.saturating_mul(dst_h).saturating_mul(4);
     let iw = img.width as usize;
     let ih = img.height as usize;
@@ -419,7 +566,6 @@ pub fn resize_rgba_bilinear(
             dst_h as u32,
             fast_image_resize::PixelType::U8x4,
         );
-        let mut resizer = fast_image_resize::Resizer::new();
         let opts = fast_image_resize::ResizeOptions::new()
             .resize_alg(fast_image_resize::ResizeAlg::Convolution(
                 fast_image_resize::FilterType::Bilinear,
@@ -528,5 +674,49 @@ mod tests {
         assert_eq!(two_lines[1][0], 100);
         assert_eq!(two_lines[2][0], 20);
         assert_eq!(two_lines[3][0], 120);
+    }
+
+    #[test]
+    fn rec_bucket_batch_packing_and_reused_resizer_match_single_path() {
+        assert_eq!(rec_bucket_width(32), 64);
+        assert_eq!(rec_bucket_width(64), 64);
+        assert_eq!(rec_bucket_width(65), 128);
+        assert_eq!(rec_bucket_width(640), 640);
+
+        let img = DecodedImage {
+            width: 80,
+            height: 40,
+            rgba: [64u8, 128, 255, 255].repeat(80 * 40),
+            has_alpha: false,
+        };
+        let rect = [4, 4, 40, 20];
+        let dst_w = rec_target_width(rect);
+        let bucket_w = rec_bucket_width(dst_w);
+        assert!(bucket_w >= dst_w);
+
+        let mut resizer = fast_image_resize::Resizer::new();
+        let single_via_reused = resize_rgba_bilinear_with(&mut resizer, &img, 4, 4, 40, 20, dst_w, 48);
+        let single_fresh = resize_rgba_bilinear(&img, 4, 4, 40, 20, dst_w, 48);
+        assert_eq!(single_via_reused, single_fresh);
+
+        let (single_tensor, _) = prepare_rec_tensor(&mut resizer, &img, rect);
+        let items = vec![(0usize, rect, dst_w), (1usize, rect, dst_w)];
+        let batch = pack_rec_batch_tensor(&mut resizer, &img, &items, bucket_w);
+        let sample_stride = 3 * 48 * bucket_w;
+        assert_eq!(batch.len(), 2 * sample_stride);
+        // 两个相同框打包后的前 dst_w 列必须与单条张量一致，右侧填充列为 0.0
+        for b in 0..2 {
+            let sample = &batch[b * sample_stride..(b + 1) * sample_stride];
+            for y in 0..48 {
+                for x in 0..dst_w {
+                    assert!(
+                        (sample[y * bucket_w + x] - single_tensor[y * dst_w + x]).abs() < 1e-6
+                    );
+                }
+                for &v in &sample[y * bucket_w + dst_w..y * bucket_w + bucket_w] {
+                    assert_eq!(v, 0.0);
+                }
+            }
+        }
     }
 }

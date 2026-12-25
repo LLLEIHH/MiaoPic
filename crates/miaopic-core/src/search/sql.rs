@@ -348,11 +348,17 @@ fn apply_ai_model(spec: &mut QuerySpec, op: Op, raw: &str) -> MiaoResult<()> {
         let p = spec.bind(Box::new(escape_like(&item)));
         ai_ors.push(format!("LOWER(m.base_model) LIKE ?{p} ESCAPE '\\'"));
     }
-    let kw = if op == Op::Eq { "EXISTS" } else { "NOT EXISTS" };
-    spec.push_condition(format!(
-        "{kw} (SELECT 1 FROM asset_ai_metadata m WHERE m.asset_id = a.id AND ({}))",
-        ai_ors.join(" OR ")
-    ));
+    if op == Op::Eq {
+        spec.push_condition(format!(
+            "a.id IN (SELECT m.asset_id FROM asset_ai_metadata m WHERE {})",
+            ai_ors.join(" OR ")
+        ));
+    } else {
+        spec.push_condition(format!(
+            "NOT EXISTS (SELECT 1 FROM asset_ai_metadata m WHERE m.asset_id = a.id AND ({}))",
+            ai_ors.join(" OR ")
+        ));
+    }
     Ok(())
 }
 
@@ -372,11 +378,17 @@ fn apply_ai_lora(spec: &mut QuerySpec, op: Op, raw: &str) -> MiaoResult<()> {
         let p = spec.bind(Box::new(escape_like(&item)));
         ors.push(format!("LOWER(l.lora_name) LIKE ?{p} ESCAPE '\\'"));
     }
-    let kw = if op == Op::Eq { "EXISTS" } else { "NOT EXISTS" };
-    spec.push_condition(format!(
-        "{kw} (SELECT 1 FROM asset_loras l WHERE l.asset_id = a.id AND ({}))",
-        ors.join(" OR ")
-    ));
+    if op == Op::Eq {
+        spec.push_condition(format!(
+            "a.id IN (SELECT l.asset_id FROM asset_loras l WHERE {})",
+            ors.join(" OR ")
+        ));
+    } else {
+        spec.push_condition(format!(
+            "NOT EXISTS (SELECT 1 FROM asset_loras l WHERE l.asset_id = a.id AND ({}))",
+            ors.join(" OR ")
+        ));
+    }
     Ok(())
 }
 

@@ -141,16 +141,26 @@ pub(crate) fn decode_for_hash(
         .flatten()
 }
 
+const MAX_MATCH_BUFFER: usize = 16_384;
+
 struct SimilarCandidates {
     target_name: String,
     target_file_hash: String,
     target_phash: Option<i64>,
     target_abs_path: PathBuf,
-    hashed: Vec<(String, i64)>,
+    /// `target_phash` 已知时在行回调内实时过滤出的命中项（非相似行零 `String` 分配）。
+    matched_hashed: Vec<(u32, String)>,
+    /// `target_phash` 缺失时的紧凑 `(rowid, phash)` 缓冲（零 `String` 分配，仅对命中 rowid 反查 id）。
+    unfiltered_hashed: Vec<(i64, i64)>,
     unhashed: Vec<(String, String, PathBuf)>,
 }
 
-fn load_similar_candidates(conn: &Connection, target_id: &str) -> MiaoResult<SimilarCandidates> {
+fn load_similar_candidates(
+    conn: &Connection,
+    target_id: &str,
+    max_dist: u32,
+    cap: usize,
+) -> MiaoResult<SimilarCandidates> {
     let Some((target_name, target_file_hash, target_phash, t_root, t_rel)): Option<(
         String,
         String,
@@ -170,18 +180,42 @@ fn load_similar_candidates(conn: &Connection, target_id: &str) -> MiaoResult<Sim
         return Err(MiaoError::AssetNotFound("目标素材不存在或已离线".into()));
     };
 
-    let hashed: Vec<(String, i64)> = conn
-        .prepare(
+    let mut matched_hashed: Vec<(u32, String)> = Vec::new();
+    let mut unfiltered_hashed: Vec<(i64, i64)> = Vec::new();
+
+    if let Some(target_bits) = target_phash {
+        let target_u64 = target_bits as u64;
+        let mut stmt = conn.prepare_cached(
             "SELECT a.id, a.phash FROM assets a JOIN library_roots r ON r.id = a.root_id
              WHERE a.is_trashed = 0 AND a.is_offline = 0 AND r.is_offline = 0
                AND a.phash IS NOT NULL AND a.id != ?1",
-        )?
-        .query_map(params![target_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
-        .flatten()
-        .collect();
+        )?;
+        let mut rows = stmt.query(params![target_id])?;
+        while let Some(r) = rows.next()? {
+            let bits: i64 = r.get(1)?;
+            let dist = (target_u64 ^ (bits as u64)).count_ones();
+            if dist <= max_dist {
+                matched_hashed.push((dist, r.get::<_, String>(0)?));
+                if matched_hashed.len() >= MAX_MATCH_BUFFER {
+                    matched_hashed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    matched_hashed.truncate(cap);
+                }
+            }
+        }
+    } else {
+        let mut stmt = conn.prepare_cached(
+            "SELECT a.rowid, a.phash FROM assets a JOIN library_roots r ON r.id = a.root_id
+             WHERE a.is_trashed = 0 AND a.is_offline = 0 AND r.is_offline = 0
+               AND a.phash IS NOT NULL AND a.id != ?1",
+        )?;
+        let mut rows = stmt.query(params![target_id])?;
+        while let Some(r) = rows.next()? {
+            unfiltered_hashed.push((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?));
+        }
+    }
 
     let unhashed: Vec<(String, String, PathBuf)> = conn
-        .prepare(
+        .prepare_cached(
             "SELECT a.id, a.file_hash, r.root_path, a.rel_path
              FROM assets a JOIN library_roots r ON r.id = a.root_id
              WHERE a.is_trashed = 0 AND a.is_offline = 0 AND r.is_offline = 0
@@ -200,20 +234,49 @@ fn load_similar_candidates(conn: &Connection, target_id: &str) -> MiaoResult<Sim
         target_file_hash,
         target_phash,
         target_abs_path: join_root_rel(&t_root, &t_rel),
-        hashed,
+        matched_hashed,
+        unfiltered_hashed,
         unhashed,
     })
 }
 
+fn resolve_ids_by_rowids(
+    conn: &Connection,
+    rowids: &[(u32, i64)],
+) -> MiaoResult<Vec<(u32, String)>> {
+    if rowids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut dist_by_rowid = std::collections::HashMap::with_capacity(rowids.len());
+    for &(dist, rid) in rowids {
+        dist_by_rowid.insert(rid, dist);
+    }
+    let mut out = Vec::with_capacity(rowids.len());
+    for chunk in rowids.chunks(super::util::SQL_IN_CHUNK) {
+        let ph = super::util::in_placeholders(1, chunk.len());
+        let binds: Vec<&dyn rusqlite::ToSql> =
+            chunk.iter().map(|(_, rid)| rid as &dyn rusqlite::ToSql).collect();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT rowid, id FROM assets WHERE rowid IN ({ph})"
+        ))?;
+        for row in stmt.query_map(binds.as_slice(), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+            let (rid, id) = row?;
+            if let Some(&dist) = dist_by_rowid.get(&rid) {
+                out.push((dist, id));
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn compute_similar_report(
     candidates: SimilarCandidates,
+    db_path: &Path,
     cache_root: &Path,
     target_id: &str,
-    max_distance: u32,
-    limit: usize,
+    max_dist: u32,
+    cap: usize,
 ) -> MiaoResult<(SimilarAssetsReport, Vec<(String, i64)>)> {
-    let max_dist = if max_distance == 0 { 16 } else { max_distance.min(32) };
-    let cap = if limit == 0 { 60 } else { limit.min(300) };
     let cache = CacheStore::new(cache_root);
     let mut newly_computed = Vec::new();
 
@@ -231,12 +294,30 @@ fn compute_similar_report(
     };
 
     let target_u64 = target_bits as u64;
-    let mut scored: Vec<(u32, String)> = vec![(0, target_id.to_string())];
+    let mut scored: Vec<(u32, String)> = Vec::with_capacity(candidates.matched_hashed.len() + 1);
+    scored.push((0, target_id.to_string()));
+    scored.extend(candidates.matched_hashed);
 
-    for (id, bits) in candidates.hashed {
-        let dist = (target_u64 ^ (bits as u64)).count_ones();
-        if dist <= max_dist {
-            scored.push((dist, id));
+    if !candidates.unfiltered_hashed.is_empty() {
+        let mut matched_rowids: Vec<(u32, i64)> = candidates
+            .unfiltered_hashed
+            .into_iter()
+            .filter_map(|(rid, bits)| {
+                let dist = (target_u64 ^ (bits as u64)).count_ones();
+                (dist <= max_dist).then_some((dist, rid))
+            })
+            .collect();
+        if matched_rowids.len() > MAX_MATCH_BUFFER {
+            matched_rowids.sort_unstable();
+            // 保留到第 cap 名同距离的全部候选项，保证后续按 id 决胜完全一致
+            if let Some(&(cutoff_dist, _)) = matched_rowids.get(cap.saturating_sub(1)) {
+                matched_rowids.retain(|&(d, _)| d <= cutoff_dist);
+            }
+            matched_rowids.truncate(MAX_MATCH_BUFFER);
+        }
+        if !matched_rowids.is_empty() {
+            let resolved = pool::with_ro(db_path, |db| resolve_ids_by_rowids(db.conn(), &matched_rowids))?;
+            scored.extend(resolved);
         }
     }
 
@@ -288,9 +369,13 @@ pub fn find_similar_assets_pooled(
     limit: usize,
     persist_hashes: bool,
 ) -> MiaoResult<SimilarAssetsReport> {
-    let candidates = pool::with_ro(db_path, |db| load_similar_candidates(db.conn(), target_id))?;
+    let max_dist = if max_distance == 0 { 16 } else { max_distance.min(32) };
+    let cap = if limit == 0 { 60 } else { limit.min(300) };
+    let candidates = pool::with_ro(db_path, |db| {
+        load_similar_candidates(db.conn(), target_id, max_dist, cap)
+    })?;
     let (report, newly_computed) =
-        compute_similar_report(candidates, cache_root, target_id, max_distance, limit)?;
+        compute_similar_report(candidates, db_path, cache_root, target_id, max_dist, cap)?;
     if persist_hashes && !newly_computed.is_empty() {
         let _ = pool::with_rw(db_path, |db| {
             let tx = db.conn_mut().transaction()?;

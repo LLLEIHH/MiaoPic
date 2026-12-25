@@ -38,17 +38,30 @@ impl DbAccess for PooledDb<'_> {
     }
 }
 
-/// FTS 写入载荷：支持原始文本（现场分词）与 Stage 1 预分词直插两种零冗余路径。
+/// 对可选长文本（OCR / AI Prompt）执行与 `db::fts` 一致的按需分词，空串零开销返回。
+pub(crate) fn tokenize_optional_fts(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        String::new()
+    } else {
+        crate::search::fts::tokenize_for_index(raw).unwrap_or_default()
+    }
+}
+
+/// FTS 写入载荷：支持原始文本（现场分词）与 Stage 1 预分词直插两种零冗余路径（一步含 OCR / AI Prompt）。
 pub(crate) enum FtsPayload<'a> {
     Raw {
         file_name: &'a str,
         note: &'a str,
         tags: &'a str,
+        ocr: &'a str,
+        ai_prompt: &'a str,
     },
     Tokenized {
         file_name: &'a str,
         note: &'a str,
         tags: &'a str,
+        ocr: &'a str,
+        ai_prompt: &'a str,
     },
 }
 
@@ -151,11 +164,29 @@ pub(crate) fn insert_asset_bundle(
     }
 
     let fts_res = match b.fts {
-        FtsPayload::Raw { file_name, note, tags } => {
-            crate::db::fts::insert_new_row(conn, asset_rowid, b.id, file_name, note, tags)
+        FtsPayload::Raw { file_name, note, tags, ocr, ai_prompt } => {
+            crate::db::fts::insert_new_row_extended(
+                conn,
+                asset_rowid,
+                b.id,
+                file_name,
+                note,
+                tags,
+                ocr,
+                ai_prompt,
+            )
         }
-        FtsPayload::Tokenized { file_name, note, tags } => {
-            crate::db::fts::insert_new_row_tokenized(conn, asset_rowid, b.id, file_name, note, tags)
+        FtsPayload::Tokenized { file_name, note, tags, ocr, ai_prompt } => {
+            crate::db::fts::insert_new_row_tokenized_extended(
+                conn,
+                asset_rowid,
+                b.id,
+                file_name,
+                note,
+                tags,
+                ocr,
+                ai_prompt,
+            )
         }
     };
     if b.best_effort_extras {

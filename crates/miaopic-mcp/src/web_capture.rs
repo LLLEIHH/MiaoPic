@@ -5,6 +5,7 @@
 //! 2. 若携带 `Origin`，仅放行 `chrome-extension://`、`edge-extension://`、`moz-extension://` 或回环地址；
 //! 3. 只读素材库硬拦截返回 403，绝不覆盖任何已有原图。
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::PathBuf;
 
@@ -24,7 +25,10 @@ use miaopic_core::db::pool;
 use miaopic_core::db::roots::{self, RootMode};
 use miaopic_core::db::taxonomy::TaxonomyGuard;
 use miaopic_core::error::{MiaoError, MiaoResult};
-use miaopic_core::import::clipboard::import_clipboard_bytes_with_mode;
+use miaopic_core::import::clipboard::{
+    attach_existing_asset_to_folder, commit_prepared_clipboard_asset, precheck_clipboard_target,
+    prepare_clipboard_media, write_clipboard_file_to_disk, ClipboardImportOutcome,
+};
 use miaopic_core::ingest_meta;
 
 use crate::protocol::{McpRuntimeState, MCP_SERVER_VERSION};
@@ -178,9 +182,25 @@ pub fn handle_list_folders(state: &McpRuntimeState) -> MiaoResult<Value> {
     let folder_list = pool::with_ro(&db_path, |db| {
         let mut all = folders::list_all(db.conn())?;
         all.sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then_with(|| a.created_at.cmp(&b.created_at)));
+        let mut counts: HashMap<String, i64> = HashMap::new();
+        {
+            let mut stmt = db.conn().prepare(
+                "SELECT af.folder_id, COUNT(*)
+                 FROM asset_folders af
+                 JOIN assets a ON a.id = af.asset_id
+                 WHERE a.is_trashed = 0
+                 GROUP BY af.folder_id",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let fid: String = row.get(0)?;
+                let cnt: i64 = row.get(1)?;
+                counts.insert(fid, cnt);
+            }
+        }
         let mut out = Vec::with_capacity(all.len());
         for f in &all {
-            let count = folders::asset_count(db.conn(), &f.id)?;
+            let count = counts.get(&f.id).copied().unwrap_or(0);
             out.push(folder_to_json(f, count));
         }
         Ok(out)
@@ -293,15 +313,6 @@ pub fn handle_web_capture(state: &McpRuntimeState, payload: WebCapturePayload) -
     };
 
     let bytes = resolve_image_bytes(&payload)?;
-    let primary_root = pool::with_ro(&db_path, |db| {
-        let all = roots::list(db.conn())?;
-        all.into_iter()
-            .find(|r| !r.is_offline)
-            .ok_or_else(|| MiaoError::VolumeOffline("当前素材库没有可用的在线根目录".into()))
-    })?;
-
-    let root_path = PathBuf::from(&primary_root.root_path);
-    let is_indexed = primary_root.mode == RootMode::Indexed;
     let file_name = payload
         .file_name
         .as_deref()
@@ -311,34 +322,106 @@ pub fn handle_web_capture(state: &McpRuntimeState, payload: WebCapturePayload) -
         .unwrap_or_else(|| derive_file_name(&payload, &bytes));
     let folder_ids = collect_target_folder_ids(&payload);
 
-    let outcome = pool::with_rw(&db_path, |db| {
-        import_clipboard_bytes_with_mode(
+    // Stage 1（完全零 DB 锁）：解码位图、计算 BLAKE3、8 色主色调与 64-bit dHash
+    let prep = prepare_clipboard_media(&bytes, Some(&file_name))?;
+
+    // Stage 2（短 RO 预检）：定位在线根目录并检查去重/路径占用
+    let (primary_root, root_path, precheck) = pool::with_ro(&db_path, |db| {
+        let all = roots::list(db.conn())?;
+        let primary = all
+            .into_iter()
+            .find(|r| !r.is_offline)
+            .ok_or_else(|| MiaoError::VolumeOffline("当前素材库没有可用的在线根目录".into()))?;
+        let rp = PathBuf::from(&primary.root_path);
+        let is_idx = primary.mode == RootMode::Indexed;
+        let pre = precheck_clipboard_target(
             db.conn(),
-            &primary_root.id,
-            &root_path,
-            &bytes,
-            Some(&file_name),
+            &primary.id,
+            &rp,
+            is_idx,
             folder_ids.first().map(String::as_str),
-            is_indexed,
+            &prep,
+        )?;
+        Ok((primary, rp, pre))
+    })?;
+
+    let (outcome, parsed_full) = if let Some((dup_id, _dup_abs, dup_hash)) = precheck.existing_dup {
+        if !folder_ids.is_empty() {
+            pool::with_rw(&db_path, |db| {
+                for fid in &folder_ids {
+                    attach_existing_asset_to_folder(db.conn(), &dup_id, fid, prep.now_ms)?;
+                }
+                Ok(())
+            })?;
+        }
+        let parsed = ingest_meta::inspect_bytes_metadata(
+            &dup_id,
+            &bytes,
+            prep.analysis.meta.format.ext(),
+            &dup_hash,
+        );
+        (
+            ClipboardImportOutcome {
+                asset_id: dup_id,
+                root_id: primary_root.id,
+                file_name: prep.final_name,
+                width: prep.analysis.meta.width,
+                height: prep.analysis.meta.height,
+                duplicate: true,
+            },
+            parsed,
         )
-    })?;
+    } else {
+        // Stage 3（完全零 DB 锁）：落盘原图文件并预解析嵌入 EXIF/AI 元数据与 FTS 分词
+        let asset_id = miaopic_core::db::ids::new_id();
+        let written = write_clipboard_file_to_disk(
+            &root_path,
+            precheck.indexed_target_dir.as_deref(),
+            precheck.managed_rel_occupied,
+            &asset_id,
+            &prep,
+            &bytes,
+        )?;
 
-    if folder_ids.len() > 1 {
-        pool::with_rw(&db_path, |db| {
-            for fid in &folder_ids[1..] {
-                folders::assign_assets(db.conn(), fid, std::slice::from_ref(&outcome.asset_id))?;
+        // Stage 4（极短 RW 事务）：仅写元数据行；若提交失败则回滚清理新建磁盘文件
+        let commit_res = pool::with_rw(&db_path, |db| {
+            let out = commit_prepared_clipboard_asset(
+                db.conn(),
+                &primary_root.id,
+                &asset_id,
+                folder_ids.first().map(String::as_str),
+                &prep,
+                &written,
+                bytes.len(),
+            )?;
+            if folder_ids.len() > 1 {
+                for fid in &folder_ids[1..] {
+                    folders::assign_assets(db.conn(), fid, std::slice::from_ref(&out.asset_id))?;
+                }
             }
-            Ok(())
-        })?;
-    }
-
-    // 合并嵌入式图像元数据（EXIF + AI）+ 浏览器站点适配器提取的 Prompt/模型/来源信息
-    let parsed_full = pool::with_ro(&db_path, |db| {
-        let det = asset_detail::asset_detail(db.conn(), &outcome.asset_id)?;
-        Ok(det.and_then(|d| {
-            ingest_meta::inspect_bytes_metadata(&d.id, &bytes, &d.ext, &d.file_hash)
-        }))
-    })?;
+            Ok(out)
+        });
+        let out = match commit_res {
+            Ok(o) => o,
+            Err(e) => {
+                if let Some(ref p) = written.cleanup_path {
+                    let _ = std::fs::remove_file(p);
+                }
+                return Err(e);
+            }
+        };
+        let parsed = if out.duplicate {
+            ingest_meta::inspect_bytes_metadata(
+                &out.asset_id,
+                &bytes,
+                prep.analysis.meta.format.ext(),
+                &prep.hash,
+            )
+        } else {
+            written.parsed_meta
+        };
+        (out, parsed)
+    };
     let mut merged_ai = parsed_full
         .as_ref()
         .map(|p| p.ai.clone())
@@ -581,10 +664,16 @@ fn resolve_image_bytes(payload: &WebCapturePayload) -> MiaoResult<Vec<u8>> {
             Some((_, rest)) => rest,
             None => b64_raw,
         };
-        let cleaned: String = stripped.chars().filter(|c| !c.is_whitespace()).collect();
-        let bytes = BASE64
-            .decode(cleaned.as_bytes())
-            .map_err(|e| MiaoError::InvalidArgs(format!("imageBase64 解码失败: {e}")))?;
+        let bytes = if stripped.bytes().any(|b| b.is_ascii_whitespace()) {
+            let cleaned: Vec<u8> = stripped
+                .bytes()
+                .filter(|b| !b.is_ascii_whitespace())
+                .collect();
+            BASE64.decode(&cleaned)
+        } else {
+            BASE64.decode(stripped.as_bytes())
+        }
+        .map_err(|e| MiaoError::InvalidArgs(format!("imageBase64 解码失败: {e}")))?;
         if bytes.is_empty() {
             return Err(MiaoError::InvalidArgs("imageBase64 图像数据为空".into()));
         }

@@ -206,7 +206,7 @@ pub(super) fn encode_ultrahdr_export(
     let decode_edge = if params.max_edge == 0 { u32::MAX } else { params.max_edge };
     let mut hdr_img = crate::media::router_hdr::decode_hdr_preview(src_path, decode_edge, false)?;
     if params.max_edge > 0 {
-        hdr_img = hdr_img.resize_max_edge(params.max_edge)?;
+        hdr_img = hdr_img.into_resized_max_edge(params.max_edge)?;
     }
     if rot_deg != 0 {
         let orient = rot_deg_to_exif_orientation(rot_deg);

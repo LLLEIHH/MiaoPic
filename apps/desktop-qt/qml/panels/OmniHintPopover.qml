@@ -13,6 +13,7 @@ Item {
     readonly property bool visualOpen: popoverRoot.open && popoverRoot._appeared
     property Item backdropSource: null
     property bool scrollThrottled: false
+    property bool backdropFrozen: false
 
     property bool omniBarFocusContainer: true
     property string pendingText: ""
@@ -42,6 +43,7 @@ Item {
         anchors.fill: parent
         backdropSource: popoverRoot.backdropSource
         throttleActive: popoverRoot.scrollThrottled
+        freezeBackdrop: popoverRoot.backdropFrozen
         tintColor: Theme.glassPopover
         borderColor: Theme.borderHud
         cornerRadius: Theme.radiusHud

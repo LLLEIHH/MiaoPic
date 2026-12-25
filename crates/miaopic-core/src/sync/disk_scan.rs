@@ -689,6 +689,10 @@ fn scan_disk_inner(
                         let folder_id = (!dir_segs.is_empty())
                             .then(|| folder_id_by_rel.get(&format!("/{}", dir_segs.join("/"))).cloned())
                             .flatten();
+                        let (fts_ocr, fts_prompt) = match parsed_meta.as_ref() {
+                            Some(pm) => (pm.ai.ocr_text.as_str(), pm.ai.positive_prompt.as_str()),
+                            None => ("", ""),
+                        };
                         let (inserted, _) = insert_asset_bundle(
                             &tx,
                             &AssetBundle {
@@ -714,14 +718,20 @@ fn scan_disk_inner(
                                 now_ms: now,
                                 folder_ids: folder_id.as_slice(),
                                 palette,
-                                fts: FtsPayload::Raw { file_name, note: "", tags: "" },
+                                fts: FtsPayload::Raw {
+                                    file_name,
+                                    note: "",
+                                    tags: "",
+                                    ocr: fts_ocr,
+                                    ai_prompt: fts_prompt,
+                                },
                                 ignore_conflict: true,
                                 best_effort_extras: true,
                             },
                         )?;
                         if inserted {
                             if let Some(pm) = parsed_meta {
-                                let _ = ingest_meta::persist_parsed_metadata(&tx, pm, true);
+                                let _ = ingest_meta::persist_parsed_metadata(&tx, pm, false);
                             }
                             existing_assets.insert(
                                 rel_key.clone(),

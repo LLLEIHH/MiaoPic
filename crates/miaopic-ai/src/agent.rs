@@ -325,6 +325,8 @@ where
             return Ok(step.text);
         }
 
+        // 模型已在本轮检视历史消息中的图像附件，移除重复的多 MB Base64 载荷，避免后续工具轮反复重传
+        trim_seen_openai_images(&mut messages);
         messages.push(step.raw_assistant_msg);
         let mut tool_followup_imgs: Vec<(String, String, Vec<u8>)> = Vec::new();
         for tc in step.tool_calls {
@@ -483,6 +485,8 @@ where
             return Ok(text_out);
         }
 
+        // 模型已在本轮检视历史消息中的 inlineData 图像，清理已检视的 Base64 字节避免后续轮次重复上传
+        trim_seen_gemini_images(&mut contents);
         contents.push(json!({ "role": "model", "parts": parts }));
         let mut resp_parts = Vec::new();
         let mut gemini_tool_imgs: Vec<(String, Vec<u8>)> = Vec::new();
@@ -595,4 +599,71 @@ fn truncate_json(s: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     format!("{}...(已截断)", &s[..end])
+}
+
+const SEEN_IMAGE_PLACEHOLDER: &str = "[已检视的图像附件，为节省上下文已省略重复字节]";
+
+/// 将 OpenAI 消息数组中已被上一轮模型检视过的 `image_url` 部件替换为轻量占位文本。
+fn trim_seen_openai_images(messages: &mut [Value]) {
+    for msg in messages {
+        let Some(parts) = msg.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for part in parts.iter_mut() {
+            if part.get("type").and_then(Value::as_str) == Some("image_url") {
+                *part = json!({ "type": "text", "text": SEEN_IMAGE_PLACEHOLDER });
+            }
+        }
+    }
+}
+
+/// 将 Gemini `contents` 数组中已被上一轮模型检视过的 `inlineData` 部件替换为轻量占位文本。
+fn trim_seen_gemini_images(contents: &mut [Value]) {
+    for item in contents {
+        let Some(parts) = item.get_mut("parts").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for part in parts.iter_mut() {
+            if part.get("inlineData").is_some() {
+                *part = json!({ "text": SEEN_IMAGE_PLACEHOLDER });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_round_image_trim_strips_seen_payloads_and_preserves_text() {
+        let mut oai_msgs = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "看这张图" },
+                    { "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,AAAA" } }
+                ]
+            }),
+        ];
+        trim_seen_openai_images(&mut oai_msgs);
+        let parts = oai_msgs[1]["content"].as_array().unwrap();
+        assert_eq!(parts[0]["text"], "看这张图");
+        assert_eq!(parts[1]["type"], "text");
+        assert_eq!(parts[1]["text"], SEEN_IMAGE_PLACEHOLDER);
+
+        let mut gem_contents = vec![json!({
+            "role": "user",
+            "parts": [
+                { "text": "看这张图" },
+                { "inlineData": { "mimeType": "image/jpeg", "data": "BBBB" } }
+            ]
+        })];
+        trim_seen_gemini_images(&mut gem_contents);
+        let gparts = gem_contents[0]["parts"].as_array().unwrap();
+        assert_eq!(gparts[0]["text"], "看这张图");
+        assert!(gparts[1].get("inlineData").is_none());
+        assert_eq!(gparts[1]["text"], SEEN_IMAGE_PLACEHOLDER);
+    }
 }

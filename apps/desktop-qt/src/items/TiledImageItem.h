@@ -111,12 +111,17 @@ private:
     uint64_t m_tileGenCounter = 0;
     QImage m_overviewImage;
 
+    struct InFlightTile {
+        uint64_t taskId = 0;
+        std::shared_ptr<std::atomic_bool> cancelled;
+    };
+
     std::list<uint64_t> m_lruOrder;
     std::unordered_map<uint64_t, TileEntry> m_tiles;
     QSet<uint64_t> m_visibleTileKeys;
     size_t m_vramBytes = 0;
-    std::unordered_map<uint64_t, uint64_t> m_inFlightTiles;
-    QSet<uint64_t> m_activeTaskIds;
+    uint64_t m_overviewTaskId = 0;
+    std::unordered_map<uint64_t, InFlightTile> m_inFlightTiles;
     bool m_schedulePending = false;
     std::shared_ptr<std::atomic_bool> m_cancelToken;
     std::weak_ptr<TiledGpuState> m_liveGpuState;

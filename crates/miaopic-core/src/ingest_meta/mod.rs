@@ -15,6 +15,7 @@ pub mod parsers;
 pub mod raw_meta;
 
 use std::fs::File;
+use std::io::BufReader;
 use std::path::Path;
 
 use rayon::prelude::*;
@@ -60,28 +61,28 @@ pub fn inspect_file_metadata(
     let ext_lower = ext.trim().trim_start_matches('.').to_ascii_lowercase();
     let raw = match ext_lower.as_str() {
         "png" => {
-            let mut f = File::open(path).ok()?;
-            containers::extract_png_meta(&mut f)
+            let mut r = BufReader::with_capacity(16 * 1024, File::open(path).ok()?);
+            containers::extract_png_meta(&mut r)
         }
         "webp" => {
-            let mut f = File::open(path).ok()?;
-            containers::extract_webp_meta(&mut f)
+            let mut r = BufReader::with_capacity(16 * 1024, File::open(path).ok()?);
+            containers::extract_webp_meta(&mut r)
         }
         "jpg" | "jpeg" | "jfif" => {
-            let mut f = File::open(path).ok()?;
-            containers::extract_jpeg_meta(&mut f)
+            let mut r = BufReader::with_capacity(16 * 1024, File::open(path).ok()?);
+            containers::extract_jpeg_meta(&mut r)
         }
         "tif" | "tiff" => {
-            let mut f = File::open(path).ok()?;
-            containers::extract_tiff_meta(&mut f)
+            let mut r = BufReader::with_capacity(16 * 1024, File::open(path).ok()?);
+            containers::extract_tiff_meta(&mut r)
         }
         "avif" | "heif" | "heic" | "hif" => {
-            let mut f = File::open(path).ok()?;
-            isobmff_meta::extract_isobmff_meta(&mut f)
+            let mut r = BufReader::with_capacity(16 * 1024, File::open(path).ok()?);
+            isobmff_meta::extract_isobmff_meta(&mut r)
         }
         "jxl" => {
-            let mut f = File::open(path).ok()?;
-            isobmff_meta::extract_jxl_meta(&mut f)
+            let mut r = BufReader::with_capacity(16 * 1024, File::open(path).ok()?);
+            isobmff_meta::extract_jxl_meta(&mut r)
         }
         other if is_camera_raw_ext(other) => raw_meta::extract_raw_meta(path),
         _ => return None,

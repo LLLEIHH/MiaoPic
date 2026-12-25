@@ -60,35 +60,61 @@ int BoardCanvasItem::bgModeInt() const noexcept {
     return 1;
 }
 
-QSGNode* BoardCanvasItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* data) {
-    Q_UNUSED(data);
-    auto* node = static_cast<QSGGeometryNode*>(oldNode);
-    if (!node) {
-        node = new QSGGeometryNode();
+namespace {
+
+class BoardGridNode final : public QSGGeometryNode {
+public:
+    BoardGridNode() {
         auto* geom = new QSGGeometry(QSGGeometry::defaultAttributes_Point2D(), 4);
         geom->setDrawingMode(QSGGeometry::DrawTriangleStrip);
-        node->setGeometry(geom);
-        node->setFlag(QSGNode::OwnsGeometry);
-        node->setMaterial(new SGBoardGridMaterial());
-        node->setFlag(QSGNode::OwnsMaterial);
+        setGeometry(geom);
+        setFlag(QSGNode::OwnsGeometry);
+        setMaterial(new SGBoardGridMaterial());
+        setFlag(QSGNode::OwnsMaterial);
     }
 
-    auto* verts = node->geometry()->vertexDataAsPoint2D();
+    float lastW = -1.0f;
+    float lastH = -1.0f;
+    bool materialInitialized = false;
+};
+
+}  // namespace
+
+QSGNode* BoardCanvasItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* data) {
+    Q_UNUSED(data);
+    auto* node = static_cast<BoardGridNode*>(oldNode);
+    if (!node) {
+        node = new BoardGridNode();
+    }
+
     const float w = static_cast<float>(std::max(1.0, width()));
     const float h = static_cast<float>(std::max(1.0, height()));
-    verts[0].set(0.0f, 0.0f);
-    verts[1].set(w, 0.0f);
-    verts[2].set(0.0f, h);
-    verts[3].set(w, h);
-    node->markDirty(QSGNode::DirtyGeometry);
+    if (node->lastW != w || node->lastH != h) {
+        auto* verts = node->geometry()->vertexDataAsPoint2D();
+        verts[0].set(0.0f, 0.0f);
+        verts[1].set(w, 0.0f);
+        verts[2].set(0.0f, h);
+        verts[3].set(w, h);
+        node->lastW = w;
+        node->lastH = h;
+        node->markDirty(QSGNode::DirtyGeometry);
+    }
 
     auto* mat = static_cast<SGBoardGridMaterial*>(node->material());
-    mat->setBgColor(m_bgColor);
-    mat->setDotColor(m_dotColor);
-    mat->setViewport(static_cast<float>(m_vpX), static_cast<float>(m_vpY),
-                     static_cast<float>(m_vpZoom));
-    mat->setBgMode(bgModeInt());
-    node->markDirty(QSGNode::DirtyMaterial);
+    const float vpX = static_cast<float>(m_vpX);
+    const float vpY = static_cast<float>(m_vpY);
+    const float zoom = static_cast<float>(m_vpZoom);
+    const int mode = bgModeInt();
+    if (!node->materialInitialized || mat->bgColor() != m_bgColor ||
+        mat->dotColor() != m_dotColor || mat->vpX() != vpX || mat->vpY() != vpY ||
+        mat->zoom() != zoom || mat->bgMode() != mode) {
+        mat->setBgColor(m_bgColor);
+        mat->setDotColor(m_dotColor);
+        mat->setViewport(vpX, vpY, zoom);
+        mat->setBgMode(mode);
+        node->materialInitialized = true;
+        node->markDirty(QSGNode::DirtyMaterial);
+    }
     return node;
 }
 

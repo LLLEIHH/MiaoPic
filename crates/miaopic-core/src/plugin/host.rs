@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -91,9 +91,10 @@ enum PipeEvent {
     IoErr(String),
 }
 
-/// 看门狗守卫：独立线程监控取消与超时，打破 stdin 写阻塞并记录原子熔断原因。
+/// 看门狗守卫：独立线程监控取消与超时，打破 stdin 写阻塞并记录原子熔断原因；
+/// 采用 `Condvar::wait_timeout` 替代 50ms 轮询睡眠，快速动作结束 `Drop` 时瞬时唤醒退出零延迟。
 struct Watchdog {
-    done: Arc<AtomicBool>,
+    state: Arc<(Mutex<bool>, Condvar)>,
     timed_out: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
     cancel_token: Option<Arc<AtomicBool>>,
@@ -113,32 +114,44 @@ impl Watchdog {
         action_id: &str,
     ) -> Self {
         let deadline = Instant::now() + effective_timeout;
-        let done = Arc::new(AtomicBool::new(false));
+        let state = Arc::new((Mutex::new(false), Condvar::new()));
         let timed_out = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::new(AtomicBool::new(false));
-        let (d, to, ca, ct) = (
-            Arc::clone(&done),
+        let (st, to, ca, ct) = (
+            Arc::clone(&state),
             Arc::clone(&timed_out),
             Arc::clone(&cancelled),
             cancel_token.clone(),
         );
         let handle = std::thread::spawn(move || {
-            while !d.load(Ordering::Acquire) {
+            let (lock, cvar) = &*st;
+            let mut done = lock.lock().unwrap_or_else(|p| p.into_inner());
+            while !*done {
                 if ct.as_ref().is_some_and(|t| t.load(Ordering::Relaxed)) {
                     ca.store(true, Ordering::Release);
+                    drop(done);
                     guard.terminate_now();
-                    break;
+                    return;
                 }
-                if Instant::now() >= deadline {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                     to.store(true, Ordering::Release);
+                    drop(done);
                     guard.terminate_now();
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(CANCEL_POLL_MS.min(50)));
+                    return;
+                };
+                let wait_dur = if ct.is_some() {
+                    rem.min(Duration::from_millis(CANCEL_POLL_MS.min(50)))
+                } else {
+                    rem
+                };
+                let (next_done, _) = cvar
+                    .wait_timeout(done, wait_dur)
+                    .unwrap_or_else(|p| p.into_inner());
+                done = next_done;
             }
         });
         Self {
-            done,
+            state,
             timed_out,
             cancelled,
             cancel_token,
@@ -173,7 +186,12 @@ impl Watchdog {
 
 impl Drop for Watchdog {
     fn drop(&mut self) {
-        self.done.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.state;
+        {
+            let mut done = lock.lock().unwrap_or_else(|p| p.into_inner());
+            *done = true;
+        }
+        cvar.notify_all();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -617,7 +635,6 @@ fn resolve_host_overwrite_confirmed(
 mod host_log_tests {
     use super::*;
     use serde_json::json;
-    use std::sync::Mutex;
 
     #[test]
     fn host_log_notification_forwards_sanitized_level_and_message() {
@@ -654,7 +671,7 @@ mod host_log_tests {
     fn watchdog_abort_error_maps_cancel_and_timeout_to_typed_errors() {
         let cancel_tok = Arc::new(AtomicBool::new(false));
         let wd_cancel = Watchdog {
-            done: Arc::new(AtomicBool::new(true)),
+            state: Arc::new((Mutex::new(true), Condvar::new())),
             timed_out: Arc::new(AtomicBool::new(false)),
             cancelled: Arc::new(AtomicBool::new(false)),
             cancel_token: Some(Arc::clone(&cancel_tok)),
@@ -671,7 +688,7 @@ mod host_log_tests {
         assert_eq!(cancel_err.code(), crate::error::ERR_CANCELLED);
 
         let wd_timeout = Watchdog {
-            done: Arc::new(AtomicBool::new(true)),
+            state: Arc::new((Mutex::new(true), Condvar::new())),
             timed_out: Arc::new(AtomicBool::new(true)),
             cancelled: Arc::new(AtomicBool::new(false)),
             cancel_token: None,

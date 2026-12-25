@@ -17,8 +17,10 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
+#include <utility>
 
 #include "providers/MediaCachePrimitives.h"
 #include "rendering/HdrUniformMath.h"
@@ -192,7 +194,8 @@ public:
     void resetAllStates();
     [[nodiscard]] MediaLoadState stateFor(const QString& key, const QString& kind) const {
         QReadLocker l(&m_stateLock);
-        return m_states.value(kind + QLatin1Char(':') + key);
+        const auto it = m_states.constFind(kind + QLatin1Char(':') + key);
+        return it != m_states.constEnd() ? it.value().first : MediaLoadState{};
     }
 
     static constexpr int64_t kCombinedPreviewMaxBytes = 96LL * 1024 * 1024;
@@ -302,7 +305,8 @@ private:
     mutable QReadWriteLock m_stateLock;
     std::atomic<bool> m_stateTrackingEnabled{true};
     std::atomic<int> m_stateListenerCount{0};
-    QHash<QString, MediaLoadState> m_states;
+    std::list<QString> m_stateLru;
+    QHash<QString, std::pair<MediaLoadState, std::list<QString>::iterator>> m_states;
 
     mutable std::mutex m_previewLock;
     mutable ByteBoundedLruCache<QString, QImage, PreviewImageBytes> m_previewCache;

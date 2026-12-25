@@ -8,8 +8,10 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::Arc;
 
 use libloading::{Library, Symbol};
 
@@ -61,7 +63,7 @@ struct OrtApiBase {
     get_version_string: unsafe extern "system" fn() -> *const c_char,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OnnxRuntimeProbe {
     pub dll_path: Option<PathBuf>,
     pub ort_version: Option<String>,
@@ -71,9 +73,31 @@ pub struct OnnxRuntimeProbe {
     pub tokenizer_ready: bool,
     pub ocr_model_ready: bool,
     pub active_engine: String,
+    /// 保留探测阶段已加载的 DLL 句柄，避免 `probe()` 卸载后再由 `OrtRuntime::load()` 二次 `LoadLibrary`
+    probed_lib: Option<Arc<Library>>,
+}
+
+impl fmt::Debug for OnnxRuntimeProbe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OnnxRuntimeProbe")
+            .field("dll_path", &self.dll_path)
+            .field("ort_version", &self.ort_version)
+            .field("directml_available", &self.directml_available)
+            .field("vision_model_ready", &self.vision_model_ready)
+            .field("text_model_ready", &self.text_model_ready)
+            .field("tokenizer_ready", &self.tokenizer_ready)
+            .field("ocr_model_ready", &self.ocr_model_ready)
+            .field("active_engine", &self.active_engine)
+            .field("dll_cached", &self.probed_lib.is_some())
+            .finish()
+    }
 }
 
 impl OnnxRuntimeProbe {
+    pub fn probed_library(&self) -> Option<Arc<Library>> {
+        self.probed_lib.as_ref().map(Arc::clone)
+    }
+
     pub fn probe(models_dir: &Path, tier: &str, requested_backend: &str) -> Self {
         let tier_dir = models_dir.join(tier);
         let vision_model_ready = tier_dir.join("vision.onnx").is_file();
@@ -95,6 +119,7 @@ impl OnnxRuntimeProbe {
         let mut dll_path = None;
         let mut ort_version = None;
         let mut directml_available = false;
+        let mut probed_lib = None;
 
         for cand in dll_candidates {
             if !cand.is_file() && cand != Path::new("onnxruntime.dll") {
@@ -109,6 +134,7 @@ impl OnnxRuntimeProbe {
                 dll_path = Some(cand);
                 ort_version = ver;
                 directml_available = has_dml;
+                probed_lib = Some(Arc::new(lib));
                 break;
             }
         }
@@ -132,6 +158,7 @@ impl OnnxRuntimeProbe {
             tokenizer_ready,
             ocr_model_ready,
             active_engine,
+            probed_lib,
         }
     }
 }
@@ -162,7 +189,7 @@ pub struct OrtOutputTensor {
 
 /// 已加载的 ONNX Runtime 全局环境。
 pub struct OrtRuntime {
-    _lib: Library,
+    _lib: Arc<Library>,
     api: *const *const c_void,
     env: *mut c_void,
     mem_info: *mut c_void,
@@ -193,8 +220,21 @@ fn load_ort_library(dll_path: &Path) -> Result<Library, libloading::Error> {
 
 impl OrtRuntime {
     pub fn load(dll_path: &Path) -> Result<Self, String> {
-        let lib = load_ort_library(dll_path)
-            .map_err(|e| format!("加载 onnxruntime.dll 失败: {e}"))?;
+        Self::load_with_library(dll_path, None)
+    }
+
+    /// 复用探测阶段已加载的 `Library` 句柄初始化 ORT 运行时（若未传入则按路径加载）。
+    pub fn load_with_library(
+        dll_path: &Path,
+        existing_lib: Option<Arc<Library>>,
+    ) -> Result<Self, String> {
+        let lib = match existing_lib {
+            Some(l) => l,
+            None => Arc::new(
+                load_ort_library(dll_path)
+                    .map_err(|e| format!("加载 onnxruntime.dll 失败: {e}"))?,
+            ),
+        };
 
         let api = unsafe {
             let get_base: Symbol<unsafe extern "system" fn() -> *const OrtApiBase> = lib

@@ -6,7 +6,7 @@
 //! - 检索时通过 `miaopic-core::vector::VectorIndex` 内存 `f16` SIMD 索引毫秒级 KNN，并用 RRF 融合 `visual` + `text` + `FTS5/Omni-Bar`。
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -15,19 +15,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use miaopic_core::db::embeddings::{EmbeddingQuant, EmbeddingTrack};
+use miaopic_core::db::util::{join_root_rel, with_savepoint};
 use miaopic_core::db::{ai_meta, asset_detail, embeddings, plugin_store, pool, query};
 use miaopic_core::error::{MiaoError, MiaoResult};
+use miaopic_core::media::cache::CacheStore;
 use miaopic_core::media::{render_file_region_png, NormalizedCropRect};
 use miaopic_core::search::{self, SearchRequest};
 use miaopic_core::vector::fuse_rrf;
 
 use crate::config::{AiConfigStore, AiProtocol, AiProviderConfig};
 use crate::local_worker::{
-    embed_image_png_bytes, embed_text_local, ocr_image_path, stop_local_worker_now,
+    embed_image_path, embed_image_png_bytes, embed_text_local, ocr_image_path,
+    stop_local_worker_now,
 };
 use crate::provider_http::{json_headers, normalized_base_url, post_json};
 use crate::vision::resolve_slot;
-use crate::vram_guard::{evaluate_guard_policy, probe_hardware};
+use crate::vram_guard::{evaluate_guard_policy, probe_hardware, resolve_effective_tier};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -493,6 +496,48 @@ where
         errors: Vec::new(),
     };
 
+    let cache_root = db_path
+        .parent()
+        .map(|p| p.join("cache"))
+        .unwrap_or_else(|| PathBuf::from("cache"));
+    let thumb_cache = CacheStore::new(&cache_root);
+    let target_edge: u32 = if resolve_effective_tier(&cfg, &hw) == "pro" {
+        384
+    } else {
+        224
+    };
+
+    const EMBED_COMMIT_BATCH_SIZE: usize = 32;
+    let mut pending_commits: Vec<(String, String, String, Vec<f32>)> =
+        Vec::with_capacity(EMBED_COMMIT_BATCH_SIZE);
+
+    let flush_batch =
+        |pending: &mut Vec<(String, String, String, Vec<f32>)>, indexed: &mut usize| -> MiaoResult<()> {
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let count = pending.len();
+            pool::with_rw(db_path, |db| {
+                with_savepoint(db.conn(), "sp_visual_embed_batch", || {
+                    for (aid, mk, hash, vec) in pending.iter() {
+                        embeddings::upsert_embedding_track(
+                            db.conn(),
+                            aid,
+                            EmbeddingTrack::Visual,
+                            mk,
+                            hash,
+                            vec,
+                            EmbeddingQuant::F16,
+                        )?;
+                    }
+                    Ok(())
+                })
+            })?;
+            *indexed += count;
+            pending.clear();
+            Ok(())
+        };
+
     let mut last_probe = Instant::now();
     for (idx, aid) in targets.iter().enumerate() {
         if cancel_flag.load(Ordering::Relaxed) {
@@ -512,11 +557,33 @@ where
             }
         }
 
-        let detail = pool::with_ro(db_path, |db| asset_detail::asset_detail(db.conn(), aid))?;
-        let Some(det) = detail.filter(|d| !d.is_offline && !d.abs_path.is_empty()) else {
+        // 单条轻量 SQL 查询替代 5-query asset_detail，仅取视觉索引所需最小字段
+        let meta_row: Option<(String, String, String)> = pool::with_ro(db_path, |db| {
+            use rusqlite::OptionalExtension;
+            Ok(db
+                .conn()
+                .query_row(
+                    "SELECT a.file_name, a.file_hash, r.root_path, a.rel_path
+                     FROM assets a
+                     JOIN library_roots r ON r.id = a.root_id
+                     WHERE a.id = ?1 AND a.is_offline = 0 AND r.is_offline = 0 AND a.is_trashed = 0",
+                    [aid],
+                    |r| {
+                        let file_name: String = r.get(0)?;
+                        let file_hash: String = r.get(1)?;
+                        let root_path: String = r.get(2)?;
+                        let rel_path: String = r.get(3)?;
+                        Ok((file_name, file_hash, join_root_rel(&root_path, &rel_path)))
+                    },
+                )
+                .optional()?)
+        })?;
+        let Some((file_name, file_hash, abs_path)) =
+            meta_row.filter(|(_, _, p)| !p.is_empty())
+        else {
             continue;
         };
-        on_progress(idx, targets.len(), &det.file_name);
+        on_progress(idx, targets.len(), &file_name);
 
         let backend_override = if decision.action == "run_cpu" {
             Some("cpu")
@@ -524,36 +591,49 @@ where
             Some("directml")
         };
 
-        let png_res = render_file_region_png(Path::new(&det.abs_path), None, 384);
-        match png_res.and_then(|(png_bytes, _, _)| {
-            embed_image_png_bytes(&cfg, &png_bytes, &det.file_name, backend_override)
-        }) {
+        // 优先复用本机 SSD L2 缩略图路径直传 Worker（免原图解码、免 PNG 编码与 Base64 管道拷贝），
+        // 缓存未命中或缩略图规格不足时再回退原图缩放到模型目标边长
+        let cached_thumb = (!file_hash.is_empty())
+            .then(|| thumb_cache.find_any_thumb_path(&file_hash))
+            .flatten()
+            .filter(|(bucket, _)| *bucket >= target_edge);
+
+        let embed_res = if let Some((_, thumb_path)) = cached_thumb {
+            embed_image_path(&cfg, &thumb_path, backend_override).or_else(|_| {
+                render_file_region_png(Path::new(&abs_path), None, target_edge).and_then(
+                    |(png_bytes, _, _)| {
+                        embed_image_png_bytes(&cfg, &png_bytes, &file_name, backend_override)
+                    },
+                )
+            })
+        } else {
+            render_file_region_png(Path::new(&abs_path), None, target_edge).and_then(
+                |(png_bytes, _, _)| {
+                    embed_image_png_bytes(&cfg, &png_bytes, &file_name, backend_override)
+                },
+            )
+        };
+
+        match embed_res {
             Ok(out) => {
                 report.model_key = out.model_key.clone();
                 report.engine = out.engine;
-                pool::with_rw(db_path, |db| {
-                    embeddings::upsert_embedding_track(
-                        db.conn(),
-                        aid,
-                        EmbeddingTrack::Visual,
-                        &out.model_key,
-                        &det.file_hash,
-                        &out.vector,
-                        EmbeddingQuant::F16,
-                    )
-                })?;
-                report.indexed += 1;
+                pending_commits.push((aid.clone(), out.model_key, file_hash, out.vector));
+                if pending_commits.len() >= EMBED_COMMIT_BATCH_SIZE {
+                    flush_batch(&mut pending_commits, &mut report.indexed)?;
+                }
             }
             Err(e) => {
                 report.failed += 1;
                 if report.errors.len() < 10 {
-                    report.errors.push(format!("{}: {e}", det.file_name));
+                    report.errors.push(format!("{file_name}: {e}"));
                 }
             }
         }
-        on_progress(idx + 1, targets.len(), &det.file_name);
+        on_progress(idx + 1, targets.len(), &file_name);
     }
 
+    flush_batch(&mut pending_commits, &mut report.indexed)?;
     Ok(report)
 }
 

@@ -2,6 +2,7 @@
 
 #include <QAbstractListModel>
 #include <QHash>
+#include <QSet>
 #include <QString>
 #include <QVariantList>
 #include <QVariantMap>
@@ -107,6 +108,7 @@ struct BoardNodeModelRow {
     QString fileName;
     bool isOffline = false;
     bool missingAsset = false;
+    bool isSelected = false;
 
     [[nodiscard]] QVariantMap toVariantMap() const;
     bool operator==(const BoardNodeModelRow& o) const = default;
@@ -162,6 +164,7 @@ public:
         FileNameRole,
         IsOfflineRole,
         MissingAssetRole,
+        IsSelectedRole,
     };
 
     explicit BoardNodesModel(QObject* parent = nullptr);
@@ -171,6 +174,7 @@ public:
     [[nodiscard]] QHash<int, QByteArray> roleNames() const override;
 
     void syncFrom(QVector<BoardNodeModelRow> nextRows);
+    void setSelectedNodeIds(const QSet<QString>& selectedIds);
     void updateRowGeometry(int row, double x, double y, double wx, double wy, double w, double h);
     void updateRowStyle(int row, const BoardNodeItemData& n);
     void updateRowVisualProps(int row, const BoardNodeItemData& n, bool effectiveLocked);
@@ -182,6 +186,7 @@ private:
     template <typename Fn>
     void editRowRoles(int row, int reserveCap, Fn&& fn);
     QVector<BoardNodeModelRow> m_rows;
+    QSet<QString> m_selectedIds;
 };
 
 }  // namespace miaopic

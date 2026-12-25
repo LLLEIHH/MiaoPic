@@ -239,9 +239,20 @@
       void imgEl;
     };
 
+    const uiRoots = document.querySelectorAll
+      ? Array.from(document.querySelectorAll("[data-miaopic-ui='true']"))
+      : [];
+    const isInsideUi = (el) => {
+      if (uiRoots.length === 0) return false;
+      for (const r of uiRoots) {
+        if (r === el || (r.contains && r.contains(el))) return true;
+      }
+      return false;
+    };
+
     const imgs = document.querySelectorAll("img");
     for (const img of imgs) {
-      if (img.closest && img.closest("[data-miaopic-ui='true']")) continue;
+      if (isInsideUi(img)) continue;
       const picked = bestUrlForImgElement(img, baseHref);
       if (!picked.url) continue;
       const rect = img.getBoundingClientRect();
@@ -277,9 +288,14 @@
       let inspected = 0;
       for (const el of els) {
         if (++inspected > 1800) break;
-        if (el.closest && el.closest("[data-miaopic-ui='true']")) continue;
-        const rect = el.getBoundingClientRect();
-        if (rect.width < bgThreshold || rect.height < bgThreshold) continue;
+        if (el.hidden) continue;
+        if (el.style && (el.style.display === "none" || el.style.visibility === "hidden")) continue;
+        const hasOffsetDims = typeof el.offsetWidth === "number" && typeof el.offsetHeight === "number";
+        if (hasOffsetDims && (el.offsetWidth < bgThreshold || el.offsetHeight < bgThreshold)) continue;
+        if (isInsideUi(el)) continue;
+        const w = hasOffsetDims ? el.offsetWidth : el.getBoundingClientRect().width;
+        const h = hasOffsetDims ? el.offsetHeight : el.getBoundingClientRect().height;
+        if (w < bgThreshold || h < bgThreshold) continue;
         const style = root.getComputedStyle(el);
         const bg = style ? style.backgroundImage : "";
         if (!bg || bg === "none" || !bg.includes("url(")) continue;
@@ -291,7 +307,7 @@
             previewUrl: rawUrl,
             width: 0,
             height: 0,
-            renderedMaxEdge: Math.round(Math.max(rect.width, rect.height)),
+            renderedMaxEdge: Math.round(Math.max(w, h)),
             alt: el.getAttribute("aria-label") || el.getAttribute("title") || "",
             sourceUrl: baseHref,
             note: document.title || "",

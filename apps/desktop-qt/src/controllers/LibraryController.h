@@ -223,6 +223,7 @@ public:
 
     Q_INVOKABLE QVariantMap assetAt(int index) const;
     Q_INVOKABLE QVariantMap assetById(const QString& assetId) const;
+    Q_INVOKABLE QString folderNameById(const QString& folderId) const;
     Q_INVOKABLE int indexForAssetId(const QString& assetId) const;
     Q_INVOKABLE void locateAssetInLibrary(const QString& assetId);
     Q_INVOKABLE QString urlToLocalPath(const QUrl& url) const { return AppPaths::urlToNativePath(url); }
@@ -508,6 +509,9 @@ private:
     QVariantMap m_lockConflictOwner;
 
     QVariantList m_offlineRoots;
+    int m_lastOnlineRootCount = -1;
+    int m_lastOfflineRootCount = -1;
+    QHash<QString, QString> m_folderNameById;
     int m_watcherCount = 0;
     QString m_watcherSummary = QStringLiteral("未监听");
     QString m_lastError;

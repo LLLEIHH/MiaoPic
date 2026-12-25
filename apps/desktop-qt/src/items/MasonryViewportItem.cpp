@@ -240,6 +240,9 @@ void MasonryViewportItem::scheduleSyncVisibleCards(bool forceUpdateGeometry) {
 }
 
 void MasonryViewportItem::updatePolish() {
+    if (m_marqueeSelectionPending) {
+        flushPendingMarqueeSelection();
+    }
     if (!m_syncPending) return;
     const bool force = std::exchange(m_forceSyncPending, false);
     m_syncPending = false;

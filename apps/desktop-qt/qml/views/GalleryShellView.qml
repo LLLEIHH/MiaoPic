@@ -13,6 +13,7 @@ Item {
     property real topSafeInset: Theme.galleryTopSafe
     property real bottomSafeInset: Theme.galleryBottomSafe
     property bool galleryPaused: false
+    property bool detailLoadActive: false
     property bool transitionFrozen: false
     property bool inspectorTransitionActive: false
     property real inspectorTransitionProgress: 1.0
@@ -35,6 +36,7 @@ Item {
     property string selectedCardTitle: "未选中素材"
     property string selectedCardDims: "—"
     property string selectedCardFormat: "—"
+    property int selectedCardRating: 0
     property int ctrlWheelFallbackAccum: 0
     property bool suppressNextSelectionPredecode: false
 
@@ -96,6 +98,7 @@ Item {
             galleryRoot.selectedCardTitle = "未选中素材"
             galleryRoot.selectedCardDims = "—"
             galleryRoot.selectedCardFormat = "—"
+            galleryRoot.selectedCardRating = 0
             OrganizeController.clearAssetDetail()
             selectionPredecodeTimer.stop()
             return
@@ -107,6 +110,7 @@ Item {
             galleryRoot.selectedCardTitle = "未选中素材"
             galleryRoot.selectedCardDims = "—"
             galleryRoot.selectedCardFormat = "—"
+            galleryRoot.selectedCardRating = 0
             OrganizeController.clearAssetDetail()
             selectionPredecodeTimer.stop()
             return
@@ -117,9 +121,15 @@ Item {
             galleryRoot.selectedCardTitle = meta.fileName || ("#" + idx)
             galleryRoot.selectedCardDims = meta.dimensions || "—"
             galleryRoot.selectedCardFormat = meta.isOffline ? ("离线卷 · " + (meta.ext || "")) : (meta.ext || "图像")
+            galleryRoot.selectedCardRating = meta.rating !== undefined ? Number(meta.rating) : 0
+        } else {
+            galleryRoot.selectedCardRating = 0
         }
-        if (ids.length === 1) OrganizeController.loadAssetDetail(ids[0])
-        else OrganizeController.clearAssetDetail()
+        if (ids.length === 1) {
+            if (galleryRoot.detailLoadActive) OrganizeController.loadAssetDetail(ids[0])
+        } else {
+            OrganizeController.clearAssetDetail()
+        }
         if (galleryRoot.suppressNextSelectionPredecode) {
             galleryRoot.suppressNextSelectionPredecode = false
             selectionPredecodeTimer.stop()
@@ -215,6 +225,14 @@ Item {
     }
     onVisibleChanged: galleryRoot.visible ? galleryRoot.triggerLayout(true) : relayoutTimer.stop()
     onGalleryPausedChanged: if (galleryPaused) selectionPredecodeTimer.stop()
+    onDetailLoadActiveChanged: {
+        if (galleryRoot.detailLoadActive && galleryRoot.selectedAssetIds.length === 1) {
+            const targetId = String(galleryRoot.selectedAssetIds[0])
+            if (OrganizeController.activeDetailAssetId !== targetId) {
+                OrganizeController.loadAssetDetail(targetId)
+            }
+        }
+    }
 
     Connections {
         target: AppShellController

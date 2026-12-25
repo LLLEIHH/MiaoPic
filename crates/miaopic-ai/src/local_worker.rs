@@ -7,7 +7,7 @@
 //! - 配合子进程内置空闲看门狗（默认 30s 自动退出），下一次请求按需无缝重启；
 //! - 支持一键 `stop_now()` 立即终止子进程，100% 归还显存。
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -24,7 +24,55 @@ use miaopic_core::plugin::job_object::{JobLimits, ProcessIsolationGuard};
 
 use crate::config::LocalAiConfig;
 use crate::local_models::resolve_models_dir;
-use crate::vram_guard::{probe_hardware, resolve_effective_backend, resolve_effective_tier};
+use crate::vram_guard::{
+    probe_hardware, resolve_effective_backend, resolve_effective_tier, HardwareProfile,
+};
+
+const HW_PROBE_CACHE_TTL: Duration = Duration::from_secs(3);
+const MAX_WORKER_RPC_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+type HwProbeCacheKey = (u8, bool, String, String, Vec<String>);
+
+struct CachedHwProbe {
+    key: HwProbeCacheKey,
+    probed_at: Instant,
+    profile: HardwareProfile,
+}
+
+static HW_PROBE_CACHE: LazyLock<Mutex<Option<CachedHwProbe>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+fn hw_probe_cache_key(cfg: &LocalAiConfig) -> HwProbeCacheKey {
+    (
+        cfg.vram_limit_percent,
+        cfg.yield_on_foreground_apps,
+        cfg.active_tier.clone(),
+        cfg.execution_backend.clone(),
+        cfg.yield_process_whitelist.clone(),
+    )
+}
+
+/// 带 3 秒 TTL 的硬件/DXGI 探针缓存，避免视觉索引与 OCR 批处理中每张图重复触发 `LoadLibraryW(dxgi.dll)` + COM 枚举。
+fn probe_hardware_cached(cfg: &LocalAiConfig) -> HardwareProfile {
+    let key = hw_probe_cache_key(cfg);
+    {
+        let guard = HW_PROBE_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(cached) = guard
+            .as_ref()
+            .filter(|c| c.key == key && c.probed_at.elapsed() < HW_PROBE_CACHE_TTL)
+        {
+            return cached.profile.clone();
+        }
+    }
+    let profile = probe_hardware(cfg);
+    let mut guard = HW_PROBE_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    *guard = Some(CachedHwProbe {
+        key,
+        probed_at: Instant::now(),
+        profile: profile.clone(),
+    });
+    profile
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -235,7 +283,7 @@ pub fn worker_status(cfg: &LocalAiConfig) -> WorkerRuntimeStatus {
         }
     }
 
-    let hw = probe_hardware(cfg);
+    let hw = probe_hardware_cached(cfg);
     let tier = resolve_effective_tier(cfg, &hw);
     let backend = resolve_effective_backend(cfg, &hw);
     WorkerRuntimeStatus {
@@ -418,7 +466,7 @@ fn call_worker_rpc(
     if !cfg.enabled {
         return Err(MiaoError::InvalidArgs("本地多模态推理已在偏好设置中关闭".into()));
     }
-    let hw = probe_hardware(cfg);
+    let hw = probe_hardware_cached(cfg);
     let tier = resolve_effective_tier(cfg, &hw);
     let backend = backend_override
         .map(|s| s.to_ascii_lowercase())
@@ -505,16 +553,27 @@ fn spawn_worker(
         (pid, stdin, stdout)
     };
 
-    // 独立管道读取线程：使宿主能够基于 mpsc::recv_timeout 精确控制超时与取消，避免匿名管道永久阻塞
-    let (tx, rx) = mpsc::channel();
+    // 独立管道读取线程：使用有界 sync_channel(8) + 8 MiB 单行上限，防止畸形/失控输出造成宿主 OOM 或无限堆积
+    let (tx, rx) = mpsc::sync_channel(8);
     let _ = std::thread::Builder::new()
         .name(format!("miaopic-ai-worker-rx-{pid}"))
         .spawn(move || {
             let mut reader = BufReader::new(stdout);
             loop {
                 let mut line = String::new();
-                match reader.read_line(&mut line) {
+                match reader
+                    .by_ref()
+                    .take((MAX_WORKER_RPC_LINE_BYTES + 1) as u64)
+                    .read_line(&mut line)
+                {
                     Ok(0) => break,
+                    Ok(n) if n > MAX_WORKER_RPC_LINE_BYTES => {
+                        let _ = tx.send(Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("本地推理 Worker 单行输出超过 {MAX_WORKER_RPC_LINE_BYTES} 字节安全上限"),
+                        )));
+                        break;
+                    }
                     Ok(_) => {
                         if tx.send(Ok(line)).is_err() {
                             break;

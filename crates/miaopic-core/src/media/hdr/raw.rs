@@ -141,6 +141,8 @@ pub fn decode_camera_raw_linear(ext: &str, bytes: &[u8]) -> MiaoResult<HdrLinear
     let intermediate = develop
         .develop_intermediate(&rawimage)
         .map_err(|e| MiaoError::DecodeFailed(format!("相机 RAW 线性显影失败 (.{ext}): {e}")))?;
+    // 显影完成后立刻释放原始 Bayer 传感器缓冲，降低 60MP RAW 峰值内存 ~240 MiB
+    drop(rawimage);
 
     let dim = intermediate.dim();
     let src_w = u32::try_from(dim.w).map_err(|_| MiaoError::DecodeFailed("相机 RAW 宽度溢出".into()))?;

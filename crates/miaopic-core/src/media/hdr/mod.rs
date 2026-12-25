@@ -168,31 +168,45 @@ impl HdrLinearImage {
         let src = &self.rgba16f;
         let bt2390 = Bt2390Params::new(self.max_nits, 1.0);
 
+        const PAR_PIXEL_THRESHOLD: usize = 65_536;
+        const CHUNK_PX: usize = 4_096;
+
         let is_p3 = self.color_space == LinearColorSpace::LinearDisplayP3;
-        rgba.par_chunks_mut(4).enumerate().for_each(|(i, dst_px)| {
-            let s = i * 4;
-            let raw_rgb = [
-                f16::from_bits(src[s]).to_f32() * gain,
-                f16::from_bits(src[s + 1]).to_f32() * gain,
-                f16::from_bits(src[s + 2]).to_f32() * gain,
-            ];
-            let rgb = if is_p3 { mul_mat3(&MAT3_P3_TO_REC709, raw_rgb) } else { raw_rgb };
-            let a = f16::from_bits(src[s + 3]).to_f32().clamp(0.0, 1.0);
-            let mapped = match effective_op {
-                ToneMapOperator::AgX => tone_map_agx(rgb),
-                ToneMapOperator::Bt2390 => tone_map_bt2390_with_params(rgb, &bt2390),
-                ToneMapOperator::Aces => tone_map_aces(rgb),
-                ToneMapOperator::FastReinhard => tone_map_reinhard_fast(rgb),
-                ToneMapOperator::LinearClamp | ToneMapOperator::Auto => {
-                    let c = soft_gamut_compress(rgb);
-                    [c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0)]
-                }
-            };
-            dst_px[0] = crate::color_core::tpdf_dither_u8(linear_to_srgb(mapped[0]), i * 3);
-            dst_px[1] = crate::color_core::tpdf_dither_u8(linear_to_srgb(mapped[1]), i * 3 + 1);
-            dst_px[2] = crate::color_core::tpdf_dither_u8(linear_to_srgb(mapped[2]), i * 3 + 2);
-            dst_px[3] = (a * 255.0).round() as u8;
-        });
+        let map_chunk = |base: usize, dst_chunk: &mut [u8]| {
+            for (li, dst_px) in dst_chunk.chunks_exact_mut(4).enumerate() {
+                let i = base + li;
+                let s = i * 4;
+                let raw_rgb = [
+                    f16::from_bits(src[s]).to_f32() * gain,
+                    f16::from_bits(src[s + 1]).to_f32() * gain,
+                    f16::from_bits(src[s + 2]).to_f32() * gain,
+                ];
+                let rgb = if is_p3 { mul_mat3(&MAT3_P3_TO_REC709, raw_rgb) } else { raw_rgb };
+                let a = f16::from_bits(src[s + 3]).to_f32().clamp(0.0, 1.0);
+                let mapped = match effective_op {
+                    ToneMapOperator::AgX => tone_map_agx(rgb),
+                    ToneMapOperator::Bt2390 => tone_map_bt2390_with_params(rgb, &bt2390),
+                    ToneMapOperator::Aces => tone_map_aces(rgb),
+                    ToneMapOperator::FastReinhard => tone_map_reinhard_fast(rgb),
+                    ToneMapOperator::LinearClamp | ToneMapOperator::Auto => {
+                        let c = soft_gamut_compress(rgb);
+                        [c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0)]
+                    }
+                };
+                dst_px[0] = crate::color_core::tpdf_dither_u8(linear_to_srgb(mapped[0]), i * 3);
+                dst_px[1] = crate::color_core::tpdf_dither_u8(linear_to_srgb(mapped[1]), i * 3 + 1);
+                dst_px[2] = crate::color_core::tpdf_dither_u8(linear_to_srgb(mapped[2]), i * 3 + 2);
+                dst_px[3] = (a * 255.0).round() as u8;
+            }
+        };
+
+        if pixel_count >= PAR_PIXEL_THRESHOLD {
+            rgba.par_chunks_mut(CHUNK_PX * 4)
+                .enumerate()
+                .for_each(|(ci, dst_chunk)| map_chunk(ci * CHUNK_PX, dst_chunk));
+        } else {
+            map_chunk(0, &mut rgba);
+        }
 
         DecodedImage::new(self.width, self.height, rgba)
     }
@@ -441,24 +455,6 @@ where
     }
 
     Ok(out_rgba16f)
-}
-
-/// 将已按需预乘 Alpha 的线性 `F32x4` 图像经条带流式 SIMD Lanczos3 缩放后直接单遍反预乘并打包为 `RGBA16F`
-/// （全程零中间 `dst_img` / `out_f32` 全尺寸拷贝）。
-pub(crate) fn resize_linear_f32_to_rgba16f(
-    rgba_f32: Vec<f32>,
-    sw: u32,
-    sh: u32,
-    tw: u32,
-    th: u32,
-    has_alpha: bool,
-) -> MiaoResult<Vec<u16>> {
-    let row_len = (sw as usize) * 4;
-    let dst = resize_linear_f32_strips_to_rgba16f(sw, sh, tw, th, has_alpha, |sy, dst_row| {
-        dst_row.copy_from_slice(&rgba_f32[sy * row_len..(sy + 1) * row_len]);
-    })?;
-    drop(rgba_f32);
-    Ok(dst)
 }
 
 /// 预计算双线性采样坐标 `(idx0 * stride, idx1 * stride, frac)`，消除内循环重复除法与 `floor`。

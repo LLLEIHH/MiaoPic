@@ -188,9 +188,13 @@ fn jxl_linear_scrgb_encoding() -> EnumColourEncoding {
 /// 纯 Rust 解码 JXL 为线性 scRGB `RGBA16F`（支持 PQ/HLG/线性 HDR、广色域、深色深与 CMYK）；
 /// 普通 8-bit sRGB 返回 `Ok(None)` 走轻量路径避免重复解码。
 pub fn decode_jxl_hdr(bytes: &[u8]) -> MiaoResult<Option<HdrLinearImage>> {
-    let mut img = JxlImage::builder()
+    let img = JxlImage::builder()
         .read(Cursor::new(bytes))
         .map_err(|e| MiaoError::DecodeFailed(format!("JXL 头部解析失败: {e}")))?;
+    decode_jxl_hdr_from_image(img)
+}
+
+fn decode_jxl_hdr_from_image(mut img: JxlImage) -> MiaoResult<Option<HdrLinearImage>> {
     img.set_cms(Moxcms);
 
     let (w, h) = (img.width(), img.height());
@@ -346,7 +350,7 @@ pub fn decode_jxl_srgb8_with_icc(
             .and_then(super::detect_hdr_from_icc_profile)
             .is_some();
     if is_hdr {
-        let hdr_img = decode_jxl_hdr(bytes)?
+        let hdr_img = decode_jxl_hdr_from_image(img)?
             .ok_or_else(|| MiaoError::DecodeFailed("JXL HDR 解码返回空图像".into()))?;
         let sdr = hdr_img.to_srgb_rgba8(hdr_op, 0.0)?;
         let (nw, nh) = (sdr.width, sdr.height);

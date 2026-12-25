@@ -17,6 +17,105 @@ namespace miaopic {
 namespace {
 
 constexpr size_t kMaxUndoDepth = 64;
+constexpr size_t kMaxUndoNodeSnapshots = 4096;
+
+constexpr char kFracDigits[] =
+    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+constexpr int kFracBase = 62;
+constexpr int kFracMid = kFracBase / 2;
+constexpr qsizetype kFracMaxLen = 64;
+
+int fracDigitIndex(QChar ch) noexcept {
+    const ushort u = ch.unicode();
+    if (u >= u'0' && u <= u'9') return static_cast<int>(u - u'0');
+    if (u >= u'A' && u <= u'Z') return static_cast<int>(u - u'A' + 10);
+    if (u >= u'a' && u <= u'z') return static_cast<int>(u - u'a' + 36);
+    return -1;
+}
+
+bool fracValidKey(const QString& key) noexcept {
+    if (key.isEmpty() || key.size() > kFracMaxLen) return false;
+    for (const QChar ch : key) {
+        if (fracDigitIndex(ch) < 0) return false;
+    }
+    return true;
+}
+
+QString fracBelow(const QString& n) {
+    for (qsizetype i = 0; i < n.size(); ++i) {
+        const int d = fracDigitIndex(n.at(i));
+        if (d < 0) return {};
+        if (d > 0) {
+            QString out = n.left(i);
+            const int half = d / 2;
+            out.append(QLatin1Char(kFracDigits[half]));
+            if (half == 0 && i + 2 <= kFracMaxLen) out.append(QLatin1Char(kFracDigits[kFracMid]));
+            if (out < n) return out;
+            out.truncate(i);
+            out.append(QLatin1Char(kFracDigits[d - 1]));
+            if (out < n) return out;
+        }
+    }
+    return n.size() > 1 ? n.left(n.size() - 1) : QString();
+}
+
+QString fracAbove(const QString& p) {
+    constexpr int kMaxDigit = kFracBase - 1;
+    for (qsizetype i = p.size() - 1; i >= 0; --i) {
+        const int d = fracDigitIndex(p.at(i));
+        if (d < 0) return {};
+        if (d < kMaxDigit) {
+            QString out = p.left(i);
+            out.append(QLatin1Char(kFracDigits[d + 1]));
+            for (qsizetype j = i + 1; j < p.size(); ++j) out.append(QLatin1Char(kFracDigits[1]));
+            if (out > p) return out;
+        }
+    }
+    if (p.size() >= kFracMaxLen) return {};
+    return p + QLatin1Char(kFracDigits[1]);
+}
+
+QString fracMidpoint(const QString& p, const QString& n) {
+    qsizetype i = 0;
+    while (i < p.size() && i < n.size() && p.at(i) == n.at(i)) ++i;
+    if (i >= p.size()) {
+        const QString k = fracBelow(n.mid(i));
+        if (k.isEmpty()) return {};
+        const QString cand = p + k;
+        return (cand.size() <= kFracMaxLen && cand > p && cand < n) ? cand : QString();
+    }
+    if (i >= n.size()) return {};
+    const int da = fracDigitIndex(p.at(i));
+    const int db = fracDigitIndex(n.at(i));
+    if (da < 0 || db < 0 || db <= da) return {};
+    if (db >= da + 2) {
+        return p.left(i) + QLatin1Char(kFracDigits[(da + db) / 2]);
+    }
+    const QString pRest = p.mid(i + 1);
+    const QString nRest = n.mid(i + 1);
+    if (!pRest.isEmpty() && !nRest.isEmpty() && pRest < nRest) {
+        const QString inner = fracMidpoint(pRest, nRest);
+        if (!inner.isEmpty()) {
+            const QString cand = p.left(i + 1) + inner;
+            if (cand.size() <= kFracMaxLen && cand > p && cand < n) return cand;
+        }
+    }
+    if (p.size() >= kFracMaxLen) return {};
+    const QString cand = p + QLatin1Char(kFracDigits[kFracMid]);
+    return (cand > p && cand < n) ? cand : QString();
+}
+
+QString fracBetween(const QString& prev, const QString& next) {
+    if (prev.isEmpty() && next.isEmpty()) return QString(4, QLatin1Char(kFracDigits[kFracMid]));
+    if (prev.isEmpty()) return fracValidKey(next) ? fracBelow(next) : QString();
+    if (next.isEmpty()) return fracValidKey(prev) ? fracAbove(prev) : QString();
+    if (!fracValidKey(prev) || !fracValidKey(next) || prev >= next) return {};
+    return fracMidpoint(prev, next);
+}
+
+size_t undoEntrySnapshotCount(const BoardUndoEntry& e) noexcept {
+    return static_cast<size_t>(e.beforeNodes.size() + e.afterNodes.size());
+}
 
 uint64_t nextBoardPatchSeq() noexcept {
     static std::atomic<uint64_t> s_seq{1};
@@ -444,7 +543,80 @@ void BoardController::reorderSelectedLayer(const QString& mode) {
             }
             return;
         }
-        // 多选上移/下移一层：按当前 zIndex 排序（上移从高到低、下移从低到高），逐项保持相对顺序
+        // 多选/单选上移或下移一层：先在本地单次 O(N log N) 计算全部 Base62 分数索引中值（零 FFI 往返），
+        // 仅在键空间耗尽需全层重编号时回退 Rust `miaopic_board_geometry_op`
+        if (mode == QStringLiteral("up") || mode == QStringLiteral("down")) {
+            struct LayerSlot {
+                int nodeIdx = -1;
+                QString z;
+                bool selected = false;
+                bool changed = false;
+            };
+            const QSet<QString> selSet(sel.cbegin(), sel.cend());
+            QVector<LayerSlot> slotsVec;
+            slotsVec.reserve(static_cast<qsizetype>(m_nodes.size()));
+            for (size_t i = 0; i < m_nodes.size(); ++i) {
+                const BoardNodeItemData& n = m_nodes[i];
+                if ((n.nodeType == QStringLiteral("frame")) != isFrames) continue;
+                slotsVec.append(
+                    LayerSlot{static_cast<int>(i), n.zIndex, selSet.contains(n.id), false});
+            }
+            std::sort(slotsVec.begin(), slotsVec.end(),
+                      [&](const LayerSlot& a, const LayerSlot& b) {
+                          if (a.z != b.z) return a.z < b.z;
+                          return m_nodes[static_cast<size_t>(a.nodeIdx)].id <
+                                 m_nodes[static_cast<size_t>(b.nodeIdx)].id;
+                      });
+            const qsizetype m = slotsVec.size();
+            bool localOk = true;
+            bool anyMoved = false;
+            if (mode == QStringLiteral("up")) {
+                for (qsizetype pos = m - 2; pos >= 0; --pos) {
+                    if (!slotsVec[pos].selected || slotsVec[pos + 1].selected) continue;
+                    std::swap(slotsVec[pos], slotsVec[pos + 1]);
+                    const QString prevZ = slotsVec[pos].z;
+                    const QString nextZ = (pos + 2 < m) ? slotsVec[pos + 2].z : QString();
+                    const QString midZ = fracBetween(prevZ, nextZ);
+                    if (midZ.isEmpty()) {
+                        localOk = false;
+                        break;
+                    }
+                    slotsVec[pos + 1].z = midZ;
+                    slotsVec[pos + 1].changed = true;
+                    anyMoved = true;
+                }
+            } else {
+                for (qsizetype pos = 1; pos < m; ++pos) {
+                    if (!slotsVec[pos].selected || slotsVec[pos - 1].selected) continue;
+                    std::swap(slotsVec[pos], slotsVec[pos - 1]);
+                    const QString prevZ = (pos - 2 >= 0) ? slotsVec[pos - 2].z : QString();
+                    const QString nextZ = slotsVec[pos].z;
+                    const QString midZ = fracBetween(prevZ, nextZ);
+                    if (midZ.isEmpty()) {
+                        localOk = false;
+                        break;
+                    }
+                    slotsVec[pos - 1].z = midZ;
+                    slotsVec[pos - 1].changed = true;
+                    anyMoved = true;
+                }
+            }
+            if (localOk) {
+                if (anyMoved) {
+                    for (const LayerSlot& sl : slotsVec) {
+                        if (!sl.changed) continue;
+                        BoardNodeItemData& n = m_nodes[static_cast<size_t>(sl.nodeIdx)];
+                        if (n.zIndex == sl.z) continue;
+                        if (!u.beforeNodes.contains(n.id)) u.beforeNodes.insert(n.id, n);
+                        n.zIndex = sl.z;
+                        u.afterNodes.insert(n.id, n);
+                        markDirtyUpsert(n.id);
+                    }
+                }
+                return;
+            }
+        }
+        // 回退路径：分数索引耗尽需要重排，交由 Rust 权威重编号
         QStringList orderedSel = sel;
         if (orderedSel.size() > 1) {
             const bool descending = (mode == QStringLiteral("up"));
@@ -507,7 +679,13 @@ void BoardController::sendSelectedToBack() {
 
 void BoardController::pushUndo(BoardUndoEntry entry) {
     m_undoStack.push_back(std::move(entry));
-    if (m_undoStack.size() > kMaxUndoDepth) m_undoStack.erase(m_undoStack.begin());
+    size_t totalSnapshots = 0;
+    for (const BoardUndoEntry& e : m_undoStack) totalSnapshots += undoEntrySnapshotCount(e);
+    while (m_undoStack.size() > 1 &&
+           (m_undoStack.size() > kMaxUndoDepth || totalSnapshots > kMaxUndoNodeSnapshots)) {
+        totalSnapshots -= undoEntrySnapshotCount(m_undoStack.front());
+        m_undoStack.erase(m_undoStack.begin());
+    }
     m_redoStack.clear();
     emit historyChanged();
 }

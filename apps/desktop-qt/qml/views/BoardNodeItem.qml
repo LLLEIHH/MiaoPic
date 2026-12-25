@@ -49,6 +49,7 @@ Item {
     required property string fileName
     required property bool isOffline
     required property bool missingAsset
+    required property bool isSelected
     property real viewportX: 0.0
     property real viewportY: 0.0
     property real viewportWidth: 1920.0
@@ -65,7 +66,6 @@ Item {
     readonly property bool isFrame: nodeType === "frame"
     readonly property bool isImage: nodeType === "image"
     readonly property bool isText: nodeType === "text"
-    readonly property bool isSelected: BoardController.selectedNodeIds.indexOf(nodeRoot.nodeId) >= 0
     readonly property bool isMissingAsset: nodeRoot.missingAsset
     readonly property bool isPlainImage: nodeRoot.isImage && !nodeRoot.isMissingAsset && !nodeRoot.isOffline
 

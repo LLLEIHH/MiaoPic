@@ -21,6 +21,9 @@ Item {
     readonly property bool anyModalOpen: hostRoot.renameOpen || hostRoot.convertOpen
         || hostRoot.refsOpen || hostRoot.sysTrashOpen || hostRoot.compareOpenState
     readonly property bool compareOpen: hostRoot.compareOpenState
+    readonly property bool pinnedPreviewOpen: hostRoot.pinWindowActive
+    readonly property bool hasLiveOverlay: hostRoot.anyModalOpen || hostRoot.compareMounted
+        || hostRoot.pinWindowActive || relocatePicker.visible
 
     function dismissTop(): bool {
         if (hostRoot.sysTrashOpen) { hostRoot.sysTrashOpen = false; return true }

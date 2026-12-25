@@ -18,8 +18,37 @@ void MasonryViewportItem::selectSingle(int itemIndex) {
 
 void MasonryViewportItem::clearMarqueeState() {
     m_marqueeActive = false;
+    m_marqueeSelectionPending = false;
+    m_hasLastMarqueeScratch = false;
+    m_lastMarqueeScratch.clear();
     m_marqueeRect = QRectF();
     emit marqueeChanged();
+}
+
+void MasonryViewportItem::flushPendingMarqueeSelection() {
+    if (!m_marqueeSelectionPending) return;
+    m_marqueeSelectionPending = false;
+    if (!m_buffer || !m_index || m_dragMode != DragMode::Marquee) return;
+
+    m_index->queryRect(m_buffer->cards(), m_pressPos.x(), m_pressLogicalY, m_marqueeCurPos.x(),
+                       toLogicalY(m_marqueeCurPos.y()), m_marqueeScratch);
+    if (m_hasLastMarqueeScratch && m_marqueeScratch == m_lastMarqueeScratch) return;
+    m_lastMarqueeScratch = m_marqueeScratch;
+    m_hasLastMarqueeScratch = true;
+
+    QSet<int> next =
+        m_pressModifiers.testFlag(Qt::ControlModifier) ? m_preDragSelection : QSet<int>{};
+    int primary = m_selectedIndex;
+    for (uint32_t idx : m_marqueeScratch) {
+        primary = static_cast<int>(idx);
+        next.insert(primary);
+    }
+    if (next.isEmpty()) {
+        primary = -1;
+    } else if (!next.contains(primary)) {
+        primary = smallestIndexInSet(next);
+    }
+    applySelectionSet(next, primary);
 }
 
 void MasonryViewportItem::resetDragInteraction() {
@@ -31,6 +60,9 @@ void MasonryViewportItem::resetDragInteraction() {
     m_rightPressHitIndex = -1;
     m_dragMode = DragMode::None;
     m_preDragSelection.clear();
+    m_marqueeSelectionPending = false;
+    m_hasLastMarqueeScratch = false;
+    m_lastMarqueeScratch.clear();
     if (m_marqueeActive) clearMarqueeState();
     if (wasCardDragging) emit cardDragCancelled();
 }
@@ -175,6 +207,8 @@ void MasonryViewportItem::mouseMoveEvent(QMouseEvent* event) {
         if (forceMarquee) {
             m_dragMode = DragMode::Marquee;
             m_marqueeActive = true;
+            m_hasLastMarqueeScratch = false;
+            m_lastMarqueeScratch.clear();
         } else {
             m_dragMode = DragMode::CardDrag;
             if (!m_selectedIndices.contains(m_pressHitIndex)) selectSingle(m_pressHitIndex);
@@ -196,22 +230,14 @@ void MasonryViewportItem::mouseMoveEvent(QMouseEvent* event) {
         m_marqueeRect = QRectF(QPointF(m_pressPos.x(), pressVpY), clamped).normalized();
         emit marqueeChanged();
 
-        m_index->queryRect(m_buffer->cards(), m_pressPos.x(), m_pressLogicalY, clamped.x(),
-                           toLogicalY(clamped.y()), m_marqueeScratch);
-
-        QSet<int> next =
-            m_pressModifiers.testFlag(Qt::ControlModifier) ? m_preDragSelection : QSet<int>{};
-        int primary = m_selectedIndex;
-        for (uint32_t idx : m_marqueeScratch) {
-            primary = static_cast<int>(idx);
-            next.insert(primary);
+        // 将高频指针事件的矩形命中与 QSet 差量合帧至 polish() 渲染节拍；无窗口单测同步立即刷新
+        m_marqueeCurPos = clamped;
+        m_marqueeSelectionPending = true;
+        if (window() != nullptr) {
+            polish();
+        } else {
+            flushPendingMarqueeSelection();
         }
-        if (next.isEmpty()) {
-            primary = -1;
-        } else if (!next.contains(primary)) {
-            primary = smallestIndexInSet(next);
-        }
-        applySelectionSet(next, primary);
         event->accept();
         return;
     }
@@ -246,6 +272,15 @@ void MasonryViewportItem::mouseReleaseEvent(QMouseEvent* event) {
     if (!m_pressing || event->button() != Qt::LeftButton) {
         QQuickItem::mouseReleaseEvent(event);
         return;
+    }
+
+    if (m_dragMode == DragMode::Marquee) {
+        // 松手瞬间同步刷出最终框选坐标，杜绝快速甩鼠标末帧漏选
+        const QPointF cur = event->position();
+        m_marqueeCurPos = QPointF(std::clamp(cur.x(), 0.0, width()),
+                                  std::clamp(cur.y(), 0.0, height()));
+        m_marqueeSelectionPending = true;
+        flushPendingMarqueeSelection();
     }
 
     const DragMode finishedMode = std::exchange(m_dragMode, DragMode::None);

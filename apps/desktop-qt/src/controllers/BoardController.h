@@ -350,6 +350,7 @@ private:
                           double height);
     QJsonObject buildDirtyPatchJson(uint64_t patchSeq) const;
     void resetSessionTracking();
+    void syncSelectionToModel();
     QJsonObject buildGeoNodesPayload(const QString& op, const QString& mode,
                                      const QStringList& selectedIds) const;
     QJsonObject buildGeoNodesPayload(const QString& op, const QString& mode) const {
@@ -412,6 +413,7 @@ private:
     mutable bool m_nodesVariantDirty = false;
     BoardNodesModel m_nodesModel;
     QStringList m_selectedIds;
+    QSet<QString> m_selectedIdSet;
 
     // 脏节点批处理队列（严格串行化在途落库请求，并与 Rust 端单调 patchSeq 协同杜绝乱序覆盖）
     bool m_patchInFlight = false;

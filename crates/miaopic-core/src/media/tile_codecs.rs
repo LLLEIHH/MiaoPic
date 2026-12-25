@@ -44,9 +44,9 @@ pub(crate) enum PngStreamOutcome {
     FallbackFullDecode,
 }
 
-/// 边读盘边计算 BLAKE3 内容哈希的流式包装器（零全文件 `fs::read` 内存拷贝）。
+/// 边读盘边计算 BLAKE3 内容哈希的流式包装器（零全文件 `fs::read` 内存拷贝，单层 64 KB 缓冲零二次拷贝）。
 struct HashingBufReader<R: Read + Seek> {
-    inner: BufReader<R>,
+    inner: R,
     hasher: blake3::Hasher,
     bytes_read: u64,
     buf_pos: usize,
@@ -58,7 +58,7 @@ struct HashingBufReader<R: Read + Seek> {
 impl<R: Read + Seek> HashingBufReader<R> {
     fn new(reader: R) -> Self {
         Self {
-            inner: BufReader::with_capacity(64 * 1024, reader),
+            inner: reader,
             hasher: blake3::Hasher::new(),
             bytes_read: 0,
             buf_pos: 0,
@@ -576,7 +576,34 @@ fn inverse_orient_rect(
     }
 }
 
-/// PNG 逐行流式鸟瞰降采样（非交错走 `next_row()` 仅占 ~2 MB；Adam7 交错图安全回退受限 `next_frame()`）。
+#[inline]
+fn flush_png_overview_row(
+    dy: usize,
+    tw_u: usize,
+    has_alpha: bool,
+    row_acc: &mut [[u64; 5]],
+    rgba: &mut [u8],
+) {
+    let dst_row = &mut rgba[dy * tw_u * 4..(dy + 1) * tw_u * 4];
+    for (dst, b) in dst_row.chunks_exact_mut(4).zip(row_acc.iter_mut()) {
+        let cnt = b[4].max(1);
+        if has_alpha {
+            let a_sum = b[3];
+            dst[0] = div_round_u8(b[0], a_sum);
+            dst[1] = div_round_u8(b[1], a_sum);
+            dst[2] = div_round_u8(b[2], a_sum);
+            dst[3] = div_round_u8(a_sum, cnt);
+        } else {
+            dst[0] = div_round_u8(b[0], cnt);
+            dst[1] = div_round_u8(b[1], cnt);
+            dst[2] = div_round_u8(b[2], cnt);
+            dst[3] = 255;
+        }
+        *b = [0; 5];
+    }
+}
+
+/// PNG 逐行流式鸟瞰降采样（非交错走 `next_row()` + 单行累加器仅占 ~80 KB；Adam7 交错图安全回退受限 `next_frame()`）。
 pub(crate) fn decode_png_overview_streaming<R: BufRead + Seek>(
     reader_in: R,
     max_edge: u32,
@@ -598,7 +625,10 @@ pub(crate) fn decode_png_overview_streaming<R: BufRead + Seek>(
     let (tw, th) = fit_dimensions(w, h, max_edge);
 
     let (w_u, h_u, tw_u, th_u) = (w as usize, h as usize, tw as usize, th as usize);
-    let mut acc = vec![[0u64; 5]; tw_u * th_u];
+    // dy = y * th / h 严格单调递增，仅需 1 行累加缓冲（tw=2048 仅 ~80 KB，彻底消除 160–671 MiB 二维累加表）
+    let mut row_acc = vec![[0u64; 5]; tw_u];
+    let mut rgba = vec![0u8; tw_u * th_u * 4];
+    let mut cur_dy = 0usize;
     let ct = reader.output_color_type().0;
     let has_alpha = matches!(ct, png::ColorType::Rgba | png::ColorType::GrayscaleAlpha);
 
@@ -614,7 +644,13 @@ pub(crate) fn decode_png_overview_streaming<R: BufRead + Seek>(
                 break;
             };
             let dy = (y * th_u / h_u).min(th_u - 1);
-            accumulate_png_row(ct, row_data, w_u, tw_u, &mut acc[dy * tw_u..(dy + 1) * tw_u]);
+            if dy != cur_dy {
+                for flush_dy in cur_dy..dy {
+                    flush_png_overview_row(flush_dy, tw_u, has_alpha, &mut row_acc, &mut rgba);
+                }
+                cur_dy = dy;
+            }
+            accumulate_png_row(ct, row_data, w_u, tw_u, &mut row_acc);
         }
     } else {
         let mut y = 0usize;
@@ -626,7 +662,13 @@ pub(crate) fn decode_png_overview_streaming<R: BufRead + Seek>(
                 check_cancelled_msg(cancel, CANCEL_MSG)?;
             }
             let dy = (y * th_u / h_u).min(th_u - 1);
-            accumulate_png_row(ct, row.data(), w_u, tw_u, &mut acc[dy * tw_u..(dy + 1) * tw_u]);
+            if dy != cur_dy {
+                for flush_dy in cur_dy..dy {
+                    flush_png_overview_row(flush_dy, tw_u, has_alpha, &mut row_acc, &mut rgba);
+                }
+                cur_dy = dy;
+            }
+            accumulate_png_row(ct, row.data(), w_u, tw_u, &mut row_acc);
             y += 1;
             if y >= h_u {
                 break;
@@ -634,21 +676,8 @@ pub(crate) fn decode_png_overview_streaming<R: BufRead + Seek>(
         }
     }
 
-    let mut rgba = vec![0u8; tw_u * th_u * 4];
-    for (dst, b) in rgba.chunks_exact_mut(4).zip(acc.iter()) {
-        let cnt = b[4].max(1);
-        if has_alpha {
-            let a_sum = b[3];
-            dst[0] = div_round_u8(b[0], a_sum);
-            dst[1] = div_round_u8(b[1], a_sum);
-            dst[2] = div_round_u8(b[2], a_sum);
-            dst[3] = div_round_u8(a_sum, cnt);
-        } else {
-            dst[0] = div_round_u8(b[0], cnt);
-            dst[1] = div_round_u8(b[1], cnt);
-            dst[2] = div_round_u8(b[2], cnt);
-            dst[3] = 255;
-        }
+    for flush_dy in cur_dy..th_u {
+        flush_png_overview_row(flush_dy, tw_u, has_alpha, &mut row_acc, &mut rgba);
     }
     let img = apply_exif_orientation(DecodedImage::new_with_alpha(tw, th, rgba, has_alpha)?, orient);
     let (nw, nh) = if matches!(orient, 5..=8) { (h, w) } else { (w, h) };
@@ -968,11 +997,13 @@ pub(crate) fn decode_tiff_large_raw(
                 .map_err(MiaoError::DecodeFailed)?;
             (rgba, 4, None)
         }
-        (TiffColorType::RGBA(8), DecodingResult::U8(raw)) if raw.len() >= px * 4 => {
-            (raw[..px * 4].to_vec(), 4, icc)
+        (TiffColorType::RGBA(8), DecodingResult::U8(mut raw)) if raw.len() >= px * 4 => {
+            raw.truncate(px * 4);
+            (raw, 4, icc)
         }
-        (TiffColorType::RGB(8), DecodingResult::U8(raw)) if raw.len() >= px * 3 => {
-            (raw[..px * 3].to_vec(), 3, icc)
+        (TiffColorType::RGB(8), DecodingResult::U8(mut raw)) if raw.len() >= px * 3 => {
+            raw.truncate(px * 3);
+            (raw, 3, icc)
         }
         (TiffColorType::Gray(8), DecodingResult::U8(raw)) if raw.len() >= px => {
             let mut rgb = Vec::with_capacity(px * 3);

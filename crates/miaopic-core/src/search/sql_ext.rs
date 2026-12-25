@@ -54,10 +54,15 @@ pub(crate) fn apply_tag(
     }
 
     let list = spec.bind_list(ids);
-    let exists = format!(
-        "EXISTS (SELECT 1 FROM asset_tags at WHERE at.asset_id = a.id AND at.tag_id IN ({list}))"
-    );
-    spec.push_condition(if op == Op::Eq { exists } else { format!("NOT {exists}") });
+    if op == Op::Eq {
+        spec.push_condition(format!(
+            "a.id IN (SELECT at.asset_id FROM asset_tags at WHERE at.tag_id IN ({list}))"
+        ));
+    } else {
+        spec.push_condition(format!(
+            "NOT EXISTS (SELECT 1 FROM asset_tags at WHERE at.asset_id = a.id AND at.tag_id IN ({list}))"
+        ));
+    }
     Ok(())
 }
 

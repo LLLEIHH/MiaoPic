@@ -86,7 +86,7 @@ signals:
     void inlineCreateChanged();
 
 private:
-    static FolderTreeNode parseNode(const QJsonObject& obj, int* counter);
+    static FolderTreeNode parseNode(const QJsonObject& obj, int* counter, QSet<QString>* liveIds);
     static void appendFlat(const QVector<FolderTreeNode>& nodes, const QString& parentId,
                            int depth, QVariantList& out);
     static void collectSubtree(const FolderTreeNode& node, QSet<QString>& out);

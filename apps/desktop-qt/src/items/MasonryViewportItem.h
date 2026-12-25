@@ -175,6 +175,7 @@ private:
     void selectSingle(int itemIndex);
     void applySelectionSet(const QSet<int>& next, int primaryIndex);
     void clearMarqueeState();
+    void flushPendingMarqueeSelection();
     void resetDragInteraction();
     static int smallestIndexInSet(const QSet<int>& set) noexcept;
     void trimFreePool(size_t targetSize);
@@ -251,6 +252,9 @@ private:
     Qt::KeyboardModifiers m_pressModifiers = Qt::NoModifier;
     QSet<int> m_preDragSelection;
     bool m_marqueeActive = false;
+    bool m_marqueeSelectionPending = false;
+    bool m_hasLastMarqueeScratch = false;
+    QPointF m_marqueeCurPos;
     QRectF m_marqueeRect;
 
     struct ActiveCardSlot {
@@ -269,6 +273,7 @@ private:
     std::vector<uint32_t> m_prefetchScratch;
     std::vector<uint32_t> m_toRecycleScratch;
     std::vector<uint32_t> m_marqueeScratch;
+    std::vector<uint32_t> m_lastMarqueeScratch;
     std::vector<uint8_t> m_seenScratch;
 };
 

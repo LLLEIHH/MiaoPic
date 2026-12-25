@@ -218,6 +218,7 @@ Item {
 
                     function scheduleCapture(): void {
                         backdropCapture.scheduleUpdate()
+                        if (adaptiveLoader.item) adaptiveLoader.item.scheduleUpdate()
                     }
 
                     ShaderEffectSource {
@@ -270,18 +271,24 @@ Item {
 
                     // 内容感知自适应合成管线：仅在 adaptiveContentTint 开启时实例化，逐像素按模糊内容覆盖率提升透明度
                     Loader {
+                        id: adaptiveLoader
                         anchors.fill: parent
                         active: root.adaptiveContentTint
+                        onLoaded: if (!root.liveBackdrop) root.requestStaticCapture()
                         sourceComponent: Component {
                             Item {
                                 anchors.fill: parent
+
+                                function scheduleUpdate(): void {
+                                    adaptiveBlurSource.scheduleUpdate()
+                                }
 
                                 ShaderEffectSource {
                                     id: adaptiveBlurSource
                                     anchors.fill: parent
                                     sourceItem: blurEffect
                                     hideSource: true
-                                    live: !root.freezeBackdrop && !AppShellController.galleryFastScrolling
+                                    live: root.blurActive && root.liveBackdrop && !root.freezeBackdrop && !root.throttleActive && !AppShellController.galleryFastScrolling
                                     smooth: true
                                     textureSize: {
                                         const w = root.latchedWidth > 1 ? root.latchedWidth : root.width

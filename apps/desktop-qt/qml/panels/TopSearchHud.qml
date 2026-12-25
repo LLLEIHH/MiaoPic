@@ -50,9 +50,9 @@ Item {
         if (LibraryController.searchActive && LibraryController.activeSection !== "smart") return "检索结果"
         if (hudRoot.sectionLabels[LibraryController.activeSection]) return hudRoot.sectionLabels[LibraryController.activeSection]
         if (LibraryController.activeSection === "folder") {
-            const fid = LibraryController.activeFolderId, list = LibraryController.flatFolders
-            for (let i = 0; i < list.length; ++i) if (String(list[i].id) === fid) return String(list[i].name)
-            return "文件夹"
+            const _snapDep = LibraryController.totalFolderCount
+            const name = LibraryController.folderNameById(LibraryController.activeFolderId)
+            return (_snapDep >= 0 && name.length > 0) ? name : "文件夹"
         }
         if (LibraryController.minRating >= 5) return "五星精选"
         if (LibraryController.minRating > 0) return LibraryController.minRating + "★ 以上"

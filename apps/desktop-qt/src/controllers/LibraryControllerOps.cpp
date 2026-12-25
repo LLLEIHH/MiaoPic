@@ -98,7 +98,15 @@ void LibraryController::refreshOffline(bool notifyUser) {
             const int newlyOffline = obj.value(QStringLiteral("newlyOffline")).toInt();
             const int recovered = obj.value(QStringLiteral("recovered")).toInt();
             if (newlyOffline > 0 || recovered > 0) refreshSnapshot();
-            startIndexedWatchers();
+            const bool rootsChanged = newlyOffline > 0 || recovered > 0 ||
+                                      online != m_lastOnlineRootCount ||
+                                      offline != m_lastOfflineRootCount;
+            m_lastOnlineRootCount = online;
+            m_lastOfflineRootCount = offline;
+            if (rootsChanged || (notifyUser && online > 0 && m_watcherCount == 0 &&
+                                 m_libraryKind != QStringLiteral("nas_shared"))) {
+                startIndexedWatchers();
+            }
             if (notifyUser && m_shellCtrl != nullptr) {
                 const QString msg =
                     offline > 0
@@ -472,6 +480,10 @@ QVariantMap LibraryController::assetAt(int index) const {
                            .arg(r.id)
                            .arg(m_mediaRevision)},
     };
+}
+
+QString LibraryController::folderNameById(const QString& folderId) const {
+    return folderId.isEmpty() ? QString() : m_folderNameById.value(folderId);
 }
 
 int LibraryController::indexForAssetId(const QString& assetId) const {
