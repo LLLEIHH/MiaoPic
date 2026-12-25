@@ -91,7 +91,7 @@ pub fn resolve_slot(
         (p, m, b.max_image_edge.clamp(256, 2048))
     } else {
         // embedding / imageGen / comfyui 槽位未显式配置时禁止静默回退到无关的默认聊天 Provider
-        // （否则默认空 Key 的 gpt-4.1-mini 会阻断本地视觉索引等合法回退链路导致全部 401）
+        // （否则默认空 Key 的 gpt-5.6-luna 会阻断本地视觉索引等合法回退链路导致全部 401）
         if matches!(slot, "embedding" | "imageGen" | "image_gen" | "comfyui") {
             return Err(MiaoError::InvalidArgs(format!(
                 "尚未在能力槽位中配置 {slot} 服务商"

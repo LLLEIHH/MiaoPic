@@ -324,6 +324,8 @@ pub struct AiGlobalConfig {
     pub local_ai: LocalAiConfig,
 }
 
+pub const CURRENT_AI_CONFIG_VERSION: u32 = 2;
+
 fn default_schema_ver() -> u32 {
     1
 }
@@ -331,15 +333,15 @@ fn default_schema_ver() -> u32 {
 impl Default for AiGlobalConfig {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: CURRENT_AI_CONFIG_VERSION,
             providers: vec![
                 AiProviderConfig {
                     id: "openai-compatible".into(),
                     name: "OpenAI 兼容接口（云端 / DeepSeek / 硅基流动）".into(),
                     protocol: AiProtocol::OpenaiCompatible,
                     base_url: "https://api.openai.com/v1".into(),
-                    default_model: "gpt-4.1-mini".into(),
-                    models: vec!["gpt-4.1-mini".into(), "gpt-4o".into()],
+                    default_model: "gpt-5.6-luna".into(),
+                    models: vec!["gpt-5.6-luna".into(), "gpt-5.6-terra".into()],
                     enabled: true,
                     has_api_key: false,
                 },
@@ -348,8 +350,8 @@ impl Default for AiGlobalConfig {
                     name: "Ollama 本地模型".into(),
                     protocol: AiProtocol::OpenaiCompatible,
                     base_url: "http://127.0.0.1:11434/v1".into(),
-                    default_model: "qwen2.5vl:7b".into(),
-                    models: vec!["qwen2.5vl:7b".into(), "llama3.2-vision".into()],
+                    default_model: "qwen3-vl:8b".into(),
+                    models: vec!["qwen3-vl:8b".into(), "gemma4:e4b".into()],
                     enabled: true,
                     has_api_key: false,
                 },
@@ -358,8 +360,8 @@ impl Default for AiGlobalConfig {
                     name: "Google Gemini API".into(),
                     protocol: AiProtocol::Gemini,
                     base_url: "https://generativelanguage.googleapis.com/v1beta".into(),
-                    default_model: "gemini-2.5-flash".into(),
-                    models: vec!["gemini-2.5-flash".into(), "gemini-2.5-pro".into()],
+                    default_model: "gemini-helium".into(),
+                    models: vec!["gemini-helium".into(), "gemini-4-neon".into()],
                     enabled: true,
                     has_api_key: false,
                 },
@@ -377,12 +379,12 @@ impl Default for AiGlobalConfig {
             slots: AiSlotsConfig {
                 vlm: Some(AiSlotBinding {
                     provider_id: "gemini-native".into(),
-                    model: "gemini-2.5-flash".into(),
+                    model: "gemini-helium".into(),
                     max_image_edge: 1024,
                 }),
                 llm: Some(AiSlotBinding {
                     provider_id: "openai-compatible".into(),
-                    model: "gpt-4.1-mini".into(),
+                    model: "gpt-5.6-luna".into(),
                     max_image_edge: 1024,
                 }),
                 embedding: None,
@@ -399,6 +401,71 @@ impl Default for AiGlobalConfig {
             local_ai: LocalAiConfig::default(),
         }
     }
+}
+
+/// 将 v1 配置中尚未被用户改动的旧默认模型名称平滑升级至当前推荐默认模型。
+fn migrate_legacy_default_models(cfg: &mut AiGlobalConfig) -> bool {
+    if cfg.version >= CURRENT_AI_CONFIG_VERSION {
+        return false;
+    }
+
+    let mut openai_migrated = false;
+    let mut gemini_migrated = false;
+
+    for p in &mut cfg.providers {
+        match p.id.as_str() {
+            "openai-compatible"
+                if !p.has_api_key
+                    && p.base_url == "https://api.openai.com/v1"
+                    && p.default_model == "gpt-4.1-mini" =>
+            {
+                p.default_model = "gpt-5.6-luna".into();
+                if p.models == ["gpt-4.1-mini", "gpt-4o"] {
+                    p.models = vec!["gpt-5.6-luna".into(), "gpt-5.6-terra".into()];
+                }
+                openai_migrated = true;
+            }
+            "ollama-local"
+                if p.base_url == "http://127.0.0.1:11434/v1"
+                    && p.default_model == "qwen2.5vl:7b" =>
+            {
+                p.default_model = "qwen3-vl:8b".into();
+                if p.models == ["qwen2.5vl:7b", "llama3.2-vision"] {
+                    p.models = vec!["qwen3-vl:8b".into(), "gemma4:e4b".into()];
+                }
+            }
+            "gemini-native"
+                if !p.has_api_key
+                    && p.base_url == "https://generativelanguage.googleapis.com/v1beta"
+                    && p.default_model == "gemini-2.5-flash" =>
+            {
+                p.default_model = "gemini-helium".into();
+                if p.models == ["gemini-2.5-flash", "gemini-2.5-pro"] {
+                    p.models = vec!["gemini-helium".into(), "gemini-4-neon".into()];
+                }
+                gemini_migrated = true;
+            }
+            _ => {}
+        }
+    }
+
+    if gemini_migrated {
+        if let Some(vlm) = cfg.slots.vlm.as_mut() {
+            if vlm.provider_id == "gemini-native" && vlm.model == "gemini-2.5-flash" {
+                vlm.model = "gemini-helium".into();
+            }
+        }
+    }
+    if openai_migrated {
+        if let Some(llm) = cfg.slots.llm.as_mut() {
+            if llm.provider_id == "openai-compatible" && llm.model == "gpt-4.1-mini" {
+                llm.model = "gpt-5.6-luna".into();
+            }
+        }
+    }
+
+    cfg.version = CURRENT_AI_CONFIG_VERSION;
+    true
 }
 
 /// 构造 Provider 凭证键名。
@@ -432,7 +499,8 @@ impl AiConfigStore {
     /// 加载全局配置，并用 `SecretStore` 填充 `has_api_key` 状态标记（绝不返回明文密钥）。
     pub fn load(&self) -> MiaoResult<AiGlobalConfig> {
         let path = self.config_path();
-        let mut cfg = if path.exists() {
+        let existed = path.exists();
+        let mut cfg = if existed {
             let raw = fs::read(&path)
                 .map_err(|e| MiaoError::IoPermission(format!("读取 AI 配置文件失败: {e}")))?;
             serde_json::from_slice::<AiGlobalConfig>(&raw)
@@ -448,6 +516,9 @@ impl AiConfigStore {
         for s in &mut cfg.external_mcp_servers {
             s.has_auth_token = existing_keys.contains(&external_mcp_secret_key(&s.id));
         }
+        if existed && migrate_legacy_default_models(&mut cfg) {
+            let _ = self.save(&cfg);
+        }
         Ok(cfg)
     }
 
@@ -456,7 +527,7 @@ impl AiConfigStore {
         fs::create_dir_all(&self.config_dir)
             .map_err(|e| MiaoError::IoPermission(format!("创建 AI 配置目录失败: {e}")))?;
         let mut to_write = cfg.clone();
-        to_write.version = 1;
+        to_write.version = CURRENT_AI_CONFIG_VERSION;
         for p in &mut to_write.providers {
             p.has_api_key = false;
         }
@@ -516,5 +587,84 @@ impl AiConfigStore {
         let fresh = generate_secure_token("mp_ing_");
         self.secrets().set(INGEST_TOKEN_SECRET_KEY, &fresh)?;
         Ok(fresh)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_uses_modern_models() {
+        let cfg = AiGlobalConfig::default();
+        assert_eq!(cfg.version, CURRENT_AI_CONFIG_VERSION);
+        let openai = cfg.providers.iter().find(|p| p.id == "openai-compatible").unwrap();
+        let ollama = cfg.providers.iter().find(|p| p.id == "ollama-local").unwrap();
+        let gemini = cfg.providers.iter().find(|p| p.id == "gemini-native").unwrap();
+        assert_eq!(openai.default_model, "gpt-5.6-luna");
+        assert_eq!(ollama.default_model, "qwen3-vl:8b");
+        assert_eq!(gemini.default_model, "gemini-helium");
+        assert_eq!(cfg.slots.vlm.as_ref().unwrap().model, "gemini-helium");
+        assert_eq!(cfg.slots.llm.as_ref().unwrap().model, "gpt-5.6-luna");
+    }
+
+    #[test]
+    fn migrates_untouched_v1_defaults_without_clobbering_custom_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AiConfigStore::in_dir(dir.path());
+
+        let v1_json = serde_json::json!({
+            "version": 1,
+            "providers": [
+                {
+                    "id": "openai-compatible",
+                    "name": "OpenAI 兼容接口",
+                    "protocol": "openai-compatible",
+                    "baseUrl": "https://api.openai.com/v1",
+                    "defaultModel": "gpt-4.1-mini",
+                    "models": ["gpt-4.1-mini", "gpt-4o"],
+                    "enabled": true
+                },
+                {
+                    "id": "ollama-local",
+                    "name": "Ollama 本地模型",
+                    "protocol": "openai-compatible",
+                    "baseUrl": "http://127.0.0.1:11434/v1",
+                    "defaultModel": "qwen2.5vl:7b",
+                    "models": ["qwen2.5vl:7b", "llama3.2-vision"],
+                    "enabled": true
+                },
+                {
+                    "id": "gemini-native",
+                    "name": "Google Gemini API",
+                    "protocol": "gemini",
+                    "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+                    "defaultModel": "gemini-2.5-flash",
+                    "models": ["gemini-2.5-flash", "gemini-2.5-pro"],
+                    "enabled": true
+                }
+            ],
+            "slots": {
+                "vlm": { "providerId": "gemini-native", "model": "gemini-2.5-flash", "maxImageEdge": 1024 },
+                "llm": { "providerId": "openai-compatible", "model": "gpt-4.1-mini", "maxImageEdge": 1024 }
+            }
+        });
+        fs::write(store.config_path(), serde_json::to_vec_pretty(&v1_json).unwrap()).unwrap();
+        // 模拟用户已为 gemini-native 配置 API Key：不应覆盖其已保存的模型名
+        store.set_provider_api_key("gemini-native", "test-key").unwrap();
+
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.version, CURRENT_AI_CONFIG_VERSION);
+
+        let openai = loaded.providers.iter().find(|p| p.id == "openai-compatible").unwrap();
+        let ollama = loaded.providers.iter().find(|p| p.id == "ollama-local").unwrap();
+        let gemini = loaded.providers.iter().find(|p| p.id == "gemini-native").unwrap();
+        assert_eq!(openai.default_model, "gpt-5.6-luna");
+        assert_eq!(openai.models, vec!["gpt-5.6-luna", "gpt-5.6-terra"]);
+        assert_eq!(ollama.default_model, "qwen3-vl:8b");
+        assert_eq!(ollama.models, vec!["qwen3-vl:8b", "gemma4:e4b"]);
+        assert_eq!(gemini.default_model, "gemini-2.5-flash");
+        assert_eq!(loaded.slots.llm.as_ref().unwrap().model, "gpt-5.6-luna");
+        assert_eq!(loaded.slots.vlm.as_ref().unwrap().model, "gemini-2.5-flash");
     }
 }

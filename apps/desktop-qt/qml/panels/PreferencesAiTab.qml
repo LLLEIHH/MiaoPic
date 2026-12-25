@@ -30,13 +30,13 @@ ColumnLayout {
     function defaultEndpointForProtocol(proto: string): var {
         switch (proto) {
         case "gemini":
-            return { url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-2.5-flash" }
+            return { url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-helium" }
         case "anthropic":
-            return { url: "https://api.anthropic.com/v1", model: "claude-sonnet-4-5" }
+            return { url: "https://api.anthropic.com/v1", model: "claude-sonnet-5-6" }
         case "comfyui":
             return { url: "http://127.0.0.1:8188", model: "" }
         default:
-            return { url: "https://api.openai.com/v1", model: "gpt-4.1-mini" }
+            return { url: "https://api.openai.com/v1", model: "gpt-5.6-luna" }
         }
     }
 
@@ -116,7 +116,7 @@ ColumnLayout {
             onClicked: {
                 aiTab._prevProviderCount = AiMcpController.providers.length
                 aiTab._selectAddedProvider = true
-                AiMcpController.addProvider("自定义服务", "openai-compatible", "https://api.openai.com/v1", "gpt-4.1-mini")
+                AiMcpController.addProvider("自定义服务", "openai-compatible", "https://api.openai.com/v1", "gpt-5.6-luna")
             }
         }
 
@@ -230,7 +230,7 @@ ColumnLayout {
                 MTextField {
                     id: modelInput
                     Layout.fillWidth: true
-                    placeholder: "如：gemini-2.5-flash / gpt-4.1-mini / qwen2.5vl:7b"
+                    placeholder: "如：gemini-helium / gpt-5.6-luna / qwen3-vl:8b"
                 }
             }
 

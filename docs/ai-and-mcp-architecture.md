@@ -134,10 +134,10 @@
 ```json
 {
   "slots": {
-    "vlm": { "providerId": "gemini-main", "model": "gemini-2.5-flash", "maxImageEdge": 1024 },
-    "llm": { "providerId": "openai-main", "model": "gpt-4.1-mini" },
+    "vlm": { "providerId": "gemini-main", "model": "gemini-helium", "maxImageEdge": 1024 },
+    "llm": { "providerId": "openai-main", "model": "gpt-5.6-luna" },
     "embedding": { "providerId": "ollama-local", "model": "siglip-so400m", "dimensions": 512 },
-    "imageGen": { "providerId": "gemini-main", "model": "gemini-2.5-flash-image" },
+    "imageGen": { "providerId": "gemini-main", "model": "gemini-3.1-flash-image" },
     "comfyui": { "providerId": "comfy-local", "endpoint": "http://127.0.0.1:8188" }
   },
   "limits": {
