@@ -9,12 +9,16 @@
 //!   `Make` (0x010F)、`Model` (0x0110) 或 `ImageDescription` (0x010E) 的惯例，
 //!   并将其路由至 AI `text_chunks` 而绝不污染相机 `make`/`model` 或版权溯源。
 
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::io::{Read, Seek, SeekFrom};
 
 use crate::db::exif_meta::AssetExifMetadata;
 
 const MAX_IFD_ENTRIES: usize = 256;
 const MAX_EXIF_TEXT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SEEK_TIFF_READ_BYTES: usize = 2 * 1024 * 1024;
+const SEEK_TIFF_WINDOW_BYTES: usize = 64 * 1024;
 
 /// TIFF/EXIF 解析结果（结构化相机 EXIF + 嵌入式 AI 文本/XMP 片段）。
 #[derive(Debug, Default, Clone)]
@@ -37,12 +41,59 @@ pub fn parse_tiff_exif(raw: &[u8]) -> Option<ParsedTiffExif> {
         b"MM" => false,
         _ => return None,
     };
-    let reader = TiffReader { data: tiff, le };
+    let mut reader = TiffReader { src: SliceTiffSource(tiff), le };
     if reader.rd16(2) != Some(42) {
         return None;
     }
-    let ifd0 = reader.rd32(4)? as usize;
+    let ifd0 = u64::from(reader.rd32(4)?);
+    parse_tiff_exif_with_reader(&mut reader, ifd0)
+}
 
+/// 按需定位解析大型 TIFF 文件（支持 IFD0 / Exif SubIFD / GPS SubIFD / XMP 位于文件尾部超出前 2 MB 的布局，总读取量严格受 2 MB 上限约束）。
+pub fn parse_tiff_exif_seek<R: Read + Seek>(reader: &mut R) -> Option<ParsedTiffExif> {
+    let file_len = reader.seek(SeekFrom::End(0)).ok()?;
+    if file_len < 8 {
+        return None;
+    }
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    let mut head = [0u8; 8];
+    reader.read_exact(&mut head).ok()?;
+    let le = match &head[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let magic = if le {
+        u16::from_le_bytes([head[2], head[3]])
+    } else {
+        u16::from_be_bytes([head[2], head[3]])
+    };
+    if magic != 42 {
+        return None;
+    }
+    let ifd0 = u64::from(if le {
+        u32::from_le_bytes([head[4], head[5], head[6], head[7]])
+    } else {
+        u32::from_be_bytes([head[4], head[5], head[6], head[7]])
+    });
+    let mut tiff_reader = TiffReader {
+        src: SeekTiffSource {
+            reader,
+            file_len,
+            remaining_budget: MAX_SEEK_TIFF_READ_BYTES,
+            win_start: 0,
+            win: Vec::new(),
+        },
+        le,
+    };
+    parse_tiff_exif_with_reader(&mut tiff_reader, ifd0)
+}
+
+fn parse_tiff_exif_with_reader<S: TiffSource>(
+    reader: &mut TiffReader<S>,
+    ifd0: u64,
+) -> Option<ParsedTiffExif> {
+    let le = reader.le;
     let mut parsed = ParsedTiffExif::default();
     let mut visited = HashSet::new();
     let mut exif_sub_ifds = Vec::new();
@@ -53,7 +104,7 @@ pub fn parse_tiff_exif(raw: &[u8]) -> Option<ParsedTiffExif> {
     let mut gps_lon_ref = String::new();
     let mut gps_alt_ref: u8 = 0;
 
-    let mut parse_ifd = |ifd_off: usize, is_gps: bool, out_exif_subs: &mut Vec<usize>, out_gps_subs: &mut Vec<usize>| {
+    let mut parse_ifd = |ifd_off: u64, is_gps: bool, out_exif_subs: &mut Vec<u64>, out_gps_subs: &mut Vec<u64>| {
         if ifd_off == 0 || !visited.insert((ifd_off, is_gps)) {
             return;
         }
@@ -61,7 +112,7 @@ pub fn parse_tiff_exif(raw: &[u8]) -> Option<ParsedTiffExif> {
             return;
         };
         for i in 0..cnt.min(MAX_IFD_ENTRIES) {
-            let entry = ifd_off.saturating_add(2).saturating_add(i * 12);
+            let entry = ifd_off.saturating_add(2).saturating_add((i * 12) as u64);
             let (Some(tag), Some(dtype), Some(count), Some(val_off)) = (
                 reader.rd16(entry),
                 reader.rd16(entry + 2),
@@ -73,7 +124,7 @@ pub fn parse_tiff_exif(raw: &[u8]) -> Option<ParsedTiffExif> {
 
             if is_gps {
                 handle_gps_tag(
-                    &reader,
+                    reader,
                     entry,
                     tag,
                     dtype,
@@ -89,26 +140,26 @@ pub fn parse_tiff_exif(raw: &[u8]) -> Option<ParsedTiffExif> {
 
             match tag {
                 0x8769 => {
-                    if let Some(off) = read_single_u32(&reader, entry, dtype, count, val_off) {
-                        out_exif_subs.push(off as usize);
+                    if let Some(off) = read_single_u32(reader, entry, dtype, count, val_off) {
+                        out_exif_subs.push(u64::from(off));
                     }
                 }
                 0x8825 => {
-                    if let Some(off) = read_single_u32(&reader, entry, dtype, count, val_off) {
-                        out_gps_subs.push(off as usize);
+                    if let Some(off) = read_single_u32(reader, entry, dtype, count, val_off) {
+                        out_gps_subs.push(u64::from(off));
                     }
                 }
                 0x02BC => {
                     // XMP packet (tag 700)
                     if let Some(bytes) = reader.value_bytes(entry, dtype, count, val_off) {
-                        let xml = String::from_utf8_lossy(bytes).trim_matches('\0').trim().to_string();
+                        let xml = String::from_utf8_lossy(&bytes).trim_matches('\0').trim().to_string();
                         if !xml.is_empty() {
                             parsed.xmp_xml.push(xml);
                         }
                     }
                 }
                 0x010E..=0x0110 => {
-                    if let Some(text) = read_ascii(&reader, entry, dtype, count, val_off) {
+                    if let Some(text) = read_ascii(reader, entry, dtype, count, val_off) {
                         if let Some(rest) = strip_prefix_ci(&text, "Prompt:") {
                             let val = rest.trim();
                             if !val.is_empty() {
@@ -141,37 +192,37 @@ pub fn parse_tiff_exif(raw: &[u8]) -> Option<ParsedTiffExif> {
                     }
                 }
                 0x0112 => {
-                    if let Some(v) = read_single_u32(&reader, entry, dtype, count, val_off) {
+                    if let Some(v) = read_single_u32(reader, entry, dtype, count, val_off) {
                         if (1..=8).contains(&v) {
                             parsed.exif.orientation = Some(v as i64);
                         }
                     }
                 }
                 0x0131 => {
-                    if let Some(s) = read_ascii(&reader, entry, dtype, count, val_off) {
+                    if let Some(s) = read_ascii(reader, entry, dtype, count, val_off) {
                         parsed.exif.software = s.clone();
                         parsed.exif_texts.push(format!("EXIF_SOFTWARE:{s}"));
                     }
                 }
                 0x0132 => {
                     if fallback_datetime.is_empty() {
-                        if let Some(s) = read_ascii(&reader, entry, dtype, count, val_off) {
+                        if let Some(s) = read_ascii(reader, entry, dtype, count, val_off) {
                             fallback_datetime = normalize_exif_datetime(&s);
                         }
                     }
                 }
                 0x013B => {
-                    if let Some(s) = read_ascii(&reader, entry, dtype, count, val_off) {
+                    if let Some(s) = read_ascii(reader, entry, dtype, count, val_off) {
                         parsed.exif.artist = s;
                     }
                 }
                 0x8298 => {
-                    if let Some(s) = read_ascii(&reader, entry, dtype, count, val_off) {
+                    if let Some(s) = read_ascii(reader, entry, dtype, count, val_off) {
                         parsed.exif.copyright = s;
                     }
                 }
                 0x829A => {
-                    if let Some(sec) = read_urational(&reader, entry, dtype, count, val_off)
+                    if let Some(sec) = read_urational(reader, entry, dtype, count, val_off)
                         .filter(|&v| v > 0.0 && v.is_finite())
                     {
                         parsed.exif.exposure_time_s = Some(sec);
@@ -181,7 +232,7 @@ pub fn parse_tiff_exif(raw: &[u8]) -> Option<ParsedTiffExif> {
                 0x9201 => {
                     // ShutterSpeedValue APEX: t = 2^(-APEX)
                     if parsed.exif.exposure_time_s.is_none() {
-                        if let Some(apex) = read_srational(&reader, entry, dtype, count, val_off) {
+                        if let Some(apex) = read_srational(reader, entry, dtype, count, val_off) {
                             let sec = 2.0_f64.powf(-apex);
                             if sec > 0.0 && sec.is_finite() && sec < 3600.0 {
                                 parsed.exif.exposure_time_s = Some(sec);
@@ -191,7 +242,7 @@ pub fn parse_tiff_exif(raw: &[u8]) -> Option<ParsedTiffExif> {
                     }
                 }
                 0x829D => {
-                    if let Some(f) = read_urational(&reader, entry, dtype, count, val_off)
+                    if let Some(f) = read_urational(reader, entry, dtype, count, val_off)
                         .filter(|&v| v > 0.0 && v.is_finite())
                     {
                         parsed.exif.f_number = Some(round_2(f));
@@ -200,7 +251,7 @@ pub fn parse_tiff_exif(raw: &[u8]) -> Option<ParsedTiffExif> {
                 0x9202 => {
                     // ApertureValue APEX: N = 2^(APEX / 2)
                     if parsed.exif.f_number.is_none() {
-                        if let Some(apex) = read_urational(&reader, entry, dtype, count, val_off) {
+                        if let Some(apex) = read_urational(reader, entry, dtype, count, val_off) {
                             let f = 2.0_f64.powf(apex * 0.5);
                             if f > 0.0 && f.is_finite() && f < 256.0 {
                                 parsed.exif.f_number = Some(round_2(f));
@@ -210,7 +261,7 @@ pub fn parse_tiff_exif(raw: &[u8]) -> Option<ParsedTiffExif> {
                 }
                 0x8827 | 0x8832 | 0x8833 => {
                     if parsed.exif.iso.is_none() || tag == 0x8827 {
-                        if let Some(iso) = read_single_u32(&reader, entry, dtype, count, val_off) {
+                        if let Some(iso) = read_single_u32(reader, entry, dtype, count, val_off) {
                             if iso > 0 && iso < 10_000_000 {
                                 parsed.exif.iso = Some(i64::from(iso));
                             }
@@ -218,7 +269,7 @@ pub fn parse_tiff_exif(raw: &[u8]) -> Option<ParsedTiffExif> {
                     }
                 }
                 0x9003 => {
-                    if let Some(s) = read_ascii(&reader, entry, dtype, count, val_off) {
+                    if let Some(s) = read_ascii(reader, entry, dtype, count, val_off) {
                         let norm = normalize_exif_datetime(&s);
                         if !norm.is_empty() {
                             parsed.exif.date_time_original = norm;
@@ -226,69 +277,69 @@ pub fn parse_tiff_exif(raw: &[u8]) -> Option<ParsedTiffExif> {
                     }
                 }
                 0x9011 => {
-                    if let Some(s) = read_ascii(&reader, entry, dtype, count, val_off) {
+                    if let Some(s) = read_ascii(reader, entry, dtype, count, val_off) {
                         offset_time_orig = s;
                     }
                 }
                 0x9204 => {
-                    if let Some(ev) = read_srational(&reader, entry, dtype, count, val_off)
+                    if let Some(ev) = read_srational(reader, entry, dtype, count, val_off)
                         .filter(|v| v.is_finite() && v.abs() <= 20.0)
                     {
                         parsed.exif.exposure_bias_ev = Some(round_2(ev));
                     }
                 }
                 0x920A => {
-                    if let Some(fl) = read_urational(&reader, entry, dtype, count, val_off)
+                    if let Some(fl) = read_urational(reader, entry, dtype, count, val_off)
                         .filter(|&v| v > 0.0 && v.is_finite() && v < 10_000.0)
                     {
                         parsed.exif.focal_length_mm = Some(round_1(fl));
                     }
                 }
                 0xA405 => {
-                    if let Some(fl35) = read_single_u32(&reader, entry, dtype, count, val_off) {
+                    if let Some(fl35) = read_single_u32(reader, entry, dtype, count, val_off) {
                         if fl35 > 0 && fl35 < 10_000 {
                             parsed.exif.focal_length_35mm = Some(i64::from(fl35));
                         }
                     }
                 }
                 0xA433 => {
-                    if let Some(s) = read_ascii(&reader, entry, dtype, count, val_off) {
+                    if let Some(s) = read_ascii(reader, entry, dtype, count, val_off) {
                         parsed.exif.lens_make = s;
                     }
                 }
                 0xA434 => {
-                    if let Some(s) = read_ascii(&reader, entry, dtype, count, val_off) {
+                    if let Some(s) = read_ascii(reader, entry, dtype, count, val_off) {
                         parsed.exif.lens_model = s;
                     }
                 }
                 0x8822 => {
-                    if let Some(v) = read_single_u32(&reader, entry, dtype, count, val_off) {
+                    if let Some(v) = read_single_u32(reader, entry, dtype, count, val_off) {
                         parsed.exif.exposure_program = map_exposure_program(v as u16).to_string();
                     }
                 }
                 0x9207 => {
-                    if let Some(v) = read_single_u32(&reader, entry, dtype, count, val_off) {
+                    if let Some(v) = read_single_u32(reader, entry, dtype, count, val_off) {
                         parsed.exif.metering_mode = map_metering_mode(v as u16).to_string();
                     }
                 }
                 0x9209 => {
-                    if let Some(v) = read_single_u32(&reader, entry, dtype, count, val_off) {
+                    if let Some(v) = read_single_u32(reader, entry, dtype, count, val_off) {
                         parsed.exif.flash = map_flash(v as u16).to_string();
                     }
                 }
                 0xA403 => {
-                    if let Some(v) = read_single_u32(&reader, entry, dtype, count, val_off) {
+                    if let Some(v) = read_single_u32(reader, entry, dtype, count, val_off) {
                         parsed.exif.white_balance = map_white_balance(v as u16).to_string();
                     }
                 }
                 0xA001 => {
-                    if let Some(v) = read_single_u32(&reader, entry, dtype, count, val_off) {
+                    if let Some(v) = read_single_u32(reader, entry, dtype, count, val_off) {
                         parsed.exif.color_space = map_color_space(v as u16).to_string();
                     }
                 }
                 0x9286 => {
                     if let Some(bytes) = reader.value_bytes(entry, dtype, count, val_off) {
-                        let s = decode_exif_user_comment(bytes, le);
+                        let s = decode_exif_user_comment(&bytes, le);
                         if !s.is_empty() {
                             parsed.exif_texts.push(s);
                         }
@@ -296,7 +347,7 @@ pub fn parse_tiff_exif(raw: &[u8]) -> Option<ParsedTiffExif> {
                 }
                 0x9C9C => {
                     if let Some(bytes) = reader.value_bytes(entry, dtype, count, val_off) {
-                        let s = decode_utf16_le(bytes);
+                        let s = decode_utf16_le(&bytes);
                         if !s.is_empty() {
                             parsed.exif_texts.push(s);
                         }
@@ -354,9 +405,9 @@ pub fn parse_tiff_exif(raw: &[u8]) -> Option<ParsedTiffExif> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_gps_tag(
-    reader: &TiffReader<'_>,
-    entry: usize,
+fn handle_gps_tag<S: TiffSource>(
+    reader: &mut TiffReader<S>,
+    entry: u64,
     tag: u16,
     dtype: u16,
     count: u32,
@@ -540,19 +591,86 @@ pub fn dms_to_decimal(d: f64, m: f64, s: f64) -> Option<f64> {
     Some(round_6(d + m / 60.0 + s / 3600.0))
 }
 
-struct TiffReader<'a> {
-    data: &'a [u8],
+trait TiffSource {
+    fn read_slice(&mut self, off: u64, len: usize) -> Option<Cow<'_, [u8]>>;
+}
+
+struct SliceTiffSource<'a>(&'a [u8]);
+
+impl TiffSource for SliceTiffSource<'_> {
+    fn read_slice(&mut self, off: u64, len: usize) -> Option<Cow<'_, [u8]>> {
+        let start = usize::try_from(off).ok()?;
+        let end = start.checked_add(len)?;
+        self.0.get(start..end).map(Cow::Borrowed)
+    }
+}
+
+struct SeekTiffSource<'a, R: Read + Seek> {
+    reader: &'a mut R,
+    file_len: u64,
+    remaining_budget: usize,
+    win_start: u64,
+    win: Vec<u8>,
+}
+
+impl<R: Read + Seek> TiffSource for SeekTiffSource<'_, R> {
+    fn read_slice(&mut self, off: u64, len: usize) -> Option<Cow<'_, [u8]>> {
+        if len == 0 {
+            return Some(Cow::Borrowed(&[]));
+        }
+        if len > MAX_EXIF_TEXT_BYTES {
+            return None;
+        }
+        let end = off.checked_add(len as u64)?;
+        if end > self.file_len {
+            return None;
+        }
+        if !self.win.is_empty()
+            && off >= self.win_start
+            && end <= self.win_start.saturating_add(self.win.len() as u64)
+        {
+            let rel = (off - self.win_start) as usize;
+            return Some(Cow::Borrowed(&self.win[rel..rel + len]));
+        }
+        if len > self.remaining_budget {
+            return None;
+        }
+        if len <= SEEK_TIFF_WINDOW_BYTES {
+            let avail = (self.file_len - off).min(SEEK_TIFF_WINDOW_BYTES as u64) as usize;
+            let to_read = avail.min(self.remaining_budget).max(len);
+            self.reader.seek(SeekFrom::Start(off)).ok()?;
+            self.win.resize(to_read, 0);
+            self.reader.read_exact(&mut self.win).ok()?;
+            self.win_start = off;
+            self.remaining_budget -= to_read;
+            return Some(Cow::Borrowed(&self.win[..len]));
+        }
+        self.reader.seek(SeekFrom::Start(off)).ok()?;
+        let mut buf = vec![0u8; len];
+        self.reader.read_exact(&mut buf).ok()?;
+        self.remaining_budget -= len;
+        Some(Cow::Owned(buf))
+    }
+}
+
+struct TiffReader<S> {
+    src: S,
     le: bool,
 }
 
-impl<'a> TiffReader<'a> {
-    fn rd16(&self, off: usize) -> Option<u16> {
-        let s = self.data.get(off..off.checked_add(2)?)?;
+impl<S: TiffSource> TiffReader<S> {
+    fn rd8(&mut self, off: u64) -> Option<u8> {
+        let s = self.src.read_slice(off, 1)?;
+        Some(s[0])
+    }
+
+    fn rd16(&mut self, off: u64) -> Option<u16> {
+        let s = self.src.read_slice(off, 2)?;
         Some(if self.le { u16::from_le_bytes([s[0], s[1]]) } else { u16::from_be_bytes([s[0], s[1]]) })
     }
 
-    fn rd32(&self, off: usize) -> Option<u32> {
-        let s = self.data.get(off..off.checked_add(4)?)?;
+    fn rd32(&mut self, off: u64) -> Option<u32> {
+        let s = self.src.read_slice(off, 4)?;
         Some(if self.le {
             u32::from_le_bytes([s[0], s[1], s[2], s[3]])
         } else {
@@ -560,8 +678,8 @@ impl<'a> TiffReader<'a> {
         })
     }
 
-    fn rdi32(&self, off: usize) -> Option<i32> {
-        let s = self.data.get(off..off.checked_add(4)?)?;
+    fn rdi32(&mut self, off: u64) -> Option<i32> {
+        let s = self.src.read_slice(off, 4)?;
         Some(if self.le {
             i32::from_le_bytes([s[0], s[1], s[2], s[3]])
         } else {
@@ -569,7 +687,7 @@ impl<'a> TiffReader<'a> {
         })
     }
 
-    fn value_bytes(&self, entry: usize, dtype: u16, count: u32, val_off: u32) -> Option<&'a [u8]> {
+    fn value_bytes(&mut self, entry: u64, dtype: u16, count: u32, val_off: u32) -> Option<Cow<'_, [u8]>> {
         let unit = match dtype {
             1 | 2 | 6 | 7 => 1usize,
             3 | 8 => 2usize,
@@ -582,45 +700,56 @@ impl<'a> TiffReader<'a> {
             return None;
         }
         if byte_len <= 4 {
-            self.data.get(entry + 8..entry + 8 + byte_len)
+            self.src.read_slice(entry.checked_add(8)?, byte_len)
         } else {
-            let off = val_off as usize;
-            self.data.get(off..off.checked_add(byte_len)?)
+            self.src.read_slice(u64::from(val_off), byte_len)
         }
     }
 }
 
-fn read_single_u32(r: &TiffReader<'_>, entry: usize, dtype: u16, count: u32, val_off: u32) -> Option<u32> {
+fn read_single_u32<S: TiffSource>(
+    r: &mut TiffReader<S>,
+    entry: u64,
+    dtype: u16,
+    count: u32,
+    val_off: u32,
+) -> Option<u32> {
     if count == 0 {
         return None;
     }
     match dtype {
         1 => {
             if count <= 4 {
-                r.data.get(entry + 8).map(|&b| u32::from(b))
+                r.rd8(entry.checked_add(8)?).map(u32::from)
             } else {
-                r.data.get(val_off as usize).map(|&b| u32::from(b))
+                r.rd8(u64::from(val_off)).map(u32::from)
             }
         }
         3 => {
             if count <= 2 {
-                r.rd16(entry + 8).map(u32::from)
+                r.rd16(entry.checked_add(8)?).map(u32::from)
             } else {
-                r.rd16(val_off as usize).map(u32::from)
+                r.rd16(u64::from(val_off)).map(u32::from)
             }
         }
         4 => {
             if count == 1 {
-                r.rd32(entry + 8)
+                r.rd32(entry.checked_add(8)?)
             } else {
-                r.rd32(val_off as usize)
+                r.rd32(u64::from(val_off))
             }
         }
         _ => None,
     }
 }
 
-fn read_ascii(r: &TiffReader<'_>, entry: usize, dtype: u16, count: u32, val_off: u32) -> Option<String> {
+fn read_ascii<S: TiffSource>(
+    r: &mut TiffReader<S>,
+    entry: u64,
+    dtype: u16,
+    count: u32,
+    val_off: u32,
+) -> Option<String> {
     if !matches!(dtype, 1 | 2 | 7) {
         return None;
     }
@@ -630,11 +759,17 @@ fn read_ascii(r: &TiffReader<'_>, entry: usize, dtype: u16, count: u32, val_off:
     (!s.is_empty()).then_some(s)
 }
 
-fn read_urational(r: &TiffReader<'_>, _entry: usize, dtype: u16, count: u32, val_off: u32) -> Option<f64> {
+fn read_urational<S: TiffSource>(
+    r: &mut TiffReader<S>,
+    _entry: u64,
+    dtype: u16,
+    count: u32,
+    val_off: u32,
+) -> Option<f64> {
     if dtype != 5 || count == 0 {
         return None;
     }
-    let off = val_off as usize;
+    let off = u64::from(val_off);
     let n = r.rd32(off)? as f64;
     let d = r.rd32(off.checked_add(4)?)? as f64;
     if d == 0.0 {
@@ -643,7 +778,13 @@ fn read_urational(r: &TiffReader<'_>, _entry: usize, dtype: u16, count: u32, val
     Some(n / d)
 }
 
-fn read_srational(r: &TiffReader<'_>, entry: usize, dtype: u16, count: u32, val_off: u32) -> Option<f64> {
+fn read_srational<S: TiffSource>(
+    r: &mut TiffReader<S>,
+    entry: u64,
+    dtype: u16,
+    count: u32,
+    val_off: u32,
+) -> Option<f64> {
     if count == 0 {
         return None;
     }
@@ -653,7 +794,7 @@ fn read_srational(r: &TiffReader<'_>, entry: usize, dtype: u16, count: u32, val_
     if dtype != 10 {
         return None;
     }
-    let off = val_off as usize;
+    let off = u64::from(val_off);
     let n = r.rdi32(off)? as f64;
     let d = r.rdi32(off.checked_add(4)?)? as f64;
     if d == 0.0 {
@@ -662,14 +803,20 @@ fn read_srational(r: &TiffReader<'_>, entry: usize, dtype: u16, count: u32, val_
     Some(n / d)
 }
 
-fn read_gps_dms(r: &TiffReader<'_>, _entry: usize, dtype: u16, count: u32, val_off: u32) -> Option<f64> {
+fn read_gps_dms<S: TiffSource>(
+    r: &mut TiffReader<S>,
+    _entry: u64,
+    dtype: u16,
+    count: u32,
+    val_off: u32,
+) -> Option<f64> {
     if dtype != 5 || count < 3 {
         return None;
     }
-    let off = val_off as usize;
+    let off = u64::from(val_off);
     let mut vals = [0.0f64; 3];
     for (i, slot) in vals.iter_mut().enumerate() {
-        let p = off.checked_add(i * 8)?;
+        let p = off.checked_add((i * 8) as u64)?;
         let n = r.rd32(p)? as f64;
         let d = r.rd32(p.checked_add(4)?)? as f64;
         if d == 0.0 {

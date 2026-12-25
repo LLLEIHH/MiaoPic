@@ -449,3 +449,33 @@ fn thumb_try_mem_hit_does_not_initialize_engine() {
         "未初始化引擎时 try_mem_hit 严禁在 GUI 线程创建 thumb_cache.db 或启动线程池"
     );
 }
+
+#[test]
+fn thumb_stats_is_read_only_and_does_not_initialize_engine() {
+    use crate::{miaopic_ffi_result_free, miaopic_thumb_stats};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cache_c = cstr(tmp.path());
+
+    let payload = unsafe {
+        let st = miaopic_thumb_stats(cache_c.as_ptr());
+        assert_eq!(st.code, MiaoFfiErrorCode::Ok);
+        assert!(!st.payload_json.is_null());
+        let json_str = std::ffi::CStr::from_ptr(st.payload_json)
+            .to_str()
+            .unwrap()
+            .to_string();
+        miaopic_ffi_result_free(st);
+        json_str
+    };
+
+    let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(v["fileCount"], 0);
+    assert_eq!(v["totalBytes"], 0);
+    assert_eq!(v["workerCount"], 0);
+    assert_eq!(v["pregenActive"], false);
+    assert!(
+        !tmp.path().join("thumb_cache.db").exists(),
+        "miaopic_thumb_stats 必须保持严格只读，未初始化引擎时不得懒创建 thumb_cache.db 或线程池"
+    );
+}

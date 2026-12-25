@@ -32,6 +32,8 @@ const MAX_INGEST_FOLDER_BODY_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 32;
 const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
 const MAX_HEADER_COUNT: usize = 64;
+const CHUNK_READ_STEP_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_JSONRPC_BATCH_LEN: usize = 64;
 
 struct ConnSlotGuard(Arc<AtomicUsize>);
 impl Drop for ConnSlotGuard {
@@ -253,9 +255,26 @@ pub(crate) fn read_http_body<R: BufRead>(
         if body.len().saturating_add(chunk_len) > max_bytes {
             return Ok(Err("Chunked payload exceeds limit"));
         }
-        let start = body.len();
-        body.resize(start + chunk_len, 0);
-        reader.read_exact(&mut body[start..])?;
+        // 分步增量读取 chunk 数据（单步 <=16 KiB），避免伪造超大 chunk-size 提前 resize 触发内存 DoS
+        let mut remaining = chunk_len;
+        let mut scratch = [0u8; CHUNK_READ_STEP_BYTES];
+        while remaining > 0 {
+            let want = remaining.min(scratch.len());
+            match reader.read(&mut scratch[..want]) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "Unexpected EOF in chunked body",
+                    ));
+                }
+                Ok(n) => {
+                    body.extend_from_slice(&scratch[..n]);
+                    remaining -= n;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
         let mut crlf = [0u8; 2];
         reader.read_exact(&mut crlf)?;
     }
@@ -568,9 +587,24 @@ fn handle_connection(mut stream: TcpStream, state: &McpRuntimeState, expected_to
         }
     };
 
-    // 兼容单帧或批量 JSON-RPC 数组
+    // 兼容单帧或批量 JSON-RPC 数组（限制批量上限防止单请求 CPU/工具调用放大）
     if let Some(arr) = parsed.as_array() {
-        let mut responses = Vec::new();
+        if arr.len() > MAX_JSONRPC_BATCH_LEN {
+            return write_http_json(
+                &mut stream,
+                400,
+                "Bad Request",
+                &jsonrpc_error(
+                    Value::Null,
+                    -32600,
+                    &format!(
+                        "JSON-RPC batch length {} exceeds limit {MAX_JSONRPC_BATCH_LEN}",
+                        arr.len()
+                    ),
+                ),
+            );
+        }
+        let mut responses = Vec::with_capacity(arr.len());
         for item in arr {
             if let Some(resp) = handle_jsonrpc_frame(state, &client_name, item) {
                 responses.push(resp);

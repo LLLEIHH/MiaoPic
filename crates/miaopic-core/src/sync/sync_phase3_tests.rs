@@ -831,3 +831,67 @@ fn sync_device_cursors_filters_pulled_segments_and_falls_back_for_new_device() {
     let rep_b3 = sync_now_with_policy(&db_b, &cache_dir, &backend, "dev-b", false, SyncScanPolicy::MetadataOnly).unwrap();
     assert_eq!(rep_b3.pulled_segments, 0);
 }
+
+#[test]
+fn tag_rename_with_color_or_group_emits_tag_meta_sync_op_and_upgrades_old_trigger() {
+    use crate::sync::hlc::HlcClock;
+    use crate::sync::oplog::OpKind;
+    use crate::sync::{merge, tracker};
+
+    let tmp = TempDir::new().unwrap();
+    let mut db = crate::db::Db::open(tmp.path().join("tag_trg.db"), crate::db::OpenMode::ReadWrite).unwrap();
+    crate::db::migrate::migrate(db.conn_mut()).unwrap();
+    merge::ensure_sync_tables(db.conn()).unwrap();
+
+    // 模拟历史旧库中不含 `name` 的旧触发器定义，验证 ensure_tracker_tables 会自动刷新
+    db.conn()
+        .execute_batch(
+            "DROP TRIGGER IF EXISTS trg_sync_tag_meta_au;
+             CREATE TRIGGER trg_sync_tag_meta_au AFTER UPDATE OF color, group_name ON tags
+             WHEN (SELECT active FROM sync_suppress WHERE id = 1) = 0
+             BEGIN
+               INSERT INTO sync_change_log (entity_type, entity_id, field_name, action, aux_text, changed_at)
+               VALUES ('tag_meta', lower(trim(NEW.name)), '__meta', 'upsert', NEW.name, 0);
+             END;",
+        )
+        .unwrap();
+    tracker::ensure_tracker_tables(db.conn()).unwrap();
+
+    let tag_id = crate::db::tags::find_or_create(db.conn(), "旧风格").unwrap();
+    db.conn()
+        .execute(
+            "UPDATE tags SET color = '#FF5A1F', group_name = '风格' WHERE id = ?1",
+            [&tag_id],
+        )
+        .unwrap();
+    let seq_before = tracker::max_change_seq(db.conn()).unwrap();
+
+    // 仅重命名标签（颜色与分组不变）：应触发 trg_sync_tag_meta_au 并物化出新名称的 TagMetaSet
+    db.conn()
+        .execute("UPDATE tags SET name = '新赛博风格' WHERE id = ?1", [&tag_id])
+        .unwrap();
+    let seq_after = tracker::max_change_seq(db.conn()).unwrap();
+    assert!(seq_after > seq_before, "重命名带颜色/分组的标签必须写入 sync_change_log");
+
+    let mut clock = HlcClock::new("dev-tag");
+    let mat = tracker::materialize_dirty_ops_scoped(
+        db.conn(),
+        "root_dummy",
+        seq_before,
+        seq_after,
+        &mut clock,
+        "dev-tag",
+    )
+    .unwrap();
+    assert!(
+        mat.ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::TagMetaSet { tag_name, color, group_name }
+                if tag_name == "新赛博风格"
+                && color.as_deref() == Some("#FF5A1F")
+                && group_name == "风格"
+        )),
+        "重命名带颜色/分组的标签必须生成对应的 TagMetaSet 同步操作，实际: {:?}",
+        mat.ops
+    );
+}

@@ -576,3 +576,60 @@ fn export_mboard_deduplicates_missing_assets() {
     let res = export_mboard(db.conn(), &meta.id, &out, true).unwrap();
     assert_eq!(res.missing_assets, vec!["gone_img.png".to_string()]);
 }
+
+#[test]
+fn board_fts_needs_rebuild_detects_empty_fts_with_text_or_frame_nodes() {
+    let (mut db, tmp) = open_db();
+    let asset_id = seed_asset(db.conn(), tmp.path(), "plain_img");
+    let meta = create_board(db.conn(), "FTS 检测", None, None).unwrap();
+
+    // 仅含无 caption 的普通图片节点且 FTS 为空：不需要重建
+    commit_patch(
+        db.conn_mut(),
+        &meta.id,
+        &BoardPatch {
+            upserts: vec![BoardNodeUpsert {
+                id: "img_only".into(),
+                node_type: Some(BoardNodeType::Image),
+                asset_id: Some(Some(asset_id)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!fts::needs_rebuild(db.conn()).unwrap());
+
+    // 加入文字与分组框节点后清空 FTS 模拟旧库/损坏表：needs_rebuild 必须返回 true
+    commit_patch(
+        db.conn_mut(),
+        &meta.id,
+        &BoardPatch {
+            upserts: vec![
+                BoardNodeUpsert {
+                    id: "txt_1".into(),
+                    node_type: Some(BoardNodeType::Text),
+                    props_json: Some(r#"{"text":"赛博都市参考"}"#.into()),
+                    ..Default::default()
+                },
+                BoardNodeUpsert {
+                    id: "frm_1".into(),
+                    node_type: Some(BoardNodeType::Frame),
+                    props_json: Some(r#"{"title":"角色区"}"#.into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.conn().execute("DELETE FROM board_text_fts", []).unwrap();
+    assert!(
+        fts::needs_rebuild(db.conn()).unwrap(),
+        "FTS 表为空但存在 text/frame 节点时 needs_rebuild 必须返回 true"
+    );
+
+    let rebuilt = fts::rebuild_board_fts(db.conn()).unwrap();
+    assert_eq!(rebuilt, 2);
+    assert!(!fts::needs_rebuild(db.conn()).unwrap());
+}

@@ -491,7 +491,15 @@ pub fn move_file_to_dir(src: &Path, target_dir: &Path, preferred_name: &str) -> 
         return Ok(dest);
     }
     fs::copy(src, &dest).map_err(|e| MiaoError::IoPermission(format!("迁移文件失败: {e}")))?;
-    let _ = fs::remove_file(src);
+    if let Err(e) = fs::remove_file(src) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            let _ = fs::remove_file(&dest);
+            return Err(MiaoError::IoPermission(format!(
+                "跨卷迁移后移除源文件 {} 失败（已回滚目标副本）: {e}",
+                src.display()
+            )));
+        }
+    }
     Ok(dest)
 }
 

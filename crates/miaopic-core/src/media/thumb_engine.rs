@@ -1475,6 +1475,12 @@ impl ThumbEngine {
             let cfg = self.config.read();
             (cfg.disk_quota_mb, cfg.display_tier)
         };
+        let weak_engine = Arc::downgrade(self);
+        let should_yield: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            weak_engine
+                .upgrade()
+                .is_some_and(|eng| eng.should_yield_background())
+        });
         self.replace_bg_slot(&self.prewarm_slot, || {
             Some(spawn_nas_prewarm(
                 db_path,
@@ -1485,6 +1491,7 @@ impl ThumbEngine {
                 Arc::clone(&self.clear_fence),
                 disk_quota_mb,
                 display_tier,
+                should_yield,
             ))
         });
     }

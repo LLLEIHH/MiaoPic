@@ -13,7 +13,7 @@ use flate2::read::ZlibDecoder;
 
 use crate::db::exif_meta::AssetExifMetadata;
 
-use super::exif_tiff::{merge_exif_into, parse_tiff_exif, ParsedTiffExif};
+use super::exif_tiff::{merge_exif_into, parse_tiff_exif, parse_tiff_exif_seek, ParsedTiffExif};
 
 const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const MAX_TEXT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
@@ -294,17 +294,27 @@ pub fn extract_jpeg_meta<R: Read + Seek>(reader: &mut R) -> RawContainerMeta {
     out
 }
 
-/// 读取 TIFF 文件头部（上限 2 MB）并解析 IFD0 / Exif SubIFD / GPS SubIFD 与 tag 700 XMP。
+/// 读取 TIFF 文件并解析 IFD0 / Exif SubIFD / GPS SubIFD 与 tag 700 XMP（小文件单次读入，>2 MB 大文件按偏移流式 seek 兼容尾部 IFD）。
 pub fn extract_tiff_meta<R: Read + Seek>(reader: &mut R) -> RawContainerMeta {
     let mut out = RawContainerMeta::default();
-    if reader.seek(SeekFrom::Start(0)).is_err() {
+    let Ok(file_len) = reader.seek(SeekFrom::End(0)) else {
+        return out;
+    };
+    if file_len < 8 {
         return out;
     }
-    let mut buf = Vec::with_capacity(64 * 1024);
-    if reader.take(MAX_TIFF_READ_BYTES).read_to_end(&mut buf).is_err() {
-        return out;
-    }
-    if let Some(parsed) = parse_tiff_exif(&buf) {
+    if file_len <= MAX_TIFF_READ_BYTES {
+        if reader.seek(SeekFrom::Start(0)).is_err() {
+            return out;
+        }
+        let mut buf = Vec::with_capacity((file_len as usize).min(64 * 1024));
+        if reader.take(MAX_TIFF_READ_BYTES).read_to_end(&mut buf).is_err() {
+            return out;
+        }
+        if let Some(parsed) = parse_tiff_exif(&buf) {
+            out.merge_tiff_exif(parsed);
+        }
+    } else if let Some(parsed) = parse_tiff_exif_seek(reader) {
         out.merge_tiff_exif(parsed);
     }
     out
@@ -391,4 +401,66 @@ pub(crate) fn contains_ascii(haystack: &[u8], needle: &[u8]) -> bool {
         return false;
     }
     haystack.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn extract_tiff_meta_handles_trailing_ifd_beyond_2mb() {
+        // 构造一个 2.5 MB 以上的 TIFF：头部位于 0..8，像素填充跨越前 2 MB，IFD0 与 Exif SubIFD/XMP 位于文件尾部
+        let pad_len: usize = (MAX_TIFF_READ_BYTES as usize) + 128 * 1024;
+        let ifd0_off: u32 = 8 + pad_len as u32;
+        let mut bytes = vec![0u8; 8 + pad_len];
+        bytes[0..2].copy_from_slice(b"II");
+        bytes[2..4].copy_from_slice(&42u16.to_le_bytes());
+        bytes[4..8].copy_from_slice(&ifd0_off.to_le_bytes());
+
+        let make_bytes = b"Hasselblad\0";
+        let xmp_bytes = b"<x:xmpmeta>trailing-ifd-xmp</x:xmpmeta>";
+        // IFD0: 3 entries (Make 0x010F, XMP 0x02BC, ExifSubIFD 0x8769)
+        let ifd0_size: u32 = 2 + 3 * 12 + 4;
+        let make_off: u32 = ifd0_off + ifd0_size;
+        let xmp_off: u32 = make_off + make_bytes.len() as u32;
+        let exif_ifd_off: u32 = xmp_off + xmp_bytes.len() as u32;
+
+        bytes.extend_from_slice(&3u16.to_le_bytes());
+        // Entry 1: Make
+        bytes.extend_from_slice(&0x010Fu16.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&(make_bytes.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&make_off.to_le_bytes());
+        // Entry 2: XMP tag 700
+        bytes.extend_from_slice(&0x02BCu16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&(xmp_bytes.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&xmp_off.to_le_bytes());
+        // Entry 3: Exif SubIFD pointer
+        bytes.extend_from_slice(&0x8769u16.to_le_bytes());
+        bytes.extend_from_slice(&4u16.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&exif_ifd_off.to_le_bytes());
+        // Next IFD = 0
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        // Payloads
+        bytes.extend_from_slice(make_bytes);
+        bytes.extend_from_slice(xmp_bytes);
+        // Exif SubIFD: 1 entry (ISO 0x8827 = 400)
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&0x8827u16.to_le_bytes());
+        bytes.extend_from_slice(&3u16.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&400u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut cursor = Cursor::new(bytes);
+        let meta = extract_tiff_meta(&mut cursor);
+        let exif = meta.exif.as_ref().expect("尾部 IFD TIFF 应提取到 EXIF 元数据");
+        assert_eq!(exif.make, "Hasselblad");
+        assert_eq!(exif.iso, Some(400));
+        assert!(meta.xmp_xml.iter().any(|x| x.contains("trailing-ifd-xmp")));
+    }
 }

@@ -864,11 +864,11 @@ Window {
             onCloseLightboxRequested: lightbox.close()
             onResetAllFiltersRequested: root.resetAllFilters()
             onSelectedAssetIdsChanged: AiMcpController.syncUiSelection(
-                lightbox.open ? "lightbox" : (BoardController.boardOpen ? "board" : "gallery"),
+                lightbox.open ? "lightbox" : (AppShellController.activePage === "board" ? "board" : "gallery"),
                 galleryView.selectedAssetIds
             )
             onLightboxOpenChanged: AiMcpController.syncUiSelection(
-                lightbox.open ? "lightbox" : (BoardController.boardOpen ? "board" : "gallery"),
+                lightbox.open ? "lightbox" : (AppShellController.activePage === "board" ? "board" : "gallery"),
                 galleryView.selectedAssetIds
             )
         }

@@ -308,7 +308,8 @@ fn raw_to_hdr_linear(raw: L3DecodedRaw) -> MiaoResult<HdrLinearImage> {
             }
             let mut out = Vec::with_capacity(pixel_count * 4);
             for chunk in raw.pixels[..pixel_count * 8].chunks_exact(2) {
-                out.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+                let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                out.push(if f16::from_bits(bits).to_f32().is_finite() { bits } else { 0 });
             }
             out
         }
@@ -326,6 +327,50 @@ fn raw_to_hdr_linear(raw: L3DecodedRaw) -> MiaoResult<HdrLinearImage> {
         MiaoCodecPixelFormat::Rgba8 => {
             if raw.pixels.len() < pixel_count * 4 {
                 return Err(MiaoError::DecodeFailed("L3 RGBA8 像素长度不足".into()));
+            }
+            let icc_transform = raw
+                .icc
+                .as_deref()
+                .filter(|b| !b.is_empty() && !crate::color_core::ColorCore::is_identity_srgb_icc(b))
+                .and_then(|icc| {
+                    crate::color_core::ColorCore::global()
+                        .build_rgb_to_linear_p3_f32(Some(icc))
+                        .ok()
+                });
+            if let Some((transform, prof_name)) = icc_transform {
+                const CHUNK_PX: usize = 4096;
+                let mut rgb_in = Vec::with_capacity(CHUNK_PX * 3);
+                let mut rgb_out = vec![0.0f32; CHUNK_PX * 3];
+                let mut out = Vec::with_capacity(pixel_count * 4);
+                for chunk in raw.pixels[..pixel_count * 4].chunks(CHUNK_PX * 4) {
+                    let count = chunk.len() / 4;
+                    rgb_in.clear();
+                    for px in chunk.chunks_exact(4) {
+                        rgb_in.push(f32::from(px[0]) / 255.0);
+                        rgb_in.push(f32::from(px[1]) / 255.0);
+                        rgb_in.push(f32::from(px[2]) / 255.0);
+                    }
+                    rgb_out.resize(count * 3, 0.0);
+                    transform
+                        .transform(&rgb_in, &mut rgb_out)
+                        .map_err(|e| MiaoError::DecodeFailed(format!("L3 RGBA8 ICC→Linear P3 变换失败: {e:?}")))?;
+                    for (px, lin) in chunk.chunks_exact(4).zip(rgb_out.chunks_exact(3)) {
+                        out.push(f16::from_f32(if lin[0].is_finite() { lin[0] } else { 0.0 }).to_bits());
+                        out.push(f16::from_f32(if lin[1].is_finite() { lin[1] } else { 0.0 }).to_bits());
+                        out.push(f16::from_f32(if lin[2].is_finite() { lin[2] } else { 0.0 }).to_bits());
+                        out.push(f16::from_f32(f32::from(px[3]) / 255.0).to_bits());
+                    }
+                }
+                return Ok(HdrLinearImage {
+                    width: raw.width,
+                    height: raw.height,
+                    kind,
+                    color_space: LinearColorSpace::LinearDisplayP3,
+                    rgba16f: out,
+                    bit_depth: raw.bit_depth.max(8),
+                    max_nits: raw.max_nits,
+                    profile_label: format!("L3:{}:{prof_name}", raw.plugin_name),
+                });
             }
             let lut = srgb_u8_to_f16_bits_lut();
             let mut out = Vec::with_capacity(pixel_count * 4);
@@ -349,4 +394,40 @@ fn raw_to_hdr_linear(raw: L3DecodedRaw) -> MiaoResult<HdrLinearImage> {
         max_nits: raw.max_nits,
         profile_label: format!("L3:{}", raw.plugin_name),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_to_hdr_linear_applies_embedded_wide_gamut_icc_on_rgba8() {
+        let p3_icc = moxcms::ColorProfile::new_display_p3()
+            .encode()
+            .expect("应能导出 Display P3 ICC");
+        let raw = L3DecodedRaw {
+            width: 1,
+            height: 1,
+            natural_width: 1,
+            natural_height: 1,
+            pixel_format: MiaoCodecPixelFormat::Rgba8,
+            color_space: MiaoCodecColorSpace::Srgb8,
+            hdr_kind: MiaoCodecHdrKind::None,
+            bit_depth: 8,
+            has_alpha: false,
+            max_nits: 203.0,
+            pixels: vec![255, 0, 0, 255],
+            icc: Some(p3_icc),
+            plugin_name: "test-plugin".into(),
+        };
+        let hdr = raw_to_hdr_linear(raw).expect("内嵌 Display P3 ICC 的 RGBA8 应成功转换");
+        assert_eq!(hdr.color_space, LinearColorSpace::LinearDisplayP3);
+        let r = f16::from_bits(hdr.rgba16f[0]).to_f32();
+        let g = f16::from_bits(hdr.rgba16f[1]).to_f32();
+        let b = f16::from_bits(hdr.rgba16f[2]).to_f32();
+        let a = f16::from_bits(hdr.rgba16f[3]).to_f32();
+        assert!((r - 1.0).abs() < 0.02, "Display P3 纯红在线性 P3 下 R 应接近 1.0，实际 {r}");
+        assert!(g.abs() < 0.02 && b.abs() < 0.02, "G={g}, B={b} 应接近 0");
+        assert!((a - 1.0).abs() < 0.01);
+    }
 }

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <utility>
 
 namespace miaopic {
@@ -37,6 +38,7 @@ public:
         if (target == nullptr) {
             return;
         }
+        ensureAppShutdownHook();
         auto gate = std::make_shared<Gate>();
         gate->target = target;
         const uint64_t id = nextId();
@@ -66,9 +68,13 @@ public:
 
     [[nodiscard]] bool isBound() const noexcept { return m_id != 0 && m_gate != nullptr; }
 
-    /// 在任意工作线程安全投递事件到 GUI 主线程；若宿主已销毁则静默丢弃，零悬垂访问。
+    /// 在任意工作线程安全投递事件到 GUI 主线程；若宿主已销毁或应用正在退出则静默丢弃，零悬垂访问。
     template <typename Target, typename Fn>
     static bool postToGui(void* userData, Fn&& fn) {
+        if (QCoreApplication::closingDown() ||
+            guiClosingFlag().load(std::memory_order_acquire)) {
+            return false;
+        }
         const uint64_t id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(userData));
         if (id == 0) {
             return false;
@@ -85,14 +91,21 @@ public:
         if (!gate || !gate->alive.load(std::memory_order_acquire)) {
             return false;
         }
-        QObject* dispatcher = QCoreApplication::instance();
+        // 与退出钩子的独占写锁配对：防止滞留后台线程在 ~QCoreApplication 期间对已销毁实例调用 invokeMethod
+        std::shared_lock<std::shared_mutex> appLock(appLifecycleMutex());
+        if (QCoreApplication::closingDown() ||
+            guiClosingFlag().load(std::memory_order_acquire)) {
+            return false;
+        }
+        QCoreApplication* dispatcher = QCoreApplication::instance();
         if (dispatcher == nullptr) {
             return false;
         }
-        QMetaObject::invokeMethod(
+        return QMetaObject::invokeMethod(
             dispatcher,
             [gate = std::move(gate), callback = std::forward<Fn>(fn)]() mutable {
-                if (!gate || !gate->alive.load(std::memory_order_acquire) || !gate->target) {
+                if (QCoreApplication::closingDown() || !gate ||
+                    !gate->alive.load(std::memory_order_acquire) || !gate->target) {
                     return;
                 }
                 if (auto* typed = qobject_cast<Target*>(gate->target.data())) {
@@ -100,7 +113,6 @@ public:
                 }
             },
             Qt::QueuedConnection);
-        return true;
     }
 
 private:
@@ -118,6 +130,63 @@ private:
     static QHash<uint64_t, std::shared_ptr<Gate>>& registryMap() {
         static auto* s_map = new QHash<uint64_t, std::shared_ptr<Gate>>();
         return *s_map;
+    }
+
+    static std::shared_mutex& appLifecycleMutex() {
+        static auto* s_mutex = new std::shared_mutex();
+        return *s_mutex;
+    }
+
+    static std::atomic<bool>& guiClosingFlag() {
+        static auto* s_closing = new std::atomic<bool>(false);
+        return *s_closing;
+    }
+
+    static QCoreApplication*& hookedApp() {
+        static QCoreApplication* s_app = nullptr;
+        return s_app;
+    }
+
+    static void onAppAboutToQuit() {
+        std::unique_lock<std::shared_mutex> writeLock(appLifecycleMutex());
+        guiClosingFlag().store(true, std::memory_order_release);
+    }
+
+    static void onAppPostRoutine() {
+        std::unique_lock<std::shared_mutex> writeLock(appLifecycleMutex());
+        guiClosingFlag().store(true, std::memory_order_release);
+        hookedApp() = nullptr;
+    }
+
+    static void ensureAppShutdownHook() {
+        QCoreApplication* app = QCoreApplication::instance();
+        if (app == nullptr) {
+            return;
+        }
+        if (QCoreApplication::closingDown()) {
+            onAppAboutToQuit();
+            return;
+        }
+        {
+            std::shared_lock<std::shared_mutex> readLock(appLifecycleMutex());
+            if (hookedApp() == app) {
+                return;
+            }
+        }
+        bool needHook = false;
+        {
+            std::unique_lock<std::shared_mutex> writeLock(appLifecycleMutex());
+            if (hookedApp() != app) {
+                hookedApp() = app;
+                guiClosingFlag().store(QCoreApplication::closingDown(), std::memory_order_release);
+                needHook = true;
+            }
+        }
+        if (needHook) {
+            QObject::connect(app, &QCoreApplication::aboutToQuit, app,
+                             &SafeEventHandle::onAppAboutToQuit, Qt::DirectConnection);
+            qAddPostRoutine(&SafeEventHandle::onAppPostRoutine);
+        }
     }
 
     uint64_t m_id = 0;

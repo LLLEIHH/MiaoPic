@@ -602,17 +602,25 @@ fn spawn_worker(
         }),
     };
 
-    // 握手确认健康状态（带超时）
+    // 握手确认健康状态（带超时）；握手失败立即清理子进程并返回错误，避免缓存僵死进程导致双倍失败延迟
     let handshake = {
         let mut io = w.io_lock.lock().unwrap_or_else(|p| p.into_inner());
         send_rpc_locked(&mut io, &w, "health", json!({}), RPC_HEALTH_TIMEOUT)
     };
-    if let Ok(h) = handshake {
-        let mut m = w.meta.lock().unwrap_or_else(|p| p.into_inner());
-        m.last_engine = h.get("engine").and_then(Value::as_str).unwrap_or("").to_string();
-        m.last_model_key = h.get("modelKey").and_then(Value::as_str).unwrap_or("").to_string();
+    match handshake {
+        Ok(h) => {
+            {
+                let mut m = w.meta.lock().unwrap_or_else(|p| p.into_inner());
+                m.last_engine = h.get("engine").and_then(Value::as_str).unwrap_or("").to_string();
+                m.last_model_key = h.get("modelKey").and_then(Value::as_str).unwrap_or("").to_string();
+            }
+            Ok(w)
+        }
+        Err(RpcCallError::Transport(e)) | Err(RpcCallError::Worker(e)) => {
+            w.terminate_now();
+            Err(e)
+        }
     }
-    Ok(w)
 }
 
 #[cfg(windows)]

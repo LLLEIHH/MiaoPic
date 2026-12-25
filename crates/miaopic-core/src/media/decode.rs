@@ -398,6 +398,19 @@ impl Default for JpegHeaderScan {
 
 impl JpegHeaderScan {
     pub(crate) fn is_progressive_bomb(&self) -> bool {
+        self.is_progressive_bomb_with_limits(
+            MAX_DECODE_DIM,
+            MAX_DECODE_PIXELS,
+            MAX_DECODE_ALLOC_BYTES,
+        )
+    }
+
+    pub(crate) fn is_progressive_bomb_with_limits(
+        &self,
+        max_dim: u32,
+        max_pixels: usize,
+        max_dct_bytes: usize,
+    ) -> bool {
         if !self.is_progressive || self.width == 0 || self.height == 0 {
             return false;
         }
@@ -406,10 +419,10 @@ impl JpegHeaderScan {
         let est = pixels
             .saturating_mul(usize::from(self.components).max(1))
             .saturating_mul(2);
-        self.width > MAX_DECODE_DIM
-            || self.height > MAX_DECODE_DIM
-            || pixels > MAX_DECODE_PIXELS
-            || est > MAX_DECODE_ALLOC_BYTES
+        self.width > max_dim
+            || self.height > max_dim
+            || pixels > max_pixels
+            || est > max_dct_bytes
     }
 }
 

@@ -333,6 +333,7 @@ void SyncController::refreshNasTrashStatus() {
 
 void SyncController::emptyNasTrash() {
     if (!m_isNasShared || m_nasTrashBusy) return;
+    if (m_engine == nullptr || !m_engine->ready() || currentDbPath().isEmpty()) return;
     if (rejectIfReadOnly(QStringLiteral("当前素材库处于只读模式，禁止清空 NAS 回收隔离区"))) return;
     m_nasTrashBusy = true;
     emit nasTrashChanged();
@@ -340,6 +341,7 @@ void SyncController::emptyNasTrash() {
         miaopic_nas_trash_empty_async,
         [this](const QJsonObject& obj) {
             m_nasTrashBusy = false;
+            emit nasTrashChanged();
             const int removed = obj.value(QStringLiteral("removedFiles")).toInt(0);
             const QJsonArray errs = obj.value(QStringLiteral("errors")).toArray();
             refreshNasTrashStatus();

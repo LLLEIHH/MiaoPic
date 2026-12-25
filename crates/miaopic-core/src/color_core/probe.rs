@@ -320,31 +320,60 @@ pub(crate) fn classify_from_icc(
     }
 }
 
+fn has_ascii_token(lower: &str, token: &str) -> bool {
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part == token)
+}
+
 fn normalize_profile_badge_name(raw_desc: &str, model: ColorModel) -> String {
-    let lower = raw_desc.to_ascii_lowercase();
+    let trimmed = raw_desc.trim();
     if model == ColorModel::Cmyk {
-        return if raw_desc.trim().is_empty() {
+        return if trimmed.is_empty() {
             "CMYK".into()
         } else {
-            raw_desc.trim().to_string()
+            trimmed.to_string()
         };
     }
-    if lower.contains("display p3") || lower.contains("p3") {
-        return "Display P3".into();
-    }
-    if lower.contains("adobe rgb") || lower.contains("adobergb") {
-        return "Adobe RGB".into();
-    }
-    if lower.contains("prophoto") {
-        return "ProPhoto RGB".into();
-    }
-    if lower.contains("2020") {
-        return "BT.2020".into();
-    }
-    if lower.contains("srgb") || lower.contains("iec61966") || raw_desc.trim().is_empty() {
+    if trimmed.is_empty() {
         return "sRGB".into();
     }
-    raw_desc.trim().to_string()
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("display p3")
+        || lower.contains("display-p3")
+        || lower.contains("dci-p3")
+        || lower.contains("dci p3")
+        || lower.contains("image p3")
+        || lower.contains("apple p3")
+        || has_ascii_token(&lower, "p3")
+    {
+        return "Display P3".into();
+    }
+    if lower.contains("adobe rgb") || lower.contains("adobe-rgb") || lower.contains("adobergb") {
+        return "Adobe RGB".into();
+    }
+    if lower.contains("prophoto") || lower.contains("romm rgb") || lower.contains("romm-rgb") {
+        return "ProPhoto RGB".into();
+    }
+    if lower.contains("bt.2020")
+        || lower.contains("bt. 2020")
+        || lower.contains("bt 2020")
+        || lower.contains("bt2020")
+        || lower.contains("rec.2020")
+        || lower.contains("rec. 2020")
+        || lower.contains("rec 2020")
+        || lower.contains("rec2020")
+        || lower.contains("2020-pq")
+        || lower.contains("2020-hlg")
+    {
+        return "BT.2020".into();
+    }
+    if super::is_standard_srgb_description(trimmed)
+        || matches!(lower.as_str(), "iec61966-2.1" | "iec 61966-2.1" | "iec61966-2-1")
+    {
+        return "sRGB".into();
+    }
+    trimmed.to_string()
 }
 
 /// 检查 EXIF TIFF 块中是否同时声明 `ColorSpace = 0xFFFF (Uncalibrated)` 与 `InteropIndex = "R03"`（相机 Adobe RGB 惯例）。
@@ -435,4 +464,44 @@ fn find_ifd_tag_u16(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_profile_badge_name_avoids_substring_false_positives() {
+        // 标准命名应精确归一化
+        assert_eq!(normalize_profile_badge_name("Display P3", ColorModel::Rgb), "Display P3");
+        assert_eq!(normalize_profile_badge_name("Apple P3-D65", ColorModel::Rgb), "Display P3");
+        assert_eq!(normalize_profile_badge_name("Adobe RGB (1998)", ColorModel::Rgb), "Adobe RGB");
+        assert_eq!(normalize_profile_badge_name("ProPhoto RGB", ColorModel::Rgb), "ProPhoto RGB");
+        assert_eq!(normalize_profile_badge_name("ITU-R BT.2020", ColorModel::Rgb), "BT.2020");
+        assert_eq!(normalize_profile_badge_name("Rec.2020 PQ", ColorModel::Rgb), "BT.2020");
+        assert_eq!(normalize_profile_badge_name("sRGB IEC61966-2.1", ColorModel::Rgb), "sRGB");
+        assert_eq!(normalize_profile_badge_name("", ColorModel::Rgb), "sRGB");
+
+        // 含混淆子串的自定义/显示器配置文件不得被误归类
+        assert_eq!(
+            normalize_profile_badge_name("HP3000 Calibrated", ColorModel::Rgb),
+            "HP3000 Calibrated"
+        );
+        assert_eq!(
+            normalize_profile_badge_name("Step3 Studio Profile", ColorModel::Rgb),
+            "Step3 Studio Profile"
+        );
+        assert_eq!(
+            normalize_profile_badge_name("Canon 2020 Camera", ColorModel::Rgb),
+            "Canon 2020 Camera"
+        );
+        assert_eq!(
+            normalize_profile_badge_name("DELL U2723QE sRGB Mode", ColorModel::Rgb),
+            "DELL U2723QE sRGB Mode"
+        );
+        assert_eq!(
+            normalize_profile_badge_name("Linear sRGB", ColorModel::Rgb),
+            "Linear sRGB"
+        );
+    }
 }

@@ -1,7 +1,7 @@
 //! Win32 无边框 DWM 圆角阴影窗口 + 60fps 动效定时器 + 后台安装/卸载线程调度。
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
@@ -33,7 +33,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_POPUP,
 };
 
-use crate::archive::ArchiveTrailer;
+use crate::archive::{validate_uninstall_dir, ArchiveTrailer};
 use crate::draw_ui::{render_frame, HitRect};
 use crate::state::{ControlId, InstallStep, InstallerState, Page, WINDOW_H, WINDOW_W};
 use crate::text_gdi::DibCanvas;
@@ -196,6 +196,64 @@ fn try_elevate_if_needed(app_rc: &Rc<RefCell<WindowApp>>, hwnd: HWND, args: &str
     true
 }
 
+/// 规范化安装目录字符串：裁掉普通目录尾部多余分隔符（`C:\Apps\` -> `C:\Apps`），
+/// 同时保留 Windows 盘符根目录的尾部反斜杠（`D:\` 不得被截断为盘符相对路径 `D:`）。
+pub(crate) fn normalize_install_dir_for_arg(dir: &Path) -> String {
+    let clean = dir.to_string_lossy().replace('"', "");
+    let trimmed = clean.trim_end_matches(['\\', '/']);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        format!("{trimmed}\\")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// 按 Windows `CommandLineToArgvW` 规则转义闭合引号前的尾部反斜杠（如 `D:\` -> `"D:\\"`）。
+fn escape_win32_quoted_arg(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    let mut backslashes = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '\\' => {
+                backslashes += 1;
+                out.push('\\');
+            }
+            '"' => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push('\\');
+                out.push('"');
+            }
+            _ => {
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..backslashes {
+        out.push('\\');
+    }
+    out
+}
+
+/// 生成 UAC 提权重启后的 `--autoinstall` 命令行参数。
+pub(crate) fn format_elevated_install_args(
+    dir: &Path,
+    create_desktop: bool,
+    create_start_menu: bool,
+) -> String {
+    let normalized = normalize_install_dir_for_arg(dir);
+    let escaped = escape_win32_quoted_arg(&normalized);
+    format!(
+        "--autoinstall --dir \"{escaped}\" --desktop {} --startmenu {}",
+        u8::from(create_desktop),
+        u8::from(create_start_menu),
+    )
+}
+
 fn start_install(app_rc: &Rc<RefCell<WindowApp>>, hwnd: HWND) {
     let prep = {
         let mut app = app_rc.borrow_mut();
@@ -204,12 +262,10 @@ fn start_install(app_rc: &Rc<RefCell<WindowApp>>, hwnd: HWND) {
             app.state.page = Page::Error;
             return;
         };
-        let clean_dir = app.state.install_dir.to_string_lossy().replace('"', "");
-        let args = format!(
-            "--autoinstall --dir \"{}\" --desktop {} --startmenu {}",
-            clean_dir.trim_end_matches('\\'),
-            u8::from(app.state.create_desktop),
-            u8::from(app.state.create_start_menu),
+        let args = format_elevated_install_args(
+            &app.state.install_dir,
+            app.state.create_desktop,
+            app.state.create_start_menu,
         );
         (trailer, args)
     };
@@ -248,6 +304,16 @@ fn start_install(app_rc: &Rc<RefCell<WindowApp>>, hwnd: HWND) {
 }
 
 fn start_uninstall(app_rc: &Rc<RefCell<WindowApp>>, hwnd: HWND) {
+    let invalid_msg = {
+        let app = app_rc.borrow();
+        validate_uninstall_dir(&app.state.install_dir).err()
+    };
+    if let Some(msg) = invalid_msg {
+        let mut app = app_rc.borrow_mut();
+        app.state.error_message = msg;
+        app.state.page = Page::Error;
+        return;
+    }
     if try_elevate_if_needed(app_rc, hwnd, "--uninstall --autouninstall") {
         return;
     }
@@ -532,4 +598,32 @@ pub fn run_gui(
         app.borrow_mut().join_worker();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_install_dir_preserves_windows_drive_root_backslash() {
+        assert_eq!(normalize_install_dir_for_arg(Path::new(r"D:\")), r"D:\");
+        assert_eq!(normalize_install_dir_for_arg(Path::new(r"d:///")), r"d:\");
+        assert_eq!(normalize_install_dir_for_arg(Path::new(r"C:\Apps\")), r"C:\Apps");
+        assert_eq!(
+            normalize_install_dir_for_arg(Path::new(r"C:\Program Files\MiaoPic\\")),
+            r"C:\Program Files\MiaoPic"
+        );
+    }
+
+    #[test]
+    fn format_elevated_install_args_preserves_drive_root_and_escapes_trailing_backslash() {
+        assert_eq!(
+            format_elevated_install_args(Path::new(r"D:\"), true, false),
+            r#"--autoinstall --dir "D:\\" --desktop 1 --startmenu 0"#
+        );
+        assert_eq!(
+            format_elevated_install_args(Path::new(r"C:\Apps\"), true, true),
+            r#"--autoinstall --dir "C:\Apps" --desktop 1 --startmenu 1"#
+        );
+    }
 }

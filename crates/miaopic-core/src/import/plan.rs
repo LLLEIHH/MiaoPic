@@ -49,9 +49,11 @@ pub fn plan_import(paths: &[String]) -> MiaoResult<ImportPlan> {
 
     for raw in paths {
         let p = PathBuf::from(raw);
-        if !p.exists() {
+        let Ok(meta) = std::fs::metadata(&p) else {
             plan.skipped_unreadable += 1;
-        } else if p.is_dir() {
+            continue;
+        };
+        if meta.is_dir() {
             let root_name = p
                 .file_name()
                 .map(|n| n.to_string_lossy().trim().to_string())
@@ -60,8 +62,8 @@ pub fn plan_import(paths: &[String]) -> MiaoResult<ImportPlan> {
             let segs = vec![root_name];
             plan.discovered_dirs.push(segs.clone());
             stack.push((p, segs));
-        } else if p.is_file() {
-            push_file(&mut plan, &p, false, Vec::new());
+        } else if meta.is_file() {
+            push_file(&mut plan, &p, false, Vec::new(), Some(meta));
         } else {
             plan.skipped_unreadable += 1;
         }
@@ -110,7 +112,7 @@ pub fn plan_import(paths: &[String]) -> MiaoResult<ImportPlan> {
                     stack.push((path, child_segs));
                 }
             } else if meta.is_file() {
-                push_file(&mut plan, &path, true, dir_segs.clone());
+                push_file(&mut plan, &path, true, dir_segs.clone(), Some(meta));
             }
         }
     }
@@ -130,7 +132,13 @@ fn is_hidden_or_junk(p: &Path) -> bool {
         || matches!(name, "node_modules" | "target" | "$RECYCLE.BIN" | "System Volume Information")
 }
 
-fn push_file(plan: &mut ImportPlan, path: &Path, from_dir_scan: bool, folder_segments: Vec<String>) {
+fn push_file(
+    plan: &mut ImportPlan,
+    path: &Path,
+    from_dir_scan: bool,
+    folder_segments: Vec<String>,
+    known_meta: Option<std::fs::Metadata>,
+) {
     if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with('~')) {
         plan.skipped_unsupported += 1;
         return;
@@ -146,9 +154,15 @@ fn push_file(plan: &mut ImportPlan, path: &Path, from_dir_scan: bool, folder_seg
         plan.skipped_unsupported += 1;
         return;
     }
-    let Ok(meta) = std::fs::metadata(path) else {
-        plan.skipped_unreadable += 1;
-        return;
+    let meta = match known_meta {
+        Some(m) => m,
+        None => match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(_) => {
+                plan.skipped_unreadable += 1;
+                return;
+            }
+        },
     };
     if meta.len() == 0 {
         plan.skipped_empty += 1;

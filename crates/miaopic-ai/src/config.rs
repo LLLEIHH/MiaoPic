@@ -441,12 +441,12 @@ impl AiConfigStore {
             AiGlobalConfig::default()
         };
 
-        let sec = self.secrets();
+        let existing_keys = self.secrets().list_keys().unwrap_or_default();
         for p in &mut cfg.providers {
-            p.has_api_key = sec.has(&provider_secret_key(&p.id)).unwrap_or(false);
+            p.has_api_key = existing_keys.contains(&provider_secret_key(&p.id));
         }
         for s in &mut cfg.external_mcp_servers {
-            s.has_auth_token = sec.has(&external_mcp_secret_key(&s.id)).unwrap_or(false);
+            s.has_auth_token = existing_keys.contains(&external_mcp_secret_key(&s.id));
         }
         Ok(cfg)
     }

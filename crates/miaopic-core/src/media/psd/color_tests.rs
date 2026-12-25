@@ -254,3 +254,104 @@ fn large_image_parallel_cmyk16_and_rgb16_moxcms_match_expected() {
     assert_eq!(&rgb16_rgba[0..4], &[0x80, 0x80, 0x80, 255]);
     assert_eq!(&rgb16_rgba[(n - 1) * 4..n * 4], &[0x80, 0x80, 0x80, 255]);
 }
+
+#[test]
+fn transparent_psd_box_downscale_avoids_alpha_halo_rgb_and_cmyk() {
+    // 512×512 降采样至 target_edge=128（pre_edge=256），每个 2×2 盒包含 2 个不透明像素 + 2 个全透明脏像素
+    let (w, h) = (512usize, 512usize);
+    let n = w * h;
+
+    // 1) RGB8 + Alpha：奇偶列交替 [不透明纯红 (255,0,0,255)] 与 [全透明黑 (0,0,0,0)]
+    let (mut r, g, b, mut a) = (vec![0u8; n], vec![0u8; n], vec![0u8; n], vec![0u8; n]);
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            if x & 1 == 0 {
+                r[idx] = 255;
+                a[idx] = 255;
+            }
+        }
+    }
+    let (rgba, dw, dh, _) = planes_to_srgb_rgba8_scaled_with_icc_flag(
+        &[r, g, b, a],
+        w,
+        h,
+        PsdMode::Rgb,
+        8,
+        true,
+        None,
+        128,
+    )
+    .expect("透明 RGB8 PSD 缩略图降采样应成功");
+    assert_eq!((dw, dh), (256, 256));
+    assert_eq!(rgba[0], 255, "Alpha 加权降采样后红通道不得出现暗边（无加权会塌缩为 128）");
+    assert_eq!(rgba[1], 0);
+    assert_eq!(rgba[2], 0);
+    assert!((i16::from(rgba[3]) - 128).abs() <= 1, "Alpha 平均值应约 128，实际 {}", rgba[3]);
+
+    // 2) CMYK8 + Alpha（PSD 反相存储：255=0%油墨白，0=100%油墨黑）：
+    //    偶列不透明白底 (255,255,255,255, a=255)，奇列全透明重黑脏底 (0,0,0,0, a=0)
+    let (mut c, mut m, mut y_ch, mut k, mut ca) =
+        (vec![0u8; n], vec![0u8; n], vec![0u8; n], vec![0u8; n], vec![0u8; n]);
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            if x & 1 == 0 {
+                c[idx] = 255;
+                m[idx] = 255;
+                y_ch[idx] = 255;
+                k[idx] = 255;
+                ca[idx] = 255;
+            }
+        }
+    }
+    let (cmyk_rgba, cdw, cdh, _) = planes_to_srgb_rgba8_scaled_with_icc_flag(
+        &[c, m, y_ch, k, ca],
+        w,
+        h,
+        PsdMode::Cmyk,
+        8,
+        true,
+        None,
+        128,
+    )
+    .expect("透明 CMYK8 PSD 缩略图降采样应成功");
+    assert_eq!((cdw, cdh), (256, 256));
+    assert!(
+        cmyk_rgba[0] > 235 && cmyk_rgba[1] > 235 && cmyk_rgba[2] > 235,
+        "透明 CMYK 降采样不得渗入全透明区的 100% 油墨黑边：实际 {:?}",
+        &cmyk_rgba[0..4]
+    );
+    assert!((i16::from(cmyk_rgba[3]) - 128).abs() <= 1);
+
+    // 3) RGB16 + Alpha（大端 u16）：同样验证无暗边
+    let mut r16 = vec![0u8; n * 2];
+    let g16 = vec![0u8; n * 2];
+    let b16 = vec![0u8; n * 2];
+    let mut a16 = vec![0u8; n * 2];
+    for y in 0..h {
+        for x in 0..w {
+            if x & 1 == 0 {
+                let o = (y * w + x) * 2;
+                r16[o] = 0xFF;
+                r16[o + 1] = 0xFF;
+                a16[o] = 0xFF;
+                a16[o + 1] = 0xFF;
+            }
+        }
+    }
+    let (rgba16, dw16, dh16, _) = planes_to_srgb_rgba8_scaled_with_icc_flag(
+        &[r16, g16, b16, a16],
+        w,
+        h,
+        PsdMode::Rgb,
+        16,
+        true,
+        None,
+        128,
+    )
+    .expect("透明 RGB16 PSD 缩略图降采样应成功");
+    assert_eq!((dw16, dh16), (256, 256));
+    assert!(rgba16[0] >= 250, "16-bit 透明 RGB 降采样红通道不得变暗：{}", rgba16[0]);
+    assert!((i16::from(rgba16[3]) - 128).abs() <= 1);
+}

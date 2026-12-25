@@ -191,9 +191,20 @@ fn invert_mat3(m: &Mat3) -> Option<Mat3> {
 }
 
 /// 由 CIE xy 色度坐标 `[rx, ry, gx, gy, bx, by, wx, wy]` 构造到 Rec.709(D65) 线性 RGB 的 3×3 矩阵。
+///
+/// 严格校验有限性、非奇异原色三角形、白点锥体响应正性及最终矩阵数值界，抵御畸形 EXR 头导致的 NaN/Inf/巨幅增益爆炸；
+/// 同时完整兼容 ACES2065-1 (AP0, `by = -0.077`) 与 ProPhoto RGB (`by = 0.0001`) 等虚原色空间。
 pub fn chromaticities_to_rec709_matrix(c: [f32; 8]) -> Mat3 {
+    if !c.iter().all(|v| v.is_finite() && v.abs() <= 2.0) {
+        return MAT3_IDENTITY;
+    }
     let [rx, ry, gx, gy, bx, by, wx, wy] = c;
-    if [ry, gy, by, wy].iter().any(|v| v.abs() < 1e-5) {
+    if [ry, gy, by].iter().any(|v| v.abs() < 1e-5) || !(1e-4..=1.0).contains(&wy) {
+        return MAT3_IDENTITY;
+    }
+    // 校验原色三角形非退化（共线或面积接近 0 时拒绝）
+    let tri_area2 = (gx - rx) * (by - ry) - (bx - rx) * (gy - ry);
+    if !tri_area2.is_finite() || tri_area2.abs() < 1e-4 {
         return MAT3_IDENTITY;
     }
     const REC709: [f32; 8] = [0.64, 0.33, 0.30, 0.60, 0.15, 0.06, 0.3127, 0.3290];
@@ -204,12 +215,27 @@ pub fn chromaticities_to_rec709_matrix(c: [f32; 8]) -> Mat3 {
     let (xr, zr) = (rx / ry, (1.0 - rx - ry) / ry);
     let (xg, zg) = (gx / gy, (1.0 - gx - gy) / gy);
     let (xb, zb) = (bx / by, (1.0 - bx - by) / by);
-    let Some(inv_prim) = invert_mat3(&[[xr, xg, xb], [1.0, 1.0, 1.0], [zr, zg, zb]]) else {
+    let prim_mat: Mat3 = [[xr, xg, xb], [1.0, 1.0, 1.0], [zr, zg, zb]];
+    let prim_det = (xr as f64) * ((zb as f64) - (zg as f64))
+        - (xg as f64) * ((zb as f64) - (zr as f64))
+        + (xb as f64) * ((zg as f64) - (zr as f64));
+    if !prim_det.is_finite() || prim_det.abs() < 1e-6 {
+        return MAT3_IDENTITY;
+    }
+    let Some(inv_prim) = invert_mat3(&prim_mat) else {
         return MAT3_IDENTITY;
     };
 
     let src_white = [wx / wy, 1.0, (1.0 - wx - wy) / wy];
     let s = mul_mat3(&inv_prim, src_white);
+    // 每个原色的 XYZ 总辐射量 s[i] / y_i 必须为严格正有限值（既兼容 ACES AP0 的负 by+负 s_b，又拦截反向/退化原色）
+    let ys = [ry, gy, by];
+    if s.iter()
+        .zip(ys)
+        .any(|(&si, yi)| !si.is_finite() || !(si / yi).is_finite() || (si / yi) <= 1e-5)
+    {
+        return MAT3_IDENTITY;
+    }
     let rgb_to_xyz: Mat3 = [[xr * s[0], xg * s[1], xb * s[2]], s, [zr * s[0], zg * s[1], zb * s[2]]];
 
     const BRADFORD: Mat3 = [
@@ -230,14 +256,21 @@ pub fn chromaticities_to_rec709_matrix(c: [f32; 8]) -> Mat3 {
     ];
 
     let src_cone = mul_mat3(&BRADFORD, src_white);
+    if src_cone.iter().any(|&v| !v.is_finite() || v <= 1e-4) {
+        return MAT3_IDENTITY;
+    }
     let dst_cone = mul_mat3(&BRADFORD, D65_WHITE);
     let scale_mat: Mat3 = [
-        [dst_cone[0] / src_cone[0].max(1e-5), 0.0, 0.0],
-        [0.0, dst_cone[1] / src_cone[1].max(1e-5), 0.0],
-        [0.0, 0.0, dst_cone[2] / src_cone[2].max(1e-5)],
+        [dst_cone[0] / src_cone[0], 0.0, 0.0],
+        [0.0, dst_cone[1] / src_cone[1], 0.0],
+        [0.0, 0.0, dst_cone[2] / src_cone[2]],
     ];
     let adapt = mat3_mul_mat3(&BRADFORD_INV, &mat3_mul_mat3(&scale_mat, &BRADFORD));
-    mat3_mul_mat3(&XYZ_TO_REC709, &mat3_mul_mat3(&adapt, &rgb_to_xyz))
+    let out = mat3_mul_mat3(&XYZ_TO_REC709, &mat3_mul_mat3(&adapt, &rgb_to_xyz));
+    if out.iter().flatten().any(|&v| !v.is_finite() || v.abs() > 1e4) {
+        return MAT3_IDENTITY;
+    }
+    out
 }
 
 #[inline]
@@ -570,5 +603,35 @@ mod tests {
             let got = (linear_to_srgb(lin) * 255.0).round().clamp(0.0, 255.0) as u8;
             assert_eq!(got, u, "sRGB 8-bit 级别 {u} 往返偏差");
         }
+    }
+
+    #[test]
+    fn chromaticities_to_rec709_rejects_nan_inf_singular_and_accepts_aces_ap0_and_p3() {
+        // 畸形输入（NaN / Inf / 共线奇异 / 负锥体白点 / 零 y）必须回退单位阵
+        let invalid_cases: &[[f32; 8]] = &[
+            [f32::NAN, 0.33, 0.30, 0.60, 0.15, 0.06, 0.3127, 0.3290],
+            [0.64, f32::INFINITY, 0.30, 0.60, 0.15, 0.06, 0.3127, 0.3290],
+            [0.30, 0.30, 0.40, 0.40, 0.50, 0.50, 0.3127, 0.3290], // 三原色共线
+            [0.64, 0.33, 0.30, 0.60, 0.15, 0.06, -0.5, 0.1],      // 负白点致 src_cone <= 0
+            [0.64, 0.33, 0.30, 0.60, 0.15, 0.0, 0.3127, 0.3290],  // by == 0
+            [0.64, 0.33, 0.30, 0.60, 0.15, 0.06, 0.3127, -0.33],  // wy <= 0
+        ];
+        for c in invalid_cases {
+            assert_eq!(chromaticities_to_rec709_matrix(*c), MAT3_IDENTITY);
+        }
+
+        // 合法 Display P3 必须保留宽色域映射且白点 (1,1,1) 映回 (1,1,1)
+        let p3 = chromaticities_to_rec709_matrix([0.68, 0.32, 0.265, 0.69, 0.15, 0.06, 0.3127, 0.3290]);
+        assert_ne!(p3, MAT3_IDENTITY);
+        let wp3 = mul_mat3(&p3, [1.0, 1.0, 1.0]);
+        assert!((wp3[0] - 1.0).abs() < 1e-3 && (wp3[1] - 1.0).abs() < 1e-3 && (wp3[2] - 1.0).abs() < 1e-3);
+
+        // 合法 ACES2065-1 (AP0，含虚蓝原色 by = -0.077) 必须有效且白点映回 (1,1,1)
+        let ap0 = chromaticities_to_rec709_matrix([
+            0.7347, 0.2653, 0.0000, 1.0000, 0.0001, -0.0770, 0.32168, 0.33767,
+        ]);
+        assert_ne!(ap0, MAT3_IDENTITY);
+        let wap0 = mul_mat3(&ap0, [1.0, 1.0, 1.0]);
+        assert!((wap0[0] - 1.0).abs() < 1e-2 && (wap0[1] - 1.0).abs() < 1e-2 && (wap0[2] - 1.0).abs() < 1e-2);
     }
 }

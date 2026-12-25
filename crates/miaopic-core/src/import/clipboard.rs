@@ -147,10 +147,12 @@ pub fn write_clipboard_file_to_disk(
 ) -> MiaoResult<WrittenClipboardFile> {
     let ext = prep.analysis.meta.format.ext();
     let (rel_path, stored_name, abs_path, cleanup_path) = if let Some(target_dir) = indexed_target_dir {
+        crate::watcher::suppress_path(target_dir);
         std::fs::create_dir_all(target_dir)
             .map_err(|e| MiaoError::IoPermission(format!("创建目标目录失败: {e}")))?;
         let dest = crate::db::indexed_fs::unique_dest_path(target_dir, &prep.final_name);
-        std::fs::write(&dest, bytes)
+        crate::watcher::suppress_path(&dest);
+        crate::db::util::write_part_atomic(&dest, bytes)
             .map_err(|e| MiaoError::IoPermission(format!("写入剪贴板图片失败: {e}")))?;
         let actual_name = dest
             .file_name()
@@ -171,6 +173,7 @@ pub fn write_clipboard_file_to_disk(
             let p = copy_into_library(root_path, &prep.hash, ext, bytes)?;
             (p, !existed_before)
         };
+        crate::watcher::suppress_path(&target);
         let rel = rel_path_of(root_path, &target);
         let abs = crate::db::util::join_root_rel(&root_path.to_string_lossy(), &rel);
         let cleanup = newly_created.then_some(target);

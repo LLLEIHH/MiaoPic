@@ -189,8 +189,16 @@ void PluginController::setRunning(bool value, const QString& pluginId) {
     emit runningChanged();
 }
 
-void PluginController::setImporting(bool value) {
-    PropUtil::setAndEmit(m_importing, value, this, &PluginController::importingChanged);
+void PluginController::adjustImportOps(int delta) {
+    m_importOpCount = std::max(0, m_importOpCount + delta);
+    PropUtil::setAndEmit(m_importing, (m_importOpCount > 0 || m_uninstallOpCount > 0), this,
+                         &PluginController::importingChanged);
+}
+
+void PluginController::adjustUninstallOps(int delta) {
+    m_uninstallOpCount = std::max(0, m_uninstallOpCount + delta);
+    PropUtil::setAndEmit(m_importing, (m_importOpCount > 0 || m_uninstallOpCount > 0), this,
+                         &PluginController::importingChanged);
 }
 
 void PluginController::showToast(const QString& text, const QString& tone) {

@@ -88,32 +88,35 @@ pub fn record_batch(
 ) -> MiaoResult<String> {
     let batch_id = new_id();
     let now = now_ms();
-    conn.execute(
-        "INSERT INTO ai_action_batches (id, source, client_name, summary, status, affected_count, created_at)
-         VALUES (?1, ?2, ?3, ?4, 'applied', ?5, ?6)",
-        params![batch_id, source.as_str(), client_name, summary, affected_count as i64, now],
-    )?;
+    super::util::with_savepoint(conn, "ai_audit_record_batch", || {
+        conn.execute(
+            "INSERT INTO ai_action_batches (id, source, client_name, summary, status, affected_count, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'applied', ?5, ?6)",
+            params![batch_id, source.as_str(), client_name, summary, affected_count as i64, now],
+        )?;
 
-    let mut stmt = conn.prepare(
-        "INSERT INTO ai_action_ops (id, batch_id, seq, op_type, target_id, before_json, after_json, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-    )?;
-    for (idx, op) in ops.iter().enumerate() {
-        let before_str = serde_json::to_string(&op.before_json)
-            .map_err(|e| MiaoError::InvalidArgs(format!("序列化 before_json 失败: {e}")))?;
-        let after_str = serde_json::to_string(&op.after_json)
-            .map_err(|e| MiaoError::InvalidArgs(format!("序列化 after_json 失败: {e}")))?;
-        stmt.execute(params![
-            new_id(),
-            batch_id,
-            idx as i64,
-            op.op_type,
-            op.target_id,
-            before_str,
-            after_str,
-            now
-        ])?;
-    }
+        let mut stmt = conn.prepare(
+            "INSERT INTO ai_action_ops (id, batch_id, seq, op_type, target_id, before_json, after_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )?;
+        for (idx, op) in ops.iter().enumerate() {
+            let before_str = serde_json::to_string(&op.before_json)
+                .map_err(|e| MiaoError::InvalidArgs(format!("序列化 before_json 失败: {e}")))?;
+            let after_str = serde_json::to_string(&op.after_json)
+                .map_err(|e| MiaoError::InvalidArgs(format!("序列化 after_json 失败: {e}")))?;
+            stmt.execute(params![
+                new_id(),
+                batch_id,
+                idx as i64,
+                op.op_type,
+                op.target_id,
+                before_str,
+                after_str,
+                now
+            ])?;
+        }
+        Ok(())
+    })?;
 
     Ok(batch_id)
 }

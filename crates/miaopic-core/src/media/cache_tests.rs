@@ -308,3 +308,21 @@ fn previews_eviction_removes_oldest_mtime_down_to_watermark() {
     assert_eq!(s.stats(CacheKind::Preview).unwrap().total_bytes, 600);
     assert!(s.contains(CacheKind::Thumb, &thumb_h), "thumbs/ 目录不得受 previews 淘汰影响");
 }
+
+#[test]
+fn cache_store_evict_counters_are_isolated_per_instance() {
+    let (_t1, s1) = store();
+    let (_t2, s2) = store();
+
+    // 在 s1 上累积 10 次写入不应污染 s2 的独立计数
+    for _ in 0..10 {
+        s1.maybe_evict_previews(1024);
+    }
+    assert_eq!(s1.evict_state.writes_since_check.load(Ordering::Relaxed), 10);
+    assert_eq!(s2.evict_state.writes_since_check.load(Ordering::Relaxed), 0);
+
+    // 同一 CacheStore 的 clone 共享同一份计数状态
+    let s1_clone = s1.clone();
+    s1_clone.maybe_evict_previews(2048);
+    assert_eq!(s1.evict_state.writes_since_check.load(Ordering::Relaxed), 11);
+}

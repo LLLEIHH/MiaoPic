@@ -142,52 +142,15 @@ struct AssetRowMeta {
     abs_path: PathBuf,
 }
 
-struct UnionFind {
-    parent: Vec<usize>,
-    rank: Vec<u8>,
+struct CullingScanInputs {
+    assets: Vec<AssetRowMeta>,
+    vec_index: std::sync::Arc<crate::vector::index::VectorIndex>,
 }
 
-impl UnionFind {
-    fn new(n: usize) -> Self {
-        Self { parent: (0..n).collect(), rank: vec![0; n] }
-    }
-
-    fn find(&mut self, mut x: usize) -> usize {
-        while self.parent[x] != x {
-            let p = self.parent[x];
-            self.parent[x] = self.parent[p];
-            x = p;
-        }
-        x
-    }
-
-    fn union(&mut self, a: usize, b: usize) {
-        let ra = self.find(a);
-        let rb = self.find(b);
-        if ra == rb {
-            return;
-        }
-        if self.rank[ra] < self.rank[rb] {
-            self.parent[ra] = rb;
-        } else if self.rank[ra] > self.rank[rb] {
-            self.parent[rb] = ra;
-        } else {
-            self.parent[rb] = ra;
-            self.rank[ra] += 1;
-        }
-    }
-}
-
-/// 扫描近似废片簇，并按本地拉普拉斯清晰度与分辨率推荐最佳保留素材。
-pub fn scan_near_duplicate_clusters(
+fn load_culling_inputs(
     conn: &Connection,
-    cache_root: &Path,
     opts: &CullingScanOptions,
-) -> MiaoResult<CullingScanReport> {
-    let sim_threshold = opts.similarity_threshold.clamp(0.75, 0.995);
-    let max_hamming = opts.max_hamming.min(20);
-    let max_clusters = opts.max_clusters.clamp(1, 300);
-
+) -> MiaoResult<CullingScanInputs> {
     // 1. 加载候选未入回收站、在线的图像素材元信息及缓存的 sharpness_score
     // 若用户显式指定了 scope_asset_ids，必须将范围下推到 SQL 查询，绝不能先全库 LIMIT 6000 丢弃选中的旧图
     let mut assets: Vec<AssetRowMeta> = Vec::new();
@@ -254,43 +217,74 @@ pub fn scan_near_duplicate_clusters(
         }
     }
 
+    let vec_index = load_for_conn(conn)?;
+    Ok(CullingScanInputs { assets, vec_index })
+}
+
+fn compute_culling_report_lockfree(
+    inputs: CullingScanInputs,
+    cache_root: &Path,
+    opts: &CullingScanOptions,
+) -> (CullingScanReport, Vec<(String, f64)>) {
+    let sim_threshold = opts.similarity_threshold.clamp(0.75, 0.995);
+    let max_hamming = opts.max_hamming.min(20);
+    let max_clusters = opts.max_clusters.clamp(1, 300);
+
+    let CullingScanInputs { mut assets, vec_index } = inputs;
     let n = assets.len();
     if n < 2 {
-        return Ok(CullingScanReport {
-            total_scanned_assets: n,
-            visual_indexed_count: 0,
-            cluster_count: 0,
-            redundant_count: 0,
-            similarity_threshold: sim_threshold,
-            max_hamming,
-            clusters: Vec::new(),
-        });
+        return (
+            CullingScanReport {
+                total_scanned_assets: n,
+                visual_indexed_count: 0,
+                cluster_count: 0,
+                redundant_count: 0,
+                similarity_threshold: sim_threshold,
+                max_hamming,
+                clusters: Vec::new(),
+            },
+            Vec::new(),
+        );
     }
 
     let id_to_idx: HashMap<&str, usize> =
         assets.iter().enumerate().map(|(i, a)| (a.id.as_str(), i)).collect();
 
-    let mut uf = UnionFind::new(n);
-    // 记录边信号：(a_idx, b_idx, sim_score, is_vector)
-    let mut edges: Vec<(usize, usize, f32, bool)> = Vec::new();
+    // 边映射：(min(a,b), max(a,b)) -> (max_sim, has_vector_edge, has_phash_edge)
+    let mut edge_map: HashMap<(usize, usize), (f32, bool, bool)> = HashMap::new();
+    let mut record_edge = |a: usize, b: usize, sim: f32, is_vec: bool| {
+        if a == b {
+            return;
+        }
+        let key = if a < b { (a, b) } else { (b, a) };
+        let entry = edge_map.entry(key).or_insert((0.0, false, false));
+        if sim > entry.0 {
+            entry.0 = sim;
+        }
+        if is_vec {
+            entry.1 = true;
+        } else {
+            entry.2 = true;
+        }
+    };
 
-    // 2. 视觉向量轨聚类（利用缓存的 f16 VectorIndex）
-    let vec_index = load_for_conn(conn)?;
+    // 2. 视觉向量轨近邻发现（利用缓存的 f16 VectorIndex）
+    let visual_slab = vec_index.largest_slab(EmbeddingTrack::Visual);
+    let mut asset_to_slab: Vec<Option<usize>> = vec![None; n];
     let mut visual_indexed_count = 0usize;
-    if let Some(slab) = vec_index.largest_slab(EmbeddingTrack::Visual) {
+    if let Some(slab) = visual_slab {
         let dim = slab.dimensions;
         if dim > 0 && slab.len() >= 2 {
-            // 仅映射存在于当前候选集中的向量条目
             let mut active_slab: Vec<(usize, usize)> = Vec::with_capacity(slab.len().min(n));
             for (si, aid) in slab.asset_ids.iter().enumerate() {
                 if let Some(&aidx) = id_to_idx.get(aid.as_str()) {
                     active_slab.push((aidx, si));
+                    asset_to_slab[aidx] = Some(si);
                 }
             }
             visual_indexed_count = active_slab.len();
 
             if active_slab.len() >= 2 {
-                // 使用 Rayon 并行两两比较（单对点积为 8-wide f16，2000 张仅需 ~10ms）
                 let vec_edges: Vec<(usize, usize, f32)> = (0..active_slab.len())
                     .into_par_iter()
                     .flat_map_iter(|i| {
@@ -316,14 +310,13 @@ pub fn scan_near_duplicate_clusters(
                     .collect();
 
                 for (a, b, sim) in vec_edges {
-                    uf.union(a, b);
-                    edges.push((a, b, sim, true));
+                    record_edge(a, b, sim, true);
                 }
             }
         }
     }
 
-    // 3. pHash 64-bit 汉明距离聚类（复用共享 4×16-bit CSR MIH / 并行 POPCNT 内核）
+    // 3. pHash 64-bit 汉明距离近邻发现（复用共享 4×16-bit CSR MIH / 并行 POPCNT 内核）
     if opts.include_phash_fallback {
         let mut hashed_asset_indices = Vec::new();
         let mut hashes = Vec::new();
@@ -338,69 +331,120 @@ pub fn scan_near_duplicate_clusters(
                 let a = hashed_asset_indices[i as usize];
                 let b = hashed_asset_indices[j as usize];
                 let sim = 1.0 - (dist as f32 / 64.0);
-                uf.union(a, b);
-                edges.push((a, b, sim, false));
+                record_edge(a, b, sim, false);
             }
         }
     }
 
-    // 4. 聚合连通分量 -> 过滤出 >= 2 张的候选簇
-    let mut comp_members: HashMap<usize, Vec<usize>> = HashMap::new();
-    for i in 0..n {
-        comp_members.entry(uf.find(i)).or_default().push(i);
+    // 4. 簇直径受限的密集种子贪心聚类（彻底防止 Union-Find 传递链式雪球漂移）
+    let mut adj: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n];
+    for (&(a, b), &(sim, _, _)) in &edge_map {
+        adj[a].push((b, sim));
+        adj[b].push((a, sim));
     }
 
-    let mut comp_sim_acc: HashMap<usize, (f32, usize, bool, bool)> = HashMap::new();
-    for (a, _b, sim, is_vec) in &edges {
-        let root = uf.find(*a);
-        let entry = comp_sim_acc.entry(root).or_insert((0.0, 0, false, false));
-        entry.0 += *sim;
-        entry.1 += 1;
-        if *is_vec {
-            entry.2 = true;
-        } else {
-            entry.3 = true;
+    let mut active_nodes: Vec<usize> = (0..n).filter(|&i| !adj[i].is_empty()).collect();
+    active_nodes.sort_by(|&a, &b| adj[b].len().cmp(&adj[a].len()).then_with(|| a.cmp(&b)));
+
+    let min_diameter_sim = (sim_threshold - 0.06).max(0.70);
+    let max_diameter_hamming = (max_hamming + max_hamming / 2).min(24).max(max_hamming);
+    let pair_within_diameter = |m: usize, v: usize| -> bool {
+        if let (Some(slab), Some(si_m), Some(si_v)) =
+            (visual_slab, asset_to_slab[m], asset_to_slab[v])
+        {
+            let dim = slab.dimensions;
+            if dim > 0 {
+                let vm = &slab.data_f16[si_m * dim..(si_m + 1) * dim];
+                let vv = &slab.data_f16[si_v * dim..(si_v + 1) * dim];
+                return dot_f16_bits(vm, vv) >= min_diameter_sim;
+            }
         }
+        if let (Some(pm), Some(pv)) = (assets[m].phash, assets[v].phash) {
+            return ((pm as u64) ^ (pv as u64)).count_ones() <= max_diameter_hamming;
+        }
+        let key = if m < v { (m, v) } else { (v, m) };
+        edge_map.contains_key(&key)
+    };
+
+    let mut assigned = vec![false; n];
+    let mut candidate_clusters: Vec<(Vec<usize>, f32, String)> = Vec::new();
+    for seed in active_nodes {
+        if assigned[seed] {
+            continue;
+        }
+        let mut neighbors: Vec<(usize, f32)> = adj[seed]
+            .iter()
+            .copied()
+            .filter(|&(v, _)| !assigned[v])
+            .collect();
+        if neighbors.is_empty() {
+            continue;
+        }
+        neighbors.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut members = Vec::with_capacity(neighbors.len() + 1);
+        members.push(seed);
+        for (v, _) in neighbors {
+            if members.iter().all(|&m| pair_within_diameter(m, v)) {
+                members.push(v);
+            }
+        }
+        if members.len() < 2 {
+            continue;
+        }
+        for &m in &members {
+            assigned[m] = true;
+        }
+
+        let mut sim_sum = 0.0f32;
+        let mut sim_cnt = 0usize;
+        let mut has_vec = false;
+        let mut has_ph = false;
+        for (i, &a) in members.iter().enumerate() {
+            for &b in &members[(i + 1)..] {
+                let key = if a < b { (a, b) } else { (b, a) };
+                if let Some(&(s, ev, ep)) = edge_map.get(&key) {
+                    sim_sum += s;
+                    sim_cnt += 1;
+                    has_vec |= ev;
+                    has_ph |= ep;
+                }
+            }
+        }
+        let avg_sim = if sim_cnt > 0 { sim_sum / sim_cnt as f32 } else { sim_threshold };
+        let signal = match (has_vec, has_ph) {
+            (true, true) => "hybrid".to_string(),
+            (true, false) => "visual_vector".to_string(),
+            _ => "phash".to_string(),
+        };
+        candidate_clusters.push((members, avg_sim, signal));
     }
 
-    let mut candidate_roots: Vec<(usize, Vec<usize>, f32, String)> = comp_members
-        .into_iter()
-        .filter(|(_, members)| members.len() >= 2)
-        .map(|(root, members)| {
-            let (sim_sum, sim_cnt, has_vec, has_ph) =
-                comp_sim_acc.get(&root).copied().unwrap_or((sim_threshold, 1, false, true));
-            let avg_sim = if sim_cnt > 0 { sim_sum / sim_cnt as f32 } else { sim_threshold };
-            let signal = match (has_vec, has_ph) {
-                (true, true) => "hybrid".to_string(),
-                (true, false) => "visual_vector".to_string(),
-                _ => "phash".to_string(),
-            };
-            (root, members, avg_sim, signal)
-        })
-        .collect();
-
-    candidate_roots.sort_by(|a, b| {
-        b.1.len()
-            .cmp(&a.1.len())
-            .then_with(|| b.2.total_cmp(&a.2))
+    candidate_clusters.sort_by(|a, b| {
+        b.0.len()
+            .cmp(&a.0.len())
+            .then_with(|| b.1.total_cmp(&a.1))
     });
-    candidate_roots.truncate(max_clusters);
+    candidate_clusters.truncate(max_clusters);
 
-    if candidate_roots.is_empty() {
-        return Ok(CullingScanReport {
-            total_scanned_assets: n,
-            visual_indexed_count,
-            cluster_count: 0,
-            redundant_count: 0,
-            similarity_threshold: sim_threshold,
-            max_hamming,
-            clusters: Vec::new(),
-        });
+    if candidate_clusters.is_empty() {
+        return (
+            CullingScanReport {
+                total_scanned_assets: n,
+                visual_indexed_count,
+                cluster_count: 0,
+                redundant_count: 0,
+                similarity_threshold: sim_threshold,
+                max_hamming,
+                clusters: Vec::new(),
+            },
+            Vec::new(),
+        );
     }
 
-    // 5. 对入簇素材中尚无缓存 sharpness_score 的项执行 Rayon 并行本地拉普拉斯清晰度评分
+    // 5. 预先提取待评分文件路径列表，在完全无 DB 连接借用的锁外上下文执行 Rayon 并行解码与拉普拉斯清晰度评分
     let mut need_score_indices: Vec<usize> = Vec::new();
-    for (_, members, _, _) in &candidate_roots {
+    for (members, _, _) in &candidate_clusters {
         for &idx in members {
             if assets[idx].sharpness_score.is_none() {
                 need_score_indices.push(idx);
@@ -410,55 +454,32 @@ pub fn scan_near_duplicate_clusters(
     need_score_indices.sort_unstable();
     need_score_indices.dedup();
 
+    let decode_targets: Vec<(usize, String, PathBuf)> = need_score_indices
+        .into_iter()
+        .map(|idx| (idx, assets[idx].file_hash.clone(), assets[idx].abs_path.clone()))
+        .collect();
+
     let cache = CacheStore::new(cache_root);
-    let freshly_scored: Vec<(usize, f64)> = need_score_indices
+    let freshly_scored: Vec<(usize, f64)> = decode_targets
         .into_par_iter()
-        .filter_map(|idx| {
-            let a = &assets[idx];
-            let img = decode_for_hash(&cache, &a.file_hash, &a.abs_path)?;
+        .filter_map(|(idx, file_hash, abs_path)| {
+            let img = decode_for_hash(&cache, &file_hash, &abs_path)?;
             let rep = compute_sharpness(&img);
             Some((idx, rep.score))
         })
         .collect();
 
-    for (idx, sc) in &freshly_scored {
-        assets[*idx].sharpness_score = Some(*sc);
-    }
-
-    // 将新算出的 sharpness_score 包裹在单事务 SAVEPOINT 中批量回写，消除逐条 autocommit fsync 阻塞
-    if !freshly_scored.is_empty() {
-        let now = now_ms();
-        let sp_ok = conn.execute_batch("SAVEPOINT culling_sharpness_batch").is_ok();
-        let mut ok_all = true;
-        if let Ok(mut stmt) = conn.prepare_cached(
-            "INSERT INTO asset_ai_metadata (asset_id, sharpness_score, updated_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(asset_id) DO UPDATE SET sharpness_score = excluded.sharpness_score, updated_at = excluded.updated_at",
-        ) {
-            for (idx, sc) in &freshly_scored {
-                let aid = &assets[*idx].id;
-                if stmt.execute(params![aid, sc, now]).is_err() {
-                    ok_all = false;
-                    break;
-                }
-            }
-        } else {
-            ok_all = false;
-        }
-        if sp_ok {
-            let _ = conn.execute_batch(if ok_all {
-                "RELEASE SAVEPOINT culling_sharpness_batch"
-            } else {
-                "ROLLBACK TO SAVEPOINT culling_sharpness_batch; RELEASE SAVEPOINT culling_sharpness_batch"
-            });
-        }
+    let mut scores_to_persist = Vec::with_capacity(freshly_scored.len());
+    for (idx, sc) in freshly_scored {
+        assets[idx].sharpness_score = Some(sc);
+        scores_to_persist.push((assets[idx].id.clone(), sc));
     }
 
     // 6. 对每个簇按「清晰度 + 分辨率 + 人工星标」综合排名并标出推荐保留图
-    let mut clusters = Vec::with_capacity(candidate_roots.len());
+    let mut clusters = Vec::with_capacity(candidate_clusters.len());
     let mut redundant_count = 0usize;
 
-    for (c_idx, (_root, members, avg_sim, signal)) in candidate_roots.into_iter().enumerate() {
+    for (c_idx, (members, avg_sim, signal)) in candidate_clusters.into_iter().enumerate() {
         let max_pixels = members
             .iter()
             .map(|&i| (assets[i].width.max(1) as f64) * (assets[i].height.max(1) as f64))
@@ -517,15 +538,65 @@ pub fn scan_near_duplicate_clusters(
         });
     }
 
-    Ok(CullingScanReport {
-        total_scanned_assets: n,
-        visual_indexed_count,
-        cluster_count: clusters.len(),
-        redundant_count,
-        similarity_threshold: sim_threshold,
-        max_hamming,
-        clusters,
-    })
+    (
+        CullingScanReport {
+            total_scanned_assets: n,
+            visual_indexed_count,
+            cluster_count: clusters.len(),
+            redundant_count,
+            similarity_threshold: sim_threshold,
+            max_hamming,
+            clusters,
+        },
+        scores_to_persist,
+    )
+}
+
+fn persist_sharpness_scores(conn: &Connection, scores: &[(String, f64)]) {
+    if scores.is_empty() {
+        return;
+    }
+    let now = now_ms();
+    let _ = crate::db::util::with_savepoint(conn, "culling_sharpness_batch", || {
+        let mut stmt = conn.prepare_cached(
+            "INSERT INTO asset_ai_metadata (asset_id, sharpness_score, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(asset_id) DO UPDATE SET sharpness_score = excluded.sharpness_score, updated_at = excluded.updated_at",
+        )?;
+        for (aid, sc) in scores {
+            stmt.execute(params![aid, sc, now])?;
+        }
+        Ok(())
+    });
+}
+
+/// 扫描近似废片簇，并按本地拉普拉斯清晰度与分辨率推荐最佳保留素材。
+pub fn scan_near_duplicate_clusters(
+    conn: &Connection,
+    cache_root: &Path,
+    opts: &CullingScanOptions,
+) -> MiaoResult<CullingScanReport> {
+    let inputs = load_culling_inputs(conn, opts)?;
+    let (report, scores_to_persist) = compute_culling_report_lockfree(inputs, cache_root, opts);
+    persist_sharpness_scores(conn, &scores_to_persist);
+    Ok(report)
+}
+
+/// 连接池版本：短 RO 加载资产与向量索引 → 彻底释放连接并在锁外执行聚类与 Rayon 并行解码 → 短 RW 批量回写清晰度评分。
+pub fn scan_near_duplicate_clusters_pooled(
+    db_path: &Path,
+    cache_root: &Path,
+    opts: &CullingScanOptions,
+) -> MiaoResult<CullingScanReport> {
+    let inputs = crate::db::pool::with_ro(db_path, |db| load_culling_inputs(db.conn(), opts))?;
+    let (report, scores_to_persist) = compute_culling_report_lockfree(inputs, cache_root, opts);
+    if !scores_to_persist.is_empty() {
+        let _ = crate::db::pool::with_rw(db_path, |db| {
+            persist_sharpness_scores(db.conn(), &scores_to_persist);
+            Ok(())
+        });
+    }
+    Ok(report)
 }
 
 /// 安全处置 A：将推荐主图设为 Stack 封面并收拢同簇其余变体（绝不删除磁盘原文件）。

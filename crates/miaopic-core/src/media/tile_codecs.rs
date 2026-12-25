@@ -18,7 +18,7 @@ use crate::error::{MiaoError, MiaoResult};
 
 use super::decode::{
     apply_exif_orientation, extract_exif_orientation, orient_interleaved, parse_tiff_orientation,
-    DecodedImage,
+    scan_jpeg_headers_once, DecodedImage, MAX_DECODE_ALLOC_BYTES,
 };
 use super::decode_color::{
     decode_jpeg_cmyk_raw, open_tiff_decoder, read_tiff_icc, resolve_jpeg_rgb_icc,
@@ -28,7 +28,8 @@ use super::format::ImageFormat;
 use super::resize::{fit_dimensions, reset_tls_resizer_buffers, resize_rgba_strip_horizontal};
 use super::router_hdr::check_cancelled_msg;
 use super::tile_engine::{
-    validate_tile_source_dims, MAX_TILE_SOURCE_DIM, SESSION_CACHE_MAX_BYTES,
+    validate_tile_source_dims, MAX_TILE_SOURCE_DIM, MAX_TILE_SOURCE_PIXELS,
+    SESSION_CACHE_MAX_BYTES,
 };
 
 const CANCEL_MSG: &str = "虚拟瓦片解码已取消";
@@ -899,6 +900,15 @@ pub(crate) fn decode_jpeg_large_raw(
     bytes: &[u8],
     cancel: Option<&AtomicBool>,
 ) -> MiaoResult<LargeRawImage> {
+    if scan_jpeg_headers_once(bytes).is_progressive_bomb_with_limits(
+        MAX_TILE_SOURCE_DIM,
+        MAX_TILE_SOURCE_PIXELS as usize,
+        MAX_DECODE_ALLOC_BYTES,
+    ) {
+        return Err(MiaoError::DecodeFailed(
+            "大图渐进式 JPEG DCT 系数缓冲超出安全上限，已拒绝解码".into(),
+        ));
+    }
     let opts = DecoderOptions::default()
         .jpeg_set_out_colorspace(ColorSpace::RGB)
         .set_max_width(MAX_TILE_SOURCE_DIM as usize)

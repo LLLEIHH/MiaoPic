@@ -50,6 +50,18 @@
   let hoveredImg = null;
   let badgeBtn = null;
   let badgeHideTimer = null;
+  let badgeResetTimer = null;
+
+  function clearBadgeTimers() {
+    if (badgeHideTimer) {
+      clearTimeout(badgeHideTimer);
+      badgeHideTimer = null;
+    }
+    if (badgeResetTimer) {
+      clearTimeout(badgeResetTimer);
+      badgeResetTimer = null;
+    }
+  }
 
   const PANEL_STYLES = `
     :host { all: initial; }
@@ -208,6 +220,7 @@
     api.storageGet(DEFAULT_SETTINGS).then((cfg) => {
       settings = Object.assign({}, DEFAULT_SETTINGS, cfg || {});
       if (!settings.hoverBadgeEnabled && badgeBtn) {
+        clearBadgeTimers();
         badgeBtn.style.display = "none";
       }
     }).catch(() => {});
@@ -219,6 +232,7 @@
       settings[k] = v.newValue;
     }
     if (!settings.hoverBadgeEnabled && badgeBtn) {
+      clearBadgeTimers();
       badgeBtn.style.display = "none";
     }
   });
@@ -237,6 +251,10 @@
 
   function ensureDrawer() {
     if (hostEl && document.documentElement.contains(hostEl)) return;
+    if (treeUI) {
+      treeUI.destroy();
+      treeUI = null;
+    }
     if (panelResizeObserver) {
       panelResizeObserver.disconnect();
       panelResizeObserver = null;
@@ -665,7 +683,7 @@
     });
     applyBadgeTheme(btn);
     btn.addEventListener("mouseenter", () => {
-      if (badgeHideTimer) clearTimeout(badgeHideTimer);
+      clearBadgeTimers();
     });
     btn.addEventListener("mouseleave", () => scheduleHideBadge());
     btn.addEventListener("click", async (e) => {
@@ -674,6 +692,7 @@
       if (!hoveredImg) return;
       const payload = extractSingleImagePayload(hoveredImg);
       if (!payload) return;
+      clearBadgeTimers();
       btn.textContent = "采集中...";
       try {
         const res = await api.sendMessage({ type: "MIAOPIC_CAPTURE_IMAGE", payload });
@@ -693,7 +712,11 @@
         btn.style.color = "#FFFFFF";
         showToast((err && err.message) || "采集失败", "error");
       }
-      setTimeout(() => scheduleHideBadge(), 1300);
+      if (badgeResetTimer) clearTimeout(badgeResetTimer);
+      badgeResetTimer = setTimeout(() => {
+        badgeResetTimer = null;
+        scheduleHideBadge();
+      }, 1300);
     });
     document.documentElement.appendChild(btn);
     badgeBtn = btn;
@@ -703,6 +726,7 @@
   function scheduleHideBadge() {
     if (badgeHideTimer) clearTimeout(badgeHideTimer);
     badgeHideTimer = setTimeout(() => {
+      badgeHideTimer = null;
       if (badgeBtn) badgeBtn.style.display = "none";
     }, 240);
   }
@@ -717,7 +741,7 @@
         if (rect.width < MIN_BADGE_EDGE || rect.height < MIN_BADGE_EDGE) return;
         hoveredImg = t;
         const btn = ensureHoverBadge();
-        if (badgeHideTimer) clearTimeout(badgeHideTimer);
+        clearBadgeTimers();
         btn.textContent = "存入 MiaoPic";
         applyBadgeTheme(btn);
         btn.style.left = Math.max(8, Math.round(rect.left + 10)) + "px";
@@ -731,6 +755,7 @@
   document.addEventListener(
     "mouseout",
     (e) => {
+      if (!settings.hoverBadgeEnabled || !badgeBtn) return;
       if (e.target && e.target.tagName === "IMG") scheduleHideBadge();
     },
     true

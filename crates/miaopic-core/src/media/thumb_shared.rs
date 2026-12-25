@@ -4,7 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use rusqlite::params;
@@ -217,9 +218,10 @@ impl Drop for ActiveGuard<'_> {
     }
 }
 
-/// NAS 预热目录分片缓存：先一次列举 `sync_dir/thumbs` 确定存在的桶目录，再按需缓存每个 `(bucket, shard_d1)` 的目录列表，
-/// 将 1 万张未缓存素材的 5 万次串行 SMB `CreateFile` 探测压缩到最多几百次 `QUERY_DIRECTORY`（空目录仅 1 次）。
-type ShardCache<K> = Mutex<HashMap<K, Option<HashSet<String>>>>;
+/// NAS 预热目录分片缓存（单飞 `OnceLock` 去重）：先一次列举 `sync_dir/thumbs` 确定存在的桶目录，
+/// 再按需缓存每个 `(bucket, shard_d1)` 的目录列表，并发工作线程命中同一未缓存分片时仅发起 1 次 SMB `read_dir`。
+type ShardEntry = Arc<OnceLock<Option<HashSet<String>>>>;
+type ShardCache<K> = Mutex<HashMap<K, ShardEntry>>;
 
 struct SharedDirCatalog {
     shared_cache: CacheStore,
@@ -286,26 +288,22 @@ impl SharedDirCatalog {
 
     fn has_in_bucket_shard(&self, bucket: u32, d1: &str, filename: &str) -> bool {
         let key = (bucket, d1.to_string());
-        if let Some(cached) = self.bucket_shards.lock().get(&key) {
-            return cached.as_ref().is_some_and(|s| s.contains(filename));
-        }
-        let dir = self.thumbs_dir.join(bucket.to_string()).join(d1);
-        let listed = Self::list_webp_names(&dir);
-        let hit = listed.as_ref().is_some_and(|s| s.contains(filename));
-        self.bucket_shards.lock().insert(key, listed);
-        hit
+        let entry = Arc::clone(self.bucket_shards.lock().entry(key).or_default());
+        let listed = entry.get_or_init(|| {
+            let dir = self.thumbs_dir.join(bucket.to_string()).join(d1);
+            Self::list_webp_names(&dir)
+        });
+        listed.as_ref().is_some_and(|s| s.contains(filename))
     }
 
     fn has_in_legacy_shard(&self, d1: &str, d2: &str, filename: &str) -> bool {
         let key = (d1.to_string(), d2.to_string());
-        if let Some(cached) = self.legacy_shards.lock().get(&key) {
-            return cached.as_ref().is_some_and(|s| s.contains(filename));
-        }
-        let dir = self.thumbs_dir.join(d1).join(d2);
-        let listed = Self::list_webp_names(&dir);
-        let hit = listed.as_ref().is_some_and(|s| s.contains(filename));
-        self.legacy_shards.lock().insert(key, listed);
-        hit
+        let entry = Arc::clone(self.legacy_shards.lock().entry(key).or_default());
+        let listed = entry.get_or_init(|| {
+            let dir = self.thumbs_dir.join(d1).join(d2);
+            Self::list_webp_names(&dir)
+        });
+        listed.as_ref().is_some_and(|s| s.contains(filename))
     }
 
     /// 零盲探 SMB：仅在分片目录索引确认目标 `.webp` 存在时才发起单次文件读取。
@@ -344,6 +342,7 @@ pub(crate) fn spawn_nas_prewarm(
     clear_fence: Arc<ClearFence>,
     disk_quota_mb: u64,
     display_tier: DisplayTier,
+    should_yield: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_clone = Arc::clone(&cancel);
@@ -367,6 +366,7 @@ pub(crate) fn spawn_nas_prewarm(
                 display_tier,
                 generation,
                 &cancel_clone,
+                &*should_yield,
             );
         })
         .unwrap_or_else(|_| {
@@ -390,6 +390,7 @@ fn run_nas_prewarm(
     display_tier: DisplayTier,
     generation: u64,
     cancel: &AtomicBool,
+    should_yield: &(dyn Fn() -> bool + Sync),
 ) {
     let _guard = ActiveGuard { counters, generation };
     if cancel.load(Ordering::Relaxed) || !sync_dir.is_dir() || !db_path.is_file() {
@@ -414,7 +415,12 @@ fn run_nas_prewarm(
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
             scope.spawn(|| loop {
-                if cancel.load(Ordering::Relaxed) || index.disk_stats().total_bytes >= prewarm_budget_bytes {
+                while !cancel.load(Ordering::Relaxed) && should_yield() {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                if cancel.load(Ordering::Relaxed)
+                    || index.disk_stats().total_bytes >= prewarm_budget_bytes
+                {
                     break;
                 }
                 let idx = cursor.fetch_add(1, Ordering::Relaxed);
@@ -501,4 +507,37 @@ fn load_prewarm_candidates(db_path: &Path) -> Vec<PrewarmCandidate> {
 
 fn is_valid_hash(hash: &str) -> bool {
     hash.len() >= 8 && hash.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shard_cache_single_flight_deduplicates_concurrent_scans() {
+        let cache: ShardCache<(u32, String)> = Mutex::new(HashMap::new());
+        let scan_calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let c = &cache;
+                let calls = Arc::clone(&scan_calls);
+                let b = Arc::clone(&barrier);
+                s.spawn(move || {
+                    b.wait();
+                    let entry = Arc::clone(c.lock().entry((768, "ab".to_string())).or_default());
+                    let listed = entry.get_or_init(|| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(20));
+                        let mut set = HashSet::new();
+                        set.insert("ab123456.webp".to_string());
+                        Some(set)
+                    });
+                    assert!(listed.as_ref().is_some_and(|set| set.contains("ab123456.webp")));
+                });
+            }
+        });
+        assert_eq!(scan_calls.load(Ordering::SeqCst), 1, "并发探测同一分片仅应执行一次目录扫描");
+    }
 }

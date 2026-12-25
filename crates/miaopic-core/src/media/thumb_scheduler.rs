@@ -60,6 +60,8 @@ struct QueueInner {
     high: Vec<QueuedJob>,
     medium: VecDeque<QueuedJob>,
     low: VecDeque<QueuedJob>,
+    /// 超限淘汰或已取消待派发给工作线程执行回调的任务队列（绝不在提交线程或持锁状态下同步回调，杜绝重入死锁）。
+    cancelled_drain: VecDeque<QueuedJob>,
     tokens: HashMap<u64, TokenEntry>,
     live_high: usize,
     live_medium: usize,
@@ -107,9 +109,10 @@ impl QueueInner {
         }
     }
 
-    /// 回收队列中已取消或超限淘汰的任务，返回待在锁外轻量通知取消回调的列表（保证 C++ 侧回调上下文零泄漏）。
-    fn prune_queue_for(&mut self, priority: ThumbPriority, drained: &mut Vec<QueuedJob>) {
+    /// 回收队列中已取消或超限淘汰的任务，转入 `cancelled_drain` 由工作线程在锁外异步通知取消回调（杜绝提交线程重入死锁）。
+    fn prune_queue_for(&mut self, priority: ThumbPriority) -> bool {
         let take_cancelled = |j: &QueuedJob| j.cancel.load(Ordering::Relaxed);
+        let before = self.cancelled_drain.len();
         match priority {
             ThumbPriority::High => {
                 if self.high.len() >= MAX_HIGH_QUEUE {
@@ -118,7 +121,7 @@ impl QueueInner {
                     for j in old_high {
                         if take_cancelled(&j) {
                             self.remove_token(j.id);
-                            drained.push(j);
+                            self.cancelled_drain.push_back(j);
                         } else {
                             kept.push(j);
                         }
@@ -129,7 +132,7 @@ impl QueueInner {
                         for evicted in kept.drain(..excess) {
                             evicted.cancel.store(true, Ordering::Release);
                             self.remove_token(evicted.id);
-                            drained.push(evicted);
+                            self.cancelled_drain.push_back(evicted);
                         }
                     }
                     self.high = kept;
@@ -141,7 +144,7 @@ impl QueueInner {
                     while let Some(j) = self.medium.pop_front() {
                         if take_cancelled(&j) {
                             self.remove_token(j.id);
-                            drained.push(j);
+                            self.cancelled_drain.push_back(j);
                         } else {
                             kept.push_back(j);
                         }
@@ -150,7 +153,7 @@ impl QueueInner {
                         if let Some(evicted) = kept.pop_front() {
                             evicted.cancel.store(true, Ordering::Release);
                             self.remove_token(evicted.id);
-                            drained.push(evicted);
+                            self.cancelled_drain.push_back(evicted);
                         }
                     }
                     self.medium = kept;
@@ -162,7 +165,7 @@ impl QueueInner {
                     while let Some(j) = self.low.pop_front() {
                         if take_cancelled(&j) {
                             self.remove_token(j.id);
-                            drained.push(j);
+                            self.cancelled_drain.push_back(j);
                         } else {
                             kept.push_back(j);
                         }
@@ -171,13 +174,14 @@ impl QueueInner {
                         if let Some(evicted) = kept.pop_front() {
                             evicted.cancel.store(true, Ordering::Release);
                             self.remove_token(evicted.id);
-                            drained.push(evicted);
+                            self.cancelled_drain.push_back(evicted);
                         }
                     }
                     self.low = kept;
                 }
             }
         }
+        self.cancelled_drain.len() > before
     }
 }
 
@@ -215,6 +219,7 @@ impl ThumbScheduler {
                 high: Vec::with_capacity(64),
                 medium: VecDeque::with_capacity(64),
                 low: VecDeque::with_capacity(64),
+                cancelled_drain: VecDeque::new(),
                 tokens: HashMap::with_capacity(128),
                 live_high: 0,
                 live_medium: 0,
@@ -267,16 +272,15 @@ impl ThumbScheduler {
             priority,
             run: Box::new(f),
         };
-        let mut drained = Vec::new();
         {
             let mut inner = self.shared.inner.lock();
             if inner.shutdown {
                 cancel.store(true, Ordering::Relaxed);
                 drop(inner);
-                (job.run)(id, &cancel);
+                finish_cancelled_jobs(vec![job]);
                 return id;
             }
-            inner.prune_queue_for(priority, &mut drained);
+            let pruned = inner.prune_queue_for(priority);
             inner.tokens.insert(
                 id,
                 TokenEntry { cancel, priority, queued: true, live_counted: true },
@@ -287,10 +291,11 @@ impl ThumbScheduler {
                 ThumbPriority::Medium => inner.medium.push_back(job),
                 ThumbPriority::Low => inner.low.push_back(job),
             }
-            self.shared.cv.notify_one();
-        }
-        if !drained.is_empty() {
-            finish_cancelled_jobs(drained);
+            if pruned {
+                self.shared.cv.notify_all();
+            } else {
+                self.shared.cv.notify_one();
+            }
         }
         id
     }
@@ -377,6 +382,9 @@ fn worker_loop(shared: Arc<SharedScheduler>) {
         let job = {
             let mut inner = shared.inner.lock();
             loop {
+                while let Some(c) = inner.cancelled_drain.pop_front() {
+                    cancelled_batch.push(c);
+                }
                 if let Some(j) = pop_next_job(&mut inner, &mut cancelled_batch) {
                     break Some(j);
                 }
@@ -395,6 +403,7 @@ fn worker_loop(shared: Arc<SharedScheduler>) {
                 let is_done = {
                     let inner = shared.inner.lock();
                     inner.shutdown
+                        && inner.cancelled_drain.is_empty()
                         && inner.high.is_empty()
                         && inner.medium.is_empty()
                         && inner.low.is_empty()
@@ -430,6 +439,9 @@ fn worker_loop(shared: Arc<SharedScheduler>) {
         }
         if inner.low.is_empty() && inner.low.capacity() > 512 {
             inner.low.shrink_to(64);
+        }
+        if inner.cancelled_drain.is_empty() && inner.cancelled_drain.capacity() > 512 {
+            inner.cancelled_drain.shrink_to(64);
         }
     }
 }
@@ -566,6 +578,76 @@ mod tests {
         }
         assert_eq!(sched.stats().pending_high, 0);
         assert!(!sched.has_foreground_work());
+        sched.shutdown();
+    }
+
+    #[test]
+    fn evicted_job_callback_runs_off_submitter_thread_without_reentrant_deadlock() {
+        let sched = ThumbScheduler::new(2);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered = Arc::new(AtomicUsize::new(0));
+        for _ in 0..2 {
+            let g = Arc::clone(&gate);
+            let e = Arc::clone(&entered);
+            sched.submit(ThumbPriority::High, move |_, _| {
+                e.fetch_add(1, Ordering::Release);
+                let mut open = g.0.lock();
+                while !*open {
+                    g.1.wait(&mut open);
+                }
+            });
+        }
+        let enter_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while entered.load(Ordering::Acquire) < 2 && std::time::Instant::now() < enter_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(entered.load(Ordering::Acquire), 2);
+
+        // 模拟调用方（如 Qt/ThumbEngine）持有外部互斥锁期间提交超过 MAX_HIGH_QUEUE 的任务；
+        // 被淘汰任务的回调同样获取该外部锁，若在提交线程同步触发则会立刻自锁死锁。
+        let caller_mu = Arc::new(Mutex::new(()));
+        let evicted_hits = Arc::new(AtomicUsize::new(0));
+        let normal_hits = Arc::new(AtomicUsize::new(0));
+        let submitter_tid = std::thread::current().id();
+        let ran_on_submitter = Arc::new(AtomicBool::new(false));
+        let total = MAX_HIGH_QUEUE + 8;
+        {
+            let _caller_guard = caller_mu.lock();
+            for _ in 0..total {
+                let mu = Arc::clone(&caller_mu);
+                let ev = Arc::clone(&evicted_hits);
+                let norm = Arc::clone(&normal_hits);
+                let on_sub = Arc::clone(&ran_on_submitter);
+                sched.submit(ThumbPriority::High, move |_, cancel| {
+                    if std::thread::current().id() == submitter_tid {
+                        on_sub.store(true, Ordering::SeqCst);
+                    }
+                    let _g = mu.lock();
+                    if cancel.load(Ordering::Relaxed) {
+                        ev.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        norm.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        }
+        assert!(
+            !ran_on_submitter.load(Ordering::SeqCst),
+            "超限淘汰回调绝不得在 submitter 线程上同步重入执行"
+        );
+        {
+            let mut open = gate.0.lock();
+            *open = true;
+            gate.1.notify_all();
+        }
+        let done_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while evicted_hits.load(Ordering::SeqCst) + normal_hits.load(Ordering::SeqCst) < total
+            && std::time::Instant::now() < done_deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(evicted_hits.load(Ordering::SeqCst), 8);
+        assert_eq!(normal_hits.load(Ordering::SeqCst), MAX_HIGH_QUEUE);
         sched.shutdown();
     }
 }

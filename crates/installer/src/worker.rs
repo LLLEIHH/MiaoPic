@@ -6,7 +6,10 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-use crate::archive::{extract_payload, uninstall_by_manifest, verify_payload_crc, ArchiveTrailer};
+use crate::archive::{
+    extract_payload, uninstall_by_manifest, validate_uninstall_dir, verify_payload_crc,
+    ArchiveTrailer,
+};
 use crate::state::{InstallStep, APP_VERSION};
 use crate::win_sys::{
     create_shortcuts, delete_uninstall_registry, remove_shortcuts, write_uninstall_registry,
@@ -78,6 +81,10 @@ pub fn spawn_install_worker(
 pub fn spawn_uninstall_worker(dir: PathBuf) -> (Receiver<WorkerEvent>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
     let handle = thread::spawn(move || {
+        if let Err(msg) = validate_uninstall_dir(&dir) {
+            let _ = tx.send(WorkerEvent::Failed(msg));
+            return;
+        }
         let _ = tx.send(WorkerEvent::Step(
             InstallStep::Extract,
             0.35,

@@ -228,7 +228,13 @@ void BoardController::syncSelectionToModel() {
 void BoardController::closeBoard() {
     ++m_loadSeq;
     ++m_copySeq;
-    if (m_boardOpen) flushDirtyPatchSync();
+    if (m_boardOpen) {
+        flushDirtyPatchSync();
+        if (!m_dirty.isEmpty()) {
+            qWarning("BoardController::closeBoard: closing board %s with unsaved dirty changes",
+                     qPrintable(m_boardId));
+        }
+    }
     m_dirtyFlushTimer.stop();
     m_patchPending = false;
     m_boardOpen = false;

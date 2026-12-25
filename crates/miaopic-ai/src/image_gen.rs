@@ -4,11 +4,12 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -91,16 +92,22 @@ where
     if req.prompt.trim().is_empty() && req.provider != "comfyui" {
         return Err(MiaoError::InvalidArgs("请输入生图提示词".into()));
     }
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(MiaoError::Cancelled("AI 生图任务已被用户中止".into()));
+    }
 
     let (raw_images, engine_label, model_label, wf_id_used) = if req.provider == "comfyui" {
-        run_via_comfyui(store, db_path, req, cancel_flag, &mut on_progress)?
+        run_via_comfyui(store, db_path, req, Arc::clone(&cancel_flag), &mut on_progress)?
     } else {
-        run_via_cloud(store, db_path, req, &mut on_progress)?
+        run_via_cloud(store, db_path, req, &cancel_flag, &mut on_progress)?
     };
 
     on_progress("正在将生成图安全入库并记录衍生血缘...");
     let mut generated_ids = Vec::new();
     for (idx, bytes) in raw_images.into_iter().enumerate() {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(MiaoError::Cancelled("AI 生图任务已被用户中止".into()));
+        }
         let aid = import_generated_image_bytes(
             db_path,
             &bytes,
@@ -117,6 +124,9 @@ where
     let mut placed_node_ids = Vec::new();
     let mut board_batch_id = None;
     if let Some(bid) = req.place_on_board_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(MiaoError::Cancelled("AI 生图任务已被用户中止".into()));
+        }
         on_progress("正在将生成图自动落位到白板画布...");
         let (nids, bid_batch) = place_generated_on_board(
             db_path,
@@ -165,6 +175,9 @@ where
     // 上传参考图至 ComfyUI
     let mut uploaded_map = HashMap::new();
     for (idx, ref_id) in req.reference_asset_ids.iter().enumerate() {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(MiaoError::Cancelled("ComfyUI 生图任务已被用户中止".into()));
+        }
         let Some(det) = pool::with_ro(db_path, |db| asset_detail::asset_detail(db.conn(), ref_id))? else {
             continue;
         };
@@ -185,6 +198,9 @@ where
 
     // 若携带按角色命名的多图槽位（来自 ReferencePack），同步映射到 ComfyUI 模板对应参数键
     for (role_key, ref_id) in &req.reference_roles {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(MiaoError::Cancelled("ComfyUI 生图任务已被用户中止".into()));
+        }
         let Some(det) = pool::with_ro(db_path, |db| asset_detail::asset_detail(db.conn(), ref_id))? else {
             continue;
         };
@@ -230,11 +246,15 @@ fn run_via_cloud<F>(
     store: &AiConfigStore,
     db_path: &Path,
     req: &ImageGenRequest,
+    cancel_flag: &AtomicBool,
     on_progress: &mut F,
 ) -> MiaoResult<(Vec<Vec<u8>>, String, String, String)>
 where
     F: FnMut(&str),
 {
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(MiaoError::Cancelled("云端生图任务已被用户中止".into()));
+    }
     let (provider, api_key, model, max_edge) = resolve_slot(store, "imageGen")
         .or_else(|_| resolve_slot(store, "vlm"))?;
     let base = normalized_base_url(&provider)?;
@@ -243,6 +263,9 @@ where
 
     match provider.protocol {
         AiProtocol::OpenaiCompatible => {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err(MiaoError::Cancelled("云端生图任务已被用户中止".into()));
+            }
             let payload = json!({
                 "model": model,
                 "prompt": req.prompt,
@@ -257,6 +280,9 @@ where
                 120_000,
                 "云端生图",
             )?;
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err(MiaoError::Cancelled("云端生图任务已被用户中止".into()));
+            }
             let mut out = Vec::new();
             if let Some(arr) = v.get("data").and_then(Value::as_array) {
                 for item in arr {
@@ -275,6 +301,9 @@ where
         AiProtocol::Gemini => {
             let mut parts = vec![json!({ "text": req.prompt })];
             for ref_id in req.reference_asset_ids.iter().take(2) {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return Err(MiaoError::Cancelled("云端生图任务已被用户中止".into()));
+                }
                 if let Some(det) = pool::with_ro(db_path, |db| asset_detail::asset_detail(db.conn(), ref_id))? {
                     if let Ok((_, decoded)) = decode::decode_file(Path::new(&det.abs_path)) {
                         let (tw, th) = miaopic_core::media::resize::fit_dimensions(decoded.width, decoded.height, max_edge);
@@ -290,6 +319,9 @@ where
                     }
                 }
             }
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err(MiaoError::Cancelled("云端生图任务已被用户中止".into()));
+            }
             let payload = json!({
                 "contents": [{ "role": "user", "parts": parts }],
                 "generationConfig": { "responseModalities": ["IMAGE", "TEXT"] }
@@ -301,6 +333,9 @@ where
                 120_000,
                 "Gemini 生图",
             )?;
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err(MiaoError::Cancelled("云端生图任务已被用户中止".into()));
+            }
             let mut out = Vec::new();
             if let Some(parts_arr) = v.pointer("/candidates/0/content/parts").and_then(Value::as_array) {
                 for p in parts_arr {
@@ -320,6 +355,36 @@ where
             "协议 {:?} 不支持云端生图，请配置 OpenAI 兼容、Gemini 或 ComfyUI 槽位",
             other
         ))),
+    }
+}
+
+fn with_conn_savepoint<T>(
+    conn: &mut rusqlite::Connection,
+    name: &str,
+    f: impl FnOnce(&mut rusqlite::Connection) -> MiaoResult<T>,
+) -> MiaoResult<T> {
+    conn.execute_batch(&format!("SAVEPOINT {name};"))?;
+    let res = {
+        let reborrowed: &mut rusqlite::Connection = conn;
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || f(reborrowed)))
+    };
+    match res {
+        Ok(Ok(val)) => {
+            conn.execute_batch(&format!("RELEASE SAVEPOINT {name};"))?;
+            Ok(val)
+        }
+        Ok(Err(err)) => {
+            let _ = conn.execute_batch(&format!(
+                "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"
+            ));
+            Err(err)
+        }
+        Err(payload) => {
+            let _ = conn.execute_batch(&format!(
+                "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"
+            ));
+            std::panic::resume_unwind(payload);
+        }
     }
 }
 
@@ -360,91 +425,113 @@ fn import_generated_image_bytes(
     write_part_atomic(&abs_path, bytes)?;
 
     let hash = blake3::hash(bytes).to_hex().to_string();
-    let (_fmt, decoded) = decode::decode_file(&abs_path)?;
+    let (_fmt, decoded) = match decode::decode_file(&abs_path) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = fs::remove_file(&abs_path);
+            return Err(e);
+        }
+    };
     let w = i64::from(decoded.width);
     let h = i64::from(decoded.height);
     let ratio = if h > 0 { (w as f64) / (h as f64) } else { 1.0 };
     let colors = palette::extract(&decoded);
     let now = now_ms();
 
-    pool::with_rw(db_path, |db| {
-        db.conn().execute(
-            "INSERT INTO assets
-                (id, root_id, rel_path, file_name, ext, file_size, file_hash,
-                 natural_width, natural_height, aspect_ratio, color_mode, bit_depth,
-                 rating, note, source_url, is_offline, is_trashed, mtime_ms, imported_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'RGB', 8, 0, ?11, '', 0, 0, ?12, ?12, ?12)",
-            rusqlite::params![
-                asset_id,
-                root_id,
-                rel_path,
-                file_name,
-                ext,
-                bytes.len() as i64,
-                hash,
-                w,
-                h,
-                ratio,
-                format!("[AI 生成] {}", req.prompt.trim()),
-                now
-            ],
-        )?;
+    let db_res = pool::with_rw(db_path, |db| {
+        with_conn_savepoint(db.conn_mut(), "sp_import_generated", |conn| {
+            conn.execute(
+                "INSERT INTO assets
+                    (id, root_id, rel_path, file_name, ext, file_size, file_hash,
+                     natural_width, natural_height, aspect_ratio, color_mode, bit_depth,
+                     rating, note, source_url, is_offline, is_trashed, mtime_ms, imported_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'RGB', 8, 0, ?11, '', 0, 0, ?12, ?12, ?12)",
+                rusqlite::params![
+                    asset_id,
+                    root_id,
+                    rel_path,
+                    file_name,
+                    ext,
+                    bytes.len() as i64,
+                    hash,
+                    w,
+                    h,
+                    ratio,
+                    format!("[AI 生成] {}", req.prompt.trim()),
+                    now
+                ],
+            )?;
 
-        for (rank, c) in colors.iter().enumerate() {
-            let _ = db.conn().execute(
-                "INSERT OR REPLACE INTO asset_colors (asset_id, rank, hex, lab_l, lab_a, lab_b, ratio)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                rusqlite::params![asset_id, rank as i64, c.hex, c.lab_l, c.lab_a, c.lab_b, c.ratio],
-            );
-        }
+            for (rank, c) in colors.iter().enumerate() {
+                conn.execute(
+                    "INSERT OR REPLACE INTO asset_colors (asset_id, rank, hex, lab_l, lab_a, lab_b, ratio)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    rusqlite::params![asset_id, rank as i64, c.hex, c.lab_l, c.lab_a, c.lab_b, c.ratio],
+                )?;
+            }
 
-        if let Some(fid) = req.folder_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let _ = db.conn().execute(
-                "INSERT OR IGNORE INTO asset_folders (asset_id, folder_id, added_at) VALUES (?1, ?2, ?3)",
-                rusqlite::params![asset_id, fid, now],
-            );
-        }
+            if let Some(fid) = req.folder_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                conn.execute(
+                    "INSERT OR IGNORE INTO asset_folders (asset_id, folder_id, added_at)
+                     SELECT ?1, id, ?3 FROM folders WHERE id = ?2",
+                    rusqlite::params![asset_id, fid, now],
+                )?;
+            }
 
-        let _ = fts::refresh_for_assets(db.conn(), std::slice::from_ref(&asset_id));
+            // 写入扩展元数据（可在检查器展示并支持 Omni-Bar 检索）
+            let mut entries = vec![
+                PluginMetaUpsert { meta_key: "ai.engine".into(), meta_value: engine_label.into(), num_value: None },
+                PluginMetaUpsert { meta_key: "ai.model".into(), meta_value: model_label.into(), num_value: None },
+            ];
+            if !req.prompt.trim().is_empty() {
+                entries.push(PluginMetaUpsert {
+                    meta_key: "ai.prompt".into(),
+                    meta_value: req.prompt.trim().into(),
+                    num_value: None,
+                });
+            }
+            if let Some(neg) = req.negative_prompt.as_deref().filter(|s| !s.trim().is_empty()) {
+                entries.push(PluginMetaUpsert {
+                    meta_key: "ai.negative_prompt".into(),
+                    meta_value: neg.trim().into(),
+                    num_value: None,
+                });
+            }
+            plugin_store::meta_set_batch(conn, "miaopic.ai", &asset_id, &entries)?;
 
-        // 写入扩展元数据（可在检查器展示并支持 Omni-Bar 检索）
-        let mut entries = vec![
-            PluginMetaUpsert { meta_key: "ai.engine".into(), meta_value: engine_label.into(), num_value: None },
-            PluginMetaUpsert { meta_key: "ai.model".into(), meta_value: model_label.into(), num_value: None },
-        ];
-        if !req.prompt.trim().is_empty() {
-            entries.push(PluginMetaUpsert {
-                meta_key: "ai.prompt".into(),
-                meta_value: req.prompt.trim().into(),
-                num_value: None,
-            });
-        }
-        if let Some(neg) = req.negative_prompt.as_deref().filter(|s| !s.trim().is_empty()) {
-            entries.push(PluginMetaUpsert {
-                meta_key: "ai.negative_prompt".into(),
-                meta_value: neg.trim().into(),
-                num_value: None,
-            });
-        }
-        let _ = plugin_store::meta_set_batch(db.conn_mut(), "miaopic.ai", &asset_id, &entries);
+            fts::refresh_for_assets(conn, std::slice::from_ref(&asset_id))?;
 
-        // 写入衍生血缘关系（N:M 支持多参考图）
-        let params_val = serde_json::to_value(&req.params).unwrap_or_else(|_| json!({}));
-        for parent_id in &req.reference_asset_ids {
-            let _ = lineage::upsert_lineage(
-                db.conn(),
-                &asset_id,
-                parent_id,
-                &req.relation_type,
-                engine_label,
-                model_label,
-                workflow_id,
-                req.prompt.trim(),
-                &params_val,
-            );
-        }
-        Ok(())
-    })?;
+            // 写入衍生血缘关系（N:M 支持多参考图；若参考图在生成期间被删除则安全跳过）
+            let params_val = serde_json::to_value(&req.params).unwrap_or_else(|_| json!({}));
+            for parent_id in &req.reference_asset_ids {
+                if parent_id == &asset_id {
+                    continue;
+                }
+                let parent_exists: Option<i64> = conn
+                    .query_row("SELECT 1 FROM assets WHERE id = ?1", [parent_id], |r| r.get(0))
+                    .optional()?;
+                if parent_exists.is_some() {
+                    lineage::upsert_lineage(
+                        conn,
+                        &asset_id,
+                        parent_id,
+                        &req.relation_type,
+                        engine_label,
+                        model_label,
+                        workflow_id,
+                        req.prompt.trim(),
+                        &params_val,
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    });
+
+    if let Err(e) = db_res {
+        let _ = fs::remove_file(&abs_path);
+        return Err(e);
+    }
 
     Ok(asset_id)
 }
@@ -597,4 +684,69 @@ where
         relation_type: "reference_pack".into(),
     };
     run_image_generation(store, db_path, read_only, &req, cancel_flag, on_progress)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use miaopic_core::db::{migrate, Db, OpenMode};
+    use tempfile::TempDir;
+
+    #[test]
+    fn cloud_image_gen_returns_cancelled_when_cancel_flag_is_set() {
+        let tmp = TempDir::new().unwrap();
+        let store = AiConfigStore::in_dir(tmp.path());
+        let db_path = tmp.path().join("lib.db");
+        let req = ImageGenRequest {
+            provider: "cloud".into(),
+            workflow_id: None,
+            prompt: "minimalist chair".into(),
+            negative_prompt: None,
+            reference_asset_ids: vec![],
+            reference_roles: HashMap::new(),
+            params: HashMap::new(),
+            folder_id: None,
+            place_on_board_id: None,
+            anchor_node_id: None,
+            relation_type: "txt2img".into(),
+        };
+        let cancel = Arc::new(AtomicBool::new(true));
+        let err = run_via_cloud(&store, &db_path, &req, &cancel, &mut |_| {}).unwrap_err();
+        assert!(matches!(err, MiaoError::Cancelled(_)), "取消应返回 MiaoError::Cancelled，实际: {err:?}");
+    }
+
+    #[test]
+    fn with_conn_savepoint_rolls_back_all_writes_on_error() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("atomic.db");
+        let mut db = Db::open(&db_path, OpenMode::ReadWrite).unwrap();
+        migrate(db.conn_mut()).unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO library_roots (id, name, root_path, mode, is_offline, created_at, updated_at)
+                 VALUES ('r1', '主库', ?1, 'managed', 0, 1, 1)",
+                [tmp.path().to_string_lossy().as_ref()],
+            )
+            .unwrap();
+
+        let err = with_conn_savepoint(db.conn_mut(), "sp_test_atomic", |conn| {
+            conn.execute(
+                "INSERT INTO assets
+                    (id, root_id, rel_path, file_name, ext, file_size, file_hash,
+                     natural_width, natural_height, aspect_ratio, color_mode, bit_depth,
+                     rating, note, source_url, is_offline, is_trashed, mtime_ms, imported_at, updated_at)
+                 VALUES ('a_roll', 'r1', 'a.png', 'a.png', 'png', 10, 'h', 4, 4, 1.0, 'RGB', 8, 0, '', '', 0, 0, 1, 1, 1)",
+                [],
+            )?;
+            Err::<(), MiaoError>(MiaoError::Unknown("simulated failure".into()))
+        })
+        .unwrap_err();
+        assert!(matches!(err, MiaoError::Unknown(_)));
+
+        let count: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM assets WHERE id = 'a_roll'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "事务内后续步骤失败时，已插入的 assets 行必须原子回滚");
+    }
 }

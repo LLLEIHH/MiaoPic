@@ -14,6 +14,24 @@ use miaopic_core::error::{MiaoError, MiaoResult};
 
 use crate::http::{send_request, HttpRequest};
 
+/// 清洗 multipart `filename` 参数，剔除双引号、路径分隔符、CRLF 与控制字符，防范头部注入。
+pub(crate) fn sanitize_multipart_filename(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '"' | '\\' | '/' | '\r' | '\n' | '\0') || ch.is_control() {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        "upload.png".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// 将 PNG 字节以 `multipart/form-data` 上传至 ComfyUI `/upload/image`，返回服务器登记的文件名。
 pub fn upload_image_multipart(
     base_url: &str,
@@ -22,12 +40,13 @@ pub fn upload_image_multipart(
 ) -> MiaoResult<String> {
     let base = base_url.trim().trim_end_matches('/');
     let boundary = format!("----MiaoPicBoundary{}", miaopic_core::db::ids::new_id());
+    let safe_filename = sanitize_multipart_filename(filename);
 
     let mut body = Vec::with_capacity(png_bytes.len() + 512);
     body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
     body.extend_from_slice(
         format!(
-            "Content-Disposition: form-data; name=\"image\"; filename=\"{filename}\"\r\n\
+            "Content-Disposition: form-data; name=\"image\"; filename=\"{safe_filename}\"\r\n\
              Content-Type: image/png\r\n\r\n"
         )
         .as_bytes(),
@@ -190,6 +209,8 @@ where
     let started = Instant::now();
     let max_wait = Duration::from_secs(180);
     let mut outputs_obj: Option<Value> = None;
+    const MAX_HISTORY_POLL_RETRIES: u32 = 3;
+    let mut consecutive_poll_errors = 0u32;
 
     while started.elapsed() < max_wait {
         if cancel_flag.load(Ordering::Relaxed) {
@@ -200,20 +221,33 @@ where
                 body: None,
                 timeout_ms: 5_000,
             });
-            return Err(MiaoError::InvalidArgs("ComfyUI 生图任务已被用户中止".into()));
+            return Err(MiaoError::Cancelled("ComfyUI 生图任务已被用户中止".into()));
         }
 
         on_progress(&format!(
             "ComfyUI 渲染中（已等待 {}s）...",
             started.elapsed().as_secs()
         ));
-        let hist = send_request(&HttpRequest {
+        let hist = match send_request(&HttpRequest {
             method: "GET".into(),
             url: format!("{base}/history/{prompt_id}"),
             headers: vec![("Accept".into(), "application/json".into())],
             body: None,
             timeout_ms: 10_000,
-        })?;
+        }) {
+            Ok(resp) => {
+                consecutive_poll_errors = 0;
+                resp
+            }
+            Err(e) => {
+                consecutive_poll_errors += 1;
+                if consecutive_poll_errors > MAX_HISTORY_POLL_RETRIES {
+                    return Err(e);
+                }
+                thread::sleep(Duration::from_millis(800));
+                continue;
+            }
+        };
         if (200..300).contains(&hist.status) {
             if let Ok(hv) = serde_json::from_slice::<Value>(&hist.body) {
                 if let Some(entry) = hv.get(&prompt_id) {
@@ -269,6 +303,9 @@ where
             }
             if let Some(arr) = node_out.get("images").and_then(Value::as_array) {
                 for img_meta in arr {
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        return Err(MiaoError::Cancelled("ComfyUI 生图任务已被用户中止".into()));
+                    }
                     let Some(fname) = img_meta.get("filename").and_then(Value::as_str) else {
                         continue;
                     };
@@ -339,5 +376,15 @@ mod tests {
         assert_eq!(patched["6"]["inputs"]["text"], "cyberpunk tea shop");
         assert_eq!(patched["10"]["inputs"]["image"], "ref_01.png");
         assert!(patched["3"]["inputs"]["seed"].as_i64().unwrap() >= 0);
+    }
+
+    #[test]
+    fn sanitize_multipart_filename_strips_quotes_crlf_and_paths() {
+        assert_eq!(
+            sanitize_multipart_filename("evil\"\r\nX-Injected: 1/..\\pic.png"),
+            "evil___X-Injected: 1_.._pic.png"
+        );
+        assert_eq!(sanitize_multipart_filename("   "), "upload.png");
+        assert_eq!(sanitize_multipart_filename("miaopic_ref_1.png"), "miaopic_ref_1.png");
     }
 }

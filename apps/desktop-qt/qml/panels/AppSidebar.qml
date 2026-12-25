@@ -269,6 +269,7 @@ Item {
                                 onHoverExited: if (quickNavWrap.hoveredIdx === navItem.index) quickNavLeaveTimer.restart()
                                 onTriggered: {
                                     AppShellController.activePage = "gallery"
+                                    LibraryController.beginFilterBatch()
                                     if (navItem.nid === "fiveStar") {
                                         LibraryController.selectSection("all")
                                         LibraryController.setMinRating(LibraryController.minRating >= 5 ? 0 : 5)
@@ -276,6 +277,7 @@ Item {
                                         LibraryController.setMinRating(0)
                                         LibraryController.selectSection(navItem.nid)
                                     }
+                                    LibraryController.endFilterBatch()
                                 }
                             }
                         }

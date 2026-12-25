@@ -128,7 +128,8 @@ private:
     void setRunning(bool value, const QString& pluginId = QString());
     void removeRunningRequest(uint64_t reqId);
     void cancelAllRunningActionsSilent();
-    void setImporting(bool value);
+    void adjustImportOps(int delta);
+    void adjustUninstallOps(int delta);
     void showToast(const QString& text, const QString& tone = QStringLiteral("info"));
     [[nodiscard]] QString currentDbPath() const;
     [[nodiscard]] QString pluginDataDirFor(const QString& pluginId) const;
@@ -172,6 +173,8 @@ private:
     QVector<QPair<uint64_t, QString>> m_runningRequests;
     bool m_running = false;
     QString m_runningPluginId;
+    int m_importOpCount = 0;
+    int m_uninstallOpCount = 0;
     bool m_importing = false;
     QString m_lastSummary;
 };

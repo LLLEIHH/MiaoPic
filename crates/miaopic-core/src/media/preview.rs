@@ -87,8 +87,8 @@ struct AsyncPreviewCacheJob {
     hash: String,
     width: u32,
     height: u32,
+    /// 始终为直通 Alpha（straight RGBA8），杜绝 8-bit 预乘→解预乘量化带状失真。
     rgba: Arc<[u8]>,
-    unpremultiply: bool,
 }
 
 struct AsyncPreviewQueue {
@@ -110,33 +110,6 @@ impl AsyncPreviewQueue {
         self.cv.notify_one();
         true
     }
-}
-
-fn unpremultiply_rgba_copy(premul: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; premul.len()];
-    for (src, dst) in premul.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
-        let a = src[3];
-        dst[3] = a;
-        match a {
-            0 => {
-                dst[0] = 0;
-                dst[1] = 0;
-                dst[2] = 0;
-            }
-            255 => {
-                dst[0] = src[0];
-                dst[1] = src[1];
-                dst[2] = src[2];
-            }
-            _ => {
-                let inv = 255.0 / f32::from(a);
-                dst[0] = (f32::from(src[0]) * inv).round().clamp(0.0, 255.0) as u8;
-                dst[1] = (f32::from(src[1]) * inv).round().clamp(0.0, 255.0) as u8;
-                dst[2] = (f32::from(src[2]) * inv).round().clamp(0.0, 255.0) as u8;
-            }
-        }
-    }
-    out
 }
 
 fn async_cache_queue() -> &'static Arc<AsyncPreviewQueue> {
@@ -166,12 +139,8 @@ fn async_cache_queue() -> &'static Arc<AsyncPreviewQueue> {
                     };
                     let Some(job) = job else { continue };
                     if !job.cache.contains(CacheKind::Preview, &job.hash) {
-                        let webp = if job.unpremultiply {
-                            let straight = unpremultiply_rgba_copy(&job.rgba);
-                            resize::encode_webp_rgba_with_config(&straight, job.width, job.height, CFG)
-                        } else {
-                            resize::encode_webp_rgba_with_config(&job.rgba, job.width, job.height, CFG)
-                        };
+                        let webp =
+                            resize::encode_webp_rgba_with_config(&job.rgba, job.width, job.height, CFG);
                         let _ = job.cache.write(CacheKind::Preview, &job.hash, &webp);
                     }
                 }
@@ -506,7 +475,8 @@ impl Router {
             && async_cache_queue().has_slot()
             && !self.cache().contains(CacheKind::Preview, &source_hash);
 
-        if shared_arc && want_async_write {
+        if shared_arc && want_async_write && !decoded.has_alpha {
+            // 不透明图（全部 A=255）直通与预乘逐字节一致，继续保持零拷贝 Arc<[u8]> 共享
             let (w, h, has_alpha) = (decoded.width, decoded.height, decoded.has_alpha);
             resize::premultiply_rgba_inplace(&mut decoded.rgba, w, h)?;
             let shared_rgba: Arc<[u8]> = Arc::from(decoded.rgba.into_boxed_slice());
@@ -516,7 +486,6 @@ impl Router {
                 width: w,
                 height: h,
                 rgba: Arc::clone(&shared_rgba),
-                unpremultiply: has_alpha,
             });
             return Ok(DirectResult::Shared(PreviewDirectSharedOutcome {
                 width: w,
@@ -535,6 +504,7 @@ impl Router {
         }
 
         if want_async_write {
+            // 含透明通道（或非共享路径）在预乘前投递直通 RGBA8 编码 WebP，避免 8-bit 预乘→解预乘量化色带
             let rgba_copy: Arc<[u8]> = Arc::from(decoded.rgba.clone().into_boxed_slice());
             let _ = async_cache_queue().try_push(AsyncPreviewCacheJob {
                 cache: self.cache().clone(),
@@ -542,7 +512,6 @@ impl Router {
                 width: decoded.width,
                 height: decoded.height,
                 rgba: rgba_copy,
-                unpremultiply: false,
             });
         }
         resize::premultiply_rgba_inplace(&mut decoded.rgba, decoded.width, decoded.height)?;

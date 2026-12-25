@@ -482,6 +482,20 @@ fn is_deferred_self_cleanup(rel: &str) -> bool {
     DEFERRED_SELF_CLEANUP_FILES.contains(&norm.as_str())
 }
 
+/// 校验目标目录是否为有效的 MiaoPic 安装目录（必须存在 `install-manifest.json` 或 `MiaoPic.exe`）。
+/// 静默卸载与 GUI `--uninstall` 共享此守卫，防止在任意目录触发卸载误清快捷方式或注册表。
+pub fn validate_uninstall_dir(install_dir: &Path) -> Result<(), String> {
+    if !install_dir.join(INSTALL_MANIFEST_NAME).is_file()
+        && !install_dir.join("MiaoPic.exe").is_file()
+    {
+        return Err(format!(
+            "目标目录不含安装清单或 MiaoPic.exe，已拒绝卸载以防误删或误清快捷方式/注册表: {}",
+            install_dir.display()
+        ));
+    }
+    Ok(())
+}
+
 /// 按 `install-manifest.json` 精准卸载已安装文件并仅移除变空的子目录（绝不盲目递归删除用户目录）。
 ///
 /// 若存在被占用（如 `MiaoPic.exe` 仍在运行）或无权删除的程序文件，返回包含文件清单的明确错误，绝不静默报成功。

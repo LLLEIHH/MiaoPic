@@ -655,7 +655,7 @@ impl ColorCore {
     }
 }
 
-fn is_standard_srgb_description(desc: &str) -> bool {
+pub(crate) fn is_standard_srgb_description(desc: &str) -> bool {
     let norm = desc.trim().to_ascii_lowercase();
     if norm.is_empty() {
         return false;

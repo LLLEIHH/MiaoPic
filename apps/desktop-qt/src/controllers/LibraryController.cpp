@@ -186,6 +186,10 @@ void LibraryController::openLibrary(const QString& dbPath, bool readOnly, bool f
                 return;
             }
             if (res.code == MiaoFfiErrorCode_Cancelled) {
+                if (m_libraryOpen && !m_readOnly) {
+                    resetIdleCheckpointTimer();
+                    startIndexedWatchers();
+                }
                 return;
             }
             if (!res.isOk()) {
@@ -977,6 +981,9 @@ void LibraryController::applyAppendedPage(std::shared_ptr<ParsedSnapshotData> pa
         } else if (m_snapshotTruncated && m_assets.size() < 200000) {
             m_pendingLocateAssetId = targetId;
             loadMoreAssets();
+        } else if (m_nav.section != QStringLiteral("all")) {
+            m_pendingLocateAssetId = targetId;
+            resetAllFilters();
         }
     }
 }

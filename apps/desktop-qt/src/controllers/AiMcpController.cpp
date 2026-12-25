@@ -732,6 +732,7 @@ void AiMcpController::handleRustEventOnGuiThread(const QString& eventType,
         }
         const QString boardId = obj.value(QStringLiteral("boardId")).toString();
         if (m_board && m_board->boardOpen() && !boardId.isEmpty() && m_board->boardId() == boardId) {
+            m_board->flushDirtyPatchSync();
             m_board->openBoard(boardId);
         }
         if (m_organize && !m_organize->activeDetailAssetId().isEmpty()) {

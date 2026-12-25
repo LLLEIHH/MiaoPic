@@ -368,22 +368,26 @@ MediaRegistry* MediaRegistry::globalInstance() noexcept {
 }
 
 void MediaRegistry::connectNotify(const QMetaMethod& signal) {
-    if (signal == stateChangedMetaMethod()) m_state->incrementStateListener();
+    if (m_state && signal == stateChangedMetaMethod()) {
+        m_state->incrementStateListener();
+    }
     QObject::connectNotify(signal);
 }
 
 void MediaRegistry::disconnectNotify(const QMetaMethod& signal) {
-    if (signal == stateChangedMetaMethod()) {
+    if (m_state && signal == stateChangedMetaMethod()) {
         m_state->decrementStateListener();
-    } else if (!signal.isValid()) {
+    } else if (m_state && !signal.isValid()) {
         auto state = m_state;
         QPointer<MediaRegistry> self(this);
-        if (QObject* app = QCoreApplication::instance(); app != nullptr) {
+        if (QObject* app = QCoreApplication::instance();
+            app != nullptr && !QCoreApplication::closingDown()) {
             QMetaObject::invokeMethod(
                 app,
                 [self, state]() {
-                    if (self && !self->isSignalConnected(stateChangedMetaMethod())) {
-                        state->resetStateListenerCount();
+                    if (self) {
+                        state->setStateListenerCount(
+                            self->receivers(SIGNAL(mediaStateChanged(QString,QString))));
                     }
                 },
                 Qt::QueuedConnection);

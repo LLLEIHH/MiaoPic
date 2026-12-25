@@ -338,7 +338,39 @@ pub(crate) fn invalidate_assets_all_engines(asset_ids: &[String]) {
 #[no_mangle]
 pub unsafe extern "C" fn miaopic_thumb_stats(cache_root: *const c_char) -> MiaoFfiResult {
     ffi_try(|| {
-        let engine = get_or_create_engine(&req_path(cache_root, "cache_root")?)?;
+        let root = req_path(cache_root, "cache_root")?;
+        let Some(engine) = get_existing_engine(&root) else {
+            let cfg = registry()
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .default_config
+                .clone();
+            return Ok(json_ok(&serde_json::json!({
+                "fileCount": 0u64,
+                "totalBytes": 0u64,
+                "diskQuotaMb": cfg.disk_quota_mb,
+                "memoryEntries": 0usize,
+                "memoryBytes": 0usize,
+                "memoryBudgetBytes": 0usize,
+                "workerCount": 0usize,
+                "pendingHigh": 0usize,
+                "pendingMedium": 0usize,
+                "pendingLow": 0usize,
+                "nasHydrated": 0u64,
+                "nasUploaded": 0u64,
+                "prewarmActive": false,
+                "prewarmDone": 0u64,
+                "prewarmTotal": 0u64,
+                "pregenActive": false,
+                "pregenPaused": false,
+                "pregenQuotaReached": false,
+                "pregenDone": 0u64,
+                "pregenGenerated": 0u64,
+                "pregenTotal": 0u64,
+                "tier": cfg.tier.as_str(),
+                "displayTier": cfg.display_tier.as_str(),
+            })));
+        };
         let st = engine.stats();
         Ok(json_ok(&serde_json::json!({
             "fileCount": st.disk.file_count,

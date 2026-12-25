@@ -283,8 +283,13 @@ void AnimatedImageItem::stepNext() {
 }
 
 void AnimatedImageItem::prepareForSwitch() {
+    const bool recoverErrorPlay = (m_status == QStringLiteral("error") && !m_playing);
     resetSession();
     releaseSceneGraphTextureAsync();
+    if (recoverErrorPlay) {
+        m_playing = true;
+        emit playbackChanged();
+    }
     m_status = QStringLiteral("idle");
     m_animated = false;
     m_currentFrame = 0;
@@ -325,7 +330,12 @@ void AnimatedImageItem::resetSession() {
 }
 
 void AnimatedImageItem::startProbeAndOpen() {
+    const bool recoverErrorPlay = (m_status == QStringLiteral("error") && !m_playing);
     resetSession();
+    if (recoverErrorPlay) {
+        m_playing = true;
+        emit playbackChanged();
+    }
     m_animated = false;
     m_currentFrame = 0;
     m_frameCount = 0;
@@ -454,10 +464,21 @@ void AnimatedImageItem::requestNextFrame(bool immediateDisplay) {
             if (QObject* app = QCoreApplication::instance()) {
                 QMetaObject::invokeMethod(
                     app,
-                    [self, seq, immediateDisplay, nextImg = std::move(nextImg), frameIdx, frameCount, delayMs]() mutable {
+                    [self, seq, cancelled, immediateDisplay, nextImg = std::move(nextImg), frameIdx, frameCount, delayMs]() mutable {
                         if (!self || seq != self->m_sessionSeq || !self->m_active) return;
                         self->m_decodeInFlight = false;
-                        if (nextImg.isNull()) return;
+                        if (cancelled) return;
+                        if (nextImg.isNull()) {
+                            // 帧解码失败或流异常中断：退出 playing 状态并进入 error，避免静默冻结而 UI 仍显示播放中
+                            self->m_frameTimer.stop();
+                            const bool wasPlaying = self->m_playing;
+                            self->m_playing = false;
+                            const bool statusChanged = (self->m_status != QStringLiteral("error"));
+                            self->m_status = QStringLiteral("error");
+                            if (wasPlaying) emit self->playbackChanged();
+                            if (statusChanged) emit self->stateChanged();
+                            return;
+                        }
                         if (immediateDisplay) {
                             self->commitDisplayFrame(std::move(nextImg), frameIdx, frameCount, delayMs);
                             if (self->m_playing) {

@@ -12,7 +12,8 @@ use crate::color_core::{self, ColorCore};
 use crate::error::{MiaoError, MiaoResult};
 
 use super::decode::{
-    for_each_jpeg_marker, validate_decode_dims, DecodedImage, MAX_DECODE_DIM,
+    for_each_jpeg_marker, scan_jpeg_headers_once, validate_decode_dims, DecodedImage,
+    MAX_DECODE_ALLOC_BYTES, MAX_DECODE_DIM,
 };
 
 /// 检测 JPEG 流中是否存在 Adobe APP14 标记（Photoshop 导出的 CMYK JPEG 采用反相油墨 `255 - ink`）。
@@ -38,6 +39,16 @@ pub(crate) fn decode_jpeg_cmyk_raw(
     known_app14: Option<bool>,
     max_dim: u32,
 ) -> MiaoResult<RawCmykJpeg> {
+    let max_pixels = (max_dim as usize).saturating_mul(max_dim as usize);
+    if scan_jpeg_headers_once(bytes).is_progressive_bomb_with_limits(
+        max_dim,
+        max_pixels,
+        MAX_DECODE_ALLOC_BYTES,
+    ) {
+        return Err(MiaoError::DecodeFailed(
+            "CMYK JPEG 渐进式扫描像素数超出安全上限，已拒绝解码".into(),
+        ));
+    }
     let target_cs = if is_ycck { ColorSpace::YCCK } else { ColorSpace::CMYK };
     let opts = DecoderOptions::default()
         .jpeg_set_out_colorspace(target_cs)

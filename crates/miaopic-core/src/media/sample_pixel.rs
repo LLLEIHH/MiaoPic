@@ -348,6 +348,11 @@ fn try_load_cmyk_jpeg_sample(
     mtime_ns: i128,
     file_len: u64,
 ) -> MiaoResult<Option<CachedSampleSource>> {
+    if decode::scan_jpeg_headers_once(bytes).is_progressive_bomb() {
+        return Err(MiaoError::DecodeFailed(
+            "CMYK JPEG 渐进式扫描像素数超出安全上限，已拒绝吸管采样".into(),
+        ));
+    }
     let mut probe = zune_jpeg::JpegDecoder::new(ZCursor::new(bytes));
     if probe.decode_headers().is_err() {
         return Ok(None);

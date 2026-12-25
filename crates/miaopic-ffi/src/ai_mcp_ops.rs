@@ -336,16 +336,24 @@ pub fn rotate_mcp_token_sync(config_dir: &Path) -> MiaoFfiResult {
     if let Some(mut old) = guard.take() {
         let old_port = old.port();
         old.stop();
-        if let Ok(new_srv) = McpHttpServerHandle::start(
+        match McpHttpServerHandle::start(
             old_port,
             fresh.clone(),
             Arc::clone(&MCP_STATE),
             Some(default_discovery_path()),
         ) {
-            running = true;
-            port = new_srv.port();
-            endpoint = new_srv.endpoint();
-            *guard = Some(new_srv);
+            Ok(new_srv) => {
+                running = true;
+                port = new_srv.port();
+                endpoint = new_srv.endpoint();
+                *guard = Some(new_srv);
+            }
+            Err(e) => {
+                return MiaoFfiResult::err(
+                    MiaoFfiErrorCode::from(&e),
+                    format!("MCP 令牌已轮换，但重启本地 MCP 服务失败: {e}"),
+                );
+            }
         }
     }
 

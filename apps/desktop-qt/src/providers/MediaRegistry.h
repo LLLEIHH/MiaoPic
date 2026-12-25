@@ -264,7 +264,9 @@ public:
         int cur = m_stateListenerCount.load(std::memory_order_relaxed);
         while (cur > 0 && !m_stateListenerCount.compare_exchange_weak(cur, cur - 1, std::memory_order_relaxed)) {}
     }
-    void resetStateListenerCount() noexcept { m_stateListenerCount.store(0, std::memory_order_relaxed); }
+    void setStateListenerCount(int count) noexcept {
+        m_stateListenerCount.store(count > 0 ? count : 0, std::memory_order_relaxed);
+    }
 
 private:
     template <typename Fn>

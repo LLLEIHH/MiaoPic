@@ -83,6 +83,10 @@ HdrViewportWindow::HdrViewportWindow(QWindow* parentWindow) : QWindow(parentWind
 #endif
     // 事件驱动 Headroom 刷新：仅在跨屏移动时查询一次 swapChain->hdrInfo()，绝不逐帧轮询
     connect(this, &QWindow::screenChanged, this, [this](QScreen*) { refreshSwapChainHdrInfo(); });
+    m_recoveryTimer.setSingleShot(true);
+    m_recoveryTimer.setInterval(150);
+    connect(&m_recoveryTimer, &QTimer::timeout, this,
+            &HdrViewportWindow::attemptDeviceLostRecovery);
 }
 
 void HdrViewportWindow::refreshSwapChainHdrInfo() {
@@ -94,7 +98,10 @@ void HdrViewportWindow::refreshSwapChainHdrInfo() {
     emit rhiHdrInfoDetected(m_scrgbActive, rhiMaxNits, info.sdrWhiteLevel);
 }
 
-HdrViewportWindow::~HdrViewportWindow() { releaseGpuResources(); }
+HdrViewportWindow::~HdrViewportWindow() {
+    m_recoveryTimer.stop();
+    releaseGpuResources();
+}
 
 void HdrViewportWindow::requestUpdateIfActive() {
     if (m_active && isExposed()) requestUpdate();
@@ -189,6 +196,7 @@ void HdrViewportWindow::setViewportActive(bool active, const QRect& parentRelati
     const bool wasActive = m_active;
     m_active = active;
     if (!active || parentRelativeGeometry.width() < 16 || parentRelativeGeometry.height() < 16) {
+        m_recoveryTimer.stop();
         m_dragging = false;
         if (isVisible()) hide();
         clearPixelBuffer();
@@ -206,9 +214,15 @@ void HdrViewportWindow::setViewportActive(bool active, const QRect& parentRelati
         // 先在隐藏状态下创建原生窗口句柄、初始化 scRGB SwapChain、上传纹理并完成首帧 Present，
         // 避免 Win32 ShowWindow 先弹出空白子窗口再异步等待 exposeEvent 导致的数帧空白闪烁。
         if (handle() == nullptr) create();
-        renderFrame(/*allowUnexposed=*/true);
+        const bool preRendered = renderFrame(/*allowUnexposed=*/true);
         if (m_rhiFailed) {
             m_active = false;
+            return;
+        }
+        if (preRendered) {
+            m_recoveryTimer.stop();
+        } else if (m_recoveryTimer.isActive()) {
+            // 瞬态 DeviceLost 已安排有界恢复：保持子窗口隐藏，由底层 SDR 图层兜底直到恢复成功
             return;
         }
 #ifdef Q_OS_WIN
@@ -228,6 +242,7 @@ void HdrViewportWindow::setViewportActive(bool active, const QRect& parentRelati
 
 void HdrViewportWindow::hideForSwitch() {
     m_active = false;
+    m_recoveryTimer.stop();
     m_dragging = false;
     m_vbufDirty = true;
     // 瞬态隐藏（如切图/Toast/悬浮条覆盖）保留 GPU 纹理，避免反复销毁重建 30-50MB RGBA16F 显存；
@@ -505,13 +520,56 @@ void HdrViewportWindow::releaseGpuResources() {
     m_vbufDirty = true;
 }
 
-void HdrViewportWindow::handleDeviceLost() {
+void HdrViewportWindow::latchPermanentFailure() {
+    m_recoveryTimer.stop();
     releaseGpuResources();
     m_rhiFailed = true;
     m_active = false;
     m_dragging = false;
     if (isVisible()) hide();
     emit viewportFallbackRequired();
+}
+
+void HdrViewportWindow::handleDeviceLost() {
+    releaseGpuResources();
+    m_dragging = false;
+    if (m_deviceLostRetries >= kMaxDeviceLostRetries) {
+        latchPermanentFailure();
+        return;
+    }
+    // 针对 GPU 驱动 TDR 瞬态重置允许 1 次有界自动恢复：先隐藏并回退底层 SDR 图层，
+    // 延迟重建 QRhi / SwapChain；若恢复后持续健康渲染再重置重试计数，否则永久回退。
+    ++m_deviceLostRetries;
+    m_healthyFramesSinceRecovery = 0;
+    if (isVisible()) hide();
+    emit viewportFallbackRequired();
+    if (m_active && !m_recoveryTimer.isActive()) {
+        m_recoveryTimer.start();
+    }
+}
+
+void HdrViewportWindow::attemptDeviceLostRecovery() {
+    if (!m_active || m_rhiFailed || m_rhi) return;
+    if (width() < 16 || height() < 16 || m_imageSize.isEmpty()) return;
+    if (handle() == nullptr) create();
+    if (!renderFrame(/*allowUnexposed=*/true)) {
+        // 最小化导致 0×0 表面尺寸时保留未失败状态；其余创建/渲染失败均永久回退 SDR
+        if (!m_rhiFailed && (!m_rhi || m_hasSwapChain)) {
+            latchPermanentFailure();
+        }
+        return;
+    }
+    if (!isVisible()) {
+#ifdef Q_OS_WIN
+        if (auto hwnd = reinterpret_cast<HWND>(winId()); hwnd != nullptr) {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+#endif
+        show();
+    }
+    if (isExposed() && !hasExposedFrameForCurrent()) {
+        requestUpdate();
+    }
 }
 
 bool HdrViewportWindow::renderFrame(bool allowUnexposed) {
@@ -542,7 +600,7 @@ bool HdrViewportWindow::renderFrame(bool allowUnexposed) {
     }
 
     if (!m_rhi->isFeatureSupported(QRhi::ThreeDimensionalTextures)) {
-        handleDeviceLost();
+        latchPermanentFailure();
         return false;
     }
 
@@ -752,6 +810,13 @@ bool HdrViewportWindow::renderFrame(bool allowUnexposed) {
         m_rhi->finish();
     }
     if (isVisible() && isExposed()) {
+        if (m_deviceLostRetries > 0) {
+            ++m_healthyFramesSinceRecovery;
+            if (m_healthyFramesSinceRecovery >= kHealthyFramesToResetRecovery) {
+                m_deviceLostRetries = 0;
+                m_healthyFramesSinceRecovery = 0;
+            }
+        }
         const bool newlyExposed = (m_exposedPresentedGen != m_pixelGen);
         m_exposedPresentedGen = m_pixelGen;
         if (newlyExposed) emit exposedFramePresented();

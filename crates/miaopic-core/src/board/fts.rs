@@ -121,6 +121,21 @@ pub fn needs_rebuild(conn: &Connection) -> MiaoResult<bool> {
         )
         .optional()?;
     let Some((min_rowid, min_nid, min_bid)) = fts_min else {
+        // FTS 表为空时检查是否存在带可检索文本的白板节点（text / frame / 带 caption 的 image）
+        let mut stmt = conn.prepare_cached(
+            "SELECT type, props_json FROM board_nodes
+             WHERE type IN ('text', 'frame') OR props_json LIKE '%caption%'",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let raw_type: String = r.get(0)?;
+            let props: String = r.get(1)?;
+            if let Ok(nt) = BoardNodeType::parse(&raw_type) {
+                if !extract_node_text(nt, &props).is_empty() {
+                    return Ok(true);
+                }
+            }
+        }
         return Ok(false);
     };
     let check_matches = |rowid: i64, nid: &str, bid: &str| -> MiaoResult<bool> {

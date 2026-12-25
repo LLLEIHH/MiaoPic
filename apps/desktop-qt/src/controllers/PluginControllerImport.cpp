@@ -56,7 +56,7 @@ void PluginController::importPlugin(const QString& pathOrUrl, bool overwrite) {
         return;
     }
 
-    setImporting(true);
+    adjustImportOps(+1);
     QJsonObject req = baseRootsPayload();
     req.insert(QStringLiteral("sourcePath"), localPath);
     req.insert(QStringLiteral("userPluginsDir"), m_userPluginsDir);
@@ -65,7 +65,7 @@ void PluginController::importPlugin(const QString& pathOrUrl, bool overwrite) {
     FfiAsync::dispatchOrFail(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_plugin_import_async,
         [this](const FfiCallResult& res) {
-            setImporting(false);
+            adjustImportOps(-1);
             if (!res.isOk()) {
                 showToast(res.message, QStringLiteral("error"));
                 emit pluginImportCompleted(false, {}, res.message);
@@ -101,7 +101,7 @@ void PluginController::importPlugin(const QString& pathOrUrl, bool overwrite) {
             emit pluginImportCompleted(true, report, {});
         },
         [this](const FfiCallResult& sub) {
-            setImporting(false);
+            adjustImportOps(-1);
             emit pluginImportCompleted(false, {}, sub.message);
         },
         JsonUtil::toCompact(req).constData());
@@ -120,7 +120,7 @@ void PluginController::uninstallPlugin(const QString& pluginId, bool cleanupData
     }
 
     const uint64_t epoch = m_library != nullptr ? m_library->libraryEpoch() : 0;
-    setImporting(true);
+    adjustUninstallOps(+1);
     const QJsonObject req{
         {QStringLiteral("pluginId"), pluginId},
         {QStringLiteral("userPluginsDir"), m_userPluginsDir},
@@ -129,7 +129,7 @@ void PluginController::uninstallPlugin(const QString& pluginId, bool cleanupData
     FfiAsync::dispatchOrFail(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_plugin_uninstall_async,
         [this, epoch, pluginId](const FfiCallResult& res) {
-            setImporting(false);
+            adjustUninstallOps(-1);
             if (!res.isOk()) {
                 showToast(res.message, QStringLiteral("error"));
                 emit pluginUninstallCompleted(pluginId, false, res.message);
@@ -146,7 +146,7 @@ void PluginController::uninstallPlugin(const QString& pluginId, bool cleanupData
             emit pluginUninstallCompleted(pluginId, true, msg);
         },
         [this, pluginId](const FfiCallResult& sub) {
-            setImporting(false);
+            adjustUninstallOps(-1);
             emit pluginUninstallCompleted(pluginId, false, sub.message);
         },
         FfiAsync::cStrOrNull(currentDbPath().toUtf8()), JsonUtil::toCompact(req).constData());

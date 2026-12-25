@@ -343,6 +343,7 @@ pub fn list_stale_or_unindexed_assets_for_track(
     if limit == 0 {
         let mut stmt = conn.prepare(
             "SELECT a.id FROM assets a
+             JOIN library_roots r ON r.id = a.root_id AND r.is_offline = 0
              LEFT JOIN asset_embeddings_v2 e ON e.asset_id = a.id AND e.track = ?1
              WHERE a.is_trashed = 0 AND a.is_offline = 0
                AND (e.asset_id IS NULL OR e.model_key != ?2 OR e.source_hash != a.file_hash)
@@ -354,6 +355,7 @@ pub fn list_stale_or_unindexed_assets_for_track(
     let cap = limit.min(1_000_000) as i64;
     let mut stmt = conn.prepare(
         "SELECT a.id FROM assets a
+         JOIN library_roots r ON r.id = a.root_id AND r.is_offline = 0
          LEFT JOIN asset_embeddings_v2 e ON e.asset_id = a.id AND e.track = ?1
          WHERE a.is_trashed = 0 AND a.is_offline = 0
            AND (e.asset_id IS NULL OR e.model_key != ?2 OR e.source_hash != a.file_hash)

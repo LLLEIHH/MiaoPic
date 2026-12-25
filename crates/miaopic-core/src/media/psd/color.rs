@@ -115,7 +115,8 @@ pub(super) fn planes_to_srgb_rgba8_scaled_with_icc_flag(
         }
     }
 
-    // 超大图缩略图前先在通道平面域降采样到 2×target_edge，避免对数千万像素做全量 CMYK/ICC 查找
+    // 超大图缩略图前先在通道平面域降采样到 2×target_edge，避免对数千万像素做全量 CMYK/ICC 查找；
+    // 存在 Alpha 通道时按 Alpha 加权（等价于预乘→盒式平均→解预乘），消除透明边缘暗边/脏油墨渗色。
     let pre_edge = (target_edge as usize).saturating_mul(2);
     let owned_scaled: Option<(Vec<Vec<u8>>, usize, usize)> = if pre_edge >= 256
         && width.max(height) > pre_edge
@@ -123,10 +124,30 @@ pub(super) fn planes_to_srgb_rgba8_scaled_with_icc_flag(
     {
         let (dw, dh) = fit_usize(width, height, pre_edge);
         if dw < width || dh < height {
+            let alpha_src = (use_alpha && planes.len() > need).then(|| planes[need].as_slice());
+            let zero_alpha_fill: u16 = match (mode, bps) {
+                // PSD CMYK 反相存储（全 1 = 0% 油墨白底），全透明块回填 0% 油墨
+                (PsdMode::Cmyk, 1) => 255,
+                (PsdMode::Cmyk, _) => 65_535,
+                _ => 0,
+            };
             let scaled = planes
                 .iter()
                 .take(total_used)
-                .map(|p| downscale_plane_box(p, width, height, dw, dh, bps))
+                .enumerate()
+                .map(|(idx, p)| match alpha_src {
+                    Some(ap) if idx < need => downscale_plane_box_alpha_weighted(
+                        p,
+                        ap,
+                        width,
+                        height,
+                        dw,
+                        dh,
+                        bps,
+                        zero_alpha_fill,
+                    ),
+                    _ => downscale_plane_box(p, width, height, dw, dh, bps),
+                })
                 .collect();
             Some((scaled, dw, dh))
         } else {
@@ -262,6 +283,78 @@ fn fit_usize(w: usize, h: usize, max_edge: usize) -> (usize, usize) {
     let dw = ((w as f64 * scale).round() as usize).clamp(1, max_edge);
     let dh = ((h as f64 * scale).round() as usize).clamp(1, max_edge);
     (dw, dh)
+}
+
+/// Alpha 加权单通道盒式降采样（等价于预乘→盒式平均→解预乘，兼容 RGB/Gray 及反相 CMYK）。
+#[allow(clippy::too_many_arguments)]
+fn downscale_plane_box_alpha_weighted(
+    src: &[u8],
+    alpha: &[u8],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+    bps: usize,
+    zero_alpha_fill: u16,
+) -> Vec<u8> {
+    let mut dst = vec![0u8; dw * dh * bps];
+    let row_fn = |dy: usize, dst_row: &mut [u8]| {
+        let y0 = dy * sh / dh;
+        let y1 = (((dy + 1) * sh) / dh).max(y0 + 1).min(sh);
+        for dx in 0..dw {
+            let x0 = dx * sw / dw;
+            let x1 = (((dx + 1) * sw) / dw).max(x0 + 1).min(sw);
+            if bps == 1 {
+                let mut sum_c = 0u64;
+                let mut sum_a = 0u64;
+                for sy in y0..y1 {
+                    let row_off = sy * sw;
+                    for sx in x0..x1 {
+                        let idx = row_off + sx;
+                        let a = u64::from(alpha[idx]);
+                        if a > 0 {
+                            sum_c += u64::from(src[idx]) * a;
+                            sum_a += a;
+                        }
+                    }
+                }
+                dst_row[dx] = (sum_c + sum_a / 2)
+                    .checked_div(sum_a)
+                    .map_or(zero_alpha_fill as u8, |v| v.min(255) as u8);
+            } else {
+                let mut sum_c = 0u128;
+                let mut sum_a = 0u128;
+                for sy in y0..y1 {
+                    let row_off = sy * sw;
+                    for sx in x0..x1 {
+                        let o = (row_off + sx) * 2;
+                        let a = u128::from(u16::from_be_bytes([alpha[o], alpha[o + 1]]));
+                        if a > 0 {
+                            let c = u128::from(u16::from_be_bytes([src[o], src[o + 1]]));
+                            sum_c += c * a;
+                            sum_a += a;
+                        }
+                    }
+                }
+                let avg = (sum_c + sum_a / 2)
+                    .checked_div(sum_a)
+                    .map_or(zero_alpha_fill, |v| v.min(65_535) as u16);
+                let be = avg.to_be_bytes();
+                dst_row[dx * 2] = be[0];
+                dst_row[dx * 2 + 1] = be[1];
+            }
+        }
+    };
+    if dw * dh >= PAR_PIXEL_THRESHOLD {
+        dst.par_chunks_mut(dw * bps)
+            .enumerate()
+            .for_each(|(dy, row)| row_fn(dy, row));
+    } else {
+        for (dy, row) in dst.chunks_exact_mut(dw * bps).enumerate() {
+            row_fn(dy, row);
+        }
+    }
+    dst
 }
 
 /// 单通道快速盒式降采样（8-bit 与 16-bit 大端通用），用于超大 CMYK PSD 缩略图前置减像素。

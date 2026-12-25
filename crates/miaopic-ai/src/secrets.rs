@@ -1,9 +1,10 @@
 //! 本机加密凭证存储：Windows 使用 DPAPI (`CryptProtectData` / `CryptUnprotectData`)，
 //! 绝不将 API Key 或 MCP Bearer Token 写入 `library.db` 或明文配置。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -14,6 +15,9 @@ use miaopic_core::db::util::write_part_atomic;
 use miaopic_core::error::{MiaoError, MiaoResult};
 
 const SECRETS_FILE_NAME: &str = "ai-secrets.bin";
+
+/// 进程级凭证读写互斥锁：串行化 `SecretStore` 的读取-修改-原子落盘，消除并发 RMW 竞态丢键。
+static SECRET_STORE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct SecretsEnvelope {
@@ -32,6 +36,7 @@ impl SecretStore {
     }
 
     pub fn get(&self, key: &str) -> MiaoResult<Option<String>> {
+        let _guard = SECRET_STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let env = self.load_envelope()?;
         let Some(encoded) = env.entries.get(key) else {
             return Ok(None);
@@ -46,8 +51,16 @@ impl SecretStore {
     }
 
     pub fn has(&self, key: &str) -> MiaoResult<bool> {
+        let _guard = SECRET_STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let env = self.load_envelope()?;
         Ok(env.entries.contains_key(key))
+    }
+
+    /// 一次性读取所有已保存的凭证键名集合（单次读盘），供 `AiConfigStore::load()` 批量回填状态标记。
+    pub fn list_keys(&self) -> MiaoResult<HashSet<String>> {
+        let _guard = SECRET_STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let env = self.load_envelope()?;
+        Ok(env.entries.into_keys().collect())
     }
 
     pub fn set(&self, key: &str, plaintext: &str) -> MiaoResult<()> {
@@ -55,6 +68,7 @@ impl SecretStore {
         if trimmed.is_empty() {
             return Err(MiaoError::InvalidArgs("凭证键名不能为空".into()));
         }
+        let _guard = SECRET_STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let mut env = self.load_envelope()?;
         env.version = 1;
         if plaintext.is_empty() {
@@ -67,6 +81,7 @@ impl SecretStore {
     }
 
     pub fn delete(&self, key: &str) -> MiaoResult<bool> {
+        let _guard = SECRET_STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let mut env = self.load_envelope()?;
         let removed = env.entries.remove(key).is_some();
         if removed {
@@ -235,5 +250,31 @@ mod tests {
         let cipher = protect_bytes(&[]).unwrap();
         let plain = unprotect_bytes(&cipher).unwrap();
         assert!(plain.is_empty());
+    }
+
+    #[test]
+    fn concurrent_secret_store_writes_preserve_all_keys() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let d = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                let store = SecretStore::in_dir(&d);
+                store.set(&format!("provider:p{i}"), &format!("secret-{i}")).unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let store = SecretStore::in_dir(&dir);
+        let keys = store.list_keys().unwrap();
+        assert_eq!(keys.len(), 8, "并发写入 SecretStore 不得因 RMW 竞态丢键: {keys:?}");
+        for i in 0..8 {
+            assert_eq!(
+                store.get(&format!("provider:p{i}")).unwrap().as_deref(),
+                Some(format!("secret-{i}").as_str())
+            );
+        }
     }
 }

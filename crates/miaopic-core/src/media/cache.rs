@@ -1,10 +1,14 @@
 //! 哈希分片磁盘缓存（兼容两级分片与离散像素桶分片 + 原子写入 + 64KB 流式 BLAKE3 哈希）。
 
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
+
+use parking_lot::{Condvar, Mutex};
 
 use crate::error::{MiaoError, MiaoResult};
 
@@ -15,16 +19,54 @@ pub const DEFAULT_PREVIEW_QUOTA_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_PREVIEW_WATERMARK_BYTES: u64 = 410 * 1024 * 1024;
 const PREVIEW_EVICT_CHECK_INTERVAL_WRITES: u64 = 16;
 const PREVIEW_EVICT_CHECK_INTERVAL_BYTES: u64 = 16 * 1024 * 1024;
+const PREVIEW_EVICT_QUEUE_CAP: usize = 8;
 
-static PREVIEW_WRITES_SINCE_CHECK: AtomicU64 = AtomicU64::new(0);
-static PREVIEW_BYTES_SINCE_CHECK: AtomicU64 = AtomicU64::new(0);
-static PREVIEW_EVICT_RUNNING: AtomicBool = AtomicBool::new(false);
+#[derive(Debug, Default)]
+struct PreviewEvictState {
+    writes_since_check: AtomicU64,
+    bytes_since_check: AtomicU64,
+    evict_running: AtomicBool,
+}
 
-struct PreviewEvictGuard;
+struct PreviewEvictGuard(Arc<PreviewEvictState>);
 impl Drop for PreviewEvictGuard {
     fn drop(&mut self) {
-        PREVIEW_EVICT_RUNNING.store(false, Ordering::Release);
+        self.0.evict_running.store(false, Ordering::Release);
     }
+}
+
+struct PreviewEvictWorker {
+    queue: Mutex<VecDeque<CacheStore>>,
+    cv: Condvar,
+}
+
+fn preview_evict_worker() -> &'static Arc<PreviewEvictWorker> {
+    static WORKER: OnceLock<Arc<PreviewEvictWorker>> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        let w = Arc::new(PreviewEvictWorker {
+            queue: Mutex::new(VecDeque::with_capacity(PREVIEW_EVICT_QUEUE_CAP)),
+            cv: Condvar::new(),
+        });
+        let bg = Arc::clone(&w);
+        let _ = std::thread::Builder::new()
+            .name("miaopic-preview-evict".into())
+            .spawn(move || loop {
+                let store = {
+                    let mut q = bg.queue.lock();
+                    while q.is_empty() {
+                        bg.cv.wait(&mut q);
+                    }
+                    q.pop_front()
+                };
+                let Some(store) = store else { continue };
+                let _guard = PreviewEvictGuard(Arc::clone(&store.evict_state));
+                let _ = store.evict_previews_to_quota(
+                    DEFAULT_PREVIEW_QUOTA_BYTES,
+                    DEFAULT_PREVIEW_WATERMARK_BYTES,
+                );
+            });
+        w
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,11 +91,15 @@ impl CacheKind {
 #[derive(Debug, Clone)]
 pub struct CacheStore {
     root: PathBuf,
+    evict_state: Arc<PreviewEvictState>,
 }
 
 impl CacheStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            evict_state: Arc::new(PreviewEvictState::default()),
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -147,23 +193,33 @@ impl CacheStore {
         Ok(target)
     }
 
-    /// 节流巡检 `previews/` 磁盘缓存：累计写入达到周期阈值时按最旧 mtime 淘汰至 ~410 MiB 水位。
+    /// 节流巡检 `previews/` 磁盘缓存：累计写入达到周期阈值时异步投递至后台线程按最旧 mtime 淘汰至 ~410 MiB 水位（绝不阻塞写盘热路径）。
     pub fn maybe_evict_previews(&self, written_bytes: u64) {
-        let writes = PREVIEW_WRITES_SINCE_CHECK.fetch_add(1, Ordering::Relaxed) + 1;
-        let bytes = PREVIEW_BYTES_SINCE_CHECK.fetch_add(written_bytes, Ordering::Relaxed) + written_bytes;
+        let writes = self.evict_state.writes_since_check.fetch_add(1, Ordering::Relaxed) + 1;
+        let bytes = self.evict_state.bytes_since_check.fetch_add(written_bytes, Ordering::Relaxed)
+            + written_bytes;
         if writes < PREVIEW_EVICT_CHECK_INTERVAL_WRITES && bytes < PREVIEW_EVICT_CHECK_INTERVAL_BYTES {
             return;
         }
-        if PREVIEW_EVICT_RUNNING
+        if self
+            .evict_state
+            .evict_running
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
             .is_err()
         {
             return;
         }
-        let _guard = PreviewEvictGuard;
-        PREVIEW_WRITES_SINCE_CHECK.store(0, Ordering::Relaxed);
-        PREVIEW_BYTES_SINCE_CHECK.store(0, Ordering::Relaxed);
-        let _ = self.evict_previews_to_quota(DEFAULT_PREVIEW_QUOTA_BYTES, DEFAULT_PREVIEW_WATERMARK_BYTES);
+        self.evict_state.writes_since_check.store(0, Ordering::Relaxed);
+        self.evict_state.bytes_since_check.store(0, Ordering::Relaxed);
+
+        let worker = preview_evict_worker();
+        let mut q = worker.queue.lock();
+        if q.len() >= PREVIEW_EVICT_QUEUE_CAP {
+            self.evict_state.evict_running.store(false, Ordering::Release);
+            return;
+        }
+        q.push_back(self.clone());
+        worker.cv.notify_one();
     }
 
     /// 对 `previews/` 目录执行独立 LRU（最旧 mtime 优先）配额淘汰：

@@ -25,14 +25,14 @@ use tiny_skia::Pixmap;
 #[cfg(any(feature = "dev-tools", test))]
 use crate::archive::pack_installer;
 use crate::archive::{
-    extract_payload, read_trailer, uninstall_by_manifest, verify_payload_crc,
-    INSTALL_MANIFEST_NAME, UNINSTALLER_EXE_NAME,
+    extract_payload, read_trailer, uninstall_by_manifest, validate_uninstall_dir,
+    verify_payload_crc, INSTALL_MANIFEST_NAME, UNINSTALLER_EXE_NAME,
 };
 #[cfg(feature = "dev-tools")]
 use crate::draw_ui::render_frame;
-use crate::state::{InstallerState, APP_VERSION};
+use crate::state::{InstallerState, Page, APP_VERSION};
 #[cfg(feature = "dev-tools")]
-use crate::state::{InstallStep, Page, WINDOW_H, WINDOW_W};
+use crate::state::{InstallStep, WINDOW_H, WINDOW_W};
 #[cfg(feature = "dev-tools")]
 use crate::text_gdi::DibCanvas;
 use crate::win_sys::{
@@ -120,12 +120,7 @@ fn paths_same_dir(a: &Path, b: &Path) -> bool {
 }
 
 fn run_silent_uninstall(exe_path: &Path, install_dir: &Path, schedule_self_cleanup: bool) -> Result<(), String> {
-    if !install_dir.join(INSTALL_MANIFEST_NAME).is_file() && !install_dir.join("MiaoPic.exe").is_file() {
-        return Err(format!(
-            "目标目录不含安装清单或 MiaoPic.exe，已拒绝静默卸载以防误删: {}",
-            install_dir.display()
-        ));
-    }
+    validate_uninstall_dir(install_dir)?;
     let running_inside = exe_path.parent().is_some_and(|p| paths_same_dir(p, install_dir));
 
     // 安全红线：与 GUI 卸载共用 install-manifest.json 精准清理，绝不盲目 remove_dir_all 误删用户库；
@@ -146,6 +141,18 @@ fn run_silent_uninstall(exe_path: &Path, install_dir: &Path, schedule_self_clean
         let _ = fs::remove_dir(install_dir);
     }
     Ok(())
+}
+
+fn build_gui_uninstall_state(install_dir: PathBuf, auto_uninstall: bool) -> (InstallerState, bool) {
+    let mut state = InstallerState::new_uninstall(install_dir.clone());
+    match validate_uninstall_dir(&install_dir) {
+        Ok(()) => (state, auto_uninstall),
+        Err(msg) => {
+            state.page = Page::Error;
+            state.error_message = msg;
+            (state, false)
+        }
+    }
 }
 
 fn main() {
@@ -212,7 +219,9 @@ fn main() {
 
     if has_flag(&args, "--uninstall") {
         let install_dir = exe_path.parent().map(Path::to_path_buf).unwrap_or_else(default_install_dir);
-        let _ = window::run_gui(InstallerState::new_uninstall(install_dir), exe_path, None, has_flag(&args, "--autouninstall"));
+        let (state, auto_start) =
+            build_gui_uninstall_state(install_dir, has_flag(&args, "--autouninstall"));
+        let _ = window::run_gui(state, exe_path, None, auto_start);
         return;
     }
 
@@ -282,6 +291,25 @@ mod tests {
             "不含 install-manifest.json / MiaoPic.exe 的任意目录必须被拒绝卸载"
         );
         assert!(doc.is_file(), "被拒绝目录中的用户文件必须毫发无损");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gui_uninstall_refuses_non_install_directory_and_accepts_valid_marker() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let dir = std::env::temp_dir().join(format!("miaopic_gui_uninstall_guard_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        let (bad_state, bad_auto) = build_gui_uninstall_state(dir.clone(), true);
+        assert_eq!(bad_state.page, Page::Error);
+        assert!(!bad_auto, "非安装目录严禁进入自动卸载流程");
+        assert!(bad_state.error_message.contains("MiaoPic.exe"));
+
+        fs::write(dir.join("MiaoPic.exe"), b"MZ").unwrap();
+        let (ok_state, ok_auto) = build_gui_uninstall_state(dir.clone(), true);
+        assert_eq!(ok_state.page, Page::UninstallConfirm);
+        assert!(ok_auto);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

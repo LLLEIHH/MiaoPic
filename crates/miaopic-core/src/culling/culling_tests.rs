@@ -139,3 +139,62 @@ fn vector_clustering_ranks_sharpest_keeper_and_executes_safe_dispositions() {
     let a1_detail = asset_detail::asset_detail(db.conn(), "a1").unwrap().unwrap();
     assert!(a1_detail.tags.iter().any(|t| t.name == "AI-待清理"));
 }
+
+#[test]
+fn cluster_diameter_guard_blocks_transitive_chaining_drift() {
+    let tmp = TempDir::new().unwrap();
+    let mut db = Db::open(tmp.path().join("cull_chain.db"), OpenMode::ReadWrite).unwrap();
+    migrate(db.conn_mut()).unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO library_roots (id, name, root_path, mode, is_offline, created_at, updated_at)
+             VALUES ('r1', 'main', ?1, 'managed', 0, 1, 1)",
+            [tmp.path().to_string_lossy().as_ref()],
+        )
+        .unwrap();
+
+    // 构造 4 节点 pHash 传递链：相邻汉明距均为 6（<= max_hamming=6），但首尾 c0 与 c3 汉明距为 18（> max_diameter=9）
+    let hashes: [(&str, u64); 4] = [
+        ("c0", 0x0000_0000_0000_0000),
+        ("c1", 0x0000_0000_0000_003F), // 6 bits
+        ("c2", 0x0000_0000_0000_0FFF), // 12 bits
+        ("c3", 0x0000_0000_0003_FFFF), // 18 bits
+    ];
+    for (id, ph) in hashes {
+        db.conn()
+            .execute(
+                "INSERT INTO assets (id, root_id, rel_path, file_name, ext, file_size, file_hash, phash, natural_width, natural_height, aspect_ratio, rating, mtime_ms, imported_at, updated_at)
+                 VALUES (?1, 'r1', ?2, ?2, 'png', 1024, ?1, ?3, 512, 512, 1.0, 0, 1, 1, 1)",
+                rusqlite::params![id, format!("{id}.png"), ph as i64],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO asset_ai_metadata (asset_id, sharpness_score, updated_at) VALUES (?1, 50.0, 1)",
+                [id],
+            )
+            .unwrap();
+    }
+
+    let report = scan_near_duplicate_clusters(
+        db.conn(),
+        &tmp.path().join("cache"),
+        &CullingScanOptions {
+            similarity_threshold: 0.92,
+            max_hamming: 6,
+            max_clusters: 20,
+            scope_asset_ids: Vec::new(),
+            include_phash_fallback: true,
+        },
+    )
+    .unwrap();
+
+    // 直径守卫必须阻止 c0 与 c3 落入同一簇
+    for cluster in &report.clusters {
+        let ids: Vec<&str> = cluster.items.iter().map(|it| it.asset_id.as_str()).collect();
+        assert!(
+            !(ids.contains(&"c0") && ids.contains(&"c3")),
+            "传递链首尾 c0 与 c3（汉明距 18）绝不能合并进同一簇: {ids:?}"
+        );
+    }
+}

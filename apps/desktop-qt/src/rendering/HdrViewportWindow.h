@@ -3,6 +3,7 @@
 #include <QPointF>
 #include <QRectF>
 #include <QSize>
+#include <QTimer>
 #include <QWindow>
 
 #include <cstdint>
@@ -83,8 +84,13 @@ private:
     std::unique_ptr<QRhiShaderResourceBindings> createSrb(QRhiBuffer* ubuf);
     bool ensurePipeline();
     void releaseGpuResources();
+    void latchPermanentFailure();
     void handleDeviceLost();
+    void attemptDeviceLostRecovery();
     bool renderFrame(bool allowUnexposed = false);
+
+    static constexpr int kMaxDeviceLostRetries = 1;
+    static constexpr int kHealthyFramesToResetRecovery = 30;
 
     std::unique_ptr<QRhi> m_rhi;
     std::unique_ptr<QRhiSwapChain> m_swapChain;
@@ -106,6 +112,9 @@ private:
     bool m_scrgbProbeDirty = true;
     bool m_active = false;
     bool m_hasSwapChain = false;
+    int m_deviceLostRetries = 0;
+    int m_healthyFramesSinceRecovery = 0;
+    QTimer m_recoveryTimer;
 
     std::shared_ptr<const HdrPixelBuffer> m_pixelBytes;
     std::shared_ptr<const Rgba8Buffer> m_baseRgba8;

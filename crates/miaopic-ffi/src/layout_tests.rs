@@ -3,7 +3,7 @@ use std::slice;
 use crate::{
     miaopic_ffi_result_free, miaopic_layout_compute, miaopic_layout_compute_adaptive,
     miaopic_layout_compute_grid, miaopic_layout_compute_mock, miaopic_layout_destroy,
-    MiaoFfiErrorCode, MiaoFfiLayoutConfig,
+    MiaoFfiErrorCode, MiaoFfiLayoutConfig, MiaoLayoutHandle,
 };
 
 fn default_cfg() -> MiaoFfiLayoutConfig {
@@ -149,5 +149,45 @@ fn compute_adaptive_justifies_rows_and_preserves_aspect_ratios() {
 
         miaopic_ffi_result_free(v.status);
         miaopic_layout_destroy(v.handle);
+    }
+}
+
+#[test]
+fn layout_handle_table_handles_double_destroy_and_stale_lookup_safely() {
+    let ratios = [1.0_f64, 1.5, 0.75];
+    unsafe {
+        let view = miaopic_layout_compute(default_cfg(), ratios.as_ptr(), ratios.len());
+        assert_eq!(view.status.code, MiaoFfiErrorCode::Ok);
+        assert!(!view.handle.is_null());
+        assert!(MiaoLayoutHandle::lookup(view.handle).is_ok());
+
+        // 首次销毁后，句柄必须立即从代际句柄表失效
+        miaopic_layout_destroy(view.handle);
+        let stale_err = MiaoLayoutHandle::lookup(view.handle)
+            .err()
+            .expect("已销毁句柄查询必须返回错误");
+        assert_eq!(stale_err.code, MiaoFfiErrorCode::InvalidArgs);
+        miaopic_ffi_result_free(stale_err);
+
+        // 重复销毁、空指针与伪造野指针必须安全空操作（不触发 Double-Free 或崩溃）
+        miaopic_layout_destroy(view.handle);
+        miaopic_layout_destroy(std::ptr::null_mut());
+        let forged = 0xDEAD_BEE8usize as *mut MiaoLayoutHandle;
+        assert!(!MiaoLayoutHandle::destroy_raw(forged));
+        miaopic_layout_destroy(forged);
+
+        let null_err = MiaoLayoutHandle::lookup(std::ptr::null())
+            .err()
+            .expect("空句柄查询必须返回错误");
+        assert_eq!(null_err.code, MiaoFfiErrorCode::InvalidArgs);
+        miaopic_ffi_result_free(null_err);
+
+        let forged_err = MiaoLayoutHandle::lookup(forged)
+            .err()
+            .expect("伪造句柄查询必须返回错误");
+        assert_eq!(forged_err.code, MiaoFfiErrorCode::InvalidArgs);
+        miaopic_ffi_result_free(forged_err);
+
+        miaopic_ffi_result_free(view.status);
     }
 }

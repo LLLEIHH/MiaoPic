@@ -92,6 +92,7 @@ private:
 
     bool m_spaceHeld = false;
     bool m_panning = false;
+    Qt::MouseButton m_panButton = Qt::NoButton;
     bool m_marqueePress = false;
     bool m_marqueeActive = false;
     bool m_marqueeAdditive = false;

@@ -8,8 +8,8 @@ use zune_jpeg::JpegDecoder;
 
 use crate::error::{MiaoError, MiaoResult};
 use crate::media::decode::{
-    apply_exif_orientation, extract_exif_orientation, validate_decode_dims, DecodedImage,
-    MAX_DECODE_DIM,
+    apply_exif_orientation, extract_exif_orientation, scan_jpeg_headers_once, validate_decode_dims,
+    DecodedImage, MAX_DECODE_DIM,
 };
 use crate::media::format::ImageFormat;
 use crate::media::resize;
@@ -267,6 +267,11 @@ fn jpeg_opts(cs: Option<ColorSpace>) -> DecoderOptions {
 }
 
 fn decode_gain_map_jpeg(bytes: &[u8]) -> MiaoResult<GainMapBuffer> {
+    if scan_jpeg_headers_once(bytes).is_progressive_bomb() {
+        return Err(MiaoError::DecodeFailed(
+            "Ultra HDR Gain Map 渐进式 JPEG 超出安全上限，已拒绝解码".into(),
+        ));
+    }
     let mut probe = JpegDecoder::new_with_options(std::io::Cursor::new(bytes), jpeg_opts(None));
     probe
         .decode_headers()
@@ -298,6 +303,11 @@ fn decode_jpeg_to_rgba8_with_icc(
     bytes: &[u8],
     extract_icc: bool,
 ) -> MiaoResult<(DecodedImage, Option<Vec<u8>>)> {
+    if scan_jpeg_headers_once(bytes).is_progressive_bomb() {
+        return Err(MiaoError::DecodeFailed(
+            "Ultra HDR 主图渐进式 JPEG 超出安全上限，已拒绝解码".into(),
+        ));
+    }
     let mut dec = JpegDecoder::new_with_options(std::io::Cursor::new(bytes), jpeg_opts(Some(ColorSpace::RGBA)));
     dec.decode_headers()
         .map_err(|e| MiaoError::DecodeFailed(format!("Ultra HDR JPEG 头部解析失败: {e:?}")))?;

@@ -33,7 +33,9 @@ void BoardCanvasItem::setViewportField(double& field, double val) {
 void BoardCanvasItem::setSpaceHeld(bool held) {
     if (m_spaceHeld == held) return;
     m_spaceHeld = held;
-    setCursor(held ? Qt::OpenHandCursor : Qt::ArrowCursor);
+    if (!m_panning) {
+        setCursor(held ? Qt::OpenHandCursor : Qt::ArrowCursor);
+    }
     emit interactionChanged();
 }
 
@@ -145,9 +147,18 @@ void BoardCanvasItem::wheelEvent(QWheelEvent* event) {
 }
 
 void BoardCanvasItem::mousePressEvent(QMouseEvent* event) {
+    if (m_panning) {
+        event->accept();
+        return;
+    }
     if (event->button() == Qt::MiddleButton || (m_spaceHeld && event->button() == Qt::LeftButton)) {
         m_wheelEndTimer.stop();
+        if (m_marqueePress || m_marqueeActive) {
+            clearMarquee();
+        }
+        m_rightPressing = false;
         m_panning = true;
+        m_panButton = event->button();
         m_dragStartScreen = event->position();
         m_panStartX = m_vpX;
         m_panStartY = m_vpY;
@@ -201,7 +212,13 @@ void BoardCanvasItem::mouseMoveEvent(QMouseEvent* event) {
 
 void BoardCanvasItem::mouseReleaseEvent(QMouseEvent* event) {
     if (m_panning) {
+        if (m_panButton != Qt::NoButton && event->button() != m_panButton) {
+            if (event->button() == Qt::RightButton) m_rightPressing = false;
+            event->accept();
+            return;
+        }
         m_panning = false;
+        m_panButton = Qt::NoButton;
         m_wheelEndTimer.stop();
         setCursor(m_spaceHeld ? Qt::OpenHandCursor : Qt::ArrowCursor);
         emit interactionChanged();
@@ -236,7 +253,8 @@ void BoardCanvasItem::mouseReleaseEvent(QMouseEvent* event) {
 void BoardCanvasItem::mouseUngrabEvent() {
     if (m_panning) {
         m_panning = false;
-        setCursor(Qt::ArrowCursor);
+        m_panButton = Qt::NoButton;
+        setCursor(m_spaceHeld ? Qt::OpenHandCursor : Qt::ArrowCursor);
         emit interactionChanged();
     }
     m_rightPressing = false;

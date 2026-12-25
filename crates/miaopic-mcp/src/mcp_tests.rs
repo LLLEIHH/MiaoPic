@@ -240,3 +240,63 @@ fn http_mcp_server_end_to_end_auth_tools_resources_and_live_mutation() {
     server.stop();
     assert!(!disc_path.exists(), "停服后必须自动清理发现文件");
 }
+
+#[test]
+fn chunked_body_reads_incrementally_and_rejects_oversized_or_truncated_chunks() {
+    use std::io::Cursor;
+
+    use crate::http_server::read_http_body;
+
+    // 1. 合法多分块读取
+    let wire = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    let mut cur = Cursor::new(&wire[..]);
+    let ok = read_http_body(&mut cur, true, 0, 1024).unwrap().unwrap();
+    assert_eq!(ok, b"hello world");
+
+    // 2. 伪造大 chunk-size（4 MiB）但立即 EOF：必须增量读取快速返回 UnexpectedEof 而非预分配 4 MiB
+    let truncated = b"400000\r\nabc";
+    let mut cur2 = Cursor::new(&truncated[..]);
+    let err = read_http_body(&mut cur2, true, 0, 8 * 1024 * 1024).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+    // 3. 声明长度超过 max_bytes 直接返回 413 业务错误
+    let oversized = b"401\r\n";
+    let mut cur3 = Cursor::new(&oversized[..]);
+    let limit_err = read_http_body(&mut cur3, true, 0, 1024).unwrap();
+    assert!(limit_err.is_err());
+}
+
+#[test]
+fn http_mcp_server_caps_jsonrpc_batch_length() {
+    use crate::http_server::MAX_JSONRPC_BATCH_LEN;
+
+    let (tmp, db_path) = make_temp_db();
+    let state = Arc::new(McpRuntimeState::new(ActionSource::McpHttp));
+    state.set_library(Some(db_path), false);
+    let disc_path = tmp.path().join("mcp-runtime-batch.json");
+    let token = "mp_mcp_batch_test_token_0123456789".to_string();
+    let mut server =
+        McpHttpServerHandle::start(0, token.clone(), Arc::clone(&state), Some(disc_path))
+            .unwrap();
+
+    // 合法小批量（2 帧）应成功返回数组
+    let small_batch = Value::Array(vec![
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+    ]);
+    let (st_ok, resp_ok) = post_mcp(&server.endpoint(), Some(&token), None, &small_batch);
+    assert_eq!(st_ok, 200);
+    assert_eq!(resp_ok.as_array().map(Vec::len), Some(2));
+
+    // 超限批量（MAX_JSONRPC_BATCH_LEN + 1）必须被 HTTP 400 + JSON-RPC -32600 拦截
+    let huge_batch = Value::Array(
+        (0..=MAX_JSONRPC_BATCH_LEN)
+            .map(|i| json!({ "jsonrpc": "2.0", "id": i, "method": "ping" }))
+            .collect(),
+    );
+    let (st_bad, resp_bad) = post_mcp(&server.endpoint(), Some(&token), None, &huge_batch);
+    assert_eq!(st_bad, 400);
+    assert_eq!(resp_bad["error"]["code"], -32600);
+
+    server.stop();
+}

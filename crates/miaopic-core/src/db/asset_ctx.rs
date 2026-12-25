@@ -294,7 +294,7 @@ fn compute_refresh_updates(
         let req = ThumbRequest {
             asset_id: target.id.clone(),
             source_path: abs.clone(),
-            known_file_hash: None,
+            known_file_hash: Some(new_hash.clone()),
             bucket: active_bucket,
             tier: cfg.tier,
             display_tier: cfg.display_tier,

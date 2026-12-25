@@ -12,6 +12,7 @@ use miaopic_core::culling::{
 };
 use miaopic_core::db::ai_audit::ActionSource;
 use miaopic_core::db::{pool, proposals, taxonomy};
+use miaopic_core::error::MiaoError;
 
 use crate::ai_mcp_ops::emit_qt_event;
 use crate::clipboard_import::{effective_read_only, guard_writable_for};
@@ -244,25 +245,46 @@ pub fn e3_scan_culling_sync(db_path: &Path, options_json: Option<&str>) -> MiaoF
         .map(|p| p.join("cache"))
         .unwrap_or_else(|| PathBuf::from("cache"));
 
-    // 可写库使用 with_rw 以便把新计算的拉普拉斯清晰度分缓存回写至 asset_ai_metadata；只读库直走 with_ro
+    // 可写库使用 with_rw 以便把新计算的拉普拉斯清晰度分缓存回写至 asset_ai_metadata；
+    // 仅当写打开/写入遭遇只读或库锁错误时才降级到 with_ro，避免无关错误触发整轮聚类重跑
     let res = if effective_read_only(db_path, false) {
         pool::with_ro(db_path, |db| {
             scan_near_duplicate_clusters(db.conn(), &cache_root, &opts)
         })
     } else {
-        pool::with_rw(db_path, |db| {
+        match pool::with_rw(db_path, |db| {
             scan_near_duplicate_clusters(db.conn(), &cache_root, &opts)
-        })
-        .or_else(|_| {
-            pool::with_ro(db_path, |db| {
+        }) {
+            Ok(report) => Ok(report),
+            Err(err) if is_readonly_or_locked_db_error(&err) => pool::with_ro(db_path, |db| {
                 scan_near_duplicate_clusters(db.conn(), &cache_root, &opts)
-            })
-        })
+            }),
+            Err(err) => Err(err),
+        }
     };
 
     match res {
         Ok(report) => ok_json(&report),
         Err(e) => MiaoFfiResult::from_core_error(&e),
+    }
+}
+
+fn is_readonly_or_locked_db_error(err: &MiaoError) -> bool {
+    match err {
+        MiaoError::DbLocked(_) => true,
+        MiaoError::IoPermission(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("readonly")
+                || lower.contains("read-only")
+                || lower.contains("read only")
+                || lower.contains("只读")
+                || lower.contains("locked")
+                || lower.contains("busy")
+                || lower.contains("permission")
+                || lower.contains("access is denied")
+                || lower.contains("unable to open database")
+        }
+        _ => false,
     }
 }
 

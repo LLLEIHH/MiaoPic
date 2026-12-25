@@ -414,8 +414,14 @@ fn build_sync_triggers_sql() -> String {
     push_trigger(
         &mut sql,
         "trg_sync_tag_meta_au",
-        "AFTER UPDATE OF color, group_name ON tags",
-        Some("trim(NEW.name) != '' AND (COALESCE(OLD.color, '') != COALESCE(NEW.color, '') OR OLD.group_name != NEW.group_name)"),
+        "AFTER UPDATE OF name, color, group_name ON tags",
+        Some(
+            "trim(NEW.name) != '' AND (\
+                COALESCE(OLD.color, '') != COALESCE(NEW.color, '') \
+                OR OLD.group_name != NEW.group_name \
+                OR (OLD.name != NEW.name AND (NEW.color IS NOT NULL OR NEW.group_name != ''))\
+            )",
+        ),
         &log_values("tag_meta", "lower(trim(NEW.name))", "'__meta'", "upsert", "NEW.name"),
     );
 
@@ -531,8 +537,19 @@ fn build_sync_triggers_sql() -> String {
     sql
 }
 
-/// 确保变更跟踪表与全部同步触发器存在（幂等）。
+/// 确保变更跟踪表与全部同步触发器存在（幂等；自动刷新旧库遗留的 `trg_sync_tag_meta_au` 定义）。
 pub fn ensure_tracker_tables(conn: &Connection) -> MiaoResult<()> {
+    let stale_tag_meta_trg = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_sync_tag_meta_au'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .is_some_and(|ddl| !ddl.contains("AFTER UPDATE OF name, color, group_name ON tags"));
+    if stale_tag_meta_trg {
+        conn.execute_batch("DROP TRIGGER IF EXISTS trg_sync_tag_meta_au;")?;
+    }
     conn.execute_batch(&build_sync_triggers_sql())?;
     Ok(())
 }

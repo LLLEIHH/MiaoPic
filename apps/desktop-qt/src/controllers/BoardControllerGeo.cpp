@@ -217,12 +217,16 @@ void BoardController::flushDirtyPatch() {
                 flushDirtyPatch();
             }
         },
-        [this, bid, pseq, sent = std::move(sent)](const FfiCallResult&) {
+        [this, bid, pseq, sent = std::move(sent)](const FfiCallResult& sub) {
             if (pseq == m_patchSeq) {
                 m_patchInFlight = false;
                 m_inFlightDirty.clear();
             }
             if (m_boardOpen && m_boardId == bid) m_dirty.mergeOlder(sent);
+            qWarning("BoardController::flushDirtyPatch submit failed for board %s: %s",
+                     qPrintable(bid), qPrintable(sub.message));
+            showToast(QStringLiteral("保存白板变更失败：") + sub.message, QStringLiteral("error"));
+            emit patchCommitted(bid, false);
         },
         targetDb.toUtf8().constData(), bid.toUtf8().constData(),
         JsonUtil::toCompact(patch).constData());
@@ -266,6 +270,13 @@ void BoardController::flushDirtyPatchSync() {
             m_libraryCtrl->libraryEpoch() == m_boardLibraryEpoch) {
             m_libraryCtrl->notifyDataMutated();
         }
+        emit patchCommitted(m_boardId, true);
+    } else {
+        // 同步落盘失败时保留 m_dirty 不清空，避免静默丢弃白板变更
+        qWarning("BoardController::flushDirtyPatchSync failed for board %s: %s",
+                 qPrintable(m_boardId), qPrintable(res.message));
+        showToast(QStringLiteral("保存白板变更失败：") + res.message, QStringLiteral("error"));
+        emit patchCommitted(m_boardId, false);
     }
 }
 
