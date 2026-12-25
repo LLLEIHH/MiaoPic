@@ -182,12 +182,12 @@ Item {
                 onClicked: AppShellController.toggleSidebar()
             }
             MIconButton {
-                iconName: "arrow-left"; iconSize: 15; buttonSize: 28; circular: true
+                iconName: "arrow-left"; iconSize: 15; buttonSize: 30; circular: true
                 enabled: LibraryController.canGoBack; tooltipText: "后退 (Alt+←)"
                 onClicked: LibraryController.goBack()
             }
             MIconButton {
-                iconName: "arrow-right"; iconSize: 15; buttonSize: 28; circular: true
+                iconName: "arrow-right"; iconSize: 15; buttonSize: 30; circular: true
                 enabled: LibraryController.canGoForward; tooltipText: "前进 (Alt+→)"
                 onClicked: LibraryController.goForward()
             }
@@ -198,6 +198,7 @@ Item {
                 spacing: 6
 
                 MText {
+                    id: crumbLabel
                     Layout.alignment: Qt.AlignVCenter
                     Layout.maximumWidth: hudRoot.width < 760 ? 64 : 168
                     text: hudRoot.breadcrumbText
@@ -205,6 +206,9 @@ Item {
                     fontSize: Theme.fontSizeLg
                     fontWeight: Theme.weightEmphasis
                     elideRight: true
+
+                    HoverHandler { id: crumbHover }
+                    MTooltip { visible: crumbHover.hovered && crumbLabel.truncated; text: hudRoot.breadcrumbText }
                 }
 
                 MText {
@@ -214,12 +218,13 @@ Item {
                     color: Theme.textMuted
                     fontSize: Theme.fontSizeXs
                     fontFamily: Theme.fontMono
+                    tabularNums: true
                 }
 
                 Rectangle {
                     Layout.alignment: Qt.AlignVCenter
                     visible: hudRoot.isFiltered
-                    implicitWidth: 20; implicitHeight: 20; radius: 10
+                    implicitWidth: 20; implicitHeight: 20; radius: Math.round(height * 0.5)
                     color: crumbClearMouse.pressed ? Theme.accentRing : (crumbClearMouse.containsMouse ? Theme.accentSoft : Theme.bgChip)
                     scale: crumbClearMouse.pressed ? 0.90 : 1.0
                     Behavior on color { ColorAnimation { duration: Theme.animMicro } }
@@ -304,26 +309,29 @@ Item {
 
             Rectangle { Layout.leftMargin: 3; Layout.rightMargin: 3; implicitWidth: 1; implicitHeight: 16; color: Theme.borderSubtle }
 
-            // 精致动效浅色 / 深色主题切换按钮（旋转交叉淡入）
+            // 精致动效浅色 / 深色主题切换按钮（旋转交叉淡入，无弹跳）
             Rectangle {
                 id: themeToggleBtn
-                implicitWidth: 32; implicitHeight: 32; radius: 16
+                implicitWidth: 32; implicitHeight: 32; radius: Math.round(height * 0.5)
                 antialiasing: true
                 color: themeMouse.pressed ? Theme.bgPressed : (themeMouse.containsMouse ? Theme.bgHover : "transparent")
-                scale: themeMouse.pressed ? 0.90 : 1.0
+                scale: themeMouse.pressed ? 0.93 : 1.0
                 Behavior on color { ColorAnimation { duration: Theme.animMicro } }
                 Behavior on scale { NumberAnimation { duration: Theme.animInstant; easing.type: Easing.OutCubic } }
+
+                Accessible.role: Accessible.Button
+                Accessible.name: Theme.isDark ? "切换浅色主题" : "切换深色主题"
 
                 MIcon {
                     anchors.centerIn: parent
                     name: "sun"; size: 16
                     color: themeMouse.containsMouse ? Theme.accentText : Theme.textSecondary
                     opacity: Theme.isDark ? 1.0 : 0.0
-                    rotation: Theme.isDark ? 0 : -90
+                    rotation: Theme.isDark ? 0 : -75
                     scale: Theme.isDark ? 1.0 : 0.65
-                    Behavior on opacity { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutCubic } }
-                    Behavior on rotation { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutBack } }
-                    Behavior on scale { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutCubic } }
+                    Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+                    Behavior on rotation { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutCubic } }
+                    Behavior on scale { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
                 }
 
                 MIcon {
@@ -331,11 +339,11 @@ Item {
                     name: "moon"; size: 16
                     color: themeMouse.containsMouse ? Theme.accentText : Theme.textSecondary
                     opacity: Theme.isDark ? 0.0 : 1.0
-                    rotation: Theme.isDark ? 90 : 0
+                    rotation: Theme.isDark ? 75 : 0
                     scale: Theme.isDark ? 0.65 : 1.0
-                    Behavior on opacity { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutCubic } }
-                    Behavior on rotation { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutBack } }
-                    Behavior on scale { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutCubic } }
+                    Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+                    Behavior on rotation { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutCubic } }
+                    Behavior on scale { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
                 }
 
                 MouseArea {

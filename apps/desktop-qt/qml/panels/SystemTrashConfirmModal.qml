@@ -44,11 +44,11 @@ MConfirmModal {
 
     MWarningCard {
         visible: BoardController.reverseRefBoards.length > 0
-        cardColor: Theme.bgElevated
-        cardBorderColor: Theme.statusBusy
-        cardPadding: 7
+        cardColor: Theme.statusBusySoft
+        cardBorderColor: Theme.statusBusyRing
+        cardPadding: 8
         bullets: [{
-            text: "⚠ 已被 " + BoardController.reverseRefBoards.length
+            text: "已被 " + BoardController.reverseRefBoards.length
                 + " 个白板引用（" + sysTrashModal.boardNamesText() + "），删除后对应位置将显示为占位图。",
             tone: "busy"
         }]

@@ -199,13 +199,15 @@ ColumnLayout {
                         MText {
                             text: "显存 " + Math.round(Number(localSec.hw.vramUsagePercent || 0)) + "%"
                             color: Theme.textMuted
+                            fontFamily: Theme.fontMono
+                            tabularNums: true
                             fontSize: Theme.fontSizeXs
                         }
                         Rectangle {
                             Layout.fillWidth: true
                             implicitHeight: 6
                             radius: 3
-                            color: Theme.isDark ? "#24FFFFFF" : "#1F0F172A"
+                            color: Theme.bgTrack
                             Rectangle {
                                 height: parent.height
                                 radius: 3
@@ -217,6 +219,8 @@ ColumnLayout {
                         MText {
                             text: "上限 " + localSec.vramLimit + "%"
                             color: Theme.textMuted
+                            fontFamily: Theme.fontMono
+                            tabularNums: true
                             fontSize: Theme.fontSizeXs
                         }
                     }
@@ -701,13 +705,13 @@ ColumnLayout {
                     Layout.fillWidth: true
                     implicitHeight: 4
                     radius: 2
-                    color: Theme.isDark ? "#24FFFFFF" : "#1F0F172A"
+                    color: Theme.bgTrack
                     Rectangle {
                         anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
                         radius: 2
                         width: parent.width * Math.min(1.0, AiMcpController.aiTaskDone / Math.max(1, AiMcpController.aiTaskTotal))
                         color: Theme.accent
-                        Behavior on width { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+                        Behavior on width { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
                     }
                 }
             }

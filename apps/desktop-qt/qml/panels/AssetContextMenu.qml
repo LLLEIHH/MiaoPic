@@ -247,13 +247,14 @@ Item {
                     }
                 }
 
-                MText { text: "评分"; color: ctxRoot.canWrite ? Theme.textBody : Theme.textMuted; fontSize: Theme.fontSizeMd }
+                MText { text: "评分"; color: ctxRoot.canWrite ? Theme.textBody : Theme.textMuted; fontSize: Theme.fontSizeSm }
                 Item { Layout.fillWidth: true }
                 MStarRatingRow {
                     rating: ctxRoot.currentRating
                     interactive: ctxRoot.canWrite
-                    useGlyphText: true
-                    buttonSize: 22
+                    useGlyphText: false
+                    iconSize: 14
+                    buttonSize: 24
                     showTooltip: false
                     onStarClicked: (stars) => {
                         const next = (ctxRoot.isSingle && stars === ctxRoot.currentRating) ? 0 : stars
@@ -267,7 +268,7 @@ Item {
         MContextMenuItem {
             visible: !ctxRoot.inTrashView; enabled: ctxRoot.canWrite && !ctxRoot.isOffline
             leadingIconName: "edit"
-            text: ctxRoot.isMulti ? "批量重命名..." : "重命名..."; shortcutHint: "F2"
+            text: ctxRoot.isMulti ? "批量重命名…" : "重命名…"; shortcutHint: "F2"
             onTriggered: ctxRoot.requestRename(ctxRoot.targetAssetIds)
         }
 
@@ -307,10 +308,6 @@ Item {
             MContextMenuItem {
                 visible: ctxRoot.isSingle; leadingIconName: "board"; text: "查看引用的白板"
                 onTriggered: ctxRoot.requestBoardRefs(ctxRoot.primaryId)
-            }
-            MContextMenuItem {
-                enabled: !ctxRoot.isOffline; leadingIconName: "export"; text: "导出原图..."
-                onTriggered: ctxRoot.openExportPicker(ctxRoot.targetAssetIds)
             }
         }
 
@@ -362,7 +359,7 @@ Item {
         }
         MContextMenuItem {
             leadingIconName: "export"
-            text: "导出图片..."; shortcutHint: "Ctrl+E"; enabled: !ctxRoot.isOffline
+            text: "导出图片…"; shortcutHint: "Ctrl+E"; enabled: !ctxRoot.isOffline
             onTriggered: ctxRoot.openExportPicker(ctxRoot.targetAssetIds)
         }
         MContextSeparator {}

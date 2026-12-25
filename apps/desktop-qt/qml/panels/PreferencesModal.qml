@@ -131,8 +131,8 @@ MGlassSplitModal {
                 MIconButton {
                     iconName: "close"
                     tooltipText: "关闭 (Esc)"
-                    buttonSize: 30
-                    iconSize: 15
+                    buttonSize: 26
+                    iconSize: 13
                     circular: true
                     onClicked: prefModal.closed()
                 }
@@ -171,12 +171,21 @@ MGlassSplitModal {
             }
         }
 
-        // 3. 底栏（44px 与插件管理器底栏等高对齐）
+        // 3. 底栏（Theme.modalFooterHeight = 44px 与插件管理器底栏等高对齐）
         Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.borderSubtle }
 
         Item {
+            id: prefFooter
+            property bool confirmResetArmed: false
             Layout.fillWidth: true
-            implicitHeight: 48
+            implicitHeight: Theme.modalFooterHeight
+
+            Timer {
+                id: resetArmTimer
+                interval: 4500
+                repeat: false
+                onTriggered: prefFooter.confirmResetArmed = false
+            }
 
             RowLayout {
                 anchors { fill: parent; leftMargin: 24; rightMargin: 18 }
@@ -184,11 +193,31 @@ MGlassSplitModal {
 
                 Item { Layout.fillWidth: true }
                 MButton {
-                    text: "恢复默认"
+                    visible: prefFooter.confirmResetArmed
+                    text: "取消"
                     variant: "ghost"
                     compact: true
                     pill: true
-                    onClicked: AppShellController.resetUiDefaults()
+                    onClicked: {
+                        resetArmTimer.stop()
+                        prefFooter.confirmResetArmed = false
+                    }
+                }
+                MButton {
+                    text: prefFooter.confirmResetArmed ? "确认恢复全部默认" : "恢复默认…"
+                    variant: prefFooter.confirmResetArmed ? "danger" : "ghost"
+                    compact: true
+                    pill: true
+                    onClicked: {
+                        if (!prefFooter.confirmResetArmed) {
+                            prefFooter.confirmResetArmed = true
+                            resetArmTimer.restart()
+                        } else {
+                            resetArmTimer.stop()
+                            prefFooter.confirmResetArmed = false
+                            AppShellController.resetUiDefaults()
+                        }
+                    }
                 }
                 MButton {
                     text: "完成"

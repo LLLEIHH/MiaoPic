@@ -45,6 +45,8 @@ class AppShellController : public QObject {
     Q_PROPERTY(QString accentPreset READ accentPreset WRITE setAccentPreset NOTIFY accentPresetChanged)
     Q_PROPERTY(QString iconStyle READ iconStyle WRITE setIconStyle NOTIFY iconStyleChanged)
     Q_PROPERTY(bool glassBlurEnabled READ glassBlurEnabled WRITE setGlassBlurEnabled NOTIFY glassBlurEnabledChanged)
+    Q_PROPERTY(QString motionMode READ motionMode WRITE setMotionMode NOTIFY motionModeChanged)
+    Q_PROPERTY(bool reducedMotion READ reducedMotion NOTIFY motionModeChanged)
     Q_PROPERTY(bool windowGlassActive READ windowGlassActive NOTIFY windowGlassActiveChanged)
     Q_PROPERTY(bool boardWindowGlassActive READ boardWindowGlassActive NOTIFY boardWindowGlassActiveChanged)
     Q_PROPERTY(QString lightboxDefaultBg READ lightboxDefaultBg WRITE setLightboxDefaultBg NOTIFY lightboxDefaultBgChanged)
@@ -133,6 +135,7 @@ public:
     void setAccentPreset(const QString& preset);
     void setIconStyle(const QString& style);
     void setGlassBlurEnabled(bool v);
+    void setMotionMode(const QString& mode);
     void setGalleryFastScrolling(bool v) { PropUtil::setAndEmit(m_galleryFastScrolling, v, this, &AppShellController::galleryFastScrollingChanged); }
     void setShortcutRecording(bool v);
     void setLightboxDefaultBg(const QString& bg);
@@ -223,6 +226,8 @@ public:
     [[nodiscard]] QString accentPreset() const { return m_accentPreset; }
     [[nodiscard]] QString iconStyle() const { return m_iconStyle; }
     [[nodiscard]] bool glassBlurEnabled() const noexcept { return m_glassBlurEnabled; }
+    [[nodiscard]] QString motionMode() const { return m_motionMode; }
+    [[nodiscard]] bool reducedMotion() const noexcept;
     [[nodiscard]] bool windowGlassActive() const noexcept {
         return m_glassBlurEnabled && m_frameless.isBackdropBlurActive();
     }
@@ -292,6 +297,7 @@ signals:
     void accentPresetChanged();
     void iconStyleChanged();
     void glassBlurEnabledChanged();
+    void motionModeChanged();
     void windowGlassActiveChanged();
     void boardWindowGlassActiveChanged();
     void galleryFastScrollingChanged();
@@ -364,6 +370,7 @@ private:
     QString m_accentPreset = QStringLiteral("orange");
     QString m_iconStyle = QStringLiteral("outline");
     bool m_glassBlurEnabled = true;
+    QString m_motionMode = QStringLiteral("system");
     bool m_galleryFastScrolling = false;
     QString m_lightboxDefaultBg = QStringLiteral("auto");
     int m_slideshowIntervalSec = 3;

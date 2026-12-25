@@ -4,18 +4,34 @@ import QtQuick
 import QtQuick.Layouts
 import MiaoPic
 
-Rectangle {
+Item {
     id: barRoot
 
-    visible: ImportController.barVisible
+    visible: ImportController.barVisible || opacity > 0.01
+    enabled: ImportController.barVisible
+    opacity: ImportController.barVisible ? 1.0 : 0.0
     implicitWidth: 360
-    implicitHeight: barCol.implicitHeight + 18
-    radius: Theme.radiusMd
-    color: Theme.bgChrome
-    border.width: 1
-    border.color: ImportController.importStatus === "failed"
-        ? Theme.statusError
-        : (ImportController.importStatus === "completed" ? Theme.statusOk : Theme.borderStrong)
+    implicitHeight: barCol.implicitHeight + 20
+
+    transform: Translate {
+        y: ImportController.barVisible ? 0 : 8
+        Behavior on y { NumberAnimation { duration: ImportController.barVisible ? Theme.animFast : Theme.animExit; easing.type: Easing.OutQuart } }
+    }
+    Behavior on opacity { NumberAnimation { duration: ImportController.barVisible ? Theme.animFast : Theme.animExit; easing.type: Easing.OutCubic } }
+
+    GlassSurface {
+        anchors.fill: parent
+        enableBackdropBlur: false
+        tintColor: Theme.bgPopover
+        borderColor: ImportController.importStatus === "failed"
+            ? Theme.dangerRing
+            : (ImportController.importStatus === "completed" ? Theme.statusOkRing : Theme.borderHud)
+        cornerRadius: Theme.radiusCard
+        enableShadow: true
+        enableHighlight: true
+        shadowOffsetY: Theme.isDark ? 8.0 : 6.0
+        shadowBlur: Theme.isDark ? 18.0 : 14.0
+    }
 
     ColumnLayout {
         id: barCol
@@ -33,15 +49,16 @@ Rectangle {
                     if (ImportController.importing) {
                         return ImportController.totalCount > 0
                             ? ("导入中 " + ImportController.doneCount + " / " + ImportController.totalCount)
-                            : "正在准备导入..."
+                            : "正在准备导入…"
                     }
                     if (ImportController.importStatus === "cancelled") return "已取消（已导入项已保留）"
                     if (ImportController.importStatus === "failed") return "导入失败"
                     return "导入完成"
                 }
                 color: Theme.textEmphasis
-                fontSize: Theme.fontSizeMd
+                fontSize: Theme.fontSizeSm
                 fontWeight: Theme.weightEmphasis
+                tabularNums: true
                 elideRight: true
             }
 
@@ -49,15 +66,18 @@ Rectangle {
                 visible: ImportController.importing
                 text: "取消"
                 compact: true
+                pill: true
                 variant: "danger"
                 onClicked: ImportController.cancelImport()
             }
 
             MIconButton {
                 visible: !ImportController.importing
-                iconText: "✕"
+                iconName: "close"
+                iconSize: 12
+                circular: true
                 tooltipText: "关闭进度条"
-                buttonSize: 22
+                buttonSize: 24
                 onClicked: ImportController.dismissBar()
             }
         }
@@ -66,8 +86,8 @@ Rectangle {
         Rectangle {
             Layout.fillWidth: true
             implicitHeight: 5
-            radius: 3
-            color: Theme.bgElevated
+            radius: Math.round(implicitHeight * 0.5)
+            color: Theme.bgTrack
             clip: true
 
             Rectangle {
@@ -77,7 +97,7 @@ Rectangle {
                 width: ImportController.totalCount > 0
                     ? parent.width * ImportController.progressRatio
                     : (ImportController.importing ? parent.width * 0.25 : parent.width)
-                radius: 3
+                radius: Math.round(height * 0.5)
                 color: {
                     if (ImportController.importStatus === "failed") return Theme.statusError
                     if (ImportController.importStatus === "cancelled") return Theme.statusBusy
@@ -86,7 +106,7 @@ Rectangle {
                 }
 
                 Behavior on width {
-                    NumberAnimation { duration: 90; easing.type: Easing.OutCubic }
+                    NumberAnimation { duration: Theme.animInstant; easing.type: Easing.OutCubic }
                 }
             }
         }
@@ -94,7 +114,7 @@ Rectangle {
         MText {
             Layout.fillWidth: true
             text: ImportController.importing
-                ? (ImportController.currentFile.length > 0 ? ImportController.currentFile : "处理中...")
+                ? (ImportController.currentFile.length > 0 ? ImportController.currentFile : "处理中…")
                 : ImportController.lastSummary
             color: Theme.textSecondary
             fontSize: Theme.fontSizeXs
@@ -107,6 +127,7 @@ Rectangle {
             text: "重复跳过：" + ImportController.duplicateCount + " · 跳过/失败：" + ImportController.failedCount
             color: Theme.textMuted
             fontSize: Theme.fontSizeXs
+            tabularNums: true
             elideRight: true
         }
     }

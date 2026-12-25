@@ -68,7 +68,7 @@ MModal {
         MText { visible: actionModal.isSmartCreate; text: "名称"; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
         MTextField {
             id: nameInput
-            placeholder: actionModal.isSmartCreate ? "例如：高星暖黄海报..." : "输入名称..."
+            placeholder: actionModal.isSmartCreate ? "例如：高星暖黄海报…" : "输入名称…"
             onAccepted: actionModal.submit()
         }
 
@@ -78,7 +78,7 @@ MModal {
             visible: actionModal.isSmartCreate
             monospace: true
             fontSize: Theme.fontSizeXs
-            placeholder: "输入搜索条件..."
+            placeholder: "输入搜索条件…"
             onAccepted: actionModal.submit()
         }
     }
@@ -86,9 +86,10 @@ MModal {
     RowLayout {
         Layout.fillWidth: true; Layout.topMargin: 4; spacing: 8
         Item { Layout.fillWidth: true }
-        MButton { text: "取消"; compact: true; variant: "ghost"; onClicked: { actionModal.open = false; actionModal.closed() } }
+        MButton { text: "取消"; compact: true; pill: true; variant: "ghost"; onClicked: { actionModal.open = false; actionModal.closed() } }
         MButton {
-            text: "确定"; compact: true; variant: "primary"
+            text: actionModal.actionMode.indexOf("rename") === 0 ? "重命名" : (actionModal.isSmartCreate ? "保存" : "创建")
+            compact: true; pill: true; variant: "primary"
             enabled: nameInput.text.trim().length > 0 && (!actionModal.isSmartCreate || queryInput.text.trim().length > 0)
             onClicked: actionModal.submit()
         }

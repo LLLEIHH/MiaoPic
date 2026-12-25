@@ -184,7 +184,7 @@ ColumnLayout {
                                 opacity: tCard.active ? 1.0 : 0.0
                                 scale: tCard.active ? 1.0 : 0.6
                                 Behavior on opacity { NumberAnimation { duration: Theme.animFast } }
-                                Behavior on scale { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutBack } }
+                                Behavior on scale { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
                                 MIcon { anchors.centerIn: parent; name: "check"; size: 11; color: Theme.textOnAccent; forceMonochrome: true }
                             }
 
@@ -335,7 +335,7 @@ ColumnLayout {
                                 opacity: styleCard.active ? 1.0 : 0.0
                                 scale: styleCard.active ? 1.0 : 0.6
                                 Behavior on opacity { NumberAnimation { duration: Theme.animFast } }
-                                Behavior on scale { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutBack } }
+                                Behavior on scale { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
                                 MIcon { anchors.centerIn: parent; name: "check"; size: 10; color: Theme.textOnAccent; forceMonochrome: true }
                             }
                         }
@@ -354,8 +354,8 @@ ColumnLayout {
 
                                     Rectangle {
                                         anchors.centerIn: parent
-                                        width: 24; height: 24; radius: 7
-                                        color: Theme.isDark ? "#18FFFFFF" : "#A6FFFFFF"
+                                        width: 24; height: 24; radius: Theme.radiusXs
+                                        color: Theme.bgCard
                                         border.width: 1
                                         border.color: Theme.borderSubtle
 
@@ -384,7 +384,22 @@ ColumnLayout {
         }
     }
 
-    // 4. 侧边栏宽度
+    // 4. 动效偏好（遵循 Windows 动画效果设置，可按需强制减弱动效）
+    MSettingsRow {
+        title: "界面动效"
+        description: "跟随系统或减弱过渡动画，保留必要加载状态提示"
+        MOptionChipsRow {
+            model: [
+                { id: "system",  label: "跟随系统" },
+                { id: "full",    label: "完整动效" },
+                { id: "reduced", label: "减弱动效" }
+            ]
+            currentValue: AppShellController.motionMode
+            onSelected: (v) => { AppShellController.motionMode = String(v) }
+        }
+    }
+
+    // 5. 侧边栏宽度
     MSettingsRow {
         title: "侧边栏宽度"
         MOptionChipsRow {
@@ -399,10 +414,10 @@ ColumnLayout {
         }
     }
 
-    // 4. 详情面板形态
+    // 6. 详情面板形态
     MSettingsRow {
         showDivider: false
-        title: "详情面板 (" + ShortcutRegistry.seqToggleInspector + ")"
+        title: "详情面板 (" + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqToggleInspector) + ")"
         MOptionChipsRow {
             model: [
                 { id: false, label: "悬浮" },

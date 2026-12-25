@@ -50,8 +50,8 @@ RowLayout {
 
             SequentialAnimation {
                 id: popAnim
-                NumberAnimation { target: starVisual; property: "scale"; to: 1.28; duration: 95; easing.type: Easing.OutCubic }
-                NumberAnimation { target: starVisual; property: "scale"; to: 1.0; duration: 180; easing.type: Easing.OutBack }
+                NumberAnimation { target: starVisual; property: "scale"; to: 1.14; duration: Theme.animInstant; easing.type: Easing.OutCubic }
+                NumberAnimation { target: starVisual; property: "scale"; to: 1.0; duration: Theme.animMicro; easing.type: Easing.OutCubic }
             }
 
             contentItem: Item {

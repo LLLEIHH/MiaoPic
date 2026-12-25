@@ -119,6 +119,10 @@ private slots:
             ctrl.toggleTheme();
             QCOMPARE(ctrl.themeMode(), QStringLiteral("dark"));
             QVERIFY(ctrl.isDarkTheme());
+            QCOMPARE(ctrl.motionMode(), QStringLiteral("system"));
+            ctrl.setMotionMode(QStringLiteral("reduced"));
+            QCOMPARE(ctrl.motionMode(), QStringLiteral("reduced"));
+            QVERIFY(ctrl.reducedMotion());
             ctrl.setInspectorPinned(true);
             ctrl.setShowCardMeta(false);
             ctrl.setActiveViewMode(QStringLiteral("grid"));
@@ -139,6 +143,10 @@ private slots:
             QVERIFY(!ctrl2.dockPinned());
             QCOMPARE(ctrl2.themeMode(), QStringLiteral("dark"));
             QVERIFY(ctrl2.isDarkTheme());
+            QCOMPARE(ctrl2.motionMode(), QStringLiteral("reduced"));
+            QVERIFY(ctrl2.reducedMotion());
+            ctrl2.setMotionMode(QStringLiteral("full"));
+            QVERIFY(!ctrl2.reducedMotion());
             QVERIFY(ctrl2.inspectorPinned());
             QVERIFY(!ctrl2.showCardMeta());
             QCOMPARE(ctrl2.activeViewMode(), QStringLiteral("grid"));

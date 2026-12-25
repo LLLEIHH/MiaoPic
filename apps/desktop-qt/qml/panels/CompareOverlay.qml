@@ -430,8 +430,8 @@ Item {
                     Rectangle { anchors.horizontalCenter: parent.horizontalCenter; width: 2; height: parent.height; color: Theme.accent }
                     Rectangle {
                         anchors.centerIn: parent; width: 26; height: 26; radius: 13
-                        color: Theme.accent; border.width: 2; border.color: "#FFFFFF"
-                        MIcon { anchors.centerIn: parent; name: "swap"; size: 14; color: "#FFFFFF"; forceMonochrome: true }
+                        color: Theme.accent; border.width: 2; border.color: Theme.bgCanvas
+                        MIcon { anchors.centerIn: parent; name: "swap"; size: 14; color: Theme.textOnAccent; forceMonochrome: true }
                     }
                     MouseArea {
                         anchors.fill: parent

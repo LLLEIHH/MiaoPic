@@ -31,8 +31,8 @@ MConfirmModal {
     summaryText: isNasShared
         ? ("将从团队共享库移出 " + (confirmModal.pendingAssetIds ? confirmModal.pendingAssetIds.length : 0) + " 项素材，并将原文件移入 NAS 隐藏回收隔离区（.miaopic-sync/.trash/）：")
         : ("将永久移除 " + (confirmModal.pendingAssetIds ? confirmModal.pendingAssetIds.length : 0) + " 项素材，操作不可撤销：")
-    cardColor: Theme.bgElevated
-    cardBorderColor: Theme.borderSubtle
+    cardColor: Theme.dangerSoft
+    cardBorderColor: Theme.dangerRing
     bullets: isNasShared
         ? [
             { text: "• 原文件将移至 .miaopic-sync/.trash/ 隔离区，可在「多设备同步」弹窗中清空或手动找回。" }
@@ -51,11 +51,11 @@ MConfirmModal {
     // Step 1.6：画廊删除前反向白板引用告警（节点保留并安全降级占位）
     MWarningCard {
         visible: BoardController.reverseRefBoards.length > 0
-        cardColor: Theme.bgElevated
-        cardBorderColor: Theme.statusBusy
-        cardPadding: 7
+        cardColor: Theme.statusBusySoft
+        cardBorderColor: Theme.statusBusyRing
+        cardPadding: 8
         bullets: [{
-            text: "⚠ 已被 " + BoardController.reverseRefBoards.length
+            text: "已被 " + BoardController.reverseRefBoards.length
                 + " 个白板引用（" + confirmModal.boardNamesText()
                 + "），移除后对应位置将显示为占位图。",
             tone: "busy"

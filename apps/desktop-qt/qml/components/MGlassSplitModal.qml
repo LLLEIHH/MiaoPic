@@ -24,7 +24,7 @@ Item {
     property real sidebarWidth: 204
     property string sidebarIcon: ""
     property string sidebarTitle: ""
-    property color fallbackTintColor: Theme.isDark ? "#F7151519" : "#FCF9F9FB"
+    property color fallbackTintColor: Theme.bgModalFallback
     property bool closeOnBackdrop: true
     property bool closeOnEscape: true
     property int glassEpoch: 0
@@ -43,6 +43,9 @@ Item {
     visible: modal.open || scrimRect.opacity > 0.01
     enabled: modal.open
     z: 80
+
+    Accessible.role: Accessible.Dialog
+    Accessible.name: modal.sidebarTitle
 
     Component.onCompleted: {
         Qt.callLater(() => { modal._appeared = true })
@@ -70,7 +73,7 @@ Item {
         anchors.fill: parent
         color: Theme.overlayScrim
         opacity: modal.visualOpen ? 1.0 : 0.0
-        Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+        Behavior on opacity { NumberAnimation { duration: modal.visualOpen ? Theme.animFast : Theme.animExit; easing.type: Easing.OutCubic } }
 
         MouseArea {
             anchors.fill: parent
@@ -92,11 +95,11 @@ Item {
         opacity: modal.visualOpen ? 1.0 : 0.0
         scale: modal.visualOpen ? 1.0 : 0.97
         transform: Translate {
-            y: modal.visualOpen ? 0 : (modal.topOffset >= 0 ? -10 : 12)
-            Behavior on y { NumberAnimation { duration: Theme.animModal; easing.type: Easing.OutQuart } }
+            y: modal.visualOpen ? 0 : (modal.topOffset >= 0 ? -10 : 10)
+            Behavior on y { NumberAnimation { duration: modal.visualOpen ? Theme.animModal : Theme.animExit; easing.type: Easing.OutQuart } }
         }
-        Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
-        Behavior on scale { NumberAnimation { duration: Theme.animModal; easing.type: Easing.OutQuart } }
+        Behavior on opacity { NumberAnimation { duration: modal.visualOpen ? Theme.animFast : Theme.animExit; easing.type: Easing.OutCubic } }
+        Behavior on scale { NumberAnimation { duration: modal.visualOpen ? Theme.animModal : Theme.animExit; easing.type: Easing.OutQuart } }
 
         onWidthChanged: modal.bumpGlassCapture()
         onHeightChanged: modal.bumpGlassCapture()
@@ -143,7 +146,7 @@ Item {
                     topRightRadius: 0
                     bottomRightRadius: 0
                     antialiasing: true
-                    color: Theme.isDark ? "#5909090B" : "#66E6E6EB"
+                    color: Theme.bgModalSidebar
                     Behavior on color { ColorAnimation { duration: Theme.animNormal } }
 
                     ColumnLayout {

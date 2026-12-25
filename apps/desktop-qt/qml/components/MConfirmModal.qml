@@ -31,6 +31,19 @@ MModal {
 
     dialogWidth: 460
 
+    Keys.onReturnPressed: (ev) => {
+        if (confirmRoot.open && confirmRoot.confirmEnabled && confirmRoot.confirmVariant !== "danger") {
+            confirmRoot.primaryClicked()
+            ev.accepted = true
+        }
+    }
+    Keys.onEnterPressed: (ev) => {
+        if (confirmRoot.open && confirmRoot.confirmEnabled && confirmRoot.confirmVariant !== "danger") {
+            confirmRoot.primaryClicked()
+            ev.accepted = true
+        }
+    }
+
     ColumnLayout {
         Layout.fillWidth: true
         spacing: 10

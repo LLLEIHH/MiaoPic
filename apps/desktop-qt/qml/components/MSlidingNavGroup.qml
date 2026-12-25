@@ -76,7 +76,7 @@ Item {
         color: Theme.bgHover
         Behavior on y {
             enabled: groupRoot.pillAnimateY
-            NumberAnimation { duration: 120; easing.type: Easing.OutCubic }
+            NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic }
         }
         Behavior on opacity { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutQuad } }
     }
@@ -102,7 +102,11 @@ Item {
 
                 Layout.fillWidth: true
                 implicitHeight: groupRoot.rowHeight
-                opacity: navRow.disabled ? 0.45 : 1.0
+                opacity: navRow.disabled ? Theme.disabledOpacity : 1.0
+
+                Accessible.role: Accessible.ListItem
+                Accessible.name: String(navRow.modelData.label || "")
+                Accessible.selected: navRow.active
 
                 RowLayout {
                     anchors { fill: parent; leftMargin: 11; rightMargin: 10 }
@@ -134,6 +138,7 @@ Item {
                         color: navRow.active ? Theme.accentText : Theme.textMuted
                         fontSize: Theme.fontSizeXs
                         fontFamily: Theme.fontMono
+                        tabularNums: true
                     }
                     MIcon {
                         visible: navRow.showChevron

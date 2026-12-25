@@ -94,9 +94,9 @@ ColumnLayout {
                 Rectangle {
                     visible: MediaLabController.thumbPregenActive && MediaLabController.thumbPregenTotal > 0
                     Layout.fillWidth: true
-                    implicitHeight: 3
+                    implicitHeight: 4
                     radius: 2
-                    color: Theme.bgElevated
+                    color: Theme.bgTrack
                     clip: true
 
                     Rectangle {
@@ -104,7 +104,7 @@ ColumnLayout {
                         width: parent.width * MediaLabController.thumbPregenRatio
                         radius: 2
                         color: MediaLabController.thumbPregenPaused ? Theme.statusBusy : Theme.accent
-                        Behavior on width { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+                        Behavior on width { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutCubic } }
                     }
                 }
             }

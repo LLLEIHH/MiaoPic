@@ -59,12 +59,8 @@ Rectangle {
     // 跟随当前主题强调色（缺少运行组件时保留语义警示琥珀色）
     readonly property color cardAccent: pCard.hasWarning ? Theme.statusBusy : Theme.accent
     readonly property color cardAccentText: pCard.hasWarning ? Theme.statusBusy : Theme.accentText
-    readonly property color cardAccentSoft: pCard.hasWarning
-        ? (Theme.isDark ? "#29F59E0B" : "#1AD97706")
-        : Theme.accentSoft
-    readonly property color cardAccentRing: pCard.hasWarning
-        ? (Theme.isDark ? "#6BF59E0B" : "#59D97706")
-        : Theme.accentRing
+    readonly property color cardAccentSoft: pCard.hasWarning ? Theme.statusBusySoft : Theme.accentSoft
+    readonly property color cardAccentRing: pCard.hasWarning ? Theme.statusBusyRing : Theme.accentRing
 
     readonly property string cardIconName: {
         if (pCard.isL3) return "cpu"
@@ -114,15 +110,13 @@ Rectangle {
     Layout.fillWidth: true
     Layout.alignment: Qt.AlignTop
     implicitHeight: cardCol.implicitHeight + 32
-    radius: 12
+    radius: Theme.radiusCard
     antialiasing: true
 
-    color: Theme.isDark
-        ? (cardHover.containsMouse ? "#18FFFFFF" : "#0EFFFFFF")
-        : (cardHover.containsMouse ? "#99FFFFFF" : "#6BFFFFFF")
+    color: cardHover.containsMouse ? Theme.bgCardHover : Theme.bgCard
 
-    border.width: (pCard.detailsExpanded || pCard.hasWarning) ? 1 : 0
-    border.color: pCard.cardAccentRing
+    border.width: 1
+    border.color: (pCard.detailsExpanded || pCard.hasWarning) ? pCard.cardAccentRing : Theme.borderCard
 
     Behavior on color { ColorAnimation { duration: Theme.animFast } }
     Behavior on border.color { ColorAnimation { duration: Theme.animFast } }
@@ -217,12 +211,11 @@ Rectangle {
                     Layout.topMargin: 2
                     spacing: 6
 
-                    // 亮色版本胶囊 / 深色运行环境胶囊（柔和无框胶囊）
+                    // 统一明暗信息架构：始终展示版本胶囊 + 警告/动作胶囊 + 简介
                     Rectangle {
-                        visible: !Theme.isDark || pCard.compactGrid
                         implicitWidth: verLbl.implicitWidth + 12
                         implicitHeight: 20
-                        radius: 10
+                        radius: Math.round(implicitHeight * 0.5)
                         color: (pCard.pEnabled || pCard.hasWarning)
                             ? pCard.cardAccentSoft
                             : Theme.bgChip
@@ -232,33 +225,31 @@ Rectangle {
                             anchors.centerIn: parent
                             text: "v" + pCard.pVersion
                             color: (pCard.pEnabled || pCard.hasWarning) ? pCard.cardAccentText : Theme.textMuted
-                            fontSize: Theme.fontSizeXs
+                            fontSize: Theme.fontSize2xs
                             fontFamily: Theme.fontMono
+                            tabularNums: true
                         }
                     }
 
                     // 警告 / 扩展特性小胶囊
                     Rectangle {
-                        visible: pCard.hasWarning || (!pCard.compactGrid && !pCard.isL3 && pCard.pActions.length > 0 && !Theme.isDark)
+                        visible: pCard.hasWarning || (!pCard.compactGrid && !pCard.isL3 && pCard.pActions.length > 0)
                         implicitWidth: warnBadgeTxt.implicitWidth + 12
                         implicitHeight: 20
-                        radius: 6
-                        color: pCard.hasWarning
-                            ? (Theme.isDark ? "#33F59E0B" : "#FEF3C7")
-                            : (Theme.isDark ? "#222736" : "#F3F4F6")
+                        radius: Theme.radiusXs
+                        color: pCard.hasWarning ? Theme.statusBusySoft : Theme.bgChip
                         MText {
                             id: warnBadgeTxt
                             anchors.centerIn: parent
                             text: pCard.hasWarning ? "缺少运行组件" : (String(pCard.pActions.length) + " 项动作")
-                            color: pCard.hasWarning
-                                ? (Theme.isDark ? "#FBBF24" : "#B45309")
-                                : Theme.textSecondary
-                            fontSize: Theme.fontSizeXs
+                            color: pCard.hasWarning ? Theme.statusBusy : Theme.textSecondary
+                            fontSize: Theme.fontSize2xs
+                            tabularNums: true
                         }
                     }
 
                     MText {
-                        visible: Theme.isDark && !pCard.compactGrid && pCard.pDesc.length > 0
+                        visible: !pCard.compactGrid && pCard.pDesc.length > 0
                         Layout.fillWidth: true
                         text: pCard.pDesc
                         color: Theme.textSecondary
@@ -277,12 +268,11 @@ Rectangle {
                     Layout.alignment: Qt.AlignRight
                     spacing: 8
 
-                    // 状态胶囊（无边框柔和药丸）
+                    // 状态胶囊（明暗双态统一呈现）
                     Rectangle {
-                        visible: Theme.isDark || pCard.isL3
                         implicitWidth: stPillTxt.implicitWidth + 14
                         implicitHeight: 22
-                        radius: 11
+                        radius: Math.round(implicitHeight * 0.5)
                         color: (pCard.isActiveVisual || pCard.hasWarning)
                             ? pCard.cardAccentSoft
                             : Theme.bgChip
@@ -305,16 +295,16 @@ Rectangle {
                     }
                 }
 
-                // 右下角：亮色展示分类/状态文本，深色展示等宽版本号 + 展开箭头
+                // 右下角：统一展示分类提示 + 展开箭头
                 RowLayout {
                     Layout.alignment: Qt.AlignRight
                     spacing: 4
                     MText {
                         Layout.alignment: Qt.AlignVCenter
-                        text: Theme.isDark ? ("v" + pCard.pVersion) : pCard.categoryHint
+                        text: pCard.categoryHint
                         color: Theme.textMuted
                         fontSize: Theme.fontSizeXs
-                        fontFamily: Theme.isDark ? Theme.fontMono : Theme.fontFamilyUI
+                        fontFamily: Theme.fontSans
                     }
                     MIcon {
                         Layout.alignment: Qt.AlignVCenter
@@ -465,11 +455,24 @@ Rectangle {
                     }
                 }
                 MButton {
-                    text: "清理数据"
-                    variant: "ghost"
+                    id: cleanupBtn
+                    property bool armed: false
+                    text: armed ? "确认清理数据" : "清理数据…"
+                    variant: armed ? "danger" : "ghost"
                     compact: true
                     enabled: !LibraryController.readOnly
-                    onClicked: PluginController.cleanupPluginData(pCard.pid)
+                    Timer {
+                        id: cleanupArmTimer
+                        interval: 4000
+                        repeat: false
+                        onTriggered: cleanupBtn.armed = false
+                    }
+                    onClicked: {
+                        if (!armed) { armed = true; cleanupArmTimer.restart(); return }
+                        cleanupArmTimer.stop()
+                        armed = false
+                        PluginController.cleanupPluginData(pCard.pid)
+                    }
                 }
                 MButton {
                     visible: !pCard.pOfficial
@@ -487,9 +490,9 @@ Rectangle {
                 visible: pCard.uninstallConfirmOpen && !pCard.pOfficial && !pCard.isL3
                 implicitHeight: uninstRow.implicitHeight + 12
                 radius: Theme.radiusSm
-                color: Theme.isDark ? "#24F87171" : "#18DC2626"
+                color: Theme.dangerSoft
                 border.width: 1
-                border.color: Theme.statusError
+                border.color: Theme.dangerRing
 
                 RowLayout {
                     id: uninstRow

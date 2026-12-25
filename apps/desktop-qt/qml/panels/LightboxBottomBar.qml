@@ -59,20 +59,22 @@ Item {
     function gridLabel(mode: int): string { return gridLabels[mode] || "构图" }
     function bgLabel(mode: int): string { return bgLabels[mode] || "暗底" }
 
+    property real maxAvailableWidth: 1320
+
     implicitWidth: capsule.implicitWidth
     implicitHeight: capsule.implicitHeight
     opacity: barRoot.visibleBar ? 1.0 : 0.0
     transform: Translate {
         y: barRoot.visibleBar ? 0 : 14
-        Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
+        Behavior on y { NumberAnimation { duration: barRoot.visibleBar ? Theme.animFast : Theme.animExit; easing.type: Easing.OutQuart } }
     }
-    Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+    Behavior on opacity { NumberAnimation { duration: barRoot.visibleBar ? Theme.animFast : Theme.animExit; easing.type: Easing.OutCubic } }
 
     Item {
         id: capsule
         visible: barRoot.opacity > 0.01
         enabled: barRoot.visibleBar
-        implicitWidth: Math.min(1320, barRow.implicitWidth + 24)
+        implicitWidth: Math.min(Math.max(360, barRoot.maxAvailableWidth), Math.min(1320, barRow.implicitWidth + 24))
         implicitHeight: Theme.dockHeight
 
         GlassSurface {
@@ -89,19 +91,40 @@ Item {
 
         HoverHandler { id: barHover }
 
-        RowLayout {
-            id: barRow
-            anchors.centerIn: parent
-            spacing: 8
+        Flickable {
+            id: barFlick
+            anchors { fill: parent; leftMargin: 12; rightMargin: 12 }
+            contentWidth: barRow.implicitWidth
+            contentHeight: height
+            clip: true
+            interactive: contentWidth > width + 2
+            boundsBehavior: Flickable.StopAtBounds
+            flickableDirection: Flickable.HorizontalFlick
 
-            // 左段：索引 + 文件名 + 规格 + 缩放比
-            RowLayout {
-                spacing: 6
-                MPill { label: (barRoot.totalCount > 0 ? (barRoot.currentIndex + 1) : 0) + " / " + barRoot.totalCount; active: true }
-                MText { Layout.maximumWidth: 150; text: barRoot.fileName; color: Theme.textPrimary; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; elideRight: true }
-                MText { text: barRoot.dimensions; color: Theme.textMuted; fontFamily: Theme.fontMono; fontSize: Theme.fontSizeXs }
-                MPill { label: barRoot.isFitMode ? ("适应 " + barRoot.zoomPercent + "%") : (barRoot.zoomPercent + "%"); active: !barRoot.isFitMode }
+            WheelHandler {
+                enabled: barFlick.contentWidth > barFlick.width + 2
+                acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                onWheel: (ev) => {
+                    const delta = ev.angleDelta.x !== 0 ? ev.angleDelta.x : ev.angleDelta.y
+                    const maxX = Math.max(0, barFlick.contentWidth - barFlick.width)
+                    barFlick.contentX = Math.max(0, Math.min(maxX, barFlick.contentX - delta * 0.5))
+                    ev.accepted = true
+                }
             }
+
+            RowLayout {
+                id: barRow
+                height: parent.height
+                spacing: 8
+
+                // 左段：索引 + 文件名 + 规格 + 缩放比（等宽数字防抖动）
+                RowLayout {
+                    spacing: 6
+                    MPill { label: (barRoot.totalCount > 0 ? (barRoot.currentIndex + 1) : 0) + " / " + barRoot.totalCount; active: true; interactive: false; monospace: true }
+                    MText { Layout.maximumWidth: 140; text: barRoot.fileName; color: Theme.textPrimary; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; elideRight: true }
+                    MText { text: barRoot.dimensions; color: Theme.textMuted; fontFamily: Theme.fontMono; tabularNums: true; fontSize: Theme.fontSizeXs }
+                    MPill { label: barRoot.isFitMode ? ("适应 " + barRoot.zoomPercent + "%") : (barRoot.zoomPercent + "%"); active: !barRoot.isFitMode; interactive: false; monospace: true }
+                }
 
             Rectangle { implicitWidth: 1; implicitHeight: 16; color: Theme.borderSubtle }
 
@@ -140,14 +163,20 @@ Item {
 
                 Rectangle {
                     id: dragOutPill
-                    implicitWidth: dragLbl.implicitWidth + 16; implicitHeight: 26; radius: 13
+                    implicitWidth: dragInnerRow.implicitWidth + 14; implicitHeight: 26; radius: Math.round(implicitHeight * 0.5)
                     color: dragMouse.pressed ? Theme.bgPressed : (dragMouse.containsMouse ? Theme.bgHover : Theme.bgChip)
-                    opacity: barRoot.isOffline ? 0.45 : 1.0
+                    opacity: barRoot.isOffline ? Theme.disabledOpacity : 1.0
                     scale: (dragMouse.pressed && !barRoot.isOffline) ? 0.96 : 1.0
                     Behavior on color { ColorAnimation { duration: Theme.animMicro } }
                     Behavior on scale { NumberAnimation { duration: Theme.animInstant; easing.type: Easing.OutCubic } }
 
-                    MText { id: dragLbl; anchors.centerIn: parent; text: "↗ 拖出"; color: dragMouse.containsMouse ? Theme.textPrimary : Theme.textBody; fontSize: Theme.fontSizeXs }
+                    RowLayout {
+                        id: dragInnerRow
+                        anchors.centerIn: parent
+                        spacing: 4
+                        MIcon { Layout.alignment: Qt.AlignVCenter; name: "external"; size: 11; color: dragMouse.containsMouse ? Theme.textPrimary : Theme.textSecondary }
+                        MText { Layout.alignment: Qt.AlignVCenter; text: "拖出"; color: dragMouse.containsMouse ? Theme.textPrimary : Theme.textBody; fontSize: Theme.fontSizeXs }
+                    }
 
                     MouseArea {
                         id: dragMouse
@@ -162,7 +191,7 @@ Item {
                                 TransferController.startExternalFileDrag([barRoot.assetId], dragOutPill)
                             }
                         }
-                        onClicked: AppShellController.showToast("按住“↗ 拖出”可将原图拖到其他应用", "info")
+                        onClicked: AppShellController.showToast("按住「拖出」可将原图拖到其他应用", "info")
                     }
                 }
 
@@ -244,6 +273,7 @@ Item {
                     iconName: "close"; tooltipText: "关闭 (Space / Esc)"; buttonSize: 28; circular: true
                     onClicked: barRoot.closeClicked()
                 }
+            }
             }
         }
     }

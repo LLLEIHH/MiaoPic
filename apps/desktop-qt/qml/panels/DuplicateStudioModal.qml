@@ -79,22 +79,41 @@ MModal {
             MText {
                 Layout.fillWidth: true
                 text: StudioController.duplicateScanning
-                    ? "正在扫描重复素材..."
+                    ? "正在扫描重复素材…"
                     : (StudioController.duplicateGroupCount > 0
                         ? ("发现 " + StudioController.duplicateGroupCount + " 组 · "
                             + StudioController.duplicateRedundantCount + " 项重复 · 可释放 "
                             + StudioController.duplicateReclaimableText)
                         : "未发现重复素材")
-                color: StudioController.duplicateGroupCount > 0 ? Theme.textEmphasis : Theme.statusOk
+                color: StudioController.duplicateGroupCount > 0 ? Theme.textEmphasis : Theme.statusOkText
                 fontSize: Theme.fontSizeXs
                 fontWeight: Theme.weightEmphasis
+                tabularNums: true
             }
 
             MButton {
+                id: bulkCleanBtn
+                property bool armed: false
                 visible: StudioController.duplicateRedundantCount > 0 && !LibraryController.readOnly
-                text: "清理其余 " + StudioController.duplicateRedundantCount + " 项"
-                compact: true; pill: true; variant: "primary"
+                text: armed
+                    ? ("确认清理 " + StudioController.duplicateRedundantCount + " 项")
+                    : ("清理其余 " + StudioController.duplicateRedundantCount + " 项…")
+                compact: true; pill: true
+                variant: armed ? "danger" : "default"
+                Timer {
+                    id: dupArmTimer
+                    interval: 4500
+                    repeat: false
+                    onTriggered: bulkCleanBtn.armed = false
+                }
                 onClicked: {
+                    if (!armed) {
+                        armed = true
+                        dupArmTimer.restart()
+                        return
+                    }
+                    dupArmTimer.stop()
+                    armed = false
                     const ids = StudioController.recommendedRedundantIds()
                     if (ids.length > 0) {
                         OrganizeController.removeAssets(ids, dupModal.removeMode())
@@ -106,9 +125,46 @@ MModal {
         }
     }
 
+    // 清晰空态（消除 0 组重复时的 390px 空白区域）
+    Rectangle {
+        visible: !StudioController.duplicateScanning && StudioController.duplicateGroupCount === 0
+        Layout.fillWidth: true
+        Layout.preferredHeight: 168
+        radius: Theme.radiusCard
+        color: Theme.bgSurfaceSubtle
+        border.width: 1
+        border.color: Theme.borderSubtle
+
+        ColumnLayout {
+            anchors.centerIn: parent
+            width: parent.width - 32
+            spacing: 8
+
+            Rectangle {
+                Layout.alignment: Qt.AlignHCenter
+                implicitWidth: 40; implicitHeight: 40; radius: 20
+                color: Theme.statusOkSoft
+                MIcon { anchors.centerIn: parent; name: "check"; size: 18; color: Theme.statusOkText }
+            }
+            MText {
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignHCenter
+                text: "当前素材库中未发现重复文件"
+                color: Theme.textPrimary; fontSize: Theme.fontSizeSm; fontWeight: Theme.weightEmphasis
+            }
+            MText {
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignHCenter
+                text: "已按文件哈希与视觉特征核验完毕，可随时重新扫描"
+                color: Theme.textMuted; fontSize: Theme.fontSizeXs; wrap: true
+            }
+        }
+    }
+
     // 分组列表（虚拟化 ListView 仅实例化视口内分组，关闭时自动清空）
     ListView {
         id: groupsList
+        visible: StudioController.duplicateGroupCount > 0
         Layout.fillWidth: true
         Layout.preferredHeight: 390
         spacing: 10
@@ -137,12 +193,12 @@ MModal {
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: 6
-                    MPill { label: "组 #" + (grpCard.index + 1); active: true }
+                    MPill { label: "组 #" + (grpCard.index + 1); active: true; interactive: false; tabularNums: true }
                     MText {
                         Layout.fillWidth: true
                         text: (grpCard.modelData.items ? grpCard.modelData.items.length : 0)
                             + " 张 · 可释放 " + String(grpCard.modelData.reclaimableText || "0 B")
-                        color: Theme.textSecondary; fontSize: Theme.fontSizeXs
+                        color: Theme.textSecondary; fontSize: Theme.fontSizeXs; tabularNums: true
                     }
                 }
 
@@ -187,7 +243,7 @@ MModal {
                                         color: Theme.statusOk
                                         MText {
                                             id: keepLbl; anchors.centerIn: parent; text: "推荐保留"
-                                            color: "#FFFFFF"; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis
+                                            color: Theme.textOnStatusOk; fontSize: Theme.fontSize2xs; fontWeight: Theme.weightEmphasis
                                         }
                                     }
                                 }
@@ -204,11 +260,11 @@ MModal {
                                     MText {
                                         Layout.fillWidth: true
                                         text: String(itemTile.modelData.dimensions || "—") + " · " + String(itemTile.modelData.fileSizeText || "")
-                                        color: Theme.textMuted; fontSize: Theme.fontSizeXs; elideRight: true
+                                        color: Theme.textMuted; fontSize: Theme.fontSize2xs; tabularNums: true; elideRight: true
                                     }
                                     MButton {
                                         visible: !itemTile.keep && !LibraryController.readOnly
-                                        text: "删除"; compact: true; variant: "danger"
+                                        text: dupModal.removeMode() === "trash" ? "移入回收站" : "移除索引"; compact: true; variant: "danger"
                                         onClicked: {
                                             OrganizeController.removeAssets([String(itemTile.modelData.id)], dupModal.removeMode())
                                             Qt.callLater(dupModal.rescan)

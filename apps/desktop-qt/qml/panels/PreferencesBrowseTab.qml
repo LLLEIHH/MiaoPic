@@ -144,7 +144,7 @@ ColumnLayout {
 
     MSettingsRow {
         showDivider: false
-        title: "幻灯片间隔 (" + ShortcutRegistry.seqLightboxSlideshow + ")"
+        title: "幻灯片间隔 (" + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqLightboxSlideshow) + ")"
         MOptionChipsRow {
             model: [2, 3, 5, 8]
             labelSuffix: "s"

@@ -77,6 +77,16 @@ QSize defaultPrimaryWindowSize() noexcept {
     return QSize(1467, 1067);
 }
 
+bool probeSystemReducedMotion() noexcept {
+#ifdef Q_OS_WIN
+    BOOL clientAreaAnimation = TRUE;
+    if (::SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &clientAreaAnimation, 0)) {
+        return clientAreaAnimation == FALSE;
+    }
+#endif
+    return false;
+}
+
 }  // namespace
 
 AppShellController::AppShellController(QObject* parent)
@@ -246,6 +256,17 @@ void AppShellController::setGlassBlurEnabled(bool v) {
     emit boardWindowGlassActiveChanged();
     scheduleSaveState();
 }
+void AppShellController::setMotionMode(const QString& mode) {
+    setPersisted(m_motionMode,
+                 PropUtil::normalizeChoice(mode.trimmed().toLower(), {"full", "reduced"},
+                                           QStringLiteral("system")),
+                 &AppShellController::motionModeChanged);
+}
+bool AppShellController::reducedMotion() const noexcept {
+    if (m_motionMode == QStringLiteral("reduced")) return true;
+    if (m_motionMode == QStringLiteral("full")) return false;
+    return probeSystemReducedMotion();
+}
 void AppShellController::setLightboxDefaultBg(const QString& bg) {
     setPersisted(m_lightboxDefaultBg,
                  PropUtil::normalizeChoice(bg, {"dark", "mid", "light", "checker"},
@@ -290,6 +311,7 @@ void AppShellController::resetUiDefaults() {
     setAccentPreset(QStringLiteral("orange"));
     setIconStyle(QStringLiteral("outline"));
     setGlassBlurEnabled(true);
+    setMotionMode(QStringLiteral("system"));
     setSidebarCollapsed(false);
     setSidebarWidth(kDefaultSidebarWidth);
     setInspectorPinned(false);
@@ -891,6 +913,7 @@ void AppShellController::loadState() {
         obj.value(QStringLiteral("iconStyle")).toString().trimmed().toLower(), {"solid-color"},
         QStringLiteral("outline"));
     m_glassBlurEnabled = bVal("glassBlurEnabled", true);
+    m_motionMode = choice("motionMode", {"full", "reduced"}, "system");
     m_lightboxDefaultBg = choice("lightboxDefaultBg", {"dark", "mid", "light", "checker"}, "auto");
     m_slideshowIntervalSec = iVal("slideshowIntervalSec", 3, 2, 30);
     m_thumbMode = choice("thumbMode", {"speed"}, "quality");
@@ -956,6 +979,7 @@ void AppShellController::saveState() const {
             {QStringLiteral("accentPreset"), m_accentPreset},
             {QStringLiteral("iconStyle"), m_iconStyle},
             {QStringLiteral("glassBlurEnabled"), m_glassBlurEnabled},
+            {QStringLiteral("motionMode"), m_motionMode},
             {QStringLiteral("lightboxDefaultBg"), m_lightboxDefaultBg},
             {QStringLiteral("slideshowIntervalSec"), m_slideshowIntervalSec},
             {QStringLiteral("thumbMode"), m_thumbMode},

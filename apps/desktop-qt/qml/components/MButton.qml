@@ -21,9 +21,14 @@ Button {
     leftPadding: control.compact ? 11 : 15
     rightPadding: control.compact ? 11 : 15
     hoverEnabled: true
-    focusPolicy: Qt.NoFocus
-    scale: (control.down && control.enabled) ? 0.965 : 1.0
+    focusPolicy: Qt.TabFocus
+    opacity: control.enabled ? 1.0 : Theme.disabledOpacity
+    scale: (control.down && control.enabled) ? 0.97 : 1.0
+    Behavior on opacity { NumberAnimation { duration: Theme.animMicro } }
     Behavior on scale { NumberAnimation { duration: Theme.animInstant; easing.type: Easing.OutCubic } }
+
+    Accessible.role: Accessible.Button
+    Accessible.name: control.text
 
     HoverHandler {
         cursorShape: control.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
@@ -49,13 +54,12 @@ Button {
     background: Rectangle {
         radius: control.pill ? Math.round(height * 0.5) : Theme.radiusSm
         antialiasing: true
-        opacity: control.enabled ? 1.0 : 0.38
         color: {
             if (control.variant === "primary") {
                 return control.down ? Theme.accentPressed : (control.hovered ? Theme.accentHover : Theme.accent)
             }
             if (control.variant === "danger") {
-                return control.down ? Theme.dangerHover : (control.hovered ? Theme.dangerHover : Theme.dangerSoft)
+                return control.down ? Theme.dangerPressed : (control.hovered ? Theme.dangerHover : Theme.dangerSoft)
             }
             if (control.variant === "ghost") {
                 if (control.active) return Theme.accentSoft
@@ -70,13 +74,25 @@ Button {
         Behavior on color { ColorAnimation { duration: Theme.animMicro } }
         Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
 
+        // 键盘焦点外环（仅 Tab 导航可见，不影响鼠标点击观感）
+        Rectangle {
+            anchors { fill: parent; margins: -2 }
+            z: -1
+            radius: parent.radius + 2
+            color: "transparent"
+            border.width: Theme.focusRingWidth
+            border.color: Theme.focusRingColor
+            opacity: control.visualFocus ? 0.85 : 0.0
+            Behavior on opacity { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic } }
+        }
+
         // 主操作按钮顶部微光折射边
         Rectangle {
             visible: control.variant === "primary" && control.enabled
             anchors { left: parent.left; right: parent.right; top: parent.top; leftMargin: control.pill ? 10 : 4; rightMargin: control.pill ? 10 : 4; topMargin: 1 }
             height: 1
             radius: 0.5
-            color: Theme.isDark ? "#33FFFFFF" : "#44FFFFFF"
+            color: Theme.highlightPrimaryTop
         }
     }
 }

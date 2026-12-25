@@ -14,7 +14,6 @@ Item {
     property Item backdropSource: null
     property bool scrollThrottled: false
     property bool backdropFrozen: false
-    property string hoveredName: ""
 
     signal colorChosen(string colorToken)
     signal clearRequested()
@@ -28,10 +27,10 @@ Item {
     scale: hueBar.visualOpen ? 1.0 : 0.96
     transform: Translate {
         y: hueBar.visualOpen ? 0 : -10
-        Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
+        Behavior on y { NumberAnimation { duration: hueBar.visualOpen ? Theme.animFast : Theme.animExit; easing.type: Easing.OutQuart } }
     }
-    Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
-    Behavior on scale { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
+    Behavior on opacity { NumberAnimation { duration: hueBar.visualOpen ? Theme.animFast : Theme.animExit; easing.type: Easing.OutCubic } }
+    Behavior on scale { NumberAnimation { duration: hueBar.visualOpen ? Theme.animFast : Theme.animExit; easing.type: Easing.OutQuart } }
 
     GlassSurface {
         anchors.fill: parent
@@ -40,7 +39,7 @@ Item {
         freezeBackdrop: hueBar.backdropFrozen
         tintColor: Theme.glassHud
         borderColor: Theme.borderHud
-        cornerRadius: 19
+        cornerRadius: Math.round(height * 0.5)
         enableShadow: true
         shadowOffsetY: Theme.isDark ? 7.0 : 5.0
         shadowBlur: Theme.isDark ? 16.0 : 12.0
@@ -70,18 +69,16 @@ Item {
                         width: 18; height: 18; radius: 9
                         antialiasing: true
                         color: swItem.chex.length > 0 ? swItem.chex : Theme.accent
-                        scale: swHover.pressed ? 0.90 : (swHover.containsMouse ? 1.24 : 1.0)
+                        scale: swHover.pressed ? 0.92 : (swHover.containsMouse ? 1.16 : 1.0)
                         border.width: swHover.containsMouse ? 2 : 1
                         border.color: swHover.containsMouse ? Theme.textPrimary : Theme.borderSubtle
-                        Behavior on scale { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutBack; easing.overshoot: 1.2 } }
+                        Behavior on scale { NumberAnimation { duration: Theme.animInstant; easing.type: Easing.OutCubic } }
                         Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
                     }
 
                     MouseArea {
                         id: swHover
                         anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                        onEntered: hueBar.hoveredName = swItem.cname
-                        onExited: if (hueBar.hoveredName === swItem.cname) hueBar.hoveredName = ""
                         onClicked: hueBar.colorChosen("C=" + swItem.cname)
                     }
                     MTooltip { visible: swHover.containsMouse; text: swItem.cname }
@@ -90,6 +87,6 @@ Item {
         }
 
         MButton { visible: LibraryController.searchActive; text: "重置"; compact: true; pill: true; variant: "ghost"; onClicked: hueBar.clearRequested() }
-        MIconButton { iconName: "close"; iconSize: 12; tooltipText: "收起"; buttonSize: 22; circular: true; onClicked: AppShellController.hueExplorerOpen = false }
+        MIconButton { iconName: "close"; iconSize: 12; tooltipText: "收起"; buttonSize: 24; circular: true; onClicked: AppShellController.hueExplorerOpen = false }
     }
 }

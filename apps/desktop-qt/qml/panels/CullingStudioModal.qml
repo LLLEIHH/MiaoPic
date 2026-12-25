@@ -111,15 +111,32 @@ MModal {
         Layout.fillWidth: true
         Layout.preferredHeight: 160
         visible: !AiMcpController.cullingScanning && AiMcpController.cullingClusters.length === 0
-        radius: Theme.radiusSm
+        radius: Theme.radiusCard
         color: Theme.bgSurfaceSubtle
-        border.width: 0
+        border.width: 1
+        border.color: Theme.borderSubtle
 
-        MText {
+        ColumnLayout {
             anchors.centerIn: parent
-            text: "未发现满足当前阈值的近似废片抽卡簇（可适当调低阈值或先在「本地多模态」中建立视觉向量索引）"
-            color: Theme.textMuted
-            fontSize: Theme.fontSizeXs
+            width: parent.width - 40
+            spacing: 6
+            MText {
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignHCenter
+                text: "未发现满足当前阈值的近似废片抽卡簇"
+                color: Theme.textPrimary
+                fontSize: Theme.fontSizeSm
+                fontWeight: Theme.weightEmphasis
+                wrap: true
+            }
+            MText {
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignHCenter
+                text: "可适当调低相似度阈值，或先在「设置 → 本地离线 AI」中建立视觉向量索引"
+                color: Theme.textMuted
+                fontSize: Theme.fontSizeXs
+                wrap: true
+            }
         }
     }
 
@@ -158,7 +175,7 @@ MModal {
                     Layout.fillWidth: true
                     spacing: 6
 
-                    MPill { label: "簇 #" + (clusterCard.index + 1); active: true }
+                    MPill { label: "簇 #" + (clusterCard.index + 1); active: true; interactive: false; tabularNums: true }
                     MText {
                         Layout.fillWidth: true
                         text: clusterCard.itemsArr.length + " 张 · 相似度 "
@@ -166,6 +183,7 @@ MModal {
                             + String(clusterCard.modelData.signal || "visual")
                         color: Theme.textSecondary
                         fontSize: Theme.fontSizeXs
+                        tabularNums: true
                     }
 
                     MButton {
@@ -239,18 +257,19 @@ MModal {
                                         color: Theme.statusOk
                                         MText {
                                             id: keepTxt; anchors.centerIn: parent; text: "推荐保留"
-                                            color: "#FFFFFF"; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis
+                                            color: Theme.textOnStatusOk; fontSize: Theme.fontSize2xs; fontWeight: Theme.weightEmphasis
                                         }
                                     }
 
                                     Rectangle {
                                         anchors { top: parent.top; right: parent.right }
                                         width: sharpTxt.implicitWidth + 10; height: 20; radius: Theme.radiusXs
-                                        color: Theme.isDark ? "#CC0F172A" : "#D91E293B"
+                                        color: Theme.glassBadge
+                                        border.width: 1; border.color: Theme.borderSubtle
                                         MText {
                                             id: sharpTxt; anchors.centerIn: parent
                                             text: "锐度 " + Number(tile.modelData.sharpnessScore || 0).toFixed(1)
-                                            color: "#FFFFFF"; fontSize: Theme.fontSizeXs
+                                            color: Theme.textPrimary; fontFamily: Theme.fontMono; tabularNums: true; fontSize: Theme.fontSize2xs
                                         }
                                     }
                                 }

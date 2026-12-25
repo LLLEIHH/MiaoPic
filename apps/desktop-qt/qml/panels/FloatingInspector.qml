@@ -58,10 +58,10 @@ Item {
             ]
         }
         return [
-            { k: "选中", v: inspectorRoot.selectedCount > 0 ? (inspectorRoot.selectedCount + " 项") : "—" },
+            { k: "已选", v: inspectorRoot.selectedCount > 0 ? (inspectorRoot.selectedCount + " 项") : "—" },
             { k: "分辨率", v: inspectorRoot.assetDimensions },
             { k: "格式", v: inspectorRoot.assetFormat },
-            { k: "渲染", v: AppShellController.textEngineSummary }
+            { k: "图库", v: LibraryController.libraryOpen ? (LibraryController.currentAssetCount + " 项") : "未打开" }
         ]
     }
 
@@ -90,9 +90,9 @@ Item {
         x: inspectorRoot.usingExternalReveal
             ? ((1.0 - inspectorRoot.externalReveal) * inspectorRoot.externalSlideDistance)
             : (inspectorRoot.open ? 0 : 28)
-        Behavior on x { enabled: !inspectorRoot.usingExternalReveal; NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutQuart } }
+        Behavior on x { enabled: !inspectorRoot.usingExternalReveal; NumberAnimation { duration: inspectorRoot.open ? Theme.animNormal : Theme.animExit; easing.type: Easing.OutQuart } }
     }
-    Behavior on opacity { enabled: !inspectorRoot.usingExternalReveal; NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+    Behavior on opacity { enabled: !inspectorRoot.usingExternalReveal; NumberAnimation { duration: inspectorRoot.open ? Theme.animFast : Theme.animExit; easing.type: Easing.OutCubic } }
 
     // 磨砂玻璃悬浮底板（画廊退避模式下与缩略图零重叠，复用系统原生 Acrylic 玻璃免除整屏空白 FBO 抓拍；灯箱叠层模式下按需启用实时穿透模糊）
     GlassSurface {
@@ -239,11 +239,25 @@ Item {
                                     : (inspectorRoot.selectedCount > 1 ? ("已选 " + inspectorRoot.selectedCount + " 项") : inspectorRoot.assetTitle)
                                 when: !inlineTitleInput.activeFocus; restoreMode: Binding.RestoreNone
                             }
-                            onAccepted: {
+                            function commitInlineRename(): void {
                                 if (!inspectorRoot.hasDetail || LibraryController.readOnly) return
                                 const next = text.trim()
-                                if (next.length > 0 && next !== String(inspectorRoot.detail.fileName)) AssetContextController.renameSingle(inspectorRoot.detailId, next)
+                                if (next.length > 0 && next !== String(inspectorRoot.detail.fileName)) {
+                                    AssetContextController.renameSingle(inspectorRoot.detailId, next)
+                                } else {
+                                    text = String(inspectorRoot.detail.fileName)
+                                }
+                            }
+                            onAccepted: {
+                                commitInlineRename()
                                 focus = false
+                            }
+                            onEditingFinished: commitInlineRename()
+                            Keys.onEscapePressed: (ev) => {
+                                if (inspectorRoot.hasDetail) text = String(inspectorRoot.detail.fileName)
+                                focus = false
+                                AppShellController.requestCanvasFocus()
+                                ev.accepted = true
                             }
                         }
                         MIcon {
@@ -331,21 +345,48 @@ Item {
                 }
             }
 
+            // 未选中素材时的简洁引导态（隐藏无意义的占位色条与空白规格卡）
+            Rectangle {
+                visible: !inspectorRoot.hasDetail && inspectorRoot.selectedCount === 0
+                Layout.fillWidth: true; Layout.minimumWidth: 0
+                implicitHeight: 96
+                radius: Theme.radiusCard
+                color: Theme.bgSurfaceSubtle
+                border.width: 1; border.color: Theme.borderSubtle
+
+                ColumnLayout {
+                    anchors.centerIn: parent
+                    width: parent.width - 28
+                    spacing: 6
+
+                    MIcon { Layout.alignment: Qt.AlignHCenter; name: "inspector"; size: 18; color: Theme.textMuted }
+                    MText {
+                        Layout.fillWidth: true
+                        horizontalAlignment: Text.AlignHCenter
+                        text: "选择素材查看色彩、EXIF 与规格"
+                        color: Theme.textSecondary
+                        fontSize: Theme.fontSizeXs
+                        wrap: true
+                    }
+                }
+            }
+
             // 交互式主色调色谱带
             ColumnLayout {
+                visible: inspectorRoot.hasDetail
                 Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 6
 
                 RowLayout {
                     Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 4
                     MText { Layout.fillWidth: true; Layout.minimumWidth: 0; text: "主色调"; color: Theme.textSecondary; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; elideRight: true }
-                    MText { visible: inspectorRoot.hoveredHex.length > 0; text: inspectorRoot.hoveredHex; color: Theme.accentText; fontFamily: Theme.fontMono; fontSize: Theme.fontSizeXs }
+                    MText { visible: inspectorRoot.hoveredHex.length > 0; text: inspectorRoot.hoveredHex; color: Theme.accentText; fontFamily: Theme.fontMono; tabularNums: true; fontSize: Theme.fontSizeXs }
                     Repeater {
                         model: inspectorRoot.paletteExportModes
                         delegate: Rectangle {
                             id: cpChip
                             required property var modelData
                             visible: inspectorRoot.detailPalettes.length > 0 && inspectorRoot.hoveredHex.length === 0
-                            implicitWidth: cpLbl.implicitWidth + 10; implicitHeight: 20; radius: 10
+                            implicitWidth: cpLbl.implicitWidth + 10; implicitHeight: 20; radius: Math.round(implicitHeight * 0.5)
                             color: cpMouse.pressed ? Theme.accentRing : (cpMouse.containsMouse ? Theme.accentSoft : "transparent")
                             Behavior on color { ColorAnimation { duration: Theme.animMicro } }
                             MText { id: cpLbl; anchors.centerIn: parent; text: String(cpChip.modelData.lbl); color: cpMouse.containsMouse ? Theme.accentText : Theme.textMuted; fontSize: Theme.fontSizeXs }
@@ -403,7 +444,7 @@ Item {
                 }
             }
 
-            Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.borderSubtle; opacity: 0.7 }
+            Rectangle { visible: inspectorRoot.hasDetail; Layout.fillWidth: true; implicitHeight: 1; color: Theme.borderSubtle; opacity: 0.7 }
 
             // 组织归档区：文件夹 / 标签 / 备注
             InspectorFolders { visible: inspectorRoot.hasDetail; assetId: inspectorRoot.detailId; folders: inspectorRoot.detailFolders; readOnly: LibraryController.readOnly; inspectorItem: inspectorRoot }
@@ -433,23 +474,24 @@ Item {
                 readOnly: LibraryController.readOnly
             }
 
-            Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.borderSubtle; opacity: 0.7 }
+            Rectangle { visible: inspectorRoot.hasDetail || inspectorRoot.selectedCount > 0; Layout.fillWidth: true; implicitHeight: 1; color: Theme.borderSubtle; opacity: 0.7 }
 
-            // 2×2 Bento 核心规格卡片（数值优先）
+            // 2×2 Bento 核心规格卡片（等宽数字优先）
             GridLayout {
+                visible: inspectorRoot.hasDetail || inspectorRoot.selectedCount > 0
                 Layout.fillWidth: true; Layout.minimumWidth: 0; columns: 2; columnSpacing: 8; rowSpacing: 8
                 Repeater {
                     model: inspectorRoot.monoMatrixCards()
                     delegate: Rectangle {
                         id: mCell
                         required property var modelData
-                        Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.preferredWidth: 1; implicitHeight: 52
+                        Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.preferredWidth: 1; implicitHeight: 54
                         radius: Theme.radiusMd; color: Theme.bgSurfaceSubtle; border.width: 1; border.color: Theme.borderSubtle
                         Column {
                             anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 10; rightMargin: 10 }
                             spacing: 3
-                            MText { width: parent.width; text: String(mCell.modelData.k); color: Theme.textMuted; fontSize: Theme.fontSizeXs; elideRight: true }
-                            MText { width: parent.width; text: String(mCell.modelData.v); color: Theme.textPrimary; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; elideRight: true }
+                            MText { width: parent.width; text: String(mCell.modelData.k); color: Theme.textMuted; fontSize: Theme.fontSize2xs; elideRight: true }
+                            MText { width: parent.width; text: String(mCell.modelData.v); color: Theme.textPrimary; fontFamily: Theme.fontMono; tabularNums: true; fontSize: Theme.fontSizeSm; fontWeight: Theme.weightEmphasis; elideRight: true }
                         }
                     }
                 }
@@ -465,7 +507,7 @@ Item {
                         id: extRow
                         required property var modelData
                         Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 6
-                        MText { Layout.preferredWidth: 52; Layout.minimumWidth: 52; Layout.alignment: Qt.AlignTop; text: String(extRow.modelData.k); color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+                        MText { Layout.preferredWidth: Theme.inspectorKeyWidth; Layout.minimumWidth: Theme.inspectorKeyWidth; Layout.alignment: Qt.AlignTop; text: String(extRow.modelData.k); color: Theme.textMuted; fontSize: Theme.fontSizeXs }
                         TextEdit {
                             Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.preferredWidth: 0; Layout.alignment: Qt.AlignTop
                             readOnly: true; selectByMouse: true; wrapMode: TextEdit.WrapAtWordBoundaryOrAnywhere

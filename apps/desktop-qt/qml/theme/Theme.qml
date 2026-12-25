@@ -13,6 +13,12 @@ QtObject {
     readonly property bool isDark: AppShellController.isDarkTheme
     readonly property bool windowGlassActive: AppShellController.windowGlassActive
     readonly property bool boardWindowGlassActive: AppShellController.boardWindowGlassActive
+    readonly property string motionMode: AppShellController.motionMode
+    readonly property bool reducedMotion: AppShellController.reducedMotion
+
+    function motion(ms: int): int {
+        return theme.reducedMotion ? 0 : ms
+    }
 
     function toggleTheme(): void {
         AppShellController.toggleTheme()
@@ -73,6 +79,19 @@ QtObject {
     readonly property color bgHover:          isDark ? "#14FFFFFF" : "#0E121218"
     readonly property color bgPressed:        isDark ? "#20FFFFFF" : "#17121218"
     readonly property color bgChip:           isDark ? "#12FFFFFF" : "#0B121218"
+    readonly property color bgTrack:          isDark ? "#24FFFFFF" : "#1A121218"
+    readonly property color sliderTrack:      isDark ? "#2AFFFFFF" : "#22121218"
+    readonly property color sliderThumb:      isDark ? "#F4F4F7" : "#FFFFFF"
+    readonly property color switchTrackOff:   isDark ? "#26FFFFFF" : "#22121218"
+    readonly property color switchTrackOffHover: isDark ? "#38FFFFFF" : "#30121218"
+    readonly property color switchKnob:       "#FFFFFF"
+    readonly property color bgSegmentPill:    isDark ? "#28FFFFFF" : "#FFFFFF"
+    readonly property color highlightPrimaryTop: isDark ? "#33FFFFFF" : "#44FFFFFF"
+    readonly property color bgModalFallback:  isDark ? "#F7151519" : "#FCF9F9FB"
+    readonly property color bgModalSidebar:   isDark ? "#5909090B" : "#66E6E6EB"
+    readonly property color bgDropOverlay:    isDark ? "#CC121216" : "#E6F4F4F7"
+    readonly property color cropMaskScrim:    "#9E000000"
+    readonly property real  disabledOpacity:  0.40
 
     readonly property color borderSubtle:     isDark ? "#12FFFFFF" : "#11121218"
     readonly property color borderHud:        isDark ? "#24FFFFFF" : "#1B121218"
@@ -85,12 +104,12 @@ QtObject {
     readonly property color shadowCardColor:  isDark ? "#14000000" : "#05101018"
     readonly property color shadowCardHover:  isDark ? "#26000000" : "#0C101018"
 
-    // ═══════════════════════ 4. 四级精密排版对比度层级 ═══════════════════════
+    // ═══════════════════════ 4. 四级精密排版对比度层级（WCAG AA 对齐） ═══════════════════════
     readonly property color textPrimary:      isDark ? "#F5F5F7" : "#121216"
     readonly property color textEmphasis:     isDark ? "#EAEAEF" : "#1C1C22"
     readonly property color textBody:         isDark ? (windowGlassActive ? "#E2E2EA" : "#D4D4DC") : (windowGlassActive ? "#1E1E26" : "#2E2E36")
-    readonly property color textSecondary:    isDark ? (windowGlassActive ? "#B8B8C4" : "#9494A0") : (windowGlassActive ? "#3A3A46" : "#63636E")
-    readonly property color textMuted:        isDark ? (windowGlassActive ? "#9494A2" : "#6E6E7A") : (windowGlassActive ? "#545462" : "#8A8A96")
+    readonly property color textSecondary:    isDark ? (windowGlassActive ? "#B8B8C4" : "#9898A6") : (windowGlassActive ? "#3A3A46" : "#585864")
+    readonly property color textMuted:        isDark ? (windowGlassActive ? "#9898A6" : "#888896") : (windowGlassActive ? "#525260" : "#666672")
 
     // ═══════════════════════ 5. 主题强调色系统（4 档预设，明暗双态光学平衡） ═══════════════════════
     readonly property string accentPreset:    AppShellController.accentPreset
@@ -132,6 +151,10 @@ QtObject {
         return isDark ? "#FF8254" : "#C93E0C"
     }
     readonly property color textOnAccent:     (accentPreset === "mono" && isDark) ? "#111114" : "#FFFFFF"
+    readonly property color textOnDanger:     "#FFFFFF"
+    readonly property color textOnStatusOk:   isDark ? "#0B1410" : "#FFFFFF"
+    readonly property color focusRingColor:   accentRing
+    readonly property int   focusRingWidth:   2
     readonly property color textSelectionBg: {
         if (accentPreset === "cobalt")  return isDark ? "#544C8DFF" : "#382563EB"
         if (accentPreset === "emerald") return isDark ? "#5422C993" : "#38059669"
@@ -140,15 +163,35 @@ QtObject {
     }
     readonly property color textSelectionFg:  textPrimary
     readonly property color statusOk:         isDark ? "#34D399" : "#10B981"
+    readonly property color statusOkSoft:     isDark ? "#2234D399" : "#1610B981"
+    readonly property color statusOkRing:     isDark ? "#5234D399" : "#4210B981"
+    readonly property color statusOkText:     isDark ? "#34D399" : "#047857"
     readonly property color statusBusy:       isDark ? "#F59E0B" : "#D97706"
     readonly property color statusBusySoft:   isDark ? "#22F59E0B" : "#16D97706"
     readonly property color statusBusyRing:   isDark ? "#54F59E0B" : "#45D97706"
     readonly property color statusError:      isDark ? "#F87171" : "#DC2626"
     readonly property color dangerSoft:       isDark ? "#22F87171" : "#14DC2626"
     readonly property color dangerHover:      isDark ? "#36F87171" : "#22DC2626"
+    readonly property color dangerPressed:    isDark ? "#4AF87171" : "#30DC2626"
     readonly property color dangerRing:       isDark ? "#5CF87171" : "#48DC2626"
     readonly property color starActive:       accent
     readonly property color syntaxText:       isDark ? "#38BDF8" : "#0369A1"
+
+    // 文件夹统一预设色板（菜单快捷 8 色与完整 12 色单一真相源）
+    readonly property var folderQuickSwatches: [
+        { name: "珊瑚红", hex: "#E55B5B" }, { name: "琥珀橙", hex: "#E88B38" },
+        { name: "暖金黄", hex: "#DCA82B" }, { name: "翡翠绿", hex: "#34A86C" },
+        { name: "青碧蓝", hex: "#26A6A6" }, { name: "晴空蓝", hex: "#3B82F6" },
+        { name: "靛罗紫", hex: "#7C5CE6" }, { name: "樱花粉", hex: "#D9569B" }
+    ]
+    readonly property var folderColorPresets: [
+        { name: "珊瑚红", hex: "#E55B5B" }, { name: "暖砖红", hex: "#D9534F" },
+        { name: "琥珀橙", hex: "#E88B38" }, { name: "暖金黄", hex: "#DCA82B" },
+        { name: "橄榄绿", hex: "#7FA63E" }, { name: "翡翠绿", hex: "#34A86C" },
+        { name: "青碧蓝", hex: "#26A6A6" }, { name: "晴空蓝", hex: "#3B82F6" },
+        { name: "钴海蓝", hex: "#4E78E8" }, { name: "靛罗紫", hex: "#7C5CE6" },
+        { name: "樱花粉", hex: "#D9569B" }, { name: "石墨灰", hex: "#7E8392" }
+    ]
 
     // 业务语义别名
     readonly property color bgChrome:         bgHudSolid
@@ -178,12 +221,15 @@ QtObject {
     readonly property string fontFamily:      fontFamilyUI
     readonly property string monoFamily:      fontMono
 
+    readonly property int fontSize2xs:        11
     readonly property int fontSizeXs:         12
-    readonly property int fontSizeSm:         12
+    readonly property int fontSizeSm:         13
     readonly property int fontSizeMd:         14
     readonly property int fontSizeLg:         16
+    readonly property int fontSizeXl:         19
 
     readonly property int weightRegular:      Font.Normal
+    readonly property int weightMedium:       Font.Medium
     readonly property int weightEmphasis:     Font.DemiBold
 
     // ═══════════════════════ 7. 统一圆角与建筑网格尺寸 ═══════════════════════
@@ -206,9 +252,21 @@ QtObject {
 
     readonly property int controlHeight:      32
     readonly property int controlHeightSm:    26
-    readonly property int spacingMd:          12
+    readonly property int modalFooterHeight:  44
+    readonly property int inspectorKeyWidth:  64
+    readonly property int formLabelWidth:     72
+    readonly property int modalWidthSm:       420
+    readonly property int modalWidthMd:       540
+    readonly property int modalWidthLg:       720
+    readonly property int modalWidthXl:       820
 
-    // ═══════════════════════ 8. 磨砂光学与自然动效编排参数 ═══════════════════════
+    readonly property int spacingXs:          4
+    readonly property int spacingSm:          8
+    readonly property int spacingMd:          12
+    readonly property int spacingLg:          16
+    readonly property int spacingXl:          24
+
+    // ═══════════════════════ 8. 磨砂光学与自然动效编排参数（遵循系统减弱动效） ═══════════════════════
     readonly property int  glassBlurMax:              48
     readonly property real glassBlurStrength:         0.88
     readonly property real glassBlurMultiplier:       0.0
@@ -220,9 +278,11 @@ QtObject {
     readonly property real glassChromeCaptureScale:   0.35
     readonly property real glassSaturation:           isDark ? 0.24 : 0.34
 
-    readonly property int animInstant:        90
-    readonly property int animMicro:          130
-    readonly property int animFast:           185
-    readonly property int animNormal:         240
-    readonly property int animModal:          210
+    readonly property int animInstant:        motion(90)
+    readonly property int animExit:           motion(115)
+    readonly property int animMicro:          motion(130)
+    readonly property int animFast:           motion(185)
+    readonly property int animModal:          motion(210)
+    readonly property int animNormal:         motion(240)
+    readonly property int animPulse:          520
 }

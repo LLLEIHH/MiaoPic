@@ -17,14 +17,21 @@ Item {
     property bool showReset: false
     property int menuInnerWidth: 248
 
-    // 6 个适配 0 饱和度暗黑画布的低饱和色点（严格对齐设计规范）
-    readonly property var presets: [
+    // 6 个明暗双态自适应低饱和色点（暗室护眼深调 / 明室柔纸浅调，确保文字对比度 ≥ 7:1）
+    readonly property var presets: Theme.isDark ? [
         { name: "中性灰", hex: "#2A2A2A", border: "#484848" },
         { name: "暖黄",   hex: "#4A4226", border: "#786B3E" },
         { name: "灰蓝",   hex: "#25364A", border: "#3E5A7A" },
         { name: "灰绿",   hex: "#243D32", border: "#3B6653" },
         { name: "暗紫",   hex: "#392947", border: "#5E4575" },
         { name: "暗红",   hex: "#4A2628", border: "#783E42" }
+    ] : [
+        { name: "柔纸灰", hex: "#ECECEF", border: "#C8C8D2" },
+        { name: "暖米黄", hex: "#F6EED9", border: "#D6C59A" },
+        { name: "晴雾蓝", hex: "#E4EEF8", border: "#B0C8E2" },
+        { name: "薄荷绿", hex: "#E2F1EA", border: "#A8D0BD" },
+        { name: "淡烟紫", hex: "#EFE8F7", border: "#C9B6E0" },
+        { name: "浅绯红", hex: "#F8E6E7", border: "#DFB2B5" }
     ]
 
     signal swatchChosen(string hex, string borderHex)
@@ -59,7 +66,7 @@ Item {
         MText {
             text: swatchRoot.label
             color: swatchRoot.barEnabled ? Theme.textBody : Theme.textMuted
-            fontSize: Theme.fontSizeMd
+            fontSize: Theme.fontSizeSm
         }
 
         Item { Layout.fillWidth: true }

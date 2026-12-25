@@ -46,14 +46,14 @@ Item {
     width: implicitWidth
     height: Theme.dockHeight
 
-    Behavior on width { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutQuart } }
+    Behavior on width { NumberAnimation { id: dockWidthAnim; duration: Theme.animNormal; easing.type: Easing.OutQuart } }
 
     GlassSurface {
         objectName: "bottomDockGlass"
         anchors.fill: parent
         backdropSource: dockRoot.backdropSource
         throttleActive: dockRoot.scrollThrottled
-        freezeBackdrop: dockRoot.backdropFrozen
+        freezeBackdrop: dockRoot.backdropFrozen || dockWidthAnim.running
         tintColor: Theme.glassHud
         borderColor: Theme.borderHud
         cornerRadius: Theme.radiusDock
@@ -139,22 +139,22 @@ Item {
 
         Rectangle { implicitWidth: 1; implicitHeight: 16; color: Theme.borderSubtle }
 
-        // 2. 极简缩放滑轨（2~12 列，悬停浮显列数）
+        // 2. 极简缩放滑轨（2~12 列，与 +/- 键和 Ctrl+滚轮完全一致）
         RowLayout {
             spacing: 4
 
-            MIconButton { iconText: "−"; tooltipText: "缩小 (Ctrl+滚轮)"; buttonSize: 24; circular: true; enabled: AppShellController.galleryColumns < 12; onClicked: AppShellController.galleryColumns = AppShellController.galleryColumns + 1 }
+            MIconButton { iconName: "minus"; iconSize: 13; tooltipText: "缩小 (Ctrl+滚轮)"; buttonSize: 24; circular: true; enabled: AppShellController.galleryColumns < 12; onClicked: AppShellController.galleryColumns = AppShellController.galleryColumns + 1 }
 
             Item {
                 id: colSlider
                 implicitWidth: 68; implicitHeight: 24
-                readonly property real minC: 3
-                readonly property real maxC: 8
+                readonly property real minC: 2
+                readonly property real maxC: 12
                 readonly property real norm: Math.max(0, Math.min(1, (maxC - AppShellController.galleryColumns) / (maxC - minC)))
 
                 Rectangle {
                     anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter }
-                    height: 3; radius: 1.5; color: Theme.borderStrong
+                    height: 3; radius: 1.5; color: Theme.sliderTrack
                     Rectangle {
                         anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
                         width: parent.width * colSlider.norm; radius: 1.5; color: Theme.accent
@@ -166,7 +166,7 @@ Item {
                     x: Math.round((colSlider.width - width) * colSlider.norm); anchors.verticalCenter: parent.verticalCenter
                     width: colMouse.pressed ? 14 : (colMouse.containsMouse ? 13 : 11)
                     height: width; radius: width * 0.5
-                    color: Theme.isDark ? "#F5F5F7" : "#FFFFFF"
+                    color: Theme.sliderThumb
                     border.width: 2; border.color: Theme.accent
                     Behavior on width { NumberAnimation { duration: Theme.animInstant; easing.type: Easing.OutCubic } }
                     Behavior on x { enabled: !colMouse.pressed; NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
@@ -181,12 +181,12 @@ Item {
                 MTooltip { visible: colMouse.containsMouse || colMouse.pressed; text: AppShellController.galleryColumns + " 列" }
             }
 
-            MIconButton { iconText: "+"; tooltipText: "放大 (Ctrl+滚轮)"; buttonSize: 24; circular: true; enabled: AppShellController.galleryColumns > 2; onClicked: AppShellController.galleryColumns = AppShellController.galleryColumns - 1 }
+            MIconButton { iconName: "plus"; iconSize: 13; tooltipText: "放大 (Ctrl+滚轮)"; buttonSize: 24; circular: true; enabled: AppShellController.galleryColumns > 2; onClicked: AppShellController.galleryColumns = AppShellController.galleryColumns - 1 }
 
             MText {
                 text: String(AppShellController.galleryColumns)
-                color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontFamily: Theme.fontMono
-                Layout.minimumWidth: 14; horizontalAlignment: Text.AlignHCenter
+                color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontFamily: Theme.fontMono; tabularNums: true
+                Layout.minimumWidth: 16; horizontalAlignment: Text.AlignHCenter
             }
         }
 

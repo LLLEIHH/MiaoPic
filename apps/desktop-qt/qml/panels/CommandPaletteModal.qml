@@ -146,7 +146,7 @@ MGlassSplitModal {
             pushIfMatch("board", String(b.id), "board", String(b.name), String(Number(b.nodeCount || 0)), "白板", null)
         }
         const tags = LibraryController.tags || []
-        for (let i = 0; i < Math.min(tags.length, 40); ++i) {
+        for (let i = 0; i < tags.length; ++i) {
             const t = tags[i]
             pushIfMatch("tag", String(t.id), "tag", "#" + String(t.name), String(Number(t.assetCount || 0)), "标签", null)
         }
@@ -255,6 +255,7 @@ MGlassSplitModal {
                         Keys.onUpPressed: if (palRoot.items.length > 0) palRoot.activeIdx = (palRoot.activeIdx - 1 + palRoot.items.length) % palRoot.items.length
                         Keys.onDownPressed: if (palRoot.items.length > 0) palRoot.activeIdx = (palRoot.activeIdx + 1) % palRoot.items.length
                         Keys.onReturnPressed: if (palRoot.activeIdx >= 0 && palRoot.activeIdx < palRoot.items.length) palRoot.executeItem(palRoot.items[palRoot.activeIdx])
+                        Keys.onEnterPressed: if (palRoot.activeIdx >= 0 && palRoot.activeIdx < palRoot.items.length) palRoot.executeItem(palRoot.items[palRoot.activeIdx])
                         Keys.onEscapePressed: palRoot.closePalette()
                     }
 

@@ -156,25 +156,31 @@ ColumnLayout {
         MPill {
             visible: panelRoot.hasFNumber
             label: panelRoot.hasFNumber ? ("f/" + Number(panelRoot.fNumberVal)) : ""
+            monospace: true
             onClicked: if (panelRoot.hasFNumber) LibraryController.setSearchQuery("APERTURE=" + String(panelRoot.fNumberVal))
         }
         MPill {
             visible: panelRoot.exposureLabel.length > 0
             label: panelRoot.exposureLabel
+            monospace: true
             onClicked: if (panelRoot.exposureLabel.length > 0) LibraryController.setSearchQuery("SHUTTER=" + panelRoot.exposureLabel.replace(/s$/i, ""))
         }
         MPill {
             visible: panelRoot.hasIso
             label: panelRoot.hasIso ? ("ISO " + String(panelRoot.isoVal)) : ""
+            monospace: true
             onClicked: if (panelRoot.hasIso) LibraryController.setSearchQuery("ISO=" + String(panelRoot.isoVal))
         }
         MPill {
             visible: panelRoot.hasFocal
             label: panelRoot.focalDisplay
+            monospace: true
             onClicked: if (panelRoot.hasFocal) LibraryController.setSearchQuery("FOCAL=" + String(panelRoot.focalVal))
         }
         MPill {
             visible: panelRoot.hasEv
+            interactive: false
+            monospace: true
             label: panelRoot.hasEv ? ((Number(panelRoot.evVal) > 0 ? "+" : "") + Number(panelRoot.evVal).toFixed(1) + " EV") : ""
         }
     }
@@ -193,7 +199,7 @@ ColumnLayout {
                 required property var modelData
                 Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 6
                 MText {
-                    Layout.preferredWidth: 54; Layout.minimumWidth: 54; Layout.alignment: Qt.AlignTop
+                    Layout.preferredWidth: Theme.inspectorKeyWidth; Layout.minimumWidth: Theme.inspectorKeyWidth; Layout.alignment: Qt.AlignTop
                     text: String(rItem.modelData.k)
                     color: Theme.textMuted; fontSize: Theme.fontSizeXs
                 }
@@ -211,7 +217,7 @@ ColumnLayout {
             visible: panelRoot.hasGps
             Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 6
             MText {
-                Layout.preferredWidth: 54; Layout.minimumWidth: 54
+                Layout.preferredWidth: Theme.inspectorKeyWidth; Layout.minimumWidth: Theme.inspectorKeyWidth
                 text: "GPS 坐标"
                 color: Theme.textMuted; fontSize: Theme.fontSizeXs
             }

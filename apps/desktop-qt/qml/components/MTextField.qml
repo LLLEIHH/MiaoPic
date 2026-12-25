@@ -23,13 +23,14 @@ Rectangle {
     property int fieldHeight: Theme.controlHeight
     property int sidePadding: 8
     property string leadingIconName: ""
-    property color bgColor: Theme.bgElevated
-    property color focusBgColor: fieldRoot.bgColor
+    property color bgColor: Theme.bgInput
+    property color focusBgColor: Theme.bgInputFocus
     property color textColor: Theme.textPrimary
     property color borderColor: Theme.borderSubtle
     property color focusBorderColor: Theme.accent
     property bool showFocusRing: true
     property color focusIconColor: Theme.accentText
+    property string accessibleLabel: ""
 
     signal edited(string currentText)
     signal accepted()
@@ -44,16 +45,23 @@ Rectangle {
     Layout.minimumWidth: 0
     implicitHeight: fieldRoot.fieldHeight
     radius: Theme.radiusSm
-    color: input.activeFocus ? fieldRoot.focusBgColor : fieldRoot.bgColor
+    opacity: fieldRoot.enabled ? 1.0 : Theme.disabledOpacity
+    color: input.activeFocus
+        ? fieldRoot.focusBgColor
+        : (fieldHover.hovered && !fieldRoot.readOnly && fieldRoot.enabled && fieldRoot.bgColor === Theme.bgInput ? Theme.bgInputHover : fieldRoot.bgColor)
     border.width: 1
     border.color: input.activeFocus
         ? fieldRoot.focusBorderColor
-        : (fieldHover.hovered && !fieldRoot.readOnly ? Theme.borderStrong : fieldRoot.borderColor)
+        : (fieldHover.hovered && !fieldRoot.readOnly && fieldRoot.enabled ? Theme.borderStrong : fieldRoot.borderColor)
 
+    Behavior on opacity { NumberAnimation { duration: Theme.animMicro } }
     Behavior on color { ColorAnimation { duration: Theme.animMicro } }
     Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
 
-    HoverHandler { id: fieldHover }
+    HoverHandler {
+        id: fieldHover
+        cursorShape: (!fieldRoot.enabled || fieldRoot.readOnly) ? Qt.ArrowCursor : Qt.IBeamCursor
+    }
 
     // 聚焦态极细柔和外环（macOS / Linear 精度聚焦反馈）
     Rectangle {
@@ -61,10 +69,10 @@ Rectangle {
         z: -1
         radius: fieldRoot.radius + 2
         color: "transparent"
-        border.width: 2
-        border.color: Theme.accentRing
-        opacity: (fieldRoot.showFocusRing && input.activeFocus) ? 0.65 : 0.0
-        Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+        border.width: Theme.focusRingWidth
+        border.color: Theme.focusRingColor
+        opacity: (fieldRoot.showFocusRing && input.activeFocus) ? 0.72 : 0.0
+        Behavior on opacity { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic } }
     }
 
     RowLayout {
@@ -95,11 +103,14 @@ Rectangle {
                 color: fieldRoot.textColor
                 selectionColor: Theme.textSelectionBg
                 selectedTextColor: Theme.textSelectionFg
-                font.family: fieldRoot.monospace ? Theme.monoFamily : Theme.fontFamilyUI
+                font.family: fieldRoot.monospace ? Theme.fontMono : Theme.fontSans
                 font.pixelSize: fieldRoot.fontSize
                 font.weight: Theme.weightRegular
                 font.hintingPreference: Font.PreferNoHinting
                 clip: true
+
+                Accessible.role: Accessible.EditableText
+                Accessible.name: fieldRoot.accessibleLabel.length > 0 ? fieldRoot.accessibleLabel : fieldRoot.placeholder
 
                 onTextEdited: fieldRoot.edited(text)
                 onAccepted: fieldRoot.accepted()
@@ -123,13 +134,14 @@ Rectangle {
             Layout.alignment: Qt.AlignVCenter
             implicitWidth: 16
             implicitHeight: 16
-            radius: 8
+            radius: Math.round(height * 0.5)
             color: clearMouse.containsMouse ? Theme.bgHover : "transparent"
 
             MIcon { anchors.centerIn: parent; name: "close"; size: 10; color: clearMouse.containsMouse ? Theme.textPrimary : Theme.textSecondary }
             MouseArea {
                 id: clearMouse
                 anchors.fill: parent
+                anchors.margins: -4
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
                 onClicked: {
@@ -139,6 +151,7 @@ Rectangle {
                     input.forceActiveFocus()
                 }
             }
+            MTooltip { visible: clearMouse.containsMouse; text: "清空" }
         }
     }
 }

@@ -33,13 +33,20 @@ Rectangle {
             elideRight: true
         }
 
-        // 状态微点（仅离线或只读时醒目提示，常态静默融入）
+        // 状态微点（仅离线或只读时醒目提示，悬停显示原因）
         Rectangle {
+            id: statusDot
             visible: !LibraryController.libraryOpen || LibraryController.offlineRootCount > 0 || LibraryController.readOnly
             Layout.alignment: Qt.AlignVCenter
             implicitWidth: 6; implicitHeight: 6; radius: 3
             color: !LibraryController.libraryOpen ? Theme.textMuted
                 : (LibraryController.offlineRootCount > 0 ? Theme.statusBusy : Theme.accent)
+            HoverHandler { id: dotHover }
+            MTooltip {
+                visible: dotHover.hovered
+                text: !LibraryController.libraryOpen ? "尚未打开素材库"
+                    : (LibraryController.offlineRootCount > 0 ? ("有 " + LibraryController.offlineRootCount + " 个离线存储卷") : "当前为只读模式")
+            }
         }
 
         Rectangle {

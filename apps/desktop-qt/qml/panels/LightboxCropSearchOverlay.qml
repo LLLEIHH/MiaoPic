@@ -94,25 +94,25 @@ Item {
         Rectangle {
             visible: cropRoot.hasSelection
             x: 0; y: 0; width: parent.width; height: Math.max(0, boxCanvas.selPxY)
-            color: "#88000000"
+            color: Theme.cropMaskScrim
         }
         Rectangle {
             visible: cropRoot.hasSelection
             x: 0; y: boxCanvas.selPxY + boxCanvas.selPxH
             width: parent.width; height: Math.max(0, parent.height - (boxCanvas.selPxY + boxCanvas.selPxH))
-            color: "#88000000"
+            color: Theme.cropMaskScrim
         }
         Rectangle {
             visible: cropRoot.hasSelection
             x: 0; y: boxCanvas.selPxY
             width: Math.max(0, boxCanvas.selPxX); height: boxCanvas.selPxH
-            color: "#88000000"
+            color: Theme.cropMaskScrim
         }
         Rectangle {
             visible: cropRoot.hasSelection
             x: boxCanvas.selPxX + boxCanvas.selPxW; y: boxCanvas.selPxY
             width: Math.max(0, parent.width - (boxCanvas.selPxX + boxCanvas.selPxW)); height: boxCanvas.selPxH
-            color: "#88000000"
+            color: Theme.cropMaskScrim
         }
 
         // 未框选时的温和引导提示
@@ -121,35 +121,35 @@ Item {
             anchors.centerIn: parent
             width: hintLbl.implicitWidth + 28
             height: 36
-            radius: Theme.radiusDock
-            color: "#CC0F172A"
+            radius: Math.round(height * 0.5)
+            color: Theme.glassHud
             border.width: 1
             border.color: Theme.accentRing
             MText {
                 id: hintLbl
                 anchors.centerIn: parent
                 text: "在画面上按住拖拽框选局部材质 / 光影 / 构图，松手即搜相似素材"
-                color: "#F8FAFC"
+                color: Theme.textPrimary
                 fontSize: Theme.fontSizeSm
             }
         }
 
-        // 选框边框与四角装饰
+        // 选框边框与四角标识（对齐 Atelier 强调色）
         Rectangle {
             visible: cropRoot.hasSelection
             x: boxCanvas.selPxX
             y: boxCanvas.selPxY
             width: Math.max(8, boxCanvas.selPxW)
             height: Math.max(8, boxCanvas.selPxH)
-            color: "#1438BDF8"
+            color: Theme.accentSoft
             border.width: 2
-            border.color: "#38BDF8"
+            border.color: Theme.accent
             radius: 2
 
-            Rectangle { anchors { left: parent.left; top: parent.top; margins: -3 } width: 8; height: 8; radius: 2; color: "#38BDF8" }
-            Rectangle { anchors { right: parent.right; top: parent.top; margins: -3 } width: 8; height: 8; radius: 2; color: "#38BDF8" }
-            Rectangle { anchors { left: parent.left; bottom: parent.bottom; margins: -3 } width: 8; height: 8; radius: 2; color: "#38BDF8" }
-            Rectangle { anchors { right: parent.right; bottom: parent.bottom; margins: -3 } width: 8; height: 8; radius: 2; color: "#38BDF8" }
+            Rectangle { anchors { left: parent.left; top: parent.top; margins: -3 } width: 8; height: 8; radius: 2; color: Theme.accent }
+            Rectangle { anchors { right: parent.right; top: parent.top; margins: -3 } width: 8; height: 8; radius: 2; color: Theme.accent }
+            Rectangle { anchors { left: parent.left; bottom: parent.bottom; margins: -3 } width: 8; height: 8; radius: 2; color: Theme.accent }
+            Rectangle { anchors { right: parent.right; bottom: parent.bottom; margins: -3 } width: 8; height: 8; radius: 2; color: Theme.accent }
         }
 
         MouseArea {
@@ -191,18 +191,19 @@ Item {
         }
     }
 
-    // 2. 右侧相似匹配结果悬浮抽屉
+    // 2. 右侧相似匹配结果悬浮抽屉（自动避让已展开的属性检查器）
     GlassSurface {
         id: resultPanel
         visible: cropRoot.active && (AiMcpController.cropSearching || AiMcpController.cropSearchHits.length > 0 || (cropRoot.hasSelection && AiMcpController.cropSearchTotalIndexed === 0))
         anchors {
             right: parent.right
-            rightMargin: 18
+            rightMargin: AppShellController.inspectorOpen ? (Theme.inspectorWidth + 24) : 18
             top: parent.top
             topMargin: 18
             bottom: parent.bottom
             bottomMargin: 92
         }
+        Behavior on anchors.rightMargin { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutQuart } }
         width: 300
         z: 5
         cornerRadius: Theme.radiusCard
@@ -335,14 +336,16 @@ Item {
                                     anchors { right: parent.right; top: parent.top; margins: 4 }
                                     width: pctLbl.implicitWidth + 8
                                     height: 18
-                                    radius: 4
-                                    color: "#CC0F172A"
+                                    radius: Theme.radiusXs
+                                    color: Theme.glassBadge
                                     MText {
                                         id: pctLbl
                                         anchors.centerIn: parent
                                         text: hitWrap.pct + "%"
-                                        color: "#38BDF8"
-                                        fontSize: 10
+                                        color: Theme.accentText
+                                        fontFamily: Theme.fontMono
+                                        tabularNums: true
+                                        fontSize: Theme.fontSize2xs
                                         fontWeight: Theme.weightEmphasis
                                     }
                                 }
@@ -352,7 +355,7 @@ Item {
                                 Layout.fillWidth: true
                                 text: String(hitWrap.card.fileName || "")
                                 color: Theme.textBody
-                                fontSize: 10
+                                fontSize: Theme.fontSize2xs
                                 elideRight: true
                             }
                         }

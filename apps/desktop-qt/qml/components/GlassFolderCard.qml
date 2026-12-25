@@ -66,7 +66,7 @@ Item {
         if (/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(trimmed)) return trimmed
         const named = {
             "red": "#E55B5B", "crimson": "#E55B5B", "coral": "#E55B5B",
-            "orange": "#E8703A", "amber": "#E89B38", "yellow": "#DCA82B", "gold": "#DCA82B",
+            "orange": "#E8703A", "amber": "#E88B38", "yellow": "#DCA82B", "gold": "#DCA82B",
             "lime": "#76B947", "green": "#34A86C", "emerald": "#34A86C",
             "teal": "#26A6A6", "aqua": "#26A6A6", "cyan": "#2D9CDB",
             "blue": "#3B82F6", "cobalt": "#4F5BD5", "indigo": "#5B61D6",
@@ -544,7 +544,7 @@ Item {
                     anchors.verticalCenter: parent.verticalCenter
                     color: card.parsedFolderColor
                     border.width: 0.75
-                    border.color: card.dark ? "#38FFFFFF" : "#22000000"
+                    border.color: Theme.borderStrong
                 }
 
                 MText {
@@ -555,7 +555,7 @@ Item {
                     anchors.verticalCenter: parent.verticalCenter
                     text: card.folderName
                     color: Theme.textPrimary
-                    fontSize: card.stageW < 150 ? 12 : (card.stageW < 210 ? 13 : (card.stageW < 268 ? 14 : 15))
+                    fontSize: card.stageW < 150 ? Theme.fontSizeXs : (card.stageW < 210 ? Theme.fontSizeSm : (card.stageW < 268 ? Theme.fontSizeMd : Theme.fontSizeLg))
                     fontWeight: Theme.weightEmphasis
                     elideRight: true
                 }
@@ -575,7 +575,8 @@ Item {
                     text: card.countSummary
                     color: Theme.textSecondary
                     opacity: (card.totalCount > 0 || card.childFolderCount > 0) ? 0.88 : 0.62
-                    fontSize: card.stageW < 156 ? 10 : (card.stageW < 240 ? 11 : 12)
+                    tabularNums: true
+                    fontSize: card.stageW < 220 ? Theme.fontSize2xs : Theme.fontSizeXs
                     fontWeight: Theme.weightRegular
                     elideRight: true
                 }

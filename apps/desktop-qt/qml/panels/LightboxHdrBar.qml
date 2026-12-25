@@ -159,16 +159,16 @@ Item {
                     y: evSlider.topPadding + evSlider.availableHeight / 2 - height / 2
                     implicitWidth: 116; implicitHeight: 3
                     width: evSlider.availableWidth; height: implicitHeight
-                    radius: 2; color: Theme.borderStrong
-                    Rectangle { width: evSlider.visualPosition * parent.width; height: parent.height; radius: 2; color: Theme.accent }
+                    radius: 1.5; color: Theme.sliderTrack
+                    Rectangle { width: evSlider.visualPosition * parent.width; height: parent.height; radius: 1.5; color: Theme.accent }
                 }
 
                 handle: Rectangle {
                     x: evSlider.leftPadding + evSlider.visualPosition * (evSlider.availableWidth - width)
                     y: evSlider.topPadding + evSlider.availableHeight / 2 - height / 2
                     implicitWidth: 12; implicitHeight: 12; radius: 6
-                    color: evSlider.pressed ? Theme.accent : Theme.textPrimary
-                    border.width: 1; border.color: Theme.bgCanvas
+                    color: evSlider.pressed ? Theme.accent : Theme.sliderThumb
+                    border.width: 2; border.color: Theme.accent
                 }
             }
 

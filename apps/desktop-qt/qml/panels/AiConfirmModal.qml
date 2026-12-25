@@ -8,13 +8,16 @@ MConfirmModal {
     id: aiConfirm
 
     readonly property var info: AiMcpController.pendingConfirm
+    readonly property bool isHighRisk: String(aiConfirm.info.riskLevel) === "high"
 
     open: AiMcpController.confirmOpen
     title: String(aiConfirm.info.title || "AI 操作确认")
     summaryText: String(aiConfirm.info.summary || "")
-    warningTitle: String(aiConfirm.info.riskLevel) === "high"
+    warningTitle: aiConfirm.isHighRisk
         ? "高风险操作，请确认后继续"
         : "此次操作影响较多素材，请确认"
+    cardColor: aiConfirm.isHighRisk ? Theme.dangerSoft : Theme.statusBusySoft
+    cardBorderColor: aiConfirm.isHighRisk ? Theme.dangerRing : Theme.statusBusyRing
     bullets: {
         const list = []
         const src = String(aiConfirm.info.source || "mcp")
@@ -25,9 +28,9 @@ MConfirmModal {
         }
         return list
     }
-    cancelText: "拒绝"
-    confirmText: "允许"
-    confirmVariant: String(aiConfirm.info.riskLevel) === "high" ? "danger" : "primary"
+    cancelText: "取消"
+    confirmText: aiConfirm.isHighRisk ? "确认执行" : "继续执行"
+    confirmVariant: aiConfirm.isHighRisk ? "danger" : "primary"
 
     onClosed: {
         if (AiMcpController.confirmOpen) {

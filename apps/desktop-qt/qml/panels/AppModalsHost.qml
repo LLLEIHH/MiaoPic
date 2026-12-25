@@ -106,21 +106,21 @@ Item {
     function closeAllPopups(): void { ctxOverlays.closeAllPopups() }
 
     function dismissTopModal(): bool {
-        // PluginActionDialog 必须位于 seqEscape 首位，确保插件弹窗优先关闭
+        // 按视觉 Z 轴从顶到底依次关闭（确认窗/插件窗 → 命令面板 → 锁冲突/上下文窗 → 常规功能窗）
+        if (pluginActionDialog.open) { pluginActionDialog.open = false; return true }
         if (AiMcpController.confirmOpen) { AiMcpController.resolveConfirm(false); return true }
+        if (commandPalette.open) { commandPalette.closePalette(); return true }
+        if (LibraryController.lockConflictOpen) { LibraryController.dismissLockConflict(); return true }
+        if (ctxOverlays.dismissTop()) return true
         if (AiMcpController.diffPreviewOpen) { AiMcpController.setDiffPreviewOpen(false); return true }
         if (AiMcpController.suggestedTagsModalOpen) { AiMcpController.setSuggestedTagsModalOpen(false); return true }
         if (AiMcpController.cullingModalOpen) { AiMcpController.setCullingModalOpen(false); return true }
         if (AiMcpController.referencePackModalOpen) { AiMcpController.setReferencePackModalOpen(false); return true }
         if (AiMcpController.watchInboxModalOpen) { AiMcpController.setWatchInboxModalOpen(false); return true }
         if (AiMcpController.stackDrawerOpen) { AiMcpController.closeStackDrawer(); return true }
-        if (pluginActionDialog.open) { pluginActionDialog.open = false; return true }
-        if (commandPalette.open) { commandPalette.closePalette(); return true }
         if (host.duplicateStudioOpen) { host.duplicateStudioOpen = false; return true }
         if (host.insightsModalOpen) { host.insightsModalOpen = false; return true }
         if (host.batchExportModalOpen) { host.batchExportModalOpen = false; return true }
-        if (LibraryController.lockConflictOpen) { LibraryController.dismissLockConflict(); return true }
-        if (ctxOverlays.dismissTop()) return true
         if (host.trashConfirmOpen) { host.trashConfirmOpen = false; return true }
         if (host.folderDeleteConfirmOpen) { host.folderDeleteConfirmOpen = false; return true }
         if (host.folderDissolveConfirmOpen) { host.folderDissolveConfirmOpen = false; return true }
@@ -389,7 +389,7 @@ Item {
     }
     ModalLoader {
         id: commandPalette
-        z: 15
+        z: 50
         property bool open: false
         shown: open
         onOpenChanged: if (!open && item && item.open) item.closePalette()

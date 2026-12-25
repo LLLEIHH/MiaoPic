@@ -51,12 +51,12 @@ Item {
     transform: Translate {
         y: noticeRoot.shown ? 0 : 8
         Behavior on y {
-            NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic }
+            NumberAnimation { duration: noticeRoot.shown ? Theme.animFast : Theme.animExit; easing.type: Easing.OutCubic }
         }
     }
 
     Behavior on opacity {
-        NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic }
+        NumberAnimation { duration: noticeRoot.shown ? Theme.animFast : Theme.animExit; easing.type: Easing.OutCubic }
     }
 
     Timer {
@@ -73,7 +73,7 @@ Item {
         captureEpoch: noticeRoot.glassEpoch
         tintColor: Theme.glassHud
         borderColor: Theme.borderHud
-        cornerRadius: Theme.radiusSearch
+        cornerRadius: Math.round(height * 0.5)
         enableShadow: true
         enableHighlight: true
     }

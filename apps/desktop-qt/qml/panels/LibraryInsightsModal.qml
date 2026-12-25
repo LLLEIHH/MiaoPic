@@ -92,8 +92,8 @@ MModal {
                     anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 12; rightMargin: 12 }
                     spacing: 3
                     MText { text: String(kpiCard.modelData.k); color: Theme.textMuted; fontSize: Theme.fontSizeXs }
-                    MText { text: String(kpiCard.modelData.v); color: Theme.textPrimary; fontSize: Theme.fontSizeLg; fontWeight: Theme.weightEmphasis }
-                    MText { visible: String(kpiCard.modelData.sub).length > 0; text: String(kpiCard.modelData.sub); color: Theme.textSecondary; fontFamily: Theme.fontMono; fontSize: Theme.fontSizeXs }
+                    MText { text: String(kpiCard.modelData.v); color: Theme.textPrimary; fontFamily: Theme.fontMono; tabularNums: true; fontSize: Theme.fontSizeXl; fontWeight: Theme.weightEmphasis }
+                    MText { visible: String(kpiCard.modelData.sub).length > 0; text: String(kpiCard.modelData.sub); color: Theme.textSecondary; fontFamily: Theme.fontMono; tabularNums: true; fontSize: Theme.fontSizeXs }
                 }
             }
         }
@@ -118,7 +118,7 @@ MModal {
             Layout.fillWidth: true; compact: true
             text: "重复图 " + String(insModal.d.duplicateExtraCount || 0) + " 项 ("
                 + String(insModal.d.duplicateReclaimableText || "0 B") + ")"
-            variant: Number(insModal.d.duplicateExtraCount || 0) > 0 ? "primary" : "default"
+            active: Number(insModal.d.duplicateExtraCount || 0) > 0
             onClicked: { insModal.openDuplicateStudio(); insModal.closed() }
         }
     }
@@ -143,7 +143,7 @@ MModal {
                 + " · 标签 " + String(insModal.d.totalTags || 0)
                 + " · 智能文件夹 " + String(insModal.d.totalSmartFolders || 0)
                 + " · 回收站 " + String(insModal.d.trashedCount || 0)
-            color: Theme.textMuted; fontSize: Theme.fontSizeXs
+            color: Theme.textMuted; fontSize: Theme.fontSizeXs; tabularNums: true
         }
         MButton { text: "刷新"; compact: true; pill: true; variant: "ghost"; onClicked: StudioController.loadInsights() }
         MButton { text: "完成"; compact: true; pill: true; variant: "primary"; onClicked: insModal.closed() }

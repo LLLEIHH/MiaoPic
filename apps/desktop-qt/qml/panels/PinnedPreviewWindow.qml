@@ -69,6 +69,11 @@ Window {
     flags: Qt.Window | Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint
     title: "置顶参考图"
 
+    Shortcut {
+        sequences: [StandardKey.Cancel]
+        onActivated: pinWin.close()
+    }
+
     Rectangle {
         id: frame
         anchors.fill: parent
@@ -83,26 +88,34 @@ Window {
             // 极简拖拽标题栏
             Rectangle {
                 Layout.fillWidth: true
-                implicitHeight: 30
+                implicitHeight: 32
                 color: Theme.bgChrome
 
                 MouseArea { anchors.fill: parent; onPressed: pinWin.startSystemMove() }
 
                 RowLayout {
                     anchors { fill: parent; leftMargin: 8; rightMargin: 6 }
-                    spacing: 4
+                    spacing: 6
 
+                    MIcon {
+                        Layout.alignment: Qt.AlignVCenter
+                        name: "pin"
+                        size: 13
+                        color: Theme.accentText
+                    }
                     MText {
                         Layout.fillWidth: true
-                        text: "📌 " + (pinWin.meta && pinWin.meta.fileName ? String(pinWin.meta.fileName) : "置顶参考")
-                        color: Theme.textPrimary; fontSize: Theme.fontSizeXs; elideRight: true
+                        text: pinWin.meta && pinWin.meta.fileName ? String(pinWin.meta.fileName) : "置顶参考"
+                        color: Theme.textPrimary; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; elideRight: true
                     }
                     MButton {
+                        id: opacityToggleBtn
                         text: Math.round(pinWin.winOpacity * 100) + "%"
-                        compact: true; variant: "ghost"
+                        compact: true; pill: true; variant: "ghost"
                         onClicked: pinWin.winOpacity = pinWin.winOpacity > 0.9 ? 0.72 : (pinWin.winOpacity > 0.6 ? 0.45 : 1.0)
+                        MTooltip { visible: opacityToggleBtn.hovered; text: "循环切换窗口透明度 (100% / 72% / 45%)" }
                     }
-                    MIconButton { iconText: "✕"; tooltipText: "关闭置顶窗口"; buttonSize: 22; onClicked: pinWin.close() }
+                    MIconButton { iconName: "close"; iconSize: 12; circular: true; tooltipText: "关闭置顶窗口 (Esc)"; buttonSize: 24; onClicked: pinWin.close() }
                 }
             }
 

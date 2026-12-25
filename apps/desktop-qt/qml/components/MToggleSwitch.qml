@@ -1,4 +1,4 @@
-// MToggleSwitch.qml — Atelier 有机弹性药丸开关（按压微拉伸 + 顺滑回弹滑块）
+// MToggleSwitch.qml — Atelier 精密药丸开关（支持键盘焦点、无障碍语义与无弹跳顺滑过渡）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -23,12 +23,28 @@ Item {
 
     implicitWidth: row.implicitWidth
     implicitHeight: Math.max(switchRoot.trackHeight, row.implicitHeight)
-    opacity: switchRoot.enabled ? 1.0 : 0.42
+    opacity: switchRoot.enabled ? 1.0 : Theme.disabledOpacity
+    activeFocusOnTab: switchRoot.enabled
+
+    Accessible.role: Accessible.CheckBox
+    Accessible.name: switchRoot.label.length > 0 ? switchRoot.label : "开关"
+    Accessible.checked: switchRoot.checked
+
+    Keys.onSpacePressed: (ev) => {
+        if (!switchRoot.enabled) return
+        switchRoot.toggled(!switchRoot.checked)
+        ev.accepted = true
+    }
+    Keys.onReturnPressed: (ev) => {
+        if (!switchRoot.enabled) return
+        switchRoot.toggled(!switchRoot.checked)
+        ev.accepted = true
+    }
 
     RowLayout {
         id: row
         anchors.verticalCenter: parent.verticalCenter
-        spacing: 8
+        spacing: Theme.spacingSm
 
         MText {
             visible: switchRoot.label.length > 0 && switchRoot.labelPosition === "left"
@@ -53,13 +69,21 @@ Item {
                 if (switchRoot.checked) {
                     return switchMouse.containsMouse && switchRoot.enabled ? Theme.accentHover : Theme.accent
                 }
-                if (Theme.isDark) {
-                    return switchMouse.containsMouse && switchRoot.enabled ? "#38FFFFFF" : "#26FFFFFF"
-                }
-                return switchMouse.containsMouse && switchRoot.enabled ? "#30121218" : "#22121218"
+                return switchMouse.containsMouse && switchRoot.enabled ? Theme.switchTrackOffHover : Theme.switchTrackOff
             }
 
             Behavior on color { ColorAnimation { duration: Theme.animFast } }
+
+            Rectangle {
+                anchors { fill: parent; margins: -2 }
+                z: -1
+                radius: Math.round(height * 0.5)
+                color: "transparent"
+                border.width: Theme.focusRingWidth
+                border.color: Theme.focusRingColor
+                opacity: switchRoot.activeFocus ? 0.85 : 0.0
+                Behavior on opacity { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic } }
+            }
 
             Rectangle {
                 id: knob
@@ -72,11 +96,11 @@ Item {
                 x: switchRoot.checked
                     ? (track.width - width - switchRoot.knobInset)
                     : switchRoot.knobInset
-                color: switchRoot.checked ? Theme.textOnAccent : "#FFFFFF"
+                color: switchRoot.checked ? Theme.textOnAccent : Theme.switchKnob
                 antialiasing: true
 
                 Behavior on width { NumberAnimation { duration: Theme.animInstant; easing.type: Easing.OutCubic } }
-                Behavior on x { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutBack; easing.overshoot: 0.7 } }
+                Behavior on x { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
             }
         }
 

@@ -27,6 +27,7 @@ Row {
     component WinCaptionBtn: Rectangle {
         id: capBtn
         property string iconName: ""
+        property string accessibleName: ""
         property bool danger: false
         property bool externalHover: false
         signal triggered()
@@ -37,16 +38,20 @@ Row {
         height: capRow.buttonHeight
         radius: capRow.buttonRadius
         antialiasing: true
+        opacity: (capBtn.danger && capMouse.pressed) ? 0.86 : 1.0
         color: capBtn.isHot
             ? (capBtn.danger ? Theme.closeHover : (capMouse.pressed ? Theme.bgPressed : Theme.bgHover))
             : "transparent"
         Behavior on color { ColorAnimation { duration: Theme.animMicro } }
 
+        Accessible.role: Accessible.Button
+        Accessible.name: capBtn.accessibleName
+
         MIcon {
             anchors.centerIn: parent
             name: capBtn.iconName
             size: capRow.iconSize
-            color: capBtn.isHot ? (capBtn.danger ? "#FFFFFF" : Theme.textPrimary) : Theme.textSecondary
+            color: capBtn.isHot ? (capBtn.danger ? Theme.textOnDanger : Theme.textPrimary) : Theme.textSecondary
             forceMonochrome: capBtn.isHot && capBtn.danger
         }
         MouseArea {
@@ -60,17 +65,20 @@ Row {
     WinCaptionBtn {
         id: minBtn
         iconName: "win-min"
+        accessibleName: "最小化窗口"
         onTriggered: capRow.minimizeRequested()
     }
     WinCaptionBtn {
         id: maxBtn
         iconName: capRow.maximized ? "win-restore" : "win-max"
+        accessibleName: capRow.maximized ? "还原窗口" : "最大化窗口"
         externalHover: capRow.maxHovered
         onTriggered: capRow.toggleMaximizeRequested()
     }
     WinCaptionBtn {
         id: closeBtn
         iconName: "close"
+        accessibleName: "关闭窗口"
         danger: true
         onTriggered: capRow.closeRequested()
     }

@@ -96,7 +96,7 @@ Item {
         antialiasing: true
         color: Theme.bgChip
         border.width: 0
-        opacity: chipsRoot.itemsEnabled ? 1.0 : 0.5
+        opacity: chipsRoot.itemsEnabled ? 1.0 : Theme.disabledOpacity
 
         // 共享滑动活跃滑块
         Rectangle {
@@ -110,7 +110,7 @@ Item {
             antialiasing: true
             color: chipsRoot.activeSegDanger
                 ? Theme.dangerSoft
-                : (Theme.isDark ? "#28FFFFFF" : "#FFFFFF")
+                : Theme.bgSegmentPill
             border.width: Theme.isDark || chipsRoot.activeSegDanger ? 0 : 1
             border.color: Theme.borderSubtle
 
@@ -147,10 +147,14 @@ Item {
                     implicitWidth: Math.max(32, segLbl.implicitWidth + 20)
                     implicitHeight: Math.max(22, segTrack.height - 6)
                     radius: Theme.radiusXs
-                    opacity: segBtn.itemEnabled ? 1.0 : 0.42
+                    opacity: segBtn.itemEnabled ? 1.0 : Theme.disabledOpacity
                     color: (!segBtn.isAct && segBtn.itemEnabled && segMouse.containsMouse)
                         ? (segMouse.pressed ? Theme.bgPressed : Theme.bgHover)
                         : "transparent"
+
+                    Accessible.role: Accessible.RadioButton
+                    Accessible.name: chipsRoot.extractLabel(segBtn.modelData)
+                    Accessible.checked: segBtn.isAct
 
                     Behavior on color { ColorAnimation { duration: Theme.animMicro } }
 
@@ -200,7 +204,7 @@ Item {
                 implicitWidth: chipInner.implicitWidth + chipsRoot.chipPaddingX * 2
                 implicitHeight: chipsRoot.chipHeight
                 radius: Math.round(height * 0.5)
-                opacity: optChip.itemEnabled ? 1.0 : 0.42
+                opacity: optChip.itemEnabled ? 1.0 : Theme.disabledOpacity
                 color: {
                     if (optChip.isAct) return Theme.accentSoft
                     if (optChip.itemEnabled && chipMouse.pressed) return Theme.bgPressed
@@ -210,8 +214,12 @@ Item {
                 border.width: 0
                 scale: (chipMouse.pressed && optChip.itemEnabled) ? 0.97 : 1.0
 
+                Accessible.role: chipsRoot.multiSelect ? Accessible.CheckBox : Accessible.RadioButton
+                Accessible.name: chipsRoot.extractLabel(optChip.modelData)
+                Accessible.checked: optChip.isAct
+
                 Behavior on color { ColorAnimation { duration: Theme.animMicro } }
-                Behavior on scale { NumberAnimation { duration: 95; easing.type: Easing.OutCubic } }
+                Behavior on scale { NumberAnimation { duration: Theme.animInstant; easing.type: Easing.OutCubic } }
 
                 RowLayout {
                     id: chipInner

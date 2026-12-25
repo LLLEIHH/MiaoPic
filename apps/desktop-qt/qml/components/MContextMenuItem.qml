@@ -50,12 +50,18 @@ MenuItem {
     background: Rectangle {
         radius: Theme.radiusXs
         color: {
-            if (!(itemDel.highlighted && itemDel.enabled)) return "transparent"
+            if (!itemDel.enabled) return "transparent"
+            if (itemDel.down) {
+                if (itemDel.danger) return Theme.dangerHover
+                if (itemDel.accent) return Theme.accentRing
+                return Theme.bgPressed
+            }
+            if (!itemDel.highlighted) return "transparent"
             if (itemDel.danger) return Theme.dangerSoft
             if (itemDel.accent) return Theme.accentSoft
             return Theme.bgHover
         }
-        Behavior on color { ColorAnimation { duration: 85 } }
+        Behavior on color { ColorAnimation { duration: Theme.animInstant } }
     }
 
     arrow: Item {
@@ -111,7 +117,7 @@ MenuItem {
                 if (itemDel.accent) return Theme.accentText
                 return itemDel.highlighted ? Theme.textPrimary : Theme.textBody
             }
-            fontSize: Theme.fontSizeMd
+            fontSize: Theme.fontSizeSm
             fontWeight: itemDel.accent ? Theme.weightEmphasis : Theme.weightRegular
             elideRight: true
         }
@@ -137,7 +143,9 @@ MenuItem {
             anchors.verticalCenter: parent.verticalCenter
             text: itemDel.shortcutHint
             color: Theme.textMuted
-            fontSize: Theme.fontSizeXs
+            fontFamily: Theme.fontMono
+            tabularNums: true
+            fontSize: Theme.fontSize2xs
             fontWeight: Theme.weightRegular
         }
     }

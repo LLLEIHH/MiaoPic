@@ -77,9 +77,23 @@ MModal {
                 }
             }
             MButton {
-                text: "解散叠放"; compact: true; variant: "danger"
+                id: dissolveBtn
+                property bool armed: false
+                text: armed ? "确认解散叠放" : "解散叠放…"
+                compact: true; pill: true; variant: "danger"
                 enabled: !LibraryController.readOnly && drawerModal.stackId.length > 0
-                onClicked: AiMcpController.dissolveStack(drawerModal.stackId)
+                Timer {
+                    id: dissolveArmTimer
+                    interval: 4000
+                    repeat: false
+                    onTriggered: dissolveBtn.armed = false
+                }
+                onClicked: {
+                    if (!armed) { armed = true; dissolveArmTimer.restart(); return }
+                    dissolveArmTimer.stop()
+                    armed = false
+                    AiMcpController.dissolveStack(drawerModal.stackId)
+                }
             }
         }
 
@@ -131,7 +145,7 @@ MModal {
                                 anchors { top: parent.top; left: parent.left; margins: 6 }
                                 width: covLbl.implicitWidth + 10; height: 20; radius: Theme.radiusXs
                                 color: Theme.accent; border.width: 1; border.color: Theme.accentRing
-                                MText { id: covLbl; anchors.centerIn: parent; text: "封面"; color: "#FFFFFF"; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis }
+                                MText { id: covLbl; anchors.centerIn: parent; text: "封面"; color: Theme.textOnAccent; fontSize: Theme.fontSize2xs; fontWeight: Theme.weightEmphasis }
                             }
                         }
 

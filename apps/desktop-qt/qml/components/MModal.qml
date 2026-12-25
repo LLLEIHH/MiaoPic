@@ -30,12 +30,22 @@ Item {
     enabled: modal.open
     z: 80
 
+    Accessible.role: Accessible.Dialog
+    Accessible.name: modal.title
+
+    Keys.onEscapePressed: (ev) => {
+        if (modal.open) {
+            modal.closed()
+            ev.accepted = true
+        }
+    }
+
     Rectangle {
         id: scrimRect
         anchors.fill: parent
         color: Theme.overlayScrim
         opacity: modal.visualOpen ? 1.0 : 0.0
-        Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+        Behavior on opacity { NumberAnimation { duration: modal.visualOpen ? Theme.animFast : Theme.animExit; easing.type: Easing.OutCubic } }
 
         MouseArea {
             anchors.fill: parent
@@ -54,11 +64,11 @@ Item {
         opacity: modal.visualOpen ? 1.0 : 0.0
         scale: modal.visualOpen ? 1.0 : 0.965
         transform: Translate {
-            y: modal.visualOpen ? 0 : 12
-            Behavior on y { NumberAnimation { duration: Theme.animModal; easing.type: Easing.OutQuart } }
+            y: modal.visualOpen ? 0 : 10
+            Behavior on y { NumberAnimation { duration: modal.visualOpen ? Theme.animModal : Theme.animExit; easing.type: Easing.OutQuart } }
         }
-        Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
-        Behavior on scale { NumberAnimation { duration: Theme.animModal; easing.type: Easing.OutQuart } }
+        Behavior on opacity { NumberAnimation { duration: modal.visualOpen ? Theme.animFast : Theme.animExit; easing.type: Easing.OutCubic } }
+        Behavior on scale { NumberAnimation { duration: modal.visualOpen ? Theme.animModal : Theme.animExit; easing.type: Easing.OutQuart } }
 
         GlassSurface {
             anchors.fill: parent

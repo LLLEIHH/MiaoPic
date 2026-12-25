@@ -88,6 +88,13 @@ Item {
     readonly property int naturalW: currentMeta && currentMeta.naturalWidth ? Number(currentMeta.naturalWidth) : 0
     readonly property int naturalH: currentMeta && currentMeta.naturalHeight ? Number(currentMeta.naturalHeight) : 0
     readonly property bool isOversizedImage: naturalW > 8192 || naturalH > 8192 || (naturalW * naturalH) > 64000000
+
+    function dismissActiveTool(): bool {
+        if (lightbox.cropSearchMode) { lightbox.cropSearchMode = false; return true }
+        if (lightbox.eyedropperMode) { lightbox.eyedropperMode = false; return true }
+        if (lightbox.annotateMode) { lightbox.annotateMode = false; return true }
+        return false
+    }
     readonly property bool candidateAnimated: ["GIF", "PNG", "APNG", "WEBP"].indexOf(currentExt) >= 0
     readonly property bool useTiledPipeline: lightbox.activeDisplay && !lightbox.isOffline && lightbox.currentAbsPath.length > 0 && lightbox.isOversizedImage
     readonly property bool useHdrGpuPipeline: lightbox.activeDisplay && !lightbox.isOffline && lightbox.currentAbsPath.length > 0
@@ -666,7 +673,23 @@ Item {
             }
         }
 
-        MText { anchors.centerIn: parent; visible: lightbox.isOffline; text: "所在磁盘已离线，无法预览原图"; color: Theme.statusBusy; fontSize: Theme.fontSizeLg; fontWeight: Theme.weightEmphasis }
+        Rectangle {
+            anchors.centerIn: parent
+            visible: lightbox.isOffline
+            implicitWidth: offlineRow.implicitWidth + 24
+            implicitHeight: 38
+            radius: Math.round(implicitHeight * 0.5)
+            color: Theme.glassBadge
+            border.width: 1
+            border.color: Theme.statusBusyRing
+            RowLayout {
+                id: offlineRow
+                anchors.centerIn: parent
+                spacing: 8
+                MIcon { Layout.alignment: Qt.AlignVCenter; name: "info"; size: 16; color: Theme.statusBusy }
+                MText { Layout.alignment: Qt.AlignVCenter; text: "所在磁盘已离线，无法预览原图"; color: Theme.statusBusy; fontSize: Theme.fontSizeMd; fontWeight: Theme.weightEmphasis }
+            }
+        }
 
         GlassSurface {
             visible: lightbox.animActiveShowing && lightbox.barVisible
@@ -692,7 +715,7 @@ Item {
                     text: animStageItem.frameCount > 0
                         ? ((animStageItem.currentFrame + 1) + " / " + animStageItem.frameCount)
                         : ("#" + (animStageItem.currentFrame + 1))
-                    fontSize: Theme.fontSizeXs; color: Theme.textSecondary; fontFamily: Theme.fontMono
+                    fontSize: Theme.fontSizeXs; color: Theme.textSecondary; fontFamily: Theme.fontMono; tabularNums: true
                 }
             }
         }
@@ -745,13 +768,16 @@ Item {
     }
 
     ColumnLayout {
-        anchors { left: parent.left; right: parent.right; bottom: parent.bottom; bottomMargin: 14 }
+        readonly property real inspectorPad: AppShellController.inspectorOpen ? (Theme.inspectorWidth + 12) : 0
+        anchors { left: parent.left; right: parent.right; rightMargin: inspectorPad; bottom: parent.bottom; bottomMargin: 14 }
         spacing: 8; z: 10
         opacity: lightbox.chromeRevealOpacity
+        Behavior on anchors.rightMargin { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutQuart } }
 
         LightboxFilmstrip {
             id: filmstrip
-            Layout.alignment: Qt.AlignHCenter; Layout.preferredWidth: Math.min(820, lightbox.width - 80)
+            Layout.alignment: Qt.AlignHCenter
+            Layout.preferredWidth: Math.min(820, Math.max(240, lightbox.width - parent.inspectorPad - 80))
             mounted: lightbox.open && lightbox.filmstripOpen && !lightbox.standaloneMode
             open: lightbox.open && lightbox.filmstripOpen && lightbox.barVisible && !lightbox.standaloneMode
             currentIndex: lightbox.standaloneMode ? 0 : lightbox.currentIndex
@@ -786,6 +812,7 @@ Item {
         LightboxBottomBar {
             id: bottomBar
             Layout.alignment: Qt.AlignHCenter; visibleBar: lightbox.barVisible
+            maxAvailableWidth: Math.max(360, lightbox.width - parent.inspectorPad - 28)
             currentIndex: lightbox.standaloneMode ? 0 : lightbox.currentIndex; totalCount: lightbox.totalCount; assetId: lightbox.currentAssetId
             assetExt: lightbox.currentMeta && lightbox.currentMeta.ext ? String(lightbox.currentMeta.ext) : ""
             fileName: lightbox.currentMeta && lightbox.currentMeta.fileName ? String(lightbox.currentMeta.fileName) : ""

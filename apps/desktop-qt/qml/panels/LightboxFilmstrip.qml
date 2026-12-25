@@ -23,8 +23,8 @@ Item {
     implicitHeight: stripRoot.open ? 66 : 0
     height: implicitHeight
 
-    Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
-    Behavior on implicitHeight { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+    Behavior on opacity { NumberAnimation { duration: stripRoot.open ? Theme.animFast : Theme.animExit; easing.type: Easing.OutCubic } }
+    Behavior on implicitHeight { NumberAnimation { duration: stripRoot.open ? Theme.animFast : Theme.animExit; easing.type: Easing.OutCubic } }
 
     GlassSurface {
         anchors.fill: parent
@@ -61,6 +61,16 @@ Item {
         boundsBehavior: Flickable.StopAtBounds
         model: stripRoot.mounted ? stripRoot.totalCount : 0
 
+        WheelHandler {
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+            onWheel: (ev) => {
+                const delta = ev.angleDelta.x !== 0 ? ev.angleDelta.x : ev.angleDelta.y
+                const maxX = Math.max(0, stripList.contentWidth - stripList.width)
+                stripList.contentX = Math.max(0, Math.min(maxX, stripList.contentX - delta * 0.6))
+                ev.accepted = true
+            }
+        }
+
         delegate: Rectangle {
             id: cell
             required property int index
@@ -80,7 +90,7 @@ Item {
             scale: cellMouse.pressed ? 0.94 : 1.0
             clip: true
             Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
-            Behavior on scale { NumberAnimation { duration: 90; easing.type: Easing.OutCubic } }
+            Behavior on scale { NumberAnimation { duration: Theme.animInstant; easing.type: Easing.OutCubic } }
 
             Image {
                 anchors.fill: parent

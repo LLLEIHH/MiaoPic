@@ -188,7 +188,7 @@ Item {
                 property real bottomRadius: card.cardFooterHeight > 0 ? 0 : Math.max(1, Theme.radiusCard - 1)
                 property real lutEnabled: (card.gridLutEnabled && card.gridLutSource !== null) ? 1.0 : 0.0
                 fragmentShader: "qrc:/qt/qml/MiaoPic/shaders/rounded_clip.frag.qsb"
-                Behavior on opacity { enabled: card.wantLodUpgrade && lodImage.status === Image.Ready; NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+                Behavior on opacity { enabled: card.wantLodUpgrade && lodImage.status === Image.Ready; NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic } }
             }
 
             Column {
@@ -199,11 +199,12 @@ Item {
             }
 
             Column {
-                anchors.centerIn: parent; spacing: 3; visible: card.cardOffline
-                MText { anchors.horizontalCenter: parent.horizontalCenter; text: "离线卷"; color: Theme.statusBusy; fontSize: Theme.fontSizeMd; fontWeight: Theme.weightEmphasis }
+                anchors.centerIn: parent; spacing: 4; visible: card.cardOffline
+                MIcon { anchors.horizontalCenter: parent.horizontalCenter; name: "info"; size: 16; color: Theme.statusBusy }
+                MText { anchors.horizontalCenter: parent.horizontalCenter; text: "离线卷"; color: Theme.statusBusy; fontSize: Theme.fontSizeSm; fontWeight: Theme.weightEmphasis }
             }
 
-            MText { anchors.centerIn: parent; visible: !card.cardOffline && card.cardImageUrl.length === 0; text: "#" + card.cardIndex; color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontFamily: Theme.fontMono }
+            MText { anchors.centerIn: parent; visible: !card.cardOffline && card.cardImageUrl.length === 0; text: "#" + card.cardIndex; color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontFamily: Theme.fontMono; tabularNums: true }
 
             // 左上角：叠放角标与 AI 标识（极简药丸，不抢画幅焦点）
             Row {
@@ -211,14 +212,19 @@ Item {
                 spacing: 4
                 Rectangle {
                     visible: card.cardStackCount > 1 && card.cardStackId.length > 0
-                    width: stackBadgeLbl.implicitWidth + 12; height: 20; radius: 10
+                    width: stackBadgeRow.implicitWidth + 12; height: 20; radius: Math.round(height * 0.5)
                     color: stackBadgeMouse.containsMouse ? Theme.accent : Theme.glassBadge
                     Behavior on color { ColorAnimation { duration: Theme.animMicro } }
-                    MText {
-                        id: stackBadgeLbl; anchors.centerIn: parent
-                        text: "❐ " + card.cardStackCount
-                        color: stackBadgeMouse.containsMouse ? Theme.textOnAccent : Theme.accentText
-                        fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; fontFamily: Theme.fontMono
+                    Row {
+                        id: stackBadgeRow
+                        anchors.centerIn: parent; spacing: 3
+                        MIcon { anchors.verticalCenter: parent.verticalCenter; name: "layers"; size: 11; color: stackBadgeMouse.containsMouse ? Theme.textOnAccent : Theme.accentText }
+                        MText {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: String(card.cardStackCount)
+                            color: stackBadgeMouse.containsMouse ? Theme.textOnAccent : Theme.accentText
+                            fontSize: Theme.fontSize2xs; fontWeight: Theme.weightEmphasis; fontFamily: Theme.fontMono; tabularNums: true
+                        }
                     }
                     MouseArea {
                         id: stackBadgeMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
@@ -227,9 +233,9 @@ Item {
                 }
                 Rectangle {
                     visible: card.cardProvenance === "ai_generated" && !card.cardOffline
-                    width: aiProvLbl.implicitWidth + 10; height: 18; radius: 9
+                    width: aiProvLbl.implicitWidth + 10; height: 18; radius: Math.round(height * 0.5)
                     color: Theme.glassBadge
-                    MText { id: aiProvLbl; anchors.centerIn: parent; text: "AI"; color: Theme.textSecondary; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; fontFamily: Theme.fontMono }
+                    MText { id: aiProvLbl; anchors.centerIn: parent; text: "AI"; color: Theme.textSecondary; fontSize: Theme.fontSize2xs; fontWeight: Theme.weightEmphasis; fontFamily: Theme.fontMono }
                 }
             }
 
@@ -238,20 +244,25 @@ Item {
                 anchors { top: parent.top; right: parent.right; margins: 7 }
                 spacing: 4
                 Rectangle {
-                    visible: card.cardRating > 0; width: starBadgeLbl.implicitWidth + 10; height: 18; radius: 9
+                    visible: card.cardRating > 0; width: starBadgeRow.implicitWidth + 10; height: 18; radius: Math.round(height * 0.5)
                     color: Theme.glassBadge
-                    MText { id: starBadgeLbl; anchors.centerIn: parent; text: "★ " + card.cardRating; color: Theme.starActive; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; fontFamily: Theme.fontMono }
+                    Row {
+                        id: starBadgeRow
+                        anchors.centerIn: parent; spacing: 2
+                        MIcon { anchors.verticalCenter: parent.verticalCenter; name: "star-filled"; size: 10; color: Theme.starActive }
+                        MText { anchors.verticalCenter: parent.verticalCenter; text: String(card.cardRating); color: Theme.starActive; fontSize: Theme.fontSize2xs; fontWeight: Theme.weightEmphasis; fontFamily: Theme.fontMono; tabularNums: true }
+                    }
                 }
                 Rectangle {
-                    visible: card.isHdrAsset && !card.cardOffline; width: hdrBadgeLbl.implicitWidth + 10; height: 18; radius: 9
+                    visible: card.isHdrAsset && !card.cardOffline; width: hdrBadgeLbl.implicitWidth + 10; height: 18; radius: Math.round(height * 0.5)
                     color: Theme.glassBadge
-                    MText { id: hdrBadgeLbl; anchors.centerIn: parent; text: "HDR"; color: Theme.accentText; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; fontFamily: Theme.fontMono }
+                    MText { id: hdrBadgeLbl; anchors.centerIn: parent; text: "HDR"; color: Theme.accentText; fontSize: Theme.fontSize2xs; fontWeight: Theme.weightEmphasis; fontFamily: Theme.fontMono }
                 }
                 Rectangle {
                     visible: !card.isHdrAsset && !card.cardOffline && card.cardColorBadge.length > 0
-                    width: colorBadgeLbl.implicitWidth + 10; height: 18; radius: 9
+                    width: colorBadgeLbl.implicitWidth + 10; height: 18; radius: Math.round(height * 0.5)
                     color: Theme.glassBadge
-                    MText { id: colorBadgeLbl; anchors.centerIn: parent; text: card.cardColorBadge; color: Theme.textBody; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; fontFamily: Theme.fontMono }
+                    MText { id: colorBadgeLbl; anchors.centerIn: parent; text: card.cardColorBadge; color: Theme.textBody; fontSize: Theme.fontSize2xs; fontWeight: Theme.weightEmphasis; fontFamily: Theme.fontMono }
                 }
             }
 
@@ -260,10 +271,10 @@ Item {
                 opacity: (card.isHovered && !card.isSelected && card.cardFooterHeight === 0 && !card.cardOffline && card.cardSubtitle.length > 0) ? 1.0 : 0.0
                 visible: opacity > 0.01
                 anchors { left: parent.left; bottom: parent.bottom; margins: 7 }
-                width: Math.min(parent.width - 14, metaBadgeText.implicitWidth + 14); height: 20; radius: 10
+                width: Math.min(parent.width - 14, metaBadgeText.implicitWidth + 14); height: 20; radius: Math.round(height * 0.5)
                 color: Theme.glassBadge
                 Behavior on opacity { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic } }
-                MText { id: metaBadgeText; anchors.centerIn: parent; width: parent.width - 10; horizontalAlignment: Qt.AlignHCenter; text: card.cardSubtitle; color: Theme.textPrimary; fontSize: Theme.fontSizeXs; elideRight: true }
+                MText { id: metaBadgeText; anchors.centerIn: parent; width: parent.width - 10; horizontalAlignment: Qt.AlignHCenter; text: card.cardSubtitle; color: Theme.textPrimary; fontSize: Theme.fontSizeXs; tabularNums: true; elideRight: true }
             }
         }
 
@@ -318,6 +329,7 @@ Item {
                                     ? (card.cardNaturalWidth + "×" + card.cardNaturalHeight) : "")
                             color: card.cardOffline ? Theme.statusBusy : Theme.textMuted
                             fontSize: Theme.fontSizeXs
+                            tabularNums: true
                             elideRight: !card.cardTransitioning
                         }
                     }
@@ -338,8 +350,8 @@ Item {
         Rectangle {
             visible: Theme.isDark && !card.isSelected
             anchors { left: parent.left; right: parent.right; top: parent.top; leftMargin: Theme.radiusCard; rightMargin: Theme.radiusCard; topMargin: 1 }
-            height: 1; z: 49; color: "#FFFFFF"
-            opacity: card.isHovered ? 0.16 : 0.06
+            height: 1; z: 49; color: Theme.highlightTop
+            opacity: card.isHovered ? 0.55 : 0.22
             Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
         }
 

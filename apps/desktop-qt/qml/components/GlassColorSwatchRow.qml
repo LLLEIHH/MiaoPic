@@ -41,6 +41,14 @@ Item {
         return true
     }
 
+    function isLightHex(h: string): bool {
+        if (!h || h.length !== 7) return false
+        const r = parseInt(h.slice(1, 3), 16)
+        const g = parseInt(h.slice(3, 5), 16)
+        const b = parseInt(h.slice(5, 7), 16)
+        return (0.299 * r + 0.587 * g + 0.114 * b) > 176
+    }
+
     onPickerExpandedChanged: {
         if (swatchRoot.inlinePickerEnabled && swatchRoot.pickerExpanded) {
             inlinePicker.syncFromExternal(swatchRoot.normalizedCurrent.length > 0 ? swatchRoot.normalizedCurrent : swatchRoot.defaultSeedHex)
@@ -86,7 +94,7 @@ Item {
                         border.width: 1; border.color: Theme.borderHud
                     }
                     MText {
-                        text: (swatchRoot.inlinePickerEnabled && swatchRoot.pickerExpanded) ? "收起色板" : "自定义..."
+                        text: (swatchRoot.inlinePickerEnabled && swatchRoot.pickerExpanded) ? "收起色板" : "自定义…"
                         color: !swatchRoot.writable ? Theme.textMuted
                             : (swatchRoot.pickerExpanded || customMouse.containsMouse ? Theme.accentText : Theme.textSecondary)
                         fontSize: Theme.fontSizeXs
@@ -116,11 +124,11 @@ Item {
                     anchors.centerIn: parent
                     width: resetSlot.selected ? (swatchRoot.dotSize + 3) : (resetMouse.containsMouse ? (swatchRoot.dotSize + 2) : swatchRoot.dotSize)
                     height: width; radius: width * 0.5
-                    color: Theme.isDark ? "#2A2B31" : "#E4E6EC"
+                    color: Theme.bgChip
                     border.width: resetSlot.selected ? 2 : 1
                     border.color: resetSlot.selected ? Theme.textPrimary : Theme.borderHud
-                    opacity: swatchRoot.writable ? 1.0 : 0.45
-                    Behavior on width { NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
+                    opacity: swatchRoot.writable ? 1.0 : Theme.disabledOpacity
+                    Behavior on width { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic } }
 
                     Rectangle { anchors.centerIn: parent; width: 11; height: 1.5; radius: 1; rotation: -45; color: Theme.textSecondary }
                 }
@@ -150,12 +158,17 @@ Item {
                         height: width; radius: width * 0.5; color: dotSlot.hex
                         border.width: dotSlot.selected ? 2 : 1
                         border.color: dotSlot.selected
-                            ? (swatchRoot.showCheckDot ? (Theme.isDark ? "#FFFFFF" : "#18181B") : Theme.accent)
-                            : (Theme.isDark ? "#38FFFFFF" : "#26000000")
-                        opacity: swatchRoot.writable ? 1.0 : 0.45
-                        Behavior on width { NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
+                            ? (swatchRoot.showCheckDot ? Theme.textPrimary : Theme.accent)
+                            : Theme.borderStrong
+                        opacity: swatchRoot.writable ? 1.0 : Theme.disabledOpacity
+                        Behavior on width { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic } }
 
-                        Rectangle { visible: swatchRoot.showCheckDot && dotSlot.selected; anchors.centerIn: parent; width: 5; height: 5; radius: 3; color: "#FFFFFF" }
+                        Rectangle {
+                            visible: swatchRoot.showCheckDot && dotSlot.selected
+                            anchors.centerIn: parent
+                            width: 5; height: 5; radius: 2.5
+                            color: swatchRoot.isLightHex(dotSlot.hex) ? "#121216" : "#FFFFFF"
+                        }
                     }
                     MouseArea {
                         id: dotMouse

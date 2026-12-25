@@ -10,7 +10,8 @@ Text {
     property bool emphasized: false
     property real fontSize: Theme.fontSizeMd
     property int fontWeight: root.emphasized ? Theme.weightEmphasis : Theme.weightRegular
-    property string fontFamily: Theme.fontFamilyUI
+    property string fontFamily: Theme.fontSans
+    property bool tabularNums: false
     property bool wrap: false
     property bool elideRight: false
     property int maxLines: 0
@@ -29,5 +30,6 @@ Text {
     font.family: root.fontFamily
     font.pixelSize: Math.max(4, Math.round(root.fontSize))
     font.weight: root.fontWeight
+    font.features: root.tabularNums ? ({ "tnum": 1 }) : ({})
     font.hintingPreference: Font.PreferNoHinting
 }

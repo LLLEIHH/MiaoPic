@@ -418,7 +418,7 @@ Item {
 
         Rectangle {
             Layout.fillWidth: true; implicitHeight: 34; visible: galleryRoot.hasInfoBanner
-            radius: 17; color: Theme.glassPopover; border.width: 1
+            radius: Math.round(implicitHeight * 0.5); color: Theme.glassPopover; border.width: 1
             border.color: LibraryController.searchError.length > 0 ? Theme.statusError : (LibraryController.searchIssues.length > 0 ? Theme.statusBusy : Theme.borderSubtle)
             Behavior on color { ColorAnimation { duration: Theme.animNormal } }
 
@@ -430,7 +430,7 @@ Item {
                     Layout.fillWidth: true
                     text: galleryRoot.statusBannerText()
                     color: LibraryController.searchError.length > 0 ? Theme.statusError : (LibraryController.searchIssues.length > 0 ? Theme.statusBusy : Theme.textSecondary)
-                    fontSize: Theme.fontSizeXs; elideRight: true
+                    fontSize: Theme.fontSizeXs; tabularNums: true; elideRight: true
                 }
                 MButton {
                     visible: LibraryController.hasMoreAssets
@@ -456,9 +456,9 @@ Item {
                         else LibraryController.clearSimilarFilter()
                     }
                 }
-                MButton { visible: LibraryController.searchActive; text: "清除"; compact: true; pill: true; variant: "ghost"; onClicked: galleryRoot.requestClearSearch() }
-                MButton { visible: !LibraryController.searchActive && LibraryController.minRating > 0; text: "清除"; compact: true; pill: true; variant: "ghost"; onClicked: LibraryController.setMinRating(0) }
-                MButton { visible: !LibraryController.searchActive && LibraryController.activeTagIds.length > 0; text: "清除"; compact: true; pill: true; variant: "ghost"; onClicked: LibraryController.clearTagFilters() }
+                MButton { visible: LibraryController.searchActive && !LibraryController.similarActive; text: "清除"; compact: true; pill: true; variant: "ghost"; onClicked: galleryRoot.requestClearSearch() }
+                MButton { visible: !LibraryController.searchActive && !LibraryController.similarActive && LibraryController.minRating > 0; text: "清除"; compact: true; pill: true; variant: "ghost"; onClicked: LibraryController.setMinRating(0) }
+                MButton { visible: !LibraryController.searchActive && !LibraryController.similarActive && LibraryController.activeTagIds.length > 0; text: "清除"; compact: true; pill: true; variant: "ghost"; onClicked: LibraryController.clearTagFilters() }
             }
         }
     }
@@ -498,19 +498,26 @@ Item {
         }
     }
 
-    // 雕塑感极简空态（零冗长解释文字，靠图标与主操作直达）
+    // 雕塑感极简空态（区分筛选无结果、回收站为空、空素材库，提供直达恢复动作）
     ColumnLayout {
+        id: emptyStateCol
+        readonly property bool isFilterEmpty: LibraryController.libraryOpen
+            && LibraryController.activeSection !== "trash"
+            && (LibraryController.searchActive || LibraryController.similarActive
+                || LibraryController.activeTagIds.length > 0 || LibraryController.minRating > 0
+                || LibraryController.activeFacetCount > 0)
         anchors.centerIn: parent
         visible: LibraryController.currentAssetCount === 0 && !galleryRoot.hasSubfolders
-        spacing: 14
+        spacing: Theme.spacingMd
 
         Rectangle {
             Layout.alignment: Qt.AlignHCenter
-            implicitWidth: 52; implicitHeight: 52; radius: 26
+            implicitWidth: 52; implicitHeight: 52; radius: Math.round(implicitHeight * 0.5)
             color: Theme.bgSurfaceSubtle
             MIcon {
                 anchors.centerIn: parent
-                name: LibraryController.activeSection === "trash" ? "trash" : "all"
+                name: LibraryController.activeSection === "trash" ? "trash"
+                    : (emptyStateCol.isFilterEmpty ? "search" : "all")
                 size: 22; color: Theme.textMuted
             }
         }
@@ -519,13 +526,34 @@ Item {
             Layout.alignment: Qt.AlignHCenter
             text: !LibraryController.libraryOpen ? "尚未打开素材库"
                 : (LibraryController.activeSection === "trash" ? "回收站为空"
-                    : (LibraryController.activeSection === "all" && LibraryController.activeTagIds.length === 0 && LibraryController.minRating === 0 ? "拖入图片开始整理" : "暂无匹配素材"))
-            color: Theme.textPrimary; fontSize: Theme.fontSizeLg; fontWeight: Theme.weightEmphasis
+                    : (emptyStateCol.isFilterEmpty ? "暂无匹配素材"
+                        : (LibraryController.activeSection === "all" ? "拖入图片开始整理" : "此分类暂无素材")))
+            color: Theme.textPrimary; fontSize: Theme.fontSizeXl; fontWeight: Theme.weightEmphasis
+        }
+
+        MText {
+            Layout.alignment: Qt.AlignHCenter
+            visible: emptyStateCol.isFilterEmpty
+            text: "可尝试放宽关键词、星级或颜色筛选条件"
+            color: Theme.textMuted; fontSize: Theme.fontSizeSm
         }
 
         RowLayout {
-            Layout.alignment: Qt.AlignHCenter; spacing: 8
-            visible: LibraryController.activeSection !== "trash"
+            Layout.alignment: Qt.AlignHCenter; spacing: Theme.spacingSm
+            visible: LibraryController.activeSection !== "trash" && emptyStateCol.isFilterEmpty
+            MButton {
+                text: "清除全部筛选"
+                variant: "primary"; pill: true
+                onClicked: {
+                    galleryRoot.requestClearSearch()
+                    LibraryController.resetAllFilters()
+                }
+            }
+        }
+
+        RowLayout {
+            Layout.alignment: Qt.AlignHCenter; spacing: Theme.spacingSm
+            visible: LibraryController.activeSection !== "trash" && !emptyStateCol.isFilterEmpty
             MButton { text: "导入素材"; variant: "primary"; pill: true; onClicked: galleryRoot.openImportModal() }
             MButton { text: "粘贴 (Ctrl+V)"; pill: true; enabled: LibraryController.libraryOpen && !LibraryController.readOnly; onClicked: ImportController.pasteFromClipboard() }
         }

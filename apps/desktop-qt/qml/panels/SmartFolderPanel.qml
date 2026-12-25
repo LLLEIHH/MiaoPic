@@ -43,7 +43,7 @@ ColumnLayout {
                     visible: LibraryController.smartFolders.length > 0
                     Layout.alignment: Qt.AlignVCenter
                     text: String(LibraryController.smartFolders.length)
-                    color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontFamily: Theme.fontMono
+                    color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontFamily: Theme.fontMono; tabularNums: true
                 }
             }
             MouseArea {
@@ -58,7 +58,7 @@ ColumnLayout {
             objectName: "createSmartFolderPlusBtn"
             visible: !LibraryController.readOnly; enabled: LibraryController.libraryOpen
             Layout.preferredWidth: 22; Layout.preferredHeight: 22; Layout.alignment: Qt.AlignVCenter
-            iconText: "+"; tooltipText: "新建智能文件夹"; buttonSize: 22; circular: true
+            iconName: "plus"; iconSize: 13; tooltipText: "新建智能文件夹"; buttonSize: 22; circular: true
             onClicked: sfPanel.requestCreateSmartFolder(LibraryController.activeSearchQuery)
         }
     }
@@ -94,7 +94,7 @@ ColumnLayout {
                 MText {
                     visible: !sfRow.isInlineRenaming; Layout.fillWidth: true; Layout.alignment: Qt.AlignVCenter
                     text: sfRow.sfName; color: sfRow.active ? Theme.accentText : Theme.textBody
-                    fontSize: Theme.fontSizeMd; fontWeight: sfRow.active ? Theme.weightEmphasis : Theme.weightRegular; elideRight: true
+                    fontSize: Theme.fontSizeSm; fontWeight: sfRow.active ? Theme.weightEmphasis : Theme.weightRegular; elideRight: true
                 }
 
                 MInlineRenameBox {
@@ -113,13 +113,13 @@ ColumnLayout {
                 RowLayout {
                     visible: sfHover.hovered && !sfRow.isInlineRenaming && !LibraryController.readOnly
                     Layout.alignment: Qt.AlignVCenter; spacing: 2
-                    MIconButton { iconText: "✎"; tooltipText: "重命名"; buttonSize: 20; circular: true; onClicked: sfPanel.editingSmartId = sfRow.sfId }
-                    MIconButton { iconText: "✕"; tooltipText: "删除"; buttonSize: 20; circular: true; onClicked: SearchController.deleteSmartFolder(sfRow.sfId) }
+                    MIconButton { iconName: "edit"; iconSize: 11; tooltipText: "重命名"; buttonSize: 22; circular: true; onClicked: sfPanel.editingSmartId = sfRow.sfId }
+                    MIconButton { iconName: "close"; iconSize: 11; danger: true; tooltipText: "删除"; buttonSize: 22; circular: true; onClicked: SearchController.deleteSmartFolder(sfRow.sfId) }
                 }
 
                 MText {
                     visible: !sfRow.isInlineRenaming && (!sfHover.hovered || LibraryController.readOnly)
-                    Layout.alignment: Qt.AlignVCenter; text: String(sfRow.sfCount); color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontFamily: Theme.fontMono
+                    Layout.alignment: Qt.AlignVCenter; text: String(sfRow.sfCount); color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontFamily: Theme.fontMono; tabularNums: true
                 }
             }
         }

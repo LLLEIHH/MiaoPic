@@ -464,30 +464,30 @@ test("shared theme engine mirrors Theme.qml light/dark surfaces and all four acc
   );
 
   const lightOrange = theme.buildThemeVars({ themeMode: "light", isDark: false, accentPreset: "orange" });
-  assert.equal(lightOrange["--mp-bg-canvas"], "#EEEEF2");
-  assert.equal(lightOrange["--mp-accent"], "#E84B12");
+  assert.equal(lightOrange["--mp-bg-canvas"], "#F5F5F7");
+  assert.equal(lightOrange["--mp-accent"], "#E04A14");
   assert.equal(lightOrange["--mp-text-on-accent"], "#FFFFFF");
   assert.equal(lightOrange["--mp-color-scheme"], "light");
 
   const darkCobalt = theme.buildThemeVars({ themeMode: "dark", isDark: true, accentPreset: "cobalt" });
-  assert.equal(darkCobalt["--mp-bg-canvas"], "#0B0B0E");
-  assert.equal(darkCobalt["--mp-accent"], "#3B82F6");
+  assert.equal(darkCobalt["--mp-bg-canvas"], "#111113");
+  assert.equal(darkCobalt["--mp-accent"], "#4C8DFF");
   assert.equal(darkCobalt["--mp-color-scheme"], "dark");
 
   const darkEmerald = theme.buildThemeVars({ themeMode: "dark", isDark: true, accentPreset: "emerald" });
-  assert.equal(darkEmerald["--mp-accent"], "#10B981");
+  assert.equal(darkEmerald["--mp-accent"], "#22C993");
 
   const lightMono = theme.buildThemeVars({ themeMode: "light", isDark: false, accentPreset: "mono" });
-  assert.equal(lightMono["--mp-accent"], "#24242B");
+  assert.equal(lightMono["--mp-accent"], "#18181D");
   assert.equal(lightMono["--mp-text-on-accent"], "#FFFFFF");
 
   const darkMono = theme.buildThemeVars({ themeMode: "dark", isDark: true, accentPreset: "mono" });
-  assert.equal(darkMono["--mp-accent"], "#E4E4EA");
+  assert.equal(darkMono["--mp-accent"], "#EAEAEF");
   assert.equal(darkMono["--mp-text-on-accent"], "#111114");
 
   const cssText = theme.buildThemeCssText({ themeMode: "dark", isDark: true, accentPreset: "orange" });
   assert.ok(cssText.startsWith(":host, :root {"));
-  assert.ok(cssText.includes("--mp-accent: #FF5A1F;"));
+  assert.ok(cssText.includes("--mp-accent: #FF642B;"));
   assert.ok(cssText.includes("color-scheme: dark;"));
 });
 

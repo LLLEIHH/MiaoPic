@@ -222,21 +222,24 @@ MModal {
                     spacing: 8
 
                     MButton {
-                        text: opCard.isChecked ? "✓ 已选" : "○ 跳过"
+                        text: opCard.isChecked ? "已选" : "跳过"
                         compact: true
+                        pill: true
                         active: opCard.isChecked
                         onClicked: diffModal.toggleItem(opCard.opIdx)
                     }
 
                     MPill {
                         label: String(opCard.modelData.opType || "op")
+                        interactive: false
+                        monospace: true
                         active: false
                     }
 
                     MText {
                         Layout.fillWidth: true
                         text: String(opCard.modelData.targetLabel || opCard.modelData.targetId || "")
-                            + " — " + String(opCard.modelData.summary || "")
+                            + " · " + String(opCard.modelData.summary || "")
                         color: Theme.textEmphasis
                         fontSize: Theme.fontSizeXs
                         fontWeight: Theme.weightEmphasis
@@ -254,9 +257,9 @@ MModal {
                         Layout.preferredWidth: 1
                         implicitHeight: beforeTxt.implicitHeight + 20
                         radius: Theme.radiusXs
-                        color: Theme.isDark ? "#22EF4444" : "#14DC2626"
+                        color: Theme.dangerSoft
                         border.width: 1
-                        border.color: Theme.isDark ? "#44EF4444" : "#33DC2626"
+                        border.color: Theme.dangerRing
 
                         MText {
                             id: beforeTxt
@@ -273,9 +276,9 @@ MModal {
                         Layout.preferredWidth: 1
                         implicitHeight: afterTxt.implicitHeight + 20
                         radius: Theme.radiusXs
-                        color: Theme.isDark ? "#2222C55E" : "#1416A34A"
+                        color: Theme.statusOkSoft
                         border.width: 1
-                        border.color: Theme.isDark ? "#4422C55E" : "#3316A34A"
+                        border.color: Theme.statusOkRing
 
                         MText {
                             id: afterTxt
@@ -291,13 +294,19 @@ MModal {
                 // 词表硬拦截或冲突警告
                 Repeater {
                     model: opCard.warningsList
-                    delegate: MText {
+                    delegate: RowLayout {
+                        id: warnRow
                         required property var modelData
                         Layout.fillWidth: true
-                        text: "⚠ " + String(modelData)
-                        color: Theme.statusBusy
-                        fontSize: Theme.fontSizeXs
-                        wrap: true
+                        spacing: 5
+                        MIcon { Layout.alignment: Qt.AlignTop; Layout.topMargin: 2; name: "info"; size: 12; color: Theme.statusBusy }
+                        MText {
+                            Layout.fillWidth: true
+                            text: String(warnRow.modelData)
+                            color: Theme.statusBusy
+                            fontSize: Theme.fontSizeXs
+                            wrap: true
+                        }
                     }
                 }
             }

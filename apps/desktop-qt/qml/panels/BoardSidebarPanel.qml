@@ -83,7 +83,7 @@ ColumnLayout {
                     visible: LibraryController.boards.length > 0
                     Layout.alignment: Qt.AlignVCenter
                     text: String(LibraryController.boards.length)
-                    color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontFamily: Theme.fontMono
+                    color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontFamily: Theme.fontMono; tabularNums: true
                 }
             }
             MouseArea {
@@ -98,7 +98,7 @@ ColumnLayout {
             objectName: "createBoardPlusBtn"
             visible: !LibraryController.readOnly; enabled: LibraryController.libraryOpen
             Layout.preferredWidth: 22; Layout.preferredHeight: 22; Layout.alignment: Qt.AlignVCenter
-            iconText: "+"; tooltipText: "新建白板"; buttonSize: 22; circular: true
+            iconName: "plus"; iconSize: 13; tooltipText: "新建白板"; buttonSize: 22; circular: true
             onClicked: boardPanel.requestCreateBoard()
         }
     }
@@ -187,7 +187,7 @@ ColumnLayout {
                 MText {
                     visible: !bRow.isInlineRenaming; Layout.fillWidth: true; Layout.alignment: Qt.AlignVCenter
                     text: bRow.displayName; color: (bRow.active || bRow.dropHovered) ? Theme.accentText : Theme.textBody
-                    fontSize: Theme.fontSizeMd; fontWeight: (bRow.active || bRow.dropHovered) ? Theme.weightEmphasis : Theme.weightRegular; elideRight: true
+                    fontSize: Theme.fontSizeSm; fontWeight: (bRow.active || bRow.dropHovered) ? Theme.weightEmphasis : Theme.weightRegular; elideRight: true
                 }
 
                 MInlineRenameBox {
@@ -207,11 +207,28 @@ ColumnLayout {
                     visible: bHover.hovered && !bRow.isInlineRenaming && !OrganizeController.cardDragActive
                     Layout.alignment: Qt.AlignVCenter; spacing: 2
                     MIconButton {
-                        iconName: "external"; iconSize: 13; tooltipText: "独立窗口"; buttonSize: 20; circular: true
+                        iconName: "external"; iconSize: 13; tooltipText: "独立窗口"; buttonSize: 22; circular: true
                         onClicked: boardPanel.requestOpenBoardDetached(bRow.bid)
                     }
-                    MIconButton { visible: !LibraryController.readOnly; iconText: "✎"; tooltipText: "重命名"; buttonSize: 20; circular: true; onClicked: boardPanel.editingBoardId = bRow.bid }
-                    MIconButton { visible: !LibraryController.readOnly; iconText: "✕"; tooltipText: "删除"; buttonSize: 20; circular: true; onClicked: BoardController.deleteBoard(bRow.bid) }
+                    MIconButton { visible: !LibraryController.readOnly; iconName: "edit"; iconSize: 11; tooltipText: "重命名"; buttonSize: 22; circular: true; onClicked: boardPanel.editingBoardId = bRow.bid }
+                    MIconButton {
+                        id: delBoardBtn
+                        property bool armed: false
+                        visible: !LibraryController.readOnly
+                        iconName: armed ? "trash" : "close"
+                        iconSize: 11
+                        danger: true
+                        active: armed
+                        tooltipText: armed ? "再次点击确认删除白板" : "删除白板"
+                        buttonSize: 22; circular: true
+                        Timer { id: delBoardArmTimer; interval: 3500; repeat: false; onTriggered: delBoardBtn.armed = false }
+                        onClicked: {
+                            if (!armed) { armed = true; delBoardArmTimer.restart(); return }
+                            delBoardArmTimer.stop()
+                            armed = false
+                            BoardController.deleteBoard(bRow.bid)
+                        }
+                    }
                 }
 
                 MIcon {
@@ -222,7 +239,7 @@ ColumnLayout {
 
                 MText {
                     visible: !bRow.isInlineRenaming && !bRow.detachedActive && (!bHover.hovered || OrganizeController.cardDragActive) && bRow.ncount > 0
-                    Layout.alignment: Qt.AlignVCenter; text: String(bRow.ncount); color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontFamily: Theme.fontMono
+                    Layout.alignment: Qt.AlignVCenter; text: String(bRow.ncount); color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontFamily: Theme.fontMono; tabularNums: true
                 }
             }
         }

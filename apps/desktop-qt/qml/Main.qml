@@ -115,7 +115,11 @@ Window {
         if (root.editingText) { topSearchHud.blurOmniBar(); shellRoot.forceActiveFocus(); return }
         if (boardLoader.item && boardLoader.item.cropOverlayActive) { boardLoader.item.cancelCrop(); return }
         if (boardLoader.item && boardLoader.item.dismissFloatingPopovers()) return
-        if (lightbox.open) { lightbox.close(); return }
+        if (lightbox.open) {
+            if (lightbox.item && lightbox.item.dismissActiveTool()) return
+            lightbox.close()
+            return
+        }
         if (galleryView.selectedCount > 0) { galleryView.clearSelection(); return }
         if (bottomDock.popoverOpen) { bottomDock.closePopovers(); return }
         if (AppShellController.filterBarOpen) { AppShellController.filterBarOpen = false; return }

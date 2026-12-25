@@ -17,6 +17,7 @@ Item {
     onTriggerSeqChanged: {
         if (toast.message.length > 0) {
             toast.shown = true
+            hideTimer.interval = (toast.tone === "error" || toast.tone === "warn" || toast.tone === "warning") ? 4500 : 2600
             hideTimer.restart()
         }
     }
@@ -28,17 +29,20 @@ Item {
     scale: toast.shown ? 1.0 : 0.96
     transform: Translate {
         y: toast.shown ? 0 : -10
-        Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
+        Behavior on y { NumberAnimation { duration: toast.shown ? Theme.animFast : Theme.animExit; easing.type: Easing.OutQuart } }
     }
 
-    Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
-    Behavior on scale { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
+    Accessible.role: Accessible.AlertMessage
+    Accessible.name: toast.message
+
+    Behavior on opacity { NumberAnimation { duration: toast.shown ? Theme.animFast : Theme.animExit; easing.type: Easing.OutCubic } }
+    Behavior on scale { NumberAnimation { duration: toast.shown ? Theme.animFast : Theme.animExit; easing.type: Easing.OutQuart } }
 
     Timer {
         id: hideTimer
-        interval: 2500
+        interval: 2600
         repeat: false
-        onTriggered: toast.shown = false
+        onTriggered: if (!toastMouse.containsMouse) toast.shown = false
     }
 
     GlassSurface {
@@ -49,11 +53,21 @@ Item {
         enableBackdropBlur: false
         tintColor: Theme.bgPopover
         borderColor: Theme.borderHud
-        cornerRadius: 18
+        cornerRadius: Math.round(implicitHeight * 0.5)
         enableShadow: true
         enableHighlight: true
         shadowOffsetY: Theme.isDark ? 8.0 : 6.0
         shadowBlur: Theme.isDark ? 18.0 : 14.0
+
+        MouseArea {
+            id: toastMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onEntered: hideTimer.stop()
+            onExited: if (toast.shown) hideTimer.restart()
+            onClicked: toast.shown = false
+        }
 
         RowLayout {
             id: toastRow

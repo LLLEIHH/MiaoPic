@@ -24,7 +24,7 @@ Rectangle {
 
     Layout.fillWidth: true
     Layout.minimumWidth: 0
-    implicitHeight: cardCol.implicitHeight + (rowRoot.surfaceCard ? 28 : 28)
+    implicitHeight: cardCol.implicitHeight + 28
     radius: rowRoot.surfaceCard ? Theme.radiusCard : 0
     antialiasing: rowRoot.surfaceCard
     color: rowRoot.surfaceCard ? rowRoot.cardColor : "transparent"

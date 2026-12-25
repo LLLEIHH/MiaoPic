@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
+import QtQuick.Controls.Basic
 import QtQuick.Layouts
 import MiaoPic
 
@@ -97,44 +98,61 @@ ColumnLayout {
             Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
         }
 
-        TextEdit {
-            id: noteEdit
+        Flickable {
+            id: noteFlick
             anchors.fill: parent
             anchors.margins: 9
+            contentWidth: width
+            contentHeight: Math.max(height, noteEdit.contentHeight)
             clip: true
-            readOnly: noteRoot.readOnly || noteRoot.assetId.length === 0
-            selectByMouse: true
-            wrapMode: TextEdit.WrapAtWordBoundaryOrAnywhere
-            color: Theme.textBody
-            selectionColor: Theme.textSelectionBg
-            selectedTextColor: Theme.textSelectionFg
-            font.family: Theme.fontFamily
-            font.pixelSize: Theme.fontSizeXs
-            font.weight: Theme.weightRegular
-            font.hintingPreference: Font.PreferNoHinting
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: MScrollBar {}
 
-            onTextChanged: {
-                if (noteEdit.activeFocus && noteRoot.loadedAssetId.length > 0 && !noteRoot.readOnly) {
-                    noteRoot.dirty = true
-                    debounceTimer.restart()
+            TextEdit {
+                id: noteEdit
+                width: noteFlick.width
+                height: Math.max(noteFlick.height, contentHeight)
+                readOnly: noteRoot.readOnly || noteRoot.assetId.length === 0
+                selectByMouse: true
+                wrapMode: TextEdit.WrapAtWordBoundaryOrAnywhere
+                color: Theme.textBody
+                selectionColor: Theme.textSelectionBg
+                selectedTextColor: Theme.textSelectionFg
+                font.family: Theme.fontSans
+                font.pixelSize: Theme.fontSizeSm
+                font.weight: Theme.weightRegular
+                font.hintingPreference: Font.PreferNoHinting
+
+                onTextChanged: {
+                    if (noteEdit.activeFocus && noteRoot.loadedAssetId.length > 0 && !noteRoot.readOnly) {
+                        noteRoot.dirty = true
+                        debounceTimer.restart()
+                    }
                 }
-            }
 
-            onActiveFocusChanged: {
-                if (!activeFocus && noteRoot.dirty) {
-                    noteRoot.flushNow()
+                onActiveFocusChanged: {
+                    if (!activeFocus && noteRoot.dirty) {
+                        noteRoot.flushNow()
+                    }
                 }
-            }
 
-            MText {
-                anchors.top: parent.top
-                anchors.left: parent.left
-                anchors.right: parent.right
-                visible: noteEdit.text.length === 0
-                text: noteRoot.readOnly ? "只读" : "添加备注…"
-                color: Theme.textMuted
-                fontSize: Theme.fontSizeXs
-                wrap: true
+                Keys.onEscapePressed: (ev) => {
+                    if (noteRoot.dirty) noteRoot.flushNow()
+                    noteEdit.focus = false
+                    AppShellController.requestCanvasFocus()
+                    ev.accepted = true
+                }
+
+                MText {
+                    anchors.top: parent.top
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    visible: noteEdit.text.length === 0
+                    text: noteRoot.readOnly ? "暂无备注（只读）" : "添加备注…"
+                    color: Theme.textMuted
+                    fontSize: Theme.fontSizeSm
+                    wrap: true
+                }
             }
         }
     }

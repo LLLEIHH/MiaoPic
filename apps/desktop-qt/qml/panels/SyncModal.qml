@@ -281,9 +281,9 @@ MModal {
                 Rectangle {
                     visible: MediaLabController.thumbPregenActive && MediaLabController.thumbPregenTotal > 0
                     Layout.fillWidth: true
-                    implicitHeight: 3
+                    implicitHeight: 4
                     radius: 2
-                    color: Theme.bgElevated
+                    color: Theme.bgTrack
                     clip: true
 
                     Rectangle {
@@ -291,7 +291,7 @@ MModal {
                         width: parent.width * MediaLabController.thumbPregenRatio
                         radius: 2
                         color: Theme.accent
-                        Behavior on width { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+                        Behavior on width { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutCubic } }
                     }
                 }
             }
@@ -320,14 +320,29 @@ MModal {
                             : "当前为空")
                     color: Theme.textSecondary
                     fontSize: Theme.fontSizeXs
+                    tabularNums: true
                     elideRight: true
                 }
                 MButton {
-                    text: SyncController.nasTrashBusy ? "清空中…" : "清空隔离区"
+                    id: emptyNasBtn
+                    property bool armed: false
+                    text: SyncController.nasTrashBusy ? "清空中…" : (armed ? "确认永久清空" : "清空隔离区…")
                     compact: true
+                    pill: true
                     variant: "danger"
                     enabled: !LibraryController.readOnly && !SyncController.nasTrashBusy && SyncController.nasTrashFileCount > 0
-                    onClicked: SyncController.emptyNasTrash()
+                    Timer {
+                        id: nasArmTimer
+                        interval: 4500
+                        repeat: false
+                        onTriggered: emptyNasBtn.armed = false
+                    }
+                    onClicked: {
+                        if (!armed) { armed = true; nasArmTimer.restart(); return }
+                        nasArmTimer.stop()
+                        armed = false
+                        SyncController.emptyNasTrash()
+                    }
                 }
             }
         }

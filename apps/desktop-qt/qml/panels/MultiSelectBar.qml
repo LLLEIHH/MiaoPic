@@ -46,10 +46,10 @@ Item {
     scale: barRoot.visualOpen ? 1.0 : 0.96
     transform: Translate {
         y: barRoot.visualOpen ? 0 : 12
-        Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
+        Behavior on y { NumberAnimation { duration: barRoot.visualOpen ? Theme.animFast : Theme.animExit; easing.type: Easing.OutQuart } }
     }
-    Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
-    Behavior on scale { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
+    Behavior on opacity { NumberAnimation { duration: barRoot.visualOpen ? Theme.animFast : Theme.animExit; easing.type: Easing.OutCubic } }
+    Behavior on scale { NumberAnimation { duration: barRoot.visualOpen ? Theme.animFast : Theme.animExit; easing.type: Easing.OutQuart } }
 
     implicitWidth: Math.max(capsule.implicitWidth, 400)
     implicitHeight: capsule.implicitHeight + (barRoot.subbarOpen ? 46 : 0)
@@ -62,9 +62,9 @@ Item {
         opacity: barRoot.subbarOpen ? 1.0 : 0.0
         transform: Translate {
             y: barRoot.subbarOpen ? 0 : 8
-            Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
+            Behavior on y { NumberAnimation { duration: barRoot.subbarOpen ? Theme.animFast : Theme.animExit; easing.type: Easing.OutQuart } }
         }
-        Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+        Behavior on opacity { NumberAnimation { duration: barRoot.subbarOpen ? Theme.animFast : Theme.animExit; easing.type: Easing.OutCubic } }
         anchors { bottom: capsule.top; bottomMargin: 6; horizontalCenter: parent.horizontalCenter }
         width: Math.min(540, Math.max(320, popoverRow.implicitWidth + 24))
         height: 36
@@ -76,7 +76,7 @@ Item {
             freezeBackdrop: barRoot.backdropFrozen
             tintColor: Theme.glassPopover
             borderColor: Theme.borderHud
-            cornerRadius: 18
+            cornerRadius: Math.round(height * 0.5)
             enableShadow: true
             shadowOffsetY: Theme.isDark ? 6.0 : 4.0
             shadowBlur: Theme.isDark ? 14.0 : 11.0
@@ -95,7 +95,13 @@ Item {
                     id: batchTagInput
                     anchors.fill: parent; verticalAlignment: TextInput.AlignVCenter; selectByMouse: true
                     color: Theme.textPrimary; selectionColor: Theme.textSelectionBg; selectedTextColor: Theme.textSelectionFg
-                    font.family: Theme.fontFamily; font.pixelSize: Theme.fontSizeXs; font.hintingPreference: Font.PreferNoHinting; clip: true
+                    font.family: Theme.fontSans; font.pixelSize: Theme.fontSizeXs; font.hintingPreference: Font.PreferNoHinting; clip: true
+                    Keys.onEscapePressed: (ev) => {
+                        batchTagInput.focus = false
+                        barRoot.activeSubbar = ""
+                        AppShellController.requestCanvasFocus()
+                        ev.accepted = true
+                    }
                     onAccepted: {
                         const names = text.split(/[,，]/).map((s) => s.trim()).filter((s) => s.length > 0)
                         if (names.length > 0) OrganizeController.addTags(barRoot.selectedAssetIds, names)
@@ -112,9 +118,21 @@ Item {
             }
 
             Flickable {
+                id: subbarPickFlick
                 visible: barRoot.folderPickerOpen || barRoot.pluginPickerOpen
                 Layout.fillWidth: true; Layout.fillHeight: true
                 contentWidth: pickRow.implicitWidth; clip: true
+                flickableDirection: Flickable.HorizontalFlick
+
+                WheelHandler {
+                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                    onWheel: (ev) => {
+                        const delta = ev.angleDelta.x !== 0 ? ev.angleDelta.x : ev.angleDelta.y
+                        const maxX = Math.max(0, subbarPickFlick.contentWidth - subbarPickFlick.width)
+                        subbarPickFlick.contentX = Math.max(0, Math.min(maxX, subbarPickFlick.contentX - delta * 0.5))
+                        ev.accepted = true
+                    }
+                }
 
                 Row {
                     id: pickRow
@@ -150,7 +168,7 @@ Item {
                 }
             }
 
-            MIconButton { iconText: "✕"; buttonSize: 20; circular: true; onClicked: barRoot.activeSubbar = "" }
+            MIconButton { iconName: "close"; iconSize: 11; tooltipText: "收起"; buttonSize: 24; circular: true; onClicked: barRoot.activeSubbar = "" }
         }
     }
 
@@ -158,7 +176,8 @@ Item {
     Item {
         id: capsule
         anchors { bottom: parent.bottom; horizontalCenter: parent.horizontalCenter }
-        implicitWidth: mainRow.implicitWidth + 24; implicitHeight: 42
+        readonly property real maxAllowedWidth: barRoot.parent ? Math.max(360, barRoot.parent.width - 28) : (mainRow.implicitWidth + 24)
+        implicitWidth: Math.min(mainRow.implicitWidth + 24, maxAllowedWidth); implicitHeight: Theme.dockHeight
         width: implicitWidth; height: implicitHeight
 
         GlassSurface {
@@ -168,7 +187,7 @@ Item {
             freezeBackdrop: barRoot.backdropFrozen
             tintColor: Theme.glassHud
             borderColor: Theme.accentRing
-            cornerRadius: 21
+            cornerRadius: Theme.radiusDock
             enableShadow: true
             shadowOffsetY: Theme.isDark ? 9.0 : 7.0
             shadowBlur: Theme.isDark ? 20.0 : 16.0
@@ -180,27 +199,48 @@ Item {
 
         MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons; onWheel: (w) => { w.accepted = true } }
 
-        RowLayout {
-            id: mainRow
-            anchors.centerIn: parent
-            spacing: 6
+        Flickable {
+            id: capsuleFlick
+            anchors { fill: parent; leftMargin: 12; rightMargin: 12 }
+            contentWidth: mainRow.implicitWidth
+            contentHeight: height
+            clip: true
+            interactive: contentWidth > width + 2
+            boundsBehavior: Flickable.StopAtBounds
+            flickableDirection: Flickable.HorizontalFlick
 
-            MPill { label: barRoot.count + " 项"; active: true }
+            WheelHandler {
+                enabled: capsuleFlick.contentWidth > capsuleFlick.width + 2
+                acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                onWheel: (ev) => {
+                    const delta = ev.angleDelta.x !== 0 ? ev.angleDelta.x : ev.angleDelta.y
+                    const maxX = Math.max(0, capsuleFlick.contentWidth - capsuleFlick.width)
+                    capsuleFlick.contentX = Math.max(0, Math.min(maxX, capsuleFlick.contentX - delta * 0.5))
+                    ev.accepted = true
+                }
+            }
 
             RowLayout {
-                visible: !barRoot.inTrashView
-                spacing: 3
+                id: mainRow
+                height: parent.height
+                spacing: 6
 
-                MStarRatingRow {
-                    rating: 0
-                    interactive: !LibraryController.readOnly
-                    useGlyphText: true
-                    glyphFontSize: Theme.fontSizeXs
-                    buttonSize: 22
-                    tooltipPrefix: "设为 "
-                    tooltipSuffix: " 星"
-                    onStarClicked: (stars) => OrganizeController.setRating(barRoot.selectedAssetIds, stars)
-                }
+                MPill { label: barRoot.count + " 项"; active: true; interactive: false; tabularNums: true }
+
+                RowLayout {
+                    visible: !barRoot.inTrashView
+                    spacing: 3
+
+                    MStarRatingRow {
+                        rating: 0
+                        interactive: !LibraryController.readOnly
+                        useGlyphText: false
+                        iconSize: 14
+                        buttonSize: 24
+                        tooltipPrefix: "设为 "
+                        tooltipSuffix: " 星"
+                        onStarClicked: (stars) => OrganizeController.setRating(barRoot.selectedAssetIds, stars)
+                    }
 
                 Rectangle { Layout.leftMargin: 2; Layout.rightMargin: 2; implicitWidth: 1; implicitHeight: 16; color: Theme.borderSubtle }
 
@@ -250,7 +290,8 @@ Item {
             Rectangle { Layout.leftMargin: 2; Layout.rightMargin: 2; implicitWidth: 1; implicitHeight: 16; color: Theme.borderSubtle }
 
             MButton { text: "全选"; compact: true; pill: true; variant: "ghost"; onClicked: barRoot.requestSelectAll() }
-            MIconButton { iconText: "✕"; tooltipText: "取消选择 (Esc)"; buttonSize: 22; circular: true; onClicked: barRoot.requestClearSelection() }
+            MIconButton { iconName: "close"; iconSize: 12; tooltipText: "取消选择 (Esc)"; buttonSize: 24; circular: true; onClicked: barRoot.requestClearSelection() }
+        }
         }
     }
 }

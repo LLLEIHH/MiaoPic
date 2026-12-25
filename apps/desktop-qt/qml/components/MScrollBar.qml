@@ -17,18 +17,23 @@ ScrollBar {
     visible: bar.needed
     enabled: bar.needed
 
-    contentItem: Rectangle {
-        implicitWidth: bar.orientation === Qt.Vertical ? (bar.expanded ? 6 : 4) : 36
-        implicitHeight: bar.orientation === Qt.Horizontal ? (bar.expanded ? 6 : 4) : 36
-        radius: bar.expanded ? 3 : 2
-        color: bar.pressed ? Theme.textSecondary : (bar.hovered ? Theme.borderStrong : Theme.textMuted)
-        opacity: bar.needed ? (bar.pressed ? 0.95 : ((bar.active || bar.hovered) ? 0.85 : 0.32)) : 0.0
+    contentItem: Item {
+        implicitWidth: bar.orientation === Qt.Vertical ? 6 : 36
+        implicitHeight: bar.orientation === Qt.Horizontal ? 6 : 36
 
-        Behavior on implicitWidth { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic } }
-        Behavior on implicitHeight { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic } }
-        Behavior on radius { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic } }
-        Behavior on color { ColorAnimation { duration: Theme.animMicro } }
-        Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+        Rectangle {
+            anchors.centerIn: parent
+            width: bar.orientation === Qt.Vertical ? (bar.expanded ? 6 : 4) : parent.width
+            height: bar.orientation === Qt.Horizontal ? (bar.expanded ? 6 : 4) : parent.height
+            radius: Math.round(Math.min(width, height) * 0.5)
+            color: bar.pressed ? Theme.textSecondary : (bar.hovered ? Theme.borderStrong : Theme.textMuted)
+            opacity: bar.needed ? (bar.pressed ? 0.95 : ((bar.active || bar.hovered) ? 0.85 : 0.34)) : 0.0
+
+            Behavior on width { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic } }
+            Behavior on height { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic } }
+            Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+            Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+        }
     }
 
     background: Rectangle {

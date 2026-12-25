@@ -255,62 +255,86 @@ Rectangle {
             onRemoved: bar.clearScope()
         }
 
-        Row {
-            id: tokenRow
+        Flickable {
+            id: tokenScroll
             Layout.alignment: Qt.AlignVCenter
-            spacing: 4
+            Layout.preferredWidth: Math.min(tokenRow.implicitWidth, Math.max(88, Math.round(bar.width * 0.50)))
+            Layout.preferredHeight: 24
             visible: bar.committedTokens.length > 0
+            contentWidth: tokenRow.implicitWidth
+            contentHeight: 24
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            flickableDirection: Flickable.HorizontalFlick
 
-            Repeater {
-                model: bar.committedTokens
-                delegate: Rectangle {
-                    id: cap
-                    required property var modelData
-                    required property int index
-                    readonly property bool isIssue: cap.modelData.kind === "issue"
-                    readonly property string swatchHex: cap.modelData.colorHex ? String(cap.modelData.colorHex) : ""
+            WheelHandler {
+                acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                onWheel: (ev) => {
+                    const delta = ev.angleDelta.x !== 0 ? ev.angleDelta.x : ev.angleDelta.y
+                    const maxX = Math.max(0, tokenScroll.contentWidth - tokenScroll.width)
+                    tokenScroll.contentX = Math.max(0, Math.min(maxX, tokenScroll.contentX - delta * 0.5))
+                    ev.accepted = true
+                }
+            }
 
-                    implicitWidth: capRow.implicitWidth + 12
-                    implicitHeight: 22
-                    radius: 11
-                    color: cap.isIssue ? Theme.statusBusySoft : Theme.accentSoft
+            Row {
+                id: tokenRow
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 4
 
-                    RowLayout {
-                        id: capRow
-                        anchors.centerIn: parent
-                        spacing: 4
+                Repeater {
+                    model: bar.committedTokens
+                    delegate: Rectangle {
+                        id: cap
+                        required property var modelData
+                        required property int index
+                        readonly property bool isIssue: cap.modelData.kind === "issue"
+                        readonly property string swatchHex: cap.modelData.colorHex ? String(cap.modelData.colorHex) : ""
 
-                        Rectangle {
-                            visible: cap.swatchHex.length > 0
-                            implicitWidth: 8; implicitHeight: 8; radius: 4
-                            color: cap.swatchHex.length > 0 ? cap.swatchHex : "transparent"
-                            border.width: 1; border.color: Theme.borderSubtle
-                        }
+                        implicitWidth: capRow.implicitWidth + 12
+                        implicitHeight: 22
+                        radius: Math.round(height * 0.5)
+                        color: cap.isIssue ? Theme.statusBusySoft : Theme.accentSoft
 
-                        MText {
-                            visible: cap.modelData.prefix && String(cap.modelData.prefix).length > 0
-                            text: cap.modelData.prefix ? String(cap.modelData.prefix) : ""
-                            color: cap.isIssue ? Theme.statusBusy : Theme.syntaxText
-                            fontSize: Theme.fontSizeXs
-                        }
+                        RowLayout {
+                            id: capRow
+                            anchors.centerIn: parent
+                            spacing: 4
 
-                        MText {
-                            text: cap.modelData.label ? String(cap.modelData.label) : String(cap.modelData.raw || "")
-                            color: cap.isIssue ? Theme.statusBusy : Theme.textPrimary
-                            fontSize: Theme.fontSizeXs
-                            fontWeight: Theme.weightEmphasis
-                        }
+                            Rectangle {
+                                visible: cap.swatchHex.length > 0
+                                implicitWidth: 8; implicitHeight: 8; radius: 4
+                                color: cap.swatchHex.length > 0 ? cap.swatchHex : "transparent"
+                                border.width: 1; border.color: Theme.borderSubtle
+                            }
 
-                        MText {
-                            text: "×"
-                            color: rmCap.containsMouse ? Theme.textPrimary : Theme.textMuted
-                            fontSize: Theme.fontSizeXs
+                            MText {
+                                visible: cap.modelData.prefix && String(cap.modelData.prefix).length > 0
+                                text: cap.modelData.prefix ? String(cap.modelData.prefix) : ""
+                                color: cap.isIssue ? Theme.statusBusy : Theme.syntaxText
+                                fontSize: Theme.fontSizeXs
+                            }
 
-                            MouseArea {
-                                id: rmCap
-                                anchors { fill: parent; margins: -3 }
-                                hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                onClicked: bar.removeTokenAt(cap.index)
+                            MText {
+                                text: cap.modelData.label ? String(cap.modelData.label) : String(cap.modelData.raw || "")
+                                color: cap.isIssue ? Theme.statusBusy : Theme.textPrimary
+                                fontSize: Theme.fontSizeXs
+                                fontWeight: Theme.weightEmphasis
+                            }
+
+                            Item {
+                                implicitWidth: 12; implicitHeight: 12
+                                MIcon {
+                                    anchors.centerIn: parent
+                                    name: "close"; size: 9
+                                    color: rmCap.containsMouse ? Theme.textPrimary : Theme.textMuted
+                                }
+                                MouseArea {
+                                    id: rmCap
+                                    anchors { fill: parent; margins: -3 }
+                                    hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                    onClicked: bar.removeTokenAt(cap.index)
+                                }
                             }
                         }
                     }
@@ -320,6 +344,7 @@ Rectangle {
 
         Item {
             Layout.fillWidth: true
+            Layout.minimumWidth: 84
             Layout.fillHeight: true
 
             TextInput {
@@ -412,7 +437,7 @@ Rectangle {
             visible: bar.visualQueryMode || bar.visualBusy
             implicitWidth: Math.ceil(visualModeLbl.implicitWidth) + 12
             implicitHeight: 20
-            radius: 10
+            radius: Math.round(height * 0.5)
             color: Theme.accentSoft
 
             MText {
@@ -425,15 +450,16 @@ Rectangle {
             }
         }
 
-        // 静默快捷键徽标
+        // 静默快捷键徽标（同步用户自定义快捷键）
         MText {
             Layout.alignment: Qt.AlignVCenter
             visible: !bar.hasQuery && !input.activeFocus && !bar.visualBusy
-            text: "Ctrl K"
+            text: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqCommandPalette)
             color: Theme.textMuted
-            fontSize: Theme.fontSizeXs
+            fontSize: Theme.fontSize2xs
             fontFamily: Theme.fontMono
-            opacity: 0.72
+            tabularNums: true
+            opacity: 0.78
         }
 
         MIconButton {
@@ -453,7 +479,7 @@ Rectangle {
             visible: bar.hasQuery && !bar.visualQueryMode && LibraryController.libraryOpen && !LibraryController.readOnly
             iconName: "smart"
             iconSize: 14
-            buttonSize: 22
+            buttonSize: 24
             circular: true
             tooltipText: "存为智能文件夹"
             onClicked: bar.requestSaveSmartFolder(bar.fullQueryText())
@@ -464,7 +490,7 @@ Rectangle {
             visible: bar.hasQuery
             iconName: "close"
             iconSize: 12
-            buttonSize: 22
+            buttonSize: 24
             circular: true
             tooltipText: "清空"
             onClicked: bar.clearAll()

@@ -48,18 +48,18 @@
         min-width: 240px;
         max-width: 360px;
         padding: 10px 14px;
-        border-radius: 12px;
-        background: var(--mp-bg-glass, rgba(16, 20, 29, 0.94));
+        border-radius: var(--mp-radius-md, 10px);
+        background: var(--mp-bg-glass, rgba(24, 24, 29, 0.94));
         border: 1px solid var(--mp-border-hud, rgba(255, 255, 255, 0.14));
-        color: var(--mp-text-primary, #f1f5f9);
+        color: var(--mp-text-primary, #F5F5F7);
         font-size: 12.5px;
         line-height: 1.45;
-        box-shadow: var(--mp-shadow-pop, 0 12px 32px rgba(0, 0, 0, 0.45));
+        box-shadow: var(--mp-shadow-pop, 0 12px 32px rgba(0, 0, 0, 0.48));
         backdrop-filter: blur(12px);
       }
-      .card.ok { border-color: var(--mp-status-ok-ring, rgba(52, 211, 153, 0.5)); }
-      .card.error { border-color: var(--mp-danger-ring, rgba(248, 113, 113, 0.55)); color: var(--mp-danger-text, #fecaca); }
-      .card.info { border-color: var(--mp-accent-ring, rgba(96, 165, 250, 0.45)); }
+      .card.ok { border-color: var(--mp-status-ok-ring, rgba(52, 211, 153, 0.42)); }
+      .card.error { border-color: var(--mp-danger-ring, rgba(248, 113, 113, 0.45)); color: var(--mp-danger-text, #FECACA); }
+      .card.info { border-color: var(--mp-accent-ring, rgba(255, 100, 43, 0.42)); }
       .prog-head {
         display: flex;
         align-items: center;
@@ -72,34 +72,42 @@
         height: 5px;
         width: 100%;
         border-radius: 999px;
-        background: var(--mp-bg-chip, rgba(255, 255, 255, 0.12));
+        background: var(--mp-bg-chip, rgba(255, 255, 255, 0.10));
         overflow: hidden;
       }
       .prog-bar-fill {
         height: 100%;
         width: 0%;
         border-radius: 999px;
-        background: var(--mp-accent, #3b82f6);
-        transition: width 140ms ease;
+        background: var(--mp-accent, #FF642B);
+        transition: width 140ms cubic-bezier(0.22, 1, 0.36, 1);
       }
       .prog-sub {
         margin-top: 5px;
         font-size: 11.5px;
-        color: var(--mp-text-secondary, #94a3b8);
+        color: var(--mp-text-secondary, #9898A6);
+        font-variant-numeric: tabular-nums;
       }
       .stop-btn {
-        border: 1px solid var(--mp-danger-ring, rgba(248, 113, 113, 0.45));
-        background: var(--mp-danger-soft, rgba(248, 113, 113, 0.16));
-        color: var(--mp-danger-text, #fecaca);
+        border: 1px solid var(--mp-danger-ring, rgba(248, 113, 113, 0.42));
+        background: var(--mp-danger-soft, rgba(248, 113, 113, 0.14));
+        color: var(--mp-danger-text, #FECACA);
         font-size: 11px;
         font-weight: 600;
         padding: 2px 8px;
-        border-radius: 6px;
+        border-radius: var(--mp-radius-sm, 6px);
         cursor: pointer;
         font-family: inherit;
       }
       .stop-btn:hover {
-        background: var(--mp-danger-hover, rgba(248, 113, 113, 0.3));
+        background: var(--mp-danger-hover, rgba(248, 113, 113, 0.24));
+      }
+      .stop-btn:focus-visible {
+        outline: 2px solid var(--mp-danger-ring, rgba(248, 113, 113, 0.55));
+        outline-offset: 2px;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .prog-bar-fill { transition-duration: 0.01ms !important; }
       }
     `;
     const wrap = document.createElement("div");
@@ -167,7 +175,7 @@
     }
 
     progressBox.style.display = "block";
-    progressBox.querySelector(".prog-title").textContent = info.title || "正在采集...";
+    progressBox.querySelector(".prog-title").textContent = info.title || "正在采集…";
     const total = Math.max(1, Number(info.total || 1));
     const current = Math.min(total, Number(info.current || 0));
     progressBox.querySelector(".prog-bar-fill").style.width = `${Math.round((current / total) * 100)}%`;

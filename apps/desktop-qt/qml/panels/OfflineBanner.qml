@@ -12,10 +12,10 @@ Rectangle {
 
     visible: LibraryController.offlineRootCount > 0
     implicitHeight: visible ? (bannerCol.implicitHeight + 16) : 0
-    radius: Theme.radiusSm
-    color: Theme.bgChrome
+    radius: Theme.radiusCard
+    color: Theme.glassPopover
     border.width: 1
-    border.color: Theme.statusBusy
+    border.color: Theme.statusBusyRing
 
     FolderDialog {
         id: relocateDialog
@@ -80,13 +80,15 @@ Rectangle {
                     Layout.fillWidth: true
                     text: rootRow.modelData.name + "  ·  " + rootRow.modelData.rootPath
                     color: Theme.textSecondary
+                    fontFamily: Theme.fontMono
                     fontSize: Theme.fontSizeXs
                     elideRight: true
                 }
 
                 MButton {
-                    text: "重新定位..."
+                    text: "重新定位…"
                     compact: true
+                    pill: true
                     variant: "primary"
                     enabled: !LibraryController.readOnly
                     onClicked: {

@@ -2,6 +2,7 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
+import QtQuick.Controls.Basic
 import QtQuick.Layouts
 import MiaoPic
 
@@ -134,7 +135,7 @@ ColumnLayout {
                     color: Theme.accentText; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis
                 }
                 MText {
-                    visible: panelRoot.stackInfo && panelRoot.stackInfo.title && String(panelRoot.stackInfo.title).length > 0
+                    visible: Boolean(panelRoot.stackInfo && panelRoot.stackInfo.title && String(panelRoot.stackInfo.title).length > 0)
                     Layout.fillWidth: true; elideRight: true
                     text: panelRoot.stackInfo ? String(panelRoot.stackInfo.title || "") : ""
                     color: Theme.textSecondary; fontSize: Theme.fontSizeXs
@@ -226,44 +227,56 @@ ColumnLayout {
             Layout.fillWidth: true; spacing: 4
             MPill {
                 visible: panelRoot.generator.length > 0
-                label: panelRoot.generator.toUpperCase()
+                label: panelRoot.generator
+                maxLabelWidth: 248
                 active: true
                 onClicked: LibraryController.setSearchQuery("GEN=" + panelRoot.generator)
             }
             MPill {
                 visible: panelRoot.baseModel.length > 0
                 label: panelRoot.baseModel
+                maxLabelWidth: 248
                 onClicked: LibraryController.setSearchQuery("MODEL=" + panelRoot.baseModel)
             }
             MPill {
                 visible: panelRoot.sampler.length > 0
                 label: panelRoot.sampler
+                maxLabelWidth: 248
                 onClicked: LibraryController.setSearchQuery("SAMPLER=" + panelRoot.sampler)
             }
             MPill {
                 visible: panelRoot.scheduler.length > 0
+                interactive: false
+                maxLabelWidth: 248
                 label: panelRoot.scheduler
             }
             MPill {
                 visible: panelRoot.hasSteps
+                monospace: true
                 label: panelRoot.hasSteps ? ("Steps " + String(panelRoot.stepsVal)) : ""
                 onClicked: if (panelRoot.hasSteps) LibraryController.setSearchQuery("STEPS=" + String(panelRoot.stepsVal))
             }
             MPill {
                 visible: panelRoot.hasCfg
+                monospace: true
                 label: panelRoot.hasCfg ? ("CFG " + String(panelRoot.cfgVal)) : ""
                 onClicked: if (panelRoot.hasCfg) LibraryController.setSearchQuery("CFG=" + String(panelRoot.cfgVal))
             }
             MPill {
                 visible: panelRoot.hasClipSkip
+                interactive: false
+                monospace: true
                 label: panelRoot.hasClipSkip ? ("Clip Skip " + String(panelRoot.clipSkipVal)) : ""
             }
             MPill {
                 visible: panelRoot.vae.length > 0
+                interactive: false
+                maxLabelWidth: 248
                 label: "VAE " + panelRoot.vae
             }
             MPill {
                 visible: panelRoot.seed.length > 0
+                monospace: true
                 label: "Seed " + panelRoot.seed
                 onClicked: OrganizeController.copyTextToClipboard(panelRoot.seed, "Seed")
             }
@@ -274,7 +287,7 @@ ColumnLayout {
     ColumnLayout {
         visible: panelRoot.loras.length > 0
         Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 4
-        MText { text: "LoRA (" + panelRoot.loras.length + ")"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+        MText { text: "LoRA (" + panelRoot.loras.length + ")"; color: Theme.textMuted; fontSize: Theme.fontSizeXs; tabularNums: true }
         Flow {
             Layout.fillWidth: true; spacing: 4
             Repeater {
@@ -282,6 +295,8 @@ ColumnLayout {
                 delegate: MPill {
                     id: lPill
                     required property var modelData
+                    maxLabelWidth: 248
+                    tabularNums: true
                     label: String(lPill.modelData.name) + " · " + Number(lPill.modelData.weight || 1).toFixed(2)
                     onClicked: LibraryController.setSearchQuery("LORA=" + String(lPill.modelData.name))
                 }
@@ -289,7 +304,7 @@ ColumnLayout {
         }
     }
 
-    // 正向提示词预览与一键复制
+    // 正向提示词预览与一键复制（支持滚动与选词复制）
     ColumnLayout {
         visible: panelRoot.positivePrompt.length > 0
         Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 3
@@ -297,24 +312,36 @@ ColumnLayout {
             Layout.fillWidth: true
             MText { Layout.fillWidth: true; text: "正向提示词"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
             MButton {
-                text: "复制"; compact: true; variant: "ghost"
+                text: "复制"; compact: true; pill: true; variant: "ghost"
                 onClicked: OrganizeController.copyTextToClipboard(panelRoot.positivePrompt, "正向提示词")
             }
         }
         Rectangle {
-            Layout.fillWidth: true; implicitHeight: Math.min(120, promptTxt.implicitHeight + 20)
+            Layout.fillWidth: true; implicitHeight: Math.min(136, Math.max(44, promptTxt.contentHeight + 18))
             radius: Theme.radiusSm; color: Theme.bgSurfaceSubtle; border.width: 1; border.color: Theme.borderSubtle
             clip: true
-            MText {
-                id: promptTxt
-                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
-                text: panelRoot.positivePrompt
-                color: Theme.textBody; fontSize: Theme.fontSizeXs; wrap: true
+            Flickable {
+                id: posPromptFlick
+                anchors { fill: parent; margins: 8 }
+                contentWidth: width
+                contentHeight: promptTxt.contentHeight
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: MScrollBar {}
+                TextEdit {
+                    id: promptTxt
+                    width: posPromptFlick.width
+                    readOnly: true; selectByMouse: true
+                    wrapMode: TextEdit.WrapAtWordBoundaryOrAnywhere
+                    text: panelRoot.positivePrompt
+                    color: Theme.textBody; selectionColor: Theme.textSelectionBg; selectedTextColor: Theme.textSelectionFg
+                    font.family: Theme.fontSans; font.pixelSize: Theme.fontSizeXs; font.hintingPreference: Font.PreferNoHinting
+                }
             }
         }
     }
 
-    // 负向提示词预览与一键复制
+    // 负向提示词预览与一键复制（支持滚动与选词复制）
     ColumnLayout {
         visible: panelRoot.negativePrompt.length > 0
         Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 3
@@ -327,14 +354,26 @@ ColumnLayout {
             }
         }
         Rectangle {
-            Layout.fillWidth: true; implicitHeight: Math.min(96, negPromptTxt.implicitHeight + 20)
+            Layout.fillWidth: true; implicitHeight: Math.min(108, Math.max(40, negPromptTxt.contentHeight + 18))
             radius: Theme.radiusSm; color: Theme.bgSurfaceSubtle; border.width: 1; border.color: Theme.borderSubtle
             clip: true
-            MText {
-                id: negPromptTxt
-                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
-                text: panelRoot.negativePrompt
-                color: Theme.textSecondary; fontSize: Theme.fontSizeXs; wrap: true
+            Flickable {
+                id: negPromptFlick
+                anchors { fill: parent; margins: 8 }
+                contentWidth: width
+                contentHeight: negPromptTxt.contentHeight
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: MScrollBar {}
+                TextEdit {
+                    id: negPromptTxt
+                    width: negPromptFlick.width
+                    readOnly: true; selectByMouse: true
+                    wrapMode: TextEdit.WrapAtWordBoundaryOrAnywhere
+                    text: panelRoot.negativePrompt
+                    color: Theme.textSecondary; selectionColor: Theme.textSelectionBg; selectedTextColor: Theme.textSelectionFg
+                    font.family: Theme.fontSans; font.pixelSize: Theme.fontSizeXs; font.hintingPreference: Font.PreferNoHinting
+                }
             }
         }
     }
@@ -363,7 +402,7 @@ ColumnLayout {
         }
     }
 
-    // OCR 图内文字
+    // OCR 图内文字（支持滚动与选词复制）
     ColumnLayout {
         visible: panelRoot.ocrText.length > 0
         Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 3
@@ -376,14 +415,26 @@ ColumnLayout {
             }
         }
         Rectangle {
-            Layout.fillWidth: true; implicitHeight: Math.min(96, ocrTxt.implicitHeight + 20)
+            Layout.fillWidth: true; implicitHeight: Math.min(108, Math.max(40, ocrTxt.contentHeight + 18))
             radius: Theme.radiusSm; color: Theme.bgSurfaceSubtle; border.width: 1; border.color: Theme.borderSubtle
             clip: true
-            MText {
-                id: ocrTxt
-                anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
-                text: panelRoot.ocrText
-                color: Theme.textBody; fontSize: Theme.fontSizeXs; wrap: true
+            Flickable {
+                id: ocrFlick
+                anchors { fill: parent; margins: 8 }
+                contentWidth: width
+                contentHeight: ocrTxt.contentHeight
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: MScrollBar {}
+                TextEdit {
+                    id: ocrTxt
+                    width: ocrFlick.width
+                    readOnly: true; selectByMouse: true
+                    wrapMode: TextEdit.WrapAtWordBoundaryOrAnywhere
+                    text: panelRoot.ocrText
+                    color: Theme.textBody; selectionColor: Theme.textSelectionBg; selectedTextColor: Theme.textSelectionFg
+                    font.family: Theme.fontSans; font.pixelSize: Theme.fontSizeXs; font.hintingPreference: Font.PreferNoHinting
+                }
             }
         }
     }

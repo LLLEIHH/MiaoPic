@@ -32,7 +32,7 @@ ColumnLayout {
             Layout.fillWidth: true
             Layout.minimumWidth: 0
             text: "插件与扩展信息"
-            color: Theme.textEmphasis
+            color: Theme.textSecondary
             fontSize: Theme.fontSizeXs
             fontWeight: Theme.weightEmphasis
             elideRight: true
@@ -40,7 +40,7 @@ ColumnLayout {
 
         MText {
             visible: PluginController.running
-            text: "执行中..."
+            text: "执行中…"
             color: Theme.accentText
             fontSize: Theme.fontSizeXs
         }
@@ -134,7 +134,7 @@ ColumnLayout {
                         MText {
                             Layout.fillWidth: mRow.longField
                             Layout.minimumWidth: 0
-                            Layout.preferredWidth: mRow.longField ? 0 : 84
+                            Layout.preferredWidth: mRow.longField ? 0 : Theme.inspectorKeyWidth
                             text: String(mRow.modelData.label || mRow.mKey)
                             color: Theme.textSecondary
                             fontSize: Theme.fontSizeXs
@@ -143,9 +143,11 @@ ColumnLayout {
 
                         MIconButton {
                             visible: mRow.longField
-                            iconText: "⧉"
+                            iconName: "copy"
+                            iconSize: 12
+                            circular: true
                             tooltipText: "复制此字段"
-                            buttonSize: 18
+                            buttonSize: 24
                             onClicked: OrganizeController.copyTextToClipboard(mRow.mVal, String(mRow.modelData.label || mRow.mKey))
                         }
 
@@ -160,7 +162,7 @@ ColumnLayout {
                             color: Theme.textBody
                             selectionColor: Theme.textSelectionBg
                             selectedTextColor: Theme.textSelectionFg
-                            font.family: Theme.monoFamily
+                            font.family: Theme.fontMono
                             font.pixelSize: Theme.fontSizeXs
                             font.weight: Theme.weightRegular
                             font.hintingPreference: Font.PreferNoHinting
@@ -180,7 +182,7 @@ ColumnLayout {
                         color: Theme.textBody
                         selectionColor: Theme.textSelectionBg
                         selectedTextColor: Theme.textSelectionFg
-                        font.family: Theme.monoFamily
+                        font.family: Theme.fontMono
                         font.pixelSize: Theme.fontSizeXs
                         font.weight: Theme.weightRegular
                         font.hintingPreference: Font.PreferNoHinting

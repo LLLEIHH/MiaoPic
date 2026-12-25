@@ -160,7 +160,7 @@ Item {
                             spacing: 4
 
                             MText {
-                                Layout.maximumWidth: 140
+                                Layout.maximumWidth: 132
                                 text: String(sessChip.modelData.title || "对话")
                                 color: sessChip.isCur ? Theme.accentText : Theme.textSecondary
                                 fontSize: Theme.fontSizeXs
@@ -169,12 +169,16 @@ Item {
                             }
 
                             MIconButton {
-                                visible: sessHover.hovered && sessChip.canDelete
+                                visible: sessChip.canDelete
+                                opacity: sessHover.hovered ? 1.0 : 0.0
+                                enabled: sessHover.hovered && sessChip.canDelete
                                 iconName: "trash"
                                 iconSize: 11
                                 buttonSize: 18
+                                danger: true
                                 circular: true
                                 tooltipText: "删除会话"
+                                Behavior on opacity { NumberAnimation { duration: Theme.animMicro } }
                                 onClicked: AiMcpController.deleteChatSession(sessChip.sid)
                             }
                         }
@@ -206,6 +210,7 @@ Item {
                         color: Theme.accentText
                         fontSize: Theme.fontSizeXs
                         fontWeight: Theme.weightEmphasis
+                        tabularNums: true
                         elideRight: true
                     }
                     MButton {
@@ -227,15 +232,19 @@ Item {
             }
         }
 
-        // 4. 对话消息流
+        // 4. 对话消息流（贴底自动跟随，用户上翻阅读时不强制拉回）
         ListView {
             id: msgList
+            property bool stickToBottom: true
             Layout.fillWidth: true
             Layout.fillHeight: true
             clip: true
             spacing: 10
             model: AiMcpController.chatMessages
-            onCountChanged: Qt.callLater(() => msgList.positionViewAtEnd())
+            onMovementEnded: msgList.stickToBottom = (msgList.contentHeight <= msgList.height + 24)
+                || (msgList.contentY + msgList.height >= msgList.contentHeight - 36)
+            onCountChanged: if (msgList.stickToBottom) Qt.callLater(() => msgList.positionViewAtEnd())
+            onContentHeightChanged: if (msgList.stickToBottom && AiMcpController.chatBusy) Qt.callLater(() => msgList.positionViewAtEnd())
             ScrollBar.vertical: MScrollBar {}
 
             // 极简空态（雕塑感图标 + 索引进度徽章，无冗长说明文案）
@@ -293,6 +302,7 @@ Item {
                                 + " / " + Number(AiMcpController.semanticStats.totalAssets || 0)
                             color: Theme.textSecondary
                             fontFamily: Theme.fontMono
+                            tabularNums: true
                             fontSize: Theme.fontSizeXs
                         }
                     }
@@ -336,19 +346,27 @@ Item {
                                 delegate: Rectangle {
                                     id: traceChip
                                     required property var modelData
-                                    implicitWidth: trTxt.implicitWidth + 12
+                                    implicitWidth: trRow.implicitWidth + 12
                                     implicitHeight: 20
-                                    radius: 10
-                                    color: traceChip.modelData.ok
-                                        ? (Theme.isDark ? "#2822C55E" : "#1C16A34A")
-                                        : Theme.dangerSoft
-                                    MText {
-                                        id: trTxt
+                                    radius: Math.round(implicitHeight * 0.5)
+                                    color: traceChip.modelData.ok ? Theme.statusOkSoft : Theme.dangerSoft
+                                    RowLayout {
+                                        id: trRow
                                         anchors.centerIn: parent
-                                        text: (traceChip.modelData.ok ? "✓ " : "✕ ") + String(traceChip.modelData.toolName || "")
-                                        fontFamily: Theme.fontMono
-                                        fontSize: Theme.fontSizeXs
-                                        color: traceChip.modelData.ok ? Theme.statusOk : Theme.statusError
+                                        spacing: 4
+                                        MIcon {
+                                            Layout.alignment: Qt.AlignVCenter
+                                            name: traceChip.modelData.ok ? "check" : "close"
+                                            size: 10
+                                            color: traceChip.modelData.ok ? Theme.statusOkText : Theme.statusError
+                                        }
+                                        MText {
+                                            Layout.alignment: Qt.AlignVCenter
+                                            text: String(traceChip.modelData.toolName || "")
+                                            fontFamily: Theme.fontMono
+                                            fontSize: Theme.fontSize2xs
+                                            color: traceChip.modelData.ok ? Theme.statusOkText : Theme.statusError
+                                        }
                                     }
                                 }
                             }
@@ -358,7 +376,7 @@ Item {
                             Layout.fillWidth: true
                             text: String(msgItem.modelData.content || "")
                             color: Theme.textPrimary
-                            font.family: Theme.fontFamilyUI
+                            font.family: Theme.fontSans
                             font.pixelSize: Theme.fontSizeSm
                             font.hintingPreference: Font.PreferNoHinting
                             wrapMode: TextEdit.Wrap
@@ -368,25 +386,36 @@ Item {
                             selectedTextColor: Theme.textSelectionFg
                         }
 
-                        // 本轮产生写库变更时提供原位一键撤销
+                        // 助手回复操作行：一键复制 + 写库批次原位撤销
                         RowLayout {
-                            visible: msgItem.batchId.length > 0
+                            visible: !msgItem.isUser && (String(msgItem.modelData.content || "").length > 0 || msgItem.batchId.length > 0)
                             Layout.fillWidth: true
                             spacing: 6
                             MText {
-                                Layout.fillWidth: true
+                                visible: msgItem.batchId.length > 0
                                 text: "#" + msgItem.batchId.slice(0, 8)
                                 color: Theme.textMuted
                                 fontFamily: Theme.fontMono
-                                fontSize: Theme.fontSizeXs
+                                fontSize: Theme.fontSize2xs
                             }
+                            Item { Layout.fillWidth: true }
                             MButton {
+                                visible: msgItem.batchId.length > 0
                                 text: "撤销"
                                 compact: true
                                 pill: true
                                 variant: "ghost"
                                 enabled: !LibraryController.readOnly
                                 onClicked: AiMcpController.undoBatch(msgItem.batchId)
+                            }
+                            MIconButton {
+                                visible: String(msgItem.modelData.content || "").length > 0
+                                iconName: "copy"
+                                iconSize: 12
+                                buttonSize: 22
+                                circular: true
+                                tooltipText: "复制回复"
+                                onClicked: OrganizeController.copyTextToClipboard(String(msgItem.modelData.content || ""), "AI 回复")
                             }
                         }
                     }
@@ -408,8 +437,8 @@ Item {
                 SequentialAnimation on opacity {
                     running: AiMcpController.chatBusy
                     loops: Animation.Infinite
-                    NumberAnimation { to: 0.25; duration: 520; easing.type: Easing.InOutSine }
-                    NumberAnimation { to: 1.0; duration: 520; easing.type: Easing.InOutSine }
+                    NumberAnimation { to: 0.25; duration: Theme.animPulse; easing.type: Easing.InOutSine }
+                    NumberAnimation { to: 1.0; duration: Theme.animPulse; easing.type: Easing.InOutSine }
                 }
             }
 
@@ -422,27 +451,29 @@ Item {
             }
         }
 
-        // 6. 快捷视觉动作胶囊
+        // 6. 快捷视觉动作胶囊（携带当前选中数上下文）
         Flow {
             Layout.fillWidth: true
             spacing: 5
+            readonly property string selSuffix: sidebarRoot.selectedAssetIds.length > 0
+                ? (" (" + sidebarRoot.selectedAssetIds.length + ")") : ""
 
             MButton {
-                text: "打标 + OCR"
+                text: "打标 + OCR" + parent.selSuffix
                 compact: true
                 pill: true
                 enabled: !AiMcpController.aiTaskRunning && !LibraryController.readOnly
                 onClicked: AiMcpController.runVisionBatch("tag_ocr", sidebarRoot.selectedAssetIds)
             }
             MButton {
-                text: "图钉批注"
+                text: "图钉批注" + parent.selSuffix
                 compact: true
                 pill: true
                 enabled: !AiMcpController.aiTaskRunning && !LibraryController.readOnly
                 onClicked: AiMcpController.runVisionBatch("pins", sidebarRoot.selectedAssetIds)
             }
             MButton {
-                text: "反推提示词"
+                text: "反推提示词" + parent.selSuffix
                 compact: true
                 pill: true
                 enabled: !AiMcpController.aiTaskRunning && !LibraryController.readOnly
@@ -606,25 +637,27 @@ Item {
                 id: chatInput
                 Layout.fillWidth: true
                 fieldHeight: 34
-                radius: 17
+                radius: Theme.radiusSearch
                 placeholder: "输入指令、搜图或排版白板…"
                 enabled: !AiMcpController.chatBusy
                 onAccepted: {
                     const q = chatInput.text.trim()
                     if (q.length > 0 && !AiMcpController.chatBusy) {
+                        msgList.stickToBottom = true
                         chatInput.text = ""
                         AiMcpController.sendChatMessage(q, sidebarRoot.attachImages)
                     }
                 }
             }
             MButton {
-                text: AiMcpController.chatBusy ? "…" : "发送"
+                text: AiMcpController.chatBusy ? "思考中…" : "发送"
                 variant: "primary"
                 compact: true
                 pill: true
                 enabled: !AiMcpController.chatBusy && chatInput.text.trim().length > 0
                 onClicked: {
                     const q = chatInput.text.trim()
+                    msgList.stickToBottom = true
                     chatInput.text = ""
                     AiMcpController.sendChatMessage(q, sidebarRoot.attachImages)
                 }

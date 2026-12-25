@@ -196,11 +196,13 @@ Item {
             }
 
             MButton {
+                id: zoomResetBtn
                 text: Math.round(barRoot.canvasZoom * 100) + "%"
                 compact: true
                 pill: true
                 variant: "ghost"
                 onClicked: barRoot.resetViewportRequested()
+                MTooltip { visible: zoomResetBtn.hovered; text: "重置白板视图与缩放 (100%)" }
             }
 
             MIconButton {

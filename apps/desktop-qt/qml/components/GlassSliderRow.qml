@@ -63,6 +63,8 @@ Item {
                 horizontalAlignment: Text.AlignRight
                 text: rowRoot.valueText !== "" ? rowRoot.valueText : (Math.round(rowRoot.clampedValue) + "")
                 color: rowRoot.writable ? Theme.textEmphasis : Theme.textMuted
+                fontFamily: Theme.fontMono
+                tabularNums: true
                 fontSize: Theme.fontSizeXs
                 fontWeight: Theme.weightEmphasis
             }
@@ -75,27 +77,27 @@ Item {
             // 可选减号步进按钮
             Rectangle {
                 visible: rowRoot.showSteppers
-                Layout.preferredWidth: 20
-                Layout.preferredHeight: 20
+                Layout.preferredWidth: 22
+                Layout.preferredHeight: 22
                 radius: Theme.radiusXs
                 color: (minusMouse.pressed && rowRoot.writable) ? Theme.bgPressed : ((minusMouse.containsMouse && rowRoot.writable) ? Theme.bgHover : Theme.bgChip)
                 border.width: 1
                 border.color: (minusMouse.containsMouse && rowRoot.writable) ? Theme.borderStrong : Theme.borderSubtle
-                opacity: rowRoot.writable ? 1.0 : 0.45
+                opacity: rowRoot.writable ? 1.0 : Theme.disabledOpacity
                 Behavior on color { ColorAnimation { duration: Theme.animMicro } }
                 Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
 
-                MText {
+                MIcon {
                     anchors.centerIn: parent
-                    text: "−"
+                    name: "minus"
+                    size: 12
                     color: Theme.textPrimary
-                    fontSize: Theme.fontSizeXs
-                    fontWeight: Theme.weightEmphasis
                 }
 
                 MouseArea {
                     id: minusMouse
                     anchors.fill: parent
+                    anchors.margins: -2
                     enabled: rowRoot.writable
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
@@ -110,22 +112,22 @@ Item {
             Item {
                 id: trackBox
                 Layout.fillWidth: true
-                Layout.preferredHeight: 20
+                Layout.preferredHeight: 22
 
                 Rectangle {
                     anchors.verticalCenter: parent.verticalCenter
                     anchors.left: parent.left
                     anchors.right: parent.right
                     height: 4
-                    radius: 2
-                    color: Theme.isDark ? "#2AFFFFFF" : "#22000000"
+                    radius: Math.round(height * 0.5)
+                    color: Theme.sliderTrack
 
                     Rectangle {
                         anchors.left: parent.left
                         anchors.top: parent.top
                         anchors.bottom: parent.bottom
                         width: Math.max(0, Math.min(parent.width, parent.width * rowRoot.ratio))
-                        radius: 2
+                        radius: Math.round(height * 0.5)
                         color: rowRoot.writable ? Theme.accent : Theme.textMuted
                     }
                 }
@@ -137,11 +139,11 @@ Item {
                     width: trackMouse.pressed ? 14 : (trackMouse.containsMouse ? 13 : 12)
                     height: width
                     radius: width * 0.5
-                    color: Theme.isDark ? "#F4F4F7" : "#FFFFFF"
+                    color: Theme.sliderThumb
                     border.width: 2
                     border.color: rowRoot.writable ? Theme.accent : Theme.textMuted
 
-                    Behavior on width { NumberAnimation { duration: 100; easing.type: Easing.OutCubic } }
+                    Behavior on width { NumberAnimation { duration: Theme.animInstant; easing.type: Easing.OutCubic } }
 
                     // 拖拽态柔和聚焦环
                     Rectangle {
@@ -183,27 +185,27 @@ Item {
             // 可选加号步进按钮
             Rectangle {
                 visible: rowRoot.showSteppers
-                Layout.preferredWidth: 20
-                Layout.preferredHeight: 20
+                Layout.preferredWidth: 22
+                Layout.preferredHeight: 22
                 radius: Theme.radiusXs
                 color: (plusMouse.pressed && rowRoot.writable) ? Theme.bgPressed : ((plusMouse.containsMouse && rowRoot.writable) ? Theme.bgHover : Theme.bgChip)
                 border.width: 1
                 border.color: (plusMouse.containsMouse && rowRoot.writable) ? Theme.borderStrong : Theme.borderSubtle
-                opacity: rowRoot.writable ? 1.0 : 0.45
+                opacity: rowRoot.writable ? 1.0 : Theme.disabledOpacity
                 Behavior on color { ColorAnimation { duration: Theme.animMicro } }
                 Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
 
-                MText {
+                MIcon {
                     anchors.centerIn: parent
-                    text: "+"
+                    name: "plus"
+                    size: 12
                     color: Theme.textPrimary
-                    fontSize: Theme.fontSizeXs
-                    fontWeight: Theme.weightEmphasis
                 }
 
                 MouseArea {
                     id: plusMouse
                     anchors.fill: parent
+                    anchors.margins: -2
                     enabled: rowRoot.writable
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor

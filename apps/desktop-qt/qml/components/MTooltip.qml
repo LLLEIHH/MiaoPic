@@ -22,7 +22,7 @@ ToolTip {
         }
     }
     exit: Transition {
-        NumberAnimation { property: "opacity"; from: 1.0; to: 0.0; duration: 85; easing.type: Easing.OutQuad }
+        NumberAnimation { property: "opacity"; from: 1.0; to: 0.0; duration: Theme.animInstant; easing.type: Easing.OutQuad }
     }
 
     contentItem: MText {

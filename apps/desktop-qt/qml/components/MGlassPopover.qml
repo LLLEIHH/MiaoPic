@@ -68,10 +68,10 @@ Item {
         // 改用 GPU Translate 变换驱动进出场位移，避免逐帧修改布局 y 触发 GlassSurface 重复重算 captureRect
         transform: Translate {
             y: popRoot.open ? 0 : 7
-            Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+            Behavior on y { NumberAnimation { duration: popRoot.open ? Theme.animFast : Theme.animExit; easing.type: Easing.OutCubic } }
         }
-        Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
-        Behavior on scale { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
+        Behavior on opacity { NumberAnimation { duration: popRoot.open ? Theme.animFast : Theme.animExit; easing.type: Easing.OutCubic } }
+        Behavior on scale { NumberAnimation { duration: popRoot.open ? Theme.animFast : Theme.animExit; easing.type: Easing.OutCubic } }
 
         GlassSurface {
             anchors.fill: parent

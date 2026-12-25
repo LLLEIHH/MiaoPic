@@ -73,8 +73,8 @@ MModal {
             MTextField {
                 id: startInput
                 visible: renameModal.isBatch
-                Layout.fillWidth: false; Layout.preferredWidth: 74
-                monospace: true; text: "1"
+                Layout.fillWidth: false; Layout.preferredWidth: 82
+                monospace: true; text: "1"; placeholder: "起始号"
                 validator: IntValidator { bottom: 1; top: 99999 }
                 onAccepted: renameModal.submit()
             }
@@ -97,7 +97,7 @@ MModal {
                         id: pl
                         required property int index
                         Layout.fillWidth: true; text: renameModal.previewLine(pl.index)
-                        color: Theme.textSecondary; fontSize: Theme.fontSizeXs; elideRight: true
+                        color: Theme.textSecondary; fontFamily: Theme.fontMono; tabularNums: true; fontSize: Theme.fontSizeXs; elideRight: true
                     }
                 }
             }
@@ -106,8 +106,8 @@ MModal {
         RowLayout {
             Layout.fillWidth: true; Layout.topMargin: 4; spacing: 8
             Item { Layout.fillWidth: true }
-            MButton { text: "取消"; compact: true; variant: "ghost"; onClicked: { renameModal.open = false; renameModal.closed() } }
-            MButton { text: "确定"; compact: true; variant: "primary"; enabled: nameInput.text.trim().length > 0; onClicked: renameModal.submit() }
+            MButton { text: "取消"; compact: true; pill: true; variant: "ghost"; onClicked: { renameModal.open = false; renameModal.closed() } }
+            MButton { text: "重命名"; compact: true; pill: true; variant: "primary"; enabled: nameInput.text.trim().length > 0; onClicked: renameModal.submit() }
         }
     }
 }

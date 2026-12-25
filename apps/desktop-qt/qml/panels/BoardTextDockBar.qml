@@ -171,7 +171,8 @@ Item {
                 spacing: 2
 
                 MIconButton {
-                    iconText: "−"; buttonSize: 24
+                    iconName: "minus"; iconSize: 12; buttonSize: 24; circular: true
+                    tooltipText: "减小字号"
                     enabled: dockRoot.writable && dockRoot.curFontSize > 8
                     onClicked: BoardController.setSelectedTextFontSize(dockRoot.curFontSize - 1)
                 }
@@ -190,7 +191,7 @@ Item {
                         color: Theme.textPrimary
                         selectionColor: Theme.textSelectionBg
                         selectedTextColor: Theme.textSelectionFg
-                        font.family: Theme.fontFamilyUI
+                        font.family: Theme.fontMono
                         font.pixelSize: Theme.fontSizeXs
                         font.weight: Theme.weightEmphasis
                         font.hintingPreference: Font.PreferNoHinting
@@ -213,11 +214,12 @@ Item {
                         Keys.onUpPressed: BoardController.setSelectedTextFontSize(dockRoot.curFontSize + 1)
                         Keys.onDownPressed: BoardController.setSelectedTextFontSize(dockRoot.curFontSize - 1)
                     }
-                    MText { anchors { right: parent.right; verticalCenter: parent.verticalCenter } text: "px"; color: Theme.textMuted; fontSize: 10 }
+                    MText { anchors { right: parent.right; verticalCenter: parent.verticalCenter } text: "px"; color: Theme.textMuted; fontFamily: Theme.fontMono; fontSize: Theme.fontSize2xs }
                 }
 
                 MIconButton {
-                    iconText: "+"; buttonSize: 24
+                    iconName: "plus"; iconSize: 12; buttonSize: 24; circular: true
+                    tooltipText: "增大字号"
                     enabled: dockRoot.writable && dockRoot.curFontSize < 200
                     onClicked: BoardController.setSelectedTextFontSize(dockRoot.curFontSize + 1)
                 }
@@ -226,7 +228,7 @@ Item {
 
         Rectangle { implicitWidth: 1; implicitHeight: 20; color: Theme.borderSubtle }
 
-        // 2. 字重按钮 + 向上弹出磨砂菜单
+        // 2. 字重按钮 + 向上弹出磨砂菜单（带视口边界钳位防裁切）
         Rectangle {
             id: weightBtn
             objectName: "weightMenuBtn"
@@ -240,8 +242,13 @@ Item {
             RowLayout {
                 id: weightBtnRow
                 anchors.centerIn: parent; spacing: 4
-                MText { id: weightBtnLabel; objectName: "weightBtnLabel"; text: dockRoot.weightShortName(dockRoot.curWeight) + " " + dockRoot.curWeight; color: weightBtn.isOpen ? Theme.accentText : Theme.textPrimary; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis }
-                MText { text: weightBtn.isOpen ? "▴" : "▾"; color: weightBtn.isOpen ? Theme.accentText : Theme.textSecondary; fontSize: 10 }
+                MText { id: weightBtnLabel; objectName: "weightBtnLabel"; text: dockRoot.weightShortName(dockRoot.curWeight) + " " + dockRoot.curWeight; color: weightBtn.isOpen ? Theme.accentText : Theme.textPrimary; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis; tabularNums: true }
+                MIcon {
+                    name: "chevron-down"; size: 10
+                    color: weightBtn.isOpen ? Theme.accentText : Theme.textSecondary
+                    rotation: weightBtn.isOpen ? 180 : 0
+                    Behavior on rotation { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic } }
+                }
             }
             MouseArea { id: weightBtnMouse; anchors.fill: parent; enabled: dockRoot.writable; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: dockRoot.togglePopover("weight") }
             MTooltip { visible: weightBtnMouse.containsMouse && !weightBtn.isOpen; text: "调整字重" }
@@ -249,7 +256,13 @@ Item {
             BoardTextWeightPopover {
                 id: weightPopover
                 objectName: "weightPopover"
-                anchors.horizontalCenter: parent.horizontalCenter
+                x: {
+                    if (!dockRoot.parent) return Math.round((parent.width - width) * 0.5)
+                    const btnInView = dockRoot.x + dockRow.x + parent.x
+                    const ideal = btnInView + (parent.width - width) * 0.5
+                    const clamped = Math.max(12, Math.min(dockRoot.parent.width - width - 12, ideal))
+                    return Math.round(clamped - btnInView)
+                }
                 y: (dockRoot.y >= weightPopover.implicitHeight + 12) ? (-weightPopover.implicitHeight - 2) : (parent.height + 6)
                 z: 25
                 open: weightBtn.isOpen
@@ -331,7 +344,13 @@ Item {
 
             MGlassPopover {
                 id: textColorPopover
-                anchors.horizontalCenter: parent.horizontalCenter
+                x: {
+                    if (!dockRoot.parent) return Math.round((parent.width - width) * 0.5)
+                    const btnInView = dockRoot.x + dockRow.x + parent.x
+                    const ideal = btnInView + (parent.width - width) * 0.5
+                    const clamped = Math.max(12, Math.min(dockRoot.parent.width - width - 12, ideal))
+                    return Math.round(clamped - btnInView)
+                }
                 y: (dockRoot.y >= textColorPopover.implicitHeight + 12) ? (-textColorPopover.implicitHeight - 2) : (parent.height + 6)
                 z: 25
                 open: textColorBtn.isOpen
@@ -375,7 +394,12 @@ Item {
                 anchors.centerIn: parent; spacing: 5
                 Rectangle { implicitWidth: 14; implicitHeight: 14; radius: Math.min(7, Math.round(dockRoot.curBgRadius * 0.28)); color: dockRoot.effectiveBgPreview; border.width: 1; border.color: Theme.borderStrong }
                 MText { text: "底框"; color: bgBoxBtn.isOpen ? Theme.accentText : Theme.textPrimary; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis }
-                MText { text: bgBoxBtn.isOpen ? "▴" : "▾"; color: bgBoxBtn.isOpen ? Theme.accentText : Theme.textSecondary; fontSize: 10 }
+                MIcon {
+                    name: "chevron-down"; size: 10
+                    color: bgBoxBtn.isOpen ? Theme.accentText : Theme.textSecondary
+                    rotation: bgBoxBtn.isOpen ? 180 : 0
+                    Behavior on rotation { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic } }
+                }
             }
             MouseArea { id: bgBoxMouse; anchors.fill: parent; enabled: dockRoot.writable; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: dockRoot.togglePopover("bgBox") }
             MTooltip { visible: bgBoxMouse.containsMouse && !bgBoxBtn.isOpen; text: "文字底框样式" }
@@ -383,7 +407,13 @@ Item {
             BoardTextBoxPopover {
                 id: bgBoxPopover
                 objectName: "bgBoxPopover"
-                anchors.horizontalCenter: parent.horizontalCenter
+                x: {
+                    if (!dockRoot.parent) return Math.round((parent.width - width) * 0.5)
+                    const btnInView = dockRoot.x + dockRow.x + parent.x
+                    const ideal = btnInView + (parent.width - width) * 0.5
+                    const clamped = Math.max(12, Math.min(dockRoot.parent.width - width - 12, ideal))
+                    return Math.round(clamped - btnInView)
+                }
                 y: (dockRoot.y >= bgBoxPopover.implicitHeight + 12) ? (-bgBoxPopover.implicitHeight - 2) : (parent.height + 6)
                 z: 25
                 open: bgBoxBtn.isOpen
@@ -399,7 +429,9 @@ Item {
         Rectangle { implicitWidth: 1; implicitHeight: 20; color: Theme.borderSubtle }
 
         MIconButton {
-            iconText: "↺"
+            iconName: "refresh"
+            iconSize: 14
+            circular: true
             tooltipText: "恢复默认样式"
             buttonSize: 28
             enabled: dockRoot.writable

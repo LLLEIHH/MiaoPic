@@ -13,6 +13,8 @@ ColumnLayout {
     signal requestRenameTag(string tagId, string currentName)
 
     property bool showZeroCount: false
+    property string ctxTagId: ""
+    property string ctxTagName: ""
 
     function filteredTags(): var {
         const all = LibraryController.tags
@@ -58,7 +60,7 @@ ColumnLayout {
                     visible: LibraryController.tags.length > 0
                     Layout.alignment: Qt.AlignVCenter
                     text: String(LibraryController.tags.length)
-                    color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontFamily: Theme.fontMono
+                    color: Theme.textMuted; fontSize: Theme.fontSizeXs; fontFamily: Theme.fontMono; tabularNums: true
                 }
             }
             MouseArea {
@@ -78,16 +80,17 @@ ColumnLayout {
 
         MIconButton {
             visible: LibraryController.activeTagIds.length > 0
-            iconText: "✕"; tooltipText: "清空标签"; buttonSize: 20; circular: true
+            iconName: "close"; iconSize: 11; tooltipText: "清空标签"; buttonSize: 22; circular: true
             onClicked: LibraryController.clearTagFilters()
         }
 
         MIconButton {
             visible: !tagPanel.collapsed
-            iconText: tagPanel.showZeroCount ? "◉" : "◎"
+            iconName: tagPanel.showZeroCount ? "circle-dot" : "circle"
+            iconSize: 12
             tooltipText: tagPanel.showZeroCount ? "隐藏空标签" : "显示空标签"
             active: tagPanel.showZeroCount
-            buttonSize: 20; circular: true
+            buttonSize: 22; circular: true
             onClicked: tagPanel.showZeroCount = !tagPanel.showZeroCount
         }
     }
@@ -108,9 +111,9 @@ ColumnLayout {
 
                 width: Math.min(chipRow.implicitWidth + 16, tagPanel.width - 12)
                 height: 24
-                radius: 12
+                radius: Math.round(height * 0.5)
                 antialiasing: true
-                color: chip.selected ? Theme.accentSoft : (chipHover.hovered ? Theme.bgHover : Theme.bgChip)
+                color: chip.selected ? Theme.accentSoft : (chipMouse.pressed ? Theme.bgPressed : (chipHover.hovered ? Theme.bgHover : Theme.bgChip))
                 Behavior on color { ColorAnimation { duration: Theme.animMicro } }
 
                 HoverHandler { id: chipHover }
@@ -118,9 +121,10 @@ ColumnLayout {
                 RowLayout {
                     id: chipRow
                     anchors.centerIn: parent
-                    spacing: 4
+                    spacing: 5
 
                     MText {
+                        Layout.maximumWidth: Math.max(40, tagPanel.width - 56)
                         text: chip.modelData.name
                         color: chip.selected ? Theme.accentText : (chipHover.hovered ? Theme.textPrimary : Theme.textBody)
                         fontSize: Theme.fontSizeXs
@@ -129,44 +133,55 @@ ColumnLayout {
                     }
 
                     MText {
-                        visible: !chipHover.hovered || LibraryController.readOnly
                         text: String(chip.modelData.assetCount)
                         color: chip.selected ? Theme.accentText : Theme.textMuted
-                        fontSize: Theme.fontSizeXs
+                        fontSize: Theme.fontSize2xs
                         fontFamily: Theme.fontMono
-                    }
-
-                    MText {
-                        visible: chipHover.hovered && !LibraryController.readOnly
-                        text: "✎"; color: Theme.textMuted; fontSize: Theme.fontSizeXs
-                        MouseArea {
-                            anchors { fill: parent; margins: -2 }
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: tagPanel.requestRenameTag(chip.modelData.id, chip.modelData.name)
-                        }
-                    }
-
-                    MText {
-                        visible: chipHover.hovered && !LibraryController.readOnly
-                        text: "×"; color: Theme.textMuted; fontSize: Theme.fontSizeXs
-                        MouseArea {
-                            anchors { fill: parent; margins: -2 }
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: OrganizeController.deleteTag(chip.modelData.id)
-                        }
+                        tabularNums: true
                     }
                 }
 
                 MouseArea {
+                    id: chipMouse
                     anchors.fill: parent
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton
                     cursorShape: Qt.PointingHandCursor
-                    z: -1
-                    onClicked: {
-                        AppShellController.activePage = "gallery"
-                        LibraryController.toggleTagFilter(chip.modelData.id)
+                    onClicked: (m) => {
+                        if (m.button === Qt.RightButton) {
+                            if (LibraryController.readOnly) return
+                            tagPanel.ctxTagId = String(chip.modelData.id)
+                            tagPanel.ctxTagName = String(chip.modelData.name)
+                            tagCtxMenu.popup(chip, m.x, m.y)
+                        } else {
+                            AppShellController.activePage = "gallery"
+                            LibraryController.toggleTagFilter(chip.modelData.id)
+                        }
                     }
                 }
+
+                MTooltip {
+                    visible: chipHover.hovered && !LibraryController.readOnly
+                    text: chip.modelData.name + "（右键可重命名或删除）"
+                }
             }
+        }
+    }
+
+    MContextMenu {
+        id: tagCtxMenu
+        autoFitWidth: true
+
+        MContextMenuItem {
+            leadingIconName: "edit"
+            text: "重命名标签…"
+            onTriggered: if (tagPanel.ctxTagId.length > 0) tagPanel.requestRenameTag(tagPanel.ctxTagId, tagPanel.ctxTagName)
+        }
+        MContextSeparator {}
+        MContextMenuItem {
+            leadingIconName: "trash"
+            danger: true
+            text: "删除标签「" + tagPanel.ctxTagName + "」"
+            onTriggered: if (tagPanel.ctxTagId.length > 0) OrganizeController.deleteTag(tagPanel.ctxTagId)
         }
     }
 }

@@ -32,7 +32,7 @@ Menu {
         }
     }
     exit: Transition {
-        NumberAnimation { property: "opacity"; from: 1.0; to: 0.0; duration: 95; easing.type: Easing.OutQuad }
+        NumberAnimation { property: "opacity"; from: 1.0; to: 0.0; duration: Theme.animExit; easing.type: Easing.OutQuad }
     }
 
     Timer {

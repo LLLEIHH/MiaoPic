@@ -44,7 +44,7 @@ MModal {
                     MIcon { Layout.alignment: Qt.AlignVCenter; name: "board"; size: 16; color: Theme.textSecondary }
                     MText { Layout.fillWidth: true; Layout.alignment: Qt.AlignVCenter; text: String(refRow.modelData.name); color: Theme.textPrimary; fontSize: Theme.fontSizeSm; elideRight: true }
                     MButton {
-                        text: "打开白板"; compact: true; variant: "primary"
+                        text: "打开白板"; compact: true; pill: true; variant: "default"
                         onClicked: {
                             const bid = String(refRow.modelData.id)
                             BoardController.openBoard(bid)

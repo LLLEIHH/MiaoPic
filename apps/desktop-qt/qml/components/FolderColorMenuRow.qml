@@ -31,12 +31,7 @@ Item {
         swatchSpacing: 5
         showCheckDot: true
         resetTooltip: "默认颜色"
-        swatches: [
-            { name: "珊瑚红", hex: "#E55B5B" }, { name: "琥珀橙", hex: "#E88B38" },
-            { name: "暖金黄", hex: "#DCA82B" }, { name: "翡翠绿", hex: "#34A86C" },
-            { name: "青碧蓝", hex: "#26A6A6" }, { name: "晴空蓝", hex: "#3B82F6" },
-            { name: "靛罗紫", hex: "#7C5CE6" }, { name: "樱花粉", hex: "#D9569B" }
-        ]
+        swatches: Theme.folderQuickSwatches
         onColorSelected: (hex) => colorRowRoot.colorSelected(hex)
         onCustomToggleRequested: colorRowRoot.customColorRequested()
     }
