@@ -154,6 +154,10 @@ MGlassSplitModal {
             contentWidth: Math.max(0, width - 8)
             readonly property Item loadedTabItem: tabLoader.item as Item
             contentHeight: (loadedTabItem ? loadedTabItem.implicitHeight : 0) + 18
+            onContentHeightChanged: {
+                const maxY = Math.max(0, contentHeight - height)
+                if (contentY > maxY) contentY = maxY
+            }
             clip: true
             boundsBehavior: Flickable.StopAtBounds
             ScrollBar.vertical: MScrollBar { id: settingsVBar }
