@@ -1,6 +1,8 @@
 //! 内置 AI 对话侧边栏多轮 Tool-Calling Agent Loop（与 MCP Server 共享 `miaopic-core::agent_tools`）。
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -56,6 +58,13 @@ struct ModelStepReply {
     raw_assistant_msg: Value,
 }
 
+fn check_cancelled(cancel_flag: Option<&Arc<AtomicBool>>) -> MiaoResult<()> {
+    if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        return Err(MiaoError::Cancelled("已取消当前 AI 对话".into()));
+    }
+    Ok(())
+}
+
 /// 执行一轮内置 AI 对话（支持多轮原生 Function Calling、选区图片附着、实时进度与变更推送）。
 #[allow(clippy::too_many_arguments)]
 pub fn run_chat_turn<FStatus, FMut>(
@@ -67,6 +76,40 @@ pub fn run_chat_turn<FStatus, FMut>(
     attach_images: bool,
     ui_context: &UiContextSnapshot,
     confirm_hook: Option<ConfirmCallback>,
+    on_status: FStatus,
+    on_mutation: FMut,
+) -> MiaoResult<AgentTurnResult>
+where
+    FStatus: FnMut(&str),
+    FMut: FnMut(&MutationNotice),
+{
+    run_chat_turn_cancellable(
+        store,
+        db_path,
+        read_only,
+        session_id,
+        user_text,
+        attach_images,
+        ui_context,
+        confirm_hook,
+        None,
+        on_status,
+        on_mutation,
+    )
+}
+
+/// 可取消版本的内置 AI 对话入口（供 FFI 后台取消注册表在每轮 LLM 请求与工具执行前响应中止）。
+#[allow(clippy::too_many_arguments)]
+pub fn run_chat_turn_cancellable<FStatus, FMut>(
+    store: &AiConfigStore,
+    db_path: &Path,
+    read_only: bool,
+    session_id: &str,
+    user_text: &str,
+    attach_images: bool,
+    ui_context: &UiContextSnapshot,
+    confirm_hook: Option<ConfirmCallback>,
+    cancel_flag: Option<Arc<AtomicBool>>,
     mut on_status: FStatus,
     mut on_mutation: FMut,
 ) -> MiaoResult<AgentTurnResult>
@@ -74,6 +117,7 @@ where
     FStatus: FnMut(&str),
     FMut: FnMut(&MutationNotice),
 {
+    check_cancelled(cancel_flag.as_ref())?;
     let clean_text = user_text.trim();
     if clean_text.is_empty() {
         return Err(MiaoError::InvalidArgs("请输入消息内容".into()));
@@ -121,6 +165,7 @@ where
     if attach_images && !ui_context.selected_asset_ids.is_empty() {
         on_status("正在编码当前选中素材缩略图...");
         for aid in ui_context.selected_asset_ids.iter().take(4) {
+            check_cancelled(cancel_flag.as_ref())?;
             if let Ok(out) = execute_tool(
                 &tool_ctx,
                 "inspect_asset_image",
@@ -143,6 +188,7 @@ where
         serde_json::to_string(ui_context).unwrap_or_else(|_| "{}".into())
     );
 
+    check_cancelled(cancel_flag.as_ref())?;
     let tool_specs = list_tool_specs();
     let ext_tools = discover_enabled_external_tools(store);
     let mut tool_traces = Vec::new();
@@ -161,6 +207,7 @@ where
             &tool_specs,
             &ext_tools,
             &tool_ctx,
+            cancel_flag.as_ref(),
             &mut tool_traces,
             &mut batch_ids,
             &mut on_status,
@@ -178,6 +225,7 @@ where
             &tool_specs,
             &ext_tools,
             &tool_ctx,
+            cancel_flag.as_ref(),
             &mut tool_traces,
             &mut batch_ids,
             &mut on_status,
@@ -247,6 +295,7 @@ fn run_openai_tool_loop<FStatus, FMut>(
     tool_specs: &[miaopic_core::agent_tools::ToolSpec],
     ext_tools: &[ExternalToolDef],
     tool_ctx: &ToolContext<'_>,
+    cancel_flag: Option<&Arc<AtomicBool>>,
     tool_traces: &mut Vec<ToolTraceItem>,
     batch_ids: &mut Vec<String>,
     on_status: &mut FStatus,
@@ -304,6 +353,7 @@ where
     }
 
     for _round in 0..MAX_TOOL_ROUNDS {
+        check_cancelled(cancel_flag)?;
         on_status("正在思考并规划操作...");
         let mut payload = json!({
             "model": model,
@@ -320,6 +370,7 @@ where
             90_000,
             "AI 对话请求",
         )?;
+        check_cancelled(cancel_flag)?;
         let step = parse_openai_step(&v)?;
         if step.tool_calls.is_empty() {
             return Ok(step.text);
@@ -330,6 +381,7 @@ where
         messages.push(step.raw_assistant_msg);
         let mut tool_followup_imgs: Vec<(String, String, Vec<u8>)> = Vec::new();
         for tc in step.tool_calls {
+            check_cancelled(cancel_flag)?;
             on_status(&format!("正在执行工具：{}...", tc.name));
             let (ok, content_str, bid) = if let Some(ext) =
                 ext_tools.iter().find(|e| e.namespaced_name == tc.name)
@@ -401,6 +453,7 @@ fn run_gemini_tool_loop<FStatus, FMut>(
     tool_specs: &[miaopic_core::agent_tools::ToolSpec],
     ext_tools: &[ExternalToolDef],
     tool_ctx: &ToolContext<'_>,
+    cancel_flag: Option<&Arc<AtomicBool>>,
     tool_traces: &mut Vec<ToolTraceItem>,
     batch_ids: &mut Vec<String>,
     on_status: &mut FStatus,
@@ -449,6 +502,7 @@ where
     contents.push(json!({ "role": "user", "parts": user_parts }));
 
     for _round in 0..MAX_TOOL_ROUNDS {
+        check_cancelled(cancel_flag)?;
         on_status("Gemini 正在思考并规划操作...");
         let mut payload = json!({
             "systemInstruction": { "parts": [{ "text": system_prompt }] },
@@ -458,6 +512,7 @@ where
             payload["tools"] = json!([{ "functionDeclarations": decls }]);
         }
         let v = post_json(url.clone(), headers.clone(), &payload, 90_000, "Gemini 对话请求")?;
+        check_cancelled(cancel_flag)?;
 
         let parts = v
             .pointer("/candidates/0/content/parts")
@@ -468,8 +523,10 @@ where
         let mut text_out = String::new();
         let mut fcalls = Vec::new();
         for p in &parts {
-            if let Some(t) = p.get("text").and_then(Value::as_str) {
-                text_out.push_str(t);
+            if p.get("thought").and_then(Value::as_bool) != Some(true) {
+                if let Some(t) = p.get("text").and_then(Value::as_str) {
+                    text_out.push_str(t);
+                }
             }
             if let Some(fc) = p.get("functionCall") {
                 if let Some(name) = fc.get("name").and_then(Value::as_str) {
@@ -491,12 +548,13 @@ where
         let mut resp_parts = Vec::new();
         let mut gemini_tool_imgs: Vec<(String, Vec<u8>)> = Vec::new();
         for (name, args) in fcalls {
+            check_cancelled(cancel_flag)?;
             on_status(&format!("正在执行工具：{name}..."));
             let (ok, resp_val, bid) = if let Some(ext) =
                 ext_tools.iter().find(|e| e.namespaced_name == name)
             {
                 match call_external_tool(store, ext, args) {
-                    Ok(v) => (true, v, None),
+                    Ok(v) => (true, cap_gemini_tool_response(v, 8000), None),
                     Err(e) => (false, json!({ "error": e.to_string() }), None),
                 }
             } else {
@@ -512,7 +570,7 @@ where
                             }
                         }
                         let bid = out.mutation.as_ref().map(|m| m.batch_id.clone());
-                        (true, out.data, bid)
+                        (true, cap_gemini_tool_response(out.data, 8000), bid)
                     }
                     Err(e) => (false, json!({ "error": e.to_string() }), None),
                 }
@@ -551,14 +609,41 @@ fn parse_openai_step(v: &Value) -> MiaoResult<ModelStepReply> {
         for tc in arr {
             let id = tc.get("id").and_then(Value::as_str).unwrap_or("call_0").to_string();
             let name = tc.pointer("/function/name").and_then(Value::as_str).unwrap_or("").to_string();
-            let args_raw = tc.pointer("/function/arguments").and_then(Value::as_str).unwrap_or("{}");
-            let arguments = serde_json::from_str::<Value>(args_raw).unwrap_or_else(|_| json!({}));
-            if !name.is_empty() {
-                tool_calls.push(ModelToolCall { id, name, arguments });
+            if name.is_empty() {
+                continue;
             }
+            let arguments = match tc.pointer("/function/arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(v @ Value::Object(_)) => v.clone(),
+                Some(Value::String(raw)) if raw.trim().is_empty() => json!({}),
+                Some(Value::String(raw)) => serde_json::from_str::<Value>(raw).map_err(|e| {
+                    MiaoError::InvalidArgs(format!(
+                        "模型返回的工具 {name} 参数 JSON 格式无效: {e}"
+                    ))
+                })?,
+                Some(other) => {
+                    return Err(MiaoError::InvalidArgs(format!(
+                        "模型返回的工具 {name} 参数类型无效: {other}"
+                    )));
+                }
+            };
+            tool_calls.push(ModelToolCall { id, name, arguments });
         }
     }
     Ok(ModelStepReply { text, tool_calls, raw_assistant_msg: msg.clone() })
+}
+
+/// 限制 Gemini `functionResponse` 载荷体积，防止大工具输出撑爆上下文窗口（对齐 OpenAI 8KB 上限）。
+fn cap_gemini_tool_response(val: Value, max_bytes: usize) -> Value {
+    let s = serde_json::to_string(&val).unwrap_or_else(|_| "{}".into());
+    if s.len() <= max_bytes {
+        val
+    } else {
+        json!({
+            "truncated": true,
+            "preview": truncate_json(&s, max_bytes),
+        })
+    }
 }
 
 /// 剥离 Gemini `functionDeclarations` 不支持的 JSON Schema 关键字（如 `default` / 联合类型数组）。
@@ -665,5 +750,65 @@ mod tests {
         assert_eq!(gparts[0]["text"], "看这张图");
         assert!(gparts[1].get("inlineData").is_none());
         assert_eq!(gparts[1]["text"], SEEN_IMAGE_PLACEHOLDER);
+    }
+
+    #[test]
+    fn parse_openai_step_rejects_malformed_args_and_accepts_object_or_json_string() {
+        let bad = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "function": { "name": "update_assets_metadata", "arguments": "{bad json" }
+                    }]
+                }
+            }]
+        });
+        assert!(parse_openai_step(&bad).is_err());
+
+        let good_str = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call_2",
+                        "function": { "name": "search_assets", "arguments": "{\"query\":\"cat\"}" }
+                    }]
+                }
+            }]
+        });
+        let step_str = parse_openai_step(&good_str).unwrap();
+        assert_eq!(step_str.tool_calls[0].arguments["query"], "cat");
+
+        let good_obj = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call_3",
+                        "function": { "name": "search_assets", "arguments": { "query": "dog" } }
+                    }]
+                }
+            }]
+        });
+        let step_obj = parse_openai_step(&good_obj).unwrap();
+        assert_eq!(step_obj.tool_calls[0].arguments["query"], "dog");
+    }
+
+    #[test]
+    fn cap_gemini_tool_response_truncates_oversized_payload_and_cancel_flag_works() {
+        let small = json!({ "count": 3 });
+        assert_eq!(cap_gemini_tool_response(small.clone(), 8000), small);
+
+        let huge = json!({ "items": "x".repeat(12_000) });
+        let capped = cap_gemini_tool_response(huge, 256);
+        assert_eq!(capped["truncated"], true);
+        assert!(capped["preview"].as_str().unwrap().len() <= 300);
+
+        let flag = Arc::new(AtomicBool::new(false));
+        assert!(check_cancelled(Some(&flag)).is_ok());
+        flag.store(true, Ordering::SeqCst);
+        assert!(matches!(check_cancelled(Some(&flag)), Err(MiaoError::Cancelled(_))));
     }
 }

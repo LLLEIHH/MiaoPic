@@ -4,6 +4,7 @@
 //! Scanline / Tiled / Multi-part、任意 `LineOrder` 与自定义 `chromaticities` 色度原色矩阵变换。
 
 use std::io::Cursor;
+use std::sync::atomic::AtomicBool;
 
 use exr::block::lines::LineIndex;
 use exr::block::reader::ChunksReader;
@@ -136,6 +137,14 @@ fn select_coherent_channels(channels: &[ChannelDescription]) -> Option<SelectedC
 
 /// 解码 OpenEXR 为线性 scRGB `RGBA16F`（直读块行写入 `f16`，无整帧 f32 冗余缓冲）。
 pub fn decode_exr(bytes: &[u8]) -> MiaoResult<HdrLinearImage> {
+    decode_exr_cancellable(bytes, None)
+}
+
+/// 可取消版 OpenEXR 解码：优先复用当前线程所在前台预算池（Preview / ThumbFg），绝不被后台转码阻塞。
+pub fn decode_exr_cancellable(
+    bytes: &[u8],
+    cancel: Option<&AtomicBool>,
+) -> MiaoResult<HdrLinearImage> {
     let reader = exr::block::read(Cursor::new(bytes), false)
         .map_err(|e| MiaoError::DecodeFailed(format!("OpenEXR 头解析失败: {e}")))?;
 
@@ -218,7 +227,10 @@ pub fn decode_exr(bytes: &[u8]) -> MiaoResult<HdrLinearImage> {
         .collect();
     let channel_types: Vec<SampleType> = hdr.channels.list.iter().map(|c| c.sample_type).collect();
 
-    let _budget = crate::media::mem_budget::global_transcode_budget().acquire(rgba16f_bytes);
+    let _budget = crate::media::mem_budget::active_decode_budget(
+        crate::media::mem_budget::BudgetPool::Preview,
+    )
+    .acquire_cancellable(rgba16f_bytes, cancel, "OpenEXR 解码任务已取消")?;
     let one_f16 = f16::from_f32(1.0).to_bits();
     let mut rgba16f = vec![0u16; pixel_count * 4];
     for px in rgba16f.chunks_exact_mut(4) {

@@ -1,7 +1,6 @@
 //! M3 业务逻辑实现：ComfyUI 模板 CRUD、统一生图/修图与白板自动落位、衍生血缘查询、外部 MCP Client 与插件 `ai.*` 桥接。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -156,7 +155,8 @@ pub fn generate_image_sync(
         Err(e) => return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, format!("生图参数 JSON 无效: {e}")),
     };
     let store = AiConfigStore::in_dir(config_dir);
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_guard = crate::ai_m2_ops::begin_bg_task_cancel();
+    let cancel = cancel_guard.token();
 
     let read_only = effective_read_only(db_path, read_only);
     match run_image_generation(&store, db_path, read_only, &req, cancel, |msg| {

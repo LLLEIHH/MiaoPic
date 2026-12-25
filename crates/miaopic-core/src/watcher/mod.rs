@@ -211,7 +211,7 @@ impl Watcher {
             config.root_id.clone(),
             config.root_path.clone(),
             on_change,
-        );
+        )?;
 
         Ok(Self {
             stop_flag,
@@ -259,7 +259,7 @@ fn spawn_aggregator(
     root_id: String,
     root_path: PathBuf,
     on_change: ChangeCallback,
-) -> JoinHandle<()> {
+) -> MiaoResult<JoinHandle<()>> {
     let max_flush = debounce
         .saturating_mul(6)
         .max(Duration::from_millis(500))
@@ -319,7 +319,7 @@ fn spawn_aggregator(
                 }
             }
         })
-        .expect("创建监听线程失败")
+        .map_err(|e| MiaoError::Unknown(format!("创建监听线程失败: {e}")))
 }
 
 fn is_meta_segment(seg: &str, check_leading_dot: bool) -> bool {
@@ -415,13 +415,16 @@ fn summarize_under(events: &[Event], root_id: &str, root_path: Option<&Path>) ->
         removed: bool,
     }
 
-    let mut by_path: HashMap<&Path, Flags> = HashMap::new();
+    let mut by_path: HashMap<String, (&Path, Flags)> = HashMap::new();
     for ev in events {
         for p in &ev.paths {
             if is_internal_meta_path_under(p, root_path) || is_path_suppressed(p) {
                 continue;
             }
-            let e = by_path.entry(p.as_path()).or_default();
+            let key = crate::db::indexed_fs::normalize_path_key(p);
+            let (_, e) = by_path
+                .entry(key)
+                .or_insert_with(|| (p.as_path(), Flags::default()));
             match ev.kind {
                 EventKind::Create(_) => e.created = true,
                 EventKind::Remove(_) => e.removed = true,
@@ -447,7 +450,7 @@ fn summarize_under(events: &[Event], root_id: &str, root_path: Option<&Path>) ->
     let mut sample = Vec::new();
     let (mut added, mut removed) = (0usize, 0usize);
 
-    for (p, flags) in &by_path {
+    for (p, flags) in by_path.values() {
         let kind = match (flags.created, flags.modified, flags.removed) {
             (_, _, true) if !p.exists() => ChangeKind::Removed,
             (true, _, _) => ChangeKind::Added,

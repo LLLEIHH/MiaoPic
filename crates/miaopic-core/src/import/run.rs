@@ -18,7 +18,10 @@ use super::bundle::{
     insert_asset_bundle, stored_ext, tokenize_optional_fts, AssetBundle, DbAccess, DirectConn,
     FtsPayload, PooledDb,
 };
-use super::copy::{copy_into_library, copy_into_library_unique, managed_path, IMAGES_DIR};
+use super::copy::{
+    copy_file_into_library_tracked, copy_file_into_library_unique_tracked,
+    copy_into_library_tracked, copy_into_library_unique_tracked, managed_path, IMAGES_DIR,
+};
 use super::plan::{ImportMode, ImportPlan, PlannedFile};
 use super::types::{
     CancelToken, DuplicatePolicy, ImportError, ImportOutcome, ImportProgress, ImportStatus,
@@ -29,6 +32,8 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const PIPELINE_CHUNK_SIZE: usize = 64;
 const MAX_ERRORS: usize = 20;
 const MAX_ASSET_IDS: usize = 200;
+/// 超过此体积的大文件（百 MB PSD/PSB/TIFF/RAW/EXR）改走 64 KB 流式哈希 + 文件头探测 + 流式落盘，避免 6 路 Rayon 并发 OOM。
+const MAX_INMEM_IMPORT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// 导入专用受限 Rayon 线程池：`clamp(N_CPU / 2, 2, 6)`，避免重 IO/解码任务挤爆内存或饿死 UI。
 pub(crate) fn import_thread_pool() -> &'static rayon::ThreadPool {
@@ -94,6 +99,8 @@ struct PreparedAsset {
     parsed_meta: Option<crate::ingest_meta::ParsedAssetMetadata>,
     effective_folder_id: Option<String>,
     pending_copy_target_dir: Option<PathBuf>,
+    /// 本次导入新创建在目标库磁盘上的文件路径（若后续被去重跳过或 Stage-2 落库失败则安全 unlink，绝不留孤儿文件）。
+    created_disk_path: Option<PathBuf>,
 }
 
 enum Stage1Item {
@@ -235,12 +242,27 @@ fn run_import_inner(
 
         if !ready_items.is_empty() {
             let (mut existing_hashes, mut occupied_rels) =
-                query_chunk_conflicts(db, &opts.root_id, opts, &ready_items)?;
+                match query_chunk_conflicts(db, &opts.root_id, opts, &ready_items) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        for prep in &ready_items {
+                            if let Some(ref p) = prep.created_disk_path {
+                                crate::watcher::suppress_path(p);
+                                let _ = std::fs::remove_file(p);
+                            }
+                        }
+                        return Err(e);
+                    }
+                };
 
             let mut commit_queue = Vec::with_capacity(ready_items.len());
+            let mut orphan_cleanup_paths: Vec<PathBuf> = Vec::new();
             for mut prep in ready_items {
                 if opts.duplicate_policy == DuplicatePolicy::Skip {
                     if let Some(existing_id) = existing_hashes.get(&prep.hash).cloned() {
+                        if let Some(p) = prep.created_disk_path.take() {
+                            orphan_cleanup_paths.push(p);
+                        }
                         commit_queue.push(CommitAction::Duplicate {
                             existing_asset_id: existing_id,
                             folder_id: prep.effective_folder_id.clone(),
@@ -250,14 +272,23 @@ fn run_import_inner(
                     existing_hashes.insert(prep.hash.clone(), prep.asset_id.clone());
                 }
 
-                // Managed 路径碰撞：锁外按唯一后缀独立落盘，杜绝 UNIQUE(root_id, rel_path) 冲突
+                // Managed 路径碰撞：锁外按唯一后缀流式独立落盘，杜绝 UNIQUE(root_id, rel_path) 冲突与二次整文件读入
                 if opts.mode == ImportMode::Managed && occupied_rels.contains(&prep.rel_path) {
+                    if let Some(old_created) = prep.created_disk_path.take() {
+                        orphan_cleanup_paths.push(old_created);
+                    }
                     let suffix = &prep.asset_id[prep.asset_id.len().saturating_sub(8)..];
-                    let res = std::fs::read(&prep.source_path)
-                        .map_err(|e| MiaoError::IoPermission(format!("读取 {} 失败: {e}", prep.source_path.display())))
-                        .and_then(|b| copy_into_library_unique(&opts.root_path, &prep.hash, &prep.source_ext, suffix, &b));
-                    match res {
-                        Ok(target) => prep.rel_path = rel_path_of(&opts.root_path, &target),
+                    match copy_file_into_library_unique_tracked(
+                        &opts.root_path,
+                        &prep.hash,
+                        &prep.source_ext,
+                        suffix,
+                        &prep.source_path,
+                    ) {
+                        Ok((target, newly_created)) => {
+                            prep.rel_path = rel_path_of(&opts.root_path, &target);
+                            prep.created_disk_path = newly_created.then_some(target);
+                        }
                         Err(e) => {
                             eprintln!("[import] 跳过 {}: {e}", prep.source_path.display());
                             push_failure(&mut outcome, truncate_chars(&prep.file_name, 80), e.to_string());
@@ -281,6 +312,9 @@ fn run_import_inner(
                             prep.pending_copy_target_dir = Some(parent_dir.to_path_buf());
                         }
                     } else if let Some(existing_id) = existing_hashes.get(&prep.hash).cloned() {
+                        if let Some(p) = prep.created_disk_path.take() {
+                            orphan_cleanup_paths.push(p);
+                        }
                         commit_queue.push(CommitAction::Duplicate {
                             existing_asset_id: existing_id,
                             folder_id: prep.effective_folder_id.clone(),
@@ -300,6 +334,9 @@ fn run_import_inner(
                             })
                             .unwrap_or(None);
                         if let Some(existing_id) = found_by_rel {
+                            if let Some(p) = prep.created_disk_path.take() {
+                                orphan_cleanup_paths.push(p);
+                            }
                             commit_queue.push(CommitAction::Duplicate {
                                 existing_asset_id: existing_id,
                                 folder_id: prep.effective_folder_id.clone(),
@@ -323,6 +360,7 @@ fn run_import_inner(
                                     crate::search::fts::tokenize_for_index(&final_name).unwrap_or_default();
                                 prep.file_name = final_name;
                             }
+                            prep.created_disk_path = Some(copied);
                         }
                         Err(e) => {
                             eprintln!("[import] 跳过 {}: {e}", prep.source_path.display());
@@ -338,9 +376,30 @@ fn run_import_inner(
                 commit_queue.push(CommitAction::Insert(Box::new(prep)));
             }
 
+            let mut committed_disk_keys: HashSet<String> = HashSet::new();
             if !commit_queue.is_empty() {
-                db.with_rw(|conn| commit_prepared_batch(conn, opts, now, &commit_queue, &mut outcome))?;
+                let commit_res = db.with_rw(|conn| {
+                    commit_prepared_batch(conn, opts, now, &commit_queue, &mut outcome)
+                });
+                match commit_res {
+                    Ok((committed, failed_paths)) => {
+                        committed_disk_keys = committed;
+                        orphan_cleanup_paths.extend(failed_paths);
+                    }
+                    Err(e) => {
+                        for action in &commit_queue {
+                            if let CommitAction::Insert(prep) = action {
+                                if let Some(ref p) = prep.created_disk_path {
+                                    orphan_cleanup_paths.push(p.clone());
+                                }
+                            }
+                        }
+                        cleanup_orphan_paths(&orphan_cleanup_paths, &HashSet::new());
+                        return Err(e);
+                    }
+                }
             }
+            cleanup_orphan_paths(&orphan_cleanup_paths, &committed_disk_keys);
         }
 
         if last_emit.elapsed() >= PROGRESS_INTERVAL {
@@ -373,16 +432,12 @@ fn prepare_one_file(
         None
     };
 
-    let bytes = std::fs::read(&file.path)
-        .map_err(|e| MiaoError::IoPermission(format!("读取 {} 失败: {e}", file.path.display())))?;
-    if bytes.is_empty() {
+    let fs_len = std::fs::metadata(&file.path)
+        .map_err(|e| MiaoError::IoPermission(format!("读取 {} 失败: {e}", file.path.display())))?
+        .len();
+    if fs_len == 0 {
         return Err(MiaoError::DecodeFailed("文件为空".into()));
     }
-
-    // 单遍 BLAKE3，传给 analyze_for_import 复用
-    let hash = content_hash(&bytes);
-    let analyzed = Router::analyze_for_import(&file.path, &bytes, Some(hash.clone()))?;
-    let meta = analyzed.meta;
 
     let orig_file_name = file
         .path
@@ -390,46 +445,176 @@ fn prepare_one_file(
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| format!("unnamed.{}", file.ext));
     let asset_id = crate::db::ids::new_id();
-    let bytes_len = bytes.len() as i64;
 
-    let (rel_path, actual_size, pending_copy_target_dir) = match opts.mode {
-        ImportMode::Managed => {
-            let default_target = managed_path(&opts.root_path, &hash, &file.ext)?;
-            let target = if claimed_managed_targets.lock().insert(default_target.clone()) {
-                copy_into_library(&opts.root_path, &hash, &file.ext, &bytes)?
-            } else if opts.duplicate_policy == DuplicatePolicy::Keep {
-                let suffix = &asset_id[asset_id.len().saturating_sub(8)..];
-                copy_into_library_unique(&opts.root_path, &hash, &file.ext, suffix, &bytes)?
-            } else {
-                default_target
-            };
-            (rel_path_of(&opts.root_path, &target), bytes_len, None)
-        }
-        ImportMode::Indexed if opts.copy_to_target_folder => {
-            let tdir = target_dir.ok_or_else(|| MiaoError::Unknown("缺少索引库目标目录".into()))?;
-            let in_root_rel = strict_rel_path_within_root(&opts.root_path, &file.path).ok();
-            let in_target = file.path.parent().is_some_and(|p| {
-                crate::db::indexed_fs::normalize_path_key(p)
-                    == crate::db::indexed_fs::normalize_path_key(tdir)
-            });
-            if in_target {
+    let (
+        meta,
+        hash,
+        palette,
+        phash,
+        ext,
+        parsed_meta,
+        rel_path,
+        actual_size,
+        pending_copy_target_dir,
+        created_disk_path,
+    ) = if fs_len > MAX_INMEM_IMPORT_BYTES {
+        // 大文件（> 64 MiB）全程 64 KB 流式哈希 + 文件头轻探测 + 流式落盘，避免 6 路 Rayon 并发整文件读入
+        let (actual_size, hash, meta) = crate::sync::disk_scan::stream_hash_and_probe_header(&file.path)
+            .ok_or_else(|| {
+                MiaoError::DecodeFailed(format!("无法识别大文件格式或文件为空: {}", file.path.display()))
+            })?;
+        let (rel_path, actual_size, pending_copy_target_dir, created_disk_path) = match opts.mode {
+            ImportMode::Managed => {
+                let default_target = managed_path(&opts.root_path, &hash, &file.ext)?;
+                let (target, newly_created) =
+                    if claimed_managed_targets.lock().insert(default_target.clone()) {
+                        copy_file_into_library_tracked(&opts.root_path, &hash, &file.ext, &file.path)?
+                    } else if opts.duplicate_policy == DuplicatePolicy::Keep {
+                        let suffix = &asset_id[asset_id.len().saturating_sub(8)..];
+                        copy_file_into_library_unique_tracked(
+                            &opts.root_path,
+                            &hash,
+                            &file.ext,
+                            suffix,
+                            &file.path,
+                        )?
+                    } else {
+                        (default_target, false)
+                    };
                 (
-                    crate::db::indexed_fs::rel_path_from_root(&opts.root_path, &file.path),
-                    file.size as i64,
+                    rel_path_of(&opts.root_path, &target),
+                    actual_size,
                     None,
+                    newly_created.then_some(target),
                 )
-            } else if let Some(rel) = in_root_rel.filter(|_| opts.duplicate_policy != DuplicatePolicy::Keep) {
-                // 源文件已位于本索引库根目录内（如导入库内子目录）：原位建索引，绝不额外复制重复文件
-                (rel, file.size as i64, None)
-            } else {
-                (String::new(), bytes_len, Some(tdir.to_path_buf()))
             }
+            ImportMode::Indexed if opts.copy_to_target_folder => {
+                let tdir = target_dir.ok_or_else(|| MiaoError::Unknown("缺少索引库目标目录".into()))?;
+                let in_root_rel = strict_rel_path_within_root(&opts.root_path, &file.path).ok();
+                let in_target = file.path.parent().is_some_and(|p| {
+                    crate::db::indexed_fs::normalize_path_key(p)
+                        == crate::db::indexed_fs::normalize_path_key(tdir)
+                });
+                if in_target {
+                    (
+                        crate::db::indexed_fs::rel_path_from_root(&opts.root_path, &file.path),
+                        actual_size,
+                        None,
+                        None,
+                    )
+                } else if let Some(rel) =
+                    in_root_rel.filter(|_| opts.duplicate_policy != DuplicatePolicy::Keep)
+                {
+                    (rel, actual_size, None, None)
+                } else {
+                    (String::new(), actual_size, Some(tdir.to_path_buf()), None)
+                }
+            }
+            ImportMode::Indexed => (
+                indexed_direct_rel.expect("validated above"),
+                actual_size,
+                None,
+                None,
+            ),
+        };
+        let ext = stored_ext(meta.format, &file.ext);
+        let parsed_meta = crate::ingest_meta::inspect_file_metadata(&asset_id, &file.path, &ext, &hash);
+        (
+            meta,
+            hash,
+            Vec::new(),
+            None,
+            ext,
+            parsed_meta,
+            rel_path,
+            actual_size,
+            pending_copy_target_dir,
+            created_disk_path,
+        )
+    } else {
+        let bytes = std::fs::read(&file.path)
+            .map_err(|e| MiaoError::IoPermission(format!("读取 {} 失败: {e}", file.path.display())))?;
+        if bytes.is_empty() {
+            return Err(MiaoError::DecodeFailed("文件为空".into()));
         }
-        ImportMode::Indexed => (indexed_direct_rel.expect("validated above"), file.size as i64, None),
+
+        // 单遍 BLAKE3，传给 analyze_for_import 复用
+        let hash = content_hash(&bytes);
+        let analyzed = Router::analyze_for_import(&file.path, &bytes, Some(hash.clone()))?;
+        let meta = analyzed.meta;
+        let bytes_len = bytes.len() as i64;
+
+        let (rel_path, actual_size, pending_copy_target_dir, created_disk_path) = match opts.mode {
+            ImportMode::Managed => {
+                let default_target = managed_path(&opts.root_path, &hash, &file.ext)?;
+                let (target, newly_created) =
+                    if claimed_managed_targets.lock().insert(default_target.clone()) {
+                        copy_into_library_tracked(&opts.root_path, &hash, &file.ext, &bytes)?
+                    } else if opts.duplicate_policy == DuplicatePolicy::Keep {
+                        let suffix = &asset_id[asset_id.len().saturating_sub(8)..];
+                        copy_into_library_unique_tracked(
+                            &opts.root_path,
+                            &hash,
+                            &file.ext,
+                            suffix,
+                            &bytes,
+                        )?
+                    } else {
+                        (default_target, false)
+                    };
+                (
+                    rel_path_of(&opts.root_path, &target),
+                    bytes_len,
+                    None,
+                    newly_created.then_some(target),
+                )
+            }
+            ImportMode::Indexed if opts.copy_to_target_folder => {
+                let tdir = target_dir.ok_or_else(|| MiaoError::Unknown("缺少索引库目标目录".into()))?;
+                let in_root_rel = strict_rel_path_within_root(&opts.root_path, &file.path).ok();
+                let in_target = file.path.parent().is_some_and(|p| {
+                    crate::db::indexed_fs::normalize_path_key(p)
+                        == crate::db::indexed_fs::normalize_path_key(tdir)
+                });
+                if in_target {
+                    (
+                        crate::db::indexed_fs::rel_path_from_root(&opts.root_path, &file.path),
+                        file.size as i64,
+                        None,
+                        None,
+                    )
+                } else if let Some(rel) =
+                    in_root_rel.filter(|_| opts.duplicate_policy != DuplicatePolicy::Keep)
+                {
+                    // 源文件已位于本索引库根目录内（如导入库内子目录）：原位建索引，绝不额外复制重复文件
+                    (rel, file.size as i64, None, None)
+                } else {
+                    (String::new(), bytes_len, Some(tdir.to_path_buf()), None)
+                }
+            }
+            ImportMode::Indexed => (
+                indexed_direct_rel.expect("validated above"),
+                file.size as i64,
+                None,
+                None,
+            ),
+        };
+        let ext = stored_ext(meta.format, &file.ext);
+        let parsed_meta = crate::ingest_meta::inspect_bytes_metadata(&asset_id, &bytes, &ext, &hash);
+        drop(bytes);
+        (
+            meta,
+            hash,
+            analyzed.palette,
+            analyzed.phash,
+            ext,
+            parsed_meta,
+            rel_path,
+            actual_size,
+            pending_copy_target_dir,
+            created_disk_path,
+        )
     };
-    let ext = stored_ext(meta.format, &file.ext);
-    let parsed_meta = crate::ingest_meta::inspect_bytes_metadata(&asset_id, &bytes, &ext, &hash);
-    drop(bytes);
 
     let aspect_ratio = meta.aspect_ratio();
     let fts_file_name_tok = crate::search::fts::tokenize_for_index(&orig_file_name).unwrap_or_default();
@@ -457,15 +642,16 @@ fn prepare_one_file(
         bit_depth: i64::from(meta.bit_depth),
         icc_profile: meta.icc_profile,
         hdr_type: meta.hdr_type,
-        phash: analyzed.phash,
+        phash,
         mtime_ms: file.mtime_ms,
-        palette: analyzed.palette,
+        palette,
         fts_file_name_tok,
         fts_ocr_tok,
         fts_prompt_tok,
         parsed_meta,
         effective_folder_id,
         pending_copy_target_dir,
+        created_disk_path,
     })
 }
 
@@ -645,6 +831,16 @@ fn query_chunk_conflicts(
     })
 }
 
+fn cleanup_orphan_paths(candidates: &[PathBuf], committed_keys: &HashSet<String>) {
+    for p in candidates {
+        let key = crate::db::indexed_fs::normalize_path_key(p);
+        if !committed_keys.contains(&key) {
+            crate::watcher::suppress_path(p);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 /// Stage 2：短 `BEGIN IMMEDIATE` 事务批量落库，单条失败借 `SAVEPOINT` 隔离不影响整批。
 fn commit_prepared_batch(
     conn: &mut Connection,
@@ -652,7 +848,9 @@ fn commit_prepared_batch(
     now: i64,
     actions: &[CommitAction],
     outcome: &mut ImportOutcome,
-) -> MiaoResult<()> {
+) -> MiaoResult<(HashSet<String>, Vec<PathBuf>)> {
+    let mut committed_disk_keys: HashSet<String> = HashSet::new();
+    let mut failed_disk_paths: Vec<PathBuf> = Vec::new();
     with_immediate_tx(conn, |c| {
         for action in actions {
             match action {
@@ -718,6 +916,18 @@ fn commit_prepared_batch(
                     match res {
                         Ok(_) => {
                             outcome.created += 1;
+                            if !prep.rel_path.is_empty() {
+                                let abs = crate::db::util::join_root_rel_path(
+                                    &opts.root_path.to_string_lossy(),
+                                    &prep.rel_path,
+                                );
+                                committed_disk_keys
+                                    .insert(crate::db::indexed_fs::normalize_path_key(&abs));
+                            }
+                            if let Some(ref p) = prep.created_disk_path {
+                                committed_disk_keys
+                                    .insert(crate::db::indexed_fs::normalize_path_key(p));
+                            }
                             if outcome.asset_ids.len() < MAX_ASSET_IDS {
                                 outcome.asset_ids.push(prep.asset_id.clone());
                             }
@@ -729,6 +939,9 @@ fn commit_prepared_batch(
                         }
                         Err(e) => {
                             eprintln!("[import] 落库跳过 {}: {e}", prep.source_path.display());
+                            if let Some(ref p) = prep.created_disk_path {
+                                failed_disk_paths.push(p.clone());
+                            }
                             push_failure(outcome, truncate_chars(&prep.file_name, 80), e.to_string());
                         }
                     }
@@ -736,7 +949,8 @@ fn commit_prepared_batch(
             }
         }
         Ok(())
-    })
+    })?;
+    Ok((committed_disk_keys, failed_disk_paths))
 }
 
 fn snapshot(task_id: &str, outcome: &ImportOutcome, current: &str, status: ImportStatus) -> ImportProgress {

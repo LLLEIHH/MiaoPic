@@ -218,10 +218,10 @@
         : "IMG";
       const fileName = WEBEXT.guessFileName
         ? WEBEXT.guessFileName(info.url, (info.aiMetadata && info.aiMetadata.generator) || "web", format)
-        : `web_${Date.now()}_${seq}.png`;
+        : `web_${Date.now()}_${++seq}.png`;
 
       map.set(key, {
-        id: `img_${++seq}`,
+        id: key,
         url: info.url,
         fallbackUrl: info.fallbackUrl || "",
         previewUrl: info.previewUrl || info.fallbackUrl || info.url,
@@ -365,6 +365,7 @@
     resolveAbsoluteUrl,
     parseBestSrcset,
     upgradeHighResUrl,
+    normalizeDedupKey,
     scanPageImages,
     extractSingleImagePayload,
   };

@@ -782,6 +782,21 @@ fn remove_dir_if_empty_suppressed(dir: &Path) -> bool {
     fs::remove_dir(dir).is_ok()
 }
 
+fn escape_like_pattern(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn is_sqlite_like_case_safe(s: &str) -> bool {
+    s.chars().all(|c| !c.is_alphabetic() || c.is_ascii())
+}
+
 /// 索引库强一致解散文件夹：子目录与物理驻留的受管素材上移至父目录，仅当原目录彻底为空时删除（保留非受管私有文件）。
 pub fn dissolve_folder_synced(
     conn: &mut Connection,
@@ -827,22 +842,55 @@ pub fn dissolve_folder_synced(
         }
     }
 
-    // 2) 查找物理文件直接位于待解散目录中的受管素材
-    let resident_assets: Vec<(String, String, PathBuf)> = conn
-        .prepare(
-            "SELECT id, file_name, rel_path FROM assets WHERE root_id = ?1 AND is_offline = 0",
-        )?
-        .query_map([&root.id], |r| {
-            let rel: String = r.get(2)?;
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                join_root_rel_path(&root.root_path, &rel),
-            ))
-        })?
-        .flatten()
-        .filter(|(_, _, abs)| abs.is_file() && same_parent_dir(abs, &old_disk))
-        .collect();
+    // 2) 查找物理文件直接位于待解散目录中的受管素材（先 SQL 前缀预筛 + 纯路径字符串比对，仅对命中候选执行 stat）
+    let mut resident_assets: Vec<(String, String, PathBuf)> = Vec::new();
+    {
+        let mut collect_rows = |rows: Vec<(String, String, String)>| {
+            for (aid, fname, rel) in rows {
+                let abs = join_root_rel_path(&root.root_path, &rel);
+                if same_parent_dir(&abs, &old_disk) && abs.is_file() {
+                    resident_assets.push((aid, fname, abs));
+                }
+            }
+        };
+        if !old_rel_dir.is_empty() && is_sqlite_like_case_safe(&old_rel_dir) {
+            let like_pat = format!("{}/%", escape_like_pattern(&old_rel_dir));
+            let mut stmt = conn.prepare(
+                "SELECT id, file_name, rel_path FROM assets
+                 WHERE root_id = ?1 AND is_offline = 0 AND rel_path LIKE ?2 ESCAPE '\\'",
+            )?;
+            let mut batch = Vec::new();
+            for row in stmt.query_map(params![&root.id, &like_pat], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            })? {
+                batch.push(row?);
+            }
+            collect_rows(batch);
+        } else if old_rel_dir.is_empty() {
+            let mut stmt = conn.prepare(
+                "SELECT id, file_name, rel_path FROM assets
+                 WHERE root_id = ?1 AND is_offline = 0 AND INSTR(rel_path, '/') = 0",
+            )?;
+            let mut batch = Vec::new();
+            for row in stmt.query_map([&root.id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            })? {
+                batch.push(row?);
+            }
+            collect_rows(batch);
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, file_name, rel_path FROM assets WHERE root_id = ?1 AND is_offline = 0",
+            )?;
+            let mut batch = Vec::new();
+            for row in stmt.query_map([&root.id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            })? {
+                batch.push(row?);
+            }
+            collect_rows(batch);
+        }
+    }
 
     // 3) 先执行子目录上移与受管文件上移（任一步失败立即回滚已移动项）
     let mut moved_dirs_done: Vec<(String, String, PathBuf, PathBuf)> = Vec::new();
@@ -1022,25 +1070,16 @@ pub fn delete_folder_with_assets_synced(
         .collect();
     subtree_dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
 
+    let top_rel_dir = folder_rel_dir(conn, Some(folder_id))?;
     let top_disk = folder_disk_dir(conn, &root_path, Some(folder_id))?;
     let top_key = normalize_path_key(&top_disk);
     let top_prefix = format!("{top_key}/");
 
     // 1) 找出物理驻留在待删子树内、且同时被外部文件夹引用的共享素材，先行物理迁移
-    let shared_candidates: Vec<(String, String, PathBuf, String)> = conn
-        .prepare(
-            "SELECT DISTINCT a.id, a.file_name, r.root_path, a.rel_path,
-                    (SELECT f2.id FROM asset_folders af2
-                     JOIN folders f2 ON f2.id = af2.folder_id
-                     WHERE af2.asset_id = a.id AND NOT (f2.path >= ?1 AND f2.path < ?2)
-                     ORDER BY af2.added_at ASC LIMIT 1) AS ext_fid
-             FROM asset_folders af
-             JOIN folders f ON f.id = af.folder_id
-             JOIN assets a ON a.id = af.asset_id
-             JOIN library_roots r ON r.id = a.root_id
-             WHERE f.path >= ?1 AND f.path < ?2 AND a.is_trashed = 0 AND a.is_offline = 0",
-        )?
-        .query_map(params![lower, upper], |r| {
+    //    先做 SQL 前缀预筛 + 纯内存路径前缀比对，仅对命中的共享候选调用 abs.is_file()
+    let mut shared_candidates: Vec<(String, String, PathBuf, String)> = Vec::new();
+    {
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Option<(String, String, PathBuf, String)>> {
             let ext_fid: Option<String> = r.get(4)?;
             let (rp, rel): (String, String) = (r.get(2)?, r.get(3)?);
             Ok(ext_fid.map(|fid| {
@@ -1051,11 +1090,51 @@ pub fn delete_folder_with_assets_synced(
                     fid,
                 )
             }))
-        })?
-        .flatten()
-        .flatten()
-        .filter(|(_, _, abs, _)| abs.is_file() && normalize_path_key(abs).starts_with(&top_prefix))
-        .collect();
+        };
+        if !top_rel_dir.is_empty() && is_sqlite_like_case_safe(&top_rel_dir) {
+            let like_pat = format!("{}/%", escape_like_pattern(&top_rel_dir));
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT a.id, a.file_name, r.root_path, a.rel_path,
+                        (SELECT f2.id FROM asset_folders af2
+                         JOIN folders f2 ON f2.id = af2.folder_id
+                         WHERE af2.asset_id = a.id AND NOT (f2.path >= ?1 AND f2.path < ?2)
+                         ORDER BY af2.added_at ASC LIMIT 1) AS ext_fid
+                 FROM asset_folders af
+                 JOIN folders f ON f.id = af.folder_id
+                 JOIN assets a ON a.id = af.asset_id
+                 JOIN library_roots r ON r.id = a.root_id
+                 WHERE f.path >= ?1 AND f.path < ?2 AND a.is_trashed = 0 AND a.is_offline = 0
+                   AND (a.root_id != ?3 OR a.rel_path LIKE ?4 ESCAPE '\\')",
+            )?;
+            for row in stmt.query_map(params![lower, upper, &root.id, &like_pat], map_row)? {
+                if let Some((aid, fname, abs, fid)) = row? {
+                    if normalize_path_key(&abs).starts_with(&top_prefix) && abs.is_file() {
+                        shared_candidates.push((aid, fname, abs, fid));
+                    }
+                }
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT a.id, a.file_name, r.root_path, a.rel_path,
+                        (SELECT f2.id FROM asset_folders af2
+                         JOIN folders f2 ON f2.id = af2.folder_id
+                         WHERE af2.asset_id = a.id AND NOT (f2.path >= ?1 AND f2.path < ?2)
+                         ORDER BY af2.added_at ASC LIMIT 1) AS ext_fid
+                 FROM asset_folders af
+                 JOIN folders f ON f.id = af.folder_id
+                 JOIN assets a ON a.id = af.asset_id
+                 JOIN library_roots r ON r.id = a.root_id
+                 WHERE f.path >= ?1 AND f.path < ?2 AND a.is_trashed = 0 AND a.is_offline = 0",
+            )?;
+            for row in stmt.query_map(params![lower, upper], map_row)? {
+                if let Some((aid, fname, abs, fid)) = row? {
+                    if normalize_path_key(&abs).starts_with(&top_prefix) && abs.is_file() {
+                        shared_candidates.push((aid, fname, abs, fid));
+                    }
+                }
+            }
+        }
+    }
 
     struct RelocatedShared {
         aid: String,

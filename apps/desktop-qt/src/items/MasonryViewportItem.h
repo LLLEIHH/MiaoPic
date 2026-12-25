@@ -231,7 +231,9 @@ private:
 
     bool m_layoutTransitionArmed = false;
     bool m_layoutTransitionActive = false;
+    bool m_transitionInterruptedActive = false;
     double m_layoutTransitionProgress = 1.0;
+    uint64_t m_transitionDataEpoch = 0;
     std::shared_ptr<const LayoutBuffer> m_transitionFromBuffer;
     QHash<uint32_t, QRectF> m_transitionStartRects;
     std::vector<TransitionEntry> m_transitionEntries;

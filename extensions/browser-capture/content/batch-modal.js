@@ -566,10 +566,14 @@
       renderGrid();
     });
     const rescanBtn = makeMini("重新扫描", () => {
-      const prevUrls = new Set(allImages.map((i) => i.url));
+      const prevIds = new Set(allImages.map((i) => i.id));
       allImages = scanPageImages({ minEdge: 0, includeBackground: true });
+      const nextIds = new Set(allImages.map((i) => i.id));
+      for (const id of Array.from(selectedIds)) {
+        if (!nextIds.has(id)) selectedIds.delete(id);
+      }
       for (const img of allImages) {
-        if (!prevUrls.has(img.url) && (img.width >= 150 || img.height >= 150 || img.width === 0)) {
+        if (!prevIds.has(img.id) && (img.width >= 150 || img.height >= 150 || img.width === 0)) {
           selectedIds.add(img.id);
         }
       }

@@ -64,7 +64,7 @@ struct ConfigureSyncReq {
     ensure_managed_root: bool,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct SyncNowReq {
     backend_type: Option<String>,
@@ -73,6 +73,18 @@ struct SyncNowReq {
     thin_client: Option<bool>,
     #[serde(default = "default_scan_disk")]
     scan_disk: bool,
+}
+
+impl Default for SyncNowReq {
+    fn default() -> Self {
+        Self {
+            backend_type: None,
+            remote_path: None,
+            device_id: None,
+            thin_client: None,
+            scan_disk: default_scan_disk(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -330,4 +342,22 @@ pub(crate) fn nas_trash_empty_sync(db_path: &Path) -> MiaoFfiResult {
         Err(e) => return MiaoFfiResult::from_core_error(&e),
     };
     core_result_json(nas_trash::empty_nas_trash(Path::new(&nas_root.root_path)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_now_req_default_matches_serde_scan_disk_true() {
+        assert!(SyncNowReq::default().scan_disk);
+        let from_empty: SyncNowReq = parse_opt_req("", "sync_now").ok().expect("empty req");
+        assert!(from_empty.scan_disk);
+        let from_obj: SyncNowReq = parse_opt_req("{}", "sync_now").ok().expect("empty obj");
+        assert!(from_obj.scan_disk);
+        let explicit_false: SyncNowReq = parse_opt_req(r#"{"scanDisk":false}"#, "sync_now")
+            .ok()
+            .expect("explicit false");
+        assert!(!explicit_false.scan_disk);
+    }
 }

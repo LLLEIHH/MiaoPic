@@ -188,6 +188,7 @@ pub(crate) fn start_pinterest_search_session(
 
 pub fn load_config_sync(config_dir: &Path) -> MiaoFfiResult {
     crate::ai_m3_ops::install_plugin_ai_bridge(config_dir.to_path_buf());
+    MCP_STATE.set_config_dir(Some(config_dir.to_path_buf()));
     let store = AiConfigStore::in_dir(config_dir);
     let cfg = match store.load() {
         Ok(c) => c,
@@ -260,6 +261,7 @@ pub fn start_mcp_server_sync(
     event_cb: MiaoFfiEventCallback,
     event_ud: usize,
 ) -> MiaoFfiResult {
+    MCP_STATE.set_config_dir(Some(config_dir.to_path_buf()));
     let store = AiConfigStore::in_dir(config_dir);
     let cfg = match store.load() {
         Ok(c) => c,

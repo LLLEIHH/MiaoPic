@@ -12,6 +12,7 @@
 #include <QTest>
 #include <QTextLayout>
 
+#include <cmath>
 #include <memory>
 
 #ifdef Q_OS_WIN
@@ -22,9 +23,70 @@
 #endif
 
 #include "controllers/AppShellController.h"
+#include "items/MasonryViewportItem.h"
+#include "layout/LayoutIndex.h"
+#include "layout/MasonrySourceBase.h"
 #include "platform/DisplayTierProbe.h"
 #include "platform/FontLoader.h"
 #include "platform/HdrDisplayMonitor.h"
+
+namespace {
+
+class EpochTestMasonrySource final : public miaopic::MasonrySourceBase {
+public:
+    explicit EpochTestMasonrySource(QObject* parent = nullptr) : MasonrySourceBase(parent) {}
+
+    [[nodiscard]] std::shared_ptr<const miaopic::LayoutBuffer> buffer() const override {
+        return m_buffer;
+    }
+    [[nodiscard]] std::shared_ptr<const miaopic::LayoutIndex> index() const override {
+        return m_index;
+    }
+    [[nodiscard]] uint64_t dataEpoch() const noexcept override { return m_epoch; }
+    [[nodiscard]] QString thumbnailUrlForIndex(uint32_t idx) const override {
+        return QStringLiteral("image://miaopic-thumb/%1_%2").arg(m_prefix).arg(idx);
+    }
+    [[nodiscard]] QString cardTitleForIndex(uint32_t idx) const override {
+        return QStringLiteral("%1 Title %2").arg(m_titlePrefix).arg(idx);
+    }
+    [[nodiscard]] QString cardAssetIdForIndex(uint32_t idx) const override {
+        return QStringLiteral("%1_%2").arg(m_prefix).arg(idx);
+    }
+
+    void setDataset(const QString& prefix, const QString& titlePrefix) {
+        m_prefix = prefix;
+        m_titlePrefix = titlePrefix;
+        ++m_epoch;
+    }
+
+    void recompute(double width, int count, int cols) {
+        MiaoFfiLayoutConfig cfg{};
+        cfg.container_width = width;
+        cfg.column_count = static_cast<uint32_t>(cols);
+        cfg.gap = 12.0;
+        cfg.footer_height = 44.0;
+        cfg.sub_folders_offset_y = 0.0;
+        QString err;
+        m_buffer = miaopic::LayoutBuffer::computeMock(cfg, static_cast<uint32_t>(count), 1337ULL, &err);
+        if (m_buffer) {
+            auto idx = std::make_shared<miaopic::LayoutIndex>();
+            idx->build(m_buffer->cards());
+            m_index = std::move(idx);
+        } else {
+            m_index.reset();
+        }
+        emit layoutUpdated();
+    }
+
+private:
+    QString m_prefix = QStringLiteral("setA");
+    QString m_titlePrefix = QStringLiteral("Alpha");
+    uint64_t m_epoch = 1;
+    std::shared_ptr<miaopic::LayoutBuffer> m_buffer;
+    std::shared_ptr<miaopic::LayoutIndex> m_index;
+};
+
+}  // namespace
 
 class AppShellTest final : public QObject {
     Q_OBJECT
@@ -540,6 +602,112 @@ private slots:
             ctrl2.resetUiDefaults();
             QCOMPARE(ctrl2.iconStyle(), QStringLiteral("outline"));
         }
+    }
+
+    void masonryViewportTransitionGuardsEpochAndInterruptedNoOp() {
+        EpochTestMasonrySource source;
+        source.recompute(1000.0, 60, 4);
+        QVERIFY(source.buffer() != nullptr);
+
+        QQmlEngine qmlEngine;
+        QQmlComponent delegateComp(&qmlEngine);
+        delegateComp.setData(
+            "import QtQuick\n"
+            "Item {\n"
+            "    property int cardIndex: -1\n"
+            "    property real cardFooterHeight: 44\n"
+            "    property bool isHovered: false\n"
+            "    property bool isSelected: false\n"
+            "    property bool cardInViewport: false\n"
+            "    property bool cardLodSettled: true\n"
+            "    property bool cardFastScrolling: false\n"
+            "    property bool cardTransitioning: false\n"
+            "    property bool cardHydrating: false\n"
+            "    property string cardTitle: ''\n"
+            "    property string cardSubtitle: ''\n"
+            "    property bool cardOffline: false\n"
+            "    property string cardAssetId: ''\n"
+            "    property string cardHdrType: ''\n"
+            "    property string cardColorBadge: ''\n"
+            "    property int cardRating: 0\n"
+            "    property string cardExt: ''\n"
+            "    property var cardColors: []\n"
+            "    property int cardThumbRevision: 1\n"
+            "    property int cardNaturalWidth: 0\n"
+            "    property int cardNaturalHeight: 0\n"
+            "    property string cardStackId: ''\n"
+            "    property int cardStackCount: 0\n"
+            "    property string cardProvenance: ''\n"
+            "    property string cardImageUrl: ''\n"
+            "}\n",
+            QUrl());
+        QVERIFY2(delegateComp.isReady(), qPrintable(delegateComp.errorString()));
+
+        QQuickWindow win;
+        win.resize(1000, 500);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+
+        miaopic::MasonryViewportItem viewport(win.contentItem());
+        QQmlEngine::setContextForObject(&viewport, qmlEngine.rootContext());
+        viewport.setSize(QSizeF(1000.0, 500.0));
+        viewport.setOverscan(240.0);
+        viewport.setCardDelegate(&delegateComp);
+        viewport.setController(&source);
+        QCoreApplication::processEvents();
+
+        auto findCard0 = [&viewport]() -> QQuickItem* {
+            for (QQuickItem* child : viewport.childItems()) {
+                if (child && child->isVisible() && child->property("cardIndex").toInt() == 0) {
+                    return child;
+                }
+            }
+            return nullptr;
+        };
+
+        QQuickItem* card0 = findCard0();
+        QVERIFY(card0 != nullptr);
+        QCOMPARE(card0->property("cardAssetId").toString(), QStringLiteral("setA_0"));
+        QCOMPARE(card0->property("cardTitle").toString(), QStringLiteral("Alpha Title 0"));
+
+        // 1) 武装过渡期间发生同数量但 dataEpoch 递增的数据集替换：必须中止陈旧过渡并全量水合新卡片数据
+        viewport.beginLayoutTransition();
+        source.setDataset(QStringLiteral("setB"), QStringLiteral("Beta"));
+        source.recompute(668.0, 60, 4);
+        QVERIFY(!viewport.layoutTransitionActive());
+        card0 = findCard0();
+        QVERIFY(card0 != nullptr);
+        QCOMPARE(card0->property("cardAssetId").toString(), QStringLiteral("setB_0"));
+        QCOMPARE(card0->property("cardTitle").toString(), QStringLiteral("Beta Title 0"));
+        QCOMPARE(card0->property("cardTransitioning").toBool(), false);
+
+        // 2) 动画中途再次调用 beginLayoutTransition() 后遭遇 no-op 重排（未触发 layoutUpdated）：
+        //    layoutTransitionActive 必须立即回落 false，调用 finishLayoutTransition() 后收敛至最终几何且不再残留 armed
+        viewport.beginLayoutTransition();
+        source.recompute(1000.0, 60, 4);
+        QVERIFY(viewport.layoutTransitionActive());
+        viewport.setLayoutTransitionProgress(0.45);
+        card0 = findCard0();
+        QVERIFY(card0 != nullptr);
+        QCOMPARE(card0->property("cardTransitioning").toBool(), true);
+        const double finalW1000 = viewport.cardRect(0).value(QStringLiteral("w")).toDouble();
+        QVERIFY(std::abs(card0->width() - finalW1000) > 10.0);
+
+        // 模拟动画中途快速双按触发 no-op（未调用 source.recompute）
+        viewport.beginLayoutTransition();
+        QVERIFY(!viewport.layoutTransitionActive());
+        viewport.finishLayoutTransition();
+        QVERIFY(!viewport.layoutTransitionActive());
+        QCOMPARE(card0->property("cardTransitioning").toBool(), false);
+        QVERIFY(std::abs(card0->width() - finalW1000) < 0.5);
+
+        // 验证 m_layoutTransitionArmed 已彻底清零：后续不带 beginLayoutTransition 的普通重排绝不会误触发动画
+        source.recompute(820.0, 60, 4);
+        QVERIFY(!viewport.layoutTransitionActive());
+        const double finalW820 = viewport.cardRect(0).value(QStringLiteral("w")).toDouble();
+        card0 = findCard0();
+        QVERIFY(card0 != nullptr);
+        QVERIFY(std::abs(card0->width() - finalW820) < 0.5);
     }
 };
 

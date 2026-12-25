@@ -1,8 +1,8 @@
 //! Sidecar 插件 → 宿主 JSON-RPC 扩展处理器：`library.*` 读写与 `media.*` 处理管线。
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{BufReader, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -202,17 +202,57 @@ pub(super) fn resolve_media_source(
     Err(RpcResponse::err(req_id, RPC_ERR_INVALID_PARAMS, "必须提供 assetId 或 sourcePath"))
 }
 
+/// 宿主进程内插件媒体 RPC 单文件整读上限（128 MiB），防止超大原始素材撑爆桌面进程内存。
+const MAX_PLUGIN_MEDIA_READ_BYTES: u64 = 128 * 1024 * 1024;
+
+fn read_bounded_media_file(path: &Path, req_id: u64) -> RpcResult<Vec<u8>> {
+    let file = File::open(path)
+        .map_err(|e| RpcResponse::err(req_id, RPC_ERR_IO, format!("读取文件失败: {e}")))?;
+    let file_size = file
+        .metadata()
+        .map(|m| m.len())
+        .map_err(|e| RpcResponse::err(req_id, RPC_ERR_IO, format!("读取文件信息失败: {e}")))?;
+    if file_size > MAX_PLUGIN_MEDIA_READ_BYTES {
+        return Err(RpcResponse::err(
+            req_id,
+            RPC_ERR_IO,
+            format!(
+                "媒体文件体积超过插件宿主 {}MB 安全上限，请改用流式导出接口",
+                MAX_PLUGIN_MEDIA_READ_BYTES / (1024 * 1024)
+            ),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(file_size as usize);
+    file.take(MAX_PLUGIN_MEDIA_READ_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| RpcResponse::err(req_id, RPC_ERR_IO, format!("读取文件失败: {e}")))?;
+    if (bytes.len() as u64) > MAX_PLUGIN_MEDIA_READ_BYTES {
+        return Err(RpcResponse::err(
+            req_id,
+            RPC_ERR_IO,
+            format!(
+                "媒体文件体积超过插件宿主 {}MB 安全上限",
+                MAX_PLUGIN_MEDIA_READ_BYTES / (1024 * 1024)
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
 fn decode_media_source(
     ctx: &HostRpcContext<'_>,
     req_id: u64,
     p: &MediaSourceParams,
 ) -> RpcResult<(ImageFormat, usize, DecodedImage)> {
     let path = resolve_media_source(ctx, req_id, p.asset_id.as_deref(), p.source_path.as_deref())?;
-    let bytes = fs::read(&path)
-        .map_err(|e| RpcResponse::err(req_id, RPC_ERR_IO, format!("读取文件失败: {e}")))?;
+    let bytes = read_bounded_media_file(&path, req_id)?;
     let probe = &bytes[..bytes.len().min(media_format::MAGIC_PROBE_LEN)];
     let fmt = media_format::detect_format(&path, probe)
         .map_err(|e| RpcResponse::err(req_id, RPC_ERR_INTERNAL, e.to_string()))?;
+    let pre = crate::media::mem_budget::precheck_image_header_bytes(fmt, &bytes);
+    if pre.is_progressive_jpeg_bomb() {
+        return Err(RpcResponse::err(req_id, RPC_ERR_IO, "已拦截超大 Progressive JPEG 解压炸弹"));
+    }
     let decoded = decode::decode(fmt, &bytes)
         .map_err(|e| RpcResponse::err(req_id, RPC_ERR_INTERNAL, e.to_string()))?;
     Ok((fmt, bytes.len(), decoded))
@@ -268,8 +308,7 @@ pub(super) fn handle_media_probe(ctx: &HostRpcContext<'_>, req: &RpcRequest) -> 
         let (width, height) = match fast_dims {
             Some((w, h)) if w > 0 && h > 0 => (w, h),
             _ => {
-                let bytes = fs::read(&path)
-                    .map_err(|e| RpcResponse::err(req.id, RPC_ERR_IO, format!("读取文件失败: {e}")))?;
+                let bytes = read_bounded_media_file(&path, req.id)?;
                 let decoded = decode::decode(fmt, &bytes)
                     .map_err(|e| RpcResponse::err(req.id, RPC_ERR_INTERNAL, e.to_string()))?;
                 (decoded.width, decoded.height)

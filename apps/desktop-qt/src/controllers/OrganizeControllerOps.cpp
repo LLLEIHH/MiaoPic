@@ -791,6 +791,7 @@ void OrganizeController::removeAssets(const QStringList& assetIds, const QString
             if (fileErrs > 0) {
                 msg += QStringLiteral("（%1 个文件删除失败，已保留原记录）").arg(fileErrs);
             }
+            if (affected > 0) emit assetsRemoved(assetIds, normMode);
             completeMutation(QStringLiteral("removeAssets:") + normMode, msg, false, affected,
                              fileErrs > 0 ? QStringLiteral("error")
                                           : (isTrash ? QStringLiteral("info") : QStringLiteral("ok")));

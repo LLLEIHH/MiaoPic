@@ -6,12 +6,24 @@
 
 use std::io::Cursor;
 
+use half::f16;
 use image::ImageDecoder;
 
 use crate::error::{MiaoError, MiaoResult};
-use crate::media::decode::{validate_decode_dims, DecodedImage};
+use crate::media::decode::{
+    validate_decode_dims, DecodedImage, MAX_DECODE_ALLOC_BYTES, MAX_DECODE_DIM,
+};
 
+use super::math::sanitize_f32_for_f16;
 use super::{HdrKind, HdrLinearImage, HdrMetadata, LinearColorSpace, ToneMapOperator};
+
+fn dds_tga_decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_DIM);
+    limits.max_image_height = Some(MAX_DECODE_DIM);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES as u64);
+    limits
+}
 
 const DDS_MAGIC: &[u8; 4] = b"DDS ";
 const DXGI_FORMAT_R16G16B16A16_FLOAT: u32 = 10;
@@ -67,9 +79,23 @@ pub fn decode_dds_hdr(bytes: &[u8]) -> MiaoResult<Option<HdrLinearImage>> {
         .get(148..148 + need_bytes)
         .ok_or_else(|| MiaoError::DecodeFailed("DDS DX10 RGBA16F 数据截断".into()))?;
 
+    let one_f16 = f16::from_f32(1.0).to_bits();
     let mut rgba16f = Vec::with_capacity(pixel_count * 4);
-    for chunk in src.chunks_exact(2) {
-        rgba16f.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+    for px in src.chunks_exact(8) {
+        for c in 0..3 {
+            let bits = u16::from_le_bytes([px[c * 2], px[c * 2 + 1]]);
+            let v = f16::from_bits(bits);
+            let safe = if v.is_finite() {
+                bits
+            } else {
+                f16::from_f32(sanitize_f32_for_f16(v.to_f32())).to_bits()
+            };
+            rgba16f.push(safe);
+        }
+        let a_bits = u16::from_le_bytes([px[6], px[7]]);
+        let a = f16::from_bits(a_bits);
+        let safe_a = if a.is_finite() { a_bits } else { one_f16 };
+        rgba16f.push(safe_a);
     }
     Ok(Some(HdrLinearImage {
         width,
@@ -93,10 +119,12 @@ pub fn decode_dds_srgb8(bytes: &[u8], hdr_op: ToneMapOperator) -> MiaoResult<Dec
         return Ok(img);
     }
     // 块压缩（DXT1/DXT3/DXT5/BC4/BC5/BC7 等）交由 image crate dds 解码器
-    let dec = image::codecs::dds::DdsDecoder::new(Cursor::new(bytes))
+    let mut dec = image::codecs::dds::DdsDecoder::new(Cursor::new(bytes))
         .map_err(|e| MiaoError::DecodeFailed(format!("DDS 头部解析失败: {e}")))?;
     let (w, h) = dec.dimensions();
     validate_decode_dims(w, h, "DDS")?;
+    dec.set_limits(dds_tga_decode_limits())
+        .map_err(|e| MiaoError::DecodeFailed(format!("DDS 解码限额超限: {e}")))?;
     let dyn_img = image::DynamicImage::from_decoder(dec)
         .map_err(|e| MiaoError::DecodeFailed(format!("DDS 像素解码失败: {e}")))?;
     let rgba = dyn_img.into_rgba8();
@@ -214,10 +242,12 @@ pub fn probe_tga_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 
 /// 解码 TGA（未压缩/RLE/调色板/灰度/Alpha）为 sRGB `RGBA8`。
 pub fn decode_tga_srgb8(bytes: &[u8]) -> MiaoResult<DecodedImage> {
-    let dec = image::codecs::tga::TgaDecoder::new(Cursor::new(bytes))
+    let mut dec = image::codecs::tga::TgaDecoder::new(Cursor::new(bytes))
         .map_err(|e| MiaoError::DecodeFailed(format!("TGA 头部解析失败: {e}")))?;
     let (w, h) = dec.dimensions();
     validate_decode_dims(w, h, "TGA")?;
+    dec.set_limits(dds_tga_decode_limits())
+        .map_err(|e| MiaoError::DecodeFailed(format!("TGA 解码限额超限: {e}")))?;
     let dyn_img = image::DynamicImage::from_decoder(dec)
         .map_err(|e| MiaoError::DecodeFailed(format!("TGA 像素解码失败: {e}")))?;
     let rgba = dyn_img.into_rgba8();
@@ -275,5 +305,37 @@ mod tests {
         let img = decode_tga_srgb8(&tga).unwrap();
         assert_eq!((img.width, img.height), (2, 2));
         assert_eq!(&img.rgba[0..4], &[50, 100, 200, 255]);
+    }
+
+    #[test]
+    fn decode_dds_hdr_sanitizes_nan_and_inf_half_floats() {
+        let mut dds = Vec::with_capacity(148 + 8);
+        dds.extend_from_slice(b"DDS ");
+        let mut hdr = [0u8; 124];
+        hdr[0..4].copy_from_slice(&124u32.to_le_bytes());
+        hdr[4..8].copy_from_slice(&0x1007u32.to_le_bytes());
+        hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
+        hdr[12..16].copy_from_slice(&1u32.to_le_bytes());
+        hdr[72..76].copy_from_slice(&32u32.to_le_bytes());
+        hdr[76..80].copy_from_slice(&0x4u32.to_le_bytes());
+        hdr[80..84].copy_from_slice(b"DX10");
+        dds.extend_from_slice(&hdr);
+        let mut dx10 = [0u8; 20];
+        dx10[0..4].copy_from_slice(&DXGI_FORMAT_R16G16B16A16_FLOAT.to_le_bytes());
+        dx10[4..8].copy_from_slice(&3u32.to_le_bytes());
+        dx10[12..16].copy_from_slice(&1u32.to_le_bytes());
+        dds.extend_from_slice(&dx10);
+        // R=NaN, G=+Inf, B=-Inf, A=NaN
+        dds.extend_from_slice(&f16::NAN.to_le_bytes());
+        dds.extend_from_slice(&f16::INFINITY.to_le_bytes());
+        dds.extend_from_slice(&f16::NEG_INFINITY.to_le_bytes());
+        dds.extend_from_slice(&f16::NAN.to_le_bytes());
+
+        let hdr_img = decode_dds_hdr(&dds).unwrap().unwrap();
+        for &bits in &hdr_img.rgba16f {
+            assert!(f16::from_bits(bits).is_finite(), "输出不得残留 NaN/Inf: bits=0x{bits:04X}");
+        }
+        assert_eq!(f16::from_bits(hdr_img.rgba16f[0]).to_f32(), 0.0);
+        assert_eq!(f16::from_bits(hdr_img.rgba16f[3]).to_f32(), 1.0);
     }
 }

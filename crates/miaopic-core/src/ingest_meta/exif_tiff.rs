@@ -323,8 +323,12 @@ pub fn parse_tiff_exif(raw: &[u8]) -> Option<ParsedTiffExif> {
     if !parsed.exif.date_time_original.is_empty()
         && !offset_time_orig.is_empty()
         && !parsed.exif.date_time_original.contains('+')
-        && !(parsed.exif.date_time_original.len() > 19
-            && parsed.exif.date_time_original[19..].contains('-'))
+        && !parsed
+            .exif
+            .date_time_original
+            .as_bytes()
+            .get(19..)
+            .is_some_and(|tail| tail.contains(&b'-'))
     {
         parsed.exif.date_time_original.push_str(offset_time_orig.trim());
     }
@@ -743,4 +747,44 @@ pub(crate) fn round_2(v: f64) -> f64 {
 
 pub(crate) fn round_6(v: f64) -> f64 {
     (v * 1_000_000.0).round() / 1_000_000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_multibyte_utf8_exif_datetime_never_panics() {
+        // 构造含多字节 UTF-8 DateTimeOriginal（前 18 字节 ASCII + 3 字节中文字符 '秒'，字节索引 19 落在 UTF-8 续字节上）
+        let dt_bytes = "2024-05-10 12:30:0秒\0".as_bytes();
+        assert!(!std::str::from_utf8(&dt_bytes[..dt_bytes.len() - 1])
+            .unwrap()
+            .is_char_boundary(19));
+        let off_bytes = b"+08:00\0";
+
+        let mut tiff = Vec::new();
+        // TIFF LE header -> IFD0 at 8
+        tiff.extend_from_slice(&[0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00]);
+        // IFD0: 2 entries (DateTimeOriginal 0x9003 + OffsetTimeOriginal 0x9011)
+        let data_start: u32 = 8 + 2 + 2 * 12 + 4;
+        let off_start: u32 = data_start + dt_bytes.len() as u32;
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        // Entry 1: 0x9003 ASCII
+        tiff.extend_from_slice(&0x9003u16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&(dt_bytes.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&data_start.to_le_bytes());
+        // Entry 2: 0x9011 ASCII
+        tiff.extend_from_slice(&0x9011u16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&(off_bytes.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&off_start.to_le_bytes());
+        // Next IFD = 0
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(dt_bytes);
+        tiff.extend_from_slice(off_bytes);
+
+        let parsed = parse_tiff_exif(&tiff).expect("多字节 UTF-8 EXIF 日期不应 panic");
+        assert!(parsed.exif.date_time_original.ends_with("+08:00"));
+    }
 }

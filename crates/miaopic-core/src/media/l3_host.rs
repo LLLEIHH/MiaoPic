@@ -11,6 +11,7 @@ use std::ffi::{c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
 use libloading::Library;
@@ -27,7 +28,7 @@ use serde::Serialize;
 use crate::error::{MiaoError, MiaoResult};
 
 use super::decode::{validate_decode_dims, MAX_DECODE_ALLOC_BYTES};
-use super::mem_budget::global_transcode_budget;
+use super::mem_budget::{active_decode_budget, global_budget, BudgetPool};
 
 const MAX_PLUGIN_ICC_BYTES: usize = 16 * 1024 * 1024;
 
@@ -486,6 +487,17 @@ unsafe extern "C" fn host_sink_write(ctx: *mut c_void, data: *const u8, len: usi
 impl LoadedL3Codec {
     /// 两步宿主托管解码：`probe` → 尺寸/字节预算校验 → 宿主分配 → `decode_into`。
     pub fn decode_bytes(&self, bytes: &[u8], ext: &str, max_edge: u32) -> MiaoResult<L3DecodedRaw> {
+        self.decode_bytes_cancellable(bytes, ext, max_edge, None)
+    }
+
+    /// 可取消版宿主托管解码：优先复用当前线程所在前台预算池（Preview / ThumbFg），绝不因后台转码池饱和而饥饿。
+    pub fn decode_bytes_cancellable(
+        &self,
+        bytes: &[u8],
+        ext: &str,
+        max_edge: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> MiaoResult<L3DecodedRaw> {
         if bytes.is_empty() {
             return Err(MiaoError::DecodeFailed("L3 解码输入为空".into()));
         }
@@ -520,7 +532,11 @@ impl LoadedL3Codec {
             )));
         }
 
-        let _budget = global_transcode_budget().acquire(probe.required_pixel_bytes);
+        let _budget = active_decode_budget(BudgetPool::Preview).acquire_cancellable(
+            probe.required_pixel_bytes,
+            cancel,
+            "L3 解码任务已取消",
+        )?;
         let mut pixel_buf = vec![0u8; probe.required_pixel_bytes];
         let mut icc_buf = vec![0u8; probe.required_icc_bytes];
         let mut written_icc: usize = 0;
@@ -575,6 +591,15 @@ impl LoadedL3Codec {
 
     /// 单次流式宿主托管编码（ABI v2）：插件仅编码一次并逐块写入宿主 `Vec<u8>`。
     pub fn encode_rgba8(&self, req: &L3EncodeRequest<'_>) -> MiaoResult<Vec<u8>> {
+        self.encode_rgba8_cancellable(req, None)
+    }
+
+    /// 可取消版流式宿主托管编码（ABI v2，归属 `BgTranscode` 预算池）。
+    pub fn encode_rgba8_cancellable(
+        &self,
+        req: &L3EncodeRequest<'_>,
+        cancel: Option<&AtomicBool>,
+    ) -> MiaoResult<Vec<u8>> {
         let Some(encode_fn) = self.encode_into_fn else {
             return Err(MiaoError::UnsupportedFormat(format!(
                 "L3 插件 {} 未导出编码接口",
@@ -605,7 +630,11 @@ impl LoadedL3Codec {
             icc_len: req.icc.map_or(0, |b| b.len()),
         };
 
-        let _budget = global_transcode_budget().acquire(expected_rgba.min(MAX_DECODE_ALLOC_BYTES));
+        let _budget = global_budget(BudgetPool::BgTranscode).acquire_cancellable(
+            expected_rgba.min(MAX_DECODE_ALLOC_BYTES),
+            cancel,
+            "L3 编码任务已取消",
+        )?;
         let sink_state = HostOutputSinkState::new(MAX_DECODE_ALLOC_BYTES);
         let sink = MiaoCodecOutputSink {
             ctx: ptr::from_ref(&sink_state).cast::<c_void>().cast_mut(),
@@ -629,6 +658,17 @@ impl LoadedL3Codec {
 
     /// 单次流式无损重打包（ABI v2，如 `libjxl` JPEG⇄JXL）。
     pub fn transcode_bytes(&self, src: &[u8], src_ext: &str, dst_ext: &str) -> MiaoResult<Vec<u8>> {
+        self.transcode_bytes_cancellable(src, src_ext, dst_ext, None)
+    }
+
+    /// 可取消版单次流式无损重打包（ABI v2，归属 `BgTranscode` 预算池）。
+    pub fn transcode_bytes_cancellable(
+        &self,
+        src: &[u8],
+        src_ext: &str,
+        dst_ext: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> MiaoResult<Vec<u8>> {
         let Some(transcode_fn) = self.transcode_into_fn else {
             return Err(MiaoError::UnsupportedFormat(format!(
                 "L3 插件 {} 未导出无损重打包接口",
@@ -643,7 +683,11 @@ impl LoadedL3Codec {
         let dst_c = CString::new(dst_ext.trim().trim_start_matches('.').to_ascii_lowercase())
             .map_err(|_| MiaoError::InvalidArgs("目标格式名非法".into()))?;
 
-        let _budget = global_transcode_budget().acquire(src.len().min(MAX_DECODE_ALLOC_BYTES));
+        let _budget = global_budget(BudgetPool::BgTranscode).acquire_cancellable(
+            src.len().min(MAX_DECODE_ALLOC_BYTES),
+            cancel,
+            "L3 无损转码任务已取消",
+        )?;
         let sink_state = HostOutputSinkState::new(MAX_DECODE_ALLOC_BYTES);
         let sink = MiaoCodecOutputSink {
             ctx: ptr::from_ref(&sink_state).cast::<c_void>().cast_mut(),

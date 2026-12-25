@@ -737,6 +737,8 @@ void MasonryViewportItem::releaseAllCards() {
     m_poolTrimTimer.stop();
     m_layoutTransitionArmed = false;
     m_layoutTransitionActive = false;
+    m_transitionInterruptedActive = false;
+    m_transitionDataEpoch = 0;
     m_transitionStartRects.clear();
     m_transitionEntries.clear();
     m_transitionFromBuffer.reset();

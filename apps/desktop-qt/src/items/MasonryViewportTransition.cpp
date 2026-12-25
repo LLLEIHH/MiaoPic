@@ -44,8 +44,10 @@ void MasonryViewportItem::beginLayoutTransition() {
         }
     }
 
+    const bool wasActive = m_layoutTransitionActive || m_transitionInterruptedActive;
     m_transitionStartRects = std::move(snapshot);
     m_transitionFromBuffer = m_buffer;
+    m_transitionDataEpoch = m_controller ? m_controller->dataEpoch() : 0;
     m_transitionStartScrollY = m_scrollY;
     m_transitionEndScrollY = m_scrollY;
     m_transitionScrollAnimating = false;
@@ -56,14 +58,21 @@ void MasonryViewportItem::beginLayoutTransition() {
         m_transitionAnchorIndex = -1;
         m_transitionAnchorOffset = 0.0;
     }
+    // 动画中途重入时先清空活跃标记并记录中断态，使后续若发生 no-op 重排，调用方能够立即进入
+    // finishLayoutTransition() 收尾还原几何与 cardTransitioning，杜绝 m_layoutTransitionArmed 残留卡死
+    m_transitionEntries.clear();
+    m_layoutTransitionActive = false;
+    m_transitionInterruptedActive = wasActive;
     m_layoutTransitionArmed = true;
 }
 
 void MasonryViewportItem::cancelLayoutTransition() {
-    const bool wasActive = m_layoutTransitionActive;
+    const bool wasActive = m_layoutTransitionActive || m_transitionInterruptedActive;
     m_layoutTransitionArmed = false;
     m_layoutTransitionActive = false;
+    m_transitionInterruptedActive = false;
     m_layoutTransitionProgress = 1.0;
+    m_transitionDataEpoch = 0;
     m_transitionScrollAnimating = false;
     m_transitionAnchorIndex = -1;
     m_transitionAnchorOffset = 0.0;
@@ -100,14 +109,18 @@ bool MasonryViewportItem::lookupTransitionStartRect(uint32_t itemIndex, QRectF* 
 
 void MasonryViewportItem::startTransitionFromNewLayout() {
     m_layoutTransitionArmed = false;
+    const uint64_t curDataEpoch = m_controller ? m_controller->dataEpoch() : 0;
     if (!m_buffer || !m_index || !m_transitionFromBuffer || !m_cardDelegate || height() <= 0.0 ||
-        m_buffer->totalCount() != m_transitionFromBuffer->totalCount()) {
+        m_buffer->totalCount() != m_transitionFromBuffer->totalCount() ||
+        curDataEpoch != m_transitionDataEpoch) {
         cancelLayoutTransition();
         clampScrollAndNotify();
         emit layoutMetricsChanged();
         syncVisibleCards(true);
         return;
     }
+
+    m_transitionInterruptedActive = false;
 
     const auto newCards = m_buffer->cards();
     const double newMaxScroll = maxScrollY();
@@ -136,7 +149,6 @@ void MasonryViewportItem::startTransitionFromNewLayout() {
     const double startVisBottom = startVisTop + height();
     const double endVisTop = m_transitionEndScrollY - m_topPadding;
     const double endVisBottom = endVisTop + height();
-    const uint64_t curDataEpoch = m_controller ? m_controller->dataEpoch() : 0;
     const double curFooterH = m_buffer->footerHeight();
     if (endVisBottom > 0.0) {
         m_index->queryVisible(newCards, std::max(0.0, endVisTop), endVisBottom, m_visibleScratch);
@@ -227,8 +239,11 @@ void MasonryViewportItem::applyTransitionGeometry(double t) {
 }
 
 void MasonryViewportItem::finishLayoutTransition() {
+    const bool hadTransition = m_layoutTransitionActive || m_transitionInterruptedActive;
     m_layoutTransitionArmed = false;
-    if (!m_layoutTransitionActive) {
+    m_transitionInterruptedActive = false;
+    if (!hadTransition) {
+        m_transitionDataEpoch = 0;
         m_transitionStartRects.clear();
         m_transitionEntries.clear();
         m_transitionFromBuffer.reset();
@@ -247,6 +262,7 @@ void MasonryViewportItem::finishLayoutTransition() {
 
     m_layoutTransitionActive = false;
     m_layoutTransitionProgress = 1.0;
+    m_transitionDataEpoch = 0;
     m_transitionScrollAnimating = false;
     m_transitionAnchorIndex = -1;
     m_transitionAnchorOffset = 0.0;
@@ -263,7 +279,9 @@ void MasonryViewportItem::finishLayoutTransition() {
         }
     }
 
-    syncVisibleCards(false);
+    const uint64_t curDataEpoch = m_controller ? m_controller->dataEpoch() : 0;
+    const bool needDataRefresh = (curDataEpoch != 0 && curDataEpoch != m_syncedDataEpoch);
+    syncVisibleCards(needDataRefresh);
     broadcastActiveCardProp(CardProp::Transitioning, false);
     if (!m_scrolling && !m_lodSettled) {
         m_lodSettled = true;

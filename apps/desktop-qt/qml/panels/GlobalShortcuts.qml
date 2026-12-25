@@ -96,7 +96,7 @@ Item {
     }
     Shortcut {
         sequence: ShortcutRegistry.seqOpenLightbox
-        enabled: scRoot.baseOk && scRoot.pageIndex === 0
+        enabled: scRoot.baseOk && (scRoot.pageIndex === 0 || scRoot.lightboxOpen)
         onActivated: scRoot.lightboxOpen ? scRoot.closeLightboxRequested() : scRoot.openLightboxRequested()
     }
     Shortcut {
@@ -112,7 +112,7 @@ Item {
             } else {
                 const ctxFid = LibraryController.activeSection === "folder" ? LibraryController.activeFolderId : ""
                 OrganizeController.requestRemoveAssets(ids, "trash", ctxFid)
-                scRoot.clearGallerySelection()
+                if (LibraryController.libraryMode !== "indexed") scRoot.clearGallerySelection()
             }
         }
     }
@@ -182,9 +182,9 @@ Item {
         enabled: scRoot.baseOk && !scRoot.boardOk
         onActivated: scRoot.lightboxOpen ? scRoot.lightboxCall("setActualSize") : scRoot.quickRating(1)
     }
-    Shortcut { sequence: ShortcutRegistry.seqRate2; enabled: scRoot.baseOk && scRoot.pageIndex === 0; onActivated: scRoot.quickRating(2) }
-    Shortcut { sequence: ShortcutRegistry.seqRate3; enabled: scRoot.baseOk && scRoot.pageIndex === 0; onActivated: scRoot.quickRating(3) }
-    Shortcut { sequence: ShortcutRegistry.seqRate4; enabled: scRoot.baseOk && scRoot.pageIndex === 0; onActivated: scRoot.quickRating(4) }
-    Shortcut { sequence: ShortcutRegistry.seqRate5; enabled: scRoot.baseOk && scRoot.pageIndex === 0; onActivated: scRoot.quickRating(5) }
+    Shortcut { sequence: ShortcutRegistry.seqRate2; enabled: scRoot.baseOk && (scRoot.pageIndex === 0 || scRoot.lightboxOpen); onActivated: scRoot.quickRating(2) }
+    Shortcut { sequence: ShortcutRegistry.seqRate3; enabled: scRoot.baseOk && (scRoot.pageIndex === 0 || scRoot.lightboxOpen); onActivated: scRoot.quickRating(3) }
+    Shortcut { sequence: ShortcutRegistry.seqRate4; enabled: scRoot.baseOk && (scRoot.pageIndex === 0 || scRoot.lightboxOpen); onActivated: scRoot.quickRating(4) }
+    Shortcut { sequence: ShortcutRegistry.seqRate5; enabled: scRoot.baseOk && (scRoot.pageIndex === 0 || scRoot.lightboxOpen); onActivated: scRoot.quickRating(5) }
     Shortcut { sequence: ShortcutRegistry.seqEscape; enabled: !AppShellController.shortcutRecording; onActivated: scRoot.escapePressed() }
 }

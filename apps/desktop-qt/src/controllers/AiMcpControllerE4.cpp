@@ -443,7 +443,8 @@ void AiMcpController::scanWatchInboxNow(const QString& ruleId) {
 void AiMcpController::rotateIngestToken() {
     if (!m_engine || !m_engine->engineHandle().isValid()) return;
     const QByteArray dirUtf8 = m_configDir.toUtf8();
-    dispatchForLibrary(
+    // 浏览器采集令牌属于全局配置（m_configDir），不应受素材库切换/关闭门控丢弃回调
+    FfiAsync::dispatch(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e4_rotate_ingest_token_async,
         [this](const FfiCallResult& res) {
             if (!res.isOk()) {

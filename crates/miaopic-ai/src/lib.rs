@@ -18,7 +18,7 @@ pub mod secrets;
 pub mod vision;
 pub mod vram_guard;
 
-pub use agent::{run_chat_turn, AgentTurnResult, ToolTraceItem};
+pub use agent::{run_chat_turn, run_chat_turn_cancellable, AgentTurnResult, ToolTraceItem};
 pub use client::{test_provider_connection, test_provider_direct, ProviderTestResult};
 pub use comfyui::{inject_workflow_bindings, submit_and_fetch_images, upload_image_multipart};
 pub use config::{

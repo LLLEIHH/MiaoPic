@@ -174,91 +174,108 @@ pub fn update_assets_metadata(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<
         })?;
     }
 
+    type UpdateMetaTxResult = (String, usize, Vec<String>, Vec<String>, usize);
     let (batch_id, updated, touched_ids, blocked_tag_names, suggested_queued) = pool::with_rw(db_path, |db| {
-        let guard = TaxonomyGuard::load(db.conn())?;
-        let filtered = guard.filter_tags(&p.add_tags);
-        let blocked_names: Vec<String> = filtered.blocked.iter().map(|b| b.name.clone()).collect();
+        db.conn().execute_batch("SAVEPOINT sp_update_assets_meta;")?;
+        let tx_res: MiaoResult<UpdateMetaTxResult> = (|| {
+            let guard = TaxonomyGuard::load(db.conn())?;
+            let filtered = guard.filter_tags(&p.add_tags);
+            let blocked_names: Vec<String> = filtered.blocked.iter().map(|b| b.name.clone()).collect();
 
-        let mut ops = Vec::new();
-        let mut touched = Vec::new();
-        let mut updated_total = 0usize;
-        let mut queued_total = 0usize;
+            let mut ops = Vec::new();
+            let mut touched = Vec::new();
+            let mut updated_total = 0usize;
+            let mut queued_total = 0usize;
 
-        for aid in &p.asset_ids {
-            let Some(before) = asset_detail::asset_detail(db.conn(), aid)? else {
-                continue;
-            };
-            if !filtered.blocked.is_empty() {
-                queued_total += proposals::record_suggested_tags(db.conn(), aid, &filtered.blocked)?;
-            }
-
-            let before_tags: Vec<String> = before.tags.iter().map(|t| t.name.clone()).collect();
-            let before_snap = json!({
-                "rating": before.rating,
-                "note": before.note,
-                "sourceUrl": before.source_url,
-                "tags": before_tags,
-            });
-
-            let computed_note = p.note.as_ref().map(|incoming| {
-                if p.note_mode.eq_ignore_ascii_case("replace") || before.note.trim().is_empty() {
-                    incoming.clone()
-                } else {
-                    format!("{}\n{}", before.note.trim_end(), incoming)
+            for aid in &p.asset_ids {
+                let Some(before) = asset_detail::asset_detail(db.conn(), aid)? else {
+                    continue;
+                };
+                if !filtered.blocked.is_empty() {
+                    queued_total += proposals::record_suggested_tags(db.conn(), aid, &filtered.blocked)?;
                 }
-            });
 
-            let patch = AssetMetaPatch {
-                rating: p.rating,
-                note: computed_note,
-                source_url: p.source_url.clone(),
-                add_tags: filtered.allowed.clone(),
-                remove_tags: p.remove_tags.clone(),
-            };
-            if patch.is_empty() {
-                continue;
-            }
-            updated_total += asset_detail::update_meta(db.conn_mut(), std::slice::from_ref(aid), &patch)?;
-            let after = asset_detail::asset_detail(db.conn(), aid)?;
-            let after_snap = after
-                .as_ref()
-                .map(|a| {
-                    json!({
-                        "rating": a.rating,
-                        "note": a.note,
-                        "sourceUrl": a.source_url,
-                        "tags": a.tags.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
+                let before_tags: Vec<String> = before.tags.iter().map(|t| t.name.clone()).collect();
+                let before_snap = json!({
+                    "rating": before.rating,
+                    "note": before.note,
+                    "sourceUrl": before.source_url,
+                    "tags": before_tags,
+                });
+
+                let computed_note = p.note.as_ref().map(|incoming| {
+                    if p.note_mode.eq_ignore_ascii_case("replace") || before.note.trim().is_empty() {
+                        incoming.clone()
+                    } else {
+                        format!("{}\n{}", before.note.trim_end(), incoming)
+                    }
+                });
+
+                let patch = AssetMetaPatch {
+                    rating: p.rating,
+                    note: computed_note,
+                    source_url: p.source_url.clone(),
+                    add_tags: filtered.allowed.clone(),
+                    remove_tags: p.remove_tags.clone(),
+                };
+                if patch.is_empty() {
+                    continue;
+                }
+                updated_total += asset_detail::update_meta(db.conn_mut(), std::slice::from_ref(aid), &patch)?;
+                let after = asset_detail::asset_detail(db.conn(), aid)?;
+                let after_snap = after
+                    .as_ref()
+                    .map(|a| {
+                        json!({
+                            "rating": a.rating,
+                            "note": a.note,
+                            "sourceUrl": a.source_url,
+                            "tags": a.tags.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
+                        })
                     })
-                })
-                .unwrap_or(Value::Null);
+                    .unwrap_or(Value::Null);
 
-            ops.push(NewActionOp {
-                op_type: "asset_meta_patch".into(),
-                target_id: aid.clone(),
-                before_json: before_snap,
-                after_json: after_snap,
-            });
-            touched.push(aid.clone());
+                ops.push(NewActionOp {
+                    op_type: "asset_meta_patch".into(),
+                    target_id: aid.clone(),
+                    before_json: before_snap,
+                    after_json: after_snap,
+                });
+                touched.push(aid.clone());
+            }
+
+            let summary = p
+                .reason
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("更新 {} 项素材元数据", touched.len()));
+            let batch_id = if ops.is_empty() {
+                String::new()
+            } else {
+                ai_audit::record_batch(
+                    db.conn(),
+                    ctx.source,
+                    ctx.client_name,
+                    &summary,
+                    touched.len(),
+                    &ops,
+                )?
+            };
+            Ok((batch_id, updated_total, touched, blocked_names, queued_total))
+        })();
+
+        match tx_res {
+            Ok(out) => {
+                db.conn().execute_batch("RELEASE SAVEPOINT sp_update_assets_meta;")?;
+                Ok(out)
+            }
+            Err(e) => {
+                let _ = db.conn().execute_batch(
+                    "ROLLBACK TO SAVEPOINT sp_update_assets_meta; RELEASE SAVEPOINT sp_update_assets_meta;",
+                );
+                Err(e)
+            }
         }
-
-        let summary = p
-            .reason
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("更新 {} 项素材元数据", touched.len()));
-        let batch_id = if ops.is_empty() {
-            String::new()
-        } else {
-            ai_audit::record_batch(
-                db.conn(),
-                ctx.source,
-                ctx.client_name,
-                &summary,
-                touched.len(),
-                &ops,
-            )?
-        };
-        Ok((batch_id, updated_total, touched, blocked_names, queued_total))
     })?;
 
     Ok(ToolOutput::with_mutation(
@@ -804,6 +821,23 @@ pub fn mutate_board_nodes(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<Tool
         if p.delete_ids.is_empty() { "medium" } else { "high" },
         vec![p.board_id.clone()],
     )?;
+    if !ctx.permissions.is_strict_diff()
+        && total_ops > ctx.permissions.max_batch_items_without_confirm
+    {
+        ctx.require_confirmation(ConfirmRequest {
+            title: "批量编排白板节点".into(),
+            summary: format!(
+                "即将对白板 {} 执行 {} 项节点变更（更新/新增 {}、删除 {}）",
+                p.board_id,
+                total_ops,
+                p.upserts.len(),
+                p.delete_ids.len()
+            ),
+            affected_count: total_ops,
+            risk_level: if p.delete_ids.is_empty() { "medium" } else { "high" }.into(),
+            preview_items: vec![p.board_id.clone()],
+        })?;
+    }
 
     let (batch_id, created_ids, updated_count, removed_count) = pool::with_rw(db_path, |db| {
         let (_meta, before_nodes) = board::load_board(db.conn(), &p.board_id)?;
@@ -1081,11 +1115,64 @@ pub fn undo_action_batch(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolO
         let mut assets_touched = Vec::new();
         let mut undone = 0usize;
 
-        // 单一 SAVEPOINT 事务 + 按操作逆序回滚（seq DESC），防止半途失败破坏一致性或多次编辑同一目标顺序错乱
+        // 阶段 1（SQLite SAVEPOINT 之外）：执行涉及磁盘的物理重命名回滚并记录补偿表；
+        // 避免磁盘重命名与 SQLite SAVEPOINT 回滚产生 DB/磁盘状态脱节，且绝不吞错将失败批次标为 undone。
+        let mut applied_renames: Vec<(String, String)> = Vec::new();
+        for op in ops.iter().rev().filter(|o| o.op_type == "asset_rename") {
+            let Some(old_name) = op
+                .before_json
+                .get("fileName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let current_name = asset_detail::asset_detail(db.conn(), &op.target_id)?
+                .map(|d| d.file_name)
+                .unwrap_or_default();
+            let rep = asset_ctx::rename_assets(
+                db.conn(),
+                std::slice::from_ref(&op.target_id),
+                false,
+                old_name,
+                "",
+                1,
+            );
+            let failed_msg = match rep {
+                Ok(r) if r.renamed > 0 && r.errors.is_empty() => {
+                    if !current_name.is_empty() {
+                        applied_renames.push((op.target_id.clone(), current_name));
+                    }
+                    scope_set.insert("assets".to_string());
+                    assets_touched.push(op.target_id.clone());
+                    undone += 1;
+                    None
+                }
+                Ok(r) => Some(if r.errors.is_empty() {
+                    "目标素材不存在或未发生重命名".to_string()
+                } else {
+                    r.errors.join("; ")
+                }),
+                Err(e) => Some(e.to_string()),
+            };
+            if let Some(msg) = failed_msg {
+                for (done_id, prev_name) in applied_renames.into_iter().rev() {
+                    let _ = asset_ctx::rename_assets(db.conn(), &[done_id], false, &prev_name, "", 1);
+                }
+                return Err(MiaoError::IoPermission(format!(
+                    "撤销素材 {} 物理重命名失败（已补偿还原先前重命名）: {msg}",
+                    op.target_id
+                )));
+            }
+        }
+
+        // 阶段 2：纯 SQLite 回滚放入单一 SAVEPOINT（按操作逆序 seq DESC），失败时连同阶段 1 物理重命名一并补偿回滚
         db.conn().execute_batch("SAVEPOINT undo_action_batch;")?;
         let run_res: MiaoResult<()> = (|| {
             for op in ops.iter().rev() {
             match op.op_type.as_str() {
+                "asset_rename" => {}
                 "asset_meta_patch" => {
                     let rating = op.before_json.get("rating").and_then(Value::as_i64);
                     let note = op.before_json.get("note").and_then(Value::as_str).map(str::to_string);
@@ -1224,26 +1311,50 @@ pub fn undo_action_batch(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolO
                     board_touched = Some(op.target_id.clone());
                     undone += 1;
                 }
-                "asset_rename" => {
-                    if let Some(old_name) = op.before_json.get("fileName").and_then(Value::as_str) {
-                        if !old_name.trim().is_empty() {
-                            let _ = asset_ctx::rename_assets(
-                                db.conn(),
-                                std::slice::from_ref(&op.target_id),
-                                false,
-                                old_name,
-                                "",
-                                1,
-                            );
-                        }
+                "stack_create" => {
+                    stacks::dissolve_stack(db.conn(), &op.target_id)?;
+                    scope_set.insert("assets".to_string());
+                    undone += 1;
+                }
+                "stack_add" => {
+                    let added_ids: Vec<String> = op
+                        .after_json
+                        .get("assetIds")
+                        .and_then(Value::as_array)
+                        .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                        .unwrap_or_default();
+                    if !added_ids.is_empty() {
+                        stacks::remove_assets_from_stacks(db.conn(), &added_ids)?;
+                        assets_touched.extend(added_ids);
                     }
+                    scope_set.insert("assets".to_string());
+                    undone += 1;
+                }
+                "stack_cover_update" => {
+                    if let Some(prev_cover) =
+                        op.before_json.get("coverAssetId").and_then(Value::as_str).filter(|s| !s.is_empty())
+                    {
+                        let _ = stacks::set_stack_cover(db.conn(), &op.target_id, prev_cover)?;
+                    }
+                    scope_set.insert("assets".to_string());
+                    undone += 1;
+                }
+                "provenance_update" => {
+                    let prev_str = op
+                        .before_json
+                        .get("provenanceType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    let prev_prov = crate::db::ai_meta::ProvenanceType::parse(prev_str)
+                        .unwrap_or(crate::db::ai_meta::ProvenanceType::Unknown);
+                    crate::db::ai_meta::set_provenance_type(db.conn(), &op.target_id, prev_prov)?;
                     scope_set.insert("assets".to_string());
                     assets_touched.push(op.target_id.clone());
                     undone += 1;
                 }
-                "stack_create" => {
-                    let _ = stacks::dissolve_stack(db.conn(), &op.target_id);
-                    scope_set.insert("assets".to_string());
+                "reference_pack_create" => {
+                    crate::db::reference_packs::delete_pack(db.conn(), &op.target_id)?;
+                    scope_set.insert("reference_packs".to_string());
                     undone += 1;
                 }
                 _ => {}
@@ -1260,6 +1371,9 @@ pub fn undo_action_batch(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolO
                 let _ = db
                     .conn()
                     .execute_batch("ROLLBACK TO SAVEPOINT undo_action_batch; RELEASE SAVEPOINT undo_action_batch;");
+                for (done_id, prev_name) in applied_renames.into_iter().rev() {
+                    let _ = asset_ctx::rename_assets(db.conn(), &[done_id], false, &prev_name, "", 1);
+                }
                 return Err(e);
             }
         }
@@ -1384,9 +1498,9 @@ pub fn manage_asset_stack(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<Tool
         p.asset_ids.iter().take(5).cloned().collect(),
     )?;
 
-    let (result_json, affected_ids) = pool::with_rw(db_path, |db| {
+    let (batch_id, result_json, affected_ids) = pool::with_rw(db_path, |db| {
         let conn = db.conn();
-        match p.action.trim().to_ascii_lowercase().as_str() {
+        let (mut res_val, affected, op, summary) = match p.action.trim().to_ascii_lowercase().as_str() {
             "create" => {
                 let kind = crate::db::stacks::StackKind::parse(p.kind.as_deref().unwrap_or("manual"))?;
                 let info = crate::db::stacks::create_stack(
@@ -1396,40 +1510,114 @@ pub fn manage_asset_stack(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<Tool
                     &p.asset_ids,
                     p.cover_asset_id.as_deref(),
                 )?;
-                Ok((json!({ "stack": info }), p.asset_ids.clone()))
+                let op = NewActionOp {
+                    op_type: "stack_create".into(),
+                    target_id: info.id.clone(),
+                    before_json: Value::Null,
+                    after_json: json!({ "assetIds": p.asset_ids, "title": info.title }),
+                };
+                (
+                    json!({ "stack": info }),
+                    p.asset_ids.clone(),
+                    op,
+                    format!("创建素材叠放分组（{} 项素材）", p.asset_ids.len()),
+                )
             }
             "add" => {
                 let sid = p.stack_id.as_deref().filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| MiaoError::InvalidArgs("add 操作缺少 stackId".into()))?;
                 let info = crate::db::stacks::add_assets_to_stack(conn, sid, &p.asset_ids)?;
-                Ok((json!({ "stack": info }), p.asset_ids.clone()))
+                let op = NewActionOp {
+                    op_type: "stack_add".into(),
+                    target_id: sid.to_string(),
+                    before_json: Value::Null,
+                    after_json: json!({ "assetIds": p.asset_ids }),
+                };
+                (
+                    json!({ "stack": info }),
+                    p.asset_ids.clone(),
+                    op,
+                    format!("向叠放分组 {} 添加 {} 项素材", sid, p.asset_ids.len()),
+                )
             }
             "remove" => {
                 let removed = crate::db::stacks::remove_assets_from_stacks(conn, &p.asset_ids)?;
-                Ok((json!({ "removed": removed }), p.asset_ids.clone()))
+                let op = NewActionOp {
+                    op_type: "stack_remove".into(),
+                    target_id: p.stack_id.clone().unwrap_or_else(|| "batch".into()),
+                    before_json: json!({ "assetIds": p.asset_ids }),
+                    after_json: json!({ "removed": removed }),
+                };
+                (
+                    json!({ "removed": removed }),
+                    p.asset_ids.clone(),
+                    op,
+                    format!("从叠放分组移除 {} 项素材", removed),
+                )
             }
             "dissolve" => {
                 let sid = p.stack_id.as_deref().filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| MiaoError::InvalidArgs("dissolve 操作缺少 stackId".into()))?;
                 let dissolved = crate::db::stacks::dissolve_stack(conn, sid)?;
-                Ok((json!({ "dissolved": dissolved }), Vec::new()))
+                let op = NewActionOp {
+                    op_type: "stack_dissolve".into(),
+                    target_id: sid.to_string(),
+                    before_json: json!({ "stackId": sid }),
+                    after_json: json!({ "dissolved": dissolved }),
+                };
+                (
+                    json!({ "dissolved": dissolved }),
+                    Vec::new(),
+                    op,
+                    format!("解散叠放分组 {sid}"),
+                )
             }
             "set_cover" | "setcover" => {
                 let sid = p.stack_id.as_deref().filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| MiaoError::InvalidArgs("set_cover 操作缺少 stackId".into()))?;
                 let cid = p.cover_asset_id.as_deref().filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| MiaoError::InvalidArgs("set_cover 操作缺少 coverAssetId".into()))?;
+                let prev_cover: Option<String> = conn
+                    .query_row(
+                        "SELECT cover_asset_id FROM asset_stacks WHERE id = ?1",
+                        [sid],
+                        |r| r.get(0),
+                    )
+                    .ok();
                 let info = crate::db::stacks::set_stack_cover(conn, sid, cid)?;
-                Ok((json!({ "stack": info }), vec![cid.to_string()]))
+                let op = NewActionOp {
+                    op_type: "stack_cover_update".into(),
+                    target_id: sid.to_string(),
+                    before_json: json!({ "coverAssetId": prev_cover }),
+                    after_json: json!({ "coverAssetId": cid }),
+                };
+                (
+                    json!({ "stack": info }),
+                    vec![cid.to_string()],
+                    op,
+                    format!("设置叠放分组 {sid} 封面"),
+                )
             }
-            other => Err(MiaoError::InvalidArgs(format!("未知叠放操作: {other}"))),
+            other => return Err(MiaoError::InvalidArgs(format!("未知叠放操作: {other}"))),
+        };
+        let bid = ai_audit::record_batch(
+            conn,
+            ctx.source,
+            ctx.client_name,
+            &summary,
+            affected.len().max(1),
+            &[op],
+        )?;
+        if let Some(obj) = res_val.as_object_mut() {
+            obj.insert("batchId".into(), Value::String(bid.clone()));
         }
+        Ok((bid, res_val, affected))
     })?;
 
     Ok(ToolOutput::with_mutation(
         result_json,
         MutationNotice {
-            batch_id: String::new(),
+            batch_id,
             scopes: vec!["assets".into()],
             board_id: None,
             asset_ids: affected_ids,
@@ -1459,13 +1647,30 @@ pub fn set_asset_provenance(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<To
         "medium",
         vec![p.asset_id.clone()],
     )?;
-    pool::with_rw(db_path, |db| {
-        crate::db::ai_meta::set_provenance_type(db.conn(), &p.asset_id, prov)
+    let batch_id = pool::with_rw(db_path, |db| {
+        let prev = crate::db::ai_meta::get_ai_metadata(db.conn(), &p.asset_id)?
+            .map(|m| m.provenance_type)
+            .unwrap_or(crate::db::ai_meta::ProvenanceType::Unknown);
+        crate::db::ai_meta::set_provenance_type(db.conn(), &p.asset_id, prov)?;
+        let op = NewActionOp {
+            op_type: "provenance_update".into(),
+            target_id: p.asset_id.clone(),
+            before_json: json!({ "provenanceType": prev.as_str() }),
+            after_json: json!({ "provenanceType": prov.as_str() }),
+        };
+        ai_audit::record_batch(
+            db.conn(),
+            ctx.source,
+            ctx.client_name,
+            &format!("修改素材 {} 溯源标记为 {}", p.asset_id, prov.as_str()),
+            1,
+            &[op],
+        )
     })?;
     Ok(ToolOutput::with_mutation(
-        json!({ "assetId": p.asset_id, "provenanceType": prov.as_str() }),
+        json!({ "batchId": batch_id, "assetId": p.asset_id, "provenanceType": prov.as_str() }),
         MutationNotice {
-            batch_id: String::new(),
+            batch_id,
             scopes: vec!["assets".into()],
             board_id: None,
             asset_ids: vec![p.asset_id],
@@ -1537,33 +1742,258 @@ pub fn create_reference_pack(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<T
         vec![input.name.clone()],
     )?;
 
-    let detail = pool::with_rw(db_path, |db| {
-        if input.items.is_empty() {
-            if let Some(bid) = input
-                .source_board_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let custom = (!input.name.trim().is_empty()).then_some(input.name.as_str());
-                return crate::db::reference_packs::create_or_sync_from_board_frame(
-                    db.conn(),
-                    bid,
-                    input.source_frame_id.as_deref(),
-                    custom,
-                );
-            }
-        }
-        crate::db::reference_packs::create_pack(db.conn(), &input)
+    let (batch_id, detail) = pool::with_rw(db_path, |db| {
+        let source_bid = input
+            .source_board_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let detail = if let (true, Some(bid)) = (input.items.is_empty(), source_bid) {
+            let custom = (!input.name.trim().is_empty()).then_some(input.name.as_str());
+            crate::db::reference_packs::create_or_sync_from_board_frame(
+                db.conn(),
+                bid,
+                input.source_frame_id.as_deref(),
+                custom,
+            )?
+        } else {
+            crate::db::reference_packs::create_pack(db.conn(), &input)?
+        };
+        let op = NewActionOp {
+            op_type: "reference_pack_create".into(),
+            target_id: detail.pack.id.clone(),
+            before_json: Value::Null,
+            after_json: json!({ "name": detail.pack.name, "itemCount": detail.items.len() }),
+        };
+        let bid = ai_audit::record_batch(
+            db.conn(),
+            ctx.source,
+            ctx.client_name,
+            &format!("创建参考包「{}」（{} 项素材）", detail.pack.name, detail.items.len()),
+            detail.items.len().max(1),
+            &[op],
+        )?;
+        Ok((bid, detail))
     })?;
 
+    let mut payload = serde_json::to_value(&detail).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("batchId".into(), Value::String(batch_id.clone()));
+    }
     Ok(ToolOutput::with_mutation(
-        serde_json::to_value(&detail).unwrap_or_else(|_| json!({})),
+        payload,
         MutationNotice {
-            batch_id: String::new(),
+            batch_id,
             scopes: vec!["reference_packs".into()],
             board_id: detail.pack.source_board_id.clone(),
             asset_ids: detail.items.iter().map(|i| i.asset_id.clone()).collect(),
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_tools::{PermissionConfig, UiContextSnapshot};
+    use crate::db::{LibrarySession, OpenOptions};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tempfile::TempDir;
+
+    fn setup_test_library() -> (TempDir, std::path::PathBuf) {
+        let tmp = TempDir::new().unwrap();
+        let lib_dir = tmp.path().join("lib");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        let session = LibrarySession::open(OpenOptions::new(&lib_dir)).unwrap();
+        let db_path = session.db_path().to_path_buf();
+        let conn = session.db().conn();
+        conn.execute(
+            "INSERT INTO library_roots (id, name, root_path, mode, is_offline, created_at, updated_at)
+             VALUES ('r1', '主库', ?1, 'managed', 0, 1, 1)",
+            [lib_dir.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        for (aid, name) in [("a1", "one.png"), ("a2", "two.png")] {
+            conn.execute(
+                "INSERT INTO assets (id, root_id, file_name, rel_path, ext, file_size, file_hash, natural_width, natural_height, aspect_ratio, hdr_type, mtime_ms, imported_at, updated_at)
+                 VALUES (?1, 'r1', ?2, ?2, 'png', 100, ?1, 64, 64, 1.0, 'none', 1, 1, 1)",
+                rusqlite::params![aid, name],
+            )
+            .unwrap();
+        }
+        session.close().unwrap();
+        (tmp, db_path)
+    }
+
+    #[test]
+    fn mutate_board_nodes_enforces_batch_threshold_in_trust_mode() {
+        let (_tmp, db_path) = setup_test_library();
+        let board_id = pool::with_rw(&db_path, |db| {
+            Ok(board::create_board(db.conn(), "TestBoard", None, None)?.id)
+        })
+        .unwrap();
+
+        let confirm_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&confirm_hits);
+        let perms = PermissionConfig {
+            approval_mode: "trust".into(),
+            max_batch_items_without_confirm: 1,
+            ..PermissionConfig::default()
+        };
+        let ui = UiContextSnapshot {
+            desktop_online: true,
+            ..UiContextSnapshot::default()
+        };
+        let ctx = ToolContext {
+            db_path: Some(&db_path),
+            read_only: false,
+            source: ActionSource::Sidebar,
+            client_name: "Test",
+            permissions: &perms,
+            ui_context: &ui,
+            confirm_hook: Some(Arc::new(move |_| {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(false) // 用户拒绝批量编排
+            })),
+            write_guard: None,
+        };
+
+        let res = mutate_board_nodes(
+            &ctx,
+            json!({
+                "boardId": board_id,
+                "upserts": [
+                    { "nodeType": "text", "x": 0.0, "y": 0.0, "width": 100.0, "height": 50.0 },
+                    { "nodeType": "text", "x": 120.0, "y": 0.0, "width": 100.0, "height": 50.0 }
+                ]
+            }),
+        );
+        assert!(res.is_err(), "trust 模式下超阈值批量编排被用户拒绝时必须中止");
+        assert_eq!(confirm_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn stack_provenance_and_ref_pack_record_audit_batches_and_undo_cleanly() {
+        let (_tmp, db_path) = setup_test_library();
+        let perms = PermissionConfig {
+            approval_mode: "trust".into(),
+            ..PermissionConfig::default()
+        };
+        let ui = UiContextSnapshot {
+            desktop_online: true,
+            ..UiContextSnapshot::default()
+        };
+        let ctx = ToolContext {
+            db_path: Some(&db_path),
+            read_only: false,
+            source: ActionSource::Sidebar,
+            client_name: "Test",
+            permissions: &perms,
+            ui_context: &ui,
+            confirm_hook: None,
+            write_guard: None,
+        };
+
+        // 1. 溯源标记 -> 记录 batch_id -> 撤销恢复为 unknown
+        let prov_out = set_asset_provenance(
+            &ctx,
+            json!({ "assetId": "a1", "provenanceType": "ai_generated" }),
+        )
+        .unwrap();
+        let prov_bid = prov_out.mutation.as_ref().unwrap().batch_id.clone();
+        assert!(!prov_bid.is_empty());
+        undo_action_batch(&ctx, json!({ "batchId": prov_bid })).unwrap();
+        let restored = pool::with_ro(&db_path, |db| {
+            crate::db::ai_meta::get_ai_metadata(db.conn(), "a1")
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(restored.provenance_type, crate::db::ai_meta::ProvenanceType::Unknown);
+
+        // 2. 创建叠放 -> 记录 batch_id -> 撤销解散
+        let stack_out = manage_asset_stack(
+            &ctx,
+            json!({ "action": "create", "title": "组1", "assetIds": ["a1", "a2"] }),
+        )
+        .unwrap();
+        let stack_bid = stack_out.mutation.as_ref().unwrap().batch_id.clone();
+        assert!(!stack_bid.is_empty());
+        undo_action_batch(&ctx, json!({ "batchId": stack_bid })).unwrap();
+        let stack_count: i64 = pool::with_ro(&db_path, |db| {
+            Ok(db.conn().query_row("SELECT COUNT(*) FROM asset_stacks", [], |r| r.get(0))?)
+        })
+        .unwrap();
+        assert_eq!(stack_count, 0);
+
+        // 3. 创建参考包 -> 记录 batch_id -> 撤销删除
+        let pack_out = create_reference_pack(
+            &ctx,
+            json!({
+                "name": "测试参考包",
+                "items": [{ "assetId": "a1", "role": "style" }]
+            }),
+        )
+        .unwrap();
+        let pack_bid = pack_out.mutation.as_ref().unwrap().batch_id.clone();
+        assert!(!pack_bid.is_empty());
+        undo_action_batch(&ctx, json!({ "batchId": pack_bid })).unwrap();
+        let pack_count: i64 = pool::with_ro(&db_path, |db| {
+            Ok(db.conn().query_row("SELECT COUNT(*) FROM reference_packs", [], |r| r.get(0))?)
+        })
+        .unwrap();
+        assert_eq!(pack_count, 0);
+    }
+
+    #[test]
+    fn undo_action_batch_does_not_mark_undone_when_disk_rename_fails() {
+        let (tmp, db_path) = setup_test_library();
+        let lib_dir = tmp.path().join("lib");
+        // 同时创建源文件 one.png 与已占用的目标冲突文件 orig.png，触发真实物理重命名失败
+        std::fs::write(lib_dir.join("one.png"), b"source-bytes").unwrap();
+        std::fs::write(lib_dir.join("orig.png"), b"collision-bytes").unwrap();
+        let bid = pool::with_rw(&db_path, |db| {
+            ai_audit::record_batch(
+                db.conn(),
+                ActionSource::Sidebar,
+                "Test",
+                "重命名测试",
+                1,
+                &[NewActionOp {
+                    op_type: "asset_rename".into(),
+                    target_id: "a1".into(),
+                    before_json: json!({ "fileName": "orig.png" }),
+                    after_json: json!({ "fileName": "one.png" }),
+                }],
+            )
+        })
+        .unwrap();
+
+        let perms = PermissionConfig {
+            approval_mode: "trust".into(),
+            ..PermissionConfig::default()
+        };
+        let ui = UiContextSnapshot {
+            desktop_online: true,
+            ..UiContextSnapshot::default()
+        };
+        let ctx = ToolContext {
+            db_path: Some(&db_path),
+            read_only: false,
+            source: ActionSource::Sidebar,
+            client_name: "Test",
+            permissions: &perms,
+            ui_context: &ui,
+            confirm_hook: None,
+            write_guard: None,
+        };
+
+        // 目标文件名 orig.png 已占用，物理重命名必须报错，且批次状态保持 active（不得误标 undone）
+        assert!(undo_action_batch(&ctx, json!({ "batchId": bid })).is_err());
+        assert_eq!(std::fs::read(lib_dir.join("one.png")).unwrap(), b"source-bytes");
+        assert_eq!(std::fs::read(lib_dir.join("orig.png")).unwrap(), b"collision-bytes");
+        let (batch, _) = pool::with_ro(&db_path, |db| ai_audit::load_batch_with_ops(db.conn(), &bid))
+            .unwrap()
+            .unwrap();
+        assert_ne!(batch.status, "undone");
+    }
 }

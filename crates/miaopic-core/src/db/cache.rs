@@ -22,12 +22,24 @@ struct CachedEntry<T> {
 struct CacheState<T> {
     entries: HashMap<String, CachedEntry<T>>,
     gens: HashMap<String, u64>,
+    /// 全局单调驱逐代数下限：`evict_all` 或 `gens` 压缩时单调推进，杜绝代次重置回 `0` 导致在途旧加载回填脏缓存。
+    evict_all_gen: u64,
     tick: u64,
 }
 
 impl<T> Default for CacheState<T> {
     fn default() -> Self {
-        Self { entries: HashMap::new(), gens: HashMap::new(), tick: 0 }
+        Self { entries: HashMap::new(), gens: HashMap::new(), evict_all_gen: 0, tick: 0 }
+    }
+}
+
+impl<T> CacheState<T> {
+    fn effective_gen(&self, key: &str) -> u64 {
+        self.gens
+            .get(key)
+            .copied()
+            .unwrap_or(self.evict_all_gen)
+            .max(self.evict_all_gen)
     }
 }
 
@@ -69,10 +81,16 @@ impl<T: Send + Sync + 'static> LibraryIndexCache<T> {
     }
 
     pub fn evict(&self, db_path: &Path) {
+        let next = self.global_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let key = normalize_path_key(db_path);
         let mut state = self.state().lock();
         state.entries.remove(&key);
-        state.gens.remove(&key);
+        state.gens.insert(key, next);
+        if state.gens.len() > 256 {
+            state.evict_all_gen = state.evict_all_gen.max(next);
+            state.entries.clear();
+            state.gens.clear();
+        }
     }
 
     pub fn forget_conn(&self, conn: &Connection) {
@@ -84,9 +102,11 @@ impl<T: Send + Sync + 'static> LibraryIndexCache<T> {
     }
 
     pub fn evict_all(&self) {
+        let next = self.global_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let mut state = self.state().lock();
         state.entries.clear();
         state.gens.clear();
+        state.evict_all_gen = state.evict_all_gen.max(next);
     }
 
     /// 按需读取或重建库内存索引：
@@ -114,7 +134,7 @@ impl<T: Send + Sync + 'static> LibraryIndexCache<T> {
         let (gen_before, fp_candidate) = {
             let mut guard = self.state().lock();
             let state = &mut *guard;
-            let cur_gen = state.gens.get(&key).copied().unwrap_or(0);
+            let cur_gen = state.effective_gen(&key);
             if let Some(entry) = state
                 .entries
                 .get_mut(&key)
@@ -138,7 +158,7 @@ impl<T: Send + Sync + 'static> LibraryIndexCache<T> {
             if read_fp(conn)? == cached_fp {
                 let mut guard = self.state().lock();
                 let state = &mut *guard;
-                let cur_gen = state.gens.get(&key).copied().unwrap_or(0);
+                let cur_gen = state.effective_gen(&key);
                 if cur_gen == gen_before {
                     if let Some(e) = state
                         .entries
@@ -156,12 +176,12 @@ impl<T: Send + Sync + 'static> LibraryIndexCache<T> {
         }
 
         // 2. 缓存未命中：锁外执行完整加载，再在代次未变时原子回填并执行 LRU 淘汰
-        let load_gen = self.state().lock().gens.get(&key).copied().unwrap_or(0);
+        let load_gen = self.state().lock().effective_gen(&key);
         let fresh = Arc::new(load_fn(conn)?);
         let (conn_ptr2, data_ver2, total_changes2) = conn_state_token(conn);
 
         let mut state = self.state().lock();
-        let cur_gen = state.gens.get(&key).copied().unwrap_or(0);
+        let cur_gen = state.effective_gen(&key);
         if cur_gen == load_gen {
             let keep_old = state
                 .entries
@@ -236,4 +256,88 @@ pub fn forget_conn_all_library_indexes(conn: &Connection) {
 pub fn evict_all_indexes() {
     crate::color::index::evict_all();
     crate::vector::index::evict_all();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn evict_and_evict_all_advance_monotonic_gen_blocking_stale_inflight_repopulation() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("cache_gen.db");
+        let conn = Connection::open(&db_path).unwrap();
+        let cache: LibraryIndexCache<usize> = LibraryIndexCache::new(4);
+        let load_calls = AtomicUsize::new(0);
+
+        // 模拟在途冷加载期间并发触发 evict(db_path)：旧结果不得回填缓存
+        let v1 = cache
+            .load_for_conn(
+                &conn,
+                |_| true,
+                |_, _| false,
+                |_| (1, 1),
+                |_| Ok((1, 1)),
+                |_| {
+                    load_calls.fetch_add(1, Ordering::Relaxed);
+                    cache.evict(&db_path);
+                    Ok(100)
+                },
+            )
+            .unwrap();
+        assert_eq!(*v1, 100);
+
+        // 紧接着加载应视为缓存未命中，并在本次在途加载期间触发 evict_all()
+        let v2 = cache
+            .load_for_conn(
+                &conn,
+                |_| true,
+                |_, _| false,
+                |_| (1, 1),
+                |_| Ok((1, 1)),
+                |_| {
+                    load_calls.fetch_add(1, Ordering::Relaxed);
+                    cache.evict_all();
+                    Ok(200)
+                },
+            )
+            .unwrap();
+        assert_eq!(*v2, 200);
+        assert_eq!(load_calls.load(Ordering::Relaxed), 2);
+
+        // evict_all() 后再次加载仍须重新冷加载，不能命中已被驱逐的 200
+        let v3 = cache
+            .load_for_conn(
+                &conn,
+                |_| true,
+                |_, _| false,
+                |_| (1, 1),
+                |_| Ok((1, 1)),
+                |_| {
+                    load_calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(300)
+                },
+            )
+            .unwrap();
+        assert_eq!(*v3, 300);
+        assert_eq!(load_calls.load(Ordering::Relaxed), 3);
+
+        // 正常回填后应命中缓存（不再触发 load_fn）
+        let v4 = cache
+            .load_for_conn(
+                &conn,
+                |_| true,
+                |_, _| false,
+                |_| (1, 1),
+                |_| Ok((1, 1)),
+                |_| {
+                    load_calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(400)
+                },
+            )
+            .unwrap();
+        assert_eq!(*v4, 300);
+        assert_eq!(load_calls.load(Ordering::Relaxed), 3);
+    }
 }

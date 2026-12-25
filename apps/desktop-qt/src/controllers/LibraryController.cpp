@@ -72,6 +72,9 @@ void LibraryController::shutdown(bool silent) {
     ++m_openSeq;
     ++m_snapshotSeq;
     ++m_locateSeq;
+    const bool wasBusy = m_busy;
+    m_busy = false;
+    if (wasBusy && !silent) emit busyChanged();
     m_pendingLocateAssetId.clear();
     m_idleCheckpointTimer.stop();
     m_watchRefreshDebounce.stop();

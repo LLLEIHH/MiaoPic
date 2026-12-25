@@ -10,23 +10,51 @@ Window {
     property string assetId: ""
     property real imgZoom: 1.0
     property real winOpacity: 1.0
-    property int metaRev: 0
+    property var cachedMeta: ({})
 
-    readonly property var meta: (assetId.length > 0 && metaRev >= 0) ? LibraryController.assetById(assetId) : ({})
+    readonly property var meta: pinWin.cachedMeta
 
-    onClosing: pinWin.assetId = ""
+    function resolveAssetMeta(id: string): var {
+        if (!id || id.length === 0) return ({})
+        const live = LibraryController.assetById(id)
+        if (live && live.id) return live
+        if (pinWin.cachedMeta && String(pinWin.cachedMeta.id || "") === id) return pinWin.cachedMeta
+        return {
+            id: id,
+            fileName: "置顶参考",
+            previewUrl: "image://miaopic-preview/asset/" + id
+        }
+    }
+
+    onClosing: {
+        pinWin.assetId = ""
+        pinWin.cachedMeta = ({})
+    }
 
     Connections {
         target: LibraryController
         function onSnapshotChanged(): void {
-            pinWin.metaRev += 1
-            if (pinWin.visible && pinWin.assetId.length > 0 && (!pinWin.meta || !pinWin.meta.id)) pinWin.close()
+            if (!pinWin.visible || pinWin.assetId.length === 0) return
+            const live = LibraryController.assetById(pinWin.assetId)
+            if (live && live.id) pinWin.cachedMeta = live
+        }
+        function onLibraryAboutToSwitch(): void {
+            if (pinWin.visible) pinWin.close()
+        }
+    }
+
+    Connections {
+        target: OrganizeController
+        function onAssetsRemoved(removedIds: var, mode: string): void {
+            if (!pinWin.visible || mode === "restore" || pinWin.assetId.length === 0 || !removedIds) return
+            if (removedIds.indexOf(pinWin.assetId) >= 0) pinWin.close()
         }
     }
 
     function openAsset(id: string): void {
         if (!id || id.length === 0) return
         pinWin.assetId = id
+        pinWin.cachedMeta = pinWin.resolveAssetMeta(id)
         pinWin.imgZoom = 1.0
         pinWin.winOpacity = 1.0
         pinWin.show()

@@ -1,43 +1,68 @@
 //! M2 业务逻辑实现：内置 AI 对话侧边栏、VLM 批量视觉整理、语义索引构建与自然语言转 Omni-Bar。
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use serde_json::json;
 
 use miaopic_ai::{
-    build_semantic_index_batch, resolve_slot, run_chat_turn, run_nl_search, run_vision_batch,
-    AiConfigStore, VisionBatchMode,
+    build_semantic_index_batch, resolve_slot, run_chat_turn_cancellable, run_nl_search,
+    run_vision_batch, AiConfigStore, VisionBatchMode,
 };
 use miaopic_core::db::{ai_chat, embeddings, pool};
 
 use crate::ai_mcp_ops::{current_ui_context, emit_qt_event, make_confirm_hook};
-use crate::clipboard_import::effective_read_only;
+use crate::clipboard_import::{effective_read_only, guard_writable_for};
 use crate::error::{MiaoFfiErrorCode, MiaoFfiResult};
 use crate::ffi_util::json_ok as ok_json;
 
-static ACTIVE_AI_CANCEL: LazyLock<Mutex<Option<Arc<AtomicBool>>>> =
-    LazyLock::new(|| Mutex::new(None));
+static NEXT_AI_CANCEL_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_AI_CANCELS: LazyLock<Mutex<HashMap<u64, Arc<AtomicBool>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub(crate) fn begin_bg_task_cancel() -> Arc<AtomicBool> {
-    let flag = Arc::new(AtomicBool::new(false));
-    let mut guard = ACTIVE_AI_CANCEL.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(prev) = guard.as_ref() {
-        prev.store(true, Ordering::SeqCst);
+/// RAII 后台 AI 任务取消令牌守卫：每个并发 AI 任务独立注册，互不静默覆盖；
+/// 退出作用域时自动注销防泄漏，调用 `cancel_bg_task()` 或引擎关闭时统一取消所有在途任务。
+pub(crate) struct AiCancelGuard {
+    id: u64,
+    flag: Arc<AtomicBool>,
+}
+
+impl AiCancelGuard {
+    pub(crate) fn token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.flag)
     }
-    *guard = Some(Arc::clone(&flag));
-    flag
+}
+
+impl Drop for AiCancelGuard {
+    fn drop(&mut self) {
+        ACTIVE_AI_CANCELS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.id);
+    }
+}
+
+pub(crate) fn begin_bg_task_cancel() -> AiCancelGuard {
+    let id = NEXT_AI_CANCEL_ID.fetch_add(1, Ordering::Relaxed);
+    let flag = Arc::new(AtomicBool::new(false));
+    ACTIVE_AI_CANCELS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(id, Arc::clone(&flag));
+    AiCancelGuard { id, flag }
 }
 
 pub fn cancel_bg_task() -> bool {
-    let guard = ACTIVE_AI_CANCEL.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(flag) = guard.as_ref() {
-        flag.store(true, Ordering::SeqCst);
-        true
-    } else {
-        false
+    let guard = ACTIVE_AI_CANCELS.lock().unwrap_or_else(|p| p.into_inner());
+    if guard.is_empty() {
+        return false;
     }
+    for flag in guard.values() {
+        flag.store(true, Ordering::SeqCst);
+    }
+    true
 }
 
 pub fn chat_list_sessions_sync(db_path: &Path) -> MiaoFfiResult {
@@ -48,6 +73,9 @@ pub fn chat_list_sessions_sync(db_path: &Path) -> MiaoFfiResult {
 }
 
 pub fn chat_create_session_sync(db_path: &Path, title: &str) -> MiaoFfiResult {
+    if let Some(ro) = guard_writable_for(db_path) {
+        return ro;
+    }
     match pool::with_rw(db_path, |db| ai_chat::create_session(db.conn(), title)) {
         Ok(session) => ok_json(&json!({ "session": session })),
         Err(e) => MiaoFfiResult::from_core_error(&e),
@@ -55,6 +83,9 @@ pub fn chat_create_session_sync(db_path: &Path, title: &str) -> MiaoFfiResult {
 }
 
 pub fn chat_delete_session_sync(db_path: &Path, session_id: &str) -> MiaoFfiResult {
+    if let Some(ro) = guard_writable_for(db_path) {
+        return ro;
+    }
     match pool::with_rw(db_path, |db| ai_chat::delete_session(db.conn(), session_id)) {
         Ok(()) => ok_json(&json!({ "ok": true })),
         Err(e) => MiaoFfiResult::from_core_error(&e),
@@ -80,8 +111,9 @@ pub fn chat_send_sync(
     let store = AiConfigStore::in_dir(config_dir);
     let ui_ctx = current_ui_context();
     let confirm_hook = Some(make_confirm_hook("sidebar"));
+    let cancel_guard = begin_bg_task_cancel();
 
-    let res = run_chat_turn(
+    let res = run_chat_turn_cancellable(
         &store,
         db_path,
         read_only,
@@ -90,6 +122,7 @@ pub fn chat_send_sync(
         attach_images,
         &ui_ctx,
         confirm_hook,
+        Some(cancel_guard.token()),
         |status| {
             emit_qt_event("ai.chat_status", &json!({ "status": status }));
         },
@@ -125,7 +158,8 @@ pub fn vision_batch_sync(
         }
     };
     let store = AiConfigStore::in_dir(config_dir);
-    let cancel = begin_bg_task_cancel();
+    let cancel_guard = begin_bg_task_cancel();
+    let cancel = cancel_guard.token();
     let label = match mode {
         VisionBatchMode::TagOcr => "VLM 打标与 OCR",
         VisionBatchMode::PinAnnotations => "AI 空间图钉批注",
@@ -171,7 +205,8 @@ pub fn build_semantic_index_sync(
         _ => None,
     };
     let store = AiConfigStore::in_dir(config_dir);
-    let cancel = begin_bg_task_cancel();
+    let cancel_guard = begin_bg_task_cancel();
+    let cancel = cancel_guard.token();
 
     let read_only = effective_read_only(db_path, read_only);
     match build_semantic_index_batch(
@@ -216,5 +251,31 @@ pub fn nl_search_sync(
     match run_nl_search(&store, db_path, natural_query, folder_id, limit) {
         Ok(res) => ok_json(&res),
         Err(e) => MiaoFfiResult::from_core_error(&e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_keyed_ai_cancel_registry_isolates_concurrent_tasks_and_cancels_all() {
+        let g1 = begin_bg_task_cancel();
+        let g2 = begin_bg_task_cancel();
+        let t1 = g1.token();
+        let t2 = g2.token();
+
+        // 启动第二个任务不得静默取消第一个正在执行的任务
+        assert!(!t1.load(Ordering::SeqCst));
+        assert!(!t2.load(Ordering::SeqCst));
+
+        assert!(cancel_bg_task());
+        assert!(t1.load(Ordering::SeqCst));
+        assert!(t2.load(Ordering::SeqCst));
+
+        drop(g1);
+        drop(g2);
+        // 所有守卫析构后注销干净
+        assert!(!cancel_bg_task());
     }
 }

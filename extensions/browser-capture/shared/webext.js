@@ -473,6 +473,58 @@
       .filter(Boolean);
   }
 
+  const B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const B64_CODES = new Uint8Array(64);
+  for (let i = 0; i < 64; i++) B64_CODES[i] = B64_ALPHABET.charCodeAt(i);
+  const ASCII_DECODER = typeof TextDecoder === "function" ? new TextDecoder("ascii") : null;
+
+  function bytesToBase64(input) {
+    if (!input) return "";
+    const bytes = input instanceof Uint8Array
+      ? input
+      : (ArrayBuffer.isView(input)
+          ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+          : new Uint8Array(input));
+    const len = bytes.length;
+    if (len === 0) return "";
+
+    const outLen = Math.ceil(len / 3) * 4;
+    const out = new Uint8Array(outLen);
+    let i = 0;
+    let o = 0;
+    const fullEnd = len - (len % 3);
+    for (; i < fullEnd; i += 3) {
+      const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+      out[o++] = B64_CODES[(n >>> 18) & 63];
+      out[o++] = B64_CODES[(n >>> 12) & 63];
+      out[o++] = B64_CODES[(n >>> 6) & 63];
+      out[o++] = B64_CODES[n & 63];
+    }
+    const rem = len - fullEnd;
+    if (rem === 1) {
+      const n = bytes[i];
+      out[o++] = B64_CODES[n >>> 2];
+      out[o++] = B64_CODES[(n & 3) << 4];
+      out[o++] = 61;
+      out[o++] = 61;
+    } else if (rem === 2) {
+      const n = (bytes[i] << 8) | bytes[i + 1];
+      out[o++] = B64_CODES[n >>> 10];
+      out[o++] = B64_CODES[(n >>> 4) & 63];
+      out[o++] = B64_CODES[(n & 15) << 2];
+      out[o++] = 61;
+    }
+    if (ASCII_DECODER) {
+      return ASCII_DECODER.decode(out);
+    }
+    const parts = [];
+    const chunk = 8192;
+    for (let j = 0; j < outLen; j += chunk) {
+      parts.push(String.fromCharCode.apply(null, out.subarray(j, Math.min(j + chunk, outLen))));
+    }
+    return parts.join("");
+  }
+
   function computeFloatingPanelPosition(opts) {
     const cfg = opts || {};
     const vw = Math.max(180, Number.isFinite(cfg.viewportWidth) ? cfg.viewportWidth : 1280);
@@ -570,6 +622,7 @@
     buildFolderTree,
     filterFolderTree,
     parseTagsInput,
+    bytesToBase64,
     computeFloatingPanelPosition,
   };
 

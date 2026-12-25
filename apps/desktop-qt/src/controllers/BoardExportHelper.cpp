@@ -133,10 +133,67 @@ QRectF computeCollageWorldBounds(const std::vector<CollageNodeSnap>& snaps) {
     return QRectF(QPointF(minX, minY), QPointF(maxX, maxY));
 }
 
+void prerenderCollageTextLayersOnGui(std::vector<CollageNodeSnap>& snaps, double reqScale,
+                                     const QString& baseFontFamily) {
+    if (snaps.empty()) return;
+    const QRectF bounds = computeCollageWorldBounds(snaps);
+    constexpr double kMargin = 24.0;
+    const double worldW = std::max(1.0, bounds.width() + kMargin * 2.0);
+    const double worldH = std::max(1.0, bounds.height() + kMargin * 2.0);
+    const double maxEdgeScale = 8192.0 / std::max(worldW, worldH);
+    const double effScale = std::min(reqScale, maxEdgeScale);
+
+    for (CollageNodeSnap& n : snaps) {
+        if (n.nodeType == QStringLiteral("frame")) {
+            const double hdrW = std::max(1.0, n.width);
+            const double hdrH = std::max(1.0, std::min(28.0, n.height));
+            const int tw = std::max(1, static_cast<int>(std::ceil(hdrW * effScale)));
+            const int th = std::max(1, static_cast<int>(std::ceil(hdrH * effScale)));
+            QImage layer(tw, th, QImage::Format_ARGB32_Premultiplied);
+            layer.fill(Qt::transparent);
+            QPainter tp(&layer);
+            tp.setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing);
+            tp.scale(effScale, effScale);
+            tp.setPen(QColor(0xF0, 0xF0, 0xF4));
+            QFont hf(baseFontFamily, 10, QFont::DemiBold);
+            hf.setPixelSize(13);
+            tp.setFont(hf);
+            tp.drawText(QRectF(10.0, 0.0, std::max(0.0, hdrW - 20.0), hdrH),
+                        Qt::AlignVCenter | Qt::AlignLeft,
+                        n.title.isEmpty() ? QStringLiteral("小画板") : n.title);
+            tp.end();
+            n.prerenderedText = std::move(layer);
+        } else if (n.nodeType == QStringLiteral("text") && !n.text.isEmpty()) {
+            const double w = std::max(1.0, n.width);
+            const double h = std::max(1.0, n.height);
+            const int tw = std::max(1, static_cast<int>(std::ceil(w * effScale)));
+            const int th = std::max(1, static_cast<int>(std::ceil(h * effScale)));
+            QImage layer(tw, th, QImage::Format_ARGB32_Premultiplied);
+            layer.fill(Qt::transparent);
+            QPainter tp(&layer);
+            tp.setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing);
+            tp.scale(effScale, effScale);
+            QFont tf(baseFontFamily, 11,
+                     static_cast<QFont::Weight>(std::clamp(n.fontWeight, 100, 900)), n.italic);
+            tf.setPixelSize(std::clamp(static_cast<int>(std::round(n.fontSize)), 8, 200));
+            tf.setUnderline(n.underline);
+            tp.setFont(tf);
+            tp.setPen(parseColorOr(n.textColor, QColor(0xEC, 0xEC, 0xF0)));
+            int flags = Qt::TextWordWrap | Qt::AlignTop;
+            if (n.textAlign == QStringLiteral("center")) flags |= Qt::AlignHCenter;
+            else if (n.textAlign == QStringLiteral("right")) flags |= Qt::AlignRight;
+            else flags |= Qt::AlignLeft;
+            tp.drawText(QRectF(10.0, 10.0, std::max(0.0, w - 20.0), std::max(0.0, h - 20.0)), flags,
+                        n.text);
+            tp.end();
+            n.prerenderedText = std::move(layer);
+        }
+    }
+}
+
 CollageExportResult renderAndSaveCollagePng(const std::vector<CollageNodeSnap>& snaps,
                                             double reqScale, const QString& localPath,
-                                            const QString& cacheRoot,
-                                            const QString& baseFontFamily) {
+                                            const QString& cacheRoot) {
     if (snaps.empty() || localPath.isEmpty()) return {};
     const QRectF bounds = computeCollageWorldBounds(snaps);
     constexpr double kMargin = 24.0;
@@ -151,8 +208,7 @@ CollageExportResult renderAndSaveCollagePng(const std::vector<CollageNodeSnap>& 
     canvas.fill(QColor(0x12, 0x12, 0x12));
 
     QPainter p(&canvas);
-    p.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform |
-                     QPainter::TextAntialiasing);
+    p.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
     p.scale(effScale, effScale);
     p.translate(kMargin - bounds.left(), kMargin - bounds.top());
 
@@ -180,12 +236,9 @@ CollageExportResult renderAndSaveCollagePng(const std::vector<CollageNodeSnap>& 
             const QRectF headerRect(n.wx, n.wy, n.width, std::min(28.0, n.height));
             p.setClipPath(path);
             p.fillRect(headerRect, QColor(0x22, 0x22, 0x28, 220));
-            p.setPen(QColor(0xF0, 0xF0, 0xF4));
-            QFont hf(baseFontFamily, 10, QFont::DemiBold);
-            hf.setPixelSize(13);
-            p.setFont(hf);
-            p.drawText(headerRect.adjusted(10, 0, -10, 0), Qt::AlignVCenter | Qt::AlignLeft,
-                       n.title.isEmpty() ? QStringLiteral("小画板") : n.title);
+            if (!n.prerenderedText.isNull()) {
+                p.drawImage(headerRect, n.prerenderedText);
+            }
         } else if (n.nodeType == QStringLiteral("image")) {
             if (!n.absPath.isEmpty()) {
                 MediaLoadState st;
@@ -213,17 +266,9 @@ CollageExportResult renderAndSaveCollagePng(const std::vector<CollageNodeSnap>& 
                 p.setPen(QPen(QColor(0x42, 0x42, 0x4A, 180), 1.0));
                 p.drawPath(path);
             }
-            QFont tf(baseFontFamily, 11,
-                     static_cast<QFont::Weight>(std::clamp(n.fontWeight, 100, 900)), n.italic);
-            tf.setPixelSize(std::clamp(static_cast<int>(std::round(n.fontSize)), 8, 200));
-            tf.setUnderline(n.underline);
-            p.setFont(tf);
-            p.setPen(parseColorOr(n.textColor, QColor(0xEC, 0xEC, 0xF0)));
-            int flags = Qt::TextWordWrap | Qt::AlignTop;
-            if (n.textAlign == QStringLiteral("center")) flags |= Qt::AlignHCenter;
-            else if (n.textAlign == QStringLiteral("right")) flags |= Qt::AlignRight;
-            else flags |= Qt::AlignLeft;
-            p.drawText(rect.adjusted(10, 10, -10, -10), flags, n.text);
+            if (!n.prerenderedText.isNull()) {
+                p.drawImage(rect, n.prerenderedText);
+            }
         }
         p.restore();
     }

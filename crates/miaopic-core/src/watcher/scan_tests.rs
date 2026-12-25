@@ -586,3 +586,62 @@ fn eagle_info_dir_preserves_rating_and_falls_back_to_actual_file_size() {
     assert_eq!(size, png.len() as i64, "size=0 时应回退为源文件真实字节大小");
 }
 
+#[test]
+fn watcher_handles_case_mismatch_on_modify_remove_and_restore() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = tmp.path().join("case-lib");
+    let sub = root.join("SubDir");
+    std::fs::create_dir_all(&sub).unwrap();
+
+    let db_path = tmp.path().join("case.db");
+    let mut db = Db::open(&db_path, OpenMode::ReadWrite).unwrap();
+    crate::db::migrate::migrate(db.conn_mut()).unwrap();
+    let root_id = crate::db::ids::new_id();
+    let now = crate::db::migrate::now_ms();
+    db.conn()
+        .execute(
+            "INSERT INTO library_roots
+             (id, name, root_path, volume_id, mode, is_offline, created_at, updated_at)
+             VALUES (?1,'大小写测试根',?2,NULL,'indexed',0,?3,?3)",
+            params![root_id, root.to_string_lossy(), now],
+        )
+        .unwrap();
+
+    let img_path = sub.join("HeroArt.PNG");
+    let png = crate::media::testdata::solid_png(16, 16, [90, 140, 210, 255]);
+    std::fs::write(&img_path, &png).unwrap();
+
+    let added = apply_changes(
+        db.conn_mut(),
+        &root_id,
+        &root,
+        &[FsChange { kind: ChangeKind::Added, path: img_path.clone() }],
+    )
+    .unwrap();
+    assert_eq!(added.created, 1);
+
+    // 使用不同大小写路径触发删除，应准确命中并标离线
+    let lower_path = root.join("subdir").join("heroart.png");
+    let removed = apply_changes(
+        db.conn_mut(),
+        &root_id,
+        &root,
+        &[FsChange { kind: ChangeKind::Removed, path: lower_path.clone() }],
+    )
+    .unwrap();
+    assert_eq!(removed.marked_offline, 1, "大小写差异删除事件应正确标记离线");
+
+    // 使用不同大小写路径重新触发 Added（在 Windows 大小写不敏感文件系统上指向同一文件），应恢复而非重复建行
+    let restore_path = if lower_path.is_file() { lower_path } else { img_path };
+    let restored = apply_changes(
+        db.conn_mut(),
+        &root_id,
+        &root,
+        &[FsChange { kind: ChangeKind::Added, path: restore_path }],
+    )
+    .unwrap();
+    assert_eq!(restored.restored, 1);
+    assert_eq!(restored.created, 0);
+    assert_eq!(count_assets_of_root(db.conn(), &root_id).unwrap(), 1);
+}
+

@@ -516,6 +516,10 @@ where
     if url.to_ascii_lowercase().ends_with(".dll") {
         on_progress("正在下载推理引擎 (onnxruntime.dll)");
         download_to_file(&url, &dll_path, 180_000, cancel, |_, _| {})?;
+        if let Err(e) = validate_pe_dll_file(&dll_path) {
+            let _ = fs::remove_file(&dll_path);
+            return Err(e);
+        }
         return Ok(dll_path);
     }
 
@@ -604,10 +608,13 @@ where
             download_with_progress(&url, &target_path, &spec.file_name, step_base, total, cancel, &mut on_progress)?;
         }
 
+        if let Err(e) = validate_downloaded_model_file(&target_path, &spec.file_name) {
+            let _ = fs::remove_file(&target_path);
+            return Err(e);
+        }
+
         if !spec.sha256.is_empty() {
-            let bytes = fs::read(&target_path)
-                .map_err(|e| MiaoError::IoPermission(format!("校验文件读取失败: {e}")))?;
-            let actual = sha256_hex(&bytes);
+            let actual = sha256_file_hex(&target_path)?;
             if !actual.eq_ignore_ascii_case(&spec.sha256) {
                 let _ = fs::remove_file(&target_path);
                 return Err(MiaoError::InvalidArgs(format!(
@@ -768,12 +775,91 @@ pub fn uninstall_model_pack(cfg: &LocalAiConfig, tier: &str) -> MiaoResult<()> {
     Ok(())
 }
 
+/// 运行时压缩包与单个解压 DLL 的安全字节上限（防御 Zip Bomb OOM）。
+const MAX_ORT_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_ORT_DLL_EXTRACTED_BYTES: u64 = 128 * 1024 * 1024;
+
+fn validate_pe_dll_bytes(fname: &str, bytes: &[u8]) -> MiaoResult<()> {
+    if bytes.len() < 2 || &bytes[..2] != b"MZ" {
+        return Err(MiaoError::InvalidArgs(format!(
+            "运行时文件 {fname} 头部无效（非合法 PE/DLL），已拒绝写入"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_pe_dll_file(path: &Path) -> MiaoResult<()> {
+    let mut f = File::open(path)
+        .map_err(|e| MiaoError::IoPermission(format!("校验 DLL 头部失败: {e}")))?;
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic)
+        .map_err(|_| MiaoError::InvalidArgs("下载的 onnxruntime.dll 内容为空或已截断".into()))?;
+    validate_pe_dll_bytes("onnxruntime.dll", &magic)
+}
+
+/// 对刚落盘的模型权重/词表文件做轻量流式完整性预检（零全量读入，拦截空文件、HTML 错误页与畸形 JSON/DLL）。
+fn validate_downloaded_model_file(path: &Path, file_name: &str) -> MiaoResult<()> {
+    let meta = fs::metadata(path)
+        .map_err(|e| MiaoError::IoPermission(format!("读取模型文件 {file_name} 元数据失败: {e}")))?;
+    if meta.len() == 0 {
+        return Err(MiaoError::InvalidArgs(format!(
+            "模型文件 {file_name} 为空（0 字节），已清理损坏文件"
+        )));
+    }
+    let mut head = Vec::with_capacity(512);
+    File::open(path)
+        .and_then(|f| f.take(512).read_to_end(&mut head))
+        .map_err(|e| MiaoError::IoPermission(format!("读取模型文件 {file_name} 头部失败: {e}")))?;
+
+    let trimmed = head
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(&head);
+    let prefix_ascii = String::from_utf8_lossy(trimmed).trim_start().to_ascii_lowercase();
+    if prefix_ascii.starts_with("<!doctype html")
+        || prefix_ascii.starts_with("<html")
+        || prefix_ascii.starts_with("<head")
+    {
+        return Err(MiaoError::InvalidArgs(format!(
+            "模型文件 {file_name} 下载内容为 HTML 错误页而非有效模型，已清理损坏文件"
+        )));
+    }
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(".dll") {
+        validate_pe_dll_bytes(file_name, &head)?;
+    } else if lower.ends_with(".json")
+        && !(prefix_ascii.starts_with('{') || prefix_ascii.starts_with('['))
+    {
+        return Err(MiaoError::InvalidArgs(format!(
+            "模型配置文件 {file_name} 不是合法 JSON，已清理损坏文件"
+        )));
+    }
+    Ok(())
+}
+
 /// 纯 Rust ZIP 解压器：从 NuGet `.nupkg` / `.zip` 中提取 `win-x64` 的 `onnxruntime*.dll`。
 pub fn extract_ort_dlls_from_zip(zip_path: &Path, out_dir: &Path) -> MiaoResult<usize> {
-    let mut data = Vec::new();
-    File::open(zip_path)
-        .and_then(|mut f| f.read_to_end(&mut data))
+    let file = File::open(zip_path)
         .map_err(|e| MiaoError::IoPermission(format!("读取运行时压缩包失败: {e}")))?;
+    let meta_len = file
+        .metadata()
+        .map(|m| m.len())
+        .map_err(|e| MiaoError::IoPermission(format!("读取压缩包元数据失败: {e}")))?;
+    if meta_len > MAX_ORT_ARCHIVE_BYTES {
+        return Err(MiaoError::InvalidArgs(format!(
+            "ONNX Runtime 压缩包体积超过 {}MB 安全上限",
+            MAX_ORT_ARCHIVE_BYTES / (1024 * 1024)
+        )));
+    }
+    let mut data = Vec::with_capacity(meta_len as usize);
+    file.take(MAX_ORT_ARCHIVE_BYTES + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| MiaoError::IoPermission(format!("读取运行时压缩包失败: {e}")))?;
+    if (data.len() as u64) > MAX_ORT_ARCHIVE_BYTES {
+        return Err(MiaoError::InvalidArgs(format!(
+            "ONNX Runtime 压缩包体积超过 {}MB 安全上限",
+            MAX_ORT_ARCHIVE_BYTES / (1024 * 1024)
+        )));
+    }
 
     if data.len() < 22 {
         return Err(MiaoError::InvalidArgs("压缩包格式无效（长度不足）".into()));
@@ -863,16 +949,30 @@ pub fn extract_ort_dlls_from_zip(zip_path: &Path, out_dir: &Path) -> MiaoResult<
         }
         let slice = &data[data_start..data_end];
         let payload = match method {
-            0 => slice.to_vec(),
+            0 => {
+                if (slice.len() as u64) > MAX_ORT_DLL_EXTRACTED_BYTES {
+                    return Err(MiaoError::InvalidArgs(format!(
+                        "解压 {fname} 体积超过安全上限（疑似 Zip Bomb）"
+                    )));
+                }
+                slice.to_vec()
+            }
             8 => {
-                let mut dec = DeflateDecoder::new(slice);
+                let dec = DeflateDecoder::new(slice);
                 let mut out = Vec::new();
-                dec.read_to_end(&mut out)
+                dec.take(MAX_ORT_DLL_EXTRACTED_BYTES + 1)
+                    .read_to_end(&mut out)
                     .map_err(|e: io::Error| MiaoError::IoPermission(format!("解压 {fname} 失败: {e}")))?;
+                if (out.len() as u64) > MAX_ORT_DLL_EXTRACTED_BYTES {
+                    return Err(MiaoError::InvalidArgs(format!(
+                        "解压 {fname} 体积超过安全上限（疑似 Zip Bomb）"
+                    )));
+                }
                 out
             }
             _ => continue,
         };
+        validate_pe_dll_bytes(fname, &payload)?;
         write_part_atomic(&out_dir.join(fname), &payload)?;
         extracted += 1;
     }
@@ -895,8 +995,15 @@ fn write_manifest(root: &Path, tier: &str) -> MiaoResult<()> {
     write_part_atomic(&manifest_path, &bytes)
 }
 
-/// 纯 Rust 标准 FIPS 180-4 SHA-256（零额外 crate 依赖）。
-pub fn sha256_hex(data: &[u8]) -> String {
+/// 纯 Rust 流式 FIPS 180-4 SHA-256 哈希器（仅占用固定 64 字节块缓冲，消除大权重校验 2× 内存峰值）。
+struct Sha256Hasher {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256Hasher {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -907,19 +1014,20 @@ pub fn sha256_hex(data: &[u8]) -> String {
         0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
     ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in msg.chunks_exact(64) {
+    fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn compress_block(h: &mut [u32; 8], chunk: &[u8; 64]) {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -934,11 +1042,11 @@ pub fn sha256_hex(data: &[u8]) -> String {
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
             w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        for (&k_val, &w_val) in Self::K.iter().zip(w.iter()) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(k_val).wrapping_add(w_val);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);
@@ -955,11 +1063,79 @@ pub fn sha256_hex(data: &[u8]) -> String {
             *slot = slot.wrapping_add(delta);
         }
     }
-    let mut hex = String::with_capacity(64);
-    for word in h {
-        hex.push_str(&format!("{word:08x}"));
+
+    fn update(&mut self, mut input: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(input.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(input.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&input[..take]);
+            self.buf_len += take;
+            input = &input[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress_block(&mut self.h, &block);
+                self.buf_len = 0;
+            }
+        }
+        let mut chunks = input.chunks_exact(64);
+        for chunk in &mut chunks {
+            let block: &[u8; 64] = chunk.try_into().expect("chunk length is 64");
+            Self::compress_block(&mut self.h, block);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
     }
-    hex
+
+    fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            Self::compress_block(&mut self.h, &block);
+            self.buf.fill(0);
+        } else {
+            self.buf[self.buf_len..56].fill(0);
+        }
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let final_block = self.buf;
+        Self::compress_block(&mut self.h, &final_block);
+
+        let mut hex = String::with_capacity(64);
+        for word in self.h {
+            hex.push_str(&format!("{word:08x}"));
+        }
+        hex
+    }
+}
+
+/// 纯 Rust 标准 FIPS 180-4 SHA-256（流式分块零拷贝，无 `data.to_vec()` 额外分配）。
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(data);
+    hasher.finalize_hex()
+}
+
+/// 以 64 KiB 固定缓冲流式计算磁盘文件 SHA-256（校验 678 MB 大模型仅占 64 KiB RAM）。
+pub fn sha256_file_hex(path: &Path) -> MiaoResult<String> {
+    let mut f = File::open(path)
+        .map_err(|e| MiaoError::IoPermission(format!("校验文件读取失败: {e}")))?;
+    let mut hasher = Sha256Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| MiaoError::IoPermission(format!("校验文件读取失败: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize_hex())
 }
 
 #[cfg(test)]
@@ -970,9 +1146,47 @@ mod tests {
     #[test]
     fn sha256_matches_standard_vector() {
         assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let big_file = tmp.path().join("stream_check.bin");
+        let sample: Vec<u8> = (0..131_077u32).map(|i| (i % 251) as u8).collect();
+        fs::write(&big_file, &sample).unwrap();
+        assert_eq!(sha256_file_hex(&big_file).unwrap(), sha256_hex(&sample));
+    }
+
+    #[test]
+    fn validate_downloaded_model_file_rejects_html_empty_and_corrupt_dll() {
+        let tmp = TempDir::new().unwrap();
+        let html_onnx = tmp.path().join("vision.onnx");
+        fs::write(&html_onnx, b"<!DOCTYPE html><html>404 Not Found</html>").unwrap();
+        assert!(validate_downloaded_model_file(&html_onnx, "vision.onnx").is_err());
+
+        let bad_json = tmp.path().join("tokenizer.json");
+        fs::write(&bad_json, b"not json at all").unwrap();
+        assert!(validate_downloaded_model_file(&bad_json, "tokenizer.json").is_err());
+
+        let bad_dll = tmp.path().join("onnxruntime.dll");
+        fs::write(&bad_dll, b"NOT_A_PE_BINARY").unwrap();
+        assert!(validate_downloaded_model_file(&bad_dll, "onnxruntime.dll").is_err());
+
+        let ok_dll = tmp.path().join("good.dll");
+        fs::write(&ok_dll, b"MZ\x90\x00dummy-pe").unwrap();
+        assert!(validate_downloaded_model_file(&ok_dll, "onnxruntime.dll").is_ok());
+
+        let ok_json = tmp.path().join("good.json");
+        fs::write(&ok_json, b"{\"version\":\"1.0\"}").unwrap();
+        assert!(validate_downloaded_model_file(&ok_json, "tokenizer.json").is_ok());
     }
 
     #[test]

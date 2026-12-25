@@ -76,7 +76,10 @@ pub use hdr_export::ExportColorSpace;
 pub use l3_dispatch::classify_ui_graphics_chroma_444;
 pub use l3_host::{L3CodecInfo, L3HostStatus, L3RejectedCodec};
 pub use lossless_ops::ScrubOptions;
-pub use mem_budget::{global_transcode_budget, precheck_image_header_64k, HeaderPrecheck, PixelByteBudget};
+pub use mem_budget::{
+    global_budget, global_preview_budget, global_thumb_fg_budget, global_transcode_budget,
+    precheck_image_header_64k, BudgetPool, HeaderPrecheck, PixelByteBudget,
+};
 pub use palette::{extract, PaletteColor, MAX_PALETTE};
 pub use preview::PreviewDirectOutcome;
 pub use resize::{DEFAULT_PREVIEW_MAX_EDGE, DEFAULT_THUMB_MAX_EDGE, DEFAULT_WEBP_QUALITY};

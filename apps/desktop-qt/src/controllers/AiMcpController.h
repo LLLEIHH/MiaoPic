@@ -160,6 +160,7 @@ public:
     Q_INVOKABLE void toggleChatSidebar() { setChatSidebarOpen(!m_chatSidebarOpen); }
     Q_INVOKABLE void refreshChatSessions();
     Q_INVOKABLE void createChatSession(const QString& title = QString());
+    Q_INVOKABLE void deleteChatSession(const QString& sessionId);
     Q_INVOKABLE void selectChatSession(const QString& sessionId);
     Q_INVOKABLE void sendChatMessage(const QString& text, bool attachImages = false);
     Q_INVOKABLE void runVisionBatch(const QString& mode, const QStringList& assetIds);
@@ -429,6 +430,13 @@ private:
     uint64_t m_lastRefreshedLibEpoch = 0;
     QString m_lastRefreshedDbPath;
     bool m_autoStartApplied = false;
+    uint64_t m_configSeq = 0;
+    uint64_t m_stackDrawerSeq = 0;
+    uint64_t m_nlSearchSeq = 0;
+    uint64_t m_cropSearchSeq = 0;
+    uint64_t m_imageSearchSeq = 0;
+    uint64_t m_suggestedTagsSeq = 0;
+    uint64_t m_cullingScanSeq = 0;
 
     bool m_chatSidebarOpen = false;
     QVariantList m_chatSessions;
@@ -438,6 +446,7 @@ private:
     QString m_chatStatusText;
 
     bool m_aiTaskRunning = false;
+    bool m_aiTaskIsGlobal = false;
     QString m_aiTaskLabel;
     int m_aiTaskDone = 0;
     int m_aiTaskTotal = 0;

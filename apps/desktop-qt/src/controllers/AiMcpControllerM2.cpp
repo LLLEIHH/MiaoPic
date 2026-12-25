@@ -89,6 +89,42 @@ void AiMcpController::createChatSession(const QString& title) {
         dbUtf8.constData(), titleUtf8.constData());
 }
 
+void AiMcpController::deleteChatSession(const QString& sessionId) {
+    const QString sid = sessionId.trimmed();
+    if (sid.isEmpty() || !m_engine || !m_engine->engineHandle().isValid() || !m_library ||
+        !m_library->libraryOpen()) {
+        return;
+    }
+    if (m_library->readOnly()) {
+        showToast(QStringLiteral("只读素材库禁止删除对话会话"), QStringLiteral("error"));
+        return;
+    }
+    if (m_chatBusy && m_activeSessionId == sid) {
+        showToast(QStringLiteral("当前对话正在回复中，请稍后再删除"), QStringLiteral("info"));
+        return;
+    }
+    const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
+    const QByteArray sidUtf8 = sid.toUtf8();
+    dispatchForLibrary(
+        m_engine->engineHandle(), m_engine->dispatcher(), this,
+        miaopic_ai_chat_delete_session_async,
+        [this, sid](const FfiCallResult& res) {
+            if (!res.isOk()) {
+                showToast(QStringLiteral("删除对话失败：%1").arg(res.message),
+                          QStringLiteral("error"));
+                return;
+            }
+            if (m_activeSessionId == sid) {
+                m_activeSessionId.clear();
+                m_chatMessages.clear();
+                emit chatStateChanged();
+            }
+            refreshChatSessions();
+            showToast(QStringLiteral("已删除对话"), QStringLiteral("ok"));
+        },
+        dbUtf8.constData(), sidUtf8.constData());
+}
+
 void AiMcpController::selectChatSession(const QString& sessionId) {
     if (sessionId.isEmpty() || sessionId == m_activeSessionId) return;
     m_activeSessionId = sessionId;
@@ -123,6 +159,9 @@ void AiMcpController::sendChatMessage(const QString& text, bool attachImages) {
     }
 
     if (m_activeSessionId.isEmpty()) {
+        m_chatBusy = true;
+        m_chatStatusText = QStringLiteral("正在创建对话...");
+        emit chatBusyChanged();
         const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
         const QByteArray titleUtf8 = clean.left(24).toUtf8();
         dispatchForLibrary(
@@ -130,6 +169,9 @@ void AiMcpController::sendChatMessage(const QString& text, bool attachImages) {
             miaopic_ai_chat_create_session_async,
             [this, clean, attachImages](const FfiCallResult& res) {
                 if (!res.isOk()) {
+                    m_chatBusy = false;
+                    m_chatStatusText.clear();
+                    emit chatBusyChanged();
                     showToast(QStringLiteral("创建对话失败：%1").arg(res.message),
                               QStringLiteral("error"));
                     return;
@@ -138,6 +180,14 @@ void AiMcpController::sendChatMessage(const QString& text, bool attachImages) {
                                              .value(QStringLiteral("session"))
                                              .toObject();
                 const QString sid = sess.value(QStringLiteral("id")).toString();
+                if (sid.isEmpty()) {
+                    m_chatBusy = false;
+                    m_chatStatusText.clear();
+                    emit chatBusyChanged();
+                    showToast(QStringLiteral("创建对话失败：未返回会话 ID"),
+                              QStringLiteral("error"));
+                    return;
+                }
                 m_activeSessionId = sid;
                 sendChatToSession(sid, clean, attachImages);
             },
@@ -216,6 +266,7 @@ void AiMcpController::runVisionBatch(const QString& mode, const QStringList& ass
     }
 
     m_aiTaskRunning = true;
+    m_aiTaskIsGlobal = false;
     m_aiTaskLabel = QStringLiteral("启动 AI 视觉分析...");
     m_aiTaskDone = 0;
     m_aiTaskTotal = targets.size();
@@ -262,6 +313,7 @@ void AiMcpController::buildSemanticIndex(const QStringList& assetIds) {
     }
 
     m_aiTaskRunning = true;
+    m_aiTaskIsGlobal = false;
     m_aiTaskLabel = QStringLiteral("构建语义向量索引");
     m_aiTaskDone = 0;
     m_aiTaskTotal = assetIds.size();
@@ -327,6 +379,7 @@ void AiMcpController::runNlSearch(const QString& naturalQuery) {
     const QString clean = naturalQuery.trimmed();
     if (clean.isEmpty()) return;
 
+    const uint64_t seq = ++m_nlSearchSeq;
     m_nlSearching = true;
     emit nlSearchChanged();
 
@@ -339,7 +392,8 @@ void AiMcpController::runNlSearch(const QString& naturalQuery) {
 
     dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_nl_search_async,
-        [this](const FfiCallResult& res) {
+        [this, seq](const FfiCallResult& res) {
+            if (seq != m_nlSearchSeq) return;
             m_nlSearching = false;
             if (!res.isOk()) {
                 emit nlSearchChanged();
@@ -412,6 +466,8 @@ void AiMcpController::runNlSearch(const QString& naturalQuery) {
 }
 
 void AiMcpController::clearNlSearchBanner() {
+    ++m_nlSearchSeq;
+    m_nlSearching = false;
     m_lastNlSearch.clear();
     emit nlSearchChanged();
 }

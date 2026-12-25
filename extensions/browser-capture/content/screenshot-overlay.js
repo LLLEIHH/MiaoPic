@@ -138,6 +138,10 @@
       border-color: var(--mp-border-subtle, rgba(255, 255, 255, 0.12));
       color: var(--mp-text-secondary, #cbd5e1);
     }
+    .mp-ss-btn:disabled {
+      opacity: 0.45;
+      cursor: wait;
+    }
   `;
 
   function clamp(v, lo, hi) {
@@ -220,6 +224,10 @@
   }
 
   async function commitDirectSave() {
+    if (!loadedImg) {
+      showToast("截图仍在加载，请稍候重试", "info", 1600);
+      return;
+    }
     const cropped = cropSelectionToDataUrl();
     if (!cropped) return;
     const payload = buildPayload(cropped);
@@ -238,6 +246,10 @@
   }
 
   function commitPickFolderSave() {
+    if (!loadedImg) {
+      showToast("截图仍在加载，请稍候重试", "info", 1600);
+      return;
+    }
     const cropped = cropSelectionToDataUrl();
     if (!cropped) return;
     const anchor = sel ? { x: sel.x + sel.w, y: sel.y + sel.h / 2, deltaX: 1, deltaY: 0 } : null;
@@ -349,6 +361,8 @@
       dimLabel.style.left = sel.y < 32 ? "6px" : "0px";
 
       if (!dragOp && sel.w >= 8 && sel.h >= 8) {
+        directBtn.disabled = !loadedImg;
+        folderBtn.disabled = !loadedImg;
         bar.style.display = "flex";
         const barW = 248;
         const barH = 42;
@@ -453,6 +467,7 @@
     bg.onload = () => {
       if (bgEl !== bg) return;
       loadedImg = bg;
+      syncVisual();
     };
     bg.onerror = () => {
       if (bgEl !== bg) return;

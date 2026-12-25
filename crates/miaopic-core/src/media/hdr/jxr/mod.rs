@@ -3,12 +3,14 @@
 #[cfg(windows)]
 pub(super) mod wic;
 
+use half::f16;
+
 use crate::error::{MiaoError, MiaoResult};
 use crate::media::decode::DecodedImage;
 
 #[cfg(windows)]
 use super::math::write_f16_rgba;
-use super::math::SDR_REF_WHITE_NITS;
+use super::math::{Cicp, SDR_REF_WHITE_NITS};
 use super::{HdrKind, HdrLinearImage, HdrMetadata, ToneMapOperator};
 
 const WINDOWS_SCRGB_WHITE_NITS: f32 = 80.0;
@@ -96,6 +98,7 @@ pub struct JxrHeaderInfo {
     pub alpha_byte_count: Option<u32>,
     pub has_wmphoto_codestream: bool,
     pub icc_hdr_kind: HdrKind,
+    pub icc_cicp: Option<Cicp>,
 }
 
 /// 匹配 ISO/IEC 29199-2 Annex A `PKPixelFormat` 16 字节 GUID。
@@ -148,8 +151,8 @@ pub fn parse_jxr_header(bytes: &[u8]) -> MiaoResult<JxrHeaderInfo> {
     }
 
     let (mut width, mut height, mut orientation, mut image_offset, mut image_byte_count) = (0, 0, 0, 0, 0);
-    let (mut pixel_format, mut alpha_offset, mut alpha_byte_count, mut icc_hdr_kind) =
-        (JxrPixelFormat::Unknown, None, None, HdrKind::None);
+    let (mut pixel_format, mut alpha_offset, mut alpha_byte_count, mut icc_hdr_kind, mut icc_cicp) =
+        (JxrPixelFormat::Unknown, None, None, HdrKind::None, None);
 
     for i in 0..entry_count {
         let base = entries_start + i * 12;
@@ -179,7 +182,9 @@ pub fn parse_jxr_header(bytes: &[u8]) -> MiaoResult<JxrHeaderInfo> {
                 let off = val as usize;
                 let end = off.saturating_add(count as usize).min(bytes.len());
                 if off < end {
-                    icc_hdr_kind = detect_hdr_from_icc(&bytes[off..end]);
+                    let (kind, cicp) = detect_hdr_from_icc(&bytes[off..end]);
+                    icc_hdr_kind = kind;
+                    icc_cicp = cicp;
                 }
             }
             _ => {}
@@ -215,6 +220,7 @@ pub fn parse_jxr_header(bytes: &[u8]) -> MiaoResult<JxrHeaderInfo> {
         alpha_byte_count,
         has_wmphoto_codestream: has_wmphoto,
         icc_hdr_kind,
+        icc_cicp,
     })
 }
 
@@ -237,14 +243,60 @@ fn parse_wmphoto_dimensions(stream: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
-fn detect_hdr_from_icc(icc: &[u8]) -> HdrKind {
+fn detect_hdr_from_icc(icc: &[u8]) -> (HdrKind, Option<Cicp>) {
     if let Some(cicp) = super::detect_hdr_from_icc_profile(icc) {
-        return HdrKind::from_transfer(cicp.transfer);
+        return (HdrKind::from_transfer(cicp.transfer), Some(cicp));
     }
     if super::extract_icc_description_ascii(icc).is_some_and(|d| d.to_ascii_lowercase().contains("scrgb")) {
-        return HdrKind::SceneLinear;
+        return (HdrKind::SceneLinear, None);
     }
-    HdrKind::None
+    (HdrKind::None, None)
+}
+
+/// 将 16-bit 整数 PQ/HLG 像素直接按 BT.2100 EOTF + 色域矩阵线性化为 BT.2408 scRGB `RGBA16F`，
+/// 彻底绕过 Windows WIC 整数→浮点转换强制施加的 sRGB EOTF。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn decode_pq_hlg_u16_to_scrgb(
+    samples16: &[u16],
+    w: u32,
+    h: u32,
+    cicp: Cicp,
+) -> MiaoResult<(Vec<u16>, f32)> {
+    let pixel_count = (w as usize)
+        .checked_mul(h as usize)
+        .ok_or_else(|| MiaoError::DecodeFailed("JXR 图像尺寸溢出".into()))?;
+    if samples16.len() < pixel_count.saturating_mul(4) {
+        return Err(MiaoError::DecodeFailed("JXR 16-bit 像素缓冲长度不足".into()));
+    }
+    let rgba16f = super::avif::rgba16_to_linear_scrgb(samples16, w, h, cicp);
+    let peak_val = if pixel_count >= 65_536 {
+        use rayon::prelude::*;
+        rgba16f
+            .par_chunks_exact(4)
+            .map(|px| {
+                let r = f16::from_bits(px[0]).to_f32();
+                let g = f16::from_bits(px[1]).to_f32();
+                let b = f16::from_bits(px[2]).to_f32();
+                if r.is_finite() && g.is_finite() && b.is_finite() {
+                    r.max(g).max(b).max(1.0_f32)
+                } else {
+                    1.0_f32
+                }
+            })
+            .reduce(|| 1.0_f32, f32::max)
+    } else {
+        let mut peak = 1.0_f32;
+        for px in rgba16f.chunks_exact(4) {
+            let r = f16::from_bits(px[0]).to_f32();
+            let g = f16::from_bits(px[1]).to_f32();
+            let b = f16::from_bits(px[2]).to_f32();
+            if r.is_finite() && g.is_finite() && b.is_finite() {
+                peak = peak.max(r).max(g).max(b);
+            }
+        }
+        peak
+    };
+    Ok((rgba16f, peak_val))
 }
 
 pub fn probe_jxr_metadata(bytes: &[u8]) -> Option<HdrMetadata> {
@@ -293,44 +345,61 @@ pub fn decode_jxr_hdr(bytes: &[u8]) -> MiaoResult<HdrLinearImage> {
 
     #[cfg(windows)]
     {
-        let (w, h, rgba_f32) = wic::decode_jxr_rgba_f32(bytes)?;
-        let pixel_count = (w as usize)
-            .checked_mul(h as usize)
-            .ok_or_else(|| MiaoError::DecodeFailed("JXR 图像尺寸溢出".into()))?;
-        if rgba_f32.len() < pixel_count * 4 {
-            return Err(MiaoError::DecodeFailed("JXR 浮点像素缓冲长度不足".into()));
-        }
+        // 16-bit 整数格式携带 PQ/HLG ICC 时，必须走 WIC `64bppRGBA` 保留原始非线性码值再套用 PQ/HLG EOTF，
+        // 严禁走 `128bppRGBAFloat`（WIC 会强行施加 sRGB EOTF 破坏 PQ/HLG 亮度曲线）。
+        let is_icc_pq_hlg_int = !info.pixel_format.is_hdr_linear()
+            && matches!(info.icc_hdr_kind, HdrKind::DisplayPQ | HdrKind::DisplayHLG);
 
-        let is_hdr = info.pixel_format.is_hdr_linear() || info.icc_hdr_kind.is_hdr();
-        let scale = if info.pixel_format.is_windows_80nit_scrgb() { WINDOWS_SCRGB_TO_BT2408 } else { 1.0 };
-        let mut rgba16f = vec![0u16; pixel_count * 4];
-        let peak_val = if pixel_count >= 65_536 {
-            use rayon::prelude::*;
-            rgba16f
-                .par_chunks_exact_mut(4)
-                .zip(rgba_f32[..pixel_count * 4].par_chunks_exact(4))
-                .map(|(dst, src)| {
-                    let rgb = [src[0] * scale, src[1] * scale, src[2] * scale];
-                    write_f16_rgba(dst, rgb, src[3]);
-                    if rgb.iter().all(|v| v.is_finite()) {
-                        rgb[0].max(rgb[1]).max(rgb[2]).max(1.0_f32)
-                    } else {
-                        1.0_f32
-                    }
-                })
-                .reduce(|| 1.0_f32, f32::max)
+        let (w, h, rgba16f, peak_val, profile_label) = if is_icc_pq_hlg_int {
+            let (w, h, samples16) = wic::decode_wic_rgba16(bytes)?;
+            let cicp = info.icc_cicp.unwrap_or_else(|| {
+                let tf = if info.icc_hdr_kind == HdrKind::DisplayHLG { 18 } else { 16 };
+                Cicp::from_raw(9, tf, 0, true)
+            });
+            let (rgba16f, peak_val) = decode_pq_hlg_u16_to_scrgb(&samples16, w, h, cicp)?;
+            let label = format!("{} ({})", info.pixel_format.label(), cicp.profile_label());
+            (w, h, rgba16f, peak_val, label)
         } else {
-            let mut peak = 1.0_f32;
-            for (src, dst) in rgba_f32.chunks_exact(4).take(pixel_count).zip(rgba16f.chunks_exact_mut(4)) {
-                let rgb = [src[0] * scale, src[1] * scale, src[2] * scale];
-                if rgb.iter().all(|v| v.is_finite()) {
-                    peak = peak.max(rgb[0]).max(rgb[1]).max(rgb[2]);
-                }
-                write_f16_rgba(dst, rgb, src[3]);
+            let (w, h, rgba_f32) = wic::decode_jxr_rgba_f32(bytes)?;
+            let pixel_count = (w as usize)
+                .checked_mul(h as usize)
+                .ok_or_else(|| MiaoError::DecodeFailed("JXR 图像尺寸溢出".into()))?;
+            if rgba_f32.len() < pixel_count * 4 {
+                return Err(MiaoError::DecodeFailed("JXR 浮点像素缓冲长度不足".into()));
             }
-            peak
+
+            let scale = if info.pixel_format.is_windows_80nit_scrgb() { WINDOWS_SCRGB_TO_BT2408 } else { 1.0 };
+            let mut rgba16f = vec![0u16; pixel_count * 4];
+            let peak_val = if pixel_count >= 65_536 {
+                use rayon::prelude::*;
+                rgba16f
+                    .par_chunks_exact_mut(4)
+                    .zip(rgba_f32[..pixel_count * 4].par_chunks_exact(4))
+                    .map(|(dst, src)| {
+                        let rgb = [src[0] * scale, src[1] * scale, src[2] * scale];
+                        write_f16_rgba(dst, rgb, src[3]);
+                        if rgb.iter().all(|v| v.is_finite()) {
+                            rgb[0].max(rgb[1]).max(rgb[2]).max(1.0_f32)
+                        } else {
+                            1.0_f32
+                        }
+                    })
+                    .reduce(|| 1.0_f32, f32::max)
+            } else {
+                let mut peak = 1.0_f32;
+                for (src, dst) in rgba_f32.chunks_exact(4).take(pixel_count).zip(rgba16f.chunks_exact_mut(4)) {
+                    let rgb = [src[0] * scale, src[1] * scale, src[2] * scale];
+                    if rgb.iter().all(|v| v.is_finite()) {
+                        peak = peak.max(rgb[0]).max(rgb[1]).max(rgb[2]);
+                    }
+                    write_f16_rgba(dst, rgb, src[3]);
+                }
+                peak
+            };
+            (w, h, rgba16f, peak_val, info.pixel_format.label().to_string())
         };
 
+        let is_hdr = info.pixel_format.is_hdr_linear() || info.icc_hdr_kind.is_hdr();
         let exif_orient = jxr_orientation_to_exif(info.orientation);
         let (rgba16f, out_w, out_h) = if jxr_needs_orient(w, h, &info, exif_orient) {
             crate::media::decode::orient_interleaved(rgba16f, w, h, 4, exif_orient)
@@ -363,7 +432,7 @@ pub fn decode_jxr_hdr(bytes: &[u8]) -> MiaoResult<HdrLinearImage> {
             rgba16f,
             bit_depth: info.pixel_format.bit_depth(),
             max_nits,
-            profile_label: info.pixel_format.label().to_string(),
+            profile_label,
         })
     }
 

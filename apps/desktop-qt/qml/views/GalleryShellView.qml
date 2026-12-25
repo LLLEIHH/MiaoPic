@@ -39,6 +39,7 @@ Item {
     property int selectedCardRating: 0
     property int ctrlWheelFallbackAccum: 0
     property bool suppressNextSelectionPredecode: false
+    property int layoutUpdateTick: 0
 
     readonly property bool hasSubfolders: LibraryController.currentSubfolderCount > 0
     readonly property real baseTopPadding: galleryRoot.topSafeInset + (topBanners.visible ? (topBanners.implicitHeight + 8) : 0)
@@ -156,9 +157,12 @@ Item {
         relayoutTimer.stop()
         galleryRoot.inspectorTransitionActive = true
         galleryRoot.pendingTransitionTargetWidth = targetViewportWidth
+        const beforeTick = galleryRoot.layoutUpdateTick
         viewport.beginLayoutTransition()
         LibraryController.recomputeLayout(targetViewportWidth, AppShellController.galleryColumns, AppShellController.activeViewMode, AppShellController.showCardMeta ? 50.0 : 0.0)
-        if (!viewport.layoutTransitionActive) viewport.finishLayoutTransition()
+        if (galleryRoot.layoutUpdateTick === beforeTick || !viewport.layoutTransitionActive) {
+            viewport.finishLayoutTransition()
+        }
     }
 
     function finishInspectorTransition(): void {
@@ -244,12 +248,26 @@ Item {
     Connections {
         target: LibraryController
         function onFilterChanged(): void { viewport.clearSelection(); viewport.resetScrollOnNextLayout() }
+        function onLayoutUpdated(): void { galleryRoot.layoutUpdateTick += 1 }
         function onSnapshotChanged(): void {
             if (viewport.selectedIndex >= LibraryController.currentAssetCount) viewport.clearSelection()
             galleryRoot.triggerLayout(true)
             galleryRoot.syncSelectionState()
         }
         function onSingleCardDataChanged(itemIndex: int): void { if (itemIndex === galleryRoot.selectedCardIndex) galleryRoot.syncSelectionState() }
+    }
+
+    Connections {
+        target: OrganizeController
+        function onAssetsRemoved(removedIds: var, mode: string): void {
+            if (mode === "restore" || !removedIds || removedIds.length === 0 || galleryRoot.selectedAssetIds.length === 0) return
+            for (let i = 0; i < galleryRoot.selectedAssetIds.length; ++i) {
+                if (removedIds.indexOf(galleryRoot.selectedAssetIds[i]) >= 0) {
+                    viewport.clearSelection()
+                    return
+                }
+            }
+        }
     }
 
     Timer { id: relayoutTimer; interval: 16; repeat: false; onTriggered: galleryRoot.triggerLayout(true) }

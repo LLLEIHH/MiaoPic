@@ -370,3 +370,171 @@ fn only_trashed_query_and_count_stay_strictly_isolated_from_gallery() {
     assert_eq!(crate::db::count_assets(db.conn(), &trash_q).unwrap(), 1);
     assert_eq!(crate::db::query_assets(db.conn(), &trash_q).unwrap()[0].id, trashed);
 }
+
+#[test]
+fn stack_cover_trash_restore_permanent_index_only_folder_delete_and_remote_delete_keep_members_visible() {
+    use crate::db::stacks::{self, StackKind};
+    use crate::db::{folders, query_assets, AssetQuery};
+    use crate::sync::merge;
+    use crate::sync::oplog::{OpEntry, OpKind};
+
+    let collapsed_ids = |conn: &Connection| -> Vec<String> {
+        let q = AssetQuery {
+            collapse_stacks: true,
+            ..Default::default()
+        };
+        query_assets(conn, &q).unwrap().into_iter().map(|c| c.id).collect()
+    };
+
+    // 1) Trash + Restore（3 成员叠顺延封面 + 损坏 NULL 封面恢复自愈 + 2 成员叠自动解散）
+    {
+        let (mut db, _tmp) = open_db();
+        let root = add_root(db.conn(), "D:/lib");
+        let a1 = add_asset(db.conn(), &root, "a1.png");
+        let a2 = add_asset(db.conn(), &root, "a2.png");
+        let a3 = add_asset(db.conn(), &root, "a3.png");
+        let s3 = stacks::create_stack(
+            db.conn(),
+            StackKind::Manual,
+            "s3",
+            &[a1.clone(), a2.clone(), a3.clone()],
+            Some(&a1),
+        )
+        .unwrap();
+
+        // 移封面 a1 进回收站：封面应顺延为 a2，折叠视图立即可见 a2
+        remove_assets(db.conn_mut(), one(&a1), AssetRemoveMode::Trash).unwrap();
+        assert_eq!(collapsed_ids(db.conn()), vec![a2.clone()]);
+        assert_eq!(
+            stacks::get_stack_info(db.conn(), &s3.id).unwrap().unwrap().cover_asset_id.as_deref(),
+            Some(a2.as_str())
+        );
+
+        // 恢复 a1：现有封面 a2 有效，折叠视图仍正常展示
+        remove_assets(db.conn_mut(), one(&a1), AssetRemoveMode::Restore).unwrap();
+        assert_eq!(collapsed_ids(db.conn()), vec![a2.clone()]);
+
+        // 模拟历史旧库遗留的 NULL 封面：恢复任意成员应自动修复封面
+        db.conn()
+            .execute("UPDATE assets SET is_trashed = 1 WHERE id = ?1", [&a1])
+            .unwrap();
+        db.conn()
+            .execute("UPDATE asset_stacks SET cover_asset_id = NULL WHERE id = ?1", [&s3.id])
+            .unwrap();
+        remove_assets(db.conn_mut(), one(&a1), AssetRemoveMode::Restore).unwrap();
+        assert_eq!(collapsed_ids(db.conn()).len(), 1, "恢复后应自动修复 NULL 封面");
+
+        // 2 成员叠移封面进回收站：自动解散叠，剩余成员 b2 在折叠视图立即可见
+        let b1 = add_asset(db.conn(), &root, "b1.png");
+        let b2 = add_asset(db.conn(), &root, "b2.png");
+        let s2 = stacks::create_stack(
+            db.conn(),
+            StackKind::Manual,
+            "s2",
+            &[b1.clone(), b2.clone()],
+            Some(&b1),
+        )
+        .unwrap();
+        remove_assets(db.conn_mut(), one(&b1), AssetRemoveMode::Trash).unwrap();
+        assert!(stacks::get_stack_info(db.conn(), &s2.id).unwrap().is_none());
+        let visible = collapsed_ids(db.conn());
+        assert!(visible.contains(&b2), "2 成员叠封面进回收站后剩余成员必须可见");
+    }
+
+    // 2) Permanent 删除封面（3 成员顺延 + 2 成员解散）
+    {
+        let (mut db, tmp) = open_db();
+        let lib = tmp.path().join("perm_lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        for name in ["p1.png", "p2.png", "p3.png"] {
+            std::fs::write(lib.join(name), b"img").unwrap();
+        }
+        let root = add_root(db.conn(), &lib.to_string_lossy());
+        let p1 = add_asset(db.conn(), &root, "p1.png");
+        let p2 = add_asset(db.conn(), &root, "p2.png");
+        let p3 = add_asset(db.conn(), &root, "p3.png");
+        let st = stacks::create_stack(
+            db.conn(),
+            StackKind::Manual,
+            "perm",
+            &[p1.clone(), p2.clone(), p3.clone()],
+            Some(&p1),
+        )
+        .unwrap();
+
+        remove_assets(db.conn_mut(), one(&p1), AssetRemoveMode::Permanent).unwrap();
+        assert_eq!(collapsed_ids(db.conn()), vec![p2.clone()]);
+        remove_assets(db.conn_mut(), one(&p2), AssetRemoveMode::Permanent).unwrap();
+        assert!(stacks::get_stack_info(db.conn(), &st.id).unwrap().is_none());
+        assert_eq!(collapsed_ids(db.conn()), vec![p3]);
+    }
+
+    // 3) IndexOnly 移除封面
+    {
+        let (mut db, _tmp) = open_db();
+        let root = add_root(db.conn(), "D:/lib");
+        let i1 = add_asset(db.conn(), &root, "i1.png");
+        let i2 = add_asset(db.conn(), &root, "i2.png");
+        let i3 = add_asset(db.conn(), &root, "i3.png");
+        stacks::create_stack(
+            db.conn(),
+            StackKind::Manual,
+            "idx",
+            &[i1.clone(), i2.clone(), i3.clone()],
+            Some(&i1),
+        )
+        .unwrap();
+
+        remove_assets(db.conn_mut(), one(&i1), AssetRemoveMode::IndexOnly).unwrap();
+        assert_eq!(collapsed_ids(db.conn()), vec![i2]);
+    }
+
+    // 4) folders::delete_with_exclusive_assets 删除封面
+    {
+        let (mut db, _tmp) = open_db();
+        let root = add_root(db.conn(), "D:/lib");
+        let f1 = add_asset(db.conn(), &root, "f1.png");
+        let f2 = add_asset(db.conn(), &root, "f2.png");
+        let f3 = add_asset(db.conn(), &root, "f3.png");
+        let folder = folders::create(db.conn(), None, "独占目录").unwrap();
+        assign_folders(db.conn_mut(), one(&f1), one(&folder.id), AssignMode::Add).unwrap();
+        stacks::create_stack(
+            db.conn(),
+            StackKind::Manual,
+            "fstack",
+            &[f1.clone(), f2.clone(), f3.clone()],
+            Some(&f1),
+        )
+        .unwrap();
+
+        folders::delete_with_exclusive_assets(db.conn_mut(), &folder.id).unwrap();
+        assert_eq!(collapsed_ids(db.conn()), vec![f2]);
+    }
+
+    // 5) 远端同步 OpKind::AssetDelete 删除封面
+    {
+        let (db, _tmp) = open_db();
+        merge::ensure_sync_tables(db.conn()).unwrap();
+        let root = add_root(db.conn(), "D:/lib");
+        let r1 = add_asset(db.conn(), &root, "r1.png");
+        let r2 = add_asset(db.conn(), &root, "r2.png");
+        let r3 = add_asset(db.conn(), &root, "r3.png");
+        stacks::create_stack(
+            db.conn(),
+            StackKind::Manual,
+            "rstack",
+            &[r1.clone(), r2.clone(), r3.clone()],
+            Some(&r1),
+        )
+        .unwrap();
+
+        let del_op = OpEntry {
+            op_id: "op_del_cover".into(),
+            hlc: "9999999999999-0001-remote".into(),
+            device_id: "remote".into(),
+            kind: OpKind::AssetDelete { id: r1 },
+        };
+        assert!(merge::apply_op(db.conn(), &root, &del_op).unwrap());
+        assert_eq!(collapsed_ids(db.conn()), vec![r2]);
+    }
+}

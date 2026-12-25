@@ -802,8 +802,13 @@ fn apply_op_outcome_inner(
             if let Some(dirty) = deferred_fts.as_deref_mut() {
                 dirty.remove(&target_id);
             }
+            let affected_stacks = crate::db::stacks::collect_stack_ids_for_assets(
+                conn,
+                std::slice::from_ref(&target_id),
+            )?;
             let _ = crate::db::fts::delete_row(conn, &target_id);
             conn.execute("DELETE FROM assets WHERE id = ?1", params![&target_id])?;
+            crate::db::stacks::repair_stacks(conn, &affected_stacks, ts)?;
             crate::color::index::invalidate_conn(conn);
             crate::vector::index::invalidate_conn(conn);
             finalize_delete(conn, "asset", id, &target_id, "__base", &op.hlc)
@@ -840,6 +845,19 @@ fn apply_op_outcome_inner(
                         "UPDATE assets SET is_trashed = ?2, trashed_at = ?3, updated_at = ?4, hlc_ts = ?5 WHERE id = ?1",
                     )?
                     .execute(params![&target_id, i64::from(*is_trashed), norm_at, ts, op.hlc])?;
+                    let affected_stacks = crate::db::stacks::collect_stack_ids_for_assets(
+                        conn,
+                        std::slice::from_ref(&target_id),
+                    )?;
+                    if *is_trashed {
+                        crate::db::stacks::repair_stacks(conn, &affected_stacks, ts)?;
+                    } else {
+                        crate::db::stacks::repair_stacks_if_cover_invalid(
+                            conn,
+                            &affected_stacks,
+                            ts,
+                        )?;
+                    }
                 }
             }
             write_claim_field(conn, "asset", &target_id, field_key, &op.hlc)?;

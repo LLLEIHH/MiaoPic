@@ -12,7 +12,7 @@ use crate::error::{MiaoError, MiaoResult};
 use crate::media::decode::{validate_decode_dims, DecodedImage};
 use crate::media::resize::fit_dimensions;
 
-use super::isobmff::{self, IsobmffProbe};
+use super::isobmff::{self, IsobmffProbe, IsobmffTransform};
 use super::math::{
     linear_to_srgb, linearize_transfer, mul_mat3, pq_u16_to_scrgb_lut, primaries_to_rec709_matrix,
     soft_gamut_compress, srgb_u8_to_f16_bits_lut, u8_to_f16_bits_lut, write_f16_rgba, Cicp,
@@ -604,10 +604,11 @@ fn maybe_transform_rgba8(
     probe: &IsobmffProbe,
     already_oriented: bool,
 ) -> (u32, u32, Vec<u8>) {
-    if already_oriented || (probe.rotation_quarter_turns == 0 && probe.mirror_axis.is_none()) {
+    if already_oriented || !probe.has_transforms() {
         return (width, height, pixels);
     }
-    transform_rgba_chunks(&pixels, width, height, probe.rotation_quarter_turns, probe.mirror_axis)
+    let transforms = probe.ordered_transforms();
+    apply_isobmff_transforms(&pixels, width, height, &transforms)
 }
 
 fn maybe_transform_rgba16(
@@ -617,75 +618,105 @@ fn maybe_transform_rgba16(
     probe: &IsobmffProbe,
     already_oriented: bool,
 ) -> (u32, u32, Vec<u16>) {
-    if already_oriented || (probe.rotation_quarter_turns == 0 && probe.mirror_axis.is_none()) {
+    if already_oriented || !probe.has_transforms() {
         return (width, height, pixels);
     }
-    transform_rgba_chunks(&pixels, width, height, probe.rotation_quarter_turns, probe.mirror_axis)
+    let transforms = probe.ordered_transforms();
+    apply_isobmff_transforms(&pixels, width, height, &transforms)
 }
 
-/// 按 ISO/IEC 23008-12 规范应用 `irot`（逆时针 90°×k）与 `imir`（0=上下翻转，1=左右翻转）。
-pub(super) fn transform_rgba_chunks<T: Copy + Default>(
+/// 按 ISO/IEC 23008-12 规范严格依 `ipma` 顺序依次应用 `irot`（逆时针 90°×k）与 `imir`（0=上下翻转，1=左右翻转）。
+pub(super) fn apply_isobmff_transforms<T: Copy + Default>(
+    src: &[T],
+    width: u32,
+    height: u32,
+    transforms: &[IsobmffTransform],
+) -> (u32, u32, Vec<T>) {
+    let mut cur_w = width as usize;
+    let mut cur_h = height as usize;
+    let mut cur = src.to_vec();
+
+    for &tr in transforms {
+        match tr {
+            IsobmffTransform::RotateCcw(q) => match q & 0x03 {
+                1 => {
+                    let mut out = vec![T::default(); cur_w * cur_h * 4];
+                    for y in 0..cur_h {
+                        for x in 0..cur_w {
+                            let (dx, dy) = (y, cur_w - 1 - x);
+                            let s = (y * cur_w + x) * 4;
+                            let d = (dy * cur_h + dx) * 4;
+                            out[d..d + 4].copy_from_slice(&cur[s..s + 4]);
+                        }
+                    }
+                    std::mem::swap(&mut cur_w, &mut cur_h);
+                    cur = out;
+                }
+                2 => {
+                    let mut out = vec![T::default(); cur_w * cur_h * 4];
+                    for y in 0..cur_h {
+                        for x in 0..cur_w {
+                            let (dx, dy) = (cur_w - 1 - x, cur_h - 1 - y);
+                            let s = (y * cur_w + x) * 4;
+                            let d = (dy * cur_w + dx) * 4;
+                            out[d..d + 4].copy_from_slice(&cur[s..s + 4]);
+                        }
+                    }
+                    cur = out;
+                }
+                3 => {
+                    let mut out = vec![T::default(); cur_w * cur_h * 4];
+                    for y in 0..cur_h {
+                        for x in 0..cur_w {
+                            let (dx, dy) = (cur_h - 1 - y, x);
+                            let s = (y * cur_w + x) * 4;
+                            let d = (dy * cur_h + dx) * 4;
+                            out[d..d + 4].copy_from_slice(&cur[s..s + 4]);
+                        }
+                    }
+                    std::mem::swap(&mut cur_w, &mut cur_h);
+                    cur = out;
+                }
+                _ => {}
+            },
+            IsobmffTransform::Mirror(axis) => {
+                let mut flipped = vec![T::default(); cur_w * cur_h * 4];
+                for y in 0..cur_h {
+                    for x in 0..cur_w {
+                        let (dx, dy) = if (axis & 0x01) == 0 {
+                            (x, cur_h - 1 - y)
+                        } else {
+                            (cur_w - 1 - x, y)
+                        };
+                        let s = (y * cur_w + x) * 4;
+                        let d = (dy * cur_w + dx) * 4;
+                        flipped[d..d + 4].copy_from_slice(&cur[s..s + 4]);
+                    }
+                }
+                cur = flipped;
+            }
+        }
+    }
+
+    (cur_w as u32, cur_h as u32, cur)
+}
+
+#[cfg(test)]
+fn transform_rgba_chunks<T: Copy + Default>(
     src: &[T],
     width: u32,
     height: u32,
     rot_ccw: u8,
     mirror_axis: Option<u8>,
 ) -> (u32, u32, Vec<T>) {
-    let (w, h) = (width as usize, height as usize);
-    let (rot_w, rot_h, mut cur) = match rot_ccw & 0x03 {
-        1 => {
-            let mut out = vec![T::default(); w * h * 4];
-            for y in 0..h {
-                for x in 0..w {
-                    let (dx, dy) = (y, w - 1 - x);
-                    let s = (y * w + x) * 4;
-                    let d = (dy * h + dx) * 4;
-                    out[d..d + 4].copy_from_slice(&src[s..s + 4]);
-                }
-            }
-            (h, w, out)
-        }
-        2 => {
-            let mut out = vec![T::default(); w * h * 4];
-            for y in 0..h {
-                for x in 0..w {
-                    let (dx, dy) = (w - 1 - x, h - 1 - y);
-                    let s = (y * w + x) * 4;
-                    let d = (dy * w + dx) * 4;
-                    out[d..d + 4].copy_from_slice(&src[s..s + 4]);
-                }
-            }
-            (w, h, out)
-        }
-        3 => {
-            let mut out = vec![T::default(); w * h * 4];
-            for y in 0..h {
-                for x in 0..w {
-                    let (dx, dy) = (h - 1 - y, x);
-                    let s = (y * w + x) * 4;
-                    let d = (dy * h + dx) * 4;
-                    out[d..d + 4].copy_from_slice(&src[s..s + 4]);
-                }
-            }
-            (h, w, out)
-        }
-        _ => (w, h, src.to_vec()),
-    };
-
-    if let Some(axis) = mirror_axis {
-        let mut flipped = vec![T::default(); rot_w * rot_h * 4];
-        for y in 0..rot_h {
-            for x in 0..rot_w {
-                let (dx, dy) = if axis == 0 { (x, rot_h - 1 - y) } else { (rot_w - 1 - x, y) };
-                let s = (y * rot_w + x) * 4;
-                let d = (dy * rot_w + dx) * 4;
-                flipped[d..d + 4].copy_from_slice(&cur[s..s + 4]);
-            }
-        }
-        cur = flipped;
+    let mut seq = Vec::new();
+    if (rot_ccw & 0x03) != 0 {
+        seq.push(IsobmffTransform::RotateCcw(rot_ccw & 0x03));
     }
-
-    (rot_w as u32, rot_h as u32, cur)
+    if let Some(axis) = mirror_axis {
+        seq.push(IsobmffTransform::Mirror(axis & 0x01));
+    }
+    apply_isobmff_transforms(src, width, height, &seq)
 }
 
 #[cfg(test)]
@@ -714,6 +745,63 @@ mod tests {
         assert_eq!((wm, hm), (2, 1));
         assert_eq!(&rm[0..4], &[0, 255, 0, 255]);
         assert_eq!(&rm[4..8], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn ipma_preserves_non_commutative_imir_before_irot_order() {
+        fn make_box(ty: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut v = ((8 + payload.len()) as u32).to_be_bytes().to_vec();
+            v.extend_from_slice(ty);
+            v.extend_from_slice(payload);
+            v
+        }
+        // ipco: #1 ispe(2×1), #2 imir(1=左右翻转), #3 irot(1=90° CCW)
+        let mut ispe_body = vec![0u8; 4];
+        ispe_body.extend_from_slice(&2u32.to_be_bytes());
+        ispe_body.extend_from_slice(&1u32.to_be_bytes());
+        let mut ipco_body = Vec::new();
+        ipco_body.extend_from_slice(&make_box(b"ispe", &ispe_body));
+        ipco_body.extend_from_slice(&make_box(b"imir", &[1]));
+        ipco_body.extend_from_slice(&make_box(b"irot", &[1]));
+
+        // pitm: item 1; ipma: item 1 -> [1 (ispe), 2 (imir), 3 (irot)]
+        let pitm = make_box(b"pitm", &[0, 0, 0, 0, 0, 1]);
+        let mut ipma_body = vec![0u8; 4];
+        ipma_body.extend_from_slice(&1u32.to_be_bytes()); // entry_count = 1
+        ipma_body.extend_from_slice(&1u16.to_be_bytes()); // item_id = 1
+        ipma_body.push(3);
+        ipma_body.extend_from_slice(&[1, 2, 3]);
+        let mut iprp_body = make_box(b"ipco", &ipco_body);
+        iprp_body.extend_from_slice(&make_box(b"ipma", &ipma_body));
+
+        let mut meta_body = vec![0u8; 4];
+        meta_body.extend_from_slice(&pitm);
+        meta_body.extend_from_slice(&make_box(b"iprp", &iprp_body));
+        let mut avif = make_box(b"ftyp", b"avif\0\0\0\0mif1avif");
+        avif.extend_from_slice(&make_box(b"meta", &meta_body));
+
+        let probe = isobmff::probe_isobmff(&avif);
+        assert_eq!(
+            probe.transforms,
+            vec![IsobmffTransform::Mirror(1), IsobmffTransform::RotateCcw(1)],
+            "ipma 中 imir 在 irot 之前的顺序必须严格保留"
+        );
+
+        // 2×1: (0,0)=红, (1,0)=绿
+        let src: Vec<u8> = vec![255, 0, 0, 255, 0, 255, 0, 255];
+        // 先 imir(1) 得 [绿, 红]，再 irot(1=90° CCW) 得顶部红 (0,0)、底部绿 (0,1)
+        let (w_mi, h_mi, px_mi) = apply_isobmff_transforms(&src, 2, 1, &probe.transforms);
+        // 反向顺序先 irot(1) 得 [绿(top), 红(bot)]，再 imir(1)（1×2 左右翻转不变）仍为 [绿(top), 红(bot)]
+        let (_, _, px_im) = apply_isobmff_transforms(
+            &src,
+            2,
+            1,
+            &[IsobmffTransform::RotateCcw(1), IsobmffTransform::Mirror(1)],
+        );
+        assert_eq!((w_mi, h_mi), (1, 2));
+        assert_eq!(&px_mi[0..4], &[255, 0, 0, 255], "先 imir(1) 后 irot(1) 顶部应为红");
+        assert_eq!(&px_mi[4..8], &[0, 255, 0, 255], "先 imir(1) 后 irot(1) 底部应为绿");
+        assert_ne!(px_mi, px_im, "imir 与 irot 不可交换，顺序不同结果必须不同");
     }
 }
 

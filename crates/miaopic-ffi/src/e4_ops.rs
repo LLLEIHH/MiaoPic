@@ -1,7 +1,6 @@
 //! E4 FFI 业务实现：ReferencePack 多模态参考包、Watch Inbox 外部目录监听与浏览器采集令牌。
 
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -202,7 +201,8 @@ pub fn e4_feed_pack_to_comfyui_sync(
         }
     };
     let store = AiConfigStore::in_dir(config_dir);
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_guard = crate::ai_m2_ops::begin_bg_task_cancel();
+    let cancel = cancel_guard.token();
     let res = run_reference_pack_comfyui(
         &store,
         db_path,

@@ -5,10 +5,11 @@ use std::path::Path;
 use half::f16;
 
 use super::{
-    classify_pixel_format_guid, decode_jxr_hdr, decode_jxr_srgb, parse_jxr_header,
-    probe_jxr_metadata, JxrPixelFormat, WINDOWS_SCRGB_TO_BT2408,
+    classify_pixel_format_guid, decode_jxr_hdr, decode_jxr_srgb, decode_pq_hlg_u16_to_scrgb,
+    parse_jxr_header, probe_jxr_metadata, JxrPixelFormat, WINDOWS_SCRGB_TO_BT2408,
 };
 use crate::media::format::{detect_by_magic, detect_format, DetectedByMagic, ImageFormat};
+use crate::media::hdr::math::{Cicp, ColorPrimaries, TransferFunction};
 use crate::media::hdr::HdrKind;
 
 /// 构造一个最小合法 JPEG XR 容器头（用于跨平台纯 Rust IFD/WMPHOTO 单元测试）。
@@ -99,6 +100,63 @@ fn magic_and_ifd_header_classify_hdr_and_sdr_jxr() {
     // 24bppBGR (0x0C) -> SDR
     let sdr_bytes = build_synthetic_jxr_header(640, 480, 0x0C);
     assert!(probe_jxr_metadata(&sdr_bytes).is_none());
+}
+
+#[test]
+fn jxr_16bit_integer_pq_icc_uses_pq_eotf_instead_of_srgb_eotf() {
+    // 1) 构造 16-bit 整数 (64bppRGBA = 0x16) 并嵌入 BT.2020 PQ ICC (CICP 9/16) 的合成 JXR 头
+    let pq_icc = moxcms::ColorProfile::new_bt2020_pq().encode().expect("encode BT.2020 PQ ICC");
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&[0x49, 0x49, 0xBC, 0x01]);
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    buf.extend_from_slice(&5u16.to_le_bytes()); // 5 IFD entries
+    let guid_offset: u32 = 8 + 2 + 5 * 12 + 4;
+    let stream_offset: u32 = guid_offset + 16;
+    let icc_offset: u32 = stream_offset + 16;
+    for (tag, ty, cnt, val) in [
+        (0xBC01u16, 1u16, 16u32, guid_offset),
+        (0xBC80, 4, 1, 16),
+        (0xBC81, 4, 1, 16),
+        (0xBCC0, 4, 1, stream_offset),
+        (0x8773, 7, pq_icc.len() as u32, icc_offset),
+    ] {
+        buf.extend_from_slice(&tag.to_le_bytes());
+        buf.extend_from_slice(&ty.to_le_bytes());
+        buf.extend_from_slice(&cnt.to_le_bytes());
+        buf.extend_from_slice(&val.to_le_bytes());
+    }
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&[
+        0x24, 0xC3, 0xDD, 0x6F, 0x03, 0x4E, 0xFE, 0x4B, 0xB1, 0x85, 0x3D, 0x77, 0x76, 0x8D, 0xC9,
+        0x16, // 64bppRGBA (16-bit integer)
+    ]);
+    buf.extend_from_slice(b"WMPHOTO\0");
+    buf.extend_from_slice(&[0x11, 0x44, 0x80, 0x00, 0, 15, 0, 15]);
+    buf.extend_from_slice(&pq_icc);
+
+    let info = parse_jxr_header(&buf).expect("应解析 16-bit PQ ICC JXR 头");
+    assert_eq!(info.pixel_format, JxrPixelFormat::SdrRgb16 { has_alpha: true });
+    assert_eq!(info.icc_hdr_kind, HdrKind::DisplayPQ);
+    let cicp = info.icc_cicp.expect("应提取 PQ ICC 中的 CICP");
+    assert_eq!(cicp.transfer, TransferFunction::Pq);
+    assert_eq!(cicp.primaries, ColorPrimaries::Bt2020);
+
+    // 2) 验证 PQ 16-bit 整数码值 0.7518 (~1000 nits) 线性化为 BT.2408 scRGB (~4.93)，绝非 sRGB EOTF 的 ~0.52
+    let code_1000nits = (0.7518 * 65535.0_f32).round() as u16;
+    let samples = [code_1000nits, code_1000nits, code_1000nits, u16::MAX];
+    let (rgba16f, peak) = decode_pq_hlg_u16_to_scrgb(&samples, 1, 1, cicp).unwrap();
+    let lin = f16::from_bits(rgba16f[0]).to_f32();
+    assert!(
+        (lin - 4.93).abs() < 0.25 && peak > 4.5,
+        "PQ 1000-nit 码值应走 PQ EOTF 映射至 ~4.93 scRGB，实际 lin={lin}, peak={peak}"
+    );
+
+    // 3) 验证 HLG 16-bit 整数高光码值 1.0 线性化 > 1.0 scRGB
+    let hlg_cicp = Cicp::from_raw(9, 18, 0, true);
+    let hlg_samples = [u16::MAX, u16::MAX, u16::MAX, u16::MAX];
+    let (hlg_rgba, _) = decode_pq_hlg_u16_to_scrgb(&hlg_samples, 1, 1, hlg_cicp).unwrap();
+    let hlg_lin = f16::from_bits(hlg_rgba[0]).to_f32();
+    assert!(hlg_lin > 4.0, "HLG 1.0 码值应走 HLG EOTF 映射至 > 4.0 scRGB，实际 {hlg_lin}");
 }
 
 #[test]

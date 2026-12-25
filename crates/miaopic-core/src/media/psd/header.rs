@@ -3,6 +3,7 @@
 use std::io::{Read, Seek, SeekFrom};
 
 use crate::error::{MiaoError, MiaoResult};
+use crate::media::decode::MAX_DECODE_DIM;
 
 pub const HEADER_LEN: usize = 26;
 pub const SIGNATURE: &[u8; 4] = b"8BPS";
@@ -247,6 +248,11 @@ pub fn scan<R: Read + Seek>(r: &mut R) -> MiaoResult<PsdMeta> {
             "PSD 尺寸 {width}×{height} = {pixels} 像素，超过 Tier 1 上限 {MAX_PIXELS}"
         )));
     }
+    if width > MAX_DECODE_DIM || height > MAX_DECODE_DIM {
+        return Err(MiaoError::UnsupportedFormat(format!(
+            "PSD 单边尺寸 {width}×{height} 超过安全上限 {MAX_DECODE_DIM}"
+        )));
+    }
     if depth != 8 && depth != 16 {
         return Err(MiaoError::UnsupportedFormat(format!(
             "{depth}-bit PSD 不是 Tier 1 支持范围（仅 8/16-bit）"
@@ -318,6 +324,18 @@ pub fn scan<R: Read + Seek>(r: &mut R) -> MiaoResult<PsdMeta> {
     })
 }
 
+fn read_exact_bounded<R: Read>(r: &mut R, len: usize) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(len.min(64 * 1024));
+    r.take(len as u64).read_to_end(&mut buf)?;
+    if buf.len() != len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "PSD 资源数据提前 EOF 截断",
+        ));
+    }
+    Ok(buf)
+}
+
 fn scan_resources<R: Read + Seek>(r: &mut R, end_pos: u64) -> MiaoResult<ScannedResources> {
     let mut out = ScannedResources { icc: None, exif: None, has_real_merged_data: None };
     while stream_pos(r)? + 11 <= end_pos {
@@ -345,8 +363,7 @@ fn scan_resources<R: Read + Seek>(r: &mut R, end_pos: u64) -> MiaoResult<Scanned
 
         match res_id {
             RES_ICC_PROFILE if out.icc.is_none() && data_size > 0 && data_size <= MAX_ICC_BYTES => {
-                let mut buf = vec![0u8; data_size as usize];
-                r.read_exact(&mut buf).map_err(|e| {
+                let buf = read_exact_bounded(r, data_size as usize).map_err(|e| {
                     MiaoError::DecodeFailed(format!("PSD 内嵌 ICC 读取失败（文件被截断）: {e}"))
                 })?;
                 out.icc = Some(buf);
@@ -356,8 +373,7 @@ fn scan_resources<R: Read + Seek>(r: &mut R, end_pos: u64) -> MiaoResult<Scanned
                 out.has_real_merged_data = Some(ver[4] != 0);
             }
             RES_EXIF_1 | RES_EXIF_3 if out.exif.is_none() && data_size > 0 && data_size <= MAX_EXIF_BYTES => {
-                let mut buf = vec![0u8; data_size as usize];
-                if r.read_exact(&mut buf).is_ok() {
+                if let Ok(buf) = read_exact_bounded(r, data_size as usize) {
                     out.exif = Some(buf);
                 }
             }

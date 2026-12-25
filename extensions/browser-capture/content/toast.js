@@ -18,6 +18,8 @@
       unbindTheme();
       unbindTheme = null;
     }
+    toastBox = null;
+    progressBox = null;
     hostEl = document.createElement("div");
     hostEl.setAttribute("data-miaopic-ui", "true");
     hostEl.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:2147483647;";
@@ -109,7 +111,7 @@
   function showToast(text, kind, durationMs) {
     ensureRoot();
     const wrap = shadow.querySelector(".wrap");
-    if (!toastBox) {
+    if (!toastBox || !toastBox.isConnected || toastBox.parentNode !== wrap) {
       toastBox = document.createElement("div");
       wrap.appendChild(toastBox);
     }
@@ -128,7 +130,7 @@
     ensureRoot();
     const wrap = shadow.querySelector(".wrap");
     if (info.done) {
-      if (progressBox) progressBox.style.display = "none";
+      if (progressBox && progressBox.isConnected) progressBox.style.display = "none";
       const summary = info.cancelled
         ? `已停止采集（成功 ${info.saved || 0}，重复 ${info.duplicates || 0}，失败 ${info.failed || 0}）`
         : `${info.title || "采集完成"}：新增 ${info.saved || 0} 张` +
@@ -138,7 +140,7 @@
       return;
     }
 
-    if (!progressBox) {
+    if (!progressBox || !progressBox.isConnected || progressBox.parentNode !== wrap) {
       progressBox = document.createElement("div");
       progressBox.className = "card info";
       const head = document.createElement("div");

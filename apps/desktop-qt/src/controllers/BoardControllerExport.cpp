@@ -370,10 +370,13 @@ void BoardController::exportNodesAsCollagePng(const QStringList& nodeIds,
             : (QGuiApplication::instance() != nullptr ? QGuiApplication::font().family()
                                                       : QStringLiteral("Sans Serif"));
 
+    // 在 GUI 主线程预先光栅化所有 Frame 标题与 Text 节点文字图层，确保后台 QThreadPool 零 QFont/QPainter::drawText 调用
+    prerenderCollageTextLayersOnGui(snaps, reqScale, baseFontFamily);
+
     UiAsync::runOnPool(
         nullptr, this,
-        [snaps = std::move(snaps), reqScale, localPath, cacheRoot, baseFontFamily]() {
-            return renderAndSaveCollagePng(snaps, reqScale, localPath, cacheRoot, baseFontFamily);
+        [snaps = std::move(snaps), reqScale, localPath, cacheRoot]() {
+            return renderAndSaveCollagePng(snaps, reqScale, localPath, cacheRoot);
         },
         [this, localPath](CollageExportResult res) {
             if (res.saved) {

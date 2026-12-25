@@ -162,6 +162,14 @@ fn update_trash_state(
         };
         affected += tx.execute(&sql, bind.as_slice())?;
     }
+    if affected > 0 {
+        let affected_stacks = super::stacks::collect_stack_ids_for_assets(&tx, asset_ids)?;
+        if to_trash {
+            super::stacks::repair_stacks(&tx, &affected_stacks, now)?;
+        } else {
+            super::stacks::repair_stacks_if_cover_invalid(&tx, &affected_stacks, now)?;
+        }
+    }
     tx.commit()?;
     Ok(affected)
 }
@@ -261,6 +269,9 @@ pub fn remove_assets(
                         super::indexed_fs::ignore_rel_paths(&tx, &rid, &rels)?;
                     }
                 }
+                // 在删 assets 之前先收集所属素材叠（防止 ON DELETE CASCADE 级联删空后丢失 stack_id）
+                let affected_stacks =
+                    super::stacks::collect_stack_ids_for_assets(&tx, &deletable_ids)?;
                 // 必须在删 assets 之前按 rowid 精准清理虚拟表 assets_fts（O(log N)）
                 for chunk in deletable_ids.chunks(SQL_IN_CHUNK) {
                     super::fts::delete_rows(&tx, chunk)?;
@@ -272,6 +283,7 @@ pub fn remove_assets(
                         binds.as_slice(),
                     )?;
                 }
+                super::stacks::repair_stacks(&tx, &affected_stacks, now)?;
                 tx.commit()?;
                 if result.affected > 0 {
                     crate::color::index::invalidate_conn(conn);

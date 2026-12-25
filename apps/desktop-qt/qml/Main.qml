@@ -83,9 +83,13 @@ Window {
     }
 
     function applyQuickRating(stars: int): void {
-        if (root.currentPageIndex !== 0 || LibraryController.readOnly || LibraryController.activeSection === "trash") return
-        if (lightbox.open && lightbox.currentAssetId.length > 0) OrganizeController.setRating([lightbox.currentAssetId], stars)
-        else if (galleryView.selectedAssetIds && galleryView.selectedAssetIds.length > 0) OrganizeController.setRating(galleryView.selectedAssetIds, stars)
+        if (LibraryController.readOnly) return
+        if (lightbox.open && lightbox.currentAssetId.length > 0) {
+            OrganizeController.setRating([lightbox.currentAssetId], stars)
+            return
+        }
+        if (root.currentPageIndex !== 0 || LibraryController.activeSection === "trash") return
+        if (galleryView.selectedAssetIds && galleryView.selectedAssetIds.length > 0) OrganizeController.setRating(galleryView.selectedAssetIds, stars)
     }
 
     function openLightboxAtSelection(): void {

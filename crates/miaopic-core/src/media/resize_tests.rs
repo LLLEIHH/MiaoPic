@@ -186,3 +186,30 @@ fn resize_then_encode_scales_and_handles_transparency() {
     assert_eq!((scaled.width, scaled.height), (50, 50));
     assert!(has_webp_header(&encode_webp(&scaled, 90)));
 }
+
+#[test]
+fn resize_linear_lanczos3_validates_and_clamps_crop_when_pre_downscale_skipped() {
+    // 64×64 -> 48×48（<= 2× target 且 <= 8MP，跳过预降采样直入 crop_rgba_subregion）
+    let src = solid(64, 64, [120, 180, 220, 255]);
+
+    for bad_crop in [
+        SourceCropRect { x: 64, y: 0, w: 16, h: 16 },
+        SourceCropRect { x: 0, y: 64, w: 16, h: 16 },
+        SourceCropRect { x: 100, y: 100, w: 10, h: 10 },
+        SourceCropRect { x: 0, y: 0, w: 0, h: 16 },
+        SourceCropRect { x: 0, y: 0, w: 16, h: 0 },
+    ] {
+        let err = resize_linear_lanczos3(&src, Some(bad_crop), 48, 48).unwrap_err();
+        assert_eq!(err.code(), crate::error::ERR_INVALID_ARGS, "越界/空裁切应返回 InvalidArgs: {err}");
+    }
+
+    // 起点在图内但宽/高超出边界：应安全夹紧而非 OOB panic
+    let clamped = resize_linear_lanczos3(
+        &src,
+        Some(SourceCropRect { x: 32, y: 32, w: 100, h: 100 }),
+        48,
+        48,
+    )
+    .expect("起点在图内的裁切应安全夹紧");
+    assert_eq!((clamped.width, clamped.height), (48, 48));
+}

@@ -72,10 +72,7 @@ pub fn sanitize_ext(ext: &str) -> MiaoResult<String> {
 
 /// 将内存中的源文件字节原子写入托管库路径。
 pub fn copy_into_library(root: &Path, hash: &str, ext: &str, data: &[u8]) -> MiaoResult<PathBuf> {
-    if data.is_empty() {
-        return Err(MiaoError::InvalidArgs("拒绝复制空文件".into()));
-    }
-    write_atomic_target(&managed_path(root, hash, ext)?, data)
+    copy_into_library_tracked(root, hash, ext, data).map(|(p, _)| p)
 }
 
 /// 将源文件以唯一后缀原子写入托管库路径（`Keep` 独立副本）。
@@ -86,43 +83,81 @@ pub fn copy_into_library_unique(
     unique_suffix: &str,
     data: &[u8],
 ) -> MiaoResult<PathBuf> {
+    copy_into_library_unique_tracked(root, hash, ext, unique_suffix, data).map(|(p, _)| p)
+}
+
+/// 同 [`copy_into_library`]，额外返回本次是否新创建了磁盘文件（供失败/去重回滚清理孤儿文件）。
+pub(crate) fn copy_into_library_tracked(
+    root: &Path,
+    hash: &str,
+    ext: &str,
+    data: &[u8],
+) -> MiaoResult<(PathBuf, bool)> {
+    if data.is_empty() {
+        return Err(MiaoError::InvalidArgs("拒绝复制空文件".into()));
+    }
+    write_atomic_target(&managed_path(root, hash, ext)?, data)
+}
+
+/// 同 [`copy_into_library_unique`]，额外返回本次是否新创建了磁盘文件。
+pub(crate) fn copy_into_library_unique_tracked(
+    root: &Path,
+    hash: &str,
+    ext: &str,
+    unique_suffix: &str,
+    data: &[u8],
+) -> MiaoResult<(PathBuf, bool)> {
     if data.is_empty() {
         return Err(MiaoError::InvalidArgs("拒绝复制空文件".into()));
     }
     write_atomic_target(&managed_path_with_suffix(root, hash, ext, unique_suffix)?, data)
 }
 
-fn target_ready(target: &Path, len: usize) -> bool {
-    std::fs::metadata(target).is_ok_and(|m| m.is_file() && m.len() == len as u64)
+/// 流式原子复制大文件到托管库路径（零整文件读入内存），返回 `(目标路径, 是否本次新建)`。
+pub(crate) fn copy_file_into_library_tracked(
+    root: &Path,
+    hash: &str,
+    ext: &str,
+    src_path: &Path,
+) -> MiaoResult<(PathBuf, bool)> {
+    write_atomic_file_target(&managed_path(root, hash, ext)?, src_path)
+}
+
+/// 流式原子复制大文件到带唯一后缀的托管库路径（零整文件读入内存），返回 `(目标路径, 是否本次新建)`。
+pub(crate) fn copy_file_into_library_unique_tracked(
+    root: &Path,
+    hash: &str,
+    ext: &str,
+    unique_suffix: &str,
+    src_path: &Path,
+) -> MiaoResult<(PathBuf, bool)> {
+    write_atomic_file_target(&managed_path_with_suffix(root, hash, ext, unique_suffix)?, src_path)
+}
+
+fn target_ready(target: &Path, len: u64) -> bool {
+    std::fs::metadata(target).is_ok_and(|m| m.is_file() && m.len() == len)
 }
 
 fn is_transient_win_race(e: &std::io::Error) -> bool {
     matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::AlreadyExists)
 }
 
-fn write_atomic_target(target: &Path, data: &[u8]) -> MiaoResult<PathBuf> {
-    if target_ready(target, data.len()) {
-        return Ok(target.to_path_buf());
-    }
-    let dir = target
-        .parent()
-        .ok_or_else(|| MiaoError::Unknown("目标路径缺少父目录".into()))?;
-    ensure_dir_all_concurrent(dir)?;
-
+fn make_part_path(target: &Path) -> PathBuf {
     let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut part_os = target.as_os_str().to_os_string();
     part_os.push(format!(".{}.{}.part", std::process::id(), seq));
-    let part = PathBuf::from(part_os);
-    std::fs::write(&part, data)?;
+    PathBuf::from(part_os)
+}
 
+fn finalize_atomic_part(part: &Path, target: &Path, expected_len: u64) -> MiaoResult<(PathBuf, bool)> {
     let mut last_err = None;
     for attempt in 0..4u64 {
-        match std::fs::rename(&part, target) {
-            Ok(()) => return Ok(target.to_path_buf()),
+        match std::fs::rename(part, target) {
+            Ok(()) => return Ok((target.to_path_buf(), true)),
             Err(e) => {
-                if target_ready(target, data.len()) {
-                    let _ = std::fs::remove_file(&part);
-                    return Ok(target.to_path_buf());
+                if target_ready(target, expected_len) {
+                    let _ = std::fs::remove_file(part);
+                    return Ok((target.to_path_buf(), false));
                 }
                 let retry = attempt < 3 && is_transient_win_race(&e);
                 last_err = Some(e);
@@ -134,11 +169,73 @@ fn write_atomic_target(target: &Path, data: &[u8]) -> MiaoResult<PathBuf> {
             }
         }
     }
-    let _ = std::fs::remove_file(&part);
-    if target_ready(target, data.len()) {
-        return Ok(target.to_path_buf());
+    let _ = std::fs::remove_file(part);
+    if target_ready(target, expected_len) {
+        return Ok((target.to_path_buf(), false));
     }
     Err(MiaoError::from(last_err.unwrap_or_else(|| std::io::Error::other("rename 失败"))))
+}
+
+fn write_atomic_target(target: &Path, data: &[u8]) -> MiaoResult<(PathBuf, bool)> {
+    let expected_len = data.len() as u64;
+    if target_ready(target, expected_len) {
+        return Ok((target.to_path_buf(), false));
+    }
+    let dir = target
+        .parent()
+        .ok_or_else(|| MiaoError::Unknown("目标路径缺少父目录".into()))?;
+    ensure_dir_all_concurrent(dir)?;
+
+    let part = make_part_path(target);
+    if let Err(e) = std::fs::write(&part, data) {
+        let _ = std::fs::remove_file(&part);
+        return Err(MiaoError::from(e));
+    }
+    finalize_atomic_part(&part, target, expected_len)
+}
+
+fn write_atomic_file_target(target: &Path, src_path: &Path) -> MiaoResult<(PathBuf, bool)> {
+    const STREAM_BUF: usize = 256 * 1024;
+    let src_len = std::fs::metadata(src_path)
+        .map_err(|e| MiaoError::IoPermission(format!("读取 {} 失败: {e}", src_path.display())))?
+        .len();
+    if src_len == 0 {
+        return Err(MiaoError::InvalidArgs("拒绝复制空文件".into()));
+    }
+    if target_ready(target, src_len) {
+        return Ok((target.to_path_buf(), false));
+    }
+    let dir = target
+        .parent()
+        .ok_or_else(|| MiaoError::Unknown("目标路径缺少父目录".into()))?;
+    ensure_dir_all_concurrent(dir)?;
+
+    let part = make_part_path(target);
+    let copy_res = (|| -> std::io::Result<u64> {
+        use std::io::{BufReader, BufWriter, Write};
+        let src = std::fs::File::open(src_path)?;
+        let dst = std::fs::File::create(&part)?;
+        let mut reader = BufReader::with_capacity(STREAM_BUF, src);
+        let mut writer = BufWriter::with_capacity(STREAM_BUF, dst);
+        let n = std::io::copy(&mut reader, &mut writer)?;
+        writer.flush()?;
+        Ok(n)
+    })();
+    let copied_len = match copy_res {
+        Ok(n) if n > 0 => n,
+        Ok(_) => {
+            let _ = std::fs::remove_file(&part);
+            return Err(MiaoError::InvalidArgs("拒绝复制空文件".into()));
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&part);
+            return Err(MiaoError::IoPermission(format!(
+                "流式复制 {} 失败: {e}",
+                src_path.display()
+            )));
+        }
+    };
+    finalize_atomic_part(&part, target, copied_len)
 }
 
 fn ensure_dir_all_concurrent(dir: &Path) -> std::io::Result<()> {

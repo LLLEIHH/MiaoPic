@@ -18,6 +18,7 @@ use super::format::lower_ext;
 
 const MAX_ZIP_PREVIEW_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SCAN_PREFIX_BYTES: usize = 8 * 1024 * 1024;
+const MAX_BLEND_TOTAL_SKIP_BYTES: u64 = 64 * 1024 * 1024;
 const ZIP_EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
 const ZIP64_LOCATOR_SIG: [u8; 4] = [0x50, 0x4B, 0x06, 0x07];
 const ZIP64_EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x06, 0x06];
@@ -215,8 +216,8 @@ pub(crate) fn extract_zip_entry<R: Read + Seek>(
     }
     r.seek(SeekFrom::Current((u64::from(rd_u16_le(&lfh, 26)) + u64::from(rd_u16_le(&lfh, 28))) as i64))?;
 
-    let mut comp_buf = vec![0u8; comp_len];
-    r.read_exact(&mut comp_buf)?;
+    let comp_buf = read_exact_bounded(r, comp_len)
+        .map_err(|e| MiaoError::DecodeFailed(format!("ZIP 内嵌预览数据截断: {e}")))?;
     match method {
         0 => Ok(comp_buf),
         8 => {
@@ -265,6 +266,18 @@ fn decode_blend_thumbnail<R: Read + Seek>(r: &mut R) -> MiaoResult<DecodedImage>
     }
 }
 
+fn read_exact_bounded<R: Read>(r: &mut R, len: usize) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(len.min(64 * 1024));
+    r.take(len as u64).read_to_end(&mut buf)?;
+    if buf.len() != len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "容器数据块提前 EOF 截断",
+        ));
+    }
+    Ok(buf)
+}
+
 fn parse_blend_stream<R: Read>(r: &mut R) -> MiaoResult<DecodedImage> {
     let mut hdr = [0u8; 12];
     r.read_exact(&mut hdr).map_err(|e| MiaoError::DecodeFailed(format!("读取 Blender 文件头失败: {e}")))?;
@@ -278,6 +291,7 @@ fn parse_blend_stream<R: Read>(r: &mut R) -> MiaoResult<DecodedImage> {
     };
     let be = hdr[8] == b'V';
     let mut bhead = vec![0u8; 16 + ptr_size];
+    let mut total_skipped: u64 = 0;
     for _ in 0..128 {
         if r.read_exact(&mut bhead).is_err() {
             break;
@@ -285,8 +299,8 @@ fn parse_blend_stream<R: Read>(r: &mut R) -> MiaoResult<DecodedImage> {
         let code = &bhead[0..4];
         let size = if be { u32::from_be_bytes([bhead[4], bhead[5], bhead[6], bhead[7]]) } else { rd_u32_le(&bhead, 4) } as usize;
         if code == b"TEST" && (8..=16 * 1024 * 1024).contains(&size) {
-            let mut payload = vec![0u8; size];
-            r.read_exact(&mut payload)?;
+            let payload = read_exact_bounded(r, size)
+                .map_err(|e| MiaoError::DecodeFailed(format!("Blender TEST 数据块截断: {e}")))?;
             let rd_i32 = |o: usize| {
                 let b = [payload[o], payload[o + 1], payload[o + 2], payload[o + 3]];
                 if be { i32::from_be_bytes(b) } else { i32::from_le_bytes(b) }
@@ -309,10 +323,18 @@ fn parse_blend_stream<R: Read>(r: &mut R) -> MiaoResult<DecodedImage> {
             }
             return DecodedImage::new(w as u32, h as u32, flipped);
         }
-        if code == b"ENDB" || code == b"DNA1" || size > 64 * 1024 * 1024 {
+        let skip_len = size as u64;
+        if code == b"ENDB"
+            || code == b"DNA1"
+            || total_skipped.saturating_add(skip_len) > MAX_BLEND_TOTAL_SKIP_BYTES
+        {
             break;
         }
-        std::io::copy(&mut r.take(size as u64), &mut std::io::sink())?;
+        let copied = std::io::copy(&mut r.take(skip_len), &mut std::io::sink())?;
+        total_skipped = total_skipped.saturating_add(copied);
+        if copied < skip_len {
+            break;
+        }
     }
     Err(MiaoError::UnsupportedFormat("该 Blender 文件未包含内嵌 TEST 缩略图".into()))
 }

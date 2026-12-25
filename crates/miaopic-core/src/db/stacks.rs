@@ -217,8 +217,80 @@ fn detach_assets_inner(conn: &Connection, asset_ids: &[String]) -> MiaoResult<us
     Ok(removed)
 }
 
+/// 批量收集指定素材列表所属的全部去重 `stack_id`（空表 O(1) 快速返回）。
+///
+/// 在执行 `DELETE FROM assets` 之前必须先调用本函数，避免外键 `ON DELETE CASCADE`
+/// 清空 `asset_stack_items` 后无法定位受影响的素材叠。
+pub(crate) fn collect_stack_ids_for_assets(
+    conn: &Connection,
+    asset_ids: &[String],
+) -> MiaoResult<Vec<String>> {
+    if asset_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let has_stacks = conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM asset_stack_items LIMIT 1)")
+        .and_then(|mut s| s.query_row([], |r| r.get::<_, i64>(0)))
+        .unwrap_or(0)
+        != 0;
+    if !has_stacks {
+        return Ok(Vec::new());
+    }
+
+    let mut stack_ids = HashSet::new();
+    for chunk in asset_ids.chunks(SQL_IN_CHUNK) {
+        let ph = in_placeholders(1, chunk.len());
+        let binds: Vec<&dyn rusqlite::ToSql> =
+            chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT DISTINCT stack_id FROM asset_stack_items WHERE asset_id IN ({ph})"
+        ))?;
+        for row in stmt.query_map(binds.as_slice(), |r| r.get::<_, String>(0))? {
+            stack_ids.insert(row?);
+        }
+    }
+    let mut out: Vec<String> = stack_ids.into_iter().collect();
+    out.sort();
+    Ok(out)
+}
+
+/// 批量检查并修复/解散受影响的素材叠（成员 <= 1 自动解散；封面缺失或已入回收站则顺延首个活跃成员）。
+pub(crate) fn repair_stacks(conn: &Connection, stack_ids: &[String], now: i64) -> MiaoResult<()> {
+    for sid in stack_ids {
+        repair_or_dissolve_stack(conn, sid, now)?;
+    }
+    Ok(())
+}
+
+/// 恢复素材后按需修复所属素材叠：仅当叠封面为 `NULL`、已不在叠内或处于回收站状态时修复/解散。
+pub(crate) fn repair_stacks_if_cover_invalid(
+    conn: &Connection,
+    stack_ids: &[String],
+    now: i64,
+) -> MiaoResult<()> {
+    for sid in stack_ids {
+        let cover_valid = conn
+            .prepare_cached(
+                "SELECT EXISTS(
+                     SELECT 1
+                     FROM asset_stacks s
+                     JOIN asset_stack_items si
+                       ON si.stack_id = s.id AND si.asset_id = s.cover_asset_id
+                     JOIN assets a ON a.id = s.cover_asset_id
+                     WHERE s.id = ?1 AND a.is_trashed = 0
+                 )",
+            )?
+            .query_row([sid], |r| r.get::<_, i64>(0))?
+            != 0;
+        if !cover_valid {
+            repair_or_dissolve_stack(conn, sid, now)?;
+        }
+    }
+    Ok(())
+}
+
 /// 检查指定叠的活跃成员数与封面有效性：成员 <= 1 自动解散；封面已离栈则顺延首个成员。
-fn repair_or_dissolve_stack(conn: &Connection, stack_id: &str, now: i64) -> MiaoResult<()> {
+pub(crate) fn repair_or_dissolve_stack(conn: &Connection, stack_id: &str, now: i64) -> MiaoResult<()> {
     let members: Vec<String> = conn
         .prepare(
             "SELECT si.asset_id

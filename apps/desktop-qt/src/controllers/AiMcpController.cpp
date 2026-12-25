@@ -123,10 +123,12 @@ void AiMcpController::shutdown() {
 
 void AiMcpController::loadConfig() {
     if (!m_engine || !m_engine->engineHandle().isValid()) return;
+    const uint64_t seq = ++m_configSeq;
     const QByteArray dirUtf8 = m_configDir.toUtf8();
     FfiAsync::dispatch(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_load_config_async,
-        [this](const FfiCallResult& res) {
+        [this, seq](const FfiCallResult& res) {
+            if (seq != m_configSeq) return;
             if (!res.isOk()) {
                 showToast(QStringLiteral("加载 AI/MCP 配置失败：%1").arg(res.message),
                           QStringLiteral("error"));
@@ -195,11 +197,13 @@ void AiMcpController::applyLoadedPayload(const QJsonObject& obj) {
 
 void AiMcpController::persistCurrentConfig() {
     if (!m_engine || !m_engine->engineHandle().isValid()) return;
+    const uint64_t seq = ++m_configSeq;
     const QByteArray dirUtf8 = m_configDir.toUtf8();
     const QByteArray cfgUtf8 = JsonUtil::toCompact(m_rawConfig);
     FfiAsync::dispatch(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_ai_save_config_async,
-        [this](const FfiCallResult& res) {
+        [this, seq](const FfiCallResult& res) {
+            if (seq != m_configSeq) return;
             if (!res.isOk()) {
                 showToast(QStringLiteral("保存 AI/MCP 配置失败：%1").arg(res.message),
                           QStringLiteral("error"));
@@ -287,8 +291,22 @@ void AiMcpController::removeProvider(const QString& providerId) {
         }
     }
     m_rawConfig.insert(QStringLiteral("providers"), next);
-    clearProviderApiKey(providerId);
-    persistCurrentConfig();
+    if (m_engine && m_engine->engineHandle().isValid()) {
+        // 先串行清除密钥，再在回调中持久化配置，避免 clearProviderApiKey -> loadConfig 与 persistCurrentConfig 竞态回滚
+        const uint64_t seq = ++m_configSeq;
+        const QByteArray dirUtf8 = m_configDir.toUtf8();
+        const QByteArray pidUtf8 = providerId.toUtf8();
+        FfiAsync::dispatch(
+            m_engine->engineHandle(), m_engine->dispatcher(), this,
+            miaopic_ai_set_provider_key_async,
+            [this, seq](const FfiCallResult&) {
+                if (seq != m_configSeq) return;
+                persistCurrentConfig();
+            },
+            dirUtf8.constData(), pidUtf8.constData(), "");
+    } else {
+        persistCurrentConfig();
+    }
 }
 
 void AiMcpController::clearProviderApiKey(const QString& providerId) {
@@ -569,6 +587,24 @@ uint64_t AiMcpController::currentLibraryEpoch() const noexcept {
 }
 
 void AiMcpController::resetLibraryScopedState() {
+    ++m_stackDrawerSeq;
+    ++m_nlSearchSeq;
+    ++m_cropSearchSeq;
+    ++m_imageSearchSeq;
+    ++m_suggestedTagsSeq;
+    ++m_cullingScanSeq;
+
+    bool aiTaskCleared = false;
+    if (m_aiTaskRunning && !m_aiTaskIsGlobal) {
+        miaopic_ai_cancel_bg_task();
+        m_aiTaskRunning = false;
+        m_aiTaskLabel.clear();
+        m_aiTaskDone = 0;
+        m_aiTaskTotal = 0;
+        m_aiTaskCurrentItem.clear();
+        aiTaskCleared = true;
+    }
+
     m_chatBusy = false;
     m_chatStatusText.clear();
     m_chatSessions.clear();
@@ -600,6 +636,7 @@ void AiMcpController::resetLibraryScopedState() {
     m_comfyTemplates.clear();
     m_watchInboxes.clear();
     m_watchInboxStatuses.clear();
+    if (aiTaskCleared) emit aiTaskChanged();
     emit chatStateChanged();
     emit chatBusyChanged();
     emit semanticStatsChanged();

@@ -184,6 +184,7 @@ void AiMcpController::generateImage(const QString& provider, const QString& work
 
     m_generatingImage = true;
     m_aiTaskRunning = true;
+    m_aiTaskIsGlobal = false;
     m_aiTaskLabel = QStringLiteral("AI 生图 / ComfyUI");
     m_aiTaskDone = 0;
     m_aiTaskTotal = 1;

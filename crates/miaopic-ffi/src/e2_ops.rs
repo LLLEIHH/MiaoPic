@@ -130,7 +130,8 @@ pub fn e2_manage_model_pack_sync(config_dir: &Path, payload_json: &str) -> MiaoF
         }
         "download" => {
             let tier = miaopic_ai::local_models::normalize_tier(&p.tier);
-            let cancel = begin_bg_task_cancel();
+            let cancel_guard = begin_bg_task_cancel();
+            let cancel = cancel_guard.token();
             let label = match tier {
                 "pro" => "正在下载高精度版模型",
                 "custom" => "正在准备自定义模型",
@@ -191,7 +192,8 @@ pub fn e2_build_visual_index_sync(
         _ => None,
     };
     let store = AiConfigStore::in_dir(config_dir);
-    let cancel = begin_bg_task_cancel();
+    let cancel_guard = begin_bg_task_cancel();
+    let cancel = cancel_guard.token();
 
     let read_only = effective_read_only(db_path, read_only);
     match build_visual_index_batch(
@@ -226,7 +228,8 @@ pub fn e2_run_local_ocr_sync(
         _ => Vec::new(),
     };
     let store = AiConfigStore::in_dir(config_dir);
-    let cancel = begin_bg_task_cancel();
+    let cancel_guard = begin_bg_task_cancel();
+    let cancel = cancel_guard.token();
 
     let read_only = effective_read_only(db_path, read_only);
     match run_local_ocr_batch(

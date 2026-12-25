@@ -450,3 +450,56 @@ fn folder_pack_export_and_import_into_indexed_library_without_double_nesting() {
     let _ = idx_db.close();
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn zip_writer_rolls_back_and_truncates_on_mid_file_read_error() {
+    struct FailMidRead {
+        emitted: bool,
+    }
+    impl std::io::Read for FailMidRead {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.emitted {
+                self.emitted = true;
+                let n = buf.len().min(4096);
+                buf[..n].fill(0xAB);
+                Ok(n)
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "simulated mid-file read failure",
+                ))
+            }
+        }
+    }
+
+    let base = make_temp_dir("zip_mid_err");
+    let ok_src = base.join("ok.bin");
+    let ok_payload = b"valid entry payload 1234567890".repeat(64);
+    fs::write(&ok_src, &ok_payload).unwrap();
+
+    let zip_path = base.join("rollback.miaopack");
+    {
+        let f = fs::File::create(&zip_path).unwrap();
+        let mut zw = ZipWriter::create(f);
+        zw.add_stored_file("blobs/ok.bin", &ok_src).unwrap();
+        let mut bad_reader = FailMidRead { emitted: false };
+        let err = zw.add_stored_reader("blobs/bad.bin", &mut bad_reader, 16384, "bad.bin");
+        assert!(err.is_err(), "中途读盘失败必须返回错误");
+        zw.add_deflated_bytes("manifest.json", br#"{"ok":true}"#).unwrap();
+        zw.finish().unwrap();
+    }
+
+    let mut zr = ZipReader::open(&zip_path).unwrap();
+    assert!(zr.contains("blobs/ok.bin"));
+    assert!(zr.contains("manifest.json"));
+    assert!(!zr.contains("blobs/bad.bin"), "失败条目不得写入中央目录或损坏归档");
+    let mut out = Vec::new();
+    zr.extract_entry_to_writer("blobs/ok.bin", &mut out).unwrap();
+    assert_eq!(out, ok_payload);
+    assert_eq!(
+        zr.read_entry_bytes("manifest.json", 1024).unwrap(),
+        br#"{"ok":true}"#
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

@@ -123,6 +123,7 @@ void AiMcpController::downloadModelPack(const QString& tier) {
                              ? lower
                              : QStringLiteral("lite");
     m_aiTaskRunning = true;
+    m_aiTaskIsGlobal = true;
     m_aiTaskLabel = norm == QStringLiteral("pro")
                         ? QStringLiteral("正在下载高精度版模型")
                         : (norm == QStringLiteral("custom")
@@ -143,6 +144,7 @@ void AiMcpController::downloadModelPack(const QString& tier) {
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e2_manage_model_pack_async,
         [this](const FfiCallResult& res) {
             m_aiTaskRunning = false;
+            m_aiTaskIsGlobal = false;
             emit aiTaskChanged();
             if (!res.isOk()) {
                 showToast(QStringLiteral("下载失败：%1").arg(res.message),
@@ -243,6 +245,7 @@ void AiMcpController::buildVisualIndex(const QStringList& assetIds) {
     }
 
     m_aiTaskRunning = true;
+    m_aiTaskIsGlobal = false;
     m_aiTaskLabel = QStringLiteral("正在建立搜图索引");
     m_aiTaskDone = 0;
     m_aiTaskTotal = assetIds.size();
@@ -259,6 +262,7 @@ void AiMcpController::buildVisualIndex(const QStringList& assetIds) {
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e2_build_visual_index_async,
         [this](const FfiCallResult& res) {
             m_aiTaskRunning = false;
+            m_aiTaskIsGlobal = false;
             emit aiTaskChanged();
             if (!res.isOk()) {
                 showToast(QStringLiteral("构建本地视觉索引失败：%1").arg(res.message),
@@ -303,6 +307,7 @@ void AiMcpController::runLocalOcr(const QStringList& assetIds) {
     }
 
     m_aiTaskRunning = true;
+    m_aiTaskIsGlobal = false;
     m_aiTaskLabel = QStringLiteral("正在识别图中文字");
     m_aiTaskDone = 0;
     m_aiTaskTotal = assetIds.size();
@@ -319,6 +324,7 @@ void AiMcpController::runLocalOcr(const QStringList& assetIds) {
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e2_run_local_ocr_async,
         [this](const FfiCallResult& res) {
             m_aiTaskRunning = false;
+            m_aiTaskIsGlobal = false;
             emit aiTaskChanged();
             if (!res.isOk()) {
                 showToast(QStringLiteral("本地 OCR 执行失败：%1").arg(res.message),
@@ -345,6 +351,7 @@ void AiMcpController::runCropVisualSearch(const QString& assetId, double xNorm, 
         !m_library || !m_library->libraryOpen()) {
         return;
     }
+    const uint64_t seq = ++m_cropSearchSeq;
     m_cropSearching = true;
     emit cropSearchChanged();
 
@@ -357,7 +364,8 @@ void AiMcpController::runCropVisualSearch(const QString& assetId, double xNorm, 
     dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this,
         miaopic_e2_crop_visual_search_async,
-        [this](const FfiCallResult& res) {
+        [this, seq](const FfiCallResult& res) {
+            if (seq != m_cropSearchSeq) return;
             m_cropSearching = false;
             if (!res.isOk()) {
                 emit cropSearchChanged();
@@ -387,6 +395,7 @@ void AiMcpController::runCropVisualSearch(const QString& assetId, double xNorm, 
 }
 
 void AiMcpController::clearCropSearchResults() {
+    ++m_cropSearchSeq;
     m_cropSearching = false;
     m_cropSearchHits.clear();
     emit cropSearchChanged();
@@ -444,6 +453,7 @@ void AiMcpController::runImageFileSearch(const QString& filePathOrUrl, const QSt
         return;
     }
 
+    const uint64_t seq = ++m_imageSearchSeq;
     m_imageSearching = true;
     emit imageSearchChanged();
 
@@ -458,7 +468,8 @@ void AiMcpController::runImageFileSearch(const QString& filePathOrUrl, const QSt
     dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this,
         miaopic_e2_image_path_search_async,
-        [this, omniTrim = omniQuery.trimmed()](const FfiCallResult& res) {
+        [this, seq, omniTrim = omniQuery.trimmed()](const FfiCallResult& res) {
+            if (seq != m_imageSearchSeq) return;
             m_imageSearching = false;
             emit imageSearchChanged();
             if (!res.isOk()) {
@@ -522,6 +533,7 @@ void AiMcpController::runClipboardImageSearch(const QString& omniQuery) {
         return;
     }
 
+    const uint64_t seq = ++m_imageSearchSeq;
     m_imageSearching = true;
     emit imageSearchChanged();
 
@@ -542,8 +554,8 @@ void AiMcpController::runClipboardImageSearch(const QString& omniQuery) {
             }
             return encodeQImageToPngBytes(scaled);
         },
-        [this, dirCopy, dbCopy, epoch, omniTrim, fidCopy](QByteArray pngBytes) {
-            if (!m_library || m_library->libraryEpoch() != epoch ||
+        [this, seq, dirCopy, dbCopy, epoch, omniTrim, fidCopy](QByteArray pngBytes) {
+            if (seq != m_imageSearchSeq || !m_library || m_library->libraryEpoch() != epoch ||
                 m_library->currentDbPath() != dbCopy) {
                 return;
             }
@@ -566,7 +578,8 @@ void AiMcpController::runClipboardImageSearch(const QString& omniQuery) {
             dispatchForLibrary(
                 m_engine->engineHandle(), m_engine->dispatcher(), this,
                 miaopic_e2_image_bytes_search_async,
-                [this, omniTrim](const FfiCallResult& res) {
+                [this, seq, omniTrim](const FfiCallResult& res) {
+                    if (seq != m_imageSearchSeq) return;
                     m_imageSearching = false;
                     emit imageSearchChanged();
                     if (!res.isOk()) {

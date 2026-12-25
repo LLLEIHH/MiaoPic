@@ -25,7 +25,10 @@ use crate::db::roots::{self, NewLibraryRoot, RootMode};
 use crate::db::stacks::{self, StackKind};
 use crate::db::watch_inboxes::{self, WatchInboxRule};
 use crate::error::{MiaoError, MiaoResult};
-use crate::import::clipboard::import_clipboard_bytes_with_mode;
+use crate::import::clipboard::{
+    attach_existing_asset_to_folder, commit_prepared_clipboard_asset, precheck_clipboard_target,
+    prepare_clipboard_media, write_clipboard_file_to_disk,
+};
 use crate::import::{
     plan_import, run_import_pooled, DuplicatePolicy, ImportMode, ImportOptions, NoopSink,
 };
@@ -36,6 +39,8 @@ use crate::media::format::format_from_ext;
 pub const DEFAULT_STABILITY_DELAY: Duration = Duration::from_millis(300);
 const STABILITY_MAX_ATTEMPTS: usize = 6;
 const INBOX_DEBOUNCE: Duration = Duration::from_millis(450);
+const INBOX_MAX_WAIT: Duration = Duration::from_secs(3);
+const INBOX_MAX_FLUSH: usize = 64;
 const POLL_TICK: Duration = Duration::from_millis(60);
 
 /// 单次 Watch Inbox 入库事件报告。
@@ -212,10 +217,38 @@ impl WatchInboxManager {
     }
 }
 
+fn sleep_interruptible(delay: Duration, stop: Option<&AtomicBool>) -> bool {
+    if delay.is_zero() {
+        return !stop.is_some_and(|s| s.load(Ordering::Relaxed));
+    }
+    let deadline = Instant::now() + delay;
+    loop {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return false;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return true;
+        }
+        thread::sleep(rem.min(POLL_TICK));
+    }
+}
+
 /// 等待目标文件落盘完成：连续两次采样（间隔 `delay`）体积非 0 且 `(len, mtime)` 完全一致。
 pub fn wait_until_file_stable(path: &Path, delay: Duration) -> bool {
+    wait_until_file_stable_cancellable(path, delay, None)
+}
+
+fn wait_until_file_stable_cancellable(
+    path: &Path,
+    delay: Duration,
+    stop: Option<&AtomicBool>,
+) -> bool {
     let mut prev: Option<(u64, Option<SystemTime>)> = None;
     for _ in 0..STABILITY_MAX_ATTEMPTS {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return false;
+        }
         let Ok(meta) = fs::metadata(path) else {
             return false;
         };
@@ -229,13 +262,89 @@ pub fn wait_until_file_stable(path: &Path, delay: Duration) -> bool {
             }
         }
         prev = Some(cur);
-        if !delay.is_zero() {
-            thread::sleep(delay);
-        } else {
+        if delay.is_zero() {
             return cur.0 > 0;
+        }
+        if !sleep_interruptible(delay, stop) {
+            return false;
         }
     }
     prev.is_some_and(|(len, _)| len > 0)
+}
+
+/// 批量协同稳定检测：同批所有候选文件共享采样周期（而非串行 N × 300ms 阻塞），且支持 `stop` 标志在 60ms 内中断。
+fn wait_until_files_stable_batch(
+    paths: Vec<PathBuf>,
+    delay: Duration,
+    stop: Option<&AtomicBool>,
+) -> Vec<PathBuf> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    if delay.is_zero() {
+        return paths
+            .into_iter()
+            .filter(|p| {
+                !stop.is_some_and(|s| s.load(Ordering::Relaxed))
+                    && fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0)
+            })
+            .collect();
+    }
+
+    struct Slot {
+        path: PathBuf,
+        prev: Option<(u64, Option<SystemTime>)>,
+        stable: bool,
+        dropped: bool,
+    }
+    let mut slots: Vec<Slot> = paths
+        .into_iter()
+        .map(|path| Slot { path, prev: None, stable: false, dropped: false })
+        .collect();
+
+    for attempt in 0..STABILITY_MAX_ATTEMPTS {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return Vec::new();
+        }
+        let mut remaining = 0usize;
+        for slot in &mut slots {
+            if slot.stable || slot.dropped {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&slot.path) else {
+                slot.dropped = true;
+                continue;
+            };
+            if !meta.is_file() {
+                slot.dropped = true;
+                continue;
+            }
+            let cur = (meta.len(), meta.modified().ok());
+            if let Some(p) = slot.prev {
+                if cur.0 > 0 && p == cur {
+                    slot.stable = true;
+                    continue;
+                }
+            }
+            slot.prev = Some(cur);
+            remaining += 1;
+        }
+        if remaining == 0 || attempt + 1 >= STABILITY_MAX_ATTEMPTS {
+            break;
+        }
+        if !sleep_interruptible(delay, stop) {
+            return Vec::new();
+        }
+    }
+
+    if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+        return Vec::new();
+    }
+    slots
+        .into_iter()
+        .filter(|s| !s.dropped && (s.stable || s.prev.is_some_and(|(len, _)| len > 0)))
+        .map(|s| s.path)
+        .collect()
 }
 
 /// 判定文件是否为可自动入库的图像/视觉素材（排除临时文件与内部隐藏文件）。
@@ -292,6 +401,17 @@ pub fn ingest_candidate_files(
     candidates: &[PathBuf],
     stability_delay: Duration,
 ) -> MiaoResult<InboxIngestReport> {
+    ingest_candidate_files_inner(db_path, read_only, rule, candidates, stability_delay, None)
+}
+
+fn ingest_candidate_files_inner(
+    db_path: &Path,
+    read_only: bool,
+    rule: &WatchInboxRule,
+    candidates: &[PathBuf],
+    stability_delay: Duration,
+    stop: Option<&Arc<AtomicBool>>,
+) -> MiaoResult<InboxIngestReport> {
     if read_only {
         return Err(MiaoError::InvalidArgs("只读素材库禁止写入".into()));
     }
@@ -300,7 +420,7 @@ pub fn ingest_candidate_files(
     let mut seen = HashSet::new();
     for p in candidates {
         if is_ingestible_image_file(p) && p.is_file() {
-            let key = p.to_string_lossy().to_ascii_lowercase();
+            let key = crate::db::indexed_fs::normalize_path_key(p);
             if seen.insert(key) {
                 unique_paths.push(p.clone());
             }
@@ -317,19 +437,17 @@ pub fn ingest_candidate_files(
         return Ok(report);
     }
 
-    // 300ms 体积/mtime 稳定检测：过滤掉尚未写完的半成品文件
-    let stable_files: Vec<PathBuf> = unique_paths
-        .into_iter()
-        .filter(|p| wait_until_file_stable(p, stability_delay))
-        .collect();
-    if stable_files.is_empty() {
+    // 300ms 批量协同体积/mtime 稳定检测：过滤掉尚未写完的半成品文件，支持停机信号即时中断
+    let stop_ref = stop.map(Arc::as_ref);
+    let stable_files = wait_until_files_stable_batch(unique_paths, stability_delay, stop_ref);
+    if stable_files.is_empty() || stop_ref.is_some_and(|s| s.load(Ordering::Relaxed)) {
         return Ok(report);
     }
 
     if rule.import_mode == "index_in_place" {
-        ingest_indexed_in_place(db_path, rule, &stable_files, &mut report)?;
+        ingest_indexed_in_place(db_path, rule, &stable_files, &mut report, stop)?;
     } else {
-        ingest_copy_or_move(db_path, rule, &stable_files, &mut report)?;
+        ingest_copy_or_move(db_path, rule, &stable_files, &mut report, stop_ref)?;
     }
 
     // 后处理：默认标签 + AI/C2PA 元数据解析 + 批次成叠
@@ -345,6 +463,7 @@ fn ingest_copy_or_move(
     rule: &WatchInboxRule,
     files: &[PathBuf],
     report: &mut InboxIngestReport,
+    stop: Option<&AtomicBool>,
 ) -> MiaoResult<()> {
     let primary_root = pool::with_ro(db_path, |db| {
         if let Some((nas_root, _)) = crate::db::indexed_fs::nas_shared_root(db.conn())? {
@@ -371,6 +490,9 @@ fn ingest_copy_or_move(
     let is_move = rule.import_mode == "move";
 
     for path in files {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            break;
+        }
         let bytes = match fs::read(path) {
             Ok(b) if !b.is_empty() => b,
             Ok(_) => continue,
@@ -383,20 +505,86 @@ fn ingest_copy_or_move(
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("inbox_image.png");
-        let outcome = pool::with_rw(db_path, |db| {
-            import_clipboard_bytes_with_mode(
+
+        // 1) 锁外解码/哈希/取色/dHash（绝不在 SQLite RW 锁内做图像解码）
+        let prep = match prepare_clipboard_media(&bytes, Some(fname)) {
+            Ok(p) => p,
+            Err(e) => {
+                report.errors.push(format!("{fname}: {e}"));
+                continue;
+            }
+        };
+
+        // 2) 短 RO 预检去重与目标路径
+        let precheck = match pool::with_ro(db_path, |db| {
+            precheck_clipboard_target(
                 db.conn(),
                 &primary_root.id,
                 &root_path,
-                &bytes,
-                Some(fname),
-                rule.target_folder_id.as_deref(),
                 is_indexed,
+                rule.target_folder_id.as_deref(),
+                &prep,
+            )
+        }) {
+            Ok(p) => p,
+            Err(e) => {
+                report.errors.push(format!("{fname}: {e}"));
+                continue;
+            }
+        };
+
+        if let Some((existing_id, _, _)) = precheck.existing_dup {
+            if let Some(fid) = rule.target_folder_id.as_deref().filter(|s| !s.is_empty()) {
+                let _ = pool::with_rw(db_path, |db| {
+                    attach_existing_asset_to_folder(db.conn(), &existing_id, fid, prep.now_ms)
+                });
+            }
+            report.skipped_duplicates += 1;
+            continue;
+        }
+
+        // 3) 锁外原子写盘 + EXIF/AI 预解析 + FTS 预分词
+        let asset_id = crate::db::ids::new_id();
+        if let Some(dir) = precheck.indexed_target_dir.as_deref() {
+            crate::watcher::suppress_path(dir);
+        }
+        let written = match write_clipboard_file_to_disk(
+            &root_path,
+            precheck.indexed_target_dir.as_deref(),
+            precheck.managed_rel_occupied,
+            &asset_id,
+            &prep,
+            &bytes,
+        ) {
+            Ok(w) => w,
+            Err(e) => {
+                report.errors.push(format!("{fname}: {e}"));
+                continue;
+            }
+        };
+        if is_indexed {
+            crate::watcher::suppress_path(Path::new(&written.abs_path));
+        }
+
+        // 4) 短 RW 事务提交落库（重复或失败自动清理新写文件）
+        let outcome = pool::with_rw(db_path, |db| {
+            commit_prepared_clipboard_asset(
+                db.conn(),
+                &primary_root.id,
+                &asset_id,
+                rule.target_folder_id.as_deref(),
+                &prep,
+                &written,
+                bytes.len(),
             )
         });
         match outcome {
             Ok(out) => {
                 if out.duplicate {
+                    if let Some(p) = written.cleanup_path {
+                        crate::watcher::suppress_path(&p);
+                        let _ = fs::remove_file(p);
+                    }
                     report.skipped_duplicates += 1;
                 } else {
                     report.imported_asset_ids.push(out.asset_id);
@@ -410,6 +598,10 @@ fn ingest_copy_or_move(
                 }
             }
             Err(e) => {
+                if let Some(p) = written.cleanup_path {
+                    crate::watcher::suppress_path(&p);
+                    let _ = fs::remove_file(p);
+                }
                 report.errors.push(format!("{fname}: {e}"));
             }
         }
@@ -422,6 +614,7 @@ fn ingest_indexed_in_place(
     rule: &WatchInboxRule,
     files: &[PathBuf],
     report: &mut InboxIngestReport,
+    stop: Option<&Arc<AtomicBool>>,
 ) -> MiaoResult<()> {
     let kind = pool::with_ro(db_path, |db| crate::db::indexed_fs::detect_library_kind(db.conn()))?;
     if kind != crate::db::indexed_fs::LibraryKind::LocalIndexed {
@@ -467,7 +660,7 @@ fn ingest_indexed_in_place(
     opts.duplicate_policy = DuplicatePolicy::Skip;
     opts.target_folder_id = rule.target_folder_id.clone();
 
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = stop.cloned().unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
     let sink = NoopSink;
     let outcome = run_import_pooled(db_path, &plan, &opts, Some(cancel), &sink, "watch-inbox")?;
     report.imported_asset_ids.extend(outcome.asset_ids);
@@ -569,18 +762,37 @@ fn start_rule_watcher(
         .name(format!("miaopic-inbox-{}", &rule.id[..rule.id.len().min(8)]))
         .spawn(move || {
             let mut pending: Vec<PathBuf> = Vec::new();
+            let mut pending_keys: HashSet<String> = HashSet::new();
+            let mut first_ev: Option<Instant> = None;
             let mut last_ev: Option<Instant> = None;
 
+            let ready_to_flush = |pending: &[PathBuf], first: Option<Instant>, last: Option<Instant>| {
+                !pending.is_empty()
+                    && (pending.len() >= INBOX_MAX_FLUSH
+                        || last.is_some_and(|t| t.elapsed() >= INBOX_DEBOUNCE)
+                        || first.is_some_and(|t| t.elapsed() >= INBOX_MAX_WAIT))
+            };
+
             while !stop_bg.load(Ordering::Relaxed) {
-                if !pending.is_empty() && last_ev.is_some_and(|t| t.elapsed() >= INBOX_DEBOUNCE) {
-                    let batch = std::mem::take(&mut pending);
-                    last_ev = None;
-                    if let Ok(rep) = ingest_candidate_files(
+                if ready_to_flush(&pending, first_ev, last_ev) {
+                    let take_n = pending.len().min(INBOX_MAX_FLUSH);
+                    let batch: Vec<PathBuf> = pending.drain(..take_n).collect();
+                    for p in &batch {
+                        pending_keys.remove(&crate::db::indexed_fs::normalize_path_key(p));
+                    }
+                    if pending.is_empty() {
+                        first_ev = None;
+                        last_ev = None;
+                    } else {
+                        first_ev = Some(Instant::now());
+                    }
+                    if let Ok(rep) = ingest_candidate_files_inner(
                         &db_path,
                         false,
                         &rule_bg,
                         &batch,
                         DEFAULT_STABILITY_DELAY,
+                        Some(&stop_bg),
                     ) {
                         if !rep.imported_asset_ids.is_empty() {
                             if let Some(cb) = &on_ingest {
@@ -600,12 +812,17 @@ fn start_rule_watcher(
                             let mut pushed = false;
                             for p in ev.paths {
                                 if is_ingestible_image_file(&p) {
-                                    pending.push(p);
+                                    let key = crate::db::indexed_fs::normalize_path_key(&p);
+                                    if pending_keys.insert(key) {
+                                        pending.push(p);
+                                    }
                                     pushed = true;
                                 }
                             }
                             if pushed {
-                                last_ev = Some(Instant::now());
+                                let now = Instant::now();
+                                first_ev.get_or_insert(now);
+                                last_ev = Some(now);
                             }
                         }
                     }
@@ -763,5 +980,36 @@ mod tests {
             .unwrap();
         assert!(detail.tags.iter().any(|t| t.name == "ComfyUI"));
         assert!(detail.tags.iter().any(|t| t.name == "自动入库"));
+    }
+
+    #[test]
+    fn wait_until_files_stable_batch_aborts_promptly_on_stop_signal() {
+        let tmp = TempDir::new().unwrap();
+        let f1 = tmp.path().join("a.png");
+        let f2 = tmp.path().join("b.png");
+        fs::write(&f1, b"hello").unwrap();
+        fs::write(&f2, b"world").unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_trigger = Arc::clone(&stop);
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            stop_trigger.store(true, Ordering::Relaxed);
+        });
+
+        let started = Instant::now();
+        let stable = wait_until_files_stable_batch(
+            vec![f1, f2],
+            Duration::from_secs(5),
+            Some(stop.as_ref()),
+        );
+        t.join().unwrap();
+
+        assert!(stable.is_empty(), "收到停机信号应立即中止稳定等待");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "停机中断应在百毫秒级返回，实测 {:?}",
+            started.elapsed()
+        );
     }
 }

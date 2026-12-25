@@ -73,6 +73,7 @@ pub(crate) fn close_library_sync(
         let _ = eng.import_tasks().cancel_all();
         let _ = eng.stop_all_watchers();
     }
+    crate::e4_ops::shutdown_watch_inboxes();
     crate::board_ops::prune_board_patch_seq_for_db(db_path);
     search_ops::evict_smart_folder_cache(db_path);
     let was_ro = sync_safety::is_current_read_only();

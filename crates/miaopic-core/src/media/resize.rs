@@ -185,16 +185,39 @@ fn run_tls_resizer(
     })
 }
 
-fn crop_rgba_subregion(src: &DecodedImage, c: SourceCropRect) -> (u32, u32, Vec<u8>) {
-    let cw = c.w.min(src.width.saturating_sub(c.x)).max(1);
-    let ch = c.h.min(src.height.saturating_sub(c.y)).max(1);
-    let row_bytes = (cw as usize) * 4;
-    let mut sub = Vec::with_capacity((cw as usize) * (ch as usize) * 4);
-    for y in c.y..(c.y + ch) {
-        let start = ((y as usize) * (src.width as usize) + (c.x as usize)) * 4;
-        sub.extend_from_slice(&src.rgba[start..start + row_bytes]);
+fn validate_crop_rect(src_w: u32, src_h: u32, c: SourceCropRect) -> MiaoResult<SourceCropRect> {
+    if c.w == 0 || c.h == 0 || c.x >= src_w || c.y >= src_h {
+        return Err(MiaoError::InvalidArgs(format!(
+            "裁切框越界或为空：crop=({}, {}, {}×{}), src={}×{}",
+            c.x, c.y, c.w, c.h, src_w, src_h
+        )));
     }
-    (cw, ch, sub)
+    Ok(SourceCropRect {
+        x: c.x,
+        y: c.y,
+        w: c.w.min(src_w - c.x),
+        h: c.h.min(src_h - c.y),
+    })
+}
+
+fn crop_rgba_subregion(src: &DecodedImage, c: SourceCropRect) -> MiaoResult<(u32, u32, Vec<u8>)> {
+    let clamped = validate_crop_rect(src.width, src.height, c)?;
+    let row_bytes = (clamped.w as usize)
+        .checked_mul(4)
+        .ok_or_else(|| MiaoError::InvalidArgs("裁切行字节数溢出".into()))?;
+    let total_bytes = row_bytes
+        .checked_mul(clamped.h as usize)
+        .ok_or_else(|| MiaoError::InvalidArgs("裁切缓冲字节数溢出".into()))?;
+    let mut sub = Vec::with_capacity(total_bytes);
+    for y in clamped.y..(clamped.y + clamped.h) {
+        let start = ((y as usize) * (src.width as usize) + (clamped.x as usize)) * 4;
+        let row = src
+            .rgba
+            .get(start..start + row_bytes)
+            .ok_or_else(|| MiaoError::InvalidArgs("裁切区域超出源像素缓冲区范围".into()))?;
+        sub.extend_from_slice(row);
+    }
+    Ok((clamped.w, clamped.h, sub))
 }
 
 /// 防止高像素原图在多线程同时分配百 MB 级 U16x4 缓冲：超过 2× 目标边长或 >8MP 时计算预降采样尺寸。
@@ -270,17 +293,12 @@ fn resize_srgb_with_filter(
         .resize_alg(ResizeAlg::Convolution(filter))
         .use_alpha(false);
     if let Some(c) = crop {
-        if c.w == 0 || c.h == 0 || c.x >= src.width || c.y >= src.height {
-            return Err(MiaoError::InvalidArgs(format!(
-                "裁切框越界或为空：crop=({}, {}, {}×{}), src={}×{}",
-                c.x, c.y, c.w, c.h, src.width, src.height
-            )));
-        }
+        let clamped = validate_crop_rect(src.width, src.height, c)?;
         options = options.crop(
-            f64::from(c.x),
-            f64::from(c.y),
-            f64::from(c.w.min(src.width - c.x)),
-            f64::from(c.h.min(src.height - c.y)),
+            f64::from(clamped.x),
+            f64::from(clamped.y),
+            f64::from(clamped.w),
+            f64::from(clamped.h),
         );
     }
 
@@ -290,7 +308,7 @@ fn resize_srgb_with_filter(
 
     if has_transparency {
         let (mut premul_src, eff_options) = if let Some(c) = crop {
-            let (cw, ch, sub) = crop_rgba_subregion(src, c);
+            let (cw, ch, sub) = crop_rgba_subregion(src, c)?;
             let img = FirImage::from_vec_u8(cw, ch, sub, PixelType::U8x4)
                 .map_err(|e| MiaoError::DecodeFailed(format!("构建预乘裁切源图像失败: {e}")))?;
             (img, ResizeOptions::new().resize_alg(ResizeAlg::Convolution(filter)).use_alpha(false))
@@ -322,19 +340,24 @@ fn resize_linear_lanczos3(
     target_w: u32,
     target_h: u32,
 ) -> MiaoResult<DecodedImage> {
+    if target_w == 0 || target_h == 0 {
+        return Err(MiaoError::InvalidArgs("缩放目标尺寸不得为 0".into()));
+    }
+    let validated_crop = crop.map(|c| validate_crop_rect(src.width, src.height, c)).transpose()?;
+
     let pre_storage: DecodedImage;
     let (work_src, work_crop) = if let Some((pre_w, pre_h)) =
-        compute_pre_downscale_dims(src.width, src.height, crop, target_w, target_h)
+        compute_pre_downscale_dims(src.width, src.height, validated_crop, target_w, target_h)
     {
-        pre_storage = resize_srgb_with_filter(src, crop, pre_w, pre_h, FilterType::CatmullRom)?;
+        pre_storage = resize_srgb_with_filter(src, validated_crop, pre_w, pre_h, FilterType::CatmullRom)?;
         (&pre_storage, None)
     } else {
-        (src, crop)
+        (src, validated_crop)
     };
 
     let cropped_buf: Vec<u8>;
     let (src_slice, src_w, src_h) = if let Some(c) = work_crop {
-        let (cw, ch, sub) = crop_rgba_subregion(work_src, c);
+        let (cw, ch, sub) = crop_rgba_subregion(work_src, c)?;
         cropped_buf = sub;
         (cropped_buf.as_slice(), cw, ch)
     } else {

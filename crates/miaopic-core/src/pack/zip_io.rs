@@ -44,6 +44,7 @@ pub struct ZipWriter {
     pos: u64,
     entries: Vec<CentralEntry>,
     buf: Vec<u8>,
+    poisoned: bool,
 }
 
 impl ZipWriter {
@@ -53,11 +54,34 @@ impl ZipWriter {
             pos: 0,
             entries: Vec::new(),
             buf: vec![0u8; STREAM_BUF_SIZE],
+            poisoned: false,
+        }
+    }
+
+    fn ensure_healthy(&self) -> MiaoResult<()> {
+        if self.poisoned {
+            return Err(MiaoError::Unknown(
+                "素材包写入器因前序写入回滚失败已损坏，无法继续写入".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn rollback_to(&mut self, offset: u64) {
+        let flush_ok = self.inner.flush().is_ok();
+        let seek_ok = self.inner.seek(SeekFrom::Start(offset)).is_ok();
+        let trunc_ok = self.inner.get_ref().set_len(offset).is_ok();
+        if flush_ok && seek_ok && trunc_ok {
+            self.pos = offset;
+        } else {
+            self.poisoned = true;
         }
     }
 
     /// 以 Store（Method 0）单遍流式写入磁盘文件，返回 `(写入字节数, BLAKE3 十六进制)`。
+    /// 若中途发生读取或写入错误，自动将归档回退并截断至本条日起始偏移，绝不残留损坏的 LFH/数据片段。
     pub fn add_stored_file(&mut self, name: &str, src_path: &Path) -> MiaoResult<(u64, String)> {
+        self.ensure_healthy()?;
         validate_entry_name(name)?;
         let mut src = File::open(src_path)
             .map_err(|e| io_err(&format!("打开待打包文件 {} 失败", src_path.display()), e))?;
@@ -65,6 +89,20 @@ impl ZipWriter {
             .metadata()
             .map_err(|e| io_err(&format!("读取文件元数据 {} 失败", src_path.display()), e))?
             .len();
+        let label = src_path.display().to_string();
+        self.add_stored_reader(name, &mut src, expected_len, &label)
+    }
+
+    /// 内部通用 Store 流式写入实现（便于测试注入中途读失败并验证回退截断）。
+    pub(crate) fn add_stored_reader(
+        &mut self,
+        name: &str,
+        src: &mut impl Read,
+        expected_len: u64,
+        src_label: &str,
+    ) -> MiaoResult<(u64, String)> {
+        self.ensure_healthy()?;
+        validate_entry_name(name)?;
 
         let name_bytes = name.as_bytes();
         let name_len = u16::try_from(name_bytes.len())
@@ -73,89 +111,99 @@ impl ZipWriter {
         let extra_len: u16 = if use_zip64_lfh { 20 } else { 0 };
         let local_offset = self.pos;
 
-        let mut lfh = [0u8; 30];
-        lfh[0..4].copy_from_slice(&SIG_LFH.to_le_bytes());
-        lfh[4..6].copy_from_slice(&(if use_zip64_lfh { 45u16 } else { 20u16 }).to_le_bytes());
-        lfh[6..8].copy_from_slice(&FLAG_UTF8.to_le_bytes());
-        lfh[8..10].copy_from_slice(&METHOD_STORE.to_le_bytes());
-        lfh[12..14].copy_from_slice(&0x0021u16.to_le_bytes());
-        if use_zip64_lfh {
-            lfh[18..22].copy_from_slice(&u32::MAX.to_le_bytes());
-            lfh[22..26].copy_from_slice(&u32::MAX.to_le_bytes());
-        }
-        lfh[26..28].copy_from_slice(&name_len.to_le_bytes());
-        lfh[28..30].copy_from_slice(&extra_len.to_le_bytes());
-
-        self.write_all_counted(&lfh)?;
-        self.write_all_counted(name_bytes)?;
-        if use_zip64_lfh {
-            let mut z64 = [0u8; 20];
-            z64[0..2].copy_from_slice(&EXTRA_ZIP64_ID.to_le_bytes());
-            z64[2..4].copy_from_slice(&16u16.to_le_bytes());
-            self.write_all_counted(&z64)?;
-        }
-
-        let mut crc = Crc::new();
-        let mut hasher = blake3::Hasher::new();
-        let mut actual_len = 0u64;
-        loop {
-            let n = src
-                .read(&mut self.buf)
-                .map_err(|e| io_err(&format!("读取待打包文件 {} 失败", src_path.display()), e))?;
-            if n == 0 {
-                break;
+        let write_entry = (|| -> MiaoResult<(u64, u32, String)> {
+            let mut lfh = [0u8; 30];
+            lfh[0..4].copy_from_slice(&SIG_LFH.to_le_bytes());
+            lfh[4..6].copy_from_slice(&(if use_zip64_lfh { 45u16 } else { 20u16 }).to_le_bytes());
+            lfh[6..8].copy_from_slice(&FLAG_UTF8.to_le_bytes());
+            lfh[8..10].copy_from_slice(&METHOD_STORE.to_le_bytes());
+            lfh[12..14].copy_from_slice(&0x0021u16.to_le_bytes());
+            if use_zip64_lfh {
+                lfh[18..22].copy_from_slice(&u32::MAX.to_le_bytes());
+                lfh[22..26].copy_from_slice(&u32::MAX.to_le_bytes());
             }
-            let chunk = &self.buf[..n];
-            crc.update(chunk);
-            hasher.update(chunk);
-            self.inner
-                .write_all(chunk)
-                .map_err(|e| io_err("写入素材包数据失败", e))?;
-            actual_len = actual_len.saturating_add(n as u64);
-            self.pos = self.pos.saturating_add(n as u64);
-            if !use_zip64_lfh && actual_len >= U32_MAX_U64 {
-                return Err(MiaoError::Unknown(format!(
-                    "打包期间源文件增长超过 4 GiB：{}",
-                    src_path.display()
-                )));
+            lfh[26..28].copy_from_slice(&name_len.to_le_bytes());
+            lfh[28..30].copy_from_slice(&extra_len.to_le_bytes());
+
+            self.write_all_counted(&lfh)?;
+            self.write_all_counted(name_bytes)?;
+            if use_zip64_lfh {
+                let mut z64 = [0u8; 20];
+                z64[0..2].copy_from_slice(&EXTRA_ZIP64_ID.to_le_bytes());
+                z64[2..4].copy_from_slice(&16u16.to_le_bytes());
+                self.write_all_counted(&z64)?;
             }
-        }
 
-        let final_crc = crc.sum();
-        let final_hash = hasher.finalize().to_hex().to_string();
-        let end_pos = self.pos;
+            let mut crc = Crc::new();
+            let mut hasher = blake3::Hasher::new();
+            let mut actual_len = 0u64;
+            loop {
+                let n = src
+                    .read(&mut self.buf)
+                    .map_err(|e| io_err(&format!("读取待打包文件 {src_label} 失败"), e))?;
+                if n == 0 {
+                    break;
+                }
+                let chunk = &self.buf[..n];
+                crc.update(chunk);
+                hasher.update(chunk);
+                self.inner
+                    .write_all(chunk)
+                    .map_err(|e| io_err("写入素材包数据失败", e))?;
+                actual_len = actual_len.saturating_add(n as u64);
+                self.pos = self.pos.saturating_add(n as u64);
+                if !use_zip64_lfh && actual_len >= U32_MAX_U64 {
+                    return Err(MiaoError::Unknown(format!(
+                        "打包期间源文件增长超过 4 GiB：{src_label}"
+                    )));
+                }
+            }
 
-        // 回填 LFH 中的 CRC-32 与精确大小
-        self.inner
-            .seek(SeekFrom::Start(local_offset + 14))
-            .map_err(|e| io_err("回填素材包头部定位失败", e))?;
-        if use_zip64_lfh {
+            let final_crc = crc.sum();
+            let final_hash = hasher.finalize().to_hex().to_string();
+            let end_pos = self.pos;
+
+            // 回填 LFH 中的 CRC-32 与精确大小
             self.inner
-                .write_all(&final_crc.to_le_bytes())
-                .map_err(|e| io_err("回填 CRC-32 失败", e))?;
-            let z64_data_pos = local_offset + 30 + name_bytes.len() as u64 + 4;
+                .seek(SeekFrom::Start(local_offset + 14))
+                .map_err(|e| io_err("回填素材包头部定位失败", e))?;
+            if use_zip64_lfh {
+                self.inner
+                    .write_all(&final_crc.to_le_bytes())
+                    .map_err(|e| io_err("回填 CRC-32 失败", e))?;
+                let z64_data_pos = local_offset + 30 + name_bytes.len() as u64 + 4;
+                self.inner
+                    .seek(SeekFrom::Start(z64_data_pos))
+                    .map_err(|e| io_err("回填 ZIP64 扩展头定位失败", e))?;
+                let mut sizes = [0u8; 16];
+                sizes[0..8].copy_from_slice(&actual_len.to_le_bytes());
+                sizes[8..16].copy_from_slice(&actual_len.to_le_bytes());
+                self.inner
+                    .write_all(&sizes)
+                    .map_err(|e| io_err("回填 ZIP64 尺寸失败", e))?;
+            } else {
+                let sz32 = actual_len as u32;
+                let mut patch = [0u8; 12];
+                patch[0..4].copy_from_slice(&final_crc.to_le_bytes());
+                patch[4..8].copy_from_slice(&sz32.to_le_bytes());
+                patch[8..12].copy_from_slice(&sz32.to_le_bytes());
+                self.inner
+                    .write_all(&patch)
+                    .map_err(|e| io_err("回填素材包头部失败", e))?;
+            }
             self.inner
-                .seek(SeekFrom::Start(z64_data_pos))
-                .map_err(|e| io_err("回填 ZIP64 扩展头定位失败", e))?;
-            let mut sizes = [0u8; 16];
-            sizes[0..8].copy_from_slice(&actual_len.to_le_bytes());
-            sizes[8..16].copy_from_slice(&actual_len.to_le_bytes());
-            self.inner
-                .write_all(&sizes)
-                .map_err(|e| io_err("回填 ZIP64 尺寸失败", e))?;
-        } else {
-            let sz32 = actual_len as u32;
-            let mut patch = [0u8; 12];
-            patch[0..4].copy_from_slice(&final_crc.to_le_bytes());
-            patch[4..8].copy_from_slice(&sz32.to_le_bytes());
-            patch[8..12].copy_from_slice(&sz32.to_le_bytes());
-            self.inner
-                .write_all(&patch)
-                .map_err(|e| io_err("回填素材包头部失败", e))?;
-        }
-        self.inner
-            .seek(SeekFrom::Start(end_pos))
-            .map_err(|e| io_err("恢复素材包写入尾指针失败", e))?;
+                .seek(SeekFrom::Start(end_pos))
+                .map_err(|e| io_err("恢复素材包写入尾指针失败", e))?;
+            Ok((actual_len, final_crc, final_hash))
+        })();
+
+        let (actual_len, final_crc, final_hash) = match write_entry {
+            Ok(v) => v,
+            Err(e) => {
+                self.rollback_to(local_offset);
+                return Err(e);
+            }
+        };
 
         self.entries.push(CentralEntry {
             name: name_bytes.to_vec(),
@@ -170,6 +218,7 @@ impl ZipWriter {
 
     /// 写入内存中字节（自动尝试 Deflate 压缩，压缩不减小时回退 Store）。
     pub fn add_deflated_bytes(&mut self, name: &str, data: &[u8]) -> MiaoResult<()> {
+        self.ensure_healthy()?;
         validate_entry_name(name)?;
         let mut crc = Crc::new();
         crc.update(data);
@@ -197,33 +246,40 @@ impl ZipWriter {
         let extra_len: u16 = if use_zip64_lfh { 20 } else { 0 };
         let local_offset = self.pos;
 
-        let mut lfh = [0u8; 30];
-        lfh[0..4].copy_from_slice(&SIG_LFH.to_le_bytes());
-        lfh[4..6].copy_from_slice(&(if use_zip64_lfh { 45u16 } else { 20u16 }).to_le_bytes());
-        lfh[6..8].copy_from_slice(&FLAG_UTF8.to_le_bytes());
-        lfh[8..10].copy_from_slice(&method.to_le_bytes());
-        lfh[12..14].copy_from_slice(&0x0021u16.to_le_bytes());
-        lfh[14..18].copy_from_slice(&crc_val.to_le_bytes());
-        lfh[18..22].copy_from_slice(
-            &(if use_zip64_lfh { u32::MAX } else { comp_size as u32 }).to_le_bytes(),
-        );
-        lfh[22..26].copy_from_slice(
-            &(if use_zip64_lfh { u32::MAX } else { uncomp_size as u32 }).to_le_bytes(),
-        );
-        lfh[26..28].copy_from_slice(&name_len.to_le_bytes());
-        lfh[28..30].copy_from_slice(&extra_len.to_le_bytes());
+        let write_entry = (|| -> MiaoResult<()> {
+            let mut lfh = [0u8; 30];
+            lfh[0..4].copy_from_slice(&SIG_LFH.to_le_bytes());
+            lfh[4..6].copy_from_slice(&(if use_zip64_lfh { 45u16 } else { 20u16 }).to_le_bytes());
+            lfh[6..8].copy_from_slice(&FLAG_UTF8.to_le_bytes());
+            lfh[8..10].copy_from_slice(&method.to_le_bytes());
+            lfh[12..14].copy_from_slice(&0x0021u16.to_le_bytes());
+            lfh[14..18].copy_from_slice(&crc_val.to_le_bytes());
+            lfh[18..22].copy_from_slice(
+                &(if use_zip64_lfh { u32::MAX } else { comp_size as u32 }).to_le_bytes(),
+            );
+            lfh[22..26].copy_from_slice(
+                &(if use_zip64_lfh { u32::MAX } else { uncomp_size as u32 }).to_le_bytes(),
+            );
+            lfh[26..28].copy_from_slice(&name_len.to_le_bytes());
+            lfh[28..30].copy_from_slice(&extra_len.to_le_bytes());
 
-        self.write_all_counted(&lfh)?;
-        self.write_all_counted(name_bytes)?;
-        if use_zip64_lfh {
-            let mut z64 = [0u8; 20];
-            z64[0..2].copy_from_slice(&EXTRA_ZIP64_ID.to_le_bytes());
-            z64[2..4].copy_from_slice(&16u16.to_le_bytes());
-            z64[4..12].copy_from_slice(&uncomp_size.to_le_bytes());
-            z64[12..20].copy_from_slice(&comp_size.to_le_bytes());
-            self.write_all_counted(&z64)?;
+            self.write_all_counted(&lfh)?;
+            self.write_all_counted(name_bytes)?;
+            if use_zip64_lfh {
+                let mut z64 = [0u8; 20];
+                z64[0..2].copy_from_slice(&EXTRA_ZIP64_ID.to_le_bytes());
+                z64[2..4].copy_from_slice(&16u16.to_le_bytes());
+                z64[4..12].copy_from_slice(&uncomp_size.to_le_bytes());
+                z64[12..20].copy_from_slice(&comp_size.to_le_bytes());
+                self.write_all_counted(&z64)?;
+            }
+            self.write_all_counted(payload)?;
+            Ok(())
+        })();
+        if let Err(e) = write_entry {
+            self.rollback_to(local_offset);
+            return Err(e);
         }
-        self.write_all_counted(payload)?;
 
         self.entries.push(CentralEntry {
             name: name_bytes.to_vec(),
@@ -238,6 +294,7 @@ impl ZipWriter {
 
     /// 写入 Central Directory（按需自动启用 ZIP64）、EOCD 并 `sync_data` 刷盘，返回最终归档总字节数。
     pub fn finish(mut self) -> MiaoResult<u64> {
+        self.ensure_healthy()?;
         let cd_offset = self.pos;
         let entries = std::mem::take(&mut self.entries);
         let entry_count = entries.len() as u64;

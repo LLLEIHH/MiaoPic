@@ -976,8 +976,10 @@ pub fn approve_proposal(
     let mut applied_ops = 0usize;
     let mut skipped_ops = 0usize;
     let mut suggested_tags_queued = 0usize;
+    let mut renamed_disk_files: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    let mut created_folder_ids: Vec<String> = Vec::new();
 
-    // 提案全量审批包裹在单一 SAVEPOINT 事务中，任一未捕获错误整体回滚，避免部分写入与批次状态脱节
+    // 提案全量审批包裹在单一 SAVEPOINT 事务中，任一未捕获错误整体回滚，并对已执行的磁盘重命名做逆序补偿
     conn.execute_batch("SAVEPOINT approve_proposal;")?;
     let tx_res: MiaoResult<Option<String>> = (|| {
         for item in &proposal.ops {
@@ -1102,8 +1104,23 @@ pub fn approve_proposal(
                 let aid = item.payload.get("assetId").and_then(Value::as_str).unwrap_or("");
                 let new_name = item.payload.get("newFileName").and_then(Value::as_str).unwrap_or("");
                 let old_name = item.before.get("fileName").and_then(Value::as_str).unwrap_or("");
+                let old_abs: Option<std::path::PathBuf> = conn
+                    .query_row(
+                        "SELECT r.root_path, a.rel_path
+                         FROM assets a JOIN library_roots r ON r.id = a.root_id
+                         WHERE a.id = ?1",
+                        [aid],
+                        |r| Ok(asset_ctx::join_root_rel(&r.get::<_, String>(0)?, &r.get::<_, String>(1)?)),
+                    )
+                    .optional()?;
                 match asset_ctx::rename_assets(conn, &[aid.to_string()], false, new_name, "", 1) {
                     Ok(rep) if rep.renamed > 0 => {
+                        if let (Some(prev), Some(first)) = (old_abs, rep.items.first()) {
+                            let next = std::path::PathBuf::from(&first.abs_path);
+                            if prev != next {
+                                renamed_disk_files.push((prev, next));
+                            }
+                        }
                         audit_ops.push(NewActionOp {
                             op_type: "asset_rename".into(),
                             target_id: aid.to_string(),
@@ -1133,6 +1150,7 @@ pub fn approve_proposal(
                         if let Some(c) = color.map(str::trim).filter(|s| !s.is_empty()) {
                             let _ = folders::set_color(conn, &f.id, Some(c)).map(|v| f.color = v);
                         }
+                        created_folder_ids.push(f.id.clone());
                         audit_ops.push(NewActionOp {
                             op_type: "folder_create".into(),
                             target_id: f.id.clone(),
@@ -1246,12 +1264,34 @@ pub fn approve_proposal(
     let batch_id = match tx_res {
         Ok(bid) => {
             conn.execute_batch("RELEASE SAVEPOINT approve_proposal;")?;
+            if !created_folder_ids.is_empty() {
+                if let Some(db_path) = conn
+                    .path()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty() && *p != ":memory:")
+                    .map(std::path::PathBuf::from)
+                {
+                    for fid in &created_folder_ids {
+                        let _ = super::indexed_fs::sync_folder_create_disk(conn, &db_path, fid);
+                    }
+                }
+            }
             bid
         }
         Err(e) => {
             let _ = conn.execute_batch(
                 "ROLLBACK TO SAVEPOINT approve_proposal; RELEASE SAVEPOINT approve_proposal;",
             );
+            for (old_abs, new_abs) in renamed_disk_files.into_iter().rev() {
+                crate::watcher::suppress_path(&new_abs);
+                crate::watcher::suppress_path(&old_abs);
+                let same_ci = old_abs
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&new_abs.to_string_lossy());
+                if new_abs.is_file() && (!old_abs.exists() || same_ci) {
+                    let _ = std::fs::rename(&new_abs, &old_abs);
+                }
+            }
             return Err(e);
         }
     };
@@ -1472,5 +1512,80 @@ mod tests {
         let rej = reject_proposal(db.conn(), &prop.id).unwrap();
         assert_eq!(rej.status, "rejected");
         assert_eq!(asset_detail::asset_detail(db.conn(), "a2").unwrap().unwrap().rating, 0);
+    }
+
+    #[test]
+    fn approve_proposal_rolls_back_disk_rename_on_error_and_syncs_indexed_folder_create() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("prop_idx.db");
+        let mut db = Db::open(&db_path, OpenMode::ReadWrite).unwrap();
+        migrate(db.conn_mut()).unwrap();
+        let root_str = tmp.path().to_string_lossy().replace('\\', "/");
+        db.conn()
+            .execute(
+                "INSERT INTO library_roots (id, name, root_path, mode, is_offline, created_at, updated_at)
+                 VALUES ('r1', 'indexed', ?1, 'indexed', 0, 1, 1)",
+                [root_str.as_str()],
+            )
+            .unwrap();
+        let orig_file = tmp.path().join("hero.png");
+        std::fs::write(&orig_file, b"png-bytes").unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO assets (id, root_id, rel_path, file_name, ext, file_size, file_hash, natural_width, natural_height, aspect_ratio, rating, mtime_ms, imported_at, updated_at)
+                 VALUES ('a1', 'r1', 'hero.png', 'hero.png', 'png', 9, 'h1', 8, 8, 1.0, 0, 1, 1, 1)",
+                [],
+            )
+            .unwrap();
+
+        // 1) 提案中第 0 步磁盘重命名成功，第 1 步指向不存在的 folderId 导致 SAVEPOINT 回滚：磁盘文件必须逆序补偿回原名
+        let bad_prop = create_proposal(
+            db.conn(),
+            false,
+            ActionSource::McpHttp,
+            "Test",
+            "原子回滚测试",
+            "",
+            &[
+                ProposalOpInput::RenameAsset {
+                    asset_id: "a1".into(),
+                    new_file_name: "hero_renamed.png".into(),
+                },
+                ProposalOpInput::AssignFolders {
+                    asset_id: "a1".into(),
+                    folder_ids: vec!["non_existent_folder_id".into()],
+                    mode: "add".into(),
+                },
+            ],
+        )
+        .unwrap();
+        assert!(approve_proposal(db.conn_mut(), &bad_prop.id, None, false).is_err());
+        assert!(orig_file.is_file(), "SAVEPOINT 回滚后原磁盘文件必须补偿恢复");
+        assert!(
+            !tmp.path().join("hero_renamed.png").exists(),
+            "SAVEPOINT 回滚后不得残留重命名后的孤儿文件"
+        );
+
+        // 2) 索引库审批 CreateFolder 后应同步在磁盘创建真实目录
+        let folder_prop = create_proposal(
+            db.conn(),
+            false,
+            ActionSource::McpHttp,
+            "Test",
+            "索引建目录",
+            "",
+            &[ProposalOpInput::CreateFolder {
+                name: "新参考目录".into(),
+                parent_id: None,
+                color: None,
+            }],
+        )
+        .unwrap();
+        let ok = approve_proposal(db.conn_mut(), &folder_prop.id, None, false).unwrap();
+        assert_eq!(ok.applied_ops, 1);
+        assert!(
+            tmp.path().join("新参考目录").is_dir(),
+            "索引库审批 CreateFolder 后必须在磁盘创建对应目录"
+        );
     }
 }

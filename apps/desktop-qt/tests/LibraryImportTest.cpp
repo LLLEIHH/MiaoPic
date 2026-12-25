@@ -65,6 +65,7 @@ private slots:
     void batchImportCancelPreservesCommittedRows();
     void clipboardBitmapPasteImportsManagedAsset();
     void watcherAsyncStartAndImmediateShutdownSafe();
+    void shutdownDuringOpenClearsBusyState();
 };
 
 void LibraryImportTest::lockConflictReadOnlyAndTakeover() {
@@ -335,6 +336,33 @@ void LibraryImportTest::watcherAsyncStartAndImmediateShutdownSafe() {
     lib.shutdown(true);
     QCoreApplication::processEvents();
     QVERIFY(!QFile::exists(tmp.filePath(QStringLiteral("watch-lib/.miaopic-lock"))));
+}
+
+void LibraryImportTest::shutdownDuringOpenClearsBusyState() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dbPath = tmp.filePath(QStringLiteral("busy-lib/library.db"));
+
+    miaopic::AppShellController shell(nullptr);
+    shell.initialize(tmp.filePath(QStringLiteral("cfg")));
+    miaopic::EngineController engine(nullptr);
+    QVERIFY(engine.initialize());
+    miaopic::MediaRegistry registry;
+    miaopic::LibraryController lib(nullptr);
+    lib.initialize(&engine, &registry, &shell, tmp.filePath(QStringLiteral("cfg")), false);
+
+    QSignalSpy busySpy(&lib, &miaopic::LibraryController::busyChanged);
+    lib.openLibrary(dbPath, false, false);
+    QVERIFY(lib.busy());
+
+    // 在初次开库回调尚未返回时调用 shutdown()，即使命中早退路径也必须清除 m_busy 并发射 busyChanged
+    lib.shutdown(false);
+    QVERIFY(!lib.busy());
+    QVERIFY(busySpy.count() >= 2);
+    QCoreApplication::processEvents();
+    QVERIFY(!lib.busy());
+
+    engine.shutdown();
 }
 
 QTEST_MAIN(LibraryImportTest)

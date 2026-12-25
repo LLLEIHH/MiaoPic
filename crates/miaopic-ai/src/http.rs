@@ -52,8 +52,19 @@ pub(crate) fn parse_url(raw: &str) -> MiaoResult<ParsedUrl> {
         )));
     };
 
-    let (authority, path_and_query) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], rest[idx..].to_string()),
+    let (authority, path_and_query) = match rest.find(['/', '?', '#']) {
+        Some(idx) => {
+            let tail = &rest[idx..];
+            let no_frag = tail.split('#').next().unwrap_or("");
+            let pq = if no_frag.is_empty() {
+                "/".to_string()
+            } else if no_frag.starts_with('/') {
+                no_frag.to_string()
+            } else {
+                format!("/{no_frag}")
+            };
+            (&rest[..idx], pq)
+        }
         None => (rest, "/".to_string()),
     };
     if authority.is_empty() {
@@ -100,6 +111,41 @@ pub(crate) fn parse_url(raw: &str) -> MiaoResult<ParsedUrl> {
     Ok(ParsedUrl { https, host, port, path_and_query })
 }
 
+fn validate_header(k: &str, v: &str) -> MiaoResult<()> {
+    if k.is_empty()
+        || k.bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b':' || b == b'\r' || b == b'\n')
+    {
+        return Err(MiaoError::InvalidArgs("HTTP 请求头名称包含非法字符".into()));
+    }
+    if v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err(MiaoError::InvalidArgs(format!(
+            "HTTP 请求头 {k} 的值包含非法换行或 NUL 字符"
+        )));
+    }
+    Ok(())
+}
+
+fn is_sensitive_auth_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("x-api-key")
+        || name.eq_ignore_ascii_case("x-goog-api-key")
+        || name.eq_ignore_ascii_case("api-key")
+}
+
+/// 跨源或 HTTPS→HTTP 降级重定向时剥离敏感认证头，防止 API Key / Token / Cookie 泄露至第三方源。
+fn strip_sensitive_headers_if_cross_origin(cur: &mut HttpRequest, prev_url: &str, next_url: &str) {
+    let same_origin = match (parse_url(prev_url), parse_url(next_url)) {
+        (Ok(a), Ok(b)) => a.https == b.https && a.host.eq_ignore_ascii_case(&b.host) && a.port == b.port,
+        _ => false,
+    };
+    if !same_origin {
+        cur.headers.retain(|(k, _)| !is_sensitive_auth_header(k));
+    }
+}
+
 #[cfg(windows)]
 pub fn send_request(req: &HttpRequest) -> MiaoResult<HttpResponse> {
     send_request_windows_inner(req, true, 16 * 1024 * 1024).map(|(resp, _)| resp)
@@ -128,6 +174,8 @@ where
                 )));
             };
             let next_url = resolve_redirect_url(&cur.url, &loc)?;
+            let prev_url = cur.url.clone();
+            strip_sensitive_headers_if_cross_origin(&mut cur, &prev_url, &next_url);
             cur.url = next_url;
             if resp.status == 303 {
                 cur.method = "GET".into();
@@ -239,6 +287,7 @@ fn send_request_windows_inner(
     }
 
     for (k, v) in &req.headers {
+        validate_header(k, v)?;
         let line = to_wide(&format!("{k}: {v}\r\n"));
         unsafe {
             WinHttpAddRequestHeaders(
@@ -371,18 +420,20 @@ pub(crate) fn resolve_redirect_url(current_url: &str, location: &str) -> MiaoRes
     } else {
         format!(":{}", parsed.port)
     };
+    let host_part = if parsed.host.contains(':') {
+        format!("[{}]", parsed.host)
+    } else {
+        parsed.host.clone()
+    };
     if loc.starts_with("//") {
         return Ok(format!("{scheme}:{loc}"));
     }
     if loc.starts_with('/') {
-        return Ok(format!("{scheme}://{}{port_part}{loc}", parsed.host));
+        return Ok(format!("{scheme}://{host_part}{port_part}{loc}"));
     }
-    let base_dir = parsed
-        .path_and_query
-        .rsplit_once('/')
-        .map(|(dir, _)| dir)
-        .unwrap_or("");
-    Ok(format!("{scheme}://{}{port_part}{base_dir}/{loc}", parsed.host))
+    let path_only = parsed.path_and_query.split('?').next().unwrap_or("/");
+    let base_dir = path_only.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
+    Ok(format!("{scheme}://{host_part}{port_part}{base_dir}/{loc}"))
 }
 
 /// 流式下载大文件到磁盘（支持 301/302/303/307/308 重定向、64KB 分块落盘、实时字节进度与随时取消）。
@@ -733,6 +784,7 @@ pub fn send_request(req: &HttpRequest) -> MiaoResult<HttpResponse> {
         body.len()
     );
     for (k, v) in &req.headers {
+        validate_header(k, v)?;
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str("\r\n");
@@ -752,4 +804,89 @@ pub fn send_request(req: &HttpRequest) -> MiaoResult<HttpResponse> {
         .unwrap_or(0);
     let resp_body = if sep + 4 <= raw.len() { raw[sep + 4..].to_vec() } else { Vec::new() };
     Ok(HttpResponse { status, body: resp_body })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_url_handles_query_without_slash_fragment_and_ipv6() {
+        let p = parse_url("https://example.com?foo=bar#sec").unwrap();
+        assert!(p.https);
+        assert_eq!(p.host, "example.com");
+        assert_eq!(p.port, 443);
+        assert_eq!(p.path_and_query, "/?foo=bar");
+
+        let p6 = parse_url("http://[::1]:8080?q=1").unwrap();
+        assert!(!p6.https);
+        assert_eq!(p6.host, "::1");
+        assert_eq!(p6.port, 8080);
+        assert_eq!(p6.path_and_query, "/?q=1");
+    }
+
+    #[test]
+    fn resolve_redirect_url_preserves_ipv6_brackets_and_strips_query_base() {
+        assert_eq!(
+            resolve_redirect_url("https://[::1]:8443/api/v1?next=/x", "/v2/item").unwrap(),
+            "https://[::1]:8443/v2/item"
+        );
+        assert_eq!(
+            resolve_redirect_url("https://[2001:db8::1]/dir/page?a=1/2", "sub.png").unwrap(),
+            "https://[2001:db8::1]/dir/sub.png"
+        );
+    }
+
+    #[test]
+    fn validate_header_rejects_crlf_and_nul() {
+        assert!(validate_header("Authorization", "Bearer tok_123").is_ok());
+        assert!(validate_header("X-Test", "ok\r\nX-Injected: evil").is_err());
+        assert!(validate_header("X-Test", "bad\nval").is_err());
+        assert!(validate_header("X-Test", "bad\0val").is_err());
+        assert!(validate_header("Bad:Name", "val").is_err());
+        assert!(validate_header("", "val").is_err());
+    }
+
+    #[test]
+    fn redirect_strips_sensitive_headers_on_cross_origin_or_downgrade() {
+        let base_req = HttpRequest {
+            method: "GET".into(),
+            url: "https://api.example.com/start".into(),
+            headers: vec![
+                ("Authorization".into(), "Bearer secret".into()),
+                ("Cookie".into(), "sid=abc".into()),
+                ("x-api-key".into(), "key123".into()),
+                ("Accept".into(), "application/json".into()),
+            ],
+            body: None,
+            timeout_ms: 5000,
+        };
+
+        // 同源重定向保留认证头
+        let mut same = base_req.clone();
+        strip_sensitive_headers_if_cross_origin(
+            &mut same,
+            "https://api.example.com/start",
+            "https://api.example.com/next",
+        );
+        assert_eq!(same.headers.len(), 4);
+
+        // 跨主机重定向必须剥离认证头但保留 Accept
+        let mut cross = base_req.clone();
+        strip_sensitive_headers_if_cross_origin(
+            &mut cross,
+            "https://api.example.com/start",
+            "https://cdn.other.com/file",
+        );
+        assert_eq!(cross.headers, vec![("Accept".into(), "application/json".into())]);
+
+        // HTTPS → HTTP 降级即使同主机也必须剥离认证头
+        let mut downgrade = base_req;
+        strip_sensitive_headers_if_cross_origin(
+            &mut downgrade,
+            "https://api.example.com/start",
+            "http://api.example.com/next",
+        );
+        assert_eq!(downgrade.headers, vec![("Accept".into(), "application/json".into())]);
+    }
 }

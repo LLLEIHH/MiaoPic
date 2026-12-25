@@ -454,7 +454,7 @@ fn execute_pack_plan(plan: PackExportPlan, final_path: &Path) -> MiaoResult<Expo
         let mut used_entry_names: HashSet<String> = HashSet::new();
         let mut manifest_assets: Vec<PackAssetEntry> = Vec::with_capacity(plan.assets.len());
         let mut missing_files = 0usize;
-        let mut failed_files = 0usize;
+        let failed_files = 0usize;
 
         for a in plan.assets {
             if !a.abs_path.is_file() {
@@ -493,17 +493,10 @@ fn execute_pack_plan(plan: PackExportPlan, final_path: &Path) -> MiaoResult<Expo
                         };
                         suffix += 1;
                     }
-                    match zip.add_stored_file(&entry_name, &a.abs_path) {
-                        Ok((sz, hash)) => {
-                            let val = (entry_name, sz, hash);
-                            written_blobs_by_key.insert(dedup_key, val.clone());
-                            val
-                        }
-                        Err(_) => {
-                            failed_files += 1;
-                            continue;
-                        }
-                    }
+                    let (sz, hash) = zip.add_stored_file(&entry_name, &a.abs_path)?;
+                    let val = (entry_name, sz, hash);
+                    written_blobs_by_key.insert(dedup_key, val.clone());
+                    val
                 };
 
             manifest_assets.push(PackAssetEntry {

@@ -41,6 +41,8 @@ struct CollageNodeSnap {
     double bgRadius = 8.0;
     QString textAlign;
     QString borderColor;
+    // 在 GUI 主线程预先光栅化后的透明文字图层（消除 Windows 非 GUI 线程 QPainter::drawText 字体缓存竞争）
+    QImage prerenderedText;
 };
 
 struct CollageExportResult {
@@ -61,9 +63,13 @@ struct CollageExportResult {
 /// 计算包含旋转后外接矩形的紧凑世界坐标包围盒。
 [[nodiscard]] QRectF computeCollageWorldBounds(const std::vector<CollageNodeSnap>& snaps);
 
-/// 纯 C++ 后台离屏渲染多节点高清拼图并写入 PNG 文件。
+/// 在 GUI 主线程预光栅化所有 Frame 标题与 Text 节点文字图层（须在投递 QThreadPool 前调用）。
+void prerenderCollageTextLayersOnGui(std::vector<CollageNodeSnap>& snaps, double reqScale,
+                                     const QString& baseFontFamily);
+
+/// 纯 C++ 后台离屏渲染多节点高清拼图并写入 PNG 文件（零 QFont/drawText 调用，完全线程安全）。
 [[nodiscard]] CollageExportResult renderAndSaveCollagePng(
     const std::vector<CollageNodeSnap>& snaps, double reqScale, const QString& localPath,
-    const QString& cacheRoot, const QString& baseFontFamily);
+    const QString& cacheRoot);
 
 }  // namespace miaopic

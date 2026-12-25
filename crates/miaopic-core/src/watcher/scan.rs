@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection};
 
 use crate::db::indexed_fs::{normalize_path_key, rel_path_from_root};
-use crate::db::util::{prefix_upper_bound, with_savepoint};
+use crate::db::util::{in_placeholders, prefix_upper_bound, with_savepoint, SQL_IN_CHUNK};
 use crate::error::{MiaoError, MiaoResult};
 use crate::import::bundle::{
     eagle_palettes_to_colors, file_mtime_ms, insert_asset_bundle, normalize_dims,
@@ -175,11 +175,11 @@ fn apply_changes_inner(
         return Ok(out);
     }
 
-    let mut seen: HashSet<&Path> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut deduped: Vec<&FsChange> = changes
         .iter()
         .rev()
-        .filter(|ch| seen.insert(ch.path.as_path()))
+        .filter(|ch| seen.insert(normalize_path_key(&ch.path)))
         .collect();
     deduped.reverse();
 
@@ -317,12 +317,29 @@ fn apply_changes_inner(
         }
     }
 
-    // Stage 1（短 RO 查询）：加载该根下既有资产索引与忽略名单
+    // Stage 1（短 RO 按需点查）：仅查询本批变更涉及的候选路径与忽略键，杜绝单文件变动全库重载
     let (existing_map, ignored_keys): (HashMap<String, ExistingWatchRow>, HashSet<String>) =
         if need_db_snapshot {
+            let mut candidate_rels: Vec<String> = Vec::new();
+            let mut candidate_keys: Vec<String> = Vec::new();
+            let mut seen_cand: HashSet<String> = HashSet::new();
+            for item in &stage0 {
+                let rel_opt = match item {
+                    Stage0Item::AddEagle { rel_path, .. }
+                    | Stage0Item::AddOrModifyPlain { rel_path, .. } => Some(rel_path.as_str()),
+                    _ => None,
+                };
+                if let Some(rel) = rel_opt {
+                    let key = normalize_rel_key(rel);
+                    if seen_cand.insert(key.clone()) {
+                        candidate_rels.push(rel.to_string());
+                        candidate_keys.push(key);
+                    }
+                }
+            }
             db.with_ro(|conn| {
-                let rows = query_existing_watch_rows(conn, root_id)?;
-                let ignored = query_ignored_rel_keys(conn, root_id)?;
+                let rows = query_existing_watch_rows_for_paths(conn, root_id, &candidate_rels)?;
+                let ignored = query_ignored_rel_keys_for_keys(conn, root_id, &candidate_keys)?;
                 Ok((rows, ignored))
             })?
         } else {
@@ -563,33 +580,102 @@ fn walk_new_watch_dir(
     }
 }
 
-fn query_existing_watch_rows(
+fn map_existing_watch_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ExistingWatchRow> {
+    Ok(ExistingWatchRow {
+        id: r.get(0)?,
+        rel_path: r.get(1)?,
+        file_size: r.get(2)?,
+        mtime_ms: r.get(3)?,
+        file_hash: r.get(4)?,
+        is_offline: r.get::<_, i64>(5)? != 0,
+        is_trashed: r.get::<_, i64>(6)? != 0,
+    })
+}
+
+fn query_existing_watch_rows_for_paths(
     conn: &Connection,
     root_id: &str,
+    candidate_rels: &[String],
 ) -> MiaoResult<HashMap<String, ExistingWatchRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, rel_path, file_size, mtime_ms, file_hash, is_offline, is_trashed
-         FROM assets WHERE root_id = ?1",
-    )?;
-    let mut map = HashMap::new();
-    for row in stmt.query_map([root_id], |r| {
-        Ok(ExistingWatchRow {
-            id: r.get(0)?,
-            rel_path: r.get(1)?,
-            file_size: r.get(2)?,
-            mtime_ms: r.get(3)?,
-            file_hash: r.get(4)?,
-            is_offline: r.get::<_, i64>(5)? != 0,
-            is_trashed: r.get::<_, i64>(6)? != 0,
-        })
-    })? {
-        let item = row?;
-        map.insert(normalize_rel_key(&item.rel_path), item);
+    if candidate_rels.is_empty() {
+        return Ok(HashMap::new());
     }
+    let mut map = HashMap::with_capacity(candidate_rels.len());
+
+    // 1) 精确索引点查（走 UNIQUE(root_id, rel_path)，99% 场景 O(K log N) 直接命中）
+    for chunk in candidate_rels.chunks(SQL_IN_CHUNK) {
+        let ph = in_placeholders(2, chunk.len());
+        let mut binds: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+        binds.push(&root_id);
+        for rel in chunk {
+            binds.push(rel);
+        }
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, rel_path, file_size, mtime_ms, file_hash, is_offline, is_trashed
+             FROM assets WHERE root_id = ?1 AND rel_path IN ({ph})"
+        ))?;
+        for row in stmt.query_map(binds.as_slice(), map_existing_watch_row)? {
+            let item = row?;
+            map.insert(normalize_rel_key(&item.rel_path), item);
+        }
+    }
+
+    // 2) 对未命中的候选做大小写不敏感补查（兼容 Windows 路径大小写差异）
+    let unmatched: Vec<&String> = candidate_rels
+        .iter()
+        .filter(|rel| !map.contains_key(&normalize_rel_key(rel)))
+        .collect();
+    if !unmatched.is_empty() {
+        for chunk in unmatched.chunks(SQL_IN_CHUNK) {
+            let ph = in_placeholders(2, chunk.len());
+            let mut binds: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+            binds.push(&root_id);
+            for rel in chunk {
+                binds.push(*rel);
+            }
+            let mut stmt = conn.prepare(&format!(
+                "SELECT id, rel_path, file_size, mtime_ms, file_hash, is_offline, is_trashed
+                 FROM assets WHERE root_id = ?1 AND rel_path COLLATE NOCASE IN ({ph})"
+            ))?;
+            for row in stmt.query_map(binds.as_slice(), map_existing_watch_row)? {
+                let item = row?;
+                map.entry(normalize_rel_key(&item.rel_path)).or_insert(item);
+            }
+        }
+    }
+
+    // 3) 仅当剩余未命中候选含非 ASCII 大小写字母（如拉丁扩展/西里尔）时兜底按 Unicode 规范键匹配
+    let unicode_unmatched: HashSet<String> = unmatched
+        .into_iter()
+        .filter(|rel| !rel.chars().all(|c| !c.is_alphabetic() || c.is_ascii()))
+        .map(|rel| normalize_rel_key(rel))
+        .filter(|k| !map.contains_key(k))
+        .collect();
+    if !unicode_unmatched.is_empty() {
+        let mut stmt = conn.prepare(
+            "SELECT id, rel_path, file_size, mtime_ms, file_hash, is_offline, is_trashed
+             FROM assets WHERE root_id = ?1",
+        )?;
+        for row in stmt.query_map([root_id], map_existing_watch_row)? {
+            let item = row?;
+            let key = normalize_rel_key(&item.rel_path);
+            if unicode_unmatched.contains(&key) {
+                map.entry(key).or_insert(item);
+            }
+        }
+    }
+
     Ok(map)
 }
 
-fn query_ignored_rel_keys(conn: &Connection, root_id: &str) -> MiaoResult<HashSet<String>> {
+fn query_ignored_rel_keys_for_keys(
+    conn: &Connection,
+    root_id: &str,
+    candidate_keys: &[String],
+) -> MiaoResult<HashSet<String>> {
+    if candidate_keys.is_empty() {
+        return Ok(HashSet::new());
+    }
     let exists: bool = conn
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'indexed_ignored_paths' LIMIT 1",
@@ -600,11 +686,20 @@ fn query_ignored_rel_keys(conn: &Connection, root_id: &str) -> MiaoResult<HashSe
     if !exists {
         return Ok(HashSet::new());
     }
-    let mut stmt =
-        conn.prepare("SELECT rel_key FROM indexed_ignored_paths WHERE root_id = ?1")?;
     let mut out = HashSet::new();
-    for row in stmt.query_map([root_id], |r| r.get::<_, String>(0))? {
-        out.insert(row?);
+    for chunk in candidate_keys.chunks(SQL_IN_CHUNK) {
+        let ph = in_placeholders(2, chunk.len());
+        let mut binds: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+        binds.push(&root_id);
+        for key in chunk {
+            binds.push(key);
+        }
+        let mut stmt = conn.prepare(&format!(
+            "SELECT rel_key FROM indexed_ignored_paths WHERE root_id = ?1 AND rel_key IN ({ph})"
+        ))?;
+        for row in stmt.query_map(binds.as_slice(), |r| r.get::<_, String>(0))? {
+            out.insert(row?);
+        }
     }
     Ok(out)
 }
@@ -639,14 +734,26 @@ fn ensure_watch_folder_chain(
     Ok(cur)
 }
 
-/// 优先走 `UNIQUE(root_id, rel_path)` 精确点查；若非单文件命中再走 `rel_path >= ? AND rel_path < ?` 索引范围扫描。
+fn escape_like_prefix(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// 优先走 `UNIQUE(root_id, rel_path)` 精确点查与范围扫描；未命中时回退 Windows 大小写不敏感匹配。
 fn mark_path_offline_indexed(
     conn: &Connection,
     root_id: &str,
     rel: &str,
     now: i64,
 ) -> MiaoResult<usize> {
-    let clean = rel.trim_end_matches('/');
+    let clean_owned = rel.replace('\\', "/");
+    let clean = clean_owned.trim_matches('/');
     if clean.is_empty() {
         return Ok(0);
     }
@@ -667,10 +774,58 @@ fn mark_path_offline_indexed(
              WHERE root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3 AND is_offline = 0",
         )?
         .execute(params![root_id, prefix, upper, now])?;
-    Ok(subtree)
+    if subtree > 0 {
+        return Ok(subtree);
+    }
+
+    // Windows 大小写差异回退：单文件 COLLATE NOCASE 与子树 LIKE 匹配
+    let exact_ci = conn
+        .prepare_cached(
+            "UPDATE assets SET is_offline = 1, updated_at = ?3
+             WHERE root_id = ?1 AND rel_path = ?2 COLLATE NOCASE AND is_offline = 0",
+        )?
+        .execute(params![root_id, clean, now])?;
+    if exact_ci > 0 {
+        return Ok(exact_ci);
+    }
+    let like_pat = format!("{}/%", escape_like_prefix(clean));
+    let subtree_ci = conn
+        .prepare_cached(
+            "UPDATE assets SET is_offline = 1, updated_at = ?3
+             WHERE root_id = ?1 AND rel_path LIKE ?2 ESCAPE '\\' AND is_offline = 0",
+        )?
+        .execute(params![root_id, like_pat, now])?;
+    if subtree_ci > 0 || clean.chars().all(|c| !c.is_alphabetic() || c.is_ascii()) {
+        return Ok(subtree_ci);
+    }
+
+    // 罕见非 ASCII 大小写字母路径兜底
+    let clean_key = normalize_rel_key(clean);
+    let prefix_key = format!("{clean_key}/");
+    let mut matched_ids = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, rel_path FROM assets WHERE root_id = ?1 AND is_offline = 0",
+        )?;
+        for row in stmt.query_map([root_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (id, rp) = row?;
+            let rk = normalize_rel_key(&rp);
+            if rk == clean_key || rk.starts_with(&prefix_key) {
+                matched_ids.push(id);
+            }
+        }
+    }
+    let mut updated = 0usize;
+    let mut upd = conn.prepare_cached(
+        "UPDATE assets SET is_offline = 1, updated_at = ?2 WHERE id = ?1 AND is_offline = 0",
+    )?;
+    for id in matched_ids {
+        updated += upd.execute(params![id, now])?;
+    }
+    Ok(updated)
 }
 
-/// 若 `(root_id, rel_path)` 已入库：离线则恢复并返回 `Restored`，在线则返回 `Skipped`。
+/// 若 `(root_id, rel_path)` 已入库：离线则恢复并返回 `Restored`，在线则返回 `Skipped`（兼容 Windows 大小写差异）。
 fn restore_if_existing(
     conn: &Connection,
     root_id: &str,
@@ -680,7 +835,14 @@ fn restore_if_existing(
     let existing: Option<(String, i64)> = conn
         .prepare_cached("SELECT id, is_offline FROM assets WHERE root_id = ?1 AND rel_path = ?2")?
         .query_row(params![root_id, rel_path], |r| Ok((r.get(0)?, r.get(1)?)))
-        .ok();
+        .ok()
+        .or_else(|| {
+            conn.prepare_cached(
+                "SELECT id, is_offline FROM assets WHERE root_id = ?1 AND rel_path = ?2 COLLATE NOCASE LIMIT 1",
+            )
+            .ok()
+            .and_then(|mut s| s.query_row(params![root_id, rel_path], |r| Ok((r.get(0)?, r.get(1)?))).ok())
+        });
     let Some((id, was_offline)) = existing else {
         return Ok(None);
     };

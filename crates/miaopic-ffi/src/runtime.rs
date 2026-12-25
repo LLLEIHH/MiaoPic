@@ -192,6 +192,8 @@ impl MiaoEngineHandle {
         }
         let _ = self.import_tasks.cancel_all();
         crate::plugin_ops::cancel_all_plugin_actions();
+        let _ = crate::ai_m2_ops::cancel_bg_task();
+        let _ = miaopic_ai::stop_local_worker_now();
         crate::ai_mcp_ops::shutdown_mcp_server();
         self.shutdown_notify.notify_waiters();
         self.stop_all_watchers();

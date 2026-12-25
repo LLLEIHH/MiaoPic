@@ -164,6 +164,81 @@ test("scanner upgrades high-res URLs and chooses highest srcset candidate", () =
   assert.equal(best.url, "https://cdn.example.com/a-1920.webp");
 });
 
+test("bytesToBase64 matches Node Buffer base64 across padding cases and multi-chunk binary buffers", () => {
+  assert.equal(webext.bytesToBase64(new Uint8Array(0)), "");
+  for (const sample of [
+    new Uint8Array([0x4d]),
+    new Uint8Array([0x4d, 0x61]),
+    new Uint8Array([0x4d, 0x61, 0x6e]),
+    new Uint8Array([0x00, 0xff, 0x80, 0x7f, 0x01, 0xfe]),
+  ]) {
+    assert.equal(webext.bytesToBase64(sample), Buffer.from(sample).toString("base64"));
+  }
+  const big = new Uint8Array(100_003);
+  for (let i = 0; i < big.length; i++) big[i] = (i * 37 + 13) & 0xff;
+  assert.equal(webext.bytesToBase64(big), Buffer.from(big).toString("base64"));
+  assert.equal(webext.bytesToBase64(big.buffer), Buffer.from(big).toString("base64"));
+});
+
+test("scanner normalizeDedupKey produces stable canonical IDs independent of hash fragment and DOM order", () => {
+  const k1 = scanner.normalizeDedupKey("https://cdn.example.com/art/01.png#section-a");
+  const k2 = scanner.normalizeDedupKey("https://cdn.example.com/art/01.png#section-b");
+  const k3 = scanner.normalizeDedupKey("https://cdn.example.com/art/01.png");
+  assert.equal(k1, "https://cdn.example.com/art/01.png");
+  assert.equal(k1, k2);
+  assert.equal(k2, k3);
+
+  const makeMockImg = (url, w, h) => ({
+    tagName: "IMG",
+    src: url,
+    currentSrc: url,
+    naturalWidth: w,
+    naturalHeight: h,
+    closest: () => null,
+    getAttribute: (name) => (name === "src" ? url : ""),
+    getBoundingClientRect: () => ({ width: w, height: h }),
+  });
+
+  const prevDoc = globalThis.document;
+  const prevLoc = globalThis.location;
+  try {
+    globalThis.location = { href: "https://example.com/board" };
+    const imgA = makeMockImg("https://cdn.example.com/a.png#1", 800, 600);
+    const imgB = makeMockImg("https://cdn.example.com/b.png", 900, 700);
+    globalThis.document = {
+      title: "Board",
+      querySelectorAll: (sel) => (sel === "img" ? [imgA, imgB] : []),
+    };
+    const scan1 = scanner.scanPageImages({ includeBackground: false });
+    globalThis.document = {
+      title: "Board",
+      querySelectorAll: (sel) => (sel === "img" ? [imgB, imgA] : []),
+    };
+    const scan2 = scanner.scanPageImages({ includeBackground: false });
+    assert.equal(scan1.length, 2);
+    assert.equal(scan2.length, 2);
+    assert.equal(scan1[0].id, "https://cdn.example.com/a.png");
+    assert.equal(scan1[1].id, "https://cdn.example.com/b.png");
+    // Reordered DOM preserves exact canonical IDs for each image
+    assert.equal(scan2[0].id, scan1[1].id);
+    assert.equal(scan2[1].id, scan1[0].id);
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+    if (prevLoc === undefined) delete globalThis.location;
+    else globalThis.location = prevLoc;
+  }
+});
+
+test("background.js removes invalid cross-origin opts.referrer and uses AbortController timeouts", () => {
+  const bgSrc = fs.readFileSync(path.join(EXT_ROOT, "background.js"), "utf8");
+  assert.ok(!bgSrc.includes("opts.referrer"), "cross-origin opts.referrer must not be passed to SW fetch");
+  assert.ok(!bgSrc.includes("String.fromCharCode.apply"), "legacy String.fromCharCode.apply loop should be replaced");
+  assert.ok(bgSrc.includes("bytesToBase64"), "background.js should use bytesToBase64");
+  assert.ok(bgSrc.includes("AbortController"), "background.js should guard fetches with AbortController timeouts");
+  assert.ok(bgSrc.includes("await runBatchCaptureQueue"), "startBoardCapture should await runBatchCaptureQueue");
+});
+
 test("computeFloatingPanelPosition places panel near cursor, flips at edges, and clamps to viewport", () => {
   // Normal drag right -> opens to the right of cursor
   const right = webext.computeFloatingPanelPosition({

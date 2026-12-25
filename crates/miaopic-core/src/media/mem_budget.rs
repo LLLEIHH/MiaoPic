@@ -22,8 +22,18 @@ use crate::media::format::{self, ImageFormat};
 pub const DEFAULT_TRANSCODE_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 /// Lightbox 交互式预览/HDR/瓦片在途解码峰值预算上限（256 MiB，避免多路预热叠加撑爆内存）。
 pub const DEFAULT_PREVIEW_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+/// 前台缩略图滚动解码在途像素预算上限（256 MiB，独立于后台转码池防止互锁饥饿）。
+pub const DEFAULT_THUMB_FG_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 /// 文件头预检最大读取字节数（64 KB）。
 pub const HEADER_PRECHECK_BYTES: usize = 64 * 1024;
+
+/// 内存预算隔离池：防止后台批量转码阻塞前台 Lightbox 预览或画廊缩略图滚动。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetPool {
+    Preview,
+    ThumbFg,
+    BgTranscode,
+}
 
 struct BudgetState {
     in_flight: usize,
@@ -183,6 +193,46 @@ pub fn global_preview_budget() -> &'static PixelByteBudget {
     BUDGET.get_or_init(|| PixelByteBudget::new(DEFAULT_PREVIEW_BUDGET_BYTES))
 }
 
+/// 全局前台缩略图滚动解码在途像素预算单例（256 MiB 上限，独立于后台转码池防止互锁饥饿）。
+pub fn global_thumb_fg_budget() -> &'static PixelByteBudget {
+    static BUDGET: OnceLock<PixelByteBudget> = OnceLock::new();
+    BUDGET.get_or_init(|| PixelByteBudget::new(DEFAULT_THUMB_FG_BUDGET_BYTES))
+}
+
+/// 按隔离池枚举获取对应全局预算单例。
+pub fn global_budget(pool: BudgetPool) -> &'static PixelByteBudget {
+    match pool {
+        BudgetPool::Preview => global_preview_budget(),
+        BudgetPool::ThumbFg => global_thumb_fg_budget(),
+        BudgetPool::BgTranscode => global_transcode_budget(),
+    }
+}
+
+/// 选择当前线程解码应归属的预算池：若外层已持有 `Preview` / `ThumbFg` / `BgTranscode` 任一许可，
+/// 则继续在同一池中重入记账（绝不跨池阻塞于饱和的后台转码池）；否则回退至 `default_pool`。
+pub fn active_decode_budget(default_pool: BudgetPool) -> &'static PixelByteBudget {
+    let preview = global_preview_budget();
+    let thumb_fg = global_thumb_fg_budget();
+    let bg = global_transcode_budget();
+    let p_addr = (preview as *const PixelByteBudget) as usize;
+    let t_addr = (thumb_fg as *const PixelByteBudget) as usize;
+    let b_addr = (bg as *const PixelByteBudget) as usize;
+
+    let held_pool = HELD_BUDGETS.with(|cell| {
+        let list = cell.borrow();
+        if list.iter().any(|&(a, d, _)| a == p_addr && d > 0) {
+            Some(BudgetPool::Preview)
+        } else if list.iter().any(|&(a, d, _)| a == t_addr && d > 0) {
+            Some(BudgetPool::ThumbFg)
+        } else if list.iter().any(|&(a, d, _)| a == b_addr && d > 0) {
+            Some(BudgetPool::BgTranscode)
+        } else {
+            None
+        }
+    });
+    global_budget(held_pool.unwrap_or(default_pool))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeaderPrecheck {
     pub format: ImageFormat,
@@ -227,7 +277,7 @@ pub fn precheck_image_header_bytes(fmt: ImageFormat, header: &[u8]) -> HeaderPre
             if let Some((w, h, comp, prog)) = scan_jpeg_sof_64k(header) {
                 width = w;
                 height = h;
-                channels = usize::from(comp).max(3);
+                channels = usize::from(comp).max(1);
                 is_progressive_jpeg = prog;
             }
         }
@@ -285,11 +335,20 @@ pub fn precheck_image_header_bytes(fmt: ImageFormat, header: &[u8]) -> HeaderPre
         9..=16 => 2usize,
         _ => 4usize,
     };
-    // 估算解码 + 工作空间的峰值在途字节（渐进式 JPEG 需额外保存全图 DCT 系数矩阵）
-    let base_bytes = pixels
-        .saturating_mul(channels.max(4))
-        .saturating_mul(bps)
-        .saturating_mul(if is_progressive_jpeg { 3 } else { 2 });
+    // 估算解码 + 工作空间的峰值在途字节：
+    // 渐进式 JPEG 按真实分量数（RGB=3, CMYK=4）估算 i16 DCT 系数缓冲（2 B/样点），
+    // 确保 45–64 MP 合法 RGB/CMYK 渐进式 JPEG（<= 512 MiB）正常通过，仅拦截 >64 MP 或畸形分量数炸弹。
+    let base_bytes = if is_progressive_jpeg {
+        pixels
+            .saturating_mul(channels.max(1))
+            .saturating_mul(2)
+            .max(pixels.saturating_mul(4))
+    } else {
+        pixels
+            .saturating_mul(channels.max(4))
+            .saturating_mul(bps)
+            .saturating_mul(2)
+    };
     let estimated_decode_bytes = base_bytes.max(4 * 1024 * 1024);
     let exceeds_single_decode_limit =
         width > MAX_DECODE_DIM || height > MAX_DECODE_DIM || pixels > MAX_DECODE_PIXELS;
@@ -346,5 +405,59 @@ mod tests {
         let res = handle.join().unwrap();
         assert!(matches!(res, Err(MiaoError::Cancelled(_))));
         assert_eq!(budget.in_flight_bytes(), 64 * 1024 * 1024);
+    }
+
+    fn synthetic_progressive_sof2(w: u16, h: u16, components: u8) -> Vec<u8> {
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xC2];
+        let seg_len = (8u16) + u16::from(components) * 3;
+        jpeg.extend_from_slice(&seg_len.to_be_bytes());
+        jpeg.push(8);
+        jpeg.extend_from_slice(&h.to_be_bytes());
+        jpeg.extend_from_slice(&w.to_be_bytes());
+        jpeg.push(components);
+        for c in 1..=components {
+            jpeg.extend_from_slice(&[c, 0x11, 0]);
+        }
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        jpeg
+    }
+
+    #[test]
+    fn valid_45_to_64mp_progressive_rgb_jpeg_not_rejected_as_bomb() {
+        // 50 MP RGB (8688×5792 = 50.3 MP) & 64 MP RGB (8000×8000) 必须通过
+        for (w, h, comp) in [(8688, 5792, 3), (8000, 8000, 3), (8000, 8000, 4)] {
+            let bytes = synthetic_progressive_sof2(w, h, comp);
+            let pre = precheck_image_header_bytes(ImageFormat::Jpeg, &bytes);
+            assert!(pre.is_progressive_jpeg);
+            assert!(
+                !pre.is_progressive_jpeg_bomb(),
+                "{w}×{h} ({comp}ch) 合法渐进式 JPEG 不应被误判为炸弹（est={}）",
+                pre.estimated_decode_bytes
+            );
+            let scan = crate::media::decode::scan_jpeg_headers_once(&bytes);
+            assert!(
+                !scan.is_progressive_bomb(),
+                "{w}×{h} ({comp}ch) scan_jpeg_headers_once 不应误判为炸弹"
+            );
+        }
+
+        // >64 MP (8192×8000 = 65.5 MP) 或异常大分量炸弹仍须拦截
+        let over_64mp = synthetic_progressive_sof2(8192, 8000, 3);
+        assert!(precheck_image_header_bytes(ImageFormat::Jpeg, &over_64mp).is_progressive_jpeg_bomb());
+        assert!(crate::media::decode::scan_jpeg_headers_once(&over_64mp).is_progressive_bomb());
+    }
+
+    #[test]
+    fn isolated_budget_pools_prevent_bg_transcode_from_starving_preview_or_thumb_fg() {
+        let preview = global_budget(BudgetPool::Preview);
+        let thumb_fg = global_budget(BudgetPool::ThumbFg);
+        let bg = global_budget(BudgetPool::BgTranscode);
+        assert!(!std::ptr::eq(preview, bg));
+        assert!(!std::ptr::eq(thumb_fg, bg));
+        assert!(!std::ptr::eq(preview, thumb_fg));
+
+        // 持有 Preview 许可时，嵌套调用 active_decode_budget 必须留在 Preview 池而非落入 BgTranscode
+        let _p = preview.acquire(1024 * 1024);
+        assert!(std::ptr::eq(active_decode_budget(BudgetPool::BgTranscode), preview));
     }
 }

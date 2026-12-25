@@ -258,10 +258,12 @@ fn import_pack_inner(
             if target_root.is_indexed() {
                 let rp = target_root.root_path();
                 let root_disk = indexed_fs::folder_disk_dir(&tx, rp, Some(&root_folder.id))?;
+                crate::watcher::suppress_tree(&root_disk);
                 let _ = fs::create_dir_all(&root_disk);
                 disk_dirs.insert(root_folder.id.clone(), root_disk);
                 for new_fid in id_map.values() {
                     let sub_disk = indexed_fs::folder_disk_dir(&tx, rp, Some(new_fid))?;
+                    crate::watcher::suppress_path(&sub_disk);
                     let _ = fs::create_dir_all(&sub_disk);
                     disk_dirs.insert(new_fid.clone(), sub_disk);
                 }
@@ -350,6 +352,7 @@ fn import_pack_inner(
                     // 二次确认真实哈希是否撞库（防止 manifest.file_hash 为空或不同步）
                     if let Some(existing_id) = existing_hashes.get(&prep.file_hash).cloned() {
                         if prep.cleanup_on_rollback {
+                            crate::watcher::suppress_path(&prep.abs_path);
                             let _ = fs::remove_file(&prep.abs_path);
                         }
                         actions.push(BatchAction::LinkDuplicate {
@@ -384,6 +387,7 @@ fn import_pack_inner(
                 for act in &actions {
                     if let BatchAction::Insert(p) = act {
                         if p.cleanup_on_rollback {
+                            crate::watcher::suppress_path(&p.abs_path);
                             let _ = fs::remove_file(&p.abs_path);
                         }
                     }
@@ -729,6 +733,7 @@ fn extract_and_prepare_asset(
     fs::create_dir_all(&staging_dir)
         .map_err(|e| MiaoError::IoPermission(format!("创建目标目录失败：{e}")))?;
     let tmp_path = staging_dir.join(format!(".pack_{}_{}.part", std::process::id(), asset_id));
+    crate::watcher::suppress_path(&tmp_path);
 
     let extract_res = (|| -> MiaoResult<(u64, String)> {
         let out_file = File::create(&tmp_path)
@@ -737,6 +742,12 @@ fn extract_and_prepare_asset(
         let res = reader.extract_entry_to_writer(&entry.blob_path, &mut bw)?;
         use std::io::Write as _;
         bw.flush()?;
+        let inner_file = bw
+            .into_inner()
+            .map_err(|e| MiaoError::IoPermission(format!("刷新临时解包文件失败：{}", e.into_error())))?;
+        inner_file
+            .sync_data()
+            .map_err(|e| MiaoError::IoPermission(format!("同步临时解包文件落盘失败：{e}")))?;
         Ok(res)
     })();
 
@@ -772,9 +783,12 @@ fn extract_and_prepare_asset(
             let already_existed = dst.is_file();
             if already_existed && fs::metadata(&dst).is_ok_and(|m| m.len() == actual_len) {
                 let _ = fs::remove_file(&tmp_path);
-            } else if let Err(e) = replace_file_atomic(&tmp_path, &dst) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(MiaoError::IoPermission(format!("写入托管原图失败：{e}")));
+            } else {
+                crate::watcher::suppress_path(&dst);
+                if let Err(e) = replace_file_atomic(&tmp_path, &dst) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(MiaoError::IoPermission(format!("写入托管原图失败：{e}")));
+                }
             }
             let rel = rel_path_of(root_path, &dst);
             occupied_rels.insert(rel.clone());
@@ -782,6 +796,7 @@ fn extract_and_prepare_asset(
         }
         TargetRootMode::Indexed { root_path, .. } => {
             let dst = final_target_hint.expect("indexed target path set");
+            crate::watcher::suppress_path(&dst);
             if let Err(e) = replace_file_atomic(&tmp_path, &dst) {
                 let _ = fs::remove_file(&tmp_path);
                 return Err(MiaoError::IoPermission(format!("写入索引目录原图失败：{e}")));
@@ -1059,6 +1074,7 @@ fn commit_pack_batch(
                     Err(e) => {
                         eprintln!("[pack] 素材 {} 落库失败：{e}", item.file_name);
                         if item.cleanup_on_rollback {
+                            crate::watcher::suppress_path(&item.abs_path);
                             let _ = fs::remove_file(&item.abs_path);
                         }
                         outcome.assets_failed += 1;

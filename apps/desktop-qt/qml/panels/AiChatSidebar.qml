@@ -115,9 +115,9 @@ Item {
             }
         }
 
-        // 2. 会话快速切换条（存在多个历史会话时显示）
+        // 2. 会话快速切换条（支持悬停显示极简删除图标清理历史会话）
         Flickable {
-            visible: AiMcpController.chatSessions.length > 1
+            visible: AiMcpController.chatSessions.length > 0
             Layout.fillWidth: true
             implicitHeight: 28
             contentWidth: sessRow.implicitWidth
@@ -128,16 +128,56 @@ Item {
                 spacing: 4
                 Repeater {
                     model: AiMcpController.chatSessions
-                    delegate: MButton {
-                        id: sessBtn
+                    delegate: Rectangle {
+                        id: sessChip
                         required property var modelData
-                        readonly property bool isCur: String(sessBtn.modelData.id) === AiMcpController.activeSessionId
-                        text: String(sessBtn.modelData.title || "对话")
-                        compact: true
-                        pill: true
-                        variant: "ghost"
-                        active: sessBtn.isCur
-                        onClicked: AiMcpController.selectChatSession(String(sessBtn.modelData.id))
+                        readonly property string sid: String(sessChip.modelData.id || "")
+                        readonly property bool isCur: sessChip.sid === AiMcpController.activeSessionId
+                        readonly property bool canDelete: !LibraryController.readOnly
+                            && !(AiMcpController.chatBusy && sessChip.isCur)
+
+                        height: 26
+                        width: sessInner.implicitWidth + 12
+                        radius: 13
+                        color: sessChip.isCur
+                            ? Theme.accentSoft
+                            : (sessHover.hovered ? Theme.bgHover : Theme.bgChip)
+                        border.width: sessChip.isCur ? 1 : 0
+                        border.color: Theme.accentRing
+                        Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+
+                        HoverHandler { id: sessHover }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: AiMcpController.selectChatSession(sessChip.sid)
+                        }
+
+                        RowLayout {
+                            id: sessInner
+                            anchors.centerIn: parent
+                            spacing: 4
+
+                            MText {
+                                Layout.maximumWidth: 140
+                                text: String(sessChip.modelData.title || "对话")
+                                color: sessChip.isCur ? Theme.accentText : Theme.textSecondary
+                                fontSize: Theme.fontSizeXs
+                                fontWeight: sessChip.isCur ? Theme.weightEmphasis : Theme.weightRegular
+                                elideRight: true
+                            }
+
+                            MIconButton {
+                                visible: sessHover.hovered && sessChip.canDelete
+                                iconName: "trash"
+                                iconSize: 11
+                                buttonSize: 18
+                                circular: true
+                                tooltipText: "删除会话"
+                                onClicked: AiMcpController.deleteChatSession(sessChip.sid)
+                            }
+                        }
                     }
                 }
             }

@@ -14,7 +14,7 @@ use crate::media::decode::DecodedImage;
 use rayon::prelude::*;
 
 #[cfg(windows)]
-use super::avif::{rgba16_to_linear_scrgb, rgba8_to_linear_scrgb, transform_rgba_chunks};
+use super::avif::{apply_isobmff_transforms, rgba16_to_linear_scrgb, rgba8_to_linear_scrgb};
 #[cfg(windows)]
 use super::isobmff;
 #[cfg(windows)]
@@ -28,13 +28,15 @@ use super::{HdrKind, LinearColorSpace};
 
 #[cfg(windows)]
 fn wic_needs_isobmff_orient(w: u32, h: u32, probe: &isobmff::IsobmffProbe) -> bool {
-    // Windows WIC HEIF 扩展默认已应用 ISOBMFF irot/imir；仅当 90°/270° 旋转且非方形图输出尺寸仍未交换时，
+    // Windows WIC HEIF 扩展默认已应用 ISOBMFF irot/imir；仅当组合旋转交换宽高且非方形图输出尺寸仍未交换时，
     // 才可确定 WIC 未执行方向变换，避免对 180°/镜像/方形图二次旋转反转。
-    if probe.rotation_quarter_turns == 0 && probe.mirror_axis.is_none() {
+    if !probe.has_transforms() {
         return false;
     }
-    let rot_swaps = matches!(probe.rotation_quarter_turns, 1 | 3);
-    rot_swaps && probe.width > 0 && probe.height > 0 && probe.width != probe.height
+    probe.swaps_dimensions()
+        && probe.width > 0
+        && probe.height > 0
+        && probe.width != probe.height
         && w == probe.width
         && h == probe.height
 }
@@ -55,7 +57,8 @@ pub fn decode_heif_hdr(bytes: &[u8]) -> MiaoResult<Option<HdrLinearImage>> {
     let (width, height, rgba16f, bit_depth) = match super::jxr::wic::decode_wic_rgba16(bytes) {
         Ok((w, h, samples16)) => {
             let (w, h, samples16) = if wic_needs_isobmff_orient(w, h, &probe) {
-                transform_rgba_chunks(&samples16, w, h, probe.rotation_quarter_turns, probe.mirror_axis)
+                let seq = probe.ordered_transforms();
+                apply_isobmff_transforms(&samples16, w, h, &seq)
             } else {
                 (w, h, samples16)
             };
@@ -69,7 +72,8 @@ pub fn decode_heif_hdr(bytes: &[u8]) -> MiaoResult<Option<HdrLinearImage>> {
                 ))
             })?;
             let (w, h, rgba8) = if wic_needs_isobmff_orient(w, h, &probe) {
-                transform_rgba_chunks(&rgba8, w, h, probe.rotation_quarter_turns, probe.mirror_axis)
+                let seq = probe.ordered_transforms();
+                apply_isobmff_transforms(&rgba8, w, h, &seq)
             } else {
                 (w, h, rgba8)
             };
@@ -126,7 +130,8 @@ pub fn decode_heif_srgb8_with_icc(
         ))
     })?;
     let (w, h, mut rgba) = if wic_needs_isobmff_orient(w, h, &probe) {
-        transform_rgba_chunks(&rgba, w, h, probe.rotation_quarter_turns, probe.mirror_axis)
+        let seq = probe.ordered_transforms();
+        apply_isobmff_transforms(&rgba, w, h, &seq)
     } else {
         (w, h, rgba)
     };

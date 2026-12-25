@@ -98,6 +98,28 @@ fn rejects_oversized_dimensions() {
     let err = scan_bytes(&psd).unwrap_err();
     assert_eq!(err.code(), crate::error::ERR_UNSUPPORTED_FORMAT);
     assert!(err.to_string().contains("256"));
+
+    // 极端长宽比（20000 × 4 = 80K 像素 <= 256 MP，但单边超过 MAX_DECODE_DIM）也必须拦截
+    let wide = PsdBuilder::rgb8(20000, 4).build();
+    let err2 = scan_bytes(&wide).unwrap_err();
+    assert_eq!(err2.code(), crate::error::ERR_UNSUPPORTED_FORMAT);
+}
+
+#[test]
+fn truncated_huge_icc_resource_fails_without_pre_eof_allocation() {
+    // 仅 ~60 字节的伪造 PSD 声称 16 MiB ICC 资源，必须在分块读取时立刻 EOF 失败而不预分配 16 MiB
+    let mut raw = make_raw_header(1, 3, 4, 4, 8, 3);
+    raw.extend_from_slice(&0u32.to_be_bytes()); // Color Mode Data len = 0
+    let fake_icc_len: u32 = 16 * 1024 * 1024;
+    let res_section_len: u32 = 12 + fake_icc_len;
+    raw.extend_from_slice(&res_section_len.to_be_bytes());
+    raw.extend_from_slice(b"8BIM");
+    raw.extend_from_slice(&RES_ICC_PROFILE.to_be_bytes());
+    raw.extend_from_slice(&[0u8, 0u8]); // empty Pascal name (padded to 2 bytes)
+    raw.extend_from_slice(&fake_icc_len.to_be_bytes());
+    raw.extend_from_slice(&[0xAA; 16]); // 立即截断
+    let err = scan_bytes(&raw).unwrap_err();
+    assert_eq!(err.code(), crate::error::ERR_DECODE_FAILED);
 }
 
 #[test]

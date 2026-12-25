@@ -14,13 +14,37 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
     pushRecentFolderId,
     guessFileName,
     parseTagsInput,
+    bytesToBase64,
     sanitizeFolderName,
     extractHostname,
   } = globalThis.__MIAOPIC_WEBEXT__;
 
   const MAX_CAPTURE_BYTES = 24 * 1024 * 1024;
   const BATCH_CONCURRENCY = 3;
+  const PING_TIMEOUT_MS = 5000;
+  const LOCAL_FETCH_TIMEOUT_MS = 10000;
+  const CAPTURE_POST_TIMEOUT_MS = 30000;
+  const IMAGE_FETCH_TIMEOUT_MS = 20000;
   const activeJobs = new Map(); // jobId -> { cancelled: boolean }
+  let badgeTimer = null;
+
+  async function fetchWithTimeout(url, options, timeoutMs) {
+    const ms = Number(timeoutMs) > 0 ? Number(timeoutMs) : LOCAL_FETCH_TIMEOUT_MS;
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = ctrl
+      ? setTimeout(() => {
+          try { ctrl.abort(); } catch {}
+        }, ms)
+      : null;
+    try {
+      const reqOpts = ctrl
+        ? Object.assign({}, options || {}, { signal: ctrl.signal })
+        : (options || {});
+      return await fetch(url, reqOpts);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
 
   function registerContextMenus() {
     if (!api.contextMenus) return;
@@ -74,7 +98,11 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
     const color = ok ? "#108056" : "#B43030";
     const text = customText || (ok ? "OK" : "ERR");
     api.setBadge(text, color);
-    setTimeout(() => api.setBadge("", ""), 2600);
+    if (badgeTimer) clearTimeout(badgeTimer);
+    badgeTimer = setTimeout(() => {
+      badgeTimer = null;
+      api.setBadge("", "");
+    }, 2600);
   }
 
   async function loadConfig() {
@@ -113,7 +141,7 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
     const cfg = await api.storageGet(DEFAULT_SETTINGS);
     const base = normalizeEndpointBase(overrideBase || cfg.endpointBase || DEFAULT_SETTINGS.endpointBase);
     try {
-      const resp = await fetch(`${base}/ingest/ping`, { method: "GET" });
+      const resp = await fetchWithTimeout(`${base}/ingest/ping`, { method: "GET" }, PING_TIMEOUT_MS);
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok || !data.ok) {
         return { ok: false, error: data.error || `HTTP ${resp.status}` };
@@ -133,10 +161,14 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
       return { ok: false, error: "尚未配对，请在扩展弹窗粘贴 MiaoPic 配对码或采集密钥" };
     }
     try {
-      const resp = await fetch(`${base}/ingest/folders`, {
-        method: "GET",
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const resp = await fetchWithTimeout(
+        `${base}/ingest/folders`,
+        {
+          method: "GET",
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        LOCAL_FETCH_TIMEOUT_MS
+      );
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
         if (resp.status === 401) return { ok: false, error: "采集密钥无效，请重新复制配对码" };
@@ -158,18 +190,22 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
       return { ok: false, error: "尚未配对，请先在扩展弹窗完成配对" };
     }
     try {
-      const resp = await fetch(`${base}/ingest/folders`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
+      const resp = await fetchWithTimeout(
+        `${base}/ingest/folders`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            name: String(name || "").trim(),
+            parentId: parentId || null,
+            reuseIfExists: Boolean(reuseIfExists),
+          }),
         },
-        body: JSON.stringify({
-          name: String(name || "").trim(),
-          parentId: parentId || null,
-          reuseIfExists: Boolean(reuseIfExists),
-        }),
-      });
+        LOCAL_FETCH_TIMEOUT_MS
+      );
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
         if (resp.status === 401) return { ok: false, error: "采集密钥无效，请重新配对" };
@@ -181,13 +217,17 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
     }
   }
 
-  async function fetchImageAsBase64(imageUrl, refererUrl) {
+  async function fetchImageAsBase64(imageUrl) {
     if (!imageUrl || imageUrl.startsWith("data:image/")) return imageUrl || null;
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = ctrl
+      ? setTimeout(() => {
+          try { ctrl.abort(); } catch {}
+        }, IMAGE_FETCH_TIMEOUT_MS)
+      : null;
     try {
       const opts = { credentials: "include" };
-      if (refererUrl && /^https?:\/\//i.test(refererUrl)) {
-        opts.referrer = refererUrl;
-      }
+      if (ctrl) opts.signal = ctrl.signal;
       const resp = await fetch(imageUrl, opts);
       if (!resp.ok) return null;
       const contentLen = Number(resp.headers.get("content-length") || 0);
@@ -198,16 +238,12 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
         return null;
       }
       const buf = await blob.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      let binary = "";
-      const chunk = 0x8000;
-      for (let i = 0; i < bytes.length; i += chunk) {
-        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
-      }
       const mime = blob.type && blob.type.startsWith("image/") ? blob.type : "image/png";
-      return `data:${mime};base64,${btoa(binary)}`;
+      return `data:${mime};base64,${bytesToBase64(new Uint8Array(buf))}`;
     } catch {
       return null;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 
@@ -265,14 +301,18 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
     };
 
     try {
-      const resp = await fetch(`${base}/ingest/web-capture`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
+      const resp = await fetchWithTimeout(
+        `${base}/ingest/web-capture`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(body),
         },
-        body: JSON.stringify(body),
-      });
+        CAPTURE_POST_TIMEOUT_MS
+      );
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
         if (resp.status === 401) return { ok: false, error: "采集密钥无效，请重新复制配对码" };
@@ -425,55 +465,66 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
 
     report(false);
 
-    async function worker() {
-      while (true) {
-        if (jobState.cancelled) return;
-        const idx = cursor++;
-        if (idx >= total) return;
-        const item = list[idx];
-        const isLast = idx === total - 1;
-        try {
-          const res = await captureImage({
-            imageBase64: item.imageBase64 || null,
-            imageUrl: item.imageUrl || item.url || null,
-            fallbackUrl: item.fallbackUrl || "",
-            fileName: item.fileName || guessFileName(item.imageUrl || item.url, "batch", item.format),
-            sourceUrl: item.sourceUrl || "",
-            note: item.note || "",
-            aiMetadata: item.aiMetadata || null,
-            targetFolderIds: Array.isArray(targetFolderIds) ? targetFolderIds : [],
-            tags: Array.isArray(tags) ? tags : undefined,
-            quiet: !isLast,
-            skipRecentRecord: true,
-          });
-          if (res && res.ok) {
-            if (res.duplicate) duplicates++;
-            else saved++;
-          } else {
-            failed++;
-          }
-        } catch {
+    async function captureOne(item, quiet) {
+      try {
+        const res = await captureImage({
+          imageBase64: item.imageBase64 || null,
+          imageUrl: item.imageUrl || item.url || null,
+          fallbackUrl: item.fallbackUrl || "",
+          fileName: item.fileName || guessFileName(item.imageUrl || item.url, "batch", item.format),
+          sourceUrl: item.sourceUrl || "",
+          note: item.note || "",
+          aiMetadata: item.aiMetadata || null,
+          targetFolderIds: Array.isArray(targetFolderIds) ? targetFolderIds : [],
+          tags: Array.isArray(tags) ? tags : undefined,
+          quiet,
+          skipRecentRecord: true,
+        });
+        if (res && res.ok) {
+          if (res.duplicate) duplicates++;
+          else saved++;
+        } else {
           failed++;
-        } finally {
-          current++;
-          report(false);
         }
+      } catch {
+        failed++;
+      } finally {
+        current++;
+        report(false);
       }
     }
 
-    const workers = [];
-    const n = Math.min(BATCH_CONCURRENCY, total);
-    for (let i = 0; i < n; i++) workers.push(worker());
-    await Promise.all(workers);
+    try {
+      // 前 total - 1 项并发静默入库，待所有并发 worker 完成后再顺序发送末项触发非静默桌面通知
+      const headCount = Math.max(0, total - 1);
+      async function worker() {
+        while (true) {
+          if (jobState.cancelled) return;
+          const idx = cursor++;
+          if (idx >= headCount) return;
+          await captureOne(list[idx], true);
+        }
+      }
 
-    if (Array.isArray(targetFolderIds) && targetFolderIds.length > 0 && (saved > 0 || duplicates > 0)) {
-      await recordRecentFolders(targetFolderIds);
+      const workers = [];
+      const n = Math.min(BATCH_CONCURRENCY, headCount);
+      for (let i = 0; i < n; i++) workers.push(worker());
+      await Promise.all(workers);
+
+      if (!jobState.cancelled && total > 0) {
+        await captureOne(list[total - 1], false);
+      }
+
+      if (Array.isArray(targetFolderIds) && targetFolderIds.length > 0 && (saved > 0 || duplicates > 0)) {
+        await recordRecentFolders(targetFolderIds);
+      }
+
+      report(true);
+      flashBadge(saved > 0 || duplicates > 0 || failed === 0, saved > 0 ? String(saved) : undefined);
+      return { ok: true, jobId, total, saved, duplicates, failed, cancelled: jobState.cancelled };
+    } finally {
+      activeJobs.delete(jobId);
     }
-
-    report(true);
-    activeJobs.delete(jobId);
-    flashBadge(saved > 0 || duplicates > 0 || failed === 0, saved > 0 ? String(saved) : undefined);
-    return { ok: true, jobId, total, saved, duplicates, failed, cancelled: jobState.cancelled };
   }
 
   async function startBoardCapture(tabInput) {
@@ -510,14 +561,23 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
         ? `画板采集 → 新建「${folder.name}」`
         : `画板采集 → 复用「${folder.name}」`;
 
-      // 异步执行队列以便弹窗能迅速收起并看到页面右下角进度条
-      runBatchCaptureQueue({
+      // 等待队列完成以保持 MV3 Service Worker 生命周期存活并正确传播状态
+      const batchRes = await runBatchCaptureQueue({
         tabId: tab.id,
         items: images,
         targetFolderIds: [folder.id],
         title: label,
       });
-      return { ok: true, count: images.length, folder };
+      return {
+        ok: Boolean(batchRes && batchRes.ok),
+        count: images.length,
+        folder,
+        saved: batchRes ? batchRes.saved : 0,
+        duplicates: batchRes ? batchRes.duplicates : 0,
+        failed: batchRes ? batchRes.failed : 0,
+        cancelled: Boolean(batchRes && batchRes.cancelled),
+        error: batchRes && !batchRes.ok ? batchRes.error : undefined,
+      };
     } catch (e) {
       return { ok: false, error: `画板采集失败：${(e && e.message) || e}` };
     }

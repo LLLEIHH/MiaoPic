@@ -197,11 +197,13 @@ void AiMcpController::refreshSuggestedTags(const QString& statusFilter) {
         emit suggestedTagsChanged();
         return;
     }
+    const uint64_t seq = ++m_suggestedTagsSeq;
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray stUtf8 = statusFilter.trimmed().toUtf8();
     dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e3_list_suggested_tags_async,
-        [this, st = statusFilter.trimmed()](const FfiCallResult& res) {
+        [this, seq, st = statusFilter.trimmed()](const FfiCallResult& res) {
+            if (seq != m_suggestedTagsSeq) return;
             if (!res.isOk()) return;
             const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
             m_suggestedTags =
@@ -361,6 +363,7 @@ void AiMcpController::scanCullingClusters(double similarityThreshold, int maxHam
     if (!m_engine || !m_engine->engineHandle().isValid() || !m_library || !m_library->libraryOpen()) {
         return;
     }
+    const uint64_t seq = ++m_cullingScanSeq;
     m_cullingScanning = true;
     emit cullingChanged();
 
@@ -374,7 +377,8 @@ void AiMcpController::scanCullingClusters(double similarityThreshold, int maxHam
     const QByteArray body = JsonUtil::toCompact(opts);
     dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e3_scan_culling_async,
-        [this](const FfiCallResult& res) {
+        [this, seq](const FfiCallResult& res) {
+            if (seq != m_cullingScanSeq) return;
             m_cullingScanning = false;
             if (!res.isOk()) {
                 showToast(QStringLiteral("近似废片扫描失败：%1").arg(res.message), QStringLiteral("error"));

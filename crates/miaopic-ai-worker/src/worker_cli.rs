@@ -6,7 +6,7 @@
 //! - 引擎路由：当已安装 `onnxruntime.dll` 与 ONNX 权重包时执行真正的 ONNX Runtime（DirectML GPU / CPU）
 //!   张量前向推理（SigLIP2 图像/文本编码 + PP-OCRv5 识字）；未安装时自动回退至纯 Rust 离线视觉编码器。
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -506,10 +506,21 @@ fn handle_request(
     }
 }
 
+/// Worker 进程（4 GiB Job Object 沙箱）单张图像读取与 Base64 载荷安全上限，防止超大 PSD/PSB/TIFF 引发 OOM 强杀。
+const MAX_WORKER_IMAGE_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_WORKER_BASE64_BYTES: usize = 64 * 1024 * 1024;
+
 fn load_decoded_image(params: &Value) -> Result<DecodedImage, String> {
     let mut decoded = if let Some(b64) = params.get("imageBase64").and_then(Value::as_str) {
+        let trimmed = b64.trim();
+        if trimmed.len() > MAX_WORKER_BASE64_BYTES {
+            return Err(format!(
+                "imageBase64 载荷超过 {}MB 安全上限",
+                MAX_WORKER_BASE64_BYTES / (1024 * 1024)
+            ));
+        }
         let bytes = BASE64
-            .decode(b64.trim())
+            .decode(trimmed)
             .map_err(|e| format!("imageBase64 解码失败: {e}"))?;
         let hint = params
             .get("fileName")
@@ -520,7 +531,28 @@ fn load_decoded_image(params: &Value) -> Result<DecodedImage, String> {
         img
     } else if let Some(path_str) = params.get("imagePath").and_then(Value::as_str) {
         let p = Path::new(path_str);
-        let bytes = std::fs::read(p).map_err(|e| format!("读取图像文件失败: {e}"))?;
+        let file = std::fs::File::open(p).map_err(|e| format!("读取图像文件失败: {e}"))?;
+        let file_len = file
+            .metadata()
+            .map(|m| m.len())
+            .map_err(|e| format!("读取图像文件元数据失败: {e}"))?;
+        if file_len > MAX_WORKER_IMAGE_FILE_BYTES {
+            return Err(format!(
+                "图像文件体积 ({}MB) 超过本地推理 {}MB 安全上限，已跳过以防止 OOM",
+                file_len / (1024 * 1024),
+                MAX_WORKER_IMAGE_FILE_BYTES / (1024 * 1024)
+            ));
+        }
+        let mut bytes = Vec::with_capacity(file_len as usize);
+        file.take(MAX_WORKER_IMAGE_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("读取图像文件失败: {e}"))?;
+        if (bytes.len() as u64) > MAX_WORKER_IMAGE_FILE_BYTES {
+            return Err(format!(
+                "图像文件超过本地推理 {}MB 安全上限",
+                MAX_WORKER_IMAGE_FILE_BYTES / (1024 * 1024)
+            ));
+        }
         let (_, img) = Router::decode_bytes(p, &bytes).map_err(|e| format!("图像解码失败: {e}"))?;
         img
     } else {

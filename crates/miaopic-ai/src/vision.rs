@@ -178,9 +178,7 @@ pub fn call_vision_text(
                 90_000,
                 "Gemini VLM 请求",
             )?;
-            v.pointer("/candidates/0/content/parts/0/text")
-                .and_then(Value::as_str)
-                .map(str::to_string)
+            extract_gemini_text_parts(&v)
                 .ok_or_else(|| MiaoError::InvalidArgs("Gemini 响应缺少文本内容".into()))
         }
         AiProtocol::Anthropic => {
@@ -604,9 +602,54 @@ fn process_reverse_prompt(
     Ok(out.data.get("batchId").and_then(Value::as_str).map(|s| vec![s.to_string()]).unwrap_or_default())
 }
 
+/// 提取 Gemini 响应中全部非 `thought` 文本分段（兼容 Gemini 2.5 思考链与多段输出）。
+pub(crate) fn extract_gemini_text_parts(v: &Value) -> Option<String> {
+    let parts = v.pointer("/candidates/0/content/parts").and_then(Value::as_array)?;
+    let mut out = String::new();
+    for p in parts {
+        if p.get("thought").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        if let Some(t) = p.get("text").and_then(Value::as_str) {
+            out.push_str(t);
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extract_gemini_text_parts_skips_thought_and_joins_multi_part() {
+        let resp = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "thought": true, "text": "先分析构图和光影..." },
+                        { "text": "{\"tags\":[\"赛博\"]" },
+                        { "text": ",\"summary\":\"雨夜\"}" }
+                    ]
+                }
+            }]
+        });
+        assert_eq!(
+            extract_gemini_text_parts(&resp).as_deref(),
+            Some("{\"tags\":[\"赛博\"],\"summary\":\"雨夜\"}")
+        );
+
+        let thought_only = json!({
+            "candidates": [{
+                "content": { "parts": [{ "thought": true, "text": "only thinking" }] }
+            }]
+        });
+        assert_eq!(extract_gemini_text_parts(&thought_only), None);
+    }
 
     #[test]
     fn extract_json_handles_fenced_and_raw_objects() {

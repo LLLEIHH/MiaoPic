@@ -3,7 +3,7 @@
 //! 外部工具按 `ext__<server_id>__<tool_name>` 命名空间自动注入内置 AI 侧边栏的 Function Calling 工具池。
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, LazyLock, Mutex};
@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use miaopic_core::error::{MiaoError, MiaoResult};
+use miaopic_core::plugin::job_object::{JobLimits, ProcessIsolationGuard};
 
 use crate::config::{external_mcp_secret_key, AiConfigStore, ExternalMcpServerConfig};
 use crate::http::{send_request, HttpRequest};
@@ -266,14 +267,71 @@ fn send_mcp_http(
         timeout_ms: 30_000,
     })?;
     if !(200..300).contains(&resp.status) {
+        let body_text = resp.body_text();
+        let snippet = truncate_utf8_snippet(&body_text, 1024);
         return Err(MiaoError::IoPermission(format!(
             "外部 MCP HTTP 请求失败 {}: {}",
-            resp.status,
-            resp.body_text()
+            resp.status, snippet
         )));
     }
     serde_json::from_slice(&resp.body)
         .map_err(|e| MiaoError::InvalidArgs(format!("解析外部 MCP JSON 失败: {e}")))
+}
+
+const MAX_STDIO_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
+const STDIO_MCP_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn truncate_utf8_snippet(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...(已截断)", &s[..end])
+}
+
+fn recv_matching_jsonrpc(
+    rx: &mpsc::Receiver<std::io::Result<String>>,
+    want_id: Option<&Value>,
+    deadline: Instant,
+    stage: &str,
+) -> MiaoResult<Value> {
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(MiaoError::PluginTimeout(format!(
+                "外部 Stdio MCP {stage} 响应超时（20s）"
+            )));
+        };
+        let line = match rx.recv_timeout(remaining) {
+            Ok(Ok(l)) => l,
+            Ok(Err(e)) => {
+                return Err(MiaoError::IoPermission(format!(
+                    "读取外部 Stdio MCP 输出失败（{stage}）: {e}"
+                )));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(MiaoError::PluginTimeout(format!(
+                    "外部 Stdio MCP {stage} 响应超时（20s）"
+                )));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(MiaoError::IoPermission(format!(
+                    "外部 Stdio MCP 在 {stage} 阶段提前关闭输出流"
+                )));
+            }
+        };
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(t) {
+            if want_id.is_none() || v.get("id") == want_id {
+                return Ok(v);
+            }
+        }
+    }
 }
 
 fn send_mcp_stdio(srv: &ExternalMcpServerConfig, req_frame: &Value) -> MiaoResult<Value> {
@@ -293,22 +351,65 @@ fn send_mcp_stdio(srv: &ExternalMcpServerConfig, req_frame: &Value) -> MiaoResul
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let mut child = command
-        .spawn()
-        .map_err(|e| MiaoError::IoPermission(format!("启动外部 MCP 进程 {cmd} 失败: {e}")))?;
 
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| MiaoError::IoPermission("无法获取外部 MCP stdin".into()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| MiaoError::IoPermission("无法获取外部 MCP stdout".into()))?;
+    // 纳入 Windows Job Object（KILL_ON_JOB_CLOSE）隔离，超时或退出时连同 npx/uvx 孙进程树一并回收
+    let (guard, child_shared) =
+        ProcessIsolationGuard::spawn_isolated(&mut command, JobLimits::plugin_default())
+            .map_err(|e| MiaoError::IoPermission(format!("启动外部 MCP 进程 {cmd} 失败: {e}")))?;
 
+    let (mut stdin, stdout) = {
+        let mut lock = child_shared.lock();
+        let child = lock
+            .as_mut()
+            .ok_or_else(|| MiaoError::IoPermission("外部 MCP 子进程启动后句柄缺失".into()))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| MiaoError::IoPermission("无法获取外部 MCP stdin".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| MiaoError::IoPermission("无法获取外部 MCP stdout".into()))?;
+        (stdin, stdout)
+    };
+
+    // 有界 sync_channel(32) + 单行 4 MiB 上限，避免恶意/异常输出 OOM 且不因通知帧数 >64 误丢响应
+    let (tx, rx) = mpsc::sync_channel::<std::io::Result<String>>(32);
+    let reader_handle = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            match reader
+                .by_ref()
+                .take((MAX_STDIO_MCP_LINE_BYTES + 1) as u64)
+                .read_line(&mut line)
+            {
+                Ok(0) => break,
+                Ok(n) if n > MAX_STDIO_MCP_LINE_BYTES => {
+                    let _ = tx.send(Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("外部 MCP 单行输出超过 {MAX_STDIO_MCP_LINE_BYTES} 字节安全上限"),
+                    )));
+                    break;
+                }
+                Ok(_) => {
+                    if tx.send(Ok(line)).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+
+    let deadline = Instant::now() + STDIO_MCP_TIMEOUT;
+    let init_id = json!(1);
     let init_line = json!({
         "jsonrpc": "2.0",
-        "id": 1,
+        "id": init_id,
         "method": "initialize",
         "params": {
             "protocolVersion": "2025-03-26",
@@ -320,44 +421,35 @@ fn send_mcp_stdio(srv: &ExternalMcpServerConfig, req_frame: &Value) -> MiaoResul
         "jsonrpc": "2.0",
         "method": "notifications/initialized"
     });
-    let _ = writeln!(stdin, "{init_line}");
-    let _ = writeln!(stdin, "{initialized_notif}");
-    let _ = writeln!(stdin, "{req_frame}");
-    let _ = stdin.flush();
+
+    let rpc_res = (|| -> MiaoResult<Value> {
+        // 1. 严格握手：先发送 initialize（保持 stdin 开启），等待服务端返回 id=1 响应后再发业务请求
+        writeln!(stdin, "{init_line}")
+            .and_then(|()| stdin.flush())
+            .map_err(|e| MiaoError::IoPermission(format!("写入外部 MCP initialize 失败: {e}")))?;
+        let init_resp = recv_matching_jsonrpc(&rx, Some(&init_id), deadline, "initialize 握手")?;
+        if let Some(err) = init_resp.get("error") {
+            return Err(MiaoError::IoPermission(format!(
+                "外部 Stdio MCP initialize 失败: {err}"
+            )));
+        }
+
+        // 2. 握手完成后发送 initialized 通知与目标 JSON-RPC 请求
+        writeln!(stdin, "{initialized_notif}")
+            .and_then(|()| writeln!(stdin, "{req_frame}"))
+            .and_then(|()| stdin.flush())
+            .map_err(|e| MiaoError::IoPermission(format!("写入外部 MCP 请求帧失败: {e}")))?;
+
+        let want_id = req_frame.get("id");
+        recv_matching_jsonrpc(&rx, want_id, deadline, "业务调用")
+    })();
+
     drop(stdin);
+    guard.terminate_now();
+    drop(rx);
+    let _ = reader_handle.join();
 
-    let want_id = req_frame.get("id").cloned();
-    let (tx, rx) = mpsc::channel::<Option<Value>>();
-    std::thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        let mut matched = None;
-        for line in reader.lines().take(64).flatten() {
-            let t = line.trim();
-            if t.is_empty() {
-                continue;
-            }
-            if let Ok(v) = serde_json::from_str::<Value>(t) {
-                if want_id.is_none() || v.get("id") == want_id.as_ref() {
-                    matched = Some(v);
-                    break;
-                }
-            }
-        }
-        let _ = tx.send(matched);
-    });
-
-    let matched = match rx.recv_timeout(Duration::from_secs(20)) {
-        Ok(v) => v,
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(MiaoError::PluginTimeout("外部 Stdio MCP 响应超时（20s）".into()));
-        }
-    };
-    let _ = child.kill();
-    let _ = child.wait();
-
-    matched.ok_or_else(|| MiaoError::IoPermission("外部 Stdio MCP 未返回对应 JSON-RPC 响应".into()))
+    rpc_res
 }
 
 fn sanitize_ident(s: &str) -> String {

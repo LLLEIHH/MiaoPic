@@ -618,6 +618,12 @@
     }
 
     async function submitCreateFolder(name, parentId, fromTopSearch) {
+      if (readOnly) {
+        setStatus("只读素材库不允许新建文件夹", true);
+        return;
+      }
+      if (fromTopSearch && creatingTop) return;
+      if (!fromTopSearch && inlineCreate && inlineCreate.submitting) return;
       const cleanName = String(name || "").trim();
       if (!cleanName) {
         setStatus("请输入文件夹名称", true);
@@ -969,7 +975,11 @@
       }
     }
 
+    let loadSeq = 0;
+    let destroyed = false;
+
     async function loadFolders(showLoading) {
+      const seq = ++loadSeq;
       if (showLoading) {
         loading = true;
         errorMsg = "";
@@ -977,8 +987,10 @@
       }
       try {
         const cfg = await api.storageGet();
+        if (destroyed || seq !== loadSeq) return;
         recentIds = Array.isArray(cfg.recentFolderIds) ? cfg.recentFolderIds : [];
         const res = await api.sendMessage({ type: "MIAOPIC_GET_FOLDERS" });
+        if (destroyed || seq !== loadSeq) return;
         if (!res || !res.ok) {
           throw new Error((res && res.error) || "无法获取 MiaoPic 文件夹");
         }
@@ -990,10 +1002,13 @@
         tree = buildFolderTree(flatFolders);
         errorMsg = "";
       } catch (e) {
+        if (destroyed || seq !== loadSeq) return;
         errorMsg = e && e.message ? e.message : "连接 MiaoPic 失败";
       } finally {
-        loading = false;
-        render();
+        if (!destroyed && seq === loadSeq) {
+          loading = false;
+          render();
+        }
       }
     }
 
@@ -1010,7 +1025,9 @@
         const filtered = filterFolderTree(tree, query);
         if (!filtered.trimmedQuery) return;
         if (!filtered.hasExactMatch) {
-          submitCreateFolder(filtered.trimmedQuery, null, true);
+          if (!creatingTop && !readOnly) {
+            submitCreateFolder(filtered.trimmedQuery, null, true);
+          }
         } else if (filtered.nodes.length > 0) {
           // 存在完全同名文件夹时回车直接选中它
           const target = flatFolders.find(
@@ -1068,6 +1085,8 @@
       getSelectedFolders: () => Array.from(selectedIds).map(folderById).filter(Boolean),
       getFolders: () => flatFolders.slice(),
       destroy: () => {
+        destroyed = true;
+        ++loadSeq;
         closeContextMenu();
         document.removeEventListener("click", closeContextMenu);
       },

@@ -546,10 +546,23 @@ pub fn plan_delete_with_assets(conn: &Connection, id: &str) -> MiaoResult<Folder
     })
 }
 
+fn rollback_nas_trash_moves(moved: &[(std::path::PathBuf, std::path::PathBuf)]) {
+    for (orig, trashed) in moved.iter().rev() {
+        crate::watcher::suppress_path(orig);
+        if trashed.exists()
+            && !orig.exists()
+            && std::fs::rename(trashed, orig).is_err()
+            && std::fs::copy(trashed, orig).is_ok()
+        {
+            let _ = std::fs::remove_file(trashed);
+        }
+    }
+}
+
 /// 执行「删除文件夹（删除素材）」事务：在事务内实时重算独占素材并删除，返回在线独占路径列表。
 ///
 /// 若当前为 NAS 共享库，先将位于 NAS 共享根下的独占原图原子移入 `.miaopic-sync/.trash/`，
-/// 移入成功后再提交删库事务，避免 SMB `moveToTrash` 失败造成 DB/磁盘撕裂。
+/// 移入成功后再提交删库事务；若任意文件移入或 DB 事务失败，自动将已移入隔离区的文件补偿回滚至原路径。
 pub fn delete_with_exclusive_assets(
     conn: &mut Connection,
     id: &str,
@@ -557,73 +570,109 @@ pub fn delete_with_exclusive_assets(
     let nas_root = super::indexed_fs::nas_shared_root(conn)?.map(|(r, _)| r);
     let pre_plan = plan_delete_with_assets(conn, id)?;
     let mut nas_trashed_ids = std::collections::HashSet::new();
+    let mut nas_moved: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
 
     if let Some(ref nr) = nas_root {
         let nas_dir = std::path::Path::new(&nr.root_path);
         for excl in &pre_plan.exclusive_assets {
-            let row_root: Option<(String, i64, i64)> = conn
+            let row_root: Option<(String, i64, i64)> = match conn
                 .query_row(
                     "SELECT a.root_id, a.is_offline, r.is_offline
                      FROM assets a JOIN library_roots r ON r.id = a.root_id WHERE a.id = ?1",
                     [&excl.id],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
-                .optional()?;
+                .optional()
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    rollback_nas_trash_moves(&nas_moved);
+                    return Err(e.into());
+                }
+            };
             if let Some((rid, a_off, r_off)) = row_root {
                 if rid == nr.id && a_off == 0 && r_off == 0 {
-                    let abs = std::path::Path::new(&excl.abs_path);
-                    crate::watcher::suppress_path(abs);
-                    crate::sync::nas_trash::move_file_to_nas_trash(nas_dir, &excl.id, abs)?;
-                    nas_trashed_ids.insert(excl.id.clone());
+                    let abs = std::path::PathBuf::from(&excl.abs_path);
+                    crate::watcher::suppress_path(&abs);
+                    match crate::sync::nas_trash::move_file_to_nas_trash(nas_dir, &excl.id, &abs) {
+                        Ok(Some(dest)) => {
+                            nas_moved.push((abs, dest));
+                            nas_trashed_ids.insert(excl.id.clone());
+                        }
+                        Ok(None) => {
+                            nas_trashed_ids.insert(excl.id.clone());
+                        }
+                        Err(e) => {
+                            rollback_nas_trash_moves(&nas_moved);
+                            return Err(e);
+                        }
+                    }
                 }
             }
         }
     }
 
-    let tx = conn.transaction()?;
-    let plan = plan_delete_with_assets(&tx, id)?;
+    let db_res: MiaoResult<(usize, usize, Vec<String>)> = (|| {
+        let tx = conn.transaction()?;
+        let plan = plan_delete_with_assets(&tx, id)?;
 
-    let mut deleted_exclusive = 0usize;
-    let mut deleted_exclusive_paths = Vec::new();
-    if !plan.exclusive_assets.is_empty() {
-        let exclusive_ids: Vec<String> = plan.exclusive_assets.iter().map(|e| e.id.clone()).collect();
-        for chunk in exclusive_ids.chunks(SQL_IN_CHUNK) {
-            let ph = in_placeholders(1, chunk.len());
-            let binds: Vec<&dyn rusqlite::ToSql> =
-                chunk.iter().map(|eid| eid as &dyn rusqlite::ToSql).collect();
-            let mut stmt = tx.prepare(&format!(
-                "SELECT a.id, r.root_path, a.rel_path
-                 FROM assets a JOIN library_roots r ON r.id = a.root_id
-                 WHERE a.id IN ({ph}) AND a.is_offline = 0 AND r.is_offline = 0"
-            ))?;
-            for row in stmt.query_map(binds.as_slice(), |r| {
-                let (aid, rp, rel): (String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
-                Ok((aid, join_root_rel(&rp, &rel)))
-            })? {
-                let (aid, path_str) = row?;
-                if !nas_trashed_ids.contains(&aid) {
-                    deleted_exclusive_paths.push(path_str);
+        let mut deleted_exclusive = 0usize;
+        let mut deleted_exclusive_paths = Vec::new();
+        if !plan.exclusive_assets.is_empty() {
+            let exclusive_ids: Vec<String> =
+                plan.exclusive_assets.iter().map(|e| e.id.clone()).collect();
+            for chunk in exclusive_ids.chunks(SQL_IN_CHUNK) {
+                let ph = in_placeholders(1, chunk.len());
+                let binds: Vec<&dyn rusqlite::ToSql> =
+                    chunk.iter().map(|eid| eid as &dyn rusqlite::ToSql).collect();
+                let mut stmt = tx.prepare(&format!(
+                    "SELECT a.id, r.root_path, a.rel_path
+                     FROM assets a JOIN library_roots r ON r.id = a.root_id
+                     WHERE a.id IN ({ph}) AND a.is_offline = 0 AND r.is_offline = 0"
+                ))?;
+                for row in stmt.query_map(binds.as_slice(), |r| {
+                    let (aid, rp, rel): (String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+                    Ok((aid, join_root_rel(&rp, &rel)))
+                })? {
+                    let (aid, path_str) = row?;
+                    if !nas_trashed_ids.contains(&aid) {
+                        deleted_exclusive_paths.push(path_str);
+                    }
                 }
             }
+
+            let affected_stacks =
+                super::stacks::collect_stack_ids_for_assets(&tx, &exclusive_ids)?;
+            super::fts::delete_rows(&tx, &exclusive_ids)?;
+            let mut del_stmt = tx.prepare("DELETE FROM assets WHERE id = ?1")?;
+            for eid in &exclusive_ids {
+                deleted_exclusive += del_stmt.execute([eid])?;
+            }
+            super::stacks::repair_stacks(&tx, &affected_stacks, now_ms())?;
         }
 
-        super::fts::delete_rows(&tx, &exclusive_ids)?;
-        let mut del_stmt = tx.prepare("DELETE FROM assets WHERE id = ?1")?;
-        for eid in &exclusive_ids {
-            deleted_exclusive += del_stmt.execute([eid])?;
-        }
-    }
+        tx.execute("DELETE FROM folders WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok((deleted_exclusive, plan.shared_asset_count, deleted_exclusive_paths))
+    })();
 
-    tx.execute("DELETE FROM folders WHERE id = ?1", [id])?;
-    tx.commit()?;
+    let (deleted_exclusive, preserved_shared_assets, deleted_exclusive_paths) = match db_res {
+        Ok(v) => v,
+        Err(e) => {
+            rollback_nas_trash_moves(&nas_moved);
+            return Err(e);
+        }
+    };
+
     if deleted_exclusive > 0 {
         crate::color::index::invalidate_conn(conn);
+        crate::vector::index::invalidate_conn(conn);
     }
 
     Ok(DeleteFolderWithAssetsResult {
         folder_id: id.to_string(),
         deleted_exclusive_assets: deleted_exclusive,
-        preserved_shared_assets: plan.shared_asset_count,
+        preserved_shared_assets,
         deleted_exclusive_paths,
         relocated_shared_assets: 0,
         preserved_unmanaged_files: 0,

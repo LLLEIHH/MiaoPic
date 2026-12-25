@@ -309,6 +309,7 @@ Item {
                         id: imageMediaViewport
                         anchors.fill: parent
                         clip: true
+                        visible: !(nodeRoot.grayscale && nodeRoot.inViewport)
 
                         transform: Scale {
                             origin.x: imageMediaViewport.width * 0.5

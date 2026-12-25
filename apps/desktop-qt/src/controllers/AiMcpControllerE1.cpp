@@ -16,11 +16,13 @@ void AiMcpController::openStackDrawer(const QString& stackId) {
         !m_library || !m_library->libraryOpen()) {
         return;
     }
+    const uint64_t seq = ++m_stackDrawerSeq;
     const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
     const QByteArray sidUtf8 = stackId.trimmed().toUtf8();
     dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_stack_get_detail_async,
-        [this](const FfiCallResult& res) {
+        [this, seq](const FfiCallResult& res) {
+            if (seq != m_stackDrawerSeq) return;
             if (!res.isOk()) {
                 showToast(QStringLiteral("读取素材叠失败：") + res.message, QStringLiteral("error"));
                 return;
@@ -42,6 +44,7 @@ void AiMcpController::openStackDrawer(const QString& stackId) {
 }
 
 void AiMcpController::closeStackDrawer() {
+    ++m_stackDrawerSeq;
     if (!m_stackDrawerOpen) return;
     m_stackDrawerOpen = false;
     emit stackDrawerChanged();

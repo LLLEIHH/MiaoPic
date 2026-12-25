@@ -598,3 +598,69 @@ fn benchmark_import_1000_assets_parallel_pipeline_with_concurrent_ui_reads_zero_
     crate::db::pool::evict(&db_path);
 }
 
+#[test]
+fn managed_duplicate_skip_and_streaming_copy_do_not_leak_orphan_files() {
+    let f = Fixture::new("orphan-cleanup");
+    let mut db = f.open_db();
+    let root_id = f.add_root(&db, "managed");
+
+    let src = f.write_png("dup.png", 12, 12, [77, 88, 99, 255]);
+    let bytes = std::fs::read(&src).unwrap();
+    let hash = crate::media::cache::content_hash(&bytes);
+
+    // 验证流式文件复制与新建追踪标志
+    let (stream_dst, first_created) =
+        crate::import::copy::copy_file_into_library_unique_tracked(
+            &f.lib_root,
+            &hash,
+            "png",
+            "existing",
+            &src,
+        )
+        .unwrap();
+    assert!(first_created);
+    let (_, second_created) = crate::import::copy::copy_file_into_library_unique_tracked(
+        &f.lib_root,
+        &hash,
+        "png",
+        "existing",
+        &src,
+    )
+    .unwrap();
+    assert!(!second_created, "已存在同尺寸目标文件时不应误报新建");
+
+    // 库内仅登记带后缀路径（默认 managed_path 尚未落盘）
+    let existing_rel = rel_path_of(&f.lib_root, &stream_dst);
+    let now = crate::db::migrate::now_ms();
+    db.conn()
+        .execute(
+            "INSERT INTO assets
+             (id, root_id, rel_path, file_name, ext, file_size, file_hash,
+              natural_width, natural_height, aspect_ratio, color_mode, bit_depth,
+              rating, note, source_url, is_offline, is_trashed, mtime_ms, imported_at, updated_at, hlc_ts)
+             VALUES ('pre_dup', ?1, ?2, 'dup.png', 'png', ?3, ?4, 12, 12, 1.0, 'RGB', 8,
+                     0, '', '', 0, 0, ?5, ?5, ?5, '')",
+            params![root_id, existing_rel, bytes.len() as i64, hash, now],
+        )
+        .unwrap();
+
+    // 以 DuplicatePolicy::Skip 导入相同文件：Stage 1 新写的默认路径必须在跳过后自动清理，不留孤儿文件
+    let default_target = managed_path(&f.lib_root, &hash, "png").unwrap();
+    assert!(!default_target.exists());
+    let plan = f.scan(vec![src.to_string_lossy().to_string()]);
+    let opts = ImportOptions {
+        root_path: f.lib_root.clone(),
+        root_id,
+        mode: ImportMode::Managed,
+        duplicate_policy: DuplicatePolicy::Skip,
+        target_folder_id: None,
+        preserve_folder_structure: false,
+        copy_to_target_folder: false,
+    };
+    let out = run_import(db.conn_mut(), &plan, &opts, None, &NoopSink, "t-dup-orphan").unwrap();
+    assert_eq!(out.created, 0);
+    assert_eq!(out.duplicates, 1);
+    assert!(!default_target.exists(), "重复跳过后不得残留 Stage 1 新写的孤儿文件");
+    assert!(stream_dst.is_file(), "原已入库文件必须完好保留");
+}
+

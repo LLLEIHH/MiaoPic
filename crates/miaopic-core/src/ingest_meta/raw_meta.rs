@@ -154,7 +154,11 @@ fn apply_rawler_metadata(rm: &RawMetadata, out: &mut RawContainerMeta) {
         meta.date_time_original = normalize_exif_datetime(dt);
         if let Some(off) = e.offset_time_original.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if !meta.date_time_original.contains('+')
-                && !(meta.date_time_original.len() > 19 && meta.date_time_original[19..].contains('-'))
+                && !meta
+                    .date_time_original
+                    .as_bytes()
+                    .get(19..)
+                    .is_some_and(|tail| tail.contains(&b'-'))
             {
                 meta.date_time_original.push_str(off);
             }

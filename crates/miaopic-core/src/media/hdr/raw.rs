@@ -15,8 +15,8 @@ use rayon::prelude::*;
 
 use crate::error::{MiaoError, MiaoResult};
 use crate::media::decode::{
-    apply_exif_orientation, decode_jpeg_fast_with_icc, extract_exif_orientation,
-    validate_decode_dims, DecodedImage,
+    apply_exif_orientation, decode_jpeg_fast_with_icc, extract_explicit_exif_orientation,
+    parse_tiff_orientation, validate_decode_dims, DecodedImage,
 };
 use crate::media::format::ImageFormat;
 
@@ -308,6 +308,23 @@ pub fn extract_raw_embedded_jpeg(bytes: &[u8]) -> Option<&[u8]> {
         .or_else(|| scan_raw_embedded_jpeg_linear(bytes))
 }
 
+/// 解析内嵌 JPEG 预览图的最终 EXIF Orientation：
+/// 若内嵌 JPEG 自身携带显式 Orientation（含 `1` 表示相机已预旋像素），以之为准；
+/// 若内嵌 JPEG 缺失 Orientation 标签，则继承外层 RAW TIFF / 解码器方向，防止竖拍 RAW 预览侧倒。
+fn resolve_embedded_jpeg_orientation(
+    jpeg: &[u8],
+    outer_raw_bytes: &[u8],
+    decoder_orient: impl FnOnce() -> Option<u16>,
+) -> u16 {
+    if let Some(o) = extract_explicit_exif_orientation(ImageFormat::Jpeg, jpeg) {
+        return o;
+    }
+    decoder_orient()
+        .filter(|o| (1..=8).contains(o))
+        .or_else(|| parse_tiff_orientation(outer_raw_bytes).filter(|o| (1..=8).contains(o)))
+        .unwrap_or(1)
+}
+
 /// 优先利用 `rawler` 直接提取相机 RAW 内嵌高清预览/IFD 缩略图（零 24MB 线性扫描，单次打开 `rawler` 解码器），未命中时再回退线性 JPEG 扫描。
 pub(crate) fn decode_raw_embedded_preview_with_icc(
     bytes: &[u8],
@@ -315,7 +332,7 @@ pub(crate) fn decode_raw_embedded_preview_with_icc(
     // 1) Fujifilm RAF 头部 O(1) 偏移直出 -> 走 SIMD `zune-jpeg` 并保留内嵌 ICC
     if let Some(jpeg) = extract_raf_embedded_jpeg(bytes) {
         if let Ok((img, icc)) = decode_jpeg_fast_with_icc(jpeg, true) {
-            let orient = extract_exif_orientation(ImageFormat::Jpeg, jpeg);
+            let orient = resolve_embedded_jpeg_orientation(jpeg, bytes, || None);
             return Some((apply_exif_orientation(img, orient), icc));
         }
     }
@@ -324,13 +341,15 @@ pub(crate) fn decode_raw_embedded_preview_with_icc(
     //    再调用 `full_image` / `preview_image` / `thumbnail_image`（支持 CR3 BMFF、DNG SubIFD 等布局）
     let rawsource = RawSource::new_from_slice(bytes);
     if let Ok(decoder) = rawler::get_decoder(&rawsource) {
+        let params = RawDecodeParams::default();
         if let Some(jpeg) = extract_jpeg_from_decoder(decoder.as_ref(), bytes) {
             if let Ok((img, icc)) = decode_jpeg_fast_with_icc(jpeg, true) {
-                let orient = extract_exif_orientation(ImageFormat::Jpeg, jpeg);
+                let orient = resolve_embedded_jpeg_orientation(jpeg, bytes, || {
+                    decoder.raw_metadata(&rawsource, &params).ok().and_then(|m| m.exif.orientation)
+                });
                 return Some((apply_exif_orientation(img, orient), icc));
             }
         }
-        let params = RawDecodeParams::default();
         let dyn_img = decoder
             .full_image(&rawsource, &params)
             .ok()
@@ -349,6 +368,7 @@ pub(crate) fn decode_raw_embedded_preview_with_icc(
                         .ok()
                         .and_then(|m| m.exif.orientation)
                         .filter(|o| (1..=8).contains(o))
+                        .or_else(|| parse_tiff_orientation(bytes).filter(|o| (1..=8).contains(o)))
                         .unwrap_or(1);
                     return Some((apply_exif_orientation(decoded, orient), None));
                 }
@@ -359,9 +379,61 @@ pub(crate) fn decode_raw_embedded_preview_with_icc(
     // 3) 最终回退：原始线性 JPEG 魔数扫描
     if let Some(jpeg) = scan_raw_embedded_jpeg_linear(bytes) {
         if let Ok((img, icc)) = decode_jpeg_fast_with_icc(jpeg, true) {
-            let orient = extract_exif_orientation(ImageFormat::Jpeg, jpeg);
+            let orient = resolve_embedded_jpeg_orientation(jpeg, bytes, || None);
             return Some((apply_exif_orientation(img, orient), icc));
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::testdata;
+
+    fn build_tiff_with_orientation(orient: u16) -> Vec<u8> {
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(&[0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00]);
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        // Tag 0x0112 (Orientation), SHORT (3), count 1, value orient
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&u32::from(orient).to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff
+    }
+
+    fn inject_exif_orientation_into_jpeg(jpeg: &[u8], orient: u16) -> Vec<u8> {
+        let tiff = build_tiff_with_orientation(orient);
+        let mut out = Vec::with_capacity(jpeg.len() + tiff.len() + 10);
+        out.extend_from_slice(&jpeg[..2]); // SOI
+        out.extend_from_slice(&[0xFF, 0xE1]);
+        out.extend_from_slice(&((2 + 6 + tiff.len()) as u16).to_be_bytes());
+        out.extend_from_slice(b"Exif\0\0");
+        out.extend_from_slice(&tiff);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    #[test]
+    fn raw_embedded_preview_inherits_outer_tiff_orientation_when_jpeg_lacks_tag() {
+        let embedded = testdata::solid_jpeg(32, 16, [200, 120, 60]);
+        // 1) 外层 RAW TIFF 标 Orientation=6 (90° CW)，内嵌 JPEG 无 Orientation -> 继承外层方向，宽高对调为 16×32
+        let mut raw_outer_rot6 = build_tiff_with_orientation(6);
+        raw_outer_rot6.extend_from_slice(&[0u8; 32]);
+        raw_outer_rot6.extend_from_slice(&embedded);
+        let (img, _) = decode_raw_embedded_preview_with_icc(&raw_outer_rot6)
+            .expect("应成功解码外层带 Orientation=6 的内嵌预览");
+        assert_eq!((img.width, img.height), (16, 32), "内嵌 JPEG 缺失方向时必须继承外层 RAW Orientation=6");
+
+        // 2) 若内嵌 JPEG 自身显式标注 Orientation=1（相机已预旋像素），绝不二次旋转
+        let embedded_orient1 = inject_exif_orientation_into_jpeg(&embedded, 1);
+        let mut raw_prerotated = build_tiff_with_orientation(6);
+        raw_prerotated.extend_from_slice(&[0u8; 32]);
+        raw_prerotated.extend_from_slice(&embedded_orient1);
+        let (img2, _) = decode_raw_embedded_preview_with_icc(&raw_prerotated)
+            .expect("应成功解码内嵌显式 Orientation=1 的预览");
+        assert_eq!((img2.width, img2.height), (32, 16), "内嵌 JPEG 显式 Orientation=1 不得被外层覆盖");
+    }
 }

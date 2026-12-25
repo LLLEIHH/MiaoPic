@@ -402,9 +402,10 @@ impl JpegHeaderScan {
             return false;
         }
         let pixels = (self.width as usize).saturating_mul(self.height as usize);
+        // 渐进式 JPEG 需保留每分量 i16 DCT 系数矩阵（2B/样点）；按真实分量数（RGB=3, CMYK=4）估算
         let est = pixels
-            .saturating_mul(usize::from(self.components).max(4))
-            .saturating_mul(3);
+            .saturating_mul(usize::from(self.components).max(1))
+            .saturating_mul(2);
         self.width > MAX_DECODE_DIM
             || self.height > MAX_DECODE_DIM
             || pixels > MAX_DECODE_PIXELS
@@ -1092,8 +1093,8 @@ fn decode_svg_scaled(bytes: &[u8], target_edge_hint: Option<u32>) -> MiaoResult<
     Ok((DecodedImage::new(w, h, rgba)?, nat_w, nat_h))
 }
 
-/// 从 JPEG / PNG / WebP / TIFF 原始字节中零拷贝提取 EXIF Orientation（标签 `0x0112`，默认 `1`）。
-pub fn extract_exif_orientation(fmt: ImageFormat, bytes: &[u8]) -> u16 {
+/// 从 JPEG / PNG / WebP / TIFF 原始字节中零拷贝提取显式 EXIF Orientation（标签 `0x0112`）；缺失时返回 `None`。
+pub(crate) fn extract_explicit_exif_orientation(fmt: ImageFormat, bytes: &[u8]) -> Option<u16> {
     let tiff = match fmt {
         ImageFormat::Jpeg => find_jpeg_exif_tiff(bytes),
         ImageFormat::Png => find_png_exif_tiff(bytes),
@@ -1101,7 +1102,12 @@ pub fn extract_exif_orientation(fmt: ImageFormat, bytes: &[u8]) -> u16 {
         ImageFormat::Tiff => Some(bytes),
         _ => None,
     };
-    tiff.and_then(parse_tiff_orientation).filter(|&o| (1..=8).contains(&o)).unwrap_or(1)
+    tiff.and_then(parse_tiff_orientation).filter(|&o| (1..=8).contains(&o))
+}
+
+/// 从 JPEG / PNG / WebP / TIFF 原始字节中零拷贝提取 EXIF Orientation（标签 `0x0112`，默认 `1`）。
+pub fn extract_exif_orientation(fmt: ImageFormat, bytes: &[u8]) -> u16 {
+    extract_explicit_exif_orientation(fmt, bytes).unwrap_or(1)
 }
 
 fn find_jpeg_exif_tiff(bytes: &[u8]) -> Option<&[u8]> {
@@ -1172,11 +1178,13 @@ pub(crate) fn parse_tiff_orientation(tiff: &[u8]) -> Option<u16> {
         _ => return None,
     };
     let rd16 = |o: usize| -> Option<u16> {
-        let b: [u8; 2] = tiff.get(o..o + 2)?.try_into().ok()?;
+        let end = o.checked_add(2)?;
+        let b: [u8; 2] = tiff.get(o..end)?.try_into().ok()?;
         Some(if little { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) })
     };
     let rd32 = |o: usize| -> Option<u32> {
-        let b: [u8; 4] = tiff.get(o..o + 4)?.try_into().ok()?;
+        let end = o.checked_add(4)?;
+        let b: [u8; 4] = tiff.get(o..end)?.try_into().ok()?;
         Some(if little { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
     };
     if rd16(2)? != 42 {

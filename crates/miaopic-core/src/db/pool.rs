@@ -329,7 +329,7 @@ pub fn evict(db_path: &Path) {
     let _ = with_exclusive_maintenance(db_path, || Ok(()));
 }
 
-/// 关闭全部已缓存的数据库连接（逐库获取独占维护闸门，并回收已空闲的 `GATES` 条目）。
+/// 关闭全部已缓存的数据库连接（逐库获取独占维护闸门后先闭池并驱逐库级缓存，再回收已空闲的 `GATES` 条目）。
 pub fn evict_all() {
     let mut keys: Vec<String> = pools().lock().keys().cloned().collect();
     keys.sort();
@@ -340,6 +340,9 @@ pub fn evict_all() {
             if let Some(entry) = pools().lock().remove(&key) {
                 entry.close_all();
             }
+            let key_path = Path::new(&key);
+            super::cache::evict_all_library_indexes(key_path);
+            crate::sync::engine::evict_runtime_caches_for_db(key_path);
         }
         prune_unused_gate(&key, gate);
     }

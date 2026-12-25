@@ -374,7 +374,7 @@ Item {
             visible: !ctxRoot.inTrashView; enabled: ctxRoot.canWrite
             leadingIconName: "trash"
             text: "移入回收站"; shortcutHint: "Del"
-            onTriggered: { ctxRoot.triggerRemove("trash"); ctxRoot.requestClearSelection() }
+            onTriggered: { ctxRoot.triggerRemove("trash"); if (!ctxRoot.isIndexedMode) ctxRoot.requestClearSelection() }
         }
         MContextMenuItem {
             visible: !ctxRoot.inTrashView && ctxRoot.isLocalIndexedOnly; enabled: ctxRoot.canWrite

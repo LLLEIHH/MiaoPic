@@ -18,17 +18,26 @@ Item {
     property real splitRatio: 0.5
     property real overlayAlpha: 0.5
     property int snapshotRev: 0
+    property var metaCache: ({})
 
-    readonly property var metaA: {
+    function resolveMeta(aid: string): var {
+        if (!aid || aid.length === 0) return ({})
         const _rev = cmpRoot.snapshotRev
-        return (cmpRoot.open && cmpRoot.assetIds && cmpRoot.assetIds.length >= 1)
-            ? LibraryController.assetById(String(cmpRoot.assetIds[0])) : ({})
+        const live = LibraryController.assetById(aid)
+        if (_rev >= 0 && live && live.id) return live
+        if (cmpRoot.metaCache && cmpRoot.metaCache[aid]) return cmpRoot.metaCache[aid]
+        return {
+            id: aid,
+            fileName: "",
+            dimensions: "",
+            previewUrl: "image://miaopic-preview/asset/" + aid
+        }
     }
-    readonly property var metaB: {
-        const _rev = cmpRoot.snapshotRev
-        return (cmpRoot.open && cmpRoot.assetIds && cmpRoot.assetIds.length >= 2)
-            ? LibraryController.assetById(String(cmpRoot.assetIds[1])) : ({})
-    }
+
+    readonly property var metaA: (cmpRoot.open && cmpRoot.assetIds && cmpRoot.assetIds.length >= 1)
+        ? cmpRoot.resolveMeta(String(cmpRoot.assetIds[0])) : ({})
+    readonly property var metaB: (cmpRoot.open && cmpRoot.assetIds && cmpRoot.assetIds.length >= 2)
+        ? cmpRoot.resolveMeta(String(cmpRoot.assetIds[1])) : ({})
 
     signal closed()
     signal closeFinished()
@@ -36,11 +45,24 @@ Item {
     function openWithAssets(ids: var): void {
         if (!ids || ids.length < 2) return
         closeUnloadTimer.stop()
-        cmpRoot.assetIds = ids.slice(0, 4)
+        const sliced = ids.slice(0, 4)
+        const cache = {}
+        for (let i = 0; i < sliced.length; ++i) {
+            const aid = String(sliced[i])
+            const live = LibraryController.assetById(aid)
+            cache[aid] = (live && live.id) ? live : {
+                id: aid,
+                fileName: "",
+                dimensions: "",
+                previewUrl: "image://miaopic-preview/asset/" + aid
+            }
+        }
+        cmpRoot.metaCache = cache
+        cmpRoot.assetIds = sliced
         resetView()
         cmpRoot.splitRatio = 0.5
         cmpRoot.overlayAlpha = 0.5
-        cmpRoot.compareMode = ids.length === 2 ? "curtain" : "side"
+        cmpRoot.compareMode = sliced.length === 2 ? "curtain" : "side"
         cmpRoot.open = true
     }
 
@@ -74,14 +96,34 @@ Item {
     Connections {
         target: LibraryController
         function onSnapshotChanged(): void {
-            cmpRoot.snapshotRev += 1
             if (!cmpRoot.open) return
-            const valid = []
             const src = cmpRoot.assetIds || []
+            let nextCache = null
             for (let i = 0; i < src.length; ++i) {
                 const aid = String(src[i])
                 const m = LibraryController.assetById(aid)
-                if (m && m.id && String(m.id).length > 0) valid.push(aid)
+                if (m && m.id && String(m.id).length > 0) {
+                    if (!nextCache) nextCache = Object.assign({}, cmpRoot.metaCache)
+                    nextCache[aid] = m
+                }
+            }
+            if (nextCache) cmpRoot.metaCache = nextCache
+            cmpRoot.snapshotRev += 1
+        }
+        function onLibraryAboutToSwitch(): void {
+            if (cmpRoot.open) cmpRoot.close()
+        }
+    }
+
+    Connections {
+        target: OrganizeController
+        function onAssetsRemoved(removedIds: var, mode: string): void {
+            if (!cmpRoot.open || mode === "restore" || !removedIds || removedIds.length === 0) return
+            const src = cmpRoot.assetIds || []
+            const valid = []
+            for (let i = 0; i < src.length; ++i) {
+                const aid = String(src[i])
+                if (removedIds.indexOf(aid) < 0) valid.push(aid)
             }
             if (valid.length < 2) {
                 cmpRoot.close()
@@ -245,7 +287,7 @@ Item {
                     delegate: Rectangle {
                         id: pane
                         required property string modelData
-                        readonly property var meta: (cmpRoot.snapshotRev >= 0) ? LibraryController.assetById(pane.modelData) : ({})
+                        readonly property var meta: cmpRoot.resolveMeta(pane.modelData)
                         property real localZoom: 1.0
                         property real localPanX: 0.0
                         property real localPanY: 0.0

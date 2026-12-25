@@ -3,14 +3,25 @@
 use super::math::Cicp;
 use super::{HdrKind, HdrMetadata};
 
+/// ISO/IEC 23008-12 图像变换属性（严格保持 `ipma` 声明顺序，因旋转与镜像不可交换）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IsobmffTransform {
+    /// `irot` 逆时针旋转（1=90° CCW, 2=180°, 3=270° CCW）
+    RotateCcw(u8),
+    /// `imir` 镜像翻转（0=上下翻转，1=左右翻转）
+    Mirror(u8),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct IsobmffProbe {
     pub width: u32,
     pub height: u32,
-    /// `irot` 旋转角（0=0°, 1=90° CCW, 2=180°, 3=270° CCW）
+    /// 末次 `irot` 旋转角（0=0°, 1=90° CCW, 2=180°, 3=270° CCW，保留兼容字段）
     pub rotation_quarter_turns: u8,
-    /// `imir` 镜像轴（`Some(0)`=上下翻转，`Some(1)`=左右翻转）
+    /// 末次 `imir` 镜像轴（`Some(0)`=上下翻转，`Some(1)`=左右翻转，保留兼容字段）
     pub mirror_axis: Option<u8>,
+    /// 按 `ipma` 关联顺序记录的完整 `irot` / `imir` 变换序列
+    pub transforms: Vec<IsobmffTransform>,
     pub bit_depth: u8,
     pub cicp: Option<Cicp>,
     pub icc_profile: Option<Vec<u8>>,
@@ -20,11 +31,49 @@ pub struct IsobmffProbe {
 }
 
 impl IsobmffProbe {
+    /// 返回按 `ipma` 顺序待执行的变换列表（兼容手工构造仅填 `rotation_quarter_turns`/`mirror_axis` 的测试桩）。
+    pub fn ordered_transforms(&self) -> Vec<IsobmffTransform> {
+        if !self.transforms.is_empty() {
+            return self.transforms.clone();
+        }
+        let mut out = Vec::new();
+        let q = self.rotation_quarter_turns & 0x03;
+        if q != 0 {
+            out.push(IsobmffTransform::RotateCcw(q));
+        }
+        if let Some(axis) = self.mirror_axis {
+            out.push(IsobmffTransform::Mirror(axis & 0x01));
+        }
+        out
+    }
+
+    pub fn has_transforms(&self) -> bool {
+        !self.transforms.is_empty()
+            || (self.rotation_quarter_turns & 0x03) != 0
+            || self.mirror_axis.is_some()
+    }
+
+    pub fn swaps_dimensions(&self) -> bool {
+        if !self.transforms.is_empty() {
+            let mut swapped = false;
+            for &tr in &self.transforms {
+                if let IsobmffTransform::RotateCcw(q) = tr {
+                    if matches!(q & 0x03, 1 | 3) {
+                        swapped = !swapped;
+                    }
+                }
+            }
+            swapped
+        } else {
+            matches!(self.rotation_quarter_turns & 0x03, 1 | 3)
+        }
+    }
+
     pub fn effective_dimensions(&self) -> Option<(u32, u32)> {
         if self.width == 0 || self.height == 0 {
             return None;
         }
-        if matches!(self.rotation_quarter_turns, 1 | 3) {
+        if self.swaps_dimensions() {
             Some((self.height, self.width))
         } else {
             Some((self.width, self.height))
@@ -293,12 +342,18 @@ fn apply_property_box(box_type: &[u8; 4], body: &[u8], out: &mut IsobmffProbe, p
         }
         b"irot" => {
             if let Some(&b) = body.first() {
-                out.rotation_quarter_turns = b & 0x03;
+                let q = b & 0x03;
+                out.rotation_quarter_turns = q;
+                if q != 0 {
+                    out.transforms.push(IsobmffTransform::RotateCcw(q));
+                }
             }
         }
         b"imir" => {
             if let Some(&b) = body.first() {
-                out.mirror_axis = Some(b & 0x01);
+                let axis = b & 0x01;
+                out.mirror_axis = Some(axis);
+                out.transforms.push(IsobmffTransform::Mirror(axis));
             }
         }
         b"pixi" if body.len() >= 6 => {

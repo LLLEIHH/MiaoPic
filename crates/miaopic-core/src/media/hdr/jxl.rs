@@ -185,6 +185,28 @@ fn jxl_linear_scrgb_encoding() -> EnumColourEncoding {
     }
 }
 
+/// 根据 JXL `Render` 的颜色通道数与 `ExtraChannel` 列表精确解析真正的 Alpha 通道索引（规避误将 CMYK-K / Depth / Spot 读作 Alpha）。
+fn resolve_jxl_alpha_channel(
+    color_channels: usize,
+    mut extra_is_alpha: impl Iterator<Item = bool>,
+    total_channels: usize,
+) -> Option<usize> {
+    extra_is_alpha
+        .position(|is_alpha| is_alpha)
+        .map(|ec_idx| color_channels + ec_idx)
+        .filter(|&idx| idx < total_channels)
+}
+
+fn find_render_alpha_channel(render: &jxl_oxide::Render, total_channels: usize) -> Option<usize> {
+    let color_channels = render.color_channels().len();
+    let (extra_infos, _) = render.extra_channels();
+    resolve_jxl_alpha_channel(
+        color_channels,
+        extra_infos.iter().map(|ec| ec.is_alpha()),
+        total_channels,
+    )
+}
+
 /// 纯 Rust 解码 JXL 为线性 scRGB `RGBA16F`（支持 PQ/HLG/线性 HDR、广色域、深色深与 CMYK）；
 /// 普通 8-bit sRGB 返回 `Ok(None)` 走轻量路径避免重复解码。
 pub fn decode_jxl_hdr(bytes: &[u8]) -> MiaoResult<Option<HdrLinearImage>> {
@@ -235,7 +257,8 @@ fn decode_jxl_hdr_from_image(mut img: JxlImage) -> MiaoResult<Option<HdrLinearIm
     let fb = render.image_all_channels();
     let channels = fb.channels();
     let buf = fb.buf();
-    let is_gray = matches!(pix_fmt, PixelFormat::Gray | PixelFormat::Graya);
+    let color_channels = render.color_channels().len();
+    let is_gray = color_channels == 1 || matches!(pix_fmt, PixelFormat::Gray | PixelFormat::Graya);
     let min_channels = if is_gray { 1 } else { 3 };
     if channels < min_channels || buf.len() < pixel_count.saturating_mul(channels) {
         return Err(MiaoError::DecodeFailed(format!(
@@ -243,12 +266,7 @@ fn decode_jxl_hdr_from_image(mut img: JxlImage) -> MiaoResult<Option<HdrLinearIm
         )));
     }
 
-    let alpha_idx: Option<usize> = match pix_fmt {
-        PixelFormat::Graya => Some(1),
-        PixelFormat::Rgba => Some(3),
-        PixelFormat::Cmyka => Some(4),
-        _ => None,
-    };
+    let alpha_idx = find_render_alpha_channel(&render, channels);
 
     let mut rgba16f = vec![0u16; pixel_count * 4];
     if use_native_pq_hlg {
@@ -368,13 +386,15 @@ pub fn decode_jxl_srgb8_with_icc(
     let fb = render.image_all_channels();
     let channels = fb.channels();
     let buf = fb.buf();
-    if channels == 0 || buf.len() < pixel_count * channels {
+    let color_channels = render.color_channels().len();
+    let is_gray = color_channels == 1 || matches!(pix_fmt, PixelFormat::Gray | PixelFormat::Graya);
+    let min_channels = if is_gray { 1 } else { 3 };
+    if channels < min_channels || buf.len() < pixel_count.saturating_mul(channels) {
         return Err(MiaoError::DecodeFailed("JXL 像素缓冲长度不足".into()));
     }
 
-    let has_alpha = pix_fmt.has_alpha();
-    let is_gray = matches!(pix_fmt, PixelFormat::Gray | PixelFormat::Graya);
-    let alpha_idx = if is_gray { 1 } else { 3 };
+    let alpha_idx = find_render_alpha_channel(&render, channels);
+    let has_alpha = alpha_idx.is_some();
     let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
 
     let mut rgba = vec![0u8; pixel_count * 4];
@@ -392,7 +412,7 @@ pub fn decode_jxl_srgb8_with_icc(
                 dst[1] = to_u8(buf[s + 1]);
                 dst[2] = to_u8(buf[s + 2]);
             }
-            dst[3] = if has_alpha && alpha_idx < channels { to_u8(buf[s + alpha_idx]) } else { 255 };
+            dst[3] = alpha_idx.map_or(255, |idx| to_u8(buf[s + idx]));
         }
     });
     let decoded = DecodedImage::new_with_alpha(w, h, rgba, has_alpha)?;
@@ -418,5 +438,19 @@ mod tests {
             .expect("应能纯 Rust 解码 JXL");
         assert_eq!((img.width, img.height), (w, h));
         assert_eq!((w, h), dims);
+    }
+
+    #[test]
+    fn resolves_jxl_alpha_channel_skipping_non_alpha_extra_channels() {
+        // CMYKA: [Black, Alpha] -> Alpha 在索引 4（不可误将索引 3 的 Black K 当作 Alpha）
+        assert_eq!(resolve_jxl_alpha_channel(3, [false, true].into_iter(), 5), Some(4));
+        // CMYKA 反向 extra 顺序: [Alpha, Black] -> Alpha 在索引 3
+        assert_eq!(resolve_jxl_alpha_channel(3, [true, false].into_iter(), 5), Some(3));
+        // RGB + Depth + Spot（无 Alpha）-> None（默认完全不透明）
+        assert_eq!(resolve_jxl_alpha_channel(3, [false, false].into_iter(), 5), None);
+        // RGB + Depth + Alpha -> Alpha 在索引 4
+        assert_eq!(resolve_jxl_alpha_channel(3, [false, true].into_iter(), 5), Some(4));
+        // Gray + Depth + Alpha -> Alpha 在索引 2
+        assert_eq!(resolve_jxl_alpha_channel(1, [false, true].into_iter(), 3), Some(2));
     }
 }

@@ -115,7 +115,7 @@ QtObject {
         { id: "seqEscape",            group: "全局与导航", scope: "global",           defaultKey: "Escape",       key: seqEscape,            title: "关闭弹窗 / 退出灯箱 / 取消选择", desc: "系统保留，不可修改", editable: false },
 
         // 2. 画廊与素材管理
-        { id: "seqOpenLightbox",      group: "画廊与素材管理", scope: "gallery",          defaultKey: "Space",        key: seqOpenLightbox,      title: "打开 / 关闭大图预览", desc: "也支持双击卡片", editable: true },
+        { id: "seqOpenLightbox",      group: "画廊与素材管理", scope: "gallery|lightbox", defaultKey: "Space",        key: seqOpenLightbox,      title: "打开 / 关闭大图预览", desc: "也支持双击卡片", editable: true },
         { id: "seqSelectAll",         group: "画廊与素材管理", scope: "gallery|board",    defaultKey: "Ctrl+A",       key: seqSelectAll,         title: "全选", desc: "", editable: true },
         { id: "seqCopyBitmap",        group: "画廊与素材管理", scope: "global",           defaultKey: "Ctrl+C",       key: seqCopyBitmap,        title: "复制图片 / 白板项", desc: "", editable: true },
         { id: "seqPasteImport",       group: "画廊与素材管理", scope: "gallery|board",    defaultKey: "Ctrl+V",       key: seqPasteImport,       title: "粘贴图片 / 白板项", desc: "画廊粘贴导入，白板粘贴元素", editable: true },
@@ -125,10 +125,10 @@ QtObject {
         { id: "seqSystemTrash",       group: "画廊与素材管理", scope: "gallery",          defaultKey: "Shift+Delete", key: seqSystemTrash,       title: "移入系统回收站", desc: "将原文件移入系统回收站", editable: true },
         { id: "seqRate0",             group: "画廊与素材管理", scope: "gallery|lightbox", defaultKey: "0",            key: seqRate0,             title: "清除评分 / 灯箱适应窗口", desc: "", editable: true },
         { id: "seqRate1",             group: "画廊与素材管理", scope: "gallery|lightbox", defaultKey: "1",            key: seqRate1,             title: "评为 1 星 / 灯箱 100%", desc: "", editable: true },
-        { id: "seqRate2",             group: "画廊与素材管理", scope: "gallery",          defaultKey: "2",            key: seqRate2,             title: "评为 2 星", desc: "再按一次清除评分", editable: true },
-        { id: "seqRate3",             group: "画廊与素材管理", scope: "gallery",          defaultKey: "3",            key: seqRate3,             title: "评为 3 星", desc: "再按一次清除评分", editable: true },
-        { id: "seqRate4",             group: "画廊与素材管理", scope: "gallery",          defaultKey: "4",            key: seqRate4,             title: "评为 4 星", desc: "再按一次清除评分", editable: true },
-        { id: "seqRate5",             group: "画廊与素材管理", scope: "gallery",          defaultKey: "5",            key: seqRate5,             title: "评为 5 星", desc: "再按一次清除评分", editable: true },
+        { id: "seqRate2",             group: "画廊与素材管理", scope: "gallery|lightbox", defaultKey: "2",            key: seqRate2,             title: "评为 2 星", desc: "再按一次清除评分", editable: true },
+        { id: "seqRate3",             group: "画廊与素材管理", scope: "gallery|lightbox", defaultKey: "3",            key: seqRate3,             title: "评为 3 星", desc: "再按一次清除评分", editable: true },
+        { id: "seqRate4",             group: "画廊与素材管理", scope: "gallery|lightbox", defaultKey: "4",            key: seqRate4,             title: "评为 4 星", desc: "再按一次清除评分", editable: true },
+        { id: "seqRate5",             group: "画廊与素材管理", scope: "gallery|lightbox", defaultKey: "5",            key: seqRate5,             title: "评为 5 星", desc: "再按一次清除评分", editable: true },
 
         // 3. 全屏灯箱预览
         { id: "seqLightboxPrev",       group: "全屏灯箱预览", scope: "lightbox", defaultKey: "Left",         key: seqLightboxPrev,       title: "上一张", desc: "", editable: true },

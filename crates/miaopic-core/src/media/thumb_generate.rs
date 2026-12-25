@@ -362,7 +362,11 @@ pub(crate) fn generate_bucket_thumb_core(
                 pre.width, pre.height
             )));
         }
-        Some(super::mem_budget::global_transcode_budget().acquire(pre.estimated_decode_bytes))
+        Some(super::mem_budget::global_thumb_fg_budget().acquire_cancellable(
+            pre.estimated_decode_bytes,
+            Some(cancel),
+            "缩略图解码任务已取消",
+        )?)
     } else {
         None
     };
@@ -657,7 +661,7 @@ pub(crate) fn generate_lod_pixels(
                 let est = super::mem_budget::precheck_image_header_64k(source)
                     .map(|p| p.estimated_decode_bytes)
                     .unwrap_or(32 * 1024 * 1024);
-                let _permit = super::mem_budget::global_transcode_budget().acquire_cancellable(
+                let _permit = super::mem_budget::global_thumb_fg_budget().acquire_cancellable(
                     est,
                     Some(cancel),
                     "缩略图解码任务已取消",
@@ -680,7 +684,7 @@ pub(crate) fn generate_lod_pixels(
             let est = super::mem_budget::precheck_image_header_64k(source)
                 .map(|p| p.estimated_decode_bytes)
                 .unwrap_or(32 * 1024 * 1024);
-            let _permit = super::mem_budget::global_transcode_budget().acquire_cancellable(
+            let _permit = super::mem_budget::global_thumb_fg_budget().acquire_cancellable(
                 est,
                 Some(cancel),
                 "缩略图解码任务已取消",

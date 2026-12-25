@@ -98,7 +98,11 @@ fn dispatch_decode<C>(
     // 防「未开启最大兼容性」白图误入缓存：当 ID 1057 明确标记无真实合成图且存在图层时，
     // 8-bit RGB PSD 尝试用 psd crate 合层，其余（PSB/CMYK/16-bit）直接拦截返回可操作错误。
     if meta.is_unmerged_placeholder() {
-        if !meta.is_psb && meta.mode == PsdMode::Rgb && meta.depth == 8 {
+        if !meta.is_psb
+            && meta.mode == PsdMode::Rgb
+            && meta.depth == 8
+            && crate::media::decode::validate_decode_dims(meta.width, meta.height, "PSD").is_ok()
+        {
             if let Ok(composited) = fallback(ctx) {
                 if !is_blank_white_or_transparent(&composited.image.rgba) {
                     return Ok(composited);
@@ -150,6 +154,24 @@ fn read_all_for_crate_fallback<R: Read + Seek>(reader: &mut R) -> MiaoResult<Vec
 }
 
 fn decode_with_crate(bytes: &[u8], meta: &PsdMeta) -> MiaoResult<PsdDecoded> {
+    // 第三方 `psd = "0.3"` crate 内部无尺寸/内存护栏：进入前强制执行统一维度校验与内存预算门禁
+    let pixels = crate::media::decode::validate_decode_dims(meta.width, meta.height, "PSD")?;
+    let rgba_bytes = pixels
+        .checked_mul(4)
+        .ok_or_else(|| MiaoError::DecodeFailed("PSD 像素缓冲大小溢出".into()))?;
+    if rgba_bytes > MAX_PLANE_BYTES || rgba_bytes > crate::media::decode::MAX_DECODE_ALLOC_BYTES {
+        return Err(MiaoError::UnsupportedFormat(format!(
+            "PSD 像素缓冲大小 {rgba_bytes} 超过安全上限"
+        )));
+    }
+    let est_bytes = rgba_bytes
+        .saturating_mul(2)
+        .min(crate::media::decode::MAX_DECODE_ALLOC_BYTES);
+    let _budget = crate::media::mem_budget::active_decode_budget(
+        crate::media::mem_budget::BudgetPool::Preview,
+    )
+    .acquire(est_bytes);
+
     let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let psd = psd::Psd::from_bytes(bytes)
             .map_err(|e| MiaoError::DecodeFailed(format!("PSD 解析失败: {e:?}")))?;
