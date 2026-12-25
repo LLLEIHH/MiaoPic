@@ -33,36 +33,36 @@ ColumnLayout {
     readonly property var slotDefinitions: [
         {
             key: "vlm",
-            title: "看图与打标",
-            hint: "自动打标、生成画面描述、AI 侧边栏带图提问",
+            title: "看图",
+            hint: "打标、描述、带图提问",
             comfyOnly: false,
-            modelPlaceholder: "如：gemini-helium / gpt-5.6-luna / qwen3-vl:8b"
+            modelPlaceholder: "gemini-helium / gpt-5.6-luna"
         },
         {
             key: "llm",
-            title: "文字对话",
-            hint: "AI 侧边栏聊天、自然语言筛选与批量整理指令",
+            title: "对话",
+            hint: "侧边栏对话与整理指令",
             comfyOnly: false,
-            modelPlaceholder: "如：gpt-5.6-luna / gemini-helium / deepseek-chat"
+            modelPlaceholder: "gpt-5.6-luna / gemini-helium"
         },
         {
             key: "embedding",
-            title: "云端以文搜图",
-            hint: "云端文本向量化（需填向量模型，本地免费搜图见「本地离线 AI」）",
+            title: "云端搜图",
+            hint: "需向量模型（如 text-embedding-3-small）",
             comfyOnly: false,
-            modelPlaceholder: "如：text-embedding-3-small / gemini-embedding-001"
+            modelPlaceholder: "text-embedding-3-small / gemini-embedding-001"
         },
         {
             key: "imageGen",
             title: "云端生图",
-            hint: "AI 文生图与参考图重绘",
+            hint: "文生图与参考图重绘",
             comfyOnly: false,
-            modelPlaceholder: "如：gemini-3.1-flash-image"
+            modelPlaceholder: "gemini-3.1-flash-image"
         },
         {
             key: "comfyui",
-            title: "ComfyUI 工作流",
-            hint: "调用本机或局域网 ComfyUI 节点工作流生图、抠图与修图",
+            title: "ComfyUI",
+            hint: "本机工作流生图与修图",
             comfyOnly: true,
             modelPlaceholder: ""
         }
@@ -90,28 +90,9 @@ ColumnLayout {
     }
 
     function protocolLabel(proto: string): string {
-        if (proto === "gemini") return "Gemini 原生协议"
-        if (proto === "comfyui") return "ComfyUI 接口"
-        return "OpenAI 兼容协议"
-    }
-
-    function providerGuideText(): string {
-        if (aiTab.selectedProviderId === "ollama-local") {
-            return "连接本机 Ollama 服务（无需 API Key），请先拉取视觉或对话模型，例如 qwen3-vl:8b。"
-        }
-        if (aiTab.selectedProviderId === "gemini-native") {
-            return "连接 Google Gemini 原生接口，支持看图、对话、向量与生图，在 Google AI Studio 获取 API Key。"
-        }
-        if (aiTab.protoValue === "comfyui") {
-            return "连接本机或局域网 ComfyUI 服务，无需填写模型名称或 API Key，生图任务通过下方「ComfyUI 工作流模板」驱动。"
-        }
-        if (aiTab.selectedProviderId === "openai-compatible") {
-            return "兼容 OpenAI、DeepSeek、智谱、硅基流动、OneAPI 等标准 /v1 接口，修改接口地址与模型名即可接入。"
-        }
-        if (aiTab.protoValue === "gemini") {
-            return "自定义 Gemini 协议接口，可用于兼容反代地址或多账号独立配置。"
-        }
-        return "自定义 OpenAI 兼容接口，可用于中转站、LM Studio、vLLM 或其他自建大模型服务。"
+        if (proto === "gemini") return "Gemini"
+        if (proto === "comfyui") return "ComfyUI"
+        return "OpenAI 兼容"
     }
 
     function urlPlaceholderForCurrent(): string {
@@ -122,9 +103,9 @@ ColumnLayout {
     }
 
     function modelPlaceholderForCurrent(): string {
-        if (aiTab.selectedProviderId === "ollama-local") return "如：qwen3-vl:8b / gemma4:e4b"
-        if (aiTab.protoValue === "gemini") return "如：gemini-helium / gemini-4-neon"
-        return "如：gpt-5.6-luna / gpt-5.6-terra / deepseek-chat"
+        if (aiTab.selectedProviderId === "ollama-local") return "qwen3-vl:8b / gemma4:e4b"
+        if (aiTab.protoValue === "gemini") return "gemini-helium / gemini-4-neon"
+        return "gpt-5.6-luna / gpt-5.6-terra"
     }
 
     function defaultEndpointForProtocol(proto: string): var {
@@ -254,31 +235,13 @@ ColumnLayout {
         Layout.fillWidth: true
         spacing: 0
 
-        // 顶部功能定位说明条
-        Rectangle {
-            Layout.fillWidth: true
-            Layout.bottomMargin: 6
-            implicitHeight: apiGuideLbl.implicitHeight + 20
-            radius: Theme.radiusSm
-            color: Theme.bgSurfaceSubtle
-
-            MText {
-                id: apiGuideLbl
-                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 12; rightMargin: 12 }
-                text: "配置在线或本机大模型（OpenAI 兼容、Ollama、Gemini、ComfyUI），并按用途分配给看图、对话、搜图或生图。API Key 使用 Windows DPAPI 本机加密保存。"
-                color: Theme.textSecondary
-                fontSize: Theme.fontSizeXs
-                wrap: true
-            }
-        }
-
         // 1. 服务商选择与详情编辑
         MSettingsRow {
             title: "模型服务商"
-            description: "选择预设服务商填写参数，或添加自定义兼容接口（绿点表示已保存 API Key）"
+            description: "密钥本机加密保存 · 绿点表示已存密钥"
 
             MButton {
-                text: "+ 添加服务商"
+                text: "+ 添加"
                 variant: "ghost"
                 compact: true
                 pill: true
@@ -376,7 +339,7 @@ ColumnLayout {
                             spacing: 6
 
                             MPill {
-                                label: aiTab.isBuiltinProvider ? "内置预设" : "自定义服务"
+                                label: aiTab.isBuiltinProvider ? "内置" : "自定义"
                                 active: false
                             }
                             MPill {
@@ -385,21 +348,22 @@ ColumnLayout {
                             }
                             MPill {
                                 visible: Boolean(aiTab.currentProvider() && aiTab.currentProvider().hasApiKey)
-                                label: "已保存 API Key"
+                                label: "已存密钥"
                                 dotColor: Theme.statusOk
                                 active: false
                             }
                             MPill {
                                 visible: aiTab.isOllamaProvider || aiTab.isComfyProvider
-                                label: "本机免密钥"
+                                label: "免密钥"
                                 active: false
                             }
                             Item { Layout.fillWidth: true }
                         }
 
                         MText {
+                            visible: aiTab.isComfyProvider
                             Layout.fillWidth: true
-                            text: aiTab.providerGuideText()
+                            text: "通过下方工作流运行，无需填写模型与 API Key"
                             color: Theme.textMuted
                             fontSize: Theme.fontSizeXs
                             wrap: true
@@ -409,15 +373,15 @@ ColumnLayout {
                             Layout.fillWidth: true
                             spacing: 8
                             MText {
-                                text: "显示名称"
-                                Layout.preferredWidth: 68
+                                text: "名称"
+                                Layout.preferredWidth: 56
                                 color: Theme.textMuted
                                 fontSize: Theme.fontSizeXs
                             }
                             MTextField {
                                 id: nameInput
                                 Layout.fillWidth: true
-                                placeholder: "如：DeepSeek / Ollama / Gemini"
+                                placeholder: "DeepSeek / Ollama / Gemini"
                             }
                         }
 
@@ -426,8 +390,8 @@ ColumnLayout {
                             Layout.fillWidth: true
                             spacing: 8
                             MText {
-                                text: "接口协议"
-                                Layout.preferredWidth: 68
+                                text: "协议"
+                                Layout.preferredWidth: 56
                                 color: Theme.textMuted
                                 fontSize: Theme.fontSizeXs
                             }
@@ -447,8 +411,8 @@ ColumnLayout {
                             Layout.fillWidth: true
                             spacing: 8
                             MText {
-                                text: "接口地址"
-                                Layout.preferredWidth: 68
+                                text: "地址"
+                                Layout.preferredWidth: 56
                                 color: Theme.textMuted
                                 fontSize: Theme.fontSizeXs
                             }
@@ -465,8 +429,8 @@ ColumnLayout {
                             Layout.fillWidth: true
                             spacing: 8
                             MText {
-                                text: "默认模型"
-                                Layout.preferredWidth: 68
+                                text: "模型"
+                                Layout.preferredWidth: 56
                                 color: Theme.textMuted
                                 fontSize: Theme.fontSizeXs
                             }
@@ -484,7 +448,7 @@ ColumnLayout {
                             spacing: 8
                             MText {
                                 text: "API Key"
-                                Layout.preferredWidth: 68
+                                Layout.preferredWidth: 56
                                 color: Theme.textMuted
                                 fontSize: Theme.fontSizeXs
                             }
@@ -493,12 +457,12 @@ ColumnLayout {
                                 Layout.fillWidth: true
                                 secret: true
                                 placeholder: (aiTab.currentProvider() && aiTab.currentProvider().hasApiKey)
-                                    ? "已加密保存（留空则保持不变）"
-                                    : (aiTab.isOllamaProvider ? "本机 Ollama 可留空" : "输入 API Key（本机 DPAPI 加密存储）")
+                                    ? "已保存（留空不变）"
+                                    : (aiTab.isOllamaProvider ? "本地可留空" : "输入 API Key")
                             }
                             MButton {
                                 visible: Boolean(aiTab.currentProvider() && aiTab.currentProvider().hasApiKey)
-                                text: "清除密钥"
+                                text: "清除"
                                 variant: "ghost"
                                 compact: true
                                 onClicked: AiMcpController.clearProviderApiKey(aiTab.selectedProviderId)
@@ -526,7 +490,7 @@ ColumnLayout {
                                 }
                             }
                             MButton {
-                                text: "保存配置"
+                                text: "保存"
                                 variant: "primary"
                                 compact: true
                                 enabled: aiTab.selectedProviderId.length > 0
@@ -582,8 +546,7 @@ ColumnLayout {
 
         // 2. 功能模型分配（结构化 5 行槽位对照表 + 支持单独改模型与清空）
         MSettingsRow {
-            title: "功能模型分配"
-            description: "为各项 AI 能力指定默认服务商与模型；点击「设为当前」可快速应用上方选中的服务商"
+            title: "功能分配"
 
             footer: [
                 Rectangle {
@@ -762,14 +725,14 @@ ColumnLayout {
 
         // 3. 云端语义搜图索引
         MSettingsRow {
-            title: "云端以文搜图索引"
+            title: "云端以文搜图"
             description: {
                 const base = "已索引 " + Number(AiMcpController.semanticStats.indexedAssets || 0)
                     + " / " + Number(AiMcpController.semanticStats.totalAssets || 0)
-                    + " 项 · 在搜索栏输入「?画面描述」即可语义搜图"
+                    + " 项 · 搜索栏输入「?描述」"
                 return aiTab.slotBinding("embedding")
                     ? base
-                    : (base + "（需先在上方配置「云端以文搜图」模型，或改用「本地离线 AI」免费搜图）")
+                    : (base + "（需先配置「云端搜图」）")
             }
 
             RowLayout {
@@ -793,14 +756,13 @@ ColumnLayout {
         // 4. ComfyUI 工作流模板（可折叠收纳）
         MSettingsRow {
             showDivider: false
-            title: "ComfyUI 工作流模板"
-            description: "已加载 " + AiMcpController.comfyTemplates.length
-                + " 个模板 · 在 ComfyUI 设置开启 Dev Mode 后，用「Save (API Format)」导出 JSON 粘贴导入"
+            title: "ComfyUI 工作流"
+            description: "已加载 " + AiMcpController.comfyTemplates.length + " 个 · 导入 API 格式 JSON"
 
             RowLayout {
                 spacing: 6
                 MButton {
-                    text: aiTab.comfyImportExpanded ? "取消导入" : "+ 导入"
+                    text: aiTab.comfyImportExpanded ? "取消" : "+ 导入"
                     variant: "ghost"
                     compact: true
                     onClicked: {
@@ -809,7 +771,7 @@ ColumnLayout {
                     }
                 }
                 MButton {
-                    text: aiTab.comfySectionExpanded ? "收起列表" : "管理模板"
+                    text: aiTab.comfySectionExpanded ? "收起" : "管理"
                     variant: "default"
                     compact: true
                     onClicked: aiTab.comfySectionExpanded = !aiTab.comfySectionExpanded
@@ -839,19 +801,19 @@ ColumnLayout {
                             MTextField {
                                 id: comfyTplName
                                 Layout.fillWidth: true
-                                placeholder: "模板名称（如：Flux 重绘 / 一键抠图 / 高清放大）"
+                                placeholder: "工作流名称"
                             }
                             MTextField {
                                 id: comfyTplJson
                                 Layout.fillWidth: true
                                 monospace: true
-                                placeholder: "粘贴从 ComfyUI 导出的 API JSON 内容..."
+                                placeholder: "粘贴 API JSON..."
                             }
                             RowLayout {
                                 Layout.fillWidth: true
                                 Item { Layout.fillWidth: true }
                                 MButton {
-                                    text: "保存模板"
+                                    text: "保存"
                                     variant: "primary"
                                     compact: true
                                     enabled: comfyTplJson.text.trim().length > 0
@@ -873,7 +835,7 @@ ColumnLayout {
 
                         MText {
                             visible: AiMcpController.comfyTemplates.length === 0
-                            text: "暂无 ComfyUI 工作流模板"
+                            text: "暂无模板"
                             color: Theme.textMuted
                             fontSize: Theme.fontSizeXs
                         }
@@ -934,27 +896,10 @@ ColumnLayout {
         Layout.fillWidth: true
         spacing: 0
 
-        Rectangle {
-            Layout.fillWidth: true
-            Layout.bottomMargin: 6
-            implicitHeight: toolsGuideLbl.implicitHeight + 20
-            radius: Theme.radiusSm
-            color: Theme.bgSurfaceSubtle
-
-            MText {
-                id: toolsGuideLbl
-                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 12; rightMargin: 12 }
-                text: "设置 AI 批量整理素材时的安全护栏，并快速打开常用的 AI 辅助整理工作台（外部 MCP 客户端权限请前往左侧「MCP 服务」配置）。"
-                color: Theme.textSecondary
-                fontSize: Theme.fontSizeXs
-                wrap: true
-            }
-        }
-
         // 1. 批量修改前确认阈值
         MSettingsRow {
             title: "批量修改前确认"
-            description: "AI 单次修改标签、评分或目录超过该数量时，先弹窗确认后再执行"
+            description: "AI 单次修改超阈值时弹窗确认"
 
             MOptionChipsRow {
                 model: [
@@ -970,12 +915,12 @@ ColumnLayout {
 
         // 2. 受控词表（新标签审核）
         MSettingsRow {
-            title: "AI 新标签先审核再入库"
+            title: "新标签先审核"
             description: !LibraryController.libraryOpen
-                ? "请先打开素材库以设置当前库的标签审核策略"
+                ? "请先打开素材库"
                 : (!AiMcpController.allowAiFreeTags
-                    ? "已开启（推荐）：AI 识别出的新标签先进入下方「AI 建议标签审核」，不会直接污染标签库"
-                    : "已关闭：AI 可直接在当前素材库自由创建新标签")
+                    ? "AI 新标签先入待审池，不直接入库"
+                    : "允许 AI 直接创建新标签")
 
             MToggleSwitch {
                 enabled: LibraryController.libraryOpen && !LibraryController.readOnly
@@ -987,10 +932,8 @@ ColumnLayout {
         // 3. 常用 AI 辅助整理工具入口
         MSettingsRow {
             showDivider: false
-            title: "AI 辅助整理工具"
-            description: LibraryController.libraryOpen
-                ? "以下工具作用于当前打开的素材库，平时也可按 Ctrl+K 从命令面板快速呼出"
-                : "请先打开一个素材库后再使用以下整理工具"
+            title: "AI 整理工具"
+            description: LibraryController.libraryOpen ? "也可按 Ctrl+K 快速打开" : "请先打开素材库"
 
             footer: [
                 Rectangle {
@@ -1006,7 +949,7 @@ ColumnLayout {
                         anchors { left: parent.left; right: parent.right; top: parent.top; margins: 6 }
                         spacing: 0
 
-                        // 工具 1：AI 建议标签审核
+                        // 工具 1：AI 建议标签
                         RowLayout {
                             Layout.fillWidth: true
                             Layout.margins: 10
@@ -1018,20 +961,20 @@ ColumnLayout {
                                 RowLayout {
                                     spacing: 6
                                     MText {
-                                        text: "AI 建议标签审核"
+                                        text: "AI 建议标签"
                                         color: Theme.textPrimary
                                         fontSize: Theme.fontSizeXs
                                         fontWeight: Theme.weightEmphasis
                                     }
                                     MPill {
                                         visible: AiMcpController.suggestedTagCount > 0
-                                        label: AiMcpController.suggestedTagCount + " 项待审"
+                                        label: AiMcpController.suggestedTagCount + " 项"
                                         active: true
                                     }
                                 }
                                 MText {
                                     Layout.fillWidth: true
-                                    text: "审核 AI 推荐的新标签，支持采纳入库、合并映射到已有标签或忽略"
+                                    text: "审核、合并或忽略 AI 推荐的新标签"
                                     color: Theme.textMuted
                                     fontSize: Theme.fontSizeXs
                                     wrap: true
@@ -1066,7 +1009,7 @@ ColumnLayout {
                                 }
                                 MText {
                                     Layout.fillWidth: true
-                                    text: "扫描连拍或 AI 抽卡的相似图变体，对比清晰度并快速叠放精选（不删原文件）"
+                                    text: "聚类相似图，对比清晰度叠放"
                                     color: Theme.textMuted
                                     fontSize: Theme.fontSizeXs
                                     wrap: true
@@ -1101,7 +1044,7 @@ ColumnLayout {
                                 }
                                 MText {
                                     Layout.fillWidth: true
-                                    text: "将风格或角色参考图与提示词打包管理，支持导出拼图或直接发往 ComfyUI"
+                                    text: "打包参考图与提示词，发往 ComfyUI"
                                     color: Theme.textMuted
                                     fontSize: Theme.fontSizeXs
                                     wrap: true
@@ -1136,7 +1079,7 @@ ColumnLayout {
                                 }
                                 MText {
                                     Layout.fillWidth: true
-                                    text: "监听 ComfyUI / A1111 等生图软件的输出目录，新图自动收录并解析生成参数"
+                                    text: "监听生图输出目录自动收录"
                                     color: Theme.textMuted
                                     fontSize: Theme.fontSizeXs
                                     wrap: true

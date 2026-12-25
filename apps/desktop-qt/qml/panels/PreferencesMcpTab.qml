@@ -20,25 +20,25 @@ ColumnLayout {
             key: "read",
             fallback: true,
             title: "查询与看图",
-            desc: "允许搜索素材、查看标签与目录结构，以及读取图片内容"
+            desc: "搜索素材、标签、目录与图片"
         },
         {
             key: "organize",
             fallback: true,
             title: "整理标签与文件夹",
-            desc: "允许新增或修改标签、评分、移动素材归属与新建文件夹"
+            desc: "改标签、评分、移动与建目录"
         },
         {
             key: "board",
             fallback: true,
             title: "编辑白板",
-            desc: "允许在灵感白板中添加、排列、分组或更新参考图节点"
+            desc: "添加、排列与修改白板节点"
         },
         {
             key: "generateExport",
             fallback: false,
-            title: "生图与导出（高敏）",
-            desc: "允许触发 ComfyUI / 云端生图或导出文件，执行前强制二次确认"
+            title: "生图与导出",
+            desc: "调用生图或导出（需确认）"
         }
     ]
 
@@ -103,29 +103,12 @@ ColumnLayout {
         Layout.fillWidth: true
         spacing: 0
 
-        Rectangle {
-            Layout.fillWidth: true
-            Layout.bottomMargin: 6
-            implicitHeight: srvGuideLbl.implicitHeight + 20
-            radius: Theme.radiusSm
-            color: Theme.bgSurfaceSubtle
-
-            MText {
-                id: srvGuideLbl
-                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 12; rightMargin: 12 }
-                text: "将 MiaoPic 作为本机服务开放给外部 AI 工具（如 Cursor、Claude Desktop）与浏览器采集插件。仅监听本机 127.0.0.1，不对外网暴露。"
-                color: Theme.textSecondary
-                fontSize: Theme.fontSizeXs
-                wrap: true
-            }
-        }
-
         // 1. 本机服务总开关
         MSettingsRow {
-            title: "本机 MCP 与采集服务"
+            title: "本机服务"
             description: AiMcpController.mcpRunning
-                ? ("运行中 · 端口 " + AiMcpController.mcpPort + "（同时供外部 AI 工具与浏览器采集插件连接）")
-                : "已停止 · 开启后外部 AI（HTTP 模式）与浏览器采集插件方可连接"
+                ? ("127.0.0.1:" + AiMcpController.mcpPort + " · 仅本机可连")
+                : "已停止 · 仅本机 127.0.0.1"
 
             RowLayout {
                 spacing: 8
@@ -156,7 +139,7 @@ ColumnLayout {
                         spacing: 8
                         MText {
                             Layout.fillWidth: true
-                            text: "启动 MiaoPic 时自动开启本机服务"
+                            text: "启动时自动开启"
                             color: Theme.textBody
                             fontSize: Theme.fontSizeXs
                         }
@@ -176,8 +159,8 @@ ColumnLayout {
 
         // 2. 外部 AI 客户端一键接入（双卡对比 HTTP vs Stdio）
         MSettingsRow {
-            title: "接入外部 AI 工具（让外部 AI 读写本库）"
-            description: "根据你使用的 AI 客户端支持的协议，复制对应 JSON 粘贴至其 MCP 配置文件即可"
+            title: "外部 AI 接入"
+            description: "复制 JSON 粘贴到外部 AI 客户端配置"
 
             footer: [
                 ColumnLayout {
@@ -220,7 +203,7 @@ ColumnLayout {
 
                                 MText {
                                     Layout.fillWidth: true
-                                    text: "适合 Cursor、Windsurf、Antigravity 等支持 Streamable HTTP 的工具，可实时联动当前选中项与白板（需开启上方本机服务）。"
+                                    text: "Cursor / Windsurf / Antigravity，需开启本机服务"
                                     color: Theme.textMuted
                                     fontSize: Theme.fontSizeXs
                                     wrap: true
@@ -259,7 +242,7 @@ ColumnLayout {
                                     Layout.fillWidth: true
                                     spacing: 6
                                     MText {
-                                        text: "Stdio 桥接模式"
+                                        text: "Stdio 桥接"
                                         color: Theme.textPrimary
                                         fontSize: Theme.fontSizeXs
                                         fontWeight: Theme.weightEmphasis
@@ -270,7 +253,7 @@ ColumnLayout {
 
                                 MText {
                                     Layout.fillWidth: true
-                                    text: "适合 Claude Desktop 等仅支持本地命令行的客户端，由客户端自动启动本机桥接程序读写当前素材库。"
+                                    text: "Claude Desktop 等命令行客户端，自动拉起"
                                     color: Theme.textMuted
                                     fontSize: Theme.fontSizeXs
                                     wrap: true
@@ -306,14 +289,14 @@ ColumnLayout {
                                 spacing: 6
                                 MText {
                                     Layout.fillWidth: true
-                                    text: "HTTP 端点：" + AiMcpController.mcpEndpoint
+                                    text: "地址：" + AiMcpController.mcpEndpoint
                                     fontFamily: Theme.fontMono
                                     fontSize: Theme.fontSizeXs
                                     color: Theme.textSecondary
                                     elideRight: true
                                 }
                                 MButton {
-                                    text: mcpTab.showMcpDetails ? "收起详情" : "路径与密钥"
+                                    text: mcpTab.showMcpDetails ? "收起" : "详情"
                                     variant: "ghost"
                                     compact: true
                                     onClicked: mcpTab.showMcpDetails = !mcpTab.showMcpDetails
@@ -327,7 +310,7 @@ ColumnLayout {
 
                                 MText {
                                     Layout.fillWidth: true
-                                    text: "桥接程序：" + AiMcpController.mcpBridgePath
+                                    text: "桥接：" + AiMcpController.mcpBridgePath
                                     fontFamily: Theme.fontMono
                                     fontSize: Theme.fontSizeXs
                                     color: Theme.textMuted
@@ -339,13 +322,13 @@ ColumnLayout {
                                     spacing: 8
                                     MText {
                                         Layout.fillWidth: true
-                                        text: "若怀疑访问令牌泄露，可重置 MCP 密钥（重置后需重新复制配置到外部客户端）"
+                                        text: "重置后需重新复制配置"
                                         color: Theme.textMuted
                                         fontSize: Theme.fontSizeXs
                                         wrap: true
                                     }
                                     MButton {
-                                        text: "重置 MCP 密钥"
+                                        text: "重置密钥"
                                         variant: "danger"
                                         compact: true
                                         onClicked: AiMcpController.rotateMcpToken()
@@ -362,7 +345,7 @@ ColumnLayout {
         MSettingsRow {
             showDivider: false
             title: "浏览器采集插件"
-            description: "配合 Chrome / Edge / Firefox 插件，支持网页拖拽采集、高清截图与批量入库（使用独立采集密钥，与 MCP 权限隔离）"
+            description: "支持 Chrome / Edge / Firefox 拖拽与截图采集"
 
             RowLayout {
                 spacing: 6
@@ -389,7 +372,7 @@ ColumnLayout {
                     MText {
                         visible: !AiMcpController.mcpRunning
                         Layout.fillWidth: true
-                        text: "提示：当前「本机 MCP 与采集服务」未开启，请先在上方打开后再连接浏览器采集插件。"
+                        text: "需先开启上方「本机服务」"
                         color: Theme.statusBusy
                         fontSize: Theme.fontSizeXs
                         wrap: true
@@ -465,29 +448,12 @@ ColumnLayout {
         Layout.fillWidth: true
         spacing: 0
 
-        Rectangle {
-            Layout.fillWidth: true
-            Layout.bottomMargin: 6
-            implicitHeight: secGuideLbl.implicitHeight + 20
-            radius: Theme.radiusSm
-            color: Theme.bgSurfaceSubtle
-
-            MText {
-                id: secGuideLbl
-                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 12; rightMargin: 12 }
-                text: "精细控制外部 AI 通过 MCP 访问素材库时的权限与审核流程。只读素材库自动禁止任何写入，且所有操作默认绝不删除硬盘原文件。"
-                color: Theme.textSecondary
-                fontSize: Theme.fontSizeXs
-                wrap: true
-            }
-        }
-
         // 1. 外部 AI 修改确认方式 + 待审提案快捷入口
         MSettingsRow {
-            title: "外部 AI 修改确认方式"
+            title: "修改确认方式"
             description: AiMcpController.mcpApprovalMode === "trust"
-                ? "自动保存：小批量修改直接写入素材库，随时可在下方「操作历史」一键撤销"
-                : "先预览再保存（推荐）：外部 AI 修改标签、评分或目录前先生成变更提案，由你预览确认后再写入"
+                ? "小批量直接写入，可随时撤销"
+                : "修改前先预览确认（推荐）"
 
             MOptionChipsRow {
                 model: [
@@ -521,10 +487,10 @@ ColumnLayout {
                         MText {
                             Layout.fillWidth: true
                             text: !LibraryController.libraryOpen
-                                ? "打开素材库后可查看外部 AI 的待确认修改提案"
+                                ? "请先打开素材库"
                                 : (AiMcpController.pendingProposalCount > 0
-                                    ? ("当前有 " + AiMcpController.pendingProposalCount + " 项外部 AI 修改等待你预览确认")
-                                    : "当前没有待确认的修改提案")
+                                    ? ("有 " + AiMcpController.pendingProposalCount + " 项待确认修改")
+                                    : "暂无待确认修改")
                             color: AiMcpController.pendingProposalCount > 0 ? Theme.textPrimary : Theme.textSecondary
                             fontSize: Theme.fontSizeXs
                             elideRight: true
@@ -532,7 +498,7 @@ ColumnLayout {
                         MButton {
                             text: AiMcpController.pendingProposalCount > 0
                                 ? ("预览确认 (" + AiMcpController.pendingProposalCount + ")")
-                                : "查看提案"
+                                : "查看"
                             variant: AiMcpController.pendingProposalCount > 0 ? "primary" : "default"
                             compact: true
                             pill: true
@@ -546,8 +512,8 @@ ColumnLayout {
 
         // 2. 分级权限开关（每项配清晰说明）
         MSettingsRow {
-            title: "MCP 分级权限"
-            description: "限制外部 AI 工具可调用的接口范围；关闭后对应工具会立即被拒绝"
+            title: "MCP 权限"
+            description: "只读库禁止写入 · 默认不删原文件"
 
             footer: [
                 Rectangle {
@@ -627,8 +593,8 @@ ColumnLayout {
         // 3. AI / MCP 批次操作历史与一键撤销
         MSettingsRow {
             showDivider: false
-            title: "操作历史与一键撤销"
-            description: "记录内置 AI 与外部 MCP 客户端对当前素材库的批量变更，支持按批次撤销"
+            title: "操作记录"
+            description: "支持按批次一键撤销"
 
             MButton {
                 text: "刷新"
@@ -652,7 +618,7 @@ ColumnLayout {
 
                         MText {
                             anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 12; rightMargin: 12 }
-                            text: LibraryController.libraryOpen ? "当前素材库暂无 AI / MCP 操作记录" : "请先打开素材库以查看操作记录"
+                            text: LibraryController.libraryOpen ? "暂无记录" : "请先打开素材库"
                             color: Theme.textMuted
                             fontSize: Theme.fontSizeXs
                         }
@@ -719,30 +685,13 @@ ColumnLayout {
         Layout.fillWidth: true
         spacing: 0
 
-        Rectangle {
-            Layout.fillWidth: true
-            Layout.bottomMargin: 6
-            implicitHeight: extGuideLbl.implicitHeight + 20
-            radius: Theme.radiusSm
-            color: Theme.bgSurfaceSubtle
-
-            MText {
-                id: extGuideLbl
-                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 12; rightMargin: 12 }
-                text: "让 MiaoPic 内置 AI 侧边栏主动调用 Figma、Notion 等第三方 MCP 工具。注意：这里与「本机服务与接入」方向相反，是 MiaoPic 作为客户端去连接外部服务。"
-                color: Theme.textSecondary
-                fontSize: Theme.fontSizeXs
-                wrap: true
-            }
-        }
-
         MSettingsRow {
             showDivider: false
-            title: "已挂载的第三方 MCP 服务"
-            description: "添加并启用后，可在主界面右侧 AI 对话侧边栏中直接调用这些外部工具"
+            title: "第三方 MCP 服务"
+            description: "供内置 AI 侧边栏调用 Figma、Notion 等外部工具"
 
             MButton {
-                text: mcpTab.showExternalAddForm ? "收起表单" : "+ 添加外部服务"
+                text: mcpTab.showExternalAddForm ? "收起" : "+ 添加"
                 variant: mcpTab.showExternalAddForm ? "ghost" : "primary"
                 compact: true
                 pill: true
@@ -775,11 +724,11 @@ ColumnLayout {
                             RowLayout {
                                 Layout.fillWidth: true
                                 spacing: 8
-                                MText { text: "服务名称"; Layout.preferredWidth: 64; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+                                MText { text: "名称"; Layout.preferredWidth: 46; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
                                 MTextField {
                                     id: extNameInput
                                     Layout.fillWidth: true
-                                    placeholder: "如：Figma / Notion / 本地文件工具"
+                                    placeholder: "Figma / Notion"
                                 }
                                 MOptionChipsRow {
                                     model: [
@@ -795,7 +744,7 @@ ColumnLayout {
                                 visible: extMcpAddBox.extTransport === "http"
                                 Layout.fillWidth: true
                                 spacing: 8
-                                MText { text: "服务地址"; Layout.preferredWidth: 64; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+                                MText { text: "地址"; Layout.preferredWidth: 46; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
                                 MTextField {
                                     id: extEndpointInput
                                     Layout.fillWidth: true
@@ -808,12 +757,12 @@ ColumnLayout {
                                 visible: extMcpAddBox.extTransport === "http"
                                 Layout.fillWidth: true
                                 spacing: 8
-                                MText { text: "访问令牌"; Layout.preferredWidth: 64; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+                                MText { text: "令牌"; Layout.preferredWidth: 46; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
                                 MTextField {
                                     id: extTokenInput
                                     Layout.fillWidth: true
                                     secret: true
-                                    placeholder: "可选（Bearer Token，本机加密保存）"
+                                    placeholder: "可选"
                                 }
                             }
 
@@ -821,18 +770,18 @@ ColumnLayout {
                                 visible: extMcpAddBox.extTransport === "stdio"
                                 Layout.fillWidth: true
                                 spacing: 8
-                                MText { text: "启动命令"; Layout.preferredWidth: 64; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+                                MText { text: "命令"; Layout.preferredWidth: 46; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
                                 MTextField {
                                     id: extCmdInput
                                     Layout.preferredWidth: 130
                                     monospace: true
-                                    placeholder: "如 npx / uvx"
+                                    placeholder: "npx / uvx"
                                 }
                                 MTextField {
                                     id: extArgsInput
                                     Layout.fillWidth: true
                                     monospace: true
-                                    placeholder: "命令行参数（空格分隔）"
+                                    placeholder: "参数（空格分隔）"
                                 }
                             }
 
@@ -848,7 +797,7 @@ ColumnLayout {
                                     onClicked: mcpTab.showExternalAddForm = false
                                 }
                                 MButton {
-                                    text: "保存并挂载"
+                                    text: "保存"
                                     variant: "primary"
                                     compact: true
                                     enabled: extNameInput.text.trim().length > 0
@@ -873,18 +822,18 @@ ColumnLayout {
                         }
                     }
 
-                    // 空状态提示（带方向区分引导）
+                    // 空状态提示
                     Rectangle {
                         visible: AiMcpController.externalMcpServers.length === 0 && !mcpTab.showExternalAddForm
                         Layout.fillWidth: true
-                        implicitHeight: emptyExtLbl.implicitHeight + 24
+                        implicitHeight: emptyExtLbl.implicitHeight + 20
                         radius: Theme.radiusSm
                         color: Theme.bgSurfaceSubtle
 
                         MText {
                             id: emptyExtLbl
                             anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 12; rightMargin: 12 }
-                            text: "暂未挂载第三方 MCP 服务。如果你只需要让 Cursor、Claude Desktop 等工具读取 MiaoPic 素材库，请切换至「本机服务与接入」标签页。"
+                            text: "暂未添加（让外部 AI 读取本库请见「本机服务与接入」）"
                             color: Theme.textMuted
                             fontSize: Theme.fontSizeXs
                             wrap: true

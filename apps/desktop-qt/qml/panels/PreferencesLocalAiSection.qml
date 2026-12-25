@@ -35,9 +35,9 @@ ColumnLayout {
 
     function mirrorDisplayName(urlText: string): string {
         const u = String(urlText || "").trim()
-        if (u.length === 0 || u.indexOf("modelscope.cn") >= 0) return "魔搭 ModelScope（国内推荐）"
-        if (u.indexOf("hf-mirror.com") >= 0) return "HF 镜像（hf-mirror.com）"
-        if (u.indexOf("huggingface.co") >= 0) return "Hugging Face 官方源"
+        if (u.length === 0 || u.indexOf("modelscope.cn") >= 0) return "魔搭（国内推荐）"
+        if (u.indexOf("hf-mirror.com") >= 0) return "HF 镜像"
+        if (u.indexOf("huggingface.co") >= 0) return "官方源"
         return u
     }
 
@@ -117,31 +117,11 @@ ColumnLayout {
         }
     }
 
-    // 顶部功能定位说明条
-    Rectangle {
-        Layout.fillWidth: true
-        Layout.bottomMargin: 6
-        implicitHeight: localGuideLbl.implicitHeight + 20
-        radius: Theme.radiusSm
-        color: Theme.bgSurfaceSubtle
-
-        MText {
-            id: localGuideLbl
-            anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 12; rightMargin: 12 }
-            text: "完全在本机离线运行，无需 API Key 也不上传图片；用于以图搜图、框选局部找相似图、离线以文搜图以及识别图中文字（OCR）。"
-            color: Theme.textSecondary
-            fontSize: Theme.fontSizeXs
-            wrap: true
-        }
-    }
-
     // 1. 总开关与本机显卡状态
     MSettingsRow {
         showDivider: localSec.localEnabled
-        title: "启用本地离线 AI"
-        description: localSec.localEnabled
-            ? "按需启动独立推理进程，空闲后自动卸载释放显存"
-            : "已停用 · 开启后可使用离线以图搜图、局部框选找相似和图片识字"
+        title: "本地离线 AI"
+        description: localSec.localEnabled ? "离线搜图、局部框选找相似与识字" : "已停用"
 
         RowLayout {
             spacing: 8
@@ -149,8 +129,8 @@ ColumnLayout {
                 label: !localSec.localEnabled
                     ? "已停用"
                     : (localSec.worker.running
-                        ? ("运行中 · " + Number(localSec.worker.idleRemainingSecs || 0) + " 秒后释放")
-                        : "待机 · 不占显存")
+                        ? ("运行中 · " + Number(localSec.worker.idleRemainingSecs || 0) + "s 释放")
+                        : "待机")
                 dotColor: !localSec.localEnabled
                     ? Theme.textMuted
                     : (localSec.worker.running ? Theme.accent : Theme.statusOk)
@@ -235,7 +215,7 @@ ColumnLayout {
                             }
                         }
                         MText {
-                            text: "保护上限 " + localSec.vramLimit + "%"
+                            text: "上限 " + localSec.vramLimit + "%"
                             color: Theme.textMuted
                             fontSize: Theme.fontSizeXs
                         }
@@ -243,17 +223,13 @@ ColumnLayout {
 
                     MText {
                         Layout.fillWidth: true
-                        visible: String(localSec.hw.recommendationReason || "").length > 0
-                            || String(localSec.guard.reason || "").length > 0
-                        text: {
-                            const rec = String(localSec.hw.recommendationReason || "").trim()
-                            const grd = String(localSec.guard.reason || "").trim()
-                            if (rec.length > 0 && grd.length > 0) return rec + " · " + grd
-                            return rec.length > 0 ? rec : grd
-                        }
+                        visible: String(localSec.guard.reason || "").length > 0
+                            || String(localSec.hw.recommendationReason || "").length > 0
+                        text: String(localSec.guard.reason || "").trim()
+                            || String(localSec.hw.recommendationReason || "").trim()
                         color: Theme.textMuted
                         fontSize: Theme.fontSizeXs
-                        wrap: true
+                        elideRight: true
                     }
                 }
             }
@@ -263,8 +239,7 @@ ColumnLayout {
     // 2. 离线模型包选择与下载源
     MSettingsRow {
         visible: localSec.localEnabled
-        title: "离线模型包"
-        description: "轻量版适合核显与普通电脑；高精度版中文搜图与复杂识字更准（建议 8GB+ 独显）"
+        title: "离线模型"
 
         MOptionChipsRow {
             model: [
@@ -329,19 +304,19 @@ ColumnLayout {
                                 }
                                 MPill {
                                     visible: Boolean(packCard.modelData.recommended)
-                                    label: "硬件推荐"
+                                    label: "推荐"
                                     active: true
                                 }
                                 MPill {
                                     visible: Boolean(packCard.modelData.active)
-                                    label: "当前档位"
+                                    label: "使用中"
                                     active: false
                                 }
                                 Item { Layout.fillWidth: true }
                                 MText {
                                     text: packCard.isReady
-                                        ? (packCard.ortReady ? "已就绪" : "待补全推理引擎")
-                                        : (packCard.stateStr === "partial" ? "下载不完整" : (packCard.isCustom ? "未配置" : "未下载"))
+                                        ? (packCard.ortReady ? "已就绪" : "待装引擎")
+                                        : (packCard.stateStr === "partial" ? "不完整" : (packCard.isCustom ? "未配置" : "未下载"))
                                     color: (packCard.isReady && packCard.ortReady) ? Theme.statusOk : Theme.textMuted
                                     fontSize: Theme.fontSizeXs
                                     fontWeight: (packCard.isReady && packCard.ortReady) ? Theme.weightEmphasis : Theme.weightRegular
@@ -431,7 +406,7 @@ ColumnLayout {
 
                         MText {
                             Layout.fillWidth: true
-                            text: "自定义 ONNX 模型参数（支持直链 URL、仓库路径「组织/仓库:文件路径」或本机路径）"
+                            text: "支持 URL、仓库路径（组织/仓库:文件）或本机路径"
                             color: Theme.textMuted
                             fontSize: Theme.fontSizeXs
                             wrap: true
@@ -553,7 +528,7 @@ ColumnLayout {
                                 elideRight: true
                             }
                             MButton {
-                                text: localSec.showDownloadSource ? "收起" : "修改源与目录"
+                                text: localSec.showDownloadSource ? "收起" : "修改"
                                 variant: "ghost"
                                 compact: true
                                 onClicked: localSec.showDownloadSource = !localSec.showDownloadSource
@@ -675,22 +650,21 @@ ColumnLayout {
     // 3. 离线搜图与识字索引
     MSettingsRow {
         visible: localSec.localEnabled
-        title: "离线搜图与识字索引"
-        description: "已建立视觉索引 " + Number(localSec.visualStats.indexedAssets || 0)
-            + " / " + Number(localSec.vecStats.totalAssets || 0)
-            + " 张 · 支持以图搜图、框选局部找相似和全文检索图中文字"
+        title: "离线索引与识字"
+        description: "已索引 " + Number(localSec.visualStats.indexedAssets || 0)
+            + " / " + Number(localSec.vecStats.totalAssets || 0) + " 张"
 
         RowLayout {
             spacing: 6
             MButton {
-                text: AiMcpController.aiTaskRunning ? "处理中..." : "建立搜图索引"
+                text: AiMcpController.aiTaskRunning ? "处理中..." : "建立索引"
                 variant: "primary"
                 compact: true
                 enabled: LibraryController.libraryOpen && !LibraryController.readOnly && !AiMcpController.aiTaskRunning
                 onClicked: AiMcpController.buildVisualIndex([])
             }
             MButton {
-                text: "识别图中文字"
+                text: "识别文字"
                 compact: true
                 enabled: LibraryController.libraryOpen && !LibraryController.readOnly && !AiMcpController.aiTaskRunning
                 onClicked: AiMcpController.runLocalOcr([])
@@ -744,12 +718,12 @@ ColumnLayout {
     MSettingsRow {
         visible: localSec.localEnabled
         showDivider: false
-        title: "显存保护与让步策略"
-        description: "空闲 " + localSec.idleLabel(localSec.idleSecs) + "释放 · 显存上限 " + localSec.vramLimit + "%"
-            + (localSec.yieldFg ? " · 使用 PS / Blender 时自动让出显卡" : " · 前台创作软件不让出")
+        title: "显存保护"
+        description: "空闲 " + localSec.idleLabel(localSec.idleSecs) + "释放 · 上限 " + localSec.vramLimit + "%"
+            + (localSec.yieldFg ? " · 创作软件让出" : "")
 
         MButton {
-            text: localSec.showVramPolicy ? "收起" : "调整策略"
+            text: localSec.showVramPolicy ? "收起" : "调整"
             variant: "ghost"
             compact: true
             onClicked: localSec.showVramPolicy = !localSec.showVramPolicy
@@ -816,11 +790,11 @@ ColumnLayout {
                     RowLayout {
                         Layout.fillWidth: true
                         spacing: 8
-                        ColumnLayout {
+                        MText {
                             Layout.fillWidth: true
-                            spacing: 1
-                            MText { text: "使用 PS / Blender 等软件时自动让出显卡"; color: Theme.textBody; fontSize: Theme.fontSizeXs }
-                            MText { text: "检测到创作或渲染软件处于前台时暂停占用独显"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+                            text: "使用 PS / Blender 时自动让出显卡"
+                            color: Theme.textBody
+                            fontSize: Theme.fontSizeXs
                         }
                         MToggleSwitch {
                             compact: true
@@ -832,11 +806,11 @@ ColumnLayout {
                     RowLayout {
                         Layout.fillWidth: true
                         spacing: 8
-                        ColumnLayout {
+                        MText {
                             Layout.fillWidth: true
-                            spacing: 1
-                            MText { text: "让出显卡时改用 CPU 继续"; color: Theme.textBody; fontSize: Theme.fontSizeXs }
-                            MText { text: "关闭则暂缓后台索引，待显存空闲后再自动恢复"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+                            text: "让出显卡时改用 CPU 继续"
+                            color: Theme.textBody
+                            fontSize: Theme.fontSizeXs
                         }
                         MToggleSwitch {
                             compact: true
