@@ -20,6 +20,10 @@ use miaopic_core::db::migrate::now_ms;
 use miaopic_core::error::{MiaoError, MiaoResult};
 
 use crate::discovery::{remove_discovery, write_discovery, McpRuntimeDiscovery};
+use crate::pairing::{
+    is_browser_extension_origin, PairCreateError, PairPollOutcome, PairPollPayload,
+    PairRequestPayload,
+};
 use crate::protocol::{handle_jsonrpc_frame, jsonrpc_error, McpRuntimeState, MCP_SERVER_VERSION};
 use crate::web_capture::{
     build_ping_response, handle_create_folder, handle_list_folders, handle_web_capture,
@@ -29,6 +33,7 @@ use crate::web_capture::{
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_INGEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_INGEST_FOLDER_BODY_BYTES: usize = 64 * 1024;
+const MAX_INGEST_PAIR_BODY_BYTES: usize = 8 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 32;
 const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
 const MAX_HEADER_COUNT: usize = 64;
@@ -378,13 +383,29 @@ fn handle_connection(mut stream: TcpStream, state: &McpRuntimeState, expected_to
         );
     }
 
-    let is_ingest_path =
-        path == "/ingest/ping" || path == "/ingest/web-capture" || path == "/ingest/folders";
+    let is_ingest_pair_path = matches!(
+        path,
+        "/ingest/pair/request" | "/ingest/pair/poll" | "/ingest/pair/cancel"
+    );
+    let is_ingest_path = matches!(
+        path,
+        "/ingest/ping" | "/ingest/web-capture" | "/ingest/folders"
+    ) || is_ingest_pair_path;
 
     // DNS Rebinding / CSRF 防护：
-    // - `/ingest/*` 允许浏览器扩展 Origin (`chrome-extension://` / `edge-extension://` / `moz-extension://`) 与严格回环地址
+    // - `/ingest/pair/*` 强制要求存在且仅允许浏览器扩展 Origin (`chrome-extension://` / `edge-extension://` / `moz-extension://`)
+    // - `/ingest/*` 允许浏览器扩展 Origin 与严格回环地址
     // - `/mcp` 与其他路径仅放行严格回环地址（拒绝 `Origin: null` 与 `http://localhost.evil.com` 等前缀绕过）
-    if !origin_header.is_empty() {
+    if is_ingest_pair_path {
+        if !is_browser_extension_origin(&origin_header) {
+            return write_http_json(
+                &mut stream,
+                403,
+                "Forbidden",
+                &json!({ "error": "Forbidden Origin: pairing is restricted to browser extensions" }),
+            );
+        }
+    } else if !origin_header.is_empty() {
         let origin_ok = if is_ingest_path {
             is_allowed_ingest_origin(&origin_header)
         } else {
@@ -436,7 +457,245 @@ fn handle_connection(mut stream: TcpStream, state: &McpRuntimeState, expected_to
     }
 
     if method == "GET" && path == "/ingest/ping" {
-        return write_http_json_cors(&mut stream, 200, "OK", &build_ping_response(state), cors_origin);
+        let paired = !auth_header.is_empty() && verify_ingest_bearer(state, &auth_header);
+        return write_http_json_cors(
+            &mut stream,
+            200,
+            "OK",
+            &build_ping_response(state, paired),
+            cors_origin,
+        );
+    }
+
+    if path == "/ingest/pair/request" {
+        if method != "POST" {
+            return write_http_json_cors(
+                &mut stream,
+                405,
+                "Method Not Allowed",
+                &json!({ "error": "Use POST /ingest/pair/request" }),
+                cors_origin,
+            );
+        }
+        let pair_hook = state.pair_hook.read().clone();
+        let Some(hook) = pair_hook else {
+            return write_http_json_cors(
+                &mut stream,
+                503,
+                "Service Unavailable",
+                &json!({ "error": "桌面端未就绪，请打开 MiaoPic 主窗口或使用手动配对码" }),
+                cors_origin,
+            );
+        };
+        let body = match read_http_body(&mut reader, is_chunked, content_length, MAX_INGEST_PAIR_BODY_BYTES)? {
+            Ok(b) => b,
+            Err(_) => {
+                return write_http_json_cors(
+                    &mut stream,
+                    413,
+                    "Payload Too Large",
+                    &json!({ "error": "Pairing request payload exceeds 8KB limit" }),
+                    cors_origin,
+                );
+            }
+        };
+        let payload: PairRequestPayload = if body.is_empty() {
+            PairRequestPayload::default()
+        } else {
+            match serde_json::from_slice(&body) {
+                Ok(p) => p,
+                Err(e) => {
+                    return write_http_json_cors(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({ "error": format!("Invalid pairing JSON: {e}") }),
+                        cors_origin,
+                    );
+                }
+            }
+        };
+        return match state.pairing.create_request(&origin_header, &payload) {
+            Ok(created) => {
+                if let Some(old_id) = created.replaced_request_id.as_deref() {
+                    if let Some(cancel_hook) = state.pair_cancel_hook.read().clone() {
+                        cancel_hook(old_id);
+                    }
+                }
+                hook(&created.event);
+                write_http_json_cors(
+                    &mut stream,
+                    200,
+                    "OK",
+                    &json!({
+                        "ok": true,
+                        "requestId": created.request_id,
+                        "pollSecret": created.poll_secret,
+                        "expiresInSec": created.expires_in_sec,
+                    }),
+                    cors_origin,
+                )
+            }
+            Err(PairCreateError::Busy) => write_http_json_cors(
+                &mut stream,
+                409,
+                "Conflict",
+                &json!({ "error": "桌面端已有待确认的连接请求，请先完成或取消当前弹窗" }),
+                cors_origin,
+            ),
+            Err(PairCreateError::Cooldown { retry_after_sec }) => write_http_json_cors(
+                &mut stream,
+                429,
+                "Too Many Requests",
+                &json!({
+                    "error": format!("连接请求刚被拒绝，请 {retry_after_sec} 秒后重试"),
+                    "retryAfterSec": retry_after_sec,
+                }),
+                cors_origin,
+            ),
+            Err(PairCreateError::RateLimited { retry_after_sec }) => write_http_json_cors(
+                &mut stream,
+                429,
+                "Too Many Requests",
+                &json!({
+                    "error": format!("请求过于频繁，请 {retry_after_sec} 秒后重试"),
+                    "retryAfterSec": retry_after_sec,
+                }),
+                cors_origin,
+            ),
+        };
+    }
+
+    if path == "/ingest/pair/poll" {
+        if method != "POST" {
+            return write_http_json_cors(
+                &mut stream,
+                405,
+                "Method Not Allowed",
+                &json!({ "error": "Use POST /ingest/pair/poll" }),
+                cors_origin,
+            );
+        }
+        let body = match read_http_body(&mut reader, is_chunked, content_length, MAX_INGEST_PAIR_BODY_BYTES)? {
+            Ok(b) => b,
+            Err(_) => {
+                return write_http_json_cors(
+                    &mut stream,
+                    413,
+                    "Payload Too Large",
+                    &json!({ "error": "Pairing poll payload exceeds 8KB limit" }),
+                    cors_origin,
+                );
+            }
+        };
+        let payload: PairPollPayload = match serde_json::from_slice(&body) {
+            Ok(p) => p,
+            Err(e) => {
+                return write_http_json_cors(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": format!("Invalid pairing poll JSON: {e}") }),
+                    cors_origin,
+                );
+            }
+        };
+        let local_port = stream.local_addr().map(|a| a.port()).unwrap_or(47821);
+        let endpoint_base = format!("http://127.0.0.1:{local_port}");
+        let live_token = state.ingest_token.read().clone();
+        let outcome = state.pairing.poll(
+            &payload.request_id,
+            &payload.poll_secret,
+            &origin_header,
+            live_token.as_deref(),
+            &endpoint_base,
+        );
+        return match outcome {
+            PairPollOutcome::Pending { expires_in_sec } => write_http_json_cors(
+                &mut stream,
+                200,
+                "OK",
+                &json!({ "ok": true, "status": "pending", "expiresInSec": expires_in_sec }),
+                cors_origin,
+            ),
+            PairPollOutcome::Approved { ingest_token, endpoint_base } => write_http_json_cors(
+                &mut stream,
+                200,
+                "OK",
+                &json!({
+                    "ok": true,
+                    "status": "approved",
+                    "ingestToken": ingest_token,
+                    "endpointBase": endpoint_base,
+                }),
+                cors_origin,
+            ),
+            PairPollOutcome::Denied => write_http_json_cors(
+                &mut stream,
+                200,
+                "OK",
+                &json!({ "ok": true, "status": "denied" }),
+                cors_origin,
+            ),
+            PairPollOutcome::Expired => write_http_json_cors(
+                &mut stream,
+                200,
+                "OK",
+                &json!({ "ok": true, "status": "expired" }),
+                cors_origin,
+            ),
+        };
+    }
+
+    if path == "/ingest/pair/cancel" {
+        if method != "POST" {
+            return write_http_json_cors(
+                &mut stream,
+                405,
+                "Method Not Allowed",
+                &json!({ "error": "Use POST /ingest/pair/cancel" }),
+                cors_origin,
+            );
+        }
+        let body = match read_http_body(&mut reader, is_chunked, content_length, MAX_INGEST_PAIR_BODY_BYTES)? {
+            Ok(b) => b,
+            Err(_) => {
+                return write_http_json_cors(
+                    &mut stream,
+                    413,
+                    "Payload Too Large",
+                    &json!({ "error": "Pairing cancel payload exceeds 8KB limit" }),
+                    cors_origin,
+                );
+            }
+        };
+        let payload: PairPollPayload = match serde_json::from_slice(&body) {
+            Ok(p) => p,
+            Err(e) => {
+                return write_http_json_cors(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": format!("Invalid pairing cancel JSON: {e}") }),
+                    cors_origin,
+                );
+            }
+        };
+        let cancelled = state
+            .pairing
+            .cancel(&payload.request_id, &payload.poll_secret, &origin_header);
+        if cancelled {
+            if let Some(cancel_hook) = state.pair_cancel_hook.read().clone() {
+                cancel_hook(&payload.request_id);
+            }
+        }
+        return write_http_json_cors(
+            &mut stream,
+            200,
+            "OK",
+            &json!({ "ok": true, "cancelled": cancelled }),
+            cors_origin,
+        );
     }
 
     if path == "/ingest/folders" {

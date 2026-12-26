@@ -86,6 +86,48 @@ test("parsePairingCode handles pairing URL, JSON, raw token, and invalid input",
   assert.equal(webext.parsePairingCode(""), null);
 });
 
+test("auto-discovery candidate endpoints and browser name detection", () => {
+  assert.equal(
+    webext.normalizeEndpointBase("http://127.0.0.1:47821/ingest/pair/request"),
+    "http://127.0.0.1:47821"
+  );
+  assert.equal(webext.isLoopbackEndpoint("http://127.0.0.1:47821"), true);
+  assert.equal(webext.isLoopbackEndpoint("http://localhost:47823"), true);
+  assert.equal(webext.isLoopbackEndpoint("https://example.com"), false);
+
+  assert.deepEqual(webext.buildCandidateEndpointBases("http://127.0.0.1:47821"), [
+    "http://127.0.0.1:47821",
+    "http://127.0.0.1:47822",
+    "http://127.0.0.1:47823",
+    "http://127.0.0.1:47824",
+    "http://127.0.0.1:47825",
+  ]);
+  assert.deepEqual(webext.buildCandidateEndpointBases("http://127.0.0.1:49000"), [
+    "http://127.0.0.1:49000",
+    "http://127.0.0.1:47821",
+    "http://127.0.0.1:47822",
+    "http://127.0.0.1:47823",
+    "http://127.0.0.1:47824",
+    "http://127.0.0.1:47825",
+  ]);
+  assert.deepEqual(webext.buildCandidateEndpointBases("http://192.168.1.9:47821"), [
+    "http://192.168.1.9:47821",
+  ]);
+
+  assert.equal(
+    webext.detectBrowserName("Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0", false),
+    "Microsoft Edge"
+  );
+  assert.equal(
+    webext.detectBrowserName("Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36", false),
+    "Google Chrome"
+  );
+  assert.equal(
+    webext.detectBrowserName("Mozilla/5.0 Gecko/20100101 Firefox/133.0", true),
+    "Mozilla Firefox"
+  );
+});
+
 test("drag capture three-state switch transitions cleanly", () => {
   const base = Object.assign({}, webext.DEFAULT_SETTINGS);
   assert.equal(webext.getDragMode(base, "huaban.com"), "on");

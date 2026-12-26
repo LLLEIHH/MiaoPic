@@ -11,6 +11,8 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
     CONTENT_SCRIPT_FILES,
     isRestrictedUrl,
     normalizeEndpointBase,
+    buildCandidateEndpointBases,
+    detectBrowserName,
     pushRecentFolderId,
     guessFileName,
     parseTagsInput,
@@ -21,12 +23,53 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
 
   const MAX_CAPTURE_BYTES = 24 * 1024 * 1024;
   const BATCH_CONCURRENCY = 3;
-  const PING_TIMEOUT_MS = 5000;
+  const PING_TIMEOUT_MS = 3500;
+  const DISCOVERY_TIMEOUT_MS = 1200;
   const LOCAL_FETCH_TIMEOUT_MS = 10000;
   const CAPTURE_POST_TIMEOUT_MS = 30000;
   const IMAGE_FETCH_TIMEOUT_MS = 20000;
+  const PAIR_POLL_INTERVAL_MS = 700;
+  const AUTO_PAIR_COOLDOWN_MS = 15000;
   const activeJobs = new Map(); // jobId -> { cancelled: boolean }
   let badgeTimer = null;
+  let activePairing = null; // { promise, base, requestId, pollSecret, cancelled }
+  let pairingSnapshot = { status: "idle", message: "", updatedAt: 0 };
+  let lastAutoPairDeniedAt = 0;
+
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  function getExtensionVersion() {
+    try {
+      if (api.runtime && typeof api.runtime.getManifest === "function") {
+        const m = api.runtime.getManifest();
+        if (m && m.version) return String(m.version);
+      }
+    } catch {}
+    return "3.1.0";
+  }
+
+  function setPairingSnapshot(status, message, extra) {
+    pairingSnapshot = Object.assign(
+      {
+        status: String(status || "idle"),
+        message: String(message || ""),
+        updatedAt: Date.now(),
+      },
+      extra || {}
+    );
+  }
+
+  function getPairingStateSnapshot() {
+    const now = Date.now();
+    const cooldownLeftMs = Math.max(0, lastAutoPairDeniedAt + AUTO_PAIR_COOLDOWN_MS - now);
+    return Object.assign({}, pairingSnapshot, {
+      active: Boolean(activePairing && !activePairing.cancelled),
+      inCooldown: cooldownLeftMs > 0,
+      cooldownSec: Math.ceil(cooldownLeftMs / 1000),
+    });
+  }
 
   async function fetchWithTimeout(url, options, timeoutMs) {
     const ms = Number(timeoutMs) > 0 ? Number(timeoutMs) : LOCAL_FETCH_TIMEOUT_MS;
@@ -137,29 +180,296 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
     return normalized;
   }
 
-  async function pingDesktop(overrideBase) {
-    const cfg = await api.storageGet(DEFAULT_SETTINGS);
-    const base = normalizeEndpointBase(overrideBase || cfg.endpointBase || DEFAULT_SETTINGS.endpointBase);
+  async function pingSingleEndpoint(base, token, timeoutMs) {
+    const headers = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
     try {
-      const resp = await fetchWithTimeout(`${base}/ingest/ping`, { method: "GET" }, PING_TIMEOUT_MS);
+      const resp = await fetchWithTimeout(
+        `${base}/ingest/ping`,
+        { method: "GET", headers },
+        timeoutMs
+      );
       const data = await resp.json().catch(() => ({}));
-      if (!resp.ok || !data.ok) {
+      if (!resp.ok || !data.ok || data.service !== "miaopic-ingest") {
         return { ok: false, error: data.error || `HTTP ${resp.status}` };
       }
-      if (data.theme) {
-        await persistDesktopTheme(data.theme);
-      }
-      return data;
+      return { ok: true, base, data };
     } catch {
       return { ok: false, error: "未检测到本机 MiaoPic（请启动软件或检查端口配置）" };
     }
   }
 
-  async function fetchFolders() {
-    const { base, token } = await loadConfig();
-    if (!token) {
-      return { ok: false, error: "尚未配对，请在扩展弹窗粘贴 MiaoPic 配对码或采集密钥" };
+  async function discoverDesktop(primaryBase, token, allowFallback) {
+    const first = await pingSingleEndpoint(primaryBase, token, PING_TIMEOUT_MS);
+    if (first.ok) return first;
+    if (!allowFallback) return first;
+
+    const fallbacks = buildCandidateEndpointBases(primaryBase).slice(1);
+    if (fallbacks.length === 0) return first;
+
+    const results = await Promise.all(
+      fallbacks.map((cand) => pingSingleEndpoint(cand, token, DISCOVERY_TIMEOUT_MS))
+    );
+    const hit = results.find((r) => r && r.ok);
+    if (hit) {
+      try {
+        await api.storageSet({ endpointBase: hit.base });
+      } catch {}
+      return hit;
     }
+    return first;
+  }
+
+  async function pingDesktop(overrideBase, options) {
+    const cfg = await api.storageGet(DEFAULT_SETTINGS);
+    const savedBase = normalizeEndpointBase(cfg.endpointBase || DEFAULT_SETTINGS.endpointBase);
+    const primaryBase = normalizeEndpointBase(overrideBase || savedBase);
+    const token = String(cfg.ingestToken || "").trim();
+    const allowFallback =
+      options && typeof options.autoDiscover === "boolean"
+        ? options.autoDiscover
+        : !overrideBase || primaryBase === savedBase;
+
+    const hit = await discoverDesktop(primaryBase, token, allowFallback);
+    if (!hit.ok) {
+      return { ok: false, error: hit.error || "未检测到本机 MiaoPic（请启动软件或检查端口配置）" };
+    }
+    if (hit.data.theme) {
+      await persistDesktopTheme(hit.data.theme);
+    }
+    return Object.assign({}, hit.data, {
+      endpointBase: hit.base,
+      hasLocalToken: Boolean(token),
+      paired: Boolean(hit.data.paired),
+      autoPairSupported: Boolean(hit.data.autoPairSupported),
+    });
+  }
+
+  async function cancelAutoPairing() {
+    const cur = activePairing;
+    if (!cur) {
+      setPairingSnapshot("idle", "");
+      return { ok: true, cancelled: false };
+    }
+    cur.cancelled = true;
+    const reqId = cur.requestId;
+    const secret = cur.pollSecret;
+    const base = cur.base;
+    activePairing = null;
+    setPairingSnapshot("idle", "");
+    if (reqId && secret && base) {
+      try {
+        await fetchWithTimeout(
+          `${base}/ingest/pair/cancel`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ requestId: reqId, pollSecret: secret }),
+          },
+          3000
+        );
+      } catch {}
+    }
+    return { ok: true, cancelled: true };
+  }
+
+  async function startAutoPairing({ overrideBase = "", tabId = null, notifyToast = false } = {}) {
+    if (activePairing && !activePairing.cancelled) {
+      if (notifyToast && tabId !== null && tabId !== undefined) {
+        await notifyTabToast(tabId, "首次连接：请在 MiaoPic 桌面端点击「允许连接」…", "info");
+      }
+      return activePairing.promise;
+    }
+
+    const ctx = {
+      base: "",
+      requestId: "",
+      pollSecret: "",
+      cancelled: false,
+      promise: null,
+    };
+
+    const run = async () => {
+      try {
+        setPairingSnapshot("connecting", "正在检测本机 MiaoPic…");
+        const ping = await pingDesktop(overrideBase || undefined, { autoDiscover: true });
+        if (ctx.cancelled) {
+          return { ok: false, status: "cancelled", error: "已取消连接请求" };
+        }
+        if (!ping || !ping.ok) {
+          const msg = (ping && ping.error) || "未检测到本机 MiaoPic，请先启动桌面端";
+          setPairingSnapshot("offline", msg);
+          return { ok: false, status: "offline", error: msg };
+        }
+
+        const base = normalizeEndpointBase(ping.endpointBase || DEFAULT_SETTINGS.endpointBase);
+        ctx.base = base;
+
+        if (ping.paired) {
+          const cfg = await loadConfig();
+          setPairingSnapshot("approved", "已连接 MiaoPic");
+          return { ok: true, status: "approved", token: cfg.token, endpointBase: base };
+        }
+        if (!ping.autoPairSupported) {
+          const msg = "当前桌面端暂不支持自动授权，请展开设置手动粘贴配对码";
+          setPairingSnapshot("unsupported", msg);
+          return { ok: false, status: "unsupported", error: msg };
+        }
+
+        const browserName = detectBrowserName(
+          typeof navigator !== "undefined" ? navigator.userAgent : "",
+          Boolean(api.isFirefox)
+        );
+        const reqResp = await fetchWithTimeout(
+          `${base}/ingest/pair/request`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              clientName: "MiaoPic 灵感捕获助手",
+              browser: browserName,
+              extensionVersion: getExtensionVersion(),
+            }),
+          },
+          LOCAL_FETCH_TIMEOUT_MS
+        );
+        const reqData = await reqResp.json().catch(() => ({}));
+        if (!reqResp.ok || !reqData.ok || !reqData.requestId || !reqData.pollSecret) {
+          const msg = reqData.error || `发起连接失败（HTTP ${reqResp.status}）`;
+          const st = reqResp.status === 429 ? "cooldown" : "error";
+          if (reqResp.status === 429 && Number(reqData.retryAfterSec) > 0) {
+            lastAutoPairDeniedAt = Date.now() - AUTO_PAIR_COOLDOWN_MS + Number(reqData.retryAfterSec) * 1000;
+          }
+          setPairingSnapshot(st, msg);
+          return { ok: false, status: st, error: msg };
+        }
+
+        ctx.requestId = String(reqData.requestId);
+        ctx.pollSecret = String(reqData.pollSecret);
+        const expiresInSec = Math.max(15, Number(reqData.expiresInSec) || 60);
+        const deadline = Date.now() + (expiresInSec + 5) * 1000;
+
+        setPairingSnapshot("waiting", "请在 MiaoPic 桌面端点击「允许连接」…", {
+          expiresInSec,
+          endpointBase: base,
+        });
+        flashBadge(true, "…");
+        if (notifyToast && tabId !== null && tabId !== undefined) {
+          await notifyTabToast(tabId, "首次连接：请在 MiaoPic 桌面端点击「允许连接」…", "info");
+        }
+
+        while (!ctx.cancelled && Date.now() < deadline) {
+          await sleep(PAIR_POLL_INTERVAL_MS);
+          if (ctx.cancelled) break;
+
+          let pollResp;
+          try {
+            pollResp = await fetchWithTimeout(
+              `${base}/ingest/pair/poll`,
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  requestId: ctx.requestId,
+                  pollSecret: ctx.pollSecret,
+                }),
+              },
+              5000
+            );
+          } catch {
+            continue;
+          }
+
+          const pollData = await pollResp.json().catch(() => ({}));
+          if (!pollResp.ok || !pollData.ok) {
+            continue;
+          }
+
+          if (pollData.status === "approved" && pollData.ingestToken) {
+            const nextBase = normalizeEndpointBase(pollData.endpointBase || base);
+            const nextToken = String(pollData.ingestToken).trim();
+            await api.storageSet({
+              ingestToken: nextToken,
+              endpointBase: nextBase,
+            });
+            lastAutoPairDeniedAt = 0;
+            setPairingSnapshot("approved", "已自动连接 MiaoPic", { endpointBase: nextBase });
+            flashBadge(true, "OK");
+            return { ok: true, status: "approved", token: nextToken, endpointBase: nextBase };
+          }
+          if (pollData.status === "denied") {
+            lastAutoPairDeniedAt = Date.now();
+            const msg = "桌面端已拒绝连接请求";
+            setPairingSnapshot("denied", msg);
+            flashBadge(false, "NO");
+            return { ok: false, status: "denied", error: msg };
+          }
+          if (pollData.status === "expired") {
+            const msg = "桌面端确认已超时，请重试连接";
+            setPairingSnapshot("expired", msg);
+            flashBadge(false, "ERR");
+            return { ok: false, status: "expired", error: msg };
+          }
+        }
+
+        if (ctx.cancelled) {
+          return { ok: false, status: "cancelled", error: "已取消连接请求" };
+        }
+        const msg = "等待桌面端确认超时，请重试连接";
+        setPairingSnapshot("expired", msg);
+        flashBadge(false, "ERR");
+        return { ok: false, status: "expired", error: msg };
+      } catch (e) {
+        const msg = `自动连接失败：${(e && e.message) || e}`;
+        setPairingSnapshot("error", msg);
+        return { ok: false, status: "error", error: msg };
+      } finally {
+        if (activePairing === ctx) {
+          activePairing = null;
+        }
+      }
+    };
+
+    ctx.promise = run();
+    activePairing = ctx;
+    return ctx.promise;
+  }
+
+  async function ensurePaired({ tabId = null, forceReauth = false } = {}) {
+    const current = await loadConfig();
+    if (!forceReauth && current.token) {
+      return { ok: true, base: current.base, token: current.token, cfg: current.cfg };
+    }
+    if (forceReauth && current.token) {
+      try {
+        await api.storageSet({ ingestToken: "" });
+      } catch {}
+    }
+    const res = await startAutoPairing({
+      tabId,
+      notifyToast: tabId !== null && tabId !== undefined,
+    });
+    if (!res || !res.ok || !res.token) {
+      return {
+        ok: false,
+        error: (res && res.error) || "尚未授权连接 MiaoPic，请在桌面端点击「允许连接」",
+      };
+    }
+    const refreshed = await loadConfig();
+    return {
+      ok: true,
+      base: res.endpointBase || refreshed.base,
+      token: res.token,
+      cfg: refreshed.cfg,
+    };
+  }
+
+  async function fetchFolders(tabId = null, retryState = { auth: false, port: false }) {
+    const auth = await ensurePaired({ tabId, forceReauth: false });
+    if (!auth.ok) {
+      return { ok: false, error: auth.error };
+    }
+    const { base, token } = auth;
     try {
       const resp = await fetchWithTimeout(
         `${base}/ingest/folders`,
@@ -171,7 +481,12 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
       );
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        if (resp.status === 401) return { ok: false, error: "采集密钥无效，请重新复制配对码" };
+        if (resp.status === 401 && !retryState.auth) {
+          const re = await ensurePaired({ tabId, forceReauth: true });
+          if (re.ok) return fetchFolders(tabId, { auth: true, port: retryState.port });
+          return { ok: false, error: re.error || "采集密钥已失效，请重新授权连接" };
+        }
+        if (resp.status === 401) return { ok: false, error: "采集密钥已失效，请重新授权连接" };
         if (resp.status === 409) return { ok: false, error: data.error || "桌面端尚未打开素材库" };
         return { ok: false, error: data.error || `HTTP ${resp.status}` };
       }
@@ -180,15 +495,22 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
       }
       return data;
     } catch {
+      if (!retryState.port) {
+        const rediscovered = await pingDesktop(undefined, { autoDiscover: true });
+        if (rediscovered && rediscovered.ok && rediscovered.endpointBase && rediscovered.endpointBase !== base) {
+          return fetchFolders(tabId, { auth: retryState.auth, port: true });
+        }
+      }
       return { ok: false, error: "无法连接本机 MiaoPic，请确认软件已启动" };
     }
   }
 
-  async function createFolder({ name, parentId, reuseIfExists }) {
-    const { base, token } = await loadConfig();
-    if (!token) {
-      return { ok: false, error: "尚未配对，请先在扩展弹窗完成配对" };
+  async function createFolder({ name, parentId, reuseIfExists }, tabId = null, retryState = { auth: false, port: false }) {
+    const auth = await ensurePaired({ tabId, forceReauth: false });
+    if (!auth.ok) {
+      return { ok: false, error: auth.error };
     }
+    const { base, token } = auth;
     try {
       const resp = await fetchWithTimeout(
         `${base}/ingest/folders`,
@@ -208,11 +530,22 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
       );
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        if (resp.status === 401) return { ok: false, error: "采集密钥无效，请重新配对" };
+        if (resp.status === 401 && !retryState.auth) {
+          const re = await ensurePaired({ tabId, forceReauth: true });
+          if (re.ok) return createFolder({ name, parentId, reuseIfExists }, tabId, { auth: true, port: retryState.port });
+          return { ok: false, error: re.error || "采集密钥已失效，请重新授权连接" };
+        }
+        if (resp.status === 401) return { ok: false, error: "采集密钥已失效，请重新授权连接" };
         return { ok: false, error: data.error || `HTTP ${resp.status}` };
       }
       return data;
     } catch {
+      if (!retryState.port) {
+        const rediscovered = await pingDesktop(undefined, { autoDiscover: true });
+        if (rediscovered && rediscovered.ok && rediscovered.endpointBase && rediscovered.endpointBase !== base) {
+          return createFolder({ name, parentId, reuseIfExists }, tabId, { auth: retryState.auth, port: true });
+        }
+      }
       return { ok: false, error: "无法连接本机 MiaoPic，请确认软件已启动" };
     }
   }
@@ -273,10 +606,11 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
   }
 
   async function captureImage(payload, originTabId = null) {
-    const { cfg, base, token } = await loadConfig();
-    if (!token) {
-      return { ok: false, error: "尚未配置采集密钥，请点击扩展图标粘贴 MiaoPic 配对码" };
+    let auth = await ensurePaired({ tabId: originTabId, forceReauth: false });
+    if (!auth.ok) {
+      return { ok: false, error: auth.error };
     }
+    let { cfg, base, token } = auth;
 
     let imageBase64 = payload.imageBase64 || null;
     let resolvedUrl = payload.imageUrl || null;
@@ -326,22 +660,50 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
       aiMetadata: payload.aiMetadata || null,
     };
 
-    try {
+    const sendCaptureOnce = async (targetBase, targetToken) => {
       const resp = await fetchWithTimeout(
-        `${base}/ingest/web-capture`,
+        `${targetBase}/ingest/web-capture`,
         {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
+            Authorization: `Bearer ${targetToken}`,
           },
           body: JSON.stringify(body),
         },
         CAPTURE_POST_TIMEOUT_MS
       );
       const data = await resp.json().catch(() => ({}));
+      return { resp, data };
+    };
+
+    try {
+      let attempt;
+      try {
+        attempt = await sendCaptureOnce(base, token);
+      } catch (firstErr) {
+        const rediscovered = await pingDesktop(undefined, { autoDiscover: true });
+        if (rediscovered && rediscovered.ok && rediscovered.endpointBase && rediscovered.endpointBase !== base) {
+          base = rediscovered.endpointBase;
+          attempt = await sendCaptureOnce(base, token);
+        } else {
+          throw firstErr;
+        }
+      }
+
+      if (attempt.resp.status === 401) {
+        const re = await ensurePaired({ tabId: originTabId, forceReauth: true });
+        if (!re.ok) {
+          return { ok: false, error: re.error || "采集密钥已失效，请重新授权连接" };
+        }
+        base = re.base;
+        token = re.token;
+        attempt = await sendCaptureOnce(base, token);
+      }
+
+      const { resp, data } = attempt;
       if (!resp.ok) {
-        if (resp.status === 401) return { ok: false, error: "采集密钥无效，请重新复制配对码" };
+        if (resp.status === 401) return { ok: false, error: "采集密钥已失效，请重新授权连接" };
         if (resp.status === 413) return { ok: false, error: "图片超过 32MB 采集上限" };
         return { ok: false, error: data.error || `HTTP ${resp.status}` };
       }
@@ -427,13 +789,16 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
       }
       const host = extractHostname(tab.url) || "page";
       const fileName = `viewport_${host.replace(/^www\./, "")}_${Date.now()}.png`;
-      const res = await captureImage({
-        imageBase64: screenshotDataUrl,
-        fileName,
-        sourceUrl: tab.url || "",
-        note: tab.title ? `${tab.title}（可视范围截图）` : "可视范围截图",
-        quiet: false,
-      });
+      const res = await captureImage(
+        {
+          imageBase64: screenshotDataUrl,
+          fileName,
+          sourceUrl: tab.url || "",
+          note: tab.title ? `${tab.title}（可视范围截图）` : "可视范围截图",
+          quiet: false,
+        },
+        tab.id
+      );
       flashBadge(Boolean(res && res.ok));
       if (res && res.ok) {
         await notifyTabToast(
@@ -487,6 +852,12 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
     if (total === 0) {
       activeJobs.delete(jobId);
       return { ok: false, jobId, error: "没有可采集的图片" };
+    }
+
+    const preAuth = await ensurePaired({ tabId, forceReauth: false });
+    if (!preAuth.ok) {
+      activeJobs.delete(jobId);
+      return { ok: false, jobId, error: preAuth.error };
     }
 
     report(false);
@@ -574,11 +945,14 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
       }
 
       const folderName = sanitizeFolderName(scan.pageTitle || tab.title, extractHostname(tab.url));
-      const folderRes = await createFolder({
-        name: folderName,
-        parentId: null,
-        reuseIfExists: true,
-      });
+      const folderRes = await createFolder(
+        {
+          name: folderName,
+          parentId: null,
+          reuseIfExists: true,
+        },
+        tab.id
+      );
       if (!folderRes || !folderRes.ok || !folderRes.folder) {
         const msg = (folderRes && folderRes.error) || "创建画板文件夹失败";
         await notifyTabToast(tab.id, msg, "error");
@@ -712,7 +1086,25 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
       if (!msg || !msg.type) return false;
 
       if (msg.type === "MIAOPIC_PING_DESKTOP") {
-        pingDesktop(msg.endpointBase).then(sendResponse);
+        pingDesktop(msg.endpointBase, {
+          autoDiscover: msg.autoDiscover !== false,
+        }).then(sendResponse);
+        return true;
+      }
+      if (msg.type === "MIAOPIC_GET_PAIRING_STATE") {
+        sendResponse(getPairingStateSnapshot());
+        return false;
+      }
+      if (msg.type === "MIAOPIC_START_AUTO_PAIR") {
+        startAutoPairing({
+          overrideBase: msg.endpointBase || "",
+          tabId: sender && sender.tab ? sender.tab.id : null,
+          notifyToast: Boolean(msg.notifyToast),
+        }).then(sendResponse);
+        return true;
+      }
+      if (msg.type === "MIAOPIC_CANCEL_PAIRING") {
+        cancelAutoPairing().then(sendResponse);
         return true;
       }
       if (msg.type === "MIAOPIC_SYNC_THEME") {
@@ -725,11 +1117,13 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
         return true;
       }
       if (msg.type === "MIAOPIC_GET_FOLDERS") {
-        fetchFolders().then(sendResponse);
+        const tabId = sender && sender.tab ? sender.tab.id : null;
+        fetchFolders(tabId).then(sendResponse);
         return true;
       }
       if (msg.type === "MIAOPIC_CREATE_FOLDER") {
-        createFolder(msg.payload || {}).then(sendResponse);
+        const tabId = sender && sender.tab ? sender.tab.id : null;
+        createFolder(msg.payload || {}, tabId).then(sendResponse);
         return true;
       }
       if (msg.type === "MIAOPIC_CAPTURE_IMAGE") {

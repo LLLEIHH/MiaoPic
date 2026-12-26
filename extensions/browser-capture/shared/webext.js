@@ -16,6 +16,8 @@
     desktopTheme: null,
   });
 
+  const DISCOVERY_PORTS = Object.freeze([47821, 47822, 47823, 47824, 47825]);
+
   const CONTENT_SCRIPT_FILES = Object.freeze([
     "shared/webext.js",
     "shared/theme.js",
@@ -202,7 +204,40 @@
   function normalizeEndpointBase(rawUrl) {
     const trimmed = String(rawUrl || "").trim().replace(/\/+$/, "");
     if (!trimmed) return DEFAULT_SETTINGS.endpointBase;
-    return trimmed.replace(/\/ingest\/(web-capture|ping|folders)$/i, "");
+    return trimmed.replace(/\/ingest\/(web-capture|ping|folders|pair\/(request|poll|cancel))$/i, "");
+  }
+
+  function isLoopbackEndpoint(rawUrl) {
+    try {
+      const u = new URL(normalizeEndpointBase(rawUrl));
+      const host = String(u.hostname || "").toLowerCase();
+      return (u.protocol === "http:" || u.protocol === "https:") &&
+        (host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]");
+    } catch {
+      return false;
+    }
+  }
+
+  function buildCandidateEndpointBases(preferredBase) {
+    const primary = normalizeEndpointBase(preferredBase || DEFAULT_SETTINGS.endpointBase);
+    const list = [primary];
+    if (!isLoopbackEndpoint(primary)) return list;
+    for (const port of DISCOVERY_PORTS) {
+      const cand = `http://127.0.0.1:${port}`;
+      if (!list.includes(cand)) list.push(cand);
+    }
+    return list;
+  }
+
+  function detectBrowserName(userAgent, isFirefox) {
+    const ua = String(userAgent || "");
+    if (isFirefox || /firefox\//i.test(ua)) return "Mozilla Firefox";
+    if (/edg(?:e|a|ios)?\//i.test(ua)) return "Microsoft Edge";
+    if (/opr\/|opera/i.test(ua)) return "Opera";
+    if (/vivaldi\//i.test(ua)) return "Vivaldi";
+    if (/brave/i.test(ua)) return "Brave";
+    if (/chrome\//i.test(ua)) return "Google Chrome";
+    return "浏览器扩展";
   }
 
   function parsePairingCode(rawInput) {
@@ -606,12 +641,16 @@
   const exported = {
     api,
     DEFAULT_SETTINGS,
+    DISCOVERY_PORTS,
     CONTENT_SCRIPT_FILES,
     MAX_RECENT_FOLDERS,
     normalizeHostname,
     extractHostname,
     isRestrictedUrl,
     normalizeEndpointBase,
+    isLoopbackEndpoint,
+    buildCandidateEndpointBases,
+    detectBrowserName,
     parsePairingCode,
     getDragMode,
     applyDragMode,

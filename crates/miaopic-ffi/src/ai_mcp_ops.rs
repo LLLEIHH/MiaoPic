@@ -61,6 +61,12 @@ pub(crate) fn emit_qt_event<T: Serialize + ?Sized>(event_type: &str, payload: &T
 pub(crate) fn set_event_listener(event_cb: MiaoFfiEventCallback, event_ud: usize) {
     let mut target = MCP_EVENT_TARGET.write().unwrap_or_else(|p| p.into_inner());
     *target = event_cb.map(|func| EventTarget { func, user_data: event_ud });
+    drop(target);
+    if event_cb.is_none() {
+        MCP_STATE.pairing.cancel_all();
+        MCP_STATE.set_pair_hook(None);
+        MCP_STATE.set_pair_cancel_hook(None);
+    }
 }
 
 pub(crate) fn current_ui_context() -> UiContextSnapshot {
@@ -115,9 +121,47 @@ fn install_hooks() {
         emit_qt_event("agent.proposal_created", notice);
     })));
     MCP_STATE.set_confirm_hook(Some(make_confirm_hook("mcp")));
+    let has_ui = MCP_EVENT_TARGET.read().unwrap_or_else(|p| p.into_inner()).is_some();
+    if has_ui {
+        MCP_STATE.set_pair_hook(Some(Arc::new(|ev| {
+            let ver_suffix = if ev.extension_version.is_empty() {
+                String::new()
+            } else {
+                format!(" v{}", ev.extension_version)
+            };
+            emit_qt_event(
+                "agent.confirm_required",
+                &json!({
+                    "requestId": ev.request_id,
+                    "kind": "browser_pairing",
+                    "source": "browser_extension",
+                    "title": "允许浏览器扩展连接 MiaoPic？",
+                    "summary": format!(
+                        "来自 {} 的「{}{}」正在请求自动连接本机 MiaoPic 素材库（仅首次需要确认）。",
+                        ev.browser, ev.client_name, ver_suffix
+                    ),
+                    "browser": ev.browser,
+                    "clientName": ev.client_name,
+                    "extensionVersion": ev.extension_version,
+                    "origin": ev.origin,
+                    "expiresInSec": ev.expires_in_sec,
+                    "riskLevel": "low",
+                }),
+            );
+        })));
+        MCP_STATE.set_pair_cancel_hook(Some(Arc::new(|req_id| {
+            emit_qt_event("agent.confirm_cancelled", &json!({ "requestId": req_id }));
+        })));
+    } else {
+        MCP_STATE.set_pair_hook(None);
+        MCP_STATE.set_pair_cancel_hook(None);
+    }
 }
 
 pub fn resolve_confirm(request_id: &str, approved: bool) -> bool {
+    if request_id.starts_with("pair_") {
+        return MCP_STATE.pairing.resolve(request_id, approved);
+    }
     let tx = {
         let mut map = PENDING_CONFIRMS.lock().unwrap_or_else(|p| p.into_inner());
         map.remove(request_id)
@@ -144,6 +188,9 @@ pub fn shutdown_mcp_server() {
     }
     MCP_STATE.set_library(None, true);
     cancel_pending_confirms();
+    MCP_STATE.pairing.cancel_all();
+    MCP_STATE.set_pair_hook(None);
+    MCP_STATE.set_pair_cancel_hook(None);
     let mut guard = MCP_SERVER.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(mut srv) = guard.take() {
         srv.stop();
@@ -331,6 +378,7 @@ pub fn start_mcp_server_sync(
 }
 
 pub fn stop_mcp_server_sync() -> MiaoFfiResult {
+    MCP_STATE.pairing.cancel_all();
     let mut guard = MCP_SERVER.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(mut srv) = guard.take() {
         srv.stop();

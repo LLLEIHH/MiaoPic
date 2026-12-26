@@ -413,6 +413,7 @@ private:
     QVariantList m_actionBatches;
     bool m_confirmOpen = false;
     QVariantMap m_pendingConfirm;
+    QVariantList m_confirmQueue;
 
     void sendChatToSession(const QString& sessionId, const QString& text, bool attachImages);
     void loadSessionMessages(const QString& sessionId);

@@ -142,11 +142,12 @@ fn build_theme_json(ui: &miaopic_core::agent_tools::UiContextSnapshot) -> Value 
     })
 }
 
-/// 构造 `GET /ingest/ping` 响应（不暴露敏感路径或令牌）。
-pub fn build_ping_response(state: &McpRuntimeState) -> Value {
+/// 构造 `GET /ingest/ping` 响应（不暴露敏感路径或令牌；可选反映当前携带的 Ingest Token 是否有效）。
+pub fn build_ping_response(state: &McpRuntimeState, paired: bool) -> Value {
     let snap = state.snapshot();
     let ui = state.ui_context.read().clone();
     let theme = build_theme_json(&ui);
+    let auto_pair_supported = state.pair_hook.read().is_some();
     json!({
         "ok": true,
         "service": "miaopic-ingest",
@@ -155,6 +156,8 @@ pub fn build_ping_response(state: &McpRuntimeState) -> Value {
         "libraryOpen": snap.db_path.is_some(),
         "libraryName": ui.library_name.unwrap_or_default(),
         "readOnly": snap.read_only,
+        "paired": paired,
+        "autoPairSupported": auto_pair_supported,
         "theme": theme,
     })
 }
@@ -1092,7 +1095,7 @@ mod tests {
         state.set_ingest_token(Some("mp_ing_theme_tok".into()));
 
         // Default theme: light / orange / isDark=false
-        let ping_default = build_ping_response(&state);
+        let ping_default = build_ping_response(&state, false);
         assert_eq!(
             ping_default["theme"],
             json!({ "themeMode": "light", "isDark": false, "accentPreset": "orange" })
@@ -1112,7 +1115,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            build_ping_response(&state)["theme"],
+            build_ping_response(&state, true)["theme"],
             json!({ "themeMode": "dark", "isDark": true, "accentPreset": "cobalt" })
         );
         assert_eq!(
@@ -1129,7 +1132,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            build_ping_response(&state)["theme"],
+            build_ping_response(&state, true)["theme"],
             json!({ "themeMode": "system", "isDark": true, "accentPreset": "emerald" })
         );
         assert_eq!(

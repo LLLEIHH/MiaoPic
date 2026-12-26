@@ -345,13 +345,13 @@ ColumnLayout {
         MSettingsRow {
             showDivider: false
             title: "浏览器采集插件"
-            description: "支持 Chrome / Edge / Firefox 拖拽与截图采集"
+            description: "安装插件后自动发现本机 MiaoPic，首次连接弹窗点「允许」即可（也可手动配对）"
 
             RowLayout {
                 spacing: 6
                 MButton {
                     text: "复制配对码"
-                    variant: "primary"
+                    variant: "default"
                     compact: true
                     onClicked: AiMcpController.copyIngestPairingCode()
                 }

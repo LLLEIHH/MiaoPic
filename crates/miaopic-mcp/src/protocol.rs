@@ -15,6 +15,8 @@ use miaopic_core::agent_tools::{
 use miaopic_core::db::ai_audit::ActionSource;
 use miaopic_core::error::MiaoError;
 
+use crate::pairing::{BrowserPairCallback, BrowserPairCancelCallback, PairingManager};
+
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 pub const MCP_SERVER_NAME: &str = "miaopic-mcp";
 pub const MCP_SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -56,6 +58,12 @@ pub struct McpRuntimeState {
     pub proposal_hook: RwLock<Option<ProposalCallback>>,
     /// 浏览器采集专用 Ingest Token（独立于 MCP 高权令牌，仅限 `/ingest/web-capture`）。
     pub ingest_token: RwLock<Option<String>>,
+    /// 浏览器扩展首次自动连接审批通知回调（触发桌面端「允许连接」弹窗）。
+    pub pair_hook: RwLock<Option<BrowserPairCallback>>,
+    /// 浏览器扩展主动取消待审批请求时的桌面端通知回调。
+    pub pair_cancel_hook: RwLock<Option<BrowserPairCancelCallback>>,
+    /// 浏览器扩展一键自动配对状态管理器（内存态、阅后即焚、防刷冷却）。
+    pub pairing: PairingManager,
 }
 
 impl McpRuntimeState {
@@ -69,6 +77,9 @@ impl McpRuntimeState {
             mutation_hook: RwLock::new(None),
             proposal_hook: RwLock::new(None),
             ingest_token: RwLock::new(None),
+            pair_hook: RwLock::new(None),
+            pair_cancel_hook: RwLock::new(None),
+            pairing: PairingManager::new(),
         }
     }
 
@@ -150,6 +161,14 @@ impl McpRuntimeState {
 
     pub fn set_ingest_token(&self, token: Option<String>) {
         *self.ingest_token.write() = token;
+    }
+
+    pub fn set_pair_hook(&self, hook: Option<BrowserPairCallback>) {
+        *self.pair_hook.write() = hook;
+    }
+
+    pub fn set_pair_cancel_hook(&self, hook: Option<BrowserPairCancelCallback>) {
+        *self.pair_cancel_hook.write() = hook;
     }
 }
 

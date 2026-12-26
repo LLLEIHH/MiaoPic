@@ -116,8 +116,22 @@ void AiMcpController::shutdown() {
     m_rustEventHandle.invalidate();
     miaopic_ai_register_event_listener(nullptr, nullptr);
     if (m_confirmOpen) {
-        resolveConfirm(false);
+        const QString reqId = m_pendingConfirm.value(QStringLiteral("requestId")).toString();
+        if (!reqId.isEmpty()) {
+            const QByteArray utf8 = reqId.toUtf8();
+            miaopic_agent_resolve_confirm(utf8.constData(), false);
+        }
+        m_confirmOpen = false;
+        m_pendingConfirm.clear();
     }
+    for (const QVariant& item : std::as_const(m_confirmQueue)) {
+        const QString qid = item.toMap().value(QStringLiteral("requestId")).toString();
+        if (!qid.isEmpty()) {
+            const QByteArray utf8 = qid.toUtf8();
+            miaopic_agent_resolve_confirm(utf8.constData(), false);
+        }
+    }
+    m_confirmQueue.clear();
     m_mcpRunning = false;
 }
 
@@ -709,12 +723,32 @@ void AiMcpController::undoBatch(const QString& batchId) {
 
 void AiMcpController::resolveConfirm(bool approved) {
     const QString reqId = m_pendingConfirm.value(QStringLiteral("requestId")).toString();
+    const bool isBrowserPairing =
+        m_pendingConfirm.value(QStringLiteral("kind")).toString() == QStringLiteral("browser_pairing");
+    bool resolved = false;
     if (!reqId.isEmpty()) {
         const QByteArray utf8 = reqId.toUtf8();
-        miaopic_agent_resolve_confirm(utf8.constData(), approved);
+        resolved = miaopic_agent_resolve_confirm(utf8.constData(), approved);
     }
-    m_confirmOpen = false;
-    m_pendingConfirm.clear();
+    if (isBrowserPairing && resolved) {
+        if (approved) {
+            showToast(QStringLiteral("已授权浏览器扩展自动连接 MiaoPic"), QStringLiteral("ok"));
+        } else {
+            showToast(QStringLiteral("已拒绝浏览器扩展的连接请求"), QStringLiteral("info"));
+        }
+    }
+    if (!m_confirmQueue.isEmpty()) {
+        m_pendingConfirm = m_confirmQueue.takeFirst().toMap();
+        m_confirmOpen = true;
+        if (m_pendingConfirm.value(QStringLiteral("kind")).toString() ==
+                QStringLiteral("browser_pairing") &&
+            m_shell) {
+            m_shell->raiseMainWindow();
+        }
+    } else {
+        m_confirmOpen = false;
+        m_pendingConfirm.clear();
+    }
     emit confirmChanged();
 }
 
@@ -771,9 +805,59 @@ void AiMcpController::handleRustEventOnGuiThread(const QString& eventType,
     }
 
     if (eventType == QStringLiteral("agent.confirm_required")) {
-        m_pendingConfirm = obj.toVariantMap();
+        const QVariantMap item = obj.toVariantMap();
+        const QString reqId = item.value(QStringLiteral("requestId")).toString();
+        const bool isBrowserPairing =
+            item.value(QStringLiteral("kind")).toString() == QStringLiteral("browser_pairing");
+        if (m_confirmOpen) {
+            if (!reqId.isEmpty() &&
+                m_pendingConfirm.value(QStringLiteral("requestId")).toString() == reqId) {
+                return;
+            }
+            for (const QVariant& queued : std::as_const(m_confirmQueue)) {
+                if (!reqId.isEmpty() &&
+                    queued.toMap().value(QStringLiteral("requestId")).toString() == reqId) {
+                    return;
+                }
+            }
+            m_confirmQueue.append(item);
+            return;
+        }
+        m_pendingConfirm = item;
         m_confirmOpen = true;
         emit confirmChanged();
+        if (isBrowserPairing && m_shell) {
+            m_shell->raiseMainWindow();
+        }
+        return;
+    }
+
+    if (eventType == QStringLiteral("agent.confirm_cancelled")) {
+        const QString reqId = obj.value(QStringLiteral("requestId")).toString();
+        if (reqId.isEmpty()) return;
+        if (m_confirmOpen &&
+            m_pendingConfirm.value(QStringLiteral("requestId")).toString() == reqId) {
+            if (!m_confirmQueue.isEmpty()) {
+                m_pendingConfirm = m_confirmQueue.takeFirst().toMap();
+                m_confirmOpen = true;
+                if (m_pendingConfirm.value(QStringLiteral("kind")).toString() ==
+                        QStringLiteral("browser_pairing") &&
+                    m_shell) {
+                    m_shell->raiseMainWindow();
+                }
+            } else {
+                m_confirmOpen = false;
+                m_pendingConfirm.clear();
+            }
+            emit confirmChanged();
+            return;
+        }
+        for (int i = m_confirmQueue.size() - 1; i >= 0; --i) {
+            if (m_confirmQueue.at(i).toMap().value(QStringLiteral("requestId")).toString() ==
+                reqId) {
+                m_confirmQueue.removeAt(i);
+            }
+        }
         return;
     }
 

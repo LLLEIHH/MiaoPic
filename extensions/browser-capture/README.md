@@ -37,11 +37,11 @@ node v3/extensions/browser-capture/scripts/build.mjs
 - `dist/chromium/` 与 `dist/miaopic-browser-capture-chromium.zip`（适用于 Chrome / Edge）
 - `dist/firefox/` 与 `dist/miaopic-browser-capture-firefox.zip`（适用于 Firefox MV3 `109+`）
 
-## 安装与一键配对
+## 安装与自动连接
 
 1. **Chrome / Edge**：打开 `chrome://extensions` 或 `edge://extensions` → 开启 **开发者模式** → **加载已解压的扩展程序** → 选择 `v3/extensions/browser-capture`（或 `dist/chromium`）。
 2. **Firefox**：打开 `about:debugging#/runtime/this-firefox` → **临时载入附加组件** → 选择 `dist/firefox/manifest.json`（或导入 `miaopic-browser-capture-firefox.zip`）。
-3. **配对**：打开 MiaoPic 桌面端（本地采集服务默认随软件自启）→ **偏好设置 → AI 与 MCP → 浏览器采集插件** → 点击 **「复制配对码」** → 点击浏览器工具栏的 MiaoPic 图标，粘贴配对码即可自动完成地址与密钥配对并校验连接。
+3. **首次自动连接**：打开 MiaoPic 桌面端（本地采集服务默认随软件自启），点击浏览器工具栏的 MiaoPic 图标或直接拖动/采集网页图片，扩展会自动发现本机端口并在桌面端弹出确认框，点击 **「允许连接」** 即可自动保存密钥并完成配对（此后永久免配对）。如需手动配对，仍可在桌面端 **偏好设置 → AI 与 MCP → 浏览器采集插件** 复制配对码粘贴。
 
 ## 站点适配器
 
