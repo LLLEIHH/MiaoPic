@@ -51,12 +51,9 @@ extern "system" {
 
 static RUST_PRIVATE_HEAP: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
-#[inline]
-fn get_or_init_private_heap() -> *mut c_void {
-    let existing = RUST_PRIVATE_HEAP.load(Ordering::Acquire);
-    if !existing.is_null() {
-        return existing;
-    }
+#[cold]
+#[inline(never)]
+fn init_private_heap_slow() -> *mut c_void {
     unsafe {
         let created = HeapCreate(0, 0, 0);
         if created.is_null() {
@@ -86,11 +83,20 @@ fn get_or_init_private_heap() -> *mut c_void {
 }
 
 #[inline]
+fn get_or_init_private_heap() -> *mut c_void {
+    let existing = RUST_PRIVATE_HEAP.load(Ordering::Acquire);
+    if !existing.is_null() {
+        return existing;
+    }
+    init_private_heap_slow()
+}
+
+#[inline]
 fn is_large_virtual(layout: Layout) -> bool {
     layout.size() >= LARGE_ALLOC_THRESHOLD && layout.align() <= VIRTUAL_ALLOC_MAX_ALIGN
 }
 
-#[inline]
+#[inline(never)]
 unsafe fn alloc_small_heap(heap: *mut c_void, layout: Layout, zeroed: bool) -> *mut u8 {
     let flags = if zeroed { HEAP_ZERO_MEMORY } else { 0 };
     if layout.align() <= NT_HEAP_GUARANTEED_ALIGN {
@@ -112,7 +118,7 @@ unsafe fn alloc_small_heap(heap: *mut c_void, layout: Layout, zeroed: bool) -> *
     aligned
 }
 
-#[inline]
+#[inline(never)]
 unsafe fn free_small_heap(heap: *mut c_void, ptr: *mut u8, layout: Layout) {
     if layout.align() <= NT_HEAP_GUARANTEED_ALIGN {
         let _ = HeapFree(heap, 0, ptr.cast::<c_void>());
@@ -123,6 +129,7 @@ unsafe fn free_small_heap(heap: *mut c_void, ptr: *mut u8, layout: Layout) {
 }
 
 /// 收缩 Rust 私有堆并将连续空闲段归还给 Windows。
+#[inline(never)]
 pub fn compact_rust_heap() {
     let heap = RUST_PRIVATE_HEAP.load(Ordering::Acquire);
     if !heap.is_null() {
@@ -134,7 +141,9 @@ pub fn compact_rust_heap() {
 
 pub struct MiaoWinAllocator;
 
+// 禁止在 fat LTO 下内联到数万个分配调用点，避免 `.text` 膨胀 ~3 MB 同时改善指令缓存局部性。
 unsafe impl GlobalAlloc for MiaoWinAllocator {
+    #[inline(never)]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if layout.size() == 0 {
             return layout.align() as *mut u8;
@@ -146,6 +155,7 @@ unsafe impl GlobalAlloc for MiaoWinAllocator {
         alloc_small_heap(get_or_init_private_heap(), layout, false)
     }
 
+    #[inline(never)]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if layout.size() == 0 {
             return layout.align() as *mut u8;
@@ -158,6 +168,7 @@ unsafe impl GlobalAlloc for MiaoWinAllocator {
         alloc_small_heap(get_or_init_private_heap(), layout, true)
     }
 
+    #[inline(never)]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if layout.size() == 0 || ptr.is_null() {
             return;
@@ -169,6 +180,7 @@ unsafe impl GlobalAlloc for MiaoWinAllocator {
         free_small_heap(get_or_init_private_heap(), ptr, layout);
     }
 
+    #[inline(never)]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         if new_size == 0 {
             self.dealloc(ptr, layout);
