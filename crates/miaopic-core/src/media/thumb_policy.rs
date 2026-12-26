@@ -63,7 +63,7 @@ impl ThumbTier {
         self.memory_budget_bytes_for_display(DisplayTier::L, total_system_ram_bytes)
     }
 
-    /// 结合显示器档位计算内存 LRU 上限：XL 质量档（1024 桶，单张 RGBA8 约 3–4 MiB）放宽至 192–256 MiB 防滚屏抖动。
+    /// 结合显示器档位计算未压缩 RGBA8 内存 LRU 上限（配合 L1B 压缩 WebP 字节缓存，将未压缩像素池收敛至 1.5–2 屏热区）。
     pub fn memory_budget_bytes_for_display(
         self,
         display_tier: DisplayTier,
@@ -71,12 +71,30 @@ impl ThumbTier {
     ) -> usize {
         const MIB: u64 = 1024 * 1024;
         match (self, display_tier) {
-            (Self::Speed, _) => (total_system_ram_bytes / 128).clamp(64 * MIB, 96 * MIB) as usize,
+            (Self::Speed, _) => (total_system_ram_bytes / 512).clamp(32 * MIB, 48 * MIB) as usize,
             (Self::Quality, DisplayTier::XL) => {
-                (total_system_ram_bytes / 48).clamp(192 * MIB, 256 * MIB) as usize
+                (total_system_ram_bytes / 256).clamp(64 * MIB, 96 * MIB) as usize
             }
             (Self::Quality, _) => {
-                (total_system_ram_bytes / 64).clamp(128 * MIB, 160 * MIB) as usize
+                (total_system_ram_bytes / 512).clamp(48 * MIB, 64 * MIB) as usize
+            }
+        }
+    }
+
+    /// 结合显示器档位计算 L1B 压缩 WebP 字节缓存上限（单张约 40–70 KB，16–32 MiB 可在内存中常驻 300–500 张热图免磁盘读）。
+    pub fn compressed_memory_budget_bytes_for_display(
+        self,
+        display_tier: DisplayTier,
+        total_system_ram_bytes: u64,
+    ) -> usize {
+        const MIB: u64 = 1024 * 1024;
+        match (self, display_tier) {
+            (Self::Speed, _) => (total_system_ram_bytes / 1024).clamp(12 * MIB, 16 * MIB) as usize,
+            (Self::Quality, DisplayTier::XL) => {
+                (total_system_ram_bytes / 512).clamp(24 * MIB, 32 * MIB) as usize
+            }
+            (Self::Quality, _) => {
+                (total_system_ram_bytes / 1024).clamp(16 * MIB, 24 * MIB) as usize
             }
         }
     }

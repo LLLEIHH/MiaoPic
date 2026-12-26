@@ -212,7 +212,7 @@ Item {
             const cols = Math.max(1, AppShellController.galleryColumns)
             const gap = cols >= 7 ? 10 : 14
             const colW = Math.max(64, (viewport.width - (cols - 1) * gap) / cols)
-            const physLong = colW * AppShellController.windowDpr * 1.4
+            const physLong = colW * AppShellController.windowDpr * 1.12
             const bucket = AppShellController.recommendedThumbBucket
             let edge = 1024
             if (physLong <= 384) edge = 384
@@ -292,8 +292,9 @@ Item {
     Image {
         id: galleryGridLutTex
         width: 1089; height: 33; z: -20; opacity: 0.001
+        visible: ColorController.gridLutActive
         asynchronous: false; cache: false; smooth: true; mipmap: false
-        source: ColorController.gridLutUrl
+        source: ColorController.gridLutActive ? ColorController.gridLutUrl : ""
     }
 
     Rectangle {
@@ -304,7 +305,7 @@ Item {
 
     FolderCardAtlas {
         id: folderCardAtlas
-        active: galleryRoot.hasSubfolders && galleryRoot.visible
+        active: galleryRoot.hasSubfolders && galleryRoot.visible && subfolderSection.visible
         Binding on cardWidth {
             value: subfolderSection.cardWidth
             when: !galleryRoot.inspectorTransitionActive && !galleryRoot.transitionFrozen

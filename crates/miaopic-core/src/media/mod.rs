@@ -93,7 +93,7 @@ pub use thumb_engine::{
     ThumbEngine, ThumbEngineConfig, ThumbEngineStats, ThumbRequest, ThumbResolveOutput,
     ThumbUpgradeEvent, DEFAULT_DISK_QUOTA_MB,
 };
-pub use thumb_lru::{CachedThumbPixels, ThumbMemKey, ThumbMemoryLru, ThumbMemoryStats};
+pub use thumb_lru::{CachedThumbPixels, ThumbMemKey, ThumbMemoryLru, ThumbMemoryStats, ThumbWebpLru};
 pub use thumb_policy::{
     config_for_tier, init_global_rayon_pool, plan_thumb_geometry, quantize_disk_bucket,
     should_skip_disk_thumb, DisplayTier, SourceCropRect, ThumbGeometryPlan, ThumbTier,

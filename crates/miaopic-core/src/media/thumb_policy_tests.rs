@@ -159,22 +159,42 @@ fn webp_config_and_memory_budgets_match_spec() {
 
     const GIB: u64 = 1024 * 1024 * 1024;
     const MIB: usize = 1024 * 1024;
-    assert_eq!(ThumbTier::Speed.memory_budget_bytes(8 * GIB), 64 * MIB);
-    assert_eq!(ThumbTier::Speed.memory_budget_bytes(32 * GIB), 96 * MIB);
-    assert_eq!(ThumbTier::Quality.memory_budget_bytes(8 * GIB), 128 * MIB);
-    assert_eq!(ThumbTier::Quality.memory_budget_bytes(32 * GIB), 160 * MIB);
-    // XL 档 1024 质量桶放宽至 192–256 MiB，避免高分屏滚屏 LRU 抖动
+    assert_eq!(ThumbTier::Speed.memory_budget_bytes(8 * GIB), 32 * MIB);
+    assert_eq!(ThumbTier::Speed.memory_budget_bytes(32 * GIB), 48 * MIB);
+    assert_eq!(ThumbTier::Quality.memory_budget_bytes(8 * GIB), 48 * MIB);
+    assert_eq!(ThumbTier::Quality.memory_budget_bytes(32 * GIB), 64 * MIB);
+    // XL 档 1024 质量桶配 64–96 MiB 未压缩热像素池 + 24–32 MiB 压缩 WebP 二级池
     assert_eq!(
         ThumbTier::Quality.memory_budget_bytes_for_display(DisplayTier::XL, 8 * GIB),
-        192 * MIB
+        64 * MIB
     );
     assert_eq!(
-        ThumbTier::Quality.memory_budget_bytes_for_display(DisplayTier::XL, 16 * GIB),
-        256 * MIB
+        ThumbTier::Quality.memory_budget_bytes_for_display(DisplayTier::XL, 32 * GIB),
+        96 * MIB
     );
     assert_eq!(
         ThumbTier::Speed.memory_budget_bytes_for_display(DisplayTier::XL, 32 * GIB),
-        96 * MIB
+        48 * MIB
+    );
+    assert_eq!(
+        ThumbTier::Speed.compressed_memory_budget_bytes_for_display(DisplayTier::L, 8 * GIB),
+        12 * MIB
+    );
+    assert_eq!(
+        ThumbTier::Speed.compressed_memory_budget_bytes_for_display(DisplayTier::L, 32 * GIB),
+        16 * MIB
+    );
+    assert_eq!(
+        ThumbTier::Quality.compressed_memory_budget_bytes_for_display(DisplayTier::L, 8 * GIB),
+        16 * MIB
+    );
+    assert_eq!(
+        ThumbTier::Quality.compressed_memory_budget_bytes_for_display(DisplayTier::L, 32 * GIB),
+        24 * MIB
+    );
+    assert_eq!(
+        ThumbTier::Quality.compressed_memory_budget_bytes_for_display(DisplayTier::XL, 32 * GIB),
+        32 * MIB
     );
     let workers = recommended_worker_threads();
     assert!((2..=4).contains(&workers), "前台交互工作线程数应受控于 min(物理核数, 4)，实测 {workers}");

@@ -803,7 +803,15 @@ int main(int argc, char* argv[]) {
                                                 const bool galleryMenuOpened =
                                                     isMenuOpen(assetMenu);
                                                 QMetaObject::invokeMethod(assetMenu, "close");
-                                                QCoreApplication::processEvents();
+                                                {
+                                                    QElapsedTimer closeWait;
+                                                    closeWait.start();
+                                                    while (isMenuOpen(assetMenu) &&
+                                                           closeWait.elapsed() < 350) {
+                                                        QCoreApplication::processEvents(
+                                                            QEventLoop::AllEvents, 16);
+                                                    }
+                                                }
 
                                                 // 2) 打开大图后在相同缩略图与侧栏位置右键，底层菜单绝不能弹出
                                                 QMetaObject::invokeMethod(lightboxLoader, "openAt",

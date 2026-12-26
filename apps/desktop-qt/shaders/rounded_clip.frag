@@ -14,6 +14,9 @@ layout(std140, binding = 0) uniform buf {
     float topRadius;
     float bottomRadius;
     float lutEnabled;
+    float _pad0;
+    float _pad1;
+    float _pad2;
 };
 
 layout(binding = 1) uniform sampler2D source;

@@ -56,6 +56,12 @@ pub mod sync_ops;
 pub mod thumb;
 pub mod tile_api;
 pub mod watcher_ops;
+#[cfg(windows)]
+pub mod win_alloc;
+
+#[cfg(windows)]
+#[global_allocator]
+static MIAOPIC_GLOBAL_ALLOC: win_alloc::MiaoWinAllocator = win_alloc::MiaoWinAllocator;
 
 use std::ffi::{c_char, c_void};
 

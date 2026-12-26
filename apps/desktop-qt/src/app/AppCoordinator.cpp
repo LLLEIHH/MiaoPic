@@ -229,8 +229,8 @@ QQuickWindow* AppCoordinator::attachQmlEngine(QQmlApplicationEngine& engine, QGu
     QPointer<QQmlEngine> enginePtr(&engine);
     connect(&m_idleTrimTimer, &QTimer::timeout, this, [this, enginePtr]() {
         if (m_tornDown) return;
-        // 异步将 Rust LRU 收缩到 96MB（保留当前活跃预览与首屏暖缓存，不阻塞 GUI 主线程）
-        m_mediaLabController.trimMemory(96);
+        // 失焦 15s 后异步将 Rust LRU 收缩到 24MB 并压缩私有堆与 SQLite 页缓存（保留首屏暖缓存与 L1B WebP 池）
+        m_mediaLabController.trimMemory(24);
         if (enginePtr) enginePtr->collectGarbage();
     });
     connect(&app, &QGuiApplication::applicationStateChanged, this,

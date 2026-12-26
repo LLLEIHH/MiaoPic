@@ -42,7 +42,12 @@ MasonryViewportItem::MasonryViewportItem(QQuickItem* parent) : QQuickItem(parent
             m_scrolling = false;
             emit scrollingChanged();
         }
-        if (!m_lodSettled) {
+    });
+
+    // 质量档静止高清 LOD 延后至停滚 420ms 触发，避免连续浏览间隙短暂停顿即涌入大量原图解码与 D3D11 纹理上传
+    initSingleShot(m_lodSettleTimer, 420);
+    connect(&m_lodSettleTimer, &QTimer::timeout, this, [this]() {
+        if (!m_lodSettled && !m_layoutTransitionActive) {
             m_lodSettled = true;
             broadcastActiveCardProp(CardProp::LodSettled, true);
         }
@@ -55,8 +60,8 @@ MasonryViewportItem::MasonryViewportItem(QQuickItem* parent) : QQuickItem(parent
         if (!m_scrollbarDragging) setFastScrolling(false);
     });
 
-    initSingleShot(m_poolTrimTimer, 2500);
-    connect(&m_poolTrimTimer, &QTimer::timeout, this, [this]() { trimFreePool(56); });
+    initSingleShot(m_poolTrimTimer, 1500);
+    connect(&m_poolTrimTimer, &QTimer::timeout, this, [this]() { trimFreePool(16); });
 }
 
 void MasonryViewportItem::setCardDelegate(QQmlComponent* delegate) {
@@ -204,6 +209,7 @@ void MasonryViewportItem::setScrollY(double y) {
         m_fastScrollSettleTimer.start(50);
     }
     m_scrollIdleTimer.start();
+    m_lodSettleTimer.start();
     emit scrollYChanged();
     scheduleSyncVisibleCards(false);
 }
@@ -434,7 +440,7 @@ void MasonryViewportItem::syncVisibleCards(bool forceUpdateGeometry) {
     const auto buf = m_buffer;
     const auto idxPtr = m_index;
 
-    constexpr size_t kMaxFreePool = 80;
+    constexpr size_t kMaxFreePool = 28;
     auto recycleItem = [this](QQuickItem* item) {
         if (!item) return;
         ensureCardPropCache(item);
@@ -592,7 +598,7 @@ void MasonryViewportItem::syncVisibleCards(bool forceUpdateGeometry) {
     if (curDataEpoch != 0) m_syncedDataEpoch = curDataEpoch;
     maybeTriggerThumbPrefetch(forceUpdateGeometry || datasetChanged);
 
-    if (m_freePool.size() > 56) m_poolTrimTimer.start();
+    if (m_freePool.size() > 16) m_poolTrimTimer.start();
 }
 
 void MasonryViewportItem::maybeTriggerThumbPrefetch(bool force) {

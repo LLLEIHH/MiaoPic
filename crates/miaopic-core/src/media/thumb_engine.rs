@@ -20,7 +20,9 @@ use super::thumb_generate::{
     check_cancelled, decode_cached_webp_to_pixels, generate_lod_pixels, generate_thumb_pixels,
     GeneratedThumb,
 };
-use super::thumb_lru::{CachedThumbPixels, ThumbMemKey, ThumbMemoryLru, ThumbMemoryStats};
+use super::thumb_lru::{
+    CachedThumbPixels, ThumbMemKey, ThumbMemoryLru, ThumbMemoryStats, ThumbWebpLru,
+};
 use super::thumb_policy::{
     detect_system_memory_bytes, init_global_rayon_pool, quantize_disk_bucket,
     recommended_worker_threads, DisplayTier, ThumbTier,
@@ -481,6 +483,7 @@ pub struct ThumbEngine {
     cache: CacheStore,
     index: Arc<ThumbCacheIndex>,
     lru: ThumbMemoryLru,
+    webp_lru: ThumbWebpLru,
     scheduler: ThumbScheduler,
     /// 重型原图解码/懒升级隔离双通道：防止慢原图占满 `DecodeGate` 阻塞快速 SSD 缓存命中工作线程。
     heavy_scheduler: ThumbScheduler,
@@ -522,11 +525,14 @@ impl ThumbEngine {
         let index = Arc::new(ThumbCacheIndex::open(&root)?);
         let ram = detect_system_memory_bytes();
         let budget = config.tier.memory_budget_bytes_for_display(config.display_tier, ram);
+        let webp_budget =
+            config.tier.compressed_memory_budget_bytes_for_display(config.display_tier, ram);
 
         Ok(Arc::new(Self {
             cache,
             index,
             lru: ThumbMemoryLru::new(budget),
+            webp_lru: ThumbWebpLru::new(webp_budget),
             scheduler: ThumbScheduler::new(recommended_worker_threads()),
             heavy_scheduler: ThumbScheduler::new(2),
             handoff_cancels: Mutex::new(HashMap::with_capacity(32)),
@@ -603,6 +609,8 @@ impl ThumbEngine {
     /// 热更新档位 / 显示档位 / 磁盘配额 / 同步目录（严禁清空既有磁盘与内存缓存，§3.2；非阻塞取消旧预热）。
     pub fn reconfigure(&self, next: ThumbEngineConfig) {
         let budget = next.tier.memory_budget_bytes_for_display(next.display_tier, self.system_ram_bytes);
+        let webp_budget =
+            next.tier.compressed_memory_budget_bytes_for_display(next.display_tier, self.system_ram_bytes);
         let (sync_changed, bucket_changed) = {
             let mut guard = self.config.write();
             let sync_changed = guard.sync_thumbs_dir != next.sync_thumbs_dir;
@@ -619,6 +627,7 @@ impl ThumbEngine {
             self.cancel_nas_prewarm();
         }
         self.lru.set_max_bytes(budget);
+        self.webp_lru.set_max_bytes(webp_budget);
     }
 
     /// 注册后台懒升级完成监听器（供 FFI 推送 `thumb:upgraded` 事件至 Qt）。
@@ -770,18 +779,38 @@ impl ThumbEngine {
     fn has_local_disk_cache_hint(&self, req: &ThumbRequest) -> bool {
         if let Some(rec) = self.index.get(&req.asset_id) {
             if !rec.source_hash.is_empty()
-                && self.cache.contains_bucket_thumb(rec.bucket_size, &rec.source_hash)
+                && (self.webp_lru.contains_borrowed(rec.bucket_size, &rec.source_hash)
+                    || self.cache.contains_bucket_thumb(rec.bucket_size, &rec.source_hash))
             {
                 return true;
             }
         }
         if let Some(kh) = valid_known_hash(req.known_file_hash.as_deref()) {
             let bucket = quantize_disk_bucket(req.bucket);
-            if self.cache.contains_bucket_thumb(bucket, kh) {
+            if self.webp_lru.contains_borrowed(bucket, kh)
+                || self.cache.contains_bucket_thumb(bucket, kh)
+            {
                 return true;
             }
         }
         false
+    }
+
+    fn read_bucket_thumb_cached(
+        &self,
+        bucket: u32,
+        source_hash: &str,
+        start_gen: u64,
+    ) -> Option<Arc<[u8]>> {
+        if let Some(hit) = self.webp_lru.get_borrowed(bucket, source_hash) {
+            return Some(hit);
+        }
+        let disk_bytes = self.cache.read_bucket_thumb(bucket, source_hash)?;
+        let shared: Arc<[u8]> = Arc::from(disk_bytes.into_boxed_slice());
+        let _ = self.clear_fence.run_if_current(start_gen, || {
+            self.webp_lru.insert(bucket, source_hash, Arc::clone(&shared));
+        });
+        Some(shared)
     }
 
     /// 启动首屏零额外内存预热：仅把本机 SSD 已有 WebP 的前至多 24 张缩略图并发解码进既有 `ThumbMemoryLru`。
@@ -1018,7 +1047,7 @@ impl ThumbEngine {
                         && rec.thumb_width.max(rec.thumb_height) >= req.lod_max_edge
                     {
                         if let Some(pixels) =
-                            self.try_decode_index_record(&rec, 0, effective_mtime, cancel)
+                            self.try_decode_index_record(&rec, 0, effective_mtime, start_gen, cancel)
                         {
                             if pixels.width.max(pixels.height) >= req.lod_max_edge {
                                 let now = now_ms();
@@ -1067,8 +1096,10 @@ impl ThumbEngine {
                 }
             };
             if hash_ok && mtime_ok && !rec.source_hash.is_empty() {
+                let decode_edge =
+                    effective_decode_edge(bucket, rec.bucket_size, req.requested_edge);
                 if let Some(pixels) =
-                    self.try_decode_index_record(&rec, req.requested_edge, effective_mtime, cancel)
+                    self.try_decode_index_record(&rec, decode_edge, effective_mtime, start_gen, cancel)
                 {
                     let _ = self.clear_fence.run_if_current(start_gen, || {
                         self.index.touch_accessed(&req.asset_id, now);
@@ -1180,10 +1211,13 @@ impl ThumbEngine {
         if let Some(rec) = self.index.get(&req.asset_id) {
             let hash_ok = req_known_hash.is_none_or(|kh| rec.source_hash == kh);
             if hash_ok {
+                let decode_edge =
+                    effective_decode_edge(bucket, rec.bucket_size, req.requested_edge);
                 if let Some(pixels) = self.try_decode_index_record(
                     &rec,
-                    req.requested_edge,
+                    decode_edge,
                     rec.file_mtime_ns,
+                    start_gen,
                     cancel,
                 ) {
                     let exact = rec.bucket_size >= bucket
@@ -1199,14 +1233,19 @@ impl ThumbEngine {
             {
                 let b = quantize_disk_bucket(found_bucket);
                 let found_tier = infer_shared_tier_for(b, req.display_tier);
+                let shared_webp: Arc<[u8]> = Arc::from(webp_bytes.into_boxed_slice());
+                let _ = self.clear_fence.run_if_current(start_gen, || {
+                    self.webp_lru.insert(b, known_hash, Arc::clone(&shared_webp));
+                });
+                let decode_edge = effective_decode_edge(bucket, b, req.requested_edge);
                 if let Ok(pixels) = decode_cached_webp_to_pixels(
-                    &webp_bytes,
+                    &shared_webp,
                     local_path,
                     known_hash.to_string(),
                     b,
                     found_tier,
                     false,
-                    req.requested_edge,
+                    decode_edge,
                     0,
                     cancel,
                 ) {
@@ -1223,12 +1262,13 @@ impl ThumbEngine {
         rec: &ThumbCacheRecord,
         requested_edge: u32,
         file_mtime_ns: i64,
+        start_gen: u64,
         cancel: &AtomicBool,
     ) -> Option<Arc<CachedThumbPixels>> {
         if rec.source_hash.is_empty() {
             return None;
         }
-        let webp_bytes = self.cache.read_bucket_thumb(rec.bucket_size, &rec.source_hash)?;
+        let webp_bytes = self.read_bucket_thumb_cached(rec.bucket_size, &rec.source_hash, start_gen)?;
         let cache_path = self.cache.bucket_thumb_path(rec.bucket_size, &rec.source_hash).ok()?;
         decode_cached_webp_to_pixels(
             &webp_bytes,
@@ -1328,6 +1368,11 @@ impl ThumbEngine {
             if !committed {
                 return;
             }
+            if let Some(bytes) = gen.webp_bytes.as_deref() {
+                let _ = self.clear_fence.run_if_current(start_gen, || {
+                    self.webp_lru.insert(bucket, &gen.pixels.source_hash, Arc::from(bytes));
+                });
+            }
             self.maybe_schedule_quota_eviction();
             if let (Some(dir), Some(webp_bytes)) = (sync_dir, gen.webp_bytes.take()) {
                 self.schedule_shared_upload(
@@ -1381,14 +1426,19 @@ impl ThumbEngine {
             };
 
         let byte_size = webp_bytes.len() as u64;
+        let shared_webp: Arc<[u8]> = Arc::from(webp_bytes.into_boxed_slice());
+        let _ = self.clear_fence.run_if_current(start_gen, || {
+            self.webp_lru.insert(found_bucket, known_hash, Arc::clone(&shared_webp));
+        });
+        let decode_edge = effective_decode_edge(target_bucket, found_bucket, req.requested_edge);
         let pixels = decode_cached_webp_to_pixels(
-            &webp_bytes,
+            &shared_webp,
             local_path,
             known_hash.to_string(),
             found_bucket,
             found_tier,
             false,
-            req.requested_edge,
+            decode_edge,
             file_mtime_ns,
             cancel,
         )
@@ -1411,7 +1461,7 @@ impl ThumbEngine {
                         source_hash: known_hash.to_string(),
                         color_pipe_ver: COLOR_PIPE_VERSION,
                     },
-                    Some(webp_bytes.as_slice()),
+                    Some(&shared_webp),
                 );
             });
         }
@@ -1665,6 +1715,7 @@ impl ThumbEngine {
         self.cancel_bg_pregen();
         let _fence = self.clear_fence.begin_clear();
         self.lru.clear();
+        self.webp_lru.clear();
         self.index.clear_all()?;
         let thumbs_dir = self.cache.root().join("thumbs");
         if thumbs_dir.exists() {
@@ -1682,12 +1733,19 @@ impl ThumbEngine {
     /// 色彩配置切换后平滑失效色彩管线：清空内存 LRU 并将磁盘索引标记为旧版以便后台懒刷新。
     pub fn invalidate_color_pipeline(&self) -> MiaoResult<()> {
         self.lru.clear();
+        self.webp_lru.clear();
         self.index.mark_color_pipeline_stale()
     }
 
     /// 主动收缩内存 LRU 占用至 `target_bytes` 以下（保留额定上限不变，供闲置/切库/关闭大图后回收内存）。
     pub fn trim_memory(&self, target_bytes: usize) -> ThumbMemoryStats {
         self.lru.trim_to_bytes(target_bytes);
+        let webp_target = if target_bytes == 0 {
+            0
+        } else {
+            (target_bytes / 3).min(8 * 1024 * 1024)
+        };
+        self.webp_lru.trim_to_bytes(webp_target);
         self.lru.stats()
     }
 
@@ -1731,6 +1789,19 @@ impl ThumbEngine {
 #[inline]
 fn valid_known_hash(h: Option<&str>) -> Option<&str> {
     h.map(str::trim).filter(|s| s.len() >= 8)
+}
+
+/// 当请求的像素桶低于磁盘已有 WebP 桶（如质量档切性能档 768→512 且 `requested_edge == 0`）时，
+/// 仍按目标桶在 libwebp 解码期直接缩放，避免无谓解码高分辨率 RGBA8 缓冲浪费内存。
+#[inline]
+fn effective_decode_edge(requested_bucket: u32, found_bucket: u32, requested_edge: u32) -> u32 {
+    if requested_edge > 0 {
+        requested_edge.min(requested_bucket)
+    } else if found_bucket > requested_bucket {
+        requested_bucket
+    } else {
+        0
+    }
 }
 
 /// 比较磁盘索引记录的 `mtime_ns` 与当前文件 `mtime_ns`（兼容整毫秒时间戳与 NTFS 100ns 精度双向对比）。

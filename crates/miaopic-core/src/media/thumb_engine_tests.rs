@@ -1734,3 +1734,129 @@ fn cancelled_heavy_handoff_clears_pending_high_yield_and_handoff_map() {
     );
     engine.shutdown();
 }
+
+#[test]
+fn webp_lru_serves_compressed_ram_hit_after_rgba_eviction() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cache_dir = tmp.path().join("cache");
+    let src_path = tmp.path().join("photo.png");
+    std::fs::write(&src_path, testdata::solid_png(1200, 900, [90, 140, 210, 255])).unwrap();
+
+    let engine = ThumbEngine::new(
+        &cache_dir,
+        ThumbEngineConfig {
+            tier: ThumbTier::Quality,
+            display_tier: DisplayTier::L,
+            disk_quota_mb: 256,
+            sync_thumbs_dir: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cancel = AtomicBool::new(false);
+    let req = ThumbRequest {
+        asset_id: "asset/webp_l1b".into(),
+        source_path: src_path,
+        known_file_hash: None,
+        bucket: 768,
+        tier: ThumbTier::Quality,
+        display_tier: DisplayTier::L,
+        priority: ThumbPriority::High,
+        lod_max_edge: 0,
+        requested_edge: 0,
+        cache_only: false,
+    };
+
+    let first = engine.resolve_blocking(&req, &cancel).unwrap();
+    assert!(!first.from_cache);
+    assert!(engine.webp_lru.stats().entries >= 1, "首次落盘后应填充 L1B 压缩 WebP 缓存");
+
+    // 仅清空未压缩 RGBA8 LRU 并删除磁盘 WebP 文件，验证回滚请求直接命中 L1B 内存 WebP 缓存零磁盘读
+    engine.lru.clear();
+    assert_eq!(engine.stats().memory.entries, 0);
+    let cache_path = first.pixels.cache_path.clone();
+    assert!(cache_path.exists());
+    std::fs::remove_file(&cache_path).unwrap();
+
+    let second = engine
+        .resolve_blocking(&ThumbRequest { cache_only: true, ..req.clone() }, &cancel)
+        .expect("RGBA8 淘汰后应直接命中 L1B 压缩 WebP 内存缓存并 SIMD 解码");
+    assert!(second.from_cache);
+    assert_eq!((second.pixels.width, second.pixels.height), (first.pixels.width, first.pixels.height));
+
+    // trim_memory(0) 同步收缩两级内存池
+    engine.trim_memory(0);
+    assert_eq!(engine.stats().memory.entries, 0);
+    assert_eq!(engine.webp_lru.stats().entries, 0);
+    engine.shutdown();
+}
+
+#[test]
+fn speed_mode_scales_down_existing_quality_disk_webp_to_target_bucket() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cache_dir = tmp.path().join("cache");
+    let src_path = tmp.path().join("landscape.png");
+    std::fs::write(&src_path, testdata::solid_png(1600, 1200, [180, 120, 60, 255])).unwrap();
+
+    let engine = ThumbEngine::new(
+        &cache_dir,
+        ThumbEngineConfig {
+            tier: ThumbTier::Quality,
+            display_tier: DisplayTier::L,
+            disk_quota_mb: 256,
+            sync_thumbs_dir: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cancel = AtomicBool::new(false);
+
+    // 1) 先在 Quality (bucket=768) 生成 768 桶 WebP（4:3 -> 780×585）
+    let qual = engine
+        .resolve_blocking(
+            &ThumbRequest {
+                asset_id: "asset/speed_downscale".into(),
+                source_path: src_path.clone(),
+                known_file_hash: None,
+                bucket: 768,
+                tier: ThumbTier::Quality,
+                display_tier: DisplayTier::L,
+                priority: ThumbPriority::High,
+                lod_max_edge: 0,
+                requested_edge: 0,
+                cache_only: false,
+            },
+            &cancel,
+        )
+        .unwrap();
+    assert!(qual.pixels.width >= 700, "Quality 768 桶宽度应 >= 700，实测 {}", qual.pixels.width);
+
+    // 2) 切到 Speed (bucket=512, requested_edge=0) 并清空 RGBA8 缓存后复用已有 768 盘缓存：
+    //    必须在 libwebp 解码期直接缩放到 512 桶，而不是解出完整 780×585
+    engine.lru.clear();
+    let speed = engine
+        .resolve_blocking(
+            &ThumbRequest {
+                asset_id: "asset/speed_downscale".into(),
+                source_path: src_path,
+                known_file_hash: None,
+                bucket: 512,
+                tier: ThumbTier::Speed,
+                display_tier: DisplayTier::L,
+                priority: ThumbPriority::High,
+                lod_max_edge: 0,
+                requested_edge: 0,
+                cache_only: false,
+            },
+            &cancel,
+        )
+        .unwrap();
+    assert!(speed.from_cache);
+    assert!(
+        speed.pixels.width <= 540 && speed.pixels.height <= 420,
+        "Speed 512 桶命中 768 磁盘 WebP 时应降采样至 512 规格，实测 {}x{}",
+        speed.pixels.width,
+        speed.pixels.height
+    );
+    engine.shutdown();
+}

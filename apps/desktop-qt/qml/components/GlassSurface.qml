@@ -28,7 +28,7 @@ Item {
     property int captureEpoch: 0
     property bool throttleActive: false
     property bool freezeBackdrop: false
-    property int throttleIntervalMs: 60
+    property int throttleIntervalMs: 110
 
     function scheduleBackdropUpdate(): void {
         if (blurPipelineLoader.item) blurPipelineLoader.item.scheduleCapture()
@@ -240,31 +240,44 @@ Item {
                         visible: false
                     }
 
-                    Rectangle {
-                        id: glassMask
+                    readonly property bool needCornerMask: root.cornerRadius > 0.5 && !root.adaptiveContentTint
+
+                    // 仅圆角且未走解析式 SDF 自适应合成时实例化单通道 Alpha 掩码 FBO（顶栏直边彻底免除掩码 FBO）
+                    Loader {
+                        id: glassMaskLoader
                         anchors.fill: parent
-                        radius: root.cornerRadius
-                        color: "#FFFFFF"
-                        antialiasing: true
-                        visible: false
-                        layer.enabled: true
-                        // 掩码仅需单通道 Alpha，相比默认 RGBA8 削减 75% FBO 显存与带宽
-                        layer.format: ShaderEffectSource.Alpha
-                        layer.smooth: true
+                        active: needCornerMask
+                        sourceComponent: Component {
+                            Rectangle {
+                                anchors.fill: parent
+                                radius: root.cornerRadius
+                                color: "#FFFFFF"
+                                antialiasing: true
+                                visible: false
+                                layer.enabled: true
+                                // 掩码仅需单通道 Alpha，相比默认 RGBA8 削减 75% FBO 显存与带宽
+                                layer.format: ShaderEffectSource.Alpha
+                                layer.smooth: true
+                            }
+                        }
                     }
 
+                    // 自适应合成模式（顶栏等）下将 MultiEffect 缩放至 0.5× 并同步折半 blurMax，保持等效 64px 柔焦半径且削减 75% 模糊金字塔 FBO
                     MultiEffect {
                         id: blurEffect
-                        anchors.fill: parent
+                        x: 0
+                        y: 0
+                        width: root.adaptiveContentTint ? Math.max(1, Math.round(parent.width * 0.5)) : parent.width
+                        height: root.adaptiveContentTint ? Math.max(1, Math.round(parent.height * 0.5)) : parent.height
                         source: backdropCapture
                         autoPaddingEnabled: false
                         blurEnabled: true
-                        blurMax: root.blurMax
+                        blurMax: root.adaptiveContentTint ? Math.max(8, Math.round(root.blurMax * 0.5)) : root.blurMax
                         blur: root.blurStrength
                         blurMultiplier: root.blurMultiplier
                         saturation: Theme.glassSaturation
-                        maskEnabled: true
-                        maskSource: glassMask
+                        maskEnabled: needCornerMask && glassMaskLoader.item !== null
+                        maskSource: needCornerMask ? glassMaskLoader.item : null
                         maskThresholdMin: 0.5
                         maskSpreadAtMin: 0.5
                     }
@@ -291,9 +304,10 @@ Item {
                                     live: root.blurActive && root.liveBackdrop && !root.freezeBackdrop && !root.throttleActive && !AppShellController.galleryFastScrolling
                                     smooth: true
                                     textureSize: {
+                                        const s = Math.max(0.15, Math.min(0.5, root.backdropCaptureScale))
                                         const w = root.latchedWidth > 1 ? root.latchedWidth : root.width
                                         const h = root.latchedHeight > 1 ? root.latchedHeight : root.height
-                                        return Qt.size(Math.max(1, Math.round(w * 0.5)), Math.max(1, Math.round(h * 0.5)))
+                                        return Qt.size(Math.max(1, Math.round(w * s)), Math.max(1, Math.round(h * s)))
                                     }
                                     visible: false
                                 }

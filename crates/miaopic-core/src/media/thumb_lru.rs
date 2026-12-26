@@ -289,3 +289,166 @@ impl ThumbMemoryLru {
         ThumbMemoryStats { entries: st.entry_count, used_bytes: st.used_bytes, max_bytes: st.max_bytes }
     }
 }
+
+/// L1B 压缩 WebP 字节 LRU 缓存（按 `(bucket, source_hash)` 内容寻址，零拷贝 `Arc<[u8]>` 共享）：
+/// 在较小字节预算（16–32 MiB）内常驻数百张缩略图压缩字节，回滚命中时省去磁盘 open/read 并 1–2ms SIMD 复原。
+struct WebpLruEntry {
+    bytes: Arc<[u8]>,
+    weight: usize,
+    stamp: u64,
+}
+
+struct WebpLruState {
+    map: HashMap<Arc<str>, Vec<(u32, WebpLruEntry)>>,
+    order: BTreeMap<u64, (Arc<str>, u32)>,
+    entry_count: usize,
+    used_bytes: usize,
+    max_bytes: usize,
+    next_stamp: u64,
+}
+
+impl WebpLruState {
+    fn next_stamp(&mut self) -> u64 {
+        let s = self.next_stamp;
+        self.next_stamp = self.next_stamp.wrapping_add(1).max(1);
+        s
+    }
+
+    fn remove_slot(&mut self, source_hash: &str, bucket: u32, remove_from_order: bool) {
+        let mut empty = false;
+        if let Some(slots) = self.map.get_mut(source_hash) {
+            if let Some(pos) = slots.iter().position(|(b, _)| *b == bucket) {
+                let (_, prev) = slots.swap_remove(pos);
+                if remove_from_order {
+                    self.order.remove(&prev.stamp);
+                }
+                self.used_bytes = self.used_bytes.saturating_sub(prev.weight);
+                self.entry_count = self.entry_count.saturating_sub(1);
+            }
+            empty = slots.is_empty();
+        }
+        if empty {
+            self.map.remove(source_hash);
+        }
+    }
+
+    fn evict_to(&mut self, limit_bytes: usize) {
+        while self.used_bytes > limit_bytes {
+            let Some((&oldest_stamp, _)) = self.order.iter().next() else { break };
+            let Some((oldest_hash, oldest_bucket)) = self.order.remove(&oldest_stamp) else { break };
+            self.remove_slot(&oldest_hash, oldest_bucket, false);
+        }
+    }
+}
+
+pub struct ThumbWebpLru {
+    state: Mutex<WebpLruState>,
+}
+
+impl std::fmt::Debug for ThumbWebpLru {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let st = self.stats();
+        f.debug_struct("ThumbWebpLru")
+            .field("entries", &st.entries)
+            .field("used_bytes", &st.used_bytes)
+            .field("max_bytes", &st.max_bytes)
+            .finish()
+    }
+}
+
+impl ThumbWebpLru {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            state: Mutex::new(WebpLruState {
+                map: HashMap::with_capacity(512),
+                order: BTreeMap::new(),
+                entry_count: 0,
+                used_bytes: 0,
+                max_bytes: max_bytes.max(4 * 1024 * 1024),
+                next_stamp: 1,
+            }),
+        }
+    }
+
+    pub fn contains_borrowed(&self, bucket: u32, source_hash: &str) -> bool {
+        let st = self.state.lock();
+        st.map
+            .get(source_hash)
+            .is_some_and(|slots| slots.iter().any(|(b, _)| *b == bucket))
+    }
+
+    pub fn get_borrowed(&self, bucket: u32, source_hash: &str) -> Option<Arc<[u8]>> {
+        let mut st = self.state.lock();
+        let (key_arc, old_stamp, cloned) = {
+            let (k_ref, slots) = st.map.get_key_value(source_hash)?;
+            let (_, entry) = slots.iter().find(|(b, _)| *b == bucket)?;
+            (Arc::clone(k_ref), entry.stamp, Arc::clone(&entry.bytes))
+        };
+        st.order.remove(&old_stamp);
+        let new_stamp = st.next_stamp();
+        if let Some(slots) = st.map.get_mut(source_hash) {
+            if let Some((_, entry)) = slots.iter_mut().find(|(b, _)| *b == bucket) {
+                entry.stamp = new_stamp;
+            }
+        }
+        st.order.insert(new_stamp, (key_arc, bucket));
+        Some(cloned)
+    }
+
+    pub fn insert(&self, bucket: u32, source_hash: &str, bytes: Arc<[u8]>) {
+        let weight = bytes.len();
+        if weight == 0 || source_hash.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock();
+        st.remove_slot(source_hash, bucket, true);
+        if weight > st.max_bytes {
+            return;
+        }
+        let stamp = st.next_stamp();
+        st.used_bytes = st.used_bytes.saturating_add(weight);
+        st.entry_count += 1;
+        let key_arc: Arc<str> = st
+            .map
+            .get_key_value(source_hash)
+            .map(|(k, _)| Arc::clone(k))
+            .unwrap_or_else(|| Arc::from(source_hash));
+        st.order.insert(stamp, (Arc::clone(&key_arc), bucket));
+        st.map
+            .entry(key_arc)
+            .or_insert_with(|| Vec::with_capacity(1))
+            .push((bucket, WebpLruEntry { bytes, weight, stamp }));
+        let limit = st.max_bytes;
+        st.evict_to(limit);
+    }
+
+    pub fn set_max_bytes(&self, new_max_bytes: usize) {
+        let mut st = self.state.lock();
+        st.max_bytes = new_max_bytes.max(4 * 1024 * 1024);
+        let limit = st.max_bytes;
+        st.evict_to(limit);
+    }
+
+    pub fn trim_to_bytes(&self, target_bytes: usize) {
+        let mut st = self.state.lock();
+        st.evict_to(target_bytes);
+        if st.map.len() < st.map.capacity() / 4 {
+            let cap = st.map.len().max(64);
+            st.map.shrink_to(cap);
+        }
+    }
+
+    pub fn clear(&self) {
+        let mut st = self.state.lock();
+        st.map.clear();
+        st.map.shrink_to(64);
+        st.order.clear();
+        st.entry_count = 0;
+        st.used_bytes = 0;
+    }
+
+    pub fn stats(&self) -> ThumbMemoryStats {
+        let st = self.state.lock();
+        ThumbMemoryStats { entries: st.entry_count, used_bytes: st.used_bytes, max_bytes: st.max_bytes }
+    }
+}

@@ -99,6 +99,10 @@ Item {
         backdropCaptureTimer.stop()
     }
 
+    function requestFrontBackdropUpdate(): void {
+        if (frontBackdropLoader.item) frontBackdropLoader.item.scheduleUpdate()
+    }
+
     function scheduleStaticBackdrop(immediate: bool): void {
         if (!card.blurOn) return
         if (!card.canCaptureNow) {
@@ -108,7 +112,7 @@ Item {
         }
         card.backdropDirty = false
         if (immediate) {
-            frontBackdropCapture.scheduleUpdate()
+            card.requestFrontBackdropUpdate()
         }
         backdropCaptureTimer.restart()
     }
@@ -128,7 +132,7 @@ Item {
         onTriggered: {
             if (card.canCaptureNow) {
                 card.backdropDirty = false
-                frontBackdropCapture.scheduleUpdate()
+                card.requestFrontBackdropUpdate()
             } else if (card.blurOn) {
                 card.backdropDirty = true
             }
@@ -145,7 +149,7 @@ Item {
     }
     onHoverTransitioningChanged: {
         if (!card.hoverTransitioning && card.canCaptureNow) {
-            frontBackdropCapture.scheduleUpdate()
+            card.requestFrontBackdropUpdate()
         }
     }
     onDarkChanged: card.scheduleStaticBackdrop(false)
@@ -415,13 +419,13 @@ Item {
                         }
                     }
 
-                    // 零 FBO 原生缩略图纹理源（mipmap 三线性滤波防摩尔纹与闪烁）
+                    // 零 FBO 原生缩略图纹理源（滚出视口立即置空释放 RAM/VRAM）
                     Image {
                         id: sheetArtImg
                         width: 1; height: 1; z: -10; opacity: 0.001
-                        asynchronous: true; cache: false; smooth: true; mipmap: true
+                        asynchronous: true; cache: false; smooth: true; mipmap: AppShellController.thumbMode === "quality"
                         visible: card.galleryActive && card.visible && sheetDelegate.baseThumbUrl.length > 0 && status === Image.Ready
-                        source: (card.galleryActive && card.folderId.length > 0 && sheetDelegate.baseThumbUrl.length > 0)
+                        source: (card.galleryActive && card.visible && card.folderId.length > 0 && sheetDelegate.baseThumbUrl.length > 0)
                             ? (sheetDelegate.artRetry > 0 ? (sheetDelegate.baseThumbUrl + "&retry=" + sheetDelegate.artRetry) : sheetDelegate.baseThumbUrl)
                             : ""
                         onStatusChanged: {
@@ -460,7 +464,7 @@ Item {
                         Behavior on opacity {
                             NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic }
                         }
-                        onOpacityChanged: if (opacity >= 0.99 && card.canCaptureNow) frontBackdropCapture.scheduleUpdate()
+                        onOpacityChanged: if (opacity >= 0.99 && card.canCaptureNow) card.requestFrontBackdropUpdate()
                         smooth: true; antialiasing: true
                         property var source: sheetArtImg
                         property real itemWidth: width
@@ -485,25 +489,33 @@ Item {
             height: card.frontH
             z: 6
 
-            ShaderEffectSource {
-                id: frontBackdropCapture
+            // 懒加载前景抓拍 FBO：滚出视口或关闭磨砂时立即销毁释放显存与 D3D11 资源池
+            Loader {
+                id: frontBackdropLoader
                 anchors.fill: parent
-                sourceItem: card.blurOn ? behindGlassContainer : null
-                live: card.canCaptureNow && card.hoverTransitioning
-                hideSource: false
-                sourceRect: Qt.rect(0, card.frontY, card.stageW, card.frontH)
-                textureSize: Qt.size(card.blurTexW, card.blurTexH)
-                smooth: true
-                visible: false
+                active: card.blurOn
+                onLoaded: card.scheduleStaticBackdrop(true)
+                sourceComponent: Component {
+                    ShaderEffectSource {
+                        anchors.fill: parent
+                        sourceItem: behindGlassContainer
+                        live: card.canCaptureNow && card.hoverTransitioning
+                        hideSource: false
+                        sourceRect: Qt.rect(0, card.frontY, card.stageW, card.frontH)
+                        textureSize: Qt.size(card.blurTexW, card.blurTexH)
+                        smooth: true
+                        visible: false
+                    }
+                }
             }
 
             ShaderEffect {
                 anchors.fill: parent
                 visible: card.atlasReady && width > 2 && height > 2
-                property var backdropSource: card.blurOn ? frontBackdropCapture : (card.atlasReady ? card.effectiveAtlas.frontMaskTex : null)
+                property var backdropSource: (card.blurOn && frontBackdropLoader.item) ? frontBackdropLoader.item : (card.atlasReady ? card.effectiveAtlas.frontMaskTex : null)
                 property var maskSource: card.atlasReady ? card.effectiveAtlas.frontMaskTex : null
                 property var overlaySource: card.atlasReady ? card.effectiveAtlas.frontOverlayTex : null
-                property real blurEnabled: card.blurOn ? 1.0 : 0.0
+                property real blurEnabled: (card.blurOn && frontBackdropLoader.item) ? 1.0 : 0.0
                 property real darkMode: card.dark ? 1.0 : 0.0
                 property real hoverAmount: card.hoverProgress
                 property real texelX: 1.0 / card.blurTexW

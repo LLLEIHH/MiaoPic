@@ -90,6 +90,8 @@ add_library(miaopic_providers STATIC
     src/rendering/SGBoardGridMaterial.cpp
     src/rendering/SGGrayscaleTextureMaterial.h
     src/rendering/SGGrayscaleTextureMaterial.cpp
+    src/rendering/SGRoundedThumbMaterial.h
+    src/rendering/SGRoundedThumbMaterial.cpp
 )
 
 target_include_directories(miaopic_providers PUBLIC
@@ -352,6 +354,8 @@ qt_add_qml_module(miaopic_controllers
         src/items/MasonryViewportItem.cpp
         src/items/MasonryViewportSelection.cpp
         src/items/MasonryViewportTransition.cpp
+        src/items/MasonryThumbItem.h
+        src/items/MasonryThumbItem.cpp
         src/items/BoardCanvasItem.h
         src/items/BoardCanvasItem.cpp
         src/items/HdrImageItem.h
@@ -382,9 +386,11 @@ qt_add_shaders(miaopic_controllers "miaopic_sg_shaders"
         shaders/board_bg.frag
         shaders/tex_grayscale.vert
         shaders/tex_grayscale.frag
+        shaders/rounded_clip.vert
+        shaders/rounded_clip.frag
 )
 
-# 编译 QML ShaderEffect 专用单通道 SDF 圆角裁切、严格蒙版、图标着色与玻璃高光着色器
+# 编译 QML ShaderEffect 专用严格蒙版、图标着色与玻璃高光着色器
 qt_add_shaders(miaopic_controllers "miaopic_effect_shaders"
     PREFIX "/qt/qml/MiaoPic"
     BASE "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -392,7 +398,6 @@ qt_add_shaders(miaopic_controllers "miaopic_effect_shaders"
         shaders/icon_tint.vert
         shaders/icon_tint.frag
         shaders/icon_color.frag
-        shaders/rounded_clip.frag
         shaders/folder_backplate.frag
         shaders/folder_glass_front.frag
         shaders/folder_sheet.frag

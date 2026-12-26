@@ -138,6 +138,7 @@ void MasonryViewportItem::startTransitionFromNewLayout() {
 
     m_layoutTransitionActive = true;
     m_layoutTransitionProgress = 0.0;
+    m_lodSettleTimer.stop();
     if (m_lodSettled) {
         m_lodSettled = false;
         broadcastActiveCardProp(CardProp::LodSettled, false);

@@ -202,6 +202,7 @@ private:
     int m_selectionVersion = 0;
     QSet<int> m_selectedIndices;
     QTimer m_scrollIdleTimer;
+    QTimer m_lodSettleTimer;
     QTimer m_fastScrollSettleTimer;
     QTimer m_poolTrimTimer;
     QElapsedTimer m_lastScrollClock;

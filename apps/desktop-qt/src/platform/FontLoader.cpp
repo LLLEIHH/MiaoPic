@@ -63,18 +63,11 @@ FontLoadSummary FontLoader::installApplicationFonts(QGuiApplication& app,
 
     if (!sarasaDirPath.isEmpty()) {
         const QDir dir(sarasaDirPath);
-        // 优先按 UI 核心字重顺序注册静态全提示 Sarasa UI SC 字体家族
-        const QStringList orderedFaces = {
+        // 仅加载 UI 实际使用的核心字重（Regular + SemiBold，与发版打包一致），
+        // 避免开发目录存在全套 10 个 24MB 未裁剪 TTF 时被 GDI/DirectWrite 双份常驻吃掉 ~380MB 内存。
+        const QStringList coreFaces = {
             QStringLiteral("SarasaUiSC-Regular.ttf"),
             QStringLiteral("SarasaUiSC-SemiBold.ttf"),
-            QStringLiteral("SarasaUiSC-Bold.ttf"),
-            QStringLiteral("SarasaUiSC-Light.ttf"),
-            QStringLiteral("SarasaUiSC-ExtraLight.ttf"),
-            QStringLiteral("SarasaUiSC-Italic.ttf"),
-            QStringLiteral("SarasaUiSC-SemiBoldItalic.ttf"),
-            QStringLiteral("SarasaUiSC-BoldItalic.ttf"),
-            QStringLiteral("SarasaUiSC-LightItalic.ttf"),
-            QStringLiteral("SarasaUiSC-ExtraLightItalic.ttf"),
         };
 
         QStringList loadedFiles;
@@ -95,13 +88,16 @@ FontLoadSummary FontLoader::installApplicationFonts(QGuiApplication& app,
             }
         };
 
-        for (const QString& fileName : orderedFaces) {
+        for (const QString& fileName : coreFaces) {
             tryLoadFile(fileName);
         }
-        // 兜底：加载目录下其余 Sarasa UI SC 变体
-        for (const QString& fileName :
-             dir.entryList({QStringLiteral("SarasaUiSC-*.ttf")}, QDir::Files, QDir::Name)) {
-            tryLoadFile(fileName);
+        // 兜底：仅当上述核心字重均缺失时，才加载目录下首个 Sarasa UI SC 变体
+        if (loadedFiles.isEmpty()) {
+            for (const QString& fileName :
+                 dir.entryList({QStringLiteral("SarasaUiSC-*.ttf")}, QDir::Files, QDir::Name)) {
+                tryLoadFile(fileName);
+                if (!loadedFiles.isEmpty()) break;
+            }
         }
 
         if (bundledFamily.isEmpty() && !summary.bundledFamilies.isEmpty()) {

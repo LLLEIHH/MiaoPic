@@ -533,9 +533,13 @@ pub unsafe extern "C" fn miaopic_thumb_trim_memory(
     ffi_try(|| {
         miaopic_core::db::pool::shrink_all();
         let Some(eng) = get_existing_engine(&req_path(cache_root, "cache_root")?) else {
+            #[cfg(windows)]
+            crate::win_alloc::compact_rust_heap();
             return Ok(MiaoFfiResult::ok_json(r#"{"entries":0,"usedBytes":0,"maxBytes":0}"#.to_string()));
         };
         let st = eng.trim_memory(target_bytes);
+        #[cfg(windows)]
+        crate::win_alloc::compact_rust_heap();
         Ok(json_ok(&serde_json::json!({
             "entries": st.entries,
             "usedBytes": st.used_bytes,

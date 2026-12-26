@@ -155,11 +155,22 @@ Window {
     }
 
     Timer {
-        id: inspectorWarmTimer
-        interval: 650
-        running: true
+        id: inspectorUnloadTimer
+        interval: 15000
         repeat: false
-        onTriggered: root.inspectorLoaderWarm = true
+        onTriggered: if (!AppShellController.inspectorOpen) root.inspectorLoaderWarm = false
+    }
+
+    // 前台停滚 20 秒后温和回收非可视像素与 SQLite/Rust 堆碎片（保留 48 MiB 热像素池 + 压缩 WebP 池，零回滚卡顿）
+    Timer {
+        id: fgIdleTrimTimer
+        interval: 20000
+        repeat: false
+        onTriggered: {
+            if (!galleryView.scrolling && !lightbox.open) {
+                MediaLabController.trimMemory(48)
+            }
+        }
     }
 
     Connections {
@@ -167,6 +178,14 @@ Window {
         function onActivePageChanged(): void {
             if (AppShellController.activePage === "board") { boardUnloadTimer.stop(); root.boardLoaderWarm = true }
             else if (root.boardLoaderWarm) boardUnloadTimer.restart()
+        }
+        function onInspectorOpenChanged(): void {
+            if (AppShellController.inspectorOpen) {
+                inspectorUnloadTimer.stop()
+                root.inspectorLoaderWarm = true
+            } else if (root.inspectorLoaderWarm) {
+                inspectorUnloadTimer.restart()
+            }
         }
         function onCanvasFocusRequested(): void { shellRoot.forceActiveFocus() }
         function onNavigationBackRequested(): void { if (!lightbox.open && !root.anyModalOpen && root.currentPageIndex === 0) LibraryController.goBack() }
@@ -431,6 +450,7 @@ Window {
                                 detailLoadActive: AppShellController.inspectorOpen || lightbox.open
                                 transitionFrozen: canvasArea.hudScrollThrottled
                                 inspectorTransitionProgress: canvasArea.inspectorTransitionProgress
+                                onScrollingChanged: scrolling ? fgIdleTrimTimer.stop() : fgIdleTrimTimer.restart()
                                 onSelectedCountChanged: if (selectedCount > 0) root.lastFocusScope = "gallery"
                                 topSafeInset: Theme.galleryTopSafe
                                     + (AppShellController.filterBarOpen ? 50 : 0)
