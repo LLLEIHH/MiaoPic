@@ -264,7 +264,7 @@ void MasonryViewportItem::setOverscan(double px) {
 }
 
 void MasonryViewportItem::setDisplayThumbEdge(int edge) {
-    const int clamped = (edge <= 0) ? 0 : std::clamp(edge, 256, 1024);
+    const int clamped = (edge <= 0) ? 0 : std::clamp(edge, 256, 768);
     if (clamped == m_displayThumbEdge) return;
     m_displayThumbEdge = clamped;
     emit displayThumbEdgeChanged();

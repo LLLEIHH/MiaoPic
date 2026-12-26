@@ -15,10 +15,11 @@ use rayon::prelude::*;
 
 use crate::error::{MiaoError, MiaoResult};
 use crate::media::decode::{
-    apply_exif_orientation, decode_jpeg_fast_with_icc, extract_explicit_exif_orientation,
+    apply_exif_orientation, decode_jpeg_for_hint_with_icc, extract_explicit_exif_orientation,
     parse_tiff_orientation, validate_decode_dims, DecodedImage,
 };
 use crate::media::format::ImageFormat;
+use crate::media::thumb_policy::ThumbTier;
 
 use super::math::{
     chromaticities_to_rec709_matrix, mul_mat3, write_f16_rgb_opaque, MAT3_IDENTITY,
@@ -326,36 +327,57 @@ fn resolve_embedded_jpeg_orientation(
 }
 
 /// 优先利用 `rawler` 直接提取相机 RAW 内嵌高清预览/IFD 缩略图（零 24MB 线性扫描，单次打开 `rawler` 解码器），未命中时再回退线性 JPEG 扫描。
+/// 当携带 `target_edge_hint` 时，对内嵌高像素 JPEG 自动启用 IDCT 1/2·1/4·1/8 块级预缩放，并优先选用满足尺寸的中等内嵌预览。
 pub(crate) fn decode_raw_embedded_preview_with_icc(
     bytes: &[u8],
-) -> Option<(DecodedImage, Option<Vec<u8>>)> {
-    // 1) Fujifilm RAF 头部 O(1) 偏移直出 -> 走 SIMD `zune-jpeg` 并保留内嵌 ICC
+    tier: ThumbTier,
+    target_edge_hint: Option<u32>,
+) -> Option<(DecodedImage, u32, u32, Option<Vec<u8>>)> {
+    let orient_dims = |nw: u32, nh: u32, orient: u16| -> (u32, u32) {
+        if orient >= 5 { (nh, nw) } else { (nw, nh) }
+    };
+
+    // 1) Fujifilm RAF 头部 O(1) 偏移直出 -> 走 IDCT 预缩放或 SIMD `zune-jpeg` 并保留内嵌 ICC
     if let Some(jpeg) = extract_raf_embedded_jpeg(bytes) {
-        if let Ok((img, icc)) = decode_jpeg_fast_with_icc(jpeg, true) {
+        if let Ok((img, nw, nh, icc)) = decode_jpeg_for_hint_with_icc(jpeg, true, tier, target_edge_hint) {
             let orient = resolve_embedded_jpeg_orientation(jpeg, bytes, || None);
-            return Some((apply_exif_orientation(img, orient), icc));
+            let (ow, oh) = orient_dims(nw, nh, orient);
+            return Some((apply_exif_orientation(img, orient), ow, oh, icc));
         }
     }
 
-    // 2) 单次打开 `rawler` 解码器：先 O(1) 检查 IFD 内嵌 JPEG 切片（保留 ICC + SIMD zune-jpeg），
-    //    再调用 `full_image` / `preview_image` / `thumbnail_image`（支持 CR3 BMFF、DNG SubIFD 等布局）
+    // 2) 单次打开 `rawler` 解码器：先 O(1) 检查 IFD 内嵌 JPEG 切片（保留 ICC + IDCT/SIMD 解码），
+    //    再按目标边长选取 `preview_image` / `full_image` / `thumbnail_image`（支持 CR3 BMFF、DNG SubIFD 等布局）
     let rawsource = RawSource::new_from_slice(bytes);
     if let Ok(decoder) = rawler::get_decoder(&rawsource) {
         let params = RawDecodeParams::default();
         if let Some(jpeg) = extract_jpeg_from_decoder(decoder.as_ref(), bytes) {
-            if let Ok((img, icc)) = decode_jpeg_fast_with_icc(jpeg, true) {
+            if let Ok((img, nw, nh, icc)) = decode_jpeg_for_hint_with_icc(jpeg, true, tier, target_edge_hint) {
                 let orient = resolve_embedded_jpeg_orientation(jpeg, bytes, || {
                     decoder.raw_metadata(&rawsource, &params).ok().and_then(|m| m.exif.orientation)
                 });
-                return Some((apply_exif_orientation(img, orient), icc));
+                let (ow, oh) = orient_dims(nw, nh, orient);
+                return Some((apply_exif_orientation(img, orient), ow, oh, icc));
             }
         }
-        let dyn_img = decoder
-            .full_image(&rawsource, &params)
-            .ok()
-            .flatten()
-            .or_else(|| decoder.preview_image(&rawsource, &params).ok().flatten())
-            .or_else(|| decoder.thumbnail_image(&rawsource, &params).ok().flatten());
+        let dyn_img = if let Some(edge) = target_edge_hint.filter(|&e| e > 0 && e <= 1024) {
+            let min_preview_long = edge.saturating_mul(2);
+            decoder
+                .preview_image(&rawsource, &params)
+                .ok()
+                .flatten()
+                .filter(|p| p.width().max(p.height()) >= min_preview_long)
+                .or_else(|| decoder.full_image(&rawsource, &params).ok().flatten())
+                .or_else(|| decoder.preview_image(&rawsource, &params).ok().flatten())
+                .or_else(|| decoder.thumbnail_image(&rawsource, &params).ok().flatten())
+        } else {
+            decoder
+                .full_image(&rawsource, &params)
+                .ok()
+                .flatten()
+                .or_else(|| decoder.preview_image(&rawsource, &params).ok().flatten())
+                .or_else(|| decoder.thumbnail_image(&rawsource, &params).ok().flatten())
+        };
         if let Some(img) = dyn_img {
             if validate_decode_dims(img.width(), img.height(), "Camera RAW preview").is_ok() {
                 let has_alpha = img.color().has_alpha();
@@ -370,7 +392,9 @@ pub(crate) fn decode_raw_embedded_preview_with_icc(
                         .filter(|o| (1..=8).contains(o))
                         .or_else(|| parse_tiff_orientation(bytes).filter(|o| (1..=8).contains(o)))
                         .unwrap_or(1);
-                    return Some((apply_exif_orientation(decoded, orient), None));
+                    let rotated = apply_exif_orientation(decoded, orient);
+                    let (ow, oh) = (rotated.width, rotated.height);
+                    return Some((rotated, ow, oh, None));
                 }
             }
         }
@@ -378,9 +402,10 @@ pub(crate) fn decode_raw_embedded_preview_with_icc(
 
     // 3) 最终回退：原始线性 JPEG 魔数扫描
     if let Some(jpeg) = scan_raw_embedded_jpeg_linear(bytes) {
-        if let Ok((img, icc)) = decode_jpeg_fast_with_icc(jpeg, true) {
+        if let Ok((img, nw, nh, icc)) = decode_jpeg_for_hint_with_icc(jpeg, true, tier, target_edge_hint) {
             let orient = resolve_embedded_jpeg_orientation(jpeg, bytes, || None);
-            return Some((apply_exif_orientation(img, orient), icc));
+            let (ow, oh) = orient_dims(nw, nh, orient);
+            return Some((apply_exif_orientation(img, orient), ow, oh, icc));
         }
     }
     None
@@ -423,17 +448,21 @@ mod tests {
         let mut raw_outer_rot6 = build_tiff_with_orientation(6);
         raw_outer_rot6.extend_from_slice(&[0u8; 32]);
         raw_outer_rot6.extend_from_slice(&embedded);
-        let (img, _) = decode_raw_embedded_preview_with_icc(&raw_outer_rot6)
-            .expect("应成功解码外层带 Orientation=6 的内嵌预览");
+        let (img, ow, oh, _) =
+            decode_raw_embedded_preview_with_icc(&raw_outer_rot6, ThumbTier::Quality, None)
+                .expect("应成功解码外层带 Orientation=6 的内嵌预览");
         assert_eq!((img.width, img.height), (16, 32), "内嵌 JPEG 缺失方向时必须继承外层 RAW Orientation=6");
+        assert_eq!((ow, oh), (16, 32));
 
         // 2) 若内嵌 JPEG 自身显式标注 Orientation=1（相机已预旋像素），绝不二次旋转
         let embedded_orient1 = inject_exif_orientation_into_jpeg(&embedded, 1);
         let mut raw_prerotated = build_tiff_with_orientation(6);
         raw_prerotated.extend_from_slice(&[0u8; 32]);
         raw_prerotated.extend_from_slice(&embedded_orient1);
-        let (img2, _) = decode_raw_embedded_preview_with_icc(&raw_prerotated)
-            .expect("应成功解码内嵌显式 Orientation=1 的预览");
+        let (img2, ow2, oh2, _) =
+            decode_raw_embedded_preview_with_icc(&raw_prerotated, ThumbTier::Quality, None)
+                .expect("应成功解码内嵌显式 Orientation=1 的预览");
         assert_eq!((img2.width, img2.height), (32, 16), "内嵌 JPEG 显式 Orientation=1 不得被外层覆盖");
+        assert_eq!((ow2, oh2), (32, 16));
     }
 }

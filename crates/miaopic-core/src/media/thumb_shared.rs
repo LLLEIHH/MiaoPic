@@ -18,7 +18,10 @@ use super::decode;
 use super::format::ImageFormat;
 use super::thumb_db::{ThumbCacheIndex, ThumbCacheRecord, COLOR_PIPE_VERSION};
 use super::thumb_engine::ClearFence;
-use super::thumb_policy::{quantize_disk_bucket, DisplayTier, ThumbTier, STANDARD_BUCKETS};
+use super::thumb_policy::{
+    normalize_storage_bucket, quantize_disk_bucket, DisplayTier, ThumbTier,
+    LEGACY_DISK_BUCKET_1024, STANDARD_BUCKETS,
+};
 
 pub const SHARED_NAS_THUMB_BUCKET: u32 = 768;
 pub const PREWARM_QUOTA_RATIO_NUM: u64 = 7;
@@ -68,13 +71,13 @@ impl SharedCacheCounters {
 /// 仅 `>= 1024` 在全显示档位（含 `DisplayTier::XL`）下严格属于 `Quality`，避免将 `XL + Speed (768)` 误判为 `Quality`。
 #[inline]
 pub fn infer_shared_tier(bucket: u32) -> ThumbTier {
-    if bucket >= 1024 { ThumbTier::Quality } else { ThumbTier::Speed }
+    if bucket >= 768 { ThumbTier::Quality } else { ThumbTier::Speed }
 }
 
-/// 结合当前 `DisplayTier` 与 `ThumbPolicy::base_bucket` 阈值精确推断已落盘桶的档位（避免 `XL + Speed (768)` 误判为 `Quality`）。
+/// 结合当前 `DisplayTier` 与三档 `ThumbPolicy::base_bucket` 阈值精确推断已落盘桶的档位。
 #[inline]
 pub fn infer_shared_tier_for(bucket: u32, display_tier: DisplayTier) -> ThumbTier {
-    let quality_threshold = display_tier.base_bucket(ThumbTier::Quality, 1.5);
+    let quality_threshold = display_tier.base_bucket(ThumbTier::Quality, 1.0);
     if bucket >= quality_threshold { ThumbTier::Quality } else { ThumbTier::Speed }
 }
 
@@ -94,7 +97,7 @@ pub(crate) fn upsert_webp_record_dims(
     let _ = index.upsert(&ThumbCacheRecord {
         asset_id: asset_id.to_string(),
         file_mtime_ns,
-        bucket_size: quantize_disk_bucket(bucket),
+        bucket_size: normalize_storage_bucket(bucket),
         tier,
         thumb_width,
         thumb_height,
@@ -184,7 +187,7 @@ pub(crate) fn write_shared_thumb_if_better(
     let shared_cache = CacheStore::new(sync_dir);
     if STANDARD_BUCKETS
         .iter()
-        .rev()
+        .chain(std::iter::once(&LEGACY_DISK_BUCKET_1024))
         .any(|&b| b > std_bucket && shared_cache.contains_bucket_thumb(b, file_hash))
     {
         return false;
@@ -249,10 +252,8 @@ impl SharedDirCatalog {
                 }
             }
         }
-        let existing_buckets: Vec<u32> = STANDARD_BUCKETS
-            .iter()
-            .rev()
-            .copied()
+        let existing_buckets: Vec<u32> = std::iter::once(LEGACY_DISK_BUCKET_1024)
+            .chain(STANDARD_BUCKETS.iter().rev().copied())
             .filter(|b| present_names.contains(&b.to_string()))
             .collect();
         let existing_legacy_d1: HashSet<String> = present_names

@@ -363,8 +363,12 @@ private slots:
         const auto m = miaopic::computeDisplayTierProfile(2560, 1.0);
         QCOMPARE(m.tierName, QStringLiteral("M"));
         QCOMPARE(m.tierCode, uint8_t(1));
-        QCOMPARE(m.speedBucket, 512);
-        QCOMPARE(m.qualityBucket, 768);
+        QCOMPARE(m.speedBucket, 384);
+        QCOMPARE(m.qualityBucket, 512);
+
+        const auto mHiDpi = miaopic::computeDisplayTierProfile(2880, 1.5);
+        QCOMPARE(mHiDpi.tierName, QStringLiteral("M"));
+        QCOMPARE(mHiDpi.qualityBucket, 768);
 
         const auto l = miaopic::computeDisplayTierProfile(3840, 1.5);
         QCOMPARE(l.tierName, QStringLiteral("L"));
@@ -378,24 +382,26 @@ private slots:
         QCOMPARE(l200.speedBucket, 512);
         QCOMPARE(l200.qualityBucket, 768);
 
+        // 5K/6K 磁盘桶统一封顶 768，特写大图交由内存静止 LOD 承接
         const auto xl = miaopic::computeDisplayTierProfile(5120, 2.0);
         QCOMPARE(xl.tierName, QStringLiteral("XL"));
         QCOMPARE(xl.tierCode, uint8_t(3));
-        QCOMPARE(xl.speedBucket, 768);
-        QCOMPARE(xl.qualityBucket, 1024);
+        QCOMPARE(xl.speedBucket, 512);
+        QCOMPARE(xl.qualityBucket, 768);
 
         QCOMPARE(miaopic::quantizeStandardBucket(240), 384);
         QCOMPARE(miaopic::quantizeStandardBucket(480), 512);
         QCOMPARE(miaopic::quantizeStandardBucket(700), 768);
-        QCOMPARE(miaopic::quantizeStandardBucket(1200), 1024);
+        QCOMPARE(miaopic::quantizeStandardBucket(1200), 768);
 
-        // 2) 缩略图模式、配额与跨设备同步配置持久化往返
+        // 2) 缩略图三档胶囊覆写、配额与跨设备同步配置持久化往返
         QTemporaryDir cfgDir;
         QVERIFY(cfgDir.isValid());
         {
             miaopic::AppShellController ctrl(nullptr);
             ctrl.initialize(cfgDir.path());
             QCOMPARE(ctrl.thumbMode(), QStringLiteral("quality"));
+            QCOMPARE(ctrl.thumbBucket(), 0);
             QCOMPARE(ctrl.thumbGenMode(), QStringLiteral("background"));
             QCOMPARE(ctrl.thumbDiskQuotaMb(), 4096);
             QVERIFY(!ctrl.syncThumbsToLibrary());
@@ -403,6 +409,11 @@ private slots:
 
             ctrl.setThumbMode(QStringLiteral("speed"));
             QCOMPARE(ctrl.thumbMode(), QStringLiteral("speed"));
+            // 选取三档胶囊（如均衡 512）应自动保持 quality 高画质采样并锁定 512 桶
+            ctrl.setThumbBucket(512);
+            QCOMPARE(ctrl.thumbBucket(), 512);
+            QCOMPARE(ctrl.recommendedThumbBucket(), 512);
+            QCOMPARE(ctrl.thumbMode(), QStringLiteral("quality"));
             ctrl.setThumbGenMode(QStringLiteral("on_demand"));
             QCOMPARE(ctrl.thumbGenMode(), QStringLiteral("on_demand"));
             ctrl.setThumbDiskQuotaMb(100);
@@ -415,7 +426,9 @@ private slots:
         {
             miaopic::AppShellController ctrl2(nullptr);
             ctrl2.initialize(cfgDir.path());
-            QCOMPARE(ctrl2.thumbMode(), QStringLiteral("speed"));
+            QCOMPARE(ctrl2.thumbMode(), QStringLiteral("quality"));
+            QCOMPARE(ctrl2.thumbBucket(), 512);
+            QCOMPARE(ctrl2.recommendedThumbBucket(), 512);
             QCOMPARE(ctrl2.thumbGenMode(), QStringLiteral("on_demand"));
             QCOMPARE(ctrl2.thumbDiskQuotaMb(), 8192);
             QVERIFY(ctrl2.syncThumbsToLibrary());

@@ -120,24 +120,24 @@ ColumnLayout {
         ]
     }
 
-    // 2. 缩略图渲染档位（性能档 / 质量档，零清空惰性升级）
+    // 2. 缩略图规格三档预设胶囊（全档保持线性光高画质编码与按需静止 LOD，零清空惰性升级）
     MSettingsRow {
         title: "缩略图清晰度"
-        description: AppShellController.displayProbeSummary + " · 推荐 " + AppShellController.recommendedThumbBucket + "px"
+        description: AppShellController.displayProbeSummary + " · 推荐 " + AppShellController.autoRecommendedThumbBucket + "px"
         MOptionChipsRow {
             model: [
-                { id: "speed", label: "流畅优先" },
-                { id: "quality", label: "清晰优先" }
+                { id: 384, label: "紧凑 384" },
+                { id: 512, label: "均衡 512" },
+                { id: 768, label: "高清 768" }
             ]
-            currentValue: AppShellController.thumbMode
+            currentValue: AppShellController.recommendedThumbBucket
             onSelected: (v) => {
-                const mode = String(v)
-                AppShellController.thumbMode = mode
+                const b = Number(v)
+                AppShellController.thumbBucket = b
                 MediaLabController.refreshThumbCacheStats()
                 AppShellController.showToast(
-                    mode === "speed"
-                        ? "已切换为流畅优先"
-                        : "已切换为清晰优先",
+                    b <= 384 ? "已切换为紧凑 384px"
+                        : (b <= 512 ? "已切换为均衡 512px" : "已切换为高清 768px"),
                     "info"
                 )
             }

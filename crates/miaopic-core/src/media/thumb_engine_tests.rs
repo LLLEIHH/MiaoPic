@@ -1382,17 +1382,20 @@ fn singleflight_propagates_leader_error_and_clear_all_fences_stale_writes() {
 }
 
 #[test]
-fn infer_shared_tier_aligns_with_display_tier_and_xl_speed_768() {
+fn infer_shared_tier_aligns_with_display_tier_in_three_bucket_policy() {
     use crate::media::thumb_shared::{infer_shared_tier, infer_shared_tier_for};
 
-    // 无显示档位上下文时，768 可能是 XL + Speed，不能盲判为 Quality
-    assert_eq!(infer_shared_tier(768), ThumbTier::Speed);
+    // 三档封顶 768 下：无显示档位上下文时 512 可能是 L/XL + Speed，不能盲判为 Quality；768 及历史 1024 恒为 Quality
+    assert_eq!(infer_shared_tier(512), ThumbTier::Speed);
+    assert_eq!(infer_shared_tier(768), ThumbTier::Quality);
     assert_eq!(infer_shared_tier(1024), ThumbTier::Quality);
 
-    // 结合 DisplayTier 时严格对齐 ThumbPolicy::base_bucket
-    assert_eq!(infer_shared_tier_for(768, DisplayTier::XL), ThumbTier::Speed);
-    assert_eq!(infer_shared_tier_for(1024, DisplayTier::XL), ThumbTier::Quality);
+    // 结合 DisplayTier 时严格对齐三档 ThumbPolicy::base_bucket
+    assert_eq!(infer_shared_tier_for(512, DisplayTier::XL), ThumbTier::Speed);
+    assert_eq!(infer_shared_tier_for(768, DisplayTier::XL), ThumbTier::Quality);
     assert_eq!(infer_shared_tier_for(768, DisplayTier::L), ThumbTier::Quality);
+    assert_eq!(infer_shared_tier_for(512, DisplayTier::M), ThumbTier::Quality);
+    assert_eq!(infer_shared_tier_for(384, DisplayTier::M), ThumbTier::Speed);
     assert_eq!(infer_shared_tier_for(512, DisplayTier::S), ThumbTier::Quality);
     assert_eq!(infer_shared_tier_for(384, DisplayTier::S), ThumbTier::Speed);
 }
@@ -1896,4 +1899,230 @@ fn invalidate_asset_bare_id_unlinks_orphan_webp_and_clears_both_lrus() {
     assert!(!engine.webp_lru.contains_borrowed(512, &src_hash), "L1B WebP LRU 应同步失效");
     assert_eq!(engine.lru.stats().entries, 0, "L1A RGBA8 LRU 应同步清空");
     engine.shutdown();
+}
+
+#[test]
+fn legacy_1024_bucket_thumb_is_reused_and_cleanly_unlinked_on_quota_eviction() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cache_root = tmp.path().join("cache");
+    let cache = CacheStore::new(&cache_root);
+
+    // 构造模拟升级前遗留在 thumbs/1024/<d1>/<hash>.webp 的历史缓存文件
+    let legacy_img = crate::media::decode::DecodedImage::new_opaque(
+        900,
+        900,
+        vec![180u8; 900 * 900 * 4],
+    )
+    .unwrap();
+    let legacy_webp = crate::media::resize::encode_webp(&legacy_img, 82);
+    let legacy_hash = "aa11bb22cc33dd44ee55ff6677889900aa11bb22cc33dd44ee55ff6677889900";
+    let legacy_path = cache.bucket_thumb_path(1024, legacy_hash).unwrap();
+    fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+    fs::write(&legacy_path, &legacy_webp).unwrap();
+    assert!(legacy_path.exists());
+
+    let active_src = tmp.path().join("active_768.png");
+    fs::write(&active_src, testdata::solid_png(1200, 1200, [30, 140, 220, 255])).unwrap();
+
+    let engine = ThumbEngine::new(
+        &cache_root,
+        ThumbEngineConfig {
+            tier: ThumbTier::Quality,
+            display_tier: DisplayTier::L,
+            preferred_bucket: 768,
+            disk_quota_mb: 256,
+            sync_thumbs_dir: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cancel = AtomicBool::new(false);
+
+    // 1) 原图离线但携带 known_file_hash：应零原图读取直接复用历史 1024 WebP 并在解码期缩至 768 桶尺寸
+    let hit = engine
+        .resolve_blocking(
+            &ThumbRequest {
+                asset_id: "asset/legacy_1024".into(),
+                source_path: tmp.path().join("offline_missing.png"),
+                known_file_hash: Some(legacy_hash.into()),
+                bucket: 768,
+                tier: ThumbTier::Quality,
+                display_tier: DisplayTier::L,
+                priority: ThumbPriority::High,
+                lod_max_edge: 0,
+                requested_edge: 0,
+                cache_only: false,
+            },
+            &cancel,
+        )
+        .unwrap();
+    assert!(hit.from_cache);
+    assert!(
+        hit.pixels.width <= 700 && hit.pixels.height <= 700,
+        "1024 历史缓存应在解码期缩至 768 等面积规格，实测 {}x{}",
+        hit.pixels.width,
+        hit.pixels.height
+    );
+    // 手动登记入 thumb_cache 表以模拟存量升级记录
+    engine
+        .index
+        .upsert(&crate::media::ThumbCacheRecord {
+            asset_id: "asset/legacy_1024".into(),
+            file_mtime_ns: 100,
+            bucket_size: 1024,
+            tier: ThumbTier::Quality,
+            thumb_width: 900,
+            thumb_height: 900,
+            is_cropped: false,
+            byte_size: legacy_webp.len() as u64,
+            last_accessed_at: 9_999_999,
+            source_hash: legacy_hash.into(),
+            color_pipe_ver: crate::media::thumb_db::COLOR_PIPE_VERSION,
+        })
+        .unwrap();
+
+    // 生成一条更旧时间戳但属于当前活跃 768 桶的记录
+    let act = engine
+        .resolve_blocking(
+            &ThumbRequest {
+                asset_id: "asset/active_768".into(),
+                source_path: active_src,
+                known_file_hash: None,
+                bucket: 768,
+                tier: ThumbTier::Quality,
+                display_tier: DisplayTier::L,
+                priority: ThumbPriority::High,
+                lod_max_edge: 0,
+                requested_edge: 0,
+                cache_only: false,
+            },
+            &cancel,
+        )
+        .unwrap();
+    let act_bytes = fs::metadata(&act.pixels.cache_path).unwrap().len();
+
+    // 2) 配额淘汰（目标水位 90% >= act_bytes，总和 > quota）：非当前活跃桶 (1024 != 768) 必须优先被淘汰并物理删除 thumbs/1024 文件
+    let quota_for_active_only = (act_bytes * 10) / 9 + 64;
+    assert!(act_bytes + (legacy_webp.len() as u64) > quota_for_active_only);
+    let rep = engine
+        .index
+        .evict_to_quota(&engine.cache, quota_for_active_only, 768, ThumbTier::Quality)
+        .unwrap();
+    assert!(rep.evicted_files >= 1);
+    assert!(engine.index.get("asset/legacy_1024").is_none());
+    assert!(!legacy_path.exists(), "退役的 thumbs/1024 物理文件应被 GC 干净删除，不留孤儿");
+    assert!(engine.index.get("asset/active_768").is_some());
+    engine.shutdown();
+}
+
+#[test]
+fn extreme_tall_lod_never_downgrades_short_edge_below_base_thumb() {
+    let (dir, engine) = make_engine();
+    let tall_path = dir.path().join("webtoon_1000x6000.png");
+    fs::write(&tall_path, testdata::solid_png(1000, 6000, [90, 170, 240, 255])).unwrap();
+    let cancel = AtomicBool::new(false);
+
+    let base = engine
+        .resolve_blocking(
+            &ThumbRequest {
+                asset_id: "asset/webtoon".into(),
+                source_path: tall_path.clone(),
+                known_file_hash: None,
+                bucket: 768,
+                tier: ThumbTier::Quality,
+                display_tier: DisplayTier::L,
+                priority: ThumbPriority::High,
+                lod_max_edge: 0,
+                requested_edge: 0,
+                cache_only: false,
+            },
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!((base.pixels.width, base.pixels.height), (553, 3072));
+    assert!(base.pixels.is_cropped);
+
+    let lod = engine
+        .resolve_blocking(
+            &ThumbRequest {
+                asset_id: "asset/webtoon".into(),
+                source_path: tall_path,
+                known_file_hash: None,
+                bucket: 768,
+                tier: ThumbTier::Quality,
+                display_tier: DisplayTier::L,
+                priority: ThumbPriority::High,
+                lod_max_edge: 1408,
+                requested_edge: 0,
+                cache_only: false,
+            },
+            &cancel,
+        )
+        .unwrap();
+    assert!(
+        lod.pixels.width >= base.pixels.width,
+        "超长竖图静止 LOD 不得把短边压得比基础缩略图 (553px) 更糊，实测 {}x{}",
+        lod.pixels.width,
+        lod.pixels.height
+    );
+    assert!(lod.pixels.height <= 3072);
+    engine.shutdown();
+}
+
+#[test]
+fn high_res_jpeg_thumb_uses_idct_prescale_and_preserves_natural_dims() {
+    let (dir, engine) = make_engine();
+    let jpg_path = dir.path().join("photo_3200x2400.jpg");
+    let raw_jpg = testdata::solid_jpeg(3200, 2400, [210, 95, 45]);
+    // 验证 IDCT 预缩放比例计算：3200x2400 -> bucket 512 (target 520x390, min 1040x780) -> 应启用 1/2 IDCT
+    let prescale = crate::media::decode::jpeg_idct_prescale_min_dims(
+        3200,
+        2400,
+        ThumbTier::Quality,
+        Some(512),
+    );
+    assert_eq!(prescale.map(|(_, _, div)| div), Some(2));
+    fs::write(&jpg_path, raw_jpg).unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let out = engine
+        .resolve_blocking(
+            &ThumbRequest {
+                asset_id: "asset/hi_jpg".into(),
+                source_path: jpg_path,
+                known_file_hash: None,
+                bucket: 512,
+                tier: ThumbTier::Quality,
+                display_tier: DisplayTier::L,
+                priority: ThumbPriority::High,
+                lod_max_edge: 0,
+                requested_edge: 0,
+                cache_only: false,
+            },
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!((out.pixels.natural_width, out.pixels.natural_height), (3200, 2400));
+    assert_eq!((out.pixels.width, out.pixels.height), (520, 390));
+    assert!(out.pixels.rgba_premul[0] > 180 && out.pixels.rgba_premul[2] < 80);
+    engine.shutdown();
+}
+
+#[test]
+fn quality_requested_edge_deadband_skips_near_1_to_1_resampling() {
+    use crate::media::thumb_generate::compute_requested_scale_dims;
+    // 540x405 小图在 Quality 模式下请求 edge=512（目标 520x390，比值 1.038 < 1.28）应跳过二次缩放防糊
+    assert_eq!(
+        compute_requested_scale_dims(540, 405, 512, ThumbTier::Quality),
+        None
+    );
+    // 标准跨桶缩放 768->512 (780x585 -> 520x390, 1.50x) 与 512->384 (520x390 -> 391x293, 1.33x) 必须正常缩放
+    assert_eq!(
+        compute_requested_scale_dims(780, 585, 512, ThumbTier::Quality),
+        Some((520, 390))
+    );
+    assert_eq!(
+        compute_requested_scale_dims(520, 390, 384, ThumbTier::Quality),
+        Some((391, 293))
+    );
 }

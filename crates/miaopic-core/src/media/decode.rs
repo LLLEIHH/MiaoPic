@@ -249,14 +249,21 @@ pub(crate) fn decode_raw_with_icc(
                     )));
                 }
             }
-            let (img, icc) = if scan.may_be_ultrahdr && hdr::ultrahdr::probe_ultrahdr(bytes).is_some() {
-                // Ultra HDR SDR Base（常为 Display P3）在性能档与质量档均须提取 Base ICC 转 sRGB8
-                hdr::ultrahdr::decode_ultrahdr_sdr_base_with_icc(bytes, true)?
-            } else {
-                decode_jpeg_fast_with_scan(bytes, true, &scan)?
-            };
+            let (img, nat_w, nat_h, icc) =
+                if scan.may_be_ultrahdr && hdr::ultrahdr::probe_ultrahdr(bytes).is_some() {
+                    // Ultra HDR SDR Base（常为 Display P3）在性能档与质量档均须提取 Base ICC 转 sRGB8
+                    let (u_img, u_icc) = hdr::ultrahdr::decode_ultrahdr_sdr_base_with_icc(bytes, true)?;
+                    let (uw, uh) = (u_img.width, u_img.height);
+                    (u_img, uw, uh, u_icc)
+                } else {
+                    decode_jpeg_for_hint_with_scan(bytes, true, &scan, tier, target_edge_hint)?
+                };
             let img = apply_exif_orientation(img, scan.exif_orientation);
-            let (nw, nh) = (img.width, img.height);
+            let (nw, nh) = if scan.exif_orientation >= 5 {
+                (nat_h, nat_w)
+            } else {
+                (nat_w, nat_h)
+            };
             Ok((img, nw, nh, icc))
         }
         ImageFormat::WebP => {
@@ -270,7 +277,7 @@ pub(crate) fn decode_raw_with_icc(
                 }
                 // 超大静态 WebP 缩略图解到 2×目标边长即可保留 Lanczos3 锐度并省去 4×–16× 像素内存（对齐等面积规划，不压扁裁切长图）
                 if let Some(edge) = target_edge_hint.filter(|&e| e > 0) {
-                    let plan_opt = (edge <= 1024)
+                    let plan_opt = (edge <= 768)
                         .then(|| super::thumb_policy::plan_thumb_geometry(ww, wh, edge, tier));
                     let skip_prescale = plan_opt.is_some_and(|p| p.is_cropped);
                     if !skip_prescale {
@@ -302,8 +309,9 @@ pub(crate) fn decode_raw_with_icc(
             decode_tiff_single_pass(bytes, hdr_op, target_edge_hint)
         }
         ImageFormat::CameraRaw => {
-            if let Some((img, icc)) = hdr::raw::decode_raw_embedded_preview_with_icc(bytes) {
-                let (nw, nh) = (img.width, img.height);
+            if let Some((img, nw, nh, icc)) =
+                hdr::raw::decode_raw_embedded_preview_with_icc(bytes, tier, target_edge_hint)
+            {
                 return Ok((img, nw, nh, icc));
             }
             if let Some(Ok(res)) = super::l3_dispatch::try_decode_srgb8_with_icc(
@@ -951,6 +959,143 @@ pub(crate) fn decode_jpeg_fast_with_icc(bytes: &[u8], extract_icc: bool) -> Miao
         )));
     }
     decode_jpeg_fast_with_scan(bytes, extract_icc, &scan)
+}
+
+pub(crate) fn decode_jpeg_for_hint_with_icc(
+    bytes: &[u8],
+    extract_icc: bool,
+    tier: ThumbTier,
+    target_edge_hint: Option<u32>,
+) -> MiaoResult<(DecodedImage, u32, u32, Option<Vec<u8>>)> {
+    let scan = scan_jpeg_headers_once(bytes);
+    if scan.is_progressive_bomb() {
+        return Err(MiaoError::DecodeFailed(format!(
+            "已拦截畸形超大 Progressive JPEG（{}×{}），禁止全量 DCT 系数分配",
+            scan.width, scan.height
+        )));
+    }
+    decode_jpeg_for_hint_with_scan(bytes, extract_icc, &scan, tier, target_edge_hint)
+}
+
+/// 计算缩略图/静止 LOD 在保证 `>= 2×` Lanczos3 采样支撑前提下可启用的 JPEG IDCT 降阶比例因子（1 / 2 / 4 / 8）。
+pub(crate) fn jpeg_idct_prescale_min_dims(
+    src_w: u32,
+    src_h: u32,
+    tier: ThumbTier,
+    target_edge_hint: Option<u32>,
+) -> Option<(u16, u16, u32)> {
+    let edge = target_edge_hint.filter(|&e| e > 0)?;
+    if src_w == 0 || src_h == 0 || src_w > u32::from(u16::MAX) || src_h > u32::from(u16::MAX) {
+        return None;
+    }
+    let (target_w, target_h) = if edge <= 768 {
+        let plan = super::thumb_policy::plan_thumb_geometry(src_w, src_h, edge, tier);
+        if plan.is_cropped {
+            return None;
+        }
+        (plan.target_w, plan.target_h)
+    } else {
+        let plan = super::thumb_generate::plan_lod_geometry(src_w, src_h, edge, 768);
+        if plan.is_cropped {
+            return None;
+        }
+        (plan.target_w, plan.target_h)
+    };
+    let min_w = target_w.saturating_mul(2).max(1);
+    let min_h = target_h.saturating_mul(2).max(1);
+    if src_w < min_w.saturating_mul(2) || src_h < min_h.saturating_mul(2) {
+        return None;
+    }
+    let div = [8u32, 4, 2]
+        .into_iter()
+        .find(|&d| (src_w / d) >= min_w && (src_h / d) >= min_h)
+        .unwrap_or(1);
+    if div <= 1 {
+        return None;
+    }
+    Some((min_w.min(u32::from(u16::MAX)) as u16, min_h.min(u32::from(u16::MAX)) as u16, div))
+}
+
+fn decode_jpeg_for_hint_with_scan(
+    bytes: &[u8],
+    extract_icc: bool,
+    scan: &JpegHeaderScan,
+    tier: ThumbTier,
+    target_edge_hint: Option<u32>,
+) -> MiaoResult<(DecodedImage, u32, u32, Option<Vec<u8>>)> {
+    if scan.width > 0 && scan.height > 0 {
+        if let Some((req_w, req_h, _)) =
+            jpeg_idct_prescale_min_dims(scan.width, scan.height, tier, target_edge_hint)
+        {
+            if let Some((scaled, icc)) = try_decode_jpeg_idct_scaled(bytes, extract_icc, scan, req_w, req_h) {
+                return Ok((scaled, scan.width, scan.height, icc));
+            }
+        }
+    }
+    let (img, icc) = decode_jpeg_fast_with_scan(bytes, extract_icc, scan)?;
+    let (nw, nh) = (img.width, img.height);
+    Ok((img, nw, nh, icc))
+}
+
+fn try_decode_jpeg_idct_scaled(
+    bytes: &[u8],
+    extract_icc: bool,
+    scan: &JpegHeaderScan,
+    req_w: u16,
+    req_h: u16,
+) -> Option<(DecodedImage, Option<Vec<u8>>)> {
+    use jpeg_decoder::PixelFormat;
+
+    let mut dec = jpeg_decoder::Decoder::new(std::io::Cursor::new(bytes));
+    dec.read_info().ok()?;
+    let info = dec.info()?;
+    if !matches!(info.pixel_format, PixelFormat::RGB24 | PixelFormat::L8) {
+        return None;
+    }
+    if validate_decode_dims(u32::from(info.width), u32::from(info.height), "JPEG").is_err() {
+        return None;
+    }
+    let (sw, sh) = dec.scale(req_w, req_h).ok()?;
+    if sw >= info.width && sh >= info.height {
+        return None;
+    }
+    let raw = dec.decode().ok()?;
+    let icc = if !extract_icc {
+        None
+    } else if let Some(p) = dec.icc_profile().filter(|b| !b.is_empty()) {
+        Some(p)
+    } else if scan.has_app2_icc {
+        super::decode_color::resolve_jpeg_rgb_icc(bytes, None)
+    } else if scan.exif_adobe_rgb {
+        let adobe = crate::color_core::ColorCore::global().adobe_rgb_icc_bytes();
+        (!adobe.is_empty()).then(|| adobe.to_vec())
+    } else {
+        None
+    };
+
+    let px_count = (sw as usize).checked_mul(sh as usize)?;
+    let mut rgba = Vec::with_capacity(px_count.checked_mul(4)?);
+    match info.pixel_format {
+        PixelFormat::RGB24 => {
+            if raw.len() < px_count.checked_mul(3)? {
+                return None;
+            }
+            for chunk in raw[..px_count * 3].chunks_exact(3) {
+                rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+        }
+        PixelFormat::L8 => {
+            if raw.len() < px_count {
+                return None;
+            }
+            for &g in &raw[..px_count] {
+                rgba.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        _ => return None,
+    }
+    let img = DecodedImage::new_opaque(u32::from(sw), u32::from(sh), rgba).ok()?;
+    Some((img, icc))
 }
 
 fn decode_jpeg_fast_with_scan(

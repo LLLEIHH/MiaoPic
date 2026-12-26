@@ -19,7 +19,7 @@ use super::thumb_engine::{is_unc_path, ClearFence};
 use super::thumb_lru::CachedThumbPixels;
 use super::thumb_policy::{
     compute_area_balanced_dims, is_basic_raster, plan_thumb_geometry, should_skip_disk_thumb,
-    DisplayTier, ThumbGeometryPlan, ThumbTier,
+    DisplayTier, SourceCropRect, ThumbGeometryPlan, ThumbTier, QUALITY_EXTREME_MAX_LONG_EDGE,
 };
 
 pub(crate) struct GeneratedThumb {
@@ -362,8 +362,19 @@ pub(crate) fn generate_bucket_thumb_core(
                 pre.width, pre.height
             )));
         }
+        let eff_budget_bytes = if pre.format == ImageFormat::Jpeg && !pre.is_progressive_jpeg {
+            if let Some((_, _, div)) =
+                decode::jpeg_idct_prescale_min_dims(pre.width, pre.height, tier, Some(bucket))
+            {
+                (pre.estimated_decode_bytes / ((div * div) as usize)).max(4 * 1024 * 1024)
+            } else {
+                pre.estimated_decode_bytes
+            }
+        } else {
+            pre.estimated_decode_bytes
+        };
         Some(super::mem_budget::global_thumb_fg_budget().acquire_cancellable(
-            pre.estimated_decode_bytes,
+            eff_budget_bytes,
             Some(cancel),
             "缩略图解码任务已取消",
         )?)
@@ -645,8 +656,16 @@ pub(crate) fn generate_lod_pixels(
         }
         Some(ImageFormat::Png) => {
             check_cancelled(cancel)?;
-            let decode_edge = safe_lod.saturating_mul(2);
-            if let Some((dec, nw, nh, icc, computed_hash)) =
+            let pre_opt = super::mem_budget::precheck_image_header_64k(source).ok();
+            let stream_decode_edge = pre_opt.and_then(|pre| {
+                if pre.width == 0 || pre.height == 0 {
+                    return None;
+                }
+                let pre_plan = plan_lod_geometry(pre.width, pre.height, safe_lod, bucket);
+                (!pre_plan.is_cropped)
+                    .then(|| pre_plan.target_w.max(pre_plan.target_h).saturating_mul(2))
+            });
+            let streamed = if let Some(decode_edge) = stream_decode_edge {
                 super::tile_codecs::decode_png_scaled_streaming_file_with_hash(
                     source,
                     decode_edge,
@@ -654,11 +673,14 @@ pub(crate) fn generate_lod_pixels(
                     Some(cancel),
                     "缩略图解码任务已取消",
                 )?
-            {
+            } else {
+                None
+            };
+            if let Some((dec, nw, nh, icc, computed_hash)) = streamed {
                 let source_hash = known_hash.map(str::to_owned).unwrap_or(computed_hash);
                 (source_hash, dec, nw, nh, "RGB".to_string(), 8, icc)
             } else {
-                let est = super::mem_budget::precheck_image_header_64k(source)
+                let est = pre_opt
                     .map(|p| p.estimated_decode_bytes)
                     .unwrap_or(32 * 1024 * 1024);
                 let _permit = super::mem_budget::global_thumb_fg_budget().acquire_cancellable(
@@ -682,7 +704,20 @@ pub(crate) fn generate_lod_pixels(
         }
         Some(fmt) => {
             let est = super::mem_budget::precheck_image_header_64k(source)
-                .map(|p| p.estimated_decode_bytes)
+                .map(|p| {
+                    if p.format == ImageFormat::Jpeg && !p.is_progressive_jpeg {
+                        if let Some((_, _, div)) = decode::jpeg_idct_prescale_min_dims(
+                            p.width,
+                            p.height,
+                            ThumbTier::Quality,
+                            Some(safe_lod),
+                        ) {
+                            return (p.estimated_decode_bytes / ((div * div) as usize))
+                                .max(4 * 1024 * 1024);
+                        }
+                    }
+                    p.estimated_decode_bytes
+                })
                 .unwrap_or(32 * 1024 * 1024);
             let _permit = super::mem_budget::global_thumb_fg_budget().acquire_cancellable(
                 est,
@@ -696,8 +731,8 @@ pub(crate) fn generate_lod_pixels(
             let source_hash = known_hash.map(str::to_owned).unwrap_or_else(|| content_hash(&bytes));
             let hdr_meta = hdr::probe_hdr_metadata(fmt, &ext, &bytes);
             check_cancelled(cancel)?;
-            let svg_hint = fmt.is_vector().then_some(safe_lod);
-            let (dec, nw, nh, icc) = decode::decode_raw_with_icc(fmt, &bytes, ThumbTier::Quality, svg_hint)?;
+            let (dec, nw, nh, icc) =
+                decode::decode_raw_with_icc(fmt, &bytes, ThumbTier::Quality, Some(safe_lod))?;
             let (cm, bd, _, _) = color_meta(fmt, &bytes, hdr_meta.as_ref());
             drop(bytes);
             (source_hash, dec, nw, nh, cm, bd, icc)
@@ -705,8 +740,7 @@ pub(crate) fn generate_lod_pixels(
     };
 
     check_cancelled(cancel)?;
-    let (tw, th) = resize::fit_dimensions(decoded.width, decoded.height, safe_lod);
-    let plan = ThumbGeometryPlan { target_w: tw, target_h: th, crop_src: None, is_cropped: false };
+    let plan = plan_lod_geometry(decoded.width, decoded.height, safe_lod, bucket);
     let has_non_srgb_icc = deferred_icc
         .as_deref()
         .is_some_and(|b| !b.is_empty() && !decode::is_identity_srgb_icc(b));
@@ -719,15 +753,75 @@ pub(crate) fn generate_lod_pixels(
     }
     pack_premultiplied(
         resized, nat_w, nat_h, bit_depth, color_mode, source_hash, source.to_path_buf(),
-        bucket, ThumbTier::Quality, false, file_mtime_ns,
+        bucket, ThumbTier::Quality, plan.is_cropped, file_mtime_ns,
     )
 }
 
+/// 规划质量档静止 LOD 几何尺寸：
+/// - 常规比例走无裁切 `fit_dimensions(..., safe_lod)`；
+/// - 极端超长/超宽图若按长边 `safe_lod` 等比缩放后短边反而低于基础 `bucket` 缩略图短边（例如 1000×6000 压成 213×1280），
+///   则自动提升短边保底并结合 `QUALITY_EXTREME_MAX_LONG_EDGE (3072)` 防糊裁切，彻底杜绝停滚 LOD 反向变糊。
+pub(crate) fn plan_lod_geometry(
+    src_w: u32,
+    src_h: u32,
+    safe_lod: u32,
+    bucket: u32,
+) -> ThumbGeometryPlan {
+    if src_w == 0 || src_h == 0 {
+        return ThumbGeometryPlan { target_w: 1, target_h: 1, crop_src: None, is_cropped: false };
+    }
+    let (fit_w, fit_h) = resize::fit_dimensions(src_w, src_h, safe_lod);
+    let base_plan = plan_thumb_geometry(src_w, src_h, bucket, ThumbTier::Quality);
+    let base_short = base_plan.target_w.min(base_plan.target_h);
+    if fit_w.min(fit_h) >= base_short {
+        return ThumbGeometryPlan { target_w: fit_w, target_h: fit_h, crop_src: None, is_cropped: false };
+    }
+
+    let (short_src, long_src) = (src_w.min(src_h), src_w.max(src_h));
+    let desired_short = base_short.max(safe_lod / 2).min(short_src).max(1);
+    let scale = f64::from(desired_short) / f64::from(short_src);
+    let scaled_long = ((f64::from(long_src) * scale).round().max(1.0) as u32).min(long_src);
+    let hard_cap = QUALITY_EXTREME_MAX_LONG_EDGE;
+
+    if scaled_long <= hard_cap {
+        let (tw, th) = if src_h >= src_w {
+            (desired_short, scaled_long)
+        } else {
+            (scaled_long, desired_short)
+        };
+        return ThumbGeometryPlan { target_w: tw, target_h: th, crop_src: None, is_cropped: false };
+    }
+
+    let crop_long = ((f64::from(hard_cap) / scale).round() as u32).clamp(1, long_src);
+    if src_h >= src_w {
+        ThumbGeometryPlan {
+            target_w: desired_short,
+            target_h: hard_cap,
+            crop_src: Some(SourceCropRect { x: 0, y: 0, w: src_w, h: crop_long }),
+            is_cropped: true,
+        }
+    } else {
+        ThumbGeometryPlan {
+            target_w: hard_cap,
+            target_h: desired_short,
+            crop_src: Some(SourceCropRect {
+                x: src_w.saturating_sub(crop_long) / 2,
+                y: 0,
+                w: crop_long,
+                h: src_h,
+            }),
+            is_cropped: true,
+        }
+    }
+}
+
 /// 按等像素面积 + 连续短边保护计算 `requested_edge` 对应的缩放目标尺寸（不放大且消除 0.4/2.5 断层）。
+/// `Quality` 档下设 `1.28×` 最小缩放死区，屏蔽近 1:1 伽马盒式重采样柔化，同时完整保留标准跨桶缩放（`768→512/384`、`512→384`）。
 pub(crate) fn compute_requested_scale_dims(
     src_w: u32,
     src_h: u32,
     requested_edge: u32,
+    tier: ThumbTier,
 ) -> Option<(u32, u32)> {
     if requested_edge == 0 || src_w == 0 || src_h == 0 {
         return None;
@@ -735,6 +829,13 @@ pub(crate) fn compute_requested_scale_dims(
     let (tw, th) = compute_area_balanced_dims(src_w, src_h, requested_edge);
     if tw >= src_w && th >= src_h {
         return None;
+    }
+    if tier.is_quality() {
+        let long_src = f64::from(src_w.max(src_h));
+        let long_dst = f64::from(tw.max(th)).max(1.0);
+        if (long_src / long_dst) < 1.28 {
+            return None;
+        }
     }
     Some((tw, th))
 }
@@ -754,7 +855,7 @@ pub(crate) fn decode_cached_webp_to_pixels(
 ) -> MiaoResult<Arc<CachedThumbPixels>> {
     check_cancelled(cancel)?;
     let scale_dims = super::router::webp_dimensions(webp_bytes)
-        .and_then(|(dw, dh)| compute_requested_scale_dims(dw, dh, requested_edge));
+        .and_then(|(dw, dh)| compute_requested_scale_dims(dw, dh, requested_edge, tier));
     if let Some((dw, dh, display_img)) = decode::decode_webp_premul_scaled(webp_bytes, scale_dims)?
     {
         return Ok(wrap_already_premultiplied(
@@ -796,7 +897,8 @@ fn downscale_if_requested(
     requested_edge: u32,
     tier: ThumbTier,
 ) -> MiaoResult<DecodedImage> {
-    let Some((tw, th)) = compute_requested_scale_dims(img.width, img.height, requested_edge) else {
+    let Some((tw, th)) = compute_requested_scale_dims(img.width, img.height, requested_edge, tier)
+    else {
         return Ok(img);
     };
     let plan = ThumbGeometryPlan { target_w: tw, target_h: th, crop_src: None, is_cropped: false };

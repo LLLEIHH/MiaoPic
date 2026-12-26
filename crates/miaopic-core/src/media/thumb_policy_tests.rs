@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn display_tier_maps_physical_widths_to_four_buckets() {
+fn display_tier_maps_physical_widths_to_three_standard_buckets() {
     assert_eq!(DisplayTier::from_max_physical_width(1920), DisplayTier::S);
     assert_eq!(DisplayTier::from_max_physical_width(2560), DisplayTier::M);
     assert_eq!(DisplayTier::from_max_physical_width(3840), DisplayTier::L);
@@ -10,14 +10,25 @@ fn display_tier_maps_physical_widths_to_four_buckets() {
 
     assert_eq!(DisplayTier::S.base_bucket(ThumbTier::Speed, 1.0), 384);
     assert_eq!(DisplayTier::S.base_bucket(ThumbTier::Quality, 1.25), 512);
-    assert_eq!(DisplayTier::M.base_bucket(ThumbTier::Speed, 1.0), 512);
-    assert_eq!(DisplayTier::M.base_bucket(ThumbTier::Quality, 1.25), 768);
+    // 2K QHD (100%~125%) 默认使用 512 均衡桶，高密 2.5K/2.8K (DPR>=1.5) 升 768
+    assert_eq!(DisplayTier::M.base_bucket(ThumbTier::Speed, 1.0), 384);
+    assert_eq!(DisplayTier::M.base_bucket(ThumbTier::Quality, 1.25), 512);
+    assert_eq!(DisplayTier::M.base_bucket(ThumbTier::Quality, 1.5), 768);
     assert_eq!(DisplayTier::L.base_bucket(ThumbTier::Speed, 1.5), 512);
     assert_eq!(DisplayTier::L.base_bucket(ThumbTier::Quality, 1.5), 768);
-    // 4K 档统一使用 768，消除 DPR>=1.75 升 1024 导致的物理逻辑倒挂与内存 LRU 抖动
+    // 4K 与 5K/6K 磁盘落盘桶统一封顶 768，特写大图交由内存静止 LOD 承接
     assert_eq!(DisplayTier::L.base_bucket(ThumbTier::Quality, 2.0), 768);
-    assert_eq!(DisplayTier::XL.base_bucket(ThumbTier::Speed, 2.0), 768);
-    assert_eq!(DisplayTier::XL.base_bucket(ThumbTier::Quality, 2.0), 1024);
+    assert_eq!(DisplayTier::XL.base_bucket(ThumbTier::Speed, 2.0), 512);
+    assert_eq!(DisplayTier::XL.base_bucket(ThumbTier::Quality, 2.0), 768);
+
+    assert_eq!(STANDARD_BUCKETS, [384, 512, 768]);
+    assert_eq!(quantize_disk_bucket(240), 384);
+    assert_eq!(quantize_disk_bucket(512), 512);
+    assert_eq!(quantize_disk_bucket(768), 768);
+    assert_eq!(quantize_disk_bucket(1024), 768);
+    assert_eq!(quantize_disk_bucket(2048), 768);
+    assert_eq!(normalize_storage_bucket(1024), 1024);
+    assert_eq!(normalize_storage_bucket(700), 768);
 }
 
 #[test]

@@ -201,7 +201,7 @@ Item {
         return "已加载 " + LibraryController.currentAssetCount + " / " + LibraryController.snapshotMatchedTotal + " 项"
     }
 
-    // 离散量化列宽显示边长（与退避动画解耦冻结，保证 1:1 物理锐利同时让 RAM LRU 容量与 WebP 解码速度提升 2-4x）
+    // 视图感知的离散量化显示边长（与退避动画解耦冻结，按 1/0.72 短边下限反推名义桶，杜绝 1:1 网格与竖图欠采样发糊）
     property int galleryThumbEdge: 0
     Binding {
         target: galleryRoot
@@ -212,12 +212,16 @@ Item {
             const cols = Math.max(1, AppShellController.galleryColumns)
             const gap = cols >= 7 ? 10 : 14
             const colW = Math.max(64, (viewport.width - (cols - 1) * gap) / cols)
-            const physLong = colW * AppShellController.windowDpr * 1.12
+            const dpr = AppShellController.windowDpr
+            const mode = AppShellController.activeViewMode
+            // adaptive 等高行下基准行高封顶 340 逻辑像素（横图物理短边）；grid/masonry 下单列宽即方图/竖图物理短边
+            const baseShortPhys = (mode === "adaptive" ? Math.min(340, colW) : colW) * dpr
+            const qualityHeadroom = AppShellController.thumbMode === "quality" ? 1.15 : 1.0
+            const reqNominal = (baseShortPhys / 0.72) * qualityHeadroom
             const bucket = AppShellController.recommendedThumbBucket
-            let edge = 1024
-            if (physLong <= 384) edge = 384
-            else if (physLong <= 512) edge = 512
-            else if (physLong <= 768) edge = 768
+            let edge = 768
+            if (reqNominal <= 384) edge = 384
+            else if (reqNominal <= 512) edge = 512
             return edge >= bucket ? 0 : edge
         }
     }

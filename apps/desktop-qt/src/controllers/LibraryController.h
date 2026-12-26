@@ -261,7 +261,7 @@ public:
 
     [[nodiscard]] int displayThumbEdge() const noexcept { return m_displayThumbEdge; }
     void setDisplayThumbEdge(int edge) {
-        const int clamped = (edge <= 0) ? 0 : std::clamp(edge, 256, 1024);
+        const int clamped = (edge <= 0) ? 0 : std::clamp(edge, 256, 768);
         PropUtil::setAndEmit(m_displayThumbEdge, clamped, this,
                              &LibraryController::displayThumbEdgeChanged);
     }

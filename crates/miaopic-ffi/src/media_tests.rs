@@ -324,7 +324,7 @@ fn thumb_engine_ffi_async_zero_copy_premultiplied_and_mem_hit() {
     let aid_c = CString::new("fixture/s1_rgb8.psd").unwrap();
 
     unsafe {
-        let cfg_res = miaopic_thumb_configure(cache_c.as_ptr(), 1, 2, 4096, std::ptr::null());
+        let cfg_res = miaopic_thumb_configure(cache_c.as_ptr(), 1, 2, 768, 4096, std::ptr::null());
         assert_eq!(cfg_res.code, MiaoFfiErrorCode::Ok);
         miaopic_ffi_result_free(cfg_res);
 

@@ -57,7 +57,7 @@ public:
 
     void setBackgroundPregenTarget(const QString& dbPath, int bucket) {
         m_lastPregenDbPath = dbPath;
-        m_lastPregenBucket = std::clamp(bucket, 384, 1024);
+        m_lastPregenBucket = std::clamp(bucket, 384, 768);
     }
     void startBackgroundThumbPregen(const QString& dbPath, int bucket);
     void cancelBackgroundThumbPregen();

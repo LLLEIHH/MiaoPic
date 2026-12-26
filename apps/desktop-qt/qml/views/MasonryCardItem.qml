@@ -50,14 +50,70 @@ Item {
         ? (Math.max(1, mediaArea.height > 0 ? mediaArea.height : Math.max(1, card.height - card.cardFooterHeight - 2)) * AppShellController.windowDpr)
         : 0
     readonly property int effectiveBucket: AppShellController.recommendedThumbBucket
-    readonly property int lodTargetEdge: card.cardLodSettled
-        ? Math.max(512, Math.min(1280, Math.ceil(Math.max(card.physicalWidth, card.physicalHeight) / 128) * 128))
-        : 512
-    readonly property bool wantLodUpgrade: card.shouldLoadThumb && !card.galleryPaused && !card.cardFastScrolling
-        && AppShellController.thumbMode === "quality" && card.cardInViewport && card.cardLodSettled
-        && thumbItem.ready && thumbItem.decodedWidth > 0 && thumbItem.decodedHeight > 0
-        && ((card.cardNaturalWidth > thumbItem.decodedWidth && card.physicalWidth > (thumbItem.decodedWidth * 1.45))
-            || (card.cardNaturalHeight > thumbItem.decodedHeight && card.physicalHeight > (thumbItem.decodedHeight * 1.45)))
+    // 等高行（adaptive）按卡片实际物理尺寸对竖图/窄图按需降采样解码（如 4K 150% 3 列下 287×510 竖图仅解 512 档，省 55%+ RAM/VRAM）
+    readonly property int effectiveDisplayEdge: {
+        const baseEdge = card.displayThumbEdge
+        if (AppShellController.activeViewMode !== "adaptive" || card.cardTransitioning
+            || mediaArea.width <= 8 || mediaArea.height <= 8) {
+            return baseEdge
+        }
+        const physW = mediaArea.width * AppShellController.windowDpr
+        const physH = mediaArea.height * AppShellController.windowDpr
+        const dispShort = Math.min(physW, physH)
+        const natShort = Math.min(card.cardNaturalWidth, card.cardNaturalHeight)
+        const natLong = Math.max(card.cardNaturalWidth, card.cardNaturalHeight)
+        const aspect = (natShort > 0 && natLong > 0)
+            ? Math.max(1.0, natLong / natShort)
+            : Math.max(1.0, Math.max(physW, physH) / Math.max(1.0, dispShort))
+        const shortRatio = Math.max(0.72, 0.88 / Math.sqrt(aspect))
+        const headroom = AppShellController.thumbMode === "quality" ? 1.15 : 1.0
+        const reqNominal = (dispShort / shortRatio) * headroom
+        let edge = 768
+        if (reqNominal <= 384) edge = 384
+        else if (reqNominal <= 512) edge = 512
+        const cardEdge = edge >= card.effectiveBucket ? 0 : edge
+        if (baseEdge > 0 && cardEdge > 0) return Math.min(baseEdge, cardEdge)
+        return cardEdge > 0 ? cardEdge : baseEdge
+    }
+    readonly property real requiredNaturalScale: {
+        if (!card.cardLodSettled || card.physicalWidth <= 0 || card.physicalHeight <= 0) return 0
+        if (card.cardNaturalWidth <= 0 || card.cardNaturalHeight <= 0) return 0
+        const sx = card.physicalWidth / card.cardNaturalWidth
+        const sy = card.physicalHeight / card.cardNaturalHeight
+        return AppShellController.activeViewMode === "adaptive" ? Math.min(sx, sy) : Math.max(sx, sy)
+    }
+    readonly property int lodTargetEdge: {
+        if (!card.cardLodSettled) return 512
+        const natLong = Math.max(card.cardNaturalWidth, card.cardNaturalHeight)
+        const rawEdge = (natLong > 0 && card.requiredNaturalScale > 0)
+            ? Math.min(natLong, card.requiredNaturalScale * natLong)
+            : Math.max(card.physicalWidth, card.physicalHeight)
+        return Math.max(512, Math.min(2560, Math.ceil(rawEdge / 128) * 128))
+    }
+    readonly property bool wantLodUpgrade: {
+        if (!card.shouldLoadThumb || card.galleryPaused || card.cardFastScrolling
+            || AppShellController.thumbMode !== "quality" || !card.cardInViewport
+            || !card.cardLodSettled || !thumbItem.ready || thumbItem.lodLoaded
+            || thumbItem.decodedWidth <= 0 || thumbItem.decodedHeight <= 0) {
+            return false
+        }
+        const natW = card.cardNaturalWidth
+        const natH = card.cardNaturalHeight
+        if (natW <= thumbItem.decodedWidth && natH <= thumbItem.decodedHeight) return false
+        const decScale = AppShellController.activeViewMode === "adaptive"
+            ? Math.min(card.physicalWidth / thumbItem.decodedWidth, card.physicalHeight / thumbItem.decodedHeight)
+            : Math.max(card.physicalWidth / thumbItem.decodedWidth, card.physicalHeight / thumbItem.decodedHeight)
+        if (decScale <= 1.45) return false
+        const natShort = Math.min(natW, natH)
+        const natLong = Math.max(natW, natH)
+        const fitShort = (natShort > 0 && natLong > 0)
+            ? Math.min(natShort, Math.round(card.lodTargetEdge * (natShort / natLong)))
+            : card.lodTargetEdge
+        const guaranteedShort = Math.min(natShort > 0 ? natShort : card.lodTargetEdge,
+            Math.max(fitShort, Math.round(card.effectiveBucket * 0.72), Math.floor(card.lodTargetEdge * 0.5)))
+        const curShort = Math.min(thumbItem.decodedWidth, thumbItem.decodedHeight)
+        return guaranteedShort > (curShort * 1.15)
+    }
 
     function syncLoadLatch(): void {
         if (card.cardHydrating) return
@@ -138,7 +194,7 @@ Item {
                 bucket: card.effectiveBucket
                 thumbRevision: card.cardThumbRevision
                 priority: card.latchedPrio
-                displayEdge: card.displayThumbEdge
+                displayEdge: card.effectiveDisplayEdge
                 cacheOnly: card.cacheOnlyLoad
                 wantLod: card.wantLodUpgrade
                 lodEdge: card.lodTargetEdge

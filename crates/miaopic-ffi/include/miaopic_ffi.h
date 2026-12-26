@@ -1470,6 +1470,7 @@ struct MiaoFfiResult miaopic_nas_trash_empty_async(const struct MiaoEngineHandle
 struct MiaoFfiResult miaopic_thumb_configure(const char *cache_root,
                                              uint8_t tier,
                                              uint8_t display_tier,
+                                             uint32_t preferred_bucket,
                                              uint64_t disk_quota_mb,
                                              const char *sync_thumbs_dir);
 

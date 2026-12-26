@@ -288,7 +288,7 @@ void MasonryThumbItem::setWantLod(bool wantLod) {
 }
 
 void MasonryThumbItem::setLodEdge(int edge) {
-    const int clamped = std::clamp(edge, 512, 1280);
+    const int clamped = std::clamp(edge, 512, 2560);
     if (m_lodEdge == clamped) return;
     m_lodEdge = clamped;
     emit configChanged();
@@ -524,7 +524,7 @@ void MasonryThumbItem::launchRequest(bool isLod) {
             ? static_cast<uint32_t>(m_displayEdge)
             : 0u;
     const uint32_t lodMaxEdge =
-        isLod ? static_cast<uint32_t>(std::clamp(m_lodEdge, 512, 1280)) : 0u;
+        isLod ? static_cast<uint32_t>(std::clamp(m_lodEdge, 512, 2560)) : 0u;
 
     const MiaoFfiThumbRequest ffiReq{aidUtf8.constData(),
                                      srcUtf8.constData(),
@@ -596,6 +596,20 @@ void MasonryThumbItem::handleDelivery(uint64_t generation, bool isLod, QImage im
             image.isNull()) {
             return;
         }
+        const int prevShort = std::min(m_decodedWidth, m_decodedHeight);
+        const int nextShort = std::min(image.width(), image.height());
+        const int64_t prevArea =
+            static_cast<int64_t>(m_decodedWidth) * static_cast<int64_t>(m_decodedHeight);
+        const int64_t nextArea =
+            static_cast<int64_t>(image.width()) * static_cast<int64_t>(image.height());
+        // 防反向降级：LOD 新图的短边不得低于已上屏基础纹理，且短边或总像素面积必须有实质提升
+        if (prevShort > 0 &&
+            (nextShort < prevShort || (nextShort == prevShort && nextArea <= prevArea))) {
+            m_lodLoaded = true;
+            return;
+        }
+        m_decodedWidth = image.width();
+        m_decodedHeight = image.height();
         m_pendingImage = std::move(image);
         ++m_pendingGen;
         m_clearTexture = false;

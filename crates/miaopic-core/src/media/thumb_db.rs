@@ -26,19 +26,20 @@ const MAX_READER_CONNS: usize = 4;
 const SQL_COUNT_REFS: &str =
     "SELECT COUNT(*) FROM thumb_cache WHERE bucket_size = ?1 AND source_hash = ?2";
 
-/// 淘汰阶段一：优先淘汰历史低档位或低像素桶记录，直接沿 `idx_thumb_lru(last_accessed_at)` 顺序扫描（零 TEMP B-TREE）。
+/// 淘汰阶段一：优先淘汰历史低档位或非当前活跃像素桶（含历史退役 1024 桶或降档后旧高桶）记录；
+/// 使用 `+bucket_size` 抑制 `idx_thumb_hash_bucket` 抢占索引，强制沿 `idx_thumb_lru(last_accessed_at)` 顺序扫描（零 TEMP B-TREE）。
 pub(crate) const SQL_EVICT_STALE_CANDIDATES: &str =
     "SELECT asset_id, bucket_size, source_hash, byte_size, last_accessed_at
      FROM thumb_cache
-     WHERE tier < ?1 OR bucket_size < ?2
+     WHERE +tier < ?1 OR +bucket_size != ?2
      ORDER BY last_accessed_at ASC
      LIMIT ?3";
 
-/// 淘汰阶段二：若当前配额仍超限，再沿 `idx_thumb_lru(last_accessed_at)` 顺序淘汰当前档位最久未用记录（零 TEMP B-TREE）。
+/// 淘汰阶段二：若当前配额仍超限，再沿 `idx_thumb_lru(last_accessed_at)` 顺序淘汰当前活跃桶最久未用记录（零 TEMP B-TREE）。
 pub(crate) const SQL_EVICT_ACTIVE_CANDIDATES: &str =
     "SELECT asset_id, bucket_size, source_hash, byte_size, last_accessed_at
      FROM thumb_cache
-     WHERE tier >= ?1 AND bucket_size >= ?2
+     WHERE +tier >= ?1 AND +bucket_size = ?2
      ORDER BY last_accessed_at ASC
      LIMIT ?3";
 

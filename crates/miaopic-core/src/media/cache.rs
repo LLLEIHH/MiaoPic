@@ -12,7 +12,9 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::error::{MiaoError, MiaoResult};
 
-use super::thumb_policy::{quantize_disk_bucket, STANDARD_BUCKETS};
+use super::thumb_policy::{
+    normalize_storage_bucket, quantize_disk_bucket, LEGACY_DISK_BUCKET_1024, STANDARD_BUCKETS,
+};
 
 /// `previews/` 磁盘缓存独立配额（512 MiB）与淘汰低水位（~410 MiB）。
 pub const DEFAULT_PREVIEW_QUOTA_BYTES: u64 = 512 * 1024 * 1024;
@@ -123,7 +125,7 @@ impl CacheStore {
         Ok(self
             .root
             .join("thumbs")
-            .join(quantize_disk_bucket(bucket).to_string())
+            .join(normalize_storage_bucket(bucket).to_string())
             .join(d1)
             .join(format!("{hash}.webp")))
     }
@@ -145,7 +147,7 @@ impl CacheStore {
     }
 
     fn iter_thumb_candidates(&self, hash: &str, preferred: Option<u32>) -> Vec<(u32, PathBuf)> {
-        let mut out = Vec::with_capacity(STANDARD_BUCKETS.len() + 1);
+        let mut out = Vec::with_capacity(STANDARD_BUCKETS.len() + 2);
         let pref = preferred.map(quantize_disk_bucket);
         if let Some(pb) = pref {
             if let Ok(p) = self.bucket_thumb_path(pb, hash) {
@@ -158,6 +160,9 @@ impl CacheStore {
                     out.push((b, p));
                 }
             }
+        }
+        if let Ok(p) = self.bucket_thumb_path(LEGACY_DISK_BUCKET_1024, hash) {
+            out.push((LEGACY_DISK_BUCKET_1024, p));
         }
         if let Ok(p) = self.path_for(CacheKind::Thumb, hash) {
             out.push((384, p));
@@ -265,7 +270,7 @@ impl CacheStore {
     }
 
     pub fn write_bucket_thumb(&self, bucket: u32, hash: &str, data: &[u8], overwrite: bool) -> MiaoResult<PathBuf> {
-        let target = self.bucket_thumb_path(bucket, hash)?;
+        let target = self.bucket_thumb_path(quantize_disk_bucket(bucket), hash)?;
         atomic_write_file(&target, data, overwrite)?;
         Ok(target)
     }
@@ -282,6 +287,7 @@ impl CacheStore {
         for &bucket in &STANDARD_BUCKETS {
             let _ = self.remove_bucket_thumb(bucket, hash);
         }
+        let _ = self.remove_bucket_thumb(LEGACY_DISK_BUCKET_1024, hash);
         let _ = self.remove(CacheKind::Thumb, hash);
         Ok(())
     }

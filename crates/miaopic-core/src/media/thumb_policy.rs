@@ -4,7 +4,8 @@ use std::sync::OnceLock;
 
 use super::format::ImageFormat;
 
-pub const STANDARD_BUCKETS: [u32; 4] = [384, 512, 768, 1024];
+pub const STANDARD_BUCKETS: [u32; 3] = [384, 512, 768];
+pub const LEGACY_DISK_BUCKET_1024: u32 = 1024;
 pub const PASSTHROUGH_MAX_FILE_BYTES: u64 = 128 * 1024;
 pub const SPEED_EXTREME_MAX_LONG_EDGE: u32 = 1600;
 pub const QUALITY_EXTREME_MAX_LONG_EDGE: u32 = 3072;
@@ -158,12 +159,19 @@ impl DisplayTier {
         }
     }
 
-    pub fn base_bucket(self, tier: ThumbTier, _max_dpr: f32) -> u32 {
+    pub fn base_bucket(self, tier: ThumbTier, max_dpr: f32) -> u32 {
         match (self, tier) {
-            (Self::S, ThumbTier::Speed) => 384,
-            (Self::S, ThumbTier::Quality) | (Self::M | Self::L, ThumbTier::Speed) => 512,
-            (Self::M | Self::L, ThumbTier::Quality) | (Self::XL, ThumbTier::Speed) => 768,
-            (Self::XL, ThumbTier::Quality) => 1024,
+            (Self::S | Self::M, ThumbTier::Speed) => 384,
+            (Self::S, ThumbTier::Quality) => 512,
+            (Self::M, ThumbTier::Quality) => {
+                if max_dpr >= 1.5 {
+                    768
+                } else {
+                    512
+                }
+            }
+            (Self::L | Self::XL, ThumbTier::Speed) => 512,
+            (Self::L | Self::XL, ThumbTier::Quality) => 768,
         }
     }
 
@@ -177,7 +185,16 @@ impl DisplayTier {
 }
 
 pub fn quantize_disk_bucket(px: u32) -> u32 {
-    STANDARD_BUCKETS.iter().copied().find(|&b| px <= b).unwrap_or(1024)
+    STANDARD_BUCKETS.iter().copied().find(|&b| px <= b).unwrap_or(768)
+}
+
+/// 归一化既有磁盘目录桶号：保留对存量 `thumbs/1024` 的读取与引用计数 GC 能力，其余统一向三档标准桶吸附。
+pub fn normalize_storage_bucket(bucket: u32) -> u32 {
+    if bucket == LEGACY_DISK_BUCKET_1024 {
+        LEGACY_DISK_BUCKET_1024
+    } else {
+        quantize_disk_bucket(bucket)
+    }
 }
 
 pub fn is_basic_raster(fmt: ImageFormat) -> bool {

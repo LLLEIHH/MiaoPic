@@ -346,6 +346,18 @@ void AppShellController::setThumbMode(const QString& mode) {
                                                                        : QStringLiteral("quality"),
                  &AppShellController::thumbConfigChanged);
 }
+void AppShellController::setThumbBucket(int bucket) {
+    const int normalized = (bucket <= 0) ? 0 : quantizeStandardBucket(bucket);
+    const bool modeNeedsQuality =
+        (normalized > 0 && m_thumbMode != QStringLiteral("quality"));
+    if (m_thumbBucket == normalized && !modeNeedsQuality) return;
+    m_thumbBucket = normalized;
+    if (modeNeedsQuality) {
+        m_thumbMode = QStringLiteral("quality");
+    }
+    emit thumbConfigChanged();
+    scheduleSaveState();
+}
 void AppShellController::setThumbGenMode(const QString& mode) {
     setPersisted(m_thumbGenMode,
                  (mode.trimmed().toLower() == QStringLiteral("on_demand"))
@@ -390,6 +402,7 @@ void AppShellController::resetUiDefaults() {
     setLightboxDefaultBg(QStringLiteral("auto"));
     setSlideshowIntervalSec(3);
     setThumbMode(QStringLiteral("quality"));
+    setThumbBucket(0);
     setThumbGenMode(QStringLiteral("background"));
     setThumbDiskQuotaMb(4096);
     setSyncThumbsToLibrary(false);
@@ -1166,6 +1179,8 @@ void AppShellController::loadState() {
     m_lightboxDefaultBg = choice("lightboxDefaultBg", {"dark", "mid", "light", "checker"}, "auto");
     m_slideshowIntervalSec = iVal("slideshowIntervalSec", 3, 2, 30);
     m_thumbMode = choice("thumbMode", {"speed"}, "quality");
+    const int rawBucket = iVal("thumbBucket", 0, 0, 1024);
+    m_thumbBucket = (rawBucket <= 0) ? 0 : quantizeStandardBucket(rawBucket);
     m_thumbGenMode = choice("thumbGenMode", {"on_demand"}, "background");
     m_thumbDiskQuotaMb = iVal("thumbDiskQuotaMb", 4096, 512, 65536);
     m_syncThumbsToLibrary = bVal("syncThumbsToLibrary", false);
@@ -1233,6 +1248,7 @@ void AppShellController::saveState() const {
             {QStringLiteral("lightboxDefaultBg"), m_lightboxDefaultBg},
             {QStringLiteral("slideshowIntervalSec"), m_slideshowIntervalSec},
             {QStringLiteral("thumbMode"), m_thumbMode},
+            {QStringLiteral("thumbBucket"), m_thumbBucket},
             {QStringLiteral("thumbGenMode"), m_thumbGenMode},
             {QStringLiteral("thumbDiskQuotaMb"), m_thumbDiskQuotaMb},
             {QStringLiteral("syncThumbsToLibrary"), m_syncThumbsToLibrary},

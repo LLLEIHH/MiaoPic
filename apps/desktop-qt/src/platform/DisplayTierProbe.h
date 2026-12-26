@@ -23,7 +23,7 @@ struct DisplayTierProfile {
 /// 遍历 `QGuiApplication::screens()` 探测当前多屏环境的最高物理像素档位。
 [[nodiscard]] DisplayTierProfile probeCurrentDisplayTier();
 
-/// 将任意目标像素边长向上吸附至 4 个标准磁盘像素桶 `{384, 512, 768, 1024}`。
+/// 将任意目标像素边长向上吸附至 3 个标准磁盘像素桶 `{384, 512, 768}`。
 [[nodiscard]] int quantizeStandardBucket(int px) noexcept;
 
 /// 获取当前显示档位与渲染模式（`speed` / `quality`）对应的推荐基准像素桶。

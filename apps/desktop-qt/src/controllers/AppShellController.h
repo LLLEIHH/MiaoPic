@@ -55,10 +55,12 @@ class AppShellController : public QObject {
     Q_PROPERTY(QString lightboxDefaultBg READ lightboxDefaultBg WRITE setLightboxDefaultBg NOTIFY lightboxDefaultBgChanged)
     Q_PROPERTY(int slideshowIntervalSec READ slideshowIntervalSec WRITE setSlideshowIntervalSec NOTIFY slideshowIntervalSecChanged)
     Q_PROPERTY(QString thumbMode READ thumbMode WRITE setThumbMode NOTIFY thumbConfigChanged)
+    Q_PROPERTY(int thumbBucket READ thumbBucket WRITE setThumbBucket NOTIFY thumbConfigChanged)
     Q_PROPERTY(QString thumbGenMode READ thumbGenMode WRITE setThumbGenMode NOTIFY thumbConfigChanged)
     Q_PROPERTY(QString displayTier READ displayTier NOTIFY displayProfileChanged)
     Q_PROPERTY(int displayTierCode READ displayTierCode NOTIFY displayProfileChanged)
     Q_PROPERTY(QString displayProbeSummary READ displayProbeSummary NOTIFY displayProfileChanged)
+    Q_PROPERTY(int autoRecommendedThumbBucket READ autoRecommendedThumbBucket NOTIFY displayProfileChanged)
     Q_PROPERTY(int recommendedThumbBucket READ recommendedThumbBucket NOTIFY thumbConfigChanged)
     Q_PROPERTY(int thumbDiskQuotaMb READ thumbDiskQuotaMb WRITE setThumbDiskQuotaMb NOTIFY thumbConfigChanged)
     Q_PROPERTY(bool syncThumbsToLibrary READ syncThumbsToLibrary WRITE setSyncThumbsToLibrary NOTIFY thumbConfigChanged)
@@ -148,6 +150,7 @@ public:
     void setLightboxDefaultBg(const QString& bg);
     void setSlideshowIntervalSec(int s) { setPersisted(m_slideshowIntervalSec, std::clamp(s, 2, 30), &AppShellController::slideshowIntervalSecChanged); }
     void setThumbMode(const QString& mode);
+    void setThumbBucket(int bucket);
     void setThumbGenMode(const QString& mode);
     void setThumbDiskQuotaMb(int mb) { setPersisted(m_thumbDiskQuotaMb, std::clamp(mb, 512, 65536), &AppShellController::thumbConfigChanged); }
     void setSyncThumbsToLibrary(bool v) { setPersisted(m_syncThumbsToLibrary, v, &AppShellController::thumbConfigChanged); }
@@ -257,14 +260,19 @@ public:
     [[nodiscard]] QString lightboxDefaultBg() const { return m_lightboxDefaultBg; }
     [[nodiscard]] int slideshowIntervalSec() const noexcept { return m_slideshowIntervalSec; }
     [[nodiscard]] QString thumbMode() const { return m_thumbMode; }
+    [[nodiscard]] int thumbBucket() const noexcept { return m_thumbBucket; }
     [[nodiscard]] QString thumbGenMode() const { return m_thumbGenMode; }
     [[nodiscard]] QString displayTier() const { return m_displayProfile.tierName; }
     [[nodiscard]] int displayTierCode() const noexcept {
         return static_cast<int>(m_displayProfile.tierCode);
     }
     [[nodiscard]] QString displayProbeSummary() const { return m_displayProfile.summary; }
+    [[nodiscard]] int autoRecommendedThumbBucket() const noexcept {
+        return m_displayProfile.qualityBucket;
+    }
     [[nodiscard]] int recommendedThumbBucket() const noexcept {
-        return recommendedBucketForMode(m_displayProfile, m_thumbMode);
+        return m_thumbBucket > 0 ? quantizeStandardBucket(m_thumbBucket)
+                                 : recommendedBucketForMode(m_displayProfile, m_thumbMode);
     }
     [[nodiscard]] int thumbDiskQuotaMb() const noexcept { return m_thumbDiskQuotaMb; }
     [[nodiscard]] bool syncThumbsToLibrary() const noexcept { return m_syncThumbsToLibrary; }
@@ -406,6 +414,7 @@ private:
     QString m_lightboxDefaultBg = QStringLiteral("auto");
     int m_slideshowIntervalSec = 3;
     QString m_thumbMode = QStringLiteral("quality");
+    int m_thumbBucket = 0;
     QString m_thumbGenMode = QStringLiteral("background");
     DisplayTierProfile m_displayProfile;
     int m_thumbDiskQuotaMb = 4096;

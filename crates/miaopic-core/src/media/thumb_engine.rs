@@ -24,8 +24,8 @@ use super::thumb_lru::{
     CachedThumbPixels, ThumbMemKey, ThumbMemoryLru, ThumbMemoryStats, ThumbWebpLru,
 };
 use super::thumb_policy::{
-    detect_system_memory_bytes, init_global_rayon_pool, quantize_disk_bucket,
-    recommended_worker_threads, DisplayTier, ThumbTier,
+    detect_system_memory_bytes, init_global_rayon_pool, normalize_storage_bucket,
+    quantize_disk_bucket, recommended_worker_threads, DisplayTier, ThumbTier,
 };
 use super::thumb_pregen::{spawn_bg_pregen, BgPregenCounters, BgPregenStats};
 use super::thumb_scheduler::{SchedulerStats, ThumbPriority, ThumbScheduler};
@@ -82,7 +82,9 @@ pub struct ThumbUpgradeEvent {
 pub struct ThumbEngineConfig {
     pub tier: ThumbTier,
     pub display_tier: DisplayTier,
-    /// 显示器最大 DPR（决定 4K HiDPI 质量档基准桶为 768 还是 1024；默认 1.5）
+    /// 前端显式选定或自动推荐的目标磁盘像素桶（`0` 表示由 `display_tier.base_bucket` 推导）
+    pub preferred_bucket: u32,
+    /// 显示器最大 DPR（默认 1.5）
     pub max_dpr: f32,
     pub disk_quota_mb: u64,
     /// 可选跨设备同步缩略图目标目录（默认 `None`，仅存放于本地 SSD）
@@ -94,6 +96,7 @@ impl Default for ThumbEngineConfig {
         Self {
             tier: ThumbTier::Quality,
             display_tier: DisplayTier::L,
+            preferred_bucket: 0,
             max_dpr: 1.5,
             disk_quota_mb: DEFAULT_DISK_QUOTA_MB,
             sync_thumbs_dir: None,
@@ -576,9 +579,12 @@ impl ThumbEngine {
     pub(crate) fn clear_fence(&self) -> &ClearFence { &self.clear_fence }
     pub(crate) fn config_snapshot(&self) -> ThumbEngineConfig { self.config.read().clone() }
 
-    /// 返回当前生效的活跃离散像素桶（结合显示器 `max_dpr` 与实际观测到的请求桶）。
+    /// 返回当前生效的活跃离散像素桶（优先尊重显式 `preferred_bucket`，否则结合显示器 `max_dpr` 与实际观测请求桶）。
     pub(crate) fn active_bucket(&self) -> u32 {
         let cfg = self.config.read();
+        if cfg.preferred_bucket > 0 {
+            return quantize_disk_bucket(cfg.preferred_bucket);
+        }
         let dpr = if cfg.max_dpr.is_finite() && cfg.max_dpr > 0.0 { cfg.max_dpr } else { 1.5 };
         let base_bucket = cfg.display_tier.base_bucket(cfg.tier, dpr);
         self.observed_active_bucket.load(Ordering::Relaxed).max(base_bucket)
@@ -619,6 +625,7 @@ impl ThumbEngine {
             let sync_changed = guard.sync_thumbs_dir != next.sync_thumbs_dir;
             let bucket_changed = guard.tier != next.tier
                 || guard.display_tier != next.display_tier
+                || guard.preferred_bucket != next.preferred_bucket
                 || (guard.max_dpr - next.max_dpr).abs() > 1e-3;
             *guard = next;
             (sync_changed, bucket_changed)
@@ -1235,7 +1242,7 @@ impl ThumbEngine {
             if let Some((found_bucket, local_path, webp_bytes)) =
                 self.cache.find_best_thumb(known_hash, bucket)
             {
-                let b = quantize_disk_bucket(found_bucket);
+                let b = normalize_storage_bucket(found_bucket);
                 let found_tier = infer_shared_tier_for(b, req.display_tier);
                 let shared_webp: Arc<[u8]> = Arc::from(webp_bytes.into_boxed_slice());
                 let _ = self.clear_fence.run_if_current(start_gen, || {
@@ -1415,7 +1422,7 @@ impl ThumbEngine {
             if let Some((found_bucket, local_path, webp_bytes)) =
                 self.cache.find_best_thumb(known_hash, target_bucket)
             {
-                let b = quantize_disk_bucket(found_bucket);
+                let b = normalize_storage_bucket(found_bucket);
                 (b, infer_shared_tier_for(b, req.display_tier), local_path, webp_bytes, false)
             } else {
                 let h = try_hydrate_from_shared_cache(

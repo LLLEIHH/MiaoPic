@@ -140,6 +140,7 @@ pub unsafe extern "C" fn miaopic_thumb_configure(
     cache_root: *const c_char,
     tier: u8,
     display_tier: u8,
+    preferred_bucket: u32,
     disk_quota_mb: u64,
     sync_thumbs_dir: *const c_char,
 ) -> MiaoFfiResult {
@@ -149,6 +150,7 @@ pub unsafe extern "C" fn miaopic_thumb_configure(
         let cfg = ThumbEngineConfig {
             tier: ThumbTier::from_u8(tier),
             display_tier: DisplayTier::from_u8(display_tier),
+            preferred_bucket,
             max_dpr: 1.5,
             disk_quota_mb: if disk_quota_mb == 0 { DEFAULT_DISK_QUOTA_MB } else { disk_quota_mb },
             sync_thumbs_dir: sync_dir,

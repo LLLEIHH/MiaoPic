@@ -46,6 +46,8 @@ half = "2"
 flate2 = "1"
 brotli-decompressor = "5"
 zune-jpeg = "0.5"
+# 纯安全 Rust JPEG 解码器（MIT OR Apache-2.0，零外部依赖，专供缩略图 1/2·1/4·1/8 IDCT 块级降采样预解码）
+jpeg-decoder = { version = "0.3", default-features = false }
 # 纯 Rust JPEG 编码器（(MIT OR Apache-2.0) AND IJG，支持 ICC 嵌入与 CMYK/灰度 Gain Map 编码）
 jpeg-encoder = "0.7"
 # 纯 Rust UltraHDR 增益图数学内核（no_std+alloc + SIMD + FP16，彻底规避带 AGPL `zentone` 的 tonemap/std 特性）

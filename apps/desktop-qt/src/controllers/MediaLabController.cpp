@@ -47,13 +47,13 @@ void MediaLabController::syncThumbEngineConfig(const QString& thumbMode, int dis
     if (m_shuttingDown.load(std::memory_order_acquire)) return;
     const uint8_t tierU8 = (thumbMode == QStringLiteral("speed")) ? 0 : 1;
     const uint8_t dispU8 = static_cast<uint8_t>(std::clamp(displayTierCode, 0, 3));
-    const uint32_t bucketU32 = static_cast<uint32_t>(std::clamp(recommendedBucket, 384, 1024));
+    const uint32_t bucketU32 = static_cast<uint32_t>(std::clamp(recommendedBucket, 384, 768));
     m_registry.setThumbPolicy(tierU8, dispU8, bucketU32);
     if (m_cacheDir.isEmpty()) return;
 
     const QByteArray syncUtf8 = syncThumbsDir.trimmed().toUtf8();
     (void)FfiCallResult::takeRaw(miaopic_thumb_configure(
-        m_cacheDir.toUtf8().constData(), tierU8, dispU8,
+        m_cacheDir.toUtf8().constData(), tierU8, dispU8, bucketU32,
         static_cast<uint64_t>(std::max(512, diskQuotaMb)), FfiAsync::cStrOrNull(syncUtf8)));
     refreshThumbCacheStats();
 }

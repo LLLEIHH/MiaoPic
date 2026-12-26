@@ -21,11 +21,12 @@ DisplayTierProfile computeDisplayTierProfile(int maxPhysicalWidth, double maxDpr
         int quality;
         const char* label;
     };
-    static constexpr TierSpec kTiers[] = {
+    const int mQualityBucket = (safeDpr >= 1.5) ? 768 : 512;
+    const TierSpec kTiers[] = {
         {2400, "S", 0, 384, 512, "S 档 (FHD · %1px @ %2%)"},
-        {3400, "M", 1, 512, 768, "M 档 (2K QHD · %1px @ %2%)"},
+        {3400, "M", 1, 384, mQualityBucket, "M 档 (2K QHD · %1px @ %2%)"},
         {4800, "L", 2, 512, 768, "L 档 (4K HiDPI · %1px @ %2%)"},
-        {0, "XL", 3, 768, 1024, "XL 档 (5K/6K · %1px @ %2%)"},
+        {0, "XL", 3, 512, 768, "XL 档 (5K/6K · %1px @ %2%)"},
     };
 
     const TierSpec* chosen = &kTiers[3];
@@ -65,10 +66,9 @@ DisplayTierProfile probeCurrentDisplayTier() {
 }
 
 int quantizeStandardBucket(int px) noexcept {
-    for (const int b : {384, 512, 768}) {
-        if (px <= b) return b;
-    }
-    return 1024;
+    if (px <= 384) return 384;
+    if (px <= 512) return 512;
+    return 768;
 }
 
 int recommendedBucketForMode(const DisplayTierProfile& profile,
