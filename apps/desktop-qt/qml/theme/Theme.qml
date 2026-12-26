@@ -278,7 +278,7 @@ QtObject {
 
     // ═══════════════════════ 8. 统一 Fluent 亚克力光学与自然动效编排参数（遵循系统减弱动效） ═══════════════════════
     // 全站所有模糊表面统一为纯净 ~10px 等效高斯柔焦（64px 核直径 × 1.0 满级消高频重影 × 0.20 温和延展 @ 0.5× 采样），
-    // 配合 Luminosity 亮度均衡 + TPDF 细磨砂微粒，彻底消除油腻脏感与各面板割裂。
+    // 配合 Luminosity 亮度均衡，零噪点、零油腻脏感。
     readonly property int  glassBlurMax:              64
     readonly property real glassBlurStrength:         1.0
     readonly property real glassBlurMultiplier:       0.20
@@ -298,7 +298,6 @@ QtObject {
     readonly property real glassAiLuminosity:         isDark ? 0.72 : 0.74
     readonly property real glassPopoverLuminosity:    isDark ? 0.68 : 0.70
     readonly property real glassModalLuminosity:      isDark ? 0.76 : 0.78
-    readonly property real glassNoiseOpacity:         isDark ? 0.016 : 0.012
 
     readonly property int animInstant:        motion(90)
     readonly property int animExit:           motion(115)

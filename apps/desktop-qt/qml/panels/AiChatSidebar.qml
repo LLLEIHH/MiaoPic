@@ -16,16 +16,35 @@ Item {
     property var selectedAssetIds: []
     property bool attachImages: true
     property bool _appeared: false
+    property int glassEpoch: 0
     readonly property bool visualOpen: sidebarRoot.open && sidebarRoot._appeared
 
     signal requestOpenAiSettings()
 
-    Component.onCompleted: Qt.callLater(() => { sidebarRoot._appeared = true })
+    Component.onCompleted: {
+        Qt.callLater(() => { sidebarRoot._appeared = true })
+        openSettleTimer.restart()
+    }
+    onOpenChanged: {
+        sidebarRoot.glassEpoch += 1
+        if (sidebarRoot.open) openSettleTimer.restart()
+        else openSettleTimer.stop()
+    }
+    onWidthChanged: sidebarRoot.glassEpoch += 1
+    onHeightChanged: sidebarRoot.glassEpoch += 1
+
+    Timer {
+        id: openSettleTimer
+        interval: Theme.animNormal + 30
+        repeat: false
+        onTriggered: if (sidebarRoot.open) sidebarRoot.glassEpoch += 1
+    }
 
     opacity: sidebarRoot.visualOpen ? 1.0 : 0.0
     Behavior on opacity { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
 
     transform: Translate {
+        id: slideTransform
         x: sidebarRoot.visualOpen ? 0 : 28
         Behavior on x { NumberAnimation { duration: Theme.animNormal; easing.type: Easing.OutQuart } }
     }
@@ -34,6 +53,7 @@ Item {
         objectName: "aiChatGlass"
         anchors.fill: parent
         backdropSource: sidebarRoot.backdropSource
+        captureEpoch: sidebarRoot.glassEpoch + Math.round(slideTransform.x * 10)
         throttleActive: sidebarRoot.throttleActive
         freezeBackdrop: sidebarRoot.backdropFrozen
         tintColor: Theme.glassAiPanel

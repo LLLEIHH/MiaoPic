@@ -61,6 +61,7 @@ Item {
         enabled: barRoot.subbarOpen
         opacity: barRoot.subbarOpen ? 1.0 : 0.0
         transform: Translate {
+            id: subbarTransform
             y: barRoot.subbarOpen ? 0 : 8
             Behavior on y { NumberAnimation { duration: barRoot.subbarOpen ? Theme.animFast : Theme.animExit; easing.type: Easing.OutQuart } }
         }
@@ -72,6 +73,7 @@ Item {
         GlassSurface {
             anchors.fill: parent
             backdropSource: barRoot.backdropSource
+            captureEpoch: Math.round(subbarTransform.y * 10)
             throttleActive: barRoot.scrollThrottled
             freezeBackdrop: barRoot.backdropFrozen
             tintColor: Theme.glassPopover

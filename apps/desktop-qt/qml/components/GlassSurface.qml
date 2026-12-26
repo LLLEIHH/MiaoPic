@@ -1,4 +1,4 @@
-// GlassSurface.qml — 统一 Fluent 亚克力磨砂基座（~10px 纯净高斯柔焦 + Luminosity 亮度均衡 + 哑光微粒 + 解析式 SDF 阴影/内高光）
+// GlassSurface.qml — 统一 Fluent 亚克力磨砂基座（~10px 纯净高斯柔焦 + Luminosity 亮度均衡 + 解析式 SDF 阴影/内高光，零噪点）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -26,7 +26,6 @@ Item {
     property real backdropCaptureScale: Theme.glassCaptureScale
     property real backdropPadding: Theme.glassCapturePadding
     property real luminosityOpacity: Theme.glassLuminosity
-    property real noiseOpacity: Theme.glassNoiseOpacity
     property bool liveBackdrop: true
     property int captureEpoch: 0
     property bool throttleActive: false
@@ -121,30 +120,43 @@ Item {
         }
     }
 
+    function syncCaptureMetrics(): void {
+        if (root.freezeBackdrop) return
+        if (!root.backdropSource || root.width <= 1 || root.height <= 1) return
+        root.latchedWidth = root.width
+        root.latchedHeight = root.height
+        const m = root.computeCaptureMetrics()
+        root.latchedCaptureRect = m.rect
+        root.latchedUvRect = m.uvRect
+        root.latchedCaptureWidth = m.w
+        root.latchedCaptureHeight = m.h
+    }
+
     Component.onCompleted: {
-        if (root.width > 1 && root.height > 1) {
-            root.latchedWidth = root.width
-            root.latchedHeight = root.height
-            const m = root.computeCaptureMetrics()
-            root.latchedCaptureRect = m.rect
-            root.latchedUvRect = m.uvRect
-            root.latchedCaptureWidth = m.w
-            root.latchedCaptureHeight = m.h
-        }
+        root.syncCaptureMetrics()
         root.requestStaticCapture()
     }
-    onBlurActiveChanged: root.requestStaticCapture()
-    onCaptureEpochChanged: root.requestStaticCapture()
-    onCaptureRectChanged: root.requestStaticCapture()
+    onBlurActiveChanged: {
+        root.syncCaptureMetrics()
+        root.requestStaticCapture()
+    }
+    onCaptureEpochChanged: {
+        root.syncCaptureMetrics()
+        root.requestStaticCapture()
+    }
+    onLatchedCaptureRectChanged: root.requestStaticCapture()
     onThrottleActiveChanged: {
         if (!root.throttleActive && !root.freezeBackdrop && root.blurActive && root.liveBackdrop && !AppShellController.galleryFastScrolling) {
             root.scheduleBackdropUpdate()
         }
     }
     onFreezeBackdropChanged: {
-        if (!root.freezeBackdrop && root.blurActive && !AppShellController.galleryFastScrolling) {
-            if (root.liveBackdrop) Qt.callLater(() => root.scheduleBackdropUpdate())
-            else root.requestStaticCapture()
+        if (!root.freezeBackdrop) {
+            root.syncCaptureMetrics()
+            if (root.blurActive && !AppShellController.galleryFastScrolling) {
+                if (root.liveBackdrop) Qt.callLater(() => root.scheduleBackdropUpdate())
+                else root.requestStaticCapture()
+            }
         }
     }
 
@@ -161,86 +173,18 @@ Item {
     property real latchedWidth: 1
     property real latchedHeight: 1
 
-    // 动态计算自身在 backdropSource 坐标系中的精确安全外扩采样区域（过渡冻结期间短路断开每帧重算）
-    readonly property var captureMetrics: {
-        if (root.freezeBackdrop) {
-            return {
-                frozen: true,
-                rect: Qt.rect(0, 0, 1, 1),
-                uvRect: Qt.vector4d(0, 0, 1, 1),
-                w: 1,
-                h: 1
-            }
-        }
-        const _trigger = root.x + root.y + root.width + root.height + root.captureEpoch + root.backdropPadding + (root.visible ? 1 : 0)
-            + (root.anc1 ? (root.anc1.x + root.anc1.y + root.anc1.width + root.anc1.height) : 0)
-            + (root.anc2 ? (root.anc2.x + root.anc2.y + root.anc2.width + root.anc2.height) : 0)
-            + (root.anc3 ? (root.anc3.x + root.anc3.y + root.anc3.width + root.anc3.height) : 0)
-            + (root.anc4 ? (root.anc4.x + root.anc4.y + root.anc4.width + root.anc4.height) : 0)
-            + (root.backdropSource ? (root.backdropSource.x + root.backdropSource.y + root.backdropSource.width + root.backdropSource.height) : 0)
-        if (_trigger !== _trigger || !root.backdropSource || root.width <= 1 || root.height <= 1) {
-            return {
-                frozen: false,
-                rect: Qt.rect(0, 0, 1, 1),
-                uvRect: Qt.vector4d(0, 0, 1, 1),
-                w: 1,
-                h: 1
-            }
-        }
-        const m = root.computeCaptureMetrics()
-        return {
-            frozen: false,
-            rect: m.rect,
-            uvRect: m.uvRect,
-            w: m.w,
-            h: m.h
-        }
-    }
+    // 纯标量几何变化触发键（零每帧对象分配，过渡冻结期间短路为 -1，彻底消除 Binding 被命令式赋值破坏的问题）
+    readonly property real geometryKey: root.freezeBackdrop ? -1 : (
+        root.x + root.y + root.width + root.height + root.captureEpoch + root.backdropPadding + (root.visible ? 1 : 0)
+        + (root.anc1 ? (root.anc1.x + root.anc1.y + root.anc1.width + root.anc1.height) : 0)
+        + (root.anc2 ? (root.anc2.x + root.anc2.y + root.anc2.width + root.anc2.height) : 0)
+        + (root.anc3 ? (root.anc3.x + root.anc3.y + root.anc3.width + root.anc3.height) : 0)
+        + (root.anc4 ? (root.anc4.x + root.anc4.y + root.anc4.width + root.anc4.height) : 0)
+        + (root.backdropSource ? (root.backdropSource.x + root.backdropSource.y + root.backdropSource.width + root.backdropSource.height) : 0)
+    )
+    onGeometryKeyChanged: root.syncCaptureMetrics()
 
-    readonly property rect captureRect: (captureMetrics && !captureMetrics.frozen) ? captureMetrics.rect : latchedCaptureRect
-
-    Binding {
-        target: root
-        property: "latchedCaptureRect"
-        value: root.captureMetrics ? root.captureMetrics.rect : Qt.rect(0, 0, 1, 1)
-        when: !root.freezeBackdrop && root.captureMetrics && !root.captureMetrics.frozen
-        restoreMode: Binding.RestoreNone
-    }
-    Binding {
-        target: root
-        property: "latchedUvRect"
-        value: root.captureMetrics ? root.captureMetrics.uvRect : Qt.vector4d(0, 0, 1, 1)
-        when: !root.freezeBackdrop && root.captureMetrics && !root.captureMetrics.frozen
-        restoreMode: Binding.RestoreNone
-    }
-    Binding {
-        target: root
-        property: "latchedCaptureWidth"
-        value: root.captureMetrics ? root.captureMetrics.w : 1
-        when: !root.freezeBackdrop && root.captureMetrics && !root.captureMetrics.frozen
-        restoreMode: Binding.RestoreNone
-    }
-    Binding {
-        target: root
-        property: "latchedCaptureHeight"
-        value: root.captureMetrics ? root.captureMetrics.h : 1
-        when: !root.freezeBackdrop && root.captureMetrics && !root.captureMetrics.frozen
-        restoreMode: Binding.RestoreNone
-    }
-    Binding {
-        target: root
-        property: "latchedWidth"
-        value: root.width
-        when: !root.freezeBackdrop
-        restoreMode: Binding.RestoreNone
-    }
-    Binding {
-        target: root
-        property: "latchedHeight"
-        value: root.height
-        when: !root.freezeBackdrop
-        restoreMode: Binding.RestoreNone
-    }
+    readonly property rect captureRect: root.latchedCaptureRect
 
     readonly property bool blurActive: root.enableBackdropBlur
         && AppShellController.glassBlurEnabled
@@ -249,6 +193,9 @@ Item {
         && root.opacity > 0.01
         && root.width > 1
         && root.height > 1
+    readonly property bool pipelineReady: root.blurActive
+        && root.latchedCaptureWidth > 1
+        && root.latchedCaptureHeight > 1
 
     readonly property color effectiveTintColor: (!AppShellController.glassBlurEnabled && root.enableBackdropBlur)
         ? Qt.rgba(root.tintColor.r, root.tintColor.g, root.tintColor.b, Math.max(root.tintColor.a, 0.97))
@@ -282,16 +229,15 @@ Item {
         fragmentShader: "qrc:/qt/qml/MiaoPic/shaders/glass_shadow.frag.qsb"
     }
 
-    // 2. 统一 Fluent 亚克力磨砂合成层 + 连续圆角外描边与顶部内高光
+    // 2. 统一 Fluent 亚克力磨砂合成层 + 连续圆角外描边与顶部内高光（SDF 精确裁切，不再用 clip 截断外扩离屏源）
     Item {
         anchors.fill: parent
-        clip: true
 
-        // 懒加载统一亚克力管线：禁用模糊、无背景源或不可见时零离屏 FBO 开销
+        // 懒加载统一亚克力管线：禁用模糊、无背景源或尺寸未就绪时零离屏 FBO 开销
         Loader {
             id: blurPipelineLoader
             anchors.fill: parent
-            active: root.blurActive
+            active: root.pipelineReady
             onLoaded: root.requestStaticCapture()
             sourceComponent: Component {
                 Item {
@@ -363,10 +309,13 @@ Item {
                         saturation: Theme.glassSaturation
                     }
 
-                    // 阶段 C：包装柔焦 FBO 供统一亚克力着色器单 Pass 合成（免除独立圆角掩码 FBO）
+                    // 阶段 C：与 blurEffect 1:1 几何对齐的柔焦 FBO 源，供统一亚克力着色器单 Pass 合成
                     ShaderEffectSource {
                         id: acrylicBlurSource
-                        anchors.fill: parent
+                        x: 0
+                        y: 0
+                        width: pipelineRoot.texW
+                        height: pipelineRoot.texH
                         sourceItem: blurEffect
                         hideSource: true
                         live: pipelineRoot.liveCapture
@@ -375,7 +324,7 @@ Item {
                         visible: false
                     }
 
-                    // 阶段 D：统一 Fluent 亚克力单 Pass 合成（SDF 圆角裁切 + Luminosity 亮度均衡 + 着色层 + TPDF 细磨砂微粒）
+                    // 阶段 D：统一 Fluent 亚克力单 Pass 合成（SDF 圆角裁切 + Luminosity 亮度均衡 + 边缘穿透屏蔽，零噪点）
                     ShaderEffect {
                         id: acrylicComposite
                         anchors.fill: parent
@@ -389,7 +338,6 @@ Item {
                         readonly property real adaptiveMode: root.adaptiveContentTint ? 1.0 : 0.0
                         readonly property real contentBackdropOpacity: root.contentBackdropOpacity
                         readonly property real luminosityOpacity: root.luminosityOpacity
-                        readonly property real noiseOpacity: root.noiseOpacity
                         readonly property real vibrancy: Theme.glassVibrancy
                         readonly property vector4d uvRect: root.latchedUvRect
                         readonly property color emptyTintColor: root.animatedTintColor
@@ -401,9 +349,9 @@ Item {
             }
         }
 
-        // 非模糊回退纯色着色底（关闭磨砂或无 backdropSource 如原生整窗穿透模式时生效，杜绝双重叠加）
+        // 非模糊回退纯色着色底（关闭磨砂、无 backdropSource 或首帧几何未就绪时生效，杜绝双重叠加或闪空）
         Rectangle {
-            visible: !root.blurActive
+            visible: !root.pipelineReady
             anchors.fill: parent
             radius: root.cornerRadius
             color: root.animatedTintColor

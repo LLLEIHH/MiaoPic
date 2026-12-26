@@ -539,7 +539,7 @@ Window {
                     active: visualFilterBar.mounted
                     visible: active
                     enabled: !lightbox.open && visualFilterBar.shouldShow
-                    anchors { top: topSearchHud.bottom; left: parent.left; right: parent.right; topMargin: 8; leftMargin: 14; rightMargin: 14 + canvasArea.inspectorReservedWidth }
+                    anchors { top: topSearchHud.bottom; left: parent.left; right: parent.right; topMargin: 8; leftMargin: 14; rightMargin: 14 + Math.max(canvasArea.inspectorReservedWidth, canvasArea.aiDockReservedWidth) }
                     height: item ? item.implicitHeight : 0
                     z: 29
                     sourceComponent: Component {
@@ -577,7 +577,7 @@ Window {
                         horizontalCenterOffset: canvasArea.bottomDockCenterOffset
                     }
                     Behavior on anchors.topMargin { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
-                    width: item ? Math.min(item.implicitWidth, Math.max(260, canvasArea.width - canvasArea.inspectorReservedWidth - 28)) : 0
+                    width: item ? Math.min(item.implicitWidth, Math.max(260, canvasArea.width - Math.max(canvasArea.inspectorReservedWidth, canvasArea.aiDockReservedWidth) - 28)) : 0
                     height: item ? item.implicitHeight : 0
                     z: 28
                     sourceComponent: Component {
@@ -672,7 +672,7 @@ Window {
                     sourceComponent: Component {
                         DockNoticeBanner {
                             backdropSource: stageBackdrop
-                            maxWidth: Math.max(240, Math.min(560, canvasArea.width - canvasArea.inspectorReservedWidth - 48))
+                            maxWidth: Math.max(240, Math.min(560, canvasArea.width - Math.max(canvasArea.inspectorReservedWidth, canvasArea.aiDockReservedWidth) - 48))
                             message: AppShellController.dockNoticeText
                             triggerSeq: AppShellController.dockNoticeSeq
                         }

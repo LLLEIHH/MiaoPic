@@ -115,12 +115,6 @@ void main() {
         }
     }
 
-    // 亚克力微米级哑光颗粒（TPDF 三角分布噪声，消除 8-bit 渐变色带并统一触觉质感）
-    vec2 px = floor(uv * max(vec2(itemWidth, itemHeight), vec2(1.0)));
-    float n1 = fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715))));
-    float n2 = fract(52.9829189 * fract(dot(px + vec2(17.0, 31.0), vec2(0.06711056, 0.00583715))));
-    float grain = (n1 - n2) * (dark ? 0.014 : 0.010);
-    glassPremul.rgb = clamp(glassPremul.rgb + vec3(grain * glassPremul.a), vec3(0.0), vec3(glassPremul.a));
     glassPremul *= mask;
 
     // 三通道精密光学边缘：G=顶沿 1px 切面折射高光，B=底沿柔反光，R=全周 1px 建筑级发丝边

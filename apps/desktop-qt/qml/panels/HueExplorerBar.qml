@@ -26,6 +26,7 @@ Item {
     opacity: hueBar.visualOpen ? 1.0 : 0.0
     scale: hueBar.visualOpen ? 1.0 : 0.96
     transform: Translate {
+        id: slideTransform
         y: hueBar.visualOpen ? 0 : -10
         Behavior on y { NumberAnimation { duration: hueBar.visualOpen ? Theme.animFast : Theme.animExit; easing.type: Easing.OutQuart } }
     }
@@ -35,6 +36,7 @@ Item {
     GlassSurface {
         anchors.fill: parent
         backdropSource: hueBar.backdropSource
+        captureEpoch: Math.round(slideTransform.y * 10)
         throttleActive: hueBar.scrollThrottled
         freezeBackdrop: hueBar.backdropFrozen
         tintColor: Theme.glassHud

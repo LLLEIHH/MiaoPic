@@ -13,7 +13,6 @@ layout(std140, binding = 0) uniform buf {
     float adaptiveMode;
     float contentBackdropOpacity;
     float luminosityOpacity;
-    float noiseOpacity;
     float vibrancy;
     vec4 uvRect;
     vec4 emptyTintColor;
@@ -60,31 +59,33 @@ void main() {
         : (isDark ? vec3(0.085) : vec3(0.980));
     float tintLuma = dot(tintStraight, vec3(0.2126, 0.7152, 0.0722));
 
-    float effectiveBgA = bgA * bgScale;
-    vec3 acrylicBgPremul = vec3(0.0);
+    vec3 acrylicStraight = tintStraight;
     if (bgA > 0.002) {
         vec3 straightBg = clamp(bg.rgb / bgA, 0.0, 1.0);
         float bgLuma = dot(straightBg, vec3(0.2126, 0.7152, 0.0722));
         vec3 bgChroma = straightBg - vec3(bgLuma);
 
-        // Fluent Acrylic Luminosity Blend：压平底图极端明暗斑块，保留柔和环境色晕，彻底消除油腻脏感
+        // Fluent Acrylic Luminosity Blend：压平底图极端明暗斑块，保留柔和环境色晕（纯净无噪点）
         float lumMix = clamp(luminosityOpacity, 0.0, 0.92);
         float balancedLuma = mix(bgLuma, tintLuma, lumMix);
         float chromaGain = (isDark ? 0.72 : 0.64) * clamp(vibrancy, 0.5, 1.4);
-        vec3 acrylicStraight = clamp(vec3(balancedLuma) + bgChroma * chromaGain, 0.0, 1.0);
-        acrylicBgPremul = acrylicStraight * effectiveBgA;
+        acrylicStraight = clamp(vec3(balancedLuma) + bgChroma * chromaGain, 0.0, 1.0);
     }
 
-    vec3 outRgb = tint.rgb + acrylicBgPremul * (1.0 - tintA);
-    float outA = tintA + effectiveBgA * (1.0 - tintA);
-
-    // 亚克力微米级哑光颗粒（TPDF 三角分布噪声，消除 8-bit 模糊色带并赋予细磨砂物理触感）
-    if (noiseOpacity > 0.0005 && outA > 0.01) {
-        vec2 px = floor(qt_TexCoord0 * size);
-        float n1 = fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715))));
-        float n2 = fract(52.9829189 * fract(dot(px + vec2(17.0, 31.0), vec2(0.06711056, 0.00583715))));
-        float grain = (n1 - n2) * noiseOpacity;
-        outRgb = clamp(outRgb + vec3(grain * outA), vec3(0.0), vec3(outA));
+    vec3 outRgb;
+    float outA;
+    if (isAdaptive) {
+        // 通栏顶栏模式（外层 stageClipViewport 已物理裁掉底层原图），维持通透自适应穿透
+        float effectiveBgA = bgA * bgScale;
+        outRgb = tint.rgb + (acrylicStraight * effectiveBgA) * (1.0 - tintA);
+        outA = tintA + effectiveBgA * (1.0 - tintA);
+    } else {
+        // 悬浮面板/Dock/弹窗模式：在所有模糊内容及边缘柔焦区迅速拉满遮蔽 Alpha，
+        // 彻底阻断背后未模糊的锐利原图边缘穿透，同时纯空画布区保持整窗系统亚克力通透感
+        float shieldA = smoothstep(0.004, 0.14, bgA);
+        vec3 blendedBg = mix(tintStraight, acrylicStraight, bgA);
+        outRgb = tint.rgb + (blendedBg * shieldA) * (1.0 - tintA);
+        outA = tintA + shieldA * (1.0 - tintA);
     }
 
     fragColor = vec4(outRgb, outA) * (mask * qt_Opacity);

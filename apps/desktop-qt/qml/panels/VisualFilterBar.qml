@@ -21,6 +21,7 @@ Item {
     height: 42
     opacity: filterBar.visualOpen ? 1.0 : 0.0
     transform: Translate {
+        id: slideTransform
         y: filterBar.visualOpen ? 0 : -10
         Behavior on y { NumberAnimation { duration: filterBar.visualOpen ? Theme.animFast : Theme.animExit; easing.type: Easing.OutQuart } }
     }
@@ -29,6 +30,7 @@ Item {
     GlassSurface {
         anchors.fill: parent
         backdropSource: filterBar.backdropSource
+        captureEpoch: Math.round(slideTransform.y * 10)
         throttleActive: filterBar.scrollThrottled
         freezeBackdrop: filterBar.backdropFrozen
         tintColor: Theme.glassHud

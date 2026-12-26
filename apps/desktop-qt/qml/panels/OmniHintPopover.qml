@@ -33,6 +33,7 @@ Item {
     opacity: popoverRoot.visualOpen ? 1.0 : 0.0
     scale: popoverRoot.visualOpen ? 1.0 : 0.98
     transform: Translate {
+        id: slideTransform
         y: popoverRoot.visualOpen ? 0 : -6
         Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
     }
@@ -42,6 +43,7 @@ Item {
     GlassSurface {
         anchors.fill: parent
         backdropSource: popoverRoot.backdropSource
+        captureEpoch: Math.round(slideTransform.y * 10)
         throttleActive: popoverRoot.scrollThrottled
         freezeBackdrop: popoverRoot.backdropFrozen
         tintColor: Theme.glassPopover

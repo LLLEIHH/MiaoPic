@@ -14,6 +14,7 @@
 #include <QSet>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QVector4D>
 
 #include <memory>
 
@@ -167,7 +168,7 @@ int main(int argc, char* argv[]) {
     QObject::connect(
         qmlEngineCtrl, &miaopic::EngineController::pingSucceeded, &app,
         [smokeWin, qmlShellCtrl, qmlLibraryCtrl, qmlImportCtrl, qmlOrganizeCtrl, qmlBoardCtrl,
-         smokePngPath]() {
+         qmlAiMcpCtrl, smokePngPath]() {
             auto sendClickToWin = [](QQuickWindow* targetWin, const QPointF& scenePt,
                                      Qt::MouseButton btn) {
                 const QPointF globalPt = targetWin->mapToGlobal(scenePt);
@@ -250,8 +251,8 @@ int main(int argc, char* argv[]) {
             qmlOrganizeCtrl->createFolder(QString(), QStringLiteral("烟测根文件夹"));
             QTimer::singleShot(
                 250, smokeWin,
-                [smokeWin, qmlShellCtrl, qmlLibraryCtrl, qmlImportCtrl, qmlBoardCtrl, smokePngPath,
-                 listBox, ctxMenu, sendClick, sendClickToWin]() {
+                [smokeWin, qmlShellCtrl, qmlLibraryCtrl, qmlImportCtrl, qmlBoardCtrl, qmlAiMcpCtrl,
+                 smokePngPath, listBox, ctxMenu, sendClick, sendClickToWin]() {
                     const QPointF rowPt = listBox->mapToScene(QPointF(40.0, 13.0));
                     sendClick(rowPt, Qt::RightButton);
                     const bool menuOpen = ctxMenu->property("opened").toBool() ||
@@ -279,7 +280,7 @@ int main(int argc, char* argv[]) {
                     QTimer::singleShot(
                         40, smokeWin,
                         [smokeWin, qmlShellCtrl, qmlLibraryCtrl, qmlImportCtrl, qmlBoardCtrl,
-                         smokePngPath, listBox, ctxMenu, createItem, sendClick,
+                         qmlAiMcpCtrl, smokePngPath, listBox, ctxMenu, createItem, sendClick,
                          sendClickToWin]() {
                             QQuickWindow* itemWin =
                                 createItem->window() ? createItem->window() : smokeWin;
@@ -289,7 +290,8 @@ int main(int argc, char* argv[]) {
                             QTimer::singleShot(
                                 160, smokeWin,
                                 [smokeWin, qmlShellCtrl, qmlLibraryCtrl, qmlImportCtrl,
-                                 qmlBoardCtrl, smokePngPath, listBox, ctxMenu, sendClick]() {
+                                 qmlBoardCtrl, qmlAiMcpCtrl, smokePngPath, listBox, ctxMenu,
+                                 sendClick]() {
                                     const bool stillActive =
                                         qmlLibraryCtrl->inlineFolderCreateActive();
                                     const int draftIdx = qmlLibraryCtrl->inlineDraftRowIndex();
@@ -340,8 +342,9 @@ int main(int argc, char* argv[]) {
                                         return galRight <= (panelLeft + 0.5);
                                     };
                                     auto runPrefsStage = [smokeWin, qmlShellCtrl, qmlLibraryCtrl,
-                                                          qmlImportCtrl, qmlBoardCtrl, smokePngPath,
-                                                          listBox, ctxMenu, sendClick]() {
+                                                          qmlImportCtrl, qmlBoardCtrl, qmlAiMcpCtrl,
+                                                          smokePngPath, listBox, ctxMenu,
+                                                          sendClick]() {
                                         // 阶段 4：验证 PreferencesModal 7 个懒加载 Tab 与 ShortcutRegistry 零报错实例化
                                         smokeWin->setProperty("preferencesModalOpen", true);
                                         QCoreApplication::processEvents();
@@ -730,7 +733,7 @@ int main(int argc, char* argv[]) {
                                             << QStringLiteral("[Smoke Menu] submenuIconsOk=%1")
                                                    .arg(menuIconsOk ? 1 : 0);
 
-                                        // 阶段 6：验证通栏顶栏与底部 Dock 的统一 ~10px 亚克力模糊参数
+                                        // 阶段 6：验证通栏顶栏、底部 Dock 与 AI 助手的统一纯净 ~10px 亚克力模糊（无噪点、零坐标漂移）
                                         auto* topGlass = smokeWin->findChild<QQuickItem*>(
                                             QStringLiteral("topSearchGlass"));
                                         auto* dockGlass = smokeWin->findChild<QQuickItem*>(
@@ -749,24 +752,21 @@ int main(int argc, char* argv[]) {
                                                 g->property("backdropCaptureScale").toReal();
                                             const qreal lum =
                                                 g->property("luminosityOpacity").toReal();
-                                            const qreal noise =
-                                                g->property("noiseOpacity").toReal();
                                             const bool ok =
                                                 (bMax == 64 && bStr >= 0.99 && bMul >= 0.15 &&
                                                  bMul <= 0.35 && cScale >= 0.45 && cScale <= 0.55 &&
-                                                 lum >= 0.40 && noise >= 0.005);
+                                                 lum >= 0.40);
                                             if (!ok) {
                                                 qWarning().noquote()
                                                     << QStringLiteral(
                                                            "[Smoke Glass] %1 blurMax=%2 str=%3 "
-                                                           "mul=%4 scale=%5 lum=%6 noise=%7")
+                                                           "mul=%4 scale=%5 lum=%6")
                                                            .arg(QString::fromLatin1(name))
                                                            .arg(bMax)
                                                            .arg(bStr)
                                                            .arg(bMul)
                                                            .arg(cScale)
-                                                           .arg(lum)
-                                                           .arg(noise);
+                                                           .arg(lum);
                                             }
                                             return ok;
                                         };
@@ -793,14 +793,85 @@ int main(int argc, char* argv[]) {
                                             return;
                                         }
 
-                                        // 阶段 7：验证打开大图预览时，右键点击画布不会穿透唤出底层缩略图或侧栏右键菜单
-                                        qmlImportCtrl->importPaths({smokePngPath},
-                                                                   QStringLiteral("indexed"));
+                                        // 阶段 6b：验证打开 AI 助手窗口（且与属性检查器互斥切换）后亚克力抓拍区 1:1 对齐且无 UV 溢出
+                                        qmlAiMcpCtrl->setChatSidebarOpen(true);
                                         QTimer::singleShot(
-                                            400, smokeWin,
-                                            [smokeWin, qmlShellCtrl, qmlLibraryCtrl, qmlBoardCtrl,
-                                             assetMenu, listBox, ctxMenu, sendClick]() {
-                                                auto* viewport = smokeWin->findChild<QQuickItem*>(
+                                            480, smokeWin,
+                                            [smokeWin, qmlShellCtrl, qmlLibraryCtrl, qmlImportCtrl,
+                                             qmlBoardCtrl, qmlAiMcpCtrl, smokePngPath, assetMenu,
+                                             listBox, ctxMenu, sendClick, checkAcrylicGlass]() {
+                                                auto* aiGlass = smokeWin->findChild<QQuickItem*>(
+                                                    QStringLiteral("aiChatGlass"));
+                                                bool aiGlassOk =
+                                                    checkAcrylicGlass(aiGlass, "aiChatGlass") &&
+                                                    aiGlass->property("blurActive").toBool() &&
+                                                    aiGlass->property("pipelineReady").toBool();
+                                                if (aiGlassOk) {
+                                                    auto* bgItem = qobject_cast<QQuickItem*>(
+                                                        aiGlass->property("backdropSource")
+                                                            .value<QObject*>());
+                                                    const QRectF capRect =
+                                                        aiGlass->property("latchedCaptureRect")
+                                                            .toRectF();
+                                                    const QVector4D uv =
+                                                        aiGlass->property("latchedUvRect")
+                                                            .value<QVector4D>();
+                                                    const QPointF origin =
+                                                        bgItem
+                                                            ? aiGlass->mapToItem(bgItem,
+                                                                                 QPointF(0, 0))
+                                                            : QPointF(-9999, -9999);
+                                                    const qreal mappedX =
+                                                        capRect.x() + uv.x() * capRect.width();
+                                                    const qreal mappedY =
+                                                        capRect.y() + uv.y() * capRect.height();
+                                                    const bool uvInBounds =
+                                                        uv.x() >= -0.001f && uv.y() >= -0.001f &&
+                                                        (uv.x() + uv.z()) <= 1.001f &&
+                                                        (uv.y() + uv.w()) <= 1.001f;
+                                                    const bool originAligned =
+                                                        bgItem != nullptr &&
+                                                        qAbs(mappedX - origin.x()) < 1.5 &&
+                                                        qAbs(mappedY - origin.y()) < 1.5;
+                                                    aiGlassOk = uvInBounds && originAligned;
+                                                    qInfo().noquote()
+                                                        << QStringLiteral(
+                                                               "[Smoke AiGlass] ok=%1 freeze=%2 epoch=%3 "
+                                                               "uv=(%4,%5,%6,%7) "
+                                                               "origin=(%8,%9) mapped=(%10,%11) cap=(%12,%13,%14x%15)")
+                                                               .arg(aiGlassOk ? 1 : 0)
+                                                               .arg(aiGlass->property("freezeBackdrop").toBool() ? 1 : 0)
+                                                               .arg(aiGlass->property("captureEpoch").toInt())
+                                                               .arg(uv.x(), 0, 'f', 3)
+                                                               .arg(uv.y(), 0, 'f', 3)
+                                                               .arg(uv.z(), 0, 'f', 3)
+                                                               .arg(uv.w(), 0, 'f', 3)
+                                                               .arg(origin.x(), 0, 'f', 1)
+                                                               .arg(origin.y(), 0, 'f', 1)
+                                                               .arg(mappedX, 0, 'f', 1)
+                                                               .arg(mappedY, 0, 'f', 1)
+                                                               .arg(capRect.x(), 0, 'f', 1)
+                                                               .arg(capRect.y(), 0, 'f', 1)
+                                                               .arg(capRect.width(), 0, 'f', 1)
+                                                               .arg(capRect.height(), 0, 'f', 1);
+                                                }
+                                                qmlAiMcpCtrl->setChatSidebarOpen(false);
+                                                QCoreApplication::processEvents();
+                                                if (!aiGlassOk) {
+                                                    QCoreApplication::exit(14);
+                                                    return;
+                                                }
+
+                                                // 阶段 7：验证打开大图预览时，右键点击画布不会穿透唤出底层缩略图或侧栏右键菜单
+                                                qmlImportCtrl->importPaths(
+                                                    {smokePngPath}, QStringLiteral("indexed"));
+                                                QTimer::singleShot(
+                                                    400, smokeWin,
+                                                    [smokeWin, qmlShellCtrl, qmlLibraryCtrl,
+                                                     qmlBoardCtrl, assetMenu, listBox, ctxMenu,
+                                                     sendClick]() {
+                                                        auto* viewport =
+                                                            smokeWin->findChild<QQuickItem*>(
                                                     QStringLiteral("galleryViewport"));
                                                 auto* lightboxLoader =
                                                     smokeWin->findChild<QObject*>(
@@ -1195,9 +1266,6 @@ int main(int argc, char* argv[]) {
                                                                     ->property("luminosityOpacity")
                                                                     .toReal() >= 0.40 &&
                                                             toolbarGlass
-                                                                    ->property("noiseOpacity")
-                                                                    .toReal() >= 0.005 &&
-                                                            toolbarGlass
                                                                     ->property("latchedCaptureRect")
                                                                     .toRectF()
                                                                     .width() > 200.0 &&
@@ -1471,6 +1539,7 @@ int main(int argc, char* argv[]) {
                                                             });
                                                     });
                                             });
+                                            });
                                     };
 
                                     qmlShellCtrl->setInspectorOpen(false);
@@ -1734,7 +1803,7 @@ int main(int argc, char* argv[]) {
 
     QObject::connect(qmlEngineCtrl, &miaopic::EngineController::pingFailed, &app,
                      []() { QCoreApplication::exit(3); });
-    QTimer::singleShot(10000, &app, []() { QCoreApplication::exit(4); });
+    QTimer::singleShot(12000, &app, []() { QCoreApplication::exit(4); });
     QTimer::singleShot(0, qmlEngineCtrl, [qmlEngineCtrl]() {
         qmlEngineCtrl->ping(QStringLiteral("smoke-test"), 50);
     });
