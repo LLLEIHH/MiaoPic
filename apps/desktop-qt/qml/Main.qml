@@ -72,8 +72,8 @@ Window {
     onClosing: (close) => {
         if (AppShellController.shouldHideToTrayOnClose()) {
             close.accepted = false
-            BoardController.flushDirtyPatchSync()
             AppShellController.hideMainWindowToTray(true)
+            BoardController.flushDirtyPatchSync()
             return
         }
         root.prepareForAppQuit()

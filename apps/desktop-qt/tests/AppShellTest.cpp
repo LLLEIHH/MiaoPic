@@ -4,6 +4,7 @@
 #include <QGuiApplication>
 #include <QMouseEvent>
 #include <QQmlComponent>
+#include <QQmlContext>
 #include <QQmlEngine>
 #include <QQuickItem>
 #include <QQuickWindow>
@@ -692,6 +693,79 @@ private slots:
         QVERIFY(!ctrl.trayActive());
         QVERIFY(QGuiApplication::quitOnLastWindowClosed());
 
+        ctrl.attachWindow(nullptr);
+        QVERIFY(QGuiApplication::quitOnLastWindowClosed());
+    }
+
+    void closeToTrayRealQmlOnClosingHidesAndRestoresWindow() {
+        QTemporaryDir cfgDir;
+        QVERIFY(cfgDir.isValid());
+
+        miaopic::AppShellController ctrl(nullptr);
+        ctrl.initialize(cfgDir.path());
+        const bool realTray = miaopic::SystemTrayHelper::isPlatformSupported();
+        if (!realTray) {
+            ctrl.setTraySupportOverrideForTest(true);
+        }
+
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("testShell"), &ctrl);
+        QQmlComponent comp(&engine);
+        comp.setData(
+            "import QtQuick\n"
+            "Window {\n"
+            "  width: 640; height: 420; visible: true\n"
+            "  onClosing: (close) => {\n"
+            "    if (testShell.shouldHideToTrayOnClose()) {\n"
+            "      close.accepted = false\n"
+            "      testShell.hideMainWindowToTray(true)\n"
+            "    }\n"
+            "  }\n"
+            "}\n",
+            QUrl());
+        QVERIFY2(!comp.isError(), qPrintable(comp.errorString()));
+        std::unique_ptr<QObject> obj(comp.create());
+        auto* win = qobject_cast<QQuickWindow*>(obj.get());
+        QVERIFY(win != nullptr);
+        QVERIFY(QTest::qWaitForWindowExposed(win, 3000));
+
+        ctrl.attachWindow(win);
+        ctrl.setCloseToTray(true);
+        QVERIFY(ctrl.trayActive());
+        QVERIFY(ctrl.shouldHideToTrayOnClose());
+
+        // 1) 通过 closeWindow()（对应右上角关闭按钮）触发 onClosing → 隐藏到托盘
+        ctrl.closeWindow();
+        QTRY_VERIFY_WITH_TIMEOUT(ctrl.hiddenInTray() && !win->isVisible(), 2000);
+#ifdef Q_OS_WIN
+        if (realTray) {
+            const auto hwnd = reinterpret_cast<HWND>(win->winId());
+            QVERIFY(hwnd != nullptr);
+            QTRY_VERIFY_WITH_TIMEOUT(IsWindowVisible(hwnd) == FALSE, 2000);
+        }
+#endif
+
+        // 恢复显示
+        ctrl.restoreMainWindowFromTray();
+        QTRY_VERIFY_WITH_TIMEOUT(!ctrl.hiddenInTray() && win->isVisible(), 2000);
+#ifdef Q_OS_WIN
+        if (realTray) {
+            const auto hwnd = reinterpret_cast<HWND>(win->winId());
+            QTRY_VERIFY_WITH_TIMEOUT(IsWindowVisible(hwnd) != FALSE, 2000);
+
+            // 2) 通过原生 Win32 WM_CLOSE（对应 Alt+F4 / 任务栏关闭）触发 onClosing → 同样隐藏到托盘
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            QTRY_VERIFY_WITH_TIMEOUT(ctrl.hiddenInTray() && !win->isVisible(), 2000);
+            QTRY_VERIFY_WITH_TIMEOUT(IsWindowVisible(hwnd) == FALSE, 2000);
+
+            // 再次恢复显示
+            ctrl.restoreMainWindowFromTray();
+            QTRY_VERIFY_WITH_TIMEOUT(!ctrl.hiddenInTray() && win->isVisible(), 2000);
+            QTRY_VERIFY_WITH_TIMEOUT(IsWindowVisible(hwnd) != FALSE, 2000);
+        }
+#endif
+
+        ctrl.setCloseToTray(false);
         ctrl.attachWindow(nullptr);
         QVERIFY(QGuiApplication::quitOnLastWindowClosed());
     }

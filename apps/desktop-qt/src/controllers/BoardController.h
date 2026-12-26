@@ -136,7 +136,7 @@ public:
     Q_INVOKABLE void setBgStyle(const QString& style);
     Q_INVOKABLE void cycleBgStyle();
     Q_INVOKABLE void flushDirtyPatch();
-    void flushDirtyPatchSync();
+    Q_INVOKABLE void flushDirtyPatchSync();
 
     // 节点创建 / 编辑 / 删除 / 60fps 拖拽与缩放
     Q_INVOKABLE QString addFrameNode(const QString& title, double worldX, double worldY,

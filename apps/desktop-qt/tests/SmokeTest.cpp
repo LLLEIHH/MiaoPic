@@ -571,6 +571,34 @@ int main(int argc, char* argv[]) {
                                         }
                                         smokeWin->setProperty("preferencesModalOpen", false);
                                         QCoreApplication::processEvents();
+                                        if (prefsOk) {
+                                            // 端到端验证开启「关闭到托盘」后调用 closeWindow() 触发 Main.qml::onClosing 隐藏窗口并可恢复
+                                            qmlShellCtrl->setTraySupportOverrideForTest(true);
+                                            qmlShellCtrl->setCloseToTray(true);
+                                            qmlShellCtrl->closeWindow();
+                                            QCoreApplication::processEvents();
+                                            const bool hiddenAfterClose =
+                                                qmlShellCtrl->hiddenInTray() &&
+                                                !smokeWin->isVisible();
+                                            qmlShellCtrl->restoreMainWindowFromTray();
+                                            QCoreApplication::processEvents();
+                                            const bool restoredAfterTray =
+                                                !qmlShellCtrl->hiddenInTray() &&
+                                                smokeWin->isVisible();
+                                            qmlShellCtrl->setCloseToTray(false);
+                                            qmlShellCtrl->setTraySupportOverrideForTest(
+                                                std::nullopt);
+                                            QCoreApplication::processEvents();
+                                            if (!hiddenAfterClose || !restoredAfterTray) {
+                                                qWarning().noquote()
+                                                    << QStringLiteral(
+                                                           "[Smoke Tray] close-to-tray failed "
+                                                           "hidden=%1 restored=%2")
+                                                           .arg(hiddenAfterClose ? 1 : 0)
+                                                           .arg(restoredAfterTray ? 1 : 0);
+                                                prefsOk = false;
+                                            }
+                                        }
                                         qInfo().noquote()
                                             << QStringLiteral("[Smoke Prefs] 5 tabs lazy-loaded=%1")
                                                    .arg(prefsOk ? 1 : 0);
