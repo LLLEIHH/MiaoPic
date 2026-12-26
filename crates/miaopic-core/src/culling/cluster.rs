@@ -16,7 +16,7 @@ use crate::db::asset_similar::{decode_for_hash, find_phash_neighbor_pairs};
 use crate::db::embeddings::EmbeddingTrack;
 use crate::db::migrate::now_ms;
 use crate::db::stacks::{self, StackKind};
-use crate::db::{folders, tags};
+use crate::db::tags;
 use crate::error::{MiaoError, MiaoResult};
 use crate::media::cache::CacheStore;
 use crate::vector::index::{dot_f16_bits, load_for_conn};
@@ -667,77 +667,91 @@ pub fn apply_cluster_tag_cleanup(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("AI-待清理");
-    // 明确由用户点击「打标待清理」触发，确保该治理标签存在于 tags 表
-    tags::find_or_create(conn, cleanup_tag)?;
+    crate::db::util::with_savepoint_mut(conn, "sp_cluster_tag_cleanup", |tx| {
+        // 明确由用户点击「打标待清理」触发，确保该治理标签存在于 tags 表
+        tags::find_or_create(tx, cleanup_tag)?;
 
-    let mut ops = Vec::new();
-    let mut updated = 0usize;
-    for aid in non_keeper_ids {
-        let Some(before) = asset_detail::asset_detail(conn, aid)? else {
-            continue;
-        };
-        let before_snap = json!({
-            "rating": before.rating,
-            "note": before.note,
-            "sourceUrl": before.source_url,
-            "tags": before.tags.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
-        });
-        let patch = AssetMetaPatch {
-            add_tags: vec![cleanup_tag.to_string()],
-            ..Default::default()
-        };
-        updated += asset_detail::update_meta(conn, std::slice::from_ref(aid), &patch)?;
-        let after = asset_detail::asset_detail(conn, aid)?;
-        let after_snap = after
-            .as_ref()
-            .map(|a| {
-                json!({
-                    "rating": a.rating,
-                    "note": a.note,
-                    "sourceUrl": a.source_url,
-                    "tags": a.tags.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
-                })
-            })
-            .unwrap_or(Value::Null);
-        ops.push(NewActionOp {
-            op_type: "asset_meta_patch".into(),
-            target_id: aid.clone(),
-            before_json: before_snap,
-            after_json: after_snap,
-        });
+        let before_snaps = asset_detail::load_meta_audit_snapshots(tx, non_keeper_ids)?;
+        let mut seen = HashSet::with_capacity(non_keeper_ids.len());
+        let valid_ids: Vec<String> = non_keeper_ids
+            .iter()
+            .filter(|aid| before_snaps.contains_key(*aid) && seen.insert((*aid).clone()))
+            .cloned()
+            .collect();
 
-        if let Some(fid) = target_folder_id.map(str::trim).filter(|s| !s.is_empty()) {
-            let prev_folders = folders::folders_of_asset(conn, aid)?;
-            asset_ops::assign_folders(conn, std::slice::from_ref(aid), &[fid.to_string()], AssignMode::Add)?;
-            ops.push(NewActionOp {
-                op_type: "asset_folder_assign".into(),
-                target_id: aid.clone(),
-                before_json: json!({ "folderIds": prev_folders }),
-                after_json: json!({ "mode": "add", "folderIds": [fid] }),
-            });
+        let mut ops = Vec::with_capacity(valid_ids.len() * 2);
+        let mut updated = 0usize;
+        if !valid_ids.is_empty() {
+            let patch = AssetMetaPatch {
+                add_tags: vec![cleanup_tag.to_string()],
+                ..Default::default()
+            };
+            updated = asset_detail::update_meta(tx, &valid_ids, &patch)?;
+            let after_snaps = asset_detail::load_meta_audit_snapshots(tx, &valid_ids)?;
+
+            let clean_fid = target_folder_id.map(str::trim).filter(|s| !s.is_empty());
+            let mut prev_folders_by_id: HashMap<String, Vec<String>> = HashMap::new();
+            if clean_fid.is_some() {
+                for chunk in valid_ids.chunks(crate::db::util::SQL_IN_CHUNK) {
+                    let ph = crate::db::util::in_placeholders(1, chunk.len());
+                    let params_ref: Vec<&dyn rusqlite::ToSql> =
+                        chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+                    let mut stmt = tx.prepare(&format!(
+                        "SELECT asset_id, folder_id FROM asset_folders WHERE asset_id IN ({ph}) ORDER BY added_at ASC"
+                    ))?;
+                    let rows = stmt.query_map(params_ref.as_slice(), |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?;
+                    for row in rows {
+                        let (aid, fid_item) = row?;
+                        prev_folders_by_id.entry(aid).or_default().push(fid_item);
+                    }
+                }
+            }
+            if let Some(fid) = clean_fid {
+                asset_ops::assign_folders(tx, &valid_ids, &[fid.to_string()], AssignMode::Add)?;
+            }
+
+            for aid in &valid_ids {
+                ops.push(NewActionOp {
+                    op_type: "asset_meta_patch".into(),
+                    target_id: aid.clone(),
+                    before_json: before_snaps.get(aid).cloned().unwrap_or(Value::Null),
+                    after_json: after_snaps.get(aid).cloned().unwrap_or(Value::Null),
+                });
+                if let Some(fid) = clean_fid {
+                    let prev_folders = prev_folders_by_id.remove(aid).unwrap_or_default();
+                    ops.push(NewActionOp {
+                        op_type: "asset_folder_assign".into(),
+                        target_id: aid.clone(),
+                        before_json: json!({ "folderIds": prev_folders }),
+                        after_json: json!({ "mode": "add", "folderIds": [fid] }),
+                    });
+                }
+            }
         }
-    }
 
-    let summary = format!("将 {} 项次选素材标记为「{}」", updated, cleanup_tag);
-    let batch_id = if ops.is_empty() {
-        None
-    } else {
-        Some(ai_audit::record_batch(
-            conn,
-            source,
-            client_name,
-            &summary,
-            updated,
-            &ops,
-        )?)
-    };
+        let summary = format!("将 {} 项次选素材标记为「{}」", updated, cleanup_tag);
+        let batch_id = if ops.is_empty() {
+            None
+        } else {
+            Some(ai_audit::record_batch(
+                tx,
+                source,
+                client_name,
+                &summary,
+                updated,
+                &ops,
+            )?)
+        };
 
-    Ok(CullingActionResult {
-        action: "tag_cleanup".into(),
-        stack_id: None,
-        cover_asset_id: None,
-        affected_count: updated,
-        batch_id,
-        summary,
+        Ok(CullingActionResult {
+            action: "tag_cleanup".into(),
+            stack_id: None,
+            cover_asset_id: None,
+            affected_count: updated,
+            batch_id,
+            summary,
+        })
     })
 }

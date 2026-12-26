@@ -178,8 +178,11 @@ impl DecodeGate {
         }
     }
 
-    fn is_saturated_foreground(&self) -> bool {
-        self.state.lock().active >= self.max_permits
+    /// 判断快速缓存池是否应将未命中本地缓存的重型原图解码移交 `heavy_scheduler`：
+    /// 当解码闸门已满，或活跃重型解码数已达到 `fast_workers - 1`（至少为快速池保留 1 个专职响应 `<2ms` 缓存命中的线程）时立即移交。
+    fn should_handoff_heavy(&self, fast_workers: usize) -> bool {
+        let active = self.state.lock().active;
+        active >= self.max_permits || active >= fast_workers.saturating_sub(1).max(1)
     }
 
     fn acquire_background(&self, cancel: &AtomicBool) -> MiaoResult<DecodePermit<'_>> {
@@ -698,12 +701,13 @@ impl ThumbEngine {
                 guard.invoke(Err(MiaoError::Cancelled("缩略图解码任务已取消".into())));
                 return;
             }
-            // 快滚只读缓存、已有内存命中，或重型解码闸门尚有余量时直接就地完成（零额外调度跳数）
+            // 快滚只读缓存、已有内存/本地磁盘命中，或快速池仍有富余重解码配额时直接就地完成（零额外调度跳数）
             if req.cache_only
                 || engine.try_memory_hit(&req).is_some()
                 || (req.lod_max_edge == 0 && engine.has_local_disk_cache_hint(&req))
-                || !engine.decode_gate.is_saturated_foreground()
-                || !engine.scheduler.has_foreground_work()
+                || !engine
+                    .decode_gate
+                    .should_handoff_heavy(engine.scheduler.stats().worker_count)
             {
                 let res = engine.resolve_blocking(&req, cancel);
                 guard.invoke(res);
@@ -1724,10 +1728,24 @@ impl ThumbEngine {
         Ok(())
     }
 
-    /// 失效单个素材的内存与索引记录（重建缩略图或资产删改时调用）。
+    /// 失效单个素材的内存（同时覆盖裸 `id` 与 `"asset/{id}"` 键）与索引记录，并回收无引用磁盘 WebP 与 L1B WebP 缓存。
     pub fn invalidate_asset(&self, asset_id: &str) {
         self.lru.invalidate_asset(asset_id);
-        self.index.remove(asset_id);
+        if let Some((_, hash)) = self.index.remove_with_gc(&self.cache, asset_id) {
+            self.webp_lru.invalidate_hash(&hash);
+        }
+        if !asset_id.contains('/') && !asset_id.is_empty() {
+            let prefixed = format!("asset/{asset_id}");
+            self.lru.invalidate_asset(&prefixed);
+            if let Some((_, hash)) = self.index.remove_with_gc(&self.cache, &prefixed) {
+                self.webp_lru.invalidate_hash(&hash);
+            }
+        }
+    }
+
+    /// 按内容哈希显式失效 L1B 压缩 WebP 内存缓存。
+    pub fn invalidate_source_hash(&self, source_hash: &str) {
+        self.webp_lru.invalidate_hash(source_hash);
     }
 
     /// 色彩配置切换后平滑失效色彩管线：清空内存 LRU 并将磁盘索引标记为旧版以便后台懒刷新。

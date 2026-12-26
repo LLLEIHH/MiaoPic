@@ -108,6 +108,36 @@ pub fn with_savepoint<T>(
     Ok(out)
 }
 
+/// 可变连接版 `SAVEPOINT` 包装器：允许闭包内部继续调用需要 `&mut Connection` 的子方法（如 `conn.savepoint()`），
+/// 出错或 panic 时在 `Drop` 中自动回滚并释放外层保存点。
+pub fn with_savepoint_mut<T, F>(conn: &mut Connection, name: &str, f: F) -> MiaoResult<T>
+where
+    F: FnOnce(&mut Connection) -> MiaoResult<T>,
+{
+    struct SpMutGuard<'a> {
+        conn: &'a mut Connection,
+        name: &'a str,
+        committed: bool,
+    }
+    impl Drop for SpMutGuard<'_> {
+        fn drop(&mut self) {
+            if !self.committed {
+                let _ = self.conn.execute_batch(&format!(
+                    "ROLLBACK TO SAVEPOINT {0}; RELEASE SAVEPOINT {0};",
+                    self.name
+                ));
+            }
+        }
+    }
+
+    conn.execute_batch(&format!("SAVEPOINT {name};"))?;
+    let mut guard = SpMutGuard { conn, name, committed: false };
+    let out = f(guard.conn)?;
+    guard.conn.execute_batch(&format!("RELEASE SAVEPOINT {name};"))?;
+    guard.committed = true;
+    Ok(out)
+}
+
 /// 拼接根目录与相对路径（统一去除多余尾斜杠）。
 pub fn join_root_rel(root_path: &str, rel_path: &str) -> String {
     if rel_path.is_empty() {

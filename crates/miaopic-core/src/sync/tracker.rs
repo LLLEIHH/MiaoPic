@@ -1215,7 +1215,13 @@ pub fn materialize_dirty_ops_scoped(
             "folder" => {
                 consume_slot(&slot_seqs, &mut consumed_seqs, &entry);
                 if is_del {
-                    staged.push((12, entry.entity_id.clone(), entry.changed_at, OpKind::FolderDelete { id: entry.entity_id }));
+                    let still_exists = conn
+                        .query_row("SELECT 1 FROM folders WHERE id = ?1", params![entry.entity_id], |_| Ok(true))
+                        .optional()?
+                        .is_some();
+                    if !still_exists {
+                        staged.push((12, entry.entity_id.clone(), entry.changed_at, OpKind::FolderDelete { id: entry.entity_id }));
+                    }
                 } else if let Some(op) = conn
                     .query_row(&format!("{FOLDER_SELECT} WHERE id = ?1"), params![entry.entity_id], map_folder)
                     .optional()?
@@ -1306,11 +1312,15 @@ pub fn materialize_dirty_ops_scoped(
                     continue;
                 }
                 let present = !is_del;
-                if present && conn.query_row(
-                    "SELECT 1 FROM asset_tags at JOIN tags t ON t.id = at.tag_id WHERE at.asset_id = ?1 AND lower(trim(t.name)) = ?2",
-                    params![entry.entity_id, entry.field_name],
-                    |_| Ok(true),
-                ).optional()?.is_none() {
+                let exists_now = conn
+                    .query_row(
+                        "SELECT 1 FROM asset_tags at JOIN tags t ON t.id = at.tag_id WHERE at.asset_id = ?1 AND lower(trim(t.name)) = ?2",
+                        params![entry.entity_id, entry.field_name],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .is_some();
+                if present != exists_now {
                     continue;
                 }
                 staged.push((4, format!("{}:{}", entry.entity_id, entry.field_name), entry.changed_at, OpKind::AssetTagSet { asset_id: entry.entity_id, tag_name, present }));
@@ -1338,11 +1348,15 @@ pub fn materialize_dirty_ops_scoped(
                     continue;
                 }
                 let present = !is_del;
-                if present && conn.query_row(
-                    "SELECT 1 FROM asset_folders WHERE asset_id = ?1 AND folder_id = ?2",
-                    params![entry.entity_id, entry.field_name],
-                    |_| Ok(true),
-                ).optional()?.is_none() {
+                let exists_now = conn
+                    .query_row(
+                        "SELECT 1 FROM asset_folders WHERE asset_id = ?1 AND folder_id = ?2",
+                        params![entry.entity_id, entry.field_name],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .is_some();
+                if present != exists_now {
                     continue;
                 }
                 staged.push((5, format!("{}:{}", entry.entity_id, entry.field_name), entry.changed_at, OpKind::AssetFolderSet { asset_id: entry.entity_id, folder_id: entry.field_name, present }));

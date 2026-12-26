@@ -593,6 +593,15 @@ void AiMcpController::resetLibraryScopedState() {
     ++m_imageSearchSeq;
     ++m_suggestedTagsSeq;
     ++m_cullingScanSeq;
+    ++m_localAiStatusSeq;
+
+    if (m_confirmOpen) {
+        resolveConfirm(false);
+    }
+    if (!m_actionBatches.isEmpty()) {
+        m_actionBatches.clear();
+        emit batchesChanged();
+    }
 
     bool aiTaskCleared = false;
     if (m_aiTaskRunning && !m_aiTaskIsGlobal) {

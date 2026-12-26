@@ -422,6 +422,48 @@ impl ThumbCacheIndex {
         };
     }
 
+    /// 删除单条元数据记录，并在哈希引用归零时返回孤儿 `(bucket, source_hash)` 供上层回收磁盘文件。
+    pub fn remove_with_gc(
+        &self,
+        cache: &super::cache::CacheStore,
+        asset_id: &str,
+    ) -> Option<(u32, String)> {
+        self.pending_touches.lock().remove(asset_id);
+        let _gc_guard = self.hash_gc_lock.lock();
+        let orphan = {
+            let conn = self.conn.lock();
+            let prev: Option<(u32, String, u64)> = conn
+                .query_row(
+                    "SELECT bucket_size, source_hash, byte_size FROM thumb_cache WHERE asset_id = ?1",
+                    params![asset_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?.max(0) as u32,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?.max(0) as u64,
+                        ))
+                    },
+                )
+                .optional()
+                .ok()
+                .flatten();
+            let _ = conn.execute("DELETE FROM thumb_cache WHERE asset_id = ?1", params![asset_id]);
+            prev.and_then(|(bucket, hash, bytes)| {
+                if hash.is_empty() || count_hash_refs(&conn, bucket, &hash) == 0 {
+                    atomic_sub(&self.cached_file_count, 1);
+                    atomic_sub(&self.cached_total_bytes, bytes);
+                    (!hash.is_empty()).then_some((bucket, hash))
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some((bucket, ref hash)) = orphan {
+            let _ = cache.remove_bucket_thumb(bucket, hash);
+        }
+        orphan
+    }
+
     /// 删除单条元数据记录。
     pub fn remove(&self, asset_id: &str) {
         self.pending_touches.lock().remove(asset_id);

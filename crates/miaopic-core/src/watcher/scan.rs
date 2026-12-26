@@ -1125,6 +1125,7 @@ fn commit_prepared_update(
                 upd.mtime_ms,
                 now,
             ])?;
+            crate::vector::index::invalidate_conn(conn);
         } else {
             conn.prepare_cached(
                 "UPDATE assets

@@ -1,5 +1,7 @@
 #include "items/TiledImageItem.h"
 
+#include <QScreen>
+
 #include <QCoreApplication>
 #include <QMetaObject>
 #include <QPointer>
@@ -341,13 +343,25 @@ void TiledImageItem::startOverviewLoad() {
     m_cancelToken = std::make_shared<std::atomic_bool>(false);
     m_overviewTaskId = taskId;
     const QString path = m_sourcePath;
+    uint32_t overviewEdge = 2048u;
+    if (QQuickWindow* win = window()) {
+        const qreal dpr = std::max<qreal>(1.0, win->effectiveDevicePixelRatio());
+        if (QScreen* scr = win->screen()) {
+            const QSize scrSz = scr->size();
+            const double physMax =
+                static_cast<double>(std::max(scrSz.width(), scrSz.height())) * dpr;
+            overviewEdge =
+                std::clamp(static_cast<uint32_t>(std::ceil(physMax)), 2048u, 4096u);
+        }
+    }
     QPointer<TiledImageItem> self(this);
 
     resolveDecodePool()->start(
-        QRunnable::create([self, seq, taskId, path, cancel = m_cancelToken]() {
+        QRunnable::create([self, seq, taskId, path, overviewEdge, cancel = m_cancelToken]() {
             if (cancel->load(std::memory_order_relaxed)) return;
             const QByteArray pathUtf8 = path.toUtf8();
-            MiaoFfiImageResult res = miaopic_media_decode_overview(taskId, pathUtf8.constData(), 2048);
+            MiaoFfiImageResult res =
+                miaopic_media_decode_overview(taskId, pathUtf8.constData(), overviewEdge);
             int natW = 0, natH = 0;
             QImage img = takeTileZeroCopy(res, &natW, &natH);
             miaopic_ffi_image_result_free(res);
@@ -428,6 +442,18 @@ void TiledImageItem::scheduleVisibleTiles() {
     const int ty0 = std::clamp(static_cast<int>(std::floor(topPx / m_tileSize)), 0, rows - 1);
     const int ty1 = std::clamp(static_cast<int>(std::floor(bottomPx / m_tileSize)), 0, rows - 1);
 
+    // 若当前倍率下可视瓦片总数超过显存预算可容纳上限（例如 4K/5K 屏低倍率整图入视口），保持鸟瞰层显示，拒绝全量拉取钉死数 GB 显存
+    const size_t tileBytes =
+        static_cast<size_t>(m_tileSize) * static_cast<size_t>(m_tileSize) * 4ULL;
+    const size_t maxBudgetTiles =
+        std::max<size_t>(4, m_vramBudgetBytes / std::max<size_t>(1, tileBytes));
+    const size_t spanTiles =
+        static_cast<size_t>(tx1 - tx0 + 1) * static_cast<size_t>(ty1 - ty0 + 1);
+    if (spanTiles > maxBudgetTiles) {
+        evictAllHighResTiles();
+        return;
+    }
+
     QSet<uint64_t> visibleKeys;
     std::vector<std::pair<int, int>> missing;
     for (int ty = ty0; ty <= ty1; ++ty) {
@@ -454,7 +480,9 @@ void TiledImageItem::scheduleVisibleTiles() {
     }
 
     m_visibleTileKeys = visibleKeys;
-    evictLruIfNeeded(m_visibleTileKeys);
+    if (evictLruIfNeeded(m_visibleTileKeys)) {
+        update();
+    }
     if (missing.empty()) return;
 
     const uint64_t seq = m_sessionSeq;
@@ -529,7 +557,8 @@ void TiledImageItem::scheduleVisibleTiles() {
     }
 }
 
-void TiledImageItem::evictLruIfNeeded(const QSet<uint64_t>& pinnedKeys) {
+bool TiledImageItem::evictLruIfNeeded(const QSet<uint64_t>& pinnedKeys) {
+    bool evicted = false;
     auto it = m_lruOrder.end();
     while (m_vramBytes > m_vramBudgetBytes && it != m_lruOrder.begin()) {
         --it;
@@ -538,9 +567,11 @@ void TiledImageItem::evictLruIfNeeded(const QSet<uint64_t>& pinnedKeys) {
         if (auto found = m_tiles.find(key); found != m_tiles.end()) {
             m_vramBytes = (m_vramBytes >= found->second.bytes) ? (m_vramBytes - found->second.bytes) : 0;
             m_tiles.erase(found);
+            evicted = true;
         }
         it = m_lruOrder.erase(it);
     }
+    return evicted;
 }
 
 void TiledImageItem::geometryChange(const QRectF& newGeometry, const QRectF& oldGeometry) {

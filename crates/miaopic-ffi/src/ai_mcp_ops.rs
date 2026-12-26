@@ -142,6 +142,7 @@ pub fn shutdown_mcp_server() {
         let mut target = MCP_EVENT_TARGET.write().unwrap_or_else(|p| p.into_inner());
         *target = None;
     }
+    MCP_STATE.set_library(None, true);
     cancel_pending_confirms();
     let mut guard = MCP_SERVER.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(mut srv) = guard.take() {
@@ -153,6 +154,22 @@ pub fn shutdown_mcp_server() {
         }
     }
     crate::e4_ops::shutdown_watch_inboxes();
+}
+
+/// 关库前立即推进 MCP 会话代次并撤销在途确认，阻断慢网络请求在释放 `.miaopic-lock` 后无锁写旧库。
+pub(crate) fn notify_library_closing(closing_db: Option<&Path>) {
+    let should_clear = match (closing_db, MCP_STATE.snapshot().db_path) {
+        (None, Some(_)) => true,
+        (Some(closing), Some(active)) => {
+            miaopic_core::db::util::normalize_path_key(closing)
+                == miaopic_core::db::util::normalize_path_key(&active)
+        }
+        _ => false,
+    };
+    if should_clear {
+        MCP_STATE.set_library(None, true);
+        cancel_pending_confirms();
+    }
 }
 
 /// 惰性启动本机 Pinterest 相似图搜索服务并为指定素材注册一次性浏览器会话。

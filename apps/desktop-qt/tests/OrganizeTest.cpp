@@ -181,6 +181,7 @@ void OrganizeTest::foldersTagsMetaMultiGroupAndRestartPersistence() {
     const QString colorTagId = findTagId(lib.tags(), QStringLiteral("配色"));
     QVERIFY(!uiTagId.isEmpty() && !colorTagId.isEmpty());
 
+    QSignalSpy tagsChangedSpy(&lib, &miaopic::LibraryController::tagsChanged);
     lib.toggleTagFilter(uiTagId);
     QTRY_COMPARE_WITH_TIMEOUT(lib.currentAssetCount(), 2, 5000);
     lib.toggleTagFilter(colorTagId);
@@ -189,11 +190,13 @@ void OrganizeTest::foldersTagsMetaMultiGroupAndRestartPersistence() {
     QTRY_COMPARE_WITH_TIMEOUT(lib.currentAssetCount(), 1, 5000);  // AND 仅命中 id0
     lib.clearTagFilters();
     QTRY_COMPARE_WITH_TIMEOUT(lib.currentAssetCount(), 3, 5000);
+    QCOMPARE(tagsChangedSpy.count(), 0);  // 纯筛选切换不触发 tagsChanged 重建标签面板
 
-    // 4) 星标 + 备注 + 详情主色调色卡 + 剪贴板复制
+    // 4) 星标 + 备注（含退出同步刷盘 flushNoteSync）+ 详情主色调色卡 + 剪贴板复制
     org.setRating({id0}, 5);
     org.updateNote(id0, QStringLiteral("极简高质感主视觉"));
-    QTRY_VERIFY_WITH_TIMEOUT(org.noteSaveState() == QStringLiteral("已保存"), 5000);
+    org.flushNoteSync();
+    QCOMPARE(org.noteSaveState(), QStringLiteral("已保存"));
 
     org.loadAssetDetail(id0);
     QTRY_VERIFY_WITH_TIMEOUT(

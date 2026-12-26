@@ -24,6 +24,8 @@ void OrganizeController::initialize(EngineController* engineCtrl, LibraryControl
     m_shellCtrl = shellCtrl;
     if (m_libraryCtrl != nullptr) {
         connect(m_libraryCtrl, &LibraryController::libraryAboutToSwitch, this, [this]() {
+            if (m_shellCtrl != nullptr) m_shellCtrl->blurActiveTextInput();
+            flushNoteSync();
             clearAssetDetail();
             cancelCardDrag();
         });
@@ -133,6 +135,11 @@ void OrganizeController::updateNote(const QString& assetId, const QString& note)
     if (assetId.isEmpty() || !ensureWritable(QStringLiteral("updateNote"))) return;
     const uint64_t noteSeq = ++m_noteSeq;
     const uint64_t epoch = m_libraryCtrl->libraryEpoch();
+    const QString dbPath = m_libraryCtrl->currentDbPath();
+    m_hasPendingNote = true;
+    m_pendingNoteDbPath = dbPath;
+    m_pendingNoteAssetId = assetId;
+    m_pendingNoteText = note;
     m_noteSaving = true;
     m_noteSaveState = QStringLiteral("保存中...");
     emit noteStateChanged();
@@ -149,6 +156,10 @@ void OrganizeController::updateNote(const QString& assetId, const QString& note)
                 m_libraryCtrl->libraryEpoch() != epoch) {
                 return;
             }
+            m_hasPendingNote = false;
+            m_pendingNoteDbPath.clear();
+            m_pendingNoteAssetId.clear();
+            m_pendingNoteText.clear();
             m_noteSaving = false;
             if (!res.isOk()) {
                 m_noteSaveState = QStringLiteral("保存失败");
@@ -167,12 +178,50 @@ void OrganizeController::updateNote(const QString& assetId, const QString& note)
             }
             emit mutationCompleted(QStringLiteral("updateNote"), 1);
         },
-        [this](const FfiCallResult&) {
-            m_noteSaving = false;
-            m_noteSaveState.clear();
-            emit noteStateChanged();
+        [this, noteSeq](const FfiCallResult&) {
+            if (noteSeq == m_noteSeq) {
+                m_noteSaving = false;
+                m_noteSaveState.clear();
+                emit noteStateChanged();
+            }
         },
-        m_libraryCtrl->currentDbPath().toUtf8().constData(), JsonUtil::toCompact(req).constData());
+        dbPath.toUtf8().constData(), JsonUtil::toCompact(req).constData());
+}
+
+void OrganizeController::flushNoteSync() {
+    if (!m_hasPendingNote || m_pendingNoteDbPath.isEmpty() || m_pendingNoteAssetId.isEmpty()) {
+        return;
+    }
+    if (m_libraryCtrl != nullptr && m_libraryCtrl->readOnly()) {
+        m_hasPendingNote = false;
+        return;
+    }
+    const QByteArray dbUtf8 = m_pendingNoteDbPath.toUtf8();
+    const QJsonObject req{
+        {QStringLiteral("assetIds"), QJsonArray{m_pendingNoteAssetId}},
+        {QStringLiteral("note"), m_pendingNoteText},
+    };
+    const QByteArray reqUtf8 = JsonUtil::toCompact(req);
+    ++m_noteSeq;
+    m_hasPendingNote = false;
+    m_noteSaving = false;
+    const FfiCallResult res = FfiCallResult::takeRaw(
+        miaopic_asset_update_meta_sync(dbUtf8.constData(), reqUtf8.constData()));
+    if (res.isOk()) {
+        if (m_activeDetailAssetId == m_pendingNoteAssetId) {
+            m_activeDetail.insert(QStringLiteral("note"), m_pendingNoteText);
+            emit detailChanged();
+        }
+        if (m_libraryCtrl != nullptr &&
+            m_libraryCtrl->currentDbPath() == m_pendingNoteDbPath) {
+            (void)m_libraryCtrl->patchAssetNote(m_pendingNoteAssetId, m_pendingNoteText);
+        }
+        m_noteSaveState = QStringLiteral("已保存");
+        emit noteStateChanged();
+    }
+    m_pendingNoteDbPath.clear();
+    m_pendingNoteAssetId.clear();
+    m_pendingNoteText.clear();
 }
 
 void OrganizeController::updateSourceUrl(const QString& assetId, const QString& sourceUrl) {

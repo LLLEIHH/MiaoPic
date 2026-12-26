@@ -326,6 +326,51 @@ pub fn precheck_image_header_bytes(fmt: ImageFormat, header: &[u8]) -> HeaderPre
                 bit_depth = probe.bit_depth.max(8);
             }
         }
+        ImageFormat::Jxr => {
+            if let Ok(info) = crate::media::hdr::jxr::parse_jxr_header(header) {
+                width = info.width;
+                height = info.height;
+                bit_depth = info.pixel_format.bit_depth().max(16);
+            }
+        }
+        ImageFormat::Jxl | ImageFormat::Dds | ImageFormat::Tga => {
+            if let Some((w, h)) = crate::media::decode::probe_fast_dimensions(fmt, header) {
+                width = w;
+                height = h;
+                bit_depth = if fmt == ImageFormat::Jxl { 16 } else { 8 };
+            }
+        }
+        ImageFormat::Tiff => {
+            if let Ok(mut dec) = tiff::decoder::Decoder::new(std::io::Cursor::new(header)) {
+                if let Ok((w, h)) = dec.dimensions() {
+                    width = w;
+                    height = h;
+                    bit_depth = 16;
+                }
+            }
+        }
+        ImageFormat::CameraRaw => {
+            return HeaderPrecheck {
+                format: fmt,
+                width: 0,
+                height: 0,
+                bit_depth: 16,
+                is_progressive_jpeg: false,
+                estimated_decode_bytes: 256 * 1024 * 1024,
+                exceeds_single_decode_limit: false,
+            };
+        }
+        ImageFormat::Exr | ImageFormat::RadianceHdr => {
+            return HeaderPrecheck {
+                format: fmt,
+                width: 0,
+                height: 0,
+                bit_depth: 32,
+                is_progressive_jpeg: false,
+                estimated_decode_bytes: 128 * 1024 * 1024,
+                exceeds_single_decode_limit: false,
+            };
+        }
         _ => {}
     }
 

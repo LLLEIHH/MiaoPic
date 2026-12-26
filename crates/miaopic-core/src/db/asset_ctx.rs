@@ -287,6 +287,7 @@ fn compute_refresh_updates(
             .into_iter()
             .filter(|h| !h.is_empty())
         {
+            engine.invalidate_source_hash(h);
             let _ = cache.remove_all_thumbs_for_hash(h);
             let _ = cache.remove(CacheKind::Preview, h);
         }

@@ -46,14 +46,23 @@ void AiMcpController::applyE2StatusObject(const QJsonObject& obj) {
 void AiMcpController::refreshLocalAiStatus() {
     if (!m_engine || !m_engine->engineHandle().isValid() || m_configDir.isEmpty()) return;
     const QByteArray dirUtf8 = m_configDir.toUtf8();
-    const QByteArray dbUtf8 = (m_library && m_library->libraryOpen())
-                                  ? m_library->currentDbPath().toUtf8()
-                                  : QByteArray();
+    const bool hasOpenLib = (m_library != nullptr && m_library->libraryOpen());
+    const uint64_t expectedEpoch = currentLibraryEpoch();
+    const uint64_t seq = ++m_localAiStatusSeq;
+    const QByteArray dbUtf8 = hasOpenLib ? m_library->currentDbPath().toUtf8() : QByteArray();
     FfiAsync::dispatch(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_e2_status_async,
-        [this](const FfiCallResult& res) {
-            if (!res.isOk()) return;
-            applyE2StatusObject(JsonUtil::parseObject(res.payloadJsonUtf8));
+        [this, expectedEpoch, seq, hasOpenLib](const FfiCallResult& res) {
+            if (!res.isOk() || seq != m_localAiStatusSeq) return;
+            QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
+            const bool libStillMatches =
+                hasOpenLib ? (m_library != nullptr && m_library->libraryOpen() &&
+                              currentLibraryEpoch() == expectedEpoch)
+                           : (m_library == nullptr || !m_library->libraryOpen());
+            if (!libStillMatches) {
+                obj.remove(QStringLiteral("vectorStats"));
+            }
+            applyE2StatusObject(obj);
         },
         dirUtf8.constData(), FfiAsync::cStrOrNull(dbUtf8));
 }

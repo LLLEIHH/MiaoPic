@@ -293,7 +293,7 @@ Item {
         id: galleryGridLutTex
         width: 1089; height: 33; z: -20; opacity: 0.001
         visible: ColorController.gridLutActive
-        asynchronous: false; cache: false; smooth: true; mipmap: false
+        asynchronous: true; cache: false; smooth: true; mipmap: false
         source: ColorController.gridLutActive ? ColorController.gridLutUrl : ""
     }
 

@@ -161,6 +161,23 @@ impl HlcClock {
         self.advance(max_phys, base_logical)
     }
 
+    /// 仅以历史水位基线推进时钟（受前向漂移钳位保护），不强制拉升至当前挂钟时间，
+    /// 确保离线/延迟编辑在 `tick(changed_at)` 时保留真实历史先后顺序。
+    pub fn seed_from_watermark(&mut self, wm: &HlcTimestamp, now_ms: u64) {
+        let now = now_ms.min(MAX_PHYSICAL_MS);
+        let max_allowed = if now > 0 {
+            now.saturating_add(MAX_FUTURE_DRIFT_MS).min(MAX_PHYSICAL_MS)
+        } else {
+            MAX_PHYSICAL_MS
+        };
+        let eff_phys = wm.physical_ms.min(max_allowed);
+        let eff_logical = if wm.physical_ms > max_allowed { 0 } else { wm.logical.min(MAX_LOGICAL) };
+        if (eff_phys, eff_logical) > (self.last_physical_ms, self.last_logical) {
+            self.last_physical_ms = eff_phys;
+            self.last_logical = eff_logical;
+        }
+    }
+
     pub fn try_receive(&mut self, remote: &HlcTimestamp, now_ms: u64) -> MiaoResult<HlcTimestamp> {
         if !remote.is_within_drift(now_ms) {
             return Err(MiaoError::InvalidArgs(format!(
@@ -177,4 +194,20 @@ pub fn system_now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| (d.as_millis() as u64).min(MAX_PHYSICAL_MS))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seed_from_watermark_preserves_offline_edit_timestamps() {
+        let mut clock = HlcClock::new("dev_a");
+        let wm = HlcTimestamp::new(1_000, 3, "dev_b");
+        // 即使同步发生在 t=5000，仅从 t=1000 水位播种后，t=2000 的离线修改仍应戳在 2000 而非被抬升到 5000
+        clock.seed_from_watermark(&wm, 5_000);
+        let offline_edit_ts = clock.tick(2_000);
+        assert_eq!(offline_edit_ts.physical_ms, 2_000);
+        assert_eq!(offline_edit_ts.logical, 0);
+    }
 }

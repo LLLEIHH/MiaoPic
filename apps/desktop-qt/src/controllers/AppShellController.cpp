@@ -1101,6 +1101,7 @@ bool AppShellController::eventFilter(QObject* watched, QEvent* event) {
 
 void AppShellController::blurActiveTextInput() {
     blurActiveTextInputIn(m_window);
+    blurActiveTextInputIn(m_boardWindow);
 }
 
 void AppShellController::blurActiveTextInputIn(QQuickWindow* targetWin) {

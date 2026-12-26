@@ -83,7 +83,7 @@ pub fn seed_hlc_clock(conn: &Connection, clock: &mut HlcClock) {
         .ok()
         .flatten();
     if let Some(parsed) = max_hlc.and_then(|s| s.parse::<HlcTimestamp>().ok()) {
-        clock.receive(&parsed, system_now_ms());
+        clock.seed_from_watermark(&parsed, system_now_ms());
     }
 }
 
@@ -858,6 +858,7 @@ fn apply_op_outcome_inner(
                             ts,
                         )?;
                     }
+                    crate::vector::index::invalidate_conn(conn);
                 }
             }
             write_claim_field(conn, "asset", &target_id, field_key, &op.hlc)?;

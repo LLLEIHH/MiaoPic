@@ -633,6 +633,7 @@ fn scan_disk_inner(
                                 mtime_ms,
                                 now,
                             ])?;
+                            crate::vector::index::invalidate_conn(&tx);
                             stats.assets_restored += 1;
                         } else {
                             tx.prepare_cached(

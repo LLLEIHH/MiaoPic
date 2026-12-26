@@ -170,6 +170,11 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
 
+fn is_network_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.starts_with(r"\\") || s.starts_with("//")
+}
+
 impl Router {
     /// Lightbox 专用高清预览直出解码（跳过快格式 WebP 编解码，支持已知哈希零原图读盘与中途取消）。
     pub fn decode_preview_direct(
@@ -540,11 +545,13 @@ impl Router {
         let Ok(cache_path) = self.cache().path_for(CacheKind::Preview, hash) else {
             return Ok(None);
         };
+        let remote_source = is_network_path(source);
         if check_freshness {
             let Some(cache_mtime) = file_mtime(&cache_path) else {
                 return Ok(None);
             };
-            if file_mtime(source).is_some_and(|src_mtime| src_mtime > cache_mtime) {
+            // UNC/SMB 远程源在已具备数据库内容哈希时免除同步远程 stat，消除每次切图网络 RTT
+            if !remote_source && file_mtime(source).is_some_and(|src_mtime| src_mtime > cache_mtime) {
                 return Ok(None);
             }
         }
@@ -555,8 +562,12 @@ impl Router {
             return Ok(None);
         }
         let header_dims = super::router::webp_dimensions(&webp_bytes);
-        let need_heavy_pdf_probe = header_dims.is_none_or(|(cw, ch)| target_edge > cw.max(ch));
-        let nat_dims = probe_source_natural_dims(source, need_heavy_pdf_probe);
+        let need_exceed_check = header_dims.is_none_or(|(cw, ch)| target_edge > cw.max(ch));
+        let nat_dims = if remote_source && !need_exceed_check {
+            None
+        } else {
+            probe_source_natural_dims(source, need_exceed_check)
+        };
         if let Some((cw, ch)) = header_dims {
             let cached_edge = cw.max(ch);
             if target_edge > cached_edge {
@@ -570,11 +581,35 @@ impl Router {
             }
         }
         check_cancelled_msg(cancel, CANCEL_MSG)?;
-        let Ok(decoded) = decode::decode_webp_fast(&webp_bytes) else {
-            return Ok(None);
+        let scale_dims = header_dims.and_then(|(cw, ch)| {
+            let max_c = cw.max(ch);
+            if target_edge > 0 && max_c > target_edge && cw > 0 && ch > 0 {
+                let sw = ((u64::from(cw) * u64::from(target_edge) + u64::from(max_c) / 2)
+                    / u64::from(max_c))
+                .max(1) as u32;
+                let sh = ((u64::from(ch) * u64::from(target_edge) + u64::from(max_c) / 2)
+                    / u64::from(max_c))
+                .max(1) as u32;
+                Some((sw, sh))
+            } else {
+                None
+            }
+        });
+
+        let (cw, ch, decoded) = match decode::decode_webp_premul_scaled(&webp_bytes, scale_dims) {
+            Ok(Some((orig_w, orig_h, img))) => (orig_w, orig_h, img),
+            _ => {
+                let Ok(raw_dec) = decode::decode_webp_fast(&webp_bytes) else {
+                    return Ok(None);
+                };
+                check_cancelled_msg(cancel, CANCEL_MSG)?;
+                let (rw, rh) = (raw_dec.width, raw_dec.height);
+                let mut scaled = resize::fit_and_resize(raw_dec, target_edge)?;
+                resize::premultiply_rgba_inplace(&mut scaled.rgba, scaled.width, scaled.height)?;
+                (rw, rh, scaled)
+            }
         };
         check_cancelled_msg(cancel, CANCEL_MSG)?;
-        let (cw, ch) = (decoded.width, decoded.height);
         let cached_edge = cw.max(ch);
         if target_edge > cached_edge {
             let source_is_larger = match nat_dims {
@@ -586,8 +621,6 @@ impl Router {
             }
         }
         let (natural_width, natural_height) = nat_dims.unwrap_or((cw, ch));
-        let mut decoded = resize::fit_and_resize(decoded, target_edge)?;
-        resize::premultiply_rgba_inplace(&mut decoded.rgba, decoded.width, decoded.height)?;
         touch_file_mtime(&cache_path);
 
         Ok(Some(PreviewDirectOutcome {
@@ -698,6 +731,13 @@ fn probe_source_natural_dims(source: &Path, allow_heavy_pdf_probe: bool) -> Opti
     let fmt = format::detect_format(source, &probe).ok()?;
     match fmt {
         ImageFormat::PsdRgb8 => {
+            if probe.len() >= 22 && &probe[0..4] == b"8BPS" {
+                let h = u32::from_be_bytes([probe[14], probe[15], probe[16], probe[17]]);
+                let w = u32::from_be_bytes([probe[18], probe[19], probe[20], probe[21]]);
+                if w > 0 && h > 0 {
+                    return Some((w, h));
+                }
+            }
             let f = File::open(source).ok()?;
             let m = super::psd::header::scan(&mut BufReader::with_capacity(16 * 1024, f)).ok()?;
             Some((m.width, m.height))

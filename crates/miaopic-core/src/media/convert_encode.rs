@@ -204,7 +204,7 @@ pub(super) fn encode_ultrahdr_export(
         return Err(MiaoError::InvalidArgs("UltraHDR JPEG 仅支持 sRGB 或 Display P3 基图色域".into()));
     }
     let decode_edge = if params.max_edge == 0 { u32::MAX } else { params.max_edge };
-    let mut hdr_img = crate::media::router_hdr::decode_hdr_preview(src_path, decode_edge, false)?;
+    let mut hdr_img = crate::media::router_hdr::decode_hdr_preview(src_path, decode_edge, true)?;
     if params.max_edge > 0 {
         hdr_img = hdr_img.into_resized_max_edge(params.max_edge)?;
     }
@@ -429,6 +429,10 @@ pub(super) fn decode_source_for_export(
                 0
             };
             if let Some(Ok(hdr_img)) = crate::media::l3_dispatch::try_decode_hdr_linear(&ext, &bytes, 0, req_caps) {
+                return outcome_from_hdr(hdr_img, true, tone_map_op, exposure_ev, target_cs);
+            }
+            if fmt == ImageFormat::CameraRaw {
+                let hdr_img = hdr::raw::decode_camera_raw_linear(&ext, &bytes)?;
                 return outcome_from_hdr(hdr_img, true, tone_map_op, exposure_ev, target_cs);
             }
         }

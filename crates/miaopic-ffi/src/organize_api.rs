@@ -27,6 +27,19 @@ pub unsafe extern "C" fn miaopic_asset_update_meta_async(
     dispatch_db_str(handle, request_id, db_path, request_json, "request_json", callback, user_data, update_meta_sync)
 }
 
+/// 同步更新素材元信息（专供窗口关闭/退出阶段对尚未落盘的检查器备注做零丢失刷盘）。
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_asset_update_meta_sync(
+    db_path: *const c_char,
+    request_json: *const c_char,
+) -> MiaoFfiResult {
+    ffi_try(|| {
+        let db = req_path(db_path, "db_path")?;
+        let req = req_cstr(request_json, "request_json")?;
+        Ok(update_meta_sync(&db, &req))
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn miaopic_assets_assign_folders_async(
     handle: *const MiaoEngineHandle, request_id: u64, db_path: *const c_char, request_json: *const c_char,

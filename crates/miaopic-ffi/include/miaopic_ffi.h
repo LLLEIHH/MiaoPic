@@ -1134,6 +1134,12 @@ struct MiaoFfiResult miaopic_asset_update_meta_async(const struct MiaoEngineHand
                                                      MiaoFfiAsyncCallback callback,
                                                      void *user_data);
 
+/**
+ * 同步更新素材元信息（专供窗口关闭/退出阶段对尚未落盘的检查器备注做零丢失刷盘）。
+ */
+struct MiaoFfiResult miaopic_asset_update_meta_sync(const char *db_path,
+                                                    const char *request_json);
+
 struct MiaoFfiResult miaopic_assets_assign_folders_async(const struct MiaoEngineHandle *handle,
                                                          uint64_t request_id,
                                                          const char *db_path,

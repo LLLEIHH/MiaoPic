@@ -195,6 +195,8 @@ public:
     Q_INVOKABLE void showDockNotice(const QString& text);
     /// 将键盘焦点交还给主画布根容器，确保退出 Omni-Bar 后全局单键快捷键立即可用。
     Q_INVOKABLE void requestCanvasFocus() { emit canvasFocusRequested(); }
+    /// 强制解除主窗口与独立白板窗口中正在编辑的文本输入框焦点（触发原位文字与备注同步提交）。
+    Q_INVOKABLE void blurActiveTextInput();
 
     // Windows 无边框窗口操作与热区同步
     Q_INVOKABLE void minimizeWindow() { if (m_window) m_window->showMinimized(); }
@@ -369,7 +371,6 @@ private:
     void syncSystemTray();
     void syncQuitOnLastWindowClosed();
     void applyBoardAlwaysOnTopNative();
-    void blurActiveTextInput();
     void blurActiveTextInputIn(QQuickWindow* targetWin);
     void blurTextInputIfOutside(QQuickWindow* targetWin, const QPointF& scenePos);
 

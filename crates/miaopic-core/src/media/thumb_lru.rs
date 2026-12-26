@@ -429,6 +429,21 @@ impl ThumbWebpLru {
         st.evict_to(limit);
     }
 
+    /// O(1) 失效指定内容哈希关联的全部压缩 WebP 缓存项。
+    pub fn invalidate_hash(&self, source_hash: &str) {
+        if source_hash.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock();
+        if let Some(slots) = st.map.remove(source_hash) {
+            for (_, removed) in slots {
+                st.order.remove(&removed.stamp);
+                st.used_bytes = st.used_bytes.saturating_sub(removed.weight);
+                st.entry_count = st.entry_count.saturating_sub(1);
+            }
+        }
+    }
+
     pub fn trim_to_bytes(&self, target_bytes: usize) {
         let mut st = self.state.lock();
         st.evict_to(target_bytes);

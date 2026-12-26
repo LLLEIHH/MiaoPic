@@ -48,6 +48,7 @@ pub struct McpHttpServerHandle {
     token: String,
     discovery_path: Option<PathBuf>,
     stop_flag: Arc<AtomicBool>,
+    active_conns: Arc<AtomicUsize>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -83,6 +84,7 @@ impl McpHttpServerHandle {
         let stop_bg = Arc::clone(&stop_flag);
         let tok_bg = token.clone();
         let active_conns = Arc::new(AtomicUsize::new(0));
+        let active_conns_handle = Arc::clone(&active_conns);
 
         let worker = thread::Builder::new()
             .name("miaopic-mcp-http".into())
@@ -118,7 +120,14 @@ impl McpHttpServerHandle {
             })
             .map_err(|e| MiaoError::IoPermission(format!("启动 MCP 监听线程失败: {e}")))?;
 
-        Ok(Self { addr, token, discovery_path, stop_flag, worker: Some(worker) })
+        Ok(Self {
+            addr,
+            token,
+            discovery_path,
+            stop_flag,
+            active_conns: active_conns_handle,
+            worker: Some(worker),
+        })
     }
 
     pub fn port(&self) -> u16 {
@@ -159,6 +168,10 @@ impl McpHttpServerHandle {
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(120));
         if let Some(h) = self.worker.take() {
             let _ = h.join();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while self.active_conns.load(Ordering::Acquire) > 0 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
         }
         if let Some(dpath) = &self.discovery_path {
             remove_discovery(dpath);

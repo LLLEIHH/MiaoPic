@@ -321,8 +321,33 @@ fn cache_store_evict_counters_are_isolated_per_instance() {
     assert_eq!(s1.evict_state.writes_since_check.load(Ordering::Relaxed), 10);
     assert_eq!(s2.evict_state.writes_since_check.load(Ordering::Relaxed), 0);
 
-    // 同一 CacheStore 的 clone 共享同一份计数状态
+    // 同一 CacheStore 的 clone 及同目录新建实例均共享同一份计数状态（避免临时 Router::new 使淘汰失效）
     let s1_clone = s1.clone();
     s1_clone.maybe_evict_previews(2048);
     assert_eq!(s1.evict_state.writes_since_check.load(Ordering::Relaxed), 11);
+
+    let s1_reopened = CacheStore::new(s1.root());
+    s1_reopened.maybe_evict_previews(4096);
+    assert_eq!(s1.evict_state.writes_since_check.load(Ordering::Relaxed), 12);
+}
+
+#[test]
+fn header_precheck_estimates_raw_and_legacy_design_ext_recovers() {
+    use crate::media::format::{detect_format, ImageFormat};
+    use crate::media::mem_budget::precheck_image_header_bytes;
+    use std::path::Path;
+
+    let raw_pre = precheck_image_header_bytes(ImageFormat::CameraRaw, &[0u8; 64]);
+    assert!(
+        raw_pre.estimated_decode_bytes >= 256 * 1024 * 1024,
+        "CameraRaw 预检应申请至少 256 MiB 预算，实测 {}",
+        raw_pre.estimated_decode_bytes
+    );
+
+    // 历史收件箱误写为 .design 的 ZIP 工程容器应被 detect_format 兼容恢复为 DesignContainer
+    let zip_head = b"PK\x03\x04\x14\x00\x00\x00\x08\x00fake_sketch_header";
+    assert_eq!(
+        detect_format(Path::new("ab12cd34.design"), zip_head).unwrap(),
+        ImageFormat::DesignContainer
+    );
 }

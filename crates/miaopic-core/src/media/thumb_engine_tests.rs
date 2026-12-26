@@ -1860,3 +1860,40 @@ fn speed_mode_scales_down_existing_quality_disk_webp_to_target_bucket() {
     );
     engine.shutdown();
 }
+
+#[test]
+fn invalidate_asset_bare_id_unlinks_orphan_webp_and_clears_both_lrus() {
+    let (dir, engine) = make_engine();
+    let src_path = dir.path().join("inv_src.png");
+    fs::write(&src_path, testdata::solid_png(1200, 900, [200, 60, 40, 255])).unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let out = engine
+        .resolve_blocking(
+            &ThumbRequest {
+                asset_id: "asset/aid_gc_1".into(),
+                source_path: src_path,
+                known_file_hash: None,
+                bucket: 512,
+                tier: ThumbTier::Quality,
+                display_tier: DisplayTier::L,
+                priority: ThumbPriority::High,
+                lod_max_edge: 0,
+                requested_edge: 0,
+                cache_only: false,
+            },
+            &cancel,
+        )
+        .unwrap();
+    let disk_webp = out.pixels.cache_path.clone();
+    let src_hash = out.pixels.source_hash.clone();
+    assert!(disk_webp.exists(), "生成后磁盘 WebP 应存在");
+    assert!(engine.webp_lru.contains_borrowed(512, &src_hash));
+
+    // 以不带前缀的裸 ID 失效（模拟 asset_ctx::refresh_asset_thumbs_pooled 调用），应同时清理 asset/aid_gc_1、磁盘孤儿与 L1B WebP LRU
+    engine.invalidate_asset("aid_gc_1");
+    assert!(!disk_webp.exists(), "唯一引用失效后磁盘孤儿 .webp 应被同步删除");
+    assert!(!engine.webp_lru.contains_borrowed(512, &src_hash), "L1B WebP LRU 应同步失效");
+    assert_eq!(engine.lru.stats().entries, 0, "L1A RGBA8 LRU 应同步清空");
+    engine.shutdown();
+}

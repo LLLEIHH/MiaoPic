@@ -245,16 +245,17 @@ pub fn e3_scan_culling_sync(db_path: &Path, options_json: Option<&str>) -> MiaoF
         .map(|p| p.join("cache"))
         .unwrap_or_else(|| PathBuf::from("cache"));
 
-    // 可写库使用 with_rw 以便把新计算的拉普拉斯清晰度分缓存回写至 asset_ai_metadata；
-    // 仅当写打开/写入遭遇只读或库锁错误时才降级到 with_ro，避免无关错误触发整轮聚类重跑
+    // 可写库使用连接池锁外聚类版本（仅短 RO 读取输入 + 短 RW 回写拉普拉斯清晰度分，绝不在全局写锁内做 O(N^2) 点积与解码）
     let res = if effective_read_only(db_path, false) {
         pool::with_ro(db_path, |db| {
             scan_near_duplicate_clusters(db.conn(), &cache_root, &opts)
         })
     } else {
-        match pool::with_rw(db_path, |db| {
-            scan_near_duplicate_clusters(db.conn(), &cache_root, &opts)
-        }) {
+        match miaopic_core::culling::cluster::scan_near_duplicate_clusters_pooled(
+            db_path,
+            &cache_root,
+            &opts,
+        ) {
             Ok(report) => Ok(report),
             Err(err) if is_readonly_or_locked_db_error(&err) => pool::with_ro(db_path, |db| {
                 scan_near_duplicate_clusters(db.conn(), &cache_root, &opts)

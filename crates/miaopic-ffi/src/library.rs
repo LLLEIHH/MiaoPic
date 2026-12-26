@@ -73,6 +73,9 @@ pub(crate) fn close_library_sync(
         let _ = eng.import_tasks().cancel_all();
         let _ = eng.stop_all_watchers();
     }
+    let _ = crate::ai_m2_ops::cancel_bg_task();
+    crate::plugin_ops::cancel_all_plugin_actions();
+    crate::ai_mcp_ops::notify_library_closing(db_path);
     crate::e4_ops::shutdown_watch_inboxes();
     crate::board_ops::prune_board_patch_seq_for_db(db_path);
     search_ops::evict_smart_folder_cache(db_path);

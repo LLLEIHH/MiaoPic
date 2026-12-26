@@ -28,6 +28,7 @@ pub struct ClipboardImportOutcome {
 /// 阶段 1（零 DB 锁）：剪贴板图像解码、BLAKE3、8 色主色调与 64-bit dHash 预处理结果。
 pub struct PreparedClipboardMedia {
     pub final_name: String,
+    pub resolved_ext: String,
     pub hash: String,
     pub analysis: ImportMediaAnalysis,
     pub now_ms: i64,
@@ -88,7 +89,7 @@ pub fn precheck_clipboard_target(
         None
     };
     let managed_rel_occupied = if !is_indexed_lib {
-        let ext = prep.analysis.meta.format.ext();
+        let ext = &prep.resolved_ext;
         let default_target = managed_path(root_path, &prep.hash, ext)?;
         let default_rel = rel_path_of(root_path, &default_target);
         conn.query_row(
@@ -133,7 +134,12 @@ pub fn prepare_clipboard_media(
         .unwrap_or_else(|| format!("clipboard-{now_ms}.png"));
     let hash = content_hash(bytes);
     let analysis = Router::analyze_for_import(&PathBuf::from(&final_name), bytes, Some(hash.clone()))?;
-    Ok(PreparedClipboardMedia { final_name, hash, analysis, now_ms })
+    let orig_ext = Path::new(&final_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let resolved_ext = super::bundle::stored_ext(analysis.meta.format, orig_ext);
+    Ok(PreparedClipboardMedia { final_name, resolved_ext, hash, analysis, now_ms })
 }
 
 /// 在任何 DB 锁外将剪贴板原图写入目标磁盘路径并完成 FTS 预分词。
@@ -145,7 +151,7 @@ pub fn write_clipboard_file_to_disk(
     prep: &PreparedClipboardMedia,
     bytes: &[u8],
 ) -> MiaoResult<WrittenClipboardFile> {
-    let ext = prep.analysis.meta.format.ext();
+    let ext = &prep.resolved_ext;
     let (rel_path, stored_name, abs_path, cleanup_path) = if let Some(target_dir) = indexed_target_dir {
         crate::watcher::suppress_path(target_dir);
         std::fs::create_dir_all(target_dir)
@@ -222,7 +228,7 @@ pub fn commit_prepared_clipboard_asset(
     }
 
     let meta = &prep.analysis.meta;
-    let ext = meta.format.ext();
+    let ext = &prep.resolved_ext;
     let (fts_ocr_tok, fts_prompt_tok) = match written.parsed_meta.as_ref() {
         Some(pm) => (
             tokenize_optional_fts(&pm.ai.ocr_text),
@@ -335,7 +341,7 @@ pub fn import_clipboard_bytes_with_mode(
         None
     };
     let managed_rel_occupied = if !write_to_folder_dir {
-        let ext = prep.analysis.meta.format.ext();
+        let ext = &prep.resolved_ext;
         let default_target = managed_path(root_path, &prep.hash, ext)?;
         let default_rel = rel_path_of(root_path, &default_target);
         conn.query_row(

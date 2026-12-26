@@ -92,7 +92,7 @@ private:
     void cancelAllInFlight();
     void clearAllData(bool clearRustSession);
     void releaseSceneGraphTextureAsync();
-    void evictLruIfNeeded(const QSet<uint64_t>& pinnedKeys);
+    bool evictLruIfNeeded(const QSet<uint64_t>& pinnedKeys);
 
     QString m_sourcePath;
     bool m_active = false;

@@ -296,7 +296,10 @@ static VECTOR_CACHE: LibraryIndexCache<VectorIndex> = LibraryIndexCache::new(MAX
 
 fn read_table_fingerprint(conn: &Connection) -> MiaoResult<(i64, i64)> {
     Ok(conn.query_row(
-        "SELECT COALESCE(MAX(updated_at), 0), COUNT(*) FROM asset_embeddings_v2",
+        "SELECT COALESCE(MAX(MAX(e.updated_at, a.updated_at)), 0), COUNT(*)
+         FROM asset_embeddings_v2 e
+         JOIN assets a ON a.id = e.asset_id
+         WHERE a.is_trashed = 0",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?)

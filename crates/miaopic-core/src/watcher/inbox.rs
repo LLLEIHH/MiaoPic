@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use notify::{Event, EventKind, RecursiveMode, Watcher as NotifyWatcher};
 use parking_lot::Mutex;
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
@@ -489,9 +490,22 @@ fn ingest_copy_or_move(
     let is_indexed = primary_root.mode == RootMode::Indexed;
     let is_move = rule.import_mode == "move";
 
+    const MAX_INBOX_FILE_BYTES: u64 = 512 * 1024 * 1024;
     for path in files {
         if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
             break;
+        }
+        match fs::metadata(path) {
+            Ok(md) if md.len() > MAX_INBOX_FILE_BYTES => {
+                report.errors.push(format!("{}: 文件大小超过 512 MiB 上限", path.display()));
+                continue;
+            }
+            Ok(md) if md.len() == 0 => continue,
+            Ok(_) => {}
+            Err(e) => {
+                report.errors.push(format!("{}: 读取元数据失败 ({e})", path.display()));
+                continue;
+            }
         }
         let bytes = match fs::read(path) {
             Ok(b) if !b.is_empty() => b,
@@ -678,19 +692,55 @@ fn post_process_ingested_assets(
 ) -> MiaoResult<()> {
     let ids = report.imported_asset_ids.clone();
 
-    // 1. 锁外读取待解析文件信息并解析 AI / C2PA 参数
+    // 1. 仅对入库阶段尚未落盘 asset_ai_metadata 的素材补做解析（避免 N+1 asset_detail 与二次磁盘读取）
     let mut parsed_metas = Vec::new();
-    if rule.auto_parse_ai {
-        let details = pool::with_ro(db_path, |db| {
-            let mut out = Vec::with_capacity(ids.len());
+    let mut already_parsed_ok = 0usize;
+    if rule.auto_parse_ai && !ids.is_empty() {
+        let missing = pool::with_ro(db_path, |db| {
+            let mut stmt = db.conn().prepare_cached(
+                "SELECT a.id, r.root_path, a.rel_path, a.ext, a.file_hash,
+                        m.asset_id IS NOT NULL,
+                        COALESCE(
+                            m.generator != '' OR m.positive_prompt != '' OR m.negative_prompt != ''
+                            OR m.base_model != '' OR m.scheduler != '' OR m.vae != ''
+                            OR m.extra_params_json != '' OR (m.loras_json != '' AND m.loras_json != '[]')
+                            OR m.raw_workflow_json != '' OR m.c2pa_json != '' OR m.ocr_text != ''
+                            OR (m.provenance_type != '' AND m.provenance_type != 'unknown'),
+                            0
+                        )
+                 FROM assets a
+                 JOIN library_roots r ON r.id = a.root_id
+                 LEFT JOIN asset_ai_metadata m ON m.asset_id = a.id
+                 WHERE a.id = ?1",
+            )?;
+            let mut todo: Vec<(String, String, String, String)> = Vec::new();
             for id in &ids {
-                if let Some(d) = asset_detail::asset_detail(db.conn(), id)? {
-                    out.push((d.id, d.abs_path, d.ext, d.file_hash));
+                if let Some((aid, rp, rel, ext, hash, has_row, meaningful)) = stmt
+                    .query_row([id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, bool>(5)?,
+                            r.get::<_, i64>(6)? != 0,
+                        ))
+                    })
+                    .optional()?
+                {
+                    if has_row {
+                        if meaningful {
+                            already_parsed_ok += 1;
+                        }
+                    } else {
+                        todo.push((aid, crate::db::util::join_root_rel(&rp, &rel), ext, hash));
+                    }
                 }
             }
-            Ok(out)
+            Ok(todo)
         })?;
-        for (id, abs_path, ext, hash) in details {
+        for (id, abs_path, ext, hash) in missing {
             if let Some(pm) = ingest_meta::inspect_file_metadata(&id, Path::new(&abs_path), &ext, &hash) {
                 parsed_metas.push(pm);
             }
@@ -707,7 +757,7 @@ fn post_process_ingested_assets(
             let _ = asset_detail::update_meta(db.conn_mut(), &ids, &patch);
         }
 
-        let mut parsed_ok = 0usize;
+        let mut parsed_ok = already_parsed_ok;
         for pm in &parsed_metas {
             if ingest_meta::persist_parsed_metadata(db.conn(), pm, true).is_ok()
                 && pm.ai.has_meaningful_data()

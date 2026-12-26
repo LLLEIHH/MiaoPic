@@ -285,7 +285,8 @@ pub fn format_from_ext(ext: &str) -> Option<ImageFormat> {
         "ai" => Some(ImageFormat::Ai),
         "eps" => Some(ImageFormat::Eps),
         "psd" | "psb" => Some(ImageFormat::PsdRgb8),
-        "sketch" | "fig" | "afdesign" | "afphoto" | "afpub" | "blend" | "c4d" | "kra" | "ora" => {
+        "sketch" | "fig" | "afdesign" | "afphoto" | "afpub" | "blend" | "c4d" | "kra" | "ora"
+        | "design" => {
             Some(ImageFormat::DesignContainer)
         }
         "exr" => Some(ImageFormat::Exr),
@@ -330,8 +331,11 @@ pub fn detect_format(path: &Path, head: &[u8]) -> MiaoResult<ImageFormat> {
             Some(if ext == "ai" { ImageFormat::Ai } else { ImageFormat::Eps })
         }
         DetectedByMagic::Blender | DetectedByMagic::Affinity => Some(ImageFormat::DesignContainer),
-        // 普通 .zip 文件不视为图像，仅当扩展名为受支持设计工程包时识别为 DesignContainer
-        DetectedByMagic::ZipContainer => super::container::is_design_container_ext(&ext).then_some(ImageFormat::DesignContainer),
+        // 普通 .zip 文件不视为图像，仅当扩展名为受支持设计工程包（或历史托管 .design 后缀）时识别为 DesignContainer
+        DetectedByMagic::ZipContainer => {
+            (super::container::is_design_container_ext(&ext) || ext == "design")
+                .then_some(ImageFormat::DesignContainer)
+        }
         DetectedByMagic::Exr => Some(ImageFormat::Exr),
         DetectedByMagic::RadianceHdr => Some(ImageFormat::RadianceHdr),
         DetectedByMagic::Avif => Some(ImageFormat::Avif),

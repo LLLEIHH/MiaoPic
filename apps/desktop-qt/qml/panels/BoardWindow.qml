@@ -29,6 +29,7 @@ Window {
     signal requestRelocateOffline()
 
     function prepareDockToMain(): void {
+        AppShellController.blurActiveTextInput()
         boardWin.dockingToMain = true
     }
 
@@ -99,6 +100,7 @@ Window {
 
     onClosing: {
         if (boardWin.dockingToMain) return
+        AppShellController.blurActiveTextInput()
         if (boardWin.geometryReady && boardWin.visibility === Window.Windowed) {
             AppShellController.saveBoardWindowGeometry(boardWin.x, boardWin.y, boardWin.width, boardWin.height)
         }

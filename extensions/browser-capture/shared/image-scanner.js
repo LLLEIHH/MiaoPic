@@ -361,6 +361,76 @@
     };
   }
 
+  function canvasDataUriFromImg(imgEl) {
+    try {
+      if (!imgEl || !imgEl.naturalWidth || !imgEl.naturalHeight || typeof document === "undefined") {
+        return null;
+      }
+      const canvas = document.createElement("canvas");
+      canvas.width = imgEl.naturalWidth;
+      canvas.height = imgEl.naturalHeight;
+      const ctx2d = canvas.getContext("2d");
+      if (!ctx2d) return null;
+      ctx2d.drawImage(imgEl, 0, 0);
+      const uri = canvas.toDataURL("image/png");
+      return typeof uri === "string" && uri.startsWith("data:image/") ? uri : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function resolveBlobUrlToDataUri(blobUrl, maxBytes = 32 * 1024 * 1024, imgHint = null) {
+    if (!blobUrl || !String(blobUrl).startsWith("blob:")) return null;
+    try {
+      if (typeof fetch === "function") {
+        const resp = await fetch(blobUrl);
+        if (resp && resp.ok) {
+          const blob = await resp.blob();
+          if (blob && blob.size > 0 && blob.size <= maxBytes) {
+            if (typeof FileReader === "function") {
+              const fromReader = await new Promise((resolve) => {
+                const reader = new FileReader();
+                reader.onload = () =>
+                  resolve(typeof reader.result === "string" ? reader.result : null);
+                reader.onerror = () => resolve(null);
+                reader.readAsDataURL(blob);
+              });
+              if (fromReader && fromReader.startsWith("data:")) return fromReader;
+            } else if (typeof blob.arrayBuffer === "function" && typeof Buffer !== "undefined") {
+              const ab = await blob.arrayBuffer();
+              const mime = blob.type && blob.type.startsWith("image/") ? blob.type : "image/png";
+              return `data:${mime};base64,${Buffer.from(ab).toString("base64")}`;
+            }
+          }
+        }
+      }
+    } catch {}
+
+    let targetImg = imgHint;
+    if (!targetImg && typeof document !== "undefined" && document.querySelectorAll) {
+      const imgs = document.querySelectorAll("img");
+      for (const el of imgs) {
+        if (el.currentSrc === blobUrl || el.src === blobUrl) {
+          targetImg = el;
+          break;
+        }
+      }
+    }
+    return canvasDataUriFromImg(targetImg);
+  }
+
+  async function hydrateBlobPayload(payload, imgHint = null) {
+    if (!payload || payload.imageBase64 || !payload.imageUrl) return payload;
+    if (!String(payload.imageUrl).startsWith("blob:")) return payload;
+    const dataUri = await resolveBlobUrlToDataUri(payload.imageUrl, 32 * 1024 * 1024, imgHint);
+    if (!dataUri) return payload;
+    return Object.assign({}, payload, {
+      imageBase64: dataUri,
+      imageUrl: null,
+      fallbackUrl: "",
+    });
+  }
+
   const exported = {
     resolveAbsoluteUrl,
     parseBestSrcset,
@@ -368,6 +438,8 @@
     normalizeDedupKey,
     scanPageImages,
     extractSingleImagePayload,
+    resolveBlobUrlToDataUri,
+    hydrateBlobPayload,
   };
 
   root.__MIAOPIC_SCANNER__ = exported;

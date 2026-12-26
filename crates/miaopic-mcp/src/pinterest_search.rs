@@ -133,6 +133,7 @@ struct SavePinRequestPayload {
 pub struct PinterestSearchServerHandle {
     addr: SocketAddr,
     stop_flag: Arc<AtomicBool>,
+    active_conns: Arc<AtomicUsize>,
     worker: Mutex<Option<JoinHandle<()>>>,
     sessions: Arc<RwLock<VecDeque<PinterestSearchSession>>>,
 }
@@ -161,6 +162,7 @@ impl PinterestSearchServerHandle {
         let sessions_bg = Arc::clone(&sessions);
         let endpoint_arc = Arc::new(api_endpoint);
         let active_conns = Arc::new(AtomicUsize::new(0));
+        let active_conns_handle = Arc::clone(&active_conns);
 
         let worker = thread::Builder::new()
             .name("miaopic-pinterest-http".into())
@@ -197,7 +199,13 @@ impl PinterestSearchServerHandle {
             })
             .map_err(|e| MiaoError::IoPermission(format!("启动 Pinterest 搜索服务线程失败: {e}")))?;
 
-        Ok(Self { addr, stop_flag, worker: Mutex::new(Some(worker)), sessions })
+        Ok(Self {
+            addr,
+            stop_flag,
+            active_conns: active_conns_handle,
+            worker: Mutex::new(Some(worker)),
+            sessions,
+        })
     }
 
     pub fn port(&self) -> u16 {
@@ -283,6 +291,10 @@ impl PinterestSearchServerHandle {
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(120));
         if let Some(h) = self.worker.lock().take() {
             let _ = h.join();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while self.active_conns.load(Ordering::Acquire) > 0 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
         }
         self.sessions.write().clear();
     }

@@ -11,7 +11,7 @@
     computeFloatingPanelPosition,
   } = root.__MIAOPIC_WEBEXT__;
   const themeApi = root.__MIAOPIC_THEME__ || null;
-  const { extractSingleImagePayload } = root.__MIAOPIC_SCANNER__;
+  const { extractSingleImagePayload, hydrateBlobPayload } = root.__MIAOPIC_SCANNER__;
   const { createFolderTreeUI, injectStyle } = root.__MIAOPIC_FOLDER_TREE_UI__;
   const { showToast } = root.__MIAOPIC_TOAST__;
 
@@ -480,7 +480,10 @@
     const targetName = folderObj ? `「${folderObj.name}」` : "「未分类」";
     subHintEl.textContent = `正在存入 ${targetName}...`;
     try {
-      const payloadToSend = Object.assign({}, currentPayload, {
+      const hydrated = hydrateBlobPayload
+        ? await hydrateBlobPayload(currentPayload)
+        : currentPayload;
+      const payloadToSend = Object.assign({}, hydrated, {
         targetFolderId: folderId || null,
         targetFolderIds: folderId ? [folderId] : [],
       });
@@ -690,11 +693,15 @@
       e.preventDefault();
       e.stopPropagation();
       if (!hoveredImg) return;
-      const payload = extractSingleImagePayload(hoveredImg);
-      if (!payload) return;
+      const targetImg = hoveredImg;
+      const rawPayload = extractSingleImagePayload(targetImg);
+      if (!rawPayload) return;
       clearBadgeTimers();
       btn.textContent = "采集中...";
       try {
+        const payload = hydrateBlobPayload
+          ? await hydrateBlobPayload(rawPayload, targetImg)
+          : rawPayload;
         const res = await api.sendMessage({ type: "MIAOPIC_CAPTURE_IMAGE", payload });
         if (res && res.ok) {
           btn.textContent = res.duplicate ? "库中已存在" : "已存入 ✓";

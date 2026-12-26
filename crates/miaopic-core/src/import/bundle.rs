@@ -243,10 +243,15 @@ pub(crate) fn normalize_dims(w: i64, h: i64) -> (f64, i64, i64) {
     if w <= 0 || h <= 0 { (1.0, 0, 0) } else { (w as f64 / h as f64, w, h) }
 }
 
-/// 根据解码识别格式与原文件扩展名计算入库扩展名（相机 RAW 保留原具体后缀如 cr2/nef/arw）。
+/// 根据解码识别格式与原文件扩展名计算入库扩展名（相机 RAW、设计工程容器及 PSB 保留原具体后缀）。
 pub(crate) fn stored_ext(format: ImageFormat, orig_ext: &str) -> String {
-    if format.is_camera_raw() && !orig_ext.is_empty() {
-        orig_ext.to_ascii_lowercase()
+    let clean = orig_ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    if !clean.is_empty()
+        && (format.is_camera_raw()
+            || matches!(format, ImageFormat::DesignContainer)
+            || (matches!(format, ImageFormat::PsdRgb8) && clean == "psb"))
+    {
+        clean
     } else {
         format.ext().to_ascii_lowercase()
     }

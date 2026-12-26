@@ -1,9 +1,12 @@
 #pragma once
 
+#include <QMetaObject>
+#include <QPointer>
 #include <QRectF>
 #include <QSGGeometry>
 #include <QSGGeometryNode>
 #include <QSGTexture>
+#include <QSGTextureProvider>
 
 #include "rendering/SGMaterialBase.h"
 
@@ -78,6 +81,41 @@ public:
         setMaterial(&m_material);
     }
 
+    ~SGRoundedThumbQuadNode() override { bindLutProvider(nullptr, false); }
+
+    void bindLutProvider(QSGTextureProvider* tp, bool lutEnabled) {
+        m_wantLut = lutEnabled;
+        if (m_lutProvider.data() == tp) return;
+        QObject::disconnect(m_lutChangedConn);
+        QObject::disconnect(m_lutDestroyedConn);
+        m_lutProvider = tp;
+        if (tp != nullptr) {
+            m_lutChangedConn = QObject::connect(
+                tp, &QSGTextureProvider::textureChanged, tp,
+                [this]() {
+                    QSGTexture* next = m_lutProvider ? m_lutProvider->texture() : nullptr;
+                    if (m_material.lutTexture() != next ||
+                        m_material.lutEnabled() != (m_wantLut && next != nullptr)) {
+                        m_material.setLutTexture(next);
+                        m_material.setLutEnabled(m_wantLut && next != nullptr);
+                        markDirty(QSGNode::DirtyMaterial);
+                    }
+                },
+                Qt::DirectConnection);
+            m_lutDestroyedConn = QObject::connect(
+                tp, &QObject::destroyed, tp,
+                [this]() {
+                    m_lutProvider.clear();
+                    if (m_material.lutTexture() != nullptr || m_material.lutEnabled()) {
+                        m_material.setLutTexture(nullptr);
+                        m_material.setLutEnabled(false);
+                        markDirty(QSGNode::DirtyMaterial);
+                    }
+                },
+                Qt::DirectConnection);
+        }
+    }
+
     void setQuadRect(const QRectF& rect) {
         if (m_hasRect && m_rect == rect) return;
         m_rect = rect;
@@ -119,8 +157,12 @@ public:
 private:
     QSGGeometry m_geometry;
     SGRoundedThumbMaterial m_material;
+    QPointer<QSGTextureProvider> m_lutProvider;
+    QMetaObject::Connection m_lutChangedConn;
+    QMetaObject::Connection m_lutDestroyedConn;
     QRectF m_rect;
     bool m_hasRect = false;
+    bool m_wantLut = false;
 };
 
 }  // namespace miaopic

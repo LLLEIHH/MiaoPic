@@ -434,6 +434,7 @@ private:
     uint64_t m_imageSearchSeq = 0;
     uint64_t m_suggestedTagsSeq = 0;
     uint64_t m_cullingScanSeq = 0;
+    uint64_t m_localAiStatusSeq = 0;
 
     bool m_chatSidebarOpen = false;
     QVariantList m_chatSessions;

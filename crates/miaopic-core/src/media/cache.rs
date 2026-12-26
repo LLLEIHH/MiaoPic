@@ -94,12 +94,19 @@ pub struct CacheStore {
     evict_state: Arc<PreviewEvictState>,
 }
 
+fn shared_preview_evict_state(root: &Path) -> Arc<PreviewEvictState> {
+    static STATES: OnceLock<Mutex<std::collections::HashMap<String, Arc<PreviewEvictState>>>> =
+        OnceLock::new();
+    let key = crate::db::util::normalize_path_key(root);
+    let map = STATES.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    Arc::clone(map.lock().entry(key).or_default())
+}
+
 impl CacheStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self {
-            root: root.into(),
-            evict_state: Arc::new(PreviewEvictState::default()),
-        }
+        let root = root.into();
+        let evict_state = shared_preview_evict_state(&root);
+        Self { root, evict_state }
     }
 
     pub fn root(&self) -> &Path {

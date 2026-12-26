@@ -118,6 +118,18 @@ fn merge_omni_queries(explicit_omni: &str, llm_omni: &str) -> String {
     }
 }
 
+fn can_invoke_llm_translator(
+    provider: &crate::config::AiProviderConfig,
+    api_key: Option<&str>,
+) -> bool {
+    if api_key.is_some_and(|k| !k.trim().is_empty()) {
+        return true;
+    }
+    crate::http::parse_url(&provider.base_url).is_ok_and(|u| {
+        matches!(u.host.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "::1")
+    })
+}
+
 /// 将自然语言查询翻译为 Omni-Bar 指令 + 语义关键词，并执行混合检索。
 pub fn run_nl_search(
     store: &AiConfigStore,
@@ -141,7 +153,10 @@ pub fn run_nl_search(
     }
 
     let (valid_omni, eff_sem, base_explanation) = if !visual_text.is_empty() {
-        if let Ok((provider, api_key, model, _edge)) = resolve_slot(store, "llm") {
+        if let Some((provider, api_key, model, _edge)) = resolve_slot(store, "llm")
+            .ok()
+            .filter(|(p, k, _, _)| can_invoke_llm_translator(p, k.as_deref()))
+        {
             let top_tags: Vec<String> = pool::with_ro(db_path, |db| {
                 let mut t = tags::list_tags(db.conn())?;
                 t.sort_by_key(|b| std::cmp::Reverse(b.asset_count));
@@ -257,7 +272,8 @@ pub fn run_nl_search(
 
 #[cfg(test)]
 mod tests {
-    use super::split_explicit_omni_and_visual;
+    use super::{can_invoke_llm_translator, split_explicit_omni_and_visual};
+    use crate::config::{AiProtocol, AiProviderConfig};
 
     #[test]
     fn splits_prefix_inline_scope_and_fullwidth_queries() {
@@ -285,5 +301,28 @@ mod tests {
             split_explicit_omni_and_visual("./ ? \"red dress\" F=JPG"),
             ("./ F=JPG".to_string(), "red dress".to_string())
         );
+    }
+
+    #[test]
+    fn skips_remote_llm_translator_when_api_key_is_missing() {
+        let remote = AiProviderConfig {
+            id: "openai-compatible".into(),
+            name: "OpenAI".into(),
+            protocol: AiProtocol::OpenaiCompatible,
+            base_url: "https://api.openai.com/v1".into(),
+            default_model: "gpt-5.6-luna".into(),
+            models: vec![],
+            enabled: true,
+            has_api_key: false,
+        };
+        assert!(!can_invoke_llm_translator(&remote, None));
+        assert!(!can_invoke_llm_translator(&remote, Some("   ")));
+        assert!(can_invoke_llm_translator(&remote, Some("sk-live-123")));
+
+        let local_ollama = AiProviderConfig {
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            ..remote
+        };
+        assert!(can_invoke_llm_translator(&local_ollama, None));
     }
 }

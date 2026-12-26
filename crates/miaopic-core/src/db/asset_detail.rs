@@ -318,6 +318,74 @@ fn apply_tags(
     Ok(added)
 }
 
+/// 分片批量加载轻量审计快照 `{ rating, note, sourceUrl, tags }`（避免批量打标时触发 2*N 次重型 `asset_detail`）。
+pub(crate) fn load_meta_audit_snapshots(
+    conn: &Connection,
+    asset_ids: &[String],
+) -> MiaoResult<std::collections::HashMap<String, serde_json::Value>> {
+    use std::collections::HashMap;
+    if asset_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut base: HashMap<String, (i64, String, String, Vec<String>)> =
+        HashMap::with_capacity(asset_ids.len());
+    for chunk in asset_ids.chunks(SQL_IN_CHUNK) {
+        let ph = in_placeholders(1, chunk.len());
+        let params_ref: Vec<&dyn rusqlite::ToSql> =
+            chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT a.id, a.rating, a.note, a.source_url
+             FROM assets a
+             JOIN library_roots r ON r.id = a.root_id
+             WHERE a.id IN ({ph})"
+        ))?;
+        let rows = stmt.query_map(params_ref.as_slice(), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, rating, note, source_url) = row?;
+            base.insert(id, (rating, note, source_url, Vec::new()));
+        }
+
+        let mut tag_stmt = conn.prepare(&format!(
+            "SELECT at.asset_id, t.name
+             FROM asset_tags at
+             JOIN tags t ON t.id = at.tag_id
+             WHERE at.asset_id IN ({ph})
+             ORDER BY t.name ASC"
+        ))?;
+        let tag_rows = tag_stmt.query_map(params_ref.as_slice(), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for tr in tag_rows {
+            let (aid, tname) = tr?;
+            if let Some(entry) = base.get_mut(&aid) {
+                entry.3.push(tname);
+            }
+        }
+    }
+
+    Ok(base
+        .into_iter()
+        .map(|(id, (rating, note, source_url, tags))| {
+            (
+                id,
+                serde_json::json!({
+                    "rating": rating,
+                    "note": note,
+                    "sourceUrl": source_url,
+                    "tags": tags,
+                }),
+            )
+        })
+        .collect())
+}
+
 #[cfg(test)]
 #[path = "asset_detail_tests.rs"]
 mod tests;

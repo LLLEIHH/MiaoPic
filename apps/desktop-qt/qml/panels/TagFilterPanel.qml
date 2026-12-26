@@ -13,10 +13,22 @@ ColumnLayout {
     signal requestRenameTag(string tagId, string currentName)
 
     property bool showZeroCount: false
+    property int renderLimit: 120
     property string ctxTagId: ""
     property string ctxTagName: ""
 
-    function filteredTags(): var {
+    onShowZeroCountChanged: tagPanel.renderLimit = 120
+
+    readonly property var activeTagMap: {
+        const m = ({})
+        const ids = LibraryController.activeTagIds
+        for (let i = 0; i < ids.length; ++i) {
+            m[String(ids[i])] = true
+        }
+        return m
+    }
+
+    readonly property var matchingTags: {
         const all = LibraryController.tags
         const out = []
         for (let i = 0; i < all.length; ++i) {
@@ -26,8 +38,10 @@ ColumnLayout {
         return out
     }
 
+    readonly property int remainingTagCount: Math.max(0, tagPanel.matchingTags.length - tagPanel.renderLimit)
+
     function isTagActive(tagId: string): bool {
-        return LibraryController.activeTagIds.indexOf(tagId) >= 0
+        return Boolean(tagPanel.activeTagMap[tagId])
     }
 
     Layout.fillWidth: true
@@ -96,14 +110,14 @@ ColumnLayout {
     }
 
     Flow {
-        visible: !tagPanel.collapsed && tagPanel.filteredTags().length > 0
+        visible: !tagPanel.collapsed && tagPanel.matchingTags.length > 0
         Layout.fillWidth: true
         Layout.leftMargin: 4
         Layout.rightMargin: 4
         spacing: 5
 
         Repeater {
-            model: tagPanel.collapsed ? [] : tagPanel.filteredTags()
+            model: tagPanel.collapsed ? [] : tagPanel.matchingTags.slice(0, tagPanel.renderLimit)
             delegate: Rectangle {
                 id: chip
                 required property var modelData
@@ -163,6 +177,34 @@ ColumnLayout {
                     visible: chipHover.hovered && !LibraryController.readOnly
                     text: chip.modelData.name + "（右键可重命名或删除）"
                 }
+            }
+        }
+
+        Rectangle {
+            visible: !tagPanel.collapsed && tagPanel.remainingTagCount > 0
+            width: moreLbl.implicitWidth + 16
+            height: 24
+            radius: 12
+            color: moreMouse.containsMouse ? Theme.bgHover : Theme.bgChip
+            border.width: 1
+            border.color: Theme.borderSubtle
+
+            MText {
+                id: moreLbl
+                anchors.centerIn: parent
+                text: "+" + tagPanel.remainingTagCount + " 更多"
+                color: Theme.textSecondary
+                fontSize: Theme.fontSize2xs
+                fontFamily: Theme.fontMono
+                tabularNums: true
+            }
+
+            MouseArea {
+                id: moreMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: tagPanel.renderLimit += 200
             }
         }
     }

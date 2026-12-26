@@ -108,6 +108,28 @@ impl Router {
         let fmt = format::detect_format(source, &bytes[..bytes.len().min(format::MAGIC_PROBE_LEN)])?;
         Ok((fmt, decode::decode(fmt, bytes)?))
     }
+
+    /// 按目标最大长边降采样解码并应用嵌入 ICC -> sRGB（供本地推理 Worker 避免 50MP 原图全尺寸解码）。
+    pub fn decode_bytes_for_target(
+        source: &Path,
+        bytes: &[u8],
+        max_edge: u32,
+    ) -> MiaoResult<(ImageFormat, DecodedImage)> {
+        if bytes.is_empty() {
+            return Err(MiaoError::DecodeFailed("源文件为空".into()));
+        }
+        let fmt = format::detect_format(source, &bytes[..bytes.len().min(format::MAGIC_PROBE_LEN)])?;
+        let hint = (max_edge > 0).then_some(max_edge);
+        let (mut decoded, _, _, icc_opt) =
+            decode::decode_raw_with_icc(fmt, bytes, super::thumb_policy::ThumbTier::Quality, hint)?;
+        if max_edge > 0 && decoded.width.max(decoded.height) > max_edge {
+            decoded = resize::fit_and_resize(decoded, max_edge)?;
+        }
+        if let Some(icc_bytes) = icc_opt {
+            decode::apply_rgb_icc_to_srgb_rgba8(&mut decoded.rgba, &icc_bytes);
+        }
+        Ok((fmt, decoded))
+    }
 }
 
 pub(crate) fn color_meta(

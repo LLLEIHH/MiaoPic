@@ -308,11 +308,13 @@ pub fn handle_web_capture(state: &McpRuntimeState, payload: WebCapturePayload) -
     if snap.read_only {
         return Err(MiaoError::InvalidArgs("只读素材库禁止浏览器扩展写入".into()));
     }
-    let Some(db_path) = snap.db_path else {
+    let Some(db_path) = snap.db_path.clone() else {
         return Err(MiaoError::InvalidArgs("桌面端当前未打开任何素材库".into()));
     };
+    let write_guard = state.make_write_guard(&snap);
 
     let bytes = resolve_image_bytes(&payload)?;
+    write_guard(None)?;
     let file_name = payload
         .file_name
         .as_deref()
@@ -347,6 +349,7 @@ pub fn handle_web_capture(state: &McpRuntimeState, payload: WebCapturePayload) -
 
     let (outcome, parsed_full) = if let Some((dup_id, _dup_abs, dup_hash)) = precheck.existing_dup {
         if !folder_ids.is_empty() {
+            write_guard(None)?;
             pool::with_rw(&db_path, |db| {
                 for fid in &folder_ids {
                     attach_existing_asset_to_folder(db.conn(), &dup_id, fid, prep.now_ms)?;
@@ -373,6 +376,7 @@ pub fn handle_web_capture(state: &McpRuntimeState, payload: WebCapturePayload) -
         )
     } else {
         // Stage 3（完全零 DB 锁）：落盘原图文件并预解析嵌入 EXIF/AI 元数据与 FTS 分词
+        write_guard(None)?;
         let asset_id = miaopic_core::db::ids::new_id();
         let written = write_clipboard_file_to_disk(
             &root_path,
@@ -382,6 +386,13 @@ pub fn handle_web_capture(state: &McpRuntimeState, payload: WebCapturePayload) -
             &prep,
             &bytes,
         )?;
+
+        if let Err(e) = write_guard(None) {
+            if let Some(ref p) = written.cleanup_path {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(e);
+        }
 
         // Stage 4（极短 RW 事务）：仅写元数据行；若提交失败则回滚清理新建磁盘文件
         let commit_res = pool::with_rw(&db_path, |db| {
@@ -411,10 +422,13 @@ pub fn handle_web_capture(state: &McpRuntimeState, payload: WebCapturePayload) -
             }
         };
         let parsed = if out.duplicate {
+            if let Some(ref p) = written.cleanup_path {
+                let _ = std::fs::remove_file(p);
+            }
             ingest_meta::inspect_bytes_metadata(
                 &out.asset_id,
                 &bytes,
-                prep.analysis.meta.format.ext(),
+                &prep.resolved_ext,
                 &prep.hash,
             )
         } else {
@@ -492,6 +506,7 @@ pub fn handle_web_capture(state: &McpRuntimeState, payload: WebCapturePayload) -
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
+    write_guard(None)?;
     let (applied_tags, queued_suggested) = pool::with_rw(&db_path, |db| {
         // 浏览器扩展用户手选/规则标签尊重词表规范（别名自动归一；若开启受控词表且不认识则入建议池）
         let mut add_tags = Vec::new();

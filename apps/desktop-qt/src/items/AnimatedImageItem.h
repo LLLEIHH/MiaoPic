@@ -74,6 +74,7 @@ signals:
     void frameChanged();
 
 protected:
+    void itemChange(ItemChange change, const ItemChangeData& value) override;
     QSGNode* updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* data) override;
     void releaseResources() override;
 
@@ -84,6 +85,8 @@ private:
         ~SharedStream();
     };
 
+    void bindWindowVisibility(QQuickWindow* win);
+    [[nodiscard]] bool isWindowActivelyShown() const noexcept;
     void startProbeAndOpen();
     void requestNextFrame(bool immediateDisplay);
     void onFrameTimer();
@@ -113,6 +116,8 @@ private:
     int m_prefetchedDelayMs = 100;
     bool m_decodeInFlight = false;
     QTimer m_frameTimer;
+    QMetaObject::Connection m_winVisibleConn;
+    QMetaObject::Connection m_winVisibilityConn;
     std::weak_ptr<ReusableAnimRhiTexture> m_liveRhiTex;
 };
 

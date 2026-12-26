@@ -257,7 +257,22 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
     await api.storageSet({ recentFolderIds: recent });
   }
 
-  async function captureImage(payload) {
+  async function resolveTabBlobAsDataUri(blobUrl, originTabId) {
+    if (!blobUrl || !String(blobUrl).startsWith("blob:")) return null;
+    if (originTabId === undefined || originTabId === null) return null;
+    try {
+      const reply = await sendToTabSafe(originTabId, {
+        type: "MIAOPIC_RESOLVE_BLOB_URL",
+        blobUrl,
+      });
+      if (reply && reply.ok && typeof reply.dataUri === "string" && reply.dataUri.startsWith("data:")) {
+        return reply.dataUri;
+      }
+    } catch {}
+    return null;
+  }
+
+  async function captureImage(payload, originTabId = null) {
     const { cfg, base, token } = await loadConfig();
     if (!token) {
       return { ok: false, error: "尚未配置采集密钥，请点击扩展图标粘贴 MiaoPic 配对码" };
@@ -266,9 +281,20 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
     let imageBase64 = payload.imageBase64 || null;
     let resolvedUrl = payload.imageUrl || null;
     if (!imageBase64 && payload.imageUrl) {
-      imageBase64 = await fetchImageAsBase64(payload.imageUrl, payload.sourceUrl);
+      if (String(payload.imageUrl).startsWith("blob:")) {
+        imageBase64 = await resolveTabBlobAsDataUri(payload.imageUrl, originTabId);
+        if (!imageBase64 && !payload.fallbackUrl) {
+          return { ok: false, error: "无法在页面上下文中读取 blob: 临时图片，请尝试使用区域截图采集" };
+        }
+      } else {
+        imageBase64 = await fetchImageAsBase64(payload.imageUrl, payload.sourceUrl);
+      }
       if (!imageBase64 && payload.fallbackUrl) {
-        imageBase64 = await fetchImageAsBase64(payload.fallbackUrl, payload.sourceUrl);
+        if (String(payload.fallbackUrl).startsWith("blob:")) {
+          imageBase64 = await resolveTabBlobAsDataUri(payload.fallbackUrl, originTabId);
+        } else {
+          imageBase64 = await fetchImageAsBase64(payload.fallbackUrl, payload.sourceUrl);
+        }
         if (!imageBase64) resolvedUrl = payload.fallbackUrl;
       }
     }
@@ -467,19 +493,22 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
 
     async function captureOne(item, quiet) {
       try {
-        const res = await captureImage({
-          imageBase64: item.imageBase64 || null,
-          imageUrl: item.imageUrl || item.url || null,
-          fallbackUrl: item.fallbackUrl || "",
-          fileName: item.fileName || guessFileName(item.imageUrl || item.url, "batch", item.format),
-          sourceUrl: item.sourceUrl || "",
-          note: item.note || "",
-          aiMetadata: item.aiMetadata || null,
-          targetFolderIds: Array.isArray(targetFolderIds) ? targetFolderIds : [],
-          tags: Array.isArray(tags) ? tags : undefined,
-          quiet,
-          skipRecentRecord: true,
-        });
+        const res = await captureImage(
+          {
+            imageBase64: item.imageBase64 || null,
+            imageUrl: item.imageUrl || item.url || null,
+            fallbackUrl: item.fallbackUrl || "",
+            fileName: item.fileName || guessFileName(item.imageUrl || item.url, "batch", item.format),
+            sourceUrl: item.sourceUrl || "",
+            note: item.note || "",
+            aiMetadata: item.aiMetadata || null,
+            targetFolderIds: Array.isArray(targetFolderIds) ? targetFolderIds : [],
+            tags: Array.isArray(tags) ? tags : undefined,
+            quiet,
+            skipRecentRecord: true,
+          },
+          tabId
+        );
         if (res && res.ok) {
           if (res.duplicate) duplicates++;
           else saved++;
@@ -646,13 +675,17 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
       }
 
       if (info.menuItemId === "miaopic-capture-image-direct") {
-        const res = await captureImage({
-          imageUrl: info.srcUrl,
-          fileName: guessFileName(info.srcUrl, (ctx.aiMetadata && ctx.aiMetadata.generator) || "web_capture"),
-          sourceUrl: ctx.sourceUrl || info.pageUrl || "",
-          note: ctx.note || "",
-          aiMetadata: ctx.aiMetadata || null,
-        });
+        const originTabId = tab && tab.id !== undefined ? tab.id : null;
+        const res = await captureImage(
+          {
+            imageUrl: info.srcUrl,
+            fileName: guessFileName(info.srcUrl, (ctx.aiMetadata && ctx.aiMetadata.generator) || "web_capture"),
+            sourceUrl: ctx.sourceUrl || info.pageUrl || "",
+            note: ctx.note || "",
+            aiMetadata: ctx.aiMetadata || null,
+          },
+          originTabId
+        );
         flashBadge(Boolean(res && res.ok));
         if (tab && tab.id !== undefined) {
           if (res && res.ok) {
@@ -700,7 +733,8 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
         return true;
       }
       if (msg.type === "MIAOPIC_CAPTURE_IMAGE") {
-        captureImage(msg.payload || {}).then(sendResponse);
+        const tabId = sender && sender.tab ? sender.tab.id : null;
+        captureImage(msg.payload || {}, tabId).then(sendResponse);
         return true;
       }
       if (msg.type === "MIAOPIC_ACTION_REGION") {

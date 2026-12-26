@@ -107,6 +107,7 @@ void LibraryController::shutdown(bool silent) {
     const bool wasLoadingMore = m_loadingMoreAssets;
     m_loadingMoreAssets = false;
     m_metaPending = false;
+    const bool hadTags = !m_tags.isEmpty();
     m_tags.clear();
     m_smartFolders.clear();
     m_boards.clear();
@@ -137,6 +138,7 @@ void LibraryController::shutdown(bool silent) {
     emit watcherStateChanged();
     if (hadSubfolders) emit subfoldersChanged();
     emit recentFoldersChanged();
+    if (hadTags) emit tagsChanged();
     emit snapshotChanged();
     if (wasLoadingMore) emit loadingMoreChanged();
     emit layoutUpdated();
@@ -994,6 +996,7 @@ void LibraryController::applyParsedSnapshot(std::shared_ptr<ParsedSnapshotData> 
     const QString prevName = m_libraryName;
     const QString prevMode = m_libraryMode;
     const QString prevKind = m_libraryKind;
+    bool tagsUpdated = false;
 
     if (metaIncluded) {
         m_metaLoaded = true;
@@ -1007,7 +1010,10 @@ void LibraryController::applyParsedSnapshot(std::shared_ptr<ParsedSnapshotData> 
         m_countTrashed = parsed->countTrashed;
         m_folderModel.setTreeFromJson(parsed->folderTreeArr);
         m_folderNameById = std::move(parsed->folderNameById);
-        m_tags = std::move(parsed->tags);
+        if (m_tags != parsed->tags) {
+            m_tags = std::move(parsed->tags);
+            tagsUpdated = true;
+        }
     }
 
     const bool subsChanged = (parsed->subfolders != m_currentSubfolders);
@@ -1065,6 +1071,7 @@ void LibraryController::applyParsedSnapshot(std::shared_ptr<ParsedSnapshotData> 
         emit libraryStateChanged();
     }
     if (metaIncluded) emit recentFoldersChanged();
+    if (tagsUpdated) emit tagsChanged();
     emit snapshotChanged();
 
     if (!m_pendingLocateAssetId.isEmpty()) {

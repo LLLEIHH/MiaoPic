@@ -4,7 +4,7 @@
   root.__MIAOPIC_MAIN_INIT__ = true;
 
   const { api } = root.__MIAOPIC_WEBEXT__;
-  const { scanPageImages } = root.__MIAOPIC_SCANNER__;
+  const { scanPageImages, resolveBlobUrlToDataUri } = root.__MIAOPIC_SCANNER__;
   const { showToast, updateProgress } = root.__MIAOPIC_TOAST__;
   const dragCapture = root.__MIAOPIC_DRAG_CAPTURE__;
   const screenshotOverlay = root.__MIAOPIC_SCREENSHOT_OVERLAY__;
@@ -62,6 +62,14 @@
       dragCapture.openFolderPickerForImage(msg.payload, "选择文件夹存入 MiaoPic");
       sendResponse({ ok: true });
       return false;
+    }
+
+    if (msg.type === "MIAOPIC_RESOLVE_BLOB_URL") {
+      Promise.resolve(resolveBlobUrlToDataUri(msg.blobUrl)).then(
+        (dataUri) => sendResponse({ ok: Boolean(dataUri), dataUri: dataUri || null }),
+        () => sendResponse({ ok: false, dataUri: null })
+      );
+      return true;
     }
 
     if (msg.type === "MIAOPIC_EXTRACT_FOR_URL") {

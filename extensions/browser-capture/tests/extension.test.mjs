@@ -502,3 +502,86 @@ test("dist packaging produces chromium and firefox folders and zip archives", ()
   assert.ok(fs.statSync(path.join(dist, "miaopic-browser-capture-chromium.zip")).size > 10000);
   assert.ok(fs.statSync(path.join(dist, "miaopic-browser-capture-firefox.zip")).size > 10000);
 });
+
+test("hydrateBlobPayload resolves blob: URLs to data URI in content script context", async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    const pngBytes = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]);
+    globalThis.fetch = async (url) => {
+      assert.equal(url, "blob:https://www.midjourney.com/1234-5678");
+      return {
+        ok: true,
+        blob: async () => ({
+          size: pngBytes.byteLength,
+          type: "image/png",
+          arrayBuffer: async () => pngBytes.buffer,
+        }),
+      };
+    };
+
+    const hydrated = await scanner.hydrateBlobPayload({
+      imageBase64: null,
+      imageUrl: "blob:https://www.midjourney.com/1234-5678",
+      fallbackUrl: "blob:https://www.midjourney.com/fallback",
+      fileName: "mj.png",
+    });
+    assert.equal(hydrated.imageUrl, null);
+    assert.equal(hydrated.fallbackUrl, "");
+    assert.ok(
+      typeof hydrated.imageBase64 === "string" &&
+        hydrated.imageBase64.startsWith("data:image/png;base64,"),
+      `unexpected imageBase64: ${hydrated.imageBase64}`
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("AI site adapters scope prompts to local cards and do not pollute unscoped feed images", () => {
+  const vm = require("node:vm");
+  const sandbox = {
+    window: {
+      __MIAOPIC_ADAPTERS__: [],
+      location: { href: "https://www.midjourney.com/explore", hostname: "www.midjourney.com" },
+    },
+    document: { title: "Midjourney Explore" },
+  };
+  for (const rel of ["adapters/midjourney.js", "adapters/jimeng.js", "adapters/keling.js"]) {
+    const code = fs.readFileSync(path.join(EXT_ROOT, rel), "utf8");
+    vm.runInNewContext(code, sandbox);
+  }
+  const mj = sandbox.window.__MIAOPIC_ADAPTERS__.find((a) => a.id === "midjourney");
+  assert.ok(mj);
+
+  // 1) 未命中局部卡片（如瀑布流外层/头像，无 alt）：不得抓取 <main> 首个节点污染为 ai_generated
+  const avatarImg = {
+    closest: () => null,
+    getAttribute: () => "",
+  };
+  const avatarCtx = mj.extract(avatarImg);
+  assert.equal(avatarCtx.aiMetadata, null);
+
+  // 2) 命中包含 50 张图的巨型外层列表容器：isScopedCard 为 false，禁止跨卡拾取他人 Prompt
+  const feedImg = {
+    closest: () => ({
+      querySelectorAll: () => new Array(50),
+      querySelector: () => ({ textContent: "someone else prompt --v 6.1 --seed 42" }),
+    }),
+    getAttribute: () => "",
+  };
+  assert.equal(mj.extract(feedImg).aiMetadata, null);
+
+  // 3) 命中单图详情弹窗/独立卡片：准确提取 Prompt、版本与 Seed
+  const cardImg = {
+    closest: () => ({
+      querySelectorAll: () => [{}],
+      querySelector: () => ({ textContent: "architectural concrete studio --v 7 --seed 98765" }),
+    }),
+    getAttribute: () => "",
+  };
+  const cardCtx = mj.extract(cardImg);
+  assert.ok(cardCtx.aiMetadata);
+  assert.equal(cardCtx.aiMetadata.generator, "midjourney");
+  assert.equal(cardCtx.aiMetadata.baseModel, "v 7");
+  assert.equal(cardCtx.aiMetadata.seed, "98765");
+});

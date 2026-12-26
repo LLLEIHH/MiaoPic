@@ -28,6 +28,7 @@ Window {
     function openBoardEmbedded(bid: string): void {
         if (!bid || bid.length === 0) return
         if (AppShellController.boardDetached) {
+            AppShellController.blurActiveTextInput()
             if (boardWindowLoader.item) boardWindowLoader.item.prepareDockToMain()
             BoardController.flushDirtyPatchSync()
             AppShellController.boardDetached = false
@@ -49,6 +50,7 @@ Window {
     }
 
     function dockBoardToMain(): void {
+        AppShellController.blurActiveTextInput()
         if (boardWindowLoader.item) {
             boardWindowLoader.item.prepareDockToMain()
             boardWindowLoader.item.hide()
@@ -63,6 +65,8 @@ Window {
     }
 
     function prepareForAppQuit(): void {
+        AppShellController.blurActiveTextInput()
+        OrganizeController.flushNoteSync()
         BoardController.flushDirtyPatchSync()
         if (boardWindowLoader.item) boardWindowLoader.item.prepareDockToMain()
         AppShellController.boardDetached = false
@@ -73,6 +77,7 @@ Window {
         if (AppShellController.shouldHideToTrayOnClose()) {
             close.accepted = false
             AppShellController.hideMainWindowToTray(true)
+            OrganizeController.flushNoteSync()
             BoardController.flushDirtyPatchSync()
             return
         }

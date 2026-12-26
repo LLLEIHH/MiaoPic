@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use miaopic_core::db::embeddings::{EmbeddingQuant, EmbeddingTrack};
-use miaopic_core::db::util::{join_root_rel, with_savepoint};
+use miaopic_core::db::util::{join_root_rel, with_savepoint, with_savepoint_mut};
 use miaopic_core::db::{ai_meta, asset_detail, embeddings, plugin_store, pool, query};
 use miaopic_core::error::{MiaoError, MiaoResult};
 use miaopic_core::media::cache::CacheStore;
@@ -657,21 +657,65 @@ where
         return Err(MiaoError::InvalidArgs("本地推理已在偏好设置中关闭".into()));
     }
 
-    let targets: Vec<String> = if !target_asset_ids.is_empty() {
-        target_asset_ids.to_vec()
-    } else {
-        pool::with_ro(db_path, |db| {
+    struct OcrCandidate {
+        id: String,
+        file_name: String,
+        file_hash: String,
+        abs_path: String,
+    }
+
+    let targets: Vec<OcrCandidate> = pool::with_ro(db_path, |db| {
+        if !target_asset_ids.is_empty() {
+            let mut out = Vec::with_capacity(target_asset_ids.len());
+            for chunk in target_asset_ids.chunks(miaopic_core::db::util::SQL_IN_CHUNK) {
+                let ph = miaopic_core::db::util::in_placeholders(1, chunk.len());
+                let params_ref: Vec<&dyn rusqlite::ToSql> =
+                    chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+                let mut stmt = db.conn().prepare(&format!(
+                    "SELECT a.id, a.file_name, a.file_hash, r.root_path, a.rel_path
+                     FROM assets a
+                     JOIN library_roots r ON r.id = a.root_id
+                     WHERE a.id IN ({ph}) AND a.is_trashed = 0 AND a.is_offline = 0 AND r.is_offline = 0"
+                ))?;
+                let rows = stmt.query_map(params_ref.as_slice(), |r| {
+                    let (rp, rel): (String, String) = (r.get(3)?, r.get(4)?);
+                    Ok(OcrCandidate {
+                        id: r.get(0)?,
+                        file_name: r.get(1)?,
+                        file_hash: r.get(2)?,
+                        abs_path: join_root_rel(&rp, &rel),
+                    })
+                })?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            Ok(out)
+        } else {
             let mut stmt = db.conn().prepare(
-                "SELECT a.id FROM assets a
+                "SELECT a.id, a.file_name, a.file_hash, r.root_path, a.rel_path
+                 FROM assets a
+                 JOIN library_roots r ON r.id = a.root_id
                  LEFT JOIN asset_ai_metadata m ON m.asset_id = a.id
-                 WHERE a.is_trashed = 0 AND a.is_offline = 0
+                 LEFT JOIN plugin_asset_meta pm
+                   ON pm.asset_id = a.id AND pm.plugin_id = 'miaopic.ocr' AND pm.meta_key = 'scanned_hash'
+                 WHERE a.is_trashed = 0 AND a.is_offline = 0 AND r.is_offline = 0
                    AND (m.asset_id IS NULL OR m.ocr_text = '')
+                   AND (pm.meta_value IS NULL OR pm.meta_value != a.file_hash)
                  ORDER BY a.imported_at DESC, a.id ASC",
             )?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let rows = stmt.query_map([], |r| {
+                let (rp, rel): (String, String) = (r.get(3)?, r.get(4)?);
+                Ok(OcrCandidate {
+                    id: r.get(0)?,
+                    file_name: r.get(1)?,
+                    file_hash: r.get(2)?,
+                    abs_path: join_root_rel(&rp, &rel),
+                })
+            })?;
             Ok(rows.collect::<Result<Vec<_>, _>>()?)
-        })?
-    };
+        }
+    })?;
 
     let mut report = LocalOcrBatchReport {
         engine: String::new(),
@@ -689,8 +733,40 @@ where
     let mut last_probe = Instant::now();
     let mut hw = probe_hardware(&cfg);
     let mut decision = evaluate_guard_policy(&cfg, &hw, false);
+    let mut pending_writes: Vec<(String, String, String)> = Vec::with_capacity(32);
 
-    for (idx, aid) in targets.iter().enumerate() {
+    let flush_pending_ocr = |pending: &mut Vec<(String, String, String)>| -> MiaoResult<usize> {
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let batch = std::mem::take(pending);
+        pool::with_rw(db_path, |db| {
+            with_savepoint_mut(db.conn_mut(), "sp_ocr_batch_flush", |tx| {
+                let mut cnt = 0usize;
+                for (aid, fhash, text) in &batch {
+                    if !text.is_empty() {
+                        ai_meta::set_ocr_text(tx, aid, text)?;
+                        cnt += 1;
+                    }
+                    if !fhash.is_empty() {
+                        plugin_store::meta_set_batch(
+                            tx,
+                            "miaopic.ocr",
+                            aid,
+                            &[plugin_store::PluginMetaUpsert {
+                                meta_key: "scanned_hash".into(),
+                                meta_value: fhash.clone(),
+                                num_value: None,
+                            }],
+                        )?;
+                    }
+                }
+                Ok(cnt)
+            })
+        })
+    };
+
+    for (idx, cand) in targets.iter().enumerate() {
         if cancel_flag.load(Ordering::Relaxed) {
             report.cancelled = true;
             break;
@@ -706,41 +782,40 @@ where
             report.notice = decision.reason;
             break;
         }
-
-        let detail = pool::with_ro(db_path, |db| asset_detail::asset_detail(db.conn(), aid))?;
-        let Some(det) = detail.filter(|d| !d.is_offline && !d.abs_path.is_empty()) else {
+        if cand.abs_path.is_empty() {
             continue;
-        };
-        on_progress(idx, targets.len(), &det.file_name);
+        }
+        on_progress(idx, targets.len(), &cand.file_name);
 
         let backend_override = if decision.action == "run_cpu" { Some("cpu") } else { Some("directml") };
-        match ocr_image_path(&cfg, Path::new(&det.abs_path), backend_override) {
+        match ocr_image_path(&cfg, Path::new(&cand.abs_path), backend_override) {
             Ok(out) => {
                 report.processed += 1;
                 report.engine = out.engine;
                 report.ocr_model_ready = out.ocr_model_ready;
                 if !out.notice.is_empty() {
                     report.notice = out.notice;
-                    // 若未安装 OCR 权重包则尽早结束避免无意义遍历
+                    // 若未安装 OCR 权重包则尽早结束避免无意义遍历（未加载模型时不记 scanned_hash）
                     if !out.ocr_model_ready {
                         break;
                     }
                 }
-                let trimmed = out.text.trim();
-                if !trimmed.is_empty() {
-                    pool::with_rw(db_path, |db| ai_meta::set_ocr_text(db.conn(), aid, trimmed))?;
-                    report.updated += 1;
+                let trimmed = out.text.trim().to_string();
+                pending_writes.push((cand.id.clone(), cand.file_hash.clone(), trimmed));
+                if pending_writes.len() >= 32 {
+                    report.updated += flush_pending_ocr(&mut pending_writes)?;
                 }
             }
             Err(e) => {
                 report.failed += 1;
                 if report.errors.len() < 10 {
-                    report.errors.push(format!("{}: {e}", det.file_name));
+                    report.errors.push(format!("{}: {e}", cand.file_name));
                 }
             }
         }
-        on_progress(idx + 1, targets.len(), &det.file_name);
+        on_progress(idx + 1, targets.len(), &cand.file_name);
     }
+    report.updated += flush_pending_ocr(&mut pending_writes)?;
 
     Ok(report)
 }

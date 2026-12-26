@@ -208,45 +208,47 @@ pub fn accept_suggested_tag(
     custom_name: Option<&str>,
     group_name: Option<&str>,
 ) -> MiaoResult<SuggestedTagResolveResult> {
-    let rec = load_suggested_tag_by_id(conn, id)?;
-    let final_name = custom_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(rec.suggested_name.trim())
-        .to_string();
+    super::util::with_savepoint_mut(conn, "sp_accept_suggested_tag", |tx| {
+        let rec = load_suggested_tag_by_id(tx, id)?;
+        let final_name = custom_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(rec.suggested_name.trim())
+            .to_string();
 
-    let tag_id = tags::find_or_create(conn, &final_name)?;
-    if let Some(grp) = group_name.map(str::trim).filter(|s| !s.is_empty()) {
-        conn.execute(
-            "UPDATE tags SET group_name = ?2, updated_at = ?3 WHERE id = ?1",
-            params![tag_id, grp, now_ms()],
+        let tag_id = tags::find_or_create(tx, &final_name)?;
+        if let Some(grp) = group_name.map(str::trim).filter(|s| !s.is_empty()) {
+            tx.execute(
+                "UPDATE tags SET group_name = ?2, updated_at = ?3 WHERE id = ?1",
+                params![tag_id, grp, now_ms()],
+            )?;
+        }
+
+        let (updated, batch_id) = apply_tag_to_assets_with_audit(
+            tx,
+            &rec.asset_ids,
+            &final_name,
+            &format!("采纳建议标签「{final_name}」"),
         )?;
-    }
 
-    let (updated, batch_id) = apply_tag_to_assets_with_audit(
-        conn,
-        &rec.asset_ids,
-        &final_name,
-        &format!("采纳建议标签「{final_name}」"),
-    )?;
+        if !final_name.eq_ignore_ascii_case(&rec.suggested_name) {
+            taxonomy::upsert_tag_alias(tx, &rec.suggested_name, &final_name)?;
+        }
 
-    if !final_name.eq_ignore_ascii_case(&rec.suggested_name) {
-        taxonomy::upsert_tag_alias(conn, &rec.suggested_name, &final_name)?;
-    }
+        tx.execute(
+            "UPDATE ai_suggested_tags SET status = 'accepted', mapped_tag_id = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, tag_id, now_ms()],
+        )?;
 
-    conn.execute(
-        "UPDATE ai_suggested_tags SET status = 'accepted', mapped_tag_id = ?2, updated_at = ?3 WHERE id = ?1",
-        params![id, tag_id, now_ms()],
-    )?;
-
-    Ok(SuggestedTagResolveResult {
-        id: id.to_string(),
-        action: "accept".into(),
-        status: "accepted".into(),
-        tag_id: Some(tag_id),
-        tag_name: Some(final_name),
-        updated_assets: updated,
-        batch_id,
+        Ok(SuggestedTagResolveResult {
+            id: id.to_string(),
+            action: "accept".into(),
+            status: "accepted".into(),
+            tag_id: Some(tag_id),
+            tag_name: Some(final_name),
+            updated_assets: updated,
+            batch_id,
+        })
     })
 }
 
@@ -256,34 +258,36 @@ pub fn map_suggested_tag(
     id: &str,
     target_tag_id: &str,
 ) -> MiaoResult<SuggestedTagResolveResult> {
-    let rec = load_suggested_tag_by_id(conn, id)?;
-    let target_name: String = conn
-        .query_row("SELECT name FROM tags WHERE id = ?1", [target_tag_id], |r| r.get(0))
-        .optional()?
-        .ok_or_else(|| MiaoError::InvalidArgs(format!("目标正式标签 {target_tag_id} 不存在")))?;
+    super::util::with_savepoint_mut(conn, "sp_map_suggested_tag", |tx| {
+        let rec = load_suggested_tag_by_id(tx, id)?;
+        let target_name: String = tx
+            .query_row("SELECT name FROM tags WHERE id = ?1", [target_tag_id], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| MiaoError::InvalidArgs(format!("目标正式标签 {target_tag_id} 不存在")))?;
 
-    let (updated, batch_id) = apply_tag_to_assets_with_audit(
-        conn,
-        &rec.asset_ids,
-        &target_name,
-        &format!("将建议标签「{}」映射到「{target_name}」", rec.suggested_name),
-    )?;
+        let (updated, batch_id) = apply_tag_to_assets_with_audit(
+            tx,
+            &rec.asset_ids,
+            &target_name,
+            &format!("将建议标签「{}」映射到「{target_name}」", rec.suggested_name),
+        )?;
 
-    taxonomy::upsert_tag_alias(conn, &rec.suggested_name, &target_name)?;
+        taxonomy::upsert_tag_alias(tx, &rec.suggested_name, &target_name)?;
 
-    conn.execute(
-        "UPDATE ai_suggested_tags SET status = 'mapped', mapped_tag_id = ?2, updated_at = ?3 WHERE id = ?1",
-        params![id, target_tag_id, now_ms()],
-    )?;
+        tx.execute(
+            "UPDATE ai_suggested_tags SET status = 'mapped', mapped_tag_id = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, target_tag_id, now_ms()],
+        )?;
 
-    Ok(SuggestedTagResolveResult {
-        id: id.to_string(),
-        action: "map".into(),
-        status: "mapped".into(),
-        tag_id: Some(target_tag_id.to_string()),
-        tag_name: Some(target_name),
-        updated_assets: updated,
-        batch_id,
+        Ok(SuggestedTagResolveResult {
+            id: id.to_string(),
+            action: "map".into(),
+            status: "mapped".into(),
+            tag_id: Some(target_tag_id.to_string()),
+            tag_name: Some(target_name),
+            updated_assets: updated,
+            batch_id,
+        })
     })
 }
 
@@ -316,35 +320,27 @@ fn apply_tag_to_assets_with_audit(
     if asset_ids.is_empty() {
         return Ok((0, None));
     }
-    let mut ops = Vec::new();
-    let mut updated = 0usize;
-    for aid in asset_ids {
-        let Some(before) = asset_detail::asset_detail(conn, aid)? else {
-            continue;
-        };
-        let before_snap = json!({
-            "rating": before.rating,
-            "note": before.note,
-            "sourceUrl": before.source_url,
-            "tags": before.tags.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
-        });
-        let patch = AssetMetaPatch {
-            add_tags: vec![tag_name.to_string()],
-            ..Default::default()
-        };
-        updated += asset_detail::update_meta(conn, std::slice::from_ref(aid), &patch)?;
-        let after = asset_detail::asset_detail(conn, aid)?;
-        let after_snap = after
-            .as_ref()
-            .map(|a| {
-                json!({
-                    "rating": a.rating,
-                    "note": a.note,
-                    "sourceUrl": a.source_url,
-                    "tags": a.tags.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
-                })
-            })
-            .unwrap_or(Value::Null);
+    let before_snaps = asset_detail::load_meta_audit_snapshots(conn, asset_ids)?;
+    let mut seen = HashSet::with_capacity(asset_ids.len());
+    let valid_ids: Vec<String> = asset_ids
+        .iter()
+        .filter(|aid| before_snaps.contains_key(*aid) && seen.insert((*aid).clone()))
+        .cloned()
+        .collect();
+    if valid_ids.is_empty() {
+        return Ok((0, None));
+    }
+    let patch = AssetMetaPatch {
+        add_tags: vec![tag_name.to_string()],
+        ..Default::default()
+    };
+    let updated = asset_detail::update_meta(conn, &valid_ids, &patch)?;
+    let after_snaps = asset_detail::load_meta_audit_snapshots(conn, &valid_ids)?;
+
+    let mut ops = Vec::with_capacity(valid_ids.len());
+    for aid in &valid_ids {
+        let before_snap = before_snaps.get(aid).cloned().unwrap_or(Value::Null);
+        let after_snap = after_snaps.get(aid).cloned().unwrap_or(Value::Null);
         ops.push(NewActionOp {
             op_type: "asset_meta_patch".into(),
             target_id: aid.clone(),

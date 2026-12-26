@@ -211,6 +211,8 @@ Item {
         }
     }
 
+    Component.onDestruction: nodeRoot.commitEdit()
+
     // 节点底板
     Rectangle {
         id: nodeFrameRect

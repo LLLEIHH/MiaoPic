@@ -56,6 +56,7 @@ public:
     Q_INVOKABLE void clearAssetDetail();
     Q_INVOKABLE void setRating(const QStringList& assetIds, int rating);
     Q_INVOKABLE void updateNote(const QString& assetId, const QString& note);
+    Q_INVOKABLE void flushNoteSync();
     Q_INVOKABLE void updateSourceUrl(const QString& assetId, const QString& sourceUrl);
     Q_INVOKABLE void addTags(const QStringList& assetIds, const QStringList& tagNames) {
         dispatchTagMutation(assetIds, tagNames, true);
@@ -206,6 +207,10 @@ private:
     bool m_noteSaving = false;
     QString m_noteSaveState;
     uint64_t m_noteSeq = 0;
+    bool m_hasPendingNote = false;
+    QString m_pendingNoteDbPath;
+    QString m_pendingNoteAssetId;
+    QString m_pendingNoteText;
 
     bool m_cardDragActive = false;
     QStringList m_cardDragAssetIds;

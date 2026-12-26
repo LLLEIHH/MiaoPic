@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -1443,11 +1444,18 @@ fn restore_board_nodes_snapshot(
             .and_then(Value::as_str)
             .map(BoardNodeType::parse)
             .transpose()?;
+        let resolved_asset_id = match item.get("assetId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            Some(aid) => conn
+                .query_row("SELECT 1 FROM assets WHERE id = ?1 LIMIT 1", [aid], |_| Ok(true))
+                .optional()?
+                .map(|_| aid.to_string()),
+            None => None,
+        };
         upserts.push(BoardNodeUpsert {
             id,
             parent_id: Some(item.get("parentId").and_then(Value::as_str).map(str::to_string)),
             node_type,
-            asset_id: Some(item.get("assetId").and_then(Value::as_str).map(str::to_string)),
+            asset_id: Some(resolved_asset_id),
             x: item.get("x").and_then(Value::as_f64),
             y: item.get("y").and_then(Value::as_f64),
             width: item.get("width").and_then(Value::as_f64),

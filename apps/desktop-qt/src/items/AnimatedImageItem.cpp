@@ -211,7 +211,45 @@ AnimatedImageItem::AnimatedImageItem(QQuickItem* parent) : QQuickItem(parent) {
     connect(&m_frameTimer, &QTimer::timeout, this, &AnimatedImageItem::onFrameTimer);
 }
 
-AnimatedImageItem::~AnimatedImageItem() { resetSession(); }
+AnimatedImageItem::~AnimatedImageItem() {
+    QObject::disconnect(m_winVisibleConn);
+    QObject::disconnect(m_winVisibilityConn);
+    resetSession();
+}
+
+void AnimatedImageItem::itemChange(ItemChange change, const ItemChangeData& value) {
+    QQuickItem::itemChange(change, value);
+    if (change == ItemSceneChange) {
+        bindWindowVisibility(value.window);
+    }
+}
+
+void AnimatedImageItem::bindWindowVisibility(QQuickWindow* win) {
+    QObject::disconnect(m_winVisibleConn);
+    QObject::disconnect(m_winVisibilityConn);
+    if (win == nullptr) {
+        m_frameTimer.stop();
+        return;
+    }
+    auto syncPlaybackWithWindow = [this]() {
+        if (!isWindowActivelyShown()) {
+            m_frameTimer.stop();
+        } else if (m_active && m_playing && m_animated && m_stream && !m_frameTimer.isActive() &&
+                   !m_decodeInFlight) {
+            onFrameTimer();
+        }
+    };
+    m_winVisibleConn = QObject::connect(win, &QWindow::visibleChanged, this, syncPlaybackWithWindow);
+    m_winVisibilityConn =
+        QObject::connect(win, &QWindow::visibilityChanged, this, syncPlaybackWithWindow);
+    syncPlaybackWithWindow();
+}
+
+bool AnimatedImageItem::isWindowActivelyShown() const noexcept {
+    QQuickWindow* win = window();
+    if (win == nullptr) return true;
+    return win->isVisible() && win->visibility() != QWindow::Minimized;
+}
 
 void AnimatedImageItem::setSourcePath(const QString& path) {
     if (m_sourcePath == path) return;
@@ -481,7 +519,7 @@ void AnimatedImageItem::requestNextFrame(bool immediateDisplay) {
                         }
                         if (immediateDisplay) {
                             self->commitDisplayFrame(std::move(nextImg), frameIdx, frameCount, delayMs);
-                            if (self->m_playing) {
+                            if (self->m_playing && self->isWindowActivelyShown()) {
                                 self->m_frameTimer.start(delayMs);
                                 self->requestNextFrame(false);
                             }
@@ -490,7 +528,8 @@ void AnimatedImageItem::requestNextFrame(bool immediateDisplay) {
                             self->m_prefetchedFrame = frameIdx;
                             self->m_prefetchedCount = frameCount;
                             self->m_prefetchedDelayMs = delayMs;
-                            if (self->m_playing && !self->m_frameTimer.isActive()) {
+                            if (self->m_playing && self->isWindowActivelyShown() &&
+                                !self->m_frameTimer.isActive()) {
                                 self->onFrameTimer();
                             }
                         }
@@ -502,7 +541,10 @@ void AnimatedImageItem::requestNextFrame(bool immediateDisplay) {
 }
 
 void AnimatedImageItem::onFrameTimer() {
-    if (!m_active || !m_playing || !m_animated || !m_stream) return;
+    if (!m_active || !m_playing || !m_animated || !m_stream || !isWindowActivelyShown()) {
+        m_frameTimer.stop();
+        return;
+    }
     if (!m_prefetchedImage.isNull()) {
         QImage next = std::move(m_prefetchedImage);
         const int delay = m_prefetchedDelayMs;
@@ -565,7 +607,8 @@ QSGNode* AnimatedImageItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeDat
             node->rhiTex = std::make_shared<ReusableAnimRhiTexture>();
         }
         m_liveRhiTex = node->rhiTex;
-        const bool frameUpdated = createdTex || (node->gen != m_textureGen);
+        const bool frameUpdated =
+            createdTex || (node->rhiTex->rhiTexture() == nullptr) || (node->gen != m_textureGen);
         if (frameUpdated) {
             const QSize prevSize = node->rhiTex->textureSize();
             const bool willResize = !prevSize.isEmpty() && prevSize != m_currentImage.size();

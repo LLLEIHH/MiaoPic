@@ -510,7 +510,10 @@ fn handle_request(
 const MAX_WORKER_IMAGE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_WORKER_BASE64_BYTES: usize = 64 * 1024 * 1024;
 
-fn load_decoded_image(params: &Value) -> Result<DecodedImage, String> {
+fn load_decoded_image(params: &Value, default_max_edge: u32) -> Result<DecodedImage, String> {
+    let has_crop = params.get("crop").is_some_and(Value::is_object);
+    let target_edge = if has_crop { default_max_edge.max(2048) } else { default_max_edge };
+
     let mut decoded = if let Some(b64) = params.get("imageBase64").and_then(Value::as_str) {
         let trimmed = b64.trim();
         if trimmed.len() > MAX_WORKER_BASE64_BYTES {
@@ -526,7 +529,7 @@ fn load_decoded_image(params: &Value) -> Result<DecodedImage, String> {
             .get("fileName")
             .and_then(Value::as_str)
             .unwrap_or("crop.png");
-        let (_, img) = Router::decode_bytes(Path::new(hint), &bytes)
+        let (_, img) = Router::decode_bytes_for_target(Path::new(hint), &bytes, target_edge)
             .map_err(|e| format!("图像解码失败: {e}"))?;
         img
     } else if let Some(path_str) = params.get("imagePath").and_then(Value::as_str) {
@@ -553,7 +556,8 @@ fn load_decoded_image(params: &Value) -> Result<DecodedImage, String> {
                 MAX_WORKER_IMAGE_FILE_BYTES / (1024 * 1024)
             ));
         }
-        let (_, img) = Router::decode_bytes(p, &bytes).map_err(|e| format!("图像解码失败: {e}"))?;
+        let (_, img) = Router::decode_bytes_for_target(p, &bytes, target_edge)
+            .map_err(|e| format!("图像解码失败: {e}"))?;
         img
     } else {
         return Err("缺少 imagePath 或 imageBase64 参数".into());
@@ -664,7 +668,7 @@ fn handle_embed_image(
     probe: &OnnxRuntimeProbe,
     cache: &mut InferenceCache,
 ) -> Result<Value, String> {
-    let img = load_decoded_image(params)?;
+    let img = load_decoded_image(params, 512)?;
 
     if let Some((sess, spec)) = cache.ensure_vision(cfg, probe) {
         let tensor = prepare_vision_nchw(&img, spec);
@@ -766,7 +770,7 @@ fn handle_ocr_image(
     probe: &OnnxRuntimeProbe,
     cache: &mut InferenceCache,
 ) -> Result<Value, String> {
-    let img = load_decoded_image(params)?;
+    let img = load_decoded_image(params, 1920)?;
     if let Some((det_sess, rec_sess, dict)) = cache.ensure_ocr(cfg, probe) {
         let (text, blocks) = run_ppocr_v5(&img, det_sess, rec_sess, dict)?;
         let engine = if det_sess.used_directml || rec_sess.used_directml {

@@ -323,14 +323,14 @@ void MasonryThumbItem::setLutSource(QQuickItem* item) {
     if (m_lutSource == item) return;
     m_lutSource = item;
     emit renderParamsChanged();
-    if (m_active && m_ready) update();
+    if (m_active) update();
 }
 
 void MasonryThumbItem::setLutEnabled(bool enabled) {
     if (m_lutEnabled == enabled) return;
     m_lutEnabled = enabled;
     emit renderParamsChanged();
-    if (m_active && m_ready) update();
+    if (m_active) update();
 }
 
 void MasonryThumbItem::scheduleRequestSync() {
@@ -655,6 +655,8 @@ void MasonryThumbItem::releaseResources() {
     if (m_active && m_ready) {
         m_gpuLostNeedsReload = true;
         m_lodLoaded = false;
+        QMetaObject::invokeMethod(this, &MasonryThumbItem::reloadAfterGpuReset,
+                                  Qt::QueuedConnection);
     }
 }
 
@@ -721,12 +723,11 @@ QSGNode* MasonryThumbItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData
             root->state->rhiNode->setFlag(QSGNode::OwnedByParent, false);
             root->appendChildNode(root->state->rhiNode.get());
         }
-        QSGTexture* lutTex = nullptr;
-        if (m_lutEnabled && m_lutSource && m_lutSource->isTextureProvider()) {
-            if (QSGTextureProvider* tp = m_lutSource->textureProvider()) {
-                lutTex = tp->texture();
-            }
-        }
+        QSGTextureProvider* tp = (m_lutEnabled && m_lutSource && m_lutSource->isTextureProvider())
+                                     ? m_lutSource->textureProvider()
+                                     : nullptr;
+        QSGTexture* lutTex = tp ? tp->texture() : nullptr;
+        root->state->rhiNode->bindLutProvider(tp, m_lutEnabled);
         root->state->rhiNode->setQuadRect(bounds);
         root->state->rhiNode->syncMaterial(
             root->state->tex.get(), lutTex, static_cast<float>(width()),

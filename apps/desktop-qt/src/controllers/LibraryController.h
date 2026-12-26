@@ -109,7 +109,7 @@ class LibraryController : public MasonrySourceBase {
     Q_PROPERTY(int totalFolderCount READ totalFolderCount NOTIFY snapshotChanged)
     Q_PROPERTY(QObject* folderModel READ folderModel CONSTANT)
     Q_PROPERTY(bool inlineFolderCreateActive READ inlineFolderCreateActive NOTIFY inlineFolderCreateChanged)
-    Q_PROPERTY(QVariantList tags READ tags NOTIFY snapshotChanged)
+    Q_PROPERTY(QVariantList tags READ tags NOTIFY tagsChanged)
     Q_PROPERTY(QVariantList smartFolders READ smartFolders NOTIFY snapshotChanged)
     Q_PROPERTY(QVariantList boards READ boards NOTIFY snapshotChanged)
     Q_PROPERTY(QVariantList flatFolders READ flatFolders NOTIFY snapshotChanged)
@@ -362,6 +362,7 @@ signals:
     void filterChanged();
     void historyChanged();
     void snapshotChanged();
+    void tagsChanged();
     void loadingMoreChanged();
     void subfoldersChanged();
     void displayThumbEdgeChanged();

@@ -362,7 +362,9 @@ void AppCoordinator::teardown() {
     m_idleTrimTimer.stop();
     m_syncController.stopTimers();
 
-    // 2. 在引擎与素材库仍打开时刷盘白板脏补丁与壳层配置
+    // 2. 在引擎与素材库仍打开时先强制失焦提交原位文字与备注，再同步刷盘白板脏补丁与壳层配置
+    m_appShellController.blurActiveTextInput();
+    m_organizeController.flushNoteSync();
     m_boardController.flushDirtyPatchSync();
     m_appShellController.saveState();
 
