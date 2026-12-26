@@ -11,6 +11,10 @@ Item {
     property bool open: false
     property bool _appeared: false
     readonly property bool visualOpen: modal.open && modal._appeared
+    property Item backdropSource: null
+    property Item autoBackdropSource: null
+    property bool enableBackdropBlur: true
+    property int glassEpoch: 0
     property string title: ""
     property int dialogWidth: 448
     property int topPadding: 14
@@ -23,7 +27,61 @@ Item {
 
     signal closed()
 
-    Component.onCompleted: Qt.callLater(() => { modal._appeared = true })
+    function resolveWorkspaceBackdrop(): Item {
+        if (modal.backdropSource !== null) return modal.backdropSource
+        const win = modalCard.Window.window
+        const content = win ? win.contentItem : null
+        if (!content) return null
+        const topKids = content.children
+        for (let i = 0; i < topKids.length; ++i) {
+            const c = topKids[i]
+            if (!c) continue
+            if (c.objectName === "workspaceBackdropRoot") return c
+            if (c.objectName === "shellBackdropRoot") {
+                const subKids = c.children
+                for (let j = 0; j < subKids.length; ++j) {
+                    if (subKids[j] && subKids[j].objectName === "workspaceBackdropRoot") {
+                        return subKids[j]
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    function bumpGlassCapture(): void {
+        if (!modal.open) return
+        if (modal.backdropSource === null && modal.autoBackdropSource === null) {
+            modal.autoBackdropSource = modal.resolveWorkspaceBackdrop()
+        }
+        modal.glassEpoch += 1
+    }
+
+    Component.onCompleted: {
+        Qt.callLater(() => { modal._appeared = true })
+        modal.bumpGlassCapture()
+        if (modal.open) openSettleTimer.restart()
+    }
+    onOpenChanged: {
+        modal.bumpGlassCapture()
+        if (modal.open) openSettleTimer.restart()
+        else openSettleTimer.stop()
+    }
+    onWidthChanged: modal.bumpGlassCapture()
+    onHeightChanged: modal.bumpGlassCapture()
+
+    Timer {
+        id: openSettleTimer
+        interval: Theme.animModal + 30
+        repeat: false
+        onTriggered: if (modal.open) modal.bumpGlassCapture()
+    }
+
+    Connections {
+        target: AppShellController
+        function onThemeChanged(): void { modal.bumpGlassCapture() }
+        function onAccentPresetChanged(): void { modal.bumpGlassCapture() }
+    }
 
     anchors.fill: parent
     visible: modal.open || scrimRect.opacity > 0.01
@@ -71,9 +129,15 @@ Item {
         Behavior on scale { NumberAnimation { duration: modal.visualOpen ? Theme.animModal : Theme.animExit; easing.type: Easing.OutQuart } }
 
         GlassSurface {
+            id: modalGlass
             anchors.fill: parent
-            enableBackdropBlur: false
-            tintColor: Theme.bgPopover
+            readonly property Item resolvedBackdrop: modal.backdropSource !== null ? modal.backdropSource : modal.autoBackdropSource
+            backdropSource: resolvedBackdrop
+            enableBackdropBlur: modal.enableBackdropBlur && resolvedBackdrop !== null
+            liveBackdrop: false
+            captureEpoch: modal.glassEpoch
+            tintColor: (modal.enableBackdropBlur && resolvedBackdrop !== null) ? Theme.glassModal : Theme.bgPopover
+            luminosityOpacity: Theme.glassModalLuminosity
             borderColor: Theme.borderHud
             cornerRadius: Theme.radiusInspector
             enableShadow: true

@@ -80,7 +80,7 @@ void main() {
     vec4 glassPremul = vec4(tint.rgb * tint.a, tint.a);
 
     if (blurOn) {
-        // 单 Pass 4×4 双线性优化 2D 真高斯模糊（sigma ≈ 2.2 texels @ 0.5× FBO）
+        // 单 Pass 4×4 双线性优化 2D 亚克力真高斯模糊（宽柔核 sigma ≈ 3.8 texels @ 0.5× FBO ≈ 8-10px 屏幕柔焦）
         float tx = max(texelX, 0.0005);
         float ty = max(texelY, 0.0005);
         float minX = tx * 0.5;
@@ -88,8 +88,8 @@ void main() {
         float minY = ty * 0.5;
         float maxY = 1.0 - minY;
 
-        const float kOff[4] = float[4](-2.849819, -0.948530, 0.948530, 2.849819);
-        const float kWt[4]  = float[4](0.156676, 0.343324, 0.343324, 0.156676);
+        const float kOff[4] = float[4](-4.20, -1.40, 1.40, 4.20);
+        const float kWt[4]  = float[4](0.171, 0.329, 0.329, 0.171);
 
         vec4 blurred = vec4(0.0);
         for (int iy = 0; iy < 4; ++iy) {
@@ -105,17 +105,21 @@ void main() {
         if (bgA > 0.001) {
             vec3 straightBg = clamp(blurred.rgb / bgA, 0.0, 1.0);
             float luma = dot(straightBg, vec3(0.2126, 0.7152, 0.0722));
-            // 温和保鲜透射色彩饱和度，透出如磨砂光学玻璃般细腻的画片氛围色
-            vec3 satBg = clamp(mix(vec3(luma), straightBg, dark ? 1.24 : 1.34), 0.0, 1.0);
+            float tintLuma = dot(tint.rgb, vec3(0.2126, 0.7152, 0.0722));
+            // 统一亚克力亮度平衡 + 克制色彩保鲜，消除高对比画片穿透引起的脏斑
+            float balancedLuma = mix(luma, tintLuma, dark ? 0.42 : 0.48);
+            vec3 bgChroma = straightBg - vec3(luma);
+            vec3 satBg = clamp(vec3(balancedLuma) + bgChroma * (dark ? 0.86 : 0.78), 0.0, 1.0);
             glassPremul.rgb = tint.rgb * tint.a + (satBg * bgA) * (1.0 - tint.a);
             glassPremul.a = tint.a + bgA * (1.0 - tint.a);
         }
     }
 
-    // 极细腻蚀刻缎面微粒（消除 8-bit 渐变色带并赋予触觉玻璃质感）
+    // 亚克力微米级哑光颗粒（TPDF 三角分布噪声，消除 8-bit 渐变色带并统一触觉质感）
     vec2 px = floor(uv * max(vec2(itemWidth, itemHeight), vec2(1.0)));
-    float ign = fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715))));
-    float grain = (ign - 0.5) * (dark ? 0.010 : 0.006);
+    float n1 = fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715))));
+    float n2 = fract(52.9829189 * fract(dot(px + vec2(17.0, 31.0), vec2(0.06711056, 0.00583715))));
+    float grain = (n1 - n2) * (dark ? 0.014 : 0.010);
     glassPremul.rgb = clamp(glassPremul.rgb + vec3(grain * glassPremul.a), vec3(0.0), vec3(glassPremul.a));
     glassPremul *= mask;
 

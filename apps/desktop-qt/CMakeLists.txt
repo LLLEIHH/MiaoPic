@@ -407,7 +407,7 @@ qt_add_shaders(miaopic_controllers "miaopic_effect_shaders"
         shaders/folder_sheet.frag
         shaders/glass_shadow.frag
         shaders/glass_rim.frag
-        shaders/glass_adaptive_tint.frag
+        shaders/glass_acrylic.frag
         shaders/checker_bg.frag
 )
 

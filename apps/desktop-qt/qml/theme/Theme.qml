@@ -51,26 +51,36 @@ QtObject {
     readonly property color bgBoardDetachedSurface: boardWindowGlassActive ? bgCanvasGlass : bgCanvas
 
     readonly property color glassHeader:      isDark
-        ? (windowGlassActive ? "#7A111113" : "#E8111113")
-        : (windowGlassActive ? "#85F5F5F7" : "#EBF5F5F7")
-    // 通栏顶栏下方存在文件夹图标/缩略图时的自适应高透着色（浅色纯白 22% / 深色暗黑 22%，避免 50%+ 灰蒙层导致发灰）
+        ? (windowGlassActive ? "#8A111113" : "#EB111113")
+        : (windowGlassActive ? "#94F5F5F7" : "#F0F5F5F7")
+    // 通栏顶栏下方存在文件夹图标/缩略图时的自适应亚克力着色（适度提高实体度兼顾文字与图标锐利度）
     readonly property color glassHeaderContent: isDark
-        ? (windowGlassActive ? "#38111113" : "#99111113")
-        : (windowGlassActive ? "#38FFFFFF" : "#9EFFFFFF")
-    readonly property real glassHeaderContentBackdropOpacity: windowGlassActive ? 0.36 : 1.0
+        ? (windowGlassActive ? "#5C111113" : "#AB111113")
+        : (windowGlassActive ? "#66FFFFFF" : "#B8FFFFFF")
+    readonly property real glassHeaderContentBackdropOpacity: windowGlassActive ? 0.52 : 1.0
+    // 右侧详情抽屉：清晰稳重的亚克力面层（深 82% / 浅 85%）
     readonly property color glassDrawer:      isDark
-        ? (windowGlassActive ? "#A3131317" : "#F20C0C0E")
-        : (windowGlassActive ? "#ADFAFAFC" : "#F5ECECEF")
+        ? (windowGlassActive ? "#D1141418" : "#F2141418")
+        : (windowGlassActive ? "#D9F8F8FA" : "#F5F8F8FA")
+    // AI 助手对话窗口：高可读性长文本亚克力面层（深 86% / 浅 89%），隔绝底层彩色缩略图干扰
+    readonly property color glassAiPanel:     isDark
+        ? (windowGlassActive ? "#DB15151A" : "#F5141418")
+        : (windowGlassActive ? "#E3FAFAFC" : "#F7FAFAFC")
+    // 悬浮 Dock 与工具条胶囊：通透干净的 ~10px 亚克力（深 74% / 浅 78%）
     readonly property color glassHud:         isDark
-        ? (windowGlassActive ? "#A31A1A20" : "#E61A1A1F")
-        : (windowGlassActive ? "#ADFFFFFF" : "#F0FFFFFF")
+        ? (windowGlassActive ? "#BD18181E" : "#EB18181E")
+        : (windowGlassActive ? "#C7FAFAFC" : "#F0FAFAFC")
+    // 设置窗口与模态弹窗：高可读性密集文本亚克力面层（深 91% / 浅 93%）
     readonly property color glassModal:       isDark
-        ? (windowGlassActive ? "#D6151519" : "#F2151519")
-        : (windowGlassActive ? "#D9F9F9FB" : "#F6F9F9FB")
+        ? (windowGlassActive ? "#E816161B" : "#F716161B")
+        : (windowGlassActive ? "#EDF9F9FB" : "#FAF9F9FB")
+    // 弹出浮层与右键菜单（深 88% / 浅 90%）
     readonly property color glassPopover:     isDark
-        ? (windowGlassActive ? "#DB18181E" : "#F519191E")
-        : (windowGlassActive ? "#DEFFFFFF" : "#F7FFFFFF")
+        ? (windowGlassActive ? "#E018181E" : "#F519191E")
+        : (windowGlassActive ? "#E6FFFFFF" : "#F7FFFFFF")
     readonly property color glassBadge:       isDark ? "#C80D0D11" : "#E8FFFFFF"
+    // AI 助手回复消息气泡与内嵌面板卡片底色（在亚克力底板上形成清晰阅读层）
+    readonly property color bgChatAssistant:  isDark ? "#14FFFFFF" : "#C8FFFFFF"
 
     // ═══════════════════════ 3. 交互状态、输入框与发丝描边 ═══════════════════════
     readonly property color bgInput:          isDark ? "#14FFFFFF" : "#0A121218"
@@ -266,17 +276,29 @@ QtObject {
     readonly property int spacingLg:          16
     readonly property int spacingXl:          24
 
-    // ═══════════════════════ 8. 磨砂光学与自然动效编排参数（遵循系统减弱动效） ═══════════════════════
-    readonly property int  glassBlurMax:              48
-    readonly property real glassBlurStrength:         0.88
-    readonly property real glassBlurMultiplier:       0.0
+    // ═══════════════════════ 8. 统一 Fluent 亚克力光学与自然动效编排参数（遵循系统减弱动效） ═══════════════════════
+    // 全站所有模糊表面统一为纯净 ~10px 等效高斯柔焦（64px 核直径 × 1.0 满级消高频重影 × 0.20 温和延展 @ 0.5× 采样），
+    // 配合 Luminosity 亮度均衡 + TPDF 细磨砂微粒，彻底消除油腻脏感与各面板割裂。
+    readonly property int  glassBlurMax:              64
+    readonly property real glassBlurStrength:         1.0
+    readonly property real glassBlurMultiplier:       0.20
     readonly property real glassCaptureScale:         0.5
-    // 通栏顶栏与底部悬浮 Dock 专用高强磨砂参数（满级 5 阶高斯金字塔 + 1.85× 卷积核延展 + 0.35× 预降采样柔化）
-    readonly property int  glassChromeBlurMax:        64
-    readonly property real glassChromeBlurStrength:   1.0
-    readonly property real glassChromeBlurMultiplier: 0.85
-    readonly property real glassChromeCaptureScale:   0.35
-    readonly property real glassSaturation:           isDark ? 0.24 : 0.34
+    readonly property real glassCapturePadding:       20.0
+    // 兼容既有命名：顶栏与 Dock 共享同一套纯净亚克力光学参数，不再单独降采样 0.35× / 过度拉伸核步长
+    readonly property int  glassChromeBlurMax:        glassBlurMax
+    readonly property real glassChromeBlurStrength:   glassBlurStrength
+    readonly property real glassChromeBlurMultiplier: glassBlurMultiplier
+    readonly property real glassChromeCaptureScale:   glassCaptureScale
+    // 关闭 MultiEffect 粗暴增饱和，色彩保鲜由 glass_acrylic.frag 配合 Luminosity 均衡统一控制
+    readonly property real glassSaturation:           0.0
+    readonly property real glassVibrancy:             isDark ? 1.06 : 1.04
+    readonly property real glassLuminosity:           isDark ? 0.56 : 0.60
+    readonly property real glassHeaderLuminosity:     isDark ? 0.48 : 0.52
+    readonly property real glassDrawerLuminosity:     isDark ? 0.66 : 0.68
+    readonly property real glassAiLuminosity:         isDark ? 0.72 : 0.74
+    readonly property real glassPopoverLuminosity:    isDark ? 0.68 : 0.70
+    readonly property real glassModalLuminosity:      isDark ? 0.76 : 0.78
+    readonly property real glassNoiseOpacity:         isDark ? 0.016 : 0.012
 
     readonly property int animInstant:        motion(90)
     readonly property int animExit:           motion(115)

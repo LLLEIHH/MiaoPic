@@ -45,6 +45,7 @@ Item {
         throttleActive: popoverRoot.scrollThrottled
         freezeBackdrop: popoverRoot.backdropFrozen
         tintColor: Theme.glassPopover
+        luminosityOpacity: Theme.glassPopoverLuminosity
         borderColor: Theme.borderHud
         cornerRadius: Theme.radiusHud
         enableShadow: true

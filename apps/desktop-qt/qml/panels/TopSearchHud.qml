@@ -149,6 +149,7 @@ Item {
         adaptiveContentTint: true
         contentTintColor: Theme.glassHeaderContent
         contentBackdropOpacity: Theme.glassHeaderContentBackdropOpacity
+        luminosityOpacity: Theme.glassHeaderLuminosity
         borderColor: "transparent"
         cornerRadius: 0
         enableShadow: false

@@ -50,10 +50,23 @@ Item {
     Component.onCompleted: {
         Qt.callLater(() => { modal._appeared = true })
         modal.bumpGlassCapture()
+        if (modal.open) openSettleTimer.restart()
     }
-    onOpenChanged: modal.bumpGlassCapture()
+    onOpenChanged: {
+        modal.bumpGlassCapture()
+        if (modal.open) openSettleTimer.restart()
+        else openSettleTimer.stop()
+    }
     onWidthChanged: modal.bumpGlassCapture()
     onHeightChanged: modal.bumpGlassCapture()
+
+    // 进场微抬与缩放动画落定后补抓一次精确像素对齐背景，避免 10px 垂直偏移残影
+    Timer {
+        id: openSettleTimer
+        interval: Theme.animModal + 30
+        repeat: false
+        onTriggered: if (modal.open) modal.bumpGlassCapture()
+    }
 
     Connections {
         target: AppShellController
@@ -106,6 +119,7 @@ Item {
 
         GlassSurface {
             id: modalGlass
+            objectName: "splitModalGlass"
             anchors.fill: parent
             backdropSource: modal.backdropSource
             enableBackdropBlur: modal.backdropSource !== null
@@ -114,6 +128,7 @@ Item {
             tintColor: modal.backdropSource !== null
                 ? Theme.glassModal
                 : modal.fallbackTintColor
+            luminosityOpacity: Theme.glassModalLuminosity
             borderColor: Theme.borderHud
             cornerRadius: Theme.radiusInspector
             enableShadow: true

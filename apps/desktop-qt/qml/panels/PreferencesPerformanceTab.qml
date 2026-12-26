@@ -167,9 +167,9 @@ ColumnLayout {
         }
     }
 
-    // 4. 磨砂玻璃模糊特效开关
+    // 4. 亚克力磨砂模糊特效开关
     MSettingsRow {
-        title: "磨砂玻璃效果"
+        title: "亚克力磨砂效果"
         MToggleSwitch {
             checked: AppShellController.glassBlurEnabled
             onToggled: (next) => { AppShellController.glassBlurEnabled = next }

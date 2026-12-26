@@ -80,6 +80,7 @@ Item {
             liveBackdrop: false
             captureEpoch: popRoot.captureEpoch + popRoot.internalEpoch
             tintColor: popRoot.tintColor
+            luminosityOpacity: Theme.glassPopoverLuminosity
             borderColor: Theme.borderHud
             cornerRadius: popRoot.cornerRadius
             enableShadow: true

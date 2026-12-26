@@ -267,6 +267,7 @@ Window {
         // ---- 极境画室双区骨架：一体化可折叠建筑侧栏 + 全高主画布 ----
         RowLayout {
             id: workspaceBackdrop
+            objectName: "workspaceBackdropRoot"
             anchors.fill: parent
             spacing: 0
 

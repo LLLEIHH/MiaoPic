@@ -204,6 +204,7 @@ Window {
                 liveBackdrop: true
                 throttleActive: detachedBoardView.viewportMoving
                 tintColor: Theme.glassHeader
+                luminosityOpacity: Theme.glassHeaderLuminosity
                 borderColor: "transparent"
                 cornerRadius: 0
                 enableShadow: false

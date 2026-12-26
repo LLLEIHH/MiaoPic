@@ -259,6 +259,7 @@ Item {
             throttleActive: barRoot.throttleActive
             captureEpoch: barRoot.glassEpoch + (subCapsule.transformSettled ? 1 : 0)
             tintColor: Theme.glassPopover
+            luminosityOpacity: Theme.glassPopoverLuminosity
             borderColor: Theme.borderHud
             cornerRadius: 18
             enableShadow: true

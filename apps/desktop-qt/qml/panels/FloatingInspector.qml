@@ -102,6 +102,7 @@ Item {
         throttleActive: inspectorRoot.scrollThrottled
         freezeBackdrop: inspectorRoot.backdropFrozen
         tintColor: Theme.glassDrawer
+        luminosityOpacity: Theme.glassDrawerLuminosity
         borderColor: Theme.borderHud
         cornerRadius: Theme.radiusInspector
         enableShadow: true

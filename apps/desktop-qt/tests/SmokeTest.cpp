@@ -730,13 +730,13 @@ int main(int argc, char* argv[]) {
                                             << QStringLiteral("[Smoke Menu] submenuIconsOk=%1")
                                                    .arg(menuIconsOk ? 1 : 0);
 
-                                        // 阶段 6：验证通栏顶栏与底部 Dock 的增强磨砂模糊参数
+                                        // 阶段 6：验证通栏顶栏与底部 Dock 的统一 ~10px 亚克力模糊参数
                                         auto* topGlass = smokeWin->findChild<QQuickItem*>(
                                             QStringLiteral("topSearchGlass"));
                                         auto* dockGlass = smokeWin->findChild<QQuickItem*>(
                                             QStringLiteral("bottomDockGlass"));
-                                        auto checkChromeBlur = [](QQuickItem* g,
-                                                                  const char* name) -> bool {
+                                        auto checkAcrylicGlass = [](QQuickItem* g,
+                                                                    const char* name) -> bool {
                                             if (!g) {
                                                 qWarning() << "[Smoke Glass] missing:" << name;
                                                 return false;
@@ -747,18 +747,26 @@ int main(int argc, char* argv[]) {
                                                 g->property("blurMultiplier").toReal();
                                             const qreal cScale =
                                                 g->property("backdropCaptureScale").toReal();
-                                            const bool ok = (bMax == 64 && bStr >= 0.99 &&
-                                                             bMul >= 0.80 && cScale <= 0.40);
+                                            const qreal lum =
+                                                g->property("luminosityOpacity").toReal();
+                                            const qreal noise =
+                                                g->property("noiseOpacity").toReal();
+                                            const bool ok =
+                                                (bMax == 64 && bStr >= 0.99 && bMul >= 0.15 &&
+                                                 bMul <= 0.35 && cScale >= 0.45 && cScale <= 0.55 &&
+                                                 lum >= 0.40 && noise >= 0.005);
                                             if (!ok) {
                                                 qWarning().noquote()
                                                     << QStringLiteral(
                                                            "[Smoke Glass] %1 blurMax=%2 str=%3 "
-                                                           "mul=%4 scale=%5")
+                                                           "mul=%4 scale=%5 lum=%6 noise=%7")
                                                            .arg(QString::fromLatin1(name))
                                                            .arg(bMax)
                                                            .arg(bStr)
                                                            .arg(bMul)
-                                                           .arg(cScale);
+                                                           .arg(cScale)
+                                                           .arg(lum)
+                                                           .arg(noise);
                                             }
                                             return ok;
                                         };
@@ -772,8 +780,8 @@ int main(int argc, char* argv[]) {
                                                     .value<QColor>()
                                                     .alphaF();
                                         const bool chromeGlassOk =
-                                            checkChromeBlur(topGlass, "topSearchGlass") &&
-                                            checkChromeBlur(dockGlass, "bottomDockGlass") &&
+                                            checkAcrylicGlass(topGlass, "topSearchGlass") &&
+                                            checkAcrylicGlass(dockGlass, "bottomDockGlass") &&
                                             topAdaptiveOk;
                                         qInfo().noquote()
                                             << QStringLiteral(
@@ -1172,11 +1180,23 @@ int main(int argc, char* argv[]) {
                                                             toolbarGlass->property("blurStrength")
                                                                     .toReal() >= 0.99 &&
                                                             toolbarGlass->property("blurMultiplier")
-                                                                    .toReal() >= 0.80 &&
+                                                                    .toReal() >= 0.15 &&
+                                                            toolbarGlass->property("blurMultiplier")
+                                                                    .toReal() <= 0.35 &&
                                                             toolbarGlass
                                                                     ->property(
                                                                         "backdropCaptureScale")
-                                                                    .toReal() <= 0.40 &&
+                                                                    .toReal() >= 0.45 &&
+                                                            toolbarGlass
+                                                                    ->property(
+                                                                        "backdropCaptureScale")
+                                                                    .toReal() <= 0.55 &&
+                                                            toolbarGlass
+                                                                    ->property("luminosityOpacity")
+                                                                    .toReal() >= 0.40 &&
+                                                            toolbarGlass
+                                                                    ->property("noiseOpacity")
+                                                                    .toReal() >= 0.005 &&
                                                             toolbarGlass
                                                                     ->property("latchedCaptureRect")
                                                                     .toRectF()

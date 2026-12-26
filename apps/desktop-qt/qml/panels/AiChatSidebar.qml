@@ -31,11 +31,13 @@ Item {
     }
 
     GlassSurface {
+        objectName: "aiChatGlass"
         anchors.fill: parent
         backdropSource: sidebarRoot.backdropSource
         throttleActive: sidebarRoot.throttleActive
         freezeBackdrop: sidebarRoot.backdropFrozen
-        tintColor: Theme.glassDrawer
+        tintColor: Theme.glassAiPanel
+        luminosityOpacity: Theme.glassAiLuminosity
         borderColor: Theme.borderHud
         cornerRadius: Theme.radiusInspector
         enableShadow: true
@@ -327,7 +329,7 @@ Item {
                     anchors.left: msgItem.isUser ? undefined : parent.left
                     implicitHeight: bubbleCol.implicitHeight + 20
                     radius: Theme.radiusCard
-                    color: msgItem.isUser ? Theme.accentSoft : Theme.bgSurfaceSubtle
+                    color: msgItem.isUser ? Theme.accentSoft : Theme.bgChatAssistant
                     border.width: 1
                     border.color: msgItem.isUser ? Theme.accentRing : Theme.borderSubtle
 
@@ -512,7 +514,7 @@ Item {
             implicitHeight: open ? (genCol.implicitHeight + 18) : 0
             opacity: open ? 1.0 : 0.0
             radius: Theme.radiusCard
-            color: Theme.bgSurfaceSubtle
+            color: Theme.bgChatAssistant
             border.width: 1
             border.color: Theme.borderSubtle
             clip: true
