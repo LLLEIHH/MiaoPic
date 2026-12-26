@@ -189,9 +189,9 @@
 | `md5` | `0.8.1` | `Apache-2.0 OR MIT` |
 | `memchr` | `2.8.3` | `Unlicense OR MIT` |
 | `memmap2` | `0.9.12` | `MIT OR Apache-2.0` |
-| `miaopic-ai` | `3.0.0` | `See upstream crate metadata` |
-| `miaopic-ai-worker` | `3.0.0` | `See upstream crate metadata` |
-| `miaopic-mcp` | `3.0.0` | `See upstream crate metadata` |
+| `miaopic-ai` | `1.0.0` | `See upstream crate metadata` |
+| `miaopic-ai-worker` | `1.0.0` | `See upstream crate metadata` |
+| `miaopic-mcp` | `1.0.0` | `See upstream crate metadata` |
 | `miniz_oxide` | `0.8.9` | `MIT OR Zlib OR Apache-2.0` |
 | `miniz_oxide` | `0.9.1` | `MIT OR Zlib OR Apache-2.0` |
 | `mio` | `1.2.5` | `MIT` |
